@@ -1,0 +1,191 @@
+/// The operators' admin (docs/billing.md, "The operator's admin";
+/// decision 59), as far as the registry holds it: the rows the operators'
+/// pages read (`Rows`), each read named here with its SQL and answered as
+/// stored, and the log of what operators did, written in the same turn as
+/// each act (`log_admin`, `Note`). The admin Worker turns those rows into
+/// its pages (admin/reads.rs), so no fragment's isolate carries that code
+/// (FIN-983). The router checked who asks.
+namespace fragment.cell.registry.admin
+
+/// People and orgs a page lists; the log's entries a page shows.
+pub const ADMIN_PAGE: u32 = 100
+
+/// `POST /admin/rows`: rows of the registry's that an operators' page reads,
+/// in one turn, as stored. It answers a JSON array holding each read's rows,
+/// in the order named, each row an object of its columns. Its asker names
+/// reads and the values they bind, never SQL. The registry reads it by its
+/// values (`rows_of`): a typed decode would cost every fragment's Wasm a
+/// decoder of its own for each type, and `Value`'s is the cell's already.
+@derive(std.Json, shape.Serde)
+pub struct Rows {
+    pub reads: Vec<Asked>,
+}
+
+pub const Rows.PATH: str = "/admin/rows"
+impl fragment.cell.registry.calls.Call<Vec<Vec<std.json.Value>>> for Rows {
+    fn path(_c: Self) -> str { Rows.PATH }
+    fn checked(_c: Self, move answer: Vec<Vec<std.json.Value>>) -> Vec<Vec<std.json.Value>> fails { fragment.cell.error.CellError } { answer }
+}
+
+/// A read, and the values its SQL binds, in order, before a page's size
+/// (`Read::page`): text, an integer or null. `Owners` binds none: its
+/// values are the computers named. Made by its constructors below, which
+/// keep each read's values in its SQL's order.
+@derive(std.Json, shape.Serde)
+pub struct Asked {
+    pub read: Read,
+    pub binds: Vec<std.json.Value>,
+}
+
+/// The operators' reads of the registry's rows, each named by `name`.
+@derive(Copy, Eq)
+pub enum Read {
+    /// People by identity after the one named: a page.
+    People,
+    /// People whose latest email is LIKE the pattern named, by identity
+    /// after the one named: a page.
+    PeopleLike,
+    /// The person named.
+    Person,
+    /// The newest people, `NEW_PEOPLE_MAX`.
+    Newest,
+    /// When each of the newest people made their first agent.
+    FirstAgents,
+    /// People made since each of three times, and ever; people who signed
+    /// in since each of two.
+    Signups,
+    /// Orgs by id after the one named, a page, each with its invoiced mark
+    /// (`invoiced`, when set).
+    Orgs,
+    /// Billing's counts: orgs, seats, queued pushes, Stripe's newest event
+    /// and the oldest copy of a subscription.
+    Billing,
+    /// Pushes tried and failed, the most tries first, at most 50.
+    Failing,
+    /// The people whose computer each computer named is (at most
+    /// `TROUBLE_MAX`), their ids and latest emails.
+    Owners,
+    /// The log's entries before the number named, newest first: a page.
+    Log,
+}
+
+impl shape.Serde for Read {
+    fn write_json(x: Self, mut w: shape.Writer) { w.str(x.name()) }
+    fn read_json(mut r: shape.Reader) -> Self {
+        let name = r.str()
+        seq.find(READS, { of => of.name() == name }) ?? {
+            r.refuse("unknown variant `$name`")
+            Read.People
+        }
+    }
+}
+
+impl std.Json for Read {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json<str>(x.name(), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Read.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let name = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        seq.find(READS, { r => r.name() == name }) ?? fail js.refused(start, "unknown variant `$name`")
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a read")
+    }
+}
+
+/// Every read, to find one by its name.
+priv const READS: [Read; 11] = [Read.People, Read.PeopleLike, Read.Person, Read.Newest, Read.FirstAgents, Read.Signups, Read.Orgs, Read.Billing, Read.Failing, Read.Owners, Read.Log]
+
+/// Its name in a call.
+pub fn Read.name(move me: Read) -> str {
+    match me {
+        .People => "people",
+        .PeopleLike => "people-like",
+        .Person => "person",
+        .Newest => "newest",
+        .FirstAgents => "first-agents",
+        .Signups => "signups",
+        .Orgs => "orgs",
+        .Billing => "billing",
+        .Failing => "failing",
+        .Owners => "owners",
+        .Log => "log",
+    }
+}
+
+priv fn Asked.of(read: Read, move binds: Vec<std.json.Value>) -> Asked {
+    Asked { read, binds }
+}
+
+/// People after `after`, those whose latest email is LIKE `like` when
+/// it is named (`fragment_core::org::like_prefix`).
+pub fn Asked.people(after: str, like: Option<str>) -> Asked {
+    match like {
+        .Some(like) => Asked.of(Read.PeopleLike, [shape.of(after), shape.of(like)]),
+        .None => Asked.of(Read.People, [shape.of(after)]),
+    }
+}
+
+pub fn Asked.person(person: str) -> Asked {
+    Asked.of(Read.Person, [shape.of(person)])
+}
+
+pub fn Asked.newest() -> Asked {
+    Asked.of(Read.Newest, [])
+}
+
+pub fn Asked.first_agents() -> Asked {
+    Asked.of(Read.FirstAgents, [])
+}
+
+/// Signups at `now_ms`, the day starting at `day_start` (checked by the
+/// glance: `fragment_core::glance::day_start`).
+pub fn Asked.signups(now_ms: i64, day_start: i64) -> Asked {
+    Asked.of(Read.Signups, [shape.of(now_ms - 3_600_000), shape.of(day_start), shape.of(now_ms - fragment.core.glance.WEEK_MS), shape.of(now_ms - fragment.core.glance.DAY_MS), shape.of(now_ms - fragment.core.glance.WEEK_MS)])
+}
+
+pub fn Asked.orgs(after: str) -> Asked {
+    Asked.of(Read.Orgs, [shape.of(after)])
+}
+
+pub fn Asked.billing() -> Asked {
+    Asked.of(Read.Billing, [])
+}
+
+pub fn Asked.failing() -> Asked {
+    Asked.of(Read.Failing, [])
+}
+
+pub fn Asked.owners(move computers: Vec<str>) -> Asked {
+    Asked.of(Read.Owners, computers.map(js.text))
+}
+
+/// The log's entries before `before` (`None`: the newest).
+pub fn Asked.log(before: Option<u64>) -> Asked {
+    Asked.of(Read.Log, [shape.of(before.map_or(i64.MAX, { move n => n.to_i64() }))])
+}
+
+/// `POST /admin/note`: an act of an operator's done elsewhere (a grant on
+/// a ledger, a trial mailed), for the log. A ledger command names its id
+/// (`request`): on an org's ledger it is the org's governance log's too,
+/// once by it (content.rs `org_noted`).
+@derive(std.Json, shape.Serde)
+pub struct Note {
+    pub by: str,
+    pub action: str,
+    pub target: str,
+    pub detail: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub request: Option<str>,
+}
+
+pub const Note.PATH: str = "/admin/note"
+impl fragment.cell.registry.calls.Call<fragment.cell.error.Nothing> for Note {
+    fn path(_c: Self) -> str { Note.PATH }
+    fn checked(_c: Self, move answer: fragment.cell.error.Nothing) -> fragment.cell.error.Nothing fails { fragment.cell.error.CellError } { answer }
+}

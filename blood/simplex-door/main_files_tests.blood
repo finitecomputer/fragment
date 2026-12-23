@@ -1,0 +1,382 @@
+/// The runner's tests of files, each way.
+namespace fragment.simplex_door
+
+/// A message of the person's that carries file `file` (`kind`, `size`
+/// bytes; received whole already at `path`, when it is).
+priv fn carrying(item: i64, kind: str, file: i64, size: u64, path: Option<str>) -> fragment.bridge.simplex.link.Inbound {
+    fragment.bridge.simplex.link.Inbound { id: "s$item", kind: kind.clone(), text: "", at: "2026-11-24T00:00:00Z", item, file: .Some(fragment.bridge.simplex.wire.FileRef { id: file, name: "memo.m4a", size, path: path.clone() }) }
+}
+
+priv fn worded(item: i64, text: str) -> fragment.bridge.simplex.link.Inbound {
+    fragment.bridge.simplex.link.Inbound { id: "s$item", kind: "text", text: text.clone(), at: "2026-11-24T00:00:00Z", item, file: .None }
+}
+
+priv fn said_of(mut r: Runner, resp: std.json.Value) needs { bridge.All } {
+    r.frame(std.json.encode(js.obj([("resp", js.of(resp))])))
+}
+
+priv fn rcv_file(kind: str, file: i64, path: str) -> std.json.Value {
+    js.obj([
+        ("type", js.of(kind)),
+        ("chatItem", js.obj([
+            ("chatItem", js.obj([("file", js.obj([("fileId", js.of(file)), ("fileSource", js.obj([("filePath", js.of(path))]))]))])),
+        ])),
+    ])
+}
+
+priv fn snd_file(kind: str, file: i64) -> std.json.Value {
+    js.obj([
+        ("type", js.of(kind)),
+        ("fileTransferMeta", js.obj([
+            ("fileId", js.of(file)),
+            ("fileName", js.text("notes.bin")),
+            ("filePath", js.text("/x")),
+            ("fileSize", js.of(9i64)),
+            ("chunkSize", js.of(9i64)),
+            ("cancelled", js.yes(false)),
+        ])),
+    ])
+}
+
+/// The core's answer to a file's send: the item it made, its file `file`.
+priv fn sent_file(corr: u64, file: i64) -> str {
+    let info = js.obj([("type", js.text("direct")), ("contact", js.obj([("contactId", js.of(3i64))]))])
+    let it = item(950 + corr.to_i64(), false, "")
+    js.set(mut it, ["file"], js.obj([
+        ("fileId", js.of(file)),
+        ("fileName", js.text("notes.bin")),
+        ("fileSize", js.of(9i64)),
+        ("fileStatus", js.obj([("type", js.text("sndStored"))])),
+    ]))
+    std.json.encode(js.obj([
+        ("corrId", js.of("$corr")),
+        ("resp", js.obj([
+            ("type", js.text("newChatItems")),
+            ("chatItems", js.list([js.obj([("chatInfo", js.of(info)), ("chatItem", js.of(it))])])),
+        ])),
+    ]))
+}
+
+priv fn file(sha: str) -> fragment.simplex_door.door.File {
+    fragment.simplex_door.door.File { sha256: std.text.repeat(sha, 64), name: "notes.bin", media_type: "application/octet-stream", size: 9 }
+}
+
+/// A reply's file as `files.fetch` would have copied it, in folder `n`.
+priv fn copy(r: Runner, n: str, name: str) -> str needs { bridge.All } {
+    let folder = paths.join(paths.join(r.dir, fragment.bridge.simplex.run.OUT_DIR), n)
+    base.sure((try files.create_dir_all(folder)), "a folder")
+    let p = paths.join(folder, name)
+    base.sure((try files.write_text(p, "123456789")), "a file")
+    p
+}
+
+/// Goal (S1): its owner's file is received, given to its door, and its
+/// message delivered naming it, in order: the word after it waits; its
+/// description ready asks again; a file past SimpleX's bound here, one
+/// that fails, one its door refuses and one waited for past
+/// `FILE_WAIT_MS` (its receiving cancelled) each go as a note in their
+/// message's text; one its door did not take now is given again; one
+/// received whole before (a catch-up's) is given at once. Method: a
+/// scripted core, its events in turn, the door's answers handed in.
+test "an owners file is received given and delivered in order" {
+    provide { bridge.Host } {
+        let (r, writes) = scripted("receive", true)
+        r.page = [carrying(10, "voice", 5, 300_000, .None), worded(11, "after the memo")]
+        r.deliver(clock.now())
+        let asked = asked_since(writes)
+        assert asked.map({ x => x.1.clone() }) == ["/freceive 5"]
+        assert !r.delivering // its message waits for its file
+        said_of(mut r, rcv_file("rcvFileDescrReady", 5, ""))
+        assert asked_since(writes).map({ x => x.1.clone() }) == ["/freceive 5"] // its description ready: asked again
+        said_of(mut r, rcv_file("rcvFileComplete", 9, "other.m4a"))
+        assert (r.receipt is .Some(x) && x.state is .Receiving { .. }) // another file's end is not its
+        said_of(mut r, rcv_file("rcvFileComplete", 5, "memo.m4a"))
+        r.deliver(clock.now())
+        assert (r.receipt is .Some(x) && x.state is .Giving { path, .. } && path.ends_with("files/memo.m4a")) // {:?}
+        assert !r.delivering
+        // its door did not take it now: given again later, never noted
+        r.given(10, .Err(fragment.simplex_door.files.NotGiven.Later("503: full")))
+        assert (r.receipt is .Some(x) && x.state is .Whole { .. }) && r.delivery_at.is_some()
+        r.delivery_at = .None
+        r.deliver(clock.now())
+        assert (r.receipt is .Some(x) && x.state is .Giving { .. })
+        let f = fragment.simplex_door.door.File { sha256: std.text.repeat("a", 64), name: "memo.m4a", media_type: "audio/mp4", size: 300_000 }
+        r.given(10, .Ok(f.clone()))
+        r.deliver(clock.now())
+        assert r.delivering // its file given: its message goes
+        let front = r.page[0].clone()
+        let d = js.of(fragment.simplex_door.door.Delivery.of(front, .Some(f), .None))
+        assert js.at(js.at(d, "file"), "sha256") == js.of(std.text.repeat("a", 64))
+        assert js.at(js.at(d, "file"), "type") == js.text("audio/mp4") && js.at(d, "text") == js.text("")
+        r.on(Msg.Delivered { item: 10, mark: 1 })
+        assert r.receipt.is_none()
+        assert r.page[0].item == 11 // the word after it, next
+        put_away(move r, move writes)
+
+        // too large: its note, nothing asked
+        let (r, writes) = scripted("receive-large", true)
+        r.page = [carrying(20, "image", 6, fragment.bridge.simplex.run.FILE_BYTES_MAX + 1, .None)]
+        r.deliver(clock.now())
+        assert asked_since(writes).is_empty() && r.delivering
+        assert (r.receipt is .Some(x) && x.state is .Noted(n) && n.contains("a photo") && n.contains("too large"))
+        let front = r.page[0].clone()
+        let note = if r.receipt is .Some(x) && x.state is .Noted(n) { n.clone() } else { "" }
+        assert js.at(js.of(fragment.simplex_door.door.Delivery.of(front, .None, .Some(note.clone()))), "text") == js.of(note) // its message's text is its note
+
+        // failed, refused, and late
+        for how in ["failed", "refused", "late"] {
+            let (r, writes) = scripted("receive-$how", true)
+            r.page = [carrying(30, "voice", 7, 1_000, .None)]
+            r.deliver(clock.now())
+            asked_since(writes)
+            match how {
+                "failed" => said_of(mut r, rcv_file("rcvFileError", 7, "")),
+                "refused" => {
+                    said_of(mut r, rcv_file("rcvFileComplete", 7, "memo.m4a"))
+                    r.deliver(clock.now())
+                    r.given(30, .Err(fragment.simplex_door.files.NotGiven.Refused("400")))
+                }
+                _ => {
+                    r.born -= os.ms(fragment.bridge.simplex.run.FILE_WAIT_MS + 1).to_i64()
+                    r.tick()
+                    assert asked_since(writes).map({ x => x.1.clone() }) == ["/fcancel 7"] // its receiving cancelled
+                }
+            }
+            assert (r.receipt is .Some(x) && x.state is .Noted(n) && n.contains("a voice message") && n.contains("did not arrive")) // {how}: {:?}
+            r.deliver(clock.now())
+            assert r.delivering // {how}: delivered with its note
+            put_away(move r, move writes)
+        }
+        put_away(move r, move writes)
+
+        // received whole before (a start's catch-up): given at once
+        let (r, writes) = scripted("receive-whole", true)
+        r.page = [carrying(40, "voice", 8, 1_000, .Some("memo.m4a"))]
+        r.deliver(clock.now())
+        assert asked_since(writes).is_empty() // nothing asked of the core
+        assert (r.receipt is .Some(x) && x.state is .Giving { .. })
+        put_away(move r, move writes)
+    }
+}
+
+/// Goal (S1): a reply's files go after its text, the reply done only
+/// once the core took each; one that cannot go is said so in its place;
+/// an upload that fails, or passes `SEND_WAIT_MS` (cancelled), is said
+/// so and its copy let go; a reply's text said survives a restart (its
+/// files sent then, its text never again); a reply with files and no
+/// words is taken. Method: a scripted core, the door's reads handed in.
+test "a replys files go after its text" {
+    provide { bridge.Host } {
+        let (r, writes) = scripted("files-out", true)
+        let res = r.asked(Asked.Reply { key: "chat:1", text: "here", files: [file("a"), file("b")], mark: 1 })
+        assert res.status == 202
+        let text = asked_since(writes)
+        assert text.len() == 1 // its text first: {text:?}
+        r.frame(sent_ok(text[0].0))
+        assert r.kept.replies[0].said // its text said, its files next
+        assert reply_ask(mut r, "chat:1", 2).0 == 202 // not done before its files
+        // its files read: one copied, one that does not go (its note)
+        let out = paths.join(paths.join(r.dir, fragment.bridge.simplex.run.OUT_DIR), "1-0")
+        base.sure((try files.create_dir_all(out)), "a folder")
+        base.sure((try files.write_text(paths.join(out, "notes.bin"), "123456789")), "a file")
+        r.outgoing = .Some(Outgoing { key: "chat:1", at: .None, asked: .None })
+        r.fetched("chat:1", .Ok([fragment.simplex_door.files.Fetched.Copied { path: paths.join(out, "notes.bin"), kind: fragment.bridge.simplex.wire.Kind.File }, fragment.simplex_door.files.Fetched.Kept("an image")]))
+        let asked = asked_since(writes)
+        assert asked.len() == 2 // {asked:?}
+        assert asked[0].1.starts_with("/_send @3 json") && asked[0].1.contains("notes.bin") // {asked:?}
+        assert asked[1].1.contains("(I sent an image, in our chat.)") // {asked:?}
+        assert reply_ask(mut r, "chat:1", 3).0 == 202 // not done before the core took its file
+        r.frame(sent_file(asked[0].0, 44))
+        assert reply_ask(mut r, "chat:1", 4) == (200, "{\"done\":true}") // done once the core took each
+        assert r.kept.sending.keys() == [44] // its upload watched
+        // its upload failed: said so, its copy let go
+        said_of(mut r, snd_file("sndFileError", 44))
+        assert r.kept.sending.is_empty() && !files.exists(out) // forgotten, its copy let go
+        assert asked_since(writes).any({ x => x.1.contains("A file I sent didn't arrive here") }) // said so
+        put_away(move r, move writes)
+
+        // an upload past SEND_WAIT_MS: cancelled, said so
+        let (r, writes) = scripted("files-late", true)
+        r.kept.sending.insert(45, Upload { folder: "1-9", kind: fragment.bridge.simplex.wire.Kind.Image, contact: 3 })
+        r.sends.insert(45, 0)
+        r.born -= os.ms(fragment.bridge.simplex.run.SEND_WAIT_MS + 1).to_i64()
+        r.tick()
+        let asked = asked_since(writes)
+        assert asked.any({ x => x.1 == "/fcancel 45" }) && asked.any({ x => x.1.contains("An image I sent didn't arrive here") }) // {asked:?}
+        assert r.kept.sending.is_empty()
+        put_away(move r, move writes)
+
+        // a reply of files alone; its text said survives a restart
+        let (r, writes) = scripted("files-only", true)
+        assert r.asked(Asked.Reply { key: "chat:2", text: "", files: [file("c")], mark: 1 }).status == 202
+        assert asked_since(writes).is_empty() // no words to send: its file is read first
+        assert (r.outgoing is .Some(o) && o.key == "chat:2") // its file being read
+        let said = r.kept.replies[0].clone()
+        said.said = true
+        let back = base.sure((try js.decode<Reply>(std.json.encode(said))), "a reply")
+        assert back == said // a reply's files and its text said are in every save
+        let old = base.sure((try js.decode<Reply>("{\"key\":\"k\",\"text\":\"t\",\"contact\":3}")), "a reply")
+        assert old.files.is_empty() && !old.said // an older save's reply: text alone
+        // its link ended: its files' read let go of
+        r.kept.link.phase = fragment.bridge.simplex.link.Phase.Off
+        r.apply(fragment.bridge.simplex.link.Input.Resync)
+        r.end_replies()
+        assert r.outgoing.is_none() && r.kept.replies.is_empty()
+        r.fetched("chat:2", .Ok([]))
+        put_away(move r, move writes)
+    }
+}
+
+/// Goal (Codex's review of S1): what a restart or a new disk meets
+/// loses no file and repeats none. No save is taken while its core may
+/// hold a file its door does not (a save from then, on a new disk,
+/// finds it received and gone), nor does a planned stop end the core
+/// before that; a file its door keeps refusing is noted once
+/// `FILE_WAIT_MS` passes, so the messages after it go on; a reply's
+/// file the core took is no longer its reply's (a restart sends only
+/// the rest); a link out of step while its files are read sends none
+/// and reads them again later, nothing noted; and an upload's failure
+/// is told only to the contact it was for. Method: a scripted core.
+test "files survive restarts and relinks" {
+    provide { bridge.Host } {
+        // saves held while a file is received and not yet its door's
+        let (r, writes) = scripted("held", true)
+        r.page = [carrying(50, "voice", 9, 1_000, .None)]
+        r.deliver(clock.now())
+        asked_since(writes)
+        r.due.changed(0)
+        // its save due: past the debounce and the gap
+        let due = os.ms(fragment.simplex_door.save.DEBOUNCE_MS + fragment.simplex_door.save.GAP_MS_MIN)
+        r.born -= due.to_i64()
+        r.tick()
+        assert !r.saving // no save while it is received
+        said_of(mut r, rcv_file("rcvFileComplete", 9, "memo.m4a"))
+        r.tick()
+        assert !r.saving // nor while it is given to its door
+        r.given(50, .Ok(fragment.simplex_door.door.File { sha256: std.text.repeat("e", 64), name: "memo.m4a", media_type: "audio/mp4", size: 1_000 }))
+        r.born -= due.to_i64()
+        r.tick()
+        assert r.saving // its door holds it: saved
+        put_away(move r, move writes)
+
+        // a door that keeps refusing it: noted once FILE_WAIT_MS passes
+        let (r, writes) = scripted("refusing", true)
+        r.page = [carrying(51, "image", 10, 1_000, .Some("cat.jpg"))]
+        r.deliver(clock.now())
+        asked_since(writes)
+        r.given(51, .Err(fragment.simplex_door.files.NotGiven.Later("503: files_full")))
+        assert (r.receipt is .Some(x) && x.state is .Whole { .. }) // given again later
+        let cat = paths.join(r.dir, "files/cat.jpg")
+        base.edit(mut r.receipt, { mut x => x.state = fragment.simplex_door.files.Got.Giving { path: cat.clone(), since: 0 } })
+        r.born -= os.ms(fragment.bridge.simplex.run.FILE_WAIT_MS + 1).to_i64()
+        r.given(51, .Err(fragment.simplex_door.files.NotGiven.Later("503: files_full")))
+        assert (r.receipt is .Some(x) && x.state is .Noted(n) && n.contains("a photo")) // {:?}
+        put_away(move r, move writes)
+
+        // a reply's files one at a time: a restart sends only the rest
+        let (r, writes) = scripted("progress", true)
+        r.asked(Asked.Reply { key: "chat:3", text: "", files: [file("a"), file("b")], mark: 1 })
+        r.outgoing = .Some(Outgoing { key: "chat:3", at: .None, asked: .None })
+        r.fetched("chat:3", .Ok([fragment.simplex_door.files.Fetched.Copied { path: copy(r, "1-0", "notes.bin"), kind: fragment.bridge.simplex.wire.Kind.File }, fragment.simplex_door.files.Fetched.Copied { path: copy(r, "1-1", "notes.bin"), kind: fragment.bridge.simplex.wire.Kind.File }]))
+        let sends = asked_since(writes)
+        assert sends.len() == 2
+        r.frame(sent_file(sends[0].0, 60))
+        let saved = again(r.kept)
+        assert saved.replies[0].files == [file("b")] // the file the core took is no longer its reply's, in its save
+        assert base.must(saved.sending.get(60), "watched") == Upload { folder: "1-0", kind: fragment.bridge.simplex.wire.Kind.File, contact: 3 }
+        r.frame(sent_file(sends[1].0, 61))
+        assert r.kept.replies.is_empty() && r.kept.replied.contains("chat:3") // done once both were taken
+        put_away(move r, move writes)
+
+        // a link out of step while its files are read: none sent, none noted, read again
+        let (r, writes) = scripted("out-of-step", true)
+        r.asked(Asked.Reply { key: "chat:4", text: "", files: [file("c")], mark: 1 })
+        r.outgoing = .Some(Outgoing { key: "chat:4", at: .None, asked: .None })
+        r.kept.link.syncing = true
+        let p = copy(r, "1-2", "notes.bin")
+        r.fetched("chat:4", .Ok([fragment.simplex_door.files.Fetched.Copied { path: p.clone(), kind: fragment.bridge.simplex.wire.Kind.File }]))
+        assert asked_since(writes).is_empty() // nothing sent, no note
+        assert r.outgoing.is_none() && !files.exists(p) // its copy let go, to read again
+        assert r.kept.replies[0].files == [file("c")] // still its reply's
+        put_away(move r, move writes)
+
+        // an upload's failure told only to the contact it was for
+        let (r, writes) = scripted("relinked", true)
+        r.kept.sending.insert(62, Upload { folder: "1-3", kind: fragment.bridge.simplex.wire.Kind.File, contact: 3 })
+        r.sends.insert(62, 0)
+        r.send_ended(62, false)
+        assert asked_since(writes).any({ x => x.1.contains("A file I sent didn't arrive here") }) // told its own contact
+        r.kept.sending.insert(63, Upload { folder: "1-4", kind: fragment.bridge.simplex.wire.Kind.File, contact: 3 })
+        r.sends.insert(63, 0)
+        r.kept.link.phase = fragment.bridge.simplex.link.Phase.Linked { contact: 4, name: "someone else" }
+        r.end_replies()
+        assert r.kept.sending.is_empty() && r.sends.is_empty() // another contact's link: the upload forgotten
+        said_of(mut r, snd_file("sndFileError", 63))
+        assert asked_since(writes).is_empty() // its late end tells the new contact nothing
+        put_away(move r, move writes)
+    }
+}
+
+/// Goal (Codex's fix check of S1): no receive begins while a save
+/// copies the databases; a file its door holds is carried by a later
+/// life whose disk lost the core's copy, never noted; a planned stop
+/// gives a file received whole before its core ends; and a reply's two
+/// files of the same bytes under two names are each its own. Method: a
+/// scripted core.
+test "a file its door holds is never lost" {
+    provide { bridge.Host } {
+        // a save copying: the receive waits for it
+        let (r, writes) = scripted("saving", true)
+        r.page = [carrying(70, "voice", 11, 1_000, .None)]
+        r.saving = true
+        r.deliver(clock.now())
+        assert asked_since(writes).is_empty() && r.receipt.is_none() // nothing asked while a save copies
+        r.saving = false
+        r.deliver(clock.now())
+        assert asked_since(writes).map({ x => x.1.clone() }) == ["/freceive 11"]
+
+        // given, then a new disk: the core's copy gone, its door's carried
+        let held = fragment.simplex_door.door.File { sha256: std.text.repeat("f", 64), name: "memo.m4a", media_type: "audio/mp4", size: 1_000 }
+        put_away(move r, move writes)
+        let (r, writes) = scripted("given", true)
+        r.page = [carrying(71, "voice", 12, 1_000, .Some("memo.m4a"))]
+        r.deliver(clock.now())
+        asked_since(writes)
+        r.given(71, .Ok(held.clone()))
+        let saved = again(r.kept)
+        assert saved.given == .Some((71, held.clone())) // its save says its door holds it
+        put_away(move r, move writes)
+        let (r, writes) = scripted("new-disk", true)
+        r.kept = saved
+        r.page = [carrying(71, "voice", 12, 1_000, .Some("memo.m4a"))]
+        r.deliver(clock.now())
+        assert asked_since(writes).is_empty() && r.delivering // delivered at once
+        assert (r.receipt is .Some(x) && x.state is .Carried { file, .. } && file == held) // carried as its door holds it, never noted: {:?}
+        r.on(Msg.Delivered { item: 71, mark: 1 })
+        assert r.kept.given == .None // delivered: let go
+        put_away(move r, move writes)
+
+        // a planned stop gives a file received whole
+        let (r, writes) = scripted("stopping", true)
+        r.page = [carrying(72, "voice", 13, 1_000, .None)]
+        r.deliver(clock.now())
+        asked_since(writes)
+        said_of(mut r, rcv_file("rcvFileComplete", 13, "memo.m4a"))
+        r.begin_stop("sigterm")
+        r.tick()
+        assert (r.receipt is .Some(x) && x.state is .Giving { .. }) // given before its core ends: {:?}
+        assert r.core_stop.is_none() // its core not yet asked to end
+        put_away(move r, move writes)
+
+        // two files of the same bytes, two names: each its own
+        let (r, writes) = scripted("twins", true)
+        let (x, y) = (fragment.simplex_door.door.File { name: "x.bin", ..file("a") }, fragment.simplex_door.door.File { name: "y.bin", ..file("a") })
+        r.asked(Asked.Reply { key: "chat:5", text: "", files: [x.clone(), y.clone()], mark: 1 })
+        r.outgoing = .Some(Outgoing { key: "chat:5", at: .None, asked: .None })
+        r.fetched("chat:5", .Ok([fragment.simplex_door.files.Fetched.Copied { path: copy(r, "1-7", "x.bin"), kind: fragment.bridge.simplex.wire.Kind.File }, fragment.simplex_door.files.Fetched.Copied { path: copy(r, "1-8", "y.bin"), kind: fragment.bridge.simplex.wire.Kind.File }]))
+        let sends = asked_since(writes)
+        r.frame(sent_file(sends[1].0, 80))
+        assert r.kept.replies[0].files == [x] // the one the core took, by its name too
+        put_away(move r, move writes)
+    }
+}

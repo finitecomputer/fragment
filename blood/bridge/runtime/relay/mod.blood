@@ -1,0 +1,1864 @@
+/// The `relay` runtime: the bridge as Hermes' Relay connector (decision 21;
+/// the wire in `wire`). Hermes' one multiplexed gateway dials
+/// `ws://<listen>/relay` with its token; the bridge hands it each turn as an
+/// inbound message routed to the agent's profile, and turns what Hermes
+/// sends back into the bridge's runtime events:
+///
+/// - a reply streams as `draft` frames, then arrives as a `send` that
+///   answers the turn's message: a reply part;
+/// - a step is a tool call's end, which our image's plugin says on the
+///   activity socket (`activity_connection`); progress text is none;
+/// - a call the model asked for is its intent (`turn.call`), which the
+///   plugin says on that socket before Hermes runs any call of the
+///   response (Hermes' `post_api_request`);
+/// - a helper (a delegated child) is said beside its work's `working` as
+///   it starts and stops (Hermes' `subagent_start`, `subagent_stop`):
+///   `Event::Child`, its start naming its turn, its end only the child;
+/// - a `send` answering nothing that starts with a notice glyph (`💾`,
+///   `⚠️`, `⏳`, …: `wire::NOTICES`) is a notice (`Event::Notice`), with a
+///   turn running or not (its review comes after its turn's `✅`);
+/// - the model's text beside a tool call arrives as a reply too (Hermes
+///   ends a draft segment at every tool boundary with such a `send`), and is
+///   one, whole: the engine posts it before the step that follows (Paul,
+///   2026-10-24: everything the agent says is a reply in the chat). The
+///   two sockets keep no order between them: a step that reaches the bridge
+///   while those words still stream waits for them (at most
+///   `limits::STEP_HOLD_MS`), so they post before it; words that come after
+///   a step that had none are its, late, or the turn's next, and another
+///   reply after them says which (`Inflight::late_reply`); and while a
+///   reply's image links are fetched, everything of its turn after it (its
+///   steps, a later reply, a card, a file, its end) waits in order, so the
+///   reply keeps its files and no later part is sealed out of turn
+///   (`Inflight::queue`);
+/// - an approval is a `prompt` frame; the owner's answer goes back as an
+///   inbound `prompt_response`, at once, mid-turn;
+/// - a question to answer in words (an open `clarify`, `❓ …`, or the
+///   `✏️ Type your answer:` after "Other") is a `send`: a reply part, and
+///   the turn asks (`Event::Asked`); the asker's next message comes back as
+///   an inbound in the same chat at once (`Command::Tell`), which Hermes'
+///   clarify intercept takes as the answer mid-turn; files sent with it
+///   come as lines of its words (the driver's), as the clarify takes words
+///   alone, and its audio as its media too, which Hermes transcribes and
+///   answers the clarify with (its `_prepare_clarify_reply_text`: a voice
+///   memo's words are the answer, and one it hears nothing in leaves the
+///   question open). A clarify card's owner's message is its "Other" with those
+///   words (`Command::Answer`): the answer, then the words, a voice memo's
+///   heard as a question's are. A Stop while it asks,
+///   or while a clarify's card of choices is open, interrupts, then answers
+///   `skip` (`wire::STOP_WORDS`) so the waiting clarify lets go;
+/// - `👀` on, then off as the turn ends, then `✅` or `❌` (Hermes'
+///   processing hooks; Relay has no other end): a turn ends at its `❌`, at
+///   its `✅` once it said something, and, stopped, at its `👀` off (a
+///   cancelled bracket gets neither). A message Hermes took while its
+///   gateway was starting is bracketed twice, first empty (queued behind
+///   its startup restore, then run): that `✅` ends nothing, and Hermes
+///   ends no person's turn without saying something. No clock: a bracket
+///   that never ends is the engine's idle bound's;
+/// - a routine whose model answers exactly `[SILENT]` (nothing to tell)
+///   says nothing: Hermes' warning in its place (`wire::UNEXPECTED_SILENCE`,
+///   sent for every Relay message, as none says it needs no reply) is
+///   dropped for a routine's turn alone, and ends it as its words would; a
+///   person's message answered so gets it, as Hermes says it;
+/// - a file is uploaded to `/relay/media`, then sent by `send_media`, or
+///   sent by a URL of its provider's, which the bridge fetches (`fetch`),
+///   answering once it has it; a reply's image links (which Hermes sends as
+///   images only from a reply it did not stream) are fetched too, and are
+///   the reply's files, its end waiting for them; a message's attachments
+///   are re-hosted at `/relay/media/<id>`;
+/// - a command of the menu (`menu`) is said as it is: a turn's text
+///   (`TurnStart::command`), or beside the running turn
+///   (`Command::Aside`: `/steer`, `/btw`), whose answers (a `send`
+///   answering it, a side question's `💬 /btw: …` after) are messages of
+///   their own (`Event::Say`), never the running turn's;
+/// - a message quoting another carries Hermes' quoted reply.
+///
+/// Every inbound is kept until Hermes acks it and handed again on its next
+/// dial (Hermes drops one it saw, by message id), but a stopped turn's: one
+/// stopped or let go before Hermes took it is never handed again. A new
+/// dial replaces the one before.
+namespace fragment.bridge.runtime.relay
+
+/// Files kept for Hermes (uploads and re-hosted attachments), at most; past
+/// it the oldest go.
+pub const MEDIA_KEPT_MAX: u64 = 256
+/// Messages of a turn that are no reply (a notice, "Other"'s ask for
+/// words, its progress) that the bridge remembers, at most (only so their
+/// edits change nothing).
+pub const TAKEN_KEPT_MAX: u64 = 64
+/// Commands said beside a turn (`Command::Aside`) whose answers the bridge
+/// still knows, at most: the oldest go (Hermes answers one at once).
+pub const ASIDES_KEPT_MAX: u64 = 64
+
+pub struct RelayConfig {
+    /// Where Hermes dials (`GATEWAY_RELAY_URL` is `http://<listen>`).
+    pub listen: std.sys.SocketAddr,
+    /// `GATEWAY_RELAY_ID` and `GATEWAY_RELAY_SECRET`, the same on both sides.
+    pub gateway_id: str,
+    pub secret: str,
+    /// Where uploads land (scratch, not `/data`), and its bytes at most
+    /// (`limits::SCRATCH_MAX_BYTES`; a test's fewer).
+    pub media_dir: str,
+    pub media_max_bytes: u64,
+    /// A file sent by URL may come over plain http from a local address (a
+    /// test's fake server; `BRIDGE_MEDIA_LOCAL=allow`).
+    pub media_local: bool,
+    /// Hermes' home (`HERMES_HOME`): each agent's profile there is its
+    /// memory of its chats (`Runtime::memory`). None: a test's Hermes that
+    /// keeps none.
+    pub home: Option<str>,
+}
+
+pub struct Relay {
+    pub config: RelayConfig,
+    /// Its port, already bound to `config.listen` (the bridge's start binds
+    /// it): a port picked and let go before a bind may be another's by
+    /// then, so the relay binds nothing itself.
+    pub listener: net.Listener,
+}
+
+/// A file Hermes may fetch, or one it uploaded. One it uploaded (or that
+/// was fetched for it) is pinned (`LocalFile::pin`) while the table keeps
+/// it, Hermes may send it yet, and while any reply it was sent with is not
+/// posted. A message's file is its turn's (the driver's).
+priv struct Media {
+    file: fragment.bridge.runtime.LocalFile,
+}
+
+priv struct MediaTable {
+    by_id: sorted.Map<str, Media>,
+    order: Vec<str>,
+    uploads: u64,
+}
+
+/// One more use of a file, where Rust clones its pin's `Arc`: each `InUse`
+/// counts by itself here, and each is dropped once.
+priv fn again(file: fragment.bridge.runtime.LocalFile) -> fragment.bridge.runtime.LocalFile needs { bridge.All } {
+    if file.pin.v0.is_none() {
+        return file.clone()
+    }
+    fragment.bridge.runtime.LocalFile { pin: fragment.bridge.runtime.Kept { v0: .Some(fragment.bridge.scratch.InUse.new([file.path.clone()])) }, ..file.clone() }
+}
+
+/// And where Rust drops it. (An event's file is the driver's to let go.)
+priv fn let_go(file: fragment.bridge.runtime.LocalFile) needs { bridge.All } {
+    if file.pin.v0 is .Some(used) {
+        let used = used.clone()
+        used.drop()
+    }
+}
+
+priv fn MediaTable.insert(mut me: MediaTable, move id: str, move m: Media) needs { bridge.All } {
+    match me.by_id.insert(id.clone(), m) {
+        .Some(old) => let_go(old.file),
+        .None => me.order.push(id),
+    }
+    // bounded by MEDIA_KEPT_MAX: each pass lets one go (its file then
+    // goes when its scratch needs the room, unless a post still uses it)
+    while me.order.len() > MEDIA_KEPT_MAX {
+        let old = base.sure((try me.order.remove(0)), "past the most kept")
+        if me.by_id.remove(old) is .Some(m) {
+            let_go(m.file)
+        }
+    }
+}
+
+/// Lets the oldest upload go, for room: whether there was one.
+priv fn MediaTable.let_go_oldest_upload(mut me: MediaTable) -> bool needs { bridge.All } {
+    let .Some(at) = me.order.find_index({ id => id.starts_with("up-") }) else { return false }
+    let id = base.sure((try me.order.remove(at)), "just found")
+    if me.by_id.remove(id) is .Some(m) {
+        let_go(m.file)
+    }
+    true
+}
+
+/// The next upload's id.
+priv fn next_upload(media: std.sync.Shared<std.sync.Mutex<MediaTable>>) -> str {
+    std.sync.Shared.with_mutex(media, { mut t => {
+        t.uploads += 1
+        "up-${t.uploads}"
+    } })
+}
+
+/// Room in the relay's scratch for `size` bytes as `name`: its oldest
+/// uploads let go while it is full of those in use (bounded by the table).
+priv fn room(media: std.sync.Shared<std.sync.Mutex<MediaTable>>, scratch: fragment.bridge.scratch.Scratch, name: str, size: u64) -> fragment.bridge.scratch.Reservation needs { bridge.All } fails { fragment.bridge.scratch.NoRoom } {
+    // bounded by MEDIA_KEPT_MAX: each pass lets one upload go, or ends
+    loop {
+        match move (try scratch.reserve(name, size)) {
+            .Ok(r) => return move r,
+            .Err(e) => {
+                let full = e is .Full { .. }
+                if !full || !std.sync.Shared.with_mutex(media, { mut t => t.let_go_oldest_upload() }) {
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+/// What the connections tell the runtime's loop, and a file sent by URL
+/// once fetched (or refused): the answer to `request` on `conn`.
+priv enum Wire {
+    /// Children run on `conn` (or none do), and a helper started or ended
+    /// beside it (`wire::activity_child`).
+    Activity { conn: u64, working: bool, child: Option<(str, fragment.bridge.runtime.ChildChange)> },
+    Call { turn: str, call: fragment.bridge.records.Call },
+    Tool { turn: str, step: fragment.bridge.records.Step },
+    Connected { dial: Dial },
+    Frame { conn: u64, text: str },
+    Closed { conn: u64 },
+    Fetched { conn: u64, request: str, chat: str, caption: str, file: Result<fragment.bridge.runtime.LocalFile, str> },
+    /// One of a reply's image links (its markdown, `link`), fetched or not.
+    Pictured { turn: str, part: u32, link: str, file: Result<fragment.bridge.runtime.LocalFile, str> },
+}
+
+/// One nobody took: what it holds goes with it.
+priv fn Wire.free(move me: Wire) needs { bridge.All } {
+    match move me {
+        .Connected { dial } => dial.free(),
+        .Fetched { file, .. } => if file is .Ok(f) { let_go(f) },
+        .Pictured { file, .. } => if file is .Ok(f) { let_go(f) },
+        .Activity { .. } => {}
+        .Call { .. } => {}
+        .Tool { .. } => {}
+        .Frame { .. } => {}
+        .Closed { .. } => {}
+    }
+}
+
+/// Tells the loop, if it still runs.
+priv fn told(wire_tx: chan.Queue<Wire>, move w: Wire) -> bool needs { bridge.All } {
+    match move wire_tx.put(move w) {
+        .Some(back) => {
+            back.free()
+            false
+        }
+        .None => true,
+    }
+}
+
+/// Hermes' dial, as the loop holds it: its number, and what its writer
+/// sends.
+priv struct Dial {
+    conn: u64,
+    tx: chan.Queue<wsock.Message>,
+}
+
+/// Its writer sends what it has, then ends.
+priv fn Dial.free(move me: Dial) {
+    let Dial { tx, .. } = move me
+    tx.close()
+    tx.free()
+}
+
+/// A file fetched apart from the loop (what Rust gives `tokio::spawn`),
+/// which hears of it as `Wire::Fetched` or `Wire::Pictured`.
+priv enum Fetch {
+    Sent { conn: u64, request: str, chat: str, url: str, caption: str, filename: Option<str> },
+    Picture { turn: str, part: u32, link: str, url: str },
+}
+
+/// Files fetched at once, at most: a reply may name any number of images,
+/// each a thread here (the Rust gives each a task, with no bound). The
+/// next begins as one ends, in the order they were asked.
+priv const FETCHES_AT_ONCE: u64 = 16
+
+/// The fetches: those under way, and those that wait for one to end.
+priv struct Fetches { jobs: task.Jobs<Fetch>, line: std.sync.Shared<std.sync.Mutex<FetchLine>> }
+
+priv struct FetchLine { waiting: Vec<Fetch>, under_way: u64 }
+
+priv fn Fetches.new() -> Fetches {
+    Fetches { jobs: task.Jobs.new<Fetch>(), line: std.sync.Shared.new_mutex(FetchLine { waiting: [], under_way: 0 }) }
+}
+
+priv fn Fetches.share(me: Fetches) -> Fetches {
+    Fetches { jobs: me.jobs.share(), line: me.line.share() }
+}
+
+priv fn Fetches.free(move me: Fetches) {
+    let Fetches { jobs, line } = move me
+    jobs.free()
+    std.sync.Shared.release_mutex(move line)
+}
+
+priv fn Fetches.go(me: Fetches, f: Fetch) needs { bridge.All } {
+    let waits = me.line.with_mutex({ mut l => {
+        l.waiting.push(f.clone())
+        l.waiting.len() > 1 || l.under_way >= FETCHES_AT_ONCE
+    } })
+    if waits {
+        fragment.bridge.log.event("relay.fetch_waits", js.obj([("at_once", js.of(FETCHES_AT_ONCE))]))
+    }
+    me.next()
+}
+
+/// One of them over: the next begins.
+priv fn Fetches.over(me: Fetches) {
+    me.line.with_mutex({ mut l => { l.under_way -= 1 } })
+    me.next()
+}
+
+priv fn Fetches.next(me: Fetches) {
+    let next: Option<Fetch> = me.line.with_mutex({ mut l => {
+        if l.under_way >= FETCHES_AT_ONCE || l.waiting.is_empty() {
+            return .None
+        }
+        l.under_way += 1
+        (try l.waiting.remove(0)).ok()
+    } })
+    if next is .Some(f) {
+        me.jobs.go(f.clone())
+    }
+}
+
+priv fn Fetch.run(me: Fetch, cfg: RelayConfig, media: std.sync.Shared<std.sync.Mutex<MediaTable>>, scratch: fragment.bridge.scratch.Scratch, wire_tx: chan.Queue<Wire>) needs { bridge.All } {
+    match me {
+        .Sent { conn, request, chat, url, caption, filename } => {
+            let file = fetched_and_kept(url, filename, cfg, media, scratch)
+            let (size, why) = match file {
+                .Ok(f) => (f.size, Option<str>.None),
+                .Err(e) => (0u64, Option.Some(e.clone())),
+            }
+            fragment.bridge.log.event("relay.fetched", js.obj([("chat", js.of(chat)), ("ok", js.of(file.is_ok())), ("size", js.of(size)), ("why", js.of(why))]))
+            let _ = told(wire_tx, Wire.Fetched { conn: conn, request: request.clone(), chat: chat.clone(), caption: caption.clone(), file })
+        }
+        .Picture { turn, part, link, url } => {
+            let file = fetched_and_kept(url, .None, cfg, media, scratch)
+            let why = match file {
+                .Ok(_) => Option<str>.None,
+                .Err(e) => Option.Some(e.clone()),
+            }
+            fragment.bridge.log.event("relay.pictured", js.obj([("turn", js.of(turn)), ("part", js.of(part)), ("ok", js.of(file.is_ok())), ("why", js.of(why))]))
+            let _ = told(wire_tx, Wire.Pictured { turn: turn.clone(), part: part, link: link.clone(), file })
+        }
+    }
+}
+
+priv fn fetched_and_kept(url: str, name: Option<str>, cfg: RelayConfig, media: std.sync.Shared<std.sync.Mutex<MediaTable>>, scratch: fragment.bridge.scratch.Scratch) -> Result<fragment.bridge.runtime.LocalFile, str> needs { bridge.All } {
+    let f = match (try fragment.bridge.runtime.relay.fetch.fetch(url, cfg.media_local)) {
+        .Ok(f) => f,
+        .Err(why) => return .Err("$why"),
+    }
+    match (try keep(media, scratch, f, name)) {
+        .Ok(file) => .Ok(file),
+        .Err(why) => .Err("$why"),
+    }
+}
+
+/// A turn Hermes was handed.
+priv struct Inflight {
+    start: fragment.bridge.runtime.TurnStart,
+    chat: str,
+    profile: str,
+    order: u64,
+    frame: str,
+    acked: bool,
+    /// Its inbound went out on a greeted connection at least once.
+    sent: bool,
+    /// Reply messages, by the id the bridge gave them, and their parts.
+    parts: sorted.Map<str, u32>,
+    next_part: u32,
+    /// It said something: a reply, a draft, a step, a prompt, a file (so
+    /// its next `✅` is its end, not the startup gate's empty bracket's).
+    said: bool,
+    stopped: bool,
+    /// It asked its asker something to answer in words, not yet told.
+    asking: bool,
+    /// Its question was answered by a voice memo alone (`Command::Tell`'s
+    /// `voice`), which Hermes hears or not: it is `asking` still (a Stop
+    /// says `skip` to the clarify) until the turn speaks, calls or steps
+    /// (`went_on`).
+    hearing: bool,
+    /// A clarify's card of choices is open, not yet answered.
+    carded: bool,
+    /// A clarify's "Other" was answered in words on its card, which went to
+    /// Hermes with the answer: its `✏️ Type your answer:` that follows asks
+    /// nothing.
+    worded: bool,
+    /// Draft frames came since its last reply `send`: words stream, and the
+    /// `send` that ends them is still to come (Hermes ends a draft segment
+    /// at every tool boundary with one, so the model's words before a tool
+    /// call arrive as a reply, which its tool's observation can come before).
+    drafting: bool,
+    /// Words came since its last step, not that step's late ones: the
+    /// next step's.
+    worded_since_step: bool,
+    /// Its last step came with no words nor any streaming: its words, if
+    /// any, are still to come (its end overtook their `send`).
+    unworded_step: bool,
+    /// The words that came first after an unworded step: its, late, or the
+    /// turn's next. A reply after them, no step between, says they were
+    /// its: interim (`Event::Interim`, just before that reply).
+    late_reply: Option<u32>,
+    /// The turn's events (steps, replies and their files, cards, its end)
+    /// that wait, in the order they came, behind what is not whole yet: a
+    /// reply's image links being fetched (nothing after a reply may seal
+    /// it before its files are on it), or the words a draft segment
+    /// streams after its tool's observation came first (`words_at`: where in
+    /// the queue those words go when their `send` comes, before the steps
+    /// that came meanwhile; `held_at`, since when). Let go in order once
+    /// nothing is awaited (`drain`); the words are waited for at most
+    /// `limits::STEP_HOLD_MS`, the files within the fetch's own bound.
+    queue: Vec<fragment.bridge.runtime.Event>,
+    words_at: Option<u64>,
+    held_at: Option<u64>,
+    /// Its end is said (queued behind what waits, or posted): another
+    /// says nothing more.
+    ending: bool,
+    /// Messages that are no reply (a notice, "Other"'s ask for words, its
+    /// progress): an edit of one changes nothing.
+    taken: Vec<str>,
+    /// Its replies' image links being fetched (`picture`), and the reply
+    /// parts they are in with their text as it stands.
+    pictures: u64,
+    pictured: sorted.Map<u32, str>,
+}
+
+/// The turn spoke or stepped after a voice answer (`hearing`): Hermes
+/// heard it, and its clarify let go; a question it asks next is a new
+/// one.
+priv fn Inflight.went_on(mut me: Inflight) {
+    if me.hearing {
+        me.hearing = false
+        me.asking = false
+    }
+}
+
+/// Something of the turn is not whole yet, so what comes after it waits.
+priv fn Inflight.waits(me: Inflight) -> bool {
+    me.pictures > 0 || me.words_at.is_some()
+}
+
+/// The words a draft segment streamed are not waited for any more (a
+/// question, a card, a file or the end came instead, or their wait is
+/// out): the steps that waited for them go once nothing else waits.
+priv fn Inflight.stop_waiting_for_words(mut me: Inflight) {
+    me.drafting = false
+    me.words_at = .None
+    me.held_at = .None
+}
+
+/// A message that is no reply (its edits change nothing), the oldest
+/// let go past `TAKEN_KEPT_MAX`.
+priv fn Inflight.take_message(mut me: Inflight, move id: str) {
+    if me.taken.len() >= TAKEN_KEPT_MAX {
+        let _ = try me.taken.remove(0)
+    }
+    me.taken.push(id)
+}
+
+/// The end a reaction on its message says (the module's doc): `❌`;
+/// `✅` once it said something; once stopped, its `👀` off or either.
+priv fn Inflight.ended_by(me: Inflight, emoji: str, remove: bool) -> Option<fragment.bridge.records.Outcome> {
+    let (done, failed) = (emoji == fragment.bridge.runtime.relay.wire.DONE && !remove, emoji == fragment.bridge.runtime.relay.wire.FAILED && !remove)
+    if me.stopped && (done || failed || (emoji == fragment.bridge.runtime.relay.wire.STARTED && remove)) {
+        return .Some(.Stopped)
+    }
+    if failed {
+        return .Some(.Error("Hermes' turn failed"))
+    }
+    if done && me.said {
+        return .Some(.Idle)
+    }
+    .None
+}
+
+/// Events of the part `part`, just after its reply if that still waits in
+/// the queue (words awaited at or past there keep their place behind it):
+/// whether it does.
+priv fn Inflight.put_after(mut me: Inflight, part: u32, files: [fragment.bridge.runtime.Event]) -> bool {
+    let last: Option<u64> = .None
+    for i in 0..me.queue.len() {
+        if part_of(me.queue[i]) == .Some(part) {
+            last = .Some(i)
+        }
+    }
+    let .Some(at) = last else { return false }
+    for i in 0..files.len() {
+        let here = at + 1 + i
+        base.sure((try me.queue.insert(here, files[i].clone())), "at most its length")
+        if me.words_at is .Some(w) && w >= here {
+            me.words_at = .Some(w + 1)
+        }
+    }
+    true
+}
+
+/// A prompt's answer, kept until Hermes acks it.
+priv struct PendingAnswer {
+    buffer: str,
+    frame: str,
+}
+
+pub fn Relay.name(me: Relay) -> str {
+    "relay"
+}
+
+pub fn Relay.menu(me: Relay) -> Vec<fragment.bridge.runtime.MenuItem> {
+    fragment.bridge.runtime.relay.menu.MENU.to_vec()
+}
+
+pub fn Relay.hears(me: Relay) -> bool {
+    true
+}
+
+pub fn Relay.memory(me: Relay) -> Option<fragment.bridge.runtime.Memory> {
+    let home = me.config.home.clone()?
+    .Some(.Relay { home })
+}
+
+/// One that never ran, let go (Rust drops it).
+pub fn Relay.free(move me: Relay) needs { bridge.All } {
+    let Relay { listener, .. } = move me
+    listener.close()
+}
+
+pub fn Relay.run(move me: Relay, move io: fragment.bridge.runtime.RuntimeIo) needs { bridge.All } fails { fragment.bridge.runtime.RuntimeError } {
+    let Relay { config, listener } = move me
+    let ended = try fragment.bridge.runtime.relay.run(config, listener, io)
+    listener.close()
+    io.free()
+    ended?
+}
+
+priv fn run(cfg: RelayConfig, listener: net.Listener, io: fragment.bridge.runtime.RuntimeIo) needs { bridge.All } fails { fragment.bridge.runtime.RuntimeError } {
+    let scratch = fragment.bridge.scratch.Scratch.new(cfg.media_dir, cfg.media_max_bytes) catch { e => fail fragment.bridge.runtime.RuntimeError.Setup("${cfg.media_dir}: $e") }
+    fragment.bridge.log.event("relay.listening", js.obj([("listen", js.of(cfg.listen.text()))]))
+    let media = std.sync.Shared.new_mutex(MediaTable { by_id: sorted.Map.new(), order: [], uploads: 0 })
+    let wire_tx = chan.Queue.new<Wire>(256)
+    let conns = std.sync.Atomic.new(0u64)
+    let fetches = Fetches.new()
+    let st = Loop { cfg: cfg.clone(), events: io.events.share(), media: std.sync.Shared.share(media), fetches: fetches.share(), inflight: sorted.Map.new(), by_chat: sorted.Map.new(), answers: [], asides: [], activity: sorted.Set.new(), conn: .None, greeted: false, next_message: 0, next_order: 0 }
+    let ended: Result<(), fragment.bridge.runtime.RuntimeError> = .Ok(())
+    scope {
+        let limits = http.Limits { connections: CONNECTIONS_MAX, grace_ns: 2 * GOODBYE_NS }
+        let serving = fork { http.serve(listener, io.shutdown, limits, { mut call => handle(mut call, cfg, media, scratch, wire_tx, conns) }) }
+        let fetching = fork {
+            fetches.jobs.run({ move f => {
+                f.run(cfg, media, scratch, wire_tx)
+                fetches.over()
+            } })
+        }
+        ended = try st.goes(io, wire_tx)
+        // the connections and fetches still going are cut with the bridge
+        wire_tx.close()
+        fetches.jobs.close()
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move serving)
+        std.tasks.Task.join_ok(move fetching)
+    }
+    st.free()
+    fetches.free()
+    wire_tx.free_with({ move w => w.free() })
+    std.sync.Shared.release_mutex(move media)
+    scratch.free()
+    ended?
+}
+
+/// Connections at once: an activity socket or two of each agent's, Hermes'
+/// dial and one it replaces, and its files. (tokio's tasks have no such
+/// bound; each is a thread here.)
+pub const CONNECTIONS_MAX: u64 = 2 * fragment.bridge.limits.AGENTS_MAX + 32
+
+/// The stop says goodbye on Hermes' dial within this. (Rust's `run` returns
+/// at once, and its writer says it until the process ends.)
+priv const GOODBYE_NS: u64 = 1_000_000_000
+
+/// What the loop hears next.
+priv enum Next {
+    HeldOut,
+    Command(Option<fragment.bridge.runtime.Command>),
+    Wire(Option<Wire>),
+    Stopped,
+}
+
+priv fn Loop.goes(mut me: Loop, io: fragment.bridge.runtime.RuntimeIo, wire_rx: chan.Queue<Wire>) needs { bridge.All } fails { fragment.bridge.runtime.RuntimeError } {
+    // bounded by the bridge's life: one input per pass, ended by shutdown
+    loop {
+        let due = me.hold_due()
+        let next = task.select<Next>({ mut w => {
+            if due is .Some(at) && w.at(at) {
+                return .Some(.HeldOut)
+            }
+            if io.commands.poll(w) is .Some(c) {
+                return .Some(.Command(c))
+            }
+            match move wire_rx.poll(w) {
+                .Some(got) => return .Some(.Wire(move got)),
+                .None => {}
+            }
+            if io.shutdown.is(true, w) {
+                return .Some(.Stopped)
+            }
+            .None
+        } })
+        match move next {
+            .Some(.HeldOut) => me.held_out(),
+            .Some(.Command(.Some(c))) => me.command(c),
+            .Some(.Command(.None)) => return,
+            .Some(.Wire(.Some(w))) => me.wire(move w),
+            .Some(.Wire(.None)) => fail fragment.bridge.runtime.RuntimeError.Failed("the relay listener ended"),
+            .Some(.Stopped) => {
+                me.goodbye(wire_rx)
+                return
+            }
+            .None => return,
+        }
+    }
+}
+
+/// The dial is told the computer is stopping, and gets a moment to hear it.
+priv fn Loop.goodbye(mut me: Loop, wire_rx: chan.Queue<Wire>) needs { bridge.All } {
+    let conn = match move me.conn.take() {
+        .Some(dial) => {
+            let _ = dial.tx.try_send(wsock.Message.Close { code: .Some(1001), reason: "the computer is stopping" })
+            let conn = dial.conn
+            dial.free()
+            conn
+        }
+        .None => return,
+    }
+    let until = clock.after(GOODBYE_NS)
+    // bounded by GOODBYE_NS: ends when the dial has
+    loop {
+        let left = until.saturating_sub(clock.now())
+        match move wire_rx.recv_within(left) {
+            .Some(w) => {
+                let closed = w is .Closed { conn: c } && c == conn
+                w.free()
+                if closed {
+                    return
+                }
+            }
+            .None => return,
+        }
+    }
+}
+
+priv fn Loop.free(move me: Loop) needs { bridge.All } {
+    let Loop { events, media, fetches, conn, .. } = move me
+    events.free()
+    std.sync.Shared.release_mutex(move media)
+    fetches.free()
+    match move conn {
+        .Some(dial) => dial.free(),
+        .None => {}
+    }
+}
+
+priv fn bearer_ok(req: http.Request, cfg: RelayConfig) needs { bridge.All } fails { fragment.bridge.runtime.relay.wire.Refused } {
+    let now_s = base.sure((try ints.i64(fragment.bridge.log.now_ms() / 1000)), "seconds fit")
+    fragment.bridge.runtime.relay.wire.verify(header_text(req, "authorization"), cfg.gateway_id, cfg.secret, now_s)?
+}
+
+/// A header whose value is visible ASCII (`HeaderValue::to_str`).
+priv fn header_text(req: http.Request, name: str) -> Option<str> {
+    req.header(name).filter({ v => std.bytes.of_str(v).all({ b => (b >= 32 && b < 127) || b == 9 }) })
+}
+
+priv fn handle(mut call: http.Call, cfg: RelayConfig, media: std.sync.Shared<std.sync.Mutex<MediaTable>>, scratch: fragment.bridge.scratch.Scratch, wire_tx: chan.Queue<Wire>, conns: std.sync.Atomic<u64>) -> http.Response needs { bridge.All } {
+    let path = call.request.path()
+    if path == "/relay" || path == "/relay/activity" {
+        let checked = try bearer_ok(call.request, cfg)
+        return match move fragment.bridge.net.accept_ws(mut call) {
+            .Some(ws) => {
+                dialled(ws, checked, path == "/relay/activity", wire_tx, conns)
+                ws.free()
+                http.sent()
+            }
+            .None => fragment.bridge.net.refusal(400, "invalid", "the relay is a WebSocket"),
+        }
+    }
+    if path == "/relay/media" && call.request.method == "POST" {
+        if (try bearer_ok(call.request, cfg)).is_err() {
+            return fragment.bridge.net.refusal(401, "unauthenticated", "the relay's token")
+        }
+        return uploaded(mut call, media, scratch)
+    }
+    if (try path.strip_prefix("/relay/media/")) is .Ok(id) {
+        if (try bearer_ok(call.request, cfg)).is_err() {
+            return fragment.bridge.net.refusal(401, "unauthenticated", "the relay's token")
+        }
+        let found = std.sync.Shared.with_mutex(media, { mut t => t.by_id.get(id) })
+        let .Some(m) = found else { return fragment.bridge.net.refusal(404, "not_found", "no such media") }
+        // served whole: a file past Hermes' own cap is never hosted for it
+        // (`start`), and one it uploaded is its already
+        if m.file.size > fragment.bridge.limits.HERMES_MEDIA_MAX_BYTES {
+            return fragment.bridge.net.refusal(413, "too_large", "named by its path alone")
+        }
+        return match (try files.read(m.file.path)) {
+            .Ok(bytes) => http.response(200)
+                .header("content-type", m.file.media_type)
+                .header("content-disposition", "attachment; filename=\"${m.file.name.replace("\"", "")}\"")
+                .with(bytes),
+            .Err(e) => fragment.bridge.net.refusal(404, "not_found", "$e"),
+        }
+    }
+    fragment.bridge.net.refusal(404, "not_found", "the relay answers /relay and /relay/media")
+}
+
+/// An accepted WebSocket: Hermes' dial, or its activity; one whose token is
+/// refused is told why and closed.
+priv fn dialled(ws: wsock.Socket, checked: Result<(), fragment.bridge.runtime.relay.wire.Refused>, activity: bool, wire_tx: chan.Queue<Wire>, conns: std.sync.Atomic<u64>) needs { bridge.All } {
+    if checked is .Err(refused) {
+        fragment.bridge.log.event("relay.refused", js.obj([("why", js.text(refused.reason()))]))
+        let _ = try ws.close(.Some(4401), refused.reason())
+        return
+    }
+    let conn = conns.fetch_add(1, .Relaxed) + 1
+    if activity {
+        activity_connection(ws, wire_tx, conn)
+    } else {
+        connection(ws, wire_tx, conn)
+    }
+}
+
+/// `POST /relay/media`: a file of Hermes', kept.
+priv fn uploaded(mut call: http.Call, media: std.sync.Shared<std.sync.Mutex<MediaTable>>, scratch: fragment.bridge.scratch.Scratch) -> http.Response needs { bridge.All } {
+    let media_type = header_text(call.request, "content-type") ?? "application/octet-stream"
+    // no control (a header's only one is a tab) and no `/`
+    let name = base.first_chars((header_text(call.request, "x-media-filename") ?? "file").replace("\t", "").replace("/", ""), 200)
+    let declared = header_text(call.request, "content-length").and_then({ move v => (try ints.u64_radix(v, 10)).ok() })
+    if declared is .Some(n) && n > fragment.bridge.limits.ATTACHMENT_MAX_BYTES {
+        return too_large()
+    }
+    // its declared length, or the most it may be
+    let room_for = declared ?? fragment.bridge.limits.ATTACHMENT_MAX_BYTES
+    let id = next_upload(media)
+    let path = paths.join(scratch.dir(), id)
+    let got = match move (try room(media, scratch, id, room_for)) {
+        .Ok(reserved) => try fragment.bridge.transfer.receive(mut call, move reserved, path, room_for),
+        .Err(e) => return fragment.bridge.net.refusal(507, "host", "$e"),
+    }
+    let (size, used) = match got {
+        .Ok(got) => got,
+        .Err(.TooLarge) => return too_large(),
+        .Err(.Empty) => return fragment.bridge.net.refusal(400, "invalid", "an empty file"),
+        .Err(.Cut(e)) => return fragment.bridge.net.refusal(400, "invalid", e),
+        .Err(.Disk(e)) => return fragment.bridge.net.refusal(500, "host", e),
+    }
+    let file = fragment.bridge.runtime.LocalFile { path, media_type, name: if name.is_empty() { "file" } else { name }, size, pin: fragment.bridge.runtime.Kept { v0: .Some(used) } }
+    std.sync.Shared.with_mutex(media, { mut t => t.insert(id.clone(), Media { file: file.clone() }) })
+    fragment.bridge.log.event("relay.media_uploaded", js.obj([("id", js.of(id)), ("size", js.of(size))]))
+    fragment.bridge.net.json_answer(200, js.obj([("id", js.of(id))]))
+}
+
+priv fn too_large() -> http.Response {
+    fragment.bridge.net.refusal(413, "too_large", "at most ${fragment.bridge.limits.ATTACHMENT_MAX_BYTES} bytes")
+}
+
+/// The reply part an event is about, if any.
+priv fn part_of(e: fragment.bridge.runtime.Event) -> Option<u32> {
+    match e {
+        .Reply { part, .. } => .Some(part),
+        .Attachment { part, .. } => .Some(part),
+        .Retract { part, .. } => .Some(part),
+        _ => .None,
+    }
+}
+
+/// A fetched file, kept with the uploads (`up-<n>` in the media directory,
+/// let go as they are): named as Hermes names it, else as its URL does.
+priv fn keep(media: std.sync.Shared<std.sync.Mutex<MediaTable>>, scratch: fragment.bridge.scratch.Scratch, f: fragment.bridge.runtime.relay.fetch.Fetched, name: Option<str>) -> fragment.bridge.runtime.LocalFile needs { bridge.All } fails { base.Oops } {
+    let id = next_upload(media)
+    let path = paths.join(scratch.dir(), id)
+    match move (try room(media, scratch, id, f.bytes.len())) {
+        .Ok(reserved) => {
+            // in use before the rename shows it: never a moment it may go
+            let used = fragment.bridge.scratch.InUse.new([path.clone()])
+            let written = try written_as(reserved.part(), path, f.bytes)
+            if written.is_err() {
+                let _ = try files.remove_file(reserved.part())
+                used.drop()
+            }
+            reserved.free()
+            if written is .Err(e) {
+                fail base.oops("keeping it: $e")
+            }
+        }
+        .Err(e) => fail base.oops("keeping it: $e"),
+    }
+    let named = name.clone().filter({ n => !base.trim(n).is_empty() })
+    let name = named ?? f.url.file_name() ?? "file"
+    // the table's use of it is the one taken above; this one is the caller's
+    let file = fragment.bridge.runtime.LocalFile { path: path.clone(), media_type: f.media_type.clone(), name, size: f.bytes.len(), pin: fragment.bridge.runtime.Kept { v0: .Some(fragment.bridge.scratch.InUse.new([path.clone()])) } }
+    std.sync.Shared.with_mutex(media, { mut t => t.insert(id.clone(), Media { file: file.clone() }) })
+    file
+}
+
+priv fn written_as(part: str, path: str, bytes: [u8]) needs { bridge.All } fails { os.Error } {
+    files.write(part, bytes)?
+    files.rename(part, path)?
+}
+
+/// One dial: frames in to the loop, frames out from it, until either ends.
+priv fn connection(ws: wsock.Socket, wire_tx: chan.Queue<Wire>, conn: u64) needs { bridge.All } {
+    // a small write waits here until Hermes has the one before it, as on
+    // tokio's sockets (Nagle): a message that is there while its gateway still
+    // ends `connect` on the descriptor is refused for good (`profile_mismatch`)
+    let _ = try ws.set_nodelay(false)
+    let rx = chan.Queue.new<wsock.Message>(256)
+    if told(wire_tx, Wire.Connected { dial: Dial { conn, tx: rx.share() } }) {
+        fragment.bridge.log.event("relay.connected", js.obj([("conn", js.of(conn))]))
+        scope {
+            let writer = fork { writes(ws, rx) }
+            // bounded by the connection: ends when the peer closes or errs
+            while ws.recv() is .Some(m) {
+                match m {
+                    .Ok(.Text { text }) => {
+                        if !told(wire_tx, Wire.Frame { conn, text: text.clone() }) {
+                            break
+                        }
+                    }
+                    .Ok(.Close { .. }) => break,
+                    .Err(_) => break,
+                    .Ok(_) => {}
+                }
+            }
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move writer)
+        }
+        let _ = told(wire_tx, Wire.Closed { conn })
+        fragment.bridge.log.event("relay.closed", js.obj([("conn", js.of(conn))]))
+    }
+    rx.close()
+    rx.free()
+}
+
+/// A dial's writer: what the loop gives it.
+priv fn writes(ws: wsock.Socket, rx: chan.Queue<wsock.Message>) needs { bridge.All } {
+    // bounded by the connection: ends when the loop drops its sender
+    while rx.recv() is .Some(m) {
+        if (try ws.send(m)).is_err() || m is .Close { .. } {
+            break
+        }
+    }
+    let _ = try ws.close(.None, "")
+}
+
+/// The gateway's runtime work and tool steps, authenticated as it is. A
+/// socket alone holds nothing: `{"working": true}` holds until `false`, its
+/// close, or 30 s without a frame or ping; a call the model asked for
+/// (`wire::asked_call`) is its intent, and a call's end
+/// (`wire::observed_tool`) its step. Each frame is answered once the loop
+/// has it, so its hook returns only then, before Hermes can end the turn.
+priv fn activity_connection(ws: wsock.Socket, wire_tx: chan.Queue<Wire>, conn: u64) needs { bridge.All } {
+    if (try ws.send(wsock.Message.Text { text: "ready" })).is_ok() {
+        // bounded by the connection: ends when the peer closes, errs or
+        // goes quiet
+        while heard_within(ws, os.secs(30)) is .Some(frame) {
+            let answer = match frame {
+                .Ok(.Ping { bytes }) => wsock.Message.Pong { bytes: bytes.clone() },
+                .Ok(.Text { text }) => wsock.Message.Text { text: activity(text, wire_tx, conn) },
+                .Ok(.Close { .. }) => break,
+                .Err(_) => break,
+                .Ok(_) => continue,
+            }
+            if (try ws.send(answer)).is_err() {
+                break
+            }
+        }
+    }
+    let _ = try ws.close(.None, "")
+    let _ = told(wire_tx, Wire.Activity { conn, working: false, child: .None })
+}
+
+/// `timeout(ns, stream.next())`: none at the end, or once it is quiet.
+priv fn heard_within(ws: wsock.Socket, ns: u64) -> Option<Result<wsock.Message, wsock.Error>> needs { bridge.All } {
+    let quiet = clock.after(ns)
+    let got = task.select<Option<Result<wsock.Message, wsock.Error>>>({ mut w => {
+        let one = ws.poll(mut w)
+        if one.is_none() && w.at(quiet) { .Some(.None) } else { one }
+    } })
+    got ?? .None
+}
+
+/// One frame of the activity socket, given to the loop: its answer.
+priv fn activity(text: str, wire_tx: chan.Queue<Wire>, conn: u64) -> str needs { bridge.All } {
+    let v = if text.len() <= 4096 { (try js.parse(text)).ok() } else { Option<std.json.Value>.None }
+    if v is .Some(v) {
+        if js.at(v, "working").as_bool() is .Some(working) {
+            // a helper said wrongly is no helper; its work holds all the same
+            let child = match (try fragment.bridge.runtime.relay.wire.activity_child(v)) {
+                .Ok(child) => child,
+                .Err(_) => {
+                    fragment.bridge.log.event("relay.child_refused", js.obj([("conn", js.of(conn))]))
+                    Option<(str, fragment.bridge.runtime.ChildChange)>.None
+                }
+            }
+            let _ = told(wire_tx, Wire.Activity { conn, working, child })
+            return "working"
+        }
+        if fragment.bridge.runtime.relay.wire.asked_call(v) is .Some((turn, call)) {
+            let _ = told(wire_tx, Wire.Call { turn: turn.clone(), call: call.clone() })
+            return "called"
+        }
+        if fragment.bridge.runtime.relay.wire.observed_tool(v) is .Some((turn, step)) {
+            let _ = told(wire_tx, Wire.Tool { turn: turn.clone(), step: step.clone() })
+            return "observed"
+        }
+    }
+    fragment.bridge.log.event("relay.activity_refused", js.obj([("bytes", js.of(text.len()))]))
+    "refused"
+}
+
+priv struct Loop {
+    cfg: RelayConfig,
+    events: chan.Queue<fragment.bridge.runtime.Event>,
+    media: std.sync.Shared<std.sync.Mutex<MediaTable>>,
+    /// A file sent by URL is fetched here, and comes back by the wire.
+    fetches: Fetches,
+    inflight: sorted.Map<str, Inflight>,
+    by_chat: sorted.Map<str, str>,
+    /// Activity sockets currently reporting children running.
+    activity: sorted.Set<u64>,
+    answers: Vec<PendingAnswer>,
+    /// Commands said beside a turn (`Command::Aside`), by their message id,
+    /// and the agent and chat they were said in: what answers one is a
+    /// message of its own.
+    asides: Vec<(str, str, str)>,
+    conn: Option<Dial>,
+    greeted: bool,
+    next_message: u64,
+    next_order: u64,
+}
+
+/// Whether `conn` is the dial of now.
+priv fn Loop.dialled_by(me: Loop, conn: u64) -> bool {
+    match me.conn {
+        .Some(dial) => dial.conn == conn,
+        .None => false,
+    }
+}
+
+priv fn Loop.emit(me: Loop, move e: fragment.bridge.runtime.Event) needs { bridge.All } {
+    // The bridge's engine drains these; a closed queue means it is
+    // shutting down, and the event no longer matters.
+    let _ = me.events.send(e)
+}
+
+/// Hermes is (or is no longer) on a greeted connection: the bridge
+/// claims turns only while it is, so a turn is claimed by a life whose
+/// Hermes is there to take it (one handed meanwhile is kept until
+/// acked, and handed again on the next dial).
+priv fn Loop.greet(mut me: Loop, greeted: bool) needs { bridge.All } {
+    if me.greeted == greeted {
+        return
+    }
+    me.greeted = greeted
+    me.emit(fragment.bridge.runtime.Event.Connected(greeted))
+}
+
+/// Sends a frame on the greeted connection: whether it went.
+priv fn Loop.send(me: Loop, move frame: str) -> bool needs { bridge.All } {
+    let sent = match me.conn {
+        .Some(dial) => {
+            if !me.greeted {
+                return false
+            }
+            dial.tx.try_send(wsock.Message.Text { text: frame }).is_ok()
+        }
+        .None => return false,
+    }
+    if !sent {
+        fragment.bridge.log.event("relay.send_dropped", js.obj([("why", js.text("the connection's queue is full or closed; it is handed again on the next dial"))]))
+    }
+    sent
+}
+
+priv fn Loop.command(mut me: Loop, c: fragment.bridge.runtime.Command) needs { bridge.All } {
+    match c {
+        .Start(ts) => me.start(ts),
+        // A turn let go by the bridge (gone quiet, its agent gone) is
+        // stopped as a Stop stops it, as Claude Code's is: once its
+        // proof is gone it goes on as no one's ask (FIN-720). Its end,
+        // should one come, is stale to the engine, which let it go.
+        .Stop { turn } => me.stop(turn),
+        .Forget { turn } => me.stop(turn),
+        .Answer { turn, prompt, option, seq, by, words, files, voice, .. } => {
+            // Answered or expired, the card asks no more: a Stop after
+            // it says nothing to a clarify.
+            if me.inflight.get_mut(turn) is .Some(f) {
+                f[0].1.carded = false
+            }
+            // An expiry needs no word to Hermes: its own wait (the
+            // image sets an approval's and a clarify's to the bridge's
+            // prompt TTL) times out with the card.
+            let .Some(option) = option else { return }
+            let .Some(f) = me.inflight.get_mut(turn) else { return }
+            let message_id = "$turn-a$seq"
+            let m = fragment.bridge.runtime.relay.wire.Inbound { chat: f[0].1.chat.clone(), chat_name: f[0].1.start.chat_name.clone(), profile: f[0].1.profile.clone(), message_id, user_id: by.clone(), user_name: "owner", text: "", media: [], context: .None, command: false, quote: .None, topic: fragment.bridge.runtime.relay.wire.topic(f[0].1.start.simplex) }
+            let buffer = "a-$turn-$seq"
+            let frame = fragment.bridge.runtime.relay.wire.prompt_answer(m, buffer, prompt, option)
+            // "Other" answered in words: Hermes takes the answer (and
+            // waits on words) before it reads the next inbound, the
+            // words, as its clarify's answer; its ask for them shows
+            // nothing. A voice memo alone is hosted as its media, as a
+            // question in words' is (`tell`), so Hermes answers with
+            // what it hears in it
+            f[0].1.worded = words.is_some()
+            let _ = me.send(frame.clone())
+            me.answers.push(PendingAnswer { buffer, frame })
+            if words is .Some(words) {
+                if voice {
+                    me.tell(turn, seq, by, "owner", words, files)
+                } else {
+                    me.tell(turn, seq, by, "owner", words, [])
+                }
+            }
+        }
+        .Tell { turn, seq, by, by_name, text, files, voice, .. } => if voice {
+            me.tell(turn, seq, by, by_name, text, files)
+        } else {
+            me.tell(turn, seq, by, by_name, text, [])
+        },
+        .Aside { agent, fragment: frag, chat_name, simplex, turn, id, by, by_name, text } => {
+            // in the agent's chat, as it is, kept until Hermes acks it:
+            // Hermes takes a command mid-turn (`/steer` lands in the
+            // running turn after its next tool call) or beside none
+            // into the running turn's own conversation (a room's, too)
+            let running: Option<str> = .None
+            if turn is .Some(t) && me.inflight.get_view(t) is .Some(f) {
+                running = .Some(f.chat.clone())
+            }
+            let runs = running.is_some()
+            let chat = running ?? fragment.bridge.runtime.relay.wire.chat_id(frag, agent, .None)
+            let profile = fragment.bridge.runtime.relay.wire.profile(agent)
+            let m = fragment.bridge.runtime.relay.wire.Inbound { chat, chat_name: chat_name.clone(), profile, message_id: id.clone(), user_id: by.clone(), user_name: by_name.clone(), text: text.clone(), media: [], context: .None, command: true, quote: .None, topic: fragment.bridge.runtime.relay.wire.topic(simplex) }
+            let buffer = "x-$id"
+            let frame = fragment.bridge.runtime.relay.wire.inbound(m, buffer)
+            fragment.bridge.log.event("relay.aside", js.obj([("id", js.of(id)), ("turn", js.of(turn)), ("running", js.of(runs))]))
+            if me.asides.len() >= ASIDES_KEPT_MAX {
+                let _ = try me.asides.remove(0)
+            }
+            me.asides.push((id.clone(), agent.clone(), frag.clone()))
+            let _ = me.send(frame.clone())
+            me.answers.push(PendingAnswer { buffer, frame })
+        }
+    }
+}
+
+priv fn Loop.stop(mut me: Loop, turn: str) needs { bridge.All } {
+    let .Some(f) = me.inflight.get_mut(turn) else { return }
+    if f[0].1.acked || f[0].1.sent {
+        // Hermes has it (or may): interrupt it now, and again at
+        // its ack or the next dial, should this one be lost.
+        f[0].1.stopped = true
+        let frame = fragment.bridge.runtime.relay.wire.interrupt(f[0].1.profile, f[0].1.chat)
+        // a clarify waiting on the person (their words, or its
+        // card) never sees the interrupt: words let it go, and
+        // the turn stops
+        let asking = f[0].1.asking || f[0].1.carded
+        let (by, by_name) = (f[0].1.start.asker.clone(), f[0].1.start.asker_name.clone())
+        fragment.bridge.log.event("relay.interrupt", js.obj([("turn", js.of(turn))]))
+        let _ = me.send(frame)
+        if asking {
+            me.tell(turn, 0, by, by_name, fragment.bridge.runtime.relay.wire.STOP_WORDS, [])
+        }
+    } else {
+        // Never sent: it never starts.
+        me.forget(turn)
+        me.emit(fragment.bridge.runtime.Event.End { turn: turn.clone(), outcome: fragment.bridge.records.Outcome.Stopped })
+    }
+}
+
+/// A turn's file at `/relay/media/<id>`, for Hermes to fetch: its URL.
+/// Unpinned: the turn keeps its files; a reply that sends one on pins it
+/// then (`SendMedia`), so the table never holds a message's files past
+/// their use.
+priv fn Loop.host(me: Loop, id: str, f: fragment.bridge.runtime.LocalFile) -> (str, str) needs { bridge.All } {
+    let url = "http://${me.cfg.listen.text()}/relay/media/$id"
+    let file = fragment.bridge.runtime.LocalFile { pin: fragment.bridge.runtime.Kept { v0: .None }, ..f.clone() }
+    std.sync.Shared.with_mutex(me.media, { mut t => t.insert(id.clone(), Media { file: file.clone() }) })
+    (url, f.media_type.clone())
+}
+
+/// The asker's words for a turn that asked them (`Command::Tell`, and
+/// a card's "Other" answered in words: `Command::Answer`): an
+/// inbound in the turn's chat, kept until Hermes acks it. A voice memo
+/// alone (`voice`: its `files` are given only then) is hosted as its
+/// media, within Hermes' media cap, as a turn's start hosts its files,
+/// so Hermes transcribes it and answers its clarify with its words
+/// (Austin, 2026-11-17: the clarify got only its file's line, and the
+/// agent transcribed it itself); its question stays open until the turn
+/// goes on (`hearing`), as Hermes keeps it when it hears nothing. Words,
+/// or other files, are words alone, as the clarify takes them (with
+/// audio, Hermes would answer with the audio's words alone).
+priv fn Loop.tell(mut me: Loop, turn: str, seq: u64, by: str, by_name: str, text: str, files: [fragment.bridge.runtime.LocalFile]) needs { bridge.All } {
+    if !me.inflight.contains(turn) {
+        return
+    }
+    let hosted: Vec<(str, str)> = []
+    for i in 0..files.len() {
+        if files[i].media_type.starts_with("audio/") && files[i].size <= fragment.bridge.limits.HERMES_MEDIA_MAX_BYTES {
+            // unpinned, as a turn's start's: the turn keeps its files
+            hosted.push(me.host("told-$turn-$seq-$i", files[i]))
+        }
+    }
+    let f = me.inflight.held(turn, "it is there")
+    f[0].1.hearing = !hosted.is_empty()
+    f[0].1.asking = !hosted.is_empty()
+    let message_id = "$turn-t$seq"
+    let m = fragment.bridge.runtime.relay.wire.Inbound { chat: f[0].1.chat.clone(), chat_name: f[0].1.start.chat_name.clone(), profile: f[0].1.profile.clone(), message_id, user_id: by.clone(), user_name: by_name.clone(), text: text.clone(), media: hosted, context: .None, command: false, quote: .None, topic: fragment.bridge.runtime.relay.wire.topic(f[0].1.start.simplex) }
+    let buffer = "t-$turn-$seq"
+    let frame = fragment.bridge.runtime.relay.wire.inbound(m, buffer)
+    fragment.bridge.log.event("relay.told", js.obj([("turn", js.of(turn)), ("seq", js.of(seq)), ("media", js.of(hosted.len()))]))
+    let _ = me.send(frame.clone())
+    me.answers.push(PendingAnswer { buffer, frame })
+}
+
+priv fn Loop.forget(mut me: Loop, turn: str) needs { bridge.All } {
+    let .Some(f) = me.inflight.remove(turn) else { return }
+    // what still waited goes unsaid, and its files with it
+    for e in f.queue {
+        if e is .Attachment { file, .. } {
+            let_go(file)
+        }
+    }
+    if me.by_chat.get(f.chat) is .Some(t) && t == turn {
+        let _ = me.by_chat.remove(f.chat)
+    }
+}
+
+priv fn Loop.start(mut me: Loop, ts: fragment.bridge.runtime.TurnStart) needs { bridge.All } {
+    let chat = fragment.bridge.runtime.relay.wire.chat_id(ts.fragment, ts.agent.fragment, ts.room)
+    let profile = fragment.bridge.runtime.relay.wire.profile(ts.agent.fragment)
+    if me.by_chat.get(chat) is .Some(old) {
+        // The engine runs one turn of an agent in a chat at a time; a
+        // second one here means its Forget never came.
+        fragment.bridge.log.event("relay.replaced", js.obj([("turn", js.of(old)), ("by", js.of(ts.turn))]))
+        me.forget(old)
+    }
+    // a file past Hermes' own media cap, which it would read whole, is
+    // named by its path alone (`with_files`, below): never hosted
+    let hosted: Vec<(str, str)> = []
+    for i in 0..ts.files.len() {
+        if ts.files[i].size <= fragment.bridge.limits.HERMES_MEDIA_MAX_BYTES {
+            hosted.push(me.host("in-${ts.turn}-$i", ts.files[i]))
+        }
+    }
+    // a turn after a cut one is told so, as read-only context beside
+    // the message (TurnStart::note); Hermes' own session was closed at
+    // boot (hermes-boot, `close_cut_turns`), so the message is a turn of
+    // its own, never folded into the cut one's. Its owner's SimpleX chat
+    // says so as its topic (`wire::SIMPLEX_TOPIC`).
+    // File notes belong after the new message's words. Hermes prepends
+    // voice transcripts, so a channel-context block for the files would
+    // leave those words above it and the "new message" empty.
+    // Menu commands keep their text verbatim.
+    let note = ts.note.clone() ?? ""
+    let (text, context) = if ts.command {
+        (ts.text.clone(), fragment.bridge.runtime.with_files(note, ts.asker_name, ts.attachments.len(), ts.files))
+    } else {
+        (fragment.bridge.runtime.with_files(ts.text, ts.asker_name, ts.attachments.len(), ts.files), note)
+    }
+    let m = fragment.bridge.runtime.relay.wire.Inbound { chat: chat.clone(), chat_name: ts.chat_name.clone(), profile: profile.clone(), message_id: ts.turn.clone(), user_id: ts.asker.clone(), user_name: ts.asker_name.clone(), text, media: hosted, context: .Some(context), command: ts.command, quote: ts.quote.clone(), topic: fragment.bridge.runtime.relay.wire.topic(ts.simplex) }
+    let frame = fragment.bridge.runtime.relay.wire.inbound(m, ts.turn)
+    me.next_order += 1
+    let turn = ts.turn.clone()
+    let sent = me.send(frame.clone())
+    let _ = me.inflight.insert(turn.clone(), Inflight { start: ts.clone(), chat: chat.clone(), profile, order: me.next_order, frame, acked: false, sent, parts: sorted.Map.new(), next_part: 1, said: false, stopped: false, asking: false, hearing: false, carded: false, worded: false, drafting: false, worded_since_step: false, unworded_step: false, late_reply: .None, queue: [], words_at: .None, held_at: .None, ending: false, taken: [], pictures: 0, pictured: sorted.Map.new() })
+    let _ = me.by_chat.insert(chat, turn.clone())
+    fragment.bridge.log.event("relay.inbound", js.obj([("turn", js.of(turn)), ("sent", js.of(sent))]))
+}
+
+priv fn Loop.wire(mut me: Loop, move w: Wire) needs { bridge.All } {
+    match move w {
+        .Call { turn, call } => {
+            // a call is the turn going on, past a voice answer heard
+            if me.inflight.get_mut(turn) is .Some(f) {
+                f[0].1.went_on()
+            }
+            me.emit(fragment.bridge.runtime.Event.Called { turn, call })
+        }
+        .Tool { turn, step } => me.step(turn, step),
+        .Activity { conn, working, child } => {
+            // a helper's end goes before the hold it leaves lets go
+            if child is .Some((child, change)) {
+                me.emit(fragment.bridge.runtime.Event.Child { child: child.clone(), change: change.clone() })
+            }
+            if working {
+                let _ = me.activity.insert(conn)
+                assert me.activity.len() <= 2 * fragment.bridge.limits.AGENTS_MAX // at most two activity sockets per profile during a reconnect
+            } else {
+                let _ = me.activity.remove(conn)
+            }
+            me.emit(fragment.bridge.runtime.Event.Working(!me.activity.is_empty()))
+        }
+        .Connected { dial } => {
+            let old = std.mem.replace(mut me.conn, Option.Some(move dial))
+            match move old {
+                .Some(old) => {
+                    fragment.bridge.log.event("relay.replaced_dial", js.obj([("conn", js.of(old.conn))]))
+                    let _ = old.tx.try_send(wsock.Message.Close { code: .Some(4000), reason: "replaced by a new dial" })
+                    old.free()
+                }
+                .None => {}
+            }
+            me.greet(false)
+        }
+        .Pictured { turn, part, link, file } => me.pictured(turn, part, link, file),
+        .Fetched { conn, request, chat, caption, file } => {
+            let answer = me.fetched(chat, caption, file)
+            // answered on the dial that asked, if it is still the one
+            if me.dialled_by(conn) {
+                let _ = me.send(fragment.bridge.runtime.relay.wire.result(request, answer))
+            }
+        }
+        .Closed { conn } => {
+            if me.dialled_by(conn) {
+                match move me.conn.take() {
+                    .Some(dial) => dial.free(),
+                    .None => {}
+                }
+                me.greet(false)
+            }
+        }
+        .Frame { conn, text } => {
+            if !me.dialled_by(conn) {
+                return
+            }
+            if text.len() > fragment.bridge.limits.FRAME_MAX_BYTES {
+                fragment.bridge.log.event("relay.frame_refused", js.obj([("bytes", js.of(text.len()))]))
+                return
+            }
+            for f in fragment.bridge.runtime.relay.wire.frames(text) {
+                match f {
+                    .Ok(frame) => me.frame(frame),
+                    .Err(why) => fragment.bridge.log.event("relay.frame_invalid", js.obj([("why", js.of(why))])),
+                }
+            }
+        }
+    }
+}
+
+priv fn Loop.frame(mut me: Loop, f: fragment.bridge.runtime.relay.wire.FromGateway) needs { bridge.All } {
+    match f {
+        .Hello => me.hello(),
+        .InboundAck { buffer_id } => {
+            if me.inflight.get_mut(buffer_id) is .Some(f) {
+                if !f[0].1.acked {
+                    f[0].1.acked = true
+                    // Stopped before Hermes took it: tell it now.
+                    let stopped = f[0].1.stopped
+                    let frame = fragment.bridge.runtime.relay.wire.interrupt(f[0].1.profile, f[0].1.chat)
+                    if stopped {
+                        let _ = me.send(frame)
+                    }
+                    fragment.bridge.log.event("relay.acked", js.obj([("turn", js.of(buffer_id))]))
+                    me.emit(fragment.bridge.runtime.Event.Taken { turn: buffer_id.clone() })
+                }
+            } else {
+                me.answers = seq.keep(me.answers, { a => a.buffer != buffer_id })
+            }
+        }
+        .GoingIdle => {
+            let _ = me.send(fragment.bridge.runtime.relay.wire.going_idle_ack())
+        }
+        .Outbound { request_id, action } => {
+            // a file sent by a URL of its provider's is answered once
+            // fetched (`Wire::Fetched`), the loop going on meanwhile
+            let answer = match action {
+                .SendMedia { chat, source_url, caption, filename, .. } => if me.media_id(source_url).is_none() && (try fragment.bridge.runtime.relay.fetch.parse(source_url, true)).is_ok() {
+                    me.fetch_media(request_id, chat, source_url, caption, filename)
+                } else {
+                    Option.Some(me.act(action))
+                },
+                _ => Option.Some(me.act(action)),
+            }
+            if answer is .Some(answer) {
+                let _ = me.send(fragment.bridge.runtime.relay.wire.result(request_id, answer))
+            }
+        }
+        .Other(_) => {}
+    }
+}
+
+/// Hermes' hello on a dial: its descriptor, then all it has not acked.
+priv fn Loop.hello(mut me: Loop) needs { bridge.All } {
+    me.greet(true)
+    if me.conn is .Some(dial) {
+        let _ = dial.tx.try_send(wsock.Message.Text { text: fragment.bridge.runtime.relay.wire.descriptor() })
+    }
+    // A stopped turn Hermes never took is never handed again:
+    // its proof may be closed, and another's open (FIN-720). It
+    // ends here, its chat interrupted should Hermes have taken
+    // it and its ack been lost (no other turn of ours is in that
+    // chat: `start` replaces one).
+    let stopped: Vec<(str, str)> = []
+    for (id, f) in me.inflight.entries_view() {
+        if f.stopped && !f.acked {
+            stopped.push((id.clone(), fragment.bridge.runtime.relay.wire.interrupt(f.profile, f.chat)))
+        }
+    }
+    for (turn, interrupt) in stopped {
+        let _ = me.send(interrupt.clone())
+        me.forget(turn)
+        fragment.bridge.log.event("relay.dropped", js.obj([("turn", js.of(turn)), ("why", js.text("stopped before Hermes took it"))]))
+        me.emit(fragment.bridge.runtime.Event.End { turn: turn.clone(), outcome: fragment.bridge.records.Outcome.Stopped })
+    }
+    // Every other inbound not acked, in the order handed, then
+    // every answer, then every Stop: Hermes drops what it
+    // already saw.
+    let unacked: sorted.Map<u64, (str, str)> = sorted.Map.new()
+    for (id, f) in me.inflight.entries_view() {
+        if !f.acked {
+            let _ = unacked.insert(f.order, (id.clone(), f.frame.clone()))
+        }
+    }
+    for (id, frame) in unacked.values() {
+        let sent = me.send(frame.clone())
+        if me.inflight.get_mut(id) is .Some(f) {
+            f[0].1.sent = f[0].1.sent || sent
+        }
+    }
+    for a in me.answers {
+        let _ = me.send(a.frame.clone())
+    }
+    for (_, f) in me.inflight.entries_view() {
+        if f.stopped && f.acked {
+            let _ = me.send(fragment.bridge.runtime.relay.wire.interrupt(f.profile, f.chat))
+        }
+    }
+}
+
+priv fn Loop.message_id(mut me: Loop) -> str {
+    me.next_message += 1
+    "m${me.next_message}"
+}
+
+priv fn Loop.act(mut me: Loop, action: fragment.bridge.runtime.relay.wire.Action) -> std.json.Value needs { bridge.All } {
+    me.log_op(action)
+    // what answers a command said beside a turn (`/steer`'s word on it,
+    // a side question's start, and its answer after) is a message of
+    // its own, never the running turn's, nor something it said
+    if action is .Send { chat, content, reply_to, .. } {
+        if me.said_beside(chat, content, reply_to) is .Some((agent, frag)) {
+            let id = me.message_id()
+            let (text, _) = fragment.bridge.runtime.relay.wire.uncursored(content)
+            fragment.bridge.log.event("relay.aside_answered", js.obj([("chat", js.of(chat)), ("answering", js.of(reply_to))]))
+            // the owner's command's answer, theirs: in no room
+            me.emit(fragment.bridge.runtime.Event.Say { agent: agent.clone(), fragment: frag.clone(), text, files: [], room: .None })
+            return done_as(id)
+        }
+    }
+    match action {
+        // "Other"'s ask for words, which went with its answer, is no
+        // going on: a voice answer told after it is not heard yet, and
+        // a Stop still says `skip` to the clarify waiting on it
+        .Send { chat, content, .. } => if !(me.worded_in(chat) && base.trim(content).starts_with("✏️")) { me.spoke(chat) },
+        .Edit { chat, .. } => me.spoke(chat),
+        .Draft { chat, .. } => me.spoke(chat),
+        .Prompt { chat, .. } => me.spoke(chat),
+        .SendMedia { chat, .. } => me.spoke(chat),
+        _ => {}
+    }
+    match action {
+        .Send { chat, content, reply, .. } => me.said(chat, content, reply),
+        .Edit { chat, message_id, content } => {
+            let .Some(turn) = me.by_chat.get(chat).map({ move t => t.clone() }) else { return done() }
+            let f = me.inflight.at(turn)
+            let (known, part) = (seq.has(f.taken, message_id), f.parts.get(message_id).map({ move p => p.clone() }))
+            if part is .Some(part) {
+                // the engine takes it while the part is open, and no
+                // later (posted, a reply is whole)
+                let (text, _) = fragment.bridge.runtime.relay.wire.uncursored(content)
+                me.out(turn, fragment.bridge.runtime.Event.Reply { turn: turn.clone(), part, text })
+            } else if !known {
+                return not_done("no message of this turn by that id")
+            }
+            done()
+        }
+        .Delete { chat, message_id } => {
+            if me.by_chat.get(chat) is .Some(turn) {
+                // taken back, its image links are no reply's files
+                let part: Option<u32> = .None
+                if me.inflight.get_mut(turn) is .Some(f) {
+                    part = f[0].1.parts.get(message_id)
+                    if part is .Some(part) {
+                        let _ = f[0].1.pictured.remove(part)
+                    }
+                }
+                if part is .Some(part) {
+                    me.out(turn, fragment.bridge.runtime.Event.Retract { turn: turn.clone(), part })
+                }
+            }
+            done()
+        }
+        .Typing { .. } => done(),
+        .React { chat, message_id, emoji, remove } => {
+            let .Some(turn) = me.by_chat.get(chat) else { return done() }
+            if message_id != turn {
+                return done()
+            }
+            let f = me.inflight.held(turn, "held")
+            if f[0].1.ended_by(emoji, remove) is .Some(outcome) {
+                me.end(turn, outcome)
+            }
+            done()
+        }
+        .Draft { chat, content, .. } => {
+            if me.by_chat.get(chat) is .Some(turn) {
+                let f = me.inflight.held(turn, "by_chat names a held turn")
+                f[0].1.drafting = true
+                let (text, _) = fragment.bridge.runtime.relay.wire.uncursored(content)
+                me.emit(fragment.bridge.runtime.Event.Draft { turn, text })
+            }
+            done()
+        }
+        .Prompt { chat, prompt_id, content, options, timeout_s, clarify } => {
+            let .Some(turn) = me.by_chat.get(chat) else { return not_done("no turn runs in that chat") }
+            let id = me.message_id()
+            let f = me.inflight.held(turn, "by_chat names a held turn")
+            f[0].1.carded = f[0].1.carded || clarify
+            // the engine posts an open reply before the card; the steps
+            // before it go first, as soon as a reply's files are in
+            f[0].1.stop_waiting_for_words()
+            me.drain(turn, false)
+            me.out(turn, fragment.bridge.runtime.Event.Prompt { turn: turn.clone(), prompt: prompt_id.clone(), text: content.clone(), options: options.clone(), ttl_ms: timeout_s.map({ move s => s.saturating_mul(1000) }) })
+            done_as(id)
+        }
+        .SendMedia { chat, source_url, caption, filename, .. } => {
+            let .Some(file) = me.hosted(source_url) else { return not_done("only media uploaded to this connector, or at an http(s) URL, is sent") }
+            let named = fragment.bridge.runtime.LocalFile { name: filename.clone() ?? file.name.clone(), ..file.clone() }
+            // a message's file sent on is pinned for the reply's life
+            me.attach(chat, caption, fragment.bridge.scratch.pinned(named))
+        }
+        .GetChatInfo { chat } => js.obj([("success", js.yes(true)), ("chat_info", js.obj([("name", js.of(me.chat_name(chat))), ("type", js.text("group"))]))]),
+        .Unsupported { op } => not_done("unsupported op $op"),
+    }
+}
+
+/// An op's answers.
+priv fn done() -> std.json.Value {
+    js.obj([("success", js.yes(true))])
+}
+
+priv fn done_as(id: str) -> std.json.Value {
+    js.obj([("success", js.yes(true)), ("message_id", js.of(id))])
+}
+
+priv fn not_done(why: str) -> std.json.Value {
+    js.obj([("success", js.yes(false)), ("error", js.of(why))])
+}
+
+/// One line per op Hermes asks for: its kind and ids, never its text.
+priv fn Loop.log_op(me: Loop, action: fragment.bridge.runtime.relay.wire.Action) needs { bridge.All } {
+    let line = match action {
+        .Send { chat, content, reply, .. } => js.obj([("op", js.text("send")), ("chat", js.of(chat)), ("reply", js.of(reply)), ("chars", js.of(std.text.char_count(content))), ("turn", js.of(me.by_chat.get(chat)))]),
+        .Edit { chat, message_id, content } => js.obj([("op", js.text("edit")), ("chat", js.of(chat)), ("message", js.of(message_id)), ("chars", js.of(std.text.char_count(content)))]),
+        .React { chat, message_id, emoji, remove } => js.obj([("op", js.text("react")), ("chat", js.of(chat)), ("message", js.of(message_id)), ("emoji", js.of(emoji)), ("remove", js.of(remove)), ("turn", js.of(me.by_chat.get(chat)))]),
+        .Draft { chat, draft_id, content, done } => js.obj([("op", js.text("draft")), ("chat", js.of(chat)), ("draft", js.of(draft_id)), ("final", js.of(done)), ("chars", js.of(std.text.char_count(content)))]),
+        .Prompt { chat, prompt_id, options, .. } => js.obj([("op", js.text("prompt")), ("chat", js.of(chat)), ("prompt", js.of(prompt_id)), ("options", js.of(options.len()))]),
+        .Unsupported { op } => js.obj([("op", js.of(op)), ("supported", js.yes(false))]),
+        .Delete { .. } => js.obj([("op", js.text("delete"))]),
+        .Typing { .. } => js.obj([("op", js.text("typing"))]),
+        .SendMedia { .. } => js.obj([("op", js.text("sendmedia"))]),
+        .GetChatInfo { .. } => js.obj([("op", js.text("getchatinfo"))]),
+    }
+    fragment.bridge.log.event("relay.op", line)
+}
+
+/// The agent and chat whose command, said beside a turn, a message answers:
+/// one it names, or a side question's answer after it.
+priv fn Loop.said_beside(me: Loop, chat: str, content: str, reply_to: Option<str>) -> Option<(str, str)> {
+    if reply_to is .Some(r) {
+        for (id, agent, frag) in me.asides {
+            if id == r {
+                return .Some((agent.clone(), frag.clone()))
+            }
+        }
+        return .None
+    }
+    if !fragment.bridge.runtime.relay.wire.btw_answer(content) {
+        return .None
+    }
+    let (frag, agent) = fragment.bridge.runtime.relay.wire.split_chat_id(chat)?
+    .Some((agent, frag))
+}
+
+/// Whether the chat's turn had its "Other" answered in words, and its ask
+/// for them is still to come.
+priv fn Loop.worded_in(me: Loop, chat: str) -> bool {
+    let .Some(turn) = me.by_chat.get(chat) else { return false }
+    match me.inflight.get_view(turn) {
+        .Some(f) => f.worded,
+        .None => false,
+    }
+}
+
+/// The chat's name: its turn's, else its fragment's.
+priv fn Loop.chat_name(me: Loop, chat: str) -> str {
+    if me.by_chat.get(chat) is .Some(turn) && me.inflight.get_view(turn) is .Some(f) {
+        return f.start.chat_name.clone()
+    }
+    match fragment.bridge.runtime.relay.wire.split_chat_id(chat) {
+        .Some((f, _)) => match base.split_once(f, ".") {
+            .Some((first, _)) => first.clone(),
+            .None => f.clone(),
+        },
+        .None => chat.clone(),
+    }
+}
+
+/// A `send`: a reply part, a notice, a question, or no reply at all.
+priv fn Loop.said(mut me: Loop, chat: str, content: str, reply: bool) -> std.json.Value needs { bridge.All } {
+    let id = me.message_id()
+    let (text, _) = fragment.bridge.runtime.relay.wire.uncursored(content)
+    let .Some(turn) = me.by_chat.get(chat) else {
+        let .Some((frag, agent)) = fragment.bridge.runtime.relay.wire.split_chat_id(chat) else { return not_done("no chat by that id") }
+        // a notice after its turn (its review, released once
+        // the turn is done) is still that turn's
+        match fragment.bridge.runtime.relay.wire.notice(text) {
+            .Some((category, text)) => me.emit(fragment.bridge.runtime.Event.Notice { agent, fragment: frag, category, text: text.clone() }),
+            .None => me.emit(fragment.bridge.runtime.Event.Say { agent, fragment: frag, text, files: [], room: fragment.bridge.runtime.relay.wire.room_of_chat_id(chat) }),
+        }
+        return done_as(id)
+    }
+    let f = me.inflight.held(turn, "by_chat names a held turn")
+    if f[0].1.start.routine && fragment.bridge.runtime.relay.wire.unexpected_silence(text) {
+        // a routine with nothing to tell, its answer exactly
+        // `[SILENT]`: nothing said, as Hermes' own cron delivers
+        // nothing for it; Hermes' warning in its place (Relay
+        // tells it no message needs no reply) is no reply nor
+        // notice, and its `✅` (it spoke) ends the turn
+        f[0].1.take_message(id.clone())
+        fragment.bridge.log.event("relay.silent", js.obj([("turn", js.of(turn))]))
+        return done_as(id)
+    }
+    let notice = if reply { Option<(fragment.bridge.records.NoticeCategory, str)>.None } else { fragment.bridge.runtime.relay.wire.notice(text) }
+    if notice is .Some((category, text)) {
+        // neither a reply nor a step: its edits change nothing
+        f[0].1.take_message(id.clone())
+        let (frag, agent) = (f[0].1.start.fragment.clone(), f[0].1.start.agent.fragment.clone())
+        fragment.bridge.log.event("relay.notice", js.obj([("turn", js.of(turn)), ("category", js.text(category.as_str()))]))
+        me.emit(fragment.bridge.runtime.Event.Notice { agent, fragment: frag, category, text: text.clone() })
+    } else if f[0].1.worded && base.trim(text).starts_with("✏️") {
+        // "Other"'s ask for words, which went with its answer
+        f[0].1.said = true
+        f[0].1.worded = false
+        f[0].1.take_message(id.clone())
+        fragment.bridge.log.event("relay.worded", js.obj([("turn", js.of(turn))]))
+    } else if fragment.bridge.runtime.relay.wire.question(text) is .Some(question) {
+        // asked in words: the question shows as the agent's
+        // (after any step before it), and the asker's next
+        // message is its answer
+        let part = f[0].1.next_part
+        f[0].1.next_part += 1
+        let _ = f[0].1.parts.insert(id.clone(), part)
+        f[0].1.asking = true
+        // no words to wait for: the steps before it go first
+        f[0].1.stop_waiting_for_words()
+        me.drain(turn, false)
+        me.out(turn, fragment.bridge.runtime.Event.Reply { turn: turn.clone(), part, text: question.clone() })
+        me.out(turn, fragment.bridge.runtime.Event.Asked { turn: turn.clone() })
+    } else if reply {
+        me.replied(turn, id, text)
+    } else {
+        // its progress, or another message answering nothing:
+        // no step (those are observed), nor words
+        f[0].1.take_message(id.clone())
+    }
+    done_as(id)
+}
+
+/// The model's words, whole (its answer, or what it said before a tool
+/// call): a reply part, which the engine posts at the next step, part, card
+/// or end. Words its steps waited for go before them; any other, in order.
+/// Late words before them were a step's: interim, said just before them,
+/// wherever they go.
+priv fn Loop.replied(mut me: Loop, turn: str, id: str, text: str) needs { bridge.All } {
+    let f = me.inflight.held(turn, "by_chat names a held turn")
+    let part = f[0].1.next_part
+    f[0].1.next_part += 1
+    let _ = f[0].1.parts.insert(id.clone(), part)
+    f[0].1.drafting = false
+    let said: Vec<fragment.bridge.runtime.Event> = []
+    if f[0].1.late_reply is .Some(late) {
+        said.push(fragment.bridge.runtime.Event.Interim { turn: turn.clone(), part: late })
+    }
+    f[0].1.late_reply = .None
+    said.push(fragment.bridge.runtime.Event.Reply { turn: turn.clone(), part, text: text.clone() })
+    // its image links are its files, once fetched: what
+    // comes after it waits for them
+    let links = fragment.bridge.runtime.relay.wire.image_links(text)
+    if f[0].1.words_at is .Some(at) {
+        f[0].1.words_at = .None
+        f[0].1.held_at = .None
+        let at = std.num.min(at, f[0].1.queue.len())
+        for i in 0..said.len() {
+            base.sure((try f[0].1.queue.insert(at + i, said[i].clone())), "at most its length")
+        }
+    } else {
+        if f[0].1.unworded_step {
+            f[0].1.unworded_step = false
+            f[0].1.late_reply = .Some(part)
+        } else {
+            f[0].1.worded_since_step = true
+        }
+        for e in said {
+            me.out(turn, e.clone())
+        }
+    }
+    if !links.is_empty() && me.inflight.get_mut(turn) is .Some(f) {
+        f[0].1.pictures += links.len()
+        let _ = f[0].1.pictured.insert(part, text.clone())
+    }
+    me.picture(turn, part, links)
+    me.drain(turn, false)
+}
+
+/// The id of a file Hermes uploaded to `/relay/media` (or a message's,
+/// re-hosted there) that a URL names.
+priv fn Loop.media_id(me: Loop, url: str) -> Option<str> {
+    let (_, id) = base.rsplit_once(url, "/relay/media/")?
+    if !std.sync.Shared.with_mutex(me.media, { mut t => t.by_id.contains(id) }) {
+        return .None
+    }
+    .Some(id.clone())
+}
+
+/// That file, for a reply: in use once more if it is pinned, before the
+/// table may let it go.
+priv fn Loop.hosted(me: Loop, url: str) -> Option<fragment.bridge.runtime.LocalFile> needs { bridge.All } {
+    let (_, id) = base.rsplit_once(url, "/relay/media/")?
+    std.sync.Shared.with_mutex(me.media, { mut t => match t.by_id.get(id) {
+        .Some(m) => Option.Some(again(m.file)),
+        .None => .None,
+    } })
+}
+
+/// A file of the chat's turn, its own reply part with its caption: the
+/// op's answer.
+priv fn Loop.attach(mut me: Loop, chat: str, caption: str, file: fragment.bridge.runtime.LocalFile) -> std.json.Value needs { bridge.All } {
+    let id = me.message_id()
+    let .Some(turn) = me.by_chat.get(chat) else {
+        let .Some((frag, agent)) = fragment.bridge.runtime.relay.wire.split_chat_id(chat) else {
+            let_go(file)
+            return not_done("no chat by that id")
+        }
+        // A background completion has no bridge-owned turn, just as
+        // its text send above. Its file is a reply of its own, in its
+        // conversation's room.
+        let room = fragment.bridge.runtime.relay.wire.room_of_chat_id(chat)
+        me.emit(fragment.bridge.runtime.Event.Say { agent, fragment: frag, text: caption.clone(), files: [file.clone()], room })
+        return done_as(id)
+    }
+    let f = me.inflight.held(turn, "held")
+    let part = f[0].1.next_part
+    f[0].1.next_part += 1
+    // a part of its own: the engine posts the one open before it; the
+    // steps before it go first, as soon as a reply's files are in
+    f[0].1.stop_waiting_for_words()
+    me.drain(turn, false)
+    if !base.trim(caption).is_empty() {
+        me.out(turn, fragment.bridge.runtime.Event.Reply { turn: turn.clone(), part, text: caption.clone() })
+    }
+    me.out(turn, fragment.bridge.runtime.Event.Attachment { turn: turn.clone(), part, file: file.clone() })
+    done_as(id)
+}
+
+/// A file Hermes sends by a URL of its provider's (FAL's image, say):
+/// fetched apart from the loop (`fetch`, within its bounds), kept with
+/// the uploads, then attached as an upload is, and the op answered then
+/// (`Wire::Fetched`, `fetched`). Refused, it answers why, and Hermes
+/// sends the link as text instead.
+priv fn Loop.fetch_media(mut me: Loop, request: str, chat: str, url: str, caption: str, filename: Option<str>) -> Option<std.json.Value> needs { bridge.All } {
+    fragment.bridge.log.event("relay.op", js.obj([("op", js.text("send_media")), ("chat", js.of(chat)), ("by_url", js.yes(true)), ("turn", js.of(me.by_chat.get(chat)))]))
+    if !me.by_chat.contains(chat) && fragment.bridge.runtime.relay.wire.split_chat_id(chat).is_none() {
+        return .Some(not_done("no chat by that id"))
+    }
+    me.spoke(chat)
+    // no dial: no one to answer, nor to fetch it for
+    if me.conn is .Some(dial) {
+        me.fetches.go(Fetch.Sent { conn: dial.conn, request: request.clone(), chat: chat.clone(), url: url.clone(), caption: caption.clone(), filename: filename.clone() })
+    }
+    .None
+}
+
+/// A reply's image links (`wire::image_links`: Hermes sends them as
+/// images only from a reply it did not stream, and ours stream), each
+/// fetched as a file sent by URL is (`Wire::Pictured`, `pictured`).
+priv fn Loop.picture(me: Loop, turn: str, part: u32, links: [(str, str)]) needs { bridge.All } {
+    for (link, url) in links {
+        me.fetches.go(Fetch.Picture { turn: turn.clone(), part, link: link.clone(), url: url.clone() })
+    }
+}
+
+/// One of a reply's image links, fetched: the reply without it, and the
+/// file on it, put right after that reply's own events (before whatever
+/// came after it, which waited); refused, the link stays. The last of a
+/// turn's lets go what waited for it (its end among them).
+priv fn Loop.pictured(mut me: Loop, turn: str, part: u32, link: str, file: Result<fragment.bridge.runtime.LocalFile, str>) needs { bridge.All } {
+    // a turn over (stopped, gone quiet) takes no file
+    let .Some(f) = me.inflight.get_mut(turn) else {
+        if file is .Ok(file) {
+            let_go(file)
+        }
+        return
+    }
+    f[0].1.pictures = f[0].1.pictures.saturating_sub(1)
+    // a part taken back since (Hermes' delete) shows nothing of it
+    let shown: Option<str> = .None
+    if file.is_ok() && f[0].1.pictured.get(part) is .Some(text) {
+        let left = fragment.bridge.runtime.relay.wire.without_links(text, [link.clone()])
+        let _ = f[0].1.pictured.insert(part, left.clone())
+        shown = .Some(left)
+    }
+    if f[0].1.pictures == 0 {
+        f[0].1.pictured.clear()
+    }
+    if file is .Ok(file) {
+        if shown is .Some(text) {
+            let files = [fragment.bridge.runtime.Event.Reply { turn: turn.clone(), part, text: text.clone() }, fragment.bridge.runtime.Event.Attachment { turn: turn.clone(), part, file: file.clone() }]
+            if !f[0].1.put_after(part, files) {
+                // its reply went out, and all that came after it waits: now
+                for e in files {
+                    me.emit(e.clone())
+                }
+            }
+        } else {
+            let_go(file)
+        }
+    }
+    me.drain(turn, false)
+}
+
+/// A file sent by URL, fetched or refused: attached to the chat's turn
+/// still running, and the op's answer.
+priv fn Loop.fetched(mut me: Loop, chat: str, caption: str, file: Result<fragment.bridge.runtime.LocalFile, str>) -> std.json.Value needs { bridge.All } {
+    match file {
+        .Ok(file) => me.attach(chat, caption, file),
+        .Err(why) => not_done("the file at that URL is not sent: $why"),
+    }
+}
+
+/// A tool call's end, a step of its turn (which said something, so its
+/// `✅` ends it), after the model's words before the call: a reply part
+/// the engine posts before the step. One that comes while its words
+/// still stream (their `send` to come) waits for them, which go before
+/// it (`Inflight::words_at`); one that comes while something before it
+/// is not whole waits in order (`out`).
+priv fn Loop.step(mut me: Loop, turn: str, step: fragment.bridge.records.Step) needs { bridge.All } {
+    let .Some(f) = me.inflight.get_mut(turn) else { return }
+    f[0].1.said = true
+    f[0].1.unworded_step = !f[0].1.drafting && !f[0].1.worded_since_step
+    f[0].1.worded_since_step = false
+    if f[0].1.drafting && f[0].1.words_at.is_none() {
+        f[0].1.words_at = .Some(f[0].1.queue.len())
+        f[0].1.held_at = .Some(clock.now())
+        fragment.bridge.log.event("relay.steps_wait", js.obj([("turn", js.of(turn)), ("for", js.text("words"))]))
+    }
+    me.out(turn, fragment.bridge.runtime.Event.Step { turn: turn.clone(), step: step.clone() })
+}
+
+/// An event of the turn, in its order: at once, or, while something
+/// before it is not whole (`Inflight::waits`) or others wait, behind
+/// them. Bounded: past `limits::QUEUED_EVENTS_MAX` waiting, all go at
+/// once (a file still coming is then too late for its reply).
+priv fn Loop.out(mut me: Loop, turn: str, move e: fragment.bridge.runtime.Event) needs { bridge.All } {
+    let .Some(f) = me.inflight.get_mut(turn) else {
+        if e is .Attachment { file, .. } {
+            let_go(file)
+        }
+        return
+    }
+    if e is .Step { .. } {
+        f[0].1.went_on()
+    }
+    if !f[0].1.waits() && f[0].1.queue.is_empty() {
+        me.emit(e)
+        return
+    }
+    f[0].1.queue.push(e)
+    let waiting = f[0].1.queue.len()
+    if waiting >= fragment.bridge.limits.QUEUED_EVENTS_MAX {
+        fragment.bridge.log.event("relay.queue_full", js.obj([("turn", js.of(turn)), ("events", js.of(waiting))]))
+        me.drain(turn, true)
+    }
+}
+
+/// What waits goes, in order, once nothing is awaited; or at once
+/// (`force`: an end that is no idle one, a queue past its bound). Its
+/// end among them lets the turn go.
+priv fn Loop.drain(mut me: Loop, turn: str, force: bool) needs { bridge.All } {
+    let .Some(f) = me.inflight.get_mut(turn) else { return }
+    if f[0].1.queue.is_empty() || (!force && f[0].1.waits()) {
+        return
+    }
+    if force {
+        f[0].1.stop_waiting_for_words()
+    }
+    let waited = f[0].1.queue.clone()
+    f[0].1.queue = []
+    fragment.bridge.log.event("relay.released", js.obj([("turn", js.of(turn)), ("events", js.of(waited.len())), ("force", js.of(force))]))
+    if waited.any({ e => e is .End { .. } }) {
+        me.forget(turn)
+    }
+    for e in waited {
+        me.emit(e.clone())
+    }
+}
+
+/// When the soonest wait for words alone runs out (a wait on image
+/// links is the fetch's, which answers within its own bound).
+priv fn Loop.hold_due(me: Loop) -> Option<u64> {
+    let due: Option<u64> = .None
+    for (_, f) in me.inflight.entries_view() {
+        if f.pictures == 0 && f.held_at is .Some(at) {
+            let at = at + os.ms(fragment.bridge.limits.STEP_HOLD_MS)
+            due = .Some(std.num.min(due ?? at, at))
+        }
+    }
+    due
+}
+
+/// Steps whose wait for the words before them ran out post now: the
+/// words, should their `send` still come, are a reply after them.
+priv fn Loop.held_out(mut me: Loop) needs { bridge.All } {
+    let now = clock.now()
+    let due: Vec<str> = []
+    for (id, f) in me.inflight.entries_view() {
+        if f.pictures == 0 && f.held_at is .Some(at) && at + os.ms(fragment.bridge.limits.STEP_HOLD_MS) <= now {
+            due.push(id.clone())
+        }
+    }
+    for turn in due {
+        if me.inflight.get_mut(turn) is .Some(f) {
+            f[0].1.stop_waiting_for_words()
+        }
+        fragment.bridge.log.event("relay.steps_held_out", js.obj([("turn", js.of(turn)), ("ms", js.of(fragment.bridge.limits.STEP_HOLD_MS))]))
+        me.drain(turn, false)
+    }
+}
+
+/// The turn's end, after all that waits: done with a reply's images
+/// still coming, once they are in hand; stopped or failed, at once (a
+/// file still coming is let go).
+priv fn Loop.end(mut me: Loop, turn: str, outcome: fragment.bridge.records.Outcome) needs { bridge.All } {
+    let .Some(f) = me.inflight.get_mut(turn) else { return }
+    let idle = outcome is .Idle
+    if f[0].1.ending {
+        // its idle end waits for a file; a stop or failure now ends it
+        if !idle {
+            me.drain(turn, true)
+        }
+        return
+    }
+    f[0].1.ending = true
+    f[0].1.stop_waiting_for_words()
+    f[0].1.queue.push(fragment.bridge.runtime.Event.End { turn: turn.clone(), outcome: outcome.clone() })
+    me.drain(turn, !idle)
+}
+
+/// The chat's turn said something (so its next `✅` is its end), and
+/// went on from a voice answer (`went_on`).
+priv fn Loop.spoke(mut me: Loop, chat: str) {
+    let .Some(turn) = me.by_chat.get(chat) else { return }
+    if me.inflight.get_mut(turn) is .Some(f) {
+        f[0].1.said = true
+        f[0].1.went_on()
+    }
+}

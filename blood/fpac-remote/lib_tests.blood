@@ -1,0 +1,50 @@
+namespace fpac_remote
+
+// Goal: names are refused outside their grammar. Method: the valid
+// shapes and one of each invalid kind.
+test "names" {
+    assert name_epoch("e1/s1") == .Some(1)
+    assert name_epoch("e18446744073709551615/c0.x-y") == .Some(u64.MAX)
+    for bad in ["e0/s1", "e01/s1", "e/s1", "x1/s1", "e1/", "e1/S1", "e1/1s", "e1/s/1", "e1/s 1", "e99999999999999999999/s1"] {
+        assert name_epoch(bad) == .None // {bad}
+    }
+    assert name_epoch("e1/${std.text.repeat("a", 100)}") == .None
+}
+
+/// `s` with its first `a` made `b`.
+priv fn once(s: str, a: str, b: str) -> str {
+    let (before, after) = base.split_once(s, a) ?? return s.clone()
+    "$before$b$after"
+}
+
+// Goal: a head's line round-trips, with and without a checkpoint, and
+// a malformed one is refused. Method: both, then six bad lines.
+test "head lines" {
+    let h = Head { epoch: 7, checkpoint: .Some(CheckpointRef { epoch: 6, seq: 2, sum: sha256(b"c") }), clean: false }
+    assert Head.decode(h.encode()) == .Some(h)
+    let n = Head { epoch: 1, checkpoint: .None, clean: false }
+    let c = Head { clean: true, ..h }
+    assert c.encode().ends_with(" clean")
+    assert Head.decode(c.encode()) == .Some(c)
+    assert Head.decode("${h.encode()} dirty") == .None
+    assert Head.decode(n.encode()) == .Some(n)
+    for bad in ["", "7", "0 - - -", "7 6 2", "7 6 0 aa", "7 - 2 -", "x - - -"] {
+        assert Head.decode(bad) == .None // {bad}
+    }
+    // one spelling only: no sign, no leading zero, lowercase hex, and
+    // numbers the platform compares exactly
+    let line = h.encode()
+    for bad in [once(line, "7", "+7"), once(line, "7", "07"), once(line, " 2 ", " 02 "), std.text.upper(line), "${fpac_remote.limits.HEAD_NUMBER_MAX + 1} - - -"] {
+        assert Head.decode(bad) == .None // {bad}
+    }
+    assert Head.decode("${fpac_remote.limits.HEAD_NUMBER_MAX} - - -").is_some()
+}
+
+// Goal: hex round-trips, and anything but 64 lowercase digits is
+// refused. Method: a checksum, then wrong lengths and cases.
+test "hex round trip" {
+    let s = sha256(b"fpac")
+    assert unhex32(hex(s)) == .Some(s)
+    assert unhex32(std.text.upper(hex(s))) == .None
+    assert unhex32(hex(s)[1..]) == .None
+}

@@ -1,0 +1,258 @@
+namespace fragment.cli.sync.pass
+
+// ---- end-to-end against the mock code.storage ----
+
+/// The fake's request counts, as a test states them.
+priv fn counts(routes: [(str, u32)]) -> sorted.Map<str, u32> {
+    sorted.Map.of(routes.to_vec())
+}
+
+/// Goal: a pass reads main's head and listing once. Method: count the
+/// fake's requests for passes over a synced folder. Before, a pass with
+/// nothing to push read the head three times and listed twice, and one
+/// that pushed listed again after its own commit.
+test "a pass reads the head and the listing once" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.txt", b"a".to_vec()), ("b.txt", b"b".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("reads-once")
+            let _ = sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            let _ = mock.take_requests("")
+            let read_once = counts([("GET branch", 1), ("GET files/metadata", 1), ("GET storage-token", 1)])
+
+            let idle = sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert idle.pushed.is_empty() && idle.pulled.is_empty() && !idle.landed // {idle:?}
+            assert mock.take_requests("") == read_once // a mirror pass with nothing to do
+            let _ = sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            assert mock.take_requests("") == read_once // a pull pass with nothing to do
+
+            files.write(paths.join(dir, "a.txt"), b"changed")?
+            files.remove_file(paths.join(dir, "b.txt"))?
+            let pushed = sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert pushed.pushed == ["a.txt"] && pushed.deleted_remote == ["b.txt"]
+            assert pushed.pulled.is_empty() && pushed.landed // {pushed:?}
+            assert pushed.head == mock.branch("t--k3x9", "main") // the pass ends on its own commit
+            assert mock.take_requests("") == counts([("GET branch", 1), ("GET files/metadata", 1), ("POST commit-pack", 1), ("GET storage-token", 1), ("POST refresh", 1)]) // a pass that pushes lists once, and its pull reads the listing it derived
+
+            // the derived listing named our commit, so nothing reads as changed
+            let again = sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert again.pushed.is_empty() && again.pulled.is_empty() && again.conflicts.is_empty() // {again:?}
+            assert mock.take_requests("") == read_once
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+priv fn journal_ino(dir: str) -> u64 needs { fcli.All } {
+    base.sure(try files.metadata(paths.join(dir, ".fragment/state.json")), "the journal").ino
+}
+
+/// Goal: the journal is written when a pass changed it, and only
+/// then. Method: its inode across an idle pass and a pushing one (the
+/// write is a rename, so a new inode). Before, every pass rewrote and
+/// fsynced it.
+test "the journal is written only when it changed" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.txt", b"a".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("journal-writes")
+            let _ = sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            let first = journal_ino(dir)
+            let _ = sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert journal_ino(dir) == first // an idle pass leaves it alone
+            files.write(paths.join(dir, "b.txt"), b"b")?
+            let _ = sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert journal_ino(dir) != first // a pass that pushed wrote it
+            assert fragment.cli.sync.journal.load_state(dir, "t--k3x9")?.files.contains(fragment.cli.sync.tests.rp("b.txt"))
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+priv fn entries(l: fragment.cli.sync.listing.Listing) -> sorted.Map<str, (u64, str, str)> {
+    let out: Vec<(str, (u64, str, str))> = []
+    for (_, f) in l.files.entries() {
+        out.push((f.path.as_str().clone(), (f.size, f.mode.clone(), f.last_commit_sha.clone())))
+    }
+    sorted.Map.of(out)
+}
+
+/// Goal: the listing a pass derives after its own commit is the one
+/// main lists. Method: commit changes (an edit, a new file, a
+/// deletion) on a listing's head, derive, list main, and compare every
+/// entry.
+test "a derived listing is the listing of main" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.txt", b"a".to_vec()), ("b.txt", b"b".to_vec()), ("c/d.txt", b"d".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let storage = fragment.cli.codestorage.CodeStorage.connect(c, "t--k3x9", fragment.cli.codestorage.Wants.Write)?
+            let before = fragment.cli.sync.listing.list_main(storage)?
+            let changes = [
+                fragment.cli.codestorage.Change.Upsert { path: fragment.cli.sync.tests.rp("a.txt"), bytes: b"a, longer now".clone() },
+                fragment.cli.codestorage.Change.Upsert { path: fragment.cli.sync.tests.rp("c/new.txt"), bytes: b"new".clone() },
+                fragment.cli.codestorage.Change.Delete { path: fragment.cli.sync.tests.rp("b.txt") },
+            ]
+            let tip = storage.commit(before.head, "edit", fragment.cli.codestorage.Author.writer("deadbeef"), changes)?
+            let derived = before.landed(tip, changes)
+            let listed = fragment.cli.sync.listing.list_main(storage)?
+            assert derived.head == listed.head
+            assert entries(derived) == entries(listed)
+            assert entries(listed).len() == 3 // a.txt, c/d.txt, c/new.txt
+        })
+    }
+}
+
+test "push conflicting parent retries then succeeds" {
+    provide { fcli.Host } {
+        // competitor moves the tip once: our pack 409s, we refetch,
+        // rebuild, and land on the new tip — both changes survive
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [])
+            mock.sabotage_commit_packs(1)
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("push-conflict-once")
+            files.write(paths.join(dir, "a.txt"), b"alpha")?
+            let report = sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Push))?
+            assert report.pushed.len() == 1
+            assert mock.file_at("t--k3x9", "main", "competitor.txt").is_some() // competitor commit survives
+            assert mock.file_at("t--k3x9", "main", "a.txt") == .Some(b"alpha".to_vec())
+            assert mock.commit_pack_count() >= 2 // one rejected attempt plus one landing
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+test "push conflicting parent forever is bounded" {
+    provide { fcli.Host } {
+        // every attempt is sabotaged: explicit error after MAX_CAS_ATTEMPTS
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [])
+            mock.sabotage_commit_packs(99)
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("push-conflict-forever")
+            files.write(paths.join(dir, "a.txt"), b"alpha")?
+            let err = base.refusal(try sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Push)))
+            assert "$err".contains("branch kept moving") // got: {err}
+            assert mock.commit_pack_count() == fragment.cli.codestorage.MAX_CAS_ATTEMPTS // exactly the bounded number of attempts
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+/// Goal: a sync whose commit landed but lost its answer ends clean.
+/// Method: the fake applies the pass's commit and drops the answer. The
+/// old client sent the pack again (a 409), then recorded a conflict
+/// with a copy of its own bytes and exited 3. Now: one pack, no
+/// conflict, exit 0, and the next pass has nothing to do.
+test "a lost commit answer adopts what landed" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("doc.md", b"base".to_vec()), ("gone.md", b"g".to_vec()), ("kept.md", b"k".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("lost-answer")
+            let _ = sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            files.write(paths.join(dir, "doc.md"), b"ours, changed")?
+            files.write(paths.join(dir, "new.md"), b"new")?
+            files.remove_file(paths.join(dir, "gone.md"))?
+            mock.drop_commit_answers("t--k3x9", 1)
+            let report = sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert report.conflicts.is_empty() // {:?}
+            assert report.exit_code() == 0
+            assert mock.commit_pack_count() == 1 // the pack was sent once
+            let copies = fragment.cli.sync.tests.conflict_copies(dir).len()
+            assert copies == 0 // no conflict copy
+            assert mock.file_at("t--k3x9", "main", "doc.md") == .Some(b"ours, changed".to_vec())
+            assert mock.file_at("t--k3x9", "main", "new.md") == .Some(b"new".to_vec())
+            assert mock.file_at("t--k3x9", "main", "gone.md").is_none()
+            assert files.read(paths.join(dir, "doc.md"))? == b"ours, changed"
+            let st = fragment.cli.sync.journal.load_state(dir, "t--k3x9")?
+            assert !st.files.contains(fragment.cli.sync.tests.rp("gone.md")) // the landed deletion leaves no row
+            let again = sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert again.pushed.is_empty() && again.pulled.is_empty() && again.conflicts.is_empty() // {again:?}
+            assert mock.commit_pack_count() == 1 // and nothing is left to send
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+/// Goal: a push whose blob is not stored commits nothing, and says
+/// which file. Method: a folder of notes and one file of 1 MiB, whose
+/// upload fails (the fake host answers no blob threshold), the notes
+/// read at once beside it.
+test "a push whose blob is not stored commits nothing" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("seed.md", b"s".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("push-blob-fails")
+            for i in 0..12 {
+                files.write_text(paths.join(dir, "n-${base.fmt(i, "02")}.md"), "note $i")?
+            }
+            files.write(paths.join(dir, "big.bin"), seq.repeat(7u8, fragment.core.blob.BLOB_MIN_BYTES + 17))?
+            let before = mock.commit_pack_count()
+            let failed = base.refusal(try sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror)))
+            assert "$failed".contains("big.bin") // {failed}
+            assert mock.commit_pack_count() == before // nothing committed
+            assert !files.exists(fragment.cli.sync.journal.state_path(dir)) // and no journal
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+priv fn all_there(dir: str, seeded: [(str, Vec<u8>)]) needs { fcli.All } {
+    for (p, b) in seeded {
+        assert (try files.read(paths.join(dir, p))) is .Ok(here) && here == b // {p}
+    }
+    assert base.sure(try fragment.cli.sync.journal.load_state(dir, "t--k3x9"), "the journal").files.len() == seeded.len() // a journal row for each
+}
+
+/// The file reads asked of the fake since this was last asked.
+priv fn reads_of(mock: fragment.fakes.codestorage.CodeStorage) -> u32 {
+    mock.take_requests("").get("GET file") ?? 0
+}
+
+/// Goal: a pull reads its files READS_AT_ONCE at a time, and a failed
+/// read leaves no journal that reads as complete. Method: a 40-file
+/// main pulled into an empty folder (valid), again (replay); into
+/// another with one file's read failing (a typed error, no journal),
+/// then again once it answers (restart): each file is read once in
+/// all, what the failed pass wrote adopted by its content.
+test "a pull reads at once and a failed read saves no journal" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let seeded: Vec<(str, Vec<u8>)> = []
+            for i in 0..40 {
+                seeded.push(("d${i % 3}/f-${base.fmt(i, "02")}.md", std.bytes.of_str("file $i\n")))
+            }
+            mock.seed_repo("t--k3x9", seeded)
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("pull-at-once")
+            let _ = mock.take_requests("")
+            let pulled = sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            assert pulled.pulled.len() == seeded.len()
+            all_there(dir, seeded)
+            assert reads_of(mock) == 40 // each file read once
+            let again = sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            assert again.pulled.is_empty() // {again:?}
+            assert reads_of(mock) == 0 // a replay reads nothing
+
+            let cut = fragment.cli.sync.tests.tmpdir("pull-cut")
+            mock.fail_file_read(.Some("d1/f-19.md"))
+            let failed = base.refusal(try sync_once(c, "t--k3x9", cut, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull)))
+            assert (failed is .Cs(_)) // {failed}
+            assert !files.exists(fragment.cli.sync.journal.state_path(cut)) // a failed pull saves no journal
+            assert !files.exists(paths.join(cut, "d1/f-19.md"))
+            mock.fail_file_read(.None)
+            let _ = mock.take_requests("")
+            let resumed = sync_once(c, "t--k3x9", cut, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            all_there(cut, seeded)
+            assert resumed.pulled.contains("d1/f-19.md") // {resumed:?}
+            assert reads_of(mock) == 40 // each file read once more: what landed adopted by its content, the rest fetched
+            let _ = try files.remove_dir_all(dir)
+            let _ = try files.remove_dir_all(cut)
+        })
+    }
+}

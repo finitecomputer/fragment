@@ -1,0 +1,168 @@
+/// SimpleX's core, one per door: started with the bridge's own command line
+/// (`run::core_args`, the same flags and reasons as a computer's core), its
+/// bot API on loopback read back from `/proc` (`run::listening_port`), and
+/// every frame it says handed to the runner's loop, in order.
+namespace fragment.simplex_door.core
+
+/// Commands written to the core and not yet sent, at most (the bridge's
+/// own bound for one core's writer).
+pub const WRITER_MAX: u64 = 64
+/// The end of the core's stderr kept, for why it ended.
+priv const STDERR_TAIL_BYTES: u64 = 2_048
+/// Its bot API answers within this of its process starting, or the start
+/// failed. A computer's core is given `run::CONNECT_MS_MAX`; a door's runs on
+/// a `lite` instance's 1/16 of a CPU, which a self-hosted box's engine holds
+/// it to, and a new core's first start builds its databases there: 24 s for
+/// the core alone on a box's Mac (2026-12-18, 0.2 s on its whole CPU), so
+/// the 30 s a computer's has ended every first start there. A start of a
+/// core whose databases exist took 1.4 s at the same share. Under the setup
+/// page's wait for a link (templates/simplex `STEP_WAIT_MS`, 2 minutes).
+priv const CONNECT_MS_MAX: u64 = 100_000
+
+pub struct Core {
+    priv pid: u32,
+    pub writer: chan.Queue<str>,
+    /// When its process started (ms since the Unix epoch): what its chats
+    /// say changed before it, an earlier life did (`Input::Conns`).
+    pub spawned_ms: u64,
+}
+
+/// The core started and its bot API dialed; every frame it says, its
+/// process's end (`CoreExited`), and its socket's (`CoreLost`: the process
+/// may live on), sent to `to`.
+/// `socks`: the runner's proxy, which every connection the core makes goes
+/// through (files.rs `Relay`).
+pub fn start(cfg: fragment.bridge.simplex.run.Config, dir: str, name: str, socks: Option<u16>, to: chan.Queue<fragment.simplex_door.Msg>, jobs: task.Jobs<fragment.simplex_door.Job>) -> Core needs { bridge.All } fails { base.Oops } {
+    let cmd = fragment.bridge.simplex.run.core_command(cfg.bin, dir).args(fragment.bridge.simplex.run.core_args(cfg, paths.join(dir, "sx"), dir, name, socks))
+    let proc = child.start(cmd, child.How { stderr: true }) catch { e => fail base.oops("the core did not start: $e") }
+    let pid = proc.id()
+    let spawned_ms = fragment.bridge.log.now_ms()
+    jobs.go(fragment.simplex_door.Job.Ends { core: move proc, to: to.share() })
+    let t0 = clock.now()
+    // bounded by CONNECT_MS_MAX
+    let ws = loop {
+        let why = match move dialed(pid, t0 + os.ms(CONNECT_MS_MAX)) {
+            .Ok(ws) => break move ws,
+            .Err(e) => "$e",
+        }
+        if clock.now() - t0 >= os.ms(CONNECT_MS_MAX) || !task.sleep(os.ms(100)) {
+            fail base.oops("its bot API: $why")
+        }
+    }
+    let writer = chan.Queue.new<str>(WRITER_MAX)
+    jobs.go(fragment.simplex_door.Job.Frames { ws: move ws, writes: writer.share(), to: to.share() })
+    Core { pid, writer: move writer, spawned_ms }
+}
+
+/// Its bot API, once it listens.
+priv fn dialed(pid: u32, until: u64) -> Result<wsock.Socket, base.Oops> needs { bridge.All } {
+    let port = fragment.bridge.simplex.run.listening_port(pid) ?? return .Err(base.oops("its bot API is not listening"))
+    match move (try wsock.connect("ws://127.0.0.1:$port", http.headers(), wsock.Limits {}, until)) {
+        .Ok(ws) => .Ok(move ws),
+        .Err(e) => .Err(base.oops("$e")),
+    }
+}
+
+/// `Job.Ends`: the core's stderr read to its end, its end waited for, and
+/// told with the last thing it said.
+pub fn ends(move core: child.Child, move to: chan.Queue<fragment.simplex_door.Msg>) needs { bridge.All } {
+    let tail: Vec<u8> = []
+    match move core.take_stderr() {
+        .Some(err) => {
+            let buf = [0u8; 1024]
+            // bounded by the process: its stderr ends with it
+            while (try err.read(mut buf)) is .Ok(n) {
+                if n == 0 {
+                    break
+                }
+                for b in buf[..n] {
+                    tail.push(b)
+                }
+                if tail.len() > STDERR_TAIL_BYTES {
+                    let past = tail.len() - STDERR_TAIL_BYTES
+                    let _ = seq.drain_first(mut tail, past)
+                }
+            }
+            err.close()
+        }
+        .None => {}
+    }
+    let status = match core.wait() {
+        .Some(s) => "$s",
+        .None => "not waited for",
+    }
+    core.free()
+    let last = ""
+    for l in std.text.from_utf8_lossy(tail).lines() {
+        if !base.trim(l).is_empty() {
+            last = l.clone()
+        }
+    }
+    let _ = fragment.simplex_door.told(to, fragment.simplex_door.Msg.CoreExited("it ended ($status): ${fragment.bridge.simplex.wire.cut(last, 200)}"))
+    fragment.simplex_door.Msg.let_go(move to)
+}
+
+/// What the socket's task meets next.
+priv enum Next {
+    /// A frame to write; none, once the runner is gone.
+    Write { frame: Option<str> },
+    /// What the core said; none, once it closed.
+    Read { said: Option<Result<wsock.Message, wsock.Error>> },
+}
+
+/// `Job.Frames`: what the runner writes to the core, and what it says, each
+/// frame in order.
+pub fn frames(move ws: wsock.Socket, move writes: chan.Queue<str>, move to: chan.Queue<fragment.simplex_door.Msg>) needs { bridge.All } {
+    // bounded by the socket, which closes with the process
+    let lost = loop {
+        let next = task.select<Next>({ mut w =>
+            if writes.poll(w) is .Some(frame) {
+                .Some(Next.Write { frame })
+            } else if ws.poll(mut w) is .Some(said) {
+                .Some(Next.Read { said })
+            } else {
+                .None
+            }
+        }) ?? break false
+        match next {
+            .Write { frame: .Some(frame) } => if (try ws.send(wsock.Message.Text { text: frame })).is_err() {
+                break true
+            }
+            .Write { frame: .None } => break false,
+            .Read { said: .Some(.Ok(.Text { text })) } if text.len() <= fragment.bridge.simplex.wire.FRAME_MAX_BYTES => if !fragment.simplex_door.told(to, fragment.simplex_door.Msg.Frame(text)) {
+                break false
+            }
+            .Read { said: .Some(.Ok(.Text { text })) } => fragment.bridge.log.event("door.frame_too_large", js.obj([("bytes", js.of(text.len()))])),
+            .Read { said: .Some(.Ok(_)) } => {}
+            .Read { said: .Some(.Err(_)) } => break true,
+            .Read { said: .None } => break true,
+        }
+    }
+    if lost {
+        let _ = fragment.simplex_door.told(to, fragment.simplex_door.Msg.CoreLost)
+    }
+    ws.free()
+    writes.free()
+    fragment.simplex_door.Msg.let_go(move to)
+}
+
+/// A core that is the test's own: what the runner writes to it goes to
+/// `writer`, and no process is signalled.
+pub fn Core.scripted(move writer: chan.Queue<str>) -> Core {
+    Core { pid: 0, writer: move writer, spawned_ms: 0 }
+}
+
+/// Asks the core's process to end (SIGTERM), or ends it (SIGKILL): its
+/// end is told as any is (`Msg::CoreExited`).
+pub fn Core.signal(me: Core, kill: bool) needs { bridge.All } {
+    // a signal to the core's own process, by its pid, which this runner
+    // reaps (`Job.Ends`) only after it has ended
+    if me.pid > 0 {
+        proc.signal(me.pid, if kill { child.KILL } else { child.TERM })
+    }
+}
+
+pub fn Core.free(move me: Core) {
+    let Core { pid: _, writer, spawned_ms: _ } = move me
+    writer.free()
+}

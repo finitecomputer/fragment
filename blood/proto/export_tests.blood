@@ -1,0 +1,37 @@
+namespace fragment.proto.export
+
+/// Goal: the view says what the shell and the CLI read, camelCase, and
+/// leaves out what an export does not have yet.
+test "view shape" {
+    let v = ExportView {
+        id: "0123456789abcdef",
+        state: ExportState.Building,
+        started_at: 5,
+        progress: ExportProgress { done: 1, total: 4, bytes: 2048 },
+        size: .None,
+        ready_at: .None,
+        expires_at: .None,
+        error: .None,
+        download: .None,
+    }
+    let j = shape.of(v)
+    assert j == js.obj([
+        ("id", js.text("0123456789abcdef")),
+        ("state", js.text("building")),
+        ("startedAt", shape.of(5i64)),
+        ("progress", js.obj([("done", shape.of(1i64)), ("total", shape.of(4i64)), ("bytes", shape.of(2048i64))])),
+    ])
+    let failed = ExportView { state: ExportState.Failed, error: .Some(ExportError { code: ExportFailure.TooLarge, message: "m" }), ..v }
+    assert js.at(shape.of(failed), "error") == js.obj([("code", js.text("too_large")), ("message", js.text("m"))])
+    let back: ExportView = shape.read(shape.of(failed))?
+    assert back == failed
+}
+
+/// Goal: an id is the 16 hex the platform makes, nothing else.
+test "ids" {
+    assert valid_export_id("0123456789abcdef")
+    for bad in ["", "0123456789abcde", "0123456789ABCDEF", "0123456789abcdeg", "0123456789abcdef0", "../../etc/passwd"] {
+        assert !valid_export_id(bad) // {bad:?}
+    }
+    assert download_path("0123456789abcdef") == "/api/export/0123456789abcdef/download"
+}

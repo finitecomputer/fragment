@@ -1,0 +1,1050 @@
+/// The real-Hermes lane (docs/computers.md): our Hermes
+/// image (`images/hermes`: Hermes' desktop image, the bridge as its Relay
+/// connector) on the platform's computers, under `wrangler dev` with
+/// Docker, its model the platform's model route through the computer's
+/// intercept, answered by the Workers AI fake from each call's transcript
+/// (`workers_ai::transcript_reply`). The same flows as the computers lane,
+/// with nothing but the image changed.
+///
+/// It builds the Hermes image (3.8 GB), so it runs only by name
+/// (`cargo xtask e2e --only hermes`).
+namespace fragment.e2e.lanes.hermes
+
+pub const SECTION: str = "hermes"
+
+/// A Hermes start: the container, `/data`'s restore, Hermes' gateway and
+/// its first follow of each chat.
+priv const WAKE: u64 = os.secs(300)
+/// One Hermes turn against the scripted model.
+priv const TURN: u64 = os.secs(120)
+/// A routine made due, to Hermes' reply: the wake it starts, and its turn.
+priv const ROUTINE: u64 = os.secs(e2e.seconds(WAKE) + e2e.seconds(TURN))
+/// An agent assigned to the awake computer, to its first reply: the image
+/// reads its agents every 3 s, writes the new one's profile, and has its
+/// gateway serve it; its bridge follows the agent within a second of that
+/// (the lower rung, `images/bridge/tests/docker.rs`, takes about one).
+priv const NEW_AGENT: u64 = os.secs(30)
+/// A skills fragment made while the computer is awake, to its managed set
+/// installed: the image looks for one every minute while its owner has none
+/// (images/hermes/boot: `skills::ABSENT_EVERY_MS`), then installs it.
+priv const SKILLS_APPEAR: u64 = os.secs(120)
+/// A 1×1 PNG: an image a person attaches.
+priv const PNG: [u8; 70] = [
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15,
+    0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00,
+    0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+]
+/// An install for the session, offline: a package Hermes builds and
+/// installs through apt as root, a program it puts in /usr/local/bin as
+/// root, a file in its home; then both programs run, on one line (the
+/// scripted model quotes a tool's first line).
+priv const INSTALL: str = r#"d=/tmp/fragment-hello && mkdir -p $d/DEBIAN $d/usr/bin && printf 'Package: fragment-hello\nVersion: 1.0\nArchitecture: all\nMaintainer: e2e <e2e@e2e.test>\nDescription: a package an agent installs\n' > $d/DEBIAN/control && printf '#!/bin/sh\necho hello-from-apt\n' > $d/usr/bin/fragment-hello && chmod 0755 $d $d/DEBIAN $d/usr/bin/fragment-hello && dpkg-deb --build --root-owner-group $d /tmp/fragment-hello.deb > /dev/null && sudo apt-get install -y /tmp/fragment-hello.deb > /dev/null 2>&1 && printf '#!/bin/sh\necho hello-from-usr-local\n' > /tmp/fragment-hi && sudo install -m 0755 /tmp/fragment-hi /usr/local/bin/fragment-hi && echo kept-in-its-home > /data/hermes/fragment-kept.txt && echo "$(fragment-hello) $(fragment-hi)""#
+/// After a sleep and a wake: the file in its home. Nothing is said of the
+/// install: a wake from a snapshot keeps it, a start from the image does not.
+priv const HOME_AFTER: str = "cat /data/hermes/fragment-kept.txt"
+/// A fragment someone shares with the agent's owner, whose `notes` its
+/// editors post to.
+priv const NOTES_JSON: [u8; 67] = b"{ \"channels\": { \"notes\": { \"read\": \"viewer\", \"post\": \"editor\" } } }"
+
+/// The last `n` messages of the newest model call whose messages hold
+/// `said` (a failure's detail: what the model was given).
+priv fn model_saw(s: fragment.e2e.Suite, said: str, n: u64) -> std.json.Value fails { base.Oops } {
+    let chats = s.ai()?.chats()
+    let call = seq.reversed(chats).find({ c => "${std.json.encode(js.at(c, "messages"))}".contains(said) })
+    let messages = (call.and_then({ move c => js.array(js.at(c, "messages")) }) ?? std.Default.default())
+    js.all(messages[messages.len().saturating_sub(n)..])
+}
+
+/// The first number in brackets in `text` (the scripted model's count of
+/// what the person said in the conversation it was given).
+priv fn said_count(text: str) -> Option<u32> {
+    let open = (try text.rfind("[")).ok()?
+    let after = "${text[open + 1..]}"
+    nums.read_u32(seq.first(after.split("]"))?)
+}
+
+/// The Hermes images beside the stubs in the node's staged cell config:
+/// `hermes`, and `hermes-next`, the same image another build (for the
+/// upgrade and the rollback).
+pub fn stage_images(project: str) needs { e2e.All } fails { base.Oops } {
+    let config = paths.join(project, "wrangler.jsonc")
+    let said = files.read_to_string(config) catch { e => fail base.oops("$e") }
+    let v: std.json.Value = js.parse(said) catch { e => fail base.oops("$e") }
+    let hermes = fragment.devstack.hermes_image()
+    let next = hermes.clone()
+    js.put(mut next, "build_vars", js.obj([("IMAGE_VERSION", js.text("2"))]))
+    if !js.at(js.nth(js.at(v, "containers"), 0), "images").is_object() { fail base.oops("the staged config's container has images") }
+    let containers: Vec<std.json.Value> = js.items(js.at(v, "containers"))
+    js.set(mut containers[0], ["images", "hermes"], js.of(hermes))
+    js.set(mut containers[0], ["images", "hermes-next"], js.of(next))
+    js.put(mut v, "containers", js.list(containers))
+    files.write_text(config, e2e.pretty(v)) catch { e => fail base.oops("$e") }
+
+}
+
+pub fn hermes(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section_by_name(SECTION, [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.LocalDocker], "it builds and runs the Hermes image") {
+        return
+    }
+    s.ai()?.clear_script()
+    s.ai()?.transcripts(true)
+    let answered: Result<(), base.Oops> = (try run(mut s, api))
+    s.ai()?.transcripts(false)
+    answered?
+}
+
+priv fn screen_ticket(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, id: str, agent: str) -> str needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "POST", "/api/computers/$id/ports/6080/ticket", .Some(js.obj([("path", js.of("/?agent=$agent"))])))?
+    if !(r.status == 200) { fail base.oops("a ticket: $r") }
+    "${(js.at(r.body, "url").as_str() ?? "")}"
+}
+
+priv fn screen_socket(api: fragment.e2e.api.Api, origin: str, cookie: Option<str>, path: str) -> fragment.e2e.api.Socket needs { e2e.All } fails { base.Oops } {
+    let pair = fragment.e2e.api.Socket.connect(api, "$origin/p/6080/$path", .None, cookie, .Some(origin.clone()))?
+    let (socket, _) = pair; socket
+}
+
+/// The desktop its RFB stream greets with, by name.
+priv fn screen_desktop(api: fragment.e2e.api.Api, origin: str, cookie: Option<str>, path: str) -> str needs { e2e.All } fails { base.Oops } {
+    let rfb = screen_socket(api, origin, cookie, path)?
+    defer rfb.free()
+    rfb.patience(os.secs(30))?
+    let name = rfb.rfb_desktop()?
+    rfb.close()
+    name
+}
+
+/// What its control socket says first: whose screen, and who holds it.
+priv fn screen_holder(api: fragment.e2e.api.Api, origin: str, cookie: Option<str>, path: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let c = screen_socket(api, origin, cookie, path)?
+    defer c.free()
+    let first = c.next()?
+    c.close()
+    first
+}
+
+priv fn screen_said(shell: fragment.e2e.browser.Page, computer: str, mut chrome: fragment.e2e.browser.Browser) -> std.json.Value needs { e2e.All } {
+    (((try chrome.eval_in_frame(shell, computer, "[document.body.dataset.state, document.getElementById('status')?.textContent ?? '']"))).ok() ?? std.json.Value.Null)
+}
+
+priv fn screen_tell(shell: fragment.e2e.browser.Page, agent: str, mut chrome: fragment.e2e.browser.Browser, name: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    chrome.eval(shell, "(document.querySelector('iframe').contentWindow.postMessage({ fragment: 'screen', agent: ${std.json.encode(agent)}, name: ${std.json.encode(name)} }, '*'), true)")?
+}
+
+priv fn screen_says(name: str) -> str {
+    "document.getElementById('status')?.textContent === ${std.json.encode("Watching $name's screen")} && document.title === ${std.json.encode("$name's screen")}"
+}
+
+priv fn screen_view(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, id: str) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/computers/$id", .None)).map({ move r => js.at(r.body, "phase").clone() }).ok() ?? std.json.Value.Null)
+}
+
+/// Its agent's screen through the platform (docs/computers.md, Ports; Paul,
+/// 2026-10-05), before the agent has used its desktop: the agent's own
+/// desktop starts for its screen's first viewer, its RFB stream (the
+/// agent's desktop, by its name) and its control socket pass through the
+/// computer's port, each server's first word included, and in a frame of
+/// the platform's page (as the chat's "Its screen" opens it, at
+/// `?agent=`) the page names the agent, connects and takes over; and it
+/// follows the desktop: stopped under it (Hermes' `screen stop --force`,
+/// which hands the screen back to the agent first), the page opens its
+/// stream again on its own, the desktop started for it, and says the agent
+/// holds it (p5, 2026-10-05: the agent's browser showed only once the
+/// viewer was reopened). That input then reaches the screen, Take over is
+/// the agent's lease, and the browser shows on it, is the lower rung's
+/// (`images/bridge/tests/docker.rs`, `the_hermes_desktop` and
+/// `two_agents_two_desktops`).
+priv fn screen(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, id: str, agent: str, stop_desktop: |fragment.e2e.Suite| -> Result<str, base.Oops>) needs { e2e.All } fails { base.Oops } {
+    let first = screen_ticket(api, owner, id, agent)?
+    let origin = "${(seq.first(first.split("/__ticket")) ?? "")}"
+    let r = api.call(fragment.e2e.api.Call { method: "GET", url: first, ..fragment.e2e.api.Call.default() })?
+    let cookie = r.cookies().find({ c => c.starts_with("fragment_computer=") }).map({ move c => "${(seq.first(c.split(";")) ?? "")}" })
+    let t = clock.now()
+    let desktop = (try screen_desktop(api, origin, cookie, "websockify?viewer=e2e&agent=$agent"))
+    os.line("      (the screen's first viewer to its RFB greeting: ${e2e.took_to(e2e.since(t), 1)})")
+    s.ok(
+        "its agent's screen's RFB stream opens through its port before the agent used its desktop: the agent's own desktop (Hermes names it by its profile), started for its first viewer",
+        (desktop is .Ok(d) && d == "hermes:${agent.replace(".", "-")}"),
+        e2e.debug(desktop),
+    )
+    let control = (try screen_holder(api, origin, cookie, "control?viewer=e2e&agent=$agent"))
+    s.ok("its control socket says whose screen it is and who holds it, through its port", (control is .Ok(c) && js.at(c, "type") == js.text("control") && js.at(c, "agent") == js.of(agent) && js.at(c, "holder").is_null()), e2e.debug(control))
+
+    let .Some(chrome) = fragment.e2e.lanes.frames.safari_like(s)? else {
+        s.ok("Chrome is installed for the computer's screen (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer chrome.end()
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(owner))?
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let shell = fragment.e2e.lanes.frames.platform_page(mut chrome, api, fragment.e2e.lanes.frames.SIGNED_IN)?
+    fragment.e2e.lanes.isolation.frame(mut chrome, shell, screen_ticket(api, owner, id, agent)?)?
+    let computer = "${(seq.first(seq.after(origin.split("//"), 1)) ?? "")}"
+    let wait = os.secs(60)
+    // shown, its agent named, and Take over ready: its button is enabled once both sockets are open
+    let ready = "document.body.dataset.state === 'watching' && document.getElementById('screen')?.dataset.agent === ${std.json.encode(agent)} && !document.getElementById('control').disabled"
+    let watching = s.eventually(wait, { => (try chrome.eval_in_frame(shell, computer, ready)).ok() == .Some(js.yes(true)) })
+    s.ok("in a frame of the platform's page, the agent's screen's page names it and connects to it (noVNC through the port), Take over ready", watching, screen_said(shell, computer, mut chrome))
+    // whose it is, by name, as the page framing it says it (the shell, as it
+    // opens it and on a rename: docs/computers.md, Ports); until then no
+    // one, never its label (Paul, 2026-10-20: "Watching pulsar-360's screen")
+    let unnamed = screen_said(shell, computer, mut chrome)
+    screen_tell(shell, agent, mut chrome, "Juniper")?
+    let named = s.eventually(os.secs(10), { => (try chrome.eval_in_frame(shell, computer, screen_says("Juniper"))).ok() == .Some(js.yes(true)) })
+    screen_tell(shell, agent, mut chrome, "Junie")?
+    let renamed = s.eventually(os.secs(10), { => (try chrome.eval_in_frame(shell, computer, screen_says("Junie"))).ok() == .Some(js.yes(true)) })
+    s.ok(
+        "told its name by the page framing it, the screen's page says it (\"Watching Juniper's screen\"), and again on a rename; before that it names no one, never its label",
+        js.nth(unnamed, 1) == js.text("Watching the screen") && named && renamed,
+        js.obj([("before", js.of(unnamed)), ("after", js.of(screen_said(shell, computer, mut chrome)))]),
+    )
+    chrome.eval_in_frame(shell, computer, "document.getElementById('control').click(), true")?
+    let mine = "document.body.dataset.state === 'mine'"
+    let taken = s.eventually(os.secs(20), { => (try chrome.eval_in_frame(shell, computer, mine)).ok() == .Some(js.yes(true)) })
+    s.ok("and Take over gives the person the screen", taken, screen_said(shell, computer, mut chrome))
+
+    let stopped = stop_desktop(s)?
+    let connects = "Number(document.getElementById('screen')?.dataset.connects ?? 0)"
+    let back = "$connects >= 2 && document.body.dataset.state === 'watching' && !document.getElementById('control').disabled"
+    let followed = s.eventually(wait, { => (try chrome.eval_in_frame(shell, computer, back)).ok() == .Some(js.yes(true)) })
+    let streams = (chrome.eval_in_frame(shell, computer, connects) ?? std.json.Value.Null)
+    s.ok(
+        "the desktop stopped under the page by Hermes' forced stop, which hands it back to the agent: the page opens its stream again on its own, the desktop started for it, and says the agent holds it",
+        followed,
+        js.obj([("agent", js.of(stopped)), ("status", js.of(screen_said(shell, computer, mut chrome))), ("streams", js.of(streams))]),
+    )
+
+    // its computer sleeps under the open screen (its owner's sleep here: an
+    // idle one comes IDLE_MS after the screen goes quiet, PAUSE_MS after
+    // its last touch, which the lifecycle's and attend.js's tests run): the
+    // page says so over its last frame, calmly, opens nothing by itself, and
+    // its person's press wakes it, once (Paul, 2026-11-18). Shown as a pane
+    // shows it, the frame filling the page, at 1280 and 390 px.
+    let shots = s.dir("hermes")?
+    let framed = "[...document.querySelectorAll('iframe')].find((f) => f.src.includes(${std.json.encode(computer)}))"
+    chrome.eval(shell, "(Object.assign($framed.style, { position: 'fixed', inset: '0', width: '100vw', height: '100vh', border: '0', zIndex: '2147483647' }), true)")?
+    chrome.viewport(shell, 1280, 800, false)?
+    let r = api.signed(owner, "POST", "/api/computers/$id/sleep", .Some(js.obj([])))?
+    let asleep = "document.body.dataset.state === 'asleep' && document.getElementById('status').textContent === 'Your computer is asleep. Press anywhere to wake it.' && !document.getElementById('note').hidden"
+    let told = js.at(r.body, "phase") == js.text("asleep") && s.eventually(wait, { => (try chrome.eval_in_frame(shell, computer, asleep)).ok() == .Some(js.yes(true)) })
+    let _ = (try chrome.screenshot(shell, paths.join(shots, "screen-asleep-1280.png")))
+    chrome.viewport(shell, 390, 844, true)?
+    let _ = (try chrome.screenshot(shell, paths.join(shots, "screen-asleep-390.png")))
+    chrome.viewport(shell, 1280, 800, false)?
+    // nothing opens by itself: asleep, its page still saying so, a while on
+    e2e.sleep(os.secs(15))
+    let stayed = screen_view(api, owner, id) == js.text("asleep") && (try chrome.eval_in_frame(shell, computer, asleep)).ok() == .Some(js.yes(true))
+    s.ok(
+        "its computer asleep under the open screen, the page says so over its last frame (4000, asleep, from its sleep), and opens nothing by itself: still asleep 15 s on",
+        told && stayed,
+        js.obj([("sleep", js.of(js.at(r.body, "phase"))), ("phase", js.of(screen_view(api, owner, id))), ("status", js.of(screen_said(shell, computer, mut chrome)))]),
+    )
+    // its person presses on it (a real press, in the middle of the page the
+    // frame fills): it wakes, once, and streams again
+    let before = ((chrome.eval_in_frame(shell, computer, connects) ?? std.json.Value.Null).as_u64() ?? 0)
+    chrome.click_at(shell, (640.0, 400.0))?
+    let woke = s.eventually(os.secs(240), { => (try chrome.eval_in_frame(shell, computer, "$connects === ${before + 1} && document.body.dataset.state === 'watching'")).ok() == .Some(js.yes(true)) })
+    let _ = (try chrome.screenshot(shell, paths.join(shots, "screen-woken-1280.png")))
+    s.ok("a press on it wakes its computer and the screen streams again: one stream more", woke && screen_view(api, owner, id) == js.text("awake"), js.obj([
+        ("phase", js.of(screen_view(api, owner, id))),
+        ("status", js.of(screen_said(shell, computer, mut chrome))),
+        ("streams", js.of((chrome.eval_in_frame(shell, computer, connects) ?? std.json.Value.Null))),
+    ]))
+
+}
+
+priv fn run_say(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat_name: str, n: u32, text: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "POST", "/api/f/$chat_name/channels/chat", .Some(js.obj([("id", js.of("h$n")), ("body", js.obj([("text", js.of(text))]))])))?
+}
+
+priv fn run_turn_for(agent_name: str, chat_name: str, r: fragment.e2e.api.Reply) -> str needs { e2e.All } {
+    fragment.e2e.lanes.computers.turn_of(agent_name, chat_name, "chat", (js.at(js.at(r.body, "record"), "seq").as_i64() ?? 0))
+}
+
+priv fn run_reply_of(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat_name: str, identity: str, turn: str) -> Option<str> needs { e2e.All } {
+    fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "chat"), identity).find({ r => js.at(js.at(r, "body"), "turn") == js.of(turn) }).and_then({ move r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) })
+}
+
+priv fn run_ended(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat_name: str, turn: str) -> Option<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), turn).find({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.end") }).map({ move r => js.at(js.at(r, "body"), "outcome").clone() })
+}
+
+// the agent stops its desktop from its terminal, as Hermes' own command
+// does: forced, since a person holds it (Hermes hands it back first)
+priv fn run_stop_desktop(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat_name: str, agent_name: str, identity: str, s: fragment.e2e.Suite) -> str needs { e2e.All } fails { base.Oops } {
+    let r = run_say(api, owner, chat_name, 120, "run: /opt/hermes/.venv/bin/hermes computer-use screen stop --force")?
+    let turn = run_turn_for(agent_name, chat_name, r)
+    s.eventually(TURN, { => run_ended(api, owner, chat_name, turn).is_some() })
+    (run_reply_of(api, owner, chat_name, identity, turn) ?? std.Default.default())
+}
+
+priv fn run_has_both(managed: str, t: str) -> bool {
+    t.contains("skills/garden-notes/SKILL.md") && t.contains(managed) && !t.contains("No such file")
+}
+
+// phase 6's exit: from its chat, the agent builds an app, publishes it and
+// shares it (its link, then public, then with a person), then ingests a
+// source into a brain and searches it, all with the `fragment` CLI in its
+// terminal, acting for its owner
+priv fn run_it(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat_name: str, agent_name: str, identity: str, s: fragment.e2e.Suite, n: u32, cmd: str) -> Option<str> needs { e2e.All } fails { base.Oops } {
+    let r = run_say(api, owner, chat_name, n, "run: $cmd")?
+    // a post the chat refused (its id another check's, say) runs
+    // nothing: said at once, not after a whole turn's wait
+    if r.status != 200 {
+        return .Some("the post h$n was refused: $r")
+    }
+    let turn = run_turn_for(agent_name, chat_name, r)
+    s.eventually(TURN, { => run_ended(api, owner, chat_name, turn).is_some() })
+    run_reply_of(api, owner, chat_name, identity, turn)
+}
+
+priv fn run_said(reply: Option<str>, mark: str) -> bool {
+    (reply is .Some(t) && t.contains(mark))
+}
+
+// what the agent makes from a label is named by the platform: found by
+// its label among its owner's own
+priv fn run_owner_name(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, label: str) -> str needs { e2e.All } {
+    let listed = ((try api.signed(owner, "GET", "/api/fragments", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+    "${(js.array(js.at(listed, "fragments")).and_then({ move l => l.find({ f => run_labelled(label, f) }) }).and_then({ move f => js.at(f, "name").as_str() }) ?? std.Default.default())}"
+}
+
+priv fn run_labelled(label: str, f: std.json.Value) -> bool {
+    js.at(f, "role") == js.text("owner") && (js.at(f, "name").as_str().and_then({ move name => fragment.proto.split_fragment_name(name) }) is .Some((l, _)) && l == label)
+}
+
+priv fn run_post_note(notes_name: str, owner_id: str, agent_name: str, n: u32) -> str needs { e2e.All } {
+    let body = "${std.json.encode(js.obj([("id", js.of("d$n")), ("body", js.obj([("text", js.text("from juniper"))]))]))}"
+    "run: curl -s -o /dev/null -w 'status %{http_code}' -X POST 'http://api.fragment.internal/api/f/$notes_name/channels/notes?for=$owner_id' -H 'x-fragment-agent: $agent_name' -H 'content-type: application/json' -d '$body'"
+}
+
+priv fn run_status_of(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat_name: str, identity: str, turn: str) -> Option<str> needs { e2e.All } {
+    run_reply_of(api, owner, chat_name, identity, turn).and_then({ move t => seq.first(seq.after(t.split("status "), 1)).map({ move c => base.first_chars(c, 3) }) })
+}
+
+priv fn run_version(api: fragment.e2e.api.Api, origin: str, owner: fragment.nip98.Keys) -> str needs { e2e.All } {
+    ((try api.call(fragment.e2e.api.Call { method: "GET", url: "$origin/p/6080/version.txt", keys: .Some(owner.clone()), ..fragment.e2e.api.Call.default() })).map({ move r => "${base.trim(r.text)}" }).ok() ?? std.Default.default())
+}
+
+priv fn run_maple_reply(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, grove_name: str, maple_id: str, turn: str) -> Option<str> needs { e2e.All } {
+    fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, owner, grove_name, "chat"), maple_id).find({ r => js.at(js.at(r, "body"), "turn") == js.of(turn) }).and_then({ move r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) })
+}
+
+priv fn run_maple_ended(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, grove_name: str, greeted: str) -> Option<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, grove_name, "work"), greeted).find({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.end") }).map({ move r => js.at(js.at(r, "body"), "outcome").clone() })
+}
+
+priv fn run_grove_ended(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, grove_name: str, turn: str) -> Option<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, grove_name, "work"), turn).find({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.end") }).map({ move r => js.at(js.at(r, "body"), "outcome").clone() })
+}
+
+priv fn run_shown(c: fragment.fakes.workers_ai.AiCall) -> bool {
+    "${std.json.encode(js.at(c.body, "messages"))}".contains("\"image_url\"")
+}
+
+priv fn run_wakes(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat_name: str) -> u64 needs { e2e.All } {
+    (try api.signed(owner, "GET", "/api/f/$chat_name/subscriptions", .None)).ok()
+        .map_or(0, { move r => js.array(js.at(r.body, "subscriptions")).map_or(0, { move l => l.filter({ x => js.at(x, "wake") == js.yes(true) && js.at(x, "channel") == js.text("chat") }).len() }) })
+}
+
+priv fn run_routines(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat_name: str, maple_id: str) -> u64 needs { e2e.All } {
+    (fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "chat"), maple_id).filter({ r => (js.at(js.at(r, "body"), "text").as_str() is .Some(t) && t.contains("water the plants")) })).len()
+}
+
+priv fn run(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let owner_id = api.identity(owner)?
+    let r = api.signed(owner, "POST", "/api/computers", .Some(js.obj([])))?
+    let id = "${(js.at(r.body, "computer").as_str() ?? "")}"
+    let r = api.signed(owner, "PUT", "/api/computers/$id/image", .Some(js.obj([("image", js.text("hermes"))])))?
+    s.ok("a person's computer, pinned to the Hermes image", r.status == 200 && js.at(r.body, "image") == js.text("hermes"), r)
+
+    // an agent fragment with a soul, a tier and skills of its own (one a
+    // managed skill also names), and a chat it is in
+    let agent_name = s.named(api, owner, "juniper")?
+    let agent = s.create(api, owner, agent_name)?
+    s.commit(
+        agent,
+        [
+            ("fragment.json", .Some(fragment.e2e.lanes.computers.AGENT_JSON.to_vec())),
+            ("SOUL.md", .Some(b"You are Juniper, a careful gardener.\n")),
+            ("agent.json", .Some(b"{\"tier\":\"cheap\"}")),
+            ("skills/garden-notes/SKILL.md", .Some(b"---\nname: garden-notes\ndescription: Juniper's notes on the garden.\n---\n")),
+            ("skills/grill-me/SKILL.md", .Some(b"---\nname: grill-me\ndescription: Juniper's own grill, which wins.\n---\n")),
+        ],
+    )?
+    s.deploy(agent)?
+    fragment.e2e.lanes.computers.members_only(api, owner, agent_name)?
+    // its owner has no skills fragment yet (one is made below, as settings'
+    // "Add the managed skills" makes it): the agent still knows its platform
+    let r = api.signed(owner, "PUT", "/api/computers/$id/agents/$agent_name", .Some(js.obj([])))?
+    let identity = "${(js.at(js.nth(js.at(r.body, "agents"), 0), "identity").as_str() ?? "")}"
+    s.ok("its owner assigns the agent to it", r.status == 200 && fragment.core.npub.is_identity(identity), r)
+    let chat_name = s.named(api, owner, "chat")?
+    let chat = s.create(api, owner, chat_name)?
+    s.commit(chat, [("fragment.json", .Some(fragment.e2e.lanes.computers.CHAT_JSON.to_vec()))])?
+    s.deploy(chat)?
+    // the platform tells the agent's computer it joined, and wakes it
+    let t0 = clock.now()
+    api.signed(owner, "PUT", "/api/f/$chat_name/members/$identity", .Some(js.obj([("role", js.text("editor"))])))?
+    let woke = s.eventually(WAKE, { => fragment.e2e.lanes.computers.phase(api, owner, id) == "awake" })
+    s.ok("adding its agent to the chat wakes it, joined posted on its tasks", woke && fragment.e2e.lanes.computers.told(api, owner, agent_name, chat_name).len() == 1, fragment.e2e.lanes.computers.phase(api, owner, id))
+    let subscribed = s.eventually(WAKE, { =>
+        ((try api.signed(owner, "GET", "/api/f/$chat_name/subscriptions", .None)).ok() is .Some(r) && (js.array(js.at(r.body, "subscriptions")) is .Some(l) && l.any({ x => js.at(x, "wake") == js.yes(true) && js.at(x, "channel") == js.text("chat") })))
+    })
+    os.line("      (Hermes following its chat ${e2e.took_to(e2e.since(t0), 1)} after the wake)")
+    s.ok("Hermes' bridge follows the chat as the agent", subscribed, "")
+
+
+    // a reply, streamed: a page sees its draft live, then the reply
+    let page = fragment.e2e.api.Socket.open(api, chat_name, "__live", .Some(owner.clone()), .None)?
+    defer page.free()
+    page.until("hello", 5)?
+    let so_far = (seq.last(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "chat")).and_then({ move r => js.at(r, "seq").as_i64() }) ?? 0)
+    page.send(js.obj([("type", js.text("subscribe")), ("channel", js.text("chat")), ("after", js.of(so_far))]))?
+    page.until("subscribed", 20)?
+    // the model fake keeps every section's calls: this check reads its own
+    let calls_at_start = s.ai()?.calls().len()
+    let t1 = clock.now()
+    let r = run_say(api, owner, chat_name, 1, "hello hermes")?
+    let first = run_turn_for(agent_name, chat_name, r)
+    // Hermes' first reply after a wake takes 5 to 7 s on a laptop: past a
+    // frame's usual 5 s
+    page.patience(os.secs(30))?
+    let draft = (try page.until("draft", 600))
+    let record = (try page.until("record", 600))
+    page.close()
+    os.line("      (first message to its reply: ${e2e.took_to(e2e.since(t1), 1)})")
+    s.ok(
+        "a page sees Hermes' reply drafted live, as the agent",
+        (draft is .Ok(d) && js.at(d, "principal") == js.of(identity) && js.at(d, "turn") == js.of(first) && (js.at(d, "text").as_str() is .Some(t) && !t.is_empty())),
+        e2e.debug(draft),
+    )
+    s.ok(
+        "then the reply, the model's answer, naming the draft's turn",
+        s.eventually(TURN, { => (run_reply_of(api, owner, chat_name, identity, first) is .Some(t) && t.contains("hello hermes")) }) && (record is .Ok(r) && (js.at(js.at(r, "body"), "turn") == js.of(first) || js.at(r, "principal") != js.of(identity))),
+        js.obj([("reply", js.of(run_reply_of(api, owner, chat_name, identity, first))), ("record", js.of(e2e.debug(record)))]),
+    )
+    s.ok("its turn ends idle", s.eventually(TURN, { => run_ended(api, owner, chat_name, first) == .Some(js.text("idle")) }), js.of(fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), first)))
+    // with no skills fragment, the platform skill (images/hermes: the CLI's
+    // own, after the computer's page) is the profile's: Hermes lists it to its
+    // model in the turn's skills index, and no managed skill beside it
+    let asked: Vec<std.json.Value> = s.ai()?.chats()
+    let indexed = seq.find_map(asked, { c =>
+        let system = std.json.encode(js.at(js.array(js.at(c, "messages"))?.find({ m => js.at(m, "role") == js.text("system") })?, "content"))
+        (if (std.json.encode(js.at(c, "messages")).contains("hello hermes") && system.contains("<available_skills>")) { Option.Some(system) } else { .None })
+    })
+    s.ok(
+        "with no skills fragment, Hermes lists the platform skill to its model: `fragment`, an agent on a Fragment computer",
+        (indexed is .Some(t) && t.contains("- fragment: You are an agent on a Fragment computer") && t.contains("- garden-notes: ") && !t.contains("- apps-finite: ")),
+        js.of(indexed.and_then({ move t => (try t.find("<available_skills>")).ok().map({ move at => base.first_chars(t[at..], 1200) }) })),
+    )
+    let calls: Vec<fragment.fakes.workers_ai.AiCall> = seq.after(s.ai()?.calls(), calls_at_start)
+    s.ok(
+        "every model call went through the platform's route, on the agent's tier, as the agent",
+        !calls.is_empty() && calls.all({ c => c.model.contains("flash") && js.at(c.metadata, "agent_id").is_str() }),
+        js.of(calls.map({ c => js.obj([("model", js.of(c.model)), ("metadata", js.of(c.metadata))]) })),
+    )
+    // a call is charged after its answer, through the ledger's queue (meter.rs
+    // `charge`), whose batch waits up to a second: each call's row, once there
+    let aig = []
+    let charged = s.eventually(TURN, { =>
+        aig = fragment.e2e.lanes.ledger.entries(api, owner_id, "aig:")
+        aig.len() >= calls.len() && aig.all({ e => fragment.e2e.lanes.ledger.charged(e).is_some() })
+    })
+    s.ok("and each is charged on its owner's ledger", charged && !aig.is_empty(), js.obj([("calls", js.of(calls.len())), ("entries", js.of(aig))]))
+
+    // a tool step, then the answer that names it
+    let r = run_say(api, owner, chat_name, 2, "run: echo tool-ran")?
+    let tooled = run_turn_for(agent_name, chat_name, r)
+    s.eventually(TURN, { => run_ended(api, owner, chat_name, tooled).is_some() })
+    let steps: Vec<std.json.Value> = fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), tooled).filter({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.step") })
+    // Hermes shows the command as a fenced block under its header: the
+    // block is the step's arguments, never a step of its own
+    s.ok(
+        "Hermes' terminal call is one step on work, its command the step's arguments",
+        steps.len() == 1 && js.at(js.at(steps[0], "body"), "tool") == js.text("terminal") && (js.at(js.at(steps[0], "body"), "args").as_str() is .Some(a) && a.contains("echo tool-ran")),
+        js.of(steps),
+    )
+    s.ok("and its answer names the tool's result", (run_reply_of(api, owner, chat_name, identity, tooled) is .Some(t) && t.contains("the tool ran: ") && t.contains("tool-ran")), js.of(run_reply_of(api, owner, chat_name, identity, tooled)))
+
+    // Everything the agent says is retained (docs/chat-records.md, since
+    // 2026-10-24), but pre-tool narration is interim, never a second final
+    // answer or push. An instant tool must not race that classification.
+    let r = run_say(api, owner, chat_name, 20, "narrate: echo narrated-ran")?
+    let narrated = run_turn_for(agent_name, chat_name, r)
+    s.eventually(TURN, { => run_ended(api, owner, chat_name, narrated).is_some() })
+    let parts: Vec<std.json.Value> = fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "chat"), identity).filter({ r => js.at(js.at(r, "body"), "turn") == js.of(narrated) })
+    let replies: Vec<str> = seq.filter_map(parts.filter({ r => js.at(js.at(r, "body"), "interim") != js.yes(true) }), { r => js.at(js.at(r, "body"), "text").as_str() })
+    let interim: Vec<str> = seq.filter_map(parts.filter({ r => js.at(js.at(r, "body"), "interim") == js.yes(true) }), { r => js.at(js.at(r, "body"), "text").as_str() })
+    let steps: Vec<std.json.Value> = fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), narrated).filter({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.step") })
+    s.ok(
+        "a model's pre-tool narration is interim; its one final reply is the answer and its call one truthful step on work",
+        interim == [fragment.fakes.workers_ai.NARRATION]
+            && replies.len() == 1
+            && replies[0].contains("the tool ran: ")
+            && replies[0].contains("narrated-ran")
+            && !replies.any({ t => t.contains(fragment.fakes.workers_ai.NARRATION) })
+            && steps.len() == 1
+            && js.at(js.at(steps[0], "body"), "tool") == js.text("terminal")
+            && js.at(js.at(steps[0], "body"), "status") == js.text("completed")
+            && js.at(js.at(steps[0], "body"), "ok") == js.yes(true)
+            && (js.at(js.at(steps[0], "body"), "args").as_str() is .Some(a) && a.contains("echo narrated-ran"))
+            && run_ended(api, owner, chat_name, narrated) == .Some(js.text("idle")),
+        js.obj([
+            ("parts", js.of(parts)),
+            ("replies", js.of(replies)),
+            ("steps", js.of(steps)),
+            ("ended", js.of(run_ended(api, owner, chat_name, narrated))),
+        ]),
+    )
+
+    // its screen, the agent's desktop not used yet; after the steps above:
+    // with the screen's terminal call before the first, its step went missing in
+    // 3 runs of 4 (Hermes sends progress on a tick, and a turn this model
+    // ends at once can end before it)
+    screen(mut s, api, owner, id, agent_name, { s => (try run_stop_desktop(api, owner, chat_name, agent_name, identity, s)) })?
+
+    // nothing technical asks (Paul, 2026-10-14): a command Hermes flags runs at once
+    let r = run_say(api, owner, chat_name, 3, "run: rm -rf /tmp/fragment-risky && echo tool-ran")?
+    let risky = run_turn_for(agent_name, chat_name, r)
+    let ran = s.eventually(TURN, { => (run_reply_of(api, owner, chat_name, identity, risky) is .Some(t) && t.contains("the tool ran")) })
+    let work = fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), risky)
+    s.ok("a command Hermes flags (a recursive delete) runs at once: no card asks the agent's owner", ran && !work.any({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.prompt") }), js.obj([("reply", js.of(run_reply_of(api, owner, chat_name, identity, risky))), ("work", js.of(work))]))
+
+    // a question with choices (Hermes' clarify) is a card asking the agent's owner, whose answer it hears
+    let r = run_say(api, owner, chat_name, 8, "clarify: Which pot should the basil go in? | clay | plastic")?
+    let asking = run_turn_for(agent_name, chat_name, r)
+    let carded = s.eventually(TURN, { => fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), asking).any({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.prompt") }) })
+    let card = (fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), asking).find({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.prompt") }) ?? std.json.Value.Null)
+    s.ok("a question with choices is a card asking the agent's owner", carded && js.at(js.at(card, "body"), "asks") == js.of(owner_id) && (js.at(js.at(card, "body"), "text").as_str() is .Some(t) && t.starts_with("Which pot")), card)
+    let prompt = "${(js.at(js.at(card, "body"), "prompt").as_str() ?? "")}"
+    let answer = js.obj([
+        ("id", js.of("pr:$prompt")),
+        ("body", js.obj([
+            ("kind", js.text("prompt_response")),
+            ("prompt", js.of(prompt)),
+            ("option", js.text("c0")),
+            ("agent", js.of(js.at(card, "principal"))),
+            ("turn", js.of(js.at(js.at(card, "body"), "turn"))),
+        ])),
+    ])
+    api.signed(owner, "POST", "/api/f/$chat_name/channels/chat", .Some(answer))?
+    let heard = s.eventually(TURN, { => (run_reply_of(api, owner, chat_name, identity, asking) is .Some(t) && t.contains("clay")) })
+    let closed = (fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), asking).find({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.prompt.closed") }) ?? std.json.Value.Null)
+    s.ok("its owner's answer reaches the agent, the card closed as answered", heard && js.at(js.at(closed, "body"), "outcome") == js.text("answered"), js.obj([("reply", js.of(run_reply_of(api, owner, chat_name, identity, asking))), ("closed", js.of(closed))]))
+
+    // Stop: its asker stops a turn waiting on its card
+    let r = run_say(api, owner, chat_name, 4, "clarify: Shall I water the basil now? | yes | no")?
+    let stopping = run_turn_for(agent_name, chat_name, r)
+    s.eventually(TURN, { => fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), stopping).any({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.prompt") }) })
+    let stop = js.obj([("id", js.text("stop-1")), ("body", js.obj([("kind", js.text("stop")), ("turn", js.of(stopping))]))])
+    api.signed(owner, "POST", "/api/f/$chat_name/channels/chat", .Some(stop))?
+    let stopped = s.eventually(TURN, { => run_ended(api, owner, chat_name, stopping) == .Some(js.text("stopped")) })
+    let closed = (fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), stopping).find({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.prompt.closed") }) ?? std.json.Value.Null)
+    s.ok(
+        "its asker's Stop ends the turn stopped, its card closed",
+        stopped && js.at(js.at(closed, "body"), "outcome") == js.text("stopped"),
+        js.of(fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), stopping)),
+    )
+
+    // a person's attachment reaches the model
+    let sha = std.enc.hex_str(std.crypto.sha256(PNG))
+    let up = api.call(fragment.e2e.api.Call { method: "PUT", url: "${api.base}/api/f/$chat_name/blobs/$sha", body: .Some(PNG.to_vec()), content_type: .Some("image/png"), keys: .Some(owner.clone()), ..fragment.e2e.api.Call.default() })?
+    let calls_before = s.ai()?.calls().len()
+    let attachment = js.obj([
+        ("sha256", js.of(sha)),
+        ("size", js.of(PNG.len())),
+        ("type", js.text("image/png")),
+        ("name", js.text("leaf.png")),
+    ])
+    let r = api.signed(owner, "POST", "/api/f/$chat_name/channels/chat", .Some(js.obj([
+        ("id", js.text("h5")),
+        ("body", js.obj([("text", js.text("what is on this leaf?")), ("attachments", js.list([js.of(attachment)]))])),
+    ])))?
+    let looked = run_turn_for(agent_name, chat_name, r)
+    s.eventually(TURN, { => run_ended(api, owner, chat_name, looked).is_some() })
+    let seen = s.ai()?.chats()[std.num.min(calls_before, s.ai()?.chats().len())..].any({ c =>
+        let t = std.json.encode(c)
+        t.contains("image_url") || t.contains("leaf.png") || t.contains("/relay/media/")
+    })
+    s.ok(
+        "a person's image, uploaded as the chat's blob, reaches Hermes and its model",
+        up.status == 200 && seen && run_reply_of(api, owner, chat_name, identity, looked).is_some(),
+        js.obj([("upload", js.of(up.status)), ("reply", js.of(run_reply_of(api, owner, chat_name, identity, looked))), ("ended", js.of(run_ended(api, owner, chat_name, looked)))]),
+    )
+
+    // its credentials in its terminal's environment (Paul, 2026-10-04): a
+    // connection its owner makes (an agent may use every one its owner has:
+    // decision 44), and the operator's keys, each a placeholder; and a stock
+    // curl over HTTPS, with no header of ours, gets the swap
+    s.workos()?.connect(fragment.e2e.api.Api.email_of(owner), fragment.e2e.SWAP_CONNECTION, true)
+    // the owner's read of their connections tells the computer at once; the
+    // image reads its credentials every 3 s and writes them into the profile
+    api.signed(owner, "GET", "/api/connections", .None)?
+    let found = "printenv ${fragment.e2e.SWAP_CONNECTION_ENV} PERPLEXITY_API_KEY GOOGLE_PLACES_API_KEY | cut -c1-15 | tr '\\n' ' '"
+    let env_seen: Option<str> = .None
+    for n in 0..6u32 {
+        let r = run_say(api, owner, chat_name, 70 + n, "run: $found")?
+        let asked = run_turn_for(agent_name, chat_name, r)
+        s.eventually(TURN, { => run_ended(api, owner, chat_name, asked).is_some() })
+        env_seen = run_reply_of(api, owner, chat_name, identity, asked)
+        if (env_seen is .Some(t) && t.contains("fcx_google_")) {
+            break
+        }
+        e2e.sleep(os.secs(3))
+    }
+    s.ok(
+        "Hermes' terminal finds each credential in its standard environment variable: a placeholder naming the agent, the connection's once its owner connects it",
+        (env_seen is .Some(t) && t.contains("fcx_google_") && t.contains("fck_perplexity_") && t.contains("fck_google-plac")),
+        js.of(env_seen),
+    )
+    let seen_before = s.upstream()?.seen().len()
+    let curl = "curl -s https://${fragment.e2e.SWAP_CONNECTION_HOST}/drive/v3/files -H \"Authorization: Bearer $$${fragment.e2e.SWAP_CONNECTION_ENV}\""
+    let r = run_say(api, owner, chat_name, 6, "run: $curl")?
+    let swapped = run_turn_for(agent_name, chat_name, r)
+    s.eventually(TURN, { => run_ended(api, owner, chat_name, swapped).is_some() })
+    let seen = seq.first(seq.after(s.upstream()?.seen(), seen_before)) ?? std.json.Value.Null
+    let tokens = s.workos()?.tokens(fragment.e2e.SWAP_CONNECTION)
+    s.ok(
+        "a stock curl over HTTPS, with the connection's variable and no header of ours, reaches its host with the owner's token from Pipes in the placeholder's place",
+        js.at(seen, "host") == js.of(fragment.e2e.SWAP_CONNECTION_HOST) && (seq.last(tokens) is .Some(t) && js.at(js.at(seen, "auth"), "authorization") == js.text("Bearer $t")) && js.at(seen, "agent").is_null(),
+        js.obj([("reply", js.of(run_reply_of(api, owner, chat_name, identity, swapped))), ("seen", js.of(seen))]),
+    )
+    // Hermes keeps PERPLEXITY_API_KEY from its terminal's passthrough (its
+    // own providers' names): the image's credentials file sets it
+    let seen_before = s.upstream()?.seen().len()
+    let r = run_say(api, owner, chat_name, 77, "run: curl -s https://api.perplexity.ai/search -H \"Authorization: Bearer $$PERPLEXITY_API_KEY\" -d '{\"query\":\"x\"}'")?
+    let keyed = run_turn_for(agent_name, chat_name, r)
+    s.eventually(TURN, { => run_ended(api, owner, chat_name, keyed).is_some() })
+    let seen = seq.first(seq.after(s.upstream()?.seen(), seen_before)) ?? std.json.Value.Null
+    let key = (seq.find(fragment.e2e.SWAP_KEYS, { pair => let (k, _, _) = pair; k == "perplexity" }).map({ move pair => let (_, v, _) = pair; v }) ?? "")
+    s.ok(
+        "an operator key's variable, one Hermes keeps from passthrough, is its terminal's too: a stock curl gets the key swapped in, metered",
+        js.at(seen, "host") == js.text("api.perplexity.ai") && js.at(js.at(seen, "auth"), "authorization") == js.text("Bearer $key"),
+        js.obj([("reply", js.of(run_reply_of(api, owner, chat_name, identity, keyed))), ("seen", js.of(seen))]),
+    )
+
+    // The platform skill where its config says, and the managed skills and
+    // its own, where its profile looks: its own `skills/` (its fragment's),
+    // then the managed set and the platform skill's view its config names
+    // (the images' Docker lane checks Hermes' own view of the three: its own
+    // wins a name, and a managed one the platform skill's); and its terminal
+    // runs the fragment CLI as itself, acting for its owner, with no key: it
+    // lists its owner's fragments (their skills fragment, which it is no
+    // member of, among them).
+    let view = "/var/lib/fragment-run/platform-skills"
+    let r = run_say(api, owner, chat_name, 39, "run: grep -q $view \"$$HERMES_HOME/config.yaml\" && sed -n 2p $view/platform/fragment/SKILL.md | sed 's/^/platform-/'")?
+    let asked = run_turn_for(agent_name, chat_name, r)
+    s.eventually(TURN, { => run_ended(api, owner, chat_name, asked).is_some() })
+    s.ok("its config names the platform skill, which is in the image, named `fragment`", (run_reply_of(api, owner, chat_name, identity, asked) is .Some(t) && t.contains("platform-name: fragment")), js.of(run_reply_of(api, owner, chat_name, identity, asked)))
+    // the owner's skills fragment appears (decision 17; a person who lacks
+    // one adds it from settings): its computer, awake, installs its managed set
+    // within a minute, as it looks for one that often while there is none
+    let skills_label = s.name("skills")
+    let r = api.create_with(owner, js.obj([("label", js.of(skills_label)), ("template", js.text("skills"))]))?
+    let skills_name = "${(js.at(r.body, "name").as_str() ?? "")}"
+    s.ok("its owner then has a skills fragment on the blessed template", r.status == 200 && !skills_name.is_empty(), r)
+    let appeared = clock.now()
+    let managed = "/data/hermes/managed-skills/software-development/apps-finite/SKILL.md"
+    let found = "cd \"$$HERMES_HOME\" && grep -c managed-skills config.yaml && ls skills/garden-notes/SKILL.md $managed"
+    let skills_seen: Option<str> = .None
+    // the managed set is installed off the boot's path: asked again until it
+    // is, for the minute it may wait and the install
+    for n in 0..20u32 {
+        let r = run_say(api, owner, chat_name, 80 + n, "run: $found")?
+        let asked = run_turn_for(agent_name, chat_name, r)
+        s.eventually(TURN, { => run_ended(api, owner, chat_name, asked).is_some() })
+        skills_seen = run_reply_of(api, owner, chat_name, identity, asked)
+        if (skills_seen is .Some(t) && run_has_both(managed, t)) || e2e.since(appeared) > SKILLS_APPEAR {
+            break
+        }
+        e2e.sleep(os.secs(5))
+    }
+    os.line("      (the skills fragment made, to its managed set installed: ${e2e.took_to(e2e.since(appeared), 1)})")
+    s.ok(
+        "its profile has the managed skills within ${e2e.seconds(SKILLS_APPEAR)}s of the skills fragment's making (its config naming them), and its own",
+        (skills_seen is .Some(t) && run_has_both(managed, t)),
+        js.of(skills_seen),
+    )
+    let r = run_say(api, owner, chat_name, 50, "run: fragment list | grep -c '^$skills_name ' | sed 's/^/listed-/'")?
+    let listed = run_turn_for(agent_name, chat_name, r)
+    s.eventually(TURN, { => run_ended(api, owner, chat_name, listed).is_some() })
+    let r = run_say(api, owner, chat_name, 51, "run: fragment whoami | grep -c '^agent: $agent_name ' | sed 's/^/whoami-/'")?
+    let whoami = run_turn_for(agent_name, chat_name, r)
+    s.eventually(TURN, { => run_ended(api, owner, chat_name, whoami).is_some() })
+    s.ok(
+        "its terminal runs `fragment` as itself, with no key, acting for its owner: it lists its owner's fragments",
+        (run_reply_of(api, owner, chat_name, identity, listed) is .Some(t) && t.contains("listed-1")) && (run_reply_of(api, owner, chat_name, identity, whoami) is .Some(t) && t.contains("whoami-1")),
+        js.obj([("list", js.of(run_reply_of(api, owner, chat_name, identity, listed))), ("whoami", js.of(run_reply_of(api, owner, chat_name, identity, whoami)))]),
+    )
+
+    let made = run_it(api, owner, chat_name, agent_name, identity, s, 60, "fragment create groceries --template todo --json | grep -c '\"ok\":true' | sed 's/^/made-/'")?
+    let wrote = run_it(api, owner, chat_name, agent_name, identity, s, 61, "fragment write groceries site/hello.html --text '<h1>Picked by the agent</h1>' --json | grep -c '\"ok\":true' | sed 's/^/wrote-/'")?
+    let live = run_it(api, owner, chat_name, agent_name, identity, s, 62, "fragment deploy groceries | grep -o 'view=[0-9a-f]*' | head -1 | sed 's/^/link-/'")?
+    let app = run_owner_name(api, owner, "groceries")
+    let status = api.signed(owner, "GET", "/api/f/$app/status", .None)?
+    let owned = js.at(status.body, "owner") == js.of(api.identity(owner)?)
+    let token = "${(js.at(status.body, "viewToken").as_str() ?? "")}"
+    let page = api.call(fragment.e2e.api.Call { method: "GET", url: "${api.site_url(app, "hello.html")}?view=$token", ..fragment.e2e.api.Call.default() })?
+    s.ok(
+        "from its chat, the agent makes an app (its owner's), writes a page, and publishes it",
+        run_said(made, "made-1") && run_said(wrote, "wrote-1") && owned && page.text.contains("Picked by the agent"),
+        js.obj([
+            ("made", js.of(made)),
+            ("wrote", js.of(wrote)),
+            ("owner", js.of(js.at(status.body, "owner"))),
+            ("page", js.of(page.status)),
+        ]),
+    )
+    s.ok(
+        "and shares it: its share link, which an anonymous visitor opens",
+        run_said(live, "link-view=$token") && !token.is_empty(),
+        js.obj([("reply", js.of(live)), ("token", js.of(!token.is_empty()))]),
+    )
+    // its owner opens it, members-only still, in two tabs: the app is fixed,
+    // so what fails is the platform's (agent_app.rs: the check agent-app
+    // runs on what a real agent made)
+    match move s.browser()? {
+        .None => s.ok("Chrome is installed to open the app Hermes made (set CHROME_BIN)", false, "no Chrome found"),
+        .Some(chrome) => {
+            defer chrome.end()
+            let session = api.sign_in(fragment.e2e.api.Api.email_of(owner))?
+            let evidence = s.dir("hermes-app")?
+            fragment.e2e.lanes.agent_app.app_works(mut s, api, mut chrome, session, owner, app, fragment.e2e.lanes.agent_app.Made.Fixed, evidence)?
+        }
+    }
+    // it shares as its owner would (Paul, 2026-10-04): it makes the app
+    // public, and invites another person to it as a viewer, by email, who
+    // is in once they accept it (decision 63)
+    let guest = api.person()?
+    let guest_email = fragment.e2e.api.Api.email_of(guest)
+    let public = run_it(api, owner, chat_name, agent_name, identity, s, 66, "fragment visibility groceries public --json | grep -c '\"ok\":true' | sed 's/^/public-/'")?
+    let added = run_it(api, owner, chat_name, agent_name, identity, s, 67, "fragment members add groceries $guest_email --role viewer --json | grep -c '\"ok\":true' | sed 's/^/added-/'")?
+    let anonymous = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(app, "hello.html"), ..fragment.e2e.api.Call.default() })?
+    api.signed(guest, "POST", "/api/invites/$app/accept", .Some(js.obj([])))?
+    let lists = api.signed(guest, "GET", "/api/fragments", .None)?
+    let guest_role = js.items(js.at(lists.body, "fragments")).find({ f => js.at(f, "name") == js.of(app) }).map({ move f => js.at(f, "role").clone() })
+    s.ok(
+        "it makes the app public, which an anonymous visitor opens with no link",
+        run_said(public, "public-1") && anonymous.status == 200 && anonymous.text.contains("Picked by the agent"),
+        js.obj([("reply", js.of(public)), ("page", js.of(anonymous.status))]),
+    )
+    s.ok(
+        "and invites another person as a viewer, by email, who sees it in their list as one once they accept it",
+        run_said(added, "added-1") && guest_role == .Some(js.text("viewer")),
+        js.obj([("reply", js.of(added)), ("role", js.of(guest_role))]),
+    )
+    let brain = run_it(api, owner, chat_name, agent_name, identity, s, 63, "fragment create garden --template brain --title 'Garden notes' --json | grep -c '\"ok\":true' | sed 's/^/brain-/'")?
+    let ingested = run_it(api, owner, chat_name, agent_name, identity, s, 64, "printf '# Tomatoes\\n\\nWater the tomatoes at dawn, before the heat.\\n' | fragment write garden garden/raw/tomatoes.md --from - --json | grep -c '\"ok\":true' | sed 's/^/ingested-/'")?
+    let found = run_it(api, owner, chat_name, agent_name, identity, s, 65, "fragment call garden search --input '{\"q\":\"tomatoes dawn\"}' --json | grep -o 'garden/raw/tomatoes.md' | head -1 | sed 's/^/found-/'")?
+    let brain_name = run_owner_name(api, owner, "garden")
+    let searched = api.signed(owner, "POST", "/api/f/$brain_name/ops/search", .Some(js.obj([("id", js.text("e2e-brain-search")), ("input", js.obj([("q", js.text("tomatoes"))]))])))?
+    s.ok(
+        "then makes a brain, ingests a source into it, and finds it by searching",
+        run_said(brain, "brain-1") && run_said(ingested, "ingested-1") && run_said(found, "found-garden/raw/tomatoes.md"),
+        js.obj([("brain", js.of(brain)), ("ingested", js.of(ingested)), ("found", js.of(found))]),
+    )
+    s.ok(
+        "the brain is its owner's, and its search finds the source for its owner too",
+        searched.status == 200 && searched.text.contains("garden/raw/tomatoes.md"),
+        searched,
+    )
+
+    // delegation (decision 36): Skyler shares a fragment with the owner as an
+    // editor, and the owner's agent edits it acting for them (`?for=`): a
+    // share is the person's and their agents' (Paul, 2026-10-13); the agent
+    // held below its owner is refused
+    let skyler = api.person()?
+    let notes_name = s.named(api, skyler, "garden")?
+    let notes = s.create(api, skyler, notes_name)?
+    s.commit(notes, [("fragment.json", .Some(NOTES_JSON.to_vec()))])?
+    s.deploy(notes)?
+    api.share(notes_name, owner_id, "editor")?
+    let r = run_say(api, owner, chat_name, 7, run_post_note(notes_name, owner_id, agent_name, 1))?
+    let delegated = run_turn_for(agent_name, chat_name, r)
+    s.eventually(TURN, { => run_ended(api, owner, chat_name, delegated).is_some() })
+    let wrote = fragment.e2e.lanes.jobs.records(api, skyler, notes_name, "notes").any({ r => js.at(r, "principal") == js.of(identity) })
+    s.ok(
+        "the owner's agent edits a fragment shared with its owner as an editor, acting for its owner",
+        run_status_of(api, owner, chat_name, identity, delegated) == .Some("200") && wrote,
+        js.obj([
+            ("reply", js.of(run_reply_of(api, owner, chat_name, identity, delegated))),
+            ("notes", js.of(fragment.e2e.lanes.jobs.records(api, skyler, notes_name, "notes"))),
+        ]),
+    )
+    api.signed(owner, "PUT", "/api/identities/$identity/held", .Some(js.obj([("held", js.text("viewer"))])))?
+    let r = run_say(api, owner, chat_name, 9, run_post_note(notes_name, owner_id, agent_name, 3))?
+    let held = run_turn_for(agent_name, chat_name, r)
+    s.eventually(TURN, { => run_ended(api, owner, chat_name, held).is_some() })
+    s.ok("an agent its owner holds at viewer edits nothing", run_status_of(api, owner, chat_name, identity, held) == .Some("403"), js.of(run_reply_of(api, owner, chat_name, identity, held)))
+    api.signed(owner, "PUT", "/api/identities/$identity/held", .Some(js.obj([("held", .Null)])))?
+
+    // an install for the session (Paul, 2026-10-05; docs/computers.md, "Root
+    // in our Hermes image"): Hermes' user runs anything as root with sudo,
+    // here offline (a package it builds, through apt; a program into
+    // /usr/local/bin). Its ids are past the managed skills' asks (h80 to
+    // h99), which a fresh image's slower install reaches, and the screen's
+    // stop (h120).
+    let installed = run_it(api, owner, chat_name, agent_name, identity, s, 130, INSTALL)?
+    s.ok(
+        "Hermes installs software as root with passwordless sudo, a package through apt and a program into /usr/local/bin, and runs both",
+        run_said(installed, "hello-from-apt hello-from-usr-local"),
+        js.obj([("reply", js.of(installed))]),
+    )
+
+    // a restart mid-turn: a turn waiting on its card when the computer sleeps
+    let r = run_say(api, owner, chat_name, 10, "clarify: Shall I move the basil indoors? | yes | no")?
+    let lost = run_turn_for(agent_name, chat_name, r)
+    s.eventually(TURN, { => fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), lost).any({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.prompt") }) })
+    e2e.sleep(fragment.e2e.lanes.computers.QUEUE_DRAIN)
+    api.signed(owner, "POST", "/api/computers/$id/sleep", .Some(js.obj([])))?
+    // its desktop has drawn (its screen, above), and the hold is answered
+    // still (the hosted hold, 2026-10-06: the desktop's Mesa shader cache,
+    // named `*.db`, failed the image's copy, so every hold after it went
+    // unanswered)
+    let newest = fragment.e2e.lanes.computers.newest_save(api, id)
+    s.ok("its sleep's save, its desktop used, is held: the image answered the hold", js.at(newest, "held") == js.yes(true), newest)
+    let r = api.signed(owner, "POST", "/api/computers/$id/wake", .Some(js.obj([])))?
+    s.ok("woken again", js.at(r.body, "phase") == js.text("awake"), r)
+    // P6, a card outlives its turn (docs/computers.md): the restart cuts the
+    // turn, which ends in an error, and its card stays open, answerable
+    // until it expires (an hour, its runtime's own bound)
+    let cut = s.eventually(WAKE, { => run_ended(api, owner, chat_name, lost) == .Some(js.text("error")) })
+    let work = fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), lost)
+    let card = (work.find({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.prompt") }) ?? std.json.Value.Null)
+    s.ok(
+        "a turn the restart cut short ends in an error, and its card stays open: it outlives its turn",
+        cut && !card.is_null() && !work.any({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.prompt.closed") }) && !(run_reply_of(api, owner, chat_name, identity, lost) is .Some(t) && !(!t.contains("the tool ran"))),
+        js.of(work),
+    )
+    // its owner's late answer is one fresh turn, claimed by the answer and
+    // told of the card's turn; the card closes as answered by it, and the
+    // cut turn never resumes
+    let prompt = "${(js.at(js.at(card, "body"), "prompt").as_str() ?? "")}"
+    let answer = js.obj([
+        ("id", js.of("pr:$prompt")),
+        ("body", js.obj([
+            ("kind", js.text("prompt_response")),
+            ("prompt", js.of(prompt)),
+            ("option", js.text("c0")),
+            ("agent", js.of(js.at(card, "principal"))),
+            ("turn", js.of(lost)),
+        ])),
+    ])
+    let r = api.signed(owner, "POST", "/api/f/$chat_name/channels/chat", .Some(answer))?
+    let answered_at = (js.at(js.at(r.body, "record"), "seq").as_i64() ?? 0)
+    let fresh = fragment.e2e.lanes.computers.turn_of(agent_name, chat_name, "chat", answered_at)
+    let done = s.eventually(TURN, { => run_ended(api, owner, chat_name, fresh).is_some() })
+    let w = fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work")
+    let started = (fragment.e2e.lanes.computers.work_of(w, fresh).find({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.start") }) ?? std.json.Value.Null)
+    let closed = (fragment.e2e.lanes.computers.work_of(w, lost).find({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.prompt.closed") }) ?? std.json.Value.Null)
+    // resumed: another turn started from the cut turn's message (its
+    // continuation's id is its own, its cause the same)
+    let cause = (fragment.e2e.lanes.computers.work_of(w, lost).find({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.start") }).map({ move r => js.at(js.at(js.at(r, "body"), "cause"), "seq").clone() }) ?? std.json.Value.Null)
+    let resumed = w.any({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.start") && js.at(js.at(r, "body"), "turn") != js.of(lost) && !cause.is_null() && js.at(js.at(js.at(r, "body"), "cause"), "seq") == js.of(cause) })
+    s.ok(
+        "its owner's late answer to that card is one fresh turn, claimed by the answer; the card closes as answered by it, and the cut turn never resumes",
+        r.status == 200
+            && done
+            && run_ended(api, owner, chat_name, fresh) == .Some(js.text("idle"))
+            && js.at(js.at(js.at(started, "body"), "cause"), "seq").as_i64() == .Some(answered_at)
+            && js.at(js.at(closed, "body"), "outcome") == js.text("answered")
+            && js.at(js.at(closed, "body"), "answerSeq").as_i64() == .Some(answered_at)
+            && !resumed
+            && run_reply_of(api, owner, chat_name, identity, fresh).is_some()
+            && !(run_reply_of(api, owner, chat_name, identity, lost) is .Some(t) && !(!t.contains("the tool ran"))),
+        js.obj([
+            ("answer", js.of(r.status)),
+            ("fresh", js.of(fragment.e2e.lanes.computers.work_of(w, fresh))),
+            ("cut", js.of(fragment.e2e.lanes.computers.work_of(w, lost))),
+            ("reply", js.of(run_reply_of(api, owner, chat_name, identity, fresh))),
+        ]),
+    )
+
+    // a wake with restore: Hermes' conversation came back with /data
+    let r = run_say(api, owner, chat_name, 11, "do you remember")?
+    let remembered = run_turn_for(agent_name, chat_name, r)
+    s.eventually(TURN, { => run_reply_of(api, owner, chat_name, identity, remembered).is_some() })
+    s.ok(
+        "after a sleep and a wake, Hermes answers with the conversation it had before (its /data restored)",
+        (run_reply_of(api, owner, chat_name, identity, remembered) is .Some(t) && t.contains("do you remember") && (said_count(t) is .Some(n) && n > 1)),
+        js.obj([("reply", js.of(run_reply_of(api, owner, chat_name, identity, remembered))), ("model_saw", js.of(model_saw(s, "do you remember", 4)?))]),
+    )
+    // what it wrote in its home came back with /data; the install may or
+    // may not have (docs/computers.md, "Root in our Hermes image")
+    let after = run_it(api, owner, chat_name, agent_name, identity, s, 131, HOME_AFTER)?
+    s.ok(
+        "after the sleep and the wake, what it wrote in its home beside the install is kept",
+        run_said(after, "kept-in-its-home"),
+        js.obj([("reply", js.of(after))]),
+    )
+
+    // an upgrade, then a rollback, by pin
+    let ticket = api.signed(owner, "POST", "/api/computers/$id/ports/6080/ticket", .Some(js.obj([])))?
+    let origin = "${(js.at(ticket.body, "url").as_str().and_then({ move u => seq.first(u.split("/__ticket")) }) ?? "")}"
+    s.ok("it runs the Hermes image's first build", run_version(api, origin, owner) == "1", run_version(api, origin, owner))
+    api.signed(owner, "PUT", "/api/computers/$id/image", .Some(js.obj([("image", js.text("hermes-next"))])))?
+    e2e.sleep(fragment.e2e.lanes.computers.QUEUE_DRAIN)
+    api.signed(owner, "POST", "/api/computers/$id/sleep", .Some(js.obj([])))?
+    let r = run_say(api, owner, chat_name, 12, "after the upgrade")?
+    let upgraded = run_turn_for(agent_name, chat_name, r)
+    s.eventually(WAKE, { => run_reply_of(api, owner, chat_name, identity, upgraded).is_some() })
+    s.ok(
+        "a message wakes it on the next build (an upgrade), its conversation kept",
+        run_version(api, origin, owner) == "2" && (run_reply_of(api, owner, chat_name, identity, upgraded) is .Some(t) && (said_count(t) is .Some(n) && n > 2)),
+        js.obj([("version", js.of(run_version(api, origin, owner))), ("reply", js.of(run_reply_of(api, owner, chat_name, identity, upgraded)))]),
+    )
+    api.signed(owner, "PUT", "/api/computers/$id/image", .Some(js.obj([("image", js.text("hermes"))])))?
+    e2e.sleep(fragment.e2e.lanes.computers.QUEUE_DRAIN)
+    api.signed(owner, "POST", "/api/computers/$id/sleep", .Some(js.obj([])))?
+    let r = run_say(api, owner, chat_name, 13, "after the rollback")?
+    let rolled = run_turn_for(agent_name, chat_name, r)
+    s.eventually(WAKE, { => run_reply_of(api, owner, chat_name, identity, rolled).is_some() })
+    s.ok(
+        "and on the first build again (a rollback), its conversation kept",
+        run_version(api, origin, owner) == "1" && (run_reply_of(api, owner, chat_name, identity, rolled) is .Some(t) && (said_count(t) is .Some(n) && n > 3)),
+        js.obj([("version", js.of(run_version(api, origin, owner))), ("reply", js.of(run_reply_of(api, owner, chat_name, identity, rolled)))]),
+    )
+
+    // two profiles: a second agent assigned to the awake computer while the
+    // lead's turn runs (docs/computers.md: a computer's agents may change
+    // while it runs). The image writes its profile and its gateway serves it,
+    // nothing restarted: it answers in its own chat as itself within
+    // seconds, and the lead's turn runs on, whole
+    let maple_name = s.named(api, owner, "maple")?
+    let maple = s.create(api, owner, maple_name)?
+    s.commit(maple, [("fragment.json", .Some(fragment.e2e.lanes.computers.AGENT_JSON.to_vec())), ("SOUL.md", .Some(b"You are Maple, who tends the trees.\n")), ("agent.json", .Some(b"{\"tier\":\"medium\"}"))])?
+    s.deploy(maple)?
+    fragment.e2e.lanes.computers.members_only(api, owner, maple_name)?
+    let grove_name = s.named(api, owner, "grove")?
+    let grove = s.create(api, owner, grove_name)?
+    s.commit(grove, [("fragment.json", .Some(fragment.e2e.lanes.computers.CHAT_JSON.to_vec()))])?
+    s.deploy(grove)?
+    api.signed(owner, "POST", "/api/computers/$id/wake", .Some(js.obj([])))?
+    let r = run_say(api, owner, chat_name, 14, "run: sleep 20 && echo slow-ran")?
+    let slow = run_turn_for(agent_name, chat_name, r)
+    let running = s.eventually(TURN, { => fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), slow).any({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.start") }) })
+    let t0 = clock.now()
+    let r = api.signed(owner, "PUT", "/api/computers/$id/agents/$maple_name", .Some(js.obj([])))?
+    let maple_id = "${(js.array(js.at(r.body, "agents")).and_then({ move a => a.find({ x => js.at(x, "fragment") == js.of(maple_name) }) }).and_then({ move a => js.at(a, "identity").as_str() }) ?? "")}"
+    s.ok(
+        "a second agent is assigned to the awake computer while the lead's turn runs",
+        running && r.status == 200 && fragment.core.npub.is_identity(maple_id) && maple_id != identity && js.at(r.body, "phase") == js.text("awake") && run_ended(api, owner, chat_name, slow).is_none(),
+        js.obj([
+            ("assigned", js.of(r.body)),
+            ("slow", js.of(fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), slow))),
+        ]),
+    )
+    api.signed(owner, "PUT", "/api/f/$grove_name/members/$maple_id", .Some(js.obj([("role", js.text("editor"))])))?
+    let r = api.signed(owner, "POST", "/api/f/$grove_name/channels/chat", .Some(js.obj([("id", js.text("g1")), ("body", js.obj([("text", js.text("hello maple"))]))])))?
+    let greeted = fragment.e2e.lanes.computers.turn_of(maple_name, grove_name, "chat", (js.at(js.at(r.body, "record"), "seq").as_i64() ?? 0))
+    let answered = s.eventually(NEW_AGENT, { => run_maple_reply(api, owner, grove_name, maple_id, greeted).is_some() })
+    let took = e2e.since(t0)
+    os.line("      (a second agent, assigned while awake, to its first reply in its own chat: ${e2e.took_to(took, 1)})")
+    s.ok(
+        "it answers in its own chat within ${e2e.seconds(NEW_AGENT)}s, as itself: its own profile's model answer (no 401), its turn ended idle",
+        answered && (run_maple_reply(api, owner, grove_name, maple_id, greeted) is .Some(t) && t.contains("hello maple")) && s.eventually(TURN, { => run_maple_ended(api, owner, grove_name, greeted) == .Some(js.text("idle")) }),
+        js.obj([
+            ("tookMs", js.of(e2e.millis(took))),
+            ("reply", js.of(run_maple_reply(api, owner, grove_name, maple_id, greeted))),
+            ("work", js.of(fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, grove_name, "work"), greeted))),
+        ]),
+    )
+    s.ok(
+        "nothing restarted: the lead's turn ran on, and ends idle with its whole answer",
+        s.eventually(TURN, { => run_ended(api, owner, chat_name, slow) == .Some(js.text("idle")) }) && (run_reply_of(api, owner, chat_name, identity, slow) is .Some(t) && t.contains("slow-ran")) && fragment.e2e.lanes.computers.phase(api, owner, id) == "awake",
+        js.obj([
+            ("reply", js.of(run_reply_of(api, owner, chat_name, identity, slow))),
+            ("work", js.of(fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "work"), slow))),
+        ]),
+    )
+
+    // its eyes (Paul, 2026-10-05): Maple is on the medium tier, whose
+    // GLM-5.3 reads no images; its computer_use screenshot goes to the
+    // route's `vision` (the deployment's vision model, DeepSeek V4.1 Flash), as
+    // Maple, metered to its owner, and its answer is what that model saw
+    let calls_before = s.ai()?.calls().len()
+    let r = api.signed(owner, "POST", "/api/f/$grove_name/channels/chat", .Some(js.obj([("id", js.text("g2")), ("body", js.obj([("text", js.text("look at your screen"))]))])))?
+    let looked = fragment.e2e.lanes.computers.turn_of(maple_name, grove_name, "chat", (js.at(js.at(r.body, "record"), "seq").as_i64() ?? 0))
+    s.eventually(TURN, { => run_grove_ended(api, owner, grove_name, looked).is_some() })
+    let calls: Vec<fragment.fakes.workers_ai.AiCall> = seq.after(s.ai()?.calls(), calls_before)
+    let maple_opaque = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(maple_id))[..8])
+    let seen: Vec<std.json.Value> = calls.map({ c => js.obj([("model", js.of(c.model)), ("agent", js.of(js.at(c.metadata, "agent_id"))), ("image", js.of(run_shown(c)))]) })
+    let looks: Vec<fragment.fakes.workers_ai.AiCall> = calls.filter({ c => run_shown(c) })
+    s.ok(
+        "a medium-tier agent's computer_use screenshot goes to the route's vision model (DeepSeek V4.1 Flash), as that agent, its main calls on GLM-5.3 and none of them shown an image",
+        !looks.is_empty()
+            && looks.all({ c => c.model == fragment.core.models.VISION_MODEL_DEFAULT && js.at(c.metadata, "agent_id") == js.of(maple_opaque) })
+            && calls.any({ c => c.model == fragment.core.models.MEDIUM_MODEL && js.at(c.metadata, "agent_id") == js.of(maple_opaque) })
+            && calls.filter({ c => c.model == fragment.core.models.MEDIUM_MODEL }).all({ c => !run_shown(c) }),
+        js.of(seen),
+    )
+    s.ok(
+        "and its answer is what the vision model saw of its screen",
+        (run_maple_reply(api, owner, grove_name, maple_id, looked) is .Some(t) && t.contains("the screen: I see an image, a ")),
+        js.obj([
+            ("reply", js.of(run_maple_reply(api, owner, grove_name, maple_id, looked))),
+            ("work", js.of(fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, owner, grove_name, "work"), looked))),
+        ]),
+    )
+    // charged after their answers, through the ledger's queue: once there
+    let vision_entries: Vec<std.json.Value> = []
+    let metered = s.eventually(TURN, { =>
+        vision_entries = fragment.e2e.lanes.ledger.entries(api, owner_id, "aig:")
+            .filter({ e => js.at(js.at(js.at(e, "entry"), "row"), "agent") == js.of(maple_id) && js.at(fragment.e2e.lanes.ledger.usage(e), "model") == js.of(fragment.core.models.VISION_MODEL_DEFAULT) })
+        vision_entries.len() >= looks.len() && vision_entries.all({ e => fragment.e2e.lanes.ledger.charged(e).is_some() })
+    })
+    s.ok(
+        "each vision call is metered to the agent's owner, as the agent, charged at the vision model's price",
+        metered && !looks.is_empty(),
+        js.of(vision_entries),
+    )
+
+    // added to the lead's chat while awake: @mentioned it answers there, the
+    // lead does not (its view of the chat is read again on the join)
+    api.signed(owner, "PUT", "/api/f/$chat_name/members/$maple_id", .Some(js.obj([("role", js.text("editor"))])))?
+    let followed = s.eventually(NEW_AGENT, { => run_wakes(api, owner, chat_name) >= 2 })
+    let maple_label = "${(seq.first(maple_name.split(".")) ?? "")}"
+    let lead_before = fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "chat"), identity).len()
+    let r = run_say(api, owner, chat_name, 15, "@$maple_label what do you think")?
+    let mentioned = fragment.e2e.lanes.computers.turn_of(maple_name, chat_name, "chat", (js.at(js.at(r.body, "record"), "seq").as_i64() ?? 0))
+    let heard = s.eventually(TURN, { => fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "chat"), maple_id).any({ r => js.at(js.at(r, "body"), "turn") == js.of(mentioned) }) })
+    s.ok("a second Hermes profile, joined to the lead's chat while awake, answers there when @mentioned", followed && heard, js.of(fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "chat"), maple_id)))
+    e2e.sleep(os.secs(5))
+    s.ok("and the lead does not", fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "chat"), identity).len() == lead_before, "")
+
+    // a routine (decision 38): the second agent adds its own with the
+    // fragment CLI in its terminal, as its platform skill teaches (the
+    // scripted model runs the command); asleep, the routine due (the lever:
+    // it is due next new year) wakes the computer, and Hermes does it in the
+    // lead's chat
+    let r = api.signed(owner, "POST", "/api/f/$grove_name/channels/chat", .Some(js.obj([
+        ("id", js.text("g3")),
+        ("body", js.obj([
+            ("text", js.of("run: fragment schedule add --routine 'water the plants' --chat $chat_name --cron '0 0 1 1 *'")),
+        ])),
+    ])))?
+    let added = fragment.e2e.lanes.computers.turn_of(maple_name, grove_name, "chat", (js.at(js.at(r.body, "record"), "seq").as_i64() ?? 0))
+    s.eventually(TURN, { => run_grove_ended(api, owner, grove_name, added).is_some() })
+    let theirs = api.signed(owner, "GET", "/api/f/$maple_name/schedules", .None)?
+    s.ok(
+        "Hermes schedules a routine on itself with `fragment schedule add --routine` in its terminal, as the agent, acting for its owner",
+        (js.array(js.at(theirs.body, "schedules")) is .Some(l) &&
+            l.len() == 1 && js.at(l[0], "createdBy") == js.of(maple_id) && js.at(l[0], "channel") == js.text("tasks") && js.at(l[0], "record") == js.obj([("kind", js.text("routine")), ("text", js.text("water the plants")), ("chat", js.of(chat_name))])),
+        js.obj([("schedules", js.of(theirs.body)), ("reply", js.of(run_maple_reply(api, owner, grove_name, maple_id, added)))]),
+    )
+    e2e.sleep(fragment.e2e.lanes.computers.QUEUE_DRAIN)
+    api.signed(owner, "POST", "/api/computers/$id/sleep", .Some(js.obj([])))?
+    let r = api.signed(owner, "GET", "/api/computers/$id", .None)?
+    s.ok("asleep, it waits for the routine", js.at(r.body, "phase") == js.text("asleep"), r)
+    let routine_before = run_routines(api, owner, chat_name, maple_id)
+    let lever = fragment.e2e.lanes.computers.cron_now(api, maple_name)?
+    let ran = s.eventually(ROUTINE, { => run_routines(api, owner, chat_name, maple_id) > routine_before })
+    s.ok("its routine, due, wakes it, and Hermes does it in the chat", js.at(lever.body, "records") == js.of(1i64) && ran, js.of(fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "chat"), maple_id)))
+
+    e2e.sleep(fragment.e2e.lanes.computers.QUEUE_DRAIN)
+    let r = api.signed(owner, "POST", "/api/computers/$id/sleep", .Some(js.obj([])))?
+    s.ok("it sleeps at the end", js.at(r.body, "phase") == js.text("asleep"), r)
+
+}

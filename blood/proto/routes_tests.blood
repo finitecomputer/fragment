@@ -1,0 +1,39 @@
+namespace fragment.proto.routes
+
+/// Goal: each route's credentials are what its dispatch takes. Method:
+/// an `/api/…` route is a signer's alone (`signer`, `signer_for`), the
+/// move's a signature alone (cell/src/migrations.rs), a place's a
+/// signature alone and the live list a place's ticket too
+/// (cell/src/places.rs, lib.rs `watch_list`), a home's key its
+/// owner's session alone (`places::key`), and a fragment's page's
+/// (`/f/{name}/…`) a visitor's (`site_credential`).
+test "credentials are the dispatchs" {
+    for r in ROUTES {
+        match r.path {
+            "/api/fragments/watch" => assert r.auth == WATCHER,
+            "/api/fragments/watch/ticket" => assert r.auth == SIGNATURE,
+            "/api/places/key" | "/api/places/sign" => assert r.auth == SESSION,
+            p if p.starts_with("/api/places/") => assert r.auth == SIGNATURE,
+            p if p.starts_with("/api/migrations/offers") => assert r.auth == SIGNED,
+            p if p.starts_with("/api/migrations/") => assert r.auth == SIGNATURE,
+            p if p.starts_with("/api/") => assert r.auth == SIGNED,
+            p if p.starts_with("/f/{name}/") => assert r.auth == VISITOR,
+            p => base.broken<()>("${r.operation} at $p: say whose dispatch it is"),
+        }
+    }
+}
+
+/// Goal: an operation names one route, and a route one operation, for
+/// good: OpenAPI's `operationId` is unique, and a generated client's
+/// method is its name. Method: every pair of rows differs in both.
+test "each route is named once" {
+    for i in 0..ROUTES.len() { let a = ROUTES[i];
+        let (group, method) = base.must(base.split_once(a.operation, "."), "group.method")
+        assert !group.is_empty() && !method.is_empty() && !method.contains(".") // {a.operation}
+        assert TAGS.any({ pair => pair.0 == group }) // {a.operation} is in no tag
+        for b in ROUTES[i + 1..] {
+            assert a.operation != b.operation
+            assert !(a.method == b.method && a.path == b.path) // {a.method} {a.path} twice
+        }
+    }
+}

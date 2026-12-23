@@ -1,0 +1,65 @@
+/// The todo app: one function per operation in fragment.json, over the app's
+/// own SQLite. Mutations are synchronous; what should happen next (a line in
+/// the activity feed) they publish, and the platform appends it once the
+/// mutation commits.
+namespace todo
+
+const LIST_MAX: i64 = 500
+
+@export("app")
+pub fn main() needs { app.Host } {
+    app.serve({ mut ops =>
+        ops.start({ => try start() })
+        ops.mutation("add", { it, call => try add(it, call) })
+        ops.mutation("toggle", { it, call => try toggle(it, call) })
+        ops.mutation("remove", { it, call => try remove(it, call) })
+        ops.query("list", { it, call => try list(it, call) })
+    })
+}
+
+fn start() needs { app.Host } fails { base.Oops } {
+    let _ = app.sql("CREATE TABLE IF NOT EXISTS todos (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL)", [])?
+}
+
+@derive(app.Shape) struct New { text: str }
+@derive(app.Shape) struct Id { id: i64 }
+@derive(app.Shape) struct Done { id: i64, done: bool }
+@derive(app.Shape) struct Did { did: str, id: i64, text: str, by: str }
+@derive(app.Shape) struct Row { id: i64, text: str, done: i64 }
+@derive(app.Shape) struct Todo { id: i64, text: str, done: bool }
+@derive(app.Shape) struct Todos { todos: Vec<Todo> }
+@derive(app.Shape) struct Nothing {}
+
+fn add(input: New, call: app.Call) -> Id needs { app.Host } fails { base.Oops } {
+    let made = app.sql("INSERT INTO todos (text, at) VALUES (?, ?) RETURNING id", [app.of(input.text), app.of(app.now())])?.one<Id>()?
+    call.publish("activity", Did { did: "added", id: made.id, text: input.text.clone(), by: call.principal.clone() })?
+    made
+}
+
+fn toggle(input: Id, call: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    let todo = get(input.id)?
+    let done = todo.done == 0
+    let _ = app.sql("UPDATE todos SET done = ? WHERE id = ?", [app.of(if done { 1i64 } else { 0 }), app.of(input.id)])?
+    call.publish("activity", Did { did: if done { "finished" } else { "reopened" }, id: input.id, text: todo.text.clone(), by: call.principal.clone() })?
+    Done { id: input.id, done }
+}
+
+fn remove(input: Id, call: app.Call) -> Id needs { app.Host } fails { base.Oops } {
+    let todo = get(input.id)?
+    let _ = app.sql("DELETE FROM todos WHERE id = ?", [app.of(input.id)])?
+    call.publish("activity", Did { did: "removed", id: input.id, text: todo.text.clone(), by: call.principal.clone() })?
+    Id { id: input.id }
+}
+
+/// The newest LIST_MAX todos, oldest first as the page shows them: a query's
+/// answer is bounded like everything else, and what is new is what someone
+/// just added.
+fn list(_: Nothing, _: app.Call) -> Todos needs { app.Host } fails { base.Oops } {
+    let rows = app.sql("SELECT id, text, done FROM (SELECT id, text, done FROM todos ORDER BY id DESC LIMIT ?) ORDER BY id", [app.of(LIST_MAX)])?.all<Row>()?
+    Todos { todos: rows.map({ t => Todo { id: t.id, text: t.text.clone(), done: t.done == 1 } }) }
+}
+
+fn get(id: i64) -> Row needs { app.Host } fails { base.Oops } {
+    app.sql("SELECT id, text, done FROM todos WHERE id = ?", [app.of(id)])?.first<Row>()? ?? fail base.oops("no todo $id")
+}

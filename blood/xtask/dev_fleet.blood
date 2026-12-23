@@ -1,0 +1,271 @@
+/// The settings `cargo xtask dev`'s node is configured with, the models and
+/// the provider catalog among them, and what its banner says.
+namespace fragment.xtask
+
+/// The text tiers' models, the slots on an OpenAI-compatible API and their
+/// key: --real-agent's, or the file's.
+priv fn Dev.named(me: Dev) -> Option<(str, Vec<str>, str)> {
+    if me.real is .Some(r) { return .Some((r.models.clone(), r.slots.clone(), r.key.clone())) }
+    if me.file is .Some(f) { return .Some((f.models.clone(), f.slots.clone(), f.key.clone())) }
+    .None
+}
+
+fn Dev.fleet(me: Dev, beside: Beside, facts: Facts) -> fragment.devstack.Fleet needs { task.All } fails { base.Oops } {
+    let named = me.named()
+    // on celld, computers only on the krun engine
+    let computers = match me.celld { .Some(c) => c.engine.computers(), .None => true }
+    fragment.devstack.Fleet {
+        host_secret: fragment.devstack.dev_secret("host-secret", { => fragment.devstack.random_hex(32) })?,
+        codestorage_org: facts.store.org.clone(),
+        codestorage_key_pem: facts.store.key_pem.clone(),
+        codestorage_url: facts.store.url.clone(),
+        host_suffix: "fragment.localhost",
+        host_label_suffix: .None,
+        // A dev fragment's pins move by its own moves, the CLI's refresh, and this poll.
+        poll_interval_s: 10,
+        egress_local: true,
+        job_retry_delay_s: 2,
+        upload_max_bytes: .None,
+        // text and images: the Workers AI fake, every tier on it, unless
+        // --real-agent puts the text tiers on real models
+        ai_url: .Some(facts.ai_url.clone()),
+        ai_gateway: .None,
+        // and a plain stack's, the cell's defaults with its transcriptions
+        // on the fake's Whisper (`dev_models`)
+        models: .Some(match named {
+            .Some(n) => n.0.clone(),
+            .None => dev_models()?,
+        }),
+        // its slots on an OpenAI-compatible API, each on the one key dev binds
+        model_keys: match named {
+            .Some(n) => seq.map(n.1, { slot => fragment.devstack.ModelKey { slot: slot.clone(), name: "${fragment.devstack.store.MODEL_KEY}", value: n.2.clone() } }),
+            .None => [],
+        },
+        // the mail fake, which prints each message (dev never sends real mail)
+        mail_url: .Some(facts.mail_url.clone()),
+        mail_from: .Some("$DEV_MAIL_FROM"),
+        // a dev person is a seat, with the month's included credit
+        default_plan: .Some("seat"),
+        // the hosted platform's fee and margin, as a deployment charges
+        prices: .Marked,
+        // as each owner sets it, or (`--sharing members`) nothing beyond
+        // its members, as a private home shares
+        shareable: me.args.shareable,
+        delivery_retry_s: .None,
+        workos: .Some(facts.workos.clone()),
+        stripe: .Some(fragment.devstack.StripeVars {
+            key: "$DEV_STRIPE_KEY",
+            webhook_secret: "$DEV_STRIPE_WEBHOOK",
+            api_url: .Some(facts.stripe_url.clone()),
+            portal: .None,
+            tax: false,
+        }),
+        // dev's glance reads no logs: it says they are not configured
+        observability: .None,
+        private_homes: .None,
+        // the CLI's host: sign-in and approvals happen where it points
+        platform_url: "http://127.0.0.1:$DEV_PORT",
+        inbox_url: .None,
+        embedded_by: .None,
+        home_of: .None,
+        // dev's one release, the cell's `dev`
+        deploy_id: .None,
+        // the CLI release finite.chat names, for its `/cli/` install; none
+        // offline, and that install answers 404
+        cli_version: cli_version(),
+        operators: .Some(facts.operator.clone()),
+        allowed_emails: .None,
+        // dev runs no move (docs/migrations.md)
+        migrations: .None,
+        signins_pending_max: .None,
+        cli_begins_per_ip_minute: .None,
+        test_secret: .None,
+        // on celld, computers only on the krun engine: they need the
+        // runtime's egress intercepts and snapshots (docs/self-host.md,
+        // seam 2)
+        computer_image: if computers { .Some(if me.real.is_some() { "${fragment.xtask.dev_agent.REAL_AGENT_IMAGE}" } else { "stub" }) } else { .None },
+        images: if me.real.is_some() { [("${fragment.xtask.dev_agent.REAL_AGENT_IMAGE}", fragment.devstack.hermes_image())] } else { [] },
+        door_image: .None,
+        computer_snapshots: false,
+        computers: true,
+        // a door's image is built only for a stack that runs them (the e2e's door lane)
+        doors: false,
+        computer_internet: true,
+        door_internet: true,
+        // workerd's sidecar's address for the platform's names; celld's
+        // engine answers each name itself
+        computer_pin: if me.celld.is_none() { .Some("${fragment.devstack.containers.WORKERD_PIN}") } else { .None },
+        computer_unsaved_max_ms: .None,
+        computer_disks: .None,
+        // with the WorkOS fake (dev's default), its stand-in provider; a real
+        // WorkOS environment has no such provider, so then none
+        providers: .Some(dev_providers(facts.oauth, facts.firecrawl_key.is_some())),
+        operator_key_values: me.operator_key_values(facts),
+        connection_secret_values: if facts.oauth.is_some() { [("$DEV_CONNECTION", "mock-connection-secret")] } else { [] },
+        connection_tokens: .None,
+        swap_upstream: .None,
+        // celld's: a self-hosted deployment's messengers as a box names
+        // none, so no Telegram (no inbound webhooks)
+        connectors: if me.celld.is_some() { .Some(fragment.devstack.celld.connectors(fragment.devstack.celld.messengers(.None, false)?)) } else { .None },
+        // wrangler's local store under cell/.wrangler/state; on celld, its
+        // node's backend: a file of their values, or OpenBao (seam 12)
+        secrets: if me.celld.is_none() { .Store } else if beside.bao.len() == 1 { .OpenBao(beside.bao[0].target()) } else { .Vars },
+    }
+}
+
+/// The dev keys' values, and the real Firecrawl's where its file is named.
+priv fn Dev.operator_key_values(_me: Dev, facts: Facts) -> Vec<(str, str)> {
+    let values = seq.map(DEV_OPERATOR_KEYS, { key => (key.0.clone(), key.2.clone()) })
+    if facts.firecrawl_key is .Some(key) { values.push(("firecrawl", key.clone())) }
+    values
+}
+
+/// The CLI release finite.chat names; none, said, where it cannot be asked.
+priv fn cli_version() -> Option<str> needs { task.All } {
+    match (try fragment.xtask.cli_release.shipped()) {
+        .Ok(version) => .Some(version),
+        .Err(e) => {
+            os.line("dev names no CLI release: $e")
+            .None
+        }
+    }
+}
+
+/// Whether these models name a transcription slot.
+priv fn names_transcription(models: str) -> bool {
+    match (try js.parse(models)) {
+        .Ok(v) => v.get_view(fragment.core.transcribe.TRANSCRIPTION).is_some(),
+        .Err(_) => false,
+    }
+}
+
+/// What a stack that is ready says of itself.
+fn Dev.banner(me: Dev, beside: Beside, facts: Facts, front: str, log: str, took: u64) -> Vec<str> needs { task.All } {
+    let said: Vec<str> = []
+    said.push("fragment dev: $front (ready in ${sh.took(took)}; Ctrl-C stops it)")
+    match me.celld {
+        .None => said.push("  runtime:      wrangler dev (workerd)"),
+        .Some(c) => if c.engine.computers() {
+            said.push("  runtime:      celld dev (${c.celld}): computers on ${c.engine.value()}, no cards, no icons drawn (docs/self-host.md)")
+        } else {
+            said.push("  runtime:      celld dev (${c.celld}): no computers, no cards, no icons drawn (docs/self-host.md)")
+        },
+    }
+    said.push("  node log:     $log")
+    if me.args.shareable == .MembersOnly {
+        said.push("  sharing:      nothing beyond members, as a private home's (FRAGMENT_SHARING=members)")
+    }
+    said.push("  fragments:    http://<name>.fragment.localhost:$DEV_PORT/")
+    said.push("  code.storage: ${facts.store.said}")
+    match me.real {
+        .Some(r) => {
+            said.push("  models:       ${std.text.join(r.slots, ", ")} on real models, ${r.from}'s (paid by ${fragment.xtask.dev_agent.KEY_FILE_ENV}'s key); the rest on the Workers AI fake at ${facts.ai_url}")
+            said.push("  computers:    our Hermes image, built from the tree (its first build takes a while)")
+        }
+        .None => match me.file {
+            .Some(f) => said.push("  models:       ${std.text.join(f.slots, ", ")} on ${f.from}'s models (its key: ${fragment.xtask.dev_agent.MODEL_KEY_FILE_ENV}); the rest on the Workers AI fake at ${facts.ai_url}"),
+            .None => said.push("  models:       ${facts.ai_url} (the Workers AI fake: echoes, never a real model; --real-agent for real ones)"),
+        },
+    }
+    // models read from a file that names no transcription slot transcribe nothing
+    if me.named() is .Some((models, _, _)) && !names_transcription(models) {
+        said.push("  transcription: none (its models name no `transcription` slot: a voice memo's transcription answers 404)")
+    }
+    said.push("  seats:        ${facts.stripe_url} (the Stripe fake: its Checkout is a Pay button)")
+    if beside.bao.len() == 1 {
+        said.push("  secrets:      OpenBao ${fragment.devstack.openbao_release.OPENBAO_VERSION} at ${beside.bao[0].target().addr} on loopback (ready in ${sh.took(facts.bao_took)}; its state ${beside.bao[0].layout().dir}, its log ${beside.bao[0].layout().log()})")
+    } else if me.celld.is_some() {
+        said.push("  secrets:      celld's file of their values (${fragment.devstack.celld.secrets_file(fragment.devstack.cell_dir())}, FRAGMENT_SECRETS_BACKEND=vars: `celld dev`'s alone)")
+    } else {
+        said.push("  secrets:      wrangler's local Secrets Store")
+    }
+    said.push("  sign-in:      http://127.0.0.1:$DEV_PORT/ via ${facts.sign_in}")
+    if facts.oauth.is_some() {
+        said.push("  connections:  $DEV_CONNECTION (the WorkOS fake's stand-in: connects at once, nothing real)")
+    }
+    said.push("  keys:         ${std.text.join(seq.map(DEV_OPERATOR_KEYS, { key => key.0.clone() }), ", ")}, and your own $DEV_OWN_KEY (stand-ins: their hosts are .test names)")
+    if facts.firecrawl_key.is_some() {
+        said.push("  firecrawl:    api.firecrawl.dev (operator key from $DEV_FIRECRAWL_KEY_FILE_ENV)")
+    }
+    said.push("  try one:      cargo xtask try todo | inbox   (in another terminal)")
+    said.push("  wipe someone: fragment --host http://127.0.0.1:$DEV_PORT operator wipe <email> --yes --key-file ${facts.operator_file}")
+    said
+}
+
+/// A plain dev stack's models: the cell's defaults, every route on the
+/// Workers AI fake, and its transcriptions on the fake's Whisper (the model
+/// preview's config names, at its price), as a deploy reads them.
+pub fn dev_models() -> str fails { base.Oops } {
+    let whisper = js.obj([
+        ("provider", js.text("workers_ai")),
+        ("model", js.of(fragment.fakes.workers_ai.TRANSCRIBE_MODEL)),
+        ("price", js.obj([("neurons_a_minute", std.json.Value.from_f64(46.63))])),
+    ])
+    let models = js.obj([(fragment.core.transcribe.TRANSCRIPTION, whisper)])
+    let (cell, _) = fragment.devstack.models.cell(models, true)?
+    cell.encode()
+}
+
+/// Dev's provider catalog: its connection (`DEV_CONNECTION`) where its
+/// authorization is, at `oauth` (the WorkOS fake's `connection_oauth`), its
+/// operator keys (`DEV_OPERATOR_KEYS`), optional real `firecrawl` row when
+/// `FRAGMENT_DEV_FIRECRAWL_KEY_FILE` is set, and its own key (`DEV_OWN_KEY`).
+pub fn dev_providers(oauth: Option<std.json.Value>, firecrawl: bool) -> str {
+    let bearer = js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])
+    let notes = ["A stand-in web search.", "A stand-in page reader."]
+    // the stand-in's scopes for people, as a real row names its own; its
+    // sign-in's (openid) is unnamed, so it is no chip
+    let scope_names = js.obj([
+        ("mail.read", js.text("Mail (read)")),
+        ("files.read", js.text("Files (read)")),
+        ("mail.send", js.text("Mail (send)")),
+    ])
+    let rows: Vec<std.json.Value> = []
+    if oauth is .Some(oauth) {
+        rows.push(js.obj([
+            ("name", js.of(DEV_CONNECTION)),
+            ("kind", js.text("connection")),
+            ("hosts", js.list([js.text("sample.test")])),
+            ("placements", bearer.clone()),
+            ("env", js.list([js.text("SAMPLE_TOKEN")])),
+            ("connection_oauth", oauth.clone()),
+            ("note", js.text("A stand-in: nothing real is connected.")),
+            ("scope_names", scope_names.clone()),
+        ]))
+    }
+    for ((name, micros, _), note) in seq.zip(DEV_OPERATOR_KEYS, notes) {
+        rows.push(js.obj([
+            ("name", js.of(name)),
+            ("kind", js.text("operator")),
+            ("hosts", js.list([js.of("$name.test")])),
+            ("placements", bearer.clone()),
+            ("env", js.list([js.of(env_of(name))])),
+            ("price", js.obj([("micros", js.of(micros)), ("per", js.of(1i64))])),
+            ("note", js.of(note)),
+        ]))
+    }
+    if firecrawl {
+        rows.push(js.obj([
+            ("name", js.text("firecrawl")),
+            ("kind", js.text("operator")),
+            ("hosts", js.list([js.text("api.firecrawl.dev")])),
+            ("placements", bearer.clone()),
+            ("env", js.list([js.text("FIRECRAWL_API_KEY")])),
+            ("deny", js.list([js.text("* /*/team/**"), js.text("GET /*/crawl/active"), js.text("GET /*/crawl/ongoing"), js.text("GET /v2/agent"), js.text("GET /v2/interact"), js.text("GET /v2/browser"), js.text("GET /v2/monitor"), js.text("* /*/slack/**")])),
+        ]))
+    }
+    rows.push(js.obj([
+        ("name", js.of(DEV_OWN_KEY)),
+        ("kind", js.text("own")),
+        ("hosts", js.list([js.of("$DEV_OWN_KEY.test")])),
+        ("placements", bearer.clone()),
+        ("env", js.list([js.of(env_of(DEV_OWN_KEY))])),
+        ("note", js.text("Your own key for a stand-in mail service.")),
+    ]))
+    js.list(rows).encode()
+}
+
+/// The environment variable a key of dev's is offered under.
+priv fn env_of(name: str) -> str {
+    "${std.text.upper(name).replace("-", "_")}_API_KEY"
+}

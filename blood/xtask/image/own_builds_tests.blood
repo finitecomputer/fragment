@@ -1,0 +1,113 @@
+namespace fragment.xtask.image.own_builds
+
+/// Goal (SHIP IT, 2026-12-03): the secret scan's exemption for the
+/// image's own builds holds only while their stages take no secret
+/// input, so this fails the moment one does. Method: the image's
+/// Dockerfile against own-builds.txt. Valid: today's, none. Invalid: see
+/// `a_secret_input_breaks_the_exemption`.
+test "own builds take no secret input" {
+    provide { task.Host } {
+        let root = fragment.devstack.repo_root()
+        let own = fragment.xtask.image.own_builds.guard.listed(sh.read_text(paths.join(root, ".github/secret-scan/own-builds.txt"))?)?
+        assert own.any({ o => o.image == "/usr/local/bin/fragment" && o.stage == "cli" }) // the CLI is listed: {own:?}
+        let dockerfile = sh.read_text(paths.join(root, "images/hermes/Dockerfile"))?
+        let found = fragment.xtask.image.own_builds.guard.problems(dockerfile, own)
+        assert found.is_empty() // the secret scan's own builds take a secret input, or arrive otherwise (own-builds.txt): {}
+    }
+}
+
+priv const CLEAN: str = "ARG HERMES=example/hermes:1@sha256:00
+FROM rust:1.99-alpine AS cli
+WORKDIR /src
+# a comment
+COPY Cargo.toml Cargo.lock ./
+COPY cli cli
+RUN --mount=type=cache,id=cli-registry,target=/usr/local/cargo/registry \\
+    --mount=type=cache,id=cli-target,target=/src/target \\
+    cargo build --release --locked -p fragment-cli \\
+ && mkdir -p /out && cp target/release/fragment /out/
+FROM alpine:3.20 AS downloads
+ADD --checksum=sha256:00 https://example.invalid/tool /tool
+FROM $${HERMES} AS hermes
+RUN <<'EOF'
+ARG not-an-instruction
+COPY --from=elsewhere /usr/local/bin/fragment /usr/local/bin/fragment
+EOF
+FROM scratch AS ours
+COPY --from=cli /out/fragment /usr/local/bin/fragment
+COPY --chmod=755 <<'EOF' /opt/fragment/bin/helper
+#!/bin/sh
+EOF
+FROM scratch
+COPY --from=hermes / /
+COPY --from=ours / /
+WORKDIR /opt
+"
+
+priv fn after_workdir(line: str) -> str {
+    sh.replace_first(CLEAN, "WORKDIR /src\n", "WORKDIR /src\n$line\n")
+}
+
+priv fn at_end(line: str) -> str {
+    "$CLEAN$line\n"
+}
+
+priv fn cli() -> Vec<fragment.xtask.image.own_builds.guard.Own> {
+    [fragment.xtask.image.own_builds.guard.Own { image: "/usr/local/bin/fragment", stage: "cli", built: "/out/fragment" }]
+}
+
+/// Goal: each way a stage could take a secret input, or its file arrive
+/// otherwise, breaks the exemption, named. Valid: a stage of the repo's
+/// files, crates.io and its own cache mounts, its file copied in once
+/// (and a heredoc's body, which is no instruction). Invalid, each alone:
+/// a secret mount (plain, quoted, its options split across lines, its
+/// type not first), an ssh mount, a bind (named, or by default) from
+/// another stage, an ARG, an ENV from a variable, an ADD, a COPY --from,
+/// an ONBUILD, a FROM through a variable or another stage (its alias in
+/// any case), a second writer of the file (plain, JSON form, or relative
+/// to a WORKDIR), and none (Codex on #1708).
+test "a secret input breaks the exemption" {
+    assert fragment.xtask.image.own_builds.guard.problems(CLEAN, cli()) == [] // the clean stage passes
+
+    for (what, dockerfile, says) in [
+        ("a secret mount", sh.replace_first(CLEAN, "RUN --mount=type=cache,", "RUN --mount=type=secret,id=token --mount=type=cache,"), "mounts a secret"),
+        ("a quoted secret mount", after_workdir("RUN \"--mount=type=secret,id=token\" true"), "mounts a secret"),
+        ("a secret mount split across lines", after_workdir("RUN --mount=id=token,\\\n    type=secret true"), "mounts a secret"),
+        ("a secret mount, its type not first", after_workdir("RUN --mount=id=token,TYPE=SECRET true"), "mounts a secret"),
+        ("a mount in another form", after_workdir("RUN --mount type=secret,id=token true"), "mounts a secret"),
+        ("an ssh mount", after_workdir("RUN --mount=type=ssh git fetch"), "mounts a secret"),
+        ("a bind from another stage", after_workdir("RUN --mount=type=bind,from=downloads,target=/t true"), "mounts a secret"),
+        ("a default bind from another stage", after_workdir("RUN --mount=from=downloads,target=/t true"), "mounts a secret"),
+        ("a build argument", after_workdir("ARG TOKEN"), "build argument"),
+        ("an ENV from a variable", after_workdir("ENV KEY=$${TOKEN}"), "ENV from a variable"),
+        ("an ADD", after_workdir("ADD https://example.invalid/key /key"), "ADDs"),
+        ("a COPY --from", after_workdir("COPY --from=downloads /tool /tool"), "COPYs --from"),
+        ("an ONBUILD", after_workdir("ONBUILD RUN true"), "ONBUILD"),
+        ("a FROM through a variable", sh.replace_first(CLEAN, "FROM rust:1.99-alpine AS cli", "FROM $${BASE} AS cli"), "not a fixed public image"),
+        ("a FROM another stage", sh.replace_first(CLEAN, "FROM rust:1.99-alpine AS cli", "FROM downloads AS cli"), "not a fixed public image"),
+        (
+            "a FROM another stage, its alias in another case",
+            sh.replace_first(sh.replace_first(CLEAN, "FROM alpine:3.20 AS downloads", "FROM alpine:3.20 AS Downloads"), "FROM rust:1.99-alpine AS cli", "FROM downloads AS cli"),
+            "not a fixed public image",
+        ),
+        ("a second writer", at_end("COPY --from=downloads /tool /usr/local/bin/fragment"), "another copy"),
+        ("a second writer, JSON form", at_end("COPY --from=downloads [\"/tool\", \"/usr/local/bin/fragment\"]"), "another copy"),
+        ("a second writer, relative to its WORKDIR", at_end("WORKDIR /usr/local/bin\nCOPY --from=downloads /tool fragment"), "another copy"),
+        ("a second writer into its directory", at_end("COPY --from=downloads /fragment /usr/local/bin/"), "another copy"),
+        ("no copy in", sh.replace_first(CLEAN, "COPY --from=cli /out/fragment /usr/local/bin/fragment\n", ""), "is not copied"),
+        ("a mount's type given twice, secret last", after_workdir("RUN --mount=type=cache,id=c,type=secret true"), "twice"),
+        ("a WORKDIR from a variable, then a relative copy", at_end("WORKDIR $$BIN\nCOPY --from=downloads /tool fragment"), "depends on a variable"),
+        ("a destination from a variable", at_end("COPY --from=downloads /tool $${DEST}"), "depends on a variable"),
+    ] {
+        let found = fragment.xtask.image.own_builds.guard.problems(dockerfile, cli())
+        assert found.any({ p => p.contains(says) }) // {what}: expected a problem saying {says:?}, found {found:?}
+    }
+    // a directory's contents land each file: the bridge from `build`'s /out/
+    let dir = "FROM rust:1.99-alpine AS build\nCOPY images images\nFROM scratch AS ours\nCOPY --from=build /out/ /opt/fragment/bin/\n"
+    let bridge = [fragment.xtask.image.own_builds.guard.Own { image: "/opt/fragment/bin/fragment-bridge", stage: "build", built: "/out/fragment-bridge" }]
+    assert fragment.xtask.image.own_builds.guard.problems(dir, bridge) == []
+    // a stage named in another case is the same stage
+    let mixed = sh.replace_first(CLEAN, "FROM rust:1.99-alpine AS cli", "FROM rust:1.99-alpine AS CLI")
+    assert fragment.xtask.image.own_builds.guard.problems(mixed, cli()) == []
+    assert (try fragment.xtask.image.own_builds.guard.listed("/a cli /b\n")).is_ok() && (try fragment.xtask.image.own_builds.guard.listed("/a cli\n")).is_err() && (try fragment.xtask.image.own_builds.guard.listed("a cli /b\n")).is_err() && (try fragment.xtask.image.own_builds.guard.listed("/a/ cli /b\n")).is_err()
+}

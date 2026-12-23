@@ -1,0 +1,18 @@
+/// What of the shell's files is reckoned without the runtime:
+/// `blood test cell -k "shell:"`.
+namespace fragment.cell.shell
+
+test "shell: a file is linked by its bytes' version" {
+    let f = published("sheet.css")
+    assert version(f).len() == 20 && f.sha256.starts_with(version(f)) && etag(f) == "\"s-${version(f)}\""
+    assert versioned("sheet.css") == "/__shell/sheet.css?v=${version(f)}"
+    assert fragment_sheet() == "/__sheet.css?v=${version(f)}"
+}
+
+test "shell: which of a fragment's paths are the shell's" {
+    assert is_fragment_sheet("__sheet.css") && !is_fragment_sheet("sheet.css") && !is_fragment_sheet("__sheet.css/") && !is_fragment_sheet("")
+    assert fragment_font("__fonts/fonts.css") == .Some("fonts.css")
+    for not in ["", "fonts.css", "__fonts/", "__fonts/shell.js", "__fonts/index.html", "__fonts/../fonts.css", "x/__fonts/fonts.css"] {
+        assert fragment_font(not).is_none()
+    }
+}

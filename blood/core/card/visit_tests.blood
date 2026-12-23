@@ -1,0 +1,47 @@
+namespace fragment.core.card.visit
+
+priv fn elsewhere(origin: str) -> Elsewhere {
+    Elsewhere { origin: origin.clone() }
+}
+
+/// Goal: a shot is the app's only where it landed on the app's own
+/// origin. Valid: its front page, another of its paths (the app's own
+/// redirect), a port's origin. Invalid: a sign-in on another origin (the
+/// platform's, WorkOS'), an origin that only starts like its own, and
+/// a page with no origin (Chrome's error page).
+test "a shot is the apps only where it landed on it" {
+    let url = visit("https://notes.finite.place", Visitor.Anyone, "").url
+    for at in ["https://notes.finite.place/", "https://notes.finite.place/today?x=1"] {
+        assert (try landed(url, at)).is_ok() // {at}
+    }
+    let local = visit("http://notes.fragment.localhost:8790", Visitor.Anyone, "").url
+    assert (try landed(local, "http://notes.fragment.localhost:8790/")).is_ok()
+
+    assert base.refusal((try landed(url, "https://finite.chat/auth/fragment?name=notes&return=%2F"))) == elsewhere("https://finite.chat")
+    assert base.refusal((try landed(url, "https://auth.workos.com/sign-in"))) == elsewhere("https://auth.workos.com")
+    assert base.refusal((try landed(url, "https://notes.finite.place.evil.test/"))) == elsewhere("https://notes.finite.place.evil.test")
+    assert base.refusal((try landed(local, "http://notes.fragment.localhost:8791/"))) == elsewhere("http://notes.fragment.localhost:8791")
+    assert base.refusal((try landed(url, "chrome-error://chromewebdata/"))) == elsewhere("null")
+    assert (Elsewhere { origin: "https://finite.chat" }).message().contains("https://finite.chat")
+}
+
+/// Goal: chats and agents are not shot, nor a kind this build does not
+/// know, members-only fragments are not shot, and the others are shot
+/// as their visitors see them.
+test "who is shot and as whom" {
+    for kind in [fragment.proto.FragmentKind.Chat, fragment.proto.FragmentKind.Agent, fragment.proto.FragmentKind.Skills, fragment.proto.FragmentKind.Sessions, fragment.proto.FragmentKind.Other] {
+        assert base.refusal((try is_app(kind))) == Skip.NotAnApp
+        for v in [fragment.proto.Visibility.Public, fragment.proto.Visibility.Link, fragment.proto.Visibility.Members] {
+            assert (try visitor(kind, v)) == .Err(Skip.NotAnApp)
+        }
+    }
+    for kind in [fragment.proto.FragmentKind.App, fragment.proto.FragmentKind.Brain] {
+        assert (try is_app(kind)).is_ok() // an app takes an upload, members-only or not
+        assert (try visitor(kind, fragment.proto.Visibility.Public)) == .Ok(Visitor.Anyone)
+        assert (try visitor(kind, fragment.proto.Visibility.Link)) == .Ok(Visitor.LinkHolder)
+        assert (try visitor(kind, fragment.proto.Visibility.Members)) == .Err(Skip.MembersOnly)
+    }
+    assert visit("https://todo--ann.fragment.boats", Visitor.Anyone, "t0k") == Visit { url: "https://todo--ann.fragment.boats/", view_token: .None }
+    // a link holder's token goes in the cookie, never the URL the page reads
+    assert visit("http://todo--ann.fragment.localhost:8790", Visitor.LinkHolder, "t0k3n") == Visit { url: "http://todo--ann.fragment.localhost:8790/", view_token: .Some("t0k3n") }
+}

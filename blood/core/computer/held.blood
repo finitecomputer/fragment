@@ -1,0 +1,100 @@
+/// The guest's word on a hold (docs/computers.md, "The hold"): what its
+/// answer leaves out of a save, and what it says when it has not answered.
+namespace fragment.core.computer.held
+
+/// A guest's answer to the hold is at most this long, and names at most
+/// `LEFT_OUT_MAX` patterns of at most `LEFT_OUT_PATTERN_MAX_BYTES` each:
+/// room for an image that names each file it copied (ours: four lines a
+/// database, for up to 128 databases).
+pub const HELD_ANSWER_MAX_BYTES: u64 = 64 * 1024
+pub const LEFT_OUT_MAX: u64 = 512
+pub const LEFT_OUT_PATTERN_MAX_BYTES: u64 = 256
+// the answer's bound fits its patterns' count
+priv const HOLDS_1: () = { assert LEFT_OUT_MAX * 2 <= HELD_ANSWER_MAX_BYTES }
+
+/// What a save saves (docs/computers.md, "Data and the restore gate"):
+/// `/data/work`, what the guest's tools write, and the rest of `/data`,
+/// the guest's own state, each a record of its own and restored together,
+/// the first first (a restore replaces its directory whole, so `/data`'s
+/// record goes in before the work's). `/data`'s record leaves the work out
+/// (the cell's `WORK_LEFT_OUT`), and what a held guest names; the work's
+/// record leaves out only what it named under `/work/` (`work_left_out`:
+/// its agents' caches). The platform's own paths, which a save's failure
+/// names (`glance::why` keeps them).
+pub const SAVED_DIRS: [str; 2] = ["/data", "/data/work"]
+
+/// The hold's touch (docs/computers.md, "The hold"), run in the guest
+/// through `sh -c`: it clears the last answer, then writes `hold` (claim
+/// nothing) and `saving` (the computer's CPU and network are the save's),
+/// each holding how long it lasts, `MARKED_MS`, as one decimal line. Its
+/// guest believes each that long from its write (its mtime: the guest's
+/// own clock, so no skew between the cell's and the guest's reaches it),
+/// or until the platform removes it, whichever is first: its one expiry,
+/// so one whose removal was lost ends on its own. A touch keeps it up that
+/// long again (`HOLD_KEEP`); a newer hold's touch writes both whole again.
+/// `hold` first, so a guest that finds `saving` is held already; each by
+/// one `printf`, so a guest reads it empty (as a cell before the lifetime
+/// wrote it) or whole. An image from before the lifetime was written reads
+/// `hold` while it exists and `saving` by its mtime, as before.
+pub fn hold_mark() -> str {
+    "rm -f /run/computer/held /run/computer/unheld && mkdir -p /run/computer /data/work && printf '%s\\n' ${fragment.core.computer.limits.MARKED_MS} > /run/computer/hold && printf '%s\\n' ${fragment.core.computer.limits.MARKED_MS} > /run/computer/saving"
+}
+
+/// A hold kept up, run in the guest through `sh -c`: its markers touched,
+/// so each lasts `MARKED_MS` from now again, and none made where the hold
+/// is gone (`touch -c`). A move onto a disk, which can run past its
+/// sleep's markers' lifetime, keeps its guest held so at each look at its
+/// job (moving.rs, `status_script`): its image keeps the copies it
+/// staged for the save only while it is held.
+pub const HOLD_KEEP: str = "touch -c /run/computer/hold /run/computer/saving 2>/dev/null"
+
+/// What a guest's answer to the hold (`/run/computer/held`, docs/computers.md)
+/// names as left out of its save: one gitignore pattern a line, relative to
+/// `/data`, of letters, digits and `._-/*?[]` (empty lines skipped). These
+/// are files the guest copied under the hold to names the save keeps (our
+/// Hermes image: its SQLite databases, by SQLite's online backup), so a
+/// hot copy of them, which could tear, is never what a wake restores. An
+/// answer past its bounds, or with any other line, is refused: the guest is
+/// then saved whole, losing nothing.
+pub fn left_out(answer: str) -> Vec<str> fails { base.Oops } {
+    if answer.len() > HELD_ANSWER_MAX_BYTES {
+        fail base.oops("an answer of ${answer.len()} bytes, past $HELD_ANSWER_MAX_BYTES")
+    }
+    let patterns: Vec<str> = []
+    for line in answer.lines().map({ l => base.trimmed(l) }).filter({ l => !l.is_empty() }) {
+        let ok = line.len() <= LEFT_OUT_PATTERN_MAX_BYTES && base.bytes(line).all({ b => std.text.is_ascii_alnum(b) || seq.has(b"._-/*?[]", b) })
+        if !ok {
+            fail base.oops("${base.quoted(line)} is no pattern of letters, digits and ._-/*?[] of at most $LEFT_OUT_PATTERN_MAX_BYTES bytes")
+        }
+        patterns.push("$line")
+    }
+    if patterns.len() > LEFT_OUT_MAX {
+        fail base.oops("${patterns.len()} patterns, past $LEFT_OUT_MAX")
+    }
+    patterns
+}
+
+/// What the DO keeps of a guest's word on a hold it has not answered.
+/// The patterns of a held guest's answer (`left_out`, anchored to `/data`)
+/// that its work's own save leaves out, relative to its work (`/data/work`):
+/// those under `/work/`, that prefix cut (a cache under an agent's home or
+/// its browser's profile). `/data`'s own save leaves its work out whole, so
+/// they change nothing there. A pattern of `**` at its top, which could
+/// reach anything, is never one: the work's save is the person's.
+pub fn work_left_out(left_out: [str]) -> Vec<str> {
+    seq.filter_map(left_out, { p => (try p.strip_prefix("/work/")).ok() }).filter({ p => !p.is_empty() && !p.starts_with("**") }).map({ p => "/$p" })
+}
+
+pub const UNHELD_MAX_BYTES: u64 = 1024
+
+/// What a guest says of a hold it has not answered (`/run/computer/unheld`,
+/// docs/computers.md, "The hold"), as the Computer DO logs it once the
+/// hold's wait runs out: its text, trimmed, its control characters but
+/// newlines as spaces, at most `UNHELD_MAX_BYTES` (cut at a character);
+/// `None` for none. Only a log line: nothing is decided by it.
+pub fn unheld(text: str) -> Option<str> {
+    let clean: str = base.map_chars(base.trimmed(text), { c => if base.is_control(c) && c != '\n' { std.text.Char(' ') } else { c } })
+    let said = base.trimmed_end(fragment.core.search.cut(clean, UNHELD_MAX_BYTES))
+    (if (!said.is_empty()) { .Some("$said") } else { .None })
+}
+

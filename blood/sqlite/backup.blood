@@ -1,0 +1,69 @@
+/// SQLite's online backup (`rusqlite::backup`): a database copied whole
+/// while others write it.
+namespace rusqlite.backup
+
+@derive(Copy, Eq)
+pub struct Progress { pub remaining: i32, pub pagecount: i32 }
+
+@derive(Copy, Eq)
+pub enum StepResult { Done, More, Busy, Locked }
+
+/// A copy under way; `finish` it before either connection closes.
+pub struct Backup {
+    priv held: u64,
+    priv to: rusqlite.Connection,
+}
+
+/// `Backup::new`: all of `from`'s main database over `to`'s.
+pub fn Backup.new(from: rusqlite.Connection, to: rusqlite.Connection) -> Backup needs { rusqlite.Raw } fails { rusqlite.Error } {
+    started(from, rusqlite.MAIN_DB, to)?
+}
+
+fn started(from: rusqlite.Connection, name: str, to: rusqlite.Connection) -> Backup needs { rusqlite.Raw } fails { rusqlite.Error } {
+    let held = rusqlite.Raw.backup(from.held, std.bytes.of_str(name), to.held)
+    if held == 0 {
+        fail to.error()
+    }
+    Backup { held, to: rusqlite.Connection { held: to.held } }
+}
+
+/// Copies this many pages more, or all that are left at -1, in one read
+/// transaction.
+pub fn Backup.step(b: Backup, pages: i32) -> StepResult needs { rusqlite.Raw } fails { rusqlite.Error } {
+    match rusqlite.Raw.backup_step(b.held, pages) {
+        0 => .More,
+        101 => .Done,
+        5 => .Busy,
+        6 => .Locked,
+        rc => fail b.to.refusal(rc),
+    }
+}
+
+/// As of its last step.
+pub fn Backup.progress(b: Backup) -> Progress needs { rusqlite.Raw } {
+    Progress { remaining: rusqlite.Raw.backup_count(b.held, 0), pagecount: rusqlite.Raw.backup_count(b.held, 1) }
+}
+
+/// Ends it, whole or not (Rust's drop).
+pub fn Backup.finish(b: Backup) needs { rusqlite.Raw } {
+    let _ = rusqlite.Raw.backup_finish(b.held)
+}
+
+namespace rusqlite
+
+/// `Connection::backup(name, path, None)`: the database called `name` here
+/// (`MAIN_DB`), copied to a file.
+pub fn Connection.backup(c: Connection, name: str, path: str) needs { Raw } fails { Error } {
+    let to = Connection.open(path)?
+    defer { let _ = try to.close() }
+    let b = rusqlite.backup.started(c, name, to)?
+    defer b.finish()
+    loop {
+        match b.step(100)? {
+            .More => {}
+            .Done => return,
+            .Busy => fail Error.said(5, errstr(5)),
+            .Locked => fail Error.said(6, errstr(6)),
+        }
+    }
+}

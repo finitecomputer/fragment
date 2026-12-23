@@ -1,0 +1,139 @@
+namespace watch
+
+priv fn scratch(of: str) -> str needs { All } {
+    let at = paths.join(os.temp_dir(), "native-$of-${os.pid()}")
+    let _ = try files.remove_dir_all(at)
+    files.create_dir_all(at) catch { e => base.broken<()>("$at: $e") }
+    at
+}
+
+const QUIET: u64 = 100_000_000
+
+/// Every path told of until one round of `ms` milliseconds tells nothing,
+/// relative to `dir`, sorted, each once.
+priv fn told(mut me: Watch, dir: str, ms: u64) -> str needs { All } {
+    let all = sorted.Set.new<str>()
+    loop {
+        let until = clock.after(os.ms(ms))
+        let got = task.select<Option<Vec<str>>>({ mut w => if me.poll(mut w) is .Some(ps) {
+            .Some(.Some(ps))
+        } else if w.at(until) {
+            .Some(.None)
+        } else {
+            .None
+        } })
+        if got is .Some(.Some(ps)) {
+            if ps.is_empty() {
+                let _ = all.insert("everything")
+            }
+            for p in ps {
+                let _ = all.insert(paths.strip_prefix(p, dir) ?? "outside: $p")
+            }
+        } else {
+            return std.text.join(all.list(), " ")
+        }
+    }
+}
+
+test "a folder's changes are told of, each path once" {
+    provide { task.Host, Raw } {
+        let dir = scratch("watch")
+        files.create_dir_all(paths.join(dir, "old/deep"))?
+        files.write_text(paths.join(dir, "old/kept"), "1")?
+        files.write_text(paths.join(dir, "old/deep/gone"), "1")?
+        // what came before the watch may still be on its way on a Mac
+        let _ = task.sleep(os.ms(300))
+        let me = open(dir, QUIET)?
+        defer me.free()
+        assert told(mut me, dir, 300) == ""
+        // reading is no change
+        assert files.read_to_string(paths.join(dir, "old/kept"))? == "1"
+        assert told(mut me, dir, 300) == ""
+        files.write_text(paths.join(dir, "old/kept"), "2")?
+        assert told(mut me, dir, 400) == "old/kept"
+        files.remove_file(paths.join(dir, "old/deep/gone"))?
+        assert told(mut me, dir, 400).contains("old/deep/gone")
+        // an editor's save: a file beside it, renamed over it
+        files.write_text(paths.join(dir, "old/.kept.tmp"), "3")?
+        files.rename(paths.join(dir, "old/.kept.tmp"), paths.join(dir, "old/kept"))?
+        assert told(mut me, dir, 400).contains("old/kept")
+        // a new folder, and what lands in it at once and later
+        files.create_dir_all(paths.join(dir, "new/a/b"))?
+        files.write_text(paths.join(dir, "new/a/b/c"), "4")?
+        assert told(mut me, dir, 400).contains("new/a/b/c")
+        files.write_text(paths.join(dir, "new/a/b/d"), "5")?
+        assert told(mut me, dir, 400).contains("new/a/b/d")
+        // a folder that is moved is watched where it is now
+        files.rename(paths.join(dir, "new/a"), paths.join(dir, "old/a"))?
+        assert told(mut me, dir, 400).contains("old/a")
+        files.write_text(paths.join(dir, "old/a/b/e"), "6")?
+        assert told(mut me, dir, 400).contains("old/a/b/e")
+        files.remove_dir_all(dir)?
+    }
+}
+
+test "what is made and gone again at once is not told of" {
+    provide { task.Host, Raw } {
+        let dir = scratch("droppings")
+        // the making of the folder itself is told of on a Mac, if it is watched at once
+        let _ = task.sleep(os.ms(300))
+        let me = open(dir, os.ms(500))?
+        defer me.free()
+        let since = clock.now()
+        for i in 0..20 {
+            files.write_text(paths.join(dir, "tmp$i"), "x")?
+            files.remove_file(paths.join(dir, "tmp$i"))?
+        }
+        files.write_text(paths.join(dir, "stays"), "x")?
+        let first = me.next() ?? []
+        // and not before it was quiet for that long
+        assert clock.now() - since >= os.ms(500)
+        assert first.contains(paths.join(dir, "stays"))
+        assert !told(mut me, dir, 700).contains("tmp")
+        files.remove_dir_all(dir)?
+    }
+}
+
+test "many changes, a stop, and a folder that is not there" {
+    provide { task.Host, Raw } {
+        let dir = scratch("many")
+        let me = open(dir, QUIET)?
+        defer me.free()
+        for i in 0..40 {
+            files.create_dir(paths.join(dir, "d$i"))?
+            for j in 0..50 {
+                files.write_text(paths.join(dir, "d$i/f$j"), "x")?
+            }
+        }
+        let all = told(mut me, dir, 3000).split(" ")
+        let missed: Vec<str> = []
+        for i in 0..40 {
+            for j in 0..50 {
+                if !all.contains("d$i/f$j") {
+                    missed.push("d$i/f$j")
+                }
+            }
+        }
+        // (a Mac loses some of a burst now and then, and says so: look at
+        // everything)
+        assert missed.is_empty() || all.contains("everything")
+        let since = clock.now()
+        scope {
+            let _ = task.sleep(0)
+            std.tasks.scope_token().cancel()
+            assert me.next() is .None
+        }
+        assert clock.now() - since < os.secs(5)
+        files.write_text(paths.join(dir, "file"), "x")?
+        for (name, says) in [("no", "No such file or directory (os error 2)"), ("file", "Not a directory (os error 20)")] {
+            match move (try open(paths.join(dir, name), QUIET)) {
+                .Ok(it) => {
+                    it.free()
+                    assert false
+                }
+                .Err(e) => assert "$e" == says,
+            }
+        }
+        files.remove_dir_all(dir)?
+    }
+}

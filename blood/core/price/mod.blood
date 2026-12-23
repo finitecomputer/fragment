@@ -1,0 +1,18 @@
+/// The price book (docs/ledger.md; docs/cloudflare-v1.md, decisions 24,
+/// 25 and 37, spike S4): what each meter costs at Cloudflare's list
+/// price, and what a person is charged for it.
+///
+/// A price is micro-dollars per a fixed count of its unit (a million
+/// tokens, an awake hour, a GB-month), so every price in Cloudflare's own
+/// tables is an exact integer here. A row's charge is
+/// `ceil(list × (1 + fee) × (1 + margin))`, computed exactly in 128 bits
+/// and rounded up once, never per part. The fee is AI Gateway's 5% on the
+/// credits that pay for AI through Unified Billing (spike S4), so it
+/// applies to tokens and neurons only; the margin is the operator's, 50%
+/// unless the book sets another. A self-hosted box charges neither
+/// (`Prices::List`): its client pays each provider directly. The book is
+/// data the operator sets (the deploy's configuration); each release
+/// prices its ledgers' batches with its own (crate::ledger, `meter`;
+/// decision 62).
+namespace fragment.core.price
+

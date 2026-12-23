@@ -1,0 +1,32 @@
+/// What a connector does when its platform refuses it for good (FIN-1294,
+/// B2), the same for each that meets such refusals (Telegram's and
+/// Slack's; SimpleX's door answers its own as words): a refusal it would
+/// give again however often it is asked (its token revoked, its person
+/// unreachable) ends the run, which returns saying so and keeps it as its
+/// door's trouble, in its owner's words (its `refused` operation, which
+/// `state().refused` answers and Settings shows), and where it was met (a
+/// chat, a room; a token's is everywhere's), until that place reaches it
+/// again, or its owner connects or pairs again. Failed with instead,
+/// its run would be held, and five held in ten minutes pause its trigger
+/// (cell/src/jobs.rs, AUTO_PAUSE_HELD): nothing more of its agent's would
+/// go, and no one would know. Any other failure still fails its step, to
+/// be tried again.
+namespace applib
+
+/// A refusal no retry mends, said in its owner's words, and where it was
+/// met (`at`: the chat or room that refused it), or none when it is no
+/// one place's (a token).
+pub struct Refused { pub says: str, pub at: Option<str> }
+
+@derive(app.Shape)
+struct Trouble { error: str, @app.Shape(omit_empty) at: Option<str> }
+
+/// What a run a refusal ended answers.
+@derive(app.Shape)
+pub struct Ended { pub sent: i64, pub why: str, pub refused: str }
+
+/// A run its platform refused for good: its door's trouble kept, and said.
+pub fn refusing(job: app.Job, e: Refused) -> Ended needs { app.Host } fails { base.Oops } {
+    job.tell("refused", Trouble { error: e.says.clone(), at: e.at.clone() })?
+    Ended { sent: 0, why: "refused", refused: e.says.clone() }
+}

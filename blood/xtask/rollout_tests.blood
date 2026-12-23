@@ -1,0 +1,635 @@
+namespace fragment.xtask.rollout
+
+/// The platform as a deploy sees it: the Worker's release and its
+/// objects', each step scripted. The objects take the Worker's release
+/// `lag` probes after it changes (`None`: never, as a busy object kept
+/// on old code would be, without end).
+priv struct World {
+    priv versions: Vec<Live>,
+    priv worker: Live,
+    priv objects: str,
+    priv lag: Option<u32>,
+    priv probes_since: u32,
+    priv deploys: Vec<Wrangled>,
+    /// Whether a failed deploy uploaded first (the Worker changed).
+    priv uploads_before_failing: bool,
+    priv finish_fails: u32,
+    priv rollback_lag: Option<u32>,
+    /// A release whose objects fail the probe whatever they run (a
+    /// class that cannot start its code).
+    priv broken: Option<str>,
+    /// How many reads of the deployments fail (503, a timeout).
+    priv version_fails: u32,
+    /// How many reads of the deployments still list the version live
+    /// before the deploy (Cloudflare lists a new deployment late).
+    priv stale_reads: u32,
+    priv listed_before: Option<str>,
+    /// Whether `wrangler deploy` cannot run to its end (its output
+    /// lost), after its upload when `uploads_before_failing`.
+    priv deploy_breaks: bool,
+    priv calls: Vec<str>,
+    priv new: Live,
+    /// The time, which moves only when it is slept on.
+    priv now: u64,
+}
+
+priv fn World.new(before: str, new: str, schema_before: Option<str>) -> World {
+    let old = Live { version: "v-old", release: before.clone(), schema: schema_before.clone() }
+    World {
+        versions: [old.clone()],
+        worker: old,
+        objects: before.clone(),
+        lag: .Some(0),
+        probes_since: 0,
+        deploys: [Wrangled.Done],
+        uploads_before_failing: false,
+        finish_fails: 0,
+        rollback_lag: .Some(0),
+        broken: .None,
+        version_fails: 0,
+        stale_reads: 0,
+        listed_before: .Some("v-old"),
+        deploy_breaks: false,
+        calls: [],
+        new: Live { version: "v-new", release: new.clone(), schema: .Some(SCHEMA.clone()) },
+        now: 0,
+    }
+}
+priv fn World.first_deploy(new: str) -> World {
+    let w = World.new("none", new, .None)
+    w.versions = []
+    w.listed_before = .None
+    w
+}
+/// Each side's release when the deploy ended.
+priv fn World.ends(me: World) -> (str, str) {
+    (me.worker.release.clone(), me.objects.clone())
+}
+priv fn World.upload(mut me: World) {
+    me.worker = me.new.clone()
+    me.versions.push(me.new.clone())
+    me.probes_since = 0
+}
+
+priv fn World.live(mut me: World) -> Option<Live> fails { base.Oops } {
+    me.calls.push("live")
+    seq.last(me.versions).map({ move _ => me.worker.clone() })
+}
+
+priv fn World.version(mut me: World) -> Option<str> fails { base.Oops } {
+    me.calls.push("version")
+    if me.version_fails > 0 {
+        me.version_fails -= 1
+        fail base.oops("the Worker's deployments: 503")
+    }
+    if me.stale_reads > 0 {
+        me.stale_reads -= 1
+        return me.listed_before.clone()
+    }
+    seq.last(me.versions).map({ move _ => me.worker.version.clone() })
+}
+
+priv fn World.deploy(mut me: World) -> Wrangled fails { base.Oops } {
+    me.calls.push("deploy")
+    if me.deploy_breaks {
+        if me.uploads_before_failing {
+            me.upload()
+        }
+        fail base.oops("reading wrangler's output: broken pipe")
+    }
+    let next = if me.deploys.len() > 1 { seq.drain_first(mut me.deploys, 1)[0].clone() } else { me.deploys[0].clone() }
+    match next {
+        .Done => me.upload(),
+        .Failed(_) | .SettingsUnapplied(_) if me.uploads_before_failing => me.upload(),
+        _ => {}
+    }
+    next
+}
+
+priv fn World.finish(mut me: World, version: str) fails { base.Oops } {
+    me.calls.push("finish $version")
+    assert version == me.worker.version // it finishes the version live
+    if me.finish_fails > 0 {
+        me.finish_fails -= 1
+        fail base.oops("the version is not ready (100146)")
+    }
+}
+
+priv fn World.probe(mut me: World) -> Probed fails { base.Oops } {
+    me.calls.push("probe")
+    if (me.lag is .Some(lag) && me.probes_since >= lag) {
+        me.objects = me.worker.release.clone()
+    }
+    me.probes_since += 1
+    if me.broken is .Some(b) && b == me.objects {
+        return Probed.Not("Ledger: 503 schema_refused: its steps failed")
+    }
+    if me.objects == me.worker.release {
+        Probed.Release(me.worker.release.clone())
+    } else {
+        Probed.Not("Registry runs ${me.objects}")
+    }
+}
+
+priv fn World.rollback(mut me: World, to: Live) fails { base.Oops } {
+    me.calls.push("rollback ${to.version}")
+    me.worker = to.clone()
+    me.versions.push(to.clone())
+    me.probes_since = 0
+    me.lag = me.rollback_lag
+}
+
+priv layer WorldPlatform(at: std.sync.Mutex<World>): Platform {
+    fn live() -> Option<Live> fails { base.Oops } {
+        let r: Result<Option<Live>, base.Oops> = at.with({ mut w => try w.live() })
+        r?
+    }
+    fn version() -> Option<str> fails { base.Oops } {
+        let r: Result<Option<str>, base.Oops> = at.with({ mut w => try w.version() })
+        r?
+    }
+    fn deploy() -> Wrangled fails { base.Oops } {
+        let r: Result<Wrangled, base.Oops> = at.with({ mut w => try w.deploy() })
+        r?
+    }
+    fn finish(version: str) fails { base.Oops } {
+        let r: Result<(), base.Oops> = at.with({ mut w => try w.finish(version) })
+        r?
+    }
+    fn probe() -> Probed fails { base.Oops } {
+        let r: Result<Probed, base.Oops> = at.with({ mut w => try w.probe() })
+        r?
+    }
+    fn rollback(to: Live) fails { base.Oops } {
+        let r: Result<(), base.Oops> = at.with({ mut w => try w.rollback(to) })
+        r?
+    }
+}
+
+priv layer WorldClock(at: std.sync.Mutex<World>): fragment.xtask.prepare.Clock {
+    fn now() -> u64 { at.with({ mut w => w.now }) }
+    fn sleep(pause: u64) { at.with({ mut w => w.now += pause }) }
+}
+
+/// `run` against the world, which `w` is after it.
+priv fn rolled(mut w: World, rollback: Result<(), str>) -> Outcome needs { task.All } fails { base.Oops } {
+    let at = std.sync.Mutex.new(w.clone())
+    let out = staged(at, rollback)
+    w = at.into_inner()
+    out?
+}
+
+priv fn staged(at: std.sync.Mutex<World>, rollback: Result<(), str>) -> Result<Outcome, base.Oops> needs { task.All } {
+    provide { WorldPlatform(at), WorldClock(at) } { try run(NEW, SCHEMA, rollback) }
+}
+
+priv const SCHEMA: str = "5c1e3b0f2a9d4e61"
+priv const OLD: str = "0e9bc7b36e5c"
+priv const NEW: str = "bfc85d431653"
+
+priv fn deploy(mut w: World) -> Outcome needs { task.All } fails { base.Oops } {
+    rolled(mut w, .Ok(()))?
+}
+
+priv fn count(w: World, call: str) -> u64 {
+    w.calls.filter({ c => c.starts_with(call) }).len()
+}
+
+/// wrangler's words when the Worker deployed and its container
+/// settings could not be applied (preview, 2026-11-20).
+priv const UNAPPLIED: str = "The Worker version was deployed, but Wrangler could not finish applying its Durable Object-managed Container application settings. Re-run the same `wrangler deploy` command to retry and finish deployment."
+
+priv fn unapplied() -> Wrangled {
+    Wrangled.SettingsUnapplied(UNAPPLIED.clone())
+}
+
+/// A Worker left live by a deploy that failed after its upload (its
+/// triggers' deploy refused).
+priv fn live_unfinished() -> World {
+    let w = World.new(OLD, NEW, .Some(SCHEMA))
+    w.deploys = [Wrangled.Failed("A request to the Cloudflare API (/accounts/acct/workers/scripts/fragment-preview/subdomain) failed.")]
+    w.uploads_before_failing = true
+    w
+}
+
+test "deployments that cannot be read at once are read again never uploaded again" {
+    provide { task.Host } {
+        // review of #605: a 503 reading them after the Worker went live
+        let w = live_unfinished()
+        w.version_fails = 3
+        assert deploy(mut w)? == Outcome.Deployed
+        assert w.ends() == (NEW.clone(), NEW.clone())
+        assert (count(w, "deploy"), count(w, "version"), count(w, "finish")) == (1, 4, 1)
+    }
+}
+
+test "deployments never read leave it stuck naming the release before" {
+    provide { task.Host } {
+        let w = live_unfinished()
+        w.version_fails = u32.MAX
+        let out = deploy(mut w)?
+        assert (out is .Stuck(why) && why.contains("could not be read") && why.contains(OLD) && why.contains("`wrangler rollback v-old`") && why.contains(NEW)) // {out:?}
+        assert (count(w, "deploy"), count(w, "finish"), count(w, "rollback")) == (1, 0, 0) // nothing more done blind
+        assert count(w, "version") > 1 && count(w, "version") < 12 // asked again with backoff, bounded: {}
+
+        // review of #605: its advice is held to the rule a rollback is:
+        // never by hand beneath another schema, an unknown one, or over a
+        // branch's new Stripe endpoint
+        let cases: Vec<(Option<str>, Result<(), str>, str)> = [
+            (.Some("0000000000000000"), .Ok(()), "is not"),
+            (.None, .Ok(()), "names no schema"),
+            (.Some(SCHEMA), .Err("its Stripe webhook endpoint was made anew"), "Stripe"),
+        ]
+        for (schema_before, rollback, said) in cases {
+            let w = World.new(OLD, NEW, schema_before)
+            w.deploys = [Wrangled.Failed("could not finish applying")]
+            w.uploads_before_failing = true
+            w.version_fails = u32.MAX
+            let out = rolled(mut w, rollback)?
+            assert (out is .Stuck(why) && why.contains("do not roll back by hand") && why.contains("forward only") && why.contains(said) && !why.contains("wrangler rollback")) // {out:?}
+        }
+    }
+}
+
+test "a deploy that could not run to its end is read as any failure" {
+    provide { task.Host } {
+        // its output lost after its upload: the Worker is live, and finished
+        let w = live_unfinished()
+        w.deploy_breaks = true
+        assert deploy(mut w)? == Outcome.Deployed
+        assert (count(w, "deploy"), count(w, "finish v-new")) == (1, 1)
+        // and before it: nothing changed
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        w.deploy_breaks = true
+        let out = deploy(mut w)?
+        assert (out is .Unchanged(why) && why.contains("did not run to its end")) // {out:?}
+        assert w.ends() == (OLD.clone(), OLD.clone())
+    }
+}
+
+test "a deploy that changed what the release before cannot take back is not rolled back" {
+    provide { task.Host } {
+        // review of #605: a branch's Stripe endpoint made anew, its old one deleted
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        w.lag = .None
+        let out = rolled(mut w, .Err("its Stripe webhook endpoint was made anew"))?
+        assert (out is .Stuck(why) && why.contains("not rolled back") && why.contains("Stripe")) // {out:?}
+        assert count(w, "rollback") == 0
+    }
+}
+
+test "a deploy that verifies ends all new" {
+    provide { task.Host } {
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        assert deploy(mut w)? == Outcome.Deployed
+        assert w.ends() == (NEW.clone(), NEW.clone())
+        assert (count(w, "deploy"), count(w, "finish"), count(w, "rollback")) == (1, 0, 0)
+    }
+}
+
+test "a deploy that fails before its upload changes nothing" {
+    provide { task.Host } {
+        // an image not ready (prepare.rs refuses before wrangler runs at
+        // all), or one wrangler gives up on, or a config Cloudflare refuses
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        w.deploys = [Wrangled.Failed("Timed out while preparing the container image on Cloudflare's network.")]
+        let out = rolled(mut w, .Ok(()))?
+        assert (out is .Unchanged(why) && why.contains("Timed out while preparing")) // {out:?}
+        assert w.ends() == (OLD.clone(), OLD.clone())
+        assert (count(w, "deploy"), count(w, "rollback")) == (1, 0) // not run again, nothing to undo
+        // believed only once the deployments named the version before for
+        // UNCHANGED_LIMIT, and the platform then answered the release before
+        let reads = UNCHANGED_LIMIT / PROBE_PAUSE + 1
+        assert (count(w, "version"), count(w, "probe"), w.now) == (reads, 1, UNCHANGED_LIMIT)
+        assert "${base.refusal((try out.result()))}".contains("nothing changed")
+    }
+}
+
+/// Cloudflare lists a new deployment late: preview's master deploys at
+/// 96b82b38e and 78439b1be (2026-11-20) read the version before 5.8 s
+/// and 3.3 s after wrangler's "Uploaded", ended "nothing changed", and
+/// the next deploys found each live. Read again, the new version is
+/// finished and verified.
+test "deployments that list the upload late are read until they do" {
+    provide { task.Host } {
+        let w = live_unfinished()
+        w.stale_reads = 2
+        assert deploy(mut w)? == Outcome.Deployed
+        assert w.ends() == (NEW.clone(), NEW.clone())
+        assert (count(w, "deploy"), count(w, "version"), count(w, "finish v-new"), count(w, "rollback")) == (1, 3, 1, 0)
+    }
+}
+
+/// Past the limit, a listing still late is not believed over the
+/// platform answering the new release: the deploy fails as unknown.
+test "deployments late past the limit with the release live fail as unknown" {
+    provide { task.Host } {
+        let w = live_unfinished()
+        w.stale_reads = u32.MAX
+        let out = deploy(mut w)?
+        assert (out is .Stuck(why) && why.contains("not known") && why.contains(NEW) && why.contains(OLD) && why.contains("`wrangler rollback v-old`")) // {out:?}
+        assert (count(w, "finish"), count(w, "rollback"), count(w, "probe")) == (0, 0, 1) // nothing done blind
+        assert "${base.refusal((try out.result()))}".contains("STUCK")
+    }
+}
+
+/// Review of #1412: a re-run of the same commit (78439b1be's, on
+/// 2026-11-20) deploys the release live already, so the platform's
+/// answer cannot tell the new version from the one before.
+test "a rerun of the release live is never believed unchanged" {
+    provide { task.Host } {
+        let w = World.new(NEW, NEW, .Some(SCHEMA))
+        w.deploys = [Wrangled.Failed("A request to the Cloudflare API (/accounts/acct/workers/scripts/fragment-preview/subdomain) failed.")]
+        w.uploads_before_failing = true
+        w.stale_reads = u32.MAX
+        let out = deploy(mut w)?
+        assert (out is .Stuck(why) && why.contains("not known") && why.contains("cannot tell")) // {out:?}
+        assert (count(w, "finish"), count(w, "rollback")) == (0, 0) // nothing done blind
+    }
+}
+
+/// Review of #1412: time the deployments could not be read is not
+/// time they named the version before.
+test "unreadable deployments do not spend the late listing s limit" {
+    provide { task.Host } {
+        let w = live_unfinished()
+        w.version_fails = 3 // 10 + 20 + 40 s, past UNCHANGED_LIMIT
+        w.stale_reads = 1
+        assert deploy(mut w)? == Outcome.Deployed
+        assert (count(w, "version"), count(w, "finish v-new")) == (5, 1)
+    }
+}
+
+test "a first deploy that fails is never believed unchanged" {
+    provide { task.Host } {
+        // no release before for the platform to answer
+        let w = World.first_deploy(NEW)
+        w.deploys = [Wrangled.Failed("Timed out while preparing the container image on Cloudflare's network.")]
+        let out = deploy(mut w)?
+        assert (out is .Stuck(why) && why.contains("not known") && why.contains("no release before")) // {out:?}
+        assert count(w, "probe") == 0 // nothing to ask
+    }
+}
+
+test "a push that timed out is run again and no more than its tries" {
+    provide { task.Host } {
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        w.deploys = [Wrangled.PushTimedOut, Wrangled.PushTimedOut, Wrangled.Done]
+        assert deploy(mut w)? == Outcome.Deployed
+        assert count(w, "deploy") == 3
+
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        w.deploys = [Wrangled.PushTimedOut]
+        assert (deploy(mut w)? is .Unchanged(_))
+        assert (count(w, "deploy"), w.ends()) == (DEPLOY_TRIES, (OLD.clone(), OLD.clone()))
+    }
+}
+
+/// Preview's master deploys at 96b82b38e and 78439b1be (2026-11-20):
+/// wrangler could not finish applying the container settings, and the
+/// deployments, read at once, named the version before (`uploads`
+/// false), though the next deploy found 96b82b38e's live. Run once
+/// more, as wrangler says, after the pause a push's retry takes; then
+/// verified as any deploy is.
+test "settings not applied are run once more as wrangler says" {
+    provide { task.Host } {
+        for uploads in [false, true] {
+            let w = World.new(OLD, NEW, .Some(SCHEMA))
+            w.deploys = [unapplied(), Wrangled.Done]
+            w.uploads_before_failing = uploads
+                let out = rolled(mut w, .Ok(()))?
+            assert out == Outcome.Deployed // uploads: {uploads}
+            assert w.ends() == (NEW.clone(), NEW.clone())
+            assert (count(w, "deploy"), count(w, "live"), count(w, "version")) == (2, 1, 0)
+            assert (count(w, "finish"), count(w, "rollback")) == (0, 0)
+            assert count(w, "probe") > 0 // verified
+            assert w.now == DEPLOY_PAUSE
+        }
+    }
+}
+
+test "settings not applied twice fail as they did" {
+    provide { task.Host } {
+        // the deployments name the version before: nothing changed, in
+        // wrangler's words, as before; never a third run
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        w.deploys = [unapplied()]
+        let out = deploy(mut w)?
+        assert out == Outcome.Unchanged(UNAPPLIED.clone())
+        assert "${base.refusal((try out.result()))}" == "deploy: nothing changed: $UNAPPLIED"
+        assert (count(w, "deploy"), w.ends()) == (2, (OLD.clone(), OLD.clone()))
+        // 2026-10-24: the Worker live, the version not ready to read back
+        // for minutes: finished, not uploaded a third time
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        w.deploys = [unapplied()]
+        w.uploads_before_failing = true
+        w.finish_fails = 4
+        assert deploy(mut w)? == Outcome.Deployed
+        assert w.ends() == (NEW.clone(), NEW.clone())
+        assert (count(w, "deploy"), count(w, "finish v-new"), count(w, "rollback")) == (2, 5, 0) // two uploads; finished on its fifth ask
+        // review of #1411: a second run that fails otherwise keeps the
+        // first's words, which say the Worker was deployed
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        let preparing = "Timed out while preparing the container image on Cloudflare's network."
+        w.deploys = [unapplied(), Wrangled.Failed(preparing.clone())]
+        let out = deploy(mut w)?
+        assert out == Outcome.Unchanged("$UNAPPLIED Run once more: $preparing")
+        assert count(w, "deploy") == 2
+    }
+}
+
+/// A first run that made the new Worker live changes nothing a failure
+/// reads after the second: the release before is the one read before
+/// the first, never re-read between runs, so a rollback goes back to
+/// it and is held to its schema.
+test "a second run after a live first still goes back to the release before" {
+    provide { task.Host } {
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        w.deploys = [unapplied(), Wrangled.Done]
+        w.uploads_before_failing = true
+        w.lag = .None
+        let out = deploy(mut w)?
+        assert (out is .RolledBack { to, .. } && to == OLD) // {out:?}
+        assert w.ends() == (OLD.clone(), OLD.clone())
+        assert (count(w, "deploy"), count(w, "live"), count(w, "rollback v-old")) == (2, 1, 1)
+
+        let w = World.new(OLD, NEW, .Some("0000000000000000"))
+        w.deploys = [unapplied(), Wrangled.Done]
+        w.uploads_before_failing = true
+        w.lag = .None
+        let out = deploy(mut w)?
+        assert (out is .Stuck(why) && why.contains("forward only")) // {out:?}
+        assert (count(w, "deploy"), count(w, "rollback")) == (2, 0)
+    }
+}
+
+test "the settings one more run is apart from a push s tries" {
+    provide { task.Host } {
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        w.deploys = [unapplied(), Wrangled.PushTimedOut]
+        let out = deploy(mut w)?
+        assert out == Outcome.Unchanged("$UNAPPLIED Run once more: an image's push to the registry timed out, three times")
+        assert count(w, "deploy") == 1 + DEPLOY_TRIES // bounded
+    }
+}
+
+test "a worker live that cannot be finished is rolled back all old" {
+    provide { task.Host } {
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        w.deploys = [Wrangled.Failed("could not finish applying")]
+        w.uploads_before_failing = true
+        w.finish_fails = u32.MAX
+        let out = deploy(mut w)?
+        assert (out is .RolledBack { to, why } && to == OLD && why.contains("finishing it failed") && why.contains("100146")) // {out:?}
+        assert w.ends() == (OLD.clone(), OLD.clone())
+        assert count(w, "deploy") == 1
+        assert "${base.refusal((try out.result()))}".contains("rolled back")
+    }
+}
+
+test "objects held on old code within the limit end all new" {
+    provide { task.Host } {
+        // a minute: 12 probes 5 s apart
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        w.lag = .Some(12)
+        assert deploy(mut w)? == Outcome.Deployed
+        assert w.ends() == (NEW.clone(), NEW.clone())
+        assert count(w, "probe") == 13
+    }
+}
+
+/// Cloudflare's deferred five minutes (60 probes 5 s apart), should it
+/// hold a busy object on its old code again whatever `immediate` asks:
+/// past the limit, so the deploy is rolled back and says so, never
+/// green over minutes of refusals.
+test "objects held for cloudflares five minutes are rolled back" {
+    provide { task.Host } {
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        w.lag = .Some(60)
+        let out = deploy(mut w)?
+        assert (out is .RolledBack { to, .. } && to == OLD) // {out:?}
+        assert w.ends() == (OLD.clone(), OLD.clone())
+    }
+}
+
+test "objects that never take the new release are rolled back all old" {
+    provide { task.Host } {
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        w.lag = .None
+        let out = deploy(mut w)?
+        assert (out is .RolledBack { to, why } && to == OLD && why.contains("Registry runs 0e9bc7b36e5c") && why.contains("1m30s")) // {out:?}
+        assert w.ends() == (OLD.clone(), OLD.clone()) // the objects held on the old release meet it again
+        assert count(w, "probe") == VERIFY_LIMIT / PROBE_PAUSE + 2 // bounded: the limit's probes, and the rollback's one
+    }
+}
+
+test "a release whose schema moved is never rolled back" {
+    provide { task.Host } {
+        let befores: Vec<Option<str>> = [.Some("0000000000000000"), .None]
+        for schema_before in befores {
+            let w = World.new(OLD, NEW, schema_before)
+            w.lag = .None
+            let out = deploy(mut w)?
+            assert (out is .Stuck(why) && why.contains("forward only")) // {out:?}
+            assert count(w, "rollback") == 0
+            assert "${base.refusal((try out.result()))}".contains("STUCK") // the job fails loudly
+        }
+    }
+}
+
+test "a first deploy has nothing to go back to" {
+    provide { task.Host } {
+        let w = World.first_deploy(NEW)
+        w.lag = .None
+        let out = deploy(mut w)?
+        assert (out is .Stuck(why) && why.contains("no release before")) // {out:?}
+        assert count(w, "rollback") == 0
+    }
+}
+
+test "a release that cannot run is rolled back all old" {
+    provide { task.Host } {
+        // its objects took it, and one class fails: the release before is back
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        w.broken = .Some(NEW.clone())
+        let out = deploy(mut w)?
+        assert (out is .RolledBack { to, why } && to == OLD && why.contains("schema_refused")) // {out:?}
+        assert w.ends() == (OLD.clone(), OLD.clone())
+    }
+}
+
+test "a rollback that does not verify is stuck and says both" {
+    provide { task.Host } {
+        // the objects took the broken release and Cloudflare holds them there
+        let w = World.new(OLD, NEW, .Some(SCHEMA))
+        w.broken = .Some(NEW.clone())
+        w.rollback_lag = .None
+        let out = deploy(mut w)?
+        assert (out is .Stuck(why) && why.contains("after the rollback") && why.contains(NEW) && why.contains(OLD)) // {out:?}
+        assert count(w, "rollback") == 1 // rolled back once, not again
+    }
+}
+
+test "the probe reads as the cell answers it" {
+    let ok = js.obj([("release", js.of(NEW)), ("objects", js.obj([("Registry", js.obj([("release", js.of(NEW))]))]))])
+    assert probe_of(200, ok, .Some(NEW)) == Probed.Release(NEW.clone())
+    assert (probe_of(200, ok, .Some(OLD)) is .Not(_)) // a probe and a Worker that disagree are no answer
+    let skewed = js.obj([
+        ("release", js.of(NEW)),
+        ("objects", js.obj([
+            ("Registry", js.obj([("refusedBy", js.of(OLD))])),
+            ("Ledger", js.obj([("release", js.of(NEW))])),
+            ("Computer", js.obj([("error", js.text("503 schema_refused: newer"))])),
+        ])),
+    ])
+    assert probe_of(503, skewed, .Some(NEW)) == Probed.Not("Computer: 503 schema_refused: newer, Registry runs $OLD")
+    assert probe_of(404, std.json.Value.Null, .Some(OLD)) == Probed.NoRoute(.Some(OLD.clone()))
+    assert probe_of(522, std.json.Value.Null, .None) == Probed.Not("the probe answered 522")
+}
+
+/// Goal: the admin Worker, deployed after the cell, counts as deployed
+/// only once its probe answers the new release at every object class:
+/// an old admin, a class refusing it, or no answer at all is waited
+/// on for `VERIFY_LIMIT` and then failed, saying the last thing it
+/// answered. Method: a scripted probe on the fake clock.
+test "the admin counts only once it answers the new release" {
+    provide { task.Host } {
+        let answers: Vec<Result<Probed, base.Oops>> = [.Err(base.oops("GET /healthz/admin: timed out")), .Ok(Probed.Release(OLD.clone())), .Ok(Probed.Not("Registry runs old")), .Ok(Probed.Release(NEW.clone()))]
+        let (done, asked, now) = admin_asked(answers)
+        assert done.is_ok()
+        assert (asked, now) == (4, PROBE_PAUSE * 3) // asked until it answered, a pause between
+
+        let (done, _, now) = admin_asked([.Ok(Probed.Release(OLD.clone()))])
+        let failed = match done { .Err(why) => why.clone(), .Ok(_) => "it was believed" }
+        assert failed.contains(NEW) && failed.contains("it answers $OLD") && failed.contains("(the limit)") // {failed}
+        assert now >= VERIFY_LIMIT && now < VERIFY_LIMIT + PROBE_PAUSE // for the limit, no longer
+
+        let (done, _, _) = admin_asked([.Ok(Probed.NoRoute(.Some(NEW.clone())))])
+        assert done is .Err(why) && why.contains("no /healthz/admin")
+    }
+}
+
+/// `admin_verified` against these answers in turn, the last one kept: what
+/// it said, how often it asked, and the time it took.
+priv fn admin_asked(answers: Vec<Result<Probed, base.Oops>>) -> (Result<(), str>, u64, u64) needs { task.All } {
+    let clock = std.sync.Mutex.new(0u64)
+    let (done, asked) = admin_timed(clock, answers)
+    (done, asked, clock.into_inner())
+}
+
+priv fn admin_timed(clock: std.sync.Mutex<u64>, answers: Vec<Result<Probed, base.Oops>>) -> (Result<(), str>, u64) needs { task.All } {
+    let asked = 0u64
+    let done = provide { AdminClock(clock) } {
+        admin_verified({ =>
+            asked += 1
+            answers[std.num.min(asked, answers.len()) - 1].clone()
+        }, NEW)
+    }
+    (done, asked)
+}
+
+/// Time that moves only when it is slept on.
+priv layer AdminClock(at: std.sync.Mutex<u64>): fragment.xtask.prepare.Clock {
+    fn now() -> u64 { at.with({ mut t => t }) }
+    fn sleep(pause: u64) { at.with({ mut t => t += pause }) }
+}

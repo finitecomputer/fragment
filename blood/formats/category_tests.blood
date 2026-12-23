@@ -1,0 +1,38 @@
+namespace fragment.formats.category
+
+/// Goal: every character's category is the crate's. Method: FNV-1a over
+/// all 1,114,112 names in order, as a Rust program asking the crate made
+/// it, and how many characters some categories have.
+test "every character has the crates category" {
+    let h = 1_469_598_103_934_665_603u64
+    let total = 0u64
+    let letters = 0u64
+    let unassigned = 0u64
+    for (name, len) in runs() {
+        total += len
+        if name.starts_with("L") {
+            letters += len
+        }
+        if name == "Cn" {
+            unassigned += len
+        }
+        let (a, b) = (std.bytes.of_str(name)[0].to_u64(), std.bytes.of_str(name)[1].to_u64())
+        for _ in 0..len {
+            h = (h ^ a).wrapping_mul(1_099_511_628_211)
+            h = (h ^ b).wrapping_mul(1_099_511_628_211)
+        }
+    }
+    assert total == 0x110000
+    assert letters == 1831 + 2233 + 31 + 397 + 131_612
+    assert unassigned == 825_345
+    assert h == 5_988_190_443_809_411_051
+}
+
+/// Goal: a character is found in its run, at both ends of the table.
+test "a characters category" {
+    for (c, name) in [("A", "Lu"), ("z", "Ll"), ("0", "Nd"), (" ", "Zs"), ("-", "Pd"), ("_", "Pc"), ("!", "Po"), ("$$", "Sc"), ("+", "Sm"), ("🧇", "So"), ("\u{0}", "Cc"), ("\u{301}", "Mn"), ("\u{93e}", "Mc"), ("Ⅻ", "Nl"), ("²", "No"), ("日", "Lo"), ("\u{1faea}", "Cn"), ("\u{10ffff}", "Cn"), ("\u{10fffd}", "Co")] {
+        for ch in c.chars() {
+            assert of(ch) == name // {c}
+        }
+    }
+}

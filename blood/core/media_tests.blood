@@ -1,0 +1,421 @@
+namespace fragment.core.media
+
+/// `n`'s last `bytes` bytes, the highest first.
+priv fn be(n: u64, bytes: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let rest = n
+    for _ in 0..bytes {
+        out.push(base.must(nums.to_u8(rest % 256), "a byte"))
+        rest = rest / 256
+    }
+    seq.reversed(out)
+}
+
+/// The head of a baseline JPEG of `width` × `height`: SOI, an APP0
+/// (JFIF) segment, a fill byte, SOF0, and the bytes a scan starts with.
+priv fn jpeg(width: u16, height: u16) -> Vec<u8> {
+    let b: Vec<u8> = [0xFF, 0xD8]
+    b.append_cloned([0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0])
+    b.append_cloned([0xFF, 0xFF, 0xC0, 0x00, 0x11, 8])
+    b.append_cloned(be(height.to_u64(), 2))
+    b.append_cloned(be(width.to_u64(), 2))
+    b.append_cloned([3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1])
+    b.append_cloned([0xFF, 0xDA, 0x00, 0x0C])
+    b
+}
+
+/// A whole baseline JPEG's structure, of `width` × `height`: SOI, DQT,
+/// SOF0 (three components), DHT, SOS, data (a stuffed 0xFF and a
+/// restart among it), EOI.
+priv fn whole(width: u16, height: u16) -> Vec<u8> {
+    let b: Vec<u8> = [0xFF, 0xD8]
+    b.append_cloned([0xFF, 0xDB, 0x00, 0x43, 0x00])
+    b.append_cloned(seq.repeat(1u8, 64))
+    b.append_cloned([0xFF, 0xC0, 0x00, 0x11, 8])
+    b.append_cloned(be(height.to_u64(), 2))
+    b.append_cloned(be(width.to_u64(), 2))
+    b.append_cloned([3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1])
+    b.append_cloned([0xFF, 0xC4, 0x00, 0x13, 0x00])
+    b.append_cloned(seq.repeat(0u8, 16))
+    b.append_cloned([0xFF, 0xDA, 0x00, 0x0C, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0x00, 0x3F, 0x00])
+    b.append_cloned([0x12, 0xFF, 0x00, 0x34, 0xFF, 0xD0, 0x56])
+    b.append_cloned([0xFF, 0xD9])
+    b
+}
+
+/// A real encoder's JPEG (40×24, one colour; the e2e's icon upload).
+priv const PHOTO: str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAAYACgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFgEBAQEAAAAAAAAAAAAAAAAAAAYH/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AngEi1YAAAAAAAAAB/9k="
+
+/// `w` less `len` bytes at `from`.
+priv fn without(w: [u8], from: u64, len: u64) -> Vec<u8> {
+    let b = w[..from].to_vec()
+    b.append_cloned(w[from + len..].to_vec())
+    b
+}
+
+/// Goal: a JPEG is whole only as a whole one is laid out; one cut
+/// short anywhere, or with a part missing or past its end, is not.
+test "a jpeg is whole or cut short" {
+    let w = whole(1280, 800)
+    assert jpeg_whole(w)
+    assert jpeg_size(w) == .Some((1280, 800))
+    let photo = base64.decode(PHOTO)?
+    assert jpeg_whole(photo) // a real encoder's
+    // cut short anywhere: Alex's frame header that ends early among them
+    for n in 0..w.len() {
+        assert !jpeg_whole(w[..n]) // cut at {n}
+    }
+    assert !jpeg_whole([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x03, 0x20, 0x05, 0x00])
+    assert jpeg_size([0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x03, 0x20, 0x05, 0x00]) == .Some((1280, 800)) // which its size reads
+    // a header and its end, no image
+    let header: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x03, 0x20, 0x05, 0x00]
+    header.append_cloned([0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xD9])
+    assert !jpeg_whole(header)
+    let after = w.clone()
+    after.push(0)
+    assert !jpeg_whole(after) // bytes after its end
+    // a part missing: each table, the frame, the scan's data
+    let dqt = 2u64
+    let sof = dqt + 2 + 0x43
+    let dht = sof + 2 + 0x11
+    let sos = dht + 2 + 0x13
+    let data = sos + 2 + 0x0C
+    assert !jpeg_whole(without(w, dqt, 2 + 0x43)) // no quantization table
+    assert !jpeg_whole(without(w, sof, 2 + 0x11)) // no frame
+    assert !jpeg_whole(without(w, dht, 2 + 0x13)) // no Huffman table
+    assert !jpeg_whole(without(w, data, 7)) // a scan with no data
+    // a part past its end, or not its length
+    let long = w.clone()
+    long[dht + 3] = 0xFF
+    assert !jpeg_whole(long) // a segment longer than the bytes
+    let frame = w.clone()
+    frame[sof + 9] = 4
+    assert !jpeg_whole(frame) // a frame naming more components than it holds
+    let twice = w[..data + 7].to_vec()
+    twice.append_cloned(w[sof..sof + 2 + 0x11].to_vec())
+    twice.append_cloned(w[data + 7..].to_vec())
+    assert !jpeg_whole(twice) // two frames
+    let zero = w.clone()
+    zero[sof + 5] = 0
+    zero[sof + 6] = 0
+    assert !jpeg_whole(zero) // a frame of no height
+    assert !jpeg_whole(b"\x89PNG\r\n\x1a\n")
+}
+
+priv fn video(move args: std.json.Value) -> fragment.core.steps.AiVideo {
+    match (try fragment.core.steps.Step.from_parts("ai.video", args)) {
+        .Ok(.AiVideo(v)) => v,
+        .Ok(_) => base.broken("another step"),
+        .Err(e) => base.broken(e.says),
+    }
+}
+
+/// A box of `kind` around `body`.
+priv fn boxed(kind: str, body: [u8]) -> Vec<u8> {
+    let b = be(body.len() + 8, 4)
+    b.append_cloned(std.bytes.of_str(kind))
+    b.append_cloned(body.to_vec())
+    b
+}
+
+/// An MP4 whose movie header says `duration` at `timescale` (version
+/// 0's 32-bit fields, or version 1's 64-bit), `pad` bytes of media data
+/// before it, as a muxer that writes `moov` last does.
+pub fn mp4(timescale: u32, duration: u64, version: u8, pad: u64) -> Vec<u8> {
+    let mvhd: Vec<u8> = [version, 0, 0, 0]
+    if version == 0 {
+        mvhd.append_cloned(seq.repeat(0u8, 8))
+        mvhd.append_cloned(be(timescale.to_u64(), 4))
+        mvhd.append_cloned(be(duration, 4))
+    } else {
+        mvhd.append_cloned(seq.repeat(0u8, 16))
+        mvhd.append_cloned(be(timescale.to_u64(), 4))
+        mvhd.append_cloned(be(duration, 8))
+    }
+    mvhd.append_cloned(seq.repeat(0u8, 80))
+    let b = boxed("ftyp", b"isom\0\0\0\0isomiso2mp41"[..])
+    b.append_cloned(boxed("mdat", seq.repeat(7u8, pad)))
+    b.append_cloned(boxed("moov", boxed("mvhd", mvhd)))
+    b
+}
+
+/// Why a video step is refused.
+priv fn video_refused(move args: std.json.Value) -> Refusal {
+    base.refusal((try video_call(video(args))))
+}
+
+/// The call a video step makes.
+priv fn video_at(move args: std.json.Value) -> VideoCall {
+    match (try video_call(video(args))) {
+        .Ok(call) => call,
+        .Err(why) => base.broken(why.message()),
+    }
+}
+
+/// Why an image step is refused.
+priv fn image_refused(move args: std.json.Value) -> Refusal {
+    base.refusal((try image_call(image(args))))
+}
+
+/// An answer with `b` as its image.
+priv fn drawing(b: [u8]) -> Vec<u8> {
+    shape.bytes(js.obj([("image", js.text(base64.encode(b)))]))
+}
+
+/// Goal: a video step's input is the catalog's, in meatproxy's shape,
+/// its length, resolution and ratio defaulted and bounded, its path an
+/// MP4's. Method: valid and invalid steps, each bound at and past its
+/// edge.
+test "a video step is checked before it calls" {
+    let call = video_call(video(js.obj([("prompt", js.text("waves")), ("path", js.text("video/waves.mp4"))])))?
+    assert call.input == js.obj([
+        ("prompt", js.text("waves")),
+        ("duration", shape.of(5i64)),
+        ("resolution", js.text("720P")),
+        ("ratio", js.text("16:9")),
+        ("watermark", js.yes(false)),
+    ])
+    assert call.resolution == Resolution.P720
+    let call = video_call(video(js.obj([
+        ("prompt", js.text("waves")),
+        ("path", js.text("V.MP4")),
+        ("duration", shape.of(15i64)),
+        ("resolution", js.text("1080P")),
+        ("aspect_ratio", js.text("9:16")),
+    ])))?
+    assert js.at(call.input, "duration") == shape.of(15i64) && js.at(call.input, "ratio") == js.text("9:16") && call.resolution == Resolution.P1080
+    assert (try video_call(video(js.obj([
+        ("prompt", shape.of(std.text.repeat("é", VIDEO_PROMPT_MAX_CHARS))),
+        ("path", js.text("v.mp4")),
+        ("duration", shape.of(3i64)),
+    ])))).is_ok() // characters, not bytes
+    assert video_refused(js.obj([("prompt", js.text("")), ("path", js.text("v.mp4"))])) == Refusal.VideoPrompt
+    assert video_refused(js.obj([("prompt", shape.of(std.text.repeat("é", VIDEO_PROMPT_MAX_CHARS + 1))), ("path", js.text("v.mp4"))])) == Refusal.VideoPrompt
+    assert video_refused(js.obj([("prompt", js.text("p")), ("path", js.text("v.mp4")), ("duration", shape.of(2i64))])) == Refusal.Duration
+    assert video_refused(js.obj([("prompt", js.text("p")), ("path", js.text("v.mp4")), ("duration", shape.of(16i64))])) == Refusal.Duration
+    assert video_refused(js.obj([("prompt", js.text("p")), ("path", js.text("v.mp4")), ("resolution", js.text("768p"))])) == Refusal.Resolution // the old model's resolution is no longer one
+    assert video_refused(js.obj([("prompt", js.text("p")), ("path", js.text("v.mp4")), ("aspect_ratio", js.text("21:9"))])) == Refusal.AspectRatio
+    assert video_refused(js.obj([("prompt", js.text("p")), ("path", js.text("v.mov"))])) == Refusal.VideoPath
+}
+
+/// Goal: a video costs its seconds at its resolution's price a second,
+/// so the book charges the catalog's list price. Method: five seconds
+/// (unnamed) at 720P lists at $0.70, at 1080P at $1.40, and fifteen at
+/// 1080P at $4.20.
+test "a video costs its seconds at its resolution" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let five = video_at(js.obj([("prompt", js.text("p")), ("path", js.text("v.mp4"))]))
+    assert five.usage() == fragment.core.price.usage.Usage.Tokens { model: "alibaba/hh1-t2v@720P", input: 0, cached_input: 0, cache_write: 0, output: 5_000 }
+    assert book.price(five.usage())?.list == 700_000 // $0.14 a second
+    assert book.price(video_at(js.obj([("prompt", js.text("p")), ("path", js.text("v.mp4")), ("resolution", js.text("1080p"))])).usage())?.list == 1_400_000 // $0.28 a second
+    let longest = video_at(js.obj([
+        ("prompt", js.text("p")),
+        ("path", js.text("v.mp4")),
+        ("resolution", js.text("1080p")),
+        ("duration", shape.of(DURATION_MAX_S)),
+    ]))
+    assert book.price(longest.usage())?.list == 4_200_000
+    assert (try longest.usage().validate()).is_ok()
+}
+
+/// Goal: the video's URL reads from the binding's raw answer, and only
+/// a completed one's. Method: the catalog's shape, the bare one, and
+/// each fault.
+test "the videos url reads from the models answer" {
+    let url = "https://examples.aig.cloudflare.com/alibaba/hh1-t2v/v.mp4"
+    let raw = shape.bytes(js.obj([
+        ("state", js.text("Completed")),
+        ("result", js.obj([("video", js.text(url))])),
+        ("gatewayMetadata", js.obj([("keySource", js.text("Unified"))])),
+    ]))
+    assert video_url(raw)? == url
+    assert video_url(shape.bytes(js.obj([("video", js.text(url))])))? == url
+    for bad in [js.obj([("state", js.text("Failed")), ("result", js.obj([("video", js.text(url))]))]), js.obj([("state", js.text("Running"))]), js.obj([("result", js.obj([]))]), js.obj([("video", js.text("ftp://x/v.mp4"))]), js.obj([("video", shape.of(7i64))])] {
+        assert base.refusal((try video_url(shape.bytes(bad)))) == AnswerFault.NoVideo // {bad}
+    }
+    assert base.refusal((try video_url(b"not json"[..]))) == AnswerFault.NoVideo
+}
+
+/// Goal: an MP4's length reads from its movie header wherever its
+/// boxes put it, rounded up to the millisecond; anything else is no
+/// length. Method: both header versions, `moov` after `mdat`, a 64-bit
+/// box size, and truncated, foreign, empty and absurd ones.
+test "an mp4s length reads from its header" {
+    assert mp4_duration_ms(mp4(1000, 5_000, 0, 64)) == .Some(5_000)
+    assert mp4_duration_ms(mp4(90_000, 450_000, 1, 0)) == .Some(5_000) // version 1
+    assert mp4_duration_ms(mp4(600, 3_001, 0, 0)) == .Some(5_002) // a part millisecond rounds up
+    let whole = mp4(1000, 6_000, 0, 1024)
+    // the same MP4, its mdat box's size in 64 bits
+    let at = base.must(seq.windows(whole, 4).find_index({ w => w[..] == b"mdat"[..] }), "it is there") - 4
+    let (mdat, moov) = (whole[at..at + 8 + 1024], whole[at + 8 + 1024..])
+    let wide = whole[..at].to_vec()
+    wide.append_cloned(be(1, 4))
+    wide.append_cloned(b"mdat"[..].to_vec())
+    wide.append_cloned(be(mdat.len() + 8, 8))
+    wide.append_cloned(mdat[8..].to_vec())
+    wide.append_cloned(moov.to_vec())
+    assert mp4_duration_ms(wide) == .Some(6_000) // a 64-bit box size
+    for n in [0u64, 4, 12, whole.len() - 1] {
+        assert mp4_duration_ms(whole[..n]) == .None // cut at {n}
+    }
+    assert mp4_duration_ms(mp4(0, 5_000, 0, 0)) == .None // no timescale
+    assert mp4_duration_ms(mp4(1000, 0, 0, 0)) == .None // no length
+    assert mp4_duration_ms(mp4(1000, u32.MAX.to_u64(), 0, 0)) == .None // an unknown length
+    assert mp4_duration_ms(mp4(1000, VIDEO_LENGTH_MAX_MS + 1, 1, 0)) == .None // past any video's
+    assert mp4_duration_ms(mp4(1000, 5_000, 2, 0)) == .None // an unknown header version
+    let no_ftyp = mp4(1000, 5_000, 0, 0)
+    for i in 0..4 {
+        no_ftyp[4 + i] = b"free"[i]
+    }
+    assert mp4_duration_ms(no_ftyp) == .None // no ftyp first
+    assert mp4_duration_ms(jpeg(16, 16)) == .None
+    assert video_of(mp4(1000, 5_000, 0, 0))?.length_ms == 5_000
+    assert base.refusal((try video_of(b"\x00\x00\x00\x08free"[..].to_vec()))) == AnswerFault.NotMp4
+    assert base.refusal((try video_of(seq.repeat(0u8, VIDEO_MAX_BYTES + 1)))) == AnswerFault.VideoTooLarge
+}
+
+priv fn image(move args: std.json.Value) -> fragment.core.steps.AiImage {
+    match (try fragment.core.steps.Step.from_parts("ai.image", args)) {
+        .Ok(.AiImage(i)) => i,
+        .Ok(_) => base.broken("another step"),
+        .Err(e) => base.broken(e.says),
+    }
+}
+
+/// Goal: a step's input is the catalog's, its steps defaulted and
+/// bounded, its path a JPEG's. Method: valid and invalid steps, each
+/// bound at and past its edge.
+test "an image step is checked before it calls" {
+    let call = image_call(image(js.obj([("prompt", js.text("a lighthouse")), ("path", js.text("art/a.jpg"))])))?
+    assert call == ImageCall { input: js.obj([("prompt", js.text("a lighthouse")), ("steps", shape.of(4i64))]), steps: 4 }
+    let call = image_call(image(js.obj([("prompt", js.text("p")), ("path", js.text("A.JPEG")), ("steps", shape.of(8i64))])))?
+    assert call.steps == 8
+    assert image_refused(js.obj([("prompt", js.text("")), ("path", js.text("a.jpg"))])) == Refusal.Prompt
+    assert image_refused(js.obj([("prompt", shape.of(std.text.repeat("é", PROMPT_MAX_CHARS + 1))), ("path", js.text("a.jpg"))])) == Refusal.Prompt
+    assert (try image_call(image(js.obj([("prompt", shape.of(std.text.repeat("é", PROMPT_MAX_CHARS))), ("path", js.text("a.jpg"))])))).is_ok() // characters, not bytes
+    assert image_refused(js.obj([("prompt", js.text("p")), ("path", js.text("a.jpg")), ("steps", shape.of(0i64))])) == Refusal.Steps
+    assert image_refused(js.obj([("prompt", js.text("p")), ("path", js.text("a.jpg")), ("steps", shape.of(STEPS_MAX + 1))])) == Refusal.Steps
+    assert image_refused(js.obj([("prompt", js.text("p")), ("path", js.text("a.png"))])) == Refusal.Path // a JPEG at .png is bug 5
+    assert image_refused(js.obj([("prompt", js.text("p")), ("path", js.text("jpg"))])) == Refusal.Path
+}
+
+/// Goal: an image costs its tiles and steps at Workers AI's neurons,
+/// so the book charges its listed price. Method: the default 1024×1024
+/// at 4 steps lists at 57.6 neurons ($0.0006336), and part tiles count
+/// whole.
+test "an image costs its tiles and steps" {
+    let call = image_call(image(js.obj([("prompt", js.text("p")), ("path", js.text("a.jpg"))])))?
+    assert call.usage(1024, 1024) == fragment.core.price.usage.Usage.Neurons { milli: 57_600 }
+    let list = fragment.core.price.book.PriceBook.defaults().price(call.usage(1024, 1024))?.list
+    assert list == 634 // 57.6 neurons × $0.011 a thousand: $0.0006336, rounded up
+    assert fragment.core.price.book.PriceBook.defaults().price(neurons(1, 0))?.list == 53 // a tile lists at $0.0000528, rounded up
+    assert fragment.core.price.book.PriceBook.defaults().price(neurons(0, 1))?.list == 106 // a step at $0.0001056, rounded up
+    assert (tiles(512, 512), tiles(513, 512), tiles(1024, 768), tiles(1, 1)) == (1, 2, 4, 1)
+    assert tiles(u16.MAX, u16.MAX) == 128 * 128
+    let eight = image_call(image(js.obj([("prompt", js.text("p")), ("path", js.text("a.jpg")), ("steps", shape.of(8i64))])))?
+    assert eight.usage(1024, 1024) == fragment.core.price.usage.Usage.Neurons { milli: 4 * 4_800 + 8 * 9_600 }
+    assert (try neurons(tiles(u16.MAX, u16.MAX), STEPS_MAX).validate()).is_ok() // the largest image's usage prices
+}
+
+/// Goal: a JPEG's size reads from its frame header, past the segments
+/// before it; anything else is no size. Method: a valid header,
+/// progressive (SOF2), and broken, truncated or foreign bytes.
+test "a jpegs size reads from its header" {
+    assert jpeg_size(jpeg(1024, 768)) == .Some((1024, 768))
+    let progressive = jpeg(640, 480)
+    let at = base.must(seq.windows(progressive, 2).find_index({ w => w[..] == [0xFFu8, 0xC0][..] }), "it is there")
+    progressive[at + 1] = 0xC2
+    assert jpeg_size(progressive) == .Some((640, 480))
+    let dht_first: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xC4, 0x00, 0x03, 0x00]
+    dht_first.append_cloned(jpeg(16, 16)[2..].to_vec())
+    assert jpeg_size(dht_first) == .Some((16, 16)) // a DHT segment is no frame header
+    assert jpeg_size(b"\x89PNG\r\n\x1a\n") == .None
+    assert jpeg_size([0xFF, 0xD8]) == .None
+    let whole = jpeg(1024, 1024)
+    // the frame header's width ends 9 bytes past its marker
+    let end = base.must(seq.windows(whole, 2).find_index({ w => w[..] == [0xFFu8, 0xC0][..] }).map({ move i => i + 9 }), "it is there")
+    for n in 0..end {
+        assert jpeg_size(whole[..n]) == .None // cut at {n}
+    }
+    assert jpeg_size(whole[..end]) == .Some((1024, 1024))
+    assert jpeg_size(jpeg(1024, 0)) == .None // a height set later by DNL
+    assert jpeg_size(jpeg(0, 1024)) == .None // no width
+    assert jpeg_size([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01, 0, 0]) == .None // a length under 2
+    assert jpeg_size([0xFF, 0xD8, 0x00, 0x00, 0x00, 0x00]) == .None // no marker
+    assert jpeg_size([0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02, 0, 0]) == .None // a scan before a frame
+}
+
+/// Goal: the image in the binding's raw answer (and the REST API's
+/// wrapped one) is decoded and sized; any other answer is refused,
+/// typed. Method: each shape, and each fault.
+test "the image reads from the models answer" {
+    let drawn = jpeg(1024, 1024)
+    assert (try image_of(drawing(drawn))) == .Ok(Image { bytes: drawn.clone(), width: 1024, height: 1024 })
+    let wrapped = shape.bytes(js.obj([("result", js.obj([("image", js.text(base64.encode(drawn)))])), ("success", js.yes(true))]))
+    assert image_of(wrapped)?.width == 1024
+    assert base.refusal((try image_of(b"not json"[..]))) == AnswerFault.NoImage
+    assert base.refusal((try image_of(b"{\"response\": \"a lighthouse\"}"[..]))) == AnswerFault.NoImage
+    assert base.refusal((try image_of(b"{\"image\": \"not base64!\"}"[..]))) == AnswerFault.NoImage
+    assert base.refusal((try image_of(drawing(b"\x89PNG\r\n\x1a\nrest"[..])))) == AnswerFault.NotJpeg
+    let big = jpeg(1024, 1024)
+    big.append_cloned(seq.repeat(0u8, IMAGE_MAX_BYTES + 1 - big.len()))
+    assert base.refusal((try image_of(drawing(big)))) == AnswerFault.TooLarge
+    let at_limit = jpeg(1024, 1024)
+    at_limit.append_cloned(seq.repeat(0u8, IMAGE_MAX_BYTES - at_limit.len()))
+    assert image_of(drawing(at_limit))?.bytes.len() == IMAGE_MAX_BYTES
+}
+
+/// Every refusal says why, the video's in the words the platform owes.
+test "refusals say why" {
+    assert Refusal.Path.message().contains(".jpg")
+    assert Refusal.VideoPath.message().contains(".mp4")
+    assert Refusal.Duration.message().contains("3 to 15 seconds")
+    assert Refusal.AspectRatio.message().contains("16:9, 9:16, 1:1, 4:3, 3:4")
+    assert AnswerFault.VideoTooLarge.message().contains("$VIDEO_MAX_BYTES")
+    assert AnswerFault.TooLarge.message().contains("$IMAGE_MAX_BYTES")
+}
+
+/// The step whose video the next test asks for.
+priv const KEY: str = "f@1/run/7/step/0"
+
+/// `attempt` asks.
+priv fn ask(db: rusqlite.Connection, attempt: u32) needs { rusqlite.Raw } {
+    let _ = base.sure((try db.execute(ASKING, [sql.of(KEY), sql.of(7i64), sql.of(attempt), sql.of(0i64)])), "asked")
+}
+
+/// `attempt`'s answer arrives: the rows it removes.
+priv fn answered(db: rusqlite.Connection, attempt: u32) -> u64 needs { rusqlite.Raw } {
+    base.sure((try db.execute(ANSWERED, [sql.of(KEY), sql.of(attempt)])), "answered")
+}
+
+/// The attempt whose call is waited on, if any.
+priv fn making(db: rusqlite.Connection) -> Option<u32> needs { rusqlite.Raw } {
+    let row = base.sure((try db.first(MAKING, [sql.of(KEY)])), "the row")?
+    let attempt: i64 = base.sure((try row.get<i64>(0)), "an attempt")
+    nums.small(attempt)
+}
+
+/// Goal: a video is asked for at most once an attempt, whatever answers
+/// late. Method: the fragment's schema in SQLite; attempt 1 asks and
+/// is never heard, its run is held, and its replay (attempt 2) asks;
+/// attempt 1's late refusal arrives; attempt 2's answer is lost too, and
+/// its retry finds its own row: it does not ask again. Its own answer
+/// clears it; a replay's next attempt may ask.
+test "a late answer leaves a newer attempts call guarded" {
+    provide { rusqlite.Raw } {
+        let db = rusqlite.Connection.open_in_memory()?
+        defer db.close()?
+        for step in fragment.core.migrate.FRAGMENT.steps {
+            db.execute_batch(step.sql)?
+        }
+        assert !lost(making(db), 1) // nothing asked: attempt 1 asks
+        ask(db, 1)
+        assert lost(making(db), 1) // attempt 1 retried unheard asks no second time
+        assert !lost(making(db), 2) // its replay may ask
+        ask(db, 2)
+        assert answered(db, 1) == 0 // attempt 1's late answer removes nothing of attempt 2's
+        assert lost(making(db), 2) // attempt 2 retried unheard asks no second time
+        assert answered(db, 2) == 1 // attempt 2's own answer clears its row
+        assert !lost(making(db), 2) // answered: a retry may ask again
+    }
+}

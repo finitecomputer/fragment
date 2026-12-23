@@ -1,0 +1,390 @@
+/// A release of the box: one directory, unpacked from its tarball
+/// (`fragment-box-<version>-linux-<arch>.tar.gz`, made by `cargo xtask box
+/// pack`), that holds everything the box runs and nothing it keeps:
+///
+/// - `bin/`: `fragment-box`, `celld` (the runtime), `esbuild` (which
+///   celld bundles the cell's entry with) and `openbao` (the secrets
+///   backend), each this release's;
+/// - `cell/`: the cell's release build, as `cargo xtask build` made it,
+///   with its configs and the Sandbox SDK's JavaScript its entry imports;
+/// - `release.json`: its `Manifest`, which names the agents' computer image
+///   and the SimpleX doors' image, each by its registry reference, pinned
+///   by its digest: built for every architecture before the release is
+///   packed, and pulled by the box's engine at its first start. A box
+///   builds nothing.
+///
+/// Releases sit side by side under a prefix (`/opt/fragment-box`), as
+/// `releases/<version>`, and `current` names the one the box runs, with
+/// `previous` the one before it: `activate` makes a release current,
+/// `rollback` makes the previous one current again. Neither touches the
+/// box's data, which lives in its state directory (config.rs), never in a
+/// release. Each writes the engine's list of the current release's images
+/// (`TrustList`) before it switches.
+namespace fragment.box.release
+
+/// The manifest's file name, at the release's root.
+pub const MANIFEST: str = "release.json"
+/// The files a release holds at most (its manifest lists each).
+pub const FILES_MAX: u64 = 20_000
+/// The manifest at most.
+pub const MANIFEST_BYTES_MAX: u64 = 8 << 20
+/// The images a release names its engine's trust in at most (the agents'
+/// image and the doors' are two; sandcastle reads 256).
+pub const TRUSTED_MAX: u64 = 16
+/// Where the box's engine reads the current release's images
+/// (sandcastle's `trusted_images`, its engine.json; install.md Step 4).
+pub const TRUSTED_IMAGES: str = "/etc/sandcastle/release-images.json"
+
+/// Whether `id` is an image's id as the engine computes it: its config's
+/// digest, `sha256:<64 hex>`.
+pub fn valid_image_id(id: str) -> bool {
+    match (try id.strip_prefix("sha256:")) {
+        .Ok(h) => fragment.box.config.hex64(h),
+        .Err(_) => false,
+    }
+}
+
+/// Whether `version` names a release: a release id
+/// (`fragment_core::release::valid`) that starts with a letter or digit, so
+/// it is a directory's own name under `releases/`, never `.` or `..`.
+pub fn valid_version(version: str) -> bool {
+    fragment.core.release.valid(version) && !version.is_empty() && std.text.is_ascii_alnum(version.byte(0))
+}
+
+/// What a release is, written by `cargo xtask box pack`. Read by every
+/// release's `fragment-box`, older and newer (`activate` reads the current
+/// release's, `rollback` the previous one's), so a field is added with a
+/// default and none is refused for being unknown.
+@derive(Eq, std.Json)
+pub struct Manifest {
+    /// Its id: the cell's `FRAGMENT_DEPLOY_ID` (`fragment_core::release::valid`),
+    /// and its directory's name under `releases/`.
+    pub version: str,
+    /// The commit of Fragment it was built from.
+    pub commit: str,
+    /// The architecture it runs on (`uname -m`: `x86_64`, `aarch64`).
+    pub arch: str,
+    /// Its Durable Objects' schema (the deploy's `FRAGMENT_SCHEMA`): a
+    /// release is rolled back only to one of the same, since an object that
+    /// ran a newer step refuses older code (docs/MODEL.md, Schemas).
+    pub schema: str,
+    /// What `bin/celld --version` says.
+    pub celld: str,
+    /// The image the agents' computers run: a registry reference pinned by
+    /// its digest (`<name>@sha256:<64 hex>`), a multi-architecture index
+    /// the engine takes its own architecture from. `None` in a release
+    /// packed before releases named one: it can be activated over, or
+    /// rolled back to, but runs only with a config's `computer_image`.
+    @std.Json(default: true, omit_empty: true)
+    pub computer_image: Option<str>,
+    /// The image SimpleX doors run (images/simplex-door: SimpleX's core and
+    /// its runner, one `lite` VM per linked account), pinned as
+    /// `computer_image` is. The box runs doors only when its release names
+    /// one: `None` in a release packed before releases named one, which
+    /// runs none, so its people can't link SimpleX.
+    @std.Json(default: true, omit_empty: true)
+    pub door_image: Option<str>,
+    /// The images whose root disk the box's engine builds on its own host,
+    /// not in a build VM (sandcastle's trusted images, its trust.rs): each
+    /// an id (`valid_image_id`), the config digest of the agents' image, and
+    /// of the doors', for this release's architecture, read from the image
+    /// itself by `box pack`. A build VM is nested on a Mac's box: the agents' image took
+    /// about 29 minutes there. Empty in a release packed before, and in one
+    /// whose image the engine already holds (`celld-image:`).
+    @std.Json(default: true, omit_empty: true)
+    pub trusted_images: Vec<str>,
+    /// The fragment CLI release its people install (major.minor.patch):
+    /// the one finite.chat named when it was packed (`x-fragment-cli`),
+    /// which the box's platform names in turn (`FRAGMENT_CLI_VERSION`), so
+    /// its own `/cli/` install sends each machine to that exact release
+    /// with no call to finite.chat. `None` in a release packed before
+    /// releases named one: its `/cli/` says it names none (404).
+    @std.Json(default: true, omit_empty: true)
+    pub cli: Option<str>,
+    /// Every file it holds, by its path under the release, and its SHA-256.
+    pub files: sorted.Map<str, str>,
+}
+
+/// A release on disk: its directory and manifest.
+pub struct Release {
+    pub dir: str,
+    pub manifest: Manifest,
+}
+
+/// The release at `dir`, its manifest read.
+pub fn Release.at(at: str) -> Release needs { os.All } fails { base.Oops } {
+    let dir = files.canonicalize(at) catch { e => fail base.within(e, "no release at $at") }
+    let path = paths.join(dir, MANIFEST)
+    let meta = files.metadata(path) catch { e => fail base.within(e, "$dir is no release: it has no $MANIFEST") }
+    if meta.len > MANIFEST_BYTES_MAX { fail base.oops("$path is past $MANIFEST_BYTES_MAX bytes") }
+    let text = files.read(path) catch { e => fail base.oops("$e") }
+    let manifest = js.decode_bytes<Manifest>(text) catch { e => fail base.oops("read $path: ${js.says(e)}") }
+    if !valid_version(manifest.version) { fail base.oops("$path: its version ${base.quoted(manifest.version)} is no release id") }
+    if !(manifest.files.len() <= FILES_MAX) { fail base.oops("$path: past $FILES_MAX files") }
+    if manifest.computer_image is .Some(image) {
+        if !fragment.box.config.pinned_reference(image) { fail base.oops("$path: its computer_image ${base.quoted(image)} is no reference pinned by its digest") }
+    }
+    if manifest.door_image is .Some(image) {
+        if !fragment.box.config.pinned_reference(image) { fail base.oops("$path: its door_image ${base.quoted(image)} is no reference pinned by its digest") }
+    }
+    if !(manifest.trusted_images.len() <= TRUSTED_MAX) { fail base.oops("$path: past $TRUSTED_MAX trusted images") }
+    if seq.find(manifest.trusted_images, { id => !valid_image_id(id) }) is .Some(id) {
+        fail base.oops("$path: its trusted image ${base.quoted(id)} is no image id (`sha256:<64 hex>`)")
+    }
+    if manifest.cli is .Some(cli) {
+        if fragment.core.release.cli_version(cli).is_none() {
+            fail base.oops("$path: its cli ${base.quoted(cli)} is no CLI release (major.minor.patch)")
+        }
+    }
+    Release { dir, manifest }
+}
+
+/// The release this binary is part of: `<release>/bin/fragment-box`.
+pub fn Release.this() -> Release needs { os.All } fails { base.Oops } {
+    let named = std.sys.Process.self_path() catch { e => fail base.within(e, "this binary's path") }
+    let exe = files.canonicalize(named) catch { e => fail base.within(e, "resolve $named") }
+    let bin = paths.parent(exe) ?? fail base.oops("this binary is in a release's bin/")
+    let dir = paths.parent(bin) ?? fail base.oops("this binary is in a release's bin/")
+    Release.at(dir) catch { e => fail base.within(e, "run the fragment-box of an unpacked release (`<prefix>/releases/<version>/bin/fragment-box`, or `<prefix>/current/bin/fragment-box`)") }
+}
+
+pub fn Release.bin(me: Release, name: str) -> str {
+    paths.join(paths.join(me.dir, "bin"), name)
+}
+
+pub fn Release.cell(me: Release) -> str {
+    paths.join(me.dir, "cell")
+}
+
+/// Every file of its manifest, read back as it lists it, and nothing
+/// else under it: a release cut short, changed after it was packed, or
+/// given a file it did not ship is refused, naming the first.
+pub fn Release.verify(me: Release) needs { os.All } fails { base.Oops } {
+    let found: sorted.Map<str, str> = sorted.Map.new()
+    walk(me.dir, me.dir, mut found)?
+    let _ = found.remove(MANIFEST)
+    for (path, sum) in me.manifest.files.entries_view() {
+        let got = found.remove(path) ?? fail base.oops("${me.dir}: $path is missing")
+        if got != sum {
+            fail base.oops("${me.dir}: $path is not the file the release shipped (its SHA-256 differs)")
+        }
+    }
+    if found.first() is .Some((extra, _)) {
+        fail base.oops("${me.dir}: $extra is no file of the release")
+    }
+}
+
+/// Every regular file under `dir`, by its path under `root`, and its
+/// SHA-256; a link or anything but files and directories is refused.
+pub fn walk(root: str, dir: str, mut out: sorted.Map<str, str>) needs { os.All } fails { base.Oops } {
+    let entries = files.read_dir(dir) catch { e => fail base.within(e, "read $dir") }
+    entries.sort_by({ a, b => a.name.cmp(b.name) })
+    for entry in entries {
+        let path = entry.path.clone()
+        match entry.kind {
+            .Dir => walk(root, path, mut out)?,
+            .File => {
+                if out.len() >= FILES_MAX { fail base.oops("$root: past $FILES_MAX files") }
+                let rel = paths.strip_prefix(path, root) ?? fail base.oops("prefix not found")
+                let sum = sum_of(path) catch { e => fail base.oops("$e") }
+                let _ = out.insert(rel, sum)
+            }
+            _ => fail base.oops("$path is neither a file nor a directory"),
+        }
+    }
+}
+
+/// How much of a file is hashed at a time.
+priv const READ_BYTES: u64 = 64 << 10
+
+/// The SHA-256 of the file at `path`, in lower-case hex, read a piece at a
+/// time: a release's binaries are tens of megabytes each.
+priv fn sum_of(path: str) -> str needs { os.All } fails { os.Error } {
+    let f = files.open(path)?
+    defer f.close()
+    let hasher = std.crypto.Sha256.new()
+    let buf = Vec.zeroed_u8(READ_BYTES)
+    loop {
+        let n = f.read(mut buf)?
+        if n == 0 { break }
+        hasher.update(buf[..n])
+    }
+    let sum = [0u8; 32]
+    hasher.finish_into_wipe(mut sum)
+    std.enc.hex_str(sum)
+}
+
+/// The engine's list of the images of the releases a prefix keeps
+/// (`TRUSTED_IMAGES`): `{"images": ["sha256:…"]}`, the current release's
+/// and the previous one's, so a rollback either way, by either release's
+/// binary, finds its image trusted. The engine reads it only when it, and
+/// each directory above it, is root's and writable by root alone, as
+/// `activate` and `rollback` write it, run as root; it reads it as each
+/// build starts, so a new list needs no restart.
+pub struct TrustList { pub path: str }
+
+/// Replaces the list with `ids` in one step (a file beside it, synced,
+/// renamed over it), mode 0644, so the engine reads one list or the
+/// other, never part of one.
+pub fn TrustList.write(me: TrustList, ids: [str]) needs { os.All } fails { base.Oops } {
+    let path = me.path.clone()
+    let dir = paths.parent(path) ?? fail base.oops("the list has a directory")
+    let name = paths.file_name(path) ?? fail base.oops("the list has a file name")
+    // a name of this write's own: another write never takes it over
+    let tmp = paths.join(dir, ".$name.${fragment.devstack.random_hex(8)}.new")
+    if (try replace(tmp, path, dir, js.obj([("images", js.list(seq.map(ids, { id => js.of(id) })))]).encode())) is .Err(e) {
+        let _ = (try files.remove_file(tmp))
+        fail base.within(e, "write $path (the engine's list of the release's images; activate and rollback run as root: sudo)")
+    }
+}
+
+/// `text` at `tmp`, then in the place of `path`, both files of `dir`.
+priv fn replace(tmp: str, path: str, dir: str, text: str) needs { os.All } fails { os.Error } {
+    let f = files.Open { write: true, create_new: true, mode: 0o644, ..files.how() }.open(tmp)?
+    defer f.close()
+    // the mode as named, whatever the umask took from it
+    files.set_mode(tmp, 0o644)?
+    f.write_all(std.bytes.of_str(text))?
+    f.sync_all()?
+    files.rename(tmp, path)?
+    let d = files.open(dir)?
+    defer d.close()
+    d.sync_all()?
+}
+
+/// What the engine's list names for a prefix whose current release is
+/// `current` and previous one `previous`: the current's images, then the
+/// previous one's not among them.
+priv fn trusted(current: Option<Release>, previous: Option<Release>) -> Vec<str> {
+    let ids: Vec<str> = []
+    if current is .Some(r) { add_new(mut ids, r.manifest.trusted_images) }
+    if previous is .Some(r) { add_new(mut ids, r.manifest.trusted_images) }
+    ids
+}
+
+priv fn add_new(mut ids: Vec<str>, more: [str]) {
+    for id in more {
+        if !seq.has(ids, id) { ids.push(id.clone()) }
+    }
+}
+
+/// Where releases are kept: `<prefix>/releases/<version>`, with
+/// `<prefix>/current` and `<prefix>/previous` naming two of them.
+pub struct Prefix { pub dir: str }
+
+/// The prefix a release is kept under: two levels above it.
+pub fn Prefix.of(release: Release) -> Prefix fails { base.Oops } {
+    let releases = paths.parent(release.dir) ?? fail base.oops("a release's directory has a parent")
+    if (paths.file_name(releases) ?? "") != "releases" { fail base.oops("${release.dir} is not under a releases/ directory: unpack it into <prefix>/releases") }
+    if (paths.file_name(release.dir) ?? "") != release.manifest.version { fail base.oops("${release.dir} is not named for its version, ${release.manifest.version}") }
+    Prefix { dir: paths.parent(releases) ?? fail base.oops("releases/ has a parent") }
+}
+
+priv fn Prefix.link(me: Prefix, name: str) -> str {
+    paths.join(me.dir, name)
+}
+
+/// The release a link names, if it names one.
+pub fn Prefix.named(me: Prefix, name: str) -> Option<Release> needs { os.All } fails { base.Oops } {
+    match (try files.read_link(me.link(name))) {
+        .Ok(_) => .Some(Release.at(me.link(name))?),
+        .Err(e) => if e.kind == .NotFound { .None } else { fail base.within(e, "read ${me.link(name)}") },
+    }
+}
+
+/// Points `name` at `releases/<version>`, replacing what it named in one
+/// step (a new link renamed over it), so a reader sees one or the other.
+priv fn Prefix.point(me: Prefix, name: str, version: str) needs { os.All } fails { base.Oops } {
+    let link = me.link(name)
+    let tmp = me.link(".$name.new")
+    let _ = (try files.remove_file(tmp))
+    files.symlink(paths.join("releases", version), tmp) catch { e => fail base.within(e, "link $tmp") }
+    files.rename(tmp, link) catch { e => fail base.within(e, "move $tmp to $link") }
+}
+
+/// One `activate` or `rollback` at a time on a prefix: another is
+/// refused while this is held, never waited on. A process started while
+/// it is held holds it too, until its exec: so no test beside these
+/// starts one (crates/box/tests/egress.rs, FIN-1061).
+fn Prefix.lock(me: Prefix) -> files.File needs { os.All } fails { base.Oops } {
+    let f = files.open(me.dir) catch { e => fail base.within(e, "open ${me.dir}") }
+    match (try f.try_lock()) {
+        .Ok(true) => f,
+        .Ok(false) => {
+            f.close()
+            fail base.oops("another activate or rollback is running on ${me.dir}: run this again once it is done")
+        }
+        .Err(e) => {
+            f.close()
+            fail base.within(e, "lock ${me.dir}")
+        }
+    }
+}
+
+/// Writes the engine's list as `ids`, then makes the switches; when
+/// either fails, the list it replaced goes back (`before`), so it
+/// names the releases that are current and previous whatever ends it.
+/// `switches`: each link to change and the version it is to name, in turn.
+priv fn Prefix.switch(me: Prefix, trust: TrustList, before: [str], ids: [str], switches: [(str, str)]) needs { os.All } fails { base.Oops } {
+    if (try me.switched(trust, ids, switches)) is .Err(e) {
+        let _ = (try trust.write(before))
+        fail e
+    }
+}
+
+priv fn Prefix.switched(me: Prefix, trust: TrustList, ids: [str], switches: [(str, str)]) needs { os.All } fails { base.Oops } {
+    trust.write(ids)?
+    for (name, version) in switches {
+        me.point(name, version)?
+    }
+}
+
+/// Makes `release` (verified) the current one, the one it replaces the
+/// previous, the engine's list (`trust`) their images first. What it
+/// says: the change, and whether going back to the one before will be
+/// possible.
+pub fn Prefix.activate(me: Prefix, release: Release, trust: TrustList) -> str needs { os.All } fails { base.Oops } {
+    release.verify()?
+    let lock = me.lock()?
+    defer lock.close()
+    let current = me.named("current")?
+    // a previous release removed by hand (its link left dangling) names
+    // nothing: this activation replaces the link with the current one
+    let previous = base.flat((try me.named("previous")).ok())
+    let before = trusted(current, previous)
+    let switches: Vec<(str, str)> = []
+    if current is .Some(c) {
+        if c.dir == release.dir {
+            me.switch(trust, before, before, switches)?
+            return "${release.manifest.version} is current already"
+        }
+        switches.push(("previous", c.manifest.version.clone()))
+    }
+    switches.push(("current", release.manifest.version.clone()))
+    me.switch(trust, before, trusted(.Some(release.clone()), current), switches)?
+    match current {
+        .None => "${release.manifest.version} is current",
+        .Some(c) => if c.manifest.schema == release.manifest.schema { "${release.manifest.version} is current; ${c.manifest.version} is previous, and `fragment-box rollback` goes back to it" } else { "${release.manifest.version} is current; ${c.manifest.version} is previous, but its schema (${c.manifest.schema}) is not this one's (${release.manifest.schema}): once the box starts on this release, going back is restoring the backup taken before it" },
+    }
+}
+
+/// Makes the previous release current again, and the current one
+/// previous: refused when there is none, or when their schemas differ
+/// (an object that ran the newer steps refuses the older code; restore
+/// the backup taken before the upgrade instead).
+pub fn Prefix.rollback(me: Prefix, trust: TrustList) -> str needs { os.All } fails { base.Oops } {
+    let lock = me.lock()?
+    defer lock.close()
+    let was_current = me.named("current")?
+    let current = was_current ?? fail base.oops("no release is current: nothing to go back from")
+    let was_previous = me.named("previous")?
+    let previous = was_previous ?? fail base.oops("no release is previous: nothing to go back to")
+    if previous.manifest.schema != current.manifest.schema { fail base.oops("${current.manifest.version} is not rolled back to ${previous.manifest.version}: their schemas differ (${current.manifest.schema} and ${previous.manifest.schema}), and the box's objects may have run ${current.manifest.version}'s newer steps, which ${previous.manifest.version}'s code refuses. Restore the backup taken before the upgrade instead") }
+    previous.verify()?
+    // the same two releases, swapped: the same list, written again in
+    // case a release from before lists left it short
+    let ids = trusted(.Some(previous.clone()), .Some(current.clone()))
+    me.switch(trust, ids, ids, [("current", previous.manifest.version.clone()), ("previous", current.manifest.version.clone())])?
+    "${previous.manifest.version} is current again; ${current.manifest.version} is previous"
+}
+

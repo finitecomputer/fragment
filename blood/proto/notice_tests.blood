@@ -1,0 +1,41 @@
+namespace fragment.proto.notice
+
+/// On the wire: what is unknown left out, each action one of its two.
+test "a notice on the wire" {
+    let n = Notice {
+        id: "key_paused:elevenlabs",
+        kind: "key_paused",
+        level: NoticeLevel.Warn,
+        title: "ElevenLabs calls paused",
+        text: .None,
+        detail: .None,
+        until: .Some(Until { at: 60_000, said: "Calls resume" }),
+        actions: [NoticeAction.post("Allow", "/api/computers/computer:aa/key-caps/elevenlabs", js.obj([("from", shape.of(5i64))])), NoticeAction.open("Get help", "mailto:help@example.com")],
+        must_answer: false,
+        image: .None,
+        field: .None,
+        agent: .None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: .None,
+    }
+    let v = shape.of(n)
+    assert v == js.obj([
+            ("id", js.text("key_paused:elevenlabs")),
+            ("kind", js.text("key_paused")),
+            ("level", js.text("warn")),
+            ("title", js.text("ElevenLabs calls paused")),
+            ("until", js.obj([("at", shape.of(60_000i64)), ("said", js.text("Calls resume"))])),
+            ("actions", js.list([js.obj([
+                ("label", js.text("Allow")),
+                ("post", js.text("/api/computers/computer:aa/key-caps/elevenlabs")),
+                ("body", js.obj([("from", shape.of(5i64))])),
+            ]), js.obj([("label", js.text("Get help")), ("open", js.text("mailto:help@example.com"))])])),
+        ])
+    assert shape.read<Notice>(v)? == n
+    let bare: Notice = shape.decode(r#"{"id":"a","kind":"a","level":"info","title":"A"}"#)?
+    assert bare.actions.is_empty() && bare.until.is_none() && bare.text.is_none() && !bare.must_answer
+    let asked = Notice { must_answer: true, ..bare }
+    assert js.at(shape.of(asked), "mustAnswer") == js.yes(true)
+}

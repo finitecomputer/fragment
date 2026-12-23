@@ -1,0 +1,42 @@
+/// Per-target cross-fragment invoke grants (`job.invoke`, FIN-1121): pure
+/// validation and wait-poll scheduling.
+///
+/// A grant lives on the source fragment's Durable Object (`call_grants`),
+/// binding `(target, op)` to the target's life (`target_life`, its npub at
+/// grant time). A grant is what its owner lent the app: whether it goes is
+/// `permit::may_use`'s, as for any lend (FIN-1277). Live membership and role
+/// on the target are enforced by the target fragment itself on every call.
+namespace fragment.core.call_grants
+
+/// Validates a `(target, op)` grant pair for source fragment `source_name`.
+pub fn check_grant_target(source_name: str, target: str, op: str) fails { base.Oops } {
+    if !fragment.proto.valid_fragment_name(target) {
+        fail base.oops("${base.quoted(target)} is not a fragment's name (<label>--<suffix>)")
+    }
+    if target == source_name {
+        fail base.oops("a fragment does not need a grant to call its own operations (use job.call)")
+    }
+    if !fragment.proto.valid_op_name(op) {
+        fail base.oops("${base.quoted(op)} is not a valid operation name (^[a-z][a-z0-9_]{0,63}$)")
+    }
+
+}
+
+/// Maximum number of wait-poll cycles for `job.invoke(..., { wait: true })`.
+pub const INVOKE_WAIT_POLLS_MAX: u32 = 40
+
+/// Next poll delay (in milliseconds) for `job.invoke(..., { wait: true })`
+/// after `waited` polls so far, or `None` once the bounded wait budget is spent.
+/// Gentle ramp: 250ms, 500ms, 500ms, 1000ms, 1000ms, then 2000ms (~73s total).
+pub fn invoke_wait_ms(waited: u32) -> Option<u64> {
+    if waited >= INVOKE_WAIT_POLLS_MAX {
+        return .None
+    }
+    .Some(match waited {
+        0 => 250,
+        n if n >= 1 && n <= 2 => 500,
+        n if n >= 3 && n <= 4 => 1_000,
+        _ => 2_000,
+    })
+}
+

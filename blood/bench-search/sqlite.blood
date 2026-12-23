@@ -1,0 +1,415 @@
+/// SQLite's engines: FTS5 as the brain keeps it (templates/brain/app.mjs)
+/// and as Finite Brain queries it (finite-brain-cli's search.rs), and
+/// vectors as blobs scanned row by row, float32 as Finite Brain stores
+/// them and int8 as a Durable Object would (docs/search-bench.md).
+namespace fragment.bench_search.sqlite
+
+/// The brain's own admission cap: past this, no new page is indexed.
+pub const BRAIN_INDEX_DB_MAX_BYTES: u64 = 12 * 1024 * 1024
+
+/// bm25() weights over (id, path, location, title, ancestry, heading, body).
+pub const BRAIN_WEIGHTS: [f64; 7] = [0.0, 0.0, 2.0, 4.0, 2.0, 3.0, 1.0]
+pub const FBRAIN_WEIGHTS: [f64; 7] = [0.0, 0.0, 3.0, 4.0, 2.0, 2.0, 1.0]
+
+/// What SQLite refused, in its words.
+priv fn said(e: rusqlite.Error) -> base.Oops { base.oops(e.says) }
+
+priv fn open(path: str) -> rusqlite.Connection needs { os.All, rusqlite.Raw } fails { base.Oops } {
+    let _ = try files.remove_file(path)
+    let conn = rusqlite.Connection.open(path) catch { e => fail said(e) }
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;") catch { e => {
+        let _ = try conn.close()
+        fail said(e)
+    } }
+    conn
+}
+
+/// The one number `query` answers.
+priv fn number(conn: rusqlite.Connection, query: str) -> i64 needs { rusqlite.Raw } {
+    base.sure(try conn.query_row(query, []), "a pragma's answer").int(0)
+}
+
+pub fn file_bytes(conn: rusqlite.Connection) -> u64 needs { rusqlite.Raw } {
+    let pages = number(conn, "PRAGMA page_count")
+    let size = number(conn, "PRAGMA page_size")
+    (pages * size).to_u64()
+}
+
+/// `what`, in one transaction of `conn`: kept when it answers true, undone
+/// when it answers false or fails.
+priv fn committed(conn: rusqlite.Connection, move went: Result<bool, rusqlite.Error>) -> bool needs { rusqlite.Raw } fails { base.Oops } {
+    if went is .Ok(true) {
+        conn.execute_batch("COMMIT") catch { e => fail said(e) }
+        return true
+    }
+    let _ = try conn.execute_batch("ROLLBACK")
+    if went is .Err(e) { fail said(e) }
+    false
+}
+
+/// An FTS5 table of sections. `free` it: it keeps a database open.
+pub struct Fts {
+    pub conn: rusqlite.Connection,
+    /// The brain's cap on admitting a new page, when it applies.
+    priv cap: Option<u64>,
+    pub skipped_pages: u64,
+    /// The pages it holds: a page it never held has no rows to delete (an
+    /// FTS5 delete by an unindexed column reads every row).
+    priv indexed: Set<str>,
+    /// Its statements, prepared once (the Rust asks `prepare_cached` for
+    /// each at every use): a row in, and a search by each set of weights.
+    priv ins: rusqlite.Statement,
+    priv by_brain: rusqlite.Statement,
+    priv by_fbrain: rusqlite.Statement,
+}
+
+/// A lexical candidate, with what Finite Brain's rescoring reads.
+priv struct Candidate {
+    priv id: str,
+    priv raw: f64,
+    priv fields: [(str, f64); 5],
+}
+
+/// The search by `weights`, of an expression and a limit.
+priv fn search_by(weights: [f64; 7]) -> str {
+    let w = std.text.join(seq.map(weights, { x => base.decimals(x, 1) }), ", ")
+    "SELECT id, location, title, ancestry, heading, body, bm25(sections, $w) AS score
+                 FROM sections WHERE sections MATCH ? ORDER BY score LIMIT ?"
+}
+
+pub fn Fts.create(path: str, cap: Option<u64>) -> Fts needs { os.All, rusqlite.Raw } fails { base.Oops } {
+    let conn = open(path)?
+    let made = try Fts.over(conn, cap)
+    if made is .Err(_) { let _ = try conn.close() }
+    match move made { .Ok(it) => it, .Err(e) => fail said(e) }
+}
+
+/// The table and its statements, in a database just opened.
+priv fn Fts.over(conn: rusqlite.Connection, cap: Option<u64>) -> Fts needs { rusqlite.Raw } fails { rusqlite.Error } {
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE sections USING fts5(id UNINDEXED, path UNINDEXED, location, title, ancestry, heading, body,
+             tokenize = 'unicode61 remove_diacritics 2')",
+    )?
+    let ins = conn.prepare("INSERT INTO sections (id, path, location, title, ancestry, heading, body) VALUES (?, ?, ?, ?, ?, ?, ?)")?
+    let by_brain = conn.prepare(search_by(BRAIN_WEIGHTS))?
+    let by_fbrain = conn.prepare(search_by(FBRAIN_WEIGHTS))?
+    Fts { conn: conn.clone(), cap, skipped_pages: 0, indexed: Set.new(), ins, by_brain, by_fbrain }
+}
+
+pub fn Fts.free(move me: Fts) needs { rusqlite.Raw } {
+    me.ins.finalize()
+    me.by_brain.finalize()
+    me.by_fbrain.finalize()
+    let _ = try me.conn.close()
+}
+
+/// A page's sections, in, as the brain writes them; false when the
+/// brain's cap keeps the page out.
+pub fn Fts.put_page(mut me: Fts, path: str, sections: [fragment.bench_search.corpus.Section]) -> bool needs { rusqlite.Raw } fails { base.Oops } {
+    let held = me.indexed.contains(path)
+    me.conn.execute_batch("BEGIN DEFERRED") catch { e => fail said(e) }
+    let put = try me.write_page(path, held, sections)
+    if committed(me.conn, put)? {
+        me.indexed.insert(path.clone())
+        return true
+    }
+    me.skipped_pages += 1
+    false
+}
+
+/// `put_page`'s own writes; false when the cap keeps the page out.
+priv fn Fts.write_page(me: Fts, path: str, held: bool, sections: [fragment.bench_search.corpus.Section]) -> bool needs { rusqlite.Raw } fails { rusqlite.Error } {
+    if held {
+        me.conn.execute("DELETE FROM sections WHERE path = ?", [sql.of(path)])?
+    } else if me.cap is .Some(cap) && file_bytes(me.conn) > cap {
+        // the brain's rule: past its cap, a page it never held is not indexed
+        return false
+    }
+    for s in sections {
+        let ancestry = js.raw_of(s.ancestry)
+        me.ins.execute([sql.of(s.id), sql.of(s.path), sql.of(s.path), sql.of(s.title), sql.of(ancestry), sql.of(s.heading.clone() ?? ""), sql.of(s.body)])?
+    }
+    true
+}
+
+pub fn Fts.delete_page(mut me: Fts, path: str) needs { rusqlite.Raw } fails { base.Oops } {
+    let _ = me.indexed.remove(path)
+    let _ = me.conn.execute("DELETE FROM sections WHERE path = ?", [sql.of(path)]) catch { e => fail said(e) }
+}
+
+/// The candidates of `stmt`, one of the table's own searches.
+priv fn matching(stmt: rusqlite.Statement, expr: str, limit: u64) -> Vec<Candidate> needs { rusqlite.Raw } fails { rusqlite.Error } {
+    let out: Vec<Candidate> = []
+    stmt.query([sql.of(expr), sql.of(limit)])?
+    while stmt.next()? is .Some(r) {
+        let ancestry: Vec<str> = js.decode<Vec<str>>(r.get<str>(3)?) ?? []
+        out.push(Candidate {
+            id: r.get<str>(0)?,
+            raw: r.get<f64>(6)?,
+            fields: [
+                (r.get<str>(1)?, FBRAIN_WEIGHTS[2]),
+                (r.get<str>(2)?, FBRAIN_WEIGHTS[3]),
+                (std.text.join(ancestry, " "), FBRAIN_WEIGHTS[4]),
+                (r.get<str>(4)?, FBRAIN_WEIGHTS[5]),
+                (r.get<str>(5)?, FBRAIN_WEIGHTS[6]),
+            ],
+        })
+    }
+    out
+}
+
+/// Their ids.
+priv fn ids_of(stmt: rusqlite.Statement, expr: str, limit: u64) -> Vec<str> needs { rusqlite.Raw } fails { base.Oops } {
+    let found = matching(stmt, expr, limit) catch { e => fail said(e) }
+    found.map({ c => c.id.clone() })
+}
+
+/// The brain's search today: every word, as a word or a word's start.
+pub fn Fts.brain(me: Fts, q: str, limit: u64) -> Vec<str> needs { rusqlite.Raw } fails { base.Oops } {
+    let ws = fragment.bench_search.corpus.words(q)
+    if ws.is_empty() {
+        return []
+    }
+    let expr = std.text.join(ws.map({ w => "${quoted(w)}*" }), " ")
+    ids_of(me.by_brain, expr, limit)?
+}
+
+/// Any of the query's exact tokens, ranked by FTS5's BM25 with `weights`:
+/// the brain's or Finite Brain's.
+pub fn Fts.any(me: Fts, q: str, weights: [f64; 7], limit: u64) -> Vec<str> needs { rusqlite.Raw } fails { base.Oops } {
+    let .Some(expr) = any_tokens(q) else { return [] }
+    if weights == BRAIN_WEIGHTS { return ids_of(me.by_brain, expr, limit)? }
+    assert weights == FBRAIN_WEIGHTS // a table is searched by one of the two
+    ids_of(me.by_fbrain, expr, limit)?
+}
+
+/// Finite Brain's lexical search: any token, FTS5's best `limit` by
+/// its weights, then ranked again by its own BM25 over the corpus.
+pub fn Fts.fbrain(me: Fts, q: str, limit: u64) -> Vec<str> needs { rusqlite.Raw } fails { base.Oops } {
+    let .Some(expr) = any_tokens(q) else { return [] }
+    me.rescored(q, expr, limit) catch { e => fail said(e) }
+}
+
+/// One candidate, scored again.
+@derive(Eq)
+priv struct Rescored {
+    priv score: f64,
+    priv raw: f64,
+    priv id: str,
+}
+
+priv const K1: f64 = 1.2
+priv const B: f64 = 0.75
+
+priv fn Fts.rescored(me: Fts, q: str, expr: str, limit: u64) -> Vec<str> needs { rusqlite.Raw } fails { rusqlite.Error } {
+    let terms: Vec<str> = sorted.Set.of(fbrain_tokens(q)).list()
+    let candidates = matching(me.by_fbrain, expr, limit)?
+    let whole = me
+        .conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(location) * 3.0 + LENGTH(title) * 4.0 + LENGTH(ancestry) * 2.0
+                   + LENGTH(heading) * 2.0 + LENGTH(body)), 0.0) FROM sections",
+            [],
+        )?
+    let docs = whole.get<i64>(0)?
+    let total_len = whole.get<f64>(1)?
+    let df: Vec<f64> = []
+    for t in terms {
+        let n = me.conn.query_row("SELECT COUNT(*) FROM sections WHERE sections MATCH ?", [sql.of(quoted(t))])?.get<i64>(0)?
+        df.push(n.to_f64())
+    }
+    let avg = std.num.max(total_len / std.num.max(docs, 1).to_f64(), 1.0)
+    let scored: Vec<Rescored> = []
+    for c in candidates {
+        let tf: Map<str, f64> = Map.new()
+        let len = 0.0
+        for (value, weight) in c.fields {
+            len += std.text.char_count(value).to_f64() * weight
+            for tok in fbrain_tokens(value) {
+                let was = tf.lookup(tok) ?? 0.0
+                tf.insert(tok.clone(), was + weight)
+            }
+        }
+        let norm = K1 * (1.0 - B + B * len / avg)
+        let score = 0.0
+        for i in 0..terms.len() {
+            let f = tf.lookup(terms[i]) ?? 0.0
+            if f == 0.0 {
+                continue
+            }
+            let idf = (1.0 + (docs.to_f64() - df[i] + 0.5) / (df[i] + 0.5)).ln()
+            score += idf * f * (K1 + 1.0) / (f + norm)
+        }
+        scored.push(Rescored { score, raw: c.raw, id: c.id.clone() })
+    }
+    scored.sort_by({ a, b => nums.total_cmp(b.score, a.score).then(nums.total_cmp(a.raw, b.raw)).then(a.id.cmp(b.id)) })
+    scored.map({ s => s.id.clone() })
+}
+
+/// `text`'s runs of alphanumerics.
+priv fn runs_of(text: str) -> Vec<str> {
+    base.split_where(text, { c => !std.text.is_alphanumeric(c) }).filter({ t => !t.is_empty() })
+}
+
+/// A string of FTS5's.
+priv fn quoted(t: str) -> str { "\"${t.replace("\"", "\"\"")}\"" }
+
+/// Finite Brain's tokens: runs of alphanumerics, lowercased.
+priv fn fbrain_tokens(text: str) -> Vec<str> {
+    runs_of(text).map({ t => base.lower(t) })
+}
+
+/// Finite Brain's FTS5 expression: each token quoted, any of them.
+priv fn any_tokens(q: str) -> Option<str> {
+    let terms = runs_of(q).map({ t => quoted(t) })
+    if !terms.is_empty() { .Some(std.text.join(terms, " OR ")) } else { .None }
+}
+
+/// How a vector is stored: as it is, or one byte a dimension with a scale.
+@derive(Copy, Eq)
+pub enum Storage {
+    F32,
+    I8,
+}
+
+/// A table of vectors. `free` it: it keeps a database open.
+pub struct Vectors {
+    pub conn: rusqlite.Connection,
+    priv storage: Storage,
+    /// Its statements, prepared once: a row in, and every row out.
+    priv ins: rusqlite.Statement,
+    priv all: rusqlite.Statement,
+}
+
+@derive(Eq)
+priv struct Scored { priv v0: f32, priv v1: str }
+
+/// `a.total_cmp(&b)`.
+priv fn order(a: f32, b: f32) -> Ordering { nums.total_cmp(a.to_f64(), b.to_f64()) }
+
+impl Ord for Scored {
+    // a min-heap's order: the weakest on top
+    fn cmp(me: Scored, other: Scored) -> Ordering {
+        order(other.v0, me.v0).then(me.v1.cmp(other.v1))
+    }
+    fn unordered(_v: Scored) -> bool { false }
+}
+
+pub fn quantize(v: [f32]) -> (f32, Vec<u8>) {
+    let max = 0.0f32
+    for x in v { max = std.num.max(max, x.abs()) }
+    let scale = if max > 0.0 { max / 127.0 } else { 1.0f32 }
+    (scale, seq.map(v, { x => (std.num.clamp((x / scale).round(), -127.0f32, 127.0f32).to_i32_sat() & 255).to_u8() }))
+}
+
+pub fn Vectors.create(path: str, storage: Storage) -> Vectors needs { os.All, rusqlite.Raw } fails { base.Oops } {
+    let conn = open(path)?
+    let made = try Vectors.over(conn, storage)
+    if made is .Err(_) { let _ = try conn.close() }
+    match move made { .Ok(it) => it, .Err(e) => fail said(e) }
+}
+
+priv fn Vectors.over(conn: rusqlite.Connection, storage: Storage) -> Vectors needs { rusqlite.Raw } fails { rusqlite.Error } {
+    conn.execute_batch("CREATE TABLE vectors (id TEXT PRIMARY KEY, path TEXT NOT NULL, scale REAL NOT NULL, vector BLOB NOT NULL);
+                            CREATE INDEX vectors_path ON vectors (path);")?
+    let ins = conn.prepare("INSERT INTO vectors VALUES (?, ?, ?, ?)")?
+    let all = conn.prepare("SELECT id, scale, vector FROM vectors")?
+    Vectors { conn: conn.clone(), storage, ins, all }
+}
+
+pub fn Vectors.free(move me: Vectors) needs { rusqlite.Raw } {
+    me.ins.finalize()
+    me.all.finalize()
+    let _ = try me.conn.close()
+}
+
+/// `path`'s rows: each of `sections` with its vector, the one at its place
+/// in `vectors`.
+pub fn Vectors.put_page(mut me: Vectors, path: str, sections: [fragment.bench_search.corpus.Section], vectors: [Vec<f32>]) needs { rusqlite.Raw } fails { base.Oops } {
+    assert sections.len == vectors.len // a vector a section
+    me.conn.execute_batch("BEGIN DEFERRED") catch { e => fail said(e) }
+    let put = try me.write_page(path, sections, vectors)
+    let _ = committed(me.conn, put)?
+}
+
+priv fn Vectors.write_page(me: Vectors, path: str, sections: [fragment.bench_search.corpus.Section], vectors: [Vec<f32>]) -> bool needs { rusqlite.Raw } fails { rusqlite.Error } {
+    me.conn.execute("DELETE FROM vectors WHERE path = ?", [sql.of(path)])?
+    for i in 0..sections.len {
+        let (scale, blob) = match me.storage {
+            .F32 => (1.0f32, fragment.bench_search.embed.to_blob(vectors[i])),
+            .I8 => quantize(vectors[i]),
+        }
+        me.ins.execute([sql.of(sections[i].id), sql.of(sections[i].path), rusqlite.Value.Real(scale.to_f64()), rusqlite.Value.Blob(blob)])?
+    }
+    true
+}
+
+pub fn Vectors.delete_page(mut me: Vectors, path: str) needs { rusqlite.Raw } fails { base.Oops } {
+    let _ = me.conn.execute("DELETE FROM vectors WHERE path = ?", [sql.of(path)]) catch { e => fail said(e) }
+}
+
+/// The dot product of a stored float32 vector and `q`.
+priv fn dot_f32(blob: [u8], q: [f32]) -> f32 {
+    // `iter().sum()` of floats starts at -0.0.
+    let sum = -0.0f32
+    for i in 0..std.num.min(blob.len / 4, q.len) {
+        sum += std.f32.from_bits(std.bytes.load_u32_le(blob, i * 4)) * q[i]
+    }
+    sum
+}
+
+/// And of an int8 one, before its scale.
+priv fn dot_i8(blob: [u8], q: [f32]) -> f32 {
+    // `iter().sum()` of floats starts at -0.0.
+    let sum = -0.0f32
+    for i in 0..std.num.min(blob.len, q.len) {
+        let b = blob[i].to_i32()
+        sum += (if b < 128 { b } else { b - 256 }).to_f32() * q[i]
+    }
+    sum
+}
+
+/// The `limit` nearest by cosine (dot product of unit vectors), read a
+/// row at a time: the corpus is never held in memory.
+pub fn Vectors.nearest(me: Vectors, q: [f32], limit: u64) -> Vec<str> needs { rusqlite.Raw } fails { base.Oops } {
+    let out = me.scan(q, limit) catch { e => fail said(e) }
+    out.sort_by({ a, b => order(b.v0, a.v0).then(a.v1.cmp(b.v1)) })
+    out.map({ s => s.v1.clone() })
+}
+
+priv fn Vectors.scan(me: Vectors, q: [f32], limit: u64) -> Vec<Scored> needs { rusqlite.Raw } fails { rusqlite.Error } {
+    me.all.query([])?
+    let heap = std.BinaryHeap.with_capacity<Scored>(limit + 1)
+    while me.all.next()? is .Some(row) {
+        let score = match row.values[2] {
+            .Blob(blob) => match me.storage {
+                .F32 => dot_f32(blob, q),
+                .I8 => dot_i8(blob, q) * row.get<f64>(1)?.to_f32(),
+            },
+            _ => base.broken("a vector is a BLOB (its table's NOT NULL column)"),
+        }
+        let better = match heap.peek_view() { .Some(w) => score > w.v0, .None => false }
+        if heap.len() < limit || better {
+            heap.push(Scored { v0: score, v1: row.get<str>(0)? })
+            if heap.len() > limit {
+                let _ = heap.pop()
+            }
+        }
+    }
+    heap.into_vec()
+}
+
+/// Reciprocal-rank fusion (1/(k + rank)) of ranked lists of ids.
+pub fn rrf(lists: [Vec<str>], k: f64) -> Vec<str> {
+    let scores: Map<str, f64> = Map.new()
+    for list in lists {
+        for i in 0..list.len() {
+            let was = scores.lookup(list[i]) ?? 0.0
+            scores.insert(list[i].clone(), was + 1.0 / (k + (i + 1).to_f64()))
+        }
+    }
+    let out: Vec<(str, f64)> = []
+    scores.for_each({ id, score => out.push((id.clone(), score)) })
+    out.sort_by({ a, b => nums.total_cmp(b.1, a.1).then(a.0.cmp(b.0)) })
+    out.map({ pair => pair.0.clone() })
+}

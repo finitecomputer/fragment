@@ -1,0 +1,41 @@
+/// The clock, chance, and what an app shows of bytes.
+namespace app
+
+/// The time, in milliseconds since 1970.
+pub fn now() -> i64 needs { Host } {
+    Host.now().to_i64()
+}
+
+/// A random UUID (`crypto.randomUUID()`).
+pub fn uuid() -> str needs { Host } fails { base.Oops } {
+    read_of<str>(Host.call("uuid", "[]"))?
+}
+
+/// `n` random bytes, from the platform's cryptographic source.
+pub fn random(n: u64) -> Vec<u8> needs { Host } {
+    let out: Vec<u8> = std.Vec.filled(n, 0u8)
+    Host.random(mut out)
+    out
+}
+
+/// A line in the app's log.
+pub fn log(says: str) needs { Host } {
+    Host.console(says)
+}
+
+/// The SHA-256 of these bytes, in lowercase hex.
+@inline(never)
+pub fn sha256(bytes: [u8]) -> str { hex(std.slice.to_vec(std.crypto.sha256(bytes))) }
+
+/// Bytes in lowercase hex. (`std.text.to_hex` is made for long ones, and is
+/// 4 KB of module.)
+pub fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let (hi, lo) = ((b >> 4).to_u64(), (b & 15).to_u64())
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}

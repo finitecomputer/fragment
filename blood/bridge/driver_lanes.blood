@@ -1,0 +1,737 @@
+//! Each fragment's posts, claims and drafts, in order (driver.rs, "lanes").
+namespace fragment.bridge.driver
+
+// ---- lanes: each fragment's posts, claims and drafts, in order ----
+
+/// What their app is told of a card answered on the agent's computer
+/// (`for_simplex`), in place of its words.
+const COMPUTER_CARD: str = "I need something from you on a card in our chat. Type it there, not here: from there it goes to your computer alone."
+
+/// What of a record an agent posts in its owner's SimpleX chat goes to
+/// their SimpleX app (the caller's to say it is that chat), its files beside
+/// it (simplex/run.rs, `Handle::reply`): a message of its own (a reply;
+/// something it says with no turn running), its text and its files, unless
+/// it is interim (the model's words before a tool call stay in the chat, as
+/// its push leaves them out: docs/chat-records.md, "Push"; a turn may
+/// narrate 200 of them, each a notification on the phone); and a card's
+/// question, its choices named, since a card shows only in the chat.
+/// Nothing else (a relayed message, the owner's own, is the phone's
+/// already).
+fn for_simplex(channel: str, body: std.json.Value, files: u64) -> Option<str> {
+    let text = (js.at(body, "text").as_str() ?? "")
+    if channel == fragment.bridge.records.CHAT {
+        return if !js.is_true(body, "interim") && body.get_view("relayed").is_none() && (!base.trim(text).is_empty() || files > 0) { .Some(text.clone()) } else { .None }
+    }
+    if channel != fragment.bridge.records.WORK || js.word(body, "kind") != "turn.prompt" {
+        return .None
+    }
+    let options = js.array(js.at(body, "options"))?
+    // an option answered on the agent's computer (a sign-in's code)
+    // is never asked for in their app, nor the card's words sent
+    // (written for the card, they say to paste it "here"): typed
+    // there, it would be a message kept in the chat and no answer
+    // (`Prompt::words` leaves it out), so they are told to answer
+    // it on its card in the chat, which sends it to the computer alone
+    if options.any({ o => js.is_true(o, "computer") }) {
+        return .Some(COMPUTER_CARD)
+    }
+    let words = options.any({ o => js.is_true(o, "words") })
+    let labels: Vec<str> = seq.filter_map(options, { o => if js.is_true(o, "words") { .None } else { js.at(o, "label").as_str().map({ move l => l.clone() }) } })
+    // the owner's next message answers a card that takes words (engine.rs `told`)
+    let how = match (words, labels.is_empty()) {
+        (true, true) => "",
+        (true, false) => "\n\n(Answer with one of: ${std.text.join(labels, ", ")}, or in your own words.)",
+        (false, _) => "\n\n(This one needs a button: answer it in our chat.)",
+    }
+    .Some("$text$how")
+}
+
+enum Job {
+    /// `relay`: what of it goes to the owner's SimpleX app once posted, for
+    /// a post in its owner's SimpleX chat (`for_simplex`), with its files.
+    /// `answers`: its turn answers an ask, and its files go with that
+    /// answer (`Answer`).
+    Post { agent: str, channel: str, id: str, body: std.json.Value, files: Vec<fragment.bridge.runtime.LocalFile>, relay: Option<str>, answers: bool, pins: fragment.bridge.scratch.InUse },
+    /// A turn's `turn.start` on `work`, whose answer the engine waits for.
+    Claim { agent: str, turn: str, id: str, body: std.json.Value },
+    /// A live card answer's closure on `work`, whose answer the engine
+    /// waits for before the runtime has the answer.
+    Fence { agent: str, turn: str, prompt: str, id: str, body: std.json.Value },
+    /// One of a turn's last records (on `work`, or an answer on `tasks`):
+    /// the engine hears when the lane is done with it.
+    Owed { agent: str, channel: str, turn: str, id: str, body: std.json.Value },
+    /// An asked turn's answer, in its question's chat's lane, so it goes
+    /// after the turn's replies there: it takes their files (the blobs this
+    /// lane uploaded for them, which its asker reads from this chat), then
+    /// goes to its asker's lane (`to`) as the turn's last record, `Owed`.
+    Answer { agent: str, to: str, turn: str, id: str, body: std.json.Value },
+    Draft { agent: str, turn: str, text: Option<str> },
+}
+
+/// The turn a job is of (a post's, by its body: a reply's, a step's).
+fn Job.turn(me: Job) -> Option<str> {
+    match me {
+        .Post { body, .. } => js.at(body, "turn").as_str().map({ move t => t.clone() }),
+        .Claim { turn, .. } | .Fence { turn, .. } | .Owed { turn, .. } | .Answer { turn, .. } | .Draft { turn, .. } => .Some(turn.clone()),
+    }
+}
+
+/// A fragment's lane: its jobs, and where it is with them. The Rust's is a
+/// task for each fragment ever posted to, for the bridge's life, which
+/// waits there for its next job, for a draft's interval and for a backoff.
+/// Here a lane holds a thread only while it has something to do (`Cx.work`,
+/// an errand): what it keeps between its jobs, and the job it waits in the
+/// middle of, stay here (`Mind`), and it is run again as a job comes
+/// (`Cx.push`), or when it is due (`Cx.lane_clock`).
+struct Lane { at: std.sync.Shared<std.sync.Mutex<LaneNow>> }
+
+struct LaneNow {
+    queue: Vec<Job>,
+    /// It is run, or about to be: what comes meanwhile it finds itself.
+    runs: bool,
+    /// It waits until then, in the middle of a job.
+    until: Option<u64>,
+    /// And is run at any job that comes meanwhile: it waits out a draft's
+    /// interval, which one of the same turn makes moot.
+    stirs: bool,
+    mind: Mind,
+}
+
+/// What a lane keeps between its jobs, and through its waits.
+struct Mind {
+    /// When each turn's draft was last said.
+    drafted: sorted.Map<str, u64>,
+    /// the files this lane attached to asked turns' replies, by turn, until
+    /// their answer takes them (`Job::Answer`); at most as many turns as are
+    /// open, the oldest let go
+    answer_files: Vec<(str, Vec<fragment.bridge.records.AttachmentRef>)>,
+    /// The job it waits in the middle of.
+    held: Option<(Job, Tries)>,
+}
+
+fn Mind.new() -> Mind {
+    Mind { drafted: sorted.Map.new(), answer_files: [], held: .None }
+}
+
+fn Lane.new() -> Lane {
+    Lane { at: std.sync.Shared.new_mutex(LaneNow { queue: [], runs: false, until: .None, stirs: false, mind: Mind.new() }) }
+}
+
+fn Lane.share(me: Lane) -> Lane {
+    Lane { at: me.at.share() }
+}
+
+fn Lane.free(move me: Lane) {
+    let Lane { at } = move me
+    std.sync.Shared.release_mutex(move at)
+}
+
+/// The job behind its others; whether the lane is to be run for it.
+fn Lane.add(me: Lane, job: Job) -> bool {
+    let (fits, starts) = me.at.with_mutex({ mut l => {
+        // A lane this long is a platform that stopped answering; the
+        // oldest drafts go first (the next carries the whole text).
+        if l.queue.len() >= fragment.bridge.limits.LANE_MAX && l.queue.find_index({ j => j is .Draft { .. } }) is .Some(i) {
+            let _ = try l.queue.remove(i)
+        }
+        let fits = l.queue.len() < fragment.bridge.limits.LANE_MAX
+        let starts = fits && !l.runs && (l.until.is_none() || l.stirs)
+        if fits {
+            l.queue.push(job.clone())
+        }
+        if starts {
+            l.runs = true
+        }
+        (fits, starts)
+    } })
+    if !fits {
+        base.broken<()>("a fragment's lane holds at most ${fragment.bridge.limits.LANE_MAX} posts")
+    }
+    starts
+}
+
+/// Its next job. A draft a later draft of the same turn replaces is
+/// skipped.
+fn Lane.next(me: Lane) -> Option<Job> {
+    me.at.with_mutex({ mut l => next_of(mut l.queue) })
+}
+
+priv fn next_of(mut q: Vec<Job>) -> Option<Job> {
+    // bounded: each pass takes one
+    while !q.is_empty() {
+        let job = (try q.remove(0)).ok() ?? return .None
+        if job is .Draft { turn, text: .Some(_), .. } && drafts_of(q, turn) {
+            continue
+        }
+        return .Some(job)
+    }
+    .None
+}
+
+priv fn drafts_of(q: [Job], of: str) -> bool {
+    q.any({ j => j is .Draft { turn, .. } && turn == of })
+}
+
+/// Whether more of the turn is behind.
+priv fn Lane.has(me: Lane, of: str) -> bool {
+    me.at.with_mutex({ mut l => jobs_of(l.queue, of) })
+}
+
+priv fn jobs_of(q: [Job], of: str) -> bool {
+    q.any({ j => (j.turn() ?? "") == of && j.turn().is_some() })
+}
+
+/// Whether a newer draft of the turn is behind.
+priv fn Lane.has_draft(me: Lane, of: str) -> bool {
+    me.at.with_mutex({ mut l => drafts_of(l.queue, of) })
+}
+
+/// Its mind, as a run of it begins.
+priv fn Lane.takes(me: Lane) -> Mind {
+    me.at.with_mutex({ mut l => {
+        l.until = .None
+        std.mem.replace(mut l.mind, Mind.new())
+    } })
+}
+
+/// Its run over, its mind kept: false when a job came since it looked,
+/// and it runs on.
+priv fn Lane.rests(me: Lane, mind: Mind) -> bool {
+    me.at.with_mutex({ mut l => {
+        if !l.queue.is_empty() {
+            return false
+        }
+        l.mind = mind.clone()
+        l.runs = false
+        true
+    } })
+}
+
+/// Its run over until then, its mind kept; `of`: unless more of that turn
+/// is behind (one that came since it looked), and it runs on.
+priv fn Lane.waits(me: Lane, mind: Mind, until: u64, of: Option<str>) -> bool {
+    me.at.with_mutex({ mut l => {
+        if of is .Some(turn) && jobs_of(l.queue, turn) {
+            return false
+        }
+        l.mind = mind.clone()
+        l.until = .Some(until)
+        l.stirs = of.is_some()
+        l.runs = false
+        true
+    } })
+}
+
+/// Whether what it waited for is over by `now`, and it is to be run.
+priv fn Lane.due(me: Lane, now: u64) -> bool {
+    me.at.with_mutex({ mut l => {
+        let due = !l.runs && (l.until is .Some(u) && u <= now)
+        if due {
+            l.runs = true
+        }
+        due
+    } })
+}
+
+/// The lanes, each fragment's by its name. What one needs beside its jobs:
+/// where claims' answers go (`Cx.inbox`), the hold that stops them, and the
+/// count of claims in flight (a try between its look at the hold and its
+/// answer), which the bridge's answer to a hold waits on; and where a
+/// SimpleX turn's posted reply goes (none without SimpleX).
+struct Lanes {
+    all: chan.Lock<Vec<(str, Lane)>>,
+    /// Those that wait, and until when (`Cx.lane_clock`).
+    waiting: std.sync.Mutex<Vec<(u64, str)>>,
+    more: chan.Bell,
+}
+
+fn Lanes.new() -> Lanes {
+    Lanes { all: chan.Lock.new(Vec.new_linear<(str, Lane)>()), waiting: std.sync.Mutex.new<Vec<(u64, str)>>([]), more: chan.Bell.new() }
+}
+
+fn Lanes.free(move me: Lanes) {
+    let Lanes { all, waiting, more } = move me
+    all.free_with({ move v => v.drain_with({ move pair => { let (_, l) = move pair; l.free() } }) })
+    let _ = waiting.into_inner()
+    more.free()
+}
+
+/// The fragment's lane, made when it has none.
+priv fn Lanes.of(me: Lanes, frag: str) -> Lane {
+    let all = me.all.lent()
+    let at: Option<u64> = .None
+    for i in 0..all.len_linear() {
+        if all[i].0 == frag {
+            at = .Some(i)
+        }
+    }
+    let i = at ?? all.len_linear()
+    if at.is_none() {
+        all.push_linear((frag.clone(), Lane.new()))
+    }
+    let lane = all[i].1.share()
+    me.all.back(move all)
+    lane
+}
+
+/// The job into the fragment's lane, which is run when it rests.
+fn Cx.push(me: Cx, frag: str, job: Job) needs { bridge.All } {
+    let lane = me.lanes.of(frag)
+    if lane.add(job) {
+        me.errand(.Lane { frag: frag.clone(), lane: move lane })
+    } else {
+        lane.free()
+    }
+}
+
+/// Runs each lane that waits (`Lane.waits`) once it is due: the waits of
+/// them all, in one task.
+fn Cx.lane_clock(me: Cx) needs { bridge.All } {
+    // bounded by the bridge's life: one look a pass
+    loop {
+        let now = clock.now()
+        let due: Vec<str> = []
+        let next = clock.NEVER
+        me.lanes.waiting.with({ mut v => {
+            for (until, frag) in v {
+                if until <= now { due.push(frag.clone()) } else { next = std.num.min(next, until) }
+            }
+            v = seq.keep(v, { x => x.0 > now })
+        } })
+        for frag in due {
+            let lane = me.lanes.of(frag)
+            if lane.due(now) {
+                me.errand(.Lane { frag: frag.clone(), lane: move lane })
+            } else {
+                lane.free()
+            }
+        }
+        let on = task.select({ mut w => if me.stop.is(true, w) { .Some(false) } else if me.lanes.more.poll(w) || (next != clock.NEVER && w.at(next)) { .Some(true) } else { .None } })
+        if on != .Some(true) {
+            return
+        }
+    }
+}
+
+/// What a job of a lane came to for now.
+priv enum Step {
+    Done,
+    /// It waits until then; `of`: more of that turn ends its wait.
+    Waits { until: u64, of: Option<str> },
+}
+
+/// A fragment's lane, run: its jobs in order, each post retried until the
+/// platform takes it (its id makes a retry the same record), until it has
+/// none, or waits in the middle of one.
+fn Cx.work(me: Cx, frag: str, lane: Lane) needs { bridge.All } {
+    let mind = lane.takes()
+    // bounded by its jobs: one, or one try of one, a pass
+    loop {
+        let (job, tries) = if mind.held is .Some(held) { held.clone() } else {
+            let .Some(job) = lane.next() else {
+                if lane.rests(mind) {
+                    return
+                }
+                continue
+            }
+            (job, Tries.new())
+        }
+        mind.held = .None
+        match me.step(frag, lane, mut mind, job, mut tries) {
+            .Done => {}
+            .Waits { until, of } => {
+                mind.held = .Some((job, tries))
+                if lane.waits(mind, until, of) {
+                    me.lanes.waiting.with({ mut v => { v.push((until, frag.clone())) } })
+                    me.lanes.more.ring()
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// One job of a lane, or one try of it.
+priv fn Cx.step(me: Cx, frag: str, lane: Lane, mut mind: Mind, job: Job, mut tries: Tries) -> Step needs { bridge.All } {
+    match job {
+        .Draft { agent, turn, text } => {
+            if text.is_some() {
+                // Within its interval it waits, unless its turn has more
+                // behind it (a newer draft, or its reply or its end):
+                // then it is moot, and waiting would hold that behind it
+                // (a reply waited up to the interval so, and an ask's
+                // answer, in its asker's lane, overtook it).
+                if mind.drafted.get(turn) is .Some(t) {
+                    let until = t + os.ms(fragment.bridge.limits.DRAFT_INTERVAL_MS)
+                    if clock.now() < until {
+                        return if lane.has(turn) { .Done } else { .Waits { until, of: .Some(turn.clone()) } }
+                    }
+                    // the interval out, a newer draft of its turn still goes first
+                    if lane.has_draft(turn) {
+                        return .Done
+                    }
+                }
+                let _ = mind.drafted.insert(turn.clone(), clock.now())
+            } else {
+                let _ = mind.drafted.remove(turn)
+            }
+            if (try me.api.draft(agent, frag, fragment.bridge.records.CHAT, turn, text)) is .Err(e) && !fragment.bridge.api.rate_limited(e) {
+                fragment.bridge.log.event("draft.failed", js.obj([("fragment", js.of(frag)), ("turn", js.of(turn)), ("error", js.of("$e"))]))
+            }
+        }
+        .Post { agent, channel, id, body, files, relay, answers, pins } => {
+            let turn = js.at(body, "turn").as_str().map({ move t => t.clone() })
+            // what goes back over SimpleX goes only once it is on the chat
+            let .Some((sent, refs, _)) = tries.post(me.api, frag, agent, channel, id, body, files, .None, fragment.bridge.limits.POST_TRIES_MAX) else { return tries.again() }
+            if relay is .Some(text) && sent.on_chat() && me.simplex is .Some(sx) {
+                sx.reply(agent, text, files)
+            }
+            // its files are its own no more
+            let done = pins.clone()
+            done.drop()
+            if answers && sent == Sent.Posted && !refs.is_empty() && turn is .Some(turn) {
+                if mind.answer_files.find_index({ kept => kept.0 == turn }) is .Some(i) {
+                    mind.answer_files[i].1.append_cloned(refs)
+                } else {
+                    if mind.answer_files.len() >= fragment.bridge.limits.TURNS_OPEN_MAX {
+                        let _ = try mind.answer_files.remove(0)
+                    }
+                    mind.answer_files.push((turn, refs))
+                }
+            }
+        }
+        .Answer { agent, to, turn, id, body } => {
+            let body = body.clone()
+            // the files of its turn's replies, all posted before it in
+            // this lane: its asker reads them from this chat, as itself
+            if mind.answer_files.find_index({ kept => kept.0 == turn }) is .Some(i) {
+                let (_, refs) = base.sure((try mind.answer_files.remove(i)), "found")
+                refs.truncate(fragment.bridge.limits.ATTACHMENTS_MAX)
+                fragment.bridge.log.event("answer.files", js.obj([("turn", js.of(turn)), ("files", js.of(refs.len()))]))
+                js.put(mut body, "files", js.of(refs))
+            }
+            me.push(to, .Owed { agent: agent.clone(), channel: fragment.bridge.records.TASKS, turn: turn.clone(), id: id.clone(), body })
+        }
+        .Owed { agent, channel, turn, id, body } => {
+            // Done (answered, or given up after its tries) unless the
+            // bridge is stopping: then the turn keeps owing it, and the
+            // next life posts it again. An answer (on `tasks`) is never
+            // given up: it is its question's only delivery, so it is
+            // tried until the platform answers it.
+            let most = if channel == fragment.bridge.records.TASKS { std.u32.MAX } else { fragment.bridge.limits.POST_TRIES_MAX }
+            let .Some((sent, _, _)) = tries.post(me.api, frag, agent, channel, id, body, [], .None, most) else { return tries.again() }
+            if sent.ended() {
+                let _ = me.inbox.send(.Input(.Posted { turn: turn.clone(), id: id.clone(), kept: sent == Sent.Posted }))
+            }
+        }
+        .Claim { agent, turn, id, body } => {
+            let .Some(answer) = me.claim(frag, agent, id, body, true, mut tries) else { return tries.again() }
+            // A closed inbox is an engine that has stopped.
+            let _ = me.inbox.send(.Input(.Claimed { turn: turn.clone(), answer }))
+        }
+        .Fence { agent, turn, prompt, id, body } => {
+            // an answer's record, not a turn's claim: posted whatever
+            // the hold, so a sleep under way loses no answer given
+            let .Some(answer) = me.claim(frag, agent, id, body, false, mut tries) else { return tries.again() }
+            let _ = me.inbox.send(.Input(.Fenced { turn: turn.clone(), prompt: prompt.clone(), answer }))
+        }
+    }
+    .Done
+}
+
+/// One claim's try in flight, counted until it is answered (the Rust's
+/// `Flight`, dropped).
+priv fn Cx.try_claim(me: Cx, frag: str, agent: str, id: str, body: std.json.Value, holds: bool) -> Option<Result<fragment.bridge.api.Posted, fragment.bridge.api.ApiError>> needs { bridge.All } {
+    if !holds {
+        return .Some(try me.api.post(agent, frag, fragment.bridge.records.WORK, id, body))
+    }
+    let before = me.claims_in_flight.fetch_add(1, .SeqCst)
+    assert before < fragment.bridge.limits.TURNS_OPEN_MAX // a claim in flight is one of an open turn
+    let answered: Option<Result<fragment.bridge.api.Posted, fragment.bridge.api.ApiError>> = if fragment.bridge.marker.held(me.cfg.hold) { .None } else { .Some(try me.api.post(agent, frag, fragment.bridge.records.WORK, id, body)) }
+    let before = me.claims_in_flight.fetch_sub(1, .SeqCst)
+    assert before > 0 // a claim in flight is counted once
+    answered
+}
+
+/// A turn's claim, posted unless the computer is held (looked at before
+/// each try, so a hold made while a try waits stops the next): the
+/// platform's answer, or none. Each try is in flight from its look at the
+/// hold to its answer, so the bridge never says `held` with one out. With
+/// no `holds`, a post whose answer the engine waits for all the same, the
+/// hold aside (a live answer's closure: `Job::Fence`). One try of it: none,
+/// it is to be tried again after a wait (a bridge that stops meanwhile
+/// leaves it unanswered).
+fn Cx.claim(me: Cx, frag: str, agent: str, id: str, body: std.json.Value, holds: bool, mut tries: Tries) -> Option<fragment.bridge.engine.ClaimAnswer> needs { bridge.All } {
+    let attempt = tries.begun()
+    assert attempt <= fragment.bridge.limits.POST_TRIES_MAX // the last try answers
+    match me.try_claim(frag, agent, id, body, holds) {
+        .None => {
+            fragment.bridge.log.event("claim.held", js.obj([("fragment", js.of(frag)), ("id", js.of(id)), ("hold", js.of(me.cfg.hold))]))
+            .Some(.Unanswered)
+        }
+        .Some(.Ok(posted)) => {
+            fragment.bridge.log.event("claimed", js.obj([
+                ("fragment", js.of(frag)),
+                ("id", js.of(id)),
+                ("replayed", js.yes(posted.replayed)),
+                ("seq", js.of(posted.seq)),
+                ("attempt", js.of(attempt)),
+            ]))
+            .Some(.Ours { seq: posted.seq })
+        }
+        .Some(.Err(e)) => {
+            if e.status() == .Some(409) {
+                fragment.bridge.log.event("claim.taken", js.obj([("fragment", js.of(frag)), ("id", js.of(id)), ("why", js.text("another life's claim holds the id"))]))
+                return .Some(.Theirs)
+            }
+            if e.gone() {
+                // Not the agent's to post in (it left, or is held below
+                // editor): an answer, and asking again changes nothing.
+                fragment.bridge.log.event("claim.refused", js.obj([("fragment", js.of(frag)), ("id", js.of(id)), ("error", js.of("$e"))]))
+                return .Some(.Refused)
+            }
+            if e.retryable() && attempt < fragment.bridge.limits.POST_TRIES_MAX {
+                fragment.bridge.log.event("claim.retry", js.obj([("fragment", js.of(frag)), ("id", js.of(id)), ("attempt", js.of(attempt)), ("error", js.of("$e"))]))
+                return .None
+            }
+            // Out of tries, or an answer that is none of the above:
+            // nothing is known, so it fails closed. The engine claims it
+            // again at its next tick.
+            fragment.bridge.log.event("claim.unanswered", js.obj([("fragment", js.of(frag)), ("id", js.of(id)), ("error", js.of("$e"))]))
+            .Some(.Unanswered)
+        }
+    }
+}
+
+/// `work` back from its tail to where `turn` starts.
+priv fn cut_work(api: fragment.bridge.api.Api, frag: str, agent: str, me: str, turn: str) -> Vec<fragment.bridge.records.Record> needs { bridge.All } fails { fragment.bridge.history.Unavailable } {
+    let budget: fragment.bridge.history.Budget = std.Default.default()
+    let _ = budget.request()?
+    let tail = tail_of(api, agent, frag, fragment.bridge.records.WORK)?
+    let (work, _) = read_back(api, agent, frag, fragment.bridge.records.WORK, tail.saturating_add(1), { rs => starts(rs, me, turn) }, mut budget)?
+    work
+}
+
+/// Whether another life's cut turn `turn` waited on its person as that
+/// life left it (`note::waited`), from `fragment`'s `work` back from its
+/// tail to the turn's start: at most one `Budget`, within
+/// `NOTE_READ_MS_MAX` (a note's bound), which bounds how long its chat
+/// claims nothing (engine.rs, `settling`). One that does not read, or not
+/// in time, is taken as not waiting, and its turn is continued as before.
+fn cut_waited(api: fragment.bridge.api.Api, frag: str, agent: str, me: str, turn: str) -> bool needs { bridge.All } {
+    let read = try { with_timeout(std.time.nanos(os.ms(fragment.bridge.limits.NOTE_READ_MS_MAX))) { try cut_work(api, frag, agent, me, turn) } }
+    match read {
+        .Ok(.Ok(work)) => {
+            let waited = fragment.bridge.note.waited(work, me, turn)
+            fragment.bridge.log.event("cut.read", js.obj([("fragment", js.of(frag)), ("turn", js.of(turn)), ("waited", js.yes(waited))]))
+            waited
+        }
+        .Ok(.Err(e)) => {
+            fragment.bridge.log.event("cut.unread", js.obj([("fragment", js.of(frag)), ("turn", js.of(turn)), ("error", js.of(e.why()))]))
+            false
+        }
+        .Err(_) => {
+            fragment.bridge.log.event("cut.unread", js.obj([
+                ("fragment", js.of(frag)),
+                ("turn", js.of(turn)),
+                ("error", js.of("no answer in ${fragment.bridge.limits.NOTE_READ_MS_MAX} ms")),
+            ]))
+            false
+        }
+    }
+}
+
+/// How a post ended: on the chat (this try's, or an earlier life's under
+/// its id), refused for good (out of tries, or no longer the agent's to
+/// post in), or not ended, the bridge stopping first.
+@derive(Copy, Eq)
+pub enum Sent {
+    /// Appended, or a replay of this body: the platform holds it as ours.
+    Posted,
+    /// Another life's under the same id (409): on the chat, not this life's.
+    Taken,
+    Refused,
+    Stopped,
+}
+
+/// Done with, either way: what a turn's owed records wait for.
+pub fn Sent.ended(move me: Sent) -> bool {
+    me != Sent.Stopped
+}
+
+/// The id is on the chat, this life's body or another's.
+pub fn Sent.on_chat(move me: Sent) -> bool {
+    me == Sent.Posted || me == Sent.Taken
+}
+
+/// A post, tried until the platform answers it, or `tries` times on a
+/// transport error, 429 or 5xx (a jittered backoff between: lesson 5), or
+/// refused at once. A relayed record is signed by its `door` at each try,
+/// its files' refs in it (simplex/door.rs).
+pub fn post(api: fragment.bridge.api.Api, frag: str, agent: str, channel: str, id: str, body: std.json.Value, files: [fragment.bridge.runtime.LocalFile], door: Option<fragment.bridge.simplex.door.Key>, tries: u32, stop: chan.Watch<bool>) -> Sent needs { bridge.All } {
+    post_seq(api, frag, agent, channel, id, body, files, door, tries, stop).0
+}
+
+/// `post`, and the record's seq on its channel when `Posted`: what a
+/// SimpleX link shows its agent working on is named by it (simplex/link.rs).
+pub fn post_seq(api: fragment.bridge.api.Api, frag: str, agent: str, channel: str, id: str, body: std.json.Value, files: [fragment.bridge.runtime.LocalFile], door: Option<fragment.bridge.simplex.door.Key>, tries: u32, stop: chan.Watch<bool>) -> (Sent, Option<u64>) needs { bridge.All } {
+    let (sent, _, seq) = post_attached(api, frag, agent, channel, id, body, files, door, tries, stop)
+    (sent, seq)
+}
+
+/// `post`, the refs its files went as on the record posted (none when it
+/// was not posted, or they were refused), and its seq (when `Posted`).
+fn post_attached(api: fragment.bridge.api.Api, frag: str, agent: str, channel: str, id: str, body: std.json.Value, files: [fragment.bridge.runtime.LocalFile], door: Option<fragment.bridge.simplex.door.Key>, tries: u32, stop: chan.Watch<bool>) -> (Sent, Vec<fragment.bridge.records.AttachmentRef>, Option<u64>) needs { bridge.All } {
+    assert tries >= 1 // a post is tried
+    let its = Tries.new()
+    // bounded by `tries`
+    loop {
+        if its.post(api, frag, agent, channel, id, body, files, door, tries) is .Some(ended) {
+            return ended
+        }
+        if !its.backoff.wait(stop) {
+            return (Sent.Stopped, [], .None)
+        }
+    }
+}
+
+/// A post's tries, or a claim's, so far: what one knows of those before it.
+struct Tries {
+    attempt: u32,
+    backoff: fragment.bridge.net.Backoff,
+    /// The post's body as a try before left it (a file it could not attach
+    /// said in it: `say_unattached`).
+    body: Option<std.json.Value>,
+    /// its files refused here (an agent that is a viewer of a connector's
+    /// chat may post there, not upload; a file past what the platform takes
+    /// through the egress, 413): its words go alone, saying so
+    files_refused: bool,
+    /// its files, once uploaded: a retried post sends their refs again,
+    /// never the bytes (a file may be 256 MiB)
+    /// (the files stay in their scratch while their caller holds them: `LocalFile::pin`)
+    done: Option<Vec<fragment.bridge.records.AttachmentRef>>,
+}
+
+fn Tries.new() -> Tries {
+    Tries { attempt: 0, backoff: std.Default.default(), body: .None, files_refused: false, done: .None }
+}
+
+/// One more begun: which it is, from 1.
+priv fn Tries.begun(mut me: Tries) -> u32 {
+    me.attempt += 1
+    me.attempt
+}
+
+/// Its next try, after a wait.
+priv fn Tries.again(mut me: Tries) -> Step needs { bridge.All } {
+    .Waits { until: clock.after(os.ms(me.backoff.next_ms())), of: .None }
+}
+
+/// One try of a post, of `tries`: how it ended, or none when it is to be
+/// tried again after a wait.
+priv fn Tries.post(mut me: Tries, api: fragment.bridge.api.Api, frag: str, agent: str, channel: str, id: str, was: std.json.Value, files: [fragment.bridge.runtime.LocalFile], door: Option<fragment.bridge.simplex.door.Key>, tries: u32) -> Option<(Sent, Vec<fragment.bridge.records.AttachmentRef>, Option<u64>)> needs { bridge.All } {
+    let attempt = me.begun()
+    let body = me.body ?? was.clone()
+    let uploading: Result<Vec<fragment.bridge.records.AttachmentRef>, fragment.bridge.api.ApiError> = if me.files_refused { .Ok([]) } else { match me.done {
+        .Some(refs) => .Ok(refs.clone()),
+        .None => match (try upload(api, frag, agent, files)) {
+            // a file that could not be read goes unattached, never
+            // unsaid (once: a retry sends the same record)
+            .Ok((refs, unread)) => {
+                if unread > 0 {
+                    let which = if unread == 1 && files.len() == 1 { "Its file" } else if unread == files.len() { "Its files" } else { "$unread of its files" }
+                    say_unattached(mut body, "$which could not be attached.")
+                }
+                .Ok(refs)
+            }
+            .Err(e) => .Err(e),
+        },
+    } }
+    if uploading is .Err(e) && (e.status() == .Some(403) || e.status() == .Some(413)) && !files.is_empty() {
+        fragment.bridge.log.event("upload.refused", js.obj([
+            ("fragment", js.of(frag)),
+            ("channel", js.of(channel)),
+            ("id", js.of(id)),
+            ("files", js.of(files.len())),
+            ("status", js.of(e.status())),
+        ]))
+        me.files_refused = true
+        let which = if files.len() == 1 { "Its file" } else { "Its files" }
+        say_unattached(mut body, "$which could not be attached here.")
+        uploading = .Ok([])
+    }
+    let attached: Vec<fragment.bridge.records.AttachmentRef> = []
+    let result: Result<fragment.bridge.api.Posted, fragment.bridge.api.ApiError> = match uploading {
+        .Ok(refs) => {
+            me.done = .Some(refs.clone())
+            if !refs.is_empty() {
+                js.put(mut body, "attachments", js.of(refs))
+            }
+            attached = refs.clone()
+            if door is .Some(door) {
+                door.seal(mut body, frag, channel, id, fragment.bridge.log.now_ms().to_i64())
+            }
+            try api.post(agent, frag, channel, id, body)
+        }
+        .Err(e) => .Err(e.clone()),
+    }
+    me.body = .Some(body.clone())
+    match result {
+        .Ok(posted) => {
+            fragment.bridge.log.event("posted", js.obj([
+                ("fragment", js.of(frag)),
+                ("channel", js.of(channel)),
+                ("id", js.of(id)),
+                ("replayed", js.yes(posted.replayed)),
+                ("attempt", js.of(attempt)),
+            ]))
+            .Some((Sent.Posted, attached, posted.seq))
+        }
+        .Err(e) => {
+            if e.retryable() && attempt < tries {
+                fragment.bridge.log.event("post.retry", js.obj([("fragment", js.of(frag)), ("id", js.of(id)), ("attempt", js.of(attempt)), ("error", js.of("$e"))]))
+                return .None
+            }
+            if e.status() == .Some(409) {
+                // Another life posted the id with another body: the end of a
+                // turn that life ended, or the records of one it claimed
+                // (one life per turn). Never retried.
+                fragment.bridge.log.event("post.taken", js.obj([("fragment", js.of(frag)), ("channel", js.of(channel)), ("id", js.of(id))]))
+                return .Some((Sent.Taken, [], .None))
+            }
+            // Out of tries, or a 403/404: it is no longer the agent's to
+            // post in.
+            fragment.bridge.log.event("post.failed", js.obj([("fragment", js.of(frag)), ("channel", js.of(channel)), ("id", js.of(id)), ("error", js.of("$e"))]))
+            .Some((Sent.Refused, [], .None))
+        }
+    }
+}
+
+/// A reply's words, and a line in parentheses after them saying why it
+/// carries fewer files than it was sent with.
+fn say_unattached(mut body: std.json.Value, why: str) {
+    let said = base.trim_right(js.word(body, "text"))
+    let text = if said.is_empty() { "($why)" } else { "$said\n\n($why)" }
+    js.put(mut body, "text", js.text(text))
+}
+
+/// Uploads a reply's files as the fragment's blobs, each streamed from
+/// disk (transfer.rs): their refs, and how many could not be read (gone,
+/// empty, or past the bound), which its post says.
+fn upload(api: fragment.bridge.api.Api, frag: str, agent: str, files: [fragment.bridge.runtime.LocalFile]) -> (Vec<fragment.bridge.records.AttachmentRef>, u64) needs { bridge.All } fails { fragment.bridge.api.ApiError } {
+    let refs: Vec<fragment.bridge.records.AttachmentRef> = []
+    let unread = 0u64
+    for f in seq.first_of(files, fragment.bridge.limits.ATTACHMENTS_MAX) {
+        let (sha, size) = match (try fragment.bridge.transfer.hash_file(f.path)) {
+            .Ok(hashed) => hashed,
+            .Err(e) => {
+                fragment.bridge.log.event("attachment.unattached", js.obj([("name", js.of(f.name)), ("why", js.of("$e"))]))
+                unread += 1
+                continue
+            }
+        }
+        api.put_blob_file(agent, frag, sha, f.media_type, f.path, size)?
+        refs.push(fragment.bridge.records.AttachmentRef { sha256: sha, size, media_type: f.media_type.clone(), name: f.name.clone() })
+    }
+    (refs, unread)
+}

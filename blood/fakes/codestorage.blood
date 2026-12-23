@@ -1,0 +1,649 @@
+/// A fake code.storage (https://code.storage/docs): the documented HTTP
+/// shapes for everything the cell and the CLI call, with the real service's
+/// rules where they bite.
+///
+/// - Repo identity is the url form: `POST /api/repos` answers a repo id,
+///   `GET /api/repo-urls/{id}` the url, and every repo-scoped call must use
+///   the url (the human name is a 404). `seed_repo` makes a repo whose url
+///   is its name, for tests that start from a remote world.
+/// - JWTs are ES256, verified with the org key when one is configured: the
+///   `repo` claim is required on every call and must name the repo on
+///   repo-scoped ones; scopes are checked per route.
+/// - Commit packs are NDJSON (`{"metadata": …}` first), with decoded chunks
+///   capped at 4 MiB, every upsert's stream ending in `eof: true`, and
+///   expected-parent CAS (409 `precondition_failed`). A pack that would
+///   change nothing is refused (412 `precondition_failed`, "no changes to
+///   commit"), as the real service refuses it: no empty commit. A pack
+///   naming a path git refuses (`.git` and Windows' names for it,
+///   `codestorage::git_takes`) is refused whole, as the service refused a
+///   `.git` file (FIN-863).
+/// - Each commit has its own tree. Merges are git's: nothing when the
+///   target holds the source, a fast-forward when they can, and otherwise
+///   a three-way merge from the merge base, a file whole (409
+///   `merge_conflict` when both sides changed one); the merge preview says
+///   which. Restore commits take an ancestor's tree, and refuse (412) the
+///   tip itself, a commit the branch does not hold, and no change. History
+///   walks first parents.
+/// - No branch move is announced: the platform takes no push webhooks
+///   (cell/src/plane.rs), so a writer refreshes the fragment, as the CLI
+///   does.
+/// - A repo is deleted (`DELETE /api/repos/{repo}`, `repo:write` on it) as
+///   the service deletes one: its calls answer 404 from then, a delete
+///   again is 409 `repository_deleted`, and it leaves the org's list. Its
+///   name is never made again (409 `repository_deleted`): the service's
+///   docs do not say a deleted name is free, so the fake holds the
+///   platform to never reusing one (`fragment_core::codestorage::repo_name`).
+/// - A call can be a round trip away (`set_latency`): the real service
+///   answers a preview in about 100 ms, long enough for a fragment's alarm
+///   to run beside the request that armed it.
+///
+/// Test levers are methods on [`CodeStorage`]; none is an HTTP route.
+namespace fragment.fakes.codestorage
+
+pub const ZERO: str = "0000000000000000000000000000000000000000"
+
+pub struct Options {
+    pub org: str = "fragment-dev",
+    /// The org's private key (PKCS#8 PEM). With it the fake verifies every
+    /// JWT, as the real service does; without it any bearer passes.
+    pub org_key_pem: Option<str> = .None,
+    /// Entries per `files/metadata` page.
+    pub page_size: u64 = 1000,
+    /// Keep repos in this file across restarts (`cargo xtask dev`).
+    pub state_file: Option<str> = .None,
+    /// 0 picks a free port.
+    pub port: u16 = 0,
+    /// Also answer the fragment host's `storage-token` and `refresh` routes,
+    /// for CLI unit tests that have no cell.
+    pub host_routes: bool = false,
+    /// The lifetime of a token the host routes mint (the platform's is 900 s).
+    pub token_ttl_s: i64 = 900,
+}
+
+@derive(std.Json)
+struct Entry {
+    blob: str,
+    size: u64,
+    last_commit: str,
+}
+
+@derive(std.Json)
+struct Commit {
+    parents: Vec<str>,
+    tree: sorted.Map<str, Entry>,
+    message: str,
+    author: str,
+    at_ms: i64,
+}
+
+@derive(std.Json)
+struct Repo {
+    name: str,
+    url: str,
+    repo_id: str,
+    created_at_ms: i64,
+    branches: sorted.Map<str, str>,
+    commits: sorted.Map<str, Commit>,
+    blobs: sorted.Map<str, Blob>,
+}
+
+/// A file's bytes, base64 in the state file.
+struct Blob {
+    bytes: Vec<u8>,
+}
+
+impl std.Json for Blob {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let text = base64.encode(x.bytes)
+        text.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Blob.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let held = std.json.Value.from_json_at(bytes, mut at, depth)?
+        let .Some(text) = held.as_str() else { fail js.refused(start, "expected a string") }
+        Blob { bytes: base64.decode(text) catch { e => fail js.refused(start, e.says) } }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a string")
+    }
+}
+
+/// What another writer does just ahead of a search upsert to a fragment
+/// (`land_before_upserts`): its commit to main (no CAS), then its write
+/// of a source to search: the moves that land between a writer's reads
+/// and its write.
+pub struct Ahead {
+    pub commit: Vec<(str, Option<Vec<u8>>)> = [],
+    pub source: Option<(str, fragment.fakes.search.Held)> = .None,
+}
+
+/// A commit to write: `changes` on top of the branch's tip, or, with
+/// `from`, on top of the tree given with that commit as a second parent
+/// (a merge commit and its merged tree, or a restore commit and the tree
+/// of the commit it restores).
+struct Write {
+    branch: str,
+    message: str,
+    author: str,
+    changes: [(str, Option<Vec<u8>>)],
+    from: Option<(str, sorted.Map<str, Entry>)>,
+}
+
+/// What the state file keeps.
+@derive(std.Json)
+struct Kept {
+    repos: sorted.Map<str, Repo>,
+    @std.Json(default: true)
+    deleted: sorted.Map<str, str>,
+    counter: u64,
+}
+
+struct State {
+    repos: sorted.Map<str, Repo> = sorted.Map.new(),
+    /// The repos deleted, by url, with their names: gone from `repos`.
+    deleted: sorted.Map<str, str> = sorted.Map.new(),
+    counter: u64 = 0,
+    sabotage: u32 = 0,
+    /// what each sabotaging commit writes (none: `competitor.txt`)
+    competitor: Option<Vec<(str, Option<Vec<u8>>)>> = .None,
+    /// another writer's commit to main, landed just before the next commit
+    /// pack, which is then served as ever (`land_before_next_commit`)
+    before_commit: Option<Vec<(str, Option<Vec<u8>>)>> = .None,
+    /// commit packs that land before `sabotage` starts (`sabotage_commit_packs_after`)
+    sabotage_after: u32 = 0,
+    /// Commit packs answer 503, landing nothing, while set (`fail_commit_packs`).
+    packs_failing: bool = false,
+    /// Per repo url: commit packs still to land with their answer dropped.
+    unanswered: sorted.Map<str, u32> = sorted.Map.new(),
+    /// A path whose reads fail (`read_failing`) once a commit's answer is
+    /// dropped (`fail_read_after_lost_answer`).
+    fail_after_lost: Option<str> = .None,
+    /// The next repo create is made, this many repos made after it, and
+    /// its answer dropped (`lose_repo_create_answer`).
+    create_unanswered: Option<u64> = .None,
+    commit_packs: u32 = 0,
+    refreshes: u32 = 0,
+    /// File reads answer 503 while set (an outage).
+    reads_failing: bool = false,
+    /// Every request answers 503 while set (`fail_all`: the whole service down).
+    all_failing: bool = false,
+    /// Reads of this one path answer 503 while set (`fail_file_read`).
+    read_failing: Option<str> = .None,
+    /// Repo deletes still to answer 503 (`fail_repo_deletes`).
+    deletes_failing: u32 = 0,
+    /// Repo deletes answer 403 while set (`refuse_repo_deletes`).
+    deletes_refused: bool = false,
+    /// Requests answered, by (the bearer token's subject, the repo url a
+    /// repo route names or "", route): what a test counts, by repo
+    /// (`requests`) or by caller (`take_requests`). Bounded by subjects
+    /// times repos times routes.
+    requests: sorted.Map<(str, str, str), u32> = sorted.Map.new(),
+    /// Unsigned tokens minted so far (`fake-token-<n>`), and the first
+    /// serial still honored (`revoke_tokens`).
+    tokens_minted: u64 = 0,
+    tokens_revoked_below: u64 = 0,
+    /// The search index of each fragment whose search a test turned on
+    /// (`enable_search`; crate::search), by its name.
+    search: sorted.Map<str, fragment.fakes.search.Index> = sorted.Map.new(),
+    /// Another writer's moves still to land, each just ahead of the next
+    /// search upsert to that fragment (`land_before_upserts`), by its name.
+    ahead: sorted.Map<str, Vec<Ahead>> = sorted.Map.new(),
+    /// The fragments whose CLI caller the host routes hold a viewer
+    /// (`view_only`): a token that writes is refused them (403), one that
+    /// reads (`?access=read`) is theirs.
+    viewing: sorted.Set<str> = sorted.Set.new(),
+    /// The upload limit the caller's list advertises (`limits`), if any
+    /// (`advertise_upload_max`); none, as an older platform's.
+    upload_max: Option<u64> = .None,
+    /// Omit `storePartBytes` from `limits` (`omit_store_part_bytes`), simulating
+    /// an older platform that advertises `uploadMaxBytes` without it.
+    omit_store_part: bool = false,
+    /// The host's blob store once a test keeps one (`keep_blobs`, with
+    /// `host_routes`): a fragment's status then answers (its threshold
+    /// 1 MiB), and `PUT`, `HEAD` and `GET /api/f/{name}/blobs/{sha}` keep
+    /// and serve bytes by fragment and hash, as the cell's do. None: no
+    /// status and no blobs, an older host's.
+    host_blobs: Option<sorted.Map<(str, str), Vec<u8>>> = .None,
+    /// Blob uploads still to answer 503, keeping nothing (`fail_blob_puts`).
+    blob_puts_failing: u32 = 0,
+    /// Blobs served with their first byte changed (`corrupt_blob`): a store
+    /// that answers other bytes than it was given.
+    blobs_corrupt: sorted.Set<str> = sorted.Set.new(),
+    /// What a fragment's status says it is (`describe`): its visibility
+    /// and kind, else members and app.
+    described: sorted.Map<str, (str, str)> = sorted.Map.new(),
+    /// Moves' stages, by id (`seed_stage`, with `host_routes`): `open`
+    /// answers each one's manifest, and `zip` its bytes by a range alone,
+    /// as the platform's do for the agent a move is bound to.
+    stages: sorted.Map<str, Vec<u8>> = sorted.Map.new(),
+    /// The ranges a stage's zip answered, and their bytes in all.
+    stage_reads: (u64, u64) = none_counted(),
+    /// The ranges copied from a stage into a fragment's blobs, and their
+    /// bytes in all (`POST …/copy`).
+    stage_copies: (u64, u64) = none_counted(),
+    /// Copies still to answer 503 once this many more have worked
+    /// (`fail_stage_copies`): (worked first, then failing).
+    stage_copies_failing: (u32, u32) = none_failing(),
+    /// Fragments whose listing (`GET /api/f/{name}/files`) is of a pin
+    /// that has not followed main (`listing_lags`).
+    listing_lags: sorted.Set<str> = sorted.Set.new(),
+}
+
+fn none_counted() -> (u64, u64) { (0, 0) }
+
+fn none_failing() -> (u32, u32) { (0, 0) }
+
+struct Inner {
+    org: str,
+    signing: Option<fragment.crypto.SigningKey>,
+    page_size: u64,
+    state_file: Option<str>,
+    host_routes: bool,
+    token_ttl_s: i64,
+    url: str,
+    state: std.sync.Mutex<State>,
+    /// How long every call waits before it is served (`set_latency`).
+    latency_ms: std.sync.Atomic<u64>,
+    /// A read of this one path waits, before it is served, while set
+    /// (`hold_file_read`): a refresh caught between its reads.
+    held_read: chan.Watch<Option<str>>,
+    /// Reads waiting on `held_read` now.
+    held_waiting: std.sync.Atomic<u64>,
+}
+
+pub struct CodeStorage {
+    pub url: str,
+    inner: Inner,
+    server: fragment.fakes.http.Server,
+}
+
+pub fn now_ms() -> i64 needs { task.All } {
+    os.now_ms().to_i64()
+}
+
+fn blob_sha(bytes: [u8]) -> str {
+    let of = std.bytes.of_str("blob ${bytes.len()}\0")
+    of.append_cloned(bytes.to_vec())
+    std.enc.hex_str(std.crypto.sha1(of))
+}
+
+fn fresh_sha(mut counter: u64, tag: str) -> str {
+    counter += 1
+    std.enc.hex_str(std.crypto.sha1(std.bytes.of_str("$tag#$counter")))
+}
+
+/// RFC 3339 UTC, seconds precision.
+pub fn iso(ms: i64) -> str {
+    let secs = std.i64.div_floor(ms, 1000)
+    let (days, rem) = (std.i64.div_floor(secs, 86_400), std.i64.rem_floor(secs, 86_400))
+    // civil-from-days (Howard Hinnant)
+    let z = days + 719_468
+    let era = std.i64.div_floor(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    "${base.fmt(y, "04")}-${base.fmt(m, "02")}-${base.fmt(d, "02")}T${base.fmt(rem / 3600, "02")}:${base.fmt(rem % 3600 / 60, "02")}:${base.fmt(rem % 60, "02")}Z"
+}
+
+fn problem(status: u16, detail: str) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(status, js.obj([
+        ("type", js.text("about:blank")),
+        ("status", js.of(status)),
+        ("detail", js.of(detail)),
+        ("error", js.of(detail)),
+    ]))
+}
+
+/// A commit pack code.storage refuses as malformed, in its shape.
+/// The service's answer about a repo deleted before (a delete again, or
+/// its name made again).
+fn deleted_repo() -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(
+        409,
+        js.obj([
+            ("code", js.text("repository_deleted")),
+            ("detail", js.text("repository already deleted")),
+            ("error", js.text("repository already deleted")),
+            ("status", js.of(409i64)),
+            ("title", js.text("Conflict")),
+            ("type", js.text("about:blank")),
+        ]),
+    )
+}
+
+fn invalid(message: str) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(400, js.obj([
+        ("commit", std.json.Value.Null),
+        ("result", js.obj([("success", js.yes(false)), ("status", js.text("invalid")), ("message", js.of(message))])),
+    ]))
+}
+
+/// A commit pack that would change nothing, refused as code.storage
+/// refuses it (its answer, read from a preview, 2026-10-05).
+fn nothing_to_commit() -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(
+        412,
+        js.obj([
+            ("commit", std.json.Value.Null),
+            ("result", js.obj([
+                ("target_branch", js.text("")),
+                ("branch", js.text("")),
+                ("old_sha", js.text("")),
+                ("new_sha", js.text("")),
+                ("success", js.yes(false)),
+                ("status", js.text("precondition_failed")),
+                ("message", js.text("no changes to commit")),
+            ])),
+        ]),
+    )
+}
+
+fn cas_failed(branch: str, current: str) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(
+        409,
+        js.obj([
+            ("commit", js.obj([
+                ("commit_sha", js.of(ZERO)),
+                ("tree_sha", js.of(ZERO)),
+                ("target_branch", js.of(branch)),
+                ("pack_bytes", js.of(0i64)),
+                ("blob_count", js.of(0i64)),
+            ])),
+            ("result", js.obj([
+                ("target_branch", js.of(branch)),
+                ("branch", js.of(branch)),
+                ("old_sha", js.of(current)),
+                ("new_sha", js.of(current)),
+                ("success", js.yes(false)),
+                ("status", js.text("precondition_failed")),
+                ("message", js.text("expected branch head did not match current tip")),
+            ])),
+        ]),
+    )
+}
+
+fn Repo.new(name: str, url: str, repo_id: str) -> Repo needs { task.All } {
+    Repo {
+        name: name.clone(),
+        url: url.clone(),
+        repo_id: repo_id.clone(),
+        created_at_ms: now_ms(),
+        branches: sorted.Map.new(),
+        commits: sorted.Map.new(),
+        blobs: sorted.Map.new(),
+    }
+}
+
+/// A branch name or a commit sha → the commit sha.
+fn Repo.resolve(me: Repo, r: str) -> Option<str> {
+    if me.branches.get(r) is .Some(sha) {
+        return .Some(sha)
+    }
+    if me.commits.contains(r) { .Some(r.clone()) } else { .None }
+}
+
+/// Every commit reachable from `heads`, the heads included.
+fn Repo.reachable(me: Repo, move heads: Vec<str>) -> sorted.Set<str> {
+    let stack: Vec<str> = heads
+    let seen: sorted.Set<str> = sorted.Set.new()
+    while stack.try_pop() is .Some(sha) {
+        if seen.insert(sha.clone()) {
+            if me.commits.get_view(sha) is .Some(c) {
+                for p in c.parents { stack.push(p.clone()) }
+            }
+        }
+    }
+    seen
+}
+
+/// Is `ancestor` reachable from `head` by any parents (`head` itself
+/// included), as git's `merge-base --is-ancestor`?
+fn Repo.is_ancestor(me: Repo, ancestor: str, head: str) -> bool {
+    me.reachable([head.clone()]).contains(ancestor)
+}
+
+/// git's merge base of two commits: a common ancestor that no other
+/// common ancestor descends from (`None` for unrelated histories).
+fn Repo.merge_base(me: Repo, a: str, b: str) -> Option<str> {
+    let of_a = me.reachable([a.clone()])
+    let common = seq.keep(me.reachable([b.clone()]).list(), { c => of_a.contains(c) })
+    let parents: Vec<str> = []
+    for c in common {
+        for p in me.commits.at(c).parents { parents.push(p.clone()) }
+    }
+    let below = me.reachable(move parents)
+    seq.find(common, { c => !below.contains(c) })
+}
+
+/// The paths both sides changed.
+struct Conflicts {
+    paths: Vec<str>,
+}
+
+/// git's three-way merge of `ours` and `theirs` from `base`, by path: a
+/// side that changed a path from the base wins it, and both changing it
+/// differently is a conflict (git would also try to merge the two
+/// files' lines; the fake takes a file whole). The paths that conflict
+/// when any do.
+fn Repo.merge_trees(me: Repo, base: str, ours: str, theirs: str) -> sorted.Map<str, Entry> fails { Conflicts } {
+    let merged: sorted.Map<str, Entry> = sorted.Map.new()
+    let conflicts: Vec<str> = []
+    let paths: sorted.Set<str> = sorted.Set.new()
+    for sha in [base.clone(), ours.clone(), theirs.clone()] {
+        for entry in me.commits.at(sha).tree.entries_view() { let _ = paths.insert(entry.0.clone()) }
+    }
+    for path in paths.items_view() {
+        let b = blob_at(me.commits.at(base).tree, path)
+        let o = blob_at(me.commits.at(ours).tree, path)
+        let t = blob_at(me.commits.at(theirs).tree, path)
+        let take = if o == t || b == t {
+            me.commits.at(ours).tree.get(path)
+        } else if b == o {
+            me.commits.at(theirs).tree.get(path)
+        } else {
+            conflicts.push(path.clone())
+            continue
+        }
+        if take is .Some(entry) {
+            let _ = merged.insert(path.clone(), entry.clone())
+        }
+    }
+    if !conflicts.is_empty() { fail Conflicts { paths: conflicts } }
+    merged
+}
+
+fn blob_at(t: sorted.Map<str, Entry>, path: str) -> Option<str> {
+    match t.get_view(path) { .Some(e) => .Some(e.blob.clone()), .None => .None }
+}
+
+/// The tree's files and their bytes' hashes.
+fn blobs_of(t: sorted.Map<str, Entry>) -> Vec<(str, str)> {
+    seq.map(t.entries_view(), { entry => (entry.0.clone(), entry.1.blob.clone()) })
+}
+
+/// Whether `changes` on `branch`'s tip leave its files as they are.
+fn Repo.changes_nothing(me: Repo, branch: str, changes: [(str, Option<Vec<u8>>)]) -> bool {
+    let none: sorted.Map<str, Entry> = sorted.Map.new()
+    let tip = me.branches.get(branch) ?? ""
+    changes.all({ change =>
+        let at = match me.commits.get_view(tip) { .Some(c) => blob_at(c.tree, change.0), .None => blob_at(none, change.0) }
+        match change.1 {
+            .None => at.is_none(),
+            .Some(b) => at == .Some(blob_sha(b)),
+        }
+    })
+}
+
+/// The same files, by bytes (a restore that would change nothing).
+fn Repo.same_files(me: Repo, a: str, b: str) -> bool {
+    blobs_of(me.commits.at(a).tree) == blobs_of(me.commits.at(b).tree)
+}
+
+/// Another writer's moves (`Ahead`) on fragment `name`, landed now.
+fn State.land(mut me: State, name: str, a: Ahead) needs { task.All } {
+    if !a.commit.is_empty() {
+        let url = base.must(me.url_of(name), "a landing on a known repo")
+        let _ = me.commit(url, Write { branch: "main", message: "another writer", author: "external", changes: a.commit, from: .None })
+    }
+    if a.source is .Some(write) {
+        if me.search.get_mut(name) is .Some(index) {
+            let _ = index[0].1.sources.insert(write.0.clone(), write.1.clone())
+        }
+    }
+}
+
+/// The url of the repo of this url, or this name.
+fn State.url_of(me: State, name_or_url: str) -> Option<str> {
+    if me.repos.contains(name_or_url) {
+        return .Some(name_or_url.clone())
+    }
+    for held in me.repos.entries_view() {
+        if held.1.name == name_or_url { return .Some(held.1.url.clone()) }
+    }
+    .None
+}
+
+/// `n` empty repos made after every existing one (`seed_filler`).
+fn State.fill(mut me: State, n: u64) needs { task.All } {
+    let base = now_ms()
+    for held in me.repos.entries_view() { base = std.num.max(base, held.1.created_at_ms) }
+    for i in 0..n {
+        let id = fresh_sha(mut me.counter, "filler")
+        let name = "filler-${id[..12]}"
+        let url = uuid_like(id)
+        let repo = Repo.new(name, url, "repo_${id[..20]}")
+        repo.created_at_ms = base + 1 + i.to_i64()
+        let _ = me.repos.insert(url, repo)
+    }
+}
+
+/// Writes a commit; returns (old, new).
+fn State.commit(mut me: State, url: str, w: Write) -> (str, str) needs { task.All } {
+    let sha = fresh_sha(mut me.counter, "$url|${w.branch}|${w.message}")
+    let at_ms = now_ms()
+    let repo = me.repos.held(url, "commit on a known repo")
+    let old = repo[0].1.branches.get(w.branch)
+    let parents: Vec<str> = seq.some(old.clone())
+    let tree: sorted.Map<str, Entry> = match w.from {
+        .Some(from) => {
+            if old != .Some(from.0.clone()) { parents.push(from.0.clone()) }
+            from.1.clone()
+        }
+        .None => match repo[0].1.commits.get_view(old ?? "") { .Some(c) => c.tree.clone(), .None => sorted.Map.new() },
+    }
+    for (path, bytes) in w.changes {
+        match bytes {
+            .None => {
+                let _ = tree.remove(path)
+            }
+            .Some(b) => {
+                let blob = blob_sha(b)
+                let _ = repo[0].1.blobs.insert(blob.clone(), Blob { bytes: b.clone() })
+                let _ = tree.insert(path.clone(), Entry { blob, size: b.len(), last_commit: sha.clone() })
+            }
+        }
+    }
+    let _ = repo[0].1.commits.insert(sha.clone(), Commit { parents, tree, message: w.message.clone(), author: w.author.clone(), at_ms })
+    let _ = repo[0].1.branches.insert(w.branch.clone(), sha.clone())
+    (old ?? ZERO, sha)
+}
+
+fn State.move_branch(mut me: State, url: str, branch: str, to: str) -> str {
+    let repo = me.repos.held(url, "move on a known repo")
+    repo[0].1.branches.insert(branch.clone(), to.clone()) ?? ZERO
+}
+
+struct Jwt {
+    repo: str,
+    scopes: Vec<str>,
+}
+
+fn Inner.persist(me: Inner, st: State) needs { task.All } {
+    if me.state_file is .Some(path) {
+        let tmp = paths.with_extension(path, "tmp")
+        let kept = js.Out.new()
+        kept.field("repos", st.repos)
+        kept.field("deleted", st.deleted)
+        kept.field("counter", st.counter)
+        if (try files.write(tmp, std.bytes.of_str(kept.text()))).is_ok() {
+            let _ = try files.rename(tmp, path)
+        }
+    }
+}
+
+/// Checks the bearer token for `scope` (and the repo, on repo-scoped calls).
+/// Checks the bearer token; answers its repo claim ("" when the fake
+/// verifies no tokens).
+fn Inner.authorize(me: Inner, req: fragment.fakes.http.Request, scope: str, repo_url: Option<str>) -> str needs { task.All } fails { fragment.fakes.http.Response } {
+    let .Some(key) = me.signing else { return "" }
+    let .Some(token) = bearer(req) else { fail problem(401, "missing bearer token") }
+    let jwt = verify_jwt(token, key.verifying_key(), me.org) catch { e => fail problem(401, e.says) }
+    if jwt.repo.is_empty() {
+        fail problem(403, "the repo claim is required")
+    }
+    if !jwt.scopes.contains(scope) {
+        fail problem(403, "missing scope $scope")
+    }
+    if repo_url is .Some(url) {
+        if jwt.repo != url {
+            fail problem(403, "the token's repo claim names another repo")
+        }
+    }
+    jwt.repo
+}
+
+/// The request's bearer token.
+fn bearer(req: fragment.fakes.http.Request) -> Option<str> {
+    req.header("authorization").and_then({ move h => (try h.strip_prefix("Bearer ")).ok() })
+}
+
+/// `?limit=`, or `first` when there is none that reads, 1 to `most`.
+fn limit_of(req: fragment.fakes.http.Request, first: u64, most: u64) -> u64 {
+    let asked = req.query.lookup("limit").and_then({ move l => nums.read_u64(l) }) ?? first
+    std.num.min(std.num.max(asked, 1), most)
+}
+
+/// What a lever set, taken: `Option::take`.
+fn taken<T: Clone>(mut o: Option<T>) -> Option<T> {
+    let held = o.clone()
+    o = .None
+    held
+}
+
+fn Inner.handle(me: Inner, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    // served as it arrives at a service that far away
+    let latency = me.latency_ms.load(.Relaxed)
+    if latency > 0 {
+        let _ = task.sleep(os.ms(latency))
+    }
+    // a held path's read waits for its release (each connection is a
+    // task of its own: nothing else waits with it), two minutes at most
+    if (req.method == "GET" || req.method == "HEAD") && route_key(req).ends_with(" file") {
+        let path = req.query.lookup("path")
+        if path.is_some() && me.held_read.get() == path {
+            let _ = me.held_waiting.fetch_add(1, .AcqRel)
+            let _ = try { with_timeout(std.time.nanos(os.secs(120))) { me.held_read.wait_for({ held => held != path }) } }
+            let _ = me.held_waiting.fetch_sub(1, .AcqRel)
+        }
+    }
+    me.state.with({ mut st => me.serve(mut st, req) })
+}
+
+fn Inner.serve(me: Inner, mut st: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    st.requests.edit((bearer_subject(req), repo_of(req), route_key(req)), 0, { mut n => n += 1 })
+    if st.all_failing {
+        return problem(503, "code.storage is unavailable (the fake's outage lever)")
+    }
+    let resp = me.route(mut st, req)
+    if req.method != "GET" && req.method != "HEAD" {
+        me.persist(st)
+    }
+    resp
+}

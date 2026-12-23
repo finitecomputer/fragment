@@ -1,0 +1,133 @@
+/// What Hermes knows of this image's agents beside their configs
+/// (docs/computers.md, "Teammates in our Hermes image"): each one's name
+/// and role, in its `profile.yaml` (`profile_yaml`) and its teammates'
+/// configs (hermes.rs, `told_team`), and the route that makes each profile
+/// one the gateway reaches (`profile_routes`).
+namespace fragment.hermes_boot.bots
+
+/// An agent's role, in characters at most (each teammate is one line).
+pub const DESCRIPTION_MAX_CHARS: u64 = 120
+
+priv fn q(s: str) -> str {
+    std.json.encode(s)
+}
+
+/// What an agent does, from its job (its `SOUL.md`): the first line that says
+/// anything, a heading's or a list's marks taken off, its spaces collapsed,
+/// at most `DESCRIPTION_MAX_CHARS`.
+pub fn description(soul: str) -> str {
+    let line = ""
+    for l in soul.lines() {
+        line = base.trimmed(l)
+        while line.starts_with("#") || line.starts_with(">") || line.starts_with("-") || line.starts_with("*") {
+            line = line[1..line.len()].clone()
+        }
+        line = base.trimmed(line)
+        if !line.is_empty() {
+            break
+        }
+    }
+    let words = std.text.join(base.words(line), " ")
+    if std.text.char_count(words) <= DESCRIPTION_MAX_CHARS {
+        return words
+    }
+    "${base.trimmed_end(first_chars(words, DESCRIPTION_MAX_CHARS - 1))}…"
+}
+
+/// The first `n` characters of `s`: Rust's `chars().take(n)`.
+pub fn first_chars(s: str, n: u64) -> str {
+    let out = ""
+    let left = n
+    for c in s.chars() {
+        if left == 0 {
+            break
+        }
+        std.text.push_scalar(mut out, c)
+        left -= 1
+    }
+    out
+}
+
+/// An agent's name (docs/api.md, "An agent's name and picture"): its agent
+/// fragment's title, else its name on the computer, else its fragment's
+/// label. What its `profile.yaml` (`profile_yaml`), its config's
+/// `agent.system_prompt` (hermes.rs, `told_name`) and its teammates'
+/// (`told_team`) say.
+pub fn name(agent: fragment.bridge.runtime.Agent, title: Option<str>) -> str {
+    let titled = base.trimmed((title ?? ""))
+    if !titled.is_empty() {
+        return titled.clone()
+    }
+    let named = base.trimmed(agent.name)
+    if !named.is_empty() {
+        return named.clone()
+    }
+    fragment.bridge.api.label(agent.fragment)
+}
+
+/// What an agent does, as its teammates read it: its role (its agent
+/// fragment's `meta.role`, as its status says it), else its job's first
+/// line (`description`).
+pub fn about(role: Option<str>, soul: Option<str>) -> str {
+    if role is .Some(r) && !base.trimmed(r).is_empty() {
+        return description(base.trimmed(r))
+    }
+    if soul is .Some(s) { description(s) } else { "" }
+}
+
+/// An agent's `profile.yaml`: Hermes' profile metadata, its name (its
+/// agent fragment's title, "Juniper", as the shell titles it; else its
+/// name on the computer, else its fragment's label) and what it does
+/// (`about`: its role, else its job's first line). It marks no profile a
+/// Bot Mode bot (`ui_meta.hermes-bots`): Hermes' Bot Mode protocol is off
+/// (hermes.rs, `managed_config`), and the mark gone changes the capability
+/// fingerprint of each Bot Chat's stored prompt, so Hermes rebuilds that
+/// prompt once, without the protocol, keeping its history. Written whole
+/// at every boot, for an agent assigned while the computer runs, and when
+/// a sync pulls its job.
+pub fn profile_yaml(agent: fragment.bridge.runtime.Agent, title: Option<str>, role: Option<str>, soul: Option<str>) -> str {
+    let name = name(agent, title)
+    let about = about(role, soul)
+    let y = "# Written by hermes-boot for ${agent.fragment}, from its agent fragment, and written again as that changes (images/hermes/boot/src/bots.rs). Never edit it: rename the agent with `fragment agent --name`.\n"
+    y.push("display_name: ${q(name)}\n")
+    if !about.is_empty() {
+        y.push("description: ${q(about)}\n")
+    }
+    y
+}
+
+/// Hermes' `profile_routes`, for the gateway's config (the managed
+/// overlay, main.rs): one route a profile, each agent's `routed` chat (a
+/// chat it is in: `route_chat`) to its profile. No route
+/// picks a message's profile (the relay names it on each, which wins); a
+/// route makes its profile one the gateway reaches through the default
+/// profile's relay after a restart (v0.21.6: `gateway/authz_mixin.py`,
+/// `_is_shared_bot_satellite`, which asks only whether any route names the
+/// profile), so one reaches its sessions in every chat. A session the
+/// gateway reads back from disk holds no live adapter, and a profile has
+/// none of its own, so without a route a background process's completion
+/// in it was retried unsent for ever
+/// (p5, 2026-10-09). The gateway reads them as it starts, and only then
+/// (no verb of Hermes' reloads them): an agent come since has its route at
+/// the next start, and its sessions until then are this gateway's own,
+/// which need none.
+pub fn profile_routes(agents: [fragment.bridge.runtime.Agent], routed: sorted.Map<str, str>) -> str {
+    let routes: Vec<str> = seq.filter_map(agents, { a =>
+            let profile = fragment.bridge.runtime.relay.wire.profile(a.fragment)
+            let chat = fragment.bridge.runtime.relay.wire.chat_id(routed.get_view(a.fragment)?, a.fragment, .None)
+            .Some("  - name: ${q(profile)}\n    platform: \"relay\"\n    profile: ${q(profile)}\n    chat_id: ${q(chat)}\n")
+        })
+    if routes.is_empty() {
+        return ""
+    }
+    "profile_routes:\n${std.text.join(routes, "")}"
+}
+
+/// The chat a route names for an agent: of the fragments it is in
+/// (`fragments`, its own list), the chat first by name,
+/// not its own fragment; None when it is in no chat (then it has no
+/// session a completion could be lost in).
+pub fn route_chat(agent_fragment: str, fragments: [fragment.bridge.api.FragmentEntry]) -> Option<str> {
+    seq.least(seq.keep(fragments, { f => f.kind == "chat" && f.name != agent_fragment }).map({ f => f.name.clone() }))
+}
+

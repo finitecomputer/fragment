@@ -1,0 +1,2169 @@
+/// The author-facing API (slice C): input schemas, channels and the effects
+/// that fill them, the live socket, custom routes, the CLI's call and
+/// channel, and the todo template driven in a real browser.
+namespace fragment.e2e.lanes.author
+
+priv const CHAT_APP: [u8; 3516] = EMBED_CHAT_MJS
+priv const CHAT_JSON: [u8; 1169] = EMBED_CHAT_JSON
+priv const FORMAT_MJS: [u8; 61] = EMBED_FORMAT_MJS
+
+/// A public chat fragment with its applib module deployed.
+pub fn chat(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, base: str) -> (str, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, base)?
+    let c = s.create(api, owner, name)?
+    api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("public"))])))?
+    s.commit(c, [("applib/format.mjs", .Some(FORMAT_MJS.to_vec()))])?
+    fragment.e2e.lanes.app.ship(s, c, CHAT_APP, CHAT_JSON)?
+    (name, c)
+}
+
+priv fn records(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, channel: str, after: i64) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "GET", "/api/f/$name/channels/$channel?after=$after", .None)?
+}
+
+pub fn schemas(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("schemas", []) {
+        return
+    }
+    let owner = api.person()?
+    let (name, c) = chat(s, api, owner, "schemas")?
+    let r = api.op(owner, name, "say", "v1", js.obj([("text", js.text("hi"))]))?
+    s.ok("an input that fits the schema runs", r.status == 200, r)
+    let r = api.op(owner, name, "say", "v2", js.obj([]))?
+    s.ok("a missing required field is 400 naming it", r.status == 400 && r.message() == "input /text: is required", r)
+    let r = api.op(owner, name, "say", "v3", js.obj([("text", js.of(7i64))]))?
+    s.ok("a wrong type is 400", r.status == 400 && r.message().contains("/text: must be string"), r)
+    let r = api.op(owner, name, "say", "v4", js.obj([("text", js.text("hi")), ("loud", js.yes(true))]))?
+    s.ok("an extra property is 400", r.status == 400 && r.message().contains("/loud: is not an allowed property"), r)
+    let r = api.op(owner, name, "say", "v5", js.obj([("text", js.of(std.text.repeat("x", 101)))]))?
+    s.ok("a string over maxLength is 400", r.status == 400 && r.message().contains("at most 100 characters"), r)
+    let r = api.op(owner, name, "count", "q", js.obj([]))?
+    s.ok("refused inputs write nothing", js.at(js.at(r.body, "result"), "n") == js.of(1i64), r)
+    let r = api.status(owner, name)?
+    s.ok("status shows each operation's schema", js.at(js.at(js.at(js.at(js.at(r.body, "code"), "operations"), "say"), "input"), "required") == js.list([js.text("text")]), js.at(r.body, "code"))
+    let live = js.at(js.at(r.body, "code"), "sha").clone()
+    s.commit(c, [("fragment.json", .Some(b"{\"operations\":{\"say\":{\"kind\":\"mutation\",\"input\":{\"type\":\"object\",\"properties\":{\"text\":{\"pattern\":\"^a\"}}}}}}"))])?
+    s.deploy(c)?
+    let r = api.status(owner, name)?
+    s.ok(
+        "a schema outside the subset is refused at deploy, naming the keyword",
+        js.at(js.at(r.body, "code"), "sha") == js.of(live) && (js.at(js.at(r.body, "code"), "error").as_str() is .Some(e) && e.contains("pattern")),
+        js.at(r.body, "code"),
+    )
+    s.commit(c, [("fragment.json", .Some(b"{\"operations\":{\"fetch\":{\"kind\":\"query\"}}}"))])?
+    s.deploy(c)?
+    let r = api.status(owner, name)?
+    s.ok("an operation named fetch is refused (it is the App's route handler)", (js.at(js.at(r.body, "code"), "error").as_str() is .Some(e) && e.contains("reserved")), js.at(r.body, "code"))
+    // the facet never calls a reserved name, so the manifest may not declare one
+    s.commit(c, [("fragment.json", .Some(b"{\"operations\":{\"constructor\":{\"kind\":\"mutation\"}}}"))])?
+    let refused = s.deploy(c)?
+    let r = api.status(owner, name)?
+    s.ok(
+        "an operation named constructor is refused at deploy, not answered unknown later",
+        js.at(js.at(r.body, "code"), "sha") == js.of(live) && (js.at(js.at(r.body, "code"), "error").as_str() is .Some(e) && e.contains(refused[..12]) && e.contains("\"constructor\" is reserved")),
+        js.at(r.body, "code"),
+    )
+
+}
+
+priv fn channels_read_of(list: Vec<std.json.Value>, n: str) -> std.json.Value {
+    (list.find({ c => js.at(c, "name") == js.of(n) }).map({ move c => js.at(c, "read").clone() }) ?? std.json.Value.Null)
+}
+
+pub fn channels(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("channels", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let owner = api.person()?
+    let viewer = api.person()?
+    let stranger = api.person()?
+    let (name, _) = chat(s, api, owner, "channels")?
+    api.share(name, viewer.pubkey_hex(), "viewer")?
+    let owner_id = api.identity(owner)?
+
+    let r = api.op(owner, name, "say", "c1", js.obj([("text", js.text("one"))]))?
+    s.ok("a mutation publishes", r.status == 200, r)
+    api.op(owner, name, "say", "c2", js.obj([("text", js.text("two"))]))?
+    let r = records(api, owner, name, "room", 0)?
+    let recs = (js.items(js.at(r.body, "records")))
+    s.ok("the channel holds its records in order", recs.len() == 2 && js.at(recs[0], "seq") == js.of(1i64) && js.at(js.at(recs[1], "body"), "text") == js.text("two"), r)
+    s.ok("a record names who published it and its kind", js.at(recs[0], "principal") == js.of(owner_id) && js.at(recs[0], "kind") == js.text("said"), r)
+    let r = records(api, owner, name, "room", 1)?
+    s.ok("after= reads from a cursor", js.array(js.at(r.body, "records")).map_or(0u64, { move a => a.len() }) == 1 && js.at(r.body, "next") == js.of(2i64), r)
+    let r = api.op(owner, name, "say", "c1", js.obj([("text", js.text("one"))]))?
+    s.ok("a replay publishes nothing again", js.at(r.body, "replayed") == js.yes(true) && js.array(js.at(records(api, owner, name, "room", 0)?.body, "records")).map_or(0u64, { move a => a.len() }) == 2, r)
+    let r = records(api, owner, name, "ops", 0)?
+    let ops: Vec<std.json.Value> = (js.array(js.at(r.body, "records")).map({ move a => a }) ?? std.Default.default())
+    s.ok("each applied mutation is one ops record", ops.len() == 2 && js.at(ops[0], "body") == js.obj([("op", js.text("say")), ("id", js.text("c1"))]), r)
+
+    let r = api.op(owner, name, "undeclared", "u1", js.obj([("text", js.text("lost"))]))?
+    s.ok("publishing to an undeclared channel refuses the mutation", r.status == 422 && r.message().contains("not declared"), r)
+    // a record's body is bounded in bytes of JSON; `bulk`'s is its
+    // padding and this much around it
+    let edge = fragment.proto.limits.RECORD_BODY_MAX_BYTES - r#"{"i":0,"pad":""}"#.len()
+    let r = api.op(owner, name, "bulk", "over", js.obj([("n", js.of(1i64)), ("size", js.of(edge + 1))]))?
+    s.ok(
+        "a record one byte over its limit refuses the mutation",
+        r.code() == .Some(fragment.proto.ErrorCode.AppFailed) && r.message().contains("${fragment.proto.limits.RECORD_BODY_MAX_BYTES}"),
+        r,
+    )
+    let r = api.op(owner, name, "count", "q", js.obj([]))?
+    s.ok("a refused mutation's writes roll back", js.at(js.at(r.body, "result"), "n") == js.of(2i64), r)
+
+    // author code shares a realm with the in-app checks; the supervisor's hold
+    let r = api.op(owner, name, "reach", "x1", js.obj([]))?
+    s.ok("author code gets no reference to the effects list (the mutation fails and rolls back)", r.status == 422 && r.error() == "app_failed", r)
+    let r = api.op(owner, name, "count", "q", js.obj([]))?
+    s.ok("and writes nothing", js.at(js.at(r.body, "result"), "n") == js.of(2i64), r)
+    let r = api.op(owner, name, "patched", "x2", js.obj([]))?
+    s.ok(
+        "a record for events that passes a patched in-app check is refused by the supervisor",
+        r.status == 422 && r.message().contains("refused its effects") && r.message().contains("\"events\" is the platform's"),
+        r,
+    )
+    let r = api.signed(owner, "GET", "/api/f/$name/events", .None)?
+    let events = (js.items(js.at(r.body, "events")))
+    s.ok(
+        "nothing forged reaches the audit trail, and the refusal is in it",
+        !events.any({ e => js.at(e, "kind") == js.text("forged") || js.at(e, "summary") == js.text("forged") })
+            && events.any({ e => js.at(e, "kind") == js.text("effects.refused") && js.at(js.at(e, "data"), "op") == js.text("patched") && js.at(js.at(e, "data"), "id") == js.text("x2") }),
+        r,
+    )
+    let r = api.op(owner, name, "patched", "x2", js.obj([]))?
+    s.ok("its replay answers the committed result and refuses nothing again", r.status == 200 && js.at(r.body, "replayed") == js.yes(true), r)
+    let r = api.op(owner, name, "say", "c3", js.obj([("text", js.text("still here"))]))?
+    s.ok("the app goes on after a refusal", r.status == 200 && js.at(js.at(js.nth(js.at(records(api, owner, name, "room", 2)?.body, "records"), 0), "body"), "text") == js.text("still here"), r)
+
+    api.op(owner, name, "note", "n1", js.obj([("text", js.text("staff only"))]))?
+    let r = records(api, viewer, name, "staff", 0)?
+    s.ok("an editors channel is refused to a viewer", r.status == 403, r)
+    let r = records(api, owner, name, "staff", 0)?
+    s.ok("and read by an editor", r.status == 200 && js.at(js.at(js.nth(js.at(r.body, "records"), 0), "body"), "text") == js.text("staff only"), r)
+    let r = records(api, stranger, name, "room", 0)?
+    s.ok("a public channel on a public fragment is read by anyone", r.status == 200, r)
+    let r = records(api, stranger, name, "ops", 0)?
+    s.ok("the ops channel is for viewers", r.status == 403, r)
+    let r = records(api, owner, name, "nope", 0)?
+    s.ok("an unknown channel is 404", r.status == 404, r)
+    let r = api.signed(owner, "GET", "/api/f/$name/channels", .None)?
+    let list = (js.items(js.at(r.body, "channels")))
+    s.ok(
+        "the channel list names each channel's reader and position",
+        channels_read_of(list, "room") == js.text("public") && channels_read_of(list, "staff") == js.text("editor") && channels_read_of(list, "events") == js.text("viewer") && list.any({ c => js.at(c, "name") == js.text("room") && js.at(c, "seq") == js.of(3i64) }),
+        r,
+    )
+    let r = api.op(viewer, name, "whoami", "w", js.obj([]))?
+    s.ok("a method sees who called it and their role", js.at(r.body, "result") == js.obj([("principal", js.of(api.identity(viewer)?)), ("role", js.text("viewer"))]), r)
+    let r = api.signed(owner, "GET", "/api/f/$name/events", .None)?
+    s.ok("the event log reads from the events channel", r.status == 200 && js.at(js.nth(js.at(r.body, "events"), 0), "kind") == js.text("create"), r)
+    let r = api.op(owner, name, "bulk", "edge", js.obj([("n", js.of(1i64)), ("size", js.of(edge))]))?
+    let size = "${std.json.encode(js.at(js.nth(js.at(records(api, owner, name, "room", 3)?.body, "records"), 0), "body"))}".len()
+    s.ok("and a record of exactly the limit is published", r.status == 200 && size == fragment.proto.limits.RECORD_BODY_MAX_BYTES, "$r; a body of $size bytes")
+    fragment.e2e.lanes.posts.posts(mut s, api)?
+}
+
+// what a ping brings back before its pong, or how the socket closed
+priv fn live_fenced(mut sock: fragment.e2e.api.Socket) -> (Vec<std.json.Value>, Option<str>) needs { e2e.All } {
+    if (try sock.send(js.obj([("type", js.text("ping"))]))) is .Err(e) {
+        return ([], .Some("$e"))
+    }
+    let seen: Vec<std.json.Value> = []
+    loop {
+        let next: Result<std.json.Value, base.Oops> = (try sock.next())
+        match next {
+            .Ok(f) if js.at(f, "type") == js.text("pong") => return (seen, .None),
+            .Ok(f) => seen.push(f.clone()),
+            .Err(e) => return (seen, .Some("$e")),
+        }
+    }
+}
+
+priv fn live_role(api: fragment.e2e.api.Api, linked: str, by_link: str, eve: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let sock = fragment.e2e.api.Socket.open(api, linked, by_link, .Some(eve.clone()), .None)?
+    defer sock.free()
+    js.at(sock.until("hello", 5)?, "role")
+}
+
+priv fn live_hold(api: fragment.e2e.api.Api, ana: fragment.nip98.Keys, juniper_id: str, held: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(ana, "PUT", "/api/identities/$juniper_id/held", .Some(js.obj([("held", js.of(held))])))?
+}
+
+priv fn live_age(api: fragment.e2e.api.Api, name: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("age-live")), ("ms", js.of(fragment.proto.limits.LIVE_IDENTITY_MS))])))?
+}
+
+priv fn live_following(api: fragment.e2e.api.Api, name: str, juniper: fragment.nip98.Keys, what: str) -> (fragment.e2e.api.Socket, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let sock = fragment.e2e.api.Socket.open(api, name, "__live", .Some(juniper.clone()), .None)?
+    match move (try live_followed(mut sock, what)) {
+        .Ok(hello) => (sock, hello),
+        .Err(e) => {
+            sock.free()
+            fail e
+        }
+    }
+}
+
+// what `live_following`'s socket is told, once it follows staff
+priv fn live_followed(mut sock: fragment.e2e.api.Socket, what: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let hello = sock.until("hello", 5)?
+    sock.send(js.obj([("type", js.text("subscribe")), ("channel", js.text("staff")), ("after", js.of(0i64))]))?
+    let followed = sock.until("subscribed", 50)?
+    if !(js.at(hello, "role") == js.text("editor") && js.at(followed, "channel") == js.text("staff")) { fail base.oops("$what: Juniper's socket follows staff as an editor: ${std.json.encode(hello)} ${std.json.encode(followed)}") }
+    hello
+}
+
+// the first frame a listening socket gets: what was sent, or its close
+priv fn live_first(mut sock: fragment.e2e.api.Socket) -> str needs { e2e.All } {
+    match (try sock.next()) {
+    .Ok(f) => "sent ${(js.at(f, "type").as_str() ?? "?")}",
+    .Err(e) => "$e",
+}
+}
+
+priv fn live_lever(linked: str, api: fragment.e2e.api.Api, op: str, on: Option<bool>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let body = js.obj([("fragment", js.of(linked)), ("op", js.of(op))])
+    if on is .Some(on) {
+        js.put(mut body, "on", js.of(on))
+    }
+    api.unsigned("POST", "/api/test/fragment", .Some(body))?
+}
+
+pub fn live(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("live", [fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let owner = api.person()?
+    let (name, c) = chat(s, api, owner, "live")?
+    api.op(owner, name, "say", "l1", js.obj([("text", js.text("before"))]))?
+
+    let a = fragment.e2e.api.Socket.open(api, name, "__live", .None, .None)?
+    defer a.free()
+    let hello = a.next()?
+    s.ok("a visitor's socket says hello with its role", js.at(hello, "type") == js.text("hello") && js.at(hello, "role") == js.text("public") && (js.at(hello, "principal").as_str() is .Some(p) && p.starts_with("anon:")), hello)
+    a.send(js.obj([("type", js.text("subscribe")), ("channel", js.text("room")), ("after", js.of(0i64))]))?
+    let first = a.until("record", 5)?
+    let sub = a.until("subscribed", 5)?
+    s.ok("subscribing replays the backlog, then says where it is", js.at(js.at(first, "body"), "text") == js.text("before") && js.at(sub, "next") == js.of(1i64) && js.at(sub, "more") == js.yes(false), sub)
+    api.op(owner, name, "say", "l2", js.obj([("text", js.text("live one"))]))?
+    let rec = a.until("record", 5)?
+    s.ok("a new record arrives live", js.at(js.at(rec, "body"), "text") == js.text("live one") && js.at(rec, "seq") == js.of(2i64), rec)
+    let changed = a.until("changed", 5)?
+    s.ok("and a change signal for live queries", js.at(changed, "op") == js.text("say"), changed)
+    a.send(js.obj([("type", js.text("subscribe")), ("channel", js.text("staff")), ("after", js.of(0i64))]))?
+    let err = a.until("error", 5)?
+    s.ok("a channel above the socket's role is refused", (js.at(err, "message").as_str() is .Some(m) && m.contains("editor")), err)
+    a.send(js.obj([("type", js.text("ping"))]))?
+    let pong = a.until("pong", 5)?
+    s.ok("a ping is answered with a pong", js.of(pong) == js.obj([("type", js.text("pong"))]), pong)
+    // each malformed frame is refused by its decode, naming what is wrong
+    let refusals: Vec<(bool, std.json.Value)> = []
+    for (frame, says) in [
+        (js.obj([("type", js.text("subscribe")), ("after", js.of(0i64))]), "missing field `channel`"),
+        (js.obj([("type", js.text("subscribe")), ("channel", js.text("room"))]), "after or last"),
+        (js.obj([("type", js.text("subscribe")), ("channel", js.text("room")), ("after", js.of(0i64)), ("last", js.of(5i64))]), "not both"),
+        (js.obj([("type", js.text("unsubscribe"))]), "missing field `channel`"),
+        (js.obj([("type", js.text("shout"))]), "unknown variant `shout`"),
+    ] {
+        a.send(frame)?
+        let err = a.until("error", 5)?
+        refusals.push(((js.at(err, "message").as_str() is .Some(m) && m.contains(says)), err))
+    }
+    a.send(js.obj([("type", js.text("ping"))]))?
+    let still = a.until("pong", 5)?
+    s.ok(
+        "a malformed frame is an error naming what is wrong, and the socket stays open",
+        refusals.all({ pair => let (ok, _) = pair; ok }) && js.at(still, "type") == js.text("pong"),
+        e2e.debug(refusals),
+    )
+    let sent: Vec<std.json.Value> = [hello, first, sub, rec, changed, err, pong]
+    s.ok(
+        "every frame the socket sent decodes as the protocol's LiveOut",
+        sent.all({ f => (try js.read<fragment.proto.live.LiveOut>((f).clone())).is_ok() }) && refusals.all({ pair => let (_, f) = pair; (try js.read<fragment.proto.live.LiveOut>(f.clone())).is_ok() }),
+        e2e.debug(sent),
+    )
+    a.close()
+
+    // resume from a cursor
+    api.op(owner, name, "say", "l3", js.obj([("text", js.text("while away"))]))?
+    let b = fragment.e2e.api.Socket.open(api, name, "__live", .None, .None)?
+    defer b.free()
+    b.send(js.obj([("type", js.text("subscribe")), ("channel", js.text("room")), ("after", js.of(2i64))]))?
+    let rec = b.until("record", 5)?
+    let sub = b.until("subscribed", 5)?
+    s.ok("a reconnect resumes after its cursor", js.at(js.at(rec, "body"), "text") == js.text("while away") && js.at(sub, "next") == js.of(3i64), sub)
+    // the object forgets what it knew of its sockets beyond their
+    // attachments, as when it wakes from hibernation: it gathers them
+    // again, and the socket that follows still gets the next record
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("forget-live"))])))?
+    s.ok("(the test fleet forgets the fragment's live sockets, as waking does)", r.status == 200, r)
+    api.op(owner, name, "say", "l3b", js.obj([("text", js.text("after waking"))]))?
+    let rec = b.until("record", 5)?
+    s.ok("a socket that followed before the object woke still gets records", js.at(js.at(rec, "body"), "text") == js.text("after waking") && js.at(rec, "seq") == js.of(4i64), rec)
+    // a deploy that changes a channel's read role reopens the fragment's
+    // sockets (4001), never skipping them: the visitor's, past record 4,
+    // reconnects and is refused the room from its cursor while only viewers
+    // read it; the deploy that makes it public again reopens that socket
+    // too, so its subscribe from the cursor resumes, the record posted
+    // meanwhile first: nothing missed
+    let raised: std.json.Value = js.parse_bytes(CHAT_JSON) catch { e => fail base.oops("$e") }
+    js.set(mut raised, ["channels", "room", "read"], js.text("viewer"))
+    fragment.e2e.lanes.app.ship(s, c, CHAT_APP, std.bytes.of_str("${std.json.encode(raised)}"))?
+    api.op(owner, name, "say", "l3c", js.obj([("text", js.text("for viewers now"))]))?
+    let (ahead, closed) = live_fenced(mut b)
+    let from_cursor = js.obj([("type", js.text("subscribe")), ("channel", js.text("room")), ("after", js.of(4i64))])
+    let b2 = fragment.e2e.api.Socket.open(api, name, "__live", .None, .None)?
+    defer b2.free()
+    b2.until("hello", 5)?
+    b2.send(from_cursor)?
+    let refused = b2.until("error", 5)?
+    fragment.e2e.lanes.app.ship(s, c, CHAT_APP, CHAT_JSON)?
+    let (_, reopened) = live_fenced(mut b2)
+    api.op(owner, name, "say", "l3d", js.obj([("text", js.text("for everyone again"))]))?
+    let b3 = fragment.e2e.api.Socket.open(api, name, "__live", .None, .None)?
+    defer b3.free()
+    b3.until("hello", 5)?
+    b3.send(from_cursor)?
+    let (missed, again) = (b3.until("record", 5)?, b3.until("record", 5)?)
+    s.ok(
+        "a deploy that makes a channel viewers' reopens a visitor's socket that follows it (4001), not skipping it: refused it from its cursor while so, and the deploy that makes it public again reopens that one too, so it resumes from there, missing nothing",
+        !ahead.any({ f => js.at(f, "type") == js.text("record") })
+            && (closed is .Some(c) && c.contains("4001"))
+            && (js.at(refused, "message").as_str() is .Some(m) && m.contains("viewer"))
+            && (reopened is .Some(c) && c.contains("4001"))
+            && js.at(missed, "seq") == js.of(5i64)
+            && js.at(js.at(missed, "body"), "text") == js.text("for viewers now")
+            && js.at(again, "seq") == js.of(6i64)
+            && js.at(js.at(again, "body"), "text") == js.text("for everyone again"),
+        js.obj([
+            ("ahead", js.of(ahead)),
+            ("closed", js.of(closed)),
+            ("refused", js.of(refused)),
+            ("reopened", js.of(reopened)),
+            ("missed", js.of(missed)),
+            ("again", js.of(again)),
+        ]),
+    )
+    // the visitor's socket from here, for presence below
+    std.mem.swap(mut b, mut b3)
+    b3.hang_up()
+
+    // a socket's role holds only while its decision does (live.rs): Ana, a
+    // member here, and her agent Juniper, editors both, its sockets
+    // following the editors' staff. Ana holds Juniper at viewer. Once who it
+    // is is due to be asked again (a test lever ages the check), each closes
+    // (4001): one that pings at that frame, one that only listens at the
+    // next draft, and another at the next record, none sent before its
+    // close; reconnected, it is a viewer's, and staff is refused it
+    let ana = api.person()?
+    let (juniper, juniper_id) = fragment.e2e.lanes.delegation.agent_of(api, ana)?
+    let ana_id = api.identity(ana)?
+    for who in [ana_id, juniper_id.clone()] {
+        let r = api.share(name, who, "editor")?
+        if !(r.status == 200) { fail base.oops("$who an editor here: $r") }
+    }
+    let drafted: std.json.Value = js.parse_bytes(CHAT_JSON) catch { e => fail base.oops("$e") }
+    js.set(mut drafted, ["channels", "staff", "post"], js.text("editor"))
+    fragment.e2e.lanes.app.ship(s, c, CHAT_APP, std.bytes.of_str("${std.json.encode(drafted)}"))?
+    let (pings, _) = live_following(api, name, juniper, "its pinging socket")?
+    defer pings.free()
+    let (listens, _) = live_following(api, name, juniper, "its socket that only listens")?
+    defer listens.free()
+    let (held, aged) = (live_hold(api, ana, juniper_id, js.text("viewer"))?, live_age(api, name)?)
+    let (_, at_its_frame) = live_fenced(mut pings)
+    let draft = api.signed(owner, "PUT", "/api/f/$name/channels/staff/draft", .Some(js.obj([("turn", js.text("t-staff")), ("text", js.text("writing"))])))?
+    let at_a_draft = live_first(mut listens)
+    let freed = live_hold(api, ana, juniper_id, std.json.Value.Null)?
+    let (listens_too, _) = live_following(api, name, juniper, "its next socket that only listens")?
+    defer listens_too.free()
+    let (held_again, aged_again) = (live_hold(api, ana, juniper_id, js.text("viewer"))?, live_age(api, name)?)
+    let noted = api.op(owner, name, "note", "l3e", js.obj([("text", js.text("for editors"))]))?
+    let at_a_record = live_first(mut listens_too)
+    let viewer = fragment.e2e.api.Socket.open(api, name, "__live", .Some(juniper), .None)?
+    defer viewer.free()
+    let v_hello = viewer.until("hello", 5)?
+    viewer.send(js.obj([("type", js.text("subscribe")), ("channel", js.text("staff")), ("after", js.of(0i64))]))?
+    let refused = viewer.until("error", 5)?
+    viewer.close()
+    fragment.e2e.lanes.app.ship(s, c, CHAT_APP, CHAT_JSON)?
+    s.ok(
+        "an agent its owner holds lower keeps no reach its decision no longer gives: once who it is is due, its socket that pings closes at that frame, one that only listens at the next draft, another at the next record (4001), none sent it first; reconnected, it is a viewer's, refused staff",
+        [held.clone(), aged.clone(), freed.clone(), held_again.clone(), aged_again.clone(), draft.clone(), noted.clone()].all({ r => r.status == 200 })
+            && (at_its_frame is .Some(c) && c.contains("4001"))
+            && at_a_draft.contains("4001")
+            && at_a_record.contains("4001")
+            && js.at(v_hello, "role") == js.text("viewer")
+            && (js.at(refused, "message").as_str() is .Some(m) && m.contains("editor")),
+        js.obj([
+            ("at_its_frame", js.of(at_its_frame)),
+            ("at_a_draft", js.of(at_a_draft)),
+            ("at_a_record", js.of(at_a_record)),
+            ("again", js.of(v_hello)),
+            ("refused", js.of(refused)),
+        ]),
+    )
+
+    // a person joining reopens their agent's sockets here: Dana's agent Dee,
+    // an editor here on its own, held at viewer by Dana (which applies only
+    // beside her), follows staff as an editor. Dana accepts an invite as an
+    // editor: Dee's socket closes (4001), sent no staff record after it, and
+    // reconnected Dee is a viewer's, its hold applying now
+    let dana = api.person()?
+    let (dee, dee_id) = fragment.e2e.lanes.delegation.agent_of(api, dana)?
+    let r = api.share(name, dee_id, "editor")?
+    if !(r.status == 200) { fail base.oops("Dee an editor here: $r") }
+    let dee_held = api.signed(dana, "PUT", "/api/identities/$dee_id/held", .Some(js.obj([("held", js.text("viewer"))])))?
+    let d = fragment.e2e.api.Socket.open(api, name, "__live", .Some(dee.clone()), .None)?
+    defer d.free()
+    let d_hello = d.until("hello", 5)?
+    d.send(js.obj([("type", js.text("subscribe")), ("channel", js.text("staff")), ("after", js.of(0i64))]))?
+    let d_follows = d.until("subscribed", 50)?
+    let invited = api.signed(owner, "POST", "/api/f/$name/invites", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(dana))), ("role", js.text("editor"))])))?
+    let accepted = api.signed(dana, "POST", "/api/invites/$name/accept", .Some(js.obj([])))?
+    let noted = api.op(owner, name, "note", "l3f", js.obj([("text", js.text("for editors, Dana in"))]))?
+    let at_join = live_first(mut d)
+    let d2 = fragment.e2e.api.Socket.open(api, name, "__live", .Some(dee.clone()), .None)?
+    defer d2.free()
+    let d2_hello = d2.until("hello", 5)?
+    d2.close()
+    s.ok(
+        "a person joining reopens their agent's sockets here (4001), so what they hold it at applies at once: its editor socket is sent no staff record after the join, and it reconnects a viewer",
+        dee_held.status == 200
+            && js.at(d_hello, "role") == js.text("editor")
+            && js.at(d_follows, "channel") == js.text("staff")
+            && invited.status == 200
+            && accepted.status == 200
+            && noted.status == 200
+            && at_join.contains("4001")
+            && js.at(d2_hello, "role") == js.text("viewer"),
+        js.obj([
+            ("held", js.of(dee_held.status)),
+            ("hello", js.of(d_hello)),
+            ("invited", js.of(invited.status)),
+            ("accepted", js.of(accepted.status)),
+            ("at_join", js.of(at_join)),
+            ("again", js.of(d2_hello)),
+        ]),
+    )
+
+    // the share link a socket comes by is decided as it opens: Eve, signed
+    // in but no member, opens one on a link-visible chat by its link while
+    // the owner rotates the link (a test lever holds the upgrade after who
+    // she is was asked): it opens nothing by the old link
+    let (linked, _) = chat(s, api, owner, "live-link")?
+    let vis = api.signed(owner, "PUT", "/api/f/$linked/visibility", .Some(js.obj([("visibility", js.text("link"))])))?
+    let token = "${(js.at(api.status(owner, linked)?.body, "viewToken").as_str() ?? "")}"
+    let eve = api.person()?
+    let by_link = "__live?view=$token"
+    let before = ((try live_role(api, linked, by_link, eve)).ok() ?? std.json.Value.Null)
+    live_lever(linked, api, "hold-live", .Some(true))?
+    let (raced, rotated) = scope {
+        let opening = fork { opened_by(api, linked, by_link, eve) }
+        let rotated = try live_rotated(api, owner, linked)
+        (std.tasks.Task.join_ok(move opening), rotated)
+    }
+    let rotated = rotated?
+    s.ok(
+        "a socket opened by the share link while the link is rotated opens nothing by it: the link it came by is decided as it opens",
+        vis.status == 200 && before == js.text("viewer") && rotated == 200 && raced.starts_with("refused"),
+        js.obj([("before", js.of(before)), ("rotated", js.of(rotated)), ("raced", js.of(raced))]),
+    )
+
+    // presence: whole in hello, then one socket's change at a time
+    let c = fragment.e2e.api.Socket.open(api, name, "__live", .Some(owner.clone()), .None)?
+    defer c.free()
+    let c_hello = c.next()?
+    s.ok("a signed member's socket has their role, and its hello says no one shares presence yet", js.at(c_hello, "role") == js.text("owner") && js.at(c_hello, "presence") == js.list([]), c_hello)
+    c.send(js.obj([("type", js.text("presence")), ("data", js.obj([("name", js.text("owner"))]))]))?
+    let seen = b.until("presence", 10)?
+    let owner_here = js.obj([
+        ("id", js.of(js.at(c_hello, "id"))),
+        ("principal", js.of(js.at(c_hello, "principal"))),
+        ("data", js.obj([("name", js.text("owner"))])),
+    ])
+    s.ok(
+        "a presence change reaches the others as that one socket's change",
+        js.of(seen) == js.obj([
+            ("type", js.text("presence")),
+            ("id", js.of(js.at(c_hello, "id"))),
+            ("principal", js.of(js.at(c_hello, "principal"))),
+            ("data", js.obj([("name", js.text("owner"))])),
+        ]),
+        seen,
+    )
+    let d = fragment.e2e.api.Socket.open(api, name, "__live", .None, .None)?
+    defer d.free()
+    let d_hello = d.next()?
+    s.ok("a socket that connects later hears who is here in its hello", js.at(d_hello, "presence") == js.list([js.of(owner_here)]), d_hello)
+    // presence data is bounded in bytes of JSON: a string of n characters
+    // is n + 2
+    let edge = fragment.proto.limits.PRESENCE_MAX_BYTES - 2
+    c.send(js.obj([("type", js.text("presence")), ("data", js.of(std.text.repeat("x", edge)))]))?
+    let at_limit: Result<Option<u64>, base.Oops> = match (try d.until("presence", 5)) {
+        .Ok(p) => .Ok(js.at(p, "data").as_str().map({ move x => x.len() })),
+        .Err(e) => .Err(e),
+    }
+    s.ok("presence data of exactly its limit reaches the others", (at_limit is .Ok(.Some(n)) && n == edge), e2e.debug(at_limit))
+    c.send(js.obj([("type", js.text("presence")), ("data", js.of(std.text.repeat("x", edge + 1)))]))?
+    let err: Result<std.json.Value, base.Oops> = (try c.until("error", 5))
+    s.ok(
+        "and a byte over it is refused",
+        (err is .Ok(e) && (js.at(e, "message").as_str() is .Some(m) && m.contains("${fragment.proto.limits.PRESENCE_MAX_BYTES}"))),
+        e2e.debug(err),
+    )
+    // a flood of changes: a burst goes through at once, then ten a second;
+    // the rest are dropped, each with an error, and the others hear only
+    // the ones that went through
+    let flood = 3 * fragment.proto.limits.PRESENCE_BURST
+    for i in 0..flood {
+        c.send(js.obj([("type", js.text("presence")), ("data", js.obj([("n", js.of(i))]))]))?
+    }
+    let (through, dropped) = (0u64, 0u64)
+    for _ in 0..flood {
+        let f = c.next()?
+        match js.at(f, "type").as_str() {
+            .Some("presence") => through += 1,
+            .Some("error") if (js.at(f, "message").as_str() is .Some(m) && m.contains("10 a second")) => dropped += 1,
+            _ => fail base.oops("a flood of presence answered ${std.json.encode(f)}"),
+        }
+    }
+    // once the pace allows again, one last change marks the end of the flood
+    e2e.sleep(os.ms(1100))
+    c.send(js.obj([("type", js.text("presence")), ("data", js.obj([("name", js.text("owner")), ("after", js.text("the flood"))]))]))?
+    let heard = 0u64
+    for _ in 0..flood + 1 {
+        let f = d.until("presence", 5)?
+        if js.at(js.at(f, "data"), "after") == js.text("the flood") {
+            break
+        }
+        heard += 1
+    }
+    s.ok(
+        "presence faster than ten a second is dropped past a burst, and the others hear only what went through",
+        through > 0 && dropped > 0 && through + dropped == flood.to_u64() && heard == through,
+        "$through went through, $dropped dropped, the others heard $heard",
+    )
+    c.close()
+    // past the flood's changes that went through (b heard them too)
+    let gone = std.json.Value.Null
+    for _ in 0..flood + 2 {
+        gone = b.until("presence", 5)?
+        if js.at(gone, "data").is_null() {
+            break
+        }
+    }
+    s.ok("presence leaves when the socket closes", js.of(gone) == js.obj([
+        ("type", js.text("presence")),
+        ("id", js.of(js.at(c_hello, "id"))),
+        ("principal", js.of(js.at(c_hello, "principal"))),
+        ("data", .Null),
+    ]), gone)
+    s.ok(
+        "presence frames decode as LiveOut too",
+        [seen.clone(), gone.clone(), d_hello.clone()].all({ f => (try js.read<fragment.proto.live.LiveOut>((f).clone())).is_ok() }),
+        "${std.json.encode(seen)} ${std.json.encode(gone)} ${std.json.encode(d_hello)}",
+    )
+    d.close()
+
+    // a page hears its own change, as the others do; and a visitor's
+    // socket without a cookie gets one, as a call does, so its sockets
+    // are one principal
+    let (n, set) = fragment.e2e.api.Socket.open_answered(api, name, "__live", .None, .None)?
+    defer n.free()
+    let n_hello = n.until("hello", 5)?
+    n.send(js.obj([("type", js.text("presence")), ("data", js.obj([("name", js.text("new"))]))]))?
+    let own = n.until("presence", 5)?
+    s.ok("a page hears its own change", js.of(own) == js.obj([
+        ("type", js.text("presence")),
+        ("id", js.of(js.at(n_hello, "id"))),
+        ("principal", js.of(js.at(n_hello, "principal"))),
+        ("data", js.obj([("name", js.text("new"))])),
+    ]), own)
+    n.close()
+    s.ok("a visitor's socket without a cookie gets one, as a call does", set.any({ c => fragment.e2e.api.plain_set_cookie(c).starts_with("fragment_anon=") && c.contains("HttpOnly") }), e2e.debug(set))
+    let timing = fragment.e2e.api.Socket.accepted_timing(api, name, "__live", .None)?
+    let parts = fragment.e2e.api.timing_parts(timing)
+    s.ok("a socket's accept says what it waited on (Server-Timing): who it is, and the accept", seq.has(parts, "identity") && seq.has(parts, "accept"), timing)
+    // b heard the new page's presence arrive and leave: past those two
+    for _ in 0..2 {
+        b.until("presence", 5)?
+    }
+    // the pong says the unsubscribe was read; then a mutation's first
+    // frame is its change signal, which a record still followed would precede
+    b.send(js.obj([("type", js.text("unsubscribe")), ("channel", js.text("room"))]))?
+    b.send(js.obj([("type", js.text("ping"))]))?
+    let pong: Result<std.json.Value, base.Oops> = (try b.expect("pong"))
+    api.op(owner, name, "say", "l4", js.obj([("text", js.text("after unsubscribe"))]))?
+    let next: Result<std.json.Value, base.Oops> = (try b.expect("changed"))
+    s.ok("unsubscribing stops the records: the next frame is the change signal", pong.is_ok() && next.is_ok(), "${e2e.debug(pong)} ${e2e.debug(next)}")
+
+    // a visitor's socket closes when the fragment stops being public
+    api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("link"))])))?
+    let closed = loop {
+        match (try b.next()) {
+            .Ok(_) => continue,
+            .Err(e) => break "$e",
+        }
+    }
+    s.ok("a visitor's socket closes when the fragment stops being public (4003)", closed.contains("4003"), closed)
+    let refused = match move (try fragment.e2e.api.Socket.open(api, name, "__live", .None, .None)) {
+        .Ok(sock) => {
+            sock.free()
+            false
+        }
+        .Err(_) => true,
+    }
+    s.ok("and a new anonymous socket is refused", refused, "")
+
+    // a backlog past a page, by count and then by bytes: page after page
+    // until the last, then live; a record appended while the client pages
+    // comes in its turn, never ahead of the pages it has not read
+    let (paged, _) = chat(s, api, owner, "pages")?
+    let total = fill_past_a_page(api, owner, paged, true)?
+    let p = fragment.e2e.api.Socket.open(api, paged, "__live", .None, .None)?
+    defer p.free()
+    p.until("hello", 5)?
+    p.send(js.obj([("type", js.text("subscribe")), ("channel", js.text("room")), ("after", js.of(0i64))]))?
+    let seqs: Vec<i64> = []
+    let (pages, appended) = (0u64, false)
+    for _ in 0..total.to_u64() + 100 {
+        let f = p.next()?
+        match js.at(f, "type").as_str() {
+            .Some("record") => seqs.push((js.at(f, "seq").as_i64() ?? 0)),
+            .Some("subscribed") => {
+                pages += 1
+                if js.at(f, "more") != js.yes(true) {
+                    break
+                }
+                if !appended {
+                    api.op(owner, paged, "say", "between", js.obj([("text", js.text("between pages"))]))?
+                    appended = true
+                }
+                p.send(js.obj([("type", js.text("subscribe")), ("channel", js.text("room")), ("after", js.of(js.at(f, "next")))]))?
+            }
+            _ => {}
+        }
+    }
+    api.op(owner, paged, "say", "after", js.obj([("text", js.text("live after the pages"))]))?
+    let rec = p.until("record", 10)?
+    seqs.push((js.at(rec, "seq").as_i64() ?? 0))
+    let want = one_to(total + 2)
+    let gap = seq.zip(seqs, want).find_index({ pair => let (a, b) = pair; a != b })
+    s.ok(
+        "a backlog past a page comes a page at a time, then live, with no gap and nothing twice",
+        seqs == want && pages >= 3 && js.at(js.at(rec, "body"), "text") == js.text("live after the pages"),
+        "$pages pages, ${seqs.len()} records, first difference at ${e2e.maybe(gap)}",
+    )
+    let q = fragment.e2e.api.Socket.open(api, paged, "__live", .None, .None)?
+    defer q.free()
+    q.until("hello", 5)?
+    q.send(js.obj([("type", js.text("subscribe")), ("channel", js.text("room")), ("last", js.of(5i64))]))?
+    let tail: Vec<i64> = []
+    let sub = loop {
+        match (try q.until("record", 10)) {
+            .Ok(f) if js.at(f, "type") == js.text("record") => tail.push((js.at(f, "seq").as_i64() ?? 0)),
+            _ => break std.json.Value.Null,
+        }
+        if tail.len() == 5 {
+            break q.until("subscribed", 5)?
+        }
+    }
+    s.ok(
+        "last: N starts that many records before the end, then live",
+        tail == [total - 2, total - 1, total, total + 1, total + 2] && js.at(sub, "more") == js.yes(false) && js.at(sub, "next") == js.of(total + 2),
+        "${e2e.debug(tail)} ${std.json.encode(sub)}",
+    )
+    http_pages(mut s, api, owner, paged, total + 2)?
+    live_queries(mut s, api, owner)?
+}
+
+/// Until the upgrade waits at the lever, then the link rotated, then on:
+/// what the rotation was answered.
+priv fn live_rotated(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, linked: str) -> u16 needs { e2e.All } fails { base.Oops } {
+    let held = false
+    for _ in 0..200 {
+        if js.at(live_lever(linked, api, "live-held", .None)?.body, "held") == js.yes(true) {
+            held = true
+            break
+        }
+        e2e.sleep(os.ms(50))
+    }
+    if !(held) { fail base.oops("the upgrade waited at the lever") }
+    let rotated = api.signed(owner, "POST", "/api/f/$linked/rotate", .Some(js.obj([("scopes", js.list([js.text("view")]))])))?
+    live_lever(linked, api, "hold-live", .Some(false))?
+    rotated.status
+}
+
+/// What `eve` gets who opens `by_link` on `linked`: "opened, <her role>",
+/// why its hello never came, or "refused: <why>".
+priv fn opened_by(api: fragment.e2e.api.Api, linked: str, by_link: str, eve: fragment.nip98.Keys) -> str needs { e2e.All } {
+    match move (try fragment.e2e.api.Socket.open(api, linked, by_link, .Some(eve.clone()), .None)) {
+        .Ok(sock) => {
+            let hello = try sock.until("hello", 5)
+            sock.free()
+            match hello {
+                .Ok(h) => "opened, ${std.json.encode(js.at(h, "role"))}",
+                .Err(e) => "$e",
+            }
+        }
+        .Err(e) => "refused: $e",
+    }
+}
+
+priv fn http_pages_page(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, q: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "GET", "/api/f/$name/channels/room?$q&limit=${fragment.proto.limits.CHANNEL_PAGE}", .None)?
+}
+
+/// The same backlog over HTTP (`GET …/channels/{c}`): a page ends at
+/// `CHANNEL_PAGE` records or about `CHANNEL_HTTP_PAGE_MAX_BYTES` of
+/// bodies, and its `more` says whether records remain, so a page cut
+/// short by its bytes is not the last. Read forward and back, every
+/// record once.
+priv fn http_pages(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, total: i64) needs { e2e.All } fails { base.Oops } {
+    let first = http_pages_page(api, owner, name, "after=0")?
+    let n = js.array(js.at(first.body, "records")).map_or(0u64, { move x => x.len() })
+    s.ok("an HTTP page ends at CHANNEL_PAGE records, with more to read", first.status == 200 && n == fragment.proto.limits.CHANNEL_PAGE && js.at(first.body, "more") == js.yes(true), "${first.status} $n more ${std.json.encode(js.at(first.body, "more"))}")
+    for back in [false, true] {
+        let cursor = if back { total + 1 } else { 0 }
+        let seqs: Vec<i64> = []
+        let sizes: Vec<u64> = []
+        let (more, cut) = (true, false)
+        // bounded: every page holds at least one record
+        for _ in 0..total {
+            if !more {
+                break
+            }
+            let r = http_pages_page(api, owner, name, if back { "before=$cursor" } else { "after=$cursor" })?
+            if !(r.status == 200) { fail base.oops("page: $r") }
+            let records = (js.items(js.at(r.body, "records")))
+            let bytes: u64 = records.map({ r => std.json.encode(js.at(r, "body")).len() }).fold(0, { sum, x => sum + x })
+            more = js.at(r.body, "more") == js.yes(true)
+            cut = more && records.len() < fragment.proto.limits.CHANNEL_PAGE || cut
+            sizes.push(bytes)
+            let got: Vec<i64> = seq.filter_map(records, { r => js.at(r, "seq").as_i64() })
+            cursor = (js.at(r.body, "next").as_i64() ?? cursor)
+            if back {
+                seqs = seq.joined(got, seqs)
+            } else {
+                seqs.append_cloned(got)
+            }
+        }
+        let want = one_to(total)
+        let gap = seq.zip(seqs, want).find_index({ pair => let (a, b) = pair; a != b })
+        s.ok(
+            "read ${if back { "back" } else { "forward" }}, HTTP pages cut by their bytes say more, and together hold every record once",
+            seqs == want && !more && cut && sizes.all({ b => b <= fragment.proto.limits.CHANNEL_HTTP_PAGE_MAX_BYTES }),
+            "${sizes.len()} pages of ${e2e.debug(sizes)} bytes, ${seqs.len()} records, first difference at ${e2e.maybe(gap)}",
+        )
+    }
+
+}
+
+priv fn live_queries_ask(mut sock: fragment.e2e.api.Socket, id: str, op: str, input: std.json.Value) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    sock.send(js.obj([("type", js.text("query")), ("id", js.of(id)), ("op", js.of(op)), ("input", js.of(input))]))?
+    sock.until("result", 10)?
+}
+
+// opening a socket at the public role is a public call: what a
+// visitor opens comes out of the calls it may make that minute
+priv fn live_queries_minute() -> u64 needs { e2e.All } {
+    e2e.seconds(e2e.wall()) / 60
+}
+
+// The object wakes (a test lever forgets what its activation held). A
+// key is public and kept in its socket's attachment, so a key's socket
+// is asked about again with it: the owner's goes on, and a key revoked
+// while the object slept still closes its own. A cookie's token is
+// never stored: a page's socket signed in by cookie is closed to
+// reconnect, never trusted as it was (4001).
+priv fn live_queries_closed_by(mut sock: fragment.e2e.api.Socket) -> str needs { e2e.All } {
+    loop {
+    if (try sock.next()) is .Err(e) {
+        break "$e"
+    }
+}
+}
+
+/// Queries over the live socket: run as the socket's principal and role,
+/// refused as `__op` would refuse them, and bounded by their principal's
+/// budget between changes, never by the public call budget.
+/// As many sockets of one principal's as it may hold, each past its hello,
+/// put in `held`; what one more is refused with (nothing if it is not).
+priv fn live_queries_most(api: fragment.e2e.api.Api, name: str, tabs: str, mut held: Vec<fragment.e2e.api.Socket>) -> str needs { e2e.All } fails { base.Oops } {
+    for _ in 0..fragment.proto.limits.LIVE_SOCKETS_PER_PRINCIPAL {
+        let t = fragment.e2e.api.Socket.open(api, name, "__live", .None, .Some(tabs.clone()))?
+        let hello = (try t.until("hello", 5))
+        held.push_linear(move t)
+        let _ = hello?
+    }
+    match move (try fragment.e2e.api.Socket.open(api, name, "__live", .None, .Some(tabs.clone()))) {
+        .Ok(one) => {
+            one.free()
+            ""
+        }
+        .Err(e) => "$e",
+    }
+}
+
+priv fn live_queries(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let (name, _) = chat(s, api, owner, "queries")?
+    let v = fragment.e2e.api.Socket.open(api, name, "__live", .None, .None)?
+    defer v.free()
+    let v_hello = v.until("hello", 5)?
+    let who = live_queries_ask(mut v, "who", "whoami", js.obj([]))?
+    s.ok(
+        "a query over a visitor's socket answers as the socket's principal and role",
+        js.of(who) == js.obj([
+            ("type", js.text("result")),
+            ("id", js.text("who")),
+            ("result", js.obj([("principal", js.of(js.at(v_hello, "principal"))), ("role", js.text("public"))])),
+        ]),
+        who,
+    )
+    let o = fragment.e2e.api.Socket.open(api, name, "__live", .Some(owner.clone()), .None)?
+    defer o.free()
+    let o_hello = o.until("hello", 5)?
+    let who_owner = live_queries_ask(mut o, "who", "whoami", js.obj([]))?
+    s.ok(
+        "and over a member's socket, as the member and their role",
+        js.at(who_owner, "result") == js.obj([("principal", js.of(js.at(o_hello, "principal"))), ("role", js.text("owner"))]) && js.at(o_hello, "principal") == js.of(api.identity(owner)?),
+        who_owner,
+    )
+    let above = live_queries_ask(mut v, "staff", "backstage", js.obj([]))?
+    s.ok(
+        "a query above the socket's role is refused as __op refuses it",
+        js.at(above, "id") == js.text("staff") && js.at(above, "error") == js.text("forbidden") && js.at(above, "status") == js.of(403i64) && above.get_view("result").is_none(),
+        above,
+    )
+    let act = live_queries_ask(mut v, "act", "say", js.obj([("text", js.text("over the socket"))]))?
+    let count = live_queries_ask(mut v, "count", "count", js.obj([]))?
+    s.ok(
+        "only a query runs over the socket: a mutation is refused there, and not run",
+        js.at(act, "error") == js.text("invalid_request") && js.at(act, "status") == js.of(400i64) && js.at(count, "result") == js.obj([("n", js.of(0i64))]),
+        "${e2e.said(act)} ${e2e.said(count)}",
+    )
+    let bad = live_queries_ask(mut v, "not an id!", "count", js.obj([]))?
+    let schema = live_queries_ask(mut v, "unknown", "no_such_query", js.obj([]))?
+    s.ok(
+        "a bad id or an unknown query is refused, with the id it came with",
+        js.at(bad, "error") == js.text("invalid_request") && js.at(bad, "id") == js.text("not an id!") && js.at(schema, "error") == js.text("unknown_operation") && js.at(schema, "status") == js.of(404i64),
+        "${e2e.said(bad)} ${e2e.said(schema)}",
+    )
+    // the principal's budget: LIVE_QUERIES_MAX between two changes
+    let r = api.op(owner, name, "say", "refill-1", js.obj([("text", js.text("a change"))]))?
+    let answered: Vec<std.json.Value> = []
+    for i in 0..=fragment.proto.limits.LIVE_QUERIES_MAX {
+        answered.push(live_queries_ask(mut v, "n$i", "count", js.obj([]))?)
+    }
+    let ran = answered.filter({ a => js.at(a, "result") == js.obj([("n", js.of(1i64))]) }).len()
+    let last = (seq.last(answered) ?? std.json.Value.Null)
+    s.ok(
+        "a socket runs 16 queries between two changes; the 17th is refused (429)",
+        r.status == 200 && ran == fragment.proto.limits.LIVE_QUERIES_MAX.to_u64() && js.at(last, "error") == js.text("rate_limited") && js.at(last, "status") == js.of(429i64),
+        "$ran ran; the last answered ${std.json.encode(last)}",
+    )
+    api.op(owner, name, "say", "refill-2", js.obj([("text", js.text("another change"))]))?
+    let after = live_queries_ask(mut v, "after", "count", js.obj([]))?
+    s.ok("and the next change refills it", js.at(after, "result") == js.obj([("n", js.of(2i64))]), after)
+    s.ok(
+        "result frames decode as LiveOut",
+        [who.clone(), who_owner.clone(), above.clone(), act.clone(), bad.clone(), last.clone(), after.clone()].all({ f => (try js.read<fragment.proto.live.LiveOut>((f).clone())).is_ok() }),
+        "",
+    )
+
+    // A principal's sockets share its budget: a socket opened again gets
+    // no fresh one. (A cookie names the visitor, as a browser's does.)
+    let visitor = "fragment_anon=${std.text.repeat("ab", 32)}"
+    api.op(owner, name, "say", "refill-3", js.obj([("text", js.text("a third change"))]))?
+    let w1 = fragment.e2e.api.Socket.open(api, name, "__live", .None, .Some(visitor.clone()))?
+    defer w1.free()
+    w1.until("hello", 5)?
+    let spent = 0
+    for i in 0..fragment.proto.limits.LIVE_QUERIES_MAX {
+        spent += (if js.at(live_queries_ask(mut w1, "w$i", "count", js.obj([]))?, "result") == js.obj([("n", js.of(3i64))]) { 1u64 } else { 0 })
+    }
+    let w2 = fragment.e2e.api.Socket.open(api, name, "__live", .None, .Some(visitor.clone()))?
+    defer w2.free()
+    w2.until("hello", 5)?
+    let more = live_queries_ask(mut w2, "w-more", "count", js.obj([]))?
+    s.ok(
+        "a visitor's sockets share one budget: a second socket runs nothing once the first spent it (429)",
+        spent == fragment.proto.limits.LIVE_QUERIES_MAX.to_u64() && js.at(more, "error") == js.text("rate_limited") && js.at(more, "status") == js.of(429i64),
+        "$spent ran on the first; the second answered ${std.json.encode(more)}",
+    )
+    w1.close()
+    w2.close()
+
+    // a principal holds at most LIVE_SOCKETS_PER_PRINCIPAL sockets
+    let tabs = "fragment_anon=${std.text.repeat("cd", 32)}"
+    let held: Vec<fragment.e2e.api.Socket> = []
+    let last = (try live_queries_most(api, name, tabs, mut held))
+    held.drain_with({ move t =>
+        t.close()
+        t.free()
+    })
+    let over = last?
+    s.ok(
+        "a principal holds at most ${fragment.proto.limits.LIVE_SOCKETS_PER_PRINCIPAL} sockets on a fragment; one more is refused (429)",
+        over.contains("429"),
+        over,
+    )
+
+    let opens = 3u32
+    let calls = (0u32, false)
+    for attempt in 0..2 {
+        let payer = "fragment_anon=${std.text.repeat("e$attempt", 32)}"
+        let at = live_queries_minute()
+        for _ in 0..opens {
+            let one = fragment.e2e.api.Socket.open(api, name, "__live", .None, .Some(payer.clone()))?
+            one.close()
+            one.free()
+        }
+        let went = 0u32
+        for i in 0..=fragment.proto.limits.PUBLIC_CALLS_PER_MIN {
+            if api.browser_op(name, "count", "pay-$attempt-$i", js.obj([]), .Some(payer.clone()))?.status != 200 {
+                break
+            }
+            went += 1
+        }
+        calls = (went, live_queries_minute() == at)
+        if calls.1 {
+            break
+        }
+    }
+    s.ok(
+        "a visitor's $opens socket opens are public calls: ${fragment.proto.limits.PUBLIC_CALLS_PER_MIN - opens} calls go through that minute, not ${fragment.proto.limits.PUBLIC_CALLS_PER_MIN}",
+        calls == (fragment.proto.limits.PUBLIC_CALLS_PER_MIN - opens, true),
+        "${calls.0} went through (within one minute: ${calls.1})",
+    )
+
+    // Who a signed-in socket is gets asked again once LIVE_IDENTITY_MS
+    // passed (a test lever ages the check): the owner's key is still
+    // theirs, and a key revoked meanwhile closes its socket (4001)
+    let signer = api.person()?
+    let spare = e2e.key()
+    let add = "/api/identities/me/keys"
+    let r = api.signed(signer, "POST", add, .Some(js.obj([("proof", js.of(api.proof(spare, "POST", add, signer)))])))?
+    let k = fragment.e2e.api.Socket.open(api, name, "__live", .Some(spare.clone()), .None)?
+    defer k.free()
+    let k_hello = k.until("hello", 5)?
+    s.ok("(a person's second key opens a socket as them)", r.status == 200 && js.at(k_hello, "principal") == js.of(api.identity(signer)?), k_hello)
+    let r = api.signed(signer, "DELETE", "/api/identities/me/keys/${fragment.core.npub.encode(spare.pubkey_hex())}", .None)?
+    let aged = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("age-live")), ("ms", js.of(fragment.proto.limits.LIVE_IDENTITY_MS))])))?
+    s.ok("(the test fleet ages the sockets' identity checks)", r.status == 200 && aged.status == 200 && (js.at(aged.body, "aged").as_u64() is .Some(n) && n >= 2), aged)
+    o.send(js.obj([("type", js.text("ping"))]))?
+    let still = o.until("pong", 5)?
+    s.ok("a signed-in socket asked about again goes on while its key is still its person's", js.at(still, "type") == js.text("pong"), still)
+    k.send(js.obj([("type", js.text("ping"))]))?
+    let closed = loop {
+        match (try k.next()) {
+            .Ok(_) => continue,
+            .Err(e) => break "$e",
+        }
+    }
+    s.ok("a socket whose key was revoked is closed at its next frame once asked again (4001)", closed.contains("4001"), closed)
+
+    let spare = e2e.key()
+    let r = api.signed(signer, "POST", add, .Some(js.obj([("proof", js.of(api.proof(spare, "POST", add, signer)))])))?
+    let k = fragment.e2e.api.Socket.open(api, name, "__live", .Some(spare.clone()), .None)?
+    defer k.free()
+    let k_hello = k.until("hello", 5)?
+    let site = "fragment_site=${fragment.e2e.lanes.signin.site_cookie(api, api.sign_in(fragment.e2e.api.Api.email_of(owner))?, name)?}"
+    let c = fragment.e2e.api.Socket.on_host(api, name, "__live", .None, .Some(site), .Some(api.site_origin(name)))?
+    defer c.free()
+    let c_hello = c.until("hello", 5)?
+    s.ok(
+        "(another key of a person's, and the owner's page by its site cookie, open sockets as them)",
+        r.status == 200 && js.at(k_hello, "principal") == js.of(api.identity(signer)?) && js.at(c_hello, "principal") == js.at(o_hello, "principal"),
+        "${std.json.encode(k_hello)} ${std.json.encode(c_hello)}",
+    )
+    let forgot = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("forget-live"))])))?
+    let revoked = api.signed(signer, "DELETE", "/api/identities/me/keys/${fragment.core.npub.encode(spare.pubkey_hex())}", .None)?
+    let aged = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("age-live")), ("ms", js.of(fragment.proto.limits.LIVE_IDENTITY_MS))])))?
+    s.ok(
+        "(the test fleet forgets the sockets, as waking does; that key is revoked; the checks are aged)",
+        forgot.status == 200 && revoked.status == 200 && aged.status == 200,
+        "$forgot $revoked $aged",
+    )
+    o.send(js.obj([("type", js.text("ping"))]))?
+    let still: Result<std.json.Value, base.Oops> = (try o.until("pong", 5))
+    s.ok("a key's socket asked again after the object woke goes on: its key is in its attachment", (still is .Ok(p) && js.at(p, "type") == js.text("pong")), e2e.debug(still))
+    k.send(js.obj([("type", js.text("ping"))]))?
+    let closed = live_queries_closed_by(mut k)
+    s.ok("a key revoked while the object slept closes its socket at its next frame once asked again (4001)", closed.contains("4001"), closed)
+    c.send(js.obj([("type", js.text("ping"))]))?
+    let closed = live_queries_closed_by(mut c)
+    s.ok("a socket signed in by cookie, its object woken since, is closed to reconnect, never trusted as it was (4001)", closed.contains("4001"), closed)
+
+    // a socket's role is fixed while it is open: a member whose role
+    // changes has theirs reopened (4001, which the library reconnects
+    // after), and the new one runs queries at the new role
+    let member = api.person()?
+    api.share(name, member.pubkey_hex(), "editor")?
+    let m = fragment.e2e.api.Socket.open(api, name, "__live", .Some(member.clone()), .None)?
+    defer m.free()
+    m.until("hello", 5)?
+    let as_editor = live_queries_ask(mut m, "staff", "backstage", js.obj([]))?
+    api.signed(owner, "PUT", "/api/f/$name/members/${member.pubkey_hex()}", .Some(js.obj([("role", js.text("viewer"))])))?
+    let closed = ""
+    for _ in 0..20 {
+        match (try m.next()) {
+            .Ok(_) => continue,
+            .Err(e) => {
+                closed = "$e"
+                break
+            }
+        }
+    }
+    s.ok(
+        "an editor's queries run as an editor; their role changing closes their socket with 4001",
+        js.at(as_editor, "result") == js.obj([("role", js.text("editor"))]) && closed.contains("4001"),
+        "${std.json.encode(as_editor)}; closed: $closed",
+    )
+    let m = fragment.e2e.api.Socket.open(api, name, "__live", .Some(member.clone()), .None)?
+    defer m.free()
+    let again = m.until("hello", 5)?
+    let as_viewer = live_queries_ask(mut m, "staff", "backstage", js.obj([]))?
+    s.ok("their new socket has the new role, and its queries run at it", js.at(again, "role") == js.text("viewer") && js.at(as_viewer, "error") == js.text("forbidden"), "${std.json.encode(again)} ${std.json.encode(as_viewer)}")
+
+}
+
+/// Fills `room` past a page by count (more records than `CHANNEL_PAGE`)
+/// and, when `bytes`, then past a page by size; answers how many records.
+priv fn fill_past_a_page(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, bytes: bool) -> i64 needs { e2e.All } fails { base.Oops } {
+    let total = 0
+    for i in 0..fragment.proto.limits.CHANNEL_PAGE / fragment.proto.limits.EFFECTS_MAX + 1 {
+        let r = api.op(keys, name, "bulk", "small-$i", js.obj([("n", js.of(fragment.proto.limits.EFFECTS_MAX)), ("size", js.of(16i64))]))?
+        if !(r.status == 200) { fail base.oops("bulk: $r") }
+        total += fragment.proto.limits.EFFECTS_MAX.to_i64()
+    }
+    // records of 60 KiB, past the byte budget of one page (an HTTP page's,
+    // the larger)
+    let size = 60 * 1024
+    for i in 0..if bytes { fragment.proto.limits.CHANNEL_HTTP_PAGE_MAX_BYTES / size + 3 } else { 0 } {
+        let r = api.op(keys, name, "bulk", "big-$i", js.obj([("n", js.of(1i64)), ("size", js.of(size))]))?
+        if !(r.status == 200) { fail base.oops("bulk: $r") }
+        total += 1
+    }
+    total
+}
+
+pub fn routes(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("routes", []) {
+        return
+    }
+    let owner = api.person()?
+    let (name, c) = chat(s, api, owner, "routes")?
+    s.commit(c, [("site/index.html", .Some(b"<p>the site</p>"))])?
+    s.deploy(c)?
+    let r = api.page(name, "", .None)?
+    s.ok("a site file wins over the app's routes", r.status == 200 && r.text.contains("the site"), r)
+    let r = api.page(name, "hello", .None)?
+    s.ok("any other path goes to the App's fetch, which imports applib/ modules (HELLO! is theirs)", r.status == 200 && r.text.contains("HELLO!"), r)
+    s.ok("and sees who is asking", r.text.contains("anonymous as public at /hello"), r)
+    let r = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "hello"), keys: .Some(owner.clone()), ..fragment.e2e.api.Call.default() })?
+    s.ok("a signed member is named to the app", r.text.contains(api.identity(owner)?) && r.text.contains("as owner"), r)
+    let r = api.call(fragment.e2e.api.Call { method: "POST", url: api.site_url(name, "echo"), body: .Some(b"ping".clone()), content_type: .Some("text/plain"), ..fragment.e2e.api.Call.default() })?
+    s.ok("the app's routes take other methods", r.status == 200 && r.text == "echo: ping", r)
+    let view = "${(js.at(api.status(owner, name)?.body, "viewToken").as_str() ?? "")}"
+    let r = api.page(name, "query?a=1&view=$view&b=2", .None)?
+    s.ok("the app's fetch is handed its query without the share link's token", r.status == 200 && r.text == "query: ?a=1&b=2" && !view.is_empty(), r)
+    let r = api.page(name, "query?view=$view", .None)?
+    s.ok("and no query at all when the token was all of it", r.status == 200 && r.text == "query: ", r)
+    let r = api.page(name, "missing", .None)?
+    s.ok("the app answers its own 404s", r.status == 404 && r.text.contains("no such route"), r)
+    let r = api.page(name, "__nothing", .None)?
+    s.ok("__ paths never reach the app", r.status == 404 && !r.text.contains("no such route"), r)
+
+}
+
+// its fragment.json as main holds it (`GET manifest` says its face's title)
+priv fn apps_cli_file(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> str needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(keys, "GET", "/api/f/$name/file?path=fragment.json", .None)?
+    r.text
+}
+
+priv fn apps_cli(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, home: str, keys: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, keys, "cli-appearance")?
+    s.cli_json(api, home, ["create", name.clone(), "--template", "blank", "--visibility", "public", "--json"])?
+    let before = api.signed(keys, "GET", "/api/f/$name/manifest", .None)?
+    s.ok("CLI template creation gives the app its own display name instead of Blank", (js.at(js.at(before.body, "meta"), "title").as_str() is .Some(t) && !t.is_empty() && t != "Blank"), before.body)
+    // work waiting on main, undeployed; then a rename (FIN-541)
+    let waiting = api.signed(keys, "POST", "/api/f/$name/files", .Some(js.obj([
+        ("message", js.text("not yet")),
+        ("files", js.list([js.obj([("path", js.text("site/waiting.txt")), ("text", js.text("not deployed\n"))])])),
+    ])))?
+    let pins = js.at(api.status(keys, name)?.body, "pins").clone()
+    let renamed = s.cli_json(api, home, ["rename", name.clone(), "Meals this week", "--json"])?
+    let status = api.status(keys, name)?
+    let served = api.page(name, "waiting.txt", .None)?
+    s.ok(
+        "CLI rename of an app with undeployed work on main deploys none of it (FIN-541): its pins stay, its page serves nothing of main's, and its name changes",
+        waiting.status == 200 && js.at(status.body, "pins") == js.of(pins) && served.status == 404 && js.at(status.body, "title") == js.text("Meals this week"),
+        js.obj([
+            ("pins", js.list([js.of(pins), js.of(js.at(status.body, "pins"))])),
+            ("served", js.of(served.status)),
+            ("title", js.of(js.at(status.body, "title"))),
+        ]),
+    )
+    let after = apps_cli_file(api, keys, name)?
+    let again = s.cli_json(api, home, ["rename", name.clone(), "Meals this week", "--json"])?
+    s.ok(
+        "CLI rename commits nothing (its fragment.json as it was), and is safe to repeat",
+        !after.is_empty() && apps_cli_file(api, keys, name)? == after && js.at(renamed, "title") == js.at(again, "title") && js.at(api.status(keys, name)?.body, "pins") == js.of(pins),
+        js.obj([("manifest", js.of(after)), ("renamed", js.of(renamed)), ("again", js.of(again))]),
+    )
+    let titles: Vec<std.json.Value> = []
+    for title in ["Meal archive", "Meals this week", "Meals this week"] {
+        s.cli_json(api, home, ["rename", name.clone(), title.clone(), "--json"])?
+        let status = api.status(keys, name)?
+        let listed = fragment.e2e.lanes.faces.row(api, keys, name)
+        titles.push(js.obj([
+            ("wanted", js.of(title)),
+            ("status", js.of(js.at(status.body, "title"))),
+            ("list", js.of(js.at(listed, "title"))),
+        ]))
+    }
+    s.ok("CLI rename A to B to A and an immediate repeat each change the name its status and list show", titles.all({ r => js.at(r, "wanted") == js.at(r, "status") && js.at(r, "wanted") == js.at(r, "list") }), js.of(titles))
+    if s.shoots_cards() {
+        let receipt = s.cli_json(api, home, ["preview", name.clone(), "--json"])?
+        s.ok("CLI preview asks for a screenshot and returns its completion receipt", js.at(receipt, "since").as_i64().is_some() && js.at(receipt, "live").is_str(), receipt)
+    } else {
+        s.skip_card("CLI preview asks for a screenshot and returns its completion receipt")
+    }
+    let label = e2e.must(base.split_once(name, "--"), "the name has a suffix")?.0
+    let claimed = s.cli_json(api, home, ["address", name.clone(), label.clone(), "--json"])?
+    let read = s.cli_json(api, home, ["address", name.clone(), "--json"])?
+    let replay = s.cli_json(api, home, ["address", name, label.clone(), "--json"])?
+    s.ok("CLI address claims and reads the same permanent binding, including on retry", claimed == read && read == replay && js.at(js.at(claimed, "address"), "label") == js.of(label), read)
+    let second = s.named(api, keys, "cli-title")?
+    s.cli_json(api, home, ["create", second.clone(), "--template", "blank", "--title", "My chosen name", "--json"])?
+    let mf = api.signed(keys, "GET", "/api/f/$second/manifest", .None)?
+    s.ok("CLI creation honours an explicit display name", js.at(js.at(mf.body, "meta"), "title") == js.text("My chosen name"), mf.body)
+    let init_name = s.named(api, keys, "cli-init-title")?
+    let work = s.dir("cli-init-title")?
+    let out = s.bare_cli().args(["init", init_name.clone(), "--template", "blank", "--title", "Weekend plans", "--json"])
+        .current_dir(work).env("HOME", home).env("FRAGMENT_HOST", api.base).env_remove("FRAGMENT_OUTPUT").output() catch { e => fail base.oops("$e") }
+    let local = manifest_in(paths.join(work, init_name))?
+    let live = api.signed(keys, "GET", "/api/f/$init_name/manifest", .None)?
+    s.ok("CLI init puts its chosen name in both the working copy and the first live deploy", out.status.success() && js.at(js.at(local, "meta"), "title") == js.text("Weekend plans") && js.at(js.at(live.body, "meta"), "title") == js.text("Weekend plans"), std.text.from_utf8_lossy(out.stderr))
+    let scaffold = s.dir("cli-new-title")?
+    let out = s.bare_cli().args(["new", ".", "--template", "blank"]).current_dir(scaffold).output() catch { e => fail base.oops("$e") }
+    let local = manifest_in(scaffold)?
+    s.ok("CLI new in the current directory uses that folder's name instead of Blank", out.status.success() && js.at(js.at(local, "meta"), "title") != js.text("Blank"), local)
+
+}
+
+priv fn archive_rm_cli_row(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(keys, "GET", "/api/fragments", .None)?
+    (js.array(js.at(r.body, "fragments")).and_then({ move l => l.find({ f => js.at(f, "name") == js.of(name) }) }) ?? std.json.Value.Null)
+}
+
+/// Rust's `(1..=n).collect()`.
+priv fn one_to(n: i64) -> Vec<i64> {
+    seq.range(1, (n + 1).to_u64()).map({ i => i.to_i64() })
+}
+
+/// `cmd` run with `input` for its stdin, to its end.
+priv fn answered(cmd: proc.Command, input: [u8]) -> proc.Output needs { e2e.All } fails { base.Oops } {
+    let ran = child.output_of(cmd, input, clock.NEVER) catch { e => fail base.oops("$e") }
+    ran ?? fail base.oops("it never ended")
+}
+
+/// The `fragment.json` of the working copy in `dir`.
+priv fn manifest_in(dir: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let bytes = files.read(paths.join(dir, "fragment.json")) catch { e => fail base.oops("$e") }
+    js.parse_bytes(bytes) catch { e => fail base.oops(js.says(e)) }
+}
+
+/// A CLI command started with its output kept in `log`.
+priv fn kept_running(cmd: proc.Command, log: str) -> proc.Child needs { e2e.All } fails { base.Oops } {
+    let to = files.create(log) catch { e => fail base.oops("$e") }
+    let ran = (try cmd.clone().stdin(proc.Stdio.Null).stdout(.To { fd: to.raw_fd() }).stderr(proc.Stdio.Null).spawn())
+    to.close()
+    match move ran {
+        .Ok(kid) => kid,
+        .Err(e) => fail base.oops("$e"),
+    }
+}
+
+priv fn archive_rm_cli_at_terminal(s: fragment.e2e.Suite, asked: str, home: str, api: fragment.e2e.api.Api, typed: str) -> (Option<i32>, str) needs { e2e.All } fails { base.Oops } {
+    let ask = proc.Command.new("script")
+        .args(["-qec", "'${s.cli}' rm $asked", "/dev/null"])
+        .env("HOME", home)
+        .env("FRAGMENT_HOST", api.base)
+        .env_remove("FRAGMENT_OUTPUT")
+        .env_remove("XDG_CONFIG_HOME")
+    let out = answered(ask, std.bytes.of_str(typed))?
+    (out.status.code(), std.text.from_utf8_lossy(out.stdout))
+}
+
+/// `fragment archive`, `unarchive` and `rm` (Paul, 2026-11-17): archiving
+/// is the caller's own list's, and unarchiving brings it back; `rm` is its
+/// owner's alone, a script's as before (no terminal, no question), and at
+/// a terminal only once its name is typed back.
+priv fn archive_rm_cli(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, home: str, keys: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, keys, "cli-shelved")?
+    s.cli_json(api, home, ["create", name.clone(), "--template", "blank", "--json"])?
+    let archived = s.cli_json(api, home, ["archive", name.clone(), "--json"])?
+    let listed = archive_rm_cli_row(api, keys, name)?
+    let unarchived = s.cli_json(api, home, ["unarchive", name.clone(), "--json"])?
+    let back = archive_rm_cli_row(api, keys, name)?
+    s.ok(
+        "fragment archive archives it in the caller's own list, and fragment unarchive brings it back",
+        js.of(archived) == js.obj([("name", js.of(name)), ("archived", js.yes(true))]) && js.at(listed, "archived") == js.yes(true) && js.of(unarchived) == js.obj([("name", js.of(name)), ("archived", js.yes(false))]) && js.at(back, "archived") != js.yes(true) && js.at(back, "name") == js.of(name),
+        js.obj([
+            ("archived", js.of(archived)),
+            ("listed", js.of(listed)),
+            ("unarchived", js.of(unarchived)),
+            ("back", js.of(back)),
+        ]),
+    )
+
+    // someone else's CLI: refused, and nothing deleted
+    let other = s.dir("cli-home-other")?
+    s.login(api, other)?
+    let out = s.cli(api, other, ["rm", name.clone(), "--yes", "--json"])?
+    let refused: std.json.Value = (js.decode_bytes(out.stdout) ?? std.json.Value.Null)
+    let kept = api.status(keys, name)?
+    s.ok(
+        "fragment rm by anyone but its owner is refused, and deletes nothing",
+        out.status.code() == .Some(1) && seq.has(["forbidden", "not_found"], (js.at(js.at(refused, "error"), "code").as_str() ?? "")) && kept.status == 200,
+        js.obj([("refused", js.of(refused)), ("status", js.of(kept.status))]),
+    )
+
+    // a script (no terminal) is not asked, as before
+    let gone = s.cli_json(api, home, ["rm", name.clone(), "--json"])?
+    let after = api.status(keys, name)?
+    s.ok(
+        "fragment rm from a script (no terminal) deletes its owner's fragment unasked, as before: 404 after, out of their list",
+        js.of(gone) == js.obj([("deleted", js.yes(true)), ("name", js.of(name))]) && after.status == 404 && archive_rm_cli_row(api, keys, name)?.is_null(),
+        js.obj([("rm", js.of(gone)), ("status", js.of(after.status))]),
+    )
+
+    // at a terminal (util-linux `script` gives the CLI one): only its name
+    // typed back deletes it
+    if e2e.on_macos() {
+        return
+    }
+    let asked = s.named(api, keys, "cli-asked")?
+    s.cli_json(api, home, ["create", asked.clone(), "--template", "blank", "--json"])?
+    let (wrong_exit, wrong) = archive_rm_cli_at_terminal(s, asked, home, api, "Cli asked\n")?
+    let still = api.status(keys, asked)?
+    let (right_exit, right) = archive_rm_cli_at_terminal(s, asked, home, api, "$asked\n")?
+    let after = api.status(keys, asked)?
+    s.ok(
+        "fragment rm at a terminal asks for its name typed back: anything else deletes nothing (exit 2); its name deletes it, saying its files go",
+        wrong_exit == .Some(2)
+            && wrong.contains("Type $asked to delete it")
+            && wrong.contains("nothing deleted")
+            && still.status == 200
+            && right_exit == .Some(0)
+            && right.contains("deleted $asked for everyone in it")
+            && right.contains("data and files go")
+            && after.status == 404,
+        js.obj([
+            ("wrong", js.list([js.of(wrong_exit), js.of(wrong), js.of(still.status)])),
+            ("right", js.list([js.of(right_exit), js.of(right), js.of(after.status)])),
+        ]),
+    )
+
+}
+
+priv fn cli_sent(to: str, r: fragment.e2e.api.Reply) -> bool {
+    r.status == 302 && r.header("location") == to && r.header("cache-control") == "no-store"
+}
+
+// `fragment login --host` names it once: with no FRAGMENT_HOST, the host
+// it logged in to is the CLI's from then on
+priv fn cli_bare(home: str, s: fragment.e2e.Suite, args: [str]) -> std.json.Value needs { e2e.All } {
+    let out = s.bare_cli().args(args).env("HOME", home).env_remove("FRAGMENT_HOST").env_remove("FRAGMENT_OUTPUT")
+    ((try out.output()).ok().and_then({ move o => (try js.parse_bytes(o.stdout)).ok() }) ?? std.json.Value.Null)
+}
+
+// --json names a refusal by the host's own code (these were server_error)
+priv fn cli_refused(api: fragment.e2e.api.Api, home: str, s: fragment.e2e.Suite, args: [str]) -> (Option<i32>, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let out = s.cli(api, home, args)?
+    (out.status.code(), (js.decode_bytes<std.json.Value>(out.stdout) ?? std.json.Value.Null))
+}
+
+// `fragment mcp`: the described operations as an MCP server's tools, over stdio
+priv fn cli_mcp_of(name: str, home: str, api: fragment.e2e.api.Api, s: fragment.e2e.Suite, named: bool, write: bool, calls: [(str, std.json.Value)]) -> Vec<std.json.Value> needs { e2e.All } fails { base.Oops } {
+    let args: Vec<str> = ["mcp"]
+    if named { args.push(name.clone()) }
+    if write { args.push("--write") }
+    let asks = ""
+    let init = js.obj([
+        ("protocolVersion", js.text("2025-06-18")),
+        ("capabilities", js.obj([])),
+        ("clientInfo", js.obj([("name", js.text("e2e")), ("version", js.text("1"))])),
+    ])
+    asks.push("${std.json.encode(js.obj([("jsonrpc", js.text("2.0")), ("id", js.of(0i64)), ("method", js.text("initialize")), ("params", js.of(init))]))}\n")
+    asks.push("${std.json.encode(js.obj([("jsonrpc", js.text("2.0")), ("method", js.text("notifications/initialized"))]))}\n")
+    asks.push("${std.json.encode(js.obj([("jsonrpc", js.text("2.0")), ("id", js.of(1i64)), ("method", js.text("tools/list"))]))}\n")
+    for i in 0..calls.len() { let (tool, arguments) = calls[i];
+        asks.push("${std.json.encode(js.obj([
+            ("jsonrpc", js.text("2.0")),
+            ("id", js.of(i + 2)),
+            ("method", js.text("tools/call")),
+            ("params", js.obj([("name", js.of(tool)), ("arguments", js.of(arguments))])),
+        ]))}\n")
+    }
+    let out = answered(s.bare_cli().args(args).env("HOME", home).env("FRAGMENT_HOST", api.base).stdout(proc.Stdio.Piped), std.bytes.of_str(asks))?
+    (std.text.from_utf8_lossy(out.stdout).lines().map({ l => (js.parse(l) catch { _ => js.obj([("not JSON-RPC", js.of(l))]) }) }))
+}
+
+priv fn cli_tools(list: std.json.Value) -> Vec<str> {
+    (js.array(js.at(js.at(list, "result"), "tools")).map({ move t => seq.filter_map(t, { t => js.at(t, "name").as_str().map({ move x => "$x" }) }) }) ?? std.Default.default())
+}
+
+// `fragment mcp` naming no fragment: the platform's tools, every
+// fragment the key's person reaches (fragment_core::tools::agent)
+priv fn cli_text(a: std.json.Value) -> str {
+    "${(js.at(js.nth(js.at(js.at(a, "result"), "content"), 0), "text").as_str() ?? "")}"
+}
+
+priv fn cli_charge(key: str, units: u64) -> i64 fails { base.Oops } {
+    let (vendor, unit) = e2e.must(base.split_once(key, ":"), "a vendor's unit")?
+    let c = e2e.must(fragment.core.catalog.default_charges(vendor).find({ c => c.unit == unit }), "the book prices each unit")?
+    let (micros, per) = (c.price.micros, c.price.per)
+    let book = fragment.core.price.book.PriceBook { keys: [fragment.core.price.book.KeyPrice { key: key.clone(), micros, per }], ..fragment.core.price.book.PriceBook.defaults() }
+    e2e.priced(book, fragment.core.price.usage.Usage.Key { key: key.clone(), units }, "a unit's row is priced")?.charge
+}
+
+priv fn cli_lines(r: std.json.Value, log: str) -> i64 needs { e2e.All } {
+    (files.read_to_string(log) ?? std.Default.default()).lines().filter({ l => l.contains(r#""type":"record""#) }).len().to_i64()
+}
+
+priv fn cli_has(mine: std.json.Value, f: str) -> bool {
+    (js.array(js.at(mine, "fragments")) is .Some(l) && l.any({ x => js.at(x, "name") == js.of(f) }))
+}
+
+priv fn cli_invite(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, home: str, to: str) -> str needs { e2e.All } fails { base.Oops } {
+    let email = "t-${e2e.key().pubkey_hex()[..12]}@e2e.test"
+    std.text.from_utf8_lossy(s.cli(api, home, ["members", "add", to.clone(), email])?.stdout)
+}
+
+priv fn cli_commit_of(listed: fragment.e2e.api.Reply, path: str) -> std.json.Value {
+    (js.array(js.at(listed.body, "files")).and_then({ move l => l.find({ f => js.at(f, "path") == js.of(path) }) }).map({ move f => js.at(f, "lastCommitSha").clone() }) ?? std.json.Value.Null)
+}
+
+priv fn cli_text_of(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, path: str) -> str needs { e2e.All } {
+    ((try api.signed(keys, "GET", "/api/f/$name/file?path=$path", .None)).map({ move r => r.text }).ok() ?? std.Default.default())
+}
+
+pub fn cli(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("cli", []) {
+        return
+    }
+    let home = s.dir("cli-home")?
+    // the agent docs on the platform's origin are the CLI's own, for an agent
+    // without it, filled in with this node's own platform and fragments; the
+    // CLI prints the same, filled in with the host it calls
+    let fragments = "${base.trim_end(api.site_url("<name>", ""), "/")}"
+    for (path, command, doc) in [("/llms.txt", "skill", fragment.templates.SKILL_MD), ("/llms-full.txt", "guide", fragment.templates.GUIDE_MD)] {
+        let release = std.text.from_utf8_lossy(fragment.templates_assets.bytes(doc))
+        let printed = std.text.from_utf8_lossy(s.cli(api, home, [command.clone()])?.stdout)
+        let r = api.unsigned("GET", path, .None)?
+        let again = api.call(fragment.e2e.api.Call { method: "GET", url: "${api.base}$path", extra: [("if-none-match", r.header("etag"))], ..fragment.e2e.api.Call.default() })?
+        s.ok(
+            "$path is `fragment $command`'s text with this node's own platform and fragments, as plain text, revalidated",
+            r.status == 200
+                && r.header("content-type") == "text/plain; charset=utf-8"
+                && r.text == fragment.templates.agent_doc(release, api.base, fragments)
+                && printed == fragment.templates.agent_doc(release, api.base, fragment.templates.ANY_FRAGMENT)
+                && again.status == 304,
+            "${r.status} ${r.header("content-type")}: ${r.text.len()} bytes, the CLI's ${printed.len()}; again ${again.status}",
+        )
+        s.ok(
+            "$path says to sign in here (${api.base}), names this node's fragments, and no other host",
+            r.text.contains("fragment login --host ${api.base}\n")
+                && r.text.contains(fragments)
+                && !r.text.contains("fragment.club")
+                && !r.text.contains(fragment.templates.PLATFORM_BLANK)
+                && !r.text.contains(fragment.templates.FRAGMENT_BLANK),
+            r.text[..std.num.min(r.text.len(), 400)],
+        )
+    }
+    // the install they show, from this platform's `/cli/`: a `302`, never
+    // cached, to that file of the exact CLI release the platform names
+    // (`x-fragment-cli`: a local node's crate::CLI_VERSION, a deployment's
+    // the one CI or finite.chat named as it deployed), never GitHub's
+    // latest; a file no release holds is 404
+    let named = api.unsigned("HEAD", "/healthz", .None)?.header("x-fragment-cli")
+    let file = "fragment-Linux-x86_64.tar.gz"
+    let (got, head) = (api.unsigned("GET", "/cli/$file", .None)?, api.unsigned("HEAD", "/cli/$file", .None)?)
+    let other = api.unsigned("GET", "/cli/fragment-Windows-x86_64.tar.gz", .None)?
+    let to = "${fragment.core.release.CLI_DOWNLOADS}v$named/$file"
+    s.ok(
+        "the install's /cli/<file> sends each machine to that file of the exact CLI release this platform names, uncached; a file no release holds is 404",
+        fragment.core.release.cli_version(named).is_some()
+            && (s.hosted() || named == fragment.e2e.CLI_VERSION)
+            && cli_sent(to, got)
+            && cli_sent(to, head)
+            && other.status == 404,
+        js.obj([
+            ("named", js.of(named)),
+            ("get", js.list([js.of(got.status), js.of(got.header("location")), js.of(got.header("cache-control"))])),
+            ("head", js.list([js.of(head.status), js.of(head.header("location"))])),
+            ("other", js.of(other.status)),
+        ]),
+    )
+    s.login(api, home)?
+    let logged = cli_bare(home, s, ["login", "--host", api.base.clone(), "--no-browser", "--json"])
+    let (host, me) = (cli_bare(home, s, ["host", "--json"]), cli_bare(home, s, ["whoami", "--json"]))
+    s.ok(
+        "fragment login --host keeps the host it logged in to: later commands call it unnamed",
+        js.at(js.at(logged, "data"), "host") == js.of(api.base) && js.at(js.at(host, "data"), "host") == js.of(api.base) && js.at(me, "ok") == js.yes(true),
+        js.obj([("login", js.of(logged)), ("host", js.of(host)), ("whoami", js.of(me))]),
+    )
+    let keys = e2e.must(s.cli_keys(home), "the CLI logged in")?
+    apps_cli(mut s, api, home, keys)?
+    archive_rm_cli(mut s, api, home, keys)?
+    let (name, c) = chat(s, api, keys, "cli")?
+    let r = s.cli_json(api, home, ["call", name.clone(), "say", "--input", r#"{"text":"from the cli"}"#, "--id", "cli-1", "--json"])?
+    s.ok("fragment call runs an operation", js.at(js.at(r, "result"), "id") == js.of(1i64) && js.at(r, "replayed") == js.yes(false), r)
+    let r = s.cli_json(api, home, ["call", name.clone(), "say", "--input", r#"{"text":"from the cli"}"#, "--id", "cli-1", "--json"])?
+    s.ok("the same --id replays", js.at(r, "replayed") == js.yes(true), r)
+    let out = s.cli(api, home, ["call", name.clone(), "say", "--input", "{}"])?
+    s.ok("a schema refusal is reported", !out.status.success() && std.text.from_utf8_lossy(out.stderr).contains("/text: is required"), std.text.from_utf8_lossy(out.stderr))
+    let (exit, v) = cli_refused(api, home, s, ["call", name.clone(), "say", "--input", "{}", "--json"])?
+    s.ok("with --json it is invalid_request (exit 1)", exit == .Some(1) && js.at(js.at(v, "error"), "code") == js.text("invalid_request"), v)
+    let (exit, v) = cli_refused(api, home, s, ["call", name.clone(), "say", "--input", r#"{"text":"other"}"#, "--id", "cli-1", "--json"])?
+    s.ok("an --id reused with another input is conflicting_body", exit == .Some(1) && js.at(js.at(v, "error"), "code") == js.text("conflicting_body"), v)
+    let (exit, v) = cli_refused(api, home, s, ["call", name.clone(), "say", "--input", "{not json", "--json"])?
+    s.ok("input that is not JSON is invalid_usage (exit 2)", exit == .Some(2) && js.at(js.at(v, "error"), "code") == js.text("invalid_usage"), v)
+    // an input over the 128 KiB one argument holds on Linux: from a file, or stdin
+    let big = paths.join(s.scratch, "big-input.json")
+    let chars = 200 * 1024
+    files.write_text(big, std.json.encode(js.obj([("text", js.of(std.text.repeat("x", chars)))]))) catch { e => fail base.oops("$e") }
+    let from_file = s.cli_json(api, home, ["call", name.clone(), "measure", "--input", "@${big}", "--json"])?
+    let piped = s.bare_cli()
+        .args(["call", name.clone(), "measure", "--input", "-", "--json"])
+        .env("HOME", home)
+        .env("FRAGMENT_HOST", api.base)
+        .env_remove("FRAGMENT_OUTPUT")
+    let whole: Vec<u8> = files.read(big) catch { e => fail base.oops("$e") }
+    let from_stdin = ((try js.parse_bytes(answered(piped, whole)?.stdout)).ok() ?? std.json.Value.Null)
+    s.ok(
+        "fragment call --input @file, or - for stdin, sends an input of $chars characters whole",
+        js.at(js.at(from_file, "result"), "chars") == js.of(chars) && js.at(js.at(js.at(from_stdin, "data"), "result"), "chars") == js.of(chars),
+        js.obj([("file", js.of(from_file)), ("stdin", js.of(from_stdin))]),
+    )
+    let (exit, v) = cli_refused(api, home, s, ["call", name.clone(), "measure", "--input", "@/nowhere/at-all.json", "--json"])?
+    s.ok("a file that is not there is invalid_usage (exit 2)", exit == .Some(2) && js.at(js.at(v, "error"), "code") == js.text("invalid_usage"), v)
+    // `fragment schedule` (docs/api.md, "Scheduled records"; the triggers
+    // section adds, fires and removes them on an app, the computers section
+    // an agent's): off a computer it names its fragment, a record is JSON,
+    // and an app lists none and keeps none on a channel that takes no posts
+    let (unnamed_exit, unnamed) = cli_refused(api, home, s, ["schedule", "list", "--json"])?
+    let (listed_exit, listed) = cli_refused(api, home, s, ["schedule", "list", name.clone(), "--json"])?
+    let (bad_exit, bad) = cli_refused(api, home, s, ["schedule", "add", name.clone(), "--cron", "0 * * * *", "--channel", "room", "--record", "{not json", "--json"])?
+    let (room_exit, room) = cli_refused(api, home, s, ["schedule", "add", name.clone(), "--cron", "0 * * * *", "--channel", "room", "--record", r#"{"said":"hi"}"#, "--json"])?
+    s.ok(
+        "fragment schedule: no fragment named off a computer, and a record that is no JSON, are invalid_usage (exit 2); an app lists none, and schedules none on a channel that takes no posts (invalid_request, exit 1)",
+        unnamed_exit == .Some(2)
+            && js.at(js.at(unnamed, "error"), "code") == js.text("invalid_usage")
+            && bad_exit == .Some(2)
+            && js.at(js.at(bad, "error"), "code") == js.text("invalid_usage")
+            && listed_exit == .Some(0)
+            && js.at(js.at(listed, "data"), "schedules") == js.list([])
+            && room_exit == .Some(1)
+            && js.at(js.at(room, "error"), "code") == js.text("invalid_request")
+            && (js.at(js.at(room, "error"), "message").as_str() is .Some(m) && m.contains("takes no posts")),
+        js.obj([("unnamed", js.of(unnamed)), ("bad", js.of(bad)), ("listed", js.of(listed)), ("room", js.of(room))]),
+    )
+    let quote = js.obj([
+        ("items", js.list([js.obj([("model", js.text("cheap")), ("input", js.of(1_000i64)), ("output", js.of(100i64)), ("calls", js.of(4i64))])])),
+    ])
+    let read = cli_mcp_of(name, home, api, s, true, false, [("count", js.obj([])), ("measure", js.obj([])), ("say", js.obj([("text", js.text("from mcp"))])), ("fragment-quote", quote)])?
+    let wrote = cli_mcp_of(name, home, api, s, true, true, [("say", js.obj([("text", js.text("from mcp"))]))])?
+    let said = api.signed(keys, "GET", "/api/f/$name/channels/room", .None)?
+    s.ok(
+        "fragment mcp serves the described queries over stdio, a reader's search and a quote, signed with the CLI's key: a call answers, a refused one is the tool's error with the platform's code, and a write without --write is refused",
+        read.len() == 6
+            && js.at(js.at(js.at(read[0], "result"), "serverInfo"), "title") == js.of(name)
+            && cli_tools(read[1]) == ["count", "measure", "fragment-search", "fragment-quote"]
+            && js.at(js.at(js.at(read[2], "result"), "structuredContent"), "n").as_u64().is_some()
+            && js.at(js.at(read[3], "result"), "isError") == js.yes(true)
+            && js.at(js.at(js.at(js.at(read[3], "result"), "structuredContent"), "error"), "code") == js.text("invalid_request")
+            && (js.at(js.at(js.at(js.at(read[3], "result"), "structuredContent"), "error"), "message").as_str() is .Some(m) && m.contains("/text: is required"))
+            && (js.at(js.at(read[4], "error"), "message").as_str() is .Some(m) && m.contains("--write"))
+            && js.at(js.nth(js.at(js.at(js.at(read[5], "result"), "structuredContent"), "items"), 0), "calls") == js.of(4i64)
+            && (js.at(js.at(js.at(read[5], "result"), "structuredContent"), "totalMicros").as_i64() is .Some(t) && t > 0 && Option.Some(t) == js.at(js.nth(js.at(js.at(js.at(read[5], "result"), "structuredContent"), "items"), 0), "chargeMicros").as_i64())
+            && (js.at(js.nth(js.at(js.at(read[5], "result"), "content"), 0), "text").as_str() is .Some(t) && t.starts_with("about $")),
+        js.of(read),
+    )
+    s.ok(
+        "with --write it serves the described mutation too, and a call of it runs once",
+        cli_tools(wrote[1]) == ["count", "measure", "say", "fragment-search", "fragment-quote"]
+            && js.at(js.at(js.at(wrote[2], "result"), "structuredContent"), "id").as_u64().is_some()
+            && (js.array(js.at(said.body, "records")) is .Some(r) && r.filter({ r => js.at(js.at(r, "body"), "text") == js.text("from mcp") }).len() == 1),
+        js.obj([("mcp", js.of(wrote)), ("room", js.of(said.body))]),
+    )
+    let target = js.obj([("fragment", js.of(name))])
+    let call_say = js.obj([
+        ("fragment", js.of(name)),
+        ("operation", js.text("say")),
+        ("input", js.obj([("text", js.text("from the platform's tools"))])),
+    ])
+    let platform_read = cli_mcp_of(name, home, api, s, false, false, [
+        ("fragment-list", js.obj([])),
+        ("fragment-describe", target.clone()),
+        ("fragment-query", js.obj([("fragment", js.of(name)), ("operation", js.text("count"))])),
+        ("fragment-call", call_say.clone()),
+        ("fragment-query", js.obj([("fragment", js.of(name)), ("operation", js.text("say")), ("input", js.obj([("text", js.text("x"))]))])),
+    ])?
+    s.ok(
+        "fragment mcp naming no fragment serves the platform's tools read-only, signed with the CLI's key: the list names the fragment, describe its queries, a query answers; a write is no tool, and a mutation is no query",
+        platform_read.len() == 7
+            && (js.at(js.at(platform_read[0], "result"), "instructions").as_str() is .Some(i) && i.contains("Nothing here changes them"))
+            && cli_tools(platform_read[1]) == ["fragment-list", "fragment-describe", "fragment-query", "fragment-read", "fragment-search", "fragment-quote"]
+            && cli_text(platform_read[2]).lines().any({ l => l.starts_with("$name (app, owner)") })
+            && cli_text(platform_read[3]).contains("Its queries (fragment-query):\n- count")
+            && !cli_text(platform_read[3]).contains("- say")
+            && ((try js.decode<std.json.Value>(cli_text(platform_read[4]))) is .Ok(v) && js.at(v, "n").as_u64().is_some())
+            && (js.at(js.at(platform_read[5], "error"), "message").as_str() is .Some(m) && m.contains("--write"))
+            && js.at(js.at(platform_read[6], "result"), "isError") == js.yes(true)
+            && cli_text(platform_read[6]).contains("only reads"),
+        js.of(platform_read),
+    )
+    let platform_wrote = cli_mcp_of(name, home, api, s, false, true, [("fragment-describe", target), ("fragment-call", call_say), ("fragment-create", js.obj([("template", js.text("todo")), ("title", js.text("From the platform's tools"))]))])?
+    let made = cli_text(platform_wrote[4])
+    let made_name = "${((try made.strip_prefix("Made ")).ok().and_then({ move m => seq.first(m.split(",")) }) ?? "")}"
+    let room = api.signed(keys, "GET", "/api/f/$name/channels/room", .None)?
+    let made_status = api.signed(keys, "GET", "/api/f/$made_name/status", .None)?
+    s.ok(
+        "with --write it serves an operation that changes a fragment, run once, and a fragment made from a template, the person's own",
+        cli_tools(platform_wrote[1]).len() == 8
+            && cli_text(platform_wrote[2]).contains("Its operations that change it (fragment-call):\n- say")
+            && js.at(js.at(platform_wrote[3], "result"), "isError") == js.yes(false)
+            && (js.array(js.at(room.body, "records")) is .Some(r) && r.filter({ r => js.at(js.at(r, "body"), "text") == js.text("from the platform's tools") }).len() == 1)
+            && made_status.status == 200
+            && js.at(made_status.body, "role") == js.text("owner")
+            && js.at(made_status.body, "title") == js.text("From the platform's tools"),
+        js.obj([("mcp", js.of(platform_wrote)), ("made", js.of(made_status.body))]),
+    )
+    // a quote of the vendors' units (FIN-616), through the CLI: each priced
+    // as the ledger charges its row, a unit its vendor counts, none said,
+    // said so; the lines a person reads printed here
+    let asked = ["fal:flux-2-klein-9b", "1x", "2units", "xai:tick", "1234500ticks", "perplexity:call", "2x", "firecrawl:credit", "5credits", "elevenlabs:character", "200chars", "fal:flux-2-klein-9b"]
+    let said = s.cli(api, home, seq.joined(["quote"], asked))?
+    let lines = std.text.from_utf8_lossy(said.stdout)
+    os.line("      (fragment quote ${std.text.join(asked.to_vec(), " ")}:\n${std.text.join(lines.lines().map({ l => "        $l" }), "\n")})")
+    let quoted = s.cli_json(api, home, seq.joined(seq.joined(["quote"], asked), ["--json"]))?
+    let expect: Vec<(str, u64, i64)> = [("fal:flux-2-klein-9b", 2, 1), ("xai:tick", 1_234_500, 1), ("perplexity:call", 1, 2), ("firecrawl:credit", 5, 1), ("elevenlabs:character", 200, 1)]
+    let items = (js.items(js.at(quoted, "items")))
+    let priced = seq.zip(expect, items).all({ pair => let ((key, units, calls), q) = pair; js.at(q, "pricedAs") == js.of(key) && js.at(q, "calls") == js.of(calls) && js.at(q, "eachMicros").as_i64() == .Some(cli_charge(key, units)?) && js.at(q, "chargeMicros").as_i64() == .Some(cli_charge(key, units)? * calls) })
+    let total = 0i64
+    for (key, units, calls) in expect { total += cli_charge(key, units)? * calls }
+    s.ok(
+        "fragment quote prices each vendor's unit as the ledger charges its row: Klein's units, xAI's ticks, Perplexity's searches a call, Firecrawl's credits, speech by its characters; a unit its vendor counts, none said, is said so",
+        said.status.success()
+            && items.len() == 6
+            && priced
+            && js.of(items[5]) == js.obj([("pricedAs", js.text("fal:flux-2-klein-9b")), ("calls", js.of(1i64)), ("unknown", js.text("no_units"))])
+            && js.at(quoted, "totalMicros").as_i64() == .Some(total)
+            && lines.starts_with("about ${fragment.core.price.book.dollars(total)} for what is priced; you ")
+            && lines.contains("  fal:flux-2-klein-9b: say each call's units")
+            && (seq.first(lines.lines()) is .Some(l) && l.ends_with(" left this month") && (base.rsplit_once(l, ".") is .Some((_, cents)) && cents.len() == 2 + " left this month".len())),
+        js.obj([("said", js.of(lines)), ("quoted", js.of(quoted))]),
+    )
+    let r = s.cli_json(api, home, ["channel", name.clone(), "--json"])?
+    s.ok("fragment channel lists the channels", (js.array(js.at(r, "channels")) is .Some(a) && a.any({ c => js.at(c, "name") == js.text("room") })), r)
+    let r = s.cli_json(api, home, ["channel", name.clone(), "room", "--json"])?
+    s.ok("fragment channel reads one", js.at(js.at(js.nth(js.at(r, "records"), 0), "body"), "text") == js.text("from the cli"), r)
+    // the follower has read the channel's one record before the next is
+    // published, so the next can only reach it live
+    let log = paths.join(s.scratch, "follow-$name.log")
+    let follow = kept_running(
+        s.bare_cli()
+            .args(["channel", name.clone(), "room", "--follow"])
+            .env("HOME", home)
+            .env("FRAGMENT_HOST", api.base),
+        log,
+    )?
+    let caught_up = s.eventually(os.secs(10), { => ((try files.read_to_string(log)) is .Ok(t) && t.contains("from the cli")) })
+    api.op(keys, name, "say", "cli-2", js.obj([("text", js.text("followed"))]))?
+    let seen = s.eventually(os.secs(10), { => ((try files.read_to_string(log)) is .Ok(t) && t.contains("followed")) })
+    let _ = (try follow.kill())
+    let _ = (try follow.wait())
+    s.ok("fragment channel --follow streams new records", caught_up && seen, (files.read_to_string(log) ?? std.Default.default()))
+
+    // --follow from the start of a channel past a page: every record in
+    // order, page after page, then the live one
+    fill_past_a_page(api, keys, name, false)?
+    let listed = s.cli_json(api, home, ["channel", name.clone(), "--json"])?
+    let head = (js.array(js.at(listed, "channels")).and_then({ move a => a.find({ c => js.at(c, "name") == js.text("room") }) }).and_then({ move c => js.at(c, "seq").as_i64() }) ?? 0)
+    let log = paths.join(s.scratch, "follow-all-$name.log")
+    let follow = kept_running(
+        s.bare_cli()
+            .args(["channel", name.clone(), "room", "--follow"])
+            .env("HOME", home)
+            .env("FRAGMENT_HOST", api.base),
+        log,
+    )?
+    let backlog = s.eventually(os.secs(20), { => cli_lines(r, log) >= head })
+    api.op(keys, name, "say", "cli-3", js.obj([("text", js.text("after the pages"))]))?
+    let live = s.eventually(os.secs(10), { => cli_lines(r, log) > head })
+    let _ = (try follow.kill())
+    let _ = (try follow.wait())
+    let seqs: Vec<i64> = (seq.filter_map((seq.filter_map((files.read_to_string(log) ?? std.Default.default())
+        .lines(), { l => (try js.decode<std.json.Value>(l)).ok() })), { v => js.at(v, "seq").as_i64() }))
+    s.ok(
+        "fragment channel --follow pages through a long backlog, then streams, with no gap",
+        backlog && live && head > fragment.proto.limits.CHANNEL_PAGE.to_i64() && seqs == one_to(head + 1),
+        "head $head, ${seqs.len()} lines",
+    )
+
+    // rotate renews what the CLI names
+    let r = s.cli_json(api, home, ["rotate", name.clone(), "--json"])?
+    s.ok(
+        "fragment rotate renews the inbox token and the share link",
+        js.at(r, "rotated") == js.list([js.text("inbox"), js.text("view")]) && js.at(r, "viewToken") != js.at(c, "viewToken") && js.at(r, "inboxToken") != js.at(c, "inboxToken"),
+        js.obj([
+            ("rotated", js.of(js.at(r, "rotated"))),
+            ("view_changed", js.of(js.at(r, "viewToken") != js.at(c, "viewToken"))),
+            ("inbox_changed", js.of(js.at(r, "inboxToken") != js.at(c, "inboxToken"))),
+        ]),
+    )
+
+    // sharing by email (decision 48): anything with an `@` is an email
+    let invited = "c-${e2e.key().pubkey_hex()[..12]}@e2e.test"
+    let r = s.cli_json(api, home, ["members", "add", name.clone(), std.text.upper(invited), "--role", "editor", "--json"])?
+    s.ok(
+        "fragment members add <email>: no one signs in as it yet, so an invite waits on it (mailed), as typed in any case",
+        js.at(js.at(r, "invited"), "email") == js.of(invited) && js.at(js.at(r, "invited"), "role") == js.text("editor"),
+        r,
+    )
+    let listed = s.cli_json(api, home, ["invite", "list", name.clone(), "--json"])?
+    let access = s.cli_json(api, home, ["access", "--json"])?
+    let row = (js.array(js.at(access, "fragments")).and_then({ move a => a.find({ f => js.at(f, "name") == js.of(name) }) }) ?? std.json.Value.Null)
+    s.ok(
+        "fragment access shows who can open each fragment they own: this one's invite waiting, by email",
+        (js.array(js.at(row, "invites")) is .Some(i) && i.any({ i => js.at(i, "email") == js.of(invited) && js.at(i, "role") == js.text("editor") })) && js.at(js.at(row, "sharing"), "invites") == js.of(1i64),
+        row,
+    )
+    let revoked = s.cli_json(api, home, ["invite", "revoke", name.clone(), invited.clone(), "--json"])?
+    let after = s.cli_json(api, home, ["invite", "list", name.clone(), "--json"])?
+    s.ok(
+        "fragment invite list shows it, and fragment invite revoke takes it back",
+        (js.array(js.at(listed, "invites")) is .Some(a) && a.any({ i => js.at(i, "email") == js.of(invited) }))
+            && js.at(revoked, "revoked") == js.of(invited)
+            && (js.array(js.at(after, "invites")) is .Some(a) && a.all({ i => js.at(i, "email") != js.of(invited) })),
+        js.list([js.of(listed), js.of(revoked), js.of(after)]),
+    )
+    // someone who signs in already is invited, and in once they accept
+    // (decision 63); someone in already: `members add` is refused,
+    // `members role` changes it
+    let bea = api.person()?
+    let bea_email = fragment.e2e.api.Api.email_of(bea)
+    let added = s.cli_json(api, home, ["members", "add", name.clone(), bea_email.clone(), "--json"])?
+    let yes = api.signed(bea, "POST", "/api/invites/$name/accept", .Some(js.obj([])))?
+    s.ok(
+        "fragment members add <email> of someone who signs in already invites them too (mailed), and their yes makes them a member",
+        js.at(js.at(added, "invited"), "email") == js.of(bea_email) && js.at(js.at(added, "invited"), "role") == js.text("viewer") && yes.status == 200 && js.at(yes.body, "role") == js.text("viewer"),
+        js.list([js.of(added), js.of(yes.body)]),
+    )
+    let (again, v) = {
+        let out = s.cli(api, home, ["members", "add", name.clone(), bea_email.clone(), "--role", "editor", "--json"])?
+        (out.status.code(), (js.decode_bytes<std.json.Value>(out.stdout) ?? std.json.Value.Null))
+    }
+    let changed = s.cli_json(api, home, ["members", "role", name.clone(), bea_email.clone(), "editor", "--json"])?
+    s.ok(
+        "fragment members add: someone in already is refused (invalid_request, saying `fragment members role`), which changes their role",
+        again == .Some(1) && js.at(js.at(v, "error"), "code") == js.text("invalid_request") && (js.at(js.at(v, "error"), "message").as_str() is .Some(m) && m.contains("fragment members role")) && js.at(changed, "role") == js.text("editor"),
+        js.list([js.of(v), js.of(changed)]),
+    )
+    let listed = s.cli(api, home, ["members", "list", name.clone()])?
+    let text = "${std.text.from_utf8_lossy(listed.stdout)}"
+    s.ok(
+        "fragment members list shows its owner each person by email too, as the share sheet does (decision 48)",
+        listed.status.success() && text.lines().any({ l => l.starts_with("editor\t") && l.ends_with("\t$bea_email") }),
+        text,
+    )
+    // the invites waiting for the CLI's person's yes: listed, accepted by
+    // label, declined by name (decision 63)
+    let me_email = match s.cli_keys(home) {
+        .Some(k) => fragment.e2e.cli_email(fragment.core.npub.encode(k.pubkey_hex()))?,
+        .None => "",
+    }
+    let (to_keep, to_drop) = (s.named(api, bea, "cli-asks")?, s.named(api, bea, "cli-asks-too")?)
+    for f in [to_keep.clone(), to_drop.clone()] {
+        s.create(api, bea, f)?
+        let r = api.signed(bea, "POST", "/api/f/$f/invites", .Some(js.obj([("email", js.of(me_email)), ("role", js.text("viewer"))])))?
+        if !(r.status == 200) { fail base.oops("an invite to the CLI's person on $f: $r") }
+    }
+    let waiting = s.cli_json(api, home, ["invites", "--json"])?
+    let listed: Vec<str> = seq.filter_map(js.items(js.at(waiting, "invites")), { i => js.at(i, "fragment").as_str() })
+    let label = (fragment.proto.split_fragment_name(to_keep).map({ move pair => let (l, _) = pair; "$l" }) ?? std.Default.default())
+    let accepted = s.cli_json(api, home, ["invites", "accept", label, "--json"])?
+    let declined = s.cli_json(api, home, ["invites", "decline", to_drop.clone(), "--json"])?
+    let (again, gone) = {
+        let out = s.cli(api, home, ["invites", "accept", to_drop.clone(), "--json"])?
+        (out.status.code(), (js.decode_bytes<std.json.Value>(out.stdout) ?? std.json.Value.Null))
+    }
+    let mine = s.cli_json(api, home, ["list", "--json"])?
+    s.ok(
+        "fragment invites lists the invites waiting for its person's yes; `invites accept <label>` makes them a member, `invites decline <name>` takes one back, and one no longer waiting is not_found",
+        listed.contains(to_keep)
+            && listed.contains(to_drop)
+            && js.at(accepted, "role") == js.text("viewer")
+            && js.at(declined, "declined") == js.of(to_drop)
+            && again == .Some(1)
+            && js.at(js.at(gone, "error"), "code") == js.text("not_found")
+            && cli_has(mine, to_keep)
+            && !cli_has(mine, to_drop),
+        js.list([js.of(waiting), js.of(accepted), js.of(declined), js.of(gone)]),
+    )
+    let out = s.cli(api, home, ["members", "add", name.clone(), invited.clone(), "--people-only", "--json"])?
+    s.ok("--people-only is no flag now: a share is a person's and their agents'", out.status.code() == .Some(2), std.text.from_utf8_lossy(out.stderr))
+    // inviting someone to a chat its owner's agent is in tells the owner
+    // they can talk to it (Paul, 2026-10-23); before the agent is in,
+    // nothing, nor on an app it is in: no agent hears one (10-24)
+    let me = (s.cli_keys(home) ?? fail base.oops("the CLI's key"))
+    let chat = s.named(api, me, "cli-trust")?
+    let made = api.create_with(me, js.obj([("name", js.of(chat)), ("template", js.text("chat"))]))?
+    if !(made.status == 200) { fail base.oops("the CLI's person's chat: $made") }
+    let app = s.named(api, me, "cli-trust-app")?
+    let made = api.create_with(me, js.obj([("name", js.of(app)), ("template", js.text("blank"))]))?
+    if !(made.status == 200) { fail base.oops("the CLI's person's app: $made") }
+    let before = cli_invite(s, api, home, chat)?
+    let (_, agent) = fragment.e2e.lanes.delegation.agent_of(api, me)?
+    s.cli_json(api, home, ["members", "add", chat.clone(), agent.clone(), "--role", "editor", "--json"])?
+    s.cli_json(api, home, ["members", "add", app.clone(), agent.clone(), "--role", "editor", "--json"])?
+    let after = cli_invite(s, api, home, chat)?
+    let in_app = cli_invite(s, api, home, app)?
+    let warning = fragment.core.permit.asked_here("your agent")
+    let warning = warning
+    s.ok(
+        "fragment members add <email> on a chat its owner's agent is in says people in it can ask their agent; on that chat before the agent is in, and on an app it is in, it does not",
+        before.starts_with("invited ")
+            && !before.contains(warning)
+            && after.starts_with("invited ")
+            && after.contains(warning)
+            && in_app.starts_with("invited ")
+            && !in_app.contains(warning),
+        js.list([js.of(before), js.of(after), js.of(in_app)]),
+    )
+    // `fragment open` names a share link only where one opens it (this
+    // chat is public: its address is its link)
+    let public = s.cli_json(api, home, ["open", name.clone(), "--json"])?
+    s.cli_json(api, home, ["visibility", name.clone(), "link", "--json"])?
+    let linked = s.cli_json(api, home, ["open", name.clone(), "--json"])?
+    s.cli_json(api, home, ["visibility", name.clone(), "members", "--json"])?
+    let members_only = s.cli_json(api, home, ["open", name.clone(), "--json"])?
+    s.cli_json(api, home, ["visibility", name.clone(), "public", "--json"])?
+    s.ok(
+        "fragment open: a public fragment's link is its address; a link one's its share link (`?view=`), beside its address; a members one has none (its token opens nothing)",
+        js.at(public, "shareLink") == js.at(public, "canonical")
+            && (js.at(linked, "shareLink").as_str() is .Some(l) && l.contains("?view="))
+            && !(js.at(linked, "canonical").as_str() ?? "?").contains("?")
+            && js.at(members_only, "shareLink").is_null(),
+        js.list([js.of(public), js.of(linked), js.of(members_only)]),
+    )
+    // `fragment write` takes a file up to the files API's own cap (past an
+    // app's), and refuses one past it before sending it, naming the cap
+    let big = paths.join(s.scratch, "write-big.txt")
+    files.write_text(big, std.text.repeat("w", fragment.proto.limits.FILE_WRITE_MAX_BYTES + 1)) catch { e => fail base.oops("$e") }
+    let wrote = s.cli_json(api, home, ["write", name.clone(), "notes/big.txt", "--from", "${big}", "--json"])?
+    let read = api.signed(keys, "GET", "/api/f/$name/file?path=notes/big.txt", .None)?
+    files.write_text(big, std.text.repeat("w", fragment.proto.limits.API_FILES_WRITE_MAX_BYTES + 1)) catch { e => fail base.oops("$e") }
+    let (exit, past) = cli_refused(api, home, s, ["write", name.clone(), "notes/past.txt", "--from", "${big}", "--json"])?
+    s.ok(
+        "fragment write commits a file past an app's ${fragment.proto.limits.FILE_WRITE_MAX_BYTES / 1024} KiB to main, and refuses one past the files API's ${fragment.proto.limits.API_FILES_WRITE_MAX_BYTES / 1024} KiB before sending it (invalid_usage)",
+        js.at(wrote, "commit").is_str()
+            && read.status == 200
+            && read.bytes.len() == fragment.proto.limits.FILE_WRITE_MAX_BYTES + 1
+            && exit == .Some(2)
+            && js.at(js.at(past, "error"), "code") == js.text("invalid_usage")
+            && (js.at(js.at(past, "error"), "message").as_str() is .Some(m) && m.contains("at most ${fragment.proto.limits.API_FILES_WRITE_MAX_BYTES / 1024} KiB")),
+        js.obj([
+            ("wrote", js.of(wrote)),
+            ("read", js.of(read.status)),
+            ("bytes", js.of(read.bytes.len())),
+            ("past", js.of(past)),
+        ]),
+    )
+    // `fragment write --dir`: several files in one commit, whole or not at
+    // all, as a parent brain publishes its synthesis beside its revision
+    // record. Over another writer's commit to one of them it lands both
+    // (the files route commits onto main as it finds it); one path that is
+    // not a repo path, or one file missing, sends nothing.
+    let staged = paths.join(s.scratch, "write-batch")
+    files.create_dir_all(paths.join(staged, "out/wiki")) catch { e => fail base.oops("$e") }
+    files.create_dir_all(paths.join(staged, "out/datasets")) catch { e => fail base.oops("$e") }
+    files.write_text(paths.join(staged, "out/wiki/launch.md"), "synthesis v2\n") catch { e => fail base.oops("$e") }
+    files.write_text(paths.join(staged, "out/datasets/incorporated.json"), "{\"child\":{\"revision\":\"v2\"}}\n") catch { e => fail base.oops("$e") }
+    let theirs = api.signed(keys, "POST", "/api/f/$name/files", .Some(js.obj([
+        ("files", js.list([js.obj([("path", js.text("out/wiki/launch.md")), ("text", js.text("another writer's\n"))])])),
+    ])))?
+    let staged_s = staged.clone()
+    let batch = (s.cli_json(api, home, ["write", name.clone(), "out/wiki/launch.md", "out/datasets/incorporated.json", "--dir", staged_s.clone(), "--json"]) catch { e => js.obj([("error", js.of("$e"))]) })
+    let listed = api.signed(keys, "GET", "/api/f/$name/files", .None)?
+    s.ok(
+        "fragment write --dir commits several files as one, over another writer's commit to one of them",
+        theirs.status == 200
+            && js.at(batch, "commit").is_str()
+            && js.at(batch, "paths") == js.list([js.text("out/wiki/launch.md"), js.text("out/datasets/incorporated.json")])
+            && js.of(cli_commit_of(listed, "out/wiki/launch.md")) == js.at(batch, "commit")
+            && js.of(cli_commit_of(listed, "out/datasets/incorporated.json")) == js.at(batch, "commit")
+            && cli_text_of(api, keys, name, "out/wiki/launch.md") == "synthesis v2\n"
+            && cli_text_of(api, keys, name, "out/datasets/incorporated.json") == "{\"child\":{\"revision\":\"v2\"}}\n",
+        js.obj([("theirs", js.of(theirs.status)), ("batch", js.of(batch)), ("files", js.of(js.at(listed.body, "files")))]),
+    )
+    files.write_text(paths.join(staged, "out/wiki/launch.md"), "synthesis v3\n") catch { e => fail base.oops("$e") }
+    let (bad_exit, bad) = cli_refused(api, home, s, ["write", name.clone(), "out/wiki/launch.md", "../outside.md", "--dir", staged_s.clone(), "--json"])?
+    let (missing_exit, missing) = cli_refused(api, home, s, ["write", name.clone(), "out/wiki/launch.md", "out/wiki/none.md", "--dir", staged_s.clone(), "--json"])?
+    let (one_exit, one) = cli_refused(api, home, s, ["write", name.clone(), "out/wiki/launch.md", "out/datasets/incorporated.json", "--text", "x", "--json"])?
+    s.ok(
+        "a write with a path outside the repo or a missing file sends nothing (exit 2, 1), and --text writes one file alone (exit 2)",
+        bad_exit == .Some(2) && js.at(js.at(bad, "error"), "code") == js.text("invalid_usage") && missing_exit == .Some(1) && one_exit == .Some(2) && cli_text_of(api, keys, name, "out/wiki/launch.md") == "synthesis v2\n",
+        js.obj([("bad", js.of(bad)), ("missing", js.of(missing)), ("one", js.of(one))]),
+    )
+
+}
+
+priv fn todo_files() -> Vec<(str, Vec<u8>)> {
+    [
+        ("fragment.json", EMBED_FRAGMENT_JSON.to_vec()),
+        ("app.mjs", EMBED_APP_MJS.to_vec()),
+        ("site/index.html", EMBED_INDEX_HTML.to_vec()),
+        ("README.md", EMBED_README_MD.to_vec()),
+    ]
+}
+
+priv fn browser_worker(script: str) -> str {
+    "navigator.serviceWorker.register(${base.quoted(script)}, { scope: '/' }).then(() => 'registered', (e) => 'refused: ' + e.name)"
+}
+
+pub fn browser(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("browser", [fragment.e2e.needs.Need.Chrome, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    // the template's list is bounded to its newest 500, oldest first as the page shows them
+    let owner = api.person()?
+    let name = s.named(api, owner, "todo-cap")?
+    let c = s.create(api, owner, name)?
+    let changes: Vec<(str, Option<Vec<u8>>)> = seq.map(todo_files(), { pair => let (p, b) = pair; (p.clone(), .Some(b.clone())) })
+    // a worker the app would register: it would see every navigation on
+    // its scope, a share link's `?view=` among them, before the origin does
+    changes.push(("site/sw.js", .Some(b"self.addEventListener('fetch', (e) => e.respondWith(fetch(e.request)));\n")))
+    s.commit(c, changes)?
+    s.deploy(c)?
+    for i in 1..=501 {
+        let r = api.op(owner, name, "add", "t$i", js.obj([("text", js.of("todo $i"))]))?
+        if !(r.status == 200) { fail base.oops("add $i: $r") }
+    }
+    let r = api.op(owner, name, "list", "q", js.obj([]))?
+    let texts: Vec<str> = (js.array(js.at(js.at(r.body, "result"), "todos")).map({ move t => seq.filter_map(t, { t => js.at(t, "text").as_str() }) }) ?? std.Default.default())
+    s.ok(
+        "the todo template lists its newest 500, oldest first: the 501st todo shows, the first does not",
+        texts.len() == 500 && seq.first(texts) == .Some("todo 2") && seq.last(texts) == .Some("todo 501"),
+        "${texts.len()} todos, first ${e2e.debug(seq.first(texts))}, last ${e2e.debug(seq.last(texts))}",
+    )
+
+    let .Some(chrome) = s.browser()? else {
+        s.ok("Chrome is installed for the browser lane (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer chrome.end()
+    let name = s.named(api, owner, "todo")?
+    let c = s.create(api, owner, name)?
+    s.commit(c, changes)?
+    s.deploy(c)?
+    let url = api.site_url(name, "?view=${(js.at(c, "viewToken").as_str() ?? "")}")
+    let wait = os.secs(15)
+
+    let a = chrome.open(url)?
+    s.ok("the todo page loads and connects", chrome.until(a, "document.getElementById('here')?.textContent === 'just you here'", wait), "")
+    let token = (js.at(c, "viewToken").as_str() ?? "-")
+    let seen = chrome.eval(a, "JSON.stringify({ href: location.href, cookie: document.cookie, history: history.length })")?
+    s.ok(
+        "the share link's page cannot read its token: its URL went on without `view`, and the cookie is HttpOnly",
+        (seen.as_str() is .Some(v) && !v.contains(token) && !v.contains("view=") && v.contains(api.site_url(name, ""))),
+        seen,
+    )
+    let app = chrome.eval(a, browser_worker("sw.js"))?
+    let platform = chrome.eval(a, browser_worker("__sw.js"))?
+    s.ok(
+        "an app cannot register a service worker of its own (it would see a share link's navigation first); the platform's still registers",
+        (app.as_str() is .Some(v) && v.starts_with("refused")) && js.of(platform) == js.text("registered"),
+        "app: ${std.json.encode(app)}, platform: ${std.json.encode(platform)}",
+    )
+    let b = chrome.open(url)?
+    s.ok("a second page sees the first", chrome.until(b, "document.getElementById('here').textContent === 'you and 1 other here'", wait), "")
+    s.ok("and the first sees the second", chrome.until(a, "document.getElementById('here').textContent === 'you and 1 other here'", wait), "")
+    chrome.eval(a, "document.getElementById('text').value = 'milk'; document.getElementById('add').requestSubmit(); true")?
+    s.ok("adding in one page shows it there", chrome.until(a, "[...document.querySelectorAll('#todos li span')].some(s => s.textContent === 'milk')", wait), "")
+    s.ok("and live in the other", chrome.until(b, "[...document.querySelectorAll('#todos li span')].some(s => s.textContent === 'milk')", wait), "")
+    s.ok("the activity feed follows the channel", chrome.until(b, "document.getElementById('activity').textContent.includes('added “milk”')", wait), "")
+    chrome.eval(b, "document.querySelector('#todos li input').click(); true")?
+    s.ok("toggling in the other page crosses it off in the first", chrome.until(a, "document.querySelector('#todos li')?.className === 'done'", wait), "")
+    chrome.eval(a, "document.getElementById('text').value = ''.padEnd(201, 'x'); document.getElementById('text').removeAttribute('maxlength'); document.getElementById('add').requestSubmit(); true")?
+    s.ok("a refused input shows the schema's reason", chrome.until(a, "document.getElementById('error').textContent.includes('at most 200 characters')", wait), "")
+    chrome.close(b)?
+    s.ok("closing a page leaves the other alone", chrome.until(a, "document.getElementById('here').textContent === 'just you here'", wait), "")
+    chrome.reload(a)?
+    s.ok("a reload finds the list and the activity where they were", chrome.until(a, "document.querySelectorAll('#todos li.done').length === 1 && document.getElementById('activity').children.length === 2", wait), "")
+    let n = api.op(owner, name, "list", "q", js.obj([]))?
+    s.ok("the browser's writes are the app's data", (js.array(js.at(js.at(n.body, "result"), "todos")) is .Some(t) && t.len() == 1 && js.at(t[0], "done") == js.yes(true)), n)
+
+    // the server drops the page's socket: it comes back by itself and
+    // catches up on what it missed (counted from here on)
+    chrome.eval(a, "(() => { window.__sockets = 0; const W = window.WebSocket; window.WebSocket = class extends W { constructor(...args) { super(...args); window.__sockets += 1; } }; return true; })()")?
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("drop-live")), ("code", js.of(4000i64))])))?
+    s.ok("(the test fleet drops the fragment's live sockets)", r.status == 200, r)
+    api.op(owner, name, "add", "while-dropped", js.obj([("text", js.text("bread"))]))?
+    let bread = "[...document.querySelectorAll('#todos li span')].some(s => s.textContent === 'bread') && document.getElementById('activity').textContent.includes('added “bread”')"
+    s.ok("a page whose socket the server dropped reconnects by itself and catches up", chrome.until(a, "window.__sockets === 1 && $bread", wait), "")
+    let lines = chrome.eval(a, "[...document.getElementById('activity').children].filter((d) => d.textContent === 'added “bread”').length")?
+    s.ok("and shows the record it missed once", js.of(lines) == js.of(1i64), lines)
+
+    // a close the fragment means for good (4003: rotating the share link
+    // ends link holders' sockets): the page stops and says why
+    chrome.eval(a, "import(new URL('./__fragment.js', location.href).href).then((f) => { f.closed((e) => { window.__ended = e.code; }); return true; })")?
+    let r = api.signed(owner, "POST", "/api/f/$name/rotate", .Some(js.obj([("scopes", js.list([js.text("view")]))])))?
+    s.ok("(the share link rotates)", r.status == 200, r)
+    s.ok("a page closed for good (4003) is told so", chrome.until(a, "window.__ended === 4003 && document.getElementById('here').textContent.includes('reload')", wait), "")
+    // following a channel would open a socket at once if the page still tried
+    let sockets = chrome.eval(a, "import(new URL('./__fragment.js', location.href).href).then((f) => { f.subscribe('activity', () => {}); return window.__sockets; })")?
+    s.ok("and opens no socket again, even to follow a channel", js.of(sockets) == js.of(1i64), sockets)
+
+    // a public list changing past 60 times a minute: an anonymous
+    // visitor's live view re-runs over its socket, not as HTTP calls (which
+    // the public rate limit counts), so it keeps up with every change. Ten
+    // past the limit proves it; each change is a round trip to the page.
+    let busy_changes = fragment.proto.limits.PUBLIC_CALLS_PER_MIN + 10
+    let busy = s.named(api, owner, "busy")?
+    let c = s.create(api, owner, busy)?
+    api.signed(owner, "PUT", "/api/f/$busy/visibility", .Some(js.obj([("visibility", js.text("public"))])))?
+    s.commit(c, changes)?
+    s.deploy(c)?
+    let v = chrome.open(api.site_url(busy, ""))?
+    s.ok("(an anonymous visitor opens the public list)", chrome.until(v, "document.getElementById('here')?.textContent === 'just you here'", wait), "")
+    let t0 = clock.now()
+    let kept_up = 0
+    for i in 1..=busy_changes {
+        let r = api.op(owner, busy, "add", "busy-$i", js.obj([("text", js.of("busy $i"))]))?
+        let shown = "[...document.querySelectorAll('#todos li span')].some((s) => s.textContent === 'busy $i')"
+        if r.status != 200 || !chrome.until(v, shown, os.secs(5)) {
+            break
+        }
+        kept_up = i
+    }
+    let took = e2e.since(t0)
+    os.line("      the visitor's page kept up with $kept_up changes in ${e2e.took(took)}")
+    let error = chrome.eval(v, "document.getElementById('error').textContent")?
+    s.ok(
+        "an anonymous visitor's live view keeps up with $busy_changes changes (past the public limit), one after another",
+        kept_up == busy_changes && js.of(error) == js.text(""),
+        "kept up with $kept_up in ${e2e.took(took)}; the page says ${std.json.encode(error)}",
+    )
+    let calls = chrome.eval(v, "performance.getEntriesByType('resource').filter((e) => e.name.includes('__op/list')).length")?
+    os.line("      its page made ${std.json.encode(calls)} HTTP calls to the query")
+    s.ok("and asked the query over HTTP once, before its socket opened: every re-run went over the socket", js.of(calls) == js.of(1i64), "${std.json.encode(calls)} HTTP calls to list")
+    deploying_call(mut s, api, mut chrome)?
+    click_aims(mut s, mut chrome, v, api.base)?
+    fragment.e2e.lanes.posts.browser(mut s, api, mut chrome)?
+}
+
+priv fn click_aims_heard(page: fragment.e2e.browser.Page, mut chrome: fragment.e2e.browser.Browser) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    chrome.eval(page, "(() => { const h = window.__heard; window.__heard = []; return h; })()")?
+}
+
+priv fn click_aims_arm(page: fragment.e2e.browser.Page, mut chrome: fragment.e2e.browser.Browser) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    chrome.eval(page, "(document.getElementById('aims').dataset.swap = 'armed', true)")?
+}
+
+priv fn click_aims_err(r: Result<(), base.Oops>) -> str {
+    if r is .Err(e) { "$e" } else { "" }
+}
+
+/// The harness's `click` (browser.rs `CLICK_GUARD`) reaches the element it
+/// aims at, or nothing of its page. A listener the page put on its window
+/// before the click hears only the press that reaches it. Valid: a still
+/// button, pressed once; a disabled button, pressed and never clicked, as a
+/// hand's; a link that takes the page to another document. Invalid: one
+/// the page moves under the mouse between the aim and the press (two
+/// buttons swap places as the pointer comes, as a list drawn again moves
+/// its rows): the press on the other is stopped before the page hears it,
+/// and the next aim presses the button where it is now, once; the same
+/// aimed once (`click_strict`), an error and nothing pressed; one covered
+/// for good, by an element or a frame, an error naming its cover, which
+/// hears nothing; one hidden, an error saying it has no box; a press that fails to dispatch, which leaves no guard
+/// armed to take a later one; a frame drawn over the point between the aim
+/// and the press (the guard's limit: the frame takes that press), a miss
+/// said, never a success; and a document armed, left into the back/forward
+/// cache and come back to, which holds no aim.
+priv fn click_aims(mut s: fragment.e2e.Suite, mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, the_base: str) needs { e2e.All } fails { base.Oops } {
+    chrome.eval(
+        page,
+        "(() => { window.__heard = []; const heard = (what) => window.__heard.push(what); const box = document.createElement('div'); box.id = 'aims'; Object.assign(box.style, { position: 'fixed', inset: '0', zIndex: '2147483647', background: 'white' }); document.body.append(box); const put = (tag, id, left, top) => { const e = document.createElement(tag); e.id = id; if (tag !== 'iframe') e.textContent = id; Object.assign(e.style, { position: 'absolute', left: `$${left}px`, top: `$${top}px`, width: '200px', height: '40px', margin: '0', padding: '0', border: '0', boxSizing: 'border-box' }); box.append(e); if (tag === 'iframe') e.contentWindow.addEventListener('pointerdown', (ev) => { if (ev.isTrusted) heard(`frame $${id}`); }, true); else for (const k of ['pointerdown', 'click']) e.addEventListener(k, () => heard(`$${k} $${id}`)); return e; }; const swap = (a, b) => { if (box.dataset.swap !== 'armed') return; box.dataset.swap = 'done'; [a.style.top, b.style.top, a.style.left, b.style.left] = [b.style.top, a.style.top, b.style.left, a.style.left]; }; put('button', 'still', 20, 20); const moving = put('button', 'moving', 20, 80), other = put('button', 'other', 20, 140); moving.addEventListener('pointermove', () => swap(moving, other)); put('button', 'covered', 20, 200); put('div', 'cover', 20, 200); put('button', 'off', 20, 260).disabled = true; put('button', 'gone', 20, 380).hidden = true; const away = put('a', 'away', 20, 320); away.href = `$${location.pathname}?clicked`; put('button', 'framed', 300, 20); put('iframe', 'frame-cover', 300, 20); const late = put('button', 'framed-late', 300, 80), lateFrame = put('iframe', 'frame-late', 540, 80); late.addEventListener('pointermove', () => { if (box.dataset.swap !== 'armed') return; box.dataset.swap = 'done'; lateFrame.style.left = '300px'; }); addEventListener('pointerdown', (ev) => { if (ev.isTrusted) heard(`window $${ev.target.id}`); }, true); return true; })()",
+    )?
+
+    chrome.click(page, "#still")?
+    let still = click_aims_heard(page, mut chrome)?
+    s.ok("a click aimed at a still button presses it, once", js.of(still) == js.list([js.text("window still"), js.text("pointerdown still"), js.text("click still")]), still)
+
+    click_aims_arm(page, mut chrome)?
+    chrome.click(page, "#moving")?
+    let moved = click_aims_heard(page, mut chrome)?
+    let swapped = chrome.eval(page, "document.getElementById('aims').dataset.swap")?
+    s.ok(
+        "one moved under the mouse between its aim and its press: neither the other button nor the page's own window listener hears that press, and the next aim presses it where it is, once",
+        js.of(swapped) == js.text("done") && js.of(moved) == js.list([js.text("window moving"), js.text("pointerdown moving"), js.text("click moving")]),
+        js.obj([("swapped", js.of(swapped)), ("heard", js.of(moved))]),
+    )
+
+    click_aims_arm(page, mut chrome)?
+    let strict: Result<(), base.Oops> = (try chrome.click_strict(page, "#moving"))
+    let none = click_aims_heard(page, mut chrome)?
+    s.ok(
+        "the same aimed once (click_strict): an error naming what it would have pressed, and nothing pressed",
+        click_aims_err(strict).contains("<button#other>") && js.of(none) == js.list([]),
+        js.obj([("click", js.of(click_aims_err(strict))), ("heard", js.of(none))]),
+    )
+
+    let failed: Result<(), base.Oops> = (try chrome.click_aimed(page, "#moving", 1, .Some("a press that failed to dispatch")))
+    let armed = chrome.eval(page, "window.__clickGuard.armed()")?
+    let at = chrome.eval(page, "(() => { const r = document.getElementById('still').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()")?
+    chrome.click_at(page, ((js.nth(at, 0).as_f64() ?? 0.0), (js.nth(at, 1).as_f64() ?? 0.0)))?
+    let after = click_aims_heard(page, mut chrome)?
+    s.ok(
+        "a press that fails to dispatch is the click's error, and leaves no guard armed: a later press elsewhere is the page's",
+        click_aims_err(failed).contains("a press that failed to dispatch") && armed == js.yes(false) && js.of(after) == js.list([js.text("window still"), js.text("pointerdown still"), js.text("click still")]),
+        js.obj([("click", js.of(click_aims_err(failed))), ("armed", js.of(armed)), ("heard", js.of(after))]),
+    )
+
+    let covered = (try chrome.click(page, "#covered"))
+    let under = click_aims_heard(page, mut chrome)?
+    s.ok(
+        "one covered for good: the click is an error naming its cover, which heard nothing",
+        click_aims_err(covered).contains("<div#cover>") && js.of(under) == js.list([]),
+        js.obj([("click", js.of(click_aims_err(covered))), ("heard", js.of(under))]),
+    )
+
+    let gone = (try chrome.click(page, "#gone"))
+    let unheard = click_aims_heard(page, mut chrome)?
+    s.ok(
+        "one hidden (no box): the click is an error saying so, and nothing is pressed",
+        click_aims_err(gone).contains("it with no box") && js.of(unheard) == js.list([]),
+        js.obj([("click", js.of(click_aims_err(gone))), ("heard", js.of(unheard))]),
+    )
+
+    let framed = (try chrome.click(page, "#framed"))
+    let under = click_aims_heard(page, mut chrome)?
+    s.ok(
+        "one covered by a frame: the click is an error naming the frame, which heard nothing",
+        click_aims_err(framed).contains("<iframe#frame-cover>") && js.of(under) == js.list([]),
+        js.obj([("click", js.of(click_aims_err(framed))), ("heard", js.of(under))]),
+    )
+
+    click_aims_arm(page, mut chrome)?
+    let late = (try chrome.click(page, "#framed-late"))
+    let took = click_aims_heard(page, mut chrome)?
+    s.ok(
+        "a frame drawn over the point between the aim and the press takes that press (the guard's limit), which the click says is a miss, never a success: the button heard nothing, and the next aims find the frame over it",
+        click_aims_err(late).contains("pressed nothing on this page") && click_aims_err(late).contains("<iframe#frame-late>") && js.of(took) == js.list([js.text("frame frame-late")]),
+        js.obj([("click", js.of(click_aims_err(late))), ("heard", js.of(took))]),
+    )
+
+    let off = (try chrome.click(page, "#off"))
+    let pressed = click_aims_heard(page, mut chrome)?
+    s.ok(
+        "a disabled button: pressed as a hand presses it, and never clicked",
+        off.is_ok() && !js.items(pressed).any({ h => h == js.text("click off") }),
+        js.obj([("click", js.of(click_aims_err(off))), ("heard", js.of(pressed))]),
+    )
+
+    let path = chrome.eval(page, "location.pathname")?
+    chrome.click(page, "#away")?
+    let landed = chrome.until(page, "location.search === '?clicked' && document.readyState === 'complete' && !document.getElementById('aims')", os.secs(15))
+    s.ok("a link that takes the page to another document: the click is done, the page there", landed, js.obj([("from", js.of(path))]))
+
+    // armed, then left for another document and come back to from the
+    // back/forward cache (a page of the platform's with no script and no
+    // socket, so it may be cached): the outgoing document dropped its aim
+    // (`pagehide`). Left once loaded: one left still parsing is not cached,
+    // and one left with its fonts and background still coming is cached,
+    // then finishes that load once restored, its first `pageshow` (not
+    // persisted) after the restore's (FIN-460, run 42675327752). The
+    // browser says how it came back (`back`), and the document that came is
+    // the one marked before it left. Left by the harness's navigation,
+    // answered once the new document is there: a click on the page's own
+    // link could race its web font (`font-display: swap`), whose late swap
+    // moves the link, between a press and its release too, and that click
+    // goes to the paragraph (run 42438054022); `#away` above is the link click
+    let legal = chrome.open("$the_base/about")?
+    let loaded = chrome.until(legal, "document.readyState === 'complete'", os.secs(15))
+    let armed = chrome.eval(legal, "(window.__left = true, window.__clickGuard.arm('body', 1), window.__clickGuard.armed())")?
+    chrome.navigate(legal, "$the_base/terms")?
+    let left = chrome.eval(legal, "location.pathname === '/terms'")? == js.yes(true)
+    let came = chrome.back(legal)?
+    let back = chrome.eval(legal, "({ at: location.pathname, marked: window.__left === true, armed: window.__clickGuard.armed() })")?
+    s.ok(
+        "a document armed, left, and come back to from the back/forward cache holds no aim",
+        loaded && armed == js.yes(true) && left && came == fragment.e2e.browser.Came.Restored && js.of(back) == js.obj([("at", js.text("/about")), ("marked", js.yes(true)), ("armed", js.yes(false))]),
+        js.obj([
+            ("loaded", js.of(loaded)),
+            ("armed", js.of(armed)),
+            ("left", js.of(left)),
+            ("came", js.of("$came")),
+            ("back", js.of(back)),
+        ]),
+    )
+    chrome.close(legal)?
+
+}
+
+priv fn deploying_call_skew(api: fragment.e2e.api.Api, times: u64) needs { e2e.All } fails { base.Oops } {
+    let r = api.unsigned("POST", "/api/test/registry", .Some(js.obj([("skewFor", js.obj([("path", js.text("/session")), ("times", js.of(times))]))])))?
+    if !(r.status == 200) { fail base.oops("setting release skew: $r") }
+}
+
+/// An app's call while a deploy goes out: the fragment's ask for its
+/// member's session is refused as another release's (the Registry's
+/// `skewFor` lever: the real refusal), so the call is 503 `deploying`. The
+/// browser library's error says "Updating — back in a moment", its code
+/// and status kept, the releases go to the console alone, and the same
+/// call again once the refusals stop is done, once. Local only: a
+/// preview's Registry is shared.
+priv fn deploying_call(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, mut chrome: fragment.e2e.browser.Browser) needs { e2e.All } fails { base.Oops } {
+    if api.signs_in_by_levers() {
+        return
+    }
+    let (owner, session) = fragment.e2e.lanes.templates.person(api)?
+    let name = s.named(api, owner, "todo-deploying")?
+    let c = s.create(api, owner, name)?
+    let files: Vec<(str, Option<Vec<u8>>)> = seq.map(todo_files(), { pair => let (p, b) = pair; (p.clone(), .Some(b.clone())) })
+    s.commit(c, files)?
+    s.deploy(c)?
+    let context = chrome.another_context()?
+    chrome.set_cookie_in(context, "${api.base}/", "fragment_session", session)?
+    let page = chrome.open_in(context, api.site_url(name, "__signin?return=/"))?
+    let here = chrome.until(page, "document.getElementById('here')?.textContent === 'just you here'", os.secs(15))
+    // the library as the page has it, read before the refusals start
+    chrome.eval(page, "(async () => { window.__fragment = await import('./__fragment.js'); return true; })()")?
+    let add = "window.__fragment.call('add', { text: 'during a deploy' }, { id: 'during-a-deploy' })"
+    // the most the lever takes; the call needs four (the fragment asks again)
+    deploying_call_skew(api, 100)?
+    let refused = chrome.eval(page, "(async () => {
+        const logged = [], info = console.info;
+        console.info = (...a) => { logged.push(a.join(' ')); info.apply(console, a); };
+        try { await $add; return { done: true, logged }; }
+        catch (e) { return { message: e.message, code: e.code, status: e.status, logged }; }
+        finally { console.info = info; }
+    })()")?
+    deploying_call_skew(api, 0)?
+    let again = chrome.eval(page, "$add.then(() => 'done', (e) => e.message)")?
+    let r = api.op(owner, name, "list", "q", js.obj([]))?
+    let once = (js.array(js.at(js.at(r.body, "result"), "todos")).map({ move t => t.filter({ t => js.at(t, "text") == js.text("during a deploy") }).len() }) ?? 0)
+    let logged = (js.array(js.at(refused, "logged")) is .Some(l) && l.any({ t => (t.as_str() is .Some(t) && t.contains("reached release")) }))
+    s.ok(
+        "an app's call refused as a deploy goes out says Updating, its code and status kept, the releases in the console alone; asked again, it is done once",
+        here && js.at(refused, "message") == js.text("Updating — back in a moment") && js.at(refused, "code") == js.text("deploying") && js.at(refused, "status") == js.of(503i64) && logged && again == js.text("done") && once == 1,
+        js.obj([("here", js.of(here)), ("refused", js.of(refused)), ("again", js.of(again)), ("listed", js.of(once))]),
+    )
+    chrome.close(page)?
+
+}

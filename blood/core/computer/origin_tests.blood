@@ -1,0 +1,26 @@
+namespace fragment.core.computer.origin
+
+test "a service worker script is refused on a computer origin" {
+    assert refused(.Some("script"))
+    // whatever a browser sends as its value: the header alone says a worker's script
+    assert refused(.Some(""))
+    assert refused(.Some("Script"))
+}
+
+test "a request without the header goes on" {
+    assert !refused(.None)
+}
+
+test "a port answer widens no worker scope" {
+    assert dropped_answer_header("service-worker-allowed")
+    assert dropped_answer_header("Service-Worker-Allowed")
+    for kept in ["content-type", "content-security-policy", "set-cookie", "cache-control", "service-worker"] {
+        assert !dropped_answer_header(kept) // {kept} is kept
+    }
+}
+
+test "dropped headers are lower case names" {
+    for d in DROPPED_ANSWER_HEADERS {
+        assert !d.is_empty() && std.bytes.of_str(d).all({ b => std.text.is_ascii_lower(b) || b == '-' }) // {d}
+    }
+}

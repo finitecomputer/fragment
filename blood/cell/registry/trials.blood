@@ -1,0 +1,96 @@
+/// Trials (docs/billing.md, "Trials"; decision 56): our codes on Stripe's
+/// trial. An operator makes a code of the seat sold (`seat_always_on`: any
+/// other kind is refused), its days (1 to 30), its places (1 to 10,000)
+/// and when it stops; a person who never
+/// paid redeems it through a Checkout that asks no card, with Stripe's
+/// `trial_period_days`. One trial per person, ever.
+///
+/// A place is held by a Checkout still open (its use's `expires_at`, the
+/// Checkout's own) or by a subscription the use bought; a Checkout never
+/// completed frees its place when it expires, so nothing waits on
+/// `checkout.session.expired`. A trial's end is Stripe's: it charges a
+/// card added in the portal meanwhile (a decline lapses the seat as any
+/// seat's, decision 53), or, with none, cancels the subscription, which
+/// lapses it.
+namespace fragment.cell.registry.trials
+
+/// `POST /trials/new`: an operator's new code (`by`, for the record).
+@derive(std.Json, shape.Serde)
+pub struct TrialNew {
+    pub by: str,
+    pub code: fragment.proto.org.NewTrialCode,
+}
+
+pub const TrialNew.PATH: str = "/trials/new"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.TrialCode> for TrialNew {
+    fn path(_c: Self) -> str { TrialNew.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.TrialCode) -> fragment.proto.org.TrialCode fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /trials/list`: every code, newest first (their uses counted).
+@derive(std.Json, shape.Serde)
+pub struct TrialList {}
+
+@derive(std.Json, shape.Serde)
+pub struct TrialCodes {
+    pub codes: Vec<fragment.proto.org.TrialCode>,
+}
+
+pub const TrialList.PATH: str = "/trials/list"
+impl fragment.cell.registry.calls.Call<TrialCodes> for TrialList {
+    fn path(_c: Self) -> str { TrialList.PATH }
+    fn checked(_c: Self, move answer: TrialCodes) -> TrialCodes fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /trials/get`: one code, with its uses.
+@derive(std.Json, shape.Serde)
+pub struct TrialGet {
+    pub id: str,
+}
+
+pub const TrialGet.PATH: str = "/trials/get"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.TrialCode> for TrialGet {
+    fn path(_c: Self) -> str { TrialGet.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.TrialCode) -> fragment.proto.org.TrialCode fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /trials/change`: a code changed, compare-and-set on its revision.
+@derive(std.Json, shape.Serde)
+pub struct TrialChange {
+    pub by: str,
+    pub id: str,
+    pub change: fragment.proto.org.TrialCodeChange,
+}
+
+pub const TrialChange.PATH: str = "/trials/change"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.TrialCode> for TrialChange {
+    fn path(_c: Self) -> str { TrialChange.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.TrialCode) -> fragment.proto.org.TrialCode fails { fragment.cell.error.CellError } { answer }
+}
+
+/// A code's offer to a person: the seat it gives, and for how long.
+@derive(std.Json, shape.Serde)
+pub struct TrialOffer {
+    pub id: str,
+    pub kind: fragment.proto.org.SeatKind,
+    pub days: u32,
+}
+
+/// `POST /trials/release`: a Checkout that never was (Stripe refused it,
+/// or it failed before a session existed) takes its own part out of the
+/// person's held trial place (`attempt`, `CheckoutPlan::hold`), and the
+/// place goes at once if no other Checkout of theirs holds it: one made,
+/// maybe open on Stripe's page, or one still under way, keeps it
+/// (fragment_core::org::hold_released). Asked again, or of another hold,
+/// it changes nothing.
+@derive(std.Json, shape.Serde)
+pub struct TrialRelease {
+    pub person: str,
+    pub attempt: str,
+}
+
+pub const TrialRelease.PATH: str = "/trials/release"
+impl fragment.cell.registry.calls.Call<fragment.cell.error.Nothing> for TrialRelease {
+    fn path(_c: Self) -> str { TrialRelease.PATH }
+    fn checked(_c: Self, move answer: fragment.cell.error.Nothing) -> fragment.cell.error.Nothing fails { fragment.cell.error.CellError } { answer }
+}

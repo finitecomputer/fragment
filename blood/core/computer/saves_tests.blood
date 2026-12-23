@@ -1,0 +1,870 @@
+namespace fragment.core.computer.saves
+
+/// Goal: no wake leaves a Vault host uncaught while its guest runs.
+/// Method: each plan's answer. A start that restores a save behind its
+/// gate holds its guest while it asks beside the container's start; a
+/// fresh one (nothing restored) holds nothing, so it asks before, as
+/// every start once did. A snapshot asks before too (FIN-1176): its
+/// sleep's hold lasts its lifetime from its write, so a snapshot older
+/// than that wakes its guest unheld, as one whose hold failed (Codex).
+test "a start asks the vault beside it only while its guest is held" {
+    assert Plan.Nothing.vault_asked() == VaultAsked.Before // a fresh guest runs at once: its hosts are caught before it starts
+    assert Plan.Backup.vault_asked() == VaultAsked.Beside // a restore's gate holds its guest
+    assert (Plan.Snapshot { id: "snap", image: fragment.core.computer.testing.IMAGE.clone() }).vault_asked() == VaultAsked.Before // a snapshot's hold may be past its lifetime
+    assert Plan.Disk.vault_asked() == VaultAsked.Before // a disk's guest runs at once
+}
+
+/// Goal (FIN-851): at its move every save is set aside (Codex: an
+/// export's saves on its disk rotated them out within a day), its
+/// snapshot gone, so exports since push none out and an operator may
+/// still choose one; a week on, every save taken by then goes, set
+/// aside or not, its records deleted, and those taken since (its
+/// exports') stay. Again, nothing more.
+test "a moved computers old saves go and newer stay" {
+    let s = Saves.default()
+    for i in 0..["a", "b", "c"].len() { let id = ["a", "b", "c"][i];
+        s.saved(i + 1, fragment.core.computer.testing.rec(id), 1, fragment.core.computer.testing.T + i.to_i64() * 1_000, true)
+    }
+    s.choose(2, fragment.core.computer.testing.T + 5_000)?
+    assert s.snapshotted("b", "snap-b", fragment.core.computer.testing.IMAGE)
+    assert (s.all().len(), s.aside().len()) == (2, 1)
+    // its switch sets every save aside, from then: no export's save
+    // rotates one out, and one set aside before keeps its week too
+    let moved = fragment.core.computer.testing.T + 10_000
+    assert s.set_all_aside(moved).is_empty()
+    assert (s.all().len(), s.aside().len(), s.has_snapshot()) == (0, 3, false) // all aside, the snapshot gone
+    assert s.aside().all({ v => v.set_aside_ms == .Some(moved) }) // each from the switch
+    for (n, at) in [(9u64, moved + 1_000), (10, moved + 2_000), (11, moved + 3_000), (12, moved + 4_000)] {
+        s.saved(n, fragment.core.computer.testing.rec("export-$n"), 1, at, true)
+    }
+    assert s.aside().len() == 3 // four exports' saves rotate none of them out
+    assert (try s.choose(2, moved + 5_000)).is_ok() // one set aside is chosen again
+    assert s.current().map({ move v => v.id }) == .Some("b")
+    s.choose(7, moved + 6_000)?
+    let lost = s.let_go_taken_by(moved)
+    assert lost.is_empty() // nothing past its bound
+    assert s.every_save().all({ v => v.at_ms > moved }) // every save taken by its move goes, set aside or not
+    assert s.every_save().len() == 3 // the exports' since stay (the fourth's oldest rotated out, as any)
+    let ids: Vec<str> = seq.filter_map(s.forgetting(), { r => js.at(r, "id").as_str() })
+    assert seq.map(["a", "b", "c"], { id => id.clone() }).all({ id => ids.contains(id) }) // each record deleted: {ids:?}
+    assert s.let_go_taken_by(moved).is_empty() && s.every_save().len() == 3 // again: nothing more
+}
+
+// Goal (docs/computers.md, "A disk"): a disk's start restores nothing
+// and goes back by nothing it shipped: after a crash its start names
+// its disk, no save, no rollback, and no loss is told; a disk's plan
+// asks its Vault before its guest runs, as a fresh start does. Method:
+// a disk computer's start after a life that crashed.
+test "a disk start goes back by nothing" {
+    let s = Saves.default()
+    s.ended(fragment.core.computer.lifecycle.event.Ended { generation: 1, by: fragment.proto.computer.LifeEnd.Exit, saved: false, at_ms: fragment.core.computer.testing.T, restart: false, quiet: false, unchanged: false })
+    s.starting(2, Plan.Disk.source())
+    let r = base.must(s.came_up(2, fragment.proto.computer.RestoreSource.Disk, .None, .Some(fragment.core.computer.testing.IMAGE), fragment.core.computer.testing.T + 5_000), "it is there")
+    assert (r.from, r.save, r.rollback, r.after) == (fragment.proto.computer.RestoreSource.Disk, .None, false, .Some(fragment.proto.computer.LifeEnd.Exit))
+    assert (s.rollbacks, s.went_back.is_none()) == (0, true) // no loss is told
+    assert Plan.Disk.vault_asked() == VaultAsked.Before // its guest runs at once: its hosts are caught first
+}
+
+/// Goal (the lifecycle's simulation, 2026-11-18): a life that ended
+/// after a save of its own, nothing done since, is in that save. Starts
+/// that never came up may push that save out before one comes up (one
+/// put to sleep as it started, its save failing, stays up and saves);
+/// going back past it, to the save the life came up from, lost its work,
+/// and is told. Read as it ended, not after (before, it was told
+/// nothing). Restart: the same once stored and read back.
+test "a lifes own save pushed out before a start is still its own" {
+    let v = Saves.default()
+    v.saved(1, fragment.core.computer.testing.rec("s0"), 0, fragment.core.computer.testing.T, true)
+    v.starting(2, fragment.proto.computer.RestoreSource.Backup)
+    base.must(v.came_up(2, fragment.proto.computer.RestoreSource.Backup, .Some("s0"), .Some(fragment.core.computer.testing.IMAGE), fragment.core.computer.testing.T + 1_000), "it is there")
+    v.saved(2, fragment.core.computer.testing.rec("s1"), 0, fragment.core.computer.testing.T + 2_000, true)
+    v.ended(fragment.core.computer.lifecycle.event.Ended { generation: 2, by: fragment.proto.computer.LifeEnd.Exit, saved: false, at_ms: fragment.core.computer.testing.T + 3_000, restart: false, quiet: true, unchanged: true })
+    assert v.pending_loss().is_none() // s1 holds its work: back to s1 loses nothing, while s1 is kept
+    // three starts that never came up, each saving what will not restore
+    for g in 3..=5 {
+        v.saved(g, fragment.core.computer.testing.rec("x$g"), 0, fragment.core.computer.testing.T + 10_000 * g.to_i64(), false)
+        assert v.unusable("x$g") || g == 5
+    }
+    assert v.all().all({ s => s.id != "s1" }) // s1 pushed out: {:?}
+    assert v.current().map({ move s => s.id }) == .Some("s0") // back to the save it came up from
+    let v: Saves = shape.decode(shape.text(v))?
+    let v = v
+    v.starting(6, fragment.proto.computer.RestoreSource.Backup)
+    let r = base.must(v.came_up(6, fragment.proto.computer.RestoreSource.Backup, .Some("s0"), .Some(fragment.core.computer.testing.IMAGE), fragment.core.computer.testing.T + 90_000), "it is there")
+    assert r.rollback
+    assert (v.went_back() is .Some(w) && w.life == 2 && w.save == .Some(1)) // its work since s0 is lost, and told: {:?}
+}
+
+/// Goal (P3): a wake uses the snapshot only while it caches the current
+/// save for the pinned image; any other is the image and the save, and
+/// a computer never saved starts empty. Method: each way the two can
+/// disagree: another image (a pin, a redeploy), snapshots off, a newer
+/// save, a current save that is another than the snapshot's (the one
+/// it cached would not restore), a snapshot of a save that has gone.
+test "a snapshot is used only for its save and image" {
+    let s = Saves.default()
+    assert s.plan(.Some(fragment.core.computer.testing.IMAGE)) == Plan.Nothing
+    s.saved(1, fragment.core.computer.testing.rec("b0"), 0, fragment.core.computer.testing.T - 1, true)
+    s.saved(1, fragment.core.computer.testing.rec("b1"), 0, fragment.core.computer.testing.T, true)
+    assert s.snapshotted("b1", "s1", fragment.core.computer.testing.IMAGE)
+    assert s.plan(.Some(fragment.core.computer.testing.IMAGE)) == Plan.Snapshot { id: "s1", image: fragment.core.computer.testing.IMAGE.clone() }
+    assert s.plan(.Some("registry/stub@sha256:2")) == Plan.Backup // another image's
+    assert s.plan(.None) == Plan.Backup // snapshots off
+    let other = s.clone()
+    assert other.unusable("b1") // b0 is left
+    assert (other.plan(.Some(fragment.core.computer.testing.IMAGE)), other.current().map({ move c => c.id })) == (Plan.Backup, .Some("b0")) // the current save is another than the snapshot's
+    // the next sleep saves and takes no snapshot: the old one is dropped
+    s.saved(2, fragment.core.computer.testing.rec("b2"), 0, fragment.core.computer.testing.T + 1, true)
+    assert s.plan(.Some(fragment.core.computer.testing.IMAGE)) == Plan.Backup
+    assert s.snapshot == .None
+    // a snapshot taken with a save that is no longer current is not kept
+    assert !s.snapshotted("b1", "s1-late", fragment.core.computer.testing.IMAGE)
+    assert s.plan(.Some(fragment.core.computer.testing.IMAGE)) == Plan.Backup
+}
+
+priv fn ids_of(records: [std.json.Value]) -> Vec<str> {
+    seq.map(records, { r => (js.at(r, "id").as_str() ?? "") })
+}
+
+priv fn record_ids(s: Saves) -> Vec<str> {
+    ids_of(s.every_record())
+}
+
+/// Goal: a wipe deletes every record a computer's saves name, the kept
+/// saves' and those let go of and not deleted yet, each once, and sees
+/// its snapshot. Method: saves past `SAVES_KEPT` (one let go of), a
+/// failed delete kept, a snapshot; then each record forgotten.
+test "a wipe finds every record its saves name" {
+    let s = Saves.default()
+    assert s.every_record().is_empty() && !s.has_snapshot()
+    for n in 0..["b0", "b1", "b2", "b3"].len() { let id = ["b0", "b1", "b2", "b3"][n];
+        s.saved(1, fragment.core.computer.testing.rec(id), 0, fragment.core.computer.testing.T + n.to_i64(), true)
+    }
+    // b0 was pushed out of the newest three: let go of, not deleted yet
+    assert record_ids(s) == ["b3", "b2", "b1", "b0"]
+    assert s.snapshotted("b3", "s3", fragment.core.computer.testing.IMAGE)
+    assert s.has_snapshot()
+    // once b0's delete worked it is not named again
+    s.forgot("b0")
+    assert record_ids(s) == ["b3", "b2", "b1"]
+}
+
+priv fn kept_ids(c: fragment.core.computer.testing.Computer) -> Vec<str> {
+    seq.map(c.saves.all(), { s => s.id.clone() })
+}
+
+/// Goal (2026-11-03: a computer's three saves were all of one long
+/// life, none a start had come up from): beside its newest three, the
+/// save its running life came up from is kept, as the oldest, the last
+/// a start falls back to; once a start comes up from a newer one, it
+/// goes with the next save. One found unusable is not kept so. Valid,
+/// invalid (unusable), the bound (four at most). Method: a life's saves
+/// as the DO keeps them.
+test "the save a life came up from is kept past the newest" {
+    let c = fragment.core.computer.testing.Computer.new()
+    c.wake()
+    c.sleep(.Some("b1"))
+    let r = c.wake()
+    assert r.save == .Some("b1") // this life came up from b1
+    // the life saves three times, and a fourth: b1 stays, the oldest
+    for id in ["b2", "b3", "b4", "b5"] {
+        c.turn_saved(id)
+    }
+    assert kept_ids(c) == ["b5", "b4", "b3", "b1"] // the newest three, and the one it came up from
+    assert c.saves.forgetting().any({ r => js.at(r, "id") == js.text("b2") }) // the others let go of
+    // its newer saves found unusable, a start falls back to b1 last
+    for bad in ["b5", "b4", "b3"] {
+        assert c.saves.unusable(bad)
+    }
+    assert c.saves.current().map({ move s => s.id }) == .Some("b1")
+    // a start comes up from a newer one: b1 goes with the next save
+    let c = fragment.core.computer.testing.Computer.new()
+    c.wake()
+    c.sleep(.Some("b1"))
+    c.wake()
+    for id in ["b2", "b3", "b4"] {
+        c.turn_saved(id)
+    }
+    c.sleep(.Some("b5"))
+    let r = c.wake()
+    assert r.save == .Some("b5")
+    c.turn_saved("b6")
+    assert kept_ids(c) == ["b6", "b5", "b4"] // b5 is among the newest: nothing more kept
+    // one found unusable is not kept past the newest
+    let c = fragment.core.computer.testing.Computer.new()
+    c.wake()
+    c.sleep(.Some("b1"))
+    c.wake()
+    c.saves.unusable("b1")
+    for id in ["b2", "b3", "b4"] {
+        c.turn_saved(id)
+    }
+    assert kept_ids(c) == ["b4", "b3", "b2"]
+}
+
+/// Goal (P3, decision 19): a snapshot is of the image its start ran, so
+/// an image pinned while it runs is taken at the next wake, from the
+/// save, never answered with a snapshot of the old image. On master the
+/// sleep named its snapshot's image by the pin at the time of the sleep.
+/// Method: a start on one image, a pin, its sleep, the next plan.
+test "a pin while it runs wakes on the new image" {
+    let next: str = "registry/stub@sha256:2"
+    let s = Saves.default()
+    s.starting(1, fragment.proto.computer.RestoreSource.Nothing)
+    assert s.came_up(1, fragment.proto.computer.RestoreSource.Nothing, .None, .Some(fragment.core.computer.testing.IMAGE), fragment.core.computer.testing.T).is_some()
+    // its owner pins next while it runs; its sleep saves, then snapshots
+    s.saved(1, fragment.core.computer.testing.rec("b1"), 0, fragment.core.computer.testing.T + 10, true)
+    let of = "${base.must(s.image_of(1), "it is there")}"
+    assert of == fragment.core.computer.testing.IMAGE
+    assert s.snapshotted("b1", "s1", of)
+    assert s.plan(.Some(next)) == Plan.Backup // the new image, and the save
+    assert s.plan(.Some(fragment.core.computer.testing.IMAGE)) == Plan.Snapshot { id: "s1", image: fragment.core.computer.testing.IMAGE.clone() } // pinned back, the snapshot serves again
+    assert s.image_of(2) == .None // a start that has not come up runs nothing yet
+}
+
+priv const UPDATE_DISK: u64 = 20_000_002_048
+
+priv fn read(data: u64, at: i64) -> fragment.core.computer.disk.ComputerDisk {
+    fragment.core.computer.disk.ComputerDisk { total: UPDATE_DISK, free: 12_000_000_000, at, generation: 1, data: .Some(data) }
+}
+
+/// Goal (Paul, 2026-11-20: an update must be safe for every computer):
+/// a computer whose save may not restore beside the largest image
+/// (`fits_any_image`, its disk as last read), or that is told filling,
+/// stays on the image it has:
+/// a wake starts its snapshot of that save, on the image it was taken
+/// of, while the pinned image is another; one with room takes the new
+/// image; one never read is as before. Never a snapshot of an older
+/// save, a save found unusable, nor after its owner's restart: those
+/// restore the save (no rollback). Method: a start on one image, a pin,
+/// its sleep, a disk read, the next plan.
+test "an update waits for room on its snapshot" {
+    let next: str = "registry/stub@sha256:2"
+    let disk: u64 = UPDATE_DISK
+    let s = Saves.default()
+    s.starting(1, fragment.proto.computer.RestoreSource.Nothing)
+    assert s.came_up(1, fragment.proto.computer.RestoreSource.Nothing, .None, .Some(fragment.core.computer.testing.IMAGE), fragment.core.computer.testing.T).is_some()
+    s.saved(1, fragment.core.computer.testing.rec("b1"), 0, fragment.core.computer.testing.T + 10, true)
+    assert s.snapshotted("b1", "s1", fragment.core.computer.testing.IMAGE)
+    assert !s.update_waits() // never read: as before
+    assert s.plan(.Some(next.clone())) == Plan.Backup // the new image, and the save
+    // room to spare (not told filling): the update is taken
+    assert s.measured(read(10_000_000_000, fragment.core.computer.testing.T + 20))
+    assert !s.update_waits()
+    assert s.plan(.Some(next.clone())) == Plan.Backup // it fits beside any image: the update is taken
+    // its /data at full size fills the disk but the largest image and the floor, exactly: told filling, so it waits
+    let fits = disk - fragment.core.computer.disk.IMAGE_DISK_MAX - fragment.core.computer.disk.restore_floor(disk)
+    let edge = base.must(seq.reversed(seq.range(fits * 100 / 101, fits * 100 / 101 + 200)).find({ d => fragment.core.computer.disk.restore_writes(d) <= fits }), "the most that fits")
+    assert fragment.core.computer.disk.restore_writes(edge + 1) > fits // the most that fits
+    assert s.measured(read(edge, fragment.core.computer.testing.T + 30))
+    assert fragment.core.computer.disk.fits_any_image(read(edge, fragment.core.computer.testing.T + 30)) && s.update_waits() // it fits, but at the edge (Codex on #1422)
+    assert s.plan(.Some(next.clone())) == Plan.Snapshot { id: "s1", image: fragment.core.computer.testing.IMAGE.clone() }
+    // a byte past it: it stays on the image it has
+    assert s.measured(read(edge + 1, fragment.core.computer.testing.T + 40))
+    assert s.update_waits()
+    assert s.plan(.Some(next.clone())) == Plan.Snapshot { id: "s1", image: fragment.core.computer.testing.IMAGE.clone() } // its snapshot, on its own image
+    assert s.plan(.Some(fragment.core.computer.testing.IMAGE)) == Plan.Snapshot { id: "s1", image: fragment.core.computer.testing.IMAGE.clone() } // the pinned image's own snapshot, as ever
+    assert s.full_why(.Some(next.clone()), false) == .None // no whole restore to explain
+    // never an older save's snapshot: a newer save restores (its sleep took no snapshot)
+    let newer = s.clone()
+    newer.saved(1, fragment.core.computer.testing.rec("b2"), 0, fragment.core.computer.testing.T + 50, true)
+    assert newer.plan(.Some(next.clone())) == Plan.Backup
+    // never an unusable save's, nor after its owner's restart
+    let unusable = s.clone()
+    unusable.saves[0].unusable = true
+    assert unusable.plan(.Some(next.clone())) == Plan.Backup
+    let restarted = s.clone()
+    restarted.fresh = true
+    assert restarted.plan(.Some(next.clone())) == Plan.Backup
+    // its owner's restart while it waits: it stays on its image, from its snapshot (Codex on #1422)
+    let restart = s.clone()
+    restart.restart_fresh()
+    assert !restart.fresh() && restart.has_snapshot() // no fresh start while its update waits
+    assert restart.plan(.Some(next.clone())) == Plan.Snapshot { id: "s1", image: fragment.core.computer.testing.IMAGE.clone() }
+    assert restart.snapshotted("b1", "s2", fragment.core.computer.testing.IMAGE) && restart.plan(.Some(next.clone())) == Plan.Snapshot { id: "s2", image: fragment.core.computer.testing.IMAGE.clone() } // the restart's sleep's snapshot, on its own image
+    // snapshots off: the save
+    assert s.plan(.None) == Plan.Backup
+    // room made, but not yet past where it is told no more: it still waits
+    assert s.measured(read(fits - fragment.core.computer.disk.ROOM_CLEAR_MIN, fragment.core.computer.testing.T + 60))
+    assert s.update_waits() // told until a read finds 4 GB of room
+    // past it: the update is taken, and a restart is fresh again
+    assert s.measured(read(edge - 5_000_000_000, fragment.core.computer.testing.T + 70))
+    assert !s.update_waits()
+    assert s.plan(.Some(next)) == Plan.Backup
+    s.restart_fresh()
+    assert s.fresh() && !s.has_snapshot()
+}
+
+/// Goal (docs/computers.md, Lifecycle): the second ask of a
+/// slow sleep (`SLEEP_DEADLINE_MS`) never forgets the snapshot the first
+/// stored, nor notes a failed save the first one made. On master a
+/// snapshot that failed forgot the stored one (cell/src/computer.rs,
+/// `sleep`). Method: both asks of one start, in each order their saves
+/// can land.
+test "the second ask of a slow sleep keeps the first ones snapshot" {
+    let s = Saves.default()
+    s.saved(3, fragment.core.computer.testing.rec("b-old"), 0, fragment.core.computer.testing.T, true)
+    // the first ask saves and snapshots
+    s.saved(4, fragment.core.computer.testing.rec("b1"), 0, fragment.core.computer.testing.T + 70_000, true)
+    assert s.snapshotted("b1", "s1", fragment.core.computer.testing.IMAGE)
+    // the second: its save fails once the first's destroy took the
+    // container, so it takes no snapshot, and that is not news
+    assert !s.save_failed(4) // the first ask saved this start
+    assert s.save_failed(5) // a start whose sleep saved nothing is news
+    assert s.plan(.Some(fragment.core.computer.testing.IMAGE)) == Plan.Snapshot { id: "s1", image: fragment.core.computer.testing.IMAGE.clone() }
+    // the other order: the second's save lands while the first snapshots
+    let s = Saves.default()
+    s.saved(4, fragment.core.computer.testing.rec("b1"), 0, fragment.core.computer.testing.T, true)
+    s.saved(4, fragment.core.computer.testing.rec("b2"), 0, fragment.core.computer.testing.T + 1_000, true)
+    assert !s.snapshotted("b1", "s1", fragment.core.computer.testing.IMAGE) // the first's snapshot caches a save that is no longer current
+    assert s.plan(.Some(fragment.core.computer.testing.IMAGE)) == Plan.Backup
+    assert s.snapshotted("b2", "s2", fragment.core.computer.testing.IMAGE)
+    assert s.plan(.Some(fragment.core.computer.testing.IMAGE)) == Plan.Snapshot { id: "s2", image: fragment.core.computer.testing.IMAGE.clone() }
+}
+
+/// Goal (P7): each start that comes up says what it restored, how old
+/// that was, and how the life before it ended; a start that went back
+/// in time (after a crash, or a sleep that slept unsaved) is counted,
+/// and one after a sleep that saved is not. Method: one computer's
+/// history, read after each start.
+test "a wake says what it restored" {
+    let c = fragment.core.computer.testing.Computer.new()
+    let r = c.wake()
+    assert (r.from, r.save.clone(), r.after, r.rollback) == (fragment.proto.computer.RestoreSource.Nothing, .None, .None, false) // its first start
+    c.sleep(.Some("b1"))
+    let saved_at = base.must(c.saves.current().map({ move b => b.at_ms }), "it is there")
+    let r = c.wake()
+    assert (r.from, r.save, r.after, r.rollback) == (fragment.proto.computer.RestoreSource.Backup, .Some("b1"), .Some(fragment.proto.computer.LifeEnd.Sleep), false) // {r:?}
+    assert (r.saved_at, r.age_ms) == (.Some(saved_at), .Some(r.at - saved_at))
+    assert (r.age_ms is .Some(a) && a > 0)
+    // a crash: it comes back from the save before it, a rollback
+    let g = c.life.generation()
+    let s = c.apply(fragment.core.computer.lifecycle.event.Event.Exited { generation: g, no_room: false })
+    let s = c.owed(s)
+    let .Some(.Start { generation }) = (s.actions.find({ a => (a is .Start { .. }) })) else { return base.broken("${shape.text(s.actions)}") }
+    let r = c.come_up(generation)
+    assert (r.from, r.after, r.rollback, c.saves.rollbacks()) == (fragment.proto.computer.RestoreSource.Backup, .Some(fragment.proto.computer.LifeEnd.Exit), true, 1) // {r:?}
+    // a sleep that slept unsaved: the next wake is a rollback too
+    c.sleep(.None)
+    let r = c.wake()
+    assert (r.save, r.after, r.rollback, c.saves.rollbacks()) == (.Some("b1"), .Some(fragment.proto.computer.LifeEnd.Sleep), true, 2) // {r:?}
+    // a crash, then a start that fails, then one that comes up: counted once
+    let g = c.life.generation()
+    c.apply(fragment.core.computer.lifecycle.event.Event.Exited { generation: g, no_room: false })
+    c.apply(fragment.core.computer.lifecycle.event.Event.StartFailed { generation: g + 1, why: "pull" })
+    let s = c.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Owner })
+    let .Some(.Start { generation }) = s.actions.get_view(0) else { return base.broken("${shape.text(s.actions)}") }
+    let r = c.come_up(generation)
+    assert (r.rollback, c.saves.rollbacks()) == (true, 3)
+    // a sleep that saves: none
+    c.sleep(.Some("b2"))
+    let r = c.wake()
+    assert (r.save.clone(), r.rollback, c.saves.rollbacks()) == (.Some("b2"), false, 3)
+    assert c.saves.restored() == .Some(r.clone())
+    // a start superseded before it came up records nothing
+    assert c.saves.came_up(r.generation, r.from, .Some("b2"), .Some(fragment.core.computer.testing.IMAGE), c.now) == .None // it came up once
+    // what it knows survives a restart of its Durable Object
+    let back: Saves = shape.decode(shape.text(c.saves))?
+    assert back == c.saves
+}
+
+/// Goal: a restart's start is fresh from the image and the newest good
+/// save, never a snapshot (one could carry what broke it outside
+/// /data): the snapshot is forgotten, none is kept by the restart's own
+/// sleep, and once a start comes up snapshots are used again.
+test "a restarts start is fresh from the image" {
+    let c = fragment.core.computer.testing.Computer.new()
+    c.wake()
+    c.sleep(.Some("b1"))
+    assert c.saves.snapshotted("b1", "s1", fragment.core.computer.testing.IMAGE)
+    assert c.saves.plan(.Some(fragment.core.computer.testing.IMAGE)) == Plan.Snapshot { id: "s1", image: fragment.core.computer.testing.IMAGE.clone() }
+    c.saves.restart_fresh()
+    c.saves.restart_fresh()
+    assert c.saves.fresh() && !c.saves.has_snapshot() // forgotten; again, the same
+    assert c.saves.plan(.Some(fragment.core.computer.testing.IMAGE)) == Plan.Backup
+    // its own sleep's snapshot is not kept
+    c.saves.saved(1, fragment.core.computer.testing.rec("b2"), 0, c.now, true)
+    assert !c.saves.snapshotted("b2", "s2", fragment.core.computer.testing.IMAGE) && c.saves.plan(.Some(fragment.core.computer.testing.IMAGE)) == Plan.Backup
+    let r = c.wake()
+    assert (r.from, r.save) == (fragment.proto.computer.RestoreSource.Backup, .Some("b2"))
+    assert !c.saves.fresh()
+    c.sleep(.Some("b3"))
+    assert c.saves.snapshotted("b3", "s3", fragment.core.computer.testing.IMAGE) && c.saves.plan(.Some(fragment.core.computer.testing.IMAGE)) == Plan.Snapshot { id: "s3", image: fragment.core.computer.testing.IMAGE.clone() } // snapshots again
+}
+
+/// Goal: three saves are kept, newest first, each numbered; a fourth
+/// pushes out the oldest, whose records the DO deletes; a save says
+/// whether it was held, and the view shows them so.
+test "three saves are kept newest first" {
+    let s = Saves.default()
+    assert s.saved(1, fragment.core.computer.testing.rec("a"), 0, fragment.core.computer.testing.T, true).is_empty()
+    assert s.saved(1, fragment.core.computer.testing.rec("b"), 0, fragment.core.computer.testing.T + 1, false).is_empty()
+    assert s.saved(2, fragment.core.computer.testing.rec("c"), 0, fragment.core.computer.testing.T + 2, true).is_empty()
+    assert s.forgetting().is_empty()
+    let lost = s.saved(2, [js.obj([("id", js.text("d")), ("dir", js.text("/data"))]), js.obj([("id", js.text("d-work")), ("dir", js.text("/data/work"))])], 0, fragment.core.computer.testing.T + 3, true)
+    assert lost.is_empty()
+    assert s.forgetting() == fragment.core.computer.testing.rec("a") // the oldest's records, to delete
+    assert s.all().to_vec().map({ s => (s.number, s.id.clone()) }) == [(4, "d"), (3, "c"), (2, "b")]
+    assert s.current().map({ move c => c.records.len() }) == .Some(2)
+    let views = s.views()
+    assert views[2] == fragment.proto.computer.ComputerSave { number: 2, id: "b", at: fragment.core.computer.testing.T + 1, generation: 1, held: false, unusable: false, set_aside: .None }
+    let v = shape.of(views[0])
+    assert v == js.obj([
+        ("number", shape.of(4i64)),
+        ("id", js.text("d")),
+        ("at", shape.of(fragment.core.computer.testing.T + 3)),
+        ("generation", shape.of(2i64)),
+        ("held", js.yes(true)),
+    ])
+    // a record stored before it kept several saves is not read: a hard cut
+    let old: Saves = shape.read(js.obj([
+        ("backup", js.obj([("id", js.text("x")), ("generation", shape.of(1i64)), ("atMs", shape.of(fragment.core.computer.testing.T))])),
+        ("snapshot", .Null),
+        ("starting", .Null),
+        ("ended", .Null),
+        ("restored", .Null),
+        ("running", .Null),
+        ("rollbacks", shape.of(0i64)),
+    ]))?
+    assert (old.current(), old.plan(.Some(fragment.core.computer.testing.IMAGE))) == (.None, Plan.Nothing)
+}
+
+/// Goal (#156, problem 10): a record let go of is kept until its delete
+/// worked, so one that failed is tried again by the next save's pass,
+/// across a restart of the DO (the saves are stored as JSON); a failed
+/// save's records are let go of the same way; past `FORGETTING_MAX` the
+/// oldest are answered as lost, never silently dropped.
+test "a record let go of is kept until its delete worked" {
+    let s = Saves.default()
+    for i in 0..["a", "b", "c", "d"].len() { let id = ["a", "b", "c", "d"][i];
+        s.saved(1, fragment.core.computer.testing.rec(id), 0, fragment.core.computer.testing.T + i.to_i64(), true)
+    }
+    assert ids_of(s.forgetting()) == ["a"]
+    // a's delete failed: the next save's pass finds it still, beside b
+    s.saved(1, fragment.core.computer.testing.rec("e"), 0, fragment.core.computer.testing.T + 10, true)
+    assert ids_of(s.forgetting()) == ["a", "b"]
+    // a restart reads them back; one stored before this field reads none
+    let s: Saves = shape.decode(shape.text(s))?
+    assert ids_of(s.forgetting()) == ["a", "b"]
+    let stored = shape.of(s)
+    js.drop(mut stored, "forgetting")
+    assert shape.read<Saves>(stored)?.forgetting().is_empty()
+    // b's delete worked, then a's; a delete answered twice changes nothing
+    s.forgot("b")
+    s.forgot("a")
+    s.forgot("a")
+    assert s.forgetting().is_empty()
+    assert s.all().to_vec().map({ k => k.id.clone() }) == ["e", "d", "c"] // the saves kept are untouched
+    // a failed save's records, taken before it failed
+    assert s.let_go([js.obj([("id", js.text("f")), ("dir", js.text("/data"))])]).is_empty()
+    assert ids_of(s.forgetting()) == ["f"]
+    // bounded: the oldest past the bound are answered, in order
+    let many: Vec<std.json.Value> = seq.range(0, FORGETTING_MAX).map({ i => js.obj([("id", shape.of("m$i")), ("dir", js.text("/data"))]) })
+    let lost = s.let_go(many)
+    assert lost == [js.obj([("id", js.text("f")), ("dir", js.text("/data"))])]
+    assert s.forgetting().len() == FORGETTING_MAX
+    assert ids_of(s.forgetting())[0] == "m0"
+}
+
+/// Invalid: a record a kept save holds is never let go of (its delete
+/// would take what a wake restores).
+test "a kept saves record is never let go of" {
+    let s = Saves.default()
+    s.saved(1, fragment.core.computer.testing.rec("a"), 0, fragment.core.computer.testing.T, true)
+    provide { std.test.TrapChild } { std.test.expect_trap_msg("Saves.let_go", { => let s = s.clone(); let _ = s.let_go(fragment.core.computer.testing.rec("a")) }) } // no kept save's
+}
+
+/// Goal (P9, Codex and alexlwn123 on #1378): a save that a newer save
+/// of its start overtook (kept, and asked after it) is never kept ahead
+/// of it; one only asked, an older one kept as it ran (asked before it,
+/// ended first), or another start's overtakes nothing, so a completed
+/// capture is kept. Restart: stored and read back, the same; a save
+/// stored before `seq` overtakes nothing. Invalid: keeping one ahead of
+/// a newer one is a bug (`an_overtaken_save_is_never_kept`).
+test "a save is overtaken only by a newer one kept" {
+    let s = Saves.default()
+    assert !s.overtaken(1, 1) // none kept
+    s.saved(1, fragment.core.computer.testing.rec("a"), 2, fragment.core.computer.testing.T + 30, true)
+    assert s.overtaken(1, 1) // a newer capture kept
+    assert !s.overtaken(1, 3) // an older one, kept as it ran
+    assert !s.overtaken(1, 2) // itself
+    assert !s.overtaken(2, 1) // another start's
+    let s: Saves = shape.decode(shape.text(s))?
+    assert s.overtaken(1, 1) && !s.overtaken(1, 3)
+    let v = shape.of(s)
+    assert js.at(js.nth(js.at(v, "saves"), 0), "seq") == shape.of(2u64) // stored: {v}
+    let saves = js.items(js.at(v, "saves"))
+    js.drop(mut saves[0], "seq")
+    js.put(mut v, "saves", js.list(saves))
+    let old: Saves = shape.read(v)?
+    assert !old.overtaken(1, 1) && old.all()[0].seq.is_none() // a save stored before it overtakes nothing
+}
+
+/// Goal (Codex on this PR): a save set aside still overtakes an older
+/// save of its start that lands after it. A life's awake save waits on
+/// its upload while its sleep's save, asked after it, is kept and its
+/// container stops; an operator then chooses an older save, setting
+/// the sleep's aside. The awake save that lands then is overtaken, so
+/// it never becomes the current save ahead of the operator's choice.
+/// Another start's, or one asked after it, is not.
+test "a save set aside still overtakes an older one of its start" {
+    let s = Saves.default()
+    s.saved(1, fragment.core.computer.testing.rec("b1"), 1, fragment.core.computer.testing.T, true)
+    s.saved(2, fragment.core.computer.testing.rec("b3"), 3, fragment.core.computer.testing.T + 20, true)
+    assert s.overtaken(2, 2) // its sleep's save was asked after it
+    assert s.choose(1, fragment.core.computer.testing.T + 30)?.is_empty()
+    assert s.overtaken(2, 2) // set aside, it is still that start's newest
+    assert !s.overtaken(2, 4) && !s.overtaken(3, 2) // one asked after it, or another start's
+    assert s.current().map({ move c => c.id }) == .Some("b1")
+}
+
+priv fn sized(id: str, size: u64) -> Vec<std.json.Value> {
+    [js.obj([("id", shape.of(id)), ("dir", js.text("/data")), ("size", shape.of(size))]), js.obj([("id", shape.of("${id}w")), ("dir", js.text("/data/work")), ("size", shape.of(1i64))])]
+}
+
+/// Goal (FIN-783): what its saves keep in the bucket, as its owner is
+/// charged for it: every record of each save kept, set aside or not;
+/// none of a save pushed out (its delete is the platform's), and
+/// nothing for a record that names no size.
+test "its saves stored bytes are every kept records" {
+    let s = Saves.default()
+    assert s.stored_bytes() == 0
+    for n in 0..4u64 { let size = [10u64, 20, 30, 40][n]
+        s.saved(1, sized("b$n", size), n + 1, fragment.core.computer.testing.T + n.to_i64(), true)
+    }
+    assert s.stored_bytes() == 20 + 30 + 40 + 3 // the newest three, the first pushed out
+    s.choose(2, fragment.core.computer.testing.T + 10)?
+    assert s.aside().len() == 2 // the two newer set aside
+    assert s.stored_bytes() == 20 + 30 + 40 + 3 // set aside, still kept
+    s.saved(2, fragment.core.computer.testing.rec("b9"), 5, fragment.core.computer.testing.T + 20, true)
+    assert s.stored_bytes() == 20 + 30 + 40 + 3 // a record with no size counts nothing
+}
+
+test "an overtaken save is never kept" {
+    let s = Saves.default()
+    s.saved(1, fragment.core.computer.testing.rec("b"), 2, fragment.core.computer.testing.T, true)
+    provide { std.test.TrapChild } { std.test.expect_trap_msg("Saves.saved", { => let s = s.clone(); let _ = s.saved(1, fragment.core.computer.testing.rec("a"), 1, fragment.core.computer.testing.T + 10, true) }) } // never kept ahead of a newer save of its start
+}
+
+/// The numbers of every save kept, newest first, and whether each is
+/// set aside.
+priv fn numbers(s: Saves) -> Vec<(u64, bool)> {
+    s.every_save().map({ s => (s.number, s.set_aside_ms.is_some()) })
+}
+
+/// Goal (production, 2026-11-20: a computer whose newest save no longer
+/// fit its disk sat in `wont_wake`, each start failing its restore for
+/// room, a strike each, with an older save that fit and no way to it):
+/// an operator's choice of an older save makes it the one its next
+/// start restores. The newer are set aside: kept through the saves
+/// after it, outside the rotation, for `SET_ASIDE_KEPT_MS`, and never
+/// restored, even past a chosen save that will not restore. The start
+/// that comes up is a rollback its owner is told of, with where it went
+/// back to. Valid; invalid (no such save, one found unusable: nothing
+/// changed); replay (the same choice twice, its time kept; one set
+/// aside chosen in turn); restart (stored and read back; a release from
+/// before reads none set aside and restores the save chosen). Method:
+/// the lifecycle and its saves, as the DO drives them.
+test "an operators choice starts it from an older save" {
+    let rules = fragment.core.computer.lifecycle.event.Rules.default()
+    let c = fragment.core.computer.testing.Computer.new()
+    c.wake()
+    c.sleep(.Some("b1"))
+    let r = c.wake()
+    assert r.save == .Some("b1") // its last good life came up from b1
+    c.turn_saved("b2")
+    c.turn_saved("b3")
+    c.sleep(.Some("b4"))
+    let life = c.life.generation()
+    // b4 no longer fits its disk: each start fails its restore, a strike
+    let s = c.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Record })
+    let next = s.actions.get_cloned(0)
+    while next is .Some(.Start { generation }) {
+        let s = c.apply(fragment.core.computer.lifecycle.event.Event.StartFailed { generation, why: "restore stopped with ~203 MB free, below the 268435456 byte floor" })
+        next = if s.alarm_ms is .Some(at) {
+            c.now = at - 1_000
+            c.apply(fragment.core.computer.lifecycle.event.Event.Alarm).actions.get_cloned(0)
+        } else { .None }
+    }
+    assert (c.life.phase is .Failed { .. }) // {:?}
+    assert c.saves.current().map({ move s => s.id }) == .Some("b4") // every start tries b4 again
+    assert numbers(c.saves) == [(4, false), (3, false), (2, false), (1, false)] // b1 kept, the one its last life came up from
+    // invalid: refused, nothing changed
+    let before = c.saves.clone()
+    assert base.refusal((try c.saves.choose(9, c.now))) == NotChosen.NotKept { kept: [4, 3, 2, 1] }
+    let found_bad = c.saves.clone()
+    assert found_bad.unusable("b1")
+    let unusable = found_bad.clone()
+    assert base.refusal((try found_bad.choose(1, c.now))) == NotChosen.Unusable
+    assert (c.saves.clone(), found_bad) == (before, unusable) // a refused choice changes nothing
+    // valid: b1 chosen; the newer set aside, the snapshot of b4 gone
+    assert c.saves.snapshotted("b4", "s4", fragment.core.computer.testing.IMAGE) // its sleep's snapshot, of b4
+    let chose_at = c.now
+    assert c.saves.choose(1, chose_at)?.is_empty()
+    assert numbers(c.saves) == [(4, true), (3, true), (2, true), (1, false)]
+    assert c.saves.views().all({ v => v.set_aside == (if (v.number > 1) { .Some(chose_at) } else { .None }) }) // its view says which, and when
+    assert (c.saves.current().map({ move s => s.id }), c.saves.plan(.Some(fragment.core.computer.testing.IMAGE)), c.saves.has_snapshot()) == (.Some("b1"), Plan.Backup, false)
+    assert c.saves.full_why(.Some(fragment.core.computer.testing.IMAGE), false) == .Some(fragment.core.computer.start_line.Full.Aside)
+    assert c.saves.every_record().len() == 4 // a wipe still finds them
+    // replay: the same, its time kept
+    let once = c.saves.clone()
+    assert c.saves.choose(1, chose_at + 60_000)?.is_empty()
+    assert c.saves == once
+    // restart: read back the same; a release from before reads the
+    // saves alone, none set aside, and restores the save chosen
+    let back: Saves = shape.decode(shape.text(c.saves))?
+    assert back == c.saves
+    let stored = shape.of(c.saves)
+    assert js.at(js.nth(js.at(stored, "aside"), 0), "setAsideMs") == shape.of(chose_at)
+    assert js.items(js.at(stored, "saves")).len() == 1
+    assert js.drop(mut stored, "aside")
+    let before_it: Saves = shape.read(stored)?
+    assert (before_it.current().map({ move s => s.id }), before_it.aside().len()) == (.Some("b1"), 0)
+    // one set aside may be chosen in turn; the older stay set aside
+    let undone = c.saves.clone()
+    assert undone.choose(4, chose_at + 1)?.is_empty()
+    assert undone.current().map({ move s => s.id }) == .Some("b4")
+    assert numbers(undone) == [(4, false), (3, true), (2, true), (1, false)]
+    // the chosen save would not restore: no save set aside is ever
+    // tried, and it is a strike, as with no older save
+    let failing = c.saves.clone()
+    assert !failing.unusable("b1") // nothing older to fall back to
+    assert failing.current().map({ move s => s.id }) == .Some("b1") // tried again, never b4
+    // its strikes counted anew, a record's wake starts it, from b1
+    c.apply(fragment.core.computer.lifecycle.event.Event.SaveChosen)
+    assert (fragment.core.computer.testing.bare(c.life.phase), c.life.failures()) == (fragment.core.computer.lifecycle.Phase.ASLEEP, 0)
+    let s = c.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Record })
+    let .Some(.Start { generation }) = s.actions.get_view(0) else { return base.broken("a record wakes it: ${shape.text(s.actions)}") }
+    let r = c.come_up(generation)
+    assert (r.save, r.rollback) == (.Some("b1"), true) // {r:?}
+    let told = fragment.core.computer.notices.notices(c.life, c.saves, c.images, rules).find({ n => (n is .WentBack { .. }) })
+    let b1_at = c.saves.all().to_vec().find({ s => s.id == "b1" }).map({ move s => s.at_ms })
+    assert (told is .Some(.WentBack { life: l, pending: false, save: .Some(1), saved_at, unchanged: false, .. }) && l == life && saved_at == b1_at) // its owner is told where it went back to: {told:?}
+    // its saves after it: those set aside stay outside the rotation
+    for id in ["c1", "c2", "c3", "c4"] {
+        c.turn_saved(id)
+    }
+    assert numbers(c.saves) == [(8, false), (7, false), (6, false), (4, true), (3, true), (2, true), (1, false)]
+    assert c.saves.forgetting().any({ r => js.at(r, "id") == js.text("c1") }) && !c.saves.forgetting().any({ r => js.at(r, "id") == js.text("b4") })
+    // until their time: the first save after it lets them go
+    let g = c.life.generation()
+    c.saves.saved(g, fragment.core.computer.testing.rec("c5"), 0, chose_at + fragment.core.computer.limits.SET_ASIDE_KEPT_MS - 1, true)
+    assert c.saves.aside().len() == 3 // kept to the last ms
+    c.saves.saved(g, fragment.core.computer.testing.rec("c6"), 0, chose_at + fragment.core.computer.limits.SET_ASIDE_KEPT_MS, true)
+    assert c.saves.aside().is_empty() // {:?}
+    assert ["b4", "b3", "b2"].all({ id => c.saves.forgetting().any({ r => js.at(r, "id") == js.text(id) }) }) // let go of, to delete
+}
+
+/// Goal (Paul, 2026-11-20: "rollback is preferred to being stuck"): a
+/// start whose save found no room on its disk sets that save aside and
+/// starts again at once from the save before it, no strike, past each
+/// that does not fit either; the start that comes up is a rollback its
+/// owner is told was for want of room, with where it went back to, the
+/// newer kept outside the rotation. Invalid: with no older save left,
+/// nothing is set aside: a strike, its save tried again, so it ends
+/// `wont_wake` as before, never started with nothing; a save not the
+/// current one changes nothing. Replay: the same too-big report again
+/// sets nothing more aside. Restart: stored and read back; one stored
+/// before reads as not too big. Method: the lifecycle and its saves, as
+/// the DO drives them.
+/// Goal (Codex on #1425: a rollback told every agent its computer was
+/// still full): the size of `/data` a read found after a save is that
+/// save's. Once its next start is to restore another (one set aside as
+/// too big for its disk, or an operator's choice), it counts no more,
+/// and the start's own read (`df`, after its restore) says the room.
+/// Choosing the save it is on keeps it.
+test "a rollback forgets the size of the save it left" {
+    let disk: u64 = 20_000_002_048
+    let c = fragment.core.computer.testing.Computer.new()
+    c.wake()
+    c.sleep(.Some("b1"))
+    c.wake()
+    c.turn_saved("b2")
+    assert c.saves.measured(fragment.core.computer.disk.ComputerDisk { total: disk, free: 2_000_000_000, at: c.now, generation: 2, data: .Some(18_000_000_000) })
+    assert (c.saves.disk_view() is .Some(v) && v.filling && v.room == 0) // told full
+    // the save it is on, chosen: its size kept
+    let on = base.must(c.saves.current().map({ move s => s.number }), "it is there")
+    assert c.saves.choose(on, c.now)?.is_empty()
+    assert c.saves.disk().and_then({ move d => d.data }) == .Some(18_000_000_000)
+    // too big for its disk: set aside, the one before next; its size forgotten
+    assert c.saves.too_big("b2", c.now).is_some()
+    assert c.saves.disk().map({ move d => d.data }) == .Some(.None)
+    // the start's read after its restore: what is free says the room, and it is told no more
+    assert c.saves.measured(fragment.core.computer.disk.ComputerDisk { total: disk, free: 15_000_000_000, at: c.now + 1, generation: 3, data: .None })
+    assert c.saves.disk().map({ move d => fragment.core.computer.disk.room(d) }) == .Some(15_000_000_000 - fragment.core.computer.disk.restore_floor(disk))
+    assert (c.saves.disk_view() is .Some(v) && !v.filling)
+}
+
+test "a save too big for its disk is set aside and it starts from the one before" {
+    let rules = fragment.core.computer.lifecycle.event.Rules.default()
+    let c = fragment.core.computer.testing.Computer.new()
+    c.wake()
+    c.sleep(.Some("b1"))
+    c.wake()
+    c.turn_saved("b2")
+    c.sleep(.Some("b3"))
+    let life = c.life.generation()
+    let s = c.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Record })
+    let .Some(.Start { generation: g }) = s.actions.get_view(0) else { return base.broken("${shape.text(s.actions)}") }
+    // b3, then b2, do not fit: each set aside, the one before at once
+    for (big, next) in [("b3", "b2"), ("b2", "b1")] {
+        assert c.saves.current().map({ move s => s.id }) == .Some(big.clone())
+        assert !c.saves.set_aside_too_big_since(c.now) // this start set none aside yet
+        let lost = c.saves.too_big(big, c.now)
+        assert c.saves.set_aside_too_big_since(c.now) && !c.saves.set_aside_too_big_since(c.now + 1) // this start's own, read by an isolate after it
+        assert (lost is .Some(lost) && lost.is_empty()) // set aside, nothing let go of
+        let replayed = c.saves.clone()
+        assert c.saves.too_big(big, c.now + 1) == .None // again: no longer the current save
+        assert c.saves == replayed
+        let s = c.apply(fragment.core.computer.lifecycle.event.Event.RestoreFailed { generation: g, why: "restore stopped with ~203 MB free, below the 268435456 byte floor ($big)", older: true })
+        let s = c.owed(s)
+        assert (s.actions, c.life.failures()) == ([fragment.core.computer.lifecycle.event.Action.Start { generation: g + 1 }], 0) // at once, no strike
+        assert c.saves.current().map({ move s => s.id }) == .Some(next.clone())
+        g += 1
+    }
+    assert c.saves.full_why(.Some(fragment.core.computer.testing.IMAGE), false) == .Some(fragment.core.computer.start_line.Full.Aside)
+    let r = c.come_up(g)
+    assert (r.save, r.rollback) == (.Some("b1"), true)
+    let told = fragment.core.computer.notices.notices(c.life, c.saves, c.images, rules).find({ n => (n is .WentBack { .. }) })
+    assert (told is .Some(.WentBack { life: l, save: .Some(1), too_big: true, pending: false, .. }) && l == life) // {told:?}
+    assert c.saves.aside().all({ s => s.too_big && s.set_aside_ms.is_some() }) && c.saves.aside().len() == 2 && !c.saves.all().any({ s => s.too_big })
+    // its saves after it keep them, outside the rotation
+    for id in ["c1", "c2", "c3", "c4"] {
+        c.turn_saved(id)
+    }
+    assert ["b3", "b2"].all({ id => c.saves.aside().any({ s => s.id == id && s.too_big }) }) // kept for their time
+    // restart: read back the same; one stored before reads as not too big
+    let back: Saves = shape.decode(shape.text(c.saves))?
+    assert back == c.saves
+    let stored = shape.of(c.saves)
+    let went = js.at(stored, "wentBack")
+    assert js.drop(mut went, "tooBig")
+    js.put(mut stored, "wentBack", went)
+    let asides = js.items(js.at(stored, "aside"))
+    for s in mut asides {
+        let _ = js.drop(mut s, "tooBig")
+    }
+    js.put(mut stored, "aside", js.list(asides))
+    let older: Saves = shape.read(stored)?
+    assert older.aside().all({ s => !s.too_big }) && (older.went_back() is .Some(w) && !w.too_big)
+    // a start of an operator's choice is told as any rollback, not as
+    // one too big for its disk
+    let chosen = fragment.core.computer.testing.Computer.new()
+    chosen.wake()
+    chosen.sleep(.Some("b1"))
+    chosen.wake()
+    chosen.sleep(.Some("b2"))
+    assert chosen.saves.choose(1, chosen.now)?.is_empty()
+    chosen.wake()
+    assert (chosen.saves.went_back() is .Some(w) && !w.too_big)
+    // invalid: no older save left: nothing set aside, a strike, the save
+    // tried again, never nothing; won't wake as before
+    let c = fragment.core.computer.testing.Computer.new()
+    c.wake()
+    c.sleep(.Some("b1"))
+    let s = c.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Record })
+    let next = s.actions.get_cloned(0)
+    while next is .Some(.Start { generation }) {
+        let unchanged = c.saves.clone()
+        assert c.saves.too_big("b1", c.now) == .None
+        assert c.saves == unchanged // nothing set aside
+        assert (c.saves.current().map({ move s => s.id }), c.saves.plan(.Some(fragment.core.computer.testing.IMAGE))) == (.Some("b1"), Plan.Backup) // never started with nothing
+        let s = c.apply(fragment.core.computer.lifecycle.event.Event.RestoreFailed { generation, why: "restore stopped with ~203 MB free, below the 268435456 byte floor", older: false })
+        next = if s.alarm_ms is .Some(at) {
+            c.now = at - 1_000
+            c.apply(fragment.core.computer.lifecycle.event.Event.Alarm).actions.get_cloned(0)
+        } else { .None }
+    }
+    assert (c.life.phase is .Failed { .. }) && c.saves.aside().is_empty() // {:?}
+}
+
+/// Goal (Codex on the no-room PR): a crash's notice its owner saw while
+/// it was pending named the save it would go back to; a start that then
+/// went farther, that save too big for its disk, is told again, saying
+/// so. Method: the lifecycle and its saves, as the DO drives them.
+test "a rollback farther for want of room is told though its notice was seen" {
+    let rules = fragment.core.computer.lifecycle.event.Rules.default()
+    let c = fragment.core.computer.testing.Computer.new()
+    c.wake()
+    c.sleep(.Some("b1"))
+    c.wake()
+    c.turn_saved("b2")
+    c.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    c.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    let life = c.life.generation()
+    let g = c.crash()
+    let pending = fragment.core.computer.notices.notices(c.life, c.saves, c.images, rules).find({ n => (n is .WentBack { .. }) })
+    assert (pending is .Some(.WentBack { pending: true, save: .Some(2), .. })) // {pending:?}
+    assert c.saves.saw(life)
+    assert (c.saves.too_big("b2", c.now) is .Some(lost) && lost.is_empty())
+    let s = c.apply(fragment.core.computer.lifecycle.event.Event.RestoreFailed { generation: g, why: "no room", older: true })
+    let s = c.owed(s)
+    let .Some(.Start { generation }) = s.actions.get_view(0) else { return base.broken("${shape.text(s.actions)}") }
+    assert c.come_up(generation).save == .Some("b1")
+    let told = fragment.core.computer.notices.notices(c.life, c.saves, c.images, rules).find({ n => (n is .WentBack { .. }) })
+    assert (told is .Some(.WentBack { life: l, pending: false, save: .Some(1), too_big: true, .. }) && l == life) // {told:?}
+    // the pending notice's OK, heard only now: the farther one stays told
+    assert c.saves.saw(life)
+    let still = fragment.core.computer.notices.notices(c.life, c.saves, c.images, rules).find({ n => (n is .WentBack { .. }) })
+    assert still == told // its own OK alone hides it
+    assert c.saves.saw_notice(life, true)
+    assert fragment.core.computer.notices.notices(c.life, c.saves, c.images, rules).all({ n => !(n is .WentBack { .. }) })
+}
+
+/// Goal (Codex on this PR): a life's work is in the save it ended with,
+/// even once that save, set aside, is let go of before a start comes
+/// up (the same choice made again past its time): the start from an
+/// older save is a rollback its owner is told of, never taken for one
+/// that lost nothing. On the first cut the newest save of that life
+/// still kept (its awake save) was taken for its last.
+test "a save set aside and let go of still held its lifes work" {
+    let c = fragment.core.computer.testing.Computer.new()
+    c.wake()
+    c.turn_saved("b1")
+    c.sleep(.Some("b2"))
+    let life = c.life.generation()
+    assert c.saves.choose(1, c.now)?.is_empty()
+    let lost = c.saves.choose(1, c.now + fragment.core.computer.limits.SET_ASIDE_KEPT_MS)?
+    assert lost.is_empty() && c.saves.aside().is_empty() && c.saves.forgetting().any({ r => js.at(r, "id") == js.text("b2") }) // b2 let go of
+    let r = c.wake()
+    assert (r.save, r.rollback) == (.Some("b1"), true) // {r:?}
+    assert (c.saves.went_back() is .Some(w) && w.life == life && w.save == .Some(1) && !w.unchanged) // {:?}
+}
+
+/// Goal: a later choice keeps what an earlier one set aside; saves set
+/// aside are bounded, `SET_ASIDE_MAX` at most (two choices' worth),
+/// past it the oldest let go of; and however choices run (Codex on
+/// this PR: each of six set aside chosen in turn, oldest first), the
+/// saves a start may restore stay within what its fallbacks reach (the
+/// one chosen, and `SAVES_KEPT` before it), the rest set aside. A
+/// computer's records stay bounded (`every_record`). Method: four rounds
+/// of three saves, each followed by a choice of the oldest of them, so
+/// each sets two more aside; then each set aside chosen, oldest first.
+test "saves set aside are bounded" {
+    let s = Saves.default()
+    let lost: Vec<std.json.Value> = []
+    for round in 0..4u64 {
+        for i in 1..=3 {
+            let n = round * 3 + i
+            s.saved(round + 1, fragment.core.computer.testing.rec("n$n"), 0, fragment.core.computer.testing.T + n.to_i64(), true)
+        }
+        lost.append_cloned(s.choose(round * 3 + 1, fragment.core.computer.testing.T + 100 + round.to_i64())?)
+    }
+    let aside: Vec<u64> = s.aside().to_vec().map({ s => s.number })
+    assert aside == [12, 11, 9, 8, 6, 5] // the newest SET_ASIDE_MAX
+    assert aside.len() == fragment.core.computer.limits.SET_ASIDE_MAX
+    assert lost.is_empty() && ["n3", "n2"].all({ id => s.forgetting().any({ r => js.at(r, "id") == js.text(id) }) }) // the oldest let go of, to delete
+    assert s.current().map({ move s => s.number }) == .Some(10)
+    for n in [5u64, 6, 8, 9, 11, 12] {
+        assert (try s.choose(n, fragment.core.computer.testing.T + 200)).is_ok()
+        assert s.current().map({ move s => s.number }) == .Some(n)
+        assert s.all().len() <= fragment.core.computer.limits.SAVES_KEPT + 1 // chose {n}: {:?}
+        assert s.every_record().len() <= (fragment.core.computer.limits.SAVES_KEPT + 1 + fragment.core.computer.limits.SET_ASIDE_MAX) * SAVE_RECORDS_MAX + FORGETTING_MAX
+    }
+    assert s.all().to_vec().map({ s => s.number }) == [12, 11, 9, 8] // the one chosen, and SAVES_KEPT before it
+}
+
+test "a save whose records are out of order is a bug" {
+    let s = Saves.default()
+    provide { std.test.TrapChild } { std.test.expect_trap_msg("Saves.saved", { => let s = s.clone(); let _ = s.saved(1, [js.obj([("id", js.text("w")), ("dir", js.text("/data/work"))]), js.obj([("id", js.text("d")), ("dir", js.text("/data"))])], 0, fragment.core.computer.testing.T, true) }) } // a directory's record before any inside it
+}

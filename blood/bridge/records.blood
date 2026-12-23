@@ -1,0 +1,1302 @@
+/// A chat's records (docs/chat-records.md): what the bridge reads from a
+/// chat's `chat` channel and an agent's `tasks` channel, what it posts to
+/// `chat` and `work`, and the ids that make every post once.
+///
+/// Reading is strict at the edges: a body that does not hold its kind's
+/// shape is `Said::Other` (a page's own record, or a broken one), never a
+/// guess. Building is total: every body here is one the doc defines.
+namespace fragment.bridge.records
+
+/// The chat's channel for what is said: people's messages, agents' replies,
+/// Stop, and prompt answers.
+pub const CHAT: str = "chat"
+/// The chat's channel for an agent's progress: only the chat's agent
+/// members post, each as itself (`"from": "agent"`), so a person cannot
+/// forge a step or a prompt.
+pub const WORK: str = "work"
+/// An agent fragment's channel for what is asked of it outside a chat.
+pub const TASKS: str = "tasks"
+
+/// A record as the platform gives it (`GET …/channels/{c}`, `__live`).
+@derive(Eq)
+pub struct Record {
+    pub channel: str,
+    pub seq: u64,
+    pub at: i64,
+    pub principal: str,
+    /// Who wrote it, as the platform stamped it (docs/chat-records.md,
+    /// "Who wrote a record"). None from a platform before the stamp, and
+    /// on a record stored before it: such a record reads as it did.
+    pub author: Option<str>,
+    pub kind: str,
+    pub body: std.json.Value,
+    /// Whom the platform wrote it for (`PLATFORM`'s record: a schedule's
+    /// fire, its maker's, checked again as it fired): their words, as a
+    /// relayed message is its owner's. None on any other record.
+    pub asker: Option<str>,
+    /// The schedule id that fired this record (`record_schedules.id`; FIN-1081),
+    /// stamped only on platform-appended schedule fires.
+    pub schedule: Option<i64>,
+    /// Proof of whose ask it is, for the agent that read it (docs/api.md,
+    /// "Who asked: mandates"): its turn's, told to its agent's fragment as
+    /// the turn starts (`TurnTold`). None from a platform before it, and
+    /// on a record that is no one's ask of this agent.
+    pub mandate: Option<str>,
+}
+
+/// `author`, `asker`, `schedule` and `mandate` are left out when none; only
+/// `channel`, `seq` and `principal` must be there. By hand: a `Value` has no
+/// default a derive could take.
+impl std.Json for Record {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("channel", x.channel)
+        o.field("seq", x.seq)
+        o.field("at", x.at)
+        o.field("principal", x.principal)
+        o.field_if(x.author.is_some(), "author", x.author)
+        o.field("kind", x.kind)
+        o.field("body", x.body)
+        o.field_if(x.asker.is_some(), "asker", x.asker)
+        o.field_if(x.schedule.is_some(), "schedule", x.schedule)
+        o.field_if(x.mandate.is_some(), "mandate", x.mandate)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Record.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        Record {
+            channel: f.need("channel")?,
+            seq: f.need("seq")?,
+            at: f.or("at", 0i64)?,
+            principal: f.need("principal")?,
+            author: f.or("author", std.Default.default())?,
+            kind: f.or("kind", "")?,
+            body: f.given_value("body")? ?? .Null,
+            asker: f.or("asker", std.Default.default())?,
+            schedule: f.or("schedule", std.Default.default())?,
+            mandate: f.or("mandate", std.Default.default())?,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Record")
+    }
+}
+
+/// The author the platform stamps on what app code wrote: a mutation's
+/// effect or a job's step, in a fragment running its author's own code.
+pub const CODE: str = "code"
+
+/// The author the platform stamps on its own records: what it appends as
+/// the fragment's own (a schedule firing, a routine, `joined`), under the
+/// fragment's key, which on an agent's fragment is the agent's identity.
+pub const PLATFORM: str = "platform"
+
+/// The author the platform stamps on what a door wrote: a door's signed
+/// relay it checked, or what an open hosted door's own release code
+/// publishes (never a fork's, nor code installed since: docs/chat-records.md,
+/// "Who wrote a record").
+pub const DOOR: str = "door"
+
+/// Whom a turn names as asking when app code wrote the message that
+/// started it: no one, whoever called the code.
+pub const CODE_SAYS: str = "app code"
+
+/// Whether app code wrote it (`CODE`): its words are no one's, whoever
+/// called the code, so they carry no owner's authority and answer,
+/// stop and command nothing.
+pub fn Record.by_code(me: Record) -> bool {
+    me.author == .Some(CODE)
+}
+
+/// Whom the platform wrote it for, when it wrote it for someone
+/// (`asker`): whose words it is, as if they had said it.
+pub fn Record.written_for(me: Record) -> Option<str> {
+    if me.author == .Some(PLATFORM) && (me.asker is .Some(a) && is_identity(a)) { me.asker.clone() } else { .None }
+}
+
+/// Whether these are `who`'s own words: written as them, not by code.
+pub fn Record.by(me: Record, who: str) -> bool {
+    me.principal == who && !me.by_code()
+}
+
+/// Whether the platform took it as a door's (`DOOR`): the only record
+/// whose `heard`, `room` and `context` are honored.
+pub fn Record.by_door(me: Record) -> bool {
+    me.author == .Some(DOOR)
+}
+
+/// Whether the platform appended it as the fragment's own (`PLATFORM`):
+/// on an agent's fragment it names the agent, though no bridge wrote it.
+pub fn Record.by_platform(me: Record) -> bool {
+    me.author == .Some(PLATFORM)
+}
+
+/// A file a record carries: one of the fragment's blobs, by hash.
+@derive(Eq, std.Json)
+pub struct AttachmentRef {
+    pub sha256: str,
+    pub size: u64,
+    @std.Json(rename: "type")
+    pub media_type: str,
+    pub name: str,
+}
+
+/// A message: a person's, or an agent's reply (it names its `turn`).
+@derive(Eq, Default)
+pub struct Message {
+    pub text: str,
+    /// Whom it is for: agents' identities. Empty: whoever the chat's rules
+    /// pick (an `@mention`, else the lead).
+    pub to: Vec<str>,
+    pub attachments: Vec<AttachmentRef>,
+    /// An agent's reply names the turn it answers.
+    pub turn: Option<str>,
+    /// How many agent hand-offs led here (0 for a person's message).
+    pub hop: u32,
+    /// The seq on `chat` of the message it quotes (a person's reply to it).
+    pub reply_to: Option<u64>,
+    /// An ask's: the chat its asker's answer runs in (docs/chat-records.md,
+    /// "An ask"). Honored only from another agent of this computer.
+    pub return_to: Option<str>,
+    /// Where its attachments' blobs are: none, the chat it was said in; an
+    /// answer's, the chat its question was asked in. Never read from a
+    /// message: only an agent's own answer names another chat.
+    pub attachments_in: Option<str>,
+    /// Who said it, when someone outside the platform did, as the agent's
+    /// door heard them (`heard`), and the room it was said in, with what
+    /// was said there just before (`room`). Honored only from the agent's
+    /// own door: the engine reads any other record without them.
+    pub heard: Option<Heard>,
+    pub room: Option<Room>,
+}
+
+/// A command for an agent's runtime (`{kind: "command"}`), from a person:
+/// one of the runtime's menu (`runtime::MenuItem`), answered only from the
+/// agent's owner.
+@derive(Eq, Default)
+pub struct CommandSaid {
+    /// `^[a-z0-9_-]{1,32}$`, without its `/`.
+    pub name: str,
+    /// Its argument, trimmed, at most `MESSAGE_TEXT_MAX_BYTES` (more is cut).
+    pub args: str,
+    /// The agents it is for; empty: the lead.
+    pub to: Vec<str>,
+}
+
+/// What a `chat` record says to an agent.
+@derive(Eq)
+pub enum Said {
+    Message(Message),
+    /// Stop the turn it names (or the asker's running one).
+    Stop { turn: Option<str> },
+    /// An answer to a prompt: its id, the option picked, the words of an
+    /// option answered in words, and the card it answers (`card`: its
+    /// agent's identity and its turn, as the chat's page names them). Prompt
+    /// ids are each agent's own, so two agents of a chat may show cards of
+    /// one id: an answer naming another agent's card is not this agent's.
+    PromptResponse { prompt: str, option: str, text: Option<str>, card: Option<Card> },
+    /// A command for an agent's runtime.
+    Command(CommandSaid),
+    /// Anything else: a page's own kind, or a body that is not a message.
+    Other,
+}
+
+/// The card a prompt's answer names: whose turn asked it.
+@derive(Eq)
+pub struct Card {
+    /// The asking agent's identity (an npub).
+    pub agent: str,
+    /// Its turn's id.
+    pub turn: str,
+}
+
+/// What a `tasks` record asks of an agent.
+@derive(Eq)
+pub enum Task {
+    /// A routine fired (the agent fragment's cron posted it): a turn in
+    /// `chat`, as the agent's owner asked it.
+    Routine { text: str, chat: str },
+    /// The agent was added to a fragment: list them again now. That
+    /// fragment's members changed, so every view of it read before is stale
+    /// (another agent of this computer in it would miss the new one).
+    Joined { fragment: Option<str> },
+    /// The answer to a question the agent asked another (`answer`): a turn
+    /// in `chat`, told `text` by that agent (`by`, its `name`), `hop`
+    /// hand-offs deep; `refused`: the question was never taken, and the
+    /// turn never runs. `files`: what the asked agent sent with its answer,
+    /// blobs of the chat it was asked in (`asked`), which the asker reads
+    /// as itself; none from an answer that names no chat, or any it cannot
+    /// read whole.
+    Answer { chat: str, text: str, by: str, name: str, hop: u32, refused: bool, files: Vec<AttachmentRef>, asked: Option<str> },
+    Other,
+}
+
+priv fn text_field(o: sorted.Map<str, std.json.Value>, key: str) -> Option<str> {
+    match o.get_view(key) {
+        .Some(.Str { value: s }) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+/// Whether a record's principal is an identity: an npub (a person, an
+/// agent, or a fragment's own key: its cron's and the platform's records,
+/// and on an agent's fragment its agent's identity), not `platform` or an
+/// anonymous visitor.
+pub fn is_identity(principal: str) -> bool {
+    principal.starts_with("npub1")
+}
+
+/// Whether `s` is an id of the alphabet records use for prompts and
+/// options (`^[A-Za-z0-9._-]{1,max}$`).
+pub fn valid_token(s: str, max: u64) -> bool {
+    let len_ok = !s.is_empty() && s.len() <= max
+    len_ok && std.bytes.of_str(s).all({ b => std.text.is_ascii_alnum(b) || (b is '.' | '_' | '-') })
+}
+
+/// Whether `s` is a command's name (`^[a-z0-9_-]{1,32}$`, Hermes' rule for
+/// its command manifest's names).
+pub fn valid_command(s: str) -> bool {
+    !s.is_empty() && s.len() <= 32 && std.bytes.of_str(s).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-' })
+}
+
+/// Whether `s` is a post id the platform takes (`^[A-Za-z0-9._:-]{1,128}$`).
+pub fn valid_post_id(s: str) -> bool {
+    let len_ok = !s.is_empty() && s.len() <= 128
+    len_ok && std.bytes.of_str(s).all({ b => std.text.is_ascii_alnum(b) || (b is '.' | '_' | ':' | '-') })
+}
+
+priv fn attachment(v: std.json.Value) -> Option<AttachmentRef> {
+    let a: AttachmentRef = (try js.read<AttachmentRef>(v.clone())).ok()?
+    let sha_ok = a.sha256.len() == 64 && std.bytes.of_str(a.sha256).all({ b => std.text.is_ascii_hexdigit(b) && !std.text.is_ascii_upper(b) })
+    let size_ok = a.size > 0 && a.size <= fragment.bridge.limits.ATTACHMENT_MAX_BYTES
+    let names_ok = !a.media_type.is_empty() && a.media_type.len() <= 100 && !a.name.is_empty() && a.name.len() <= 200
+    if sha_ok && size_ok && names_ok {
+        .Some(a)
+    } else {
+        .None
+    }
+}
+
+/// Reads a `chat` record's body.
+pub fn said(body: std.json.Value) -> Said {
+    let o = match body {
+        .Str { value: text } => return Said.Message(Message { text: text.clone(), ..Message.default() }),
+        _ => js.object(body) ?? return Said.Other,
+    }
+    match o.get_view("kind") {
+        .None => message(o),
+        .Some(.Str { value: k }) if k == "message" => message(o),
+        .Some(.Str { value: k }) if k == "stop" => match o.get_view("turn") {
+            .None | .Some(.Null) => Said.Stop { turn: .None },
+            .Some(.Str { value: t }) if valid_post_id(t) => Said.Stop { turn: .Some(t.clone()) },
+            .Some(_) => Said.Other,
+        },
+        .Some(.Str { value: k }) if k == "command" => command(o),
+        .Some(.Str { value: k }) if k == "prompt_response" => {
+            let (prompt, option) = (text_field(o, "prompt"), text_field(o, "option"))
+            let text: Option<str> = match o.get_view("text") {
+                .None | .Some(.Null) => .None,
+                .Some(.Str { value: t }) if base.trim(t).is_empty() => .None,
+                .Some(.Str { value: t }) => .Some(cut_bytes(base.trim(t), fragment.bridge.limits.MESSAGE_TEXT_MAX_BYTES)),
+                .Some(_) => return Said.Other,
+            }
+            // a card named whole, or not at all (the API's bare answer)
+            let card: Option<Card> = match (o.get_view("agent"), o.get_view("turn")) {
+                (.None, .None) => .None,
+                (.Some(.Str { value: agent }), .Some(.Str { value: turn })) if is_identity(agent) && agent.len() <= 128 && valid_post_id(turn) => .Some(Card { agent: agent.clone(), turn: turn.clone() }),
+                _ => return Said.Other,
+            }
+            match (prompt, option) {
+                (.Some(p), .Some(opt)) if valid_token(p, 64) && valid_token(opt, 32) => Said.PromptResponse { prompt: p, option: opt, text, card },
+                _ => Said.Other,
+            }
+        }
+        .Some(_) => Said.Other,
+    }
+}
+
+/// The agents a record is `to`: at most 16 identities, or none; `None` for
+/// any other shape.
+priv fn to_of(o: sorted.Map<str, std.json.Value>) -> Option<Vec<str>> {
+    match o.get_view("to") {
+        .None | .Some(.Null) => .Some([]),
+        .Some(v) => {
+            let ids = js.array(v)?
+            if ids.len() > 16 {
+                return .None
+            }
+            let parsed: Vec<str> = seq.filter_map(ids, { v => v.as_str() }).filter({ s => is_identity(s) && s.len() <= 128 })
+            if parsed.len() == ids.len() { .Some(parsed) } else { .None }
+        }
+    }
+}
+
+priv fn command(o: sorted.Map<str, std.json.Value>) -> Said {
+    let .Some(name) = text_field(o, "command").filter({ n => valid_command(n) }) else { return Said.Other }
+    let args = match o.get_view("args") {
+        .None | .Some(.Null) => "",
+        .Some(.Str { value: a }) => cut_bytes(base.trim(a), fragment.bridge.limits.MESSAGE_TEXT_MAX_BYTES),
+        .Some(_) => return Said.Other,
+    }
+    let .Some(to) = to_of(o) else { return Said.Other }
+    Said.Command(CommandSaid { name, args, to })
+}
+
+priv fn message(o: sorted.Map<str, std.json.Value>) -> Said {
+    let attachments: Vec<AttachmentRef> = match o.get_view("attachments") {
+        .None | .Some(.Null) => [],
+        .Some(v) => {
+            let .Some(items) = js.array(v) else { return Said.Other }
+            let parsed: Vec<AttachmentRef> = seq.filter_map(items, { v => attachment(v) })
+            if items.len() > fragment.bridge.limits.ATTACHMENTS_MAX || parsed.len() != items.len() {
+                return Said.Other
+            }
+            parsed
+        }
+    }
+    let text = match o.get_view("text") {
+        .Some(.Str { value: t }) => t.clone(),
+        .None if !attachments.is_empty() => "",
+        _ => return Said.Other,
+    }
+    let .Some(to) = to_of(o) else { return Said.Other }
+    let turn: Option<str> = match o.get_view("turn") {
+        .None | .Some(.Null) => .None,
+        .Some(.Str { value: t }) if valid_post_id(t) => .Some(t.clone()),
+        .Some(_) => return Said.Other,
+    }
+    let hop: u32 = match o.get_view("hop") {
+        .None | .Some(.Null) => 0,
+        .Some(v) => match v.as_u64().and_then({ move h => (try ints.u32(h)).ok() }) {
+            .Some(h) => h,
+            .None => return Said.Other,
+        },
+    }
+    let reply_to: Option<u64> = match o.get_view("reply_to") {
+        .None | .Some(.Null) => .None,
+        .Some(v) => match v.as_u64().filter({ s => s >= 1 }) {
+            .Some(seq) => .Some(seq),
+            .None => return Said.Other,
+        },
+    }
+    let return_to: Option<str> = match o.get_view("return_to") {
+        .None | .Some(.Null) => .None,
+        .Some(.Str { value: c }) if fragment_name_ok(c) => .Some(c.clone()),
+        .Some(_) => return Said.Other,
+    }
+    Said.Message(Message { text, to, attachments, turn, hop, reply_to, return_to, attachments_in: .None, heard: heard_of(o), room: room_of(o) })
+}
+
+/// Someone outside the platform, as an agent's door heard them
+/// (docs/chat-records.md, "A message heard in a room"). They speak for no
+/// one here.
+@derive(Eq)
+pub struct Heard {
+    /// The door it came through (`door_ok`): `slack`, ….
+    pub via: str,
+    /// Who they are there, by the door's own id (`valid_token`, 128).
+    pub from: str,
+    /// What they are called there: one line, at most `ROOM_NAME_MAX_CHARS`.
+    pub name: str,
+}
+
+/// Who asks, when they do: their door's id and theirs there
+/// (`slack:U0456`). No npub, so no one on the platform is them, and
+/// their words answer no card and command nothing; a question the
+/// agent asks them takes only their next words.
+pub fn Heard.asker(me: Heard) -> str {
+    "${me.via}:${me.from}"
+}
+
+/// A room of an agent's door (a Slack channel or DM): where a message was
+/// said, beyond its chat. The agent keeps a conversation per room.
+@derive(Eq)
+pub struct Room {
+    /// The door's id for it (`valid_token`, 64): its session's.
+    pub id: str,
+    /// What it is called: one line, at most `ROOM_NAME_MAX_CHARS`.
+    pub name: str,
+    /// What was said there just before the message, oldest first: the
+    /// newest `ROOM_CONTEXT_LINES_MAX` of the record's `context`.
+    pub context: Vec<Line>,
+}
+
+/// One message of a room's context: who said it, and what, its text cut
+/// to `ROOM_CONTEXT_LINE_MAX_BYTES`.
+@derive(Eq)
+pub struct Line {
+    pub name: str,
+    pub text: str,
+}
+
+/// A name a door gives (a speaker's, a room's): one line, at most
+/// `ROOM_NAME_MAX_CHARS`; none when empty.
+priv fn door_name(v: Option<std.json.Value>) -> Option<str> {
+    let one_line = std.text.join(base.words(v?.as_str()?), " ")
+    (if (!one_line.is_empty()) { .Some(cut(one_line, fragment.bridge.limits.ROOM_NAME_MAX_CHARS)) } else { .None })
+}
+
+/// A message's `heard`, or none when it has none of that shape.
+priv fn heard_of(o: sorted.Map<str, std.json.Value>) -> Option<Heard> {
+    let h = js.object(o.get_view("heard")?)?
+    let via = "${h.get_view("via")?.as_str().filter({ v => door_ok(v) })?}"
+    let from = "${h.get_view("from")?.as_str().filter({ f => valid_token(f, 128) })?}"
+    .Some(Heard { via, from, name: door_name(h.get("name"))? })
+}
+
+/// A context's lines, all of them or none.
+priv fn lines_of(lines: [std.json.Value]) -> Option<Vec<Line>> {
+    let out: Vec<Line> = []
+    for l in lines {
+        let text = js.at(l, "text").as_str()?
+        out.push(Line { name: door_name(.Some(js.at(l, "name")))?, text: cut_bytes(base.trim(text), fragment.bridge.limits.ROOM_CONTEXT_LINE_MAX_BYTES) })
+    }
+    .Some(out)
+}
+
+/// A message's `room` and its `context`, or none when its `room` is of no
+/// such shape. A `context` of another shape is none.
+priv fn room_of(o: sorted.Map<str, std.json.Value>) -> Option<Room> {
+    let r = js.object(o.get_view("room")?)?
+    let id = "${r.get_view("id")?.as_str().filter({ i => valid_token(i, 64) })?}"
+    let name = door_name(r.get("name"))?
+    let context: Vec<Line> = match o.get_view("context") {
+        .Some(v) => lines_of(js.items(v)) ?? [],
+        .None => [],
+    }
+    let newest = context.len().saturating_sub(fragment.bridge.limits.ROOM_CONTEXT_LINES_MAX)
+    .Some(Room { id, name, context: context[newest..].to_vec() })
+}
+
+/// A message's `heard` (docs/chat-records.md, "A message heard in a
+/// room"): who outside the platform said it, through which door. None for
+/// any other body. Whether it is honored is the engine's: only from the
+/// agent's own door.
+pub fn heard(body: std.json.Value) -> Option<Heard> {
+    match said(body) {
+        .Message(m) => m.heard,
+        _ => .None,
+    }
+}
+
+/// A message's `room`, as `heard` is read: none for any other body.
+pub fn room(body: std.json.Value) -> Option<Room> {
+    match said(body) {
+        .Message(m) => m.room,
+        _ => .None,
+    }
+}
+
+/// Whether `s` is a fragment's name in full, in shape: lowercase letters,
+/// digits and `-`, at most 128 bytes.
+pub fn fragment_name_ok(s: str) -> bool {
+    !s.is_empty() && s.len() <= 128 && std.bytes.of_str(s).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+}
+
+/// The door SimpleX's messages come through (docs/chat-records.md, "A
+/// relayed message").
+pub const VIA_SIMPLEX: str = "simplex"
+
+/// Whether `door` is a door's id, as the platform's are (a connector's:
+/// 1 to 32 lower-case letters, digits and single inner dashes, a letter
+/// first; `fragment_core::connectors::id_ok`).
+pub fn door_ok(door: str) -> bool {
+    ((door.len()) >= 1 && (door.len()) <= 32)
+        && std.text.is_ascii_lower(std.bytes.of_str(door)[0])
+        && std.bytes.of_str(door).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+        && !door.ends_with("-")
+        && !door.contains("--")
+}
+
+/// What a relayed message says it relays: the person it speaks for, how
+/// they said it, and whose door it came through.
+@derive(Eq)
+pub struct Relayed {
+    /// The person whose message it is (an agent relays only its owner's).
+    pub for_: str,
+    /// The door it came through (`door_ok`): `simplex`, `telegram`, ….
+    pub via: str,
+    /// The agent fragment whose door it came through.
+    pub agent: str,
+}
+
+/// A relayed record's `relayed` (docs/chat-records.md): what an agent's
+/// owner did elsewhere, carried into a chat through one of that agent's
+/// doors (`{"via": <door>, "for": <owner>, "agent": <its fragment>, …}`):
+/// their words, their Stop, a command of the agent's menu, or their answer
+/// to one of its cards, each of the shape `said` reads. The platform takes
+/// such a record only through a door its owner opened (signed by the
+/// door's key, or published by the connector they bound), and no other.
+/// None for any other body, one of another shape, or a `via` that is no
+/// door's id. Whether it is honored (by whom, for whom) is the engine's.
+pub fn relayed(body: std.json.Value) -> Option<Relayed> {
+    let .Some(o) = js.object(body) else { return .None }
+    let r = js.object(o.get_view("relayed")?)?
+    let via = "${r.get_view("via")?.as_str().filter({ v => door_ok(v) })?}"
+    let for_ = "${r.get_view("for")?.as_str().filter({ p => is_identity(p) && p.len() <= 128 })?}"
+    let agent = "${r.get_view("agent")?.as_str().filter({ a => fragment_name_ok(a) })?}"
+    (if (said(body) is .Message(_) | .Stop { .. } | .Command(_) | .PromptResponse { .. }) { .Some(Relayed { for_, via, agent }) } else { .None })
+}
+
+/// A relayed message's body: `text` (cut as a person's is), `to` its agent
+/// alone, what it relays (for its owner, through its door), and its files
+/// (`attachments`, uploaded first). Its door signs it as it is posted
+/// (simplex/door.rs `Key::seal`).
+pub fn relayed_message(text: str, agent: fragment.bridge.runtime.Agent, via: str, attachments: [AttachmentRef]) -> std.json.Value {
+    assert is_identity(agent.identity) && is_identity(agent.owner) // a relayed message is an agent's, for a person
+    let relayed = js.obj([("via", js.of(via)), ("for", js.of(agent.owner)), ("agent", js.of(agent.fragment))])
+    let body = js.obj([
+        ("text", js.of(cut_bytes(text, fragment.bridge.limits.MESSAGE_TEXT_MAX_BYTES))),
+        ("to", js.list([js.of(agent.identity)])),
+        ("relayed", js.of(relayed)),
+    ])
+    if !attachments.is_empty() {
+        js.put(mut body, "attachments", js.all(attachments))
+    }
+    body
+}
+
+/// A relayed message's post id: `sx:` and 32 hex of SHA-256 of `<agent
+/// fragment>|<its sender's id for it>`: the same however often the agent's
+/// SimpleX core reads it, a catch-up or a rollback's included.
+pub fn relayed_id(agent: str, sender_id: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str("$agent|$sender_id"))
+    let id = "sx:${hex(digest)[..32]}"
+    assert valid_post_id(id) // a relayed id is a post id: {id}
+    id
+}
+
+/// Whether a `tasks` record is a routine that names no chat (`{kind:
+/// "routine", text}`): its agent's home's, whichever chat that is as it
+/// fires (docs/api.md, "An agent's home"), which the bridge reads then and
+/// names (`homed`). A bridge before homes passes one over (`task`: Other).
+pub fn homeless(body: std.json.Value) -> bool {
+    let .Some(o) = js.object(body) else { return false }
+    js.at(body, "kind").as_str() == .Some("routine") && text_field(o, "text").is_some() && (o.get_view("chat") is .None | .Some(.Null))
+}
+
+/// A routine that names no chat, naming the one its agent's home is now.
+pub fn homed(body: std.json.Value, chat: str) -> std.json.Value {
+    assert homeless(body) // only a routine that names no chat is given one
+    let named = body.clone()
+    js.put(mut named, "chat", js.of(chat))
+    named
+}
+
+/// Reads a `tasks` record's body.
+pub fn task(body: std.json.Value) -> Task {
+    let .Some(o) = js.object(body) else { return Task.Other }
+    match js.at(body, "kind").as_str() {
+        .Some("routine") => match (text_field(o, "text"), text_field(o, "chat")) {
+            (.Some(text), .Some(chat)) if !chat.is_empty() && chat.len() <= 128 => Task.Routine { text, chat },
+            _ => Task.Other,
+        },
+        .Some("joined") => Task.Joined { fragment: text_field(o, "fragment").filter({ f => !f.is_empty() && f.len() <= 128 }) },
+        .Some("answer") => {
+            let hop = js.at(body, "hop").as_u64().and_then({ move h => (try ints.u32(h)).ok() })
+            let refused: Option<bool> = match o.get_view("refused") {
+                .None | .Some(.Null) => .Some(false),
+                .Some(.Bool { value: b }) => .Some(b),
+                .Some(_) => .None,
+            }
+            let by = text_field(o, "by").filter({ b => is_identity(b) && b.len() <= 128 })
+            // its files, all of them read or none: an answer is kept whatever
+            // they say, as its question's only delivery
+            let asked = js.at(js.at(body, "asked"), "fragment").as_str().filter({ f => fragment_name_ok(f) })
+            let the_files: Vec<AttachmentRef> = match (js.array(js.at(body, "files")), asked) {
+                (.Some(items), .Some(_)) if items.len() <= fragment.bridge.limits.ATTACHMENTS_MAX => {
+                    let parsed: Vec<AttachmentRef> = seq.filter_map(items, { v => attachment(v) })
+                    if parsed.len() == items.len() { parsed } else { [] }
+                }
+                _ => [],
+            }
+            match (text_field(o, "chat"), text_field(o, "text"), by, text_field(o, "name"), hop, refused) {
+                (.Some(chat), .Some(text), .Some(by), .Some(name), .Some(hop), .Some(refused)) if fragment_name_ok(chat) && !base.trim(name).is_empty() && name.len() <= fragment.bridge.limits.ANSWER_NAME_MAX_BYTES => Task.Answer { chat, text, by, name, hop, refused, files: the_files, asked },
+                _ => Task.Other,
+            }
+        }
+        _ => Task.Other,
+    }
+}
+
+/// The `@name` words of a message, lowercased, in order (a word is
+/// `[A-Za-z0-9_-]+` right after an `@` that does not follow a word
+/// character, so an email address is no mention).
+pub fn mentions(text: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(text)
+    let out = []
+    let i = 0
+    // bounded by the text's length: each pass moves `i` forward
+    while i < bytes.len() {
+        let after_word = i > 0 && (std.text.is_ascii_alnum(bytes[i - 1]) || bytes[i - 1] == '_')
+        if bytes[i] == '@' && !after_word {
+            let start = i + 1
+            let end = start
+            while end < bytes.len() && (std.text.is_ascii_alnum(bytes[end]) || bytes[end] == '_' || bytes[end] == '-') {
+                end += 1
+            }
+            if end > start {
+                out.push(std.text.ascii_lower_str(text[start..end].clone()))
+            }
+            i = std.num.max(end, i + 1)
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+// ---- ids ----
+
+/// A turn's id: what one agent does about one record, so a record caught up
+/// on twice (after a restart, a wake, a deploy) is one turn (lesson 2), and
+/// two agents answering one message are two turns.
+pub fn turn_id(agent: str, fragment: str, channel: str, seq: u64) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str("$agent|$fragment/$channel/$seq"))
+    "${hex(digest)[..24]}"
+}
+
+/// The turn that continues the cut turn `cut` (engine.rs,
+/// `continue_turn`): one id a cut turn, the same in every life, so its
+/// claim makes it one run.
+pub fn continuation_id(cut: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str("continue\0$cut"))
+    "${hex(digest)[..24]}"
+}
+
+/// A turn of an agent's own (a message its runtime sent with no turn
+/// running): numbered by the bridge's own counter within its life. The
+/// counter is kept in `/data`, which a rollback sends back, so the life is
+/// in the id too: a number said again in a later life names a new turn,
+/// never one an earlier life posted with other text (a 409).
+pub fn said_turn_id(agent: str, life: str, n: u64) -> str {
+    assert valid_life(life) // a life is 32 lowercase hex: {life}
+    let digest = std.crypto.sha256(std.bytes.of_str("$agent|said/$life/$n"))
+    "${hex(digest)[..24]}"
+}
+
+/// Whether `s` is a life: one bridge process's 128 random bits, as 32
+/// lowercase hex (docs/chat-records.md, `turn.start`).
+pub fn valid_life(s: str) -> bool {
+    s.len() == 32 && std.bytes.of_str(s).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+pub fn hex(bytes: [u8]) -> str {
+    std.text.to_hex(bytes.to_vec())
+}
+
+/// A progress record's post id: `wk:<turn>:<part>`.
+pub fn work_id(turn: str, part: str) -> str {
+    let id = "wk:$turn:$part"
+    assert valid_post_id(id) // a work id is a post id: {id}
+    id
+}
+
+/// A reply's post id: `rp:<turn>:<n>`, its replies numbered from 1.
+pub fn reply_id(turn: str, n: u32) -> str {
+    assert n >= 1 // replies number from 1
+    let id = "rp:$turn:$n"
+    assert valid_post_id(id) // a reply id is a post id: {id}
+    id
+}
+
+// ---- what the bridge posts ----
+
+/// `text` cut to at most `max` characters, a cut marked with `…`.
+pub fn cut(text: str, max: u64) -> str {
+    assert max > 0 // a cut keeps something
+    let text = base.trim(text)
+    if base.first_chars(text, max).len() == text.len() {
+        text
+    } else {
+        "${base.first_chars(text, max - 1)}…"
+    }
+}
+
+/// `text` cut to at most `max` bytes on a character boundary, marked `…`.
+pub fn cut_bytes(text: str, max: u64) -> str {
+    assert max > 4 // a cut keeps something
+    if text.len() <= max {
+        return "$text"
+    }
+    let end = max - "…".len()
+    while !text.is_char_boundary(end) {
+        end -= 1
+    }
+    "${text[..end]}…"
+}
+
+/// What started a turn.
+@derive(Eq, std.Json)
+pub struct Cause {
+    pub fragment: str,
+    pub channel: str,
+    pub seq: u64,
+}
+
+/// A turn's claim: "this life runs this turn" (docs/chat-records.md). The
+/// platform answers the same id and body again as a replay and another
+/// body as 409, so with the life in the body this life's own retry is a
+/// replay and any other life's claim of the turn is a 409.
+pub fn turn_start(turn: str, asker: str, by_code: bool, agent: str, cause: Cause, life: str) -> std.json.Value {
+    turn_start_in(turn, asker, by_code, agent, cause, life, .None)
+}
+
+/// `turn_start`, for a turn said in a room of the agent's door (its id:
+/// docs/chat-records.md, "A message heard in a room"), which it names.
+pub fn turn_start_in(turn: str, asker: str, by_code: bool, agent: str, cause: Cause, life: str, room: Option<str>) -> std.json.Value {
+    assert valid_life(life) // a life is 32 lowercase hex: {life}
+    let start = js.obj([
+        ("kind", js.text("turn.start")),
+        ("turn", js.of(turn)),
+        ("asker", js.of(asker)),
+        ("agent", js.of(agent)),
+        ("cause", js.obj([("fragment", js.of(cause.fragment)), ("channel", js.of(cause.channel)), ("seq", js.of(cause.seq))])),
+        ("life", js.of(life)),
+    ])
+    // app code wrote what started it: its asker is no one (`Record::by_code`)
+    if by_code {
+        js.put(mut start, "code", js.yes(true))
+    }
+    if room is .Some(room) {
+        js.put(mut start, "room", js.of(room))
+    }
+    start
+}
+
+/// Whose ask a mandate's text says it is: its first field (`fm1.<asker>.…`).
+/// Read for what a page shows alone; the agent's fragment checks the text.
+pub fn mandate_asker(text: str) -> Option<str> {
+    let rest = (try text.strip_prefix("fm1.")).ok()?
+    let (asker, _) = base.split_once(rest, ".") ?? (rest.clone(), "")
+    if is_identity(asker) { .Some(asker) } else { .None }
+}
+
+/// A hand-off's start, naming whose ask the words that started it were on
+/// (`carried`: FIN-615, PR 16a), beside its asker, the agent that said them:
+/// a page says "Rowan is working for Skyler (via Juniper)". None, or no
+/// identity (no known turn's), names none.
+pub fn carrying(move start: std.json.Value, ask: Option<str>) -> std.json.Value {
+    if ask is .Some(ask) && is_identity(ask) {
+        js.put(mut start, "carried", js.of(ask))
+    }
+    start
+}
+
+/// What a step does, whatever its runtime calls the tool: a page shows each
+/// with its own icon and verb (docs/chat-records.md, `turn.step`).
+@derive(Copy, Eq)
+pub enum Category {
+    /// A command, or code, run.
+    Shell,
+    /// A search of the web.
+    Web,
+    /// A file, a page, or a skill read, or files searched.
+    Read,
+    /// A file written or edited.
+    Write,
+    /// The agent's browser, or its desktop, driven.
+    Browser,
+    /// An image made.
+    Image,
+    /// Work handed to another agent.
+    Delegate,
+    /// What the agent remembers, changed.
+    Memory,
+    Other,
+}
+
+pub fn Category.as_str(move me: Category) -> str {
+    match me {
+        .Shell => "shell",
+        .Web => "web",
+        .Read => "read",
+        .Write => "write",
+        .Browser => "browser",
+        .Image => "image",
+        .Delegate => "delegate",
+        .Memory => "memory",
+        .Other => "other",
+    }
+}
+
+/// One step of a turn (a tool call), numbered from 1. The model's words
+/// before the call are no part of it: they are a reply of their own,
+/// posted before it (docs/chat-records.md; an older bridge's step kept
+/// them as its `text`, which pages still read).
+@derive(Eq)
+pub struct Step {
+    pub tool: str,
+    pub args: str,
+    pub ok: bool,
+    pub excerpt: str,
+    pub category: Category,
+    pub evidence: Option<ToolEvidence>,
+}
+
+/// How a call ended, as its runtime observed it; old records and runtimes
+/// omit it (docs/chat-records.md).
+@derive(Eq)
+pub struct ToolEvidence {
+    pub tool_call_id: str,
+    pub status: ToolStatus,
+    pub duration_ms: u64,
+    /// The model response whose calls were running (`Call::response`), when
+    /// its runtime says: it pairs the step with that response's calls alone.
+    pub response: Option<str>,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ToolStatus {
+    Completed,
+    Failed,
+    TimedOut,
+    Cancelled,
+    Blocked,
+}
+
+pub fn turn_step(turn: str, n: u32, s: Step) -> std.json.Value {
+    assert n >= 1 // steps number from 1
+    let body = js.obj([
+        ("kind", js.text("turn.step")),
+        ("turn", js.of(turn)),
+        ("step", js.of(n)),
+        ("tool", js.of(cut(s.tool, fragment.bridge.limits.STEP_TOOL_MAX_CHARS))),
+        ("category", js.text(s.category.as_str())),
+        ("args", js.of(cut_or_empty(s.args, fragment.bridge.limits.STEP_ARGS_MAX_CHARS))),
+        ("ok", js.of(s.ok)),
+        ("excerpt", js.of(cut_or_empty(s.excerpt, fragment.bridge.limits.STEP_EXCERPT_MAX_CHARS))),
+    ])
+    if s.evidence is .Some(e) {
+        js.put(mut body, "tool_call_id", js.of(e.tool_call_id))
+        js.put(mut body, "status", js.of(e.status))
+        js.put(mut body, "duration_ms", js.of(e.duration_ms))
+        if e.response is .Some(r) {
+            assert valid_post_id(r) // a response's id is a post id: {r}
+            js.put(mut body, "response", js.of(r))
+        }
+    }
+    body
+}
+
+/// A tool call the model asked for, before it runs, as its runtime says
+/// so (our Hermes image: `post_api_request`, before Hermes runs any call
+/// of the response; Claude Code: its `tool_use`). Asked is no more than
+/// that: its runtime may refuse it, and only its step (`turn.step`, of the
+/// same response) says it ended. One a cut turn asked for and never ended
+/// may or may not have run (note.rs).
+@derive(Eq)
+pub struct Call {
+    /// The model response that asked for it: an id its runtime gives each
+    /// response once (a post id), the same when the call is said again.
+    pub response: str,
+    /// Its place among that response's calls, from 0.
+    pub position: u32,
+    /// The provider's id of the call (a post id). It is no call's identity:
+    /// some providers name every response's first call `call_0`, and one
+    /// may reuse an id across a batch.
+    pub tool_call_id: str,
+    pub tool: str,
+    pub args: str,
+    pub category: Category,
+}
+
+/// A call's record id: one per turn, response and place in it, so a call
+/// said again (a frame's replay) is one record, and a provider's id reused
+/// by a later response is another call. Hashed into the record's (a
+/// response's id runs long); the body keeps the response.
+pub fn call_id(turn: str, response: str, position: u32) -> str {
+    let h = hex(std.crypto.sha256(std.bytes.of_str("$response\0$position")))
+    work_id(turn, "call:${h[..24]}")
+}
+
+pub fn turn_call(turn: str, c: Call) -> std.json.Value {
+    assert valid_post_id(c.response) && valid_post_id(c.tool_call_id) // a call's ids are post ids: {} {}
+    js.obj([
+        ("kind", js.text("turn.call")),
+        ("turn", js.of(turn)),
+        ("response", js.of(c.response)),
+        ("tool_call_id", js.of(c.tool_call_id)),
+        ("tool", js.of(cut(c.tool, fragment.bridge.limits.STEP_TOOL_MAX_CHARS))),
+        ("category", js.text(c.category.as_str())),
+        ("args", js.of(cut_or_empty(c.args, fragment.bridge.limits.STEP_ARGS_MAX_CHARS))),
+    ])
+}
+
+/// A turn asking `asks` something to answer in words: their next message
+/// to the agent in the chat is the answer.
+pub fn turn_asked(turn: str, asks: str) -> std.json.Value {
+    js.obj([("kind", js.text("turn.asked")), ("turn", js.of(turn)), ("asks", js.of(asks))])
+}
+
+/// What a runtime's notice is about (docs/chat-records.md, `turn.notice`).
+@derive(Copy, Eq)
+pub enum NoticeCategory {
+    /// How the turn goes: a wait, a confirmation, its context compressed.
+    Info,
+    /// Something went wrong, or may: it seems stuck, a sub-agent failed.
+    Warning,
+    /// What the agent remembers changed (its review after a turn).
+    Memory,
+}
+
+pub fn NoticeCategory.as_str(move me: NoticeCategory) -> str {
+    match me {
+        .Info => "info",
+        .Warning => "warning",
+        .Memory => "memory",
+    }
+}
+
+/// A runtime's notice in a turn: neither a step nor a reply.
+pub fn turn_notice(turn: str, category: NoticeCategory, text: str) -> std.json.Value {
+    js.obj([
+        ("kind", js.text("turn.notice")),
+        ("turn", js.of(turn)),
+        ("category", js.text(category.as_str())),
+        ("text", js.of(cut(text, fragment.bridge.limits.NOTICE_TEXT_MAX_CHARS))),
+    ])
+}
+
+/// A helper's id in its chat's set: the first 24 hex digits of SHA-256 of
+/// its runtime's id for it (Hermes' child session id, which runs long and
+/// is said nowhere else).
+pub fn child_id(runtime_id: str) -> str {
+    "${hex(std.crypto.sha256(std.bytes.of_str(runtime_id)))[..24]}"
+}
+
+/// A helper's task, as its set says it: one line, cut.
+pub fn child_goal(goal: str) -> str {
+    cut(std.text.join(base.words(goal), " "), fragment.bridge.limits.CHILD_GOAL_MAX_CHARS)
+}
+
+/// A helpers set's post id: `hs:<life>:<n>`, this bridge life's (never
+/// saved, so never another life's) and the `n`th set it posted, from 1:
+/// no two sets share one, whatever the clock does (`Engine::post_helpers`).
+pub fn helpers_id(life: str, n: u64) -> str {
+    assert valid_life(life) && n >= 1 // a life is 32 lowercase hex, and sets number from 1: {life}
+    "hs:$life:$n"
+}
+
+/// One helper in a chat's set: the turn that started it, its id, its task,
+/// and when the bridge saw it start (ms).
+pub struct HelperSaid {
+    pub parent: str,
+    pub child: str,
+    pub goal: str,
+    pub since: u64,
+}
+
+/// The helpers an agent has working in a chat, all of them, as its bridge
+/// holds them now (docs/chat-records.md, `turn.helpers`): posted at each
+/// start and end, and again before `until` while any run. A reader shows
+/// a poster's newest set until `until`; an empty one shows none.
+///
+/// It names no `turn`: every reader from before it passes over a `work`
+/// record with no `turn` (chat.js `onWork`, the iOS app's `Timeline.learn`
+/// and `WorkingActivity`), so none takes it for a turn's going on (Codex
+/// and Alex on #1086: a helper's record read as its turn's hid the turn's
+/// question in words).
+pub fn turn_helpers(helpers: [HelperSaid], until: u64) -> std.json.Value {
+    assert helpers.len() <= fragment.bridge.limits.HELPERS_PER_CHAT_MAX // a chat's set is bounded
+    let helpers: Vec<std.json.Value> = seq.map(helpers, { h => js.obj([
+        ("child", js.of(h.child)),
+        ("parent", js.of(h.parent)),
+        ("goal", js.of(child_goal(h.goal))),
+        ("since", js.of(h.since)),
+    ])
+    })
+    js.obj([("kind", js.text("turn.helpers")), ("helpers", js.of(helpers)), ("until", js.of(until))])
+}
+
+priv fn cut_or_empty(text: str, max: u64) -> str {
+    if base.trim(text).is_empty() {
+        ""
+    } else {
+        cut(text, max)
+    }
+}
+
+/// One choice of a prompt.
+@derive(Eq)
+pub struct PromptOption {
+    pub id: str,
+    pub label: str,
+    pub style: Option<str>,
+    /// Answered in words (a clarify's "Other"): its answer carries them.
+    pub words: bool,
+    /// Answered on the agent's computer, never in a record (`words` too):
+    /// what its person gives that computer alone, a sign-in's code (the
+    /// chat's page hands it to the shell, which hands it to the computer's
+    /// `/answer` page: docs/bridge.md, "An answer for the computer").
+    pub computer: bool,
+}
+
+impl std.Json for PromptOption {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("label", x.label)
+        o.field_if(x.style.is_some(), "style", x.style)
+        o.field_if(x.words, "words", x.words)
+        o.field_if(x.computer, "computer", x.computer)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        PromptOption.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = PromptOption {
+            id: f.need("id")?,
+            label: f.need("label")?,
+            style: f.or("style", std.Default.default())?,
+            words: f.or("words", std.Default.default())?,
+            computer: f.or("computer", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("PromptOption")
+    }
+}
+
+pub fn turn_prompt(turn: str, prompt: str, text: str, options: [PromptOption], asks: str, expires_at: u64) -> std.json.Value {
+    assert !options.is_empty() && options.len() <= fragment.bridge.limits.PROMPT_OPTIONS_MAX // a prompt offers 1 to {} options
+    js.obj([
+        ("kind", js.text("turn.prompt")),
+        ("turn", js.of(turn)),
+        ("prompt", js.of(prompt)),
+        ("text", js.of(cut(text, fragment.bridge.limits.PROMPT_TEXT_MAX_CHARS))),
+        ("options", js.all(options)),
+        ("asks", js.of(asks)),
+        ("expiresAt", js.of(expires_at)),
+    ])
+}
+
+/// How a prompt closed.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Closed {
+    /// A late answer whose card's journal could not be read whole.
+    @std.Json(rename: "history_unavailable")
+    Unavailable,
+    Answered,
+    Expired,
+    Stopped,
+}
+
+pub fn Closed.as_str(move me: Closed) -> str {
+    match me {
+        .Unavailable => "history_unavailable",
+        .Answered => "answered",
+        .Expired => "expired",
+        .Stopped => "stopped",
+    }
+}
+
+/// `answer`: the option, who answered, and the words of one answered in words.
+pub fn turn_prompt_closed(turn: str, prompt: str, closed: Closed, answer: Option<(str, str, Option<str>)>) -> std.json.Value {
+    let body = js.obj([
+        ("kind", js.text("turn.prompt.closed")),
+        ("turn", js.of(turn)),
+        ("prompt", js.of(prompt)),
+        ("outcome", js.of(closed)),
+    ])
+    match (closed, answer) {
+        (.Answered, .Some((option, by, words))) => {
+            js.put(mut body, "option", js.of(option))
+            js.put(mut body, "by", js.of(by))
+            if words is .Some(words) {
+                js.put(mut body, "text", js.of(words))
+            }
+        }
+        (.Answered, .None) => base.broken<()>("an answered prompt names its answer"),
+        (_, _) => {}
+    }
+    body
+}
+
+/// How a turn ended.
+@derive(Eq)
+pub enum Outcome {
+    /// It answered (or finished without words).
+    Idle,
+    /// Its asker stopped it.
+    Stopped,
+    /// It failed, with what was wrong.
+    Error(str),
+}
+
+impl std.Json for Outcome {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Idle => js.name("idle", mut out, mut at),
+            .Stopped => js.name("stopped", mut out, mut at),
+            .Error(x) => js.held("error", x, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Outcome.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = js.variant(bytes, mut at, depth)?
+        match v.name {
+            "idle" => {
+                v.bare()?
+                Outcome.Idle
+            }
+            "stopped" => {
+                v.bare()?
+                Outcome.Stopped
+            }
+            "error" => Outcome.Error(v.value()?),
+            _ => fail v.unknown(),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an outcome")
+    }
+}
+
+pub fn turn_end(turn: str, outcome: Outcome) -> std.json.Value {
+    match outcome {
+        .Idle => js.obj([("kind", js.text("turn.end")), ("turn", js.of(turn)), ("outcome", js.text("idle"))]),
+        .Stopped => js.obj([("kind", js.text("turn.end")), ("turn", js.of(turn)), ("outcome", js.text("stopped"))]),
+        .Error(e) => js.obj([
+            ("kind", js.text("turn.end")),
+            ("turn", js.of(turn)),
+            ("outcome", js.text("error")),
+            ("error", js.of(cut(e, fragment.bridge.limits.ERROR_MAX_CHARS))),
+        ]),
+    }
+}
+
+/// An answer's post id on its asking agent's `tasks`: `an:<the asked
+/// agent's turn>`, one per question and asked agent, whatever life posts it.
+pub fn answer_id(turn: str) -> str {
+    let id = "an:$turn"
+    assert valid_post_id(id) // an answer id is a post id: {id}
+    id
+}
+
+/// The answer to an ask (docs/chat-records.md, "An ask"), posted by the
+/// asking agent on its own `tasks` once the asked agent's turn is over:
+/// where its turn runs (`chat`), what it is told (`text`), who answered
+/// (`by`, called `name`), the question's record (`asked`), that turn and
+/// how it ended, and how many hand-offs deep the asking agent's turn is
+/// (`hop`); `refused` when the question was never taken (its turn there
+/// never runs).
+pub fn answer(chat: str, text: str, by: str, name: str, asked: Cause, turn: str, outcome: Outcome, hop: u32, refused: bool) -> std.json.Value {
+    let end = turn_end(turn, outcome)
+    let body = js.obj([
+        ("kind", js.text("answer")),
+        ("chat", js.of(chat)),
+        ("text", js.of(text)),
+        ("by", js.of(by)),
+        ("name", js.of(cut_bytes(name, fragment.bridge.limits.ANSWER_NAME_MAX_BYTES))),
+        ("asked", js.obj([("fragment", js.of(asked.fragment)), ("seq", js.of(asked.seq))])),
+        ("turn", js.of(turn)),
+        ("outcome", js.of(js.at(end, "outcome"))),
+        ("hop", js.of(hop)),
+    ])
+    let e = js.at(end, "error")
+    if !(e is .Null) {
+        js.put(mut body, "error", e)
+    }
+    if refused {
+        js.put(mut body, "refused", js.yes(true))
+    }
+    body
+}
+
+/// What an answer tells its asking agent: who answered which question
+/// where, how it ended, and what the asked agent said there (`said`, its
+/// replies but interim ones; `files`, how many it sent).
+pub fn answer_text(by: str, chat: str, asked: str, said: str, files: u32, outcome: Outcome) -> str {
+    // one line each, no control characters (the body's escaped bound)
+    let (by, asked) = (flat(by), cut_bytes(flat(base.trim(asked)), fragment.bridge.limits.ANSWER_ASKED_MAX_BYTES))
+    let head = match outcome {
+        .Idle if base.trim(said).is_empty() => "$by finished your question in $chat (\"$asked\") and said nothing.",
+        .Idle => "$by answered your question in $chat (\"$asked\"):",
+        .Stopped => "$by's turn on your question in $chat (\"$asked\") was stopped.",
+        .Error(e) => "$by could not answer your question in $chat (\"$asked\"): $e.",
+    }
+    let text = head
+    if !base.trim(said).is_empty() {
+        if !(outcome is .Idle) {
+            text.push(" It had said:")
+        }
+        text.push("\n\n")
+        text.push(cut_bytes(base.trim(said), fragment.bridge.limits.ANSWER_TEXT_MAX_BYTES))
+    }
+    if files > 0 {
+        text.push("\n\n($by sent $files file${if files == 1 { "" } else { "s" }} there.)")
+    }
+    text
+}
+
+/// What a refused question's answer tells its asking agent, the reason
+/// first (its turn's end, cut to `ERROR_MAX_CHARS`, says it whole): the
+/// agent was never asked, why, and which question.
+pub fn refused_text(by: str, chat: str, asked: str, why: str) -> str {
+    "${flat(by)} wasn't asked: $why. (Your question in $chat: \"${cut_bytes(flat(base.trim(asked)), fragment.bridge.limits.ANSWER_ASKED_MAX_BYTES)}\")"
+}
+
+/// `s` on one line, no control characters.
+priv fn flat(s: str) -> str {
+    base.map_chars(s, { c => if base.is_control(c) { std.text.Char(' ') } else { c } })
+}
+
+/// What of its owner's an agent takes through a door besides their words
+/// (`relayed`), as its menu says (`relays`): a door relays only these, so
+/// a bridge before them, whose menu says none, is never sent one it would
+/// pass over (FIN-1294).
+pub const RELAYS: [str; 3] = ["stop", "command", "prompt_response"]
+
+/// The commands an agent's runtime takes from its owner (its menu,
+/// `runtime::MenuItem`), as the chat's page offers them: each one's name,
+/// what it does, and what its argument is; and what a door may relay of
+/// its owner's (`RELAYS`). Posted by the agent on a chat's
+/// `work` as it first runs a turn there in a life (`menu_id`), so the
+/// page's window of `work` holds it while the chat is used.
+pub fn commands(agent: str, menu: [fragment.bridge.runtime.MenuItem]) -> std.json.Value {
+    assert !menu.is_empty() && menu.all({ m => valid_command(m.name) }) // a menu names its commands
+    let items: Vec<std.json.Value> = seq.map(menu, { m =>
+        let c = js.obj([("name", js.of(m.name)), ("description", js.of(m.description))])
+        if m.args is .Some(a) {
+            js.put(mut c, "args", js.of(a))
+        }
+        c
+    })
+    js.obj([("kind", js.text("commands")), ("agent", js.of(agent)), ("commands", js.of(items)), ("relays", js.all(RELAYS))])
+}
+
+/// The menu's post id in a chat: once a life (`cm:<life>`), so a menu a
+/// life posted again is a replay, and a new life's is a record of its own.
+pub fn menu_id(life: str) -> str {
+    assert valid_life(life) // a life is 32 lowercase hex: {life}
+    "cm:$life"
+}
+
+/// An agent's reply on `chat`: its text and turn; `to` and `hop` when it
+/// hands off to another agent; `interim` when its turn went on working
+/// after it (its words before a tool call: docs/chat-records.md), which
+/// the chat's push leaves out. Attachments are added by whoever uploads
+/// them.
+pub fn reply(text: str, turn: str, to: [str], hop: u32, interim: bool) -> std.json.Value {
+    let body = js.obj([("text", js.of(cut_bytes(text, fragment.bridge.limits.REPLY_TEXT_MAX_BYTES))), ("turn", js.of(turn))])
+    if !to.is_empty() {
+        js.put(mut body, "to", js.all(to))
+        js.put(mut body, "hop", js.of(hop))
+    }
+    if interim {
+        js.put(mut body, "interim", js.yes(true))
+    }
+    body
+}
+

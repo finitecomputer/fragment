@@ -1,0 +1,71 @@
+/// A browser's round trip (docs/api.md, Sign-in): a platform page sends
+/// the browser away, to WorkOS for a sign-in (`/auth/login`, `/auth/switch`)
+/// or to an own key's provider (`own_signin`), and the other side sends it
+/// back to a callback with the state it was given. Anyone who
+/// holds a callback's URL, or who began a round trip of their own and sent
+/// its page to someone else, could open it in another browser; so a round
+/// trip finishes only in the browser that began it. Its state is kept server
+/// side (the registry's `logins`, a computer's `own_signins`) and is bound
+/// to that browser by a host-only cookie of its kind holding it, set as it
+/// begins.
+///
+/// The pure half lives here: the kinds, their cookies, a state's shape, and
+/// the comparison. The binding itself is the cell's `auth::Bound`, which
+/// only `auth::trip_bound` makes, from the request's own cookie: what
+/// finishes a round trip takes one, never a state read from a URL.
+namespace fragment.core.roundtrip
+
+/// A state: 32 random bytes, as 64 lowercase hex.
+pub const STATE_HEX_LEN: u64 = 64
+/// A round trip is finished within this, or not at all: its cookie's
+/// `Max-Age`, and how long its server-side state is kept (the registry's
+/// `logins`, `own_signin::SIGNIN_TTL_MS`).
+pub const TTL_S: i64 = 600
+
+/// Which round trip: each has its own cookie, so one kind's state never
+/// finishes another's. A browser holds one of each at a time: a second
+/// round trip of a kind begun in it replaces the first's binding, and the
+/// first's callback is refused (connect, or sign in, again).
+@derive(Copy, Eq)
+pub enum Trip {
+    /// A sign-in at WorkOS (`/auth/login`).
+    SignIn,
+    /// "Use another account" (`/auth/switch`): a sign-in, its state bound
+    /// apart from one's, as WorkOS may answer it from the session it held.
+    Switch,
+    /// An own key's sign-in at its provider (`own_signin`), begun by the
+    /// signed-in person from settings.
+    OwnKey,
+    /// A connection's authorization, before credentials reach Pipes.
+    Connection,
+}
+
+pub const Trip.ALL: [Trip; 4] = [Trip.SignIn, Trip.Switch, Trip.OwnKey, Trip.Connection]
+
+/// The cookie that binds its state (`__Host-` first over https).
+pub fn Trip.cookie(move me: Trip) -> str {
+    match me {
+        .SignIn => "fragment_login",
+        .Switch => "fragment_switch",
+        .OwnKey => "fragment_own_key",
+        .Connection => "fragment_connection",
+    }
+}
+
+/// Whether `s` is a state as made here: 64 lowercase hex.
+pub fn valid_state(s: str) -> bool {
+    s.len() == STATE_HEX_LEN && base.bytes(s).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// Whether the state a callback's URL `brought` is the one the browser's
+/// cookie `held`: both states as made here, and equal. Compared in
+/// constant time, so a callback learns nothing of a cookie it does not
+/// hold.
+pub fn same_state(brought: str, held: str) -> bool {
+    if !valid_state(brought) || !valid_state(held) {
+        return false
+    }
+    let differ = seq.zip(base.bytes(brought), base.bytes(held)).fold(0u8, { acc, pair => let (a, b) = pair; acc | (a ^ b) })
+    differ == 0
+}
+

@@ -1,0 +1,447 @@
+/// `once`, `Watch`, `Bell`, `Gate` and `News`: see `chan.blood`'s head.
+namespace chan
+
+/// `oneshot::channel()`: who answers and who asked. Neither may be
+/// forgotten: an `Answer` is sent or freed, and freed unsent it tells the
+/// asker that none comes.
+pub fn once<T: std.Portable + std.Storable>() -> (Answer<T>, Asked<T>) {
+    let q = Queue.new<T>(1)
+    (Answer { q: q.share() }, Asked { q })
+}
+
+/// `oneshot::Sender`.
+pub struct Answer<T> {
+    q: Queue<T>,
+}
+
+/// `oneshot::Receiver`.
+pub struct Asked<T> {
+    q: Queue<T>,
+}
+
+/// `tx.send(x)`: the answer back when who asked is gone.
+pub fn Answer.send<T: std.Portable + std.Storable>(move a: Answer<T>, move x: T) -> Result<(), T> {
+    let sent = a.q.try_send(move x)
+    a.free()
+    match move sent {
+        .Ok(_) => .Ok(()),
+        .Err(.Closed { item }) => .Err(move item),
+        .Err(.Full { item }) => .Err(move item),
+    }
+}
+
+/// `tx.is_closed()`: who asked is gone.
+pub fn Answer.is_closed<T: std.Portable + std.Storable>(a: Answer<T>) -> bool {
+    a.q.is_closed()
+}
+
+/// `drop(tx)`: no answer comes.
+pub fn Answer.free<T: std.Portable + std.Storable>(move a: Answer<T>) {
+    let Answer { q } = move a
+    q.close()
+    q.free()
+}
+
+/// `rx` in a `select`: `.Some(none)` when no answer comes.
+pub fn Asked.poll<T: std.Portable + std.Storable>(a: Asked<T>, w: task.Wait) -> Option<Option<T>> {
+    a.q.poll(w)
+}
+
+/// `rx.await`: none when no answer comes, or this task is cancelled.
+pub fn Asked.recv<T: std.Portable + std.Storable>(move a: Asked<T>) -> Option<T> needs { task.Waits } {
+    let got = a.q.recv()
+    a.free()
+    got
+}
+
+/// `timeout(ns, rx).await`: none too when none came within it.
+pub fn Asked.recv_within<T: std.Portable + std.Storable>(move a: Asked<T>, ns: u64) -> Option<T> needs { task.Waits } {
+    let got = a.q.recv_within(ns)
+    a.free()
+    got
+}
+
+/// `drop(rx)`.
+pub fn Asked.free<T: std.Portable + std.Storable>(move a: Asked<T>) {
+    let Asked { q } = move a
+    q.close()
+    q.free()
+}
+
+struct Seen<T> {
+    value: T,
+    version: u64,
+    closed: bool,
+    waiting: task.Waiters,
+}
+
+/// `tokio::sync::watch`, both of its ends: one value, and who waits for it
+/// to change. What a receiver has seen is a number of its own:
+/// `let seen = w.version()` where the Rust subscribed.
+pub struct Watch<T> {
+    at: Lock<Seen<T>>,
+}
+
+pub fn Watch.new<T: std.Portable + std.Storable>(move value: T) -> Watch<T> {
+    Watch { at: Lock.new(Seen { value: move value, version: 0, closed: false, waiting: task.Waiters.new() }) }
+}
+
+/// `tx.clone()`, `rx.clone()`, `tx.subscribe()`.
+pub fn Watch.share<T: std.Portable + std.Storable>(w: Watch<T>) -> Watch<T> {
+    Watch { at: w.at.share() }
+}
+
+pub fn Watch.free<T: std.Portable + std.Storable>(move w: Watch<T>) {
+    let Watch { at } = move w
+    at.free_with({ move s => ended(move s) })
+}
+
+priv fn ended<T: std.Portable + std.Storable>(move s: Seen<T>) {
+    let Seen { waiting, .. } = move s
+    waiting.wake()
+}
+
+/// Looks at the value (`*rx.borrow()`), under its lock: don't wait in it.
+pub fn Watch.read<T: std.Portable + std.Storable, R>(w: Watch<T>, look: |T| -> R) -> R {
+    let s = w.at.lent()
+    let r = look(s.value)
+    w.at.back(move s)
+    r
+}
+
+/// `rx.borrow().clone()`.
+pub fn Watch.get<T: std.Portable + std.Storable + std.Clone>(w: Watch<T>) -> T {
+    let s = w.at.lent()
+    let value = s.value.clone()
+    w.at.back(move s)
+    value
+}
+
+/// `tx.send_replace(x)`, and `let _ = tx.send(x)`: whoever waits is woken,
+/// be it the same value or not. Answers what was there.
+pub fn Watch.set<T: std.Portable + std.Storable>(w: Watch<T>, move value: T) -> T {
+    let s = w.at.lent()
+    let was = std.mem.replace(mut s.value, move value)
+    w.changed_now(move s)
+    was
+}
+
+/// `tx.send_modify(|v| …)`.
+pub fn Watch.update<T: std.Portable + std.Storable>(w: Watch<T>, change: |mut T| -> ()) {
+    let s = w.at.lent()
+    change(mut s.value)
+    w.changed_now(move s)
+}
+
+/// `tx.send_if_modified(|v| …)`: `change` says whether it did.
+pub fn Watch.update_if<T: std.Portable + std.Storable>(w: Watch<T>, change: |mut T| -> bool) -> bool {
+    let s = w.at.lent()
+    let did = change(mut s.value)
+    if did {
+        w.changed_now(move s)
+    } else {
+        w.at.back(move s)
+    }
+    did
+}
+
+priv fn Watch.changed_now<T: std.Portable + std.Storable>(w: Watch<T>, move s: Seen<T>) {
+    s.version += 1
+    let waiting = s.waiting.take()
+    w.at.back(move s)
+    waiting.wake()
+}
+
+/// The number of the value that is there: `rx.borrow_and_update()` is
+/// `seen = w.version()` and then `w.get()`.
+pub fn Watch.version<T: std.Portable + std.Storable>(w: Watch<T>) -> u64 {
+    let s = w.at.lent()
+    let version = s.version
+    w.at.back(move s)
+    version
+}
+
+/// `rx.has_changed()` of a receiver that has seen `seen`.
+pub fn Watch.has_changed<T: std.Portable + std.Storable>(w: Watch<T>, seen: u64) -> bool {
+    w.version() != seen
+}
+
+/// The last sender dropped: who waits for a change hears that none comes.
+pub fn Watch.close<T: std.Portable + std.Storable>(w: Watch<T>) {
+    let s = w.at.lent()
+    s.closed = true
+    let waiting = s.waiting.take()
+    w.at.back(move s)
+    waiting.wake()
+}
+
+pub fn Watch.is_closed<T: std.Portable + std.Storable>(w: Watch<T>) -> bool {
+    let s = w.at.lent()
+    let closed = s.closed
+    w.at.back(move s)
+    closed
+}
+
+/// `rx.changed()` in a `select`: `.Some(true)` once it changed since `seen`,
+/// which it brings up to date; `.Some(false)` once closed.
+pub fn Watch.poll<T: std.Portable + std.Storable>(w: Watch<T>, mut seen: u64, round: task.Wait) -> Option<bool> {
+    let s = w.at.lent()
+    s.waiting.add(round)
+    let (version, closed) = (s.version, s.closed)
+    w.at.back(move s)
+    if version != seen {
+        seen = version
+        .Some(true)
+    } else if closed {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// `rx.changed().await.is_ok()`: false when closed, or this task is
+/// cancelled.
+pub fn Watch.changed<T: std.Portable + std.Storable>(w: Watch<T>, mut seen: u64) -> bool needs { task.Waits } {
+    task.select({ mut round => w.poll(mut seen, round) }) ?? false
+}
+
+/// In a `select`: whether the value is `value` (`rx.wait_for(|v| *v == …)`),
+/// as a stop is looked for: `if stop.is(true, w)`.
+pub fn Watch.is<T: std.Portable + std.Storable + Eq>(w: Watch<T>, value: T, round: task.Wait) -> bool {
+    let s = w.at.lent()
+    s.waiting.add(round)
+    let same = s.value == value
+    w.at.back(move s)
+    same
+}
+
+/// `rx.wait_for(…).await.is_ok()`: false when closed before it held, or this
+/// task is cancelled.
+pub fn Watch.wait_for<T: std.Portable + std.Storable>(w: Watch<T>, holds: |T| -> bool) -> bool needs { task.Waits } {
+    loop {
+        let s = w.at.lent()
+        let did = holds(s.value)
+        let (version, closed) = (s.version, s.closed)
+        w.at.back(move s)
+        if did {
+            return true
+        }
+        if closed || !w.changed(mut version) {
+            return false
+        }
+    }
+}
+
+struct Rung {
+    /// `notify_one` with nobody waiting is kept, once.
+    kept: bool,
+    waiting: task.Waiters,
+}
+
+/// `tokio::sync::Notify`, as `notify_one` uses it.
+pub struct Bell {
+    at: std.sync.Shared<std.sync.Mutex<Rung>>,
+}
+
+pub fn Bell.new() -> Bell {
+    Bell { at: std.sync.Shared.new_mutex(Rung { kept: false, waiting: task.Waiters.new() }) }
+}
+
+pub fn Bell.share(b: Bell) -> Bell {
+    Bell { at: b.at.share() }
+}
+
+pub fn Bell.free(move b: Bell) {
+    let Bell { at } = move b
+    std.sync.Shared.release_mutex_with(move at, { move s => {
+        let Rung { waiting, .. } = move s
+        waiting.wake()
+    } })
+}
+
+/// `notify_one()`.
+pub fn Bell.ring(b: Bell) {
+    std.sync.Shared.with_mutex(b.at, { mut s => {
+        s.kept = true
+        s.waiting.take()
+    } }).wake()
+}
+
+/// `notified()` in a `select`: takes the ring when it answers true.
+pub fn Bell.poll(b: Bell, w: task.Wait) -> bool {
+    std.sync.Shared.with_mutex(b.at, { mut s => {
+        s.waiting.add(w)
+        std.mem.replace(mut s.kept, false)
+    } })
+}
+
+/// `notified().await`: false when this task is cancelled.
+pub fn Bell.wait(b: Bell) -> bool needs { task.Waits } {
+    task.select({ mut w => if b.poll(w) { .Some(()) } else { .None } }).is_some()
+}
+
+struct Places {
+    left: u64,
+    waiting: task.Waiters,
+}
+
+/// `tokio::sync::Semaphore`. A permit is given back by hand:
+/// `if gate.acquire() { defer { gate.release() } … }`.
+pub struct Gate {
+    at: std.sync.Shared<std.sync.Mutex<Places>>,
+}
+
+pub fn Gate.new(places: u64) -> Gate {
+    Gate { at: std.sync.Shared.new_mutex(Places { left: places, waiting: task.Waiters.new() }) }
+}
+
+pub fn Gate.share(g: Gate) -> Gate {
+    Gate { at: g.at.share() }
+}
+
+pub fn Gate.free(move g: Gate) {
+    let Gate { at } = move g
+    std.sync.Shared.release_mutex_with(move at, { move s => {
+        let Places { waiting, .. } = move s
+        waiting.wake()
+    } })
+}
+
+/// `acquire()` in a `select`: true when it has the place.
+pub fn Gate.poll(g: Gate, w: task.Wait) -> bool {
+    std.sync.Shared.with_mutex(g.at, { mut s => {
+        s.waiting.add(w)
+        entered(mut s)
+    } })
+}
+
+priv fn entered(mut s: Places) -> bool {
+    if s.left > 0 {
+        s.left -= 1
+        return true
+    }
+    false
+}
+
+/// `acquire().await`: false, and no place, when this task is cancelled.
+pub fn Gate.acquire(g: Gate) -> bool needs { task.Waits } {
+    task.select({ mut w => if g.poll(w) { .Some(()) } else { .None } }).is_some()
+}
+
+/// `try_acquire().is_ok()`.
+pub fn Gate.try_acquire(g: Gate) -> bool {
+    std.sync.Shared.with_mutex(g.at, { mut s => entered(mut s) })
+}
+
+/// Gives one place back: the permit's drop.
+pub fn Gate.release(g: Gate) {
+    std.sync.Shared.with_mutex(g.at, { mut s => {
+        s.left += 1
+        s.waiting.take()
+    } }).wake()
+}
+
+/// `available_permits()`.
+pub fn Gate.available(g: Gate) -> u64 {
+    std.sync.Shared.with_mutex(g.at, { mut s => s.left })
+}
+
+/// What a `News` hears next.
+pub enum Heard<T> {
+    Word { word: T },
+    /// It fell behind: this many went by unheard, and it goes on from the
+    /// oldest still kept (`RecvError::Lagged`).
+    Lagged { missed: u64 },
+    Closed,
+}
+
+struct Told<T> {
+    words: Vec<T>,
+    /// The number of `words[0]`.
+    first: u64,
+    cap: u64,
+    closed: bool,
+    waiting: task.Waiters,
+}
+
+/// `tokio::sync::broadcast`: every follower hears every word said since it
+/// began. Its place is a number of its own: `let at = news.now()` where the
+/// Rust subscribed.
+pub struct News<T> {
+    at: Lock<Told<T>>,
+}
+
+/// `broadcast::channel(cap)`: the last `cap` words are kept.
+pub fn News.new<T: std.Portable + std.Storable + std.Clone>(cap: u64) -> News<T> {
+    News { at: Lock.new(Told { words: [], first: 0, cap, closed: false, waiting: task.Waiters.new() }) }
+}
+
+pub fn News.share<T: std.Portable + std.Storable + std.Clone>(n: News<T>) -> News<T> {
+    News { at: n.at.share() }
+}
+
+pub fn News.free<T: std.Portable + std.Storable + std.Clone>(move n: News<T>) {
+    let News { at } = move n
+    at.free_with({ move s => untold(move s) })
+}
+
+priv fn untold<T: std.Portable + std.Storable>(move s: Told<T>) {
+    let Told { waiting, .. } = move s
+    waiting.wake()
+}
+
+/// `tx.send(word)`.
+pub fn News.send<T: std.Portable + std.Storable + std.Clone>(n: News<T>, move word: T) {
+    let s = n.at.lent()
+    s.words.push(move word)
+    if s.words.len() > s.cap {
+        let _ = s.words.try_remove(0)
+        s.first += 1
+    }
+    let waiting = s.waiting.take()
+    n.at.back(move s)
+    waiting.wake()
+}
+
+/// The last sender dropped.
+pub fn News.close<T: std.Portable + std.Storable + std.Clone>(n: News<T>) {
+    let s = n.at.lent()
+    s.closed = true
+    let waiting = s.waiting.take()
+    n.at.back(move s)
+    waiting.wake()
+}
+
+/// `tx.subscribe()`: the place after the last word.
+pub fn News.now<T: std.Portable + std.Storable + std.Clone>(n: News<T>) -> u64 {
+    let s = n.at.lent()
+    let at = s.first + s.words.len()
+    n.at.back(move s)
+    at
+}
+
+/// `rx.recv()` in a `select`, `at` its place.
+pub fn News.poll<T: std.Portable + std.Storable + std.Clone>(n: News<T>, mut at: u64, w: task.Wait) -> Option<Heard<T>> {
+    let s = n.at.lent()
+    s.waiting.add(w)
+    let heard: Option<Heard<T>> = if at < s.first {
+        let missed = s.first - at
+        at = s.first
+        .Some(.Lagged { missed })
+    } else if at - s.first < s.words.len() {
+        let word = s.words[at - s.first].clone()
+        at += 1
+        .Some(.Word { word })
+    } else if s.closed {
+        .Some(.Closed)
+    } else {
+        .None
+    }
+    n.at.back(move s)
+    heard
+}
+
+/// `rx.recv().await`: `.Closed` too when this task is cancelled.
+pub fn News.recv<T: std.Portable + std.Storable + std.Clone>(n: News<T>, mut at: u64) -> Heard<T> needs { task.Waits } {
+    task.select({ mut w => n.poll(mut at, w) }) ?? .Closed
+}

@@ -1,0 +1,164 @@
+namespace fragment.devstack.store
+
+/// What wrangler 4.145.0 printed, piped, for a local `secret list`.
+priv const LISTED: str = "\n ⛅️ wrangler 4.145.0\n───────────\n🔐 Listing secrets... (store-id: fragment-local, page: 1, per-page: 100)\n┌───────────┬──────────────────────────────────┬─────────┬────────┬─────────┬───────────────────────┬───────────────────────┐\n│ Name      │ ID                               │ Comment │ Scopes │ Status  │ Created               │ Modified              │\n├───────────┼──────────────────────────────────┼─────────┼────────┼─────────┼───────────────────────┼───────────────────────┤\n│ spike-one │ 17cfa8d60d6f4c4c882c49134504ca8b │         │        │ active  │ 10/5/2026, 8:04:03 AM │ 10/5/2026, 8:04:03 AM │\n│ spike-two │ 2e185a515b208be2c13f9029d3bf1d6a │         │ workers│ pending │ 10/5/2026, 8:05:00 AM │ 10/5/2026, 8:06:00 AM │\n└───────────┴──────────────────────────────────┴─────────┴────────┴─────────┴───────────────────────┴───────────────────────┘\n"
+
+/// A listing's table reads as its secrets; nothing to list is no
+/// secrets; any other failure, or an answer with no table, is an error.
+test "a listing reads as its secrets" {
+    let listed = parse_listed(true, LISTED)?
+    assert listed.len() == 2
+    assert listed[0] == Listed { name: "spike-one", id: "17cfa8d60d6f4c4c882c49134504ca8b", created: "10/5/2026, 8:04:03 AM", modified: "10/5/2026, 8:04:03 AM" }
+    assert listed[1].modified == "10/5/2026, 8:06:00 AM"
+    assert parse_listed(false, "✘ [ERROR] List request returned no secrets.\n")? == []
+    assert ((try parse_listed(false, "✘ [ERROR] Authentication error [code: 10000]")) is .Err(.Wrangler { .. }))
+    assert ((try parse_listed(true, "🔐 Listing secrets...")) is .Err(.Unread { .. }))
+}
+
+/// The account's stores: none is said, one is read with its id, and a
+/// store made is read from what wrangler says it made.
+test "stores read from wrangler" {
+    assert parse_stores(false, "🔐 Listing stores...\n✘ [ERROR] List request returned no stores.\n")? == []
+    let one = "│ Name     │ ID                               │ AccountID │ Created │ Modified │\n├──┤\n│ fragment │ 0f0e0d0c0b0a09080706050403020100 │ 4833      │ x       │ y        │\n"
+    assert parse_stores(true, one)? == [AccountStore { name: "fragment", id: "0f0e0d0c0b0a09080706050403020100" }]
+    assert ((try parse_stores(false, "✘ [ERROR] Not logged in.")) is .Err(.Wrangler { .. }))
+    let made = "🔐 Creating store... (Name: fragment)\n✅ Created store! (Name: fragment, ID: 0f0e0d0c0b0a09080706050403020100)\n"
+    assert parse_created_store(made) == .Some("0f0e0d0c0b0a09080706050403020100")
+    assert parse_created_store("✅ Created store! (Name: fragment, ID: )") == .None
+    assert parse_created_store("something else") == .None
+}
+
+/// The arguments as one line.
+priv fn s(args: Vec<str>) -> str {
+    std.text.join(args, " ")
+}
+
+/// Every command names the store and where it is, and none carries a
+/// value: a value goes on standard input or into wrangler's prompt.
+test "the commands carry no value" {
+    let account = Store.Account { account_id: "acct", store_id: "0f0e" }
+    let local = Store.Local { persist: "/r/target/e2e/run/cell/.wrangler/state" }
+    assert s(create_args(account, "fragment-host-secret")) == "secrets-store secret create 0f0e --name fragment-host-secret --scopes workers --remote"
+    assert s(create_args(local, "fragment-host-secret")) == "secrets-store secret create fragment-local --name fragment-host-secret --scopes workers --persist-to /r/target/e2e/run/cell/.wrangler/state"
+    assert s(update_args(account, "17cfa8d6")) == "secrets-store secret update 0f0e --secret-id 17cfa8d6 --remote"
+    assert s(list_args(account)) == "secrets-store secret list 0f0e --per-page 100 --remote"
+    assert s(list_args(local)) == "secrets-store secret list fragment-local --per-page 100 --persist-to /r/target/e2e/run/cell/.wrangler/state"
+    assert s(stores_args()) == "secrets-store store list --remote --per-page 10"
+    assert s(create_store_args(STORE_NAME)) == "secrets-store store create fragment --remote"
+    for args in [create_args(account, "a"), update_args(local, "b"), list_args(account), stores_args(), create_store_args("fragment")] {
+        assert args_hold_no_value(args) // {args}
+    }
+    assert !args_hold_no_value(["--value=x"]) && !args_hold_no_value(["--value", "x"])
+    provide { std.test.TrapChild } { std.test.expect_trap({ => let _ = create_args(account, "has space") }) } // a name is checked first
+    provide { std.test.TrapChild } { std.test.expect_trap({ => let _ = update_args(account, "id; rm") }) }
+}
+
+/// A fresh state seeds every secret; the same values seed none; a
+/// changed value, or a secret another shape adds, seeds that one alone;
+/// back to the first shape seeds none; an older stamp's one digest, or
+/// a line cut short, names nothing.
+test "seeding skips only what the store holds at its value" {
+    let plain = [("fragment-host-secret", "h1"), ("fragment-stripe-key", "sk")]
+    let held = sorted.Map.new<str, str>()
+    assert names(unseeded(held, plain)) == ["fragment-host-secret", "fragment-stripe-key"]
+    for (name, value, digest) in unseeded(held, plain) {
+        assert digest == seeded_digest(name, value)
+        let _ = held.insert(name.clone(), digest.clone())
+    }
+    let stamp = seeded_lines(held)
+    assert read_seeded(stamp) == held // the stamp reads back as written
+    assert unseeded(held, plain).is_empty()
+    let changed = [("fragment-host-secret", "h2"), ("fragment-stripe-key", "sk")]
+    assert names(unseeded(held, changed)) == ["fragment-host-secret"]
+    let shaped = [("fragment-host-secret", "h1"), ("fragment-openrouter-key", "or")]
+    assert names(unseeded(held, shaped)) == ["fragment-openrouter-key"]
+    let _ = held.insert("fragment-openrouter-key", seeded_digest("fragment-openrouter-key", "or"))
+    assert unseeded(held, plain).is_empty() // a secret no value names stays held
+    assert seeded_digest("a", "bc") != seeded_digest("ab", "c")
+    let older = std.text.repeat("3f", 32)
+    assert read_seeded(older).is_empty()
+    let cut = "fragment-host-secret ${seeded_digest("fragment-host-secret", "h1")[0..40]}"
+    assert read_seeded(cut).is_empty()
+}
+
+priv fn names(v: Vec<(str, str, str)>) -> Vec<str> {
+    seq.map(v, { pair => pair.0.clone() })
+}
+
+/// Names: the store's characters, and a length this repo bounds.
+test "store names" {
+    for ok in ["fragment-host-secret", "FRAGMENT_KEY", "a", std.text.repeat("a", NAME_MAX_BYTES)] {
+        assert valid_name(ok) // {ok}
+    }
+    for bad in ["", "~/.config/fragment/secrets/host-secret", "has space", "a.b", "é", std.text.repeat("a", NAME_MAX_BYTES + 1)] {
+        assert !valid_name(bad) // {bad}
+    }
+}
+
+/// A value is text, not empty, and within the store's limit once its
+/// trailing whitespace goes; a PEM's lines are kept.
+test "values are checked as the store checks them" {
+    let pem = "-----BEGIN PRIVATE KEY-----\nMIGH\nAgEA\n-----END PRIVATE KEY-----\n"
+    assert ((try Value.checked(std.bytes.of_str(pem), "pem")) is .Ok(.Bytes(b)) && b == std.bytes.of_str(pem))
+    assert ((try Value.checked(b" \n\t", "blank")) is .Err(.InvalidValue(_)))
+    assert ((try Value.checked([0xff, 0xfe], "binary")) is .Err(.InvalidValue(_)))
+    let big: Vec<u8> = []
+    big.push_str(std.text.repeat("a", VALUE_MAX_BYTES))
+    big.push_str("\n\n")
+    assert (try Value.checked(big, "at the limit")).is_ok()
+    big.push('a')
+    assert ((try Value.checked(big, "over")) is .Err(.InvalidValue(why)) && !why.contains("aaaa")) // the refusal names no value
+}
+
+/// The store's listing of `names`.
+priv fn listed(names: [str]) -> Vec<Listed> {
+    seq.map(names, { n => Listed { name: n.clone(), id: "i", created: "", modified: "" } })
+}
+
+/// The platform Worker's bindings: every one, each once, each to its
+/// name in one store; and what a store lacks is named with its binding.
+test "bindings name each secret once" {
+    let bound = Bound.conventional(true, false, ["perplexity", "google-places"], ["cheap", "medium"])
+    bound.host_secret_previous = .Some("fragment-host-secret-2025")
+    let cell = bound.cell()
+    let json = bindings_json("0f0e", cell)
+    assert js.items(json)[0] == js.obj([
+        ("binding", js.text("HOST_SECRET")),
+        ("store_id", js.text("0f0e")),
+        ("secret_name", js.text("fragment-host-secret")),
+    ])
+    assert js.items(json)[1] == js.obj([
+        ("binding", js.text("HOST_SECRET_PREVIOUS")),
+        ("store_id", js.text("0f0e")),
+        ("secret_name", js.text("fragment-host-secret-2025")),
+    ])
+    assert seq.after(cell, 2) == [
+            ("CODESTORAGE_KEY", "fragment-codestorage-private-key"),
+            ("WORKOS_CLIENT", "fragment-workos-client-id"),
+            ("WORKOS_KEY", "fragment-workos-api-key"),
+            ("MODEL_KEY_CHEAP", "fragment-openrouter-key"),
+            ("MODEL_KEY_MEDIUM", "fragment-openrouter-key"),
+            ("OPERATOR_KEY_PERPLEXITY", "fragment-perplexity-api-key"),
+            ("OPERATOR_KEY_GOOGLE_PLACES", "fragment-google-places-api-key"),
+        ]
+    // two slots on one key: two bindings, one secret
+    assert seq.keep(bound.secrets(), { n => n == MODEL_KEY }).len() == 1
+    assert bound.secrets().len() == cell.len() - 1
+    // the logs' read key is the admin Worker's alone, and a secret all the same
+    assert bound.admin().is_empty()
+    let read = bound.clone()
+    read.observability_read = .Some("fragment-observability-read")
+    assert read.admin() == [("OBSERVABILITY_READ", "fragment-observability-read")]
+    assert read.cell() == cell // no fragment's isolate holds it
+    assert read.secrets().len() == cell.len() // and the store holds it
+    // the private home's key: the admin Worker's alone too
+    read.private_home_key = .Some("fragment-private-home-key")
+    assert read.admin()[1] == ("PRIVATE_HOME_KEY", "fragment-private-home-key")
+    assert read.cell() == cell // no fragment's isolate holds it
+    assert read.secrets().len() == cell.len() + 1 // and the store holds it
+    let doubled = [("HOST_SECRET", "a"), ("HOST_SECRET", "b")]
+    provide { std.test.TrapChild } { std.test.expect_trap({ => let _ = bindings_json("0f0e", doubled) }) }
+
+    let gone = missing(cell, listed(["fragment-host-secret", "fragment-codestorage-private-key"]))
+    assert seq.map(gone, { pair => pair.1.clone() }) == ["fragment-host-secret-2025", "fragment-workos-client-id", "fragment-workos-api-key", "fragment-openrouter-key", "fragment-openrouter-key", "fragment-perplexity-api-key", "fragment-google-places-api-key"]
+}

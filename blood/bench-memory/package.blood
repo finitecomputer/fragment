@@ -1,0 +1,18 @@
+/// `memory-eval`: the end-to-end memory evaluation of Fragment (FIN-1082),
+/// ported from `bench/memory`. It reads its fixtures from there.
+Package {
+    name: "fragment.bench_memory",
+    entry: "fragment.bench_memory.main",
+    deps: [
+        Dep { name: "fragment.base", source: .Path { path: "../base" } },
+        Dep { name: "fragment.os", source: .Path { path: "../os" }, allow_ffi: true },
+        Dep { name: "fragment.native", source: .Path { path: "../native" }, allow_ffi: true },
+        Dep { name: "fragment.formats", source: .Path { path: "../formats" } },
+        Dep { name: "fragment.proto", source: .Path { path: "../proto" } },
+        Dep { name: "fragment.core", source: .Path { path: "../core" }, allow_ffi: true },
+        Dep { name: "fragment.nip98", source: .Path { path: "../nip98" } },
+        Dep { name: "fragment.cli", source: .Path { path: "../cli" }, allow_ffi: true },
+    ],
+    ffi: Ffi {},
+    test_caps: [.Fs, .Process, .Env, .Clock, .Scheduler, .Stdio, .Random],
+}

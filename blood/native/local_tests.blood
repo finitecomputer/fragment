@@ -1,0 +1,168 @@
+/// Unix sockets and datagrams.
+namespace net
+
+priv fn scratch(of: str) -> str needs { task.All } {
+    // short: a socket's path is 104 bytes at most on a Mac
+    let at = "/tmp/nt-$of-${os.pid()}"
+    let _ = try files.remove_dir_all(at)
+    files.create_dir_all(at) catch { e => base.broken<()>("$at: $e") }
+    at
+}
+
+priv fn why<T>(got: Result<T, os.Error>) -> str {
+    if got is .Err(e) { "$e" } else { "fine" }
+}
+
+priv fn listens_at(path: str) -> str needs { task.All } {
+    match move (try listen_unix(path)) {
+        .Ok(l) => {
+            l.close()
+            "it listens"
+        }
+        .Err(e) => "$e",
+    }
+}
+
+priv fn connects_to(path: str) -> str needs { task.All } {
+    match move (try connect_unix(path)) {
+        .Ok(s) => {
+            s.close()
+            "it connects"
+        }
+        .Err(e) => "$e",
+    }
+}
+
+/// Says back in capitals what each of `n` callers says until it ends.
+priv fn shouts(l: Listener, n: u64) needs { task.All } {
+    for _ in 0..n {
+        let s = match move l.accept() {
+            .Some(.Ok(s)) => move s,
+            .Some(.Err(_)) => return,
+            .None => return,
+        }
+        let buf = Vec.zeroed_u8(100)
+        while (try s.read(mut buf[0..100])) is .Ok(got) && got > 0 {
+            let _ = try s.write_all(std.text.from_utf8_lossy(buf[0..got]).replace("word", "WORD"))
+        }
+        s.close()
+    }
+}
+
+priv fn asks_shouter(path: str, word: str) -> str needs { task.All } fails { os.Error } {
+    let s = connect_unix(path)?
+    s.deadline(clock.after(os.secs(10)))
+    let buf = Vec.zeroed_u8(100)
+    let got = try {
+        s.write_all(word)?
+        s.read(mut buf[0..100])?
+    }
+    s.close()
+    std.text.from_utf8_lossy(buf[0..got?])
+}
+
+test "a Unix socket: its callers, its path and who may not have it" {
+    provide { task.Host } {
+        let dir = scratch("unix")
+        let at = paths.join(dir, "s")
+        assert connects_to(at) == "No such file or directory (os error 2)"
+        let l = listen_unix(at)?
+        defer l.close()
+        let said = scope {
+            let t = fork { shouts(l, 20) }
+            let all: Vec<str> = []
+            for i in 0..20 {
+                all.push(asks_shouter(at, "word $i") ?? "none")
+            }
+            std.tasks.Task.join_ok(move t)
+            all
+        }
+        for i in 0..20 {
+            assert said[i] == "WORD $i"
+        }
+        let taken = if std.os.target() is .MacOs { "Address already in use (os error 48)" } else { "Address already in use (os error 98)" }
+        assert listens_at(at) == taken
+        // one whose listener went without its path refuses
+        let old = paths.join(dir, "old")
+        assert listens_at(old) == "it listens"
+        let refused = if std.os.target() is .MacOs { "Connection refused (os error 61)" } else { "Connection refused (os error 111)" }
+        assert connects_to(old) == refused
+        files.remove_file(old)?
+        assert listens_at(old) == "it listens"
+        files.remove_dir_all(dir)?
+    }
+}
+
+priv fn calls(port: u16) -> Stream needs { task.All } {
+    let s = base.sure((try connect_to(std.sys.SocketAddr.localhost(port), clock.after(os.secs(10)))), "a caller")
+    s.deadline(clock.after(os.secs(10)))
+    s
+}
+
+/// One life of a server on a port that is held elsewhere: `caller` says a
+/// word to it.
+priv fn a_life(held: Listener, move caller: Stream, word: str) -> str needs { task.All } {
+    let l = base.sure((try held.share()), "a second listener")
+    let buf = Vec.zeroed_u8(100)
+    let got = scope {
+        let serves = fork { shouts(l, 1) }
+        let _ = try caller.write_all(word)
+        let got = caller.read(mut buf[0..100]) catch { _ => 0 }
+        caller.close()
+        std.tasks.Task.join_ok(move serves)
+        got
+    }
+    l.close()
+    std.text.from_utf8_lossy(buf[0..got])
+}
+
+test "a port held by two listeners is let go with the last" {
+    provide { task.Host } {
+        let held = listen(std.sys.SocketAddr.localhost(0))?
+        let port = held.port() catch { _ => 0 }
+        let first = a_life(held, calls(port), "a word")
+        // nobody listens between two lives, and a caller waits in the backlog
+        let early = calls(port)
+        let second = a_life(held, move early, "early word")
+        held.close()
+        assert (first, second) == ("a WORD", "early WORD")
+        assert connects_there(port) == "Connection refused (os error ${if std.os.linux() { 111u64 } else { 61 }})"
+    }
+}
+
+priv fn connects_there(port: u16) -> str needs { task.All } {
+    match move (try connect_to(std.sys.SocketAddr.localhost(port), clock.after(os.secs(10)))) {
+        .Ok(s) => {
+            s.close()
+            "it connects"
+        }
+        .Err(e) => "$e",
+    }
+}
+
+test "datagrams: whose, how much, and none in time" {
+    provide { task.Host } {
+        let a = udp(std.sys.SocketAddr.localhost(0))?
+        defer a.close()
+        let b = udp(std.sys.SocketAddr.localhost(0))?
+        defer b.close()
+        let (to_a, to_b) = (std.sys.SocketAddr.localhost(a.port()?), std.sys.SocketAddr.localhost(b.port()?))
+        let buf = Vec.zeroed_u8(8)
+        let since = clock.now()
+        let late = if std.os.target() is .MacOs { "Operation timed out (os error 60)" } else { "Connection timed out (os error 110)" }
+        assert why((try a.recv_from(mut buf, clock.after(os.ms(50))))) == late
+        assert clock.now() - since >= os.ms(50)
+        b.send_to("one", to_a)?
+        b.send_to("", to_a)?
+        b.send_to("longer than eight", to_a)?
+        for want in ["one", "", "longer t"] {
+            let (n, from) = a.recv_from(mut buf, clock.after(os.secs(10)))?
+            assert from.text() == to_b.text()
+            assert std.text.from_utf8_lossy(buf[0..n]) == want
+        }
+        scope {
+            std.tasks.scope_token().cancel()
+            assert (try a.recv_from(mut buf, clock.NEVER)) is .Err(e) && is_cancelled(e)
+        }
+    }
+}

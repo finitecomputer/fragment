@@ -1,0 +1,1493 @@
+/// The file plane (docs/api.md): every file is in the fragment's
+/// code.storage repo. The cell pins `main` (the working copy) and `live`
+/// (what is served and whose `app.mjs` runs), keeps a tree index of each
+/// pin (metadata only), and moves a pin when it moves the branch itself
+/// (a commit, a deploy), an editor's `refresh`, or the poll backstop sees
+/// its branch move. Editors write to git directly with a storage token and
+/// then refresh (the CLI does); deploy, preview, and rollback are ref moves
+/// the CLI makes. The poll backstop runs only while the pins may lag the
+/// repo (`pins_may_lag`: a storage token minted, or a move that failed to
+/// follow, in the last day), so a fragment no one pushes to asks
+/// code.storage nothing. code.storage's push webhooks are not taken: its
+/// subscription is one per org (docs/phase-3.md, D), and every push the
+/// platform makes or hears of is followed without one.
+namespace fragment.cell.plane
+
+/// A test fleet's `hold-install` (ops.rs) holds a pending install at most
+/// this many polls of `TEST_HOLD_INSTALL_POLL_MS` (a minute).
+priv const TEST_HOLD_INSTALL_POLLS: u32 = 3_000
+priv const TEST_HOLD_INSTALL_POLL_MS: u64 = 20
+
+/// Platform code that runs in the facet around the author's App class.
+pub const PLATFORM_JS: str = EMBED_PLATFORM_MJS
+/// Tree rows per insert statement.
+priv const TREE_BATCH: u64 = 20
+/// How far apart a quiet fragment's passes (its housekeeping) are: a day.
+/// A busy one's come every poll interval (`FragmentCell::busy`).
+pub const QUIET_PASS_MS: i64 = 24 * 3600 * 1000
+/// How long the pins may lag after a storage token is minted, or a move
+/// fails to follow: a token lives 15 minutes, so this is generous for
+/// whoever pushes with it, and outlasts a code.storage outage of hours.
+priv const MAY_LAG_MS: i64 = 24 * 3600 * 1000
+pub const REFS: [str; 2] = fragment.proto.PINNED_REFS
+
+pub struct PinMove {
+    pub changed: bool,
+    pub to: Option<str>,
+    pub paths: Vec<str>,
+    /// The paths it deleted (of `paths`).
+    pub removed: Vec<str>,
+}
+
+/// A file in a pin's tree index (metadata only; the bytes stay in git).
+@derive(std.Json, shape.Serde)
+pub struct TreeRow {
+    pub path: str,
+    pub size: u64,
+    pub mode: str,
+    /// The last commit that changed the file: with its path, it names
+    /// the file's bytes.
+    pub last_commit: str,
+}
+
+/// The `meta` key of a manifest's read mark (`title_read`), and how many
+/// are kept: an older CLI renames within a read or two.
+priv const TITLE_READ: str = "titleRead"
+priv const TITLE_READS_MAX: u64 = 4
+
+// A live commit's code as read: `app.mjs`, its `applib/` modules by path,
+// and its identity.
+// `LiveCode`: (str, sorted.Map<str, str>, str)
+
+/// Where a live commit's app code comes from: the blessed template's
+/// release (crates/templates `blessed::code`), or the commit itself.
+priv enum Code {
+    Release(fragment.templates.blessed.Code),
+    Live,
+}
+
+/// What the installed code declares, as its tables hold it: written with
+/// the code row in one step (no await between), and read by key.
+pub struct Installed {
+    pub operations: sorted.Map<str, fragment.proto.OpDecl>,
+    pub channels: sorted.Map<str, fragment.proto.ChannelDecl>,
+    pub triggers: Vec<fragment.proto.TriggerDecl>,
+}
+
+/// Replaces the code tables' rows. The caller writes the code row in the
+/// same step.
+priv fn store_installed(sql: worker.SqlStorage, code: Installed) needs { worker.Host } fails { base.Oops } {
+    assert code.operations.len() <= fragment.proto.limits.OPERATIONS_MAX // a manifest's operations are bounded
+    assert code.channels.len() <= fragment.proto.limits.CHANNELS_MAX // a manifest's channels are bounded
+    assert code.triggers.len() <= fragment.proto.limits.TRIGGERS_MAX // a manifest's triggers are bounded
+    clear_installed(sql)?
+    for (op, d) in code.operations.pairs() {
+        let input = match d.input {
+            .Some(schema) => fragment.proto.canonical_json(schema).bound(),
+            .None => worker.SqlStorageValue.Null,
+        }
+        let ephemeral = worker.SqlStorageValue.Integer(if d.ephemeral { 1 } else { 0 })
+        sql.exec("INSERT INTO code_ops (op, kind, role, input, ephemeral) VALUES (?, ?, ?, ?, ?)", [op.bound(), d.kind.as_str().bound(), d.role.as_str().bound(), input, ephemeral])?
+        if d.description is .Some(description) {
+            assert !base.trim(description).is_empty() && seq.chars(description).len() <= fragment.proto.limits.OP_DESCRIPTION_MAX_CHARS // a checked manifest's description is within its bounds
+            sql.exec("INSERT INTO code_op_descriptions (op, description) VALUES (?, ?)", [op.bound(), description.bound()])?
+        }
+    }
+    for (channel, d) in code.channels.pairs() {
+        assert (d.post ?? d.read) >= d.read // a checked manifest's post role is never looser than its read
+        let post = d.post.clone().map({ move p => p.as_str() }).bound()
+        let signed_in = worker.SqlStorageValue.Integer(if d.signed_in { 1 } else { 0 })
+        sql.exec("INSERT INTO code_channels (channel, read, post, signed_in) VALUES (?, ?, ?, ?)", [channel.bound(), d.read.as_str().bound(), post, signed_in])?
+        // its posters' kind, a table of its own (crates/core/migrations/fragment)
+        if d.from is .Some(from) {
+            assert d.post.is_some() // a checked manifest names its posters' kind beside a post role
+            sql.exec("INSERT INTO code_channel_from (channel, from_kind) VALUES (?, ?)", [channel.bound(), from.as_str().bound()])?
+        }
+        // what its members' lists show of it, a table of its own too
+        if d.listed is .Some(listed) {
+            assert !listed.kinds.is_empty() && listed.kinds.len() <= fragment.proto.limits.LISTED_KINDS_MAX // a checked manifest lists a bounded number of kinds
+            assert listed.fields.len() <= fragment.proto.limits.LISTED_FIELDS_MAX // a checked manifest lists a bounded number of fields
+            sql.exec("INSERT INTO code_channel_listed (channel, kinds, fields) VALUES (?, ?, ?)", [channel.bound(), shape.text(listed.kinds).bound(), shape.text(listed.fields).bound()])?
+        }
+        // the kinds it keeps each poster's newest of, and a table of its own
+        if !d.newest.is_empty() {
+            assert d.newest.len() <= fragment.proto.limits.NEWEST_KINDS_MAX // a checked manifest keeps a bounded number of kinds
+            let kinds = shape.text(d.newest)
+            sql.exec("INSERT INTO code_channel_newest (channel, kinds) VALUES (?, ?)", [channel.bound(), kinds.bound()])?
+        }
+    }
+    for (i, t) in seq.numbered(code.triggers) {
+        let (kind, target) = t.on.parts()
+        let idx = worker.SqlStorageValue.Integer(base.sure((try ints.i64(i)), "triggers are few"))
+        let from = t.from.clone().map({ move k => k.as_str() }).bound()
+        sql.exec("INSERT INTO code_triggers (idx, kind, target, run, from_kind) VALUES (?, ?, ?, ?, ?)", [idx.clone(), kind.bound(), target.bound(), t.run.bound(), from])?
+        // the kinds of record it starts runs for, a row each in a table of
+        // its own, in their manifest's order (crates/core/migrations/fragment)
+        assert t.kinds.is_empty() || (t.on is .Channel(_)) && t.kinds.len() <= fragment.proto.limits.TRIGGER_KINDS_MAX // a checked manifest names a channel trigger's kinds, a bounded number
+        for (n, k) in seq.numbered(t.kinds) {
+            let n = worker.SqlStorageValue.Integer(base.sure((try ints.i64(n)), "kinds are few"))
+            sql.exec("INSERT INTO code_trigger_kinds (idx, n, kind) VALUES (?, ?, ?)", [idx.clone(), n, k.bound()])?
+        }
+    }
+    // what is kept of a kind no channel keeps now goes (one kept again
+    // starts from its next record): bounded, `NEWEST_KEPT_MAX` a channel
+    sql.exec("DELETE FROM newest WHERE NOT EXISTS (SELECT 1 FROM code_channel_newest c, json_each(c.kinds) k WHERE c.channel = newest.channel AND k.value = newest.kind)", [])?
+    let (operations, channels) = (code.operations.values(), code.channels.values())
+    assert count_in(sql, "code_ops")? == code.operations.len() // every operation is stored
+    assert count_in(sql, "code_op_descriptions")? == operations.filter({ d => d.description.is_some() }).len() // every description is stored
+    assert count_in(sql, "code_channels")? == code.channels.len() // every channel is stored
+    assert count_in(sql, "code_channel_from")? == channels.filter({ d => d.from.is_some() }).len() // every channel's posters' kind is stored
+    assert count_in(sql, "code_channel_listed")? == channels.filter({ d => d.listed.is_some() }).len() // every channel's listed is stored
+    assert count_in(sql, "code_channel_newest")? == channels.filter({ d => !d.newest.is_empty() }).len() // every channel's newest is stored
+    assert count_in(sql, "code_triggers")? == code.triggers.len() // every trigger is stored
+    assert count_in(sql, "code_trigger_kinds")? == code.triggers.map({ t => t.kinds.len() }).fold(0, { sum, x => sum + x }) // every trigger's kinds are stored
+}
+
+/// How many rows `table` holds.
+priv fn count_in(sql: worker.SqlStorage, table: str) -> u64 needs { worker.Host } fails { base.Oops } {
+    let rows: Vec<std.json.Value> = sql.exec("SELECT COUNT(*) AS n FROM $table", [])?.to_array<std.json.Value>()?
+    base.must(seq.first(rows).and_then({ move r => js.at(r, "n").as_u64() }), "COUNT answers a row")
+}
+
+priv fn clear_installed(sql: worker.SqlStorage) needs { worker.Host } fails { base.Oops } {
+    for table in ["code_ops", "code_op_descriptions", "code_channels", "code_channel_from", "code_channel_listed", "code_channel_newest", "code_triggers", "code_trigger_kinds"] {
+        sql.exec("DELETE FROM $table", [])?
+    }
+}
+
+@derive(std.Json, shape.Serde)
+pub struct OpRow {
+    pub op: str,
+    pub kind: str,
+    pub role: str,
+    pub input: Option<str>,
+    pub ephemeral: i64,
+    /// From `code_op_descriptions`, joined (`OPS`).
+    pub description: Option<str>,
+}
+
+/// The installed operations' rows, each with its description (a table of
+/// its own: crates/core/migrations/fragment).
+priv const OPS: str = "SELECT o.op, o.kind, o.role, o.input, o.ephemeral, d.description FROM code_ops o LEFT JOIN code_op_descriptions d ON d.op = o.op"
+
+/// One way to fail for a stored row that does not decode: the cell wrote
+/// it from a checked manifest, so it is corruption.
+priv fn stored(what: str, why: str) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.host("the installed code's $what does not decode: $why")
+}
+
+priv fn op_decl(row: OpRow) -> (str, fragment.proto.OpDecl) fails { fragment.cell.error.CellError } {
+    let kind = (fragment.proto.OpKind.parse(row.kind) ?? fail stored("operation ${row.op}", "kind ${base.quoted(row.kind)}"))
+    let role = (fragment.proto.Role.parse(row.role) ?? fail stored("operation ${row.op}", "role ${base.quoted(row.role)}"))
+    let input = match row.input {
+        .Some(text) => Option<std.json.Value>.Some(js.parse(text) catch { e => fail stored("operation ${row.op}", js.says(e)) }),
+        .None => Option<std.json.Value>.None,
+    }
+    (row.op.clone(), fragment.proto.OpDecl { kind, role, input, ephemeral: row.ephemeral != 0, description: row.description.clone() })
+}
+
+@derive(std.Json, shape.Serde)
+priv struct ChannelRow {
+    priv channel: str,
+    priv read: str,
+    priv post: Option<str>,
+    priv signed_in: i64,
+    /// From `code_channel_from`, joined (`CHANNELS`).
+    priv from_kind: Option<str>,
+    /// From `code_channel_listed`, joined (`CHANNELS`): JSON arrays of names.
+    priv listed_kinds: Option<str>,
+    priv listed_fields: Option<str>,
+    /// From `code_channel_newest`, joined (`CHANNELS`): a JSON array of kinds.
+    priv newest_kinds: Option<str>,
+}
+
+/// The installed channels' rows, each with its posters' kind and what its
+/// members' lists show of it (tables of their own: crates/core/migrations/fragment).
+priv const CHANNELS: str = "SELECT c.channel, c.read, c.post, c.signed_in, f.from_kind, l.kinds AS listed_kinds, l.fields AS listed_fields, n.kinds AS newest_kinds
+  FROM code_channels c LEFT JOIN code_channel_from f ON f.channel = c.channel LEFT JOIN code_channel_listed l ON l.channel = c.channel
+  LEFT JOIN code_channel_newest n ON n.channel = c.channel"
+
+priv fn channel_decl(row: ChannelRow) -> (str, fragment.proto.ChannelDecl) fails { fragment.cell.error.CellError } {
+    let read = (fragment.proto.Role.parse(row.read) ?? fail stored("channel ${row.channel}", "read ${base.quoted(row.read)}"))
+    let post = match row.post {
+        .None => Option<fragment.proto.Role>.None,
+        .Some(p) => Option<fragment.proto.Role>.Some(fragment.proto.Role.parse(p) ?? fail stored("channel ${row.channel}", "post ${base.quoted(p)}")),
+    }
+    let from = match row.from_kind {
+        .None => Option<fragment.proto.IdentityKind>.None,
+        .Some(k) => Option<fragment.proto.IdentityKind>.Some((fragment.proto.IdentityKind.parse(k) ?? fail stored("channel ${row.channel}", "from ${base.quoted(k)}"))),
+    }
+    let listed = match (row.listed_kinds, row.listed_fields) {
+        (.None, .None) => Option<fragment.proto.ListedDecl>.None,
+        (.Some(kinds), .Some(fields)) => {
+            let kinds = fragment.cell.json_text<Vec<str>>(kinds) catch { e => fail stored("channel ${row.channel}", "listed: $e") }
+            let fields = fragment.cell.json_text<Vec<str>>(fields) catch { e => fail stored("channel ${row.channel}", "listed: $e") }
+            let listed = fragment.proto.ListedDecl { kinds, fields }
+            // written from a checked manifest: anything else is corruption
+            let valid = !listed.kinds.is_empty()
+                && listed.kinds.len() <= fragment.proto.limits.LISTED_KINDS_MAX
+                && listed.fields.len() <= fragment.proto.limits.LISTED_FIELDS_MAX
+                && listed.kinds.all({ k => fragment.proto.valid_listed_kind(k) })
+                && listed.fields.all({ f => fragment.proto.valid_listed_field(f) })
+            if !valid {
+                fail stored("channel ${row.channel}", "its listed kinds or fields")
+            }
+            Option<fragment.proto.ListedDecl>.Some(listed)
+        }
+        _ => fail stored("channel ${row.channel}", "listed holds kinds without fields, or fields without kinds"),
+    }
+    let newest = match row.newest_kinds {
+        .None => Vec<str>.new(),
+        .Some(text) => {
+            let kinds = fragment.cell.json_text<Vec<str>>(text) catch { e => fail stored("channel ${row.channel}", "newest: $e") }
+            // written from a checked manifest: anything else is corruption
+            if kinds.is_empty() || kinds.len() > fragment.proto.limits.NEWEST_KINDS_MAX || !kinds.all({ k => fragment.proto.valid_listed_kind(k) }) {
+                fail stored("channel ${row.channel}", "its newest kinds")
+            }
+            kinds
+        }
+    }
+    (row.channel.clone(), fragment.proto.ChannelDecl { read, post, signed_in: row.signed_in != 0, from, listed, newest })
+}
+
+@derive(std.Json, shape.Serde)
+priv struct TriggerRow {
+    priv idx: i64,
+    priv kind: str,
+    priv target: str,
+    priv run: str,
+    priv from_kind: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct TriggerKindRow {
+    priv idx: i64,
+    /// Its place in its trigger's list: 0, 1, … in order.
+    priv n: i64,
+    priv kind: str,
+}
+
+/// A pin's move, every read done (`refresh_pin`): what its publish writes.
+pub struct Moved {
+    pub which: str,
+    pub to: str,
+    /// The tree's changes (`tree::diff`): paths gone, and files added or changed.
+    pub removed: Vec<str>,
+    pub upserts: Vec<fragment.core.codestorage.TreeEntry>,
+    /// Each changed path's pointer at `to`, or none (`read_pointers`).
+    pub pointers: Vec<(str, Option<fragment.core.blob.Pointer>)>,
+    /// The listing's files, which the index holds once written.
+    pub files: u64,
+}
+
+/// Publishes the move: its pointer rows, its tree rows and the pin, in
+/// the caller's one transaction (`js::transaction_sync`), awaiting
+/// nothing. The tree's rows are its changes alone, so a one-file commit
+/// writes one row whatever the tree's size. The index then holds one
+/// row per file of the listing, or the listing named a path twice: then
+/// it is refused, all of it rolled back, and the next refresh diffs
+/// again from what was there.
+priv fn Moved.publish(me: Moved, sql: worker.SqlStorage) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let which = me.which
+    for (path, pointer) in me.pointers {
+        sql.exec("DELETE FROM pointers WHERE ref = ? AND path = ?", [which.bound(), path.bound()]) catch { e => fail e.cell() }
+        if pointer is .Some(p) {
+            sql.exec("INSERT INTO pointers (ref, path, sha, size) VALUES (?, ?, ?, ?)", [which.bound(), path.bound(), p.sha256.bound(), .Integer(p.size.to_i64())]) catch { e => fail e.cell() }
+        }
+    }
+    for batch in seq.chunks(me.removed, TREE_BATCH) {
+        let marks = std.text.join(seq.repeat("?", batch.len()), ", ")
+        let binds: Vec<worker.SqlStorageValue> = Vec<worker.SqlStorageValue>.with_capacity(batch.len() + 1)
+        binds.push(which.bound())
+        binds.append_cloned(batch.map({ p => p.bound() }))
+        sql.exec("DELETE FROM tree WHERE ref = ? AND path IN ($marks)", binds) catch { e => fail e.cell() }
+    }
+    for batch in seq.chunks(me.upserts, TREE_BATCH) {
+        let tuples = std.text.join(seq.repeat("(?, ?, ?, ?, ?)", batch.len()), ", ")
+        let binds: Vec<worker.SqlStorageValue> = Vec<worker.SqlStorageValue>.with_capacity(batch.len() * 5)
+        for e in batch {
+            binds.append_cloned([which.bound(), e.path.as_str().bound(), worker.SqlStorageValue.Integer(e.size.to_i64()), e.mode.bound(), e.last_commit_sha.bound()])
+        }
+        sql.exec(
+            "INSERT INTO tree (ref, path, size, mode, last_commit) VALUES $tuples
+                 ON CONFLICT (ref, path) DO UPDATE SET size = excluded.size, mode = excluded.mode, last_commit = excluded.last_commit",
+            binds,
+        ) catch { e => fail e.cell() }
+    }
+    let counted = sql.exec("SELECT COUNT(*) AS n FROM tree WHERE ref = ?", [which.bound()]) catch { e => fail e.cell() }
+    let rows = counted.to_array<std.json.Value>() catch { e => fail e.cell() }
+    let held = base.must(seq.first(rows).and_then({ move r => js.at(r, "n").as_u64() }), "COUNT answers a row")
+    if held != me.files {
+        fail fragment.cell.error.CellError.host("$which's index would hold $held files after the move, not the listing's ${me.files} (a path listed twice?)")
+    }
+    sql.exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [fragment.cell.fragment.MetaKey.pin(which).key().bound(), me.to.bound()]) catch { e => fail e.cell() }
+    ()
+}
+
+pub fn fragment.cell.fragment.FragmentCell.cs(me: fragment.cell.fragment.FragmentCell) -> fragment.cell.cs.Cs fails { fragment.cell.error.CellError } {
+    fragment.cell.cs.Cs.new(me.cfg.codestorage(), me.env)
+}
+
+/// Its repo, for a writer of it (a commit, a deploy, a storage token's
+/// push): while its template is still to land (`Stage::waits_template`),
+/// the same seed the create and the alarm run (one at a time:
+/// `seeding`) lands it first, its repo, commit, deploy and install, so a
+/// write lands on top of its template, never under it. A blessed
+/// fragment's repo is made here, at its first file. A seed that cannot
+/// land fails the writer as code.storage failed it.
+pub fn fragment.cell.fragment.FragmentCell.repo_ready(me: fragment.cell.fragment.FragmentCell) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // the life this writer was let in to: one ended while it waited
+    // (deleted, and made again) is none of its to write
+    let life = me.life()?
+    if me.stage()?.waits_template() {
+        me.seed(fragment.core.seed.Event.Write, .Some(life))?
+    }
+    me.same_life(life, "while its repo was made")?
+    me.must(fragment.cell.fragment.MetaKey.Repo)?
+}
+
+/// Its life (`created_at`): a request that awaits after it is let in
+/// asks `same_life` of it before it writes.
+pub fn fragment.cell.fragment.FragmentCell.life(me: fragment.cell.fragment.FragmentCell) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    nums.read_i64(me.must(fragment.cell.fragment.MetaKey.CreatedAt)?) ?? fail fragment.cell.error.CellError.host("its created_at is not a time")
+}
+
+pub fn fragment.cell.fragment.FragmentCell.pin(me: fragment.cell.fragment.FragmentCell, which: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.meta(fragment.cell.fragment.MetaKey.pin(which))?
+}
+
+pub fn fragment.cell.fragment.FragmentCell.tree_row(me: fragment.cell.fragment.FragmentCell, which: str, path: str) -> Option<TreeRow> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    seq.first(me.typed<TreeRow>("SELECT path, size, mode, last_commit FROM tree WHERE ref = ? AND path = ?", [which.bound(), path.bound()])?)
+}
+
+pub fn fragment.cell.fragment.FragmentCell.tree_rows(me: fragment.cell.fragment.FragmentCell, which: str) -> Vec<TreeRow> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.typed<TreeRow>("SELECT path, size, mode, last_commit FROM tree WHERE ref = ? ORDER BY path", [which.bound()])?
+}
+
+/// Forgets a pinned branch: its index, its pointers and its pin.
+priv fn unpinned(sql: worker.SqlStorage, which: str, pin: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    sql.exec("DELETE FROM tree WHERE ref = ?", [which.bound()]) catch { e => fail e.cell() }
+    sql.exec("DELETE FROM pointers WHERE ref = ?", [which.bound()]) catch { e => fail e.cell() }
+    let _ = sql.exec("DELETE FROM meta WHERE key = ?", [pin.bound()]) catch { e => fail e.cell() }
+}
+
+/// Reads the branch head and, when it moved, the new tree; the manifest
+/// (main) or the code (live) follow. Callers hold `self.plane`.
+priv fn fragment.cell.fragment.FragmentCell.refresh_pin(me: fragment.cell.fragment.FragmentCell, which: str) -> PinMove needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let got = me.metas([fragment.cell.fragment.MetaKey.Repo, fragment.cell.fragment.MetaKey.pin(which)])?
+    let (repo, from) = (got[0].clone(), got[1].clone())
+    // no repo yet (a blessed fragment's, made at its first file): no
+    // branch, so nothing pinned moved
+    let .Some(repo) = repo else {
+        assert from.is_none() // a pin is a commit of a repo made
+        return PinMove { changed: false, to: .None, paths: [], removed: [] }
+    }
+    let cs = me.cs()?
+    let .Some(to) = cs.branch_head(repo, which)? else {
+        if from.is_none() {
+            return PinMove { changed: false, to: .None, paths: [], removed: [] }
+        }
+        let (sql, pin) = (me.sql(), fragment.cell.fragment.MetaKey.pin(which).key())
+        // all or none, as a move is published
+        fragment.cell.js.transaction_sync(me.raw, { => try unpinned(sql, which, pin) })?
+        me.event("git.refresh", "$which: the branch is gone; pin cleared", js.obj([("ref", shape.of(which)), ("from", shape.of(from))]))
+        return PinMove { changed: true, to: .None, paths: [], removed: [] }
+    }
+    if from == Option<str>.Some(to.clone()) {
+        return PinMove { changed: false, to: .Some(to.clone()), paths: [], removed: [] }
+    }
+    let entries = cs.tree(repo, to)?
+    let prior: sorted.Map<str, fragment.core.tree.Indexed> =
+        sorted.Map.of(me.tree_rows(which)?.map({ r => (r.path.clone(), fragment.core.tree.Indexed { size: r.size, mode: r.mode.clone(), last_commit: r.last_commit.clone() }) }))
+    let diff = fragment.core.tree.diff(prior, entries)
+    let paths = diff.paths()
+    let sizes = Map<str, u64>.new()
+    for e in entries { let _ = sizes.insert(e.path.as_str(), e.size) }
+    // every read first: the move is then published in one synchronous
+    // transaction, its pointer rows, tree rows and pin together, so no
+    // reader sees one without the others and no crash keeps half of it
+    // (FIN-407)
+    let pointers = me.read_pointers(to, paths, sizes)?
+    let moved = Moved {
+        which: "$which",
+        to: to.clone(),
+        removed: diff.removed.map({ p => "$p" }),
+        upserts: diff.upserts.clone(),
+        pointers,
+        files: entries.len(),
+    }
+    let sql = me.sql()
+    fragment.cell.js.transaction_sync(me.raw, { => try moved.publish(sql) })?
+    me.event(
+        "git.refresh",
+        "$which: ${short(from)} → ${short(.Some(to.clone()))} (${entries.len()} files, ${paths.len()} changed)",
+        js.obj([("ref", shape.of(which)), ("from", shape.of(from)), ("to", shape.of(to)), ("changed", shape.of(seq.first_of(paths, 50)))]),
+    )
+    let removed = diff.removed.map({ p => "$p" })
+    PinMove { changed: true, to: .Some(to), paths, removed }
+}
+
+/// What follows a pin: the manifest from main, the code from live.
+/// Each records the commit it was read from, so a read that failed
+/// (code.storage down) is retried by the next refresh or poll even
+/// though the pin itself already moved.
+priv fn fragment.cell.fragment.FragmentCell.follow(me: fragment.cell.fragment.FragmentCell, which: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let done_key = fragment.cell.fragment.MetaKey.read_at(which)
+    let got = me.metas([fragment.cell.fragment.MetaKey.pin(which), done_key])?
+    let (pin, done) = (got[0].clone(), got[1].clone())
+    if done == pin {
+        return
+    }
+    match (which, pin) {
+        ("main", .Some(sha)) => {
+            let repo = me.must(fragment.cell.fragment.MetaKey.Repo)?
+            me.read_manifest(repo, sha)?
+            me.read_picture(repo, me.face_now()?.kind)?
+            me.show_picture()?
+        }
+        ("main", .None) => {
+            me.del_meta(fragment.cell.fragment.MetaKey.ManifestMain)?
+            me.read_picture("", me.face_now()?.kind)?
+            me.show_picture()?
+        }
+        (_, live) => {
+            me.install_code(live)?
+            me.search_fence()?
+            me.listed_fence()?
+        }
+    }
+    match pin {
+        .Some(sha) => me.set_meta(done_key, sha)?,
+        .None => me.del_meta(done_key)?,
+    }
+}
+
+/// Keeps `fragment.json` at main for `GET manifest`, and says when it
+/// asks for access the platform no longer takes from git.
+priv fn fragment.cell.fragment.FragmentCell.read_manifest(me: fragment.cell.fragment.FragmentCell, repo: str, sha: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.tree_row("main", "fragment.json")?.is_none() {
+        return me.del_meta(fragment.cell.fragment.MetaKey.ManifestMain)?
+    }
+    let .Some(bytes) = me.cs()?.read(repo, sha, "fragment.json", fragment.proto.limits.MANIFEST_MAX_BYTES)? else { return me.del_meta(fragment.cell.fragment.MetaKey.ManifestMain)? }
+    match (try js.parse_bytes(bytes)) {
+        .Ok(v) => me.set_meta(fragment.cell.fragment.MetaKey.ManifestMain, fragment.proto.canonical_json(v))?,
+        .Err(e) => {
+            me.del_meta(fragment.cell.fragment.MetaKey.ManifestMain)?
+            me.event("manifest.invalid", "fragment.json at main is not JSON: ${js.says(e)}", js.obj([("sha", shape.of(sha))]))
+            return
+        }
+    }
+    if (try fragment.core.manifest.parse(bytes)) is .Ok(m) {
+        if !m.ignored.is_empty() {
+            me.event(
+                "manifest.ignored",
+                "fragment.json's ${std.text.join(m.ignored, ", ")} no longer grant access: use `fragment members` and `fragment visibility`",
+                js.obj([("keys", shape.of(m.ignored))]),
+            )
+        }
+    }
+}
+
+/// The installed code's rows replaced (`store_installed`): an install
+/// that changes a declared channel's read role, or drops a channel,
+/// reopens every live socket (4001), each decided afresh as it
+/// reconnects and resuming from its cursor (live.rs), so a page refused
+/// a channel resubscribes as it may read it now. Any other install
+/// leaves them be.
+priv fn fragment.cell.fragment.FragmentCell.install_rows(me: fragment.cell.fragment.FragmentCell, code: Installed) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let before: Vec<Read> = me.typed("SELECT channel, read FROM code_channels", [])?
+    store_installed(me.sql(), code) catch { e => fail e.cell() }
+    if before.any({ r => code.channels.get(r.channel).map({ move d => d.read.as_str() }) != .Some(r.read.clone()) }) {
+        me.reopen_live("what this fragment's channels let you read changed: reconnect")
+    }
+}
+
+/// Installs the app from the live commit: `fragment.json` declares the
+/// operations and `app.mjs` is the code. A live commit without
+/// `app.mjs` has no app (its schedules go; pauses and breakers stay for
+/// the next code to judge), and keeps only its manifest's channels:
+/// people post to them with no app code at all. One with an invalid
+/// manifest keeps the last good code and records why.
+///
+/// A fragment on a blessed template runs the release's manifest (with
+/// its own face) and the release's code, when the template carries any
+/// (a chat's push), under the release's identity: a platform deploy
+/// that changes it is a fresh worker, as a new commit is. Its own repo
+/// carries no code: a live commit with any is refused, saying to fork.
+priv fn fragment.cell.fragment.FragmentCell.install_code(me: fragment.cell.fragment.FragmentCell, live: Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(sha) = live else {
+        me.exec("DELETE FROM code", [])?
+        // none installed, through the one path every install takes (so
+        // what was kept of a kind goes too: `newest`)
+        me.install_rows(Installed { operations: sorted.Map.new<str, fragment.proto.OpDecl>(), channels: sorted.Map.new<str, fragment.proto.ChannelDecl>(), triggers: [] })?
+        me.sync_schedules([])?
+        me.del_meta(fragment.cell.fragment.MetaKey.MetaLive)?
+        me.del_meta(fragment.cell.fragment.MetaKey.FilesLive)?
+        me.del_meta(fragment.cell.fragment.MetaKey.ImmutableLive)?
+        me.del_meta(fragment.cell.fragment.MetaKey.Blessed)?
+        me.del_meta(fragment.cell.fragment.MetaKey.CodeError)?
+        fragment.cell.js.abort_app_facet(me.raw, me.app_facet()?, "live is gone")?
+        return
+    }
+    let repo = me.must(fragment.cell.fragment.MetaKey.Repo)?
+    let cs = me.cs()?
+    let manifest = match me.tree_row("live", "fragment.json")? {
+        .None => fragment.core.manifest.Manifest.default(),
+        .Some(_) => {
+            let bytes = (cs.read(repo, sha, "fragment.json", fragment.proto.limits.MANIFEST_MAX_BYTES)? ?? Vec<u8>.new())
+            match (try fragment.core.manifest.parse(bytes)) {
+                .Ok(m) => m,
+                .Err(e) => return me.code_refused(sha, "fragment.json: $e")?,
+            }
+        }
+    }
+    me.install(manifest, .Some((cs, repo)), sha)?
+}
+
+/// A blessed fragment (`seed::Making::SeedsLater`) runs its template
+/// from the release until its first writer's seed lands its first
+/// commit: installed as live's will be, from the
+/// same `fragment.json` its seed commits (`blessed_manifest_bytes`),
+/// with no commit (`""`, as the code's sha and the status's repo say).
+/// The seed's own install, from live, replaces it.
+///
+/// Callers hold `self.plane`, as every install's do: an end of its life
+/// waits for it, and a seed's install from live (under the same lock)
+/// comes wholly before or after it. One that came before stands: this
+/// installs nothing over live.
+pub fn fragment.cell.fragment.FragmentCell.install_pending(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(which) = me.meta(fragment.cell.fragment.MetaKey.TemplatePending)? else { return }
+    if me.pin("live")?.is_some() {
+        return
+    }
+    let bytes = fragment.cell.publish.blessed_manifest_bytes(which)
+    let manifest = fragment.core.manifest.parse(bytes) catch { e => fail fragment.cell.error.CellError.host("the $which template's own fragment.json: $e") }
+    assert manifest.template == .Some(which) // a pending template's manifest names it
+    // test fleets: `hold-install` holds it here, its manifest read and
+    // its release's reads and writes still to come (bounded)
+    for _ in 0..TEST_HOLD_INSTALL_POLLS {
+        if !(me.cfg.test_hooks && me.test_hold_install.get().0) {
+            break
+        }
+        me.test_hold_install.set((true, true))
+        worker.Delay.from(std.time.millis(TEST_HOLD_INSTALL_POLL_MS.to_i64()))
+    }
+    me.test_hold_install.set((me.test_hold_install.get().0, false))
+    me.install(manifest, .None, "")?
+    // its page, the release's, wants its card as a deploy's live does
+    // (`interpret`): a brain's is shot before its first file
+    if me.page_version()? is .Some(version) {
+        if (try me.card_wanted(version)) is .Err(e) {
+            me.event("card.want-failed", e.message(), js.obj([("code", shape.of(e.code))]))
+        }
+    }
+}
+
+/// Installs `manifest`'s app, read at `sha` of `repo` (`None`: a
+/// blessed template before its repo, `install_pending`).
+priv fn fragment.cell.fragment.FragmentCell.install(me: fragment.cell.fragment.FragmentCell, manifest: fragment.core.manifest.Manifest, repo: Option<(fragment.cell.cs.Cs, str)>, sha: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // a blessed template's fragment runs the release's manifest, with its own face
+    let blessed = manifest.template.clone()
+    let manifest = match blessed {
+        .None => manifest,
+        .Some(t) => {
+            let on: Result<fragment.core.manifest.Manifest, base.Oops> = match fragment.cell.assets.blessed_manifest(me.env, t)? {
+                .Ok(b) => (try fragment.core.manifest.on_template(manifest, b)),
+                .Err(why) => .Err(why),
+            }
+            match on {
+                .Ok(m) => m,
+                .Err(why) => return me.code_refused(sha, "fragment.json: $why")?,
+            }
+        }
+    }
+    // and the release's code, never its own (forking makes code its own)
+    let code = match blessed {
+        .Some(t) => {
+            if me.tree_rows("live")?.map({ r => r.path.clone() }).find({ p => fragment.templates.blessed.is_code(p) }) is .Some(own) {
+                return me.code_refused(sha, "a fragment on the $t template carries no code of its own ($own): fork it to change its code")?
+            }
+            match (try fragment.templates.blessed.code_files(t)) {
+                .Ok(.Some(files)) => {
+                    let bytes = fragment.cell.assets.read_all(me.env, files)?
+                    match (try fragment.templates.blessed.code(t, seq.zip(files, bytes))) {
+                        .Ok(code) => Option<Code>.Some(Code.Release(code)),
+                        .Err(fault) => return me.code_refused(sha, "the $t template's code: ${fault.message()}")?,
+                    }
+                }
+                .Ok(.None) => Option<Code>.None,
+                .Err(fault) => return me.code_refused(sha, "the $t template's code: ${fault.message()}")?,
+            }
+        }
+        .None => me.tree_row("live", "app.mjs")?.map({ move _ => Code.Live }),
+    }
+    // the code's modules and identity, read before anything is written
+    let (source, modules, loader_id) = match code {
+        .None => (Option<str>.None, sorted.Map.new<str, str>(), ""),
+        .Some(.Release(c)) => (Option<str>.Some(c.source.clone()), c.modules.clone(), c.id.clone()),
+        .Some(.Live) => {
+            let (cs, repo) = base.must(repo.clone(), "code of its own is a commit's: a pending install is a blessed template's")
+            match me.read_live_code(cs, repo, sha)? {
+                .Ok((source, modules, id)) => (Option<str>.Some(source), modules, id),
+                .Err(why) => return me.code_refused(sha, why.says)?,
+            }
+        }
+    }
+    // an agent's avatar.png at main, read when it is one (one become an
+    // agent since main last moved included)
+    if manifest.kind() == fragment.proto.FragmentKind.Agent && repo is .Some((_, repo)) {
+        me.read_picture(repo, fragment.proto.FragmentKind.Agent)?
+    }
+    // Installed triggers start their runs in the step that installs, so
+    // the owner's standing (which blocks them past the overdraft) is
+    // read before it, and only when there are any.
+    let read_only = match manifest.triggers.any({ t => (t.on is .Installed(_)) }) {
+        true => me.read_only()?,
+        false => Option<fragment.proto.ledger.Why>.None,
+    }
+    // From here to the end nothing awaits, so what this install writes,
+    // the runs it starts, and the pin it follows (`follow`; a blessed
+    // one's release) commit as one: an install cut short leaves none of
+    // them and is done again whole, its runs started once.
+    match manifest.meta {
+        .Some(meta) => me.set_meta(fragment.cell.fragment.MetaKey.MetaLive, shape.text(meta))?,
+        .None => me.del_meta(fragment.cell.fragment.MetaKey.MetaLive)?,
+    }
+    match manifest.files {
+        .Some(files) => me.set_meta(fragment.cell.fragment.MetaKey.FilesLive, shape.text(files))?,
+        .None => me.del_meta(fragment.cell.fragment.MetaKey.FilesLive)?,
+    }
+    // with the commit they describe: served only beside its tree
+    // (site.rs `declared_immutable`)
+    match manifest.immutable.is_empty() {
+        false => {
+            let declared = fragment.core.site.Declared { commit: "$sha", paths: manifest.immutable.clone() }
+            me.set_meta(fragment.cell.fragment.MetaKey.ImmutableLive, shape.text(declared))?
+        }
+        true => me.del_meta(fragment.cell.fragment.MetaKey.ImmutableLive)?,
+    }
+    match blessed {
+        .Some(t) => me.set_meta(fragment.cell.fragment.MetaKey.Blessed, "$t@${base.must(fragment.templates.blessed.release(t), "a template whose manifest was read is blessed")}")?,
+        .None => me.del_meta(fragment.cell.fragment.MetaKey.Blessed)?,
+    }
+    // its kind is its code's; its title and role its own (docs/api.md, "An
+    // agent's name and picture"), a manifest's title a default taken by a
+    // face that has none; an agent's picture its avatar.png at main
+    // (`read_picture`), any other's its icon
+    if manifest.kind() != fragment.proto.FragmentKind.Agent {
+        me.del_meta(fragment.cell.fragment.MetaKey.Picture)?
+    }
+    let now = me.face_now()?
+    let shown = me.picture_shown(manifest.kind())?
+    me.face_is(manifest.kind(), base.either(now.title.clone(), manifest.title()), now.role, shown)?
+    // how its inbox knows a delivery, as its code says (InboxDecl)
+    match manifest.inbox {
+        .Some(i) => me.set_meta(fragment.cell.fragment.MetaKey.InboxSecret, i.stored())?,
+        .None => me.del_meta(fragment.cell.fragment.MetaKey.InboxSecret)?,
+    }
+    // a connector that installs other code (a fork, another template, none)
+    // is no door from then on, nor its owner's alone to edit (doors.rs),
+    // and keeps none of its secrets (Paul, 2026-10-31): what its owner set
+    // while it was theirs alone (its bot's token, its webhook's secret) is
+    // not the new code's, nor its editors', to send; nor what their Vault
+    // lent it (`Unmade`, jobs.rs `lent`)
+    if me.meta(fragment.cell.fragment.MetaKey.DoorTemplate)? is .Some(t) {
+        if fragment.core.door.blessed_template(loader_id) != Option<str>.Some(t.clone()) {
+            // its door, if a SimpleX one, ends by the alarm (ended.rs)
+            if me.own_door()? is .Some(own) {
+                let held = me.must(fragment.cell.fragment.MetaKey.CreatedAt)?
+                let life: i64 = (nums.read_i64(held) ?? fail fragment.cell.error.CellError.host("its life's CreatedAt is a number"))
+                me.door_ends(life, own)?
+            }
+            me.del_meta(fragment.cell.fragment.MetaKey.DoorTemplate)?
+            me.set_meta(fragment.cell.fragment.MetaKey.Unmade, "1")?
+            me.unbind_door("its code is no longer its connector's")?
+            let secrets = me.drop_secrets()?
+            me.event("door.unmade", "ran code that is not the $t connector's: never a door again, its secrets removed (${secrets.len()})", js.obj([("template", shape.of(t)), ("code", shape.of(loader_id)), ("secrets", shape.of(secrets))]))
+        }
+    }
+    let .Some(source) = source else {
+        me.exec("DELETE FROM code", [])?
+        // no operations to run, so nothing for a trigger to start
+        me.install_rows(Installed { operations: sorted.Map.new<str, fragment.proto.OpDecl>(), channels: manifest.channels.clone(), triggers: [] })?
+        me.sync_schedules([])?
+        me.del_meta(fragment.cell.fragment.MetaKey.CodeError)?
+        fragment.cell.js.abort_app_facet(me.raw, me.app_facet()?, "live has no app.mjs")?
+        let summary = "live ${short(.Some("$sha"))} has no app.mjs (${manifest.channels.len()} channels)"
+        me.event("code.none", summary, js.obj([("sha", shape.of(sha)), ("channels", shape.of(manifest.channels.keys()))]))
+        return
+    }
+    assert !loader_id.is_empty() // installed code has an identity
+    let module_count = modules.len()
+    // The code row and its tables, in one step: no await until they are all written.
+    me.exec(
+        "INSERT INTO code (id, sha, loader_id, source, cpu_ms, installed_at, modules) VALUES (1, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET sha = excluded.sha, loader_id = excluded.loader_id, source = excluded.source,
+           cpu_ms = excluded.cpu_ms, installed_at = excluded.installed_at, modules = excluded.modules",
+        [
+            sha.bound(),
+            loader_id.bound(),
+            source.bound(),
+            .Integer(fragment.proto.limits.APP_CPU_MS.to_i64()),
+            .Integer(fragment.cell.js.now_ms()),
+            shape.text(modules).bound(),
+        ],
+    )?
+    let installed = Installed { operations: manifest.operations.clone(), channels: manifest.channels.clone(), triggers: manifest.triggers.clone() }
+    me.install_rows(installed)?
+    me.sync_schedules(manifest.triggers)?
+    me.forget_undeclared_pauses()?
+    me.del_meta(fragment.cell.fragment.MetaKey.CodeError)?
+    fragment.cell.js.abort_app_facet(me.raw, me.app_facet()?, "new code from live")?
+    let from = match blessed {
+        .Some(t) => "the $t template's release ($loader_id), live ${short(.Some("$sha"))}",
+        .None => "live ${short(.Some("$sha"))}",
+    }
+    me.event(
+        "code.installed",
+        "app.mjs from $from (${manifest.operations.len()} operations, ${manifest.channels.len()} channels, ${manifest.triggers.len()} triggers, $module_count applib modules)",
+        js.obj([("sha", shape.of(sha)), ("code", shape.of(loader_id)), ("operations", shape.of(manifest.operations.keys()))]),
+    )
+    me.fire_installed(manifest.triggers, sha, loader_id, read_only)?
+}
+
+/// The live commit's `app.mjs` and `applib/` modules, and their
+/// identity (`app:<hash>`), or why they are not code the cell installs.
+priv fn fragment.cell.fragment.FragmentCell.read_live_code(me: fragment.cell.fragment.FragmentCell, cs: fragment.cell.cs.Cs, repo: str, sha: str) -> Result<(str, sorted.Map<str, str>, str), base.Oops> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let source = match (try cs.read(repo, sha, "app.mjs", fragment.proto.limits.SOURCE_MAX_BYTES)) {
+        .Ok(.Some(b)) => match (try base.utf8(b)) {
+            .Ok(s) => s,
+            .Err(_) => return .Err(base.oops("app.mjs is not UTF-8")),
+        },
+        .Ok(.None) => return .Err(base.oops("app.mjs vanished between the listing and the read")),
+        .Err(e) if e.code == fragment.proto.ErrorCode.TooLarge => return .Err(base.oops(e.message())),
+        .Err(e) => fail e,
+    }
+    // applib/: the modules app.mjs imports, read with it from the same commit
+    let libs: Vec<str> = me.tree_rows("live")?.map({ r => r.path.clone() }).filter({ p => p.starts_with("applib/") && fragment.templates.blessed.is_code(p) })
+    if libs.len() > fragment.proto.limits.APPLIB_FILES_MAX {
+        return .Err(base.oops("applib/ has ${libs.len()} modules; the limit is ${fragment.proto.limits.APPLIB_FILES_MAX}"))
+    }
+    let modules = sorted.Map.new<str, str>()
+    let total = source.len()
+    // the app's own modules; the platform code joins the id when it is
+    // loaded (ops.rs `facet`), since a cell deploy changes it, not this
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(b"app.js\0")
+    hasher.update(base.bytes(source))
+    for path in libs {
+        let room = fragment.proto.limits.APP_MODULES_MAX_BYTES.saturating_sub(total)
+        let text = match (try cs.read(repo, sha, path, room)) {
+            .Ok(.Some(b)) => match (try base.utf8(b)) {
+                .Ok(t) => t,
+                .Err(_) => return .Err(base.oops("$path is not UTF-8")),
+            },
+            .Ok(.None) => return .Err(base.oops("$path vanished between the listing and the read")),
+            .Err(e) if e.code == fragment.proto.ErrorCode.TooLarge => return .Err(base.oops("app.mjs and applib/ are over ${fragment.proto.limits.APP_MODULES_MAX_BYTES} bytes")),
+            .Err(e) => fail e,
+        }
+        total += text.len()
+        hasher.update(b"\0")
+        hasher.update(base.bytes(path))
+        hasher.update(b"\0")
+        hasher.update(base.bytes(text))
+        let _ = modules.insert(path.clone(), text)
+    }
+    .Ok((source, modules, "app:${std.enc.hex_str(hasher.finish())}"))
+}
+
+/// An agent's picture as its lists show it (its `avatar.png` at main,
+/// as `read_picture` kept it), any other's its icon (icon.rs).
+pub fn fragment.cell.fragment.FragmentCell.picture_shown(me: fragment.cell.fragment.FragmentCell, kind: fragment.proto.FragmentKind) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if kind != fragment.proto.FragmentKind.Agent {
+        return me.icon_shown(kind)?
+    }
+    let .Some(stored) = me.meta(fragment.cell.fragment.MetaKey.Picture)? else { return .None }
+    let sha = (seq.first(stored.split(" ")) ?? "")
+    .Some(fragment.core.face.picture_path(me.must(fragment.cell.fragment.MetaKey.Npub)?, sha))
+}
+
+/// An agent's picture: its `avatar.png` at main (`face::AGENT_PICTURE`),
+/// checked as a write of it is (docs/api.md, "An agent's name and
+/// picture"), read as main moves and at an agent's install, so it shows
+/// with no deploy, and only when the file changed since it was kept
+/// (`MetaKey::Picture`: `<sha256> <type> <commit>`, the commit that
+/// last changed it, where its bytes are served from: runs_on.rs
+/// `picture`). One gone, or one that is no picture (a sync's: the files
+/// route refuses one), is none. Read only of an agent (`kind`): any
+/// other fragment's install lets it go.
+priv fn fragment.cell.fragment.FragmentCell.read_picture(me: fragment.cell.fragment.FragmentCell, repo: str, kind: fragment.proto.FragmentKind) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let path = fragment.core.face.AGENT_PICTURE
+    if kind != fragment.proto.FragmentKind.Agent {
+        return
+    }
+    let row = me.tree_row("main", path)?
+    let kept = me.meta(fragment.cell.fragment.MetaKey.Picture)?
+    if row.clone().map({ move r => r.last_commit }) == kept.and_then({ move k => seq.last(k.split(" ")) }) {
+        return
+    }
+    let picture = match row {
+        .None => Option<str>.None,
+        .Some(row) => {
+            // a blob's pointer (1 MiB and up), or a file past the limit, is too large unread
+            let pointed = seq.first(me.rows("SELECT size FROM pointers WHERE ref = 'main' AND path = ?", [path.bound()])?).and_then({ move r => js.at(r, "size").as_u64() })
+            let size = (pointed ?? row.size)
+            let bytes = match pointed.is_none() && size <= fragment.proto.limits.PICTURE_MAX_BYTES {
+                true => (me.cs()?.read(repo, row.last_commit, path, fragment.proto.limits.PICTURE_MAX_BYTES)? ?? Vec<u8>.new()),
+                false => Vec<u8>.new(),
+            }
+            match (try fragment.core.face.check_picture(bytes)) {
+                .Ok(mime) => Option<str>.Some("${std.enc.hex_str(std.crypto.sha256(bytes))} $mime ${row.last_commit}"),
+                .Err(r) => {
+                    let why = if bytes.is_empty() { fragment.core.face.Refused.TooLarge(size).message(path) } else { r.message(path) }
+                    me.event("picture.refused", "$why: it has no picture", js.obj([("commit", shape.of(row.last_commit))]))
+                    Option<str>.None
+                }
+            }
+        }
+    }
+    match picture {
+        .Some(p) => me.set_meta(fragment.cell.fragment.MetaKey.Picture, p)?,
+        .None => me.del_meta(fragment.cell.fragment.MetaKey.Picture)?,
+    }
+}
+
+/// Its face shows its picture as kept now (`picture_shown`).
+priv fn fragment.cell.fragment.FragmentCell.show_picture(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = me.face_now()?
+    me.face_is(now.kind, now.title, now.role, me.picture_shown(now.kind)?)?
+}
+
+/// The marked reads of the manifest kept (`TITLE_READS_MAX`): `[mark, title]` each.
+priv fn fragment.cell.fragment.FragmentCell.title_reads(me: fragment.cell.fragment.FragmentCell) -> Vec<std.json.Value> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let kept = me.meta(fragment.cell.fragment.MetaKey.TitleRead)?
+    kept.and_then({ move r => (try js.parse(r)).ok() }).and_then({ move v => js.array(v) }) ?? Vec<std.json.Value>.new()
+}
+
+/// A mark for an editor's read of its manifest that showed `title`
+/// (`""`: none), kept with it (`MetaKey::TitleRead`, the newest
+/// `TITLE_READS_MAX`).
+priv fn fragment.cell.fragment.FragmentCell.title_read(me: fragment.cell.fragment.FragmentCell, title: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let mark = fragment.cell.js.random_hex(8)
+    let reads = me.title_reads()?
+    reads.push(js.list([shape.of(mark), shape.of(title)]))
+    let from = reads.len().saturating_sub(TITLE_READS_MAX)
+    me.set_meta(fragment.cell.fragment.MetaKey.TitleRead, shape.text(js.list(reads[from..].to_vec())))?
+    mark
+}
+
+/// Whether a write of `fragment.json` names a mark `GET manifest` gave
+/// (`title_read`) whose read is stale: its face renamed since it
+/// showed. Such an older CLI's rename is refused before anything of it
+/// is committed (its job too: publish.rs `write_files_api`).
+pub fn fragment.cell.fragment.FragmentCell.title_read_stale(me: fragment.cell.fragment.FragmentCell, bytes: [u8]) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Ok(v) = try js.parse_bytes(bytes) else { return false }
+    let .Some(mark) = js.at(js.at(v, "meta"), TITLE_READ).as_str() else { return false }
+    let reads = me.title_reads()?
+    let .Some(read) = seq.find(reads, { r => js.nth(r, 0).as_str() == .Some(mark.clone()) }) else { return false }
+    (me.face_now()?.title ?? "") != (js.nth(read, 1).as_str() ?? "")
+}
+
+/// A write of `fragment.json` naming a mark `GET manifest` gave
+/// (`title_read`), its title another than the one that read showed: an
+/// older CLI renaming it (`fragment rename`, `fragment agent --name`;
+/// the debt ledger), whether or not git's bytes changed (a title git
+/// holds already included). Taken as its title while its face is still
+/// the one shown (a rename since wins); each mark is taken once, so the
+/// same write again, a deploy, or the file written as git holds it
+/// renames nothing. Whether it renamed it.
+pub fn fragment.cell.fragment.FragmentCell.title_from_read(me: fragment.cell.fragment.FragmentCell, bytes: [u8], by: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Ok(v) = try js.parse_bytes(bytes) else { return false }
+    let .Some(mark) = js.at(js.at(v, "meta"), TITLE_READ).as_str() else { return false }
+    let reads = me.title_reads()?
+    let .Some(at) = reads.find_index({ r => js.nth(r, 0).as_str() == .Some(mark.clone()) }) else { return false }
+    let shown = (js.nth(base.sure((try reads.remove(at)), "a place just found"), 1).as_str() ?? "")
+    me.set_meta(fragment.cell.fragment.MetaKey.TitleRead, shape.text(js.list(reads)))?
+    let .Some(title) = js.at(js.at(v, "meta"), "title").as_str().map({ move x => base.trim(x) }).filter({ t => (try fragment.core.face.change(.Some(t.clone()), .None, false)).is_ok() }) else { return false }
+    let now = me.face_now()?
+    if title == shown || (now.title ?? "") != shown {
+        return false
+    }
+    me.face_is(now.kind, .Some(title.clone()), now.role, now.picture)?
+    me.event("face.changed", "its name is ${base.quoted(title)}, as an older CLI wrote it", js.obj([("title", shape.of(title)), ("by", shape.of(by)), ("from", js.text("fragment.json"))]))
+    true
+}
+
+priv fn fragment.cell.fragment.FragmentCell.code_refused(me: fragment.cell.fragment.FragmentCell, sha: str, why: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // live's tree is the refused commit's: the last install's kept paths
+    // describe another (its commit's, which the serving path compares too)
+    me.del_meta(fragment.cell.fragment.MetaKey.ImmutableLive)?
+    me.set_meta(fragment.cell.fragment.MetaKey.CodeError, "live ${short(.Some("$sha"))}: $why")?
+    me.event("code.refused", "live ${short(.Some("$sha"))} not installed: $why", js.obj([("sha", shape.of(sha))]))
+}
+
+/// Whether this fragment runs an older release of its blessed template
+/// than the one this build serves (the platform deployed since): one
+/// meta read, against the hash the build made.
+priv fn fragment.cell.fragment.FragmentCell.blessed_stale(me: fragment.cell.fragment.FragmentCell) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(installed) = me.meta(fragment.cell.fragment.MetaKey.Blessed)? else { return false }
+    let (t, release) = (base.split_once(installed, "@") ?? (installed, ""))
+    fragment.templates.blessed.release(t) != .Some(release)
+}
+
+/// A blessed fragment installed from an older release of its template
+/// installs live again, from the release it now serves: one deploy of
+/// the platform updates every chat, its manifest and its code, at its
+/// next request (fragment.rs `route`); one no one uses waits. Asked
+/// again under the plane's lock (a request beside it may have
+/// installed it meanwhile), of the pin live is at then.
+pub fn fragment.cell.fragment.FragmentCell.blessed_current(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !me.blessed_stale()? {
+        return
+    }
+    if !me.blessed_again()? {
+        return
+    }
+    // the release's cron triggers, if it declares any, are due from now
+    me.schedule()?
+}
+
+/// Installs its template from the release again, the plane held; false
+/// when another did meanwhile.
+priv fn fragment.cell.fragment.FragmentCell.blessed_again(me: fragment.cell.fragment.FragmentCell) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let held = me.plane.lock()
+    defer held.release()
+    if !me.blessed_stale()? {
+        return false
+    }
+    match me.meta(fragment.cell.fragment.MetaKey.PinLive)? {
+        .Some(live) => me.install_code(.Some(live))?,
+        // before its first file's deploy (`seed::Making::SeedsLater`): its template from the release again
+        .None => if me.stage()?.waits_template() { me.install_pending()? } else { me.install_code(.None)? },
+    }
+    me.search_fence()?
+    me.listed_fence()?
+    true
+}
+
+/// Refreshes pins; a move of main notifies the change feed and starts
+/// the runs its file triggers name. A move of live wants its preview
+/// card, shot later from the alarm (card.rs), and so does main's first
+/// move after live's shot (its content changed under the card).
+pub fn fragment.cell.fragment.FragmentCell.interpret(me: fragment.cell.fragment.FragmentCell, refs: [str]) -> Vec<(str, PinMove)> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let out = me.interpret_locked(refs)?
+    // the file triggers' runs, and the alarm for newly installed schedules
+    me.later()
+    for (which, moved) in out {
+        // a move of live wants its preview card, which the alarm shoots (card.rs)
+        if moved.changed && which == "live" && moved.to is .Some(live) {
+            if (try me.card_wanted(live)) is .Err(e) {
+                me.event("card.want-failed", e.message(), js.obj([("code", shape.of(e.code))]))
+            }
+        }
+        // main moved under live's card: its first change since the shot is shot (card.rs)
+        if moved.changed && which == "main" {
+            if (try me.card_content_moved()) is .Err(e) {
+                me.event("card.want-failed", e.message(), js.obj([("code", shape.of(e.code))]))
+            }
+        }
+    }
+    me.schedule()?
+    out
+}
+
+priv fn fragment.cell.fragment.FragmentCell.interpret_locked(me: fragment.cell.fragment.FragmentCell, refs: [str]) -> Vec<(str, PinMove)> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let held = me.plane.lock()
+    defer held.release()
+    // A move of main starts its file triggers' runs in the turn its pin
+    // moves, so the owner's standing (which blocks them past the
+    // overdraft) is read before, and only when there are any.
+    let read_only = match seq.has(refs, "main") && me.triggers()?.any({ t => (t.on is .Files(_)) }) {
+        true => me.read_only()?,
+        false => Option<fragment.proto.ledger.Why>.None,
+    }
+    let out = Vec<(str, PinMove)>.new()
+    for which in refs {
+        let moved = me.refresh_pin(which)?
+        if which == "main" && moved.changed {
+            me.broadcast_change(moved.to, moved.paths)
+            // an agent's settings moved: its computer's guest reads them
+            // again (told in the pin's turn, so no failure after it is lost)
+            if moved.paths.any({ p => p == fragment.cell.runs_on.AGENT_JSON }) {
+                me.agent_json_moved()
+            }
+            let depth = me.commit_depth(moved.to)?
+            me.fire_files(moved.to, moved.paths, depth, read_only)?
+            me.search_forget(moved.removed)?
+        }
+        me.follow(which)?
+        out.push(("$which", moved))
+    }
+    out
+}
+
+/// Pins the fragment never read (a branch a writer moved at
+/// code.storage itself, with a storage token) are fetched on the first
+/// request, once: after that, a
+/// branch that is still absent is left to `refresh` and the poll
+/// backstop, so a fragment with nothing deployed (or with data only)
+/// asks code.storage nothing, and takes no plane lock, per request. A
+/// check that fails is not recorded, so the next request asks again.
+/// `facts` follows what moved.
+pub fn fragment.cell.fragment.FragmentCell.ensure_pins(me: fragment.cell.fragment.FragmentCell, mut facts: fragment.cell.fragment.Facts) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // its template still to land: only its seed moves its pins (every
+    // writer waits for it: `repo_ready`), so nothing is asked of
+    // code.storage, whose outage then leaves a chat serving its
+    // template from the release (`install_pending`), repo made or not;
+    // asked once the seed has landed
+    if facts.pins_checked || me.stage()?.waits_template() {
+        return
+    }
+    let missing: Vec<str> = seq.keep(REFS, { w => facts.pin(w).is_none() })
+    if !missing.is_empty() {
+        for (which, moved) in me.interpret(missing)? {
+            facts.set_pin(which, moved.to)
+        }
+    }
+    me.set_meta(fragment.cell.fragment.MetaKey.PinsCheckedAt, "${fragment.cell.js.now_ms()}")?
+    facts.pins_checked = true
+}
+
+priv fn fragment.cell.fragment.FragmentCell.broadcast_change(me: fragment.cell.fragment.FragmentCell, sha: Option<str>, paths: [str]) needs { worker.Host } {
+    let frame = "${shape.text(js.obj([("type", js.text("changed")), ("ref", js.text("main")), ("sha", shape.of(sha)), ("paths", shape.of(seq.first_of(paths, 200)))]))}"
+    for ws in me.state.get_websockets_with_tag("watch") {
+        let _ = try ws.send_with_str(frame)
+    }
+}
+
+/// The backstop for a push no one announced and a follow that failed,
+/// from the alarm's pass while the pins may lag the repo: every other
+/// move was followed when it was made or refreshed, so a quiet pass
+/// asks code.storage nothing.
+pub fn fragment.cell.fragment.FragmentCell.poll(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    let polled: Result<Vec<(str, PinMove)>, fragment.cell.error.CellError> = match (try me.stage()) {
+        // its template still to land: only its seed moves its pins
+        // (`ensure_pins`), and a branch there now is a deleted life's,
+        // its repo kept (fragment_core::seed)
+        .Ok(stage) if stage.waits_template() => return,
+        .Ok(_) => try me.interpret(REFS),
+        .Err(e) => Result<Vec<(str, PinMove)>, fragment.cell.error.CellError>.Err(e.clone()),
+    }
+    if polled is .Err(e) {
+        me.event("git.poll-failed", e.message(), js.obj([("code", shape.of(e.code))]))
+    }
+}
+
+/// Whether the fragment's next pass (its housekeeping, and the poll
+/// backstop) comes within the poll interval rather than a day after the
+/// last: the pins may lag the repo (`pins_may_lag`), a run is in flight
+/// (each pass checks it against its Workflow), or a template the
+/// release does not run is still to land (each pass tries again:
+/// `Stage::alarm_seeds`). The rest of the alarm's work has due times of
+/// its own. A fragment nothing touches (a chat, from its first day) is
+/// woken once a day, and asks code.storage nothing.
+pub fn fragment.cell.fragment.FragmentCell.busy(me: fragment.cell.fragment.FragmentCell) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let running = me.count("SELECT EXISTS (SELECT 1 FROM runs WHERE status = 'running') AS n")? != 0
+    me.pins_may_lag()? || me.stage()?.alarm_seeds() || running
+}
+
+/// Whether the pins may lag the repo: in the last day a storage token
+/// was minted for it (its holder pushes when they like, and may not
+/// refresh after), or a move the cell made failed to follow.
+pub fn fragment.cell.fragment.FragmentCell.pins_may_lag(me: fragment.cell.fragment.FragmentCell) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let at = me.meta(fragment.cell.fragment.MetaKey.OutsideAt)?.and_then({ move at => nums.read_i64(at) })
+    (at is .Some(at) && fragment.cell.js.now_ms() - at < MAY_LAG_MS)
+}
+
+/// The pins may lag the repo from now: for the next day the poll
+/// backstop follows whatever moved, within its interval (`busy`).
+pub fn fragment.cell.fragment.FragmentCell.may_lag(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.set_meta(fragment.cell.fragment.MetaKey.OutsideAt, "${fragment.cell.js.now_ms()}")?
+    me.schedule()?
+}
+
+/// `POST /api/refresh`: `refs` read again (the one its writer moved,
+/// or both), their moves taken before it answers. Its template still to
+/// land, that lands first, as for any writer (`repo_ready`): till then
+/// nothing this life wrote is there, and a branch there is a deleted
+/// life's, its repo kept, which pinned would be served as this one's.
+pub fn fragment.cell.fragment.FragmentCell.refresh(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, refs: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Editor)?
+    me.repo_ready()?
+    let moved = me.interpret(refs)?
+    let refs: sorted.Map<str, std.json.Value> = sorted.Map.of(moved
+        .map({ pair => let (which, m) = pair;
+            let v = match m.to {
+                .Some(pin) => js.obj([("pin", shape.of(pin)), ("moved", shape.of(m.changed))]),
+                .None => js.obj([("absent", js.yes(true))]),
+            }
+            (which.clone(), v)
+        }))
+    fragment.cell.json_response.json_response(js.obj([("ok", js.yes(true)), ("refs", shape.of(refs))]))?
+}
+
+/// `GET /api/storage-token`: a token that writes the repo (an editor
+/// and up), or with `?access=read` one that only reads it (viewer and
+/// up). Either reads the repo's whole history, not only main's files,
+/// so it is decided by membership (`permit::Action::Repo`): a visibility
+/// floor, a share link, or an agent of theirs that is in lends none.
+pub fn fragment.cell.fragment.FragmentCell.storage_token(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, asked: fragment.proto.StorageAccess) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let write = asked == fragment.proto.StorageAccess.Write
+    let needs = if write { fragment.proto.Role.Editor } else { fragment.proto.Role.Viewer }
+    // a share link counts for nothing here, and a public fragment's
+    // floor is below a viewer's
+    fragment.cell.fragment.decide(me.facts()?.visibility, me.standing(caller, false)?, fragment.core.permit.Action.Repo(needs))?
+    let life = me.life()?
+    if write {
+        // its token writes the repo: a deploy's first step
+        me.writable()?
+    }
+    // let in to this life: one ended while its ledger was asked is not its
+    me.same_life(life, "while its ledger was asked")?
+
+    let who = me.caller_id(caller)?
+    if write {
+        me.stamp_others(who, caller.signed.clone().and_then({ move s => s.acting_for }))?
+    }
+    // its template still to land: its seed lands it first (`repo_ready`),
+    // so the token's holder reads and pushes on top of it
+    let repo = me.repo_ready()?
+    let token = me.cs()?.storage_token(repo, who, write)?
+    let scopes = if write { "git:read+git:write" } else { "git:read" }
+    me.event(
+        "storage-token.minted",
+        "${fragment.core.npub.display(who)} → repo $repo, $scopes, ${fragment.proto.limits.STORAGE_TOKEN_TTL_S}s",
+        js.obj([
+            ("actor", shape.of(fragment.core.npub.display(who))),
+            ("key", shape.of(caller.key().map({ move x => fragment.core.npub.display(x) }))),
+            ("repo", shape.of(repo)),
+            ("expiresAt", shape.of(token.expires_at)),
+            ("write", shape.of(write)),
+        ]),
+    )
+    if write {
+        // its holder may push when they like, and not refresh after
+        me.may_lag()?
+    }
+    fragment.cell.json_response.json_response(token)?
+}
+
+/// `GET manifest`: main's `fragment.json`, its `meta.title` its face's
+/// (when it has one), and to an editor a mark of the read
+/// (`title_read`): what an older CLI reads, changes and writes back to
+/// rename it (`title_from_read`; the debt ledger). A blessed fragment
+/// before its first file answers the one its seed will commit
+/// (`blessed_manifest_bytes`), so such a write is that first file.
+pub fn fragment.cell.fragment.FragmentCell.manifest(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let role = me.require(caller, false, fragment.proto.Role.Viewer)?
+    let (main, pending) = (me.meta(fragment.cell.fragment.MetaKey.ManifestMain)?, me.meta(fragment.cell.fragment.MetaKey.TemplatePending)?)
+    // a blessed template's alone: a copied one's first commit is its own files
+    let blessed = main.is_none() && pending is .Some(which) && me.pin("main")?.is_none() && fragment.templates.blessed.template(which).is_some()
+    let manifest = match (main, pending) {
+        (.Some(text), _) => js.parse(text) catch { e => fail fragment.cell.error.CellError.host(js.says(e)) },
+        (.None, .Some(which)) if blessed => {
+            js.parse_bytes(fragment.cell.publish.blessed_manifest_bytes(which)) catch { e => fail fragment.cell.error.CellError.host(js.says(e)) }
+        }
+        _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "main has no fragment.json"),
+    }
+    let title = me.face_now()?.title
+    let mark = match role >= fragment.proto.Role.Editor {
+        true => Option<str>.Some(me.title_read(title ?? "")?),
+        false => Option<str>.None,
+    }
+    if manifest.is_object() {
+        let meta = js.at(manifest, "meta").clone()
+        if !meta.is_object() {
+            meta = js.obj([])
+        }
+        if title is .Some(title) {
+            js.put(mut meta, "title", shape.of(title))
+        }
+        if mark is .Some(mark) {
+            js.put(mut meta, TITLE_READ, shape.of(mark))
+        }
+        js.put(mut manifest, "meta", meta)
+    }
+    fragment.cell.json_response.json_response(manifest)?
+}
+
+pub fn fragment.cell.fragment.FragmentCell.files(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let facts = me.facts()?
+    me.admit(facts, caller, false, fragment.proto.Role.Viewer)?
+    me.ensure_pins(mut facts)?
+    let blobs = me.pointers_at("main")?
+    let rows = me.tree_rows("main")?
+    let release = me.release_data(sorted.Set.of(rows.map({ r => r.path.clone() })))?
+    let files: Vec<std.json.Value> = (rows
+        .map({ r =>
+            let f = js.obj([
+                ("path", shape.of(r.path)),
+                ("size", shape.of(r.size)),
+                ("mode", shape.of(r.mode)),
+                ("lastCommitSha", shape.of(r.last_commit)),
+                ("machinery", shape.of(fragment.core.site.is_machinery(r.path))),
+            ])
+            // a pointer's bytes: their size, and the blob that holds them
+            if blobs.get(r.path) is .Some((sha, size)) {
+                js.put(mut f, "size", shape.of(size))
+                js.put(mut f, "blob", js.yes(true))
+                js.put(mut f, "sha256", shape.of(sha))
+            }
+            f
+        }))
+    // a blessed template's data, beneath the fragment's own files (decision 40)
+    files.append_cloned(release.map({ d => js.obj([
+        ("path", shape.of(d.path)),
+        ("size", shape.of(d.size)),
+        ("mode", js.text("100644")),
+        ("lastCommitSha", shape.of(fragment.templates.blessed.data_version(d))),
+        ("machinery", js.yes(false)),
+        ("release", js.yes(true)),
+    ])
+    }))
+    // each path once (`release_data` leaves out the fragment's own), so no order of equals to keep
+    files.sort_unstable_by({ a, b => (js.at(a, "path").as_str() ?? "").cmp(js.at(b, "path").as_str() ?? "") })
+    fragment.cell.json_response.json_response(js.obj([("ref", shape.of(facts.pin_main)), ("files", shape.of(files))]))?
+}
+
+/// The data of the blessed template live runs (blessed.rs `data`), less
+/// the paths the fragment holds of its own (`own`): a fragment on the
+/// template lists and reads it from the release, so one deploy of the
+/// platform updates every one of them, and a file of its own at the same
+/// path wins over the release's.
+pub fn fragment.cell.fragment.FragmentCell.release_data(me: fragment.cell.fragment.FragmentCell, own: sorted.Set<str>) -> Vec<fragment.templates.File> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(installed) = me.meta(fragment.cell.fragment.MetaKey.Blessed)? else { return [] }
+    let template = base.split_once(installed, "@").map_or(installed, { move pair => let (t, _) = pair; t })
+    fragment.templates.blessed.data(template).filter({ d => !own.contains(d.path) })
+}
+
+/// One data file of the blessed template live runs, when the fragment
+/// holds no file of its own at `path`.
+pub fn fragment.cell.fragment.FragmentCell.release_file(me: fragment.cell.fragment.FragmentCell, path: str) -> Option<fragment.templates.File> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(installed) = me.meta(fragment.cell.fragment.MetaKey.Blessed)? else { return .None }
+    let template = base.split_once(installed, "@").map_or(installed, { move pair => let (t, _) = pair; t })
+    fragment.templates.blessed.data_file(template, path)
+}
+
+/// The icon of the blessed template live runs (blessed.rs `icon`), when
+/// it carries one: the fragment's own, until it has one of its own.
+pub fn fragment.cell.fragment.FragmentCell.release_icon(me: fragment.cell.fragment.FragmentCell) -> Option<fragment.templates.File> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(installed) = me.meta(fragment.cell.fragment.MetaKey.Blessed)? else { return .None }
+    let template = base.split_once(installed, "@").map_or(installed, { move pair => let (t, _) = pair; t })
+    fragment.templates.blessed.icon(template)
+}
+
+/// A release's data file as a file route answers one, its bytes
+/// streamed from the release's Static Assets (a HEAD reads none).
+pub fn fragment.cell.fragment.FragmentCell.release_response(me: fragment.cell.fragment.FragmentCell, d: fragment.templates.File, head: bool) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let headers = worker.Headers.new()
+    headers.set("content-type", fragment.core.site.mime_for_path(d.path)) catch { e => fail e.cell() }
+    headers.set("cache-control", "no-store") catch { e => fail e.cell() }
+    headers.set("x-fragment-ref", fragment.templates.blessed.data_version(d)) catch { e => fail e.cell() }
+    if head {
+        headers.set("content-length", "${d.size}") catch { e => fail e.cell() }
+        return (worker.Response.empty() catch { e => fail e.cell() }).with_headers(headers)
+    }
+    fragment.cell.assets.body(me.env, d, headers)?
+}
+
+/// Streams a file from a pin (`main` for the API, `live` for the site);
+/// a pointer's bytes come from the blob store. Only a file of a
+/// pointer's size can be one, so only those look for a pointer row.
+pub fn fragment.cell.fragment.FragmentCell.stream_file(me: fragment.cell.fragment.FragmentCell, facts: fragment.cell.fragment.Facts, which: str, row: TreeRow, range: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if fragment.cell.blobs.maybe_pointer(row.size) {
+        if me.serve_pointer(which, row.path, range)? is .Some(resp) {
+            return resp
+        }
+    }
+    me.stream_git(facts, which, row.path)?
+}
+
+/// Streams a file's bytes from git at a pin.
+pub fn fragment.cell.fragment.FragmentCell.stream_git(me: fragment.cell.fragment.FragmentCell, facts: fragment.cell.fragment.Facts, which: str, path: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let pin = (facts.pin(which) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no $which pin yet"))
+    let repo = base.must(facts.repo.clone(), "a pin is a commit of a repo made")
+    let upstream = me.cs()?.stream(repo, pin, path)?
+    let headers = worker.Headers.new()
+    headers.set("content-type", fragment.core.site.mime_for_path(path)) catch { e => fail e.cell() }
+    headers.set("x-fragment-ref", pin) catch { e => fail e.cell() }
+    if (try upstream.headers().get("content-length")) is .Ok(.Some(len)) {
+        headers.set("content-length", len) catch { e => fail e.cell() }
+    }
+    (worker.Response.from_body(upstream.into_body()) catch { e => fail e.cell() }).with_headers(headers)
+}
+
+pub fn fragment.cell.fragment.FragmentCell.file(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, path: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let facts = me.facts()?
+    me.admit(facts, caller, false, fragment.proto.Role.Viewer)?
+    if !fragment.proto.valid_repo_path(path) {
+        fail fragment.cell.error.CellError.invalid("path must be a relative repo path")
+    }
+    me.ensure_pins(mut facts)?
+    let .Some(row) = me.tree_row("main", path)? else {
+        // beneath its own files, its blessed template's data (decision 40)
+        if me.release_file(path)? is .Some(d) {
+            return me.release_response(d, false)?
+        }
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no file $path at main")
+    }
+    let resp = me.stream_file(facts, "main", row, .None)?
+    resp.headers_mut().set("cache-control", "no-store") catch { e => fail e.cell() }
+    resp
+}
+
+/// The installed operations (from the live commit); none without code.
+pub fn fragment.cell.fragment.FragmentCell.operations(me: fragment.cell.fragment.FragmentCell) -> sorted.Map<str, fragment.proto.OpDecl> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let out = sorted.Map.new<str, fragment.proto.OpDecl>()
+    for row in me.typed<OpRow>("$OPS ORDER BY o.op", [])? {
+        let (op, decl) = op_decl(row)?
+        let _ = out.insert(op, decl)
+    }
+    out
+}
+
+/// The declared operation, or why there is none: no code, or no such
+/// operation in it. One keyed read, whatever the manifest holds.
+pub fn fragment.cell.fragment.FragmentCell.declared(me: fragment.cell.fragment.FragmentCell, op: str) -> fragment.proto.OpDecl needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows: Vec<Found> = me.typed(
+        "SELECT o.op, o.kind, o.role, o.input, o.ephemeral, d.description FROM code c LEFT JOIN code_ops o ON o.op = ?
+         LEFT JOIN code_op_descriptions d ON d.op = o.op WHERE c.id = 1",
+        [op.bound()],
+    )?
+    let .Some(found) = seq.first(rows) else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NoCode, "the live commit has no app.mjs (deploy one)")
+    }
+    match (found.op, found.kind, found.role, found.ephemeral) {
+        (.Some(op), .Some(kind), .Some(role), .Some(ephemeral)) => op_decl(OpRow { op, kind, role, input: found.input, ephemeral, description: found.description })?.1,
+        (.None, .None, .None, .None) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UnknownOperation, "no operation named ${base.quoted(op)}"),
+        _ => fail stored("operation $op", "a partial row"),
+    }
+}
+
+/// The app channels the live code declares.
+pub fn fragment.cell.fragment.FragmentCell.declared_channels(me: fragment.cell.fragment.FragmentCell) -> sorted.Map<str, fragment.proto.ChannelDecl> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let out = sorted.Map.new<str, fragment.proto.ChannelDecl>()
+    for row in me.typed<ChannelRow>("$CHANNELS ORDER BY c.channel", [])? {
+        let (channel, decl) = channel_decl(row)?
+        let _ = out.insert(channel, decl)
+    }
+    out
+}
+
+/// The names of the app channels the live code declares, and nothing
+/// else of them (what a call's meta tells the app).
+pub fn fragment.cell.fragment.FragmentCell.declared_channel_names(me: fragment.cell.fragment.FragmentCell) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.typed<Name>("SELECT channel FROM code_channels ORDER BY channel", [])?.map({ n => n.channel.clone() })
+}
+
+/// An app channel the live code declares (who reads it, who may post
+/// to it, and of what kind); `None` when it declares no such channel.
+pub fn fragment.cell.fragment.FragmentCell.declared_channel(me: fragment.cell.fragment.FragmentCell, channel: str) -> Option<fragment.proto.ChannelDecl> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows: Vec<ChannelRow> = me.typed("$CHANNELS WHERE c.channel = ?", [channel.bound()])?
+    match seq.first(rows) {
+        .Some(row) => .Some(channel_decl(row)?.1),
+        .None => .None,
+    }
+}
+
+/// The installed triggers this release knows, in their manifest's order.
+pub fn fragment.cell.fragment.FragmentCell.triggers(me: fragment.cell.fragment.FragmentCell) -> Vec<fragment.proto.TriggerDecl> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows: Vec<TriggerRow> = me.typed("SELECT idx, kind, target, run, from_kind FROM code_triggers ORDER BY idx", [])?
+    // each trigger's kinds of record, in their manifest's order: bounded,
+    // `TRIGGER_KINDS_MAX` a trigger of `TRIGGERS_MAX`
+    let kinds_of: sorted.Map<i64, Vec<str>> = sorted.Map.new<i64, Vec<str>>()
+    for k in me.typed<TriggerKindRow>("SELECT idx, n, kind FROM code_trigger_kinds ORDER BY idx, n", [])? {
+        if !rows.any({ r => r.idx == k.idx }) {
+            fail stored("trigger ${k.idx}", "kinds of a trigger it does not hold")
+        }
+        // written in order from 0: a gap is a lost kind, corruption
+        let kinds = (kinds_of.get(k.idx) ?? Vec<str>.new())
+        if (try ints.u64(k.n)).ok() != .Some(kinds.len()) {
+            fail stored("trigger ${k.idx}", "its kind at place ${k.n} after ${kinds.len()}")
+        }
+        kinds.push(k.kind.clone())
+        let _ = kinds_of.insert(k.idx, kinds)
+    }
+    let out = Vec<fragment.proto.TriggerDecl>.with_capacity(rows.len())
+    for (i, row) in seq.numbered(rows) {
+        if row.idx != base.sure((try ints.i64(i)), "triggers are few") {
+            fail stored("trigger $i", "it is stored at index ${row.idx}")
+        }
+        // This release tolerates what the next writes: a kind it does
+        // not know (a later release's, read after a rollback) starts
+        // nothing and is listed nowhere, so a new kind needs no
+        // forward-only step (FIN-328's needed one).
+        let .Some(on) = fragment.proto.TriggerOn.from_parts(row.kind, row.target.clone()) else {
+            worker.console_warn(shape.text(js.obj([
+                ("event", js.text("trigger.unknown")),
+                ("idx", shape.of(row.idx)),
+                ("kind", shape.of(row.kind)),
+                ("run", shape.of(row.run)),
+            ])))
+            continue
+        }
+        let from = match row.from_kind {
+            .None => Option<fragment.proto.IdentityKind>.None,
+            .Some(k) => Option<fragment.proto.IdentityKind>.Some((fragment.proto.IdentityKind.parse(k) ?? fail stored("trigger $i", "from ${base.quoted(k)}"))),
+        }
+        let kinds = (kinds_of.remove(row.idx) ?? Vec<str>.new())
+        // written from a checked manifest: anything else is corruption
+        if !kinds.is_empty() && (kinds.len() > fragment.proto.limits.TRIGGER_KINDS_MAX || !kinds.all({ k => fragment.proto.valid_listed_kind(k) }) || !(on is .Channel(_))) {
+            fail stored("trigger $i", "its kinds")
+        }
+        out.push(fragment.proto.TriggerDecl { on, run: row.run.clone(), from, kinds })
+    }
+    out
+}
+
+/// The operations a record (on its channel, by its poster) starts: each
+/// once (two triggers that run one operation start it once), in their
+/// first trigger's order. A trigger that names its posters' kind
+/// (`from`) starts one only for a member of that kind, and one that
+/// names kinds of record (`kinds`) only for a record whose body's `kind`
+/// is one of them: one statement.
+pub fn fragment.cell.fragment.FragmentCell.channel_triggers(me: fragment.cell.fragment.FragmentCell, record: fragment.proto.ChannelRecord) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let on = fragment.proto.TriggerOn.Channel(record.channel.clone())
+    let (kind, target) = on.parts()
+    // its poster and its body's kind as stored (subscriptions.rs
+    // `outbox_record` says why); a kind is a body's string alone, never
+    // a number or a boolean that SQLite's text affinity would turn into
+    // a name
+    let seq = worker.SqlStorageValue.Integer(record.seq)
+    let rows: Vec<Run> = me.typed(
+        "SELECT run FROM code_triggers t WHERE t.kind = ? AND t.target = ?
+           AND (t.from_kind IS NULL OR t.from_kind = (SELECT kind FROM members WHERE principal = (SELECT principal FROM records WHERE channel = ? AND seq = ?)))
+           AND (NOT EXISTS (SELECT 1 FROM code_trigger_kinds k WHERE k.idx = t.idx)
+             OR EXISTS (SELECT 1 FROM code_trigger_kinds k WHERE k.idx = t.idx
+               AND k.kind = (SELECT json_extract(body, '$.kind') FROM records WHERE channel = ? AND seq = ? AND json_type(body, '$.kind') = 'text')))
+         GROUP BY run ORDER BY MIN(t.idx)",
+        [kind.bound(), target.bound(), record.channel.bound(), seq.clone(), record.channel.bound(), seq],
+    )?
+    rows.map({ r => r.run.clone() })
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Read {
+    priv channel: str,
+    priv read: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Found {
+    priv op: Option<str>,
+    priv kind: Option<str>,
+    priv role: Option<str>,
+    priv input: Option<str>,
+    priv ephemeral: Option<i64>,
+    priv description: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Name {
+    priv channel: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Run {
+    priv run: str,
+}
+
+priv fn short(sha: Option<str>) -> str {
+    // (`""`: a template's install before its first commit, `install_pending`)
+    (sha.clone().filter({ s => !s.is_empty() }).map({ move s => base.first_chars(s, 12) }) ?? "(none)")
+}

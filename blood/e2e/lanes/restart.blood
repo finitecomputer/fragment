@@ -1,0 +1,855 @@
+/// State survives a graceful restart and a crash of the node (a sleeping
+/// job, sealed secrets and keys, sessions, and a channel's sequence
+/// included). The graceful restart comes back with one operator key's row
+/// more in its configuration, and the crash's without it again, as an
+/// operator adds a row and then rolls it back: each time, a ledger made
+/// before charges with the book its release configured, no version raised
+/// (#451; it keeps none of its own: decision 62). Where the cell's secrets
+/// are OpenBao's (docs/self-host.md, seam 12), OpenBao itself stops and
+/// starts under a node.
+namespace fragment.e2e.lanes.restart
+
+/// Why a check of a computer's is a skip on celld, which runs none.
+priv const NO_COMPUTERS: str = "celld runs no computers here: they need egress intercepts and snapshots its Docker engine lacks (docs/self-host.md, seam 2)"
+
+priv const TODO_APP: [u8; 1162] = EMBED_TODO_MJS
+priv const TODO_JSON: [u8; 268] = EMBED_TODO_JSON
+priv const LEDGER_APP: [u8; 1477] = EMBED_LEDGER_MJS
+priv const LEDGER_JSON: [u8; 447] = EMBED_LEDGER_JSON
+priv const SECRET: str = "sk-e2e-restart-5b2e07"
+/// An own key a computer kept from before the move (M16), across the restart.
+priv const OWN_KEPT: str = "mail-own-e2e-restart-41f6"
+priv const MEMBER_EMAIL: str = "restart-member@e2e.test"
+
+priv fn count(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> i64 needs { e2e.All } {
+    ((try api.op(keys, name, "count", "q", js.obj([]))).ok().and_then({ move r => js.at(js.at(r.body, "result"), "n").as_i64() }) ?? -1)
+}
+
+/// The price book `owner`'s ledger charges with (the ledger's `book`
+/// lever: its release's), and its status's `priceBook`.
+priv fn book_of(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) -> (std.json.Value, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let status = api.signed(owner, "GET", "/api/ledger", .None)?
+    let identity = api.identity(owner)?
+    let held = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(identity)), ("op", js.text("book"))])))?
+    if !(status.status == 200 && held.status == 200) { fail base.oops("the ledger's book: $status $held") }
+    (js.at(held.body, "book").clone(), js.at(status.body, "priceBook").clone())
+}
+
+/// The book's price for `ADDED_KEY`'s calls, when it has one.
+priv fn added_key_price(book: std.json.Value) -> Option<std.json.Value> {
+    js.array(js.at(book, "keys"))?.find({ k => js.at(k, "key") == js.of(fragment.e2e.ADDED_KEY.0) })
+}
+
+/// Each of `paths`' cache policy on public fragment `name`, revalidated
+/// (`public, max-age=60`) or not: `{ok, paths: {path: [status, cache]}}`.
+priv fn revalidated(api: fragment.e2e.api.Api, name: str, paths: [str]) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let seen = sorted.Map.new()
+    let ok = true
+    for path in paths {
+        let r = api.page(name, path, .None)?
+        ok = r.status == 200 && r.header("cache-control") == "public, max-age=60" && ok
+        seen.insert("$path", js.list([js.of(r.status), js.of(r.header("cache-control"))]))
+    }
+    js.obj([("ok", js.of(ok)), ("paths", js.of(seen))])
+}
+
+/// A public site that keeps `assets/**` for good (its first deploy, checked
+/// so), then a deploy of `manifest` (`immutable` gone or changed, and a
+/// refused field) adding `added`: its install refused, its tree served
+/// with none of the first's kept paths. Its name, and `added` under `site/`.
+priv fn kept_then_refused(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, label: str, manifest: [u8], added: str) -> (str, str) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, label)?
+    let c = s.create(api, owner, name)?
+    api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("public"))])))?
+    s.commit(c, [("fragment.json", .Some(b"{\"immutable\":[\"assets/**\"]}")), ("site/index.html", .Some(b"<p>kept</p>")), ("site/assets/a-Ikq0sZO3.js", .Some(b"1"))])?
+    s.deploy(c)?
+    let first = api.page(name, "assets/a-Ikq0sZO3.js", .None)?
+    s.ok("$label: its first deploy keeps assets/** for good", first.status == 200 && first.header("cache-control") == "public, max-age=31536000, immutable", first)
+    let added_bytes: [u8] = b"2"
+    s.commit(c, [("fragment.json", .Some(manifest.to_vec())), (added.clone(), .Some(added_bytes.to_vec()))])?
+    let live = s.deploy(c)?
+    let status = api.status(owner, name)?
+    let added = "${e2e.must((try added.strip_prefix("site/")).ok(), "a site file")?}"
+    let seen = revalidated(api, name, ["assets/a-Ikq0sZO3.js", added.clone()])?
+    s.ok(
+        "$label: a deploy whose install is refused (fragment.json ${std.text.from_utf8_lossy(manifest)}) is served with none of the last install's kept paths: its old and new files revalidated",
+        (js.at(js.at(status.body, "code"), "error").as_str() is .Some(e) && e.contains(live[..12])) && js.at(seen, "ok") == js.yes(true),
+        js.obj([("code", js.of(js.at(status.body, "code"))), ("seen", js.of(seen))]),
+    )
+    (name, added)
+}
+
+/// A public site's blob-backed asset: its name, its path under `site/`,
+/// and the commit that last changed it before the cut refresh.
+priv struct Blobbed {
+    priv name: str,
+    /// Its two blob-backed assets.
+    priv path: str,
+    priv other: str,
+    /// Its live commit, and the next one, whose refresh the caller replays.
+    priv commit: str,
+    priv next: str,
+}
+
+/// The asset's cache policy by its path and by its version (`__file?v=`):
+/// `{kept, asset: [status, cache, bytes], version: [status, cache]}`,
+/// `kept` whether either is kept for good.
+priv fn blob_caching(api: fragment.e2e.api.Api, b: Blobbed) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let asset = api.page(b.name, e2e.must((try b.path.strip_prefix("site/")).ok(), "a site file")?, .None)?
+    let version = api.page(b.name, "__file?path=${b.path}&v=${b.commit}", .None)?
+    let kept = [asset.clone(), version.clone()].any({ r => r.header("cache-control").contains("immutable") })
+    js.obj([
+        ("kept", js.of(kept)),
+        ("asset", js.list([js.of(asset.status), js.of(asset.header("cache-control")), js.of(asset.text)])),
+        ("version", js.list([js.of(version.status), js.of(version.header("cache-control"))])),
+    ])
+}
+
+/// The other asset's bytes, by its path (`[status, bytes]`).
+priv fn other_asset(api: fragment.e2e.api.Api, b: Blobbed) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.page(b.name, e2e.must((try b.other.strip_prefix("site/")).ok(), "a site file")?, .None)?
+    js.list([js.of(r.status), js.of(r.text)])
+}
+
+/// What `blobs_never_kept` and the crash after it check, each a skip where
+/// the fake's levers are not the lanes'.
+priv const BLOBBED_CHECKS: [str; 6] = [
+    "a declared asset stored as a blob is served its bytes, revalidated, and so is its version: never kept for good",
+    "a refresh held between its two pointer reads serves the commit before it whole: its pin, and both assets' bytes, the first commit's (FIN-407)",
+    "released, the refresh publishes the next commit whole: its pin and both assets' bytes",
+    "a refresh cut between its two pointer reads publishes nothing: live still the commit before, both assets' bytes its own, neither kept for good",
+    "after a crash, a refresh cut between its pointer reads kept nothing of it: live the commit before, both assets' bytes its own, revalidated, never kept for good",
+    "its refresh replayed lands the next commit whole, its pin and both assets' bytes; replayed again, the same",
+]
+
+/// What is served now: `{pins, a, b}`, live's pin and both assets.
+priv fn blobs_served(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, blobbed: Blobbed) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    js.obj([
+        ("pins", js.of(js.at(api.status(owner, name)?.body, "pins"))),
+        ("a", js.of(blob_caching(api, blobbed)?)),
+        ("b", js.of(other_asset(api, blobbed)?)),
+    ])
+}
+
+priv fn blobs_never_kept_upload(api: fragment.e2e.api.Api, name: str, owner: fragment.nip98.Keys, text: str) -> str needs { e2e.All } fails { base.Oops } {
+    let bytes = std.bytes.of_str(text).clone()
+    let sha = std.enc.hex_str(std.crypto.sha256(bytes))
+    let r = api.call(fragment.e2e.api.Call { method: "PUT", url: "${api.base}/api/f/$name/blobs/$sha", body: .Some(bytes.clone()), keys: .Some(owner.clone()), ..fragment.e2e.api.Call.default() })?
+    if !(r.status == 200) { fail base.oops("a blob's upload: $r") }
+    fragment.core.blob.pointer(sha, bytes.len())
+}
+
+/// FIN-391 and FIN-407: a blob's bytes come by the pointer table, which a
+/// refresh publishes with the tree and its pin, all or none, after every
+/// pointer is read: so a refresh mid-read serves the commit before it,
+/// whole, and a refresh cut between two reads (the second failing)
+/// publishes nothing, which the caller checks again after a crash, then
+/// replays. A declared asset stored as a blob is still never kept for
+/// good, nor its version (FIN-391). The cut read stays failing until the
+/// caller clears it.
+priv fn blobs_never_kept(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) -> Blobbed needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "restart-blobbed")?
+    let c = s.create(api, owner, name)?
+    api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("public"))])))?
+    let (a, b) = ("site/assets/a-Ikq0sZO3.js", "site/assets/b-S4M26L7U.js")
+    let (a1, b1) = (blobs_never_kept_upload(api, name, owner, "console.log('a, first')")?, blobs_never_kept_upload(api, name, owner, "console.log('b, first')")?)
+    let first = s.commit(c, [("fragment.json", .Some(b"{\"immutable\":[\"assets/**\"]}")), ("site/index.html", .Some(b"<p>blobs</p>")), (a.clone(), .Some(std.bytes.of_str(a1).clone())), (b.clone(), .Some(std.bytes.of_str(b1).clone()))])?
+    s.deploy(c)?
+    let blobbed = Blobbed { name: name.clone(), path: a.clone(), other: b.clone(), commit: first.clone(), next: "" }
+    let deployed = blob_caching(api, blobbed)?
+    s.ok(
+        "a declared asset stored as a blob is served its bytes, revalidated, and so is its version: never kept for good",
+        js.at(deployed, "kept") == js.yes(false) && js.nth(js.at(deployed, "asset"), 2) == js.text("console.log('a, first')") && js.nth(js.at(deployed, "version"), 0) == js.of(200i64),
+        deployed,
+    )
+
+    // a refresh racing a change of both: live's refresh to the next commit
+    // held at its second pointer read, a reader meanwhile served the first
+    // commit whole (its pin, its tree and its pointers); released, the next
+    let (a2, b2) = (blobs_never_kept_upload(api, name, owner, "console.log('a, second')")?, blobs_never_kept_upload(api, name, owner, "console.log('b, second')")?)
+    let second = s.commit(c, [(a.clone(), .Some(std.bytes.of_str(a2).clone())), (b.clone(), .Some(std.bytes.of_str(b2).clone()))])?
+    let repo = "${(js.at(c, "repo").as_str().filter({ r => !r.is_empty() }) ?? fail base.oops("$name's repo: ${e2e.said(c)}"))}"
+    s.fake()?.hold_file_read(.Some(b.clone()))
+    s.fake()?.set_branch(repo, "live", second)
+    let fake = s.fake()?
+    let (held, during, released) = scope {
+        let refreshing = fork { (try api.signed(owner, "POST", "/api/f/$name/refresh", .Some(js.obj([])))) }
+        let held = s.eventually(os.secs(30), { => fake.read_held() })
+        let during = try blobs_served(api, owner, name, blobbed)
+        fake.hold_file_read(.None)
+        let r = std.tasks.Task.join_ok(move refreshing)
+        let status = r?.status
+        let served = blobs_served(api, owner, name, blobbed)?
+        js.put(mut served, "status", js.of(status))
+        (held, during?, served)
+    }
+    s.ok(
+        "a refresh held between its two pointer reads serves the commit before it whole: its pin, and both assets' bytes, the first commit's (FIN-407)",
+        held && js.at(js.at(during, "pins"), "live") == js.of(first) && js.nth(js.at(js.at(during, "a"), "asset"), 2) == js.text("console.log('a, first')") && js.at(during, "b") == js.list([js.of(200i64), js.text("console.log('b, first')")]) && js.at(js.at(during, "a"), "kept") == js.yes(false),
+        js.obj([("held", js.of(held)), ("during", js.of(during))]),
+    )
+    s.ok(
+        "released, the refresh publishes the next commit whole: its pin and both assets' bytes",
+        js.at(released, "status") == js.of(200i64) && js.at(js.at(released, "pins"), "live") == js.of(second) && js.nth(js.at(js.at(released, "a"), "asset"), 2) == js.text("console.log('a, second')") && js.at(released, "b") == js.list([js.of(200i64), js.text("console.log('b, second')")]),
+        released,
+    )
+
+    // a refresh cut between two pointer reads (the second failing): nothing
+    // published, before a crash and after it (the caller's), then replayed
+    let (a3, b3) = (blobs_never_kept_upload(api, name, owner, "console.log('a, third')")?, blobs_never_kept_upload(api, name, owner, "console.log('b, third')")?)
+    let third = s.commit(c, [(a, .Some(std.bytes.of_str(a3).clone())), (b.clone(), .Some(std.bytes.of_str(b3).clone()))])?
+    s.fake()?.fail_file_read(.Some(b))
+    s.fake()?.set_branch(repo, "live", third)
+    let refused = api.signed(owner, "POST", "/api/f/$name/refresh", .Some(js.obj([])))?
+    let cut = js.obj([
+        ("status", js.of(refused.status)),
+        ("pins", js.of(js.at(api.status(owner, name)?.body, "pins"))),
+        ("a", js.of(blob_caching(api, blobbed)?)),
+        ("b", js.of(other_asset(api, blobbed)?)),
+    ])
+    s.ok(
+        "a refresh cut between its two pointer reads publishes nothing: live still the commit before, both assets' bytes its own, neither kept for good",
+        refused.status != 200 && js.at(js.at(cut, "pins"), "live") == js.of(second) && js.nth(js.at(js.at(cut, "a"), "asset"), 2) == js.text("console.log('a, second')") && js.at(cut, "b") == js.list([js.of(200i64), js.text("console.log('b, second')")]) && js.at(js.at(cut, "a"), "kept") == js.yes(false),
+        cut,
+    )
+    blobbed.commit = second
+    blobbed.next = third
+    blobbed
+}
+
+priv const OWN_KEY: str = "after a restart an own key's sign-in begun before it finishes, in the browser that began it, signed in: connected"
+
+priv const OWN_KEY_KEPT: str = "after a restart an own key its computer kept from before the move is still owed, and goes to its person's Vault as they read their connections: set, and the computer holds it no more"
+
+priv const OWED_USES: str = "after a restart a computer's month of uses from before the move, owed, is handed to its owner's ledger as its owner reads its view, once, whole"
+
+priv const FACE: str = "after a restart an agent keeps its name and picture: its owner's list, its picture's address, and the share sheet show them"
+
+/// The upstream a job fetches after the restart: what each request carried
+/// for its authorization goes in `seen`.
+priv fn upstream_serves(upstream: fragment.fakes.http.Server, seen: std.sync.Mutex<Vec<str>>) needs { e2e.All } {
+    upstream.serves({ req => upstream_answers(seen, req) })
+}
+
+priv fn upstream_answers(seen: std.sync.Mutex<Vec<str>>, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let carried = "${(req.header("authorization") ?? "")}"
+    seen.with({ mut log => log.push(carried.clone()) })
+    fragment.fakes.http.Response.json(200, js.obj([("items", js.list([js.text("fetched after the restart")]))]))
+}
+
+/// `stored`'s job that fetches `url`, run and settled.
+priv fn digested(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, stored: str, url: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.op(owner, stored, "digest", "after", js.obj([("url", js.of(url))]))?
+    fragment.e2e.lanes.jobs.settle(api, owner, stored, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], os.secs(40))
+}
+
+priv fn restart_push_key(name: str, member_site: str, api: fragment.e2e.api.Api) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.page(name, "__push-key", .Some("fragment_site=$member_site"))?
+}
+
+// the step's charge goes with the fragment's meters, just after it
+priv fn restart_step_rows(api: fragment.e2e.api.Api, owner_id: str, paid: str) -> u64 needs { e2e.All } {
+    ((try api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(owner_id)), ("op", js.text("entries")), ("prefix", js.of("step:$paid@"))])))).map({ move r => js.array(js.at(r.body, "entries")).map_or(0u64, { move x => x.len() }) }).ok() ?? 0)
+}
+
+priv fn restart_say(owner: fragment.nip98.Keys, talk: str, api: fragment.e2e.api.Api, id: str, text: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "POST", "/api/f/$talk/channels/chat", .Some(js.obj([("id", js.of(id)), ("body", js.obj([("text", js.of(text))]))])))?
+}
+
+priv fn restart_found(owner: fragment.nip98.Keys, talk: str, api: fragment.e2e.api.Api, q: str) -> u64 needs { e2e.All } {
+    let r = (try api.signed(owner, "GET", "/api/search?q=$q", .None))
+    (r.ok().and_then({ move r => js.array(js.at(r.body, "messages")).map({ move l => l.filter({ m => js.at(m, "fragment") == js.of(talk) }).len() }) }) ?? 0)
+}
+
+priv fn restart_access_row(owner: fragment.nip98.Keys, name: str, api: fragment.e2e.api.Api) -> std.json.Value needs { e2e.All } {
+    let r = (try api.signed(owner, "GET", "/api/access", .None)).ok()
+    (r.and_then({ move r => js.array(js.at(r.body, "fragments")).and_then({ move a => a.find({ f => js.at(f, "name") == js.of(name) }) }) }) ?? std.json.Value.Null)
+}
+
+priv fn restart_kept_talk(owner: fragment.nip98.Keys, paid: str, api: fragment.e2e.api.Api) -> Vec<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.jobs.records(api, owner, paid, "talk").filter({ r => js.at(r, "body") == js.obj([("text", js.text("kept"))]) })
+}
+
+priv fn restart_state_of(state: fragment.e2e.api.Reply, p: str) -> std.json.Value {
+    (js.array(js.at(state.body, "providers")).and_then({ move l => l.find({ x => js.at(x, "provider") == js.of(p) }) }).map({ move x => js.at(x, "state").clone() }) ?? std.json.Value.Null)
+}
+
+priv fn restart_owed(api: fragment.e2e.api.Api, computer: str) -> std.json.Value needs { e2e.All } {
+    ((try api.unsigned("POST", "/api/test/computer", .Some(js.obj([("computer", js.of(computer)), ("op", js.text("legacy-uses"))])))).map({ move r => js.at(r.body, "owed").clone() }).ok() ?? std.json.Value.Null)
+}
+
+priv fn restart_refresh(owner: fragment.nip98.Keys, blobbed: fragment.e2e.lanes.restart.Blobbed, api: fragment.e2e.api.Api) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "POST", "/api/f/${blobbed.name}/refresh", .Some(js.obj([])))?
+}
+
+pub fn restart(mut s: fragment.e2e.Suite, _: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    // an own key's computer from before the move, where the run makes computers
+    if !s.section_using("restart", [fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Deployment, fragment.e2e.needs.Need.Levers], [fragment.e2e.needs.Need.Computers]) {
+        return
+    }
+    let api = s.api()
+    let owner = api.person()?
+    // the member signs in with a browser too: its sessions must outlive the restart
+    let member_session = api.sign_in(MEMBER_EMAIL)?
+    let member = e2e.key()
+    api.approve(member_session, member)?
+    let name = s.named(api, owner, "restart")?
+    let c = s.create(api, owner, name)?
+    api.share(name, member.pubkey_hex(), "editor")?
+    let live = fragment.e2e.lanes.app.ship(s, c, TODO_APP, TODO_JSON)?
+    // a site session on the fragment, and the fragment's VAPID key (sealed like a secret)
+    let member_site = fragment.e2e.lanes.signin.site_cookie(api, member_session, name)?
+    // and the member's key's own, as a native app opens the fragment (native.rs)
+    let member_key_site = fragment.e2e.lanes.native.key_site_cookie(api, member, name)?
+    let r = restart_push_key(name, member_site, api)?
+    if !(r.status == 200 && js.at(r.body, "key").is_str()) { fail base.oops("push key setup: $r") }
+    let vapid = js.at(r.body, "key").clone()
+    let first = api.op(owner, name, "add_todo", "r1", js.obj([("text", js.text("survives"))]))?
+    // the registry: a key added, and one revoked, before the restart
+    let (added, revoked) = (e2e.key(), api.person()?)
+    let add = "/api/identities/me/keys"
+    let r = api.signed(revoked, "POST", add, .Some(js.obj([("proof", js.of(api.proof(added, "POST", add, revoked)))])))?
+    let r2 = api.signed(added, "DELETE", "/api/identities/me/keys/${revoked.pubkey_hex()}", .None)?
+    if !(r.status == 200 && r2.status == 200) { fail base.oops("registry setup: $r $r2") }
+    // a ledger: a month with something spent
+    let paid = s.named(api, owner, "restart-paid")?
+    let pc = s.create(api, owner, paid)?
+    fragment.e2e.lanes.app.ship(s, pc, LEDGER_APP, LEDGER_JSON)?
+    // the deploy lands: a query answers once it has
+    s.eventually(os.secs(30), { => ((try api.op(owner, paid, "notes", "q", js.obj([]))) is .Ok(r) && r.status == 200) })
+    let r = api.op(owner, paid, "summarize", "before", js.obj([("text", js.text("before the restart"))]))?
+    fragment.e2e.lanes.jobs.settle(api, owner, paid, fragment.e2e.lanes.jobs.started(r), ["succeeded"], os.secs(40))
+    // a scheduled record (docs/api.md, "Scheduled records"), due next new year
+    let scheduled = api.signed(owner, "POST", "/api/f/$paid/schedules", .Some(js.obj([("cron", js.text("0 0 1 1 *")), ("channel", js.text("talk")), ("record", js.obj([("text", js.text("kept"))]))])))?
+    if !(scheduled.status == 200) { fail base.oops("a scheduled record: $scheduled") }
+    let paid_npub = "${(js.at(api.status(owner, paid)?.body, "npub").as_str() ?? "")}"
+    // A held run bought its first decision, but the second was refused.
+    // Restart and replay must reuse the first decision's durable receipt.
+    let decider = s.named(api, owner, "restart-decide")?
+    let dc = s.create(api, owner, decider)?
+    fragment.e2e.lanes.app.ship(s, dc, LEDGER_APP, LEDGER_JSON)?
+    let decision = js.obj([
+        ("input", js.text("chips")),
+        ("questions", js.obj([("snack", js.obj([("type", js.text("predicate")), ("instructions", js.text("Is it a snack?"))]))])),
+    ])
+    s.ai()?.pass_next(1)
+    s.ai()?.fail_next([400])
+    let r = api.op(owner, decider, "decide_twice", "before", decision.clone())?
+    let decision_held = fragment.e2e.lanes.jobs.settle(api, owner, decider, fragment.e2e.lanes.jobs.started(r), ["held"], os.secs(40))
+    if !(js.at(decision_held, "status") == js.text("held")) { fail base.oops("decision restart setup: ${std.json.encode(decision_held)}") }
+    let decisions_before = s.ai()?.calls().filter({ c => c.model == fragment.core.decide.Model.ClefFlash.id() }).len()
+    // an operator's grant and the fragment's cap: commands the ledger keeps
+    let op_session = api.sign_in("operator@e2e.test")?
+    let op_id = "${(js.at(api.approve(op_session, s.operator)?.body, "id").as_str() ?? "")}"
+    let owner_id = api.identity(owner)?
+    let grant = js.obj([
+        ("id", js.text("restart-g")),
+        ("micros", js.of(1_000_000i64)),
+        ("by", js.of(op_id)),
+        ("why", js.text("before the restart")),
+    ])
+    let r = api.signed(s.operator, "POST", "/api/ledger/$owner_id/grant", .Some(grant.clone()))?
+    let cap = js.obj([("id", js.text("restart-c")), ("micros", js.of(7_000_000i64))])
+    let r2 = api.signed(owner, "PUT", "/api/f/$paid/cap", .Some(cap.clone()))?
+    if !(r.status == 200 && r2.status == 200) { fail base.oops("ledger setup: $r $r2") }
+    s.eventually(os.secs(40), { => restart_step_rows(api, owner_id, paid) == 1 })
+    let balance = js.at(api.signed(owner, "GET", "/api/ledger", .None)?.body, "balanceMicros").clone()
+    let (book_before, version) = book_of(api, owner)?
+    if !(js.at(book_before, "models").is_array() && added_key_price(book_before).is_none()) { fail base.oops("the ledger's book before the restart: ${std.json.encode(book_before)}") }
+    // what a fragment's members are doing (listed.rs): the fragment's own
+    // copy of its agent's newest turn, and the owner's row that carries it
+    let busy = s.named(api, owner, "restart-listed")?
+    let bc = s.create(api, owner, busy)?
+    let (hand, hand_id) = fragment.e2e.lanes.delegation.agent_of(api, owner)?
+    let r = api.signed(owner, "PUT", "/api/f/$busy/members/$hand_id", .Some(js.obj([("role", js.text("editor"))])))?
+    s.commit(bc, [("fragment.json", .Some(std.bytes.of_str(fragment.e2e.lanes.posts.LISTED_JSON).clone()))])?
+    s.deploy(bc)?
+    let asked = js.obj([
+        ("id", js.text("r1")),
+        ("body", js.obj([("kind", js.text("turn.asked")), ("turn", js.text("t1")), ("asks", js.of(owner_id))])),
+    ])
+    let r2 = api.signed(hand, "POST", "/api/f/$busy/channels/work", .Some(asked))?
+    let listed_before = (if s.eventually(os.secs(20), { => !fragment.e2e.lanes.posts.listed_of(api, owner, busy).is_empty() }) { Option<Vec<(str, str, str, std.json.Value)>>.Some(fragment.e2e.lanes.posts.listed_of(api, owner, busy)) } else { Option<Vec<(str, str, str, std.json.Value)>>.None })
+    if !(r.status == 200 && r2.status == 200 && (listed_before is .Some(l) && l[0].2 == "turn.asked")) { fail base.oops("listed setup: $r $r2 ${e2e.debug(listed_before)}") }
+    // a paused operation: its pause is a row, not a cached list
+    let r = api.signed(owner, "POST", "/api/f/$paid/pause", .Some(js.obj([("op", js.text("summarize")), ("paused", js.yes(true))])))?
+    if !(r.status == 200) { fail base.oops("pause setup: $r") }
+    // a fragment with code, triggers, and a channel
+    let (stored, sc) = fragment.e2e.lanes.jobs.jobs_fragment(s, api, owner, "restart-code", { mut m => js.set(mut m, ["operations", "save", "description"], js.text("Save texts to the feed.")) })?
+    // a sealed secret its job fetches with, and a channel with records in it
+    let r = fragment.e2e.lanes.jobs.set_secret(api, owner, stored, SECRET, ["127.0.0.1"])?
+    if !(r.status == 200) { fail base.oops("secret setup: $r") }
+    let r = api.op(owner, stored, "save", "before", js.obj([("texts", js.list([js.text("one"), js.text("two")])), ("source", js.text("restart"))]))?
+    let seq_before = (seq.last(fragment.e2e.lanes.jobs.records(api, owner, stored, "feed")).and_then({ move r => js.at(r, "seq").as_i64() }) ?? 0)
+    if !(r.status == 200 && seq_before == 2) { fail base.oops("channel setup: $r (feed at $seq_before)") }
+    let code_before = js.at(api.status(owner, stored)?.body, "code").clone()
+    if !(js.at(js.at(js.at(code_before, "operations"), "save"), "kind") == js.text("mutation") && js.at(js.at(js.at(code_before, "operations"), "save"), "description") == js.text("Save texts to the feed.")) { fail base.oops("code setup: ${e2e.said(code_before)}") }
+    // a person's search, archiving, dock and pins (principal.rs), and a chat's search outbox (search.rs)
+    let talk = s.named(api, owner, "restart-talk")?
+    let r = api.create_with(owner, js.obj([("name", js.of(talk)), ("template", js.text("chat"))]))?
+    if !(r.status == 200) { fail base.oops("chat setup: $r") }
+    let said = s.eventually(os.secs(30), { => ((try restart_say(owner, talk, api, "k1", "kale outlives restarts")) is .Ok(r) && r.status == 200) })
+    let r = api.signed(owner, "PUT", "/api/fragments/$talk/archived", .Some(js.obj([("archived", js.yes(true))])))?
+    // and their dock (#587): an app of theirs taken off it
+    let docked = api.signed(owner, "PUT", "/api/fragments/$stored/dock", .Some(js.obj([("dock", js.yes(false))])))?
+    // and their pins (Paul, 2026-10-31): the chat pinned
+    let pinned = api.signed(owner, "PUT", "/api/fragments/$talk/pinned", .Some(js.obj([("pinned", js.yes(true))])))?
+    let searched = s.eventually(os.secs(30), { => restart_found(owner, talk, api, "kale") == 1 })
+    if !(said && r.status == 200 && docked.status == 200 && pinned.status == 200 && searched) { fail base.oops("search setup: $r $docked $pinned") }
+    // sharing: an invite waiting, and who has access as the access view says it
+    let invitee = "restart-invitee-${e2e.key().pubkey_hex()[..8]}@e2e.test"
+    let r = api.signed(owner, "POST", "/api/f/$name/invites", .Some(js.obj([("email", js.of(invitee)), ("role", js.text("viewer"))])))?
+    if !(r.status == 200 && !js.at(r.body, "invited").is_null()) { fail base.oops("invite setup: $r") }
+    // and one to someone who signs in already, waiting for their yes (decision 63)
+    let asked_person = api.person()?
+    let r = api.signed(owner, "POST", "/api/f/$name/invites", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(asked_person))), ("role", js.text("viewer"))])))?
+    if !(r.status == 200 && !js.at(r.body, "invited").is_null()) { fail base.oops("an invite waiting for a yes, setup: $r") }
+    let access_before = restart_access_row(owner, name, api)
+    if !((js.array(js.at(access_before, "members")) is .Some(m) && m.any({ m => js.at(m, "email") == js.of(MEMBER_EMAIL) && js.at(m, "role") == js.text("editor") })) && js.at(js.nth(js.at(access_before, "invites"), 0), "email") == js.of(invitee)) { fail base.oops("access setup: ${e2e.said(access_before)}") }
+    // an agent's name and picture (faces.rs): its fragment's, in its own
+    // storage and its git, shown from its face. An agent's identity is its
+    // computer's to give: none on celld
+    let face = match s.on_celld() {
+        true => Option<(fragment.nip98.Keys, str, str, Vec<u8>, str)>.None,
+        false => {
+            let (face_owner, face_session) = fragment.e2e.lanes.templates.person(api)?
+            let (faced, face_id) = fragment.e2e.lanes.faces.agent_of(s, api, face_owner, "restart-face", "Juniper")?
+            let faced = "${(js.at(faced, "name").as_str() ?? "")}"
+            let face_png = fragment.e2e.lanes.faces.orange()?
+            let (w, d) = fragment.e2e.lanes.faces.set_face(api, face_owner, faced, .Some("Frank"), .Some(.Some(face_png)), .None)?
+            let face_path = fragment.e2e.lanes.faces.picture_path(face_id, face_png)
+            let shown = s.eventually(os.secs(30), { => js.at(fragment.e2e.lanes.faces.row(api, face_owner, faced), "picture") == js.of(face_path) })
+            if !(w.status == 200 && (d is .Some(d) && d.status == 200) && shown) { fail base.oops("face setup: $w") }
+            Option<(fragment.nip98.Keys, str, str, Vec<u8>, str)>.Some((face_owner, face_session, faced, face_png, face_path))
+        }
+    }
+    // a tool loop held after the call it bought (a tool call), its next
+    // call refused for good (ai_tools.rs)
+    let tooled = fragment.e2e.lanes.ai_tools.tools_fragment(mut s, api, owner, "restart-tools")?
+    s.ai()?.reply_next([fragment.fakes.workers_ai.Reply.Tools([("lookup", js.obj([("word", js.text("shard"))]))])])
+    s.ai()?.pass_next(1)
+    s.ai()?.fail_next([400])
+    let tools_held = fragment.e2e.lanes.ai_tools.look_up(api, owner, tooled, "before", js.obj([("question", js.text("What is a shard?"))]), os.secs(40))?
+    if !(js.at(tools_held, "status") == js.text("held")) { fail base.oops("tool loop setup: ${e2e.said(tools_held)}") }
+    let tool_calls_before = s.ai()?.calls().len()
+    // a CLI's code asked for and an own key's sign-in begun, each left
+    // under way across the restart: their state is the registry's and the
+    // person's Vault's rows, and the browser's cookie; and an own key their
+    // computer kept from before the move (M16), owed to their Vault
+    let pending_key = e2e.key()
+    let pending_code = "${(js.at(api.cli_begin(pending_key)?.body, "code").as_str() ?? "")}"
+    if !(!pending_code.is_empty()) { fail base.oops("pending CLI code setup") }
+    // an own key's computer from before the move: none on celld
+    let own_key = match s.on_celld() {
+        true => Option<(fragment.nip98.Keys, str, str, str, str)>.None,
+        false => {
+            let connector = api.person()?
+            let connector_session = api.sign_in(fragment.e2e.api.Api.email_of(connector))?
+            let made = api.signed(connector, "POST", "/api/computers", .Some(js.obj([])))?
+            let computer = "${(js.at(made.body, "computer").as_str() ?? "")}"
+            let kept = api.unsigned("POST", "/api/test/computer", .Some(js.obj([
+                ("computer", js.of(computer)),
+                ("op", js.text("legacy-own-key")),
+                ("provider", js.of(fragment.e2e.SWAP_OWN)),
+                ("key", js.of(OWN_KEPT)),
+            ])))?
+            let asked = fragment.e2e.lanes.credentials.shell_authorize(api, connector_session)?
+            let bound = fragment.e2e.lanes.credentials.own_key_cookie(asked)
+            let back = fragment.e2e.lanes.credentials.sent_back(api, (js.at(asked.body, "url").as_str() ?? ""))?
+            if !(made.status == 200 && js.at(kept.body, "held") == js.list([js.of(fragment.e2e.SWAP_OWN)]) && asked.status == 200 && !bound.is_empty() && back.contains("code=")) { fail base.oops("pending sign-ins setup: $made $kept $asked $back") }
+            Option<(fragment.nip98.Keys, str, str, str, str)>.Some((connector, connector_session, bound, back, computer))
+        }
+    }
+    // a month of uses its computer owes its ledger from before the move
+    // (M16, Computer step 7), made last month's as the step keeps one, and
+    // handed over by no request before the restart
+    let last_month = fragment.core.ledger.Month { v0: fragment.core.ledger.Month.of(fragment.e2e.api.now_ms()).v0 - 1 }.label()
+    let owed_uses = js.list([js.obj([
+        ("agent", js.text("restart-agent--a1b2")),
+        ("provider", js.text("github")),
+        ("calls", js.of(3i64)),
+        ("micros", js.of(0i64)),
+    ]), js.obj([
+        ("agent", js.text("restart-agent--a1b2")),
+        ("provider", js.text("perplexity")),
+        ("calls", js.of(2i64)),
+        ("micros", js.of(15_000i64)),
+    ])])
+    if own_key is .Some((_, _, _, _, computer)) {
+        let r = api.unsigned("POST", "/api/test/computer", .Some(js.obj([
+            ("computer", js.of(computer)),
+            ("op", js.text("legacy-uses")),
+            ("month", js.of(last_month)),
+            ("row", js.of(owed_uses)),
+        ])))?
+        if !(r.status == 200 && js.at(js.at(r.body, "owed"), last_month) == owed_uses) { fail base.oops("owed uses setup: $r") }
+    }
+
+    s.stop()?
+    let api = s.start_with_a_key_more()?
+    let (book, shown) = book_of(api, owner)?
+    s.ok(
+        "after a restart whose configuration adds an operator key's row, its version as it was, a ledger made before charges with that book: the key at its row's price",
+        added_key_price(book) == .Some(js.obj([("key", js.of(fragment.e2e.ADDED_KEY.0)), ("micros", js.of(20_000i64)), ("per", js.of(1i64))])) && shown == version,
+        "${e2e.said(js.at(book, "keys"))} (version ${e2e.said(shown)}, before ${e2e.said(version)})",
+    )
+    let kept = api.signed(owner, "GET", "/api/f/$paid/schedules", .None)?
+    let lever = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(paid)), ("op", js.text("cron-now"))])))?
+    let fired = s.eventually(os.secs(30), { => restart_kept_talk(owner, paid, api).len() == 1 })
+    s.ok(
+        "after a restart a fragment's scheduled record is kept as it was, and fires, as the fragment",
+        js.at(kept.body, "schedules") == js.list([js.of(js.at(scheduled.body, "schedule"))]) && js.at(lever.body, "records") == js.of(1i64) && fired && js.at(restart_kept_talk(owner, paid, api)[0], "principal") == js.of(paid_npub),
+        js.obj([("kept", js.of(kept.body)), ("lever", js.of(lever.body)), ("talk", js.of(restart_kept_talk(owner, paid, api)))]),
+    )
+    let typed = api.type_code(member_session, pending_code)?
+    let pressed = api.add_code(member_session, pending_code)?
+    let theirs = api.signed(pending_key, "GET", "/api/identities/me", .None)?
+    s.ok(
+        "after a restart a CLI's code asked for before it is still good: typed, it adds its key",
+        typed.status == 200 && pressed.status == 200 && theirs.status == 200 && js.at(theirs.body, "email") == js.of(MEMBER_EMAIL),
+        js.obj([("typed", js.of(typed.status)), ("added", js.of(pressed.status)), ("me", js.of(theirs.body))]),
+    )
+    match own_key {
+        .Some((connector, connector_session, bound, back, computer)) => {
+            let page = fragment.e2e.lanes.credentials.came_back(api, back, [bound, "fragment_session=$connector_session"])?
+            let state = api.signed(connector, "GET", "/api/connections", .None)?
+            s.ok(OWN_KEY, page.page.status == 200 && page.page.text.contains("is connected") && restart_state_of(state, fragment.e2e.SWAP_ROUTER) == js.text("set"), js.obj([("page", js.of("$page")), ("connections", js.of(state.body))]))
+            let held = api.unsigned("POST", "/api/test/computer", .Some(js.obj([("computer", js.of(computer)), ("op", js.text("legacy-own-key")), ("provider", js.of(fragment.e2e.SWAP_OWN))])))?
+            s.ok(OWN_KEY_KEPT, restart_state_of(state, fragment.e2e.SWAP_OWN) == js.text("set") && js.at(held.body, "held") == js.list([]) && !state.text.contains(OWN_KEPT), js.obj([("state", js.of(restart_state_of(state, fragment.e2e.SWAP_OWN))), ("held", js.of(js.at(held.body, "held")))]))
+            // its owner reads its view (the shell, Settings)
+            let looked = api.signed(connector, "GET", "/api/computers/$computer", .None)?
+            let taken = s.eventually(os.secs(30), { => js.of(restart_owed(api, computer)) == js.obj([]) })
+            let got = api.signed(connector, "GET", "/api/ledger/uses/$last_month", .None)?
+            let once = js.list([js.obj([
+                ("provider", js.text("github")),
+                ("agent", js.text("restart-agent--a1b2")),
+                ("calls", js.of(3i64)),
+                ("micros", js.of(0i64)),
+            ]), js.obj([
+                ("provider", js.text("perplexity")),
+                ("agent", js.text("restart-agent--a1b2")),
+                ("calls", js.of(2i64)),
+                ("micros", js.of(15_000i64)),
+            ])])
+            s.ok(OWED_USES, looked.status == 200 && taken && js.at(got.body, "uses") == js.of(once), js.obj([("taken", js.of(taken)), ("ledger", js.of(got.body))]))
+        }
+        .None => {
+            s.skip(OWN_KEY, NO_COMPUTERS)
+            s.skip(OWN_KEY_KEPT, NO_COMPUTERS)
+            s.skip(OWED_USES, NO_COMPUTERS)
+        }
+    }
+    match face {
+        .Some((face_owner, face_session, faced, face_png, face_path)) => {
+            let face_row = fragment.e2e.lanes.faces.row(api, face_owner, faced)
+            let face_got = fragment.e2e.lanes.faces.fetched(api, face_path)?
+            let face_sheet = fragment.e2e.lanes.signin.with_session(api, "GET", "/share/$faced", face_session)?
+            s.ok(
+                FACE,
+                js.at(face_row, "title") == js.text("Frank") && js.at(face_row, "picture") == js.of(face_path) && face_got.status == 200 && face_got.bytes == face_png && face_sheet.text.contains("Frank") && face_sheet.text.contains(face_path),
+                js.obj([("row", js.of(face_row)), ("picture", js.of(face_got.status)), ("sheet", js.of(face_sheet.status))]),
+            )
+        }
+        .None => s.skip(FACE, NO_COMPUTERS),
+    }
+    let access_after = restart_access_row(owner, name, api)
+    s.ok(
+        "after a restart the access view answers as it did: who is in, by email, and the invite waiting",
+        access_after == access_before,
+        "${e2e.said(access_before)} → ${e2e.said(access_after)}",
+    )
+    let waiting = api.signed(asked_person, "GET", "/api/invites", .None)?
+    let yes = api.signed(asked_person, "POST", "/api/invites/$name/accept", .Some(js.obj([])))?
+    let theirs = api.status(asked_person, name)?
+    s.ok(
+        "after a restart an invite waiting for its person's yes still waits for them, and their yes makes them a member",
+        (js.array(js.at(waiting.body, "invites")) is .Some(l) && l.any({ i => js.at(i, "fragment") == js.of(name) && js.at(i, "role") == js.text("viewer") }))
+            && yes.status == 200
+            && js.at(theirs.body, "role") == js.text("viewer"),
+        "$waiting $yes $theirs",
+    )
+    // the row a member added now gets is made from the fragment's own copy:
+    // only a copy that survived the restart carries the agent's turn
+    let listed_after = fragment.e2e.lanes.posts.listed_of(api, owner, busy)
+    let newcomer = api.person()?
+    let r = api.share(busy, api.identity(newcomer)?, "viewer")?
+    let theirs = s.eventually(os.secs(20), { => fragment.e2e.lanes.posts.listed_of(api, newcomer, busy) == listed_after })
+    s.ok(
+        "after a restart a list keeps what an agent was doing, and the fragment its own copy: a member added after it is sent the agent's turn",
+        listed_before == .Some(listed_after.clone()) && r.status == 200 && theirs,
+        js.obj([
+            ("before", (listed_before.map({ move l => fragment.e2e.lanes.posts.listed_said(l) }) ?? std.json.Value.Null)),
+            ("after", fragment.e2e.lanes.posts.listed_said(listed_after)),
+            ("newcomer", fragment.e2e.lanes.posts.listed_said(fragment.e2e.lanes.posts.listed_of(api, newcomer, busy))),
+        ]),
+    )
+    s.ai()?.say_next(["A small piece of something larger."])
+    api.signed(owner, "POST", "/api/f/$tooled/replay", .Some(js.obj([("run", js.of(js.at(tools_held, "id")))])))?
+    let tools_done = fragment.e2e.lanes.jobs.settle(api, owner, tooled, (js.at(tools_held, "id").as_i64() ?? 0), ["succeeded", "held"], os.secs(40))
+    let made = s.ai()?.calls()[tool_calls_before..].clone()
+    let kept = js.nth(js.at(js.at(tools_done, "output"), "answers"), 0)
+    s.ok(
+        "after a restart a replayed tool loop reuses the tool call it bought (its message and timing as kept), and buys only the call refused before",
+        js.at(tools_done, "status") == js.text("succeeded")
+            && made.len() == 1
+            && js.at(kept, "finish_reason") == js.text("tool_calls")
+            && js.at(js.at(kept, "timing"), "calls") == js.of(1i64)
+            && js.nth(js.at(made[0].body, "messages"), 1) == js.at(kept, "message")
+            && js.at(js.nth(js.at(made[0].body, "messages"), 2), "content") == js.text("a small piece of something larger")
+            && js.at(js.at(tools_done, "output"), "text") == js.text("A small piece of something larger."),
+        js.obj([("run", js.of(tools_done)), ("calls", js.of(made.len()))]),
+    )
+    let r = api.op(owner, name, "add_todo", "r1", js.obj([("text", js.text("survives"))]))?
+    s.ok("after a restart the replay returns the stored result", js.at(r.body, "replayed") == js.yes(true) && js.at(r.body, "result") == js.at(first.body, "result"), r)
+    api.signed(owner, "POST", "/api/f/$decider/replay", .Some(js.obj([("run", js.of(js.at(decision_held, "id")))])))?
+    let decision_done = fragment.e2e.lanes.jobs.settle(api, owner, decider, (js.at(decision_held, "id").as_i64() ?? 0), ["succeeded", "held"], os.secs(40))
+    let decisions_after = s.ai()?.calls().filter({ c => c.model == fragment.core.decide.Model.ClefFlash.id() }).len()
+    s.ok("after a restart a replay reuses the first paid decision and buys only the previously refused second", js.at(decision_done, "status") == js.text("succeeded") && js.at(js.at(decision_done, "output"), "one") == js.at(js.at(decision_done, "output"), "two") && decisions_after == decisions_before + 1, decision_done)
+    s.ok("after a restart the app's rows survive", count(api, owner, name) == 1, "count")
+    let r = api.status(member, name)?
+    s.ok("after a restart members survive", r.status == 200 && js.at(r.body, "role") == js.text("editor"), r)
+    let r = api.signed(added, "GET", "/api/identities/me", .None)?
+    s.ok("after a restart the registry still knows an added key", r.status == 200, r)
+    let r = api.signed(revoked, "GET", "/api/fragments", .None)?
+    s.ok("and a revoked key stays revoked", r.status == 401, r)
+    let r = api.signed(owner, "GET", "/api/ledger", .None)?
+    let steps = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(owner_id)), ("op", js.text("entries")), ("prefix", js.of("step:$paid@"))])))?
+    let settled = (js.array(js.at(steps.body, "entries")) is .Some(e) && e.len() == 1 && fragment.e2e.lanes.ledger.charged(e[0]).is_some())
+    // the fragments' meters land when their batches do: requests and a few
+    // dynamic workers' days (3000 µ$ each) may have charged the owner since
+    let kept = (e2e.both(js.at(r.body, "balanceMicros").as_i64(), balance.as_i64()) is .Some((now, then)) && now <= then && then - now < 50_000 && then < 51_000_000 && then > 50_000_000)
+    s.ok("after a restart the ledger is what it was: the step's charge, the balance less it", r.status == 200 && settled && kept, js.obj([("ledger", js.of(r.body)), ("then", js.of(balance)), ("steps", js.of(steps.body))]))
+    let capped = (js.array(js.at(r.body, "fragments")) is .Some(f) && f.any({ f => js.at(f, "fragment") == js.of(paid) && js.at(f, "capMicros") == js.of(7_000_000i64) }))
+    let again = api.signed(s.operator, "POST", "/api/ledger/$owner_id/grant", .Some(grant))?
+    let other = api.signed(s.operator, "POST", "/api/ledger/$owner_id/grant", .Some(js.obj([("id", js.text("restart-g")), ("micros", js.of(2_000_000i64)), ("by", js.of(op_id)), ("why", js.text(""))])))?
+    let cap_again = api.signed(owner, "PUT", "/api/f/$paid/cap", .Some(cap))?
+    let after = api.signed(owner, "GET", "/api/ledger", .None)?
+    s.ok(
+        "and its commands: the cap holds, a grant or a cap again changes nothing, another body under a grant's id is 409",
+        capped && again.status == 200 && other.status == 409 && cap_again.status == 200 && js.at(after.body, "purchasedMicros") == js.at(r.body, "purchasedMicros"),
+        "$again | $other | $cap_again | ${e2e.said(after.body)}",
+    )
+
+    let r = api.signed(owner, "GET", "/api/f/$paid/runs?limit=1", .None)?
+    s.ok("after a restart a paused operation is still paused", r.status == 200 && js.at(r.body, "paused") == js.list([js.text("summarize")]), r)
+    let r = api.status(owner, stored)?
+    s.ok("after a restart the installed code is the same: its operations, schemas and descriptions", js.at(r.body, "code") == js.of(code_before), js.at(r.body, "code"))
+    let r = api.signed(owner, "GET", "/api/f/$stored/triggers", .None)?
+    let on: Vec<std.json.Value> = js.items(js.at(r.body, "triggers")).map({ t => js.at(t, "run").clone() })
+    s.ok("and its triggers, in their order", on == [js.text("ingest"), js.text("ping"), js.text("boom"), js.text("tick")], r)
+    let r = api.signed(owner, "GET", "/api/f/$stored/channels/feed", .None)?
+    s.ok("and its channels", r.status == 200, r)
+    let r = api.op(owner, stored, "save", "after", js.obj([("texts", js.list([js.text("three")])), ("source", js.text("restart"))]))?
+    let next = fragment.e2e.lanes.jobs.records(api, owner, stored, "feed").find({ r => js.at(js.at(r, "body"), "text") == js.text("three") }).and_then({ move r => js.at(r, "seq").as_i64() })
+    s.ok("after a restart a channel's sequence goes on: the next record is n + 1", r.status == 200 && next == .Some(seq_before + 1), "${e2e.debug(next)} after $seq_before")
+    let token = (js.at(sc, "inboxToken").as_str() ?? "")
+    let r = fragment.e2e.lanes.jobs.inbox(api, stored, token, js.obj([("source", js.text("migrated")), ("payload", js.obj([("items", js.list([js.text("after the move")]))]))]), .None)?
+    let run = (js.nth(js.at(r.body, "runs"), 0).as_i64() ?? 0)
+    let ran = fragment.e2e.lanes.jobs.settle(api, owner, stored, run, ["succeeded", "held"], os.secs(40))
+    let items = api.op(owner, stored, "items", "q", js.obj([]))?
+    s.ok(
+        "and its channel trigger starts its run",
+        js.at(ran, "status") == js.text("succeeded") && (js.array(js.at(items.body, "result")) is .Some(a) && a.any({ i => js.at(i, "text") == js.text("after the move") && js.at(i, "source") == js.text("migrated") })),
+        items,
+    )
+    // a job's fetch opens the secret sealed before the restart
+    let upstream = fragment.fakes.http.Server.start(0) catch { e => fail base.oops("$e") }
+    let seen = std.sync.Mutex.new(Vec.new<str>())
+    let ran = e2e.beside({ => upstream_serves(upstream, seen) }, { => upstream.stop() }, { => try digested(api, owner, stored, "http://127.0.0.1:${upstream.port}/data") })
+    upstream.free()
+    let got = std.sync.Mutex.into_inner(move seen)
+    let ran = ran?
+    s.ok("after a restart a sealed secret opens: the job's fetch carries it", js.at(ran, "status") == js.text("succeeded") && got == ["Bearer $SECRET"], "${e2e.said(ran)} ${e2e.debug(got)}")
+    // and, holding it, it is still its owner's and their agents' alone
+    // (FIN-352): its link refused as before the restart
+    let shared = api.signed(owner, "PUT", "/api/f/$stored/visibility", .Some(js.obj([("visibility", js.text("link"))])))?
+    let status = api.status(owner, stored)?
+    s.ok(
+        "after a restart a fragment holding a key still has reach, and its link is refused (403 private_while_reaching)",
+        shared.status == 403 && js.at(shared.body, "reason") == js.text("private_while_reaching") && js.at(status.body, "reach") == js.yes(true) && js.at(status.body, "visibility") == js.text("members"),
+        "$shared $status",
+    )
+    // a browser's sessions, and the key its push subscriptions were made with
+    let r = fragment.e2e.lanes.signin.who(api, member_session)?
+    s.ok("after a restart a browser's platform session still signs it in", e2e.said(r).contains(MEMBER_EMAIL), r)
+    let r = restart_push_key(name, member_site, api)?
+    s.ok("and its site session on a fragment still works", r.status == 200, r)
+    let r = api.page(name, "__push-key", .Some(member_key_site))?
+    s.ok("and so does a site session a key opened (native.rs)", r.status == 200, r)
+    s.ok("the fragment's VAPID key is the one it had (sealed, and opened again)", js.at(r.body, "key").is_str() && js.at(r.body, "key") == js.of(vapid), "${e2e.said(js.at(r.body, "key"))} vs ${e2e.said(vapid)}")
+    s.ok("after a restart a person's search finds what it found", restart_found(owner, talk, api, "kale") == 1, "")
+    let r = api.signed(owner, "GET", "/api/fragments", .None)?
+    let held = (js.array(js.at(r.body, "fragments")) is .Some(l) && l.any({ f => js.at(f, "name") == js.of(talk) && js.at(f, "archived") == js.yes(true) }))
+    s.ok("and their archiving holds", held, r)
+    let off = (js.array(js.at(r.body, "fragments")) is .Some(l) && l.any({ f => js.at(f, "name") == js.of(stored) && js.at(f, "dock") == js.yes(false) }))
+    s.ok("and the app they took off their dock is off it still", off, r)
+    let pin_held = (js.array(js.at(r.body, "fragments")) is .Some(l) && l.any({ f => js.at(f, "name") == js.of(talk) && js.at(f, "pinned") == js.yes(true) }))
+    s.ok("and the chat they pinned is pinned still", pin_held, r)
+    let r = restart_say(owner, talk, api, "k2", "kale and chard")?
+    let next = s.eventually(os.secs(30), { => restart_found(owner, talk, api, "kale") == 2 })
+    s.ok("and a chat's new message reaches it: its search outbox goes on", r.status == 200 && next, r)
+
+    let r = api.op(owner, name, "add_todo", "r2", js.obj([("text", js.text("before the crash"))]))?
+    s.ok("a mutation before the crash", r.status == 200, r)
+    // Local workerd's Workflows keep a sleep as a timer in the process
+    // (miniflare's engine: no alarm behind it), so one sleeping through a
+    // crash of `wrangler dev` never wakes; Cloudflare's do, and celld's
+    // (each instance a cell, its sleep an alarm: docs/self-host.md, seam 1).
+    let napper = match s.durable_workflows() {
+        true => Option<str>.Some(fragment.e2e.lanes.jobs.jobs_fragment(s, api, owner, "restart-jobs", { _ => () })?.0),
+        false => {
+            s.skip("a job sleeping through a crash wakes and finishes, once", "local Workflows do not outlive their process")
+            Option<str>.None
+        }
+    }
+    // a delete whose cleanup the crash cuts short (cell ended.rs): the
+    // fragment's alarm finishes it after
+    let ended = s.named(api, owner, "restart-ended")?
+    s.create(api, owner, ended)?
+    api.share(ended, member.pubkey_hex(), "viewer")?
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(ended)), ("op", js.text("members")), ("fill", js.of(fragment.proto.limits.MEMBERS_MAX))])))?
+    if !(r.status == 200) { fail base.oops("members setup: $r") }
+    let r = api.signed(owner, "DELETE", "/api/f/$ended", .None)?
+    if !(r.status == 200) { fail base.oops("delete setup: $r") }
+    let left = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(ended)), ("op", js.text("ended"))])))?
+    let lists_left = (js.at(js.nth(js.at(left.body, "ended"), 0), "lists").as_i64() ?? 0)
+    s.ai()?.decide_next([js.obj([("answers", js.obj([])), ("usage", js.obj([("input_tokens", js.of(300i64))]))])])
+    let r = api.op(owner, decider, "decide", "bad-before-crash", decision.clone())?
+    let bad_decision = fragment.e2e.lanes.jobs.settle(api, owner, decider, fragment.e2e.lanes.jobs.started(r), ["held"], os.secs(40))
+    let calls_before_crash = s.ai()?.calls().filter({ c => c.model == fragment.core.decide.Model.ClefFlash.id() }).len()
+    // a file's version (FIN-340), named before the crash
+    s.commit(c, [("kept.md", .Some(b"the same bytes"))])?
+    let site = "fragment_site=$member_site"
+    let files = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "__files"), cookie: .Some(site.clone()), extra: [("accept", "application/json")], ..fragment.e2e.api.Call.default() })?
+    let kept = "${(js.array(js.at(files.body, "files")).and_then({ move a => a.find({ f => js.at(f, "path") == js.text("kept.md") }) }).and_then({ move f => js.at(f, "commit").as_str() }) ?? "")}"
+    if !(fragment.core.site.valid_version(kept)) { fail base.oops("a version before the crash: $files") }
+    // FIN-391: a site's paths kept for good describe the commit they were
+    // read from: a deploy whose install is refused leaves its tree served
+    // with none of the last one's, before a crash and after it
+    let unkept = kept_then_refused(mut s, api, owner, "restart-unkept", b"{\"operations\":3}", "site/assets/new-B4k9Qz2m.js")?
+    let moved = kept_then_refused(mut s, api, owner, "restart-moved", b"{\"immutable\":[\"fonts/**\"],\"operations\":3}", "site/fonts/new.woff2")?
+    // the race is held and cut by the code.storage fake's levers
+    let blobbed = match s.store_levers() {
+        true => Option<Blobbed>.Some(blobs_never_kept(mut s, api, owner)?),
+        false => {
+            for label in BLOBBED_CHECKS {
+                s.skip_lever(label, "held and failed file reads")
+            }
+            Option<Blobbed>.None
+        }
+    }
+    // the nap starts last, just before the crash: running, its sleep under
+    // way and its record not yet written when the node dies
+    let nap = match napper {
+        .Some(jobs) => {
+            let r = api.op(owner, jobs, "nap", "through-the-crash", js.obj([("ms", js.of(4000i64))]))?
+            let started = fragment.e2e.lanes.jobs.started(r)
+            let running = s.eventually(os.secs(10), { => ((try fragment.e2e.lanes.jobs.run(api, owner, jobs, started)) is .Ok(r) && js.at(r.body, "status") == js.text("running")) })
+            let asleep = running && !fragment.e2e.lanes.jobs.records(api, owner, jobs, "feed").any({ r => js.at(r, "kind") == js.text("nap") })
+            if !(asleep) { fail base.oops("the nap sleeps when the node crashes") }
+            Option<(str, i64)>.Some((jobs, started))
+        }
+        .None => Option<(str, i64)>.None,
+    }
+    s.crash()?
+    let api = s.start(false)?
+    if nap is .Some((jobs, started)) {
+        let woke = fragment.e2e.lanes.jobs.settle(api, owner, jobs, started, ["succeeded", "held"], os.secs(60))
+        let naps = fragment.e2e.lanes.jobs.records(api, owner, jobs, "feed").filter({ r => js.at(r, "kind") == js.text("nap") }).len()
+        s.ok("a job sleeping through a crash wakes and finishes, once", js.at(woke, "status") == js.text("succeeded") && naps == 1, "${e2e.said(woke)} ($naps nap records)")
+    }
+    if blobbed is .Some(blobbed) {
+        let seen = js.obj([
+            ("pins", js.of(js.at(api.status(owner, blobbed.name)?.body, "pins"))),
+            ("a", js.of(blob_caching(api, blobbed)?)),
+            ("b", js.of(other_asset(api, blobbed)?)),
+        ])
+        s.ok(
+            "after a crash, a refresh cut between its pointer reads kept nothing of it: live the commit before, both assets' bytes its own, revalidated, never kept for good",
+            js.at(js.at(seen, "pins"), "live") == js.of(blobbed.commit) && js.nth(js.at(js.at(seen, "a"), "asset"), 2) == js.text("console.log('a, second')") && js.at(seen, "b") == js.list([js.of(200i64), js.text("console.log('b, second')")]) && js.at(js.at(seen, "a"), "kept") == js.yes(false) && js.nth(js.at(js.at(seen, "a"), "version"), 0) == js.of(200i64),
+            seen,
+        )
+        // its replay, the read answering again: the next commit whole; and again, the same
+        s.fake()?.fail_file_read(.None)
+        let (once, twice) = (restart_refresh(owner, blobbed, api)?, restart_refresh(owner, blobbed, api)?)
+        let replayed = js.obj([
+            ("once", js.of(once.status)),
+            ("twice", js.of(twice.status)),
+            ("pins", js.of(js.at(api.status(owner, blobbed.name)?.body, "pins"))),
+            ("a", js.of(blob_caching(api, blobbed)?)),
+            ("b", js.of(other_asset(api, blobbed)?)),
+        ])
+        s.ok(
+            "its refresh replayed lands the next commit whole, its pin and both assets' bytes; replayed again, the same",
+            once.status == 200 && twice.status == 200 && js.at(js.at(replayed, "pins"), "live") == js.of(blobbed.next) && js.nth(js.at(js.at(replayed, "a"), "asset"), 2) == js.text("console.log('a, third')") && js.at(replayed, "b") == js.list([js.of(200i64), js.text("console.log('b, third')")]),
+            replayed,
+        )
+    }
+    let after: Vec<std.json.Value> = [
+        revalidated(api, unkept.0, ["assets/a-Ikq0sZO3.js", unkept.1])?,
+        revalidated(api, moved.0, ["assets/a-Ikq0sZO3.js", moved.1])?,
+    ]
+    s.ok(
+        "after a crash a refused deploy's tree is still served with none of the last install's kept paths: its files revalidated, the new ones too",
+        after.all({ r => js.at(r, "ok") == js.yes(true) }),
+        js.of(after),
+    )
+    let (book, shown) = book_of(api, owner)?
+    s.ok(
+        "after a crash back on the configuration from before the key's row (a rollback), the ledger charges with that book again",
+        book == book_before && shown == version,
+        "${e2e.said(js.at(book, "keys"))} (before: ${e2e.said(js.at(book_before, "keys"))})",
+    )
+    api.signed(owner, "POST", "/api/f/$decider/replay", .Some(js.obj([("run", js.of(js.at(bad_decision, "id")))])))?
+    let bad_again = fragment.e2e.lanes.jobs.settle(api, owner, decider, (js.at(bad_decision, "id").as_i64() ?? 0), ["held"], os.secs(40))
+    s.ok("after a crash a malformed paid decision remains rejected without another vendor call", js.at(bad_again, "error") == js.at(bad_decision, "error") && js.at(bad_again, "status") == js.text("held") && s.ai()?.calls().filter({ c => c.model == fragment.core.decide.Model.ClefFlash.id() }).len() == calls_before_crash, bad_again)
+    let r = api.op(owner, name, "add_todo", "r2", js.obj([("text", js.text("before the crash"))]))?
+    s.ok("after a crash an acknowledged mutation replays", js.at(r.body, "replayed") == js.yes(true), r)
+    s.ok("after a crash no acknowledged write is lost", count(api, owner, name) == 2, "count")
+    let r = api.status(owner, name)?
+    s.ok("after a crash pins and code survive", js.at(js.at(r.body, "pins"), "live") == js.of(live) && js.at(js.at(r.body, "code"), "sha") == js.of(live), r)
+    let r = api.page(name, "__file?path=kept.md&v=$kept", .Some(site))?
+    s.ok("after a crash a file's version still answers its bytes, kept for good", r.status == 200 && r.text == "the same bytes" && r.header("cache-control") == "private, max-age=31536000, immutable", r)
+    let r = api.signed(member, "GET", "/api/fragments", .None)?
+    s.ok("after a crash the member's list survives", r.text.contains(name), r)
+    s.ok("and a person's search, both messages in it", restart_found(owner, talk, api, "kale") == 2, "")
+    s.commit(c, [("after.md", .Some(b"refreshes still land"))])?
+    let r = api.signed(owner, "GET", "/api/f/$name/file?path=after.md", .None)?
+    s.ok("after a crash a refresh still moves the pins", r.status == 200 && r.text == "refreshes still land", r)
+    let (cleaned, last) = s.ended_cleaned(api, ended)
+    s.ok("after a crash a delete's cleanup it cut short finishes ($lists_left lists were left to tell)", lists_left > 0 && cleaned, last)
+    let r = api.signed(member, "GET", "/api/fragments", .None)?
+    s.ok("and the deleted fragment has left its member's list", r.status == 200 && !r.text.contains("\"$ended\""), r)
+    openbao_restart(mut s)?
+}
+
+/// The checks of OpenBao behind the cell's secrets, across its stop and
+/// start (docs/self-host.md, seam 12).
+priv const OPENBAO: [str; 2] = [
+    "with OpenBao down, a sign-in fails at once as the platform's own failure, with a reference and no word of OpenBao (fragment_core::public_error): the cell's read of its sign-in's secrets is an error, never a hang",
+    "OpenBao started again unseals itself from its key file, initialised once, and the next sign-in reads its secrets: the cell not restarted",
+]
+
+/// OpenBao down, then up, under a node started fresh: no isolate holds the
+/// secrets a sign-in reads (WorkOS's client id as it begins).
+priv fn openbao_restart(mut s: fragment.e2e.Suite) needs { e2e.All } fails { base.Oops } {
+    if !s.has_openbao() {
+        for label in OPENBAO {
+            s.skip(label, "the run's secrets are not OpenBao's (FRAGMENT_E2E_SECRETS=vars, or wrangler's own store)")
+        }
+        return
+    }
+    s.stop()?
+    let api = s.start(false)?
+    s.openbao_down()?
+    let t0 = clock.now()
+    let r = api.unsigned("GET", "/auth/login?return=/&login_hint=openbao-down%40e2e.test", .None)?
+    let took = e2e.since(t0)
+    s.ok(OPENBAO[0], r.status == 500 && r.error() == "host_failed" && r.message().contains("(reference ") && !r.text.contains("OpenBao") && took < os.secs(10), "$r in ${e2e.took(took)}")
+    let up = s.openbao_up()?
+    let r = api.workos_callback("openbao-up@e2e.test")?
+    let signed = r.cookies().any({ c => c.starts_with("fragment_session=") && c.len() > "fragment_session=".len() + 1 })
+    let once = s.openbao_initialisations()?
+    s.ok(OPENBAO[1], r.status == 302 && signed && once == 1, "$r (OpenBao up again in ${e2e.took(up)}, initialised $once time(s))")
+
+}

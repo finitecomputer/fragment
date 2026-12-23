@@ -1,0 +1,489 @@
+/// The bridge's SimpleX (docs/bridge.md, "SimpleX"): one `simplex-chat`
+/// core per agent its owner linked, each a child process of the bridge,
+/// driven over its bot API by `link`'s rules. One task (`Manager`) owns
+/// every core, so no two things ever drive one.
+///
+/// - **Only where the image says, only while always on.** Nothing here
+///   runs unless the image names the core (`BRIDGE_SIMPLEX_BIN`), and a
+///   core runs only while the computer is always on (`alwaysOn` in its
+///   view: the always-on seat) and its agent's link is not off. A computer
+///   that is not always on runs none: a sleeping one would hear nothing.
+/// - **Its state** is `<dir>/<agent>/` (`/data/simplex/<agent>/`): the
+///   core's two databases (`sx_chat.db`, `sx_agent.db`), its files and temp
+///   folders (on one device: a received file is renamed from one into the
+///   other), and `link.json` (the link, the agent it is of, the start it
+///   last ran in), written whole before what it causes is done.
+/// - **The hold stops every core** before the bridge answers it (`quiet`),
+///   so a save takes the core's databases as they are, whole: planned stops
+///   (a sleep, a restart, an update) lose nothing. The core starts again
+///   when the hold goes. `/_start` after `/_stop` crashes v7.0.3, so it
+///   is the process that stops (SIGTERM; the lab: whole, no `-wal`).
+/// - **A start that went back in time** (the platform's
+///   `restored.rollback`, once in a start, for a link last run before it)
+///   forces a ratchet sync (`link`).
+/// - **A link changed asks for a save**: the keepalive held for a moment,
+///   so the platform saves as the work ends, rather than within 15
+///   minutes of the next turn.
+/// - **What a core prints is not logged**: it echoes the commands it gets,
+///   message text among them. Its exits are, by their code.
+/// - **Only its owner links or unlinks it**, from their Settings, which
+///   hand the link page a ticket the platform signed (`door`): the bridge
+///   takes each once, makes the link's door key, and registers it at the
+///   platform before any invitation exists; the invitation is shown only to
+///   the page whose ticket made it (`View`'s `session`).
+/// - **Its SimpleX chat** (Paul, 2026-10-26): a chat of its own with its
+///   owner, labelled `<label>-simplex`, its name in full chosen once as the
+///   link is first bound and written to `link.json` before the chat is made
+///   (`Saved::chat`), which its poster then makes for them by that name, or
+///   finds made (`ensure_chat`). An unlink leaves it, its history kept; a
+///   link again is that chat again.
+/// - **The owner's messages** go to that chat as relayed records
+///   (docs/chat-records.md, "A relayed message"), each by its sender's id,
+///   so a message read again is one record; a file it carries (a voice
+///   message's) is received first and carried as its attachment.
+/// - **Its name in the owner's app** is the agent's title as its status
+///   says it now, read every `TITLE_EVERY_MS` while its core runs; the core
+///   is asked to show it (`Cmd::Profile`) once each time it comes up and once
+///   a rename. Its first start makes the profile with the agent's label,
+///   which the core always takes: `--create-bot-display-name` names no
+///   profile it already has, which is why a rename asks.
+/// - **An owner's old SimpleX conversation** (FIN-463, `stage`): set aside
+///   before the move's routine reaches the agent (`set_aside_first`), so
+///   its import cannot end the stage first; adopted only by its owner's
+///   ticket (`adopt`), from their Settings: read once in maintenance mode
+///   (`maintenance_read`: nothing subscribed, so nothing new arrives before
+///   what the chat held is marked delivered), its door's key registered,
+///   then the link bound to their contact (`link::Input::Adopt`).
+/// - **What the agent says in that chat** comes back here once posted
+///   (`Handle::reply`), whatever started its turn, and goes to the owner's
+///   app: the chat is their phone while linked (`Engine::mirror`).
+namespace fragment.bridge.simplex.run
+
+/// Each agent's state, under its directory.
+pub const LINK_FILE: str = "link.json"
+/// The bot API answers within this of its process starting, or the start
+/// failed (the lab: about half a second).
+pub const CONNECT_MS_MAX: u64 = 30_000
+/// A core is given this long to stop on SIGTERM, then killed.
+pub const STOP_MS_MAX: u64 = 3_000
+/// A core that stops on its own this often in `EXITS_WINDOW_MS` is not
+/// started again until its owner asks (a link, an unlink) or the bridge
+/// starts again.
+const EXITS_MAX: u64 = 3
+const EXITS_WINDOW_MS: u64 = 10 * 60_000
+/// A core that stopped on its own is started again after this, doubled
+/// for each exit in the window.
+const RESTART_MS: u64 = 2_000
+/// A link's change holds the keepalive this long: the platform saves once
+/// it closes (docs/computers.md, "Saves").
+const PULSE_MS: u64 = 3_000
+/// A core told to stop while commands are under way gets this long to
+/// answer them (an unlink's delete) first.
+const DRAIN_MS: u64 = 5_000
+const TICK_MS: u64 = 100
+/// A sync still waiting reads the core's state this often until it is `ok`.
+pub const RESYNC_MS: u64 = 30_000
+/// An invitation whose scan an earlier life took and did not accept is
+/// looked at again this long after, before a new one is shown beside it:
+/// one the core had queued its acceptance of is usually accepted within a
+/// moment of its start (the lab's, about 130 ms). Nothing is torn down at
+/// it (`link::Link::earlier`), so a later finish still links.
+pub const RECHECK_MS: u64 = 10_000
+const INBOX_MAX: u64 = 256
+const WRITER_MAX: u64 = 64
+/// What the core's last words (stderr) are kept to, for its exit's line.
+const STDERR_TAIL_BYTES: u64 = 2_048
+/// An agent's name, as its SimpleX profile shows it, at most.
+const DISPLAY_NAME_MAX: u64 = 32
+/// A running core's agent's name is read again this often (its title, as
+/// our Hermes image reads it as often: docs/api.md, "An agent's name and
+/// picture"), so a rename reaches its owner's app within it.
+const TITLE_EVERY_MS: u64 = 10_000
+/// Messages waiting to be posted for one agent, at most; past it the
+/// oldest wait for the next start's catch-up.
+const POSTS_MAX: u64 = 64
+/// Files a link waits to receive at once, at most.
+const FILES_MAX: u64 = 32
+/// A file not received this long after its message is given up on: the
+/// message is posted with a note that it did not arrive. The core retries
+/// a server it cannot reach for good, and says nothing (a computer on
+/// Cloudflare reaches no XFTP server: docs/bridge.md, "SimpleX"); a voice
+/// note or a photo arrives in seconds.
+pub const FILE_WAIT_MS: u64 = 3 * 60 * 1000
+/// Files given up on that a link keeps, at most (`Saved::abandoned`).
+const ABANDONED_MAX: u64 = 64
+/// A cancel still to be taken is asked again this often while its core runs.
+const CANCEL_RETRY_MS: u64 = 10_000
+/// Its SimpleX chat is looked for (or made) this often while it is neither.
+const CHAT_LOOK_MS: u64 = 30_000
+/// The tickets an agent's link took, kept until they would have run out
+/// anyway, at most (each holds 10 minutes; its owner makes them by hand).
+const USED_MAX: u64 = 64
+/// A file carried over SimpleX either way, at most: a reply's sent, an
+/// owner's forwarded to the chat. Its own, below a chat's attachment
+/// (`limits::ATTACHMENT_MAX_BYTES`): XFTP takes up to 1 GB, but the
+/// platform's relay carries 32 MiB a connection both ways, four at once,
+/// 2 GiB a computer a day (`fragment_core::relay`), so this, padded into
+/// XFTP's 4 MB chunks (28 MB), is one connection's worth: about four
+/// minutes at 100 KB/s. A reply's larger file stays in the chat alone.
+pub const FILE_BYTES_MAX: u64 = 25 * 1024 * 1024
+/// `fragment_core::relay::BYTES_MAX`, which the cell holds a relay to (its
+/// own workspace: a copy, for the assertion below).
+const RELAY_BYTES_MAX: u64 = 32 << 20
+/// Files a link sends at once, at most (asked of its core, or uploading):
+/// a reply's most. Past it, a file's note goes in its place.
+const SENDING_MAX: u64 = fragment.bridge.limits.ATTACHMENTS_MAX
+/// A file not uploaded this long after its send was answered is given up
+/// on: its send cancelled at the core, its copy let go, and its note sent.
+/// The core retries a server it cannot reach for good, saying nothing (as
+/// for a receive, `FILE_WAIT_MS`); `FILE_BYTES_MAX` at 100 KB/s is about
+/// four minutes.
+pub const SEND_WAIT_MS: u64 = 5 * 60 * 1000
+/// Entries of a link's `OUT_DIR` one sweep reads, at most.
+const OUT_SWEEP_MAX: u64 = 1024
+/// A maintenance read of an identity to adopt ends within this, or the
+/// adoption is refused (the lab: under a second).
+const MAINT_MS_MAX: u64 = 20_000
+/// A set-aside of a stage's identity is tried this often, this far apart,
+/// while the platform does not answer; then again at the bridge's next start.
+const SET_ASIDE_TRIES: u32 = 3
+const SET_ASIDE_RETRY_MS: u64 = 10_000
+/// A move's routine waits at most this long for its stage's SimpleX files
+/// to be set aside before it reaches the agent; past it the routine goes
+/// on, and Link SimpleX is the way (a stage read past it is in debt to
+/// nothing: each range read has its own deadline, `limits::HTTP_TIMEOUT_MS`).
+const SET_ASIDE_WAIT_MS: u64 = 10 * 60_000
+/// An adoption committed and not yet finished is tried again this often.
+const COMMIT_RETRY_MS: u64 = 10_000
+/// Where a link's copies of the files it sends wait, in its directory: a
+/// folder each (`<life>-<n>`), so its receiver sees the file's own name.
+pub const OUT_DIR: str = "out"
+
+// a file, padded into chunks, is one relay's worth, and the sweep sees every send
+const HOLDS_1: () = { assert nums.div_ceil(FILE_BYTES_MAX, 4_000_000) * 4_000_000 < RELAY_BYTES_MAX && SENDING_MAX <= OUT_SWEEP_MAX }
+// an agent's name is one the wire takes
+const HOLDS_2: () = { assert DISPLAY_NAME_MAX <= fragment.bridge.simplex.wire.NAME_MAX_BYTES }
+
+/// What the image gives the bridge for SimpleX (main.rs reads it).
+pub struct Config {
+    /// `BRIDGE_SIMPLEX_BIN`: the core.
+    pub bin: str,
+    /// `BRIDGE_SIMPLEX_DIR`: each agent's state (`/data/simplex`).
+    pub dir: str,
+    /// `BRIDGE_SIMPLEX_SMP`, `BRIDGE_SIMPLEX_XFTP`: servers to use (a
+    /// test's); none, the core's own presets.
+    pub smp: Option<str>,
+    pub xftp: Option<str>,
+}
+
+/// What an agent's link page is told (`GET /simplex/state`).
+@derive(Eq)
+pub struct View {
+    pub agent: str,
+    /// `off`, `asking` (an invitation is being made), `inviting` (shown,
+    /// unused), `adopting` (its owner's old SimpleX chat being kept),
+    /// `linked`.
+    pub phase: str,
+    /// Off, with its owner's old SimpleX conversation set aside from its
+    /// move's stage: its owner may keep it (`POST /simplex/adopt`).
+    pub staged: bool,
+    /// The one-time invitation, while inviting: the full link every
+    /// SimpleX app reads, and the short one when the server made it.
+    pub link: Option<str>,
+    pub short: Option<str>,
+    /// The SimpleX contact it is linked to, by their name.
+    pub name: Option<str>,
+    /// While inviting: whether the invitation is for whoever asks (`link`
+    /// and `short` are shown only to the page whose ticket made it).
+    pub hidden: bool,
+    pub always_on: bool,
+    /// Its core runs now.
+    pub running: bool,
+    /// Why it does not run, or what last went wrong, in plain words.
+    pub why: Option<str>,
+}
+
+impl std.Json for View {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("agent", x.agent)
+        o.field("phase", x.phase)
+        o.field_if(x.staged, "staged", x.staged)
+        o.field_if(x.link.is_some(), "link", x.link)
+        o.field_if(x.short.is_some(), "short", x.short)
+        o.field_if(x.name.is_some(), "name", x.name)
+        o.field_if(x.hidden, "hidden", x.hidden)
+        o.field("alwaysOn", x.always_on)
+        o.field("running", x.running)
+        o.field_if(x.why.is_some(), "why", x.why)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        View.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = View {
+            agent: f.need("agent")?,
+            phase: f.need("phase")?,
+            staged: f.need("staged")?,
+            link: f.or("link", .None)?,
+            short: f.or("short", .None)?,
+            name: f.or("name", .None)?,
+            hidden: f.need("hidden")?,
+            always_on: f.need("alwaysOn")?,
+            running: f.need("running")?,
+            why: f.or("why", .None)?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("View")
+    }
+}
+
+/// Why a link page's ask was refused: its status, and why in plain words.
+@derive(Eq)
+pub struct Refused {
+    pub status: u16,
+    pub why: str,
+    /// What it is, where the platform tells refusals apart (a handover's:
+    /// `not_linked`, `busy`, `moved`, `not_moved`, `too_large`, `corrupt`).
+    pub code: Option<str>,
+}
+
+fn Refused.new(status: u16, why: str) -> Refused {
+    Refused { status, why: why.clone(), code: .None }
+}
+
+fn Refused.coded(move me: Refused, code: str) -> Refused {
+    Refused { code: .Some(code.clone()), ..me }
+}
+
+/// What reaches the manager.
+pub enum Msg {
+    /// The computer as the bridge last read it, and the agents it runs.
+    Computer { computer: fragment.bridge.api.Computer, agents: Vec<fragment.bridge.runtime.Agent> },
+    /// What `agent`'s page is told: its invitation only for `session`.
+    View { agent: str, session: Option<str>, reply: chan.Answer<Option<View>> },
+    /// A link's or an adoption's ticket (`act`), checked and taken
+    /// (`door::check`, once).
+    Ticket { agent: str, act: str, ticket: fragment.bridge.simplex.door.Ticket, reply: chan.Answer<Result<View, Refused>> },
+    /// The move's routine named `agent`'s stage: its SimpleX identity, if
+    /// it holds one, set aside, and `reply` told once it is kept or given
+    /// up on (at once when there is nothing to set aside).
+    Staged { agent: str, stage: str, reply: chan.Answer<()> },
+    /// A set-aside's end.
+    SetAside { agent: str, stage: str, result: Result<fragment.bridge.simplex.stage.Staged, fragment.bridge.simplex.stage.Refusal> },
+    /// Its owner keeps their old SimpleX chat: done off the loop, as a job
+    /// (`Handle.adopt_whole`; Rust's `Handle::adopt` spawns it itself).
+    Adopts { agent: str, ticket: fragment.bridge.simplex.door.Ticket, reply: chan.Answer<Result<View, Refused>> },
+    /// Its owner keeps their old SimpleX chat (an adoption's ticket taken,
+    /// `nonce`): its staged identity read in maintenance mode.
+    Adopt { agent: str, nonce: str, reply: chan.Answer<Result<View, Refused>> },
+    /// That adoption's door key, registered at the platform: the link bound,
+    /// its name as its title was read just before (none: not read), so
+    /// their app's first word of the move names it.
+    Adopted { agent: str, nonce: str, key: fragment.bridge.simplex.door.Key, title: Option<Option<str>>, reply: chan.Answer<Result<View, Refused>> },
+    /// That adoption's door key, refused by the platform: let go.
+    AdoptFailed { agent: str, nonce: str },
+    /// Its owner's link, its door's key registered: an invitation, shown
+    /// to `session`.
+    Want { agent: str, key: fragment.bridge.simplex.door.Key, session: str, reply: chan.Answer<Result<View, Refused>> },
+    /// Its owner's unlink, by an unlink's ticket.
+    Unlink { agent: str, ticket: fragment.bridge.simplex.door.Ticket, reply: chan.Answer<Result<View, Refused>> },
+    /// An agent's title, as its status said it (read off the loop,
+    /// `read_names`): none when it has none; an error when it did not answer.
+    Titled { agent: str, title: Result<Option<str>, str> },
+    /// A core's bot API answered.
+    Up { agent: str, epoch: u64 },
+    /// A frame its core sent.
+    Frame { agent: str, epoch: u64, text: str },
+    /// A core's process ended (`why`: its code and last words).
+    Exited { agent: str, epoch: u64, why: str },
+    /// A core's bot API closed while its process may live on.
+    Lost { agent: str, epoch: u64 },
+    /// The agent's reply to a message relayed from SimpleX, posted: to
+    /// its owner's app, its text, then its files (copied, `outgoing`).
+    Reply { agent: str, text: str, files: Vec<Outgoing> },
+    /// A message of its owner's, of this item, is on their chat (`ok`, as
+    /// `seq` when this life posted it), or was refused there (its poster's
+    /// word).
+    Delivered { agent: str, item: i64, ok: bool, seq: Option<u64> },
+    /// What the agent works on in its SimpleX chat now: the seqs there its
+    /// running turns answer (the engine's `working`).
+    Working { agent: str, seqs: sorted.Set<u64> },
+    /// Its SimpleX chat's name is someone else's (`ensure_chat`): another is
+    /// chosen.
+    ChatTaken { agent: str, chat: str },
+    /// The platform hands `agent`'s link over to its door (a handover's
+    /// ticket): marked moved, its core stopped, then packed off the loop.
+    Handover { agent: str, ticket: fragment.bridge.simplex.door.Ticket, reply: chan.Answer<Result<Handing, Refused>> },
+    /// A handover's pack ended: given (`failed` none), or not, and then
+    /// moved no more.
+    Packed { agent: str, failed: bool, reply: chan.Answer<()> },
+    /// The way back (a back's ticket): its door's newest save is placed off
+    /// the loop, into its directory.
+    Back { agent: str, ticket: fragment.bridge.simplex.door.Ticket, reply: chan.Answer<Result<(str, Option<fragment.bridge.simplex.door.Key>), Refused>> },
+    /// That save placed, or not: the link moved no more once it is,
+    /// `behind` its door's newest effects forced to sync.
+    Placed { agent: str, back: Back, behind: bool, reply: chan.Answer<Result<View, Refused>> },
+}
+
+/// One nobody takes any more: whoever asked hears that no answer comes.
+pub fn Msg.free(move m: Msg) {
+    match move m {
+        .View { reply, .. } => reply.free(),
+        .Ticket { reply, .. } | .Adopts { reply, .. } | .Adopt { reply, .. } | .Adopted { reply, .. } | .Want { reply, .. } | .Unlink { reply, .. } | .Placed { reply, .. } => reply.free(),
+        .Staged { reply, .. } | .Packed { reply, .. } => reply.free(),
+        .Handover { reply, .. } => reply.free(),
+        .Back { reply, .. } => reply.free(),
+        .Computer { .. } | .SetAside { .. } | .AdoptFailed { .. } | .Titled { .. } | .Up { .. } | .Frame { .. } | .Exited { .. } | .Lost { .. } | .Reply { .. } | .Delivered { .. } | .Working { .. } | .ChatTaken { .. } => {}
+    }
+}
+
+/// Tells the manager, waiting while its inbox is full; false once it is
+/// gone (or this task is cancelled).
+fn tell(tx: chan.Queue<Msg>, move m: Msg) -> bool needs { bridge.All } {
+    match move tx.put(move m) {
+        .Some(back) => {
+            back.free()
+            false
+        }
+        .None => true,
+    }
+}
+
+/// Starts the manager: its handle. `quiet` is true while no core runs
+/// (the bridge's answer to a hold waits on it); `hold` is the platform's
+/// hold file.
+pub fn start(cfg: Config, api: fragment.bridge.api.Api, quiet: std.sync.Shared<std.sync.Atomic<bool>>, hold: str, relaying: chan.Watch<sorted.Map<str, Option<str>>>, stop: chan.Watch<bool>) -> (Handle, Manager) needs { bridge.All } {
+    if (try keep_private(cfg.dir)) is .Err(e) {
+        fragment.bridge.log.event("simplex.dir_unkept", js.obj([("dir", js.text(cfg.dir)), ("error", js.text("$e"))]))
+    }
+    let tx = chan.Queue.new<Msg>(INBOX_MAX)
+    let h = Handle { tx: tx.share(), api: api.share(), dir: cfg.dir.clone() }
+    // the cores' way out: SimpleX's file servers through the platform's relay
+    let listener: Option<net.Listener> = .None
+    let socks: Option<u16> = .None
+    match move (try net.listen(std.sys.SocketAddr.localhost(0))) {
+        .Ok(l) => {
+            socks = (try l.port()).ok()
+            match move std.mem.replace(mut listener, .Some(move l)) {
+                .Some(old) => old.close(),
+                .None => {}
+            }
+        }
+        .Err(e) => fragment.bridge.log.event("simplex.socks_unbound", js.obj([("error", js.text("$e"))])),
+    }
+    let m = Manager { cfg: cfg.clone(), api: api.share(), quiet: quiet.share(), hold: hold.clone(), tx: move tx, jobs: task.Jobs.new<Job>(), slots: Vec.new_linear<Slot>(), computer: .None, held: false, pulse: chan.Watch.new(false), pulse_until: .None, relaying: relaying.share(), socks, listener: move listener, offer: chan.Watch.new<Option<fragment.bridge.api.RelayOffer>>(.None), stop: stop.share() }
+    (move h, move m)
+}
+
+/// What the manager starts and does not wait for: each a task Rust spawned,
+/// with what it took along.
+enum Job {
+    /// The keepalive, held for a moment at each link's change.
+    Keeps,
+    /// The cores' way out.
+    Socks { listener: net.Listener },
+    /// Its own task: a page closed midway (its request dropped) never
+    /// leaves an adoption half asked, holding off every other link.
+    Adopts { agent: str, ticket: fragment.bridge.simplex.door.Ticket, reply: chan.Answer<Result<View, Refused>> },
+    /// A stage's identity set aside in `dir`.
+    SetsAside { agent: str, stage: str, dir: str },
+    /// An agent's title read.
+    Names { agent: str },
+    /// A core's end, with its last words.
+    Ends { core: child.Child, epoch: u64, agent: str, ended: chan.Watch<bool> },
+    /// A core's bot API, then its frames.
+    Talks { agent: str, epoch: u64, pid: u32, writes: chan.Queue<str>, gone: chan.Watch<bool> },
+    /// An agent's poster on its SimpleX chat.
+    Posts { agent: fragment.bridge.runtime.Agent, chat: str, posts: chan.Queue<Post> },
+}
+
+/// One nobody does any more, as Rust drops a task never polled.
+fn Job.free(move j: Job) needs { bridge.All } {
+    match move j {
+        .Keeps | .SetsAside { .. } | .Names { .. } => {}
+        .Socks { listener } => listener.close(),
+        .Adopts { reply, .. } => reply.free(),
+        .Ends { core, ended, .. } => {
+            core.signal(9)
+            core.free()
+            ended.free()
+        }
+        .Talks { writes, gone, .. } => {
+            writes.free()
+            gone.free()
+        }
+        .Posts { posts, .. } => {
+            posts.close()
+            posts.free()
+        }
+    }
+}
+
+/// What the jobs share.
+struct Works {
+    h: Handle,
+    pulse: chan.Watch<bool>,
+    offer: chan.Watch<Option<fragment.bridge.api.RelayOffer>>,
+    stop: chan.Watch<bool>,
+}
+
+fn Works.free(move w: Works) needs { bridge.All } {
+    let Works { h, pulse, offer, stop } = move w
+    h.free()
+    pulse.free()
+    offer.free()
+    stop.free()
+}
+
+fn did(w: Works, move j: Job) needs { bridge.All } {
+    match move j {
+        .Keeps => fragment.bridge.driver.keepalive(w.h.api, w.pulse, os.ms(fragment.bridge.limits.KEEPALIVE_PING_MS), w.stop),
+        .Socks { listener } => {
+            fragment.bridge.simplex.socks.serve(listener, w.h.api, w.offer, w.stop)
+            listener.close()
+        }
+        .Adopts { agent, ticket, reply } => {
+            let _ = reply.send(try w.h.adopt_whole(agent, ticket))
+        }
+        .SetsAside { agent, stage, dir } => sets_aside(w, agent, stage, dir),
+        .Names { agent } => {
+            // bounded: one call, within the API's own timeout
+            let title: Result<Option<str>, str> = match (try w.h.api.title(agent, agent)) {
+                .Ok(t) => .Ok(t),
+                .Err(e) => .Err("$e"),
+            }
+            let _ = tell(w.h.tx, Msg.Titled { agent, title })
+        }
+        .Ends { core, epoch, agent, ended } => ends(w, move core, epoch, agent, move ended),
+        .Talks { agent, epoch, pid, writes, gone } => {
+            talks(w, agent, epoch, pid, writes, gone)
+            writes.free()
+            gone.free()
+        }
+        .Posts { agent, chat, posts } => {
+            poster(w.h.api, agent, chat, posts, w.h.tx, w.stop)
+            posts.close()
+            posts.free()
+        }
+    }
+}
+
+/// Whether that time passed; not, when the bridge stops first (or this task
+/// is cancelled).
+fn rested(stop: chan.Watch<bool>, ns: u64) -> bool needs { bridge.All } {
+    let until = clock.after(ns)
+    task.select({ mut round => {
+        if stop.is(true, round) {
+            .Some(false)
+        } else if round.at(until) {
+            .Some(true)
+        } else {
+            .None
+        }
+    } }) ?? false
+}

@@ -1,0 +1,118 @@
+namespace fragment.hermes_boot.python
+
+priv fn tmp(tag: str) -> str needs { bridge.All } {
+    let d = paths.join(os.temp_dir(), "hermes-boot-python-$tag-${os.pid()}")
+    let _ = try files.remove_dir_all(d)
+    files.create_dir_all(d) catch { e => base.broken<()>("$d: $e") }
+    d
+}
+
+/// An environment as uv makes one: its `pyvenv.cfg`, its `python`, and
+/// (`pip`) pip's script.
+priv fn env_of(dir: str, version: str, pip: bool) needs { bridge.All } fails { os.Error } {
+    files.create_dir_all(paths.join(dir, "bin"))?
+    files.write_text(paths.join(dir, "pyvenv.cfg"), "home = /usr/local/bin\nimplementation = CPython\nuv = 0.12.3\nversion_info = $version\ninclude-system-site-packages = false\n")?
+    let _ = try files.remove_file(paths.join(dir, "bin/python"))
+    files.symlink(PYTHON, paths.join(dir, "bin/python"))?
+    if pip {
+        files.write_text(paths.join(dir, "bin/pip"), "")?
+    }
+}
+
+/// Goal: a start keeps an environment of the image's Python, a patch
+/// release apart included (valid); makes one where there is none, or an
+/// empty directory (a first start); adds pip to one a cut start left
+/// without it (restart); and sets aside one of another Python, or one
+/// it cannot read (invalid).
+test "a start keeps makes mends or sets aside" {
+    provide { bridge.Host } {
+        let root = tmp("plan")
+        let dir = paths.join(root, "python")
+        assert plan(dir, "3.14") == Plan.Make // none yet
+        files.create_dir_all(dir)?
+        assert plan(dir, "3.14") == Plan.Make // an empty directory
+        env_of(dir, "3.14.7", true)?
+        assert plan(dir, "3.14") == Plan.Keep
+        env_of(dir, "3.14.2", true)?
+        assert plan(dir, "3.14") == Plan.Keep // a patch release apart
+        files.remove_file(paths.join(dir, "bin/pip"))?
+        assert plan(dir, "3.14") == Plan.AddPip // a start cut before pip
+        env_of(dir, "3.13.5", true)?
+        assert plan(dir, "3.14") == Plan.SetAside(.Some("3.13"))
+        files.write_text(paths.join(dir, "pyvenv.cfg"), "nonsense")?
+        assert plan(dir, "3.14") == Plan.SetAside(.None) // unreadable
+        files.remove_dir_all(dir)?
+        files.write_text(dir, "a file")?
+        assert plan(dir, "3.14") == Plan.SetAside(.None) // not a directory
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Goal (Codex on #989): a kept environment runs the image's Python by
+/// its stable name, whatever made it. Valid: one uv made (the name kept)
+/// is left alone. Invalid: one bound to the store's own path (another
+/// uv's way), or with no `bin/python`, is rebound, and the rest of its
+/// `pyvenv.cfg` kept. Replay: a second rebind changes nothing. One of
+/// another Python, or unreadable, is left for `plan` to set aside.
+test "a kept environment is bound to the stable name" {
+    provide { bridge.Host } {
+        let root = tmp("rebind")
+        let dir = paths.join(root, "python")
+        env_of(dir, "3.14.7", true)?
+        assert !rebind(dir, "3.14")? // uv's own: nothing to do
+
+        let store = "/opt/hermes/tools/python-3.14.7+20260901-linux-x64/bin"
+        files.write_text(paths.join(dir, "pyvenv.cfg"), "home = $store\nimplementation = CPython\nversion_info = 3.14.7\ninclude-system-site-packages = false\n")?
+        files.remove_file(paths.join(dir, "bin/python"))?
+        files.symlink("$store/python3.14", paths.join(dir, "bin/python"))?
+        assert rebind(dir, "3.14")?
+        assert files.read_link(paths.join(dir, "bin/python"))? == PYTHON
+        assert files.read_to_string(paths.join(dir, "pyvenv.cfg"))? == "home = /usr/local/bin\nimplementation = CPython\nversion_info = 3.14.7\ninclude-system-site-packages = false\n"
+        assert !rebind(dir, "3.14")? // replay: bound already
+        assert plan(dir, "3.14") == Plan.Keep
+
+        files.remove_file(paths.join(dir, "bin/python"))?
+        assert rebind(dir, "3.14")? // no bin/python: linked
+        assert files.read_link(paths.join(dir, "bin/python"))? == PYTHON
+
+        let other = "home = $store\nversion_info = 3.13.5\n"
+        files.write(paths.join(dir, "pyvenv.cfg"), other)?
+        assert !rebind(dir, "3.14")?
+        assert files.read_to_string(paths.join(dir, "pyvenv.cfg"))? == other // another Python's is left for plan
+        files.remove_file(paths.join(dir, "pyvenv.cfg"))?
+        assert !rebind(dir, "3.14")? // unreadable: left for plan
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+test "its python is read as major minor" {
+    assert made_for("home = /usr/local/bin\nversion_info = 3.14.7\n") == .Some("3.14")
+    assert made_for("version_info=3.13.0rc1") == .Some("3.13")
+    for bad in ["", "version = 3.14.7", "version_info = three", "version_info = 3"] {
+        assert made_for(bad) == .None // {bad:?}
+    }
+    assert minor("3.14.7\n") == .Some("3.14")
+    assert image_pth(DIR, "3.14") == "/data/work/python/lib/python3.14/site-packages/fragment-image.pth"
+}
+
+/// Goal: one set aside is named for its Python, never over another set
+/// aside before it, and lists what it held for `pip install -r`.
+/// Replay: a second set-aside of the same Python takes the next name.
+test "one set aside keeps its name and its list" {
+    provide { bridge.Host } {
+        let root = tmp("aside")
+        let dir = paths.join(root, "python")
+        assert aside(dir, .Some("3.13")) == .Some(paths.join(root, "python.3.13"))
+        files.create_dir_all(paths.join(root, "python.3.13"))?
+        assert aside(dir, .Some("3.13")) == .Some(paths.join(root, "python.3.13-1")) // never over the one before
+        assert aside(dir, .None) == .Some(paths.join(root, "python.unknown"))
+
+        let site = paths.join(dir, "lib/python3.13/site-packages")
+        for d in ["requests-2.32.5.dist-info", "pip-26.2.1.dist-info", "playwright_stealth-2.0.0.dist-info", "requests", "__pycache__"] {
+            files.create_dir_all(paths.join(site, d))?
+        }
+        assert requirements(dir) == "playwright_stealth==2.0.0\nrequests==2.32.5\n"
+        assert requirements(paths.join(root, "none")) == "" // nothing held, nothing listed
+        let _ = try files.remove_dir_all(root)
+    }
+}

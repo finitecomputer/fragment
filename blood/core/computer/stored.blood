@@ -1,0 +1,188 @@
+/// What a computer keeps in the platform's bucket, as its owner's ledger is
+/// charged for it (docs/ledger.md, "A computer's storage"; FIN-783): its
+/// saves' archives and its disk's objects, as `Usage::Storage { class: R2 }`,
+/// the usage a fragment's blobs are charged as, at the same price (Paul,
+/// 2026-12-01: R2's list price and the margin, one rule for both).
+///
+/// Its Durable Object counts them once a day (`STORED_EVERY_MS`), asleep or
+/// awake, and charges the bytes it counts for the time since its last count:
+/// one row a count, under the count before it (`stored:<computer>:<from>`).
+/// The row is owed with the count, in the one write that moves the count on
+/// (`Stored::count`), and sent until its owner's ledger has it
+/// (`Stored::took`): a count lost before that write is made again from the
+/// same start, and a row sent again is the same row (made again from the
+/// count, `Stored::owed_batch`), which the ledger charges once. So each hour
+/// is charged once, whatever is cut where.
+///
+/// A disk's objects are listed in one pass (the cell's `STORED_LIST_PAGES`,
+/// within `STORED_LIST_MS`), and counted only when that pass listed the
+/// whole of its prefix: a count never moves on a part of it. One that does
+/// not fit is not counted that day, its time charged by the next count that
+/// does (the platform's cleaner keeps a disk far under a pass).
+///
+/// A count is a task of its own, never its alarm's handler (the cell's
+/// `count_stored_later`): nothing its lifecycle wants waits on it.
+///
+/// A count over more than a day (a computer nothing reached for days, a
+/// disk that did not fit a pass) is charged as one row a day of
+/// it (`owed_batch`), each within what a ledger row holds.
+namespace fragment.core.computer.stored
+
+priv const HOUR_MS: u64 = 3_600_000
+/// The latest time a count keeps (Unix ms, the year 9999): its days added
+/// never overflow.
+priv const TIME_MAX_MS: i64 = 253_402_300_799_999
+
+/// What a computer last counted of what it keeps in the bucket, and whether
+/// that count's row is still owed to its owner's ledger. Its own meta row
+/// (`stored`), which a release from before it never reads: four numbers
+/// (`text`), the rows made again from them as they are sent.
+@derive(Copy, Default, Eq)
+pub struct Stored {
+    /// When it last counted (Unix ms): the next row charges from here.
+    /// None: it never counted, so its first count charges nothing (time
+    /// before a release that counts is not charged).
+    pub at_ms: Option<i64>,
+    /// What that count found: its saves' archives (`Saves::stored_bytes`).
+    pub saves_bytes: u64,
+    /// And its disk's objects, as the bucket lists them.
+    pub disk_bytes: u64,
+    /// The count before it, when that count's row (from it to `at_ms`, of
+    /// these bytes) is still owed: one at a time, sent before any count
+    /// after it.
+    pub owed_from_ms: Option<i64>,
+}
+
+/// Days in the book's month (`STORAGE_BYTE_HOURS_PER`: a GB for 720 hours).
+priv const MONTH_DAYS: i64 = (fragment.core.price.limits.STORAGE_BYTE_HOURS_PER / 1_000_000_000 / 24).to_i64()
+
+/// What `bytes` kept a month costs its owner (µ$), at `book`'s R2 price
+/// with its margin: exactly the month of daily rows a steady count charges
+/// (`owed_batch`'s row of a day, each priced and rounded as the ledger
+/// does, times the book's days). None where a day's row could not be
+/// priced either.
+pub fn kept_monthly(bytes: u64, book: fragment.core.price.book.PriceBook) -> Option<i64> {
+    let byte_hours = (try bytes.checked_mul(24)).ok()?
+    let day = (try book.price(fragment.core.price.usage.Usage.Storage { class: fragment.core.price.usage.StorageClass.R2, byte_hours })).ok()?.charge
+    (try day.checked_mul(MONTH_DAYS)).ok()
+}
+
+/// What it keeps, as its owner reads it (`ComputerView::kept`): its
+/// last count's bytes, its saves' and its disk's together, and a month
+/// of them at `book`'s price; none before its first count. Under half
+/// a cent a month is said so, never "$0.00"; nothing kept, so.
+pub fn Stored.kept(me: Stored, book: fragment.core.price.book.PriceBook) -> Option<fragment.proto.computer.ComputerKept> {
+    let at = me.at_ms?
+    let bytes = me.saves_bytes.saturating_add(me.disk_bytes)
+    let text = match kept_monthly(bytes, book) {
+        _ if bytes == 0 => "nothing yet",
+        .Some(month) if month < 5_000 => "${fragment.core.notice.size(bytes)}, under a cent a month",
+        .Some(month) => "${fragment.core.notice.size(bytes)}, about ${fragment.core.notice.usd(month)} a month",
+        .None => fragment.core.notice.size(bytes),
+    }
+    .Some(fragment.proto.computer.ComputerKept { at, bytes, text })
+}
+
+/// A time a count could have (`-` is none of it): a Unix ms, a day of them
+/// added never overflowing.
+priv fn time(p: str) -> Option<Option<i64>> {
+    if p == "-" {
+        return .Some(.None)
+    }
+    let t = nums.read_i64(p)?
+    if t < 0 || t > TIME_MAX_MS {
+        return .None
+    }
+    .Some(.Some(t))
+}
+
+priv fn time_text(t: Option<i64>) -> str {
+    match t {
+        .Some(t) => "$t",
+        .None => "-",
+    }
+}
+
+/// What a meta row says (`text`'s form only), none for any other (its
+/// next count starts afresh, charging nothing for the time before).
+pub fn Stored.read(text: str) -> Option<Stored> {
+    let parts = text.split(" ")
+    let stored = Stored { at_ms: time(parts.get_cloned(0)?)?, saves_bytes: nums.read_u64(parts.get_cloned(1)?)?, disk_bytes: nums.read_u64(parts.get_cloned(2)?)?, owed_from_ms: time(parts.get_cloned(3)?)? }
+    let whole = parts.len() == 4 && stored.text() == text
+    (if (whole && !(stored.owed_from_ms is .Some(from) && !((stored.at_ms is .Some(at) && from < at)))) { .Some(stored) } else { .None })
+}
+
+/// Its meta row: `<at> <saves bytes> <disk bytes> <owed from>`, `-` for
+/// a time it has none of.
+pub fn Stored.text(me: Stored) -> str {
+    "${time_text(me.at_ms)} ${me.saves_bytes} ${me.disk_bytes} ${time_text(me.owed_from_ms)}"
+}
+
+/// When it next counts: at once when it never has, else a day after its
+/// last count. A row owed is sent first, whenever its alarm runs.
+pub fn Stored.due_ms(me: Stored) -> i64 {
+    match me.at_ms {
+        .Some(at) => at.saturating_add(fragment.core.computer.limits.STORED_EVERY_MS),
+        .None => i64.MIN,
+    }
+}
+
+/// A count of `saves_bytes` and `disk_bytes` (the whole of its disk's
+/// listing) at `now_ms`: true when it
+/// left a row owed (`owed_batch`), charging them for the time since the
+/// last count. None owed for its first count, for one that counted
+/// under a byte-hour, and for a clock that went back (the last count is
+/// kept: the next charges from it). Asked only with no row owed: each
+/// row goes before a count after it is made.
+pub fn Stored.count(mut me: Stored, now_ms: i64, saves_bytes: u64, disk_bytes: u64) -> bool {
+    assert me.owed_from_ms.is_none() // a row owed is sent before the next count
+    if (me.at_ms is .Some(from) && now_ms <= from) || !(now_ms >= 0 && now_ms <= TIME_MAX_MS) {
+        return false
+    }
+    let owed_from_ms = me.at_ms.filter({ from => byte_hours(from, now_ms, saves_bytes.saturating_add(disk_bytes)) > 0 })
+    me = Stored { at_ms: .Some(now_ms), saves_bytes, disk_bytes, owed_from_ms }
+    owed_from_ms.is_some()
+}
+
+/// The batch that sends what computer `computer` owes, named as its
+/// first row: a row a day of the count's time (`STORED_EVERY_MS`, the
+/// last part a day or less), each under the time it starts and at the
+/// count's time, so a long count stays within what a ledger row holds;
+/// the same each time it is made. Past `BATCH_ROWS_MAX` days, its last
+/// that many.
+pub fn Stored.owed_batch(me: Stored, computer: str) -> Option<fragment.core.ledger.Meter> {
+    let (from_ms, to_ms) = (me.owed_from_ms?, me.at_ms?)
+    let bytes = me.saves_bytes.saturating_add(me.disk_bytes)
+    let days = (nums.to_u64((to_ms - from_ms + fragment.core.computer.limits.STORED_EVERY_MS - 1) / fragment.core.computer.limits.STORED_EVERY_MS) ?? u64.MAX)
+    let first = std.num.max(from_ms, to_ms - fragment.core.computer.limits.STORED_EVERY_MS * fragment.core.ledger.BATCH_ROWS_MAX.to_i64())
+    // bounded: BATCH_ROWS_MAX rows
+    let rows: Vec<fragment.core.ledger.MeterRow> = seq.range(0, std.num.min(days, fragment.core.ledger.BATCH_ROWS_MAX))
+        .map({ k => first + k.to_i64() * fragment.core.computer.limits.STORED_EVERY_MS })
+        .filter({ start => start < to_ms })
+        .map({ start => fragment.core.ledger.MeterRow {
+            reference: "stored:$computer:$start",
+            usage: fragment.core.price.usage.Usage.Storage { class: fragment.core.price.usage.StorageClass.R2, byte_hours: byte_hours(start, std.num.min((start + fragment.core.computer.limits.STORED_EVERY_MS), to_ms), bytes) },
+            fragment: .None,
+            agent: .None,
+            computer: .Some("$computer"),
+            at_ms: to_ms,
+        }
+        })
+        .filter({ r => !(r.usage is .Storage { byte_hours: 0, .. }) })
+    let batch = rows.get_view(0)?.reference.clone()
+    .Some(fragment.core.ledger.Meter { batch, rows })
+}
+
+/// The owner's ledger has the row owed (charged now, before, or refused
+/// for good): it is owed no more.
+pub fn Stored.took(mut me: Stored) {
+    me.owed_from_ms = .None
+}
+
+/// `bytes` kept from `from_ms` to `to_ms`, in byte-hours (none for a time
+/// that went back).
+priv fn byte_hours(from_ms: i64, to_ms: i64, bytes: u64) -> u64 {
+    let elapsed = (nums.to_u64(to_ms.saturating_sub(from_ms)) ?? 0)
+    (nums.scaled(bytes, elapsed, HOUR_MS) ?? u64.MAX)
+}
+

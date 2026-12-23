@@ -1,0 +1,355 @@
+/// The Slack connector (templates/slack), end to end, in the computers lane
+/// on its stub agent and Slack's fake (FIN-508): its owner's setup (the bot
+/// token and signing secret as its secrets, `connect`), Slack's URL check,
+/// the door (its owner binds it to their agent), pairing (a code its owner
+/// sends the bot in a DM, confirmed); then
+/// - its owner's DM reaches the agent as theirs, in the chat's own
+///   conversation, and the reply goes back to that DM;
+/// - a teammate's mention in a channel reaches the agent as someone heard
+///   there, stamped the door's, with the channel's context; their turn is
+///   asked as them, in that room, and the reply goes to the message's
+///   thread, 👀 on it while the agent works;
+/// - on a teammate's ask the agent acts for its owner, as if they had
+///   asked (FIN-896): its call to its owner's private app goes as its
+///   owner's same ask does, and its model call goes;
+/// - a teammate's DM is a room of its own;
+/// - a delivery not signed by its secret is refused, and one Slack sends
+///   again is taken once;
+/// - turned off after it was paired (FIN-1289), its owner's delete (Settings'
+///   Remove) leaves nothing paired.
+///
+/// A self-hosted stack without its public inbox allows no Slack (its
+/// platform is not on the internet): its door is refused, and the rest
+/// skipped. With one, it does (the public-inbox section).
+namespace fragment.e2e.lanes.slack
+
+priv const TOKEN: str = "xoxb-e2e-slack-bot-token"
+priv const SIGNING: str = "e2e0slack0signing0secret0f1e2d3c"
+priv const PAUL: str = "U0E2EPAUL"
+priv const MAPLE: str = "U0E2EMAPLE"
+priv const SAM: str = "U0E2ESAM"
+priv const DEPLOYS: str = "C0E2EDEPLOY"
+
+/// Who the checks are of: the lane's owner, their agent and its identity.
+pub struct Agent {
+    pub owner: fragment.nip98.Keys,
+    pub owner_id: str,
+    pub agent: str,
+    pub identity: str,
+    pub wake: u64,
+}
+
+/// a door that stops working says so (FIN-1294, B2): its token revoked,
+/// its agent's reply that Slack refuses (`invalid_auth`, as the fake
+/// refuses any token but its bot's) ends its run, which succeeds saying
+/// so, never held (five held would pause its triggers), and keeps it as
+/// its door's trouble, which Settings says; a connect with its token
+/// again mends it, and it relays again
+priv const REFUSED: str = "Slack refused your app's token: set it up again."
+
+// Slack's delivery, signed by `key` as Slack signs one
+priv fn checks_deliver(decl: fragment.core.inbox.HmacDecl, api: fragment.e2e.api.Api, inbox: str, payload: std.json.Value, key: [u8]) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let body = std.bytes.of_str("${std.json.encode(payload)}")
+    let at = "${e2e.seconds(e2e.wall())}"
+    let sig = (decl.sign(key, { h: str => (if (h == "x-slack-request-timestamp") { .Some(at.clone()) } else { .None }) }, body) ?? std.Default.default())
+    api.call(fragment.e2e.api.Call { method: "POST", url: inbox.clone(), body: .Some(body), content_type: .Some("application/json"), extra: [("x-slack-request-timestamp", at), ("x-slack-signature", sig)], ..fragment.e2e.api.Call.default() })?
+}
+
+priv fn checks_ran(api: fragment.e2e.api.Api, c: Agent, name: str, r: fragment.e2e.api.Reply) -> std.json.Value needs { e2e.All } {
+    fragment.e2e.lanes.jobs.settle(api, c.owner, name, (js.nth(js.at(r.body, "runs"), 0).as_i64() ?? 0), ["succeeded", "held"], c.wake)
+}
+
+priv fn checks_state(api: fragment.e2e.api.Api, c: Agent, name: str) -> std.json.Value needs { e2e.All } {
+    ((try api.op(c.owner, name, "state", "state", js.obj([]))).map({ move r => js.at(r.body, "result").clone() }).ok() ?? std.json.Value.Null)
+}
+
+priv fn checks_sent_to(slack: fragment.fakes.slack.Slack, channel: str, text: str) -> Option<std.json.Value> {
+    slack.sent().find({ m => js.at(m, "channel") == js.of(channel) && (js.at(m, "markdown_text").as_str() is .Some(t) && t.contains(text)) })
+}
+
+priv fn checks_chat(api: fragment.e2e.api.Api, c: Agent, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.jobs.records(api, c.owner, name, "chat")
+}
+
+priv fn checks_start_of(api: fragment.e2e.api.Api, c: Agent, name: str, turn: std.json.Value) -> std.json.Value needs { e2e.All } {
+    (fragment.e2e.lanes.jobs.records(api, c.owner, name, "work").find({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.start") && js.at(js.at(r, "body"), "turn") == js.of(turn) }) ?? std.json.Value.Null)
+}
+
+priv fn checks_eyes_of(slack: fragment.fakes.slack.Slack) -> Vec<std.json.Value> {
+    slack.reactions().filter({ r => js.at(r, "timestamp") == js.text("1790000004.000100") })
+}
+
+// how a teammate's turns end (FIN-1294, applib/turn-status.mjs): one
+// that says nothing takes its 👀 off and says nothing; one that fails
+// says so in its thread, by the bot's name (a room's people know it so),
+// its 👀 off too
+priv fn checks_eyes_on(slack: fragment.fakes.slack.Slack, ts: str) -> Vec<str> {
+    (slack.reactions().filter({ r => js.at(r, "timestamp") == js.of(ts) }).map({ r => "${(js.at(r, "method").as_str() ?? "")}" }))
+}
+
+priv fn checks_in_thread(slack: fragment.fakes.slack.Slack, ts: str) -> Vec<std.json.Value> {
+    slack.sent().filter({ m => js.at(m, "channel") == js.of(DEPLOYS) && js.at(m, "thread_ts") == js.of(ts) })
+}
+
+priv fn checks_whoami(private: str, c: Agent, id: str) -> str needs { e2e.All } {
+    "fetch http://api.fragment.internal/api/f/$private/ops/whoami with ${c.agent} in x-fragment-agent posting {\"id\":\"$id\",\"input\":{}}"
+}
+
+// the agent's reply to the chat's record of `text`, by its turn
+priv fn checks_said_to(c: Agent, name: str, s: fragment.e2e.Suite, api: fragment.e2e.api.Api, text: str) -> str needs { e2e.All } {
+    let seq = (seq.reversed(checks_chat(api, c, name)).find({ r => js.at(js.at(r, "body"), "text") == js.of(text) }).and_then({ move r => js.at(r, "seq").as_i64() }) ?? 0)
+    let turn = fragment.e2e.lanes.computers.turn_of(c.agent, name, "chat", seq)
+    s.eventually(c.wake, { => checks_reply(c, turn, api, name).is_some() })
+    (checks_reply(c, turn, api, name).and_then({ move r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) }) ?? std.Default.default())
+}
+
+priv fn checks_reply(c: Agent, turn: str, api: fragment.e2e.api.Api, name: str) -> Option<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.computers.agent_replies(checks_chat(api, c, name), c.identity).find({ r => js.at(js.at(r, "body"), "turn") == js.of(turn) })
+}
+
+priv fn checks_whose(said: str) -> std.json.Value needs { e2e.All } {
+    ((try js.parse((try said.strip_prefix("fetched 200: ")).ok() ?? "")).ok().map({ move v => js.at(v, "result") }) ?? std.json.Value.Null)
+}
+
+priv fn checks_token(api: fragment.e2e.api.Api, c: Agent, name: str, value: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(c.owner, "PUT", "/api/f/$name/secrets/SLACK_BOT_TOKEN", .Some(js.obj([("value", js.of(value)), ("hosts", js.list([js.text("127.0.0.1")]))])))?
+}
+
+priv fn checks_mirrors(api: fragment.e2e.api.Api, c: Agent, name: str) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(c.owner, "GET", "/api/f/$name/runs?op=mirror&limit=50", .None)).map({ move r => r.body.clone() }).ok() ?? std.json.Value.Null)
+}
+
+priv fn checks_held(runs: std.json.Value) -> u64 {
+    (js.at(js.at(runs, "counts"), "held").as_u64() ?? 0)
+}
+
+// its admin turns Slack off after its owner paired it (the lever, on
+// this connector alone, stands in for the deployment's `messengers`,
+// FIN-1289): its way out is Settings' Remove, the platform's delete,
+// which needs no egress (#1932's review); its pairing, secrets and
+// binding go with it
+priv fn checks_lever(api: fragment.e2e.api.Api, name: str, p: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("connectors")), ("policy", js.of(p))])))?
+}
+
+pub fn checks(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, c: Agent) needs { e2e.All } fails { base.Oops } {
+    let slack = fragment.fakes.slack.Slack.start(TOKEN) catch { e => fail base.oops("$e") }
+    let told = e2e.beside<Result<(), base.Oops>>({ => slack.serves() }, { => slack.stop() }, { => try checks_at(mut s, api, c, slack) })
+    slack.free()
+    told?
+}
+
+priv fn checks_at(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, c: Agent, slack: fragment.fakes.slack.Slack) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, c.owner, "slack")?
+    let made = api.create_with(c.owner, js.obj([("name", js.of(name)), ("template", js.text("slack"))]))?
+    if !(made.status == 200) { fail base.oops("making the Slack connector: $made") }
+    s.owned(made.body, c.owner)?
+    if s.on_celld() {
+        let r = api.signed(c.owner, "POST", "/api/f/$name/door", .Some(js.obj([("act", js.text("link")), ("agent", js.of(c.agent))])))?
+        s.ok("a self-hosted stack without its public inbox links no Slack: its owner's binding of the connector as their agent's door is refused, 403, as a connector the deployment does not allow", r.status == 403 && r.text.contains("does not allow"), r)
+        s.skip("the Slack connector end to end", "a self-hosted stack without its public inbox does not allow Slack, whose events need a way in from the internet (docs/self-host.md)")
+        return
+    }
+    let inbox = "${api.base}/api/f/$name/inbox"
+    let hmac = js.obj([
+        ("secret", js.text("SLACK_SIGNING_SECRET")),
+        ("header", js.text("x-slack-signature")),
+        ("prefix", js.text("v0=")),
+        ("signed", js.text("v0:{x-slack-request-timestamp}:{body}")),
+        ("fresh", js.text("x-slack-request-timestamp")),
+        ("within_s", js.of(300i64)),
+    ])
+    let decl = fragment.core.inbox.HmacDecl.read(hmac) catch { e => fail base.oops("$e") }
+
+    // its secrets as its owner's page sets them, toward the fake's host
+    for (key, value) in [("SLACK_SIGNING_SECRET", SIGNING), ("SLACK_BOT_TOKEN", TOKEN)] {
+        let r = api.signed(c.owner, "PUT", "/api/f/$name/secrets/$key", .Some(js.obj([("value", js.of(value)), ("hosts", js.list([js.text("127.0.0.1")]))])))?
+        if !(r.status == 200) { fail base.oops("its secret $key: $r") }
+    }
+    let r = api.op(c.owner, name, "connect", "connect", js.obj([("api", js.of(slack.url))]))?
+    let connected = s.eventually(c.wake, { => js.at(checks_state(api, c, name), "bot") == js.obj([("name", js.of(fragment.fakes.slack.BOT_NAME)), ("team", js.of(fragment.fakes.slack.TEAM_NAME))]) })
+    s.ok("its owner's connect checks the app's bot token and keeps its workspace and bot", r.status == 200 && connected, js.obj([("connect", js.of(r.body)), ("state", js.of(checks_state(api, c, name)))]))
+
+    // Slack's URL check: signed by another secret, refused; by its own,
+    // answered with its challenge, and the page told Slack sends here
+    let forged = checks_deliver(decl, api, inbox, fragment.fakes.slack.Slack.url_check("nope"), b"another secret")?
+    let check = checks_deliver(decl, api, inbox, fragment.fakes.slack.Slack.url_check("e2e-challenge-7f3a"), std.bytes.of_str(SIGNING))?
+    let verified = s.eventually(c.wake, { => js.at(checks_state(api, c, name), "verified") == js.yes(true) })
+    s.ok(
+        "a delivery not signed by its signing secret is refused; Slack's URL check, signed, is answered with its challenge, and its setup says Slack sends here",
+        forged.status == 403 && check.status == 200 && check.text == "e2e-challenge-7f3a" && verified,
+        js.obj([("forged", js.of(forged.status)), ("check", js.of(check.text)), ("state", js.of(checks_state(api, c, name)))]),
+    )
+
+    // bound as its agent's slack door, by its owner
+    let r = api.signed(c.owner, "POST", "/api/f/$name/door", .Some(js.obj([("act", js.text("link")), ("agent", js.of(c.agent))])))?
+    s.ok("its owner binds it as their agent's slack door", r.status == 200 && js.at(r.body, "door") == js.text("slack") && js.at(r.body, "agent") == js.of(c.agent), r)
+
+    // its owner pairs their own Slack account: the code, sent in a DM
+    slack.person(PAUL, "Paul")
+    slack.person(MAPLE, "Maple")
+    slack.person(SAM, "Sam")
+    let code = "${(js.at(js.at(api.op(c.owner, name, "pair", "pair", js.obj([]))?.body, "result"), "code").as_str() ?? "")}"
+    let proposed = checks_ran(api, c, name, checks_deliver(decl, api, inbox, fragment.fakes.slack.Slack.dm(PAUL, "pair $code", "1790000001.000100"), std.bytes.of_str(SIGNING))?)
+    let candidate = js.at(js.at(checks_state(api, c, name), "pairing"), "candidate").clone()
+    let confirmed = api.op(c.owner, name, "confirm", "confirm", js.obj([("user", js.of(PAUL))]))?
+    s.ok(
+        "its owner pairs their Slack account: the code sent in a DM proposes it, and its owner confirms it; the code reaches no agent",
+        js.at(js.at(proposed, "output"), "proposed") == js.yes(true) && js.of(candidate) == js.obj([("user", js.of(PAUL)), ("name", js.text("Paul"))]) && confirmed.status == 200 && js.at(js.at(checks_state(api, c, name), "paired"), "name") == js.text("Paul") && fragment.e2e.lanes.jobs.records(api, c.owner, name, "chat").is_empty(),
+        js.obj([("proposed", js.of(proposed)), ("candidate", js.of(candidate)), ("confirmed", js.of(confirmed.body))]),
+    )
+
+
+    // its owner's DM: theirs, in the chat's own conversation, answered in that DM
+    let run = checks_ran(api, c, name, checks_deliver(decl, api, inbox, fragment.fakes.slack.Slack.dm(PAUL, "hello from slack", "1790000002.000100"), std.bytes.of_str(SIGNING))?)
+    let rec = (checks_chat(api, c, name).find({ r => js.at(js.at(r, "body"), "text") == js.text("hello from slack") }) ?? std.json.Value.Null)
+    let answered = s.eventually(c.wake, { => checks_sent_to(slack, "D$PAUL", "hello from slack").is_some() })
+    let reply = ((fragment.e2e.lanes.computers.agent_replies(checks_chat(api, c, name), c.identity).find({ r => (js.at(js.at(r, "body"), "text").as_str() is .Some(t) && t.contains("hello from slack")) })) ?? std.json.Value.Null)
+    let start = checks_start_of(api, c, name, js.at(js.at(reply, "body"), "turn"))
+    s.ok(
+        "its owner's DM is published as theirs to their agent, through its slack door, in no room; it is asked as them, and the reply goes back to that DM",
+        js.at(js.at(run, "output"), "relayed") == js.yes(true) && js.at(js.at(rec, "body"), "relayed") == js.obj([("via", js.text("slack")), ("for", js.of(c.owner_id)), ("agent", js.of(c.agent))]) && js.at(rec, "body").get_view("room").is_none() && answered && js.at(js.at(start, "body"), "asker") == js.of(c.owner_id) && js.at(js.at(start, "body"), "room").is_null(),
+        js.obj([("run", js.of(run)), ("record", js.of(rec)), ("sent", js.of(slack.sent())), ("turn.start", js.of(start))]),
+    )
+
+    // a teammate's mention in a channel: someone heard, in its room, with
+    // what was said there before; asked as them; answered in its thread
+    slack.channel(DEPLOYS, "deploys", [js.obj([("ts", js.text("1790000003.000100")), ("user", js.of(SAM)), ("text", js.text("deploy started"))])])
+    let asked = "is the deploy green?"
+    let mention = fragment.fakes.slack.Slack.mention(DEPLOYS, MAPLE, asked, "1790000004.000100")
+    let run = checks_ran(api, c, name, checks_deliver(decl, api, inbox, mention, std.bytes.of_str(SIGNING))?)
+    let rec = (checks_chat(api, c, name).find({ r => js.at(js.at(r, "body"), "text") == js.of(asked) }) ?? std.json.Value.Null)
+    s.ok(
+        "a teammate's mention in a channel is published as someone heard there, stamped the door's, with its room and what was said there just before",
+        js.at(js.at(run, "output"), "heard") == js.yes(true)
+            && js.at(rec, "author") == js.text("door")
+            && js.at(js.at(rec, "body"), "heard") == js.obj([("via", js.text("slack")), ("from", js.of(MAPLE)), ("name", js.text("Maple"))])
+            && js.at(js.at(rec, "body"), "room") == js.obj([("id", js.of(DEPLOYS)), ("name", js.text("#deploys")), ("thread", js.text("1790000004.000100"))])
+            && js.at(js.at(rec, "body"), "context") == js.list([js.obj([("name", js.text("Sam")), ("text", js.text("deploy started")), ("at", js.of(1_790_000_003_000i64))])])
+            && js.at(rec, "body").get_view("relayed").is_none(),
+        js.obj([("run", js.of(run)), ("record", js.of(rec))]),
+    )
+    let threaded = s.eventually(c.wake, { => (checks_sent_to(slack, DEPLOYS, asked) is .Some(m) && js.at(m, "thread_ts") == js.text("1790000004.000100")) })
+    let reply = ((fragment.e2e.lanes.computers.agent_replies(checks_chat(api, c, name), c.identity).find({ r => (js.at(js.at(r, "body"), "text").as_str() is .Some(t) && t.contains(asked)) })) ?? std.json.Value.Null)
+    let start = checks_start_of(api, c, name, js.at(js.at(reply, "body"), "turn"))
+    // its turn's end takes it off (FIN-1294), once
+    s.eventually(c.wake, { => checks_eyes_of(slack).len() == 2 })
+    let eyes = checks_eyes_of(slack)
+    s.ok(
+        "its agent answers them asked as them (`slack:<user>`), in that room, and the reply goes to the message's thread, 👀 on it until its turn ends",
+        threaded
+            && js.at(js.at(start, "body"), "asker") == js.text("slack:$MAPLE")
+            && js.at(js.at(start, "body"), "room") == js.of(DEPLOYS)
+            && js.at(js.at(reply, "body"), "room") == js.of(DEPLOYS)
+            && (eyes.map({ r => (js.at(r, "method").as_str() ?? "") })) == ["reactions.add", "reactions.remove"],
+        js.obj([
+            ("sent", js.of(slack.sent())),
+            ("reply", js.of(reply)),
+            ("turn.start", js.of(start)),
+            ("reactions", js.of(eyes)),
+        ]),
+    )
+    let twice = checks_ran(api, c, name, checks_deliver(decl, api, inbox, mention, std.bytes.of_str(SIGNING))?)
+    s.ok("a delivery Slack sends again is taken once", js.at(js.at(twice, "output"), "ignored") == js.text("taken already"), twice)
+
+    checks_ran(api, c, name, checks_deliver(decl, api, inbox, fragment.fakes.slack.Slack.mention(DEPLOYS, MAPLE, "end this turn with exactly [silent]", "1790000009.000100"), std.bytes.of_str(SIGNING))?)
+    checks_ran(api, c, name, checks_deliver(decl, api, inbox, fragment.fakes.slack.Slack.mention(DEPLOYS, MAPLE, "the message that fails", "1790000010.000100"), std.bytes.of_str(SIGNING))?)
+    let off = s.eventually(c.wake, { => checks_eyes_on(slack, "1790000009.000100") == ["reactions.add", "reactions.remove"] && checks_eyes_on(slack, "1790000010.000100") == ["reactions.add", "reactions.remove"] })
+    let failed = checks_in_thread(slack, "1790000010.000100")
+    s.ok(
+        "a teammate's turn that says nothing takes its 👀 off and says nothing; one that fails says so in its thread, by the bot's name, its 👀 off too",
+        off && checks_in_thread(slack, "1790000009.000100").is_empty() && failed.len() == 1 && (js.at(failed[0], "markdown_text").as_str() is .Some(t) && t.ends_with(" could not finish: the script was asked to fail.") && !t.starts_with("Your agent")),
+        js.obj([("sent", js.of(slack.sent())), ("reactions", js.of(slack.reactions()))]),
+    )
+
+    // its owner shared it into this room (their door): on a teammate's
+    // ask it acts for its owner, as if they had asked (FIN-896). Its
+    // owner's app, the agent an editor there, Maple no member
+    let private = s.named(api, c.owner, "slack-private")?
+    let app = s.create(api, c.owner, private)?
+    s.commit(app, [("applib/format.mjs", .Some(fragment.e2e.lanes.computers.FORMAT_MJS.to_vec()))])?
+    fragment.e2e.lanes.app.ship(s, app, fragment.e2e.lanes.computers.WHOAMI_APP, fragment.e2e.lanes.computers.WHOAMI_JSON)?
+    let r = api.signed(c.owner, "PUT", "/api/f/$private/members/${c.identity}", .Some(js.obj([("role", js.text("editor"))])))?
+    if !(r.status == 200) { fail base.oops("the agent in its owner's app: $r") }
+    let here = "fetch http://api.fragment.internal/f/$name/ with ${c.agent} in x-fragment-agent"
+    let theirs = "${checks_whoami(private, c, "heard-private")} then $here"
+    checks_ran(api, c, name, checks_deliver(decl, api, inbox, fragment.fakes.slack.Slack.mention(DEPLOYS, MAPLE, theirs, "1790000006.000100"), std.bytes.of_str(SIGNING))?)
+    let maples = checks_said_to(c, name, s, api, theirs)
+    let owners_ask = checks_whoami(private, c, "owner-private")
+    checks_ran(api, c, name, checks_deliver(decl, api, inbox, fragment.fakes.slack.Slack.dm(PAUL, owners_ask, "1790000007.000100"), std.bytes.of_str(SIGNING))?)
+    // The stub appends the bridge's audience note after the fetched JSON.
+    // Check both parts so a missing private marker cannot pass unnoticed.
+    let owner_reply = checks_said_to(c, name, s, api, owners_ask)
+    let (owners, note) = (base.split_once(owner_reply, "\n\n(told: ") ?? (owner_reply.clone(), ""))
+    // and its model call, which its owner's account pays (their own key too)
+    let decide = "decide kale chips"
+    checks_ran(api, c, name, checks_deliver(decl, api, inbox, fragment.fakes.slack.Slack.mention(DEPLOYS, MAPLE, decide, "1790000008.000100"), std.bytes.of_str(SIGNING))?)
+    let decided = checks_said_to(c, name, s, api, decide)
+    s.ok(
+        "only the paired DM gets the private Slack audience note",
+        note.starts_with("This turn is a private Slack DM with your paired owner.") && maples.contains("a room others share") && !maples.contains("a private Slack DM"),
+        owner_reply,
+    )
+    let (in_app, in_chat) = (base.split_once(maples, " then ") ?? (maples.clone(), ""))
+    s.ok(
+        "on a teammate's ask the agent acts for its owner, as if they had asked: its call to its owner's private app (the agent an editor there) goes as its owner's same ask does, its call in the chat goes, and its model call goes",
+        in_app.starts_with("fetched 200") && checks_whose(in_app) == checks_whose(owners) && js.at(checks_whose(owners), "role") == js.text("editor") && in_chat.starts_with("fetched 200") && decided.starts_with("decided: "),
+        js.obj([("maple", js.of(maples)), ("owner", js.of(owners)), ("decided", js.of(decided))]),
+    )
+
+    // a teammate's DM: a room of its own
+    let run = checks_ran(api, c, name, checks_deliver(decl, api, inbox, fragment.fakes.slack.Slack.dm(MAPLE, "a quiet question", "1790000005.000100"), std.bytes.of_str(SIGNING))?)
+    let rec = (checks_chat(api, c, name).find({ r => js.at(js.at(r, "body"), "text") == js.text("a quiet question") }) ?? std.json.Value.Null)
+    let answered = s.eventually(c.wake, { => checks_sent_to(slack, "D$MAPLE", "a quiet question").is_some() })
+    s.ok(
+        "a teammate's DM is heard in a room of its own, and answered in that DM",
+        js.at(js.at(run, "output"), "heard") == js.yes(true) && js.at(js.at(rec, "body"), "room") == js.obj([("id", js.of("D$MAPLE")), ("name", js.text("DM"))]) && answered,
+        js.obj([("run", js.of(run)), ("record", js.of(rec)), ("sent", js.of(slack.sent()))]),
+    )
+
+    let listed = checks_mirrors(api, c, name)
+    let (before, since) = (checks_held(listed), (js.at(js.nth(js.at(listed, "runs"), 0), "id").as_i64() ?? 0))
+    if !(checks_token(api, c, name, "xoxb-revoked-by-its-workspace")?.status == 200) { fail base.oops("its token replaced") }
+    let run = checks_ran(api, c, name, checks_deliver(decl, api, inbox, fragment.fakes.slack.Slack.dm(PAUL, "after its token was revoked", "1790000020.000100"), std.bytes.of_str(SIGNING))?)
+    let refused = std.json.Value.Null
+    s.eventually(c.wake, { =>
+        refused = fragment.e2e.lanes.jobs.first_after(api, c.owner, name, "mirror", since, { r => js.at(js.at(r, "output"), "refused") == js.of(REFUSED) })
+        !refused.is_null()
+    })
+    let (after, trouble) = (checks_held(checks_mirrors(api, c, name)), js.at(checks_state(api, c, name), "refused").clone())
+    if !(checks_token(api, c, name, TOKEN)?.status == 200) { fail base.oops("its token put back") }
+    let r = api.op(c.owner, name, "connect", "connect-after-revoke", js.obj([("api", js.of(slack.url))]))?
+    let mended = s.eventually(c.wake, { => js.at(checks_state(api, c, name), "refused").is_null() })
+    let back = "after its token was put right"
+    checks_ran(api, c, name, checks_deliver(decl, api, inbox, fragment.fakes.slack.Slack.dm(PAUL, back, "1790000021.000100"), std.bytes.of_str(SIGNING))?)
+    let answered = s.eventually(c.wake, { => checks_sent_to(slack, "D$PAUL", back).is_some() })
+    s.ok(
+        "its token revoked, its agent's reply that Slack refuses ends its run, which succeeds saying so, never held, and keeps it as its door's trouble; a connect with its token again mends it, and its owner's DM is answered again",
+        js.at(js.at(run, "output"), "relayed") == js.yes(true) && js.at(refused, "status") == js.text("succeeded") && js.at(refused, "output") == js.obj([("sent", js.of(0i64)), ("why", js.text("refused")), ("refused", js.of(REFUSED))]) && after == before && trouble == js.text(REFUSED) && r.status == 200 && mended && answered,
+        js.obj([
+            ("intake", js.of(run)),
+            ("mirror", js.of(refused)),
+            ("held", js.list([js.of(before), js.of(after)])),
+            ("refused", js.of(trouble)),
+            ("connect", js.of(r.body)),
+            ("sent", js.of(slack.sent())),
+        ]),
+    )
+
+    if !(checks_lever(api, name, js.list([js.obj([("id", js.text("simplex"))])]))?.status == 200) { fail base.oops("the connectors lever") }
+    let before = checks_state(api, c, name)
+    let gone = api.signed(c.owner, "DELETE", "/api/f/$name", .None)?
+    let door = api.signed(c.owner, "GET", "/api/f/$name/door", .None)?
+    let after = api.op(c.owner, name, "state", "state-removed", js.obj([]))?
+    s.ok(
+        "Slack turned off after its owner paired it: its owner's delete (Settings' Remove) goes, and leaves nothing paired: no connector, binding or state left to read",
+        js.at(js.at(before, "paired"), "name") == js.text("Paul") && gone.status == 200 && door.status == 404 && after.status == 404,
+        js.obj([
+            ("before", js.of(before)),
+            ("delete", js.of(gone.body)),
+            ("door", js.of(door.status)),
+            ("state", js.list([js.of(after.status), js.of(after.body)])),
+        ]),
+    )
+
+}

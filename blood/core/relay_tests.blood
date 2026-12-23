@@ -1,0 +1,126 @@
+namespace fragment.core.relay
+
+priv const T: i64 = 1_792_000_000_000
+
+/// Goal: every header that could tell the shim to pipe is known as one
+/// (the lease's and its host's, port's, bounds', in any case), and no
+/// other: what is stripped from every answer but the relay route's own.
+test "the relays headers are known as such" {
+    for h in ["x-fragment-relay", "x-fragment-relay-host", "X-Fragment-Relay-Port", "x-fragment-relay-bytes", "x-fragment-relay-ms", "x-fragment-relayx"] {
+        assert is_relay_header(h) // {h}
+    }
+    for h in ["x-fragment-rela", "x-fragment-agent", "content-type", "", "relay", "-fragment-relay"] {
+        assert !is_relay_header(h) // {h}
+    }
+}
+
+/// Goal: only SimpleX's preset XFTP servers, only on 443, are relayed:
+/// any other host, port, or a host dressed up as one (a suffix, a
+/// prefix, a trailing dot, a port in the host), is refused, saying
+/// what. Case does not matter; the host answered is the list's own.
+test "only the preset xftp servers on 443 are relayed" {
+    let policy = fragment.core.connectors.Policy.default()
+    for t in policy.targets() {
+        let h = t.host
+        assert (try target(policy, h, "443")) == .Ok((h.clone(), 443))
+    }
+    assert (try target(policy, "XFTP3.SimpleX.im", "443")) == .Ok(("xftp3.simplex.im", 443))
+    for (host, port) in [
+        ("xftp3.simplex.im", "5223"),
+        ("xftp3.simplex.im", "80"),
+        ("xftp3.simplex.im", "0443x"),
+        ("xftp3.simplex.im", ""),
+        ("xftp3.simplex.im", "65979"),
+        ("smp4.simplex.im", "443"),
+        ("xftp7.simplex.im", "443"),
+        ("xftp3.simplex.im.evil.com", "443"),
+        ("evil-xftp3.simplex.im", "443"),
+        ("xftp3.simplex.im.", "443"),
+        ("xftp3.simplex.im:443", "443"),
+        ("23.128.248.115", "443"),
+        ("api.fragment.internal", "443"),
+        ("", "443"),
+    ] {
+        let r = base.refusal((try target(policy, host, port)))
+        assert (r is .NotRelayed(_)) // {host}:{port}: {r:?}
+    }
+    let long = std.text.repeat("x", 1000)
+    let refused = base.refusal((try target(policy, long, "443")))
+    assert refused is .NotRelayed(said) && said.len() < 80 // what it says of the ask is cut: {said}
+}
+
+/// Goal: at most `OPEN_MAX` relays at once per computer; a close frees
+/// its place, and a lease whose close is never heard lapses on its own
+/// bound, counting all it was allowed. Valid, invalid (a full house),
+/// replayed (a close twice, a close of a lease it never held) and
+/// restarted (a fresh object, reading back the day's tally).
+test "a computer holds at most its relays and a lost close lapses" {
+    let l = Leases.default()
+    for n in 0..OPEN_MAX {
+        assert (try l.open("l$n", T, (0, 0))) == .Ok(BYTES_MAX) // a place, and all one relay may carry
+    }
+    assert (try l.open("full", T, (0, 0))) == .Err(Refusal.Busy)
+    assert l.live(T) == OPEN_MAX
+    l.close("l0", 1_000, T + 10, (0, 0))
+    let kept = l.spent()
+    assert kept == (day_of(T), 1_000)
+    l.close("l0", 1_000, T + 20, kept)
+    assert l.spent() == kept // a close again counts nothing more
+    l.close("never", 5_000, T + 20, kept)
+    assert l.spent() == kept // nor one of a lease it never held
+    l.open("l4", T + 30, kept)?
+    assert (try l.open("full", T + 40, kept)) == .Err(Refusal.Busy)
+    // the rest never close: they lapse past their bound, each counting all it was allowed
+    let later = T + 30 + MS_MAX + LEASE_SLACK_MS + 1
+    assert l.live(later) == 0
+    l.open("after", later, kept)?
+    assert l.spent() == (day_of(T), 1_000 + 4 * BYTES_MAX) // the four lapsed, at their allowances
+    // a restarted object holds none, and reads back the day's tally
+    let kept = l.spent()
+    let fresh = Leases.default()
+    fresh.close("after", 7, later, kept)
+    assert fresh.spent() == kept // a lease it forgot counts nothing
+    fresh.open("again", later, kept)?
+    fresh.close("again", 500, later + 1, kept)
+    assert fresh.spent() == (day_of(T), kept.1 + 500)
+}
+
+/// Goal: a computer's relays carry at most `DAY_BYTES_MAX` a UTC day,
+/// however many are open at once (Alex's review): each lease reserves
+/// its allowance as it is made, so near the bound the relays opened
+/// together share what is left and no more, even when each carries all
+/// it may (and claims more); a short relay's unused reservation is the
+/// next one's; past the bound one is refused until the next day, which
+/// starts afresh (a lease lapsing then counts on it); a restart reads
+/// the day's tally back.
+test "a computer carries at most its days bytes" {
+    let nearly = (day_of(T), DAY_BYTES_MAX - 3 * BYTES_MAX / 2)
+    let l = Leases.default()
+    assert (try l.open("a", T, nearly)) == .Ok(BYTES_MAX)
+    assert (try l.open("b", T, nearly)) == .Ok(BYTES_MAX / 2) // the rest of the day's budget, past what a holds
+    assert (try l.open("c", T, nearly)) == .Err(Refusal.Spent) // nothing left past what a and b hold
+    l.close("a", u64.MAX, T + 1, nearly)
+    l.close("b", u64.MAX, T + 1, nearly)
+    assert l.spent() == (day_of(T), DAY_BYTES_MAX) // each counted at its allowance: at the bound, never past it
+    assert (try l.open("over", T + 2, l.spent())) == .Err(Refusal.Spent)
+    let restarted = Leases.default()
+    assert (try restarted.open("restarted", T + 2, l.spent())) == .Err(Refusal.Spent) // a restart reads the tally back
+    // a short relay frees what it did not use
+    let m = Leases.default()
+    m.open("a", T, nearly)?
+    m.open("b", T, nearly)?
+    m.close("a", 1_000, T + 1, nearly)
+    assert (try m.open("c", T + 2, m.spent())) == .Ok(BYTES_MAX - 1_000) // a's unused reservation, less b's
+    // a new day: a fresh budget; a lease that lapses then counts on it
+    let d = Leases.default()
+    assert (try d.open("x", T, (day_of(T), DAY_BYTES_MAX - BYTES_MAX))) == .Ok(BYTES_MAX)
+    assert (try d.open("y", T, d.spent())) == .Err(Refusal.Spent)
+    let tomorrow = T + 86_400_000
+    assert (try d.open("y", tomorrow, d.spent())) == .Ok(BYTES_MAX) // a new day
+    assert d.spent() == (day_of(tomorrow), BYTES_MAX) // x, lapsed, counts all it was allowed, on the day it lapsed
+    assert parse_spent(.Some(format_spent(d.spent()))) == d.spent()
+    let unread: Vec<Option<str>> = [.None, .Some(""), .Some("x y"), .Some("12"), .Some("1 -2")]
+    for bad in unread {
+        assert parse_spent(bad) == (0, 0) // {bad:?}
+    }
+}

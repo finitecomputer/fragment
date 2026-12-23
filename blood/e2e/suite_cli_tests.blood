@@ -1,0 +1,24 @@
+namespace fragment.e2e
+
+/// Goal: `with_room` holds a child to its room and this process to none.
+/// Method: `dd` writes 64 KiB with 4,096 bytes of room: its write is
+/// refused as a full disk refuses one (SIGXFSZ ignored: no signal ends it),
+/// what it wrote ends at the room; the same `dd` with no limit then writes
+/// it all, and so does this process.
+test "a child with room for less is refused past it and this process is not" {
+    provide { e2e.Host } {
+        let dir = paths.join(os.temp_dir(), "e2e-room-${fragment.devstack.random_hex(4)}")
+        files.create_dir_all(dir)?
+        let (out, ours) = (paths.join(dir, "out"), paths.join(dir, "ours"))
+        let write = proc.Command.new("dd").args(["if=/dev/zero", "of=$out", "bs=1024", "count=64"])
+        let refused = fragment.e2e.with_room(write.clone(), 4096).output()?
+        assert refused.status.code() == .Some(1) // its own end, not SIGXFSZ's
+        assert std.text.from_utf8_lossy(refused.stderr).contains("File too large")
+        assert files.read(out)?.len() == 4096
+        assert write.output()?.status.success()
+        assert files.read(out)?.len() == 65_536
+        files.write(ours, Vec.zeroed_u8(65_536))?
+        assert files.read(ours)?.len() == 65_536
+        files.remove_dir_all(dir)?
+    }
+}

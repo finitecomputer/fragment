@@ -1,0 +1,104 @@
+/// Its owner's messages taken in, and its agent's sent on.
+namespace simplex
+
+// A message's text, as the platform's chat takes one (a person's post).
+const TEXT_MAX: u64 = 32 * 1024
+
+@derive(app.Shape) struct Outcome { @app.Shape(omit_empty) ignored: Option<str> = .None, @app.Shape(omit_empty) relayed: Option<bool> = .None, @app.Shape(omit_empty) file: Option<bool> = .None }
+
+fn ignored(why: str) -> Outcome { Outcome { ignored: .Some(why.clone()) } }
+
+@derive(app.Shape) struct Id { id: str }
+@derive(app.Shape) struct Body { text: str, to: Vec<str>, relayed: std.json.Value, @app.Shape(omit_empty) attachments: Option<Vec<Attached>> }
+
+fn intake(input: std.json.Value, job: app.Job) -> Outcome needs { app.Host } fails { base.Oops } {
+    // its inbox's trigger alone: a member who calls it relays nothing
+    if job.via != "channel" { return ignored("only its inbox's trigger") }
+    let m = js.at(js.at(js.at(input, "record"), "body"), "payload")
+    let id = applib.word(m, "id") ?? ""
+    let text = applib.word(m, "text") ?? return ignored("not a message")
+    let its_door = applib.word(m, "door") ?? return ignored("not a message")
+    if id.is_empty() || app.units(id) > 64 { return ignored("not a message") }
+    let seen = job.call<Delivered, Seen>("seen", Delivered { id: id.clone(), door: its_door.clone(), own: .None })?
+    // delivered before its connect recorded its door (a moved link's door
+    // runs linked at once, and delivers what came as it moved): its life's
+    // door, the one its own fetch reaches, recorded now, never a message
+    // let go as no door's
+    if seen.unknown == .Some(true) {
+        let said = door(job, "state")?.said
+        if !applib.is_word(js.at(said, "door"), "door", its_door) { return ignored("not its door's") }
+        seen = job.call<Delivered, Seen>("seen", Delivered { id: id.clone(), door: its_door, own: .Some(true) })?
+    }
+    if seen.other == .Some(true) || seen.unknown == .Some(true) { return ignored("not its door's") }
+    if !seen.fresh { return ignored("taken already") }
+    // its binding, as the platform tells it: no guess at which agent
+    let bound = job.door.clone() ?? {
+        tell(job, "unlinked:$id", "This chat isn't linked to your agent.")
+        return ignored("not linked")
+    }
+    let sent = js.at(m, "file")
+    // its file, kept here; one that is not is said so in its words
+    let file: Option<Attached> = if sent.is_null() { .None } else { keep(job, sent) }
+    // kept: its door may let go of its copy, this message's use of it ended
+    // (said again, nothing more)
+    if file.is_some() { let _ = try door(job, "kept", app.json(Id { id: id.clone() })) }
+    let words: Vec<str> = []
+    if !app.trim(text).is_empty() { words.push(app.trim(text)) }
+    if !sent.is_null() && file.is_none() { words.push("(I sent a file over SimpleX that did not arrive.)") }
+    if words.is_empty() && file.is_none() {
+        tell(job, "nothing:$id", "That message didn't reach your agent: only text and files do.")
+        return ignored("nothing to carry")
+    }
+    let has_file = file.is_some()
+    let attachments: Option<Vec<Attached>> = match file { .Some(f) => .Some([f.clone()]), .None => .None }
+    job.say("chat", Body { text: app.first_points(app.joined(words, "\n\n"), TEXT_MAX), to: [bound.to.clone()], relayed: bound.relayed.clone(), attachments }, "message")?
+    Outcome { relayed: .Some(true), file: .Some(has_file) }
+}
+
+fn mirror(input: std.json.Value, job: app.Job) -> Sent needs { app.Host } fails { base.Oops } {
+    // its triggers' runs alone: each reply an agent posts here, each
+    // question it asks
+    if job.via != "channel" { return unsent("only its triggers send") }
+    // unlinked, or its door shut: the agent's words stay in the chat; and
+    // only the bound agent's replies reach SimpleX, never another's here
+    let bound = job.door.clone() ?? return unsent("not linked")
+    let record = js.at(input, "record")
+    let number = app.string(record, "seq")
+    // what of its turns its owner hears, said by its record's key
+    if applib.is_word(record, "channel", "work") {
+        let (text, ended): (Option<str>, Option<bool>) = match applib.on_work(record, bound, job.principal) {
+            .Not(why) => return unsent(why),
+            .Ask(text) => (.Some(text), .None),
+            .Question { text, .. } => (.Some(text), .None),
+            .End { text, .. } => (text, .Some(true)),
+            _ => (.None, .None),
+        }
+        let words = text ?? ""
+        if words.is_empty() { return Sent { sent: 0, ended } }
+        let out = reply(job, "work:$number", words)?
+        return Sent { sent: out.sent, why: out.why.clone(), ended }
+    }
+    if !applib.is_word(record, "principal", bound.to) { return unsent("not its bound agent's") }
+    let b = js.at(record, "body")
+    if applib.word(b, "turn").is_none() || applib.is_yes(b, "interim") || (app.held(b, "kind").is_some() && !applib.is_word(b, "kind", "message")) { return unsent("not a reply") }
+    // its files, each given to the door first; one it does not take stays
+    // in the chat alone, and is said so
+    let (files, attached, kept): (Vec<Held>, u64, u64) = ([], 0, 0)
+    for a in js.items(js.at(b, "attachments")) {
+        let sha = sha_of(a) ?? continue
+        if attached == FILES_MAX { break }
+        attached += 1
+        if !give(job, a, sha, "chat:$number") { kept += 1; continue }
+        let kind = match applib.word(a, "type") { .Some(t) => app.cut(t, 128), .None => "application/octet-stream" }
+        files.push(Held { sha256: sha, name: some_of(a, "name", 200, "file"), kind, size: whole(js.at(a, "size")) })
+    }
+    let text = noted(app.trim(applib.word(b, "text") ?? ""), kept)
+    if text.is_empty() && files.is_empty() { return unsent("nothing said") }
+    reply(job, "chat:$number", text, files)?
+}
+
+/// A size as it is, where it is a whole number.
+fn whole(size: std.json.Value) -> std.json.Value {
+    let x = size.as_f64() ?? 0.5
+    if x == x.floor() { size.clone() } else { .Number { value: std.json.Number { text: "0" } } }
+}

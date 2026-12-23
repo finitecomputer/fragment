@@ -1,0 +1,81 @@
+//! Lanes that go wrong on purpose, to see the harness fail
+//! (blood/e2e/tools/lane.py, `trial`): the twin of trial.blood.txt.
+use std::time::Duration;
+
+use anyhow::{bail, Result};
+
+use crate::api::Api;
+use crate::Suite;
+
+pub fn before(s: &mut Suite, api: &Api) -> Result<()> {
+    if !s.section("trial-before", &[]) {
+        return Ok(());
+    }
+    s.ok("the node answers before anything goes wrong", api.unsigned("GET", "/healthz", None)?.status == 200, "");
+    Ok(())
+}
+
+pub fn false_check(s: &mut Suite, api: &Api) -> Result<()> {
+    if !s.section("trial-false", &[]) {
+        return Ok(());
+    }
+    let r = api.unsigned("GET", "/healthz", None)?;
+    s.ok("two and two are five", r.status == 500, "they are four");
+    s.ok("a check after the false one", r.status == 200, "");
+    Ok(())
+}
+
+pub fn raises(s: &mut Suite, _: &Api) -> Result<()> {
+    if !s.section("trial-raises", &[]) {
+        return Ok(());
+    }
+    s.ok("a check before the lane raises", true, "");
+    bail!("the lane gave up")
+}
+
+pub fn traps(s: &mut Suite, _: &Api) -> Result<()> {
+    if !s.section("trial-traps", &[]) {
+        return Ok(());
+    }
+    s.ok("a check before the lane panics", true, "");
+    panic!("a lane's own words")
+}
+
+pub fn past_the_end(s: &mut Suite, _: &Api) -> Result<()> {
+    if !s.section("trial-past-the-end", &[]) {
+        return Ok(());
+    }
+    let few: Vec<u64> = vec![1, 2, 3];
+    s.ok("the fourth of three is none", few[s.ran.len() + 40] == 0, "");
+    Ok(())
+}
+
+pub fn hangs(s: &mut Suite, _: &Api) -> Result<()> {
+    if !s.section("trial-hangs", &[]) {
+        return Ok(());
+    }
+    let silent = fragment_devstack::hold_port(0)?;
+    let r = reqwest::blocking::Client::builder().timeout(Duration::from_secs(3)).build()?.get(format!("http://{}/", silent.local_addr()?)).send()?;
+    s.ok("a server that never answers answered", r.status() == 200, "");
+    Ok(())
+}
+
+pub fn after(s: &mut Suite, api: &Api) -> Result<()> {
+    if !s.section("trial-after", &[]) {
+        return Ok(());
+    }
+    let who = api.person()?;
+    let r = api.signed(&who, "GET", "/api/fragments", None)?;
+    s.ok("a person signs in, and the node answers them", r.status == 200, &r);
+    Ok(())
+}
+
+pub fn forever(s: &mut Suite, _: &Api) -> Result<()> {
+    if !s.section_by_name("trial-forever", &[], "it never ends") {
+        return Ok(());
+    }
+    s.ok("a check before the lane hangs", true, "");
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}

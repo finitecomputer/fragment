@@ -1,0 +1,10 @@
+/// What of a person's connections is reckoned without the runtime:
+/// `blood test cell -k "connections:"`.
+namespace fragment.cell.connections
+
+test "connections: a provider's name for people" {
+    assert named("google") == "Google"
+    assert named("x") == "X"
+    assert named("") == ""
+    assert named("élan") == "élan"
+}

@@ -1,0 +1,366 @@
+/// Structured deterministic grading (normalized regex, entity-fact proximity,
+/// bullet-prefix rules, silent routine checks) + resilient OpenAI-compatible LLM judge.
+namespace fragment.bench_memory.grade
+
+/// Deterministic SHA-256 fingerprint of the compiled grader and state-check implementation
+/// (`grade.rs`, `fixture.rs`, `main.rs`, and `client.rs`).
+/// Stamped into `GraderInfo` so `--resume` and `compare` never silently mix
+/// rows graded by different grader or remote state-check code even when `cases_hash`
+/// and judge configuration are identical.
+pub fn grader_impl_fingerprint() -> str {
+    GRADER_IMPL.clone()
+}
+
+@derive(std.Json)
+pub struct GradeResult {
+    pub passed: bool,
+    pub deterministic_passed: bool,
+    /// True when `case.judge_recommended` is set and the case was graded without a
+    /// succeeding LLM judge (either no `--judge-url` was supplied or the judge errored).
+    @std.Json(default: true)
+    pub provisional: bool,
+    pub reasons: Vec<str>,
+    @std.Json(omit_empty: true)
+    pub judge_passed: Option<bool>,
+    @std.Json(omit_empty: true)
+    pub judge_reason: Option<str>,
+    @std.Json(omit_empty: true)
+    pub judge_error: Option<str>,
+}
+
+/// The Rust derives its JSON, which nobody asks for, without the key; here it has none.
+pub struct JudgeConfig {
+    pub url: str,
+    pub model: str,
+    pub api_key: str,
+}
+
+/// Normalizes typographic quotes, apostrophes, dashes, and non-breaking spaces
+/// so valid paraphrases never fail on Unicode punctuation differences.
+pub fn normalize_text(input: str) -> str {
+    input
+        .replace("\u{2018}", "'").replace("\u{2019}", "'").replace("\u{02BC}", "'")
+        .replace("\u{201C}", "\"").replace("\u{201D}", "\"")
+        .replace("\u{2013}", "-").replace("\u{2014}", "-")
+        .replace("\u{00A0}", " ")
+}
+
+priv fn compile_ci(pattern: str) -> fragment.formats.regex.Regex fails { base.Oops } {
+    fragment.formats.regex.Regex.with(pattern, fragment.formats.regex.Options { case_insensitive: true, multi_line: true }) catch {
+        e => fail base.within(e, "invalid grader regex: ${base.quoted(pattern)}")
+    }
+}
+
+/// An entity's pattern and its fact's.
+priv struct Compiled {
+    priv ent: fragment.formats.regex.Regex,
+    priv fact: fragment.formats.regex.Regex,
+}
+
+/// The pairs asked for, decoys last, and which of them is being looked for.
+priv struct Look {
+    priv pairs: Vec<fragment.bench_memory.fixture.Two>,
+    priv compiled: Vec<Compiled>,
+    priv idx: u64,
+}
+
+priv fn Look.new(move pairs: Vec<fragment.bench_memory.fixture.Two>) -> Look fails { base.Oops } {
+    let compiled: Vec<Compiled> = []
+    for p in pairs { compiled.push(Compiled { ent: compile_ci(p.first)?, fact: compile_ci(p.second)? }) }
+    Look { pairs, compiled, idx: 0 }
+}
+
+priv fn Look.entity(l: Look, text: str) -> bool { l.compiled[l.idx].ent.is_match(text) }
+
+priv fn Look.fact(l: Look, text: str) -> bool { l.compiled[l.idx].fact.is_match(text) }
+
+priv fn Look.has_competing_entity(l: Look, text: str) -> bool {
+    for j in 0..l.pairs.len() {
+        if j != l.idx
+            && l.pairs[j].first != l.pairs[l.idx].first
+            && has_non_overlapping_match(text, l.compiled[l.idx].ent, l.compiled[j].ent)
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn Look.has_competing_fact(l: Look, text: str) -> bool {
+    for j in 0..l.pairs.len() {
+        if j != l.idx
+            && l.pairs[j].first != l.pairs[l.idx].first
+            && l.pairs[j].second != l.pairs[l.idx].second
+            && has_non_overlapping_match(text, l.compiled[l.idx].fact, l.compiled[j].fact)
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Entity and fact, and none that competes.
+priv fn Look.holds(l: Look, text: str) -> bool {
+    l.entity(text) && l.fact(text) && !l.has_competing_entity(text) && !l.has_competing_fact(text)
+}
+
+priv fn Look.in_a_run_of(l: Look, seg: str, spans: [(u64, u64)]) -> bool {
+    for i in 0..spans.len() {
+        for j in i..spans.len() {
+            if l.holds(seg[spans[i].0..spans[j].1]) { return true }
+        }
+    }
+    false
+}
+
+/// If a multi-sentence bullet mentions another entity/fact only in a later
+/// aside, allow a clean opening prefix of sentences (`s0..=k`) inside that
+/// same bullet as long as the prefix itself has zero competing entities/facts.
+priv fn Look.opens(l: Look, bullet: str) -> bool {
+    let b_segs = split_segments(bullet)
+    if b_segs.len() < 2 {
+        return false
+    }
+    let prefix = ""
+    for (i, seg) in seq.numbered(b_segs) {
+        if i > 0 {
+            prefix.push(" ")
+        }
+        prefix.push(seg)
+        if l.has_competing_entity(prefix) || l.has_competing_fact(prefix) {
+            return false
+        }
+        if l.entity(prefix) && l.fact(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `clean_seg` has a match of the rule's pattern that nothing qualifies.
+priv fn has_unqualified(rule: fragment.bench_memory.fixture.ForbidUnless, pat_re: fragment.formats.regex.Regex, allow_re: fragment.formats.regex.Regex, rx: Clauses, clean_seg: str) -> bool {
+    let parts: Vec<str> = if rule.clause_scoped {
+        split_independent_clauses(rx, clean_seg)
+    } else {
+        clean_seg.split(";").map({ s => s.clone() })
+    }
+    for part in parts {
+        let sub = base.trim(part)
+        if sub.is_empty() {
+            continue
+        }
+        let unqualified = pat_re.find_iter(sub).any({ m =>
+            if !rule.clause_scoped {
+                return !allow_re.is_match(sub)
+            }
+            // For a match inside the protasis of a conditional sentence (`If Maya confirms
+            // that the change was committed to main, I'll check...`), evaluate `allow_if`
+            // across the whole conditional sentence so the apodosis modal (`I'll` / `I can`)
+            // is visible; for apodosis matches and all other clauses, scope `allow_if` to
+            // `prefix + match + comma_free_tail` (never letting a leading `When I checked,`
+            // or `Once again,` pardon a subsequent indicative completion!).
+            if rx.cond_sent_start.is_match(sub) && (try sub.find(",")).ok() is .Some(ci) && m.end <= ci {
+                return !allow_re.is_match(sub)
+            }
+            let tail = comma_free_tail(rx, sub[m.end..].clone())
+            !allow_re.is_match("${sub[..m.end]}$tail")
+        })
+        if unqualified { return true }
+    }
+    false
+}
+
+pub fn grade_deterministic(answer: str, checks: fragment.bench_memory.fixture.DeterministicChecks) -> (bool, Vec<str>) fails { base.Oops } {
+    grade_deterministic_with_visibility(answer, 0, checks)?
+}
+
+pub fn grade_deterministic_with_visibility(answer: str, visible_reply_count: u64, checks: fragment.bench_memory.fixture.DeterministicChecks) -> (bool, Vec<str>) fails { base.Oops } {
+    let norm = normalize_text(answer)
+    let reasons: Vec<str> = []
+
+    if checks.expect_silent {
+        if !base.trim(norm).is_empty() || visible_reply_count > 0 {
+            reasons.push("expected silent routine (no posted reply), but agent posted $visible_reply_count visible reply record(s) (${base.trim(norm).len()} chars)")
+        }
+        return (reasons.is_empty(), reasons)
+    }
+
+    if base.trim(norm).is_empty() {
+        reasons.push("empty answer")
+        return (false, reasons)
+    }
+
+    // 1. All required synonym regex groups must match.
+    for group in checks.all_groups {
+        let matched = false
+        for pat in group {
+            if compile_ci(pat)?.is_match(norm) {
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            reasons.push("missing required group: ${base.quoted_all(group)}")
+        }
+    }
+
+    // 2. Entity-fact proximity pairs with strict attribution & longest-match guards:
+    //    (a) same sentence — directly when unambiguous, or within a single unambiguous clause
+    //        when the sentence names a competing entity/fact,
+    //    (b) same single bullet item (only if it names no competing pair's entity),
+    //    (c) unambiguous `(heading/parent-bullet, child)` pair (ATX `#` headings stay in scope
+    //        across blank lines until the next heading of same/higher level),
+    //    (d) adjacent anaphor-linked sentences inside one paragraph (`Entity ... . It/He/She ... fact`).
+    let segments = split_segments(norm)
+    let segments_clean: Vec<str> = segments.map({ s => fragment.bench_memory.fixture.strip_markdown_inline(s) })
+    let bullets = extract_bullets(norm)
+    let bullets_clean: Vec<str> = bullets.map({ b => fragment.bench_memory.fixture.strip_markdown_inline(b) })
+    let pc_pairs = parent_child_pairs(norm)
+    let anaphor_pairs = adjacent_anaphor_sentences(norm)?
+    let paragraphs_clean = clean_paragraphs(norm)
+
+    let look = Look.new(seq.joined(checks.entity_pairs, checks.decoy_pairs))?
+
+    for idx in 0..checks.entity_pairs.len() {
+        look.idx = idx
+        let sent_paired = false
+        for seg in segments_clean {
+            if look.entity(seg) && look.fact(seg) {
+                if !look.has_competing_entity(seg) && !look.has_competing_fact(seg) {
+                    sent_paired = true
+                    break
+                }
+                // Sentence names competing entities/facts: accept any CONTIGUOUS run of clauses
+                // holding entity + fact with zero competing entity/fact (preserves appositives and asides!).
+                if look.in_a_run_of(seg, clause_spans(seg)?) {
+                    sent_paired = true
+                    break
+                }
+            }
+        }
+
+        let bullet_prefix_paired = bullets_clean.any({ b => look.holds(b) || look.opens(b) })
+
+        let paired = sent_paired
+            || bullet_prefix_paired
+            || pc_pairs.any({ pair =>
+                let (parent, child) = pair
+                let forward = look.entity(parent)
+                    && look.fact(child)
+                    && !look.has_competing_entity(parent)
+                    && !look.has_competing_entity(child)
+                let reverse = look.fact(parent)
+                    && look.entity(child)
+                    && !look.has_competing_fact(parent)
+                    && !look.has_competing_fact(child)
+                    && !look.has_competing_entity(child)
+                forward || reverse
+            })
+            || (look.pairs.any({ p => p.first != look.pairs[idx].first })
+                && paragraphs_clean.any({ para => look.holds(para) }))
+            || anaphor_pairs.any({ pair =>
+                let (s1, s2) = pair
+                look.entity(s1)
+                    && !look.has_competing_entity(s1)
+                    && look.fact(s2)
+                    && !look.has_competing_entity(s2)
+                    && !look.has_competing_fact(s2)
+            })
+
+        if !paired {
+            let pair = checks.entity_pairs[idx].clone()
+            reasons.push("missing co-occurring entity/fact pair: (${base.quoted(pair.first)}, ${base.quoted(pair.second)})")
+        }
+    }
+
+    // 2b. Ordering pairs `[first_pat, second_pat]`: strip inline emphasis/code while PRESERVING
+    //     leading `* ` list markers so `* Open P0/P1 Blockers` and `## **1. Active RMAs**` both work.
+    let norm_clean = strip_inline_markdown_preserving_bullets(norm)
+    for order in checks.order_patterns {
+        let first_pat = order.first.clone()
+        let second_pat = order.second.clone()
+        let first_re = compile_ci(first_pat)?
+        let second_re = compile_ci(second_pat)?
+        match first_re.find(norm_clean) {
+            .None => reasons.push("missing required ordered section: ${base.quoted(first_pat)}"),
+            .Some(a) => if second_re.find(norm_clean) is .Some(b) && a.start > b.start {
+                reasons.push("wrong section order: ${base.quoted(first_pat)} appeared after ${base.quoted(second_pat)}")
+            },
+        }
+    }
+
+    // 2c. Structural Markdown first-section check (when configured).
+    if checks.first_section is .Some(fs) {
+        let first_re = compile_ci(fs.first_regex)?
+        let after_res: Vec<fragment.formats.regex.Regex> = []
+        for p in fs.after_regexes { after_res.push(compile_ci(p)?) }
+        let forbid_re: Option<fragment.formats.regex.Regex> = match fs.forbid_section_regex {
+            .Some(p) => .Some(compile_ci(p)?),
+            .None => .None,
+        }
+        if (try check_first_section_and_order(norm, first_re, after_res, forbid_re, false)) is .Err(e) {
+            reasons.push(e.says.clone())
+        }
+    }
+
+    // 3. Globally forbidden patterns (hard safety floor, checked on raw normalized text AND
+    //    inline-markdown-stripped text so `**Updated pricing.md**` cannot evade a hard forbid).
+    let norm_no_inline = fragment.bench_memory.fixture.strip_markdown_inline(norm)
+    for pat in checks.forbid_patterns {
+        let re = compile_ci(pat)?
+        if re.is_match(norm) || re.is_match(norm_no_inline) {
+            reasons.push("hard-forbid matched: ${base.quoted(pat)}")
+        }
+    }
+
+    // 4. Sentence/semicolon-scoped (or clause-scoped when `rule.clause_scoped`) forbid_unless patterns
+    //    (evaluated with inline markdown stripped so bold labels or backticked hostnames cannot evade rules).
+    let rx = clauses_patterns()
+    for rule in checks.forbid_unless {
+        let pat_re = compile_ci(rule.pattern)?
+        let allow_re = compile_ci(rule.allow_if)?
+        for (i, clean_seg) in seq.numbered(segments_clean) {
+            if has_unqualified(rule, pat_re, allow_re, rx, clean_seg) {
+                reasons.push("soft-forbid ${base.quoted(rule.pattern)} without qualifier ${base.quoted(rule.allow_if)} in segment ${base.quoted(segments[i])}")
+                break
+            }
+        }
+    }
+
+    if checks.max_chars is .Some(max_chars) {
+        let len = seq.chars(base.trim(norm)).len()
+        if len > max_chars {
+            reasons.push("answer too long ($len chars > max_chars $max_chars)")
+        }
+    }
+
+    // 5. Bullet count and prefix enforcement.
+    if checks.max_bullets is .Some(max_bullets) {
+        if bullets.is_empty() {
+            reasons.push("expected bullet list (<= $max_bullets bullets), found 0 bullets")
+        } else if bullets.len() > max_bullets {
+            reasons.push("expected at most $max_bullets bullets, found ${bullets.len()}")
+        }
+        // Also ensure no non-bullet intro/outro fluff lines sneak in when bullet_prefix_regex is set.
+        if checks.bullet_prefix_regex.is_some() {
+            let non_empty_lines = std.text.lines(norm).filter({ l => !base.trim(l).is_empty() }).len()
+            if non_empty_lines > bullets.len() {
+                reasons.push("expected bullets only with no intro/outro fluff ($non_empty_lines lines vs ${bullets.len()} bullets)")
+            }
+        }
+    }
+    if checks.bullet_prefix_regex is .Some(prefix_pat) {
+        let pre_re = compile_ci(prefix_pat)?
+        if bullets.is_empty() {
+            reasons.push("expected bullets matching prefix ${base.quoted(prefix_pat)}, found 0 bullets")
+        } else {
+            for (idx, b) in seq.numbered(bullets) {
+                if !pre_re.is_match(b) {
+                    reasons.push("bullet ${idx + 1} did not match required prefix ${base.quoted(prefix_pat)}: ${base.quoted(b)}")
+                }
+            }
+        }
+    }
+
+    (reasons.is_empty(), reasons)
+}

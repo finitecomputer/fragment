@@ -1,0 +1,419 @@
+/// How the platform's notices say amounts and times (FIN-458): one way for
+/// every owner's words (`computer::said`), so a person reads $5.03, 3.2 GB
+/// and 12 minutes the same wherever they are told.
+namespace fragment.core.notice
+
+/// A changelog target (`FRAGMENT_CHANGELOG_FRAGMENT`, the deploy config's
+/// `changelog_fragment`) is at most this long.
+pub const CHANGELOG_TARGET_MAX_BYTES: u64 = 256
+pub const ANNOUNCEMENT_TITLE_MAX_CHARS: u64 = 120
+pub const ANNOUNCEMENT_TEXT_MAX_CHARS: u64 = 500
+pub const ANNOUNCEMENT_LABEL_MAX_CHARS: u64 = 48
+pub const ANNOUNCEMENT_OPEN_MAX_BYTES: u64 = 512
+pub const ANNOUNCEMENTS_LIST_MAX: u64 = 100
+pub const ANNOUNCEMENT_EXPIRES_MAX_MS: i64 = 10 * 365 * 24 * 3_600 * 1_000
+/// Longest emitted notice ID is `asked:<63-byte fragment>:<63-byte npub>` (133 bytes);
+/// keep generous headroom so no owner-emitted notice ID is ever rejected by ack routes.
+pub const NOTICE_ID_MAX_BYTES: u64 = 256
+pub const NOTICE_READ_BATCH_MAX: u64 = 100
+pub const NOTICE_ACKS_MAX: u64 = 500
+
+/// Where a deployment's changelog fragment lives: either a fragment on this
+/// deployment (`<label>--<suffix>`, resolved on its fragment suffix) or an
+/// external `https://` URL (so a preview may point at production's changelog).
+@derive(Eq)
+pub enum ChangelogTarget {
+    Fragment(str),
+    Url(str),
+}
+
+pub fn ChangelogTarget.parse(raw: str) -> Option<ChangelogTarget> {
+    let s = base.trim(raw)
+    if s.is_empty() || s.len() > CHANGELOG_TARGET_MAX_BYTES {
+        return .None
+    }
+    let name = base.trim_end(s, "/")
+    if fragment.proto.valid_fragment_name(name) {
+        return .Some(ChangelogTarget.Fragment("$name"))
+    }
+    if !s.starts_with("https://") || !base.bytes(s).all({ b => (b >= 0x21 && b <= 0x7e) && !seq.has(b"\"<>'\\;,", b) }) {
+        return .None
+    }
+    let parsed = (try std.url.parse(s)).ok()?
+    if parsed.scheme != "https" || !parsed.username().is_empty() || !parsed.password().is_empty() || parsed.query.is_some() || parsed.fragment.is_some() {
+        return .None
+    }
+    let origin = parsed.origin()
+    if !fragment.core.frames.is_origin(origin) {
+        return .None
+    }
+    let host = parsed.host.clone()
+    if !host.contains(".") || host.starts_with(".") || host.ends_with(".") {
+        return .None
+    }
+    // a path of its own is kept as configured, its trailing slash too (a
+    // host may serve only `/releases/`); the root is the origin
+    let path = parsed.path.clone()
+    let canonical = if path == "/" { origin } else { "$origin$path" }
+    .Some(ChangelogTarget.Url(canonical))
+}
+
+/// Resolves to the full URL for the changelog page: a fragment's origin,
+/// or the configured URL as written (its root as its origin).
+pub fn ChangelogTarget.resolve(me: ChangelogTarget, origin_of_fragment: (str) -> str) -> str {
+    match me {
+        .Fragment(name) => "${base.trim_end(origin_of_fragment(name), "/")}",
+        .Url(u) => u.clone(),
+    }
+}
+
+/// Whether `raw` is a valid `changelog_fragment` config value.
+pub fn changelog_target_ok(raw: str) -> bool {
+    ChangelogTarget.parse(raw).is_some()
+}
+
+/// Whether `open` is an allowed action target on an operator announcement:
+/// `"changelog"`, `"changelog#<anchor>"`, a platform path like `"/settings#settings-connections"`,
+/// or an `https://` / `mailto:` link.
+pub fn action_open_ok(open: str) -> bool {
+    if open.is_empty() || open.len() > ANNOUNCEMENT_OPEN_MAX_BYTES {
+        return false
+    }
+    if !base.bytes(open).all({ b => (b >= 0x21 && b <= 0x7e) && !seq.has(b"\"<>'\\", b) }) {
+        return false
+    }
+    if open == "changelog" {
+        return true
+    }
+    if (try open.strip_prefix("changelog#")).ok() is .Some(anchor) {
+        return !anchor.is_empty() && base.bytes(anchor).all({ b => std.text.is_ascii_alnum(b) || seq.has(b"-_.", b) })
+    }
+    if open.starts_with("/") && !open.starts_with("//") {
+        return true
+    }
+    fragment.core.computer.notices.support_url_ok(open)
+}
+
+/// A text given, trimmed; one of only spaces is none.
+priv fn said(text: Option<str>) -> Option<str> {
+    let .Some(t) = text else { return .None }
+    let t = base.trim(t)
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// Validates and normalizes an operator's new broadcast announcement.
+pub fn validate_announcement(c: fragment.proto.notice.AnnouncementCreate) -> fragment.proto.notice.AnnouncementCreate fails { base.Oops } {
+    let c = c.clone()
+    c.title = base.trim(c.title)
+    if c.title.is_empty() {
+        fail base.oops("title is required")
+    }
+    if std.text.char_count(c.title) > ANNOUNCEMENT_TITLE_MAX_CHARS {
+        fail base.oops("title is at most $ANNOUNCEMENT_TITLE_MAX_CHARS characters")
+    }
+    c.text = said(c.text)
+    if c.text is .Some(t) {
+        if std.text.char_count(t) > ANNOUNCEMENT_TEXT_MAX_CHARS {
+            fail base.oops("text is at most $ANNOUNCEMENT_TEXT_MAX_CHARS characters")
+        }
+    }
+    c.action_label = said(c.action_label)
+    c.action_open = said(c.action_open)
+    match (c.action_label.clone(), c.action_open.clone()) {
+        (.Some(label), .Some(open)) => {
+            if std.text.char_count(label) > ANNOUNCEMENT_LABEL_MAX_CHARS {
+                fail base.oops("actionLabel is at most $ANNOUNCEMENT_LABEL_MAX_CHARS characters")
+            }
+            if !action_open_ok(open) {
+                fail base.oops("actionOpen must be `changelog`, `changelog#<anchor>`, a `/…` path, or an https:/mailto: link")
+            }
+        }
+        (.None, .None) => {}
+        _ => fail base.oops("actionLabel and actionOpen must be given together"),
+    }
+    c
+}
+
+/// Whether `id` is a valid notice ID for read/dismiss acknowledgements.
+pub fn valid_notice_id(id: str) -> bool {
+    !id.is_empty() && id.len() <= NOTICE_ID_MAX_BYTES && base.bytes(id).all({ b => (b >= 0x21 && b <= 0x7e) })
+}
+
+/// Resolves an announcement's `action_open` against the deployment's
+/// platform origin and changelog URL (returning `None` if it targets `changelog`
+/// and none is configured). Relative `/…` paths are resolved against
+/// `platform_origin` so `NoticeAction.open` always obeys its `https:`/`mailto:`
+/// wire contract (including iOS `openURL`), while the shell still opens
+/// same-origin Settings paths in-app.
+pub fn resolve_action_open(open: str, platform_origin: str, changelog_base: Option<str>) -> Option<str> {
+    if open == "changelog" {
+        return changelog_base.clone()
+    }
+    if (try open.strip_prefix("changelog#")).ok() is .Some(anchor) {
+        return if changelog_base is .Some(at) { .Some("$at#$anchor") } else { .None }
+    }
+    if open.starts_with("/") && !open.starts_with("//") {
+        return .Some("${base.trim_end(platform_origin, "/")}$open")
+    }
+    .Some("$open")
+}
+
+/// How a person's entitlement maps to broadcast announcement audiences,
+/// matching `/api/seat` (`orgs.rs`): active Registry seats and unseated users
+/// whose ledger is not a guest (`!ledger_guest`) are `ActiveSeat`; lapsed
+/// Registry seats are neither active seats nor guests (`LapsedSeat`, receiving
+/// `"all"` broadcasts only); unseated users whose ledger is a guest are `Guest`.
+@derive(Copy, Eq)
+pub enum AnnouncementRecipient {
+    ActiveSeat,
+    LapsedSeat,
+    Guest,
+}
+
+pub fn AnnouncementRecipient.classify(seat_good: Option<bool>, ledger_guest: bool) -> AnnouncementRecipient {
+    match seat_good {
+        .Some(true) => AnnouncementRecipient.ActiveSeat,
+        .Some(false) => AnnouncementRecipient.LapsedSeat,
+        .None if !ledger_guest => AnnouncementRecipient.ActiveSeat,
+        .None => AnnouncementRecipient.Guest,
+    }
+}
+
+/// Secondary audience value besides `"all"` that matches this recipient in SQL.
+pub fn AnnouncementRecipient.sql_role(move me: AnnouncementRecipient) -> Option<str> {
+    match me {
+        .ActiveSeat => .Some("seats"),
+        .Guest => .Some("guests"),
+        .LapsedSeat => .None,
+    }
+}
+
+pub fn AnnouncementRecipient.matches(move me: AnnouncementRecipient, audience: fragment.proto.notice.AnnouncementAudience) -> bool {
+    match audience {
+        .All => true,
+        .Seats => me == AnnouncementRecipient.ActiveSeat,
+        .Guests => me == AnnouncementRecipient.Guest,
+    }
+}
+
+/// An operator announcement's notice id: this, then the announcement's own.
+/// Such a notice is left out of a read while its reader is outside its
+/// audience (a seat lapsed, a guest seated), so its absence is no end of it:
+/// `finalize` keeps its read ack (bounded as every one is, by
+/// `NOTICE_ACKS_MAX`) for when it reaches them again (FIN-1113).
+pub const ANNOUNCEMENT_ID_PREFIX: str = "announce:"
+
+/// Converts a stored `Announcement` into the wire `Notice` every client draws.
+pub fn announcement_to_notice(a: fragment.proto.notice.Announcement, platform_origin: str, changelog_base: Option<str>) -> fragment.proto.notice.Notice {
+    let actions: Vec<fragment.proto.notice.NoticeAction> = []
+    if a.action_label is .Some(label) && a.action_open is .Some(open) {
+        if resolve_action_open(open, platform_origin, changelog_base) is .Some(url) {
+            actions.push(fragment.proto.notice.NoticeAction.open(label.clone(), url.clone()))
+        }
+    }
+    fragment.proto.notice.Notice {
+        id: "$ANNOUNCEMENT_ID_PREFIX${a.id}",
+        kind: a.kind.clone(),
+        level: a.level,
+        title: a.title.clone(),
+        text: a.text.clone(),
+        detail: .None,
+        until: .None,
+        actions,
+        must_answer: false,
+        image: .None,
+        field: .None,
+        agent: .None,
+        quiet: a.quiet,
+        read: false,
+        dismissible: true,
+        at: .Some(a.created_at),
+    }
+}
+
+/// One person's read/dismiss state for a notice (`PrincipalCell` `notice_acks`).
+@derive(Eq, std.Json, shape.Serde)
+pub struct NoticeAck {
+    pub id: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub read_at: Option<i64>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub dismissed_at: Option<i64>,
+}
+
+/// One stale read-only acknowledgement snapshotted during `GET /api/notices`,
+/// carrying its observed `read_at` so `PrincipalCell` deletes only if the row
+/// is still read-only at that exact timestamp (never racing a newer read or dismissal).
+@derive(Eq, std.Json, shape.Serde)
+pub struct StaleAck {
+    pub id: str,
+    pub read_at: i64,
+}
+
+/// Output of [`finalize`]: the wire `NoticeList` plus any stale read-only
+/// acknowledgements that `PrincipalCell` can safely forget.
+@derive(Eq)
+pub struct FinalizedNotices {
+    pub list: fragment.proto.notice.NoticeList,
+    pub stale_acks: Vec<StaleAck>,
+}
+
+/// Durable freshness watermarks for recurring notices whose wire `id` can stay
+/// stable across escalations or recurrences (`"credit"`, and the hour's
+/// `"spending"`: `crate::ledger::said::SPENDING_ID`).
+/// A read or dismissal older than its watermark (`read_at < since`,
+/// `dismissed_at < since`) does not mark the newer occurrence as read, nor
+/// hide it.
+@derive(Default, Copy, Eq)
+pub struct FreshSince {
+    pub credit_at: Option<i64>,
+    pub spending_at: Option<i64>,
+}
+
+priv fn FreshSince.for_notice(me: FreshSince, id: str) -> Option<i64> {
+    if id == "credit" {
+        me.credit_at
+    } else if id == fragment.core.ledger.said.SPENDING_ID {
+        me.spending_at
+    } else {
+        .None
+    }
+}
+
+/// Joins owner `NoticeList` JSON payloads, computes stale read-only acks whose
+/// notice is no longer emitted by any owner, never an announcement's
+/// (`ANNOUNCEMENT_ID_PREFIX`), carrying their observed `read_at` for race-free
+/// cleanup (while dismissed rows stay intact under `PrincipalCell`'s
+/// independent cap), resolves any relative `/…` action links against `platform_origin`, applies per-person
+/// read/dismiss acks (honoring `fresh` watermarks so escalated or recurred ledger
+/// warnings arrive unread durably), and attaches the deployment's changelog URL.
+pub fn finalize(owners: [Vec<u8>], acks: [NoticeAck], platform_origin: str, changelog: Option<str>, fresh: FreshSince) -> Option<FinalizedNotices> {
+    let notices: Vec<fragment.proto.notice.Notice> = []
+    for raw in owners {
+        let owner = (try shape.decode_bytes<fragment.proto.notice.NoticeList>(raw)).ok()?
+        notices.append_cloned(owner.notices)
+    }
+    let live_ids: sorted.Set<str> = sorted.Set.new()
+    for n in notices {
+        live_ids.insert(n.id.clone())
+    }
+    let stale_acks = seq.filter_map(acks, { a =>
+            let read_at = a.read_at?
+            if a.dismissed_at.is_none() && !live_ids.contains(a.id) && !a.id.starts_with(ANNOUNCEMENT_ID_PREFIX) {
+                .Some(StaleAck { id: a.id.clone(), read_at })
+            } else {
+                .None
+            }
+        })
+    let map: sorted.Map<str, NoticeAck> = sorted.Map.new()
+    for a in acks {
+        map.insert(a.id.clone(), a.clone())
+    }
+    notices.retain({ n => !(n.dismissible && fresh.holds(n.id, dismissed(map, n.id))) })
+    let origin = base.trim_end(platform_origin, "/")
+    for n in mut notices {
+        if fresh.holds(n.id, read(map, n.id)) {
+            n.read = true
+        }
+        for a in mut n.actions {
+            let open = a.open.clone() ?? ""
+            if open.starts_with("/") && !open.starts_with("//") {
+                a.open = .Some("$origin$open")
+            }
+        }
+    }
+    .Some(FinalizedNotices { list: fragment.proto.notice.NoticeList { notices, changelog: changelog.clone() }, stale_acks })
+}
+
+priv fn dismissed(acks: sorted.Map<str, NoticeAck>, id: str) -> Option<i64> {
+    if acks.get_view(id) is .Some(a) { a.dismissed_at } else { .None }
+}
+
+priv fn read(acks: sorted.Map<str, NoticeAck>, id: str) -> Option<i64> {
+    if acks.get_view(id) is .Some(a) { a.read_at } else { .None }
+}
+
+// a dismissal, as a read, holds only until its notice is news again
+priv fn FreshSince.holds(me: FreshSince, id: str, acked: Option<i64>) -> bool {
+    let .Some(at) = acked else { return false }
+    let .Some(since) = me.for_notice(id) else { return true }
+    at >= since
+}
+
+/// Dollars as a person reads them: whole ones bare ($20), else to the cent
+/// ($5.03), thousands grouped ($1,000.40).
+pub fn usd(micros: i64) -> str {
+    let sign = if micros < 0 { "-" } else { "" }
+    let cents = (micros.unsigned_abs() + 5_000) / 10_000
+    let (whole, frac) = (cents / 100, cents % 100)
+    let digits = "$whole"
+    let grouped = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push(",")
+        }
+        grouped.push(digits[i..i + 1])
+    }
+    match micros.unsigned_abs() % fragment.core.price.limits.USD.unsigned_abs() {
+        0 => "$sign$$$grouped",
+        _ => "$sign$$$grouped.${base.fmt(frac, "02")}",
+    }
+}
+
+/// Bytes as a person reads them: GB to a tenth, under one in whole MB (at
+/// least 1).
+pub fn size(bytes: u64) -> str {
+    let gb: u64 = 1_000_000_000
+    let mb: u64 = 1_000_000
+    if bytes >= gb {
+        let tenths = (bytes.saturating_mul(10) + gb / 2) / gb
+        "${tenths / 10}.${tenths % 10} GB"
+    } else {
+        "${std.num.max(((bytes + mb / 2) / mb), 1)} MB"
+    }
+}
+
+/// A span of time as a person reads it, a count whole and rounded down
+/// A day as a notice says it, "November 16", on UTC's calendar: what a
+/// date a seat ends on reads as (`registry::said::seat_ends`).
+pub fn date(ms: i64) -> str {
+    let (_, month, day) = fragment.core.cron.civil(std.i64.div_floor(ms, 24 * 60 * 60 * 1000))
+    "${fragment.core.schedule.MONTH_NAMES[month.to_u64() - 1]} $day"
+}
+
+/// ("the 40 minutes before it stopped" reads with any of them): "1 minute"
+/// under two, then minutes, hours from two, days from two.
+pub fn span(ms: i64) -> str {
+    let minutes = std.num.max(ms, 0) / 60_000
+    let (n, unit) = match minutes {
+        n if n >= 0 && n <= 1 => return "1 minute",
+        n if n >= 2 && n <= 119 => (minutes, "minutes"),
+        n if n >= 120 && n <= 2879 => (minutes / 60, "hours"),
+        _ => (minutes / 1440, "days"),
+    }
+    "$n $unit"
+}
+
+/// A provider's name for people: `xai` is xAI, `google-places` Google
+/// Places (a provider's name is ASCII: `catalog::valid_name`).
+pub fn provider_name(provider: str) -> str {
+    match provider {
+        "xai" => "xAI",
+        "elevenlabs" => "ElevenLabs",
+        "openrouter" => "OpenRouter",
+        _ => {
+            let spaced = provider.replace("-", " ")
+            let said: Vec<u8> = []
+            said.append_cloned(std.bytes.of_str(spaced))
+            for i in 0..said.len() {
+                if (i == 0 || said[i - 1] == ' ') && said[i] >= 'a' && said[i] <= 'z' {
+                    said[i] = said[i] - 32
+                }
+            }
+            std.text.from_utf8_lossy(said)
+        }
+    }
+}
+

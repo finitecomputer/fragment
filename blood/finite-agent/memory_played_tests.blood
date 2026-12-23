@@ -1,0 +1,75 @@
+/// Random lives of a memory as the Rust crate lived them
+/// (`memory_recorded_tests.blood`), lived again here: each step an
+/// operation and what it said.
+namespace fragment.finite_agent.memory
+
+priv fn nth_word(v: std.json.Value, i: u64) -> str {
+    let at = js.nth(v, i)
+    (at.as_str() ?? "").clone()
+}
+
+priv fn nth_int(v: std.json.Value, i: u64) -> i64 { js.nth(v, i).as_i64() ?? 0 }
+
+priv fn nth_scope(v: std.json.Value, i: u64) -> AccessScope {
+    if js.nth(v, i).is_null() { return .OwnerAll }
+    .SingleChat(nth_word(v, i))
+}
+
+priv fn nth_filter(v: std.json.Value, i: u64) -> Option<str> {
+    if js.nth(v, i).is_null() { return .None }
+    .Some(nth_word(v, i))
+}
+
+/// What `op` says.
+priv fn step(mem: MemoryEngine, op: std.json.Value) -> std.json.Value needs { fragment.finite_agent.sql.Sql, Compactor } fails { base.Oops } {
+    match nth_word(op, 0) {
+        "log" => js.of(mem.append_log(nth_word(op, 1), nth_word(op, 2), nth_word(op, 3), nth_word(op, 4), nth_word(op, 5), nth_int(op, 6))?),
+        "compact" => {
+            let p = mem.compact_step(nth_int(op, 1).to_u64())?
+            js.list([js.of(p.merged_pairs), js.yes(p.has_more)])
+        }
+        "view" => js.text(mem.render_view_string()?),
+        "search" => js.text(mem.sdk_search(nth_scope(op, 1), nth_word(op, 2), nth_filter(op, 3), nth_int(op, 4).to_u64())?.encode()),
+        "sql" => js.text(mem.sdk_sql(nth_scope(op, 1), nth_word(op, 2))?.encode()),
+        "zoom" => js.text(mem.sdk_zoom(nth_scope(op, 1), nth_int(op, 2), nth_int(op, 3))?.encode()),
+        "date" => js.text(mem.sdk_date(nth_scope(op, 1), nth_int(op, 2))?.encode()),
+        "recent" => js.text(mem.sdk_recent(nth_scope(op, 1), nth_filter(op, 2), nth_int(op, 3).to_u64())?.encode()),
+        "chats" => js.text(mem.sdk_chats(nth_scope(op, 1))?.encode()),
+        "count" => js.of(mem.message_count()?),
+        "blocks" => {
+            let (stable, now) = mem.render_prompt_blocks(nth_scope(op, 1), nth_word(op, 2), nth_word(op, 3), nth_word(op, 4))?
+            js.list([js.text(stable), js.text(now)])
+        }
+        other => fail base.oops("no such step: $other"),
+    }
+}
+
+/// The steps of `life` that say something else here, each with its number.
+priv fn relived(life: std.json.Value) -> Vec<str> needs { rusqlite.Raw } fails { base.Oops } {
+    let conn = fragment.finite_agent.sql.in_memory()?
+    let config = js.at(life, "config")
+    let mem = MemoryEngine.new(HybridConfig { low_bytes: nth_int(config, 0).to_u64(), high_bytes: nth_int(config, 1).to_u64(), shared_recent_limit: nth_int(config, 2).to_u64() })
+    let wrong: Vec<str> = []
+    provide { fragment.finite_agent.sql.TestSql(conn), ExtractiveCompactor() } {
+        for (i, s) in seq.numbered(js.items(js.at(life, "steps"))) {
+            let op = js.nth(s, 0)
+            let stepped = try step(mem, op)
+            let said = match stepped {
+                .Ok(v) => v,
+                .Err(e) => js.kept([("err", js.text(e.says))]),
+            }
+            let (got, want) = (said.encode(), js.nth(s, 1).encode())
+            if got != want { wrong.push("step $i ${op.encode()}\n  got  $got\n  want $want") }
+        }
+    }
+    conn.close() catch { e => fail base.oops("$e") }
+    wrong
+}
+
+test "random lives of a memory say what they said in Rust" {
+    for line in RECORDED_LIVES.split("\n") {
+        let life = js.parse_kept(line) catch { e => fail base.oops(js.says(e)) }
+        let wrong = provide { rusqlite.Raw } { relived(life)? }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}

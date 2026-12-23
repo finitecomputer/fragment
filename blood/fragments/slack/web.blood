@@ -1,0 +1,180 @@
+/// Slack's Web API, as a run asks it.
+namespace slack
+
+const SLACK: str = "https://slack.com"
+// Out, Slack's own limit on a message's `markdown_text`, a longer reply
+// going in parts of it (applib/parts.blood).
+const TEXT_OUT_MAX: u64 = 12_000
+// Names one message looks up from Slack, at most: its speaker, its room and
+// the context's speakers and mentions. Past them a name goes as "someone".
+const LOOKUPS_MAX: u64 = 12
+// Lines of a room's context (the bridge reads the newest 20, each cut to
+// 640 bytes: docs/chat-records.md).
+const CONTEXT_LINES_MAX: u64 = 20
+// A thread's replies read for its context, at most: Slack answers a
+// thread's oldest first, so a thread longer than this up to its mention
+// is told the newest 20 of its first 100 (at most 100 of Slack's
+// messages, a few KiB each at most, within a fetch's answer,
+// FETCH_RESPONSE_MAX_BYTES, 1 MiB).
+const THREAD_READ_MAX: u64 = 100
+
+/// A method's answer, and why it is a refusal where it is one.
+struct Answer { ok: bool, answer: std.json.Value, error: str }
+
+enum Ask { Query(Vec<(str, str)>), Body(str) }
+
+/// A Web API call, the bot's token filled at the platform's egress point,
+/// toward Slack's host alone (its secret's): a read as GET with its query,
+/// a write as POST with its JSON body.
+@inline(never)
+fn slack(job: app.Job, api: str, method: str, ask: Ask) -> Answer needs { app.Host } fails { base.Oops } {
+    let f = app.Fetch { url: "$api/api/$method", headers: [("authorization", "Bearer {{SLACK_BOT_TOKEN}}")] }
+    match ask {
+        .Query(pairs) => {
+            f.url.push("?${app.form(pairs)}")
+        }
+        .Body(json) => {
+            f.method = "POST"
+            f.headers.push(("content-type", "application/json; charset=utf-8"))
+            f.body = .Some(json.clone())
+        }
+    }
+    let resp = job.fetch(f)?
+    let answer = app.value(resp.body) catch { _ => app.object_of([]) }
+    if answer.is_null() { fail app.type_error("Cannot read properties of null (reading '${if resp.ok() { "ok" } else { "error" }}')") }
+    Answer { ok: resp.ok() && applib.is_yes(answer, "ok"), error: applib.word(answer, "error") ?? "Slack answered ${resp.status}", answer }
+}
+
+/// What a run says of a refusal: a failure of its step, or one no retry
+/// mends.
+enum Sent { Yes, Refused(applib.Refused) }
+
+// The refusals no retry mends, in its owner's words: its token (revoked,
+// or its workspace gone), or a room that will not take its reply (its app
+// taken out of it, or the room archived or gone).
+const TOKEN_REFUSED: str = "Slack refused your app's token: set it up again."
+const ROOM_REFUSED: str = "Slack wouldn't take your agent's reply in a channel: add its app to that channel again."
+
+@derive(app.Shape) struct Posting { channel: str, markdown_text: str, @app.Shape(omit_empty) thread_ts: Option<str> }
+
+@inline(never)
+fn post(job: app.Job, api: str, channel: str, thread: Option<str>, text: str) -> Sent needs { app.Host } fails { base.Oops } {
+    let thread_ts = thread.clone()
+    // an empty one is none
+    if thread_ts == .Some("") { thread_ts = .None }
+    let sent = slack(job, api, "chat.postMessage", .Body(app.json(Posting { channel: channel.clone(), markdown_text: text.clone(), thread_ts })))?
+    if sent.ok { return .Yes }
+    if seq.has(["invalid_auth", "not_authed", "account_inactive", "token_revoked", "token_expired"], sent.error) {
+        // a token's refusal is no one room's
+        return .Refused(applib.Refused { says: TOKEN_REFUSED, at: .None })
+    }
+    if seq.has(["not_in_channel", "channel_not_found", "is_archived"], sent.error) {
+        return .Refused(applib.Refused { says: ROOM_REFUSED, at: .Some(channel.clone()) })
+    }
+    fail base.oops("chat.postMessage: ${sent.error}")
+}
+
+/// What a run says to Slack when it may: a connector whose door is shut
+/// sends nothing, and that is no failure of the run; nor is a note
+/// `intake` sends that Slack refuses or never answers: a run held for it
+/// would count toward pausing every message after.
+fn tell(job: app.Job, api: str, channel: str, thread: Option<str>, text: str) needs { app.Host } {
+    let _ = try post(job, api, channel, thread, text)
+}
+
+@derive(app.Shape) struct Mark { channel: str, timestamp: str, name: str }
+
+/// 👀 on a message, or off it. What a message wants of Slack but can do
+/// without: asked, and its failure, however it fails, none of the message's.
+fn eyes(job: app.Job, api: str, method: str, channel: str, ts: str) needs { app.Host } {
+    let _ = try slack(job, api, method, .Body(app.json(Mark { channel: channel.clone(), timestamp: ts.clone(), name: "eyes" })))
+}
+
+/// The names `ids` (people, `U…`/`W…`; rooms, `C…`/`G…`) as Slack has
+/// them: those remembered, then at most LOOKUPS_MAX more asked of Slack,
+/// remembered in their turn. One asked that fails is no one's name.
+fn names(job: app.Job, api: str, ids: [str]) -> Vec<(str, str)> needs { app.Host } fails { base.Oops } {
+    let known = job.call<Ids, Names>("named", Ids { ids: ids.to_vec() })?.names
+    let out: Vec<(str, str)> = []
+    for e in js.members(known) { out.push((e.0.clone(), e.1.as_str() ?? "")) }
+    let asked: Vec<str> = []
+    for id in ids { if asked.len() < LOOKUPS_MAX && name_of(out, id).is_none() { asked.push(id.clone()) } }
+    let learned: Vec<(str, std.json.Value)> = []
+    for id in asked {
+        let r = (try looked_up(job, api, id)).ok() ?? continue
+        if r.is_empty() { continue }
+        learned.push((id.clone(), js.text(r)))
+        out.push((id.clone(), r))
+    }
+    if !learned.is_empty() { job.tell("remember", Names { names: app.object_of(learned) })? }
+    out
+}
+
+/// `id`'s name as Slack has it now, or none.
+fn looked_up(job: app.Job, api: str, id: str) -> str needs { app.Host } fails { base.Oops } {
+    let room = id.starts_with("C") || id.starts_with("G")
+    let r = slack(job, api, if room { "conversations.info" } else { "users.info" }, .Query([(if room { "channel" } else { "user" }, id.clone())]))?
+    if !r.ok { return "" }
+    if room { return one_line(applib.word(js.at(r.answer, "channel"), "name")) }
+    let user = js.at(r.answer, "user")
+    let p = js.at(user, "profile")
+    let last = js.at(user, "name")
+    for v in [js.at(p, "display_name"), js.at(p, "real_name"), js.at(user, "real_name")] {
+        if app.truthy(v) { last = v.clone(); break }
+    }
+    one_line(last.as_str())
+}
+
+/// A line said in a channel.
+struct Said { user: str, text: str, at: f64 }
+
+/// What was said in a channel just before `m`, oldest first: in a thread,
+/// its earlier replies; otherwise its channel's latest messages. Its
+/// bot's own words and every message that mentions the bot are left out:
+/// the agent's conversation in that room has them already.
+fn context_of(job: app.Job, api: str, m: Message, bot: std.json.Value) -> Vec<Said> needs { app.Host } fails { base.Oops } {
+    let query: Vec<(str, str)> = [("channel", m.channel.clone())]
+    // an empty one is none
+    let thread = m.thread.clone() ?? ""
+    let within = !thread.is_empty()
+    if within { query.push(("ts", thread)) }
+    query.push(("latest", m.ts.clone()))
+    query.push(("inclusive", "false"))
+    query.push(("limit", "${if within { THREAD_READ_MAX } else { CONTEXT_LINES_MAX }}"))
+    let r = slack(job, api, if within { "conversations.replies" } else { "conversations.history" }, .Query(query))?
+    if !r.ok { return [] }
+    let to = at_of(m.ts) ?? return []
+    let itself = "<@${app.string(bot, "user")}>"
+    let before: Vec<Said> = []
+    for x in js.items(js.at(r.answer, "messages")) {
+        let at = at_of(applib.word(x, "ts") ?? continue) ?? continue
+        let (user, text) = (applib.word(x, "user") ?? "", applib.word(x, "text") ?? "")
+        if at >= to || app.trim(text).is_empty() || app.truthy(js.at(x, "bot_id")) || app.held(x, "subtype").is_some() { continue }
+        if applib.is_word(bot, "user", user) || app.find(text, itself).is_some() || !applib.token(user, 128) { continue }
+        // in its place by its time, after what came at the same
+        let place = before.len()
+        while place > 0 && before[place - 1].at > at { place -= 1 }
+        before.insert(place, Said { user, text, at }) ?? base.broken("a place in it is there")
+    }
+    while before.len() > CONTEXT_LINES_MAX { let _ = try before.remove(0) }
+    before
+}
+
+@derive(app.Shape) struct Setup { api: Option<str>, attempt: Option<str> }
+@derive(app.Shape) struct Learned { @app.Shape(omit_empty) bot: Option<Me>, @app.Shape(omit_empty) api: Option<str>, @app.Shape(omit_empty) error: Option<str>, @app.Shape(omit_empty) attempt: Option<str> }
+@derive(app.Shape) struct Me { team: str, teamName: str, user: str, name: str }
+@derive(app.Shape) struct Connected { connected: bool, @app.Shape(omit_empty) team: Option<str> }
+
+fn connect(it: Setup, job: app.Job) -> Connected needs { app.Host } fails { base.Oops } {
+    let base_url = app.origin(it.api.clone() ?? SLACK)?
+    let me = slack(job, base_url, "auth.test", .Body("{}"))?
+    let (team, user) = (applib.word(me.answer, "team_id") ?? "", applib.word(me.answer, "user_id") ?? "")
+    if !me.ok || !applib.token(team, 64) || !applib.token(user, 128) {
+        job.tell("known", Learned { bot: .None, api: .None, error: .Some("Slack didn't take that bot token (${me.error})."), attempt: it.attempt.clone() })?
+        return Connected { connected: false, team: .None }
+    }
+    let name = one_line(applib.word(me.answer, "user"))
+    let bot = Me { team: team.clone(), teamName: one_line(applib.word(me.answer, "team")), user, name: if name.is_empty() { "your agent" } else { name } }
+    job.tell("known", Learned { bot: .Some(bot), api: .Some(base_url), error: .None, attempt: it.attempt.clone() })?
+    Connected { connected: true, team: .Some(team) }
+}

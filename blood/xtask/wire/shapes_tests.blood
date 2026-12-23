@@ -1,0 +1,150 @@
+/// The lock of the types the Rust's tests derive (shapes_fixtures_tests.blood
+/// holds their schemas as schemars makes them): each of these was a break
+/// the lock once missed.
+namespace fragment.xtask.wire.shapes
+
+/// A fixture's schema: its root, and the definitions it names.
+priv fn shape(name: str, answers: bool) -> std.json.Value {
+    for (n, a, text) in SHAPES {
+        if n == name && a == answers { return base.sure(try js.parse(text), "a schema") }
+    }
+    base.broken("no fixture $name")
+}
+
+fn components(name: str, answers: bool) -> std.json.Value {
+    let defs = js.at(shape(name, answers), "defs")
+    let none = js.obj([])
+    base.sure(if answers { try fragment.xtask.wire.openapi.components(defs, none) } else { try fragment.xtask.wire.openapi.components(none, defs) }, "the components")
+}
+
+priv fn json_of(schema: std.json.Value) -> std.json.Value {
+    js.obj([("content", js.obj([("application/json", js.obj([("schema", schema.clone())]))]))])
+}
+
+/// A document of one route, `t.call`, and these components.
+fn doc_with(op: Vec<(str, std.json.Value)>, schemas: std.json.Value) -> std.json.Value {
+    let op = js.obj(op.clone())
+    js.put(mut op, "operationId", js.text("t.call"))
+    js.obj([
+        ("paths", js.obj([("/t", js.obj([("post", op)]))])),
+        ("components", js.obj([("schemas", schemas.clone())])),
+    ])
+}
+
+/// A type's document as a route answers it, and its root schema.
+fn doc_of(name: str, answers: bool) -> (std.json.Value, std.json.Value) {
+    let root = js.at(shape(name, answers), "root")
+    (doc_with([("responses", js.obj([("200", json_of(root))]))], components(name, answers)), root)
+}
+
+/// The document of a route that answers a type (`answers`) or takes it.
+fn routed(name: str, answers: bool) -> std.json.Value {
+    if answers { return doc_of(name, true).0 }
+    doc_with([("requestBody", json_of(js.at(shape(name, false), "root")))], components(name, false))
+}
+
+/// The lock of one type as a route answers it (`answers`) or takes it, as
+/// `cargo xtask wire` makes it: its schema, projected.
+fn lock_of(name: str, answers: bool) -> fragment.xtask.wire.lock.Facts {
+    let text = base.sure(try fragment.xtask.wire.lock.project(routed(name, answers)), "a lock")
+    fragment.xtask.wire.lock.read(text)
+}
+
+/// The facts of a type's lock that another's breaks.
+fn broken_by(was: str, now: str, answers: bool) -> Vec<str> {
+    broken(lock_of(was, answers), lock_of(now, answers))
+}
+
+fn broken(was: fragment.xtask.wire.lock.Facts, now: fragment.xtask.wire.lock.Facts) -> Vec<str> {
+    fragment.xtask.wire.lock.facts_of(fragment.xtask.wire.lock.breaches(was, now, sorted.Set.new()))
+}
+
+/// Why a document is refused.
+fn refused(doc: std.json.Value) -> str {
+    base.refusal(try fragment.xtask.wire.lock.project(doc)).says
+}
+
+/// A document of one component, `T`.
+priv fn only(schema: str) -> std.json.Value {
+    base.sure(try js.parse("{\"paths\":{},\"components\":{\"schemas\":{\"T\":$schema}}}"), "a document")
+}
+
+test "derived types break where an older client would" {
+    assert broken_by("flat", "flat_retyped", true) == ["field Flat.#0.extra required string"]
+    assert broken_by("flat", "flat_fewer", true) == ["value Flat #1"]
+    assert broken_by("flat", "flat", true).is_empty()
+    // an integer the cell reads, narrowed, and one a client reads, widened
+    assert broken_by("i64s", "i32s", false) == ["bound Sub.after range i64"]
+    assert broken_by("i32s", "i64s", false).is_empty()
+    assert broken_by("u32s", "u64s", true) == ["bound Sub.after range u32"]
+    assert broken_by("u64s", "u32s", true).is_empty()
+    // what leaving `data` out asks for
+    assert broken_by("cleared", "kept", false) == ["bound Presence.data default null"]
+    // a reader built closed meets a new field
+    assert broken_by("closed", "opened", true) == ["type Frame out object closed", "field Frame.more optional string|null"]
+}
+
+/// A keyword the lock does not know is refused, never dropped; so is an
+/// integer as wide as its machine.
+test "what the lock cannot read is refused" {
+    let said = refused(only(r#"{"x-fragment-direction":"out","allOf":[{"type":"string"}]}"#))
+    assert said.contains("`allOf`") && said.contains("lock.rs") // {refused}
+    let said = refused(only(r#"{"x-fragment-direction":"in","type":"object","properties":{"n":{"type":"integer","format":"uint"}}}"#))
+    assert said.contains("T.n") // {refused}
+    let said = refused(only(r#"{"x-fragment-direction":"in","type":"object","properties":{"n":{"type":"string","not":{"const":""}}}}"#))
+    assert said.contains("`not`") // {refused}
+}
+
+/// A shape written by reference rather than inline, holding the same, is
+/// the same shape; one whose new field comes through the reference is not.
+test "shapes compare by what they hold not how they are written" {
+    let inline = fragment.xtask.wire.lock.read("type S out object\nfield S.a required string\nbound S.n range u16\nfield S.n optional integer\n")
+    let by_ref = fragment.xtask.wire.lock.read("type S out object\nextends S P\ntype P out object\nfield P.a required string\nfield P.n optional integer\nbound P.n range u16\n")
+    assert broken(inline, by_ref).is_empty()
+    let wider = fragment.xtask.wire.lock.read("type S out object\nextends S P\ntype P out object\nfield P.a required string\nfield P.n optional integer\nbound P.n range u32\n")
+    assert broken(inline, wider) == ["bound S.n range u16"]
+    let closed = fragment.xtask.wire.lock.read("type R out object closed\nfield R.id required string\n")
+    let more = fragment.xtask.wire.lock.read("type R out object\nextends R Q\ntype Q out object\nfield Q.id required string\nfield Q.more optional string\n")
+    assert broken(closed, more) == ["type R out object closed", "field R.more optional string"]
+}
+
+/// An inline shape that may be null now is wider; an enum's branch that
+/// says more than its value is read as a union's, so a keyword the lock
+/// cannot read is refused there too.
+test "inline nullability and enum branches are read" {
+    assert broken_by("plain", "nullable", true) == ["field Wrap.inner required Wrap.inner"]
+    assert broken_by("plain", "nullable", false).is_empty()
+    assert refused(routed("narrowed", true)).contains("`not`")
+    // a bound on a branch is the branch's fact
+    let bounded = only(r#"{"x-fragment-direction":"out","oneOf":[{"const":"a","type":"string","maxLength":1},{"const":"bb","type":"string"}]}"#)
+    let lock = base.sure(try fragment.xtask.wire.lock.project(bounded), "a lock")
+    assert seq.has(lock.lines(), "bound T.#0 length 0..=1") // {lock}
+}
+
+/// What leaving a field out means is a fact: an older reader fills it in
+/// with the default it was built with. One the schema cannot see is
+/// refused; so is a u128, whose range the lock cannot compare exactly.
+test "absence is said and held" {
+    // the change a reader feels: off is written as nothing, and read as on
+    let written = fragment.xtask.wire.fixtures.write_flag(.{ on: false }, "dock", .Some(false))
+    assert written == js.obj([])
+    assert base.sure(try fragment.xtask.wire.fixtures.read_flag(written, "dock", true), "read").on
+    assert broken_by("on_unless_off", "off_unless_on", true) == ["bound Row.dock default true"]
+    let said = refused(routed("unsaid", true))
+    assert said.contains("Row.dock") && said.contains("leaving it out") // {refused}
+    let wide = js.obj([("paths", js.obj([])), ("components", js.obj([("schemas", components("wide", false))]))])
+    assert refused(wide).contains("Big.n") // {refused}
+}
+
+/// A union's tag is a field of its branch, read as any other: a keyword
+/// the lock cannot read is refused there too.
+test "a tag is read as a field" {
+    let ping = tagged(r#"{"type":"string","const":"ping"}"#)
+    let lock = base.sure(try fragment.xtask.wire.lock.project(ping), "a lock")
+    assert seq.has(lock.lines(), "field T.ping.type required \"ping\"") // {lock}
+    assert refused(tagged(r#"{"type":"string","const":"ping","not":{"const":"ping"}}"#)).contains("`not`")
+}
+
+priv fn tagged(tag: str) -> std.json.Value {
+    only("{\"x-fragment-direction\":\"in\",\"oneOf\":[{\"type\":\"object\",\"properties\":{\"type\":$tag},\"required\":[\"type\"]},{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\",\"const\":\"pong\"}},\"required\":[\"type\"]}]}")
+}

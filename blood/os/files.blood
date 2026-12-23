@@ -1,0 +1,491 @@
+/// `std::fs` as the ported code calls it: Rust's names, what each call
+/// does step by step, and its errors (`os.Error`). A path is a `str`: a
+/// name that is not UTF-8 is skipped by `read_dir` and cannot be named.
+namespace files
+
+/// `std::fs::Metadata`.
+@derive(Copy, Eq)
+pub struct Meta {
+    pub kind: std.sys.FileKind,
+    pub len: u64,
+    /// The permission bits and the set-id ones, no file type (`mode() & 0o7777`).
+    pub mode: u32,
+    /// Since the epoch, in nanoseconds; compare it with `os.now_ns()`.
+    pub modified: i64,
+    /// `ctime` and `ctime_nsec` in one: when its bytes, its name or its
+    /// bits last changed. Nobody can set it, as they can `modified`.
+    pub changed: i64,
+    pub dev: u64,
+    pub ino: u64,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+pub fn Meta.is_file(m: Meta) -> bool {
+    m.kind is .File
+}
+
+pub fn Meta.is_dir(m: Meta) -> bool {
+    m.kind is .Dir
+}
+
+/// Only ever true of what `symlink_metadata` answers.
+pub fn Meta.is_symlink(m: Meta) -> bool {
+    m.kind is .Symlink
+}
+
+priv fn meta_of(st: std.sys.CStat) -> Meta {
+    let mode = std.sys.stat_mode(st).to_u32()
+    let shape = mode & 0xf000
+    let at = std.sys.stat_mtime(st)
+    let changed = std.sys.stat_ctime(st)
+    Meta {
+        kind: if shape == 0x8000 {
+            .File
+        } else if shape == 0x4000 {
+            .Dir
+        } else if shape == 0xa000 {
+            .Symlink
+        } else {
+            .Other
+        },
+        len: std.num.max(std.sys.stat_size(st), 0).to_u64(),
+        mode: mode & 0xfff,
+        modified: at.sec * 1_000_000_000 + at.nsec,
+        changed: changed.sec * 1_000_000_000 + changed.nsec,
+        dev: std.sys.stat_dev(st),
+        ino: std.sys.stat_ino(st),
+        uid: std.sys.stat_uid(st),
+        gid: std.sys.stat_gid(st),
+    }
+}
+
+/// Of what `path` leads to, through any links.
+pub fn metadata(path: str) -> Meta needs { os.All } fails { os.Error } {
+    meta_of(std.os.stat_bytes(path) catch { std.os.Errno { code } => fail os.of(code) })
+}
+
+/// Of what is at `path` itself, a link too.
+pub fn symlink_metadata(path: str) -> Meta needs { os.All } fails { os.Error } {
+    meta_of(std.os.lstat_bytes(path) catch { std.os.Errno { code } => fail os.of(code) })
+}
+
+/// `path.exists()`: something is there, through any links.
+pub fn exists(path: str) -> bool needs { os.All } {
+    (try metadata(path)).is_ok()
+}
+
+/// `path.is_file()`, through any links.
+pub fn is_file(path: str) -> bool needs { os.All } {
+    (try metadata(path)) is .Ok(m) && m.is_file()
+}
+
+/// `path.is_dir()`, through any links.
+pub fn is_dir(path: str) -> bool needs { os.All } {
+    (try metadata(path)) is .Ok(m) && m.is_dir()
+}
+
+/// `path.is_symlink()`.
+pub fn is_symlink(path: str) -> bool needs { os.All } {
+    (try symlink_metadata(path)) is .Ok(m) && m.is_symlink()
+}
+
+/// An open file (`std::fs::File`): `linear`, so close it, or
+/// `defer f.close()` where it is opened.
+pub linear struct File {
+    priv fd: std.os.Fd,
+}
+
+/// How a file is opened: `std::fs::OpenOptions`, its fields set where
+/// Rust calls their names: `Open { read: true, ..files.how() }.open(path)?`.
+@derive(Copy)
+pub struct Open {
+    pub read: bool,
+    pub write: bool,
+    pub append: bool,
+    pub truncate: bool,
+    pub create: bool,
+    pub create_new: bool,
+    /// `mode(…)`: what a file this makes may be, less the umask.
+    pub mode: u32,
+    /// `custom_flags(…)`: `std.os.O_NONBLOCK`, `std.os.o_nofollow()`.
+    pub flags: i32,
+}
+
+/// `OpenOptions::new()`.
+pub fn how() -> Open {
+    Open { read: false, write: false, append: false, truncate: false, create: false, create_new: false, mode: 0x1b6, flags: 0 }
+}
+
+pub fn Open.open(o: Open, path: str) -> File needs { os.All } fails { os.Error } {
+    let flags = o.bits()?
+    named(path)?
+    File { fd: std.os.open(path, flags, o.mode) catch { std.os.Errno { code } => fail os.of(code) } }
+}
+
+/// The flags `open(2)` takes for it.
+pub fn Open.bits(o: Open) -> i32 fails { os.Error } {
+    let writes = o.write || o.append
+    if !o.read && !writes || (o.truncate || o.create || o.create_new) && !writes || o.append && o.truncate && !o.create_new {
+        fail os.of(std.os.EINVAL)
+    }
+    let flags = o.flags
+    flags = flags | (if o.read && writes { std.os.O_RDWR } else if writes { std.os.O_WRONLY } else { std.os.O_RDONLY })
+    if o.append {
+        flags = flags | std.os.O_APPEND
+    }
+    if o.create_new {
+        flags = flags | std.os.O_CREAT | std.os.O_EXCL
+    } else {
+        if o.create {
+            flags = flags | std.os.O_CREAT
+        }
+        if o.truncate {
+            flags = flags | std.os.O_TRUNC
+        }
+    }
+    flags
+}
+
+/// A path with a NUL in it names nothing: Rust refuses it before the call.
+priv fn named(path: str) fails { os.Error } {
+    if path.contains("\0") {
+        fail os.error(.InvalidInput, "file name contained an unexpected NUL byte")
+    }
+}
+
+/// `File::open(path)`.
+pub fn open(path: str) -> File needs { os.All } fails { os.Error } {
+    Open { read: true, ..how() }.open(path)?
+}
+
+/// `File::create(path)`.
+pub fn create(path: str) -> File needs { os.All } fails { os.Error } {
+    Open { write: true, create: true, truncate: true, ..how() }.open(path)?
+}
+
+/// Its end, whatever the close says, as Rust's drop.
+pub fn File.close(move f: File) needs { os.All } {
+    let File { fd } = move f
+    std.os.close_quiet(move fd)
+}
+
+/// The descriptor's number, for a call this file has no name for.
+pub fn File.raw_fd(f: File) -> i32 {
+    f.fd.borrow().raw_fd()
+}
+
+/// The descriptor itself, its close now the caller's.
+pub fn File.into_fd(move f: File) -> std.os.Fd {
+    let File { fd } = move f
+    fd
+}
+
+/// A descriptor as a file.
+pub fn File.from_fd(move fd: std.os.Fd) -> File {
+    File { fd }
+}
+
+pub fn File.metadata(f: File) -> Meta needs { os.All } fails { os.Error } {
+    meta_of(f.fd.fstat() catch { std.os.Errno { code } => fail os.of(code) })
+}
+
+/// One read into `buf`: how much, 0 at the end.
+pub fn File.read(f: File, mut buf: [u8]) -> u64 needs { os.All } fails { os.Error } {
+    std.os.read(f.fd, mut buf) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// One read at `at`, the file's own place left as it was.
+pub fn File.read_at(f: File, mut buf: [u8], at: u64) -> u64 needs { os.All } fails { os.Error } {
+    f.fd.pread(mut buf, at) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// The same by a file's descriptor (`raw_fd`), for tasks that read one file
+/// at once: whoever opened it closes it after them.
+pub fn read_at_fd(fd: i32, mut buf: [u8], at: u64) -> u64 needs { os.All } fails { os.Error } {
+    let f = std.os.from_raw(fd)
+    let got = try f.pread(mut buf, at)
+    let _ = std.os.into_raw(move f)
+    match got {
+        .Ok(n) => n,
+        .Err(e) => fail os.of(e.code),
+    }
+}
+
+/// `read_exact`: `buf` filled, or `UnexpectedEof`.
+pub fn File.read_exact(f: File, mut buf: [u8]) needs { os.All } fails { os.Error } {
+    let at = 0u64
+    while at < buf.len() {
+        let end = buf.len()
+        let n = f.read(mut buf[at..end])?
+        if n == 0 {
+            fail os.error(.UnexpectedEof, "failed to fill whole buffer")
+        }
+        at += n
+    }
+}
+
+/// `f.take(max).read_to_end(…)`: from its place on, at most `max` bytes.
+pub fn File.read_most(f: File, max: u64) -> Vec<u8> needs { os.All } fails { os.Error } {
+    let out: Vec<u8> = []
+    let buf = Vec.filled<u8>(std.num.min(max, 65_536), 0)
+    while out.len() < max {
+        let want = std.num.min(max - out.len(), buf.len())
+        let n = f.read(mut buf.slice_mut(0, want))?
+        if n == 0 {
+            break
+        }
+        out.push_bytes(buf[0..n])
+    }
+    out
+}
+
+/// `read_to_end`.
+pub fn File.read_all(f: File) -> Vec<u8> needs { os.All } fails { os.Error } {
+    f.read_most(std.u64.MAX)?
+}
+
+pub fn File.write_all(f: File, bytes: [u8]) needs { os.All } fails { os.Error } {
+    std.os.write_all(f.fd, bytes) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// `write_all_at`: the file's own place left as it was.
+pub fn File.write_all_at(f: File, bytes: [u8], at: u64) needs { os.All } fails { os.Error } {
+    let done = 0u64
+    while done < bytes.len() {
+        let n = f.fd.pwrite(bytes[done..bytes.len()], at + done) catch { std.os.Errno { code } => fail os.of(code) }
+        if n == 0 {
+            fail os.error(.Other, "failed to write whole buffer")
+        }
+        done += n
+    }
+}
+
+/// `seek(SeekFrom::Start(at))`.
+pub fn File.seek_to(f: File, at: u64) needs { os.All } fails { os.Error } {
+    let _ = f.fd.lseek(at.to_i64(), std.os.SEEK_SET) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+pub fn File.set_len(mut f: File, len: u64) needs { os.All } fails { os.Error } {
+    std.os.ftruncate(mut f.fd, len) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// `std::os::unix::fs::fchown(file, uid, gid)`.
+pub fn File.chown(f: File, uid: u32, gid: u32) needs { os.All } fails { os.Error } {
+    let _ = os.Raw.fchown(f.raw_fd(), uid, gid) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+pub fn File.sync_all(f: File) needs { os.All } fails { os.Error } {
+    std.os.sync(f.fd) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// `std::fs::read(path)`.
+pub fn read(path: str) -> Vec<u8> needs { os.All } fails { os.Error } {
+    let f = open(path)?
+    defer f.close()
+    f.read_all()?
+}
+
+/// `std::fs::read_to_string(path)`.
+pub fn read_to_string(path: str) -> str needs { os.All } fails { os.Error } {
+    text(read(path)?)?
+}
+
+/// Bytes that must be text, as `read_to_string` refuses the rest.
+pub fn text(bytes: [u8]) -> str fails { os.Error } {
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail os.error(.InvalidData, "stream did not contain valid UTF-8") }
+}
+
+/// `std::fs::write(path, bytes)`: in place, made if it is missing,
+/// through a link; never a new file renamed over it.
+pub fn write(path: str, bytes: [u8]) needs { os.All } fails { os.Error } {
+    let f = create(path)?
+    defer f.close()
+    f.write_all(bytes)?
+}
+
+/// `std::fs::write(path, text)`, of text.
+pub fn write_text(path: str, text: str) needs { os.All } fails { os.Error } {
+    write(path, std.bytes.of_str(text))?
+}
+
+/// `std::fs::create_dir(path)`.
+pub fn create_dir(path: str) needs { os.All } fails { os.Error } {
+    create_dir_mode(path, 0x1ff)?
+}
+
+/// `DirBuilder::new().mode(mode).create(path)`.
+pub fn create_dir_mode(path: str, mode: u32) needs { os.All } fails { os.Error } {
+    named(path)?
+    std.os.mkdir(path, mode) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// `std::fs::create_dir_all(path)`, by std's own steps.
+pub fn create_dir_all(path: str) needs { os.All } fails { os.Error } {
+    if path.is_empty() {
+        return
+    }
+    match (try create_dir(path)) {
+        .Ok(()) => return,
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                if is_dir(path) {
+                    return
+                }
+                fail e
+            }
+        }
+    }
+    let .Some(above) = paths.parent(path) else { fail os.error(.Other, "failed to create whole tree") }
+    create_dir_all(above)?
+    if (try create_dir(path)) is .Err(e) && !is_dir(path) {
+        fail e
+    }
+}
+
+/// `std::fs::remove_file(path)`.
+pub fn remove_file(path: str) needs { os.All } fails { os.Error } {
+    named(path)?
+    std.os.unlink(path) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// `std::fs::remove_dir(path)`.
+pub fn remove_dir(path: str) needs { os.All } fails { os.Error } {
+    named(path)?
+    std.os.rmdir(path) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// `std::fs::remove_dir_all(path)`: a link is removed, not what it leads
+/// to; nothing there is an error.
+pub fn remove_dir_all(path: str) needs { os.All } fails { os.Error } {
+    let m = symlink_metadata(path)?
+    if m.is_symlink() {
+        remove_file(path)?
+        return
+    }
+    if !m.is_dir() {
+        fail os.of(std.os.ENOTDIR)
+    }
+    std.os.remove_all(path) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// `std::fs::rename(from, to)`.
+pub fn rename(from: str, to: str) needs { os.All } fails { os.Error } {
+    named(from)?
+    named(to)?
+    std.os.rename(from, to) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// `std::fs::copy(from, to)`: its bytes and its permission bits; how many.
+pub fn copy(from: str, to: str) -> u64 needs { os.All } fails { os.Error } {
+    let f = open(from)?
+    defer f.close()
+    let m = f.metadata()?
+    if !m.is_file() {
+        fail os.error(.InvalidInput, "the source path is neither a regular file nor a symlink to a regular file")
+    }
+    let t = Open { write: true, create: true, truncate: true, mode: m.mode, ..how() }.open(to)?
+    defer t.close()
+    if t.metadata()?.is_file() {
+        std.os.fchmod(t.raw_fd(), m.mode) catch { std.os.Errno { code } => fail os.of(code) }
+    }
+    let buf = Vec.filled<u8>(262_144, 0)
+    let done = 0u64
+    loop {
+        let n = f.read(mut buf)?
+        if n == 0 {
+            break
+        }
+        t.write_all(buf[0..n])?
+        done += n
+    }
+    done
+}
+
+/// `std::fs::hard_link(from, to)`.
+pub fn hard_link(from: str, to: str) needs { os.All } fails { os.Error } {
+    named(from)?
+    named(to)?
+    std.os.link(from, to) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// `std::os::unix::fs::symlink(target, link)`.
+pub fn symlink(target: str, link: str) needs { os.All } fails { os.Error } {
+    named(target)?
+    named(link)?
+    std.os.symlink(target, link) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// `std::fs::read_link(path)`.
+pub fn read_link(path: str) -> str needs { os.All } fails { os.Error } {
+    let buf = Vec.filled<u8>(4096, 0)
+    named(path)?
+    let n = provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail os.of(std.os.EINVAL) }
+        os.Raw.readlink(c, mut buf) catch { std.os.Errno { code } => fail os.of(code) }
+    }
+    text(buf[0..n.to_u64()])?
+}
+
+/// `std::fs::canonicalize(path)`.
+pub fn canonicalize(path: str) -> str needs { os.All } fails { os.Error } {
+    let _ = metadata(path)?
+    std.sys.Fs.resolve(path) catch { std.sys.IoError { kind, .. } => fail os.error(if kind is .NotFound { .NotFound } else { .Other }, kind.message()) }
+}
+
+/// `set_permissions(path, Permissions::from_mode(mode))`, through a link.
+pub fn set_mode(path: str, mode: u32) needs { os.All } fails { os.Error } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail os.of(std.os.EINVAL) }
+        let _ = os.Raw.chmod(c, mode) catch { std.os.Errno { code } => fail os.of(code) }
+    }
+}
+
+/// `libc::lchown(path, uid, gid)`: a link itself, never what it leads to.
+pub fn lchown(path: str, uid: u32, gid: u32) needs { os.All } fails { os.Error } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail os.of(std.os.EINVAL) }
+        let _ = os.Raw.lchown(c, uid, gid) catch { std.os.Errno { code } => fail os.of(code) }
+    }
+}
+
+/// `libc::chown(path, uid, gid)`: what a link leads to.
+pub fn chown(path: str, uid: u32, gid: u32) needs { os.All } fails { os.Error } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail os.of(std.os.EINVAL) }
+        let _ = os.Raw.chown(c, uid, gid) catch { std.os.Errno { code } => fail os.of(code) }
+    }
+}
+
+/// `libc::mkfifo(path, mode)`.
+pub fn mkfifo(path: str, mode: u32) needs { os.All } fails { os.Error } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail os.of(std.os.EINVAL) }
+        let _ = os.Raw.mkfifo(c, mode) catch { std.os.Errno { code } => fail os.of(code) }
+    }
+}
+
+/// `File::set_modified`: nanoseconds since the epoch, its access time left.
+pub fn set_modified(path: str, ns: i64) needs { os.All } fails { os.Error } {
+    let times = std.os.FileTimes { access: std.sys.file_time_to_timespec(.Omit), modified: std.sys.file_time_to_timespec(.At(std.time.Timestamp { ns })) }
+    named(path)?
+    std.os.utimens(path, times, 0) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// One entry of a directory: `std::fs::DirEntry`.
+@derive(Eq)
+pub struct Entry {
+    pub name: str,
+    pub path: str,
+    /// `file_type()`: of the entry itself, a link being a link.
+    pub kind: std.sys.FileKind,
+}
+
+/// `std::fs::read_dir(path)`, whole, in the order the disk has them.
+pub fn read_dir(path: str) -> Vec<Entry> needs { os.All } fails { os.Error } {
+    named(path)?
+    let d = std.os.DirFd.open_dir(path) catch { std.os.Errno { code } => fail os.of(code) }
+    defer d.close_quiet()
+    let found = d.list_dir() catch { std.os.Errno { code } => fail os.of(code) }
+    found.map({ e => Entry { name: e.name.clone(), path: paths.join(path, e.name), kind: e.kind } })
+}

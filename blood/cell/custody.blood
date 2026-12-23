@@ -1,0 +1,101 @@
+/// Where a person's connection tokens are kept and refreshed (FIN-883;
+/// docs/secrets.md): WorkOS Pipes, by the WorkOS user they signed in as
+/// (hosted), or their own Vault (a self-hosted box, whose sign-in is its
+/// identity door and which has no Pipes: `FRAGMENT_CONNECTION_TOKENS=vault`,
+/// vault/held.rs). The deployment's config picks one (Paul, 2026-12-01).
+///
+/// Each call here is one of Pipes' and answers as Pipes answers, so the
+/// sign-in, the registry's fences, settings and the swap read one shape,
+/// whichever keeps the tokens.
+namespace fragment.cell.custody
+
+/// Whose connections: the person (their Vault's), and the WorkOS user they
+/// signed in as (Pipes').
+pub struct Whose {
+    pub person: str,
+    pub user: str,
+}
+
+/// Whether `cfg`'s deployment keeps its people's tokens in their Vaults.
+pub fn in_vaults<C: fragment.cell.config.Connecting>(cfg: C) -> bool fails { fragment.cell.error.CellError } {
+    cfg.workos()?.tokens == fragment.core.held_connections.Custody.Vault
+}
+
+/// Every account the person holds at each connection of the catalog, as
+/// Pipes' plural list answers them (`keys::pipes_accounts`).
+pub fn accounts<C: fragment.cell.config.Connecting>(env: worker.Env, cfg: C, api: str, whose: Whose) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if in_vaults(cfg)? {
+        let catalog = cfg.catalog()
+        let names = seq.keep(catalog.providers(), { p => p.kind == fragment.proto.computer.ProviderKind.Connection }).map({ p => p.name.clone() })
+        return fragment.cell.vault.held.list(env, whose.person, names)?
+    }
+    fragment.cell.keys.pipes_accounts(env, api, whose.user)?
+}
+
+/// The person's account at `provider` a call naming none reaches, with no
+/// token (`keys::pipes_state`).
+pub fn state<C: fragment.cell.config.Connecting>(env: worker.Env, cfg: C, api: str, provider: str, whose: Whose) -> fragment.core.connection_accounts.PipesAccount needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if in_vaults(cfg)? {
+        let described = fragment.cell.vault.held.state(env, whose.person, provider)?
+        return match described {
+            .None => fragment.core.connection_accounts.PipesAccount.none(),
+            .Some(a) => fragment.core.connection_accounts.described(a),
+        }
+    }
+    fragment.cell.keys.pipes_state(env, api, provider, whose.user)?
+}
+
+/// The person's token at `provider` for a swap or lent app fetch (of several,
+/// `account`'s): (status, `{active, access_token: {…}}`), or with `credential`
+/// (an account host's call) `{active, credential: {value, metadata}}`
+/// (`keys::pipes_token`, `keys::pipes_credential`). Held in their Vault,
+/// it is refreshed first when it is due.
+pub fn token<C: fragment.cell.config.Connecting>(env: worker.Env, cfg: C, api: str, provider: str, whose: Whose, account: Option<str>, credential: bool) -> (u16, std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if in_vaults(cfg)? {
+        let ask = fragment.cell.vault.held.TokenAsk { account: account.clone(), credential }
+        return (200, fragment.cell.vault.held.token(env, whose.person, provider, ask)?)
+    }
+    match credential {
+        false => fragment.cell.keys.pipes_token(env, api, provider, whose.user, account)?,
+        true => fragment.cell.keys.pipes_credential(env, api, provider, whose.user, account)?,
+    }
+}
+
+/// The person's access token at `provider` (of several, `account`'s), as a
+/// computer's swap and an app's lent fetch both send it: `token`'s answer
+/// read, Pipes' word on the account's state told to `note` (only a computer
+/// keeps a view of it), and with `at` (an account host's call) only where
+/// the account's own host is that one.
+pub fn access_token<C: fragment.cell.config.Connecting>(env: worker.Env, cfg: C, provider: str, whose: Whose, account: Option<str>, at: Option<(fragment.core.catalog.AccountHost, str)>, note: (fragment.proto.computer.ProviderState) -> () from {}) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (status, answer) = token(env, cfg, cfg.workos()?.api, provider, whose, account, at.is_some())?
+    if status != 200 {
+        fragment.cell.error.vendor_said("WorkOS", "token", status, (js.at(answer, "message").as_str() ?? std.Default.default()))
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "WorkOS refused $provider's token ($status)")
+    }
+    if js.at(answer, "active") != shape.of(true) {
+        let (state, why) = match js.at(answer, "error").as_str() {
+            .Some("needs_reauthorization") => (fragment.proto.computer.ProviderState.NeedsReauthorization, "connect $provider again: its account needs authorizing again"),
+            _ => (fragment.proto.computer.ProviderState.NotConnected, "connect $provider first: no account is connected"),
+        }
+        note(state)
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotConnected, why)
+    }
+    let container = match at {
+        .None => js.at(answer, "access_token"),
+        .Some(_) => js.at(answer, "credential"),
+    }
+    let token = match at {
+        .None => js.at(container, "access_token").as_str(),
+        .Some(_) => js.at(container, "value").as_str(),
+    }
+    let token = (token.filter({ t => !t.is_empty() }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "WorkOS answered no token"))
+    note(fragment.proto.computer.ProviderState.Connected)
+    if at is .Some((a, host)) {
+        match a.of_metadata(js.at(container, "metadata")) {
+            .Some(its) if its == host => {}
+            .Some(its) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "this $provider account is at $its, not $host: send its calls there"),
+            .None => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "WorkOS names no host under ${a.under} for this $provider account: connect $provider again"),
+        }
+    }
+    "$token"
+}

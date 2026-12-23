@@ -1,0 +1,53 @@
+/// The deployment's keys are Secrets Store bindings in the platform
+/// Worker's env (cell/src/keys.rs): an app's env, which the platform
+/// builds, holds only its capabilities, and what one fragment seals
+/// another cannot open (a sealed value names the Durable Object that
+/// sealed it).
+namespace fragment.e2e.lanes.keys
+
+/// An app that says what its env and its global scope hold.
+priv const PEEK_APP: [u8; 505] = b"import { DurableObject } from \"cloudflare:workers\";\nexport class App extends DurableObject {\n  peek() {\n    const own = (o) => { try { return Object.getOwnPropertyNames(o); } catch { return []; } };\n    const texts = [];\n    for (const k of own(globalThis)) { try { const v = globalThis[k]; if (typeof v === \"string\") texts.push(v); } catch {} }\n    for (const k of own(this.env)) { const v = this.env[k]; if (typeof v === \"string\") texts.push(v); }\n    return { env: own(this.env).sort(), texts };\n  }\n}\n"
+priv const PEEK_JSON: [u8; 83] = b"{ \"name\": \"peek\", \"operations\": { \"peek\": { \"kind\": \"query\", \"role\": \"viewer\" } } }"
+
+priv fn keys_ask(api: fragment.e2e.api.Api, fragment: str, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let body = body.clone()
+    js.put(mut body, "fragment", js.of(fragment))
+    api.unsigned("POST", "/api/test/keys", .Some(body))?
+}
+
+pub fn keys(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("keys", [fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let owner = api.person()?
+    let (a, b) = (s.named(api, owner, "keys-a")?, s.named(api, owner, "keys-b")?)
+    for name in [a.clone(), b.clone()] {
+        let r = api.create(owner, name)?
+        s.ok("a fragment is made with a key of its own", r.status == 200 && (js.at(r.body, "npub").as_str() is .Some(n) && n.starts_with("npub1")), r)
+    }
+    let r = keys_ask(api, a, js.obj([("op", js.text("seal")), ("plaintext", js.text("sk-e2e-sealed-value"))]))?
+    let sealed = "${(js.at(r.body, "sealed").as_str() ?? "")}"
+    s.ok("a fragment seals a value (w2, no plaintext)", r.status == 200 && sealed.starts_with("w2.") && !sealed.contains("sk-e2e"), r)
+    let r = keys_ask(api, a, js.obj([("op", js.text("open")), ("sealed", js.of(sealed))]))?
+    s.ok("it opens its own value", r.status == 200 && js.at(r.body, "plaintext") == js.text("sk-e2e-sealed-value"), r)
+    let r = keys_ask(api, b, js.obj([("op", js.text("open")), ("sealed", js.of(sealed))]))?
+    s.ok(
+        "another fragment cannot open it, and its refusal names a reference, not why (the platform's own failure: fragment_core::public_error)",
+        r.status == 500 && r.error() == "host_failed" && r.message().contains("(reference ") && !r.message().contains("cannot open"),
+        r,
+    )
+
+    let peek = s.named(api, owner, "keys-peek")?
+    let c = s.create(api, owner, peek)?
+    fragment.e2e.lanes.app.ship(s, c, PEEK_APP, PEEK_JSON)?
+    let r = api.op(owner, peek, "peek", "p", js.obj([]))?
+    s.ok("an app's env holds only its capabilities", r.status == 200 && js.at(js.at(r.body, "result"), "env") == js.list([js.text("FILES"), js.text("SEARCH")]), r)
+    let texts: Vec<str> = (js.array(js.at(js.at(r.body, "result"), "texts")).map({ move t => seq.filter_map(t, { v => v.as_str().map({ move x => "$x" }) }) }) ?? [])
+    if s.hosted() {
+        s.skip("no string an app can reach holds a deployment secret", "a preview's secrets are its own, never the run's to compare (its env's names are checked above)")
+        return
+    }
+    let held: Vec<str> = s.deployment_secrets()?.filter({ pair => let (_, v) = pair; texts.any({ t => t.contains(v) }) }).map({ pair => let (label, _) = pair; label.clone() })
+    s.ok("no string an app can reach holds a deployment secret", r.status == 200 && held.is_empty(), "${e2e.debug(held)}")
+
+}

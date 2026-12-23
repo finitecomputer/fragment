@@ -1,0 +1,490 @@
+/// A platform another site's page embeds (`FRAGMENT_EMBEDDED_BY`;
+/// docs/api.md, Embedded), the `embed` section, after `passkeys`: a
+/// private home's shell shows in finite.chat's page, and its person signs
+/// in there, in the frame, through the home's passkey door. The node is
+/// started again as a box bound to that door and embedded by a page of
+/// another site (`http://embedder.localhost:<port>`), and plain after.
+///
+/// Goal: without an embedder no page frames the platform's; with one, its
+/// page alone frames the shell and the door's sign-in (never the door's
+/// other pages), and a fragment's answer in the shell's frames names it
+/// too. Nothing that grants access is pressed in the frame: the share
+/// sheet shows in no frame there, the Apps page's Sharing and an ask for
+/// access's answer are links to the home's own tab, and Settings' Secrets
+/// reads. The person signs in in the frame by their passkey, the sign-in
+/// they make anywhere, its session's cookie kept in the embedder's
+/// partition alone: the home's own page stays signed out, and signs in
+/// top-level with a cookie of its own, as before. An app opens in the
+/// shell's frame there, two frames deep, through the platform's mint, and
+/// sees the person: its frame cookie in that partition too. The frame's cookie
+/// rides on every request the embedder's own page makes to the home, so
+/// the home refuses each write from it by its Origin and Fetch Metadata
+/// (`shell_session`, `auth::same_origin`), never by SameSite. Signing out
+/// in the frame ends the session and its cookie.
+/// Method: Chrome, its virtual authenticator as the person's device: the
+/// invite's passkey made at the door's page top-level, then the
+/// embedder's page, its frame driven through the shell's own Sign In; the
+/// embedder page's requests watched (DevTools sees the status of a
+/// `no-cors` answer, and the cookies a request carried).
+namespace fragment.e2e.lanes.embed
+
+/// The shell's own question, in a frame: who is signed in here.
+priv const SIGNED_IN: str = "fetch('/api/identities/me', { headers: { 'x-fragment-shell': '1' } }).then((r) => r.status)"
+
+/// An app's page that says whom its fragment sees (`me()`).
+priv const ME_PAGE: str = r#"<p id="me">me?</p>
+<script type="module">
+import * as fragment from "./__fragment.js";
+const show = (text) => { document.getElementById("me").textContent = text; };
+fragment.me().then((m) => show("me:" + m.principal), (e) => show("refused " + e.status));
+</script>"#
+
+pub fn embed(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("embed", [fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Chrome]) {
+        return
+    }
+    // the plain node first: no page of another site frames the platform's
+    let plain = api.external("${api.base}/")?
+    s.ok(
+        "without an embedder no page frames the shell's: frame-ancestors 'none', X-Frame-Options DENY",
+        plain.status == 200 && plain.header("content-security-policy").ends_with("frame-ancestors 'none'") && plain.header("x-frame-options") == "DENY",
+        "${plain.header("content-security-policy")} / ${plain.header("x-frame-options")}",
+    )
+    // the embedder's page: the home's shell in a frame, as finite.chat's
+    // is (PR 9), passkeys let into it
+    let shell = "${api.base}/"
+    let server = fragment.fakes.http.Server.start(0) catch { e => fail base.oops("$e") }
+    let told = e2e.beside({ => server.serves({ _ => fragment.fakes.http.Response.bytes(200, "text/html; charset=utf-8", std.bytes.of_str(embedder_page(shell))) }) }, { => server.stop() }, { => try embedded(mut s, api, "http://embedder.localhost:${server.port}") })
+    server.free()
+    told?
+}
+
+/// The node embedded by the page at `embedder`, signed in to by a passkey
+/// door of its own.
+priv fn embedded(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, embedder: str) needs { e2e.All } fails { base.Oops } {
+    let inviter = e2e.key()
+    let state = s.dir("embed-door")?
+    files.set_mode(state, 0o700) catch { e => fail base.oops("$e") }
+    let port = fragment.devstack.free_port()?
+    let door = fragment.e2e.lanes.passkeys.door_on(port, state, inviter, "${api.base}/auth/callback", .Some(embedder.clone()))?
+    let node = match (try embedding(mut s, port, embedder)) {
+        .Ok(node) => node,
+        .Err(e) => {
+            door.free()
+            fail e
+        }
+    }
+    let checked = fragment.e2e.lanes.door.behind(move door, { => try cases(mut s, node, port, inviter, embedder) })
+    // the node as the sections after expect it, whatever the cases did
+    s.stop()?
+    s.start(false)?
+    checked?
+}
+
+// the node started again, embedded by the page at `embedder`
+priv fn embedding(mut s: fragment.e2e.Suite, port: u16, embedder: str) -> fragment.e2e.api.Api needs { e2e.All } fails { base.Oops } {
+    s.stop()?
+    s.start_embedded("http://localhost:$port", embedder)?
+}
+
+priv fn embedder_page(shell: str) -> str {
+    "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>An embedder</title><style>html,body{margin:0;height:100%}body{display:flex;flex-direction:column;font:13px system-ui,sans-serif}header{padding:8px 12px;background:#1f2937;color:#f9fafb}iframe{display:block;flex:1;width:100%;border:0}</style><header>embedder.localhost: another site's page, the home in its frame</header><iframe id=\"home\" src=\"$shell\" allow=\"publickey-credentials-get *\"></iframe>"
+}
+
+/// Polls `expr` in the frame whose URL holds `part` until it is true (or
+/// a promise of true, or of 200).
+priv fn until_in_frame(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, part: str, expr: str) -> bool needs { e2e.All } {
+    let end = clock.now() + fragment.e2e.lanes.passkeys.WAIT
+    while clock.now() < end {
+        match (try b.eval_in_frame(page, part, expr)) {
+            .Ok(.Bool { value: true }) => return true,
+            .Ok(v) if js.of(v) == js.of(200i64) => return true,
+            _ => e2e.sleep(os.ms(250)),
+        }
+    }
+    false
+}
+
+priv fn posted_sent(url: str, e: std.json.Value) -> bool {
+    js.at(e, "method") == js.text("Network.requestWillBeSent") && js.at(js.at(js.at(e, "params"), "request"), "url") == js.of(url) && js.at(js.at(js.at(e, "params"), "request"), "method") == js.text("POST")
+}
+
+/// The status of the embedder page's POST to `url`, and whether it
+/// carried the home's session cookie (none of its cookies blocked).
+priv fn posted(w: fragment.e2e.browser.Watched, url: str) -> Option<(u64, bool)> {
+    let id = js.at(js.at(w.events.find({ e => posted_sent(url, e) })?, "params"), "requestId").clone()
+    let status = js.at(js.at(js.at(w.events.find({ e => js.at(e, "method") == js.text("Network.responseReceived") && js.at(js.at(e, "params"), "requestId") == js.of(id) })?, "params"), "response"), "status").as_u64()?
+    let carried = w.events.any({ e =>
+        js.at(e, "method") == js.text("Network.requestWillBeSentExtraInfo")
+            && js.at(js.at(e, "params"), "requestId") == js.of(id)
+            && (js.array(js.at(js.at(e, "params"), "associatedCookies")) is .Some(cs) && cs.any({ c => js.at(js.at(c, "cookie"), "name") == js.text("fragment_session") && (js.array(js.at(c, "blockedReasons")) is .Some(x) && x.is_empty()) }))
+    })
+    .Some((status, carried))
+}
+
+/// The shell's reads of its notices (`/api/notices`, its query and all)
+/// in its document as it stands, by the browser's own resource timing (in
+/// the shell's own process, a frame of another site's page included).
+priv const NOTICES_READ: str = "performance.getEntriesByType('resource').map((e) => e.name).filter((u) => u === location.origin + '/api/notices' || u.startsWith(location.origin + '/api/notices?'))"
+
+// a frame's navigation to the platform's own pages: the sign-in's round
+// trip may go on in the embedder's frame; a page that acts for the
+// person (here a CLI's key: its "sign in first", needing no session)
+// shows in no frame
+priv fn cases_as_frame() -> Vec<(str, str)> {
+    [("sec-fetch-dest", "iframe"), ("sec-fetch-mode", "navigate"), ("sec-fetch-site", "cross-site")]
+}
+
+priv fn cases_session(c: std.json.Value) -> bool {
+    js.at(c, "name") == js.text("fragment_session") && (js.at(c, "value").as_str() is .Some(v) && !v.is_empty())
+}
+
+// what a FAIL may print of the jar: names and partitions, no values
+priv fn cases_shown(jar: [std.json.Value]) -> Vec<std.json.Value> {
+    seq.map(jar, { c => js.obj([
+    ("name", js.of(js.at(c, "name"))),
+    ("domain", js.of(js.at(c, "domain"))),
+    ("partitionKey", js.of(js.at(c, "partitionKey"))),
+])
+})
+}
+
+priv fn cases(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, port: u16, inviter: fragment.nip98.Keys, embedder: str) needs { e2e.All } fails { base.Oops } {
+    let the_base = api.base.clone()
+    let door = "http://localhost:$port"
+
+    // who may frame what: the embedder's page, and only where it shows the home
+    let shell = api.external("$the_base/")?
+    let csp = shell.header("content-security-policy")
+    s.ok(
+        "with an embedder, its page alone frames the shell's (no X-Frame-Options, which cannot name it)",
+        shell.status == 200 && csp.ends_with("frame-ancestors $embedder") && shell.header("x-frame-options").is_empty(),
+        "$csp / ${shell.header("x-frame-options")}",
+    )
+    let callback = fragment.e2e.api.url_enc("$the_base/auth/callback")
+    let signin = api.external("http://127.0.0.1:$port/user_management/authorize?client_id=${fragment.e2e.DOOR_CLIENT}&redirect_uri=$callback&response_type=code&state=e2e")?
+    let manage = api.external("http://127.0.0.1:$port/passkeys")?
+    s.ok(
+        "the door's sign-in shows in the embedder's page too, and its passkey page (adding one, recovery) in none",
+        signin.status == 200
+            && signin.header("content-security-policy").ends_with("frame-ancestors $embedder")
+            && signin.header("x-frame-options").is_empty()
+            && manage.header("content-security-policy").ends_with("frame-ancestors 'none'")
+            && manage.header("x-frame-options") == "DENY",
+        "${signin.header("content-security-policy")} / ${manage.header("content-security-policy")}",
+    )
+    let sign_out = api.call(fragment.e2e.api.Call { method: "GET", url: "$the_base/auth/logout", extra: cases_as_frame(), ..fragment.e2e.api.Call.default() })?
+    let cli_extra = cases_as_frame()
+    cli_extra.push(("origin", the_base.clone()))
+    let cli = api.call(fragment.e2e.api.Call { method: "POST", url: "$the_base/cli", body: .Some(b"code=AAAA-AAAA".clone()), content_type: .Some("application/x-www-form-urlencoded"), extra: cli_extra, ..fragment.e2e.api.Call.default() })?
+    s.ok(
+        "in the embedder's frame the platform's sign-in pages show (here its sign-out), and a page that acts for the person (a CLI's key) refuses every frame",
+        sign_out.status == 200
+            && sign_out.header("content-security-policy").ends_with("frame-ancestors $embedder")
+            && sign_out.header("x-frame-options").is_empty()
+            && cli.status == 401
+            && cli.header("content-security-policy") == "frame-ancestors 'none'"
+            && cli.header("x-frame-options") == "DENY",
+        "sign-out ${sign_out.status} ${sign_out.header("content-security-policy")} / cli ${cli.status} ${cli.header("content-security-policy")} ${cli.header("x-frame-options")}",
+    )
+    let framed = api.call(fragment.e2e.api.Call {
+        method: "GET",
+        url: api.site_url("e2e-embed-none", "/"),
+        extra: [("sec-fetch-dest", "iframe"), ("sec-fetch-mode", "navigate"), ("sec-fetch-site", "cross-site")],
+        ..fragment.e2e.api.Call.default()
+    })?
+    let csp = framed.header("content-security-policy")
+    s.ok(
+        "a fragment's answer to a frame names the embedder beside the platform: a frame in the shell has the embedder's page above it too",
+        csp.contains("frame-ancestors 'self' $the_base $embedder"),
+        csp,
+    )
+
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the embedder's page (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let page = b.open_watched("about:blank")?
+    let phone = b.authenticator(page)?
+    // an email of its own: the passkeys section's door made ada's on this
+    // node, and the platform keeps an email to the one account it met
+    let eve = "eve@embed.e2e.test"
+    let (asked, _, _) = fragment.e2e.lanes.passkeys.ask(port, inviter, eve, "embed")?
+    let invite = "${(js.at(asked.body, "invite").as_str() ?? "")}"
+    b.navigate(page, invite)?
+    if !(fragment.e2e.lanes.passkeys.ready(mut b, page)) { fail base.oops("the invite's page is ready") }
+    // the backup words first, typed back, then the passkey
+    let words = fragment.e2e.lanes.passkeys.shown_words(mut b, page)
+    fragment.e2e.lanes.passkeys.type_back(mut b, page, words)?
+    b.until(page, fragment.e2e.lanes.passkeys.shows("enroll"), fragment.e2e.lanes.passkeys.WAIT)
+    b.eval(page, "document.querySelector('#enroll button').click()")?
+    let made = b.until(page, fragment.e2e.lanes.passkeys.shows("made"), fragment.e2e.lanes.passkeys.WAIT) && b.passkeys_on(page, phone)? == 1
+    if !(made) { fail base.oops("the invite made the person's passkey: ${e2e.debug(fragment.e2e.lanes.passkeys.said(mut b, page))}") }
+
+    // the embedder's page: the home's shell in its frame, signed out
+    b.navigate(page, "$embedder/")?
+    let first_run = until_in_frame(mut b, page, the_base, "document.querySelector('a.splash-secondary') !== null")
+    s.ok("the embedder's page shows the home's shell in its frame, signed out: its first run, with Sign In", first_run, the_base)
+    if !(first_run) { fail base.oops("the shell showed in the embedder's frame") }
+
+    // Sign In, all in the frame: the platform's sign-in, the door's page,
+    // the passkey, the platform's callback
+    b.eval_in_frame(page, the_base, "document.querySelector('a.splash-secondary').click()")?
+    if !(until_in_frame(mut b, page, door, "document.querySelector('main')?.dataset.ready === '1'")) { fail base.oops("the frame reached the door's sign-in") }
+    let fill = "(() => { const f = document.getElementById('signin'); f.email.value = ${std.json.encode(js.of(eve))}; f.requestSubmit(); })()"
+    b.eval_in_frame(page, door, fill)?
+    let signed_in = until_in_frame(mut b, page, the_base, SIGNED_IN)
+    let me = (b.eval_in_frame(page, the_base, "fetch('/api/identities/me', { headers: { 'x-fragment-shell': '1' } }).then((r) => r.json()).then((j) => j.email)") ?? std.json.Value.Null)
+    let jar: Vec<std.json.Value> = b.cookies()?.filter({ c => cases_session(c) })
+    let partitioned = !jar.is_empty() && jar.all({ c => js.at(js.at(c, "partitionKey"), "topLevelSite") == js.text("http://embedder.localhost") })
+    let own = b.open("$the_base/")?
+    let at_home = b.eval(own, SIGNED_IN)?
+    b.close(own)?
+    s.ok(
+        "the person signs in in the frame by their passkey, as anywhere; the session's cookie lives in the embedder's partition alone, and the home's own page stays signed out (401)",
+        signed_in && me == js.of(eve) && partitioned && js.of(at_home) == js.of(401i64),
+        js.obj([
+            ("signed in", js.of(signed_in)),
+            ("email", js.of(me)),
+            ("cookies", js.of(cases_shown(jar))),
+            ("home's own page", js.of(at_home)),
+        ]),
+    )
+    let shots = s.dir("embed")?
+    for (width, height, mobile) in [(1280u32, 800u32, false), (390u32, 844u32, true)] {
+        b.viewport(page, width, height, mobile)?
+        e2e.sleep(os.ms(800))
+        let _ = (try b.screenshot(page, paths.join(shots, "embedded-$width.png")))
+    }
+    b.viewport(page, 1280, 800, false)?
+
+    // the share sheet grants access, so it shows in no frame of another
+    // site's page: in the embedder's frame a frame of it is refused (its
+    // `frame-ancestors 'self'` names no embedder), as a page laid over it
+    // could steer a press there
+    let made = b.eval_in_frame(
+        page,
+        the_base,
+        "(async () => { const r = await fetch('/api/fragments', { method: 'POST', headers: { 'x-fragment-shell': '1', 'content-type': 'application/json' }, body: JSON.stringify({ label: 'embedded-share' }) }); const j = await r.json(); if (!j.name) return `no app: $${r.status}`; const f = document.createElement('iframe'); f.id = 'e2e-share'; f.onload = () => { f.dataset.loaded = '1'; }; f.src = `/share/$${encodeURIComponent(j.name)}`; document.body.append(f); return j.name; })()",
+    )?
+    let loaded = until_in_frame(mut b, page, the_base, "document.getElementById('e2e-share')?.dataset.loaded === '1'")
+    // a sheet refused is the browser's error page, of no origin the shell can read
+    let sheet = (((try b.eval_in_frame(page, the_base, "(() => { try { return document.getElementById('e2e-share').contentDocument?.title ?? 'refused' } catch { return 'refused' } })()"))).ok() ?? std.json.Value.Null)
+    let _ = (try b.eval_in_frame(page, the_base, "document.getElementById('e2e-share')?.remove()"))
+    s.ok(
+        "in the embedder's frame, an app's share sheet shows in no frame: it grants access, so it is refused under another site's page",
+        (made.as_str() is .Some(n) && !n.starts_with("no app")) && loaded && js.of(sheet) == js.text("refused"),
+        js.obj([("app", js.of(made)), ("loaded", js.of(loaded)), ("the sheet", js.of(sheet))]),
+    )
+    let made = "${(made.as_str() ?? "")}"
+
+    // an app opens in the shell's frame as the shell opens any (the
+    // platform's mint, `/auth/frame`), two frames under the embedder's page
+    let opened = b.eval_in_frame(
+        page,
+        the_base,
+        "(async () => { const h = { 'x-fragment-shell': '1', 'content-type': 'application/json' }; const id = (await (await fetch('/api/identities/me', { headers: h })).json()).id; const r = await fetch('/api/fragments', { method: 'POST', headers: h, body: JSON.stringify({ label: 'embedded-app', template: 'blank' }) }); const j = await r.json(); if (!j.name) return [`no app: $${r.status}`, id]; const n = encodeURIComponent(j.name); const w = await fetch(`/api/f/$${n}/files`, { method: 'POST', headers: h, body: JSON.stringify({ message: 'its page', files: [{ path: 'site/index.html', text: ${std.json.encode(js.of(ME_PAGE))} }] }) }); if (!w.ok) return [`files: $${w.status}`, id]; const d = await fetch(`/api/f/$${n}/deploy`, { method: 'POST', headers: h, body: '{}' }); if (!d.ok) return [`deploy: $${d.status}`, id]; const f = document.createElement('iframe'); f.id = 'e2e-app'; f.src = `/auth/frame?name=$${n}&return=/`; document.body.append(f); return [j.name, id]; })()",
+    )?
+    let (app, id) = ("${(js.nth(opened, 0).as_str() ?? "")}", "${(js.nth(opened, 1).as_str() ?? "")}")
+    let host = "${base.trim_end((seq.first(seq.after(api.site_url(app, "").split("//"), 1)) ?? ""), "/")}"
+    let sees = !id.is_empty() && until_in_frame(mut b, page, host, "document.getElementById('me')?.textContent === ${std.json.encode(js.of("me:$id"))}")
+    let theirs: Vec<std.json.Value> = (b.cookies()?.filter({ c => (js.at(c, "domain").as_str() is .Some(d) && !app.is_empty() && base.trim_start(d, ".").starts_with(app)) }))
+    let kept = !theirs.is_empty() && theirs.all({ c => js.at(js.at(c, "partitionKey"), "topLevelSite") == js.text("http://embedder.localhost") })
+    let _ = (try b.eval_in_frame(page, the_base, "document.getElementById('e2e-app')?.remove()"))
+    s.ok(
+        "in the embedder's frame, an app opens in the shell's frame through the platform's mint and sees the person; its frame cookie lives in the embedder's partition too",
+        sees && kept,
+        js.obj([("app", js.of(opened)), ("sees the person", js.of(sees)), ("cookies", js.of(cases_shown(theirs)))]),
+    )
+
+    // a grant is never pressed in one click in the embedder's frame: the
+    // shell there reads its notices as a client that draws no field, so a
+    // Vault ask's card is Open (in the home's own tab) and Decline (the
+    // credentials section proves such cards; here, what the frame reads)
+    let framed_reads = (b.eval_in_frame(page, the_base, NOTICES_READ) ?? std.json.Value.Null)
+    let framed: Vec<str> = seq.filter_map(js.items(framed_reads), { v => v.as_str() })
+    s.ok(
+        "in the embedder's frame, the shell reads its notices without field=1, so a Vault ask's card there grants nothing in one press: Open, in the home's own tab, and Decline",
+        !framed.is_empty() && framed.all({ u => u == "$the_base/api/notices" }),
+        framed_reads,
+    )
+
+    // someone asks the person for access to their app: in the embedder's
+    // frame its notice has no Share (each grants access), but a link to
+    // the home's own tab, where it is answered; Dismiss stays
+    let (kit, _) = api.e2e_session("kit.embed@e2e.test")?
+    let ask_at = "/auth/fragment/ask?name=$made&return=/"
+    let asking = fragment.e2e.lanes.signin.with_session(api, "GET", ask_at, kit)?
+    e2e.sleep(os.ms(fragment.core.form.DELAY_MS.to_u64() + 100))
+    let sent = fragment.e2e.lanes.share.post(api, ask_at, kit, the_base, [("form", fragment.e2e.lanes.share.form_of(asking)), ("life", fragment.e2e.lanes.share.value_of(asking, "name=\"life\""))])?
+    if !(sent.status == 200 && sent.text.contains("Request sent")) { fail base.oops("kit's request for access: $sent") }
+    b.eval_in_frame(page, the_base, "location.reload()")?
+    let asked_row = "document.querySelector('#notifications-popover .notif-item[data-id^=\"asked:$made:\"]')"
+    let open_inbox = "(() => { const p = document.getElementById('notifications-popover'); if (p.hidden) document.getElementById('notifications-button').click(); return !p.hidden && !!$asked_row; })()"
+    let listed = until_in_frame(mut b, page, the_base, open_inbox)
+    let answers = "[...($asked_row?.querySelectorAll('.notif-action') ?? [])].map((a) => [a.tagName, a.textContent, a.target ?? '', a.href ?? ''])"
+    let answers = (b.eval_in_frame(page, the_base, answers) ?? std.json.Value.Null)
+    let shares = (b.eval_in_frame(page, the_base, "[...document.querySelectorAll('button, a')].filter((n) => n.textContent.startsWith('Share as')).length") ?? std.json.Value.Null)
+    s.ok(
+        "in the embedder's frame, someone's ask for access to the person's app has no Share in the frame (each grants access), but a link to the home's own tab, where it is answered, and Dismiss",
+        listed && js.of(answers) == js.list([js.list([js.text("A"), js.text("Answer in this home's own tab"), js.text("_blank"), js.of("$the_base/")]), js.list([js.text("BUTTON"), js.text("Dismiss"), js.text(""), js.text("")])]) && js.of(shares) == js.of(0i64),
+        js.obj([("listed", js.of(listed)), ("answers", js.of(answers)), ("Share buttons", js.of(shares))]),
+    )
+    for (width, height, mobile) in [(1280u32, 800u32, false), (390u32, 844u32, true)] {
+        b.viewport(page, width, height, mobile)?
+        e2e.sleep(os.ms(800))
+        // a resize closes the inbox: open it again at each width
+        let _ = until_in_frame(mut b, page, the_base, open_inbox)
+        e2e.sleep(os.ms(300))
+        let _ = (try b.screenshot(page, paths.join(shots, "asked-$width.png")))
+    }
+    b.viewport(page, 1280, 800, false)?
+
+    // the Apps page's Sharing, in the embedder's frame: a link to the
+    // sheet in the home's own tab, never the sheet in a frame
+    b.eval_in_frame(page, the_base, "location.assign('/apps')")?
+    let row = "document.querySelector('#apps-page .app-row[data-fragment=\"$made\"]')"
+    let listed = until_in_frame(mut b, page, the_base, "!!$row?.querySelector('button[data-action=sharing]')")
+    if listed {
+        b.eval_in_frame(page, the_base, "$row.querySelector('button[data-action=sharing]').click()")?
+    }
+    let link = listed && until_in_frame(mut b, page, the_base, "!!$row?.querySelector('.app-sharing-own-tab a')")
+    let sharing = ((b
+        .eval_in_frame(page, the_base, "(() => { const a = $row?.querySelector('.app-sharing-own-tab a'); return [a?.href ?? null, a?.target ?? null, !!$row?.querySelector('iframe')]; })()")) ?? std.json.Value.Null)
+    s.ok(
+        "in the embedder's frame, the Apps page's Sharing is a link to the app's share sheet in the home's own tab, with no frame of it",
+        link && js.of(sharing) == js.list([js.of("$the_base/share/$made"), js.text("_blank"), js.yes(false)]),
+        js.obj([("listed", js.of(listed)), ("sharing", js.of(sharing))]),
+    )
+    for (width, height, mobile) in [(1280u32, 800u32, false), (390u32, 844u32, true)] {
+        b.viewport(page, width, height, mobile)?
+        e2e.sleep(os.ms(800))
+        let _ = (try b.eval_in_frame(page, the_base, "$row?.querySelector('.app-sharing-own-tab')?.scrollIntoView({ block: 'center' })"))
+        e2e.sleep(os.ms(300))
+        let _ = (try b.screenshot(page, paths.join(shots, "sharing-$width.png")))
+    }
+    b.viewport(page, 1280, 800, false)?
+
+    // connecting an account needs the home's own tab: the frame says so,
+    // and opens no window that could not finish it
+    b.eval_in_frame(page, the_base, "location.assign('/settings')")?
+    let offered = until_in_frame(mut b, page, the_base, "!!document.querySelector('#settings-connections [data-action=connect]')")
+    // as a person does: the provider's card opens its sheet, then Connect in it
+    let pressed = "(() => { const go = document.querySelector('#settings-connections [data-action=connect]'); if (!go.closest('dialog')?.open) go.closest('[data-provider]').querySelector('[data-action=open]').click(); go.click(); const said = go.closest('[data-provider]').querySelector('.provider-said'); const a = said?.querySelector('a[target=_blank]'); return [!!said?.textContent.includes(\"this home's own tab\"), a?.href ?? null]; })()"
+    let said = if offered { b.eval_in_frame(page, the_base, pressed)? } else { std.json.Value.Null }
+    s.ok(
+        "in the embedder's frame, Connect says connecting works in the home's own tab and links to it, opening no window",
+        offered && js.of(said) == js.list([js.yes(true), js.of("$the_base/settings")]),
+        js.obj([("offered", js.of(offered)), ("said", js.of(said))]),
+    )
+    for (width, height, mobile) in [(1280u32, 800u32, false), (390u32, 844u32, true)] {
+        b.viewport(page, width, height, mobile)?
+        e2e.sleep(os.ms(800))
+        // at each width the sheet open and its answer shown (pressed again)
+        let _ = (try b.eval_in_frame(page, the_base, pressed))
+        e2e.sleep(os.ms(300))
+        let _ = (try b.screenshot(page, paths.join(shots, "connect-$width.png")))
+    }
+    b.viewport(page, 1280, 800, false)?
+    let _ = (try b.eval_in_frame(page, the_base, "document.querySelector('dialog.provider-sheet[open]')?.close()"))
+
+    // Settings' Secrets, in the embedder's frame: the list reads, and
+    // adding a secret or changing what may use one is a link to the home's
+    // own tab, with nothing to press in the frame
+    let secrets = ((b
+        .eval_in_frame(
+            page,
+            the_base,
+            "(() => { const s = document.getElementById('settings-secrets'); const a = s?.querySelector('.secret-own-tab a'); return [a?.href ?? null, a?.target ?? null, s ? s.querySelectorAll('button, input, dialog, .provider-switch').length : null]; })()",
+        )) ?? std.json.Value.Null)
+    s.ok(
+        "in the embedder's frame, Settings' Secrets reads, and adding or changing a secret is a link to the home's own tab, with nothing to press there",
+        js.of(secrets) == js.list([js.of("$the_base/settings"), js.text("_blank"), js.of(0i64)]),
+        secrets,
+    )
+    for (width, height, mobile) in [(1280u32, 800u32, false), (390u32, 844u32, true)] {
+        b.viewport(page, width, height, mobile)?
+        e2e.sleep(os.ms(800))
+        let _ = (try b.eval_in_frame(page, the_base, "document.getElementById('settings-secrets')?.scrollIntoView({ block: 'start' })"))
+        e2e.sleep(os.ms(300))
+        let _ = (try b.screenshot(page, paths.join(shots, "secrets-$width.png")))
+    }
+    b.viewport(page, 1280, 800, false)?
+
+    // the embedder's own page writes nothing as the person: its requests
+    // carry the frame's cookie, and the home refuses them by their origin
+    let posts = "Promise.all([['/auth/logout', ''], ['/auth/switch', ''], ['/api/fragments', JSON.stringify({ label: 'from the embedder' })]].map(([p, body]) => fetch(${std.json.encode(js.of(the_base))} + p, { method: 'POST', mode: 'no-cors', credentials: 'include', body }).then(() => 'sent', (e) => String(e)))).then((r) => r.join())"
+    let sent = b.eval(page, posts)?
+    e2e.sleep(os.ms(500))
+    let w = b.watched(page)?
+    let answers: Vec<Option<(u64, bool)>> = seq.map(["/auth/logout", "/auth/switch", "/api/fragments"], { p => posted(w, "$the_base$p") })
+    let still = until_in_frame(mut b, page, the_base, SIGNED_IN)
+    s.ok(
+        "the embedder's top-level page POSTs to the home with the frame's cookie (sign-out, switch, a new fragment), and the home refuses each by its origin (403, 403, 401): the frame stays signed in",
+        answers == [.Some((403, true)), .Some((403, true)), .Some((401, true))] && still,
+        js.obj([("sent", js.of(sent)), ("answers", js.list(answers.map({ a => js.maybe_two(a) }))), ("still signed in", js.of(still))]),
+    )
+
+    // another account, in the frame: the switch's pages show there, on to
+    // the door's sign-in, and the person signs in again
+    b.eval_in_frame(page, the_base, "(() => { const f = document.createElement('form'); f.method = 'post'; f.action = '/auth/switch'; document.body.append(f); f.submit(); })()")?
+    let at_door = until_in_frame(mut b, page, door, "document.querySelector('main')?.dataset.ready === '1'")
+    if at_door {
+        b.eval_in_frame(page, door, fill)?
+    }
+    let again = at_door && until_in_frame(mut b, page, the_base, SIGNED_IN)
+    s.ok("\"Use another account\" in the frame goes on there to the door's sign-in (not a page the browser blocks), and signs the person in again", at_door && again, js.obj([("at the door", js.of(at_door)), ("signed in again", js.of(again))]))
+
+    // the session lapses while an app shows in the shell's frame: the app's
+    // frame says signed out, and its Sign in (the shell's note over it, and
+    // the mint's own page under it) signs in again in the embedder's frame,
+    // never taking the embedder's page away
+    let lapsed = "(async () => { await fetch('/auth/logout', { method: 'POST' }); const f = document.createElement('iframe'); f.id = 'e2e-lapsed'; f.dataset.fragment = ${std.json.encode(js.of(app))}; f.dataset.src = `/auth/frame?name=$${encodeURIComponent(${std.json.encode(js.of(app))})}&return=/`; f.src = f.dataset.src; document.body.append(f); return true; })()"
+    let _ = (try b.eval_in_frame(page, the_base, lapsed))
+    let noted = until_in_frame(mut b, page, the_base, "document.querySelector('.frame-note a.allow')?.target === '_self'")
+    // the mint's page, read from the shell's frame (one origin, one process:
+    // a frame in a frame of another site is no target of its own); by its
+    // id, since the shell's own app frames carry `data-fragment` too
+    let mint_link = (((try b.eval_in_frame(page, the_base, "document.getElementById('e2e-lapsed')?.contentDocument?.querySelector('a[href=\"/auth/login\"]')?.target ?? null"))).ok() ?? std.json.Value.Null)
+    if noted {
+        b.eval_in_frame(page, the_base, "document.querySelector('.frame-note a.allow').click()")?
+    }
+    let to_door = noted && until_in_frame(mut b, page, door, "document.querySelector('main')?.dataset.ready === '1'")
+    let top = b.eval(page, "location.origin")?
+    if to_door {
+        b.eval_in_frame(page, door, fill)?
+    }
+    let back = to_door && until_in_frame(mut b, page, the_base, SIGNED_IN)
+    s.ok(
+        "a session that lapses while an app shows in the embedder's frame: the app's Sign in (the shell's note, and the mint's page under it) goes on in that frame to the door's sign-in, the embedder's page staying, and signs the person in again there",
+        noted && js.of(mint_link) == js.text("_parent") && to_door && js.of(top) == js.of(embedder) && back,
+        js.obj([
+            ("the shell's note targets _self", js.of(noted)),
+            ("the mint's link targets", js.of(mint_link)),
+            ("at the door", js.of(to_door)),
+            ("the top", js.of(top)),
+            ("signed in again", js.of(back)),
+        ]),
+    )
+
+    // signing out in the frame (the shell's form) ends it
+    b.eval_in_frame(page, the_base, "(() => { const f = document.createElement('form'); f.method = 'post'; f.action = '/auth/logout'; document.body.append(f); f.submit(); })()")?
+    let out = until_in_frame(mut b, page, the_base, "$SIGNED_IN.then((s) => s === 401)")
+    let left: Vec<std.json.Value> = b.cookies()?.filter({ c => cases_session(c) })
+    s.ok("signing out in the frame ends the session, and its cookie leaves the embedder's partition", out && left.is_empty(), js.obj([("signed out", js.of(out)), ("cookies", js.of(cases_shown(left)))]))
+
+    // top-level, the same platform signs in as it always did: its own cookie
+    let top = fragment.e2e.lanes.passkeys.sign_in(mut b, page, api, door, eve)?
+    let own: Vec<std.json.Value> = b.cookies()?.filter({ c => cases_session(c) })
+    // its shell, top-level, reads them with their field, as before
+    b.navigate(page, "$the_base/")?
+    let with_field = b.until(page, "$NOTICES_READ.includes(location.origin + '/api/notices?field=1')", fragment.e2e.lanes.passkeys.WAIT)
+    let reads = (b.eval(page, NOTICES_READ) ?? std.json.Value.Null)
+    s.ok(
+        "signed in top-level on the same platform, the session's cookie is the platform's own (no partition), and the shell reads its notices with field=1 (a Vault ask's Allow here), as without an embedder",
+        top.is_some() && own.len() == 1 && js.at(own[0], "partitionKey").is_null() && with_field,
+        js.obj([("cookies", js.of(cases_shown(own))), ("notices read", js.of(reads))]),
+    )
+
+}

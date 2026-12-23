@@ -1,0 +1,77 @@
+/// The repo's JavaScript never runs on a `node` from PATH. With the first
+/// `node` on PATH one that exits 1 (as a machine's broken one would), the
+/// e2e's deploy, site and shell sections pass, preview cards included
+/// (wrangler's local Browser Rendering), nothing runs that node, Browser
+/// Rendering's Chrome is the one under target/cache, and nothing lands in
+/// the system's wrangler cache.
+///
+/// It runs the e2e (minutes; Docker, and the network on first use), so it
+/// runs only by name:
+/// `FRAGMENT_XTASK_WHOLE_TESTS=1 blood test xtask --tag whole -k "broken node"`.
+namespace fragment.xtask.tests.broken_node_on_path
+
+/// Entries the check of the system's cache walks at most.
+priv const WALK_ENTRIES_MAX: u64 = 100_000
+
+/// Files and directories under `dir` modified after `since` (nanoseconds
+/// since 1970; none if `dir` is absent).
+priv fn changed_since(dir: str, since: i64) -> Vec<str> needs { task.All } {
+    let changed: Vec<str> = []
+    let pending: Vec<str> = [dir.clone()]
+    let seen = 0u64
+    // bounded: WALK_ENTRIES_MAX entries
+    while pending.try_pop() is .Some(next) {
+        let .Ok(entries) = try sh.read_dir(next) else { continue }
+        for entry in entries {
+            seen += 1
+            assert seen <= WALK_ENTRIES_MAX // {dir} holds more than WALK_ENTRIES_MAX entries
+            let path = paths.join(next, entry.name)
+            let .Ok(meta) = try sh.symlink_metadata(path) else { continue }
+            if meta.modified > since { changed.push(path.clone()) }
+            if meta.is_dir() { pending.push(path) }
+        }
+    }
+    changed
+}
+
+/// The system's wrangler cache, where wrangler and miniflare would cache
+/// without `XDG_CACHE_HOME`.
+priv fn system_wrangler_cache() -> str needs { task.All } {
+    let home = base.must(os.env("HOME"), "HOME is set")
+    paths.join(home, if std.os.linux() { ".cache/.wrangler" } else { "Library/Caches/.wrangler" })
+}
+
+@tag("whole")
+@timeout(ms: 7200000)
+test "the e2e passes with a broken node first on path" {
+    provide { task.Host } {
+        fragment.xtask.tests.asked()
+        let root = fragment.devstack.repo_root()
+        let dir = fragment.xtask.tests.scratch("broken-node")
+        let ran = paths.join(dir, "ran")
+        let node = paths.join(dir, "node")
+        fragment.xtask.tests.executable(node, "#!/bin/sh\necho \"$$0 $$*\" >> '$ran'\necho 'the node on PATH ran; it is broken' >&2\nexit 1\n")
+        let refused = base.sure((try sh.output(proc.Command.new(node).arg("--version"))), "run the broken node")
+        assert !refused.status.success() // the stand-in is broken
+        base.sure((try sh.remove_file(ran)), "forget the stand-in's own check")
+
+        let path = "$dir:${os.env("PATH") ?? ""}"
+        let which = base.sure((try sh.output(proc.Command.new("/bin/sh").args(["-c", "command -v node"]).env("PATH", path))), "ask the shell for node")
+        assert base.trim(sh.text(which.stdout)) == node // the broken node is first on PATH
+
+        let started = os.now_ns()
+        os.line("PATH=$path")
+        // this program's own e2e, where the Rust asks cargo for its xtask
+        let e2e = proc.Command.new(fragment.xtask.tests.program()).args(["e2e", "--only", "deploy,site,shell"]).env("PATH", path).current_dir(root)
+        let status = base.sure((try sh.status(e2e)), "run the e2e")
+        assert status.success() // the e2e passed with a broken node first on PATH: {status}
+        assert !files.exists(ran) // nothing ran the node on PATH
+
+        let chrome = paths.join(root, "target/cache/.wrangler/chrome")
+        let installs = base.sure((try sh.read_dir(chrome)), "Browser Rendering's Chrome is under target/cache")
+        assert !installs.is_empty() // {chrome} holds a Chrome
+        let touched = changed_since(system_wrangler_cache(), started)
+        assert touched.is_empty() // nothing in {system} changed during the run: {touched:?}
+        base.sure((try sh.remove_dir_all(dir)), "remove the broken node")
+    }
+}

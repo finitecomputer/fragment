@@ -1,0 +1,18 @@
+/// A shot's meter: the time it is billed for, and its row's reference.
+namespace fragment.core.card.meter
+
+/// The time a shot is billed for: its session's, from the acquire to the
+/// close; a close that was lost leaves the session open until its
+/// inactivity timeout, so that is billed too (the money path fails closed).
+pub fn billed_ms(elapsed_ms: u64, closed: bool) -> u64 {
+    elapsed_ms.saturating_add(if closed { 0 } else { fragment.core.card.limits.KEEP_ALIVE_MS })
+}
+
+/// The meter row's reference for one try at a card: the fragment's meter
+/// key (`<name>@<incarnation>`), the live it shows, when that live was
+/// wanted (a live wanted again later is another card), and the try.
+pub fn meter_ref(key: str, shot: fragment.core.card.schedule.Shot) -> str {
+    assert fragment.core.card.schedule.valid_live(shot.live) // a shot names a commit
+    "card:$key:${shot.live[..12]}:${shot.since}:${shot.attempt}"
+}
+

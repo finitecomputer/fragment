@@ -1,0 +1,240 @@
+namespace fragment.core.registry.asks
+
+priv const NAME: str = "garden--k3x9"
+priv const LIFE: str = "npub1life"
+priv const OWNER: str = "npub1owner"
+priv const T0: i64 = 1_800_000_000_000
+
+priv fn registry() -> rusqlite.Connection needs { rusqlite.Raw } {
+    let db = base.sure((try rusqlite.Connection.open_in_memory()), "a registry in memory")
+    for step in fragment.core.migrate.REGISTRY.steps {
+        base.sure((try db.execute_batch(step.sql)), step.name)
+    }
+    db
+}
+
+/// Runs one statement: the rows it changed.
+priv fn run(db: rusqlite.Connection, q: str, binds: [rusqlite.Value]) -> u64 needs { rusqlite.Raw } {
+    base.sure((try db.execute(q, binds)), q)
+}
+
+/// The one integer a statement answers.
+priv fn n(db: rusqlite.Connection, q: str, binds: [rusqlite.Value]) -> u64 needs { rusqlite.Raw } {
+    base.must(nums.to_u64(base.sure((try db.row(q, binds)), q).int(0)), "a count")
+}
+
+/// The first column of each row a statement answers.
+priv fn texts(db: rusqlite.Connection, q: str, binds: [rusqlite.Value]) -> Vec<str> needs { rusqlite.Raw } {
+    base.sure((try db.rows(q, binds)), q).map({ r => r.text(0) })
+}
+
+/// The life the request of `npub1bea` to NAME was asked of, if one is kept.
+priv fn kept_life(db: rusqlite.Connection) -> Option<str> needs { rusqlite.Raw } {
+    seq.first_of(texts(db, KEPT, sql.row([sql.of(NAME), sql.of("npub1bea")])), 1).get_cloned(0)
+}
+
+/// The registry's sweep, as `ask_access` and `dismiss` run it first.
+priv fn sweep(db: rusqlite.Connection, now: i64) needs { rusqlite.Raw } {
+    let _ = run(db, SWEEP_ASKS, sql.row([sql.of(now)]))
+    let _ = run(db, SWEEP_DAYS, sql.row([sql.of(day(now) - 1)]))
+}
+
+priv fn keep(db: rusqlite.Connection, name: str, requester: str, owner: str, now: i64) needs { rusqlite.Raw } {
+    let _ = run(db, KEEP, sql.row([sql.of(name), sql.of(requester), sql.of(LIFE), sql.of(owner), sql.of("Garden"), sql.of(now), sql.of(expires(now))]))
+}
+
+/// A request to NAME of the life `life`.
+priv fn keep_of(db: rusqlite.Connection, requester: str, life: str, owner: str) needs { rusqlite.Raw } {
+    let _ = run(db, KEEP, sql.row([sql.of(NAME), sql.of(requester), sql.of(life), sql.of(owner), sql.of("Garden"), sql.of(T0), sql.of(expires(T0))]))
+}
+
+priv fn signs_in(db: rusqlite.Connection, identity: str, email: str) needs { rusqlite.Raw } {
+    let _ = run(db, "INSERT INTO subjects (issuer, subject, identity, linked_at, email, signed_in_at) VALUES ('e2e', ?1, ?1, 0, ?2, 0)", sql.row([sql.of(identity), sql.of(email)]))
+}
+
+priv fn noticed(db: rusqlite.Connection, owner: str, now: i64) -> Vec<(str, str)> needs { rusqlite.Raw } {
+    let rows = base.sure((try db.rows(NOTICED, sql.row([sql.of(owner), sql.of(now), sql.of(fragment.proto.limits.ACCESS_ASKS_NOTICED_MAX.to_i64())]))), NOTICED)
+    rows.map({ r => (r.text(0), r.text(1)) })
+}
+
+priv fn take_mail(db: rusqlite.Connection, owner: str, now: i64) -> Option<i64> needs { rusqlite.Raw } {
+    let rows = base.sure((try db.rows(TAKE_MAIL, sql.row([sql.of(owner), sql.of(day(now)), sql.of(fragment.proto.limits.ACCESS_ASK_MAILS_DAILY_MAX.to_i64())]))), TAKE_MAIL)
+    if rows.is_empty() { .None } else { .Some(rows[0].int(0)) }
+}
+
+/// The requests kept and the days counted, by whom.
+priv fn rows(db: rusqlite.Connection) -> Vec<str> needs { rusqlite.Raw } {
+    texts(db, "SELECT fragment || ' ' || requester FROM access_asks UNION ALL SELECT who || ' ' || kind FROM access_ask_days ORDER BY 1", [])
+}
+
+/// Goal: a fragment holds 50 requests at most and a person makes 20 a
+/// day, each limit refusing the next and no sooner, and a person's
+/// count is a day's (FIN-512). Method: the counts the cell reads, at
+/// each side of each bound.
+test "a fragment holds fifty requests and a person asks twenty a day" {
+    provide { rusqlite.Raw } {
+        let db = registry()
+        let per_fragment = fragment.proto.limits.ACCESS_ASKS_PER_FRAGMENT_MAX
+        for i in 0..per_fragment - 1 {
+            keep(db, NAME, "npub1r$i", OWNER, T0)
+        }
+        assert (try may_keep(n(db, WAITING, sql.row([sql.of(NAME)])), 0)).is_ok() // the 50th is kept
+        keep(db, NAME, "npub1r49", OWNER, T0)
+        assert base.refusal((try may_keep(n(db, WAITING, sql.row([sql.of(NAME)])), 0))) == Full.Fragment // the 51st is refused
+        assert n(db, WAITING, sql.row([sql.of("other--k3x9")])) == 0 // another fragment's are its own
+
+        let daily = fragment.proto.limits.ACCESS_ASKS_DAILY_MAX.to_u64()
+        for _ in 0..daily - 1 {
+            let _ = run(db, COUNT_ASKED, sql.row([sql.of("npub1bea"), sql.of(day(T0))]))
+        }
+        assert (try may_keep(0, n(db, ASKED_ON, sql.row([sql.of("npub1bea"), sql.of(day(T0))])))) .is_ok() // the 20th of the day is kept
+        let _ = run(db, COUNT_ASKED, sql.row([sql.of("npub1bea"), sql.of(day(T0))]))
+        assert base.refusal((try may_keep(0, n(db, ASKED_ON, sql.row([sql.of("npub1bea"), sql.of(day(T0))]))))) == Full.Person // the 21st is refused
+        let tomorrow = T0 + DAY_MS
+        sweep(db, tomorrow)
+        assert (try may_keep(0, n(db, ASKED_ON, sql.row([sql.of("npub1bea"), sql.of(day(tomorrow))])))) .is_ok() // the next day counts from none
+        assert n(db, ASKED_ON, sql.row([sql.of("npub1bea"), sql.of(day(T0))])) == daily // yesterday's count is kept
+        sweep(db, tomorrow + DAY_MS)
+        assert n(db, "SELECT COUNT(*) FROM access_ask_days", []) == 0 // a count before yesterday goes
+    }
+}
+
+/// Goal: an owner is mailed about 20 requests a day, the 21st is their
+/// notice alone, and two requests at the 19th mail send one mail, not
+/// two (FIN-512). Method: `TAKE_MAIL` as the cell runs it before each
+/// send, through a day and into the next; then the last place asked
+/// for twice.
+test "an owner is mailed twenty a day and the last place goes once" {
+    provide { rusqlite.Raw } {
+        let db = registry()
+        let max = fragment.proto.limits.ACCESS_ASK_MAILS_DAILY_MAX.to_i64()
+        for i in 1..=max {
+            assert take_mail(db, OWNER, T0) == .Some(i) // mail {i} of the day goes
+        }
+        assert take_mail(db, OWNER, T0) == .None // the 21st is a notice alone
+        assert take_mail(db, OWNER, T0) == .None // and every one after it
+        assert take_mail(db, "npub1other", T0) == .Some(1) // another owner's day is their own
+        assert take_mail(db, OWNER, T0 + DAY_MS) == .Some(1) // the next day mails again
+
+        let db = registry()
+        for _ in 0..max - 2 {
+            let _ = base.must(take_mail(db, OWNER, T0), "it is there")
+        }
+        assert take_mail(db, OWNER, T0) == .Some(max - 1) // the 19th
+        let (a, b) = (take_mail(db, OWNER, T0), take_mail(db, OWNER, T0))
+        assert (a, b) == (.Some(max), .None) // two at the last place: one mail
+    }
+}
+
+/// Goal: a request is gone from its owner's notices once 30 days pass,
+/// and asking after is a new request (FIN-512). Method: kept at T0, its
+/// notice read a moment before its end and at it.
+test "a request runs out after thirty days" {
+    provide { rusqlite.Raw } {
+        let db = registry()
+        signs_in(db, "npub1bea", "bea@example.com")
+        keep(db, NAME, "npub1bea", OWNER, T0)
+        let end = expires(T0)
+        assert end - T0 == 30 * DAY_MS
+        sweep(db, end - 1)
+        assert noticed(db, OWNER, end - 1) == [("$NAME", "npub1bea")]
+        assert noticed(db, OWNER, end) == [] // not told at its end, swept or not
+        sweep(db, end)
+        let kept = kept_life(db)
+        assert kept == .None // gone: asking again is a new request
+    }
+}
+
+/// Goal: a dismissed request leaves its owner's notices, keeps the same
+/// person asking again quiet for 7 days, and then goes, so asking again
+/// is a new request its owner hears (FIN-512). Method: dismissed at T1,
+/// read at its quiet's edges.
+test "a dismissed request is quiet seven days then asks anew" {
+    provide { rusqlite.Raw } {
+        let db = registry()
+        signs_in(db, "npub1bea", "bea@example.com")
+        keep(db, NAME, "npub1bea", OWNER, T0)
+        let t1 = T0 + DAY_MS
+        assert n(db, WAITS, sql.row([sql.of(NAME), sql.of("npub1bea"), sql.of(OWNER)])) == 1
+        assert n(db, WAITS, sql.row([sql.of(NAME), sql.of("npub1bea"), sql.of("npub1stranger")])) == 0 // only its owner's to dismiss
+        let _ = run(db, DISMISS, sql.row([sql.of(t1), sql.of(quiet_until(t1)), sql.of(NAME), sql.of("npub1bea"), sql.of(OWNER)]))
+        assert n(db, WAITS, sql.row([sql.of(NAME), sql.of("npub1bea"), sql.of(OWNER)])) == 0 // dismissed again: none waits (404)
+        assert noticed(db, OWNER, t1) == [] // out of their notices
+        let quiet = quiet_until(t1)
+        assert quiet - t1 == 7 * DAY_MS
+        sweep(db, quiet - 1)
+        let kept = kept_life(db)
+        assert kept == .Some(LIFE) // asked again in its quiet: kept, so its owner is told nothing
+        sweep(db, quiet)
+        let kept = kept_life(db)
+        assert kept == .None // after it: gone, and asking again is heard anew
+    }
+}
+
+/// Goal: wiping the requester takes their requests and their counts,
+/// and wiping an owner takes the requests to them and theirs; no one
+/// else's goes (FIN-512). Method: the wipe's statements on a registry
+/// holding each kind of row.
+test "a wipe takes a persons requests those to them and their counts" {
+    provide { rusqlite.Raw } {
+        let db = registry()
+        keep(db, NAME, "npub1bea", OWNER, T0)
+        keep(db, "barn--k3x9", "npub1bea", "npub1other", T0)
+        keep(db, NAME, "npub1cy", OWNER, T0)
+        keep(db, "barn--k3x9", "npub1cy", "npub1other", T0)
+        let _ = run(db, COUNT_ASKED, sql.row([sql.of("npub1bea"), sql.of(day(T0))]))
+        db.execute(COUNT_ASKED, sql.row([sql.of("npub1cy"), sql.of(day(T0))]))?
+        let _ = base.must(take_mail(db, OWNER, T0), "it is there")
+        let _ = base.must(take_mail(db, "npub1other", T0), "it is there")
+        for q in WIPE {
+            let _ = run(db, q, sql.row([sql.of("npub1bea")]))
+        }
+        assert rows(db) == ["barn--k3x9 npub1cy", "garden--k3x9 npub1cy", "npub1cy asked", "npub1other mailed", "npub1owner mailed"] // the requester's requests and count go
+        for q in WIPE {
+            let _ = run(db, q, sql.row([sql.of(OWNER)]))
+        }
+        assert rows(db) == ["barn--k3x9 npub1cy", "npub1cy asked", "npub1other mailed"] // the owner's requests to them and their count go
+    }
+}
+
+/// Goal: an invite to a requester's email answers their request alone,
+/// and a fragment's end takes all of its; each names the owner to tell.
+test "an invite answers its persons request and an end all of them" {
+    provide { rusqlite.Raw } {
+        let db = registry()
+        signs_in(db, "npub1bea", "bea@example.com")
+        signs_in(db, "npub1cy", "cy@example.com")
+        keep(db, NAME, "npub1bea", OWNER, T0)
+        keep(db, NAME, "npub1cy", OWNER, T0)
+        let owners = texts(db, MET_BY, sql.row([sql.of(NAME), sql.of("bea@example.com")]))
+        assert owners == [OWNER]
+        assert noticed(db, OWNER, T0) == [("$NAME", "npub1cy")]
+        let owners = texts(db, ENDED, sql.row([sql.of(NAME), sql.of(LIFE)]))
+        assert owners == [OWNER]
+        assert n(db, WAITING, sql.row([sql.of(NAME)])) == 0
+    }
+}
+
+/// Goal: a life's end takes its own requests and never those of the
+/// life made since under its name, however late it reaches the
+/// registry; and a request from the new life ends the earlier life's
+/// left behind (its end never heard), so neither owner is told of the
+/// other's (Codex on #1287). Method: requests of two lives of one name,
+/// each statement in either order.
+test "a lifes end takes its own requests and a new life the rest" {
+    provide { rusqlite.Raw } {
+        let db = registry()
+        let (old, new) = ("npub1old", "npub1new")
+        keep_of(db, "npub1bea", old, OWNER)
+        keep_of(db, "npub1cy", new, "npub1newowner")
+        let gone = texts(db, ENDED, sql.row([sql.of(NAME), sql.of(old)]))
+        assert gone == [OWNER] // the ended life's request goes, told its owner
+        assert n(db, WAITING, sql.row([sql.of(NAME)])) == 1 // the new life's stays, its end late or not
+
+        keep_of(db, "npub1bea", old, OWNER)
+        let gone = texts(db, EARLIER, sql.row([sql.of(NAME), sql.of(new)]))
+        assert gone == [OWNER] // a request from the new life ends the earlier life's, told its owner
+        let kept = texts(db, "SELECT requester FROM access_asks", [])
+        assert kept == ["npub1cy"]
+    }
+}

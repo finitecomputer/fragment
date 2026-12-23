@@ -1,0 +1,138 @@
+namespace fragment.devstack.containers
+
+priv const ID_A: str = "d9414676ec33b9ed42256fb85b1fb55740ed83efa7779aea713d7c2541a0e5c0"
+priv const ID_B: str = "f86d64ac5f75693b8b0cd8b06698baccabcba78faab43b8e06678409255a22ef"
+
+/// The rule's packets, as the sidecar image's iptables (1.8.11,
+/// nf_tables) lists them; none from a listing without it.
+test "the public dns rule counts what it dropped" {
+    let listing = "Chain OUTPUT (policy ACCEPT 0 packets, 0 bytes)\n    pkts      bytes target     prot opt in     out     source               destination         \n      12      744 DROP       udp  --  *      *       0.0.0.0/0            0.0.0.0/0            udp dpt:53 mark match 0x64\n"
+    assert dropped_packets(listing) == .Some(12)
+    assert dropped_packets(listing.replace("12      744", "0        0")) == .Some(0)
+    assert dropped_packets("Chain OUTPUT (policy ACCEPT 0 packets, 0 bytes)\n    pkts      bytes target     prot opt in     out     source               destination\n") == .None
+}
+
+priv fn name(id: str) -> str {
+    "workerd-fragment-Computer-$id"
+}
+
+priv fn row(name: str, label: str) -> (str, str) {
+    ("$name", "$label")
+}
+
+/// Goal: a project's images go by every tag a node's boot gave them,
+/// and by ID only when they have none, each counted once. Valid: an
+/// image tagged at two boots, and one left untagged. Invalid: an
+/// untagged image's `<none>:<none>`, which names nothing, removed by
+/// name; a line that is no listing's.
+test "a projects images go by their tags or their id" {
+    let listing = "sha256:aa\tcloudflare-dev/computer-stub-1:b1\nsha256:aa\tcloudflare-dev/computer-stub-1:b2\nsha256:bb\t<none>:<none>\nsha256:cc\tcloudflare-dev/computer-stub-1:<none>\nnot a listing's line\n"
+    let (refs, images) = image_refs(listing)
+    assert refs == ["cloudflare-dev/computer-stub-1:b1", "cloudflare-dev/computer-stub-1:b2", "sha256:bb", "sha256:cc"]
+    assert images == 3
+    let (none, images) = image_refs("")
+    assert none.is_empty() && images == 0
+}
+
+/// The label goes on the final stage, after the image's own text,
+/// which is kept whole; quoted, so a path with spaces stays one value.
+test "a dockerfile gets the projects label last" {
+    let text = "FROM scratch AS a\nRUN true\nFROM a\nENTRYPOINT [\"/x\"]"
+    let out = labeled_dockerfile(text, "/w t/target/e2e/abc/cell")
+    assert out.starts_with(text)
+    assert out.ends_with("\nLABEL dev.fragment.project=\"/w t/target/e2e/abc/cell\"\n")
+    assert std.text.split(out, "LABEL").len() == 2
+    // a text ending in a newline gets no blank line before the comment
+    assert !labeled_dockerfile("FROM scratch\n", "/p").contains("\n\n")
+}
+
+test "a continued last line is refused" {
+    provide { std.test.TrapChild } { std.test.expect_trap({ => let _ = labeled_dockerfile("FROM scratch\nRUN true \\\n", "/p") }) }
+}
+
+/// A path a Dockerfile would read as syntax is refused, not escaped.
+test "a label is a plain path" {
+    provide { os.Host } {
+        assert (try project_label("/a/b c/cell")).is_ok()
+        for bad in ["/a/$$HOME/cell", "/a/\"q\"/cell", "/a/b\\c", "/a/b\nc"] {
+            assert (try project_label(bad)).is_err() // {bad:?}
+        }
+    }
+}
+
+test "object ids are the namespaces object files" {
+    assert object_id("$ID_A.sqlite") == .Some(ID_A)
+    for not in ["metadata.sqlite", "$ID_A.sqlite-wal", "$ID_A.sqlite-shm", "${ID_A[1..]}.sqlite", "${std.text.upper(ID_A)}.sqlite"] {
+        assert object_id(not) == .None // {not}
+    }
+}
+
+/// The project's state names two computers: both containers, each
+/// labeled for it, go, as does the sidecar of one whose container
+/// wrangler's teardown removed already. Another project's container is
+/// never named, and stays, whatever its label.
+test "a project removes its own containers and sidecars" {
+    let names: Vec<str> = [name(ID_A), "${name(ID_A)}-proxy", name(ID_B), "${name(ID_B)}-proxy"]
+    let names = sorted.Set.of(move names)
+    let listing = [
+        row(name(ID_A), "/p"),
+        row("${name(ID_A)}-proxy", ""),
+        // ID_B's container is gone; its sidecar is left over
+        row("${name(ID_B)}-proxy", ""),
+        row("workerd-fragment-Computer-0000000000000000000000000000000000000000000000000000000000000000", "/other"),
+        row("workerd-fragment-Computer-0000000000000000000000000000000000000000000000000000000000000000-proxy", ""),
+        row("minio-ci", ""),
+    ]
+    let doomed = doomed(listing, names, "/p")
+    assert doomed == [name(ID_A), "${name(ID_A)}-proxy", "${name(ID_B)}-proxy"]
+}
+
+/// An object whose id another project's state shares (an id from a
+/// fixed name): that project's container, labeled for it or for none,
+/// is not this project's, nor is its sidecar.
+test "a shared id with another projects container is left" {
+    let names: Vec<str> = [name(ID_A), "${name(ID_A)}-proxy"]
+    let names = sorted.Set.of(move names)
+    for other in ["/other", ""] {
+        let listing = [row(name(ID_A), other), row("${name(ID_A)}-proxy", "")]
+        assert doomed(listing, names, "/p").is_empty() // labeled {other:?}
+    }
+}
+
+/// The images of a config point at the project's own Dockerfiles,
+/// labeled for it; their contexts and build variables are unchanged.
+test "scoping points each image at the projects dockerfile" {
+    provide { os.Host } {
+        let root = paths.join(os.temp_dir(), "devstack-scope-${os.pid()}")
+        let _ = try files.remove_dir_all(root)
+        let project = paths.join(root, "cell")
+        files.create_dir_all(project)?
+        let source = paths.join(root, "Dockerfile")
+        files.write_text(source, "FROM scratch\n")?
+        let config = js.obj([
+            ("containers", js.list([js.obj([
+                ("class_name", js.text("Computer")),
+                ("images", js.obj([
+                    ("stub", js.obj([("dockerfile", js.text(source)), ("build_context", js.text(root))])),
+                    ("stub-next", js.obj([("dockerfile", js.text(source)), ("build_context", js.text(root)), ("build_vars", js.obj([("V", js.text("2"))]))])),
+                ])),
+            ])])),
+        ])
+        scope_images(mut config, project)?
+        let images = js.at(js.nth(js.at(config, "containers"), 0), "images")
+        for (image, file) in [("stub", "stub.Dockerfile"), ("stub-next", "stub-next.Dockerfile")] {
+            let entry = js.at(images, image)
+            let own = paths.join(images_dir(project), file)
+            assert js.at(entry, "dockerfile") == js.text(own)
+            assert js.at(entry, "build_context") == js.text(root)
+            assert files.read_to_string(own)? == labeled_dockerfile("FROM scratch\n", project_label(project)?)
+        }
+        assert js.at(js.at(js.at(images, "stub-next"), "build_vars"), "V") == js.text("2")
+        // a registry image cannot be labeled: refused, not passed through
+        let pulled = js.obj([
+            ("containers", js.list([js.obj([("images", js.obj([("x", js.obj([("image", js.text("docker.io/x:1"))]))]))])])),
+        ])
+        assert (try scope_images(mut pulled, project)).is_err()
+        files.remove_dir_all(root)?
+    }
+}

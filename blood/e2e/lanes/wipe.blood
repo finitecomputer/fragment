@@ -1,0 +1,491 @@
+/// An operator's wipe of a person (docs/api.md, Operators), the whole round
+/// trip: a person, an agent and its computer (the stub
+/// locally, the deployment's own image hosted), a saved `/data`, an app, a
+/// picture, a membership in someone else's fragment, and a CLI key; the
+/// dry run, which changes nothing; the refusals; the person made as p5's
+/// were (2026-10-08): their list and their agent's from before a list's
+/// table named the channels searched, so they refuse every change, and
+/// (locally) their app's repo named as before repos were their owner's; a
+/// wipe stopped after its first step (the person locked meanwhile, locally
+/// across a node's crash, a code.storage refusal its report names, and an
+/// outage), then finished from the CLI with an operator key no one holds,
+/// never waiting on the lists it empties; and the same sign-in again, a new
+/// person (a new identity, named by a new key), and a new agent and
+/// computer start empty, the agent's repo a fresh one under the same name.
+///
+/// The wipe takes only what was the person's: the other person's fragment
+/// keeps itself and its other members (an agent of theirs among them), and
+/// loses only the wiped person's and their agent's memberships.
+namespace fragment.e2e.lanes.wipe
+
+/// A stub's start, its restore, and its bridge's first follow (computers.rs).
+priv const WAKE: u64 = os.secs(90)
+/// A first start on a preview pulls the deployment's image and boots it.
+priv const HOSTED_WAKE: u64 = os.secs(300)
+priv const PNG: [u8; 24] = b"\x89PNG\r\n\x1a\n-a-wiped-picture"
+
+/// The operator key's file, as `fragment operator key` writes one: its
+/// secret's 64 hex, readable by its owner only.
+pub fn key_file(s: fragment.e2e.Suite, keys: fragment.nip98.Keys) -> str needs { e2e.All } fails { base.Oops } {
+    let dir = s.dir("wipe-operator")?
+    let path = paths.join(dir, "operator.key")
+    files.write_text(path, "${keys.secret_hex()}\n") catch { e => fail base.oops("$e") }
+    {
+        files.set_mode(path, 0o600) catch { e => fail base.oops("$e") }
+    }
+    path
+}
+
+/// The `data` of `fragment operator wipe …` signed with the operator key's
+/// file, or why it failed.
+pub fn cli_wipe(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, file: str, args: [str]) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let home = s.dir("wipe-cli")?
+    let path = "${file.clone()}"
+    let all: Vec<str> = ["operator", "wipe"]
+    for arg in args {
+        all.push(arg.clone())
+    }
+    all.push("--key-file")
+    all.push(path)
+    all.push("--json")
+    s.cli_json(api, home, all)?
+}
+
+/// A wipe's call (`POST /api/people/{person}/wipe`), signed by `keys`.
+priv fn wipe_call(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, person: str, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "POST", "/api/people/$person/wipe", .Some(body.clone()))?
+}
+
+/// The dry run, signed by `keys`.
+priv fn dry_run(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, person: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "GET", "/api/people/$person/wipe", .None)?
+}
+
+priv fn names(v: std.json.Value) -> Vec<str> {
+    (js.array(js.at(v, "names")).map({ move l => seq.filter_map(l, { n => n.as_str().map({ move x => "$x" }) }) }) ?? std.Default.default())
+}
+
+/// locally: code.storage refuses every repo delete (a key without the
+/// right): the cleanup holds each at its first refusal, and the report
+/// names each fragment, what it has left, and why, never an endless
+/// "still cleaning"
+priv const REFUSED_DELETES: [str; 2] = [
+    "a repo delete code.storage refuses holds the cleanup, and the report says so: each fragment held, its repo left, the 403",
+    "the ended life says the same (the `ended` lever): its repo held, its lists told or never waited on",
+]
+
+priv fn wipe_wrote(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, chat_name: str, agent_id: str) -> Option<str> needs { e2e.All } {
+    seq.filter_map(fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, paul, chat_name, "chat"), agent_id), { r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) }).find({ t => t.starts_with("wrote ") })
+}
+
+priv fn wipe_started(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, chat_name: str, agent_id: str) -> Option<str> needs { e2e.All } {
+    seq.filter_map(fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, paul, chat_name, "chat"), agent_id), { r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) }).find({ t => t.starts_with("vault-ask-started ") })
+}
+
+priv fn wipe_role(shared: str, r: fragment.e2e.api.Reply) -> Option<std.json.Value> {
+    js.array(js.at(r.body, "fragments")).and_then({ move l => l.find({ f => js.at(f, "name") == js.of(shared) }) }).map({ move f => js.at(f, "role").clone() })
+}
+
+priv fn wipe_read(api: fragment.e2e.api.Api, fresh: fragment.nip98.Keys, chat_name: str, fresh_agent: str) -> Option<str> needs { e2e.All } {
+    seq.filter_map(fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, fresh, chat_name, "chat"), fresh_agent), { r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) }).find({ t => t.starts_with("read ") })
+}
+
+pub fn wipe(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("wipe", [fragment.e2e.needs.Need.Computers, fragment.e2e.needs.Need.Operator]) {
+        return
+    }
+    let wiper = s.wiper.clone() ?? fail base.oops("Need::Operator lends an operator key")
+    let file = key_file(s, wiper)?
+    let scripted = !s.hosted()
+    let wake = if scripted { WAKE } else { HOSTED_WAKE }
+
+    // ---- a person, everything of theirs, and someone else (lent no paid
+    // call: the run's spend reads no ledger of theirs once they are wiped)
+    let paul = api.person()?
+    let email = fragment.e2e.api.Api.email_of(paul)
+    let paul_id = api.identity(paul)?
+    let bob = api.person()?
+    let bob_id = api.identity(bob)?
+    // bob's own agent (a CLI's), in bob's fragment and in paul's app
+    let bob_agent = e2e.key()
+    let proof = bob_agent.proof("POST", "${api.base}/api/identities", bob.pubkey_hex(), fragment.e2e.api.now_s())
+    let r = api.signed(bob, "POST", "/api/identities", .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(proof))])))?
+    let bob_agent_id = "${(js.at(r.body, "id").as_str() ?? "")}"
+    s.ok("someone else, with an agent of theirs", r.status == 200 && fragment.core.npub.is_identity(bob_agent_id), r)
+    let shared = s.named(api, bob, "shared")?
+    s.create(api, bob, shared)?
+
+    let r = api.signed(paul, "POST", "/api/computers", .Some(js.obj([])))?
+    let computer = "${(js.at(r.body, "computer").as_str() ?? "")}"
+    let agent_name = s.named(api, paul, "juniper")?
+    let agent = s.create(api, paul, agent_name)?
+    s.commit(agent, [("fragment.json", .Some(fragment.e2e.lanes.computers.AGENT_JSON.to_vec())), ("SOUL.md", .Some(b"the old soul\n"))])?
+    s.deploy(agent)?
+    fragment.e2e.lanes.computers.members_only(api, paul, agent_name)?
+    let r = api.signed(paul, "PUT", "/api/computers/$computer/agents/$agent_name", .Some(js.obj([])))?
+    let agent_id = "${(js.at(js.nth(js.at(r.body, "agents"), 0), "identity").as_str() ?? "")}"
+    let chat_name = s.named(api, paul, "chat")?
+    let chat = s.create(api, paul, chat_name)?
+    s.commit(chat, [("fragment.json", .Some(fragment.e2e.lanes.computers.CHAT_JSON.to_vec()))])?
+    s.deploy(chat)?
+    api.signed(paul, "PUT", "/api/f/$chat_name/members/$agent_id", .Some(js.obj([("role", js.text("editor"))])))?
+    let woke = s.eventually(wake, { => fragment.e2e.lanes.computers.phase(api, paul, computer) == "awake" })
+    s.ok("the person has a computer, awake, running their agent", woke && fragment.core.npub.is_identity(agent_id), fragment.e2e.lanes.computers.phase(api, paul, computer))
+    if scripted {
+        // the stub's scripted runtime writes a file under its /data
+        let said = api.signed(paul, "POST", "/api/f/$chat_name/channels/chat", .Some(js.obj([("id", js.text("w1")), ("body", js.obj([("text", js.text("write notes/keep.txt kept by the old person"))]))])))?
+        let answered = said.status == 200 && s.eventually(wake, { => wipe_wrote(api, paul, chat_name, agent_id).is_some() })
+        s.ok("its agent writes into its /data", answered && wipe_wrote(api, paul, chat_name, agent_id) == .Some("wrote notes/keep.txt"), "$said ${e2e.debug(wipe_wrote(api, paul, chat_name, agent_id))}")
+    } else {
+        s.skip("its agent writes into its /data", "it needs the stub's scripted runtime: the deployment's own image keeps its own state in /data")
+    }
+    e2e.sleep(fragment.e2e.lanes.computers.QUEUE_DRAIN)
+    let slept = api.signed(paul, "POST", "/api/computers/$computer/sleep", .Some(js.obj([])))?
+    let saved = fragment.e2e.lanes.computers.newest_save(api, computer)
+    s.ok("put to sleep, its /data is saved (R2)", js.at(slept.body, "phase") == js.text("asleep") && (js.array(js.at(saved, "records")) is .Some(r) && !r.is_empty()), "$slept / ${std.json.encode(saved)}")
+    let app_name = s.named(api, paul, "app")?
+    let app = s.create(api, paul, app_name)?
+    s.commit(app, [("index.html", .Some(b"<p>the old app</p>\n"))])?
+    s.deploy(app)?
+    let r = api.call(fragment.e2e.api.Call { method: "PUT", url: "${api.base}/api/identities/me/picture", body: .Some(PNG.to_vec()), keys: .Some(paul.clone()), ..fragment.e2e.api.Call.default() })?
+    s.ok("a picture", r.status == 200, r)
+    // a seat an operator comped them, in an org of their own (docs/billing.md)
+    let org: Option<str> = if s.hosted() {
+        .None
+    } else {
+        let op_session = api.sign_in("operator@e2e.test")?
+        let _ = (try api.approve(op_session, s.operator))
+        let r = api.signed(s.operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(email)), ("kind", js.text("seat"))])))?
+        s.ok("a comped seat, in an org of their own", r.status == 200 && js.at(js.at(r.body, "seat"), "person") == js.of(paul_id), r)
+        js.at(js.at(r.body, "org"), "id").as_str().map({ move x => "$x" })
+    }
+    // their memberships elsewhere, and someone else's agent in theirs
+    let joined = [
+        api.share(shared, paul_id, "editor")?,
+        api.share(shared, agent_id, "viewer")?,
+        api.signed(bob, "PUT", "/api/f/$shared/members/$bob_agent_id", .Some(js.obj([("role", js.text("viewer"))])))?,
+        api.share(app_name, bob_agent_id, "viewer")?,
+    ]
+    s.ok("they and their agent are in someone else's fragment, and that one's agent in their app", joined.all({ r => r.status == 200 }), js.of([r.status for r in joined]))
+    let ours = [agent_name.clone(), chat_name.clone(), app_name.clone()]
+    let repos: Vec<str> = ["${(js.at(c, "repo").as_str() ?? "")}" for c in [agent, chat, app]]
+
+    // a secret in their Vault (FIN-466), which the wipe empties
+    let sentinel = "wipe-vault-${e2e.key().pubkey_hex()[..20]}"
+    let r = api.signed(paul, "PUT", "/api/vault/linear", .Some(js.obj([
+        ("value", js.of(sentinel)),
+        ("hosts", js.list([js.text("api.linear.app")])),
+        ("agents", js.list([js.of(agent_name)])),
+    ])))?
+    s.ok("a secret in their vault", r.status == 200, r)
+    // and an ask of their agent's, waiting on them (FIN-477): kept beside
+    // the Vault's tables (docs/secrets.md, "An agent asks"), which the wipe
+    // deletes too, so their Vault holds nothing after it (below)
+    if scripted {
+        let said = api.signed(paul, "POST", "/api/f/$chat_name/channels/chat", .Some(js.obj([
+            ("id", js.text("w-ask")),
+            ("body", js.obj([("text", js.text("vault-ask-nowait wiped-ask api.github.com Read the shop's repos"))])),
+        ])))?
+        let asked = said.status == 200 && s.eventually(wake, { => wipe_started(api, paul, chat_name, agent_id).is_some() })
+        let card = api.signed(paul, "GET", "/api/notices?field=1", .None)?
+        let waits = (js.array(js.at(card.body, "notices")) is .Some(l) && l.any({ n => (js.at(n, "title").as_str() is .Some(t) && t.contains("wiped-ask")) }))
+        s.ok("an ask of their agent's waits on them, its card in their notices", asked && waits, "${base.quoted_some(wipe_started(api, paul, chat_name, agent_id))} $card")
+    }
+
+    // ---- the dry run: what a wipe deletes, and nothing changes
+    let dry = (try cli_wipe(s, api, file, [email.clone(), "--dry-run"]))
+    let d = match dry {
+        .Ok(v) => v.clone(),
+        .Err(_) => std.json.Value.Null,
+    }
+    let f = js.at(d, "found")
+    let owned = names(js.at(f, "fragments"))
+    let elsewhere = names(js.at(f, "memberships"))
+    s.ok(
+        "the dry run names the person, their agent, fragments, memberships elsewhere, keys, sessions, sign-in, picture, computer and ledger, and (locally) their org of one, which ends with them, nothing of it billed",
+        js.at(d, "identity") == js.of(paul_id)
+            && !(org is .Some(o) && !(js.array(js.at(f, "orgs")).map({ move x => x.len() }) == .Some(1) && js.at(js.nth(js.at(f, "orgs"), 0), "org") == js.of(o) && js.at(js.nth(js.at(f, "orgs"), 0), "ends") == js.yes(true) && js.at(js.nth(js.at(f, "orgs"), 0), "cancels") == js.yes(false)))
+            && js.at(d, "state") == js.text("live")
+            && js.at(d, "done") == js.yes(false)
+            && ours.all({ n => owned.contains(n) })
+            && js.at(js.at(f, "fragments"), "count") == js.of(ours.len())
+            && elsewhere.any({ m => m.starts_with("$shared (editor, $paul_id)") })
+            && elsewhere.any({ m => m.starts_with("$shared (viewer, $agent_id)") })
+            && js.at(f, "agents") == js.list([js.of(agent_id)])
+            && (js.at(f, "keys").as_u64() is .Some(k) && k >= 2)
+            && (js.at(f, "sessions").as_u64() is .Some(n) && n >= 1)
+            && js.at(f, "signIns") == js.of(1i64)
+            && js.at(f, "pictures") == js.of(1i64)
+            && js.at(js.at(f, "computer"), "computer") == js.of(computer)
+            && (js.at(js.at(f, "computer"), "saves").as_u64() is .Some(n) && n >= 1)
+            && (js.at(js.at(f, "computer"), "backups").as_u64() is .Some(n) && n >= 1)
+            && js.at(f, "ledger") == js.yes(true)
+            && js.at(f, "vault") == js.yes(true)
+            && !e2e.debug(dry).contains(sentinel),
+        e2e.debug(dry),
+    )
+    let me = api.signed(paul, "GET", "/api/identities/me", .None)?
+    let app_status = api.status(paul, app_name)?
+    s.ok("the dry run changed nothing", me.status == 200 && js.at(me.body, "email") == js.of(email) && app_status.status == 200, "$me $app_status")
+
+    // ---- refusals, each changing nothing
+    let not_operator = [dry_run(api, bob, email)?, wipe_call(api, bob, email, js.obj([("confirm", js.of(paul_id))]))?]
+    s.ok("someone not an operator is refused (403)", not_operator.all({ r => r.status == 403 }), js.of(["$r" for r in not_operator]))
+    let r = api.unsigned("GET", "/api/people/$email/wipe", .None)?
+    s.ok("unsigned is 401", r.status == 401, r)
+    let r = wipe_call(api, wiper, email, js.obj([("confirm", js.of(bob_id))]))?
+    s.ok("a wipe confirmed for someone else is refused (409)", r.status == 409 && r.message().contains("dry run"), r)
+    let r = wipe_call(api, wiper, email, js.obj([]))?
+    s.ok("a wipe with no confirmation is refused (400)", r.status == 400, r)
+    // a Vault wiped by a release from before asks (a rollback's): that
+    // release remakes its tables but never reads the asks kept beside them,
+    // so it leaves them; this release's next touch deletes them
+    if scripted {
+        let r = fragment.e2e.lanes.computers.lever_with(api, computer, js.obj([("op", js.text("vault-wipe-as-before"))]))?
+        let after_old = dry_run(api, wiper, email)?
+        s.ok(
+            "a Vault wiped by a release from before asks keeps its ask, and this release's next touch deletes it: the dry run finds the Vault holds nothing",
+            r.status == 200 && (js.at(r.body, "asksLeft").as_u64() is .Some(n) && n >= 1) && after_old.status == 200 && js.at(js.at(after_old.body, "found"), "vault") == js.yes(false),
+            "$r $after_old",
+        )
+    }
+    let r = dry_run(api, wiper, agent_id)?
+    s.ok("an agent is wiped with its person, never alone (400)", r.status == 400 && r.message().contains("agent"), r)
+    let r = dry_run(api, wiper, "nobody-here@e2e.test")?
+    s.ok("no one by that email is 404", r.status == 404, r)
+    let r = dry_run(api, wiper, "nobody-here")?
+    s.ok("neither an email nor an identity is 400", r.status == 400, r)
+    let me = api.signed(paul, "GET", "/api/identities/me", .None)?
+    s.ok("and the person is as they were", me.status == 200, me)
+
+    // ---- made as p5's were (2026-10-08): their list and their agent's
+    // from before a list's table named the channels searched (#186, its
+    // migration gone with #197), so every newer change to them is refused,
+    // the ended fragments' changes included; and (locally) their app's
+    // repo named as before repos were their owner's. Their wipe still
+    // finishes: it never waits on the lists it empties
+    let made_old: Vec<fragment.e2e.api.Reply> = []
+    for who in [paul_id.clone(), agent_id.clone()] {
+        made_old.push(api.unsigned("POST", "/api/test/list", .Some(js.obj([("identity", js.of(who)), ("op", js.text("before-searched"))])))?)
+    }
+    s.ok(
+        "their list and their agent's are lists from before `searched` (a lever)",
+        made_old.all({ r => r.status == 200 && (js.array(js.at(r.body, "columns")) is .Some(c) && !c.contains(js.text("searched"))) }),
+        js.of(made_old.map({ r => "$r" })),
+    )
+    let r = api.signed(bob, "PUT", "/api/f/$shared/members/$paul_id", .Some(js.obj([("role", js.text("viewer"))])))?
+    let theirs_now = api.signed(paul, "GET", "/api/fragments", .None)?
+    s.ok(
+        "such a list takes no change (their role elsewhere changed, their list still says the old one), as on p5",
+        r.status == 200 && wipe_role(shared, theirs_now) == .Some(js.text("editor")),
+        "$r / $theirs_now",
+    )
+    if scripted {
+        // the repo a fragment made before 2026-10-07 kept: named as the
+        // fragment's host was, without its owner
+        let old = app_name.clone()
+        // the lever names the fragment's own old name alone: naming another
+        // fragment's repo, its end would delete that one
+        let other = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(app_name)), ("op", js.text("repo")), ("repo", js.of(repos[0]))])))?
+        s.ok("the lever refuses another fragment's repo (400): it names only this fragment's own old name", other.status == 400, other)
+        s.seed_repo(old, [("index.html", b"<p>the old app</p>\n")])?
+        let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(app_name)), ("op", js.text("repo")), ("repo", js.of(old))])))?
+        s.ok("their app's repo is one named as before repos were their owner's (a lever)", r.status == 200 && js.at(r.body, "repo") == js.of(old), r)
+        repos[2] = old
+    } else {
+        s.skip("their app's repo is one named as before repos were their owner's (a lever)", "it seeds the old repo at code.storage, the fake's")
+    }
+
+    // ---- a wipe stopped after one step: the person is locked meanwhile
+    let r = wipe_call(api, wiper, email, js.obj([("confirm", js.of(paul_id)), ("steps", js.of(1i64))]))?
+    s.ok(
+        "one step (its computer), and it stops: the person is being wiped",
+        r.status == 200 && js.at(r.body, "state") == js.text("wiping") && js.at(r.body, "next") == js.text("fragments") && js.at(js.nth(js.at(r.body, "ran"), 0), "step") == js.text("computer") && js.at(js.nth(js.at(r.body, "ran"), 0), "done") == js.yes(true),
+        r,
+    )
+    let me = api.signed(paul, "GET", "/api/identities/me", .None)?
+    s.ok("their CLI key is no one's at once (401)", me.status == 401, me)
+    let signed_in = (try api.sign_in(email))
+    s.ok("their sign-in signs in no one while it runs", signed_in.is_err(), e2e.debug(signed_in))
+    let r = api.signed(bob, "PUT", "/api/f/$shared/members/$agent_id", .Some(js.obj([("role", js.text("editor"))])))?
+    s.ok("no one adds them or their agent to a fragment while it runs", r.status == 404, r)
+    let r = fragment.e2e.lanes.computers.lever(api, computer, "saves")?
+    s.ok("their computer is no computer from its step", r.status == 404, r)
+
+    // locally: the node crashes between two calls, code.storage refuses
+    // the repo deletes for a call, then fails the next one: the wipe goes
+    // on, and finishes
+    let api = match scripted {
+        true => {
+            s.crash()?
+            s.start(false)?
+        }
+        false => api.clone(),
+    }
+
+    api.wiped(paul_id)
+    // the refusals and the outage are the code.storage fake's levers
+    let refusals = scripted && s.store_levers()
+    if scripted && !refusals {
+        for label in REFUSED_DELETES {
+            s.skip_lever(label, "refused and failed repo deletes")
+        }
+    }
+    if refusals {
+        s.fake()?.refuse_repo_deletes(true)
+        let r = wipe_call(api, wiper, email, js.obj([("confirm", js.of(paul_id))]))?
+        let cleanup = (js.array(js.at(r.body, "ran")).and_then({ move l => l.find({ x => js.at(x, "step") == js.text("cleanup") }) }) ?? std.json.Value.Null)
+        let cleaning = (js.items(js.at(cleanup, "cleaning")))
+        let named: Vec<str> = seq.filter_map(cleaning, { c => js.at(c, "fragment").as_str() })
+        s.ok(
+            REFUSED_DELETES[0],
+            r.status == 200
+                && js.at(r.body, "next") == js.text("cleanup")
+                && js.at(cleanup, "done") == js.yes(false)
+                && (js.at(cleanup, "note").as_str() is .Some(n) && n.starts_with("failed:") && n.contains("403"))
+                && ours.all({ n => named.contains(n) })
+                && cleaning.all({ c => js.at(c, "held") == js.yes(true) && js.at(c, "repo") == js.yes(true) && js.at(c, "lists") == js.of(0i64) && js.at(c, "stored") == js.yes(false) && (js.at(c, "error").as_str() is .Some(e) && e.starts_with("repo: ") && e.contains("403")) }),
+            r,
+        )
+        let ended = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(app_name)), ("op", js.text("ended"))])))?
+        let life = js.nth(js.at(ended.body, "ended"), 0)
+        s.ok(
+            REFUSED_DELETES[1],
+            js.at(life, "repos") == js.of(1i64) && js.at(life, "lists") == js.of(0i64) && js.at(life, "held") == js.yes(true) && (js.at(life, "error").as_str() is .Some(e) && e.contains("403")),
+            ended,
+        )
+        s.fake()?.refuse_repo_deletes(false)
+        s.fake()?.fail_repo_deletes(1)
+    }
+
+    // ---- the wipe, from the CLI, with an operator key no one holds
+    let wiped = (try cli_wipe(s, api, file, [email.clone(), "--yes"]))
+    let w = match wiped {
+        .Ok(v) => v.clone(),
+        .Err(_) => std.json.Value.Null,
+    }
+    // locally the outage holds one repo's delete back a call or more: the
+    // cleanup waits for it, and the CLI calls until it is done
+    let calls_min = if refusals { 2 } else { 1 }
+    s.ok(
+        "the CLI's wipe goes on where it stopped (through a crash, a refusal and an outage, locally; their lists from before `searched` hold nothing), and finishes with nothing left",
+        js.at(js.at(w, "report"), "done") == js.yes(true) && js.at(js.at(w, "report"), "state") == js.text("wiped") && js.at(js.at(w, "report"), "identity") == js.of(paul_id) && (js.at(w, "calls").as_u64() is .Some(c) && c >= calls_min),
+        e2e.debug(wiped),
+    )
+    let after = dry_run(api, wiper, paul_id)?
+    let empty = js.obj([("count", js.of(0i64)), ("names", js.list([])), ("more", js.yes(false))])
+    let f = js.at(after.body, "found")
+    s.ok(
+        "wiped: nothing of theirs is left (the dry run by identity), their Vault's asks too",
+        after.status == 200
+            && js.at(after.body, "done") == js.yes(true)
+            && js.at(after.body, "email").is_null()
+            && js.at(f, "fragments") == js.of(empty)
+            && js.at(f, "memberships") == js.of(empty)
+            && js.at(f, "keys") == js.of(0i64)
+            && js.at(f, "sessions") == js.of(0i64)
+            && js.at(f, "signIns") == js.of(0i64)
+            && js.at(f, "pictures") == js.of(0i64)
+            && js.at(f, "lists") == js.of(0i64)
+            && js.at(f, "ledger") == js.yes(false)
+            && js.at(f, "vault") == js.yes(false)
+            && js.at(f, "agents") == js.list([])
+            && js.at(js.at(f, "computer"), "saves") == js.of(0i64)
+            && js.at(js.at(f, "computer"), "backups") == js.of(0i64)
+            && js.at(js.at(f, "computer"), "snapshot") == js.yes(false),
+        after,
+    )
+    let again = (try cli_wipe(s, api, file, [paul_id.clone(), "--yes"]))
+    s.ok("a wipe again finds nothing left", (again is .Ok(v) && js.at(js.at(v, "report"), "done") == js.yes(true)), e2e.debug(again))
+    let r = dry_run(api, wiper, email)?
+    s.ok("their email names no one (404)", r.status == 404, r)
+    let cleaned: Vec<(bool, str)> = [s.ended_cleaned(api, n) for n in ours]
+    s.ok("each of their fragments is gone, cleaned up (members' lists, app database, blobs, repo)", cleaned.all({ c => c.0 }), js.of(cleaned.map({ c => c.1.clone() })))
+    if scripted {
+        s.ok("each of their repos is deleted at code.storage", repos.all({ r => s.repo_deleted(r)? }), js.of(repos))
+    } else {
+        s.skip("each of their repos is deleted at code.storage", "it reads code.storage's own record, the fake's: the hosted lane holds no key to it")
+    }
+    let r = fragment.e2e.lanes.computers.lever(api, computer, "saves")?
+    s.ok("their computer is no computer", r.status == 404, r)
+    let members = api.signed(bob, "GET", "/api/f/$shared/members", .None)?
+    let principals: Vec<str> = (js.array(js.at(members.body, "members")).map({ move l => seq.filter_map(l, { m => js.at(m, "principal").as_str().map({ move x => "$x" }) }) }) ?? std.Default.default())
+    s.ok(
+        "someone else's fragment keeps itself and its other members, and loses only theirs",
+        members.status == 200 && principals.len() == 2 && principals.contains(bob_id) && principals.contains(bob_agent_id),
+        members,
+    )
+    let theirs = api.signed(bob_agent, "GET", "/api/fragments", .None)?
+    let listed: Vec<str> = (js.array(js.at(theirs.body, "fragments")).map({ move l => seq.filter_map(l, { f => js.at(f, "name").as_str().map({ move x => "$x" }) }) }) ?? std.Default.default())
+    s.ok("someone else's agent keeps its key and its list, less the wiped app", theirs.status == 200 && listed.contains(shared) && !listed.contains(app_name), theirs)
+    let r = api.signed(bob, "PUT", "/api/f/$shared/members/$agent_id", .Some(js.obj([("role", js.text("viewer"))])))?
+    s.ok("their agent's identity names no one", r.status == 404, r)
+    if org is .Some(org) {
+        let r = api.signed(s.operator, "GET", "/api/admin/orgs/$org", .None)?
+        s.ok("their seat is gone, and the org it left empty", r.status == 404, r)
+    }
+
+    // ---- the same sign-in again: a new person
+    let session = api.sign_in(email)?
+    let fresh = e2e.key()
+    let approved = api.approve(session, fresh)?
+    let me = api.signed(fresh, "GET", "/api/identities/me", .None)?
+    let fresh_id = "${(js.at(me.body, "id").as_str() ?? "")}"
+    s.ok(
+        "the same sign-in is a new person, named by a new key, with the same email and nothing else",
+        approved.status == 200 && me.status == 200 && fragment.core.npub.is_identity(fresh_id) && fresh_id != paul_id && js.at(me.body, "email") == js.of(email) && !(js.array(js.at(me.body, "agents")) is .Some(x) && !x.is_empty()),
+        me,
+    )
+    let ledger = api.signed(fresh, "GET", "/api/ledger", .None)?
+    s.ok("a new ledger, on the deployment's plan for a new person", ledger.status == 200 && js.at(ledger.body, "plan") == js.of(fragment.e2e.DEFAULT_PLAN) && js.at(ledger.body, "fragments") == js.list([]), ledger)
+    let r = api.signed(fresh, "POST", "/api/computers", .Some(js.obj([])))?
+    let fresh_computer = "${(js.at(r.body, "computer").as_str() ?? "")}"
+    s.ok(
+        "a new computer, never saved",
+        r.status == 200 && fresh_computer.starts_with("computer:") && fresh_computer != computer && js.at(r.body, "saves") == js.list([]) && js.at(r.body, "phase") == js.text("asleep"),
+        r,
+    )
+    // the same agent fragment's name: a repo of its own, with nothing old in it
+    let made = api.create(fresh, agent_name)?
+    let fresh_repo = "${(js.at(made.body, "repo").as_str() ?? "")}"
+    let files = api.signed(fresh, "GET", "/api/f/$agent_name/files", .None)?
+    s.ok(
+        "the same agent's name again: a fresh repo, holding nothing of the old one",
+        made.status == 200 && !fresh_repo.is_empty() && !repos.contains(fresh_repo) && js.at(files.body, "files") == js.list([]),
+        "$made $files",
+    )
+    if scripted {
+        let named = ((fragment.core.codestorage.repo_name("", agent_name, (js.at(made.body, "npub").as_str() ?? ""))) ?? std.Default.default())
+        s.ok("its repo is named for its new life", s.repo_url(named)? == .Some(fresh_repo), named)
+    } else {
+        s.skip("its repo is named for its new life", "it reads code.storage's own record, the fake's")
+    }
+    s.owned(made.body, fresh)?
+    s.commit(made.body, [("fragment.json", .Some(fragment.e2e.lanes.computers.AGENT_JSON.to_vec())), ("SOUL.md", .Some(b"a new soul\n"))])?
+    s.deploy(made.body)?
+    let soul = api.signed(fresh, "GET", "/api/f/$agent_name/file?path=SOUL.md", .None)?
+    s.ok("its files are the new person's only", soul.status == 200 && soul.text == "a new soul\n", soul)
+    fragment.e2e.lanes.computers.members_only(api, fresh, agent_name)?
+    let r = api.signed(fresh, "PUT", "/api/computers/$fresh_computer/agents/$agent_name", .Some(js.obj([])))?
+    let fresh_agent = "${(js.at(js.nth(js.at(r.body, "agents"), 0), "identity").as_str() ?? "")}"
+    s.ok("a new agent", r.status == 200 && fragment.core.npub.is_identity(fresh_agent) && fresh_agent != agent_id, r)
+    let made_chat = api.create(fresh, chat_name)?
+    s.owned(made_chat.body, fresh)?
+    s.commit(made_chat.body, [("fragment.json", .Some(fragment.e2e.lanes.computers.CHAT_JSON.to_vec()))])?
+    s.deploy(made_chat.body)?
+    api.signed(fresh, "PUT", "/api/f/$chat_name/members/$fresh_agent", .Some(js.obj([("role", js.text("editor"))])))?
+    let woke = s.eventually(wake, { => fragment.e2e.lanes.computers.phase(api, fresh, fresh_computer) == "awake" })
+    let view = api.signed(fresh, "GET", "/api/computers/$fresh_computer", .None)?
+    s.ok("its computer wakes having restored nothing: an empty /data", woke && js.at(js.at(view.body, "restored"), "from") == js.text("nothing"), view)
+    if scripted {
+        let said = api.signed(fresh, "POST", "/api/f/$chat_name/channels/chat", .Some(js.obj([("id", js.text("w2")), ("body", js.obj([("text", js.text("read notes/keep.txt"))]))])))?
+        let answered = said.status == 200 && s.eventually(wake, { => wipe_read(api, fresh, chat_name, fresh_agent).is_some() })
+        s.ok("the old person's file is in no /data of the new one's", answered && wipe_read(api, fresh, chat_name, fresh_agent) == .Some("read notes/keep.txt: none"), "$said ${e2e.debug(wipe_read(api, fresh, chat_name, fresh_agent))}")
+    } else {
+        s.skip("the old person's file is in no /data of the new one's", "it needs the stub's scripted runtime to read a file back")
+    }
+    e2e.sleep(fragment.e2e.lanes.computers.QUEUE_DRAIN)
+    let r = api.signed(fresh, "POST", "/api/computers/$fresh_computer/sleep", .Some(js.obj([])))?
+    s.ok("and sleeps", js.at(r.body, "phase") == js.text("asleep"), r)
+
+}

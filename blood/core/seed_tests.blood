@@ -1,0 +1,584 @@
+namespace fragment.core.seed
+
+// The machine's table (engineering style §6): every forward step;
+// the steps that cannot happen; each step replayed; and a restart
+// after each step, the rows alone carrying it on to landed.
+// 
+// `World` stands in for the cell and code.storage: the rows the machine
+// reads, and beside them what it never reads (code.storage's `live`,
+// a deleted life's kept with its repo; what is installed; an agent's
+// joined notice in its outbox), each effect carried out on them as the
+// cell does, any of the seed's steps failing as code.storage fails it.
+
+priv const NOW: i64 = 1_000_000
+priv const LIFE: i64 = 999_000
+/// The live a deleted life left at code.storage, its repo kept (#1072).
+priv const OLD_LIVE: str = "old-live"
+/// This life's own deploy.
+priv const NEW_LIVE: str = "new-live"
+/// The seed's steps code.storage answers (the alarm's own lands them).
+priv const SEED_STEPS: [Effect; 3] = [Effect.EnsureRepo, Effect.Commit, Effect.Deploy]
+
+priv fn pending_at(step: Step, release_installed: bool) -> Stage {
+    Stage.Pending { step: step.clone(), release_installed }
+}
+
+priv fn live(sha: str) -> str {
+    "$sha"
+}
+
+/// The rows of a fragment just made, by how.
+priv fn made_rows(making: Making) -> Rows {
+    Rows {
+        now_ms: NOW,
+        claimed_at: .Some(LIFE),
+        created_at: .Some(LIFE),
+        template_pending: making != Making.Plain,
+        repo: making.repo_first(),
+        ..Rows.default()
+    }
+}
+
+/// The cell and code.storage, as far as the machine's making goes.
+priv struct World {
+    priv rows: Rows,
+    /// The seed's steps code.storage fails now.
+    priv down: Vec<Effect>,
+    /// Whether a deploy installs what follows live (else the poll would).
+    priv installs: bool,
+    /// code.storage's `live`: a deleted life's, or this life's deploy.
+    priv remote_live: Option<str>,
+    /// The live commit what is installed was read from.
+    priv installed: Option<str>,
+    /// An agent's joined notice waits in the outbox (a restart keeps it).
+    priv outbox: bool,
+    priv told: u32,
+}
+
+/// How a seed's activation ended: its steps all taken, one that failed,
+/// or cut short (a restart, an eviction) after its persisted steps.
+@derive(Eq)
+priv enum Ran {
+    Done,
+    Failed,
+    Cut,
+}
+
+priv fn World.new(making: Making) -> World {
+    World { rows: made_rows(making), down: [], installs: true, remote_live: .None, installed: .None, outbox: true, told: 0 }
+}
+
+priv fn World.stage(me: World) -> Stage {
+    base.sure((try stage(me.rows)), "rows that agree")
+}
+
+/// The joined outbox's flush (runs_on.rs `flush_joined`): only once
+/// nothing waits, and a notice told goes from the outbox.
+priv fn World.flush_joined(mut me: World) {
+    if me.outbox && !me.stage().joins_wait() {
+        me.told += 1
+        me.outbox = false
+    }
+}
+
+/// A refresh or a poll that pins and installs whatever live is at
+/// code.storage, a deleted life's included (#1072: the cell no
+/// longer does while a template is pending; the machine must not be
+/// fooled if one did).
+priv fn World.refresh(mut me: World) {
+    if me.remote_live.clone() is .Some(live) {
+        me.installed = .Some(live)
+        me.rows.blessed = true
+    }
+}
+
+/// Carries out an effect as the cell does: what happened, none when
+/// code.storage failed it.
+priv fn World.carry(mut me: World, effect: Effect) -> Vec<Event> {
+    if me.down.contains(effect) {
+        return []
+    }
+    match effect {
+        .InstallFromRelease => {
+            me.rows.blessed = true
+            [Event.ReleaseInstalled]
+        }
+        .EnsureRepo => {
+            me.rows.repo = true
+            [Event.RepoMade]
+        }
+        .Commit => {
+            assert me.rows.repo // a commit is to a repo made
+            me.rows.committed = true
+            [Event.Committed]
+        }
+        // live to main's tip: this life's commit on it
+        .Deploy => {
+            assert me.rows.committed // a deploy moves live to a main with this life's template on it
+            me.remote_live = .Some(live(NEW_LIVE))
+            let events: Vec<Event> = [Event.Deployed { live: live(NEW_LIVE) }]
+            if me.installs {
+                me.installed = .Some(live(NEW_LIVE))
+                me.rows.blessed = true
+                events.push(Event.Installed { live: live(NEW_LIVE) })
+            }
+            events
+        }
+        .Land => {
+            me.rows.template_pending = false
+            [Event.Landed]
+        }
+        .FlushIndex | .Arm { .. } => [],
+        .TellJoined => {
+            me.flush_joined()
+            []
+        }
+    }
+}
+
+/// One alarm pass, as on_alarm runs it: its seed (publish.rs
+/// `seed`), then the joined outbox's flush. `budget` is how many
+/// persisted steps this activation lives through: past it, it is
+/// cut short, before the next effect, joined notices included.
+priv fn World.pass(mut me: World, budget: u32) -> Ran {
+    me.seed_by(Event.Alarm, budget)
+}
+
+/// A writer's seed (plane.rs `repo_ready`), then the joined outbox's
+/// flush, as `pass`.
+priv fn World.write(mut me: World, budget: u32) -> Ran {
+    me.seed_by(Event.Write, budget)
+}
+
+/// What seeds a template its making leaves: its writers when the
+/// release runs it (a blessed one), else its alarm's passes.
+priv fn World.seeds(mut me: World, budget: u32) -> Ran {
+    match me.stage().runs_release() {
+        true => me.write(budget),
+        false => me.pass(budget),
+    }
+}
+
+priv fn World.seed_by(mut me: World, by: Event, budget: u32) -> Ran {
+    let ran = me.seed(by, budget)
+    if ran != Ran.Cut {
+        me.flush_joined()
+    }
+    ran
+}
+
+priv fn World.seed(mut me: World, by: Event, budget: u32) -> Ran {
+    let stage = me.stage()
+    if !stage.waits_template() {
+        return Ran.Done
+    }
+    let (_, queue) = base.sure((try step(stage, by)), "in order")
+    let steps = 0u32
+    let left = budget
+    while !queue.is_empty() {
+        if left == 0 {
+            return Ran.Cut
+        }
+        let effect = base.sure((try queue.remove(0)), "not empty")
+        if !effect.is_seed_step() {
+            let _ = me.carry(effect)
+            continue
+        }
+        steps += 1
+        assert steps <= SEED_STEPS_MAX // a seed takes at most {SEED_STEPS_MAX} steps
+        let events = me.carry(effect)
+        left -= 1
+        if events.is_empty() {
+            return Ran.Failed
+        }
+        let want = stage.clone()
+        for event in events {
+            let (next, more) = base.sure((try step(want, event)), "in order")
+            want = next
+            queue.append_cloned(more)
+        }
+        let read = me.stage()
+        assert read.same_step(want) // the rows say the step the machine said, after {effect:?}: {read:?}, not {want:?}
+        // deployed is not installed: the next seed deploys again
+        if (want is .Pending { step: .Deployed { .. }, .. }) {
+            return Ran.Failed
+        }
+        stage = want
+    }
+    Ran.Done
+}
+
+/// Valid: every forward step, one event at a time, from a free name
+/// to landed, and the effects each asks for.
+test "every forward step" {
+    let (s, e) = step(Stage.Free, Event.Claim { at: NOW })?
+    assert (s.clone(), e) == (Stage.Claimed { at: NOW }, [])
+    let (s, e) = step(s, Event.Made { making: Making.SeedsLater, agent: true })?
+    assert s == pending_at(Step.Made, false)
+    assert e == [Effect.InstallFromRelease, Effect.FlushIndex, Effect.Arm { soon: true }]
+    let (s, e) = step(s, Event.ReleaseInstalled)?
+    assert (s.clone(), e) == (pending_at(Step.Made, true), [])
+    // the release runs it: its alarm takes no step, its first writer does
+    assert step(s, Event.Alarm)? == (s.clone(), [])
+    assert step(s, Event.Write)?.1 == [Effect.EnsureRepo]
+    let (s, e) = step(s, Event.RepoMade)?
+    assert (s.clone(), e) == (pending_at(Step.RepoMade, true), [Effect.Commit])
+    let (s, e) = step(s, Event.Committed)?
+    assert (s.clone(), e) == (pending_at(Step.Committed, true), [Effect.Deploy])
+    assert step(s, Event.Write)?.1 == [Effect.Deploy]
+    assert step(pending_at(Step.Committed, false), Event.Alarm)?.1 == [Effect.Deploy] // one the release does not run: its alarm too
+    let (s, e) = step(s, Event.Deployed { live: live(NEW_LIVE) })?
+    assert (s.clone(), e) == (pending_at(Step.Deployed { live: live(NEW_LIVE) }, true), [])
+    let (s, e) = step(s, Event.Installed { live: live(NEW_LIVE) })?
+    assert (s.clone(), e) == (pending_at(Step.Installed { live: live(NEW_LIVE) }, true), [Effect.Land])
+    // what rows can say of a seed's own deploy and install: committed
+    assert s.durable() == pending_at(Step.Committed, true)
+    assert s.same_step(pending_at(Step.Committed, false)) && !s.same_step(pending_at(Step.RepoMade, true))
+    let (s, e) = step(s, Event.Landed)?
+    assert (s.clone(), e) == (Stage.Landed, [Effect.TellJoined])
+    assert step(s, Event.Alarm)? == (Stage.Landed, [])
+    assert step(s, Event.Write)? == (Stage.Landed, [])
+    assert step(s, Event.Delete)? == (Stage.Ended, [])
+}
+
+/// Goal (the audit's move 5): a fragment the release runs has no repo
+/// until its first file. Valid: a blessed making, its release install
+/// standing, is never seeded by its alarm (no repo, no code.storage call,
+/// not busy), however many passes; its first writer lands it. Invalid:
+/// its release install failed, its alarm seeds it (it serves nothing
+/// else); a copied template's alarm seeds it as before. Restart: the
+/// rows alone say which (`blessed`).
+test "a fragment the release runs has no repo until its first writer" {
+    let world = World.new(Making.SeedsLater)
+    let _ = world.carry(Effect.InstallFromRelease)
+    let made = world.rows.clone()
+    for _ in 0..3 {
+        assert world.pass(u32.MAX) == Ran.Done
+        assert world.rows == made // a pass asks code.storage nothing
+        assert !world.stage().alarm_seeds() && world.stage().runs_release() && !world.stage().joins_wait()
+    }
+    assert world.told == 1 // its agent follows the release meanwhile
+    assert world.write(u32.MAX) == Ran.Done
+    assert (world.stage(), world.rows.repo) == (Stage.Landed, true) // its first writer makes its repo and lands it
+    // its release install failed: its alarm seeds it
+    let failed = World.new(Making.SeedsLater)
+    assert failed.stage().alarm_seeds()
+    assert failed.pass(u32.MAX) == Ran.Done
+    assert failed.stage() == Stage.Landed
+    // a copied template: its alarm, as ever
+    assert World.new(Making.SeedsNow).stage().alarm_seeds()
+}
+
+/// Valid: each way of making, its create's effects in order; the
+/// stage the rows say once its making is written is the one `step`
+/// said.
+test "each making" {
+    let claimed = Stage.Claimed { at: NOW }
+    let makings: [(Making, bool, Stage, Vec<Effect>); 4] = [
+        (Making.Plain, false, Stage.Landed, [Effect.FlushIndex, Effect.Arm { soon: false }]),
+        (Making.Plain, true, Stage.Landed, [Effect.FlushIndex, Effect.TellJoined, Effect.Arm { soon: false }]),
+        (Making.SeedsNow, true, pending_at(Step.RepoMade, false), [Effect.FlushIndex, Effect.Commit, Effect.Arm { soon: false }]),
+        (
+            Making.SeedsLater,
+            true,
+            pending_at(Step.Made, false),
+            [Effect.InstallFromRelease, Effect.FlushIndex, Effect.Arm { soon: true }],
+        ),
+    ]
+    for (making, agent, at, effects) in makings {
+        assert step(claimed, Event.Made { making, agent })? == (at.clone(), effects.clone()) // {making:?} agent {agent}
+        assert stage(made_rows(making))? == at // {making:?}: the rows of its making say it
+    }
+    // with or without its agent, a template's create tells no one
+    // itself: the seed that lands it, or its alarm, does
+    for making in [Making.SeedsNow, Making.SeedsLater] {
+        assert step(claimed, Event.Made { making, agent: true })? == step(claimed, Event.Made { making, agent: false })?
+    }
+}
+
+/// Valid: the stage the rows say, row by row; never further than this
+/// life's commit.
+test "stage from rows" {
+    let rows = Rows { now_ms: NOW, ..Rows.default() }
+    assert (try stage(rows)) == .Ok(Stage.Free)
+    rows.claimed_at = .Some(NOW - CLAIM_TTL_MS + 1)
+    assert (try stage(rows)) == .Ok(Stage.Claimed { at: NOW - CLAIM_TTL_MS + 1 })
+    // a create that crashed mid-flight: its claim lapses
+    rows.claimed_at = .Some(NOW - CLAIM_TTL_MS)
+    assert (try stage(rows)) == .Ok(Stage.Free)
+    rows.claimed_at = .Some(NOW + 5)
+    assert (try stage(rows)) == .Ok(Stage.Claimed { at: NOW + 5 }) // a claim from a clock that stepped back holds
+    rows.created_at = .Some(LIFE)
+    assert (try stage(rows)) == .Ok(Stage.Landed) // a life with nothing pending
+    rows.template_pending = true
+    assert (try stage(rows)) == .Ok(pending_at(Step.Made, false))
+    rows.blessed = true
+    assert (try stage(rows)) == .Ok(pending_at(Step.Made, true))
+    rows.repo = true
+    assert (try stage(rows)) == .Ok(pending_at(Step.RepoMade, true))
+    rows.committed = true
+    assert (try stage(rows)) == .Ok(pending_at(Step.Committed, true))
+    // its commit's key trimmed since (`trim_writes`, a week on): its
+    // next seed commits again, and code.storage finds main holds it
+    rows.committed = false
+    assert (try stage(rows)) == .Ok(pending_at(Step.RepoMade, true))
+    rows.template_pending = false
+    assert (try stage(rows)) == .Ok(Stage.Landed)
+    assert (try stage_in(rows, LIFE)) == .Ok(Stage.Landed)
+    assert (try stage_in(rows, LIFE - 1)) == .Ok(Stage.Ended) // another life's step finds its own ended
+    assert (try stage_in(Rows { now_ms: NOW, ..Rows.default() }, LIFE)) == .Ok(Stage.Ended) // a life deleted, its name free
+}
+
+/// Invalid: rows no making leaves.
+test "contradictions" {
+    let base = Rows { now_ms: NOW, created_at: .Some(LIFE), template_pending: true, ..Rows.default() }
+    assert (try stage(Rows { committed: true, ..base.clone() })).is_err() // a commit with no repo
+    // no life: whatever else is there is not a fragment's
+    assert (try stage(Rows { created_at: .None, repo: true, committed: true, ..base })) == .Ok(Stage.Free)
+}
+
+priv fn refused(s: Stage, e: Event) -> bool {
+    ((try step(s, e)) is .Err(.OutOfOrder { .. }))
+}
+
+/// Invalid: a step before the one it follows, and the making written
+/// twice or before its claim.
+test "out of order" {
+    let made = pending_at(Step.Made, true)
+    // a commit before its repo
+    assert refused(made, Event.Committed)
+    assert refused(made, Event.Deployed { live: live(NEW_LIVE) })
+    assert refused(pending_at(Step.RepoMade, false), Event.Deployed { live: live(NEW_LIVE) })
+    // installed from a live it never deployed, and landed before it
+    // was installed
+    assert refused(pending_at(Step.Committed, true), Event.Installed { live: live(NEW_LIVE) })
+    for s in [Step.Made, Step.RepoMade, Step.Committed, Step.Deployed { live: live(NEW_LIVE) }] {
+        assert refused(pending_at(s, true), Event.Landed)
+    }
+    // a step's outcome before its making is written
+    for e in [Event.ReleaseInstalled, Event.RepoMade, Event.Committed, Event.Installed { live: live(NEW_LIVE) }, Event.Landed] {
+        assert refused(Stage.Free, e.clone()) // {e:?}
+        assert refused(Stage.Claimed { at: NOW }, e.clone()) // {e:?}
+    }
+    // the making, twice or unclaimed
+    let made_event = Event.Made { making: Making.SeedsLater, agent: false }
+    for s in [Stage.Free, made.clone(), Stage.Landed] {
+        assert refused(s, made_event.clone()) // {s:?}
+    }
+    // a delete of no life
+    assert (try step(Stage.Free, Event.Delete)) == .Err(Refused.NoLife)
+    assert (try step(Stage.Claimed { at: NOW }, Event.Delete)) == .Err(Refused.NoLife)
+    // each refusal says why without formatting the machine's types
+    assert base.refusal((try step(Stage.Landed, Event.Claim { at: NOW }))).why() == "its name is taken"
+}
+
+/// Invalid (#1041): no list row before its making is written (its
+/// owner's and its agent's rows with it), and its agents told only
+/// once they have something to follow.
+test "nothing announced early" {
+    let events = [
+        Event.Claim { at: NOW },
+        Event.ReleaseInstalled,
+        Event.ReleaseFailed,
+        Event.RepoMade,
+        Event.Committed,
+        Event.Deployed { live: live(NEW_LIVE) },
+        Event.Installed { live: live(NEW_LIVE) },
+        Event.Landed,
+        Event.Alarm,
+        Event.Write,
+        Event.Activation,
+    ]
+    for s in [Stage.Free, Stage.Claimed { at: NOW }] {
+        for e in events {
+            if (try step(s, e)) is .Ok((_, effects)) {
+                assert !effects.contains(Effect.FlushIndex) // {s:?} {e:?}: a list row before its making
+                assert !effects.contains(Effect.TellJoined) // {s:?} {e:?}: told before its making
+            }
+        }
+    }
+    // every pending stage with nothing installed: its agents wait, and
+    // no step from it tells them
+    for s in [Step.Made, Step.RepoMade, Step.Committed, Step.Deployed { live: live(NEW_LIVE) }] {
+        let s = pending_at(s, false)
+        assert s.joins_wait() // {s:?}
+        for e in events {
+            if (try step(s, e)) is .Ok((next, effects)) {
+                assert !effects.contains(Effect.TellJoined) || !next.joins_wait() // {s:?} {e:?}
+            }
+        }
+    }
+    // a chat runs its template from the release: its agents follow it
+    // there before its first commit lands
+    assert !pending_at(Step.Made, true).joins_wait()
+    assert !pending_at(Step.Installed { live: live(NEW_LIVE) }, false).joins_wait()
+    assert !Stage.Landed.joins_wait()
+}
+
+/// Invalid (`repo_ready`): a writer finds its template still to land at
+/// every pending step, its repo made or not, so it lands it first and
+/// never writes under it.
+test "writers wait for the template" {
+    for s in [Step.Made, Step.RepoMade, Step.Committed, Step.Deployed { live: live(NEW_LIVE) }, Step.Installed { live: live(NEW_LIVE) }] {
+        for release_installed in [false, true] {
+            assert pending_at(s.clone(), release_installed).waits_template() // {s:?}
+        }
+    }
+    for s in [Stage.Free, Stage.Claimed { at: NOW }, Stage.Landed, Stage.Ended] {
+        assert !s.waits_template() // {s:?}
+    }
+}
+
+/// Invalid (#1072): a deleted life's repo was found again, with its
+/// `live`, by a life made before each life had a repo of its own. The
+/// name made again, its repo found and its template's commit failed, or
+/// committed and its deploy failed, a refresh that pins and installs
+/// that old live does not make it this life's: its rows still say
+/// where its own seed got to, and the seeds after land its own template,
+/// installed from its own deploy.
+test "a deleted lifes live is not this lifes" {
+    for (failing, at) in [(Effect.Commit, Step.RepoMade), (Effect.Deploy, Step.Committed)] {
+        for making in [Making.SeedsNow, Making.SeedsLater] {
+            let world = World.new(making)
+            world.remote_live = .Some(live(OLD_LIVE))
+            if making == Making.SeedsLater {
+                let _ = world.carry(Effect.InstallFromRelease)
+            }
+            world.down = [failing]
+            assert world.seeds(u32.MAX) == Ran.Failed // {making:?}: its {failing:?} fails
+            world.refresh()
+            assert world.installed == .Some(OLD_LIVE) // the old live is installed
+            assert world.stage().durable() == pending_at(at.clone(), true) // {making:?}: its rows are no further than its own {failing:?} failed
+            // and stay so while that step fails
+            assert world.seeds(u32.MAX) == Ran.Failed
+            assert world.stage().waits_template()
+            world.down = []
+            assert world.seeds(u32.MAX) == Ran.Done
+            assert world.stage() == Stage.Landed
+            assert world.installed == .Some(NEW_LIVE) // {making:?}: landed from its own deploy
+            assert world.told == 1
+        }
+    }
+}
+
+/// Replay: a second seed, its install again, and a create of the same
+/// name again change nothing.
+test "replays" {
+    // a second seed, run after the first landed it (the 412 race
+    // publish.rs names): nothing to do
+    assert (try step(Stage.Landed, Event.Alarm)) == .Ok((Stage.Landed, []))
+    let world = World.new(Making.SeedsLater)
+    assert world.pass(u32.MAX) == Ran.Done
+    assert (world.stage(), world.told) == (Stage.Landed, 1)
+    let rows = world.rows.clone()
+    assert world.pass(u32.MAX) == Ran.Done
+    assert (world.rows, world.told) == (rows.clone(), 1) // the second seed writes nothing, and tells no one again
+    // each outcome again, at the stage it led to
+    let installed = pending_at(Step.Installed { live: live(NEW_LIVE) }, true)
+    assert (try step(installed, Event.Installed { live: live(NEW_LIVE) })) == .Ok((installed.clone(), []))
+    assert (try step(installed, Event.Deployed { live: live(NEW_LIVE) })) == .Ok((installed.clone(), []))
+    assert (try step(pending_at(Step.Committed, false), Event.RepoMade)) == .Ok((pending_at(Step.Committed, false), []))
+    assert (try step(pending_at(Step.RepoMade, false), Event.RepoMade)) == .Ok((pending_at(Step.RepoMade, false), []))
+    // an install of a live it is not at changes nothing
+    let deployed = pending_at(Step.Deployed { live: live(NEW_LIVE) }, false)
+    assert (try step(deployed, Event.Installed { live: live(OLD_LIVE) })) == .Ok((deployed.clone(), []))
+    for e in [Event.Installed { live: live(NEW_LIVE) }, Event.Landed, Event.ReleaseInstalled, Event.Committed] {
+        assert (try step(Stage.Landed, e)) == .Ok((Stage.Landed, [])) // {e:?}
+    }
+    // an install over live installs nothing of the release's
+    assert (try step(deployed, Event.ReleaseInstalled)) == .Ok((deployed.clone(), []))
+    // a create retried under the same name, as it is made and after
+    let retry = Event.Claim { at: NOW + 1 }
+    for s in [Stage.Claimed { at: NOW }, pending_at(Step.Made, true), installed, Stage.Landed] {
+        assert (try step(s, retry)) == .Err(Refused.Taken) // {s:?}
+    }
+    // its claim lapsed with no life: free again
+    let lapsed = Rows { now_ms: NOW + CLAIM_TTL_MS, claimed_at: .Some(NOW), ..Rows.default() }
+    assert step(stage(lapsed)?, retry)?.0 == Stage.Claimed { at: NOW + 1 }
+}
+
+priv fn making_name(making: Making) -> str {
+    match making {
+        .Plain => "Plain",
+        .SeedsNow => "SeedsNow",
+        .SeedsLater => "SeedsLater",
+    }
+}
+
+/// Restart: an activation cut short after each persisted step (its
+/// repo, its commit, its deploy, its landing, and after landing before
+/// its agent is told), memory dropped; the rows and the outbox alone
+/// say where it is, and the seeds after (a copied template's alarm
+/// passes, a blessed one's writers) carry it on to landed, installed
+/// from its own deploy, its agent told once and only once nothing
+/// waits. Each way of making, with code.storage down for its first
+/// seeds, and a deploy whose install is left to the poll.
+test "restart after each step" {
+    for making in [Making.SeedsNow, Making.SeedsLater] {
+        for outage_passes in 0..3 {
+            for installs_on_first_deploy in [false, true] {
+                for cut_after in 0..=SEED_STEPS_MAX {
+                    let case = "${making_name(making)}, $outage_passes passes down, installs $installs_on_first_deploy, cut after $cut_after"
+                    let world = World.new(making)
+                    if making == Making.SeedsLater {
+                        let _ = world.carry(Effect.InstallFromRelease)
+                    }
+                    let cut = false
+                    for pass in 0..16 {
+                        // a new activation: nothing but the rows and the outbox
+                        let at = world.stage()
+                        assert (try step(at, Event.Activation)) == .Ok((at.clone(), []))
+                        if at == Stage.Landed && !world.outbox {
+                            break
+                        }
+                        // not landed, its writers land it first
+                        assert at == Stage.Landed || at.waits_template() // {at:?}, {case}
+                        world.down = if pass < outage_passes { SEED_STEPS.to_vec() } else { [] }
+                        world.installs = installs_on_first_deploy || pass > outage_passes
+                        // the first pass with code.storage back is cut short once
+                        let budget = if pass >= outage_passes && !cut { cut_after } else { u32.MAX }
+                        if world.seeds(budget) == Ran.Cut {
+                            cut = true
+                        }
+                    }
+                    assert world.stage() == Stage.Landed // {case}
+                    assert world.installed == .Some(NEW_LIVE) // {case}: installed from its own deploy
+                    assert (world.told, world.outbox) == (1, false) // {case}: its agent told once
+                }
+            }
+        }
+    }
+}
+
+/// Restart: a step that began in a life that ended (deleted, and the
+/// name made again) changes nothing in the next.
+test "a step of an older life" {
+    let rows = Rows { now_ms: NOW, created_at: .Some(LIFE + 1), template_pending: true, ..Rows.default() }
+    let older = stage_in(rows, LIFE)?
+    assert older == Stage.Ended
+    for e in [Event.Installed { live: live(NEW_LIVE) }, Event.RepoMade, Event.Committed, Event.Landed, Event.Alarm, Event.Write, Event.Delete] {
+        assert (try step(older, e)) == .Ok((Stage.Ended, [])) // {e:?}
+    }
+    // and the next life's own stage is its own
+    assert (try stage_in(rows, LIFE + 1)) == .Ok(pending_at(Step.Made, false))
+}
+
+/// Restart (#1042, finding 3): a chat whose repo is made and whose
+/// first commit failed keeps serving from the release while
+/// code.storage is down, asking it nothing for its pins.
+test "a pending page serves through an outage" {
+    let world = World.new(Making.SeedsLater)
+    let _ = world.carry(Effect.InstallFromRelease)
+    let _ = world.carry(Effect.EnsureRepo)
+    world.down = SEED_STEPS.to_vec()
+    for _ in 0..3 {
+        assert world.write(u32.MAX) == Ran.Failed
+        let at = world.stage()
+        assert at == pending_at(Step.RepoMade, true)
+        assert at.runs_release() && at.waits_template() && !at.joins_wait() // {at:?}
+    }
+    // the release's install that failed leaves it waiting for its seed's
+    let failed = World.new(Making.SeedsLater).stage()
+    assert (try step(failed, Event.ReleaseFailed)) == .Ok((failed.clone(), []))
+    assert !failed.runs_release() && failed.joins_wait()
+}

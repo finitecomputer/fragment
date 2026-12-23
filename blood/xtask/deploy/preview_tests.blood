@@ -1,0 +1,375 @@
+/// A branch preview's rules: which protocol its checkout speaks, which
+/// answers of its Workers it takes for its own release, and what its
+/// journal keeps between two runs.
+namespace fragment.xtask.deploy.preview
+
+fn state() -> State {
+    State {
+        root: "/test",
+        branch: "sc-123456789abc",
+        config: "dev.json",
+        config_hash: "",
+        attached: false,
+        owned: .None,
+        hermes_base: .None,
+        hermes_pin: .None,
+        retiring: false,
+        release: "123456789abc",
+        source: "test",
+        profile: .None,
+        classes: sorted.Set.new<str>(),
+        observed: sorted.Map.new<str, sorted.Set<str>>(),
+        deploying_classes: sorted.Set.new<str>(),
+        deploying: .None,
+        active: .Some("0123456789"),
+        pending: [],
+    }
+}
+
+/// `s` as a later run reads it back.
+priv fn reread(s: State) -> State fails { base.Oops } {
+    js.decode_bytes<State>(js.bytes_of(s)) catch { e => fail base.oops("$e") }
+}
+
+/// Resources recorded, though none.
+priv fn none_owned() -> Option<sorted.Map<str, str>> {
+    .Some(sorted.Map.new<str, str>())
+}
+
+priv fn said<T>(move got: Result<T, base.Oops>) -> str {
+    match move got {
+        .Ok(_) => "",
+        .Err(e) => "$e",
+    }
+}
+
+const FIXTURE_WRANGLER: str = "{\"durable_objects\":{\"bindings\":[{\"class_name\":\"Registry\"}]}}"
+
+fn fixture() -> str needs { task.All } fails { base.Oops } {
+    let root = paths.join(paths.join(fragment.devstack.repo_root(), "target/xtask-tests"), fragment.devstack.random_hex(8))
+    private(paths.join(root, "cell"))?
+    private(paths.join(root, "xtask/src/deploy"))?
+    let _ = git(root, ["init", "-q"])?
+    sh.write(paths.join(root, "cell/wrangler.jsonc"), FIXTURE_WRANGLER)?
+    sh.write(paths.join(root, "xtask/src/deploy.rs"), "\"--pinned-only\" => pinned_only = true, \"--no-build\", \"/healthz/objects\", \"/healthz/admin\", \"--cleaner\"")?
+    sh.write(paths.join(root, "xtask/src/deploy/preview.rs"), "if arg == \"--publish\" {}")?
+    let _ = git(root, ["add", "cell", "xtask"])?
+    let _ = git(root, ["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "-qm", "fixture"])?
+    root
+}
+
+/// A deployment's two Workers, as its health routes answer.
+struct Fleet {
+    /// The cell's release, and the one its header names.
+    cell: str,
+    header: str,
+    cell_objects: std.json.Value,
+    /// The admin Worker's release, status and objects.
+    admin: str,
+    status: u16,
+    admin_objects: std.json.Value,
+}
+
+priv fn Fleet.answer(me: Fleet, path: str) -> fragment.fakes.http.Response {
+    match path {
+        "/healthz" => fragment.fakes.http.Response.bytes(200, "text/plain", b"ok".to_vec()).with_header("x-fragment-deploy", me.cell),
+        "/healthz/objects" => fragment.fakes.http.Response.json(200, js.obj([("release", js.of(me.cell)), ("objects", me.cell_objects.clone())])).with_header("x-fragment-deploy", me.cell),
+        "/healthz/admin" => fragment.fakes.http.Response.json(me.status, js.obj([("release", js.of(me.admin)), ("objects", me.admin_objects.clone())])).with_header("x-fragment-deploy", me.header),
+        _ => fragment.fakes.http.Response.json(404, .Null),
+    }
+}
+
+/// `ask`, while `fleet` answers at the origin it is given.
+priv fn at_fleet<T>(fleet: Fleet, ask: |str| -> Result<T, base.Oops>) -> Result<T, base.Oops> needs { task.All } {
+    let server = fragment.fakes.http.Server.start(0) catch { e => return .Err(base.oops("$e")) }
+    let got = scope {
+        let serving = fork { server.serves({ req => fleet.answer(req.path) }) }
+        let got = ask(server.url)
+        server.stop()
+        std.tasks.Task.join_ok(move serving)
+        got
+    }
+    server.free()
+    got
+}
+
+/// Every one of `names` answering `release`.
+priv fn objects_at(names: [str], release: str) -> std.json.Value {
+    js.obj(seq.map(names, { n => (n.clone(), js.obj([("release", js.of(release))])) }))
+}
+
+/// A deployment whose two Workers answer `release` for `bindings`.
+fn healthy(release: str, bindings: sorted.Set<str>) -> Fleet {
+    let objects = objects_at(bindings.list(), release)
+    Fleet { cell: release.clone(), header: release.clone(), cell_objects: objects.clone(), admin: release.clone(), status: 200, admin_objects: objects }
+}
+
+/// The release and classes `fleet` is found to answer.
+priv fn probed_at(fleet: Fleet, expected: sorted.Set<str>, retry: Option<State>) -> Result<(str, sorted.Set<str>), base.Oops> needs { task.All } {
+    at_fleet(fleet, { origin => try probe_releases(origin, expected, retry) })
+}
+
+test "checkout protocol is selected before one pinned publish" {
+    provide { task.Host } {
+        let root = fixture()?
+        let modern = Protocol.at(root)?
+        assert modern == Protocol.Preview
+        let saved = state()
+        let request = modern.request(fragment.xtask.build.Profile.Dev, source(root)?)
+        let cmd = proc.Command.new("sh").current_dir(root).args(["-c", "echo \"$$@\" >> calls; exit 1", "fake-xtask"])
+        assert !modern.publish(cmd, request, saved.config, saved.branch, false)?.0.success()
+        let calls = sh.read_text(paths.join(root, "calls"))?
+        assert std.text.lines(calls).len() == 1
+        assert calls.starts_with("preview --publish ") && calls.ends_with("--pinned-only\n")
+        assert modern.cleaner("new") == .Some("new")
+
+        let preview = paths.join(root, "xtask/src/deploy/preview.rs")
+        sh.write(preview, "previous preview without private publishing")?
+        assert Protocol.at(root)? == Protocol.Legacy
+        sh.remove_file(preview)?
+        let legacy = Protocol.at(root)?
+        assert legacy == Protocol.Legacy
+        assert legacy.cleaner("old") == .None
+        let request = legacy.request(fragment.xtask.build.Profile.Dev, source(root)?)
+        let expected = legacy.expected(request, root)?
+        let head = fragment.xtask.deploy.short_commit(root, "HEAD")?
+        let dirty = "$head-dirty-${now_secs() + 1}"
+        assert matches_release(expected, dirty)
+        assert !matches_release(expected, "$head-dirty-1")
+        assert !matches_release(expected, "$head-dirty-bad")
+        assert !matches_release(expected, expected)
+        let cmd = proc.Command.new("sh").current_dir(root).args(["-c", "echo \"$$@\" > calls; echo \"deployed $dirty, every object class answering it:\"", "fake-xtask"])
+        let (status, deployed) = legacy.publish(cmd, request, saved.config, saved.branch, false)?
+        assert status.success()
+        assert deployed == .Some(dirty.clone())
+        assert sh.read_text(paths.join(root, "calls"))? == "deploy --config dev.json --branch ${saved.branch} --pinned-only\n"
+        saved.complete(request, dirty)
+        let resumed = reread(saved)?
+        assert resumed.profile == .Some(fragment.xtask.build.Profile.Release)
+        for requested in [fragment.xtask.build.Profile.Dev, fragment.xtask.build.Profile.Release] {
+            assert resumed.reusable(legacy.request(requested, resumed.source))
+        }
+        sh.remove_dir_all(root)?
+    }
+}
+
+/// A config of one account and zone, with no provider.
+priv fn bare_config() -> std.json.Value {
+    js.obj([
+        ("account_id", js.text("acct")),
+        ("zone", js.text("dev.example")),
+        ("host_secret", js.text("host")),
+        ("workos", js.obj([("client_id", js.text("client")), ("api_key", js.text("key"))])),
+        ("codestorage", js.obj([("org", js.text("org")), ("private_key", js.text("key"))])),
+    ])
+}
+
+test "unchanged preview verifies public health without a token" {
+    provide { task.Host } {
+        // The Rust ran itself again without the token. Here nothing runs
+        // with one: the last case below would go on to a real account.
+        if os.env("CLOUDFLARE_API_TOKEN").is_some() { base.broken<()>("run this test without CLOUDFLARE_API_TOKEN: with one it would deploy") }
+        let root = fixture()?
+        let dir = paths.join(root, "state")
+        private(dir)?
+        let config = paths.join(dir, "dev.json")
+        write(config, js.bytes_of(bare_config()))?
+        let guard = lock(paths.join(dir, "lock"))?
+        defer guard.close()
+        let saved = State {
+            root: root.clone(), source: source(root)?, profile: .Some(fragment.xtask.build.Profile.Dev),
+            release: "123456789abc-dev", config, classes: target_classes(root)?, ..state()
+        }
+        let deployment = settings(root, saved.config, saved.branch)?
+        let live = healthy(saved.release, saved.classes)
+        let wrong = healthy("abcdefabcdef", saved.classes)
+        let missing = healthy(saved.release, sorted.Set.of(["Other"]))
+        let env = Environment { dir, guard: guard.raw_fd(), deployment, state: saved }
+        at_fleet(live, { origin => try env.sync_at(fragment.xtask.build.Profile.Dev, origin) })?
+        assert at_fleet(wrong, { origin => try env.sync_at(fragment.xtask.build.Profile.Dev, origin) }).is_err()
+        assert at_fleet(missing, { origin => try env.sync_at(fragment.xtask.build.Profile.Dev, origin) }).is_err()
+        let refused = said(at_fleet(live, { origin => try env.sync_at(fragment.xtask.build.Profile.Release, origin) }))
+        assert refused.contains("CLOUDFLARE_API_TOKEN")
+        sh.remove_dir_all(root)?
+    }
+}
+
+test "previous and target bindings follow their own checkout and release" {
+    provide { task.Host } {
+        let root = fixture()?
+        let saved = State { root: root.clone(), source: source(root)?, ..state() }
+        let old = target_classes(root)?
+        assert old.list() != target_classes(fragment.devstack.repo_root())?.list()
+        let previous = healthy(saved.release, old)
+        sh.write(paths.join(root, "cell/wrangler.jsonc"), "{\"durable_objects\":{\"bindings\":[{\"class_name\":\"Registry\"},{\"class_name\":\"Added\"}]}}")?
+        let next = target_classes(root)?
+        let request = Publish { profile: fragment.xtask.build.Profile.Dev, source: source(root)? }
+        // No saved classes yet. Use the old commit even with pending edits.
+        assert saved.verified_classes()?.list() == old.list()
+        assert !at_fleet(previous, { origin => try saved.check_live(origin, request, next) })?
+        saved.classes = old
+        saved.source = "sha256:old"
+        assert !at_fleet(previous, { origin => try saved.check_live(origin, request, next) })?
+        let release = request.id("abcdefabcdef")
+        saved.begin(release, next)
+        assert probed_at(healthy(release, saved.classes), saved.deploying_classes, .None).is_err()
+        let (live, _) = probed_at(healthy(release, next), saved.deploying_classes, .None)?
+        saved.complete(request, live)
+        assert reread(saved)?.verified_classes()?.list() == next.list()
+        sh.remove_dir_all(root)?
+    }
+}
+
+test "preview release is an opt in for up and sync only" {
+    for action in ["up", "sync"] {
+        assert parse([action.clone(), "--release"])?.1.optimized
+        assert (try parse([action.clone(), "--release", "--release"])).is_err()
+    }
+    for action in ["plan", "status", "open", "down"] {
+        assert (try parse([action.clone(), "--release"])).is_err()
+    }
+}
+
+test "only the verified source and profile can be reused" {
+    let saved = state()
+    let dev = Publish { source: saved.source.clone(), profile: fragment.xtask.build.Profile.Dev }
+    let release = Publish { source: saved.source.clone(), profile: fragment.xtask.build.Profile.Release }
+    let old = js.of(saved)
+    js.drop(mut old, "profile")
+    let legacy: State = js.read(old)?
+    assert !legacy.reusable(dev) && !legacy.reusable(release)
+    for (requested, other, name) in [(dev.clone(), release.clone(), "dev"), (release.clone(), dev.clone(), "release")] {
+        saved.profile = .Some(requested.profile)
+        let record = js.of(saved)
+        assert js.word(record, "profile") == name
+        let resumed: State = js.read(record)?
+        assert resumed.reusable(requested)
+        assert !resumed.reusable(other)
+        resumed.deploying = .Some(other.id("123456789abc"))
+        assert !resumed.reusable(requested)
+        resumed.deploying = .None
+        resumed.source.push("x")
+        assert !resumed.reusable(requested)
+    }
+    assert release.id("123456789abc") == "123456789abc"
+    assert dev.id("123456789abc") != release.id("123456789abc")
+    let dirty = Publish { source: "sha256:${std.text.repeat("a", 64)}", profile: fragment.xtask.build.Profile.Dev }
+    saved.deploying = .Some(dirty.id("123456789abc"))
+    assert saved.accepts_retry("123456789abc-dev-dirty-aaaaaaaaaaaaaaaa")
+    assert !saved.accepts_retry("123456789abc-dev-dirty-bbbbbbbbbbbbbbbb")
+}
+
+test "preview commands do not select or mutate a scenario" {
+    for line in [
+        "plan --config dev.jsonc",
+        "up",
+        "up --config dev --checkout ../topic",
+        "status",
+        "sync",
+        "open",
+        "down --branch sc-123456789abc --dry-run",
+        "down --config dev.jsonc --branch pr-1741 --dry-run",
+    ] {
+        let (_, opts) = parse(base.words(line))?
+        assert !opts.optimized
+        assert opts.attach.is_none() && opts.release.is_none()
+    }
+    for line in [
+        "up calendar",
+        "plan",
+        "up --config --checkout tree",
+        "up --attach production",
+        "up --branch preview",
+        "sync --run 123",
+        "open --config dev",
+        "down",
+        "down --dry-run",
+        "status --branch x",
+        "up --config a --config b",
+    ] {
+        assert (try parse(base.words(line))).is_err() // {line}
+    }
+}
+
+test "pr branch validator and stateless retire guard stay narrow" {
+    provide { task.Host } {
+        for good in ["pr-1", "pr-42", "pr-1741", "pr-999999"] {
+            assert pr_branch(good) // expected {good} to be valid
+            assert managed_branch(good) // expected {good} to be managed
+        }
+        for bad in ["pr-", "pr-0", "pr-01", "pr-1234567", "pr-abc", "preview", "production", "sc-123456789abc"] {
+            assert !pr_branch(bad) // expected {bad} to be rejected by pr_branch
+            let err = said(try retire_pr(".", "dev.jsonc", bad, true))
+            assert err.contains("pr-<number>") // {err}
+        }
+    }
+}
+
+test "offline status preserves a run and refuses to publish or retire an attachment" {
+    provide { task.Host } {
+        let dir = paths.join(os.temp_dir(), fragment.devstack.random_hex(12))
+        private(dir)?
+        let config = paths.join(dir, "dev.json")
+        write(config, js.bytes_of(bare_config()))?
+        let saved = State { attached: true, config_hash: config_hash(config)?, config: config.clone(), ..state() }
+        saved.pending.push("abcdefabcd")
+        let bytes = js.bytes_of(saved)
+        let guard = lock(paths.join(dir, "lock"))?
+        let env = resume(saved.root, dir, std.Default.default(), bytes, guard.raw_fd()) catch { e => {
+            guard.close()
+            fail e
+        } }
+        let checked = try offline(mut env, saved, bytes)
+        // Parallel git tests may hold a forked copy until exec.
+        let _ = try guard.unlock()
+        guard.close()
+        checked?
+        let config_now = fragment.xtask.deploy.read_json(saved.config)?
+        js.put(mut config_now, "providers", js.list([js.obj([("row", js.text("missing-row"))])]))
+        write(saved.config, js.bytes_of(config_now))?
+        saved.config_hash = config_hash(saved.config)?
+        let guard = lock(paths.join(dir, "lock"))?
+        defer guard.close()
+        let env = resume(saved.root, dir, std.Default.default(), js.bytes_of(saved), guard.raw_fd())?
+        assert js.at(execute(mut env, "status", fragment.xtask.build.Profile.Dev)?, "configured").is_null()
+        assert (try settings(saved.root, saved.config, saved.branch)).is_err()
+        sh.remove_dir_all(dir)?
+    }
+}
+
+/// What an attached deployment's environment says and refuses, offline.
+priv fn offline(mut env: Environment, saved: State, bytes: [u8]) needs { task.All } fails { base.Oops } {
+    let report = execute(mut env, "status", fragment.xtask.build.Profile.Dev)?
+    assert js.word(report, "url") == "https://sc-123456789abc.dev.example"
+    assert js.word(report, "active_scenario") == "0123456789"
+    assert js.at(report, "pending_cleanup") == js.list([js.text("abcdefabcd")])
+    assert js.at(report, "matches_checkout").is_null()
+    assert js.at(report, "profile").is_null()
+    assert js.at(report, "verified") == js.yes(false)
+    let live = describe(env, true)?
+    assert js.word(js.at(js.at(live, "configured"), "callbacks"), "workos") == "https://sc-123456789abc.dev.example/auth/callback"
+    assert said(try execute(mut env, "sync", fragment.xtask.build.Profile.Dev)).contains("read-only")
+    assert (try retire(mut env, saved.branch, true)).is_err()
+    assert js.bytes_of(env.state)[..] == bytes
+}
+
+test "image report only accepts the scenario repository and account" {
+    let pin = "registry.cloudflare.com/account/fragment-scenario-hermes@sha256:${std.text.repeat("a", 64)}"
+    let report = "### build\n\"hermes\": { \"image\": \"$pin\" },\n"
+    assert image_reference(report, "account")? == pin
+    assert (try image_reference(report, "other")).is_err()
+    assert (try image_reference(report.replace("scenario", "preview"), "account")).is_err()
+}
+
+test "only the recorded managed branch can be retired after down" {
+    let s = state()
+    assert (try s.can_retire(s.branch, true)).is_err()
+    s.owned = none_owned()
+    assert (try s.can_retire(s.branch, false)).is_err()
+    s.can_retire(s.branch, true)?
+    s.active = .None
+    s.can_retire(s.branch, false)?
+    assert (try s.can_retire("another", false)).is_err()
+    s.attached = true
+    assert (try s.can_retire(s.branch, true)).is_err()
+}

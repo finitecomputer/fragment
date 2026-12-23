@@ -1,0 +1,229 @@
+/// What a model wrote as a tool call's arguments, read as JSON: as it is,
+/// or mended when it is only written badly, never when it is cut short.
+namespace oi_kit
+
+/// `serde_json::from_str::<Value>`, if it reads.
+priv fn read(s: str) -> Option<std.json.Value> {
+    (try js.parse_kept(s)).ok()
+}
+
+/// Safely parse a JSON string that may contain doubly-encoded or malformed JSON.
+/// This function first attempts to parse the input string as-is. If that fails,
+/// it applies control character escaping and truncated JSON repair and tries again.
+///
+/// This approach preserves valid JSON like `{"key1": "value1",\n"key2": "value"}`
+/// (which contains a literal \n but is perfectly valid JSON) while still fixing
+/// broken JSON like `{"key1": "value1\n","key2": "value"}` (which contains an
+/// unescaped newline character).
+pub fn safely_parse_json(s: str) -> Option<std.json.Value> {
+    // First, try parsing the string as-is
+    for candidate in [s.clone(), repair_truncated_json(s), json_escape_control_chars_in_string(s)] {
+        if read(candidate) is .Some(value) { return .Some(value) }
+    }
+    read(repair_truncated_json(json_escape_control_chars_in_string(s)))
+}
+
+priv fn repair_truncated_json(s: str) -> str {
+    let repaired = ""
+    let in_string = false
+    let escape_next = false
+    let closers: Vec<std.text.Char> = []
+
+    for c in s.chars() {
+        repaired.push_char(c)
+
+        if in_string {
+            if escape_next {
+                escape_next = false
+            } else if c == '\\' {
+                escape_next = true
+            } else if c == '"' {
+                in_string = false
+            }
+            continue
+        }
+
+        match c {
+            '"' => in_string = true,
+            '{' => closers.push(std.text.Char('}')),
+            '[' => closers.push(std.text.Char(']')),
+            _ => if !closers.is_empty() && closers[closers.len() - 1] == c {
+                let _ = (try closers.pop()).ok()
+            },
+        }
+    }
+
+    if in_string {
+        if escape_next { repaired.push("\\") }
+        repaired.push("\"")
+    }
+    for closer in seq.reversed(closers) { repaired.push_char(closer) }
+    repaired
+}
+
+/// Helper to escape control characters in a string that is supposed to be a JSON document.
+/// This function iterates through the input string `s` and replaces any literal
+/// control characters (U+0000 to U+001F) with their JSON-escaped equivalents
+/// (e.g., '\n' becomes "\\n", '\u0001' becomes "\\u0001").
+///
+/// It does NOT escape quotes (") or backslashes (\) because it assumes `s` is a
+/// full JSON document, and these characters might be structural (e.g., object delimiters,
+/// existing valid escape sequences). The goal is to fix common LLM errors where
+/// control characters are emitted raw into what should be JSON string values,
+/// making the overall JSON structure unparsable.
+///
+/// If the input string `s` has other JSON syntax errors (e.g., an unescaped quote
+/// *within* a string value like `{"key": "string with " quote"}`), this function
+/// will not fix them. It specifically targets unescaped control characters.
+priv fn json_escape_control_chars_in_string(s: str) -> str {
+    let r = ""
+    for c in s.chars() {
+        match c {
+            0x08 => r.push("\\b"), // Backspace
+            0x0C => r.push("\\f"), // Form feed
+            '\n' => r.push("\\n"), // Line feed
+            '\r' => r.push("\\r"), // Carriage return
+            '\t' => r.push("\\t"), // Tab
+            _ => if c < 0x20 {
+                // Other control characters (e.g., NUL, SOH, VT, etc.)
+                // that don't have a specific short escape sequence.
+                r.push("\\u")
+                std.text.push_hex_u64(mut r, c.to_u64(), 4)
+            } else {
+                r.push_char(c)
+            },
+        }
+    }
+    r
+}
+
+/// Detect whether a raw tool-arguments string looks truncated (the model hit
+/// its output-token limit mid-JSON). Returns true when the string has
+/// unbalanced or unclosed structural delimiters — whether the cut-off happened
+/// mid-value (e.g. `{"path":"/a` with no closing quote) or after a nested
+/// closer but before the outer object closed (e.g. `{"items":[1,2]` where the
+/// outer `{` is still open).
+pub fn looks_truncated(args: str) -> bool {
+    let trimmed = base.trimmed_end(args)
+    if trimmed.is_empty() { return false }
+
+    let in_string = false
+    let escape_next = false
+    let depth: Vec<std.text.Char> = []
+
+    for c in trimmed.chars() {
+        if in_string {
+            if escape_next {
+                escape_next = false
+            } else if c == '\\' {
+                escape_next = true
+            } else if c == '"' {
+                in_string = false
+            }
+            continue
+        }
+
+        match c {
+            '"' => in_string = true,
+            '{' => depth.push(std.text.Char('}')),
+            '[' => depth.push(std.text.Char(']')),
+            '}' | ']' => {
+                if depth.is_empty() || depth[depth.len() - 1] != c { return true }
+                let _ = (try depth.pop()).ok()
+            }
+            _ => {}
+        }
+    }
+
+    in_string || escape_next || !depth.is_empty()
+}
+
+/// Build an actionable error message for tool arguments that could not be
+/// parsed. `args` is the raw, accumulated arguments string from the provider.
+///
+/// The message distinguishes truncation (likely from the output token limit)
+/// from other malformation, and includes a snippet of where parsing broke.
+pub fn truncation_error_message(args: str) -> Option<str> {
+    if args.is_empty() || read(args).is_some() { return .None }
+
+    let trimmed = base.trimmed_end(args)
+    let chars = seq.chars(trimmed)
+    let snippet = if chars.len() > 80 {
+        "…${seq.text(seq.after(chars, chars.len() - 80))}"
+    } else {
+        trimmed.clone()
+    }
+
+    let guidance = if looks_truncated(trimmed) {
+        "The model's response was truncated — it hit the output token limit while generating this tool call. Try increasing max_tokens for this provider or breaking the task into smaller steps."
+    } else {
+        "The model produced malformed tool arguments. Try resending your message or breaking the task into smaller steps."
+    }
+
+    .Some("$guidance\nReceived ${chars.len()} characters; cut off at: $snippet")
+}
+
+priv fn strip_json_wrapper(args: str) -> Option<str> {
+    let trimmed = base.trimmed(args)
+
+    if trimmed.starts_with("```") {
+        let rest = trimmed[3..].clone()
+        if !rest.ends_with("```") { return .None }
+        let body = base.trimmed_start(rest[..rest.len() - 3])
+        if body.starts_with("json") || body.starts_with("JSON") {
+            return .Some(base.trimmed(body[4..]))
+        }
+        return .Some(base.trimmed(body))
+    }
+
+    if trimmed.starts_with("<") && !trimmed.starts_with("</") {
+        let .Some((open, rest)) = base.split_once(trimmed, ">") else { return .None }
+        let .Some(tag_name) = seq.first(base.words(open[1..])) else { return .None }
+        if !base.every_char(tag_name, { c => (c < 0x80 && std.text.is_ascii_alnum(c.to_u8())) || c == '_' || c == '-' }) {
+            return .None
+        }
+        let closing = "</$tag_name>"
+        let body = base.trimmed_end(rest)
+        if !body.ends_with(closing) { return .None }
+        return .Some(base.trimmed(body[..body.len() - closing.len()]))
+    }
+
+    .None
+}
+
+priv fn unwrap_double_encoded_object(move value: std.json.Value) -> std.json.Value {
+    let .Some(s) = value.as_str() else { return value }
+
+    let current = base.trimmed(s)
+    for _ in 0..3 {
+        let .Some(inner) = read(current) else { break }
+        if inner.is_object() { return inner }
+        let .Some(text) = inner.as_str() else { break }
+        current = base.trimmed(text)
+    }
+
+    value
+}
+
+/// Parse tool-call arguments, returning `None` when the input looks truncated
+/// so callers can surface an actionable error rather than invoking a tool with
+/// incomplete arguments. Non-truncated malformation (e.g. unescaped control
+/// characters some models emit) is still repaired via [`safely_parse_json`].
+pub fn parse_tool_arguments(args: str) -> Option<std.json.Value> {
+    if args.is_empty() { return .Some(js.kept([])) }
+
+    if read(args) is .Some(value) { return .Some(unwrap_double_encoded_object(value)) }
+
+    if strip_json_wrapper(args) is .Some(inner) {
+        if read(inner) is .Some(value) { return .Some(unwrap_double_encoded_object(value)) }
+        if !looks_truncated(inner) {
+            if safely_parse_json(inner) is .Some(value) { return .Some(unwrap_double_encoded_object(value)) }
+        }
+    }
+
+    if !looks_truncated(args) {
+        if safely_parse_json(args) is .Some(value) { return .Some(unwrap_double_encoded_object(value)) }
+    }
+
+    .None
+}

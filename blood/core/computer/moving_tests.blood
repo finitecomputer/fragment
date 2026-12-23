@@ -1,0 +1,155 @@
+namespace fragment.core.computer.moving
+
+/// Goal: a sleep moves only when its save worked (the way back holds
+/// its newest writes), it is on no disk, its image is its deployment's
+/// on disks (none in production), and it has a try left; whichever
+/// holds it back is said.
+test "a sleep moves only saved onto its deployments disks with tries" {
+    assert (try due(true, false, true, 0)).is_ok()
+    assert (try due(true, false, true, TRIES_MAX - 1)).is_ok()
+    assert base.refusal((try due(false, false, true, 0))) == Stays.Unsaved
+    assert base.refusal((try due(true, true, true, 0))) == Stays.OnDisk
+    assert base.refusal((try due(true, false, false, 0))) == Stays.NotOnDisks // production: no image on disks
+    assert base.refusal((try due(true, false, true, TRIES_MAX))) == Stays.TriesSpent
+}
+
+/// Goal: a status read says running while its job lives, its job's own
+/// answer once it ended (done, waits or its failure), and a failure for
+/// a job gone with no word (killed, or the container gone).
+test "a jobs status is read by its last line" {
+    let copied = shape.text(js.obj([("move", js.text("copied")), ("files", shape.of(3i64))]))
+    assert (answer("noise\n$copied\n", "copied") is .Done(v) && js.at(v, "files") == shape.of(3u64))
+    assert answer("RUNNING\n", "copied") == Said.Running
+    assert answer("a daemon's line\nRUNNING", "copied") == Said.Running // output so far, then running
+    assert (answer(copied, "checked") is .Failed(_)) // another step's word
+    let failed = shape.text(js.obj([("move", js.text("failed")), ("step", js.text("check")), ("why", js.text("work/a: found x, the copy made y"))]))
+    assert answer(failed, "checked") == Said.Failed("work/a: found x, the copy made y")
+    let waits = shape.text(js.obj([("move", js.text("waits")), ("why", js.text("a database kept live"))]))
+    assert answer(waits, "copied") == Said.Waits("a database kept live")
+    // too little room on its container's disk, as the image says it
+    // (images/bridge/src/moving.rs): its own answer
+    let room = shape.text(js.obj([
+        ("move", js.text("waits")),
+        ("why", js.text("the container's disk has 5 bytes free, and a move's disk needs 9")),
+        ("room", js.obj([("free", shape.of(5i64)), ("needs", shape.of(9i64))])),
+    ]))
+    assert answer(room, "copied") == Said.NoRoom("the container's disk has 5 bytes free, and a move's disk needs 9")
+    assert answer(room, "checked") == Said.NoRoom("the container's disk has 5 bytes free, and a move's disk needs 9") // its check's too
+    assert (answer("", "copied") is .Failed(w) && w.contains("saying nothing")) // killed: gone with no word
+}
+
+/// Goal: a move's step is kept and read back as one; anything else is
+/// none; its job's scripts name its step's own files.
+test "a step reads back as it was kept" {
+    for step in [Step.Copy, Step.Check] {
+        assert read_step(write_step(step, 1_234)) == .Some((step, 1_234))
+        assert start_script(step, 60_000).contains("$MOVE ${step.word()} --ms 60000")
+        assert status_script(step).contains("${step.word()}.pid") && kill_script(step).contains("${step.word()}.pid")
+    }
+    for bad in ["", "copy", "copy x", "move 1", "check 1 2"] {
+        assert read_step(bad) == .None // {bad:?}
+    }
+}
+
+priv fn run_job(dir: str, jobs: str, step_bin: str, script: str) -> (bool, str) needs { os.All } fails { os.Error } {
+    let script = script.replace(JOBS, jobs).replace(MOVE, "$step_bin").replace("/run/computer", "${paths.join(dir, "run")}")
+    let out = proc.Command.new("sh").arg("-c").arg(script).output()?
+    (out.status.success(), std.text.from_utf8_lossy(out.stdout))
+}
+
+priv fn alive(pid: str) -> bool needs { os.All } {
+    files.exists("/proc/${base.trimmed(pid)}") && !((try files.read_to_string("/proc/${base.trimmed(pid)}/stat")).ok() ?? "").contains(") Z ")
+}
+
+/// Goal: a step's job outlives the run that starts it (that run ends
+/// at once), a status read says it runs while it does and its answer
+/// once it ended, and a kill ends it and every process it started: as
+/// `sh` runs them in a container, here with a stand-in for the step.
+test "a job outlives its start and its kill ends it" {
+    if !std.os.linux() { return } // `#[cfg(target_os = "linux")]` in the Rust
+    provide { os.Host } {
+        let dir = paths.join(os.temp_dir(), "fragment-move-jobs-${os.pid()}")
+        let _ = (try files.remove_dir_all(dir))
+        files.create_dir_all(dir)?
+        let jobs = "${paths.join(dir, "jobs")}"
+        let step_bin = paths.join(dir, "computer-move")
+        // the stand-in: a child that outlives it unless its group is
+        // killed, then its answer once its `--ms` passed
+        files.write_text(step_bin, "#!/bin/sh\nsleep 60 &\necho $! > \"$(dirname \"$0\")/child.pid\"\nsleep $(($3 / 1000))\necho '{\"move\":\"copied\",\"files\":1}'\n")?
+        proc.Command.new("chmod").arg("+x").arg(step_bin).status()?
+        // a job whose `--ms` is 30 s: started, its start's run quick
+        let t0 = os.Instant.now()
+        assert run_job(dir, jobs, step_bin, start_script(Step.Copy, 30_000))?.0 // it starts
+        assert t0.elapsed_ms() < 5_000 // its start's run ends at once
+        os.sleep_ms(300)
+        assert answer(run_job(dir, jobs, step_bin, status_script(Step.Copy))?.1, "copied") == Said.Running
+        let child = files.read_to_string(paths.join(dir, "child.pid"))?
+        assert alive(child)
+        // killed: it and its child gone, and it said nothing (its kill
+        // exits 0 only once it saw it gone)
+        assert run_job(dir, jobs, step_bin, kill_script(Step.Copy))?.0
+        os.sleep_ms(300)
+        assert !alive(child) // its group went with it
+        assert (answer(run_job(dir, jobs, step_bin, status_script(Step.Copy))?.1, "copied") is .Failed(w) && w.contains("saying nothing"))
+        // a job that ends: its answer read
+        assert run_job(dir, jobs, step_bin, start_script(Step.Copy, 0))?.0
+        let t0 = os.Instant.now()
+        let said = loop {
+            let said = answer(run_job(dir, jobs, step_bin, status_script(Step.Copy))?.1, "copied")
+            if said != Said.Running || t0.elapsed_ms() > 10_000 {
+                break said
+            }
+            os.sleep_ms(50)
+        }
+        assert (said is .Done(v) && js.at(v, "files") == shape.of(1u64)) // its answer: {said:?}
+        let _ = run_job(dir, jobs, step_bin, kill_script(Step.Copy))?
+        let _ = (try files.remove_dir_all(dir))
+    }
+}
+
+priv fn look(run: str, jobs: str) -> (bool, str) needs { os.All } fails { os.Error } {
+    let script = status_script(Step.Copy).replace("/run/computer", "$run").replace(JOBS, "$jobs")
+    let out = proc.Command.new("sh").arg("-c").arg(script).output()?
+    (out.status.success(), std.text.from_utf8_lossy(out.stdout))
+}
+
+priv fn age(run: str, m: str) -> i64 needs { os.All } fails { os.Error } {
+    os.now_ns() - files.metadata(paths.join(run, m))?.modified
+}
+
+/// Goal (Codex on FIN-1176): each look at a move's job keeps its
+/// sleep's hold up, so a move that runs past the lifetime its markers
+/// carry (`MARKED_MS` from their write; a move runs up to an hour)
+/// still finds its guest held, and the copies its image staged for the
+/// save still there. Its status reads as before. Invalid: a look where
+/// the hold is gone makes none.
+test "a look at a move keeps its hold up" {
+    if !std.os.linux() { return } // `#[cfg(target_os = "linux")]` in the Rust
+    provide { os.Host } {
+        let dir = paths.join(os.temp_dir(), "fragment-move-hold-${os.pid()}")
+        let _ = (try files.remove_dir_all(dir))
+        let (run, jobs) = (paths.join(dir, "run"), paths.join(dir, "jobs"))
+        files.create_dir_all(run)?
+        files.create_dir_all(jobs)?
+        for m in ["hold", "saving"] {
+            files.write_text(paths.join(run, m), "1230000\n")?
+            files.set_modified(paths.join(run, m), os.now_ns() - 19 * 60 * 1_000_000_000)?
+        }
+        files.write_text(paths.join(jobs, "copy.out"), "{\"move\":\"copied\",\"files\":1}\n")?
+        let (ok, out) = look(run, jobs)?
+        assert ok && (answer(out, "copied") is .Done(v) && js.at(v, "files") == shape.of(1u64)) // its status as before: {out:?}
+        assert age(run, "hold")? < 60 * 1_000_000_000 && age(run, "saving")? < 60 * 1_000_000_000 // kept up from the look
+        assert files.read_to_string(paths.join(run, "hold"))? == "1230000\n" // its lifetime as it was
+        files.remove_file(paths.join(run, "hold"))?
+        files.remove_file(paths.join(run, "saving"))?
+        assert look(run, jobs)?.0 && !files.exists(paths.join(run, "hold")) && !files.exists(paths.join(run, "saving")) // none made
+        let _ = (try files.remove_dir_all(dir))
+    }
+}
+
+test "its old saves go a week after its move" {
+    let at = 1_000_000
+    assert !saves_expired(at, at + SAVES_KEPT_MS - 1)
+    assert saves_expired(at, at + SAVES_KEPT_MS)
+    assert !saves_expired(i64.MAX, 0)
+}

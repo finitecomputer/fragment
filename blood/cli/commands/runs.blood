@@ -1,0 +1,229 @@
+/// What they do: calls, runs, triggers, channels, secrets and grants. Each command's flags and its help, which `clap` prints
+/// (`commands/all.blood` has the list), and what the CLI reads of them.
+namespace commands
+
+pub enum SecretCmd {
+    Set { name: str, key: str, hosts: Vec<str> },
+    List { name: str },
+    Rm { name: str, key: str },
+}
+
+/// The command named, with what it was given.
+pub fn SecretCmd.read(of: (str, clap.Matches)) -> SecretCmd {
+    let (name, m) = of
+    match name {
+        "set" => .Set { name: m.text("name"), key: m.text("key"), hosts: m.all("hosts") },
+        "list" => .List { name: m.text("name") },
+        "rm" => .Rm { name: m.text("name"), key: m.text("key") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+pub enum GrantCmd {
+    Add { name: str, target: str, op: str },
+    List { name: str },
+    Rm { name: str, target: str, op: str },
+}
+
+/// The command named, with what it was given.
+pub fn GrantCmd.read(of: (str, clap.Matches)) -> GrantCmd {
+    let (name, m) = of
+    match name {
+        "add" => .Add { name: m.text("name"), target: m.text("target"), op: m.text("op") },
+        "list" => .List { name: m.text("name") },
+        "rm" => .Rm { name: m.text("name"), target: m.text("target"), op: m.text("op") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+pub enum CommentCmd {
+    List { app: str, all: bool },
+    Add { app: str, text: str, on: str, page: str },
+    Reply { app: str, id: i64, text: str },
+    Resolve { app: str, id: i64 },
+    Reopen { app: str, id: i64 },
+    Rm { app: str, id: i64 },
+}
+
+/// The command named, with what it was given.
+pub fn CommentCmd.read(of: (str, clap.Matches)) -> CommentCmd {
+    let (name, m) = of
+    match name {
+        "list" => .List { app: m.text("app"), all: m.flag("all") },
+        "add" => .Add { app: m.text("app"), text: m.text("text"), on: m.text("on"), page: m.text("page") },
+        "reply" => .Reply { app: m.text("app"), id: m.i64("id"), text: m.text("text") },
+        "resolve" => .Resolve { app: m.text("app"), id: m.i64("id") },
+        "reopen" => .Reopen { app: m.text("app"), id: m.i64("id") },
+        "rm" => .Rm { app: m.text("app"), id: m.i64("id") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+fn runs() -> clap.Command {
+    clap.command("runs", "List runs (jobs and triggered operations; --status held shows parked failures), or show one")
+        .arg(clap.word("name", ""))
+        .arg(clap.maybe_word("run", "Show this run in full (input, output, error)").read_as(.U64))
+        .arg(clap.value("status", "STATUS", "Filter by status: queued | running | succeeded | held | blocked"))
+        .arg(clap.value("limit", "LIMIT", "").read_as(.U64).or("30"))
+}
+
+fn triggers() -> clap.Command {
+    clap.command("triggers", "List a fragment's triggers (cron, channel, files, installed, woke) and what is paused")
+        .arg(clap.word("name", ""))
+}
+
+fn pause() -> clap.Command {
+    clap.command("pause", "Pause an operation's triggers (calls still work)")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("op", ""))
+}
+
+fn unpause() -> clap.Command {
+    clap.command("unpause", "Unpause an operation's triggers (also after an auto-pause)")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("op", ""))
+}
+
+fn replay() -> clap.Command {
+    clap.command("replay", "Re-run a held or blocked run with its original input (after fixing the code)")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("run", "").read_as(.U64))
+}
+
+fn rotate() -> clap.Command {
+    clap.command("rotate", "Rotate a fragment's tokens (the owner, or their agent for them; default: the inbox token and the share link)")
+        .arg(clap.word("name", ""))
+        .arg(clap.flag("inbox", "rotate only the inbox token"))
+        .arg(clap.flag("view", "rotate only the view token"))
+}
+
+fn secret() -> clap.Command {
+    clap.command("secret", "Manage secrets: each names the hosts it may go to; values come from the environment or stdin, never the command line")
+        .sub(secret_set())
+        .sub(secret_list())
+        .sub(secret_rm())
+}
+
+fn secret_set() -> clap.Command {
+    clap.command("set", "Set a secret and the hosts it may go to, over https. The value is read from the environment variable of the same name, else stdin, never the command line (`ps` and shell history keep it). Changing its hosts sets its value again")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("key", ""))
+        .arg(clap.value("to", "HOST", "A host the secret may be sent to (repeat for more), as a URL names it: `api.example.com`, no scheme, port, or path. (Not `--host`: that names the fragment host)").fills("hosts").repeats().needed())
+}
+
+fn secret_list() -> clap.Command {
+    clap.command("list", "")
+        .arg(clap.word("name", ""))
+}
+
+fn secret_rm() -> clap.Command {
+    clap.command("rm", "")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("key", ""))
+}
+
+fn grant() -> clap.Command {
+    clap.command("grant", "Manage cross-fragment invoke grants (`job.invoke`): grant an owned private app permission to call one operation on another fragment")
+        .sub(grant_add())
+        .sub(grant_list())
+        .sub(grant_rm())
+}
+
+fn grant_add() -> clap.Command {
+    clap.command("add", "Grant source fragment `name` permission to call `op` on `target` via `job.invoke` (owner in person only; the source app members only)")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("target", ""))
+        .arg(clap.word("op", ""))
+}
+
+fn grant_list() -> clap.Command {
+    clap.command("list", "List cross-fragment call grants held by `name`")
+        .arg(clap.word("name", ""))
+}
+
+fn grant_rm() -> clap.Command {
+    clap.command("rm", "Revoke `name`'s grant to call `op` on `target` (owner in person only)")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("target", ""))
+        .arg(clap.word("op", ""))
+}
+
+fn call() -> clap.Command {
+    clap.command("call", "Call an operation; prints its result (a retry with the same --id is a replay)")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("op", ""))
+        .arg(clap.value("input", "INPUT", "The input, as JSON; @<file> reads it from a file, - from stdin (for inputs over the 128 KiB a Linux argument holds)").or("{}"))
+        .arg(clap.value("id", "ID", "The operation id (default: a fresh one)"))
+}
+
+fn post() -> clap.Command {
+    clap.command("post", "Post a record to a channel fragment.json declares with a post role; prints the record (a retry with the same --id appends nothing)")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("channel", ""))
+        .arg(clap.value("body", "BODY", "The record's body, as JSON").needed())
+        .arg(clap.value("id", "ID", "The post's id (default: a fresh one)"))
+}
+
+fn channel() -> clap.Command {
+    clap.command("channel", "List a fragment's channels, or read one (--follow keeps streaming)")
+        .arg(clap.word("name", ""))
+        .arg(clap.maybe_word("channel", ""))
+        .arg(clap.value("after", "AFTER", "Records after this sequence number").read_as(.I64).or("0"))
+        .arg(clap.flag("follow", "Keep streaming new records (one JSON line each)"))
+}
+
+fn inbox() -> clap.Command {
+    clap.command("inbox", "Post to a fragment's inbox (webhook-style, token auth). The token is read from FRAGMENT_INBOX_TOKEN, else stdin, never the command line (`ps` and shell history keep it), and sent in a header")
+        .arg(clap.word("name", ""))
+        .arg(clap.value("payload", "PAYLOAD", "").needed())
+        .arg(clap.value("source", "SOURCE", "").or("fragment-cli"))
+}
+
+fn comment() -> clap.Command {
+    clap.command("comment", "Comments on an app's pages: what its members pointed at and said, for its people and for an agent asked to act on them. Each first comment names its element (selector, tag, text, a start of its HTML, its size) and the page it is on; act on it, then resolve it")
+        .sub(comment_list())
+        .sub(comment_add())
+        .sub(comment_reply())
+        .sub(comment_resolve())
+        .sub(comment_reopen())
+        .sub(comment_rm())
+}
+
+fn comment_list() -> clap.Command {
+    clap.command("list", "List its open threads, each with the element it points at and its replies (`--all`: resolved ones too)")
+        .arg(clap.word("app", ""))
+        .arg(clap.flag("all", ""))
+}
+
+fn comment_add() -> clap.Command {
+    clap.command("add", "Leave a comment on an element of a page, named by a CSS selector (none: the page as a whole), as a person picking it would")
+        .arg(clap.word("app", ""))
+        .arg(clap.word("text", ""))
+        .arg(clap.value("on", "ON", "The element: a CSS selector that finds it on the page").or("body"))
+        .arg(clap.value("page", "PAGE", "The page's path, from its root").or("/"))
+}
+
+fn comment_reply() -> clap.Command {
+    clap.command("reply", "Reply to a thread (its first comment's id)")
+        .arg(clap.word("app", ""))
+        .arg(clap.word("id", "").read_as(.I64))
+        .arg(clap.word("text", ""))
+}
+
+fn comment_resolve() -> clap.Command {
+    clap.command("resolve", "Resolve a thread (an editor): what it asked for is done")
+        .arg(clap.word("app", ""))
+        .arg(clap.word("id", "").read_as(.I64))
+}
+
+fn comment_reopen() -> clap.Command {
+    clap.command("reopen", "Reopen a resolved thread (an editor)")
+        .arg(clap.word("app", ""))
+        .arg(clap.word("id", "").read_as(.I64))
+}
+
+fn comment_rm() -> clap.Command {
+    clap.command("rm", "Delete a comment (its author, or an editor); a thread's first comment takes its replies")
+        .arg(clap.word("app", ""))
+        .arg(clap.word("id", "").read_as(.I64))
+}

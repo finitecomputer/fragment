@@ -1,0 +1,327 @@
+/// The runner's turns: its reads, asks, ticks, deliveries, stop and saves.
+namespace fragment.simplex_door
+
+/// A read answered. On from the anchor: its owner's messages in it, to
+/// deliver, and its newest item the next anchor. A seek's page: while
+/// it is full and all of it newer than the cursor, older ones may be
+/// past it, so the seek goes on back from its oldest; else its messages
+/// past the cursor are the oldest to deliver, and the reads go on
+/// forward from its newest (re-reading what the seek passed, in order).
+pub fn Runner.read(mut me: Runner, cmd: fragment.bridge.simplex.wire.Cmd, items: Vec<fragment.bridge.simplex.wire.Item>) needs { bridge.All } {
+    let items: Vec<fragment.bridge.simplex.wire.Item> = items.clone()
+    items.sort_by_key({ i => i.id })
+    let delivered = me.kept.link.delivered
+    let page = PAGE.to_u64()
+    let newest = newest_of(items)
+    if cmd is .Chat { .. } {
+        if items.len() >= page && items[0].id > delivered {
+            me.seek = .Some(items[0].id)
+            me.held = items
+            me.full = true
+            return
+        }
+        me.seek = .None
+        // none older than the last full page: that page is the oldest
+        let held = std.mem.replace(mut me.held, [])
+        if items.is_empty() {
+            items = held
+        }
+        newest = base.either(newest_of(items), newest)
+        // on forward from the oldest page, re-reading what the seek passed
+        me.full = newest.is_some()
+    } else {
+        me.full = items.len() >= page
+    }
+    me.anchor = base.either(newest, me.anchor)
+    let contact = me.kept.link.contact()
+    for item in items {
+        let theirs = item.received && contact == .Some(item.contact) && item.id > delivered
+        // a message has its sender's id; one without is no message to carry
+        // nor one its computer's chat holds already (`ahead`)
+        let id = item.shared.clone() ?? continue
+        if !theirs || me.kept.ahead.any({ a => a.1 == id }) {
+            continue
+        }
+        if item.content is .Message { kind, text } {
+            me.page.push(fragment.bridge.simplex.link.Inbound { id, kind: kind.clone(), text: text.clone(), at: item.at.clone(), item: item.id, file: item.file.clone() })
+        }
+    }
+    assert me.page.len() <= page // a page holds one read
+}
+
+priv fn newest_of(items: [fragment.bridge.simplex.wire.Item]) -> Option<i64> {
+    if items.is_empty() { .None } else { .Some(items[items.len() - 1].id) }
+}
+
+/// A read refused: an anchor the core no longer holds (expired, or
+/// deleted) seeks from the newest; anything else is read again later.
+pub fn Runner.unread(mut me: Runner, asked: Option<fragment.bridge.simplex.wire.Cmd>, resp: fragment.bridge.simplex.wire.Resp) needs { bridge.All } {
+    let said = resp_said(resp)
+    let cut = fragment.bridge.simplex.wire.cut(said, 200).clone()
+    fragment.bridge.log.event("door.read_failed", js.obj([("answer", js.text(cut))]))
+    me.poked = true
+    let gone = resp is .Error { what } && what.contains("chatItemNotFound")
+    let read = asked is .Some(.ChatAfter { .. }) || asked is .Some(.Chat { .. })
+    if gone && read {
+        me.anchor = .None
+        me.seek = .None
+        me.held = []
+    } else {
+        me.delivery_at = .Some(clock.after(os.ms(me.delivery_wait.next_ms())))
+    }
+}
+
+pub fn Runner.asked(mut me: Runner, a: Asked) -> http.Response needs { bridge.All } {
+    let mark = match a {
+        .State => return me.view(),
+        .Link { mark } => mark,
+        .Unlink { mark } => mark,
+        .Reply { mark, .. } => mark,
+    }
+    // every mark shown is taken, whatever the ask's end: one numbering
+    // what never happened is covered by any save, and one left out
+    // would leave every later save behind (one sync at each start)
+    let stale = mark <= me.mark_seen
+    me.mark_seen = std.num.max(me.mark_seen, mark)
+    if a is .Reply { key, .. } {
+        if me.kept.ended.contains(key) {
+            me.settle()
+            return answer(410, "{\"done\":false,\"ended\":true}")
+        }
+        if me.kept.replied.contains(key) {
+            me.settle()
+            return answer(200, "{\"done\":true}")
+        }
+        if me.kept.replies.any({ r => r.key == key }) {
+            return answer(202, "{\"done\":false}")
+        }
+    }
+    // overtaken by a later mark: acted on now, it could act after a save
+    // that claims that later mark (Marks); its door asks again
+    if stale {
+        return refuse(409, "a stale mark: ask again under a new one")
+    }
+    if !me.up || me.stopping.is_some() {
+        return refuse(503, "the door is starting or stopping")
+    }
+    match a {
+        .State => base.broken<()>("answered above"),
+        .Link { .. } => me.apply(fragment.bridge.simplex.link.Input.Want),
+        .Unlink { .. } => me.apply(fragment.bridge.simplex.link.Input.Unlink),
+        .Reply { key, text, files, .. } => {
+            let contact = me.kept.link.contact() ?? return refuse(409, "not linked")
+            if me.kept.replies.len() >= REPLIES_MAX {
+                return refuse(503, "replies are waiting: ask again")
+            }
+            me.kept.replies.push(Reply { key: key.clone(), text: text.clone(), contact, files: files.clone(), said: false })
+            me.due.changed(me.now())
+            me.send_reply()
+            return answer(202, "{\"done\":false}")
+        }
+    }
+    me.settle()
+    answer(202, "{}")
+}
+
+pub fn Runner.view(me: Runner) -> http.Response {
+    let link: Option<str> = .None
+    let short: Option<str> = .None
+    let name: Option<str> = .None
+    match me.kept.link.phase {
+        .Inviting { link: l, short: s, .. } => {
+            link = .Some(l.clone())
+            short = s.clone()
+        }
+        .Linked { name: n, .. } => name = .Some(n.clone()),
+        _ => {}
+    }
+    let drawn: Option<Qr> = .None
+    if base.either(short.clone(), link.clone()) is .Some(text) {
+        drawn = qr(text)
+    }
+    let view = View {
+        generation: me.generation,
+        ready: me.up && me.stopping.is_none(),
+        phase: phase(me.kept.link.phase),
+        link,
+        short: short.clone(),
+        name,
+        syncing: me.kept.link.syncing,
+        delivered: me.kept.link.delivered,
+        mark: me.kept.mark,
+        saves: me.saves,
+        forced_syncs: me.forced_syncs,
+        waiting: me.page.len(),
+        replies: me.kept.replies.len(),
+        notices: me.notices.clone(),
+        qr: drawn,
+        files: true,
+        sending: me.kept.sending.len(),
+    }
+    answer(200, js.raw_of(view))
+}
+
+pub fn Runner.tick(mut me: Runner) needs { bridge.All } {
+    let now = me.now()
+    let versions = me.watch.versions()
+    if versions != me.versions {
+        // the agent database alone, the core silent: its idle statistics
+        if versions[0] != me.versions[0] || me.events > 0 {
+            me.due.changed(now)
+        } else {
+            me.due.idle_stats(now)
+        }
+        me.versions = versions
+        me.events = 0
+    }
+    let at = clock.now()
+    if me.kept.link.syncing && !me.core_gone {
+        let due = base.get_or_insert(mut me.resync_at, at + os.ms(fragment.bridge.simplex.run.RESYNC_MS))
+        if at >= due {
+            me.resync_at = .None
+            me.apply(fragment.bridge.simplex.link.Input.Resync)
+        }
+    } else {
+        me.resync_at = .None
+    }
+    if at >= (me.recheck_at ?? std.u64.MAX) && !me.core_gone {
+        me.recheck_at = .None
+        me.apply(fragment.bridge.simplex.link.Input.Recheck)
+    }
+    me.receive_overdue()
+    me.sends_overdue()
+    me.settle()
+    if me.stopping.clone() is .Some((why, since)) {
+        me.give_whole()
+        return me.stop(why, since)
+    }
+    me.send_reply()
+    me.deliver(at)
+    // no save while its core may hold a file its door does not (files.rs `unheld`)
+    if !me.saving && !me.unheld() && me.due.take(now) {
+        me.save()
+    }
+}
+
+/// The oldest message read to its door, one at a time; with none in
+/// hand, the next page read on from the cursor, when there may be one.
+pub fn Runner.deliver(mut me: Runner, at: u64) needs { bridge.All } {
+    // a start's catch-up first: the link moves no cursor while it reads
+    if me.delivering || me.reading.is_some() || me.kept.link.scan.running || at < (me.delivery_at ?? 0) {
+        return
+    }
+    let contact = me.kept.link.contact() ?? {
+        me.page = []
+        return
+    }
+    if me.page.is_empty() {
+        if me.poked || me.full {
+            me.poked = false
+            me.full = false
+            me.ask(match me.anchor {
+                .Some(after) => fragment.bridge.simplex.wire.Cmd.ChatAfter { contact, after, count: PAGE },
+                .None => fragment.bridge.simplex.wire.Cmd.Chat { contact, count: PAGE, before: me.seek },
+            })
+            if me.pending.contains(me.corr) {
+                me.reading = .Some(me.corr)
+            } else {
+                me.poked = true
+            }
+        }
+        return
+    }
+    let i = me.page[0].clone()
+    if me.awaiting_file(i) {
+        return
+    }
+    let file: Option<fragment.simplex_door.door.File> = .None
+    let note: Option<str> = .None
+    if me.receipt is .Some(r) && r.item == i.item {
+        match r.state {
+            .Carried { file: f, .. } => file = .Some(f.clone()),
+            .Noted(n) => note = .Some(n.clone()),
+            _ => {}
+        }
+    }
+    me.delivering = true
+    me.delivery_at = .None
+    me.jobs.go(Job.Delivers { door: me.door.share(), to: me.to.share(), item: i.item, delivery: fragment.simplex_door.door.Delivery.of(i, file, note) })
+}
+
+/// Whether its core may hold the front message's file and its door not yet.
+priv fn Runner.unheld(me: Runner) -> bool {
+    me.receipt is .Some(r) && r.unheld()
+}
+
+/// A planned stop: asks refused; once the link is quiet and what is
+/// under way has ended (at most `STOP_MS_MAX`), the core is asked to
+/// end, then killed past the bridge's own bound; once it has ended, its
+/// databases still, one last save. A message the core took before it
+/// ended is in that save, read on at the next start.
+pub fn Runner.stop(mut me: Runner, why: str, since: u64) needs { bridge.All } {
+    if me.saving {
+        return
+    }
+    let waited = clock.now() - since
+    if !me.core_gone {
+        let quiet = me.pending.is_empty() && !me.delivering && !me.unheld()
+        if !quiet && waited < os.ms(STOP_MS_MAX) {
+            return
+        }
+        match me.core_stop {
+            .None => {
+                fragment.bridge.log.event("door.core_stopping", js.obj([("why", js.text(why)), ("quiet", js.of(quiet))]))
+                me.core.signal(false)
+                me.core_stop = .Some(clock.now())
+            }
+            .Some(t) => if !me.killed && clock.now() - t > os.ms(fragment.bridge.simplex.run.STOP_MS_MAX) {
+                me.core.signal(true)
+                me.killed = true
+            }
+        }
+        return
+    }
+    // a last save that will not be taken ends it all the same: its door
+    // knows what the save behind it misses (Marks)
+    if waited > os.ms(2 * STOP_MS_MAX) {
+        fragment.bridge.log.event("door.stop_unsaved", js.obj([("why", js.text(why))]))
+        os.exit<()>(1)
+    }
+    if me.last.is_none() {
+        fragment.bridge.log.event("door.last_save", js.obj([("why", js.text(why))]))
+        me.save()
+        me.last = .Some(me.seq)
+    }
+}
+
+pub fn Runner.save(mut me: Runner) needs { bridge.All } {
+    assert !me.saving // one save at a time
+    me.saving = true
+    me.seq += 1
+    me.jobs.go(Job.Saves { door: me.door.share(), to: me.to.share(), dir: me.dir.clone(), seq: me.seq, mark: me.kept.mark, state: js.bytes_of(me.kept) })
+}
+
+pub fn Runner.save_ended(mut me: Runner, seq: u64, mark: u64, result: Result<fragment.simplex_door.door.Saved, str>) needs { bridge.All } {
+    me.saving = false
+    match result {
+        .Ok(.Taken) => {
+            me.saves += 1
+            fragment.bridge.log.event("door.saved", js.obj([("seq", js.of(seq)), ("mark", js.of(mark))]))
+            if me.stopping is .Some((why, _)) && me.last == .Some(seq) {
+                fragment.bridge.log.event("door.stopped", js.obj([("why", js.text(why))]))
+                os.exit<()>(0)
+            }
+        }
+        .Ok(.Superseded) => {
+            fragment.bridge.log.event("door.superseded", js.obj([("generation", js.of(me.generation))]))
+            os.exit<()>(1)
+        }
+        .Err(e) => {
+            fragment.bridge.log.event("door.save_failed", js.obj([("seq", js.of(seq)), ("error", js.text(e))]))
+            me.due.failed(me.now())
+            if me.last == .Some(seq) {
+                me.last = .None
+            }
+        }
+    }
+}

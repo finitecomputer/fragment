@@ -1,0 +1,85 @@
+/// The folders sync refuses (FIN-401): a system folder, the home folder, a browser profile.
+namespace fragment.cli.sync.refuse
+
+/// Why `fragment sync` and `fragment deploy` refuse a folder (FIN-401):
+/// one whose whole tree is never what a person means to publish. An
+/// agent's terminal starts each command in its work folder, so a guide's
+/// `cd` does not carry over and `--dir .` once sent that folder's browser
+/// profile, cookies included, into a brain.
+@derive(Eq)
+pub enum DirRefused {
+    /// `/` or `/tmp`.
+    System(str),
+    /// The home folder, or a folder it is inside of (on a computer the
+    /// agent's work folder, `/data/work` and `/data`).
+    Home { dir: str, home: str },
+    /// A browser profile in the folder or one of its subfolders.
+    BrowserProfile { dir: str, found: str },
+}
+
+impl Show for DirRefused {
+    fn show(me: Self, mut out: str) {
+        let what: str = match me {
+            .System(dir) => "$dir is a system folder",
+            .Home { dir, home } => "$dir is your home folder ($home) or holds it",
+            .BrowserProfile { dir, found } => "$dir holds a browser profile, with its cookies and sign-ins ($found)",
+        }
+        out.push("refusing to sync: $what. Point --dir at the folder you mean, by its full path")
+    }
+}
+/// A folder to point elsewhere: a usage mistake, exit 2.
+pub fn fragment.cli.api.CodedError.from_dir_refused(e: DirRefused) -> fragment.cli.api.CodedError {
+    fragment.cli.api.CodedError { code: fragment.cli.api.Code.InvalidUsage, msg: "$e" }
+}
+
+/// Refuses `dir` (`DirRefused`) when it is `/`, `/tmp`, `home` or a folder
+/// above `home` (`refuse_place`), or holds a browser profile at its top
+/// level or in a subfolder (`browser_profile`). It reads those levels
+/// only, and only what sync would send (`walk`). This is a command's check
+/// before it takes the folder; each pass decides from its own scan
+/// (`scan_local`), so what it sends is what it checked.
+pub fn refuse_dir(dir: str, home: Option<str>) needs { fcli.All } fails { DirRefused } {
+    refuse_place(dir, home)?
+    let dir = files.canonicalize(dir) catch { _ => return }
+    let walk = fragment.cli.sync.scan.walk(dir, .Some(3))
+    while walk.next() is .Some(entry) {
+        if entry is .Ok(e) && browser_profile(e.path, e.depth, e.is_file()) {
+            fail DirRefused.BrowserProfile { dir, found: e.path.clone() }
+        }
+    }
+}
+
+/// Refuses `dir` when it is `/`, `/tmp`, `home` or a folder above `home`,
+/// by its path alone: nothing in it is read. `home` is taken both as given
+/// and with its links resolved: a Hermes terminal's `HOME` is a link into
+/// the agent's work folder. A folder not there yet holds nothing.
+pub fn refuse_place(dir: str, home: Option<str>) needs { fcli.All } fails { DirRefused } {
+    let dir = files.canonicalize(dir) catch { _ => return }
+    for s in ["/", "/tmp"] {
+        if s == dir || ((try files.canonicalize(s)) is .Ok(s) && s == dir) {
+            fail DirRefused.System(dir)
+        }
+    }
+    let home = home ?? return
+    for h in seq.joined([home.clone()], seq.some((try files.canonicalize(home)).ok())) {
+        if paths.starts_with(h, dir) {
+            fail DirRefused.Home { dir, home: h.clone() }
+        }
+    }
+}
+
+/// Whether `path`, `depth` levels into a folder sync walks (`walk`), marks
+/// a browser profile in it or a subfolder: a `Default/Cookies`, a `Local
+/// State` or an `org.chromium.Chromium.*`. A profile's folder is at depth
+/// 0 or 1, so its `Default/Cookies` is at 2 or 3. `path` is under the
+/// folder as it resolves (`canonicalize`): `.` from inside a profile's
+/// `Default` names no `Default`, and a link is the folder it leads to.
+pub fn browser_profile(path: str, depth: u64, file: bool) -> bool {
+    let name = paths.file_name(path) ?? ""
+    let in_default = paths.parent(path) is .Some(over) && paths.file_name(over) == .Some("Default")
+    let cookies = file && depth <= 3 && name == "Cookies" && in_default
+    let state = file && depth <= 2 && name == "Local State"
+    let chromium = depth <= 2 && name.starts_with("org.chromium.Chromium.")
+    cookies || state || chromium
+}
+

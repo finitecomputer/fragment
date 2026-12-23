@@ -1,0 +1,112 @@
+namespace fragment.core.schema
+
+priv fn todo() -> std.json.Value {
+    js.obj([
+        ("type", js.text("object")),
+        ("required", js.list([js.text("text")])),
+        ("additionalProperties", js.yes(false)),
+        ("properties", js.obj([
+            ("text", js.obj([
+                ("type", js.text("string")),
+                ("minLength", shape.of(1i64)),
+                ("maxLength", shape.of(5i64)),
+                ("description", js.text("the todo")),
+            ])),
+            ("tags", js.obj([
+                ("type", js.text("array")),
+                ("items", js.obj([("enum", js.list([js.text("a"), js.text("b")]))])),
+                ("maxItems", shape.of(2i64)),
+                ("uniqueItems", js.yes(true)),
+            ])),
+            ("priority", js.obj([("type", js.text("integer")), ("minimum", shape.of(1i64)), ("maximum", shape.of(3i64))])),
+            ("done", js.obj([("type", js.list([js.text("boolean"), js.text("null")]))])),
+        ])),
+    ])
+}
+
+test "the subset" {
+    check(todo())?
+    check(js.yes(true))?
+    for bad in [
+        js.obj([("pattern", js.text("^a"))]),
+        js.obj([("oneOf", js.list([]))]),
+        js.obj([("$$ref", js.text("#/x"))]),
+        js.obj([("type", js.text("text"))]),
+        js.obj([("properties", js.obj([("x", js.obj([("format", js.text("email"))]))]))]),
+        js.obj([("maxLength", shape.of(-1i64))]),
+        js.obj([("required", js.list([shape.of(1i64)]))]),
+        js.text("string"),
+    ] {
+        assert (try check(bad)).is_err() // {bad}
+    }
+    let deep = js.obj([])
+    for _ in 0..20 {
+        deep = js.obj([("items", shape.of(deep))])
+    }
+    assert (try check(deep)).is_err()
+}
+
+/// Why the todo's schema refuses `v`.
+priv fn err(v: std.json.Value) -> str {
+    base.refusal((try validate(todo(), v))).says
+}
+
+test "validation" {
+    let s = todo()
+    validate(s, js.obj([("text", js.text("milk")), ("tags", js.list([js.text("a")])), ("priority", shape.of(2i64)), ("done", .Null)]))?
+    validate(s, js.obj([("text", js.text("milk")), ("priority", std.json.Value.from_f64(2.0))]))?
+    assert err(js.obj([])) == "/text: is required"
+    assert err(js.obj([("text", js.text(""))])) == "/text: must be at least 1 character"
+    assert err(js.obj([("text", js.text("toolong"))])) == "/text: must be at most 5 characters"
+    assert err(js.obj([("text", js.text("x")), ("extra", shape.of(1i64))])) == "/extra: is not an allowed property"
+    assert err(js.obj([("text", js.text("x")), ("tags", js.list([js.text("c")]))])) == r#"/tags/0: must be one of ["a","b"]"#
+    assert err(js.obj([("text", js.text("x")), ("tags", js.list([js.text("a"), js.text("a")]))])) == "/tags: item 1 repeats an earlier item"
+    assert err(js.obj([("text", js.text("x")), ("priority", std.json.Value.from_f64(1.5))])) == "/priority: must be integer, not number"
+    assert err(js.obj([("text", js.text("x")), ("priority", shape.of(9i64))])) == "/priority: must be at most 3"
+    assert err(js.text("x")) == "the input: must be object, not string"
+    assert err(js.obj([("text", shape.of(3i64))])) == "/text: must be string, not integer"
+}
+
+/// The quadratic check `uniqueItems` used to run: the meaning kept.
+priv fn first_repeat_reference(items: [std.json.Value]) -> Option<u64> {
+    seq.range(0, items.len()).find({ i => items[..i].any({ x => js.same(x, items[i]) }) })
+}
+
+test "unique items keeps value equality" {
+    let cases = [
+        js.list([shape.of(1i64), shape.of(2i64), shape.of(3i64)]),
+        js.list([shape.of(1i64), shape.of(2i64), shape.of(1i64)]),
+        js.list([shape.of(1i64), std.json.Value.from_f64(1.0)]),
+        js.list([std.json.Value.from_f64(0.0), std.json.Value.from_f64(-0.0)]),
+        js.list([std.json.Value.from_f64(2.5), std.json.Value.from_f64(2.5)]),
+        js.list([js.text("a"), js.text("b"), js.text("a")]),
+        js.list([js.obj([("a", shape.of(1i64)), ("b", js.list([shape.of(1i64), shape.of(2i64)]))]), js.obj([("b", js.list([shape.of(1i64), shape.of(2i64)])), ("a", shape.of(1i64))])]),
+        js.list([js.obj([("a", shape.of(1i64))]), js.obj([("a", shape.of(2i64))]), js.list([shape.of(1i64)]), js.list([shape.of(1i64)])]),
+        js.list([.Null, js.yes(false), shape.of(0i64), js.text(""), js.list([]), js.obj([])]),
+        js.list([.Null, js.yes(false), shape.of(0i64), js.text(""), js.list([]), js.obj([]), js.obj([])]),
+        js.list([js.text("1"), shape.of(1i64)]),
+        js.list([js.list([std.json.Value.from_f64(0.0)]), js.list([std.json.Value.from_f64(-0.0)])]),
+    ]
+    for c in cases {
+        let items = base.must(js.array(c), "it is there")
+        assert first_repeat(items) == first_repeat_reference(items) // {c}
+    }
+    assert first_repeat([shape.of(1i64), shape.of(2i64), shape.of(1i64)]) == .Some(2)
+}
+
+test "unique items is linear at the input limit" {
+    // About 43,000 small distinct items fill 256 KiB; the quadratic
+    // check made about 10^9 comparisons for one call.
+    let items: Vec<std.json.Value> = seq.map(seq.range(0, 43_000), { i => shape.of(i) })
+    let input = js.list(items)
+    assert input.encode().len() <= fragment.proto.limits.INPUT_MAX_BYTES
+    let schema = js.obj([("type", js.text("array")), ("uniqueItems", js.yes(true))])
+    provide { os.Host } {
+        let t0 = os.Instant.now()
+        validate(schema, input)?
+        let repeated = js.items(input)
+        repeated.push(shape.of(42_999i64))
+        assert base.refusal((try validate(schema, js.list(repeated)))).says == "the input: item 43000 repeats an earlier item"
+        assert t0.elapsed_ms() < 2_000 // {:?}
+    }
+}

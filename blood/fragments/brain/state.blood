@@ -1,0 +1,140 @@
+/// What the brain keeps of its own, and what both its halves say of a path.
+namespace brain
+
+// The index's shape: a brain whose index is another rebuilds it from its files.
+// 2: a section's wiki links as their words (FIN-367)
+const FORMAT: str = "brain-index-2"
+// A batch's claim on its pages: past this, another batch may take them.
+const CLAIM_MS: i64 = 2 * 60 * 1000
+const FIELD_MAX_BYTES: u64 = 64
+
+fn done(query: str, binds: [app.Bind]) needs { app.Host } fails { base.Oops } { let _ = app.sql(query, binds)? }
+
+fn start() needs { app.Host } fails { base.Oops } {
+    done("CREATE TABLE IF NOT EXISTS brain_state (k TEXT PRIMARY KEY, v TEXT NOT NULL)", [])?
+    if kept("format")? != .Some(FORMAT) {
+        // a new shape (or none yet): drop what was (an older index of the
+        // app's own included), and rebuild it all from the files
+        done("DROP TABLE IF EXISTS sections", [])?
+        done("DROP TABLE IF EXISTS pages", [])?
+        done("DROP TABLE IF EXISTS dirty", [])?
+        keep("format", FORMAT)?
+        keep("full", "1")?
+    }
+    // a marked path: its newest mark's generation, and a batch's claim on
+    // it (when, and which batch)
+    done("CREATE TABLE IF NOT EXISTS dirty (path TEXT PRIMARY KEY, gen INTEGER NOT NULL, claimed INTEGER, by TEXT)", [])?
+    // a page as last written (its hash) or left out (`skipped`, why)
+    done("CREATE TABLE IF NOT EXISTS pages (
+      path TEXT PRIMARY KEY, wiki TEXT NOT NULL, title TEXT NOT NULL, hash TEXT NOT NULL,
+      bytes INTEGER NOT NULL, sections INTEGER NOT NULL, skipped TEXT, at INTEGER NOT NULL)", [])?
+    start_captures()?
+}
+
+@derive(app.Shape) struct KeptRow { v: str }
+
+fn kept(k: str) -> Option<str> needs { app.Host } fails { base.Oops } {
+    let row = app.sql("SELECT v FROM brain_state WHERE k = ?", [app.of(k)])?.first<KeptRow>()? ?? return .None
+    .Some(row.v)
+}
+
+/// A number kept, 0 where there is none.
+fn kept_number(k: str) -> i64 needs { app.Host } fails { base.Oops } {
+    let v = kept(k)? ?? return 0
+    std.num.parse_i64(v) catch { _ => 0 }
+}
+
+fn keep(k: str, v: str) needs { app.Host } fails { base.Oops } {
+    done("INSERT INTO brain_state (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v", [app.of(k), app.of(v)])?
+}
+
+fn unkeep(k: str) needs { app.Host } fails { base.Oops } { done("DELETE FROM brain_state WHERE k = ?", [app.of(k)])? }
+
+/// A counter of the index's own: generations of marks, and pages written.
+fn bump(k: str) -> i64 needs { app.Host } fails { base.Oops } {
+    let n = kept_number(k)? + 1
+    keep(k, "$n")?
+    n
+}
+
+@derive(app.Shape) struct Count { n: i64 }
+
+fn count(query: str, binds: [app.Bind]) -> i64 needs { app.Host } fails { base.Oops } { app.sql(query, binds)?.one<Count>()?.n }
+
+fn pending() -> i64 needs { app.Host } fails { base.Oops } {
+    count("SELECT COUNT(*) AS n FROM dirty", [])? + if kept("full")?.is_some() { 1 } else { 0 }
+}
+
+/// What is left of a wait the search service asked for, in milliseconds.
+fn waiting() -> i64 needs { app.Host } fails { base.Oops } {
+    let left = kept_number("waiting")? - app.now()
+    if left > 0 { left } else { 0 }
+}
+
+/// Whether a batch is on the index now (a claim is fresh).
+fn running() -> bool needs { app.Host } fails { base.Oops } {
+    count("SELECT COUNT(*) AS n FROM dirty WHERE claimed >= ?", [app.of(app.now() - CLAIM_MS)])? > 0
+}
+
+/// `path` marked at `gen`. A batch's claim on it stays: that batch, done,
+/// lets it go to be read again, so one batch at a time reads a page.
+fn dirty(path: str, gen: i64) needs { app.Host } fails { base.Oops } {
+    done("INSERT INTO dirty (path, gen) VALUES (?, ?) ON CONFLICT (path) DO UPDATE SET gen = excluded.gen", [app.of(path), app.of(gen)])?
+}
+
+// ---- paths ----
+
+/// the fragment's own machinery, which is not the brain's knowledge
+fn hidden(p: str) -> bool {
+    p == "fragment.json" || p == "app.mjs" || p.starts_with("site/") || p.starts_with("applib/") || p.starts_with(".") || p.contains("/.") || p.contains(".conflict-")
+}
+
+/// what search reads: markdown, but neither a wiki's instructions nor _index.md (which the platform hides)
+fn indexable(p: str) -> bool {
+    let low = std.text.ascii_lower_str(p)
+    if (!low.ends_with(".md") && !low.ends_with(".markdown")) || hidden(p) { return false }
+    low != "agents.md" && low != "_index.md" && !low.ends_with("/agents.md") && !low.ends_with("/_index.md")
+}
+
+fn wiki_of(p: str) -> str {
+    let slash = app.find(p, "/") ?? return ""
+    p[..slash].clone()
+}
+
+fn editor(role: str) -> bool { role == "editor" || role == "owner" }
+
+// ---- text ----
+
+/// At most `max` bytes of `text`, cut at a whole character.
+fn clip(text: str, max: u64) -> str {
+    if text.len() <= max { text.clone() } else { text[..text.floor_char_boundary(max)].clone() }
+}
+
+/// Text as the index takes it: no control characters but newlines and tabs.
+fn clean(text: str) -> str {
+    let out = ""
+    let cr = false
+    for c in text.chars() {
+        let after = cr
+        cr = c == 13
+        if cr { out.push("\n"); continue }
+        if (c == 10 && after) || (c < 32 && c != 9 && c != 10) || c == 127 { continue }
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+fn control(c: u32) -> bool { c < 32 || c == 127 }
+fn has_controls(text: str) -> bool {
+    for c in text.chars() { if control(c) { return true } }
+    false
+}
+
+fn clean_line(text: str) -> str {
+    let out = ""
+    for c in text.chars() { out.push(if control(c) { " " } else { std.text.from_scalar(c) }) }
+    app.trim(out)
+}
+
+fn wiki_field(path: str) -> str { clip(clean(wiki_of(path)), FIELD_MAX_BYTES) }
+

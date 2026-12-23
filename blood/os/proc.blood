@@ -1,0 +1,687 @@
+/// `std::process::Command` over posix_spawn: a child in its parent's own
+/// process group, its SIGPIPE and its signal mask as a fresh program's, its
+/// environment this process' and what the command sets.
+namespace proc
+
+/// Where a stream of a child goes.
+@derive(Copy, Eq, Show)
+pub enum Stdio {
+    Inherit,
+    Null,
+    /// A pipe of its parent's: `output` reads it.
+    Piped,
+    /// A descriptor the caller holds open until the child has started.
+    To { fd: i32 },
+}
+
+/// `Command`: `proc.Command.new(p).arg(a).env(k, v).output()`. Each call
+/// answers the command with that added.
+pub struct Command {
+    program: str,
+    words: Vec<str>,
+    /// What it sets, or leaves out (none).
+    sets: Vec<(str, Option<str>)>,
+    /// `env_clear()`: nothing of this process'.
+    bare: bool,
+    dir: Option<str>,
+    input: Option<Stdio>,
+    out: Option<Stdio>,
+    err: Option<Stdio>,
+    kills: bool,
+    /// What `posix_spawn` has no word for; none of it asked is `.default()`.
+    more: More,
+}
+
+@derive(Copy, Eq)
+struct More {
+    uid: Option<u32>,
+    gid: Option<u32>,
+    group: bool,
+    session: bool,
+    dies: bool,
+    keep: Option<i32>,
+    ignore: u32,
+    restore: u32,
+    most: Option<u64>,
+}
+
+fn More.none() -> More {
+    More { uid: .None, gid: .None, group: false, session: false, dies: false, keep: .None, ignore: 0, restore: 0, most: .None }
+}
+
+pub fn Command.new(program: str) -> Command {
+    Command { program: program.clone(), words: [], sets: [], bare: false, dir: .None, input: .None, out: .None, err: .None, kills: false, more: More.none() }
+}
+
+pub fn Command.arg(move c: Command, a: str) -> Command {
+    c.words.push(a.clone())
+    c
+}
+
+pub fn Command.args(move c: Command, more: [str]) -> Command {
+    for a in more {
+        c.words.push(a.clone())
+    }
+    c
+}
+
+pub fn Command.env(move c: Command, name: str, value: str) -> Command {
+    c.sets.push((name.clone(), .Some(value.clone())))
+    c
+}
+
+pub fn Command.env_remove(move c: Command, name: str) -> Command {
+    c.sets.push((name.clone(), .None))
+    c
+}
+
+pub fn Command.env_clear(move c: Command) -> Command {
+    c.sets.clear()
+    c.bare = true
+    c
+}
+
+pub fn Command.current_dir(move c: Command, dir: str) -> Command {
+    c.dir = .Some(dir.clone())
+    c
+}
+
+pub fn Command.stdin(move c: Command, to: Stdio) -> Command {
+    c.input = .Some(to)
+    c
+}
+
+pub fn Command.stdout(move c: Command, to: Stdio) -> Command {
+    c.out = .Some(to)
+    c
+}
+
+pub fn Command.stderr(move c: Command, to: Stdio) -> Command {
+    c.err = .Some(to)
+    c
+}
+
+/// `CommandExt::uid`: it runs as this user, and when root says so with no
+/// groups but `gid`'s.
+pub fn Command.uid(move c: Command, uid: u32) -> Command {
+    c.more.uid = .Some(uid)
+    c
+}
+
+/// `CommandExt::gid`.
+pub fn Command.gid(move c: Command, gid: u32) -> Command {
+    c.more.gid = .Some(gid)
+    c
+}
+
+/// `process_group(0)`: a group of its own, named by its pid.
+pub fn Command.process_group(move c: Command, group: i32) -> Command {
+    if group != 0 {
+        base.broken<()>("not ported: a process group that is another's")
+    }
+    c.more.group = true
+    c
+}
+
+/// `setsid()` before its exec: a session of its own, and so a group.
+pub fn Command.session(move c: Command) -> Command {
+    c.more.session = true
+    c
+}
+
+/// `prctl(PR_SET_PDEATHSIG, SIGKILL)` before its exec, and no exec when
+/// this process is gone by then: it dies with this process however that
+/// dies. Linux's alone; on a Mac it outlives a killed parent.
+pub fn Command.dies_with_parent(move c: Command) -> Command {
+    c.more.dies = true
+    c
+}
+
+/// `kill_on_drop(kill)`: for `fragment.native`'s `child.start`, whose
+/// `Child.free` ends it then. (`output_within` always does.)
+pub fn Command.kill_on_drop(move c: Command, kill: bool) -> Command {
+    c.kills = kill
+    c
+}
+
+pub fn Command.kills_on_drop(c: Command) -> bool {
+    c.kills
+}
+
+/// It inherits this file of ours, under the same number.
+pub fn Command.keep_fd(move c: Command, fd: i32) -> Command {
+    c.more.keep = .Some(fd)
+    c
+}
+
+/// It starts ignoring these signals (`nohup`'s SIGHUP).
+pub fn Command.ignoring(move c: Command, signals: [i32]) -> Command {
+    c.more.ignore = mask(signals)
+    c
+}
+
+/// It starts with these at their defaults, whatever this process does with
+/// them: an ignored signal is else inherited.
+pub fn Command.default_signals(move c: Command, signals: [i32]) -> Command {
+    c.more.restore = mask(signals)
+    c
+}
+
+/// `setrlimit(RLIMIT_FSIZE)` before its exec: no file it writes grows past
+/// `most` bytes. The write past them ends it by SIGXFSZ, or fails (EFBIG)
+/// where it is `ignoring` that. `os.system.limit_files` limits this process.
+pub fn Command.limit_files(move c: Command, most: u64) -> Command {
+    c.more.most = .Some(most)
+    c
+}
+
+fn mask(signals: [i32]) -> u32 {
+    let all = 0u32
+    for n in signals {
+        if n > 0 && n < 32 {
+            all = all | (1u32 << n.to_u32())
+        }
+    }
+    all
+}
+
+/// How a process ended (`ExitStatus`), shown as Rust shows it.
+@derive(Copy, Eq)
+pub enum Status {
+    Exited { code: i32 },
+    Signaled { signal: i32, core: bool },
+}
+
+pub fn Status.success(s: Status) -> bool {
+    s == Status.Exited { code: 0 }
+}
+
+/// `code()`: none of one a signal ended.
+pub fn Status.code(s: Status) -> Option<i32> {
+    if s is .Exited { code } { .Some(code) } else { .None }
+}
+
+/// `ExitStatusExt::signal()`.
+pub fn Status.signal(s: Status) -> Option<i32> {
+    if s is .Signaled { signal, .. } { .Some(signal) } else { .None }
+}
+
+impl Show for Status {
+    fn show(s: Status, mut out: str) {
+        match s {
+            .Exited { code } => out.push("exit status: $code"),
+            .Signaled { signal, core } => {
+                out.push("signal: $signal${signal_name(signal)}")
+                if core {
+                    out.push(" (core dumped)")
+                }
+            }
+        }
+    }
+}
+
+priv fn signal_name(n: i32) -> str {
+    let names: Vec<(i32, str)> = [
+        (1, "SIGHUP"), (2, "SIGINT"), (3, "SIGQUIT"), (4, "SIGILL"), (5, "SIGTRAP"), (6, "SIGABRT"), (8, "SIGFPE"), (9, "SIGKILL"),
+        (11, "SIGSEGV"), (13, "SIGPIPE"), (14, "SIGALRM"), (15, "SIGTERM"),
+        (if std.os.linux() { 7 } else { 10 }, "SIGBUS"), (if std.os.linux() { 10 } else { 30 }, "SIGUSR1"), (if std.os.linux() { 12 } else { 31 }, "SIGUSR2"),
+    ]
+    for (of, name) in names {
+        if of == n {
+            return " ($name)"
+        }
+    }
+    ""
+}
+
+/// What `output()` answers: how it ended and every byte it wrote.
+@derive(Eq)
+pub struct Output {
+    pub status: Status,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// A started child. Nothing ends it when this goes, as with Rust's: one
+/// never waited for stays a zombie until this process ends.
+@derive(Copy)
+pub struct Child {
+    pid: i32,
+    ended: Option<Status>,
+}
+
+/// `child.id()`.
+pub fn Child.id(c: Child) -> u32 {
+    c.pid.to_u32()
+}
+
+/// `child.wait()`.
+pub fn Child.wait(mut c: Child) -> Status needs { os.All } fails { os.Error } {
+    loop {
+        if reap(mut c, 0)? is .Some(status) {
+            return status
+        }
+    }
+}
+
+/// `child.try_wait()`: none while it runs.
+pub fn Child.try_wait(mut c: Child) -> Option<Status> needs { os.All } fails { os.Error } {
+    reap(mut c, std.sys.WNOHANG)?
+}
+
+/// `child.kill()`: SIGKILL, and nothing to one already waited for.
+pub fn Child.kill(c: Child) needs { os.All } fails { os.Error } {
+    if c.ended.is_none() {
+        let _ = std.sys.ProcSys.send_signal(c.pid, std.sys.SIGKILL) catch { std.os.Errno { code } => fail os.of(code) }
+    }
+}
+
+priv fn reap(mut c: Child, options: i32) -> Option<Status> needs { os.All } fails { os.Error } {
+    if c.ended is .Some(status) {
+        return .Some(status)
+    }
+    let word = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let got = std.sys.ProcSys.wait(c.pid, mut word, options) catch { std.os.Errno { code } => {
+            if code == std.os.EINTR {
+                continue
+            }
+            fail os.of(code)
+        } }
+        if got == 0 {
+            return .None
+        }
+        break
+    }
+    let status = status_of(word.value)
+    c.ended = .Some(status)
+    .Some(status)
+}
+
+/// `waitpid(-1, WNOHANG)`: a child of this process that has ended, by its
+/// pid, whoever started it (`os.system.adopt_orphans`); none while none has,
+/// or when it has no child. Never beside a wait for one child: it may take
+/// that one's end.
+pub fn next_ended() -> Option<(u32, Status)> needs { os.All } fails { os.Error } {
+    let word = std.sys.SpawnStatus { value: 0 }
+    loop {
+        let got = std.sys.ProcSys.wait(-1, mut word, std.sys.WNOHANG) catch { std.os.Errno { code } => {
+            if code == std.os.EINTR {
+                continue
+            }
+            if code == std.os.ECHILD {
+                return .None
+            }
+            fail os.of(code)
+        } }
+        return if got == 0 { .None } else { .Some((got.to_u32(), status_of(word.value))) }
+    }
+}
+
+/// `libc::kill(pid, sig)`, its answer let go.
+pub fn signal(pid: u32, sig: i32) needs { os.All } {
+    let _ = std.sys.ProcSys.kill(pid.to_i32(), sig)
+}
+
+/// `c.spawn()`: started, its streams this process' own where it names none.
+pub fn Command.spawn(c: Command) -> Child needs { os.All } fails { os.Error } {
+    start(c, c.input ?? .Inherit, c.out ?? .Inherit, c.err ?? .Inherit)?
+}
+
+/// `c.status()`: run to its end.
+pub fn Command.status(c: Command) -> Status needs { os.All } fails { os.Error } {
+    let child = c.spawn()?
+    child.wait()?
+}
+
+/// `c.output()`: run to its end, what it wrote kept.
+pub fn Command.output(c: Command) -> Output needs { os.All } fails { os.Error } {
+    match run(c, .None)? {
+        .Some(out) => out,
+        .None => base.broken("a run without a limit does not reach one"),
+    }
+}
+
+/// `tokio::time::timeout(limit, c.kill_on_drop(true).output())`: none when
+/// it had not ended by then, and killed.
+pub fn Command.output_within(c: Command, limit_ns: u64) -> Option<Output> needs { os.All } fails { os.Error } {
+    run(c, .Some(limit_ns))?
+}
+
+priv fn run(c: Command, limit: Option<u64>) -> Option<Output> needs { os.All } fails { os.Error } {
+    let since = os.Instant.now()
+    let (out_from, out_to) = pipe()?
+    let (err_from, err_to) = pipe() catch { e => {
+        shut(out_from)
+        shut(out_to)
+        fail e
+    } }
+    let started = try start(c, c.input ?? .Null, .To { fd: out_to }, .To { fd: err_to })
+    shut(out_to)
+    shut(err_to)
+    let child = match started {
+        .Ok(child) => child,
+        .Err(e) => {
+            shut(out_from)
+            shut(err_from)
+            fail e
+        }
+    }
+    let stdout: Vec<u8> = []
+    let stderr: Vec<u8> = []
+    let done = try drain(out_from, err_from, mut stdout, mut stderr, since, limit)
+    shut(out_from)
+    shut(err_from)
+    // its streams may close before it ends: the limit holds to its end
+    let late = match done {
+        .Ok(whole) => !whole,
+        .Err(_) => true,
+    }
+    while !late && limit is .Some(most) && child.try_wait()? is .None {
+        if since.elapsed() >= most {
+            late = true
+        } else {
+            os.sleep_ms(1)
+        }
+    }
+    if late {
+        let _ = try child.kill()
+        let _ = try child.wait()
+        let _ = done?
+        return .None
+    }
+    .Some(Output { status: child.wait()?, stdout, stderr })
+}
+
+/// Both streams to their ends: false when the limit came first.
+priv fn drain(out: i32, err: i32, mut stdout: Vec<u8>, mut stderr: Vec<u8>, since: os.Instant, limit: Option<u64>) -> bool needs { os.All } fails { os.Error } {
+    let buf = Vec.filled<u8>(65_536, 0)
+    let open_out = true
+    let open_err = true
+    while open_out || open_err {
+        let wait: i32 = match limit {
+            .None => -1,
+            .Some(most) => {
+                let spent = since.elapsed()
+                if spent >= most {
+                    return false
+                }
+                // rounded up: a wait of 0 ms would spin the last one out
+                std.num.min((most - spent) / 1_000_000 + 1, 1_000_000).to_i32()
+            }
+        }
+        let batch = std.os.poll_batch(if open_out { out } else { -1 }, std.os.POLLIN)
+        batch.items[1] = std.os.PollFd { fd: if open_err { err } else { -1 }, events: std.os.POLLIN, revents: 0 }
+        let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), wait) catch { std.os.Errno { code } => {
+            if code == std.os.EINTR {
+                continue
+            }
+            fail os.of(code)
+        } }
+        if open_out && batch.items[0].revents != 0 {
+            open_out = more(out, mut buf, mut stdout)?
+        }
+        if open_err && batch.items[1].revents != 0 {
+            open_err = more(err, mut buf, mut stderr)?
+        }
+    }
+    true
+}
+
+/// One read of `fd` onto `into`: false at its end.
+priv fn more(fd: i32, mut buf: Vec<u8>, mut into: Vec<u8>) -> bool needs { os.All } fails { os.Error } {
+    let n = std.os.Libc.read(fd, mut buf) catch { std.os.Errno { code } => {
+        if code == std.os.EINTR || code == std.os.EAGAIN {
+            return true
+        }
+        fail os.of(code)
+    } }
+    into.push_bytes(buf[0..n.to_u64()])
+    n > 0
+}
+
+/// A pipe no child gets by accident: (its reading end, its writing end).
+pub fn pipe() -> (i32, i32) needs { os.All } fails { os.Error } {
+    let ends = std.sys.PipePair { read: 0, write: 0 }
+    let rc = os.Raw.pipe(mut ends)
+    if rc < 0 {
+        fail os.of(-rc)
+    }
+    (ends.read, ends.write)
+}
+
+/// Its end, whatever the close says.
+pub fn shut(fd: i32) needs { os.All } {
+    let _ = os.Raw.close(fd)
+}
+
+/// Its environment: this process', and what the command sets.
+priv fn env_of(c: Command) -> Vec<str> needs { os.All } {
+    let all: Vec<str> = if c.bare { [] } else { std.sys.inherited_env() }
+    for (name, value) in c.sets {
+        let head = "$name="
+        all = seq.keep(all, { e => !e.starts_with(head) })
+        if value is .Some(v) {
+            all.push("$head$v")
+        }
+    }
+    all
+}
+
+/// The file a program's name means: itself with a slash in it, else the
+/// first of the child's own PATH's that may run, as `execvp` looks.
+priv fn found(c: Command, env: [str]) -> str needs { os.All } fails { os.Error } {
+    if c.program.contains("/") {
+        return c.program.clone()
+    }
+    let path = "/bin:/usr/bin"
+    for e in env {
+        if e.starts_with("PATH=") {
+            path = e[5..e.len()].clone()
+        }
+    }
+    let refused = false
+    for dir in path.split(":") {
+        let at = if dir.is_empty() { "./${c.program}" } else { "$dir/${c.program}" }
+        let there = try files.metadata(at)
+        if there is .Ok(m) && m.is_file() {
+            if m.mode & 0x49 != 0 {
+                return at
+            }
+            refused = true
+        }
+    }
+    fail os.of(if refused { std.os.EACCES } else { std.os.ENOENT })
+}
+
+priv fn argv_of(c: Command) -> Vec<str> {
+    let all: Vec<str> = [c.program.clone()]
+    for w in c.words {
+        all.push(w.clone())
+    }
+    all
+}
+
+priv fn checked(rc: i32) fails { os.Error } {
+    if rc != 0 {
+        fail os.of(rc)
+    }
+}
+
+/// One stream's place in the child: nothing for its parent's own.
+priv fn placed(mut actions: std.sys.SpawnActions, fd: i32, to: Stdio) needs { os.All } fails { os.Error } {
+    match to {
+        .Inherit => (),
+        .Null => checked(std.sys.ProcSys.actions_open(mut actions, fd, "/dev/null", if fd == 0 { std.os.O_RDONLY } else { std.os.O_WRONLY }, 0))?,
+        .To { fd: from } => checked(std.sys.ProcSys.actions_dup(mut actions, from, fd))?,
+        .Piped => base.broken("not ported: a piped stream of a child that is only started"),
+    }
+}
+
+/// A child as c/child.c takes it: its program, words, environment and
+/// directory as bytes, each word ended by a NUL.
+struct Plan { program: Vec<u8>, argv: Vec<u8>, env: Vec<u8>, dir: Vec<u8>, how: os.Asked }
+
+priv fn block(words: [str]) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for w in words {
+        all.push_str(w)
+        all.push(0)
+    }
+    all
+}
+
+priv fn number(to: Stdio) -> i32 {
+    match to {
+        .Inherit => -1,
+        .Null => -2,
+        .To { fd } => fd,
+        .Piped => base.broken("not ported: a piped stream of a child that is only started"),
+    }
+}
+
+/// How it is started with these streams, or what refuses it before that.
+fn Command.plan(c: Command, input: Stdio, out: Stdio, err: Stdio) -> Plan needs { os.All } fails { os.Error } {
+    let env = env_of(c)
+    for w in c.words {
+        if w.contains("\0") {
+            fail os.error(.InvalidInput, "nul byte found in provided data")
+        }
+    }
+    for e in env {
+        if e.contains("\0") {
+            fail os.error(.InvalidInput, "nul byte found in provided data")
+        }
+    }
+    let m = c.more
+    let how = os.Asked {
+        uid: if m.uid is .Some(n) { n.to_i64() } else { -1 },
+        gid: if m.gid is .Some(n) { n.to_i64() } else { -1 },
+        input: number(input),
+        out: number(out),
+        err: number(err),
+        group: if m.group { 1 } else { 0 },
+        session: if m.session { 1 } else { 0 },
+        dies: if m.dies { 1 } else { 0 },
+        keep: m.keep ?? -1,
+        ignore: m.ignore,
+        restore: m.restore,
+        most: if m.most is .Some(n) { n.to_i64() } else { -1 },
+    }
+    let program: Vec<u8> = []
+    program.push_str(found(c, env)?)
+    let dir: Vec<u8> = []
+    if c.dir is .Some(d) {
+        dir.push_str(d)
+    }
+    Plan { program, argv: block(argv_of(c)), env: block(env), dir, how }
+}
+
+/// A child that tells when it has ended, for `fragment.native`'s
+/// `child.start`: `ended` reads its end then. Whoever holds one asks it
+/// nothing after `leave`, which reaps it when it ends.
+@derive(Copy)
+pub struct Kid { pub pid: i32, pub ended: i32, held: u64 }
+
+pub fn Command.start_kid(c: Command, input: Stdio, out: Stdio, err: Stdio) -> Kid needs { os.All } fails { os.Error } {
+    let p = c.plan(input, out, err)?
+    let begun = os.Begun { pid: 0, ended: -1 }
+    let held = os.Raw.kid_start(p.program, p.argv, p.env, p.dir, p.how, mut begun)
+    if held == 0 {
+        fail os.of(-begun.pid)
+    }
+    Kid { pid: begun.pid, ended: begun.ended, held }
+}
+
+/// How it ended, once it has.
+pub fn Kid.status(k: Kid) -> Option<Status> needs { os.All } {
+    let word = std.sys.SpawnStatus { value: 0 }
+    if os.Raw.kid_status(k.held, mut word) == 0 { .None } else { .Some(status_of(word.value)) }
+}
+
+/// `kill(pid, sig)` while it has not been reaped, and with `group` to its
+/// whole group, whether it lives or not.
+pub fn Kid.signal(k: Kid, sig: i32, group: bool) needs { os.All } {
+    let _ = os.Raw.kid_signal(k.held, sig, if group { 1 } else { 0 })
+}
+
+pub fn Kid.leave(k: Kid) needs { os.All } { os.Raw.kid_leave(k.held) }
+
+/// What the command says of a stream, if anything.
+pub fn Command.streams(c: Command) -> (Option<Stdio>, Option<Stdio>, Option<Stdio>) { (c.input, c.out, c.err) }
+
+priv fn status_of(word: i32) -> Status {
+    let sig = word & 0x7f
+    if sig == 0 { .Exited { code: (word >> 8) & 0xff } } else { .Signaled { signal: sig, core: word & 0x80 != 0 } }
+}
+
+priv fn start(c: Command, input: Stdio, out: Stdio, err: Stdio) -> Child needs { os.All } fails { os.Error } {
+    if c.more != More.none() {
+        let p = c.plan(input, out, err)?
+        if c.more.dies {
+            base.broken<()>("not ported: dies_with_parent of a child that is only spawned: start it with fragment.native's child.start")
+        }
+        let pid = os.Raw.spawn(p.program, p.argv, p.env, p.dir, p.how)
+        if pid < 0 {
+            fail os.of(-pid)
+        }
+        return Child { pid, ended: .None }
+    }
+    for w in c.words {
+        if w.contains("\0") {
+            fail os.error(.InvalidInput, "nul byte found in provided data")
+        }
+    }
+    let env = env_of(c)
+    let program = found(c, env)?
+    let argv = argv_of(c)
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    checked(std.sys.ProcSys.actions_init(mut actions))?
+    checked(std.sys.ProcSys.attrs_init(mut attrs))?
+    let pid = std.sys.SpawnPid { value: 0 }
+    let started = try {
+        placed(mut actions, 0, input)?
+        placed(mut actions, 1, out)?
+        placed(mut actions, 2, err)?
+        if c.dir is .Some(dir) {
+            provide { std.mem.Arena } {
+                let at = std.ffi.CStr.from_str(dir) catch { std.Malformed { .. } => fail os.error(.InvalidInput, "nul byte found in provided data") }
+                checked(os.Raw.addchdir(mut actions, at))?
+            }
+        }
+        let none = std.sys.SigSet { words: [0; 16] }
+        let pipe_only = std.sys.SigSet { words: [0; 16] }
+        pipe_only.words[0] = 1 << (std.sys.SIGPIPE - 1).to_u64()
+        checked(std.sys.ProcSys.attrs_sigmask(mut attrs, mut none))?
+        checked(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut pipe_only))?
+        checked(std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK))?
+        // it answers the error's number itself, not -1 and errno
+        // not while a pipe is half made (c/child.c)
+        os.Raw.forking(1)
+        let rc = std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(actions), .Some(attrs), argv, env) catch { std.os.Errno { code } => code }
+        os.Raw.forking(0)
+        checked(rc)?
+    }
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    started?
+    Child { pid: pid.value, ended: .None }
+}
+
+/// `CommandExt::exec()`: this process becomes the program. It answers only
+/// what refused it.
+pub fn Command.exec(c: Command) -> os.Error needs { os.All } {
+    if c.more != More.none() || c.dir.is_some() || c.input.is_some() || c.out.is_some() || c.err.is_some() {
+        base.broken<()>("not ported: exec with a directory or streams of its own")
+    }
+    let env = env_of(c)
+    let program = found(c, env) catch { e => return e }
+    let argv = argv_of(c)
+    let none = std.sys.SigSet { words: [0; 16] }
+    let had = std.sys.SigSet { words: [0; 16] }
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_SETMASK, mut none, mut had)
+    let _ = std.sys.ProcSys.signal(std.sys.SIGPIPE, 0)
+    let _ = std.sys.ProcSys.execve(program, argv, env) catch { std.os.Errno { code } => return os.of(code) }
+    os.other("exec answered without a word")
+}

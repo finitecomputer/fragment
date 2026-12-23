@@ -1,0 +1,2664 @@
+/// Jobs, triggers, and the inbox (docs/api.md, Jobs and triggers).
+///
+/// A **run** is one execution of an operation outside a request: a job
+/// someone called, or a mutation or job a trigger started. Each run is a
+/// Workflow instance (`Job` in entry.mjs) that drives it one step at
+/// a time by calling back into this supervisor (fragment/calls.rs):
+///
+///   `JobAdvance` {run, attempt, count, failed?}   re-run the job's body
+///        in the app facet over the answers of its first `count` steps, up
+///        to its next step
+///   `JobEffect`  {run, attempt, index, kind, args}   perform that step
+///        (call an operation, fetch with secrets added here, publish, …)
+///        and keep its answer
+///   `JobFinish`  {run, attempt, error}     the Workflow gave up
+///
+/// Every callback names the fragment's incarnation, checked with its run
+/// (`current_run`); a step's kind and args decode into
+/// `fragment_core::steps::Step`, and a run's row into `RunRow`.
+///
+/// Each step's answer is kept here (`steps`, by run, attempt, and index)
+/// before the Workflow hears that the step is done, and the job's body
+/// reads the answers back from there, so an advance carries a count, not
+/// every answer so far. A step the Workflow tries again because its reply
+/// was lost (a timeout, a crash) is answered from what was kept, not
+/// performed again. One that was cut short before its answer was kept is
+/// performed again, so a step runs at least once, as a Workflow step does:
+/// each effect is keyed by its run and step (a call's operation id, a
+/// publish's record, a commit, a push, an `Idempotency-Key` on a fetch that
+/// may change something), so a repeat changes nothing twice where its
+/// receiver honours the key. Only an answer the
+/// cell never gave comes from the Workflow: a step that ran out of its
+/// retries, whose error the next advance carries (`failed`). The Workflow
+/// records each callback, so a crash resumes at the step it was on, and a
+/// step that fails for a reason that may pass (an upstream 5xx, a network
+/// error) is retried with backoff. A run that fails for good is **held**:
+/// kept with its input until someone replays it; its kept answers go when
+/// it finishes, and a replay takes every step afresh. An attempt runs on
+/// the app's code installed at its first advance (`runs.code`): its kept
+/// answers are that code's steps', so an advance on other code starts it over.
+///
+/// **Triggers** start runs as the fragment itself, with an editor's reach:
+/// cron schedules (on this object's alarm), records appended to a channel
+/// (the inbox is one), and moves of `main` that touch matching files. An
+/// operation's triggers pause themselves after repeated held runs or too
+/// many runs in an hour, and a chain of triggered runs deeper than the hop
+/// budget is blocked as a loop. Calls are never paused or rate-ceilinged.
+/// Past its owner's overdraft (decision 27) a trigger's run is blocked,
+/// saying why, until a top-up: the fragment is read-only, and its own
+/// schedule writes no more than its members may (Paul, 2026-10-03).
+namespace fragment.cell.jobs
+
+/// How far a fetch carries the chain it is part of (another fragment's inbox reads it).
+pub const HOPS_HEADER: str = "x-fragment-hops"
+/// Internal header set by `job.invoke` naming the target life (`npub`) bound at grant time.
+pub const EXPECTED_LIFE_HEADER: str = "x-fragment-expected-life"
+/// Internal response header set by `api_op` for `job.invoke` callers (`query`, `mutation`, `job`).
+pub const OP_KIND_HEADER: str = "x-fragment-op-kind"
+/// What a fetch that is not a GET or a HEAD names its step by (`step_fetch`).
+priv const IDEMPOTENCY_HEADER: str = "idempotency-key"
+/// A run whose Workflow could not be started is tried again this soon.
+priv const QUEUED_RETRY_MS: i64 = 10_000
+
+/// The bridge's bound on a turn that says nothing (images/bridge/src/
+/// limits.rs, its own workspace): a copy, held to it by xtask's guards, as
+/// the shell's is. Past it, a turn's last record says no one is at work.
+priv const TURN_IDLE_MS_MAX: i64 = 15 * 60 * 1000
+
+/// The attempt (replays count) at which a change of the app's code under
+/// a run holds it rather than starting it over, so code that keeps
+/// changing cannot spin it.
+priv const CODE_CHANGED_ATTEMPTS_MAX: u32 = 8
+
+/// Test fleets: the longest an advance is held (`hold-advances`), and how
+/// often a held one looks again.
+pub const TEST_HOLD_MAX_MS: u64 = 20_000
+pub const TEST_HOLD_POLL_MS: u64 = 50
+/// Queued runs started a pass, in one `createBatch` (which takes at most 100).
+priv const LAUNCH_BATCH: u64 = 100
+/// Running runs checked against their Workflow per alarm, once they are this old.
+priv const RECONCILE_BATCH: i64 = 25
+priv const RECONCILE_AFTER_MS: i64 = 60_000
+priv const FETCH_HEADERS_MAX: u64 = 64
+/// Paths a file trigger passes its run (the rest are counted).
+priv const FILES_INPUT_MAX: u64 = 200
+priv const ERROR_MAX_CHARS: u64 = 2000
+
+pub struct NewRun {
+    pub op: str,
+    pub via: fragment.proto.Via,
+    pub trigger: Option<str>,
+    pub principal: str,
+    /// Whose ask it is when that is someone else than its agent's owner
+    /// (`Invocation::other`): its own replays, and its paid steps capped
+    /// (ai.rs `paying`). App code's runs have none.
+    pub asker: Option<str>,
+    /// Whom an agent's run acts for, its owner too (`Invocation::asker`):
+    /// whom its app is told it runs for (`ops::told`), and its calls'. No
+    /// key nor charge reads it. App code's runs have none.
+    pub acting_for: Option<str>,
+    pub role: fragment.proto.Role,
+    pub depth: u32,
+    /// (operation id, input hash) when a caller named the run: calling
+    /// again with that id answers the same run.
+    pub call: Option<(str, str)>,
+    pub input: std.json.Value,
+    /// Why the owner's fragments are read-only, when they are (meter.rs
+    /// `read_only`, asked before the trigger fired): a triggered run is
+    /// then blocked. A call's is `None`: its caller's write was refused
+    /// already.
+    pub owner_read_only: Option<fragment.proto.ledger.Why>,
+}
+
+pub struct Started {
+    pub id: i64,
+    pub status: fragment.proto.RunStatus,
+    pub replayed: bool,
+}
+
+/// Why a step did not produce a value: for good (the job sees an error it
+/// may catch), for now (the Workflow retries the step), or waiting on a target
+/// job to finish (the Workflow sleeps without holding a DO and polls that run
+/// directly).
+pub enum StepFail {
+    Permanent(str),
+    Retry(str),
+    Wait { ms: u64, run: i64 },
+}
+
+pub fn permanent(m: str) -> StepFail {
+    StepFail.Permanent(m.clone())
+}
+
+/// A file step's failure: `main` or code.storage not answering passes;
+/// anything else (a bad path, a file too large) is for good.
+priv fn settle_files(e: fragment.cell.error.CellError) -> StepFail needs { worker.Host } {
+    match e.code {
+        .HostFailed | .UpstreamFailed => StepFail.Retry(e.public_message()),
+        _ => permanent(e.message()),
+    }
+}
+
+priv fn clip(s: str) -> str {
+    base.first_chars(s, ERROR_MAX_CHARS)
+}
+
+/// What `kept_answers` found for a run's first steps.
+priv enum Kept {
+    All(Vec<fragment.core.steps.StepResult>),
+    /// The first step with no kept answer.
+    Missing(u64),
+    /// Together they are over `JOB_RESULTS_MAX_BYTES`.
+    TooLarge,
+}
+
+/// A `runs` row as the cell wrote it (`RUN_COLUMNS`), decoded once. Its
+/// input and output are read where they are needed.
+pub struct RunRow {
+    pub id: i64,
+    pub op: str,
+    pub via: fragment.proto.Via,
+    /// The cron schedule, channel, file pattern, or parent run.
+    pub trigger: Option<str>,
+    /// Who it acts as: an identity, an anonymous visitor, or the fragment's own key.
+    pub principal: str,
+    /// Whose ask it is, when that is someone else than its agent's owner
+    /// (`NewRun::asker`; Fragment step 15).
+    pub asker: Option<str>,
+    /// Whom an agent's run acts for (`NewRun::acting_for`): read through
+    /// `RunRow::acting_for`.
+    priv acting_for: Option<str>,
+    pub role: fragment.proto.Role,
+    pub depth: u32,
+    pub status: fragment.proto.RunStatus,
+    pub attempt: u32,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+    pub error: Option<str>,
+    /// The app's code (its loader id) this attempt took its first step on.
+    pub code: Option<str>,
+}
+
+/// Whom it acts for, as its app is told (`ops::told`) and its calls
+/// ask: whom its agent acted for, its owner too; one from before the
+/// column has its other asker alone, if any (no evidence of more).
+pub fn RunRow.acting_for(me: RunRow) -> Option<str> {
+    base.either(me.acting_for.clone(), me.asker.clone())
+}
+
+priv const RUN_COLUMNS: str = "id, op, via, trigger, principal, asker, acting_for, role, depth, status, attempt, created_at, finished_at, error, code"
+/// What a run's paid steps were charged (`charges`, ai.rs).
+priv const RUN_COST: str = "(SELECT SUM(micros) FROM charges WHERE charges.run = runs.id) AS cost_micros"
+
+/// Only the cell writes `runs`: a NOT NULL column that is missing, or a
+/// stored state that does not parse, is corruption, never a default.
+priv fn run_row(r: std.json.Value) -> RunRow {
+    let row = RunRow {
+        id: (js.at(r, "id").as_i64() ?? base.broken("runs.id is INTEGER NOT NULL: ${shape.text(r)}")),
+        op: "${(js.at(r, "op").as_str() ?? base.broken("runs.op is TEXT NOT NULL: ${shape.text(r)}"))}",
+        // a via a later release writes reads as written (Via::Unknown)
+        via: fragment.proto.Via.from_str(js.at(r, "via").as_str() ?? base.broken("runs.via is TEXT NOT NULL: ${shape.text(r)}")),
+        trigger: js.at(r, "trigger").as_str().map({ move x => x.clone() }),
+        principal: "${(js.at(r, "principal").as_str() ?? base.broken("runs.principal is TEXT NOT NULL: ${shape.text(r)}"))}",
+        asker: js.at(r, "asker").as_str().map({ move x => x.clone() }),
+        acting_for: js.at(r, "acting_for").as_str().map({ move x => x.clone() }),
+        role: (fragment.proto.Role.parse((js.at(r, "role").as_str() ?? base.broken("runs.role is TEXT NOT NULL: ${shape.text(r)}"))) ?? base.broken("runs.role is a role: ${shape.text(r)}")),
+        depth: (ints.u32((js.at(r, "depth").as_i64() ?? base.broken("runs.depth is INTEGER NOT NULL: ${shape.text(r)}"))) catch { _ => base.broken("runs.depth is a small count: ${shape.text(r)}") }),
+        status: (fragment.proto.RunStatus.parse((js.at(r, "status").as_str() ?? base.broken("runs.status is TEXT NOT NULL: ${shape.text(r)}"))) ?? base.broken("runs.status is a run status: ${shape.text(r)}")),
+        attempt: (ints.u32((js.at(r, "attempt").as_i64() ?? base.broken("runs.attempt is INTEGER NOT NULL: ${shape.text(r)}"))) catch { _ => base.broken("runs.attempt is a small count: ${shape.text(r)}") }),
+        created_at: (js.at(r, "created_at").as_i64() ?? base.broken("runs.created_at is INTEGER NOT NULL: ${shape.text(r)}")),
+        finished_at: js.at(r, "finished_at").as_i64(),
+        error: js.at(r, "error").as_str().map({ move x => x.clone() }),
+        code: js.at(r, "code").as_str().map({ move x => x.clone() }),
+    }
+    assert row.attempt >= 1 // a run's attempts count from 1: {r}
+    row
+}
+
+/// A JSON column the cell wrote from a value.
+priv fn stored_json(r: std.json.Value, column: str) -> std.json.Value {
+    let text = (js.at(r, column).as_str() ?? base.broken("runs.$column is TEXT: ${shape.text(r)}"))
+    (js.parse(text) catch { e => base.broken("runs.$column is the JSON the cell wrote: ${js.says(e)}") })
+}
+
+/// A secret's row: its sealed value, and the hosts it may go to (none for
+/// one set before secrets named hosts, which fills nowhere).
+pub struct StoredSecret {
+    pub sealed: str,
+    pub hosts: Vec<str>,
+}
+
+/// What a job fetch's `{{NAME}}` placeholder resolved to.
+priv enum FillItem {
+    /// A local app secret or pasted Vault secret, ready to substitute directly.
+    Secret { value: str, lent: bool },
+    /// A connected account lent through its owner's Vault: planned through
+    /// `swap::AppPlan`, its token asked as it goes (`connections::lent_token`).
+    Connection { owner: str, conn: fragment.proto.vault.ConnectionRef },
+}
+
+/// A run as `GET runs` shows it to a reader; `detail` is its input and
+/// output, when one run is read; `shown`, whether the reader sees what may
+/// hold the record that started it (`input_shown`): its input and error.
+priv fn run_view(row: RunRow, cost_micros: Option<i64>, detail: Option<(std.json.Value, Option<std.json.Value>)>, shown: bool) -> fragment.proto.Run {
+    let input: Option<std.json.Value> = .None
+    let output: Option<std.json.Value> = .None
+    if detail is .Some((given, answered)) {
+        if shown {
+            input = .Some(given.clone())
+        }
+        output = answered.clone()
+    }
+    let error: Option<str> = if shown { row.error } else { .None }
+    fragment.proto.Run {
+        id: row.id,
+        op: row.op.clone(),
+        via: row.via.clone(),
+        trigger: row.trigger.clone(),
+        principal: fragment.core.npub.display(row.principal),
+        status: row.status,
+        attempt: row.attempt,
+        depth: row.depth,
+        created_at: row.created_at,
+        finished_at: row.finished_at,
+        error,
+        input,
+        output,
+        cost_micros,
+        withheld: !shown,
+    }
+}
+
+/// A `steps` row: one step's answer as the cell kept it.
+@derive(std.Json, shape.Serde)
+pub struct StepRow {
+    priv idx: i64,
+    priv kind: str,
+    /// The value's JSON text, or none when the step failed.
+    priv value: Option<str>,
+    priv error: Option<str>,
+}
+
+priv fn StepRow.size(me: StepRow) -> u64 {
+    me.kind.len() + me.value.clone().map_or(0, { move x => x.len() }) + me.error.clone().map_or(0, { move x => x.len() })
+}
+
+/// Only the cell writes `steps`, and its CHECK keeps exactly one of
+/// value and error: anything else is corruption.
+pub fn StepRow.answer(move me: StepRow) -> fragment.core.steps.StepResult {
+    let outcome = match (me.value, me.error) {
+        (.Some(v), .None) => fragment.core.steps.StepOutcome.Value((js.parse(v) catch { e => base.broken("steps.value is the JSON the cell wrote: ${js.says(e)}") })),
+        (.None, .Some(e)) => fragment.core.steps.StepOutcome.Error(e),
+        _ => base.broken("a steps row holds a value or an error, not both or neither"),
+    }
+    fragment.core.steps.StepResult { kind: me.kind, outcome }
+}
+
+/// What admits a delivery to a fragment's inbox: its inbox token, or, when
+/// its code names an inbox (`InboxSecret`), its secret, by the delivery's
+/// headers.
+pub enum Admits {
+    Token(str),
+    Code { inbox: fragment.core.manifest.InboxDecl, headers: worker.Headers },
+}
+
+/// What app code is handed of a record (a trigger's run, an inbox's
+/// answer query): `{channel, record}`, the record as it was before the
+/// platform stamped who wrote it and whose ask it was (FIN-615), so an
+/// app's own input schema reads it as it always has.
+priv fn app_input(record: fragment.proto.ChannelRecord) -> std.json.Value {
+    let unstamped = fragment.proto.ChannelRecord { author: .None, asker: .None, schedule: .None, mandate: .None, ..record.clone() }
+    js.obj([("channel", shape.of(record.channel)), ("record", shape.of(unstamped))])
+}
+
+/// The fragment's own key: who triggered runs act as.
+pub fn fragment.cell.fragment.FragmentCell.own_key(me: fragment.cell.fragment.FragmentCell) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (fragment.core.npub.parse(me.must(fragment.cell.fragment.MetaKey.Npub)?) ?? fail fragment.cell.error.CellError.host("the stored npub does not parse"))
+}
+
+/// The operations whose triggers are paused, in the order they were.
+pub fn fragment.cell.fragment.FragmentCell.paused_ops(me: fragment.cell.fragment.FragmentCell) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT op FROM paused_ops ORDER BY at, op", [])?
+    (rows.map({ r => "${(base.must(js.at(r, "op").as_str(), "paused_ops.op is TEXT"))}" }))
+}
+
+priv fn fragment.cell.fragment.FragmentCell.is_paused(me: fragment.cell.fragment.FragmentCell, op: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    !me.rows("SELECT op FROM paused_ops WHERE op = ?", [op.bound()])?.is_empty()
+}
+
+/// Where an operation's auto-pause count starts: held runs finished
+/// before its last unpause do not count.
+priv fn fragment.cell.fragment.FragmentCell.breaker_reset_at(me: fragment.cell.fragment.FragmentCell, op: str) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT reset_at FROM op_breakers WHERE op = ?", [op.bound()])?
+    rows.get_view(0).map_or(0, { move r => base.must(js.at(r, "reset_at").as_i64(), "op_breakers.reset_at is INTEGER") })
+}
+
+/// Pauses or unpauses an operation's triggers; `by` is an npub or `auto`.
+/// Answers whether that changed anything.
+priv fn fragment.cell.fragment.FragmentCell.set_paused(me: fragment.cell.fragment.FragmentCell, op: str, paused: bool, by: str, why: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    let changed = if paused {
+        me.rows("INSERT INTO paused_ops (op, by, at) VALUES (?, ?, ?) ON CONFLICT (op) DO NOTHING RETURNING op", [op.bound(), by.bound(), now])?
+    } else {
+        let gone = me.rows("DELETE FROM paused_ops WHERE op = ? RETURNING op", [op.bound()])?
+        if !gone.is_empty() {
+            // held runs from before the unpause no longer count toward the next auto-pause
+            me.exec(
+                "INSERT INTO op_breakers (op, reset_at) VALUES (?, ?) ON CONFLICT (op) DO UPDATE SET reset_at = excluded.reset_at",
+                [op.bound(), now],
+            )?
+        }
+        gone
+    }
+    if changed.is_empty() {
+        return false
+    }
+    assert me.is_paused(op)? == paused // the pause of {op} was written
+    let kind = match (paused, by) {
+        (true, "auto") => "op.auto-paused",
+        (true, _) => "op.paused",
+        (false, _) => "op.unpaused",
+    }
+    let summary = if why.is_empty() { "$op by $by" } else { "$op by $by: $why" }
+    me.event(kind, summary, js.obj([("op", shape.of(op)), ("by", shape.of(by))]))
+    true
+}
+
+/// Records a run: queued to start, or blocked. The alarm starts queued
+/// runs (`launch_queued`), armed once the caller is done writing.
+pub fn fragment.cell.fragment.FragmentCell.start_run(me: fragment.cell.fragment.FragmentCell, r: NewRun) -> Started needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if r.call is .Some((id, sha)) {
+        // keyed by its caller, and the asker they act for if another
+        let prior = me.rows(
+            "SELECT id, status, input_sha FROM runs WHERE principal = ? AND call_id = ? AND asker IS ?",
+            [r.principal.bound(), id.bound(), r.asker.bound()],
+        )?
+        if prior.get_view(0) is .Some(p) {
+            if js.at(p, "input_sha") != shape.of(sha) {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.ConflictingBody, "this operation id was already used with a different input")
+            }
+            let status = base.must(js.at(p, "status").as_str().and_then({ move x => fragment.proto.RunStatus.parse(x) }), "runs.status is a run status")
+            return Started { id: base.must(js.at(p, "id").as_i64(), "runs.id is INTEGER"), status, replayed: true }
+        }
+    }
+    let triggered = r.via.triggered()
+    let now = fragment.cell.js.now_ms()
+    let blocked: Option<str> = if r.depth > fragment.proto.limits.HOP_DEPTH_MAX {
+        let why = "${r.depth} hops deep: triggered runs chained past the budget of ${fragment.proto.limits.HOP_DEPTH_MAX} (a loop?)"
+        me.event("cycle.detected", "${r.op}: $why", js.obj([("op", shape.of(r.op)), ("depth", shape.of(r.depth))]))
+        Option.Some(why)
+    } else if triggered && me.is_paused(r.op)? {
+        Option.Some("${r.op} is paused (`fragment unpause`)")
+    } else if r.owner_read_only.filter({ _ => triggered }) is .Some(why) {
+        Option.Some("${fragment.cell.meter.read_only_refusal(why).message()}: its triggers start no runs until then")
+    } else if triggered
+        && fragment.core.connectors.trips_hourly_breaker(
+            me.count_of(
+                "SELECT COUNT(*) AS n FROM runs WHERE op = ? AND via NOT IN ('call', 'job') AND status != 'blocked' AND created_at > ?",
+                [r.op.bound(), .Integer(now - 3_600_000)],
+            )?,
+            me.runs_connector()?,
+        )
+    {
+        let why = "${fragment.proto.limits.TRIGGERED_RUNS_PER_HOUR} triggered runs in the last hour"
+        me.set_paused(r.op, true, "auto", why)?
+        Option.Some("${r.op} was paused: $why")
+    } else {
+        .None
+    }
+    let status = if blocked.is_some() { fragment.proto.RunStatus.Blocked } else { fragment.proto.RunStatus.Queued }
+    let (call_id, sha) = match r.call {
+        .Some((id, sha)) => (id.bound(), sha.bound()),
+        .None => (worker.SqlStorageValue.Null, worker.SqlStorageValue.Null),
+    }
+    let finished = if blocked.is_some() { worker.SqlStorageValue.Integer(now) } else { worker.SqlStorageValue.Null }
+    let rows = me.rows(
+        "INSERT INTO runs (op, via, trigger, principal, asker, acting_for, role, depth, call_id, input_sha, input, status, attempt, error, created_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?) RETURNING id",
+        [
+            r.op.bound(),
+            r.via.as_str().bound(),
+            r.trigger.bound(),
+            r.principal.bound(),
+            r.asker.bound(),
+            r.acting_for.bound(),
+            r.role.as_str().bound(),
+            .Integer(r.depth.to_i64()),
+            call_id,
+            sha,
+            shape.text(r.input).bound(),
+            status.as_str().bound(),
+            blocked.bound(),
+            .Integer(now),
+            finished,
+        ],
+    )?
+    // A blocked run is its own record (no event each: a paused inbox would flood the log).
+    let id = (rows.get_view(0).and_then({ move r => js.at(r, "id").as_i64() }) ?? fail fragment.cell.error.CellError.host("a run insert returned no id"))
+    Started { id, status, replayed: false }
+}
+
+pub fn fragment.cell.fragment.FragmentCell.count_of(me: fragment.cell.fragment.FragmentCell, q: str, move binds: Vec<worker.SqlStorageValue>) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    base.must(me.rows(q, binds)?.get_view(0).and_then({ move r => js.at(r, "n").as_u64() }), "COUNT(*) answers one integer")
+}
+
+/// A run's name beyond this fragment: unique across the fleet (the
+/// Workflow binding is shared by every fragment, and a vendor scopes
+/// idempotency keys by account) and across a deleted fragment's
+/// reincarnations.
+priv fn fragment.cell.fragment.FragmentCell.run_key(me: fragment.cell.fragment.FragmentCell, run: i64) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let got = me.metas([fragment.cell.fragment.MetaKey.Npub, fragment.cell.fragment.MetaKey.CreatedAt])?
+    let (npub, created_at) = (got[0].clone(), got[1].clone())
+    let (npub, created_at) = ((npub ?? fail fragment.cell.fragment.missing(fragment.cell.fragment.MetaKey.Npub)), (created_at ?? fail fragment.cell.fragment.missing(fragment.cell.fragment.MetaKey.CreatedAt)))
+    "${npub[5..25]}-$created_at-r$run"
+}
+
+/// A Workflow instance id: one per attempt of a run.
+priv fn fragment.cell.fragment.FragmentCell.instance_id(me: fragment.cell.fragment.FragmentCell, run: i64, attempt: u32) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    "${me.run_key(run)?}-a$attempt"
+}
+
+/// A start that cannot be made is tried again later, never at once.
+priv fn fragment.cell.fragment.FragmentCell.launch_later(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    let _ = try me.set_meta(fragment.cell.fragment.MetaKey.LaunchRetryAt, "${fragment.cell.js.now_ms() + QUEUED_RETRY_MS}")
+}
+
+/// Starts the Workflows of queued runs (at most `LAUNCH_BATCH`), from
+/// the alarm alone and as its first call out (`alarm`), all in one
+/// `createBatch`, with nothing awaited before it. A Workflow keeps the
+/// subrequest budget of the call that made it, and on Cloudflare a call
+/// a busy object makes after an await may take another request's deeper
+/// budget: started behind other calls, runs lost 2 hops a generation
+/// until a job's next call into an object failed ("Subrequest depth
+/// limit exceeded") or `createBatch` made nothing (the D2b depth spike;
+/// xtask/src/guards.rs holds the order). A request arms the alarm
+/// (`arm_launch`). A failure leaves them queued, tried again
+/// `QUEUED_RETRY_MS` later. Answers how many it started.
+pub fn fragment.cell.fragment.FragmentCell.launch_queued(me: fragment.cell.fragment.FragmentCell) -> u64 needs { worker.Host } {
+    // a release that may not read this storage starts nothing, and an
+    // ended life has nothing to start
+    if me.schema.refused() || !((try me.meta(fragment.cell.fragment.MetaKey.CreatedAt)) is .Ok(.Some(_))) {
+        return 0
+    }
+    // one launcher at a time, held with no await
+    if me.launching.replace(true) {
+        return 0
+    }
+    defer me.launching.set(false)
+    let retry: i64 = (base.flat((try me.meta(fragment.cell.fragment.MetaKey.LaunchRetryAt)).ok()).and_then({ move s => nums.read_i64(s) }) ?? 0)
+    if retry > fragment.cell.js.now_ms() {
+        return 0
+    }
+    let .Ok(rows) =
+        try me.rows("SELECT $RUN_COLUMNS FROM runs WHERE status = 'queued' ORDER BY id LIMIT ?", [.Integer(LAUNCH_BATCH.to_i64())])
+    else {
+        me.launch_later()
+        return 0
+    }
+    // most passes queue nothing: they read no more than this
+    if rows.is_empty() {
+        return 0
+    }
+    let .Ok(name) = try me.name() else {
+        me.launch_later()
+        return 0
+    }
+    let .Ok(incarnation) = try me.must(fragment.cell.fragment.MetaKey.CreatedAt) else {
+        me.launch_later()
+        return 0
+    }
+    let runs: Vec<(str, std.json.Value, RunRow)> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let run = run_row(row)
+        let .Ok(instance) = try me.instance_id(run.id, run.attempt) else {
+            me.launch_later()
+            return 0
+        }
+        let params = js.obj([
+            ("fragment", shape.of(name)),
+            ("incarnation", shape.of(incarnation)),
+            ("run", shape.of(run.id)),
+            ("attempt", shape.of(run.attempt)),
+        ])
+        runs.push((instance, params, run))
+    }
+    let items: Vec<(str, std.json.Value)> = runs.map({ one => (one.0.clone(), one.1.clone()) })
+    let made = try fragment.cell.js.jobs_create_batch(me.env.raw(), items)
+    if me.cfg.test_hooks {
+        me.held_launch()
+    }
+    // a life ended, or made again, while the batch was asked: nothing is
+    // written into the next (its runs' ids start again from 1, ended.rs),
+    // and its Workflows stop at their first call (`current_run`)
+    if base.flat((try me.meta(fragment.cell.fragment.MetaKey.CreatedAt)).ok()) != .Some(incarnation) {
+        return 0
+    }
+    if made is .Err(e) {
+        let ids: Vec<i64> = runs.map({ pair => let (_, _, run) = pair; run.id })
+        me.event("run.launch-failed", "${ids.len()} queued runs: their Workflows did not start: ${e.message()}", js.obj([("runs", shape.of(ids))]))
+        me.launch_later()
+        return 0
+    }
+    for (_, _, run) in runs {
+        let (id, attempt) = (run.id, run.attempt)
+        let _ = try me.exec(
+            "UPDATE runs SET status = 'running', launched_at = ? WHERE id = ? AND attempt = ? AND status = 'queued'",
+            [.Integer(fragment.cell.js.now_ms()), .Integer(id), .Integer(attempt.to_i64())],
+        )
+        me.event("run.started", "${run.op} run #$id (attempt $attempt, via ${run.via.as_str()})", js.obj([("run", shape.of(id)), ("attempt", shape.of(attempt))]))
+    }
+    runs.len()
+}
+
+/// The run a Workflow callback is for, if it is of this fragment's
+/// life (a Workflow from a deleted fragment's earlier life stops), and
+/// still that attempt and unfinished (a replay or a finish makes older
+/// instances stop).
+priv fn fragment.cell.fragment.FragmentCell.current_run(me: fragment.cell.fragment.FragmentCell, incarnation: str, run: i64, attempt: u32) -> Option<RunRow> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.meta(fragment.cell.fragment.MetaKey.CreatedAt)? != .Some(incarnation.clone()) {
+        return .None
+    }
+    let rows = me.rows(
+        "SELECT $RUN_COLUMNS FROM runs WHERE id = ? AND attempt = ? AND status IN ('queued', 'running')",
+        [.Integer(run), .Integer(attempt.to_i64())],
+    )?
+    let .Some(row) = rows.get_view(0) else { return .None }
+    let current = run_row(row)
+    if current.status == fragment.proto.RunStatus.Queued {
+        // its Workflow called before the launch that created it returned
+        me.exec(
+            "UPDATE runs SET status = 'running', launched_at = ? WHERE id = ? AND status = 'queued'",
+            [.Integer(fragment.cell.js.now_ms()), .Integer(run)],
+        )?
+        current.status = fragment.proto.RunStatus.Running
+    }
+    .Some(current)
+}
+
+/// Records a run's outcome (once: a second report is ignored).
+priv fn fragment.cell.fragment.FragmentCell.finish_run(me: fragment.cell.fragment.FragmentCell, run: RunRow, outcome: Result<std.json.Value, str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (id, attempt, op) = (run.id, run.attempt, run.op.clone())
+    let (status, output, error) = match outcome {
+        .Ok(v) => (fragment.proto.RunStatus.Succeeded, shape.text(v).bound(), worker.SqlStorageValue.Null),
+        .Err(e) => (fragment.proto.RunStatus.Held, worker.SqlStorageValue.Null, clip(e).bound()),
+    }
+    let now = fragment.cell.js.now_ms()
+    let changed = me.rows(
+        "UPDATE runs SET status = ?, output = ?, error = ?, finished_at = ? WHERE id = ? AND attempt = ? AND status IN ('queued', 'running') RETURNING id",
+        [status.as_str().bound(), output, error, .Integer(now), .Integer(id), .Integer(attempt.to_i64())],
+    )?
+    if changed.is_empty() {
+        return
+    }
+    // No callback of this attempt is answered from here on, and a
+    // replay takes its steps afresh: the kept answers go.
+    me.exec("DELETE FROM steps WHERE run = ?", [.Integer(id)])?
+    match outcome {
+        .Ok(_) => {
+            // what its paid steps bought is kept for a replay, which a run that succeeded has none of
+            me.exec("DELETE FROM paid WHERE run = ?", [.Integer(id)])?
+            me.event("run.succeeded", "$op run #$id", js.obj([("op", shape.of(op)), ("run", shape.of(id))]))
+        }
+        .Err(e) => {
+            // the event log and a pause's reason are every viewer's: a
+            // run's error goes there only when a viewer may see it
+            let said = match me.input_shown(fragment.proto.Role.Viewer, run)? {
+                true => clip(e),
+                false => ("its error is withheld (it may hold a record of a channel viewers do not read)"),
+            }
+            me.event("run.held", "$op run #$id: $said", js.obj([("op", shape.of(op)), ("run", shape.of(id)), ("attempt", shape.of(attempt))]))
+            let since = me.breaker_reset_at(op)?
+            let held = me.count_of(
+                "SELECT COUNT(*) AS n FROM runs WHERE op = ? AND status = 'held' AND finished_at > ?",
+                [op.bound(), .Integer(std.num.max((now - fragment.proto.limits.AUTO_PAUSE_WINDOW_MS), since))],
+            )?
+            // only installed code says an operation is gone, and one it
+            // no longer has is paused no more (`forget_undeclared_pauses`):
+            // a run of it held after the install pauses nothing
+            let gone = ((try me.declared(op)) is .Err(e)) && e.code == fragment.proto.ErrorCode.UnknownOperation
+            if held >= fragment.proto.limits.AUTO_PAUSE_HELD && !gone {
+                let why = "$held held runs in ${fragment.proto.limits.AUTO_PAUSE_WINDOW_MS / 60_000} minutes; last: $said"
+                let _ = me.set_paused(op, true, "auto", why)?
+            }
+        }
+    }
+}
+
+/// The Workflow gave up (`JobFinish`): the run is held with its error.
+pub fn fragment.cell.fragment.FragmentCell.job_finish(me: fragment.cell.fragment.FragmentCell, call: fragment.cell.fragment.calls.JobFinish) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.current_run(call.incarnation, call.run, call.attempt)? is .Some(run) {
+        me.finish_run(run, .Err(call.error.clone()))?
+    }
+}
+
+/// A run that cannot go on: held with why, as its Workflow is told.
+priv fn fragment.cell.fragment.FragmentCell.given_up(me: fragment.cell.fragment.FragmentCell, run: RunRow, why: str) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.finish_run(run, .Err(why.clone()))?
+    js.obj([("failed", shape.of(why))])
+}
+
+/// The Workflow's advance (`JobAdvance`).
+pub fn fragment.cell.fragment.FragmentCell.job_advance(me: fragment.cell.fragment.FragmentCell, call: fragment.cell.fragment.calls.JobAdvance) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (run_id, attempt, count) = (call.run, call.attempt, call.count)
+    let .Some(run) = me.current_run(call.incarnation, run_id, attempt)? else { return js.obj([("stop", js.yes(true))]) }
+    if count.to_u64() > fragment.proto.limits.JOB_STEPS_MAX {
+        fail fragment.cell.error.CellError.invalid("an advance after $count steps; a job takes at most ${fragment.proto.limits.JOB_STEPS_MAX}")
+    }
+    if call.failed is .Some(f) {
+        if (try f.index.checked_add(1)).ok() != .Some(count) {
+            fail fragment.cell.error.CellError.invalid("step ${f.index} ran out of retries, but the advance is after $count steps")
+        }
+        me.keep_step(run_id, attempt, f.index, fragment.core.steps.StepResult { kind: f.kind.clone(), outcome: fragment.core.steps.StepOutcome.Error(clip(f.error)) })?
+    }
+    // Test fleets: an advance after the first step waits while the
+    // `hold-advances` lever is on, so a test acts on a run it knows is
+    // between steps (a latch, not a clock)
+    if me.cfg.test_hooks && count > 0 {
+        me.held_advance(run_id)?
+    }
+    // An attempt runs on the code installed at its first advance: its
+    // kept answers fit that code's steps alone, so an advance on other
+    // code starts the run over, as the next attempt on the code then.
+    let code = me.installed_code()?
+    if count == 0 {
+        me.exec("UPDATE runs SET code = ? WHERE id = ?", [code.bound(), .Integer(run_id)])?
+    } else if code != run.code {
+        if attempt >= CODE_CHANGED_ATTEMPTS_MAX {
+            return me.given_up(run, "the app's code changed under attempt $attempt too: replay it to run on the code installed now")?
+        }
+        return me.start_over(run)?
+    }
+    let results = match me.kept_answers(run_id, attempt, count)? {
+        .All(results) => results,
+        .Missing(index) => return me.given_up(run, "step $index has no kept answer: replay it")?,
+        .TooLarge => return me.given_up(run, "its step results are over ${fragment.proto.limits.JOB_RESULTS_MAX_BYTES} bytes together")?,
+    }
+    let op = run.op.clone()
+    let input = me.run_input(run_id)?
+    let decl = match (try me.declared(op)) {
+        .Ok(d) => d,
+        .Err(e) => return me.given_up(run, "$op: ${e.message()}")?,
+    }
+    match decl.kind {
+        // A triggered mutation is a run of one step: the call.
+        .Mutation => match seq.first(results) {
+            .None => js.obj([("step", shape.of(fragment.core.steps.NextStep { index: 0, step: fragment.core.steps.Step.Call { op, input } }))]),
+            .Some(result) => {
+                match result.outcome {
+                    .Error(e) => me.given_up(run, e)?,
+                    .Value(v) => {
+                        me.finish_run(run, .Ok(v))?
+                        js.obj([("done", js.yes(true))])
+                    }
+                }
+            }
+        },
+        .Job => {
+            let facet = me.facet()?
+            me.sweep(facet)?
+            // told whose ask it runs, as an op is (`ops::told`): its
+            // asker, beside its agent; its signer stays the ledger's
+            let (told, agent) = fragment.cell.ops.told(run.principal, run.acting_for())
+            let meta = js.obj([
+                ("principal", shape.of(told)),
+                ("agent", shape.of(agent)),
+                ("role", shape.of(run.role)),
+                ("run", shape.of(run_id)),
+                ("attempt", shape.of(attempt)),
+                ("via", shape.of(run.via.as_str())),
+                ("fragment", shape.of(me.name()?)),
+                ("channels", shape.of(me.declared_channel_names()?)),
+                ("door", shape.of(me.job_door()?)),
+                ("inbox", shape.of("${(me.cfg.inbox() ?? me.cfg.platform())}/api/f/${me.name()?}/inbox")),
+            ])
+            let answers: Vec<std.json.Value> = results.map({ r => shape.of(r) })
+            let answer = facet.call("__job", [shape.of(op), input, meta, js.list(answers)]) catch { e => fail match e.code {
+                .NodeFull => e,
+                _ => fragment.cell.error.CellError.host("the app facet: ${e.message()}"),
+            } }
+            // there even when it is null, as Rust's `get` answers it
+            if js.object(answer).and_then({ move o => o.get("next") }) is .Some(next) {
+                let index = (js.at(next, "index").as_u64() ?? std.u64.MAX)
+                if index >= fragment.proto.limits.JOB_STEPS_MAX {
+                    return me.given_up(run, "a job takes at most ${fragment.proto.limits.JOB_STEPS_MAX} steps")?
+                }
+                // the platform code asks for the first step it has no answer for
+                if index != count.to_u64() {
+                    return me.given_up(run, "the job asked for step $index after $count steps: the app broke its platform code")?
+                }
+                // A sleep is the Workflow's own step: its answer (nothing)
+                // is kept as it is handed out, and read once it is over.
+                if js.word(next, "kind") == "sleep" {
+                    me.keep_step(run_id, attempt, count, fragment.core.steps.StepResult { kind: "sleep", outcome: fragment.core.steps.StepOutcome.Value(std.json.Value.Null) })?
+                }
+                return js.obj([("step", shape.of(next))])
+            }
+            if js.is_true(answer, "done") {
+                me.finish_run(run, .Ok(js.at(answer, "output").clone()))?
+                return js.obj([("done", js.yes(true))])
+            }
+            if js.at(answer, "failed").as_str() is .Some(why) {
+                // the platform code catches the job's throw: a runtime
+                // limit on the facet stops it here, as a thrown one does
+                facet.stop_at_limit(why)
+                return me.given_up(run, why)?
+            }
+            if js.word(answer, "error") == "unknown_operation" {
+                return me.given_up(run, "the app has no method ${base.quoted(op)}")?
+            }
+            fail fragment.cell.error.CellError.host("the facet's platform code answered ${shape.text(answer)}")
+        }
+        .Query => me.given_up(run, "$op is a query; queries do not run as jobs")?,
+    }
+}
+
+/// A run whose app code changed under its attempt (`advance`) starts
+/// over as the next one, on the code installed now, as a replay does
+/// (its steps afresh; a call step's operation id is the same in every
+/// attempt), with no one to ask: a template's release moves under its
+/// fragments' triggered runs. Its Workflow is told to stop.
+priv fn fragment.cell.fragment.FragmentCell.start_over(me: fragment.cell.fragment.FragmentCell, run: RunRow) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (id, attempt) = (run.id, run.attempt)
+    let moved = me.rows(
+        "UPDATE runs SET status = 'queued', attempt = attempt + 1, code = NULL, launched_at = NULL
+         WHERE id = ? AND attempt = ? AND status IN ('queued', 'running') RETURNING attempt",
+        [.Integer(id), .Integer(attempt.to_i64())],
+    )?
+    if !moved.is_empty() {
+        me.exec("DELETE FROM steps WHERE run = ?", [.Integer(id)])?
+        let summary = "${run.op} run #$id: the app's code changed under attempt $attempt; attempt ${attempt + 1} starts on the new code"
+        me.event("run.restarted", summary, js.obj([("run", shape.of(id)), ("attempt", shape.of(attempt + 1))]))
+        me.later()
+    }
+    js.obj([("stop", js.yes(true))])
+}
+
+/// Whether queued runs wait to start now (`launch_due_at`, no failed
+/// start's retry pending): the alarm's pass then leaves its card's shot
+/// for the next pass, which starts them first.
+pub fn fragment.cell.fragment.FragmentCell.launch_waiting(me: fragment.cell.fragment.FragmentCell) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (me.launch_due_at()? is .Some(at) && at <= fragment.cell.js.now_ms())
+}
+
+/// Test fleets: waits while `hold-card` is on, at most
+/// `TEST_HOLD_MAX_MS`, the alarm's pass where it chooses its card's shot.
+pub fn fragment.cell.fragment.FragmentCell.held_card(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    for _ in 0..TEST_HOLD_MAX_MS / TEST_HOLD_POLL_MS {
+        if !me.test_hold_card.get().0 {
+            break
+        }
+        me.test_hold_card.set((true, true))
+        worker.Delay.from(std.time.millis(TEST_HOLD_POLL_MS.to_i64()))
+    }
+    me.test_hold_card.set((me.test_hold_card.get().0, false))
+}
+
+/// Test fleets: waits while `hold-launch` is on, at most
+/// `TEST_HOLD_MAX_MS`, a batch made and not yet written (`waiting`).
+priv fn fragment.cell.fragment.FragmentCell.held_launch(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    for _ in 0..TEST_HOLD_MAX_MS / TEST_HOLD_POLL_MS {
+        if !me.test_hold_launch.get().0 {
+            break
+        }
+        me.test_hold_launch.set((true, true))
+        worker.Delay.from(std.time.millis(TEST_HOLD_POLL_MS.to_i64()))
+    }
+    me.test_hold_launch.set((me.test_hold_launch.get().0, false))
+}
+
+/// Test fleets: waits while `hold-advances` is on, at most
+/// `TEST_HOLD_MAX_MS`, naming the held run (`advance-held`).
+priv fn fragment.cell.fragment.FragmentCell.held_advance(me: fragment.cell.fragment.FragmentCell, run: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert me.cfg.test_hooks // only a test fleet holds an advance
+    for _ in 0..TEST_HOLD_MAX_MS / TEST_HOLD_POLL_MS {
+        if me.meta(fragment.cell.fragment.MetaKey.TestHoldAdvances)?.is_none() {
+            return
+        }
+        me.set_meta(fragment.cell.fragment.MetaKey.TestAdvanceHeld, "$run")?
+        worker.Delay.from(std.time.millis(TEST_HOLD_POLL_MS.to_i64()))
+    }
+
+}
+
+/// The kept answers of a run's first `count` steps, in order, or why the
+/// run cannot go on: the first step without one, or answers that are
+/// over their limit together.
+priv fn fragment.cell.fragment.FragmentCell.kept_answers(me: fragment.cell.fragment.FragmentCell, run: i64, attempt: u32, count: u32) -> Kept needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows: Vec<StepRow> = me.typed(
+        "SELECT idx, kind, value, error FROM steps WHERE run = ? AND attempt = ? AND idx < ? ORDER BY idx",
+        [.Integer(run), .Integer(attempt.to_i64()), .Integer(count.to_i64())],
+    )?
+    let answers = Vec.with_capacity(rows.len())
+    let bytes = 0
+    for row in move rows {
+        if row.idx != answers.len().to_i64() {
+            break
+        }
+        bytes += row.size()
+        if bytes > fragment.proto.limits.JOB_RESULTS_MAX_BYTES {
+            return Kept.TooLarge
+        }
+        answers.push(row.answer())
+    }
+    if answers.len() != count.to_u64() {
+        return Kept.Missing(answers.len())
+    }
+    Kept.All(answers)
+}
+
+/// Keeps a step's answer, once: a second answer for the same step (a
+/// retry that raced the first) leaves the first.
+priv fn fragment.cell.fragment.FragmentCell.keep_step(me: fragment.cell.fragment.FragmentCell, run: i64, attempt: u32, index: u32, answer: fragment.core.steps.StepResult) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (value, error) = match answer.outcome {
+        .Value(v) => (shape.text(v).bound(), worker.SqlStorageValue.Null),
+        .Error(e) => (worker.SqlStorageValue.Null, e.bound()),
+    }
+    me.exec(
+        "INSERT INTO steps (run, attempt, idx, kind, value, error) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        [
+            .Integer(run),
+            .Integer(attempt.to_i64()),
+            .Integer(index.to_i64()),
+            answer.kind.bound(),
+            value,
+            error,
+        ],
+    )?
+}
+
+/// Whether a step has a kept answer.
+priv fn fragment.cell.fragment.FragmentCell.is_kept(me: fragment.cell.fragment.FragmentCell, run: i64, attempt: u32, index: u32) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows(
+        "SELECT idx FROM steps WHERE run = ? AND attempt = ? AND idx = ?",
+        [.Integer(run), .Integer(attempt.to_i64()), .Integer(index.to_i64())],
+    )?
+    !rows.is_empty()
+}
+
+/// A run's input, as the call or trigger that started it gave it.
+priv fn fragment.cell.fragment.FragmentCell.run_input(me: fragment.cell.fragment.FragmentCell, run: i64) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT input FROM runs WHERE id = ?", [.Integer(run)])?
+    let row = (rows.get_view(0) ?? fail fragment.cell.error.CellError.host("run #$run went while it ran"))
+    stored_json(row, "input")
+}
+
+/// The Workflow's effect (`JobEffect`): one step, performed and its
+/// answer kept (a value, or a lasting failure the job sees) before the
+/// reply; a passing failure is a 502, which the Workflow retries. A
+/// step that already has a kept answer (its reply was lost) is not
+/// performed again; one kept as another kind (a job that did not reach
+/// its steps in the same order) is the next advance's to refuse, in the
+/// app's platform code.
+pub fn fragment.cell.fragment.FragmentCell.job_effect(me: fragment.cell.fragment.FragmentCell, call: fragment.cell.fragment.calls.JobEffect) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(run) = me.current_run(call.incarnation, call.run, call.attempt)? else { return js.obj([("stop", js.yes(true))]) }
+    let index = call.index
+    if index.to_u64() >= fragment.proto.limits.JOB_STEPS_MAX {
+        fail fragment.cell.error.CellError.invalid("step $index: a job takes at most ${fragment.proto.limits.JOB_STEPS_MAX} steps")
+    }
+    if !me.is_kept(run.id, run.attempt, index)? {
+        let out = match (try step_of(call)) {
+            .Ok(step) => try me.perform(run, index, step, call.tried, call.waited, call.wait_run),
+            // the args come from the app's realm: the job sees why, and may catch it
+            .Err(why) => Result<std.json.Value, StepFail>.Err(permanent("step $index (${call.kind}): $why")),
+        }
+        // its life ended while it ran (the name deleted, maybe made
+        // again): nothing of it is kept in another's (FIN-678)
+        if me.meta(fragment.cell.fragment.MetaKey.CreatedAt)? != .Some(call.incarnation.clone()) {
+            return js.obj([("stop", js.yes(true))])
+        }
+        let outcome = match out {
+            .Ok(v) => fragment.core.steps.StepOutcome.Value(v),
+            .Err(.Permanent(m)) => fragment.core.steps.StepOutcome.Error(clip(m)),
+            .Err(.Retry(m)) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, m),
+            .Err(.Wait { ms, run }) => return js.obj([("wait_ms", shape.of(ms)), ("wait_run", shape.of(run))]),
+        }
+        let answer = fragment.core.steps.StepResult { kind: call.kind.clone(), outcome }
+        // the job's body reads every answer back at each later step
+        let size = shape.text(answer).len()
+        if size > fragment.proto.limits.RESULT_MAX_BYTES {
+            answer.outcome = fragment.core.steps.StepOutcome.Error("the step's result is over ${fragment.proto.limits.RESULT_MAX_BYTES} bytes")
+        }
+        me.keep_step(run.id, run.attempt, index, answer)?
+        // lost after the step ran and its answer was kept: the Workflow tries it again
+        me.test_countdown(fragment.cell.fragment.MetaKey.TestDropEffects, "the step's answer was lost on its way back")?
+    }
+    me.later()
+    js.obj([("kept", shape.of(index))])
+}
+
+/// The step a Workflow asks for, its arguments as serde_json's `Value` holds
+/// them (keys sorted, numbers settled): a derived read keeps them as the app
+/// wrote them, and a text step's messages go on to the model as they are.
+priv fn step_of(call: fragment.cell.fragment.calls.JobEffect) -> fragment.core.steps.Step fails { base.Oops } {
+    fragment.core.steps.Step.from_parts(call.kind, js.sorted(call.args))?
+}
+
+/// Performs one step of `run`, on the Workflow's try `tried` of it.
+priv fn fragment.cell.fragment.FragmentCell.perform(me: fragment.cell.fragment.FragmentCell, run: RunRow, index: u32, step: fragment.core.steps.Step, tried: Option<u32>, waited: u32, wait_run: Option<i64>) -> std.json.Value needs { worker.Host } fails { StepFail } {
+    match step {
+        .Call { op, input } => me.step_call(run, index, op, input.clone())?,
+        .Fetch(f) => me.step_fetch(run, index, f)?,
+        .Publish { channel, kind, body } => me.step_publish(run, index, channel, kind, body.clone())?,
+        .Push { who, payload } => {
+            let key = "${fragment.cell.ops.JOB_ID_PREFIX}${run.id}:$index"
+            match (try me.send_push(key, who, payload)) {
+                .Ok(n) => js.obj([("queued", shape.of(n))]),
+                .Err(e) if e.code == fragment.proto.ErrorCode.HostFailed => fail StepFail.Retry(e.public_message()),
+                .Err(e) => fail permanent(e.message()),
+            }
+        }
+        .Sleep { .. } => fail permanent("a sleep is the Workflow's own step; the platform performs none"),
+        .FilesRead { path } => match (me.read_main(path) catch { e => fail settle_files(e) }) {
+            .Some(bytes) => fragment.cell.files.content_json(bytes),
+            .None => std.json.Value.Null,
+        },
+        .FilesList { prefix } => js.list(me.list_main(prefix) catch { e => fail settle_files(e) }),
+        .FilesStat { path } => ((me.stat_main(path) catch { e => fail settle_files(e) }) ?? std.json.Value.Null),
+        .FilesWrite(w) => {
+            let bytes = w.content.into_bytes() catch { e => fail permanent(e.says) }
+            if fragment.core.blob.parse(bytes).is_some() {
+                fail permanent("${w.path}: an app does not write blob pointers")
+            }
+            me.step_write(run, index, w.path, .Some(bytes), w.expect)?
+        }
+        .FilesWriteBatch { writes } => me.step_write_batch(run, index, writes.clone())?,
+        .FilesRemove { path, expect } => me.step_write(run, index, path, .None, expect)?,
+        .AiText(_) | .AiDecide(_) | .AiImage(_) | .AiVideo(_) => me.step_ai(run, index, step, tried)?,
+        // what the fragment's own page reads, read for its code: who is
+        // in it, their names, and who is here
+        .Members {} => shape.of(me.member_list() catch { e => fail StepFail.Retry(e.public_message()) }),
+        .Read { fragment, op, input } => me.step_read(run, index, fragment, op, input.clone())?,
+        .Invoke { fragment, op, input, wait } => me.step_invoke(run, index, fragment, op, input.clone(), wait, waited, wait_run)?,
+        .People { ids } => {
+            if ids.len() > fragment.core.steps.PEOPLE_MAX {
+                fail permanent("job.people names at most ${fragment.core.steps.PEOPLE_MAX} identities at once")
+            }
+            // the fragment's own code shows its members' emails, as its
+            // members see them, and its agents as its page does
+            let emails_of = me.members_among(ids) catch { e => fail StepFail.Retry(e.public_message()) }
+            match move (try me.people(ids.clone(), emails_of)) {
+                .Ok(answer) => shape.of(answer),
+                .Err(e) => {
+                    if e.code == fragment.proto.ErrorCode.InvalidRequest {
+                        fail permanent(e.message())
+                    }
+                    fail StepFail.Retry(e.public_message())
+                }
+            }
+        }
+        .Presence {} => js.obj([("here", shape.of(me.present()))]),
+    }
+}
+
+/// `job.call(op, input)`: as the run's principal, with the step as its
+/// operation id, so a retried or replayed step is a replay.
+priv fn fragment.cell.fragment.FragmentCell.step_call(me: fragment.cell.fragment.FragmentCell, run: RunRow, index: u32, op: str, move input: std.json.Value) -> std.json.Value needs { worker.Host } fails { StepFail } {
+    let decl = me.declared(op) catch { e => fail permanent(e.message()) }
+    if run.role < decl.role {
+        fail permanent("$op needs the ${decl.role.as_str()} role; this run acts as ${run.role.as_str()}")
+    }
+    let child = decl.kind == fragment.proto.OpKind.Job
+    // whom the run acts for is its call's too; its asker, if another
+    // than its agent's owner, keys and caps the call as it does the run
+    let inv = fragment.cell.ops.Invocation {
+        principal: run.principal.clone(),
+        asker: run.acting_for(),
+        other: run.asker.clone(),
+        role: run.role,
+        op: op.clone(),
+        decl,
+        id: "${fragment.cell.ops.JOB_ID_PREFIX}${run.id}:$index",
+        input,
+        depth: if child { run.depth.wrapping_add(1) } else { run.depth },
+        via: fragment.proto.Via.Job,
+        trigger: .Some("run ${run.id}"),
+    }
+    match (try me.invoke(inv)) {
+        // a step's value is a tree (its answers are stored as JSON with the run's)
+        .Ok(r) => js.parse(r.result) catch { e => fail permanent("$op: its result does not read as JSON: ${js.says(e)}") },
+        .Err(e) => match e.code {
+            .HostFailed | .UpstreamFailed => fail StepFail.Retry(e.public_message()),
+            _ => fail permanent("$op: ${e.message()}"),
+        },
+    }
+}
+
+/// `job.fetch(url, init)`: the fragment's one way out. Header values,
+/// and the URL's path and query, may name secrets as `{{NAME}}`; they
+/// are opened here, at the egress point, and never reach the app (a
+/// failure's message names a URL's secrets as their placeholders). A step is performed at least once (a
+/// crash after the request, before its answer is kept, sends it again),
+/// so a request that may change something names its step in an
+/// `Idempotency-Key`, the same on every try and replay, unless the job
+/// named its own: a vendor that honours the header acts on it once.
+/// Resolves one `{{NAME}}` placeholder for a fetch to `url`: the app's own
+/// secret first (local precedence: a host refusal never falls through to
+/// Vault), else one lent by its owner's Vault (`lent`), which may be a
+/// pasted secret or a connected-account reference.
+priv fn fragment.cell.fragment.FragmentCell.fill(me: fragment.cell.fragment.FragmentCell, name: str, url: std.url.Url) -> FillItem needs { worker.Host } fails { StepFail } {
+    if !fragment.proto.valid_secret_name(name) {
+        fail permanent("{{$name}} is not a secret name (^[A-Z][A-Z0-9_]*$)")
+    }
+    // its hosts and its sealed value read in one statement, so the value
+    // opened is the one those hosts were set with
+    let .Some(stored) = me.stored_secret(name) catch { e => fail StepFail.Retry(e.public_message()) } else {
+        return me.lent(name, url)?
+    }
+    fragment.core.secrets.may_fill(stored.hosts, url, me.cfg.egress_local) catch { why => fail permanent(why.message(name)) }
+    let secret = me.open_secret(name, stored.sealed) catch { e => fail StepFail.Retry(e.public_message()) }
+    FillItem.Secret {
+        value: std.text.from_utf8(secret) catch { _ => fail permanent("secret $name is not UTF-8 text") },
+        lent: false,
+    }
+}
+
+/// Secret or connected account `name` lent by its owner's Vault (FIN-615,
+/// FIN-1101; docs/secrets.md, "A person's Vault"), for a fetch to `url`,
+/// where the app holds none of its own by that name. An owner who is no
+/// person (an org's app) has no Vault; whether a lend goes at all is
+/// `permit::may_use`'s, for whoever's run this is.
+priv fn fragment.cell.fragment.FragmentCell.lent(me: fragment.cell.fragment.FragmentCell, name: str, url: std.url.Url) -> FillItem needs { worker.Host } fails { StepFail } {
+    let (owner, app) = me.app_hand() catch { e => fail StepFail.Retry(e.public_message()) }
+    let .Some(owner) = owner else {
+        fail permanent("This app needs $name. Its owner can lend it from their Vault, or an editor can set the app's own.")
+    }
+    fragment.core.permit.may_use(fragment.core.permit.Hand.App(app), fragment.core.permit.What.Lent) catch { why => fail permanent("$name: ${why.message()}") }
+    let host = base.cut_end((base.some_text(url.host) ?? std.Default.default()), ".")
+    // its life's alone: the life its owner lent it to (FIN-678)
+    match (try fragment.cell.vault.lent(me.env, owner, me.name() catch { e => fail StepFail.Retry(e.public_message()) }, me.life_key() catch { e => fail StepFail.Retry(e.public_message()) }, name, host)) {
+        .Ok(.Secret(value, hosts)) => {
+            fragment.core.secrets.may_fill(hosts, url, me.cfg.egress_local) catch { why => fail permanent(why.message(name)) }
+            FillItem.Secret { value, lent: true }
+        }
+        .Ok(.Connection(conn)) => FillItem.Connection { owner, conn },
+        .Err(e) if e.code == fragment.proto.ErrorCode.NotConnected => fail permanent("This app needs $name. Its owner can lend it from their Vault, or an editor can set the app's own."),
+        .Err(e) if (e.code is .Forbidden | .InvalidRequest) => fail permanent(e.message()),
+        .Err(e) => fail StepFail.Retry(e.public_message()),
+    }
+}
+
+/// This app as `permit::may_use` reads it (FIN-1277), and its owner
+/// when that is a person: read before what its owner lent it is used,
+/// and again as a fetch is sent, so a change meanwhile sends none.
+priv fn fragment.cell.fragment.FragmentCell.app_hand(me: fragment.cell.fragment.FragmentCell) -> (Option<str>, fragment.core.permit.App) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let owner = me.meta(fragment.cell.fragment.MetaKey.Owner)?.filter({ o => fragment.core.npub.is_identity(o) })
+    let app = fragment.core.permit.App { person_owned: owner.is_some(), visibility: me.visibility()?, unmade: me.meta(fragment.cell.fragment.MetaKey.Unmade)?.is_some() }
+    (owner, app)
+}
+
+/// `job.read(fragment, op, input)` (FIN-615, PR 16b): `fragment`'s query
+/// `op`, asked as this app's viewer, and only where that is its owner in
+/// person (whose own call started the run: an agent's is capped where
+/// it reads, so it reads as itself) while the app is theirs alone: no
+/// one else in it (`Sharing::only_you`), and its code never written at
+/// anyone else's ask (`MetaKey::OthersWrote`). So no one else's code
+/// reads their things, and no one else sees what it read while it stays
+/// so (SHIP IT, 2026-11-26; anyone else's view waits on the one ask, PR
+/// 10). Their reach is lent to nothing, so it is `permit::may_use`'s
+/// with what they lend (FIN-1277): never while its link opens it, nor
+/// once it was a connector that runs other code. The fragment read
+/// decides what its owner may read there, and answers a query alone
+/// (`api_op`'s `reads`). Its `result`; a refusal fails the step.
+priv fn fragment.cell.fragment.FragmentCell.step_read(me: fragment.cell.fragment.FragmentCell, run: RunRow, index: u32, frag: str, op: str, move input: std.json.Value) -> std.json.Value needs { worker.Host } fails { StepFail } {
+    if !fragment.proto.valid_fragment_name(frag) || !fragment.proto.valid_op_name(op) {
+        fail permanent("job.read names a fragment (label--suffix) and one of its queries")
+    }
+    let (owner, app) = me.app_hand() catch { e => fail StepFail.Retry(e.public_message()) }
+    let owner = (owner ?? fail permanent(fragment.core.permit.NotUsable.NoPerson.message()))
+    let in_person = run.acting_for().is_none() && fragment.core.npub.display(run.principal) == fragment.core.npub.display(owner)
+    let alone = (me.meta(fragment.cell.fragment.MetaKey.OthersWrote) catch { e => fail StepFail.Retry(e.public_message()) }).is_none() && (me.sharing_counts() catch { e => fail StepFail.Retry(e.public_message()) }).only_you()
+    fragment.core.permit.may_use(fragment.core.permit.Hand.App(app), fragment.core.permit.What.Reach { in_person, alone }) catch { why => fail permanent(why.message()) }
+    let cfg = me.cfg
+    let identity = fragment.proto.Identity { id: owner, kind: fragment.proto.IdentityKind.Person, owner: .None, held: .None }
+    let url = std.url.parse("${cfg.platform()}/api/f/$frag/reads/$op") catch { e => fail permanent("$e") }
+    let routed = fragment.cell.routed.Routed { name: "$frag", url, signed: .Some(fragment.cell.routed.Signed.new(identity, .None)), credential: .None }
+    let body = shape.text(js.obj([("id", shape.of("read:${run.id}:$index")), ("input", input)]))
+    let resp = routed.ask(me.env, worker.Method.Post, "/api/reads/$op", .Some(body), .None) catch { e => fail StepFail.Retry(e.public_message()) }
+    let status = resp.status_code()
+    let text = resp.text() catch { e => fail StepFail.Retry(e.cell().public_message()) }
+    let answer: std.json.Value = (js.parse(text) ?? std.json.Value.Null)
+    match status {
+        n if n >= 200 && n <= 299 => js.at(answer, "result").clone(),
+        n if (n == 429 || n >= 500) => fail StepFail.Retry("$frag answered $status"),
+        _ => fail permanent("$frag: ${(js.at(answer, "message").as_str() ?? "refused")}"),
+    }
+}
+
+/// `job.invoke(fragment, op, input, { wait? })` (FIN-1121): invokes `op` on
+/// `fragment` directly inside the cell as this fragment's owner, under an
+/// explicit per-target grant (`call_grants`): what its owner lent it,
+/// for whoever's run this is, its triggers' too, while it may hold a
+/// lend (`permit::may_use`, FIN-1277). What is lent is the call as its
+/// owner: whatever the target's own op does as them comes with it, a
+/// `job.read` there too while the target is theirs alone (their code).
+/// Live membership, role, and target life (`target_life`) are enforced on
+/// the target fragment on every call. When waiting on a target job, polls
+/// the originally started `wait_run` directly rather than re-invoking `op`.
+priv fn fragment.cell.fragment.FragmentCell.step_invoke(me: fragment.cell.fragment.FragmentCell, run: RunRow, index: u32, frag: str, op: str, move input: std.json.Value, wait: bool, waited: u32, wait_run: Option<i64>) -> std.json.Value needs { worker.Host } fails { StepFail } {
+    let name = me.name() catch { e => fail StepFail.Retry(e.public_message()) }
+    fragment.core.call_grants.check_grant_target(name, frag, op) catch { e => fail permanent(e.says) }
+    if run.depth >= fragment.proto.limits.HOP_DEPTH_MAX {
+        fail permanent("${run.depth.wrapping_add(1)} hops deep: cross-fragment invokes reached the hop budget of ${fragment.proto.limits.HOP_DEPTH_MAX}")
+    }
+    let (owner, app) = me.app_hand() catch { e => fail StepFail.Retry(e.public_message()) }
+    fragment.core.permit.may_use(fragment.core.permit.Hand.App(app), fragment.core.permit.What.Lent) catch { why => fail permanent(why.message()) }
+    let owner = (owner ?? fail permanent(fragment.core.permit.NotUsable.NoPerson.message()))
+    let rows = me
+        .rows("SELECT target_life FROM call_grants WHERE target = ? AND op = ?", [frag.bound(), op.bound()]) catch { e => fail StepFail.Retry(e.public_message()) }
+    let .Some(target_life) = rows.get_view(0).and_then({ move r => js.at(r, "target_life").as_str() }) else {
+        fail permanent("This app is not granted permission to invoke $frag/$op.")
+    }
+    let cfg = me.cfg
+    let identity = fragment.proto.Identity { id: owner, kind: fragment.proto.IdentityKind.Person, owner: .None, held: .None }
+    let target_run = match wait_run {
+        .Some(recorded) if wait => recorded,
+        _ => {
+            let url = std.url.parse("${cfg.platform()}/api/f/$frag/ops/$op") catch { e => fail permanent("$e") }
+            let routed = fragment.cell.routed.Routed { name: "$frag", url, signed: .Some(fragment.cell.routed.Signed.new(identity.clone(), .None)), credential: .None }
+            let call_id = "inv:${me.run_key(run.id) catch { e => fail StepFail.Retry(e.public_message()) }}:$index"
+            let body = shape.text(js.obj([("id", shape.of(call_id)), ("input", input)]))
+            let hops = "${run.depth.wrapping_add(1)}"
+            let extra: Vec<(str, str)> = [(HOPS_HEADER, hops), (EXPECTED_LIFE_HEADER, target_life.clone())]
+            let resp = routed.ask_with(me.env, worker.Method.Post, "/api/ops/$op", .Some(body), .None, extra) catch { e => fail StepFail.Retry(e.public_message()) }
+            let status = resp.status_code()
+            let op_kind = base.flat((try resp.headers().get(OP_KIND_HEADER)).ok())
+            let text = resp.text() catch { e => fail StepFail.Retry(e.cell().public_message()) }
+            let answer: std.json.Value = (js.parse(text) ?? std.json.Value.Null)
+            match status {
+                n if n >= 200 && n <= 299 => {}
+                n if (n == 429 || n >= 500) => fail StepFail.Retry("$frag answered $status"),
+                _ => fail permanent("$frag: ${(js.at(answer, "message").as_str() ?? "refused")}"),
+            }
+            let result = js.at(answer, "result").clone()
+            if !wait || op_kind != .Some("job") {
+                return result
+            }
+            let .Some(started_run) = js.at(result, "run").as_i64() else {
+                fail permanent("$frag/$op returned no run id")
+            }
+            if ((js.at(result, "status").as_str() ?? "") is "queued" | "running") {
+                return match fragment.core.call_grants.invoke_wait_ms(waited) {
+                    .Some(ms) => fail StepFail.Wait { ms, run: started_run },
+                    .None => fail permanent("$frag/$op run #$started_run did not finish in time"),
+                }
+            }
+            started_run
+        }
+    }
+    let run_url = std.url.parse("${cfg.platform()}/api/f/$frag/runs/$target_run") catch { e => fail permanent("$e") }
+    let run_routed = fragment.cell.routed.Routed { name: "$frag", url: run_url, signed: .Some(fragment.cell.routed.Signed.new(identity, .None)), credential: .None }
+    let run_extra: Vec<(str, str)> = [(EXPECTED_LIFE_HEADER, target_life)]
+    let run_resp = run_routed.ask_with(me.env, worker.Method.Get, "/api/runs/$target_run", .None, .None, run_extra) catch { e => fail StepFail.Retry(e.public_message()) }
+    let run_code = run_resp.status_code()
+    let run_text = run_resp.text() catch { e => fail StepFail.Retry(e.cell().public_message()) }
+    let detail: std.json.Value = (js.parse(run_text) ?? std.json.Value.Null)
+    match run_code {
+        n if n >= 200 && n <= 299 => {}
+        n if (n == 429 || n >= 500) => fail StepFail.Retry("$frag answered $run_code"),
+        _ => fail permanent("$frag: ${(js.at(detail, "message").as_str() ?? "refused")}"),
+    }
+    match js.at(detail, "status").as_str() {
+        .Some("succeeded") => js.at(detail, "output").clone(),
+        .Some("queued" | "running") => match fragment.core.call_grants.invoke_wait_ms(waited) {
+            .Some(ms) => fail StepFail.Wait { ms, run: target_run },
+            .None => fail permanent("$frag/$op run #$target_run did not finish in time"),
+        },
+        .Some(other) => {
+            let err = (js.at(detail, "error").as_str() ?? "failed")
+            fail permanent("$frag/$op run #$target_run $other: $err")
+        }
+        .None => fail permanent("$frag/$op run #$target_run returned no status"),
+    }
+}
+
+/// What goes back to the job names each secret it filled as the job wrote
+/// it, however the vendor spelled it: a failure's message, and an answer
+/// that echoes the request (a redirect's `location`, an error page, a
+/// debug echo of its headers).
+pub struct Redacted {
+    pub filled: sorted.Map<str, str>,
+    pub hidden: Vec<(str, str)>,
+}
+
+pub fn Redacted.of(me: Redacted, text: str) -> str {
+    let text = if me.hidden.is_empty() { text } else { fragment.core.secrets.redact_passes(text.clone(), [me.hidden.clone()]) }
+    fragment.core.secrets.redact(text, me.filled)
+}
+
+/// An answer's headers as its job reads them.
+priv fn Redacted.headers(me: Redacted, headers: worker.Headers) -> sorted.Map<str, std.json.Value> needs { worker.Host } {
+    let out: sorted.Map<str, std.json.Value> = sorted.Map.new()
+    for (k, v) in headers.entries() {
+        let _ = out.insert(std.text.ascii_lower_str(k), js.text(me.of(v)))
+    }
+    out
+}
+
+/// What a header its job reads says.
+priv fn said_of(headers: sorted.Map<str, std.json.Value>, name: str) -> Option<str> {
+    headers.get(name).and_then({ move v => v.as_str() })
+}
+
+/// `same_life`, as a step fails by it.
+priv fn fragment.cell.fragment.FragmentCell.still(me: fragment.cell.fragment.FragmentCell, life: i64, when: str) needs { worker.Host } fails { StepFail } {
+    me.same_life(life, when) catch { e => fail StepFail.Retry(e.message()) }
+}
+
+priv fn fragment.cell.fragment.FragmentCell.step_fetch(me: fragment.cell.fragment.FragmentCell, run: RunRow, index: u32, f: fragment.core.steps.Fetch) -> std.json.Value needs { worker.Host } fails { StepFail } {
+    // a SimpleX connector's call to its own door (cell/door.mjs), never
+    // the internet's; any other fragment's fetch of the door's host is refused
+    let blessed = me.blessed() catch { e => fail StepFail.Retry(e.public_message()) }
+    let door = fragment.core.door.door_route(f.url, blessed) catch { e => fail permanent(e.says) }
+    let to_door = door.is_some()
+    // One rule moves a file, out (one of its blobs: `blob`, as the body
+    // or a form's file) or in (its answer kept as one: `keep`): a
+    // connector's, between its owner and their agent. To or from its
+    // own door (a SimpleX connector's), or with the internet while it is
+    // an open hosted door (Telegram's: a file its owner sent, its
+    // agent's reply's file). Never another app's: an open door's code is
+    // the platform's template, unforked, and only its owner edits it
+    // (doors.rs), so which of its files go where is the platform's
+    // code's choice, toward the hosts its owner's secrets name. The
+    // open door's agent is read again in the turn it is sent (below).
+    let moves = (f.blob.is_some() || f.keep) && !to_door
+    let opened: Option<str> = match moves {
+        true => match me.hosted_door() catch { e => fail StepFail.Retry(e.public_message()) } {
+            .Some(open) => Option.Some(open.agent),
+            .None => fail permanent("a fetch moves one of its blobs (sends it, or keeps its answer as one) to or from its own door, or as an open connector's, and no other way"),
+        },
+        false => .None,
+    }
+    // its shapes: a kept answer from elsewhere is asked for twice
+    // (`keep_sent`), so a GET's alone; a body is one thing
+    if f.keep && !to_door && !std.text.eq_ignore_ascii_case(f.method, "GET") {
+        fail permanent("a fetch keeps a file from elsewhere than its own door with a GET alone: it is asked for twice")
+    }
+    if f.blob.is_some() && f.body.is_some() {
+        fail permanent("a fetch's body is its text or one of its blobs, not both")
+    }
+    if f.form.is_some() && f.blob.is_none() {
+        fail permanent("a form's file is one of its blobs: it sends text as its body")
+    }
+    let kept_from_vendor = f.keep && !to_door
+    // a form's text and its file's headers, written before anything is
+    // asked, around a random boundary (`multipart::around`)
+    let form: Option<(str, Vec<u8>, Vec<u8>)> = match f.form {
+        .Some(form) => {
+            let boundary = "fragment-${fragment.cell.js.random_hex(16)}"
+            let (before, after) = form.around(boundary) catch { e => fail permanent(e.says) }
+            Option.Some(("multipart/form-data; boundary=$boundary", before, after))
+        }
+        .None => .None,
+    }
+    let url = match door {
+        .Some(url) => url,
+        .None => fragment.core.egress.check(f.url, me.cfg.egress_local, me.cfg.egress_allow) catch { e => fail permanent(e.says) },
+    }
+    // a connector bound as a door that is shut sends nothing (doors.rs)
+    if (me.door_shut() catch { e => fail StepFail.Retry(e.public_message()) }) is .Some(why) {
+        fail permanent(why)
+    }
+    let method = match std.text.ascii_upper_str(f.method) {
+        "GET" => worker.Method.Get,
+        "POST" => worker.Method.Post,
+        "PUT" => worker.Method.Put,
+        "PATCH" => worker.Method.Patch,
+        "DELETE" => worker.Method.Delete,
+        "HEAD" => worker.Method.Head,
+        other => fail permanent("method $other is not supported"),
+    }
+    if f.headers.len() > FETCH_HEADERS_MAX {
+        fail permanent("at most $FETCH_HEADERS_MAX headers")
+    }
+    let in_url = fragment.core.secrets.url_placeholders(url)
+    let in_basic = fragment.core.swap.basic_placeholders(f.headers)
+    // a request carrying a secret goes to its URL's host, the one its
+    // secrets' hosts are checked against, and to no host a header names
+    if !in_url.is_empty() || !in_basic.is_empty() || f.headers.values().any({ v => !fragment.core.secrets.placeholders(v).is_empty() }) {
+        if fragment.core.secrets.routing_header(f.headers.keys()) is .Some(h) {
+            fail permanent("a fetch that carries a secret goes to its URL's host alone: it sets no $h header")
+        }
+    }
+    let headers = worker.Headers.new()
+    // each secret it names, its headers' (including Basic auth halves) then
+    // its URL's, opened once: the value it carries is the one named back as
+    // its placeholder in what goes back to the job (`redact`, below),
+    // whatever is set meanwhile
+    let filled: sorted.Map<str, str> = sorted.Map.new()
+    let conn_refs: sorted.Map<str, (str, fragment.proto.vault.ConnectionRef)> = sorted.Map.new()
+    let lent = false
+    let names: Vec<str> = []
+    for given in f.headers.values() {
+        for name in fragment.core.secrets.placeholders(given) {
+            names.push(name.clone())
+        }
+    }
+    for name in in_basic {
+        names.push(name.clone())
+    }
+    for name in in_url {
+        names.push(name.clone())
+    }
+    // the life its run was let in as (`current_run`): each fill asks as
+    // it, and a name deleted and made again meanwhile is asked nothing
+    // for it, nor sent anything (FIN-678: what was lent the new life is
+    // the new life's)
+    let life = me.life() catch { e => fail StepFail.Retry(e.message()) }
+    for name in names {
+        if filled.contains(name) || conn_refs.contains(name) {
+            continue
+        }
+        me.still(life, "while its secrets were filled")?
+        match me.fill(name, url)? {
+            .Secret { value, lent: was_lent } => {
+                lent = lent || was_lent
+                let _ = filled.insert(name.clone(), value)
+            }
+            .Connection { owner, conn } => {
+                lent = true
+                let _ = conn_refs.insert(name.clone(), (owner, conn))
+            }
+        }
+    }
+    let extra_hidden: Vec<(str, str)> = []
+    let url = if conn_refs.is_empty() {
+        for (k, given) in f.headers.pairs() {
+            let value = given.clone()
+            for name in fragment.core.secrets.placeholders(given) {
+                value = value.replace("{{$name}}", base.must(filled.get(name), "each it names was filled"))
+            }
+            headers.set(k, value) catch { e => fail permanent("header $k: $e") }
+        }
+        // a URL that names no secret goes as the job wrote it
+        if in_url.is_empty() {
+            url
+        } else {
+            fragment.core.secrets.fill_url(url, { name => match filled.get(name) { .Some(value) => .Ok(value), .None => .Err("{{$name}} unopened") } }) catch { why => fail match why {
+                .Value(why) => permanent(why),
+                .Moved => permanent("a secret's value would change where this fetch goes (its host, or its path's segments or query's parameters): it is not sent"),
+            } }
+        }
+    } else {
+        // Lent connected accounts go over HTTPS alone (or local fakes in
+        // dev/e2e) and share the catalog placement planner (`swap::AppPlan`).
+        if url.scheme != "https" && !(me.cfg.egress_local && fragment.core.egress.local(url)) {
+            fail permanent("a lent connected account is sent over https alone")
+        }
+        let host = "${(base.cut_end((base.some_text(url.host) ?? std.Default.default()), "."))}"
+        // Substitute non-connection secrets first so `AppPlan::of` plans
+        // lent connection placeholders against the real request layout.
+        let header_pairs: Vec<(str, str)> = Vec.with_capacity(f.headers.len())
+        for (k, given) in f.headers.pairs() {
+            let value = given.clone()
+            for name in fragment.core.secrets.placeholders(given) {
+                if filled.get_view(name) is .Some(secret) {
+                    value = value.replace("{{$name}}", secret)
+                }
+            }
+            header_pairs.push((k.clone(), value))
+        }
+        let url = if in_url.any({ n => filled.contains(n) }) {
+            fragment.core.secrets.fill_url(url, { name => match filled.get_view(name) {
+                .Some(secret) => .Ok(secret.to_owned()),
+                .None => .Ok("{{$name}}"),
+            }
+            }) catch { why => fail match why {
+                .Value(why) => permanent(why),
+                .Moved => permanent("a secret's value would change where this fetch goes (its host, or its path's segments or query's parameters): it is not sent"),
+            } }
+        } else {
+            url
+        }
+        let conn_providers: sorted.Map<str, str> = sorted.Map.new()
+        for lent_one in conn_refs.entries_view() {
+            let _ = conn_providers.insert(lent_one.0.clone(), lent_one.1.1.provider.clone())
+        }
+        let app_plan = fragment.core.swap.AppPlan.of(
+            method.as_str(),
+            header_pairs,
+            url.query,
+            url.path,
+            me.cfg.providers,
+            host,
+            conn_providers,
+        ) catch { e => fail permanent("$e") }
+        // Vend each planned connected account after placement passed.
+        let vended: sorted.Map<str, str> = sorted.Map.new()
+        for held in conn_refs.entries_view() {
+            let (owner, conn) = held.1
+            me.still(life, "while its connections were filled")?
+            let token = fragment.cell.connections.lent_token(me.env, me.cfg, owner, conn, host) catch { e => fail match e.code {
+                    .Forbidden | .InvalidRequest | .NotConnected => permanent(e.message()),
+                    _ => StepFail.Retry(e.public_message()),
+                } }
+            let _ = vended.insert(held.0.clone(), token)
+        }
+        let (outgoing, hidden) = app_plan.apply(me.cfg.providers, vended)
+        for (k, v) in outgoing.headers {
+            headers.set(k, v) catch { e => fail permanent("header $k: $e") }
+        }
+        extra_hidden = hidden
+        if outgoing.query.is_some() { base.with_query(url, outgoing.query) } else { url }
+    }
+    let named = Redacted { filled, hidden: extra_hidden }
+    if !(method is .Get | .Head) && !f.headers.keys().any({ k => std.text.eq_ignore_ascii_case(k, IDEMPOTENCY_HEADER) }) {
+        let key = "${me.run_key(run.id) catch { e => fail StepFail.Retry(e.public_message()) }}-s$index"
+        headers.set(IDEMPOTENCY_HEADER, key) catch { e => fail permanent("$e") }
+    }
+    headers.set(HOPS_HEADER, "${run.depth.wrapping_add(1)}") catch { e => fail permanent("$e") }
+    // its door is its own life's (`door_id`: a name made again reaches
+    // another), told so by the platform alone (whatever headers the job
+    // set), and asked only its jobs' routes (`/job/…`), never its
+    // runner's or its levers'
+    let door: Option<str> = match to_door {
+        true => {
+            let name = me.name() catch { e => fail StepFail.Retry(e.public_message()) }
+            let life = me.must(fragment.cell.fragment.MetaKey.Npub) catch { e => fail StepFail.Retry(e.public_message()) }
+            let id = (fragment.core.door.door_id(name, life) ?? fail permanent("$name names no door"))
+            headers.set(fragment.core.door.CONNECTOR_HEADER, name) catch { e => fail permanent("$e") }
+            headers.set(fragment.core.door.DOOR_NAME_HEADER, id) catch { e => fail permanent("$e") }
+            .Some(id)
+        }
+        false => .None,
+    }
+    // one of its blobs, streamed as the body with its length, or as its
+    // form's file, between the form's halves, with the whole's (its
+    // type the form's own, whatever the job set: the boundary is ours)
+    let blob: Option<worker.ReadableStream> = match f.blob {
+        .Some(sha) => {
+            if !fragment.core.blob.valid_sha(sha) {
+                fail permanent("${base.first_chars(sha, 64)} is none of its blobs")
+            }
+            let key = me.blob_key(sha) catch { e => fail StepFail.Retry(e.public_message()) }
+            let read = fragment.cell.js.blob_get(me.env, fragment.cell.js.BLOBS, key, .None) catch { e => fail StepFail.Retry(e.public_message()) }
+            let found = read ?? fail permanent("${base.first_chars(sha, 64)} is none of its blobs")
+            // test fleets: its owner unlinks it while its blob was read
+            if (try me.test_countdown(fragment.cell.fragment.MetaKey.TestUnlinkWhileRead, "unlinked while its blob was read")).is_err() {
+                me.unbind_door("unlinked while its blob was read (a test hook)") catch { e => fail StepFail.Retry(e.public_message()) }
+            }
+            match form {
+                .Some((kind, before, after)) => {
+                    headers.set("content-type", kind) catch { e => fail permanent("$e") }
+                    .Some(fragment.cell.js.between(before, found.body, found.size, after))
+                }
+                .None => {
+                    headers.set("content-length", "${found.size}") catch { e => fail permanent("$e") }
+                    .Some(found.body)
+                }
+            }
+        }
+        .None => .None,
+    }
+    let to = if door.is_some() {
+        "https://${fragment.core.door.DOOR_HOST}/job${url.path}"
+    } else if !conn_refs.is_empty() {
+        match me.cfg.swap_upstream {
+            .Some(upstream) => {
+                headers.set("x-fragment-upstream-host", base.some_text(url.host) ?? "") catch { e => fail permanent("$e") }
+                let query = match url.query { .Some(q) => "?$q", .None => "" }
+                "$upstream${url.path}$query"
+            }
+            .None => "${url.text}",
+        }
+    } else {
+        "${url.text}"
+    }
+    let init = worker.RequestInit.new()
+    // A redirect comes back to the job as its 3xx: following it here
+    // would skip the egress check for where it points.
+    init.with_method(method)
+    init.with_headers(headers)
+    init.with_redirect(worker.RequestRedirect.Manual)
+    if f.body is .Some(body) {
+        if body.len() > fragment.proto.limits.FETCH_BODY_MAX_BYTES {
+            fail permanent("a fetch body is at most ${fragment.proto.limits.FETCH_BODY_MAX_BYTES} bytes")
+        }
+        init.with_body(.Some(worker.JsValue.from_str(body)))
+    }
+    if blob is .Some(body) {
+        // to its door, another object, through a stream of its own
+        // (`js::passed_on`, Cloudflare's reorder)
+        let body = match door {
+            .Some(_) => fragment.cell.js.passed_on(body),
+            .None => body,
+        }
+        init.with_body(.Some(body.raw()))
+    }
+    me.still(life, "before its fetch was sent")?
+    // its door, as it was when this step began, read again in the turn
+    // it is sent: its secrets were filled and its blob read meanwhile,
+    // each a wait, and a connector shut, unlinked or linked to another
+    // agent since sends nothing (its owner's unlink is the last word)
+    if (me.door_shut() catch { e => fail StepFail.Retry(e.public_message()) }) is .Some(why) {
+        fail permanent(why)
+    }
+    if moves && (me.hosted_door() catch { e => fail StepFail.Retry(e.public_message()) }).map({ move open => open.agent }) != opened {
+        fail permanent("its connector was unlinked, or linked to another agent, while this fetch was made: nothing was sent")
+    }
+    // a lent key goes only while it may (`permit::may_use`), decided in
+    // the turn it is sent: its owner's Vault was asked meanwhile
+    if lent {
+        let (_, app) = me.app_hand() catch { e => fail StepFail.Retry(e.public_message()) }
+        fragment.core.permit.may_use(fragment.core.permit.Hand.App(app), fragment.core.permit.What.Lent) catch { why => fail permanent(why.message()) }
+    }
+    let req = worker.Request.new_with_init(to, init) catch { e => fail permanent(named.of("$e")) }
+    let host = "${(base.some_text(url.host) ?? "")}"
+    let max = fragment.proto.limits.FETCH_RESPONSE_MAX_BYTES
+    let deadline = std.time.millis(fragment.proto.limits.FETCH_TIMEOUT_MS.to_i64())
+    let kept_type = f.kept_type.clone().and_then({ move t => fragment.core.blob.served_type(t) })
+    if kept_from_vendor {
+        return me.keep_sent(req, deadline, host, life, kept_type, named)?
+    }
+    let answer = match door {
+        .Some(name) => {
+            if f.keep {
+                return me.keep_file(name, req, deadline, host, life, kept_type, named)?
+            }
+            try fragment.cell.cs.answer_all({ => try fragment.cell.routed.send(me.env, "SIMPLEX_DOOR", name, req) }, deadline, max)
+        }
+        .None => try fragment.cell.cs.fetch_all(req, deadline, max),
+    }
+    let answer = match answer {
+        .Ok(a) => a,
+        .Err(e) => fail StepFail.Retry(named.of("$host: ${e.message()}")),
+    }
+    let status = answer.status
+    if status == 429 || status >= 500 {
+        fail StepFail.Retry("$host answered $status")
+    }
+    if answer.cut {
+        fail permanent("$host answered more than $max bytes; a fetch reads at most that")
+    }
+    let out_headers = named.headers(answer.headers)
+    js.obj([
+        ("status", shape.of(status)),
+        ("headers", shape.of(out_headers)),
+        ("body", shape.of(named.of(std.text.from_utf8_lossy(answer.body)))),
+    ])
+}
+
+/// A door's answer to a fetch that keeps it (`keep`): a 2xx's body, the
+/// file its `FILE_SHA_HEADER` names, stored as that blob of this
+/// fragment's, its bytes checked against the name as they stream in
+/// (stored and recorded already, nothing is read), typed as its job
+/// named it, else as the door said, when that is passive media;
+/// answered `{status, headers, blob: {sha256, size, type}}`. Any other
+/// answer, as a fetch's.
+priv fn fragment.cell.fragment.FragmentCell.keep_file(me: fragment.cell.fragment.FragmentCell, door: str, req: worker.Request, deadline: std.time.Duration, host: str, life: i64, kept_type: Option<str>, named: Redacted) -> std.json.Value needs { worker.Host } fails { StepFail } {
+    match worker.select({ => try me.kept_from_door(door, req, host, life, kept_type, named) }, { => worker.Delay.from(deadline) }) {
+        .Left(kept) => kept?,
+        .Right(_) => fail StepFail.Retry("$host: no whole file within ${base.quoted_time(deadline)}"),
+    }
+}
+
+/// `keep_file`, without its deadline.
+priv fn fragment.cell.fragment.FragmentCell.kept_from_door(me: fragment.cell.fragment.FragmentCell, door: str, req: worker.Request, host: str, life: i64, kept_type: Option<str>, named: Redacted) -> std.json.Value needs { worker.Host } fails { StepFail } {
+    // its run's life still the fragment's after each await, before it
+    // names a key under its npub or records a row (FIN-678: a name
+    // deleted and made again keeps nothing of the life before)
+    let resp = fragment.cell.routed.send(me.env, "SIMPLEX_DOOR", door, req) catch { e => fail StepFail.Retry(named.of("$host: ${e.message()}")) }
+    let status = resp.status_code()
+    if status == 429 || status >= 500 {
+        fail StepFail.Retry("$host answered $status")
+    }
+    let headers = named.headers(resp.headers())
+    if !(status >= 200 && status < 300) {
+        let (body, _) = fragment.cell.cs.read_answer(mut resp, fragment.proto.limits.FETCH_RESPONSE_MAX_BYTES) catch { e => fail StepFail.Retry(named.of("$host: ${e.message()}")) }
+        return js.obj([
+            ("status", shape.of(status)),
+            ("headers", shape.of(headers)),
+            ("body", shape.of(named.of(std.text.from_utf8_lossy(body)))),
+        ])
+    }
+    let sha = (said_of(headers, fragment.core.door.FILE_SHA_HEADER).filter({ s => fragment.core.blob.valid_sha(s) }) ?? fail permanent("$host named no file (${fragment.core.door.FILE_SHA_HEADER})"))
+    let size = (said_of(headers, "content-length").and_then({ move l => nums.read_u64(l) }).filter({ n => (n >= 1 && n <= fragment.proto.limits.BLOB_MAX_BYTES) }) ?? fail permanent("$host answered a file of no length it said, or past ${fragment.proto.limits.BLOB_MAX_BYTES} bytes"))
+    let mime = base.either(kept_type.clone(), said_of(headers, "content-type").and_then({ move t => fragment.core.blob.served_type(t) }))
+    me.still(life, "while its file was asked for")?
+    let key = me.blob_key(sha) catch { e => fail StepFail.Retry(named.of("$host: ${e.message()}")) }
+    // stored already only where a verified write recorded it (its
+    // row): bytes at the key with none are hashed again here
+    let recorded = !(me.rows("SELECT 1 FROM blobs WHERE sha = ?", [sha.bound()]) catch { e => fail StepFail.Retry(named.of("$host: ${e.message()}")) }).is_empty()
+    if !recorded || (fragment.cell.js.blob_head(me.env, key) catch { e => fail StepFail.Retry(named.of("$host: ${e.message()}")) }).is_none() {
+        let .Stream(body) = resp.body() else { fail permanent("$host answered no bytes") }
+        let body = body.clone()
+        let digest = fragment.cell.js.blob_put(me.env, key, body, size, sha) catch { e => fail StepFail.Retry(named.of("$host: ${e.message()}")) }
+        // a copy damaged on its way (FIN-775): never kept (R2 checks
+        // the name as it stores it, so a copy stored meanwhile
+        // stays), and asked for again, its door's own whole (it
+        // named it as it holds it)
+        if digest != sha {
+            fail StepFail.Retry("$host's file came damaged on its way: it hashes to $digest, not $sha")
+        }
+    }
+    me.still(life, "while its file was stored")?
+    me.record_blob(sha, size, mime) catch { e => fail StepFail.Retry(named.of("$host: ${e.message()}")) }
+    js.obj([
+        ("status", shape.of(status)),
+        ("headers", shape.of(headers)),
+        ("body", js.text("")),
+        ("blob", js.obj([("sha256", shape.of(sha)), ("size", shape.of(size)), ("type", shape.of(mime))])),
+    ])
+}
+
+/// An open hosted door's GET that keeps a file its owner sent through
+/// it, asked of its vendor (`keep`, not to its own door: Telegram's
+/// file link), whose answer names no SHA-256: a 2xx's body hashed as it
+/// streams (`js::digest_within`), at most what its owner may attach in
+/// the chat (`uploads`: a person's file, as one attached there is),
+/// then, unless that blob is stored and recorded already, asked again
+/// and stored under that name as an upload is (`js::blob_put`: R2
+/// checks the bytes against it, so a second answer unlike the first is
+/// never kept, and the step is asked again). Read twice rather than
+/// held, so no file up to the upload limit sits in the isolate's
+/// memory. Typed as its job named it, else as the vendor said, when
+/// that is passive media. Answered as `keep_file` answers; a file past
+/// the limit fails the step for good, saying so.
+priv fn fragment.cell.fragment.FragmentCell.keep_sent(me: fragment.cell.fragment.FragmentCell, req: worker.Request, deadline: std.time.Duration, host: str, life: i64, kept_type: Option<str>, named: Redacted) -> std.json.Value needs { worker.Host } fails { StepFail } {
+    // as `keep_file`: its run's life still the fragment's after each await
+    let again = req.cloned() catch { e => fail permanent(named.of("$e")) }
+    match worker.select({ => try me.kept_from_vendor(req, again, deadline, host, life, kept_type, named) }, { => worker.Delay.from(deadline) }) {
+        .Left(kept) => kept?,
+        .Right(_) => fail StepFail.Retry("$host: no whole file within ${base.quoted_time(deadline)}"),
+    }
+}
+
+/// `keep_sent`, without its deadline: `again` is `req`, to ask a second time.
+priv fn fragment.cell.fragment.FragmentCell.kept_from_vendor(me: fragment.cell.fragment.FragmentCell, req: worker.Request, again: worker.Request, deadline: std.time.Duration, host: str, life: i64, kept_type: Option<str>, named: Redacted) -> std.json.Value needs { worker.Host } fails { StepFail } {
+    let max = me.cfg.uploads.upload_max_bytes
+    let resp = fragment.cell.cs.fetch(req, deadline) catch { e => fail StepFail.Retry(named.of("$host: ${e.v0}")) }
+    let status = resp.status_code()
+    if status == 429 || status >= 500 {
+        fail StepFail.Retry("$host answered $status")
+    }
+    let headers = named.headers(resp.headers())
+    if !(status >= 200 && status < 300) {
+        let (body, _) = fragment.cell.cs.read_answer(mut resp, fragment.proto.limits.FETCH_RESPONSE_MAX_BYTES) catch { e => fail StepFail.Retry(named.of("$host: ${e.message()}")) }
+        return js.obj([
+            ("status", shape.of(status)),
+            ("headers", shape.of(headers)),
+            ("body", shape.of(named.of(std.text.from_utf8_lossy(body)))),
+        ])
+    }
+    if said_of(headers, "content-length").and_then({ move l => nums.read_u64(l) }) is .Some(n) && n > max {
+        fail permanent("$host answered a file past the $max bytes a person's file may be here")
+    }
+    let .Stream(body) = resp.body() else { fail permanent("$host answered no bytes") }
+    let (sha, size) = ((fragment.cell.js.digest_within(body.clone(), max) catch { e => fail StepFail.Retry(named.of("$host: ${e.message()}")) }) ?? fail permanent("$host answered a file past the $max bytes a person's file may be here"))
+    if size == 0 {
+        fail permanent("$host answered an empty file")
+    }
+    let mime = base.either(kept_type.clone(), said_of(headers, "content-type").and_then({ move t => fragment.core.blob.served_type(t) }))
+    me.still(life, "while its file was read")?
+    let key = me.blob_key(sha) catch { e => fail StepFail.Retry(named.of("$host: ${e.message()}")) }
+    // stored already only where a verified write recorded it (its
+    // row): bytes at the key with none are stored again here
+    let recorded = !(me.rows("SELECT 1 FROM blobs WHERE sha = ?", [sha.bound()]) catch { e => fail StepFail.Retry(named.of("$host: ${e.message()}")) }).is_empty()
+    if !recorded || (fragment.cell.js.blob_head(me.env, key) catch { e => fail StepFail.Retry(named.of("$host: ${e.message()}")) }).is_none() {
+        let resp = fragment.cell.cs.fetch(again, deadline) catch { e => fail StepFail.Retry(named.of("$host: ${e.v0}")) }
+        let second = resp.status_code()
+        let .Stream(body) = resp.body() else { fail StepFail.Retry("$host answered no bytes the second time") }
+        if !(second >= 200 && second < 300) {
+            fail StepFail.Retry("$host answered $second the second time")
+        }
+        let digest = fragment.cell.js.blob_put(me.env, key, body.clone(), size, sha) catch { e => fail StepFail.Retry(named.of("$host: ${e.message()}")) }
+        if digest != sha {
+            fail StepFail.Retry("$host answered other bytes the second time: they hash to $digest, not $sha")
+        }
+    }
+    me.still(life, "while its file was stored")?
+    me.record_blob(sha, size, mime) catch { e => fail StepFail.Retry(named.of("$host: ${e.message()}")) }
+    js.obj([
+        ("status", shape.of(status)),
+        ("headers", shape.of(headers)),
+        ("body", js.text("")),
+        ("blob", js.obj([("sha256", shape.of(sha)), ("size", shape.of(size)), ("type", shape.of(mime))])),
+    ])
+}
+
+/// `job.publish(channel, body, kind)`: keyed by (run, step), so a
+/// retried step appends nothing twice, and starts what its record's
+/// triggers did not start before.
+priv fn fragment.cell.fragment.FragmentCell.step_publish(me: fragment.cell.fragment.FragmentCell, run: RunRow, index: u32, channel: str, kind: str, move body: std.json.Value) -> std.json.Value needs { worker.Host } fails { StepFail } {
+    // the one check a mutation's records meet too, on its channel's
+    // declaration alone
+    let decl = me.declared_channel(channel) catch { e => fail StepFail.Retry(e.public_message()) }
+    let hosted = me.hosted_door() catch { e => fail StepFail.Retry(e.public_message()) }
+    fragment.core.effects.check_record(channel, kind, body, decl, hosted) catch { e => fail permanent(e.says) }
+    let author = me.code_author(run.code, hosted.is_some()) catch { e => fail StepFail.Retry(e.public_message()) }
+    let key = "${fragment.cell.ops.JOB_ID_PREFIX}${run.id}"
+    let (record, appended) = me.append_once(channel, (run.principal.clone(), author, .None), kind, body, (key, index.to_i64())) catch { e => fail StepFail.Retry(e.public_message()) }
+    me.published(record, appended, run.depth.wrapping_add(1), mut fragment.cell.js.Laps.start()) catch { e => fail StepFail.Retry(e.public_message()) }
+    js.obj([("seq", shape.of(record.seq))])
+}
+
+/// `job.files.write` and `remove` (`bytes: None`): one commit per step,
+/// compare-and-swapped when the step names what it expects.
+priv fn fragment.cell.fragment.FragmentCell.step_write(me: fragment.cell.fragment.FragmentCell, run: RunRow, index: u32, path: str, bytes: Option<Vec<u8>>, expect: Option<Option<str>>) -> std.json.Value needs { worker.Host } fails { StepFail } {
+    let path = fragment.proto.RepoPath.parse(path) catch { not => fail permanent("$not") }
+    let expected: sorted.Map<str, Option<str>> = sorted.Map.new()
+    if expect is .Some(e) {
+        let _ = expected.insert("$path", e.clone())
+    }
+    let key = "${fragment.cell.ops.JOB_ID_PREFIX}${run.id}:$index"
+    let message = "${run.op} run ${run.id}: ${if bytes.is_some() { "write" } else { "remove" }} $path"
+    let writes = [fragment.cell.files.FileWrite { path, bytes: bytes.clone() }]
+    match me.commit_files(key, writes, expected, message, run.principal, run.acting_for(), run.depth) catch { e => fail settle_files(e) } {
+        .Commit(sha) => js.obj([("commit", shape.of(sha))]),
+        .Conflict(why) => fail permanent("conflict: $why"),
+    }
+}
+
+/// `job.files.writeBatch(writes)`: up to `FILE_WRITES_MAX` files in one git
+/// commit, checking each file's optional `expect` before committing.
+priv fn fragment.cell.fragment.FragmentCell.step_write_batch(me: fragment.cell.fragment.FragmentCell, run: RunRow, index: u32, move writes: Vec<fragment.core.steps.FileWrite>) -> std.json.Value needs { worker.Host } fails { StepFail } {
+    if writes.is_empty() {
+        fail permanent("writeBatch requires at least one file")
+    }
+    if writes.len() > fragment.proto.limits.FILE_WRITES_MAX {
+        fail permanent("at most ${fragment.proto.limits.FILE_WRITES_MAX} files per write")
+    }
+    let seen: sorted.Set<str> = sorted.Set.new()
+    let expected: sorted.Map<str, Option<str>> = sorted.Map.new()
+    let file_writes: Vec<fragment.cell.files.FileWrite> = Vec.with_capacity(writes.len())
+    let total = 0u64
+    for w in writes {
+        let path = fragment.proto.RepoPath.parse(w.path) catch { not => fail permanent("$not") }
+        if !seen.insert("$path") {
+            fail permanent("duplicate path in writeBatch: $path")
+        }
+        let bytes = w.content.into_bytes() catch { e => fail permanent(e.says) }
+        if fragment.core.blob.parse(bytes).is_some() {
+            fail permanent("$path: an app does not write blob pointers")
+        }
+        total = total.saturating_add(bytes.len())
+        if total > fragment.proto.limits.FILE_WRITE_MAX_BYTES {
+            fail permanent("a job step writes at most ${fragment.proto.limits.FILE_WRITE_MAX_BYTES} bytes")
+        }
+        if w.expect is .Some(e) {
+            let _ = expected.insert("$path", e.clone())
+        }
+        file_writes.push(fragment.cell.files.FileWrite { path, bytes: .Some(bytes) })
+    }
+    // Include a content digest of the batch in the idempotency key so an
+    // explicit replay attempt whose batch changed after an earlier partial
+    // commit never reuses a prior commit's receipt for different files.
+    let hasher = std.crypto.Sha256.new()
+    for w in file_writes {
+        hasher.update(base.bytes(w.path.as_str()))
+        hasher.update(b"\0")
+        if w.bytes is .Some(b) {
+            hasher.update(std.crypto.sha256(b))
+        }
+        hasher.update(b"\n")
+    }
+    let digest = std.enc.hex_str(hasher.finish())
+    let key = "${fragment.cell.ops.JOB_ID_PREFIX}${run.id}:$index:${digest[..16]}"
+    let message = "${run.op} run ${run.id}: write ${file_writes.len()} file${if file_writes.len() == 1 { "" } else { "s" }}"
+    match me.commit_files(key, file_writes, expected, message, run.principal, run.acting_for(), run.depth) catch { e => fail settle_files(e) } {
+        .Commit(sha) => js.obj([("commit", shape.of(sha))]),
+        .Conflict(why) => fail permanent("conflict: $why"),
+    }
+}
+
+/// `GET /api/f/<name>/grants` (viewer): lists cross-fragment call grants.
+pub fn fragment.cell.fragment.FragmentCell.grants_api(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Viewer)?
+    let rows: Vec<Row> = me.typed("SELECT target, op, granted_by, granted_at FROM call_grants ORDER BY target, op", [])?
+    let grants = rows
+        .map({ r => fragment.proto.CallGrant { target: r.target.clone(), op: r.op.clone(), granted_by: fragment.core.npub.display(r.granted_by), granted_at: r.granted_at } })
+    fragment.cell.json_response.json_response(fragment.proto.CallGrantList { grants })?
+}
+
+/// `PUT /api/f/<name>/grants` (owner, in person): grants this fragment
+/// permission to invoke `body.op` on `body.target`, bound to the target's
+/// current life (`npub`).
+pub fn fragment.cell.fragment.FragmentCell.put_grant_api(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, body: fragment.proto.PutCallGrant) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Owner)?
+    let .Some(who) = caller.signed.clone().filter({ s => s.identity.kind == fragment.proto.IdentityKind.Person && s.acting_for.is_none() }) else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "cross-fragment grants are its owner's to set, in person")
+    }
+    let name = me.name()?
+    fragment.core.call_grants.check_grant_target(name, body.target, body.op) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+    // a grant is a lend: given only where it may be used (`permit::may_use`)
+    let (_, app) = me.app_hand()?
+    fragment.core.permit.may_use(fragment.core.permit.Hand.App(app), fragment.core.permit.What.Lent) catch { why => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, why.message()) }
+    me.writable()?
+    let exists = !me.rows("SELECT 1 FROM call_grants WHERE target = ? AND op = ?", [body.target.bound(), body.op.bound()])?.is_empty()
+    if !exists && me.count_of("SELECT COUNT(*) AS n FROM call_grants", [])? >= fragment.proto.limits.CALL_GRANTS_MAX {
+        fail fragment.cell.error.CellError.invalid("at most ${fragment.proto.limits.CALL_GRANTS_MAX} cross-fragment grants per fragment")
+    }
+    let life = me.life()?
+    let check = fragment.cell.fragment.calls.TargetCheck { principal: who.identity.id.clone(), op: body.op.clone(), query_only: false, identity: .None, acting_for: .None }
+    let target_life = (fragment.cell.fragment.call<Option<str>, fragment.cell.fragment.calls.TargetCheck>(me.env, body.target, check)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "cannot grant call to ${body.target}/${body.op}: target fragment not found or you lack access to that operation"))
+    // Re-check source incarnation, owner identity, and eligibility after
+    // the await so a concurrent delete/recreate, a link, or an unmaking
+    // cannot land a grant on a different life or a linked fragment.
+    me.same_life(life, "while checking the target grant")?
+    let owner_now = me.meta(fragment.cell.fragment.MetaKey.Owner)?.filter({ o => fragment.core.npub.is_identity(o) })
+    if owner_now.map({ move o => fragment.core.npub.display(o) }) != .Some(fragment.core.npub.display(who.identity.id)) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "cross-fragment grants are its owner's to set, in person")
+    }
+    let (_, app) = me.app_hand()?
+    fragment.core.permit.may_use(fragment.core.permit.Hand.App(app), fragment.core.permit.What.Lent) catch { why => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, why.message()) }
+    let now = fragment.cell.js.now_ms()
+    me.exec(
+        "INSERT INTO call_grants (target, op, target_life, granted_by, granted_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (target, op) DO UPDATE SET target_life = excluded.target_life, granted_by = excluded.granted_by, granted_at = excluded.granted_at",
+        [body.target.bound(), body.op.bound(), target_life.bound(), who.identity.id.bound(), .Integer(now)],
+    )?
+    me.event("grant.added", "granted ${body.target}/${body.op} by ${fragment.core.npub.display(who.identity.id)}", js.obj([("target", shape.of(body.target)), ("op", shape.of(body.op))]))
+    fragment.cell.json_response.json_response(fragment.proto.CallGrant { target: body.target.clone(), op: body.op.clone(), granted_by: fragment.core.npub.display(who.identity.id), granted_at: now })?
+}
+
+/// `DELETE /api/f/<name>/grants/<target>/<op>` (owner, in person): revokes
+/// a cross-fragment call grant. Always allowed even if read-only.
+pub fn fragment.cell.fragment.FragmentCell.delete_grant_api(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, target: str, op: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Owner)?
+    let .Some(who) = caller.signed.clone().filter({ s => s.identity.kind == fragment.proto.IdentityKind.Person && s.acting_for.is_none() }) else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "cross-fragment grants are its owner's to revoke, in person")
+    }
+    if !fragment.proto.valid_fragment_name(target) || !fragment.proto.valid_op_name(op) {
+        fail fragment.cell.error.CellError.invalid("a grant names a fragment (<label>--<suffix>) and an operation")
+    }
+    let gone = me.rows("DELETE FROM call_grants WHERE target = ? AND op = ? RETURNING target", [target.bound(), op.bound()])?
+    if gone.is_empty() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no grant for $target/$op")
+    }
+    me.event("grant.removed", "revoked $target/$op by ${fragment.core.npub.display(who.identity.id)}", js.obj([("target", shape.of(target)), ("op", shape.of(op))]))
+    fragment.cell.json_response.json_response(fragment.proto.CallGrantRemoved { ok: true, target: "$target", op: "$op" })?
+}
+
+/// `calls::TargetCheck`: whether `req.principal` (a person in person) can
+/// currently invoke `req.op` on this fragment; if so, returns this
+/// fragment's life (`npub`), else `None` (uniform, no existence oracle).
+pub fn fragment.cell.fragment.FragmentCell.target_check(me: fragment.cell.fragment.FragmentCell, req: fragment.cell.fragment.calls.TargetCheck) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.meta(fragment.cell.fragment.MetaKey.CreatedAt)?.is_none() {
+        return .None
+    }
+    let _ = try me.blessed_current()
+    let .Ok(facts) = try me.facts() else { return .None }
+    let .Ok(url) = try std.url.parse("${me.cfg.platform()}/api/f/${facts.name}/ops/${req.op}") else {
+        return .None
+    }
+    let identity = (req.identity ?? fragment.proto.Identity { id: req.principal.clone(), kind: fragment.proto.IdentityKind.Person, owner: .None, held: .None })
+    let signed = fragment.cell.routed.Signed.new(identity, .None)
+    signed.acting_for = req.acting_for.clone()
+    let .Ok(signed) = try me.as_whom(.Some(signed)) else { return .None }
+    let caller = fragment.cell.fragment.Caller { signed, unresolved: .None, url, site: false }
+    let .Ok(standing) = try me.standing(caller, false) else { return .None }
+    if (try fragment.cell.fragment.decide(facts.visibility, standing, fragment.core.permit.Action.Read(fragment.proto.Role.Public))).is_err() {
+        return .None
+    }
+    let .Ok(decl) = try me.declared(req.op) else { return .None }
+    if req.query_only && decl.kind != fragment.proto.OpKind.Query {
+        return .None
+    }
+    let action = if decl.kind == fragment.proto.OpKind.Query { fragment.core.permit.Action.Read(decl.role) } else { fragment.core.permit.Action.Act(decl.role) }
+    if (try fragment.cell.fragment.decide(facts.visibility, standing, action)).is_err() {
+        return .None
+    }
+    me.meta(fragment.cell.fragment.MetaKey.Npub)?
+}
+
+/// Starts the runs a record on a channel triggers, one for each
+/// operation its triggers run (a trigger that names its posters' kind,
+/// only for a member of that kind's record: a record that starts none
+/// is no run, so it counts toward no breaker). Each is the fragment's own call, its id
+/// the record's (`record:<channel>:<seq>:<op>`), so this again for the
+/// same record answers the runs it started: a try after a failure part
+/// way starts only the rest, never one twice.
+///
+/// The owner's standing is read first, and only when the channel has
+/// triggers. A post and an inbox delivery asked it a moment before
+/// (their write's check), so it waits on nothing and their record and
+/// its runs are written in one turn; a mutation's record or a job's
+/// publish may wait on the ledger here, and a crash while it does is a
+/// failed try, which their retries finish by the record's key.
+pub fn fragment.cell.fragment.FragmentCell.fire_channel(me: fragment.cell.fragment.FragmentCell, record: fragment.proto.ChannelRecord, depth: u32) -> Vec<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.channel_triggers(record)?.is_empty() {
+        return []
+    }
+    let read_only = me.read_only()?
+    // read after the wait, so the runs start from the code installed now
+    let ops = me.channel_triggers(record)?
+    let own = me.own_key()?
+    let input = app_input(record)
+    let started: Vec<i64> = []
+    for i in 0..ops.len() {
+        let op = ops[i]
+        if i + 1 == ops.len() {
+            // after the record, its deliveries, and the runs before this one are written
+            me.test_countdown(fragment.cell.fragment.MetaKey.TestFailTriggers, "the trigger step failed before its last run started")?
+        }
+        let call_id = "record:${record.channel}:${record.seq}:$op"
+        let sha = fragment.cell.ops.input_sha(op, fragment.proto.canonical_json(input))
+        let s = me.start_run(NewRun {
+            op: op.clone(),
+            via: fragment.proto.Via.Channel,
+            trigger: .Some(record.channel.clone()),
+            principal: own.clone(),
+            asker: .None,
+            acting_for: .None,
+            role: fragment.proto.Role.Editor,
+            depth,
+            call: .Some((call_id, sha)),
+            input: input.clone(),
+            owner_read_only: read_only,
+        })?
+        started.push(s.id)
+    }
+    started
+}
+
+/// Starts the runs a move of `main` triggers, blocked when `read_only`
+/// (the owner's standing, read before the move was: plane.rs).
+pub fn fragment.cell.fragment.FragmentCell.fire_files(me: fragment.cell.fragment.FragmentCell, commit: Option<str>, paths: [str], depth: u32, read_only: Option<fragment.proto.ledger.Why>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    for t in me.triggers()? {
+        let .Files(pattern) = t.on else { continue }
+        let matched: Vec<str> = seq.keep(paths, { p => fragment.core.glob.matches_path(pattern, p) })
+        if matched.is_empty() {
+            continue
+        }
+        me.start_run(NewRun {
+            op: t.run.clone(),
+            via: fragment.proto.Via.Files,
+            trigger: .Some(pattern.clone()),
+            principal: me.own_key()?,
+            asker: .None,
+            acting_for: .None,
+            role: fragment.proto.Role.Editor,
+            depth,
+            call: .None,
+            input: js.obj([
+                ("ref", js.text("main")),
+                ("commit", shape.of(commit)),
+                ("paths", shape.of(seq.first_of(matched, FILES_INPUT_MAX))),
+                ("more", shape.of(matched.len().saturating_sub(FILES_INPUT_MAX))),
+            ]),
+            owner_read_only: read_only,
+        })?
+        // a woke trigger of the same operation has this move covered
+        me.cover_woke(t.run, commit)?
+    }
+}
+
+/// Starts the runs an install of new code triggers, in the step that
+/// installs it (plane.rs `install_code`): one install, one run each,
+/// however often what installs it is asked again. Blocked when
+/// `read_only` (the owner's standing, read before the install).
+pub fn fragment.cell.fragment.FragmentCell.fire_installed(me: fragment.cell.fragment.FragmentCell, triggers: [fragment.proto.TriggerDecl], sha: str, code: str, read_only: Option<fragment.proto.ledger.Why>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    for t in seq.keep(triggers, { t => (t.on is .Installed(_)) }) {
+        me.start_run(NewRun {
+            op: t.run.clone(),
+            via: fragment.proto.Via.Installed,
+            trigger: .Some("$code"),
+            principal: me.own_key()?,
+            asker: .None,
+            acting_for: .None,
+            role: fragment.proto.Role.Editor,
+            depth: me.commit_depth(.Some(sha.clone()))?,
+            call: .None,
+            input: js.obj([("ref", js.text("live")), ("commit", shape.of(sha)), ("code", shape.of(code))]),
+            owner_read_only: read_only,
+        })?
+    }
+
+}
+
+/// A woke trigger (`{"woke": true, "run": op}`, FIN-372) starts its run
+/// at most once per activation of this object, for the first request
+/// of it that a person or an agent made whom the fragment answers (a
+/// member, or anyone on a public fragment: `permit::wakes`): one the
+/// router signed for them, or a page's whose credential resolves to
+/// one. A stranger's request to a members-only fragment, refused by
+/// its route, starts nothing (FIN-660). Never for an
+/// alarm (it makes no request), the platform's own routes (answered
+/// before the router's), or an anonymous visitor (a share link's
+/// reader, or the card's browser, which opens the page as one), so a
+/// wake no one caused starts nothing. Whether it is someone, and the
+/// run, are found after the answer: the request waits on neither.
+pub fn fragment.cell.fragment.FragmentCell.woke_chance(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, name: str) needs { worker.Host } {
+    if me.woke.get() || (caller.signed.is_none() && caller.unresolved.is_none()) {
+        return
+    }
+    let declared = ((try me.triggers()) is .Ok(t) && t.any({ t => (t.on is .Woke(_)) }))
+    if !declared {
+        // the chance is spent: code installed later this activation waits for the next
+        me.woke.set(true)
+        return
+    }
+    let (caller, name) = (caller.clone(), "$name")
+    me.state.wait_until(fragment.cell.fragment.Job.Woke { caller, name })
+}
+
+pub fn fragment.cell.fragment.FragmentCell.woke_run(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, name: str) needs { worker.Host } {
+    // someone signed whom the fragment answers: a request its route
+    // refuses starts nothing (`permit::wakes`, FIN-660)
+    let someone = match (try me.identified(caller, name)) {
+        .Ok(c) => c.signed.is_some() && ((try me.wakes_for(c)).ok() ?? false),
+        .Err(_) => false,
+    }
+    // two first requests at once: the first to get here starts it
+    if !someone || me.woke.replace(true) {
+        return
+    }
+    match (try me.start_woke()) {
+        .Ok(0) => {}
+        .Ok(_) => {
+            let _ = me.arm_launch()
+        }
+        .Err(e) => me.event("woke.failed", e.message(), js.obj([("code", shape.of(e.code))])),
+    }
+}
+
+/// Whether the fragment answers whom `caller` is (`permit::wakes`).
+priv fn fragment.cell.fragment.FragmentCell.wakes_for(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let facts = me.facts()?
+    fragment.core.permit.wakes(facts.visibility, me.standing(caller, false)?)
+}
+
+/// Starts what `woke_run` found a wake for: how many.
+priv fn fragment.cell.fragment.FragmentCell.start_woke(me: fragment.cell.fragment.FragmentCell) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // nothing to catch up is decided here, before any await: no
+    // ledger read, no run
+    if me.woke_due()?.is_empty() {
+        return 0
+    }
+    if me.cfg.test_hooks {
+        me.held_woke()?
+    }
+    let read_only = me.read_only()?
+    // and decided again after the ledger's answer, with no await
+    // before the runs it starts: a files trigger's run, or a pause,
+    // may have come while it was asked
+    let fired = try me.fire_woke(read_only)
+    if me.cfg.test_hooks {
+        // a held wake has decided (`woke-held` reads false again)
+        me.del_meta(fragment.cell.fragment.MetaKey.TestWokeHeld)?
+    }
+    fired?
+}
+
+/// The woke triggers' operations with something to catch up: main moved
+/// since the operation's last triggered run started (`WokeCovered`),
+/// or its latest run ended without succeeding (failed, held, blocked).
+/// One queued or running is on it already; a paused one would only be
+/// blocked, so it waits for its unpause. Each wake used to start one
+/// whatever was left, a job of 1.3 to 1.8 s on a brain whose index was
+/// current, and a brain's object sleeps after about 10 s idle (bench,
+/// 2026-11-02): a person met one nearly every time they came back.
+priv fn fragment.cell.fragment.FragmentCell.woke_due(me: fragment.cell.fragment.FragmentCell) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let ops: Vec<str> = (me.triggers()?.filter({ t => (t.on is .Woke(_)) })).map({ t => t.run.clone() })
+    if ops.is_empty() {
+        return []
+    }
+    let main = me.pin("main")?
+    let covered = me.woke_covered()?
+    let due: Vec<str> = []
+    for op in ops {
+        if me.is_paused(op)? {
+            continue
+        }
+        // any run on it, however old: a newer one's end says nothing of it
+        let active = me.rows("SELECT 1 FROM runs WHERE status IN ('queued', 'running') AND op = ? LIMIT 1", [op.bound()])?
+        if !active.is_empty() {
+            continue
+        }
+        let latest = me.rows("SELECT status FROM runs WHERE op = ? ORDER BY id DESC LIMIT 1", [op.bound()])?
+        let status = latest.get_view(0).and_then({ move r => js.at(r, "status").as_str().and_then({ move x => fragment.proto.RunStatus.parse(x) }) })
+        let caught_up = status == .Some(fragment.proto.RunStatus.Succeeded) && covered.get_view(op) == .Some(main)
+        if !caught_up && !due.contains(op) {
+            due.push(op.clone())
+        }
+    }
+    due
+}
+
+/// `WokeCovered`: per woke trigger's operation, the main commit its
+/// last triggered run started at.
+priv fn fragment.cell.fragment.FragmentCell.woke_covered(me: fragment.cell.fragment.FragmentCell) -> sorted.Map<str, Option<str>> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.meta(fragment.cell.fragment.MetaKey.WokeCovered)? {
+        .Some(text) => fragment.cell.json_text<sorted.Map<str, Option<str>>>(text) catch { e => fail fragment.cell.error.CellError.host("the stored woke commits do not decode: $e") },
+        .None => std.Default.default(),
+    }
+}
+
+/// A triggered run of `op` started with main at `main`: a woke trigger
+/// of `op` has that much covered. Kept for woke triggers' operations
+/// alone (at most the triggers a manifest declares).
+priv fn fragment.cell.fragment.FragmentCell.cover_woke(me: fragment.cell.fragment.FragmentCell, op: str, main: Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let woke: Vec<str> = (me.triggers()?.filter({ t => (t.on is .Woke(_)) })).map({ t => t.run.clone() })
+    if !woke.any({ w => w == op }) {
+        return
+    }
+    let covered = me.woke_covered()?
+    covered.retain({ o, _ => woke.contains(o) })
+    let _ = covered.insert(op.clone(), main.clone())
+    me.set_meta(fragment.cell.fragment.MetaKey.WokeCovered, shape.text(covered))?
+}
+
+/// Test fleets: while `hold-woke` is on, a wake with something due
+/// waits here, before the ledger is read, at most `TEST_HOLD_MAX_MS`.
+priv fn fragment.cell.fragment.FragmentCell.held_woke(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert me.cfg.test_hooks // only a test fleet holds a wake
+    for _ in 0..TEST_HOLD_MAX_MS / TEST_HOLD_POLL_MS {
+        if me.meta(fragment.cell.fragment.MetaKey.TestHoldWoke)?.is_none() {
+            return
+        }
+        me.set_meta(fragment.cell.fragment.MetaKey.TestWokeHeld, "1")?
+        worker.Delay.from(std.time.millis(TEST_HOLD_POLL_MS.to_i64()))
+    }
+
+}
+
+/// The runs a woke trigger starts (`woke_chance`) for the operations
+/// with something to catch up (`woke_due`, decided here again: no await
+/// comes between it and the runs it starts), as the fragment, from the
+/// code installed now: how many.
+priv fn fragment.cell.fragment.FragmentCell.fire_woke(me: fragment.cell.fragment.FragmentCell, read_only: Option<fragment.proto.ledger.Why>) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let due = me.woke_due()?
+    let started: u64 = 0
+    let main = me.pin("main")?
+    for t in me.triggers()?.filter({ t => (t.on is .Woke(_)) && due.contains(t.run) }) {
+        me.cover_woke(t.run, main)?
+        me.start_run(NewRun {
+            op: t.run.clone(),
+            via: fragment.proto.Via.Woke,
+            trigger: .None,
+            principal: me.own_key()?,
+            asker: .None,
+            acting_for: .None,
+            role: fragment.proto.Role.Editor,
+            depth: 0,
+            call: .None,
+            input: js.obj([]),
+            owner_read_only: read_only,
+        })?
+        started += 1
+    }
+    started
+}
+
+/// After code is installed: an operation it does not have loses its
+/// pause and its breaker (one of that name later starts clean). Only
+/// installed code says an operation is gone; a live commit with no app
+/// says nothing about the next one, so it keeps them (plane.rs).
+pub fn fragment.cell.fragment.FragmentCell.forget_undeclared_pauses(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert !me.rows("SELECT id FROM code WHERE id = 1", [])?.is_empty() // pauses are forgotten only against installed code
+    let declared = me.operations()?
+    for table in ["paused_ops", "op_breakers"] {
+        for row in me.rows("SELECT op FROM $table", [])? {
+            let op = base.must(js.at(row, "op").as_str(), "op is TEXT")
+            if !declared.contains(op) {
+                me.exec("DELETE FROM $table WHERE op = ?", [op.bound()])?
+            }
+        }
+    }
+
+}
+
+/// Rebuilds the cron schedules from newly installed triggers (none,
+/// when the live commit has no app). A schedule that did not change
+/// keeps its next time, so a redeploy neither skips nor repeats a tick.
+/// The fragment's scheduled records are its data, not its code's, and
+/// no install touches them (schedules.rs).
+pub fn fragment.cell.fragment.FragmentCell.sync_schedules(me: fragment.cell.fragment.FragmentCell, triggers: [fragment.proto.TriggerDecl]) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let prior: sorted.Map<(str, str), i64> = sorted.Map.new()
+    for r in me.rows("SELECT op, cron, next_at FROM schedules", [])? {
+        let _ = prior.insert((js.word(r, "op"), js.word(r, "cron")), (js.at(r, "next_at").as_i64() ?? 0))
+    }
+    me.exec("DELETE FROM schedules", [])?
+    let now = fragment.cell.js.now_ms()
+    for i in 0..triggers.len() {
+        let t = triggers[i]
+        let .Cron(expr) = t.on else { continue }
+        let kept = (t.run.clone(), expr.clone())
+        let next = match prior.get(kept) {
+            .Some(at) => Option.Some(at),
+            .None => (try fragment.core.cron.Cron.parse(expr)).ok().and_then({ move c => c.next_after(now) }),
+        }
+        if next is .Some(at) {
+            me.exec(
+                "INSERT INTO schedules (idx, op, cron, next_at) VALUES (?, ?, ?, ?)",
+                [.Integer(i.to_i64()), t.run.bound(), expr.bound(), .Integer(at)],
+            )?
+        }
+    }
+
+}
+
+/// From the alarm: the cron schedules due, both kinds, in one pass: the
+/// installed code's triggers start their runs, and the fragment's
+/// scheduled records append theirs (schedules.rs `fire_records`), each
+/// moving on by the one rule (`Cron::next_fire`). A trigger whose
+/// previous run is still going skips this tick; past the owner's
+/// overdraft, each due tick is a blocked run that says why, and no
+/// scheduled record appends (one event says so). The standing is read
+/// first, and only when a schedule is due; the due schedules are read
+/// after it, so what fires and what moves them on is one turn (a deploy
+/// that replaced the code's meanwhile is seen).
+pub fn fragment.cell.fragment.FragmentCell.fire_cron(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let at = fragment.cell.js.now_ms()
+    let due = me.count_of(
+        "SELECT (SELECT COUNT(*) FROM schedules WHERE next_at <= ?) + (SELECT COUNT(*) FROM record_schedules WHERE next_at <= ?) AS n",
+        [.Integer(at), .Integer(at)],
+    )?
+    if due == 0 {
+        return
+    }
+    let read_only = me.read_only()?
+    let now = fragment.cell.js.now_ms()
+    let due = me.rows("SELECT idx, op, cron, next_at FROM schedules WHERE next_at <= ?", [.Integer(now)])?
+    // bounded: one row per declared cron trigger
+    for row in due {
+        let (op, expr) = (base.must(js.at(row, "op").as_str(), "schedules.op is TEXT NOT NULL"), base.must(js.at(row, "cron").as_str(), "schedules.cron is TEXT NOT NULL"))
+        let (idx, at) = (base.must(js.at(row, "idx").as_i64(), "schedules.idx is INTEGER"), base.must(js.at(row, "next_at").as_i64(), "schedules.next_at is INTEGER NOT NULL"))
+        let busy = me.count_of(
+            "SELECT COUNT(*) AS n FROM runs WHERE op = ? AND via = 'cron' AND status IN ('queued', 'running')",
+            [op.bound()],
+        )? > 0
+        if busy {
+            me.event("cron.skipped", "$op ($expr): the previous run is still going", js.obj([("op", shape.of(op))]))
+        } else if !me.is_paused(op)? {
+            me.start_run(NewRun {
+                op,
+                via: fragment.proto.Via.Cron,
+                trigger: .Some("$expr"),
+                principal: me.own_key()?,
+                asker: .None,
+                acting_for: .None,
+                role: fragment.proto.Role.Editor,
+                depth: 0,
+                call: .None,
+                input: js.obj([("cron", shape.of(expr)), ("at", shape.of(at))]),
+                owner_read_only: read_only,
+            })?
+        }
+        match (try fragment.core.cron.Cron.parse(expr)).ok().and_then({ move c => c.next_fire(at, now) }) {
+            .Some(next) => me.exec("UPDATE schedules SET next_at = ? WHERE idx = ?", [.Integer(next), .Integer(idx)])?,
+            .None => me.exec("DELETE FROM schedules WHERE idx = ?", [.Integer(idx)])?,
+        }
+    }
+    me.fire_records(read_only, now)?
+}
+
+/// When the alarm must next wake for runs and records: a due schedule
+/// of either kind, or queued runs whose Workflows did not start.
+pub fn fragment.cell.fragment.FragmentCell.runs_due_at(me: fragment.cell.fragment.FragmentCell) -> Option<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cron = me
+        .rows("SELECT MIN(at) AS at FROM (SELECT MIN(next_at) AS at FROM schedules UNION ALL SELECT MIN(next_at) AS at FROM record_schedules)", [])?.get_view(0)
+        .and_then({ move r => js.at(r, "at").as_i64() })
+    seq.least(seq.filter_map([cron, me.launch_due_at()?], { x => x.clone() }))
+}
+
+/// When queued runs' Workflows are due to start: now (the alarm starts
+/// them, `launch_queued`), or once a start that failed may be tried
+/// again; none queued, never.
+priv fn fragment.cell.fragment.FragmentCell.launch_due_at(me: fragment.cell.fragment.FragmentCell) -> Option<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.count_of("SELECT COUNT(*) AS n FROM runs WHERE status = 'queued'", [])? == 0 {
+        return .None
+    }
+    let retry: i64 = (me.meta(fragment.cell.fragment.MetaKey.LaunchRetryAt)?.and_then({ move s => nums.read_i64(s) }) ?? 0)
+    .Some(std.num.max(retry, fragment.cell.js.now_ms()))
+}
+
+/// After a request that may have queued runs: the alarm armed to start
+/// them, soon (`launch_queued`), never their Workflows here. Answers
+/// whether it armed it.
+pub fn fragment.cell.fragment.FragmentCell.arm_launch(me: fragment.cell.fragment.FragmentCell) -> bool needs { worker.Host } {
+    let due = match (try me.launch_due_at()) {
+        .Ok(.Some(at)) => at,
+        .Ok(.None) => return false,
+        .Err(e) => {
+            worker.console_error(shape.text(js.obj([("event", js.text("launch.arm-failed")), ("code", shape.of(e.code))])))
+            return false
+        }
+    }
+    if (try me.schedule_by(due)) is .Err(e) {
+        worker.console_error(shape.text(js.obj([("event", js.text("launch.arm-failed")), ("code", shape.of(e.code))])))
+        return false
+    }
+    true
+}
+
+/// From the alarm: a running run whose Workflow ended without reporting
+/// (it errored outside a step, or it is gone) is held.
+pub fn fragment.cell.fragment.FragmentCell.reconcile_runs(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    let .Ok(rows) = try me.rows(
+        "SELECT $RUN_COLUMNS FROM runs WHERE status = 'running' AND launched_at < ? ORDER BY launched_at LIMIT ?",
+        [.Integer(fragment.cell.js.now_ms() - RECONCILE_AFTER_MS), .Integer(RECONCILE_BATCH)],
+    ) else {
+        return
+    }
+    for row in rows {
+        let run = run_row(row)
+        let .Ok(instance) = try me.instance_id(run.id, run.attempt) else { return }
+        let why = match (try fragment.cell.js.jobs_status(me.env.raw(), instance)) {
+            .Ok(.Some(st)) => {
+                let s = js.word(st, "status")
+                if !(s is "errored" | "terminated" | "complete") {
+                    continue
+                }
+                "its Workflow ended ($s) without reporting: ${shape.text(js.at(st, "error"))}"
+            }
+            .Ok(.None) => ("its Workflow is gone"),
+            // the binding did not answer: ask again on the next pass
+            .Err(_) => continue,
+        }
+        let _ = try me.finish_run(run, .Err(why))
+    }
+}
+
+/// From the alarm: finished runs past their retention go, and past the
+/// count kept, all but those that guard a call that ran, which a retry
+/// may still repeat (`run_retention`): they stay until their window
+/// ends, a succeeded one shed to its guard, so a retry never starts a
+/// run that ran twice.
+pub fn fragment.cell.fragment.FragmentCell.trim_runs(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let window_start = now - fragment.cell.channels.retry_horizon_ms()
+    me.exec(
+        fragment.core.run_retention.RUNS_TRIM_SQL,
+        [
+            .Integer(now - fragment.proto.limits.RUN_RETENTION_MS),
+            .Integer(fragment.proto.limits.RUNS_KEPT),
+            .Integer(window_start),
+            .Integer(fragment.proto.limits.HELD_RUNS_GUARDED),
+        ],
+    )?
+    me.exec(fragment.core.run_retention.RUNS_SHED_SQL, [.Integer(window_start), .Integer(fragment.proto.limits.RUNS_KEPT)])?
+    // a run's charges, what its steps bought and asked for go with it (the ledger keeps the month's usage)
+    me.exec("DELETE FROM charges WHERE run NOT IN (SELECT id FROM runs)", [])?
+    me.exec("DELETE FROM paid WHERE run NOT IN (SELECT id FROM runs)", [])?
+    me.exec("DELETE FROM making WHERE run NOT IN (SELECT id FROM runs)", [])?
+
+}
+
+/// `GET /api/f/<name>/runs?status=&op=&limit=`
+pub fn fragment.cell.fragment.FragmentCell.runs_api(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, status: Option<str>, op: Option<str>, limit: u64) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let role = me.require(caller, false, fragment.proto.Role.Viewer)?
+    let q = "SELECT $RUN_COLUMNS, $RUN_COST FROM runs WHERE 1 = 1"
+    let binds: Vec<worker.SqlStorageValue> = []
+    if status is .Some(s) {
+        let s = (fragment.proto.RunStatus.parse(s) ?? fail fragment.cell.error.CellError.invalid("status is queued, running, succeeded, held, or blocked"))
+        q = "$q AND status = ?"
+        binds.push(s.as_str().bound())
+    }
+    if op is .Some(op) {
+        q = "$q AND op = ?"
+        binds.push(op.bound())
+    }
+    q = "$q ORDER BY id DESC LIMIT ?"
+    binds.push(worker.SqlStorageValue.Integer(std.num.clamp(limit, 1, 200).to_i64()))
+    let runs: Vec<fragment.proto.Run> = []
+    // at most the page's 200
+    for r in me.rows(q, binds)? {
+        let run = run_row(r)
+        let shown = me.input_shown(role, run)?
+        runs.push(run_view(run, js.at(r, "cost_micros").as_i64(), .None, shown))
+    }
+    // every row's, not the page's: of `op`'s runs alone when it names
+    // one (the SimpleX move's way back asks whether any intake run is
+    // unfinished, cell/src/simplex_move.rs)
+    let tally = match op {
+        .Some(op) => me.rows("SELECT status, COUNT(*) AS n FROM runs WHERE op = ? GROUP BY status", [op.bound()])?,
+        .None => me.rows("SELECT status, COUNT(*) AS n FROM runs GROUP BY status", [])?,
+    }
+    let counts: sorted.Map<str, u64> = sorted.Map.new()
+    for r in tally {
+        let status = "${(base.must(js.at(r, "status").as_str(), "runs.status is TEXT NOT NULL"))}"
+        let _ = counts.insert(status, base.must(js.at(r, "n").as_u64(), "COUNT answers a count"))
+    }
+    fragment.cell.json_response.json_response(fragment.proto.RunList { runs, counts, paused: me.paused_ops()? })?
+}
+
+/// `GET /api/f/<name>/runs/<id>`: the run, its output, and its input
+/// and error when the reader's role may see them (`input_shown`).
+pub fn fragment.cell.fragment.FragmentCell.run_api(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, id: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let role = me.require(caller, false, fragment.proto.Role.Viewer)?
+    let id: i64 = (nums.read_i64(id) ?? fail fragment.cell.error.CellError.invalid("a run id is a number"))
+    let rows = me.rows("SELECT $RUN_COLUMNS, $RUN_COST, input, output FROM runs WHERE id = ?", [.Integer(id)])?
+    let r = (rows.get_view(0) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no run #$id"))
+    let run = run_row(r)
+    let shown = me.input_shown(role, run)?
+    // a run has its output once it succeeded
+    let output = base.then(js.at(r, "output").is_str(), { => stored_json(r, "output") })
+    fragment.cell.json_response.json_response(run_view(run, js.at(r, "cost_micros").as_i64(), .Some((stored_json(r, "input"), output)), shown))?
+}
+
+/// Whether `role` sees a run's input, and its error (a job's thrown
+/// message may quote its input). A channel's run holds the record that
+/// started it (`fire_channel`), kept whole for the job's steps and
+/// replays, so it is shown as the record is: to a role that may read
+/// its channel, asked of `channel_read_role` as every read of a record
+/// asks. A channel no longer declared has no reader, so its runs'
+/// records show to no one. Every other run's input is what its caller
+/// or trigger handed it, a viewer's to see. Its output is the app's
+/// own answer, a viewer's to see whatever it copied (docs/api.md).
+priv fn fragment.cell.fragment.FragmentCell.input_shown(me: fragment.cell.fragment.FragmentCell, role: fragment.proto.Role, run: RunRow) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if run.via != fragment.proto.Via.Channel {
+        return true
+    }
+    let channel = (run.trigger ?? fail fragment.cell.error.CellError.host("channel run #${run.id} names no channel"))
+    match (try me.channel_read_role(channel)) {
+        .Ok(read) => role >= read,
+        .Err(gone) if gone.code == fragment.proto.ErrorCode.NotFound => false,
+        .Err(e) => fail e,
+    }
+}
+
+/// `POST /api/f/<name>/replay` (editor): a held or blocked run again, as
+/// a new attempt with its original input. Steps that already applied a
+/// mutation replay it rather than apply it twice. A replay writes as
+/// the call it repeats does: past the owner's overdraft it is refused.
+pub fn fragment.cell.fragment.FragmentCell.replay(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, body: fragment.proto.Replay) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Editor)?
+    me.writable()?
+    let rows = me.rows(fragment.core.run_retention.RUN_REPLAY_SQL, [.Integer(body.run)])?
+    let .Some(row) = rows.get_view(0) else {
+        let exists = !me.rows("SELECT id FROM runs WHERE id = ?", [.Integer(body.run)])?.is_empty()
+        fail match exists {
+            true => fragment.cell.error.CellError.invalid("run #${body.run} is not held or blocked"),
+            false => fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no run #${body.run}"),
+        }
+    }
+    let by = fragment.core.npub.display(me.caller_id(caller)?)
+    let op = base.must(js.at(row, "op").as_str(), "runs.op is TEXT NOT NULL")
+    me.event("run.replayed", "$op run #${body.run} by $by", js.obj([("run", shape.of(body.run))]))
+    me.later()
+    fragment.cell.json_response.json_response(js.obj([("ok", js.yes(true)), ("run", shape.of(body.run)), ("attempt", shape.of(js.at(row, "attempt")))]))?
+}
+
+/// `POST /api/f/<name>/pause` (editor)
+pub fn fragment.cell.fragment.FragmentCell.pause(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, body: fragment.proto.SetPaused) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Editor)?
+    me.declared(body.op)?
+    let by = fragment.core.npub.display(me.caller_id(caller)?)
+    me.set_paused(body.op, body.paused, by, "")?
+    fragment.cell.json_response.json_response(js.obj([("ok", js.yes(true)), ("op", shape.of(body.op)), ("paused", shape.of(body.paused))]))?
+}
+
+/// `GET /api/f/<name>/triggers`
+pub fn fragment.cell.fragment.FragmentCell.triggers_api(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Viewer)?
+    // keyed as sync_schedules keys them, not by position: triggers()
+    // leaves out a kind this release does not know
+    let next: sorted.Map<(str, str), i64> = sorted.Map.new()
+    for r in me.rows("SELECT op, cron, next_at FROM schedules", [])? {
+        if js.at(r, "op").as_str() is .Some(op) && js.at(r, "cron").as_str() is .Some(cron) && js.at(r, "next_at").as_i64() is .Some(at) {
+            let _ = next.insert((op, cron), at)
+        }
+    }
+    let paused = me.paused_ops()?
+    let triggers: Vec<std.json.Value> = []
+    for t in me.triggers()? {
+        let v = shape.of(t)
+        js.put(mut v, "paused", js.yes(paused.contains(t.run)))
+        if t.on is .Cron(expr) {
+            js.put(mut v, "said", shape.of(fragment.core.schedule.said(expr)))
+            if next.get((t.run.clone(), expr.clone())) is .Some(at) {
+                js.put(mut v, "nextAt", shape.of(at))
+            }
+        }
+        triggers.push(v)
+    }
+    fragment.cell.json_response.json_response(js.obj([("triggers", shape.of(triggers)), ("paused", shape.of(paused))]))?
+}
+
+/// `POST /api/f/<name>/inbox` (the inbox token): a webhook's delivery,
+/// appended to the `inbox` channel; the operations it triggers run with
+/// the record. Records whose runs have not succeeded are pending; past
+/// the cap a post is refused, so overload is a 429, not memory.
+pub fn fragment.cell.fragment.FragmentCell.inbox(me: fragment.cell.fragment.FragmentCell, given: Admits, hops: u32, body: [u8]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let answer = me.admitted(given, body)?
+    // a delivery to the inbox is a write
+    me.writable()?
+
+    let pending = me.count_of(
+        "SELECT COUNT(*) AS n FROM runs WHERE via = 'channel' AND trigger = 'inbox' AND status IN ('queued', 'running', 'held', 'blocked')",
+        [],
+    )?
+    if pending >= fragment.proto.limits.INBOX_PENDING_MAX {
+        me.event("inbox.rejected", "the inbox is full ($pending pending)", js.obj([("pending", shape.of(pending))]))
+        fail fragment.cell.error.CellError.new(
+            fragment.proto.ErrorCode.RateLimited,
+            "the inbox has $pending records waiting on their runs; replay or fix the held ones, then retry",
+        )
+    }
+    if body.len() > fragment.proto.limits.RECORD_BODY_MAX_BYTES {
+        fail fragment.cell.error.CellError.too_large("an inbox delivery", body.len(), fragment.proto.limits.RECORD_BODY_MAX_BYTES)
+    }
+    let parsed: std.json.Value = (js.parse_bytes(body) catch { _ => js.text(std.text.from_utf8_lossy(body)) })
+    let record_body = match js.object(parsed).and_then({ move o => o.get("payload") }) {
+        .Some(payload) => js.obj([("source", shape.of((js.at(parsed, "source").as_str() ?? "external"))), ("payload", shape.of(payload))]),
+        .None => js.obj([("source", js.text("external")), ("payload", shape.of(parsed))]),
+    }
+    // unkeyed: a sender's retry is a new record, so a failure of its
+    // triggers is the sender's error to see, never a silent 200
+    let record = (me.append("inbox", "inbox", fragment.proto.Author.Door, "message", record_body, .None)? ?? fail fragment.cell.error.CellError.host("an inbox append returned nothing"))
+    let runs = me.published(record, true, hops, mut fragment.cell.js.Laps.start())?
+    let answered = match answer {
+        .Some(op) => me.inbox_answer(op, record, hops)?,
+        .None => fragment.core.inbox.Answer.Platform,
+    }
+    match answered {
+        .Platform => fragment.cell.json_response.json_response(js.obj([("ok", js.yes(true)), ("seq", shape.of(record.seq)), ("runs", shape.of(runs))]))?,
+        .Json(text) => fragment.cell.json_response.json_bytes(std.bytes.of_str(text))?,
+        .Text(text) => {
+            let h = worker.Headers.new()
+            h.set("content-type", "text/plain; charset=utf-8") catch { e => fail e.cell() }
+            h.set("cache-control", "no-store") catch { e => fail e.cell() }
+            h.set("x-content-type-options", "nosniff") catch { e => fail e.cell() }
+            (worker.Response.ok(text) catch { e => fail e.cell() }).with_headers(h)
+        }
+    }
+}
+
+/// `POST /api/f/<name>/inbox/quiet`, admitted as a delivery is: whether
+/// anything is on its way through this fragment's inbox and its
+/// answers, asked by a door before it stops (cell/door.mjs, a way back):
+/// a run its triggers started (a message in, a reply or a question
+/// out) not done, or a member at work in it (its newest turn record on
+/// `work`, as its list row says it: started, a step, or a card answered,
+/// at most the bridge's `TURN_IDLE_MS_MAX` ago). `{busy}`: why, or null.
+pub fn fragment.cell.fragment.FragmentCell.inbox_quiet(me: fragment.cell.fragment.FragmentCell, given: Admits, body: [u8]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // its door's question alone: a connector's (its template a door's),
+    // under its code's inbox secret, never a webhook's token (what runs
+    // here is its members' to read: Codex's check of 5038d9523)
+    if (given is .Token(_)) || me.meta(fragment.cell.fragment.MetaKey.DoorTemplate)?.is_none() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route POST /api/inbox/quiet")
+    }
+    me.admitted(given, body)?
+    let run = me.rows("SELECT op, status FROM runs WHERE via = 'channel' AND status IN ('queued', 'running', 'held', 'blocked') ORDER BY id LIMIT 1", [])?
+    let at_work = "SELECT 1 FROM listed WHERE channel = 'work' AND at > ? AND (kind IN ('turn.start', 'turn.step') OR (kind = 'turn.prompt.closed' AND json_extract(fields, '$.outcome') = 'answered')) LIMIT 1"
+    let busy = match run.get_view(0) {
+        .Some(r) => Option.Some("has a ${(js.at(r, "op").as_str() ?? "")} run ${(js.at(r, "status").as_str() ?? "")}"),
+        .None => base.then(!me.rows(at_work, [.Integer(fragment.cell.js.now_ms() - TURN_IDLE_MS_MAX)])?.is_empty(), { => "has its agent at work in it" }),
+    }
+    fragment.cell.json_response.json_response(js.obj([("busy", shape.of(busy))]))?
+}
+
+/// Whether `body` is let in, as its inbox lets a delivery in (its code's
+/// secret, else its inbox token): the operation that answers it, if any.
+priv fn fragment.cell.fragment.FragmentCell.admitted(me: fragment.cell.fragment.FragmentCell, given: Admits, body: [u8]) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.name()?
+    match given {
+        .Token(token) => {
+            if !fragment.cell.serve.eq_ct(token, me.must(fragment.cell.fragment.MetaKey.InboxToken)?) {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "bad inbox token (x-fragment-inbox-token, or ?t=)")
+            }
+            .None
+        }
+        .Code { inbox, headers } => {
+            let name = inbox.check.secret()
+            // nothing is taken before its secret is set
+            let key: Option<Vec<u8>> = match me.stored_secret(name)? {
+                .Some(stored) => Option.Some(me.open_secret(name, stored.sealed)?),
+                .None => .None,
+            }
+            match inbox.check {
+                .Header { header, .. } => {
+                    let key = (key ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "bad inbox secret ($header): this inbox takes a delivery only with its secret there"))
+                    let given = (base.flat((try headers.get(header)).ok()) ?? std.Default.default())
+                    if given.is_empty() || !fragment.cell.serve.eq_ct(given, std.text.from_utf8_lossy(key)) {
+                        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "bad inbox secret ($header): this inbox takes a delivery only with its secret there")
+                    }
+                }
+                .Hmac(h) => {
+                    let key = (key ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "bad inbox signature (${h.header}): this inbox takes a delivery only signed by its secret"))
+                    // as `Headers::get` answers: its names in any case
+                    let sent: sorted.Map<str, str> = sorted.Map.new()
+                    for (k, v) in headers.entries() {
+                        let _ = sent.insert(std.text.ascii_lower_str(k), v.clone())
+                    }
+                    h.check(key, { name => sent.get(std.text.ascii_lower_str(name)) }, body, fragment.cell.js.now_ms() / 1000) catch { why => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "bad inbox signature (${h.header}): this inbox takes a delivery only signed by its secret${": ${why.message()}"}") }
+                }
+            }
+            inbox.answer
+        }
+    }
+}
+
+/// Its `answer` query, asked with a delivery it stored as its triggers
+/// are (as the fragment, an editor), its result bounded as any query's
+/// (`RESULT_MAX_BYTES`): what it says back.
+priv fn fragment.cell.fragment.FragmentCell.inbox_answer(me: fragment.cell.fragment.FragmentCell, op: str, record: fragment.proto.ChannelRecord, depth: u32) -> fragment.core.inbox.Answer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let decl = me.declared(op)?
+    // its install checked it, and stored both in one step
+    assert decl.kind == fragment.proto.OpKind.Query // an inbox's answer is a query (manifest::parse)
+    let own = me.own_key()?
+    let input = app_input(record)
+    let inv = fragment.cell.ops.Invocation { principal: own, asker: .None, other: .None, role: fragment.proto.Role.Editor, op: op.clone(), decl, id: "record:inbox:${record.seq}:$op", input, depth, via: fragment.proto.Via.Channel, trigger: .Some("inbox") }
+    let answered = me.invoke(inv)?
+    let result: std.json.Value = js.parse(answered.result) catch { e => fail fragment.cell.error.CellError.host("$op's result is not JSON: ${js.says(e)}") }
+    fragment.core.inbox.answer(result) catch { why => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.AppFailed, "$op: ${why.says}") }
+}
+
+/// A secret as it is stored: sealed, and the hosts it may go to.
+pub fn fragment.cell.fragment.FragmentCell.stored_secret(me: fragment.cell.fragment.FragmentCell, name: str) -> Option<StoredSecret> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT s.sealed, h.host FROM secrets s LEFT JOIN secret_hosts h ON h.name = s.name WHERE s.name = ? ORDER BY h.host", [name.bound()])?
+    let .Some(sealed) = rows.get_view(0).and_then({ move r => js.at(r, "sealed").as_str() }) else { return .None }
+    let hosts: Vec<str> = seq.filter_map(rows, { r => js.at(r, "host").as_str() })
+    assert hosts.len() <= fragment.proto.limits.SECRET_HOSTS_MAX // a secret's hosts are bounded at its put
+    .Some(StoredSecret { sealed, hosts })
+}
+
+/// A secret's value, for the egress point only (it opens in this cell
+/// alone). A value sealed under a previous host secret is stored
+/// resealed.
+pub fn fragment.cell.fragment.FragmentCell.open_secret(me: fragment.cell.fragment.FragmentCell, name: str, sealed: str) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let opened = fragment.cell.keys.open(me.env, me.scope(), sealed) catch { e => fail fragment.cell.error.CellError.host("secret $name: ${e.message()}") }
+    if opened.resealed is .Some(fresh) {
+        me.exec("UPDATE secrets SET sealed = ? WHERE name = ? AND sealed = ?", [fresh.bound(), name.bound(), sealed.bound()])?
+        me.event("secret.resealed", "secret $name resealed under the current host secret", js.obj([("name", shape.of(name))]))
+    }
+    opened.plaintext
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Row {
+    priv target: str,
+    priv op: str,
+    priv granted_by: str,
+    priv granted_at: i64,
+}

@@ -1,0 +1,277 @@
+/// Platform-agnostic streaming `oi-kit` provider over
+/// OpenAI-compatible SSE streams (Workers AI, OpenRouter, or test doubles).
+///
+/// No `reqwest` or `worker` dependency lives here: the host (Fragment's `cell/`
+/// One Pipe or a native test harness) provides `StreamTransport` to supply a
+/// stream of raw SSE lines (`data: {...}`).
+namespace fragment.finite_agent.provider
+
+/// Wire dialect for reasoning-effort fields.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ProviderDialect {
+    /// Cloudflare Workers AI (`reasoning_effort`, `chat_template_kwargs`).
+    WorkersAi,
+    /// OpenRouter / OpenAI-compatible (`reasoning: { effort }`, `usage: { include: true }`).
+    OpenRouter,
+}
+
+/// Thinking effort per model call. Default for interactive Finite Agent turns
+/// is `Low` (preserving 92-97% KV prefix cache hits across turns).
+@derive(Copy, Default, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ThinkingEffort {
+    Off,
+    @std.Default(default)
+    Low,
+    High,
+}
+
+@derive(Default, std.Json)
+pub struct CallUsage {
+    pub model: str,
+    pub input_tokens: i64,
+    pub cached_tokens: i64,
+    pub output_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub stream_chunks: u64,
+}
+
+/// Host transport that opens an OpenAI-compatible streaming chat completion and
+/// returns its raw SSE lines (`data: {...}`), one stream at a time.
+pub service StreamTransport {
+    fn open_stream(request: std.json.Value) fails { oi_kit.ProviderError };
+    /// The open stream's next line; none at its end.
+    fn next_line() -> Option<str> fails { base.Oops };
+    /// The caller reads the open stream no further, whether or not it has
+    /// ended. Nothing to do when none is open.
+    fn close_stream();
+}
+
+/// Apply dialect-appropriate reasoning controls without breaking model-specific
+/// schemas (e.g. Workers AI GLM-5.3 maps `none` -> `max`, so `Off` uses `low`).
+pub fn apply_reasoning_params(mut payload: std.json.Value, dialect: ProviderDialect, model_id: str, effort: ThinkingEffort) {
+    match dialect {
+        .OpenRouter => {
+            match effort {
+                .Off => {
+                    js.place(mut payload, "reasoning",
+                        js.kept([("enabled", js.yes(false)), ("exclude", js.yes(true))]),
+                    )
+                }
+                .Low => {
+                    js.place(mut payload, "reasoning", js.kept([("effort", js.text("low"))]))
+                }
+                .High => {
+                    js.place(mut payload, "reasoning", js.kept([("effort", js.text("high"))]))
+                }
+            }
+            js.place(mut payload, "usage", js.kept([("include", js.yes(true))]))
+        }
+        .WorkersAi => {
+            let is_glm_5_3 = model_id.contains("glm-5.3")
+            let is_glm_4_7 = model_id.contains("glm-4.7")
+            match effort {
+                .Off => {
+                    if is_glm_5_3 {
+                        js.place(mut payload, "reasoning_effort", js.text("low"))
+                    } else if is_glm_4_7 {
+                        js.place(mut payload, "chat_template_kwargs",
+                            js.kept([("enable_thinking", js.yes(false))]),
+                        )
+                    } else {
+                        js.place(mut payload, "reasoning_effort", js.text("none"))
+                        js.place(mut payload, "chat_template_kwargs",
+                            js.kept([("enable_thinking", js.yes(false))]),
+                        )
+                    }
+                }
+                .Low => {
+                    if is_glm_4_7 {
+                        js.place(mut payload, "chat_template_kwargs",
+                            js.kept([("enable_thinking", js.yes(false))]),
+                        )
+                    } else {
+                        js.place(mut payload, "reasoning_effort", js.text("low"))
+                    }
+                }
+                .High => {
+                    if is_glm_4_7 {
+                        js.place(mut payload, "chat_template_kwargs",
+                            js.kept([("enable_thinking", js.yes(true))]),
+                        )
+                    } else {
+                        js.place(mut payload, "reasoning_effort", js.text("high"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Real streaming `oi-kit` `Provider` over the `StreamTransport` its caller
+/// provides.
+pub struct StreamingOpenAiProvider {
+    name: str,
+    dialect: ProviderDialect,
+    effort: ThinkingEffort,
+    usage_sink: Vec<CallUsage>,
+}
+
+pub fn StreamingOpenAiProvider.new(name: str, dialect: ProviderDialect, effort: ThinkingEffort) -> StreamingOpenAiProvider {
+    StreamingOpenAiProvider { name: name.clone(), dialect, effort, usage_sink: [] }
+}
+
+pub fn StreamingOpenAiProvider.recorded_usage(me: StreamingOpenAiProvider) -> Vec<CallUsage> {
+    me.usage_sink.clone()
+}
+
+/// `v.get(key)`, by a path of keys.
+priv fn dig(v: std.json.Value, path: [str]) -> Option<std.json.Value> {
+    let at = v.clone()
+    for key in path {
+        let .Some(next) = at.get_view(key) else { return .None }
+        at = next.to_owned()
+    }
+    .Some(at)
+}
+
+priv fn whole(v: std.json.Value, path: [str]) -> Option<i64> {
+    dig(v, path).and_then({ move n => n.as_i64() })
+}
+
+priv fn sniff_usage_line(line: str, mut usage: CallUsage) {
+    let .Some(data) = data_of(line) else { return }
+    if data.is_empty() || data == "[DONE]" { return }
+    let .Ok(val) = try js.parse_kept(data) else { return }
+    let model = js.word(val, "model")
+    if !model.is_empty() { usage.model = model }
+    let is_summary = match val.get_view("choices") {
+        .None => true,
+        .Some(choices) => choices.is_array() && choices.len() == 0,
+    }
+
+    let reasoning_only = false
+    if js.nth(js.at(val, "choices"), 0).get_view("delta") is .Some(delta) {
+        let has_content = !js.word(delta, "content").is_empty()
+        let has_tool = !js.items(js.at(delta, "tool_calls")).is_empty()
+        let has_reason = !js.word(delta, "reasoning_content").is_empty() || !js.word(delta, "reasoning").is_empty()
+        if has_content || has_tool {
+            usage.stream_chunks += 1
+        }
+        if has_reason && !has_content && !has_tool {
+            reasoning_only = true
+        }
+    }
+
+    let u = js.at(val, "usage")
+    if u.is_object() {
+        let prompt_toks = whole(u, ["prompt_tokens"]) ?? 0
+        let comp_toks = whole(u, ["completion_tokens"]) ?? 0
+        let cached = base.either(whole(u, ["prompt_tokens_details", "cached_tokens"]), whole(u, ["cache_read_input_tokens"]))
+        let explicit_reason = whole(u, ["completion_tokens_details", "reasoning_tokens"])
+
+        if is_summary {
+            if prompt_toks > 0 {
+                usage.input_tokens = prompt_toks
+            }
+            if comp_toks > 0 {
+                usage.output_tokens = comp_toks
+            }
+            if cached is .Some(v) {
+                if v > 0 || usage.cached_tokens == 0 {
+                    usage.cached_tokens = v
+                }
+            }
+            if explicit_reason is .Some(v) {
+                usage.reasoning_tokens = v
+            }
+        } else {
+            if prompt_toks > 0 {
+                usage.input_tokens = prompt_toks
+            }
+            if cached is .Some(v) {
+                if v > 0 {
+                    usage.cached_tokens = v
+                }
+            }
+            if explicit_reason is .Some(v) {
+                usage.reasoning_tokens = v
+            } else if reasoning_only && comp_toks > 0 {
+                usage.reasoning_tokens += comp_toks
+            }
+        }
+    }
+}
+
+/// What follows `data:` on a line that has it, trimmed.
+priv fn data_of(line: str) -> Option<str> {
+    let line = base.trimmed(line)
+    if line.starts_with("data:") { .Some(base.trimmed(line[5..])) } else { .None }
+}
+
+pub fn StreamingOpenAiProvider.get_name(me: StreamingOpenAiProvider) -> str {
+    me.name.clone()
+}
+
+/// One call: the request sent, and each message of its answer given to
+/// `each` as it comes. What it used is in `recorded_usage` once the stream
+/// has said it is done.
+pub fn StreamingOpenAiProvider.stream(mut me: StreamingOpenAiProvider, model_config: oi_kit.ModelConfig, system: str, messages: Vec<oi_kit.Message>, tools: Vec<oi_kit.Tool>, each: |oi_kit.Message| -> ()) needs { StreamTransport } fails { oi_kit.ProviderError } {
+    let created = try oi_kit.create_request(model_config, system, messages, tools)
+    let payload = match created {
+        .Ok(payload) => payload,
+        .Err(e) => fail oi_kit.ProviderError.ExecutionError(e.says),
+    }
+    apply_reasoning_params(mut payload, me.dialect, model_config.model_name, me.effort)
+
+    StreamTransport.open_stream(payload)?
+    let usage = CallUsage { model: model_config.model_name.clone(), ..CallUsage.default() }
+    // a call is told apart by its id, and some models name their calls
+    // the same in each answer (`functions.search:0`): one an earlier
+    // answer used is renamed, the same way each time it streams
+    let before: sorted.Set<str> = sorted.Set.new()
+    if !tools.is_empty() {
+        for m in messages {
+            for request in seq.filter_map(m.content, { c => c.as_tool_request() }) { let _ = before.insert(request.id.clone()) }
+        }
+    }
+    let read = try oi_kit.response_to_streaming_message(
+        { => me.inspected(mut usage) },
+        { message => each(renamed(message, before)) },
+    )
+    StreamTransport.close_stream()
+    match read {
+        .Ok(()) => {}
+        .Err(e) => fail oi_kit.ProviderError.ExecutionError(e.says),
+    }
+}
+
+/// The stream's next line, what it says of the tokens used noted, and kept
+/// once the stream is done.
+priv fn StreamingOpenAiProvider.inspected(mut me: StreamingOpenAiProvider, mut usage: CallUsage) -> Result<Option<str>, base.Oops> needs { StreamTransport } {
+    let read = try StreamTransport.next_line()
+    if read is .Ok(.Some(line)) {
+        sniff_usage_line(line, mut usage)
+        if data_of(line) == .Some("[DONE]") { me.usage_sink.push(usage.clone()) }
+    }
+    read
+}
+
+/// `message` with each tool call an earlier answer made too under a name of
+/// its own.
+priv fn renamed(message: oi_kit.Message, before: sorted.Set<str>) -> oi_kit.Message {
+    let content = message.content.map({ c => match c {
+        .ToolRequest(request) if before.contains(request.id) => oi_kit.Content.ToolRequest(oi_kit.ToolRequest { id: fresh_id(request.id, before), ..request.clone() }),
+        _ => c.clone(),
+    } })
+    oi_kit.Message { content, ..message.clone() }
+}
+
+/// `id` with the first suffix `~<n>` none of `taken` has.
+priv fn fresh_id(id: str, taken: sorted.Set<str>) -> str {
+    let n = 1u64
+    // bounded: `taken` holds finitely many ids
+    while taken.contains("$id~$n") { n += 1 }
+    "$id~$n"
+}

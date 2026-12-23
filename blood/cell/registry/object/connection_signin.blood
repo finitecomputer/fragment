@@ -1,0 +1,360 @@
+/// A connection becomes usable at Pipes only after the initiating browser,
+/// live platform session, provider and one-use pending state are verified.
+namespace fragment.cell.registry.object.connection_signin
+
+/// How often a callback waiting for another's decision at the same
+/// account asks again (`RegistryCell::turn`).
+priv const TURN_POLL_MS: u64 = 250
+
+/// A callback's turn deciding at an account of several (`connection_accounts::
+/// Deciding`), given back however its finish ends, an error or a dropped
+/// call included: with its import's outcome unknown (`uncertain`, set
+/// before the import and cleared at a known answer), held a while longer.
+pub struct Turn {
+    pub deciding: worker.RefCell<fragment.core.connection_accounts.Deciding>,
+    pub id: u64,
+    pub uncertain: worker.RefCell<Option<i64>>,
+}
+
+/// Rust's `Drop`: whoever holds one says `defer` its `let_go()` beside its
+/// making.
+pub fn Turn.let_go(mut me: Turn) needs { worker.Host } {
+    me.deciding.with({ mut it => it.release(me.id, me.uncertain.get()) })
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Pending {
+    priv issuer: str,
+    priv subject: str,
+    priv config: str,
+    priv sealed: str,
+    priv expires_at: i64,
+    priv intent: str,
+    priv account: Option<str>,
+    priv access: str,
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.connection_oauth(me: fragment.cell.registry.object.RegistryCell, provider: str) -> fragment.core.catalog.ConnectionOAuth fails { fragment.cell.error.CellError } {
+    (me.cfg.providers.get(provider).filter({ p => p.kind == fragment.proto.computer.ProviderKind.Connection }).and_then({ move p => p.connection_oauth }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotConnected, "browser-bound authorization is not configured for this connection"))
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.begin_connection(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.BeginConnection) -> fragment.cell.registry.calls.ConnectionBegun needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let o = me.connection_oauth(b.provider)?
+    if b.intent != fragment.core.connection_accounts.Intent.Connect && !(me.cfg.providers.get(b.provider) is .Some(p) && p.several()) {
+        fail fragment.cell.error.CellError.invalid("${b.provider} connects one account here")
+    }
+    if !fragment.cell.keys.bound(me.env, fragment.core.secrets_store.connection_secret(b.provider)) {
+        fail fragment.cell.error.CellError.host("the connection's OAuth client secret is not bound")
+    }
+    let issuer = fragment.cell.keys.workos(me.env, me.cfg)?.issuer()
+    let state = fragment.cell.registry.object.signin.fresh_token()
+    let verifier = fragment.core.own_signin.b64url(fragment.cell.js.random_32())
+    let scope = "${fragment.cell.keys.scope("Registry", me.state)}:connection:${fragment.cell.registry.object.signin.sha(state)}"
+    let sealed = fragment.cell.keys.seal(me.env, scope, base.bytes(verifier))?
+    me.sweep_by(fragment.cell.js.now_ms() + fragment.core.roundtrip.TTL_S * 1000)?
+    // All checks and the insert are synchronous after the last await:
+    // concurrent starts cannot exceed the bound or resurrect a session.
+    let live = me.live_session(b.session, .None, false)?
+    if live.session.identity.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only a person's platform session begins a connection")
+    }
+    let subject = (me.subject_of(fragment.cell.registry.calls.SubjectOf { identity: live.session.identity.id, issuer: issuer.clone() })?.subject ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotConnected, "sign in through the platform before connecting"))
+    let now = fragment.cell.js.now_ms()
+    me.exec("DELETE FROM connection_signins WHERE expires_at <= ?", [now.bound()])?
+    if me.count("SELECT COUNT(*) AS n FROM connection_signins WHERE session = ?", [live.hash.bound()])? >= fragment.core.connection_signin.PENDING_PER_SESSION_MAX
+        || me.count("SELECT COUNT(*) AS n FROM connection_signins", [])? >= me.cfg.signins_pending_max {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "too many connection authorizations under way; finish one or wait ten minutes")
+    }
+    let (intent, account) = b.intent.columns()
+    me.exec("INSERT INTO connection_signins (state, session, provider, issuer, subject, config, sealed, expires_at, intent, account, access) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [fragment.cell.registry.object.signin.sha(state).bound(), live.hash.bound(), b.provider.bound(), issuer.bound(), subject.bound(), fragment.cell.registry.object.signin.sha(me.cfg.connection_callback(b.provider).fingerprint(o)).bound(), sealed.bound(), (now + fragment.core.roundtrip.TTL_S * 1000).bound(), intent.bound(), account.bound(), b.access.word().bound()])?
+    fragment.cell.registry.calls.ConnectionBegun { state, challenge: fragment.core.own_signin.challenge(verifier) }
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.finish_connection(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.FinishConnectionIn) -> fragment.cell.registry.calls.ConnectionFinished needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let o = me.connection_oauth(b.provider)?
+    let live = me.live_session(b.session, .None, false)?
+    // A different session/provider cannot consume the original browser's
+    // pending attempt. A valid attempt is spent before any network await,
+    // including a decline. Replay and concurrent callbacks exchange once.
+    let pending = me.row<Pending>(
+        fragment.core.connection_signin.TAKE_PENDING,
+        [fragment.cell.registry.object.signin.sha(b.state).bound(), live.hash.bound(), b.provider.bound(), .Integer(fragment.cell.js.now_ms())])?
+    let .Some(pending) = pending else { return fragment.cell.registry.calls.ConnectionFinished.NotUnderWay }
+    // under way from the take, in its turn: a disconnect from here on
+    // fences it (`fence_connection`), whatever it answers
+    let account = fragment.core.connection_signin.Account { issuer: pending.issuer.clone(), subject: pending.subject.clone(), provider: b.provider.clone() }
+    let id = me.finishing.with({ mut it => it.begin(account) })
+    let finished = try me.finish_taken(b, o, pending, id)
+    me.finishing.with({ mut it => it.end(id) })
+    finished?
+}
+
+/// A callback's attempt, its pending row spent (`finish_connection`):
+/// its code exchanged and its grant imported, unless a disconnect of
+/// its account fenced it meanwhile.
+priv fn fragment.cell.registry.object.RegistryCell.finish_taken(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.FinishConnectionIn, o: fragment.core.catalog.ConnectionOAuth, pending: Pending, id: u64) -> fragment.cell.registry.calls.ConnectionFinished needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let issuer = fragment.cell.keys.workos(me.env, me.cfg)?.issuer()
+    let callback = me.cfg.connection_callback(b.provider)
+    if pending.config != fragment.cell.registry.object.signin.sha(callback.fingerprint(o)) || pending.issuer != issuer { return fragment.cell.registry.calls.ConnectionFinished.NotUnderWay }
+    let .Some(code) = b.code.clone().filter({ c => fragment.core.own_signin.valid_code(c) }) else { return fragment.cell.registry.calls.ConnectionFinished.Declined }
+    let scope = "${fragment.cell.keys.scope("Registry", me.state)}:connection:${fragment.cell.registry.object.signin.sha(b.state)}"
+    let verifier = fragment.cell.keys.open(me.env, scope, pending.sealed)?
+    let verifier = std.text.from_utf8_slice(verifier.plaintext) catch { _ => fail fragment.cell.error.CellError.host("invalid connection verifier") }
+    if !fragment.core.own_signin.valid_token(verifier) { fail fragment.cell.error.CellError.host("invalid connection verifier") }
+    let (status, answer) = fragment.cell.keys.connection_exchange(me.env, me.cfg, b.provider, o, callback.uri, code, verifier)?
+    if (status >= 400 && status < 500) { return fragment.cell.registry.calls.ConnectionFinished.CodeRefused }
+    if status != 200 { return fragment.cell.registry.calls.ConnectionFinished.Failed }
+    // asked for what the person picked; a partial grant is imported as
+    // granted, and one of signing in alone gives their agents nothing,
+    // and is said so
+    let .Some(access) = fragment.proto.computer.ConnectionAccess.of_word(pending.access) else { return fragment.cell.registry.calls.ConnectionFinished.NotUnderWay }
+    // an access its row no longer offers (read only, gone since) finishes nothing
+    let .Some(grant) = o.access.of(access) else { return fragment.cell.registry.calls.ConnectionFinished.NotUnderWay }
+    // the person's grant where its row says the provider answers it (Slack's `authed_user`)
+    let .Some(granted) = fragment.core.connection_signin.answered(o, answer) else { return fragment.cell.registry.calls.ConnectionFinished.Failed }
+    let tokens = fragment.core.connection_signin.tokens_of(granted, grant.scopes, fragment.core.connection_signin.scopes_named(o)) catch {
+        fragment.core.connection_signin.Refused.NoScopes => return fragment.cell.registry.calls.ConnectionFinished.NoScopes,
+        fragment.core.connection_signin.Refused.Invalid => return fragment.cell.registry.calls.ConnectionFinished.Failed,
+    }
+    // Logout/wipe or subject/config change while the vendor answered is a
+    // refusal too. The consumed attempt is never restored on any failure.
+    let live = me.live_session(b.session, .None, false)?
+    // the person whose Vault keeps the grant, where the deployment keeps
+    // tokens there (`custody`): the one this session signs in, as the
+    // WorkOS user its row names is theirs
+    let person = live.session.identity.id.clone()
+    let subject = me.subject_of(fragment.cell.registry.calls.SubjectOf { identity: live.session.identity.id, issuer })?.subject
+    if subject != .Some(pending.subject.clone()) || pending.expires_at <= fragment.cell.js.now_ms() { return fragment.cell.registry.calls.ConnectionFinished.NotUnderWay }
+    let api = me.cfg.workos()?.api
+    let whose = fragment.cell.custody.Whose { person: person, user: pending.subject.clone() }
+    let label = fragment.core.connection_signin.account_label(answer, o.client_id)
+    // of several accounts, which import: another, one connected before
+    // (the same identifier is never a second), or the first
+    let .Some(intent) = fragment.core.connection_accounts.Intent.of_columns(pending.intent, pending.account) else { return fragment.cell.registry.calls.ConnectionFinished.NotUnderWay }
+    let several = me.cfg.providers.get(b.provider).filter({ p => p.several() }).map({ move p => p.accounts_max() })
+    let identifier = several.and_then({ move _ => fragment.core.connection_signin.account_identifier(answer, o.client_id) })
+    // one callback at a time reads the person's list there and imports,
+    // so two finishing together neither add one account twice nor both
+    // pass `accounts_max`; the second reads the list the first left
+    let account = fragment.core.connection_signin.Account { issuer: pending.issuer.clone(), subject: pending.subject.clone(), provider: b.provider.clone() }
+    let turn = match several {
+        .Some(_) => match me.turn(account, id) {
+            .Some(turn) => Option.Some(turn),
+            .None => return fragment.cell.registry.calls.ConnectionFinished.Finishing,
+        },
+        .None => Option<Turn>.None,
+    }
+    defer { if turn is .Some(t) { t.let_go() } }
+    let import = match several {
+        .Some(max) => {
+            let answered = fragment.cell.custody.accounts(me.env, me.cfg, api, whose)?
+            let listed = fragment.core.connection_accounts.listed(answered, b.provider) catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "$e") }
+            // the turn and the list may have outlasted the session or
+            // the attempt (a wait of up to `DECIDE_WAIT_MS`): checked
+            // again, as above, before anything is decided, a refusal
+            // giving the turn back
+            let live = me.live_session(b.session, .None, false)?
+            let subject = me.subject_of(fragment.cell.registry.calls.SubjectOf { identity: live.session.identity.id, issuer: pending.issuer.clone() })?.subject
+            if subject != .Some(pending.subject.clone()) || pending.expires_at <= fragment.cell.js.now_ms() { return fragment.cell.registry.calls.ConnectionFinished.NotUnderWay }
+            match (try fragment.core.connection_accounts.import_of(intent, listed, identifier, max)) {
+                .Ok(import) => Option.Some(import),
+                .Err(_) => return fragment.cell.registry.calls.ConnectionFinished.AccountLimit,
+            }
+        }
+        // begun as another account, and the row takes one now
+        .None if intent != fragment.core.connection_accounts.Intent.Connect => return fragment.cell.registry.calls.ConnectionFinished.NotUnderWay,
+        .None => Option<fragment.core.connection_accounts.Import>.None,
+    }
+    // the last check before the import, in its turn: a disconnect that
+    // fenced the account while the code was exchanged cancels it (its
+    // tokens are dropped, never revoked: `Finishing`), and one from
+    // here on is refused until this answers
+    // an account host's grant names its account's host, or is no use:
+    // its calls there would all be refused (of one account a person:
+    // no turn to give back)
+    let account_host = me.cfg.providers.get(b.provider).and_then({ move p => p.account_host.clone() })
+    let metadata = account_host.clone().and_then({ move a => fragment.core.connection_signin.import_metadata(answer, a) })
+    if account_host.is_some() && metadata.is_none() { return fragment.cell.registry.calls.ConnectionFinished.Failed }
+    if !me.finishing.with({ mut it => it.may_import(id) }) { return fragment.cell.registry.calls.ConnectionFinished.NotUnderWay }
+    // An import that fails, or whose outcome is unknown (a timeout, a
+    // 5xx), leaves a disconnect's lasting fence standing: it may yet
+    // land at Pipes, and is never taken for a connection. A wipe waits
+    // it out by its row, written in this turn before it is sent (the
+    // output gate holds the request until the row is stored) and
+    // deleted only at a known answer, so a restart of this Registry
+    // meanwhile keeps it (`connection_signin::IMPORT_SENT`; FIN-588).
+    // Of several,
+    // one whose outcome is unknown keeps its turn a while (no answer, or
+    // an error, keeps it too), so no other decides on a list that lacks it.
+    let now = fragment.cell.js.now_ms()
+    me.exec(fragment.core.connection_signin.IMPORTS_PAST, [now.bound()])?
+    let sent = (me.row<Sent>(fragment.core.connection_signin.IMPORT_SENT, [pending.issuer.bound(), pending.subject.bound(), (now + fragment.core.connection_signin.IMPORT_HELD_MS).bound()])? ?? fail fragment.cell.error.CellError.host("an import's row went unwritten")).id
+    if turn is .Some(t) {
+        t.uncertain.set(.Some(now + fragment.core.connection_accounts.UNCERTAIN_HOLD_MS))
+    }
+    let vaults = fragment.cell.custody.in_vaults(me.cfg)?
+    let kept = tokens.keeping(metadata)
+    let imported = match vaults {
+        // kept in the person's Vault: the import as Pipes would land it
+        // (`held_connections::land`), the first account its
+        // compatibility connection
+        true => {
+            let held = kept.held((import ?? fragment.core.connection_accounts.Import.Compatibility), label, identifier)
+            try fragment.cell.vault.held.import(me.env, whose.person, b.provider, held)
+        }
+        false => {
+            let several = match import {
+                .Some(i) => Option.Some((i.clone(), identifier.clone())),
+                .None => Option<(fragment.core.connection_accounts.Import, Option<str>)>.None,
+            }
+            try fragment.cell.keys.pipes_import(me.env, api, b.provider, pending.subject, kept, label, several)
+        }
+    }
+    match imported {
+        .Ok(i) if i != fragment.core.connection_accounts.Imported.Failed => me.exec(fragment.core.connection_signin.IMPORT_KNOWN, [sent.bound()])?,
+        _ => me.exec(fragment.core.connection_signin.IMPORT_UNKNOWN, [(fragment.cell.js.now_ms() + fragment.core.connection_accounts.UNCERTAIN_HOLD_MS).bound(), sent.bound()])?,
+    }
+    let imported = imported?
+    if imported != fragment.core.connection_accounts.Imported.Failed {
+        if turn is .Some(t) {
+            t.uncertain.set(.None)
+        }
+    }
+    match imported {
+        .Done => {}
+        .Full => return fragment.cell.registry.calls.ConnectionFinished.AccountLimit,
+        .Unavailable => return fragment.cell.registry.calls.ConnectionFinished.OneAccount,
+        .Conflict | .Refused | .Failed => return fragment.cell.registry.calls.ConnectionFinished.Failed,
+    }
+    // known to have imported, in the turn it answered and before it is
+    // no longer under way, so no disconnect comes between: the fence of
+    // the provider goes, and of several, that account's
+    me.exec(fragment.core.connection_signin.UNFENCE, [pending.issuer.bound(), pending.subject.bound(), b.provider.bound()])?
+    if import.is_some() && identifier is .Some(identifier) {
+        me.exec(fragment.core.connection_signin.UNFENCE_ACCOUNT, [pending.issuer.bound(), pending.subject.bound(), b.provider.bound(), identifier.bound()])?
+    }
+    fragment.cell.registry.calls.ConnectionFinished.Connected
+}
+
+/// Callback `id`'s turn deciding at `account`: at once when no other
+/// callback decides there, else once it answers (asked again each
+/// `TURN_POLL_MS`, up to `connection_accounts::DECIDE_WAIT_MS`), since
+/// its person's code is spent already. None: refused, while an import
+/// there has no known outcome, or past the wait.
+priv fn fragment.cell.registry.object.RegistryCell.turn(me: fragment.cell.registry.object.RegistryCell, account: fragment.core.connection_signin.Account, id: u64) -> Option<Turn> needs { worker.Host } {
+    let until = fragment.cell.js.now_ms() + fragment.core.connection_accounts.DECIDE_WAIT_MS
+    loop {
+        match me.deciding.with({ mut it => it.take(account, id, fragment.cell.js.now_ms()) }) {
+            .Taken => return .Some(Turn { deciding: me.deciding.clone(), id, uncertain: worker.RefCell.new(.None) }),
+            .Uncertain => return .None,
+            .Busy => {}
+        }
+        if fragment.cell.js.now_ms() >= until {
+            return .None
+        }
+        worker.Delay.from(std.time.millis(TURN_POLL_MS.to_i64()))
+    }
+}
+
+/// A disconnect's fence (`calls::FenceConnection`), in one turn, before
+/// it revokes or deletes anything: each attempt at the person's account
+/// still pending ended (in every session of theirs), and each callback
+/// still exchanging its code cancelled, so no attempt begun before the
+/// disconnect connects the account after it. A callback importing now
+/// refuses it (429) and nothing is ended: what it sent Pipes cannot be
+/// called back, and the disconnect, asked again once it answered, then
+/// deletes it. And the account stays fenced (`connection_signin::FENCE`)
+/// until a connect is known to import again, so an import whose outcome
+/// was unknown, landing at Pipes after this disconnect deleted the
+/// account, is never read or swapped as a connection, even across a
+/// restart. Of several accounts, only the one disconnected stays fenced
+/// so (`connection_signin::FENCE_ACCOUNT`), by its identifier, and the
+/// person's others there stay connected (one that names none, nothing,
+/// while others are there: `connection_accounts::lasting`); what is
+/// pending or exchanging is ended at the whole provider, as with one. Answers the person's
+/// WorkOS user (none: no account, and nothing under way, since a
+/// connect begins only with one).
+pub fn fragment.cell.registry.object.RegistryCell.fence_connection(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.FenceConnection) -> fragment.cell.registry.calls.SubjectAnswer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let answer = me.subject_of(fragment.cell.registry.calls.SubjectOf { identity: b.identity.clone(), issuer: b.issuer.clone() })?
+    let .Some(subject) = answer.subject.clone() else { return answer }
+    let account = fragment.core.connection_signin.Account { issuer: b.issuer.clone(), subject, provider: b.provider.clone() }
+    if !me.finishing.with({ mut it => (try it.fence(account)).is_ok() }) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "a connect of your ${account.provider} account is finishing now: disconnect again in a moment")
+    }
+    me.exec(fragment.core.connection_signin.FENCE_PENDING, [account.issuer.bound(), account.subject.bound(), account.provider.bound()])?
+    let now = fragment.cell.js.now_ms()
+    match b.lasting {
+        .Account(identifier) => {
+            me.exec(fragment.core.connection_signin.FENCE_ACCOUNT, [account.issuer.bound(), account.subject.bound(), account.provider.bound(), identifier.bound(), now.bound()])?
+            me.exec(fragment.core.connection_signin.TRIM_ACCOUNT_FENCES, [account.issuer.bound(), account.subject.bound(), account.provider.bound()])?
+        }
+        .Provider => me.exec(fragment.core.connection_signin.FENCE, [account.issuer.bound(), account.subject.bound(), account.provider.bound(), now.bound()])?,
+        .Nothing => {}
+    }
+    // of several, the account it takes, whatever stays fenced: asked
+    // again once Pipes deleted it, it is the person's own; clear its
+    // nickname and default preference too
+    if b.account is .Some(id) {
+        me.exec(fragment.core.connection_signin.DISCONNECTING, [account.issuer.bound(), account.subject.bound(), account.provider.bound(), id.bound(), fragment.cell.js.now_ms().bound()])?
+        me.exec(fragment.core.connection_signin.TRIM_DISCONNECTS, [account.issuer.bound(), account.subject.bound(), account.provider.bound()])?
+        me.exec(fragment.core.connection_signin.DELETE_ACCOUNT_NICKNAME, [account.issuer.bound(), account.subject.bound(), account.provider.bound(), id.bound()])?
+        me.exec(fragment.core.connection_signin.DELETE_ACCOUNT_DEFAULT, [account.issuer.bound(), account.subject.bound(), account.provider.bound(), id.bound()])?
+    } else if (b.lasting is .Provider) {
+        me.exec(fragment.core.connection_signin.DELETE_PROVIDER_NICKNAMES, [account.issuer.bound(), account.subject.bound(), account.provider.bound()])?
+        me.exec(fragment.core.connection_signin.DELETE_PROVIDER_DEFAULT, [account.issuer.bound(), account.subject.bound(), account.provider.bound()])?
+    }
+    answer
+}
+
+/// Whether a person disconnected that account of theirs (`calls::Disconnected`).
+pub fn fragment.cell.registry.object.RegistryCell.disconnected(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.Disconnected) -> fragment.cell.registry.calls.WasDisconnected needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(subject) = me.subject_of(fragment.cell.registry.calls.SubjectOf { identity: b.identity.clone(), issuer: b.issuer.clone() })?.subject else { return fragment.cell.registry.calls.WasDisconnected { disconnected: false } }
+    let n = me.count(fragment.core.connection_signin.DISCONNECTED, [b.issuer.bound(), subject.bound(), b.provider.bound(), b.account.bound()])?
+    fragment.cell.registry.calls.WasDisconnected { disconnected: n > 0 }
+}
+
+/// Sets or clears an owner's nickname and/or default account preference.
+pub fn fragment.cell.registry.object.RegistryCell.set_connection_account_pref(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.SetConnectionAccountPref) -> fragment.cell.registry.calls.OkAnswer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    match b.nickname {
+        .Set(nick) => {
+            me.exec(fragment.core.connection_signin.SET_ACCOUNT_NICKNAME, [b.issuer.bound(), b.subject.bound(), b.provider.bound(), b.account.bound(), nick.bound(), now.bound()])?
+            me.exec(fragment.core.connection_signin.TRIM_ACCOUNT_NICKNAMES, [b.issuer.bound(), b.subject.bound(), b.provider.bound()])?
+        }
+        .Clear => {
+            me.exec(fragment.core.connection_signin.DELETE_ACCOUNT_NICKNAME, [b.issuer.bound(), b.subject.bound(), b.provider.bound(), b.account.bound()])?
+        }
+        .Keep => {}
+    }
+    match b.default {
+        .Some(true) => {
+            me.exec(fragment.core.connection_signin.SET_ACCOUNT_DEFAULT, [b.issuer.bound(), b.subject.bound(), b.provider.bound(), b.account.bound(), now.bound()])?
+        }
+        .Some(false) => {
+            me.exec(fragment.core.connection_signin.DELETE_ACCOUNT_DEFAULT, [b.issuer.bound(), b.subject.bound(), b.provider.bound(), b.account.bound()])?
+        }
+        .None => {}
+    }
+    fragment.cell.registry.calls.OkAnswer { ok: true }
+}
+
+/// The providers an account stands fenced at (`calls::ConnectionFences`),
+/// together with the person's account nicknames and defaults.
+pub fn fragment.cell.registry.object.RegistryCell.connection_fences(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.ConnectionFences) -> fragment.cell.registry.calls.FencedProviders needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows<Row>(fragment.core.connection_signin.FENCED, [b.issuer.bound(), b.subject.bound()])?
+    let accounts = me.rows<fragment.cell.registry.calls.FencedAccount>(fragment.core.connection_signin.FENCED_ACCOUNTS, [b.issuer.bound(), b.subject.bound()])?
+    let nicknames = me.rows<fragment.cell.registry.calls.AccountNickname>(fragment.core.connection_signin.ACCOUNT_NICKNAMES, [b.issuer.bound(), b.subject.bound()])?
+    let defaults = me.rows<fragment.cell.registry.calls.ProviderDefault>(fragment.core.connection_signin.ACCOUNT_DEFAULTS, [b.issuer.bound(), b.subject.bound()])?
+    fragment.cell.registry.calls.FencedProviders { providers: rows.map({ r => r.provider.clone() }), accounts, nicknames, defaults }
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Sent {
+    priv id: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Row {
+    priv provider: str,
+}

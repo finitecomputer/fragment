@@ -1,0 +1,34 @@
+/// A computer's log line (FIN-1108; Paul, 2026-12-07: "we need to still be
+/// able to fix people's bots. the key is to not have really precise logs
+/// about what they're doing with their bots"). Its health (it woke, a wake
+/// was refused, a start failed, the model was unreachable, a save failed,
+/// its owner was told), named by its id, with codes and numbers, is written
+/// always. What it did (a file's path, a host and path it reached, a
+/// credential's name, a door message's id, an error's words) is written
+/// only while its owner lets Finite diagnose it: `DiagnoseUntil` on their
+/// Computer, set by `PUT /api/computers/{id}/diagnose` for
+/// `computer::DIAGNOSE_MS`, ending by itself. Never prompts, replies or
+/// keys, even then.
+namespace fragment.core.diagnose
+
+/// Whether its owner lets Finite diagnose it at `now`: `until` (ms) is
+/// theirs to set, and passes by itself.
+pub fn on(until: Option<i64>, now: i64) -> bool {
+    (until is .Some(u) && now < u)
+}
+
+/// The line written: `health`, with `diagnosed`'s fields while `on`; none
+/// when there is nothing to write.
+pub fn text(on: bool, move health: std.json.Value, move diagnosed: std.json.Value) -> Option<str> {
+    let out = match health {
+        .Object { .. } => sorted.Map.of(js.members(health)),
+        _ => sorted.Map.new<str, std.json.Value>(),
+    }
+    if on {
+        if diagnosed is .Object { .. } {
+            for (k, v) in js.members(diagnosed) { out.insert(k.clone(), v.clone()) }
+        }
+    }
+    (if (!out.is_empty()) { .Some(shape.of(out).encode()) } else { .None })
+}
+

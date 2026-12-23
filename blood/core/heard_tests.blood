@@ -1,0 +1,94 @@
+namespace fragment.core.heard
+
+/// Goal: all of an agent's memory reaches only a chat its owner alone
+/// reads with it; any other member, person or agent (even the owner's
+/// own), another owner, or a chat anyone else may open keeps it to that
+/// chat's.
+test "all its memory only where its owner alone reads" {
+    let (me, owner): (str, str) = ("npub1me", "npub1owner")
+    assert owner_alone(me, owner, owner, "members", [owner.clone(), me.clone()])
+    assert owner_alone(me, owner, owner, "members", [me.clone()])
+    for other in ["npub1friend", "npub1owners-other-agent", "npub1someones-agent"] {
+        let others: Vec<str> = [owner.clone(), me.clone(), other.clone()]
+        assert !owner_alone(me, owner, owner, "members", others) // {others:?}
+    }
+    assert !owner_alone(me, owner, "npub1friend", "members", [owner.clone(), me.clone()]) // another's chat
+    for open in ["link", "public", ""] {
+        assert !owner_alone(me, owner, owner, open, [owner.clone(), me.clone()]) // {open:?}
+    }
+}
+
+priv const ME: Me = Me { identity: "npub1me", name: "Juniper", label: "juniper" }
+priv const PERSON: str = "npub1person"
+priv const OTHER_AGENT: str = "npub1rowan"
+
+priv fn members(lead: bool) -> Vec<Member> {
+    let (mine, theirs): (i64, i64) = if lead { (10, 20) } else { (20, 10) }
+    [
+        Member { principal: PERSON, agent: false, added_at: 1 },
+        Member { principal: ME.identity, agent: true, added_at: mine },
+        Member { principal: OTHER_AGENT, agent: true, added_at: theirs },
+    ]
+}
+
+priv fn said(principal: str, author: Option<str>, body: std.json.Value) -> Said {
+    Said { principal: principal.clone(), author: author.clone(), at: 100, body: body.clone() }
+}
+
+priv fn answered(lead: bool, s: Said) -> Option<Message> {
+    heard(ME, members(lead), s)
+}
+
+/// Goal: a person's message is answered by whom it names (`to`, else a
+/// mention by name or label, any case), else by the lead alone.
+test "a message is answered by whom it names else by the lead" {
+    let plain = js.obj([("text", js.text(" hi there "))])
+    let got = base.must(answered(true, said(PERSON, .Some("person"), plain)), "it is there")
+    assert got == Message { text: "hi there", asker: PERSON.clone(), code: false }
+    assert answered(false, said(PERSON, .Some("person"), plain)) == .None // not the lead, not named
+    for text in ["hey @Juniper look", "@juniper", "(@JUNIPER)"] {
+        let b = js.obj([("text", shape.of(text))])
+        assert answered(false, said(PERSON, .None, b)).is_some() // {text}
+    }
+    let to_me = js.obj([("text", js.text("for you")), ("to", js.list([shape.of(ME.identity)]))])
+    assert answered(false, said(PERSON, .None, to_me)).is_some()
+    // `to` outranks a mention and the lead
+    let to_them = js.obj([("text", js.text("@juniper look")), ("to", js.list([shape.of(OTHER_AGENT)]))])
+    assert answered(true, said(PERSON, .None, to_them)) == .None
+    let bare = js.text("just words")
+    assert answered(true, said(PERSON, .None, bare)).is_some() // a bare string is a message
+    let kind = js.obj([("kind", js.text("message")), ("text", js.text("typed"))])
+    assert answered(true, said(PERSON, .None, kind)).is_some()
+}
+
+/// Goal: app code's words are heard as a message credited to no one.
+test "app codes words are heard as no ones" {
+    let b = js.obj([("text", js.text("a form was sent"))])
+    let got = base.must(answered(true, said(PERSON, .Some("code"), b)), "it is there")
+    assert got.code
+}
+
+/// Goal: nothing else starts a turn: an anonymous visitor's, another
+/// agent's or its own words, a door's or the platform's records, a
+/// record from before it joined, one of another kind or with no words,
+/// and any record of a chat it is no member of.
+test "nothing else starts a turn" {
+    let b = js.obj([("text", js.text("hello"))])
+    let quiet: [(str, Option<str>); 6] = [("anon:abc", .None), (OTHER_AGENT, .None), (ME.identity, .Some("agent")), (PERSON, .Some("door")), (PERSON, .Some("platform")), (PERSON, .Some("agent"))]
+    for (principal, author) in quiet {
+        assert answered(true, said(principal, author, b)) == .None // {principal} {author:?}
+    }
+    let early = Said { at: 5, ..said(PERSON, .None, b) }
+    assert answered(true, early) == .None // posted before it joined
+    for body in [js.obj([("kind", js.text("stop")), ("turn", js.text("t"))]), js.obj([("text", js.text("   "))]), js.obj([("text", shape.of(3i64))]), js.obj([("text", js.text("x")), ("heard", js.obj([("via", js.text("slack"))]))]), shape.of(7i64)] {
+        assert answered(true, said(PERSON, .None, body)) == .None // {body}
+    }
+    let gone: Vec<Member> = members(true).filter({ m => m.principal != ME.identity })
+    assert heard(ME, gone, said(PERSON, .None, b)) == .None // not a member
+}
+
+/// Goal: mentions are read as the bridge reads them.
+test "mentions read as the bridges" {
+    assert mentions("@a hi @B-c, mail@x.org @ @_d") == ["a", "b-c", "_d"]
+    assert mentions("").is_empty()
+}

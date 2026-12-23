@@ -1,0 +1,333 @@
+/// The code store a local run's node keeps its git in (docs/self-host.md,
+/// seam 5). By default it is the code.storage fake in this process, whose
+/// levers the lanes pull. `FRAGMENT_E2E_CODESTORE=macrofiche` puts it
+/// outside the run: macrofiche (`MACROFICHE_BIN`), started on the run's
+/// scratch with an org key made for the run, and stopped with it.
+///
+/// macrofiche is reached only through the contract's routes (its
+/// docs/contract.md, section 5), with tokens the harness signs with the
+/// org key, as the cell signs its own. The harness's writes are another
+/// writer's: a commit pack on main, a deploy's ref move (live created at
+/// main's tip, else merged to it), each followed by the owner's refresh,
+/// as the CLI follows its own. A check that pulls one of the fake's levers
+/// (an outage, a held or sabotaged call, counts of the requests it
+/// answered) is a skip that says which (`Suite::skip_lever`).
+namespace fragment.e2e.store
+
+/// Which store a local run uses.
+pub const CODESTORE_VAR: str = "FRAGMENT_E2E_CODESTORE"
+/// The subject of the harness's own tokens (the cell's are
+/// `fragment-runtime`, an editor's `editor:<id>`).
+priv const SUBJECT: str = "e2e-harness"
+/// The harness's tokens live as long as the cell's own.
+priv const TOKEN_TTL_S: i64 = 300
+/// One call's deadline, as the cell's.
+priv const CALL_TIMEOUT: u64 = os.secs(30)
+/// Pages of the org's repos a lookup by name reads, 100 a page: the cell's bound.
+priv const REPO_PAGES_MAX: u64 = 100
+priv const REPO_PAGE: u64 = 100
+/// Tries of one write that loses its compare-and-swap to another writer
+/// (the cell commits beside the harness: a trigger's write).
+priv const CAS_TRIES: u64 = 5
+/// The newest commits a count reads: the contract's largest history page.
+pub const HISTORY_MAX: u64 = 100
+/// Who the harness's commits name.
+priv const AUTHOR: (str, str) = ("e2e", "e2e@users.fragment")
+/// The most of one answer this reads (a client here names its bound): past
+/// any the lanes' repos make.
+const ANSWER_MAX: u64 = 256 << 20
+
+/// Where a local run's git lives.
+@derive(Copy, Eq)
+pub enum Choice {
+    Fake,
+    Macrofiche,
+}
+
+/// `FRAGMENT_E2E_CODESTORE`: `fake` (or unset) or `macrofiche`.
+pub fn Choice.from_env() -> Choice needs { e2e.All } fails { base.Oops } {
+    match os.env(CODESTORE_VAR) {
+        .None | .Some("fake") => Choice.Fake,
+        .Some("macrofiche") => Choice.Macrofiche,
+        .Some(other) => fail base.oops("$CODESTORE_VAR is fake or macrofiche, not ${base.quoted(other)}"),
+    }
+}
+
+/// A store outside the run, through its REST API.
+/// Linear: it keeps a client (`free`, Rust's drop).
+pub linear struct External {
+    pub url: str,
+    pub org: str,
+    priv key: fragment.core.codestorage.OrgKey,
+    priv http: http.Client,
+    /// What the run's banner and skips call it.
+    pub label: str,
+}
+
+/// A store's answer: its status, its headers and its body.
+pub struct Answer {
+    pub status: u16,
+    priv headers: http.Headers,
+    pub body: Vec<u8>,
+}
+
+pub fn Answer.json(me: Answer) -> std.json.Value needs { e2e.All } {
+    (try js.parse_bytes(me.body)).ok() ?? std.json.Value.Null
+}
+
+/// The body's first 300 bytes, as a check's detail shows it.
+pub fn Answer.text(me: Answer) -> str {
+    std.text.from_utf8_lossy(me.body[..std.num.min(me.body.len(), 300)])
+}
+
+/// A header's value ("" when absent).
+pub fn Answer.header(me: Answer, name: str) -> str {
+    me.headers.get(name) ?? ""
+}
+
+impl Show for Answer {
+    fn show(me: Self, mut out: str) {
+        out.push("${me.status} ${me.text()}")
+    }
+}
+
+/// A repo-scoped path's repo: the url form a create answered, kept to
+/// these bytes by both the fake (a UUID) and the service (the name), so it
+/// needs no escaping in a path.
+priv fn checked_repo(repo: str) -> str fails { base.Oops } {
+    if repo.is_empty() || !std.bytes.of_str(repo).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' }) {
+        fail base.oops("not a repo the harness names in a path: ${base.quoted(repo)}")
+    }
+    repo.clone()
+}
+
+pub fn External.new(url: str, org: str, key_pem: str, move label: str) -> External needs { e2e.All } fails { base.Oops } {
+    let key = fragment.core.codestorage.OrgKey.from_pem(key_pem) catch { e => fail base.oops("$e") }
+    let client = http.Client.new(http.Options { call_ns: .Some(CALL_TIMEOUT) })
+    External { url: base.trim_end(url, "/"), org: "$org", key, http: move client, label }
+}
+
+pub fn External.free(move me: External) needs { e2e.All } {
+    let External { http, .. } = move me
+    http.free()
+}
+
+/// A token for one call: `claim` is the token's repo (a repo, a new
+/// repo's name, a repo id, or the org), with exactly `scope`.
+pub fn External.token(me: External, claim: str, scope: str) -> str needs { e2e.All } {
+    let now = fragment.e2e.api.now_s()
+    me.key.token(fragment.core.codestorage.Claims { iss: me.org.clone(), sub: SUBJECT.clone(), repo: claim.clone(), scopes: [scope.clone()], iat: now, exp: now + TOKEN_TTL_S })
+}
+
+/// One call, its token naming `claim` with exactly `scope`.
+pub fn External.call(me: External, method: str, path: str, query: [(str, str)], claim: str, scope: str, body: Option<(str, Vec<u8>)>) -> Answer needs { e2e.All } fails { base.Oops } {
+    me.send(method, path, query, .Some(me.token(claim, scope)), body)?
+}
+
+/// One call with the bearer given (`None`: none at all).
+pub fn External.send(me: External, method: str, path: str, query: [(str, str)], bearer: Option<str>, body: Option<(str, Vec<u8>)>) -> Answer needs { e2e.All } fails { base.Oops } {
+    let ask = http.ask(method, "${me.url}$path${asked(query)}")
+    if bearer is .Some(token) {
+        ask = ask.bearer(token)
+    }
+    if body is .Some((content_type, bytes)) {
+        ask = ask.header("content-type", content_type).with(bytes)
+    }
+    let r = me.http.whole(ask, ANSWER_MAX) catch { e => {
+        // Rust's two steps, the answer and then its body, in the words of each
+        let doing = if e.says.starts_with("error decoding response body") { "$method $path: the body" } else { "$method ${me.url}$path" }
+        fail base.within(e2e.chained(e), doing)
+    } }
+    Answer { status: r.status, headers: r.headers.clone(), body: r.body.clone() }
+}
+
+/// The query of a call's URL, `?` and all ("" for none).
+priv fn asked(query: [(str, str)]) -> str needs { e2e.All } {
+    if query.is_empty() { return "" }
+    let form = forms.new()
+    for (k, v) in query { form = form.pair(k, v) }
+    "?${form.finish()}"
+}
+
+/// One repo-scoped call (`/api/repos/{repo}/{op}`), its token naming
+/// the repo with exactly `scope`.
+pub fn External.repo_call(me: External, method: str, repo: str, op: str, query: [(str, str)], scope: str, body: Option<(str, Vec<u8>)>) -> Answer needs { e2e.All } fails { base.Oops } {
+    let repo = checked_repo(repo)?
+    me.call(method, "/api/repos/$repo/$op", query, repo, scope, body)?
+}
+
+/// A branch's head, `None` when it is absent (404, as the cell reads it).
+pub fn External.head(me: External, repo: str, branch: str) -> Option<str> needs { e2e.All } fails { base.Oops } {
+    let a = me.repo_call("GET", repo, "branch", [("name", branch.clone())], "git:read", .None)?
+    match a.status {
+        200 => .Some(fragment.core.codestorage.branch_head(a.json()) ?? fail base.oops("$branch's head is not a sha: ${a.text()}")),
+        404 => .None,
+        s => fail base.oops("GET branch $branch of $repo: $s ${a.text()}"),
+    }
+}
+
+/// A file's bytes at a ref (a branch or a commit), `None` when absent.
+pub fn External.file(me: External, repo: str, at: str, path: str) -> Option<Vec<u8>> needs { e2e.All } fails { base.Oops } {
+    let a = me.repo_call("GET", repo, "file", [("path", path.clone()), ("ref", at.clone())], "git:read", .None)?
+    match a.status {
+        200 => .Some(a.body.clone()),
+        404 => .None,
+        s => fail base.oops("GET file $path at $at of $repo: $s ${a.text()}"),
+    }
+}
+
+/// Every path at a ref, walked a page at a time (none when the ref is absent).
+pub fn External.paths(me: External, repo: str, at: str) -> Vec<str> needs { e2e.All } fails { base.Oops } {
+    let all: Vec<str> = []
+    let cursor: Option<str> = .None
+    for _ in 0..REPO_PAGES_MAX {
+        let query: Vec<(str, str)> = [("ref", at.clone()), ("limit", "1000")]
+        if cursor is .Some(c) {
+            query.push(("cursor", c))
+        }
+        let a = me.repo_call("GET", repo, "files/metadata", query, "git:read", .None)?
+        let missing = js.at(a.json(), "code").as_str() == .Some("repository_not_found")
+        match a.status {
+            200 => {}
+            // no such branch: nothing there, as the fake reads one
+            404 if !missing => return [],
+            _ => fail base.oops("GET files/metadata at $at of $repo: $a"),
+        }
+        let page = fragment.core.codestorage.tree_page(a.json()) catch { e => fail base.oops("$e") }
+        for e in page.entries { all.push("${e.path}") }
+        match page.next {
+            .Some(c) => cursor = .Some(c),
+            .None => return all,
+        }
+    }
+    fail base.oops("$repo lists more than $REPO_PAGES_MAX pages at $at")
+}
+
+/// The newest commits of a ref, newest first (at most `HISTORY_MAX`).
+pub fn External.history(me: External, repo: str, at: str) -> Vec<str> needs { e2e.All } fails { base.Oops } {
+    let limit = "$HISTORY_MAX"
+    let a = me.repo_call("GET", repo, "commits", [("ref", at.clone()), ("limit", limit)], "git:read", .None)?
+    if a.status != 200 {
+        fail base.oops("GET commits of $at in $repo: $a")
+    }
+    let commits = js.array(js.at(a.json(), "commits")) ?? fail base.oops("a history without commits: ${a.text()}")
+    let shas: Vec<str> = []
+    for c in commits {
+        match js.at(c, "sha").as_str() {
+            .Some(sha) if fragment.core.codestorage.is_sha(sha) => shas.push(sha),
+            _ => fail base.oops("a commit without a sha: ${e2e.said(c)}"),
+        }
+    }
+    shas
+}
+
+/// A commit of `changes` on `branch`, compare-and-swapped on the head
+/// read just before it, as every writer of fragment's commits: (the
+/// head before, the commit). A try that loses to another writer reads
+/// the head again (`CAS_TRIES`).
+pub fn External.commit(me: External, repo: str, branch: str, changes: [(str, Option<Vec<u8>>)], message: str) -> (Option<str>, str) needs { e2e.All } fails { base.Oops } {
+    let files: Vec<fragment.core.codestorage.FileChange> = seq.map(changes, { pair =>
+        let (path, bytes) = pair
+        match bytes {
+            .Some(bytes) => fragment.core.codestorage.FileChange.Upsert { path: path.clone(), bytes: bytes.clone() },
+            .None => fragment.core.codestorage.FileChange.Delete { path: path.clone() },
+        }
+    })
+    for _ in 0..CAS_TRIES {
+        let before = me.head(repo, branch)?
+        let pack = fragment.core.codestorage.commit_pack(branch, before, message, AUTHOR, files)
+        let a = me.repo_call("POST", repo, "commit-pack", [], "git:write", .Some(("application/x-ndjson", std.bytes.of_str(pack))))?
+        match a.status {
+            200 | 201 => return (before, fragment.core.codestorage.committed(a.json()) ?? fail base.oops("a commit pack's answer names no new head: ${a.text()}")),
+            409 => continue,
+            s => fail base.oops("POST commit-pack on $repo: $s ${a.text()}"),
+        }
+    }
+    fail base.oops("a commit on $repo's $branch lost its compare-and-swap $CAS_TRIES times")
+}
+
+/// Live at main's tip, as a deploy moves it: created there the first
+/// time, else merged (`ff_prefer`, compare-and-swapped on live's head).
+/// Answers live's new head.
+pub fn External.go_live(me: External, repo: str, message: str) -> str needs { e2e.All } fails { base.Oops } {
+    for _ in 0..CAS_TRIES {
+        let tip = me.head(repo, "main")? ?? fail base.oops("$repo has no main to deploy")
+        let live = me.head(repo, "live")?
+        let a = match live {
+            .Some(l) if l == tip => return tip,
+            .None => {
+                let body = js.obj([("base_ref", js.of(tip)), ("target_branch", js.text("live")), ("target_is_ephemeral", js.yes(false))])
+                me.repo_call("POST", repo, "branches/create", [], "git:write", .Some(("application/json", std.bytes.of_str("${std.json.encode(body)}"))))?
+            }
+            .Some(l) => {
+                let body = js.obj([
+                    ("target_branch", js.text("live")),
+                    ("source_ref", js.text("main")),
+                    ("strategy", js.text("ff_prefer")),
+                    ("expected_target_sha", js.of(l)),
+                    ("commit_message", js.of(message)),
+                    ("author", js.obj([("name", js.of(AUTHOR.0)), ("email", js.of(AUTHOR.1))])),
+                ])
+                me.repo_call("POST", repo, "merge", [], "git:write", .Some(("application/json", std.bytes.of_str("${std.json.encode(body)}"))))?
+            }
+        }
+        if a.status == 409 {
+            continue
+        }
+        if !(a.status is 200 | 201) {
+            fail base.oops("moving $repo's live: $a")
+        }
+        // the head it moved to, as the store now holds it
+        return me.head(repo, "live")? ?? fail base.oops("$repo's live is gone after its move: $a")
+    }
+    fail base.oops("live of $repo moved under the harness $CAS_TRIES times")
+}
+
+/// The url form of the repo named `name`, from the org's list, as the
+/// cell finds one after a create answered 409.
+pub fn External.repo_url(me: External, name: str) -> Option<str> needs { e2e.All } fails { base.Oops } {
+    let limit = "$REPO_PAGE"
+    let cursor: Option<str> = .None
+    for _ in 0..REPO_PAGES_MAX {
+        let query: Vec<(str, str)> = [("limit", limit.clone())]
+        if cursor is .Some(c) {
+            query.push(("cursor", c))
+        }
+        let a = me.call("GET", "/api/repos", query, me.org, "org:read", .None)?
+        if a.status != 200 {
+            fail base.oops("GET /api/repos: $a")
+        }
+        let page = a.json()
+        if fragment.core.codestorage.listed_repo_url(page, name) is .Some(url) {
+            return .Some(url)
+        }
+        cursor = fragment.core.codestorage.next_repos_cursor(page)
+        if cursor.is_none() {
+            return .None
+        }
+    }
+    fail base.oops("the org lists more than ${REPO_PAGES_MAX * REPO_PAGE} repos")
+}
+
+/// A new repo named `name` (no branches), as the cell creates one:
+/// answers its url form.
+pub fn External.create_repo(me: External, name: str) -> str needs { e2e.All } fails { base.Oops } {
+    let body = js.obj([("repo_name", js.of(name)), ("default_branch", js.text("main"))])
+    let a = me.call("POST", "/api/repos", [], name, "repo:write", .Some(("application/json", std.bytes.of_str("${std.json.encode(body)}"))))?
+    if !(a.status is 200 | 201) {
+        fail base.oops("POST /api/repos $name: $a")
+    }
+    let id = fragment.core.codestorage.created_repo_id(a.json()) ?? fail base.oops("a create names no repo_id: ${a.text()}")
+    let a = me.call("GET", "/api/repo-urls/${checked_repo(id)?}", [], id, "org:read", .None)?
+    if a.status != 200 {
+        fail base.oops("GET /api/repo-urls/$id: $a")
+    }
+    fragment.core.codestorage.repo_url(a.json()) ?? fail base.oops("a repo url answer names no url: ${a.text()}")
+}
+
+/// Whether `repo` is gone (a delete's answer, 5.13): every call on it
+/// is 404 from then.
+pub fn External.deleted(me: External, repo: str) -> bool needs { e2e.All } fails { base.Oops } {
+    let a = me.repo_call("GET", repo, "branch", [("name", "main")], "git:read", .None)?
+    a.status == 404 && js.at(a.json(), "code").as_str() == .Some("repository_not_found")
+}

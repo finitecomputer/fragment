@@ -1,0 +1,290 @@
+/// A WebSocket's frames and what tungstenite makes of them: its order of
+/// checks, its states and its words. Nothing here waits or sends.
+namespace wsock
+
+/// Where a socket is in its life.
+@derive(Copy, Eq)
+enum State {
+    Active,
+    /// We said the end first.
+    ClosedByUs,
+    ClosedByPeer,
+    /// The peer has said it too.
+    Acknowledged,
+    Terminated,
+}
+
+fn State.can_read(s: State) -> bool {
+    s is .Active || s is .ClosedByUs
+}
+
+/// A frame's head, once it is whole.
+@derive(Copy)
+struct Head {
+    first: u8,
+    mask: Option<[u8; 4]>,
+    size: u64,
+}
+
+/// What reading keeps between two looks.
+struct Inbox {
+    /// Read and not used yet, from `at` on.
+    bytes: Vec<u8>,
+    at: u64,
+    head: Option<Head>,
+    /// A message of several frames so far, and whether it is text.
+    parts: Option<(bool, Vec<u8>)>,
+    /// How much of a text's parts is known to be good.
+    good: u64,
+}
+
+fn Inbox.new(early: Vec<u8>) -> Inbox {
+    Inbox { bytes: early.clone(), at: 0, head: .None, parts: .None, good: 0 }
+}
+
+fn protocol(says: str) -> Error {
+    .Protocol { says: "WebSocket protocol error: $says" }
+}
+
+priv fn too_long(size: u64, most: u64) -> Error {
+    .Protocol { says: "Space limit exceeded: Message too long: $size > $most" }
+}
+
+/// The next frame's head, or None when more bytes are wanted.
+priv fn parse_head(b: [u8]) -> Option<(Head, u64)> fails { Error } {
+    if b.len < 2 {
+        return .None
+    }
+    let at = 2u64
+    let size = (b[1] & 0x7F).to_u64()
+    if size >= 126 {
+        let more: u64 = if size == 126 { 2 } else { 8 }
+        if b.len < at + more {
+            return .None
+        }
+        size = 0
+        for i in at..at + more {
+            size = (size << 8) | b[i].to_u64()
+        }
+        at += more
+    }
+    let mask: Option<[u8; 4]> = .None
+    if b[1] & 0x80 != 0 {
+        if b.len < at + 4 {
+            return .None
+        }
+        mask = .Some([b[at], b[at + 1], b[at + 2], b[at + 3]])
+        at += 4
+    }
+    let op = b[0] & 0x0F
+    if (op > 2 && op < 8) || op > 10 {
+        fail protocol("Encountered invalid opcode: $op")
+    }
+    .Some((Head { first: b[0], mask, size }, at))
+}
+
+fn masked(bytes: [u8], key: [u8; 4]) -> Vec<u8> {
+    let out = bytes.to_vec()
+    for i in 0..out.len() {
+        out[i] = out[i] ^ key[i % 4]
+    }
+    out
+}
+
+/// The next frame of what is there: its first byte, whether it was masked,
+/// and its bytes; None when more must come.
+fn Inbox.frame(mut b: Inbox, limits: Limits, server: bool) -> Option<(u8, bool, Vec<u8>)> fails { Error } {
+    if b.head.is_none() {
+        let (h, used) = parse_head(b.bytes[b.at..b.bytes.len()])? ?? return .None
+        b.at += used
+        b.head = .Some(h)
+        if h.size > limits.frame_bytes {
+            fail too_long(h.size, limits.frame_bytes)
+        }
+    }
+    let h = b.head ?? return .None
+    if b.bytes.len() - b.at < h.size {
+        return .None
+    }
+    let raw = b.bytes[b.at..b.at + h.size]
+    let bytes = match h.mask {
+        .Some(key) if server => masked(raw, key),
+        _ => raw.to_vec(),
+    }
+    b.at += h.size
+    b.head = .None
+    if b.at == b.bytes.len() {
+        b.bytes = []
+        b.at = 0
+    }
+    if server && h.mask.is_none() {
+        fail protocol("Received an unmasked frame from client")
+    }
+    .Some((h.first, h.mask.is_some(), bytes))
+}
+
+/// What a frame comes to: a message, and what must be sent for it.
+struct Heard {
+    message: Option<Message>,
+    reply: Option<Vec<u8>>,
+}
+
+priv fn heard(move message: Message) -> Heard {
+    Heard { message: .Some(message), reply: .None }
+}
+
+/// The frame `first`, `bytes` in a socket in `state`, which it may change.
+/// A reply is a whole frame, not masked yet.
+fn Inbox.take(mut b: Inbox, mut state: State, limits: Limits, server: bool, first: u8, was_masked: bool, bytes: Vec<u8>) -> Heard fails { Error } {
+    if !state.can_read() {
+        fail protocol("Remote sent after having closed")
+    }
+    if first & 0x70 != 0 {
+        fail protocol("Reserved bits are non-zero")
+    }
+    if !server && was_masked {
+        fail protocol("Received a masked frame from server")
+    }
+    let whole = first & 0x80 != 0
+    let op = first & 0x0F
+    if op >= 8 {
+        if !whole {
+            fail protocol("Fragmented control frame")
+        }
+        if bytes.len() > 125 {
+            fail protocol("Control frame too big (payload must be 125 bytes or less)")
+        }
+        return match op {
+            8 => closing(mut state, bytes)?,
+            9 => Heard { message: .Some(.Ping { bytes: bytes.clone() }), reply: if state is .Active { .Some(framed(10, bytes)) } else { .None } },
+            _ => heard(.Pong { bytes: bytes.clone() }),
+        }
+    }
+    let begun = b.parts.is_some()
+    if op == 0 && !begun {
+        fail protocol("Continue frame but nothing to continue")
+    }
+    if op != 0 && begun {
+        fail protocol("While waiting for more fragments received: ${if op == 1 { "TEXT" } else { "BINARY" }}")
+    }
+    if op != 0 && whole {
+        if bytes.len() > limits.message_bytes {
+            fail too_long(bytes.len(), limits.message_bytes)
+        }
+        return heard(if op == 1 { Message.Text { text: text_of(bytes)? } } else { Message.Binary { bytes: bytes.clone() } })
+    }
+    let (text, so_far) = b.parts ?? (op == 1, Vec.zeroed_u8(0))
+    b.parts = .None
+    if so_far.len() + bytes.len() > limits.message_bytes {
+        fail too_long(so_far.len() + bytes.len(), limits.message_bytes)
+    }
+    if op != 0 {
+        b.good = 0
+    }
+    so_far.push_bytes(bytes)
+    if text {
+        b.good += part_good(so_far[b.good..so_far.len()], whole)?
+    }
+    if !whole {
+        b.parts = .Some((text, so_far))
+        return Heard { message: .None, reply: .None }
+    }
+    heard(if text { Message.Text { text: std.text.from_utf8_lossy(so_far) } } else { Message.Binary { bytes: so_far } })
+}
+
+priv fn closing(mut state: State, bytes: Vec<u8>) -> Heard fails { Error } {
+    if bytes.len() == 1 {
+        fail protocol("Invalid close sequence")
+    }
+    let code: Option<u16> = if bytes.is_empty() { .None } else { .Some((bytes[0].to_u16() << 8) | bytes[1].to_u16()) }
+    let reason = if bytes.len() > 2 { text_of(bytes[2..bytes.len()].to_vec())? } else { "" }
+    match state {
+        .Active => {
+            state = State.ClosedByPeer
+            if code is .Some(c) && !allowed(c) {
+                code = .Some(1002)
+                reason = "Protocol violation"
+            }
+            Heard { message: .Some(.Close { code, reason: reason.clone() }), reply: .Some(framed(8, close_bytes(code, reason))) }
+        }
+        .ClosedByUs => {
+            state = State.Acknowledged
+            heard(.Close { code, reason })
+        }
+        _ => Heard { message: .None, reply: .None },
+    }
+}
+
+/// `CloseCode::is_allowed`: one that may be said on the wire.
+priv fn allowed(code: u16) -> bool {
+    (code >= 1000 && code <= 1013 && code != 1004 && code != 1005 && code != 1006) || (code >= 3000 && code <= 4999)
+}
+
+fn close_bytes(code: Option<u16>, reason: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if code is .Some(c) {
+        out.push((c >> 8).to_u8())
+        out.push((c & 0xFF).to_u8())
+        out.push_str(reason)
+    }
+    out
+}
+
+/// A whole frame of `op`, with no mask.
+fn framed(op: u8, bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.reserve(bytes.len + 14)
+    push_head(mut out, op, bytes.len, 0)
+    out.push_bytes(bytes)
+    out
+}
+
+/// The same as a client sends it.
+fn framed_masked(op: u8, bytes: [u8], key: [u8; 4]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.reserve(bytes.len + 14)
+    push_head(mut out, op, bytes.len, 0x80)
+    out.push_bytes(key)
+    out.push_bytes(masked(bytes, key))
+    out
+}
+
+priv fn push_head(mut out: Vec<u8>, op: u8, size: u64, mask: u8) {
+    out.push(0x80 | op)
+    let bytes: u64 = if size < 126 { 0 } else if size < 65_536 { 2 } else { 8 }
+    out.push(mask | (if bytes == 0 { size.to_u8() } else if bytes == 2 { 126 } else { 127 }))
+    for i in 0..bytes {
+        out.push(((size >> ((bytes - 1 - i) * 8)) & 0xFF).to_u8())
+    }
+}
+
+priv fn utf8_error(says: str) -> Error {
+    .Protocol { says: "UTF-8 encoding error: $says" }
+}
+
+/// A whole text, or the error Rust's own `Utf8Error` shows.
+priv fn text_of(b: Vec<u8>) -> str fails { Error } {
+    base.utf8(b) catch { e => fail utf8_error(e.says) }
+}
+
+/// How much of a part of a text is good: all but a character that has only
+/// begun, unless it is the `last` part.
+priv fn part_good(b: [u8], last: bool) -> u64 fails { Error } {
+    if (try std.text.from_utf8_slice(b)).is_ok() {
+        return b.len
+    }
+    match base.utf8_bad(b) {
+        .Some((at, 0)) => if last { fail utf8_error("incomplete string: ${begun(b[at..b.len])}") } else { at },
+        .Some((at, n)) => fail utf8_error(std.text.from_utf8_lossy(b[at..at + n])),
+        .None => b.len,
+    }
+}
+
+/// `{:?}` of the crate utf-8's `Incomplete`.
+priv fn begun(b: [u8]) -> str {
+    let four = [0u8; 4]
+    for i in 0..b.len {
+        four[i] = b[i]
+    }
+    "Incomplete { buffer: [${four[0]}, ${four[1]}, ${four[2]}, ${four[3]}], buffer_len: ${b.len} }"
+}

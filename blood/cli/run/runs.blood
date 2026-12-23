@@ -1,0 +1,229 @@
+/// What a fragment does: its runs, triggers, calls, records, secrets and grants.
+namespace fragment.cli
+
+fn run_one(c: fragment.cli.api.Client, j: bool, name: str, id: u64) needs { fcli.All } fails { fcli.Error } {
+    let v: fragment.proto.Run = c.call_as(c.get("/api/f/$name/runs/$id")?)?
+    json_exit(j, v)?
+    os.line("${fcli.pretty(v)}")
+    if v.withheld {
+        os.warn("its input and error are withheld: they may hold a record of channel ${(v.trigger ?? "?")}, which your role may not read")
+    }
+}
+
+fn run_triggers(c: fragment.cli.api.Client, j: bool, name: str) needs { fcli.All } fails { fcli.Error } {
+    let v = c.call(c.get("/api/f/$name/triggers")?)?
+    json_exit(j, v)?
+    let rows = js.items(js.at(v, "triggers"))
+    for t in rows {
+        let on = seq.find_map(["cron", "channel", "files"], { k => js.at(t, k).as_str().map({ move v => "$k $v" }) }) ?? seq.find(["installed", "woke"], { k => js.is_true(t, k) }) ?? ""
+        let next = if js.at(t, "nextAt").as_u64() is .Some(n) { "\tnext ${chrono_like(n / 1000)} UTC" } else { "" }
+        let paused = if (js.at(t, "paused").as_bool() ?? false) { "\tPAUSED" } else { "" }
+        os.line("$on\t→ ${(js.at(t, "run").as_str() ?? "?")}$next$paused")
+    }
+    if rows.is_empty() {
+        os.line("(no triggers)")
+    }
+}
+
+fn run_runs(c: fragment.cli.api.Client, j: bool, name: str, status: Option<str>, limit: u64) needs { fcli.All } fails { fcli.Error } {
+    let path = "/api/f/$name/runs?limit=$limit"
+    if status is .Some(s) {
+        path.push("&status=${fragment.cli.api.encode_q(s)}")
+    }
+    let v: fragment.proto.RunList = c.call_as(c.get(path)?)?
+    json_exit(j, v)?
+    for r in v.runs {
+        let cost = if r.cost_micros is .Some(micros) { fragment.core.price.book.dollars(micros) } else { "" }
+        os.line("#${r.id}\t${r.via.as_str()}\t${r.op}\t${r.status.as_str()}\tattempt ${r.attempt}\t$cost")
+        if r.error is .Some(e) {
+            os.line("  ${base.first_chars(e, 120)}")
+        } else if r.withheld {
+            os.line("  (its error, if any, is withheld: your role may not read channel ${(r.trigger ?? "?")})")
+        }
+    }
+    if v.runs.is_empty() {
+        os.line("(no runs)")
+    }
+    let held = v.counts.get(fragment.proto.RunStatus.Held.as_str()) ?? 0
+    if held > 0 {
+        os.line("\n$held held run(s) — `fragment replay $name <run-id>` after fixing")
+    }
+}
+
+fn run_pause(c: fragment.cli.api.Client, j: bool, name: str, op: str) needs { fcli.All } fails { fcli.Error } {
+    let v = c.call(c.post_json("/api/f/$name/pause", js.obj([("op", js.of(op)), ("paused", js.yes(true))]))?)?
+    json_exit(j, v)?
+    os.line("paused the triggers of '$op' (calls still work; unpause with `fragment unpause`)")
+}
+
+fn run_unpause(c: fragment.cli.api.Client, j: bool, name: str, op: str) needs { fcli.All } fails { fcli.Error } {
+    let v = c.call(c.post_json("/api/f/$name/pause", js.obj([("op", js.of(op)), ("paused", js.yes(false))]))?)?
+    json_exit(j, v)?
+    os.line("unpaused '$op'")
+}
+
+fn run_replay(c: fragment.cli.api.Client, j: bool, name: str, run: u64) needs { fcli.All } fails { fcli.Error } {
+    let v = c.call(c.post_json("/api/f/$name/replay", js.obj([("run", js.of(run))]))?)?
+    json_exit(j, v)?
+    os.line("run #$run queued again (attempt ${std.json.encode(js.at(v, "attempt"))}); follow it with `fragment runs $name $run`")
+}
+
+fn run_rotate(c: fragment.cli.api.Client, j: bool, name: str, inbox: bool, view: bool) needs { fcli.All } fails { fcli.Error } {
+    // flags narrow the default both-scopes rotation
+    let scopes: Vec<str> = match (inbox, view) {
+        (true, false) => ["inbox"],
+        (false, true) => ["view"],
+        _ => ["inbox", "view"],
+    }
+    let body = js.obj([("scopes", js.of(scopes))])
+    let v: fragment.proto.Rotated = c.call_as(c.post_json("/api/f/$name/rotate", body)?)?
+    json_exit(j, v)?
+    let st: fragment.proto.FragmentStatus = c.call_as(c.get("/api/f/$name/status")?)?
+    os.line("rotated: ${std.text.join(v.rotated, ", ")}")
+    os.line("New webhook URL: ${inbox_of(c, st)}/api/f/${st.name}/inbox?t=${v.inbox_token}")
+    os.line("New share link: ${share_link(st.urls.canonical, v.view_token)}")
+}
+
+fn run_secret(c: fragment.cli.api.Client, j: bool, sub: commands.SecretCmd) needs { fcli.All } fails { fcli.Error } {
+    match sub {
+        .Set { name, key, hosts } => {
+            let value = from_env_or_stdin(key, "value for $key")?
+            let set = c.call(c.put_json("/api/f/$name/secrets/$key", fragment.proto.PutSecret { value, hosts: hosts.clone() })?)?
+            // names and hosts only — values never travel back
+            json_exit(j, js.obj([("name", js.of(name)), ("key", js.of(key)), ("set", js.yes(true)), ("hosts", js.at(set, "hosts"))]))?
+            os.line("secret $key set on $name, for ${std.text.join(seq.filter_map(js.items(js.at(set, "hosts")), { v => v.as_str() }), ", ")}")
+        }
+        .List { name } => {
+            let v: fragment.proto.SecretList = c.call_as(c.get("/api/f/$name/secrets")?)?
+            json_exit(j, v)?
+            for s in v.secrets {
+                match s.hosts.is_empty() {
+                    true => os.line("${s.name}  (no host: it fills nowhere until set again with --to)"),
+                    false => os.line("${s.name}  ${std.text.join(s.hosts, " ")}"),
+                }
+            }
+        }
+        .Rm { name, key } => {
+            let _ = c.call(c.delete("/api/f/$name/secrets/$key")?)?
+            json_exit(j, js.obj([("name", js.of(name)), ("key", js.of(key)), ("removed", js.yes(true))]))?
+            os.line("secret $key removed")
+        }
+    }
+}
+
+fn run_grant(c: fragment.cli.api.Client, j: bool, sub: commands.GrantCmd) needs { fcli.All } fails { fcli.Error } {
+    match sub {
+        .Add { name, target, op } => {
+            let g: fragment.proto.CallGrant = c.call_as(c.put_json("/api/f/$name/grants", fragment.proto.PutCallGrant { target: target.clone(), op: op.clone() })?)?
+            let auto_gardener: Option<std.json.Value> = if g.op == "ingest" { fragment.cli.gardener.auto_enable_if_brain(c, g.target) } else { .None }
+            json_exit(j, g)?
+            os.line("granted $name -> ${g.target}/${g.op}")
+            if auto_gardener is .Some(auto) {
+                os.line("enabled default ${(js.at(auto, "cadence").as_str() ?? "daily")} Gardener on ${(js.at(auto, "agent").as_str() ?? "?")} for ${g.target} (quiet; runs only when captures are pending)")
+            }
+        }
+        .List { name } => {
+            let v: fragment.proto.CallGrantList = c.call_as(c.get("/api/f/$name/grants")?)?
+            json_exit(j, v)?
+            for g in v.grants {
+                os.line("${g.target}  ${g.op}")
+            }
+        }
+        .Rm { name, target, op } => {
+            let v: fragment.proto.CallGrantRemoved = c.call_as(c.delete("/api/f/$name/grants/$target/$op")?)?
+            json_exit(j, v)?
+            os.line("revoked $name -> ${v.target}/${v.op}")
+        }
+    }
+}
+
+fn run_inbox(c: fragment.cli.api.Client, j: bool, name: str, payload: str, source: str) needs { fcli.All } fails { fcli.Error } {
+    let token = from_env_or_stdin(INBOX_TOKEN_ENV, "inbox token")?
+    let payload_v = (try js.parse(payload)).ok() ?? js.text(payload)
+    // inbox is token-gated, no nostr signature; the token goes in a
+    // header, out of the URL a log or proxy keeps
+    let url = "${c.host}/api/f/$name/inbox"
+    let body = js.bytes_of(js.obj([("source", js.of(source)), ("payload", payload_v)]))
+    let req = http.ask("POST", url).with(body).header("content-type", "application/json").header(INBOX_TOKEN_HEADER, token)
+    // a computer's egress answers only a request that names its agent
+    if c.agent() is .Some(mode) {
+        req = req.header(fragment.cli.api.AGENT_HEADER, mode.agent)
+    }
+    let web = fcli.storage() // a client that names no agent, as this request always went
+    defer { web.free() }
+    let resp = web.whole(req.per_call(os.secs(30)), fragment.cli.api.WHOLE) catch { e => fail fcli.own(e) }
+    let resp = fragment.cli.api.Resp { status: resp.status, body: resp.body, fragment_ref: .None }
+    let v = c.call(resp)?
+    json_exit(j, v)?
+    os.line("${std.json.encode(v)}")
+}
+
+fn run_call(c: fragment.cli.api.Client, j: bool, name: str, op: str, input: str, id: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let input = match (input, (try input.strip_prefix("@")).ok()) {
+        ("-", _) => fcli.stdin_text() catch { e => fail usage("--input -: reading stdin: $e") },
+        (_, .Some(path)) => files.read_to_string(path) catch { e => fail usage("--input @$path: $e") },
+        _ => input.clone(),
+    }
+    let input = js.parse(input) catch { e => fail usage("--input must be JSON: ${js.says(e)}") }
+    let id = (id ?? "cli-${fcli.random_hex(16)}")
+    // the id makes the call safe to send again: it is retried like a
+    // read, and a failure names it, so a retry by hand replays it too
+    let call = fragment.proto.OpCall { id: id.clone(), input }
+    let v = by_id<fragment.proto.OpResult, fragment.proto.OpCall>(c, "/api/f/$name/ops/$op", call) catch { e => fail e.calling(fcli.CallId.call(id)) }
+    json_exit(j, js.obj([("id", js.of(id)), ("result", js.of(v.result)), ("replayed", js.of(v.replayed))]))?
+    os.line("${fcli.pretty(v.result)}")
+    if v.replayed {
+        os.warn("(replayed: operation $id had already run)")
+    }
+}
+
+/// A post safe to send again by its id, and its answer.
+priv fn by_id<T: std.Json, V: std.Json>(c: fragment.cli.api.Client, path: str, body: V) -> T needs { fcli.All } fails { fcli.Error } {
+    c.call_as<T>(c.post_json_by_id(path, body)?)?
+}
+
+fn run_post(c: fragment.cli.api.Client, j: bool, name: str, channel: str, body: str, id: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let body = js.parse(body) catch { e => fail usage("--body must be JSON: ${js.says(e)}") }
+    let id = (id ?? "cli-${fcli.random_hex(16)}")
+    // the id makes the post safe to send again, as a call's does
+    let post = fragment.proto.PostRecord { id: id.clone(), body }
+    let v = by_id<fragment.proto.Posted, fragment.proto.PostRecord>(c, "/api/f/$name/channels/$channel", post) catch { e => fail e.calling(fcli.CallId.post(id)) }
+    json_exit(j, js.obj([("id", js.of(id)), ("record", js.of(v.record)), ("replayed", js.of(v.replayed))]))?
+    os.line("${std.json.encode(v.record)}")
+    if v.replayed {
+        os.warn("(replayed: post $id had already appended this record)")
+    }
+}
+
+fn run_channels(c: fragment.cli.api.Client, j: bool, name: str) needs { fcli.All } fails { fcli.Error } {
+    let v = c.call(c.get("/api/f/$name/channels")?)?
+    json_exit(j, v)?
+    for ch in js.items(js.at(v, "channels")) {
+        let signed_in = if js.is_true(ch, "signedIn") { " (signed in)" } else { "" }
+        let post = if js.at(ch, "post").as_str() is .Some(p) { ", $p posts$signed_in" } else { "" }
+        os.line("${(js.at(ch, "name").as_str() ?? "")}\t${(js.at(ch, "read").as_str() ?? "")}$post\t${js.raw_of(js.at(ch, "seq"))} records")
+    }
+}
+
+fn run_channel(c: fragment.cli.api.Client, j: bool, name: str, channel: str, after: i64, follow: bool) needs { fcli.All } fails { fcli.Error } {
+    if follow {
+        if j {
+            fail usage("--follow streams JSON lines; --json does not apply")
+        }
+        // the live socket takes a name in full (`todo--k3x9`)
+        let name = c.fragment(name)?
+        fragment.cli.watch.follow_channel(c, name, channel, after)?
+        return
+    }
+    let v: fragment.proto.ChannelPage = c.call_as(c.get("/api/f/$name/channels/$channel?after=$after")?)?
+    json_exit(j, v)?
+    for r in v.records {
+        os.line("${std.json.encode(r)}")
+    }
+}
+
+/// Where `fragment inbox` reads its token, before stdin.
+pub const INBOX_TOKEN_ENV: str = "FRAGMENT_INBOX_TOKEN"
+
+/// The header the inbox reads its token from (cell/src/fragment.rs).
+pub const INBOX_TOKEN_HEADER: str = "x-fragment-inbox-token"

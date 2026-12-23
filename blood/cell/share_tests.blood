@@ -1,0 +1,70 @@
+/// What of the sharing pages is read and said without the runtime:
+/// `blood test cell -k "share:"`.
+namespace fragment.cell.share
+
+test "share: a role as a sentence and as a menu say it" {
+    let roles: Vec<fragment.proto.Role> = [fragment.proto.Role.Owner, fragment.proto.Role.Editor, fragment.proto.Role.Viewer, fragment.proto.Role.Public]
+    assert roles.map({ r => role_phrase(r) }) == ["its owner", "an editor", "a viewer", "a viewer"]
+    assert roles.map({ r => role_name(r) }) == ["Owner", "Editor", "Viewer", "Anyone"]
+}
+
+test "share: an address as the link's field shows it" {
+    for (url, shown) in [
+        ("https://a--b.finite.test/", "a--b.finite.test"), ("https://a--b.finite.test/?view=x", "a--b.finite.test/?view=x"),
+        ("http://h:8790/x/", "h:8790/x"), ("a--b.finite.test", "a--b.finite.test"), ("https://h//", "h/"),
+    ] {
+        assert shown_url(url) == shown
+    }
+}
+
+test "share: only the first is replaced" {
+    assert replaced_once("a<main>b<main>", "<main>", "<m>") == "a<m>b<main>" && replaced_once("ab", "c", "d") == "ab" && replaced_once("a", "a", "aa") == "aa"
+}
+
+test "share: a form's fields, the last of a name kept" {
+    let f = form_fields(std.bytes.of_str("form=t&email=+a%40b.c+&role=editor&role=viewer&empty="))
+    assert field(f, "form") == "t" && field(f, "email") == "a@b.c" && field(f, "role") == "viewer" && field(f, "empty") == "" && field(f, "none") == ""
+    // a pasted no-break space goes as any other does
+    assert field(form_fields(std.bytes.of_str("email=%C2%A0a%40b.c%E3%80%80")), "email") == "a@b.c"
+}
+
+test "share: the role a form gives is a viewer's or an editor's" {
+    assert role_given(form_fields(std.bytes.of_str("role=viewer")))? == fragment.proto.Role.Viewer
+    assert role_given(form_fields(std.bytes.of_str("role=+editor+")))? == fragment.proto.Role.Editor
+    for not in ["role=owner", "role=public", "role=", "role=Editor", ""] {
+        assert (try role_given(form_fields(std.bytes.of_str(not)))) is .Err(e) && e.message() == "a role is viewer or editor"
+    }
+}
+
+test "share: the member a form names is an identity" {
+    let npub = "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+    assert member_named(form_fields(std.bytes.of_str("member=$npub")))? == npub
+    assert (try member_named(form_fields(std.bytes.of_str("member=%22x%22")))) is .Err(e) && e.message() == r#""\"x\"" is not a member"#
+    assert (try member_named(form_fields([]))) is .Err(e) && e.message() == r#""" is not a member"#
+}
+
+test "share: a fragment's label, and only a fragment's name" {
+    assert label("notes--pcij") == "notes" && label("notes") == "notes"
+    assert fragment_named("notes--pcij") == .Some("notes--pcij")
+    for not in ["", "..", "<b>", "notes/x", "Notes--pcij"] {
+        assert fragment_named(not).is_none()
+    }
+}
+
+test "share: someone as a sentence names them" {
+    let hex = "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e"
+    assert name_of(hex, .None) == fragment.core.npub.encode(hex) && name_of("anon:1", .None) == "anon:1"
+    assert name_of(hex, .Some(a_profile(fragment.proto.IdentityKind.Person, .Some("a@b.c"), .Some("n"), .Some("t")))) == "a@b.c"
+    assert name_of(hex, .Some(a_profile(fragment.proto.IdentityKind.Agent, .Some("a@b.c"), .Some("n"), .Some("t")))) == "t"
+    assert name_of(hex, .Some(a_profile(fragment.proto.IdentityKind.Agent, .Some("a@b.c"), .Some("n"), .None))) == "n"
+    assert name_of(hex, .Some(a_profile(fragment.proto.IdentityKind.Agent, .Some("a@b.c"), .None, .None))) == "a@b.c"
+    assert name_of("npub1x", .Some(a_profile(fragment.proto.IdentityKind.Person, .None, .Some("n"), .Some("t")))) == "npub1x"
+}
+
+priv fn a_profile(kind: fragment.proto.IdentityKind, move email: Option<str>, move name: Option<str>, move title: Option<str>) -> fragment.cell.registry.calls.Profile {
+    fragment.cell.registry.calls.Profile { kind, email, picture: .None, name, fragment: .None, title }
+}
+
+test "share: a hidden field's value is escaped" {
+    assert hidden("form", "a\"><script>") == "<input type=\"hidden\" name=\"form\" value=\"${fragment.cell.auth.esc("a\"><script>")}\">" && !hidden("form", "\"><script>").contains("<script>")
+}

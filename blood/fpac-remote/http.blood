@@ -1,0 +1,311 @@
+/// One HTTP/1.1 exchange over any stream: a request with a known-length
+/// body, then the answer's status, headers and body handed to a sink as it
+/// arrives (Content-Length or chunked). Bounded at every step. Written by
+/// hand rather than taken from a crate: about two hundred lines, no
+/// dependency, and the guest's binary stays static and small
+/// (docs/design.md, Dependencies).
+namespace fpac_remote.http
+
+/// What a stream says when it fails.
+pub struct IoError {
+    pub says: str,
+    /// A signal cut it short: the same read again may work.
+    pub interrupted: bool,
+}
+
+impl Show for IoError {
+    fn show(e: IoError, mut out: str) { out.push(e.says) }
+}
+
+/// The connection, and the clock its calls are timed by: what the Rust had
+/// from `std::net::TcpStream` and `std::time::Instant`. This package
+/// reaches no host itself, so a program that has sockets writes the one
+/// implementation, and the tests answer from memory.
+pub trait Stream {
+    /// Opens the connection to `host:port`, in place of any earlier one:
+    /// each read and write on it may block `limits.IO_MS_MAX` at most, and
+    /// it sends what it is given at once (no delay).
+    fn connect(mut me: Self, host: str, port: u16) fails { IoError }
+    /// Drops the connection, if there is one.
+    fn close(mut me: Self)
+    /// Some of the bytes that came, into `buf`: how many, 0 at the end.
+    fn read(mut me: Self, mut buf: [u8]) -> u64 fails { IoError }
+    fn write_all(mut me: Self, bytes: [u8]) fails { IoError }
+    fn flush(mut me: Self) fails { IoError }
+    /// Nanoseconds, on a clock that never goes back.
+    fn now(mut me: Self) -> u64
+}
+
+pub enum HttpError {
+    Io(IoError),
+    Closed,
+    Malformed(str),
+    TooBig(str),
+    Sink(str),
+}
+
+impl Show for HttpError {
+    fn show(e: HttpError, mut out: str) {
+        match e {
+            .Io(e) => out.push("the connection: $e"),
+            .Closed => out.push("the connection closed before the answer was whole"),
+            .Malformed(what) => out.push("a malformed answer: $what"),
+            .TooBig(what) => out.push("an answer past a limit: $what"),
+            .Sink(says) => out.push("the sink refused the body: $says"),
+        }
+    }
+}
+
+// Where an answer's body goes, chunk by chunk, with the answer's status
+// (the Rust's `BodySink`): `(u16, [u8]) -> Result<(), str>`. An `Err` stops
+// the read (the bytes failed a check).
+
+pub struct Request {
+    pub method: str,
+    pub path: str,
+    pub host: str,
+    pub headers: [(str, str)],
+    pub body: [u8],
+}
+
+pub struct Head {
+    pub status: u16,
+    /// Names lowercased.
+    pub headers: Vec<(str, str)>,
+    /// Whether the server will close the connection after this answer.
+    pub close: bool,
+}
+
+pub fn Head.header(me: Head, name: str) -> Option<str> {
+    for h in me.headers {
+        if h.0 == name {
+            return .Some(h.1.clone())
+        }
+    }
+    .None
+}
+
+/// When the answer's parts arrived, in nanoseconds from the moment the
+/// request began.
+@derive(Copy)
+pub struct Timing {
+    pub head: u64,
+    /// The first byte of the body (the head's time for an empty one).
+    pub first_byte: u64,
+    pub total: u64,
+    /// What the remote said its own store took (`server-timing: …;dur=<ms>`),
+    /// so a slow call can be put on the network or on the store.
+    pub server_ms: Option<f64>,
+}
+
+pub fn Timing.default() -> Timing {
+    Timing { head: 0, first_byte: 0, total: 0, server_ms: .None }
+}
+
+/// The read side: a fixed buffer, made once per connection.
+pub struct Conn<S> {
+    pub stream: S,
+    priv buf: Vec<u8>,
+    priv start: u64,
+    priv end: u64,
+}
+
+pub fn Conn.new<S: Stream>(move stream: S) -> Conn<S> {
+    Conn { stream, buf: Vec.zeroed_u8(fpac_remote.limits.READ_BUFFER_BYTES), start: 0, end: 0 }
+}
+
+/// Opens the stream (again), with nothing read of it yet.
+pub fn Conn.connect<S: Stream>(mut me: Conn<S>, host: str, port: u16) fails { IoError } {
+    me.start = 0
+    me.end = 0
+    me.stream.connect(host, port)?
+}
+
+priv fn Conn.fill<S: Stream>(mut me: Conn<S>) fails { HttpError } {
+    if me.start == me.end {
+        me.start = 0
+        me.end = 0
+    }
+    if me.end == me.buf.len() {
+        // compact: only the head's parse can get here with a full buffer
+        let kept = std.slice.to_vec(me.buf[me.start..me.end])
+        std.slice.copy_bytes(mut me.buf[..kept.len()], kept)
+        me.end = kept.len()
+        me.start = 0
+    }
+    // A signal may interrupt a read; it is read again (bounded: a
+    // hundred interruptions in a row is a bug, not a signal).
+    let tries = 0u64
+    let n = 0u64
+    loop {
+        match (try Stream.read(mut me.stream, mut me.buf[me.end..])) {
+            .Err(e) if e.interrupted && tries < 100 => tries += 1,
+            .Err(e) => fail HttpError.Io(e),
+            .Ok(some) => {
+                n = some
+                break
+            }
+        }
+    }
+    if n == 0 {
+        fail HttpError.Closed
+    }
+    me.end += n
+}
+
+/// Where the first CRLF of `b` is.
+priv fn crlf(b: [u8]) -> Option<u64> {
+    let at = 0u64
+    while at + 1 < b.len() {
+        if b[at] == '\r' && b[at + 1] == '\n' {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+/// One CRLF-terminated line, without its CRLF, at most `max` bytes.
+priv fn Conn.line<S: Stream>(mut me: Conn<S>, max: u64) -> str fails { HttpError } {
+    // Bounded: each pass reads more, and `max` stops it.
+    loop {
+        if crlf(me.buf[me.start..me.end]) is .Some(at) {
+            let s = std.bytes.to_str(me.buf[me.start..me.start + at]) catch { _ => fail HttpError.Malformed("a line that is not UTF-8") }
+            me.start += at + 2
+            return s
+        }
+        if me.end - me.start > max {
+            fail HttpError.TooBig("a line")
+        }
+        me.fill()?
+    }
+}
+
+/// Exactly `n` bytes to the sink.
+priv fn Conn.body<S: Stream>(mut me: Conn<S>, n: u64, status: u16, sink: (u16, [u8]) -> Result<(), str>, mut first: Option<u64>) fails { HttpError } {
+    let n = n
+    // Bounded by n, which each pass lowers.
+    while n > 0 {
+        if me.start == me.end {
+            me.fill()?
+        }
+        let take = std.num.min(me.end - me.start, n)
+        if first.is_none() {
+            first = .Some(me.stream.now())
+        }
+        if sink(status, me.buf[me.start..me.start + take]) is .Err(says) {
+            fail HttpError.Sink(says)
+        }
+        me.start += take
+        n -= take
+    }
+}
+
+/// Sends `req`, then reads the answer, its body to `sink` with the
+/// answer's status (so a sink can keep an error's text apart from an
+/// object's bytes). `body_max` bounds the body's bytes.
+pub fn Conn.exchange<S: Stream>(mut me: Conn<S>, req: Request, body_max: u64, sink: (u16, [u8]) -> Result<(), str>) -> (Head, Timing) fails { HttpError } {
+    // Bytes still here belong to no request: the peer sent more than
+    // its last answer said. The stream can't be trusted, so the call
+    // fails and the caller drops the connection.
+    if me.start != me.end {
+        fail HttpError.Malformed("bytes past the last answer")
+    }
+    let t0 = me.stream.now()
+    let head = "${req.method} ${req.path} HTTP/1.1\r\nhost: ${req.host}\r\ncontent-length: ${req.body.len()}\r\n"
+    for h in req.headers {
+        assert !h.0.contains("\r") && !h.0.contains("\n") && !h.0.contains(":") && !h.1.contains("\r") && !h.1.contains("\n") // a header we send is one line
+        head.push(h.0)
+        head.push(": ")
+        head.push(h.1)
+        head.push("\r\n")
+    }
+    head.push("\r\n")
+    me.stream.write_all(std.bytes.of_str(head)) catch { e => fail HttpError.Io(e) }
+    me.stream.write_all(req.body) catch { e => fail HttpError.Io(e) }
+    me.stream.flush() catch { e => fail HttpError.Io(e) }
+    let status_line = me.line(fpac_remote.limits.HEAD_BYTES_MAX)?
+    let (version, rest) = base.split_once(status_line, " ") ?? (status_line.clone(), "")
+    if !version.starts_with("HTTP/1.") {
+        fail HttpError.Malformed("the status line")
+    }
+    let (code, _) = base.split_once(rest, " ") ?? (rest.clone(), "")
+    let status = nums.read_u64(code) ?? fail HttpError.Malformed("the status")
+    if status > 65_535 {
+        fail HttpError.Malformed("the status")
+    }
+    let status = status.to_u16()
+    let headers: Vec<(str, str)> = []
+    let head_bytes = status_line.len()
+    loop {
+        let l = me.line(fpac_remote.limits.HEAD_BYTES_MAX)?
+        head_bytes += l.len() + 2
+        if head_bytes > fpac_remote.limits.HEAD_BYTES_MAX {
+            fail HttpError.TooBig("the head")
+        }
+        if l.is_empty() {
+            break
+        }
+        if headers.len() == fpac_remote.limits.HEADERS_MAX {
+            fail HttpError.TooBig("the headers")
+        }
+        let (n, v) = (base.split_once(l, ":") ?? fail HttpError.Malformed("a header"))
+        headers.push((std.text.ascii_lower_str(base.trim(n)), base.trim(v)))
+    }
+    let head_at = me.stream.now() - t0
+    let close = version == "HTTP/1.0" || headers.any({ h => h.0 == "connection" && std.text.eq_ignore_ascii_case(h.1, "close") })
+    let h = Head { status, headers, close }
+    let first: Option<u64> = .None
+    let chunked = h.header("transfer-encoding") is .Some(v) && std.text.eq_ignore_ascii_case(v, "chunked")
+    if req.method == "HEAD" || status == 204 || status == 304 {
+        // no body
+    } else if chunked {
+        let total = 0u64
+        // Bounded: body_max bounds the sum of the chunks.
+        loop {
+            let size_line = me.line(64)?
+            let size = ints.u64_radix(base.trim(before(size_line, ";")), 16) catch { _ => fail HttpError.Malformed("a chunk size") }
+            if size == 0 {
+                // trailers, then the blank line
+                while !me.line(fpac_remote.limits.HEAD_BYTES_MAX)?.is_empty() {}
+                break
+            }
+            total = (total.checked_add(size) ?? fail HttpError.TooBig("the body"))
+            if total > body_max {
+                fail HttpError.TooBig("the body")
+            }
+            me.body(size, status, { s, b => sink(s, b) }, mut first)?
+            if !me.line(2)?.is_empty() {
+                fail HttpError.Malformed("a chunk's end")
+            }
+        }
+    } else if h.header("content-length") is .Some(len) {
+        let len = nums.read_u64(len) ?? fail HttpError.Malformed("content-length")
+        if len > body_max {
+            fail HttpError.TooBig("the body")
+        }
+        me.body(len, status, { s, b => sink(s, b) }, mut first)?
+    } else {
+        fail HttpError.Malformed("a body with no length")
+    }
+    let total = me.stream.now() - t0
+    let first_byte = if first is .Some(f) { f - t0 } else { head_at }
+    let server_ms = dur_of(h.header("server-timing") ?? "")
+    (h, Timing { head: head_at, first_byte, total, server_ms })
+}
+
+/// `s` up to the first `sep`, or all of it.
+priv fn before(s: str, sep: str) -> str {
+    let (a, _) = base.split_once(s, sep) ?? return s.clone()
+    a
+}
+
+/// The `dur=` of a `server-timing` header, in ms.
+priv fn dur_of(v: str) -> Option<f64> {
+    for p in v.split(";") {
+        if (try std.text.strip_prefix(base.trim(p), "dur=")) is .Ok(d) {
+            return (try std.num.parse_f64(d)).ok()
+        }
+    }
+    .None
+}

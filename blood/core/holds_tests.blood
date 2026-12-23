@@ -1,0 +1,200 @@
+/// What the Rust asserts as it compiles (`const _: () = assert!(…)`) is a const
+/// here, `HOLDS_1` on, beside what it is about. Blood looks at a const only when
+/// something names it: these tests do, and are refused when one does not hold.
+/// Written by core/port/holds.py.
+namespace fragment.core.card.limits
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+    let _ = HOLDS_3
+    let _ = HOLDS_4
+}
+
+namespace fragment.core.cli_code
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+    let _ = HOLDS_3
+}
+
+namespace fragment.core.computer.clean
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.core.computer.compact
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.core.computer.disk
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+    let _ = HOLDS_3
+}
+
+namespace fragment.core.computer.egress
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.core.computer.fpac
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+}
+
+namespace fragment.core.computer.held
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.core.computer.limits
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_10
+    let _ = HOLDS_11
+    let _ = HOLDS_12
+    let _ = HOLDS_13
+    let _ = HOLDS_14
+    let _ = HOLDS_15
+    let _ = HOLDS_16
+    let _ = HOLDS_17
+    let _ = HOLDS_18
+    let _ = HOLDS_19
+    let _ = HOLDS_2
+    let _ = HOLDS_20
+    let _ = HOLDS_3
+    let _ = HOLDS_4
+    let _ = HOLDS_5
+    let _ = HOLDS_6
+    let _ = HOLDS_7
+    let _ = HOLDS_8
+    let _ = HOLDS_9
+}
+
+namespace fragment.core.computer.moving
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.core.decide
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+    let _ = HOLDS_3
+}
+
+namespace fragment.core.export.limits
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+    let _ = HOLDS_3
+    let _ = HOLDS_4
+}
+
+namespace fragment.core.glance
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+}
+
+namespace fragment.core.ledger
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+}
+
+namespace fragment.core.ledger.gate
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.core.ledger.quote
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.core.ledger.uses
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.core.levers
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+    let _ = HOLDS_3
+}
+
+namespace fragment.core.live
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+}
+
+namespace fragment.core.models
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+    let _ = HOLDS_3
+}
+
+namespace fragment.core.own_signin
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+}
+
+namespace fragment.core.permit
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.core.price.defaults
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}
+
+namespace fragment.core.price.limits
+
+test "its limits hold together" {
+    let _ = HOLDS_2
+}
+
+namespace fragment.core.session
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+}
+
+namespace fragment.core.wipe
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+}

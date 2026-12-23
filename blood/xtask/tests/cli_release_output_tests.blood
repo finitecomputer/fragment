@@ -1,0 +1,87 @@
+/// Exercise the actual record command with stdout redirected exactly as
+/// release.yml does. gh's successful edit prints a URL, not key=value.
+namespace fragment.xtask.tests
+
+priv const FAKE_GIT: str = r#"#!/bin/sh
+set -eu
+case "$1" in
+  status) ;;
+  ls-tree) cat "$FAKE_GH_DIR/tree" ;;
+  *) exit 23 ;;
+esac
+"#
+
+priv const FAKE_GH: str = r#"#!/bin/sh
+set -eu
+printf '%s\n' "$1 $2" >> "$FAKE_GH_DIR/calls"
+case "$1 $2" in
+  'api repos/finitecomputer/fragment/releases/tags/v0.15.1')
+    if [ -f "$FAKE_GH_DIR/edited" ]; then
+      cat "$FAKE_GH_DIR/marked.json"
+    elif [ "$FAKE_GH_CASE" = repair ] || [ "$FAKE_GH_CASE" = repair-fails ]; then
+      if [ -f "$FAKE_GH_DIR/uploaded" ]; then cat "$FAKE_GH_DIR/fresh.json"; else cat "$FAKE_GH_DIR/partial.json"; fi
+    elif [ "$FAKE_GH_CASE" = existing ]; then cat "$FAKE_GH_DIR/marked.json"
+    else cat "$FAKE_GH_DIR/fresh.json"; fi ;;
+  'release edit')
+    test "$6" = --notes-file
+    grep -q 'fragment-cli-inputs:' "$7"
+    touch "$FAKE_GH_DIR/edited"
+    printf '%s\n' 'https://github.com/finitecomputer/fragment/releases/tag/v0.15.1' ;;
+  'release upload')
+    printf '%s\n' 'Uploaded fragment-Linux-x86_64.tar.gz'
+    if [ "$FAKE_GH_CASE" = repair-fails ]; then echo 'fake upload failure' >&2; exit 1; fi
+    touch "$FAKE_GH_DIR/uploaded" ;;
+  *) echo 'unexpected gh invocation' >&2; exit 24 ;;
+esac
+"#
+
+priv fn said(calls: str, what: str) -> u64 {
+    seq.keep(calls.lines(), { l => l == what }).len()
+}
+
+@timeout(ms: 600000)
+test "record stdout is an actions output file for fresh existing and repaired releases" {
+    provide { task.Host } {
+        let dir = scratch("cli-release-output")
+        // A fixed committed input tree lets this command-level test run even
+        // while CLI sources are being edited. Git hashing has its own tests.
+        let tree = "100644 blob 1234567890123456789012345678901234567890\tcli/main.rs\0"
+        base.sure((try sh.write_text(paths.join(dir, "tree"), tree)), "the tree")
+        let key = fragment.core.blob.sha256_hex(std.bytes.of_str(tree))
+        executable(paths.join(dir, "git"), FAKE_GIT)
+        executable(paths.join(dir, "gh"), FAKE_GH)
+        let assets = seq.map(["Darwin-arm64", "Darwin-x86_64", "Linux-x86_64", "Linux-aarch64"], { a => js.obj([("name", js.text("fragment-$a.tar.gz")), ("size", js.of(123u64)), ("state", js.text("uploaded"))]) })
+        let release = js.obj([("tag_name", js.text("v0.15.1")), ("draft", js.yes(false)), ("prerelease", js.yes(false)), ("published_at", js.text("2026-10-30")), ("body", js.text("Notes")), ("assets", js.list(assets.clone()))])
+        base.sure((try sh.write_text(paths.join(dir, "fresh.json"), release.encode())), "fresh")
+        let partial = release.clone()
+        js.put(mut partial, "assets", js.list([assets[0].clone(), assets[1].clone(), assets[3].clone()]))
+        base.sure((try sh.write_text(paths.join(dir, "partial.json"), partial.encode())), "partial")
+        let marked = release.clone()
+        js.put(mut marked, "body", js.text("Notes\n\n<!-- fragment-cli-inputs:$key -->\n"))
+        base.sure((try sh.write_text(paths.join(dir, "marked.json"), marked.encode())), "marked")
+        let path = "$dir:${os.env("PATH") ?? ""}"
+        for case in ["fresh", "existing", "repair", "repair-fails"] {
+            for state in ["edited", "uploaded", "calls"] { let _ = try sh.remove_file(paths.join(dir, state)) }
+            let output_file = paths.join(dir, "GITHUB_OUTPUT")
+            // its stdout is the file, as the workflow's shell opens it
+            let command = proc.Command.new("/bin/sh").args(["-c", "exec \"$$0\" cli-release record v0.15.1 > \"$$GITHUB_OUTPUT\"", program()])
+                .env("PATH", path).env("FAKE_GH_DIR", dir).env("FAKE_GH_CASE", case)
+                .env("GITHUB_REPOSITORY", "finitecomputer/fragment").env("GITHUB_OUTPUT", output_file)
+            let out = base.sure((try sh.output(command)), "xtask runs")
+            let output = base.sure((try sh.read_text(output_file)), "the output file")
+            let calls = base.sure((try sh.read_text(paths.join(dir, "calls"))), "the calls")
+            assert output.lines().all({ l => l == "version=0.15.1" }) // invalid Actions output for {case}: {output:?}
+            if case == "repair-fails" {
+                assert !out.status.success()
+                assert output.is_empty() // a failed upload must advertise no version
+                assert sh.text(out.stderr).contains("fake upload failure")
+            } else {
+                assert out.status.success() // {case}: {stderr}
+                assert output == "version=0.15.1\n" // {case}
+            }
+            assert said(calls, "release upload") == if case.starts_with("repair") { 1 } else { 0 }
+            assert said(calls, "release edit") == if case == "fresh" || case == "repair" { 1 } else { 0 }
+        }
+        base.sure((try sh.remove_dir_all(dir)), "removed")
+    }
+}

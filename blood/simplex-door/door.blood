@@ -1,0 +1,321 @@
+/// The runner's one peer: its door (the Durable Object that runs its
+/// container), at `DOOR_API` (`http://door.fragment.internal`, the
+/// container's egress intercepted to its own door). Plain HTTP/1.1, each
+/// call carrying this start's generation (`GENERATION_HEADER`), which the
+/// door fences its saves by.
+///
+/// - `GET /save`: a life begins: the generation it is given
+///   (`LIFE_HEADER`, every later call's), the save it restores
+///   (`SAVE_HEADER`, named back exactly), `MARK_HEADER` the door's newest
+///   mark, and `BEHIND_HEADER: 1` when the save's mark is older than it;
+///   204, none (a new door); 410, none left though it saved (the runner
+///   ends, never a new profile); 409, a newer start runs.
+/// - `PUT /save?seq=<n>`: a save, `MARK_HEADER` the newest effect it holds;
+///   409 when a newer generation runs (this runner then ends).
+/// - `POST /deliver`: one of its owner's messages (`Delivery`), taken with a
+///   2xx whose `MARK_HEADER` numbers it as an effect.
+/// - `PUT /file/<sha256>`: a file its owner sent, received whole, for a
+///   delivery to name (`File`); 503 while the door holds as many as it may
+///   (given again later). `GET /file/<sha256>`: a file of a reply's, which
+///   its connector gave the door.
+/// - `GET /relay?host=&port=`: a WebSocket to one of SimpleX's XFTP
+///   servers, its bytes untouched both ways (the core's file traffic, which
+///   a container cannot send itself: socks.rs in the bridge).
+/// - `POST /unreadable {save, why}`: the save given will not restore (its
+///   bytes, never this container's disk); the runner then ends (exit 2)
+///   and its door starts it from an older one.
+///
+/// Every body either way, asked or answered, names its SHA-256
+/// (`SHA_HEADER`) as its producer hashed it, and is checked before it is
+/// used or kept (`whole`; FIN-775: Cloudflare damaged two of about a dozen
+/// copies between a container and its Worker). The door's bucket keeps a
+/// save or a file only as its digest says; this runner uses an answer (a
+/// restore's save, a file, any other) only as its digest says; the door
+/// refuses a body damaged on its way with 422 and uses this runner's
+/// answers only as theirs say. Damage either way is asked again, as a call
+/// that was not answered, never taken as a bad original: a save that will
+/// not restore is so only once its bytes are the ones that were saved.
+///
+/// An effect is what moves a ratchet past a save: a send the door asked
+/// for, or a message delivered. The door numbers each (its mark) as it
+/// asks or takes it, so it knows a save is behind with no clock: a save's
+/// mark is the newest the runner knew committed in it (main.rs, "marks").
+namespace fragment.simplex_door.door
+
+pub const GENERATION_HEADER: str = "x-door-generation"
+pub const MARK_HEADER: str = "x-door-mark"
+pub const BEHIND_HEADER: str = "x-door-behind"
+pub const LIFE_HEADER: str = "x-door-life"
+pub const SAVE_HEADER: str = "x-door-save"
+/// A body's SHA-256, lowercase hex, either way (cell/door-rules.mjs
+/// `FILE_SHA_HEADER`).
+pub const SHA_HEADER: str = "x-door-sha256"
+
+/// Whether `bytes` are what the SHA-256 a body named (`named`) says: the
+/// one check every body between this runner and its door passes, either
+/// way, before it is used.
+pub fn whole(bytes: [u8], named: Option<str>) -> bool {
+    named == .Some(fragment.simplex_door.files.sha256_hex(bytes))
+}
+/// One call's wait for its whole answer.
+priv const CALL_MS_MAX: u64 = 30_000
+/// A packed save is smaller than what it unpacks to (gzip never grows it by
+/// more than its framing): an answer past this is no save.
+priv const ANSWER_MAX_BYTES: u64 = fragment.bridge.simplex.save.UNPACKED_MAX_BYTES + 64 * 1024
+
+@derive(Eq)
+pub enum DoorError {
+    /// It did not answer (connect, a timeout, a cut answer), or what came
+    /// either way came damaged: asked again.
+    Transport(str),
+    /// It answered what this runner does not ask for, or refused.
+    Answer { status: u16, body: str },
+}
+
+impl Show for DoorError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Transport(e) => out.push("the door did not answer: $e"),
+            .Answer { status, body } => out.push("the door answered $status: $body"),
+        }
+    }
+}
+
+/// What a start restores, and the generation its life is given
+/// (`LIFE_HEADER`): every call after carries that one.
+@derive(Eq)
+pub enum Restore {
+    /// No save: a new door.
+    None { life: u64 },
+    /// `save` named as its door named it, to name it back if it will not
+    /// restore.
+    Save { packed: Vec<u8>, mark: u64, behind: bool, save: str, life: u64 },
+    /// It saved, and no save of it restores: it never starts as a new door.
+    Exhausted,
+    /// A newer start runs: this one ends.
+    Superseded,
+}
+
+/// A save's answer.
+@derive(Copy, Eq)
+pub enum Saved {
+    Taken,
+    /// A newer generation runs: this one must end, and never save again.
+    Superseded,
+}
+
+/// One message for the connector's chat, flat. Its `id` is its sender's
+/// (`itemSharedMsgId`): the same however often it is delivered, which the
+/// door dedupes by.
+@derive(std.Json)
+pub struct Delivery {
+    pub id: str,
+    /// `text`, `image`, `voice`, `file`, `link`, …: any but text's text is
+    /// its caption.
+    pub kind: str,
+    /// Its text, and a note of a file it carried that did not come.
+    pub text: str,
+    /// When its sender sent it, as the core wrote it.
+    pub at: str,
+    /// The file it carries, which the door holds (`PUT /file`).
+    pub file: Option<File>,
+}
+
+/// A file the door holds, by its SHA-256: one its owner sent, or one of a
+/// reply's (as its connector names it).
+@derive(Eq, std.Json)
+pub struct File {
+    pub sha256: str,
+    pub name: str,
+    @std.Json(rename: "type")
+    pub media_type: str,
+    pub size: u64,
+}
+
+@derive(std.Json)
+priv struct Unreadable {
+    save: str,
+    why: str,
+}
+
+/// One answer of the door's, read.
+priv struct Answer {
+    status: u16,
+    mark: Option<u64> = .None,
+    behind: Option<bool> = .None,
+    life: Option<u64> = .None,
+    save: Option<str> = .None,
+    body: Vec<u8> = [],
+}
+
+/// `i`, carrying `file`, or with `note` (why its file did not come).
+pub fn Delivery.of(i: fragment.bridge.simplex.link.Inbound, file: Option<File>, note: Option<str>) -> Delivery {
+    let text = match note {
+        .Some(n) if base.trim(i.text).is_empty() => n.clone(),
+        .Some(n) => "${base.trim_right(i.text)}\n\n$n",
+        .None => i.text.clone(),
+    }
+    Delivery { id: i.id.clone(), kind: i.kind.clone(), text, at: i.at.clone(), file: file.clone() }
+}
+
+/// Rust's clone of a door is `share`: each holder lets its own go (`free`).
+pub struct Door {
+    priv base: fragment.bridge.net.Base,
+    priv generation: u64,
+    priv client: http.Client,
+}
+
+pub fn Door.new(url: str, generation: u64) -> Door fails { base.Oops } {
+    assert generation > 0 // a start has a generation
+    let base = fragment.bridge.net.Base.parse(url)?
+    let client = http.Client.new(http.Options { connect_ns: .Some(os.ms(CALL_MS_MAX)), bare: true, idle_ns: os.secs(30) })
+    Door { base, generation, client: move client }
+}
+
+pub fn Door.share(me: Door) -> Door {
+    Door { base: me.base.clone(), generation: me.generation, client: me.client.share() }
+}
+
+pub fn Door.free(move me: Door) needs { bridge.All } {
+    let Door { base: _, generation: _, client } = move me
+    client.free()
+}
+
+/// This door's calls as a life of generation `life` (its restore's).
+pub fn Door.living(me: Door, life: u64) -> Door {
+    assert life > 0 // a life has a generation
+    Door { base: me.base.clone(), generation: life, client: me.client.share() }
+}
+
+/// One call: its status, its mark (when it names one), the life and the
+/// save it names, and its body.
+priv fn Door.call(me: Door, method: str, path: str, headers: [(str, str)], body: Option<[u8]>) -> Answer needs { bridge.All } fails { DoorError } {
+    let req = http.ask(method, me.base.url(path)).header(GENERATION_HEADER, "${me.generation}")
+    for (k, v) in headers {
+        req = req.header(k, v)
+    }
+    // a GET carries no body, and so no length: a `content-length: 0` on
+    // one made the door's egress throw (a `Request` with a body on a
+    // GET), and the first hosted door sat 510 s restoring (the spike)
+    if body is .Some(b) {
+        req = req.header(SHA_HEADER, fragment.simplex_door.files.sha256_hex(b)).with(b)
+    }
+    let res = me.client.send(req.timeout(os.ms(CALL_MS_MAX))) catch { e => fail unanswered(path, e) }
+    let read = try answered(mut res, path)
+    res.free()
+    read?
+}
+
+/// Why a call had no answer.
+priv fn unanswered(path: str, e: http.Error) -> DoorError {
+    if e.is_timeout() { DoorError.Transport("$path: no answer in $CALL_MS_MAX ms") } else { DoorError.Transport("$e") }
+}
+
+/// A number a header names, when it is there.
+priv fn number(headers: http.Headers, name: str, status: u16) -> Option<u64> fails { DoorError } {
+    match headers.get(name) {
+        .Some(m) => .Some(ints.u64_radix(m, 10) catch { _ => fail DoorError.Answer { status, body: "$name that is no number: ${base.quoted(m)}" } }),
+        .None => .None,
+    }
+}
+
+/// An answer read whole and checked, as `call` gives it.
+priv fn answered(mut res: http.Answer, path: str) -> Answer needs { bridge.All } fails { DoorError } {
+    let status = res.status
+    // a fence is its status alone: taken from the head, whatever its
+    // body does (one cut short or stalled must never read as a
+    // failure to retry: the runner ends at once)
+    if status == 409 || status == 410 {
+        return Answer { status }
+    }
+    let (mark, life) = (number(res.headers, MARK_HEADER, status)?, number(res.headers, LIFE_HEADER, status)?)
+    let behind = res.headers.get(BEHIND_HEADER).map({ move b => b == "1" })
+    let (save, sha) = (res.headers.get(SAVE_HEADER), res.headers.get(SHA_HEADER))
+    let body = res.body(ANSWER_MAX_BYTES) catch { e => fail unanswered(path, e) }
+    // its door found this call's body damaged on its way, and took
+    // nothing; or its answer is not the bytes it names
+    if status == 422 {
+        fail DoorError.Transport("$path: the door found it damaged on its way: ${fragment.bridge.simplex.wire.cut(std.text.from_utf8_lossy(body), 200)}")
+    }
+    if !whole(body, sha) {
+        fail DoorError.Transport("$path: its answer is not the ${body.len()} bytes its SHA-256 names, or names none: damaged on its way")
+    }
+    Answer { status, mark, behind, life, save, body }
+}
+
+priv fn Answer.refused(a: Answer) -> DoorError {
+    DoorError.Answer { status: a.status, body: fragment.bridge.simplex.wire.cut(std.text.from_utf8_lossy(a.body), 300).clone() }
+}
+
+priv fn Answer.missing(a: Answer, what: str) -> DoorError {
+    DoorError.Answer { status: a.status, body: "a restore's answer with no $what" }
+}
+
+priv fn Answer.taken(a: Answer) -> bool {
+    a.status >= 200 && a.status < 300
+}
+
+pub fn Door.restore(me: Door) -> Restore needs { bridge.All } fails { DoorError } {
+    let a = me.call("GET", "/save", [], .None)?
+    match a.status {
+        204 => Restore.None { life: (a.life ?? fail a.missing("life")) },
+        200 => {
+            // checked whole (`call`), as every answer is
+            let mark = (a.mark ?? fail a.missing("mark"))
+            let save = (a.save.clone() ?? fail a.missing("save"))
+            let life = (a.life ?? fail a.missing("life"))
+            Restore.Save { packed: a.body, mark, behind: (a.behind ?? false), save, life }
+        }
+        410 => Restore.Exhausted,
+        409 => Restore.Superseded,
+        _ => fail a.refused(),
+    }
+}
+
+pub fn Door.save(me: Door, seq: u64, mark: u64, packed: [u8]) -> Saved needs { bridge.All } fails { DoorError } {
+    assert seq > 0 // a save is numbered from 1 in each start
+    let a = me.call("PUT", "/save?seq=$seq", [("content-type", "application/octet-stream"), (MARK_HEADER, "$mark")], .Some(packed))?
+    match a.status {
+        200 => Saved.Taken,
+        409 => Saved.Superseded,
+        _ => fail a.refused(),
+    }
+}
+
+/// The save this start was given will not restore (it then ends, exit
+/// 2): its door gives it no start again. Best effort: a door that does
+/// not hear it gives the same save again, and is told again.
+pub fn Door.unreadable(me: Door, save: str, why: str) needs { bridge.All } {
+    let body = js.bytes_of(Unreadable { save: save.clone(), why: why.clone() })
+    let _ = try me.call("POST", "/unreadable", [("content-type", "application/json")], .Some(body))
+}
+
+/// A file its owner sent, whole, its type as its message says: held by
+/// the door once this answers.
+pub fn Door.put_file(me: Door, sha256: str, media_type: str, bytes: [u8]) needs { bridge.All } fails { DoorError } {
+    let a = me.call("PUT", "/file/$sha256", [("content-type", media_type.clone())], .Some(bytes))?
+    if !a.taken() { fail a.refused() }
+}
+
+/// A file of a reply's that the door holds, whole.
+pub fn Door.file(me: Door, sha256: str) -> Vec<u8> needs { bridge.All } fails { DoorError } {
+    let a = me.call("GET", "/file/$sha256", [], .None)?
+    if a.status != 200 { fail a.refused() }
+    a.body
+}
+
+/// An XFTP relay to `host` (a name of letters, digits, `.` and `-`) on
+/// `port`, through its door (`GET /relay`, a WebSocket).
+pub fn Door.relay(me: Door, host: str, port: u16) -> wsock.Socket needs { bridge.All } fails { base.Oops } {
+    if host.is_empty() || !std.bytes.of_str(host).all({ b => std.text.is_ascii_alnum(b) || b == '.' || b == '-' }) {
+        fail base.oops("${fragment.bridge.simplex.wire.cut(host, 64)} is no host a relay names")
+    }
+    fragment.bridge.net.connect_ws(me.base, "/relay?host=$host&port=$port", [(GENERATION_HEADER, "${me.generation}")])?
+}
+
+/// One message delivered: its mark, the door's number for it.
+pub fn Door.deliver(me: Door, d: Delivery) -> u64 needs { bridge.All } fails { DoorError } {
+    let a = me.call("POST", "/deliver", [("content-type", "application/json")], .Some(js.bytes_of(d)))?
+    if !a.taken() { fail a.refused() }
+    (a.mark ?? fail DoorError.Answer { status: a.status, body: "a delivery taken with no mark" })
+}

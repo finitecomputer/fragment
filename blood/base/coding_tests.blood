@@ -1,0 +1,114 @@
+namespace base
+
+// What the Rust printed, run over the same values.
+test "whole numbers are padded and said in a radix as Rust does" {
+    assert fmt(7u64, "02") == "07"
+    assert fmt(123u64, "02") == "123"
+    assert fmt(-5i64, "04") == "-005"
+    assert fmt(5u64, "4") == "   5"
+    assert fmt(255u8, "02x") == "ff"
+    assert fmt(10u8, "02X") == "0A"
+    assert fmt(0u64, "x") == "0"
+    assert fmt(420u32, "06o") == "000644"
+    assert fmt(1u64, "064x").len() == 64
+    assert fmt(9u64, "") == "9"
+}
+
+test "fixed writes one to three places as rust does" {
+    assert fixed(1.375, 2) == "1.38"
+    assert fixed(2.5, 3) == "2.500"
+    assert fixed(0.0005, 3) == "0.001"
+    assert fixed(0.0625, 3) == "0.062"
+    assert fixed(0.1875, 3) == "0.188"
+    assert fixed(1e-20, 3) == "0.000"
+    assert padded(fixed(2.5, 3), 6) == "02.500"
+    assert padded(fixed(123.0, 3), 6) == "123.000"
+}
+
+test "tenths round the exact value, a tie to even" {
+    assert tenths(0.0) == "0.0"
+    assert tenths(0.25) == "0.2"
+    assert tenths(0.35) == "0.3"
+    assert tenths(0.75) == "0.8"
+    assert tenths(1.05) == "1.1"
+    assert tenths(1023.95) == "1024.0"
+    assert tenths(0.05) == "0.1"
+    assert tenths(1e-20) == "0.0"
+    assert tenths(2251799813685247.5) == "2251799813685247.5"
+    assert tenths(9007199254740991.0) == "9007199254740991.0"
+}
+
+test "control characters are Rust's" {
+    for c in [0u32, 31, 127, 159] { assert is_control(std.text.Char(c)) }
+    for c in [32u32, 126, 160, 0x2028] { assert !is_control(std.text.Char(c)) }
+}
+
+namespace base64
+
+priv fn says(text: str) -> str {
+    match (try decode(text)) {
+        .Ok(_) => "ok",
+        .Err(e) => e.says,
+    }
+}
+
+priv fn says_url(text: str) -> str {
+    match (try decode_url(text)) {
+        .Ok(_) => "ok",
+        .Err(e) => e.says,
+    }
+}
+
+test "base64 goes there and back" {
+    let bytes: Vec<u8> = [0xFB, 0xFF, 0xBF, 0x00, 0x10]
+    for n in 0..bytes.len() + 1 {
+        let some = bytes[0..n]
+        assert decode(encode(some))? == some.to_vec()
+        assert decode_url(encode_url(some))? == some.to_vec()
+    }
+    assert encode(bytes) == "+/+/ABA="
+    assert encode_bare(bytes) == "+/+/ABA"
+    assert encode_url(bytes) == "-_-_ABA"
+}
+
+// What the crate (0.22) said to each of these.
+test "base64 refuses in the crate's words" {
+    assert says("") == "ok"
+    assert says("QUJD\n") == "Invalid symbol 10, offset 4."
+    assert says("QUJDQ") == "Invalid input length: 5"
+    assert says("QQ") == "Invalid padding"
+    assert says("QQ=") == "Invalid padding"
+    assert says("QQ==") == "ok"
+    assert says("QR==") == "Invalid last symbol 82, offset 1."
+    assert says("Q===") == "Invalid symbol 61, offset 1."
+    assert says("QQ=Q") == "Invalid symbol 61, offset 2."
+    assert says("QQ==QUJD") == "Invalid symbol 61, offset 2."
+    assert says("QU-D") == "Invalid symbol 45, offset 2."
+    assert says("QUJD=") == "Invalid symbol 61, offset 4."
+    assert says_url("QQ==") == "Invalid padding"
+    assert says_url("QQ") == "ok"
+    assert says_url("QU+D") == "Invalid symbol 43, offset 2."
+}
+
+namespace forms
+
+test "every ASCII byte is escaped or kept as the crate does" {
+    let all: Vec<u8> = []
+    for b in 0u8..128 { all.push(b) }
+    assert escape(std.text.from_utf8_lossy(all)) == "%00%01%02%03%04%05%06%07%08%09%0A%0B%0C%0D%0E%0F%10%11%12%13%14%15%16%17%18%19%1A%1B%1C%1D%1E%1F+%21%22%23%24%25%26%27%28%29*%2B%2C-.%2F0123456789%3A%3B%3C%3D%3E%3F%40ABCDEFGHIJKLMNOPQRSTUVWXYZ%5B%5C%5D%5E_%60abcdefghijklmnopqrstuvwxyz%7B%7C%7D%7E%7F"
+}
+
+test "a form is written as the crate writes it" {
+    assert new().pair("a b", "1&2=3").pair("é", "*-._~").finish() == "a+b=1%262%3D3&%C3%A9=*-._%7E"
+    let f = new()
+    f.add("k", "")
+    assert f.finish() == "k="
+    assert escape("a/b c+d") == "a%2Fb+c%2Bd"
+}
+
+test "a form is read as the crate reads it, refusing nothing" {
+    let read = pairs(std.bytes.of_str("a=1&&b=x+y%20z&c&=v&d=%zz%4&e=%FF&f=a=b"))
+    let want: Vec<(str, str)> = [("a", "1"), ("b", "x y z"), ("c", ""), ("", "v"), ("d", "%zz%4"), ("e", "\u{FFFD}"), ("f", "a=b")]
+    assert read == want
+    assert pairs(std.bytes.of_str("")).is_empty()
+}

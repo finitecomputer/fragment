@@ -1,0 +1,160 @@
+/// Push, pull and mirror, and how a deletion travels in each.
+namespace fragment.cli.sync.tests.modes
+
+test "mirror pushes and pulls" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("site/remote-only.txt", b"r".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("mirror")
+            files.write(paths.join(dir, "local-only.txt"), b"l")?
+            let report = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert report.pushed == ["local-only.txt"]
+            assert report.pulled == ["site/remote-only.txt"]
+            assert files.read(paths.join(dir, "site/remote-only.txt"))? == b"r"
+            assert mock.file_at("t--k3x9", "main", "local-only.txt").is_some()
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+test "live is pulled not main" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.txt", b"a1".to_vec()), ("gone.txt", b"g".to_vec())])
+            mock.set_branch("t--k3x9", "live", base.must(mock.branch("t--k3x9", "main"), "main"))
+            let _ = mock.external_commit("t--k3x9", "main", [("a.txt", .Some(b"a2".to_vec())), ("new.txt", .Some(b"n".to_vec()))], "not deployed")
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("live")
+            let live = fragment.cli.sync.SyncOptions { live: true, prune: true, ..fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull) }
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, live)?
+            assert (files.read(paths.join(dir, "a.txt"))?, files.exists(paths.join(dir, "new.txt"))) == (b"a1".clone(), false) // live's files, not main's
+            files.write(paths.join(dir, "local.txt"), b"l")?
+            // a deploy moves live: the next pull brings it, deletions included, and pushes nothing
+            let _ = mock.external_commit("t--k3x9", "main", [("gone.txt", .None)], "remove")
+            mock.set_branch("t--k3x9", "live", base.must(mock.branch("t--k3x9", "main"), "main"))
+            let report = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, live)?
+            assert (files.read(paths.join(dir, "a.txt"))?, files.exists(paths.join(dir, "new.txt")), files.exists(paths.join(dir, "gone.txt"))) == (b"a2".clone(), true, false)
+            assert report.pushed.is_empty() && mock.file_at("t--k3x9", "main", "local.txt").is_none()
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+test "deletion pushes and propagates back" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("gone.txt", b"g".to_vec()), ("kept.txt", b"k".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("delete")
+            // first pass: adopt both files locally
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            // delete one locally, push the deletion
+            files.remove_file(paths.join(dir, "gone.txt"))?
+            let report = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Push))?
+            assert report.deleted_remote == ["gone.txt"]
+            assert mock.file_at("t--k3x9", "main", "gone.txt").is_none()
+            assert mock.file_at("t--k3x9", "main", "kept.txt").is_some()
+            // a second folder (fresh state) pulling sees the deletion
+            let dir2 = fragment.cli.sync.tests.tmpdir("delete-other")
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir2, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            assert files.exists(paths.join(dir2, "kept.txt"))
+            assert !files.exists(paths.join(dir2, "gone.txt")) // pull of an empty path must not create it
+            let _ = try files.remove_dir_all(dir)
+            let _ = try files.remove_dir_all(dir2)
+        })
+    }
+}
+
+test "remote deletion propagates in mirror" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("gone.txt", b"g".to_vec()), ("kept.txt", b"k".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            // two folders adopt both files
+            let dir = fragment.cli.sync.tests.tmpdir("rdelete")
+            let dir2 = fragment.cli.sync.tests.tmpdir("rdelete-other")
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            // dir2 pulls, deletes gone.txt, pushes the deletion
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir2, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            files.remove_file(paths.join(dir2, "gone.txt"))?
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir2, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Push))?
+            // mirror folder: local untouched → deletion propagates locally
+            let report = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert report.deleted_local == ["gone.txt"]
+            assert !files.exists(paths.join(dir, "gone.txt"))
+            let _ = try files.remove_dir_all(dir)
+            let _ = try files.remove_dir_all(dir2)
+        })
+    }
+}
+
+test "withheld deletion still applies on a later prune pass" {
+    provide { fcli.Host } {
+        // pull without --prune withholds; the FOLLOWING pass with --prune
+        // must apply it — dropping the state row on withhold made the
+        // deletion unknowable (e2e: filesync modes sequence)
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("gone.txt", b"g".to_vec()), ("kept.txt", b"k".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("prune-late")
+            let other = fragment.cli.sync.tests.tmpdir("prune-late-other")
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", other, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            files.remove_file(paths.join(other, "gone.txt"))?
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", other, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Push))?
+            // withhold first
+            let withheld = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            assert withheld.withheld_deletions == ["gone.txt"]
+            assert files.exists(paths.join(dir, "gone.txt"))
+            // then apply
+            let report = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.SyncOptions { prune: true, ..fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull) })?
+            assert report.deleted_local == ["gone.txt"]
+            assert !files.exists(paths.join(dir, "gone.txt"))
+            assert files.exists(paths.join(dir, "kept.txt"))
+            let _ = try files.remove_dir_all(dir)
+            let _ = try files.remove_dir_all(other)
+        })
+    }
+}
+
+test "mass deletion guard blocks push" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a", b"1".to_vec()), ("b", b".to_vec()2"), ("c", b"3".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("guard")
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            // wipe the folder locally: full-wipe rule trips (3 known, 3 pending)
+            files.remove_file(paths.join(dir, "a"))?
+            files.remove_file(paths.join(dir, "b"))?
+            files.remove_file(paths.join(dir, "c"))?
+            let report = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Push))?
+            assert report.mass_delete_guard.is_some()
+            assert report.exit_code() == 4
+            assert mock.file_at("t--k3x9", "main", "a").is_some() // nothing deleted while guarded
+            // override applies it
+            let report = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.SyncOptions { apply_mass_delete: true, ..fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Push) })?
+            assert report.deleted_remote.len() == 3
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+test "wiped folder in pull mode re downloads not guard" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a", b"1".to_vec()), ("b", b".to_vec()2"), ("c", b"3".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("wipe-pull")
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            files.remove_file(paths.join(dir, "a"))?
+            files.remove_file(paths.join(dir, "b"))?
+            files.remove_file(paths.join(dir, "c"))?
+            let report = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            assert report.mass_delete_guard.is_none() // pull must not trip on local deletions
+            assert report.pulled.len() == 3 // everything re-downloads
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}

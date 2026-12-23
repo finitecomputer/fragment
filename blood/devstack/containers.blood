@@ -1,0 +1,452 @@
+/// A node's computers in Docker, kept its own: several stacks (worktrees,
+/// sessions, the e2e beside `xtask dev`) share one Docker daemon.
+///
+/// wrangler builds each image a config names as it boots, tagged
+/// `cloudflare-dev/<class>-<image>-<hash>:<build id>` with a build id of
+/// that boot's own, and at its teardown (a node's stop, Ctrl-C, its exit)
+/// removes `docker ps -a --filter ancestor=<tag>` for each tag it built.
+/// Docker resolves that filter to the image's ID, and the same Dockerfile
+/// and context build the same ID in every worktree: one node's stop
+/// removed every other node's computers built from that source, mid-run.
+/// So each project builds its images from Dockerfiles of its own
+/// (`scope_images`): the image's own with a label naming the project
+/// (`PROJECT_LABEL`) on its final stage, which makes the image's ID the
+/// project's alone while every layer before it stays a cache hit.
+///
+/// workerd names a Durable Object's container `workerd-<worker>-<class>-<id>`
+/// (wrangler dev's namespace key is `<worker>-<class>`) and the networking
+/// sidecar the container shares a network with `<that>-proxy`, from the
+/// shared `cloudflare/proxy-everything` image, unlabeled. wrangler's
+/// teardown removes the containers and not the sidecars, and miniflare
+/// stops workerd with SIGKILL, so workerd's own cleanup (which removes
+/// both) never runs: every computer a node ran left its sidecar running.
+/// `remove` removes what a project's nodes left: the containers named for
+/// the Durable Objects its state holds, each checked against its label.
+/// Both lean on wrangler's and workerd's internals at the pinned versions
+/// (docs/technical-debt-ledger.md).
+namespace fragment.devstack.containers
+
+/// The label on every image a project's nodes build, and so on their
+/// computers' containers (a container carries its image's labels): the
+/// project's absolute path.
+pub const PROJECT_LABEL: str = "dev.fragment.project"
+/// Objects of one class a project's state may hold before `remove`
+/// refuses to guess: an e2e run makes a few dozen computers.
+priv const OBJECTS_MAX: u64 = 4096
+/// Passes `remove` makes, each listing and removing what is left: a
+/// container a killed workerd asked for a moment before it died can
+/// appear after one pass listed.
+priv const PASSES_MAX: u32 = 3
+
+/// What `remove` removed.
+@derive(Copy, Eq, Show)
+pub struct Removed {
+    pub containers: u64,
+}
+
+/// The label value naming `project`: its absolute path, one line that a
+/// Dockerfile's `LABEL` carries as is (no quote, backslash or `$` for it
+/// to read as syntax).
+fn project_label(project: str) -> str needs { os.All } fails { base.Oops } {
+    let label = fragment.devstack.absolute(project) catch { e => fail base.within(e, "resolve $project") }
+    if label.contains("\n") || label.contains("\r") || label.contains("\"") || label.contains("\\") || label.contains("$$") {
+        fail base.oops("$label: a project's path names its images in a Dockerfile's LABEL, which would read one of its characters as syntax")
+    }
+    label
+}
+
+/// A Dockerfile (`text`) with `label` on its final stage, the stage
+/// wrangler builds (it passes no `--target`). The label is metadata: the
+/// image's ID changes, and no layer does.
+fn labeled_dockerfile(text: str, label: str) -> str {
+    let last = seq.reversed(std.text.lines(text)).find({ l => !base.trimmed(l).is_empty() }) ?? ""
+    assert !base.trimmed_end(last).ends_with("\\") // a Dockerfile's last instruction is complete, not continued onto the label
+    let out = text.clone()
+    if !text.ends_with("\n") {
+        out.push("\n")
+    }
+    out.push("# this node project's own image (crates/devstack/src/containers.rs)\n")
+    out.push("LABEL $PROJECT_LABEL=\"$label\"\n")
+    assert out.starts_with(text) // the image's own Dockerfile is kept whole
+    out
+}
+
+/// Points each image of `config` (its paths absolute: `absolute_images`)
+/// at a Dockerfile of the project's own, written to
+/// `<project>/.wrangler/images/<image>.Dockerfile`: the image's own,
+/// labeled for the project (`labeled_dockerfile`). The build context is
+/// the image's own, so is its `.dockerignore`: wrangler sends the
+/// Dockerfile on standard input.
+fn scope_images(mut config: std.json.Value, project: str) needs { os.All } fails { base.Oops } {
+    if js.array(js.at(config, "containers")).is_none() {
+        return
+    }
+    let label = project_label(project)?
+    let dir = images_dir(project)
+    fragment.devstack.each_image(mut config, { name, image => {
+        if name.is_empty() || !std.bytes.of_str(name).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' }) {
+            fail base.oops("image name ${base.quoted(name)} names a file of its own")
+        }
+        // a registry image is pulled whole: nothing could label it
+        let source = js.at(image, "dockerfile").as_str() ?? fail base.oops("image $name names a Dockerfile (a registry image cannot be the project's own)")
+        if !paths.is_absolute(source) {
+            fail base.oops("image $name's Dockerfile $source is absolute (absolute_images)")
+        }
+        let text = files.read_to_string(source) catch { e => fail base.within(e, "read $source") }
+        files.create_dir_all(dir) catch { e => fail base.within(e, "create $dir") }
+        let own = paths.join(dir, "$name.Dockerfile")
+        files.write_text(own, labeled_dockerfile(text, label)) catch { e => fail base.within(e, "write $own") }
+        let one = image.clone()
+        js.put(mut one, "dockerfile", js.text(own))
+        one
+    } })
+}
+
+/// A Durable Object's id from the name of its file in a namespace's
+/// state directory (`<64 hex>.sqlite`), and nothing for the namespace's
+/// own files (`metadata.sqlite`, `-wal`, `-shm`).
+fn object_id(file: str) -> Option<str> {
+    let .Ok(id) = try file.strip_suffix(".sqlite") else { return .None }
+    if id.len() == 64 && std.bytes.of_str(id).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }) { .Some("$id") } else { .None }
+}
+
+/// The names workerd gives the containers of the project's Durable
+/// Objects: for each container class its config names, each object of
+/// that class its state holds (`v3/do/<worker>-<class>/<id>.sqlite`), the
+/// container `workerd-<worker>-<class>-<id>` and its sidecar `…-proxy`.
+fn owned_names(project: str) -> sorted.Set<str> needs { os.All } fails { base.Oops } {
+    let config = fragment.devstack.read_config(project)?
+    let worker = js.at(config, "name").as_str() ?? fail base.oops("a wrangler config names its Worker")
+    let names: sorted.Set<str> = sorted.Set.new()
+    for container in js.items(js.at(config, "containers")) {
+        let class = js.at(container, "class_name").as_str() ?? fail base.oops("a container names its class")
+        let ns = "$worker-$class"
+        let dir = paths.join(paths.join(fragment.devstack.state_dir(project), "v3/do"), ns)
+        let entries = files.read_dir(dir) catch { e => {
+            // no object of the class ever stored anything: no container
+            if e.kind is .NotFound {
+                continue
+            }
+            fail base.within(e, "read $dir")
+        } }
+        let objects = 0u64
+        for entry in entries {
+            let .Some(id) = object_id(entry.name) else { continue }
+            objects += 1
+            if objects > OBJECTS_MAX {
+                fail base.oops("$dir holds more than $OBJECTS_MAX objects")
+            }
+            let _ = names.insert("workerd-$ns-$id")
+            let _ = names.insert("workerd-$ns-$id-proxy")
+        }
+    }
+    names
+}
+
+/// Of `listing` (each container's name and its `PROJECT_LABEL`, empty
+/// when it has none), the project's: a container named for one of its
+/// objects (`names`) and labeled for it, and a sidecar named for one whose
+/// container is gone or is the project's. An object's id is random unless
+/// it comes from a fixed name, which another project's state can share;
+/// the container such a name has there carries that project's label or
+/// none, and is left, as is its sidecar.
+fn doomed(listing: [(str, str)], names: sorted.Set<str>, label: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (name, container_label) in listing {
+        if !names.contains(name) {
+            continue
+        }
+        let mine = if (try name.strip_suffix("-proxy")) is .Ok(container) {
+            match seq.find(listing, { l => l.0 == container }) {
+                .Some(l) => l.1 == label,
+                .None => true,
+            }
+        } else {
+            container_label == label
+        }
+        if mine {
+            out.push(name.clone())
+        }
+    }
+    assert out.all({ n => names.contains(n) }) // only names of the project's objects are removed
+    out
+}
+
+/// `docker <args>`'s standard output; its standard error when it fails.
+fn docker(args: [str]) -> str needs { os.All } fails { base.Oops } {
+    let first = if args.len() > 0 { args[0].clone() } else { "" }
+    let out = proc.Command.new("docker").args(args).output() catch { e => fail base.within(e, "run docker $first (is Docker running?)") }
+    if !out.status.success() {
+        fail base.oops("docker $first failed (${out.status}): ${base.trimmed(std.text.from_utf8_lossy(out.stderr))}")
+    }
+    std.text.from_utf8(out.stdout) catch { _ => fail base.oops("docker's output is UTF-8") }
+}
+
+/// Every container's name and `PROJECT_LABEL`.
+priv fn listing() -> Vec<(str, str)> needs { os.All } fails { base.Oops } {
+    let format = "{{.Names}}\t{{.Label \"$PROJECT_LABEL\"}}"
+    let text = docker(["ps", "--all", "--no-trunc", "--format", format])?
+    seq.filter_map(std.text.lines(text), { l => base.split_once(l, "\t") })
+}
+
+/// Removes the containers the project's nodes left (`doomed`), whatever
+/// left them: wrangler's teardown, a crash, a signal. Call it once its
+/// nodes are gone (stopped, or `kill_started`): a running node makes them
+/// again. Errs naming any still there after `PASSES_MAX` passes.
+pub fn remove(stack: fragment.devstack.Stack, project: str) -> Removed needs { os.All } fails { base.Oops } {
+    let one = stack.removing.lent()
+    let removed = try removed_from(project)
+    stack.removing.back(one)
+    (move removed)?
+}
+
+priv fn removed_from(project: str) -> Removed needs { os.All } fails { base.Oops } {
+    let names = owned_names(project)?
+    if names.is_empty() {
+        return Removed { containers: 0 }
+    }
+    let label = project_label(project)?
+    let removed = 0u64
+    let failure: Option<base.Oops> = .None
+    for _ in 0..PASSES_MAX {
+        let left = doomed(listing()?, names, label)
+        if left.is_empty() {
+            return Removed { containers: removed }
+        }
+        // a name gone since the listing (workerd removing its own) fails
+        // the command for that name alone; the next pass lists what is left
+        match (try docker(seq.joined(["rm", "--force", "--volumes"], left))) {
+            .Ok(out) => removed += std.text.lines(out).len(),
+            .Err(e) => failure = .Some(e),
+        }
+    }
+    let left = doomed(listing()?, names, label)
+    if left.is_empty() {
+        return Removed { containers: removed }
+    }
+    let why = if failure is .Some(e) { " (last: $e)" } else { "" }
+    fail base.oops("${left.len()} container(s) of $project still there after $PASSES_MAX passes: ${std.text.join(left, ", ")}$why")
+}
+
+/// Removes the images the project's nodes built: those labeled for it
+/// (`scope_images`, `PROJECT_LABEL`), never another project's, each by its
+/// tags (wrangler adds one at every boot) and, left with none, by its ID.
+/// Never forced: an image a container still uses stays, and fails this.
+/// Their layers stay in the builder's cache, so the next project's build of
+/// the same Dockerfile takes every step from it. Call it once the
+/// project's containers are gone (`remove`). Answers how many images went.
+pub fn remove_images(stack: fragment.devstack.Stack, project: str) -> u64 needs { os.All } fails { base.Oops } {
+    // a project no node built an image for (its config names none) asks
+    // Docker nothing: scope_images writes its Dockerfiles before any build
+    if !files.is_dir(images_dir(project)) {
+        return 0
+    }
+    let one = stack.removing.lent()
+    let removed = try images_removed(project)
+    stack.removing.back(one)
+    (move removed)?
+}
+
+priv fn images_removed(project: str) -> u64 needs { os.All } fails { base.Oops } {
+    let filter = "label=$PROJECT_LABEL=${project_label(project)?}"
+    let (refs, images) = image_refs(project_images(filter)?)
+    if !refs.is_empty() {
+        let _ = docker(seq.joined(["image", "rm"], refs))?
+    }
+    let left = base.trimmed(project_images(filter)?)
+    if !left.is_empty() {
+        fail base.oops("images of $project still there after their removal: ${left.replace("\n", ", ")}")
+    }
+    images
+}
+
+priv fn project_images(filter: str) -> str needs { os.All } fails { base.Oops } {
+    docker(["image", "ls", "--all", "--no-trunc", "--filter", filter.clone(), "--format", "{{.ID}}\t{{.Repository}}:{{.Tag}}"])?
+}
+
+/// What `remove_images` removes, from `docker image ls`'s lines of the
+/// project's images (`<id>\t<repository>:<tag>`): every tag, and the ID of
+/// an image that has none (`<none>:<none>`, or a repository's `:<none>`);
+/// and how many images those are.
+fn image_refs(listing: str) -> (Vec<str>, u64) {
+    let refs: Vec<str> = []
+    let ids: sorted.Set<str> = sorted.Set.new()
+    for line in std.text.lines(listing) {
+        let .Some((id, name)) = base.split_once(line, "\t") else { continue }
+        let _ = ids.insert(id.clone())
+        let one = if name.ends_with(":<none>") { id } else { name }
+        // `Vec::dedup`: one after its like is left out
+        if refs.len() == 0 || refs[refs.len() - 1] != one {
+            refs.push(one)
+        }
+    }
+    (refs, ids.len())
+}
+
+/// The address local workerd's networking sidecar (proxy-everything)
+/// answers every intercepted name with, where its intercepts take a
+/// request by its Host or TLS server name: a computer's guest pins the
+/// platform's names to it (`Fleet::computer_pin`).
+pub const WORKERD_PIN: str = "11.0.0.1"
+/// The rule a computer's networking sidecar drops public DNS by, in the
+/// network namespace it shares with its container (its NET_ADMIN lets it):
+/// proxy-everything (image 3cb1195) marks each query it forwards to public
+/// DNS 100 (its `dnsBypassMark`), and its answers to the container go to
+/// the container's own port, never 53, so they pass.
+priv const PUBLIC_DNS_DROP: [str; 11] = ["OUTPUT", "-p", "udp", "--dport", "53", "-m", "mark", "--mark", "100", "-j", "DROP"]
+
+/// Has the sidecar of each of the project's computers that are up drop
+/// every query it would send public DNS: a test's, of a run that must not
+/// need it (#1017). Answers those sidecars (`public_dns_asked`).
+pub fn drop_public_dns(project: str) -> Vec<str> needs { os.All } fails { base.Oops } {
+    let sidecars = seq.map(up_of(project)?, { name => "$name-proxy" })
+    for sidecar in sidecars {
+        let _ = docker(seq.joined(["exec", sidecar.clone(), "iptables", "-I"], PUBLIC_DNS_DROP))?
+    }
+    sidecars
+}
+
+/// The names of the project's containers that are up.
+priv fn up_of(project: str) -> Vec<str> needs { os.All } fails { base.Oops } {
+    let label = project_label(project)?
+    std.text.lines(docker(["ps", "--no-trunc", "--filter", "label=$PROJECT_LABEL=$label", "--format", "{{.Names}}"])?)
+}
+
+/// A watch on the project's computers' starts: each one's sidecar drops
+/// public DNS (`drop_public_dns`'s rule) from its start, its container
+/// paused while the rule goes in, so all but its first moments run
+/// without it, a restore and the guest's first calls included (a fresh
+/// start where public DNS does not answer: FIN-1065's 16:02 wake).
+/// `stop` ends it, answering the sidecars it set dropping.
+pub struct DroppingAtStart {
+    events: child.Child,
+    watch: chan.Asked<Vec<str>>,
+}
+
+/// Its watch, as a job of the stack's.
+struct Dropping {
+    out: Option<child.Pipe>,
+    done: chan.Answer<Vec<str>>,
+}
+
+fn Dropping.free(move d: Dropping) needs { task.All } {
+    let Dropping { out, done } = move d
+    match move out {
+        .Some(pipe) => pipe.close(),
+        .None => {}
+    }
+    done.free()
+}
+
+/// Starts a `DroppingAtStart` on `project`'s computers: Docker's events of
+/// each start of a container carrying the project's label, each its id
+/// (`.Actor.ID`: Docker 29's events have no `.ID`) and name.
+pub fn drop_public_dns_at_start(stack: fragment.devstack.Stack, project: str) -> DroppingAtStart needs { task.All } fails { base.Oops } {
+    let label = project_label(project)?
+    let filter = "label=$PROJECT_LABEL=$label"
+    let cmd = proc.Command.new("docker").args(["events", "--filter", "type=container", "--filter", "event=start", "--filter", filter, "--format", "{{.Actor.ID}} {{.Actor.Attributes.name}}"]).stderr(.Null)
+    let events = child.start(cmd, child.How { stdout: true }) catch { e => fail base.within(e, "run docker events (is Docker running?)") }
+    let (done, watch) = chan.once<Vec<str>>()
+    stack.jobs.go(.Drop(Dropping { out: events.take_stdout(), done: move done }))
+    DroppingAtStart { events: move events, watch: move watch }
+}
+
+fn drops(move d: Dropping) needs { task.All } {
+    let Dropping { out, done } = move d
+    let sidecars: Vec<str> = []
+    match move out {
+        .Some(pipe) => {
+            let lines = pipe.lines()
+            // bounded by the events' end: `stop` kills them
+            while lines.next(std.u64.MAX) is .Some(line) {
+                let .Some((id, name)) = base.split_once(base.trimmed(line), " ") else { continue }
+                if dropping(id, name) is .Some(sidecar) {
+                    sidecars.push(sidecar)
+                }
+            }
+            lines.close()
+        }
+        .None => {}
+    }
+    let _ = done.send(sidecars)
+}
+
+/// The sidecar of the container `name` that has just started, once it drops.
+priv fn dropping(id: str, name: str) -> Option<str> needs { os.All } {
+    // the event's own container, by its id: a name another stack
+    // took since is never paused; gone, its sidecar is left alone
+    if (try docker(["pause", id.clone()])) is .Err(e) {
+        os.warn("      ($name not paused: $e)")
+        return .None
+    }
+    let sidecar = "$name-proxy"
+    let dropped = try docker(seq.joined(["exec", sidecar.clone(), "iptables", "-I"], PUBLIC_DNS_DROP))
+    if (try docker(["unpause", id.clone()])) is .Err(e) {
+        os.warn("      ($name not unpaused: $e)")
+    }
+    match dropped {
+        .Ok(_) => .Some(sidecar),
+        .Err(e) => {
+            os.warn("      ($name's sidecar not dropping: $e)")
+            .None
+        }
+    }
+}
+
+/// Ends the watch: the sidecars it set dropping, for `public_dns_asked`.
+pub fn DroppingAtStart.stop(move me: DroppingAtStart) -> Vec<str> needs { task.All } {
+    let DroppingAtStart { events, watch } = move me
+    events.signal(child.KILL)
+    let _ = events.wait()
+    events.free()
+    watch.recv() ?? []
+}
+
+/// Ends the watch, whatever it set dropping.
+pub fn DroppingAtStart.free(move me: DroppingAtStart) needs { task.All } {
+    let _ = me.stop()
+}
+
+/// The queries to public DNS `sidecars` (`drop_public_dns`'s) dropped
+/// since: the packets each one's rule counted.
+pub fn public_dns_asked(sidecars: [str]) -> u64 needs { os.All } fails { base.Oops } {
+    let asked = 0u64
+    for sidecar in sidecars {
+        asked += dropped_packets(docker(["exec", sidecar.clone(), "iptables", "-L", "OUTPUT", "-v", "-x", "-n"])?) ?? fail base.oops("$sidecar lists no rule of `drop_public_dns`")
+    }
+    asked
+}
+
+/// What the guest of `computer` (named by its `FRAGMENT_COMPUTER`) wrote
+/// to its stdout and stderr since its container started, as Docker keeps
+/// it: its container among the project's that are up, or None when none
+/// of them is its (asleep, or another node's).
+pub fn guest_log(project: str, computer: str) -> Option<str> needs { os.All } fails { base.Oops } {
+    let wanted = "FRAGMENT_COMPUTER=$computer"
+    for name in up_of(project)? {
+        let said = docker(["inspect", "--format", "{{json .Config.Env}}", name.clone()])?
+        let env = js.decode<Vec<str>>(said) catch { e => fail base.oops("$name's environment, as docker inspect lists it: ${js.says(e)}") }
+        if seq.has(env, wanted) {
+            // `docker logs` writes the container's stderr to its own
+            let out = proc.Command.new("docker").args(["logs", name.clone()]).output() catch { e => fail base.within(e, "run docker logs (is Docker running?)") }
+            if !out.status.success() {
+                fail base.oops("docker logs $name failed (${out.status}): ${base.trimmed(std.text.from_utf8_lossy(out.stderr))}")
+            }
+            return .Some("${std.text.from_utf8_lossy(out.stdout)}${std.text.from_utf8_lossy(out.stderr)}")
+        }
+    }
+    .None
+}
+
+/// The packets `PUBLIC_DNS_DROP`'s rule counted, from `iptables -L OUTPUT
+/// -v -x -n`: its line's first field. None when no line is the rule's.
+fn dropped_packets(listing: str) -> Option<u64> {
+    let line = std.text.lines(listing).find({ l => l.contains(" DROP ") && l.contains("dpt:53") && l.contains("mark match 0x64") })?
+    let words = base.words(line)
+    if words.len() > 0 { nums.read_u64(words[0]) } else { .None }
+}
+
+/// Where a project's own Dockerfiles are (`scope_images`).
+fn images_dir(project: str) -> str {
+    paths.join(project, ".wrangler/images")
+}

@@ -1,0 +1,46 @@
+namespace base
+
+/// Each URL's origin, host and port as the crate `url` 2.5.9 says them.
+test "a url's parts are the crate's" {
+    for (raw, its_origin, its_host, its_port) in [
+        ("https://finite.chat/a?b#c", "https://finite.chat", "name finite.chat", "443"),
+        ("https://finite.chat:443/", "https://finite.chat", "name finite.chat", "443"),
+        ("http://finite.chat:443/", "http://finite.chat:443", "name finite.chat", "443"),
+        ("HTTP://Finite.CHAT:80", "http://finite.chat", "name finite.chat", "80"),
+        ("ws://a.b:81/x", "ws://a.b:81", "name a.b", "81"),
+        ("wss://a.b:443", "wss://a.b", "name a.b", "443"),
+        ("ftp://f.example/x", "ftp://f.example", "name f.example", "21"),
+        ("ftp://f.example:2121/x", "ftp://f.example:2121", "name f.example", "2121"),
+        ("file:///etc/passwd", "null", "none", "-"),
+        ("file://host/x", "null", "name host", "-"),
+        ("data:text/html,x", "null", "none", "-"),
+        ("javascript:alert(1)", "null", "none", "-"),
+        ("blob:https://a.example:8443/uuid", "https://a.example:8443", "none", "-"),
+        ("blob:https://a.example/uuid", "https://a.example", "none", "-"),
+        ("blob:nothing", "null", "none", "-"),
+        ("blob:data:x", "null", "none", "-"),
+        ("gopher://h.example:70/", "null", "name h.example", "70"),
+        ("foo://127.0.0.1/", "null", "name 127.0.0.1", "-"),
+        ("http://127.1/", "http://127.0.0.1", "v4 127.0.0.1", "80"),
+        ("http://[::1]:8790/", "http://[::1]:8790", "v6 00000000000000000000000000000001", "8790"),
+        ("http://[::FFFF:127.0.0.1]/", "http://[::ffff:7f00:1]", "v6 00000000000000000000ffff7f000001", "80"),
+        ("https://u:p@h.example:1/x", "https://h.example:1", "name h.example", "1"),
+        ("foo:bar", "null", "none", "-"),
+        ("foo://[::1]:9", "null", "v6 00000000000000000000000000000001", "9"),
+        ("http://0x7f.1:0/", "http://127.0.0.1:0", "v4 127.0.0.1", "0"),
+    ] {
+        let url = std.url.parse(raw)?
+        assert origin(url) == its_origin // {raw}
+        let named = match host(url) {
+            .None => "none",
+            .Some(.Domain(d)) => "name $d",
+            .Some(.Ipv4(v4)) => {
+                let o = v4.octets()
+                "v4 ${o[0]}.${o[1]}.${o[2]}.${o[3]}"
+            }
+            .Some(.Ipv6(v6)) => "v6 ${std.enc.hex_str(v6.octets())}",
+        }
+        assert named == its_host // {raw}
+        assert (match port(url) { .Some(p) => "$p", .None => "-" }) == its_port // {raw}
+    }
+}

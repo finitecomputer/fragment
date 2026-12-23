@@ -1,0 +1,367 @@
+/// The messages of a conversation, how a streamed one grows, and what is
+/// mended before a model is sent it.
+namespace oi_kit
+
+pub struct Conversation {
+    pub messages: Vec<Message>,
+}
+
+pub fn Conversation.new_unvalidated(move messages: Vec<Message>) -> Conversation {
+    Conversation { messages }
+}
+
+pub fn Conversation.empty() -> Conversation {
+    Conversation { messages: [] }
+}
+
+pub fn Conversation.last(c: Conversation) -> Option<Message> {
+    seq.last(c.messages)
+}
+
+pub fn Conversation.push(mut c: Conversation, move message: Message) {
+    let output_token_limit_reached = message.metadata.output_token_limit_reached
+    if message.content.is_empty() && (message.metadata.inference.is_some() || output_token_limit_reached) {
+        let at = c.messages.len()
+        while at > 0 {
+            at -= 1
+            let same = if output_token_limit_reached {
+                message.id.is_some() && c.messages[at].id == message.id
+            } else {
+                c.messages[at].metadata.user_visible
+            }
+            if c.messages[at].role == message.role && same {
+                if message.metadata.inference is .Some(inference) {
+                    c.messages[at].metadata.inference = .Some(inference.clone())
+                }
+                if output_token_limit_reached { c.messages[at].metadata.output_token_limit_reached = true }
+                return
+            }
+        }
+
+        if output_token_limit_reached {
+            message.metadata.user_visible = true
+            message.metadata.agent_visible = false
+            c.messages.push(message)
+        }
+        return
+    }
+
+    let n = c.messages.len()
+    if n == 0 || c.messages[n - 1].id.is_none() || c.messages[n - 1].id != message.id {
+        c.messages.push(message)
+        return
+    }
+    let last = n - 1
+    if message.metadata.inference.is_some() {
+        c.messages[last].metadata.inference = message.metadata.inference.clone()
+    }
+    if output_token_limit_reached { c.messages[last].metadata.output_token_limit_reached = true }
+    let grown: Option<Content> = if message.content.len() == 1 { joined(seq.last(c.messages[last].content), message.content[0]) } else { .None }
+    match grown {
+        .Some(content) => {
+            let end = c.messages[last].content.len() - 1
+            c.messages[last].content[end] = content
+        }
+        .None => {
+            for content in message.content { c.messages[last].content.push(content.clone()) }
+        }
+    }
+}
+
+/// The last content of a message grown by the one content of its next
+/// chunk, when they are of one text or one thought.
+priv fn joined(last: Option<Content>, new: Content) -> Option<Content> {
+    match (last, new) {
+        (.Some(.Text(last)), .Text(new)) => .Some(.Text("$last$new")),
+        // Merge cases:
+        //   - `last` is still unsigned (block in progress) — append
+        //     and adopt `new.signature` if it's the closing delta.
+        //   - signatures match — same block continuing.
+        // An unsigned delta arriving after a signed block belongs
+        // to the next block (signature-at-end streams emit the
+        // first text of block N+1 before its signature), so it is
+        // pushed separately.
+        (.Some(.Thinking { thinking, signature }), .Thinking { thinking: more, signature: signed }) if signature.is_empty() || signed == signature => {
+            let signature = if signed.is_empty() { signature.clone() } else { signed.clone() }
+            .Some(.Thinking { thinking: "$thinking$more", signature })
+        }
+        _ => .None,
+    }
+}
+
+/// The messages the agent sees that have any content.
+pub fn Conversation.agent_visible_messages(c: Conversation) -> Vec<Message> {
+    c.messages.filter({ m => m.metadata.agent_visible && !m.content.is_empty() })
+}
+
+/// Fix a conversation that we're about to send to an LLM. So the first and last
+/// messages should always be from the user.
+///
+/// Every message of `conversation` is one the agent sees: a turn sends
+/// `agent_visible_messages` and no other. (The Rust also carries unseen ones
+/// through, unchanged, in their places.)
+pub fn fix_conversation(conversation: Conversation) -> (Conversation, Vec<str>) {
+    let (messages, issues) = fix_messages(conversation.messages.clone())
+    (Conversation { messages }, issues)
+}
+
+priv fn fix_messages(move messages: Vec<Message>) -> (Vec<Message>, Vec<str>) {
+    let messages = messages
+    let issues: Vec<str> = []
+    merge_text_content_items(mut messages, mut issues)
+    trim_assistant_text_whitespace(mut messages, mut issues)
+    remove_empty_messages(mut messages, mut issues)
+    fix_empty_tool_results(mut messages, mut issues)
+    fix_tool_calling(mut messages, mut issues)
+    messages = merge_consecutive(messages, false, mut issues)
+    dedupe_signed_thinking(mut messages, mut issues)
+    fix_lead_trail(mut messages, mut issues)
+    populate_if_empty(mut messages, mut issues)
+    (messages, issues)
+}
+
+priv fn merge_text_content_items(mut messages: Vec<Message>, mut issues: Vec<str>) {
+    for i in 0..messages.len() {
+        if messages[i].role != .Assistant { continue }
+        let content: Vec<Content> = []
+        for item in messages[i].content {
+            let before: Option<str> = if content.is_empty() { .None } else { content[content.len() - 1].as_text() }
+            match (before, item) {
+                (.Some(last), .Text(text)) => {
+                    let end = content.len() - 1
+                    content[end] = .Text("$last$text")
+                }
+                _ => content.push(item.clone()),
+            }
+        }
+        if content.len() != messages[i].content.len() {
+            issues.push("Merged text content")
+            messages[i].content = content
+        }
+    }
+}
+
+priv fn trim_assistant_text_whitespace(mut messages: Vec<Message>, mut issues: Vec<str>) {
+    for i in 0..messages.len() {
+        if messages[i].role != .Assistant { continue }
+        for j in 0..messages[i].content.len() {
+            if messages[i].content[j] is .Text(text) {
+                let trimmed = base.trimmed_end(text)
+                if trimmed.len() != text.len() {
+                    issues.push("Trimmed trailing whitespace from assistant message")
+                    messages[i].content[j] = .Text(trimmed)
+                }
+            }
+        }
+    }
+}
+
+priv fn remove_empty_messages(mut messages: Vec<Message>, mut issues: Vec<str>) {
+    let kept: Vec<Message> = []
+    for message in messages {
+        if message.content.all({ c => if c is .Text(text) { text.is_empty() } else { false } }) {
+            issues.push("Removed empty message")
+        } else {
+            kept.push(message.clone())
+        }
+    }
+    messages = kept
+}
+
+/// Fix tool results that would be empty when formatted for LLM APIs.
+/// Some APIs (like Anthropic) reject tool_result blocks with empty content.
+/// This adds a placeholder message for tool results that have no extractable text.
+priv fn fix_empty_tool_results(mut messages: Vec<Message>, mut issues: Vec<str>) {
+    for i in 0..messages.len() {
+        for j in 0..messages[i].content.len() {
+            if messages[i].content[j] is .ToolResponse(response) {
+                if response.tool_result is .Ok(answer) {
+                    if answer.content.all({ t => t.is_empty() }) {
+                        // Add a placeholder text content so the tool result isn't empty
+                        let content = answer.content.clone()
+                        content.push("(empty result)")
+                        issues.push("Added placeholder to empty tool result '${response.id}'")
+                        messages[i].content[j] = .ToolResponse(ToolResponse { id: response.id.clone(), tool_result: .Ok(ToolAnswer { content, is_error: answer.is_error }) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn fix_tool_calling(mut messages: Vec<Message>, mut issues: Vec<str>) {
+    let pending: sorted.Set<str> = sorted.Set.new()
+
+    for i in 0..messages.len() {
+        let kept: Vec<Content> = []
+        for content in messages[i].content {
+            let why: Option<str> = match (messages[i].role, content) {
+                (.User, .ToolRequest(request)) => .Some("Removed tool request '${request.id}' from user message"),
+                (.User, .Thinking { .. }) => .Some("Removed thinking content from user message"),
+                (.User, .ToolResponse(response)) => {
+                    if pending.remove(response.id) { .None } else { .Some("Removed orphaned tool response '${response.id}'") }
+                }
+                (.Assistant, .ToolResponse(response)) => .Some("Removed tool response '${response.id}' from assistant message"),
+                (.Assistant, .ToolRequest(request)) => {
+                    let _ = pending.insert(request.id.clone())
+                    .None
+                }
+                _ => .None,
+            }
+            match why {
+                .Some(why) => issues.push(why.clone()),
+                .None => kept.push(content.clone()),
+            }
+        }
+        messages[i].content = kept
+    }
+
+    for i in 0..messages.len() {
+        if messages[i].role != .Assistant { continue }
+        let kept: Vec<Content> = []
+        for content in messages[i].content {
+            if content is .ToolRequest(request) {
+                if pending.contains(request.id) {
+                    issues.push("Removed orphaned tool request '${request.id}'")
+                    continue
+                }
+            }
+            kept.push(content.clone())
+        }
+        messages[i].content = kept
+    }
+    remove_empty_messages(mut messages, mut issues)
+}
+
+/// Merges regardless of visibility, for providers that require strict role
+/// alternation. Never persist the result.
+pub fn merge_consecutive_messages_for_request(move messages: Vec<Message>) -> Vec<Message> {
+    let issues: Vec<str> = []
+    merge_consecutive(messages, true, mut issues)
+}
+
+/// Never merges across visibility boundaries unless `across_visibility`, so
+/// the result is safe to persist.
+priv fn merge_consecutive(messages: Vec<Message>, across_visibility: bool, mut issues: Vec<str>) -> Vec<Message> {
+    let merged: Vec<Message> = []
+    for message in messages {
+        let effective = effective_role(message)
+        let n = merged.len()
+        if n > 0 && effective_role(merged[n - 1]) == effective && (across_visibility || merged[n - 1].metadata.user_visible == message.metadata.user_visible) {
+            for content in message.content { merged[n - 1].content.push(content.clone()) }
+            issues.push("Merged consecutive ${effective.words()} messages")
+            continue
+        }
+        merged.push(message.clone())
+    }
+    merged
+}
+
+/// Drops duplicate signed thinking blocks, keeping the first occurrence. Some
+/// signed-replay APIs (like Anthropic) reject a request that repeats the same
+/// signed block more than once.
+///
+/// Duplicates arise two ways, both handled here:
+///   - Within one assistant message, when a standalone thinking message is
+///     merged with a tool-call message that re-embedded the same thinking.
+///   - Across assistant messages, when the agent splits one provider turn into
+///     several tool-call messages (interleaved with tool results) that each
+///     carry a copy of the turn's signed thinking.
+///
+/// The `seen` set spans the whole conversation. A signed block carries a
+/// cryptographic signature unique to its generation, so an exact (text +
+/// signature) match can only be the same turn's thinking copied onto split
+/// messages — never two genuinely distinct thoughts. Unsigned reasoning
+/// summaries are left untouched, since providers like Kimi/DeepSeek require
+/// them echoed on every tool-call message.
+priv fn dedupe_signed_thinking(mut messages: Vec<Message>, mut issues: Vec<str>) {
+    let seen: Vec<(str, str)> = []
+    for i in 0..messages.len() {
+        if messages[i].role != .Assistant { continue }
+        let deduped: Vec<Content> = []
+        for content in messages[i].content {
+            if content is .Thinking { thinking, signature } {
+                if !signature.is_empty() {
+                    if seen.any({ s => s.0 == thinking && s.1 == signature }) { continue }
+                    seen.push((thinking.clone(), signature.clone()))
+                }
+            }
+            deduped.push(content.clone())
+        }
+        if deduped.len() != messages[i].content.len() {
+            issues.push("Removed duplicate signed thinking block")
+            messages[i].content = deduped
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EffectiveRole {
+    User,
+    Assistant,
+    Tool,
+}
+
+/// Its `Display`.
+pub fn EffectiveRole.words(r: EffectiveRole) -> str {
+    match r {
+        .User => "user",
+        .Assistant => "assistant",
+        .Tool => "tool",
+    }
+}
+
+/// The tool calls the assistant made that nothing has answered.
+pub fn unanswered_tool_requests(messages: Vec<Message>) -> Vec<ToolRequest> {
+    let answered: sorted.Set<str> = sorted.Set.new()
+    for message in messages {
+        for id in message.tool_response_ids() { let _ = answered.insert(id.clone()) }
+    }
+    let requests: Vec<ToolRequest> = []
+    for message in messages {
+        if message.role != .Assistant || !message.metadata.agent_visible { continue }
+        for content in message.content {
+            if content is .ToolRequest(request) {
+                if !answered.contains(request.id) { requests.push(request.clone()) }
+            }
+        }
+    }
+    requests
+}
+
+/// Those, one of each id.
+pub fn pending_tool_requests(messages: Vec<Message>) -> Vec<ToolRequest> {
+    let seen: sorted.Set<str> = sorted.Set.new()
+    let pending: Vec<ToolRequest> = []
+    for request in unanswered_tool_requests(messages) {
+        if seen.insert(request.id.clone()) { pending.push(request.clone()) }
+    }
+    pending
+}
+
+pub fn effective_role(message: Message) -> EffectiveRole {
+    match message.role {
+        .User => if message.is_tool_response() { .Tool } else { .User },
+        .Assistant => .Assistant,
+    }
+}
+
+priv fn fix_lead_trail(mut messages: Vec<Message>, mut issues: Vec<str>) {
+    if !messages.is_empty() && messages[0].role == .Assistant {
+        messages = seq.after(messages, 1)
+        issues.push("Removed leading assistant message")
+    }
+    if !messages.is_empty() && messages[messages.len() - 1].role == .Assistant {
+        messages = seq.first_of(messages, messages.len() - 1)
+        issues.push("Removed trailing assistant message")
+    }
+}
+
+priv const PLACEHOLDER_USER_MESSAGE: str = "Hello"
+
+priv fn populate_if_empty(mut messages: Vec<Message>, mut issues: Vec<str>) {
+    if messages.is_empty() {
+        issues.push("Added placeholder user message to empty conversation")
+        messages.push(Message.user().with_text(PLACEHOLDER_USER_MESSAGE))
+    }
+}

@@ -1,0 +1,14 @@
+/// The disks' cleaner Worker: another `fetch`, and no object. Rust's
+/// `--features cleaner`, into cell/build/cleaner (cell/wrangler.cleaner.jsonc).
+/// Only exports are here: the code is `cell`'s, and a module holds what its
+/// exports reach.
+Package {
+    name: "fragment.cell_cleaner",
+    caps: [],
+    ffi: Ffi { symbols: ["cleaner_worker", "w_*"] },
+    deps: [
+        Dep { name: "fragment.base", source: .Path { path: "../base" } },
+        Dep { name: "fragment.cell", source: .Path { path: "../cell" }, allow_ffi: true },
+        Dep { name: "fragment.worker", source: .Path { path: "../worker" }, allow_ffi: true },
+    ],
+}

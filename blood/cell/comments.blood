@@ -1,0 +1,179 @@
+/// Comments on a fragment's pages (docs/api.md, Comments; FIN-205): its
+/// members point at an element of its page and leave a note there, for
+/// each other and for an agent told to act on it. One store for every
+/// app, kept in its `comments` table (Fragment step 23); the pure rules
+/// (bounds, and what each use asks `permit::decide` for) are
+/// `fragment_core::comment`.
+///
+/// Only its members read and write them, signed in: a share link's holder,
+/// and anyone on a public app who is not a member, see none. Writing one is
+/// an act of one's own (an agent's owner does not comment through their
+/// agent's membership). Its editors and owner resolve and reopen threads;
+/// an author deletes their own, an editor anyone's.
+namespace fragment.cell.comments
+
+/// A `comments` row, as the cell wrote it.
+@derive(std.Json, shape.Serde)
+priv struct Row {
+    priv id: i64,
+    priv reply_to: Option<i64>,
+    priv author: str,
+    priv body: str,
+    /// The picker's target, as JSON, on a first comment.
+    priv target: Option<str>,
+    priv live: Option<str>,
+    priv created_at: i64,
+    priv resolved_at: Option<i64>,
+    priv resolved_by: Option<str>,
+}
+
+priv const COLUMNS: str = "id, reply_to, author, body, target, live, created_at, resolved_at, resolved_by"
+
+/// Only the cell writes `comments.target`, from a checked target.
+priv fn Row.target(me: Row) -> Option<fragment.proto.CommentTarget> {
+    let .Some(text) = me.target.clone() else { return .None }
+    .Some(fragment.cell.json_text<fragment.proto.CommentTarget>(text) catch { e => base.broken<fragment.proto.CommentTarget>("comments.target is the JSON the cell wrote: $e") })
+}
+
+priv fn Row.view(move me: Row) -> fragment.proto.Comment {
+    fragment.proto.Comment {
+        target: me.target(),
+        id: me.id,
+        reply_to: me.reply_to,
+        author: fragment.core.npub.display(me.author),
+        text: me.body,
+        live: me.live,
+        created_at: me.created_at,
+        resolved_at: me.resolved_at,
+        resolved_by: me.resolved_by.clone().map({ move r => fragment.core.npub.display(r) }),
+    }
+}
+
+priv fn refused(r: fragment.core.comment.Refusal) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(r.code(), "$r")
+}
+
+priv fn comment_id(id: str) -> i64 fails { fragment.cell.error.CellError } {
+    (nums.read_i64(id).filter({ n => n > 0 }) ?? fail fragment.cell.error.CellError.invalid("a comment's id is a number (`fragment comment list`), not ${base.quoted(id)}"))
+}
+
+/// The caller's role here for `action` on comments (`comment::READ`,
+/// `WRITE`, …), as `permit::decide` gives it: signed in, and with no
+/// share link brought, so only a member's own standing reaches them.
+priv fn fragment.cell.fragment.FragmentCell.commenter(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, action: fragment.core.permit.Action) -> fragment.proto.Role needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let facts = me.facts()?
+    let role = fragment.cell.fragment.decide(facts.visibility, me.standing(caller, false)?, action)?
+    let _ = me.caller_id(caller)?
+    if !fragment.core.comment.takes_comments(me.kind()?) {
+        fail refused(fragment.core.comment.Refusal.Kind)
+    }
+    role
+}
+
+priv fn fragment.cell.fragment.FragmentCell.comment_rows(me: fragment.cell.fragment.FragmentCell) -> Vec<Row> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows: Vec<Row> = me.typed("SELECT $COLUMNS FROM comments ORDER BY id LIMIT ?", [.Integer(fragment.proto.limits.COMMENTS_MAX.to_i64() + 1)])?
+    assert rows.len() <= fragment.proto.limits.COMMENTS_MAX // a fragment keeps at most COMMENTS_MAX comments
+    rows
+}
+
+priv fn fragment.cell.fragment.FragmentCell.comment_row(me: fragment.cell.fragment.FragmentCell, id: i64) -> Row needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows: Vec<Row> = me.typed("SELECT $COLUMNS FROM comments WHERE id = ?", [.Integer(id)])?
+    (seq.first(rows) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no comment #$id"))
+}
+
+/// `GET /api/f/<name>/comments` (a member): every comment, oldest
+/// first, and the people they name: a person's email to a member, an
+/// agent's title and picture (`people`, as `__people` answers a page).
+pub fn fragment.cell.fragment.FragmentCell.comments_api(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.commenter(caller, fragment.core.comment.READ)?
+    let comments: Vec<fragment.proto.Comment> = me.comment_rows()?.map({ x => x.clone().view() })
+    let ids = Vec<str>.new()
+    for c in comments {
+        for id in seq.joined([c.author.clone()], seq.some(c.resolved_by.clone())) {
+            if ids.len() < fragment.cell.registry.PROFILES_MAX && !ids.contains(id) {
+                ids.push(id.clone())
+            }
+        }
+    }
+    let authors = sorted.Map.new<str, fragment.proto.CommentAuthor>()
+    if !ids.is_empty() {
+        let emails_of = me.members_among(ids)?
+        let answer = me.people(ids, emails_of)?
+        for (id, p) in answer.profiles.pairs() {
+            let _ = authors.insert(fragment.core.npub.display(id), fragment.proto.CommentAuthor { kind: p.kind, email: p.email.clone(), title: base.either(p.title.clone(), p.name.clone()), picture: p.picture.clone() })
+        }
+    }
+    fragment.cell.json_response.json_response(fragment.proto.CommentList { comments, authors })?
+}
+
+/// `POST /api/f/<name>/comments` (a member, signed in, and a write):
+/// a comment on an element of a page, or a reply to a thread. Answers
+/// the comment.
+pub fn fragment.cell.fragment.FragmentCell.add_comment(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, body: fragment.proto.AddComment) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.commenter(caller, fragment.core.comment.WRITE)?
+    let by = "${me.caller_id(caller)?}"
+    let checked = fragment.core.comment.check(body) catch { e => fail refused(e) }
+    me.writable()?
+    if checked.reply_to is .Some(thread) {
+        let first = me.comment_row(thread)?
+        if first.reply_to.is_some() {
+            fail fragment.cell.error.CellError.invalid("comment #$thread is a reply: reply to its thread's first comment, #${(first.reply_to ?? thread)}")
+        }
+    }
+    let kept = me.count_of("SELECT COUNT(*) AS n FROM comments", [])?
+    if kept >= fragment.proto.limits.COMMENTS_MAX {
+        fail fragment.cell.error.CellError.invalid("this app has $kept comments, the most it may: delete resolved ones first (`fragment comment rm`)")
+    }
+    let target = checked.target.clone().map({ move t => shape.text(t) })
+    let live = me.facts()?.pin_live
+    let reply_to = checked.reply_to.bound()
+    let rows: Vec<Row> = me.typed(
+        "INSERT INTO comments (reply_to, author, body, target, live, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING $COLUMNS",
+        [
+            reply_to,
+            by.bound(),
+            checked.text.bound(),
+            target.bound(),
+            live.bound(),
+            .Integer(fragment.cell.js.now_ms()),
+        ],
+    )?
+    let row = (seq.first(rows) ?? fail fragment.cell.error.CellError.host("a comment's insert returned no row"))
+    me.event("comment.added", "comment #${row.id} by ${fragment.core.npub.display(by)}", js.obj([("comment", shape.of(row.id)), ("replyTo", shape.of(row.reply_to)), ("by", shape.of(fragment.core.npub.display(by)))]))
+    fragment.cell.json_response.json_response(row.view())?
+}
+
+/// `PUT /api/f/<name>/comments/<id>` `{resolved}` (editor): a thread
+/// resolved, or reopened, on its first comment. Asked again, the same
+/// answer.
+pub fn fragment.cell.fragment.FragmentCell.set_comment(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, id: str, body: fragment.proto.SetComment) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.commenter(caller, fragment.core.comment.RESOLVE)?
+    let by = "${me.caller_id(caller)?}"
+    let id = comment_id(id)?
+    let row = me.comment_row(id)?
+    if row.reply_to is .Some(thread) {
+        fail fragment.cell.error.CellError.invalid("comment #$id is a reply: resolve its thread's first comment, #$thread")
+    }
+    me.writable()?
+    if body.resolved != row.resolved_at.is_some() {
+        let (at, who) = if body.resolved { (worker.SqlStorageValue.Integer(fragment.cell.js.now_ms()), by.bound()) } else { (worker.SqlStorageValue.Null, worker.SqlStorageValue.Null) }
+        me.exec("UPDATE comments SET resolved_at = ?, resolved_by = ? WHERE id = ?", [at, who, .Integer(id)])?
+        let kind = if body.resolved { "comment.resolved" } else { "comment.reopened" }
+        me.event(kind, "comment #$id ${if body.resolved { "resolved" } else { "reopened" }}, by ${fragment.core.npub.display(by)}", js.obj([("comment", shape.of(id)), ("by", shape.of(fragment.core.npub.display(by)))]))
+    }
+    fragment.cell.json_response.json_response(me.comment_row(id)?.view())?
+}
+
+/// `DELETE /api/f/<name>/comments/<id>` (its author, or an editor): a
+/// comment removed for good, a first comment's replies with it.
+pub fn fragment.cell.fragment.FragmentCell.delete_comment(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, id: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.commenter(caller, fragment.core.comment.WRITE)?
+    let by = "${me.caller_id(caller)?}"
+    let id = comment_id(id)?
+    let row = me.comment_row(id)?
+    let _ = me.commenter(caller, fragment.core.comment.delete(fragment.core.permit.owner_is(by, row.author)))?
+    me.writable()?
+    me.exec("DELETE FROM comments WHERE id = ? OR reply_to = ?", [.Integer(id), .Integer(id)])?
+    me.event("comment.removed", "comment #$id removed, by ${fragment.core.npub.display(by)}", js.obj([("comment", shape.of(id)), ("by", shape.of(fragment.core.npub.display(by)))]))
+    fragment.cell.json_response.json_response(js.obj([("removed", shape.of(id))]))?
+}

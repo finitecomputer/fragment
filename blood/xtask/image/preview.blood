@@ -1,0 +1,221 @@
+/// Preview follows master's image inputs, not a mutable `latest` tag:
+/// each image it runs (image.rs, `IMAGES`: Hermes and the SimpleX door) by
+/// its own input key, in its own preview repository (`Image::preview`).
+/// The registry keeps the input-keyed tag even when BuildKit's cache is
+/// evicted. Only a missing tag authorizes a build; registry errors fail.
+/// The workflow passes digests alone between jobs: a reference that
+/// contains the masked account ID would be dropped as a secret output.
+/// Master's image job, one at a time, is the only writer of an input tag.
+namespace fragment.xtask.image.preview
+
+priv const REGISTRY: str = fragment.xtask.deploy.REGISTRY
+
+/// What a run writes of one image: its key; its digest, or null; and
+/// `build`, whether resolving needs an image built: master's input tag is
+/// not in the registry (a dry run asks nothing: true).
+priv fn resolution(key: str, digest: Option<str>, build: bool) -> std.json.Value {
+    js.obj([("key", js.text(key)), ("digest", js.of(digest)), ("build", js.of(build))])
+}
+
+priv const USAGE: str = "usage: cargo xtask image preview --output <file> [--build | --dry-run] [--summary <file>]"
+
+/// A probe writes, for each image by name, its key, an existing input
+/// tag's digest or null, and whether a build is needed. `--build` reuses
+/// each input tag, or builds it, and waits for every image's preparation
+/// before writing the digests the deploy can consume. No Worker, DNS or
+/// deploy config changes here.
+pub fn run(args: [str]) needs { task.All } fails { base.Oops } {
+    let output: Option<str> = .None
+    let build = false
+    let dry_run = false
+    let summary: Option<str> = .None
+    let it = sh.words(args)
+    while it.next() is .Some(arg) {
+        match arg {
+            "--output" => output = .Some(it.next() ?? fail base.oops(USAGE)),
+            "--build" => build = true,
+            "--dry-run" => dry_run = true,
+            "--summary" => summary = .Some(it.next() ?? fail base.oops(USAGE)),
+            _ => fail base.oops(USAGE),
+        }
+    }
+    let output = output ?? fail base.oops(USAGE)
+    if build && dry_run { fail base.oops("--build and --dry-run are two ways to run: one at a time") }
+    if dry_run && summary.is_some() { fail base.oops("--dry-run cannot build or record a ready image summary") }
+    // A failed retry must not leave a prior resolution for a caller to use.
+    if files.exists(output) { sh.remove_file(output)? }
+    let keys = input_keys(fragment.devstack.repo_root())?
+    if dry_run {
+        let plan: Vec<(str, std.json.Value)> = []
+        for (image, key) in keys {
+            os.line("preview image ${image.name} input key: $key\nwould resolve $REGISTRY/<account>/${image.preview}:inputs-$key, and build it only if it is not there")
+            plan.push((image.name.clone(), resolution(key, .None, true)))
+        }
+        os.line("then prepare every image before the deploy, which pins each at its digest (no requests made)")
+        return sh.write_text(output, "${std.json.encode(js.obj(plan))}")?
+    }
+    let tools = fragment.devstack.Tools.locate()?
+    // every image's input tag looked up before any is built: a registry
+    // that fails one lookup builds nothing
+    let found: Vec<Found> = []
+    for (image, key) in keys {
+        let inputs = tagged(image, "inputs-$key")?
+        let reference = existing(inputs, tools)?
+        found.push(Found { image: image.clone(), build: reference.is_none(), key: key.clone(), inputs, reference })
+    }
+    if build {
+        for i in 0..found.len() {
+            if found[i].reference.is_some() { continue }
+            // built under a tag of its own, and named by its inputs only once
+            // it fits the disk budget (disk.rs): a retry after a refusal finds
+            // no input-keyed image, so it builds and measures again, never
+            // reusing one unmeasured (Codex on #1422)
+            let built = fragment.xtask.image.push(tagged(found[i].image, "unchecked-${found[i].key}")?, tools)?
+            fragment.xtask.image.disk.check(built, fragment.xtask.image.disk.CLOUDFLARE)?
+            found[i].reference = .Some(named(found[i].inputs, built, tools)?)
+        }
+        let references = found.map({ f => base.must(f.reference.clone(), "reused or built each input-keyed image") })
+        os.line("preview images ${std.text.join(references, ", ")}; waiting for Cloudflare before allowing their preview deploy (the running preview is unchanged)")
+        prepare(found[0].inputs.account, references)?
+        if summary is .Some(path) {
+            for f in found {
+                fragment.xtask.image.append(path, ready_lines(f))?
+            }
+        }
+    }
+    let written = found.map({ f =>
+        let digest: Option<str> = match f.reference { .Some(r) => .Some(digest_of(r)), .None => .None }
+        (f.image.name.clone(), resolution(f.key, digest, f.build))
+    })
+    // by name, as the map the deploy reads
+    written.sort_by_key({ pair => pair.0.clone() })
+    sh.write_text(output, "${std.json.encode(js.obj(written))}")?
+}
+
+/// A pinned reference's digest.
+priv fn digest_of(reference: str) -> str {
+    base.must(base.split_once(reference, "@"), "pinned").1.clone()
+}
+
+/// What the run's summary says of an image that is ready.
+priv fn ready_lines(f: Found) -> str {
+    let reference = base.must(f.reference.clone(), "ready")
+    let uses = match f.image.runs {
+        .Computers => "`${f.image.name}` uses this image",
+        .Doors => "The SimpleX doors use this image",
+    }
+    "### Preview image `${f.image.name}`\n\nInputs: `${f.key}`\n\nDigest: `${digest_of(reference)}`\n\nReference: `${reference.replace(f.inputs.account, "<account>")}`\n\n$uses; production is pinned separately.\n\n"
+}
+
+/// One image's resolution as a run makes it: its key, the push its input
+/// tag names, the image there (or built), and whether it had to be built.
+priv struct Found {
+    priv image: fragment.xtask.image.Image,
+    priv key: str,
+    priv inputs: fragment.xtask.image.Request,
+    priv reference: Option<str>,
+    priv build: bool,
+}
+
+/// `image`'s push to its preview repository under `tag`, checked as any
+/// push is (image.rs, `parse`), the account from the environment.
+priv fn tagged(image: fragment.xtask.image.Image, tag: str) -> fragment.xtask.image.Request needs { task.All } fails { base.Oops } {
+    fragment.xtask.image.parse(["push", image.name.clone(), "--repository", image.preview.clone(), "--tag", tag.clone()], { name => os.env(name) })?
+}
+
+/// Names `built` (pushed as `unchecked-<key>`, its share of the disk
+/// measured and within the budget) by its inputs: skopeo copies it within
+/// the account's registry, its digest kept (`--preserve-digests`), and the
+/// tag read back holds that digest. The reference the deploy pins.
+priv fn named(inputs: fragment.xtask.image.Request, built: str, tools: fragment.devstack.Tools) -> str needs { task.All } fails { base.Oops } {
+    let dir = folder()?
+    let auth = fragment.xtask.image.login(tools, inputs.account, .None, ["--push", "--pull"], paths.join(dir, "name.json"))?
+    defer auth.free()
+    let cmd = proc.Command.new("skopeo")
+        .args(["--command-timeout", "5m", "copy", "--all", "--preserve-digests", "--authfile", auth.file.clone()])
+        .args(["docker://$built", "docker://${inputs.tagged()}"])
+        .stdin(proc.Stdio.Null)
+    fragment.xtask.run(cmd)?
+    let found = existing(inputs, tools)? ?? fail base.oops("${inputs.tagged()} is not there once named")
+    if found != built { fail base.oops("${inputs.tag} is $found, not the measured $built") }
+    found
+}
+
+/// Where a run keeps its registry logins: a folder of this user's alone.
+priv fn folder() -> str needs { task.All } fails { base.Oops } {
+    let dir = paths.join(fragment.devstack.repo_root(), "target/image-preview")
+    sh.create_dir_all(dir)?
+    sh.set_mode(dir, 0o700)?
+    dir
+}
+
+/// Waits until Cloudflare has prepared each of `references` on `account`'s
+/// network (prepare.rs): a deploy that pins them then starts them at once.
+priv fn prepare(account: str, references: [str]) needs { task.All } fails { base.Oops } {
+    let api = fragment.xtask.cloudflare.Api.from_env(account)?
+    let ready = provide { fragment.xtask.prepare.Asked(api), fragment.xtask.prepare.Wall } {
+        try fragment.xtask.prepare.until_ready(references, fragment.xtask.prepare.IMAGE_LIMIT)
+    }
+    if ready is .Err(e) { fail base.within(e, "a preview image is not ready: blocked this preview deploy before any Worker change; retry this job to reuse its input-keyed images") }
+}
+
+/// Each image's key: git's path, mode and blob records of its inputs
+/// (`Image::inputs`) hashed, rather than a commit ID or worktree mtimes,
+/// so a change to one image's inputs alone moves that image alone. A dirty
+/// image input is refused: Docker must build the content the key names.
+/// Git's ignored targets and caches are not inputs. Nothing stamps a
+/// commit, clock, cell, shell or chat into a key.
+priv fn input_keys(root: str) -> Vec<(fragment.xtask.image.Image, str)> needs { task.All } fails { base.Oops } {
+    let keys: Vec<(fragment.xtask.image.Image, str)> = []
+    for image in fragment.xtask.image.images() {
+        let key = fragment.xtask.inputs.key(root, image.inputs)?
+        keys.push((image.clone(), key))
+    }
+    keys
+}
+
+/// Inspect this one tag, never list the repository: Cloudflare rejects
+/// skopeo's paginated tag-list query (run 40933094816). Only a definite
+/// missing manifest permits a build; all other failures stop the job.
+priv fn existing(req: fragment.xtask.image.Request, tools: fragment.devstack.Tools) -> Option<str> needs { task.All } fails { base.Oops } {
+    fragment.xtask.image.skopeo_installed()?
+    let auth = fragment.xtask.image.login(tools, req.account, .None, ["--pull"], paths.join(folder()?, "auth.json"))?
+    defer auth.free()
+    let repository = "$REGISTRY/${req.account}/${req.repository}"
+    let out = sh.output(proc.Command.new("skopeo").args(["--command-timeout", "2m", "inspect", "--raw", "--authfile", auth.file.clone(), "docker://${req.tagged()}"]).stdin(proc.Stdio.Null))?
+    let digest = inspect_answer(req.tagged(), out.status.success(), out.stdout, out.stderr)? ?? return .None
+    let reference = "$repository@$digest"
+    if !fragment.xtask.deploy.pinned_ok(reference, req.account) { fail base.oops("registry named no pinned preview image") }
+    os.line("found ${req.tag}: $reference")
+    .Some(reference)
+}
+
+/// Skopeo reports registry error codes in its fatal diagnostic. Decode
+/// logrus's quoted msg, then require the exact tag/repository context and
+/// a MANIFEST_UNKNOWN diagnostic or explicit manifest HTTP 404. A new or
+/// ambiguous diagnostic fails closed, never authorizes a cold rebuild.
+priv fn inspect_answer(tagged: str, success: bool, manifest: [u8], stderr: [u8]) -> Option<str> fails { base.Oops } {
+    if success {
+        if manifest.is_empty() { fail base.oops("registry returned an empty preview manifest for $tagged") }
+        return .Some("sha256:${fragment.core.blob.sha256_hex(manifest)}")
+    }
+    let diagnostic = sh.text(stderr)
+    let last = seq.last(std.text.lines(base.trim(diagnostic))) ?? ""
+    let message = match base.split_once(last, "level=fatal msg=") {
+        .Some((_, quoted)) => sh.json<str>(quoted) catch { _ => last.clone() },
+        .None => last.clone(),
+    }
+    let (repository, tag) = base.rsplit_once(tagged, ":") ?? fail base.oops("preview lookup must name a tag")
+    let context = "reading manifest $tag in $repository: "
+    let cause = seq.find_map(["Error parsing image name \"docker://$tagged\": ", "parsing image name \"docker://$tagged\": ", "retrieving manifest for image: "], { prefix => past_both(message, prefix, context) })
+    if manifest.is_empty() && cause is .Some(c) && (c == "manifest unknown" || c.starts_with("manifest unknown: ") || c.starts_with("StatusCode: 404, ")) {
+        return .None
+    }
+    fail base.oops("cannot inspect preview image $tagged: ${base.trim(diagnostic)}")
+}
+
+/// What follows `first` and then `second` at the start of `text`.
+priv fn past_both(text: str, first: str, second: str) -> Option<str> {
+    let rest = (try text.strip_prefix(first)).ok()?
+    (try rest.strip_prefix(second)).ok()
+}

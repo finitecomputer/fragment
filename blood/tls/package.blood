@@ -1,0 +1,6 @@
+/// Blood's own `pkg/tls` as released with 0.0.19 (tag v0.0.19, blake3
+/// f06aba0b3034235ea78c944cfdff9bde10d9b826d486ea9fab8526b195b26ad3), its
+/// sources unchanged and its tests left out: MIT, see LICENSE. Here so that
+/// a build needs no network and no lock. (Its manifest named the capability
+/// `.Fs`; left out, so that who uses `native` need not grant it.) TLS 1.3 alone, and not audited.
+Package { name: "tls" }

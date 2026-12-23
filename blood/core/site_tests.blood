@@ -1,0 +1,386 @@
+namespace fragment.core.site
+
+/// Goal: the comment picker's tag joins a page once, after all of the
+/// page's own, its values escaped. Method: a page whose script holds
+/// `</body>` as words, and which ends without one, keeps them whole.
+test "the comment picker joins a page once after its own" {
+    let page = inject_comments("<html><body><p>hi</p></body></html>", "/__comments.js", "https://p.example")
+    assert page == r#"<html><body><p>hi</p></body></html><script type="module" src="/__comments.js" data-fragment-comments data-platform="https://p.example"></script>"#
+    assert inject_comments(page, "x", "y") == page // once
+    let words = r#"<body><script>const end = "</body>";</script>"#
+    assert inject_comments(words, "s", "p").starts_with(words) // a script's words are never cut
+    assert inject_comments("<body></body>", "a\"b", "p").contains("src=\"a&quot;b\"") // escaped
+}
+
+/// Goal: a query keeps every pair but the share link's, as it came.
+/// Method: `view` alone, among others, encoded, repeated, and names
+/// that only look like it.
+test "the share links token leaves a query" {
+    assert query_without_view("view=t0k3n") == .None
+    assert query_without_view("view") == .None
+    assert query_without_view("a=1&view=t0k3n&b=x%20y+z") == .Some("a=1&b=x%20y+z")
+    assert query_without_view("vi%65w=t0k3n&q=1") == .Some("q=1") // a key is read decoded
+    assert query_without_view("view=a&view=b&x=") == .Some("x=")
+    assert query_without_view("views=1&preview=2&view_=3") == .Some("views=1&preview=2&view_=3")
+    assert query_without_view("&&a=1&") == .Some("a=1")
+    assert query_without_view("") == .None
+}
+
+/// Goal: the way on from a share link is a path on this origin, never
+/// another host (an open redirect). Method: paths that a browser reads
+/// as another host, kept as paths here.
+test "the way on stays on its origin" {
+    assert way_on("/docs/", .Some("q=1&view=t&b=2")) == "/docs/?q=1&b=2"
+    assert way_on("/", .Some("view=t")) == "/"
+    assert way_on("//evil.example/", .Some("view=t")) == "/evil.example/"
+    assert way_on("/\\evil.example/x", .Some("view=t&a=1")) == "/evil.example/x?a=1"
+    assert way_on("///\\//x", .None) == "/x"
+    assert way_on("", .None) == "/"
+}
+
+test "lookup and types" {
+    assert site_candidates("") == ["site/index.html"]
+    assert site_candidates("docs/") == ["site/docs/index.html"]
+    assert site_candidates("a.css") == ["site/a.css", "site/a.css/index.html"]
+    assert mime_for_path("x/Y.PNG") == "image/png"
+    assert mime_for_path("noext") == "application/octet-stream"
+    assert is_machinery("workflows/a.mjs") && is_machinery(".git/x") && is_machinery("a/.env")
+    assert !is_machinery("notes/a.md")
+}
+
+/// Goal: what opens as a document that runs script is told apart from
+/// a page and from inert bytes by the type's essence alone (audit: an
+/// SVG or XML file on a fragment's origin, opened directly, ran script
+/// there). Method: the scriptable types in the cases and parameters a
+/// header carries them; near misses that must stay inert; joined
+/// values, a quoted comma included, erring toward the sandbox; and each
+/// type `mime_for_path` serves, by its extension.
+test "scriptable media by essence" {
+    for scriptable in [
+        "image/svg+xml",
+        "IMAGE/SVG+XML",
+        "image/svg+xml; charset=utf-8",
+        " image/svg+xml ;charset=utf-8",
+        "\timage/Svg+Xml\t",
+        "application/xml",
+        "text/xml; charset=utf-8",
+        "Text/XSL",
+        "application/xhtml+xml",
+        "application/rss+xml",
+        "application/atom+xml; type=feed",
+        "application/vnd.example.thing+xml",
+        // joined: any scriptable one counts, wherever it is in the list
+        "text/plain, image/svg+xml",
+        "image/svg+xml, text/html",
+        "image/svg+xml; x=\"a, text/html\"",
+        "image/+xml",
+        "/svg+xml",
+    ] {
+        assert opened_as(scriptable) == Opened.ScriptableMedia // {scriptable:?}
+    }
+    // a quoted comma: a browser reads one HTML value, and so does this
+    // (the part after the comma names no type: `image/svg+xml"`)
+    for page in ["text/html", "text/html; charset=utf-8", "TEXT/HTML;charset=UTF-8", " text/html ", "text/plain, text/html", "text/html; x=\"a, image/svg+xml\""] {
+        assert opened_as(page) == Opened.Page // {page:?}
+    }
+    for inert in [
+        "",
+        "image/png",
+        "image/svg",
+        "image/svg+xmlx",
+        "svg+xml",
+        "text/markdown; charset=utf-8",
+        "text/plain; charset=image/svg+xml",
+        "text/javascript; charset=utf-8",
+        "application/json",
+        "application/pdf",
+        "application/octet-stream",
+        "text/htmlx",
+        "texthtml",
+    ] {
+        assert opened_as(inert) == Opened.Inert // {inert:?}
+    }
+    for (path, opened) in [
+        ("a.html", Opened.Page),
+        ("a.HTM", Opened.Page),
+        ("a.svg", Opened.ScriptableMedia),
+        ("a.xml", Opened.ScriptableMedia),
+        ("a.md", Opened.Inert),
+        ("a.png", Opened.Inert),
+        ("a.pdf", Opened.Inert),
+        ("a.js", Opened.Inert),
+        ("a.css", Opened.Inert),
+        ("a.json", Opened.Inert),
+        ("a.webmanifest", Opened.Inert),
+        ("a.mp4", Opened.Inert),
+        ("noext", Opened.Inert),
+    ] {
+        assert opened_as(mime_for_path(path)) == opened // {path}
+    }
+}
+
+/// Goal (FIN-391): a file is kept for good only when nothing can change
+/// under its name: the platform's own built names, and a fragment's
+/// files its fragment.json declares, never a page. A wrong yes hides a
+/// person's change for a year; a miss costs a 304. Valid: the
+/// platform's names; declared paths. Invalid: every bundler's name and
+/// look-alike undeclared, a UUID, a git SHA, a page, a name outside the
+/// declared folder.
+test "only a platform hash or a declared path is immutable" {
+    // the platform's own (crates/templates/bundle.rs)
+    for path in ["shell.f7db3bbd91f7.js", "chat.dca8eba10ae4.js.map", "site/chat.44e1677f9924.css", "shell.0123456789abcdef.js"] {
+        assert hashed(path) // {path}
+    }
+    // anything else, a bundler's name, a look-alike, or hand-made
+    let undeclared = [
+        "app.3f9a1c2e.js",              // 8 hex: Parcel's, or a git SHA
+        "build-3f9a1c2e.js",            // a git SHA in a name
+        "app.3f9a1c2ab.js",             // 9 hex
+        "shell.123456789012.js",        // digits alone: a number
+        "shell.abcdefabcdef.js",        // letters alone: a word
+        "assets/index-Ikq0sZO3.js",     // Vite's
+        "index-S4M26L7U.js",            // esbuild's
+        "main-3f9a2c1b4d5e6f70.js",     // Next.js's
+        "report-Nov2024a.pdf",
+        "styles-col2Grid.css",
+        "data-550e8400-e29b-41d4-a716-44665544abcd.json",
+        "menu-Summer24.css",
+        "hero-V2final.png",
+        "logo-dark.svg",
+        "2024-report.pdf",
+        "my-component.js",
+        "backup.20241105.tar",
+        "jquery-3.7.1.min.js",
+        "3f9a1c2e0123.d/app.js",        // a hashed folder names no file's bytes
+        "deadbeef0123",                 // the last part is the extension
+    ]
+    for path in undeclared {
+        assert !hashed(path) // {path}
+        assert !declared_immutable(.None, "c0ffee", path) // {path}
+        assert cache_control(hashed(path), true) == "public, max-age=60" // {path}
+    }
+    // declared: what its fragment.json names, and nothing else, for the
+    // commit it was read from alone
+    let live = "3f9a1c2e0123456789abcdef0123456789abcdef"
+    let stored = shape.text(Declared { commit: live.clone(), paths: ["assets/**", "fonts/inter.woff2"] })
+    let declared = Option.Some(stored)
+    for (path, pinned) in [
+        ("assets/index-Ikq0sZO3.js", true),
+        ("assets/menu-Summer24.css", true), // declared: the person's word
+        ("assets/deep/chunk-S4M26L7U.js", true),
+        ("fonts/inter.woff2", true),
+        ("fonts/other.woff2", false),
+        ("assets/index.html", false), // a page, never
+        ("assets/about.htm", false),
+        ("assetsx/a.js", false),
+        ("index-Ikq0sZO3.js", false),
+        ("app.3f9a1c2e.js", false),
+    ] {
+        assert declared_immutable(declared, live, path) == pinned // {path}
+    }
+    // another commit's paths (live moved, its install refused or to
+    // come), none, another shape, or no live: revalidated
+    let other = "0123456789abcdef0123456789abcdef3f9a1c2e"
+    for (stored, at) in [(declared.clone(), other), (declared.clone(), ""), (.None, live.clone()), (.Some(r#"["assets/**"]"#), live.clone()), (.Some("{"), live.clone()), (.Some(r#"{"commit":"x"}"#), live.clone())] {
+        assert !declared_immutable(stored, at, "assets/index-Ikq0sZO3.js") // {stored:?} at {at:?}
+    }
+    assert cache_control(true, true) == "public, max-age=31536000, immutable"
+    assert cache_control(true, false) == "private, max-age=31536000, immutable"
+    assert cache_control(false, false) == "private, no-cache"
+}
+
+/// Goal (FIN-340): a versioned `__file` names a commit as its tree row
+/// and `files.stat` do, and is kept for good, `private` unless the
+/// fragment is public. Invalid: a version cut short, too long, in
+/// capitals, or not hex.
+test "a files version is a commit and pins its bytes" {
+    let sha1 = "3f9a1c2e0123456789abcdef0123456789abcdef"
+    let sha256 = "3f9a1c2e0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+    assert valid_version(sha1) && valid_version(sha256)
+    for bad in ["", sha1[..39].clone(), "${sha1}0", std.text.upper(sha1), sha1.replace("3", "g"), "../../etc/passwd"] {
+        assert !valid_version(bad) // {bad}
+    }
+    assert (pinned_cache(true), pinned_cache(false)) == ("public, max-age=31536000, immutable", "private, max-age=31536000, immutable")
+    assert cache_control(true, false) == pinned_cache(false) // a pinned file is pinned the same way
+}
+
+/// Goal: a conditional GET is answered 304 exactly when it names the
+/// file's current tag. Method: tags as browsers and caches send them
+/// (weak, strong, lists, `*`) against strong and weak tags, and the
+/// ones that must miss (another commit, a tag cut short, no tag).
+test "entity tags" {
+    let file = file_etag("3f9a1c2e3f9a1c2e3f9a1c2e3f9a1c2e3f9a1c2e")
+    assert file == "\"3f9a1c2e3f9a1c2e3f9a1c2e3f9a1c2e3f9a1c2e\""
+    let page = page_etag("aaaa", "bbbb", "t")
+    assert page == "W/\"aaaa.bbbb.t\""
+    for header in [file.clone(), "W/$file", "\"x\", $file", " $file ,\"y\"", "*"] {
+        assert not_modified(header, file) // {header}
+    }
+    for header in ["W/\"aaaa.bbbb.t\"", "\"aaaa.bbbb.t\"", "\"zz\", W/\"aaaa.bbbb.t\""] {
+        assert not_modified(header, page) // {header}
+    }
+    for header in ["", "\"3f9a1c2e\"", "\"aaaa.cccc\"", "W/\"aaaa\"", "3f9a1c2e3f9a1c2e3f9a1c2e3f9a1c2e3f9a1c2e", "**"] {
+        assert !not_modified(header, file) && !not_modified(header, page) // {header}
+    }
+    // a tag names a live pin: another deploy is another tag; and its
+    // name: a rename, with no deploy, is another tag too
+    assert !not_modified(page_etag("aaaa", "bbbb", "t"), page_etag("aaaa", "cccc", "t"))
+    assert !not_modified(page_etag("aaaa", "bbbb", og_tag(.Some("Garden"))), page_etag("aaaa", "bbbb", og_tag(.Some("Meals"))))
+    assert og_tag(.None) != og_tag(.Some("x"))
+}
+
+priv const EMPTY: u64 = content_hash(b"")
+
+/// Goal: the build-time hash is FNV-1a 64 (so its tags are stable
+/// across builds of the same bytes). Method: the algorithm's published
+/// test vectors, and a `const` use.
+test "content hashes" {
+
+    assert EMPTY == 0xcbf2_9ce4_8422_2325
+    assert content_hash(b"a") == 0xaf63_dc4c_8601_ec8c
+    assert content_hash(b"foobar") == 0x8594_4171_f739_67e8
+    assert hash_etag(0xaf63_dc4c_8601_ec8c) == "\"af63dc4c8601ec8c\""
+}
+
+/// Goal: over https a fragment's origin reads its platform cookies
+/// (the share link's, an anonymous visitor's, a site session's) only
+/// under their `__Host-` names, which a browser holds host-only and
+/// Secure, so a cookie set for the whole domain never stands in for
+/// one; over plain http, where no such name can be held, the plain
+/// one. Method: a header carrying both names, read each way.
+test "origin cookies are host only over https" {
+    for base in [VIEW_COOKIE, ANON_COOKIE, "fragment_site"] {
+        let host = "__Host-$base"
+        assert cookie_name(base, true, "/") == host
+        assert cookie_name(base, false, "/") == base
+        let both = "$base=domain-wide; $host=own"
+        assert origin_cookie(both, base, true) == .Some("own") // {base}
+        assert origin_cookie("$base=domain-wide", base, true) == .None // {base}: the plain name is nobody's over https
+        assert origin_cookie(both, base, false) == .Some("domain-wide") // {base}: plain http reads the plain name
+    }
+    // a cookie under a narrower path cannot be `__Host-`
+    assert cookie_name("fragment_x", true, "/__op") == "fragment_x"
+}
+
+/// The `og:title` a page with this title carries.
+priv fn og(title: Option<str>) -> str {
+    let meta = fragment.core.manifest.Meta { title: title.clone(), description: .None, image: .None }
+    let out = inject_og("<head></head>", "juniper--k3x9", meta, "x")
+    let .Some((_, rest)) = base.split_once(out, r#"og:title" content=""#) else { return "" }
+    first_part(rest, "\"")
+}
+
+test "cookies and og" {
+    assert cookie("a=1; fragview=tok; b=2", "fragview") == .Some("tok")
+    assert cookie("a=1", "fragview") == .None
+    let meta = fragment.core.manifest.Meta { title: .Some("T<x>"), description: .None, image: .None }
+    let out = inject_og("<html><head></head></html>", "n", meta, "https://n/__preview.svg")
+    assert out.contains(r#"og:title" content="T&lt;x&gt;""#) && out.contains("__preview.svg")
+    assert inject_og(out, "n", meta, "x") == out
+    assert out.contains("<title>T&lt;x&gt;</title>")
+    let titled = inject_og("<head><title>Own</title></head>", "n", meta, "x")
+    assert titled.split("<title>").len() == 2 // a page's own title stays the only one
+    // its title as every reader shows it: trimmed; none, or only spaces,
+    // its label; its name in full, when that is its title, as such
+
+    assert [og(.Some("  Fred ")), og(.Some("   ")), og(.None), og(.Some("juniper--k3x9"))] == ["Fred", "juniper", "juniper", "juniper--k3x9"]
+    assert preview_svg("todo").starts_with("<svg")
+}
+
+/// Goal: no `return=` a browser can bring leaves the platform's origin
+/// (audit R1). Method: every form that once did (a space, tab, or CR/LF
+/// before `//`, an encoded slash or backslash, a scheme in the first
+/// segment), and the legitimate paths that must survive, against a host
+/// base and a dev fleet's path base, with the expected URL written out.
+test "return paths stay on the origin" {
+    let club = std.url.parse("https://fragment.club/")?
+    let dev = std.url.parse("http://127.0.0.1:8790/f/todo/")?
+    let hostile = [
+        "/ //evil.example",
+        "/\t//evil.example",
+        "/\r\n//evil.example",
+        "/\n//evil.example",
+        "/\u{7f}//evil.example",
+        "//evil.example",
+        "///evil.example",
+        "/\\evil.example",
+        "/\\/evil.example",
+        "/%2F/evil.example",
+        "/%2f%2fevil.example",
+        "/%5Cevil.example",
+        "/%09//evil.example",
+        "/%20//evil.example",
+        "/%0D%0A//evil.example",
+        "/ok\\..\\evil",
+        "/a b",
+        "https://evil.example/",
+        "evil.example",
+        "",
+    ]
+    for raw in hostile {
+        assert return_path(.Some(raw.clone())) == "/" // {raw:?}
+        assert return_url(club, .Some(raw.clone())).href() == "https://fragment.club/" // {raw:?}
+        assert return_url(dev, .Some(raw.clone())).href() == "http://127.0.0.1:8790/f/todo/" // {raw:?}
+    }
+    assert return_path(.None) == "/"
+    assert return_path(.Some("/${std.text.repeat("a", RETURN_PATH_MAX_BYTES)}")) == "/" // too long
+    let longest = "/${std.text.repeat("a", RETURN_PATH_MAX_BYTES - 1)}"
+    assert return_path(.Some(longest.clone())) == longest
+
+    // a scheme in the first segment is a path here, never a scheme
+    // (joined bare, `http:evil.example` under an https base was http://evil.example/)
+    assert return_url(club, .Some("/http:evil.example")).href() == "https://fragment.club/http:evil.example"
+    assert return_url(club, .Some("/javascript:alert(1)")).href() == "https://fragment.club/javascript:alert(1)"
+    assert return_url(dev, .Some("/https:evil.example")).href() == "http://127.0.0.1:8790/f/todo/https:evil.example"
+
+    let kept = [
+        ("/", "https://fragment.club/", "http://127.0.0.1:8790/f/todo/"),
+        ("/x", "https://fragment.club/x", "http://127.0.0.1:8790/f/todo/x"),
+        ("/a%20b", "https://fragment.club/a%20b", "http://127.0.0.1:8790/f/todo/a%20b"),
+        ("/c++/notes%2Fold", "https://fragment.club/c++/notes%2Fold", "http://127.0.0.1:8790/f/todo/c++/notes%2Fold"),
+        ("/__join?invite=abc", "https://fragment.club/__join?invite=abc", "http://127.0.0.1:8790/f/todo/__join?invite=abc"),
+        ("/auth/fragment?name=f&return=%2Fx", "https://fragment.club/auth/fragment?name=f&return=%2Fx", "http://127.0.0.1:8790/f/todo/auth/fragment?name=f&return=%2Fx"),
+        ("/doc#part", "https://fragment.club/doc#part", "http://127.0.0.1:8790/f/todo/doc#part"),
+    ]
+    for (raw, on_club, on_dev) in kept {
+        assert return_path(.Some(raw.clone())) == raw
+        assert return_url(club, .Some(raw.clone())).href() == on_club
+        assert return_url(dev, .Some(raw.clone())).href() == on_dev
+    }
+}
+
+/// Goal: the join alone keeps a path on the origin, should the filter in
+/// `return_path` ever miss a form. Method: paths the filter refuses,
+/// handed to the join directly: each stays a path under the base.
+test "the join alone stays on the origin" {
+    let club = std.url.parse("https://fragment.club/")?
+    for (path, expected) in [
+        ("//evil.example", "https://fragment.club//evil.example"),
+        ("/\\evil.example", "https://fragment.club//evil.example"),
+        ("/\t//evil.example", "https://fragment.club///evil.example"),
+        ("/http://evil.example/", "https://fragment.club/http://evil.example/"),
+    ] {
+        assert joined(club, path).href() == expected // {path:?}
+    }
+}
+
+/// Not in the Rust: what it answered for these paths.
+test "return paths are the rusts" {
+    let base = std.url.parse("https://fragment.club/f/x/")?
+    for (s, p, u) in [
+        ("/a?b=c#d", "/a?b=c#d", "https://fragment.club/f/x/a?b=c#d"),
+        ("/../../x", "/../../x", "https://fragment.club/x"),
+        ("/a b", "/", "https://fragment.club/f/x/"),
+        ("/%2e%2e/x", "/%2e%2e/x", "https://fragment.club/f/x"),
+        ("/./..//x", "/./..//x", "https://fragment.club/f//x"),
+        ("/é", "/é", "https://fragment.club/f/x/%C3%A9"),
+        ("/a/../../..", "/a/../../..", "https://fragment.club/"),
+        ("/:8080/x", "/:8080/x", "https://fragment.club/f/x/:8080/x"),
+        ("/x%", "/x%", "https://fragment.club/f/x/x%"),
+        ("/?view", "/?view", "https://fragment.club/f/x/?view"),
+        ("/#", "/#", "https://fragment.club/f/x/#"),
+    ] {
+        assert return_path(.Some(s.clone())) == p
+        assert return_url(base, .Some(s.clone())).href() == u
+    }
+}

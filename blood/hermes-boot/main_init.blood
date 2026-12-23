@@ -1,0 +1,343 @@
+namespace fragment.hermes_boot
+
+pub fn pre_init() needs { bridge.All } {
+    let t0 = os.Instant.now()
+    fragment.bridge.log.event("boot.pre_init", js.obj([]))
+    // The platform's names pinned first, with no lookup (FIN-1065): before
+    // the disk's daemon, the restore and Hermes look one up; then checked
+    // against the runtime's own answer beside the boot, past its exec of s6
+    if fragment.bridge.hosts.pin_from_env().is_some() {
+        let _ = try proc.Command.new("$OPT/bin/fragment-bridge").arg("pin-check").spawn()
+    }
+    let _ = try files.remove_dir_all(RUN)
+    files.create_dir_all(RUN) catch { e => fail_boot<()>("$RUN: $e") }
+    // A disk's mount first, beside everything else here (docs/computers.md,
+    // "A disk"): nothing reads /data before it is waited for, below
+    let disk: Option<fragment.bridge.disk.Mounting> = if fragment.bridge.disk.wanted() {
+        match (try fragment.bridge.disk.start()) {
+            .Ok(mounting) => .Some(mounting),
+            .Err(e) => {
+                fail_boot<()>("its disk: $e")
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+    // What Hermes would guess from whether it sees a container, the same
+    // on every runtime (hermes::RUNTIME_ENV); s6 hands it on to `main`.
+    // (The Rust sets it in its own environment; here each command this
+    // starts, and the exec, is given it: `with_runtime_env`.)
+    // Warm the gateway's files on the second CPU, and start its imports, while
+    // the platform restores /data (S3b: -0.2 s and -0.9 s).
+    let _ = try with_runtime_env(proc.Command.new("$OPT/bin/hermes-boot").arg("readahead")).spawn()
+    let home = home()
+    // Hermes' imports check its home: it exists, and is Hermes', before them
+    // (a restore pending replaces it; stage2 settles its ownership after).
+    let _ = try files.create_dir_all(home)
+    chown(home, hermes_ids())
+    let preload = with_runtime_env(proc.Command.new("/command/s6-setuidgid"))
+        .args(["hermes", "/opt/hermes/.venv/bin/python", "$OPT/preload.py"])
+        .env("HOME", home)
+        .env("HERMES_HOME", home)
+        .env("FRAGMENT_RUN", RUN)
+        .current_dir("/")
+    match (try preload.spawn()) {
+        .Ok(child) => {
+            let _ = try files.write_text("$RUN/preload.pid", "${child.id()}")
+        }
+        .Err(e) => fragment.bridge.log.event("boot.preload_failed", js.obj([("error", js.text("$e"))])),
+    }
+    // The relay's secret: fresh each boot, shared by the bridge and Hermes only.
+    let secret = random_hex(32)
+    write_private("$RUN/relay.secret", secret)
+    if env("RESTORE_PENDING") == .Some("1") {
+        let gate = os.Instant.now()
+        // bounded by GATE_MS_MAX
+        while !files.exists("/run/computer/restored") {
+            if gate.elapsed() > os.ms(GATE_MS_MAX) {
+                fail_boot<()>("the restore marker never came")
+            }
+            os.sleep_ms(20)
+        }
+        fragment.bridge.log.event("boot.gate_open", js.obj([("waitedMs", js.of(gate.elapsed_ms()))]))
+    }
+    match move disk {
+        .Some(mounting) => mount_disk(move mounting, home),
+        .None => {}
+    }
+    // What the last hold copied goes back before anything opens a database
+    // (the gateway waits for go): after a restore the platform's check has
+    // done it already; from a snapshot it is done here, so both wakes leave
+    // the same /data.
+    // on a disk, its live databases are never older than a copy: none goes back
+    match (try fragment.hermes_boot.held.put_back_on(fragment.bridge.disk.wanted(), fragment.hermes_boot.held.DATA, fragment.hermes_boot.held.STAGING)) {
+        .Ok(put) => if !put.is_empty() {
+            fragment.bridge.log.event("boot.put_back", js.obj([("databases", js.of(put.len()))]))
+        },
+        .Err(e) => fragment.bridge.log.event("boot.put_back_failed", js.obj([("error", js.text("$e"))])),
+    }
+    fragment.bridge.log.event("boot.init", js.obj([("ms", js.of(t0.elapsed_ms()))]))
+    let err = with_runtime_env(proc.Command.new("/init").args(["/command/with-contenv", "$OPT/bin/hermes-boot", "main"])).exec()
+    fail_boot<()>("exec /init: $err")
+}
+
+/// `c`, told the runtime's environment (hermes::RUNTIME_ENV).
+priv fn with_runtime_env(move c: proc.Command) -> proc.Command {
+    let told = move c
+    for (name, value) in fragment.hermes_boot.hermes.RUNTIME_ENV {
+        told = told.env(name, value)
+    }
+    told
+}
+
+/// Waits for its disk's mount (`fragment_bridge::disk`), then makes its
+/// home on it, Hermes' (the one made above is the image's, under the
+/// mount). A head that will not open is said to the platform, which
+/// destroys this start and starts again from the head before it; any other
+/// failure fails the boot.
+pub fn mount_disk(move mounting: fragment.bridge.disk.Mounting, home: str) needs { bridge.All } {
+    match (try (move mounting).wait()) {
+        .Ok(m) => fragment.bridge.log.event("boot.disk_mounted", js.obj([("ms", js.of(m.ms)), ("misses", js.of(m.misses))])),
+        .Err(.Failed(why)) => fail_boot<()>("its disk: $why"),
+        .Err(e) => {
+            let (why, blank, unmountable) = match e {
+                .Blank(why) => (why.clone(), true, false),
+                .Unmountable(why) => (why.clone(), false, true),
+                .Unusable(why) => (why.clone(), false, false),
+                .Failed(why) => (why.clone(), false, false),
+            }
+            fragment.bridge.log.event("boot.disk_unusable", js.obj([("why", js.of(why)), ("blank", js.of(blank)), ("unmountable", js.of(unmountable))]))
+            match (try told_unusable(why, blank, unmountable)) {
+                // its start destroys it (`disk::TOLD_WAIT_MS`)
+                .Ok(true) => os.sleep_ms(fragment.bridge.disk.TOLD_WAIT_MS),
+                .Ok(false) => fragment.bridge.log.event("boot.disk_unusable_untold", js.obj([("error", js.text("not taken: this life is not the one running"))])),
+                .Err(e) => fragment.bridge.log.event("boot.disk_unusable_untold", js.obj([("error", js.of(e.says))])),
+            }
+            os.exit<()>(UNUSABLE)
+        }
+    }
+    let _ = try files.create_dir_all(home)
+    chown(home, hermes_ids())
+}
+
+priv fn told_unusable(why: str, blank: bool, unmountable: bool) -> bool needs { bridge.All } fails { base.Oops } {
+    let api = fragment.bridge.api.Api.new(fragment.bridge.disk.ROUTE)?
+    let told = try api.disk_unusable(why, blank, unmountable)
+    api.free()
+    match told {
+        .Ok(began) => began,
+        .Err(e) => fail base.oops("$e"),
+    }
+}
+
+pub fn random_hex(bytes: u64) -> str needs { bridge.All } {
+    let buf: Vec<u8> = seq.repeat(0u8, bytes)
+    random(mut buf) catch { e => fail_boot<()>("/dev/urandom: $e") }
+    fragment.bridge.records.hex(buf)
+}
+
+priv fn random(mut buf: [u8]) needs { bridge.All } fails { os.Error } {
+    let f = files.open("/dev/urandom")?
+    defer f.close()
+    f.read_exact(mut buf)?
+}
+
+pub fn write_private(path: str, text: str) needs { bridge.All } {
+    files.write_text(path, text) catch { e => fail_boot<()>("$path: $e") }
+    let _ = try files.set_mode(path, 0x180) // 0600
+}
+
+pub fn readahead() needs { bridge.All } {
+    let list = files.read_to_string("$OPT/readahead.list") catch { e => os.exit(0) }
+    let buf: Vec<u8> = seq.repeat(0u8, 1 << 16)
+    for path in seq.first_of(list.lines(), READAHEAD_FILES_MAX) {
+        let _ = try read_through(path, mut buf)
+    }
+    os.exit<()>(0)
+}
+
+/// Reads a file to its end, and keeps none of it.
+priv fn read_through(path: str, mut buf: [u8]) needs { bridge.All } fails { os.Error } {
+    let f = files.open(path)?
+    defer f.close()
+    // bounded by the file
+    while f.read(mut buf)? > 0 {}
+}
+
+/// A CLI's program (`name`, one of `agents::CLIS`), the version its link
+/// names, read once as the bridge starts (`boot_main`, on a disk, for an
+/// agent it runs), as Hermes' user. Its first start after a wake otherwise
+/// reads it off the disk a miss at a time (4–8 s for Claude Code on
+/// preview). Read in order, in parts at once, the disk's daemon fetches it
+/// ahead on many connections into its cache, on this container's own disk,
+/// and the agent's first turn waits only for what has not come yet. It
+/// starts with the bridge, which runs such an agent beside Hermes' own
+/// steps (`boot_main`), and no sooner: the reads the bridge waits on would
+/// wait on it. Nothing installed, nothing read; a version it updates to
+/// while awake was written here, so it is local too.
+pub fn cli_warm(name: Option<str>) needs { bridge.All } {
+    let name = name.clone().filter({ n => fragment.hermes_boot.agents.bin_of(n).is_some() }) ?? fail_boot("hermes-boot warm <${std.text.join(seq.map(fragment.hermes_boot.agents.CLIS, { pair => pair.0.clone() }), " | ")}>")
+    match (try warm(cli_bin(name), WARM_BYTES_MAX, WARM_PARTS)) {
+        .Ok(.None) => {}
+        .Ok(.Some(w)) => fragment.bridge.log.event("cli.warmed", js.obj([("cli", js.of(name)), ("version", js.of(w.version)), ("bytes", js.of(w.bytes)), ("ms", js.of(w.ms))])),
+        .Err(e) => fragment.bridge.log.event("cli.warm_failed", js.obj([("cli", js.of(name)), ("error", js.of(e.says))])),
+    }
+    os.exit<()>(0)
+}
+
+/// What `warm` read: the version its link names (its file's name), how
+/// much, and how long it took.
+pub struct Warmed {
+    pub version: Option<str>,
+    pub bytes: u64,
+    pub ms: u64,
+}
+
+/// Reads the regular file `link` names, at most its first `max` bytes, in
+/// `parts` (at least one) contiguous parts at once, and keeps none of it.
+/// None when there is no such file.
+pub fn warm(link: str, max: u64, parts: u64) -> Option<Warmed> needs { bridge.All } fails { base.Oops } {
+    let t = os.Instant.now()
+    // opened without waiting (a pipe's open would wait for a writer), then
+    // looked at: what is read is what was looked at, whatever the link
+    // names by then
+    let how = files.Open { read: true, flags: std.os.O_NONBLOCK, ..files.how() }
+    let f = match (try how.open(link)) {
+        .Ok(f) => move f,
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return .None
+            }
+            fail base.oops("${link}: $e")
+        }
+    }
+    defer f.close()
+    let m = f.metadata() catch { e => fail base.oops("${link}: $e") }
+    if !m.is_file() {
+        fail base.oops("${link}: not a file")
+    }
+    let version = (try files.read_link(link)).ok().and_then({ move p => paths.file_name(p) })
+    let len = std.num.min(m.len, max)
+    let each = std.num.max(nums.div_ceil(len, std.num.max(parts, 1)), 1)
+    let bytes = read_parts(f, len, each) catch { e => fail base.oops("${link}: $e") }
+    .Some(Warmed { version, bytes, ms: t.elapsed_ms() })
+}
+
+/// Its first `len` bytes, in parts of `each` at once: how many were read.
+priv fn read_parts(f: files.File, len: u64, each: u64) -> u64 needs { bridge.All } fails { os.Error } {
+    let read: Vec<Result<u64, os.Error>> = []
+    let fd = f.raw_fd()
+    scope {
+        let readers = Vec.new_linear<std.tasks.Task<Result<u64, os.Error>, std.tasks.NoError>>()
+        let from = 0u64
+        while from < len {
+            let at = from
+            readers.push_linear(fork { try read_part(fd, at, std.num.min(at + each, len)) })
+            from += each
+        }
+        Vec.drain_with(move readers, { move t => read.push(std.tasks.Task.join_ok(move t)) })
+    }
+    let sum = 0u64
+    for r in read {
+        sum += match r {
+            .Ok(n) => n,
+            .Err(e) => fail e.clone(),
+        }
+    }
+    sum
+}
+
+priv fn read_part(fd: i32, from: u64, to: u64) -> u64 needs { bridge.All } fails { os.Error } {
+    let at = from
+    let buf: Vec<u8> = seq.repeat(0u8, 1 << 20)
+    // bounded by `to`
+    while at < to {
+        let want = std.num.min(to - at, buf.len())
+        match (try files.read_at_fd(fd, mut buf[0..want], at)) {
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+                at += n
+            }
+            .Err(e) => if !(e.kind is .Interrupted) {
+                fail e
+            },
+        }
+    }
+    at - from
+}
+
+/// Starts `warm <name>` as Hermes' user, waited for off the boot's path.
+pub fn spawn_warm(app: App, name: str) needs { bridge.All } {
+    match (try proc.Command.new("/command/s6-setuidgid").args(["hermes", "$OPT/bin/hermes-boot", "warm", name.clone()]).spawn()) {
+        .Ok(child) => app.jobs.go(.Wait { child }),
+        .Err(e) => fragment.bridge.log.event("cli.warm_failed", js.obj([("cli", js.of(name)), ("error", js.text("$e"))])),
+    }
+}
+
+/// An agent's desktop, as a viewer that finds its screen down asks for it
+/// (the bridge runs this, the agent's fragment last, at most once a minute
+/// while it stays down): only an agent the ready file names, whose profile
+/// is whole.
+pub fn screen_start(agent: Option<str>) needs { bridge.All } {
+    let agent = agent ?? fail_boot("screen-start <agent fragment>")
+    match (try ready_file_read()) {
+        .Ok(ready) => if !ready.agents.contains(agent) {
+            fail_boot<()>("no desktop to start: $agent is no agent of this computer's")
+        },
+        .Err(e) => fail_boot<()>("no desktop to start: the ready file does not read: ${e.says}"),
+    }
+    let home = home()
+    let profile = fragment.bridge.runtime.relay.wire.profile(agent)
+    fragment.bridge.log.event("screen.start", js.obj([("agent", js.of(agent)), ("profile", js.of(profile))]))
+    let err = proc.Command.new("/command/s6-setuidgid")
+        .args(["hermes", "/opt/hermes/.venv/bin/hermes", "-p", profile, "computer-use", "screen", "start"])
+        .env("HOME", home)
+        .env("HERMES_HOME", home)
+        .exec()
+    fail_boot<()>("exec hermes computer-use: $err")
+}
+
+priv fn ready_file_read() -> fragment.bridge.ready.Prepared needs { bridge.All } fails { base.Oops } {
+    let b = files.read("$RUN/$READY_FILE") catch { e => fail base.oops("$e") }
+    fragment.bridge.ready.parse(b)?
+}
+
+/// At image build: what the boot reads instead of finding it each time, and
+/// the platform skill (skills.rs), from the image's own `fragment` CLI.
+pub fn build_info() needs { bridge.All } {
+    fragment.hermes_boot.desktop.front_tabs("/opt/hermes") catch { e => fail_boot<()>(e.says) }
+    let plugins = fragment.hermes_boot.hermes.lean_plugins("/opt/hermes/plugins")
+    files.write_text("$OPT/lean-plugins.txt", std.text.join(plugins, "\n")) catch { e => fail_boot<()>("$e") }
+    // The desktop image already contains regular distro Chromium. Its PM
+    // marker names Chrome for Testing, which is not our desktop default.
+    let full = fragment.hermes_boot.hermes.SYSTEM_CHROMIUM
+    let runs = (try files.metadata(full)) is .Ok(m) && m.is_file() && m.mode & 0x49 != 0 // 0111
+    if !paths.is_absolute(full) || !runs {
+        fail_boot<()>("the image has no regular Chromium that runs: ${base.quoted(full)}")
+    }
+    let chromium = fragment.hermes_boot.hermes.CHROMIUM
+    files.write_text(chromium, fragment.hermes_boot.hermes.chromium_script(full)) catch { e => fail_boot<()>("$chromium: $e") }
+    files.set_mode(chromium, 0x1ed) catch { e => fail_boot<()>("$chromium: $e") } // 0755
+    // every distro Chromium's headless throwaway profile in /tmp, however started
+    let launcher = files.read_to_string(full) catch { e => fail_boot("${base.quoted(full)}: $e") }
+    let hook = fragment.hermes_boot.hermes.CHROMIUM_HOOK
+    if !fragment.hermes_boot.hermes.launcher_sources_hooks(launcher) {
+        fail_boot<()>("${base.quoted(full)} no longer sources /etc/chromium.d: $hook would not run")
+    }
+    files.write_text(hook, fragment.hermes_boot.hermes.chromium_hook()) catch { e => fail_boot<()>("$hook: $e") }
+    files.set_mode(hook, 0x1a4) catch { e => fail_boot<()>("$hook: $e") } // 0644
+    let cli = proc.Command.new(FRAGMENT_CLI).arg("skill").output() catch { e => fail_boot("$FRAGMENT_CLI skill: $e") }
+    if !cli.status.success() {
+        fail_boot<()>("$FRAGMENT_CLI skill: ${std.text.from_utf8_lossy(cli.stderr)}")
+    }
+    let skill = fragment.hermes_boot.skills.platform_skill(std.text.from_utf8_lossy(cli.stdout)) catch { e => fail_boot(e.says) }
+    fragment.hermes_boot.skills.write_platform_skill(fragment.hermes_boot.skills.PLATFORM_DIR, skill) catch { e => fail_boot<()>("${fragment.hermes_boot.skills.PLATFORM_DIR}: $e") }
+    for dir in [fragment.hermes_boot.skills.PLATFORM_DIR, fragment.hermes_boot.skills.BUNDLED_DIR] {
+        fragment.hermes_boot.skills.check_references(dir) catch { e => fail_boot<()>("$dir: $e") }
+    }
+    os.line("${plugins.len()} plugins disabled; Chromium ${base.quoted(full)} as $chromium; the platform skill, ${skill.len()} bytes")
+    os.exit<()>(0)
+}

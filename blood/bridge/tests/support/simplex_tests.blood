@@ -1,0 +1,716 @@
+/// The SimpleX lab's harness, shared by tests/simplex.rs (by hand) and
+/// tests/docker.rs (the real Hermes image): a local SMP server (and, for
+/// files, an XFTP server) and simplex-chat v7.0.3 clients in Docker
+/// (`tests/simplex/lab.Dockerfile`), each driven over its bot API.
+namespace fragment.bridge.tests.support.simplex
+
+/// The SMP server, pinned: v7.0.1 by its multi-arch index's digest (Docker
+/// Hub), the version the lab runs (tests/simplex.rs).
+pub const SMP_IMAGE: str = "simplexchat/smp-server:v7.0.1@sha256:7d825822839a9d5ee9e9a99563d77a319816c7a8e0b4b7bf4dcebe448897af54"
+pub const LAB_IMAGE: str = "fragment-simplex-lab:7.0.3"
+/// The core finite.computer's agents ran (`tests/simplex/old.Dockerfile`):
+/// an old agent whose conversation a new one adopts (FIN-463).
+pub const OLD_IMAGE: str = "fragment-simplex-lab-old:7.0.2"
+/// The SMP server's name on the lab's network: a domain, as its image's
+/// entrypoint wants one with a dot.
+pub const SMP_HOST: str = "smp.lab.test"
+/// The XFTP server (files past what goes inline), pinned the same way.
+pub const XFTP_IMAGE: str = "simplexchat/xftp-server:v7.0.1@sha256:69a7f95746bb3c094ac36154ee8e7a8f552b5d9231587b88e6699d089003d26b"
+pub const XFTP_HOST: str = "xftp.lab.test"
+
+pub fn docker(args: [str]) -> str needs { bridge.All } fails { base.Oops } {
+    let out = proc.Command.new("docker").args(args).output() catch { e => fail base.oops("docker: $e") }
+    if !out.status.success() {
+        let words = std.text.join(args.to_vec(), " ")
+        fail base.oops("docker ${words}: ${base.trimmed(std.text.from_utf8_lossy(out.stderr))}")
+    }
+    base.trimmed(std.text.from_utf8_lossy(out.stdout))
+}
+
+pub fn uid_gid() -> str needs { bridge.All } {
+    "${id("-u")}:${id("-g")}"
+}
+
+priv fn id(flag: str) -> str needs { bridge.All } {
+    base.trimmed(std.text.from_utf8_lossy(base.sure((try proc.Command.new("id").arg(flag).output()), "id runs").stdout))
+}
+
+/// One Docker network, one SMP server, and clients, all named
+/// `<prefix>-…`; each client's database in `dir/<name>` on the host.
+pub struct Lab {
+    pub prefix: str,
+    pub dir: str,
+    pub server: str,
+    /// `xftp://…`, for a lab that carries files.
+    pub xftp: Option<str>,
+    pub clients: Vec<str>,
+}
+
+pub fn Lab.up(name: str) -> Lab needs { bridge.All } {
+    Lab.up_with(name, false)
+}
+
+/// `docker build`s the image `tag` of `file` (in tests/simplex), once a run.
+priv fn built(file: str, tag: str, why: str) needs { bridge.All } {
+    let _ = fragment.bridge.tests.support.once(file, { =>
+        let context = paths.join(fragment.bridge.tests.support.crate_dir(), "tests/simplex")
+        let _ = base.sure((try docker(["build", "--load", "--platform", "linux/amd64", "-q", "-f", paths.join(context, file), "-t", tag.clone(), context.clone()])), why)
+        "built"
+    })
+}
+
+/// `files`: with an XFTP server too, every client given it, a files
+/// folder (`/data/files`), and a bot that allows files.
+pub fn Lab.up_with(name: str, files: bool) -> Lab needs { bridge.All } {
+    // built unless it is here already and the run says it built its
+    // images (CI's Docker lane builds the two computer images ahead,
+    // never this one: a fresh runner has none); once a run, since a
+    // docker-container builder's `--load` sends the whole image to
+    // Docker on every build, cached or not
+    let have = (try docker(["image", "inspect", "--format", "{{.Id}}", LAB_IMAGE])).is_ok()
+    if !have || os.env("FRAGMENT_DOCKER_SKIP_BUILD").is_none() {
+        built("lab.Dockerfile", LAB_IMAGE, "the lab's image builds")
+    }
+    let prefix = "sxlab-$name-${fragment.bridge.tests.support.of_process(os.pid().to_u64())}"
+    let dir = paths.join(fragment.bridge.tests.support.target_tmp(), prefix)
+    emptied(dir)
+    let net = "$prefix-net"
+    fragment.bridge.tests.support.swept("docker")
+    let _ = base.sure((try docker(["network", "create", fragment.bridge.tests.support.marked(), net.clone()])), "a network")
+    let smp = "$prefix-smp"
+    let _ = base.sure((try docker(["run", "-d", fragment.bridge.tests.support.marked(), "--name", smp.clone(), "--network", net.clone(), "--network-alias", SMP_HOST, "-e", "ADDR=$SMP_HOST", "-e", "WEB_MANUAL=1", SMP_IMAGE])), "the SMP server starts")
+    let t0 = clock.now()
+    let fingerprint = loop {
+        if (try docker(["exec", smp.clone(), "cat", "/etc/opt/simplex/fingerprint"])) is .Ok(fp) {
+            if !fp.is_empty() && (try docker(["logs", smp.clone()])).is_ok() && logs(smp).contains("Serving SMP protocol") {
+                break fp
+            }
+        }
+        if clock.now() - t0 >= os.secs(90) {
+            fragment.bridge.tests.support.broken<()>("the SMP server is not serving after 90 s: ${logs(smp)}")
+        }
+        os.sleep_ms(250)
+    }
+    let xftp: Option<str> = if files { .Some(xftp_of(prefix, net)) } else { .None }
+    Lab { prefix, dir, server: "smp://$fingerprint@$SMP_HOST", xftp, clients: [] }
+}
+
+/// The lab's own folder, made anew. (`up_with`'s `files` is its files' flag.)
+priv fn emptied(dir: str) needs { bridge.All } {
+    let _ = (try files.remove_dir_all(dir))
+    base.sure((try files.create_dir_all(dir)), "the lab's directory")
+}
+
+/// The lab's XFTP server, serving: its `xftp://…`.
+priv fn xftp_of(prefix: str, net: str) -> str needs { bridge.All } {
+    let ctr = "$prefix-xftp"
+    let _ = base.sure((try docker(["run", "-d", fragment.bridge.tests.support.marked(), "--name", ctr.clone(), "--network", net.clone(), "--network-alias", XFTP_HOST, "-e", "ADDR=$XFTP_HOST", "-e", "QUOTA=1gb", "-e", "PASS=", "--tmpfs", "/srv/xftp:rw,size=256m", XFTP_IMAGE])), "the XFTP server starts")
+    let t0 = clock.now()
+    loop {
+        if (try docker(["exec", ctr.clone(), "cat", "/etc/opt/simplex-xftp/fingerprint"])) is .Ok(fp) {
+            if !fp.is_empty() && logs(ctr).contains("Listening on port") {
+                return "xftp://$fp@$XFTP_HOST"
+            }
+        }
+        if clock.now() - t0 >= os.secs(90) {
+            fragment.bridge.tests.support.broken<()>("the XFTP server is not serving after 90 s: ${logs(ctr)}")
+        }
+        os.sleep_ms(250)
+    }
+}
+
+pub fn Lab.container(me: Lab, name: str) -> str {
+    "${me.prefix}-$name"
+}
+
+pub fn Lab.db_dir(me: Lab, name: str) -> str {
+    paths.join(me.dir, name)
+}
+
+/// Starts client `name` (its database kept across starts) and connects
+/// to its bot API. `bot`: `--create-bot-display-name`, else a person's
+/// `--user-display-name`.
+pub fn Lab.start(mut me: Lab, name: str, bot: bool) -> Api needs { bridge.All } {
+    me.start_client(name, bot, false)
+}
+
+/// An old finite.computer agent's core (v7.0.2), as its runtime ran it:
+/// its database `identity` in `/data`, named FiniteAgent, muted.
+pub fn Lab.start_old(mut me: Lab, name: str) -> Api needs { bridge.All } {
+    if (try docker(["image", "inspect", "--format", "{{.Id}}", OLD_IMAGE])).is_err() || os.env("FRAGMENT_DOCKER_SKIP_BUILD").is_none() {
+        built("old.Dockerfile", OLD_IMAGE, "the old core's image builds")
+    }
+    let data = me.db_dir(name)
+    for sub in ["files", "tmp"] {
+        base.sure((try files.create_dir_all(paths.join(data, sub))), "its folders")
+    }
+    let ctr = me.container(name)
+    let _ = (try docker(["rm", "-f", ctr.clone()]))
+    let (vol, net, ids) = ("$data:/data", "${me.prefix}-net", uid_gid())
+    let args = [
+        "run", "-d", fragment.bridge.tests.support.marked(), "--name", ctr.clone(), "--network", net.clone(), "--user", ids.clone(), "-e", "HOME=/data", "-e", "LAB_API_PORT=5226", "-p", "127.0.0.1::5226", "-v", vol.clone(), OLD_IMAGE,
+        "-d", "/data/identity", "-p", "5225", "--mute", "--user-display-name", "FiniteAgent", "--files-folder", "/data/files", "--temp-folder", "/data/tmp", "-s", me.server.clone(),
+    ]
+    let _ = base.sure((try docker(args)), "the old core starts")
+    me.connected(name)
+}
+
+/// The bot API of client `name`, whose container has started.
+priv fn Lab.connected(mut me: Lab, name: str) -> Api needs { bridge.All } {
+    let ctr = me.container(name)
+    if !me.clients.any({ c => c == name }) {
+        me.clients.push(name.clone())
+    }
+    let port = base.sure((try docker(["port", ctr.clone(), "5226/tcp"])), "its port")
+    let addr = base.must(seq.first(port.lines()), "a port")
+    match move (try Api.connect("ws://$addr", name, me.dir)) {
+        .Ok(api) => move api,
+        .Err(e) => fragment.bridge.tests.support.broken("$ctr's bot API: $e\n${logs(ctr)}"),
+    }
+}
+
+/// A person's client on SimpleX's preset servers, the internet's, not
+/// the lab's (a phone's app, as it comes), with a files folder.
+pub fn Lab.start_on_presets(mut me: Lab, name: str) -> Api needs { bridge.All } {
+    me.start_client(name, false, true)
+}
+
+priv fn Lab.start_client(mut me: Lab, name: str, bot: bool, presets: bool) -> Api needs { bridge.All } {
+    let data = me.db_dir(name)
+    base.sure((try files.create_dir_all(data)), "its directory")
+    let ctr = me.container(name)
+    let _ = (try docker(["rm", "-f", ctr.clone()]))
+    let vol = "$data:/data"
+    let who = if bot { "--create-bot-display-name" } else { "--user-display-name" }
+    let (net, ids) = ("${me.prefix}-net", uid_gid())
+    let args: Vec<str> = [
+        "run", "-d", fragment.bridge.tests.support.marked(), "--name", ctr.clone(), "--network", net.clone(), "--user", ids.clone(), "-e", "HOME=/data", "-e", "LAB_API_PORT=5226", "-p", "127.0.0.1::5226", "-v", vol.clone(),
+        LAB_IMAGE, "-d", "/data/sx", "-p", "5225", who.clone(), name.clone(), "-y",
+    ]
+    if !presets {
+        args.append_cloned(["-s", me.server.clone()])
+    }
+    // its SMP agent's own log, in its container's (kept at the lab's end)
+    if os.env("SIMPLEX_LAB_LOG_AGENT").is_some() {
+        args.append_cloned(["--log-agent", "-l", "info"])
+    }
+    if !presets && me.xftp is .Some(xftp) {
+        args.append_cloned(["--xftp-server", xftp.clone()])
+    }
+    if me.xftp.is_some() || presets {
+        base.sure((try files.create_dir_all(paths.join(data, "files"))), "its files folder")
+        base.sure((try files.create_dir_all(paths.join(data, "tmp"))), "its temp folder")
+        // its temp folder on the files' device: a received file is renamed
+        // from one into the other ("Invalid cross-device link" otherwise,
+        // as /tmp and /data are on a computer too)
+        args.append_cloned(["--files-folder", "/data/files", "--temp-folder", "/data/tmp"])
+        if bot {
+            args.push("--create-bot-allow-files")
+        }
+    }
+    let _ = base.sure((try docker(args)), "the client starts")
+    me.connected(name)
+}
+
+/// SIGTERM, then the container goes (its database stays on the host).
+pub fn Lab.stop(me: Lab, name: str) needs { bridge.All } {
+    let ctr = me.container(name)
+    let _ = base.sure((try docker(["stop", "-t", "10", ctr.clone()])), "it stops")
+    let _ = base.sure((try docker(["rm", "-f", ctr.clone()])), "it goes")
+}
+
+/// A copy of `name`'s database files, to put back later: a disk that
+/// goes back in time.
+pub fn Lab.snapshot(me: Lab, name: str, to: str) needs { bridge.All } {
+    let (from, to) = (me.db_dir(name), paths.join(me.dir, to))
+    let _ = (try files.remove_dir_all(to))
+    base.sure((try files.create_dir_all(to)), "the snapshot's directory")
+    for f in db_files(from) {
+        let _ = base.sure((try files.copy(f, paths.join(to, base.must(paths.file_name(f), "a name")))), "copied")
+    }
+}
+
+pub fn Lab.restore(me: Lab, name: str, from: str) needs { bridge.All } {
+    let (to, from) = (me.db_dir(name), paths.join(me.dir, from))
+    for f in db_files(to) {
+        base.sure((try files.remove_file(f)), "removed")
+    }
+    for f in db_files(from) {
+        let _ = base.sure((try files.copy(f, paths.join(to, base.must(paths.file_name(f), "a name")))), "restored")
+    }
+}
+
+/// Rust runs this when the value goes; here its test calls it, at its end
+/// (one that fails leaves its containers: `docker rm -f` those named
+/// `sxlab-…`).
+pub fn Lab.drop(me: Lab) needs { bridge.All } {
+    for c in me.clients {
+        let ctr = me.container(c)
+        let _ = (try files.write_text(paths.join(me.dir, "$c.log"), logs(ctr)))
+        let _ = (try docker(["rm", "-f", ctr.clone()]))
+    }
+    // the server's log too, however the test ended (a stall's evidence)
+    let _ = (try files.write_text(paths.join(me.dir, "smp.log"), logs(me.container("smp"))))
+    let _ = (try docker(["rm", "-f", me.container("smp")]))
+    let _ = (try docker(["rm", "-f", me.container("xftp")]))
+    let _ = (try docker(["network", "rm", "${me.prefix}-net"]))
+}
+
+pub fn db_files(dir: str) -> Vec<str> needs { bridge.All } {
+    let all = files.read_dir(dir) catch { _ => [] }
+    let v = seq.map(seq.keep(all, { e => e.name.starts_with("sx_") }), { e => paths.join(dir, e.name) })
+    v.sort()
+    v
+}
+
+pub fn logs(container: str) -> str needs { bridge.All } {
+    match (try proc.Command.new("docker").args(["logs", container.clone()]).output()) {
+        .Ok(o) => "${std.text.from_utf8_lossy(o.stdout)}${std.text.from_utf8_lossy(o.stderr)}",
+        .Err(_) => "",
+    }
+}
+
+/// A client's bot API: `{"corrId", "cmd"}` out; `{"corrId", "resp"}` its
+/// answer, `{"resp"}` what it says on its own. Every frame read is also
+/// appended to `<lab>/<name>.frames.jsonl`.
+pub struct Api {
+    pub ws: wsock.Socket,
+    pub next: u64,
+    pub events: Vec<std.json.Value>,
+    pub log: str,
+}
+
+pub fn Api.connect(url: str, name: str, dir: str) -> Api needs { bridge.All } fails { base.Oops } {
+    let t0 = clock.now()
+    loop {
+        match move (try wsock.connect(url, http.headers(), wsock.Limits {}, clock.NEVER)) {
+            .Ok(ws) => return Api { ws: move ws, next: 1, events: [], log: paths.join(dir, "$name.frames.jsonl") },
+            .Err(e) => {
+                if clock.now() - t0 > os.secs(60) {
+                    fail base.oops("$e")
+                }
+                let _ = task.sleep(os.ms(250))
+            }
+        }
+    }
+}
+
+/// Its client is gone, or its test over (Rust's drop of it).
+pub fn Api.free(move me: Api) needs { bridge.All } {
+    let Api { ws, .. } = move me
+    ws.free()
+}
+
+pub fn Api.keep(me: Api, dir: str, v: std.json.Value) needs { bridge.All } {
+    let f = base.sure((try files.Open { create: true, append: true, ..files.how() }.open(me.log)), "the frames' log")
+    base.sure((try f.write_all(std.bytes.of_str("${std.json.encode(js.obj([("dir", js.of(dir)), ("frame", v.clone())]))}\n"))), "written")
+    f.close()
+}
+
+pub fn Api.read(mut me: Api, within: u64) -> Option<std.json.Value> needs { bridge.All } {
+    loop {
+        let until = clock.after(within)
+        let got = task.select<Option<Option<Result<wsock.Message, wsock.Error>>>>({ mut w => {
+            let one = me.ws.poll(mut w)
+            if one is .None && w.at(until) { .Some(.None) } else if one is .None { .None } else { .Some(one) }
+        } })
+        match got ?? .None {
+            .None => return .None,
+            .Some(.None) => fragment.bridge.tests.support.broken<()>("the bot API closed"),
+            .Some(.Some(.Err(e))) => fragment.bridge.tests.support.broken<()>("reading the bot API: $e"),
+            .Some(.Some(.Ok(.Text { text }))) => {
+                let v = base.sure((try js.parse(text)), "a frame is JSON")
+                me.keep("in", v)
+                return .Some(v)
+            }
+            .Some(.Some(.Ok(_))) => {}
+        }
+    }
+}
+
+/// Sends `cmd`; its answer (`resp`), events read meanwhile queued.
+pub fn Api.cmd(mut me: Api, cmd: str) -> std.json.Value needs { bridge.All } {
+    let id = "${me.next}"
+    me.next += 1
+    let frame = js.obj([("corrId", js.of(id)), ("cmd", js.of(cmd))])
+    me.keep("out", frame)
+    base.sure((try me.ws.send(.Text { text: std.json.encode(frame) })), "sent")
+    let until = clock.after(os.secs(60))
+    loop {
+        let now = clock.now()
+        if now > until {
+            fragment.bridge.tests.support.broken<()>("no answer to `$cmd` in 60 s")
+        }
+        if me.read(until - now) is .Some(v) {
+            if js.at(v, "corrId").as_str() == .Some(id.clone()) {
+                return js.at(v, "resp")
+            }
+            me.events.push(js.at(v, "resp"))
+        }
+    }
+}
+
+/// The next event `pred` takes, within `within`; others stay queued.
+pub fn Api.wait(mut me: Api, within: u64, pred: (std.json.Value) -> bool) -> std.json.Value needs { bridge.All } {
+    for i in 0..me.events.len() {
+        if pred(me.events[i]) {
+            return base.sure((try me.events.remove(i)), "in range")
+        }
+    }
+    let until = clock.after(within)
+    loop {
+        let now = clock.now()
+        if now > until {
+            fragment.bridge.tests.support.broken<()>("no such event in ${within / os.ms(1)} ms; queued: ${std.text.join(seq.map(me.events, { e => tag(e) }), ", ")}")
+        }
+        if me.read(until - now) is .Some(v) {
+            let resp = js.at(v, "resp")
+            if pred(resp) {
+                return resp
+            }
+            me.events.push(resp)
+        }
+    }
+}
+
+/// Whatever arrives for `d`, queued.
+pub fn Api.drain(mut me: Api, d: u64) needs { bridge.All } {
+    let until = clock.after(d)
+    loop {
+        let now = clock.now()
+        if now > until {
+            return
+        }
+        if me.read(until - now) is .Some(v) {
+            me.events.push(js.at(v, "resp"))
+        }
+    }
+}
+
+pub fn tag(v: std.json.Value) -> str {
+    js.at(v, "type").as_str() ?? "?"
+}
+
+/// `v[a][b][c]…`, as serde_json's index reads it.
+pub fn deep(v: std.json.Value, path: [str]) -> std.json.Value {
+    let at = v.clone()
+    for key in path {
+        at = js.at(at, key)
+    }
+    at
+}
+
+/// The person's app: what it received, in order, from the agent.
+pub fn received(mut person: Api, within: u64, done: ([str]) -> bool) -> Vec<str> needs { bridge.All } {
+    let t0 = clock.now()
+    let got: Vec<str> = []
+    // bounded by `within`
+    loop {
+        for e in std.mem.take(mut person.events) {
+            if tag(e) == "newChatItems" {
+                for ci in js.items(js.at(e, "chatItems")) {
+                    let item = js.at(ci, "chatItem")
+                    if deep(item, ["chatDir", "type"]) == js.text("directRcv") && deep(item, ["content", "type"]) == js.text("rcvMsgContent") {
+                        got.push(deep(item, ["content", "msgContent", "text"]).as_str() ?? "")
+                    }
+                }
+            }
+        }
+        if done(got) {
+            return got
+        }
+        if clock.now() - t0 >= within {
+            let only = seq.map(got, { t => base.quoted(fragment.bridge.simplex.wire.cut(t, 40)) })
+            fragment.bridge.tests.support.broken<()>("the person received only [${std.text.join(only, ", ")}] within ${within / os.ms(1)} ms")
+        }
+        person.drain(os.ms(200))
+    }
+}
+
+/// A file the person's app received from the agent as `kind` (`voice`,
+/// `image`, `file`): its message's content, and the file itself, fetched
+/// whole as an app fetches one (`/freceive`, once its description is ready:
+/// the agent's upload done), at its path under `files` (the person's files
+/// folder, on the host). Other events stay queued.
+pub fn received_file(mut person: Api, its: str, kind: str, within: u64) -> (std.json.Value, str) needs { bridge.All } {
+    let e = person.wait(within, { e => tag(e) == "newChatItems" && has_file_of(e, kind) })
+    let ci = base.must(seq.find(js.items(js.at(e, "chatItems")), { c => is_file_of(c, kind) }), "its item")
+    let id = base.must(deep(ci, ["chatItem", "file", "fileId"]).as_i64(), "its file")
+    let _ = person.wait(within, { e => tag(e) == "rcvFileDescrReady" && file_id(e) == .Some(id) })
+    let r = person.cmd("/freceive $id")
+    if tag(r).contains("rror") {
+        fragment.bridge.tests.support.broken<()>("/freceive $id: ${std.json.encode(r)}")
+    }
+    let done = person.wait(within, { e => tag(e) == "rcvFileComplete" && file_id(e) == .Some(id) })
+    let path = base.must(deep(done, ["chatItem", "chatItem", "file", "fileSource", "filePath"]).as_str(), "where it is")
+    (deep(ci, ["chatItem", "content", "msgContent"]), paths.join(its, path))
+}
+
+/// An item received that is a file, sent as `kind`.
+priv fn is_file_of(ci: std.json.Value, kind: str) -> bool {
+    deep(ci, ["chatItem", "chatDir", "type"]) == js.text("directRcv") && deep(ci, ["chatItem", "content", "msgContent", "type"]) == js.of(kind) && deep(ci, ["chatItem", "file", "fileId"]).as_i64().is_some()
+}
+
+/// An event that says of such an item.
+priv fn has_file_of(e: std.json.Value, kind: str) -> bool {
+    js.items(js.at(e, "chatItems")).any({ c => is_file_of(c, kind) })
+}
+
+/// The file an event of one names.
+pub fn file_id(e: std.json.Value) -> Option<i64> {
+    deep(e, ["chatItem", "chatItem", "file", "fileId"]).as_i64()
+}
+
+/// A restored bridge and its peer have both finished ratchet recovery.
+/// Process readiness is earlier than this, and one endpoint can report
+/// `ok` while the other still prohibits sends. Poll the peer's durable
+/// state only after the bridge's recovery diagnostic has been observed.
+pub fn recovered(mut person: Api, contact: i64, within: u64, bridge_ready: () -> bool) needs { bridge.All } {
+    let t0 = clock.now()
+    let bridge_synced = false
+    // bounded by `within`, including the wait for the bridge's diagnostic
+    loop {
+        if clock.now() - t0 >= within {
+            fragment.bridge.tests.support.broken<()>("both ends did not finish encryption recovery within ${within / os.ms(1)} ms")
+        }
+        let ready = bridge_ready()
+        bridge_synced = bridge_synced || ready
+        if bridge_synced {
+            let r = person.cmd("/_info @$contact")
+            if tag(r) != "contactInfo" {
+                fragment.bridge.tests.support.broken<()>("the peer's recovery state: ${std.json.encode(r)}")
+            }
+            match deep(r, ["connectionStats_", "ratchetSyncState"]).as_str() ?? "" {
+                "ok" => return,
+                "started" | "agreed" | "required" | "allowed" => {}
+                _ => fragment.bridge.tests.support.broken<()>("an unknown peer recovery state: ${std.json.encode(r)}"),
+            }
+        }
+        person.drain(os.ms(200))
+    }
+}
+
+/// The person writes to the agent; the id their app gave the message.
+pub fn say(mut person: Api, agent: i64, text: str) -> str needs { bridge.All } {
+    let body = js.list([js.obj([("msgContent", js.obj([("type", js.text("text")), ("text", js.of(text))]))])])
+    let r = person.cmd("/_send @$agent json ${std.json.encode(body)}")
+    if tag(r) != "newChatItems" {
+        fragment.bridge.tests.support.broken<()>("the person's send: ${std.json.encode(r)}")
+    }
+    base.must(deep(js.nth(js.at(r, "chatItems"), 0), ["chatItem", "meta", "itemSharedMsgId"]).as_str(), "their message's id")
+}
+
+/// A voice message as SimpleX's apps record one (both record MPEG-4 AAC,
+/// 16 kHz, mono, 32 kbps: `AudioRecPlay.swift`, `RecAndPlay.android.kt`),
+/// `secs` long, made by the host's ffmpeg into `to`.
+pub fn voice_file(to: str, secs: u32, noise: bool) needs { bridge.All } {
+    let src = if noise { "anoisesrc=d=$secs:c=pink:a=0.3" } else { "sine=frequency=440:duration=$secs" }
+    let out = base.sure((try proc.Command.new("ffmpeg").args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", src.clone(), "-ac", "1", "-ar", "16000", "-c:a", "aac", "-b:a", "32k"]).arg(to).output()), "the host has ffmpeg")
+    if !out.status.success() {
+        fragment.bridge.tests.support.broken<()>("ffmpeg: ${std.text.from_utf8_lossy(out.stderr)}")
+    }
+}
+
+pub fn sha256_of(path: str) -> str needs { bridge.All } {
+    let out = base.sure((try proc.Command.new("sha256sum").arg(path).output()), "sha256sum runs")
+    seq.first(base.words(std.text.from_utf8_lossy(out.stdout))) ?? ""
+}
+
+// ---- the bridge's SimpleX, as a computer runs it (tests/simplex.rs, and
+// the move to a door: tests/door.rs) ----
+
+/// The lab's computer: the bridge with SimpleX's core
+/// (`tests/simplex/bridge.Dockerfile`).
+pub const BRIDGE_IMAGE: str = "fragment-simplex-bridge:test"
+
+/// The lab's computer, a container of `BRIDGE_IMAGE` on the lab's network:
+/// its fragment API the fake on this host, its `/data` the directory
+/// `data` here, its screen port on this host's loopback.
+pub struct Computer {
+    pub name: str,
+    pub port: u16,
+    /// The nonce of the link ticket its page was handed last: the session
+    /// its invitation is shown to.
+    pub session: str,
+}
+
+pub fn Computer.start(lab: Lab, fake: fragment.bridge.tests.support.fake.Fake, data: str) -> Computer needs { bridge.All } {
+    let smp = "BRIDGE_SIMPLEX_SMP=${lab.server}"
+    let xftp = "BRIDGE_SIMPLEX_XFTP=${base.must(lab.xftp.clone(), "a lab with files")}"
+    Computer.start_with(lab, fake, data, ["-e", smp.clone(), "-e", xftp.clone()])
+}
+
+/// `start`, its cores on SimpleX's preset servers, as a computer's are.
+pub fn Computer.start_on_presets(lab: Lab, fake: fragment.bridge.tests.support.fake.Fake, data: str) -> Computer needs { bridge.All } {
+    Computer.start_with(lab, fake, data, [])
+}
+
+pub fn Computer.start_with(lab: Lab, fake: fragment.bridge.tests.support.fake.Fake, data: str, servers: [str]) -> Computer needs { bridge.All } {
+    let name = lab.container("computer")
+    let _ = (try docker(["rm", "-f", name.clone()]))
+    base.sure((try files.create_dir_all(data)), "its /data")
+    let (net, ids, vol) = ("${lab.prefix}-net", uid_gid(), "$data:/data")
+    let api = "FRAGMENT_API=http://api.fragment.internal:${fake.addr.port()}"
+    let args: Vec<str> = ["run", "-d", fragment.bridge.tests.support.marked(), "--name", name.clone(), "--network", net.clone(), "--add-host", "api.fragment.internal:host-gateway", "--user", ids.clone(), "-e", "HOME=/data", "-e", api.clone()]
+    args.append_cloned(servers.to_vec())
+    args.append_cloned(["-e", "FRAGMENT_COMPUTER=computer:00aa", "-v", vol.clone(), "-p", "127.0.0.1::6080", BRIDGE_IMAGE])
+    let _ = base.sure((try docker(args)), "the computer starts")
+    let port = base.must(published(base.sure((try docker(["port", name.clone(), "6080/tcp"])), "its port")), "a port")
+    Computer { name, port, session: "" }
+}
+
+/// The port `docker port` says, of its first line.
+pub fn published(says: str) -> Option<u16> {
+    let line = seq.first(says.lines())?
+    let (_, p) = base.rsplit_once(line, ":")?
+    nums.read_u16(p)
+}
+
+/// `method` on its screen port, as its page asks (with its session):
+/// the status and the JSON answered.
+pub fn Computer.http(me: Computer, method: str, path: str) -> (u16, std.json.Value) needs { bridge.All } {
+    me.http_with(method, path, .None)
+}
+
+/// `http` as another page would ask (the agent's tools, say): no session.
+pub fn Computer.http_bare(me: Computer, method: str, path: str) -> (u16, std.json.Value) needs { bridge.All } {
+    me.http_as("", method, path, .None)
+}
+
+pub fn Computer.http_with(me: Computer, method: str, path: str, body: Option<std.json.Value>) -> (u16, std.json.Value) needs { bridge.All } {
+    me.http_as(me.session, method, path, body)
+}
+
+pub fn Computer.http_as(me: Computer, session: str, method: str, path: str, body: Option<std.json.Value>) -> (u16, std.json.Value) needs { bridge.All } {
+    let url = "http://127.0.0.1:${me.port}$path${if session.is_empty() { "" } else { "&s=$session" }}"
+    let args: Vec<str> = ["-s", "-X", method.clone(), "-w", "\n%{http_code}", url.clone()]
+    if body is .Some(b) {
+        args.append_cloned(["-H", "content-type: application/json", "--data-binary", std.json.encode(b)])
+    }
+    let out = base.sure((try proc.Command.new("curl").args(args).output()), "curl runs")
+    curled(std.text.from_utf8_lossy(out.stdout))
+}
+
+/// What curl wrote with `-w '\n%{http_code}'`: the status and the JSON.
+pub fn curled(text: str) -> (u16, std.json.Value) {
+    let (body, code) = base.rsplit_once(text, "\n") ?? ("", "0")
+    (nums.read_u16(base.trimmed(code)) ?? 0, (js.parse(body) catch { _ => std.json.Value.Null }))
+}
+
+/// Its owner links juniper from their Settings: with the ticket the
+/// platform (the fake) signed as the agent's key.
+pub fn Computer.link(mut me: Computer, fake: fragment.bridge.tests.support.fake.Fake) -> (u16, std.json.Value) needs { bridge.All } {
+    me.link_as(fake, "juniper")
+}
+
+/// `link`, of the agent labeled `label`.
+pub fn Computer.link_as(mut me: Computer, fake: fragment.bridge.tests.support.fake.Fake, label: str) -> (u16, std.json.Value) needs { bridge.All } {
+    let t = fake.ticket(label, "link")
+    me.session = base.must(js.at(t, "nonce").as_str(), "a nonce")
+    me.http_with("POST", "/simplex/link?agent=$label--k3x9", .Some(t))
+}
+
+/// Its owner unlinks juniper from their Settings.
+pub fn Computer.unlink(me: Computer, fake: fragment.bridge.tests.support.fake.Fake) -> (u16, std.json.Value) needs { bridge.All } {
+    me.http_with("POST", "/simplex/unlink?agent=juniper--k3x9", .Some(fake.ticket("juniper", "unlink")))
+}
+
+/// Its SimpleX state, once `done` holds (within `within`).
+pub fn Computer.state_until(me: Computer, within: u64, what: str, done: (std.json.Value) -> bool) -> std.json.Value needs { bridge.All } {
+    me.state_of_until("juniper--k3x9", within, what, done)
+}
+
+/// `state_until`, of `agent`'s.
+pub fn Computer.state_of_until(me: Computer, agent: str, within: u64, what: str, done: (std.json.Value) -> bool) -> std.json.Value needs { bridge.All } {
+    let t0 = clock.now()
+    // bounded by `within`
+    loop {
+        let (code, v) = me.http("GET", "/simplex/state?agent=$agent")
+        if code == 200 && done(v) {
+            return v
+        }
+        if clock.now() - t0 >= within {
+            fragment.bridge.tests.support.broken<()>("$what: not within ${within / os.ms(1)} ms; last $code ${std.json.encode(v)}\n${fragment.bridge.simplex.wire.cut(logs(me.name), 6_000)}")
+        }
+        let _ = task.sleep(os.ms(250))
+    }
+}
+
+pub fn Computer.exec(me: Computer, cmd: str) -> str needs { bridge.All } {
+    docker(["exec", me.name.clone(), "sh", "-c", cmd.clone()]) catch { _ => "" }
+}
+
+/// How many SimpleX cores run in it now.
+pub fn Computer.cores(me: Computer) -> u64 needs { bridge.All } {
+    seq.keep(me.exec("for c in /proc/[0-9]*/comm; do cat $$c 2>/dev/null; done").lines(), { l => base.trimmed(l) == "simplex-chat" }).len()
+}
+
+pub fn Computer.events(me: Computer, kind: str) -> Vec<std.json.Value> needs { bridge.All } {
+    logged(logs(me.name), kind)
+}
+
+/// The events `kind` of a bridge's log, a line each.
+pub fn logged(log: str, kind: str) -> Vec<std.json.Value> {
+    let all: Vec<std.json.Value> = seq.filter_map(log.lines(), { l => (try js.parse(l)).ok() })
+    seq.keep(all, { v => js.at(v, "event") == js.of(kind) })
+}
+
+/// SIGTERM, as a sleep's stop sends it; gone.
+pub fn Computer.stop(me: Computer) needs { bridge.All } {
+    me.keep_log()
+    let _ = base.sure((try docker(["stop", "-t", "10", me.name.clone()])), "it stops")
+    let _ = base.sure((try docker(["rm", "-f", me.name.clone()])), "it goes")
+}
+
+priv fn Computer.keep_log(me: Computer) needs { bridge.All } {
+    let _ = (try files.write_text(paths.join(fragment.bridge.tests.support.target_tmp(), "${me.name}.log"), logs(me.name)))
+}
+
+/// Rust runs this when the value goes; here its test calls it.
+pub fn Computer.drop(me: Computer) needs { bridge.All } {
+    me.keep_log()
+    let _ = (try docker(["rm", "-f", me.name.clone()]))
+}
+
+pub fn build_bridge_image() needs { bridge.All } {
+    if os.env("FRAGMENT_DOCKER_SKIP_BUILD").is_some() {
+        return
+    }
+    // the bridge Blood builds, in the place of the Dockerfile's `build`
+    let bridge_in = "build=${fragment.bridge.tests.support.programs("lab")}"
+    // loaded into the local images whatever builder builds it (a
+    // docker-container builder keeps its result in its cache otherwise)
+    let status = base.sure((try proc.Command.new("docker").args(["build", "--load", "--platform", "linux/amd64", "-q", "--build-context", bridge_in.clone(), "-f", "bridge/tests/simplex/bridge.Dockerfile", "-t", BRIDGE_IMAGE, "."]).current_dir(fragment.bridge.tests.support.images_dir()).status()), "docker runs")
+    if !status.success() {
+        fragment.bridge.tests.support.broken<()>("the lab's computer builds")
+    }
+}
+
+/// The finite.computer move's routine for agent `label`, naming its stage.
+pub fn move_routine(fake: fragment.bridge.tests.support.fake.Fake, label: str, stage: str) needs { bridge.All } {
+    let text = "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage $stage."
+    let _ = fake.with({ mut w => w.append("$label--k3x9", "tasks", "npub1$label", js.obj([("kind", js.text("routine")), ("text", js.of(text))])) })
+}
+
+/// A stage's zip as the mover writes one (Python's `zipfile`: deflated,
+/// zip64), holding a bit of home and `files` (its path in the zip, from).
+pub fn stage_zip(dir: str, the_files: [(str, str)]) -> Vec<u8> needs { bridge.All } {
+    let notes = paths.join(dir, "notes.md")
+    base.sure((try files.write_text(notes, "# my notes\n")), "written")
+    let args: Vec<str> = ["$notes=workspace/notes.md"]
+    for (name, from) in the_files {
+        args.push("$from=$name")
+    }
+    let out = paths.join(dir, "stage.zip")
+    let script = "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:\n    for a in sys.argv[2:]:\n        src, name = a.split('=', 1)\n        with open(src, 'rb') as f, z.open(name, 'w', force_zip64=True) as w:\n            w.write(f.read())\n"
+    if !base.sure((try proc.Command.new("python3").arg("-I").arg("-c").arg(script).arg(out).args(args).status()), "python3 runs").success() {
+        fragment.bridge.tests.support.broken<()>("python3 writes its zip")
+    }
+    base.sure((try files.read(out)), "its zip")
+}
+
+/// What the person's app received from the agent, by text.
+pub fn phone_got(mut person: Api, text: str, within: u64) needs { bridge.All } {
+    let _ = received(mut person, within, { got => seq.has(got, text) })
+}
+

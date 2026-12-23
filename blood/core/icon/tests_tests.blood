@@ -1,0 +1,302 @@
+namespace fragment.core.icon.tests
+
+// APPLE, NOTEPAD, SQUARE and SCATTERED (tests_embeds.blood) are real
+// cutouts from the spike (2026-10-24: FLUX.2 [klein] 4B, then
+// Images' `segment: foreground`), shrunk: two objects drawn as asked,
+// the flat square an abstract name was drawn as, and the loose rays a
+// tiled drawing's cutout left (an indexed PNG, as Images may answer).
+// Each is written in hex.
+priv fn cutout(hex: str) -> Vec<u8> {
+    base.sure((try std.enc.hex_decode_vec(hex)), "a fixture is hex")
+}
+
+priv fn examined(png: [u8]) -> fragment.core.icon.Shape fails { fragment.core.icon.Flaw } {
+    let (w, h, alpha) = fragment.core.icon.alpha_of(png)?
+    fragment.core.icon.examine(w, h, alpha)?
+}
+
+/// A `side`² alpha, opaque where `on` says.
+priv fn drawn(side: u32, on: (u32, u32) -> u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..side * side {
+        out.push(on(i % side, i / side))
+    }
+    out
+}
+
+priv fn disc(cx: f64, cy: f64, r: f64, x: u32, y: u32) -> bool {
+    let (dx, dy) = (x.to_f64() - cx, y.to_f64() - cy)
+    dx * dx + dy * dy <= r * r
+}
+
+priv fn png_of(width: u32, height: u32, color: fragment.formats.png.Color, data: [u8]) -> Vec<u8> {
+    base.sure((try fragment.formats.png.encode(width, height, color, data)), "a PNG written to memory")
+}
+
+/// Valid: the spike's objects are offered, each box inside its frame.
+test "a drawn object is offered with its box" {
+    for (name, png) in [("apple", cutout(APPLE)), ("notepad", cutout(NOTEPAD))] {
+        let s = base.sure((try examined(png)), name)
+        assert s.left > 0 && s.top > 0 && s.right < s.width - 1 && s.bottom < s.height - 1 // {name}: {s:?}
+    }
+}
+
+/// Invalid: the flat square is a tile, the loose rays are pieces.
+test "the spikes failures are refused for what they are" {
+    assert (try examined(cutout(SQUARE))) == .Err(fragment.core.icon.Flaw.Tile)
+    assert (try examined(cutout(SCATTERED))) == .Err(fragment.core.icon.Flaw.Pieces)
+}
+
+/// A 128² alpha, opaque where `on` says and nothing elsewhere.
+priv fn at(on: (u32, u32) -> bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..128u32 * 128 {
+        out.push(if on(i % 128, i / 128) { 255 } else { 0 })
+    }
+    out
+}
+
+priv fn ok(x: u32, y: u32) -> bool {
+    disc(64.0, 64.0, 40.0, x, y)
+}
+
+priv fn ring(x: u32, y: u32) -> bool {
+    disc(64.0, 64.0, 40.0, x, y) && !disc(64.0, 64.0, 38.0, x, y)
+}
+
+priv fn rounded(x: u32, y: u32) -> bool {
+    let (dx, dy) = ((x.to_f64() - 64.0).abs() - 34.0, (y.to_f64() - 64.0).abs() - 34.0)
+    std.num.max(dx, 0.0).hypot(std.num.max(dy, 0.0)) <= 6.0
+}
+
+/// Each flaw of a cutout, drawn: nothing, a speck, an object off the
+/// frame, a square, a rounded square, two objects apart, a haze; and a
+/// disc that is none of them, its outline thin enough to test the grid.
+test "each flaw of a cutout is named" {
+    let side = 128u32
+    assert (try fragment.core.icon.examine(side, side, at({ x, y => ok(x, y) }))).is_ok()
+    assert (try fragment.core.icon.examine(side, side, at({ x, y => ring(x, y) }))) == .Err(fragment.core.icon.Flaw.Empty) // a thin ring alone is too little
+    assert (try fragment.core.icon.examine(side, side, at({ x, y => ring(x, y) || disc(64.0, 64.0, 20.0, x, y) || (x == 64 && (y >= 24 && y <= 44)) || (y == 64 && (x >= 24 && x <= 44)) }))).is_ok() // a thin outline joined to its object is one piece
+    assert (try fragment.core.icon.examine(side, side, seq.repeat(0u8, (side * side).to_u64()))) == .Err(fragment.core.icon.Flaw.Empty)
+    assert (try fragment.core.icon.examine(side, side, at({ x, y => disc(64.0, 64.0, 4.0, x, y) }))) == .Err(fragment.core.icon.Flaw.Empty)
+    assert (try fragment.core.icon.examine(side, side, at({ x, y => disc(10.0, 64.0, 30.0, x, y) }))) == .Err(fragment.core.icon.Flaw.CutOff)
+    assert (try fragment.core.icon.examine(side, side, at({ x, y => (x >= 20 && x < 108) && (y >= 24 && y < 104) }))) == .Err(fragment.core.icon.Flaw.Tile)
+    assert (try fragment.core.icon.examine(side, side, at({ x, y => rounded(x, y) }))) == .Err(fragment.core.icon.Flaw.Tile) // an app tile's rounded corners
+    assert (try fragment.core.icon.examine(side, side, at({ x, y => (x >= 44 && x < 84) && (y >= 8 && y < 120) }))).is_ok() // a full box that is not square is an object (a phone, a door)
+    assert (try fragment.core.icon.examine(side, side, at({ x, y => disc(36.0, 64.0, 22.0, x, y) || disc(94.0, 64.0, 22.0, x, y) }))) == .Err(fragment.core.icon.Flaw.Pieces)
+    let haze = drawn(side, { x, y => if ok(x, y) { if (x + y) % 3 == 0 { 255u8 } else { 160u8 } } else { 0u8 } })
+    assert (try fragment.core.icon.examine(side, side, haze)) == .Err(fragment.core.icon.Flaw.Ragged)
+}
+
+/// A PNG's alpha is read from each of its colour types; one without alpha
+/// is opaque everywhere (an upload of a photograph: no object to crop);
+/// what is no PNG, or too large a side, is unreadable.
+test "alpha is read from each png and nothing else" {
+    let (w, h) = (3u32, 2u32)
+    let rgba: Vec<u8> = [9, 9, 9, 0, 9, 9, 9, 40, 9, 9, 9, 80, 9, 9, 9, 120, 9, 9, 9, 160, 9, 9, 9, 200]
+    assert (try fragment.core.icon.alpha_of(png_of(w, h, fragment.formats.png.Color.Rgba, rgba))) == .Ok((3, 2, [0, 40, 80, 120, 160, 200]))
+    let ga: Vec<u8> = [7, 255, 7, 254, 7, 253, 7, 252, 7, 251, 7, 250]
+    assert fragment.core.icon.alpha_of(png_of(w, h, fragment.formats.png.Color.GrayscaleAlpha, ga))?.2 == [255u8, 254, 253, 252, 251, 250]
+    assert fragment.core.icon.alpha_of(png_of(w, h, fragment.formats.png.Color.Rgb, seq.repeat(1u8, 18)))?.2 == seq.repeat(255u8, 6)
+    assert fragment.core.icon.alpha_of(png_of(w, h, fragment.formats.png.Color.Grayscale, seq.repeat(1u8, 6)))?.2 == seq.repeat(255u8, 6)
+    let photo = png_of(64, 64, fragment.formats.png.Color.Rgb, seq.repeat(200u8, 64 * 64 * 3))
+    assert (try examined(photo)) == .Err(fragment.core.icon.Flaw.CutOff)
+    assert (try fragment.core.icon.alpha_of(b"\xFF\xD8\xFF\xE0 a jpeg")) == .Err(fragment.core.icon.Flaw.Unreadable)
+    let apple = cutout(APPLE)
+    assert (try fragment.core.icon.alpha_of(apple[..apple.len() / 2])) == .Err(fragment.core.icon.Flaw.Unreadable) // a PNG cut short
+    let wide = png_of(fragment.core.icon.EXAMINE_MAX_PX + 1, 1, fragment.formats.png.Color.Grayscale, seq.repeat(0u8, fragment.core.icon.EXAMINE_MAX_PX.to_u64() + 1))
+    assert (try fragment.core.icon.alpha_of(wide)) == .Err(fragment.core.icon.Flaw.Unreadable)
+}
+
+/// The crop keeps a margin around the object, held to the cutout.
+test "the crop keeps a margin inside the cutout" {
+    let s = fragment.core.icon.Shape { width: 512, height: 512, left: 100, top: 150, right: 299, bottom: 349 }
+    assert fragment.core.icon.crop(s) == js.obj([("left", shape.of(88i64)), ("top", shape.of(138i64)), ("width", shape.of(224i64)), ("height", shape.of(224i64))])
+    let near = fragment.core.icon.Shape { width: 512, height: 512, left: 3, top: 5, right: 505, bottom: 300 }
+    assert fragment.core.icon.crop(near) == js.obj([("left", shape.of(0i64)), ("top", shape.of(0i64)), ("width", shape.of(512i64)), ("height", shape.of(331i64))])
+    assert js.at(js.at(fragment.core.icon.fit(.Some(fragment.core.icon.crop(s)))[0], "trim"), "width") == shape.of(224i64)
+    assert fragment.core.icon.fit(.None) == [js.obj([
+        ("width", shape.of(256i64)),
+        ("height", shape.of(256i64)),
+        ("fit", js.text("pad")),
+        ("background", js.text("rgba(0,0,0,0)")),
+    ])]
+}
+
+/// Clef's answer: how sure it was of writing, a tile, an object, the subject.
+priv fn answer(w: f64, t: f64, o: f64, s: f64) -> std.json.Value {
+    js.obj([
+        ("answers", js.obj([("writing", p(w)), ("tile", p(t)), ("object", p(o)), ("subject", p(s))])),
+    ])
+}
+
+priv fn p(p: f64) -> std.json.Value {
+    js.obj([("type", js.text("predicate")), ("probability", shape.of(p))])
+}
+
+/// Clef's answers as the spike got them: the four good drawings are kept
+/// in order of how surely they show their subject; the square, the loose
+/// rays and the newspaper are refused for what Clef read; an answer
+/// missing a question is a failure, never a pass.
+test "clefs answers keep the good and name the rest" {
+
+    let todo = fragment.core.icon.judged(answer(0.0133, 0.1006, 0.8307, 0.9376))?
+    let inbox = fragment.core.icon.judged(answer(0.0057, 0.169, 0.8269, 0.8805))?
+    assert todo > inbox && inbox > 0.5
+    assert (try fragment.core.icon.judged(answer(0.0056, 0.8501, 0.0577, 0.025))) == .Err(fragment.core.icon.Flaw.Framed)
+    assert (try fragment.core.icon.judged(answer(0.0062, 0.2388, 0.307, 0.2395))) == .Err(fragment.core.icon.Flaw.NoObject)
+    assert (try fragment.core.icon.judged(answer(0.9525, 0.1575, 0.6066, 0.9283))) == .Err(fragment.core.icon.Flaw.Writing)
+    assert (try fragment.core.icon.judged(answer(0.01, 0.1, 0.9, 0.2))) == .Err(fragment.core.icon.Flaw.OffSubject)
+    let short = answer(0.0, 0.0, 1.0, 1.0)
+    let answers = js.at(short, "answers")
+    assert js.drop(mut answers, "subject")
+    js.put(mut short, "answers", answers)
+    assert (try fragment.core.icon.judged(short)) == .Err(fragment.core.icon.Flaw.Failed)
+    assert (try fragment.core.icon.judged(answer(0.0, 0.0, 1.0, 1.5))) == .Err(fragment.core.icon.Flaw.Failed)
+}
+
+/// The checks' request is one `decide` takes from an agent (inline media),
+/// on the cheapest model, asking the four questions `judged` reads.
+test "the check is a decision decide takes" {
+    let url = "data:image/jpeg;base64,${base64.encode([0xFF, 0xD8, 0xFF, 0xE0])}"
+    let call = fragment.core.decide.bound(fragment.core.icon.check("a red apple", url), fragment.core.decide.Asker.Agent)?
+    assert call.model == fragment.core.decide.Model.ClefFlash
+    let wire = call.input([])
+    assert js.array(js.at(wire, "images")).map({ move images => images.len() }) == .Some(1)
+    for q in ["writing", "tile", "object", "subject"] {
+        assert js.at(js.at(js.at(wire, "questions"), q), "type").as_str() == .Some("noul") // {q}
+    }
+    assert js.at(js.at(js.at(wire, "questions"), "subject"), "instructions").as_str() is .Some(asked) && asked.contains("a red apple")
+}
+
+priv fn said(s: str) -> std.json.Value {
+    js.obj([
+        ("choices", js.list([js.obj([("message", js.obj([("content", shape.of(s)), ("reasoning_content", js.text("…"))]))])])),
+    ])
+}
+
+/// The subject: the model's first line, unquoted and unstopped; nothing named
+/// (an empty answer, as GLM-5.3 Flash gave once while reasoning past its tokens, or
+/// a paragraph) is `None`.
+test "a subject is one short line" {
+
+    assert fragment.core.icon.subject_of(said("A pair of red dice beside a small blue cup")) == .Some("A pair of red dice beside a small blue cup")
+    assert fragment.core.icon.subject_of(said("\"a keyboard keycap.\"\n\nIt suits a hackathon.")) == .Some("a keyboard keycap")
+    assert fragment.core.icon.subject_of(said("**a brass key**")) == .Some("a brass key")
+    assert fragment.core.icon.subject_of(said("")) == .None
+    assert fragment.core.icon.subject_of(said(std.text.repeat("word ", 40))) == .None
+    assert fragment.core.icon.subject_of(js.obj([("choices", js.list([js.obj([("message", js.obj([("content", .Null)]))])]))])) == .None
+    assert fragment.core.icon.subject_of(js.obj([("error", js.text("x"))])) == .None
+}
+
+/// The subject's question names the app, its description, and the hint;
+/// a long description is clipped, never refused.
+test "the subject question carries the app and the hint" {
+    let q = fragment.core.icon.subject_input("dice", .Some("Roll dice with friends."), .Some("make it purple"))
+    let asked = base.must(js.at(js.nth(js.at(q, "messages"), 1), "content").as_str(), "it is there")
+    assert asked.starts_with("App: dice. Roll dice with friends.") && asked.ends_with("Its maker asks for: make it purple") // {asked}
+    assert js.at(q, "chat_template_kwargs") == js.obj([("enable_thinking", js.yes(false))]) && q.get_view("reasoning_effort").is_none() // Gemma thinks unless told not to
+    let long = fragment.core.icon.subject_input("x", .Some(std.text.repeat("é", 5000)), .None)
+    assert std.text.char_count(base.must(js.at(js.nth(js.at(long, "messages"), 1), "content").as_str(), "it is there")) <= fragment.core.icon.ABOUT_MAX_CHARS
+    assert js.at(fragment.core.icon.image_input("a brass key", 7), "prompt").as_str() is .Some(prompt) && prompt.ends_with("The object: a brass key.")
+}
+
+/// A hint's object is the subject: the model is asked to keep it and what it
+/// says of it, never under its own rules (no screen, no writing), which
+/// swapped a computer asked for with writing on its screen for a cassette
+/// tape (GLM-5.3 Flash, 2026-11-08). With no hint, the model chooses under its own.
+test "a hints object is kept and none is chosen" {
+    let hinted = fragment.core.icon.subject_input("Chinese practice", .None, .Some("a beige 1984 computer with 中文 on its screen, no bear"))
+    let system = base.must(js.at(js.nth(js.at(hinted, "messages"), 0), "content").as_str(), "it is there")
+    assert !system.contains("Never an abstract shape, a logo, a screen") // {system}
+    assert system.contains("that object is your answer") && system.contains("never swap it") // {system}
+    assert system.contains("anything they say not to show") // a negation is left out, never drawn: {system}
+    assert base.must(js.at(js.nth(js.at(hinted, "messages"), 1), "content").as_str(), "it is there").ends_with("Its maker asks for: a beige 1984 computer with 中文 on its screen, no bear")
+    assert js.at(js.nth(js.at(fragment.core.icon.subject_input("Meal planner", .None, .None), "messages"), 0), "content").as_str() == .Some(fragment.core.icon.SUBJECT_SYSTEM)
+}
+
+/// Valid and invalid hints, and the hour's makings: the tenth in an hour
+/// starts, the eleventh waits until the first is an hour old.
+test "hints and the hours makings" {
+    assert (try fragment.core.icon.hint(js.obj([]))) == .Ok(.None)
+    assert (try fragment.core.icon.hint(js.obj([("hint", js.text("  "))]))) == .Ok(.None)
+    assert (try fragment.core.icon.hint(js.obj([("hint", js.text(" a rocket "))]))) == .Ok(.Some("a rocket"))
+    assert (try fragment.core.icon.hint(js.obj([("hint", shape.of(std.text.repeat("x", fragment.core.icon.HINT_MAX_CHARS + 1)))]))) == .Err(fragment.core.icon.Refusal.Hint)
+    assert (try fragment.core.icon.hint(js.obj([("hint", shape.of(3i64))]))) == .Err(fragment.core.icon.Refusal.Hint)
+    let started: Vec<i64> = []
+    for i in 0..fragment.core.icon.MAKINGS_PER_HOUR.to_i64() {
+        started = fragment.core.icon.admit(started, 1_000 + i)?
+    }
+    assert (try fragment.core.icon.admit(started, 2_000)) == .Err(fragment.core.icon.Refusal.Busy)
+    let later = fragment.core.icon.admit(started, 1_000 + fragment.core.icon.HOUR_MS)?
+    assert later.len() == fragment.core.icon.MAKINGS_PER_HOUR // the first hour-old start dropped, this one kept
+}
+
+/// A drawing is charged what Workers AI said, or the measured price.
+test "a drawing is charged what workers ai said" {
+    assert fragment.core.icon.neurons(.Some("104.20")) == fragment.core.price.usage.Usage.Neurons { milli: 104_200 }
+    assert fragment.core.icon.neurons(.Some(" 26.0501 ")) == fragment.core.price.usage.Usage.Neurons { milli: 26_051 }
+    for unknown in [Option<str>.None, .Some(""), .Some("lots"), .Some("-1"), .Some("NaN"), .Some("1e12")] {
+        assert fragment.core.icon.neurons(unknown) == fragment.core.price.usage.Usage.Neurons { milli: fragment.core.icon.DRAWN_MILLI_NEURONS } // {unknown:?}
+    }
+    assert (try fragment.core.icon.neurons(.None).validate()).is_ok()
+    let r = fragment.core.icon.meter_ref("app--ab12@1729000000000", fragment.core.icon.operation(1_729_000_001_000, [0xff; 4]), "draw-3")
+    assert r == "icon:app--ab12@1729000000000:1729000001000.ffffffff:draw-3"
+    assert fragment.core.price.usage.printable(r, fragment.core.ledger.ID_MAX_BYTES) // {r}
+    // the longest: a name at its bound, and the widest call
+    let long = fragment.core.icon.meter_ref("${std.text.repeat("a", fragment.proto.limits.NAME_MAX_BYTES)}@${i64.MAX}", fragment.core.icon.operation(i64.MAX, [0xff; 4]), "check-9")
+    assert fragment.core.price.usage.printable(long, fragment.core.ledger.ID_MAX_BYTES) // {long}
+    assert fragment.core.icon.icon_path("app--ab12", std.text.repeat("ab", 32)) == "/api/f/app--ab12/icon?v=abababababab"
+}
+
+/// Two makings (or uploads) started in one millisecond are two: none of
+/// one's rows shares a reference with the other's, which the outbox
+/// (`INSERT OR IGNORE` by reference) would drop; one making's calls each
+/// name it the same, so its rows are its own.
+test "makings in one millisecond are charged apart" {
+    let key = "app--ab12@1729000000000"
+    let at = 1_729_000_001_000i64
+    let calls: Vec<str> = ["subject"]
+    for n in 0..fragment.core.icon.CANDIDATES {
+        for step in ["draw", "cut", "fit", "flat", "check"] { calls.push("$step-$n") }
+    }
+    calls.push("upload")
+    let (a, b) = (fragment.core.icon.operation(at, [0, 0, 0, 1]), fragment.core.icon.operation(at, [0, 0, 0, 2]))
+    assert a != b
+    let refs: sorted.Set<str> = sorted.Set.new()
+    for op in [a.clone(), b] {
+        for c in calls { refs.insert(fragment.core.icon.meter_ref(key, op, c)) }
+    }
+    assert refs.len() == 2 * calls.len() // every row of both is its own
+    assert fragment.core.icon.meter_ref(key, a, "draw-0") == fragment.core.icon.meter_ref(key, a, "draw-0") // one making's call names it alike
+    assert fragment.core.icon.meter_ref(key, a, "subject").starts_with("icon:$key:$at.") // it starts with when it started
+}
+
+/// A cutout by its file's name.
+pub fn fixture(name: str) -> Vec<u8> {
+    match name { "apple" => cutout(APPLE), "notepad" => cutout(NOTEPAD), "square" => cutout(SQUARE), _ => cutout(SCATTERED) }
+}
+
+/// Not in the Rust: every alpha of the four cutouts, the requests' bytes
+/// and a drawing's cost, as it printed them.
+test "alphas requests and costs are the rusts" {
+    for (name, side, want) in [
+        ("apple", 128u32, "ef04b700479dfdfdcb06dbd395462446931b22e2bff55f62bf841bebb96e1b1f"),
+        ("notepad", 128, "f1d90311a1d54cb9bb0c2a11c7695eaca1708a9cb1cb05845b0cd4c7496f43be"),
+        ("square", 128, "52f8ed64fe0539076be17d70ee96908b2dd7d9417dc40365af405b0e7cfcefaa"),
+        ("scattered", 512, "534f44275a62a1f4dfc2ab1df7ac79feafafe7b25a123377ef8e24f22ef21a67"),
+    ] {
+        let (w, h, alpha) = fragment.core.icon.alpha_of(fixture(name))?
+        assert (w, h, digest(alpha)) == (side, side, want.clone()) // {name}
+    }
+    assert digest(std.bytes.of_str(fragment.core.icon.check("a red apple", "data:x").encode())) == "3330b6bb29d7a11f7de02ba862d76b511a8614a9b28b99c7ed3a34608c888358"
+    assert digest(std.bytes.of_str(fragment.core.icon.subject_input("dice", .Some(" Roll \u{a0}"), .Some("h")).encode())) == "9054517482986b4ea923a94f530039ca5e77a7d344ce98e602e82d9077918211"
+    assert digest(std.bytes.of_str(fragment.core.icon.image_input("a brass key", 7).encode())) == "cc414a6ab4e23161d343be16e4a6f1e5a1ac885162a0ddefa34e2a0c2bdb699f"
+    for (s, n) in [("+5", 5000u64), (".5", 500), ("5.", 5000), ("1e3", 1000000), ("0.0001", 1), ("999999999.9999", 1000000000000), ("inf", 104200), ("-0", 0), ("1_0", 104200), ("\u{a0}2", 2000)] {
+        assert fragment.core.icon.neurons(.Some(s.clone())) == fragment.core.price.usage.Usage.Neurons { milli: n }
+    }
+}
+
+priv fn digest(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}

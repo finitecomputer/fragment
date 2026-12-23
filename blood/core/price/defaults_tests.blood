@@ -1,0 +1,195 @@
+namespace fragment.core.price.defaults
+
+priv const GLM: str = "@cf/zai-org/glm-5.3"
+priv const OPUS: str = "anthropic/claude-opus-5.5"
+priv const DEEPSEEK: str = "@cf/deepseek-ai/deepseek-v4-flash-0731"
+priv const PRIVATE: str = "glm-5-3-flash"
+
+/// Goal: the default book is one a ledger accepts, at the version its
+/// last change raised it to. Method: validate it.
+test "the defaults are a valid book" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    assert (try book.validate()).is_ok()
+    assert book.version == 16
+    assert book.models.len() == 15
+    assert (book.margin_bp, book.credits_fee_bp) == (5_000, 500)
+}
+
+priv fn priced_as(book: fragment.core.price.book.PriceBook, model: str) -> fragment.core.price.book.TokenPrices {
+    base.must(book.models.find({ m => m.model == model }), "it is there").price
+}
+
+priv fn flash_turn(book: fragment.core.price.book.PriceBook, model: str) -> fragment.core.price.book.Priced fails { fragment.core.price.book.PriceError } {
+    book.price(fragment.core.price.testing.tokens(model, 26_000, 0, 0, 200))?
+}
+
+/// Goal: Finite Private's GLM-5.3 Flash is priced as Workers AI's
+/// (decision 61, a decision for Paul): one turn charges the same on
+/// either. Method: S3's $0.004 Flash turn on both.
+test "finite private is priced as workers ais flash" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    assert priced_as(book, PRIVATE) == priced_as(book, fragment.core.price.testing.FLASH)
+    assert flash_turn(book, PRIVATE)? == fragment.core.price.book.Priced { list: 4_000, cost: 4_200, charge: 6_300 }
+    assert flash_turn(book, PRIVATE)? == flash_turn(book, fragment.core.price.testing.FLASH)?
+}
+
+/// Goal: decision 24's formula on S3's simple turn. Method: a Flash
+/// turn that lists at exactly $0.004 (26,000 tokens in, 200 out)
+/// charges $0.0063 = 0.004 × 1.05 × 1.5, with a cost basis of $0.0042.
+test "a four tenths of a cent flash turn charges 0 0063" {
+    let p = fragment.core.price.book.PriceBook.defaults().price(fragment.core.price.testing.tokens(fragment.core.price.testing.FLASH, 26_000, 0, 0, 200))?
+    assert p == fragment.core.price.book.Priced { list: 4_000, cost: 4_200, charge: 6_300 }
+    assert fragment.core.price.book.dollars(p.charge) == "$0.0063"
+}
+
+priv fn list_price(book: fragment.core.price.book.PriceBook, u: fragment.core.price.usage.Usage) -> i64 fails { fragment.core.price.book.PriceError } {
+    book.price(u)?.list
+}
+
+/// Goal: our list price is the gateway's own `cost` (spike S4, B4).
+/// Method: the four calls whose gateway cost the spike recorded.
+test "list prices match the gateways cost" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    assert list_price(book, fragment.core.price.testing.tokens(OPUS, 19, 0, 0, 5))? == 176 // $0.000176
+    assert list_price(book, fragment.core.price.testing.tokens(OPUS, 411, 0, 0, 50))? == 2_644 // $0.002644
+    assert list_price(book, fragment.core.price.testing.tokens(fragment.core.price.testing.FLASH, 15, 0, 0, 3))? == 4 // $0.00000375, rounded up
+    assert list_price(book, fragment.core.price.testing.tokens(GLM, 59, 128, 0, 12))? == 169 // $0.00016868, rounded up
+}
+
+/// Goal: neurons price a Workers AI call as its tokens do (spike S4:
+/// neurons × $0.000011 matched tokens × catalog price on every call).
+/// Method: the spike's metered calls (model, uncached in, cached in,
+/// out, neurons as Workers AI reported them): the exact token price and
+/// the neurons' agree within half a micro-dollar, and metering the
+/// neurons in thousandths (rounded up) charges within a micro-dollar
+/// of the tokens.
+test "neurons and tokens agree on the spikes calls" {
+    let calls: [(str, u64, u64, u64, f64); 19] = [
+        (fragment.core.price.testing.FLASH, 187, 0, 12, 3.0954543352127075),
+        (fragment.core.price.testing.FLASH, 218, 0, 15, 3.654545336961746),
+        (fragment.core.price.testing.FLASH, 187, 0, 12, 3.095454216003418),
+        (fragment.core.price.testing.FLASH, 90, 128, 14, 2.2127268314361572),
+        (GLM, 187, 0, 12, 28.599999278783798),
+        (GLM, 218, 0, 11, 32.14545485377312),
+        (GLM, 59, 128, 12, 15.334546089172363),
+        (GLM, 218, 0, 14, 33.345455169677734),
+        (fragment.core.price.testing.FLASH, 187, 0, 30, 3.9136362075805664),
+        (fragment.core.price.testing.FLASH, 218, 0, 19, 3.8363635540008545),
+        (GLM, 187, 0, 12, 28.599998474121094),
+        (GLM, 218, 0, 11, 32.14545440673828),
+        (fragment.core.price.testing.FLASH, 6_055, 0, 3, 82.70453992486),
+        (GLM, 50_460, 0, 3, 6_423.381640642881),
+        (GLM, 122_016, 0, 3, 15_530.508593767881),
+        (GLM, 257_908, 50_432, 3, 34_017.87968751788),
+        (fragment.core.price.testing.FLASH, 23, 0, 15, 0.9954546093940735),
+        // DeepSeek V4 Flash, 2026-10-09 (the fallback's price)
+        (DEEPSEEK, 302, 0, 82, 21.920000076293945),
+        (DEEPSEEK, 100, 0, 64, 11.680000305175781),
+    ]
+    let book = fragment.core.price.book.PriceBook.defaults()
+    for (model, input, cached, output, neurons) in calls {
+        let p = base.must(book.models.find({ m => m.model == model }), "it is there").price
+        let exact_tokens = (input.to_f64() * p.input.to_f64() + cached.to_f64() * p.cached_input.to_f64() + output.to_f64() * p.output.to_f64()) / 1e6
+        let exact_neurons = neurons * 11.0
+        assert (exact_tokens - exact_neurons).abs() < 0.5 // {model} {input}/{cached}/{output}: {exact_tokens} µ$ by tokens, {exact_neurons} by neurons
+        let by_tokens = book.price(fragment.core.price.testing.tokens(model, input, cached, 0, output))?
+        let by_neurons = book.price(fragment.core.price.usage.Usage.Neurons { milli: (neurons * 1000.0).ceil().to_u64() })?
+        assert (by_tokens.charge - by_neurons.charge).abs() <= 1 // {model} {input}/{cached}/{output}: {by_tokens:?} {by_neurons:?}
+    }
+}
+
+priv fn price_of(book: fragment.core.price.book.PriceBook, u: fragment.core.price.usage.Usage) -> fragment.core.price.book.Priced fails { fragment.core.price.book.PriceError } {
+    book.price(u)?
+}
+
+priv fn gb_month(class: fragment.core.price.usage.StorageClass) -> fragment.core.price.usage.Usage {
+    fragment.core.price.usage.Usage.Storage { class, byte_hours: 1_000_000_000 * 720 }
+}
+
+/// Goal: only AI carries the credits fee; every other meter is its
+/// list price × 1.5. Method: one of each kind against the defaults.
+test "every meter kind at its default price" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let hour = fragment.core.price.usage.Usage.Awake { instance: "2vcpu-6gib", ms: 3_600_000 }
+    assert price_of(book, hour)? == fragment.core.price.book.Priced { list: 64_224, cost: 64_224, charge: 96_336 }
+    let month = fragment.core.price.usage.Usage.Awake { instance: "2vcpu-6gib", ms: 30 * 24 * 3_600_000 }
+    assert fragment.core.price.book.dollars(price_of(book, month)?.list) == "$46.24128" // an always-on month at list
+    assert price_of(book, gb_month(fragment.core.price.usage.StorageClass.Sqlite))? == fragment.core.price.book.Priced { list: 200_000, cost: 200_000, charge: 300_000 }
+    assert price_of(book, gb_month(fragment.core.price.usage.StorageClass.R2))? == fragment.core.price.book.Priced { list: 15_000, cost: 15_000, charge: 22_500 }
+    assert price_of(book, gb_month(fragment.core.price.usage.StorageClass.Git))?.list == 15_000
+    assert price_of(book, fragment.core.price.usage.Usage.DynamicWorkers { count: 1 })? == fragment.core.price.book.Priced { list: 2_000, cost: 2_000, charge: 3_000 }
+    // a three-second screenshot: 75 µ$ at list
+    assert price_of(book, fragment.core.price.usage.Usage.Browser { ms: 3_000 })? == fragment.core.price.book.Priced { list: 75, cost: 75, charge: 113 }
+    assert price_of(book, fragment.core.price.usage.Usage.Images { count: 1 })? == fragment.core.price.book.Priced { list: 500, cost: 500, charge: 750 }
+    // 1,000 neurons: $0.011 at list, × 1.05 × 1.5
+    assert price_of(book, fragment.core.price.usage.Usage.Neurons { milli: 1_000_000 })? == fragment.core.price.book.Priced { list: 11_000, cost: 11_550, charge: 17_325 }
+    let keyed = book.clone()
+    keyed.keys.push(fragment.core.price.book.KeyPrice { key: "search", micros: 5_000_000, per: 1_000 })
+    assert keyed.price(fragment.core.price.usage.Usage.Key { key: "search", units: 1 })? == fragment.core.price.book.Priced { list: 5_000, cost: 5_000, charge: 7_500 } // no credits fee on an operator key
+    // what settings shows a person: its calls' charge, for its price's count
+    assert keyed.key_charge("search") == .Some((7_500_000, 1_000))
+    assert keyed.key_charge("nonesuch") == .None // a key the book prices not
+}
+
+/// Goal (FIN-783): a disk's writes are charged their list prices with
+/// the margin in every book, the default one too: a GB in 128 objects
+/// is $0.038364; a million puts, $6.75.
+test "a disks writes at egress and puts" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let bytes = book.price(fragment.core.price.usage.Usage.Key { key: DISK_WRITE_BYTES.clone(), units: 1_000_000_000 })?
+    let puts = book.price(fragment.core.price.usage.Usage.Key { key: DISK_WRITE_PUTS.clone(), units: 128 })?
+    assert (bytes.list, bytes.charge) == (25_000, 37_500) // egress: $0.025 a GB at list
+    assert (puts.list, puts.charge) == (576, 864) // Class A: $4.50 a million at list
+    assert bytes.charge + puts.charge == 38_364 // $0.038364 a GB in 128 objects
+    assert book.price(fragment.core.price.usage.Usage.Key { key: DISK_WRITE_PUTS.clone(), units: 1_000_000 })?.charge == 6_750_000
+    assert book.key_charge(DISK_WRITE_BYTES) == .Some((37_500, 1_000_000_000))
+}
+
+priv fn charged(book: fragment.core.price.book.PriceBook, key: str, units: u64) -> fragment.core.price.book.Priced fails { fragment.core.price.book.PriceError } {
+    book.price(fragment.core.price.usage.Usage.Key { key: key.clone(), units })?
+}
+
+priv fn legacy(older: fragment.core.price.book.PriceBook, key: str, units: u64) -> i64 fails { fragment.core.price.book.PriceError } {
+    older.price(fragment.core.price.usage.Usage.Key { key: key.clone(), units })?.charge
+}
+
+/// Goal: each vendor's own number is charged at its unit's list price
+/// and the margin, rounded up once a row: xAI's ticks (10^10 a dollar),
+/// ElevenLabs' characters, Firecrawl's credits, Klein's units, X's
+/// posts, and the calls of the vendors whose answers say nothing.
+test "each vendors number is charged at its units list price" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    for (vendor, charges) in DEFAULT_CHARGES {
+        for c in charges {
+            let key = "$vendor:${c.unit}"
+            if !book.keys.any({ k => k.key == key }) {
+                book.keys.push(fragment.core.price.book.KeyPrice { key, micros: c.micros, per: c.per })
+            }
+        }
+    }
+    assert (try book.validate()).is_ok()
+    // an X search through Grok that cost $0.1234567: 123,456.7 micro-dollars, rounded up once
+    assert charged(book, "xai:tick", 1_234_567_000)? == fragment.core.price.book.Priced { list: 123_457, cost: 123_457, charge: 185_186 }
+    assert charged(book, "xai:tick", 1)? == fragment.core.price.book.Priced { list: 1, cost: 1, charge: 1 } // a tick is charged a micro-dollar at least
+    assert charged(book, "elevenlabs:character", 200)? == fragment.core.price.book.Priced { list: 16_000, cost: 16_000, charge: 24_000 } // a 200-character reply, $0.08 per 1,000
+    assert charged(book, "elevenlabs:music", 1)? == fragment.core.price.book.Priced { list: 150_000, cost: 150_000, charge: 225_000 } // a minute of music
+    assert charged(book, "firecrawl:credit", 5)? == fragment.core.price.book.Priced { list: 25_000, cost: 25_000, charge: 37_500 } // a scrape of 5 credits
+    assert charged(book, "firecrawl:credit", 0)? == fragment.core.price.book.Priced { list: 0, cost: 0, charge: 0 } // a zero-credit discovery or free index call costs nothing
+    assert charged(book, "fal:flux-2-klein-9b", 1)? == fragment.core.price.book.Priced { list: 6_000, cost: 6_000, charge: 9_000 } // a megapixel of Klein
+    assert charged(book, "x:post", 7)? == fragment.core.price.book.Priced { list: 35_000, cost: 35_000, charge: 52_500 } // a search that returned 7 posts
+    assert charged(book, "perplexity:call", 1)? == fragment.core.price.book.Priced { list: 5_000, cost: 5_000, charge: 7_500 } // $5 per 1,000 searches
+    assert charged(book, "browser-use:session", 1)? == fragment.core.price.book.Priced { list: 1_667, cost: 1_667, charge: 2_500 } // five browser minutes
+    // an older release's rows, priced as it priced them
+    let older = book.clone()
+    // Firecrawl's credit is both an older release's name and a charge's, at one price
+    let new_names: Vec<str> = book.keys.map({ k => k.key.clone() })
+    for (name, micros, per) in LEGACY_KEYS {
+        if !new_names.any({ n => n == name }) {
+            older.keys.push(fragment.core.price.book.KeyPrice { key: name.clone(), micros, per })
+        }
+    }
+    assert seq.find(LEGACY_KEYS, { pair => pair.0 == "firecrawl:credit" }).map({ move pair => (pair.1, pair.2) }) == .Some((5_000, 1))
+    assert (try older.validate()).is_ok()
+    assert legacy(older, "elevenlabs:speech", 200)? == charged(book, "elevenlabs:character", 200)?.charge // speech's characters as before
+    assert legacy(older, "perplexity", 1)? == charged(book, "perplexity:call", 1)?.charge
+}

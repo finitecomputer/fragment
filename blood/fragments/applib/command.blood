@@ -1,0 +1,88 @@
+/// An agent's menu in a chat app: the commands its runtime takes (its
+/// `commands` record on `work`: docs/chat-records.md), as a door reads them,
+/// and a command its owner types there (`/usage`, `/model opus`). A line
+/// that starts with `/` and names a command on the menu is that command;
+/// anything else is words, as it would be typed in the chat. Telegram's is
+/// the first door to read them.
+///
+/// Which commands the agent takes, and from whom, is its bridge's: a door
+/// sends only its owner's, and the bridge passes over any its runtime does
+/// not take.
+namespace applib
+
+// The most of a menu a door keeps, and of a command's description.
+const MENU_MAX: u64 = 100
+const DESCRIPTION_MAX: u64 = 256
+
+@derive(app.Shape)
+pub struct Command { pub name: str, pub description: str }
+
+/// A command's name, as the bridge reads one (images/bridge records.rs
+/// `valid_command`).
+fn command_name(s: str) -> bool { named(s, 32, { c => low(c) || digit(c) || c == 95 || c == 45 }) }
+
+/// `body`'s menu, posted by `poster`: its commands, at most MENU_MAX, or
+/// nothing when it is no menu of that poster's.
+pub fn menu_of(body: std.json.Value, poster: str) -> Option<Vec<Command>> {
+    let commands = js.at(body, "commands")
+    if !is_word(body, "kind", "commands") || !is_word(body, "agent", poster) || !commands.is_array() { return .None }
+    let menu: Vec<Command> = []
+    let all = js.items(commands)
+    for i in 0..std.num.min(all.len(), MENU_MAX) {
+        let name = word(all[i], "name") ?? continue
+        if !command_name(name) || menu.any({ m => m.name == name }) { continue }
+        menu.push(Command { name, description: app.first_points(app.one_line(word(all[i], "description") ?? ""), DESCRIPTION_MAX) })
+    }
+    .Some(menu)
+}
+
+pub struct Typed { pub command: str, pub args: str }
+
+/// `text` as a command of `menu` (its names), typed as a chat app types one:
+/// `/name`, then its words after a space or a line; `/name@bot` only for
+/// this bot (`bot`, its username). Nothing for words.
+pub fn typed(text: str, menu: [Command], bot: Option<str>) -> Option<Typed> {
+    let line = app.trim(text)
+    let b = std.bytes.of_str(line)
+    if b.is_empty() || b[0] != 47 { return .None }
+    let to = run(b, 1, 32, { c => letter(c) || digit(c) || c == 95 || c == 45 })
+    if to == 1 { return .None }
+    let after = to
+    if to < b.len() && b[to] == 64 {
+        after = run(b, to + 1, 64, { c => letter(c) || digit(c) || c == 95 })
+        if after == to + 1 { return .None }
+        let mine = bot ?? return .None
+        if lower(line[to + 1..after]) != lower(mine) { return .None }
+    }
+    if after < b.len() && !app.white(std.text.decode_char(line, after).c) { return .None }
+    let command = lower(line[1..to])
+    if !menu.to_vec().any({ c => c.name == command }) { return .None }
+    .Some(Typed { command, args: app.trim(line[after..]) })
+}
+
+/// `s.toLowerCase()`, of a name: ASCII.
+fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for c in std.bytes.of_str(s) { out.push(if c >= 65 && c <= 90 { c + 32 } else { c }) }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// Where a run of such characters from `from` ends, `max` of them at most.
+fn run(b: [u8], from: u64, max: u64, f: |u8| -> bool) -> u64 {
+    let to = from
+    while to < b.len && to - from < max && f(b[to]) { to += 1 }
+    to
+}
+
+/// What of its owner's `body`'s agent takes through a door besides their
+/// words (its menu's `relays`, as its bridge says: `stop`, `command`,
+/// `prompt_response`), or none: a bridge before it says nothing, and a
+/// door sends it none of them (docs/chat-records.md, "commands").
+pub fn relays_of(body: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in js.items(js.at(body, "relays")) {
+        let s = k.as_str() ?? continue
+        if out.len() < 8 && named(s, 32, { c => low(c) || c == 95 || c == 46 }) && !seq.has(out, s) { out.push(s.clone()) }
+    }
+    out
+}

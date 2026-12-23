@@ -1,0 +1,69 @@
+/// The journal a run keeps, and a run that goes on from one (no test of the
+/// Rust's: it had one process). The whole of it, a program that traps among
+/// its lanes, is `e2e/tools/lane.py trial`'s to show.
+namespace fragment.e2e.supervise
+
+priv fn scratch() -> str needs { e2e.All } {
+    paths.join(os.temp_dir(), "e2e-journal-${fragment.devstack.random_hex(4)}")
+}
+
+/// Goal: what a run noted is read as it was, by the process after it.
+/// Method: a run's lines, words with a quote and a line's end among them,
+/// the last cut short as a death leaves it.
+test "a journal says what its run asked and checked" {
+    provide { e2e.Host } {
+        let path = scratch()
+        files.write_text(path, "")?
+        let to: Option<str> = .Some(path.clone())
+        note(to, ["left", "/s", "/s/cell", "celld", "/ram", "skipped (each says why)"])
+        note(to, ["asked", "app"])
+        note(to, ["section", "app"])
+        note(to, ["ok"])
+        note(to, ["fail", "a \"label\"\nof two lines"])
+        note(to, ["done"])
+        note(to, ["asked", "jobs"])
+        note(to, ["skip", "the jobs section"])
+        note(to, ["asked", "ai"])
+        note(to, ["section", "ai"])
+        note(to, ["ok"])
+        added(path, "[\"fai")?
+        let j = read(path)?
+        assert j.asked == ["app", "jobs", "ai"] && j.running == .Some("ai")
+        assert j.passed == 2 && j.failed == ["a \"label\"\nof two lines"] && j.skipped == ["the jobs section"]
+        assert j.left.len() == 1 && j.left[0].project == "/s/cell" && j.left[0].celld && j.left[0].ram == "/ram"
+        assert !j.ending && !j.finished
+        // a run at its end is not started again for a death there
+        files.write_text(path, "")?
+        note(to, ["ending"])
+        assert (read(path)?.ending)
+        note(to, ["finished"])
+        assert (read(path)?.finished)
+        files.remove_file(path)?
+    }
+}
+
+/// Goal: a run after a dead one runs what is left, once, and nobody's
+/// section is unknown to it. Method: a suite with one section settled is
+/// asked for it, for another, and for the first again.
+test "a section a dead run settled is not run again" {
+    provide { e2e.Host } {
+        let shared = fragment.e2e.api.Run.new(std.text.repeat("0", fragment.core.levers.SECRET_BYTES_MIN), 0)
+        let s = fragment.e2e.hosted.nodeless(.None, [], fragment.e2e.needs.Rung.Local, shared, "", scratch())
+        defer s.free()
+        s.settled = ["app"]
+        s.asked = ["app"]
+        assert !s.selected("app") && s.selected("jobs")
+        assert !s.section("app", [])
+        assert s.section("jobs", [])
+        assert !s.section_by_name("app", [], "why")
+        assert s.asked == ["app", "jobs"] && s.ran == ["jobs"] && s.skipped.is_empty()
+    }
+}
+
+/// Goal: a run that cannot go on names what never ran. Method: a plan of
+/// three sections, one a skip, one asked for.
+test "the sections a dead run never reached are those that would have run" {
+    let sections: Vec<(str, Option<str>)> = [("app", .None), ("jobs", .None), ("hermes", .Some("by name"))]
+    let planned = seq.map(sections, { p => fragment.e2e.Planned { section: p.0.clone(), needs: [], uses: [], skip: p.1.clone() } })
+    assert fragment.e2e.unasked(planned, ["app"]) == ["jobs"]
+}

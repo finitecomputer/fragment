@@ -1,0 +1,588 @@
+/// The client, against a peer that answers in bytes.
+namespace http
+
+/// A connection to the tests' peer, and where it writes what it is sent.
+struct Talk {
+    stream: net.Stream,
+    port: u16,
+    seen: chan.Queue<str>,
+}
+
+/// The tests' peer: raw answers by path, a thread for each connection.
+struct Peer {
+    l: net.Listener,
+    port: u16,
+    stop: chan.Watch<bool>,
+    talks: task.Jobs<Talk>,
+    seen: chan.Queue<str>,
+}
+
+priv fn Peer.new() -> Peer needs { task.All } fails { os.Error } {
+    let l = net.listen(std.sys.SocketAddr.localhost(0))?
+    let port = l.port() ?? 0
+    Peer { l: move l, port, stop: chan.Watch.new(false), talks: task.Jobs.new<Talk>(), seen: chan.Queue.new<str>(1000) }
+}
+
+priv fn Peer.free(move p: Peer) needs { task.All } {
+    let Peer { l, stop, talks, seen, .. } = move p
+    l.close()
+    stop.free()
+    talks.free_with({ move t => {
+        let Talk { stream, seen, .. } = move t
+        stream.close()
+        seen.free()
+    } })
+    seen.free()
+}
+
+priv fn Peer.accepts(p: Peer) needs { task.All } {
+    loop {
+        let got = task.select<Option<net.Stream>>({ mut w => if p.stop.is(true, w) { .Some(.None) } else {
+            match p.l.poll(mut w) {
+                .Some(.Ok(s)) => .Some(.Some(move s)),
+                .Some(.Err(_)) => .None,
+                .None => .None,
+            }
+        } })
+        match move got {
+            .Some(.Some(s)) => p.talks.go(Talk { stream: move s, port: p.port, seen: p.seen.share() }),
+            .Some(.None) => return,
+            .None => return,
+        }
+    }
+}
+
+/// What it was sent since last asked, its port written PORT.
+priv fn Peer.sent(p: Peer) -> str needs { task.All } {
+    let all = ""
+    while p.seen.recv_within(os.ms(20)) is .Some(one) {
+        all.push(one)
+    }
+    all.replace("${p.port}", "PORT")
+}
+
+/// The next request on it whole: its path, or None at its end.
+priv fn next_ask(s: net.Stream, seen: chan.Queue<str>) -> Option<str> needs { task.All } {
+    let got = ""
+    let buf = Vec.zeroed_u8(65_536)
+    loop {
+        let n = s.read(mut buf[0..65_536]) catch { _ => return .None }
+        if n == 0 {
+            return .None
+        }
+        got.push(std.text.from_utf8_lossy(buf[0..n]))
+        if base.split_once(got, "\r\n\r\n") is .Some((head, body)) {
+            let need = 0u64
+            for line in head.split("\r\n") {
+                if (try line.strip_prefix("content-length: ")) is .Ok(n) {
+                    need = length(n) ?? 0
+                }
+            }
+            if if head.contains("chunked") { body.ends_with("0\r\n\r\n") } else { body.len() >= need } {
+                break
+            }
+        }
+    }
+    let _ = seen.send("<$got>")
+    match base.split_once(got, " ") {
+        .Some((_, rest)) => .Some((base.split_once(rest, " ") ?? ("", "")).0.clone()),
+        .None => .None,
+    }
+}
+
+priv fn talk(move t: Talk) needs { task.All } {
+    let Talk { stream: s, port, seen } = move t
+    s.deadline(clock.after(os.secs(20)))
+    let whom = s.peer()
+    while next_ask(s, seen) is .Some(path) {
+        let bare = if base.split_once(path, "?") is .Some((before, _)) { before.clone() } else { path }
+        let (says, ends) = match bare {
+            "/r301" => ("HTTP/1.1 301 M\r\nlocation: /end\r\ncontent-length: 0\r\n\r\n", false),
+            "/r302" => ("HTTP/1.1 302 M\r\nlocation: end?x=1#f\r\ncontent-length: 0\r\n\r\n", false),
+            "/r303" => ("HTTP/1.1 303 M\r\nlocation: /end\r\ncontent-length: 2\r\n\r\nxx", false),
+            "/r307" => ("HTTP/1.1 307 M\r\nlocation: /end\r\ncontent-length: 0\r\n\r\n", false),
+            "/rhost" => ("HTTP/1.1 302 M\r\nlocation: http://localhost:$port/end\r\ncontent-length: 0\r\n\r\n", false),
+            "/rhost2" => ("HTTP/1.1 302 M\r\nlocation: http://localhost:$port/r301\r\ncontent-length: 0\r\n\r\n", false),
+            "/rnone" => ("HTTP/1.1 302 M\r\ncontent-length: 0\r\n\r\n", false),
+            "/rbad" => ("HTTP/1.1 302 M\r\nlocation: http://[\r\ncontent-length: 0\r\n\r\n", false),
+            "/rftp" => ("HTTP/1.1 302 M\r\nlocation: ftp://x/\r\ncontent-length: 0\r\n\r\n", false),
+            "/loop" => ("HTTP/1.1 302 M\r\nlocation: /loop\r\ncontent-length: 0\r\n\r\n", false),
+            "/half" => ("HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nabc", true),
+            "/chunkbad" => ("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n", true),
+            "/none" => ("", true),
+            "/junk" => ("SSH-2.0-x\r\n\r\n", true),
+            "/hang" => ("", false),
+            "/hangbody" => ("HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nabc", false),
+            "/close" => ("HTTP/1.1 200 OK\r\n\r\nabc", true),
+            "/h100" => ("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false),
+            "/big" => ("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5;x=y\r\nabcde\r\n005\r\nfghij\r\n0\r\nx-t: 1\r\n\r\n", false),
+            "/whom" => ("HTTP/1.1 200 OK\r\ncontent-length: ${whom.len()}\r\n\r\n$whom", false),
+            "/last" => ("HTTP/1.1 200 OK\r\ncontent-length: ${whom.len()}\r\nconnection: close\r\n\r\n$whom", true),
+            "/up" => ("HTTP/1.1 101 Switching Protocols\r\nupgrade: x\r\nconnection: upgrade\r\n\r\nearly", false),
+            _ => ("HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", false),
+        }
+        if !says.is_empty() && (try s.write_all(std.bytes.of_str(says))).is_err() {
+            break
+        }
+        if ends {
+            break
+        }
+    }
+    s.close()
+    seen.free()
+}
+
+/// `act` with the peer and a client of `options`.
+priv fn with_peer<T: std.Portable>(move options: Options, act: |Client, Peer| -> T) -> T needs { task.All } fails { os.Error } {
+    let p = Peer.new()?
+    let c = Client.new(move options)
+    let got = scope {
+        let accepts = fork { p.accepts() }
+        let works = fork { p.talks.run({ move t => talk(move t) }) }
+        let got = act(c, p)
+        c.free()
+        let _ = p.stop.set(true)
+        std.tasks.Task.join_ok(move accepts)
+        p.talks.close()
+        std.tasks.Task.join_ok(move works)
+        got
+    }
+    p.free()
+    got
+}
+
+/// The asks of `reqwest_tests`, by name.
+priv fn Peer.ask(p: Peer, name: str) -> Ask {
+    let u = "http://127.0.0.1:${p.port}"
+    let hi = std.bytes.of_str("hi")
+    match name {
+        "get" => ask("GET", "$u/a?b=c#d"),
+        "plain" => ask("GET", u),
+        "post" => ask("POST", "$u/p").header("X-A", "1").bearer("t").with(std.bytes.of_str("hello")),
+        "postnone" => ask("POST", "$u/p"),
+        "postempty" => ask("POST", "$u/p").with([]),
+        "accept" => ask("GET", "$u/a").header("accept", "x/y").header("user-agent", "me").header("host", "h.x"),
+        "stream" => ask("POST", "$u/p"),
+        "streamlen" => ask("PUT", "$u/p").header("content-length", "5"),
+        "space" => ask("GET", "$u/a b/é?q=a b\"&x='<>"),
+        "dots" => ask("GET", "$u/a/../b/./c"),
+        "userinfo" => ask("GET", "http://al:p%20w@127.0.0.1:${p.port}/a"),
+        "r301post" => ask("POST", "$u/r301").header("content-type", "t/x").header("authorization", "s").with(hi),
+        "r302post" => ask("POST", "$u/dir/r302").with(hi),
+        "r302" => ask("POST", "$u/r302").with(hi),
+        "r303put" => ask("PUT", "$u/r303").with(hi),
+        "r303head" => ask("HEAD", "$u/r303"),
+        "r307post" => ask("POST", "$u/r307").header("content-type", "t/x").with(hi),
+        "r307stream" => ask("POST", "$u/r307"),
+        "rhost" => ask("GET", "$u/rhost").header("authorization", "s").header("cookie", "c").header("x-a", "1"),
+        "nored" => ask("GET", "$u/r301"),
+        "hang" => ask("GET", "$u/hang").timeout(os.ms(200)),
+        "hangbody" => ask("GET", "$u/hangbody").timeout(os.ms(200)),
+        "https" => ask("GET", "$u/a"),
+        "badurl" => ask("GET", "nope"),
+        "ftp" => ask("GET", "ftp://x/y"),
+        "tls" => ask("GET", "https://127.0.0.1:${p.port}/x").timeout(os.ms(1000)),
+        "badheader" => ask("GET", "$u/a").header("x-a", "a\nb"),
+        _ => ask("GET", "$u/$name"),
+    }
+}
+
+/// What came of one: its answer whole, or its error and sources.
+priv fn came_of(c: Client, a: Ask, streamed: bool) -> str needs { task.All } {
+    let went = if streamed { try in_two(c, a) } else { try c.send(a) }
+    let answer = match move went {
+        .Ok(one) => move one,
+        .Err(e) => return "ERR $e${from(e)} t=${e.is_timeout()} c=${e.is_connect()}",
+    }
+    let says = match (try answer.body(1_000_000)) {
+        .Ok(b) => "${answer.status} ${answer.url} ${std.text.from_utf8_lossy(b)}",
+        .Err(e) => "${answer.status} BODY $e${from(e)} t=${e.is_timeout()}",
+    }
+    answer.free()
+    says
+}
+
+priv fn from(e: Error) -> str {
+    if e.cause.is_empty() { "" } else { " <- ${e.cause}" }
+}
+
+priv fn in_two(c: Client, a: Ask) -> Answer needs { task.All } fails { Error } {
+    let u = c.upload(a, .None)?
+    for part in ["ab", "cde"] {
+        match (try u.write(std.bytes.of_str(part))) {
+            .Ok(_) => {}
+            .Err(e) => {
+                u.free()
+                fail e
+            }
+        }
+    }
+    u.finish()?
+}
+
+/// What the peer was sent for each of `names`, and what came of it.
+priv fn asked_of_peer(names: Vec<str>) -> Vec<(str, str)> needs { task.All } fails { os.Error } {
+    with_peer(Options { user_agent: .Some("ua/1") }, { c, p => {
+        let plain = Client.new(Options {})
+        let nored = Client.new(Options { redirects: 0 })
+        let https = Client.new(Options { https_only: true })
+        let all: Vec<(str, str)> = []
+        for name in names {
+            let a = p.ask(name)
+            let streamed = name.starts_with("stream") || name.ends_with("stream")
+            let says = match name {
+                "plain" => came_of(plain, a, false),
+                "none" => came_of(plain, a, false),
+                "nored" => came_of(nored, a, false),
+                "https" => came_of(https, a, false),
+                _ => came_of(c, a, streamed),
+            }
+            all.push((p.sent(), says.replace("${p.port}", "PORT")))
+        }
+        plain.free()
+        nored.free()
+        https.free()
+        all
+    } })?
+}
+
+test "who is asking is told to nobody else, on no later hop either" {
+    provide { task.Host } {
+        let sent = with_peer(Options {}, { c, p => {
+            let _ = came_of(c, p.ask("rhost2").header("authorization", "s").header("cookie", "c").header("x-a", "1"), false)
+            p.sent()
+        } })?
+        let asked: Vec<str> = [
+            "<GET /rhost2 HTTP/1.1\r\nauthorization: s\r\ncookie: c\r\nx-a: 1\r\naccept: */*\r\nhost: 127.0.0.1:PORT\r\n\r\n>",
+            "<GET /r301 HTTP/1.1\r\naccept: */*\r\nx-a: 1\r\nreferer: http://127.0.0.1:PORT/rhost2\r\nhost: localhost:PORT\r\n\r\n>",
+            "<GET /end HTTP/1.1\r\naccept: */*\r\nx-a: 1\r\nreferer: http://localhost:PORT/r301\r\nhost: localhost:PORT\r\n\r\n>",
+        ]
+        assert sent == std.text.join(asked, "")
+    }
+}
+
+test "a bare client adds the host alone, and follows nothing" {
+    provide { task.Host } {
+        let (sent, came) = with_peer(Options { bare: true }, { c, p => {
+            let came = came_of(c, p.ask("rhost2").header("x-a", "1"), false)
+            (p.sent(), came)
+        } })?
+        assert sent == "<GET /rhost2 HTTP/1.1\r\nx-a: 1\r\nhost: 127.0.0.1:PORT\r\n\r\n>"
+        assert came.starts_with("30")
+        // what it is told to say it says
+        let told = with_peer(Options { bare: true }, { c, p => {
+            let _ = came_of(c, p.ask("end").header("accept", "text/event-stream"), false)
+            p.sent()
+        } })?
+        assert told == "<GET /end HTTP/1.1\r\naccept: text/event-stream\r\nhost: 127.0.0.1:PORT\r\n\r\n>"
+    }
+}
+
+test "a connection read to its end is used again, another is not" {
+    provide { task.Host } {
+        let heard = with_peer(Options { idle_ns: os.ms(300) }, { c, p => {
+            let all: Vec<str> = []
+            for name in ["whom", "whom", "big", "whom", "half", "whom", "last", "whom"] {
+                all.push(came_of(c, p.ask(name), false))
+            }
+            // left unread
+            let a = try c.send(p.ask("whom"))
+            match move a {
+                .Ok(one) => one.free(),
+                .Err(_) => {}
+            }
+            all.push(came_of(c, p.ask("whom"), false))
+            // kept too long
+            let _ = task.sleep(os.ms(400))
+            all.push(came_of(c, p.ask("whom"), false))
+            all
+        } })?
+        assert heard[0].starts_with("200 http://127.0.0.1:")
+        assert heard[1] == heard[0]
+        assert heard[2].ends_with("/big abcdefghij")
+        assert heard[3] == heard[0]
+        assert heard[5] != heard[0]
+        assert heard[6] == heard[5].replace("/whom", "/last")
+        assert heard[7] != heard[5]
+        // (its whole body was there with its head, so it could be kept)
+        assert heard[8] == heard[7]
+        assert heard[9] != heard[8]
+    }
+}
+
+test "nobody there, a name nobody has, a peer that never answers" {
+    provide { task.Host } {
+        let c = Client.new(Options {})
+        let refused = came_of(c, ask("GET", "http://127.0.0.1:1/x"), false)
+        assert refused.starts_with("ERR error sending request for url (http://127.0.0.1:1/x) <- client error (Connect): tcp connect error: Connection refused (os error ")
+        assert refused.ends_with(") t=false c=true")
+        let nobody = came_of(c, ask("GET", "http://no-such-host.invalid/x"), false)
+        assert nobody.starts_with("ERR error sending request for url (http://no-such-host.invalid/x) <- client error (Connect): dns error: failed to lookup address information: ")
+        assert nobody.ends_with(" t=false c=true")
+        c.free()
+        // one that listens and never accepts: its queue is full after a few
+        let l = net.listen(std.sys.SocketAddr.localhost(0))?
+        let port = l.port() ?? 0
+        let quick = Client.new(Options { system_roots: false, connect_ns: .Some(os.ms(150)), call_ns: .Some(os.ms(200)) })
+        let began = clock.now()
+        assert came_of(quick, ask("GET", "https://127.0.0.1:$port/"), false) == "ERR error sending request for url (https://127.0.0.1:$port/) <- client error (Connect): operation timed out t=true c=true"
+        assert came_of(quick, ask("GET", "http://127.0.0.1:$port/"), false) == "ERR error sending request for url (http://127.0.0.1:$port/) <- operation timed out t=true c=false"
+        assert clock.now() - began < os.ms(1500)
+        quick.free()
+        l.close()
+    }
+}
+
+test "a body over the limit, one read piece by piece, and an upgrade" {
+    provide { task.Host } {
+        let heard = with_peer(Options { call_ns: .Some(os.secs(5)) }, { c, p => {
+            let all: Vec<str> = []
+            for name in ["big", "big", "up"] {
+                let a = match move (try c.send(p.ask(name))) {
+                    .Ok(one) => move one,
+                    .Err(e) => {
+                        all.push(e.says)
+                        continue
+                    }
+                }
+                if all.is_empty() {
+                    all.push(match (try a.body(9)) {
+                        .Ok(_) => "whole",
+                        .Err(e) => std.text.show(e.why),
+                    })
+                } else if a.take() is .Some(got) {
+                    let (s, early) = move got
+                    let _ = try s.write_all(std.bytes.of_str("GET /end HTTP/1.1\r\n\r\n"))
+                    let buf = Vec.zeroed_u8(100)
+                    let n = s.read(mut buf[0..100]) ?? 0
+                    all.push("${std.text.from_utf8_lossy(early)} ${std.text.from_utf8_lossy(buf[0..n])}")
+                    s.close()
+                } else {
+                    let buf = Vec.zeroed_u8(3)
+                    let pieces = ""
+                    while (try a.read(mut buf[0..3])) is .Ok(n) && n > 0 {
+                        pieces.push("${std.text.from_utf8_lossy(buf[0..n])},")
+                    }
+                    all.push(pieces)
+                }
+                a.free()
+            }
+            all
+        } })?
+        assert heard == ["Why.TooLarge", "abc,de,fgh,ij,", "early HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"]
+    }
+}
+
+/// One connection of a peer that answers as soon as it has the head: the
+/// body back as it comes, or a refusal without reading it.
+priv fn hasty(l: net.Listener, size: u64, refuses: bool) needs { task.All } {
+    let s = match move l.accept() {
+        .Some(.Ok(s)) => move s,
+        .Some(.Err(_)) => return,
+        .None => return,
+    }
+    s.deadline(clock.after(os.secs(20)))
+    let buf = Vec.zeroed_u8(65_536)
+    let got: Vec<u8> = []
+    let end = loop {
+        if head_end(got, 0) is .Some(end) {
+            break end
+        }
+        let n = s.read(mut buf[0..65_536]) ?? 0
+        if n == 0 {
+            break 0
+        }
+        got.push_bytes(buf[0..n])
+    }
+    if refuses {
+        let _ = try s.write_all(std.bytes.of_str("HTTP/1.1 413 No\r\ncontent-length: 3\r\n\r\nbig"))
+        // and waits, reading nothing, until the other side has gone
+        let _ = task.sleep(os.ms(300))
+    } else {
+        let _ = try s.write_all(std.bytes.of_str("HTTP/1.1 200 OK\r\ncontent-length: $size\r\n\r\n"))
+        let _ = try s.write_all(got[end..got.len()])
+        let left = size - (got.len() - end)
+        while left > 0 {
+            let n = s.read(mut buf[0..65_536]) ?? 0
+            if n == 0 || (try s.write_all(buf[0..n])).is_err() {
+                break
+            }
+            left -= n
+        }
+    }
+    s.close()
+}
+
+/// `a` to that peer: the answer's status and body.
+priv fn asked_hastily(body: Vec<u8>, refuses: bool, in_pieces: bool) -> (u16, Vec<u8>) needs { task.All } fails { os.Error, Error } {
+    let l = net.listen(std.sys.SocketAddr.localhost(0))?
+    let a = ask("POST", "http://127.0.0.1:${l.port() ?? 0}/").timeout(os.secs(20))
+    let c = Client.new(Options {})
+    let got = scope {
+        let other = fork { hasty(l, body.len(), refuses) }
+        let got = try piecemeal(c, a, body, in_pieces)
+        std.tasks.Task.join_ok(move other)
+        got
+    }
+    c.free()
+    l.close()
+    got?
+}
+
+priv fn piecemeal(c: Client, a: Ask, body: Vec<u8>, in_pieces: bool) -> (u16, Vec<u8>) needs { task.All } fails { Error } {
+    let answer = if in_pieces {
+        let u = c.upload(a, .Some(body.len()))?
+        let at = 0u64
+        while at < body.len() {
+            let to = std.num.min(at + 100_000, body.len())
+            // (this peer answers as it reads: a write that says to stop may
+            // still go on)
+            let _ = try u.write(body[at..to])
+            at = to
+        }
+        u.finish()?
+    } else {
+        c.send(a.clone().with(body))?
+    }
+    let got = try answer.body(100_000_000)
+    let status = answer.status
+    answer.free()
+    (status, got?)
+}
+
+test "a peer that answers before it has the whole request" {
+    provide { task.Host } {
+        let body = Vec.zeroed_u8(20_000_000)
+        for i in 0..body.len() {
+            body[i] = (i % 251).to_u8()
+        }
+        let (status, back) = asked_hastily(body, false, false)?
+        assert status == 200
+        assert back == body
+        let (refused, says) = asked_hastily(body, true, false)?
+        assert "$refused ${std.text.from_utf8_lossy(says)}" == "413 big"
+        // as it is written, an answer may only run ahead so far
+        let some = body[0..700_000].to_vec()
+        let (again, echoed) = asked_hastily(some, false, true)?
+        assert again == 200
+        assert echoed == some
+    }
+}
+
+/// A body of ten pieces, `size` said or in chunks, to a peer that says
+/// `answers` once it has the head and then reads nothing: how many pieces
+/// were written, and what came of it.
+priv fn stopped(answers: str, size: Option<u64>, most: u64) -> (u64, str) needs { task.All } fails { os.Error } {
+    let l = net.listen(std.sys.SocketAddr.localhost(0))?
+    let a = ask("POST", "http://127.0.0.1:${l.port() ?? 0}/").per_call(os.secs(10))
+    let c = Client.new(Options {})
+    let got = scope {
+        let other = fork { says_early(l, answers) }
+        let got = in_ten(c, a, size, most)
+        std.tasks.Task.join_ok(move other)
+        got
+    }
+    c.free()
+    l.close()
+    got
+}
+
+priv fn says_early(l: net.Listener, answers: str) needs { task.All } {
+    let s = match move l.accept() {
+        .Some(.Ok(s)) => move s,
+        .Some(.Err(_)) => return,
+        .None => return,
+    }
+    s.deadline(clock.after(os.secs(10)))
+    let buf = Vec.zeroed_u8(4096)
+    let _ = try s.read(mut buf[0..4096])
+    let _ = try s.write_all(answers)
+    // until the other side has gone
+    while (try s.read(mut buf[0..4096])) is .Ok(n) && n > 0 {}
+    s.close()
+}
+
+priv fn in_ten(c: Client, a: Ask, size: Option<u64>, most: u64) -> (u64, str) needs { task.All } {
+    let u = match move (try c.upload(a, size)) {
+        .Ok(u) => move u,
+        .Err(e) => return (0, "$e"),
+    }
+    let n = 0u64
+    while n < most && (u.write("0123456789") ?? false) {
+        n += 1
+        let _ = task.sleep(os.ms(20))
+    }
+    match move (try u.finish()) {
+        .Ok(answer) => {
+            let says = "${answer.status} ${std.text.from_utf8_lossy(answer.body(100) ?? [])} kept=${answer.keep}"
+            answer.free()
+            (n, says)
+        }
+        .Err(e) => (n, "${e.cause}"),
+    }
+}
+
+test "an upload stops once its answer is here" {
+    provide { task.Host } {
+        let no = "HTTP/1.1 413 No\r\ncontent-length: 3\r\n\r\nbig"
+        for size in [Option<u64>.Some(100), .None] {
+            let (n, says) = stopped(no, size, 10)?
+            assert says == "413 big kept=false"
+            assert n < 10
+        }
+        // an answer that only says to go on is none
+        let (n, says) = stopped("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", .Some(100), 10)?
+        assert says == "200 ok kept=false"
+        assert n < 10
+        // what is no answer stops it too
+        let (n, says) = stopped("nonsense\r\n", .Some(100), 10)?
+        assert says == "client error (SendRequest): invalid HTTP version parsed"
+        assert n < 10
+        // one that stops by itself is the caller's own fault
+        let (n, says) = stopped("HTTP/1.1 100 Continue\r\n\r\n", .Some(100), 3)?
+        assert n == 3
+        assert says == "client error (SendRequest): user body write aborted"
+        // and one that wrote it all, with a peer that says nothing after it
+        let (n, says) = stopped("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok", .Some(0), 0)?
+        assert n == 0
+        assert says == "200 ok kept=true"
+    }
+}
+
+/// `n` asks at once of a server of this package, each its own answer.
+priv fn many(n: u64) -> u64 needs { task.All } fails { os.Error } {
+    let l = net.listen(std.sys.SocketAddr.localhost(0))?
+    let port = l.port() ?? 0
+    let stop = chan.Watch.new(false)
+    let c = Client.new(Options {})
+    let right = std.sync.Atomic.new(0u64)
+    scope {
+        let t = fork { serve(l, stop, Limits {}, { mut call => routed(mut call) }) }
+        let asking = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for part in 0..8 {
+            asking.push_linear(fork { some_of(c, port, part, n / 8, right) })
+        }
+        Vec.drain_with(move asking, { move one => std.tasks.Task.join_ok(move one) })
+        let _ = stop.set(true)
+        std.tasks.Task.join_ok(move t)
+    }
+    c.free()
+    stop.free()
+    l.close()
+    right.load(.Acquire)
+}
+
+priv fn some_of(c: Client, port: u16, part: u64, n: u64, right: std.sync.Atomic<u64>) needs { task.All } {
+    for i in 0..n {
+        let word = "$part of $i"
+        if (try c.whole(ask("POST", "http://127.0.0.1:$port/echo").with(std.bytes.of_str(word)), 100)) is .Ok(got) && got.text() == word {
+            let _ = right.fetch_add(1, .AcqRel)
+        }
+    }
+}
+
+test "many at once, one client" {
+    provide { task.Host } {
+        assert many(800)? == 800
+    }
+}

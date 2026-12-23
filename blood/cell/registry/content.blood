@@ -1,0 +1,143 @@
+/// An org's content governance in the registry (docs/cloudflare-v1.md,
+/// decisions 69 to 71; the rules are `fragment_core::governance`): its
+/// content admins (`org_content`), the admins' places offered to an email
+/// (`org_content_offers`), and its governance log (`org_governance`), apart
+/// from its billing's `org_members`: a seat or a billing admin's place
+/// gives none of it.
+///
+/// Every change is a person's own (an agent acts for no one here), or an
+/// operator's recovery of an org with no content admin. Each runs in one
+/// `transactionSync` with its log entry (`atomically`): a statement that
+/// fails rolls back the whole change, entry and all (the registry otherwise
+/// keeps each statement as it runs). A client's request id is kept
+/// prefixed by its kind (`offer:<id>`), apart from the platform's own
+/// (`answer:`, `withdraw:`, `step-down:`, `wipe:`), and a replay is found
+/// by its entry before anything is written. An offer is accepted only
+/// while the grounds it was made on hold, and a person stepping down (or
+/// wiped) takes their waiting offers with them, made or received.
+namespace fragment.cell.registry.content
+
+/// `POST /content/offer`: a content admin's place offered to `email`, by
+/// `by` (an admin; who pays, for the first), or by `operator` (the router
+/// checked them; the recovery of an org with none).
+@derive(std.Json, shape.Serde)
+pub struct OfferAdmin {
+    pub by: Option<fragment.cell.registry.calls.By>,
+    pub operator: Option<str>,
+    pub org: str,
+    pub email: str,
+    pub request: str,
+}
+
+pub const OfferAdmin.PATH: str = "/content/offer"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.ContentOffer> for OfferAdmin {
+    fn path(_c: Self) -> str { OfferAdmin.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.ContentOffer) -> fragment.proto.org.ContentOffer fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /content/answer`: the asker answers an offer to an email of theirs.
+@derive(std.Json, shape.Serde)
+pub struct AnswerOffer {
+    pub by: fragment.cell.registry.calls.By,
+    pub org: str,
+    pub offer: str,
+    pub answer: fragment.core.governance.Answer,
+}
+
+pub const AnswerOffer.PATH: str = "/content/answer"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.ContentOffer> for AnswerOffer {
+    fn path(_c: Self) -> str { AnswerOffer.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.ContentOffer) -> fragment.proto.org.ContentOffer fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /content/withdraw`: one of the org's admins takes back an offer
+/// waiting.
+@derive(std.Json, shape.Serde)
+pub struct WithdrawOffer {
+    pub by: fragment.cell.registry.calls.By,
+    pub org: str,
+    pub offer: str,
+}
+
+pub const WithdrawOffer.PATH: str = "/content/withdraw"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.ContentOffer> for WithdrawOffer {
+    fn path(_c: Self) -> str { WithdrawOffer.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.ContentOffer) -> fragment.proto.org.ContentOffer fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /content/offers`: the offers waiting on the asker's emails.
+@derive(std.Json, shape.Serde)
+pub struct OffersToMe {
+    pub by: fragment.cell.registry.calls.By,
+}
+
+pub const OffersToMe.PATH: str = "/content/offers"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.ContentOffers> for OffersToMe {
+    fn path(_c: Self) -> str { OffersToMe.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.ContentOffers) -> fragment.proto.org.ContentOffers fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /content/step-down`: an admin no more (the asker, or another
+/// admin they name); still in the org's content. Never its last.
+@derive(std.Json, shape.Serde)
+pub struct StepDown {
+    pub by: fragment.cell.registry.calls.By,
+    pub org: str,
+    pub person: str,
+}
+
+pub const StepDown.PATH: str = "/content/step-down"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.ContentPerson> for StepDown {
+    fn path(_c: Self) -> str { StepDown.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.ContentPerson) -> fragment.proto.org.ContentPerson fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /content/payer`: an operator (the router checked them) names the
+/// person an org's credit is invoiced to: its governance log's record of
+/// who pays, an org paying out of band (Paul, 2026-10-30). It gives them no
+/// power of its own.
+@derive(std.Json, shape.Serde)
+pub struct NominatePayer {
+    pub operator: str,
+    pub org: str,
+    pub person: str,
+    pub request: str,
+}
+
+pub const NominatePayer.PATH: str = "/content/payer"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.PayerNamed> for NominatePayer {
+    fn path(_c: Self) -> str { NominatePayer.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.PayerNamed) -> fragment.proto.org.PayerNamed fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /content/invoiced`: an operator (the router checked them) marks
+/// an org paid by invoice, or clears the mark (docs/billing.md, "An org
+/// paid by invoice"): its governance log's entry is the one fact of it.
+/// Answers the org as its operators see it.
+@derive(std.Json, shape.Serde)
+pub struct MarkInvoiced {
+    pub operator: str,
+    pub org: str,
+    pub set: fragment.proto.org.SetInvoiced,
+}
+
+pub const MarkInvoiced.PATH: str = "/content/invoiced"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.OrgView> for MarkInvoiced {
+    fn path(_c: Self) -> str { MarkInvoiced.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.OrgView) -> fragment.proto.org.OrgView fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /content/view`: an org's content, to its content admins or an
+/// operator (`by` none: the router checked them), its log before `before`.
+@derive(std.Json, shape.Serde)
+pub struct ContentOf {
+    pub by: Option<fragment.cell.registry.calls.By>,
+    pub org: str,
+    pub before: Option<u64>,
+}
+
+pub const ContentOf.PATH: str = "/content/view"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.OrgContent> for ContentOf {
+    fn path(_c: Self) -> str { ContentOf.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.OrgContent) -> fragment.proto.org.OrgContent fails { fragment.cell.error.CellError } { answer }
+}

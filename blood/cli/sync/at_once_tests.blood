@@ -1,0 +1,80 @@
+namespace fragment.cli.sync.at_once
+
+/// Goal: `at_once` runs that many together, never more, and answers
+/// in order. Method: the first `max` tasks each wait until `max` are in
+/// flight, which a pool running fewer at once never reaches (the wait
+/// is bounded so such a pool fails rather than hangs).
+test "at once runs that many together and answers in order" {
+    provide { fcli.Host } {
+        let (n, max) = (40u64, READS_AT_ONCE)
+        // (in flight now, the most at once)
+        let flight = std.sync.Mutex.new((0u64, 0u64))
+        // whether `max` were
+        let all_in = chan.Watch.new(false)
+        let items: Vec<u64> = seq.range(0, n)
+        let answers = at_once<u64, u64, bool>(items, max, { i => {
+            let now = flight.with({ mut f => {
+                f.0 += 1
+                f.1 = std.num.max(f.1, f.0)
+                f.0
+            } })
+            if now == max {
+                all_in.set(true)
+            }
+            let t0 = os.Instant.now()
+            while !all_in.get() {
+                if t0.elapsed() >= os.secs(10) { base.broken<()>("$READS_AT_ONCE were never in flight at once") }
+                fcli.sleep(os.ms(1))
+            }
+            flight.with({ mut f => f.0 -= 1 })
+            .Ok(i * 2)
+        } })
+        let most = flight.with({ mut f => f.1 })
+        let _ = flight.into_inner()
+        all_in.free()
+        assert most == max // {max} at once, never more
+        assert answers == seq.range(0, n).map({ i => .Some(.Ok(i * 2)) })
+    }
+}
+
+/// Goal: once a task fails, nothing more starts. Method: one at a time,
+/// so which tasks started is certain.
+test "at once starts nothing after a failure" {
+    provide { fcli.Host } {
+        let answers = at_once<u64, u64, u64>([1, 2, 3, 4, 5], 1, { i => if i == 3 { .Err(i) } else { .Ok(i) } })
+        assert answers == [.Some(.Ok(1)), .Some(.Ok(2)), .Some(.Err(3)), .None, .None]
+        assert at_once<u64, u64, u64>([], 4, { i => .Ok(i) }).is_empty()
+    }
+}
+
+/// Takes a place, and leaves once `BLOB_TRANSFERS_AT_ONCE` were held at once.
+priv fn through(gate: Gate, peak: std.sync.Mutex<u64>) needs { fcli.All } {
+    gate.enter()
+    let now = gate.held()
+    peak.with({ mut p => p = std.num.max(p, now) })
+    let t0 = os.Instant.now()
+    while peak.with({ mut p => p }) < BLOB_TRANSFERS_AT_ONCE {
+        if t0.elapsed() >= os.secs(10) { base.broken<()>("$BLOB_TRANSFERS_AT_ONCE never held places at once") }
+        fcli.sleep(os.ms(1))
+    }
+    gate.leave()
+}
+
+/// Goal: the gate lets `max` through together and never more. Method:
+/// each of twice that many waits (bounded) until `max` hold a place,
+/// which a gate letting fewer through never reaches.
+test "a gate lets that many through together" {
+    provide { fcli.Host } {
+        let gate = Gate.new(BLOB_TRANSFERS_AT_ONCE)
+        let peak = std.sync.Mutex.new(0u64)
+        let twice: Vec<u64> = seq.range(0, BLOB_TRANSFERS_AT_ONCE * 2)
+        let _ = at_once<u64, u64, u64>(twice, twice.len(), { i => {
+            through(gate, peak)
+            .Ok(i)
+        } })
+        let (most, held) = (peak.into_inner(), gate.held())
+        gate.free()
+        assert most == BLOB_TRANSFERS_AT_ONCE
+        assert held == 0
+    }
+}

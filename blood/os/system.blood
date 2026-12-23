@@ -1,0 +1,158 @@
+/// The machine itself: its disks, users, mounts and other processes. What
+/// the Rust asks of libc in `unsafe` blocks of its own.
+namespace system
+
+/// `statvfs(path)`: room, in blocks of `block` bytes.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Space {
+    pub block: u64,
+    pub blocks: u64,
+    /// `f_bfree`, and `f_bavail`: what one who is not root may use of it.
+    pub free: u64,
+    pub available: u64,
+    pub files: u64,
+    pub files_free: u64,
+}
+
+pub fn space(path: str) -> Space needs { os.All } fails { os.Error } {
+    let out = Space { block: 0, blocks: 0, free: 0, available: 0, files: 0, files_free: 0 }
+    provide { std.mem.Arena } {
+        checked(os.Raw.space(c(path)?, mut out))?
+    }
+    out
+}
+
+/// `getpwuid(uid)`: one the system knows.
+pub struct User {
+    pub uid: u32,
+    pub gid: u32,
+    pub name: str,
+    pub home: str,
+}
+
+@repr(C) @derive(Copy)
+struct Number { is: u32 }
+
+/// None when it knows none of that number.
+pub fn user(uid: u32) -> Option<User> needs { os.All } fails { os.Error } {
+    let buf = Vec.filled<u8>(8192, 0)
+    let gid = Number { is: 0 }
+    let rc = os.Raw.user(uid, mut buf, mut gid)
+    if rc == -std.os.ENOENT {
+        return .None
+    }
+    checked(rc)?
+    let end = std.bytes.find_byte(buf, 0, buf.len(), 0)
+    let home = std.bytes.find_byte(buf, end + 1, buf.len(), 0)
+    .Some(User { uid, gid: gid.is, name: std.text.from_utf8_lossy(buf[0..end]), home: std.text.from_utf8_lossy(buf[end + 1..home]) })
+}
+
+/// `getgid()`, `getppid()`.
+pub fn gid() -> u32 needs { os.All } {
+    os.Raw.getgid()
+}
+
+pub fn parent() -> u32 needs { os.All } {
+    os.Raw.getppid().to_u32()
+}
+
+/// `std::env::consts::ARCH`: what this program was built for.
+pub fn arch() -> str needs { os.All } {
+    match os.Raw.arch() {
+        1 => "aarch64",
+        2 => "x86_64",
+        _ => base.broken("built for a machine of neither kind"),
+    }
+}
+
+/// `std::env::current_exe()`: the running program's file, as the system
+/// names it (on a Mac that may lead through a link, as in Rust).
+pub fn current_exe() -> str needs { os.All } fails { os.Error } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = os.Raw.program(mut buf)
+    if n < 0 {
+        fail os.of((0 - n).to_i32())
+    }
+    std.text.from_utf8_lossy(buf[..n.to_u64()])
+}
+
+/// `MS_NOSUID` and the like, for `mount`.
+pub const NOSUID: u64 = 2
+pub const NODEV: u64 = 4
+pub const NOEXEC: u64 = 8
+pub const BIND: u64 = 4096
+
+/// `mount(2)`: Linux's alone (`Unsupported` on a Mac), and root's.
+pub fn mount(from: str, at: str, kind: Option<str>, flags: u64, data: Option<str>) needs { os.All } fails { os.Error } {
+    provide { std.mem.Arena } {
+        checked(os.Raw.mount(c(from)?, c(at)?, c(kind ?? "")?, flags, c(data ?? "")?))?
+    }
+}
+
+/// `umount(2)`.
+pub fn unmount(at: str) needs { os.All } fails { os.Error } {
+    provide { std.mem.Arena } {
+        checked(os.Raw.unmount(c(at)?))?
+    }
+}
+
+/// `setrlimit(RLIMIT_FSIZE)`: what this process and its children write from
+/// here on ends at `most` bytes a file.
+pub fn limit_files(most: u64) needs { os.All } fails { os.Error } {
+    checked(os.Raw.limit_files(most))?
+}
+
+/// `prctl(PR_SET_CHILD_SUBREAPER)`: what loses its parent below this
+/// process is from here on its child, not init's, however many programs
+/// were between them; `proc.next_ended` waits for it. Linux's alone.
+pub fn adopt_orphans() needs { os.All } fails { os.Error } {
+    checked(os.Raw.adopt())?
+}
+
+/// `prctl(PR_SET_PDEATHSIG, sig)` of this process itself: it gets `sig`
+/// when the thread that started it ends, so with its parent when that was
+/// the parent's first. Linux's alone. (`proc.Command.dies_with_parent` is
+/// SIGKILL, and asked by the parent.)
+pub fn end_with_parent(sig: i32) needs { os.All } fails { os.Error } {
+    checked(os.Raw.end_with_parent(sig))?
+}
+
+/// `pidfd_open(pid)`: that process alone, even once its number is
+/// another's. Linux's alone.
+pub struct Process {
+    fd: std.os.Fd,
+}
+
+pub fn process(pid: u32) -> Process needs { os.All } fails { os.Error } {
+    let fd = os.Raw.process_fd(pid)
+    if fd < 0 {
+        fail os.of(-fd)
+    }
+    Process { fd: std.os.from_raw(fd) }
+}
+
+/// Reads its end once the process has exited: for `Wait.readable`.
+pub fn Process.raw_fd(p: Process) -> i32 {
+    p.fd.borrow().raw_fd()
+}
+
+/// `pidfd_send_signal`.
+pub fn Process.signal(p: Process, sig: i32) needs { os.All } fails { os.Error } {
+    checked(os.Raw.process_signal(p.raw_fd(), sig))?
+}
+
+pub fn Process.close(move p: Process) needs { os.All } {
+    let Process { fd } = move p
+    std.os.close_quiet(move fd)
+}
+
+priv fn checked(rc: i32) fails { os.Error } {
+    if rc < 0 {
+        fail os.of(-rc)
+    }
+}
+
+/// `CString::new(text)`.
+priv fn c(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { os.Error } {
+    std.ffi.CStr.from_str(text) catch { std.Malformed { .. } => fail os.error(.InvalidInput, "nul byte found in provided data") }
+}

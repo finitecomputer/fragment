@@ -1,0 +1,63 @@
+/// Per-minute counters for calls by callers who hold only the `public`
+/// floor (visitors to a public fragment): one budget per caller and one
+/// per fragment (docs/MODEL.md, Limits).
+namespace fragment.core.ratelimit
+
+priv const HOUR_MS: i64 = 3_600_000
+
+/// One provider's calls an hour from one computer (FIN-616; 2026-11-20:
+/// Google Places kept free, never at any volume): the hour it counts, and
+/// its calls in it.
+@derive(Default, Copy, Eq)
+pub struct Hourly {
+    pub hour: i64,
+    pub used: u32,
+}
+
+/// Refused: the ms until the next hour.
+@derive(Eq, Copy)
+pub struct Wait { pub ms: i64 }
+
+/// Counts a call at `now_ms` against `max` an hour: refused, with the
+/// ms until the next hour, once the hour has had `max`.
+pub fn Hourly.take(mut me: Hourly, max: u32, now_ms: i64) fails { Wait } {
+    let hour = std.i64.div_floor(now_ms, HOUR_MS)
+    if hour != me.hour {
+        me.hour = hour
+        me.used = 0
+    }
+    if me.used >= max {
+        fail Wait { ms: (hour + 1) * HOUR_MS - now_ms }
+    }
+    me.used += 1
+}
+
+pub struct Rate {
+    priv per_caller: u32,
+    priv per_fragment: u32,
+    priv minute: i64,
+    priv total: u32,
+    priv per: std.SecureMap<str, u32>,
+}
+
+pub fn Rate.new(per_caller: u32, per_fragment: u32) -> Rate needs { std.sys.Random } {
+    Rate { per_caller, per_fragment, minute: i64.MIN, total: 0, per: base.sure<std.SecureMap<str, u32>, std.sys.IoError>((try std.SecureMap.new()), "the system has randomness") }
+}
+
+/// Counts a call and says whether it fits this minute's budgets.
+pub fn Rate.allow(mut me: Rate, caller: str, now_ms: i64) -> bool {
+    let minute = std.i64.div_floor(now_ms, 60_000)
+    if minute != me.minute {
+        me.minute = minute
+        me.total = 0
+        me.per.clear()
+    }
+    let mine = (me.per.get(caller) ?? 0u32)
+    if me.total >= me.per_fragment || mine >= me.per_caller {
+        return false
+    }
+    me.total += 1
+    me.per.insert("$caller", mine + 1)
+    true
+}
+

@@ -1,0 +1,267 @@
+/// The local stack: one `wrangler dev` process serving the platform Worker
+/// (`cell/`), its variables rendered into its `.dev.vars` and its secrets
+/// seeded into wrangler's local Secrets Store, bound by name as a deploy
+/// binds them (store.rs); or one `celld dev` process (celld.rs;
+/// docs/self-host.md, seam 1), its secrets bound by name the same way and
+/// read by celld from the node's secrets backend: a file of their values
+/// (`Secrets::Vars`) or OpenBao (openbao.rs, `Secrets::OpenBao`). `xtask
+/// dev` runs it in the foreground; the e2e starts, crashes, and restarts it;
+/// a self-hosted box (crates/box) runs it from a release, outside any
+/// checkout, its project and state in the box's own directory.
+namespace fragment.devstack
+
+/// A node must announce "ready" within this: wrangler builds the computer
+/// images first (a cold build of the stub compiles its bridge in Docker).
+pub const READY_TIMEOUT: u64 = 900_000_000_000
+/// A graceful stop must finish within this.
+pub const STOP_TIMEOUT: u64 = 60_000_000_000
+/// The wrangler the repo pins (package.json; the pinned pnpm installs
+/// it). Moving it re-checks what containers.rs leans on in it
+/// and its workerd (docs/technical-debt-ledger.md).
+pub const WRANGLER_VERSION: str = "4.145.0"
+/// The pinned Node and pnpm, unpacked (node.rs, pnpm.rs), under the repo
+/// root.
+pub const TOOLS_DIR: str = "target/tools"
+/// The caches every JavaScript process keeps, under the repo root:
+/// `XDG_CACHE_HOME` (miniflare's Chrome for Testing, in `.wrangler/chrome`),
+/// wrangler's own (`wrangler/`), npm's (`npm/`, for `npm audit`) and
+/// pnpm audit's (`pnpm/`). Not pnpm's store, nor the metadata its install
+/// checks the lockfile against: every checkout of the machine shares those
+/// (pnpm.rs).
+pub const CACHE_DIR: str = "target/cache"
+
+/// What a branch deployment's name may be (`cargo xtask deploy --branch`,
+/// and the hosted e2e's): the wire contract's, which the cell checks its
+/// mark (`--<branch>`) against as it starts, and whose length every
+/// deployment's room for labels allows for
+/// (`fragment_proto::limits::LABEL_ROOM_MIN_BYTES`).
+pub fn valid_branch(name: str) -> bool {
+    fragment.proto.valid_branch(name)
+}
+
+/// The repo this process works in, found as it runs. Nothing of a checkout
+/// is compiled in (the Rust had its crate's own path there, the last place
+/// it looked, and guarded against another checkout's). So, in order:
+/// - the checkout cargo says it runs this process for: `cargo run` and
+///   `cargo test` set `CARGO_MANIFEST_DIR` to the package's folder as it
+///   is now, and what they start inherits it (the e2e, from xtask);
+/// - the checkout whose `target/` holds this executable, for one run by
+///   hand, which cargo tells nothing;
+/// - the checkout the current folder is in: `blood test` and `blood run`
+///   build elsewhere, and say nothing of where.
+pub fn repo_root() -> str needs { os.All } {
+    let told = [os.env("CARGO_MANIFEST_DIR"), (try system.current_exe()).ok(), here()]
+    let found = seq.find_map(told, { path => path.clone().and_then({ move p => checkout_above(p) }) })
+    os.must(found, "a fragment checkout holds this process: run it through cargo, or from a checkout's target directory")
+}
+
+/// The checkout `path` is in: the nearest folder at or above it that
+/// holds this crate where the repo does.
+pub fn checkout_above(path: str) -> Option<str> needs { os.All } {
+    let at: Option<str> = .Some(path.clone())
+    while at is .Some(dir) {
+        if files.is_file(paths.join(dir, "crates/devstack/Cargo.toml")) {
+            return .Some("$dir")
+        }
+        at = paths.parent(dir)
+    }
+    .None
+}
+
+fn here() -> Option<str> needs { os.All } {
+    (try files.canonicalize(".")).ok()
+}
+
+/// `std::path::absolute`: `path` from the current folder on, its `.`s
+/// gone, nothing asked of the disk.
+pub fn absolute(path: str) -> str needs { os.All } fails { base.Oops } {
+    let whole = if paths.is_absolute(path) { path.clone() } else {
+        paths.join(here() ?? fail base.oops("the current directory cannot be read"), path)
+    }
+    let parts = seq.keep(whole.split("/"), { p => !p.is_empty() && p != "." })
+    let tail = if whole.ends_with("/") && !parts.is_empty() { "/" } else { "" }
+    "/${std.text.join(parts, "/")}$tail"
+}
+
+pub fn cell_dir() -> str needs { os.All } {
+    paths.join(repo_root(), "cell")
+}
+
+/// Our Hermes image as a node's config names a computer image, built from
+/// the tree: from the repo's root, since it carries the fragment CLI
+/// (docs/computers.md, "Skills and the CLI in our Hermes image"). The
+/// hermes lane's, and `cargo xtask dev --real-agent`'s.
+pub fn hermes_image() -> std.json.Value needs { os.All } {
+    let root = repo_root()
+    js.obj([("dockerfile", js.text(paths.join(root, "images/hermes/Dockerfile"))), ("build_context", js.text(root))])
+}
+
+/// `text` (JSONC: JSON with `//` comments) as JSON.
+pub fn strip_comments(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let in_string = false
+    let escaped = false
+    let i = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        i += 1
+        if in_string {
+            out.push(c)
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_string = false
+            }
+        } else if c == '"' {
+            in_string = true
+            out.push(c)
+        } else if c == '/' && i < bytes.len() && bytes[i] == '/' {
+            // to the end of the line, which stays
+            while i < bytes.len() && bytes[i] != '\n' {
+                i += 1
+            }
+            if i < bytes.len() {
+                out.push('\n')
+                i += 1
+            }
+        } else {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `program`, started as a shell would start it: without what cargo told
+/// this process about its own package. `cargo xtask` is a `cargo run`,
+/// which sets `CARGO_MANIFEST_DIR`, `CARGO_MANIFEST_PATH` and
+/// `CARGO_PKG_*` for xtask, and a cargo started with them takes them for
+/// its own environment. A build script that reads one is rerun when it
+/// changes (ring's reads `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME`), so
+/// every build by hand after one of xtask's, and the other way round,
+/// built ring again, and reqwest and every crate of ours above them; and
+/// since `CARGO_MANIFEST_DIR` names the checkout, no build of them was
+/// good in another checkout. For cargo, and for what runs cargo:
+/// worker-build, and wrangler, whose build command for the cell is a
+/// `cargo run` of xtask (cell/wrangler.jsonc; `node::Node::command`).
+pub fn outside_cargo(program: str) -> proc.Command needs { os.All } {
+    let cmd = proc.Command.new(program)
+    for pair in std.sys.inherited_env() {
+        let name = pair[0..pair.find("=") ?? pair.len()]
+        if name.starts_with("CARGO_PKG_") || name.starts_with("CARGO_MANIFEST_") {
+            cmd = cmd.env_remove(name.clone())
+        }
+    }
+    cmd
+}
+
+/// Random hex from the OS.
+pub fn random_hex(bytes: u64) -> str needs { os.All } {
+    std.enc.hex_str(random(bytes))
+}
+
+/// Random bytes from the OS.
+fn random(n: u64) -> Vec<u8> needs { os.All } {
+    let file = os.sure((try files.open("/dev/urandom")), "read /dev/urandom")
+    let buf = Vec.zeroed_u8(n)
+    let read = try file.read_exact(mut buf)
+    file.close()
+    os.sure(move read, "read /dev/urandom")
+    buf
+}
+
+/// A dev-only secret kept in `target/devstack/<name>` (mode 600), made on
+/// first use: restarts of `xtask dev` keep cells and repos readable.
+pub fn dev_secret(name: str, make: || -> str) -> str needs { os.All } fails { base.Oops } {
+    let dir = paths.join(repo_root(), "target/devstack")
+    made_dir(dir)?
+    let path = paths.join(dir, name)
+    if (try files.read_to_string(path)) is .Ok(s) {
+        return s
+    }
+    let value = make()
+    write_new(path, 0o600, std.bytes.of_str(value)) catch { e => fail base.oops("$e") }
+    value
+}
+
+/// A file that was not there, with `mode` from its creation, and its whole
+/// content.
+fn write_new(path: str, mode: u32, bytes: [u8]) needs { os.All } fails { os.Error } {
+    let f = files.Open { write: true, create_new: true, mode, ..files.how() }.open(path)?
+    let written = try f.write_all(bytes)
+    f.close()
+    (move written)?
+}
+
+/// `write_new`, over what was there: made with `mode` when it was not.
+fn write_over(path: str, mode: u32, bytes: [u8]) needs { os.All } fails { os.Error } {
+    let f = files.Open { write: true, create: true, truncate: true, mode, ..files.how() }.open(path)?
+    let written = try f.write_all(bytes)
+    f.close()
+    (move written)?
+}
+
+/// `fs::create_dir_all(dir)?`.
+fn made_dir(dir: str) needs { os.All } fails { base.Oops } {
+    files.create_dir_all(dir) catch { e => fail base.oops("$e") }
+}
+
+/// `fs::write(path, serde_json::to_string_pretty(value)?)?`.
+fn write_pretty(path: str, value: std.json.Value) needs { os.All } fails { base.Oops } {
+    files.write(path, js.pretty_bytes(value)) catch { e => fail base.oops("$e") }
+}
+
+/// A port free on 127.0.0.1 now, for a process that binds it itself
+/// (OpenBao, celld's own listener): picked and let go just before it binds.
+pub fn free_port() -> u16 needs { task.All } fails { base.Oops } {
+    let l = net.listen(std.sys.SocketAddr.localhost(0)) catch { e => fail base.oops("$e") }
+    let port = try l.port()
+    l.close()
+    (move port)? catch { e => fail base.oops("$e") }
+}
+
+/// Where a project's local state lives: its Durable Objects' SQLite, R2,
+/// Workflows and queues, as workerd persists them.
+pub fn state_dir(project: str) -> str {
+    paths.join(project, ".wrangler/state")
+}
+
+/// Each subject of `issuer` a project's node signs a person in by, and its
+/// email, as its Registry keeps them (`subjects`), read-only while no node
+/// runs: what a WorkOS fake made new must hand out exactly as they are
+/// (crates/fakes/src/workos.rs `adopt`). None for a node with no state.
+pub fn signed_in_subjects(project: str, issuer: str) -> Vec<(str, str)> needs { os.All, rusqlite.Raw } fails { base.Oops } {
+    let dir = paths.join(state_dir(project), "v3/do/fragment-Registry")
+    let entries = files.read_dir(dir) catch { _ => return [] }
+    let found: Vec<(str, str)> = []
+    for entry in entries {
+        let path = paths.join(dir, entry.name)
+        if paths.extension(path) != .Some("sqlite") || paths.file_stem(path) == .Some("metadata") {
+            continue
+        }
+        for row in subjects_of(path, issuer)? {
+            found.push(row.clone())
+        }
+    }
+    found
+}
+
+/// Those of one Registry's state.
+priv fn subjects_of(path: str, issuer: str) -> Vec<(str, str)> needs { os.All, rusqlite.Raw } fails { base.Oops } {
+    let flags = rusqlite.OpenFlags.SQLITE_OPEN_READ_ONLY.with(rusqlite.OpenFlags.SQLITE_OPEN_NO_MUTEX)
+    let db = rusqlite.Connection.open_with_flags(path, flags) catch { e => fail base.within(e, "open $path read-only") }
+    let read = try subjects_in(db, path, issuer)
+    let _ = try db.close()
+    (move read)?
+}
+
+priv fn subjects_in(db: rusqlite.Connection, path: str, issuer: str) -> Vec<(str, str)> needs { rusqlite.Raw } fails { base.Oops } {
+    let tables = db.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'subjects'", []) catch { e => fail base.oops("$e") }
+    if tables.int(0) == 0 {
+        return []
+    }
+    let rows = db.query("SELECT subject, email FROM subjects WHERE issuer = ?1 ORDER BY subject", [sql.of(issuer.clone())]) catch { e => fail base.within(e, "read $path's subjects") }
+    seq.map(rows, { r => (r.text(0), r.text(1)) })
+}

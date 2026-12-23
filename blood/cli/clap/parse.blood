@@ -1,0 +1,371 @@
+/// Reading a command line: clap's `Parser` and `Validator`, step for step,
+/// since which of two mistakes is named first is part of what people see.
+namespace clap
+
+/// One argument a person gave, or its default.
+pub struct Given {
+    pub id: str,
+    /// On the command line, not a default.
+    pub explicit: bool,
+    pub values: Vec<str>,
+}
+
+/// What a command was given, in the order it came; and its subcommand.
+pub struct Matches {
+    pub given: Vec<Given>,
+    /// None, or the one.
+    pub sub: Vec<(str, Matches)>,
+}
+
+/// Why there is no command to run: its text to print, and where.
+pub struct Stop {
+    /// With clap's colors (`plain`).
+    pub text: str,
+    /// To stderr, and exit 2: help and the version that were asked for go to
+    /// stdout, and exit 0.
+    pub fault: bool,
+}
+
+pub fn Matches.find(m: Matches, id: str) -> Option<Given> {
+    seq.find(m.given, { g => g.id == id })
+}
+
+/// The subcommand named, and what it was given.
+pub fn Matches.under(m: Matches) -> Option<(str, Matches)> {
+    if m.sub.is_empty() { .None } else { .Some((m.sub[0].0.clone(), m.sub[0].1.clone())) }
+}
+
+/// The subcommand of a command that must have one.
+pub fn Matches.must_under(m: Matches) -> (str, Matches) {
+    base.must(m.under(), "clap asks for a subcommand")
+}
+
+/// A `String` that is always there: a required argument's, or one with a
+/// default.
+pub fn Matches.text(m: Matches, id: str) -> str {
+    base.must(m.maybe(id), id)
+}
+
+pub fn Matches.maybe(m: Matches, id: str) -> Option<str> {
+    m.find(id).and_then({ move g => if g.values.is_empty() { .None } else { .Some(g.values[0].clone()) } })
+}
+
+pub fn Matches.all(m: Matches, id: str) -> Vec<str> {
+    m.find(id).map_or([], { move g => g.values })
+}
+
+pub fn Matches.flag(m: Matches, id: str) -> bool {
+    m.find(id).is_some()
+}
+
+pub fn Matches.u64(m: Matches, id: str) -> u64 {
+    base.must(m.maybe_u64(id), id)
+}
+
+pub fn Matches.u32(m: Matches, id: str) -> u32 {
+    base.must(m.maybe_u32(id), id)
+}
+
+pub fn Matches.i64(m: Matches, id: str) -> i64 {
+    base.must(m.maybe(id).and_then({ move v => nums.read_i64(v) }), id)
+}
+
+pub fn Matches.f64(m: Matches, id: str) -> f64 {
+    base.must(m.maybe(id).and_then({ move v => read_f64(v) }), id)
+}
+
+pub fn Matches.maybe_u64(m: Matches, id: str) -> Option<u64> {
+    m.maybe(id).and_then({ move v => nums.read_u64(v) })
+}
+
+pub fn Matches.maybe_u32(m: Matches, id: str) -> Option<u32> {
+    m.maybe(id).and_then({ move v => nums.read_u32(v) })
+}
+
+/// Rust's `f64::from_str`, which knows a few more words than Blood's.
+pub fn read_f64(v: str) -> Option<f64> {
+    (try std.num.parse_f64(v)).ok()
+}
+
+/// A global argument, wherever in the line it was given: the last command
+/// that was given it says.
+pub fn Matches.everywhere(m: Matches, id: str) -> Option<Given> {
+    let deeper: Option<Given> = if m.sub.is_empty() { .None } else { m.sub[0].1.everywhere(id) }
+    if deeper.is_some() { deeper } else { m.find(id) }
+}
+
+/// Where a word that is no flag goes.
+enum State {
+    Free,
+    Option(str),
+    Positional(str),
+}
+
+/// An option or a positional still taking values.
+struct Pending { id: str, values: Vec<str> }
+
+struct Parser {
+    c: Command,
+    given: Vec<Given>,
+    pending: Option<Pending>,
+}
+
+/// Reads `line`, the words after the program's own name.
+/// (`called`: as it was typed, a path's last part.)
+pub fn Command.parse(c: Command, called: str, line: [str]) -> Matches needs { Reads } fails { Stop } {
+    let root = c.clone()
+    root.called = called.clone()
+    (move root).built().matches(line)?
+}
+
+/// One command's share of the line, and its subcommand's.
+fn Command.matches(c: Command, line: [str]) -> Matches needs { Reads } fails { Stop } {
+    let p = Parser { c: c.clone(), given: [], pending: .None }
+    let (state, place, trailing): (State, u64, bool) = (.Free, 1, false)
+    let positionals = c.args.count({ a => a.positional() })
+    let sub: Vec<(str, Matches)> = []
+    for at in 0..line.len() {
+        let word = line[at]
+        let rest = line[at + 1..]
+        if !trailing {
+            if state is .Free && c.sub_named(word).is_some() {
+                if word == "help" {
+                    fail c.help_of(rest)
+                }
+                let named = base.must(c.child(word), "a subcommand just found")
+                sub.push((word.clone(), named.matches(rest)?))
+                break
+            }
+            if word == "--" {
+                trailing = true
+                continue
+            }
+            if word.starts_with("--") {
+                state = p.long(word, rest)?
+                continue
+            }
+            if word.starts_with("-") && word.len() > 1 {
+                state = p.short(word)?
+                continue
+            }
+            if state is .Option(id) {
+                let a = base.must(c.find(id), "an option of this command")
+                state = if p.takes(id, word) < a.most { .Option(id.clone()) } else { .Free }
+                continue
+            }
+        }
+        if place > positionals {
+            let _ = try p.settle()
+            fail c.unplaced(word, trailing)
+        }
+        let a = base.must(seq.find(c.args, { a => a.index == place }), "a positional at each place")
+        if !(p.pending is .Some(w) && w.id == a.id) || !a.many_values() {
+            p.settle()?
+        }
+        let _ = p.takes(a.id, word)
+        if a.is_multiple() {
+            state = .Positional(a.id.clone())
+        } else {
+            place += 1
+            state = .Free
+        }
+    }
+    p.settle()?
+    for a in c.args {
+        if a.default is .Some(d) && !p.has(a.id) {
+            p.use_of(a, [d.clone()], false)?
+        }
+    }
+    p.checked(!sub.is_empty())?
+    Matches { given: p.given.clone(), sub }
+}
+
+fn Parser.has(p: Parser, id: str) -> bool {
+    p.given.any({ g => g.id == id })
+}
+
+/// Where the first is that `f` is after.
+@inline
+fn place_of<T>(xs: [T], f: |T| -> bool) -> Option<u64> {
+    for i in 0..xs.len() {
+        if f(xs[i]) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// One more value for `id`, and how many it has waiting.
+fn Parser.takes(mut p: Parser, id: str, word: str) -> u64 {
+    let values: Vec<str> = if p.pending is .Some(w) && w.id == id { w.values.clone() } else { [] }
+    values.push(word.clone())
+    let n = values.len()
+    p.pending = .Some(Pending { id: id.clone(), values })
+    n
+}
+
+/// `resolve_pending`: what was waiting for more values has them all.
+fn Parser.settle(mut p: Parser) needs { Reads } fails { Stop } {
+    let waiting = p.pending.clone()
+    p.pending = .None
+    if waiting is .Some(w) {
+        let a = base.must(p.c.find(w.id), "an argument of this command")
+        p.use_of(a, w.values, true)?
+    }
+}
+
+/// `--name` or `--name=value`.
+fn Parser.long(mut p: Parser, word: str, rest: [str]) -> State needs { Reads } fails { Stop } {
+    let (name, value): (str, Option<str>) = match base.split_once(word[2..], "=") {
+        .Some((n, v)) => (n, .Some(v)),
+        .None => (word[2..].clone(), .None),
+    }
+    let found = seq.find(p.c.args, { a => a.long == .Some(name.clone()) || a.alias == .Some(name.clone()) })
+    let a = match found {
+        .Some(a) => a,
+        .None => {
+            let _ = try p.settle()
+            fail p.unknown_long(name, rest)
+        }
+    }
+    if a.takes_value() {
+        return p.option(a, value)?
+    }
+    if value is .Some(v) {
+        let usage = p.usage_of_flag(a)
+        let _ = try p.settle()
+        fail p.c.stop("unexpected value '${wrong(v)}' for '${literal(a.shown())}' found; no more were expected", [], .Some(usage))
+    }
+    p.settle()?
+    p.acts(a, true)?
+    .Free
+}
+
+/// `-x`, `-xyz`, `-xvalue` or `-x=value`.
+fn Parser.short(mut p: Parser, word: str) -> State needs { Reads } fails { Stop } {
+    let letters = seq.chars(word[1..])
+    for i in 0..letters.len() {
+        let c = seq.text([letters[i]])
+        let a = match seq.find(p.c.args, { a => a.short == .Some(c.clone()) }) {
+            .Some(a) => a,
+            .None => {
+                let _ = try p.settle()
+                fail p.c.unknown("-$c", .None, p.c.has_positionals(), p.c.usage([], p.c.required_ids()))
+            }
+        }
+        if a.takes_value() {
+            let value = seq.text(letters[i + 1..])
+            return p.option(a, if value.is_empty() { .None } else { .Some(base.cut_start(value, "=")) })?
+        }
+        p.settle()?
+        p.acts(a, false)?
+    }
+    .Free
+}
+
+/// A flag's use.
+fn Parser.acts(mut p: Parser, a: Arg, long: bool) needs { Reads } fails { Stop } {
+    match a.action {
+        .Help => fail Stop { text: p.c.help(long), fault: false },
+        .Version => fail Stop { text: "${p.c.name} ${p.c.version ?? ""}\n", fault: false },
+        _ => p.use_of(a, [], true)?,
+    }
+}
+
+/// An option's use: with the value attached to it, or the words after it.
+fn Parser.option(mut p: Parser, a: Arg, attached: Option<str>) -> State needs { Reads } fails { Stop } {
+    p.settle()?
+    if attached is .Some(v) {
+        p.use_of(a, [v.clone()], true)?
+        return .Free
+    }
+    p.pending = .Some(Pending { id: a.id.clone(), values: [] })
+    .Option(a.id.clone())
+}
+
+/// `react`: one use of an argument, with its values.
+fn Parser.use_of(mut p: Parser, a: Arg, values: [str], explicit: bool) needs { Reads } fails { Stop } {
+    if explicit {
+        p.c.right_number(a, values)?
+    }
+    let read: Vec<str> = if values.is_empty() && a.missing.is_some() { [a.missing.clone() ?? ""] } else { values.to_vec() }
+    if a.delimiter {
+        read = seq.flat_map(read, { v => v.split(",") })
+    }
+    // what is said here stays said when the caller has a worse error to
+    // give (`try p.settle()`): that one's usage names what was used
+    let at = place_of(p.given, { g => g.id == a.id }) ?? p.given.len()
+    if at == p.given.len() {
+        p.given.push(Given { id: a.id.clone(), explicit, values: [] })
+    } else {
+        if !(a.action is .Append) {
+            p.given = seq.keep(p.given, { g => g.id != a.id })
+            fail p.c.stop("the argument '${wrong(a.shown())}' cannot be used multiple times", [], .Some(p.c.usage([], p.c.required_ids())))
+        }
+    }
+    for v in read {
+        p.c.read(a, v)?
+        p.given[at].values.push(v.clone())
+    }
+}
+
+/// `verify_num_args`.
+fn Command.right_number(c: Command, a: Arg, values: [str]) fails { Stop } {
+    if a.fewest > 0 && values.is_empty() {
+        fail c.refuses(a, "")
+    }
+    if values.len() > a.most {
+        fail c.stop("unexpected value '${wrong(values[values.len() - 1])}' for '${literal(a.shown())}' found; no more were expected", [], .Some(c.usage([], c.required_ids())))
+    }
+    if values.len() < a.fewest {
+        fail c.stop("${right("${a.fewest}")} values required by '${literal(a.shown())}'; only ${wrong("${values.len()}")}${if values.len() > 1 { " were provided" } else { " was provided" }}", [], .Some(c.usage([], c.required_ids())))
+    }
+}
+
+/// Whether `v` is a value of its kind.
+fn Command.read(c: Command, a: Arg, v: str) needs { Reads } fails { Stop } {
+    let why: Option<str> = match a.kind {
+        .Text => .None,
+        .Path => {
+            if v.is_empty() {
+                fail c.refuses(a, v)
+            }
+            .None
+        }
+        .OneOf(of) => {
+            if !seq.has(of, v) {
+                fail c.refuses(a, v)
+            }
+            .None
+        }
+        .U32 => whole_number(v, false, .Some((0, 4_294_967_295))),
+        .U64 | .Usize => whole_number(v, false, .None),
+        .I64 => whole_number(v, true, .None),
+        .F64 => if v.is_empty() { .Some("cannot parse float from empty string") } else if read_f64(v).is_none() { .Some("invalid float literal") } else { .None },
+        .Own(name) => Reads.refusal(name, v),
+    }
+    if why is .Some(w) {
+        fail c.stop("invalid value '${wrong(v)}' for '${literal(a.shown())}': $w", [], .None)
+    }
+}
+
+/// What Rust's `from_str` of a whole number says of `v`, and clap of one out
+/// of the range.
+fn whole_number(v: str, signed: bool, range: Option<(i64, i64)>) -> Option<str> {
+    if v.is_empty() {
+        return .Some("cannot parse integer from empty string")
+    }
+    let minus = v.starts_with("-") && (signed || range.is_some())
+    let digits = if minus || v.starts_with("+") { v[1..] } else { v }
+    if digits.is_empty() || !std.bytes.of_str(digits).all({ b => b >= '0' && b <= '9' }) {
+        return .Some("invalid digit found in string")
+    }
+    if range is .Some((least, most)) {
+        return match nums.read_i64(v) {
+            .None => .Some(if minus { "number too small to fit in target type" } else { "number too large to fit in target type" }),
+            .Some(n) => if n < least || n > most { .Some("$v is not in $least..=$most") } else { .None },
+        }
+    }
+    let fits = if signed { nums.read_i64(v).is_some() } else { nums.read_u64(v).is_some() }
+    if fits { .None } else { .Some(if minus { "number too small to fit in target type" } else { "number too large to fit in target type" }) }
+}

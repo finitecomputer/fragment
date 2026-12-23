@@ -1,0 +1,296 @@
+namespace fragment.core.card.heard
+
+priv fn heard(msgs: [std.json.Value]) -> Heard {
+    let h = Heard.default()
+    for m in msgs {
+        h.hear(m)
+    }
+    h
+}
+
+priv fn error(kind: fragment.proto.PageErrorKind, text: str, source: Option<str>) -> fragment.proto.PageError {
+    fragment.proto.PageError { kind, text: text.clone(), source: source.clone() }
+}
+
+/// Goal: what the page reports as it loads is heard as Chrome says it,
+/// and nothing else is. Method: each kind as CDP sends it, then the
+/// messages a load also sends that are no error.
+test "the pages errors are heard" {
+    let page = "http://a--ann.fragment.localhost:8790/"
+    let h = heard([
+        js.obj([
+            ("method", js.text("Runtime.exceptionThrown")),
+            ("sessionId", js.text("s")),
+            ("params", js.obj([
+                ("exceptionDetails", js.obj([
+                    ("text", js.text("Uncaught")),
+                    ("lineNumber", shape.of(2i64)),
+                    ("columnNumber", shape.of(8i64)),
+                    ("url", shape.of(page)),
+                    ("exception", js.obj([
+                        ("type", js.text("object")),
+                        ("subtype", js.text("error")),
+                        ("className", js.text("Error")),
+                        ("description", js.text("Error: boom\n    at http://a/:3:9")),
+                    ])),
+                ])),
+            ])),
+        ]),
+        js.obj([
+            ("method", js.text("Runtime.exceptionThrown")),
+            ("params", js.obj([
+                ("exceptionDetails", js.obj([
+                    ("text", js.text("Uncaught")),
+                    ("lineNumber", shape.of(0i64)),
+                    ("columnNumber", shape.of(0i64)),
+                    ("exception", js.obj([("type", js.text("string")), ("value", js.text("thrown"))])),
+                ])),
+            ])),
+        ]),
+        js.obj([
+            ("method", js.text("Runtime.exceptionThrown")),
+            ("params", js.obj([
+                ("exceptionDetails", js.obj([
+                    ("text", js.text("Uncaught SyntaxError: Unexpected token '}'")),
+                    ("lineNumber", shape.of(4i64)),
+                    ("columnNumber", shape.of(1i64)),
+                    ("url", js.text("http://a/app.js")),
+                ])),
+            ])),
+        ]),
+        js.obj([
+            ("method", js.text("Runtime.consoleAPICalled")),
+            ("params", js.obj([
+                ("type", js.text("error")),
+                ("args", js.list([js.obj([("type", js.text("string")), ("value", js.text("failed:"))]), js.obj([("type", js.text("number")), ("value", shape.of(42i64)), ("description", js.text("42"))]), js.obj([("type", js.text("boolean")), ("value", js.yes(true))]), js.obj([
+                    ("type", js.text("object")),
+                    ("className", js.text("Object")),
+                    ("description", js.text("Object")),
+                    ("objectId", js.text("1")),
+                ]), js.obj([("type", js.text("undefined"))]), js.obj([("type", js.text("object")), ("subtype", js.text("null")), ("value", .Null)]), js.obj([("type", js.text("number")), ("unserializableValue", js.text("NaN"))])])),
+                ("stackTrace", js.obj([
+                    ("callFrames", js.list([js.obj([
+                        ("functionName", js.text("")),
+                        ("url", js.text("http://a/app.js")),
+                        ("lineNumber", shape.of(9i64)),
+                        ("columnNumber", shape.of(4i64)),
+                    ])])),
+                ])),
+            ])),
+        ]),
+        js.obj([
+            ("method", js.text("Runtime.consoleAPICalled")),
+            ("params", js.obj([
+                ("type", js.text("assert")),
+                ("args", js.list([js.obj([("type", js.text("string")), ("value", js.text("console.assert"))])])),
+            ])),
+        ]),
+        js.obj([
+            ("method", js.text("Log.entryAdded")),
+            ("params", js.obj([
+                ("entry", js.obj([
+                    ("source", js.text("network")),
+                    ("level", js.text("error")),
+                    ("text", js.text("Failed to load resource: the server responded with a status of 404 (Not Found)")),
+                    ("url", js.text("http://a/missing.js")),
+                ])),
+            ])),
+        ]),
+        js.obj([
+            ("method", js.text("Log.entryAdded")),
+            ("params", js.obj([
+                ("entry", js.obj([
+                    ("source", js.text("security")),
+                    ("level", js.text("error")),
+                    ("text", js.text("Refused to load the image 'http://a/x.png' because it violates the following Content Security Policy directive: \"img-src 'none'\".")),
+                    ("url", shape.of(page)),
+                    ("lineNumber", shape.of(3i64)),
+                ])),
+            ])),
+        ]),
+    ])
+    assert h.errors == [
+            error(fragment.proto.PageErrorKind.Exception, "Error: boom\n    at http://a/:3:9", .Some("$page:3:9")),
+            error(fragment.proto.PageErrorKind.Exception, "thrown", .None),
+            error(fragment.proto.PageErrorKind.Exception, "Uncaught SyntaxError: Unexpected token '}'", .Some("http://a/app.js:5:2")),
+            error(fragment.proto.PageErrorKind.Console, "failed: 42 true Object undefined null NaN", .Some("http://a/app.js:10:5")),
+            error(fragment.proto.PageErrorKind.Console, "console.assert", .None),
+            error(fragment.proto.PageErrorKind.Network, "Failed to load resource: the server responded with a status of 404 (Not Found)", .Some("http://a/missing.js")),
+            error(fragment.proto.PageErrorKind.Security, "Refused to load the image 'http://a/x.png' because it violates the following Content Security Policy directive: \"img-src 'none'\".", .Some(page)),
+        ]
+    assert h.dropped == 0
+    let quiet = heard([
+        js.obj([
+            ("method", js.text("Runtime.consoleAPICalled")),
+            ("params", js.obj([("type", js.text("log")), ("args", js.list([js.obj([("type", js.text("string")), ("value", js.text("hi"))])]))])),
+        ]),
+        js.obj([
+            ("method", js.text("Runtime.consoleAPICalled")),
+            ("params", js.obj([("type", js.text("warning")), ("args", js.list([]))])),
+        ]),
+        js.obj([
+            ("method", js.text("Log.entryAdded")),
+            ("params", js.obj([("entry", js.obj([("source", js.text("network")), ("level", js.text("warning")), ("text", js.text("slow"))]))])),
+        ]),
+        js.obj([
+            ("method", js.text("Log.entryAdded")),
+            ("params", js.obj([("entry", js.obj([("source", js.text("deprecation")), ("level", js.text("error")), ("text", js.text("old"))]))])),
+        ]),
+        js.obj([
+            ("method", js.text("Log.entryAdded")),
+            ("params", js.obj([
+                ("entry", js.obj([
+                    ("source", js.text("network")),
+                    ("level", js.text("error")),
+                    ("text", js.text("Failed to load resource: the server responded with a status of 404 (Not Found)")),
+                    ("url", js.text("http://a--ann.fragment.localhost:8790/favicon.ico")),
+                ])),
+            ])),
+        ]),
+        js.obj([
+            ("method", js.text("Log.entryAdded")),
+            ("params", js.obj([("entry", js.obj([("source", js.text("security"))]))])),
+        ]),
+        js.obj([("method", js.text("Runtime.executionContextCreated")), ("params", js.obj([("context", js.obj([]))]))]),
+        js.obj([("method", js.text("Page.loadEventFired")), ("params", js.obj([("timestamp", std.json.Value.from_f64(1.0))]))]),
+        js.obj([
+            ("id", shape.of(7i64)),
+            ("result", js.obj([("exceptionDetails", js.obj([("text", js.text("an answer, not an event"))]))])),
+        ]),
+        js.obj([("method", shape.of(7i64))]),
+        .Null,
+        js.text("Runtime.exceptionThrown"),
+    ])
+    assert quiet == Heard.default() // only errors are heard
+}
+
+/// Goal: a link holder's shot reports no token, whatever the page logs
+/// or throws (the audit's M2: `console.error(location.href)`, or an
+/// uncaught error whose source is the page's URL). Method: the token
+/// in a console error's text, an exception's source, a network
+/// error's URL, and one long enough to be cut where the token is.
+test "a link holders report holds no token" {
+    let token = "a1b2c3d4e5f6a7b8c9d0e1f2"
+    let page = "http://a--ann.fragment.localhost:8790/?view=$token"
+    let h = Heard.hiding(.Some(token.clone()))
+    h.hear(js.obj([
+        ("method", js.text("Runtime.consoleAPICalled")),
+        ("params", js.obj([
+            ("type", js.text("error")),
+            ("args", js.list([js.obj([("type", js.text("string")), ("value", shape.of(page))])])),
+            ("stackTrace", js.obj([
+                ("callFrames", js.list([js.obj([("url", shape.of(page)), ("lineNumber", shape.of(0i64)), ("columnNumber", shape.of(0i64))])])),
+            ])),
+        ])),
+    ]))
+    h.hear(js.obj([
+        ("method", js.text("Runtime.exceptionThrown")),
+        ("params", js.obj([
+            ("exceptionDetails", js.obj([
+                ("text", js.text("Uncaught")),
+                ("url", shape.of(page)),
+                ("lineNumber", shape.of(1i64)),
+                ("columnNumber", shape.of(2i64)),
+                ("exception", js.obj([("type", js.text("object")), ("description", shape.of("Error: at $page"))])),
+            ])),
+        ])),
+    ]))
+    h.hear(js.obj([
+        ("method", js.text("Log.entryAdded")),
+        ("params", js.obj([
+            ("entry", js.obj([
+                ("source", js.text("network")),
+                ("level", js.text("error")),
+                ("text", shape.of("GET $page 500")),
+                ("url", shape.of(page)),
+            ])),
+        ])),
+    ]))
+    h.keep(fragment.proto.PageErrorKind.Console, "${std.text.repeat("x", fragment.core.card.limits.ERROR_BYTES_MAX - 4)}$token", .None)
+    assert h.errors.len() == 4
+    for e in h.errors {
+        assert !e.text.contains(token) && !(e.source ?? "").contains(token) // {e:?}
+        assert !e.text.contains(token[..12]) // no part of it: {e:?}
+    }
+    assert h.errors[0].text == "http://a--ann.fragment.localhost:8790/?view=$HIDDEN_TOKEN"
+    assert h.errors[1].source == .Some("http://a--ann.fragment.localhost:8790/?view=$HIDDEN_TOKEN:2:3")
+    let anyone = Heard.hiding(.None)
+    anyone.keep(fragment.proto.PageErrorKind.Console, page, .None)
+    assert anyone.errors[0].text == page // a shot that holds no token hides nothing
+}
+
+/// Goal: what a shot keeps of the page's errors is bounded: the first
+/// `ERRORS_MAX` (the rest counted), each text and source cut to
+/// `ERROR_BYTES_MAX` on a character, no control character but a
+/// newline or a tab; so a report at its largest is one event.
+test "what a shot keeps is bounded" {
+    let h = Heard.default()
+    for i in 0..fragment.core.card.limits.ERRORS_MAX + 3 {
+        h.keep(fragment.proto.PageErrorKind.Console, "e$i", .None)
+    }
+    assert h.errors.len() == fragment.core.card.limits.ERRORS_MAX && h.dropped == 3 && h.errors[fragment.core.card.limits.ERRORS_MAX - 1].text == "e9" // the first are kept, the rest counted
+    let whole = std.text.repeat("x", fragment.core.card.limits.ERROR_BYTES_MAX)
+    assert cut(whole) == whole // exactly the cap is kept whole
+    let over = cut("${whole}y")
+    assert over.len() <= fragment.core.card.limits.ERROR_BYTES_MAX && over.ends_with("…") && over.starts_with("xxx") // {}
+    let wide = cut(std.text.repeat("é", fragment.core.card.limits.ERROR_BYTES_MAX))
+    assert wide.len() <= fragment.core.card.limits.ERROR_BYTES_MAX && wide.ends_with("é…") // cut on a character: {}
+    assert cut("a\u{0}b\rc\u{1b}[31md\u{85}e\nf\tg") == "a b c [31md e\nf\tg"
+    let h = Heard.default()
+    h.keep(fragment.proto.PageErrorKind.Network, "x", .Some("http://a/${std.text.repeat("p", 2 * fragment.core.card.limits.ERROR_BYTES_MAX)}"))
+    assert (h.errors[0].source is .Some(s) && s.len() <= fragment.core.card.limits.ERROR_BYTES_MAX && s.ends_with("…")) // a source is cut too
+    // the largest report: every error at its longest, every byte escaped
+    let h = Heard { dropped: u32.MAX - 1, ..Heard.default() }
+    for _ in 0..fragment.core.card.limits.ERRORS_MAX + 1 {
+        h.keep(fragment.proto.PageErrorKind.Exception, std.text.repeat("\"", 2 * fragment.core.card.limits.ERROR_BYTES_MAX), .Some(std.text.repeat("\\", 2 * fragment.core.card.limits.ERROR_BYTES_MAX)))
+    }
+    assert h.dropped == u32.MAX // the count saturates
+    let report = fragment.proto.PageReport { live: std.text.repeat("f", 64), at: fragment.core.card.testing.T0, errors: h.errors, dropped: h.dropped }
+    let event = js.obj([("summary", shape.of(summary(report))), ("data", shape.of(report))])
+    let size = shape.text(event).len()
+    assert size <= fragment.proto.limits.RECORD_BODY_MAX_BYTES // {size} bytes
+    let one = fragment.proto.PageReport { live: fragment.core.card.testing.A.clone(), at: fragment.core.card.testing.T0, errors: [error(fragment.proto.PageErrorKind.Exception, "Error: boom\n    at x", .None)], dropped: 0 }
+    assert summary(one) == "the page reported 1 error as it loaded (live aaaaaaaaaaaa): Error: boom"
+}
+
+priv fn boom() -> Heard {
+    Heard { errors: [error(fragment.proto.PageErrorKind.Exception, "Error: boom", .None)], ..Heard.default() }
+}
+
+/// Goal: the page's report is the one the try that ended its live's
+/// tries heard: kept or given up, not a retry's or a stale try's, and
+/// a replay changes nothing; it survives a restart, and a state kept
+/// without one reads back as none. Method: land tries with what they
+/// heard.
+test "the report is the ending tries" {
+    let c = fragment.core.card.schedule.Cards.default()
+    c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0)?
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0)
+    let v = c.landed(s, fragment.core.card.schedule.Outcome.Failed { retry: true }, fragment.core.card.testing.T0 + 1, fragment.core.card.testing.PACE)?
+    assert c.report(v, fragment.core.card.testing.A, boom(), fragment.core.card.testing.T0 + 1) == .None // a retry's is dropped
+    assert c.page == .None
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 1 + fragment.core.card.testing.PACE.first_ms)
+    let v = c.landed(s, fragment.core.card.testing.image(1), fragment.core.card.testing.T0 + fragment.core.card.testing.PACE.first_ms + 2, fragment.core.card.testing.PACE)?
+    let made = c.report(v, fragment.core.card.testing.A, boom(), fragment.core.card.testing.T0 + fragment.core.card.testing.PACE.first_ms + 2)
+    let want = fragment.proto.PageReport { live: fragment.core.card.testing.A.clone(), at: fragment.core.card.testing.T0 + fragment.core.card.testing.PACE.first_ms + 2, errors: boom().errors, dropped: 0 }
+    assert (made, c.page.clone()) == (.Some(want.clone()), .Some(want.clone())) // the kept try's is the report
+    // a replayed landing is stale: the report stays
+    let v = c.landed(s, fragment.core.card.testing.image(1), fragment.core.card.testing.T0 + fragment.core.card.testing.PACE.first_ms + 3, fragment.core.card.testing.PACE)?
+    assert (v.clone(), c.report(v, fragment.core.card.testing.A, Heard.default(), fragment.core.card.testing.T0 + fragment.core.card.testing.PACE.first_ms + 3)) == (fragment.core.card.schedule.Verdict.Stale, .None)
+    assert c.page == .Some(want.clone())
+    // a clean page next replaces it with no errors
+    c.want(fragment.core.card.testing.B, fragment.core.card.testing.T0 + 100_000)?
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 100_000)
+    let v = c.landed(s, fragment.core.card.testing.image(2), fragment.core.card.testing.T0 + 100_001, fragment.core.card.testing.PACE)?
+    c.report(v, fragment.core.card.testing.B, Heard.default(), fragment.core.card.testing.T0 + 100_001)
+    assert c.page == .Some(fragment.proto.PageReport { live: fragment.core.card.testing.B.clone(), at: fragment.core.card.testing.T0 + 100_001, errors: [], dropped: 0 })
+    // a try given up reports what it heard
+    c.want(fragment.core.card.testing.C, fragment.core.card.testing.T0 + 200_000)?
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 200_000)
+    let v = c.landed(s, fragment.core.card.schedule.Outcome.Failed { retry: false }, fragment.core.card.testing.T0 + 200_001, fragment.core.card.testing.PACE)?
+    assert c.report(v, fragment.core.card.testing.C, boom(), fragment.core.card.testing.T0 + 200_001).map({ move p => p.live }) == .Some(fragment.core.card.testing.C)
+    let back: fragment.core.card.schedule.Cards = shape.decode(shape.text(c))?
+    assert back == c // the report survives a restart
+    let old: fragment.core.card.schedule.Cards = shape.read(js.obj([("card", .Null), ("wanted", .Null)]))?
+    assert old.page == .None
+}

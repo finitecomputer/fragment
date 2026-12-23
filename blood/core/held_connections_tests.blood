@@ -1,0 +1,236 @@
+namespace fragment.core.held_connections
+
+priv fn scopes(s: Vec<str>) -> fragment.core.catalog.Grant {
+    fragment.core.catalog.Grant { scopes: s.clone() }
+}
+
+priv fn oauth() -> fragment.core.catalog.ConnectionOAuth {
+    fragment.core.catalog.ConnectionOAuth {
+        authorize: "https://accounts.example/authorize",
+        exchange: "https://accounts.example/token",
+        client_id: "client",
+        access: fragment.core.catalog.Access { read: .Some(scopes(["mail.read", "openid"])), write: .Some(scopes(["mail.read", "mail.send", "openid"])) },
+        revoke: .None,
+        format: .None,
+        install: .None,
+    }
+}
+
+priv fn slack() -> fragment.core.catalog.ConnectionOAuth {
+    fragment.core.catalog.ConnectionOAuth { format: .Some(fragment.core.catalog.OAuthFormat { scope_param: "user_scope", scopes_joined: ",", grant_at: .Some("authed_user"), token_type: .Some("user") }), ..oauth() }
+}
+
+priv fn import(of: ImportOf, identifier: Option<str>) -> HeldImport {
+    HeldImport {
+        import: of.clone(),
+        grant: Grant { access: "a", refresh: "r" },
+        expires_in: .Some(3600),
+        scopes: ["mail.read"],
+        label: .Some("me@example.com"),
+        identifier: identifier.clone(),
+        metadata: .None,
+    }
+}
+
+priv fn tokens(move r: Refreshed) -> Renewed {
+    match move r {
+        .Tokens(t) => t,
+        .Reauthorize => base.broken("reauthorize"),
+        .Failed(why) => base.broken("failed: $why"),
+    }
+}
+
+test "custody is pipes unless a box says vault" {
+    assert (try Custody.parse(.None)) == .Ok(Custody.Pipes)
+    assert (try Custody.parse(.Some(""))) == .Ok(Custody.Pipes)
+    assert (try Custody.parse(.Some("pipes"))) == .Ok(Custody.Pipes)
+    assert (try Custody.parse(.Some("vault"))) == .Ok(Custody.Vault)
+    assert (try Custody.parse(.Some("Vault"))).is_err() // a misspelling is refused, never read as Pipes
+    assert (try Custody.parse(.Some("workos"))).is_err()
+}
+
+test "a token is refreshed five minutes before it lapses and one of no life lives fifteen" {
+    let now = 1_000_000_000i64
+    let list: Vec<Held> = []
+    land(mut list, import(ImportOf.Compatibility, .None), "client", "s", "held_1", 1, now)
+    assert !due(list[0], now) // an hour's token is not due
+    assert !due(list[0], now + 3_600_000 - REFRESH_MARGIN_MS - 1)
+    assert due(list[0], now + 3_600_000 - REFRESH_MARGIN_MS)
+    assert alive(list[0], now + 3_600_000 - 1) && !alive(list[0], now + 3_600_000)
+    // Salesforce's answer names no life
+    assert expires_ms(.None, now) == now + 15 * 60_000
+    let h = Held { expires_ms: expires_ms(.None, now), ..list[0].clone() }
+    assert !due(h, now + 9 * 60_000) && due(h, now + 10 * 60_000) // used, it is refreshed after ten minutes
+}
+
+test "imports land as pipes lands them" {
+    let now = 1_700_000_000_000i64
+    let list: Vec<Held> = []
+    assert land(mut list, import(ImportOf.Compatibility, .Some("sub-1")), "client", "s1", "held_a", 2, now) == fragment.core.connection_accounts.Imported.Done
+    assert (list.len(), list[0].compatibility, list[0].generation) == (1, true, 1)
+    // the compatibility connection again: its grant replaced, its id kept
+    assert land(mut list, import(ImportOf.Compatibility, .None), "client", "s2", "held_b", 2, now + 5) == fragment.core.connection_accounts.Imported.Done
+    assert list.len() == 1 && list[0].id == "held_a" && list[0].sealed == "s2" && list[0].identifier == .Some("sub-1") && list[0].created_ms == now // an identifier not named is kept
+    assert list[0].generation > 1
+    assert list[0].landed_ms == now + 5 // a grant landed again is a new grant
+    // another, up to the row's most
+    assert land(mut list, import(ImportOf.Add, .Some("sub-2")), "client", "s3", "held_c", 2, now + 9) == fragment.core.connection_accounts.Imported.Done
+    assert land(mut list, import(ImportOf.Add, .Some("sub-3")), "client", "s4", "held_d", 2, now + 9) == fragment.core.connection_accounts.Imported.Full
+    assert list.len() == 2
+    // one by its id; one gone meanwhile is refused, landing nowhere
+    list[1].authorized = false
+    assert land(mut list, import(ImportOf.Reauthorize("held_c"), .None), "client", "s5", "held_e", 2, now + 20) == fragment.core.connection_accounts.Imported.Done
+    assert list[1].authorized && list[1].sealed == "s5" && !list[1].compatibility && list[1].id == "held_c"
+    assert land(mut list, import(ImportOf.Reauthorize("held_gone"), .None), "client", "s6", "held_f", 2, now) == fragment.core.connection_accounts.Imported.Refused
+    assert list.len() == 2
+    // a row now naming another client: each account connects again
+    assert current(list.clone(), "client").all({ h => h.authorized })
+    assert current(list.clone(), "another-client").all({ h => !h.authorized })
+    // the same client id at another server is another client
+    let o = oauth()
+    let moved = fragment.core.catalog.ConnectionOAuth { exchange: "https://elsewhere.example/token", ..o.clone() }
+    assert client_of(o) != client_of(moved)
+    // and a wipe revokes a grant at its own server alone
+    let renamed = fragment.core.catalog.ConnectionOAuth { client_id: "renamed", ..o.clone() }
+    assert same_server(client_of(o), renamed) // another client id, the same server
+    assert !same_server(client_of(o), moved)
+    assert !same_server("no-server", o)
+    // its refresh token is revoked on its token server's host alone
+    assert revoke_at(o) == .None // no revoke named
+    let revokes = fragment.core.catalog.ConnectionOAuth { revoke: .Some("https://accounts.example/revoke"), ..o.clone() }
+    assert revoke_at(revokes) == .Some("https://accounts.example/revoke")
+    let elsewhere = fragment.core.catalog.ConnectionOAuth { revoke: .Some("https://revoke.example/revoke"), ..o.clone() }
+    assert revoke_at(elsewhere) == .None // another host
+    let port = fragment.core.catalog.ConnectionOAuth { revoke: .Some("https://accounts.example:8443/revoke"), ..o.clone() }
+    assert revoke_at(port) == .None // another port
+}
+
+test "a call naming none reaches the compatibility connection" {
+    let list: Vec<Held> = []
+    land(mut list, import(ImportOf.Add, .None), "client", "s", "held_a", 3, 1)
+    assert named(list, .None).map({ move h => h.id }) == .Some("held_a") // one alone
+    land(mut list, import(ImportOf.Compatibility, .None), "client", "s", "held_b", 3, 2)
+    assert named(list, .None).map({ move h => h.id }) == .Some("held_b")
+    assert named(list, .Some("held_a")).map({ move h => h.id }) == .Some("held_a")
+    assert named(list, .Some("held_x")).is_none()
+    assert named([], .None).is_none()
+}
+
+test "a vault lists as pipes and core reads it back" {
+    let list: Vec<Held> = []
+    land(mut list, import(ImportOf.Compatibility, .Some("sub-1")), "client", "s", "held_b1", 3, 1_700_000_000_001)
+    land(mut list, import(ImportOf.Add, .Some("sub-2")), "client", "s", "held_a2", 3, 1_700_000_000_002)
+    list[1].authorized = false
+    let answer = list_json([("google", list.clone())])
+    let read = fragment.core.connection_accounts.listed(answer, "google")?
+    assert read.map({ a => base.must(a.id.clone(), "it is there") }) == ["held_b1", "held_a2"] // oldest first, by the millisecond, whatever the ids
+    assert read[0].state == fragment.proto.computer.ProviderState.Connected
+    assert read[1].state == fragment.proto.computer.ProviderState.NeedsReauthorization
+    assert (read[0].label.clone(), read[0].identifier.clone(), read[0].scopes.clone()) == (.Some("me@example.com"), .Some("sub-1"), .Some(["mail.read"]))
+    assert fragment.core.connection_accounts.valid_account_id(list[0].id)
+    assert fragment.core.connection_accounts.described(described_json(list[0])).id == .Some("held_b1")
+    assert !answer.encode().contains("\"s\"") // no seal in a list
+}
+
+test "a refresh asks as the client authenticates" {
+    let (auth, form) = refresh_request(oauth(), fragment.core.catalog.ClientAuth.Post, "r t", "sec")
+    assert (auth, form) == (.None, "grant_type=refresh_token&refresh_token=r+t&client_id=client&client_secret=sec")
+    let (auth, form) = refresh_request(oauth(), fragment.core.catalog.ClientAuth.Basic, "rt", "sec")
+    assert (auth is .Some(a) && a.starts_with("Basic "))
+    assert form == "grant_type=refresh_token&refresh_token=rt" // a Basic client names itself in its header alone
+}
+
+test "a refresh answer is read as a grant" {
+    // Google's: no new refresh token, its scopes
+    let t = tokens(refreshed(oauth(), .None, 200, js.obj([
+        ("access_token", js.text("a2")),
+        ("token_type", js.text("Bearer")),
+        ("expires_in", shape.of(3599i64)),
+        ("scope", js.text("mail.read openid")),
+    ])))
+    assert (t.access, t.refresh, t.expires_in, t.scopes) == ("a2", .None, .Some(3599), .Some(["mail.read", "openid"]))
+    // Salesforce's: no life, its org's host, kept where it is under the row's suffix
+    let host = fragment.core.catalog.AccountHost { metadata: "instance_url", under: "my.salesforce.com" }
+    let t = tokens(refreshed(oauth(), .Some(host.clone()), 200, js.obj([
+        ("access_token", js.text("a3")),
+        ("token_type", js.text("Bearer")),
+        ("instance_url", js.text("https://acme.my.salesforce.com")),
+    ])))
+    assert (t.expires_in, t.metadata) == (.None, .Some(js.obj([("instance_url", js.text("https://acme.my.salesforce.com"))])))
+    let t = tokens(refreshed(oauth(), .Some(host), 200, js.obj([
+        ("access_token", js.text("a3")),
+        ("token_type", js.text("Bearer")),
+        ("instance_url", js.text("https://evil.example")),
+    ])))
+    assert t.metadata == .None // a host outside the suffix is never kept
+    // Slack's: rotated, a user token at the top, its scopes comma-joined
+    let t = tokens(refreshed(slack(), .None, 200, js.obj([
+        ("ok", js.yes(true)),
+        ("access_token", js.text("xoxe.xoxp-2")),
+        ("refresh_token", js.text("xoxe-1-2")),
+        ("token_type", js.text("user")),
+        ("expires_in", shape.of(43200i64)),
+        ("scope", js.text("mail.read,openid")),
+    ])))
+    assert (t.refresh, t.scopes) == (.Some("xoxe-1-2"), .Some(["mail.read", "openid"]))
+    let t = tokens(refreshed(slack(), .None, 200, js.obj([
+        ("ok", js.yes(true)),
+        ("authed_user", js.obj([
+            ("access_token", js.text("x3")),
+            ("refresh_token", js.text("r3")),
+            ("token_type", js.text("user")),
+            ("expires_in", shape.of(43200i64)),
+        ])),
+    ])))
+    assert t.access == "x3" // or under authed_user, as at a code's exchange
+}
+
+test "a grant gone is reauthorization and anything else may pass" {
+    assert (refreshed(oauth(), .None, 400, js.obj([("error", js.text("invalid_grant")), ("error_description", js.text("Token has been expired or revoked."))])) is .Reauthorize)
+    assert (refreshed(slack(), .None, 200, js.obj([("ok", js.yes(false)), ("error", js.text("invalid_refresh_token"))])) is .Reauthorize)
+    assert (refreshed(slack(), .None, 200, js.obj([("ok", js.yes(false)), ("error", js.text("token_revoked"))])) is .Reauthorize)
+    assert (refreshed(slack(), .None, 200, js.obj([("ok", js.yes(false)), ("error", js.text("invalid_auth"))])) is .Failed(_)) // Slack says it of a disallowed address too: it may pass
+    let failing: Vec<(u16, std.json.Value)> = [
+        (503, js.obj([("error", js.text("unavailable"))])),
+        (401, js.obj([("error", js.text("invalid_client"))])),
+        (500, std.json.Value.Null),
+        (200, js.obj([("ok", js.yes(false)), ("error", js.text("ratelimited"))])),
+        (200, js.obj([("token_type", js.text("Bearer"))])),
+        (200, js.obj([("access_token", js.text("a")), ("token_type", js.text("mac"))])),
+        (200, js.obj([("access_token", js.text("a")), ("token_type", js.text("Bearer")), ("expires_in", shape.of(0i64))])),
+        (200, js.obj([("access_token", js.text("a b")), ("token_type", js.text("Bearer"))])),
+        (200, js.obj([("access_token", js.text("a")), ("refresh_token", shape.of(7i64)), ("token_type", js.text("Bearer"))])),
+    ]
+    for (status, answer) in failing {
+        assert (refreshed(oauth(), .None, status, answer) is .Failed(_)) // {status} {answer}
+    }
+    match refreshed(oauth(), .None, 401, js.obj([("error", js.text("invalid_client\n<script>")), ("access_token", js.text("secret-token"))])) {
+        .Failed(why) => { assert why == "401 other" }
+        _ => base.broken<()>("failed"),
+    }
+    // a provider that echoes a token in its error word: never said
+    for echoed in ["ya29.a0AfB_secret", "xoxe-1-My0xLTIx", "token_ABC", "abcdefghijklmnopqrstuvwxyz"] {
+        match refreshed(oauth(), .None, 500, js.obj([("error", shape.of(echoed))])) {
+            .Failed(why) => { assert why == "500 other" }
+            _ => base.broken<()>("failed"),
+        }
+    }
+    match refreshed(oauth(), .None, 503, js.obj([("error", js.text("temporarily_unavailable"))])) {
+        .Failed(why) => { assert why == "503 temporarily_unavailable" }
+        _ => base.broken<()>("failed"),
+    }
+}
+
+test "a renewal keeps what it does not name" {
+    let list: Vec<Held> = []
+    let i = HeldImport { metadata: .Some(js.obj([("instance_url", js.text("https://a.my.salesforce.com"))])), ..import(ImportOf.Compatibility, .Some("sub")) }
+    land(mut list, i, "client", "s1", "held_a", 1, 0)
+    let renewed = Renewed { access: "a2", refresh: .None, expires_in: .None, scopes: .None, metadata: .None }
+    let h = renew(list[0], renewed, "s2", 1000)
+    assert (h.sealed.clone(), h.expires_ms, h.generation) == ("s2", 1000 + UNKNOWN_LIFETIME_MS, list[0].generation + 1)
+    assert h.landed_ms == list[0].landed_ms // a refresh renews the grant it had
+    assert (h.scopes.clone(), h.metadata.clone(), h.id.clone(), h.label.clone()) == (list[0].scopes.clone(), list[0].metadata.clone(), "held_a", .Some("me@example.com"))
+    let token = token_answer("a2", h, true)
+    assert js.at(js.at(js.at(token, "credential"), "metadata"), "instance_url") == shape.of("https://a.my.salesforce.com")
+    assert js.at(js.at(token_answer("a2", h, false), "access_token"), "access_token") == shape.of("a2")
+}

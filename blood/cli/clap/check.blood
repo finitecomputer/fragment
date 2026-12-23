@@ -1,0 +1,245 @@
+/// What a command was given, looked at whole (clap's `Validator`), and the
+/// words of every mistake (`error::format`).
+namespace clap
+
+/// Its error, as clap prints it: the tips, the usage, and where to read on.
+fn Command.stop(c: Command, says: str, tips: [str], usage: Option<str>) -> Stop {
+    let out = "\u{1b}[1m\u{1b}[31merror:\u{1b}[0m $says"
+    if !tips.is_empty() {
+        out.push("\n")
+    }
+    for t in tips {
+        out.push("\n  ${right("tip:")} $t")
+    }
+    if usage is .Some(u) {
+        out.push("\n\n${heading("Usage:")} $u")
+    }
+    out.push("\n\nFor more information, try '${literal(if c.helps { "help" } else { "--help" })}'.\n")
+    Stop { text: out, fault: true }
+}
+
+/// A value that is not one of its argument's, or is missing (`""`).
+fn Command.refuses(c: Command, a: Arg, v: str) -> Stop {
+    let of: Vec<str> = if a.kind is .OneOf(of) { of.clone() } else { [] }
+    let says = if v.is_empty() { "a value is required for '${wrong(a.shown())}' but none was supplied" } else { "invalid value '${wrong(v)}' for '${literal(a.shown())}'" }
+    if !of.is_empty() {
+        says.push("\n  [possible values: ${std.text.join(of.map({ x => right(escaped(x)) }), ", ")}]")
+    }
+    let tips: Vec<str> = if seq.last(near(v, of)) is .Some(n) { ["a similar value exists: '${right(n)}'"] } else { [] }
+    c.stop(says, tips, .None)
+}
+
+/// A flag nobody knows: `also` is a tip of its own, `value` whether it may
+/// have been meant as a value.
+fn Command.unknown(c: Command, word: str, also: Option<str>, value: bool, usage: str) -> Stop {
+    let tips: Vec<str> = seq.some(also.clone())
+    if value {
+        tips.push("to pass '${wrong(word)}' as a value, use '${right("-- $word")}'")
+    }
+    c.stop("unexpected argument '${wrong(word)}' found", tips, .Some(usage.clone()))
+}
+
+/// `did_you_mean_error`: `--name`, which no argument has.
+fn Parser.unknown_long(p: Parser, name: str, rest: [str]) -> Stop {
+    let c = p.c
+        let used = seq.filter_map(p.given, { g => if g.explicit { .Some(g.id.clone()) } else { .None } })
+    let word = "--$name"
+    if seq.last(near(name, c.longs())) is .Some(like) {
+        let a = base.must(seq.find(c.args, { a => a.long == .Some(like.clone()) || a.alias == .Some(like.clone()) }), "a name just listed")
+        if !seq.has(used, a.id) {
+            used.push(a.id.clone())
+        }
+        return c.unknown(word, .Some("a similar argument exists: '${right("--$like")}'"), false, c.usage(used, c.required_ids()))
+    }
+    // or one of a subcommand's, when that is named later in the line
+    let best: Option<(u64, str)> = .None
+    for s in c.subs {
+        let built = base.must(c.child(s.name), "a subcommand just listed")
+        if seq.last(near(name, built.longs())) is .Some(like) && place_of(rest, { w => w == s.name }) is .Some(at) {
+            if best.clone().map_or(true, { move b => at < b.0 }) {
+                best = .Some((at, "'${right("${s.name} --$like")}' exists"))
+            }
+        }
+    }
+    let tip: Option<str> = if best is .Some((_, t)) { .Some(t.clone()) } else { .None }
+    let usage = c.usage(used, c.required_ids())
+    if tip is .Some(t) && c.has_positionals() {
+        return c.stop("unexpected argument '${wrong(word)}' found", [t.clone()], .Some(usage.clone()))
+    }
+    c.unknown(word, tip, c.has_positionals(), usage)
+}
+
+fn Command.longs(c: Command) -> Vec<str> {
+    seq.flat_map(c.args, { a => seq.joined(seq.some(a.long.clone()), seq.some(a.alias.clone())) })
+}
+
+/// The usage of a flag given a value. Of all errors this one alone names
+/// clap's group of a command's own arguments (its derive makes one of each
+/// struct), once one of them was given.
+fn Parser.usage_of_flag(p: Parser, flag: Arg) -> str {
+    let c = p.c
+    let used = seq.filter_map(p.given, { g => if g.explicit { c.find(g.id) } else { .None } })
+    if !used.any({ a => a.id == flag.id }) {
+        used.push(flag.clone())
+    }
+    let own_given = p.given.any({ g => g.explicit && !base.must(c.find(g.id), "an argument of this command").lent })
+    if !own_given {
+        return c.usage(used.map({ a => a.id.clone() }), c.required_ids())
+    }
+    let out = "${literal(c.called)} "
+    for a in used {
+        if a.lent {
+            out.push("${a.styled(.Some(true))} ")
+        }
+    }
+    let own = seq.keep(c.args, { a => !a.lent && !(a.action is .Help) && !(a.action is .Version) })
+    out.push("<${std.text.join(own.map({ a => if a.positional() { a.bare_name() } else { a.shown() } }), "|")}>")
+    if c.sub_required {
+        out.push(" <COMMAND>")
+    }
+    out
+}
+
+/// `match_arg_error`: a word there is no place for.
+fn Command.unplaced(c: Command, word: str, trailing: bool) -> Stop {
+    let usage = c.usage([], c.required_ids())
+    if trailing && c.sub_named(word).is_some() {
+        return c.stop("unexpected argument '${wrong(word)}' found", ["subcommand '${right(word)}' exists; to use it, remove the '${wrong("--")}' before it"], .Some(usage.clone()))
+    }
+    if !c.subs.is_empty() {
+        let like = near(word, c.subs.map({ s => s.name.clone() }))
+        if like.is_empty() {
+            return c.no_subcommand(word)
+        }
+        let listed = std.text.join(like.map({ l => "'${right(l)}'" }), ", ")
+        let tip = if like.len() == 1 { "a similar subcommand exists: $listed" } else { "some similar subcommands exist: $listed" }
+        return c.stop("unrecognized subcommand '${wrong(word)}'", [tip], .Some(usage.clone()))
+    }
+    // with its first `-` it may have been meant as a value
+    c.unknown(word, .None, !trailing && c.has_positionals() && word.starts_with("-") && word.len() > 1, usage)
+}
+
+fn Command.no_subcommand(c: Command, word: str) -> Stop {
+    c.stop("unrecognized subcommand '${wrong(word)}'", [], .Some(c.usage([], c.required_ids())))
+}
+
+/// `help` and the names after it: that command's help.
+fn Command.help_of(c: Command, names: [str]) -> Stop {
+    let at = c.clone()
+    for n in names {
+        at = at.child(n) ?? return at.no_subcommand(n)
+    }
+    Stop { text: at.help(true), fault: false }
+}
+
+/// `Validator::validate`.
+fn Parser.checked(p: Parser, has_sub: bool) fails { Stop } {
+    let c = p.c
+    let given = seq.filter_map(p.given, { g => if g.explicit { .Some(g.id.clone()) } else { .None } })
+    if !has_sub && c.sub_required {
+        if given.is_empty() {
+            fail Stop { text: c.help(false), fault: true }
+        }
+        let names = std.text.join(c.subs.map({ s => right(s.name) }), ", ")
+        fail c.stop("'${wrong(c.called)}' requires a subcommand but one was not provided\n  [subcommands: $names]", [], .Some(c.usage([], c.required_ids())))
+    }
+    for id in given {
+        let against = c.conflicts_of(id, given)
+        if !against.is_empty() {
+            fail c.conflict(id, against, given)
+        }
+    }
+    c.all_there(given)?
+}
+
+/// Those of `given` that `id` cannot be used with, whichever of the two says
+/// so.
+fn Command.conflicts_of(c: Command, id: str, given: [str]) -> Vec<str> {
+    let mine = c.find(id).map_or([], { move a => a.conflicts })
+    let out: Vec<str> = []
+    for other in given {
+        if other == id {
+            continue
+        }
+        let its = c.find(other).map_or([], { move a => a.conflicts })
+        if seq.has(mine, other) || seq.has(its, id) {
+            out.push(other.clone())
+        }
+    }
+    out
+}
+
+fn Command.shown(c: Command, id: str) -> str {
+    base.must(c.find(id), "an argument of this command").shown()
+}
+
+/// `build_conflict_err`.
+fn Command.conflict(c: Command, id: str, against: [str], given: [str]) -> Stop {
+    let says = "the argument '${wrong(c.shown(id))}' cannot be used with"
+    if against.len() == 1 {
+        says.push(" '${wrong(c.shown(against[0]))}'")
+    } else {
+        says.push(":")
+        for a in against {
+            says.push("\n  ${wrong(c.shown(a))}")
+        }
+    }
+    let left = seq.keep(given, { g => !seq.has(against, g) })
+    let used: Vec<str> = []
+    for g in left {
+        for r in base.must(c.find(g), "an argument of this command").demands {
+            if !seq.has(left, r) && !seq.has(against, r) {
+                used.push(r.clone())
+            }
+        }
+    }
+    for g in left {
+        used.push(g.clone())
+    }
+    c.stop(says, [], .Some(c.usage(used, c.required_ids())))
+}
+
+/// `validate_required`: what must be there is, or its own names and the
+/// usage that has them.
+fn Command.all_there(c: Command, given: [str]) fails { Stop } {
+    let required = c.required_ids()
+    for g in given {
+        for r in c.unrolled(g) {
+            if !seq.has(required, r) {
+                required.push(r.clone())
+            }
+        }
+    }
+    let (missing, furthest): (Vec<str>, u64) = ([], 0)
+    for r in required {
+        if !seq.has(given, r) && c.conflicts_of(r, given).is_empty() {
+            missing.push(r.clone())
+            furthest = std.num.max(furthest, base.must(c.find(r), "an argument of this command").index)
+        }
+    }
+    for a in c.args {
+        if !seq.has(given, a.id) && !a.unless.is_empty() && !a.unless.any({ u => seq.has(given, u) }) {
+            missing.push(a.id.clone())
+            furthest = std.num.max(furthest, a.index)
+        }
+    }
+    for a in c.args {
+        if a.positional() && !seq.has(given, a.id) && a.index < furthest {
+            missing.push(a.id.clone())
+        }
+    }
+    if missing.is_empty() {
+        return
+    }
+    let says = "the following required arguments were not provided:"
+    let (options, places) = c.parted(seq.joined(c.unrolled_all(required), missing), { id => seq.has(given, id) })
+    for o in options {
+        says.push("\n  ${right(plain(o))}")
+    }
+    for a in c.args {
+        if a.positional() && seq.has(places, a.index) {
+            says.push("\n  ${right(plain(a.styled(.Some(true))))}")
+        }
+    }
+    fail c.stop(says, [], .Some(c.usage(seq.joined(given, missing), required)))
+}

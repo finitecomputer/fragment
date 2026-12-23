@@ -1,0 +1,383 @@
+/// Passkeys (WebAuthn, https://www.w3.org/TR/webauthn-3/): a new one made
+/// for an account, and an account's own answering a challenge. As much of
+/// it as the door uses, and by the rules of the crate the Rust door has it
+/// from (`webauthn-rs` 0.6.2's `start_` and `finish_passkey_…`), in the same
+/// order, refused in the same words.
+///
+/// What is asked: a verified user, no attestation, ES256, ES384 or RS256.
+/// What is checked, of both: the challenge is the one given, the browser was
+/// at the door's own origin, the authenticator answered for the door's own
+/// name (the RP id), its user was there and was verified. Of a new passkey:
+/// it is no page of another site that made it, its key is sound and of an
+/// algorithm asked for, it is none of those the account has. Of a sign-in:
+/// the passkey is one of the account's, its signature is over this very
+/// answer, and its counter, if it has one, went on.
+///
+/// Stricter than the crate in what no browser asked by the door sends:
+/// an attestation that takes X.509 to check (a certificate chain, a TPM's,
+/// Android's, Apple's or a U2F key's) is refused as a format not supported,
+/// where the crate reads it; so are a P-521 key and an RSA modulus of fewer
+/// than 2048 bits.
+///
+/// UNAUDITED. The signatures are `fragment.crypto`'s and `fragment.tls`'.
+namespace fragment.identity_door.webauthn
+
+/// How long a browser gives its user, in milliseconds.
+priv const TIMEOUT_MS: u64 = 300_000
+
+/// The extensions asked of a new passkey, in the order the crate writes
+/// them.
+priv const ASKED: str = "{\"credentialProtectionPolicy\":\"userVerificationRequired\",\"enforceCredentialProtectionPolicy\":false,\"uvm\":true,\"credProps\":true}"
+
+/// The door as passkeys know it.
+pub struct Webauthn {
+    priv rp_id: str,
+    priv rp_name: str,
+    priv origin: std.url.Url,
+    priv rp_id_hash: [u8; 32],
+}
+
+/// A passkey being made: what its answer is checked against. It must not be
+/// changed on its way back, nor be used twice: the door seals and spends it.
+@derive(Eq)
+pub struct PasskeyRegistration {
+    priv challenge: Vec<u8>,
+    priv exclude: Vec<Vec<u8>>,
+}
+
+/// A sign-in under way: the same, and the passkeys that may answer it.
+pub struct PasskeyAuthentication {
+    priv challenge: Vec<u8>,
+    priv credentials: Vec<Passkey>,
+}
+
+/// The door's name must be its origin's host, or a domain over it.
+pub fn Webauthn.new(rp_id: str, origin: std.url.Url, rp_name: str) -> Webauthn fails { Error } {
+    let .Some(.Domain(host)) = base.host(origin) else { fail Error.Configuration }
+    if host != rp_id && !host.ends_with(".$rp_id") {
+        fail Error.Configuration
+    }
+    Webauthn { rp_id: rp_id.clone(), rp_name: rp_name.clone(), origin: origin.clone(), rp_id_hash: std.crypto.sha256(std.bytes.of_str(rp_id)) }
+}
+
+priv fn b64(bytes: [u8]) -> std.json.Value {
+    js.text(base64.encode_url(bytes))
+}
+
+/// How a browser is told of a passkey.
+priv fn described(id: [u8]) -> Vec<(str, std.json.Value)> {
+    [("type", js.text("public-key")), ("id", b64(id))]
+}
+
+/// Asks for a new passkey for the account `id`, which must not be one of
+/// `exclude`: the options for the page's `create()`, and what to check its
+/// answer against.
+pub fn Webauthn.start_passkey_registration(me: Webauthn, id: fragment.identity_door.Uuid, name: str, display_name: str, exclude: Option<Vec<Vec<u8>>>) -> (std.json.Value, PasskeyRegistration) needs { os.All } fails { Error } {
+    if name.is_empty() || display_name.is_empty() {
+        fail Error.InvalidUsername
+    }
+    let challenge = fragment.identity_door.random_32().to_vec()
+    let algs = seq.map(ALGS, { a => js.obj([("type", js.text("public-key")), ("alg", js.of(a.id()))]) })
+    let options: Vec<(str, std.json.Value)> = [
+        ("rp", js.obj([("name", js.text(me.rp_name)), ("id", js.text(me.rp_id))])),
+        ("user", js.obj([("id", b64(id.bytes())), ("name", js.text(name)), ("displayName", js.text(display_name))])),
+        ("challenge", b64(challenge)),
+        ("pubKeyCredParams", js.list(algs)),
+        ("timeout", js.of(TIMEOUT_MS)),
+        ("authenticatorSelection", js.obj([("residentKey", js.text("discouraged")), ("requireResidentKey", js.yes(false)), ("userVerification", js.text("required"))])),
+        ("attestation", js.text("none")),
+        ("extensions", base.sure((try js.parse(ASKED)), "the extensions asked for are JSON")),
+    ]
+    if exclude is .Some(ids) {
+        options.push(("excludeCredentials", js.list(seq.map(ids, { i => js.obj(described(i)) }))))
+    }
+    (js.obj([("publicKey", js.obj(options))]), PasskeyRegistration { challenge, exclude: exclude.clone() ?? [] })
+}
+
+/// The new passkey, once its answer to `start_passkey_registration` has
+/// passed every check.
+pub fn Webauthn.finish_passkey_registration(me: Webauthn, answer: RegisterPublicKeyCredential, state: PasskeyRegistration) -> Passkey fails { Error } {
+    let client = Client.read(answer.client_data_json)?
+    let made = Attestation.read(answer.attestation_object)?
+    let data = Data.read(made.data)?
+    let signed = data.signed()?
+    if client.kind != "webauthn.create" {
+        fail Error.InvalidClientDataType
+    }
+    me.is_ours(client, state.challenge)?
+    if client.cross_origin == .Some(true) {
+        fail Error.CrossOrigin
+    }
+    me.is_present(data)?
+    if !seq.has(FORMATS, made.format) {
+        fail Error.AttestationNotSupported
+    }
+    let attested = match data.attested {
+        .Some(a) => a.clone(),
+        .None => fail Error.MissingAttestationCredentialData,
+    }
+    let attestation = attested_by(made, attested.key, answer.client_data_json)?
+    let key = CoseKey.read(attested.key)?
+    if !ALGS.to_vec().any({ a => a == key.alg }) {
+        fail Error.CredentialAlteredAlgFromRequest
+    }
+    if data.backup_state && !data.backup_eligible {
+        fail Error.CredentialMayNotBeHardwareBound
+    }
+    if state.exclude.any({ id => id == attested.id }) {
+        fail Error.CredentialAlteredAlgFromRequest
+    }
+    Passkey {
+        id: attested.id,
+        key,
+        counter: data.counter,
+        // the crate keeps them only for these formats
+        transports: if made.format == "packed" { known_transports(answer.transports) } else { .None },
+        user_verified: data.verified,
+        backup_eligible: data.backup_eligible,
+        backup_state: data.backup_state,
+        policy: "required",
+        extensions: extensions_kept(signed, answer.cred_props),
+        attestation,
+        format: made.format,
+    }
+}
+
+/// Whether a browser's word is for this challenge and from the door's own
+/// origin.
+priv fn Webauthn.is_ours(me: Webauthn, client: Client, challenge: [u8]) fails { Error } {
+    if client.challenge != challenge {
+        fail Error.MismatchedChallenge
+    }
+    if !same_origin(client.origin, me.origin) {
+        fail Error.InvalidRpOrigin
+    }
+}
+
+/// Whether an authenticator answered for the door's own name, with its user
+/// there and verified.
+priv fn Webauthn.is_present(me: Webauthn, data: Data) fails { Error } {
+    if data.rp_id_hash != me.rp_id_hash {
+        fail Error.InvalidRpIdHash
+    }
+    if !data.present {
+        fail Error.UserNotPresent
+    }
+    if !data.verified {
+        fail Error.UserNotVerified
+    }
+}
+
+/// Checks what a new passkey's authenticator says of itself, and gives what
+/// is kept of it. The door asks for nothing (`attestation: none`), so what
+/// comes is `none`, or `packed` signed by the new key itself.
+priv fn attested_by(made: Attestation, key: Cbor, client_data_json: [u8]) -> str fails { Error } {
+    if made.format == "none" {
+        return "{\"data\":\"None\",\"metadata\":\"None\"}"
+    }
+    if made.format != "packed" {
+        fail Error.AttestationNotSupported
+    }
+    if !(made.statement is .Map(_)) {
+        fail Error.AttestationStatementMapInvalid
+    }
+    let named = made.statement.get(Cbor.Text("alg")) ?? fail Error.AttestationStatementAlgMissing
+    if !(named is .Int { .. }) {
+        fail Error.AttestationStatementAlgMismatch
+    }
+    let alg = alg_of_id(named) ?? fail Error.CoseKeyInvalidAlgorithm
+    // a certificate chain, or a group signature
+    if made.statement.get(Cbor.Text("x5c")).is_some() || made.statement.get(Cbor.Text("ecdaaKeyId")).is_some() {
+        fail Error.AttestationNotSupported
+    }
+    let key = CoseKey.read(key)?
+    if key.alg != alg {
+        fail Error.AttestationStatementAlgMismatch
+    }
+    let signature = match made.statement.get(Cbor.Text("sig")) {
+        .Some(.Bytes(b)) => b,
+        .Some(_) => fail Error.CoseKeyInvalidCbor,
+        .None => fail Error.AttestationStatementSigMissing,
+    }
+    if !key.verify(signed_bytes(made.data, client_data_json), signature)? {
+        fail Error.AttestationStatementSigInvalid
+    }
+    "{\"data\":\"Self_\",\"metadata\":\"None\"}"
+}
+
+/// What an authenticator signs: its data, and the hash of the browser's.
+priv fn signed_bytes(data: [u8], client_data_json: [u8]) -> Vec<u8> {
+    let whole = data.to_vec()
+    whole.push_bytes(std.crypto.sha256(client_data_json))
+    whole
+}
+
+/// What came of the extensions asked for, as the crate keeps it.
+priv fn extensions_kept(signed: Signed, cred_props: Option<CredProps>) -> str {
+    let o = js.Out.new()
+    match signed.cred_protect {
+        .Some(level) => o.raw("cred_protect", held("Set", Protect { level })),
+        .None => o.field("cred_protect", "Ignored"),
+    }
+    match signed.hmac_secret {
+        .Some(on) => o.raw("hmac_create_secret", held("Unsolicited", on)),
+        .None => o.field("hmac_create_secret", "NotRequested"),
+    }
+    o.field("appid", "NotRequested")
+    match cred_props {
+        .Some(p) => o.raw("cred_props", held("Unsigned", p)),
+        .None => o.field("cred_props", "Ignored"),
+    }
+    o.text()
+}
+
+priv fn held<T: std.Json>(name: str, x: T) -> str {
+    let o = js.Out.new()
+    o.field(name, x)
+    o.text()
+}
+
+/// Asks one of an account's passkeys to sign: the options for the page's
+/// `get()`, and what to check its answer against.
+pub fn Webauthn.start_passkey_authentication(me: Webauthn, passkeys: [Passkey]) -> (std.json.Value, PasskeyAuthentication) needs { os.All } fails { Error } {
+    let challenge = fragment.identity_door.random_32().to_vec()
+    let allowed = seq.map(passkeys, { p => {
+        let of = described(p.id)
+        if p.transports is .Some(ways) {
+            of.push(("transports", js.of(ways)))
+        }
+        js.obj(of)
+    } })
+    let options = js.obj([
+        ("challenge", b64(challenge)),
+        ("timeout", js.of(TIMEOUT_MS)),
+        ("rpId", js.text(me.rp_id)),
+        ("allowCredentials", js.list(allowed)),
+        ("userVerification", js.text("required")),
+    ])
+    (js.obj([("publicKey", options)]), PasskeyAuthentication { challenge, credentials: passkeys.to_vec() })
+}
+
+/// What a passkey's answer to `start_passkey_authentication` proves, once it
+/// has passed every check.
+pub fn Webauthn.finish_passkey_authentication(me: Webauthn, answer: PublicKeyCredential, state: PasskeyAuthentication) -> AuthenticationResult fails { Error } {
+    let i = state.credentials.find_index({ p => p.id == answer.raw_id }) ?? fail Error.CredentialNotFound
+    let kept = state.credentials[i].clone()
+    let data = Data.read(answer.authenticator_data)?
+    let client = Client.read(answer.client_data_json)?
+    if client.kind != "webauthn.get" {
+        fail Error.InvalidClientDataType
+    }
+    // the crate lets a sign-in come from a frame of another site
+    // (`crossOrigin`): the door's pages forbid being framed
+    me.is_ours(client, state.challenge)?
+    me.is_present(data)?
+    // a passkey made before it could be backed up may be by now; the other
+    // way about it is another passkey's answer
+    if kept.backup_eligible && !data.backup_eligible {
+        fail Error.CredentialBackupEligibilityInconsistent
+    }
+    if !kept.backup_eligible && data.backup_state {
+        fail Error.CredentialMayNotBeHardwareBound
+    }
+    if !kept.key.verify(signed_bytes(answer.authenticator_data, answer.client_data_json), answer.signature)? {
+        fail Error.AuthenticationFailure
+    }
+    let counts = data.counter > 0 || kept.counter > 0
+    if counts && data.counter <= kept.counter {
+        fail Error.CredentialPossibleCompromise
+    }
+    AuthenticationResult {
+        cred_id: kept.id,
+        needs_update: counts || kept.backup_state != data.backup_state || kept.backup_eligible != data.backup_eligible,
+        user_verified: data.verified,
+        backup_eligible: data.backup_eligible,
+        backup_state: data.backup_state,
+        counter: data.counter,
+    }
+}
+
+/// As the crate writes it: `{"rs": {…}}`. What the door never varies is
+/// written all the same, and read back only as it is.
+impl std.Json for PasskeyRegistration {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let r = js.Out.new()
+        r.field("policy", "required")
+        r.field("exclude_credentials", seq.map(x.exclude, { id => b64_of(id) }))
+        r.field("challenge", b64_of(x.challenge))
+        r.field("credential_algorithms", ALGS.to_vec())
+        r.field("require_resident_key", false)
+        r.raw("authenticator_attachment", "null")
+        r.raw("extensions", ASKED)
+        r.field("allow_synchronised_authenticators", true)
+        let o = js.Out.new()
+        o.raw("rs", r.text())
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        PasskeyRegistration.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = state_of(bytes, mut at, depth, "rs")?
+        let exclude: Vec<B64> = f.need("exclude_credentials")?
+        let challenge: B64 = f.need("challenge")?
+        always(mut f, "policy", "\"required\"")?
+        always(mut f, "credential_algorithms", "[\"ES256\",\"ES384\",\"RS256\"]")?
+        always(mut f, "require_resident_key", "false")?
+        always(mut f, "authenticator_attachment", "null")?
+        always(mut f, "extensions", ASKED)?
+        always(mut f, "allow_synchronised_authenticators", "true")?
+        PasskeyRegistration { challenge: challenge.bytes, exclude: seq.map(exclude, { id => id.bytes.clone() }) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a registration's state")
+    }
+}
+
+/// As the crate writes it: `{"ast": {…}}`.
+impl std.Json for PasskeyAuthentication {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let a = js.Out.new()
+        // each as it stands in the state: without the passkey's own wrapper
+        let inner = seq.map(x.credentials, { p => bare_credential(p) })
+        a.raw("credentials", "[${std.text.join(inner, ",")}]")
+        a.field("policy", "required")
+        a.field("challenge", b64_of(x.challenge))
+        a.raw("appid", "null")
+        a.field("allow_backup_eligible_upgrade", true)
+        let o = js.Out.new()
+        o.raw("ast", a.text())
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        PasskeyAuthentication.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = state_of(bytes, mut at, depth, "ast")?
+        let credentials: Vec<KeptCredential> = f.need("credentials")?
+        let challenge: B64 = f.need("challenge")?
+        always(mut f, "policy", "\"required\"")?
+        always(mut f, "appid", "null")?
+        always(mut f, "allow_backup_eligible_upgrade", "true")?
+        PasskeyAuthentication { challenge: challenge.bytes, credentials: seq.map(credentials, { c => c.passkey.clone() }) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a sign-in's state")
+    }
+}
+
+/// The one member of a state's object, open.
+priv fn state_of(bytes: [u8], mut at: u64, depth: u64, name: str) -> js.In fails { std.json.Bad } {
+    let whole = js.fields(bytes, mut at, depth)?
+    let text = whole.once(name)? ?? fail js.missing("missing field `$name`")
+    let inner = 0u64
+    js.fields(std.bytes.of_str(text), mut inner, depth + 1)?
+}
+
+/// A member that has one value always.
+priv fn always(mut f: js.In, key: str, text: str) fails { std.json.Bad } {
+    let said = f.once(key)? ?? fail js.missing("missing field `$key`")
+    if said != text {
+        fail js.refused(0, "`$key` is not what this door asks for")
+    }
+}

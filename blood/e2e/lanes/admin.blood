@@ -1,0 +1,1299 @@
+/// The operators' admin (docs/api.md, Operators; decision 59): people and
+/// orgs a page at a time, searched by email; a person's page with their
+/// ledger and computer; their computer pinned to another image and back
+/// (docs/computers.md, "Preview and production"); a computer that won't
+/// wake, its newest save too big for its disk, started from an older save
+/// (docs/computers.md, "Saves and what a wake restores"); billing's health;
+/// a trial mailed; and the log of what operators did. An operator key no person holds reaches it, as a
+/// wipe's does; no one else. Its page, `/admin`, is an operator's session's
+/// alone: to anyone else it is the 404 of a path that is not there. Valid
+/// and invalid.
+namespace fragment.e2e.lanes.admin
+
+priv const PINNED: str = "an operator pins a person's computer to another image: its view names it, its next start runs another version, asleep it is told nothing, and the person's page gives both images' whole references"
+
+priv const PINNED_BACK: str = "`fragment operator pin` with the operator key's file pins it back, and the log holds the pin"
+
+priv fn admin_get(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, path: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "GET", "/api/admin$path", .None)?
+}
+
+// ---- a person's computer pinned by an operator (docs/computers.md,
+// "Preview and production"): onto another image, and back
+priv fn admin_pin(api: fragment.e2e.api.Api, ivy_id: str, keys: fragment.nip98.Keys, image: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "PUT", "/api/admin/people/$ivy_id/computer/image", .Some(js.obj([("image", js.of(image))])))?
+}
+
+priv fn admin_target_of(log: fragment.e2e.api.Reply, action: str) -> std.json.Value {
+    (js.items(js.at(log.body, "entries")).find({ e => js.at(e, "action") == js.of(action) }).map({ move e => js.at(e, "target").clone() }) ?? std.json.Value.Null)
+}
+
+priv fn admin_ann_of(ann_notice_id: str, r: fragment.e2e.api.Reply) -> std.json.Value {
+    (js.items(js.at(r.body, "notices")).find({ n => js.at(n, "id") == js.of(ann_notice_id) }) ?? std.json.Value.Null)
+}
+
+// ---- its page, an operator's session's alone (shell.rs `admin_page`)
+priv fn admin_page_2(api: fragment.e2e.api.Api, path: str, session: Option<str>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "GET", url: "${api.base}$path", cookie: session.clone().map({ move t => "fragment_session=$t" }), ..fragment.e2e.api.Call.default() })?
+}
+
+// the router's 404 names the path it has no route for
+priv fn admin_as_missing(missing: fragment.e2e.api.Reply, r: fragment.e2e.api.Reply) -> bool {
+    r.status == 404 && r.header("content-type") == missing.header("content-type") && r.text == missing.text.replace("/no-such-page", "/admin")
+}
+
+pub fn admin(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    // its operator's pin of a person's computer, where the run makes them
+    if !s.section_using("admin", [fragment.e2e.needs.Need.Deployment, fragment.e2e.needs.Need.Operator], [fragment.e2e.needs.Need.Computers, fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Fakes]) {
+        return
+    }
+    let op_session = api.sign_in("operator@e2e.test")?
+    let _ = (try api.approve(op_session, s.operator))
+    let operator = s.operator.clone()
+
+    // ---- people, found by email
+    let ivy = api.person()?
+    let ivy_id = api.identity(ivy)?
+    let ivy_email = fragment.e2e.api.Api.email_of(ivy)
+    let r = api.signed(operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(ivy_email)), ("kind", js.text("seat"))])))?
+    let org = "${(js.at(js.at(r.body, "org"), "id").as_str() ?? "")}"
+    let found = admin_get(api, operator, "/people?q=${std.text.upper(ivy_email[..10])}")?
+    let row = (js.items(js.at(found.body, "people")).find({ p => js.at(p, "npub") == js.of(ivy_id) }) ?? std.json.Value.Null)
+    s.ok(
+        "an operator finds a person by the start of their email (any case): their npub, email, org, and comped seat",
+        found.status == 200 && js.at(row, "email") == js.of(ivy_email) && js.at(js.at(row, "org"), "id") == js.of(org) && js.at(js.at(row, "seat"), "comped") == js.yes(true) && js.at(js.at(row, "seat"), "good") == js.yes(true) && js.at(row, "admin") == js.yes(true),
+        found,
+    )
+    let none = admin_get(api, operator, "/people?q=nobody-signs-in-as-this")?
+    let wild = admin_get(api, operator, "/people?q=%25")?
+    s.ok("a search no one matches finds none; its wildcards are only themselves", js.at(none.body, "people") == js.list([]) && js.at(wild.body, "people") == js.list([]), js.list([js.of(none.body), js.of(wild.body)]))
+    let page = admin_get(api, operator, "/people")?
+    let listed = (js.array(js.at(page.body, "people")).map({ move x => x.len() }) ?? 0)
+    s.ok("the list is a page at a time, by npub", page.status == 200 && (listed >= 1 && listed <= 100) && (listed < 100) == js.at(page.body, "next").is_null(), "$listed people, next ${std.json.encode(js.at(page.body, "next"))}")
+    let theirs = admin_get(api, operator, "/people/$ivy_id")?
+    s.ok(
+        "a person's page: as listed, with their ledger, and no computer",
+        theirs.status == 200 && js.at(theirs.body, "person") == js.of(row) && js.at(js.at(theirs.body, "ledger"), "plan") == js.text("seat") && js.at(theirs.body, "computer").is_null() && js.at(theirs.body, "references").is_null(),
+        theirs,
+    )
+    let missing = admin_get(api, operator, "/people/npub1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq")?
+    s.ok("no one by that npub is 404", missing.status == 404, missing)
+    glance(mut s, api, operator, ivy, ivy_id, ivy_email)?
+
+    let none_yet = admin_pin(api, ivy_id, operator, "stub")?
+    s.ok("an operator's pin of a person with no computer yet is 404", none_yet.status == 404, none_yet)
+    let computers = s.runs("admin", [fragment.e2e.needs.Need.Computers])?
+    // locally, the stub's two builds; hosted, its own image again (a
+    // deployment's names are its config's)
+    let first = ""
+    if !computers {
+        for label in [PINNED, "an image the deployment lacks is refused (400)", PINNED_BACK] {
+            s.skip(label, "this deployment makes no computers")
+        }
+    } else {
+        let made = api.signed(ivy, "POST", "/api/computers", .Some(js.obj([])))?
+        first = "${(js.at(made.body, "image").as_str() ?? "")}"
+        let other = if s.hosted() { first.clone() } else { "stub-next" }
+        let r = admin_pin(api, ivy_id, operator, other)?
+        let page = admin_get(api, operator, "/people/$ivy_id")?
+        let next = "${(js.at(js.at(page.body, "references"), "next").as_str() ?? "")}"
+        s.ok(
+            PINNED,
+            made.status == 200
+                && r.status == 200
+                && js.at(r.body, "image") == js.of(other)
+                && (s.hosted() || js.at(r.body, "latest") != js.at(made.body, "latest"))
+                && !(js.array(js.at(r.body, "notices")) is .Some(n) && !(n.is_empty()))
+                && js.at(js.at(page.body, "computer"), "image") == js.of(other)
+                && js.at(js.at(page.body, "references"), "running").is_null()
+                && !next.is_empty()
+                && js.at(r.body, "latest") == js.of(fragment.core.computer.images.version_of(next)),
+            js.obj([("made", js.of(made.body)), ("pinned", js.of(r.body)), ("references", js.of(js.at(page.body, "references")))]),
+        )
+        let unknown = admin_pin(api, ivy_id, operator, "no-such-image")?
+        s.ok("an image the deployment lacks is refused (400)", unknown.status == 400, unknown)
+    }
+
+    // ---- orgs and billing's health
+    let orgs = admin_get(api, operator, "/orgs")?
+    let listed = (js.items(js.at(orgs.body, "orgs")).find({ o => js.at(o, "id") == js.of(org) }) ?? std.json.Value.Null)
+    s.ok("an operator lists orgs: each one's seats, admins and Stripe status", orgs.status == 200 && js.at(listed, "comped_seats").is_null() && js.at(listed, "compedSeats") == js.of(1i64) && js.at(listed, "admins") == js.of(1i64) && js.at(listed, "status").is_null(), listed)
+    let health = admin_get(api, operator, "/health")?
+    s.ok(
+        "billing's health: orgs paying and seats, the queues, and nothing failing",
+        health.status == 200 && (js.at(health.body, "seatsComped").as_u64() is .Some(n) && n >= 1) && js.at(health.body, "failing") == js.list([]),
+        health,
+    )
+
+    // ---- a trial mailed
+    let code = api.signed(operator, "POST", "/api/admin/trials", .Some(js.obj([("name", js.text("Admin's")), ("days", js.of(14i64)), ("capacity", js.of(5i64))])))?
+    let code_id = "${(js.at(code.body, "id").as_str() ?? "")}"
+    let to = "admin-trial-${e2e.key().pubkey_hex()[..8]}@example.com"
+    let sent = api.signed(operator, "POST", "/api/admin/trials/$code_id/send", .Some(js.obj([("email", js.of(to))])))?
+    if !s.hosted() {
+        let mail = s.mail()?.sent_to(to)
+        s.ok(
+            "an operator mails a trial: its days of the always-on seat (the one sold, a code naming no kind), its code, and where to start it, the welcome with its code",
+            sent.status == 200
+                && js.at(code.body, "kind") == js.text("seat_always_on")
+                && mail.len() == 1
+                && mail[0].text.contains("14 days of a seat with an always-on computer")
+                && mail[0].text.contains((js.at(code.body, "code").as_str() ?? "?"))
+                && mail[0].text.contains("/welcome?trial=${(js.at(code.body, "code").as_str() ?? "?")}\n"),
+            "$sent ${e2e.debug(mail)}",
+        )
+    }
+    let ended = api.signed(operator, "PATCH", "/api/admin/trials/$code_id", .Some(js.obj([("revision", js.of(1i64)), ("active", js.yes(false))])))?
+    let not_sent = api.signed(operator, "POST", "/api/admin/trials/$code_id/send", .Some(js.obj([("email", js.of(to))])))?
+    s.ok("an ended code is mailed to no one (400)", ended.status == 200 && not_sent.status == 400, not_sent)
+
+    // ---- the log
+    let grant = api.signed(operator, "POST", "/api/ledger/$ivy_id/grant", .Some(js.obj([
+        ("id", js.text("admin-log-1")),
+        ("micros", js.of(1_000_000i64)),
+        ("by", js.of(api.identity(operator)?)),
+        ("why", js.text("a thank-you")),
+    ])))?
+    let log = admin_get(api, operator, "/log")?
+    let actions: Vec<str> = seq.filter_map(js.items(js.at(log.body, "entries")), { e => js.at(e, "action").as_str().map({ move x => "$x" }) })
+    s.ok(
+        "the log holds what operators did, newest first: the grant, the trial's end and mailing, its making, the comp",
+        grant.status == 200
+            && actions.find_index({ a => a == "ledger-grant" }) < actions.find_index({ a => a == "trial-change" })
+            && ["ledger-grant", "trial-change", "trial-send", "trial-new", "comp"].all({ a => seq.has(actions, a) })
+            && admin_target_of(log, "ledger-grant") == js.of(ivy_id)
+            && admin_target_of(log, "trial-new") == js.of(code_id),
+        "${e2e.debug(actions)}",
+    )
+
+    // ---- who reaches it
+    let wiper = s.wiper.clone() ?? e2e.key()
+    let by_key = admin_get(api, wiper, "/health")?
+    s.ok("an operator key no person holds reaches it (no registry asked of it)", by_key.status == 200, by_key)
+    // the CLI, with that key's file
+    let dir = s.dir("admin-operator")?
+    let file = paths.join(dir, "operator.key")
+    files.write_text(file, "${wiper.secret_hex()}\n") catch { e => fail base.oops("$e") }
+    files.set_mode(file, 0o600) catch { e => fail base.oops("$e") }
+    let home = s.dir("admin-cli")?
+    let path = "${file.clone()}"
+    let listed = (try s.cli_json(api, home, ["operator", "people", "--q", ivy_email, "--key-file", path.clone(), "--json"]))
+    s.ok(
+        "`fragment operator people --q` with the operator key's file finds them too, their seat saying whether they let its computer sleep",
+        (listed is .Ok(v) && (js.array(js.at(v, "people")) is .Some(p) && p.any({ p => js.at(p, "npub") == js.of(ivy_id) && js.at(js.at(p, "seat"), "sleeps") == js.yes(false) }))),
+        "${e2e.debug(listed)}",
+    )
+    let made = (try s.cli_json(api, home, ["operator", "trials", "--name", "From the CLI", "--days", "30", "--capacity", "1", "--key-file", path.clone(), "--json"]))
+    s.ok(
+        "`fragment operator trials --name` makes a code of the always-on seat, the one sold, up to 30 days",
+        (made is .Ok(v) && js.at(v, "kind") == js.text("seat_always_on") && js.at(v, "days") == js.of(30i64) && js.at(v, "capacity") == js.of(1i64)),
+        "${e2e.debug(made)}",
+    )
+    if computers {
+        let back = (try s.cli_json(api, home, ["operator", "pin", ivy_id.clone(), first.clone(), "--key-file", path.clone(), "--json"]))
+        let log = admin_get(api, operator, "/log")?
+        let pins: Vec<std.json.Value> = js.items(js.at(log.body, "entries")).filter({ e => js.at(e, "action") == js.text("pin") && js.at(e, "target") == js.of(ivy_id) })
+        s.ok(
+            PINNED_BACK,
+            (back is .Ok(v) && js.at(v, "image") == js.of(first)) && pins.len() == 2 && js.at(pins[0], "detail") == js.of(first) && js.at(pins[0], "operator") == js.of(fragment.core.npub.encode(wiper.pubkey_hex())),
+            js.obj([("cli", js.of("${e2e.debug(back)}")), ("pins", js.of(pins))]),
+        )
+    }
+    if s.runs("admin", [fragment.e2e.needs.Need.Computers, fragment.e2e.needs.Need.Levers])? {
+        start_from_checks(mut s, api, operator, home, path)?
+    } else {
+        for label in START_FROM_CHECKS {
+            s.skip(label, "this deployment makes no computers, or pulls no levers")
+        }
+    }
+    let stranger = api.person()?
+    let refused = [
+        admin_get(api, stranger, "/people")?,
+        admin_get(api, stranger, "/health")?,
+        api.signed(stranger, "POST", "/api/admin/trials", .Some(js.obj([("name", js.text("x")), ("kind", js.text("seat")), ("days", js.of(1i64)), ("capacity", js.of(1i64))])))?,
+        admin_pin(api, ivy_id, stranger, "stub")?,
+    ]
+    let unsigned = api.unsigned("GET", "/api/admin/people", .None)?
+    s.ok(
+        "anyone else is refused (403), unsigned is 401",
+        refused.all({ r => r.status == 403 }) && unsigned.status == 401,
+        js.list([js.all([r.status for r in refused]), js.of(unsigned.status)]),
+    )
+
+    // ---- broadcast notifications (`/api/admin/notifications`, `GET /api/notices`, read/dismiss)
+    let ann_before_guest = api.person()?
+    let ann_created = api.signed(
+        operator,
+        "POST",
+        "/api/admin/notifications",
+        .Some(js.obj([
+            ("title", js.text("New connection: Linear")),
+            ("text", js.text("Connect Linear in Settings.")),
+            ("audience", js.text("seats")),
+            ("level", js.text("info")),
+            ("quiet", js.yes(true)),
+            ("actionLabel", js.text("Connections")),
+            ("actionOpen", js.text("/settings#settings-connections")),
+        ])),
+    )?
+    let ann_id = "${(js.at(ann_created.body, "id").as_str() ?? "")}"
+    let ann_notice_id = "announce:$ann_id"
+    let ann_list = admin_get(api, operator, "/notifications")?
+    // the shell's read, and a client's that asks nothing more (iOS's): one
+    // answer, the quiet broadcast in both (`?inbox=1` gated it until 2026-12-08)
+    let ivy_notices = api.signed(ivy, "GET", "/api/notices?field=1", .None)?
+    let ivy_plain = api.signed(ivy, "GET", "/api/notices", .None)?
+    let ivy_hit = admin_ann_of(ann_notice_id, ivy_notices)
+    let ivy_plain_hit = admin_ann_of(ann_notice_id, ivy_plain)
+    let late_person = api.person()?
+    let late_notices = api.signed(late_person, "GET", "/api/notices?field=1", .None)?
+    let guest_seat = api.signed(ann_before_guest, "GET", "/api/seat", .None)?
+    let is_guest = js.at(guest_seat.body, "guest") == js.yes(true)
+    let guest_notices = api.signed(ann_before_guest, "GET", "/api/notices?field=1", .None)?
+    let guest_saw = js.items(js.at(guest_notices.body, "notices")).any({ n => js.at(n, "id") == js.of(ann_notice_id) })
+    // Also verify a guests-only broadcast is hidden from active seats (`ivy`).
+    let guest_only = api.signed(
+        operator,
+        "POST",
+        "/api/admin/notifications",
+        .Some(js.obj([
+            ("title", js.text("Upgrade to a seat")),
+            ("audience", js.text("guests")),
+            ("level", js.text("info")),
+            ("quiet", js.yes(true)),
+        ])),
+    )?
+    let guest_only_id = "${(js.at(guest_only.body, "id").as_str() ?? "")}"
+    let guest_only_notice_id = "announce:$guest_only_id"
+    let ivy_sees_guest_only = js.items(js.at(api.signed(ivy, "GET", "/api/notices?field=1", .None)?.body, "notices"))
+        .any({ n => js.at(n, "id") == js.of(guest_only_notice_id) })
+    if !guest_only_id.is_empty() {
+        let _ = (try api.signed(operator, "DELETE", "/api/admin/notifications/$guest_only_id", .None))
+    }
+    let expected_open = "${base.trim_end(api.base, "/")}/settings#settings-connections"
+    s.ok(
+        "an operator publishes a quiet seats-only broadcast: listed, visible to existing seated users, the same to a client that asks with no parameter, absolute action URL, hidden from mismatched audiences and users who joined after",
+        ann_created.status == 200
+            && ann_list.status == 200
+            && (js.array(js.at(ann_list.body, "announcements")) is .Some(a) && a.any({ x => js.at(x, "id") == js.of(ann_id) }))
+            && js.at(ivy_hit, "quiet") == js.yes(true)
+            && js.at(ivy_hit, "dismissible") == js.yes(true)
+            && !(js.at(ivy_hit, "read").as_bool() ?? false)
+            && js.at(js.nth(js.at(ivy_hit, "actions"), 0), "open") == js.of(expected_open)
+            && ivy_plain.status == 200
+            && js.at(ivy_plain_hit, "quiet") == js.yes(true)
+            && js.at(ivy_plain_hit, "id") == js.at(ivy_hit, "id")
+            && (guest_saw != is_guest)
+            && !ivy_sees_guest_only
+            && !js.items(js.at(late_notices.body, "notices")).any({ n => js.at(n, "id") == js.of(ann_notice_id) }),
+        js.obj([
+            ("created", js.of(ann_created.body)),
+            ("ivy", js.of(ivy_hit)),
+            ("expected_open", js.of(expected_open)),
+            ("plain", js.of(ivy_plain_hit)),
+            ("is_guest", js.of(is_guest)),
+            ("guest_saw", js.of(guest_saw)),
+            ("ivy_sees_guest_only", js.of(ivy_sees_guest_only)),
+            ("late", js.of(late_notices.body)),
+        ]),
+    )
+    let read_r = api.signed(ivy, "POST", "/api/notices/read", .Some(js.obj([("ids", js.list([js.of(ann_notice_id)]))])))?
+    let ivy_after_read = api.signed(ivy, "GET", "/api/notices?field=1", .None)?
+    let ivy_read_hit = (js.items(js.at(ivy_after_read.body, "notices")).find({ n => js.at(n, "id") == js.of(ann_notice_id) }) ?? std.json.Value.Null)
+    let dismiss_r = api.signed(ivy, "POST", "/api/notices/dismiss", .Some(js.obj([("id", js.of(ann_notice_id))])))?
+    let ivy_after_dismiss = api.signed(ivy, "GET", "/api/notices?field=1", .None)?
+    let retracted = api.signed(operator, "DELETE", "/api/admin/notifications/$ann_id", .None)?
+    let cli_notify = (try s.cli_json(api, home, ["operator", "notify", "--title", "Release Dec 4", "--changelog", "2026-12-04", "--key-file", path.clone(), "--json"]))
+    let cli_ann_id: str = match cli_notify { .Ok(v) => (js.at(v, "id").as_str() ?? ""), .Err(_) => "" }
+    let cli_retract: Result<std.json.Value, base.Oops> = if cli_ann_id.is_empty() { .Ok(std.json.Value.Null) } else { (try s.cli_json(api, home, ["operator", "unnotify", cli_ann_id, "--key-file", path, "--json"])) }
+    s.ok(
+        "marking read sets read:true, dismissing hides the broadcast for that user, retracting removes it, and CLI notify/unnotify work",
+        read_r.status == 200
+            && js.at(ivy_read_hit, "read") == js.yes(true)
+            && dismiss_r.status == 200
+            && !js.items(js.at(ivy_after_dismiss.body, "notices")).any({ n => js.at(n, "id") == js.of(ann_notice_id) })
+            && retracted.status == 200
+            && !js.at(retracted.body, "retractedAt").is_null()
+            && (cli_notify is .Ok(v) && js.at(v, "actionOpen") == js.text("changelog#2026-12-04"))
+            && (cli_retract is .Ok(v) && !js.at(v, "retractedAt").is_null()),
+        js.obj([
+            ("read", js.of(ivy_read_hit)),
+            ("dismiss", js.of(dismiss_r.status)),
+            ("retracted", js.of(retracted.body)),
+            ("cli", js.of("${e2e.debug(cli_notify)} / ${e2e.debug(cli_retract)}")),
+        ]),
+    )
+
+    // ---- sign-in allowlist (`/api/admin/allowlist`)
+    let guest_email = "allowlist-guest@e2e.test"
+    let guest_unrestricted_session = api.sign_in(guest_email)?
+    let al_before = admin_get(api, operator, "/allowlist")?
+    let al_bad = api.signed(operator, "POST", "/api/admin/allowlist", .Some(js.obj([("email", js.text("not-an-email"))])))?
+    let al_added = api.signed(operator, "POST", "/api/admin/allowlist", .Some(js.obj([("email", js.text("  Allowlist-Guest@E2E.Test ")), ("note", js.text("demo"))])))?
+    let al_listed = admin_get(api, operator, "/allowlist")?
+    let al_forbid = api.signed(ivy, "GET", "/api/admin/allowlist", .None)?
+    let al_removed = api.signed(operator, "DELETE", "/api/admin/allowlist?email=$guest_email", .None)?
+    let al_after = admin_get(api, operator, "/allowlist")?
+    let guest_still_signed_in = api.call(fragment.e2e.api.Call {
+        method: "GET",
+        url: "${api.base}/api/identities/me",
+        cookie: .Some("fragment_session=$guest_unrestricted_session"),
+        extra: [("x-fragment-shell", "1"), ("sec-fetch-site", "same-origin")],
+        ..fragment.e2e.api.Call.default()
+    })?
+    s.ok(
+        "operators can list, add (normalized), and remove sign-in allowlist guests without revoking sessions on unrestricted deployments, while invalid emails and non-operators are refused",
+        al_before.status == 200
+            && js.at(al_before.body, "restricted") == js.yes(false)
+            && al_bad.status == 400
+            && al_added.status == 200
+            && js.at(al_added.body, "email") == js.of(guest_email)
+            && js.at(al_added.body, "note") == js.text("demo")
+            && al_listed.status == 200
+            && js.items(js.at(al_listed.body, "added")).any({ e => js.at(e, "email") == js.of(guest_email) })
+            && al_forbid.status == 403
+            && al_removed.status == 200
+            && js.at(al_removed.body, "removed") == js.yes(true)
+            && js.at(al_removed.body, "sessionsRevoked") == js.of(0i64)
+            && guest_still_signed_in.status == 200
+            && !js.items(js.at(al_after.body, "added")).any({ e => js.at(e, "email") == js.of(guest_email) }),
+        js.obj([
+            ("before", js.of(al_before.body)),
+            ("bad", js.of(al_bad.status)),
+            ("added", js.of(al_added.body)),
+            ("listed", js.of(al_listed.body)),
+            ("forbid", js.of(al_forbid.status)),
+            ("removed", js.of(al_removed.body)),
+            ("stillSignedIn", js.of(guest_still_signed_in.status)),
+            ("after", js.of(al_after.body)),
+        ]),
+    )
+
+    let missing = admin_page_2(api, "/no-such-page", .None)?
+    let stranger_session = api.sign_in(fragment.e2e.api.Api.email_of(stranger))?
+    let not_live = std.text.repeat("0", 64)
+    let others = [admin_page_2(api, "/admin", .None)?, admin_page_2(api, "/admin", .Some(stranger_session))?, admin_page_2(api, "/admin", .Some(not_live))?]
+    s.ok(
+        "to anyone but an operator, `/admin` is the 404 a path that is not there is, word for word: signed out, signed in, or with a session that is not live",
+        missing.status == 404 && missing.text.contains("/no-such-page") && others.all({ r => admin_as_missing(missing, r) }),
+        "${std.text.join(["$r" for r in others], " / ")} / $missing",
+    )
+    let theirs = admin_page_2(api, "/admin", .Some(op_session))?
+    s.ok(
+        "an operator's session gets the page, never framed",
+        theirs.status == 200
+            && theirs.header("content-type").starts_with("text/html")
+            && theirs.text.contains("<title>fragment admin</title>")
+            && theirs.header("content-security-policy").contains("frame-ancestors 'none'")
+            && theirs.header("x-frame-options") == "DENY",
+        theirs,
+    )
+    if s.runs("admin", [fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Fakes])? {
+        allowlist_restricted(mut s, operator)?
+    }
+
+}
+
+priv fn allowlist_restricted_run_now(restricted: fragment.e2e.api.Api, operator: fragment.nip98.Keys, mut s: fragment.e2e.Suite) needs { e2e.All } fails { base.Oops } {
+    let list = restricted.signed(operator, "GET", "/api/admin/allowlist", .None)?
+    let team = restricted.workos_callback("team@e2e.test")?
+    let outsider_blocked = restricted.workos_callback("outsider@e2e.test")?
+    s.ok(
+        "FRAGMENT_ALLOWED_EMAILS lets configured emails sign in and refuses unlisted emails with 403",
+        list.status == 200
+            && js.at(list.body, "restricted") == js.yes(true)
+            && js.at(list.body, "configured") == js.list([js.text("team@e2e.test")])
+            && team.status == 302
+            && team.cookies().any({ c => c.starts_with("fragment_session=") })
+            && outsider_blocked.status == 403
+            && outsider_blocked.text.contains("not on this deployment"),
+        js.obj([
+            ("list", js.of(list.body)),
+            ("team", js.of(team.status)),
+            ("outsider", js.of(outsider_blocked.status)),
+            ("outsiderText", js.of(outsider_blocked.text)),
+        ]),
+    )
+    let added = restricted.signed(
+        operator,
+        "POST",
+        "/api/admin/allowlist",
+        .Some(js.obj([("email", js.text("outsider@e2e.test")), ("note", js.text("guest demo"))])),
+    )?
+    let guest_in = restricted.workos_callback("outsider@e2e.test")?
+    let guest_session = (seq.find_map(guest_in
+        .cookies(), { c => (try c.strip_prefix("fragment_session=")).ok().map({ move x => "$x" }) }) ?? "")
+    let me_before = restricted.call(fragment.e2e.api.Call {
+        method: "GET",
+        url: "${restricted.base}/api/identities/me",
+        cookie: .Some("fragment_session=$guest_session"),
+        extra: [("x-fragment-shell", "1"), ("sec-fetch-site", "same-origin")],
+        ..fragment.e2e.api.Call.default()
+    })?
+    // Approve a device key for the guest and mint+redeem a fragment
+    // session so an existing device-key parent row is live before
+    // guest removal.
+    let guest_key = e2e.key()
+    restricted.approve(guest_session, guest_key)?
+    let guest_frag = s.named(restricted, guest_key, "allowlist-key")?
+    let guest_made = restricted.create_with(guest_key, js.obj([("name", js.of(guest_frag)), ("template", js.text("brain")), ("visibility", js.text("members"))]))?
+    let mint_before = restricted.signed(guest_key, "POST", "/api/f/$guest_frag/session", .Some(js.obj([])))?
+    let redeem_before: Option<fragment.e2e.api.Reply> = if js.at(mint_before.body, "url").as_str() is .Some(u) {
+        Option.Some(restricted.call(fragment.e2e.api.Call { method: "GET", url: "$u", ..fragment.e2e.api.Call.default() })?)
+    } else {
+        Option.None
+    }
+    let removed = restricted.signed(operator, "DELETE", "/api/admin/allowlist?email=outsider@e2e.test", .None)?
+    let me_after = restricted.call(fragment.e2e.api.Call {
+        method: "GET",
+        url: "${restricted.base}/api/identities/me",
+        cookie: .Some("fragment_session=$guest_session"),
+        extra: [("x-fragment-shell", "1"), ("sec-fetch-site", "same-origin")],
+        ..fragment.e2e.api.Call.default()
+    })?
+    let guest_blocked_again = restricted.workos_callback("outsider@e2e.test")?
+    let readded = restricted.signed(
+        operator,
+        "POST",
+        "/api/admin/allowlist",
+        .Some(js.obj([("email", js.text("outsider@e2e.test")), ("note", js.text("guest demo back"))])),
+    )?
+    let mint_after = restricted.signed(guest_key, "POST", "/api/f/$guest_frag/session", .Some(js.obj([])))?
+    let redeem_after: Option<fragment.e2e.api.Reply> = if js.at(mint_after.body, "url").as_str() is .Some(u) {
+        Option.Some(restricted.call(fragment.e2e.api.Call { method: "GET", url: "$u", ..fragment.e2e.api.Call.default() })?)
+    } else {
+        Option.None
+    }
+    s.ok(
+        "adding a guest lets them sign in, removing them immediately revokes their browser session and blocks re-login, and an existing approved device key still redeems after removal and re-addition",
+        added.status == 200
+            && guest_in.status == 302
+            && !guest_session.is_empty()
+            && me_before.status == 200
+            && guest_made.status == 200
+            && mint_before.status == 200
+            && allowlist_restricted_redeemed_ok(redeem_before)
+            && removed.status == 200
+            && js.at(removed.body, "removed") == js.yes(true)
+            && (js.at(removed.body, "sessionsRevoked").as_u64() ?? 0) >= 1
+            && me_after.status == 401
+            && guest_blocked_again.status == 403
+            && readded.status == 200
+            && mint_after.status == 200
+            && allowlist_restricted_redeemed_ok(redeem_after),
+        js.obj([
+            ("added", js.of(added.body)),
+            ("guestIn", js.of(guest_in.status)),
+            ("meBefore", js.of(me_before.status)),
+            ("guestMade", js.of(guest_made.status)),
+            ("mintBefore", js.of(mint_before.status)),
+            ("redeemBefore", js.of(allowlist_restricted_status(redeem_before))),
+            ("removed", js.of(removed.body)),
+            ("meAfter", js.of(me_after.status)),
+            ("blockedAgain", js.of(guest_blocked_again.status)),
+            ("readded", js.of(readded.body)),
+            ("mintAfter", js.of(mint_after.status)),
+            ("redeemAfter", js.of(allowlist_restricted_status(redeem_after))),
+        ]),
+    )
+}
+
+priv fn allowlist_restricted_redeemed_ok(r: Option<fragment.e2e.api.Reply>) -> bool {
+    (r is .Some(rep) && rep.status == 302 && rep.cookies().any({ c => c.starts_with("fragment_site=") }))
+}
+
+/// Live enforcement of `FRAGMENT_ALLOWED_EMAILS`: configured emails sign in,
+/// unlisted emails are refused (403) before creating an identity/session,
+/// operator-added guests can sign in, and removing a guest revokes their
+/// active session immediately and blocks future sign-ins.
+priv fn allowlist_restricted_status(r: Option<fragment.e2e.api.Reply>) -> Option<u16> {
+    match r { .Some(r) => .Some(r.status), .None => .None }
+}
+
+priv fn allowlist_restricted(mut s: fragment.e2e.Suite, operator: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    s.stop()?
+    let checked: Result<(), base.Oops> = match (try s.start_allowlist()) {
+        .Ok(restricted) => {
+            let run = try allowlist_restricted_run_now(restricted, operator, mut s)
+            s.stop()?
+            run
+        }
+        .Err(e) => .Err(base.within(e, "starting the node with FRAGMENT_ALLOWED_EMAILS")),
+    }
+    let _ = s.start(false)?
+    checked?
+}
+
+priv const START_FROM_CHECKS: [str; 7] = [
+    "an operator's start from a save is refused while its computer runs (409)",
+    "a computer whose starts keep failing, not for room (the lever's fail-starts), fails each start, a strike each, and won't wake",
+    "an operator starts it from the older save it keeps: asleep, its strikes counted anew, its newer save set aside, and its owner told nothing more of a computer that won't wake",
+    "a save it does not keep, or a body naming anything else, is refused (400); anyone else, 403",
+    "`fragment operator start-from` with the operator key's file, again, changes nothing (its time set aside kept), and the log holds both, with the save set aside",
+    "its owner's export copies the save its next start restores and, beside it, the one set aside, each record as stored",
+    "its next wake comes up from the save chosen, a rollback, and its owner is told where it went back to",
+]
+
+priv const WAKE: u64 = os.secs(90)
+
+priv fn start_from_checks_view(api: fragment.e2e.api.Api, una: fragment.nip98.Keys, id: str) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(una, "GET", "/api/computers/$id", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+priv fn start_from_checks_choose(api: fragment.e2e.api.Api, una_id: str, keys: fragment.nip98.Keys, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "POST", "/api/admin/people/$una_id/computer/start-from", .Some(body.clone()))?
+}
+
+priv fn start_from_checks_wake(api: fragment.e2e.api.Api, una: fragment.nip98.Keys, id: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(una, "POST", "/api/computers/$id/wake", .Some(js.obj([])))?
+}
+
+priv fn start_from_checks_awake(api: fragment.e2e.api.Api, una: fragment.nip98.Keys, id: str, s: fragment.e2e.Suite) -> bool needs { e2e.All } {
+    s.eventually(WAKE, { => js.at(start_from_checks_view(api, una, id), "phase") == js.text("awake") })
+}
+
+priv fn start_from_checks_asleep(api: fragment.e2e.api.Api, una: fragment.nip98.Keys, id: str, s: fragment.e2e.Suite) -> bool needs { e2e.All } {
+    e2e.sleep(fragment.e2e.lanes.computers.QUEUE_DRAIN)
+    s.eventually(WAKE, { => ((try api.signed(una, "POST", "/api/computers/$id/sleep", .Some(js.obj([])))) is .Ok(r) && js.at(r.body, "phase") == js.text("asleep")) })
+}
+
+/// A computer that won't wake, started again from an older save by an
+/// operator (`POST /api/admin/people/{npub}/computer/start-from`;
+/// docs/computers.md, "Saves and what a wake restores"): the lever's
+/// `fail-starts` fails its starts, a strike each, so it ends `wont_wake`
+/// (a save too big for its disk falls back by itself: `computer-room`,
+/// computers.rs); the choice sets the newer
+/// save aside (kept, exported, never restored), and the next wake comes up
+/// from the save chosen. Valid, invalid (running, a save not kept, a field
+/// it does not know, anyone else), replay (the CLI's same choice).
+priv fn start_from_checks(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, home: str, key_file: str) needs { e2e.All } fails { base.Oops } {
+    let una = api.person()?
+    let una_id = api.identity(una)?
+    let made = api.signed(una, "POST", "/api/computers", .Some(js.obj([])))?
+    let id = "${(js.at(made.body, "computer").as_str() ?? "")}"
+    // two lives, each saved as it slept: save 1, and save 2 of the life
+    // that came up from it
+    let _ = try start_from_checks_wake(api, una, id)
+    let up = made.status == 200 && start_from_checks_awake(api, una, id, s)
+    let running = start_from_checks_choose(api, una_id, operator, js.obj([("save", js.of(1i64))]))?
+    s.ok(START_FROM_CHECKS[0], up && running.status == 409, running)
+    let saved = start_from_checks_asleep(api, una, id, s)
+    let _ = try start_from_checks_wake(api, una, id)
+    saved = start_from_checks_awake(api, una, id, s) && js.at(js.at(start_from_checks_view(api, una, id), "restored"), "save").is_str() && start_from_checks_asleep(api, una, id, s) && saved
+    let saves = js.at(fragment.e2e.lanes.computers.lever(api, id, "saves")?.body, "saves").clone()
+    let (newest, older) = (js.nth(saves, 0).clone(), js.nth(saves, 1).clone())
+    if !(saved && js.at(newest, "number") == js.of(2i64) && js.at(older, "number") == js.of(1i64)) { fail base.oops("two saves, 2 of the life that came up from 1: ${std.json.encode(saves)}") }
+    // its starts keep failing (not for room, which falls back by itself)
+    let failing = fragment.e2e.lanes.computers.lever_with(api, id, js.obj([("op", js.text("fail-starts")), ("times", js.of(fragment.core.computer.limits.STARTS_FAILED_MAX))]))?
+    let _ = try start_from_checks_wake(api, una, id)
+    let gave_up = std.json.Value.Null
+    let stuck = s.eventually(os.secs(180), { =>
+        gave_up = start_from_checks_view(api, una, id)
+        js.at(gave_up, "phase") == js.text("wont_wake")
+    })
+    let why = "${(js.at(fragment.e2e.lanes.computers.notice(gave_up, "wont_wake"), "why").as_str() ?? "")}"
+    s.ok(START_FROM_CHECKS[1], failing.status == 200 && stuck && why.contains("the test lever"), gave_up)
+    // the operator chooses save 1
+    let chosen = start_from_checks_choose(api, una_id, operator, js.obj([("save", js.of(1i64))]))?
+    let levered = fragment.e2e.lanes.computers.lever(api, id, "saves")?.body
+    let set_aside = js.at(js.nth(js.at(chosen.body, "saves"), 0), "setAside").clone()
+    s.ok(
+        START_FROM_CHECKS[2],
+        chosen.status == 200
+            && js.at(chosen.body, "phase") == js.text("asleep")
+            && fragment.e2e.lanes.computers.notice(chosen.body, "wont_wake").is_null()
+            && js.at(levered, "failures") == js.of(0i64)
+            && js.at(js.nth(js.at(chosen.body, "saves"), 0), "number") == js.of(2i64)
+            && set_aside.as_i64().is_some()
+            && js.at(js.nth(js.at(chosen.body, "saves"), 1), "number") == js.of(1i64)
+            && js.nth(js.at(chosen.body, "saves"), 1).get_view("setAside").is_none(),
+        js.obj([("chosen", js.of(chosen.body)), ("failures", js.of(js.at(levered, "failures")))]),
+    )
+    let not_kept = start_from_checks_choose(api, una_id, operator, js.obj([("save", js.of(9i64))]))?
+    let unknown = start_from_checks_choose(api, una_id, operator, js.obj([("save", js.of(1i64)), ("image", js.text("stub"))]))?
+    let stranger = api.person()?
+    let theirs = start_from_checks_choose(api, una_id, stranger, js.obj([("save", js.of(1i64))]))?
+    s.ok(START_FROM_CHECKS[3], not_kept.status == 400 && unknown.status == 400 && theirs.status == 403, "$not_kept / $unknown / $theirs")
+    let again = (try s.cli_json(api, home, ["operator", "start-from", una_id.clone(), "1", "--key-file", key_file.clone(), "--json"]))
+    let log = api.signed(operator, "GET", "/api/admin/log", .None)?
+    let logged: Vec<std.json.Value> = js.items(js.at(log.body, "entries")).filter({ e => js.at(e, "action") == js.text("start-from") && js.at(e, "target") == js.of(una_id) })
+    s.ok(
+        START_FROM_CHECKS[4],
+        (again is .Ok(v) && js.at(v, "phase") == js.text("asleep") && js.at(v, "saves") == js.at(chosen.body, "saves")) && logged.len() == 2 && logged.all({ e => js.at(e, "detail") == js.text("save 1; set aside 2") }),
+        js.obj([("cli", js.of("${e2e.debug(again)}")), ("logged", js.of(logged))]),
+    )
+    // its owner's export: the newest save, the one set aside
+    let exported = exported_save(s, api, una, id, older, newest)?
+    s.ok(START_FROM_CHECKS[5], js.at(exported, "ok") == js.yes(true), exported)
+    // its next wake: from save 1, a rollback, told
+    let _ = try start_from_checks_wake(api, una, id)
+    let back = start_from_checks_awake(api, una, id, s)
+    let v = start_from_checks_view(api, una, id)
+    let told = fragment.e2e.lanes.computers.notice(v, "went_back")
+    s.ok(
+        START_FROM_CHECKS[6],
+        back && js.at(js.at(v, "restored"), "save") == js.at(older, "id") && js.at(js.at(v, "restored"), "rollback") == js.yes(true) && js.at(told, "pending") == js.yes(false) && js.at(told, "save") == js.of(1i64) && js.at(told, "savedAt") == js.at(older, "atMs"),
+        v,
+    )
+    let _ = (try fragment.e2e.lanes.computers.lever_with(api, id, js.obj([("op", js.text("fail-starts")), ("times", js.of(0i64))])))
+
+}
+
+priv fn exported_save_stored(files: sorted.Map<str, Vec<u8>>, id: str, s: std.json.Value, path: |str, str| -> str) -> bool needs { e2e.All } {
+    let records = (js.items(js.at(s, "records")))
+    !records.is_empty() && records.all({ r => ((files.get(path(id, (js.at(r, "dir").as_str() ?? "/data")))) is .Some(b) && fragment.core.blob.sha256_hex(b) == (js.at(r, "sha256").as_str() ?? "-")) })
+}
+
+/// `keys`' export, made and read: whether its computer `id`'s save is
+/// `save`, and the one set aside beside it `set_aside` (each as the `saves`
+/// lever lists it), each of their records as stored (`{ok, export, save,
+/// setAside, records}`).
+pub fn exported_save(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, id: str, save: std.json.Value, set_aside: std.json.Value) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let pressed = api.signed(keys, "POST", "/api/export", .None)?
+    let export = std.json.Value.Null
+    let built = s.eventually(os.secs(120), { =>
+        export = ((try api.signed(keys, "GET", "/api/export", .None)).map({ move r => js.at(r.body, "export").clone() }).ok() ?? std.json.Value.Null)
+        js.at(export, "state") != js.text("building")
+    })
+    let download = api.signed(keys, "GET", "/api/export/${(js.at(export, "id").as_str() ?? "")}/download", .None)?
+    let files = sorted.Map.new<str, Vec<u8>>()
+    for (path, bytes) in e2e.untarred(download.bytes)? {
+        files.insert(path.clone(), bytes.clone())
+    }
+    let root = fragment.core.export.ROOT
+    let hex = ((try id.strip_prefix("computer:")).ok() ?? "")
+    let meta: std.json.Value = (files.get("$root/computers/$hex/meta.json").and_then({ move b => (try js.parse_bytes(b)).ok() }) ?? std.json.Value.Null)
+    let both = exported_save_stored(files, id, save, { id, dir => fragment.core.export.save_path(id, dir) }) && exported_save_stored(files, id, set_aside, { id, dir => fragment.core.export.set_aside_path(id, dir) })
+    let ok = pressed.status == 200 && built && js.at(export, "state") == js.text("ready") && js.at(js.at(meta, "save"), "id") == js.at(save, "id") && js.at(js.at(meta, "setAside"), "id") == js.at(set_aside, "id") && both
+    js.obj([
+        ("ok", js.of(ok)),
+        ("export", js.of(export)),
+        ("save", js.of(js.at(meta, "save"))),
+        ("setAside", js.of(js.at(meta, "setAside"))),
+        ("stored", js.of(both)),
+    ])
+}
+
+priv fn admin_page_tile(page: fragment.e2e.browser.Page, mut b: fragment.e2e.browser.Browser) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    b.eval(page, "[...document.querySelectorAll('#tiles .tile')].find(t => t.querySelector('.label').textContent === 'Computers awake now').querySelector('.big').textContent")?
+}
+
+/// The admin's page (`/admin`) in Chrome, with an operator's own session:
+/// a person who holds a key the deployment lists (decision 59). It lists
+/// people and comps a seat, makes a trial code, shows the orgs, billing's
+/// health and the log; to anyone else `/admin` is a 404, and nothing of it.
+pub fn admin_page(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("admin-page", [fragment.e2e.needs.Need.Chrome, fragment.e2e.needs.Need.Deployment]) {
+        return
+    }
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the admin's page (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let wait = os.secs(15)
+    // the operator: a person who holds the deployment's operator key
+    let session = api.sign_in("operator@e2e.test")?
+    let _ = (try api.approve(session, s.operator))
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    // the glance first, its default tab: a person whose computer the logs
+    // say is awake and won't wake (lines planted in the fake, a local run's)
+    let glancer = api.person()?
+    let glancer_id = api.identity(glancer)?
+    let glancer_email = fragment.e2e.api.Api.email_of(glancer)
+    let now = e2e.millis(e2e.wall()).to_i64()
+    if !s.hosted() {
+        let computer = fragment.core.computer.which.default_computer_of(glancer_id)
+        let script = fragment.e2e.OBSERVABILITY_SCRIPT
+        s.observability()?.log(now - 30_000, js.obj([
+            ("$$workers.scriptName", js.of(script)),
+            ("computer", js.of(computer)),
+            ("phase", js.obj([("phase", js.text("awake"))])),
+        ]))
+        s.observability()?.log(now - 20_000, js.obj([
+            ("$$workers.scriptName", js.of(script)),
+            ("computer", js.of(computer)),
+            ("phase", js.obj([("phase", js.text("failed"))])),
+        ]))
+        s.observability()?.log(now - 10_000, js.obj([
+            ("$$workers.scriptName", js.of(script)),
+            ("computer", js.of(computer)),
+            ("event", js.obj([
+                ("event", js.text("save_failed")),
+                ("generation", js.of(1i64)),
+                ("seq", js.of(1i64)),
+                ("why", js.text("backup '/data': No space left on device (os error 28)")),
+            ])),
+        ]))
+    }
+    let page = b.open("${api.base}/admin")?
+    let tiles = b.until(page, "document.querySelectorAll('#tiles .tile').length === 4 && /Updated/.test(document.getElementById('glance-at').textContent)", wait)
+    let shown = b.eval(page, "[...document.querySelectorAll('#tiles .tile')].map(t => t.querySelector('.label').textContent + ': ' + t.querySelector('.big').textContent)")?
+    let me = b.eval(page, "document.getElementById('me').textContent")?
+    s.ok("an operator's session opens the admin's page on its glance: four tiles, and says who they are", tiles && js.of(me) == js.text("operator@e2e.test"), shown)
+    // the glance as an operator sees it, for review (`dir` clears it: once)
+    let shots = s.dir("admin-page")?
+    let _ = (try b.screenshot(page, paths.join(shots, "glance.png")))
+    if !s.hosted() {
+        let day = b.eval(page, "(() => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); })()")?
+        let read = api.signed(s.operator, "GET", "/api/admin/glance?dayStart=${std.json.encode(day)}", .None)?
+        let awake = (js.at(js.at(read.body, "logs"), "computersAwakeNow").as_u64() ?? 0)
+        let rows = b.until(
+            page,
+            "[...document.querySelectorAll('#trouble-rows tr')].some(r => r.textContent.includes(${e2e.debug(glancer_email)}) && r.textContent.includes(\"won't wake\")) && [...document.querySelectorAll('#new-rows tr')].some(r => r.textContent.includes(${e2e.debug(glancer_email)}) && r.textContent.endsWith('yes'))",
+            wait,
+        )
+        let before = admin_page_tile(page, mut b)?
+        s.ok(
+            "its tiles are the glance's numbers, its trouble names the person whose computer won't wake, and its new people say whose computer came up",
+            rows && js.of(before) == js.of("$awake"),
+            js.obj([("page", js.of(shown)), ("glance", js.of(js.at(read.body, "logs")))]),
+        )
+        let said = b.until(
+            page,
+            "[...document.querySelectorAll('#trouble-rows tr')].some(r => r.textContent.includes(${e2e.debug(glancer_email)}) && r.textContent.includes('a save failed') && /^disk full · \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d · backup '\\/data': No space left on device \\(os error 28\\)$/.test(r.querySelector('.why')?.textContent))",
+            wait,
+        )
+        s.ok("its trouble says why a save failed: the kind's short label, when, and the reason its newest line gave", said, b.eval(page, "document.getElementById('trouble-rows').innerText")?)
+        // the glance says how old the logs' numbers are (a read is kept
+        // two minutes: `fragment_core::glance::LOGS_FRESH_MS`)
+        let aged = b.until(page, "/^Updated .* · logs read just now; again each minute\\.$/.test(document.getElementById('glance-at').textContent)", wait)
+        s.ok("it says when the logs' numbers were read", aged, b.eval(page, "document.getElementById('glance-at').textContent")?)
+        // the trouble rows as an operator sees them, wide and narrow, light
+        // and dark, for review
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?
+            for (width, height, mobile) in [(1280u32, 900u32, false), (390u32, 844u32, true)] {
+                b.viewport(page, width, height, mobile)?
+                let _ = (try b.screenshot(page, paths.join(shots, "glance-trouble-$width-$scheme.png")))
+            }
+        }
+        b.color_scheme(page, "light")?
+        b.viewport(page, 1280, 900, false)?
+        // a computer awake since, and the glance read again within the two
+        // minutes: the read kept, its numbers as they were, saying when
+        s.observability()?.log(now, js.obj([
+            ("$$workers.scriptName", js.of(fragment.e2e.OBSERVABILITY_SCRIPT)),
+            ("computer", js.text("computer:000000000000000000000a11")),
+            ("phase", js.obj([("phase", js.text("awake"))])),
+        ]))
+        let asked = s.observability()?.asked().len()
+        // cleared, so its line said again is this read's
+        b.eval(page, "document.getElementById('glance-at').textContent = ''")?
+        b.click(page, "#tabs button[data-tab=glance]")?
+        let again = b.until(page, "/^Updated .* · logs read (just now|a minute ago); again each minute\\.$/.test(document.getElementById('glance-at').textContent)", wait)
+        s.ok(
+            "read again within two minutes, the glance asks the logs nothing and shows the read it kept, saying when it was read: a computer awake since counts at the next read",
+            again && admin_page_tile(page, mut b)? == before && s.observability()?.asked().len() == asked,
+            js.obj([
+                ("tile", js.of(admin_page_tile(page, mut b)?)),
+                ("asked", js.of(s.observability()?.asked().len() - asked)),
+                ("at", js.of(b.eval(page, "document.getElementById('glance-at').textContent")?)),
+            ]),
+        )
+        b.eval(page, "[...document.querySelectorAll('#trouble-rows tr')].find(r => r.textContent.includes(${e2e.debug(glancer_email)})).click()")?
+        let opened = b.until(page, "!document.getElementById('people').hidden && !document.getElementById('person').hidden && document.getElementById('person').textContent.includes(${e2e.debug(glancer_email)})", wait)
+        s.ok("a person in trouble opens their page", opened, b.eval(page, "document.getElementById('person').textContent")?)
+    }
+    b.click(page, "#tabs button[data-tab=people]")?
+    let listed = b.until(page, "document.querySelectorAll('#people-rows tr').length > 0 && /people/.test(document.getElementById('status').textContent)", wait)
+    s.ok("its People tab lists people", listed, b.eval(page, "document.getElementById('status').textContent")?)
+
+    let email = "admin-page-${e2e.key().pubkey_hex()[..10]}@e2e.test"
+    b.eval(page, "(() => { const f = document.getElementById('comp'); f.email.value = ${e2e.debug(email)}; f.kind.value = 'seat_always_on'; f.requestSubmit(); })()")?
+    let comped = b.until(page, "document.getElementById('status').textContent.startsWith('comped: $email')", wait)
+    s.ok("it comps a seat for an email", comped, b.eval(page, "document.getElementById('status').textContent")?)
+    b.eval(page, "(() => { const f = document.getElementById('search'); f.q.value = 'operator@'; f.requestSubmit(); })()")?
+    let found = b.until(page, "[...document.querySelectorAll('#people-rows tr')].length === 1 && document.querySelector('#people-rows tr').textContent.includes('operator@e2e.test')", wait)
+    s.ok("it finds a person by the start of their email", found, b.eval(page, "document.getElementById('people-rows').textContent")?)
+    // an always-on seat's holder who lets its computer sleep: the list and
+    // their page say so, why their computer is not always on
+    let sleeper = api.person()?
+    let sleeper_email = fragment.e2e.api.Api.email_of(sleeper)
+    let r = api.signed(s.operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(sleeper_email)), ("kind", js.text("seat_always_on"))])))?
+    let chose = api.signed(sleeper, "PUT", "/api/seat", .Some(js.obj([("sleeps", js.yes(true))])))?
+    if !(r.status == 200 && chose.status == 200) { fail base.oops("an always-on seat, let sleep: $r $chose") }
+    b.eval(page, "(() => { const f = document.getElementById('search'); f.q.value = ${e2e.debug(sleeper_email)}; f.requestSubmit(); })()")?
+    let listed = b.until(page, "[...document.querySelectorAll('#people-rows tr')].length === 1 && document.querySelector('#people-rows tr').textContent.includes('always-on comped, lets it sleep')", wait)
+    if listed {
+        b.click(page, "#people-rows tr")?
+    }
+    let shown = listed && b.until(page, "!document.getElementById('person').hidden && document.getElementById('person').textContent.includes('always-on comped, lets it sleep')", wait)
+    s.ok("a seat whose holder lets its computer sleep says so, listed and on their page", shown, b.eval(page, "[document.getElementById('people-rows').textContent, document.getElementById('person').textContent]")?)
+
+    b.click(page, "#tabs button[data-tab=trials]")?
+    b.eval(page, "(() => { const f = document.getElementById('trial-new'); f.elements.name.value = 'From the page'; f.elements.days.value = '9'; f.requestSubmit(); })()")?
+    let made = b.until(page, "document.getElementById('status').textContent.startsWith('made ') && [...document.querySelectorAll('#trial-rows tr')].some(r => r.textContent.includes('From the page') && r.textContent.includes('9 days, always-on'))", wait)
+    s.ok("it makes a trial code of the always-on seat (no kind to choose), and lists it", made, b.eval(page, "document.getElementById('status').textContent")?)
+
+    b.click(page, "#tabs button[data-tab=orgs]")?
+    let orgs = b.until(page, "[...document.querySelectorAll('#org-rows tr')].some(r => r.textContent.includes(${e2e.debug(email)}))", wait)
+    s.ok("its orgs list holds the comp's new org of one", orgs, "")
+    org_acts(mut s, api, mut b, page, email, shots)?
+
+    b.click(page, "#tabs button[data-tab=notifications]")?
+    b.eval(
+        page,
+        "(() => { const f = document.getElementById('notify-new'); f.elements.title.value = 'New Linear connector'; f.elements.text.value = 'Connect Linear in Settings.'; f.elements.preset.value = 'connections'; f.dispatchEvent(new Event('input', { bubbles: true })); })()",
+    )?
+    let previewed = b.until(
+        page,
+        "document.getElementById('notify-preview-inbox').textContent.includes('New Linear connector') && document.getElementById('notify-preview-inbox').textContent.includes('Connections')",
+        wait,
+    )
+    if previewed {
+        let _ = (try b.screenshot(page, paths.join(shots, "admin-notifications-preview.png")))
+    }
+    b.eval(page, "document.getElementById('notify-new').requestSubmit()")?
+    let published = previewed
+        && b.until(
+            page,
+            "document.getElementById('status').textContent.startsWith('published ann_') && [...document.querySelectorAll('#notify-rows tr')].some(r => r.textContent.includes('New Linear connector') && r.textContent.includes('live'))",
+            wait,
+        )
+    b.eval(page, "window.confirm = () => true; [...document.querySelectorAll('#notify-rows tr')].find(r => r.textContent.includes('New Linear connector'))?.querySelector('button')?.click()")?
+    let retracted = published
+        && b.until(
+            page,
+            "document.getElementById('status').textContent.startsWith('retracted ann_') && [...document.querySelectorAll('#notify-rows tr')].some(r => r.textContent.includes('New Linear connector') && r.textContent.includes('retracted'))",
+            wait,
+        )
+    s.ok("its Notifications tab previews, publishes, lists, and retracts a broadcast", retracted, b.eval(page, "[document.getElementById('status').textContent, document.getElementById('notify-rows').textContent]")?)
+
+    // End-to-end shell notifications inbox check in Chrome: first boot at phone width (390px)
+    // to verify narrow layout startup without TDZ crash and collapsed-sidebar
+    // toggle badge; then open the popover, verify clicking an unread item keeps
+    // the popover open while marking read, click Billing to open #settings-billing,
+    // and dismiss to empty state.
+    let inbox_ann = api.signed(
+        s.operator,
+        "POST",
+        "/api/admin/notifications",
+        .Some(js.obj([
+            ("title", js.text("Billing check")),
+            ("text", js.text("Review your monthly included credit in Settings.")),
+            ("audience", js.text("all")),
+            ("level", js.text("warn")),
+            ("quiet", js.yes(true)),
+            ("actionLabel", js.text("Billing")),
+            ("actionOpen", js.text("/settings#settings-billing")),
+        ])),
+    )?
+    let inbox_ann_id = "${(js.at(inbox_ann.body, "id").as_str() ?? "")}"
+    let phone_page = b.open("about:blank")?
+    b.viewport(phone_page, 390, 844, true)?
+    b.navigate(phone_page, "${api.base}/apps")?
+    let phone_ok = inbox_ann.status == 200
+        && b.until(
+            phone_page,
+            "!document.getElementById('layout')?.hidden && document.getElementById('layout').classList.contains('narrow') && !document.getElementById('notifications-toggle-badge')?.hidden && document.getElementById('notifications-toggle-badge').textContent.trim() === '1'",
+            wait,
+        )
+    if phone_ok {
+        let _ = (try b.screenshot(phone_page, paths.join(shots, "shell-phone-390-badge.png")))
+    }
+    s.ok(
+        "the shell boots cleanly at phone width (390px) and mirrors unread count onto #toggle-left",
+        phone_ok,
+        b.eval(phone_page, "[document.getElementById('layout')?.className, document.getElementById('notifications-toggle-badge')?.textContent, document.getElementById('notifications-toggle-badge')?.hidden]")?,
+    )
+    let shell_page = b.open("${api.base}/apps")?
+    b.viewport(shell_page, 1280, 900, false)?
+    let badged = inbox_ann.status == 200
+        && b.until(
+            shell_page,
+            "!document.getElementById('layout')?.hidden && !document.getElementById('notifications-badge')?.hidden && document.getElementById('notifications-badge').textContent.trim() === '1' && !document.getElementById('notifications-toggle-badge')?.hidden && document.getElementById('notifications-toggle-badge').textContent.trim() === '1'",
+            wait,
+        )
+    if badged {
+        let left_open = (b.eval(shell_page, "document.getElementById('layout').classList.contains('left-open')")?.as_bool() ?? false)
+        if !left_open {
+            b.click(shell_page, "#toggle-left")?
+            let _ = b.until(shell_page, "document.getElementById('layout').classList.contains('left-open')", wait)
+        }
+        b.click(shell_page, "#notifications-button")?
+    }
+    let popover_ok = badged
+        && b.until(
+            shell_page,
+            "!document.getElementById('notifications-popover').hidden && document.getElementById('notifications-popover').textContent.includes('Billing check')",
+            wait,
+        )
+    if popover_ok {
+        for scheme in ["dark", "light"] {
+            let _ = (try b.color_scheme(shell_page, scheme))
+            let _ = (try b.eval(shell_page, "document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))"))
+            let _ = (try b.screenshot(shell_page, paths.join(shots, "shell-inbox-popover-$scheme.png")))
+        }
+        let _ = (try b.color_scheme(shell_page, "dark"))
+    }
+    // Click the unread item row itself: must mark read AND keep the popover open.
+    let stayed_open_on_read = if popover_ok {
+        b.click(shell_page, "#notifications-popover .notif-item.unread .notif-title")?
+        b.until(
+            shell_page,
+            "!document.getElementById('notifications-popover').hidden && document.getElementById('notifications-badge').hidden && !document.querySelector('#notifications-popover .notif-item.unread')",
+            wait,
+        )
+    } else {
+        false
+    }
+    if stayed_open_on_read {
+        b.eval(
+            shell_page,
+            "[...document.querySelectorAll('#notifications-popover .notif-action')].find(a => a.textContent.trim() === 'Billing')?.click()",
+        )?
+    }
+    let billing_opened = stayed_open_on_read
+        && b.until(
+            shell_page,
+            "document.getElementById('notifications-popover').hidden && document.getElementById('notifications-badge').hidden && !!document.getElementById('settings-billing')",
+            wait,
+        )
+    if billing_opened {
+        b.click(shell_page, "#notifications-button")?
+        let _ = b.until(shell_page, "!document.getElementById('notifications-popover').hidden && !!document.querySelector('#notifications-popover .notif-dismiss')", wait)
+        b.click(shell_page, "#notifications-popover .notif-dismiss")?
+    }
+    let dismissed_ok = billing_opened
+        && b.until(
+            shell_page,
+            "document.getElementById('notifications-popover').textContent.includes('all caught up')",
+            wait,
+        )
+    if !inbox_ann_id.is_empty() {
+        let _ = (try api.signed(s.operator, "DELETE", "/api/admin/notifications/$inbox_ann_id", .None))
+    }
+    s.ok(
+        "the shell notifications inbox badges a broadcast, keeps the popover open when clicking unread to mark read, opens Settings at #settings-billing, and dismisses to empty state",
+        dismissed_ok,
+        b.eval(shell_page, "[document.getElementById('notifications-badge')?.textContent, document.getElementById('notifications-badge')?.hidden, !!document.getElementById('settings-billing'), document.getElementById('notifications-popover')?.textContent]")?,
+    )
+
+    b.click(page, "#tabs button[data-tab=health]")?
+    let health = b.until(page, "document.querySelectorAll('#health-facts dt').length >= 8", wait)
+    s.ok("it shows billing's health", health, "")
+    b.click(page, "#tabs button[data-tab=log]")?
+    let log = b.until(page, "[...document.querySelectorAll('#log-rows tr')].some(r => r.textContent.includes('comp') && r.textContent.includes(${e2e.debug(email)}))", wait)
+    s.ok("its log holds the comp, by this operator", log, "")
+
+    // anyone else
+    let other = api.sign_in("admin-page-stranger-${fragment.e2e.api.now_s()}@e2e.test")?
+    b.set_cookie("${api.base}/", "fragment_session", other)?
+    let theirs = b.open("${api.base}/admin")?
+    let missing = b.until(theirs, "document.readyState === 'complete' && !document.getElementById('status') && document.body.innerText.includes('no route /admin')", wait)
+    s.ok("to anyone else it is the 404 of a path that is not there: nothing of the page", missing, b.eval(theirs, "document.body.innerText")?)
+
+}
+
+priv fn org_acts_status(page: fragment.e2e.browser.Page, mut b: fragment.e2e.browser.Browser) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    b.eval(page, "document.getElementById('status').textContent")?
+}
+
+// the form's own submit, as a press is (each form is the org view's, in order)
+priv fn org_acts_submit(page: fragment.e2e.browser.Page, mut b: fragment.e2e.browser.Browser, n: u64, values: [str]) needs { e2e.All } fails { base.Oops } {
+    let values = std.json.encode(js.all(values))
+    let _ = b.eval(page, "(() => { const f = document.querySelectorAll('#org form')[$n]; const v = $values; [...f.elements].filter(e => e.tagName !== 'BUTTON').forEach((e, i) => { if (v[i] !== undefined) e.value = v[i]; }); f.requestSubmit(); })()")?
+}
+
+priv fn org_acts_logged(content: fragment.e2e.api.Reply, action: str) -> u64 {
+    js.items(js.at(content.body, "log")).filter({ e => js.at(e, "action") == js.of(action) }).len()
+}
+
+/// An org's own acts on the admin's page (docs/billing.md, "An org paid by
+/// invoice", "An org's own credit"), each through the route the CLI uses:
+/// the org of one `email`'s comp made is marked paid by invoice with its
+/// prepaid seats, a seat is comped into it for someone in another org (an
+/// offer: FIN-562), it is credited under a payment's id, its budget set
+/// and its payer named, and the mark cleared (its seats stay). Each reads
+/// back from the API as the page said.
+priv fn org_acts(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, email: str, shots: str) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(15)
+    b.eval(page, "[...document.querySelectorAll('#org-rows tr')].find(r => r.textContent.includes(${e2e.debug(email)})).click()")?
+    let opened = b.until(page, "!document.getElementById('org').hidden && document.querySelector('#org h2')?.textContent === ${e2e.debug(email)} && /paid by invoice/.test(document.getElementById('org').textContent)", wait)
+    let org = "${(b.eval(page, "document.querySelector('#org dl dd').textContent")?.as_str() ?? "")}"
+    s.ok("an org opens with its id, whether it is paid by invoice, its credit, and its acts", opened && fragment.core.org.valid_org_id(org), b.eval(page, "document.getElementById('org').innerText")?)
+    org_acts_submit(page, mut b, 0, ["3"])?
+    let marked = b.until(page, "/is paid by invoice, 3 prepaid seats/.test(document.getElementById('status').textContent) && /yes: 1 of 3 prepaid seats taken/.test(document.getElementById('org').textContent)", wait)
+    let view = api.signed(s.operator, "GET", "/api/admin/orgs/$org", .None)?
+    s.ok("it marks the org paid by invoice with 3 prepaid seats, and says so", marked && js.at(js.at(view.body, "invoiced"), "seats") == js.of(3i64), js.list([js.of(org_acts_status(page, mut b)?), js.of(js.at(view.body, "invoiced"))]))
+    // the org's view as an operator sees it, wide and narrow, light and dark
+    for scheme in ["light", "dark"] {
+        b.color_scheme(page, scheme)?
+        for (width, height, mobile) in [(1280u32, 900u32, false), (390u32, 844u32, true)] {
+            b.viewport(page, width, height, mobile)?
+            b.eval(page, "document.getElementById('org').scrollIntoView()")?
+            let _ = (try b.screenshot(page, paths.join(shots, "org-invoiced-$width-$scheme.png")))
+        }
+    }
+    b.color_scheme(page, "light")?
+    b.viewport(page, 1280, 900, false)?
+    // someone in another org: offered its seat, not moved
+    let elsewhere = api.person()?
+    let theirs = api.signed(s.operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(elsewhere))), ("kind", js.text("seat"))])))?
+    if !(theirs.status == 200) { fail base.oops("a comp of their own: $theirs") }
+    org_acts_submit(page, mut b, 1, [fragment.e2e.api.Api.email_of(elsewhere), "seat_always_on"])?
+    // mailed too, where the deployment sends mail
+    let offered = b.until(page, "/^comped: ${regex_text(fragment.e2e.api.Api.email_of(elsewhere))} in $email, offered: theirs once they accept it(, mailed)?$/.test(document.getElementById('status').textContent)", wait)
+    let seat = api.signed(elsewhere, "GET", "/api/seat", .None)?
+    s.ok(
+        "it comps a seat into the org for someone in another org: offered it, they stay where they are",
+        offered && js.at(js.at(seat.body, "org"), "id") == js.at(js.at(theirs.body, "org"), "id") && js.items(js.at(seat.body, "offered")).any({ o => js.at(js.at(o, "org"), "id") == js.of(org) && js.at(o, "comped") == js.yes(true) }),
+        js.list([js.of(org_acts_status(page, mut b)?), js.of(seat.body)]),
+    )
+    // its seat history (docs/billing.md, "Seat history"), newest first: the
+    // comp offered them, then the one that made the org, each by staff
+    let rows = "[...document.querySelectorAll('#org h3 + table tbody tr')].map(t => [...t.cells].map(c => c.textContent))"
+    let history = b.until(
+        page,
+        "(() => { const r = $rows; return r.length === 2 && r.every(c => c[1] === 'offered' && c[3] === 'none → always-on comped, offered' && c[4].startsWith('staff, ')) && r[0][2] === ${e2e.debug(fragment.e2e.api.Api.email_of(elsewhere))} && r[1][2] === ${e2e.debug(email)}; })()",
+        wait,
+    )
+    s.ok("its seat history lists each change to its seats, newest first: whose, the seat as it was and became, and who made it", history, b.eval(page, rows)?)
+    for scheme in ["light", "dark"] {
+        b.color_scheme(page, scheme)?
+        for (width, height, mobile) in [(1280u32, 900u32, false), (390u32, 844u32, true)] {
+            b.viewport(page, width, height, mobile)?
+            b.eval(page, "document.querySelector('#org h3').scrollIntoView()")?
+            let _ = (try b.screenshot(page, paths.join(shots, "org-seat-history-$width-$scheme.png")))
+        }
+    }
+    b.color_scheme(page, "light")?
+    b.viewport(page, 1280, 900, false)?
+    let payment = "inv-${e2e.key().pubkey_hex()[..10]}"
+    org_acts_submit(page, mut b, 2, ["12.50", "an invoice paid", payment])?
+    let credited = b.until(page, "document.getElementById('status').textContent === 'credited $email $12.50' && /\\$12\\.50 left/.test(document.getElementById('org').textContent)", wait)
+    org_acts_submit(page, mut b, 3, ["40"])?
+    let budgeted = b.until(page, "document.getElementById('status').textContent === \"$email's budget is $40 a month\" && /of its \\$40\\.00 budget/.test(document.getElementById('org').textContent)", wait)
+    let ledger = api.signed(s.operator, "GET", "/api/admin/orgs/$org/ledger", .None)?
+    s.ok(
+        "it credits the org under the payment's id, and sets its budget: its ledger says so",
+        credited && budgeted && js.at(ledger.body, "balanceMicros") == js.of(12_500_000i64) && js.at(ledger.body, "budgetMicros") == js.of(40_000_000i64),
+        js.list([js.of(org_acts_status(page, mut b)?), js.of(ledger.body)]),
+    )
+    // a person who signs in (the comp's email waits on its yes, no one's yet)
+    let payer = fragment.e2e.api.Api.email_of(elsewhere)
+    org_acts_submit(page, mut b, 4, [payer.clone()])?
+    let named = b.until(page, "document.getElementById('status').textContent === \"$email's credit is invoiced to $payer\"", wait)
+    let content = api.signed(s.operator, "GET", "/api/admin/orgs/$org/content", .None)?
+    s.ok(
+        "it names who the org's credit is invoiced to; its governance log holds the mark, the grant, the budget and the payer, once each",
+        named && org_acts_logged(content, "invoiced") == 1 && org_acts_logged(content, "ledger-grant") == 1 && org_acts_logged(content, "ledger-budget") == 1 && org_acts_logged(content, "payer-named") == 1,
+        js.list([js.of(org_acts_status(page, mut b)?), js.of(js.at(content.body, "log"))]),
+    )
+    b.eval(page, "window.confirm = () => true")?
+    b.eval(page, "[...document.querySelectorAll('#org button')].find(x => x.textContent === 'Clear the mark').click()")?
+    let cleared = b.until(page, "document.getElementById('status').textContent === \"$email is no longer paid by invoice: its seats stay; its admins can't add more\" && /paid by invoiceno/.test(document.querySelector('#org dl').textContent)", wait)
+    let view = api.signed(s.operator, "GET", "/api/admin/orgs/$org", .None)?
+    let seats = js.array(js.at(view.body, "members")).map_or(0u64, { move m => m.filter({ m => js.at(m, "seat").is_str() }).len() })
+    s.ok("it clears the mark, saying its seats stay: the org's seat and the offer are there still", cleared && js.at(view.body, "invoiced").is_null() && seats == 2, js.list([js.of(org_acts_status(page, mut b)?), js.of(view.body)]))
+
+}
+
+/// `text`, matched as itself in a JavaScript regular expression.
+priv fn regex_text(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if seq.chars(".+*?^$()[]{}|\\/").any({ x => x == c }) { out.push("\\") }
+        out.push_char(c)
+    }
+    out
+}
+
+priv fn glance_ask(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, day: i64) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "GET", "/api/admin/glance?dayStart=$day", .None)?
+}
+
+// the node's Worker's lines, and another deployment's in the same
+// account (a branch's), which name the same person's computer (a hash
+// of them) and are never counted
+priv fn glance_of(script: str, move line: std.json.Value) -> std.json.Value {
+    let of = line
+    js.put(mut of, "$$workers.scriptName", js.of(script))
+    of
+}
+
+// its saves failed twice: the newest says why, naming a person's file
+// (its phase left out of the lines, so it counts as awake nowhere)
+priv fn glance_failed(saver: str, seq: u64, why: str) -> std.json.Value {
+    js.obj([
+    ("computer", js.of(saver)),
+    ("event", js.obj([("event", js.text("save_failed")), ("generation", js.of(2i64)), ("seq", js.of(seq)), ("why", js.of(why))])),
+])
+}
+
+priv fn glance_total(r: std.json.Value) -> u64 {
+    (js.at(js.at(r, "signups"), "total").as_u64() ?? 0)
+}
+
+/// The operators' glance (`GET /api/admin/glance`), the admin Worker's:
+/// the registry's people, and the logs' numbers from lines planted in the
+/// Workers Observability fake (a local run's), kept a short while and
+/// answered with when they were read; an operator's alone. Valid, replay
+/// (read again within the while: nothing asked, the same read and its
+/// time), invalid (another caller, a day that is not today), and the
+/// logs' read failing (the registry's numbers stay). Each case after the
+/// first names a day of its own (a millisecond apart), which no kept read
+/// answers. Hosted, it answers its shape.
+priv fn glance(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, ivy: fragment.nip98.Keys, ivy_id: str, ivy_email: str) needs { e2e.All } fails { base.Oops } {
+    let now = e2e.millis(e2e.wall()).to_i64()
+    let day = now - 3_600_000
+    if s.hosted() {
+        let r = glance_ask(api, operator, day)?
+        s.ok("the glance answers an operator: the registry's people, and the logs' numbers or why not", r.status == 200 && js.at(js.at(r.body, "signups"), "total").as_u64().is_some() && js.at(js.at(r.body, "logs"), "state").is_str(), r)
+        return
+    }
+    let theirs = fragment.core.computer.which.default_computer_of(ivy_id)
+    let stranger = "computer:00000000000000000000beef"
+    let saver = "computer:0000000000000000000005a7"
+    let (ours, foreign) = (fragment.e2e.OBSERVABILITY_SCRIPT, "fragment-elsewhere")
+    s.observability()?.log(now - 60_000, glance_of(ours, js.obj([
+        ("computer", js.of(theirs)),
+        ("event", js.obj([("event", js.text("alarm"))])),
+        ("phase", js.obj([("phase", js.text("awake"))])),
+    ])))
+    s.observability()?.log(now - 2 * 3_600_000, glance_of(ours, js.obj([("computer", js.of(stranger)), ("phase", js.obj([("phase", js.text("awake"))]))])))
+    for ago in [10_000i64, 20_000i64] {
+        s.observability()?.log(now - ago, glance_of(ours, js.obj([
+            ("computer", js.of(theirs)),
+            ("phase", js.obj([("phase", js.text("failed")), ("why", js.text("its container kept stopping"))])),
+        ])))
+    }
+    s.observability()?.log(now - 30_000, glance_of(ours, js.obj([
+        ("computer", js.of(stranger)),
+        ("disk", js.obj([("total", js.of(20_000_000_000i64)), ("free", js.of(1_000_000_000i64)), ("room", js.of(731_564_544i64))])),
+        ("generation", js.of(3i64)),
+    ])))
+    s.observability()?.log(now - 40_000, glance_of(ours, glance_failed(saver, 1, "its container is not running")))
+    s.observability()?.log(now - 15_000, glance_of(ours, glance_failed(saver, 2, "backup '/data': open /data/home/Tax Return.pdf: Permission denied (os error 13)")))
+    s.observability()?.log(now - 5_000, glance_of(foreign, js.obj([("computer", js.text("computer:0000000000000000000f0e1d")), ("phase", js.obj([("phase", js.text("awake"))]))])))
+    s.observability()?.log(now - 5_000, glance_of(foreign, js.obj([("computer", js.of(theirs)), ("phase", js.obj([("phase", js.text("failed"))]))])))
+    s.observability()?.log(now - 5_000, glance_of(foreign, js.obj([
+        ("computer", js.of(theirs)),
+        ("event", js.obj([("event", js.text("save_failed")), ("why", js.text("another deployment's"))])),
+    ])))
+    s.observability()?.log(now - 1_000, glance_of(foreign, js.obj([
+        ("computer", js.of(saver)),
+        ("event", js.obj([("event", js.text("save_failed")), ("why", js.text("another deployment's"))])),
+    ])))
+    let asked_at = e2e.millis(e2e.wall()).to_i64()
+    let r = glance_ask(api, operator, day)?
+    let b = r.body
+    let listed = (js.items(js.at(b, "newPeople")).find({ p => js.at(p, "npub") == js.of(ivy_id) }) ?? std.json.Value.Null)
+    s.ok(
+        "an operator's glance: signups in the last hour, today and the week, and the newest people, each with their email, seat, and computer, which the logs say came up",
+        r.status == 200
+            && js.at(js.at(b, "signups"), "hour").as_u64() >= .Some(1)
+            && js.at(js.at(b, "signups"), "today").as_u64() >= .Some(1)
+            && js.at(js.at(b, "signups"), "total").as_u64() >= js.at(js.at(b, "signups"), "week").as_u64()
+            && js.at(listed, "email") == js.of(ivy_email)
+            && js.at(js.at(listed, "seat"), "comped") == js.yes(true)
+            && js.at(listed, "computer") == js.of(theirs)
+            && js.at(listed, "computerUp") == js.yes(true),
+        b,
+    )
+    let read = js.at(b, "logs")
+    let trouble = (js.items(js.at(read, "trouble")))
+    s.ok(
+        "its logs' numbers, of this deployment's Worker's lines alone: computers awake now (a line in ten minutes), today and this week, and computers in trouble, each named with its person when it is one's, a failed save with why its newest did, a person's file left out (another deployment's lines about the same computers count for nothing)",
+        js.at(read, "state") == js.text("read")
+            && js.at(read, "computersAwakeNow") == js.of(1i64)
+            && js.at(read, "computersAwakeToday") == js.of(1i64)
+            && js.at(read, "computersAwakeWeek") == js.of(2i64)
+            && trouble.get_view(0) == .Some(js.obj([
+                ("computer", js.of(theirs)),
+                ("kind", js.text("wont_wake")),
+                ("lines", js.of(2i64)),
+                ("npub", js.of(ivy_id)),
+                ("email", js.of(ivy_email)),
+            ]))
+            && trouble.get_view(1) == .Some(js.obj([
+                ("computer", js.of(saver)),
+                ("kind", js.text("saves_failing")),
+                ("lines", js.of(2i64)),
+                ("npub", .Null),
+                ("email", .Null),
+                ("why", js.obj([("at", js.of(now - 15_000)), ("text", js.text("backup …: Permission denied (os error 13)"))])),
+            ]))
+            && trouble.get_view(2) == .Some(js.obj([
+                ("computer", js.of(stranger)),
+                ("kind", js.text("disk_filling")),
+                ("lines", js.of(1i64)),
+                ("npub", .Null),
+                ("email", .Null),
+            ]))
+            && trouble.len() == 3
+            && read.get_view("whyUnread").is_none(),
+        read,
+    )
+    let asked = s.observability()?.asked()
+    let questions = fragment.core.glance.Question.ALL.len()
+    s.ok(
+        "its read asks one query a question, with the account's read-only key, each of this deployment's Worker, and says when it read them",
+        asked.len() == questions
+            && asked.all({ q => js.at(q, "queryId") == js.of(fragment.core.glance.QUERY_ID) && js.at(js.nth(js.at(js.at(q, "parameters"), "filters"), 0), "value") == js.of(fragment.e2e.OBSERVABILITY_SCRIPT) })
+            && (js.at(read, "at").as_i64() is .Some(at) && (at >= asked_at && at <= (js.at(b, "at").as_i64() ?? 0)))
+            && read.get_view("whyKept").is_none(),
+        js.obj([("asked", js.of(asked.len())), ("at", js.of(js.at(read, "at"))), ("asked at", js.of(asked_at))]),
+    )
+    // replay: within the while the read is kept, a load asks nothing and
+    // answers the same read, with when it was read; the registry's numbers,
+    // read every load, count a person who joined since
+    api.person()?
+    let again = glance_ask(api, operator, day)?
+    s.ok(
+        "read again at once, the glance asks the logs nothing: the same numbers and trouble, read when they were, and the registry's read anew (a person who joined since counted)",
+        again.status == 200 && s.observability()?.asked().len() == questions && js.at(again.body, "logs") == js.of(read) && js.at(again.body, "at").as_i64() >= js.at(b, "at").as_i64() && glance_total(again.body) == glance_total(b) + 1,
+        js.obj([
+            ("asked", js.of(s.observability()?.asked().len())),
+            ("logs", js.of(js.at(again.body, "logs"))),
+            ("signups", js.list([js.of(js.at(b, "signups")), js.of(js.at(again.body, "signups"))])),
+        ]),
+    )
+    let person = glance_ask(api, ivy, day)?
+    let tomorrow = glance_ask(api, operator, now + 3_600_000)?
+    let stale = glance_ask(api, operator, now - 2 * 24 * 3_600_000)?
+    // the integers' ends: refused, never an overflow past the bound
+    let least = glance_ask(api, operator, i64.MIN)?
+    let most = glance_ask(api, operator, i64.MAX)?
+    s.ok(
+        "anyone else's glance is refused (403), and a day that is not today is invalid (400), the integers' ends too",
+        person.status == 403 && [tomorrow.clone(), stale.clone(), least.clone(), most.clone()].all({ r => r.status == 400 }),
+        js.list([js.of(person.status), js.of(tomorrow.status), js.of(stale.status), js.of(least.status), js.of(most.status)]),
+    )
+    // why saves failed is the lines themselves, which may run past the
+    // cell's bound on an answer: its read failing alone takes nothing else
+    s.observability()?.fail_next_events(400, "too many events to answer")
+    let partial = glance_ask(api, operator, day - 1)?
+    let logs = js.at(partial.body, "logs")
+    let rows = (js.items(js.at(logs, "trouble")))
+    s.ok(
+        "when only why saves failed can't be read, the logs' numbers and trouble stand, no row says why, and the glance says why not",
+        partial.status == 200
+            && js.at(logs, "state") == js.text("read")
+            && js.at(logs, "computersAwakeWeek") == js.at(read, "computersAwakeWeek")
+            && rows.map({ t => (js.at(t, "computer"), js.at(t, "kind")) }) == trouble.map({ t => (js.at(t, "computer"), js.at(t, "kind")) })
+            && rows.all({ t => t.get_view("why").is_none() })
+            && (js.at(logs, "whyUnread").as_str() is .Some(w) && w.contains("SaveWhys") && w.contains("too many events to answer"))
+            && s.observability()?.asked().len() == 2 * questions,
+        logs,
+    )
+    s.observability()?.fail_next(403, "Authentication error")
+    let before = s.observability()?.asked().len()
+    let failed = glance_ask(api, operator, day - 2)?
+    // the read stops at the refusal: the questions in flight then, and
+    // no more (the fake records the refused one in none of them, so a read
+    // that went on records the other eight)
+    let asked = s.observability()?.asked().len() - before
+    s.ok(
+        "when the logs refuse their key, the glance says why and keeps the registry's numbers; whether a computer came up is unknown; and the read stops at the refusal, never asking every question",
+        failed.status == 200
+            && js.at(js.at(failed.body, "logs"), "state") == js.text("failed")
+            && (js.at(js.at(failed.body, "logs"), "why").as_str() is .Some(w) && w.contains("Authentication error"))
+            && js.at(failed.body, "signups") == js.at(again.body, "signups")
+            && js.items(js.at(failed.body, "newPeople")).all({ p => js.at(p, "computerUp").is_null() })
+            && asked + 1 < questions,
+        js.obj([("asked", js.of(asked)), ("glance", js.of(failed.body))]),
+    )
+
+}

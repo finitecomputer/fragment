@@ -1,0 +1,514 @@
+/// An operator's wipe of a person (docs/api.md, Operators): everything that
+/// is theirs or their agents' deleted, and their email and sign-in freed,
+/// so their next sign-in is a new person (a new identity, so a new
+/// computer, ledger and list: each is named by it).
+///
+///   GET  /api/people/{person}/wipe   the dry run: what a wipe deletes, or
+///                                    what is left of a wipe begun; it
+///                                    changes nothing
+///   POST /api/people/{person}/wipe   `{confirm, steps?}`: the wipe, as far
+///                                    as one call goes; called again, it
+///                                    goes on where it stopped
+///
+/// `{person}` is an email or an identity. Only the deployment's operators
+/// ask (`operator`): a key `FRAGMENT_OPERATORS` lists, whether or not anyone
+/// holds it, or the key of an identity it lists. A key no one holds is the
+/// one to wipe with: a wipe ends the keys and sessions of whom it wipes, so
+/// an operator wiping themselves by their own identity could never run it
+/// again (refused: `fragment_core::wipe::Refusal::Themselves`).
+///
+/// **Where it runs.** Here, in the router, one bounded call at a time; the
+/// Registry records how far it got and locks the person meanwhile
+/// (registry/wipe.rs); each object a step touches does its own part, by a
+/// call of its own: a fragment ends its life (ended.rs `wipe_owned`), a
+/// computer empties itself (computer.rs `wipe`), and a ledger and a list
+/// empty themselves (ledger.rs, principal.rs). The steps and their order are
+/// `fragment_core::wipe::STEPS`; each is idempotent, and is recorded done
+/// only once it is whole, so a wipe cut anywhere (a crash, a timeout, a
+/// vendor's error) finishes when it is run again, and a finished one run
+/// again finds nothing left.
+namespace fragment.cell.wipe
+
+/// The marker a wipe's internal calls carry (routed.rs `marker`): the
+/// router never passes it, so a request with it came from here.
+pub const WIPE_HEADER: str = "x-fragment-wipe"
+
+/// Pages of a list (200 rows each: principal.rs) a wipe reads at most.
+priv const LIST_PAGES_MAX: u64 = 50
+/// Calls to a computer's own wipe one call makes at most (each deletes up
+/// to ten pages of its saves' prefix).
+priv const COMPUTER_CALLS_MAX: u64 = 10
+
+/// Who asks a wipe: the operator's key, and their identity when they are
+/// an operator by it (not by the key).
+priv struct Operator {
+    priv key: str,
+    priv identity: Option<str>,
+}
+
+/// Who the wipe's record names as having begun it.
+priv fn Operator.name(me: Operator) -> str {
+    (me.identity.clone() ?? fragment.core.npub.encode(me.key))
+}
+
+/// The operator a request is from: signed (a platform session never is an
+/// operator's), by a key the deployment lists, held by anyone or no one
+/// (no registry is asked: a wipe of its holder leaves it working), or by
+/// the key of an identity it lists. Anyone else is 403.
+priv fn operator(env: worker.Env, cfg: fragment.cell.config.Config, req: worker.Request, url: std.url.Url, body: [u8]) -> Operator needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if fragment.cell.names_for(req, url)? {
+        fail fragment.cell.error.CellError.invalid(fragment.cell.FOR_HONORED)
+    }
+    let key = fragment.cell.authenticate(req, url, fragment.nip98.Payload.of(body))?
+    let listed = cfg.operators()?
+    if fragment.core.permit.operator(listed, .None, [key.clone()]) {
+        return Operator { key, identity: .None }
+    }
+    let who = fragment.cell.ask_registry<fragment.proto.Identity, fragment.cell.registry.calls.Resolve>(env, fragment.cell.registry.calls.Resolve { key: key.clone() })?
+    match fragment.core.permit.operator(listed, .Some(who.id.clone()), [key.clone()]) {
+        true => Operator { key, identity: .Some(who.id) },
+        false => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the deployment's operators wipe a person"),
+    }
+}
+
+// the CLI waits for a call that began its `connections` step by the
+// deadline, then listed, vended and revoked, each within the vendor's time
+// the CLI waits out a wipe call's longest unit
+priv const HOLDS_1: () = { assert fragment.core.wipe.CALL_ANSWER_MS >= fragment.core.wipe.CALL_BUDGET_MS + 3 * (fragment.cell.keys.VENDOR_TIMEOUT.ns / 1_000_000) }
+
+/// `/api/people/{person}/wipe`.
+pub fn route(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, person: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = fragment.cell.read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+    let operator = operator(env, cfg, req, url, body)?
+    let facts = fragment.cell.ask_registry<fragment.cell.registry.calls.WipeFacts, fragment.cell.registry.calls.WipeLook>(env, fragment.cell.registry.calls.WipeLook { person: "$person" })?
+    match req.method() {
+        .Get => fragment.cell.json_response.json_answer(report(env, facts, [])?)?,
+        .Post => {
+            let ask: fragment.proto.wipe.WipeAsk = shape.decode_bytes<fragment.proto.wipe.WipeAsk>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)} (a wipe names, in `confirm`, the identity its dry run answered)") }
+            fragment.core.wipe.confirmed(facts.identity, .Some(ask.confirm)) catch { e => fail fragment.cell.registry.wipe.refused(e) }
+            fragment.core.wipe.may_wipe(operator.identity, facts.identity) catch { e => fail fragment.cell.registry.wipe.refused(e) }
+            let deadline = fragment.cell.js.now_ms() + fragment.core.wipe.CALL_BUDGET_MS
+            let ran = run(env, facts.identity, operator, ask.steps, deadline)?
+            // read again by identity: a finished wipe frees the email
+            let facts = fragment.cell.ask_registry<fragment.cell.registry.calls.WipeFacts, fragment.cell.registry.calls.WipeLook>(env, fragment.cell.registry.calls.WipeLook { person: facts.identity.clone() })?
+            fragment.cell.json_response.json_answer(report(env, facts, ran)?)?
+        }
+        m => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $m ${url.path}"),
+    }
+}
+
+/// Runs the wipe of `person` from its first step not done, until it is
+/// done, `steps` steps ran, or the call's time is spent; a step that does
+/// not finish (its work is bigger than one call, or something it asked
+/// failed) ends the call, said in its `Ran`. A finished wipe runs again
+/// only the steps that need no registry (its computer, ledger and lists),
+/// each idempotent: a straggler found after it is deleted, and nothing
+/// else changes.
+priv fn run(env: worker.Env, person: str, operator: Operator, steps: Option<u32>, deadline: i64) -> Vec<fragment.proto.wipe.Ran> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // begun (or going on): locked, every session and key of theirs ended
+    let facts = fragment.cell.ask_registry<fragment.cell.registry.calls.WipeFacts, fragment.cell.registry.calls.WipeBegin>(env, fragment.cell.registry.calls.WipeBegin { identity: "$person", by: operator.name() })?
+    let stored = (facts.done ?? fail fragment.cell.error.CellError.host("a wipe of $person began and has no progress"))
+    let progress = fragment.core.wipe.Progress.stored(stored.to_i64()) catch { c => fail fragment.cell.error.CellError.host("the registry counts ${c.v0} steps of a wipe") }
+    let limit = steps.map_or(fragment.core.wipe.STEPS.len(), { move n => std.num.min((n.to_u64()), fragment.core.wipe.STEPS.len()) })
+    let ran = Vec.with_capacity(fragment.core.wipe.STEPS.len())
+    if progress.finished() {
+        for step in seq.first_of([fragment.core.wipe.Step.Computer, fragment.core.wipe.Step.Ledger, fragment.core.wipe.Step.Lists], limit) {
+            ran.push(ran_of(step, try run_step(env, facts, step, deadline)))
+        }
+        return ran
+    }
+    // bounded: one step a pass, at most STEPS of them; each step's own work
+    // is bounded (its units, and the call's deadline)
+    while progress.next() is .Some(step) {
+        if ran.len() >= limit || fragment.cell.js.now_ms() > deadline {
+            break
+        }
+        let r = ran_of(step, try run_step(env, facts, step, deadline))
+        let done = r.done
+        ran.push(r)
+        if !done {
+            break
+        }
+        let recorded = fragment.cell.ask_registry<fragment.cell.registry.calls.WipeDone, fragment.cell.registry.calls.WipeStep>(env, fragment.cell.registry.calls.WipeStep { identity: "$person", step })?
+        let next = fragment.core.wipe.Progress.stored(recorded.done.to_i64()) catch { c => fail fragment.cell.error.CellError.host("the registry counts ${c.v0} steps of a wipe") }
+        assert next.has_done(step) // a step recorded done is done
+        progress = next
+    }
+    assert ran.len() <= fragment.core.wipe.STEPS.len() // a call runs each step at most once
+    ran
+}
+
+/// A step's outcome as its report says it: done, or what it is waiting
+/// for, or why it failed this time (the next call tries again).
+priv fn ran_of(step: fragment.core.wipe.Step, move outcome: Result<Did, fragment.cell.error.CellError>) -> fragment.proto.wipe.Ran {
+    match outcome {
+        .Ok(did) => fragment.proto.wipe.Ran { step: step.name().clone(), done: did.done, deleted: did.deleted, note: did.note, cleaning: did.cleaning },
+        .Err(e) => fragment.proto.wipe.Ran { step: step.name().clone(), done: false, deleted: 0, note: .Some("failed this time (${fragment.cell.error.named(e.code)}): ${e.message()}"), cleaning: [] },
+    }
+}
+
+/// What one step did in one call.
+@derive(Default)
+priv struct Did {
+    priv done: bool,
+    priv deleted: u64,
+    priv note: Option<str>,
+    /// The `cleanup` step's: what each fragment not cleaned yet has left.
+    priv cleaning: Vec<fragment.proto.wipe.Cleaning>,
+}
+
+priv fn Did.finished(deleted: u64) -> Did {
+    Did { done: true, deleted, ..Did.default() }
+}
+
+priv fn Did.going(deleted: u64, move note: str) -> Did {
+    Did { done: false, deleted, note: .Some(note), ..Did.default() }
+}
+
+/// One step of the wipe of `facts.identity`, as far as the call's time goes.
+priv fn run_step(env: worker.Env, facts: fragment.cell.registry.calls.WipeFacts, step: fragment.core.wipe.Step, deadline: i64) -> Did needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let person = facts.identity
+    match step {
+        .Computer => {
+            // their own and each of their agents' own; a call cut short goes
+            // on at the next, where a computer wiped already is quick to
+            // wipe again
+            let deleted = 0u64
+            let all = fragment.core.computer.which.computers_of(person, facts.agents)
+            // an agent's own computer that holds nothing (never made: a
+            // Hermes agent's, on their own) is left as it is, unmarked; each
+            // asked at once, as its wipe is begun below, so a person of many
+            // agents spends no call's time asking one after another (Codex,
+            // FIN-1223)
+            // bounded: their agents are
+            let views = worker.join_all(seq.after(all, 1), { c => try fragment.cell.computer.call<std.json.Value, fragment.cell.computer.calls.WipeView>(env, c, fragment.cell.computer.calls.WipeView {}) })
+            let computers: Vec<str> = [all[0].clone()]
+            let at = 1u64
+            for view in move views {
+                if holds_anything(view?) {
+                    computers.push(all[at].clone())
+                }
+                at += 1
+            }
+            // each one's wipe begun before any is waited on, so their disks
+            // settle at once, never one after another (an operator's CLI
+            // stops after `WIPE_STALLED_MAX` calls that finish no step); one
+            // that fails is asked again by the next call
+            let begun = worker.join_all(computers, { c => try fragment.cell.computer.call<fragment.cell.computer.calls.Wiped, fragment.cell.computer.calls.Wipe>(env, c, fragment.cell.computer.calls.Wipe {}) })
+            for w in move begun {
+                let w = w?
+                deleted += w.records + w.objects
+            }
+            // bounded: their agents are, and COMPUTER_CALLS_MAX calls a computer
+            for computer in computers {
+                if fragment.cell.js.now_ms() >= deadline {
+                    return Did.going(deleted, "the call's time ran out before $computer: the next call wipes on")
+                }
+                // when its disk is settled, as its last answer said
+                let settled_at: Option<i64> = .None
+                let more = true
+                // bounded: COMPUTER_CALLS_MAX calls, each its own pages, and
+                // each wait within the call's deadline
+                for _ in 0..COMPUTER_CALLS_MAX {
+                    let w = fragment.cell.computer.call<fragment.cell.computer.calls.Wiped, fragment.cell.computer.calls.Wipe>(env, computer, fragment.cell.computer.calls.Wipe {})?
+                    deleted += w.records + w.objects
+                    more = w.more
+                    if !more {
+                        break
+                    }
+                    // its disk still settles (`fpac::WIPE_SETTLE_MS`): waited out
+                    // here, within the call's time, so each call of an operator's
+                    // wipe spends its time on it and few come back with nothing
+                    // done (Codex on #1552: the CLI stops after `WIPE_STALLED_MAX`
+                    // such calls)
+                    let settling = std.num.max(w.settle_ms, 0)
+                    let now = fragment.cell.js.now_ms()
+                    settled_at = base.then(settling > 0, { => now + settling })
+                    if now >= deadline {
+                        break
+                    }
+                    if settling > 0 {
+                        worker.Delay.from(std.time.millis(std.num.min(settling, deadline - now)))
+                        // a wait that took the call's time begins no call more:
+                        // the wipe's own goes on past its deadline (Codex on #1552)
+                        if fragment.cell.js.now_ms() >= deadline {
+                            break
+                        }
+                    }
+                }
+                if more {
+                    let note = match settled_at {
+                        .Some(at) => "$computer's disk settles ${(std.num.max((at - fragment.cell.js.now_ms()), 0) + 999) / 1000} s more before its last list: the next call goes on",
+                        .None => "$computer's saves' prefix holds more: the next call deletes on",
+                    }
+                    return Did.going(deleted, note)
+                }
+            }
+            Did.finished(deleted)
+        }
+        .Fragments => {
+            let names = theirs(env, facts, true)?
+            let ended = 0u64
+            let skipped: Vec<str> = []
+            for i in 0..names.len() {
+                let name = names[i]
+                if i >= fragment.core.wipe.FRAGMENTS_PER_CALL || fragment.cell.js.now_ms() > deadline {
+                    return Did.going(ended, "${names.len() - i} fragments left for the next call")
+                }
+                match (try fragment.cell.fragment.call<fragment.cell.fragment.calls.OwnedEnded, fragment.cell.fragment.calls.WipeOwned>(env, name, wipe_owned(facts))) {
+                    .Ok(w) => ended += if w.ended { 1 } else { 0 },
+                    // someone else's: never touched (a wipe ends its person's only)
+                    .Err(e) if e.code == fragment.proto.ErrorCode.Forbidden => skipped.push(name.clone()),
+                    .Err(e) => fail e,
+                }
+            }
+            let note = base.then(!skipped.is_empty(), { => "skipped, someone else's: ${std.text.join(skipped, ", ")}" })
+            Did { done: true, deleted: ended, note, ..Did.default() }
+        }
+        .Memberships => {
+            let left = 0u64
+            let asked = 0u64
+            for (principal, kind) in whom(facts) {
+                for (frag, role) in list(env, principal)? {
+                    // theirs are ended (`Fragments`), a row left is gone already
+                    if !(role is .Some(r) && !(r == fragment.proto.Role.Owner)) {
+                        continue
+                    }
+                    if asked >= fragment.core.wipe.FRAGMENTS_PER_CALL || fragment.cell.js.now_ms() > deadline {
+                        return Did.going(left, "memberships left for the next call")
+                    }
+                    asked += 1
+                    let left_now = fragment.cell.fragment.call<bool, fragment.cell.fragment.calls.WipeMembership>(env, frag, fragment.cell.fragment.calls.WipeMembership { principal: principal.clone(), kind })?
+                    left += if left_now { 1 } else { 0 }
+                }
+            }
+            Did.finished(left)
+        }
+        .Cleanup => {
+            let names = theirs(env, facts, false)?
+            // each fragment not cleaned yet, and what it has left (its ended
+            // lives' lists, app database and blobs, repo; their tries and
+            // last error), so a cleanup that cannot finish says why
+            let busy: Vec<fragment.proto.wipe.Cleaning> = []
+            for i in 0..names.len() {
+                let name = names[i]
+                if i >= fragment.core.wipe.FRAGMENTS_PER_CALL * 4 || fragment.cell.js.now_ms() > deadline {
+                    let note = "${names.len() - i} fragments not looked at yet"
+                    if !busy.is_empty() {
+                        note = "$note; ${fragment.core.wipe.cleanup_note(busy)}"
+                    }
+                    return Did { done: false, note: .Some(note), cleaning: shown(busy), ..Did.default() }
+                }
+                let ended = match (try fragment.cell.fragment.call<fragment.cell.fragment.calls.OwnedEnded, fragment.cell.fragment.calls.WipeOwned>(env, name, wipe_owned(facts))) {
+                    .Ok(ended) => ended,
+                    // a row they left, of someone else's: nothing of theirs to clean
+                    .Err(e) if e.code == fragment.proto.ErrorCode.Forbidden => continue,
+                    .Err(e) => fail e,
+                }
+                if ended.left != 0 {
+                    busy.push(fragment.core.wipe.cleaning(name, ended.lives))
+                }
+            }
+            match busy.is_empty() {
+                true => Did.finished(names.len()),
+                false => Did { done: false, note: .Some(fragment.core.wipe.cleanup_note(busy)), cleaning: shown(busy), ..Did.default() },
+            }
+        }
+        // their ledger, and their Vault's secrets with it (vault.rs): each
+        // a person's object of one row's worth once wiped
+        .Ledger => {
+            let v: std.json.Value = fragment.cell.routed.ask_object(env, "LEDGER", person, "wipe/end", js.obj([]))?
+            let vault: std.json.Value = fragment.cell.routed.ask_object(env, "VAULT", person, "wipe/end", js.obj([]))?
+            let was = if js.at(v, "held").as_bool() == .Some(true) { 1u64 } else { 0u64 }
+            Did.finished(was + (if js.at(vault, "held").as_bool() == .Some(true) { 1u64 } else { 0u64 }))
+        }
+        .Lists => {
+            // their export first: its upload aborted and its archive deleted,
+            // which the list's own end (one step, no await) cannot
+            let e = fragment.cell.principal.ask<fragment.cell.principal.calls.ExportsWiped, fragment.cell.principal.calls.WipeExports>(env, person, fragment.cell.principal.calls.WipeExports { person: "$person" })?
+            if e.more {
+                return Did.going(0, "their export's objects hold more: the next call deletes on")
+            }
+            let rows = 0u64
+            for (whose, _) in whom(facts) {
+                rows += fragment.cell.principal.ask<fragment.cell.principal.calls.WipeEnded, fragment.cell.principal.calls.WipeEnd>(env, whose, fragment.cell.principal.calls.WipeEnd {})?.rows
+            }
+            Did.finished(rows)
+        }
+        .Pictures => {
+            // bytes another identity also set stay theirs
+            let keys: Vec<str> = facts.pictures.filter({ p => !p.shared }).map({ p => "pictures/${p.sha}" })
+            if !keys.is_empty() {
+                fragment.cell.js.blob_delete(env, fragment.cell.js.BLOBS, keys)?
+            }
+            Did.finished(keys.len())
+        }
+        // their org: their place taken in one registry turn, then what each
+        // org it settled asks of Stripe (a cancel, or its seats' count)
+        .Billing => {
+            let b = fragment.cell.ask_registry<fragment.cell.registry.calls.WipeBilled, fragment.cell.registry.calls.WipeBilling>(env, fragment.cell.registry.calls.WipeBilling { identity: "$person" })?
+            Did { done: b.done, deleted: b.orgs, note: b.note, ..Did.default() }
+        }
+        // each account Pipes holds for their WorkOS user, its grant revoked
+        // and then deleted (connections.rs `wipe`; FIN-588), while the
+        // registry still names that user: done once none is left
+        .Connections => {
+            let w = fragment.cell.connections.wipe(env, fragment.cell.config.Config.from_env(env), person, deadline)?
+            Did { done: w.done(), deleted: w.deleted, note: w.note(), ..Did.default() }
+        }
+        // its rows go as the registry records it done (`WipeStep`)
+        .Registry => Did.finished(0),
+    }
+}
+
+/// `wipe/end`'s body for a fragment of the wiped person's: whose it is, and
+/// their agents, whose lists the wipe empties (so the fragment's cleanup
+/// does not wait to tell them: ended.rs).
+priv fn wipe_owned(facts: fragment.cell.registry.calls.WipeFacts) -> fragment.cell.fragment.calls.WipeOwned {
+    fragment.cell.fragment.calls.WipeOwned { owner: facts.identity.clone(), agents: facts.agents.clone() }
+}
+
+/// The fragments a report names of those not cleaned yet: a bounded few.
+priv fn shown(move busy: Vec<fragment.proto.wipe.Cleaning>) -> Vec<fragment.proto.wipe.Cleaning> {
+    busy.truncate(fragment.core.wipe.NAMES_SHOWN_MAX)
+    busy
+}
+
+/// The person and each agent of theirs, with their kind.
+priv fn whom(facts: fragment.cell.registry.calls.WipeFacts) -> Vec<(str, fragment.proto.IdentityKind)> {
+    let out = [(facts.identity.clone(), fragment.proto.IdentityKind.Person)]
+    out.append_cloned(facts.agents.map({ a => (a.clone(), fragment.proto.IdentityKind.Agent) }))
+    out
+}
+
+/// A list's rows (`WipeView`, a page at a time): each fragment, and the
+/// role it holds there (`None`: one it left, or ended).
+priv fn list(env: worker.Env, principal: str) -> Vec<(str, Option<fragment.proto.Role>)> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = []
+    let after: Option<str> = .None
+    // bounded: LIST_PAGES_MAX pages
+    for _ in 0..LIST_PAGES_MAX {
+        let page = fragment.cell.principal.ask<fragment.cell.principal.calls.WipePage, fragment.cell.principal.calls.WipeView>(env, principal, fragment.cell.principal.calls.WipeView { after: after.clone() })?
+        after = seq.last(page.rows).map({ move r => r.fragment.clone() })
+        rows.append_cloned(page.rows.map({ r => (r.fragment.clone(), r.role) }))
+        if !page.more {
+            return rows
+        }
+    }
+    fail fragment.cell.error.CellError.host("$principal's list holds more than $LIST_PAGES_MAX pages")
+}
+
+/// The fragments that are the person's on their and their agents' lists
+/// (`live`: those they own; else also every row no role names now, an
+/// ended fragment's or one they left, which a fragment not theirs refuses
+/// to end: `Cleanup`), and the agent fragments the registry names: each
+/// once, sorted.
+priv fn theirs(env: worker.Env, facts: fragment.cell.registry.calls.WipeFacts, live: bool) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let names = facts.agent_fragments.clone()
+    for (principal, _) in whom(facts) {
+        for (frag, role) in list(env, principal)? {
+            if role == .Some(fragment.proto.Role.Owner) || (role.is_none() && !live) {
+                names.push(frag.clone())
+            }
+        }
+    }
+    names.retain({ n => fragment.proto.valid_fragment_name(n) })
+    names.sort_unstable()
+    names.dedup()
+    names
+}
+
+/// What a wipe finds of the person (a dry run's: what it deletes; once
+/// wiped: what is left), and where their wipe is.
+priv fn report(env: worker.Env, facts: fragment.cell.registry.calls.WipeFacts, move ran: Vec<fragment.proto.wipe.Ran>) -> fragment.proto.wipe.WipeReport needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let progress = match facts.done {
+        .Some(d) => {
+            let p = fragment.core.wipe.Progress.stored(d.to_i64()) catch { c => fail fragment.cell.error.CellError.host("the registry counts ${c.v0} steps of a wipe") }
+            Option<fragment.core.wipe.Progress>.Some(p)
+        }
+        .None => Option<fragment.core.wipe.Progress>.None,
+    }
+    let state = match progress {
+        .None => fragment.proto.wipe.WipeState.Live,
+        .Some(p) => if p.finished() { fragment.proto.wipe.WipeState.Wiped } else { fragment.proto.wipe.WipeState.Wiping },
+    }
+    let found = survey(env, facts, state)?
+    fragment.proto.wipe.WipeReport {
+        identity: facts.identity.clone(),
+        email: facts.email.clone(),
+        state,
+        next: progress.and_then(fragment.core.wipe.Progress.next).map({ move s => s.name() }),
+        done: state == fragment.proto.wipe.WipeState.Wiped && found.is_empty(),
+        found,
+        ran,
+    }
+}
+
+/// What the person and their agents hold now, from each object a wipe
+/// empties: the registry's rows (`facts`), their lists, computer and ledger.
+/// Whether a computer's wipe view (`calls::WipeView`) finds anything of
+/// it: made, or its saves, its archives or its disk's objects left. An
+/// agent's own computer never made (an agent on its person's own) holds
+/// nothing, and a wipe leaves it unmarked.
+priv fn holds_anything(c: std.json.Value) -> bool {
+    js.at(c, "made").as_bool() == .Some(true) || (js.at(c, "saves").as_u64() ?? 0) > 0 || (js.at(c, "backups").as_u64() ?? 0) > 0 || (js.at(c, "disk").as_u64() ?? 0) > 0 || js.at(c, "more").as_bool() == .Some(true)
+}
+
+/// `survey`'s: a computer as its view says it.
+priv fn found_of(move computer: str, c: std.json.Value) -> fragment.proto.wipe.ComputerFound {
+    fragment.proto.wipe.ComputerFound {
+        computer,
+        phase: js.at(c, "phase").as_str(),
+        saves: (js.at(c, "saves").as_u64() ?? 0),
+        backups: (js.at(c, "backups").as_u64() ?? 0),
+        more: js.at(c, "more").as_bool() == .Some(true),
+        snapshot: js.at(c, "snapshot").as_bool() == .Some(true),
+    }
+}
+
+priv fn survey(env: worker.Env, facts: fragment.cell.registry.calls.WipeFacts, state: fragment.proto.wipe.WipeState) -> fragment.proto.wipe.Found needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let fragments: Vec<str> = []
+    let memberships: Vec<str> = []
+    let lists = 0u64
+    for (principal, _) in whom(facts) {
+        for (frag, role) in list(env, principal)? {
+            lists += 1
+            match role {
+                .None => {}
+                .Some(.Owner) => fragments.push(frag.clone()),
+                .Some(role) => memberships.push("$frag (${role.as_str()}, $principal)"),
+            }
+        }
+    }
+    // their agents' own computers, each as found, all asked at once
+    let computers: Vec<fragment.proto.wipe.ComputerFound> = []
+    // bounded: their agents are
+    let theirs: Vec<str> = seq.after(fragment.core.computer.which.computers_of(facts.identity, facts.agents), 1)
+    let views = worker.join_all(theirs, { c => try fragment.cell.computer.call<std.json.Value, fragment.cell.computer.calls.WipeView>(env, c, fragment.cell.computer.calls.WipeView {}) })
+    for (computer, c) in seq.zip(theirs, views) {
+        let c = c.clone()?
+        if holds_anything(c) {
+            computers.push(found_of(computer.clone(), c))
+        }
+    }
+    let computer = fragment.core.computer.which.default_computer_of(facts.identity)
+    let c = fragment.cell.computer.call<std.json.Value, fragment.cell.computer.calls.WipeView>(env, computer, fragment.cell.computer.calls.WipeView {})?
+    let ledger: std.json.Value = fragment.cell.routed.ask_object(env, "LEDGER", facts.identity, "wipe/view", js.obj([]))?
+    let vault: std.json.Value = fragment.cell.routed.ask_object(env, "VAULT", facts.identity, "wipe/view", js.obj([]))?
+    fragment.proto.wipe.Found {
+        sign_ins: facts.sign_ins,
+        keys: facts.keys,
+        sessions: facts.sessions,
+        pictures: facts.pictures.len(),
+        // a wiped person's agents are gone; their lists were read above
+        agents: if state == fragment.proto.wipe.WipeState.Wiped { [] } else { facts.agents.clone() },
+        fragments: fragment.core.wipe.listed(fragments),
+        memberships: fragment.core.wipe.listed(memberships),
+        computer: .Some(found_of(computer, c)),
+        computers,
+        ledger: js.at(ledger, "held").as_bool() == .Some(true),
+        vault: js.at(vault, "held").as_bool() == .Some(true),
+        lists,
+        orgs: facts.orgs.clone(),
+    }
+}

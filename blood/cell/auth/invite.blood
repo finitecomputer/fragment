@@ -1,0 +1,89 @@
+/// An invite asked first, where a fragment's sign-in begins
+/// (`/auth/fragment`, FIN-502). Someone invited to a fragment who opens its
+/// address, or the link its invite mailed them, is asked there to accept
+/// it, and then is on the page they asked for, signed in as a member: not
+/// told they have no access until they find the invite in the platform's
+/// list and open the fragment again. That holds when they opened it before
+/// the invite came, signed in there still: its refusal sends them here
+/// (auth.rs `refused_by_fragment`, FIN-1092).
+///
+/// The page is the platform's (decision R4: a fragment's page never grants
+/// anything), with a sharing page's protections (share.rs): unframed, a
+/// form token bound to the session and this fragment, buttons that arm a
+/// moment after it shows, and a POST from the platform's origin alone. Its
+/// yes and its no are the person's own answer to the invite, as `POST
+/// /api/invites/<name>/accept` and `decline` give them (the registry's
+/// `answer_invite`: decision 63, an invite waits for its person's yes).
+namespace fragment.cell.auth.invite
+
+/// The form purpose of a fragment's invite page: a token for one
+/// fragment's answers no other's invite.
+priv fn purpose(name: str) -> str {
+    "invite:$name"
+}
+
+/// "You're invited": who shared what, to view or to edit, as whom it will
+/// know them, and a yes that opens it beside a no that declines it.
+/// `waiting` is the invite as `GET /api/invites` names it (proto's
+/// `WaitingInvite`: registry/invites.rs `waiting_on`). Its form redirects
+/// on to the fragment's origin after a yes, so it has no forms-here rule.
+pub fn page(session: str, who: fragment.cell.routed.Signed, email: Option<str>, name: str, back: str, address: str, waiting: std.json.Value) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let title = (js.at(waiting, "title").as_str() ?? fragment.cell.share.label(name))
+    let may = if js.at(waiting, "role") == js.text("editor") { "edit" } else { "view" }
+    let from = (js.at(waiting, "from").as_str().map({ move f => "<b>${fragment.cell.auth.esc(f)}</b>" }) ?? "Someone")
+    let you = match email {
+        .Some(e) => fragment.cell.auth.esc(e),
+        .None => "<code>${fragment.cell.auth.esc(who.identity.id)}</code>",
+    }
+    let body = "<p>$from invited you to $may <b>${fragment.cell.auth.esc(title)}</b>.</p><form method=\"post\" action=\"/auth/fragment/invite?name=${fragment.cell.auth.esc(fragment.cell.auth.enc(name))}&amp;return=${fragment.cell.auth.esc(fragment.cell.auth.enc(back))}${fragment.cell.auth.esc(address)}\"><input type=\"hidden\" name=\"form\" value=\"${fragment.cell.auth.esc(fragment.core.form.issue(session, purpose(name), fragment.cell.js.now_ms()))}\"><footer class=\"answer\"><button class=\"quiet\" name=\"answer\" value=\"decline\" data-arm disabled>Decline</button><button name=\"answer\" value=\"accept\" data-arm disabled>Accept and open</button></footer></form><p class=\"hint\">Accepting makes you a member: it knows you as $you, and it is in your fragments.</p>"
+    fragment.cell.share.sheet_page(200, "You're invited", body, false)?
+}
+
+/// `POST /auth/fragment/invite?name=&return=`: the invite page's answer
+/// (`answer`: `accept` or `decline`). A yes makes them a member (the
+/// fragment claims it), then signs them in there as one, on to the page
+/// they asked for; a no declines it, then the platform's own page. An
+/// invite no longer waiting (taken back, answered in another tab, run out)
+/// says so, with the way on to the fragment as it stands for them now; one
+/// the fragment could not take (full, unreachable) keeps the invite and
+/// says why, to try again.
+pub fn answered(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (name, back) = fragment.cell.auth.fragment_asked(url)?
+    let (session, _, fields) = match fragment.cell.share.poster(req, env, url, cfg.platform(), purpose(name))? {
+        .Ok(posted) => posted,
+        .Err(page) => return page,
+    }
+    let yes = match fields.get_view("answer").map({ move x => x.clone() }) {
+        .Some("accept") => true,
+        .Some("decline") => false,
+        _ => fail fragment.cell.error.CellError.invalid("an invite's answer is accept or decline"),
+    }
+    let again = "/auth/fragment?name=${fragment.cell.auth.enc(name)}&return=${fragment.cell.auth.enc(back)}${fragment.cell.auth.address_query(cfg, url)}"
+    let answer = fragment.cell.registry.invites.AnswerInvite { by: fragment.cell.registry.calls.By.Session(session.clone()), acting_for: .None, fragment: name.clone(), yes }
+    let life = match (try fragment.cell.ask_registry<fragment.cell.registry.invites.InviteAnswered, fragment.cell.registry.invites.AnswerInvite>(env, answer)) {
+        .Ok(answered) => match yes {
+            true if answered.role.is_some() => (answered.life.clone() ?? fail fragment.cell.error.CellError.host("the registry's answer to an invite's yes named no life")),
+            false if answered.role.is_none() => return fragment.cell.auth.redirect("/", [])?.with_status(303),
+            _ => fail fragment.cell.error.CellError.host("the registry's answer to an invite's yes named no role, or one after a no"),
+        },
+        .Err(e) if e.code == fragment.proto.ErrorCode.NotFound => return unanswered(404, "This invite is gone", e.message(), again, fragment.cell.share.label(name))?,
+        .Err(e) => {
+            if e.code.status() >= 500 { fail e }
+            return unanswered(e.code.status(), "Not answered", e.message(), again, fragment.cell.share.label(name))?
+        }
+    }
+    // a member now (the fragment answered its claim with their role), of
+    // the life it claimed it in: minted for that life alone
+    // (`fragment_core::site_signin`)
+    let member = fragment.cell.registry.calls.Mint { token: .Some(session), key: .None, fragment: name.clone(), return_to: back, consent: fragment.cell.registry.calls.Consent.Member, embedder: .None, invite_first: false, life: .Some(life) }
+    let redeem = (fragment.cell.ask_registry<fragment.cell.registry.calls.Minted, fragment.cell.registry.calls.Mint>(env, member)?.redeem ?? fail fragment.cell.error.CellError.host("a member's mint answered no redemption"))
+    fragment.cell.auth.to_signin(env, cfg, url, name, redeem)?.with_status(303)
+}
+
+/// An answer that did not go through: why, in the platform's words, and
+/// the way on to the fragment (`again`: its sign-in, which asks again
+/// what it must).
+priv fn unanswered(status: u16, title: str, why: str, again: str, label: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = "<p>${fragment.cell.auth.esc(why)}</p><p><a href=\"${fragment.cell.auth.esc(again)}\">Continue to ${fragment.cell.auth.esc(label)}</a></p>"
+    fragment.cell.share.sheet_page(status, title, body, false)?
+}

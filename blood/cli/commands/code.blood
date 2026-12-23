@@ -1,0 +1,106 @@
+/// Their code: folders, deploys, and files read and written through the platform. Each command's flags and its help, which `clap` prints
+/// (`commands/all.blood` has the list), and what the CLI reads of them.
+namespace commands
+
+pub enum BlobCmd {
+    Put { name: str, file: str },
+}
+
+/// The command named, with what it was given.
+pub fn BlobCmd.read(of: (str, clap.Matches)) -> BlobCmd {
+    let (name, m) = of
+    match name {
+        "put" => .Put { name: m.text("name"), file: m.text("file") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+fn sync() -> clap.Command {
+    clap.command("sync", "Sync a local folder with the fragment's code.storage repo (default: bidirectional mirror)")
+        .arg(clap.word("name", ""))
+        .arg(clap.value("dir", "DIR", "").path().or("."))
+        .arg(clap.flag("watch", "Keep syncing continuously (OS events + live channel + sweeps)"))
+        .arg(clap.value("mode", "MODE", "push: local→repo only; pull: repo→local only (never deletes without --prune); mirror: bidirectional (default)"))
+        .arg(clap.flag("prune", "In pull mode, delete local files that were deleted remotely"))
+        .arg(clap.flag("live", "Pull what is live (the files served), not main: into the folder only, deletions included").not_with(["mode", "watch"]))
+        .arg(clap.flag("apply-mass-delete", "Allow a mass deletion to propagate (the guard refuses otherwise)"))
+}
+
+fn verify() -> clap.Command {
+    clap.command("verify", "Audit a folder against main, or confirm a Brain page on main and in search")
+        .arg(clap.word("name", ""))
+        .arg(clap.value("dir", "DIR", "").path().or("."))
+        .arg(clap.value("page", "PAGE", "Compare this Brain path with the same path under --dir (editor access)"))
+        .arg(clap.value("from", "FROM", "Compare with this file instead, as in fragment write --from").path().not_with(["dir"]).with(["page"]))
+}
+
+fn checkouts() -> clap.Command {
+    clap.command("checkouts", "Find local changes since the last sync under a folder. Reads only, offline")
+        .arg(clap.value("dir", "DIR", "").needed().path())
+}
+
+fn deploy() -> clap.Command {
+    clap.command("deploy", "Deploy: sync (if --dir), then move the `live` ref to main's tip. Prints the canonical URL. History is git history (`fragment drafts`)")
+        .arg(clap.word("name", ""))
+        .arg(clap.value("dir", "DIR", "").path())
+        .arg(clap.value("note", "NOTE", ""))
+}
+
+fn drafts() -> clap.Command {
+    clap.command("drafts", "List deploy history (commits of the `live` ref; newest is live)")
+        .arg(clap.word("name", ""))
+}
+
+fn rollback() -> clap.Command {
+    clap.command("rollback", "Roll `live` back to an earlier deploy (default: the one before live)")
+        .arg(clap.word("name", ""))
+        .arg(clap.value("to", "TO", "Deploy commit SHA to roll back to (see `fragment drafts`)"))
+}
+
+fn init() -> clap.Command {
+    clap.command("init", "Scaffold + create + deploy in one command; prints share link + webhook URL")
+        .arg(clap.word("name", "Fragment name (also the folder name, created in the current dir)"))
+        .arg(clap.value("template", "TEMPLATE", "Template name: todo (default) | blank | inbox | notes | calories | changelog | doc | slides | board (`fragment new --list`)"))
+        .arg(clap.value("title", "TITLE", "Display name (default: derived from the app's label, never the template's \"Blank\")"))
+}
+
+fn new_folder() -> clap.Command {
+    clap.command("new", "Scaffold a fragment folder from a template")
+        .arg(clap.maybe_word("dir", "Target directory (created if missing)").path())
+        .arg(clap.value("template", "TEMPLATE", "Template name: todo (default) | blank | inbox | notes | calories | changelog | doc | slides | board (`fragment new --list`)"))
+        .arg(clap.flag("list", "List available templates"))
+}
+
+fn read() -> clap.Command {
+    clap.command("read", "Print one file at main through the platform (no folder, no git), as its viewers may: what an agent reads of a fragment shared with it")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("path", "The repo path, relative (`garden/wiki/launch.md`)"))
+}
+
+fn write() -> clap.Command {
+    clap.command("write", "Write text files to main through the platform (no folder synced, no git): one from --text or --from, or several from --dir in one commit that lands whole or not at all. What an agent on a computer uses. `fragment deploy` puts it live")
+        .arg(clap.word("name", ""))
+        .arg(clap.words("paths", "The repo paths, relative (`site/index.html`, `garden/raw/note.md`): one with --text or --from, at most 16 with --dir").needed())
+        .arg(clap.value("from", "FROM", "Its text from a file, or `-` for stdin").path().not_with(["text", "dir"]))
+        .arg(clap.value("text", "TEXT", "Its text").not_with(["dir"]))
+        .arg(clap.value("dir", "DIR", "Several files in one commit: each path's file under this folder").path())
+        .arg(clap.value("message", "MESSAGE", "The commit's message"))
+}
+
+fn offload() -> clap.Command {
+    clap.command("offload", "Move a file or folder off this disk into a members-only fragment you edit: copied, read back and checked, and only then removed here, a note (`<name>.offloaded.md`) left in its place. `--back` brings it back from that note, checked; the fragment keeps its copy")
+        .arg(clap.word("path", "The file or folder to move; with --back, its note (or where it was)").path())
+        .arg(clap.value("into", "INTO", "The fragment it goes into").not_with(["back"]).needed_without(["back"]))
+        .arg(clap.flag("back", "Bring it back from its note"))
+}
+
+fn blob() -> clap.Command {
+    clap.command("blob", "A fragment's blobs: bytes by their hash, which its pages read at `__blob/<sha256>` (viewers and up)")
+        .sub(blob_put())
+}
+
+fn blob_put() -> clap.Command {
+    clap.command("put", "Upload a file as a blob (editors; typed by its extension); prints its sha256. A blob nothing names is deleted after a week")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("file", "").path())
+}

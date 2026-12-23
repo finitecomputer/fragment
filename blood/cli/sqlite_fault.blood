@@ -1,0 +1,55 @@
+/// `rusqlite::Error` as anyhow tells it: its own words, then its source's,
+/// SQLite's code and what `sqlite3_errstr` says of it.
+namespace fcli
+
+impl Fault for rusqlite.Error {
+    fn fault(e: rusqlite.Error) -> fcli.Error {
+        if e.is_sqlite() {
+            return oops("Error code ${e.extended_code}: ${sqlite_words(e.extended_code)}").context(e.says)
+        }
+        // a text column that is no UTF-8 (`Error::Utf8Error`): its source is
+        // the same words without the column
+        if e.says.contains("utf-8") && base.split_once(e.says, " at index ") is .Some((cause, _)) {
+            return oops(cause).context(e.says)
+        }
+        oops(e.says)
+    }
+}
+
+/// `sqlite3_errstr`: a few whole codes, else the last byte's words.
+fn sqlite_words(code: i32) -> str {
+    match code {
+        516 => return "abort due to ROLLBACK",
+        100 => return "another row available",
+        101 => return "no more rows available",
+        _ => {}
+    }
+    match code & 0xff {
+        0 => "not an error",
+        1 => "SQL logic error",
+        3 => "access permission denied",
+        4 => "query aborted",
+        5 => "database is locked",
+        6 => "database table is locked",
+        7 => "out of memory",
+        8 => "attempt to write a readonly database",
+        9 => "interrupted",
+        10 => "disk I/O error",
+        11 => "database disk image is malformed",
+        12 => "unknown operation",
+        13 => "database or disk is full",
+        14 => "unable to open database file",
+        15 => "locking protocol",
+        17 => "database schema has changed",
+        18 => "string or blob too big",
+        19 => "constraint failed",
+        20 => "datatype mismatch",
+        21 => "bad parameter or other API misuse",
+        23 => "authorization denied",
+        25 => "column index out of range",
+        26 => "file is not a database",
+        27 => "notification message",
+        28 => "warning message",
+        _ => "unknown error",
+    }
+}

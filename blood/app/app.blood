@@ -1,0 +1,102 @@
+/// An app is one exported function that hands its operations to `serve`:
+///
+///     @export("app")
+///     pub fn main() needs { app.Host } {
+///         app.serve({ mut ops =>
+///             ops.start(start)
+///             ops.mutation("add", add)
+///             ops.query("list", list)
+///         })
+///     }
+///
+/// and an operation is a function from its input to its answer, both types
+/// of the app's own with JSON:
+///
+///     fn add(input: Add, call: app.Call) -> Made needs { app.Host } fails { base.Oops } { … }
+///
+/// The list is walked once to say which operations there are, and once a
+/// call to run the one asked for. Nothing is kept from call to call but what
+/// the app stored: each starts with the memory the module starts with.
+namespace app
+
+/// Who calls, and what a mutation asks for once it commits.
+@derive(Shape)
+pub struct Call {
+    /// The caller: an identity, an anonymous visitor, or the fragment itself.
+    /// An agent acting for someone: them, the agent in `agent`.
+    pub principal: str,
+    pub agent: Option<str>,
+    pub role: str,
+}
+
+/// An app's operations, as `serve` walks them.
+pub struct Ops {
+    priv ask: u32,
+    priv name: str,
+    priv found: bool,
+}
+
+pub fn serve(list: |mut Ops| -> () from {}) needs { Host } {
+    let ask = Host.ask()
+    let ops = Ops { ask, name: if ask == ASK_RUN { taken_text(Host.asked(WHAT_NAME)) } else { "" }, found: false }
+    list(mut ops)
+}
+
+/// Whether to run `name` now; while they are asked for, names it.
+fn Ops.runs(mut ops: Ops, name: str, kind: u32) -> bool needs { Host } {
+    if ops.ask == ASK_NAMES { Host.named(name, kind) }
+    if ops.ask != ASK_RUN || ops.found || ops.name != name { return false }
+    ops.found = true
+    true
+}
+
+/// What the app does as it starts, before any call: makes its tables.
+pub fn Ops.start(mut ops: Ops, run: || -> Result<(), base.Oops> from {}) needs { Host } {
+    if ops.ask != ASK_START { return }
+    if run() is .Err(e) { Host.refuse(e.says) }
+}
+
+/// An operation that writes: its SQL and all it asks of `call` commit
+/// together, or not at all. It may not wait.
+pub fn Ops.mutation<I: Shape, O: Shape>(mut ops: Ops, name: str, run: |I, Call| -> Result<O, base.Oops> from {}) needs { Host } {
+    if !ops.runs(name, MUTATION) { return }
+    ops.answer<I, O>(run)
+}
+
+/// An operation that reads: it may wait for the fragment's files and search.
+pub fn Ops.query<I: Shape, O: Shape>(mut ops: Ops, name: str, run: |I, Call| -> Result<O, base.Oops> from {}) needs { Host } {
+    if !ops.runs(name, QUERY) { return }
+    ops.answer<I, O>(run)
+}
+
+priv fn Ops.answer<I: Shape, O: Shape>(_: Ops, run: |I, Call| -> Result<O, base.Oops> from {}) needs { Host } {
+    let input = read_of<I>(Host.asked(WHAT_INPUT)) catch { e => return refused("the input: ", e) }
+    let call = caller() catch { e => return refused("the caller: ", e) }
+    match run(input, call) {
+        .Ok(answer) => answered(json(answer)),
+        .Err(e) => refused("", e),
+    }
+}
+
+@inline(never)
+priv fn caller() -> Call needs { Host } fails { base.Oops } { read_of<Call>(Host.asked(WHAT_CALLER))? }
+
+@inline(never)
+fn answered(json: str) needs { Host } { Host.answer(json) }
+
+/// Refuses the call, `before` saying what of it.
+@inline(never)
+fn refused(before: str, e: base.Oops) needs { Host } { Host.refuse("$before${e.says}") }
+
+/// Appends a record to a channel declared in fragment.json, once the
+/// mutation commits.
+pub fn Call.publish<T: Shape>(_: Call, channel: str, body: T, kind: str = "message") needs { Host } fails { base.Oops } {
+    let args = "[${json(channel)},${json(body)},${json(kind)}]"
+    let _ = text_of(Host.call("publish", args))?
+}
+
+/// A web push to the subscriptions tagged `who` ("*": all), sent once the
+/// mutation commits: `{title, body, tag, url}`, for the service worker.
+pub fn Call.push<T: Shape>(_: Call, who: str, payload: T) needs { Host } fails { base.Oops } {
+    let _ = text_of(Host.call("push", "[${json(who)},${json(payload)}]"))?
+}

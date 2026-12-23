@@ -1,0 +1,121 @@
+namespace fragment.core.computer.clean
+
+priv const DAY: i64 = CLEAN_AGE_MS_MIN
+
+priv fn head(epoch: u64, ck: Option<(u64, u64, u8)>) -> fragment.core.computer.fpac.Head {
+    fragment.core.computer.fpac.Head { epoch, checkpoint: ck.map({ move pair => let (e, s, sum) = pair; fragment.core.computer.fpac.CheckpointRef { epoch: e, seq: s, sum: [sum; 32] } }), clean: true }
+}
+
+/// A checkpoint `e<epoch>/c<seq>` covering its chain to `end`, naming
+/// `pages` (epoch, seq, page) and `segments` (epoch, seq).
+priv fn checkpoint(epoch: u64, n: u64, end: (u64, u64), pages: [(u64, u64, u32)], segments: [(u64, u64)]) -> fpac_format.Checkpoint {
+    fpac_format.Checkpoint {
+        epoch,
+        seq: n,
+        end: fpac_format.Link { epoch: end.0, seq: end.1, sum: [0; 32] },
+        volume_bytes: 1 << 30,
+        pack: .None,
+        crash_pack: .None,
+        pages: seq.map(pages, { pair => let (e, s, p) = pair; fpac_format.PageRef { page: p, epoch: e, seq: s, sum: [0; 32] } }),
+        boot_pages: [],
+        segments: seq.map(segments, { pair => let (e, s) = pair; (fpac_format.SegId { epoch: e, seq: s }, [0; 32]) }),
+    }
+}
+
+/// Goal: a pass keeps the head's checkpoint and the two before it, as
+/// FPAC's cleaner does, and the checkpoint of the head a start falls
+/// back to however old it is, each the head's own sum named; a later
+/// life's checkpoint is no head's, not one to keep. Method: a listing
+/// of three lives' checkpoints.
+test "a pass keeps three checkpoints and the fall backs" {
+    let names = ["e5/c1", "e5/c2", "e6/c1", "e7/c3", "e7/c4", "e7/c5", "e8/c1", "e7/s9", "e07/c6", "e7/c6x"]
+    let (h, b) = (head(7, .Some((7, 5, 1))), head(6, .Some((6, 1, 2))))
+    let three = kept(h, .Some(b), names)?
+    let named: Vec<(str, Option<u8>)> = three.map({ k => (k.name.clone(), k.sum.map({ move s => s[0] })) })
+    assert named == [("e7/c3", .None), ("e7/c4", .None), ("e7/c5", .Some(1)), ("e6/c1", .Some(2))] // three up to the head's, and back's
+    // its back among the three: kept once
+    let among = kept(head(7, .Some((7, 5, 1))), .Some(head(7, .Some((7, 4, 3)))), names)?
+    assert among.map({ k => (k.name.clone(), k.sum.map({ move s => s[0] })) }) == [("e7/c3", .None), ("e7/c4", .Some(3)), ("e7/c5", .Some(1))]
+    // a head that opened from an older life's checkpoint keeps up to that one
+    let older = kept(head(9, .Some((7, 4, 3))), .None, names)?
+    assert older.map({ k => k.name.clone() }) == ["e6/c1", "e7/c3", "e7/c4"]
+}
+
+/// Valid and invalid: a pass deletes only well within its turn; at its
+/// end, past it, or with a turn that is none, it deletes nothing.
+test "a pass deletes only well within its turn" {
+    let until = 1_000_000
+    assert may_delete(until - fragment.core.computer.limits.STORED_CLEAN_MS, until)
+    assert may_delete(until - TURN_LEFT_MS_MIN - 1, until)
+    assert !may_delete(until - TURN_LEFT_MS_MIN, until)
+    assert !may_delete(until, until)
+    assert !may_delete(until + 1, until)
+    assert !may_delete(0, i64.MIN)
+}
+
+/// Valid and invalid: a checkpoint reads back from the object its name
+/// says, and not from another's (misfiled), nor from bytes that are none.
+test "a checkpoint reads only as the one its name says" {
+    let body = fpac_format.encode_checkpoint(checkpoint(7, 3, (7, 30), [(7, 3, 0)], [(6, 1)]))
+    let read = read_checkpoint("e7/c3", body)?
+    assert (read.epoch, read.seq, read.pages.len()) == (7, 3, 1)
+    assert base.refusal((try read_checkpoint("e7/c4", body))).says == "it says it is e7/c3"
+    assert (try read_checkpoint("e7/c3", b"not a checkpoint")).is_err()
+}
+
+/// Invalid: a pass plans nothing from a head or a back with no
+/// checkpoint (a first life's: nothing to plan from), or with a kept
+/// checkpoint missing from its listing.
+test "a pass without its checkpoints plans nothing" {
+    let names = ["e7/c5", "e6/c1"]
+    assert base.refusal((try kept(head(7, .None), .None, names))) == Skip.NoCheckpoint
+    assert base.refusal((try kept(head(7, .Some((7, 5, 1))), .Some(head(6, .None)), names))) == Skip.NoCheckpoint
+    assert base.refusal((try kept(head(7, .Some((7, 6, 1))), .None, names))) == Skip.Unlisted("e7/c6")
+    assert base.refusal((try kept(head(7, .Some((7, 5, 1))), .Some(head(5, .Some((5, 2, 2)))), names))) == Skip.Unlisted("e5/c2")
+}
+
+priv fn life6(seq: u64) -> fpac_format.Checkpoint {
+    checkpoint(6, seq, (6, 10 * seq), [(6, seq, 0)], [(6, 1), (5, 3)])
+}
+
+/// Goal (the reason back is kept): a life that checkpointed four times
+/// pushes the head it falls back to out of FPAC's three; its checkpoint,
+/// what that names, and every object of its life are still kept, so a
+/// start that falls back to it opens. What no kept checkpoint names, of
+/// a life before both heads and a day old, goes; a young one stays;
+/// what is not FPAC's stays; at most `DELETES_MAX` a pass. Method: a
+/// disk of lives 4, 5 and 6, the head life 6's fourth checkpoint, back
+/// life 5's.
+test "a plan keeps what a fall back opens" {
+    let (h, b) = (head(6, .Some((6, 4, 1))), head(5, .Some((5, 2, 2))))
+    let back = checkpoint(5, 2, (5, 4), [(4, 1, 0), (5, 2, 1)], [(4, 2), (5, 3), (5, 4)])
+    let read = [life6(2), life6(3), life6(4), back]
+    let objects: Vec<(str, i64)> = [
+        ("e4/c1", DAY),   // an older life's checkpoint: no head's
+        ("e4/m1-0", DAY), // named by back's checkpoint: kept
+        ("e4/s2", DAY),   // named by back's: kept
+        ("e4/s3", DAY),   // named by none: deleted
+        ("e4/s4", 1),     // named by none, too young: kept
+        ("e5/c1", DAY),   // back's life, before back's checkpoint: kept (its life)
+        ("e5/s9", DAY),   // back's life, past its end: a replay reads it
+        ("e6/c1", DAY),   // the head's life: kept
+        ("fs/x", DAY),    // not FPAC's: kept
+    ]
+    let planned = plan(h, .Some(b), .None, read, objects, DAY)
+    planned.sort()
+    assert planned == ["e4/c1", "e4/s3"]
+    // without back, its life goes too: what back is kept for
+    let without = plan(h, .None, .None, read[..3], objects, DAY)
+    assert without.contains("e5/c1") && without.contains("e4/s2") // {without:?}
+    // a life whose writes are not all charged yet keeps all it holds,
+    // however old, until its count settles it (the coordinator, 12-02:
+    // a late write survives a pass until it is charged)
+    let unsettled = plan(h, .Some(b), .Some(3), read, objects, DAY)
+    assert unsettled == [] // life 4 not settled: kept whole
+    let settled = plan(h, .Some(b), .Some(4), read, objects, DAY)
+    settled.sort()
+    assert settled == ["e4/c1", "e4/s3"] // settled: as before
+    // bounded
+    let many: Vec<(str, i64)> = seq.range(1, DELETES_MAX + 6).map({ s => ("e3/s$s", DAY) })
+    assert plan(h, .Some(b), .None, read, many, DAY).len() == DELETES_MAX
+}

@@ -1,0 +1,6 @@
+/// Files this module carries, copied by the drafter (`r2b`); the file named
+/// beside each is the one to edit.
+namespace fragment.core.address
+
+// crates/core/migrations/registry/0007_public_addresses.sql
+priv const EMBED_0007_PUBLIC_ADDRESSES_SQL: str = "-- A public origin belongs to one app identity forever, even after it\n-- ends. No person or credential is stored here. One address per app.\nCREATE TABLE public_addresses (\n  label TEXT PRIMARY KEY,\n  fragment TEXT NOT NULL,\n  npub TEXT NOT NULL UNIQUE\n);\n"

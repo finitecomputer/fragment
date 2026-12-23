@@ -1,0 +1,40 @@
+/// A whole run as `xtask dev` and the box run it, on a stand-in celld:
+/// started, watched until it ends (`watch.until_end`), and its end said. For
+/// watch_tests' `a run lasts until its node ends or a stop is asked for`.
+namespace fragment.devstack.programs.until_end
+
+/// Runs the celld in `dir`/bin until it ends or Ctrl-C comes. It says
+/// `ready; ` once the node serves, then how the run ended.
+pub fn runs(dir: str) needs { task.All } {
+    let stack = fragment.devstack.Stack.new()
+    scope {
+        let work = fork { stack.run() }
+        let interrupt = base.sure((try fragment.devstack.signals.outlive_interrupt(stack)), "outlived")
+        let tools = fragment.devstack.celld.CelldTools { celld: paths.join(dir, "bin/celld"), esbuild: paths.join(dir, "bin/esbuild"), engine: .None, settings: [] }
+        let opts = fragment.devstack.NodeOptions { project: dir.clone(), listener: base.sure((try fragment.devstack.hold_port(0)), "a port"), log_dir: paths.join(dir, "logs"), own_group: true }
+        let begun = try fragment.devstack.celld.start(stack, tools, opts)
+        opts.free()
+        match move begun {
+            .Err(e) => base.broken<()>("the node starts: $e"),
+            .Ok((node, _)) => {
+                os.line("ready; ${node.log}")
+                let openbao = Vec.new_linear<fragment.devstack.openbao.OpenBao>()
+                let ended = try fragment.devstack.watch.until_end(stack, move node, openbao, mut interrupt)
+                Vec.drain_with(move openbao, { move bao => bao.free() })
+                match ended {
+                    .Err(e) => os.line("no end: $e"),
+                    .Ok(end) => {
+                        os.line(end.line())
+                        os.line(match (try end.result()) {
+                            .Ok(_) => "a stop asked for",
+                            .Err(e) => "$e",
+                        })
+                    }
+                }
+            }
+        }
+        stack.close()
+        std.tasks.Task.join_ok(move work)
+    }
+    stack.free()
+}

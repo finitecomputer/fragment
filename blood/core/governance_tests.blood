@@ -1,0 +1,81 @@
+namespace fragment.core.governance
+
+priv const T: i64 = 1_790_812_800_000
+priv const NONE_YET: Now = Now { people: 0, admins: 0, offerer_stands: true }
+
+/// Valid: an accepted admin offers, withdraws, steps others down.
+test "accepted admin controls" {
+    assert (try may_offer(.Some(Grounds.Admin), 1, 1, 0)) == .Ok(Grounds.Admin)
+    assert (try grounds_hold(Grounds.Admin, Now { people: 1, admins: 1, offerer_stands: true })).is_ok()
+    assert (try steps_down(true, 2)) == .Ok(true)
+    assert (try steps_down(false, 1)) == .Ok(false) // no admin to step down: nothing changes
+    assert Standing.of(.Some("withdrawn"), T + OFFER_TTL_MS, T) == .Some(Standing.Withdrawn)
+}
+
+/// Invalid: a billing admin, a seat, a stranger hold no content power;
+/// who pays names only the first, an operator recovers only an org
+/// with no admin; the last admin stays; offers lapse with their grounds.
+test "billing admin has no content power" {
+    assert (try may_offer(.None, 0, 0, 0)) == .Err(Refusal.NotAdmin)
+    assert (try may_offer(.None, 3, 3, 0)) == .Err(Refusal.NotAdmin)
+    assert (try may_offer(.Some(Grounds.Payer), 0, 0, 0)) == .Ok(Grounds.Payer) // the first
+    assert (try may_offer(.Some(Grounds.Payer), 1, 1, 0)) == .Err(Refusal.HasAdmins)
+    assert (try may_offer(.Some(Grounds.Payer), 2, 0, 0)) == .Err(Refusal.HasAdmins) // a sole admin wiped: an operator's to recover, not who pays
+    assert (try may_offer(.Some(Grounds.Operator), 2, 0, ADMINS_MAX)) == .Ok(Grounds.Operator) // a recovery is never capped by waiting offers
+    assert (try may_offer(.Some(Grounds.Operator), 1, 1, 0)) == .Err(Refusal.HasAdmins)
+    assert (try may_offer(.Some(Grounds.Admin), ADMINS_MAX - 1, ADMINS_MAX - 1, 1)) == .Err(Refusal.AdminsFull)
+    assert (try steps_down(true, 1)) == .Err(Refusal.LastAdmin)
+    // who pays offered many "firsts": once one is accepted, the rest lapse
+    assert (try grounds_hold(Grounds.Payer, NONE_YET)).is_ok()
+    assert base.refusal((try grounds_hold(Grounds.Payer, Now { people: 1, admins: 1, offerer_stands: true }))) == Refusal.Lapsed(Grounds.Payer)
+    assert base.refusal((try grounds_hold(Grounds.Payer, Now { offerer_stands: false, ..NONE_YET }))) == Refusal.Lapsed(Grounds.Payer) // who paid no more
+    // an admin who made it and stepped down: it lapses with them
+    assert base.refusal((try grounds_hold(Grounds.Admin, Now { people: 2, admins: 1, offerer_stands: false }))) == Refusal.Lapsed(Grounds.Admin)
+    assert base.refusal((try grounds_hold(Grounds.Operator, Now { people: 2, admins: 1, offerer_stands: true }))) == Refusal.Lapsed(Grounds.Operator)
+    for r in [Refusal.NotAdmin, Refusal.HasAdmins, Refusal.LastAdmin, Refusal.NotIn, Refusal.Ended, Refusal.Lapsed(Grounds.Admin)] {
+        assert !r.message().is_empty() && r.code().status() >= 400
+    }
+}
+
+/// Replay: one answer, again as the first; the other is a conflict; an
+/// offer withdrawn or expired takes none.
+test "role answer conflict" {
+    assert (try answer(Standing.Waiting, Answer.Accepted)) == .Ok(true)
+    assert (try answer(Standing.Answered(Answer.Accepted), Answer.Accepted)) == .Ok(false)
+    assert (try answer(Standing.Answered(Answer.Accepted), Answer.Declined)) == .Err(Refusal.Answered(Answer.Accepted))
+    assert (try answer(Standing.Answered(Answer.Declined), Answer.Accepted)) == .Err(Refusal.Answered(Answer.Declined))
+    assert (try answer(Standing.Withdrawn, Answer.Accepted)) == .Err(Refusal.Ended)
+    assert (try answer(Standing.Expired, Answer.Declined)) == .Err(Refusal.Ended)
+    assert Refusal.Answered(Answer.Declined).code().status() == 409
+    for g in [Grounds.Admin, Grounds.Payer, Grounds.Operator] {
+        assert Grounds.parse(g.as_str()) == .Some(g)
+    }
+}
+
+/// R1: once someone accepts the first admin's place, who pays's other
+/// "firsts" lapse, and an operator's recovery lapses once an admin is
+/// there; an admin's lapses with its maker. A lapsed offer takes no
+/// answer.
+test "a lapsed offer is never waiting" {
+    let after_first = Now { people: 1, admins: 1, offerer_stands: true }
+    assert lapses(Grounds.Payer, after_first)
+    assert lapses(Grounds.Operator, after_first)
+    assert !lapses(Grounds.Admin, after_first)
+    assert lapses(Grounds.Admin, Now { offerer_stands: false, ..after_first })
+    assert !lapses(Grounds.Payer, NONE_YET)
+    assert !lapses(Grounds.Operator, Now { people: 2, admins: 0, offerer_stands: true })
+    assert (try answer(Standing.Lapsed, Answer.Accepted)) == .Err(Refusal.Ended)
+    assert Standing.of(.Some("lapsed"), T + OFFER_TTL_MS, T) == .Some(Standing.Lapsed)
+}
+
+/// An offer's standing is its stored row read at a later time: waiting
+/// until it expires, and expired after, unanswered (the row is all a
+/// restart keeps of it).
+test "an offer expires by its row" {
+    let expires = T + OFFER_TTL_MS
+    assert Standing.of(.None, expires, T) == .Some(Standing.Waiting)
+    assert Standing.of(.None, expires, expires - 1) == .Some(Standing.Waiting)
+    assert Standing.of(.None, expires, expires) == .Some(Standing.Expired)
+    assert Standing.of(.Some("accepted"), expires, expires + 1) == .Some(Standing.Answered(Answer.Accepted)) // an answer outlives its expiry
+    assert Standing.of(.Some("maybe"), expires, T) == .None
+}

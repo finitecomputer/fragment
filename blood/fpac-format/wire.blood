@@ -1,0 +1,63 @@
+/// Integers little-endian and fixed-width, written and read in order.
+namespace fpac_format.wire
+
+pub struct W { pub out: Vec<u8> }
+
+pub fn W.with_capacity(n: u64) -> W {
+    W { out: Vec.with_capacity(n) }
+}
+pub fn W.u32(mut me: W, x: u32) {
+    me.out.push_u32_le(x)
+}
+pub fn W.u64(mut me: W, x: u64) {
+    me.out.push_u64_le(x)
+}
+pub fn W.bytes(mut me: W, b: [u8]) {
+    me.out.push_bytes(b)
+}
+pub fn W.seal(mut me: W) {
+    let s = fpac_format.sha256(me.out)
+    me.out.push_bytes(s)
+}
+
+pub struct R {
+    pub b: [u8],
+    pub at: u64,
+    pub what: str,
+}
+
+pub fn R.take(mut me: R, n: u64) -> [u8] from { me } fails { fpac_format.FormatError } {
+    if me.b.len() - me.at < n {
+        fail fpac_format.FormatError.Short { what: me.what.clone(), need: me.at + n, got: me.b.len() }
+    }
+    let at = me.at
+    me.at += n
+    me.b[at..at + n]
+}
+pub fn R.u32(mut me: R) -> u32 fails { fpac_format.FormatError } {
+    std.bytes.load_u32_le(me.take(4)?, 0)
+}
+pub fn R.u64(mut me: R) -> u64 fails { fpac_format.FormatError } {
+    std.bytes.load_u64_le(me.take(8)?, 0)
+}
+pub fn R.sum(mut me: R) -> [u8; 32] fails { fpac_format.FormatError } {
+    let sum = [0u8; 32]
+    std.slice.copy_bytes(mut sum, me.take(32)?)
+    sum
+}
+pub fn R.magic(mut me: R, m: [u8; 8], version: u32) fails { fpac_format.FormatError } {
+    if me.take(8)? != m {
+        fail fpac_format.FormatError.Magic(me.what.clone())
+    }
+    let v = me.u32()?
+    if v != version {
+        fail fpac_format.FormatError.Version(me.what.clone(), v)
+    }
+}
+/// The header's own checksum: the SHA-256 of everything read so far.
+pub fn R.sealed(mut me: R) fails { fpac_format.FormatError } {
+    let want = fpac_format.sha256(me.b[..me.at])
+    if me.sum()? != want {
+        fail fpac_format.FormatError.Sum(me.what.clone())
+    }
+}

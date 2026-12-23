@@ -1,0 +1,89 @@
+namespace fragment.cli.search
+
+test "a question is checked as it is named" {
+    let a = across("ferry", ["notes--k3x9"], .Some(5), .Some(fragment.proto.search.Mode.Lexical), ["kind=chat"], .None, .None)?
+    assert js.same(js.of(a), js.obj([
+        ("q", js.text("ferry")),
+        ("in", js.list([js.text("notes--k3x9")])),
+        ("limit", js.of(5u64)),
+        ("mode", js.text("lexical")),
+        ("fields", js.obj([("kind", js.text("chat"))])),
+    ]))
+    assert "${base.refusal((try across("x", [], .None, .None, ["kind"], .None, .None)))}".contains("name=value")
+    assert "${base.refusal((try across("x", [], .None, .None, ["kind=a", "kind=b"], .None, .None)))}".contains("twice")
+    assert across("x", [], .None, .None, [], .None, .None)?.mode == fragment.proto.search.Mode.Hybrid
+}
+
+/// Goal: the shared search tool's arguments, with `in`, are the route's
+/// question as they are.
+test "the tools arguments are the routes question" {
+    assert js.same(js.at(js.at(fragment.core.tools.search(fragment.core.tools.SearchIn.Served), "inputSchema"), "required"), js.list([js.text("q")]))
+    let args = js.obj([
+        ("q", js.text("ferry")),
+        ("in", js.list([js.text("notes--k3x9")])),
+        ("mode", js.text("semantic")),
+        ("limit", js.of(3u64)),
+    ])
+    assert (try js.read<fragment.proto.search.Across>(args)).is_ok()
+}
+
+/// Goal (Alex's review of #848): an agent acting for someone searches
+/// as them, so each fragment caps it by their role: the question names
+/// `for`; one acting for no one, or a key, names none.
+test "an agent acting for someone searches as them" {
+    provide { fcli.Host } {
+        let seen: std.sync.Mutex<Vec<Option<str>>> = std.sync.Mutex.new([])
+        defer { let _ = seen.into_inner() }
+        let host = fragment.fakes.http.Server.start(0)?
+        defer { host.free() }
+        scope {
+            let served = fork { host.serves({ r => answers(seen, r) }) }
+            defer { host.stop(); std.tasks.Task.join_ok(move served) }
+            let for_paul = fragment.cli.api.Client.new(host.url, fragment.cli.api.Signer.Agent(fragment.cli.api.AgentMode { agent: "juniper--k3x9", acting_for: .Some("id:paul") }))
+            let alone = fragment.cli.api.Client.new(host.url, fragment.cli.api.Signer.Agent(fragment.cli.api.AgentMode { agent: "juniper--k3x9", acting_for: .None }))
+            let key = fragment.cli.api.Client.new(host.url, fragment.cli.auth.fixed(7))
+            let answer = search(for_paul, across("ferry", ["notes--k3x9"], .None, .None, [], .None, .None)?)?
+            assert answer.fragments[0].state == fragment.proto.search.Reached.Denied
+            let _ = search(alone, across("ferry", ["notes--k3x9"], .None, .None, [], .None, .None)?)?
+            let _ = search(key, across("ferry", ["notes--k3x9"], .None, .None, [], .None, .None)?)?
+            assert seen.with({ mut s => s.clone() }) == [.Some("id:paul"), .None, .None]
+        }
+    }
+}
+
+/// A search that reached one fragment, and was denied there; whom it was
+/// asked for goes into `seen`.
+priv fn answers(seen: std.sync.Mutex<Vec<Option<str>>>, r: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let whom = seq.find_map(r.pairs, { pair => if pair.0 == "for" { .Some(pair.1.clone()) } else { .None } })
+    seen.with({ mut s => s.push(whom.clone()) })
+    fragment.fakes.http.Response.json(200, js.obj([
+        ("results", js.list([])),
+        ("fragments", js.list([js.obj([("name", js.text("notes--k3x9")), ("state", js.text("denied"))])])),
+        ("semantic", js.text("on")),
+    ]))
+}
+
+priv fn row(name: str, kind: fragment.proto.FragmentKind, archived: bool) -> fragment.proto.ListedFragment {
+    let f = base.sure((try js.read<fragment.proto.ListedFragment>(js.obj([("name", js.text(name)), ("role", js.text("owner"))]))), "a row")
+    f.kind = kind
+    f.role = fragment.proto.Role.Owner
+    f.archived = archived
+    f
+}
+
+test "all is your brains and archive by name" {
+    let list = fragment.proto.FragmentList {
+        fragments: [
+            row("zeta--k3x9", fragment.proto.FragmentKind.Brain, false),
+            row("chat--k3x9", fragment.proto.FragmentKind.Chat, false),
+            row("archive--k3x9", fragment.proto.FragmentKind.Sessions, false),
+            row("old--k3x9", fragment.proto.FragmentKind.Brain, true),
+            row("todo--k3x9", fragment.proto.FragmentKind.App, false),
+        ],
+        limits: .None,
+    }
+    assert all(list) == (["archive--k3x9", "zeta--k3x9"], 0)
+    let many = fragment.proto.FragmentList { fragments: seq.map(seq.range(0, fragment.proto.search.IN_MAX + 3), { i => row("b${base.fmt(i, "02")}--k3x9", fragment.proto.FragmentKind.Brain, false) }), limits: .None }
+    let (names, left) = all(many)
+    assert names.len() == fragment.proto.search.IN_MAX && left == 3 && names[0] == "b00--k3x9"
+}

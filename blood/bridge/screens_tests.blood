@@ -1,0 +1,51 @@
+namespace fragment.bridge.screens
+
+/// Valid: each agent's display and files, by agent.
+test "a file names each agents screen" {
+    let f = b"{\"screens\": [\n            {\"agent\": \"juniper--k3x9\", \"rfb\": \"unix:/d/juniper--k3x9/bot-desktop/rfb.sock\", \"lease\": \"/d/juniper--k3x9/bot-desktop/lease.json\", \"activity\": \"/d/juniper--k3x9/bot-desktop/activity\"},\n            {\"agent\": \"fred--k3x9\", \"rfb\": \"tcp:127.0.0.1:5901\"}\n        ]}"
+    let s = parse(f)?
+    assert s.len() == 2
+    assert base.must(s.get("juniper--k3x9"), "it is there").rfb == fragment.bridge.screen.Target.Unix("/d/juniper--k3x9/bot-desktop/rfb.sock")
+    assert base.must(s.get("juniper--k3x9"), "it is there").lease == .Some("/d/juniper--k3x9/bot-desktop/lease.json")
+    assert (base.must(s.get("fred--k3x9"), "it is there").lease.clone(), base.must(s.get("fred--k3x9"), "it is there").activity.clone()) == (.None, .None) // a display alone: Take over is the screen's own
+    assert parse(b"{\"screens\": []}")?.is_empty()
+}
+
+/// Invalid: anything but whole entries for well-named agents, each once.
+test "a file that is no screens is refused" {
+    let bads: [[u8]] = [
+        b"{\"screens\": [{\"agent\": \"juniper--k3x9\", \"rfb\": \"/no/scheme\"}]}",
+        b"{\"screens\": [{\"agent\": \"Juniper Paul\", \"rfb\": \"unix:/a\"}]}",
+        b"{\"screens\": [{\"agent\": \"juniper--k3x9\", \"rfb\": \"unix:/a\", \"lease\": \"relative/lease.json\"}]}",
+        b"{\"screens\": [{\"agent\": \"juniper--k3x9\", \"rfb\": \"unix:/a\"}, {\"agent\": \"juniper--k3x9\", \"rfb\": \"unix:/b\"}]}",
+        b"{\"screens\": [{\"agent\": \"juniper--k3x9\", \"rfb\": \"unix:/a\", \"colour\": \"red\"}]}",
+        b"{\"agents\": []}",
+        b"{",
+    ]
+    for bad in bads {
+        assert (try parse(bad)).is_err() // {}
+    }
+    let many: Vec<str> = [n for n in 0..=fragment.bridge.limits.AGENTS_MAX].map({ i => "{\"agent\": \"a$i--k3x9\", \"rfb\": \"unix:/a\"}" })
+    assert (try parse(std.bytes.of_str("{\"screens\": [${std.text.join(many, ",")}]}"))).is_err() // past AGENTS_MAX
+}
+
+/// Replay and restart: the file read again when it changes, a missing
+/// one no screen, one that does not read keeping the screens before it.
+test "the file is read again when it changes" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "bridge-screens-${os.pid()}")
+        let _ = (try files.remove_dir_all(dir))
+        files.create_dir_all(dir)?
+        let path = paths.join(dir, "screens.json")
+        let s = Screens.new(path.clone())
+        assert !s.refresh() && s.get("juniper--k3x9").is_none() // no file: no screen
+        files.write(path, b"{\"screens\": [{\"agent\": \"juniper--k3x9\", \"rfb\": \"unix:/a\"}]}")?
+        assert s.refresh() && s.get("juniper--k3x9").is_some()
+        assert !s.refresh() // unchanged: not read again
+        files.write(path, b"{torn")?
+        assert !s.refresh() && s.get("juniper--k3x9").is_some() // a file that does not read keeps the screens before it
+        files.remove_file(path)?
+        assert s.refresh() && s.agents().is_empty() // removed: no screen
+        let _ = (try files.remove_dir_all(dir))
+    }
+}

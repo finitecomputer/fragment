@@ -1,0 +1,565 @@
+/// The fragment's live socket (`__live`), defined once: every frame a page
+/// sends (`LiveIn`) and every frame the fragment answers (`LiveOut`), as
+/// JSON objects tagged by `type`. The cell decodes and encodes through
+/// these (cell/src/live.rs), the CLI's `channel --follow` decodes them, and
+/// the browser library (cell/client.mjs) speaks the same field names.
+namespace fragment.proto.live
+
+/// A frame a page sends. One that does not decode is answered with
+/// `LiveOut::Error`, naming what was wrong.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "snake_case", tag: "type", deny_unknown_fields: true)
+pub enum LiveIn {
+    /// One page of a channel's records from a cursor; the page that
+    /// reaches the end makes the socket live on the channel.
+    Subscribe(Subscribe),
+    Unsubscribe { channel: str },
+    /// Runs a query as the socket's principal and role; a `result` with the
+    /// same id answers it.
+    Query(Query),
+    /// Shares `data` with everyone on the page (at most
+    /// `limits::PRESENCE_MAX_BYTES`); `null`, or no `data`, clears it. At
+    /// most `limits::PRESENCE_PER_S` a second, after a burst of
+    /// `limits::PRESENCE_BURST`: faster ones are dropped, each with an error.
+    Presence {
+        @shape.Serde(default: true)
+        data: std.json.Value,
+    },
+    Ping,
+}
+
+impl std.Json for LiveIn {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        match x {
+            .Subscribe(s) => {
+                o.field("type", "subscribe")
+                o.flat(s)
+            }
+            .Unsubscribe { channel } => {
+                o.field("type", "unsubscribe")
+                o.field("channel", channel)
+            }
+            .Query(q) => {
+                o.field("type", "query")
+                o.flat(q)
+            }
+            .Presence { data } => {
+                o.field("type", "presence")
+                o.field("data", data)
+            }
+            .Ping => o.field("type", "ping"),
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        LiveIn.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = js.fields(bytes, mut at, depth)?
+        let kind: str = f.need("type")?
+        match kind {
+            "subscribe" => LiveIn.Subscribe(f.rest()?),
+            "unsubscribe" => {
+                let channel = f.need("channel")?
+                f.done()?
+                LiveIn.Unsubscribe { channel }
+            }
+            "query" => LiveIn.Query(f.rest()?),
+            "presence" => {
+                let data = f.given_value("data")? ?? std.json.Value.Null
+                f.done()?
+                LiveIn.Presence { data }
+            }
+            "ping" => LiveIn.Ping,
+            _ => fail unknown_kind(start, kind),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a frame")
+    }
+}
+
+/// `{type: "subscribe", channel, after}` or `{type: "subscribe", channel,
+/// last}`: exactly one cursor.
+@derive(Eq)
+pub struct Subscribe {
+    pub channel: str,
+    pub from: Cursor,
+}
+
+impl std.Json for Subscribe {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        SubscribeFrame.to_json(SubscribeFrame.from_subscribe(x), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Subscribe.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let frame = SubscribeFrame.from_json_at(bytes, mut at, depth)?
+        Subscribe.from_subscribe_frame(frame) catch { e => fail js.refused(start, e.says) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a subscribe")
+    }
+}
+
+impl shape.Serde for Subscribe {
+    fn write_json(x: Self, mut w: shape.Writer) { SubscribeFrame.from_subscribe(x).write_json(mut w) }
+    fn read_json(mut r: shape.Reader) -> Self {
+        let frame: SubscribeFrame = shape.Serde.read_json(mut r)
+        Subscribe.from_subscribe_frame(frame) catch { e => {
+            r.refuse(e.says)
+            Subscribe { channel: "", from: .After(0) }
+        } }
+    }
+}
+
+/// `{type: "query", id, op, input}`: the page's own `id` for the run
+/// (`^[A-Za-z0-9._:-]{1,128}$`, one run at a time each), the query, and
+/// its input (`null` when absent).
+@derive(Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Query {
+    pub id: str,
+    pub op: str,
+    @shape.Serde(default: true)
+    pub input: std.json.Value,
+}
+
+impl std.Json for Query {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("op", x.op)
+        o.field("input", x.input)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Query.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Query {
+            id: f.need("id")?,
+            op: f.need("op")?,
+            input: f.given_value("input")? ?? std.json.Value.Null,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Query")
+    }
+}
+
+/// Where a subscribe's page starts.
+@derive(Copy, Eq)
+pub enum Cursor {
+    /// The records with `seq` after this one (0: from the start).
+    After(i64),
+    /// The channel's last this many records (at most `limits::CHANNEL_PAGE`).
+    Last(i64),
+}
+
+/// A subscribe as it travels: the cursor is one of two keys.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+// its schema is written by hand (`schema`, below), as its rules are
+@shape.Serde(deny_unknown_fields: true)
+priv struct SubscribeFrame {
+    priv channel: str,
+    /// The records with `seq` after this one (0: from the start). Exactly
+    /// one of `after` and `last`.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    priv after: Option<i64>,
+    /// The channel's last this many records (at most `limits::CHANNEL_PAGE`).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    priv last: Option<i64>,
+}
+
+priv fn Subscribe.from_subscribe_frame(move f: SubscribeFrame) -> Subscribe fails { base.Oops } {
+    let from = match (f.after, f.last) {
+        (.Some(after), .None) => Cursor.After(after),
+        (.None, .Some(last)) => Cursor.Last(last),
+        (.Some(_), .Some(_)) => fail base.oops("a subscribe starts after a seq or at the last records, not both"),
+        (.None, .None) => fail base.oops("a subscribe names where it starts: after or last"),
+    }
+    Subscribe { channel: f.channel, from }
+}
+
+priv fn SubscribeFrame.from_subscribe(s: Subscribe) -> SubscribeFrame {
+    let (after, last): (Option<i64>, Option<i64>) = match s.from {
+        .After(n) => (.Some(n), .None),
+        .Last(n) => (.None, .Some(n)),
+    }
+    SubscribeFrame { channel: s.channel.clone(), after, last }
+}
+
+/// A frame the fragment sends.
+///
+/// Open (`x-fragment-open`, docs/wire): a reader skips a frame it does not
+/// know (the CLI's `channel --follow`, cell/client.mjs, the iOS app).
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "snake_case", tag: "type")
+pub enum LiveOut {
+    /// First on every socket: who the page is to the fragment (the role is
+    /// fixed while the socket stays open), the origin of the one page that
+    /// frames it with its person's session, whose messages a framed page
+    /// may take (`platform`: the platform's, or a private home's for a
+    /// frame session made for that home; docs/api.md, The shell), and
+    /// everyone on the page who shares presence; and what a message of the person's may
+    /// carry (add-only: absent from an older platform). `inbox`: the origin
+    /// outside senders reach apps' inboxes at, where it is not `platform`
+    /// (a self-hosted box's public inbox, or the platform's own when
+    /// `platform` names a private home; add-only, and absent where senders
+    /// use `platform`).
+    Hello {
+        id: str,
+        principal: str,
+        role: fragment.proto.Role,
+        platform: str,
+        presence: Vec<Present>,
+        @shape.Serde(default: true, omit_empty: true)
+        limits: Option<fragment.proto.UploadLimits>,
+        @shape.Serde(default: true, omit_empty: true)
+        inbox: Option<str>,
+    },
+    /// A record of a channel: one of a page, or a new one while live.
+    Record(fragment.proto.ChannelRecord),
+    /// After each page: the cursor past it, and whether more follow. With
+    /// `more`, the socket is not live on the channel yet: subscribe again
+    /// from `next`.
+    Subscribed { channel: str, next: i64, more: bool },
+    /// One socket's presence changed: its data, or `null` once it cleared
+    /// it or left.
+    Presence(Present),
+    /// A channel's draft: a record its poster is writing (a reply as it
+    /// streams), its whole text so far, or `null` once they stopped.
+    /// Never stored; the record that carries the same `turn` replaces it.
+    /// `thinking`: a job's text step whose model reasons with no words yet
+    /// (its text empty), for this many ms so far.
+    Draft {
+        channel: str,
+        principal: str,
+        turn: str,
+        text: Option<str>,
+        at: i64,
+        @shape.Serde(default: true, omit_empty: true)
+        thinking: Option<u64>,
+    },
+    /// A mutation applied: re-run live queries.
+    Changed { op: str },
+    /// A query's answer.
+    Result(Answer),
+    /// A frame the fragment refused, and why; the socket stays open.
+    Error { message: str },
+    Pong,
+}
+
+impl std.Json for LiveOut {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        match x {
+            .Hello { id, principal, role, platform, presence, limits, inbox } => {
+                o.field("type", "hello")
+                o.field("id", id)
+                o.field("principal", principal)
+                o.field("role", role)
+                o.field("platform", platform)
+                o.field("presence", presence)
+                o.field_if(limits.is_some(), "limits", limits)
+                o.field_if(inbox.is_some(), "inbox", inbox)
+            }
+            .Record(record) => {
+                o.field("type", "record")
+                o.flat(record)
+            }
+            .Subscribed { channel, next, more } => {
+                o.field("type", "subscribed")
+                o.field("channel", channel)
+                o.field("next", next)
+                o.field("more", more)
+            }
+            .Presence(present) => {
+                o.field("type", "presence")
+                o.flat(present)
+            }
+            .Draft { channel, principal, turn, text, at: when, thinking } => {
+                o.field("type", "draft")
+                o.field("channel", channel)
+                o.field("principal", principal)
+                o.field("turn", turn)
+                o.field("text", text)
+                o.field("at", when)
+                o.field_if(thinking.is_some(), "thinking", thinking)
+            }
+            .Changed { op } => {
+                o.field("type", "changed")
+                o.field("op", op)
+            }
+            .Result(answer) => {
+                o.field("type", "result")
+                o.flat(answer)
+            }
+            .Error { message } => {
+                o.field("type", "error")
+                o.field("message", message)
+            }
+            .Pong => o.field("type", "pong"),
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        LiveOut.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = js.fields(bytes, mut at, depth)?
+        let kind: str = f.need("type")?
+        match kind {
+            "hello" => LiveOut.Hello {
+                id: f.need("id")?,
+                principal: f.need("principal")?,
+                role: f.need("role")?,
+                platform: f.need("platform")?,
+                presence: f.need("presence")?,
+                limits: f.need("limits")?,
+                inbox: f.need("inbox")?,
+            },
+            // read through a `Value`, so its body's text is the sorted JSON's
+            "record" => LiveOut.Record(js.read<fragment.proto.ChannelRecord>(f.rest_value()?)?),
+            "subscribed" => LiveOut.Subscribed { channel: f.need("channel")?, next: f.need("next")?, more: f.need("more")? },
+            "presence" => LiveOut.Presence(f.rest()?),
+            "draft" => LiveOut.Draft {
+                channel: f.need("channel")?,
+                principal: f.need("principal")?,
+                turn: f.need("turn")?,
+                text: f.need("text")?,
+                at: f.need("at")?,
+                thinking: f.need("thinking")?,
+            },
+            "changed" => LiveOut.Changed { op: f.need("op")? },
+            "result" => LiveOut.Result(f.rest()?),
+            "error" => LiveOut.Error { message: f.need("message")? },
+            "pong" => LiveOut.Pong,
+            _ => fail unknown_kind(start, kind),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a frame")
+    }
+}
+
+priv fn unknown_kind(at: u64, kind: str) -> std.json.Bad {
+    js.refused(at, "unknown variant `$kind`")
+}
+
+/// One socket's presence (`data` is never `null` in a `hello`).
+@derive(Eq, shape.Serde)
+pub struct Present {
+    pub id: str,
+    pub principal: str,
+    pub data: std.json.Value,
+}
+
+impl std.Json for Present {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("principal", x.principal)
+        o.field("data", x.data)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Present.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Present {
+            id: f.need("id")?,
+            principal: f.need("principal")?,
+            data: f.value("data")?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Present")
+    }
+}
+
+/// A query's answer: `{type: "result", id, result}`, or its refusal as
+/// `__op` would answer it, `{type: "result", id, error, message, status}`
+/// (the code's HTTP status, for the browser library's `FragmentError`).
+/// The result is the app's answer as the cell got it, JSON text passed
+/// through, never parsed on its way to the page.
+pub struct Answer {
+    pub id: str,
+    pub outcome: Result<str, fragment.proto.ErrorBody>,
+}
+
+impl std.Json for Answer {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        AnswerFrame.to_json(AnswerFrame.from_answer(x), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Answer.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let frame = AnswerFrame.from_json_at(bytes, mut at, depth)?
+        Answer.from_answer_frame(frame) catch { e => fail js.refused(start, e.says) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an answer")
+    }
+}
+
+impl shape.Serde for Answer {
+    fn write_json(x: Self, mut w: shape.Writer) { AnswerFrame.from_answer(x).write_json(mut w) }
+    fn read_json(mut r: shape.Reader) -> Self {
+        let frame: AnswerFrame = shape.Serde.read_json(mut r)
+        Answer.from_answer_frame(frame) catch { e => {
+            r.refuse(e.says)
+            Answer { id: "", outcome: .Ok("null") }
+        } }
+    }
+}
+
+/// Two answers are equal when their results are equal JSON, whatever the
+/// spacing or key order of the text.
+impl Eq for Answer {
+    fn eq(me: Answer, other: Answer) -> bool {
+        me.id == other.id
+            && match (me.outcome, other.outcome) {
+                (.Ok(a), .Ok(b)) => held(a) == held(b),
+                (.Err(a), .Err(b)) => a == b,
+                _ => false,
+            }
+    }
+}
+
+priv fn held(raw: str) -> std.json.Value {
+    base.sure(try js.parse(raw), "a raw value holds JSON")
+}
+
+/// An answer as it travels: a result, or an error with its message and status.
+// its schema is written by hand (`schema`, below), as its rules are
+priv struct AnswerFrame {
+    priv id: str,
+    priv result: Option<str>,
+    priv error: Option<fragment.proto.ErrorCode>,
+    priv message: Option<str>,
+    priv status: Option<u16>,
+}
+
+impl std.Json for AnswerFrame {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        if x.result is .Some(text) {
+            o.raw("result", text)
+        }
+        o.field_if(x.error.is_some(), "error", x.error)
+        o.field_if(x.message.is_some(), "message", x.message)
+        o.field_if(x.status.is_some(), "status", x.status)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AnswerFrame.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = AnswerFrame {
+            id: f.need("id")?,
+            // present, null too: read through a `Value`, as its frame's
+            // tag has it read
+            result: f.given_value("result")?.map({ move v => v.encode() }),
+            error: f.need("error")?,
+            message: f.need("message")?,
+            status: f.need("status")?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an answer")
+    }
+}
+
+impl shape.Serde for AnswerFrame {
+    fn write_json(x: Self, mut w: shape.Writer) {
+        w.open(ANSWER)
+        x.id.write_json(mut w)
+        match x.result {
+            .Some(text) => w.raw(text),
+            .None => w.skip(),
+        }
+        x.error.write_json(mut w)
+        x.message.write_json(mut w)
+        x.status.write_json(mut w)
+        w.close()
+    }
+    fn read_json(mut r: shape.Reader) -> Self {
+        r.open(ANSWER)
+        let id = r.str()
+        let result: Option<std.json.Value> = shape.Serde.read_json(mut r)
+        let frame = AnswerFrame {
+            id,
+            // present, null too: read through a `Value`, as its frame's
+            // tag has it read
+            result: result.map({ move v => v.encode() }),
+            error: shape.Serde.read_json(mut r),
+            message: shape.Serde.read_json(mut r),
+            status: shape.Serde.read_json(mut r),
+        }
+        r.close()
+        frame
+    }
+}
+
+priv const ANSWER: str = "AnswerFrame^:id,result=?~,error=?,message=?,status=?"
+
+priv fn Answer.from_answer_frame(move f: AnswerFrame) -> Answer fails { base.Oops } {
+    let AnswerFrame { id, result, error, message, status } = f
+    let outcome: Result<str, fragment.proto.ErrorBody> = match move (result, error, message, status) {
+        (.Some(result), .None, .None, .None) => .Ok(result),
+        (.None, .Some(error), .Some(message), .Some(status)) => {
+            if status != error.status() {
+                fail base.oops("status $status is not ${error.status()}'s")
+            }
+            .Err(fragment.proto.ErrorBody { error, message, reason: .None, retry_after_ms: .None })
+        }
+        _ => fail base.oops("a result carries a result, or an error with its message and status"),
+    }
+    Answer { id, outcome }
+}
+
+priv fn AnswerFrame.from_answer(a: Answer) -> AnswerFrame {
+    match a.outcome {
+        .Ok(result) => AnswerFrame { id: a.id.clone(), result: .Some(result.clone()), error: .None, message: .None, status: .None },
+        .Err(e) => AnswerFrame { id: a.id.clone(), result: .None, error: .Some(e.error), status: .Some(e.error.status()), message: .Some(e.message.clone()) },
+    }
+}
+
+pub fn LiveIn.encode(me: LiveIn) -> str {
+    shape.text(me)
+}
+
+pub fn LiveOut.encode(me: LiveOut) -> str {
+    shape.text(me)
+}
+
+/// A record's frame, the text `LiveOut::Record(record).encode()` makes,
+/// from a borrowed record: an append broadcasts its record uncopied.
+pub fn LiveOut.record_frame(record: fragment.proto.ChannelRecord) -> str {
+    let o = js.Out.new()
+    o.field("type", "record")
+    o.flat(record)
+    o.text()
+}
+

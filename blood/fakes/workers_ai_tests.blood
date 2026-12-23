@@ -1,0 +1,569 @@
+namespace fragment.fakes.workers_ai
+
+fn posted(path: str, body: std.json.Value) -> fragment.fakes.http.Request {
+    fragment.fakes.http.Request.new("POST", path, [], std.bytes.of_str(body.encode()))
+}
+
+fn read(r: fragment.fakes.http.Response) -> std.json.Value {
+    base.sure((try js.parse_bytes(r.body)), "an answer is JSON")
+}
+
+/// What the steps `path` leads to: members by name, items by number.
+fn deep(v: std.json.Value, path: str) -> std.json.Value {
+    js.pointer(v, path) ?? std.json.Value.Null
+}
+
+/// A chat of messages, each a role and its words.
+fn chat_of(said: [(str, str)]) -> std.json.Value {
+    js.obj([("messages", js.list(seq.map(said, { m => js.obj([("role", js.text(m.0)), ("content", js.text(m.1))]) })))])
+}
+
+fn with(move v: std.json.Value, key: str, x: std.json.Value) -> std.json.Value {
+    js.put(mut v, key, x.clone())
+    v
+}
+
+/// Tools by their names alone.
+fn offering(names: [str]) -> std.json.Value {
+    js.list(seq.map(names, { n => js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text(n))]))]) }))
+}
+
+fn reply_text(r: Reply) -> str {
+    match r { .Text(t) => t.clone(), _ => "(no text)" }
+}
+
+fn reply_calls(r: Reply) -> Vec<(str, std.json.Value)> {
+    match r { .Tools(c) => c.clone(), _ => [] }
+}
+
+fn header(r: fragment.fakes.http.Response, name: str) -> Option<str> {
+    match seq.find(r.headers, { h => h.0 == name }) { .Some(h) => .Some(h.1), .None => .None }
+}
+
+/// Goal: the video model answers as the binding answers a catalog model,
+/// its video at a URL this fake serves, an MP4 of the seconds asked, and
+/// its input held to the catalog's schema. Method: a video made and
+/// read back, one that fails, one gone, one out of bounds.
+test "a video is made and served" {
+    let s = State { base: "http://127.0.0.1:1" }
+    let path = "/run/$VIDEO_MODEL"
+    let made = read(answer(mut s, posted(path, js.obj([
+        ("prompt", js.text("waves")),
+        ("duration", js.of(6u64)),
+        ("resolution", js.text("720P")),
+        ("ratio", js.text("16:9")),
+        ("watermark", js.yes(false)),
+    ]))))
+    assert (js.at(made, "state"), deep(made, "/result/video")) == (js.text("Completed"), js.text("http://127.0.0.1:1/video/0.mp4"))
+    assert (try fragment.core.media.video_url(js.bytes_of(made))) == .Ok("http://127.0.0.1:1/video/0.mp4")
+    let served = answer(mut s, fragment.fakes.http.Request.new("GET", "/video/0.mp4", [], []))
+    assert served.status == 200
+    assert served.body == video_bytes("waves", 6)
+    assert served.body.len() > fragment.core.blob.BLOB_MIN_BYTES // a blob's size
+    assert fragment.core.media.mp4_duration_ms(served.body) == .Some(6_000)
+    assert fragment.core.media.mp4_duration_ms(video_bytes("a small one", 3)) == .Some(3_000)
+    assert video_bytes("a small one", 3).len() < fragment.core.blob.BLOB_MIN_BYTES
+    assert fragment.core.media.mp4_duration_ms(video_bytes("a png", 5)) == .None
+    let failed = read(answer(mut s, posted(path, js.obj([("prompt", js.text("it fails")), ("duration", js.of(5u64))]))))
+    assert (try fragment.core.media.video_url(js.bytes_of(failed))) == .Err(fragment.core.media.AnswerFault.NoVideo)
+    let gone = read(answer(mut s, posted(path, js.obj([("prompt", js.text("gone")), ("duration", js.of(5u64))]))))
+    let url = base.must(deep(gone, "/result/video").as_str(), "a url")
+    assert url.starts_with("http://127.0.0.1:1/")
+    assert answer(mut s, fragment.fakes.http.Request.new("GET", url["http://127.0.0.1:1".len()..].clone(), [], [])).status == 404
+    let bad: Vec<std.json.Value> = [
+        js.obj([("prompt", js.text("p")), ("duration", js.of(2u64))]),
+        js.obj([("prompt", js.text("")), ("duration", js.of(5u64))]),
+        js.obj([("prompt", js.text("p")), ("duration", js.of(5u64)), ("resolution", js.text("768p"))]),
+    ]
+    for asked in bad {
+        assert answer(mut s, posted(path, asked)).status == 400 // {bad}
+    }
+    assert seq.keep(s.calls, { c => c.model == VIDEO_MODEL }).len() == 6 // each call recorded; a video's read is none
+}
+
+/// The data lines of a streamed answer, `[DONE]` left out.
+fn data_lines(text: str) -> Vec<std.json.Value> {
+    seq.filter_map(text.split("\n"), { l => match after_word(l, "data: ") {
+        .Some(d) => if d == "[DONE]" { Option<std.json.Value>.None } else { .Some(base.sure((try js.parse(d)), "an event is JSON")) },
+        .None => Option<std.json.Value>.None,
+    } })
+}
+
+/// Goal: a stream reads as S4 recorded it: deltas of usage on its
+/// chunks, then the whole call's on a line of Workers AI's own. Method:
+/// a text reply, and the usage summed two ways.
+test "a stream is shaped as workers ai streams" {
+    let used = Used { prompt: 23, cached: 0, completion: 15 }
+    let ids = 0u64
+    let text = stream(.WorkersAi, fragment.core.models.CHEAP_MODEL, .Text("1, 2, 3"), mut ids, used, .None, false, 1, 0)
+    let lines = data_lines(text)
+    let deltas = 0u64
+    for l in lines {
+        if js.pointer(l, "/choices").is_some() {
+            deltas += base.must(deep(l, "/usage/completion_tokens").as_u64(), "as_u64")
+        }
+    }
+    assert deltas == 15 // the chunks' deltas add up to the completion
+    let last = base.must(seq.last(lines), "one")
+    assert (js.at(last, "response"), deep(last, "/usage/prompt_tokens"), deep(last, "/usage/completion_tokens")) == (js.text(""), js.of(23u64), js.of(15u64))
+    assert text.ends_with("data: [DONE]\n\n")
+    let ids = 0u64
+    let broken = stream(.WorkersAi, "m", .Text("hi"), mut ids, used, .None, true, 1, 0)
+    assert !broken.contains("\"response\"") && !broken.contains("[DONE]") // a broken stream ends before its usage
+}
+
+/// A paced answer to `asked`, as a reader on its own socket takes it:
+/// each event's arrival (ms after the head), and the events.
+fn read_paced(ai: WorkersAi, asked: std.json.Value, until_done: bool) -> (Vec<(u64, str)>, net.Stream) needs { task.All } {
+    let body = js.bytes_of(asked)
+    let socket = base.sure((try net.connect("127.0.0.1", ai.server.port, clock.after(os.secs(10)))), "the fake takes a call")
+    let head = "POST /run/${fragment.core.models.CHEAP_MODEL} HTTP/1.1\r\nhost: fake\r\ncontent-length: ${body.len()}\r\n\r\n"
+    base.sure((try socket.write_all(seq.joined(std.bytes.of_str(head), body))), "a call is sent")
+    socket.deadline(clock.after(os.secs(10)))
+    let t0 = clock.now()
+    let seen = ""
+    let buf: Vec<u8> = seq.repeat(0u8, 4096)
+    let events: Vec<(u64, str)> = []
+    // bounded by the answer: its events end at [DONE], or the read times out
+    while !(until_done && seen.contains("data: [DONE]")) {
+        let n = base.sure((try socket.read(mut buf)), "an answer")
+        if n == 0 {
+            break
+        }
+        seen.push(std.text.from_utf8_lossy(buf[..n]))
+        let lines = seq.keep(seq.map(seen.split("\r\n"), { l => "$l" }), { l => l.starts_with("data: ") })
+        for line in seq.after(lines, events.len()) {
+            events.push(((clock.now() - t0) / os.ms(1), base.trimmed(line)))
+        }
+    }
+    (events, socket)
+}
+
+/// Goal: a paced answer streams as a slow model does: reasoning
+/// first, its text in pieces, its events apart in time, then its
+/// connection held open past `[DONE]`; a reader that hangs up then is
+/// counted. Method: a paced call read on a raw socket, closed once its
+/// `[DONE]` came; another read to the stream's end.
+test "a paced answer streams apart and is held past its done" {
+    provide { task.Host } {
+        let ai = WorkersAi.start(0)?
+        let asked = with(chat_of([("user", "slowly")]), "stream", js.yes(true))
+        ai.pace_next([Pace { every_ms: 30, thinking: 2, hold_ms: 3_000 }])
+        scope {
+            let served = fork { ai.serves() }
+            let (events, socket) = read_paced(ai, asked, true)
+            let deltas = seq.filter_map(data_lines(std.text.join(seq.map(events, { e => e.1.clone() }), "\n")), { v => js.pointer(v, "/choices/0/delta") })
+            assert seq.keep(deltas, { d => js.word(d, "reasoning_content") == THOUGHT }).len() == 2 // reasoning first: {deltas:?}
+            let said = seq.keep(seq.map(deltas, { d => js.word(d, "content") }), { t => !t.is_empty() })
+            assert (said.len(), base.concat(said)) == (TEXT_PIECES_PACED, "echo: slowly") // its text in pieces
+            let (first, last) = (events[0].0, events[events.len() - 1].0)
+            assert last - first >= 30 * (events.len() - 2) // apart in time: {first}..{last} ms for {}
+            assert ai.hung_up() == 0
+            socket.close()
+            let until = clock.after(os.secs(2))
+            while ai.hung_up() == 0 && clock.now() < until {
+                let _ = task.sleep(os.ms(20))
+            }
+            assert ai.hung_up() == 1 // a reader that hangs up past [DONE] is counted
+            // read to its end: the stream ends only after the hold
+            ai.pace_next([Pace { every_ms: 0, thinking: 0, hold_ms: 600 }])
+            let t0 = clock.now()
+            let (events, socket) = read_paced(ai, asked, false)
+            assert events[events.len() - 1].1 == "data: [DONE]" && clock.now() - t0 >= os.ms(600) // held {:?}
+            socket.close()
+            assert ai.hung_up() == 1 // a reader that waited out the hold is none
+            ai.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        ai.free()
+    }
+}
+
+/// A POST of `body` to `ai`'s model `model`: its status and its body.
+fn asks(ai: WorkersAi, model: str, body: std.json.Value) -> (u16, std.json.Value) needs { task.All } {
+    let client = http.Client.new(http.Options { call_ns: .Some(os.secs(30)), idle_ns: 0, redirects: 0 })
+    let got = try client.whole(http.ask("POST", "${ai.url}/run/$model").header("content-type", "application/json").with(js.bytes_of(body)), 16 * 1024 * 1024)
+    client.free()
+    let answer = base.sure(got, "the fake answers")
+    (answer.status, js.parse_bytes(answer.body) ?? std.json.Value.Null)
+}
+
+/// Goal: a narrated call is one answer carrying text and a tool call,
+/// streamed as a model streams one: the text's deltas, then the call's,
+/// ending `tool_calls`; unstreamed, one message with both. Method: the
+/// stream's deltas in order; the unstreamed answer through the server;
+/// and a budget that cuts the text, so no call follows.
+test "a narrated call streams its text then its call" {
+    provide { task.Host } {
+        let asked = with(chat_of([("user", "[paul] narrate: echo narrated-ran")]), "tools", offering(["terminal"]))
+        let reply = transcript_reply(asked)
+        assert (reply is .Narrated(t, c) && t == NARRATION && c.len() == 1 && c[0].0 == "terminal" && c[0].1 == js.obj([("command", js.text("echo narrated-ran"))])) // {reply:?}
+        // without a terminal tool, `narrate:` is only words
+        assert reply_text(transcript_reply(chat_of([("user", "narrate: ls")]))) == "scripted: narrate: ls [1]"
+        // its answer after the tool's result waits as a model's next call
+        // does; an answer to a person's message does not
+        let ran = chat_of([("user", "narrate: echo x"), ("assistant", NARRATION), ("tool", "x")])
+        assert follows_a_tool(ran) && !follows_a_tool(asked)
+        let again = chat_of([("tool", "x"), ("user", "hi")])
+        assert !follows_a_tool(again) // a tool's result before the newest message is an earlier turn's
+
+        let used = Used { prompt: 10, cached: 0, completion: 9 }
+        let ids = 0u64
+        let text = stream(.WorkersAi, "m", reply, mut ids, used, .None, false, 3, 0)
+        let deltas = seq.filter_map(data_lines(text), { l => js.pointer(l, "/choices/0/delta") })
+        let kinds = seq.filter_map(deltas, { d => if js.at(d, "tool_calls").is_array() {
+            Option<str>.Some("call")
+        } else if !js.word(d, "content").is_empty() {
+            .Some("text")
+        } else {
+            .None
+        } })
+        assert kinds == ["text", "text", "text", "call"] // the text's pieces, then the call: {deltas:?}
+        let said = base.concat(seq.map(deltas, { d => js.word(d, "content") }))
+        assert said == NARRATION
+        let call = base.must(seq.find(deltas, { d => js.at(d, "tool_calls").is_array() }), "a call")
+        assert deep(call, "/tool_calls/0/function/name") == js.text("terminal")
+        assert js.parse(base.must(deep(call, "/tool_calls/0/function/arguments").as_str(), "as_str"))? == js.obj([("command", js.text("echo narrated-ran"))])
+        assert text.contains("\"finish_reason\":\"tool_calls\"") // {text}
+
+        // a budget that cuts the text: no call, and it ends `length`
+        let ids = 0u64
+        let short = stream(.WorkersAi, "m", reply, mut ids, used, .Some(4), false, 1, 0)
+        assert !short.contains("tool_calls\":[") && short.contains("\"finish_reason\":\"length\"") // {short}
+
+        // unstreamed, one message carries both
+        let ai = WorkersAi.start(0)?
+        ai.transcripts(true)
+        scope {
+            let served = fork { ai.serves() }
+            let (_, r) = asks(ai, "m", asked)
+            assert (deep(r, "/choices/0/message/content"), deep(r, "/choices/0/finish_reason")) == (js.text(NARRATION), js.text("tool_calls")) // {r}
+            assert deep(r, "/choices/0/message/tool_calls/0/function/name") == js.text("terminal") // {r}
+            ai.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        ai.free()
+    }
+}
+
+/// Goal: the image model answers as its catalog says, a JPEG the cell
+/// reads its size from, in the bands the e2e needs. Method: the answer
+/// through the core's own reader, for each kind of prompt.
+test "an image answers as the catalog says" {
+    let r = image_answer(js.obj([("prompt", js.text("a wide lighthouse")), ("steps", js.of(4u64))]), "01FAKE")
+    let drawn = fragment.core.media.image_of(r.body)?
+    assert (drawn.width, drawn.height) == (1536u16, 1024u16)
+    assert drawn.bytes == image_bytes("a wide lighthouse")
+    assert header(r, "cf-aig-log-id").is_some()
+    assert fragment.core.media.jpeg_size(image_bytes("a lighthouse")) == .Some((1024, 1024))
+    assert image_bytes("a large mural").len() > fragment.core.blob.BLOB_MIN_BYTES
+    let mid = image_bytes("a mid mural").len()
+    assert mid >= 256 * 1024 && mid < fragment.core.blob.BLOB_MIN_BYTES
+    assert fragment.core.media.jpeg_size(image_bytes("a png")) == .None
+    assert image_answer(js.obj([("steps", js.of(4u64))]), "01FAKE").status == 400 // no prompt
+}
+
+/// A 1×1 PNG, as a data URL.
+fn png_url() -> str {
+    let png: Vec<u8> = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ]
+    "data:image/png;base64,${base64.encode(png)}"
+}
+
+fn shown(url: str) -> std.json.Value {
+    js.obj([
+        ("messages", js.list([js.obj([
+            ("role", js.text("user")),
+            ("content", js.list([js.obj([("type", js.text("text")), ("text", js.text("Describe this screenshot."))]), js.obj([("type", js.text("image_url")), ("image_url", js.obj([("url", js.text(url))]))])])),
+        ])])),
+    ])
+}
+
+/// Goal: an image reaches only a model that reads it (Workers AI's
+/// catalog: DeepSeek V4.1 Flash, not GLM-5.3), and a part that is no image
+/// is refused, as a model refuses it. Method: images, and parts that
+/// are not, to each model, by the refusal and over HTTP.
+test "images go only to a model that reads them" {
+    provide { task.Host } {
+        let flash = fragment.core.models.VISION_MODEL_DEFAULT
+        let glm = fragment.core.models.MEDIUM_MODEL
+        assert image_refusal(flash, shown(png_url())) == .None
+        assert (image_refusal(glm, shown(png_url())) is .Some(w) && w.contains("takes no image input")) // the medium tier's model reads no images
+        assert image_refusal(glm, chat_of([("user", "hi")])) == .None // text alone is any chat model's
+        let jpeg = "data:image/jpeg;base64,${base64.encode(image_bytes("a wide screen"))}"
+        assert image_refusal(flash, shown(jpeg)) == .None
+        let bad: Vec<(str, str)> = [
+            ("https://example.com/a.png", "a data: URL"),
+            ("data:text/plain;base64,aGk=", "base64 of an image"),
+            ("data:image/png;base64,!!!", "not base64"),
+            ("data:image/png;base64,${base64.encode(b"no image")}", "no PNG"),
+        ]
+        for (url, why) in bad {
+            assert (image_refusal(flash, shown(url)) is .Some(w) && w.contains(why)) // {bad}: {:?}
+        }
+        let no_url = js.obj([
+            ("messages", js.list([js.obj([
+                ("role", js.text("user")),
+                ("content", js.list([js.obj([("type", js.text("image_url")), ("image_url", js.obj([]))])])),
+            ])])),
+        ])
+        assert image_refusal(flash, no_url).is_some()
+        // over HTTP: 400 for the medium tier's model, the image described by the vision model's
+        let ai = WorkersAi.start(0)?
+        ai.transcripts(true)
+        scope {
+            let served = fork { ai.serves() }
+            assert asks(ai, glm, shown(png_url())).0 == 400
+            assert asks(ai, flash, shown(png_url())).0 == 200
+            ai.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        let calls = ai.calls()
+        assert calls.len() == 2 // each call recorded, the refused one too
+        assert calls[1].model == flash && deep(calls[1].body, "/messages/0/content/1/image_url/url") == js.text(png_url())
+        ai.free()
+    }
+}
+
+/// Goal: a model that is down answers every call as Workers AI did
+/// when it could not reach GLM-5.3 Flash (a 502, internal code 4002),
+/// while other models answer; brought up, it answers again. Method:
+/// calls to two models, with one down, then none.
+test "a model that is down cannot be routed to" {
+    provide { task.Host } {
+        let ai = WorkersAi.start(0)?
+        let (flash, inkling) = (fragment.core.models.DEEPSEEK_FLASH, fragment.core.models.INKLING_SMALL)
+        let ask = chat_of([("user", "hi")])
+        ai.down(["$flash"])
+        scope {
+            let served = fork { ai.serves() }
+            assert (asks(ai, flash, ask).0, asks(ai, flash, ask).0, asks(ai, inkling, ask).0) == (502u16, 502u16, 200u16)
+            let answer = unroutable(7)
+            let body = read(answer)
+            assert (answer.status, js.at(body, "internalCode"), js.at(body, "description")) == (502u16, js.of(4002u64), js.text("could not route request to AI model"))
+            ai.down([])
+            assert asks(ai, flash, ask).0 == 200 // up again
+            assert ai.calls().len() == 4 // each call recorded, the failed ones too
+            ai.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        ai.free()
+    }
+}
+
+/// Goal: a model Workers AI retired answers every call as Workers AI
+/// does from its date (410, code 5028), whatever the call and the test's
+/// levers, and none of the platform's models is one. Method: a chat and
+/// an image to each retired model, a failure queued behind them, and
+/// the platform's models and the price book's.
+test "a retired model is gone" {
+    let s = State {}
+    s.failures.push(.Some(429))
+    for (model, on) in RETIRED {
+        let bodies: Vec<std.json.Value> = [chat_of([("user", "hi")]), shown(png_url())]
+        for body in bodies {
+            let r = answer(mut s, posted("/run/$model", body))
+            let v = read(r)
+            assert (r.status, js.at(v, "internalCode"), js.at(v, "httpCode")) == (410u16, js.of(5028u64), js.of(410u64)) // {model}: {v}
+            assert js.word(v, "description").starts_with("$model was deprecated on $on.") // {v}
+        }
+    }
+    assert (s.calls.len(), s.failures.len()) == (4, 1) // each call recorded, the queued failure left for the next
+    let models = fragment.core.models.Models.defaults()
+    let platform = seq.joined(seq.map(models.slots, { s => "${s.upstream.model()}" }), ["${fragment.core.icon.SUBJECT_MODEL}", "${fragment.core.icon.IMAGE_MODEL}"])
+    for id in platform {
+        for (gone, _) in RETIRED {
+            assert gone != id // {id} is retired
+        }
+    }
+}
+
+fn events(body: [u8]) -> Vec<std.json.Value> {
+    data_lines(std.text.from_utf8_lossy(body))
+}
+
+/// A request to the OpenAI-compatible face, with the key it carries.
+fn openai(body: std.json.Value, auth: Option<str>) -> fragment.fakes.http.Request {
+    let h: Vec<(str, str)> = [("content-type", "application/json")]
+    if auth is .Some(a) {
+        h.push(("authorization", a.clone()))
+    }
+    fragment.fakes.http.Request.new("POST", OPENAI_PATH, h, js.bytes_of(body))
+}
+
+/// A refusal's status and code.
+fn refusal(r: fragment.fakes.http.Response) -> (u16, str) {
+    (r.status, js.word(js.at(read(r), "error"), "code"))
+}
+
+/// Goal: the OpenAI-compatible face answers as Finite Private's limiter
+/// does: OpenAI's shapes (unstreamed, streamed with its usage last, a
+/// tool call), no cached tokens and no gateway log id; its refusals
+/// before any answer (no key, another key, another model, a body past
+/// 2 MiB); and the shared levers in its own error shapes (a spent
+/// window's 429, a 5xx, a model down). Every call is recorded, with the
+/// key it carried. Method: its handler, each way, and a call again (a
+/// replay answers the same).
+test "the openai face answers as finite privates limiter" {
+    let s = State { key: .Some("fpk_live_test") }
+    let chat = with(chat_of([("user", "hello")]), "model", js.text("glm-5-3-flash"))
+    let streamed = with(chat.clone(), "stream", js.yes(true))
+    let chat = with(chat, "stream", js.yes(false))
+    let key: Option<str> = .Some("Bearer fpk_live_test")
+    for _replay in 0..2 {
+        let r = answer(mut s, openai(chat, key))
+        let v = read(r)
+        assert (r.status, deep(v, "/choices/0/message/content"), js.at(v, "model")) == (200u16, js.text("echo: hello"), js.text("glm-5-3-flash")) // {v}
+        assert js.pointer(v, "/usage/prompt_tokens_details") == .Some(std.json.Value.Null) // SGLang tells no cached tokens
+        assert deep(v, "/usage/completion_tokens").as_u64().is_some() && js.pointer(v, "/usage/neurons").is_none() && header(r, "cf-aig-log-id").is_none()
+    }
+    // streamed: each chunk's usage null, the whole call's last, as the route's meter reads it
+    s.usage.push(Used { prompt: 40, cached: 0, completion: 12 })
+    let r = answer(mut s, openai(streamed, key))
+    let lines = events(r.body)
+    for l in lines {
+        assert js.pointer(l, "/response").is_none() // no Workers AI line
+    }
+    let last = base.must(seq.last(lines), "one")
+    for l in seq.first_of(lines, lines.len() - 1) {
+        assert js.at(l, "usage").is_null() && !js.items(js.at(l, "choices")).is_empty()
+    }
+    assert (js.at(last, "choices"), deep(last, "/usage/prompt_tokens"), deep(last, "/usage/completion_tokens")) == (js.list([]), js.of(40u64), js.of(12u64))
+    assert std.text.from_utf8_lossy(r.body).ends_with("data: [DONE]\n\n")
+    let metered = fragment.core.models.Stream.default()
+    let nowhere: Option<Vec<u8>> = .None
+    metered.push(r.body, mut nowhere)
+    metered.finish(mut nowhere)
+    let used = fragment.core.models.usage_of("glm-5-3-flash", base.must(metered.usage(), "a usage"))
+    assert used == .Some(fragment.core.price.usage.Usage.Tokens { model: "glm-5-3-flash", input: 40, cached_input: 0, cache_write: 0, output: 12 })
+    // a tool call, streamed
+    s.transcripts = true
+    let run = with(with(with(chat_of([("user", "[paul] run: ls")]), "model", js.text("glm-5-3-flash")), "stream", js.yes(true)), "tools", offering(["terminal"]))
+    let lines = events(answer(mut s, openai(run, key)).body)
+    let called = seq.find_map(lines, { l => deep(l, "/choices/0/delta/tool_calls/0/function/name").as_str() })
+    assert called == .Some("terminal")
+    assert seq.find(lines, { l => deep(l, "/choices/0/finish_reason") == js.text("tool_calls") }).is_some()
+    s.transcripts = false
+
+    // refused before any answer, each recorded
+    let before = s.calls.len()
+    assert refusal(answer(mut s, openai(chat, .None))) == (401u16, "missing_authorization")
+    assert refusal(answer(mut s, openai(chat, .Some("Bearer fpk_live_other")))) == (401u16, "invalid_api_key")
+    assert refusal(answer(mut s, openai(js.obj([("model", js.text(fragment.core.models.DEEPSEEK_FLASH)), ("messages", js.list([]))]), key))) == (400u16, "unsupported_model")
+    let large = with(chat_of([("user", std.text.repeat("x", OPENAI_BODY_MAX_BYTES))]), "model", js.text("glm-5-3-flash"))
+    assert refusal(answer(mut s, openai(large, key))) == (413u16, "payload_too_large")
+    let image = js.obj([
+        ("model", js.text("glm-5-3-flash")),
+        ("messages", js.list([js.obj([
+            ("role", js.text("user")),
+            ("content", js.list([js.obj([("type", js.text("image_url")), ("image_url", js.obj([("url", js.text(png_url()))]))])])),
+        ])])),
+    ])
+    assert answer(mut s, openai(image, key)).status == 200 // it takes images, as finite-agentd declares
+    assert s.calls.len() == before + 5
+    for c in seq.after(s.calls, before) {
+        assert c.face == .OpenAi
+    }
+    assert s.calls[before + 1].authorization == .Some("Bearer fpk_live_other") // the key each carried, for a test to read
+
+    // the shared levers, in the limiter's shapes
+    s.failures.push(.Some(429))
+    s.failures.push(.Some(503))
+    let r = answer(mut s, openai(chat, key))
+    let e = js.at(read(r), "error")
+    assert (r.status, js.at(e, "type"), js.at(e, "code")) == (429u16, js.text("usage_limit"), js.text("burst_window_limit_exceeded"))
+    assert js.at(e, "retry_after").as_u64().is_some() && js.at(e, "reset_at").as_str().is_some() // {e}
+    assert refusal(answer(mut s, openai(chat, key))) == (503u16, "upstream_unavailable")
+    s.down = ["glm-5-3-flash"]
+    assert refusal(answer(mut s, openai(streamed, key))) == (502u16, "upstream_unavailable")
+    s.down.clear()
+    assert answer(mut s, openai(chat, key)).status == 200 // up again
+    // the Workers AI face is as it was, beside it
+    let r = answer(mut s, posted("/run/${fragment.core.models.DEEPSEEK_FLASH}", chat_of([("user", "hi")])))
+    assert r.status == 200 && header(r, "cf-aig-log-id").is_some() && deep(read(r), "/usage/neurons").as_f64().is_some()
+    assert base.must(seq.last(s.calls), "one").face == .WorkersAi
+}
+
+/// Goal: the OpenAI-compatible face answers OpenRouter's GLM-5.3 Flash
+/// as OpenRouter does: its usage tells cached tokens and a cost, and a
+/// stream's comes on its accounting frame (a last chunk that keeps a
+/// content-free choice), which the route's meter reads on an
+/// OpenAI-compatible API, and Workers AI's never; the request's body is
+/// kept whole, its provider routing included. Method: a call each way.
+test "the openai face answers openrouters model as openrouter does" {
+    let s = State { key: .Some("sk-or-test") }
+    let model = fragment.core.models.OPENROUTER_FLASH
+    let chat = with(with(chat_of([("user", "hello")]), "model", js.text(model)), "provider", js.obj([("zdr", js.yes(true))]))
+    let key: Option<str> = .Some("Bearer sk-or-test")
+    s.usage.push(Used { prompt: 50, cached: 30, completion: 7 })
+    let r = answer(mut s, openai(with(chat.clone(), "stream", js.yes(false)), key))
+    let v = read(r)
+    assert (r.status, deep(v, "/usage/prompt_tokens_details/cached_tokens"), deep(v, "/usage/cost").as_f64().is_some()) == (200u16, js.of(30u64), true) // {v}
+    assert js.at(base.must(seq.last(s.calls), "one").body, "provider") == js.obj([("zdr", js.yes(true))]) // the body as it came
+    s.usage.push(Used { prompt: 50, cached: 30, completion: 7 })
+    let r = answer(mut s, openai(with(chat, "stream", js.yes(true)), key))
+    let lines = events(r.body)
+    let frame = base.must(seq.last(lines), "one")
+    assert (deep(frame, "/choices/0/delta/content"), deep(frame, "/choices/0/finish_reason"), deep(frame, "/usage/completion_tokens")) == (js.text(""), js.text("stop"), js.of(7u64))
+    for l in seq.first_of(lines, lines.len() - 1) {
+        assert js.at(l, "usage").is_null() // usage on the frame alone
+    }
+    let routed: fragment.core.models.Upstream = js.read(js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://openrouter.ai/api/v1")),
+        ("model", js.text(model)),
+    ]))?
+    let metered = fragment.core.models.Stream.default().on(routed)
+    let nowhere: Option<Vec<u8>> = .None
+    metered.push(r.body, mut nowhere)
+    let used = fragment.core.models.usage_of(model, base.must(metered.usage(), "a usage"))
+    assert used == .Some(fragment.core.price.usage.Usage.Tokens { model: "$model", input: 20, cached_input: 30, cache_write: 0, output: 7 })
+    let defaults = fragment.core.models.Models.defaults()
+    let deltas = fragment.core.models.Stream.default().on(defaults.slots[defaults.routes[defaults.default].slot].upstream)
+    deltas.push(r.body, mut nowhere)
+    assert deltas.usage().is_none() // on Workers AI, a chunk with a choice carries a delta
+}
+
+/// Goal: what a model says of an image tells which image it was:
+/// its kind and size. Method: a PNG, JPEGs of two sizes, and bytes
+/// that are none.
+test "an image is described from its bytes" {
+    assert describe_image(png_url()) == "I see an image, a 1x1 PNG"
+    let wide = "data:image/jpeg;base64,${base64.encode(image_bytes("a wide screen"))}"
+    assert describe_image(wide) == "I see an image, a 1536x1024 JPEG"
+    assert describe_image("data:image/jpeg;base64,${base64.encode(image_bytes("a screen"))}") == "I see an image, a 1024x1024 JPEG"
+    assert describe_image("data:image/png;base64,aGk=") == "I see an image I cannot read"
+    assert reply_text(transcript_reply(shown(wide))) == "scripted: I see an image, a 1536x1024 JPEG"
+}
+
+/// Goal: `look at your screen` is a computer_use capture, called as
+/// Hermes offers the tool (directly, or deferred behind its
+/// `tool_search` and called through `tool_call`), and its answer quotes
+/// what the vision model said of the screenshot. Method: each way it is
+/// offered, and a capture's result as Hermes gives it.
+test "a look at the screen is a capture" {
+    let capture = js.obj([("action", js.text("capture")), ("mode", js.text("vision")), ("app", js.text("screen"))])
+    let look = chat_of([("user", "[paul] look at your screen")])
+    let c = reply_calls(transcript_reply(with(look.clone(), "tools", offering(["computer_use"]))))
+    assert c.len() == 1 && c[0].0 == "computer_use" && c[0].1 == capture
+    let bridged = js.list([js.obj([
+        ("type", js.text("function")),
+        ("function", js.obj([("name", js.text("tool_search")), ("description", js.text("… computer_use: Background desktop control …"))])),
+    ]), js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("tool_call"))]))])])
+    let c = reply_calls(transcript_reply(with(look.clone(), "tools", bridged)))
+    assert c.len() == 1 && c[0].0 == "tool_call" && c[0].1 == js.obj([("calls", js.list([js.obj([("name", js.text("computer_use")), ("arguments", capture)])]))])
+    assert reply_text(transcript_reply(with(look, "tools", js.list([])))) == "scripted: no computer_use among my tools"
+    // the capture's result: Hermes' JSON, the vision model's words in it
+    let result = js.obj([
+        ("mode", js.text("vision")),
+        ("width", js.of(1456u64)),
+        ("summary", js.text("capture mode=vision 1456x816")),
+        ("vision_analysis", js.text("scripted: I see an image, a 1456x816 PNG")),
+        ("vision_analysis_routed_via", js.text("auxiliary.vision")),
+    ]).encode()
+    let ran = chat_of([("user", "[paul] look at your screen"), ("assistant", ""), ("tool", js.list([js.obj([("result", js.text(result))])]).encode())])
+    assert reply_text(transcript_reply(ran)) == "scripted: the screen: I see an image, a 1456x816 PNG"
+}

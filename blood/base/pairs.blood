@@ -1,0 +1,73 @@
+/// Pairs in JSON. Blood's `@derive(std.Json)` refuses a field that is a
+/// tuple; serde writes one as a list, `[a, b]`. In an `impl` by hand:
+///
+///     o.field_if(x.given.is_some(), "given", js.maybe_two(x.given))
+///     given: js.read_maybe_two(f.or("given", std.json.Value.Null)?)?,
+namespace js
+
+/// `(a, b)` as serde writes it.
+pub fn two<A: std.Json, B: std.Json>(p: (A, B)) -> std.json.Value {
+    js.list([js.of(p.0), js.of(p.1)])
+}
+
+/// A list of exactly two, as serde reads a pair.
+pub fn read_two<A: std.Json, B: std.Json>(v: std.json.Value) -> (A, B) fails { std.json.Bad } {
+    let items = js.array(v) ?? fail js.missing("a list of two")
+    if items.len() != 2 {
+        fail js.missing("a list of two")
+    }
+    (js.read<A>(items[0])?, js.read<B>(items[1])?)
+}
+
+/// `Option<(A, B)>`: null for none.
+pub fn maybe_two<A: std.Json, B: std.Json>(p: Option<(A, B)>) -> std.json.Value {
+    match p {
+        .Some(x) => two(x),
+        .None => std.json.Value.Null,
+    }
+}
+
+pub fn read_maybe_two<A: std.Json, B: std.Json>(v: std.json.Value) -> Option<(A, B)> fails { std.json.Bad } {
+    if v is .Null {
+        return .None
+    }
+    .Some(read_two<A, B>(v)?)
+}
+
+/// `Vec<(A, B)>`.
+pub fn twos<A: std.Json, B: std.Json>(xs: [(A, B)]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for x in xs {
+        out.push(two(x))
+    }
+    js.list(out)
+}
+
+pub fn read_twos<A: std.Json, B: std.Json>(v: std.json.Value) -> Vec<(A, B)> fails { std.json.Bad } {
+    let out: Vec<(A, B)> = []
+    for x in js.array(v) ?? fail js.missing("a list of pairs") {
+        out.push(read_two<A, B>(x)?)
+    }
+    out
+}
+
+/// `Vec<(A, B, C)>`, each a list of three.
+pub fn threes<A: std.Json, B: std.Json, C: std.Json>(xs: [(A, B, C)]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for x in xs {
+        out.push(js.list([js.of(x.0), js.of(x.1), js.of(x.2)]))
+    }
+    js.list(out)
+}
+
+pub fn read_threes<A: std.Json, B: std.Json, C: std.Json>(v: std.json.Value) -> Vec<(A, B, C)> fails { std.json.Bad } {
+    let out: Vec<(A, B, C)> = []
+    for x in js.array(v) ?? fail js.missing("a list of triples") {
+        let items = js.array(x) ?? fail js.missing("a list of three")
+        if items.len() != 3 {
+            fail js.missing("a list of three")
+        }
+        out.push((js.read<A>(items[0])?, js.read<B>(items[1])?, js.read<C>(items[2])?))
+    }
+    out
+}

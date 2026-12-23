@@ -1,0 +1,223 @@
+namespace fragment.cli.gardener
+
+priv fn member(principal: str, role: fragment.proto.Role, kind: fragment.proto.IdentityKind) -> fragment.proto.Member {
+    fragment.proto.Member {
+        principal: principal.clone(),
+        role,
+        added_by: "npub1owner",
+        added_at: 1,
+        kind: .Some(kind),
+        owner: .None,
+        email: .None,
+        lend: .None,
+        door: .None,
+    }
+}
+
+test "health flags removed demoted or incomplete gardener" {
+    let active = js.obj([
+        ("cadence", js.text("daily")),
+        ("agent", js.text("wren--k3x9")),
+        ("agentIdentity", js.text("npub1wren")),
+        ("agentOwner", js.text("npub1bob")),
+        ("scheduleId", js.of(7i64)),
+    ])
+    assert !assess_health(active, .Some([member("npub1bob", fragment.proto.Role.Editor, fragment.proto.IdentityKind.Person)])).needs_gardener
+    assert !assess_health(active, .Some([member("npub1bob", fragment.proto.Role.Owner, fragment.proto.IdentityKind.Person)])).needs_gardener
+
+    // Missing scheduleId -> incomplete (install did not complete).
+    let incomplete = js.obj([
+        ("cadence", js.text("daily")),
+        ("agent", js.text("wren--k3x9")),
+        ("agentIdentity", js.text("npub1wren")),
+        ("agentOwner", js.text("npub1bob")),
+        ("scheduleId", std.json.Value.Null),
+    ])
+    let inc = assess_health(incomplete, .Some([member("npub1bob", fragment.proto.Role.Editor, fragment.proto.IdentityKind.Person)]))
+    assert inc.needs_gardener
+    assert inc.state == "incomplete"
+
+    // Demoted to viewer -> needs reassignment.
+    let demoted = assess_health(active, .Some([member("npub1bob", fragment.proto.Role.Viewer, fragment.proto.IdentityKind.Person)]))
+    assert demoted.needs_gardener
+    assert demoted.state == "needs_gardener"
+
+    // Owner demoted to viewer even if agent has an editor row -> capped by owner (`permit::decide`).
+    let owner_demoted_with_agent_row = assess_health(
+        active,
+        .Some([member("npub1bob", fragment.proto.Role.Viewer, fragment.proto.IdentityKind.Person), member("npub1wren", fragment.proto.Role.Editor, fragment.proto.IdentityKind.Agent)]),
+    )
+    assert owner_demoted_with_agent_row.needs_gardener
+
+    // Removed completely -> needs reassignment.
+    let removed = assess_health(active, .Some([member("npub1alice", fragment.proto.Role.Owner, fragment.proto.IdentityKind.Person)]))
+    assert removed.needs_gardener
+
+    // Owner not in, the agent's own editor row -> it acts as itself (`permit::acts_as_itself`).
+    assert !assess_health(active, .Some([member("npub1wren", fragment.proto.Role.Editor, fragment.proto.IdentityKind.Agent)])).needs_gardener
+    // FIN-1277: owner not in, an owner row of the agent's -> owning is never an agent's
+    // (`permit::AGENT_ROLE_MAX`), so it acts for its owner, who holds nothing here: the
+    // brain refuses its writes, and its health says so.
+    let agent_owns = assess_health(active, .Some([member("npub1wren", fragment.proto.Role.Owner, fragment.proto.IdentityKind.Agent)]))
+    assert agent_owns.needs_gardener
+
+    // Standalone agent (no owner row) demoted to viewer -> needs reassignment.
+    let standalone = js.obj([
+        ("cadence", js.text("daily")),
+        ("agent", js.text("wren--k3x9")),
+        ("agentIdentity", js.text("npub1wren")),
+        ("agentOwner", std.json.Value.Null),
+        ("scheduleId", js.of(7i64)),
+    ])
+    let agent_demoted = assess_health(standalone, .Some([member("npub1wren", fragment.proto.Role.Viewer, fragment.proto.IdentityKind.Agent)]))
+    assert agent_demoted.needs_gardener
+    assert !assess_health(standalone, .Some([member("npub1wren", fragment.proto.Role.Editor, fragment.proto.IdentityKind.Agent)])).needs_gardener
+
+    // Off brain never flags needs_gardener.
+    let off = js.obj([("cadence", js.text("off")), ("agent", std.json.Value.Null), ("scheduleId", std.json.Value.Null)])
+    assert assess_health(off, .Some([])).state == "off"
+}
+
+// Codex on #1765: any app may say it is a brain, so a brain's Gardener
+// answers are its own code's. The CLI removes or fires only a schedule it
+// reads on the agent as guarded by that brain's own gardener_check, and
+// installs only such a schedule, never one the answer merely names.
+priv const BRAIN: str = "garden--a1b2"
+priv const AGENT: str = "wren--k3x9"
+
+priv fn schedule(id: i64, when: Option<std.json.Value>) -> std.json.Value {
+    let s = js.obj([
+        ("id", js.of(id)),
+        ("cron", js.text("0 9 * * *")),
+        ("said", js.text("Every day at 09:00 UTC")),
+        ("channel", js.text("tasks")),
+        ("record", js.obj([("kind", js.text("routine")), ("text", js.text("Water the plants"))])),
+        ("createdBy", js.text("npub1bob")),
+        ("createdAt", js.of(1i64)),
+        ("paused", js.yes(false)),
+    ])
+    if when is .Some(w) {
+        js.put(mut s, "when", w.clone())
+    }
+    s
+}
+
+priv fn guard(brain: str) -> std.json.Value {
+    js.obj([
+        ("fragment", js.of(brain)),
+        ("op", js.text("gardener_check")),
+        ("input", js.obj([("agent", js.of(AGENT)), ("revision", js.of(4i64))])),
+        ("field", js.text("due")),
+    ])
+}
+
+/// A fake host: the brain answers `gardener_status` and
+/// `gardener_configure` as given, the agent lists a routine (#1) and the
+/// brain's Gardener schedule (#2), and every request is kept.
+@inline priv fn hosted(status: std.json.Value, configured: std.json.Value, f: |fragment.cli.api.Client, std.sync.Mutex<Vec<str>>| -> () from {}) needs { fcli.All } fails { os.Error, fcli.Error } {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    defer { let _ = seen.into_inner() }
+    let server = fragment.fakes.http.Server.start(0)?
+    defer { server.free() }
+    scope {
+        let served = fork { server.serves({ r => answers(status, configured, seen, r) }) }
+        defer { server.stop(); std.tasks.Task.join_ok(move served) }
+        f(fragment.cli.api.Client.new(server.url, fragment.cli.auth.fixed(7)), seen)
+    }
+}
+
+priv fn answers(status: std.json.Value, configured: std.json.Value, seen: std.sync.Mutex<Vec<str>>, r: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    seen.with({ mut s => s.push("${r.method} ${r.path}") })
+    let gardener = schedule(2, .Some(guard(BRAIN)))
+    let (members, schedules) = ("/api/f/$BRAIN/members", "/api/f/$AGENT/schedules")
+    match (r.method, r.path) {
+        ("POST", p) if p == op("gardener_status") => fragment.fakes.http.Response.json(200, js.obj([("result", status.clone()), ("replayed", js.yes(false))])),
+        ("POST", p) if p == op("gardener_configure") => fragment.fakes.http.Response.json(200, js.obj([("result", configured.clone()), ("replayed", js.yes(false))])),
+        ("GET", p) if p == members => fragment.fakes.http.Response.json(200, js.obj([("members", js.list([]))])),
+        ("GET", p) if p == schedules => fragment.fakes.http.Response.json(200, js.obj([("schedules", js.list([schedule(1, .None), gardener]))])),
+        ("POST", p) if p.ends_with("/fire") => fragment.fakes.http.Response.json(200, js.obj([("fired", js.yes(true)), ("skipped", js.yes(false)), ("schedule", gardener)])),
+        ("DELETE", _) => fragment.fakes.http.Response.json(200, js.obj([("ok", js.yes(true)), ("removed", js.of(1i64))])),
+        _ => fragment.fakes.http.Response.json(404, js.obj([("code", js.text("not_found")), ("message", js.text("not here"))])),
+    }
+}
+
+priv fn op(name: str) -> str {
+    "/api/f/$BRAIN/ops/$name"
+}
+
+/// The requests so far that `f` takes.
+@inline priv fn asked(seen: std.sync.Mutex<Vec<str>>, f: |str| -> bool) -> Vec<str> {
+    seen.with({ mut s => s.clone() }).filter({ r => f(r) })
+}
+
+priv fn gardened(id: i64) -> std.json.Value {
+    js.obj([
+        ("cadence", js.text("daily")),
+        ("revision", js.of(4i64)),
+        ("agent", js.of(AGENT)),
+        ("agentIdentity", std.json.Value.Null),
+        ("agentOwner", std.json.Value.Null),
+        ("scheduleId", js.of(id)),
+        ("pending", js.of(2i64)),
+    ])
+}
+
+test "garden now fires only the brains own gardener schedule" {
+    provide { fcli.Host } {
+        hosted(gardened(1), js.obj([]), { c, seen =>
+            assert (try run(c, BRAIN, true)).is_err() // a routine the brain names is not its Gardener's
+            assert asked(seen, { r => r.ends_with("/fire") }).is_empty() // {:?}
+        })?
+        hosted(gardened(2), js.obj([]), { c, seen =>
+            let fired = run(c, BRAIN, false)?
+            assert js.is_true(fired, "fired")
+            assert asked(seen, { r => r == "POST /api/f/$AGENT/schedules/2/fire" }).len() > 0
+        })?
+    }
+}
+
+test "a brains answer removes only its own gardener schedule" {
+    provide { fcli.Host } {
+        for named in [1i64, 2] {
+            let removed: Vec<str> = if named == 1 { [] } else { ["DELETE /api/f/$AGENT/schedules/2"] }
+            let off = js.obj([
+                ("changed", js.yes(true)),
+                ("cadence", js.text("off")),
+                ("revision", js.of(5i64)),
+                ("agent", js.of(AGENT)),
+                ("previousAgent", js.of(AGENT)),
+                ("previousScheduleId", js.of(named)),
+            ])
+            hosted(gardened(named), off, { c, seen =>
+                let _ = set(c, BRAIN, .Some("off"), .None, .None, false)?
+                assert asked(seen, { r => r.starts_with("DELETE") }) == removed // schedule #{named}
+            })?
+        }
+    }
+}
+
+test "a schedule not guarded by the brains own check is never installed" {
+    provide { fcli.Host } {
+        let others: Vec<Option<std.json.Value>> = [.Some(guard("other--c3d4")), .Some(js.obj([("fragment", js.of(BRAIN)), ("op", js.text("pending_captures")), ("field", js.text("count"))])), .None]
+        for when in others {
+            let answer = js.obj([
+                ("changed", js.yes(true)),
+                ("cadence", js.text("daily")),
+                ("revision", js.of(5i64)),
+                ("agent", js.of(AGENT)),
+                ("schedule", js.obj([
+                    ("cron", js.text("0 6 * * *")),
+                    ("channel", js.text("tasks")),
+                    ("record", js.obj([("kind", js.text("routine")), ("text", js.text("Garden"))])),
+                ])),
+            ])
+            if when is .Some(w) {
+                js.set(mut answer, ["schedule", "when"], w.clone())
+            }
+            hosted(gardened(2), answer, { c, seen =>
+                assert (try set(c, BRAIN, .Some("daily"), .None, .None, false)).is_err() // {when:?}
+                assert asked(seen, { r => r == "POST /api/f/$AGENT/schedules" }).is_empty() // {when:?}: {:?}
+            })?
+        }
+    }
+}

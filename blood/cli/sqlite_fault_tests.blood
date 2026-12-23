@@ -1,0 +1,38 @@
+namespace fcli
+
+/// SQLite's refusal is told as the Rust tells it: rusqlite's words, then
+/// the code they come from, its error's source.
+test "a refusal of SQLite's names its code" {
+    provide { fcli.Host } {
+        let dir = paths.join(os.temp_dir(), "fragment-sqlite-fault-${os.pid()}-${fcli.random_hex(8)}")
+        base.sure(try files.create_dir_all(dir), "the folder")
+        defer { let _ = try files.remove_dir_all(dir) }
+        let path = paths.join(dir, "words.txt")
+        base.sure(try files.write_text(path, "no database, but as long as the head of one, a hundred bytes, or SQLite says nothing of it until there is more of it to read"), "the words")
+        let db = base.sure(try rusqlite.Connection.open(path), "opened")
+        defer { let _ = try db.close() }
+        let e = (try db.execute_batch("CREATE TABLE t (a)")).err()
+        assert fcli.own(base.must(e, "a refusal")).whole() == "file is not a database: Error code 26: file is not a database"
+        let good = base.sure(try rusqlite.Connection.open(paths.join(dir, "own.db")), "opened")
+        defer { let _ = try good.close() }
+        let wrong = (try good.execute_batch("CREATE TABLE t (a); CREATE TABLE t (a)")).err()
+        assert fcli.own(base.must(wrong, "a refusal")).whole() == "table t already exists in  CREATE TABLE t (a) at offset 14: Error code 1: SQL logic error"
+        let q = base.sure(try good.prepare("SELECT 1, CAST(x'6162ff' AS TEXT)"), "a question")
+        defer { q.finalize() }
+        base.sure(try q.query([]), "asked")
+        let row = base.must(base.sure(try q.next(), "a row"), "a row")
+        let odd = (try row.get<str>(1)).err()
+        assert fcli.own(base.must(odd, "a refusal")).whole() == "invalid utf-8 sequence of 1 bytes from index 2 at index 1: invalid utf-8 sequence of 1 bytes from index 2"
+        // its own words, SQLite not asked: nothing under them
+        let none = (try good.row("SELECT a FROM t", [])).err()
+        assert fcli.own(base.must(none, "a refusal")).whole() == "Query returned no rows"
+    }
+}
+
+test "SQLite's words for a code, an extended one's by its last byte" {
+    assert sqlite_words(5) == "database is locked"
+    assert sqlite_words(261) == "database is locked"
+    assert sqlite_words(516) == "abort due to ROLLBACK"
+    assert sqlite_words(2067) == "constraint failed"
+    assert sqlite_words(24) == "unknown error"
+}

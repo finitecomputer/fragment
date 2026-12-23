@@ -1,0 +1,11 @@
+/// A doc: a page of writing that its readers leave notes on, paragraph by
+/// paragraph, as a document's comments. The notes are the package `notes`,
+/// which this app takes whole: a fragment of your own adds them the same
+/// way. Operations of the doc's own go in this list beside them, under
+/// names of their own.
+namespace doc
+
+@export("app")
+pub fn main() needs { app.Host } {
+    app.serve({ mut ops => notes.with(mut ops) })
+}

@@ -1,0 +1,512 @@
+///! What runs a node: the pinned tools, its port and its log, and its
+/// process from its start to its end.
+namespace fragment.devstack
+
+/// The pinned Node and the wrangler that runs on it.
+pub struct Tools {
+    pub node: fragment.devstack.node.Node,
+    /// wrangler's entry script, the pinned one pnpm installed
+    /// (`node_modules/wrangler/bin/wrangler.js`).
+    pub wrangler: str,
+    /// `CACHE_DIR`, absolute.
+    pub cache: str,
+}
+
+/// The pinned Node, fetched on first use; node_modules from the pinned
+/// pnpm when missing or stale; and the wrangler package.json pins,
+/// checked by version. Nothing from PATH.
+pub fn Tools.locate() -> Tools needs { task.All } fails { base.Oops } {
+    let root = repo_root()
+    let cache = paths.join(root, CACHE_DIR)
+    let own = paths.join(root, TOOLS_DIR)
+    let node = fragment.devstack.node.locate(own) catch { e => fail base.oops("$e") }
+    fragment.devstack.pnpm.ensure_modules(node, root, own, cache) catch { e => fail base.oops("$e") }
+    let wrangler = paths.join(root, "node_modules/wrangler/bin/wrangler.js")
+    if !files.is_file(wrangler) {
+        fail base.oops("no wrangler at $wrangler (pnpm installs it: remove node_modules, and the next run installs it again)")
+    }
+    let tools = Tools { node, wrangler, cache }
+    let asked = tools.wrangler()?.arg("--version").stdin(.Null)
+    let out = asked.output() catch { e => fail base.within(e, "run ${tools.node.node} ${tools.wrangler} --version") }
+    let version = std.text.from_utf8_lossy(out.stdout)
+    if !version.contains(WRANGLER_VERSION) {
+        fail base.oops("wrangler $WRANGLER_VERSION is required (package.json), found ${base.quoted(base.trimmed(version))} (${base.trimmed(std.text.from_utf8_lossy(out.stderr))})")
+    }
+    tools
+}
+
+/// `<node> <wrangler.js>` in the environment every JavaScript process
+/// here gets (`node::Node::script`), with wrangler's own cache in
+/// `CACHE_DIR` too (`WRANGLER_CACHE_DIR`) and no metrics sent.
+pub fn Tools.wrangler(me: Tools) -> proc.Command needs { os.All } fails { base.Oops } {
+    let cmd = me.node.script(me.wrangler, me.cache) catch { e => fail base.oops("$e") }
+    cmd.env("WRANGLER_CACHE_DIR", paths.join(me.cache, "wrangler")).env("WRANGLER_SEND_METRICS", "false")
+}
+
+/// Whether a boot's log says wrangler's build of the Worker failed:
+/// wrangler 4.145.0 (`logBuildFailure`) says "Build failed with N
+/// error(s):" and each of esbuild's errors after it, in one write. A dev
+/// server whose build failed stays up waiting for a file to change: it
+/// neither gets ready nor exits, so without this a start waited out
+/// READY_TIMEOUT (runs 41655792118 and 41655789661: an import of a file the
+/// node's copy of cell/ did not have, 900 s on each shard).
+fn build_failed(text: str) -> bool {
+    let rest = text.clone()
+    while base.split_once(rest, "Build failed with ") is .Some((_, count)) {
+        let digits = 0u64
+        while digits < count.len() && std.text.is_ascii_digit(std.bytes.of_str(count)[digits]) {
+            digits += 1
+        }
+        if digits > 0 && count[digits..].starts_with(" error") {
+            return true
+        }
+        rest = count
+    }
+    false
+}
+
+/// The port a boot's log says wrangler is ready on (`Ready on
+/// http://127.0.0.1:<port>`): its own pick, a boot's log saying it once.
+fn ready_port(text: str) -> Option<u16> {
+    // up to a second one, which `split(…).nth(1)` ends at
+    let (_, after) = base.split_once(text, "Ready on http://127.0.0.1:")?
+    let digits = 0u64
+    while digits < after.len() && std.text.is_ascii_digit(std.bytes.of_str(after)[digits]) {
+        digits += 1
+    }
+    if digits == after.len() {
+        return .None
+    }
+    nums.read_u16(after[..digits]).filter({ p => p != 0 })
+}
+
+pub struct NodeOptions {
+    /// The platform Worker's project: `cell/` for `xtask dev`, a staged
+    /// copy for the e2e. Its state (`.wrangler/state`) lives there, the
+    /// local Secrets Store's among it. Its fleet is configured first
+    /// (`Fleet.configure`; `clear_state` before that discards the state).
+    pub project: str,
+    /// The node's port, bound by its maker (`hold_port`) and held as long as
+    /// it likes, the e2e's across the node's lives: each life's front door
+    /// listens on a share of it, so the port is never let go between a pick
+    /// and a bind, nor while the node is down (a client dialing then waits
+    /// for the next life, as one dialing during a boot does).
+    pub listener: fragment.devstack.front.Held,
+    /// Where each boot's log goes (`node-<port>-<boot>.log`): wrangler's
+    /// own debug logs beside the Worker's output, always, as the front
+    /// door reads the runtime's address there (front.rs).
+    pub log_dir: str,
+    /// A process group of its own, so the e2e crashes wrangler and workerd
+    /// as one. `xtask dev` keeps it in the terminal's, so Ctrl-C reaches it
+    /// as it reaches xtask: in a group of its own, it outlived a Ctrl-C,
+    /// holding its port.
+    pub own_group: bool,
+}
+
+pub fn NodeOptions.port(me: NodeOptions) -> u16 needs { task.All } {
+    me.listener.port()
+}
+
+/// Lets its port go, with whoever else holds it.
+pub fn NodeOptions.free(move me: NodeOptions) needs { task.All } {
+    let NodeOptions { project: _, listener, log_dir: _, own_group: _ } = move me
+    listener.free()
+}
+
+/// 127.0.0.1:`port` (0: one the kernel picks), bound for a node's
+/// `NodeOptions::listener`.
+pub fn hold_port(port: u16) -> fragment.devstack.front.Held needs { task.All } fails { base.Oops } {
+    fragment.devstack.front.Held.new(net.listen(std.sys.SocketAddr.localhost(port)) catch { e => fail base.within(e, "the node's port :$port is taken") })
+}
+
+/// Boots of one port whose logs one directory keeps; a start past this
+/// asks for the directory to be cleared rather than scanning without end.
+pub const BOOT_LOGS_MAX: u64 = 10_000
+
+/// A new log for a boot on `port`: `node-<port>-<boot>.log`, the first
+/// boot number `dir` has no log for. A node started again on its port (the
+/// e2e's restarts) never truncates the log of the one before, which a
+/// crash leaves there, and its own `Ready on` is the only one in its file.
+fn boot_log(dir: str, port: u16) -> (str, files.File) needs { os.All } fails { base.Oops } {
+    made_dir(dir)?
+    for boot in 1..BOOT_LOGS_MAX + 1 {
+        let path = paths.join(dir, "node-$port-$boot.log")
+        match (try files.Open { append: true, create_new: true, ..files.how() }.open(path)) {
+            .Ok(file) => return (path, move file),
+            .Err(e) => if !(e.kind is .AlreadyExists) {
+                fail base.within(e, "create $path")
+            }
+        }
+    }
+    fail base.oops("$dir holds $BOOT_LOGS_MAX logs of nodes on :$port already; clear it")
+}
+
+/// A node's output on its way: its two streams' ends here, the boot's log,
+/// and the front door that hears them.
+struct Hearing {
+    streams: [i32; 2],
+    log: fragment.devstack.front.Log,
+    heard: fragment.devstack.front.Heard,
+}
+
+fn Hearing.free(move h: Hearing) needs { os.All } {
+    let Hearing { streams, log, heard } = move h
+    for fd in streams {
+        proc.shut(fd)
+    }
+    log.free()
+    heard.free()
+}
+
+/// wrangler's output, each line as it comes: into the boot's log, and
+/// heard by the front door (front.rs), which learns that wrangler is gone
+/// once both streams end.
+fn hears(move h: Hearing) needs { task.All } {
+    let partial: Vec<Vec<u8>> = [[], []]
+    let open = [true, true]
+    let buf = Vec.zeroed_u8(64 * 1024)
+    while open[0] || open[1] {
+        let waits: Vec<(i32, bool)> = []
+        for i in 0..2u64 {
+            if open[i] {
+                waits.push((h.streams[i], false))
+            }
+        }
+        if task.any_ready(waits, clock.NEVER) is .Cancelled {
+            break
+        }
+        for i in 0..2u64 {
+            if !open[i] {
+                continue
+            }
+            match (try std.os.Libc.read(h.streams[i], mut buf)) {
+                .Ok(n) => {
+                    partial[i].push_bytes(buf[0..n.to_u64()])
+                    if n == 0 {
+                        open[i] = false
+                    }
+                    let done = said(h, partial[i], !open[i])
+                    partial[i] = seq.after(partial[i], done)
+                }
+                .Err(std.os.Errno { code }) => if code != std.os.EINTR && code != std.os.EAGAIN {
+                    open[i] = false
+                }
+            }
+        }
+    }
+    h.heard.ended()
+    h.free()
+}
+
+/// Every whole line of `text` written and heard, with the last one, whole
+/// or not, once its stream has ended: how much of it that is.
+priv fn said(h: Hearing, text: [u8], ended: bool) -> u64 needs { os.All } {
+    let at = 0u64
+    loop {
+        let lf = std.bytes.find_byte(text, at, text.len(), '\n')
+        let end = if lf < text.len() { lf + 1 } else if ended { text.len() } else { at }
+        if end == at {
+            return at
+        }
+        h.log.write(text[at..end])
+        h.heard.line(text[at..end])
+        at = end
+    }
+}
+
+/// One node's process: `wrangler dev`, which runs workerd as its child, or
+/// `celld dev` (celld.rs), which supervises its own: in a process group of
+/// its own (`NodeOptions.own_group`), so a crash kills the whole node, or
+/// in the terminal's. Its port is its front door's (front.rs), which passes
+/// each connection to the runtime, past wrangler's own proxy (on a port of
+/// wrangler's, which no client is given), or to celld's port.
+///
+/// `stop`, `crash`, `wait` or `free` it: an early error must not leave a
+/// node holding the port.
+pub struct Node {
+    kid: proc.Kid,
+    own_group: bool,
+    /// What runs it, as errors name it (`wrangler dev`, `celld dev`).
+    what: str,
+    pub base: str,
+    pub port: u16,
+    /// This boot's log.
+    pub log: str,
+    reaped: bool,
+    /// Let go after the node is killed (`Node.free`): its port last.
+    front: fragment.devstack.front.Front,
+}
+
+/// How long after wrangler says it is ready it may take to name its
+/// runtime's address (front.rs): it does so at once, in the next lines.
+priv const RUNTIME_NAMED_WAIT: u64 = 30_000_000_000
+/// Set in VS Code's JavaScript Debug Terminal, it turns wrangler's
+/// inspector off (wrangler 4.145.0's `inspectorEnabled`), and with it the
+/// only lines that name the runtime's address (front.rs). Nothing here
+/// attaches to that debugger anyway: its loader comes through
+/// `NODE_OPTIONS`, which no JavaScript process here inherits
+/// (`node::VARS_CLEARED`). So wrangler never gets it.
+pub const WRANGLER_VARS_CLEARED: [str; 1] = ["VSCODE_INSPECTOR_OPTIONS"]
+/// wrangler's switch for miniflare's local trace store (`Node::start`).
+pub const LOCAL_TRACES: str = "X_LOCAL_OBSERVABILITY"
+
+/// Spawns a node's process (`cmd`: wrangler's or celld's), in a group of
+/// its own when `own_group`, its output heard line by line into the boot's
+/// log and by the front door (`hears`).
+fn spawn_node(stack: Stack, program: str, cmd: proc.Command, own_group: bool, log: fragment.devstack.front.Log, heard: fragment.devstack.front.Heard) -> proc.Kid needs { task.All } fails { base.Oops } {
+    // held across the spawn: `kill_started` either finds this node's
+    // group or has already refused it
+    let live = stack.live.lent()
+    let begun = try begun(program, cmd, own_group, live.ending)
+    if begun is .Ok((kid, _)) && own_group {
+        assert live.groups.len() < LIVE_NODES_MAX // a process runs at most {LIVE_NODES_MAX} nodes at once
+        live.groups.push(kid)
+    }
+    stack.live.back(move live)
+    let (kid, streams) = begun?
+    stack.jobs.go(.Hear(Hearing { streams, log: log.share(), heard: heard.share() }))
+    kid
+}
+
+/// The process, and its two output streams' ends here.
+priv fn begun(program: str, cmd: proc.Command, own_group: bool, ending: bool) -> (proc.Kid, [i32; 2]) needs { os.All } fails { base.Oops } {
+    if ending {
+        fail base.oops("this process is ending (a signal): no node starts")
+    }
+    // a write to one that has gone fails, and does not end this process
+    std.sys.Process.ignore_sigpipe()
+    let cmd = if own_group { cmd.clone().process_group(0) } else { cmd.clone() }
+    let (out, theirs) = proc.pipe() catch { e => fail base.oops("$e") }
+    let (err, its) = proc.pipe() catch { e => {
+        proc.shut(out)
+        proc.shut(theirs)
+        fail base.oops("$e")
+    } }
+    for fd in [out, err] {
+        let _ = try std.os.Libc.fcntl(fd, std.os.F_SETFL, std.os.O_NONBLOCK)
+    }
+    let kid = try cmd.start_kid(.Null, .To { fd: theirs }, .To { fd: its })
+    proc.shut(theirs)
+    proc.shut(its)
+    match kid {
+        .Ok(kid) => (kid, [out, err]),
+        .Err(e) => {
+            proc.shut(out)
+            proc.shut(err)
+            fail base.within(e, "start $program")
+        }
+    }
+}
+
+pub fn Node.start(stack: Stack, tools: Tools, opts: NodeOptions) -> (Node, u64) needs { task.All } fails { base.Oops } {
+    let config = local_config(opts.project)
+    if !files.is_file(config) {
+        fail base.oops("$config is not there: configure the fleet first (Fleet.configure)")
+    }
+    let cmd = wrangler_dev(tools, opts)?
+    let port = opts.port()
+    let (log, file) = boot_log(opts.log_dir, port)?
+    // wrangler's lines and the front door's requests, one file
+    let out = fragment.devstack.front.Log.new(move file)
+    let heard = fragment.devstack.front.Heard.new()
+    // the node's port, held before wrangler starts (front.rs)
+    let front = fragment.devstack.front.Front.serve(stack, opts.listener, heard, out)
+    let t0 = os.Instant.now()
+    let kid = try spawn_node(stack, tools.node.node, cmd, opts.own_group, out, heard)
+    out.free()
+    match kid {
+        .Err(e) => {
+            heard.free()
+            front.free()
+            fail e
+        }
+        .Ok(kid) => {
+            let node = Node.begun(kid, opts.own_group, "wrangler dev", port, log, move front)
+            let ready = try node.gets_ready(stack, heard, t0)
+            heard.free()
+            if ready is .Err(e) {
+                node.free(stack)
+                fail e
+            }
+            (move node, t0.elapsed())
+        }
+    }
+}
+
+/// `wrangler dev` as a node runs it.
+priv fn wrangler_dev(tools: Tools, opts: NodeOptions) -> proc.Command needs { os.All } fails { base.Oops } {
+    // the cell first, the Worker its port serves; the admin and the
+    // cleaner Workers beside it, in the same runtime, reached by the
+    // cell's bindings
+    let cmd = tools.wrangler()?.args(["dev", "-c", local_config(opts.project), "-c", admin_local_config(opts.project), "-c", cleaner_local_config(opts.project)])
+    // its own port (its proxy's, which nothing here dials: the front
+    // door goes to the runtime) and its inspector's, each of its own
+    // picking (`0`): one picked for it and let go before it bound could
+    // be another's by then (`bind(): Address already in use` at a node's
+    // boot, CI runs 40148072254 and 40937119767)
+    let cmd = cmd.args(["--ip", "127.0.0.1", "--port", "0", "--inspector-port", "0"])
+    let cmd = cmd.args(["--persist-to", state_dir(opts.project)])
+    // debug: the runtime's address is named there alone (front.rs)
+    let cmd = cmd.args(["--show-interactive-dev-session=false", "--log-level", "debug"])
+    // its own dev registry: a crashed node's entries (or another
+    // stack's Workers of the same names) never stand in for its own
+    let cmd = cmd.current_dir(opts.project).env("WRANGLER_LOG_PATH", opts.log_dir).env("WRANGLER_REGISTRY_PATH", paths.join(opts.project, ".wrangler/registry"))
+    // miniflare's local trace store: every invocation's trace in a
+    // SQLite of the node's state, for wrangler's local explorer, which
+    // nothing here reads. On this box's SSD it was most of what a node
+    // wrote (2026-11-19: a `computers` e2e run's workerd, 9.8 GB with
+    // it, 1.2 GB without). Off unless the caller's environment says
+    // otherwise (`X_LOCAL_OBSERVABILITY=true cargo xtask dev`).
+    if os.env(LOCAL_TRACES).is_none() {
+        cmd = cmd.env(LOCAL_TRACES, "false")
+    }
+    for name in WRANGLER_VARS_CLEARED {
+        cmd = cmd.env_remove(name)
+    }
+    cmd
+}
+
+/// A node just spawned, behind its front door.
+fn Node.begun(kid: proc.Kid, own_group: bool, what: str, port: u16, log: str, move front: fragment.devstack.front.Front) -> Node {
+    Node { kid, own_group, what: what.clone(), base: "http://127.0.0.1:$port", port, log: log.clone(), reaped: false, front: move front }
+}
+
+/// Waits until wrangler is ready and has named its runtime, or says why it
+/// will not be.
+priv fn Node.gets_ready(mut me: Node, stack: Stack, heard: fragment.devstack.front.Heard, t0: os.Instant) needs { task.All } fails { base.Oops } {
+    let proxied = 0u16
+    loop {
+        let text = read_log(me.log)
+        if ready_port(text) is .Some(port) {
+            proxied = port
+            break
+        }
+        if exited_unreaped(me.kid, 0) {
+            let status = me.reap(stack)?
+            fail base.oops("wrangler dev exited ($status) before it was ready:\n$text")
+        }
+        // neither ready nor gone: it waits for a file to change, and
+        // no file of a started node's changes under it (`build_failed`)
+        if build_failed(text) {
+            fail base.oops("wrangler dev's build failed, so it never gets ready:\n$text")
+        }
+        if t0.elapsed() > READY_TIMEOUT {
+            fail base.oops("wrangler dev on :${me.port} was not ready after ${READY_TIMEOUT / 1_000_000_000}s:\n$text")
+        }
+        if !task.sleep(os.ms(50)) {
+            fail base.oops("wrangler dev on :${me.port} was not waited for: the run is ending")
+        }
+    }
+    // fails loudly: never the proxy's path instead
+    let runtime = heard.named(RUNTIME_NAMED_WAIT) ?? fail base.oops("wrangler dev said it was ready on :$proxied but did not name its runtime's address in ${RUNTIME_NAMED_WAIT / 1_000_000_000}s (its debug output's reloadComplete, front.rs reads it; a wrangler that no longer says so needs front.rs changed):\n${read_log(me.log)}")
+    match (try net.connect("127.0.0.1", runtime, clock.NEVER)) {
+        .Ok(s) => s.close(),
+        .Err(e) => base.broken<()>("the runtime wrangler named listens: $e"),
+    }
+}
+
+/// A boot's log as it stands, "" when it cannot be read.
+fn read_log(path: str) -> str needs { os.All } {
+    match (try files.read(path)) {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes),
+        .Err(_) => "",
+    }
+}
+
+/// Signals its group when it has one of its own, else its process
+/// alone (wrangler stops workerd; celld its node). Not yet reaped, it is
+/// its own still, and takes the signal.
+priv fn Node.signal_group(me: Node, signal: i32) needs { os.All } {
+    assert !me.reaped // a node is signalled before it is reaped
+    me.kid.signal(signal, me.own_group)
+}
+
+/// SIGINT, as Ctrl-C stops it (celld dev, too, stops on it): wrangler
+/// shuts workerd down, and every write already answered is on disk.
+pub fn Node.stop(move me: Node, stack: Stack) needs { task.All } fails { base.Oops } {
+    me.signal_group(std.os.SIGINT)
+    let t0 = os.Instant.now()
+    while !exited_unreaped(me.kid, 50) {
+        if t0.elapsed() > STOP_TIMEOUT {
+            let what = me.what.clone()
+            me.free(stack)
+            fail base.oops("$what did not stop within ${STOP_TIMEOUT / 1_000_000_000}s")
+        }
+    }
+    // workerd may outlive wrangler by a moment; the port must be free for the next node
+    let reaped = try me.reap(stack)
+    me.free(stack)
+    let _ = reaped?
+}
+
+/// SIGKILL the node and workerd: a crash, with no graceful shutdown.
+pub fn Node.crash(move me: Node, stack: Stack) needs { task.All } {
+    me.free(stack)
+}
+
+/// Whether the node's process has exited, left for `wait` to reap.
+pub fn Node.exited(me: Node) -> bool needs { os.All } {
+    exited_unreaped(me.kid, 0)
+}
+
+/// What runs it, as errors name it (`wrangler dev`, `celld dev`).
+pub fn Node.what(me: Node) -> str {
+    me.what.clone()
+}
+
+/// Waits for the node's process to exit (the foreground `xtask dev`).
+pub fn Node.wait(move me: Node, stack: Stack) -> proc.Status needs { task.All } fails { base.Oops } {
+    let _ = exited_unreaped(me.kid, -1)
+    let status = try me.reap(stack)
+    me.free(stack)
+    status?
+}
+
+/// Reaps wrangler, which has exited and is not yet reaped (a zombie,
+/// whose process group id stays this node's while it is one): first
+/// its group's other processes SIGKILLed (workerd may outlive it), and
+/// the group struck from `Live`, under its lock, so `kill_started` never
+/// signals a group id the kernel is free to give another (#768).
+fn Node.reap(mut me: Node, stack: Stack) -> proc.Status needs { os.All } fails { base.Oops } {
+    assert !me.reaped // a node is reaped once
+    let live = stack.live.lent()
+    let killed = if me.own_group { try kill_group(me.kid) } else { Result<(), base.Oops>.Ok(()) }
+    if killed is .Err(e) {
+        stack.live.back(move live)
+        fail e
+    }
+    live.groups = seq.keep(live.groups, { g => g.pid != me.kid.pid })
+    // a zombie's: at once
+    let _ = exited_unreaped(me.kid, -1)
+    let status = me.kid.status()
+    me.reaped = true
+    stack.live.back(move live)
+    status ?? fail base.oops("${me.what}'s end was not told")
+}
+
+/// SIGKILL to wrangler, all it started (tree.rs: Chrome among them,
+/// in no group of wrangler's) and its group, a crash's, then reaped as
+/// `reap`.
+priv fn Node.kill(mut me: Node, stack: Stack) needs { os.All } {
+    if !me.reaped {
+        if me.own_group {
+            let _ = try kill_group(me.kid)
+        } else {
+            let _ = try fragment.devstack.tree.kill(me.kid.pid.to_u32())
+        }
+        me.kid.signal(std.sys.SIGKILL, false)
+        let _ = exited_unreaped(me.kid, -1)
+        let _ = try me.reap(stack)
+    }
+}
+
+/// Lets the node go: SIGKILLed first when it still runs, as `crash`
+/// does. A group id is signalled only while its leader is unreaped
+/// (`reap`, `kill`).
+pub fn Node.free(move me: Node, stack: Stack) needs { task.All } {
+    me.kill(stack)
+    let Node { kid, front, .. } = move me
+    kid.leave()
+    proc.shut(kid.ended)
+    front.free()
+}

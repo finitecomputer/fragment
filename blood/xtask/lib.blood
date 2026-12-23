@@ -1,0 +1,27 @@
+/// What every command uses: a command as errors show it, and one run.
+namespace fragment.xtask
+
+/// A command as errors show it: the program and its arguments only
+/// (`{cmd:?}` would print the environment set on it, where a deploy may
+/// hand wrangler its token).
+pub fn shown(cmd: proc.Command) -> str {
+    std.text.join(cmd.words_of(), " ")
+}
+
+pub fn run(cmd: proc.Command) needs { task.All } fails { base.Oops } {
+    let shown = shown(cmd)
+    let status = sh.status(cmd) catch { e => fail base.within(e, "could not start $shown") }
+    if !status.success() {
+        fail base.oops("$shown failed: $status")
+    }
+
+}
+
+/// Each target the release builds, and its asset's name: the `uname -s` and
+/// `uname -m` of the machines it runs on, which the install command names.
+pub const RELEASE_ASSETS: [(str, str); 4] = [
+    ("aarch64-apple-darwin", "Darwin-arm64"),
+    ("x86_64-apple-darwin", "Darwin-x86_64"),
+    ("x86_64-unknown-linux-musl", "Linux-x86_64"),
+    ("aarch64-unknown-linux-musl", "Linux-aarch64"),
+]

@@ -1,0 +1,159 @@
+/// Text as JavaScript counts and trims it, for an app that must go on
+/// answering as its JavaScript did: a `length` is UTF-16 units, and `\s` and
+/// `trim()` know JavaScript's white space (U+FEFF, not U+0085).
+namespace app
+
+/// `\s`: a space, or the end of a line.
+pub fn white(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 0x20 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+/// `s.trimStart()`.
+pub fn trim_start(s: str) -> str {
+    let at = 0u64
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if !white(c.c) { break }
+        at += c.len
+    }
+    s[at..].clone()
+}
+
+/// `s.trimEnd()`.
+pub fn trim_end(s: str) -> str {
+    let at = 0u64
+    let to = 0u64
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        at += c.len
+        if !white(c.c) { to = at }
+    }
+    s[..to].clone()
+}
+
+/// `s.trim()`.
+pub fn trim(s: str) -> str { trim_start(trim_end(s)) }
+
+/// `s.replace(/\s+/g, " ").trim()`: on one line.
+pub fn one_line(s: str) -> str {
+    let out = ""
+    let gap = false
+    for c in s.chars() {
+        if white(c) { gap = true; continue }
+        if gap && !out.is_empty() { out.push(" ") }
+        gap = false
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+/// `s.length`.
+pub fn units(s: str) -> u64 {
+    let n = 0u64
+    for c in s.chars() { n += if c > 0xFFFF { 2 } else { 1 } }
+    n
+}
+
+/// `s.slice(0, n)`. Where that cuts a character in half, the half is U+FFFD,
+/// as it is once JavaScript's text is stored or sent.
+pub fn cut(s: str, n: u64) -> str {
+    // no text has more units than bytes
+    if s.len() <= n { return s.clone() }
+    let out = ""
+    let left = n
+    for c in s.chars() {
+        let wide = if c > 0xFFFF { 2u64 } else { 1 }
+        if wide > left {
+            if left > 0 { out.push("\u{FFFD}") }
+            return out
+        }
+        left -= wide
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+/// `[...s].length`.
+pub fn points(s: str) -> u64 {
+    let n = 0u64
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// `[...s].slice(0, n).join("")`.
+pub fn first_points(s: str, n: u64) -> str {
+    let out = ""
+    let left = n
+    for c in s.chars() {
+        if left == 0 { break }
+        left -= 1
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+/// `String(v)`, for the value at `key` of `of`: what is not there is
+/// `undefined`.
+pub fn string(of: std.json.Value, key: str) -> str {
+    match held(of, key) { .Some(v) => shown(v), .None => "undefined" }
+}
+
+/// The value at `key`, `null` too; nothing where there is no such key.
+pub fn held(of: std.json.Value, key: str) -> Option<std.json.Value> {
+    let v = of.get(key) catch { _ => return .None }
+    .Some(v)
+}
+
+/// `String(v)`.
+pub fn shown(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Object { .. } => "[object Object]",
+        .List { items } => {
+            let out = ""
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                if !items[i].is_null() { out.push(shown(items[i])) }
+            }
+            out
+        }
+        _ => v.encode(),
+    }
+}
+
+/// JavaScript's own refusal of a value of the wrong shape: a job that fails
+/// with it says `TypeError: …`, as its JavaScript did.
+pub fn type_error(says: str) -> base.Oops { base.oops("TypeError: $says") }
+
+/// `Math.round(x)`: a half goes up.
+pub fn round(x: f64) -> i64 {
+    let whole = x.floor()
+    (if x - whole >= 0.5 { whole + 1.0 } else { whole }).to_i64()
+}
+
+/// `parts.join(between)`. (`std.text.join` is made for long lists, and is
+/// 10 KB of module.)
+@inline(never)
+pub fn joined(parts: [str], between: str) -> str {
+    let out = ""
+    for i in 0..parts.len {
+        if i > 0 { out.push(between) }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// `s.indexOf(what, from)`, in bytes. (`std.text.find` is made for long
+/// texts, and is 8 KB of module.)
+@inline(never)
+pub fn find(s: str, what: str, from: u64 = 0) -> Option<u64> {
+    let (b, w) = (std.bytes.of_str(s), std.bytes.of_str(what))
+    let at = from
+    while at + w.len() <= b.len() {
+        let n = 0u64
+        while n < w.len() && b[at + n] == w[n] { n += 1 }
+        if n == w.len() { return .Some(at) }
+        at += 1
+    }
+    .None
+}

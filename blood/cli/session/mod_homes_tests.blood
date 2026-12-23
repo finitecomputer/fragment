@@ -1,0 +1,433 @@
+/// `session`'s tests of homes: what a path names, a moved home's files,
+/// a zip of one.
+namespace fragment.cli.session
+
+/// A file of a home, last changed at `at` (in seconds).
+priv fn put(dir: str, path: str, bytes: [u8], at: i64) needs { fcli.All } {
+    let p = paths.join(dir, path)
+    base.sure(try files.create_dir_all(base.must(paths.parent(p), "a file has a folder")), "its folder")
+    base.sure(try files.write(p, bytes), "a file")
+    base.sure(try files.set_modified(p, at * 1_000_000_000), "its time")
+}
+
+/// A home as a move stages one (layout `finite-computer`), whose chats
+/// name their files: a person's PDF (Hermes' note names its store
+/// path); a report the agent sent twice, in two chats a month apart,
+/// whose workspace copy is the second (each chat's sent bytes are the
+/// store copy saved nearest its reply); a chart the store has no copy
+/// of (the workspace's); a sheet that never came over; a voice note no
+/// chat names; and a key no import reads.
+pub fn a_moved_home() -> (TempDir, Vec<Vec<u8>>) needs { fcli.All } {
+    let dir = tempdir()
+    let t = 1_790_000_000i64
+    let pdf = text("%PDF q3")
+    let sent = text("report as sent")
+    let sent_before = text("report a month before")
+    let chart = b"\x89PNG chart".to_vec()
+    let voice = text("OggS voice")
+    put(dir.path, "agent/attachments/${sha(pdf)}/Q3_report.pdf", pdf, t)
+    put(dir.path, "agent/attachments/${sha(sent)}/report.docx", sent, t + 65)
+    put(dir.path, "agent/attachments/${sha(sent_before)}/report.docx", sent_before, t - 30 * 86_400 + 12)
+    put(dir.path, "agent/attachments/${sha(voice)}/voice.ogg", voice, t + 600)
+    put(dir.path, "agent/attachments/${std.text.repeat("cd", 32)}/server.key", text("-----BEGIN KEY"), t)
+    put(dir.path, "workspace/out/report.docx", sent, t + 3_000)
+    put(dir.path, "workspace/plot.png", chart, t + 100)
+    let pdf_at = "/data/agent/attachments/${sha(pdf)}/Q3_report.pdf"
+    base.sure(try files.create_dir_all(paths.join(dir.path, "agent/hermes-home")), "its folder")
+    fragment.cli.session.hermes.database(
+        paths.join(dir.path, "agent/hermes-home/state.db"),
+        "\n                INSERT INTO sessions VALUES ('c1','finitechat',NULL,NULL,'m',NULL,NULL,$t,NULL,NULL,'Q3',NULL,NULL);\n                INSERT INTO messages (session_id,role,content,timestamp) VALUES ('c1','user','[The user sent a document: ''Q3 report.pdf''. It is saved at: $pdf_at. Its text is not inlined here.]\n\nwhat is in this?',$t);\n                INSERT INTO messages (session_id,role,content,timestamp) VALUES ('c1','assistant','Here you go.\n\nMEDIA:/data/workspace/out/report.docx',${t + 60});\n                INSERT INTO messages (session_id,role,content,timestamp) VALUES ('c1','assistant','And the chart: **MEDIA:/data/workspace/plot.png**',${t + 90});\n                INSERT INTO messages (session_id,role,content,timestamp) VALUES ('c1','assistant','MEDIA:/data/workspace/gone.xlsx',${t + 120});\n                INSERT INTO sessions VALUES ('c0','finitechat',NULL,NULL,'m',NULL,NULL,${t - 30 * 86_400},NULL,NULL,'Draft',NULL,NULL);\n                INSERT INTO messages (session_id,role,content,timestamp) VALUES ('c0','assistant','A first draft: `MEDIA:/data/workspace/example.png` is how I send one.\nMEDIA:/data/workspace/out/report.docx',${t - 30 * 86_400});\n                ",
+    )
+    (dir, [pdf, sent, sent_before, chart, voice])
+}
+
+pub fn import_home(dir: str) -> (Spool, fragment.cli.session.files.Counted) needs { fcli.All } {
+    let (spool, counted) = import_home_keeping(dir, fragment.cli.session.files.KEPT_MAX_BYTES)
+    if !spool.refused.is_empty() {
+        base.broken<()>("a conversation was refused: ${spool.refused[0].why}")
+    }
+    (spool, counted)
+}
+
+/// A home read as an import reads it, keeping at most `kept_max` bytes
+/// of its files: its conversations refused or not.
+pub fn import_home_keeping(dir: str, kept_max: u64) -> (Spool, fragment.cli.session.files.Counted) needs { fcli.All } {
+    let layout = "../templates/skills/skills/productivity/import-agent-home/profiles/finite-computer.layout.json"
+    let spool = bare_spool()
+    let from = base.sure(try source(.None, dir, .Some(layout)), "a home of that layout")
+    let (problems, counted) = base.sure(try read(from, mut spool, fragment.proto.limits.BLOB_MAX_BYTES, .None, kept_max), "it reads")
+    if !problems.is_empty() {
+        base.broken<()>("the home has problems: $problems")
+    }
+    (spool, base.must(counted, "a home's files are counted"))
+}
+
+/// One file held, as `held_files` lists it.
+priv fn one_file(name: str, sum: str) -> Vec<(str, str)> {
+    [(name.clone(), sum.clone())]
+}
+
+pub fn held_files(m: fragment.core.session.Message) -> Vec<(str, str)> {
+    seq.map(m.attachments, { a => (a.name.clone(), a.sha256.clone()) })
+}
+
+priv fn by(all: [fragment.core.session.Session], id: str) -> fragment.core.session.Session {
+    base.must(seq.find(all, { s => s.id == id }), "$id is there")
+}
+
+/// Goal (FIN-789, FIN-790): each file a moved home's chats name comes
+/// with the chat that names it, a sent file as the bytes it was sent
+/// as; a tag for a file that never came over says so in place of its
+/// path; the store's other files come in a folder of their own; and
+/// the counts add up to the store's. Invalid: a tag in inline code is
+/// an example (kept as text, fetched never); a key is never read.
+test "a moved homes chat files come with their chats" {
+    provide { fcli.Host } {
+        let (dir, kept) = a_moved_home()
+        defer { dir.free() }
+        let (pdf, sent, sent_before) = (kept[0].clone(), kept[1].clone(), kept[2].clone())
+        let (chart, voice) = (kept[3].clone(), kept[4].clone())
+        let (spool, counted) = import_home(dir.path)
+        defer { spool.free() }
+        let all = fragment.cli.session.hermes.spooled(spool)
+
+        let q3 = by(all, "c1")
+        assert held_files(q3.messages[0]) == one_file("Q3_report.pdf", sha(pdf)) // the person's file, beside their words
+        assert (q3.messages[0].text ?? "").contains("It is saved at") // their words as Hermes kept them
+        assert q3.messages[1].text == .Some("Here you go.") && held_files(q3.messages[1]) == one_file("report.docx", sha(sent)) // the report as it was sent then, its tag cut
+        assert q3.messages[2].text == .Some("And the chart:") && held_files(q3.messages[2]) == one_file("plot.png", sha(chart)) // the agent's own copy, the store holding none
+        assert q3.messages[3].text.is_none() && q3.messages[3].attachments.is_empty()
+        assert q3.messages[3].files_left == [fragment.core.session.FileLeft { name: "gone.xlsx", why: fragment.core.session.FileLeft.NOT_MOVED.clone() }] // said, never its path
+        assert q3.messages[3].said() // a message of a file left is still said
+
+        let draft = by(all, "c0")
+        assert held_files(draft.messages[0]) == one_file("report.docx", sha(sent_before)) // a month before, the copy sent then
+        assert draft.messages[0].text == .Some("A first draft: `MEDIA:/data/workspace/example.png` is how I send one.") // an example in code stays as written
+
+        let folder: Vec<fragment.core.session.Session> = all.filter({ s => s.kind == fragment.core.session.Kind.Files })
+        assert folder.len() == 1 // {all:#?}
+        let home = "files-${base.first_chars(sha(text("c0")), 12)}"
+        assert folder[0].id == home && folder[0].title == fragment.cli.session.files.FOLDER_TITLE // named for its home: its first conversation
+        assert seq.flat_map(folder[0].messages, { m => held_files(m) }) == one_file("voice.ogg", sha(voice)) // only the file no chat names, and never the key
+
+        assert counted == fragment.cli.session.files.Counted { store: 4, unread: 1, kept: 4, beside_chats: 3, in_folder: 1, left: 0, not_imported: 0, own_copies: 1, not_moved: 1 } // store = kept + left + not imported
+        for b in [pdf, sent, sent_before, chart, voice] {
+            assert spool.media.keys().any({ p => p.starts_with("media/${sha(b)}.") }) // spooled once: {}
+        }
+
+        // made again keeping none (its files would pass the archive's
+        // limits): each is said, by name, and none kept
+        let (spool, counted) = import_home_keeping(dir.path, 0)
+        defer { spool.free() }
+        let all = fragment.cli.session.hermes.spooled(spool)
+        let said: Vec<(str, str)> = seq.flat_map(all, { s => seq.flat_map(s.messages, { m => seq.map(m.files_left, { f => (f.name.clone(), f.why.clone()) }) }) })
+        assert all.all({ s => s.messages.all({ m => m.attachments.is_empty() }) }) && spool.media.is_empty() // no file kept
+        assert said.len() == 6 // {said:?}
+        assert said.any({ f => f.0 == "Q3_report.pdf" && f.1 == "too-large" }) && said.any({ f => f.0 == "gone.xlsx" && f.1 == "not-moved" }) // {said:?}
+        assert (counted.store, counted.kept, counted.left, counted.not_imported) == (4, 0, 4, 0)
+    }
+}
+
+/// Goal: a `MEDIA:` tag of a huge path (no spaces, half a million
+/// parts) is read in bounded time, and said not moved.
+test "a huge path reads quickly" {
+    provide { fcli.Host } {
+        let dir = tempdir()
+        defer { dir.free() }
+        files.create_dir_all(paths.join(dir.path, "agent/attachments"))?
+        files.create_dir_all(paths.join(dir.path, "agent/hermes-home"))?
+        fragment.cli.session.hermes.database(
+            paths.join(dir.path, "agent/hermes-home/state.db"),
+            "INSERT INTO sessions VALUES ('h','finitechat',NULL,NULL,'m',NULL,NULL,1790000000,NULL,NULL,'Huge',NULL,NULL);
+             INSERT INTO messages (session_id,role,content,timestamp) VALUES ('h','assistant','MEDIA:/' || replace(hex(zeroblob(500000)), '00', 'a/') || 'x.png',1790000000);",
+        )
+        let t = clock.now()
+        let (spool, counted) = import_home(dir.path)
+        defer { spool.free() }
+        assert clock.now() - t < os.secs(10) // {:?}
+        assert counted.not_moved == 1
+    }
+}
+
+/// Goal: two homes imported into one archive keep a folder each, named
+/// for its home; the same home again is the same folder.
+test "two homes keep a folder each" {
+    provide { fcli.Host } {
+        let (first, _) = a_moved_home()
+        defer { first.free() }
+        let (second, _) = a_moved_home()
+        defer { second.free() }
+        files.remove_file(paths.join(second.path, "agent/hermes-home/state.db"))?
+        fragment.cli.session.hermes.database(paths.join(second.path, "agent/hermes-home/state.db"), "INSERT INTO sessions VALUES ('other','finitechat',NULL,NULL,'m',NULL,NULL,1700000000,NULL,NULL,'Other',NULL,NULL);")
+        let a = folder_ids(first.path)
+        let b = folder_ids(second.path)
+        assert a.len() == 1 && b.len() == 1
+        assert a != b // a folder each
+        assert folder_ids(first.path) == a // the same home, the same folder
+        // homes with no conversation: each named for its store's files
+        let c = bare_home("one.pdf")
+        let d = bare_home("two.pdf")
+        assert c.len() == 1 && d.len() == 1
+        assert c != d // two homes with no conversation keep a folder each
+    }
+}
+
+/// The ids of the folders the home at `dir` keeps its files in.
+priv fn folder_ids(dir: str) -> Vec<str> needs { fcli.All } {
+    let (spool, _) = import_home(dir)
+    defer { spool.free() }
+    seq.filter_map(fragment.cli.session.hermes.spooled(spool), { s => if s.kind == fragment.core.session.Kind.Files { .Some(s.id.clone()) } else { .None } })
+}
+
+/// `folder_ids` of a home with no conversation, its store holding `name`.
+priv fn bare_home(name: str) -> Vec<str> needs { fcli.All } {
+    let dir = tempdir()
+    defer { dir.free() }
+    let sum = std.text.repeat("ab", 32)
+    put(dir.path, "agent/attachments/$sum/$name", text(name), clock.wall_ms() / 1_000)
+    base.sure(try files.create_dir_all(paths.join(dir.path, "agent/hermes-home")), "its folder")
+    fragment.cli.session.hermes.database(paths.join(dir.path, "agent/hermes-home/state.db"), "")
+    folder_ids(dir.path)
+}
+
+/// A home's chats as Hermes' read 20 left them: none of their files.
+priv fn chats_without_files(dir: str) -> Vec<fragment.core.session.Session> needs { fcli.All } {
+    let (spool, _) = import_home(dir)
+    defer { spool.free() }
+    let out: Vec<fragment.core.session.Session> = []
+    for s in fragment.cli.session.hermes.spooled(spool) {
+        if s.kind == fragment.core.session.Kind.Chat {
+            out.push(fragment.core.session.Session {
+                reader: 20,
+                messages: seq.map(s.messages, { m => fragment.core.session.Message { attachments: [], files_left: [], ..m.clone() } }),
+                ..s.clone()
+            })
+        }
+    }
+    out
+}
+
+/// Goal: a chat already archived without its files (Hermes' read 20)
+/// is replaced by the read that holds them, which brings each file up
+/// once; the same import again writes nothing.
+test "chats archived before their files are put right" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        let (dir, _) = a_moved_home()
+        defer { dir.free() }
+        assert wrote(c, chats_without_files(dir.path))?.added == 2
+        assert media_held(mock).is_empty()
+        let (spool, _) = import_home(dir.path)
+        defer { spool.free() }
+        let w = write(c, NAME, spool)?
+        assert (w.added, w.updated) == (1, 2) // the folder added, both chats put right
+        assert (w.said_since, w.set_aside) == (0, 0) // nothing said since the chats archived before, nothing set aside
+        assert media_held(mock).len() == 5
+        let q3 = archived_session(mock, "hermes-c1")
+        assert q3.reader == fragment.cli.session.hermes.READER
+        assert q3.messages[1].attachments.len() == 1
+        let (spool, _) = import_home(dir.path)
+        defer { spool.free() }
+        let w = write(c, NAME, spool)?
+        assert (w.added, w.updated, w.unchanged) == (0, 0, 3) // the same again writes nothing
+        assert (w.said_since, w.set_aside) == (0, 0)
+
+        // the old agent ran again and said something: said since
+        let db = rusqlite.Connection.open(paths.join(dir.path, "agent/hermes-home/state.db"))?
+        db.execute_batch("INSERT INTO messages (session_id,role,content,timestamp) VALUES ('c1','user','one more thing',1790090000);")?
+        db.close()?
+        let (spool, _) = import_home(dir.path)
+        defer { spool.free() }
+        let w = write(c, NAME, spool)?
+        assert (w.said_since, w.updated) == (1, 1) // a chat said in since is said since
+
+        // a copy the archive keeps instead: an older read of what it holds
+        let older = by(fragment.cli.session.hermes.spooled(spool), "c0")
+        older.reader = 20
+        older.messages[0].attachments = []
+        let w = wrote(c, [older])?
+        assert (w.said_since, w.set_aside, w.unchanged) == (0, 1, 1) // the archive's copy kept, this one set aside
+    }) }
+}
+
+/// Goal: a chat the archive refuses (its file past what a conversation
+/// holds, though read whole) drops none of its files: the one it named goes to the folder, and
+/// the counts say so. Invalid: counting it kept beside a chat never
+/// written.
+test "a refused chats files go to the folder" {
+    provide { fcli.Host } {
+        let dir = tempdir()
+        defer { dir.free() }
+        let pdf = text("%PDF big chat")
+        let sum = fragment.core.blob.sha256_hex(pdf)
+        files.create_dir_all(paths.join(dir.path, "agent/attachments/$sum"))?
+        files.write(paths.join(dir.path, "agent/attachments/$sum/big.pdf"), pdf)?
+        files.create_dir_all(paths.join(dir.path, "agent/hermes-home"))?
+        fragment.cli.session.hermes.database(
+            paths.join(dir.path, "agent/hermes-home/state.db"),
+            "INSERT INTO sessions VALUES ('big','finitechat',NULL,NULL,'m',NULL,NULL,1790000000,NULL,NULL,'Big',NULL,NULL);
+                 INSERT INTO messages (session_id,role,content,timestamp) VALUES ('big','user','It is saved at: /data/agent/attachments/$sum/big.pdf ' || hex(zeroblob(${fragment.core.session.SESSION_MAX_BYTES / 2})),1790000000);",
+        )
+        // budget for that one file alone: the refused chat's charge is given back
+        let (spool, counted) = import_home_keeping(dir.path, pdf.len())
+        defer { spool.free() }
+        assert seq.map(spool.refused, { r => r.id.clone() }) == ["big"] // the chat is refused
+        let all = fragment.cli.session.hermes.spooled(spool)
+        let folder: Vec<str> = seq.flat_map(all.filter({ s => s.kind == fragment.core.session.Kind.Files }), { s => seq.flat_map(s.messages, { m => seq.map(m.attachments, { a => a.name.clone() }) }) })
+        assert folder == ["big.pdf"] // its file, in the folder
+        assert counted.store == 1 && counted.kept == 1 && counted.beside_chats == 0 && counted.in_folder == 1 && counted.not_imported == 0 // {counted:?}
+    }
+}
+
+/// What a path names, as `source` tells it: `export`, `hermes` or `home`,
+/// and the path of the first two.
+priv fn named(path: str) -> (str, str) needs { fcli.All } {
+    match move base.sure(try source(.None, path, .None), "it names a store") {
+        .Export(p) => ("export", p),
+        .Hermes(p) => ("hermes", p),
+        .Home(src, db) => {
+            src.free()
+            ("home", db)
+        }
+    }
+}
+
+/// Why `source` refuses a path.
+priv fn why_not(path: str) -> str needs { fcli.All } {
+    match move (try source(.None, path, .None)) {
+        .Err(e) => e.whole(),
+        .Ok(s) => {
+            match move s { .Home(src, _) => src.free(), .Export(_) | .Hermes(_) => {} }
+            ""
+        }
+    }
+}
+
+/// Goal: a path names a store, or says what it should be. Invalid: a
+/// folder with neither.
+test "a path names a store or says what to name" {
+    provide { fcli.Host } {
+        let dir = tempdir()
+        defer { dir.free() }
+        let e = why_not(dir.path)
+        assert e.contains("name the old Finite's export, Hermes' state.db, or a Hermes home") // {e}
+        fragment.cli.session.hermes.database(paths.join(dir.path, "state.db"), "")
+        let hermes = named(dir.path)
+        assert hermes.0 == "hermes" && hermes.1 == paths.join(dir.path, "state.db")
+        assert named(paths.join(dir.path, "state.db")).0 == "hermes"
+        fragment.cli.session.chats.export(dir.path)?
+        let export = named(dir.path)
+        assert export.0 == "export" && export.1 == dir.path // an export's chats/ wins over a state.db beside it
+    }
+}
+
+/// The conversations an import of `path` reads.
+priv fn spool_of(path: str, layout: Option<str>) -> Vec<fragment.core.session.Session> needs { fcli.All } fails { fcli.Error, os.Error } {
+    let spool = bare_spool()
+    defer { spool.free() }
+    let _ = read(source(.None, path, layout)?, mut spool, fragment.proto.limits.BLOB_MAX_BYTES, .None, fragment.cli.session.files.KEPT_MAX_BYTES)?
+    // the copies out of a zip were made in the import's own folder,
+    // and are gone from it: read by its path, never counted among
+    // what other tests make
+    let left: Vec<str> = seq.filter_map(files.read_dir(spool.dir)?, { e => if files.is_dir(e.path) && !files.is_symlink(e.path) && e.name != "media" { .Some(e.path.clone()) } else { .None } })
+    if !left.is_empty() {
+        base.broken<()>("the copies out of the zip are left: $left")
+    }
+    let all = fragment.cli.session.hermes.spooled(spool)
+    all
+}
+
+/// Goal: a home's zip (a stage) reads as the folder it was: its Hermes
+/// database copied out of it into a scratch folder that goes after the
+/// read; through a layout, at the layout's path. Invalid: a zip with no
+/// database where its layout says.
+test "a homes zip reads as its folder" {
+    provide { fcli.Host } {
+        let dir = tempdir()
+        defer { dir.free() }
+        let home = paths.join(dir.path, "home")
+        files.create_dir_all(home)?
+        let made = rusqlite.Connection.open(paths.join(home, "state.db"))?
+        made.execute_batch("PRAGMA foreign_keys = OFF;\n$EMBED_HERMES_V0_21_7_SQL")?
+        made.close()?
+        let db = files.read(paths.join(home, "state.db"))?
+        let from_folder = spool_of(paths.join(home, "state.db"), .None)?
+        assert from_folder.len() >= 6 // the fixture's conversations: {}
+        let bare = paths.join(dir.path, "bare.zip")
+        fragment.cli.home.source.zip_of(bare, [("state.db", db.clone()), ("SOUL.md", text("me"))])
+        let staged = paths.join(dir.path, "stage.zip")
+        fragment.cli.home.source.zip_of(staged, [("workspace/notes.md", text("n")), ("agent/hermes-home/state.db", db)])
+        let layout = paths.join(dir.path, "layout.json")
+        files.write_text(layout, r#"{"format":"fragment-home-layout/1","name":"x","hermes_home":"agent/hermes-home"}"#)?
+        assert spool_of(bare, .None)? == from_folder // a bare Hermes home's zip
+        assert spool_of(staged, .Some(layout.clone()))? == from_folder // a stage, through its layout
+        assert spool_of(paths.join(dir.path, "home"), .Some("hermes"))? == from_folder // a folder named with a layout
+        let e = why_not(staged)
+        assert e.contains("holds no state.db: name the home's layout") // {e}
+    }
+}
+
+/// One conversation of one message, as SQL writes it.
+priv fn row(id: str) -> str {
+    "INSERT INTO sessions VALUES ('$id','cli',NULL,NULL,'m',NULL,NULL,100,200,NULL,'T',NULL,NULL); INSERT INTO messages (session_id, role, content, timestamp) VALUES ('$id','user','hi',100);"
+}
+
+/// How many conversations a zip reads as, for an agent whose home is `mine`.
+priv fn read_as_agent(zip: str, mine: str) -> u64 needs { fcli.All } fails { fcli.Error } {
+    let spool = bare_spool()
+    defer { spool.free() }
+    let _ = read(source(.None, zip, .None)?, mut spool, fragment.proto.limits.BLOB_MAX_BYTES, .Some(mine.clone()), fragment.cli.session.files.KEPT_MAX_BYTES)?
+    spool.entries.len()
+}
+
+/// Goal: on a platform computer, a zip of its own Hermes home (a backup
+/// of it, kept in its home) is refused as its own database is; another
+/// agent's zip, kept in the same place, reads. Method: a computer's
+/// root with a profile's database, and two zips in that profile.
+test "a zip of its own home is refused" {
+    provide { fcli.Host } {
+        let root = tempdir()
+        defer { root.free() }
+        let mine = paths.join(root.path, "profiles/juniper")
+        files.create_dir_all(mine)?
+        fragment.cli.session.hermes.database(paths.join(mine, "state.db"), row("own-1"))
+        let other = paths.join(root.path, "other.db")
+        fragment.cli.session.hermes.database(other, row("theirs-1"))
+        let (own_zip, their_zip) = (paths.join(mine, "backup.zip"), paths.join(mine, "old-agent.zip"))
+        fragment.cli.home.source.zip_of(own_zip, [("state.db", files.read(paths.join(mine, "state.db"))?)])
+        fragment.cli.home.source.zip_of(their_zip, [("state.db", files.read(other)?)])
+        let e = base.refusal(try read_as_agent(own_zip, mine)).whole()
+        assert e.contains("this computer's own conversations") // {e}
+        assert read_as_agent(their_zip, mine)? == 1 // another agent's, in the same place, reads
+    }
+}
+
+/// Goal: a database's sidecar the home skips (a layout naming it a
+/// secret) is not read: SQLite reads a WAL beside a database by
+/// itself, so the database it opens is a copy beside what the source
+/// still lists, a folder's as a zip's. Method: a folder home whose
+/// database holds one conversation in its file and one only in its
+/// live WAL, the layout skipping the WAL.
+test "a skipped wal is not read" {
+    provide { fcli.Host } {
+        let dir = tempdir()
+        defer { dir.free() }
+        let home = paths.join(dir.path, "home")
+        files.create_dir_all(home)?
+        fragment.cli.session.hermes.database(paths.join(home, "state.db"), row("in-file"))
+        // a writer holds the WAL open, its row not checkpointed into the file
+        let writer = rusqlite.Connection.open(paths.join(home, "state.db"))?
+        defer { let _ = (try writer.close()) }
+        let _ = writer.rows("PRAGMA journal_mode = WAL", [])?
+        let _ = writer.rows("PRAGMA wal_autocheckpoint = 0", [])?
+        writer.execute_batch(row("in-wal"))?
+        assert files.is_file(paths.join(home, "state.db-wal"))
+        let layout = paths.join(dir.path, "layout.json")
+        files.write_text(layout, r#"{"format":"fragment-home-layout/1","name":"x","hermes_home":".","secret":["state.db-wal"]}"#)?
+        let spool = bare_spool()
+        defer { spool.free() }
+        let _ = read(source(.None, home, .Some(layout.clone()))?, mut spool, fragment.proto.limits.BLOB_MAX_BYTES, .None, fragment.cli.session.files.KEPT_MAX_BYTES)?
+        let ids: Vec<str> = seq.map(fragment.cli.session.hermes.spooled(spool), { s => s.id.clone() })
+        assert ids == ["in-file"] // the skipped WAL's conversation is not read
+    }
+}

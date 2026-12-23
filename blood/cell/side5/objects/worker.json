@@ -1,0 +1,13 @@
+{
+ "worker": "cell_worker",
+ "events": [
+  "fetch"
+ ],
+ "objects": {
+  "PrincipalCell": "PrincipalCell",
+  "VaultCell": "VaultCell",
+  "MigrationsCell": "MigrationsCell"
+ },
+ "calls": {},
+ "stack": 1048576
+}

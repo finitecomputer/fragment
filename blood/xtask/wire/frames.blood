@@ -1,0 +1,149 @@
+/// The schemas written by hand, as crates/proto writes them beside the
+/// Rust's types (`impl JsonSchema`): a reason's names, and the two frames
+/// whose rules no field of theirs says. Blood's proto holds none (its codec
+/// needs none), so they stand here, each held to its codec by the proto test
+/// `HAND_WRITTEN` names and by defaults.blood.
+namespace fragment.xtask.wire.source
+
+/// Whether a type's schema stands in place where it is named, by hand.
+fn inline_by_hand(path: str) -> bool {
+    path is "fragment.proto.live.Subscribe" | "fragment.proto.live.Answer"
+}
+
+/// `Reason`'s: its names, open (a reader that does not know one reads none:
+/// `reason_or_none`).
+fn reason(mut me: Schemas, def: Def) -> std.json.Value fails { base.Oops } {
+    let _ = me.hands.insert("Reason: read and written by its name")
+    let _ = me.open.insert(def.name.clone())
+    if def.variants.len() != fragment.proto.Reason.ALL.len() { fail base.oops("${def.path}: `ALL` is not all its reasons") }
+    js.obj([
+        ("description", js.text("A refusal's cause, for the people who read it: billing's, seats', orgs', reach's and a home's. Open: a reason a reader does not know reads as none.")),
+        ("type", js.text("string")),
+        ("enum", js.list(seq.map(fragment.proto.Reason.ALL, { r => js.text(r.as_str()) }))),
+        ("x-fragment-open", js.yes(true)),
+    ])
+}
+
+/// A frame's schema by hand, once its codec is the one it was written for.
+fn frame(mut me: Schemas, src: Source, def: Def) -> std.json.Value fails { base.Oops } {
+    let through = "${def.name}Frame"
+    let lines = src.codec_of(def.path)?
+    let writes = method(lines, "to_json")
+    let reads = method(lines, "from_json_at")
+    let from = std.text.ascii_lower_str(def.name)
+    if writes != ["$through.to_json($through.from_$from(x), mut out, mut at)"] || !seq.has(reads, "let frame = $through.from_json_at(bytes, mut at, depth)?") {
+        fail base.oops("${def.path} (${def.at}): its codec is not $through's (blood/xtask/wire/frames.blood)")
+    }
+    let _ = me.hands.insert("${def.name}: read and written as $through")
+    if src.compared.contains(def.path) { let _ = me.hands.insert("${def.name}: compared by hand") }
+    let frame = src.defs.get("${def.space}.$through") ?? fail base.oops("${def.path}: no $through")
+    let names: Vec<str> = seq.map(frame.fields, { f => f.name.clone() })
+    if def.name == "Subscribe" {
+        if names != ["channel", "after", "last"] || !frame.said.closed { fail base.oops("$through is not as its schema says (blood/xtask/wire/frames.blood)") }
+        return subscribe()
+    }
+    let c = struct_codec(through, names, src.codec_of(frame.path)?)
+    if names != ["id", "result", "error", "message", "status"] || !c.closed { fail base.oops("$through is not as its schema says (blood/xtask/wire/frames.blood)") }
+    me.answer(src, def)?
+}
+
+/// `{type: "null"}` and `{type: T}`, a condition's.
+priv fn only(t: str) -> std.json.Value {
+    js.obj([("type", js.text(t))])
+}
+
+priv fn needs_these(fields: [str]) -> (str, std.json.Value) {
+    ("required", js.list(seq.map(fields, { f => js.text(f) })))
+}
+
+/// A cursor: its bounds besides its format, as a validator need not
+/// assert a format; left out where the other cursor is named, as null is:
+/// none.
+priv fn cursor(doc: str) -> std.json.Value {
+    js.obj([
+        ("type", js.list([js.text("integer"), js.text("null")])),
+        ("format", js.text("int64")),
+        ("minimum", js.of(i64.MIN)),
+        ("maximum", js.of(i64.MAX)),
+        ("default", std.json.Value.Null),
+        ("description", js.text(doc)),
+    ])
+}
+
+priv fn subscribe() -> std.json.Value {
+    js.obj([
+        ("type", js.text("object")),
+        ("properties", js.obj([
+            ("channel", only("string")),
+            ("after", cursor("The records with `seq` after this one (0: from the start).")),
+            ("last", cursor("The channel's last this many records (at most `limits::CHANNEL_PAGE`).")),
+        ])),
+        needs_these(["channel"]),
+        ("additionalProperties", js.yes(false)),
+        ("oneOf", js.list([
+            js.obj([needs_these(["after"]), ("properties", js.obj([("after", only("integer")), ("last", only("null"))]))]),
+            js.obj([needs_these(["last"]), ("properties", js.obj([("last", only("integer")), ("after", only("null"))]))]),
+        ])),
+    ])
+}
+
+/// An enum's names, as its schema lists them.
+priv fn names_of(schema: std.json.Value) -> Vec<str> {
+    let out = strings(js.at(schema, "enum"))
+    for b in js.items(js.at(schema, "oneOf")) {
+        if js.at(b, "const").as_str() is .Some(c) { out.push(c) }
+        for n in strings(js.at(b, "enum")) { out.push(n.clone()) }
+    }
+    out
+}
+
+priv fn strings(v: std.json.Value) -> Vec<str> {
+    seq.filter_map(js.items(v), { x => x.as_str() })
+}
+
+priv fn Schemas.answer(mut me: Schemas, src: Source, def: Def) -> std.json.Value fails { base.Oops } {
+    // a refusal's status is its code's (`ErrorCode::status`)
+    let code = me.of(src, def.space, "fragment.proto.ErrorCode")?
+    let by_status: sorted.Map<u64, Vec<std.json.Value>> = sorted.Map.new()
+    for name in names_of(me.made.at("ErrorCode")) {
+        let read: fragment.proto.ErrorCode = base.sure(try js.read<fragment.proto.ErrorCode>(js.text(name)), "a code's schema names its codes")
+        by_status.edit(read.status().to_u64(), [], { mut codes => codes.push(js.text(name)) })
+    }
+    // open, as the codes are (`ErrorCode`): a reader reads an unknown one by its status
+    let statuses = seq.map(by_status.pairs(), { s =>
+        let (status, codes) = s
+        js.obj([("properties", js.obj([
+            ("status", js.obj([("const", js.of(status))])),
+            ("error", js.obj([("enum", js.list(codes.clone())), ("x-fragment-open", js.yes(true))])),
+        ]))])
+    })
+    let text_or_null = js.obj([("type", js.list([js.text("string"), js.text("null")])), ("default", std.json.Value.Null)])
+    js.obj([
+        ("type", js.text("object")),
+        ("properties", js.obj([
+            ("id", only("string")),
+            ("result", js.obj([("description", js.text("The query's answer, any JSON (`null` included), as the app gave it."))])),
+            // a result's refusal fields are left out, as null is: none
+            ("error", js.obj([("anyOf", js.list([code, only("null")])), ("default", std.json.Value.Null)])),
+            ("message", text_or_null),
+            ("status", js.obj([
+                ("type", js.list([js.text("integer"), js.text("null")])),
+                ("format", js.text("uint16")),
+                ("minimum", js.of(0u64)),
+                ("maximum", js.of(65535u64)),
+                ("default", std.json.Value.Null),
+            ])),
+        ])),
+        needs_these(["id"]),
+        ("additionalProperties", js.yes(false)),
+        ("oneOf", js.list([
+            js.obj([needs_these(["result"]), ("properties", js.obj([("error", only("null")), ("message", only("null")), ("status", only("null"))]))]),
+            js.obj([
+                needs_these(["error", "message", "status"]),
+                ("properties", js.obj([("result", js.yes(false)), ("message", only("string"))])),
+                ("anyOf", js.list(statuses)),
+                ("x-fragment-open", js.yes(true)),
+            ]),
+        ])),
+    ])
+}

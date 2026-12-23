@@ -1,0 +1,44 @@
+/// The run directory and navigation contract shared by xtask and fragment-e2e.
+namespace fragment.devstack.scenario
+
+pub fn check_role(role: str) fails { base.Oops } {
+    let plain = !role.is_empty() && std.bytes.of_str(role).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-' })
+    if !plain {
+        fail base.oops("expected a role made of a-z, 0-9, _ or -")
+    }
+}
+
+/// Owner is always first, even if omitted from the supplied list.
+pub fn roles(csv: str) -> Vec<str> fails { base.Oops } {
+    role_names(csv.split(","))?
+}
+
+pub fn role_names(names: [str]) -> Vec<str> fails { base.Oops } {
+    let roles = sorted.Set.new<str>()
+    for role in names {
+        check_role(role)?
+        if !roles.insert(role.clone()) {
+            fail base.oops("duplicate role $role")
+        }
+        if roles.len() > 16 {
+            fail base.oops("at most 16 roles including owner")
+        }
+    }
+    let _ = roles.remove("owner")
+    if roles.len() >= 16 {
+        fail base.oops("at most 16 roles including owner")
+    }
+    seq.joined(["owner"], roles.list())
+}
+
+pub fn role_dir(dir: str, role: str) -> str fails { base.Oops } {
+    check_role(role)?
+    if role == "owner" { dir.clone() } else { paths.join(paths.join(dir, "roles"), role) }
+}
+
+pub fn check_path(path: str) fails { base.Oops } {
+    // Browsers treat backslashes as slashes and strip tabs and newlines.
+    if !path.starts_with("/") || path.starts_with("//") || path.contains("\\") || base.any_char(path, { c => base.is_control(c) }) {
+        fail base.oops("expected a same-origin path starting with a single /")
+    }
+}

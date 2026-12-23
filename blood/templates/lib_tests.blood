@@ -1,0 +1,501 @@
+namespace fragment.templates
+
+/// The repo the index was made from: the folder blood/ is in, where the
+/// tests start, or `FRAGMENT_REPO` where blood/ is copied out alone.
+pub fn repo() -> str needs { os.All } {
+    os.env("FRAGMENT_REPO") ?? ".."
+}
+
+/// What must be there (`unwrap`).
+pub fn some<T>(move x: Option<T>) -> T {
+    base.must(x, "it is there")
+}
+
+/// A file of the repo's text.
+pub fn text_at(path: str) -> str needs { os.All } {
+    (files.read_to_string(paths.join(repo(), path)) catch { e => base.broken("$path: $e") })
+}
+
+/// How a program went: `ok`, or how it left and all it said.
+pub fn outcome(out: proc.Output) -> str {
+    if out.status.success() { return "ok" }
+    "code ${out.status.code() ?? -1}\nstdout: ${std.text.from_utf8_lossy(out.stdout)}\nstderr: ${std.text.from_utf8_lossy(out.stderr)}"
+}
+
+/// A file's bytes as the two embed packages hold them, by its hash.
+pub fn embedded(f: File) -> Vec<u8> {
+    fragment.templates_embed.bytes(f.sha256) ?? (fragment.templates_embed_platform.bytes(f.sha256) ?? base.broken("${f.path}: no package holds ${f.sha256}"))
+}
+
+/// Read the build's output independently of the embedded bytes. Images
+/// are named anew in the index but still point at their source files.
+pub fn built_bytes(t: Template, f: File) -> Vec<u8> needs { os.All } {
+    let name = base.sure(try f.path.strip_prefix("site/"), "a built file is its site's")
+    let path = if name.ends_with(".png") {
+        let (stem, rest) = base.must(base.split_once(name, "."), "its stem")
+        let (hash, ext) = base.must(base.split_once(rest, "."), "its hash")
+        assert fragment.core.site.hashed(name) && f.sha256.starts_with(hash) // {name}: its content hash
+        paths.join(repo(), "templates/${t.name}/site/$stem.$ext")
+    } else {
+        "out/templates/${t.name}/$name"
+    }
+    (files.read(path) catch { e => base.broken("${path}: $e") })
+}
+
+/// A template's file's bytes, as the repo holds them.
+pub fn bytes_of(t: Template, f: File) -> Vec<u8> needs { os.All } {
+    (files.read(paths.join(repo(), "templates/${t.name}/${f.path}")) catch { e => base.broken("templates/${t.name}/${f.path}: $e") })
+}
+
+/// Whether `f` names `bytes`: their hash, their size, and the bytes a
+/// package embeds, each said where it is not.
+priv fn held(what: str, f: File, bytes: Vec<u8>) -> str {
+    if std.enc.hex_str(std.crypto.sha256(bytes)) != f.sha256 { return "$what: its hash" }
+    if bytes.len() != f.size { return "$what: its size" }
+    if embedded(f) != bytes { return "$what: its embedded bytes" }
+    "$what is held"
+}
+
+/// The text of a template's file at `path`, as the repo holds it.
+pub fn text_of(t: Template, path: str) -> str needs { os.All } {
+    let f = t.file(path) ?? base.broken("${t.name} has no $path")
+    (std.text.from_utf8(bytes_of(t, f)) catch { _ => base.broken("$path is not UTF-8") })
+}
+
+/// Goal: the index is the files: what the cell names by hash is what
+/// the build uploads and the repo holds, and a template's release is
+/// the hash of its paths and bytes it always was (a fragment's
+/// installed release, and its code's identity, do not change with
+/// where the bytes live). Method: every file of every template, the
+/// shell and the docs read from the repo, hashed and measured; each
+/// release made again as it was made at run time; every file under
+/// each directory listed, in path order.
+test "the index is the files" {
+    provide { os.Host } {
+        for t in ALL {
+            let release = std.crypto.Sha256.new()
+            for f in t.files {
+                let bytes = if built(t.name, f.path) { built_bytes(t, f) } else { bytes_of(t, f) }
+                let what = "templates/${t.name}/${f.path}"
+                assert held(what, f, bytes) == "$what is held"
+                release.update(f.path)
+                release.update(b"\0")
+                release.update(bytes)
+                release.update(b"\0")
+            }
+            assert t.release == std.enc.hex_str(release.finish()[..12]) // {}'s release
+            assert seq.windows(t.files, 2).all({ w => w[0].path < w[1].path }) // {}'s files are in path order
+            assert t.files.all({ f => t.file(f.path) == .Some(f.clone()) }) // {}'s files are found by path
+            assert !t.files.any({ f => f.path.starts_with("src/") || f.path.ends_with(".DS_Store") }) // {} carries no sources
+            // the cell commits each at its path (publish.rs `stamped`)
+            assert t.files.all({ f => (try fragment.proto.RepoPath.parse(f.path)).is_ok() }) // {}'s files are at repo paths
+        }
+        for f in seq.keep(SHELL, { f => !built("shell", f.path) }) {
+            let what = "cell/shell/${f.path}"
+            assert held(what, f, files.read(paths.join(repo(), what))?) == "$what is held"
+            assert shell(f.path) == .Some(f.clone())
+        }
+        assert seq.windows(SHELL, 2).all({ w => w[0].path < w[1].path }) // the shell's files are in path order
+        for (what, f) in [("cli/SKILL.md", SKILL_MD), ("cli/GUIDE.md", GUIDE_MD), ("crates/core/src/export_readme.md", EXPORT_README)] {
+            assert held(what, f, files.read(paths.join(repo(), what))?) == "$what is held"
+        }
+        assert shell("index.html").is_some() && shell("sheet.css").is_some() && shell("nope.js").is_none()
+        // its built files are named anew, its page in place of its own,
+        // and the sources its bundle holds are not
+        let made = seq.keep(BUILT, { pair => let (at, p) = pair; at == "shell" && p != "index.html" }).len()
+        assert seq.has(SHELL_BUNDLED, "shell.js") && SHELL_BUNDLED.all({ f => shell(f).is_none() }) // {SHELL_BUNDLED:?}
+        assert SHELL.len() == walkdir(paths.join(repo(), "cell/shell")) + made - SHELL_BUNDLED.len() // every file of the shell is indexed
+    }
+}
+
+/// Goal: the agent docs name no host of their own: a deployment's
+/// fills its own in, and none says fragment.club or invite-only. Valid:
+/// each, filled, names that platform and its fragments, with no blank
+/// left; the secrets' `{{NAME}}` a job's fetch fills is no blank.
+/// Invalid: a doc that writes a host in.
+test "the agent docs name the platform that shows them" {
+    provide { os.Host } {
+        let (skill, guide) = (text_at("cli/SKILL.md"), text_at("cli/GUIDE.md"))
+        for (path, text) in [("cli/SKILL.md", skill.clone()), ("cli/GUIDE.md", guide.clone())] {
+            for gone in ["fragment.club", "fragment.boats", "invite-only", "finite.chat", "finite.place"] {
+                assert !text.contains(gone) // {path} names {gone}: it fills in its host
+            }
+            assert text.contains(PLATFORM_BLANK) && text.contains(FRAGMENT_BLANK) // {path} has both blanks
+            let filled = agent_doc(text, "https://finite.chat", "https://<name>.finite.place")
+            assert !filled.contains(PLATFORM_BLANK) && !filled.contains(FRAGMENT_BLANK) // {path}: a blank left
+            assert filled.contains("fragment login --host https://finite.chat") && filled.contains("https://<name>.finite.place") // {path}
+        }
+        let filled = agent_doc(skill, "http://127.0.0.1:8790", "http://<name>.fragment.localhost:8790")
+        assert filled.contains("http://127.0.0.1:8790/llms-full.txt") // the short doc points to the long one, on its own platform
+        assert agent_doc(guide, "https://p", "https://f").contains("{{NAME}}") // a secret's placeholder stays
+        assert agent_doc("sign in at {{platform}}; see {{fragment}}/", "https://a", "https://<name>.b") == "sign in at https://a; see https://<name>.b/"
+    }
+}
+
+/// Goal: the shell publishes its own files and nothing else of
+/// cell/shell/. Method: every file it names is indexed, with its type;
+/// its pages, credits and licenses are indexed but not published.
+test "the shell publishes its files alone" {
+    for (name, content_type) in SHELL_PUBLISHED {
+        assert shell_published(name) == .Some((some(shell(name)), content_type.clone())) // {name}
+    }
+    // sorted by name, each once, so two changes conflict only where they
+    // add beside each other (no count to bump)
+    assert seq.windows(SHELL_PUBLISHED, 2).all({ w => w[0].0 < w[1].0 }) // SHELL_PUBLISHED is sorted by name, each once
+    for name in ["index.html", "admin.html", "about.html", "privacy.html", "terms.html", "CREDITS.md", "vendor/lucide-LICENSE", "vendor/split-grid.LICENSE.txt", "vendor/funnel-sans-OFL.txt", "vendor/jetbrains-mono-OFL.txt"] {
+        assert shell(name).is_some() && shell_published(name).is_none() // {name}
+    }
+    assert shell_published("nope.js").is_none() && shell_published("../templates/chat/app.mjs").is_none()
+    // kept for good by the one rule, by name (fragment_core::site::hashed):
+    // each file its page's build named, and none it holds as written
+    // (its name names other bytes once a release changes it)
+    let made: Vec<str> = seq.keep(BUILT, { pair => let (at, p) = pair; at == "shell" && p != "index.html" }).map({ pair => pair.1.clone() })
+    assert made.len() >= 4 && made.all({ n => fragment.core.site.hashed(n) && shell_published(n).is_some() }) // {made:?}
+    let hashed: Vec<str> = seq.map(SHELL, { f => f.path.clone() }).filter({ p => fragment.core.site.hashed(p) })
+    assert hashed == made // a hashed name in the shell is its build's alone
+    assert shell_published("index.html").is_none() && shell_published("shell.js").is_none()
+}
+
+/// Goal: a fragment's origin serves the platform's type and nothing
+/// else of the shell's. Valid: fonts.css, and each font it names
+/// beside it. Invalid: the shell's other files (a stylesheet, a page,
+/// a license, a hashed bundle), a path, and a name it never publishes.
+test "a fragments origin serves the platforms type alone" {
+    provide { os.Host } {
+        assert shell("fonts.css").is_some() // the shell holds fonts.css
+        let css = files.read_to_string(paths.join(repo(), "cell/shell/fonts.css"))?
+        let named: Vec<str> = seq.filter_map(seq.after(css.split("url(\""), 1), { rest => base.split_once(rest, "\"") }).map({ pair => pair.0.clone() })
+        assert named.len() == 7 // Funnel Sans' four weights and JetBrains Mono's three: {named:?}
+        assert fragment_font("fonts.css") && named.all({ n => fragment_font(n) }) // {named:?}
+        assert !css.contains("://") // it names no font of another domain
+        let fonts = seq.keep(SHELL_PUBLISHED, { pair => let (_, t) = pair; t.starts_with("font/") }).len()
+        assert fonts == named.len() // it names every font the shell publishes
+        let bundle = some(seq.find(BUILT, { pair => let (at, p) = pair; at == "shell" && p.ends_with(".css") }).map({ move pair => pair.1 }))
+        for other in ["shell.css", "platform-pages.css", "sheet.css", "legal.css", "index.html", "CREDITS.md", "vendor/jetbrains-mono-OFL.txt", "agent.png", bundle, "fonts.css/x", "../shell/fonts.css", "nope.woff2", ""] {
+            assert !fragment_font(other) // {other}
+        }
+    }
+}
+
+/// Goal: the shell's page names the release that answered it, and when
+/// it was deployed, in the one place its script reads each (shell.js
+/// `RELEASE`, `DEPLOYED`). Valid: index.html has each blank once, in
+/// its meta; filled, the metas name the id and the time (or none) and
+/// no blank is left. Invalid: an id that is none (an attribute's quote,
+/// a space), or a page without a blank or with two.
+test "the shell page names its release" {
+    provide { os.Host, std.test.TrapChild } {
+        let page = files.read_to_string(paths.join(repo(), "cell/shell/index.html"))?
+        assert page.contains("<meta name=\"fragment-release\" content=\"$RELEASE_BLANK\">") // its meta holds the blank
+        assert page.contains("<meta name=\"fragment-release-deployed\" content=\"$DEPLOYED_BLANK\">") // and its time's
+        assert page.contains("<meta name=\"fragment-origin\" content=\"$ORIGIN_BLANK\">") // and its fragments' origin's
+        assert page.contains("<meta name=\"fragment-home-platform\" content=\"$HOME_BLANK\">") // and a home's platform's
+        let origin = "https://{name}--preview.finite.build"
+        let filled = shell_page(page, "bc8b87e7a1b2-dirty-1760918400", .Some(1_792_615_843), origin, .None)
+        assert filled.contains(r#"<meta name="fragment-release" content="bc8b87e7a1b2-dirty-1760918400">"#) && !filled.contains(RELEASE_BLANK)
+        assert filled.contains(r#"<meta name="fragment-release-deployed" content="1792615843">"#) && !filled.contains(DEPLOYED_BLANK)
+        assert filled.contains(r#"<meta name="fragment-origin" content="https://{name}--preview.finite.build">"#) && !filled.contains(ORIGIN_BLANK)
+        assert filled.contains(r#"<meta name="fragment-home-platform" content="">"#) && !filled.contains(HOME_BLANK) // no home: empty
+        let blanks = RELEASE_BLANK.len() + DEPLOYED_BLANK.len() + ORIGIN_BLANK.len() + HOME_BLANK.len()
+        assert filled.len() == page.len() - blanks + "bc8b87e7a1b2-dirty-1760918400".len() + "1792615843".len() + origin.len() // nothing else changes
+        assert shell_page(page, "dev", .None, origin, .None).contains(r#"<meta name="fragment-release-deployed" content="">"#) // no time: empty
+        assert shell_page(page, "dev", .None, "http://{name}.localhost:8790", .None).contains(r#"content="http://{name}.localhost:8790""#) // a dev node's, its port
+        for bad in [r#"x" onload="y"#, "a b", ""] {
+            std.test.expect_trap({ => let _ = shell_page(page, bad, .None, origin, .None) }) // {bad:?}
+        }
+        for bad in ["https://preview.finite.build", r#"https://{name}" onload="y"#, "javascript:{name}", "https://{name}.{name}.x"] {
+            std.test.expect_trap({ => let _ = shell_page(page, "dev", .None, bad, .None) }) // {bad:?}
+        }
+        std.test.expect_trap({ => let _ = shell_page("<html>", "dev", .None, origin, .None) }) // no blank
+        std.test.expect_trap({ => let _ = shell_page(RELEASE_BLANK, "dev", .None, origin, .None) }) // no time's blank
+        std.test.expect_trap({ => let _ = shell_page("$RELEASE_BLANK$RELEASE_BLANK$DEPLOYED_BLANK$ORIGIN_BLANK$HOME_BLANK", "dev", .None, origin, .None) }) // two
+        std.test.expect_trap({ => let _ = shell_page("$RELEASE_BLANK$DEPLOYED_BLANK$DEPLOYED_BLANK$ORIGIN_BLANK$HOME_BLANK", "dev", .None, origin, .None) }) // two times
+        std.test.expect_trap({ => let _ = shell_page("$RELEASE_BLANK$DEPLOYED_BLANK$HOME_BLANK", "dev", .None, origin, .None) }) // no origin's blank
+        std.test.expect_trap({ => let _ = shell_page("$RELEASE_BLANK$DEPLOYED_BLANK$ORIGIN_BLANK", "dev", .None, origin, .None) }) // no home's blank
+        let home = shell_page(page, "dev", .None, origin, .Some("https://finite.chat"))
+        assert home.contains(r#"<meta name="fragment-home-platform" content="https://finite.chat">"#) // a home's: its platform
+        for bad in [r#"https://finite.chat" onload="y"#, "https://finite.chat/", "javascript:x", ""] {
+            std.test.expect_trap({ => let _ = shell_page(page, "dev", .None, origin, .Some(bad.clone())) }) // {bad:?}
+        }
+    }
+}
+
+pub fn walkdir(dir: str) -> u64 needs { os.All } {
+    let n = 0u64
+    for e in base.sure(try files.read_dir(dir), "a folder of the repo") {
+        if e.name != ".DS_Store" {
+            n += if files.is_dir(e.path) { walkdir(e.path) } else { 1 }
+        }
+    }
+    n
+}
+
+/// Goal: what a cell build uploads is what the cell may read, once
+/// each, and nothing else. Method: the blessed and catalog templates',
+/// the shell's and the docs' files are all there; a file two hold (the
+/// agent's image) is one; a template the cell does not serve adds only
+/// none of it (notes, the CLI's: a manifest and its notes).
+test "the release files are what the cell reads" {
+    provide { os.Host } {
+        let served = release_files()
+        let hashes = sorted.Set.of(served.map({ f => f.sha256.clone() }))
+        assert hashes.len() == served.len() // each once
+        for t in seq.filter_map(fragment.templates.blessed_names.BLESSED, { n => fragment.templates.blessed.template(n) }) {
+            assert t.files.all({ f => hashes.contains(f.sha256) }) // {}
+        }
+        for t in CATALOG {
+            assert t.files.all({ f => hashes.contains(f.sha256) }) // {}
+        }
+        assert SHELL.all({ f => hashes.contains(f.sha256) }) && [SKILL_MD, GUIDE_MD].all({ f => hashes.contains(f.sha256) })
+        assert NOTES.files.all({ f => !hashes.contains(f.sha256) }) // notes is the CLI's alone
+        assert seq.map(CATALOG, { t => t.name.clone() }) == ["blank", "todo", "inbox", "calories", "doc"]
+        // the platform's tools make only from the catalog (`fragment-create`)
+        let made = seq.map(fragment.core.tools.agent.TEMPLATES, { pair => pair.0.clone() })
+        assert made.all({ t => CATALOG.any({ c => c.name == t }) }) // {made:?}
+    }
+}
+
+/// A doc's text with each run of whitespace one space, so a list it
+/// wraps reads as one line.
+pub fn flat(path: str) -> str needs { os.All } {
+    std.text.join(base.sure(try files.read_to_string(paths.join(repo(), path)), "a doc of the repo").split_whitespace(), " ")
+}
+
+/// `names` in backticks, as the docs list them.
+priv fn ticked(names: [str]) -> str {
+    std.text.join(seq.map(names, { n => "`$n`" }), ", ")
+}
+
+/// Goal: the docs name the templates `fragment create` takes as the
+/// cell takes them: the catalog, copied in, and the blessed ones, not
+/// the CLI's own set (`fragment new --list`, with `notes`). Method:
+/// each doc's list, as it writes it, made from `CATALOG` and
+/// `BLESSED`. Invalid: a template added to either and to no doc.
+test "the docs name the templates create takes" {
+    provide { os.Host } {
+        let catalog = seq.map(CATALOG, { t => t.name.clone() })
+        let (guide, skill, api) = (flat("cli/GUIDE.md"), flat("cli/SKILL.md"), flat("docs/api.md"))
+        assert guide.contains("one of ${ticked(catalog)} is copied in") // cli/GUIDE.md names the catalog
+        assert guide.contains("a blessed one, ${ticked(fragment.templates.blessed_names.BLESSED)}, runs") // cli/GUIDE.md names the blessed templates
+        assert skill.contains("# no folder: ${std.text.join(catalog, "|")}") // cli/SKILL.md names the catalog
+        assert api.contains("With `template` (${ticked(catalog)}; any other is 400") // docs/api.md names the catalog
+        assert api.contains("${ticked(fragment.templates.blessed_names.BLESSED)} are blessed") // docs/api.md names the blessed templates
+        assert !catalog.contains("notes") && NOTES.name == "notes" // notes is the CLI's alone
+    }
+}
+
+/// Goal: an agent asked for one of the templates `fragment new`
+/// scaffolds finds it by name in the docs it reads, and learns whether
+/// `fragment create` takes it. Method: every template that is not
+/// blessed (the CLI's `ALL`) has its own line in cli/GUIDE.md's list,
+/// is in cli/SKILL.md's, and those outside `CATALOG` are named as the
+/// CLI's alone in the guide and in docs/api.md. Invalid: a template
+/// added under templates/ and to no doc (board and slides were).
+test "the docs name every template new scaffolds" {
+    provide { os.Host } {
+        let scaffolded: Vec<str> = seq.map(ALL, { t => t.name.clone() }).filter({ n => !seq.has(fragment.templates.blessed_names.BLESSED, n) })
+        let cli_only: Vec<str> = scaffolded.filter({ n => !CATALOG.any({ t => t.name == n }) })
+        let (guide, skill, api) = (flat("cli/GUIDE.md"), flat("cli/SKILL.md"), flat("docs/api.md"))
+        for name in scaffolded {
+            assert guide.contains("- `$name`: ") // cli/GUIDE.md's list after `fragment new --list` has no line for {name}
+        }
+        assert skill.contains("templates: ${std.text.join(scaffolded, "|")}") // cli/SKILL.md names the templates {scaffolded:?}
+        assert guide.contains("(${ticked(cli_only)} are `new`'s and `init`'s alone)") // cli/GUIDE.md names {cli_only:?} as the CLI's alone
+        assert api.contains("${ticked(cli_only)} are the CLI's only") // docs/api.md names {cli_only:?} as the CLI's only
+    }
+}
+
+/// Goal: the chat template's README names every file of its page.
+/// Method: each file under `site/` is in it, in backticks.
+test "the chat readme names its pages files" {
+    provide { os.Host } {
+        let readme = flat("templates/chat/README.md")
+        let chat = some(fragment.templates.blessed.template("chat"))
+        for f in seq.filter_map(chat.files.filter({ f => !built("chat", f.path) }), { f => (try f.path.strip_prefix("site/")).ok() }) {
+            assert readme.contains("`$f`") // templates/chat/README.md does not name site/{f}
+        }
+    }
+}
+
+/// `path` without the slashes at its end.
+priv fn unslashed(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    path[..end].clone()
+}
+
+/// Every text file beneath a managed skill resolves its references
+/// through the release's files, just as Hermes' skill_view does.
+test "every managed skill reference exists" {
+    provide { os.Host } {
+        let missing: sorted.Set<str> = sorted.Set.new()
+        for skill in SKILLS.files.filter({ f => f.path.ends_with("/SKILL.md") }) {
+            let root = skill.path.strip_suffix("SKILL.md")?
+            for f in SKILLS.files.filter({ f => f.path.starts_with(root) }) {
+                if (try std.text.from_utf8(bytes_of(SKILLS, f))) is .Ok(text) {
+                    for reference in fragment.templates.skill_references.paths(text) {
+                        let target = "$root$reference"
+                        if !SKILLS.files.any({ f => f.path == target || f.path.starts_with("${unslashed(target)}/") }) {
+                            let _ = missing.insert("${f.path} mentions missing $reference")
+                        }
+                    }
+                }
+            }
+        }
+        assert std.text.join(missing.list(), "\n") == ""
+    }
+}
+
+/// The optional skills' catalog (`cargo xtask skills-catalog`) is the
+/// pinned Hermes image's: a move of images/hermes/Dockerfile's pin
+/// without it fails here, its digest's too (one moved under the same
+/// tag, whose skills may differ). It is the skills template's data, each entry
+/// an id the boot can switch on with a name and a description.
+test "the optional skills catalog is the pinned hermes" {
+    provide { os.Host } {
+        let (f, content_type) = some(shell_published("optional-skills-hermes.json"))
+        assert content_type == "application/json"
+        assert SKILLS.file("catalog/hermes.json").is_none() // the release's alone, no skills fragment's file
+        let catalog: std.json.Value = std.json.decode_bytes(files.read(paths.join(repo(), "cell/shell/${f.path}"))?)?
+        let pin = text_at("images/hermes/Dockerfile")
+        let pin = some(seq.find_map(pin.lines(), { l => (try l.strip_prefix("ARG HERMES=")).ok() }))
+        assert js.at(catalog, "image") == js.text(pin.trim()) // the catalog was read from another image than the pin: run `cargo xtask skills-catalog`
+        let version = some(js.at(catalog, "hermes").as_str())
+        assert pin.contains("-$version-") // the catalog is Hermes {version}'s, the pin {pin}: run `cargo xtask skills-catalog`
+        assert js.at(catalog, "runtime") == js.text("hermes")
+        let skills = js.items(js.at(catalog, "skills"))
+        assert !skills.is_empty()
+        let ids = sorted.Set.of(skills.map({ s => some(js.at(s, "id").as_str()) }))
+        assert ids.len() == skills.len() // ids are unique
+        for s in skills {
+            let id = some(js.at(s, "id").as_str())
+            assert id.split("/").len() >= 2 && id.split("/").all({ p => !p.is_empty() && !p.starts_with(".") }) // {id}
+            assert (js.at(s, "name").as_str() ?? "") != "" // {id}
+            assert (js.at(s, "description").as_str() ?? "") != "" // {id}
+        }
+    }
+}
+
+test "every template has a manifest" {
+    for t in ALL {
+        assert t.file("fragment.json").is_some() // {} has no fragment.json
+    }
+}
+
+/// A template an author starts from (`fragment new`) has a manifest the
+/// platform takes, and says what each of its operations does, as the
+/// guide asks of every author's.
+test "a scaffolds operations say what they do" {
+    for t in seq.keep(ALL, { t => !seq.has(fragment.templates.blessed_names.BLESSED, t.name) }) {
+        let bytes = embedded(some(t.file("fragment.json")))
+        let m = (fragment.core.manifest.parse(bytes) catch { e => base.broken("${t.name}'s fragment.json: $e") })
+        let undescribed: Vec<str> = seq.filter_map(m.operations.entries_view(), { pair => if pair.1.description.is_none() { .Some(pair.0.clone()) } else { .None } })
+        assert undescribed.is_empty() // {} leaves {undescribed:?} undescribed
+    }
+}
+
+
+/// A template's file's bytes.
+priv fn file(t: Template, path: str) -> Vec<u8> {
+    embedded(t.file(path) ?? base.broken("${t.name} has $path"))
+}
+
+/// A template's file's text.
+priv fn text(t: Template, path: str) -> str {
+    base.sure(try std.text.from_utf8(file(t, path)), "$path is UTF-8")
+}
+
+/// Goal: the doc template's notes hold together, so a fragment that
+/// copies them gets what the README says. Valid: its manifest's
+/// operations are exactly the verbs `applib/notes.mjs` defines and
+/// guards, each public and described, beside the `notes` channel it
+/// publishes to, which takes no posts; `app.mjs` takes the mixin; the
+/// page marks its column and blocks and loads the notes, cursors off;
+/// the README names every verb. Invalid: a verb renamed in one place
+/// and not the others.
+test "the doc templates notes hold together" {
+    let m = fragment.core.manifest.parse(std.bytes.of_str(text(DOC, "fragment.json")))?
+    let verbs = ["notes", "annotate", "resolve", "remove_note"]
+    let declared = m.operations.keys()
+    assert declared == sorted.Set.of(verbs.to_vec()).list() // doc declares the notes' verbs, and only them
+    for (name, op) in m.operations.entries_view() {
+        assert op.role == fragment.proto.Role.Public // {name}: whoever opens the page; the app decides who writes
+        assert (op.description is .Some(d) && !d.is_empty()) // {name} is described
+    }
+    let notes = some(m.channels.get("notes"))
+    assert notes.read == fragment.proto.Role.Public && notes.post.is_none() // the app alone writes the notes channel, which its readers read
+    let mixin = text(DOC, "applib/notes.mjs")
+    assert mixin.contains("const VERBS = [${std.text.join(seq.map(verbs, { v => base.quoted(v) }), ", ")}];") // the mixin guards the same verbs
+    for verb in verbs {
+        assert mixin.contains("\n    $verb(") // the mixin defines {verb}
+        assert text(DOC, "README.md").contains("`$verb`") // the README names {verb}
+    }
+    assert mixin.contains("call.publish(\"notes\"") // its changes go to the notes channel
+    assert text(DOC, "app.mjs").contains("extends withNotes(DurableObject)") // app.mjs takes the mixin
+    let page = text(DOC, "site/index.html")
+    for wanted in ["<main data-notes>", "class=\"notes-page\"", "./notes.js", "./notes.css", "./__fragment.css", "data-a=\"lede\""] {
+        assert page.contains(wanted) // the page has {wanted}
+    }
+    assert page.contains("<html lang=\"en\">") // cursors are off by default (the e2e turns them on by this tag)
+}
+
+/// Goal: the slides template holds its sources and no build, so the
+/// CLI and every image that carries it pay for no deck's toolchain or
+/// output (the e2e's prebuilt deck is crates/e2e/fixtures/slides-site,
+/// checked beside it); its pins are exact and its lockfile is theirs;
+/// one deck; its notes are the doc's. Invalid: a built file in the
+/// template, a range pin, a lockfile for other pins.
+test "the slides template is its sources" {
+    provide { os.Host } {
+        let site: Vec<str> = seq.filter_map(SLIDES.files, { f => (try f.path.strip_prefix("site/")).ok() })
+        assert site == ["index.html"] // no build in the template: only the page that says to build it
+        assert text(SLIDES, "site/index.html").contains("node scripts/build.mjs") && !text(SLIDES, "site/index.html").contains("<script") // a page with no code, saying how to build
+        let total: u64 = SLIDES.files.map({ f => f.size }).fold(0, { sum, x => sum + x })
+        assert total < 256 * 1024 // the template's sources are small: {total} bytes
+        let pkg: std.json.Value = std.json.decode(text(SLIDES, "package.json"))?
+        for (dep, pin) in js.members(js.at(pkg, "dependencies")) {
+            assert (pin.as_str() is .Some(v) && std.bytes.of_str(v).all({ b => std.text.is_ascii_digit(b) || b == '.' })) // {dep} is pinned to one version, not {pin}
+        }
+        let lock: std.json.Value = std.json.decode(text(SLIDES, "package-lock.json"))?
+        assert js.at(js.at(js.at(lock, "packages"), ""), "dependencies") == js.at(pkg, "dependencies") // the lockfile is package.json's
+        let decks = sorted.Set.of(seq.filter_map(SLIDES.files, { f => base.split_once((try f.path.strip_prefix("slides/")).ok()?, "/").map({ move pair => pair.0 }) }))
+        assert decks.list() == ["deck"] // one deck
+        assert file(SLIDES, "applib/notes.mjs") == file(DOC, "applib/notes.mjs") // the notes are the doc's, copied whole
+        assert text(SLIDES, "app.mjs").contains("extends withNotes(DurableObject)") // app.mjs takes the mixin
+        let m = fragment.core.manifest.parse(file(SLIDES, "fragment.json"))?
+        assert m.operations.keys() == ["annotate", "notes", "remove_note", "resolve"]
+        let present = some(m.channels.get("present"))
+        assert present.read == fragment.proto.Role.Public && present.post == .Some(fragment.proto.Role.Editor) // editors and up present, whoever sees the deck follows
+        let raw: std.json.Value = std.json.decode_bytes(file(SLIDES, "fragment.json"))?
+        assert js.at(raw, "immutable") == js.list([js.text("assets/**")]) // its hashed assets are kept for good, and nothing else
+    }
+}
+
+/// Goal: the board template is plain files, no package and no build;
+/// its three operations are described (each a tool of `fragment mcp`),
+/// the manifest readable by whoever opens the board and changed by
+/// editors; it holds no frame of its own (an agent writes them at
+/// main), and a frame's page runs only in the board's sandboxed iframe.
+/// Invalid: a dependency, a build output, a frame shipped, a sandbox
+/// that lets a frame be this origin, a frame served as this origin's page.
+test "the board template is plain files" {
+    provide { os.Host } {
+        let paths: Vec<str> = BOARD.files.map({ f => f.path.clone() })
+        assert paths == ["README.md", "app.mjs", "fragment.json", "site/board.css", "site/board.js", "site/index.html"] // plain files: no package, no build, no frame
+        let m = fragment.core.manifest.parse(file(BOARD, "fragment.json"))?
+        assert m.operations.keys() == ["frames", "put_frame", "remove_frame"]
+        for (name, op) in m.operations.entries_view() {
+            let want = if name == "frames" { fragment.proto.Role.Public } else { fragment.proto.Role.Editor }
+            assert op.role == want // {name}: the board's visibility decides who reads; editors change it
+            assert (op.description is .Some(d) && d.len() > 40) // {name} is described
+            assert text(BOARD, "README.md").contains("`$name`") // the README names {name}
+        }
+        assert m.triggers.is_empty() // put_frame is the one signal: a trigger pauses itself past its hourly runs
+        let page = text(BOARD, "site/board.js")
+        assert page.contains("const SANDBOX = \"allow-scripts allow-forms\";") // the board's iframes run scripts and forms
+        assert page.contains("frame.srcdoc = body;") && !text(BOARD, "app.mjs").contains("text/html") // a page is shown from its bytes, and no frame is served as a page of this origin
+        assert std.text.count(page, "setAttribute(\"sandbox\"") == 1 // every frame's iframe is made in one place, with SANDBOX (never allow-same-origin)
+    }
+}

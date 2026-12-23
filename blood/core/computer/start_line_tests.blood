@@ -1,0 +1,495 @@
+namespace fragment.core.computer.start_line
+
+/// The lifecycle and its saves driven as the Computer DO drives them,
+/// with its starts' lines: each event's `after`, each start's steps as
+/// `start` makes them, the lines written.
+priv struct Driven {
+    priv c: fragment.core.computer.testing.Computer,
+    priv starts: Starts,
+    priv lines: Vec<str>,
+    /// The image its starts run: `None`, snapshots off.
+    priv image: Option<str>,
+}
+
+/// How a start the test makes ends.
+priv enum Outcome {
+    Ready,
+    /// Its steps failed so, reported as the cell's `start` reports it.
+    Fails(Failed),
+}
+
+priv fn Driven.new() -> Driven {
+    Driven { c: fragment.core.computer.testing.Computer.new(), starts: Starts.default(), lines: [], image: .Some(fragment.core.computer.testing.IMAGE) }
+}
+
+priv fn Driven.apply(mut me: Driven, e: fragment.core.computer.lifecycle.event.Event) -> fragment.core.computer.lifecycle.event.Step {
+    // as the cell's `drive_events`: asked as it applies, at its time
+    me.starts.applying(e, me.c.life, me.c.now + 1_000)
+    let s = me.c.apply(e.clone())
+    if me.starts.after(e, me.c.life, me.c.now) is .Some(l) { me.lines.push(l) }
+    s
+}
+
+/// A wake asked as the cell's `wake` asks it.
+priv fn Driven.wake(mut me: Driven, why: fragment.core.computer.lifecycle.event.Wake) -> fragment.core.computer.lifecycle.event.Step {
+    me.starts.asked(Woke.Wake(why), me.c.life.phase, me.c.now)
+    me.apply(fragment.core.computer.lifecycle.event.Event.Wake { why })
+}
+
+/// The start `s` owes, made by the alarm it asks for at once.
+priv fn Driven.owed(mut me: Driven, s: fragment.core.computer.lifecycle.event.Step) -> fragment.core.computer.lifecycle.event.Step {
+    assert s.alarm_ms == .Some(me.c.now) // an alarm at once: {s:?}
+    me.apply(fragment.core.computer.lifecycle.event.Event.Alarm)
+}
+
+/// The start `s` asks for, made as the cell's `start` makes it: its
+/// generation, and the step its end's report answered.
+priv fn Driven.start(mut me: Driven, s: fragment.core.computer.lifecycle.event.Step, outcome: Outcome) -> (u64, fragment.core.computer.lifecycle.event.Step) {
+    let .Some(.Start { generation: g }) = (s.actions.find({ a => (a is .Start { .. }) })) else { return base.broken("a start: ${shape.text(s.actions)}") }
+    me.c.now += 100
+    if me.starts.begin("computer:00ff00ff00ff00ff00ff00ff", g, me.c.now) is .Some(l) { me.lines.push(l) }
+    let image = me.image
+    let plan = me.c.saves.plan(image)
+    let why = me.c.saves.full_why(image, me.c.life.fell_back())
+    let bytes = me.c.saves.current().filter({ _ => plan != fragment.core.computer.saves.Plan.Nothing }).map({ move s => seq.filter_map(s.records, { r => js.at(r, "size").as_u64() }).fold(0u64, { sum, x => sum + x }) })
+    let new_image = me.c.saves.last_image().map({ move ran => Option.Some(ran) != image })
+    me.c.saves.starting(g, plan.source())
+    me.starts.planned(g, Facts { path: plan.source(), why, bytes, new_image })
+    if plan != fragment.core.computer.saves.Plan.Nothing {
+        me.c.now += 800
+        me.starts.up(g, me.c.now)
+    }
+    if plan == fragment.core.computer.saves.Plan.Backup {
+        me.c.now += 25_000
+        me.starts.data(g, me.c.now)
+    }
+    let end = match outcome {
+        .Ready => {
+            me.c.now += 200
+            // its guest reads its view as its entrypoint starts
+            if me.starts.heard(me.c.now, .None) is .Some(l) { me.lines.push(l) }
+            let save = me.c.saves.current().map({ move c => c.id.clone() }).filter({ _ => plan != fragment.core.computer.saves.Plan.Nothing })
+            assert me.c.saves.came_up(g, plan.source(), save, image, me.c.now).is_some()
+            me.apply(fragment.core.computer.lifecycle.event.Event.Ready { generation: g })
+        }
+        .Fails(why) => {
+            me.starts.failing(g, why)
+            let event = match why {
+                .Snapshot | .Dead => {
+                    me.c.saves.snapshot_failed()
+                    fragment.core.computer.lifecycle.event.Event.SnapshotFailed { generation: g, why: "it would not start" }
+                }
+                .Unusable => fragment.core.computer.lifecycle.event.Event.RestoreFailed { generation: g, why: ("its archive is gone"), older: false },
+                _ => fragment.core.computer.lifecycle.event.Event.StartFailed { generation: g, why: "the container failed" },
+            }
+            me.apply(event)
+        }
+    }
+    (g, end)
+}
+
+/// Its guest takes a turn: a keepalive opened, then closed.
+priv fn Driven.turn(mut me: Driven) {
+    me.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    let _ = me.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+}
+
+/// The save its turn's end asks for once it settles, kept as `id`.
+priv fn Driven.saved_awake(mut me: Driven, id: str) {
+    let g = me.c.life.generation()
+    me.c.now += fragment.core.computer.limits.SAVE_SETTLE_MS
+    assert seq.last(me.apply(fragment.core.computer.lifecycle.event.Event.Alarm).actions) == .Some(fragment.core.computer.lifecycle.event.Action.Hold { generation: g })
+    let (_, held, seq) = fragment.core.computer.testing.save_asked(me.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }))
+    me.c.saves.saved(g, sized(id), 0, me.c.now, held)
+    let _ = me.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq })
+}
+
+/// Its owner's sleep, saved as `save`, its stop taking `snapshot`
+/// (none: that snapshot failed), as the cell's `stop` does.
+priv fn Driven.sleep(mut me: Driven, save: str, snapshot: Option<str>) {
+    let g = me.c.life.generation()
+    me.apply(fragment.core.computer.lifecycle.event.Event.Sleep)
+    let (_, held, seq) = fragment.core.computer.testing.save_asked(me.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }))
+    me.c.saves.saved(g, sized(save), 0, me.c.now, held)
+    me.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq })
+    if snapshot is .Some(id) {
+        let ran = base.must(me.c.saves.image_of(g), "the image it ran")
+        assert me.c.saves.snapshotted(save, id, ran)
+    }
+    let _ = me.apply(fragment.core.computer.lifecycle.event.Event.Asleep { generation: g })
+}
+
+/// Start `g`'s line, parsed: exactly one was written.
+priv fn Driven.line(me: Driven, g: u64) -> std.json.Value {
+    let of: Vec<std.json.Value> = me.lines.map({ l => base.sure((try js.parse(l)), "a line is JSON") }).filter({ v => js.at(js.at(v, "start"), "generation") == shape.of(g) })
+    assert of.len() == 1 // start {g}'s line, once: {:?}
+    js.at(of[0], "start").clone()
+}
+
+/// A save's one record, its archive 4 MB.
+priv fn sized(id: str) -> Vec<std.json.Value> {
+    let records = fragment.core.computer.testing.rec(id)
+    js.put(mut records[0], "size", shape.of(4_000_000u64))
+    records
+}
+
+priv fn ms(l: std.json.Value, key: str) -> i64 {
+    js.at(l, key).as_i64() ?? base.broken("$key in ${shape.text(l)}")
+}
+
+/// Goal (P3, FIN-474's plan): every start of a computer writes one line,
+/// once, saying its path: a fresh start, a snapshot wake, a whole
+/// restore and why, a start that failed, and the fallback a wake makes
+/// past a dead snapshot; ready once its guest takes a turn, or the wait
+/// for one passed. Valid (each path), invalid (a failed start, a dead
+/// snapshot), the bound (no turn: written once `TURN_WAIT_MS` passed,
+/// not before), replay (a turn after its line was written writes
+/// nothing more). Method: the lifecycle and its saves driven as the DO
+/// drives them (`Driven`), the lines it wrote parsed.
+// Goal: a disk's start line names its path and its disk's numbers:
+// what its last sleep left unshipped (the DO's, as it is planned) and
+// its guest's mount time, misses and fetches made again (its boot's,
+// with its first view read; a later read changes none); and a disk's
+// sleep says what it left unshipped, how long it took, and whether it
+// slept clean; both within their bound. Method: a disk start's line
+// made as the DO makes it, then written; a sleep's line.
+test "a disk says its numbers on its lines" {
+    let id = "computer:17c33cdf88c6d1d8f58b7a0f"
+    let starts = Starts.default()
+    starts.asked(Woke.Wake(fragment.core.computer.lifecycle.event.Wake.Record), fragment.core.computer.lifecycle.Phase.ASLEEP, 1_000)
+    assert starts.begin(id, 7, 1_100).is_none()
+    starts.planned(7, Facts { path: fragment.proto.computer.RestoreSource.Disk, why: .None, bytes: .None, new_image: .Some(false) })
+    starts.disk(7, DiskFacts { slept_unshipped: .Some(65_536), ..DiskFacts.default() })
+    let boot = DiskFacts { mount_ms: .Some(120), misses: .Some(3), refetches: .Some(0), slept_unshipped: .None }
+    assert starts.heard(2_000, .Some(boot)).is_none()
+    assert starts.heard(2_500, .Some(DiskFacts { misses: .Some(99), ..DiskFacts.default() })).is_none()
+    let l: std.json.Value = base.sure((try js.parse(base.must(fragment.core.computer.start_line.Starts.write(mut starts), "its line"))), "a line is JSON")
+    let l = js.at(l, "start")
+    assert js.at(l, "path") == shape.of("disk")
+    assert js.at(l, "disk") == js.obj([
+        ("mountMs", shape.of(120i64)),
+        ("misses", shape.of(3i64)),
+        ("refetches", shape.of(0i64)),
+        ("sleptUnshipped", shape.of(65_536i64)),
+    ]) // {l}
+    assert l.get_view("bytes").is_none() && l.get_view("why").is_none() // nothing restored: {l}
+    // a sleep's line, the largest it can be
+    let facts = SleepFacts { generation: u64.MAX, unshipped: .Some(u64.MAX), misses: .Some(u64.MAX), refetches: .Some(u64.MAX), drain_ms: i64.MAX, stop_ms: i64.MAX, exited: false, clean: false }
+    let line = sleep_line(id, facts)
+    assert line.len() <= LINE_MAX_BYTES // {line}
+    let v: std.json.Value = base.sure((try js.parse(sleep_line(id, SleepFacts { generation: 7, unshipped: .Some(0), misses: .Some(4), refetches: .Some(0), drain_ms: 900, stop_ms: 2_100, exited: true, clean: true }))), "a line is JSON")
+    assert v == js.obj([
+        ("sleep", js.obj([
+            ("generation", shape.of(7i64)),
+            ("unshipped", shape.of(0i64)),
+            ("misses", shape.of(4i64)),
+            ("refetches", shape.of(0i64)),
+            ("drainMs", shape.of(900i64)),
+            ("stopMs", shape.of(2_100i64)),
+            ("exited", js.yes(true)),
+            ("clean", js.yes(true)),
+        ])),
+        ("computer", shape.of(id)),
+    ])
+    // unread, its numbers are left out
+    let v: std.json.Value = base.sure((try js.parse(sleep_line(id, SleepFacts { generation: 8, unshipped: .None, misses: .None, refetches: .None, drain_ms: 0, stop_ms: 10, exited: true, clean: false }))), "a line is JSON")
+    assert js.at(v, "sleep").get_view("unshipped").is_none() && js.at(v, "sleep").get_view("misses").is_none() // {v}
+    // the largest start line with disk facts fits too
+    let big = Starts.default()
+    big.begin(id, u64.MAX, 0)
+    big.planned(u64.MAX, Facts { path: fragment.proto.computer.RestoreSource.Disk, why: .None, bytes: .Some(u64.MAX), new_image: .Some(true) })
+    big.disk(u64.MAX, DiskFacts { mount_ms: .Some(u64.MAX), misses: .Some(u64.MAX), refetches: .Some(u64.MAX), slept_unshipped: .Some(u64.MAX) })
+    big.heard(i64.MAX, .None)
+    assert (fragment.core.computer.start_line.Starts.write(mut big) is .Some(l) && l.len() <= LINE_MAX_BYTES)
+}
+
+test "every start writes one line with its path" {
+    let d = Driven.new()
+    // a fresh start: no save yet; its line waits for its guest's turn
+    let s = d.wake(fragment.core.computer.lifecycle.event.Wake.Joined)
+    let (g1, _) = d.start(s, Outcome.Ready)
+    assert d.lines.is_empty() // ready, waiting for its guest's first turn: {:?}
+    d.turn()
+    let l = d.line(g1)
+    assert js.at(l, "end") == js.text("ready") && js.at(l, "path") == js.text("fresh") && js.at(l, "woke") == js.text("joined") && l.get_view("why").is_none() && l.get_view("bytes").is_none() && l.get_view("newImage").is_none() // {l}
+    assert ms(l, "beganMs") < ms(l, "readyMs") && ms(l, "heardMs") < ms(l, "readyMs") && ms(l, "readyMs") < ms(l, "turnMs") // {l}
+    assert l.get_view("upMs").is_none() && l.get_view("dataMs").is_none() && l.get_view("failed").is_none() // a fresh start waits for neither: {l}
+    // a snapshot wake, after a sleep that saved and snapshotted
+    d.sleep("b1", .Some("s1"))
+    let s = d.wake(fragment.core.computer.lifecycle.event.Wake.Record)
+    let (g2, _) = d.start(s, Outcome.Ready)
+    d.turn()
+    let l = d.line(g2)
+    assert js.at(l, "path") == js.text("snapshot") && l.get_view("why").is_none() && js.at(l, "bytes") == shape.of(4_000_000u64) && js.at(l, "newImage") == js.yes(false) && js.at(l, "woke") == js.text("record") // {l}
+    assert l.get_view("dataMs").is_none() && ms(l, "upMs") < ms(l, "readyMs") // /data came with the snapshot: {l}
+    // its turn saved awake, then a crash while a turn runs: a whole
+    // restore the computer made itself (no wake asked); no turn comes,
+    // so its line is written once the wait passed, and not before
+    d.saved_awake("b1a")
+    d.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    let s = d.apply(fragment.core.computer.lifecycle.event.Event.Exited { generation: g2, no_room: false })
+    let s = d.owed(s)
+    let (g3, _) = d.start(s, Outcome.Ready)
+    d.c.now += TURN_WAIT_MS - 2_000
+    d.apply(fragment.core.computer.lifecycle.event.Event.Alarm)
+    assert !d.lines.any({ l => l.contains("\"generation\":$g3,") }) // within its wait, no line yet: {:?}
+    d.c.now += 2_000
+    d.apply(fragment.core.computer.lifecycle.event.Event.Alarm)
+    let l = d.line(g3)
+    assert js.at(l, "end") == js.text("ready") && js.at(l, "path") == js.text("restore") && js.at(l, "why") == js.text("crash") && js.at(l, "woke") == js.text("itself") && l.get_view("turnMs").is_none() // {l}
+    assert ms(l, "beganMs") == 0 && ms(l, "upMs") < ms(l, "dataMs") && ms(l, "dataMs") < ms(l, "readyMs") // {l}
+    // replay: its turn after the wait writes nothing more
+    d.turn()
+    let _ = d.line(g3)
+    // a quiet computer: no event at all until a turn past the wait (Codex
+    // on #1344): written then, without that turn
+    let quiet = Driven.new()
+    let s = quiet.wake(fragment.core.computer.lifecycle.event.Wake.Tab)
+    let (q1, _) = quiet.start(s, Outcome.Ready)
+    quiet.c.now += TURN_WAIT_MS + 14_000
+    quiet.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    let l = quiet.line(q1)
+    assert js.at(l, "end") == js.text("ready") && l.get_view("turnMs").is_none() // {l}
+    // saved awake, its host stops it idle (a sleep, the lifecycle's,
+    // no snapshot taken); then a start that fails, and its retry: a
+    // line each, the retry's times from the wake that asked for both
+    d.saved_awake("b2")
+    let s = d.apply(fragment.core.computer.lifecycle.event.Event.Exited { generation: g3, no_room: false })
+    assert !s.actions.any({ a => (a is .Start { .. }) }) && (s.ended is .Some(e) && e.by == fragment.proto.computer.LifeEnd.Sleep && e.saved) // a host's stop of it idle and saved: {s:?}
+    let s = d.wake(fragment.core.computer.lifecycle.event.Wake.Owner)
+    let (g4, s) = d.start(s, Outcome.Fails(Failed.Start))
+    let l = d.line(g4)
+    assert js.at(l, "end") == js.text("failed") && js.at(l, "failed") == js.text("start") && js.at(l, "path") == js.text("restore") && js.at(l, "why") == js.text("no_snapshot") && l.get_view("readyMs").is_none() // {l}
+    let retry = base.must(s.alarm_ms, "it is asked for")
+    d.c.now = retry
+    let s = d.apply(fragment.core.computer.lifecycle.event.Event.Alarm)
+    let (g5, _) = d.start(s, Outcome.Ready)
+    d.turn()
+    let l = d.line(g5)
+    assert js.at(l, "end") == js.text("ready") && js.at(l, "woke") == js.text("owner") // {l}
+    assert ms(l, "beganMs") >= fragment.core.computer.limits.RETRY_PAUSE_MS // counted from the ask the failed start answered first: {l}
+    // a snapshot that comes up dead: its line, then its fallback's, a
+    // whole restore because of it, from the same ask
+    d.sleep("b3", .Some("s3"))
+    let s = d.wake(fragment.core.computer.lifecycle.event.Wake.Tab)
+    let (g6, s) = d.start(s, Outcome.Fails(Failed.Dead))
+    let l = d.line(g6)
+    assert js.at(l, "end") == js.text("failed") && js.at(l, "failed") == js.text("dead") && js.at(l, "path") == js.text("snapshot") // {l}
+    let s = d.owed(s)
+    let (g7, _) = d.start(s, Outcome.Ready)
+    d.turn()
+    let l = d.line(g7)
+    assert js.at(l, "path") == js.text("restore") && js.at(l, "why") == js.text("dead_snapshot") && js.at(l, "woke") == js.text("tab") // {l}
+    // once each, all seven
+    assert d.lines.len() == 7 // {:?}
+    for g in seq.range(1, 8) {
+        let _ = d.line(g)
+    }
+}
+
+/// Goal: a whole restore says why, the first the DO's facts show, and
+/// agrees with `plan` (no why for a snapshot or a fresh start). Valid
+/// (each why), invalid (a plan that is no whole restore). Method: one
+/// computer's saves, each way a snapshot is not used.
+test "a whole restore says why" {
+    let next: str = "registry/stub@sha256:2"
+    let c = fragment.core.computer.testing.Computer.new()
+    assert c.saves.full_why(.Some(fragment.core.computer.testing.IMAGE), false) == .None // fresh: nothing to restore
+    c.wake()
+    c.sleep(.Some("b1"))
+    assert c.saves.snapshotted("b1", "s1", fragment.core.computer.testing.IMAGE)
+    assert c.saves.full_why(.Some(fragment.core.computer.testing.IMAGE), false) == .None // the snapshot serves
+    assert c.saves.full_why(.None, false) == .Some(Full.Off)
+    assert c.saves.full_why(.Some(next), false) == .Some(Full.Image) // another image's start
+    let restarted = c.saves.clone()
+    restarted.restart_fresh()
+    assert restarted.full_why(.Some(fragment.core.computer.testing.IMAGE), false) == .Some(Full.Restart)
+    let fell = c.saves.clone()
+    fell.snapshot_failed()
+    assert (fell.full_why(.Some(fragment.core.computer.testing.IMAGE), true), fell.full_why(.Some(fragment.core.computer.testing.IMAGE), false)) == (.Some(Full.DeadSnapshot), .Some(Full.NoSnapshot))
+    // a newer save that would not restore: an older one, whole
+    c.wake()
+    c.turn_saved("b2")
+    assert c.saves.unusable("b2")
+    assert c.saves.full_why(.Some(fragment.core.computer.testing.IMAGE), false) == .Some(Full.Unusable)
+    // a sleep that could not save
+    let c = fragment.core.computer.testing.Computer.new()
+    c.wake()
+    c.sleep(.Some("b1"))
+    c.wake()
+    c.sleep(.None)
+    assert c.saves.full_why(.Some(fragment.core.computer.testing.IMAGE), false) == .Some(Full.Unsaved)
+    // a crash after an awake save, a turn running (idle, its host's
+    // stop of it is a sleep: no snapshot)
+    c.wake()
+    c.turn_saved("b2")
+    let idle = c.saves.clone()
+    idle.ended(fragment.core.computer.lifecycle.event.Ended { generation: c.life.generation(), by: fragment.proto.computer.LifeEnd.Sleep, saved: true, at_ms: c.now, restart: false, quiet: true, unchanged: true })
+    assert idle.full_why(.Some(fragment.core.computer.testing.IMAGE), false) == .Some(Full.NoSnapshot)
+    c.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    c.crash()
+    assert c.saves.full_why(.Some(fragment.core.computer.testing.IMAGE), false) == .Some(Full.Crash)
+}
+
+/// Goal: a line is plain JSON with a stable prefix and field names,
+/// bounded, naming the computer by its id alone, whatever that id holds.
+/// Valid (every field), invalid (an id with quotes and too long), the
+/// bound (`LINE_MAX_BYTES`). Method: a start with every step, rendered.
+test "a line is plain bounded json" {
+    let starts = Starts.default()
+    let id = "computer:${std.text.repeat("f", 24)}\"}},\"x\":\"${std.text.repeat("9", 200)}"
+    starts.asked(Woke.Wake(fragment.core.computer.lifecycle.event.Wake.Record), fragment.core.computer.lifecycle.Phase.ASLEEP, 1_000)
+    assert starts.begin(id, u64.MAX, 1_100) == .None
+    starts.planned(u64.MAX, Facts { path: fragment.proto.computer.RestoreSource.Backup, why: .Some(Full.DeadSnapshot), bytes: .Some(u64.MAX), new_image: .Some(true) })
+    starts.up(u64.MAX, 2_000)
+    starts.data(u64.MAX, i64.MAX)
+    starts.failing(u64.MAX, Failed.Deadline)
+    let life = fragment.core.computer.lifecycle.Lifecycle.new()
+    life.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Record }, 900)
+    let line = base.must(starts.after(fragment.core.computer.lifecycle.event.Event.Alarm, life, i64.MAX), "it is there")
+    assert line.len() <= LINE_MAX_BYTES && line.starts_with(r#"{"start":{"generation":"#) // {line}
+    let v: std.json.Value = base.sure((try js.parse(line)), "a line is JSON")
+    let keys: Vec<str> = js.members(js.at(v, "start")).map({ pair => pair.0.clone() })
+    keys.sort()
+    let want: Vec<str> = ["generation", "end", "failed", "woke", "path", "why", "bytes", "newImage", "beganMs", "upMs", "dataMs"]
+    want.sort_unstable()
+    assert keys == want // {line}
+    assert js.at(js.at(v, "start"), "end") == js.text("failed") && js.at(js.at(v, "start"), "failed") == js.text("deadline") && js.at(js.at(v, "start"), "beganMs") == shape.of(100u64) && js.at(js.at(v, "start"), "upMs") == shape.of(1_000u64) // {line}
+    let named = base.must(js.at(v, "computer").as_str(), "a text").clone()
+    assert named.len() == LINE_ID_MAX_BYTES && named.starts_with("computer:ffff") && js.members(v).len() == 2 // {line}
+}
+
+/// Goal: a start counts from the wake that asked for it: one asked
+/// during a sleep counts the rest of that sleep; one asked while it is
+/// up asks nothing; an older ask no start answered (it won't wake) is
+/// not counted, and a restart is its own; a start begun while another's
+/// line is under way ends that one as replaced. Method: `Starts` alone.
+/// Goal (#1380): a start held up by the container before it says so,
+/// `blocked`, whether its own step said it or only the lifecycle's
+/// report did, and the start made again after it counts from the same
+/// wake, so the line that comes up shows the whole wait. Valid (held
+/// up, then up), replay (its report heard twice writes one line).
+/// Method: `Starts` beside the lifecycle, as the DO drives them.
+test "a held up start says blocked and the next counts from its wake" {
+    let starts = Starts.default()
+    let life = fragment.core.computer.lifecycle.Lifecycle.new()
+    starts.asked(Woke.Wake(fragment.core.computer.lifecycle.event.Wake.Owner), life.phase, 10_000)
+    life.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Owner }, 10_000)
+    assert starts.begin("computer:1", 1, 10_000).is_none()
+    // its own step names it (the DO's `start`), and its report ends it
+    starts.failing(1, Failed.Blocked)
+    let blocked = fragment.core.computer.lifecycle.event.Event.StartBlocked { generation: 1 }
+    life.apply(blocked.clone(), 25_000)
+    let line = base.must(starts.after(blocked, life, 25_000), "it is there")
+    assert line.contains(r#""generation":1,"end":"failed","failed":"blocked","woke":"owner","beganMs":0}"#) // {line}
+    assert starts.after(blocked, life, 25_001).is_none() // one line
+    // the lifecycle's report alone names it too
+    let alone = Starts.default()
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    alone.asked(Woke.Wake(fragment.core.computer.lifecycle.event.Wake.Record), l.phase, 0)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Record }, 0)
+    alone.begin("computer:1", 1, 0)
+    l.apply(fragment.core.computer.lifecycle.event.Event.StartBlocked { generation: 1 }, 15_000)
+    assert (alone.after(fragment.core.computer.lifecycle.event.Event.StartBlocked { generation: 1 }, l, 15_000) is .Some(line) && line.contains(r#""failed":"blocked""#))
+    // made again: its line counts from the owner's wake, 15 s before
+    life.apply(fragment.core.computer.lifecycle.event.Event.Alarm, 25_000)
+    assert starts.begin("computer:1", 2, 25_000).is_none()
+    life.apply(fragment.core.computer.lifecycle.event.Event.Ready { generation: 2 }, 28_000)
+    assert starts.after(fragment.core.computer.lifecycle.event.Event.Ready { generation: 2 }, life, 28_000).is_none() // up, its line waits for a turn
+    assert starts.line.map({ move l => (l.from_ms, l.began_ms) }) == .Some((10_000, 25_000)) // from the wake, not its own beginning
+}
+
+test "a start counts from the wake that asked" {
+    let sleeping = fragment.core.computer.lifecycle.Phase.Sleeping { generation: 1, since_ms: 0, owner: false, restarting: false, owes_start: false }
+    let starts = Starts.default()
+    starts.asked(Woke.Wake(fragment.core.computer.lifecycle.event.Wake.Record), sleeping, 10_000)
+    starts.asked(Woke.Wake(fragment.core.computer.lifecycle.event.Wake.Tab), sleeping, 20_000)
+    starts.begin("computer:1", 2, 70_000)
+    let life = fragment.core.computer.lifecycle.Lifecycle.new()
+    life.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Record }, 69_000)
+    life.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Record }, 69_000)
+    let replaced = base.must(starts.begin("computer:1", 3, 75_000), "it is there")
+    assert replaced.contains(r#""generation":2,"end":"replaced","woke":"record","beganMs":60000}"#) // the first ask, the rest of the sleep counted: {replaced}
+    // up: asks nothing; the start under way keeps its clock
+    starts.asked(Woke.Wake(fragment.core.computer.lifecycle.event.Wake.Owner), fragment.core.computer.lifecycle.Phase.Awake { generation: 3, since_ms: 76_000 }, 80_000)
+    assert starts.asked == .Some((10_000, Woke.Wake(fragment.core.computer.lifecycle.event.Wake.Record)))
+    // won't wake, then a new ask: the old one no longer counts
+    starts.asked(Woke.Wake(fragment.core.computer.lifecycle.event.Wake.Owner), fragment.core.computer.lifecycle.Phase.Failed { why: "x", since_ms: 0 }, 90_000)
+    assert starts.asked == .Some((90_000, Woke.Wake(fragment.core.computer.lifecycle.event.Wake.Owner)))
+    starts.asked(Woke.Restart, fragment.core.computer.lifecycle.Phase.Asleep { retry: .Some(fragment.core.computer.lifecycle.Retry { at_ms: 95_000, owed: true }) }, 91_000)
+    assert starts.asked == .Some((91_000, Woke.Restart)) // a restart is its own wake
+    starts.asked(Woke.Wake(fragment.core.computer.lifecycle.event.Wake.Record), fragment.core.computer.lifecycle.Phase.Asleep { retry: .Some(fragment.core.computer.lifecycle.Retry { at_ms: 95_000, owed: true }) }, 92_000)
+    assert starts.asked == .Some((91_000, Woke.Restart)) // a start owed: the first ask stands
+}
+
+/// Goal (#1357 with #1344): a wake during an idle sleep's hold cancels
+/// the sleep and starts nothing, so the container it has answers its
+/// ask: the start after (its container stopping under a turn an hour
+/// on) is no wake's, timed from its own beginning. Method: the
+/// lifecycle driven as the DO drives it, the wake asked as the cell
+/// asks it, the lines parsed.
+test "a wake that cancels a sleep is answered by it" {
+    let d = Driven.new()
+    let s = d.wake(fragment.core.computer.lifecycle.event.Wake.Owner)
+    let (g1, _) = d.start(s, Outcome.Ready)
+    d.turn()
+    let _ = d.line(g1)
+    // its hold runs out: its idle sleep, at its hold
+    d.c.now = d.c.life.held_until_ms() - 1_000
+    let s = d.apply(fragment.core.computer.lifecycle.event.Event.Alarm)
+    assert seq.last(s.actions) == .Some(fragment.core.computer.lifecycle.event.Action.Sleep { generation: g1 }) // {s:?}
+    // a message's wake cancels it: awake on its container, no start
+    let s = d.wake(fragment.core.computer.lifecycle.event.Wake.Record)
+    assert !s.actions.any({ a => (a is .Start { .. }) }) && (d.c.life.phase is .Awake { .. }) // {s:?}
+    // an hour on, its container stops under a turn: a start of its own
+    d.c.now += 3_600_000
+    d.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    let s = d.apply(fragment.core.computer.lifecycle.event.Event.Exited { generation: g1, no_room: false })
+    let s = d.owed(s)
+    let (g2, _) = d.start(s, Outcome.Ready)
+    d.turn()
+    let l = d.line(g2)
+    assert js.at(l, "woke") == js.text("itself") && ms(l, "beganMs") == 0 // {l}
+    // an owner's restart, a wake landing before its event (its drive
+    // waiting on the wake's takeover: #1357's review): it asks its start
+    // as it applies, so that start is the restart's
+    d.wake(fragment.core.computer.lifecycle.event.Wake.Owner)
+    d.apply(fragment.core.computer.lifecycle.event.Event.Restart { generation: 0 })
+    let g = d.c.life.generation()
+    let (_, _, seq) = fragment.core.computer.testing.save_asked(d.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }))
+    d.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq })
+    let s = d.apply(fragment.core.computer.lifecycle.event.Event.Asleep { generation: g })
+    let s = d.owed(s)
+    let (g3, _) = d.start(s, Outcome.Ready)
+    d.turn()
+    let l = d.line(g3)
+    assert js.at(l, "woke") == js.text("restart") && ms(l, "beganMs") > 0 // {l}
+    // a duplicate of that restart, applied once its start came up (its
+    // ledger's answer slow: #1357's review): it names an earlier start,
+    // made already, so it asks nothing; a wake, then its container
+    // stopping under a turn: that start is no restart's
+    d.apply(fragment.core.computer.lifecycle.event.Event.Restart { generation: g })
+    assert (d.c.life.phase is .Awake { .. }) && d.starts.asked.is_none() // {:?}
+    d.wake(fragment.core.computer.lifecycle.event.Wake.Owner)
+    d.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    let s = d.apply(fragment.core.computer.lifecycle.event.Event.Exited { generation: g3, no_room: false })
+    let s = d.owed(s)
+    let (g4, _) = d.start(s, Outcome.Ready)
+    d.turn()
+    let l = d.line(g4)
+    assert js.at(l, "woke") == js.text("itself") && ms(l, "beganMs") == 0 // {l}
+    // a stale duplicate applied just before a valid restart (each
+    // request's drive in turn: #1357's review): the stale one asks
+    // nothing, so the valid one's start is the restart's
+    d.apply(fragment.core.computer.lifecycle.event.Event.Restart { generation: g3 })
+    d.apply(fragment.core.computer.lifecycle.event.Event.Restart { generation: 0 })
+    let g = d.c.life.generation()
+    let (_, _, seq) = fragment.core.computer.testing.save_asked(d.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }))
+    d.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq })
+    let s = d.apply(fragment.core.computer.lifecycle.event.Event.Asleep { generation: g })
+    let s = d.owed(s)
+    let (g5, _) = d.start(s, Outcome.Ready)
+    d.turn()
+    let l = d.line(g5)
+    assert js.at(l, "woke") == js.text("restart") && ms(l, "beganMs") > 0 // {l}
+}

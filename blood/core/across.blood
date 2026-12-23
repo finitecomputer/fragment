@@ -1,0 +1,290 @@
+/// A question across fragments (docs/api.md, "Search across fragments"):
+/// each fragment's own answer, merged into one ranking. Pure: the cell
+/// asks each fragment as the signer, which decides alone what its hits
+/// are, and hands them here.
+///
+/// A fragment ranks its own hits by words (BM25, over its own corpus) and
+/// by meaning (cosine), fused by reciprocal rank. Across fragments the
+/// two legs differ. Every index's vectors are in one space, quantized
+/// alike, so cosines compare: the semantic hits of every fragment sort
+/// together. BM25 scores do not (each index's IDF and lengths are its
+/// own), so the lexical hits interleave by each fragment's own rank, the
+/// nearer meaning first among equals. The two lists fuse by reciprocal
+/// rank (`RRF_K`), as each fragment's own did. A hit that names neither
+/// leg counts its own rank as a lexical one.
+///
+/// BM25 compares once its statistics are pooled (FIN-238): each fragment
+/// also says how many chunks it holds and how many hold each word, and
+/// each hit's score for each word, so the route scores the hits found by
+/// words again as one index over them all would (`pool_words`), and they
+/// sort by that before the merge.
+namespace fragment.core.across
+
+/// Reciprocal rank fusion's constant, as each index's own.
+pub const RRF_K: f64 = 60.0
+
+/// What a question across fragments asks each one for: twice the
+/// answer's length, at least `wire::ASKED_MIN`, at most `RESULTS_MAX`, so
+/// the merge has depth.
+pub fn asked_limit(limit: u64) -> u64 {
+    std.num.clamp((2 * limit), fragment.proto.search.ASKED_MIN, fragment.proto.search.RESULTS_MAX)
+}
+
+/// A question across fragments, checked: the question as one fragment
+/// takes it (`searchable::check_query`), and 1 to `IN_MAX` fragments,
+/// each named in full, once.
+pub fn check(a: fragment.proto.search.Across) fails { base.Oops } {
+    fragment.core.searchable.check_query(query(a, a.limit))?
+    if a.fragments.is_empty() || a.fragments.len() > fragment.proto.search.IN_MAX {
+        fail base.oops("in names 1 to ${fragment.proto.search.IN_MAX} fragments, not ${a.fragments.len()}")
+    }
+    for i in 0..a.fragments.len() { let f = a.fragments[i];
+        if !fragment.proto.valid_fragment_name(f) {
+            fail base.oops("in names fragments in full, <label>--<suffix>, not ${base.quoted(f)}")
+        }
+        // at most `IN_MAX`: a look back is cheaper than a set's code
+        if seq.has(a.fragments[..i], f) {
+            fail base.oops("$f is named twice")
+        }
+    }
+
+}
+
+/// The question each fragment is asked, for `limit` hits.
+pub fn query(a: fragment.proto.search.Across, limit: Option<u64>) -> fragment.proto.search.Query {
+    fragment.proto.search.Query { q: a.q.clone(), limit, mode: a.mode, fields: a.fields.clone(), after: a.after.clone(), before: a.before.clone() }
+}
+
+/// What the merge reads of one hit.
+@derive(Copy, Eq)
+pub struct Legs {
+    /// Its rank in its own fragment's answer, 1 first.
+    pub rank: u64,
+    /// Its rank by words there, if words found it.
+    pub lexical: Option<u64>,
+    /// Its cosine to the question, if meaning found it.
+    pub cosine: Option<f64>,
+}
+
+/// One fragment's answer, read: how it was reached, why not, its hits,
+/// whether their cosines compare with the others' (`cosines`), and what
+/// its index knows of the question's words, if it said.
+@derive(Eq)
+pub struct Reply {
+    pub state: fragment.proto.search.Reached,
+    pub message: Option<str>,
+    pub hits: Vec<std.json.Value>,
+    pub cosines: bool,
+    pub words: Option<fragment.proto.search.WordStats>,
+}
+
+/// A fragment's answer to `search/asked` (or its refusal), as the merge
+/// reads it: once, from its bytes. Its hits pass through (the merge writes
+/// into each), and its words are read by hand (`word_stats`). One that does
+/// not read as this (no JSON) says none of it.
+@derive(std.Json, shape.Serde)
+priv struct Answer {
+    priv message: Option<str>,
+    priv indexed: Option<bool>,
+    priv space: Option<fragment.proto.search.Space>,
+    priv scheme: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv results: Vec<std.json.Value>,
+    @shape.Serde(default: true)
+    priv words: Option<std.json.Value>,
+}
+
+impl std.Default for Answer {
+    fn default() -> Answer {
+        Answer { message: .None, indexed: .None, space: .None, scheme: .None, results: [], words: .None }
+    }
+}
+
+priv fn none(state: fragment.proto.search.Reached, message: Option<str>) -> Reply {
+    Reply { state, message: message.clone(), hits: [], cosines: false, words: .None }
+}
+
+/// What one fragment's answer says (`status`, `answer`, its bytes). Its
+/// cosines compare only if it names the question's `space` (none: the
+/// question was not embedded) and the one `SCHEME`.
+pub fn reached(status: u16, answer: [u8], space: Option<fragment.proto.search.Space>) -> Reply {
+    let answer: Answer = (shape.decode_bytes<Answer>(answer) ?? Answer.default())
+    match status {
+        200 if answer.indexed == .Some(false) => none(fragment.proto.search.Reached.NoIndex, .None),
+        200 => {
+            let cosines = (space is .Some(s) && (answer.space is .Some(theirs) && theirs == s)) && answer.scheme == .Some(fragment.proto.search.SCHEME)
+            Reply { state: fragment.proto.search.Reached.Searched, message: .None, hits: answer.results, cosines, words: answer.words.and_then({ move w => word_stats(w) }) }
+        }
+        401 | 403 => none(fragment.proto.search.Reached.Denied, answer.message),
+        404 => none(fragment.proto.search.Reached.Missing, answer.message),
+        _ => none(fragment.proto.search.Reached.Failed, .Some((answer.message ?? "it answered $status"))),
+    }
+}
+
+/// What an answer says its index knows of the question's words: none if
+/// it says nothing (another release's) or not in that shape, so its hits
+/// interleave by their own ranks. Read by hand, not by serde: the cell's
+/// Wasm is budgeted.
+priv fn word_stats(w: std.json.Value) -> Option<fragment.proto.search.WordStats> {
+    let words = seq.whole(js.array(js.at(w, "words"))?.map({ w => w.as_str() }))?
+    let with = seq.whole(js.array(js.at(w, "with"))?.map({ n => n.as_u64() }))?
+    .Some(fragment.proto.search.WordStats { words, chunks: js.at(w, "chunks").as_u64()?, with })
+}
+
+priv fn rank(v: std.json.Value) -> Option<u64> {
+    v.as_u64().filter({ r => r >= 1 })
+}
+
+/// What the merge reads of a hit (fragment_proto::search::Hit): its rank
+/// there (its `place`, if it names none), its rank by words, and its
+/// cosine, if its answer's compare (`cosines`).
+pub fn legs(hit: std.json.Value, place: u64, cosines: bool) -> Legs {
+    let cosine = js.at(js.at(hit, "semantic"), "cosine").as_f64().filter({ c => cosines && c.is_finite() })
+    Legs { rank: (rank(js.at(hit, "rank")) ?? (place + 1)), lexical: rank(js.at(js.at(hit, "lexical"), "rank")), cosine }
+}
+
+/// FTS5's IDF of a word `n_with` of `n_all` chunks hold: ln((N − n + 0.5)
+/// / (n + 0.5)), at least 1e-6 (fts5_aux.c, `fts5Bm25Function`).
+pub fn idf(n_all: f64, n_with: f64) -> f64 {
+    std.num.max(((n_all - n_with + 0.5) / (n_with + 0.5)).ln(), 1e-6)
+}
+
+/// A hit's score for each of `words`, if they sum to its BM25.
+priv fn scores(words: [str], hit: std.json.Value) -> Option<Vec<f64>> {
+    let scores = js.array(js.at(hit, "words")).filter({ s => s.len() == words.len() })?
+    let scores: Vec<f64> = seq.whole(scores.map({ s => s.as_f64().filter({ s => s.is_finite() && s >= 0.0 }) }))?
+    let bm25 = js.at(js.at(hit, "lexical"), "bm25").as_f64()?
+    // the same sums in the same order, but the last bits
+    if (sum(scores) - bm25).abs() <= 1e-9 * bm25.abs() { .Some(scores) } else { .None }
+}
+
+priv fn sum(xs: [f64]) -> f64 {
+    let sum = 0.0
+    for x in xs { sum += x }
+    sum
+}
+
+/// Each hit's word scores, for those its words leg found, if `reply`'s
+/// answer holds together: it says what its index knows of exactly the
+/// question's `words`, no more chunks hold a word than it has, and every
+/// hit found by words scores each word, finite and not negative, the
+/// scores summing to its BM25 (FTS5 sums an OR's phrases).
+priv fn said(words: [str], reply: Reply, legs: [Legs]) -> Option<Vec<Option<Vec<f64>>>> {
+    let stats = reply.words?
+    if stats.words != words || stats.with.len() != words.len() || stats.with.any({ n => n > stats.chunks }) {
+        return .None
+    }
+    let all: Vec<Option<Vec<f64>>> = []
+    for (hit, l) in seq.zip(reply.hits, legs) {
+        if l.lexical.is_some() {
+            all.push(.Some(scores(words, hit)?))
+        } else {
+            all.push(.None)
+        }
+    }
+    .Some(all)
+}
+
+/// Its cosine, the lowest there is when meaning did not find it.
+priv fn cosine(l: Legs) -> f64 {
+    l.cosine ?? -1.0 / 0.0
+}
+
+/// The hits found by words of the fragments that said what their indexes
+/// know of the question's `words` (`Reply::words`), ranked by words as one
+/// index holding all of theirs would rank them. BM25 weighs a word by its
+/// IDF (`idf`), of an index's own chunks and those holding the word, so
+/// two fragments' scores do not compare; summed over the fragments that
+/// said, they do. Each hit's score for each word, rescaled from its
+/// fragment's IDF to the pooled one, summed, ranks it among them all: by
+/// words 1, 2, … (the nearer meaning, then the order asked, first among
+/// equals). So they interleave with a fragment's that did not say
+/// (another release's, or an answer that does not hold together) by its
+/// own ranks, as one fragment's. Fewer than two that said: unchanged, so
+/// one fragment's answer stays its own exactly. A fragment chose its hits
+/// by its own statistics: one it did not return is not found here.
+pub fn pool_words(words: [str], replies: [Reply], mut legs: [Vec<Legs>]) {
+    assert replies.len() == legs.len() // the legs of each reply
+    let said: Vec<Option<Vec<Option<Vec<f64>>>>> = seq.zip(replies, legs).map({ pair => said(words, pair.0, pair.1) })
+    let pooled: Vec<fragment.proto.search.WordStats> = seq.filter_map(seq.zip(replies, said).filter({ pair => pair.1.is_some() }), { pair => pair.0.words.clone() })
+    if pooled.len() < 2 {
+        return
+    }
+    // as floats: no sum of counts overflows
+    let chunks: f64 = sum(pooled.map({ s => s.chunks.to_f64() }))
+    let all: Vec<f64> = seq.range(0, words.len()).map({ w => idf(chunks, sum(pooled.map({ s => s.with[w].to_f64() }))) })
+    let scored: Vec<(f64, u64, u64)> = []
+    for f in 0..said.len() { let hits = said[f];
+        let .Some(hits) = hits else { continue }
+        let .Some(stats) = replies[f].words else { continue }
+        let own: Vec<f64> = stats.with.map({ n => idf(stats.chunks.to_f64(), n.to_f64()) })
+        for h in 0..hits.len() { let scores = hits[h];
+            if scores is .Some(scores) {
+                scored.push((sum(seq.range(0, scores.len()).map({ w => scores[w] / own[w] * all[w] })), f, h))
+            }
+        }
+    }
+    let near: Vec<f64> = scored.map({ s => cosine(legs[s.1][s.2]) })
+    let order = sorted(seq.range(0, scored.len()), { a, b =>
+        nums.total_cmp(scored[b].0, scored[a].0).then(nums.total_cmp(near[b], near[a])).then(scored[a].1.cmp(scored[b].1)).then(scored[a].2.cmp(scored[b].2))
+    })
+    for place in 0..order.len() { let k = order[place];
+        legs[scored[k].1][scored[k].2].lexical = .Some(place + 1)
+    }
+}
+
+/// One hit of the merged answer: the fragment's place among those asked,
+/// the hit's in that fragment's answer, and its fused score.
+@derive(Copy, Eq)
+pub struct Placed {
+    pub fragment: u64,
+    pub hit: u64,
+    pub score: f64,
+}
+
+/// `keys` in `cmp`'s order. One comparator type for every sort here: each
+/// closure given to a sort compiles a quicksort of its own into the cell's
+/// Wasm (5.5 KB each).
+priv fn sorted(move keys: Vec<u64>, cmp: (u64, u64) -> Ordering) -> Vec<u64> {
+    keys.sort_unstable_by({ a, b => cmp(a, b) })
+    keys
+}
+
+/// Its rank by words, or its own when neither leg says it.
+priv fn word_rank(l: Legs) -> Option<u64> {
+    base.either(l.lexical, (if l.cosine.is_none() { .Some(l.rank) } else { .None }))
+}
+
+/// The hit's own place: the fragment's among those asked, then its there.
+priv fn place(a: (u64, u64, Legs), b: (u64, u64, Legs)) -> Ordering {
+    a.0.cmp(b.0).then(a.1.cmp(b.1))
+}
+
+/// The best `limit` of `answers` (each fragment's hits, in the order
+/// asked), best first.
+pub fn merge(answers: [Vec<Legs>], limit: u64) -> Vec<Placed> {
+    let all: Vec<(u64, u64, Legs)> = []
+    for f in 0..answers.len() {
+        for i in 0..answers[f].len() { all.push((f, i, answers[f][i])) }
+    }
+    let near: Vec<f64> = all.map({ hit => cosine(hit.2) })
+    let words: Vec<Option<u64>> = all.map({ hit => word_rank(hit.2) })
+    let semantic: Vec<u64> = seq.range(0, all.len()).filter({ k => all[k].2.cosine.is_some() })
+    // every order below ends at the hit's own place, so no two compare equal
+    // and an unstable sort is exact
+    let semantic = sorted(semantic, { a, b => nums.total_cmp(near[b], near[a]).then(all[a].2.rank.cmp(all[b].2.rank)).then(place(all[a], all[b])) })
+    let lexical: Vec<u64> = seq.range(0, all.len()).filter({ k => words[k].is_some() })
+    let lexical = sorted(lexical, { a, b => words[a].cmp(words[b]).then(nums.total_cmp(near[b], near[a])).then(place(all[a], all[b])) })
+    let score: Vec<f64> = seq.repeat(0.0, all.len())
+    for list in [lexical, semantic] {
+        for place in 0..list.len() { let k = list[place];
+            score[k] += 1.0 / (RRF_K + (place + 1).to_f64())
+        }
+    }
+    assert score.all({ s => s > 0.0 }) // every hit is in one list at least
+    let order = sorted(seq.range(0, all.len()), { a, b => nums.total_cmp(score[b], score[a]).then(all[a].2.rank.cmp(all[b].2.rank)).then(place(all[a], all[b])) })
+    order.truncate(limit)
+    order.map({ k => Placed { fragment: all[k].0, hit: all[k].1, score: score[k] } })
+}
+

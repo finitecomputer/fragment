@@ -1,0 +1,443 @@
+namespace fragment.cli.watch
+
+/// Hosted fleets serve the live socket over TLS: a build without
+/// tungstenite's TLS feature refuses every `wss://` URL before it dials,
+/// and `--follow` waited forever (found on fragment.club, 2026-09-26).
+test "the live socket speaks wss" {
+    provide { fcli.Host } {
+        match move (try wsock.connect("wss://127.0.0.1:9/", http.headers(), wsock.Limits {}, clock.after(os.secs(30)))) {
+            .Err(.Protocol { says }) => base.broken("this build cannot speak wss://: $says"),
+            .Err(_) => {} // it dialed, and nothing answers on port 9: the TLS path exists
+            .Ok(socket) => {
+                socket.free()
+                base.broken("something answered on 127.0.0.1:9")
+            }
+        }
+    }
+}
+
+/// Goal (Codex on #985): `fragment sync --watch` with a label that names
+/// nothing fails as `sync` does, its refusal keeping its code (so its
+/// exit status and hint are the code's), before it takes the folder.
+test "a watch of no fragment keeps its refusals code" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [])
+            let dir = tmpdir("unnamed")
+            let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+            let err = base.refusal(try run(c, "garden", dir, fragment.cli.sync.SyncOptions { mode: fragment.cli.sync.Mode.Mirror, ..std.Default.default() }))
+            assert err.coded.map({ move e => e.code }) == .Some(fragment.cli.api.Code.NotFound) // {err:#}
+            assert !files.exists(paths.join(dir, ".fragment")) // the folder is not taken
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+/// Goal: an editor's own state is not a change, however an event
+/// names it. Method: `relevant` over events' path lists; the old rule
+/// tested `.obsidian/workspace` against one path segment, so it never
+/// matched, and it read only an event's first path.
+test "an editors workspace write is not a change" {
+    let root = "/tmp/folder"
+    let roots = [root.clone()]
+    assert !relevant(roots, [paths.join(root, ".obsidian/workspace.json")])
+    assert !relevant(roots, [paths.join(root, ".DS_Store"), paths.join(root, "node_modules/a/b.js"), paths.join(root, ".fragment/state.json")])
+    assert relevant(roots, [paths.join(root, ".obsidian/workspace.json"), paths.join(root, "notes/a.md")]) // every path of an event counts
+    assert relevant(roots, [paths.join(root, "notes/a.md")])
+    assert relevant(roots, []) // a rescan names no path
+    assert relevant(roots, ["/elsewhere/a.md"]) // a path outside the folder counts
+}
+
+priv fn counts(routes: [(str, u32)]) -> sorted.Map<str, u32> {
+    sorted.Map.of(routes.to_vec())
+}
+
+priv fn tmpdir(tag: str) -> str needs { fcli.All } {
+    let d = paths.join(os.temp_dir(), "fragment-watch-$tag-${os.pid()}")
+    let _ = try files.remove_dir_all(d)
+    base.sure(try files.create_dir_all(d), "a folder of the test's own")
+    d
+}
+
+priv fn opts() -> fragment.cli.sync.SyncOptions {
+    fragment.cli.sync.SyncOptions { mode: fragment.cli.sync.Mode.Mirror, writer_id: "deadbeef", ..std.Default.default() }
+}
+
+priv const REMOTE: Due = Due { local: false, remote: true, sweep: false }
+priv const LOCAL: Due = Due { local: true, remote: false, sweep: false }
+priv const SWEEP: Due = Due { local: false, remote: false, sweep: true }
+
+priv fn passed(served: Served, why: str) -> fragment.cli.sync.report.Report {
+    match served {
+        .Passed(report) => report.clone(),
+        .Checked => base.broken("$why: only checked"),
+        .Nothing => base.broken("$why: nothing was done"),
+    }
+}
+
+/// Goal: the change feed's frames decode to where main is, and one this
+/// CLI cannot read counts as a move.
+test "feed frames say where main is" {
+    let sha = std.text.repeat("a", 40)
+    assert wakeup_of("{\"type\":\"hello\",\"ref\":\"main\",\"sha\":\"$sha\"}") == Wakeup.Head(.Some(sha.clone()))
+    assert wakeup_of("{\"type\":\"changed\",\"ref\":\"main\",\"sha\":\"$sha\",\"paths\":[\"a.md\"]}") == Wakeup.Head(.Some(sha))
+    assert wakeup_of(r#"{"type":"hello","ref":"main","sha":null}"#) == Wakeup.Head(.None)
+    assert wakeup_of(r#"{"type":"presence"}"#) == Wakeup.Moved
+    assert wakeup_of("not json") == Wakeup.Moved
+}
+
+/// Goal: a burst of wakeups queued while a pass ran is one batch, and
+/// the feed's echo of the head we hold asks for nothing. Method: queue
+/// five OS events and an echo, and take one batch.
+test "a burst is one batch and an echo asks nothing" {
+    provide { fcli.Host } {
+        let wakeups = chan.Queue.new<Wakeup>(0)
+        defer { wakeups.free() }
+        let c = fragment.cli.api.Client.new("http://127.0.0.1:9", fragment.cli.auth.fixed(7))
+        let dir = tmpdir("burst")
+        let o = opts()
+        let watcher = Watcher.new(c, "t--k3x9", dir, o)
+        watcher.head = .Some(std.text.repeat("b", 40))
+        for _ in 0..5 {
+            let _ = wakeups.send(Wakeup.Events)
+        }
+        let _ = wakeups.send(Wakeup.Head(.Some(std.text.repeat("b", 40))))
+        assert next_batch(wakeups, watcher) == LOCAL
+        assert wakeups.try_recv().is_err() // the batch took every queued wakeup
+        let _ = wakeups.send(Wakeup.Head(.Some(std.text.repeat("b", 40))))
+        assert next_batch(wakeups, watcher) == Due.default() // an echo alone asks nothing
+        let _ = wakeups.send(Wakeup.Head(.Some(std.text.repeat("c", 40))))
+        assert next_batch(wakeups, watcher) == REMOTE
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Goal: a viewer's watcher (its token only reads) passes once for an
+/// edit it may not send, and not again while the folder stays as that
+/// pass left it: a save, or a sweep with the feed up, asks nothing, and
+/// mints nothing. Another edit is a pass again. Method: the host routes
+/// hold the caller a viewer; count the fake's requests.
+test "a viewers unsent edit is one pass not one a sweep" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.md", b"a".to_vec())])
+            mock.view_only("t--k3x9", true)
+            let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+            let dir = tmpdir("viewer-watch")
+            let o = opts()
+            let watcher = Watcher.new(c, "t--k3x9", dir, o)
+            let r = passed(watcher.serve(REMOTE, true)?, "a pass")
+            assert r.pulled == ["a.md"] && r.read_only
+
+            files.write_text(paths.join(dir, "a.md"), "mine")?
+            let report = passed(watcher.serve(LOCAL, true)?, "an edit is a pass")
+            assert report.unsent == ["a.md"]
+            let _ = mock.take_requests("")
+            assert (watcher.serve(LOCAL, true)? is .Nothing) // the same folder: no pass
+            assert (watcher.serve(SWEEP, true)? is .Checked) // a sweep reads main's head alone
+            let asked = mock.take_requests("")
+            assert !asked.contains("GET storage-token") && !asked.contains("GET files/metadata") // {asked:?}
+
+            files.write_text(paths.join(dir, "b.md"), "more")?
+            let report = passed(watcher.serve(LOCAL, true)?, "another edit is a pass")
+            assert report.unsent == ["a.md", "b.md"]
+            assert mock.commit_pack_count() == 0
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+/// Goal: a viewer's watcher made an editor sends what it held, with
+/// the folder and main as they were: a reconnect naming the same head
+/// asks nothing, and the next sweep, whose head read mints a token
+/// that writes, passes and pushes it. Method: tokens that are minted
+/// again at each use (a lifetime inside the margin); the host routes
+/// hold the caller a viewer, then its editor.
+test "a viewers watcher made an editor sends what it held" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.serving(fragment.cli.mockcs.with_token_ttl(fragment.cli.codestorage.TOKEN_REMINT_BEFORE_EXPIRY_MS / 1000 / 2), { mock =>
+            mock.seed_repo("t--k3x9", [("a.md", b"a".to_vec())])
+            mock.view_only("t--k3x9", true)
+            let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+            let dir = tmpdir("viewer-promoted")
+            let o = opts()
+            let watcher = Watcher.new(c, "t--k3x9", dir, o)
+            let r = passed(watcher.serve(REMOTE, true)?, "a pass")
+            assert r.read_only
+            files.write_text(paths.join(dir, "a.md"), "mine")?
+            let report = passed(watcher.serve(LOCAL, true)?, "an edit is a pass")
+            assert report.unsent == ["a.md"]
+            assert (watcher.serve(SWEEP, true)? is .Checked) // a viewer's sweep holds it
+
+            mock.view_only("t--k3x9", false)
+            let reconnect = Due.default()
+            watcher.note(mut reconnect, Wakeup.Head(watcher.head.clone()))
+            assert (watcher.serve(reconnect, true)? is .Nothing) // the same head asks nothing
+            let report = passed(watcher.serve(SWEEP, true)?, "the sweep after the promotion passes")
+            assert report.pushed == ["a.md"] && !report.read_only && report.unsent.is_empty() // {report:?}
+            assert mock.file_at("t--k3x9", "main", "a.md") == .Some(b"mine".to_vec())
+            assert (watcher.serve(SWEEP, true)? is .Checked) // and then it is settled
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+/// Goal: one local write is one pass (one head read, one listing, one
+/// commit), and neither its echoes nor an editor's workspace write
+/// start another. Method: a watcher over the fake, served the batches
+/// a save makes, counting the fake's requests. Before, each wakeup was
+/// a pass of its own (a token, three head reads, two listings), and the
+/// feed's frame for our own commit started one more.
+test "one local write is one pass and its echoes none" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.md", b"a".to_vec())])
+            let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+            let dir = tmpdir("one-write")
+            let o = opts()
+            let watcher = Watcher.new(c, "t--k3x9", dir, o)
+            let r = passed(watcher.serve(REMOTE, true)?, "a pass")
+            assert r.pulled == ["a.md"]
+            let _ = mock.take_requests("")
+
+            files.write_text(paths.join(dir, "b.md"), "b")?
+            let report = passed(watcher.serve(LOCAL, true)?, "a local write is a pass")
+            assert report.pushed == ["b.md"]
+            assert mock.take_requests("") == counts([("GET branch", 1), ("GET files/metadata", 1), ("POST commit-pack", 1), ("POST refresh", 1)]) // one pass, with the watcher's token
+
+            // the feed's frame for our own commit, and the folder's events
+            let due = Due.default()
+            watcher.note(mut due, Wakeup.Head(mock.branch("t--k3x9", "main")))
+            watcher.note(mut due, Wakeup.Events)
+            assert (watcher.serve(due, true)? is .Nothing)
+            // an editor's workspace state changes nothing that syncs
+            files.create_dir_all(paths.join(dir, ".obsidian"))?
+            files.write_text(paths.join(dir, ".obsidian/workspace.json"), "{}")?
+            assert (watcher.serve(LOCAL, true)? is .Nothing)
+            assert mock.take_requests("") == counts([]) // no request for echoes or editor state
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+priv fn journal(dir: str) -> u64 needs { fcli.All } fails { os.Error } {
+    files.metadata(paths.join(dir, ".fragment/state.json"))?.ino
+}
+
+/// Goal: an idle sweep costs one head read and writes no journal; a
+/// sweep still finds a move the feed never announced, and with the
+/// feed down it runs the full pass. Method: sweeps over the fake,
+/// counting requests and watching the journal's inode.
+test "an idle sweep reads one head and a missed move is pulled" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.md", b"a".to_vec())])
+            let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+            let dir = tmpdir("sweep")
+            let o = opts()
+            let watcher = Watcher.new(c, "t--k3x9", dir, o)
+            let _ = watcher.serve(REMOTE, true)?
+            let written = journal(dir)?
+            let _ = mock.take_requests("")
+
+            assert (watcher.serve(SWEEP, true)? is .Checked)
+            assert mock.take_requests("") == counts([("GET branch", 1)]) // an idle sweep is one head read
+            assert journal(dir)? == written // and writes no journal
+
+            // a commit whose frame never came: the sweep's head read finds it
+            let _ = mock.external_commit("t--k3x9", "main", [("b.md", .Some(b"b".to_vec()))], "missed")
+            let r = passed(watcher.serve(SWEEP, true)?, "a pass")
+            assert r.pulled == ["b.md"]
+            assert files.read(paths.join(dir, "b.md"))? == b"b"
+
+            // with the feed down, a sweep is a full pass: a commit made while
+            // the socket was down is pulled within one sweep
+            let _ = mock.take_requests("")
+            let _ = mock.external_commit("t--k3x9", "main", [("c.md", .Some(b"c".to_vec()))], "while down")
+            let r = passed(watcher.serve(SWEEP, false)?, "a pass")
+            assert r.pulled == ["c.md"]
+            // one listing: three files are two of the fake's pages
+            assert mock.take_requests("") == counts([("GET branch", 1), ("GET files/metadata", 2), ("GET file", 1)])
+            let written = journal(dir)?
+            let r = passed(watcher.serve(SWEEP, false)?, "a pass")
+            assert r.pulled.is_empty()
+            assert journal(dir)? == written // a pass that changes nothing writes no journal
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+/// Goal: a token code.storage refuses is minted again, and until then
+/// the watcher's token serves every pass. Method: revoke the fake's
+/// tokens between passes.
+test "a refused token is minted again by the next pass" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.md", b"a".to_vec())])
+            let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+            let dir = tmpdir("refused")
+            let o = opts()
+            let watcher = Watcher.new(c, "t--k3x9", dir, o)
+            let _ = watcher.serve(REMOTE, true)?
+            files.write_text(paths.join(dir, "b.md"), "b")?
+            let _ = watcher.serve(LOCAL, true)?
+            assert mock.take_requests("").get("GET storage-token") == .Some(1u32) // one token for both passes
+
+            mock.revoke_tokens()
+            files.write_text(paths.join(dir, "c.md"), "c")?
+            assert (try watcher.serve(LOCAL, true)) is .Err(.Cs(.Auth(_)))
+            let report = passed(watcher.serve(LOCAL, true)?, "the retry passes")
+            assert report.pushed == ["c.md"]
+            assert mock.take_requests("").get("GET storage-token") == .Some(1u32) // a new token after the refusal
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+/// Goal: the change feed's URL changes only the host's scheme (http →
+/// ws, https → wss). Method: hosts with "http" in them past the
+/// scheme; replacing every "http" made `wss://httpbin.example` into
+/// `wss://wsbin.example`.
+test "the feed url changes only the scheme" {
+    let key = fragment.cli.api.Signer.Key(fragment.cli.auth.fixed(7))
+    assert watch_url("https://httpbin.example/", key, "t--k3x9", .Some("v")) == "wss://httpbin.example/f/t--k3x9/__watch?view=v"
+    assert watch_url("http://http.local:8790", key, "t--k3x9", .None) == "ws://http.local:8790/f/t--k3x9/__watch"
+    // an agent acting for its owner names them: a fragment's own route honors `for`
+    let agent = fragment.cli.api.Signer.Agent(fragment.cli.api.AgentMode { agent: "juniper--k3x9", acting_for: .Some("npub1paul") })
+    assert watch_url("http://api.fragment.internal", agent, "t--k3x9", .Some("v")) == "ws://api.fragment.internal/f/t--k3x9/__watch?view=v&for=npub1paul"
+}
+
+/// A browser profile at `dir/at`.
+priv fn profile(dir: str, at: str) needs { fcli.All } {
+    base.sure(try files.create_dir_all(paths.join(dir, "$at/Default")), "a profile's folder")
+    base.sure(try files.write(paths.join(dir, "$at/Default/Cookies"), b"x"), "a profile")
+}
+
+/// A folder with `note.md`, and a browser profile `.gitignore` keeps out.
+priv fn folder_with_ignored_profile(tag: str) -> str needs { fcli.All } {
+    let dir = tmpdir(tag)
+    base.sure(try files.create_dir_all(paths.join(dir, ".git")), "it is there")
+    base.sure(try files.write_text(paths.join(dir, ".gitignore"), "browser/\n"), "it is there")
+    profile(dir, "browser")
+    base.sure(try files.write_text(paths.join(dir, "note.md"), "n"), "it is there")
+    dir
+}
+
+/// Goal (FIN-401, review on #1187): a pass refuses what a fresh sync
+/// refuses, so a watcher never sends a browser profile that appears, or
+/// that `.gitignore` stops keeping out, after its first pass.
+test "a watchers pass refuses a profile that appears" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [])
+            let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+            let dir = folder_with_ignored_profile("profile-appears")
+            let o = opts()
+            let watcher = Watcher.new(c, "t--k3x9", dir, o)
+            let r = passed(watcher.serve(REMOTE, true)?, "a pass")
+            assert r.pushed == ["note.md"] // an ignored profile is not sent
+
+            profile(dir, "chrome")
+            let refused = try watcher.serve(LOCAL, true)
+            assert refused is .Err(.Refused(.BrowserProfile { .. })) // {:?}
+            files.remove_dir_all(paths.join(dir, "chrome"))?
+            files.write_text(paths.join(dir, ".gitignore"), "")?
+            let refused = try watcher.serve(LOCAL, true)
+            assert refused is .Err(.Refused(.BrowserProfile { .. })) // {:?}
+            assert mock.file_at("t--k3x9", "main", "chrome/Default/Cookies") == .None
+            assert mock.file_at("t--k3x9", "main", "browser/Default/Cookies") == .None
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+/// Goal (FIN-401): a watcher's pass decides its refusal from the files
+/// it sends, so a browser profile that comes into the folder while the
+/// pass reads it is refused, and nothing is sent. Method: as
+/// `a_sync_refuses_a_profile_that_comes_while_it_reads`, through `serve`:
+/// a watch's flake (master, 2026-11-21) sent `Cookies` when the
+/// profile's folder came before it, between the guard and the scan.
+test "a watchers pass refuses a profile that comes while it reads" {
+    provide { fcli.Host } {
+        for (tag, change) in fragment.cli.sync.tests.PROFILE_CHANGES {
+            fragment.cli.mockcs.with({ mock =>
+                mock.seed_repo("t--k3x9", [])
+                let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+                let dir = folder_with_ignored_profile("comes-$tag")
+                let o = opts()
+                let watcher = Watcher.new(c, "t--k3x9", dir, o)
+                let r = passed(watcher.serve(REMOTE, true)?, "a pass")
+                assert r.pushed == ["note.md"] // {tag}: an ignored profile is not sent
+                let packs = mock.commit_pack_count()
+                let held = fragment.cli.sync.tests.while_a_pass_reads(dir, change, { => try watcher.serve(LOCAL, true) })
+                assert held is .Err(.Refused(.BrowserProfile { .. })) // {tag}: {:?}
+                assert mock.commit_pack_count() == packs // {tag}: a refused pass sends nothing
+                assert mock.file_at("t--k3x9", "main", "chrome/Default/Cookies") == .None // {tag}
+                assert mock.file_at("t--k3x9", "main", "browser/Default/Cookies") == .None // {tag}
+                let _ = try files.remove_dir_all(dir)
+            })
+        }
+    }
+}
+
+/// Runs `fragment sync --watch` over `dir` until its first pass sent
+/// `note.md`, makes `change`, and says how the watch ended.
+priv fn watch_through(tag: str, mock: fragment.fakes.codestorage.CodeStorage, change: |str| -> ()) -> fcli.Error needs { fcli.All } {
+    mock.seed_repo("t--k3x9", [])
+    let dir = folder_with_ignored_profile(tag)
+    let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+    let ends = chan.Queue.new<fcli.Error>(1)
+    let (sent, ended) = scope {
+        let watching = fork { ends_with(c, dir, ends) }
+        let deadline = clock.after(os.secs(30))
+        while mock.file_at("t--k3x9", "main", "note.md").is_none() && clock.now() < deadline {
+            fcli.sleep(os.ms(20))
+        }
+        let sent = mock.file_at("t--k3x9", "main", "note.md").is_some()
+        let ended = if sent {
+            change(dir)
+            ends.recv_within(os.secs(30))
+        } else {
+            Option<fcli.Error>.None
+        }
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move watching)
+        (sent, ended)
+    }
+    ends.free()
+    let _ = try files.remove_dir_all(dir)
+    assert sent // the first pass never sent note.md
+    base.must(ended, "the watch stops at the profile")
+}
+
+priv fn ends_with(c: fragment.cli.api.Client, dir: str, ends: chan.Queue<fcli.Error>) needs { fcli.All } {
+    if (try run(c, "t--k3x9", dir, opts())) is .Err(e) {
+        let _ = ends.send(e)
+    }
+}
+
+/// Goal (FIN-401, review on #1187): `fragment sync --watch` stops at a
+/// browser profile that appears, or that `.gitignore` stops keeping
+/// out, with a fresh sync's refusal and exit code, and sends none of it.
+test "a watch stops at a profile that appears" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let created = watch_through("stop-created", mock, { dir => profile(dir, "chrome") })
+            stopped(created, mock)
+        })
+        fragment.cli.mockcs.with({ mock =>
+            let unignored = watch_through("stop-unignored", mock, { dir => {
+                base.sure(try files.write_text(paths.join(dir, ".gitignore"), ""), "it is there")
+                base.sure(try files.write_text(paths.join(dir, "note.md"), "edited"), "it is there")
+            } })
+            stopped(unignored, mock)
+        })
+    }
+}
+
+priv fn stopped(move err: fcli.Error, mock: fragment.fakes.codestorage.CodeStorage) {
+    assert "$err".contains("browser profile") // {err:#}
+    assert err.coded.map({ move e => e.code }) == .Some(fragment.cli.api.Code.InvalidUsage) // {err:#}
+    assert mock.file_at("t--k3x9", "main", "chrome/Default/Cookies") == .None
+    assert mock.file_at("t--k3x9", "main", "browser/Default/Cookies") == .None
+}

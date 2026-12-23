@@ -1,0 +1,316 @@
+/// What the Hermes image writes for its Hermes at each boot (and for an
+/// agent assigned while it runs), as pure functions of the computer's
+/// agents: the managed overlay (`/etc/hermes/config.yaml`, merged over every
+/// profile's config), each agent's profile config, the gateway's Relay
+/// environment; and the wire of the
+/// gateway's control socket. YAML is written by hand: every string is a
+/// JSON string, which is a YAML double-quoted scalar.
+namespace fragment.hermes_boot.hermes
+
+/// The route an agent's owner picked (docs/computers.md, Models): its
+/// `agent.json`'s `tier`, one of the deployment's routes by its name, as
+/// the computer's view lists them (`ModelIds::choices`; FIN-1185). Hermes
+/// sends that route's model's id through the model intercept, saying the
+/// route (`TIER_HEADER`). None: it names none, or names one by no route's
+/// name (`route_name_ok`). The code gives no route's name a meaning (Paul,
+/// 2026-11-17): a name the view does not list, or none, runs on the view's
+/// default (`Route::on`).
+@derive(Default, Eq)
+pub struct Picked { pub v0: Option<str> }
+
+/// The route an agent fragment's `agent.json` names (`{"tier": …}`).
+pub fn Picked.of(agent_json: Option<[u8]>) -> Picked {
+    let b = agent_json ?? { return Picked.default() }
+    let v = std.json.decode_bytes<std.json.Value>(b) ?? { return Picked.default() }
+    let name = js.at(v, "tier").as_str() ?? { return Picked.default() }
+    if !fragment.bridge.api.route_name_ok(name) { return Picked.default() }
+    Picked { v0: .Some(name.clone()) }
+}
+
+/// The route an agent picked as the platform answered for its
+/// fragment's `agent.json`: the file's (`of`), or none when it has none
+/// (403, 404); `None` when the platform did not answer for it.
+pub fn Picked.read(answer: Result<Vec<u8>, fragment.bridge.api.ApiError>) -> Option<Picked> {
+    match answer {
+        .Ok(b) => .Some(Picked.of(.Some(b))),
+        .Err(e) if e.gone() => .Some(Picked.of(.None)),
+        .Err(_) => .None,
+    }
+}
+
+/// A model of a provider an agent's owner connected, which their account
+/// there pays for: its `agent.json`'s `model: {provider, id}` beside its
+/// `tier` (docs/computers.md, "An agent's own model").
+@derive(Eq)
+pub struct OwnModel {
+    pub provider: str,
+    pub id: str,
+}
+
+/// A model base URL the platform names, at most.
+pub const MODEL_BASE_MAX_BYTES: u64 = 512
+
+/// The model `agent.json` names, if it names one well: a provider's
+/// name (`[a-z0-9-]`, 1 to 32) and a model's id (`model_id_ok`).
+pub fn OwnModel.of(agent_json: [u8]) -> Option<OwnModel> {
+    let v = (try std.json.decode_bytes<std.json.Value>(agent_json)).ok()?
+    OwnModel.at(js.at(v, "model"), .None)
+}
+
+priv fn OwnModel.at(v: std.json.Value, default_provider: Option<str>) -> Option<OwnModel> {
+    let provider = match v.get_view("provider") {
+        .Some(v) => v.as_str()?,
+        .None => default_provider?,
+    }
+    let id = js.at(v, "id").as_str()?
+    let provider_ok = provider.len() >= 1 && provider.len() <= 32 && std.bytes.of_str(provider).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+    (if (provider_ok && fragment.bridge.api.model_id_ok(id)) { .Some(OwnModel { provider: provider.clone(), id: id.clone() }) } else { .None })
+}
+
+/// The optional, add-only Deep choice inside the legacy Fast model.
+/// No choice means the existing Fast model and effort serve both modes.
+pub fn OwnModel.deep_of(agent_json: [u8]) -> Option<(OwnModel, fragment.bridge.api.Reasoning)> {
+    let v = (try std.json.decode_bytes<std.json.Value>(agent_json)).ok()?
+    let fast = OwnModel.at(js.at(v, "model"), .None)?
+    let deep = OwnModel.at(js.at(js.at(v, "model"), "deep"), .Some(fast.provider))?
+    let reasoning = js.read<fragment.bridge.api.Reasoning>(js.at(js.at(js.at(v, "model"), "deep"), "reasoning")) ?? fragment.bridge.api.Reasoning.of(.Some(agent_json))
+    .Some((deep, reasoning))
+}
+
+/// A connected own model's endpoint and placeholder, shared by both modes.
+@derive(Eq)
+pub struct OwnRoute {
+    pub provider: str,
+    pub base: str,
+    pub id: str,
+    pub placeholder: str,
+}
+
+priv fn OwnRoute.of(agent: fragment.bridge.runtime.Agent, model: OwnModel) -> OwnRoute fails { base.Oops } {
+    let .Some(c) = agent.credentials.find({ c => c.provider == model.provider }) else {
+        fail base.oops("its owner has not connected ${model.provider} (or narrowed the agent from it)")
+    }
+    let at = untailed(c.model_base.clone() ?? "")
+    let base_ok = (at.starts_with("https://") || at.starts_with("http://")) && at.len() <= MODEL_BASE_MAX_BYTES && std.bytes.of_str(at).all({ b => (b >= 0x21 && b <= 0x7e) && b != '"' && b != '\\' })
+    if !base_ok {
+        fail base.oops("${model.provider} serves no models here")
+    }
+    OwnRoute { provider: model.provider.clone(), base: at, id: model.id.clone(), placeholder: c.placeholder.clone() }
+}
+
+/// What an agent whose `agent.json` names no reasoning (or one not offered)
+/// thinks at.
+pub const DEFAULT_REASONING: fragment.bridge.api.Reasoning = fragment.bridge.api.Reasoning.High
+
+/// What an agent's main model is: a route of the platform's, through its
+/// model intercept (the route it picked, else the default: `Route::on`),
+/// or its own (`OwnModel`), sent to its provider's base URL with the
+/// provider's placeholder as its key, which the computer's swap replaces
+/// with its owner's key on the way out (the guest never holds it).
+@derive(Eq)
+pub enum MainModel {
+    Route(fragment.bridge.api.RouteChoice),
+    Own { fast: OwnRoute, deep: Option<(OwnRoute, fragment.bridge.api.Reasoning)> },
+}
+
+pub fn MainModel.from_route_choice(move r: fragment.bridge.api.RouteChoice) -> MainModel {
+    MainModel.Route(r)
+}
+
+/// The model `agent` runs on: `own` where its credentials now hold that
+/// provider's placeholder with a model base (its owner connected it and
+/// did not narrow the agent from it), else `route`; and, when it names
+/// its own and that is not used, why.
+pub fn MainModel.of(agent: fragment.bridge.runtime.Agent, route: fragment.bridge.api.RouteChoice, own: Option<OwnModel>) -> (MainModel, Option<str>) {
+    let .Some(own) = own else { return (MainModel.Route(route.clone()), .None) }
+    match (try OwnRoute.of(agent, own)) {
+        .Ok(fast) => (MainModel.Own { fast, deep: .None }, .None),
+        .Err(why) => (MainModel.Route(route.clone()), .Some(why.says.clone())),
+    }
+}
+
+/// An unavailable Deep choice keeps the working Fast route, never a
+/// platform fallback. A route ignores own-mode settings altogether.
+pub fn MainModel.with_deep(move me: MainModel, agent: fragment.bridge.runtime.Agent, choice: Option<(OwnModel, fragment.bridge.api.Reasoning)>) -> (MainModel, Option<str>) {
+    let fast = match me {
+        .Own { fast, .. } => fast.clone(),
+        .Route(_) => return (me, .None),
+    }
+    let .Some((model, reasoning)) = choice else { return (MainModel.Own { fast, deep: .None }, .None) }
+    match (try OwnRoute.of(agent, model)) {
+        .Ok(deep) => (MainModel.Own { fast, deep: .Some((deep, reasoning)) }, .None),
+        .Err(why) => (MainModel.Own { fast, deep: .None }, .Some(why.says.clone())),
+    }
+}
+
+/// How events name it: a route by its name, or `<provider>:<id>`.
+pub fn MainModel.name(me: MainModel) -> str {
+    match me {
+        .Route(r) => r.name.clone(),
+        .Own { fast, .. } => "${fast.provider}:${fast.id}",
+    }
+}
+
+/// How hard it thinks: a route's own effort (High from a cell that
+/// names none), or its owner's pick for its own model.
+pub fn MainModel.reasoning(me: MainModel, picked: fragment.bridge.api.Reasoning) -> fragment.bridge.api.Reasoning {
+    match me {
+        .Route(r) => (r.reasoning ?? DEFAULT_REASONING),
+        .Own { .. } => picked,
+    }
+}
+
+/// The platform's model route as the guest reaches it: the intercept's base
+/// URL (`FRAGMENT_MODEL`), and the deployment's routes as the computer's
+/// view lists them now (`GET /api/computer`'s `models`; docs/computers.md,
+/// "A model by its id"). A route agent's profile names its route's model
+/// by its id, and its fallback by the fallback's (Paul, 2026-10-16: "be
+/// able to run `/model` with hermes and see the real model"), so Hermes
+/// knows the model it runs: `/model` shows it, its prompt's `Model:` line
+/// names it, and its model-family guidance (GLM's, DeepSeek's) is the
+/// model's. A change to the deployment's `models` is read with the view,
+/// every 3 s, and rewrites each profile's config (no new image, nothing
+/// restarted).
+@derive(Eq)
+pub struct Route {
+    pub base: str,
+    pub ids: fragment.bridge.api.ModelIds,
+}
+
+/// The route at `base`, its routes the view's (`models`), none from a
+/// platform that names none.
+pub fn Route.new(base: str, models: Option<fragment.bridge.api.ModelIds>) -> Route {
+    Route { base: base.clone(), ids: models.clone() ?? fragment.bridge.api.ModelIds.default() }
+}
+
+/// The route an agent that `picked` runs on: the one of that name the
+/// view lists, else the view's default (a route the deployment no
+/// longer lists, or none picked: Settings says so, the agent is not
+/// told). None from a view that lists no routes (a cell older than
+/// the list): its config stays as last written (`write_config`).
+pub fn Route.on(me: Route, picked: Picked) -> Option<fragment.bridge.api.RouteChoice> {
+    if picked.v0.clone() is .Some(name) {
+        if me.listed(name) is .Some(r) { return .Some(r) }
+    }
+    me.listed(me.ids.default.clone()?)
+}
+
+priv fn Route.listed(me: Route, name: str) -> Option<fragment.bridge.api.RouteChoice> {
+    seq.find(me.ids.choices, { r => r.name == name })
+}
+
+/// The model a route agent's stall falls back to: its route's fallback by
+/// its id (Private's private, Standard's Cloudflare; the cell refuses a
+/// private route whose fallback is not). None when that is the route's own
+/// model (#527): an id is one model at one place
+/// (`fragment_core::models::Models::parse`), so the switch would only ask
+/// the same server again.
+priv fn stall_fallback(r: fragment.bridge.api.RouteChoice) -> Option<str> {
+    if r.fallback == r.id { .None } else { .Some(r.fallback.clone()) }
+}
+
+/// The header a route agent's calls say its route in
+/// (`fragment_core::models::TIER_HEADER`): of two slots running the id it
+/// names (two routes on one model), its route's is the call's, and its
+/// `vision` is its route's.
+pub const TIER_HEADER: str = "x-fragment-tier"
+/// The model route's name for the deployment's vision model
+/// (`fragment_core::models::VISION`): Hermes' auxiliary vision names it, by
+/// this name and not its model's id, its route said. A deployment may run
+/// vision on a route's model (every preview: GLM-5.3 Flash), and an id
+/// names that route's slot, whose call falls back to its fallback, which may read
+/// no images (DeepSeek V4 Flash); `vision` has no fallback.
+pub const VISION_MODEL: str = "vision"
+/// The model route's name for transcription
+/// (`fragment_core::transcribe::WHISPER`): Hermes' speech-to-text names it.
+pub const TRANSCRIBE_MODEL: str = "whisper"
+/// The model route's name for the default route's fallback model
+/// (`fragment_core::models::FALLBACK`): the model the gateway's own
+/// profile names, which runs no turns (`default_config`).
+pub const FALLBACK_MODEL: str = "fallback"
+/// How long a route agent's call may stream nothing before Hermes kills it
+/// (its `providers.<id>.models.<model>.stale_timeout_seconds`; Paul,
+/// 2026-10-09): a stalled call is tried once more (`HERMES_STREAM_RETRIES`,
+/// `gateway_env`), then the agent switches to `fallback_providers` (its
+/// `agent.api_max_retries: 1`), about 40 s after the stall began. GLM-5.3
+/// Flash's first bytes are 1 to 5 s; DeepSeek's were 11 to 61 s when
+/// Workers AI was short of it.
+pub const STALE_TIMEOUT_S: u32 = 20
+/// A Deep call may think for three minutes before it streams (decision 65).
+pub const DEEP_STALE_TIMEOUT_S: u32 = 180
+pub const DEEP_MAX_TOKENS: u32 = 32_768
+/// One provider block owns patience and per-model capabilities. Root
+/// model.supports_vision would also override a text-only Deep/fallback.
+priv fn provider_config(main: MainModel, route: Route) -> str {
+    let models: sorted.Map<str, (Option<u32>, Option<bool>)> = sorted.Map.new()
+    let catalog = false
+    match main {
+        .Route(r) => {
+            models.insert(r.id.clone(), (.Some(STALE_TIMEOUT_S), .None))
+            if r.deep is .Some(deep) {
+                models.insert(deep.id.clone(), (.Some(DEEP_STALE_TIMEOUT_S), .None))
+            }
+            if route.ids.images is .Some(images) {
+                for id in images { models.edit(id.clone(), (.None, .None), { mut m => m.1 = .Some(true) }) }
+                for (id, (patience, _)) in models.pairs() { models.insert(id.clone(), (patience, .Some(seq.has(images, id)))) }
+            }
+        }
+        .Own { fast, deep } => {
+            let deep = match deep {
+                .Some(pair) => {
+                    let (d, _) = pair.clone()
+                    d
+                }
+                .None => fast.clone(),
+            }
+            // Hermes keys patience by provider/model, so shared ids get
+            // Deep's budget. OpenRouter's catalog describes BYO models.
+            let patience = if fast.id == deep.id { DEEP_STALE_TIMEOUT_S } else { STALE_TIMEOUT_S }
+            models.insert(fast.id.clone(), (.Some(patience), .None))
+            models.insert(deep.id.clone(), (.Some(DEEP_STALE_TIMEOUT_S), .None))
+            catalog = fast.provider == "openrouter" && deep.provider == "openrouter"
+        }
+    }
+    if models.is_empty() { return "" }
+    let y = "providers:\n  custom:\n"
+    if catalog { y.push("    catalog_provider: \"openrouter\"\n") }
+    y.push("    models:\n")
+    for (id, (patience, images)) in models.pairs() {
+        y.push("      ${q(id)}:\n")
+        if patience is .Some(s) { y.push("        stale_timeout_seconds: $s\n") }
+        if images is .Some(images) { y.push("        supports_vision: $images\n") }
+    }
+    y
+}
+
+/// `s` with every `/` at its end off: Rust's `trim_end_matches('/')`.
+priv fn untailed(s: str) -> str {
+    let to = s.len()
+    while to > 0 && std.bytes.of_str(s)[to - 1] == '/' { to -= 1 }
+    s[0..to].clone()
+}
+
+/// Hermes' in-place retries of a stream that dropped or went stale
+/// (`HERMES_STREAM_RETRIES`, its default 2): one, so a stall reaches the
+/// fallback after two stale timeouts.
+pub const STREAM_RETRIES: u32 = 1
+
+priv fn q(s: str) -> str {
+    std.json.encode(s)
+}
+
+/// How long Hermes waits on a card it asks (a `clarify` with choices, or
+/// one of the few approvals it still asks: `managed_config`): the bridge's
+/// prompt lifetime, so a card and Hermes' wait on it expire together.
+pub const CARD_TIMEOUT_S: u64 = fragment.bridge.limits.PROMPT_TTL_MS_DEFAULT / 1000
+
+/// The card timeout a boot uses, in seconds: `setting`
+/// (`HERMES_BOOT_CARD_TIMEOUT_S`, a test's) within the bounds the bridge
+/// holds a prompt's life to, else `CARD_TIMEOUT_S`. The bridge is given the
+/// same (`BRIDGE_PROMPT_TTL_MS`), so a card and Hermes' wait on it still
+/// expire together.
+pub fn card_timeout_s(setting: Option<str>) -> u64 {
+    let text = setting ?? { return CARD_TIMEOUT_S }
+    let s = std.num.parse_u64(base.trimmed(text)) ?? { return CARD_TIMEOUT_S }
+    std.num.clamp(s, fragment.bridge.limits.PROMPT_TTL_MS_MIN / 1000, fragment.bridge.limits.PROMPT_TTL_MS_MAX / 1000)
+}

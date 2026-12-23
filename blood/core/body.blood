@@ -1,0 +1,51 @@
+/// A request body measured as it arrives, for the routers that read one
+/// before anyone is authenticated (the cell's and the agents'): a
+/// declared length over the limit is refused before a byte is read, and a
+/// body without one (chunked) at the chunk that crosses the limit, so an
+/// upload never fills a router's memory before it is measured. Each router
+/// feeds this its runtime's stream a chunk at a time and maps the refusal
+/// to its own error; the limit's logic lives here once. The cell reads an
+/// answer from a vendor or a job's upstream the same way (cs.rs
+/// `read_answer`), keeping what came before the refusal as a cut answer.
+namespace fragment.core.body
+
+/// A body past its limit: `bytes` is what was known when it was refused
+/// (the declared length, or what arrived through the crossing chunk).
+@derive(Eq)
+pub struct TooLarge {
+    pub bytes: u64,
+    pub max: u64,
+}
+
+/// The bytes of a body so far, never more than `max`.
+pub struct LimitedBody {
+    priv max: u64,
+    priv bytes: Vec<u8>,
+}
+
+/// Starts a body that may hold `max` bytes, refusing a `declared`
+/// length (the request's content-length) over it unread. The buffer
+/// is sized for the declared length, which is at most `max` here.
+pub fn LimitedBody.new(max: u64, declared: Option<u64>) -> LimitedBody fails { TooLarge } {
+    match declared {
+        .Some(n) if n > max => fail TooLarge { bytes: n, max },
+        _ => LimitedBody { max, bytes: Vec.with_capacity((declared ?? 0)) },
+    }
+}
+
+/// Keeps the next chunk, or refuses the one that would cross `max`
+/// (before it is kept).
+pub fn LimitedBody.push(mut me: LimitedBody, chunk: [u8]) fails { TooLarge } {
+    assert me.bytes.len() <= me.max // a body holds at most its limit
+    if chunk.len() > me.max - me.bytes.len() {
+        fail TooLarge { bytes: me.bytes.len() + chunk.len(), max: me.max }
+    }
+    me.bytes.push_bytes(chunk)
+}
+
+/// The whole body.
+pub fn LimitedBody.finish(move me: LimitedBody) -> Vec<u8> {
+    assert me.bytes.len() <= me.max // a body read stays within its limit
+    me.bytes
+}
+

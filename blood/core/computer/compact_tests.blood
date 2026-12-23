@@ -1,0 +1,345 @@
+namespace fragment.core.computer.compact
+
+/// The bucket: every object by name, put only where none is.
+@derive(Default)
+priv struct Bucket { priv v0: sorted.Map<str, Vec<u8>> }
+
+impl fpac_store.RemoteGate for Bucket {
+    fn get_range(mut me: Bucket, name: str, offset: u64, mut buf: [u8]) -> Option<u64> fails { fpac_remote.RemoteError } {
+        let .Some(b) = me.v0.get_view(name) else { return .None }
+        let from = std.num.min(offset, b.len())
+        let n = std.num.min(b.len() - from, buf.len())
+        std.slice.copy_bytes(mut buf[..n], b[from..from + n])
+        .Some(n)
+    }
+    fn get(mut me: Bucket, name: str, sink: ([u8]) -> ()) -> Option<u64> fails { fpac_remote.RemoteError } {
+        let .Some(b) = me.v0.get_view(name) else { return .None }
+        sink(b[..])
+        .Some(b.len())
+    }
+    fn put(mut me: Bucket, name: str, body: [u8]) -> fpac_remote.Put fails { fpac_remote.RemoteError } {
+        if me.v0.get_view(name) is .Some(b) {
+            return if b[..] == body { fpac_remote.Put.Same } else { fpac_remote.Put.Conflict { sha256: std.crypto.sha256(b[..]) } }
+        }
+        let _ = me.v0.insert(name.clone(), body.to_vec())
+        fpac_remote.Put.Created
+    }
+    fn prefetch(mut me: Bucket, _asks: [fpac_store.Ask]) {}
+}
+
+/// What the bucket answers to a run's needs.
+priv fn Bucket.answer(me: Bucket, mut fetched: Fetched, asks: [fpac_store.Ask]) {
+    for a in asks {
+        let body: Option<Vec<u8>> = match a {
+            .Whole(name) => me.v0.get(name),
+            .Range { name, offset, len } => match me.v0.get_view(name) {
+                .Some(b) => {
+                    let from = std.num.min(offset, b.len())
+                    .Some(b[from..std.num.min(from + len, b.len())].to_vec())
+                }
+                .None => .None,
+            },
+        }
+        fetched.add(a, body)
+    }
+}
+
+/// A run taken in rounds, as the cleaner Worker takes it: its answer
+/// and the rounds it took.
+priv fn Bucket.rounds<T>(me: Bucket, mut fetched: Fetched, run: (Fetched) -> Step<T>) -> (Result<T, str>, u32) {
+    for round in 1u32..ROUNDS_MAX + 1 {
+        match run(fetched) {
+            .Done(t) => return (.Ok(t), round),
+            .Failed(why) => return (.Err(why), round),
+            .Needs(asks) => me.answer(mut fetched, asks),
+        }
+    }
+    (.Err("rounds"), ROUNDS_MAX)
+}
+
+priv fn Bucket.sizes(me: Bucket) -> sorted.Map<fpac_format.SegId, u64> {
+    segment_sizes(seq.map(me.v0.entries_view(), { pair => (pair.0.clone(), pair.1.len()) }))
+}
+
+priv const VOLUME: u64 = fragment.core.computer.fpac.DISK_VOLUME_BYTES - fragment.core.computer.fpac.DISK_VOLUME_BYTES % fpac_format.limits.EXTENT_BYTES.to_u64()
+
+/// Extent `e`'s bytes as life `life` wrote them.
+@overflow(wrap)
+priv fn content(e: u64, life: u64) -> Vec<u8> {
+    let x = e * 0x9E37_79B9_7F4A_7C15 ^ life
+    let out = Vec.zeroed_u8(fpac_format.limits.EXTENT_BYTES.to_u64())
+    for i in 0..out.len() {
+        x = x * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+        out[i] = (x >> 56).to_u8()
+    }
+    out
+}
+
+/// A life `epoch` from `head` that writes `writes` and sleeps as FPAC's
+/// daemon does: its clean head.
+priv fn life(mut b: Bucket, epoch: u64, head: Option<fragment.core.computer.fpac.Head>, writes: [u64]) -> fragment.core.computer.fpac.Head {
+    life_booting(mut b, epoch, head, [], writes)
+}
+
+/// `life`, its boot first reading `boot`, as a mount notes what its boot
+/// reads for its sleep's pack.
+priv fn life_booting(mut b: Bucket, epoch: u64, head: Option<fragment.core.computer.fpac.Head>, boot: [u64], writes: [u64]) -> fragment.core.computer.fpac.Head {
+    base.sure((try lived(mut b, epoch, head, boot, writes)), "the life's store")
+}
+
+priv fn lived(mut b: Bucket, epoch: u64, head: Option<fragment.core.computer.fpac.Head>, boot: [u64], writes: [u64]) -> fragment.core.computer.fpac.Head fails { fpac_store.StoreError } {
+    let from: Option<fpac_remote.Head> = if head is .Some(h) { .Some(store_head(h)) } else { .None }
+    let s = fpac_store.Store.open(mut b, fpac_store.OpenInfo { epoch, volume_bytes: VOLUME, head: from, seal: .None })?
+    let cache = fpac_store.MemCache.default()
+    let (objs, _) = s.prepare_head()
+    for o in objs {
+        fpac_store.ship(mut b, o, 1)?
+    }
+    if !objs.is_empty() {
+        s.checkpoint_landed(objs)
+    }
+    s.head_posted()
+    s.record_boot()
+    let buf = Vec.zeroed_u8(fpac_format.limits.EXTENT_BYTES.to_u64())
+    for e in boot {
+        s.read(mut b, mut cache, e, mut buf)?
+    }
+    for e in writes {
+        s.write(mut b, mut cache, e, 0, content(e, epoch))?
+    }
+    let _ = s.cut()?
+    loop {
+        let .Some(o) = s.build_next(mut cache)? else { break }
+        fpac_store.ship(mut b, o, 1)?
+        let .Segment(n) = o.kind else { return base.broken("a build is a segment") }
+        let _ = s.landed(n)
+    }
+    s.stop_boot()
+    if s.pack(mut cache)? is .Some(p) {
+        fpac_store.ship(mut b, p, 1)?
+        let .Pack(pr) = p.kind else { return base.broken("a pack") }
+        s.pack_landed(pr)
+    }
+    if s.checkpoint_due() {
+        for pr in s.checkpoint_needs(true) {
+            let body = base.must(b.v0.get(fpac_store.page_name(pr)), "a page")
+            s.install_page(pr, body)?
+        }
+        let out = s.checkpoint()
+        for o in out {
+            fpac_store.ship(mut b, o, 1)?
+        }
+        s.checkpoint_landed(out)
+    }
+    core_head(s.clean_head())
+}
+
+/// Every extent of `expected` as a life opened from `head` reads it.
+priv fn reads(mut b: Bucket, epoch: u64, head: fragment.core.computer.fpac.Head, expected: sorted.Map<u64, Vec<u8>>) {
+    let s = base.sure((try fpac_store.Store.open(mut b, info(epoch, head))), "it opens")
+    let (cache, buf) = (fpac_store.MemCache.default(), Vec.zeroed_u8(fpac_format.limits.EXTENT_BYTES.to_u64()))
+    for (e, want) in expected.entries_view() {
+        base.sure((try s.read(mut b, mut cache, e, mut buf)), "it reads")
+        assert buf == want // extent {e}
+    }
+}
+
+/// A disk whose first life's segments are mostly dead: life 1 writes
+/// 256 extents (two segments' worth), life 2 writes nine in ten again.
+/// Its head, and every extent as it reads now.
+priv fn disk_with_garbage(mut b: Bucket) -> (fragment.core.computer.fpac.Head, sorted.Map<u64, Vec<u8>>) {
+    let all: Vec<u64> = seq.range(0, 256)
+    let h1 = life(mut b, 1, .None, all)
+    let again: Vec<u64> = all.filter({ e => e % 10 != 0 })
+    let h2 = life(mut b, 2, .Some(h1), again)
+    let expected = sorted.Map.of(all.map({ e => (e, content(e, if e % 10 == 0 { 1 } else { 2 })) }))
+    (h2, expected)
+}
+
+/// A pass as the cleaner Worker runs it, to the end: its work, the old
+/// head's sums of what it moved, its puts landed, and its check from
+/// what the bucket then holds.
+priv fn compacted(mut b: Bucket, epoch: u64, head: fragment.core.computer.fpac.Head) -> (Moved, Result<(), str>) {
+    let fetched = Fetched.default()
+    let (moved, rounds) = b.rounds(mut fetched, { f => pass(f, epoch, head, b.sizes()) })
+    let moved = base.must(base.sure(moved, "a pass"), "a segment worth moving")
+    assert rounds <= 5 // its reads took {rounds} rounds
+    let (before, rounds) = b.rounds(mut fetched, { f => sums(f, head, moved.extents) })
+    assert rounds == 1 // the old head's sums from what the pass read
+    let before = base.sure(before, "the sums")
+    for (name, body) in moved.puts {
+        assert base.sure((try b.put(name, body)), "a put") == fpac_remote.Put.Created // {name} is new
+    }
+    let fresh = Fetched.default()
+    let (checked, rounds) = b.rounds(mut fresh, { f => check(f, moved.head, moved.extents, before) })
+    assert rounds <= 4 // its check took {rounds} rounds: its checkpoint, its pages, its images
+    (moved, checked)
+}
+
+/// Goal: a pass moves the live extents of the mostly dead segments into
+/// new ones under its own epoch, nothing else changes, its check from
+/// the bucket passes, and a life opened from its head reads every byte
+/// as before, with fewer live segments. Method: a disk with garbage,
+/// compacted by the platform's life 3, then opened by life 4.
+test "a pass moves the live extents and every byte reads the same" {
+    let b = Bucket.default()
+    let (head, expected) = disk_with_garbage(mut b)
+    let before: sorted.Map<str, Vec<u8>> = b.v0.clone()
+    let (moved, checked) = compacted(mut b, 3, head)
+    assert checked.is_ok()
+    assert moved.segments >= 1 && moved.live_after < moved.live_before // {} segments, {} live to {}
+    assert moved.extents == seq.range(0, 256).filter({ e => e % 10 == 0 }) // life 1's live extents, and only those
+    assert moved.head.clean && moved.head.epoch == 3
+    assert moved.puts.all({ pair => pair.0.starts_with("e3/") }) // new objects under its epoch alone
+    for (name, body) in before.entries_view() {
+        assert b.v0.get_view(name) == .Some(body) // nothing that was there changed
+    }
+    reads(mut b, 4, moved.head, expected)
+}
+
+/// Goal: a pass over a disk whose live data spreads over many map pages
+/// takes a few rounds however many there are: its checkpoint, every
+/// page at once, the live images it moves, the store's own open (Codex
+/// on this change's first head: a page a round passed `ROUNDS_MAX`).
+/// Method: a disk with garbage across 24 pages, compacted (its rounds
+/// asserted in `compacted`), then every extent read.
+test "a pass over many pages takes a few rounds" {
+    let b = Bucket.default()
+    let page = fpac_format.limits.PAGE_EXTENTS.to_u64()
+    let all: Vec<u64> = []
+    for p in 0..24u64 {
+        for j in 0..8u64 {
+            all.push(p * page + j)
+        }
+    }
+    let h1 = life(mut b, 1, .None, all)
+    let again: Vec<u64> = all.filter({ e => e % 8 != 0 })
+    let h2 = life(mut b, 2, .Some(h1), again)
+    let expected: sorted.Map<u64, Vec<u8>> = sorted.Map.of(all.map({ e => (e, content(e, if e % 8 == 0 { 1 } else { 2 })) }))
+    let (moved, checked) = compacted(mut b, 3, h2)
+    assert checked.is_ok()
+    assert moved.extents == all.filter({ e => e % 8 == 0 })
+    reads(mut b, 4, moved.head, expected)
+}
+
+priv fn checkpoint_named(b: Bucket, h: fragment.core.computer.fpac.Head) -> fpac_format.Checkpoint {
+    let c = base.must(h.checkpoint, "it checkpointed")
+    let bytes = base.must(b.v0.get(fpac_format.checkpoint_name(c.epoch, c.seq)), "it is there")
+    base.sure((try fpac_format.decode_checkpoint(bytes)), "a checkpoint")
+}
+
+/// Goal: a wake from the compacted head that takes its boot extents from
+/// the pack its checkpoint names, before any page (as FPAC's mount
+/// does), reads every byte as before: the compaction's checkpoint names
+/// the head's own pack, and the pages its next open loads to check it,
+/// as the head's did (FPAC v0.1.3), the pack's images the disk's bytes still (a
+/// compaction moves extents, it changes none), and a packed image of a
+/// moved extent, its old segment no longer listed, is not taken (Codex
+/// on this change). Method: a disk whose second life's boot read the
+/// extents the compaction moves, so its pack holds them; compacted;
+/// the next open installs the whole pack, then reads every extent.
+test "a wake through the compacted heads pack reads every byte" {
+    let b = Bucket.default()
+    let all: Vec<u64> = seq.range(0, 256)
+    let h1 = life(mut b, 1, .None, all)
+    let survivors: Vec<u64> = all.filter({ e => e % 10 == 0 })
+    let again: Vec<u64> = all.filter({ e => e % 10 != 0 })
+    let h2 = life_booting(mut b, 2, .Some(h1), survivors, again)
+    let expected: sorted.Map<u64, Vec<u8>> = sorted.Map.of(all.map({ e => (e, content(e, if e % 10 == 0 { 1 } else { 2 })) }))
+    let (moved, checked) = compacted(mut b, 3, h2)
+    assert checked.is_ok() && moved.extents == survivors
+    let (before, after) = (checkpoint_named(b, h2), checkpoint_named(b, moved.head))
+    assert before.pack.is_some() && after.pack == before.pack // the compaction's checkpoint names the head's pack
+    // and the pages its next open loads to check that pack, as the
+    // head's did (FPAC v0.1.3, FIN-933: a pack places nothing by itself)
+    assert !before.boot_pages.is_empty() && after.boot_pages == before.boot_pages // the compaction's checkpoint names the head's boot pages: {:?}, then {:?}
+    let s = fpac_store.Store.open(mut b, info(4, moved.head))?
+    let cache = fpac_store.MemCache.default()
+    let (name, pr) = base.must(s.pack_to_fetch(), "a pack")
+    let body = base.must(b.v0.get(name), "it is there")
+    let v = s.pack_header(name, pr, body)?
+    let installed = 0u32
+    for (off, len) in fpac_store.Store.pack_ranges(v, 0, u64.MAX) {
+        installed += s.pack_install(mut cache, v, off, body[off..off + len])?
+    }
+    assert installed > 0 // the pack's images of extents that did not move are taken
+    let buf = Vec.zeroed_u8(fpac_format.limits.EXTENT_BYTES.to_u64())
+    for (e, want) in expected.entries_view() {
+        s.read(mut b, mut cache, e, mut buf)?
+        assert buf == want // extent {e}
+    }
+}
+
+/// Goal: a pass stopped anywhere, its head not posted, leaves the old
+/// head reading every byte: what it put is named by nothing. Method:
+/// half its puts landed, then all of them; the old head read each time.
+test "a pass stopped before its head leaves the old head whole" {
+    let b = Bucket.default()
+    let (head, expected) = disk_with_garbage(mut b)
+    let fetched = Fetched.default()
+    let (moved, _) = b.rounds(mut fetched, { f => pass(f, 3, head, b.sizes()) })
+    let moved = base.must(base.sure(moved, "a pass"), "a segment worth moving")
+    let half = moved.puts.len() / 2
+    for (name, body) in moved.puts[..half] {
+        b.put(name, body)?
+    }
+    reads(mut b, 4, head, expected)
+    for (name, body) in moved.puts[half..] {
+        b.put(name, body)?
+    }
+    reads(mut b, 5, head, expected)
+}
+
+/// Goal: a disk with no segment mostly dead is left alone: nothing to
+/// put, no head. Method: one life's writes, compacted.
+test "a disk with nothing worth moving is left alone" {
+    let b = Bucket.default()
+    let head = life(mut b, 1, .None, seq.range(0, 256))
+    let fresh = Fetched.default()
+    let (moved, _) = b.rounds(mut fresh, { f => pass(f, 2, head, b.sizes()) })
+    assert moved == .Ok(.None)
+}
+
+/// Goal: the check before a head is posted reads the moved extents back
+/// from the bucket: one damaged there after its put, or one whose bytes
+/// differ from what the old head named, fails it, so no head is posted
+/// and the old one stands. Method: a pass's puts landed, then a byte of
+/// a new segment flipped in the bucket; and a pass checked against old
+/// sums one of which is another extent's.
+test "a moved extent not as the old head named it fails the check" {
+    let b = Bucket.default()
+    let (head, expected) = disk_with_garbage(mut b)
+    let fetched = Fetched.default()
+    let (moved, _) = b.rounds(mut fetched, { f => pass(f, 3, head, b.sizes()) })
+    let moved = base.must(base.sure(moved, "a pass"), "a segment worth moving")
+    let (before, _) = b.rounds(mut fetched, { f => sums(f, head, moved.extents) })
+    let before = base.sure(before, "the sums")
+    for (name, body) in moved.puts {
+        b.put(name, body)?
+    }
+    // bytes that differ from the old head's: the check names the extent
+    let wrong = before.clone()
+    wrong[1] = wrong[0]
+    let fresh = Fetched.default()
+    let (checked, _) = b.rounds(mut fresh, { f => check(f, moved.head, moved.extents, wrong) })
+    assert checked is .Err(why) && why == "extent ${moved.extents[1]} reads otherwise through the new head"
+    // damaged in the bucket after its put
+    let seg = moved.puts.find({ pair => pair.0.starts_with("e3/s") }).map({ move pair => pair.0 })
+    let body = b.v0.held(base.must(seg, "a new segment"), "it is there")
+    let last = body[0].1.len() - 1
+    body[0].1[last] = body[0].1[last] ^ 0x40
+    let fresh = Fetched.default()
+    let (checked, _) = b.rounds(mut fresh, { f => check(f, moved.head, moved.extents, before) })
+    assert checked.is_err() // a damaged extent: {checked:?}
+    // the old head still reads every byte
+    reads(mut b, 4, head, expected)
+}
+
+/// Goal: a segment is weighed by its own object alone, by FPAC's one
+/// spelling of its name. Method: a listing with other objects and
+/// names spelled otherwise.
+test "only segments are weighed" {
+    let listed: Vec<(str, u64)> = [("e1/s1", 10), ("e1/c1", 5), ("e2/s07", 3), ("e0/s1", 4), ("e2/s2", 7), ("e1/m1-0", 2), ("e1/s1x", 1)]
+    let sizes = segment_sizes(listed)
+    assert sizes.pairs() == [(fpac_format.SegId { epoch: 1, seq: 1 }, 10), (fpac_format.SegId { epoch: 2, seq: 2 }, 7)]
+}

@@ -1,0 +1,146 @@
+namespace fragment.core.comment
+
+priv fn target() -> fragment.proto.CommentTarget {
+    fragment.proto.CommentTarget {
+        path: "/",
+        selector: "main > button:nth-of-type(2)",
+        tag: "button",
+        text: "Save",
+        html: "<button class=\"save\">Save</button>",
+        width: 120,
+        height: 40,
+        viewport: 1280,
+        at_x: .Some(250),
+        at_y: .Some(500),
+        at_w: .None,
+        at_h: .None,
+    }
+}
+
+priv fn add(text: str, target: Option<fragment.proto.CommentTarget>, reply_to: Option<i64>) -> fragment.proto.AddComment {
+    fragment.proto.AddComment { text: text.clone(), target: target.clone(), reply_to }
+}
+
+/// Goal: a first comment names its element; a reply names its thread.
+/// Method: one of each, their words trimmed.
+test "a comment is on an element or a thread" {
+    let first = check(add("  Say \"Save changes\"  ", .Some(target()), .None))?
+    assert (first.text, first.target.is_some(), first.reply_to) == ("Say \"Save changes\"", true, .None)
+    let reply = check(add("Done", .None, .Some(7)))?
+    assert (reply.target, reply.reply_to) == (.None, .Some(7))
+}
+
+/// Goal: a comment is one of the two, never both or neither, and a
+/// thread is a real id.
+test "both or neither is refused" {
+    assert (try check(add("x", .Some(target()), .Some(3)))) == .Err(Refusal.Target)
+    assert (try check(add("x", .None, .None))) == .Err(Refusal.Target)
+    assert (try check(add("x", .None, .Some(0)))) == .Err(Refusal.Target)
+    assert (try check(add("x", .None, .Some(-2)))) == .Err(Refusal.Target)
+}
+
+/// Goal: words are said and bounded. Method: empty, spaces, the bound,
+/// one past it (by characters, not bytes).
+test "words are bounded" {
+    assert (try check(add("", .None, .Some(1)))) == .Err(Refusal.Empty)
+    assert (try check(add(" \n\t", .None, .Some(1)))) == .Err(Refusal.Empty)
+    let at = std.text.repeat("é", fragment.proto.limits.COMMENT_TEXT_MAX_CHARS)
+    assert (try check(add(at, .None, .Some(1)))).is_ok()
+    let past = std.text.repeat("é", fragment.proto.limits.COMMENT_TEXT_MAX_CHARS + 1)
+    assert (try check(add(past, .None, .Some(1)))) == .Err(Refusal.TooLong(fragment.proto.limits.COMMENT_TEXT_MAX_CHARS + 1))
+}
+
+/// Whether a target so changed is refused.
+priv fn bad(f: (mut fragment.proto.CommentTarget) -> ()) -> bool {
+    let t = target()
+    f(mut t)
+    ((try check(add("x", .Some(t), .None))) is .Err(.BadTarget(_)))
+}
+
+/// Goal: a target is one the picker could send. Method: each part
+/// wrong in turn.
+test "a target is checked" {
+    assert bad({ mut t => t.path = "index.html" })
+    assert bad({ mut t => t.path = "/${std.text.repeat("a", fragment.proto.limits.COMMENT_PATH_MAX_CHARS)}" })
+    assert bad({ mut t => t.selector = " " })
+    assert bad({ mut t => t.selector = std.text.repeat("a", fragment.proto.limits.COMMENT_SELECTOR_MAX_CHARS + 1) })
+    assert bad({ mut t => t.tag = "BUTTON" })
+    assert bad({ mut t => t.tag = "a b" })
+    assert bad({ mut t => t.tag = std.text.repeat("a", TAG_MAX_CHARS + 1) })
+    assert bad({ mut t => t.text = std.text.repeat("a", fragment.proto.limits.COMMENT_ELEMENT_TEXT_MAX_CHARS + 1) })
+    assert bad({ mut t => t.html = std.text.repeat("a", fragment.proto.limits.COMMENT_ELEMENT_HTML_MAX_CHARS + 1) })
+    assert bad({ mut t => t.viewport = PIXELS_MAX + 1 })
+    assert bad({ mut t => t.width = PIXELS_MAX + 1 })
+    assert bad({ mut t => t.at_x = .Some(AT_MAX + 1) })
+    assert bad({ mut t => t.at_y = .Some(AT_MAX + 1) })
+    // an area: both sizes, inside its element
+    let area = target()
+    area.at_w = .Some(500)
+    area.at_h = .Some(300)
+    assert (try check(add("x", .Some(area), .None))).is_ok()
+    assert bad({ mut t => { t.at_w = .Some(500); t.at_h = .None } })
+    assert bad({ mut t => { t.at_w = .Some(0); t.at_h = .Some(10) } })
+    assert bad({ mut t => { t.at_w = .Some(800); t.at_h = .Some(10) } })
+    // sizes past every element's, whose sum with the point passes u16's
+    assert bad({ mut t => { t.at_x = .Some(1); t.at_w = .Some(u16.MAX); t.at_h = .Some(10) } })
+    assert bad({ mut t => { t.at_y = .Some(1); t.at_w = .Some(10); t.at_h = .Some(u16.MAX) } })
+    // a target from before the click's point was kept has none
+    let old = target()
+    old.at_x = .None
+    old.at_y = .None
+    assert (try check(add("x", .Some(old), .None))).is_ok()
+    // an agent's: a page and a selector, nothing it saw
+    let named = fragment.proto.CommentTarget { path: "/", selector: "#plants li:nth-of-type(2)", tag: "", text: "", html: "", width: 0, height: 0, viewport: 0, at_x: .None, at_y: .None, at_w: .None, at_h: .None }
+    assert (try check(add("x", .Some(named), .None))).is_ok()
+    // a custom element's name is a tag
+    let custom = target()
+    custom.tag = "todo-item"
+    assert (try check(add("x", .Some(custom), .None))).is_ok()
+}
+
+priv fn may(visibility: fragment.proto.Visibility, standing: fragment.core.permit.Standing, action: fragment.core.permit.Action) -> bool {
+    (fragment.core.permit.decide(fragment.core.permit.Facts { visibility, standing: standing.clone(), action }) is .Allow(_))
+}
+
+priv fn member(role: fragment.proto.Role) -> fragment.core.permit.Standing {
+    fragment.core.permit.Standing { member: .Some(role), signed: true, ..fragment.core.permit.Standing.default() }
+}
+
+/// Goal: what each use of comments asks `permit::decide` for lets a
+/// member read and comment, editors and the owner resolve, an author
+/// delete their own and an editor anyone's; and nothing for a share
+/// link's holder, a public app's stranger, the signed-out, or an
+/// agent's owner commenting through it.
+test "who reads comments resolves and deletes" {
+    for visibility in [fragment.proto.Visibility.Members, fragment.proto.Visibility.Link, fragment.proto.Visibility.Public] {
+        let viewer = member(fragment.proto.Role.Viewer)
+        assert may(visibility, viewer, READ) && may(visibility, viewer, WRITE) && may(visibility, viewer, delete(true))
+        assert !may(visibility, viewer, RESOLVE) && !may(visibility, viewer, delete(false)) // {visibility:?}
+        for role in [fragment.proto.Role.Editor, fragment.proto.Role.Owner] {
+            assert may(visibility, member(role), RESOLVE) && may(visibility, member(role), delete(false)) // {role:?}
+        }
+        // a stranger, signed in; the signed-out
+        let stranger = fragment.core.permit.Standing { signed: true, ..fragment.core.permit.Standing.default() }
+        for s in [stranger, fragment.core.permit.Standing.default()] {
+            assert !may(visibility, s, READ) && !may(visibility, s, WRITE) // {visibility:?} {s:?}
+        }
+        // an agent's owner reads what it reads, and comments nothing through it
+        let through = fragment.core.permit.Standing { owns_member_agent: true, signed: true, ..fragment.core.permit.Standing.default() }
+        assert may(visibility, through, READ) && !may(visibility, through, WRITE)
+    }
+    // the comments' routes never bring the link: a link-holder is a stranger
+    let held = fragment.core.permit.Standing { link: true, signed: true, ..fragment.core.permit.Standing.default() }
+    assert may(fragment.proto.Visibility.Link, held, READ) // what a link would lend, were it brought
+    // an agent for its owner: capped at editor, so it resolves at most as one
+    let agent = fragment.core.permit.Standing { member: .Some(fragment.proto.Role.Owner), signed: true, cap: .Some(fragment.core.permit.Cap { agent: .None, owner: .Some(fragment.proto.Role.Owner) }), ..fragment.core.permit.Standing.default() }
+    assert may(fragment.proto.Visibility.Members, agent, RESOLVE) && may(fragment.proto.Visibility.Members, agent, delete(false))
+}
+
+/// Goal: apps' pages take comments, and brains' (a site of pages);
+/// chats, agents, skills and sessions do not.
+test "which kinds take comments" {
+    assert takes_comments(fragment.proto.FragmentKind.App) && takes_comments(fragment.proto.FragmentKind.Brain)
+    for k in [fragment.proto.FragmentKind.Chat, fragment.proto.FragmentKind.Agent, fragment.proto.FragmentKind.Skills, fragment.proto.FragmentKind.Sessions] {
+        assert !takes_comments(k) // {k:?}
+    }
+}

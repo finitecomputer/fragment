@@ -1,0 +1,31 @@
+namespace js
+
+test "a pair is a list of two" {
+    assert js.two((3i64, "x")).encode() == "[3,\"x\"]"
+    let p: (i64, str) = js.read_two(js.parse("[3,\"x\"]")?)?
+    assert p.0 == 3 && p.1 == "x"
+    let none: Option<(i64, str)> = js.read_maybe_two(std.json.Value.Null)?
+    assert none.is_none() && js.maybe_two(none).encode() == "null"
+    assert js.twos([(1u64, 2i64), (3, 4)]).encode() == "[[1,2],[3,4]]"
+    let ps: Vec<(u64, i64)> = js.read_twos(js.parse("[[1,2],[3,4]]")?)?
+    assert ps.len() == 2 && ps[1].0 == 3 && ps[1].1 == 4
+    let three: Result<(i64, i64), std.json.Bad> = try js.read_two(js.parse("[1,2,3]")?)
+    assert three.is_err()
+}
+
+test "a map keyed by numbers has them spelled as text" {
+    let m: sorted.Map<i64, str> = sorted.Map.of([(44, "a"), (-7, "b"), (5, "c")])
+    let text = js.raw_of(m)
+    assert text == "{\"-7\":\"b\",\"5\":\"c\",\"44\":\"a\"}"
+    assert js.decode<sorted.Map<i64, str>>(text)? == m
+    assert (try js.decode<sorted.Map<u64, str>>(text)).is_err()
+    assert (try js.decode<sorted.Map<u64, str>>("{\"x\":\"b\"}")).is_err()
+}
+
+test "a triple is a list of three" {
+    assert js.threes([("max", "si_a", 3u64), ("max", "si_b", 1)]).encode() == "[[\"max\",\"si_a\",3],[\"max\",\"si_b\",1]]"
+    let ts: Vec<(str, str, u64)> = js.read_threes(js.parse("[[\"max\",\"si_a\",3]]")?)?
+    assert ts.len() == 1 && ts[0].0 == "max" && ts[0].1 == "si_a" && ts[0].2 == 3
+    let two: Result<Vec<(str, str, u64)>, std.json.Bad> = try js.read_threes(js.parse("[[\"max\",\"si_a\"]]")?)
+    assert two.is_err()
+}

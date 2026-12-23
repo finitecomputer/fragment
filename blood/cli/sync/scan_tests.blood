@@ -1,0 +1,58 @@
+namespace fragment.cli.sync.scan
+
+test "scan uses cache" {
+    provide { fcli.Host } {
+        let dir = fragment.cli.sync.tests.tmpdir("scan")
+        files.create_dir_all(paths.join(dir, "site"))?
+        files.write(paths.join(dir, "site/index.html"), b"hi")?
+        let Scan { files: l1, stats: s1, .. } = scan_local(dir, .None, Reader.Pass)?
+        assert s1.hashed == 1
+        let st = fragment.cli.sync.journal.SyncState { schema_version: 3, name: "x", host: .None, repo: .None, files: sorted.Map.new() }
+        let lf = base.must(l1.get(fragment.cli.sync.tests.rp("site/index.html")), "it is there")
+        let _ = st.files.insert(fragment.cli.sync.tests.rp("site/index.html"), fragment.cli.sync.journal.FileState { sha256: lf.sha256.clone(), size: lf.size, mtime_ns: lf.mtime_ns, commit: "c" })
+        let s2 = scan_local(dir, .Some(st), Reader.Pass)?.stats
+        assert s2.hashed == 0
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Goal: one rule says what syncs. Method: the paths each old list
+/// disagreed on, and ordinary ones.
+test "what syncs" {
+    // a node_modules below the top is the site's content: it serves it
+    for rel in ["a.md", "site/index.html", "notes/2026/x.md", "a.b/c.d.md", "applib/x.mjs", "fragment.json", "site/node_modules/y.js"] {
+        assert syncable(rel) // {rel} syncs
+    }
+    for rel in [
+        ".obsidian/workspace.json", // the watcher's old rule tested one segment for a two-segment path
+        ".DS_Store",
+        "site/.DS_Store",
+        ".git/HEAD",
+        ".fragment/state.json",
+        ".trash/old.md",
+        "node_modules/x/index.js", // the scan uploaded it while the watcher ignored it
+        "a.md~",
+        "~$$report.docx",
+        "notes.swp",
+        ".#notes.md",
+        "a.conflict-1700000000-deadbeef.md",
+        "doc.fragment-partial-4242",
+    ] {
+        assert !syncable(rel) // {rel} does not sync
+    }
+}
+
+/// Goal: the scan takes what `syncable` takes. Method: a folder with
+/// one file of each kind.
+test "the scan takes what syncs" {
+    provide { fcli.Host } {
+        let src = fragment.cli.sync.tests.tmpdir("rule-src")
+        for (rel, bytes) in [("a.md", "a"), (".obsidian/workspace.json", "{}"), ("node_modules/x/index.js", "x"), ("b.md~", "b"), ("sub/.DS_Store", "d"), ("sub/c.md", "c")] {
+            files.create_dir_all(base.must(paths.parent(paths.join(src, rel)), "a folder"))?
+            files.write_text(paths.join(src, rel), bytes)?
+        }
+        let scanned = scan_local(src, .None, Reader.Audit)?.files
+        assert seq.map(scanned.keys(), { path => path.as_str() }) == ["a.md", "sub/c.md"]
+        let _ = try files.remove_dir_all(src)
+    }
+}

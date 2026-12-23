@@ -1,0 +1,188 @@
+/// Work that outlives the function that starts it: see `task.blood`'s head.
+namespace task
+
+struct Count {
+    /// Jobs given and not yet taken.
+    queued: u64,
+    /// Workers that wait for one, or are about to.
+    free: u64,
+    /// Jobs being done.
+    running: u64,
+    closing: bool,
+}
+
+/// `tokio::spawn` from anywhere, of anything: the program names its kinds
+/// of work in an enum, a variant for each place the Rust spawned with what
+/// the future had captured, and says once what each does:
+///
+///     scope {
+///         let work = fork { app.jobs.run({ move j => did(app, move j) }) }
+///         …
+///         app.jobs.close()
+///         std.tasks.Task.join_ok(move work)
+///     }
+///
+/// Then `app.jobs.go(.Reads { chat })`. Each job runs at once, on a thread
+/// of its own: one is started when none is free, and ends when it has had
+/// nothing to do for a while.
+pub struct Jobs<J> {
+    queue: chan.Queue<J>,
+    /// Those given once `run` had ended, which nobody does.
+    late: chan.Queue<J>,
+    count: std.sync.Shared<std.sync.Mutex<Count>>,
+    hungry: chan.Bell,
+    finished: chan.Queue<u64>,
+}
+
+/// How long a worker waits for another job.
+priv const FREE_NS: u64 = 5_000_000_000
+
+pub fn Jobs.new<J: ?Discard + std.Portable + std.Storable>() -> Jobs<J> {
+    Jobs { queue: chan.Queue.new<J>(0), late: chan.Queue.new<J>(0), count: std.sync.Shared.new_mutex(Count { queued: 0, free: 0, running: 0, closing: false }), hungry: chan.Bell.new(), finished: chan.Queue.new<u64>(0) }
+}
+
+pub fn Jobs.share<J: ?Discard + std.Portable + std.Storable>(jobs: Jobs<J>) -> Jobs<J> {
+    Jobs { queue: jobs.queue.share(), late: jobs.late.share(), count: std.sync.Shared.share(jobs.count), hungry: jobs.hungry.share(), finished: jobs.finished.share() }
+}
+
+/// Lets it go; a job never taken is dropped.
+pub fn Jobs.free<J: std.Portable + std.Storable>(move jobs: Jobs<J>) {
+    jobs.free_with({ move j => {} })
+}
+
+/// The same where a job must be let go by hand.
+pub fn Jobs.free_with<J: ?Discard + std.Portable + std.Storable>(move jobs: Jobs<J>, drop_job: |move J| -> ()) {
+    let Jobs { queue, late, count, hungry, finished } = move jobs
+    queue.free_with({ move j => drop_job(move j) })
+    late.free_with({ move j => drop_job(move j) })
+    std.sync.Shared.release_mutex(move count)
+    hungry.free()
+    finished.free()
+}
+
+/// `tokio::spawn(…)`.
+pub fn Jobs.go<J: ?Discard + std.Portable + std.Storable>(jobs: Jobs<J>, move job: J) {
+    std.sync.Shared.with_mutex(jobs.count, { mut c => c.queued += 1 })
+    match jobs.queue.try_send(move job) {
+        .Ok(_) => {
+            if std.sync.Shared.with_mutex(jobs.count, { mut c => c.queued > c.free }) {
+                jobs.hungry.ring()
+            }
+        }
+        .Err(.Closed { item }) => jobs.too_late(move item),
+        .Err(.Full { item }) => jobs.too_late(move item),
+    }
+}
+
+priv fn Jobs.too_late<J: ?Discard + std.Portable + std.Storable>(jobs: Jobs<J>, move job: J) {
+    std.sync.Shared.with_mutex(jobs.count, { mut c => c.queued -= 1 })
+    match jobs.late.try_send(move job) {
+        .Ok(_) => {}
+        .Err(.Closed { item }) => jobs.too_late(move item),
+        .Err(.Full { item }) => jobs.too_late(move item),
+    }
+}
+
+/// Ends `run` once every job has ended, with those they give themselves.
+pub fn Jobs.close<J: ?Discard + std.Portable + std.Storable>(jobs: Jobs<J>) {
+    std.sync.Shared.with_mutex(jobs.count, { mut c => c.closing = true })
+    jobs.hungry.ring()
+}
+
+/// Does the work, until it is closed or this task is cancelled, and every
+/// job begun has ended.
+pub fn Jobs.run<J: ?Discard + std.Portable + std.Storable>(jobs: Jobs<J>, work: |move J| -> () from {}) needs { Waits } {
+    scope {
+        let workers = Vec.new_linear<(u64, std.tasks.Task<(), std.tasks.NoError>)>()
+        let n = 0u64
+        while jobs.wants_one() {
+            while jobs.finished.try_recv() is .Ok(gone) {
+                let at = 0u64
+                while at < workers.len() {
+                    if workers[at].0 == gone {
+                        match (try workers.swap_remove(at)) {
+                            .Ok(w) => {
+                                let (_, t) = move w
+                                std.tasks.Task.join_ok(move t)
+                            }
+                            .Err(_) => {}
+                        }
+                    } else {
+                        at += 1
+                    }
+                }
+            }
+            workers.push_linear((n, fork { serve_jobs(jobs, n, work) }))
+            n += 1
+        }
+        jobs.queue.close()
+        Vec.drain_with(move workers, { move w => {
+            let (_, t) = move w
+            std.tasks.Task.join_ok(move t)
+        } })
+    }
+}
+
+/// Waits until a job has no worker free for it, and counts one for it.
+priv fn Jobs.wants_one<J: ?Discard + std.Portable + std.Storable>(jobs: Jobs<J>) -> bool needs { Waits } {
+    select({ mut w => {
+        let _ = jobs.hungry.poll(w)
+        if jobs.short_of_one() {
+            .Some(true)
+        } else if jobs.all_done() {
+            .Some(false)
+        } else {
+            .None
+        }
+    } }) ?? false
+}
+
+priv fn Jobs.short_of_one<J: ?Discard + std.Portable + std.Storable>(jobs: Jobs<J>) -> bool {
+    std.sync.Shared.with_mutex(jobs.count, { mut c => {
+        let short = c.queued > c.free
+        if short {
+            c.free += 1
+        }
+        short
+    } })
+}
+
+priv fn Jobs.all_done<J: ?Discard + std.Portable + std.Storable>(jobs: Jobs<J>) -> bool {
+    std.sync.Shared.with_mutex(jobs.count, { mut c => c.closing && c.queued == 0 && c.running == 0 })
+}
+
+priv fn serve_jobs<J: ?Discard + std.Portable + std.Storable>(jobs: Jobs<J>, n: u64, work: |move J| -> () from {}) needs { Waits } {
+    loop {
+        match jobs.queue.recv_within(FREE_NS) {
+            .Some(job) => {
+                std.sync.Shared.with_mutex(jobs.count, { mut c => {
+                    c.queued -= 1
+                    c.free -= 1
+                    c.running += 1
+                } })
+                work(move job)
+                std.sync.Shared.with_mutex(jobs.count, { mut c => {
+                    c.running -= 1
+                    c.free += 1
+                } })
+                if jobs.all_done() {
+                    jobs.hungry.ring()
+                }
+            }
+            .None => {
+                let over = std.tasks.scope_cancelled()
+                let leaves = std.sync.Shared.with_mutex(jobs.count, { mut c => {
+                    let leaves = over || c.queued < c.free
+                    if leaves {
+                        c.free -= 1
+                    }
+                    leaves
+                } })
+                if leaves {
+                    let _ = jobs.finished.try_send(n)
+                    return
+                }
+            }
+        }
+    }
+}

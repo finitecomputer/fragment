@@ -1,0 +1,118 @@
+/// The host's side of the Workers runtime, as Blood calls it. The host is
+/// JavaScript (`js/*.mjs`), one function an import.
+///
+/// The convention, for every call below:
+///
+/// - Text and bytes go **in** as `[u8]`: a pointer and a length in linear
+///   memory. The host checks the range against the memory's size and copies
+///   it before it returns; it keeps no pointer.
+/// - A JavaScript value is a handle (`JsValue`): a number the host gives.
+///   0 is no value: the call threw, and `js_thrown` has what it threw.
+/// - Text and bytes come **out** in two steps: the call answers their length
+///   and holds them for this activation, then `taken` copies them into a
+///   buffer of exactly that length, asserted on both sides. `FAILED` says
+///   the call threw, `NONE` that there is nothing (null, undefined, the end).
+/// - A call that waits answers its activation's number, not its result:
+///   `Host.resumed(…)` right around it restores the activation's stack and
+///   thread-locals, and gives the result. Nothing may come between the two
+///   (README.md, "Waiting"). They are named `…_wait`.
+///
+/// Nobody outside this package calls it: the typed functions beside it do.
+/// It is named in the `needs { worker.Host }` of all that reaches the host.
+namespace worker
+
+pub extern service Host {
+    // Activations (js/activations.mjs, js/tasks.mjs)
+    fn resumed(activation: u32) -> i32 = "w_resumed";
+    fn taken(mut out: [u8]) = "w_taken";
+    fn serve(on: |u32, std.ffi.Ctx| -> (), ctx: std.ffi.Ctx) = "w_serve";
+    fn event_count() -> u32 = "w_event_count";
+    fn event(i: u32) -> u32 = "w_event";
+    fn event_task() -> u64 = "w_event_task";
+    fn answer(value: u32) = "w_answer";
+    fn refuse(says: [u8]) = "w_refuse";
+    fn join_wait(n: u32, each: |u32, std.ffi.Ctx| -> (), ctx: std.ffi.Ctx) -> u32 = "w_join_wait";
+    fn race_wait(n: u32, each: |u32, std.ffi.Ctx| -> (), ctx: std.ffi.Ctx) -> u32 = "w_race_wait";
+    fn task(holder: u32, raw: u64) = "w_task";
+    fn sleep_wait(ms: f64) -> u32 = "w_sleep_wait";
+    fn lock_new() -> u32 = "w_lock_new";
+    fn lock_wait(lock: u32) -> u32 = "w_lock_wait";
+    fn lock_try(lock: u32) -> u32 = "w_lock_try";
+    fn lock_free(lock: u32) = "w_lock_free";
+    fn lock_keep(lock: u32) = "w_lock_keep";
+    fn lock_forget(lock: u32) = "w_lock_forget";
+    fn signal_new() -> u32 = "w_signal_new";
+    fn signal_raise(signal: u32) = "w_signal_raise";
+    fn signal_wait(signal: u32) -> u32 = "w_signal_wait";
+    fn signal_keep(signal: u32) = "w_signal_keep";
+    fn callback(name: [u8]) -> u32 = "w_callback";
+    // Values kept across calls (js/cells.mjs)
+    fn slab(free: |u64, u32, std.ffi.Ctx| -> (), ctx: std.ffi.Ctx) -> u64 = "w_slab";
+    fn slab_set(raw: u64) = "w_slab_set";
+    fn slab_slot(slab: u64, len: u32) -> u32 = "w_slab_slot";
+    fn slab_drop(slab: u64, at: u32) = "w_slab_drop";
+    fn slab_keep(slab: u64, at: u32) = "w_slab_keep";
+    fn local(name: [u8]) -> u64 = "w_local";
+    fn local_at(name: [u8]) -> u32 = "w_local_at";
+    fn local_set(name: [u8], slab: u64, at: u32) = "w_local_set";
+    // The console, the clock, randomness
+    fn console(level: u32, says: [u8]) = "w_console";
+    fn broken(why: [u8]) = "w_broken";
+    fn now() -> f64 = "w_now";
+    fn random(mut out: [u8]) = "w_random";
+    // JavaScript values (js/values.mjs)
+    fn js_text(s: [u8]) -> u32 = "w_js_text";
+    fn js_number(n: f64) -> u32 = "w_js_number";
+    fn js_bytes(b: [u8]) -> u32 = "w_js_bytes";
+    fn js_object() -> u32 = "w_js_object";
+    fn js_array() -> u32 = "w_js_array";
+    fn js_error(message: [u8]) -> u32 = "w_js_error";
+    fn js_global(name: [u8]) -> u32 = "w_js_global";
+    fn js_get(on: u32, key: [u8]) -> u32 = "w_js_get";
+    fn js_at(on: u32, i: u32) -> u32 = "w_js_at";
+    fn js_set(on: u32, key: [u8], value: u32) -> i32 = "w_js_set";
+    fn js_push(on: u32, value: u32) -> i32 = "w_js_push";
+    fn js_length(on: u32) -> u32 = "w_js_length";
+    fn js_call(on: u32, method: [u8], args: [u32]) -> u32 = "w_js_call";
+    fn js_apply(f: u32, this: u32, args: [u32]) -> u32 = "w_js_apply";
+    fn js_new(class: [u8], args: [u32]) -> u32 = "w_js_new";
+    fn js_await_wait(value: u32) -> u32 = "w_js_await_wait";
+    fn js_call_wait(on: u32, method: [u8], args: [u32]) -> u32 = "w_js_call_wait";
+    fn js_kind(value: u32) -> u32 = "w_js_kind";
+    fn js_is(value: u32, class: [u8]) -> u32 = "w_js_is";
+    fn js_same(a: u32, b: u32) -> u32 = "w_js_same";
+    fn js_number_of(value: u32) -> f64 = "w_js_number_of";
+    fn js_text_of(value: u32) -> i32 = "w_js_text_of";
+    fn js_bytes_of(value: u32) -> i32 = "w_js_bytes_of";
+    fn js_said(value: u32) -> i32 = "w_js_said";
+    fn js_parse(text: [u8]) -> u32 = "w_js_parse";
+    fn js_json(value: u32) -> i32 = "w_js_json";
+    fn js_list(iterable: u32) -> u32 = "w_js_list";
+    fn js_thrown() -> u32 = "w_js_thrown";
+    fn js_free(value: u32) = "w_js_free";
+    fn js_keep(value: u32) -> u32 = "w_js_keep";
+    fn text_at(on: u32, key: [u8]) -> i32 = "w_text_at";
+    fn text_said(on: u32, method: [u8], arg: [u8]) -> i32 = "w_text_said";
+    fn tell(on: u32, method: [u8], a: [u8], b: [u8]) -> i32 = "w_tell";
+    // Bodies and streams (js/streams.mjs)
+    fn body_wait(on: u32, whole: u32) -> u32 = "w_body_wait";
+    fn reader(stream: u32) -> u32 = "w_reader";
+    fn read_wait(reader: u32) -> u32 = "w_read_wait";
+    fn pipe(length: f64) -> u32 = "w_pipe";
+    fn joined(parts: u32, length: f64) -> u32 = "w_joined";
+    fn pipe_send(pipe: u32, bytes: [u8]) -> i32 = "w_pipe_send";
+    fn pipe_ready_wait(pipe: u32) -> u32 = "w_pipe_ready_wait";
+    fn pipe_end(pipe: u32, fault: [u8], failed: u32) -> i32 = "w_pipe_end";
+    // Storage and sockets (js/storage.mjs, js/sockets.mjs)
+    fn sql_exec(sql: u32, query: [u8], binds: [u8]) -> u32 = "w_sql_exec";
+    fn sql_rows(cursor: u32) -> i32 = "w_sql_rows";
+    fn sql_raw(cursor: u32) -> i32 = "w_sql_raw";
+    fn transaction(storage: u32, run: |u32, std.ffi.Ctx| -> u32, ctx: std.ffi.Ctx) -> i32 = "w_transaction";
+    fn socket_events(socket: u32) -> u32 = "w_socket_events";
+    fn socket_next_wait(events: u32) -> u32 = "w_socket_next_wait";
+}
+
+/// The call threw: `js_thrown` has what.
+pub const FAILED: i32 = -1
+/// There is nothing: null, undefined, or the end.
+pub const NONE: i32 = -2

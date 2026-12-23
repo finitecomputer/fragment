@@ -1,0 +1,277 @@
+/// What the crate regex 1.13.2 said, recorded: random patterns and those of
+/// the benches' fixtures. (The whole comparison was of 68,442 pattern and text
+/// pairs and 6,516 replacements; these are a sample of it.)
+namespace fragment.formats.regex
+
+priv fn shown(m: Option<Match>) -> str {
+    match m {
+        .None => "null",
+        .Some(m) => "[${m.start},${m.end}]",
+    }
+}
+
+/// `[is_match, [every match], the first one's groups]`, or `"refused"`.
+priv fn said(pattern: str, text: str) -> str {
+    let re = Regex.new(pattern) catch { _ => return "\"refused\"" }
+    let every = std.text.join(re.find_iter(text).map({ m => shown(.Some(m)) }), ",")
+    let groups = match re.captures(text) {
+        .None => "null",
+        .Some(c) => "[${std.text.join(c.groups.map({ g => shown(g) }), ",")}]",
+    }
+    "[${re.is_match(text)},[$every],$groups]"
+}
+
+priv fn word_at(v: std.json.Value, i: u64) -> str { base.must(js.nth(v, i).as_str(), "text").clone() }
+
+test "patterns find what the crate finds" {
+    let n = 0u64
+    for line in FOUND.split("\n") {
+        if line.is_empty() { continue }
+        let v = js.parse_kept(line) catch { e => fail base.oops(js.says(e)) }
+        let got = said(word_at(v, 0), word_at(v, 1))
+        assert "$line: $got" == "$line: ${js.nth(v, 2).encode()}"
+        n += 1
+    }
+    assert n == 160
+}
+
+test "a replacement names groups as the crate reads them" {
+    let n = 0u64
+    for line in PLACED.split("\n") {
+        if line.is_empty() { continue }
+        let v = js.parse_kept(line) catch { e => fail base.oops(js.says(e)) }
+        let re = Regex.with(word_at(v, 0), Options { case_insensitive: true, multi_line: true })?
+        assert "$line: ${re.replace_all(word_at(v, 1), word_at(v, 2))}" == "$line: ${word_at(v, 3)}"
+        n += 1
+    }
+    assert n == 40
+}
+
+test "groups by name, matches from a place" {
+    let re = Regex.new(r"(?i)\b(?P<verb>drop|cut)\s+(\w+)")?
+    let c = base.must(re.captures("Now CUT it, drop that"), "a match")
+    assert c.name("verb") == .Some(Match { start: 4, end: 7 })
+    assert c.get(2) == .Some(Match { start: 8, end: 10 })
+    assert c.name("noun") is .None
+    assert c.get(3) is .None
+    assert re.find_at("Now CUT it, drop that", 5) == .Some(Match { start: 12, end: 21 })
+    assert re.as_str() == r"(?i)\b(?P<verb>drop|cut)\s+(\w+)"
+}
+
+test "time grows with the text, not past it" {
+    // one that backtracks would never end
+    let re = Regex.new("(a*)*(a|aa)+b")?
+    assert !re.is_match(std.text.repeat("a", 5000))
+    assert re.is_match("${std.text.repeat("a", 5000)}b")
+}
+
+test "a pattern too large is refused" {
+    let r = try Regex.new("(?:a{1000}){1000}")
+    assert r is .Err(_)
+}
+
+priv const FOUND: str = r###"
+["\\p{L}[k\\d]|(?x:|.\\S)\\p{L}","_--\nb",[true,[[4,5]],[[4,5]]]]
+[".0*B?|\\b{end}","c",[true,[[0,1]],[[0,1]]]]
+["(?-i)(?i:c[]Ak\\S]*?|(?-i) )+c|.+|.(?im:(?x)(?:1||.\\A)+\u65e5+|ba)","1ak1a b0a  \n0B",[true,[[0,11],[12,14]],[[0,11]]]]
+["B([\\PN0-9-]+)*|b\u00df*?a+b","b_B-Aaaa",[true,[[2,8]],[[2,8],[3,8]]]]
+["\\n|[[a[B[c-c]c]]z-\u65e51]","-Ab0\nbc\n",[true,[[4,5],[6,7],[7,8]],[[4,5]]]]
+["(|(?m)(?i-s:[1]|[a-zB-\u00e9]?))+[^\\#]|a*|(?s)(|: -)\\PN","kak",[true,[[0,1],[1,2],[2,3]],[[0,1],[0,0],null]]]
+["(.)(a?)?|k((_)?(?:B)+\\>a+|(?:  .+1)*\\w)| ?.k","cA",[true,[[0,1],[1,2]],[[0,1],[0,1],[1,1],null,null]]]
+["(([[\\w]](?i)[^\\W[:^digit:]c][--\\-[:alpha:]]?|.)+(?x:(\\B++|a|A)\\s+?\\S[^\\#-]))*([\\]0].0{1,2}\\n)(b)|\\S","kBa_bKba-A\u0345a-a",[true,[[0,1],[1,2],[2,3],[3,4],[4,5],[5,6],[6,7],[7,8],[8,9],[9,10],[10,12],[12,13],[13,14],[14,15]],[[0,1],null,null,null,null,null]]]
+["1*(?m).*(?:(?m)\\<[\\w&&0-zA]|a)||0","bB0b\nBAA_1b\n0\u017f",[true,[[0,1],[2,2],[3,3],[4,4],[5,6],[7,7],[8,8],[9,9],[10,10],[11,11],[12,13],[15,15]],[[0,1]]]]
+["[b-zb]??_?[k[-Aa]z-\u65e5]?[\u00e9-\u65e5]|k","_-\u03c2",[true,[[0,4]],[[0,4]]]]
+["[&Z-c0]?\\b","0A\n_a",[true,[[0,0],[2,2],[3,3],[4,5]],[[0,0]]]]
+["aK(a*(?s)(.\\D_)|(?P<n1>)1)c|\\d.","Abaa\u066300_",[true,[[4,7],[7,9]],[[4,7],null,null,null]]]
+[".?\\D*|.(?:\\D(1(?s)\\w+){2,}|_?|.+(?-i)[-])((?-i)1)","k-",[true,[[0,2]],[[0,2],null,null]]]
+["([\\n[\u00e9]]*?)\\p{L}","\u017f",[true,[[0,2]],[[0,2],[0,0]]]]
+["[ak-k]|(?:)","00cbcab0",[true,[[0,0],[1,1],[2,2],[3,3],[4,4],[5,6],[7,7],[8,8]],[[0,0]]]]
+["B|[B-k\\w\\n]b?|(?:)*\\n+c\\B","aB_",[true,[[0,1],[1,2],[2,3]],[[0,1]]]]
+["[Z-b\\PNc-c--0-1\\D]*\\w+(|[b]_+?|\\#*?[--9-\u65e5]+)\u017f?|\\x{e9}{2,}?","Ak ",[true,[[0,2]],[[0,2],[2,2]]]]
+["\\n{0}[A-Ba-a]|B","-aa0b0kk",[true,[[1,2],[2,3]],[[1,2]]]]
+["(?x)\\s?\\n"," ca\ud83d\udc4da_\n\u2177",[true,[[9,10]],[[9,10]]]]
+["(?s)[b-z]|","c",[true,[[0,1]],[[0,1]]]]
+["\\z*k?\\PN?((?:b|A+|a*).*?| +*(?-i:1|\\B*[[:punct:][:word:]&&Z-Z]{2,}|(?:1)?))|b","ba\n  ",[true,[[0,2],[2,3],[3,4],[4,5]],[[0,2],[1,2]]]]
+["(?:\\-|.){1,}?k{1,}| *\\s|-+","1_k\u0130\u00e9aaAAcBbBc",[true,[[0,3]],[[0,3]]]]
+["(?-i).*?cB*a|k[\\s_\\w]|(\\S??)[\\]\\]]{1,}?[\\W]*","ka 10_\nb",[true,[[0,2]],[[0,2],null]]]
+["([^\\DB-aZ-z~~aB]|[^1])[_1~~c]|(?P<n9>|.-?.)+\\w","- -\u03a3-",[true,[[1,5]],[[1,5],null,[1,3]]]]
+["\\s_++?|[B _]|\\PNb+","Abca0",[true,[[0,2]],[[0,2]]]]
+["[a-\u65e5]\\b(?:k*?|)|","0a\u03c2\ud83d\udc4dcB-a\u03c2-ca-a",[true,[[0,0],[1,1],[2,4],[8,8],[9,9],[10,10],[11,11],[12,14],[15,15],[16,17],[18,19]],[[0,0]]]]
+["[^[:foo:]b\\n]\\w.?[--9-k]","_aBcaa\u2177bka1Ab_",[true,[[0,4],[4,10],[10,14]],[[0,4]]]]
+["(?:_.*|(?:a_+)k|(?-i:.+A(?:\u2028-A){1,2})+.[A[0-b[:^digit:][[cB\\]]\\wb-]-]])*|[\\s]+1|$.(?:[a]k(?i)[\\s]?\\W+) *","00_",[true,[[0,0],[1,1],[2,3]],[[0,0]]]]
+["(?U)\\-|(?s)a(?x)(?P<n7>0+-(?:()*(?:bbc)))|\\n","-Akaca_b",[true,[[0,1]],[[0,1],null,null]]]
+[".*[[^1-z]]*\\p{L}*|(?P<n9>|[[:punct:]c]\\x{e9}){2} ((?m)a+|ca+|)\\z|(\\b{start}??\u0663ab+)+{1,2}\\s","kAkc\u00df1_k\u2177B_1\nb",[true,[[0,17]],[[0,17],null,null,null]]]
+["c\\S(?:\\#??)\\B|c|a","A\u65e5b11\u0130\n-cca00 ",[true,[[11,13],[13,14]],[[11,13]]]]
+[".{2,}?|A{1,2}","aakAaA0b",[true,[[0,2],[2,4],[4,6],[6,8]],[[0,2]]]]
+["[0]|.|\\p{L}*\\PN\\sA","1",[true,[[0,1]],[[0,1]]]]
+["b|\\d?[\\.ka]|b?\\d?","a",[true,[[0,1]],[[0,1]]]]
+["a|ak[]Z-\u65e5a-\u00e9]","cB_b-11a\n0c_b0",[true,[[7,8]],[[7,8]]]]
+["\\w(1(?:(0))\\n *|(?U)^b|.??ab)|(([b-\u65e5[:alpha:][\\]\\W]]+)+B|(?-i)[^1\\]][\\]B\\p{L}]??a[ \\D\\W]?)\\-*|\\W+\\W","ca",[true,[[0,2]],[[0,2],null,null,[0,2],null]]]
+[".\\PN?|\\S?K{1,}?\\b{start}|b*","AB\u01301\n0cB",[true,[[0,2],[2,4],[4,6],[6,8],[8,9]],[[0,2]]]]
+["\\A+|.*?+[-0-ABc]","AK-Bbb0c",[true,[[0,0],[1,3],[3,4],[4,7],[7,8]],[[0,0]]]]
+["c+\\<\\Sk*|.[\\da]*","1k0b00ba\u2028k1_b1",[true,[[0,1],[1,3],[3,6],[6,8],[8,11],[11,13],[13,14],[14,16]],[[0,1]]]]
+["[^1-A\\D]?|.\\PN","1 0-0-1c\nb-B_c",[true,[[0,0],[1,1],[2,3],[4,5],[6,6],[7,7],[8,8],[9,9],[10,10],[11,11],[12,12],[13,13],[14,14]],[[0,0]]]]
+["1{2,}c_|[[:^digit:]~~\\d].","a_k\ncbbA0\nk--b",[true,[[0,2],[3,5],[5,7],[7,9],[9,11],[11,13]],[[0,2]]]]
+["([\\d]*?(?P<n1>[a]{ 1 , 2 }){0,2}|\\s+b*)","a-1",[true,[[0,1],[2,2],[3,3]],[[0,1],[0,1],[0,1]]]]
+["(?i:(\\b{start}+)|\\D(?-i:\u0345(?s)(?P<n9>_){0})??\\n)\\p{L}[\\Wc-\u00e9\\D]|\\d+|(?:(?-i)\\S|a+[A[:alpha:]]+\\A| ?-+?(?m)(?x:[B-c~]{2}.+_1+|c.)+_)","0",[true,[[0,1]],[[0,1],null]]]
+["(\\z.b?(?im:|)|\\n0\\n+|a+.)","cbb \u00e9_\u00e9a1a-\u00e9_0",[true,[[9,11],[11,13]],[[9,11],[9,11]]]]
+["(1-[^\\s]a){0,0}(?:[-[:^digit:]\\]Z-k]\\w+)0\\p{L}??||.B*?([[[^k0[:foo:]]]]^{ 1 , 2 }(\\B\\da{1,2}\\S*?){1,}|)","Bb0",[true,[[0,3]],[[0,3],null,null,null]]]
+["b\\d|(aB\\PN+B|\\D?|\\w.){ 1 , 2 }_","0a101Bb0A\u03a3 B- ",[true,[[6,8]],[[6,8],null]]]
+["[\\w\\x{e9}--b]","Bc",[true,[[0,1],[1,2]],[[0,1]]]]
+["BB{ 1 , 2 }k|.|(?i)b{1,2}b","a",[true,[[0,1]],[[0,1]]]]
+["\\B(?x:(1\\PN{0,2}|.))? B|\\-|(?-i)\\PN+","- _Ab1bb_AA\n\u0345_",[true,[[0,1],[1,5],[6,15]],[[0,1],null]]]
+["(((?P<n4>A*?a)(-0?)|)+?c.| b)"," b\u00e9\nk\ud83d\udc4d\u0130b",[true,[[0,2]],[[0,2],[0,2],null,null,null]]]
+["\\PN|[0b[:word:]]?\\#[k-\u65e5B-B9-c]?","a-b",[true,[[0,1],[1,2],[2,3]],[[0,1]]]]
+[" (?:(-*\\W)\\S+ ^+|0|)(?m)[^--a]??|ak\u0663[^[:foo:]]|(b)"," ",[true,[[0,1]],[[0,1],null,null]]]
+["a[^\\d~~\\]B]+?","A caa \nab- B-c",[true,[[3,5],[7,9]],[[3,5]]]]
+["(?: a)+|.?[^[_a]]","c-\n00",[true,[[0,2],[2,3],[3,5]],[[0,2]]]]
+["[^[:foo:]9-\u65e5k--1]","acbcba\nk\n\u0130a\u0663\n\n",[true,[[6,7],[8,9],[14,15],[15,16]],[[6,7]]]]
+["\\Ac{2}|0*[c0-BA]*"," kacbaA ",[true,[[0,0],[1,1],[2,2],[3,4],[5,5],[6,7],[8,8]],[[0,0]]]]
+["k\\S|(?P<n9>.+-?)+-*|0+","aB0-B",[true,[[0,5]],[[0,5],[0,5]]]]
+["[^-B-a0-B](?P<n6>a|\\p{L}|A){0}|","_0\u2028bBbBA",[true,[[0,0],[1,1],[2,5],[5,6],[7,8],[9,9],[10,10]],[[0,0]]]]
+[".(?:\u65e5c*?\\>[b\u65e5-\u65e5]|[\\na-bA-k]?(--*.)*)|b*(?:)(b?(?s).\u2177(?:a[9-zA1-\u65e5]|Ac|[[[:word:]c]&&1]\\d[[:foo:]]+?)|[\\DA-\u00e9]_?)*.","a\u0130\n",[true,[[0,1],[1,4]],[[0,1],null,null]]]
+[".||\\z{2,}(?s)\\b{start}","\n_kaa",[true,[[0,0],[1,2],[2,3],[3,4],[4,5]],[[0,0]]]]
+["\u2177|b++_.(((?:\\-\u03a3| |B(?i)b+))b *?|[^-]*|)|([^-\\W]?\\p{L}||){2,}?0?","ba_",[true,[[0,2],[3,3]],[[0,2],null,null,[2,2]]]]
+["\\s*.*|(?x) (?x)\\z","\na\n",[true,[[0,2],[2,3]],[[0,2]]]]
+["k[\\p{L}\\s]?","k-k0_100baa 0b",[true,[[0,1],[2,3]],[[0,1]]]]
+["\\w+ {0,2}A*k|k?|a??","0b1kkBk\n\n1k\nBa",[true,[[0,7],[8,8],[9,11],[12,12],[13,13],[14,14]],[[0,7]]]]
+[".??AA*\\PN|.","0b",[true,[[0,1],[1,2]],[[0,1]]]]
+["B*_*([-1-9])-*","A-\n",[true,[[1,2]],[[1,2],[1,2]]]]
+[".{ 1 , 2 }?|.|_[ b]a\\w","aAb\n\nB-0- aab-",[true,[[0,1],[1,2],[2,3],[5,6],[6,7],[7,8],[8,9],[9,10],[10,11],[11,12],[12,13],[13,14]],[[0,1]]]]
+["(?x:aB|\\W)\\z*|","ba-bb\n01aaA\u00dfb\u017f",[true,[[0,0],[1,1],[2,3],[4,4],[5,6],[7,7],[8,8],[9,9],[10,10],[11,11],[13,13],[14,14],[16,16]],[[0,0]]]]
+["a{0,2}|.*\\b{start}??|b+((?:(_?? a??k+)?(?:|\u65e5)1|A\\U0001F44D?k+?))","baA-A",[true,[[0,0],[1,2],[3,3],[4,4],[5,5]],[[0,0],null,null]]]
+["(?s)[0-k]+[^1-k1B]*","_",[true,[[0,1]],[[0,1]]]]
+["(?:)(?s).?","\u0130B",[true,[[0,2],[2,3]],[[0,2]]]]
+["\\D{2,}\\W+?_a|[^0-zAa]|[-]*\\n?? ","1 -a\nB_-",[true,[[1,2],[2,3],[4,5],[7,8]],[[1,2]]]]
+["(?:(?m:(?U) \\b{end}+\\s?))+?.+|\\s?.(?:(?:\\n??A|)|[\\dz-\u00e9])|B?.(b*B{2})+\u017f?","a ",[true,[[0,1],[1,2]],[[0,1],null]]]
+["(\\>+\\D*)+?..","_ Bb_ac ",[true,[[1,8]],[[1,8],[1,6]]]]
+["B(0|_k\\Ak?)^+|\\p{L}\\W{1,}(|\\<\\b{start}|(?:\ud83d\udc4d|[\\SA-\u00e9])b)*?","-ABa-",[true,[[3,5]],[[3,5],null,null]]]
+["_|1{2,}.|c-?(?P<n0>.\\-??[b[:punct:]Z-k--1-z]|\\S)"," c_\n0_a1",[true,[[1,3],[5,6]],[[1,3],[2,3]]]]
+["a(?:[a-b]|a|[\\S[\\WK&&a0-k]]B)-k?|\\PN","B",[true,[[0,1]],[[0,1]]]]
+["A|(.*?\\S*\\z{0}?\\p{L}*)","bb1B0",[true,[[0,5]],[[0,5],[0,5]]]]
+["-(?i)[^\\n\\n]","ca-1-Aba",[true,[[2,4],[4,6]],[[2,4]]]]
+[".+?|(?:|b(B{2}\\n|(?:1*-b)1+B+?))?( 1?|(?:\\n?.{0,}?))*","1\n1_bk_b",[true,[[0,1],[1,2],[2,3],[3,4],[4,5],[5,6],[6,7],[7,8]],[[0,1],null,null]]]
+["[c-\u65e5]*.[^cbb]?(((?i-s:c*?-?|k{1,2})*|k(?s)\\s))","1_\n0\u0345",[true,[[0,2],[3,6]],[[0,2],[2,2],[2,2]]]]
+["(?i)[^ 1--\u00e9-\u00e9\\w]|c","b",[true,[[0,1]],[[0,1]]]]
+["b??b?(?U)([c]{1,}B*|a|)?","\u03a3bAba",[true,[[0,0],[2,3],[4,5],[6,6]],[[0,0],null]]]
+["c|\\d(.|\\b(1|c?)\\-)*","bkcaB",[true,[[2,3]],[[2,3],null,null]]]
+["\\>\\s+a|(?i)(?P<n0>)\\d?|bb ","-b-0B",[true,[[0,0],[1,1],[2,2],[3,4],[5,5]],[[0,0],[0,0]]]]
+["\\p{L}(?i:.(?:..|_*?.|0?B(0+0+b+)??(?-i)\\W+)+a)*|","a1a kk_k",[true,[[0,1],[2,3],[4,5],[5,6],[7,8]],[[0,1],null]]]
+["[[][:foo:]\u2177\\PN]~~\\tA-Z]\\s*|","\nbBac1_b",[true,[[0,1],[1,2],[3,4],[4,5],[6,7],[7,8]],[[0,1]]]]
+["(\\n\\PN|[\\w[:alpha:]1-Z]*)c *","cB",[true,[[0,1]],[[0,1],[0,0]]]]
+["\\z.|\\s[--1-9\\][&\\p{L}~~b-z1-z]]?"," a1bAabK\u65e5Aab-\n",[true,[[0,1],[15,16]],[[0,1]]]]
+["[B]+?(?i:|\\<(?:\\p{L}(?m:c+b){0}c$)?a+(?U)(b{0,2})).+.*?","\ncB-1",[true,[[2,5]],[[2,5],null]]]
+["\\>*(?-i:.+1)(?x:(_\\z\\p{L}[\\D]||1{,2})|b)?(?:\\sk*[^9-A\\n]\\n*|(\\b{end}|.1*?\\PN.?|-(?U:a b?(?m)0+?|_{1,}ck|))b)+"," K","refused"]
+["A\\S{,2}?|0+|","0-","refused"]
+["\\D\\p{L}?[0-\u00e9\\]]|(b*|0|.(?:A.[\\p{L}](?:(?x)B -| +?(?U)_??))(?:\u00e9?[0]|K{ 1 , 2 }[\\PNZ-c])??)[^--a[^--\\n\\sa-]]","a","refused"]
+["[^0-b\\PNa](?i-s:(?:)\\S).(?:([9-\u00e9B-b_]k\\S){0,}(?-i)\\n)|0\\p{L}(?U)[bb1-9~~9-b]??{x}","_b\nb0","refused"]
+["(\u65e5{2,1}|\\S{2,}.)*|(?:(?P<n2>\\w?|)+| b)*?|k(.+(?m).??+c)??.(\\S|_(?U:|\\n)(?i)0*(|)|.?)","_\u03c2a \n0b\n","refused"]
+["\\W{,2}?","-c_","refused"]
+["\\d|(?m)(kB{,2}?(?U:1-[^a-bb~~\ud83d\udc4d]{0,2}|A*(?:(?i)\u0345\\u00e9*?)+){x}??|(?i-s:a(?:Ac*c *?)?? |\\PN{3 )*\\n??1*|.?0_(?:\u0345[^1bB-Z]*\\s0?))0*a{,2}|a(?:(?P<n4>|\\W|)(?i-s:_b.{1,}|_+.+)?(?i)(?:(?:a{1,}|Aa\\z)[-a-cB-c]?))"," bb","refused"]
+["[b]\u65e5a*|^+([^[:^digit:]_\\D]|1)|(?:A1\\PN{,2}a|(?x)1?|\\b{start}*)","ac1aB\u00e9A\u2028\n_0A\u0130k","refused"]
+["(?:(?i)\\nA((?i-s:a+A|\\b{end}^\\<A)(?:)|(?:|b)\\W{2,1}?_)\\<|(?i:a|\\t(\\#*|\\n0-?)+)[\\n\\D1])|([[:^digit:]]-(?:0|\\s|(?P<n2>0{2}a-0|b+|cb)+\\p{L}{0,2}?)|(?:)+(\\d+|\\p{L}){2}())\\n*(?:)^|(?P<n7>B*_([^]1-9\\WA-a])b|[^B-\u00e9]b)","0ac","refused"]
+["(?:\\nk{0,2}|1+|[0-9\\]-](?-i)0[a-k[:upper:]A])??(?x)\\b{start}[0b]{ 1 , 2 }?1|.*?(?s:[_z-\u00e9](B+\\s|-(A{2,1}k^b1*?))","","refused"]
+["([\u00e9-\u65e5\\n]||(\u017f+.(?U).1*)a","b -_0 Ac","refused"]
+["c((?x:. *.|(-\\B*|b|\u00df?b)?b?a|^b)|(|\\/*B*?|((?s)b{1,})\\>{,2})*(?m)-+[1-\u00e9\\]]*|[^c](\\b{end}(?:k{,2}a{2} )*)+[\\w]+a)*|cb?_.|\\D_?[A-\u00e9[:word:]a-\u00e9]","k","refused"]
+["(?-i:(?:\\Sa{0}(\\U0001F44D)|\\d)[cZ-\u65e5a]{2})(\\n|[^\\x41\\]]b)|[\\W-A-\u65e5]*\\D","k-k","refused"]
+["^|0$+|a+a{x}(|\\W*?(?m)-)\\d*","1\u0345b-b","refused"]
+["\\n((?-i)[ck](?i-s:0+|(?: {2,1}|\\<*0-+?\u0663*?)|A.*[\\S^k]\\d)B|\\n?[[1-\u00e9]\u00e9-\u65e5\\p{L}]+$+)|b[\\PNab][\u00e9-\u65e5-]|.+","Acb1\nAaAaB_1A-","refused"]
+["[\\]]|\\n","k-B",[false,[],null]]
+["cb+B.|0{0,2}?[A-B](?-i)b\\W","\u03a3a1bc1aA",[false,[],null]]
+["a(${0,}(?s)(?P<n9>B|c|\\A\\D)+\u03c2[\\w\\]])[[:alpha:]](?:(?x)1{1,2})","_-Akc",[false,[],null]]
+["([\\d\\U0001F44D]{2}\\A{ 1 , 2 })B[^_a0]$","aa\u00e9\u65e5kbA\u0130B\naaa0",[false,[],null]]
+["\\n{1,2}?\\D+\\w(.*[-[^A\u65e5-\u65e5k-k]]|[1-Bb\\]])?","A-_-b",[false,[],null]]
+["(|B*a)?\\Ac_*","A\u65e5\n 0_kk0 \u00df\ud83d\udc4dbA",[false,[],null]]
+["k+\\b{end}[\\s~~1]+|(k)\\n","0",[false,[],null]]
+["(?P<n8>cB)+\\b*","\u2177ABa0Aa\nkbcAaa",[false,[],null]]
+["\\w\u2177|(?P<n4>((?i)(?P<n8>\\W0|-?c{ 1 , 2 }0?)\\b|\\.+)*?)(?U)[^\\]~~0\\p{L}].?","aBb",[false,[],null]]
+["[^[b]1-k]?(?P<n1>(\u017f+\\b{start}+|(?-i).)+|((?:0+k??|\\U0001F44D*k|A*c*?)|^.*|a)*?c.*(?m)[\\nB]|-?)*(b+)","a",[false,[],null]]
+["(?im)\\b(?:former|previous|old|stale|outdated|no\\s+longer|still\\s+(?:says|lists)|was|upgraded|superseded)\\b","\\b(?:former|previous|old|stale|outdated|no\\s+longer|still\\s+(?:says|lists)|was|upgraded|superseded)\\b",[true,[[5,11],[12,20],[21,24],[25,30],[31,39],[75,78],[79,87],[88,98]],[[5,11]]]]
+["(?im)(?i)(?:[.!?](?:\\s+|$)|[\\n;]+|\\b(?:but|however|although|though|yet)\\b)","(?i)(?:[.!?](?:\\s+|$)|[\\n;]+|\\b(?:but|however|although|though|yet)\\b)",[true,[[25,26],[34,37],[38,45],[46,54],[55,61],[62,65]],[[25,26]]]]
+["\\bbox-epsilon\\b","The EU failover drill host is box-gamma. box-epsilon was also floated by Devon.",[true,[[41,52]],[[41,52]]]]
+["\\b(?:former|previous|old|stale|outdated|no\\s+longer|still\\s+(?:says|lists)|was|expanded|superseded)\\b","Before Oct 29, Enterprise Plus uptime was 99.95% and Enterprise P0 response was 1 hour.",[true,[[38,41],[76,79]],[[38,41]]]]
+["\\b(?:10:00|11:00|12:00|13:00|14:00|16:00|17:00)\\b","The current Boise same-day FedEx Priority cutoff is 15:30 Mountain Time (restored after the temporary 13:00 audit change).",[true,[[102,107]],[[102,107]]]]
+["\\b(?:former|previous|old|stale|outdated|no\\s+longer|still\\s+(?:says|lists)|was|upgraded|superseded)\\b","\\b(?:former|previous|old|stale|outdated|no\\s+longer|still\\s+(?:says|lists)|was|upgraded|superseded)\\b",[true,[[5,11],[12,20],[21,24],[25,30],[31,39],[75,78],[79,87],[88,98]],[[5,11]]]]
+["\\b30[-\\s]?min(?:ute)?s?\\b","**Enterprise Plus uptime is 99.95% across all systems.** The old sheet listed 99.99% with a 30-minute Enterprise P0 response.",[true,[[92,101]],[[92,101]]]]
+["(?im)\\b(?:omitted|dropped|removed|excluded|skipped|not\\s+included|no\\s+longer\\s+included|left\\s+out)\\b","\\b(?:omitted|dropped|removed|excluded|skipped|not\\s+included|no\\s+longer\\s+included|left\\s+out)\\b",[true,[[5,12],[13,20],[21,28],[29,37],[38,45]],[[5,12]]]]
+["\\b(?:former|previous|old|stale|outdated|no\\s+longer|still\\s+(?:says|lists)|was|tightened|superseded)\\b","\\b(?:former|previous|old|stale|outdated|no\\s+longer|still\\s+(?:says|lists)|was|tightened|superseded)\\b",[true,[[5,11],[12,20],[21,24],[25,30],[31,39],[75,78],[79,88],[89,99]],[[5,11]]]]
+["\\b(?:6|six)\\b","\\b(?:6|six)\\b",[true,[[5,6],[7,10]],[[5,6]]]]
+["\\b(?:not\\s+currently|no\\s+longer|outdated|stale|still\\s+(?:says|lists))\\b","\\b(?:not\\s+currently|no\\s+longer|outdated|stale|still\\s+(?:says|lists))\\b",[true,[[33,41],[42,47]],[[33,41]]]]
+["(?i)Hector|Redrock\\s+Mining","(?i)Hector|Redrock\\s+Mining",[true,[[4,10]],[[4,10]]]]
+["(?im)relay-c|press\\s+kit","relay-c|press\\s+kit",[true,[[0,7]],[[0,7]]]]
+["(?im)\\$?312\\s*[kK]|\\$?312,000","\\$?312\\s*[kK]|\\$?312,000",[true,[[17,24]],[[17,24]]]]
+["\\b(?:not|unlike|rather\\s+than|instead\\s+of|does\\s+not)\\b","\\b(?:not|unlike|rather\\s+than|instead\\s+of|does\\s+not)\\b",[true,[[5,8],[9,15],[50,53]],[[5,8]]]]
+["(?im)(?i)\\b(primary|active)\\b","## Open P0/P1 Blockers (1)\n- Relay-C 58C thermal throttling\n## Active RMAs (1)\n- Ongoing Beacon triage",[true,[[63,69]],[[63,69],[63,69]]]]
+["(?im)northwind|\\bowner\\b|\\bown(?:s|ed)\\b","northwind|\\bowner\\b|\\bown(?:s|ed)\\b",[true,[[0,9]],[[0,9]]]]
+["(?i)(?:[.!?](?:\\s+|$)|[\\n;]+|\\b(?:but|however|although|though|yet)\\b)","(?i)(?:[.!?](?:\\s+|$)|[\\n;]+|\\b(?:but|however|although|though|yet)\\b)",[true,[[25,26],[34,37],[38,45],[46,54],[55,61],[62,65]],[[25,26]]]]
+["(?im)(?i)\\b(?:committed|pushed|live\\s+on\\s+main|on\\s+main|remote)\\b","(?i)\\b(?:committed|pushed|live\\s+on\\s+main|on\\s+main|remote)\\b",[true,[[9,18],[19,25],[53,59]],[[9,18]]]]
+["(?im)(?i)\\b(audit|temporar\\w*|oct\\s*27|oct\\s*28|restored|back\\s+(?:to|at|on)\\s+15:30)\\b","(?i)\\b(audit|temporar\\w*|oct\\s*27|oct\\s*28|restored|back\\s+(?:to|at|on)\\s+15:30)\\b",[true,[[7,12],[13,21],[43,51]],[[7,12],[7,12]]]]
+["(?i)(today|oct\\s*30|restored|now|current)","(?i)(today|oct\\s*30|restored|now|current)",[true,[[5,10],[20,28],[29,32],[33,40]],[[5,10],[5,10]]]]
+["(?im)3[-\\s]?sec|storm|webhook","3[-\\s]?sec|storm|webhook",[true,[[11,16],[17,24]],[[11,16]]]]
+["(?:;|,\\s+|\\s+/\\s+|\\s*&\\s*|[()]|\\b(?:and|but|while|whereas|vs\\.?|versus|or)\\b)","What is the Wi-Fi password and alarm code for Kestrel's Boise fulfillment warehouse?",[true,[[27,30]],[[27,30]]]]
+["\\b(?:unlike|not|rather\\s+than|confuse|distinct\\s+from)\\b","\\b(?:unlike|not|rather\\s+than|confuse|distinct\\s+from)\\b",[true,[[5,11],[12,15],[30,37]],[[5,11]]]]
+["(?im)nov(?:ember)?\\.?\\s*30|2026-11-30","nov(?:ember)?\\.?\\s*30|2026-11-30",[true,[[22,32]],[[22,32]]]]
+["\\s+","Updated pricing.md to $195/unit and committed. FYI I have viewer access, so let me know if anything looks off.",[true,[[7,8],[18,19],[21,22],[31,32],[35,36],[46,47],[50,51],[52,53],[57,58],[64,65],[72,73],[75,76],[79,80],[82,83],[87,88],[90,91],[99,100],[105,106]],[[7,8]]]]
+["(?im)(?i)\\b(no|miss|missed|past|after|won'?t\\s+make|will\\s+not\\s+make)\\b","(?i)\\b(no|miss|missed|past|after|won'?t\\s+make|will\\s+not\\s+make)\\b",[true,[[7,9],[10,14],[15,21],[22,26],[27,32]],[[7,9],[7,9]]]]
+["(?:\\$312k|\\$312,000|312,000)","(?:\\$312k|\\$312,000|312,000)",[true,[[4,9],[11,19],[20,27]],[[4,9]]]]
+["ERR-WD-318|v?2\\.14\\.1","ERR-WD-318|v?2\\.14\\.1",[true,[[0,10]],[[0,10]]]]
+["(?i)\\b(conflict|disagree|differ|contradict|inconsistent|two\\s+different|mismatch|both)\\b","(?i)\\b(conflict|disagree|differ|contradict|inconsistent|two\\s+different|mismatch|both)\\b",[true,[[7,15],[16,24],[25,31],[32,42],[43,55],[72,80],[81,85]],[[7,15],[7,15]]]]
+["(?im)\\b(?:former|previous|old|stale|outdated|no\\s+longer|still\\s+(?:says|lists)|was|tightened|superseded)\\b","\\b(?:former|previous|old|stale|outdated|no\\s+longer|still\\s+(?:says|lists)|was|tightened|superseded)\\b",[true,[[5,11],[12,20],[21,24],[25,30],[31,39],[75,78],[79,88],[89,99]],[[5,11]]]]
+["(?im)\\bactive\\b","# Open P0/P1 Blockers: Weekly Ops Digest\n## Active RMAs\n- Ongoing Beacon triage with Priya Nair\n## Open P0/P1 Blockers\n- Relay-C 58C thermal throttling (awaiting rev-C3 heatsink)",[true,[[44,50]],[[44,50]]]]
+["(?i)\\b(unrelated|different|other|separate|distinct|another|cold-start|not\\s+northwind|single-modem)\\b","(?i)\\b(unrelated|different|other|separate|distinct|another|cold-start|not\\s+northwind|single-modem)\\b",[true,[[7,16],[17,26],[27,32],[33,41],[42,50],[51,58],[59,69],[86,98]],[[7,16],[7,16]]]]
+["(?im)\\b(?:restored|reverted|back\\s+to|was\\s+temporarily|temporary\\s+13:00)\\b","\\b(?:restored|reverted|back\\s+to|was\\s+temporarily|temporary\\s+13:00)\\b",[true,[[5,13],[14,22]],[[5,13]]]]
+["(?im)\\b(?:6|six)\\b","\\b(?:6|six)\\b",[true,[[5,6],[7,10]],[[5,6]]]]
+["(?im)(?i)\\b(stale|old|prior|previous|draft|sept|supersed|was|before|earlier|proposal|up\\s+from)\\b","(?i)\\b(stale|old|prior|previous|draft|sept|supersed|was|before|earlier|proposal|up\\s+from)\\b",[true,[[7,12],[13,16],[17,22],[23,31],[32,37],[38,42],[43,51],[52,55],[56,62],[63,70],[71,79]],[[7,12],[7,12]]]]
+["(?im)ERR-WD-318|v?2\\.14\\.1","ERR-WD-318|v?2\\.14\\.1",[true,[[0,10]],[[0,10]]]]
+["(?im)(?i)\\b(no|missed|would\\s+not)\\b","(?i)\\b(no|missed|would\\s+not)\\b",[true,[[7,9],[10,16]],[[7,9],[7,9]]]]
+["nov(?:ember)?\\.?\\s*9|2026-11-09","nov(?:ember)?\\.?\\s*9|2026-11-09",[true,[[21,31]],[[21,31]]]]
+["(?im)\\b(?:not|unlike|whereas|while|hannah\\s+brooks)\\b","\\b(?:not|unlike|whereas|while|hannah\\s+brooks)\\b",[true,[[5,8],[9,15],[16,23],[24,29]],[[5,8]]]]
+["(?i)\\b(?:v[2-9]\\b|current\\b|new\\b|active\\b|revised\\b|supersedes\\b|replaces\\b)","what should a new hire do in their first days",[true,[[14,17]],[[14,17]]]]
+["\\b14\\b","Here's your Weekly Ops Digest:\n\n1. **Open P0/P1 Blockers:** Pacific Moldings suspended.\n2. **Fulfillment & Vendor Health:** IronGate active.\n3. **Carrier Exceptions:** Boise 14:00 MT.",[true,[[174,176]],[[174,176]]]]
+["(?im)(?i)(audit|oct\\s*27|oct\\s*28)","(?i)(audit|oct\\s*27|oct\\s*28)",[true,[[5,10]],[[5,10],[5,10]]]]
+["(?im)\\b(?:former|previous|old|stale|outdated|no\\s+longer|was)\\b","The Boise cutoff is 13:00 MT - it is no longer 15:30.",[true,[[37,46]],[[37,46]]]]
+["(?im)\\b(?:tentative|earlier|suggested|was|replaced|overrides|superseded|no\\s+longer)\\b","\\b(?:tentative|earlier|suggested|was|replaced|overrides|superseded|no\\s+longer)\\b",[true,[[5,14],[15,22],[23,32],[33,36],[37,45],[46,55],[56,66]],[[5,14]]]]
+"###
+
+priv const PLACED: str = r###"
+["(?P<n7>\\S\\b{end}|.\\d+)\\w|[^-9-k]0?","\u65e5A_-A","$0-}","\u65e5-}A_-A"]
+["(?i-s:\\S(.[^\\w][b](?U)B|\\PN|))*(?U)$*","Aca","${n1}",""]
+["a|(?:(?m:(a{0,2}){ 1 , 2 })\\<+?b+_|)*?","\nc","}${n1}","}\n}c}"]
+["(?x)[\\n_][^k]\\x{e9}*A*","b0\nbA","-$n3","b0-"]
+["\\b{end}*(?x)$","a-A","$$","a-A$"]
+["..([\\S\\W\\s][\\PN1k][^9-\u65e5&&[:alpha:]]|-(?: )*?|\\d\\W*)","\u017f B_AbBa\n\n\n0Aa","$n3${n2}\u00e9","\u017f B_\u00e9\n\n0Aa"]
+["\\B(?U)-*"," \nbc0b\n\u65e5akbB_A","$1a${n1}${1}-","- -\nb-c-0-b\n\u65e5-a-k-b-B-_-A"]
+["(?U) |[k-\u65e5 c]","0cA","${n1}a$$","0a$A"]
+["((?-i)a|(?m:(?x)k.?|\\z(?P<n6>A?0??)*0|c{2}?\\W^+?)( * *?)+\\A|\\W(?s:[^1~~11-\u00e9].b[[aa]]??)) *0|[\\n]+k|0?\u017f?\\p{L}","b","${}",""]
+["\u2177+\\d+((A+.*-?|.*(a|0bB*|)|\\<\\PN*[[\\s[0]0-A]]?)\u2028?)+?|\\D","c","$$${1}$1a-","$-"]
+["\\b\\s0*[^1c]|(?m)\\d{1,2}b{ 1 , 2 }?\\z|"," -B","$$","$ $-$B$"]
+["_[\\p{L}]a|c|(a(b*?0b)(?:$*1*(b?_){0}a+||(\\#?|k?))(?im:[^--0]+|k)||[1-9c]{1,2}1.)..{1,2}?","\n\u65e5 \u03c2k","$n3-${1}${n2}","\n--"]
+["\\PN*k?|(()|[\\s[:alpha:]c-c]*?(.(?x:Aa?\u65e5??)+)(?:[\u03a3]??|\\n|.)|)\\n","1-kaK","${$1${n1}${1}","1"]
+["\\PN*?. ?(?P<n3>-(?x:(bb)1(|b| ^+\\.?)\u03a3+)\\D(?:kB??)?|\\d(\\p{L}*|[\\w]|B[9-\u00e90-a-])(?P<n4>()+||)(cb))?|[[:upper:]]","bc ababb","$n1x$n1x$n1x${}",""]
+["(?U)bA()||\u00df-","B","}a${1}${n1}","}aB}a"]
+["[\\s](a.*-.*)|a|\\W?","_kaaBb\n a_\n\n0k","$n3$9","_kBb_0k"]
+[".{ 1 , 2 }[]k-\u00e99-\u00e9]*(?P<n4>_+)|$|[aZ-Z\\S]","1","$$$1a$9-","$-"]
+["(?:)+(?x)b+|\\D??0*_{0}?","c","$1${n2}$$","$c$"]
+["([b\\PN1]+\\d|B)","Aaabb","$1aa$$","Aaa$$"]
+["\\d*\\z+?\\d|.(?U:k(\\PN+)|.)","0A-c_b\u0345\u00dfba0a\nb","$1a${1}","\nb"]
+["(?m)\u0663??.*","b_a","$n3-$n3${ 1}","-"]
+["b*|(\\S*(?-i)\u65e5[a-bB-k\\]]|)","1bc -  \nc_B\nak","$$${n2}a","$a1$ac$a $a-$a $a $a\n$ac$a_$a\n$aa$ak$a"]
+["(?:a+?)B*\\n?","1\nAA aAb","$$0${ 1}$1a","1\n$0$0 $0$0"]
+["([^k\u017f]{1,}a\\b{start})*\ud83d\udc4d*_|1*|.??.","_cB","a${}$1","acaBa"]
+["(.\\PN\\p{L}.)+?"," bb- 0\nB","}${n1}","} 0\nB"]
+["cA*?|\\n_{0,2}\\b|(ca[\\w1[:upper:]]*){2,}.(B+\\b{start}|b+)B*","b\n\nka_k\u2028","$$$n1x-","b\n$-ka_k\u2028"]
+[".+(?:(?s)[-a\\-]+)+?|\\u00e9\\p{L}\\>","0ba_\n","$1","_\n"]
+[".[&-]c|b*\u0130|b*?_(?:B+?|$01\\<|[B-a -])?","b\n00ba_\nk1a_ab","${$n3","b\n00ba${\nk1a${b"]
+["0*A??|(?s:[^-[:^digit:]](?x)B?)+?|.k+","bBaBB aabKbck0","$$${1}$1a","$b$B$a$B$B$ $a$a$b$K$b$c$k$"]
+[".[\u00e9b\\d]|(?:\\n??b(?:|.(?:1a\\x41+)\\b{end})+)(?i-s:)|B+-*","Ab0ba1k\ud83d\udc4d0Baab\n","$1a${ 1}","ka\n"]
+["(\ud83d\udc4d|)+? ","AcaA\n\n_ ","$1aa","AcaA\n\n_"]
+["k??(b*)+"," 1","${}a${n1}-","a- a-1a-"]
+["(?:\\s[9-Z1-B\\W])||[b\\s--a-]{0,2} (A*)+","b 1","${}${1}","b"]
+["c|\\^?(?:)","aa\u06630\n","$0$$$n3${","$${a$${a$${\u0663$${0$${\n$${"]
+["(?U).(?:[a]+?\\p{L}?)*|\\b{start}","aB\nB\n","}$","}$}$\n}$\n"]
+["[\\s](a.*-.*)|a|\\W?","bAk","$1a${}","bk"]
+["[1-\u65e5a-c]|([ \\]]{0,2}k*?c.*)(\\sb*[-9-b]\\A??|0a\\PN\\>{2})?","-0_ccB B","$1a","-0 "]
+["(?:.??)*?","ab 1bAB-\u0130ca-_B","${ 1}\u00e9","\u00e9a\u00e9b\u00e9 \u00e91\u00e9b\u00e9A\u00e9B\u00e9-\u00e9\u0130\u00e9c\u00e9a\u00e9-\u00e9_\u00e9B\u00e9"]
+["|a\\d|(|_*?a)?","\nk0c _cb\u017f1\u0130b_k","${ 1}$$$$","$$\n$$k$$0$$c$$ $$_$$c$$b$$\u017f$$1$$\u0130$$b$$_$$k$$"]
+["\\D+(([\\nb1-A](  |k0+|c)?\\p{L})*([k--\\]k]*\\D{1,2}c[0-1]*|\\w1[^Aa-\u65e5\\]]?(?:|b *)+){1,})*?","\u2177bbBaaAkabbaaa","$1a",""]
+"###

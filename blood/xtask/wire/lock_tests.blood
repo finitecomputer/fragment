@@ -1,0 +1,333 @@
+/// The wire lock's rules, cell by cell (lock.blood's table), and its
+/// retirements.
+namespace fragment.xtask.wire.lock
+
+/// Master's facts: a shape each way, enums each way, an open union, a
+/// closed shape each way, bounds and defaults each way, and a flattened
+/// union each way.
+priv const BASE: str = "route a.get GET /api/a
+route a.get accepts session
+route a.get path a.get.path
+route a.get query a.get.query
+route a.get response A
+type a.get.path in object
+field a.get.path.name required string
+type a.get.query in object
+route a.put PUT /api/a
+route a.put request B
+type A out object
+field A.x required string
+field A.o optional string
+type B in object
+field B.x required string
+field B.o optional string
+type C both object
+field C.x required string
+field C.o optional string
+type EO out enum
+value EO one
+type EI in enum
+value EI one
+type EB both enum
+value EB one
+type UO out union(type) open
+value UO one
+type UO.one out object
+field UO.one.type required \"one\"
+type K out object closed
+field K.x required string
+type KI in object closed
+field KI.x required string
+type KO in object
+field KO.x required string
+field A.z optional string|null
+field B.z optional string|null
+field A.r required X
+type O out object
+field O.* optional string
+type BO out object
+field BO.s optional string
+bound BO.s length 0..=64
+bound BO.s pattern ^[a-z]+$
+bound BO.s format date-time
+field BO.t optional string
+field BO.l optional array<string>
+bound BO.l items 0..=10
+bound BO.l unique
+field BO.n required integer
+bound BO.n range u32
+field BO.k optional integer
+bound BO.k multiple 2
+field BO.d optional string
+bound BO.d default \"x\"
+field BO.m optional map<string>
+bound BO.m props 0..=5
+type BI in object
+field BI.s optional string
+bound BI.s length 0..=64
+bound BI.s pattern ^[a-z]+$
+bound BI.s format date-time
+field BI.t optional string
+field BI.l optional array<string>
+bound BI.l items 0..=10
+bound BI.l unique
+field BI.n required integer
+bound BI.n range u32
+field BI.k optional integer
+bound BI.k multiple 2
+field BI.d optional string
+bound BI.d default \"x\"
+field BI.r required string
+bound BI.r default \"y\"
+field BI.m optional map<string>
+bound BI.m props 0..=5
+type BB both object
+field BB.n required integer
+bound BB.n range u32
+type F out object
+field F.id required string
+branches F anyOf
+value F #0
+value F #1
+type F.#0 out object
+field F.#0.extra required string
+type F.#1 out object
+field F.#1.extra required boolean
+type FI in object
+branches FI anyOf
+value FI #0
+type FI.#0 in object
+field FI.#0.extra required string
+"
+
+/// What a change to master's facts breaks: `edits` are (master's line,
+/// its replacement; `None` drops it), `added` new lines.
+priv fn check(edits: [(str, Option<str>)], added: [str], waived: [str]) -> Vec<Breach> {
+    let head: Vec<str> = BASE.lines()
+    for (from, to) in edits {
+        assert seq.has(head, from) // {from} is master's
+        let left: Vec<str> = []
+        for l in head {
+            if l != from { left.push(l.clone()) } else if to is .Some(to) { left.push(to.clone()) }
+        }
+        head = left
+    }
+    let head = seq.joined(head, added)
+    breaches(read(BASE), read(std.text.join(head, "\n")), sorted.Set.of(waived.to_vec()))
+}
+
+fn read(text: str) -> Facts {
+    base.sure(try parse(text), "a lock")
+}
+
+fn facts_of(found: [Breach]) -> Vec<str> {
+    seq.map(found, { b => b.fact.clone() })
+}
+
+priv fn passes(edits: [(str, Option<str>)], added: [str]) {
+    let found = check(edits, added, [])
+    assert facts_of(found) == Vec<str>.new() // {edits:?} {added:?} should pass: {found:?}
+}
+
+/// It fails, naming exactly this fact.
+priv fn fails(edits: [(str, Option<str>)], added: [str], fact: str) {
+    let found = check(edits, added, [])
+    assert facts_of(found) == [fact.clone()] // {edits:?} {added:?}: {found:?}
+    assert !found[0].why.is_empty()
+}
+
+test "what an older client does not feel passes" {
+    passes([], [])
+    passes([], ["route b.get GET /api/b", "route b.get response A"])
+    for t in ["A", "B", "C"] {
+        passes([], ["field $t.n optional string"])
+    }
+    passes([], ["field A.n required string"])
+    passes([("field A.o optional string", .Some("field A.o required string"))], [])
+    passes([("field B.x required string", .Some("field B.x optional string"))], [])
+    passes([], ["value UO two", "type UO.two out object"])
+    passes([], ["value EI two"])
+    passes([], ["field KI.n optional string"])
+    // the cell takes what it refused
+    passes([("type KI in object closed", .Some("type KI in object"))], [])
+    passes([("type EI in enum", .Some("type EI in enum open"))], [])
+    // another credential
+    passes([], ["route a.get accepts nip98"])
+    // a route's first query parameter, left out by every older client
+    passes([], ["field a.get.query.q optional string"])
+}
+
+/// Bytes a route takes or answers (the finite.computer move's part upload
+/// and stage zip: `route <op> takes|bytes <media>`) hold as any shape: a
+/// route that stops taking or answering them, or takes or answers another
+/// media type, or starts to, breaks an older client (FIN-469).
+test "bytes a route takes or answers hold" {
+    for slot in ["takes", "bytes"] {
+        let fact = "route a.get $slot application/zip"
+        let held = "$BASE$fact\n"
+        assert between_locks(held, held).is_empty() // {slot}: the same is no breach
+        assert between_locks(held, BASE) == [fact.clone()] // {slot}: gone
+        assert between_locks(held, "${BASE}route a.get $slot application/octet-stream\n") == [fact.clone()] // {slot}: another media type
+        // and one master's route did not have
+        assert between_locks(BASE, held) == [fact.clone()] // {slot}: new
+    }
+}
+
+/// The facts of `was` that `now` breaks.
+priv fn between_locks(was: str, now: str) -> Vec<str> {
+    facts_of(breaches(read(was), read(now), sorted.Set.new()))
+}
+
+test "what an older client feels fails naming the fact" {
+    // a new required field, and optional → required, where a client writes it
+    fails([], ["field B.n required string"], "field B.n required string")
+    fails([], ["field C.n required string"], "field C.n required string")
+    fails([("field B.o optional string", .Some("field B.o required string"))], [], "field B.o optional string")
+    fails([("field C.o optional string", .Some("field C.o required string"))], [], "field C.o optional string")
+    // required → optional where a client reads it
+    fails([("field A.x required string", .Some("field A.x optional string"))], [], "field A.x required string")
+    fails([("field C.x required string", .Some("field C.x optional string"))], [], "field C.x required string")
+    // a field gone or renamed, or of another type, whoever writes it
+    for t in ["A", "B", "C"] {
+        fails([("field $t.x required string", .None)], [], "field $t.x required string")
+        fails([("field $t.o optional string", .Some("field $t.p optional string"))], [], "field $t.o optional string")
+        fails([("field $t.o optional string", .Some("field $t.o optional integer"))], [], "field $t.o optional string")
+    }
+    // a new value of a closed enum a client reads
+    fails([], ["value EO two"], "value EO two")
+    fails([], ["value EB two"], "value EB two")
+    // a value or variant gone
+    for t in ["EO", "EI", "EB", "UO"] {
+        fails([("value $t one", .None)], [], "value $t one")
+    }
+    // a route gone, moved, or answering another shape
+    fails([("route a.get GET /api/a", .None)], [], "route a.get GET /api/a")
+    fails([("route a.get GET /api/a", .Some("route a.get GET /api/b"))], [], "route a.get GET /api/a")
+    fails([("route a.get response A", .Some("route a.get response C"))], [], "route a.get response A")
+    fails([], ["route a.get request B"], "route a.get request B")
+    // a new field of a closed shape a client reads
+    fails([], ["field K.n optional string"], "field K.n optional string")
+    // a credential an older client sends
+    fails([("route a.get accepts session", .None)], [], "route a.get accepts session")
+    // another component
+    fails([("field A.r required X", .Some("field A.r required Y"))], [], "field A.r required X")
+    // a path's parameter of another type, its route's template the same
+    fails([("field a.get.path.name required string", .Some("field a.get.path.name required integer"))], [], "field a.get.path.name required string")
+    // a query parameter an older client does not send
+    fails([], ["field a.get.query.q required string"], "field a.get.query.q required string")
+    // a shape that refuses what it took, or opens where a client reads it closed
+    fails([("type KO in object", .Some("type KO in object closed"))], [], "type KO in object closed")
+    fails([("type EO out enum", .Some("type EO out enum open"))], [], "type EO out enum open")
+    // a shape of another kind
+    fails([("type EO out enum", .Some("type EO out object"))], [], "type EO out enum")
+    // a union's tag its readers may no longer find
+    fails([("field UO.one.type required \"one\"", .Some("field UO.one.type optional \"one\""))], [], "field UO.one.type required \"one\"")
+}
+
+/// A bound's pass and fail cells: narrower where the cell reads it fails,
+/// wider where a client reads it fails, either way where both do.
+test "bounds hold by who reads them" {
+    let (bo, bi) = ("bound BO.n range u32", "bound BI.n range u32")
+    passes([(bo.clone(), .Some("bound BO.n range u16"))], [])
+    fails([(bo.clone(), .Some("bound BO.n range u64"))], [], bo)
+    fails([(bo.clone(), .Some("bound BO.n range i32"))], [], bo)
+    passes([(bi.clone(), .Some("bound BI.n range u64"))], [])
+    passes([(bi.clone(), .Some("bound BI.n range i64"))], [])
+    fails([(bi.clone(), .Some("bound BI.n range u16"))], [], bi)
+    fails([(bi.clone(), .Some("bound BI.n range 1..=4294967295"))], [], bi)
+    passes([(bo.clone(), .Some("bound BO.n range 1..=100"))], [])
+    passes([(bi.clone(), .Some("bound BI.n range ..=4294967296"))], [])
+    // a 128-bit integer's whole range, exactly
+    passes([(bi.clone(), .Some("bound BI.n range i128"))], [])
+    fails([(bo.clone(), .Some("bound BO.n range i128"))], [], bo)
+    fails([("bound BB.n range u32", .Some("bound BB.n range i128"))], [], "bound BB.n range u32")
+    fails([("bound BB.n range u32", .Some("bound BB.n range u16"))], [], "bound BB.n range u32")
+    fails([("bound BB.n range u32", .Some("bound BB.n range u64"))], [], "bound BB.n range u32")
+    // lengths, list sizes and map sizes alike; none is 0..
+    for (field, kind, was, narrower, wider) in [("s", "length", "0..=64", "0..=32", "0..=128"), ("l", "items", "0..=10", "1..=10", "0.."), ("m", "props", "0..=5", "0..=4", "0..=9")] {
+        passes([("bound BO.$field $kind $was", .Some("bound BO.$field $kind $narrower"))], [])
+        fails([("bound BO.$field $kind $was", .Some("bound BO.$field $kind $wider"))], [], "bound BO.$field $kind $was")
+        fails([("bound BO.$field $kind $was", .None)], [], "bound BO.$field $kind $was")
+        passes([("bound BI.$field $kind $was", .Some("bound BI.$field $kind $wider"))], [])
+        passes([("bound BI.$field $kind $was", .None)], [])
+        fails([("bound BI.$field $kind $was", .Some("bound BI.$field $kind $narrower"))], [], "bound BI.$field $kind $was")
+    }
+    fails([], ["bound BI.t length 0..=8"], "bound BI.t length 0..=8")
+    passes([], ["bound BO.t length 0..=8"])
+    // a pattern, a format, a multiple, uniqueness: none is the widest
+    for (field, kind, was, other) in [("s", "pattern", " ^[a-z]+$", " ^[a-z0-9]+$"), ("s", "format", " date-time", " uuid"), ("k", "multiple", " 2", " 4"), ("l", "unique", "", "")] {
+        fails([("bound BO.$field $kind$was", .None)], [], "bound BO.$field $kind$was")
+        passes([("bound BI.$field $kind$was", .None)], [])
+        if !other.is_empty() {
+            fails([("bound BO.$field $kind$was", .Some("bound BO.$field $kind$other"))], [], "bound BO.$field $kind$was")
+            fails([("bound BI.$field $kind$was", .Some("bound BI.$field $kind$other"))], [], "bound BI.$field $kind$was")
+        }
+        passes([], ["bound BO.t $kind$was"])
+        fails([], ["bound BI.t $kind$was"], "bound BI.t $kind$was")
+    }
+    // a bound of a field no older client knows
+    passes([], ["field BI.new optional integer", "bound BI.new range i8", "bound BI.new default 1"])
+}
+
+/// A default holds where a field may be left out, whoever writes it.
+test "a default holds where a field may be left out" {
+    fails([("bound BI.d default \"x\"", .Some("bound BI.d default \"z\""))], [], "bound BI.d default \"x\"")
+    fails([("bound BO.d default \"x\"", .Some("bound BO.d default \"z\""))], [], "bound BO.d default \"x\"")
+    fails([("bound BI.d default \"x\"", .None)], [], "bound BI.d default \"x\"")
+    fails([], ["bound BI.t default \"q\""], "bound BI.t default \"q\"")
+    // a field every older client sends
+    passes([("bound BI.r default \"y\"", .Some("bound BI.r default \"z\""))], [])
+}
+
+test "null is wider" {
+    fails([("field A.o optional string", .Some("field A.o optional string|null"))], [], "field A.o optional string")
+    passes([("field B.o optional string", .Some("field B.o optional string|null"))], [])
+    passes([("field A.z optional string|null", .Some("field A.z optional string"))], [])
+    fails([("field B.z optional string|null", .Some("field B.z optional string"))], [], "field B.z optional string|null")
+    fails([("field C.o optional string", .Some("field C.o optional string|null"))], [], "field C.o optional string")
+}
+
+test "the fields beyond those named and flattened branches are facts" {
+    fails([("field O.* optional string", .Some("field O.* optional integer"))], [], "field O.* optional string")
+    passes([], ["field A.* optional string"])
+    fails([], ["field K.* optional string"], "field K.* optional string")
+    let extra = "field F.#0.extra required string"
+    fails([(extra.clone(), .Some("field F.#0.extra required integer"))], [], extra)
+    fails([("value F #1", .None)], [], "value F #1")
+    fails([], ["value F #2", "type F.#2 out object"], "value F #2")
+    passes([], ["value FI #1", "type FI.#1 in object"])
+    fails([("branches F anyOf", .Some("branches F type"))], [], "branches F anyOf")
+}
+
+/// An older reader of a closed shape refuses what it does not know until
+/// its line is retired, whatever this change says of it.
+test "a closed reader holds until retired" {
+    let closed = "type K out object closed"
+    fails([(closed.clone(), .Some("type K out object"))], [], closed)
+    let found = check([(closed.clone(), .Some("type K out object"))], ["field K.n optional string"], [])
+    assert facts_of(found) == [closed.clone(), "field K.n optional string"] // {found:?}
+    assert check([(closed.clone(), .Some("type K out object"))], ["field K.n optional string"], [closed.clone()]).is_empty()
+}
+
+test "a retired fact is waived and only it" {
+    let gone = "field A.o optional string"
+    assert check([(gone.clone(), .None)], [], [gone.clone()]).is_empty()
+    let other = check([(gone.clone(), .None), ("value EO one", .None)], [], [gone.clone()])
+    assert facts_of(other) == ["value EO one"]
+}
+
+test "retirements are dated facts with their why" {
+    let line = "retire 2026-12-15 field A.o optional string # gone from iOS before 0.5; floor ios=0.5 since 2026-12-01"
+    let facts = base.sure(try fragment.xtask.wire.retired("${fragment.xtask.wire.RETIRED_HEADER}\n$line\n"), "a retirement")
+    assert facts.list() == ["field A.o optional string"]
+    for bad in [
+        "retire 2026-12-15 field A.o optional string",
+        "retire 2026-12-15 field A.o optional string # ",
+        "retire 12-15-2026 field A.o optional string # why",
+        "retire 2026-12-15 # why",
+        "retire 2026-12-15 fields A.o optional string # why",
+        "remove 2026-12-15 field A.o optional string # why",
+    ] {
+        assert (try fragment.xtask.wire.retired(bad)).is_err() // {bad}
+    }
+}

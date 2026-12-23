@@ -1,0 +1,202 @@
+namespace fragment.simplex_door.door
+
+/// A socket standing in for the door: what it was asked, and what it answers.
+struct Stand {
+    listener: net.Listener,
+    door: Door,
+}
+
+priv fn standing() -> Stand needs { bridge.All } {
+    let listener = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a socket")
+    let port = base.sure((try listener.port()), "its port")
+    let door = base.sure((try Door.new("http://127.0.0.1:$port", 7)), "a door")
+    Stand { listener: move listener, door: move door }
+}
+
+priv fn Stand.free(move me: Stand) needs { bridge.All } {
+    let Stand { listener, door } = move me
+    listener.close()
+    door.free()
+}
+
+// What the door was asked, answered with `answer`, and what the call under
+// test gave: one function for each, for a test with many `all` blocks is
+// refused by the compiler ("UseUninit").
+priv fn Stand.restore(d: Stand, answer: str) -> (str, Result<Restore, DoorError>) needs { bridge.All } {
+    all { one_raw(d.listener, answer), try d.door.restore() }
+}
+
+priv fn Stand.save(d: Stand, answer: str, seq: u64, mark: u64, packed: [u8]) -> (str, Result<Saved, DoorError>) needs { bridge.All } {
+    d.save_by(d.door, answer, seq, mark, packed)
+}
+
+priv fn Stand.save_by(d: Stand, door: Door, answer: str, seq: u64, mark: u64, packed: [u8]) -> (str, Result<Saved, DoorError>) needs { bridge.All } {
+    all { one_raw(d.listener, answer), try door.save(seq, mark, packed) }
+}
+
+priv fn Stand.deliver(d: Stand, answer: str, delivery: Delivery) -> (str, Result<u64, DoorError>) needs { bridge.All } {
+    all { one_raw(d.listener, answer), try d.door.deliver(delivery) }
+}
+
+priv fn Stand.file(d: Stand, answer: str, sha256: str) -> (str, Result<Vec<u8>, DoorError>) needs { bridge.All } {
+    all { one_raw(d.listener, answer), try d.door.file(sha256) }
+}
+
+priv fn Stand.put_file(d: Stand, answer: str, sha256: str, media_type: str, bytes: [u8]) -> (str, Result<(), DoorError>) needs { bridge.All } {
+    all { one_raw(d.listener, answer), try d.door.put_file(sha256, media_type, bytes) }
+}
+
+/// `answer`, named by its body's SHA-256 as the door's egress names every
+/// answer (but one that names one already).
+priv fn named(answer: str) -> str {
+    if answer.contains("x-door-sha256:") {
+        return answer.clone()
+    }
+    let (head, body) = base.must(base.split_once(answer, "\r\n\r\n"), "a head and a body")
+    "$head\r\nx-door-sha256: ${fragment.simplex_door.files.sha256_hex(std.bytes.of_str(body))}\r\n\r\n$body"
+}
+
+/// One request read whole from a socket, then `answer` written as it is.
+priv fn one_raw(listener: net.Listener, answer: str) -> str needs { bridge.All } {
+    let s = base.sure((base.must(move listener.accept(), "a call")), "accepted")
+    let got = asked_whole(s)
+    let written = try s.write_all(std.bytes.of_str(answer))
+    s.close()
+    base.sure(written, "written")
+    got
+}
+
+priv fn asked_whole(s: net.Stream) -> str needs { bridge.All } {
+    let buf = Vec.zeroed_u8(64 * 1024)
+    let got: Vec<u8> = []
+    // bounded by the test's one small request
+    loop {
+        let n = base.sure((try s.read(mut buf)), "read")
+        for b in buf[..n] {
+            got.push(b)
+        }
+        let text = std.text.from_utf8_lossy(got)
+        if (try text.find("\r\n\r\n")) is .Ok(head_end) {
+            let len = 0u64
+            for l in text.lines() {
+                if (try std.text.ascii_lower_str(l).strip_prefix("content-length: ")) is .Ok(v) {
+                    len = nums.read_u64(base.trim(v)) ?? 0
+                }
+            }
+            if got.len() >= head_end + 4 + len {
+                return text
+            }
+        }
+        assert n > 0 // the request ended early
+    }
+}
+
+/// Goal: a restore's GET carries no body and no length (the egress bug
+/// the spike met), every call its generation, and each answer reads as
+/// the protocol says: a save with its mark and behind, none, a save
+/// taken or superseded, a delivery's mark, and refusals as refusals.
+/// Method: a socket standing in for the door, one call at a time.
+test "the door is called as its protocol says" {
+    provide { bridge.Host } {
+        let d = standing()
+        let saved = "HTTP/1.1 200 OK\r\nx-door-mark: 12\r\nx-door-behind: 1\r\nx-door-save: 7-3\r\nx-door-life: 8\r\nx-door-sha256: $ABC\r\ncontent-length: 3\r\n\r\nabc"
+        let answer = named(saved)
+        let (asked, restored) = d.restore(answer)
+        assert asked.starts_with("GET /save HTTP/1.1\r\n")
+        assert !std.text.ascii_lower_str(asked).contains("content-length") // a GET carries no length
+        assert asked.contains("x-door-generation: 7\r\n")
+        assert restored == .Ok(Restore.Save { packed: std.bytes.of_str("abc"), mark: 12, behind: true, save: "7-3", life: 8 })
+        let answer = named("HTTP/1.1 204 No Content\r\nx-door-life: 9\r\n\r\n")
+        let (_, restored) = d.restore(answer)
+        assert restored == .Ok(Restore.None { life: 9 })
+        // none left though it saved; a newer start runs
+        let answer = named("HTTP/1.1 410 Gone\r\ncontent-length: 0\r\n\r\n")
+        let (_, restored) = d.restore(answer)
+        assert restored == .Ok(Restore.Exhausted)
+        let answer = named("HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\n\r\n")
+        let (_, restored) = d.restore(answer)
+        assert restored == .Ok(Restore.Superseded)
+        let living = d.door.living(8)
+        let answer = named("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+        let (asked, _) = d.save_by(living, answer, 1, 0, [1])
+        assert asked.contains("x-door-generation: 8\r\n") // a life's calls carry its generation
+        let answer = named("HTTP/1.1 200 OK\r\nx-door-life: 8\r\ncontent-length: 3\r\n\r\nabc")
+        let (_, restored) = d.restore(answer)
+        assert (restored is .Err(.Answer { status: 200, .. })) // a save with no mark or name
+
+        let answer = named("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+        let (asked, saved) = d.save(answer, 3, 12, std.bytes.of_str("abc"))
+        assert asked.starts_with("PUT /save?seq=3 HTTP/1.1\r\n") && asked.contains("x-door-mark: 12\r\n") && asked.contains("content-length: 3\r\n") && asked.contains("x-door-sha256: $ABC\r\n") // a save names its SHA-256
+        assert saved == .Ok(Saved.Taken)
+        let answer = named("HTTP/1.1 409 Conflict\r\ncontent-length: 0\r\n\r\n")
+        let (_, saved) = d.save(answer, 4, 12, [1])
+        assert saved == .Ok(Saved.Superseded)
+        // a fence whose body is cut short is a fence still (review of #1430)
+        let answer = named("HTTP/1.1 409 Conflict\r\ncontent-length: 1000\r\n\r\nabc")
+        let (_, saved) = d.save(answer, 4, 12, [1])
+        assert saved == .Ok(Saved.Superseded)
+        let answer = named("HTTP/1.1 500 Oops\r\ncontent-length: 4\r\n\r\ngone")
+        let (_, saved) = d.save(answer, 5, 12, [1])
+        assert saved == .Err(DoorError.Answer { status: 500, body: "gone" })
+
+        let inbound = fragment.bridge.simplex.link.Inbound { id: "c2hhcmVk", kind: "text", text: "hi", at: "2026-11-20T10:00:00Z", item: 9, file: .None }
+        let delivery = Delivery.of(inbound, .None, .None)
+        let answer = named("HTTP/1.1 200 OK\r\nx-door-mark: 13\r\ncontent-length: 0\r\n\r\n")
+        let (asked, mark) = d.deliver(answer, delivery)
+        assert asked.ends_with("{\"id\":\"c2hhcmVk\",\"kind\":\"text\",\"text\":\"hi\",\"at\":\"2026-11-20T10:00:00Z\",\"file\":null}")
+        assert mark == .Ok(13)
+        let answer = named("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+        let (_, mark) = d.deliver(answer, delivery)
+        assert (mark is .Err(.Answer { .. })) // a delivery taken with no mark
+        living.free()
+        d.free()
+    }
+}
+
+/// `abc`'s SHA-256.
+priv const ABC: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+/// Goal: a copy damaged on its way either way (FIN-775) is never used:
+/// a restore's save or a file that is not the bytes its SHA-256 names,
+/// a restore that names none, and a body the door found damaged (422)
+/// are each a transport failure, asked again (never a save that will
+/// not restore, nor a file left out), and every body this runner sends
+/// names its own. Method: a socket standing in for the door.
+test "a copy damaged on its way is asked again" {
+    provide { bridge.Host } {
+        let d = standing()
+        // one byte of `abc` flipped on its way, its length kept
+        let flipped = "HTTP/1.1 200 OK\r\nx-door-mark: 12\r\nx-door-save: 7-3\r\nx-door-life: 8\r\nx-door-sha256: $ABC\r\ncontent-length: 3\r\n\r\nabd"
+        let answer = named(flipped)
+        let (_, restored) = d.restore(answer)
+        assert (restored is .Err(.Transport(_))) // a damaged save is asked for again, never staged
+        let answer = "HTTP/1.1 200 OK\r\nx-door-mark: 12\r\nx-door-save: 7-3\r\nx-door-life: 8\r\ncontent-length: 3\r\n\r\nabc"
+        let (_, restored) = d.restore(answer)
+        assert (restored is .Err(.Transport(_))) // a save that names no SHA-256 is never staged, and asked again
+        // any answer that names none, a delivery's too, came from no door of this protocol: asked again
+        let quiet = fragment.bridge.simplex.link.Inbound { id: "c2hhcmVk", kind: "text", text: "hi", at: "2026-11-20T10:00:00Z", item: 9, file: .None }
+        let delivery = Delivery.of(quiet, .None, .None)
+        let answer = "HTTP/1.1 200 OK\r\nx-door-mark: 13\r\ncontent-length: 2\r\n\r\n{}"
+        let (_, mark) = d.deliver(answer, delivery)
+        assert (mark is .Err(.Transport(_))) // an answer that names no SHA-256 is asked again
+        let flipped_file = "HTTP/1.1 200 OK\r\nx-door-sha256: $ABC\r\ncontent-length: 3\r\n\r\nabd"
+        let answer = named(flipped_file)
+        let (_, file) = d.file(answer, ABC)
+        assert (file is .Err(.Transport(_))) // a damaged file is asked for again
+        let answer = named("HTTP/1.1 422 Unprocessable Entity\r\ncontent-length: 7\r\n\r\ndamaged")
+        let (asked, saved) = d.save(answer, 3, 12, std.bytes.of_str("abc"))
+        assert asked.contains("x-door-sha256: $ABC\r\n")
+        assert (saved is .Err(.Transport(_))) // a save its door found damaged is saved again
+        let answer = named("HTTP/1.1 422 Unprocessable Entity\r\ncontent-length: 0\r\n\r\n")
+        let (asked, given) = d.put_file(answer, ABC, "text/plain", std.bytes.of_str("abc"))
+        assert asked.contains("x-door-sha256: $ABC\r\n")
+        assert (given is .Err(.Transport(_))) // a file its door found damaged is given again later
+        let inbound = fragment.bridge.simplex.link.Inbound { id: "c2hhcmVk", kind: "text", text: "hi", at: "2026-11-20T10:00:00Z", item: 9, file: .None }
+        let delivery = Delivery.of(inbound, .None, .None)
+        let answer = named("HTTP/1.1 200 OK\r\nx-door-mark: 13\r\ncontent-length: 0\r\n\r\n")
+        let (asked, _) = d.deliver(answer, delivery)
+        let (_, body) = base.split_once(asked, "\r\n\r\n") ?? ("", "")
+        assert asked.contains("x-door-sha256: ${fragment.simplex_door.files.sha256_hex(std.bytes.of_str(body))}\r\n") // a delivery names its SHA-256
+        d.free()
+    }
+}

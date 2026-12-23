@@ -1,0 +1,9 @@
+namespace js
+
+test "set puts a value at a path" {
+    let v = js.parse("{\"a\":[{\"b\":{\"c\":1}},2]}")?
+    js.set(mut v, ["a", "0", "b", "c"], js.text("x"))
+    js.set(mut v, ["a", "1"], js.yes(true))
+    js.set(mut v, ["d", "e"], js.of(3u64))
+    assert js.raw_of(v) == "{\"a\":[{\"b\":{\"c\":\"x\"}},true],\"d\":{\"e\":3}}"
+}

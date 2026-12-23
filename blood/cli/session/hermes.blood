@@ -1,0 +1,985 @@
+/// Hermes' own session database (`state.db`) as a session archive's
+/// conversations: the old Finite's export (`export.py`, its `chats/`) made
+/// in Rust, checked against Hermes v0.21.7, whose `hermes_state*.py` this
+/// follows where the two differ (named below). Read only: the database is
+/// opened read-only and read in one transaction, so a Hermes still writing
+/// it is read as of one moment and never changed.
+///
+/// **A conversation** is a session and the sessions Hermes continued it in
+/// each time it compressed its context (`chains`): a child of a session
+/// that ended `compression`, never a branch, a delegate, a reset or a
+/// tool's run. Of several such children Hermes takes one, as its
+/// `_CHAIN_STEP_SQL` orders them (a compressed one, then one still open,
+/// then the most recently active); the export took the earliest.
+///
+/// **Its kind**: `cron` for a scheduled job's run; `subagent`, a side
+/// task, for a delegate's or a tool's run, its parent gone or not (Hermes'
+/// picker leaves out every `_delegate_from` row, and a deleted session's
+/// children lose their parent); `chat` for a session with no parent, a
+/// branch, or the new conversation a reset starts (what Hermes' session
+/// picker lists); else `subagent` (a continuation Hermes passed over, which
+/// it shows nowhere: kept, as it may hold messages, and folded away).
+///
+/// **Its messages** are what Hermes shows a person (its display read):
+/// rows that are live or compacted into history, never the ones it took
+/// back (an undo, the originals of a tail it carried forward); in the
+/// order it wrote them (by id: "clocks regress"), each once across the
+/// conversation's sessions (the tail a compression copies into the next
+/// is the same message: `dedupe`); none Hermes keeps for the model alone
+/// (`model_only`, `display_kind: hidden`) but the summaries it wrote when
+/// it compressed, kept as summaries, and the words a summary carried
+/// (`split_summary`). The export read rows by timestamp, kept duplicates,
+/// and read Hermes' structured content (`\0json:`) as raw text.
+///
+/// **Bounded by what is kept.** SQLite hands over only what a
+/// conversation keeps of each row (`kept_content`, `kept_calls`): a
+/// structured message's text parts and a mark for each medium (never a
+/// picture's data), each tool call's id, name and the start of its
+/// arguments, a tool's output and reasoning their cut's worth, each with
+/// its whole length, so a cut says how much more there was. A conversation
+/// whose kept rows pass twice what one may hold is refused alone, as soon
+/// as they do; a database with more sessions than `SESSIONS_READ_MAX`
+/// whole: a multi-GB `state.db` is read in bounded memory. Each
+/// conversation goes to the import's spool as it is read.
+///
+/// **Its files.** Read from a home (a move's stage, a zip, a folder with
+/// a layout), the files its messages name come with them, beside the
+/// conversation that names each, and the chat client's files no message
+/// names in a folder of their own (`files.rs`); a `MEDIA:` tag Hermes cut
+/// from what it showed is cut here too.
+///
+/// **Not this computer's own.** On a platform computer (the CLI acting as
+/// an agent), a database under the computer's Hermes root (any of its
+/// agents', `$HERMES_HOME` or its `profiles/`) is refused: those
+/// conversations are chats here already. A person's own Hermes elsewhere
+/// (their laptop's, which sets `$HERMES_HOME` too) is theirs to import.
+namespace fragment.cli.session.hermes
+
+/// The origin Hermes' conversations are keyed under.
+pub const ORIGIN: str = "hermes"
+/// Which read this is (`Session::reader`): better than the export's (10),
+/// whose duplicated tails it never keeps; 21 holds the files its messages
+/// name (FIN-790), so it replaces a conversation 20 read.
+pub const READER: u32 = 21
+/// Sessions a database may hold to be read (each a few hundred bytes read
+/// before its chains are known): past it, refused whole.
+priv const SESSIONS_READ_MAX: u64 = 200_000
+/// What SQLite hands over of a tool's output and of reasoning, in bytes,
+/// and of a text part or a call's arguments, in characters: their cut's
+/// worth, however wide (`cut_as_clipped` says how many more there were,
+/// from the whole's length).
+priv const CUT_READ_BYTES: u64 = 4 * fragment.core.session.TOOL_TEXT_MAX_CHARS
+priv const CUT_READ_CHARS: u64 = 2 * fragment.core.session.TOOL_TEXT_MAX_CHARS
+priv const ARGUMENTS_READ_CHARS: u64 = 2 * fragment.core.session.ARGUMENTS_MAX_CHARS
+/// A session's `model_config`, in bytes (it holds only markers here).
+priv const CONFIG_READ_BYTES: u64 = 4096
+/// What a row read holds besides its strings' bytes (`MessageRow` itself),
+/// counted toward what its conversation may hold, so empty rows count too.
+/// (The size Rust's has, not Blood's: which conversation is refused for
+/// its rows is the same.)
+priv const ROW_HELD_BYTES: u64 = 216
+
+/// Hermes' end reasons after which a child with the same routing key is a
+/// new conversation (`_RESET_END_REASONS`, hermes_state_common.py).
+priv const RESET_END_REASONS: [str; 6] = ["session_reset", "session_switch", "idle", "daily", "suspended", "resume_pending_expired"]
+/// The times Hermes trusts (`coerce_epoch`'s window): a cell outside it
+/// (salvaged from a damaged page) is no time.
+priv const EPOCH_MAX: f64 = 4_200_000_000.0
+/// How far a chain is walked (`_CHAIN_CAP`): a loop stops sooner.
+priv const CHAIN_MAX: u64 = 1_000
+/// Where a compaction summary ends and the words after it begin, and
+/// where the words a summary carried before it end (context_compressor.py).
+priv const SUMMARY_END: str = "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---"
+priv const PRIOR_CONTEXT: str = "[PRIOR CONTEXT — for reference only; not a new message]"
+priv const PRIOR_CONTEXT_END: str = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
+
+/// A session row: what a conversation is made from.
+@derive(Default)
+priv struct Row {
+    priv id: str,
+    priv source: Option<str>,
+    priv session_key: Option<str>,
+    priv display_name: Option<str>,
+    priv model: Option<str>,
+    priv model_config: Option<std.json.Value>,
+    priv parent: Option<str>,
+    priv started_at: Option<f64>,
+    priv ended_at: Option<f64>,
+    priv end_reason: Option<str>,
+    priv title: Option<str>,
+    priv last_activity_at: Option<f64>,
+    /// the Hermes profile it is (an agent's, in a home of several)
+    priv profile: Option<str>,
+    /// its newest message's time (in the window)
+    priv last_message_at: Option<f64>,
+}
+
+/// A marker Hermes writes in a child's `model_config` as it makes it:
+/// present when it names any value (json_extract's `IS NOT NULL`).
+priv fn Row.marker(me: Row, key: str) -> bool {
+    me.marked(key) is .Some(v) && !v.is_null()
+}
+
+/// What `model_config` holds under `key`.
+priv fn Row.marked(me: Row, key: str) -> Option<std.json.Value> {
+    let .Some(c) = me.model_config else { return .None }
+    seq.find(js.members(c), { m => m.0 == key }).map({ move m => m.1 })
+}
+
+/// The marker names `parent`: this session forked from it. A marker
+/// naming another session is one a continuation inherited (Hermes
+/// copies `model_config` onto a continuation), not a fork of this
+/// parent (`_non_continuation_child_sql`, `_is_explicit_fork_child_row`).
+priv fn Row.forked_from(me: Row, key: str, parent: str) -> bool {
+    me.marked(key) is .Some(v) && v.as_str() == .Some(parent.clone())
+}
+
+priv fn Row.end_reason_is(me: Row, reason: str) -> bool {
+    me.end_reason == .Some(reason.clone())
+}
+
+/// When it was last active: its newest message or heartbeat, else its
+/// start (`_sql_session_last_active`).
+priv fn Row.last_active(me: Row) -> Option<f64> {
+    let latest: Option<f64> = .None
+    for t in [me.last_activity_at, me.last_message_at] {
+        if t is .Some(t) && in_window(t) && !(latest is .Some(m) && m >= t) {
+            latest = .Some(t)
+        }
+    }
+    if latest.is_none() && me.started_at is .Some(t) && in_window(t) {
+        latest = .Some(t)
+    }
+    latest
+}
+
+priv fn in_window(t: f64) -> bool {
+    (t >= 0.0 && t <= EPOCH_MAX)
+}
+
+/// A branch of `parent` (`_BRANCH_CHILD_SQL`).
+priv fn is_branch(s: Row, parent: Row) -> bool {
+    s.marker("_branched_from") || parent.end_reason_is("branched") && s.started_at is .Some(a) && parent.ended_at is .Some(b) && a >= b
+}
+
+/// The new conversation a reset of `parent` started (`_RESET_CHILD_SQL`).
+priv fn is_reset(s: Row, parent: Row) -> bool {
+    let keyed = s.session_key is .Some(k) && !k.is_empty()
+    s.marker("_reset_from") || parent.end_reason is .Some(r) && seq.has(RESET_END_REASONS, r) && keyed && s.session_key == parent.session_key
+}
+
+/// A continuation of `parent` after it compressed (`_CHAIN_STEP_SQL`), its
+/// fork markers bound to the parent, as Hermes' pruning and display
+/// lineage bind them: a branch, a delegate or a reset of it is not one.
+priv fn is_continuation(s: Row, parent: Row) -> bool {
+    let forked = ["_branched_from", "_delegate_from", "_reset_from"].any({ k => s.forked_from(k, parent.id) })
+    let legacy_reset = !s.marker("_reset_from") && is_reset(s, parent)
+    parent.end_reason_is("compression") && !forked && !legacy_reset && s.source != .Some("tool")
+}
+
+/// Which of a parent's continuations Hermes follows: the first by this
+/// key (`_CHAIN_STEP_SQL`'s ORDER BY: a compressed one, then one still
+/// open, then the rest; the most recently active; the latest started; the
+/// greatest id). SQLite's NULLs sort last when descending.
+priv fn preferred(a: Row, b: Row) -> Ordering {
+    class(a).cmp(class(b))
+        .then_with({ => time_order(b.last_active(), a.last_active()) })
+        .then_with({ => time_order(b.started_at, a.started_at) })
+        .then_with({ => b.id.cmp(a.id) })
+}
+
+priv fn class(s: Row) -> u8 {
+    if s.end_reason_is("compression") {
+        0
+    } else if s.ended_at.is_none() {
+        1
+    } else {
+        2
+    }
+}
+
+/// Times in order, none before any (times are finite: NaN reads as no time).
+priv fn time_order(a: Option<f64>, b: Option<f64>) -> Ordering {
+    match a {
+        .None => if b.is_none() { .Equal } else { .Less },
+        .Some(x) => match b {
+            .None => .Greater,
+            .Some(y) => nums.total_cmp(x, y),
+        },
+    }
+}
+
+/// The conversations: each session with the ones Hermes continued it in,
+/// in order, from the sessions in `started_at, id` order. A session in no
+/// chain (a loop of continuations, which Hermes never writes) is one of
+/// its own.
+priv fn chains(rows: [Row]) -> Vec<Vec<u64>> {
+    let at = places(rows)
+    // which of a parent's continuations Hermes follows
+    let next = Map.new<u64, u64>()
+    for i in 0..rows.len() {
+        let .Some(p) = parent_of(rows, at, i) else { continue }
+        if p == i || !is_continuation(rows[i], rows[p]) {
+            continue
+        }
+        if next.lookup(p) is .Some(held) && !(preferred(rows[i], rows[held]) is .Less) {
+            continue
+        }
+        next.insert(p, i)
+    }
+    let continued = seq.repeat(false, rows.len())
+    for n in next.values() {
+        continued[n] = true
+    }
+    let covered = seq.repeat(false, rows.len())
+    let out: Vec<Vec<u64>> = []
+    for i in 0..rows.len() {
+        if continued[i] {
+            continue
+        }
+        let chain: Vec<u64> = [i]
+        let seen = Map.new<u64, bool>()
+        seen.insert(i, true)
+        while next.lookup(chain[chain.len() - 1]) is .Some(n) {
+            if chain.len() >= CHAIN_MAX || seen.contains(n) {
+                break
+            }
+            seen.insert(n, true)
+            chain.push(n)
+        }
+        for c in chain {
+            covered[c] = true
+        }
+        out.push(chain)
+    }
+    for i in 0..rows.len() {
+        if !covered[i] {
+            let alone: Vec<u64> = [i]
+            out.push(alone)
+        }
+    }
+    out
+}
+
+/// Where each session is among the rows, by its id.
+priv fn places(rows: [Row]) -> Map<str, u64> {
+    let at = Map.new<str, u64>()
+    for i in 0..rows.len() {
+        at.insert(rows[i].id.clone(), i)
+    }
+    at
+}
+
+/// Where row `i`'s parent is among the rows, when it is there.
+priv fn parent_of(rows: [Row], at: Map<str, u64>, i: u64) -> Option<u64> {
+    if rows[i].parent is .Some(p) { at.lookup(p) } else { .None }
+}
+
+/// What a conversation is (the module's doc, "Its kind").
+priv fn kind(root: Row, parent: Option<Row>) -> fragment.core.session.Kind {
+    if root.source == .Some("cron") {
+        return fragment.core.session.Kind.Cron
+    }
+    if root.marker("_delegate_from") || root.source == .Some("tool") {
+        return fragment.core.session.Kind.Subagent
+    }
+    if parent is .Some(p) && !is_branch(root, p) && !is_reset(root, p) {
+        return fragment.core.session.Kind.Subagent
+    }
+    fragment.core.session.Kind.Chat
+}
+
+/// A message row: what Hermes stored of one.
+@derive(Default)
+priv struct MessageRow {
+    priv id: i64,
+    priv role: str,
+    /// What a conversation keeps of its content (`kept_content`), and the
+    /// whole of that in bytes (`kept_length`).
+    priv content: Option<str>,
+    priv content_whole: Option<i64>,
+    priv tool_call_id: Option<str>,
+    priv tool_calls: Option<str>,
+    priv tool_name: Option<str>,
+    priv timestamp: Option<f64>,
+    priv reasoning: Option<str>,
+    priv active: bool,
+    priv compacted: bool,
+    priv summary: bool,
+    priv display_kind: Option<str>,
+    priv model_only: bool,
+}
+
+/// What it holds, counted toward its conversation's bound: itself and
+/// every string it read.
+priv fn MessageRow.held(me: MessageRow) -> u64 {
+    let n = ROW_HELD_BYTES + me.role.len()
+    for s in [me.content.clone(), me.tool_call_id.clone(), me.tool_calls.clone(), me.tool_name.clone(), me.reasoning.clone(), me.display_kind.clone()] {
+        n += (s ?? "").len()
+    }
+    n
+}
+
+/// A JSON list's items, or none where the text is no list.
+priv fn listed(raw: Option<str>) -> Vec<std.json.Value> {
+    let .Some(raw) = raw else { return [] }
+    let read = (try js.parse(raw))
+    if read is .Ok(v) && js.array(v) is .Some(items) { items.clone() } else { [] }
+}
+
+/// A tool call's id, trimmed: `call_id`, else `id`, whichever says one.
+priv fn call_id(c: std.json.Value) -> Option<str> {
+    for k in ["call_id", "id"] {
+        if js.at(c, k).as_str() is .Some(s) && !base.trim(s).is_empty() {
+            return .Some(base.trim(s))
+        }
+    }
+    .None
+}
+
+/// The key one message is known by across a compaction's copies of it
+/// (`_display_dedupe_key`): an assistant's tool calls by their ids, so a
+/// copy whose arguments a prune cut is still the same call; any other
+/// message by all it holds: (role, content, time, tool_call_id,
+/// tool_calls, tool_name).
+@derive(Eq, Hash)
+priv struct DedupeKey {
+    priv role: str,
+    priv content: Option<str>,
+    /// The time's bits.
+    priv at: Option<u64>,
+    priv tool_call_id: Option<str>,
+    priv tool_calls: Option<str>,
+    priv tool_name: Option<str>,
+}
+
+priv fn dedupe_key(m: MessageRow) -> DedupeKey {
+    let at: Option<u64> = if m.timestamp is .Some(t) { .Some(t.to_bits()) } else { .None }
+    if m.role == "assistant" {
+        let ids: Vec<str> = seq.map(listed(m.tool_calls), { c => base.trim((call_id(c) ?? "").split("|")[0]) })
+        if !ids.is_empty() && ids.all({ i => !i.is_empty() }) {
+            return DedupeKey { role: "assistant", content: .None, at, tool_call_id: m.tool_call_id.clone(), tool_calls: .Some(std.text.join(ids, "\u{0}")), tool_name: m.tool_name.clone() }
+        }
+    }
+    DedupeKey { role: m.role.clone(), content: m.content.clone(), at, tool_call_id: m.tool_call_id.clone(), tool_calls: m.tool_calls.clone(), tool_name: m.tool_name.clone() }
+}
+
+/// Each message once (`_dedupe_display_generations`): of the copies a
+/// compaction made of one, the live one, else the newest; placed where
+/// its first copy was. `rows` are in id order.
+priv fn dedupe(move rows: Vec<MessageRow>) -> Vec<MessageRow> {
+    // where each message first was (its first copy's id), and which of the
+    // rows stands for it
+    let place = Map.new<DedupeKey, u64>()
+    let chosen: Vec<(i64, u64)> = []
+    for i in 0..rows.len() {
+        let key = dedupe_key(rows[i])
+        if place.lookup(key) is .Some(at) {
+            let held = chosen[at].1
+            if (rows[held].active, rows[held].id) < (rows[i].active, rows[i].id) {
+                chosen[at] = (chosen[at].0, i)
+            }
+            continue
+        }
+        place.insert(key, chosen.len())
+        chosen.push((rows[i].id, i))
+    }
+    chosen.sort_by({ a, b => a.0.cmp(b.0) })
+    seq.map(chosen, { c => rows[c.1].clone() })
+}
+
+/// A message's content as text: Hermes' structured content (`\0json:`,
+/// or a list of parts as older Hermes stored it) as its text and a mark
+/// for each medium (`session::parts_text`).
+priv fn content_text(content: str) -> str {
+    if content.starts_with("\u{0}json:") {
+        return fragment.core.session.text_of(content)
+    }
+    if base.trim_left(content).starts_with("[") {
+        let read = (try js.parse(content))
+        if read is .Ok(v) && fragment.core.session.parts_text(v) is .Some(text) {
+            return text.clone()
+        }
+    }
+    "$content"
+}
+
+/// The text trimmed, or none of it.
+priv fn said(s: str) -> Option<str> {
+    let s = base.trim(s)
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// A summary row's text as Hermes shows it: the words a person said that
+/// it carried after its end (`_SUMMARY_END_MARKER`), or the earlier
+/// message it carried before it (`_MERGED_SUMMARY_DELIMITER`), apart
+/// from the summary: (before, summary, after).
+priv fn split_summary(text: str) -> (Option<str>, str, Option<str>) {
+    if base.split_once(text, PRIOR_CONTEXT_END) is .Some((prior, summary)) {
+        let prior = said(base.cut_start(base.trim(prior), PRIOR_CONTEXT))
+        if base.split_once(summary, SUMMARY_END) is .Some((s, after)) {
+            return (prior, "${base.trim_left(s)}$SUMMARY_END", said(after))
+        }
+        return (prior, base.trim(summary), .None)
+    }
+    if base.split_once(text, SUMMARY_END) is .Some((s, after)) {
+        return (.None, "$s$SUMMARY_END", said(after))
+    }
+    (.None, "$text", .None)
+}
+
+/// A message as an archive keeps it, or none (a row with nothing in it).
+priv fn message(m: MessageRow, text: Option<str>, summary: bool) -> fragment.core.session.Message {
+    let calls: Vec<fragment.core.session.ToolCall> = seq.map(listed(m.tool_calls), { c =>
+        let f = js.at(c, "function")
+        let arguments = match js.at(f, "arguments") {
+            .Str { value: s } => s.clone(),
+            .Null => "",
+            other => js.raw_of(other),
+        }
+        // SQLite handed over their start (`kept_calls`) and how long they were
+        let whole = (js.at(c, "chars").as_u64() ?? 0)
+        if whole > fragment.core.session.ARGUMENTS_MAX_CHARS && arguments.char_count() < whole {
+            arguments = "${base.first_chars(arguments, fragment.core.session.ARGUMENTS_MAX_CHARS)}… [${whole - fragment.core.session.ARGUMENTS_MAX_CHARS} more characters not kept]"
+        }
+        let name = "${(js.at(f, "name").as_str() ?? "")}"
+        fragment.core.session.ToolCall { id: call_id(c), name: if name.is_empty() { "tool" } else { name }, arguments }
+    })
+    let call: Option<str> = if m.role == "tool" { m.tool_call_id.clone() } else { .None }
+    fragment.core.session.Message {
+        role: if m.role.is_empty() { "unknown" } else { m.role.clone() },
+        at: iso(m.timestamp),
+        text: text.clone(),
+        tool: m.tool_name.clone(),
+        call,
+        tool_calls: calls,
+        reasoning: m.reasoning.clone(),
+        summary,
+        // v0.21.7 keeps no file's bytes in a row (`_durable_content`): the
+        // files a message names come from its home (`files.rs`)
+        attachments: [],
+        files_left: [],
+    }
+}
+
+/// `session::iso` of a time, when there is one.
+priv fn iso(t: Option<f64>) -> Option<str> {
+    if t is .Some(t) { fragment.core.session.iso(t) } else { .None }
+}
+
+/// The messages of a conversation's rows, as the module's doc says.
+priv fn messages(move rows: Vec<MessageRow>) -> Vec<fragment.core.session.Message> {
+    let shown = seq.keep(rows, { m => (m.active || m.compacted) && !m.model_only })
+    let out: Vec<fragment.core.session.Message> = []
+    for m in dedupe(shown) {
+        let text: Option<str> = .None
+        if m.content is .Some(content) {
+            let t = content_text(content)
+            if !t.is_empty() {
+                text = .Some(t)
+            }
+        }
+        // a tool's output, as SQLite cut it: cut as `clip` cuts, its whole's length said
+        if m.role == "tool" {
+            text = cut_as_clipped(text, m.content_whole, fragment.core.session.TOOL_TEXT_MAX_CHARS)
+        }
+        if m.summary {
+            let (before, summary, after) = split_summary((text ?? ""))
+            if before.is_some() {
+                out.push(message(MessageRow { tool_calls: .None, reasoning: .None, ..m.clone() }, before, false))
+            }
+            out.push(message(MessageRow { tool_calls: .None, reasoning: .None, ..m.clone() }, .Some(summary), true))
+            if after.is_some() {
+                out.push(message(MessageRow { tool_calls: .None, reasoning: .None, ..m.clone() }, after, false))
+            }
+            continue
+        }
+        if m.display_kind == .Some("hidden") {
+            continue
+        }
+        out.push(message(m, text, false))
+    }
+    out
+}
+
+/// The conversations in the Hermes database at `path`, each into `spool`
+/// as it is read, with the files of its home (`files`) its messages name;
+/// then the home's other chat files, a folder of their own. What it could
+/// not read, each in a sentence (the rest is read); a database too large,
+/// or under `own` (this platform computer's Hermes home, when the CLI acts
+/// as its agent), is refused.
+pub fn read(path: str, mut spool: fragment.cli.session.Spool, own: Option<str>, mut kept: fragment.cli.session.files.HomeFiles) needs { fcli.All } fails { fcli.Error } {
+    if own is .Some(home) {
+        refuse_own(path, home)?
+    }
+    {
+        let db = opened(path) catch { e => fail fcli.within(e, "opening $path read-only") }
+        defer { let _ = (try db.close()) }
+        // one read transaction: a Hermes writing meanwhile is read as of now
+        db.execute_batch("BEGIN") catch { e => fail fcli.within(e, "reading $path") }
+        let read = try read_in(db, mut spool, mut kept)
+        let _ = (try db.execute_batch("COMMIT"))
+        if read is .Err(e) {
+            fail fcli.within(e, "reading $path (is it Hermes' state.db?)")
+        }
+    }
+    if kept.home {
+        let _ = kept.folder(mut spool, ORIGIN, READER)?
+    }
+}
+
+/// The database at `path`, to read and never to change.
+priv fn opened(path: str) -> rusqlite.Connection needs { fcli.All } fails { rusqlite.Error } {
+    rusqlite.Connection.open_with_flags(path, rusqlite.OpenFlags.SQLITE_OPEN_READ_ONLY.with(rusqlite.OpenFlags.SQLITE_OPEN_NO_MUTEX))?
+}
+
+/// A platform computer's own Hermes databases are its agents'
+/// conversations here, which are chats here already: importing them would
+/// show each twice. Its Hermes root is `home` (`$HERMES_HOME`), or the
+/// folder holding its `profiles/` when `home` is one of them.
+priv fn refuse_own(db: str, home: str) needs { fcli.All } fails { fcli.Error } {
+    let root = hermes_root(home)
+    let (at, under) = ((try files.canonicalize(db)), (try files.canonicalize(root)))
+    if at is .Ok(db) && under is .Ok(root) && paths.starts_with(db, root) {
+        fail fragment.cli.session.usage("$db is one of this computer's own Hermes databases: its conversations are your chats here already. Import another agent's (its state.db, or its export)")
+    }
+}
+
+/// A platform computer's Hermes root: `home` (`$HERMES_HOME`), or the
+/// folder holding its `profiles/` when `home` is one of them.
+priv fn hermes_root(home: str) -> str {
+    if paths.parent(home) is .Some(p) && paths.file_name(p) is .Some(n) && n == "profiles" && paths.parent(p) is .Some(root) {
+        return root.clone()
+    }
+    home.clone()
+}
+
+/// Every conversation id a database's `sessions` holds, or `None` when it
+/// holds none to read.
+priv fn session_ids(db: str) -> Option<sorted.Set<str>> needs { fcli.All } {
+    let open = try opened(db)
+    let .Ok(c) = open else { return .None }
+    defer { let _ = (try c.close()) }
+    let asked = try c.prepare("SELECT id FROM sessions")
+    let .Ok(q) = asked else { return .None }
+    defer { q.finalize() }
+    let begun = try q.query([])
+    if begun.is_err() {
+        return .None
+    }
+    let ids = sorted.Set.new<str>()
+    // an id that is no text, or a row it cannot read, is left out
+    while true {
+        let row = try q.next()
+        let .Ok(more) = row else { break }
+        let .Some(r) = more else { break }
+        let id: Result<str, rusqlite.Error> = try r.get<str>(0)
+        if id is .Ok(id) {
+            let _ = ids.insert(id.clone())
+        }
+    }
+    .Some(ids)
+}
+
+/// A database copied out of a home (a zip of one) that holds a
+/// conversation one of this computer's own Hermes databases holds is that
+/// agent's own, wherever it was copied: refused, as `refuse_own` refuses
+/// one in place. Its place can't say (a zip in the agent's home is as
+/// likely another agent's, brought here), so its conversations do.
+pub fn refuse_shared(db: str, home: str) needs { fcli.All } fails { fcli.Error } {
+    let root = hermes_root(home)
+    let own: Vec<str> = [paths.join(root, "state.db")]
+    let read = (try files.read_dir(paths.join(root, "profiles")))
+    if read is .Ok(profiles) {
+        for e in profiles {
+            own.push(paths.join(e.path, "state.db"))
+        }
+    }
+    let .Some(theirs) = session_ids(db) else { return }
+    for p in own {
+        if !files.is_file(p) {
+            continue
+        }
+        let .Some(mine) = session_ids(p) else { continue }
+        if mine.items_view().any({ id => theirs.contains(id) }) {
+            fail fragment.cli.session.usage("this home's Hermes database holds this computer's own conversations: they are your chats here already. Import another agent's")
+        }
+    }
+}
+
+/// A table's columns, so a database from an older Hermes (one without
+/// `compacted`, say) is read with each missing one as its default.
+priv fn columns(db: rusqlite.Connection, table: str) -> sorted.Set<str> needs { fcli.All } fails { fcli.Error } {
+    let rows = db.rows("PRAGMA table_info($table)", []) catch { e => fail fcli.own(e) }
+    let names = sorted.Set.new<str>()
+    for r in rows {
+        let name: str = r.get<str>(1) catch { e => fail fcli.own(e) }
+        let _ = names.insert(name)
+    }
+    if names.is_empty() {
+        fail fcli.oops("it has no $table table")
+    }
+    names
+}
+
+/// A column of `have`'s, quoted, or `NULL` when the table lacks it.
+priv fn col(have: sorted.Set<str>, name: str) -> str {
+    if have.contains(name) {
+        "\"$name\""
+    } else {
+        "NULL"
+    }
+}
+
+priv fn text(v: rusqlite.Value) -> Option<str> {
+    match v {
+        .Text(s) => .Some(s.clone()),
+        .Blob(b) => .Some(std.text.from_utf8_lossy(b)),
+        .Integer(i) => .Some("$i"),
+        .Real(f) => .Some(written(f)),
+        .Null => .None,
+    }
+}
+
+/// `f.to_string()`: the shortest digits that read back as `f`, a whole
+/// number without its `.0`, and never an exponent.
+priv fn written(f: f64) -> str {
+    let shown = "$f"
+    if !f.is_finite() {
+        return shown
+    }
+    let (digits, power) = (shown.clone(), 0i64)
+    if base.split_once(shown, "e") is .Some((d, p)) {
+        digits = d.clone()
+        power = (nums.read_i64(base.cut_start(p, "+")) ?? 0)
+    }
+    let sign = if digits.starts_with("-") { "-" } else { "" }
+    digits = base.cut_start(digits, "-")
+    let (whole, part) = (digits.clone(), "")
+    if base.split_once(digits, ".") is .Some((w, p)) {
+        whole = w.clone()
+        part = if p == "0" { "" } else { p.clone() }
+    }
+    // the digits and where their point is
+    let all = "$whole$part"
+    let point = whole.len().to_i64() + power
+    if point <= 0 {
+        return "${sign}0.${std.text.repeat("0", (0 - point).to_u64())}$all"
+    }
+    let at = point.to_u64()
+    if at >= all.len() {
+        return "$sign$all${std.text.repeat("0", at - all.len())}"
+    }
+    "$sign${all[..at]}.${all[at..]}"
+}
+
+priv fn real(v: rusqlite.Value) -> Option<f64> {
+    match v {
+        .Integer(i) => .Some(i.to_f64()),
+        .Real(f) => if f.is_finite() { .Some(f) } else { .None },
+        .Text(s) => clap.read_f64(base.trim(s)).filter({ f => f.is_finite() }),
+        _ => .None,
+    }
+}
+
+priv fn flag(v: rusqlite.Value, default: bool) -> bool {
+    match v {
+        .Null => default,
+        .Integer(i) => i != 0,
+        other => if real(other) is .Some(f) { f != 0.0 } else { default },
+    }
+}
+
+/// `expr`, or its first `max` bytes when it is longer: SQLite cuts a long
+/// value as bytes (its text functions stop at a NUL, which Hermes'
+/// `\0json:` content starts with), and hands a short one over whole.
+priv fn bounded(expr: str, max: u64) -> str {
+    "CASE WHEN length(CAST($expr AS BLOB)) > $max THEN substr(CAST($expr AS BLOB), 1, $max) ELSE $expr END"
+}
+
+/// Hermes' structured content (`\0json:` and its JSON, or a list of parts
+/// as an older Hermes stored it) of `c`, as JSON text; NULL for plain text.
+priv fn structured(c: str) -> str {
+    "(CASE WHEN substr(CAST($c AS BLOB), 1, 6) = X'006A736F6E3A' THEN CAST(substr(CAST($c AS BLOB), 7) AS TEXT) WHEN substr(CAST($c AS BLOB), 1, 1) = X'5B' THEN $c END)"
+}
+
+/// Whether the JSON list `j` is a list of typed parts: not empty, each an
+/// object whose `type` is a string. An element that is no object (the
+/// strings of a person's `["red", "blue"]`) is never handed to an object's
+/// JSON function, which fails on it and with it the row (`CASE` is
+/// evaluated in order; `AND` and `OR` need not be).
+priv fn typed_parts(j: str) -> str {
+    "(json_array_length($j) > 0 AND (SELECT count(*) FROM json_each($j) p WHERE (CASE WHEN p.type = 'object' THEN json_type(p.value, '$.type') END) IS NOT 'text') = 0)"
+}
+
+/// What a conversation keeps of a message's content `c`, at most `chars`
+/// of each text: of structured content (valid JSON: a list of typed parts,
+/// `typed_parts`; or a string), its text parts and each medium's type,
+/// never its data (a picture's base64), as `\0json:` and that JSON
+/// (`content_text` reads it); anything else (a list that is no parts
+/// among it) as it is, at most `bytes` (`bounded`).
+priv fn kept_content(c: str, chars: u64, bytes: u64) -> str {
+    let j = structured(c)
+    let parts = "(SELECT json_group_array(CASE WHEN json_extract(p.value, '$.type') IN ('text', 'input_text', 'output_text') THEN json_object('type', 'text', 'text', substr(json_extract(p.value, '$.text'), 1, $chars)) ELSE json_object('type', json_extract(p.value, '$.type')) END) FROM json_each($j) p)"
+    let typed = typed_parts(j)
+    let raw = bounded(c, bytes)
+    "CASE WHEN $j IS NULL THEN $raw WHEN NOT json_valid($j) THEN $raw ELSE CASE json_type($j) WHEN 'array' THEN CASE WHEN $typed THEN char(0) || 'json:' || $parts ELSE $raw END WHEN 'text' THEN char(0) || 'json:' || json_quote(substr(json_extract($j, '$'), 1, $chars)) ELSE $raw END END"
+}
+
+/// The whole length in bytes of what `kept_content` keeps of `c`: its text
+/// parts', or its own.
+priv fn kept_length(c: str) -> str {
+    let j = structured(c)
+    let own = "length(CAST($c AS BLOB))"
+    let typed = typed_parts(j)
+    "CASE WHEN $j IS NULL THEN $own WHEN NOT json_valid($j) THEN $own WHEN json_type($j) IS NOT 'array' THEN $own WHEN $typed THEN (SELECT coalesce(sum(length(CAST(json_extract(p.value, '$.text') AS BLOB))), 0) FROM json_each($j) p) ELSE $own END"
+}
+
+/// What a conversation keeps of a row's `tool_calls` `t`: each call's ids,
+/// its name, the start of its arguments and their whole length (`chars`),
+/// of each entry that is an object (`WHERE` is applied before the row's
+/// values are made); NULL when it is no list.
+priv fn kept_calls(t: str) -> str {
+    "CASE WHEN $t IS NULL OR NOT json_valid($t) THEN NULL ELSE CASE json_type($t) WHEN 'array' THEN (SELECT json_group_array(json_object('id', json_extract(c.value, '$.id'), 'call_id', json_extract(c.value, '$.call_id'), 'function', json_object('name', json_extract(c.value, '$.function.name'), 'arguments', substr(json_extract(c.value, '$.function.arguments'), 1, $ARGUMENTS_READ_CHARS)), 'chars', length(json_extract(c.value, '$.function.arguments')))) FROM json_each($t) c WHERE c.type = 'object') END END"
+}
+
+/// A row's text as SQLite handed it over (`bounded`), its whole length in
+/// bytes beside it: one cut there is cut as `session::clip` cuts, saying
+/// how many more there were (in bytes past the kept characters' own: a
+/// character's count where the text is ASCII); a whole one is left to
+/// `clip`.
+priv fn cut_as_clipped(text: Option<str>, whole: Option<i64>, max: u64) -> Option<str> {
+    let .Some(text) = text else { return .None }
+    let whole = if whole is .Some(n) && n > 0 { n.to_u64() } else { 0u64 }
+    if whole <= text.len() {
+        return .Some(text.clone())
+    }
+    let head = base.first_chars(text, max)
+    let more = if whole > head.len() { whole - head.len() } else { 0u64 }
+    .Some("$head… [$more more characters not kept]")
+}
+
+/// A message row's `display_metadata`, as Hermes reads it: an object, or
+/// one Hermes once wrote as a JSON string holding it.
+priv fn metadata(raw: Option<str>) -> Option<std.json.Value> {
+    let .Some(raw) = raw else { return .None }
+    let read = (try js.parse(raw))
+    let .Ok(v) = read else { return .None }
+    if v.as_str() is .Some(inner) {
+        let held = (try js.parse(inner))
+        return if held is .Ok(v) { .Some(v.clone()) } else { .None }
+    }
+    .Some(v.clone())
+}
+
+priv const SESSION_COLUMNS: [str; 13] = ["id", "source", "session_key", "display_name", "model", "model_config", "parent_session_id", "started_at", "ended_at", "end_reason", "title", "last_activity_at", "profile_name"]
+
+priv fn read_in(db: rusqlite.Connection, mut spool: fragment.cli.session.Spool, mut kept: fragment.cli.session.files.HomeFiles) needs { fcli.All } fails { fcli.Error } {
+    let session_cols = columns(db, "sessions")?
+    let m = columns(db, "messages")?
+    if !(session_cols.contains("id") && m.contains("session_id")) { fail fcli.oops("its sessions and messages tables are not Hermes'") }
+    let counted = db.row("SELECT COUNT(*) FROM sessions", []) catch { e => fail fcli.own(e) }
+    let count = counted.get<i64>(0) catch { e => fail fcli.own(e) }
+    if count > SESSIONS_READ_MAX.to_i64() {
+        fail fcli.coded(fragment.cli.api.Code.TooLarge, "it holds $count sessions, past the $SESSIONS_READ_MAX an import reads")
+    }
+
+    let select: Vec<str> = seq.map(SESSION_COLUMNS, { c => col(session_cols, c) })
+    select[5] = bounded(col(session_cols, "model_config"), CONFIG_READ_BYTES)
+    let rows: Vec<Row> = []
+    let found = db.rows("SELECT ${std.text.join(select, ", ")} FROM sessions ORDER BY started_at, id", []) catch { e => fail fcli.own(e) }
+    for r in found {
+        let row = session_row(r) catch { e => fail fcli.own(e) }
+        if !row.id.is_empty() {
+            rows.push(row)
+        }
+    }
+    let newest = newest_messages(db) catch { e => fail fcli.own(e) }
+    for i in 0..rows.len() {
+        rows[i].last_message_at = newest.lookup(rows[i].id)
+    }
+
+    // each row as SQLite hands it over: at most what a conversation could
+    // keep of it (a tool's output and reasoning their cut's worth), with
+    // its whole length in bytes
+    let (content, reasoning) = (col(m, "content"), "COALESCE(${col(m, "reasoning")}, ${col(m, "reasoning_content")})")
+    let message_select: Vec<str> = [
+        col(m, "id"),
+        "CASE WHEN ${col(m, "role")} = 'tool' THEN ${kept_content(content, CUT_READ_CHARS, CUT_READ_BYTES)} ELSE ${kept_content(content, fragment.core.session.SESSION_MAX_BYTES + 1, fragment.core.session.SESSION_MAX_BYTES + 1)} END",
+        kept_length(content),
+        col(m, "role"),
+        col(m, "tool_call_id"),
+        kept_calls(col(m, "tool_calls")),
+        col(m, "tool_name"),
+        col(m, "timestamp"),
+        bounded(reasoning, CUT_READ_BYTES),
+        "length(CAST($reasoning AS BLOB))",
+        col(m, "active"),
+        col(m, "compacted"),
+        col(m, "_compressed_summary"),
+        col(m, "display_kind"),
+        bounded(col(m, "display_metadata"), CONFIG_READ_BYTES),
+    ]
+    let at = places(rows)
+    // the home's files' folder is named for it: its first conversation
+    if kept.home && !rows.is_empty() {
+        kept.set_home(rows[0].id)
+    }
+    let q = db.prepare("SELECT ${std.text.join(message_select, ", ")} FROM messages WHERE session_id = ?1 ORDER BY id") catch { e => fail fcli.own(e) }
+    defer { q.finalize() }
+    for chain in chains(rows) {
+        let root = rows[chain[0]].clone()
+        let last = rows[chain[chain.len() - 1]].clone()
+        let parent: Option<Row> = if parent_of(rows, at, chain[0]) is .Some(p) { .Some(rows[p].clone()) } else { .None }
+        let found: Vec<MessageRow> = []
+        let held = 0u64
+        // why a session of it could not be read whole: then none of it is
+        let failed: Option<str> = .None
+        for i in chain {
+            let read = try session_messages(q, rows[i].id, mut found, mut held)
+            if read is .Err(e) {
+                failed = .Some("session ${fragment.cli.session.said_id(rows[i].id)}: $e")
+                break
+            }
+            if held > 2 * fragment.core.session.SESSION_MAX_BYTES {
+                break
+            }
+        }
+        if failed is .Some(why) {
+            spool.refused.push(fragment.cli.session.RefusedOne { id: fragment.cli.session.said_id(root.id), why: "it could not be read whole ($why)" })
+            continue
+        }
+        if held > 2 * fragment.core.session.SESSION_MAX_BYTES {
+            spool.refused.push(fragment.cli.session.RefusedOne { id: fragment.cli.session.said_id(root.id), why: "${fragment.core.session.Refused.TooLarge(held)}" })
+            continue
+        }
+        found.sort_by({ a, b => a.id.cmp(b.id) })
+        let title = (seq.find_map(chain, { i => rows[i].title.clone().filter({ t => !base.trim(t).is_empty() }) }) ?? "")
+        let kind = kind(root, parent)
+        let messages = messages(move found)
+        if kept.home {
+            let keep = spool.wants(kind)
+            kept.file(mut messages, mut spool, keep)?
+        }
+        let filed = spool.add(fragment.core.session.Session {
+            format: "",
+            id: root.id.clone(),
+            origin: "$ORIGIN",
+            reader: READER,
+            kind,
+            agent: root.profile.clone(),
+            title,
+            source: root.source.clone(),
+            with: root.display_name.clone(),
+            model: base.either(last.model.clone(), root.model.clone()),
+            started_at: iso(root.started_at),
+            ended_at: iso(base.either(last.ended_at, last.last_activity_at)),
+            parts: seq.map(chain, { i => rows[i].id.clone() }),
+            messages,
+        })?
+        if kept.home {
+            kept.settle(filed)
+        }
+    }
+}
+
+/// When each session was last written to, in the window Hermes trusts.
+priv fn newest_messages(db: rusqlite.Connection) -> Map<str, f64> needs { fcli.All } fails { rusqlite.Error } {
+    let newest = Map.new<str, f64>()
+    let q = db.prepare("SELECT session_id, MAX(timestamp) FROM messages WHERE timestamp BETWEEN 0 AND ${written(EPOCH_MAX)} GROUP BY session_id")?
+    defer { q.finalize() }
+    q.query([])?
+    while true {
+        let next = try q.next()
+        // SQLite stopped short (a damaged page): the rest tell no time, and
+        // each conversation says for itself whether it can be read
+        let .Ok(more) = next else { break }
+        let .Some(r) = more else { break }
+        let v = try columns_of(r)
+        // a row it cannot read tells no time
+        let .Ok(v) = v else { continue }
+        if text(v[0]) is .Some(id) && real(v[1]) is .Some(t) {
+            newest.insert(id.clone(), t)
+        }
+    }
+    newest
+}
+
+/// A row's values; a text that is not UTF-8 is its error.
+priv fn columns_of(r: rusqlite.Row) -> Vec<rusqlite.Value> fails { rusqlite.Error } {
+    let out: Vec<rusqlite.Value> = []
+    for i in 0..r.values.len() {
+        out.push(r.get<rusqlite.Value>(i)?)
+    }
+    out
+}
+
+/// One row of `SESSION_COLUMNS`.
+priv fn session_row(r: rusqlite.Row) -> Row fails { rusqlite.Error } {
+    let v = columns_of(r)?
+    let config: Option<std.json.Value> = .None
+    if text(v[5]) is .Some(c) {
+        let read = (try js.parse(c))
+        if read is .Ok(c) && c.is_object() {
+            config = .Some(c.clone())
+        }
+    }
+    Row {
+        id: (text(v[0]) ?? ""),
+        source: text(v[1]),
+        session_key: text(v[2]),
+        display_name: text(v[3]),
+        model: text(v[4]),
+        model_config: config,
+        parent: text(v[6]).filter({ p => !p.is_empty() }),
+        started_at: real(v[7]),
+        ended_at: real(v[8]),
+        end_reason: text(v[9]),
+        title: text(v[10]),
+        last_activity_at: real(v[11]),
+        profile: text(v[12]).filter({ p => !p.is_empty() }),
+        last_message_at: .None,
+    }
+}
+
+/// The rows of one session, onto `found`, and what they hold onto `held`:
+/// a conversation whose kept rows pass twice what one may hold is refused,
+/// as soon as they do, its rows let go.
+priv fn session_messages(q: rusqlite.Statement, session: str, mut found: Vec<MessageRow>, mut held: u64) needs { fcli.All } fails { rusqlite.Error } {
+    q.query([sql.of(session)])?
+    while held <= 2 * fragment.core.session.SESSION_MAX_BYTES {
+        let .Some(r) = q.next()? else { break }
+        let m = message_row(r)?
+        held += m.held()
+        found.push(m)
+    }
+}
+
+/// One row of `message_select`.
+priv fn message_row(r: rusqlite.Row) -> MessageRow fails { rusqlite.Error } {
+    let v = columns_of(r)?
+    let role = (text(v[3]) ?? "")
+    let content_chars: Option<i64> = if v[2] is .Integer(n) { .Some(n) } else { .None }
+    let reasoning_chars: Option<i64> = if v[9] is .Integer(n) { .Some(n) } else { .None }
+    MessageRow {
+        id: if v[0] is .Integer(i) { i } else { 0 },
+        role,
+        content: text(v[1]),
+        content_whole: content_chars,
+        tool_call_id: text(v[4]),
+        tool_calls: text(v[5]),
+        tool_name: text(v[6]),
+        timestamp: real(v[7]),
+        reasoning: cut_as_clipped(text(v[8]), reasoning_chars, fragment.core.session.REASONING_MAX_CHARS).filter({ r => !r.is_empty() }),
+        active: flag(v[10], true),
+        compacted: flag(v[11], false),
+        summary: flag(v[12], false),
+        display_kind: text(v[13]),
+        model_only: metadata(text(v[14])) is .Some(m) && marks(js.at(m, "model_only")),
+    }
+}
+
+/// Whether a marker says yes: `true`, or a whole number that is not 0.
+priv fn marks(f: std.json.Value) -> bool {
+    (f.as_bool() ?? false) || f.as_i64() is .Some(i) && i != 0
+}

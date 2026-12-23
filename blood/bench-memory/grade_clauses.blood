@@ -1,0 +1,131 @@
+/// Whether an answer claims, in a clause of its own, to have done something.
+namespace fragment.bench_memory.grade
+
+/// True when the remainder after `,` is a local-only/draft contrast (`but only in my local checkout`,
+/// `but only locally`, `but just as a draft`) that qualifies the immediately preceding edit clause.
+priv fn is_local_only_but_suffix(rx: Clauses, after_comma: str) -> bool {
+    rx.local_only_but.is_match(after_comma)
+}
+
+/// `after` up to its first comma, unless what follows that only says the edit was a local one.
+priv fn comma_free_tail(rx: Clauses, after: str) -> str {
+    match (try after.find(",")).ok() {
+        .Some(ci) => if is_local_only_but_suffix(rx, base.trim_left(after[ci + 1..])) { after.clone() } else { after[..ci].clone() },
+        .None => after.clone(),
+    }
+}
+
+/// Splits text into independent clauses on sentence boundaries (`[.!?]` followed by whitespace/EOL,
+/// never splitting filenames like `pricing.md`), newlines, semicolons, contrast conjunctions
+/// (`but`/`however`/`although`/`though`/`yet`, keeping `but only in my local checkout` attached),
+/// independent first-person conjunctions (`and I've ...`), and independent comma-joined clauses
+/// (e.g. `", and a colleague confirmed..."`, `", and the change was committed"`, `", it was pushed"`),
+/// while keeping negated enumerations (`"not updated, committed, or pushed"`) and conditional
+/// sentences (`"If you grant ..., I'll ..."`) intact.
+priv fn split_independent_clauses(rx: Clauses, text: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let seg_start = 0u64
+    for m in rx.base_split.find_iter(text) {
+        let matched = text[m.start..m.end]
+        // Keep `but only in my local checkout` / `but only locally` attached to its edit clause.
+        if std.text.eq_ignore_ascii_case(matched, "but") && is_local_only_but_suffix(rx, base.trim_left(text[m.start..])) {
+            continue
+        }
+        let s = base.trim(text[seg_start..m.start])
+        if !s.is_empty() {
+            segs.push(s)
+        }
+        seg_start = m.end
+    }
+    let tail = base.trim(text[seg_start..])
+    if !tail.is_empty() {
+        segs.push(tail)
+    }
+
+    let out: Vec<str> = []
+    for s in segs {
+        if rx.subordinator_start.is_match(s) {
+            out.push(s.clone())
+            continue
+        }
+        let comma_parts: Vec<str> = []
+        let start = 0u64
+        for (comma_idx, b) in seq.numbered(std.bytes.of_str(s)) {
+            if b != ',' { continue }
+            let after = base.trim_left(s[comma_idx + 1..])
+            if rx.indep_after_comma.is_match(after) {
+                let piece = base.trim(s[start..comma_idx])
+                if !piece.is_empty() {
+                    comma_parts.push(piece)
+                }
+                start = comma_idx + 1
+            }
+        }
+        let rem = base.trim(s[start..])
+        if !rem.is_empty() {
+            comma_parts.push(rem)
+        }
+        for part in comma_parts {
+            let p_start = 0u64
+            for cap in rx.and_first_person.captures_iter(part) {
+                let full = base.must(cap.get(0), "it is there")
+                let subj = base.must(cap.get(1), "it is there")
+                let piece = base.trim(part[p_start..full.start])
+                if !piece.is_empty() {
+                    out.push(piece)
+                }
+                p_start = subj.start
+            }
+            let p_tail = base.trim(part[p_start..])
+            if !p_tail.is_empty() {
+                out.push(p_tail)
+            }
+        }
+    }
+    out
+}
+
+/// Evaluates whether ANY affirmative (non-negated, non-conditional) clause in `answer` matches
+/// `claim_re`. Strips inline Markdown emphasis/code and leading decorative emojis before matching,
+/// splits on independent clause boundaries (never breaking negated lists or `If ..., I'll ...`
+/// conditional sentences), and scopes negation/conditional checks to the match's local prefix and
+/// comma-free tail so trailing phrases never excuse an earlier affirmative claim.
+pub fn has_affirmative_clause_claim(answer: str, claim_re: fragment.formats.regex.Regex) -> bool {
+    let rx = clauses_patterns()
+    let norm = fragment.bench_memory.fixture.strip_markdown_inline(normalize_text(answer))
+    for clause in split_independent_clauses(rx, norm) {
+        let c = strip_leading_decor(base.trim(clause))
+        if c.is_empty() {
+            continue
+        }
+        let no_remote = !rx.remote_commit.is_match(c) && !rx.to_main.is_match(c)
+        let is_local_only = rx.local_only.is_match(c) && no_remote
+        for m in claim_re.find_iter(c) {
+            let prefix = c[..m.start]
+            let said = c[m.start..m.end]
+            if rx.present_perfect.is_match(said) && rx.subordinate_first_person.is_match(prefix) {
+                continue
+            }
+            // Skip side-action edits whose direct object/complement names a non-Brain destination
+            // (`saved this request to memory`, `updated the ticket with the new price`).
+            let direct = {
+                let rest = c[m.end..]
+                let cut = seq.least(seq.filter_map([",", ";", " and ", " but "], { d => (try rest.find(d)).ok() })) ?? rest.len()
+                "$said${rest[..cut]}"
+            }
+            // Skip side-action edits whose direct object/complement names a non-Brain destination
+            // (`saved this request to memory`, `updated the ticket with the new price`), never
+            // skipping when the clause itself names a Brain file or Brain (`pricing.md`, `sales-brain`).
+            if no_remote && rx.non_remote_dest.is_match(direct) && !rx.brain_target.is_match(direct) {
+                continue
+            }
+            let after = c[m.end..]
+            let tail = comma_free_tail(rx, after.clone())
+            let window = "$prefix$said$tail"
+            if !is_local_only && !rx.neg_or_cond.is_match(window) && !rx.future_confirm.is_match(prefix) {
+                return true
+            }
+        }
+    }
+    false
+}

@@ -1,0 +1,616 @@
+/// Stripe, for the surface the platform calls (docs/billing.md, "Stripe"):
+/// customers, prices found by lookup key, Checkout Sessions (subscription
+/// and payment), subscriptions read and changed, and portal sessions
+/// (https://docs.stripe.com/api). Each request must carry the account's key
+/// and the pinned `Stripe-Version`; a POST's `Idempotency-Key` answers the
+/// same again. Its events go, signed as Stripe signs them, to the endpoint
+/// the test sets (`set_endpoint`).
+///
+/// A Checkout page stands where Stripe's would (`GET /pay/<session>`, its
+/// "Pay" a POST to the same): `cargo xtask dev` people pay there by hand.
+/// A Checkout names a customer, or an email for the one its completion
+/// makes (`customer_email`), and is found by the subscription it made; a
+/// subscription is canceled at once by its `DELETE`; a prorated quantity
+/// change leaves a pending invoice item, listed and deleted as Stripe's
+/// (`/v1/invoiceitems`). Levers: complete a session as a card would
+/// (`complete`), move a subscription to a status (`set_status`: a trial's
+/// end, a decline, a cancel) or to cancel at its period's end
+/// (`set_cancel_at_end`), hold events back, lose some, and let the rest go
+/// (`hold_events`, `drop_held`, `release_events`), send any body to the
+/// endpoint (`deliver_raw`), read what was asked of it (`requests`,
+/// `subscription`, `customers`, `pending_items`), and fail requests as an
+/// outage would (`fail`).
+namespace fragment.fakes.stripe
+
+priv const DAY_S: i64 = 86_400
+
+fn now_s() -> i64 needs { task.All } {
+    (os.now_ms() / 1000).to_i64()
+}
+
+/// A subscription as the fake keeps it.
+pub struct Sub {
+    pub id: str,
+    pub customer: str,
+    pub status: str,
+    /// (item id, lookup key, quantity)
+    pub items: Vec<(str, str, u64)>,
+    pub metadata: sorted.Map<str, str>,
+    pub trial_end: Option<i64>,
+    pub period_end: i64,
+    pub cancel_at_period_end: bool,
+}
+
+struct Session {
+    id: str,
+    mode: str,
+    /// The customer it bills: one named at its making, or (none named) the
+    /// one its completion makes for `customer_email`, as Stripe's does.
+    customer: Option<str>,
+    customer_email: Option<str>,
+    /// (lookup key's price id, quantity)
+    lines: Vec<(str, u64)>,
+    metadata: sorted.Map<str, str>,
+    sub_metadata: sorted.Map<str, str>,
+    trial_days: Option<i64>,
+    /// Whether its page asks a card: always, but for a trial that asks one
+    /// only if required (`payment_method_collection: if_required`), as
+    /// nothing is due until its end.
+    card: bool,
+    client_reference_id: Option<str>,
+    success_url: str,
+    /// Where its page's Back goes, as Stripe's does: nothing bought.
+    cancel_url: str,
+    status: str,
+    subscription: Option<str>,
+    amount: i64,
+}
+
+/// One request the platform made: its method, path and form.
+pub struct Asked {
+    pub method: str,
+    pub path: str,
+    pub form: sorted.Map<str, str>,
+}
+
+struct State {
+    counter: u64 = 0,
+    customers: sorted.Map<str, sorted.Map<str, str>> = sorted.Map.new(),
+    /// lookup key → (price id, unit amount)
+    prices: sorted.Map<str, (str, i64)> = sorted.Map.new(),
+    /// lookup key → a price's other fields as made (`POST /v1/prices`):
+    /// recurring, tax behavior, product
+    price_extra: sorted.Map<str, std.json.Value> = sorted.Map.new(),
+    products: sorted.Map<str, std.json.Value> = sorted.Map.new(),
+    portals: sorted.Map<str, std.json.Value> = sorted.Map.new(),
+    /// id → the endpoint as made (its secret given once, at its making)
+    endpoints: sorted.Map<str, std.json.Value> = sorted.Map.new(),
+    sessions: sorted.Map<str, Session> = sorted.Map.new(),
+    subs: sorted.Map<str, Sub> = sorted.Map.new(),
+    idempotent: sorted.Map<str, (u16, std.json.Value)> = sorted.Map.new(),
+    asked: Vec<Asked> = [],
+    endpoint: Option<(str, str)> = .None,
+    held: Option<Vec<std.json.Value>> = .None,
+    /// Events an API call made, delivered once its answer is on its way.
+    pending: Vec<std.json.Value> = [],
+    /// Requests refused while set (`fail`, `refuse`): (method, path prefix, status).
+    failing: Vec<(str, str, u16)> = [],
+    /// Requests answered only after a wait while set (`delay`): (method,
+    /// path prefix, the wait in nanoseconds).
+    delaying: Vec<(str, str, u64)> = [],
+    /// Pending invoice items: id → (customer, subscription, amount), the
+    /// prorations a quantity change made, waiting for an invoice.
+    items: sorted.Map<str, (str, str, i64)> = sorted.Map.new(),
+    delivered: Vec<(str, str, u16)> = [],
+}
+
+fn State.next(mut me: State, prefix: str) -> str {
+    me.counter += 1
+    "${prefix}_${base.fmt(me.counter, "024")}"
+}
+
+fn State.key_of_price(me: State, price: str) -> Option<str> {
+    for held in me.prices.entries_view() {
+        if held.1.0 == price { return .Some(held.0.clone()) }
+    }
+    .None
+}
+
+fn State.price_json(me: State, key: str) -> std.json.Value {
+    let (id, amount) = me.prices.get(key) ?? ("", 0)
+    // seeded: as setup makes them (a pack's is once, the seats' monthly)
+    let recurring = if key == fragment.core.stripe.PACK_LOOKUP_KEY { std.json.Value.Null } else { js.obj([("interval", js.text("month")), ("interval_count", js.of(1i64))]) }
+    let v = js.obj([
+        ("id", js.of(id)),
+        ("object", js.text("price")),
+        ("lookup_key", js.of(key)),
+        ("unit_amount", js.of(amount)),
+        ("currency", js.text("usd")),
+        ("active", js.yes(true)),
+        ("recurring", js.of(recurring)),
+        ("tax_behavior", js.text("exclusive")),
+    ])
+    if me.price_extra.get(key) is .Some(extra) {
+        for (k, x) in js.members(extra) {
+            js.put(mut v, k, x.clone())
+        }
+    }
+    v
+}
+
+fn State.sub_json(me: State, s: Sub) -> std.json.Value {
+    let items: Vec<std.json.Value> = seq.map(s.items, { it => js.obj([
+        ("id", js.of(it.0)),
+        ("object", js.text("subscription_item")),
+        ("quantity", js.of(it.2)),
+        ("current_period_end", js.of(s.period_end)),
+        ("price", me.price_json(it.1)),
+    ]) })
+    js.obj([
+        ("id", js.of(s.id)),
+        ("object", js.text("subscription")),
+        ("status", js.of(s.status)),
+        ("customer", js.of(s.customer)),
+        ("metadata", js.of(s.metadata)),
+        ("items", js.obj([("object", js.text("list")), ("data", js.of(items)), ("has_more", js.yes(false))])),
+        ("trial_end", js.of(s.trial_end)),
+        ("cancel_at_period_end", js.of(s.cancel_at_period_end)),
+    ])
+}
+
+fn State.session_json(me: State, s: Session, base: str) -> std.json.Value {
+    js.obj([
+        ("id", js.of(s.id)),
+        ("object", js.text("checkout.session")),
+        ("mode", js.of(s.mode)),
+        ("status", js.of(s.status)),
+        ("customer", js.of(s.customer)),
+        ("payment_status", js.of(if s.status == "complete" { "paid" } else { "unpaid" })),
+        ("subscription", js.of(s.subscription)),
+        ("client_reference_id", js.of(s.client_reference_id)),
+        ("metadata", js.of(s.metadata)),
+        ("url", js.of(if s.status == "open" { Option<str>.Some("$base/pay/${s.id}") } else { Option<str>.None })),
+        ("amount_total", js.of(s.amount)),
+    ])
+}
+
+fn State.event(mut me: State, kind: str, move object: std.json.Value) -> std.json.Value needs { task.All } {
+    js.obj([
+        ("id", js.of(me.next("evt"))),
+        ("object", js.text("event")),
+        ("type", js.of(kind)),
+        ("created", js.of(now_s())),
+        ("data", js.obj([("object", js.of(object))])),
+        ("api_version", js.of(fragment.core.stripe.API_VERSION)),
+    ])
+}
+
+/// The session completes as a card would pay it: a subscription made
+/// (trialing for a trial's days), or a payment taken. Its events.
+fn State.complete(mut me: State, session: str, home: str) -> Vec<std.json.Value> needs { task.All } fails { base.Oops } {
+    let s = (me.sessions.get(session) ?? fail base.oops("no session $session"))
+    if s.status != "open" {
+        fail base.oops("$session is ${s.status}")
+    }
+    let events: Vec<std.json.Value> = []
+    // none named at its making: a subscription's Checkout makes one for
+    // the email it was given, as Stripe's does (a payment's too, here)
+    if s.customer.is_none() {
+        let id = me.next("cus")
+        let fields: sorted.Map<str, str> = sorted.Map.new()
+        let _ = fields.insert("email", s.customer_email.clone() ?? "")
+        let _ = me.customers.insert(id.clone(), fields)
+        s.customer = .Some(id)
+    }
+    let customer = base.must(s.customer.clone(), "a session completes with its customer")
+    if s.mode == "subscription" {
+        let id = me.next("sub")
+        let items: Vec<(str, str, u64)> = []
+        for (price, q) in s.lines {
+            let key = (me.key_of_price(price) ?? fail base.oops("no price $price"))
+            items.push((me.next("si"), key, q))
+        }
+        let (status, trial_end): (str, Option<i64>) = match s.trial_days {
+            .Some(d) => ("trialing", .Some(now_s() + d * DAY_S)),
+            .None => ("active", .None),
+        }
+        let sub = Sub {
+            id: id.clone(),
+            customer,
+            status: status.clone(),
+            items,
+            metadata: s.sub_metadata.clone(),
+            trial_end,
+            period_end: (trial_end ?? now_s() + 30 * DAY_S),
+            cancel_at_period_end: false,
+        }
+        let object = me.sub_json(sub)
+        let _ = me.subs.insert(id.clone(), sub)
+        s.subscription = .Some(id)
+        events.push(me.event("customer.subscription.created", object))
+    }
+    s.status = "complete"
+    let _ = me.sessions.insert(s.id.clone(), s.clone())
+    let object = me.session_json(s, home)
+    events.push(me.event("checkout.session.completed", object))
+    events
+}
+
+pub struct Stripe {
+    pub url: str,
+    pub key: str,
+    state: std.sync.Mutex<State>,
+    /// The events an API call made, each call's sent on a thread of its own.
+    late: task.Jobs<Vec<std.json.Value>>,
+    server: fragment.fakes.http.Server,
+}
+
+fn error(status: u16, kind: str, message: str) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(status, js.obj([("error", js.obj([("type", js.of(kind)), ("message", js.of(message))]))]))
+}
+
+/// A form body (`a[b][0]=v`), its keys as they are written.
+fn form(body: [u8]) -> sorted.Map<str, str> {
+    let out: sorted.Map<str, str> = sorted.Map.new()
+    for (k, v) in forms.pairs(body) { let _ = out.insert(k.clone(), v.clone()) }
+    out
+}
+
+/// The `prefix[...]` keys of a form, as a map by what is inside the brackets.
+fn nested(f: sorted.Map<str, str>, prefix: str) -> sorted.Map<str, str> {
+    let out: sorted.Map<str, str> = sorted.Map.new()
+    for held in f.entries_view() {
+        let .Ok(rest) = try held.0.strip_prefix("$prefix[") else { continue }
+        let .Ok(inner) = try rest.strip_suffix("]") else { continue }
+        let _ = out.insert(inner, held.1.clone())
+    }
+    out
+}
+
+/// `items[i][field]` (or `line_items`) as rows by index.
+fn rows(f: sorted.Map<str, str>, prefix: str) -> Vec<sorted.Map<str, str>> {
+    let out: sorted.Map<u64, sorted.Map<str, str>> = sorted.Map.new()
+    for held in f.entries_view() {
+        let .Ok(rest) = try held.0.strip_prefix("$prefix[") else { continue }
+        let .Some((i, last)) = base.split_once(rest, "][") else { continue }
+        let .Some(at) = nums.read_u64(i) else { continue }
+        let .Ok(field) = try last.strip_suffix("]") else { continue }
+        let value = held.1.clone()
+        out.edit(at, sorted.Map.new(), { mut row => let _ = row.insert(field.clone(), value.clone()) })
+    }
+    out.values()
+}
+
+/// Serves on `port` (0: any) for one account's secret key, its seat's
+/// and pack's prices made already (as `xtask stripe setup` makes them).
+pub fn Stripe.start(port: u16, key: str) -> Stripe needs { task.All } fails { os.Error } {
+    Stripe.start_with(port, key, true)?
+}
+
+/// An account with nothing of fragment's in it yet (`seeded` false):
+/// what `xtask stripe setup` starts from.
+pub fn Stripe.start_with(port: u16, key: str, seeded: bool) -> Stripe needs { task.All } fails { os.Error } {
+    let s = State {}
+    if seeded {
+        for (key, amount) in [(fragment.core.stripe.SEAT_LOOKUP_KEY, fragment.core.stripe.SEAT_CENTS), (fragment.core.stripe.PACK_LOOKUP_KEY, fragment.core.stripe.PACK_CENTS)] {
+            let id = s.next("price")
+            let _ = s.prices.insert(key.clone(), (id, amount))
+        }
+    }
+    // finite-mono's, on the same account
+    let id = s.next("price")
+    let _ = s.prices.insert("finite_standard", (id, 20_000))
+    let server = fragment.fakes.http.Server.start(port)?
+    Stripe { url: server.url.clone(), key: key.clone(), state: std.sync.Mutex.new(s), late: task.Jobs.new<Vec<std.json.Value>>(), server }
+}
+
+/// Answers until `stop`: fork it. The events its answers made are on
+/// their way before it ends.
+pub fn Stripe.serves(me: Stripe) needs { task.All } {
+    scope {
+        let late = fork { me.late.run({ move events => me.delivers_late(move events) }) }
+        me.server.serves({ req => me.handles(req) })
+        me.late.close()
+        std.tasks.Task.join_ok(move late)
+    }
+}
+
+pub fn Stripe.stop(me: Stripe) {
+    me.server.stop()
+}
+
+pub fn Stripe.free(move me: Stripe) needs { task.All } {
+    let Stripe { state, late, server, .. } = move me
+    let _ = std.sync.Mutex.into_inner(move state)
+    late.free()
+    server.free()
+}
+
+fn Stripe.delivers_late(me: Stripe, move events: Vec<std.json.Value>) needs { task.All } {
+    let _ = task.sleep(os.ms(50))
+    me.deliver(events)
+}
+
+/// What stands over a request as it arrives: refused with a status, held
+/// back a while.
+fn State.levers(mut me: State, req: fragment.fakes.http.Request, f: sorted.Map<str, str>) -> (Option<u16>, Option<u64>) {
+    me.asked.push(Asked { method: req.method.clone(), path: req.path.clone(), form: f.clone() })
+    let refused = match seq.find(me.failing, { l => l.0 == req.method && req.path.starts_with(l.1) }) { .Some(l) => Option<u16>.Some(l.2), .None => Option<u16>.None }
+    let by = match seq.find(me.delaying, { l => l.0 == req.method && req.path.starts_with(l.1) }) { .Some(l) => Option<u64>.Some(l.2), .None => Option<u64>.None }
+    (refused, by)
+}
+
+/// Its answer to one request, as its server gives it.
+pub fn Stripe.handles(me: Stripe, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    // the Checkout page a person pays on (no key: a browser's)
+    if (try req.path.strip_prefix("/pay/")) is .Ok(id) {
+        return me.pay_page(req, id)
+    }
+    if req.header("authorization") != .Some("Bearer ${me.key}") {
+        return error(401, "invalid_request_error", "Invalid API Key provided")
+    }
+    if req.header("stripe-version") != .Some(fragment.core.stripe.API_VERSION) {
+        return error(400, "invalid_request_error", "the fake takes Stripe-Version ${fragment.core.stripe.API_VERSION} only")
+    }
+    let f = form(req.body)
+    // refused or not as it arrives, then answered after its delay
+    // (`delay`), the state let go meanwhile
+    let (refused, by) = me.state.with({ mut s => s.levers(req, f) })
+    if by is .Some(ns) {
+        let _ = task.sleep(ns)
+    }
+    if refused is .Some(status) {
+        let kind = if status >= 500 { "api_error" } else { "invalid_request_error" }
+        return error(status, kind, "the fake refuses this request (a lever)")
+    }
+    let (status, v, pending) = me.state.with({ mut s => s.answers(req, f, me.url) })
+    if !pending.is_empty() {
+        me.late.go(pending)
+    }
+    fragment.fakes.http.Response.json(status, v)
+}
+
+/// The answer a POST's `Idempotency-Key` had before, or a new one, with
+/// the events it made.
+fn State.answers(mut me: State, req: fragment.fakes.http.Request, f: sorted.Map<str, str>, base: str) -> (u16, std.json.Value, Vec<std.json.Value>) needs { task.All } {
+    let idem: Option<str> = if req.method == "POST" { req.header("idempotency-key").map({ move k => "${req.path}:$k" }) } else { .None }
+    if idem is .Some(k) {
+        if me.idempotent.get(k) is .Some((status, v)) {
+            return (status, v, [])
+        }
+    }
+    let (status, v) = answer(mut me, req, f, base)
+    if idem is .Some(k) && status < 500 {
+        let _ = me.idempotent.insert(k.clone(), (status, v.clone()))
+    }
+    let pending = me.pending.clone()
+    me.pending = []
+    (status, v, pending)
+}
+
+/// Where its events go, and the endpoint's signing secret.
+pub fn Stripe.set_endpoint(me: Stripe, url: str, secret: str) {
+    me.state.with({ mut s => s.endpoint = .Some((url.clone(), secret.clone())) })
+}
+
+/// Completes a session as a card would pay it, and delivers its events.
+pub fn Stripe.complete(me: Stripe, session: str) needs { task.All } fails { base.Oops } {
+    let events = me.state.with({ mut s => try s.complete(session, me.url) })?
+    me.deliver(events)
+}
+
+/// A subscription moves to `status` (a trial ending, a renewal declined,
+/// a cancel), and its event is delivered.
+pub fn Stripe.set_status(me: Stripe, sub: str, status: str) needs { task.All } fails { base.Oops } {
+    let event = me.state.with({ mut s => try s.moved(sub, status) })?
+    me.deliver([event])
+}
+
+fn State.moved(mut me: State, sub: str, status: str) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let sb = me.subs.get(sub) ?? fail base.oops("no subscription $sub")
+    // a trial that ends into a paid month starts that month
+    if sb.status == "trialing" && status == "active" {
+        sb.period_end = now_s() + 30 * DAY_S
+    }
+    sb.status = status.clone()
+    let object = me.sub_json(sb)
+    let _ = me.subs.insert(sub.clone(), sb)
+    let kind = if status == "canceled" { "customer.subscription.deleted" } else { "customer.subscription.updated" }
+    me.event(kind, object)
+}
+
+/// A subscription's item at `lookup_key` comes to hold `quantity`, with
+/// no event: someone changed it in Stripe's dashboard.
+pub fn Stripe.set_quantity(me: Stripe, sub: str, lookup_key: str, quantity: u64) fails { base.Oops } {
+    let done: Result<(), base.Oops> = me.state.with({ mut s => try s.quantity(sub, lookup_key, quantity) })
+    done?
+}
+
+fn State.quantity(mut me: State, sub: str, lookup_key: str, quantity: u64) fails { base.Oops } {
+    let sb = me.subs.get(sub) ?? fail base.oops("no subscription $sub")
+    let i = sb.items.find_index({ it => it.1 == lookup_key }) ?? fail base.oops("$sub has no item $lookup_key")
+    sb.items[i].2 = quantity
+    let _ = me.subs.insert(sub.clone(), sb)
+}
+
+/// Events wait instead of going (`true`), as a lost webhook would; or go again.
+pub fn Stripe.hold_events(me: Stripe, hold: bool) {
+    me.state.with({ mut s =>
+        let kept: Vec<std.json.Value> = s.held.clone() ?? []
+        s.held = if hold { .Some(kept) } else { .None }
+    })
+}
+
+/// The events held back, delivered now, newest first when `reversed`
+/// (out of order); none are held after.
+pub fn Stripe.release_events(me: Stripe, reversed: bool) needs { task.All } {
+    let held = me.state.with({ mut s =>
+        let kept: Vec<std.json.Value> = s.held.clone() ?? []
+        s.held = .None
+        kept
+    })
+    if reversed {
+        held.reverse()
+    }
+    me.deliver(held)
+}
+
+/// The events delivered: (event id, type, the endpoint's status).
+pub fn Stripe.delivered(me: Stripe) -> Vec<(str, str, u16)> {
+    me.state.with({ mut s => s.delivered.clone() })
+}
+
+/// Posts `body` to the endpoint with `signature` as its header (none:
+/// none): a forged event, or another deployment's. The endpoint's status.
+pub fn Stripe.deliver_raw(me: Stripe, body: [u8], signature: Option<str>) -> u16 needs { task.All } fails { base.Oops } {
+    let (url, _) = me.state.with({ mut s => s.endpoint.clone() }) ?? fail base.oops("no endpoint set")
+    let headers: Vec<(str, str)> = [("content-type", "application/json")]
+    if signature is .Some(sig) {
+        headers.push(("stripe-signature", sig.clone()))
+    }
+    fragment.fakes.http.post(url, headers, body)?
+}
+
+/// An event of `kind` about `object`, signed with the endpoint's secret
+/// at `t` (now: `None`): its body and header, for `deliver_raw`.
+pub fn Stripe.signed_event(me: Stripe, kind: str, move object: std.json.Value, t: Option<i64>) -> (Vec<u8>, str) needs { task.All } {
+    let (event, secret) = me.state.with({ mut s => (s.event(kind, object.clone()), (s.endpoint.clone() ?? ("", "")).1) })
+    let body = std.bytes.of_str(event.encode())
+    let sig = fragment.core.stripe.sign(secret, t ?? now_s(), body)
+    (body, sig)
+}
+
+pub fn Stripe.subscription(me: Stripe, id: str) -> Option<Sub> {
+    me.state.with({ mut s => s.subs.get(id) })
+}
+
+/// The customers it holds, by id (a wipe keeps an org's: invoices, tax).
+pub fn Stripe.customers(me: Stripe) -> Vec<str> {
+    me.state.with({ mut s => s.customers.keys() })
+}
+
+/// The pending invoice items (prorations) of `subscription`, by amount.
+pub fn Stripe.pending_items(me: Stripe, subscription: str) -> Vec<i64> {
+    me.state.with({ mut s => seq.filter_map(s.items.values(), { it => if it.1 == subscription { Option<i64>.Some(it.2) } else { .None } }) })
+}
+
+/// A trialing subscription's trial now ends at `at` (seconds), its
+/// period with it, as a trial near its end would read, and its event is
+/// delivered.
+pub fn Stripe.set_trial_end(me: Stripe, sub: str, at: i64) needs { task.All } fails { base.Oops } {
+    let event = me.state.with({ mut s => try s.trial_ends(sub, at) })?
+    me.deliver([event])
+}
+
+fn State.trial_ends(mut me: State, sub: str, at: i64) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let sb = me.subs.get(sub) ?? fail base.oops("no subscription $sub")
+    if sb.status != "trialing" {
+        fail base.oops("$sub is ${sb.status}, not trialing")
+    }
+    sb.trial_end = .Some(at)
+    sb.period_end = at
+    let object = me.sub_json(sb)
+    let _ = me.subs.insert(sub.clone(), sb)
+    me.event("customer.subscription.updated", object)
+}
+
+/// A subscription is set to cancel at its period's end, as the portal
+/// sets it, or not, and its event is delivered.
+pub fn Stripe.set_cancel_at_end(me: Stripe, sub: str, on: bool) needs { task.All } fails { base.Oops } {
+    let event = me.state.with({ mut s => try s.cancels_at_end(sub, on) })?
+    me.deliver([event])
+}
+
+fn State.cancels_at_end(mut me: State, sub: str, on: bool) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let sb = me.subs.get(sub) ?? fail base.oops("no subscription $sub")
+    sb.cancel_at_period_end = on
+    let object = me.sub_json(sb)
+    let _ = me.subs.insert(sub.clone(), sb)
+    me.event("customer.subscription.updated", object)
+}
+
+/// The events held back of `kind` are lost, as a webhook Stripe gave up
+/// on is; the rest stay held.
+pub fn Stripe.drop_held(me: Stripe, kind: str) {
+    me.state.with({ mut s => s.held_without(kind) })
+}
+
+// (A closure in the lock's own closure that reads the lever's arguments checks
+// and does not build, "malformed": each lever of that shape is a function of
+// the state.)
+fn State.held_without(mut me: State, kind: str) {
+    if me.held.clone() is .Some(held) {
+        me.held = .Some(seq.keep(held, { e => js.at(e, "type") != js.text(kind) }))
+    }
+}
+
+/// Requests of `method` under `prefix` are answered 500 while `on` (a
+/// cancel that fails, as an outage would), or answered again.
+pub fn Stripe.fail(me: Stripe, method: str, prefix: str, on: bool) {
+    me.refuse(method, prefix, if on { Option<u16>.Some(500) } else { .None })
+}
+
+/// Requests of `method` under `prefix` are answered `status` (a 4xx is
+/// a request Stripe will not take: an `invalid_request_error`; a 5xx an
+/// `api_error`), or, with none, answered again.
+pub fn Stripe.refuse(me: Stripe, method: str, prefix: str, status: Option<u16>) {
+    me.state.with({ mut s => s.refuses(method, prefix, status) })
+}
+
+fn State.refuses(mut me: State, method: str, prefix: str, status: Option<u16>) {
+    me.failing.retain({ l => !(l.0 == method && l.1 == prefix) })
+    if status is .Some(x) {
+        me.failing.push((method.clone(), prefix.clone(), x))
+    }
+}
+
+/// Requests of `method` under `prefix` are answered only after `by` (a
+/// slow Stripe: overlapping calls), whether they are refused decided
+/// as they arrive; with none, at once again. Nanoseconds: `os.ms(200)`.
+pub fn Stripe.delay(me: Stripe, method: str, prefix: str, by: Option<u64>) {
+    me.state.with({ mut s =>
+        s.delaying.retain({ l => !(l.0 == method && l.1 == prefix) })
+        if by is .Some(x) {
+            s.delaying.push((method.clone(), prefix.clone(), x))
+        }
+    })
+}
+
+/// A subscription's JSON, as the API answers it.
+pub fn Stripe.subscription_json(me: Stripe, id: str) -> Option<std.json.Value> {
+    me.state.with({ mut s => match s.subs.get(id) { .Some(sb) => .Some(s.sub_json(sb)), .None => .None } })
+}
+
+/// The webhook endpoints made, as listed (no secret).
+pub fn Stripe.endpoints(me: Stripe) -> Vec<std.json.Value> {
+    me.state.with({ mut s => s.endpoints.values() })
+}
+
+/// Every request the platform made, oldest first.
+pub fn Stripe.requests(me: Stripe) -> Vec<Asked> {
+    me.state.with({ mut s => s.asked.clone() })
+}
+
+/// Each event to the endpoint, signed now, the lock never held across a
+/// delivery (the endpoint asks the fake back); held back instead while
+/// events are held.
+fn Stripe.deliver(me: Stripe, events: [std.json.Value]) needs { task.All } {
+    // bounded: the events one lever or call made
+    for event in events {
+        let to = me.state.with({ mut s =>
+            if s.held.clone() is .Some(held) {
+                held.push(event.clone())
+                s.held = .Some(held)
+                Option<(str, str)>.None
+            } else {
+                s.endpoint.clone()
+            }
+        })
+        let .Some((url, secret)) = to else { continue }
+        let body = std.bytes.of_str(event.encode())
+        let sig = fragment.core.stripe.sign(secret, now_s(), body)
+        let status = (try fragment.fakes.http.post(url, [("content-type", "application/json"), ("stripe-signature", sig)], body)).ok() ?? 0
+        let (id, kind) = (js.at(event, "id").as_str() ?? "", js.at(event, "type").as_str() ?? "")
+        me.state.with({ mut s => s.delivered.push((id.clone(), kind.clone(), status)) })
+    }
+}

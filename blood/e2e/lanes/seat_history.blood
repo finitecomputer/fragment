@@ -1,0 +1,341 @@
+/// An org's seat history (docs/billing.md, "Seat history"; FIN-855): each
+/// path that changes a seat writes exactly one entry in its org's
+/// governance log, naming the seat, its person, the change and who made it
+/// (an admin's add and removal, a staff comp, its kind and its end, an
+/// offer accepted, a move between orgs, a Stripe lapse); the same step
+/// again writes none; and the seats held on each day of the month are
+/// worked out from the log alone.
+namespace fragment.e2e.lanes.seat_history
+
+/// How long a Checkout's seat may take to be held (Stripe's events).
+priv const HELD: u64 = os.secs(20)
+/// Pages of an org's log read at most: an e2e org's are few.
+priv const PAGES_MAX: u64 = 10
+
+priv fn email(i: str) -> str needs { e2e.All } {
+    "seats-$i-${e2e.key().pubkey_hex()[..10]}@e2e.test"
+}
+
+/// `org`'s seat entries, oldest first, every page of its log.
+priv fn seat_log(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, org: str) -> Vec<std.json.Value> needs { e2e.All } fails { base.Oops } {
+    let out: Vec<std.json.Value> = []
+    let before: Option<u64> = .None
+    for _ in 0..PAGES_MAX {
+        let q = (before.map({ move b => "?before=$b" }) ?? "")
+        let r = api.signed(s.operator, "GET", "/api/admin/orgs/$org/content$q", .None)?
+        if !(r.status == 200) { fail base.oops("$org's log: $r") }
+        let log = (js.items(js.at(r.body, "log")))
+        out.append_cloned(log.filter({ e => js.at(e, "action").as_str().and_then({ move a => fragment.core.seat_log.Action.parse(a) }).is_some() }))
+        match js.at(r.body, "next").as_u64() {
+            .Some(n) => before = .Some(n),
+            .None => {
+                out.reverse()
+                return out
+            }
+        }
+    }
+    fail base.oops("$org's log is more than $PAGES_MAX pages")
+}
+
+/// The entries after the first `n` (none: none).
+priv fn after(log: [std.json.Value], n: u64) -> Vec<std.json.Value> {
+    (e2e.reach(log, n, .None) ?? [])
+}
+
+/// The `n`th entry (none: null).
+priv fn at(log: [std.json.Value], n: u64) -> std.json.Value {
+    if n < log.len() { log[n].clone() } else { std.json.Value.Null }
+}
+
+/// Whether `entries` are one entry: `action` on `seat` by `by` (its
+/// actor `actor`), its person `person`.
+priv fn one(entries: [std.json.Value], action: fragment.core.seat_log.Action, seat: str, by: str, actor: str, person: Option<str>) -> bool {
+    if entries.len() != 1 { return false }
+    let e = entries[0]
+    js.at(e, "action") == js.of(action.as_str()) && js.at(e, "subject") == js.of(seat) && js.at(js.at(e, "detail"), "by") == js.of(by) && js.at(e, "actor") == js.of(actor) && js.at(js.at(e, "detail"), "person") == js.of(person)
+}
+
+/// An org's seat entries read back as the rebuild takes them.
+priv fn entries(log: [std.json.Value]) -> Vec<fragment.core.seat_log.Entry> fails { base.Oops } {
+    let out: Vec<fragment.core.seat_log.Entry> = []
+    for e in log {
+        let detail: fragment.core.seat_log.Detail = js.read(js.at(e, "detail").clone()) catch { why => fail base.within(why, "a seat entry's detail") }
+        out.push(fragment.core.seat_log.Entry { at: js.at(e, "at").as_i64() ?? fail base.oops("an entry's time"), seat: "${(js.at(e, "subject").as_str() ?? fail base.oops("an entry's seat"))}", detail })
+    }
+    out
+}
+
+/// Whether the seats held on each day of this month, from `log` alone, are
+/// `want` today and none on any other day (the section runs within a
+/// second; now to the millisecond). A run that crossed midnight (UTC) since
+/// its first entry is held to the month's seats alone. Answers the days
+/// that held any.
+priv fn held_today(log: [std.json.Value], want: sorted.Set<str>) -> (bool, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let now = fragment.e2e.api.now_ms()
+    let month = fragment.core.ledger.Month.of(now)
+    let today = nums.to_u64(now / fragment.core.ledger.DAY_MS - month.days().0) ?? fail base.oops("today, in its month")
+    let first = seq.first(log).and_then({ move e => js.at(e, "at").as_i64() }) ?? fail base.oops("an org's first entry")
+    let by_day = fragment.core.seat_log.held_by_day(entries(log)?, month, now)
+    let held = match first / fragment.core.ledger.DAY_MS == now / fragment.core.ledger.DAY_MS {
+        true => seq.numbered(by_day).all({ pair => let (d, seats) = pair; if d == today { seats == want } else { seats.is_empty() } }),
+        false => sorted.Set.of(seq.flat_map(by_day, { seats => seats.list() })) == want,
+    }
+    let days: Vec<std.json.Value> = seq.numbered(by_day).filter({ pair => let (_, seats) = pair; !seats.is_empty() }).map({ pair => let (d, seats) = pair; js.obj([("day", js.of(d + 1)), ("seats", js.of(seats))]) })
+    (held, js.of(days))
+}
+
+priv fn seat_history_comp(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(operator, "POST", "/api/admin/seats", .Some(body.clone()))?
+}
+
+priv fn seat_history_add(api: fragment.e2e.api.Api, who: fragment.nip98.Keys, email: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(who, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(email)), ("kind", js.text("seat_always_on"))])))?
+}
+
+priv fn seat_history_accept(api: fragment.e2e.api.Api, who: fragment.nip98.Keys, offer: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(who, "POST", "/api/seat/offers/$offer/accept", .Some(js.obj([])))?
+}
+
+priv fn seat_history_remove(api: fragment.e2e.api.Api, ada: fragment.nip98.Keys, seat: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(ada, "DELETE", "/api/org/seats/$seat", .None)?
+}
+
+priv fn seat_history_set(ids: [str]) -> sorted.Set<str> {
+    sorted.Set.of(ids.to_vec())
+}
+
+pub fn seat_history(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section_using("seat-history", [fragment.e2e.needs.Need.Fakes], [fragment.e2e.needs.Need.Chrome]) {
+        return
+    }
+    let op_session = api.sign_in("operator@e2e.test")?
+    // the ledger section approves the operator's key when it runs first
+    let _ = (try api.approve(op_session, s.operator))
+    let operator = s.operator.clone()
+    let op = api.identity(operator)?
+
+    // ---- a staff comp: one entry, the seat added and held
+    let ada = api.person()?
+    let ada_id = api.identity(ada)?
+    let r = seat_history_comp(api, operator, js.obj([("email", js.of(fragment.e2e.api.Api.email_of(ada))), ("kind", js.text("seat_always_on"))]))?
+    let org_a = "${(js.at(js.at(r.body, "org"), "id").as_str() ?? "")}"
+    let ada_seat = "${(js.at(js.at(r.body, "seat"), "id").as_str() ?? "")}"
+    let log = seat_log(s, api, org_a)?
+    s.ok(
+        "a staff comp writes one entry in its org's log: the seat added, its person, by staff, as it was (none) and as it became (held, comped)",
+        r.status == 200
+            && one(log, fragment.core.seat_log.Action.Added, ada_seat, "staff", op, .Some(ada_id.clone()))
+            && js.at(js.at(at(log, 0), "detail"), "from").is_null()
+            && js.at(js.at(at(log, 0), "detail"), "to") == js.obj([
+                ("person", js.of(ada_id)),
+                ("kind", js.text("seat_always_on")),
+                ("comped", js.yes(true)),
+                ("good", js.yes(true)),
+            ]),
+        js.list([js.of(r.body), js.of(log)]),
+    )
+    let again = seat_history_comp(api, operator, js.obj([("email", js.of(fragment.e2e.api.Api.email_of(ada))), ("kind", js.text("seat_always_on"))]))?
+    let marked = api.signed(operator, "PUT", "/api/admin/orgs/$org_a/invoiced", .Some(js.obj([("id", js.of("seats-${e2e.key().pubkey_hex()[..12]}")), ("invoiced", js.yes(true))])))?
+    let log = seat_log(s, api, org_a)?
+    s.ok(
+        "the same comp again, and the org marked invoiced (its seat a comp already), write none",
+        again.status == 200 && js.at(again.body, "created") == js.yes(false) && marked.status == 200 && log.len() == 1,
+        js.list([js.of(again.status), js.of(marked.status), js.of(log)]),
+    )
+
+    // ---- an admin's add (an offer), its accept, and its removal
+    let bea_email = email("bea")
+    let r = seat_history_add(api, ada, bea_email)?
+    let bea_seat = "${(js.at(js.at(r.body, "seat"), "id").as_str() ?? "")}"
+    let log = seat_log(s, api, org_a)?
+    s.ok(
+        "an admin's add writes one entry: the seat offered (no one's yet: no person), by the admin, a comp (the org is invoiced)",
+        r.status == 200 && one(after(log, 1), fragment.core.seat_log.Action.Offered, bea_seat, "admin", ada_id, .None) && js.at(js.at(js.at(at(log, 1), "detail"), "to"), "comped") == js.yes(true),
+        js.list([js.of(r.body), js.of(log)]),
+    )
+    let again = seat_history_add(api, ada, bea_email)?
+    s.ok("the same add again writes none", again.status == 200 && js.at(again.body, "created") == js.yes(false) && seat_log(s, api, org_a)?.len() == 2, again)
+    let bea = e2e.key()
+    let bea_session = api.sign_in(bea_email)?
+    let bea_id = "${(js.at(api.approve(bea_session, bea)?.body, "id").as_str() ?? "")}"
+    let r = seat_history_accept(api, bea, bea_seat)?
+    let log = seat_log(s, api, org_a)?
+    s.ok(
+        "its accept writes one entry: the seat accepted, held by them, by them",
+        r.status == 200 && one(after(log, 2), fragment.core.seat_log.Action.Accepted, bea_seat, "person", bea_id, .Some(bea_id.clone())) && js.at(js.at(js.at(at(log, 2), "detail"), "from"), "person").is_null(),
+        js.list([js.of(r.body), js.of(log)]),
+    )
+    let again = seat_history_accept(api, bea, bea_seat)?
+    s.ok("the same accept again writes none", again.status == 200 && seat_log(s, api, org_a)?.len() == 3, again)
+    let r = seat_history_remove(api, ada, bea_seat)?
+    let log = seat_log(s, api, org_a)?
+    s.ok(
+        "an admin's removal writes one entry: the seat removed, as it was (held by them) and as it became (none), by the admin",
+        r.status == 200 && one(after(log, 3), fragment.core.seat_log.Action.Removed, bea_seat, "admin", ada_id, .Some(bea_id.clone())) && js.at(js.at(js.at(at(log, 3), "detail"), "from"), "person") == js.of(bea_id) && js.at(js.at(at(log, 3), "detail"), "to").is_null(),
+        js.list([js.of(r.body), js.of(log)]),
+    )
+    let again = seat_history_remove(api, ada, bea_seat)?
+    s.ok("the same removal again (404) writes none", again.status == 404 && seat_log(s, api, org_a)?.len() == 4, again)
+
+    // ---- a move: someone holding a seat in A accepts a comp in B
+    let cal_email = email("cal")
+    let cal_seat = "${(js.at(js.at(seat_history_add(api, ada, cal_email)?.body, "seat"), "id").as_str() ?? "")}"
+    let cal = e2e.key()
+    let cal_session = api.sign_in(cal_email)?
+    let cal_id = "${(js.at(api.approve(cal_session, cal)?.body, "id").as_str() ?? "")}"
+    let held = seat_history_accept(api, cal, cal_seat)?
+    let dee = api.person()?
+    let dee_id = api.identity(dee)?
+    let r = seat_history_comp(api, operator, js.obj([("email", js.of(fragment.e2e.api.Api.email_of(dee))), ("kind", js.text("seat_always_on"))]))?
+    let org_b = "${(js.at(js.at(r.body, "org"), "id").as_str() ?? "")}"
+    let dee_seat = "${(js.at(js.at(r.body, "seat"), "id").as_str() ?? "")}"
+    let r = seat_history_comp(api, operator, js.obj([("email", js.of(cal_email)), ("kind", js.text("seat_always_on")), ("org", js.of(org_b))]))?
+    let moving = "${(js.at(js.at(r.body, "seat"), "id").as_str() ?? "")}"
+    let (a0, b0) = (seat_log(s, api, org_a)?, seat_log(s, api, org_b)?)
+    s.ok(
+        "a staff comp into another org for someone in one is offered them: one entry there, offered, by staff",
+        held.status == 200 && a0.len() == 6 && one(after(b0, 1), fragment.core.seat_log.Action.Offered, moving, "staff", op, .None),
+        js.list([js.of(held.body), js.of(r.body), js.of(b0)]),
+    )
+    let r = seat_history_accept(api, cal, moving)?
+    let (a1, b1) = (seat_log(s, api, org_a)?, seat_log(s, api, org_b)?)
+    s.ok(
+        "its accept moves them: one entry in each org's log, their seat moved out of A (to B) and in to B (from A), by them",
+        r.status == 200
+            && js.at(js.at(js.at(r.body, "seat"), "org"), "id") == js.of(org_b)
+            && one(after(a1, 6), fragment.core.seat_log.Action.MovedOut, cal_seat, "person", cal_id, .Some(cal_id.clone()))
+            && js.at(js.at(at(a1, 6), "detail"), "org") == js.of(org_b)
+            && one(after(b1, 2), fragment.core.seat_log.Action.MovedIn, moving, "person", cal_id, .Some(cal_id.clone()))
+            && js.at(js.at(at(b1, 2), "detail"), "org") == js.of(org_a),
+        js.list([js.of(r.body), js.of(a1), js.of(b1)]),
+    )
+    let again = seat_history_accept(api, cal, moving)?
+    s.ok(
+        "the same accept again writes none in either",
+        again.status == 200 && seat_log(s, api, org_a)?.len() == 7 && seat_log(s, api, org_b)?.len() == 3,
+        again,
+    )
+
+    // ---- staff change a comp's kind, and end it
+    let kind = api.signed(operator, "PATCH", "/api/admin/seats/$dee_seat", .Some(js.obj([("kind", js.text("seat"))])))?
+    let log = seat_log(s, api, org_b)?
+    s.ok(
+        "staff changing a comp's kind write one entry: its kind, from always-on to one that sleeps",
+        kind.status == 200 && one(after(log, 3), fragment.core.seat_log.Action.Kind, dee_seat, "staff", op, .Some(dee_id.clone())) && js.at(js.at(js.at(at(log, 3), "detail"), "to"), "kind") == js.text("seat"),
+        js.list([js.of(kind.body), js.of(log)]),
+    )
+    let end = api.signed(operator, "DELETE", "/api/admin/seats/$dee_seat", .None)?
+    let log = seat_log(s, api, org_b)?
+    s.ok("staff ending a comp write one entry: removed, by staff", end.status == 200 && one(after(log, 4), fragment.core.seat_log.Action.Removed, dee_seat, "staff", op, .Some(dee_id)), js.list([js.of(end.body), js.of(log)]))
+
+    // ---- a card's seat, and its lapse
+    let eve = api.person()?
+    let eve_id = api.identity(eve)?
+    let r = api.signed(eve, "POST", "/api/billing/checkout", .Some(js.obj([("kind", js.text("seat_always_on"))])))?
+    let session = "${(js.at(r.body, "session").as_str() ?? "")}"
+    let asked = seq.reversed(s.stripe()?.requests()).find({ a => a.path == "/v1/checkout/sessions" }) ?? fail base.oops("a Checkout was asked for")
+    let org_c = (asked.form.get_view("metadata[fragment_org]") ?? "")
+    s.stripe()?.complete(session) catch { e => fail base.oops("$e") }
+    let paid = s.eventually(HELD, { => js.at(js.at(fragment.e2e.lanes.billing.seat(api, eve), "seat"), "good") == js.yes(true) })
+    let back = api.signed(eve, "POST", "/api/billing/sessions/$session", .Some(js.obj([])))?
+    let log = seat_log(s, api, org_c)?
+    let eve_seat = "${(js.at(js.at(fragment.e2e.lanes.billing.seat(api, eve), "seat"), "id").as_str() ?? "")}"
+    s.ok(
+        "a Checkout paid writes one entry (its return again, none): the seat added, paid, held by its buyer, by them",
+        paid && back.status == 200 && one(log, fragment.core.seat_log.Action.Added, eve_seat, "person", eve_id, .Some(eve_id.clone())) && js.at(js.at(js.at(at(log, 0), "detail"), "to"), "comped") == js.yes(false),
+        js.list([js.of(back.body), js.of(log)]),
+    )
+    let sub = fragment.e2e.lanes.billing.subscription_of(s, org_c)? ?? fail base.oops("the org's subscription")
+    s.stripe()?.set_status(sub, "past_due") catch { e => fail base.oops("$e") }
+    let good = js.at(js.at(fragment.e2e.lanes.billing.seat(api, eve), "seat"), "good") == js.yes(true)
+    s.ok("past due is still good: no entry", good && seat_log(s, api, org_c)?.len() == 1, fragment.e2e.lanes.billing.seat(api, eve))
+    s.stripe()?.set_status(sub, "canceled") catch { e => fail base.oops("$e") }
+    let lapsed = s.eventually(HELD, { => js.at(js.at(fragment.e2e.lanes.billing.seat(api, eve), "seat"), "good") == js.yes(false) })
+    let log = seat_log(s, api, org_c)?
+    s.ok(
+        "a Stripe lapse writes one entry: the seat lapsed (still theirs, not good), by Stripe",
+        lapsed && one(after(log, 1), fragment.core.seat_log.Action.Lapsed, eve_seat, "stripe", "stripe", .Some(eve_id)) && js.at(js.at(js.at(at(log, 1), "detail"), "to"), "good") == js.yes(false) && js.at(js.at(js.at(at(log, 1), "detail"), "from"), "good") == js.yes(true),
+        js.of(log),
+    )
+    let object = s.stripe()?.subscription_json(sub) ?? fail base.oops("the subscription")
+    let (body, sig) = s.stripe()?.signed_event("customer.subscription.deleted", object, .None)
+    let replayed = s.stripe()?.deliver_raw(body, .Some(sig)) catch { e => fail base.oops("$e") }
+    s.ok("its event again writes none", replayed == 200 && seat_log(s, api, org_c)?.len() == 2, replayed)
+
+    // ---- an offer never accepted, and a content admin's view of the log
+    let r = seat_history_add(api, ada, email("fay"))?
+    let fay_seat = "${(js.at(js.at(r.body, "seat"), "id").as_str() ?? "")}"
+    let log = seat_log(s, api, org_a)?
+    s.ok("an offer no one accepts: one entry, offered", r.status == 200 && one(after(log, 7), fragment.core.seat_log.Action.Offered, fay_seat, "admin", ada_id, .None), js.of(log))
+    // a content admin (decision 69): an operator's recovery offer, accepted
+    let recovery = js.obj([
+        ("id", js.of("seats-${e2e.key().pubkey_hex()[..12]}")),
+        ("email", js.of(fragment.e2e.api.Api.email_of(ada))),
+    ])
+    let offered = api.signed(operator, "POST", "/api/admin/orgs/$org_a/content-admin-offers", .Some(recovery))?
+    let offer = "${(js.at(offered.body, "id").as_str() ?? "")}"
+    let took = api.signed(ada, "POST", "/api/orgs/$org_a/content-admin-offers/$offer/accept", .Some(js.obj([])))?
+    let theirs = api.signed(ada, "GET", "/api/orgs/$org_a/content", .None)?
+    let actions: Vec<str> = seq.filter_map(js.items(js.at(theirs.body, "log")), { e => js.at(e, "action").as_str() })
+    s.ok(
+        "a content admin's view of the org's log leaves its seat history out (billing's, decision 69): its own entries only; an operator's holds it",
+        offered.status == 200 && took.status == 200 && theirs.status == 200 && !actions.is_empty() && actions.all({ a => fragment.core.seat_log.Action.parse(a).is_none() }) && seat_log(s, api, org_a)?.len() == 8,
+        js.list([js.of(took.body), js.of(js.at(theirs.body, "log"))]),
+    )
+
+    // ---- the month's seats held, from the log alone
+    let (a, b, c) = (seat_log(s, api, org_a)?, seat_log(s, api, org_b)?, seat_log(s, api, org_c)?)
+    let (held_a, days_a) = held_today(a, seat_history_set([ada_seat, bea_seat, cal_seat]))?
+    let (held_b, days_b) = held_today(b, seat_history_set([dee_seat, moving]))?
+    let (held_c, days_c) = held_today(c, seat_history_set([eve_seat]))?
+    s.ok(
+        "the seats held on each day of this month are worked out from each org's log alone: today, every seat accepted or given (removed, moved out or lapsed since, too), no offer never accepted; no other day",
+        held_a && held_b && held_c,
+        js.obj([("a", js.of(days_a)), ("b", js.of(days_b)), ("c", js.of(days_c))]),
+    )
+    admin_view(mut s, api, op_session, fragment.e2e.api.Api.email_of(ada), a.len())?
+}
+
+/// The org `name`d's seat history on the operator's admin page, where the
+/// run has Chrome: each of its `entries`, newest first, kept as screenshots
+/// for review (wide and narrow, light and dark).
+priv fn admin_view(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, session: str, name: str, entries: u64) needs { e2e.All } fails { base.Oops } {
+    if !s.runs("seat-history", [fragment.e2e.needs.Need.Chrome])? {
+        return
+    }
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the admin's page (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let wait = os.secs(15)
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    // on its orgs tab, not its glance: the glance's read of the logs is the
+    // admin sections' to count, and is kept a minute once read
+    let page = b.open("${api.base}/admin#orgs")?
+    let ready = b.until(page, "document.getElementById('me')?.textContent === 'operator@e2e.test' && !document.getElementById('orgs').hidden", wait)
+    s.ok("the operator's admin page opens on its orgs", ready, b.eval(page, "document.body.innerText.slice(0, 200)")?)
+    // the orgs are listed a page at a time, by id: More until it is there
+    let listed = b.until(
+        page,
+        "[...document.querySelectorAll('#org-rows tr')].some(r => r.textContent.includes(${e2e.debug(name)})) || (document.getElementById('orgs-more').hidden || document.getElementById('orgs-more').click(), false)",
+        os.secs(60),
+    )
+    if listed {
+        b.eval(page, "[...document.querySelectorAll('#org-rows tr')].find(r => r.textContent.includes(${e2e.debug(name)})).click()")?
+    }
+    let rows = "[...document.querySelectorAll('#org h3 + table tbody tr')].map(t => t.cells[1].textContent)"
+    let want = js.list([js.text("offered"), js.text("moved out to"), js.text("accepted"), js.text("offered"), js.text("removed"), js.text("accepted"), js.text("offered"), js.text("added")])
+    let shown = listed && entries == 8 && b.until(page, "JSON.stringify($rows.map(c => c.replace(/ org-[0-9a-f]+$/, ''))) === ${e2e.debug("${std.json.encode(want)}")}", wait)
+    s.ok("the org's view in the admin's page lists its seat history, newest first, a change a row", shown, b.eval(page, rows)?)
+    let shots = s.dir("seat-history")?
+    for scheme in ["light", "dark"] {
+        b.color_scheme(page, scheme)?
+        for (width, height, mobile) in [(1280u32, 900u32, false), (390u32, 844u32, true)] {
+            b.viewport(page, width, height, mobile)?
+            b.eval(page, "document.querySelector('#org h3')?.scrollIntoView()")?
+            let _ = (try b.screenshot(page, paths.join(shots, "admin-seat-history-$width-$scheme.png")))
+        }
+    }
+
+}

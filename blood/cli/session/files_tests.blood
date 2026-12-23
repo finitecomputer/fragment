@@ -1,0 +1,85 @@
+namespace fragment.cli.session.files
+
+/// Each tag's path, and the words that go with it.
+priv fn tags(text: str, held: [str]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for n in media_tags(text, { p => seq.has(held, p) }) {
+        let words = match n.cut { .Some(r) => "${text[r.0..r.1]}", .None => "" }
+        out.push((n.path.clone(), words))
+    }
+    out
+}
+
+/// What is asked of the tags: their pairs, as `assert_eq!` shows them.
+priv fn one(path: str, words: str) -> Vec<(str, str)> {
+    [(path.clone(), words.clone())]
+}
+
+/// Goal: a reply's tags are read as Hermes read them. Valid: a bare
+/// path, one quoted, one with spaces the home holds, wrappers and a full
+/// stop taken with it, two on a line. Invalid: one in a fenced block or
+/// in inline code, a word that is no path.
+test "media tags are read as hermes read them" {
+    assert tags("Here it is:\nMEDIA:/data/workspace/report.docx\n", []) == one("/data/workspace/report.docx", "MEDIA:/data/workspace/report.docx")
+    assert tags("See **MEDIA:/data/workspace/a.pdf**.", []) == one("/data/workspace/a.pdf", "**MEDIA:/data/workspace/a.pdf**.")
+    assert tags("MEDIA: \"/data/workspace/My Report.docx\" done", []) == one("/data/workspace/My Report.docx", "MEDIA: \"/data/workspace/My Report.docx\"")
+    assert tags("MEDIA:/data/workspace/My Report.docx", ["/data/workspace/My Report.docx"]) == one("/data/workspace/My Report.docx", "MEDIA:/data/workspace/My Report.docx")
+    assert seq.map(tags("MEDIA:/a/x.png, media:/a/y.png", []), { t => t.0.clone() }) == ["/a/x.png", "/a/y.png"]
+    assert tags("```\nMEDIA:/a/x.png\n```", []).is_empty() // in a fenced block
+    assert tags("write `MEDIA:/a/x.png` to send it", []).is_empty() // in inline code
+    assert tags("> MEDIA:/a/x.png", []).is_empty() // quoted
+    assert tags("social media: great", []).is_empty() // no path
+}
+
+/// Goal: text no reader expects never panics a read: a tag's wrappers
+/// run into the next tag's, a non-breaking space before a store path, a
+/// long line of prose after a tag (read in bounded time).
+test "odd text reads whole" {
+    provide { fcli.Host } {
+        let text = r#"MEDIA:"/a/x"****MEDIA:/a/y"#
+        let found = media_tags(text, { _ => false })
+        assert seq.map(found, { n => n.path.clone() }) == ["/a/x", "/a/y"]
+        let cuts: Vec<(u64, u64)> = seq.filter_map(found, { n => n.cut })
+        assert seq.windows(cuts, 2).all({ w => w[0].1 <= w[1].0 }) // {cuts:?}
+        assert cut(text, cuts) == ""
+        assert cut("abcdef", [(1, 4), (2, 3), (3, 5)]) == "af" // overlapping cuts
+        let sum = std.text.repeat("ab", 32)
+        let nbsp = "saved at\u{a0}/data/agent/attachments/$sum/x.pdf"
+        assert store_paths(nbsp) == ["/data/agent/attachments/$sum/x.pdf"]
+        let prose = "MEDIA:/a/x.png ${std.text.repeat("word ", 200_000)}"
+        let t = clock.now()
+        let asked = std.sync.Atomic.new(0u64)
+        let found = media_tags(prose, { _ =>
+            let _ = asked.fetch_add(1, .AcqRel)
+            false
+        })
+        assert found.len() == 1 && found[0].path == "/a/x.png"
+        assert asked.load(.Acquire) <= PATH_WORDS_MAX + 2 && clock.now() - t < os.secs(2) // {} asked
+    }
+}
+
+/// Goal: a person's file is found by the path Hermes' note names, its
+/// sentence's full stop no part of it; a name the client never saves
+/// (a space) ends it; the same path twice is one.
+test "store paths are the notes paths" {
+    let sum = std.text.repeat("ab", 32)
+    let note = "[The user sent a document: 'Q3 report.pdf'. It is saved at: /data/agent/attachments/$sum/Q3_report.pdf. Its text…] and /data/agent/attachments/$sum/Q3_report.pdf"
+    assert store_paths(note) == ["/data/agent/attachments/$sum/Q3_report.pdf"]
+    assert store_paths("/x/attachments/${std.text.repeat("AB", 32)}/a.pdf").is_empty() // no SHA-256 the client writes
+    assert store_paths("/x/attachments/abc/a.pdf").is_empty()
+}
+
+/// Goal: cutting tags leaves the reply as Hermes showed it.
+test "a cut reads as shown" {
+    let text = "Done.\n\nMEDIA:/a/x.png\n\nAnything else?"
+    let r = (text.find("MEDIA")?, text.find("png")? + 3)
+    assert cut(text, [r]) == "Done.\n\nAnything else?"
+}
+
+test "names and types are the clients" {
+    assert sanitized("Q3 report (final).pdf") == "Q3_report__final_.pdf"
+    assert sanitized("..") == "attachment"
+    assert media_type("a.DOCX") == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    assert media_type("notes.txt") == "text/plain"
+    assert media_type("x") == "application/octet-stream"
+}

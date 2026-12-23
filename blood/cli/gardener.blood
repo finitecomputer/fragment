@@ -1,0 +1,444 @@
+/// Default Brain Gardening CLI helpers (`fragment gardener ...` and auto-enable
+/// on first `fragment grant add <chute> <brain> ingest`).
+///
+/// All brain-specific prompts, cadence presets, and config live in the brain
+/// template (`templates/brain/app.mjs`). This module wires them to the
+/// platform's generic `record_schedules` (`when` pre-fire guard + manual fire)
+/// and checks live membership (`GET /api/f/{brain}/members`) for FIN-720 safety.
+namespace fragment.cli.gardener
+
+@derive(Eq)
+pub struct GardenerHealth {
+    pub state: str,
+    pub needs_gardener: bool,
+    pub reason: Option<str>,
+}
+
+/// Evaluates live Gardener health from `gardener_status` and the brain's live
+/// member list (`FIN-720`), as `fragment_core::permit::decide` decides it.
+pub fn assess_health(status: std.json.Value, members: Option<Vec<fragment.proto.Member>>) -> GardenerHealth {
+    let cadence = (js.at(status, "cadence").as_str() ?? "off")
+    if cadence == "off" {
+        return GardenerHealth { state: "off", needs_gardener: false, reason: .None }
+    }
+    if js.word(status, "agent").is_empty() {
+        return GardenerHealth { state: "needs_gardener", needs_gardener: true, reason: .Some("No Gardener agent is assigned.") }
+    }
+    if js.at(status, "scheduleId").as_i64().is_none() {
+        return GardenerHealth {
+            state: "incomplete",
+            needs_gardener: true,
+            reason: .Some("Gardener is configured, but its schedule is not installed yet. Re-run `fragment gardener set` to install it."),
+        }
+    }
+    if members is .Some(members) {
+        let owner_id = js.at(status, "agentOwner").as_str().filter({ s => !s.is_empty() })
+        let agent_id = js.at(status, "agentIdentity").as_str().filter({ s => !s.is_empty() })
+        let (owner_role, agent_role) = (role_of(members, owner_id), role_of(members, agent_id))
+        // as the brain decides the Gardener's request (fragment.rs `as_whom`):
+        // for its owner, capped, or as itself where its owner is not in.
+        // Acting needs a standing of one's own, so the brain's visibility
+        // lends it nothing; its hold is the registry's, not shown here.
+        let for_owner = owner_id.is_some() && !fragment.core.permit.acts_as_itself(owner_role, agent_role)
+        let standing = match for_owner {
+            true => fragment.core.permit.Standing { member: owner_role, signed: true, cap: .Some(fragment.core.permit.Cap { agent: agent_role, owner: owner_role }), ..fragment.core.permit.Standing.default() },
+            false => fragment.core.permit.Standing { member: agent_role, signed: true, ..fragment.core.permit.Standing.default() },
+        }
+        let edits = (fragment.core.permit.decide(fragment.core.permit.Facts { visibility: fragment.proto.Visibility.Members, standing, action: fragment.core.permit.Action.Act(fragment.proto.Role.Editor) }) is .Allow(_))
+        if (owner_id.is_some() || agent_id.is_some()) && !edits {
+            let who = match owner_id {
+                .Some(_) => "The Gardener's owner",
+                .None => "The designated Gardener agent",
+            }
+            return GardenerHealth { state: "needs_gardener", needs_gardener: true, reason: .Some("$who no longer has editor access to this brain. Pick a new Gardener.") }
+        }
+    }
+    GardenerHealth { state: "active", needs_gardener: false, reason: .None }
+}
+
+/// The role `id` holds among `members`.
+priv fn role_of(members: [fragment.proto.Member], id: Option<str>) -> Option<fragment.proto.Role> {
+    let id = id.clone() ?? { return .None }
+    seq.find(members, { m => m.principal == id }).map({ move m => m.role })
+}
+
+@derive(std.Json)
+priv struct RosterAgent {
+    priv fragment: str,
+    priv identity: str,
+}
+
+@derive(std.Json)
+priv struct Roster {
+    priv agents: Vec<RosterAgent>,
+}
+
+@derive(std.Json)
+priv struct Computers {
+    priv computers: Vec<Roster>,
+}
+
+priv fn caller_owner_id(c: fragment.cli.api.Client) -> Option<str> needs { fcli.All } {
+    match (try got<fragment.proto.IdentityView>(c, "/api/identities/me")) {
+        .Ok(me) => .Some(me.owner ?? me.id),
+        .Err(_) => .None,
+    }
+}
+
+priv fn got<T: std.Json>(c: fragment.cli.api.Client, path: str) -> T needs { fcli.All } fails { fcli.Error } {
+    c.call_as<T>(c.get(path)?)?
+}
+
+priv fn own_agents(c: fragment.cli.api.Client) -> Vec<RosterAgent> needs { fcli.All } {
+    if c.agent().is_some() {
+        if (try got<Roster>(c, "/api/computer")) is .Ok(r) {
+            if !r.agents.is_empty() {
+                return r.agents.clone()
+            }
+        }
+    } else if (try got<Computers>(c, "/api/computers")) is .Ok(r) {
+        let list: Vec<RosterAgent> = seq.flat_map(r.computers, { comp => comp.agents.clone() })
+        if !list.is_empty() {
+            return list
+        }
+    }
+    // Fallback: owned agent fragments from the fragment list (e.g. when no computer is provisioned yet).
+    if (try got<fragment.proto.FragmentList>(c, "/api/fragments")) is .Ok(list) {
+        return list
+            .fragments
+            .filter({ f => f.kind == fragment.proto.FragmentKind.Agent && f.role == fragment.proto.Role.Owner && !f.archived })
+            .map({ f => RosterAgent { fragment: f.name.clone(), identity: "" } })
+    }
+    []
+}
+
+priv fn resolve_agent(c: fragment.cli.api.Client, requested: Option<str>) -> (str, Option<str>, Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let agents = own_agents(c)
+    let chosen = match requested {
+        .Some(raw) => {
+            if seq.find(agents, { a => a.fragment == raw || (fragment.proto.split_fragment_name(a.fragment) is .Some((l, _)) && l == raw) }) is .Some(found) {
+                found
+            } else {
+                let full = c.fragment(raw)?
+                if seq.find(agents, { a => a.fragment == full }) is .Some(found) {
+                    found
+                } else {
+                    RosterAgent { fragment: full, identity: "" }
+                }
+            }
+        }
+        .None => (seq.first(agents) ?? fail fcli.oops("no agent found for your account; pass --agent <agent-fragment>")),
+    }
+    let r = c.get("/api/f/${chosen.fragment}/status")?
+    let st: fragment.proto.FragmentStatus = c
+        .call_as(r) catch { e => fail fcli.within(e, "checking agent fragment ${chosen.fragment}") }
+    if st.kind != fragment.proto.FragmentKind.Agent {
+        fail fcli.oops("${chosen.fragment} is a ${st.kind.as_str()}, not an agent fragment")
+    }
+    if st.role < fragment.proto.Role.Editor {
+        fail fcli.oops("you need editor access on agent ${chosen.fragment} to manage its Gardener schedule")
+    }
+    let owner_id: Option<str> = if st.owner.is_empty() { caller_owner_id(c) } else { .Some(st.owner.clone()) }
+    let identity = if !chosen.identity.is_empty() {
+        Option.Some(chosen.identity.clone())
+    } else {
+        seq.find(load_members(c, chosen.fragment) ?? [], { m => m.kind == .Some(fragment.proto.IdentityKind.Agent) }).map({ move m => m.principal.clone() })
+    }
+    (chosen.fragment.clone(), identity, owner_id)
+}
+
+priv fn validate_digest_chat(c: fragment.cli.api.Client, chat_arg: str, agent: Option<str>, agent_identity: Option<str>, agent_owner: Option<str>) -> str needs { fcli.All } fails { fcli.Error } {
+    let full_chat = c.fragment(chat_arg)?
+    let r = c.get("/api/f/$full_chat/status")?
+    let st: fragment.proto.FragmentStatus = c
+        .call_as(r) catch { e => fail fcli.within(e, "checking digest chat $full_chat") }
+    if st.kind != fragment.proto.FragmentKind.Chat {
+        fail fcli.oops("$full_chat is a ${st.kind.as_str()}, not a chat fragment")
+    }
+    let members = (load_members(c, full_chat) ?? fail fcli.oops("could not verify whether ${agent ?? "the designated Gardener"} can post digests to $full_chat (cannot read chat members)"))
+    let owner_role = role_of(members, agent_owner)
+    let agent_role = role_of(members, agent_identity)
+    if agent_owner.is_some() || agent_identity.is_some() {
+        let effective = if agent_owner.is_some() { base.either(owner_role, agent_role) } else { agent_role }
+        if !(effective is .Some(r) && r >= fragment.proto.Role.Editor) {
+            let who = (agent ?? "the designated Gardener")
+            fail fcli.oops("$who cannot post digests to $full_chat (not a member with editor access)")
+        }
+    } else if st.role < fragment.proto.Role.Editor {
+        let who = (agent ?? "the designated Gardener")
+        fail fcli.oops("$who cannot post digests to $full_chat (editor access required)")
+    }
+    full_chat
+}
+
+priv fn call_op(c: fragment.cli.api.Client, fragment: str, op: str, move input: std.json.Value) -> std.json.Value needs { fcli.All } fails { fcli.Error } {
+    let id = "cli-g-${fcli.random_hex(16)}"
+    let call = fragment.proto.OpCall { id, input: input.clone() }
+    let v: fragment.proto.OpResult = c.call_as(c.post_json_by_id("/api/f/$fragment/ops/$op", call)?)?
+    v.result
+}
+
+// What a brain's Gardener answer may have the CLI do. Any app may say it is a
+// brain, so its answers are its own code's: the CLI installs only a schedule
+// guarded by this brain's own `gardener_check`, on the agent the person
+// chose; and it removes or fires only a schedule it reads on that agent with
+// that guard, never one the answer merely names (a schedule id on another
+// fragment, or on an agent made again since).
+priv fn guards_gardener_of(when: Option<fragment.proto.ScheduleWhen>, brain: str) -> bool {
+    (when is .Some(w) && w.fragment == .Some(brain.clone()) && w.op == "gardener_check")
+}
+
+priv fn gardener_schedule_on(c: fragment.cli.api.Client, agent: str, id: i64, brain: str) -> bool needs { fcli.All } fails { fcli.Error } {
+    let list: fragment.proto.ScheduleList = c.call_as(c.get("/api/f/$agent/schedules")?)?
+    list.schedules.any({ s => s.id == id && guards_gardener_of(s.when, brain) })
+}
+
+priv fn install_schedule(c: fragment.cli.api.Client, agent: str, brain: str, schedule_val: std.json.Value) -> fragment.proto.ScheduleAdded needs { fcli.All } fails { fcli.Error } {
+    let cron = js.at(schedule_val, "cron").as_str() ?? fail fcli.oops("gardener schedule missing cron")
+    let channel = js.at(schedule_val, "channel").as_str() ?? "tasks"
+    let record = js.at(schedule_val, "record").clone()
+    let when: Option<fragment.proto.ScheduleWhen> = if js.at(schedule_val, "when").is_null() {
+        Option<fragment.proto.ScheduleWhen>.None
+    } else {
+        .Some(js.read<fragment.proto.ScheduleWhen>(js.at(schedule_val, "when")) catch { e => fail fcli.oops(js.says(e)).context("decoding gardener schedule when guard") })
+    }
+    if !guards_gardener_of(when, brain) {
+        fail fcli.oops("$brain answered with a schedule that is not guarded by its own gardener_check; nothing was installed")
+    }
+    c.call_as(c.post_json("/api/f/$agent/schedules", fragment.proto.AddSchedule { cron, channel, record, when })?)?
+}
+
+priv fn remove_schedule_quiet(c: fragment.cli.api.Client, agent: str, id: i64) needs { fcli.All } {
+    let _ = try dropped(c, "/api/f/$agent/schedules/$id")
+}
+
+priv fn dropped(c: fragment.cli.api.Client, path: str) -> std.json.Value needs { fcli.All } fails { fcli.Error } {
+    c.call(c.delete(path)?)?
+}
+
+priv fn load_members(c: fragment.cli.api.Client, brain: str) -> Option<Vec<fragment.proto.Member>> needs { fcli.All } {
+    (try got<fragment.proto.MemberList>(c, "/api/f/$brain/members")).ok().map({ move m => m.members.clone() })
+}
+
+/// Best-effort auto-enable of the default daily quiet Gardener when a brain
+/// gets its first chute granted (`fragment grant add <chute> <brain> ingest`).
+/// Never overwrites an existing Gardener config or an explicit "off" setting,
+/// rolls back cleanly if schedule installation fails so a future grant can
+/// retry, and never fails the grant itself.
+pub fn auto_enable_if_brain(c: fragment.cli.api.Client, target: str) -> Option<std.json.Value> needs { fcli.All } {
+    let status = (try call_op(c, target, "gardener_status", js.obj([("brain", js.of(target))]))).ok()?
+    if js.is_true(status, "explicitlyDisabled") || (js.at(status, "cadence").as_str() ?? "off") != "off" || !js.at(status, "agent").is_null() {
+        return .None
+    }
+    let base_rev = (js.at(status, "revision").as_u64() ?? 0)
+    let (agent, agent_identity, agent_owner) = (try resolve_agent(c, .None)).ok()?
+    let configured = (try call_op(
+        c,
+        target,
+        "gardener_configure",
+        js.obj([
+            ("auto", js.yes(true)),
+            ("brain", js.of(target)),
+            ("agent", js.of(agent)),
+            ("agentIdentity", js.of(agent_identity)),
+            ("agentOwner", js.of(agent_owner)),
+            ("expectedRevision", js.of(base_rev)),
+        ]),
+    )).ok()?
+    if !js.is_true(configured, "changed") || js.at(configured, "schedule").is_null() {
+        return .None
+    }
+    let new_rev = js.at(configured, "revision").as_u64()?
+    let added = match (try install_schedule(c, agent, target, js.at(configured, "schedule"))) {
+        .Ok(a) => a,
+        .Err(_) => {
+            let _ = (try call_op(c, target, "gardener_configure", js.obj([("brain", js.of(target)), ("resetAuto", js.yes(true)), ("expectedRevision", js.of(new_rev))])))
+            return .None
+        }
+    }
+    if (try call_op(
+        c,
+        target,
+        "gardener_configure",
+        js.obj([("brain", js.of(target)), ("scheduleId", js.of(added.schedule.id)), ("expectedRevision", js.of(new_rev))]),
+    )).is_err()
+    {
+        remove_schedule_quiet(c, agent, added.schedule.id)
+        let _ = (try call_op(c, target, "gardener_configure", js.obj([("brain", js.of(target)), ("resetAuto", js.yes(true)), ("expectedRevision", js.of(new_rev))])))
+        return .None
+    }
+    .Some(js.obj([
+        ("brain", js.of(target)),
+        ("agent", js.of(agent)),
+        ("cadence", js.at(configured, "cadence")),
+        ("scheduleId", js.of(added.schedule.id)),
+        ("quiet", js.yes(true)),
+    ]))
+}
+
+pub fn status(c: fragment.cli.api.Client, brain_arg: str) -> std.json.Value needs { fcli.All } fails { fcli.Error } {
+    let brain = c.fragment(brain_arg)?
+    let st = call_op(c, brain, "gardener_status", js.obj([("brain", js.of(brain))]))?
+    let members = load_members(c, brain)
+    let health = assess_health(st, members)
+    with_health(st, brain, health)
+}
+
+/// `answer`, the brain's own, with what this CLI found of its health.
+priv fn with_health(answer: std.json.Value, brain: str, health: GardenerHealth) -> std.json.Value {
+    let out = answer.clone()
+    if js.object(out).is_some() {
+        js.put(mut out, "brain", js.text(brain))
+        js.put(mut out, "state", js.text(health.state))
+        js.put(mut out, "needsGardener", js.yes(health.needs_gardener))
+        if health.reason is .Some(reason) {
+            js.put(mut out, "reason", js.text(reason))
+        }
+    }
+    out
+}
+
+pub fn set(c: fragment.cli.api.Client, brain_arg: str, cadence: Option<str>, agent_arg: Option<str>, digest_chat: Option<str>, quiet: bool) -> std.json.Value needs { fcli.All } fails { fcli.Error } {
+    let brain = c.fragment(brain_arg)?
+    let current = call_op(c, brain, "gardener_status", js.obj([("brain", js.of(brain))]))?
+    let base_rev = (js.at(current, "revision").as_u64() ?? 0)
+    let effective_cadence = (cadence ?? (js.at(current, "cadence").as_str() ?? "off"))
+    if !(effective_cadence is "off" | "hourly" | "daily" | "weekly") {
+        fail fcli.oops("cadence must be off, hourly, daily, or weekly (got ${base.quoted(effective_cadence)})")
+    }
+
+    let payload = js.obj([])
+    js.put(mut payload, "brain", js.of(brain))
+    js.put(mut payload, "expectedRevision", js.of(base_rev))
+    if cadence is .Some(cad) {
+        js.put(mut payload, "cadence", js.of(cad))
+    }
+
+    // Resolve and validate agent before committing configuration.
+    let (target_agent, target_identity, target_owner): (Option<str>, Option<str>, Option<str>) = if agent_arg is .Some(a) {
+        let (full, ident, owner) = resolve_agent(c, .Some(a.clone()))?
+        js.put(mut payload, "agent", js.of(full))
+        js.put(mut payload, "agentIdentity", js.of(ident))
+        js.put(mut payload, "agentOwner", js.of(owner))
+        (.Some(full), ident, owner)
+    } else if effective_cadence != "off" && js.at(current, "agent").is_null() {
+        let (full, ident, owner) = resolve_agent(c, .None)?
+        js.put(mut payload, "agent", js.of(full))
+        js.put(mut payload, "agentIdentity", js.of(ident))
+        js.put(mut payload, "agentOwner", js.of(owner))
+        (.Some(full), ident, owner)
+    } else {
+        (
+            js.at(current, "agent").as_str(),
+            js.at(current, "agentIdentity").as_str(),
+            js.at(current, "agentOwner").as_str(),
+        )
+    }
+
+    if quiet {
+        js.put(mut payload, "digestChat", std.json.Value.Null)
+    } else if digest_chat is .Some(chat) {
+        let full_chat = validate_digest_chat(c, chat, target_agent, target_identity, target_owner)?
+        js.put(mut payload, "digestChat", js.of(full_chat))
+    }
+
+    let configured = call_op(c, brain, "gardener_configure", payload)?
+    let prev_agent = js.at(configured, "previousAgent").as_str()
+    let prev_id = js.at(configured, "previousScheduleId").as_i64()
+    let new_rev = (js.at(configured, "revision").as_u64() ?? 0)
+
+    // Install and commit the new guarded schedule BEFORE deleting the previous
+    // one so a failed install leaves the previous routine intact and flags
+    // incomplete health for retry.
+    let installed: Option<(str, i64)> = .None
+    if effective_cadence != "off" {
+        // the person's agent (named, their own, or the one the brain showed), never one its answer names
+        let agent = target_agent.clone() ?? fail fcli.oops("no Gardener agent configured")
+        let added = install_schedule(c, agent, brain, js.at(configured, "schedule"))?
+        match (try call_op(
+            c,
+            brain,
+            "gardener_configure",
+            js.obj([("brain", js.of(brain)), ("scheduleId", js.of(added.schedule.id)), ("expectedRevision", js.of(new_rev))]),
+        )) {
+            .Ok(updated) => {
+                configured = updated
+                installed = .Some((agent.clone(), added.schedule.id))
+            }
+            .Err(e) => {
+                remove_schedule_quiet(c, agent, added.schedule.id)
+                fail e
+            }
+        }
+    }
+
+    // Clean up previous schedule on the old agent after the new schedule (or
+    // explicit off) is committed. Even if removal fails on a teammate's agent,
+    // its guard is bound to the superseded revision and will never fire again.
+    if prev_agent is .Some(pa) && prev_id is .Some(pid) {
+        let same = installed is .Some((na, nid)) && na == pa && nid == pid
+        if !same && ((try gardener_schedule_on(c, pa, pid, brain)).ok() ?? false) {
+            remove_schedule_quiet(c, pa, pid)
+        }
+    }
+
+    let members = load_members(c, brain)
+    let health = assess_health(configured, members)
+    with_health(configured, brain, health)
+}
+
+pub fn run(c: fragment.cli.api.Client, brain_arg: str, force: bool) -> std.json.Value needs { fcli.All } fails { fcli.Error } {
+    let brain = c.fragment(brain_arg)?
+    let st = call_op(c, brain, "gardener_status", js.obj([("brain", js.of(brain))]))?
+    let members = load_members(c, brain)
+    let health = assess_health(st, members)
+    if health.needs_gardener {
+        fail fcli.oops(health.reason ?? "The designated Gardener lost access to this brain. Reassign it first.")
+    }
+
+    if js.at(st, "agent").as_str() is .Some(agent) && js.at(st, "scheduleId").as_i64() is .Some(sid) {
+        if !gardener_schedule_on(c, agent, sid, brain)? {
+            fail fcli.oops("$brain's Gardener schedule #$sid is not on $agent; run `fragment gardener set $brain` again")
+        }
+        let fired: fragment.proto.ScheduleFired = c.call_as(c.post_json("/api/f/$agent/schedules/$sid/fire", fragment.proto.FireSchedule { force })?)?
+        return js.obj([
+            ("brain", js.of(brain)),
+            ("agent", js.of(agent)),
+            ("via", js.text("schedule")),
+            ("scheduleId", js.of(sid)),
+            ("fired", js.of(fired.fired)),
+            ("skipped", js.of(fired.skipped)),
+            ("reason", js.of(fired.reason)),
+            ("record", js.of(fired.record)),
+        ])
+    }
+
+    let pending = (js.at(st, "pending").as_u64() ?? 0)
+    if !force && pending == 0 {
+        return js.obj([
+            ("brain", js.of(brain)),
+            ("agent", js.at(st, "agent")),
+            ("via", js.text("direct")),
+            ("fired", js.yes(false)),
+            ("skipped", js.yes(true)),
+            ("reason", js.text("no pending captures")),
+        ])
+    }
+
+    let agent = match js.at(st, "agent").as_str() {
+        .Some(a) => a.clone(),
+        .None => resolve_agent(c, .None)?.0,
+    }
+    let record = js.at(st, "manualRecord").clone()
+    let post_id = "garden-${fcli.random_hex(16)}"
+    let posted = c.call(c.post_json("/api/f/$agent/channels/tasks", js.obj([("id", js.of(post_id)), ("body", record)]))?)?
+    js.obj([
+        ("brain", js.of(brain)),
+        ("agent", js.of(agent)),
+        ("via", js.text("direct")),
+        ("fired", js.yes(true)),
+        ("skipped", js.yes(false)),
+        ("record", js.at(posted, "record")),
+    ])
+}
+

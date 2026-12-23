@@ -1,0 +1,149 @@
+/// The platform's SimpleX door, as a run asks it.
+namespace simplex
+
+const DOOR: str = "https://door.fragment.internal"
+// A reply's files sent on, at most: a message's (fragment_proto
+// `limits::FILES_PER_MESSAGE`; the door's `REPLY_FILES_MAX`).
+const FILES_MAX: u64 = 8
+// A reply asked again while the door's runner holds it unsent: after
+// 1 s, 2 s, 4 s … at most REPLY_WAIT_MAX_MS apart, REPLY_ASKS_MAX times
+// (two steps a round, within a job's JOB_STEPS_MAX of 256).
+const REPLY_ASKS_MAX: u64 = 30
+const REPLY_WAIT_MAX_MS: i64 = 30_000
+// An ask of its door, or its answer, damaged on its way, asked again at
+// most this often (`door`).
+const DOOR_ASKS: u64 = 3
+// A reply's file the door found damaged on its way (422: not the bytes its
+// name, its SHA-256, says; FIN-775), given again at most this often before
+// it stays in the chat alone: the chat's own copy is whole.
+const GIVE_ASKS: u64 = 3
+
+@derive(app.Shape) struct Nothing {}
+
+/// What the door said, and how.
+struct Answer { status: i64, said: std.json.Value }
+
+/// An ask of its door, as its job's fetch: its status, and what it said.
+/// Its body is named by its SHA-256, which its door checks before it takes
+/// it, and its answer is used only as its door named it. Either damaged on
+/// its way (FIN-775) is asked again, the same ask (its door answers a reply
+/// it took by its key, a link or unlink by its number), at most `DOOR_ASKS`
+/// times; still damaged, its step fails, to be tried again.
+@inline(never)
+fn door(job: app.Job, ask: str, sent: str = "{}", more: Vec<(str, str)> = []) -> Answer needs { app.Host } fails { base.Oops } {
+    let headers: Vec<(str, str)> = [("content-type", "application/json"), ("x-door-sha256", app.sha256(std.bytes.of_str(sent)))]
+    for h in more { headers.push((h.0.clone(), h.1.clone())) }
+    let f = app.Fetch { url: "$DOOR/$ask", method: "POST", headers, body: .Some(sent.clone()) }
+    for _ in 0..DOOR_ASKS {
+        let resp = job.fetch(f)?
+        if resp.status == 422 || resp.header("x-door-sha256") != .Some(app.sha256(std.bytes.of_str(resp.body))) { continue }
+        return Answer { status: resp.status, said: app.value(resp.body) catch { _ => std.json.Value.Null } }
+    }
+    fail base.oops("its door's $ask came damaged on its way $DOOR_ASKS times")
+}
+
+/// The door's runner's own state (images/simplex-door `View`), or none.
+fn runner_of(job: app.Job) -> std.json.Value needs { app.Host } fails { base.Oops } { js.at(door(job, "state")?.said, "runner") }
+
+/// A failure, for its owner's setup page to say: its words, and the
+/// door's code for it (`no_doors`: this deployment runs none).
+fn answered(a: Answer) -> str {
+    let message = js.at(a.said, "message")
+    "the door answered ${a.status}: ${if message.is_null() { "" } else { app.cut(app.shown(message), 200) }}"
+}
+
+fn code_of(a: Answer) -> std.json.Value { js.text(app.cut(applib.word(a.said, "error") ?? return std.json.Value.Null, 40)) }
+
+/// A file's name at its door: its SHA-256.
+fn sha_of(file: std.json.Value) -> Option<str> {
+    let sha = applib.word(file, "sha256") ?? return .None
+    if sha.len() != 64 { return .None }
+    for c in std.bytes.of_str(sha) { if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return .None } }
+    .Some(sha)
+}
+
+/// A reply's text, and a note of the files that stay in the chat alone.
+fn noted(text: str, kept: u64) -> str {
+    let out: Vec<str> = []
+    if !text.is_empty() { out.push(text.clone()) }
+    if kept > 0 { out.push("(I sent ${if kept == 1 { "a file" } else { "$kept files" }} in our chat.)") }
+    app.joined(out, "\n\n")
+}
+
+/// What a run sent, or why nothing.
+@derive(app.Shape)
+struct Sent {
+    sent: i64,
+    @app.Shape(omit_empty) why: Option<str> = .None,
+    @app.Shape(omit_empty) ended: Option<bool> = .None,
+}
+
+fn unsent(why: str) -> Sent { Sent { sent: 0, why: .Some(why.clone()) } }
+
+/// A file the door holds, as a reply names it.
+@derive(app.Shape) struct Held { sha256: str, name: str, @app.Shape(rename: "type") kind: str, size: std.json.Value }
+@derive(app.Shape) struct Reply { key: str, text: str, @app.Shape(omit_empty) files: Option<Vec<Held>> }
+
+/// A reply through the door, by `key`, asked until its runner says it is
+/// sent (200), its link ended first (410), or it has no link (409). Its
+/// files, each one the door holds (`give`); a door that cannot send them
+/// (its runner carries no files yet, or one is gone from it) sends its
+/// text alone, saying so.
+fn reply(job: app.Job, key: str, text: str, files: Vec<Held> = []) -> Sent needs { app.Host } fails { base.Oops } {
+    let with_files = !files.is_empty()
+    let body = app.json(Reply { key: key.clone(), text: text.clone(), files: if with_files { .Some(files.clone()) } else { .None } })
+    let wait = 1000i64
+    for _ in 0..REPLY_ASKS_MAX {
+        let a = door(job, "reply", body)?
+        if a.status == 200 { return Sent { sent: 1 } }
+        if a.status == 409 && with_files && (applib.is_word(a.said, "error", "no_files") || applib.is_word(a.said, "error", "no_file")) { return reply(job, key, noted(text, files.len()))? }
+        if a.status == 410 { return unsent("its SimpleX link ended") }
+        if a.status == 409 { return unsent("not linked") }
+        if a.status != 202 { return unsent(answered(a)) }
+        job.sleep(wait)?
+        wait = std.num.min(wait * 2, REPLY_WAIT_MAX_MS)
+    }
+    unsent("the door still holds it unsent")
+}
+
+/// A reply's file, one of this chat's blobs, given to its door for reply
+/// `key` (which uses it until it is done): whether the door holds it now (a
+/// step that fails for good is one it does not). A copy the door found
+/// damaged on its way is given again, at most `GIVE_ASKS` times.
+fn give(job: app.Job, a: std.json.Value, sha: str, key: str) -> bool needs { app.Host } {
+    let headers: Vec<(str, str)> = [("content-type", applib.word(a, "type") ?? "application/octet-stream"), ("x-door-for", key.clone())]
+    let f = app.Fetch { url: "$DOOR/file/$sha", method: "PUT", blob: .Some(sha.clone()), headers }
+    for ask in 1..=GIVE_ASKS {
+        let r = (try job.fetch(f)).ok() ?? return false
+        if r.status != 422 || ask == GIVE_ASKS { return r.ok() }
+    }
+    false
+}
+
+/// A file its owner sent, as the record carries it.
+@derive(app.Shape) struct Attached { sha256: str, size: i64, @app.Shape(rename: "type") kind: str, name: str }
+
+/// A text of a file's, where it has one.
+fn some_of(f: std.json.Value, key: str, max: u64, otherwise: str) -> str {
+    let s = app.cut(applib.word(f, key) ?? "", max)
+    if s.is_empty() { otherwise.clone() } else { s }
+}
+
+/// A file its owner sent, which its door holds, kept as one of this chat's
+/// blobs: its attachment, or none (gone from the door, or not what it
+/// names: a step that fails for good).
+fn keep(job: app.Job, f: std.json.Value) -> Option<Attached> needs { app.Host } {
+    let sha = sha_of(f) ?? return .None
+    let r = (try job.fetch(app.Fetch { url: "$DOOR/file/$sha", keep: true })).ok() ?? return .None
+    let blob = r.blob ?? return .None
+    if !r.ok() || blob.sha256 != sha { return .None }
+    // an empty type is still one
+    let kind = match applib.word(f, "type") { .Some(t) => app.cut(t, 128), .None => blob.kind.clone() ?? "application/octet-stream" }
+    .Some(Attached { sha256: sha, size: blob.size, kind, name: some_of(f, "name", 200, "file") })
+}
+
+/// A word to its owner's app about a message not carried: tried, never
+/// failing what it is about (a door shut sends nothing).
+fn tell(job: app.Job, key: str, text: str) needs { app.Host } {
+    let _ = try reply(job, key, text)
+}

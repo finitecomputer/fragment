@@ -1,0 +1,45 @@
+namespace fragment.core.computer.which
+
+test "a persons computer has one stable id" {
+    let a = default_computer_of("id:aaaa")
+    assert a == default_computer_of("id:aaaa")
+    assert a != default_computer_of("id:aaab")
+    assert a.starts_with("computer:") && a.len() == "computer:".len() + 24 && std.bytes.of_str(a[9..]).all({ b => std.text.is_ascii_hexdigit(b) })
+}
+
+/// Goal: an agent runs on its owner's computer, or on its
+/// own; nowhere else. Invalid: another person's computer, another
+/// agent's own (its owner's or anyone's), a made-up id.
+test "an agent runs on its owners computer or its own" {
+    let (paul, juniper, fred) = ("npub1paul", "npub1juniper", "npub1fred")
+    assert may_run(default_computer_of(paul), paul, juniper) == Runs.Owners
+    assert may_run(default_computer_of(juniper), paul, juniper) == Runs.AgentsOwn
+    assert may_run(default_computer_of(fred), paul, juniper) == Runs.Neither // another agent's own, even its owner's
+    assert may_run(default_computer_of("npub1ann"), paul, juniper) == Runs.Neither // another person's
+    assert may_run("computer:000000000000000000000000", paul, juniper) == Runs.Neither
+    assert computers_of(paul, [juniper.clone(), fred.clone()]) == [default_computer_of(paul), default_computer_of(juniper), default_computer_of(fred)]
+}
+
+/// Goal: only a person's own computer is ever always on. Invalid: an
+/// agent's own, another person's.
+test "only a persons own computer is ever always on" {
+    let (paul, juniper) = ("npub1paul", "npub1juniper")
+    assert may_be_always_on(default_computer_of(paul), paul)
+    assert !may_be_always_on(default_computer_of(juniper), paul) // an agent's own always sleeps
+    assert !may_be_always_on(default_computer_of("npub1ann"), paul) // another person's
+}
+
+/// Goal: the list is each view as it came, in order, with the help
+/// address, whatever a view holds (`]}` in a string included); none is
+/// an empty list.
+test "computers are listed as their views came" {
+    let (a, b) = (b"{\"computer\":\"computer:a\",\"why\":\"]}\"}", b"{\"computer\":\"computer:b\"}")
+    let help = "https://help.example/?q=\"x\""
+    let list: std.json.Value = shape.decode_bytes(views_joined([a.to_vec(), b.to_vec()], .Some(help.clone())))?
+    assert list == js.obj([
+        ("computers", js.list([js.obj([("computer", js.text("computer:a")), ("why", js.text("]}"))]), js.obj([("computer", js.text("computer:b"))])])),
+        ("support", shape.of(help)),
+    ])
+    let none: std.json.Value = shape.decode_bytes(views_joined([], .None))?
+    assert none == js.obj([("computers", js.list([])), ("support", .Null)])
+}

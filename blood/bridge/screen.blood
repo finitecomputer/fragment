@@ -1,0 +1,962 @@
+/// A computer's screens (decision 11; docs/computers.md, Ports): a page on
+/// its port (6080 by convention), and a screen for each agent the bridge
+/// runs, named by the agent's fragment (`agent=juniper--k3x9`): its own
+/// display, when the image names one (screens.rs), and who drives it.
+///
+/// - `GET /` and the page's files, from a directory; the page is opened at
+///   `/?agent=<agent fragment>` and names that agent to its sockets;
+/// - `GET /websockify?viewer=<id>&agent=<fragment>`: that agent's RFB
+///   stream, bytes both ways. Every viewer sees the screen; input (keys,
+///   pointer, clipboard, a resize) reaches it only from the viewer holding
+///   control. The RFB client stream is parsed message by message (noVNC
+///   1.7.0's, its extensions included: `InputGate`), so input is dropped,
+///   never half-sent;
+/// - `GET /control?viewer=<id>&agent=<fragment>`: a WebSocket of `{type:
+///   "take"}` and `{type: "give"}` from the page, answered to every viewer
+///   of that agent's screen with `{type: "control", agent, holder:
+///   <viewer>|null}`, the first at once. It answers on an image with no
+///   display too (the stub's), so the platform's lanes open a socket through
+///   a computer's port. It names the agent by its fragment alone: the
+///   computer knows it by its label, which is no name (the page is told its
+///   name, its fragment's title, by the platform's page framing it).
+///
+/// Both sockets are the platform's proxy's alone (the cell's, which sends
+/// no `Origin` and no Fetch Metadata): a handshake carrying `Origin` or
+/// `sec-fetch-site`, a browser's own sent straight to the port, is 403.
+/// An `agent` or `viewer` that is no name is 400. An agent this bridge does
+/// not run, or one the image names no screen for when it names screens,
+/// is 404, as is the RFB stream of an agent with no display: one agent's
+/// page never shows another's desktop.
+///
+/// Who holds control is the image runtime's own lease when the image names
+/// its file (lease.rs: Hermes' Bot Desktop lease, which its `computer_use`
+/// and browser tools read at every action and refuse while a person holds
+/// it), else the screen's own. Take over writes the lease; Give back, or
+/// the taker's control socket closing, gives it back to the agent; a
+/// change by anyone else (the runtime stopping its desktop with `--force`)
+/// reaches the viewers within `TICK_MS`; and input passes only while the
+/// lease names its viewer, read as each input arrives. A lease a person
+/// held in an earlier life of the bridge is given back to the agent the
+/// first time this life sees that screen: no viewer survives a restart.
+///
+/// Each display starts lazily: a viewer runs `start` with the agent's
+/// fragment as its last argument when the RFB socket does not answer, at
+/// most once a minute while it stays down (S3b: the dashboard and screen
+/// lazy), and at once when it answered since the last start (it stopped or
+/// restarted under its viewers, whose streams end with it: the screen's
+/// page opens its stream again on its own). While a viewer watches, the
+/// display's activity file (when the image names one) is touched every
+/// `ACTIVITY_EVERY_MS`, so a desktop someone watches is never idle to the
+/// image's idle stop (docs/computers.md).
+namespace fragment.bridge.screen
+
+/// The RFB server a screen shows.
+@derive(Eq)
+pub enum Target {
+    Unix(str),
+    Tcp(str),
+}
+
+/// `unix:<path>` or `tcp:<host:port>`.
+pub fn Target.parse(s: str) -> Target fails { base.Oops } {
+    if (try s.strip_prefix("unix:")).ok() is .Some(p) {
+        return Target.Unix(p.clone())
+    }
+    if (try s.strip_prefix("tcp:")).ok() is .Some(a) {
+        return Target.Tcp("$a")
+    }
+    fail base.oops("$s: the RFB target is unix:<path> or tcp:<host:port>")
+}
+
+pub struct ScreenConfig {
+    /// Its port, already bound (the bridge's start binds it): a port picked
+    /// and let go before a bind may be another's by then, so the screen
+    /// binds nothing itself.
+    pub listener: net.Listener,
+    /// Where that is, for the log (a listener here knows its port alone).
+    pub at: Option<std.sys.SocketAddr> = .None,
+    /// The page and its files.
+    pub dir: str,
+    /// The image's screens file (screens.rs): each agent's display and its
+    /// runtime's files. None: no agent has a display (the stub's).
+    pub screens_file: Option<str>,
+    /// What starts an agent's display, run with the agent's fragment as its
+    /// last argument by a viewer that finds it down.
+    pub start: Option<Vec<str>>,
+}
+
+/// An agent the bridge runs, as its screen names it to its viewers.
+@derive(Eq)
+pub struct Named {
+    pub fragment: str,
+}
+
+// The agents the bridge runs, from its driver: `None` until it has read
+// them, past the restore gate (no lease under `/data` is touched before).
+// pub type Agents = watch::Receiver<Option<Vec<Named>>>;
+
+/// While a display stays down, its start is run again at most this often:
+/// a start that came to nothing (the agent's profile not yet whole) is not
+/// the screen's last word.
+pub const START_AGAIN_MS: u64 = 60_000
+/// Each screen with a socket open is looked at this often: its lease, for a
+/// change its viewers have not heard of; whether its agent still runs here.
+pub const TICK_MS: u64 = 250
+/// A watched display's activity file is touched this often: well inside any
+/// idle stop's bound (the image's is minutes), and one write per watched
+/// screen at most this often.
+pub const ACTIVITY_EVERY_MS: u64 = 10_000
+/// A socket asked for before the bridge has read its agents (the computer
+/// still starting) waits this long for them.
+pub const AGENTS_WAIT_MS: u64 = 30_000
+/// An agent's fragment's name, at most (as the ready file's).
+pub const AGENT_MAX_BYTES: u64 = fragment.bridge.ready.READY_NAME_MAX_BYTES
+
+// a watched display is touched at most once every few looks
+priv const HOLDS_1: () = { assert TICK_MS * 4 <= ACTIVITY_EVERY_MS }
+
+/// Whether `a` can be an agent fragment's name (`<label>--<suffix>`:
+/// lowercase letters, digits and `-`, one `--`, between the two). Which
+/// agent it is, if any, is the bridge's agents' to say.
+pub fn agent_name_ok(a: str) -> bool {
+    let chars = std.bytes.of_str(a).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+    let parts = base.split_once(a, "--").filter({ pair => let (l, s) = pair; !l.is_empty() && !s.is_empty() && !s.contains("-") && !l.contains("--") })
+    !a.is_empty() && a.len() <= AGENT_MAX_BYTES && chars && parts.is_some() && !a.starts_with("-") && !a.ends_with("-")
+}
+
+priv fn viewer_ok(v: str) -> bool {
+    !v.is_empty() && v.len() <= fragment.bridge.lease.VIEWER_MAX_BYTES && std.bytes.of_str(v).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' })
+}
+
+/// A socket's `viewer` and `agent`, or why not. Values are taken as they
+/// are: a name needs no escape, so one that has an escape is no name.
+pub fn asked(query: Option<str>) -> (str, str) fails { base.Oops } {
+    let pairs: Vec<(str, str)> = seq.filter_map((query ?? "").split("&"), { kv => base.split_once(kv, "=") })
+    let (viewer, agent) = (one(pairs, "viewer")?, one(pairs, "agent")?)
+    if !viewer_ok(viewer) {
+        fail base.oops("?viewer= is letters, digits, - and _, at most ${fragment.bridge.lease.VIEWER_MAX_BYTES} of them")
+    }
+    if !agent_name_ok(agent) {
+        fail base.oops("?agent= names an agent fragment (<label>--<suffix>)")
+    }
+    (viewer, agent)
+}
+
+/// The one value `k` has.
+priv fn one(pairs: [(str, str)], k: str) -> str fails { base.Oops } {
+    let found: Vec<str> = seq.filter_map(pairs, { p => if p.0 == k { .Some(p.1.clone()) } else { .None } })
+    match found.len() {
+        1 => found[0].clone(),
+        0 => fail base.oops("?$k= names no one"),
+        _ => fail base.oops("?$k= is named twice"),
+    }
+}
+
+/// The display's starts, as its viewers see them.
+@derive(Default, Copy)
+pub struct Starts {
+    /// When a viewer last ran the start.
+    priv last: Option<u64>,
+    /// Whether the display answered a viewer since.
+    priv up_since: bool,
+}
+
+/// Whether a viewer that finds the display down runs its start: never
+/// started, up since the last start (so it went down since: a stop, a
+/// restart, a crash), or still down a `START_AGAIN_MS` on.
+pub fn Starts.may_start(me: Starts, now: u64) -> bool {
+    me.up_since || !(me.last is .Some(t) && !(now.saturating_sub(t) >= os.ms(START_AGAIN_MS)))
+}
+
+/// Who holds a screen: the runtime's lease file, or the screen's own.
+pub enum Control {
+    File { file: fragment.bridge.lease.LeaseFile },
+    Own { lease: chan.Lock<fragment.bridge.lease.Lease> },
+}
+
+priv fn Control.share(me: Control) -> Control {
+    match me {
+        .File { file } => Control.File { file: file.clone() },
+        .Own { lease } => Control.Own { lease: lease.share() },
+    }
+}
+
+priv fn Control.free(move me: Control) {
+    match move me {
+        .File { file } => { let _ = file }
+        .Own { lease } => lease.free_with({ move l => { let _ = l } }),
+    }
+}
+
+pub fn Control.holder(me: Control) -> fragment.bridge.lease.Holder needs { bridge.All } {
+    match me {
+        .File { file } => file.read().holder,
+        .Own { lease } => {
+            let l = lease.lent()
+            let holder = l.holder.clone()
+            lease.back(move l)
+            holder
+        }
+    }
+}
+
+/// The holder after `change`, as the lease's rules have it (one
+/// semantics for both: lease.rs), and whether it changed.
+priv fn Control.change(me: Control, change: (fragment.bridge.lease.Lease) -> Option<fragment.bridge.lease.Lease>) -> (fragment.bridge.lease.Holder, bool) needs { bridge.All } fails { fragment.bridge.lease.LeaseError } {
+    match me {
+        .File { file } => {
+            let (l, changed) = file.change(change)?
+            (l.holder, changed)
+        }
+        .Own { lease } => {
+            let l = lease.lent()
+            let next = change(l)
+            let changed = next.is_some()
+            if next is .Some(next) {
+                l = next.clone()
+            }
+            let holder = l.holder.clone()
+            lease.back(move l)
+            (holder, changed)
+        }
+    }
+}
+
+/// What a screen's sockets are told.
+priv enum Word {
+    Holder(fragment.bridge.lease.Holder),
+    /// Its agent no longer runs here: its sockets close.
+    Gone,
+}
+
+/// One agent's screen (Rust's `Arc<Screen>`: `share` for each holder,
+/// `free` at its end).
+pub struct Screen {
+    agent: str,
+    display: Option<fragment.bridge.screens.Display>,
+    control: Control,
+    words: chan.News<Word>,
+    /// What changes as it is used, held only to look, never to wait.
+    now: std.sync.Shared<std.sync.Mutex<Now>>,
+}
+
+priv struct Now {
+    starts: Starts,
+    /// Sockets open on it (control and RFB), and RFB streams among them.
+    sockets: u64 = 0,
+    streams: u64 = 0,
+    /// What its viewers were told last (from its first sight: a socket's
+    /// first word is who holds it then), and when its activity was touched.
+    told: fragment.bridge.lease.Holder,
+    touched: Option<u64> = .None,
+}
+
+/// A screen at its first sight in this life: a lease a person held in
+/// an earlier one is given back to the agent (no viewer survives).
+pub fn Screen.new(agent: str, display: Option<fragment.bridge.screens.Display>) -> Screen needs { bridge.All } {
+    let lease: Option<str> = if display is .Some(d) { d.lease.clone() } else { .None }
+    let control = match lease {
+        .Some(path) => {
+            let file = fragment.bridge.lease.LeaseFile.new(path)
+            let now = fragment.bridge.lease.now_s()
+            match (try file.change({ l => fragment.bridge.lease.give(l, .None, now) })) {
+                .Ok(_) => {}
+                // its runtime has not made the desktop's directory: no lease yet
+                .Err(.NoDirectory(_)) => {}
+                .Err(e) => fragment.bridge.log.event("screen.lease_failed", js.obj([("agent", js.of(agent)), ("why", js.of("$e"))])),
+            }
+            Control.File { file }
+        }
+        .None => Control.Own { lease: chan.Lock.new(fragment.bridge.lease.Lease.default()) },
+    }
+    let told = control.holder()
+    Screen { agent: agent.clone(), display: display.clone(), control: move control, words: chan.News.new<Word>(16), now: std.sync.Shared.new_mutex(Now { starts: Starts { last: .None, up_since: false }, told }) }
+}
+
+priv fn Screen.share(me: Screen) -> Screen {
+    Screen { agent: me.agent.clone(), display: me.display.clone(), control: me.control.share(), words: me.words.share(), now: me.now.share() }
+}
+
+pub fn Screen.free(move me: Screen) {
+    let Screen { control, words, now, .. } = move me
+    control.free()
+    words.free()
+    now.release_mutex()
+}
+
+/// Tells its viewers `holder` when it is news, or `always`: whether it
+/// told them.
+priv fn Screen.tell(me: Screen, holder: fragment.bridge.lease.Holder, always: bool) -> bool {
+    let tells = me.now.with_mutex({ mut n => {
+        let news = n.told != holder
+        if news || always { n.told = holder.clone() }
+        news || always
+    } })
+    if tells {
+        me.words.send(Word.Holder(holder.clone()))
+    }
+    tells
+}
+
+/// Changes who holds it, and tells its viewers; a lease that could not
+/// be changed is said, and its viewers told who holds it still.
+pub fn Screen.change(me: Screen, why: str, change: (fragment.bridge.lease.Lease) -> Option<fragment.bridge.lease.Lease>) needs { bridge.All } {
+    match (try me.control.change(change)) {
+        .Ok((holder, changed)) => {
+            if changed {
+                fragment.bridge.log.event("screen.control", js.obj([("agent", js.of(me.agent)), ("why", js.of(why)), ("holder", js.of(holder.said()))]))
+            }
+            let _ = me.tell(holder, false)
+        }
+        .Err(e) => {
+            fragment.bridge.log.event("screen.lease_failed", js.obj([("agent", js.of(me.agent)), ("why", js.of("$e"))]))
+            let _ = me.tell(me.control.holder(), true)
+        }
+    }
+}
+
+/// Its display was used now (a viewer, a take over), as its runtime
+/// counts use: its activity file's time, when the file is there (the
+/// runtime makes it as the display starts, and removes it as it stops).
+priv fn Screen.touch(me: Screen) needs { bridge.All } {
+    let at = std.sys.Clock.now()
+    me.now.with_mutex({ mut n => n.touched = .Some(at) })
+    let activity: Option<str> = if me.display is .Some(d) { d.activity.clone() } else { .None }
+    let .Some(path) = activity else { return }
+    if (try set_used(path)) is .Err(e) {
+        if e.kind != os.Kind.NotFound {
+            fragment.bridge.log.event("screen.touch_failed", js.obj([("agent", js.of(me.agent)), ("error", js.of("$e"))]))
+        }
+    }
+}
+
+/// Its file's times now; a file that is not there is not made.
+priv fn set_used(path: str) needs { bridge.All } fails { os.Error } {
+    let f = files.Open { write: true, ..files.how() }.open(path)?
+    f.close()
+    files.set_times(path, os.now_ns())?
+}
+
+priv fn Screen.touch_due(me: Screen, now: u64) -> bool {
+    me.now.with_mutex({ mut n => !(n.touched is .Some(t) && now.saturating_sub(t) < os.ms(ACTIVITY_EVERY_MS)) })
+}
+
+/// A socket counted on its screen while it lives: `opened`, and `closed`
+/// at its end (Rust's `Open`, and its drop).
+priv fn Screen.opened(me: Screen, stream: bool) {
+    me.now.with_mutex({ mut n => {
+        n.sockets += 1
+        if stream { n.streams += 1 }
+    } })
+}
+
+priv fn Screen.closed(me: Screen, stream: bool) {
+    me.now.with_mutex({ mut n => {
+        // a socket is counted once, and a stream
+        base.must(if n.sockets > 0 && (!stream || n.streams > 0) { .Some(()) } else { .None }, "a socket is counted once")
+        n.sockets -= 1
+        if stream { n.streams -= 1 }
+    } })
+}
+
+priv fn Screen.sockets(me: Screen) -> u64 {
+    me.now.with_mutex({ mut n => n.sockets })
+}
+
+/// What every socket and the look round them share.
+priv struct Shared {
+    dir: str,
+    start: Option<Vec<str>>,
+    agents: chan.Watch<Option<Vec<Named>>>,
+    screens_file: Option<chan.Lock<fragment.bridge.screens.Screens>>,
+    by_agent: chan.Lock<Vec<Screen>>,
+    /// An agent's SimpleX link (`/simplex/…`, simplex/http.rs): 404 on an
+    /// image that names no core.
+    simplex: fragment.bridge.simplex.http.Simplex,
+    /// Where an answer for the computer goes (`/answer`, answer.rs).
+    answers: Option<chan.Queue<fragment.bridge.answer.Ask>>,
+}
+
+priv fn Shared.free(move me: Shared) needs { bridge.All } {
+    let Shared { agents, screens_file, by_agent, simplex, answers, .. } = move me
+    agents.free()
+    match move screens_file {
+        .Some(file) => file.free_with({ move f => { let _ = f } }),
+        .None => {}
+    }
+    by_agent.free_with({ move all => all.drain_with({ move s => s.free() }) })
+    simplex.free()
+    match move answers {
+        .Some(q) => q.free_with({ move a => a.free() }),
+        .None => {}
+    }
+}
+
+/// What the image names for `agent`: `Some(None)` when it names no
+/// screens at all (every agent has one, with no display), `None` when it
+/// names screens and none for this agent.
+priv fn Shared.display_of(me: Shared, agent: str) -> Option<Option<fragment.bridge.screens.Display>> needs { bridge.All } {
+    match me.screens_file {
+        .None => .Some(.None),
+        .Some(file) => {
+            let f = file.lent()
+            let _ = f.refresh()
+            let d = f.get(agent)
+            file.back(move f)
+            if d is .Some(d) { .Some(.Some(d.clone())) } else { .None }
+        }
+    }
+}
+
+/// The screen of `agent`, made at its first sight (or anew, once the
+/// image names another display for it): none when the image names none
+/// for it.
+priv fn Shared.screen(me: Shared, agent: str) -> Option<Screen> needs { bridge.All } {
+    let .Some(display) = me.display_of(agent) else { return .None }
+    let by = me.by_agent.lent()
+    let at: Option<u64> = .None
+    for i in 0..by.len_linear() {
+        if by[i].agent == agent { at = .Some(i) }
+    }
+    if at is .Some(i) {
+        if by[i].display == display {
+            let s = by[i].share()
+            me.by_agent.back(move by)
+            return .Some(move s)
+        }
+        let_go(mut by, i)
+    }
+    let s = Screen.new(agent, display)
+    by.push_linear(s.share())
+    me.by_agent.back(move by)
+    .Some(move s)
+}
+
+/// Connections at once: a viewer's page has a few, and two sockets while it
+/// shows a screen. (The Rust has no bound: each is a task there, and a
+/// thread of the pool's 254 here; driver_errands.blood.)
+pub const CONNECTIONS_MAX: u64 = 48
+
+/// A connection that asks nothing for so long is closed: a browser, and the
+/// platform's proxy, keep each open for minutes after its last answer. (The
+/// Rust's stays for as long as they like.) No socket is: it is an answer
+/// under way.
+priv const IDLE_NS: u64 = 60_000_000_000
+
+pub fn serve(move cfg: ScreenConfig, agents: chan.Watch<Option<Vec<Named>>>, simplex: fragment.bridge.simplex.http.Simplex, answers: Option<chan.Queue<fragment.bridge.answer.Ask>>, stop: chan.Watch<bool>) needs { bridge.All } fails { base.Oops } {
+    let ScreenConfig { listener, at, dir, screens_file, start } = move cfg
+    let port = match (try listener.port()) {
+        .Ok(p) => p,
+        .Err(e) => {
+            listener.close()
+            fail base.oops("screen listen: $e")
+        }
+    }
+    let listen = if at is .Some(a) { a.with_port(port).text() } else { "port $port" }
+    fragment.bridge.log.event("screen.listening", js.obj([("listen", js.of(listen)), ("screensFile", js.of(screens_file))]))
+    let file: Option<chan.Lock<fragment.bridge.screens.Screens>> = if screens_file is .Some(p) { .Some(chan.Lock.new(fragment.bridge.screens.Screens.new(p))) } else { .None }
+    let asks: Option<chan.Queue<fragment.bridge.answer.Ask>> = if answers is .Some(q) { .Some(q.share()) } else { .None }
+    let shared = Shared { dir, start, agents: agents.share(), screens_file: move file, by_agent: chan.Lock.new(Vec.new_linear<Screen>()), simplex: simplex.share(), answers: move asks }
+    scope {
+        let ticks = fork { tick(shared, stop) }
+        http.serve(listener, stop, http.Limits { connections: CONNECTIONS_MAX, wait_ns: IDLE_NS }, { mut call => handle(mut call, shared) })
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move ticks)
+    }
+    shared.free()
+    listener.close()
+}
+
+/// Every `TICK_MS`, once the bridge has its agents: each screen the image
+/// names seen (its first sight gives back an earlier life's lease); and
+/// each screen with a socket open told of a change of its lease, touched
+/// while watched, or closed once its agent no longer runs here.
+priv fn tick(shared: Shared, stop: chan.Watch<bool>) needs { bridge.All } {
+    let every = clock.Ticker.new(os.ms(TICK_MS)).delayed()
+    // bounded by the bridge's life: one look per TICK_MS, ended by `stop`
+    loop {
+        let on = task.select<bool>({ mut w =>
+            if stop.is(true, w) { .Some(false) } else if every.poll(mut w) { .Some(true) } else { .None }
+        }) ?? false
+        if !on { return }
+        let .Some(running) = shared.agents.get() else { continue }
+        shared.look(running)
+    }
+}
+
+/// One look.
+priv fn Shared.look(shared: Shared, running: [Named]) needs { bridge.All } {
+    let named: Vec<str> = match shared.screens_file {
+        .Some(file) => {
+            let f = file.lent()
+            let _ = f.refresh()
+            let names = f.agents()
+            file.back(move f)
+            names
+        }
+        .None => [],
+    }
+    for agent in named {
+        match move shared.screen(agent) {
+            .Some(s) => s.free(),
+            .None => {}
+        }
+    }
+    let open = Vec.new_linear<Screen>()
+    let by = shared.by_agent.lent()
+    let i = 0u64
+    while i < by.len_linear() {
+        if by[i].sockets() > 0 {
+            open.push_linear(by[i].share())
+            i += 1
+        } else if shared.here(running, named, by[i].agent) {
+            i += 1
+        } else {
+            // a screen of an agent gone, with no socket left, is let go
+            let_go(mut by, i)
+        }
+    }
+    shared.by_agent.back(move by)
+    let now = std.sys.Clock.now()
+    for i in 0..open.len_linear() {
+        if !shared.here(running, named, open[i].agent) {
+            open[i].words.send(Word.Gone)
+            continue
+        }
+        let _ = open[i].tell(open[i].control.holder(), false)
+        if open[i].now.with_mutex({ mut n => n.streams }) > 0 && open[i].touch_due(now) {
+            open[i].touch()
+        }
+    }
+    open.drain_with({ move s => s.free() })
+}
+
+/// `all[i]`, no screen of anyone's here now.
+priv fn let_go(mut all: Vec<Screen>, i: u64) {
+    match move (try all.swap_remove(i)) {
+        .Ok(s) => s.free(),
+        .Err(_) => {}
+    }
+}
+
+priv fn Shared.here(shared: Shared, running: [Named], named: [str], agent: str) -> bool {
+    running.any({ a => a.fragment == agent }) && (shared.screens_file.is_none() || named.any({ n => n == agent }))
+}
+
+/// Whether a screen socket's handshake is a browser's own, sent straight
+/// to this port. The screen's sockets are for the platform's proxy: the
+/// cell checks a viewer's `Origin` against the computer's own and forwards
+/// the handshake with a header set of its own (`host_answer`), which has no
+/// `Origin` and no Fetch Metadata. A browser sends `Origin` on every
+/// WebSocket handshake, and Fetch Metadata where it supports it, so either
+/// one names a caller that is not the proxy, whatever its value.
+priv fn from_a_browser(headers: http.Headers) -> bool {
+    headers.get("origin").is_some() || headers.get("sec-fetch-site").is_some()
+}
+
+/// The agents, once the bridge has read them (within `AGENTS_WAIT_MS`).
+priv fn running(agents: chan.Watch<Option<Vec<Named>>>) -> Option<Vec<Named>> needs { bridge.All } {
+    let by = clock.after(os.ms(AGENTS_WAIT_MS))
+    let seen = 0u64
+    task.select<Option<Vec<Named>>>({ mut w => {
+        let over = agents.poll(mut seen, w) == .Some(false) || w.at(by)
+        let read = agents.get()
+        if read.is_some() || over { .Some(read) } else { .None }
+    } }) ?? .None
+}
+
+priv fn handle(mut call: http.Call, shared: Shared) -> http.Response needs { bridge.All } {
+    let path = call.request.path()
+    if fragment.bridge.simplex.http.ours(path) {
+        return fragment.bridge.simplex.http.handle(mut call, shared.simplex)
+    }
+    if fragment.bridge.answer.ours(path) {
+        let runs: Vec<Named> = if call.request.method == "POST" { running(shared.agents) ?? [] } else { [] }
+        let names = seq.map(runs, { a => a.fragment.clone() })
+        return fragment.bridge.answer.handle(mut call, shared.answers, { agent => seq.has(names, agent) })
+    }
+    if path != "/websockify" && path != "/control" {
+        return file(shared.dir, path)
+    }
+    let rfb = path == "/websockify"
+    if from_a_browser(call.request.headers) {
+        return fragment.bridge.net.refusal(403, "forbidden", "a screen's socket opens through the computer's page alone")
+    }
+    let (viewer, agent) = match (try asked(call.request.query())) {
+        .Ok(asked) => asked.clone(),
+        .Err(why) => return fragment.bridge.net.refusal(400, "invalid", "$why"),
+    }
+    let .Some(here) = running(shared.agents) else {
+        return fragment.bridge.net.refusal(503, "starting", "this computer is starting: open the screen again in a moment")
+    }
+    let .Some(named) = here.find({ a => a.fragment == agent }) else {
+        return fragment.bridge.net.refusal(404, "not_found", "no agent $agent runs on this computer")
+    }
+    match move shared.screen(agent) {
+        .None => fragment.bridge.net.refusal(404, "not_found", "this computer names no screen for $agent"),
+        .Some(screen) => {
+            let said = views(mut call, rfb, viewer, screen, named, shared.start)
+            screen.free()
+            said
+        }
+    }
+}
+
+/// A viewer's socket, for its life.
+priv fn views(mut call: http.Call, rfb: bool, viewer: str, screen: Screen, named: Named, start: Option<Vec<str>>) -> http.Response needs { bridge.All } {
+    if rfb && screen.display.is_none() {
+        return fragment.bridge.net.refusal(404, "not_found", "${screen.agent} has no display on this computer")
+    }
+    match move fragment.bridge.net.accept_ws(mut call) {
+        .None => fragment.bridge.net.refusal(400, "invalid", "a WebSocket"),
+        .Some(ws) => {
+            screen.opened(rfb)
+            if rfb {
+                viewer_rfb(ws, viewer, screen, start)
+            } else {
+                viewer_control(ws, viewer, screen, named)
+            }
+            screen.closed(rfb)
+            ws.free()
+            http.sent()
+        }
+    }
+}
+
+/// The page's file at `path`, as Rust's `Path::components` reads it: no
+/// part of it may lead out (`..`), nor be the folder itself at its head.
+priv fn file(dir: str, path: str) -> http.Response needs { bridge.All } {
+    let rel = base.trim_start(path, "/")
+    let rel = if rel.is_empty() || rel.ends_with("/") { "${rel}index.html" } else { "$rel" }
+    let parts = rel.split("/")
+    if parts[0] == "." || parts.any({ p => p == ".." }) {
+        return fragment.bridge.net.refusal(404, "not_found", "no such file")
+    }
+    let full = paths.join(dir, rel)
+    match (try files.read(full)) {
+        .Ok(bytes) => {
+            let ty = match paths.extension(full) ?? "" {
+                "html" => "text/html; charset=utf-8",
+                "js" | "mjs" => "text/javascript; charset=utf-8",
+                "css" => "text/css; charset=utf-8",
+                "svg" => "image/svg+xml",
+                "png" => "image/png",
+                "json" => "application/json",
+                _ => "application/octet-stream",
+            }
+            http.response(200).header("content-type", ty).header("cache-control", "no-cache").with(bytes)
+        }
+        .Err(_) => fragment.bridge.net.refusal(404, "not_found", "no such file"),
+    }
+}
+
+priv fn said(named: Named, holder: fragment.bridge.lease.Holder) -> wsock.Message {
+    wsock.Message.Text { text: js.obj([("type", js.text("control")), ("agent", js.of(named.fragment)), ("holder", js.of(holder.said()))]).encode() }
+}
+
+/// What a viewer's socket hears next: its message (none once it has
+/// ended), or its screen's word.
+priv enum Heard { Said { m: Option<wsock.Message> }, Told { word: chan.Heard<Word> } }
+
+/// None once its task is cancelled (the bridge is stopping).
+priv fn hears(ws: wsock.Socket, screen: Screen, mut at: u64) -> Option<Heard> needs { bridge.All } {
+    task.select<Heard>({ mut w =>
+        match ws.poll(mut w) {
+            .Some(.Some(.Ok(m))) => .Some(Heard.Said { m: .Some(m) }),
+            .Some(_) => .Some(Heard.Said { m: .None }),
+            .None => if screen.words.poll(mut at, w) is .Some(word) { .Some(Heard.Told { word }) } else { .None },
+        }
+    })
+}
+
+priv fn viewer_control(ws: wsock.Socket, viewer: str, screen: Screen, named: Named) needs { bridge.All } {
+    let at = screen.words.now()
+    // its first word: who holds it now, told to every viewer when that is
+    // news to them (a change the next look would have told), else to it alone
+    let now = screen.control.holder()
+    if !screen.tell(now, false) {
+        let _ = try ws.send(said(named, now))
+    }
+    // bounded by the socket
+    loop {
+        // the bridge stops: its process ends here, and the lease is given
+        // back by its next life (`Screen.new`)
+        let .Some(heard) = hears(ws, screen, mut at) else { return }
+        match heard {
+            .Said { m: .Some(.Text { text }) } => {
+                let v = js.parse(text) catch { _ => continue }
+                match js.word(v, "type") {
+                    "take" => {
+                        // a take over is a use of the display, as its runtime counts one
+                        let now = fragment.bridge.lease.now_s()
+                        screen.change("take", { l => fragment.bridge.lease.take(l, viewer, now) })
+                        screen.touch()
+                    }
+                    "give" => screen.gives("give", viewer),
+                    _ => {}
+                }
+            }
+            .Said { m: .Some(_) } => {}
+            .Said { m: .None } => break,
+            .Told { word: .Word { word: .Holder(h) } } => if (try ws.send(said(named, h))).is_err() { break },
+            .Told { word: .Word { word: .Gone } } => break,
+            // a word missed: what holds it now is what the viewer needs
+            .Told { word: .Lagged { .. } } => if (try ws.send(said(named, screen.control.holder()))).is_err() { break },
+            .Told { word: .Closed } => break,
+        }
+    }
+    let _ = try ws.close(.None, "")
+    // A viewer that leaves gives control back (only the holder's leaving does).
+    screen.gives("left", viewer)
+}
+
+priv fn Screen.gives(me: Screen, why: str, viewer: str) needs { bridge.All } {
+    let now = fragment.bridge.lease.now_s()
+    me.change(why, { l => fragment.bridge.lease.give(l, .Some(viewer.clone()), now) })
+}
+
+priv fn dial(target: Target) -> net.Stream needs { bridge.All } fails { os.Error } {
+    match target {
+        .Unix(p) => net.connect_unix(p)?,
+        .Tcp(a) => {
+            // `TcpStream::connect("host:port")`
+            let .Some((host, port)) = base.rsplit_once(a, ":") else { fail os.error(.InvalidInput, "invalid socket address") }
+            let port = nums.read_u64(port) ?? 65_536
+            if port > 65_535 { fail os.error(.InvalidInput, "invalid port value") }
+            net.connect(host, port.to_u16(), clock.NEVER)?
+        }
+    }
+}
+
+/// The display, started if it is down (`Starts.may_start`); then its
+/// socket.
+priv fn open(target: Target, screen: Screen, start: Option<Vec<str>>) -> Option<net.Stream> needs { bridge.All } {
+    match move (try dial(target)) {
+        .Ok(s) => {
+            screen.up()
+            return .Some(move s)
+        }
+        .Err(_) => {}
+    }
+    let now = std.sys.Clock.now()
+    let starting = screen.now.with_mutex({ mut n => {
+        let start = n.starts.may_start(now)
+        if start {
+            n.starts = Starts { last: .Some(now), up_since: false }
+        }
+        start
+    } })
+    if starting && start is .Some(cmd) && !cmd.is_empty() {
+        fragment.bridge.log.event("screen.starting", js.obj([("agent", js.of(screen.agent)), ("cmd", js.of(cmd[0]))]))
+        match move (try child.start(proc.Command.new(cmd[0]).args(cmd[1..]).arg(screen.agent), child.How {})) {
+            .Ok(c) => c.free(),
+            .Err(_) => {}
+        }
+    }
+    // bounded: about 15 s of tries, while the display comes up
+    for _ in 0..75 {
+        if !task.sleep(os.ms(200)) { return .None }
+        match move (try dial(target)) {
+            .Ok(s) => {
+                screen.up()
+                return .Some(move s)
+            }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+priv fn Screen.up(me: Screen) {
+    me.now.with_mutex({ mut n => n.starts.up_since = true })
+}
+
+priv fn viewer_rfb(ws: wsock.Socket, viewer: str, screen: Screen, start: Option<Vec<str>>) needs { bridge.All } {
+    let target = base.must(if screen.display is .Some(d) { .Some(d.rfb.clone()) } else { .None }, "a stream is opened only onto a display")
+    match move open(target, screen, start) {
+        .None => {
+            let _ = try ws.send(wsock.Message.Close { code: .None, reason: "" })
+            fragment.bridge.log.event("screen.down", js.obj([("agent", js.of(screen.agent))]))
+        }
+        .Some(rfb) => {
+            fragment.bridge.log.event("screen.viewer", js.obj([("agent", js.of(screen.agent)), ("viewer", js.of(viewer))]))
+            screen.touch()
+            scope {
+                let down = fork { shows(ws, rfb) }
+                sends_input(ws, rfb, viewer, screen)
+                std.tasks.scope_token().cancel()
+                std.tasks.Task.join_ok(move down)
+            }
+            rfb.close()
+        }
+    }
+}
+
+/// The display's stream, to its viewer.
+priv fn shows(ws: wsock.Socket, rfb: net.Stream) needs { bridge.All } {
+    let buf = Vec.zeroed_u8(64 * 1024)
+    // bounded by the RFB socket
+    loop {
+        match (try rfb.read(mut buf)) {
+            .Ok(0) | .Err(_) => break,
+            .Ok(n) => {
+                if (try ws.send(wsock.Message.Binary { bytes: buf[..n].to_vec() })).is_err() {
+                    break
+                }
+            }
+        }
+    }
+    let _ = try ws.close(.None, "")
+}
+
+/// The viewer's input, to the display, while its viewer holds control.
+priv fn sends_input(ws: wsock.Socket, rfb: net.Stream, viewer: str, screen: Screen) needs { bridge.All } {
+    let gate = InputGate.default()
+    let at = screen.words.now()
+    // bounded by the viewer's socket
+    loop {
+        let .Some(heard) = hears(ws, screen, mut at) else { return }
+        match heard {
+            .Said { m: .Some(.Binary { bytes }) } => {
+                // the lease as each input arrives: a person who gave back, or
+                // was given back by the runtime, sends no more
+                let out = match (try gate.push(bytes, { => screen.control.holder().is(viewer) })) {
+                    .Ok(out) => out.clone(),
+                    .Err(e) => {
+                        fragment.bridge.log.event("screen.refused", js.obj([("agent", js.of(screen.agent)), ("why", js.of(e.why()))]))
+                        break
+                    }
+                }
+                if !out.is_empty() && (try rfb.write_all(out)).is_err() {
+                    break
+                }
+            }
+            .Said { m: .Some(_) } => {}
+            .Said { m: .None } => break,
+            .Told { word: .Word { word: .Gone } } | .Told { word: .Closed } => break,
+            .Told { .. } => {}
+        }
+    }
+}
+
+/// The RFB client stream, message by message: input passes only while the
+/// viewer holds control. RFB 3.8 with no authentication or VNC auth, and
+/// every message noVNC 1.7.0 (the screen page's) sends, its extensions
+/// included: TigerVNC's extended clipboard (a negative length), the
+/// extended pointer event (its marker bit), QEMU's extended key event.
+@derive(Default)
+pub struct InputGate {
+    priv buf: Vec<u8>,
+    priv stage: Stage,
+}
+
+@derive(Default, Copy, Eq)
+priv enum Stage {
+    @std.Default(default)
+    Version,
+    Security,
+    Auth,
+    Init,
+    Messages,
+}
+
+/// A client message the gate cannot follow, so the viewer is closed.
+@derive(Eq)
+pub enum Unframed {
+    /// A message type the gate cannot size.
+    Unknown(u8),
+    /// A clipboard longer than `CUT_TEXT_MAX`, as Xvnc would refuse it.
+    TooLong(u64),
+}
+
+priv fn Unframed.why(me: Unframed) -> str {
+    match me {
+        .Unknown(t) => "an RFB message this screen does not know ($t)",
+        .TooLong(n) => "a clipboard of $n bytes, more than $CUT_TEXT_MAX",
+    }
+}
+
+/// The longest clipboard a viewer may send: Xvnc's `-MaxCutText`, as Hermes'
+/// desktop launcher sets it.
+pub const CUT_TEXT_MAX: u64 = 256 * 1024
+
+/// The bytes to forward for `bytes` from the viewer. `holds_control` is
+/// asked once, and only when `bytes` hold input: whether the viewer
+/// holds control now.
+pub fn InputGate.push(mut me: InputGate, bytes: [u8], holds_control: || -> bool) -> Vec<u8> fails { Unframed } {
+    me.buf.append_cloned(bytes.to_vec())
+    let holds: Option<bool> = .None
+    let out: Vec<u8> = []
+    // bounded by the buffer: each pass consumes a whole message or stops
+    loop {
+        let need = match me.stage {
+            .Version => 12,
+            .Security => 1,
+            .Auth => 16,
+            .Init => 1,
+            .Messages => match message_len(me.buf)? {
+                .Some(n) => n,
+                .None => break,
+            },
+        }
+        if me.buf.len() < need {
+            break
+        }
+        let msg = me.buf[..need].to_vec()
+        me.buf.drop_front(need)
+        let input = me.stage == Stage.Messages && is_input(msg)
+        me.stage = match me.stage {
+            .Version => Stage.Security,
+            // VNC authentication (2) answers a 16-byte challenge.
+            .Security if msg[0] == 2 => Stage.Auth,
+            .Security | .Auth => Stage.Init,
+            .Init | .Messages => Stage.Messages,
+        }
+        if input && holds.is_none() {
+            holds = .Some(holds_control())
+        }
+        if !input || holds == .Some(true) {
+            out.append_cloned(msg)
+        }
+    }
+    out
+}
+
+priv fn is_input(msg: [u8]) -> bool {
+    match msg[0] {
+        // keys, the pointer, the clipboard; and SetDesktopSize, which
+        // resizes the agent's screen (Xvnc runs -AcceptSetDesktopSize)
+        n if (n >= 4 && n <= 6 || n == 251) => true,
+        // QEMU's extended key event
+        255 => msg.len() > 1 && msg[1] == 0,
+        _ => false,
+    }
+}
+
+/// A client message's length, once enough of it is here to know it.
+priv fn message_len(b: [u8]) -> Option<u64> fails { Unframed } {
+    if b.is_empty() { return .None }
+    match b[0] {
+        0 => .Some(20),
+        2 => if b.len() < 4 { .None } else { .Some(4 + 4 * std.bytes.load_u16_be(b, 2).to_u64()) },
+        3 => .Some(10),
+        4 => .Some(8),
+        // its marker bit: the extended pointer event, a byte of buttons more
+        5 => if b.len() < 2 { .None } else if b[1] & 0x80 != 0 { .Some(7) } else { .Some(6) },
+        // a negative length is the extended clipboard's: as many bytes follow
+        6 => {
+            if b.len() < 8 { return .None }
+            let raw = std.bytes.load_u32_be(b, 4).to_u64()
+            let n = if raw >= 0x8000_0000 { 0x1_0000_0000 - raw } else { raw }
+            if n > CUT_TEXT_MAX { fail Unframed.TooLong(n) }
+            .Some(8 + n)
+        }
+        150 => .Some(10),
+        248 => if b.len() < 9 { .None } else { .Some(9 + b[8].to_u64()) },
+        250 => .Some(4),
+        251 => if b.len() < 7 { .None } else { .Some(8 + 16 * b[6].to_u64()) },
+        255 => if b.len() < 2 { .None } else if b[1] == 0 { .Some(12) } else { fail Unframed.Unknown(b[1]) },
+        other => fail Unframed.Unknown(other),
+    }
+}
+

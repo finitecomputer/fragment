@@ -1,0 +1,74 @@
+namespace fragment.identity_door.passkeys.backup
+
+priv fn first_16(bytes: [u8]) -> [u8; 16] {
+    let out = [0u8; 16]
+    for i in 0..16 { out[i] = bytes[i] }
+    out
+}
+
+priv fn the_key(words: str) -> BackupKey {
+    base.must(key_of(words), "a backup key's words")
+}
+
+// Goal: the list is BIP-39's as published, 2048 words.
+test "the list is bip39s" {
+    assert std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(WORDS))) == "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda"
+    assert list().len() == 2048
+}
+
+// Goal: words read back as the bytes they stand for, and as BIP-39's
+// own published vectors say (Trezor's test vectors, 128-bit ones);
+// a wrong word, a wrong count, or a checksum that doesn't hold reads
+// as no key.
+test "words read back as their bytes" {
+    provide { task.Host } {
+        for (bytes, words) in [
+            ("00000000000000000000000000000000", "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"),
+            ("7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f", "legal winner thank year wave sausage worth useful legal winner thank yellow"),
+            ("80808080808080808080808080808080", "letter advice cage absurd amount doctor acoustic avoid letter advice cage above"),
+            ("ffffffffffffffffffffffffffffffff", "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong"),
+            ("9e885d952ad362caeb4efe34a8e91bd2", "ozone drill grab fiber curtain grace pudding thank cruise elder eight picnic"),
+        ] {
+            let entropy = first_16(std.enc.hex_decode_vec(bytes)?)
+            assert words_of(entropy) == words // {bytes}
+            assert entropy_of(words) == .Some(entropy) // {words}
+            assert entropy_of("  ${std.text.upper(words)}\n") == .Some(entropy) // case and spaces aside
+        }
+        for _ in 0..200 {
+            let entropy = first_16(fragment.identity_door.random_32())
+            assert entropy_of(words_of(entropy)) == .Some(entropy)
+        }
+        let good = "legal winner thank year wave sausage worth useful legal winner thank yellow"
+        for bad in [
+            "legal winner thank year wave sausage worth useful legal winner thank year",
+            "legal winner thank year wave sausage worth useful legal winner thank",
+            "legal winner thank year wave sausage worth useful legal winner thank yellow yellow",
+            "legal winner thank year wave sausage worth useful legal winner thank yelow",
+            "",
+        ] {
+            assert entropy_of(bad) == .None // {bad:?}
+        }
+        assert entropy_of(good).is_some()
+    }
+}
+
+// Goal: a signature answers its own purpose and flow, by its own key.
+// Invalid: another purpose, another flow, another key, a bad hex, a
+// signature cut short. The same words always make the same key.
+test "a signature answers its purpose and flow" {
+    let words = words_of([7; 16])
+    let key = the_key(words)
+    let public = base.must(public_key_of(public_hex(key)), "a public key")
+    assert public_hex(the_key(words)) == public_hex(key) // the same words, the same key
+    let sig = sign(key, Purpose.Recover, "flow-a")
+    assert verify(public, Purpose.Recover, "flow-a", sig)
+    assert !verify(public, Purpose.Enroll, "flow-a", sig) // another purpose
+    assert !verify(public, Purpose.Recover, "flow-b", sig) // another flow
+    let other = base.must(public_key_of(public_hex(the_key(words_of([8; 16])))), "a public key")
+    assert !verify(other, Purpose.Recover, "flow-a", sig) // another key
+    assert !verify(public, Purpose.Recover, "flow-a", "zz") // not hex
+    assert !verify(public, Purpose.Recover, "flow-a", sig[..64]) // cut short
+    assert message(Purpose.Enroll, "x") == "fragment backup key v1\nenroll\n${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("x")))}"
+    assert public_key_of("ab") == .None
+    assert public_key_of(std.text.repeat("zz", 32)) == .None
+}

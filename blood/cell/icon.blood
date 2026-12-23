@@ -1,0 +1,412 @@
+/// A fragment's icon (fragment_core::icon, its pure part; docs/api.md,
+/// Icons): made from drawings its editors pick among, or uploaded, kept
+/// as one of the fragment's blobs (named in its meta, which the blob
+/// collection keeps), served to its viewers, and shown in its members'
+/// lists as its picture. One with none of its own shows the icon of the
+/// blessed template it runs, when that carries one (a brain's), read from
+/// the release. An agent fragment's picture is its avatar (crate::plane),
+/// never an icon.
+///
+/// A making runs in the request that asks for it: a subject, then
+/// `icon::CANDIDATES` drawings at once, each cut out, examined, fitted and
+/// checked (a minute at most, the drawings' wait). Each vendor call that
+/// answers is charged to the fragment's owner as it answers, one meter
+/// row each, named by its making (`icon::meter_ref`, `icon::operation`):
+/// a making that fails halfway has paid for what it bought. Nothing of a
+/// making is kept but what it answers: the asker keeps one by sending its
+/// bytes back (`PUT`). Keeping and removing one are writes, refused while
+/// the owner's fragments are read-only (`writable`).
+namespace fragment.cell.icon
+
+/// An icon is fetched again at most this often: its address names its
+/// bytes (`icon::icon_path`), so a new one is a new address.
+priv const ICON_CACHE: str = "private, max-age=86400"
+
+priv fn refused(r: fragment.core.icon.Refusal) -> fragment.cell.error.CellError {
+    let code = match r {
+        .Busy => fragment.proto.ErrorCode.RateLimited,
+        .Hint | .NotAnImage | .Agent => fragment.proto.ErrorCode.InvalidRequest,
+    }
+    fragment.cell.error.CellError.new(code, r.message())
+}
+
+/// Whether the caller spends here as the fragment's owner: they, or an
+/// agent of theirs asked by no one else (FIN-720). Anyone else's making is
+/// held to the fragment's cap, as a job's AI step is (ai.rs `paying`;
+/// docs/ledger.md, Caps).
+priv fn spends_as_owner(caller: fragment.cell.fragment.Caller, owner: str) -> bool {
+    let theirs = !(caller.signed is .Some(s) && !(s.other_asker().is_none()))
+    theirs && ((caller.principal() is .Some(w) && fragment.core.permit.owner_is(w, owner)) || (caller.kind() == .Some(fragment.proto.IdentityKind.Agent) && (caller.owner() is .Some(w) && fragment.core.permit.owner_is(w, owner))))
+}
+
+/// A making's or an upload's own name in its meter rows: when it started
+/// and four random bytes, so two in one millisecond are two.
+priv fn operation(started_ms: i64) -> str needs { worker.Host } {
+    fragment.core.icon.operation(started_ms, fragment.cell.js.random_4())
+}
+
+/// The icon a fragment shows: its own, one of its blobs, or its blessed
+/// template's (blessed.rs `icon`), a file of the release.
+priv enum Shown {
+    Own(str),
+    Release(fragment.templates.File),
+}
+
+priv fn Shown.sha(me: Shown) -> str {
+    match me {
+        .Own(sha) => sha.clone(),
+        .Release(f) => f.sha256.clone(),
+    }
+}
+
+/// The icon's SHA-256, when it has one.
+priv fn fragment.cell.fragment.FragmentCell.icon_sha(me: fragment.cell.fragment.FragmentCell) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.meta(fragment.cell.fragment.MetaKey.Icon)?
+}
+
+/// The icon it shows: its own, else its template's.
+priv fn fragment.cell.fragment.FragmentCell.icon_now(me: fragment.cell.fragment.FragmentCell) -> Option<Shown> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.icon_sha()? {
+        .Some(sha) => .Some(Shown.Own(sha)),
+        .None => me.release_icon()?.map({ move f => Shown.Release(f) }),
+    }
+}
+
+/// The bytes of the icon it shows, streamed (never held whole), tagged
+/// by its SHA-256 as a blob's are.
+priv fn fragment.cell.fragment.FragmentCell.icon_body(me: fragment.cell.fragment.FragmentCell, shown: Shown) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match shown {
+        .Own(sha) => me.stream_blob(sha, fragment.core.icon.MEDIA_TYPE, .None)?,
+        .Release(f) => {
+            let headers = worker.Headers.new()
+            headers.set("content-type", fragment.core.icon.MEDIA_TYPE) catch { e => fail e.cell() }
+            headers.set("etag", "\"${f.sha256}\"") catch { e => fail e.cell() }
+            fragment.cell.assets.body(me.env, f, headers)?
+        }
+    }
+}
+
+/// Where its lists show its icon, when it has one and is no agent.
+pub fn fragment.cell.fragment.FragmentCell.icon_shown(me: fragment.cell.fragment.FragmentCell, kind: fragment.proto.FragmentKind) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if kind == fragment.proto.FragmentKind.Agent {
+        return .None
+    }
+    let .Some(shown) = me.icon_now()? else { return .None }
+    .Some(fragment.core.icon.icon_path(me.name()?, shown.sha()))
+}
+
+/// Its kind and title as its lists show them now (`MetaKey::Face`):
+/// an app's, untitled, before its first install.
+priv fn fragment.cell.fragment.FragmentCell.shown_as(me: fragment.cell.fragment.FragmentCell) -> (fragment.proto.FragmentKind, Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let face = (me.meta(fragment.cell.fragment.MetaKey.Face)?.and_then({ move f => (try js.parse(f)).ok() }) ?? std.json.Value.Null)
+    let kind: fragment.proto.FragmentKind = (js.at(face, "kind").as_str().and_then({ move x => fragment.proto.FragmentKind.parse(x) }) ?? std.Default.default())
+    (kind, js.at(face, "title").as_str().map({ move x => "$x" }))
+}
+
+/// Its lists show its icon as it is now, sent in this request (a
+/// row that fails waits for the alarm, as any index change's).
+priv fn fragment.cell.fragment.FragmentCell.show_icon(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (kind, title) = me.shown_as()?
+    // an icon is never an agent's (`icon_taker`), and a role is an agent's alone
+    me.face_is(kind, title, .None, me.icon_shown(kind)?)?
+    me.flush_index()
+
+}
+
+/// Refuses an agent fragment: its picture is its avatar.
+priv fn fragment.cell.fragment.FragmentCell.icon_taker(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.shown_as()?.0 {
+        .Agent => fail refused(fragment.core.icon.Refusal.Agent),
+        _ => {},
+    }
+}
+
+/// One meter row of a making (`op`, `operation`), on the owner's
+/// ledger; a row not kept is said and the making goes on (it was
+/// bought either way).
+priv fn fragment.cell.fragment.FragmentCell.icon_charge(me: fragment.cell.fragment.FragmentCell, key: str, op: str, call: str, usage: fragment.core.price.usage.Usage) needs { worker.Host } {
+    let reference = fragment.core.icon.meter_ref(key, op, call)
+    if (try me.outbox(reference, usage, fragment.cell.js.now_ms(), .None)) is .Err(e) {
+        worker.console_error(shape.text(js.obj([("event", js.text("ledger.unknown-usage")), ("ref", shape.of(reference)), ("error", shape.of(e.code))])))
+    }
+}
+
+/// `POST /api/f/{name}/icon/make` (editors and up), `{hint?}`: a
+/// subject and up to `icon::CANDIDATES` icons of it, best first, each
+/// a `SIZE` PNG as base64, and how many drawings each flaw cost.
+pub fn fragment.cell.fragment.FragmentCell.icon_make(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, move body: std.json.Value) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Editor)?
+    let hint = fragment.core.icon.hint(body) catch { e => fail refused(e) }
+    me.icon_taker()?
+    let owner = me.must(fragment.cell.fragment.MetaKey.Owner)?
+    // asked as a job's AI step is: a guest's fragment makes none, nor
+    // one at its cap for anyone but its owner and their agents
+    let by_owner = spends_as_owner(caller, owner)
+    let frag = if by_owner { Option<str>.None } else { Option.Some(me.name()?) }
+    fragment.cell.ledger.may(me.env, owner, fragment.cell.ledger.MaySpend { spend: fragment.core.ledger.Spend.AiStep, fragment: frag, by_owner }) catch { e => fail e.cell() }
+    // admitted against the hour's starts as they are once the ledger
+    // has answered: read, counted and kept with no wait between, so
+    // makings asked at once each count the others'
+    let now = fragment.cell.js.now_ms()
+    let started = (me.meta(fragment.cell.fragment.MetaKey.IconMakings)?.and_then({ move s => (try fragment.cell.json_text<Vec<i64>>(s)).ok() }) ?? [])
+    let within = fragment.core.icon.admit(started, now) catch { e => fail refused(e) }
+    me.set_meta(fragment.cell.fragment.MetaKey.IconMakings, shape.text(within))?
+    let (key, op) = (me.meter_key()?, operation(now))
+    let subject = me.icon_subject(owner, key, op, hint)?
+    let seeds: Vec<u32> = seq.map(seq.range(0, fragment.core.icon.CANDIDATES), { _ => le_u32(fragment.cell.js.random_4()) })
+    let drawn = worker.join_all(seq.numbered(seeds), { pair => try me.icon_candidate(owner, key, op, pair.0, subject, pair.1) })
+    let candidates: Vec<(Vec<u8>, f64)> = []
+    let flaws = sorted.Map<str, std.json.Value>.new()
+    for d in move drawn {
+        match move d {
+            .Ok(c) => candidates.push(c),
+            .Err(flaw) => {
+                let n = (flaws.get_view(flaw.name()).and_then({ move x => x.as_u64() }) ?? 0)
+                flaws.insert("${flaw.name()}", shape.of(n + 1))
+            }
+        }
+    }
+    candidates.sort_by({ a, b => nums.total_cmp(b.1, a.1) })
+    me.event("icon.made", "${candidates.len()} icon(s) of ${base.quoted(subject)}", js.obj([("subject", shape.of(subject)), ("offered", shape.of(candidates.len())), ("flaws", shape.of(flaws))]))
+    let candidates: Vec<std.json.Value> = candidates.map({ pair => js.obj([("png", shape.of(base64.encode(pair.0))), ("score", shape.of(pair.1))]) })
+    worker.Response.from_json(js.obj([("subject", shape.of(subject)), ("candidates", shape.of(candidates)), ("flaws", shape.of(flaws))])) catch { e => fail e.cell() }
+}
+
+/// The making's subject: its model's (the object a hint names, when one
+/// does: `icon::HINTED_SYSTEM`), or, when it named none, the hint or
+/// the title (the checks then judge what was drawn of it).
+priv fn fragment.cell.fragment.FragmentCell.icon_subject(me: fragment.cell.fragment.FragmentCell, owner: str, key: str, op: str, hint: Option<str>) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let meta = (me.meta(fragment.cell.fragment.MetaKey.MetaLive)?.and_then({ move m => (try js.parse(m)).ok() }) ?? std.json.Value.Null)
+    let name = me.name()?
+    let label = fragment.proto.split_fragment_name(name).map_or(name.clone(), { move pair => pair.0 })
+    let title = (base.either(me.shown_as()?.1.clone(), js.at(meta, "title").as_str().map({ move x => "$x" })) ?? label)
+    let input = fragment.core.icon.subject_input(title, js.at(meta, "description").as_str().map({ move x => "$x" }), hint)
+    let named = match (try fragment.cell.models.run(me.env, fragment.core.icon.SUBJECT_MODEL, input, owner, .None)) {
+        .Ok((200, bytes, _)) => {
+            let answer: std.json.Value = (js.parse_bytes(bytes) ?? std.json.Value.Null)
+            if fragment.core.models.usage_of(fragment.core.icon.SUBJECT_MODEL, js.at(answer, "usage")) is .Some(usage) {
+                me.icon_charge(key, op, "subject", usage)
+            }
+            fragment.core.icon.subject_of(answer)
+        }
+        // its status, never the model's words, which may echo the title
+        .Ok((status, _, _)) => {
+            worker.console_error(shape.text(js.obj([("event", js.text("icon.subject-failed")), ("status", shape.of(status))])))
+            Option<str>.None
+        }
+        .Err(e) => {
+            worker.console_error(shape.text(js.obj([("event", js.text("icon.subject-failed")), ("error", shape.of(e.code))])))
+            Option<str>.None
+        }
+    }
+    (base.either(named, hint.clone()) ?? title)
+}
+
+/// A candidate's step that failed, said: a reason chosen here, never a
+/// model's or an error's words (FIN-1108).
+priv fn failed(n: u64, step: str, why: str) -> fragment.core.icon.Flaw needs { worker.Host } {
+    worker.console_error(shape.text(js.obj([("event", js.text("icon.step-failed")), ("step", shape.of(step)), ("n", shape.of(n)), ("why", shape.of(why))])))
+    fragment.core.icon.Flaw.Failed
+}
+
+/// One of a candidate's Images calls (`call`), charged as it answers.
+priv fn fragment.cell.fragment.FragmentCell.icon_images(me: fragment.cell.fragment.FragmentCell, key: str, op: str, n: u64, move steps: Vec<std.json.Value>, format: str, call: str, move from: Vec<u8>) -> Vec<u8> needs { worker.Host } fails { fragment.core.icon.Flaw } {
+    let out = fragment.cell.js.images(me.env.raw(), from, steps, format) catch { e => fail failed(n, call, "${fragment.cell.error.named(e.code)}") }
+    me.icon_charge(key, op, call, fragment.core.price.usage.Usage.Images { count: 1 })
+    out
+}
+
+/// One candidate (`n` of the making): drawn, cut out, examined, fitted,
+/// flattened and checked; its PNG and score, or its flaw.
+priv fn fragment.cell.fragment.FragmentCell.icon_candidate(me: fragment.cell.fragment.FragmentCell, owner: str, key: str, op: str, n: u64, subject: str, seed: u32) -> (Vec<u8>, f64) needs { worker.Host } fails { fragment.core.icon.Flaw } {
+    let (status, bytes, neurons) = fragment.cell.models.run_form(me.env, fragment.core.icon.IMAGE_MODEL, fragment.core.icon.image_input(subject, seed), owner) catch { e => fail failed(n, "draw", "${fragment.cell.error.named(e.code)}") }
+    if status != 200 {
+        fail failed(n, "draw", "status $status")
+    }
+    me.icon_charge(key, op, "draw-$n", fragment.core.icon.neurons(neurons))
+    let answer = js.parse_bytes(bytes) catch { _ => fail failed(n, "draw", "not JSON") }
+    let drawing = (js.at(answer, "image").as_str().and_then({ move b => (try base64.decode(b)).ok() }) ?? fail failed(n, "draw", "no image in its answer"))
+    let cut = me.icon_images(key, op, n, [js.obj([("segment", js.text("foreground"))])], "image/png", "cut-$n", drawing)?
+    let (width, height, alpha) = fragment.core.icon.alpha_of(cut)?
+    let seen = fragment.core.icon.examine(width, height, alpha)?
+    let png = me.icon_images(key, op, n, fragment.core.icon.fit(.Some(fragment.core.icon.crop(seen))), "image/png", "fit-$n", cut)?
+    if png.len() > fragment.core.icon.ICON_MAX_BYTES {
+        fail failed(n, "fit", "${png.len()} bytes")
+    }
+    let flat = me.icon_images(key, op, n, [js.obj([("background", shape.of(fragment.core.icon.BACKDROP))])], "image/jpeg", "flat-$n", png.clone())?
+    let url = "data:image/jpeg;base64,${base64.encode(flat)}"
+    let call = base.sure((try fragment.core.decide.bound(fragment.core.icon.check(subject, url), fragment.core.decide.Asker.Agent)), "an icon's check is a decision (icon's tests)")
+    let input = call.input([])
+    let (status, bytes, _) = fragment.cell.models.run(me.env, call.model.id(), input, owner, .None) catch { e => fail failed(n, "check", "${fragment.cell.error.named(e.code)}") }
+    if status != 200 {
+        fail failed(n, "check", "status $status")
+    }
+    let response: std.json.Value = (js.parse_bytes(bytes) ?? std.json.Value.Null)
+    if call.usage(response) is .Some(usage) {
+        me.icon_charge(key, op, "check-$n", usage)
+    }
+    let answer = call.answer(response) catch { _ => fail failed(n, "check", "its answer unread") }
+    (png, fragment.core.icon.judged(answer)?)
+}
+
+/// `PUT /api/f/{name}/icon` (editors and up): the image its body is
+/// becomes the icon. A `SIZE` PNG within `ICON_MAX_BYTES` (a making's
+/// candidate) is kept as it is; any other image is fitted inside
+/// `SIZE` by Images, its padding transparent. A write: refused while
+/// the owner's fragments are read-only, before anything is fitted.
+pub fn fragment.cell.fragment.FragmentCell.icon_put(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, req: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Editor)?
+    me.icon_taker()?
+    me.writable()?
+    let bytes = fragment.cell.read_body(req, fragment.core.icon.UPLOAD_MAX_BYTES)?
+    (fragment.core.face.picture_type(bytes) ?? fail refused(fragment.core.icon.Refusal.NotAnImage))
+    let whole = bytes.len() <= fragment.core.icon.ICON_MAX_BYTES && ((try fragment.core.icon.alpha_of(bytes)) is .Ok((w, h, _)) && w == fragment.core.icon.SIZE && h == fragment.core.icon.SIZE)
+    let png = if whole {
+        bytes
+    } else {
+        let fitted = fragment.cell.js.images(me.env.raw(), bytes, fragment.core.icon.fit(.None), fragment.core.icon.MEDIA_TYPE) catch { e => fail fragment.cell.error.CellError.invalid("the image could not be read: ${e.message()}") }
+        me.icon_charge(me.meter_key()?, operation(fragment.cell.js.now_ms()), "upload", fragment.core.price.usage.Usage.Images { count: 1 })
+        fitted
+    }
+    if png.len() > fragment.core.icon.ICON_MAX_BYTES {
+        fail fragment.cell.error.CellError.too_large("an icon, fitted,", png.len(), fragment.core.icon.ICON_MAX_BYTES)
+    }
+    let (sha, size) = (fragment.core.blob.sha256_hex(png), png.len())
+    me.put_blob_typed(sha, png, .Some(fragment.core.icon.MEDIA_TYPE))?
+    me.set_meta(fragment.cell.fragment.MetaKey.Icon, sha)?
+    me.show_icon()?
+    me.event("icon.set", "a new icon ($size bytes)", js.obj([("sha256", shape.of(sha)), ("fitted", shape.of(!whole))]))
+    let path = fragment.core.icon.icon_path(me.name()?, sha)
+    worker.Response.from_json(js.obj([("icon", shape.of(path)), ("sha256", shape.of(sha)), ("size", shape.of(size))])) catch { e => fail e.cell() }
+}
+
+/// `DELETE /api/f/{name}/icon` (editors and up): no icon of its own;
+/// its lists show its template's again, or the shell's own. Its blob
+/// goes with the collection. A write: refused while the owner's
+/// fragments are read-only. Answers the icon it shows now.
+pub fn fragment.cell.fragment.FragmentCell.icon_delete(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Editor)?
+    me.writable()?
+    if me.icon_sha()?.is_some() {
+        me.del_meta(fragment.cell.fragment.MetaKey.Icon)?
+        me.show_icon()?
+        me.event("icon.removed", "the icon was removed", js.obj([]))
+    }
+    let kind = me.shown_as()?.0
+    let shown = me.icon_shown(kind)?
+    worker.Response.from_json(js.obj([("icon", shape.of(shown))])) catch { e => fail e.cell() }
+}
+
+/// `favicon.ico` on the fragment's own origin, which a browser asks of
+/// a page that names no icon (serve.rs, once neither its live has such
+/// a file nor its app's own route answers there), to whoever may open
+/// its pages: the icon's PNG (browsers read one there), revalidated
+/// each time so a new icon shows, its headers alone for `head`; `None`
+/// when it has none.
+pub fn fragment.cell.fragment.FragmentCell.favicon(me: fragment.cell.fragment.FragmentCell, req: worker.Request, public: bool, head: bool) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(shown) = me.icon_now()? else { return .None }
+    let cache = if public { "public, no-cache" } else { "private, no-cache" }
+    let etag = "\"${shown.sha()}\""
+    if fragment.cell.serve.not_modified(req, etag, cache)? is .Some(resp) {
+        return .Some(resp)
+    }
+    let resp = if head { worker.Response.empty() catch { e => fail e.cell() } } else { me.icon_body(shown)? }
+    let h = resp.headers_mut()
+    h.set("content-type", fragment.core.icon.MEDIA_TYPE) catch { e => fail e.cell() }
+    h.set("etag", etag) catch { e => fail e.cell() }
+    h.set("cache-control", cache) catch { e => fail e.cell() }
+    h.set("x-content-type-options", "nosniff") catch { e => fail e.cell() }
+    .Some(resp)
+}
+
+/// What a phone adds the fragment to its home screen by (phone.rs, a
+/// prototype): the page it is added from, its manifest, and its icon,
+/// to whoever may open its pages. `None` for any other path.
+pub fn fragment.cell.fragment.FragmentCell.phone(me: fragment.cell.fragment.FragmentCell, req: worker.Request, name: str, path: str, public: bool) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let px = fragment.core.phone.icon_px(path)
+    if !(path is "__add" | "__app.webmanifest") && px.is_none() {
+        return .None
+    }
+    let shown = me.icon_now()?
+    let title = me.title()?
+    let title = fragment.core.face.agent_name(title, name)
+    let label = fragment.proto.split_fragment_name(name).map_or(name.clone(), { move pair => pair.0 })
+    let version = match shown {
+        .Some(s) => "${s.sha()[..12]}",
+        .None => "0",
+    }
+    let cache = match (path, public) {
+        ("__add", _) => "no-store",
+        (_, true) if px.is_some() => "public, no-cache",
+        _ => "private, no-cache",
+    }
+    // an icon's tag names all it is drawn from: the icon, its size, and
+    // the release that draws it (the glyph's colour is its label's, which
+    // never changes). Asked again each time, so who may see it is too
+    let etag = px.map({ move px => "\"$version-$px-${me.cfg.deploy_id}\"" })
+    if etag is .Some(etag) {
+        if fragment.cell.serve.not_modified(req, etag, cache)? is .Some(resp) {
+            return .Some(resp)
+        }
+    }
+    let head = req.method() == worker.Method.Head
+    let (mime, body) = match (path, px) {
+        (_, .Some(px)) => (fragment.core.icon.MEDIA_TYPE, if head { [] } else { me.icon_drawn(shown, label, px)? }),
+        ("__add", _) => {
+            let icon = if head { [] } else { me.icon_drawn(shown, label, fragment.core.phone.APPLE_PX)? }
+            let icon = base64.encode(icon)
+            ("text/html; charset=utf-8", std.bytes.of_str(fragment.core.phone.page(name, title, icon)))
+        }
+        _ => ("application/manifest+json", std.bytes.of_str("${shape.text(fragment.core.phone.manifest(title, version))}")),
+    }
+    let resp = if head { worker.Response.empty() catch { e => fail e.cell() } } else { worker.Response.from_bytes(body) catch { e => fail e.cell() } }
+    let h = resp.headers_mut()
+    if etag is .Some(etag) {
+        h.set("etag", etag) catch { e => fail e.cell() }
+    }
+    h.set("content-type", mime) catch { e => fail e.cell() }
+    h.set("cache-control", cache) catch { e => fail e.cell() }
+    h.set("x-content-type-options", "nosniff") catch { e => fail e.cell() }
+    .Some(resp)
+}
+
+/// An icon at `px`, for a phone: made each time its bytes are asked for.
+priv fn fragment.cell.fragment.FragmentCell.icon_drawn(me: fragment.cell.fragment.FragmentCell, shown: Option<Shown>, label: str, px: u32) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(s) = shown else { return fragment.core.phone.icon_png(.None, label, px) }
+    let body = me.icon_body(s)?
+    let bytes = body.bytes() catch { e => fail e.cell() }
+    fragment.core.phone.icon_png(.Some(bytes), label, px)
+}
+
+/// `GET /api/f/{name}/icon` (viewers and up): the icon's PNG, tagged by
+/// its SHA-256, or 404 when it has none. A versioned read whose version
+/// is no longer current is 404 too, never the current icon's bytes.
+pub fn fragment.cell.fragment.FragmentCell.icon_get(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, req: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Viewer)?
+    let .Some(shown) = me.icon_now()? else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no icon: make or upload one")
+    }
+    let sha = shown.sha()
+    if forms.of_url(caller.url).any({ pair => pair.0 == "v" && pair.1 != sha[..12] }) {
+        let resp = fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no icon at that version").response() catch { e => fail e.cell() }
+        resp.headers_mut().set("cache-control", "no-store") catch { e => fail e.cell() }
+        return resp
+    }
+    let etag = "\"$sha\""
+    if fragment.cell.serve.not_modified(req, etag, ICON_CACHE)? is .Some(resp) {
+        return resp
+    }
+    let resp = me.icon_body(shown)?
+    let h = resp.headers_mut()
+    h.set("cache-control", ICON_CACHE) catch { e => fail e.cell() }
+    h.set("x-content-type-options", "nosniff") catch { e => fail e.cell() }
+    resp
+}
+
+/// `u32::from_le_bytes`.
+priv fn le_u32(bytes: [u8]) -> u32 {
+    assert bytes.len() == 4
+    let n: u32 = 0
+    for i in 0..4 { n = n * 256 + bytes[3 - i].to_u32() }
+    n
+}

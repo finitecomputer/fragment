@@ -1,0 +1,55 @@
+namespace fragment.core.ledger
+
+priv fn planned(t: str) -> fragment.proto.ledger.Plan {
+    js.decode<fragment.proto.ledger.Plan>(t) ?? base.broken("a plan")
+}
+
+priv fn quote_case(all: [fragment.core.models.Models], a: Vec<str>) -> str {
+    let items = js.decode<Vec<fragment.proto.ledger.Planned>>(a[2]) catch { e => return "D ${js.says(e)}" }
+    let m = all[fragment.core.cmp.count(a[0])].clone()
+    fragment.core.ledger.quote.check(items) catch { e => return "E $e" }
+    let (q, total) = fragment.core.ledger.quote.quote(items, m.priced(fragment.core.cmp.book()), m, planned(a[1]), ["exa"])
+    "O ${fragment.core.cmp.s(q)} $total"
+}
+
+priv fn said_or_none(n: Option<fragment.proto.notice.Notice>) -> str {
+    match n { .None => "none", .Some(n) => fragment.core.cmp.s(n) }
+}
+
+priv fn low_case(a: Vec<str>) -> str {
+    let plan = planned(a[0])
+    let at = match fragment.core.ledger.said.low_credit_threshold(plan) { .None => "null", .Some(ab) => "[${ab.0},${ab.1}]" }
+    "$at\n${said_or_none(fragment.core.ledger.said.low_credit(plan, a[1] == "1", fragment.core.cmp.int(a[2]), "2026-12", fragment.core.cmp.int(a[3]), a[4] == "1"))}"
+}
+
+priv fn spending_case(a: Vec<str>) -> str {
+    let m = fragment.core.cmp.int(a[0])
+    let until = if a[1] == "-" { Option<i64>.None } else { Option<i64>.Some(fragment.core.cmp.int(a[1])) }
+    "${fragment.core.cmp.s(fragment.core.ledger.said.spending_step(m))}\n${said_or_none(fragment.core.ledger.said.spending(m, until))}"
+}
+
+priv fn uses_case(mut mem: fragment.core.ledger.uses.Memory, a: Vec<str>) -> str {
+    let now = fragment.core.cmp.int(a[2])
+    let out = if a[1] == "take" {
+        match (try js.decode<fragment.core.ledger.uses.TakeUses>(a[4])) {
+            .Err(_) => "D",
+            .Ok(t) => match (try fragment.core.ledger.uses.take(mut mem, t, now)) { .Ok(_) => "O", .Err(e) => "E ${fragment.core.cmp.s(e)}" },
+        }
+    } else {
+        match (try js.decode<fragment.core.ledger.uses.Used>(a[4])) {
+            .Err(_) => "D",
+            .Ok(u) => match (try fragment.core.ledger.uses.count(mut mem, u, now)) { .Ok(c) => "O $c ${fragment.core.ledger.uses.spend(mut mem, u, now)}", .Err(e) => "E ${fragment.core.cmp.s(e)}" },
+        }
+    }
+    if a[3] == "1" {
+        fragment.core.ledger.uses.sweep(mut mem, now)
+    }
+    let month = fragment.core.ledger.uses.oldest(now)
+    let taken = std.text.join(mem.taken.values(), ",")
+    "$out\n${fragment.core.ledger.uses.spent_hour(mem, now)} $taken ${fragment.core.cmp.s(fragment.core.ledger.uses.spent_until(mem, now))} ${fragment.core.cmp.s(fragment.core.ledger.uses.read(mem, month, now))}"
+}
+
+test "cmp quote" { provide { os.Host } { let all = fragment.core.models.configs()?; assert fragment.core.cmp.differ("quote", { a => quote_case(all, a) })? == "" } }
+test "cmp low" { provide { os.Host } { assert fragment.core.cmp.differ("low", { a => low_case(a) })? == "" } }
+test "cmp spending" { provide { os.Host } { assert fragment.core.cmp.differ("spending", { a => spending_case(a) })? == "" } }
+test "cmp uses" { provide { os.Host } { let mem = fragment.core.ledger.uses.Memory.default(); assert fragment.core.cmp.differ("uses", { a => uses_case(mut mem, a) })? == "" } }

@@ -1,0 +1,81 @@
+namespace fragment.hermes_boot.bots
+
+priv fn agent(label: str, name: str) -> fragment.bridge.runtime.Agent {
+    fragment.bridge.runtime.Agent { fragment: "$label--k3x9", identity: "npub1$label", name: name.clone(), owner: "npub1paul", credentials: [], key: .None, runtime: .None, claude: std.Default.default() }
+}
+
+priv fn listed(name: str, kind: str, owned: bool) -> fragment.bridge.api.FragmentEntry {
+    fragment.bridge.api.FragmentEntry { name: name.clone(), role: "editor", kind: kind.clone(), owned, title: "" }
+}
+
+/// Valid: the job's first line that says anything; invalid: none, or
+/// only marks; a long one cut, whitespace collapsed.
+test "a description is the jobs first line" {
+    assert description("You research plants.\nAnd more.") == "You research plants."
+    assert description("\n\n# Juniper\n\nGardener.") == "Juniper"
+    assert description("  - keeps   the   books  ") == "keeps the books"
+    assert description("") == ""
+    assert description("#\n> \n") == ""
+    let long = std.text.repeat("word ", 100)
+    let d = description(long)
+    assert std.text.char_count(d) == DESCRIPTION_MAX_CHARS
+    assert d.ends_with("…") && !d.contains("  ") // {d}
+    let wide = std.text.repeat("é", 500)
+    assert std.text.char_count(description(wide)) == DESCRIPTION_MAX_CHARS // cut on a character, never inside one
+}
+
+/// Valid: name (its fragment's title) and description, each a YAML
+/// double-quoted scalar (a JSON string) whatever it holds; with no job,
+/// no description; with no title, its name on the computer; with
+/// neither, the label. Invalid: no Bot Mode mark (its protocol is off).
+/// Replay: the same agent writes the same bytes.
+test "a profile says who the agent is" {
+    let y = profile_yaml(agent("juniper", "juniper"), .Some("Juniper"), .None, .Some("You tend the garden: \"weeds\" first.\n"))
+    assert y == "# Written by hermes-boot for juniper--k3x9, from its agent fragment, and written again as that changes (images/hermes/boot/src/bots.rs). Never edit it: rename the agent with `fragment agent --name`.\ndisplay_name: \"Juniper\"\ndescription: \"You tend the garden: \\\"weeds\\\" first.\"\n"
+    assert y == profile_yaml(agent("juniper", "juniper"), .Some("Juniper"), .None, .Some("You tend the garden: \"weeds\" first.\n"))
+    let untitled = profile_yaml(agent("juniper", "juniper"), .Some(" "), .None, .None)
+    assert untitled.contains("display_name: \"juniper\"\n") // no title: its name on the computer: {untitled}
+    let bare = profile_yaml(agent("fred", " "), .None, .None, .None)
+    assert bare.contains("display_name: \"fred\"\n") && !bare.contains("description") && !bare.contains("hermes-bots") // {bare}
+    let odd = profile_yaml(agent("x", "x"), .Some("a: b\n# c"), .None, .Some("line: one"))
+    assert odd.contains("display_name: \"a: b\\n# c\"\n") // a name is one scalar, never more YAML: {odd}
+    // renamed (its fragment's title), the agent is its new name alone
+    let renamed = profile_yaml(agent("juniper", "juniper"), .Some("Frank"), .None, .Some("You tend the garden.\n"))
+    assert renamed.contains("display_name: \"Frank\"\n") && !renamed.contains("\"Juniper\"") // {renamed}
+    // its role, when it has one, is what its teammates read it does
+    let roled = profile_yaml(agent("juniper", "juniper"), .Some("Juniper"), .Some(" chief of staff "), .Some("You tend the garden.\n"))
+    assert roled.contains("\ndescription: \"chief of staff\"\n") && !roled.contains("garden") // {roled}
+    assert profile_yaml(agent("juniper", "juniper"), .Some("Juniper"), .Some(" "), .Some("You tend the garden.\n")).contains("description: \"You tend the garden.\"") // a blank role is none
+}
+
+/// What every agent is told of its name and picture (the platform
+/// skill's page, computer.md): the one way to change them, never by
+/// the profile's files, which the boot writes again, and never its
+/// name in its job, which a rename would leave behind.
+test "an agent is told how to rename itself" {
+    let page = EMBED_COMPUTER_MD
+    for said in ["fragment agent --name", "fragment agent --picture", "fragment agent --no-picture", "`profile.yaml`", "256 KiB", "never put your name in it"] {
+        assert page.contains(said) // computer.md says {said}
+    }
+}
+
+/// Valid: one route a profile, each agent's routed chat (as the relay
+/// names it to Hermes) to its profile. An agent with none has no route;
+/// with none at all, no key.
+test "each profile is routed by one chat" {
+    let chats: sorted.Map<str, str> = sorted.Map.of([("juniper--k3x9", "juniper-chat--h6j7"), ("fred--k3x9", "fred-chat--b3c4")])
+    let agents = [agent("juniper", "Juniper"), agent("maple", "Maple"), agent("fred", "Fred")]
+    assert profile_routes(agents, chats) == "profile_routes:\n  - name: \"juniper--k3x9\"\n    platform: \"relay\"\n    profile: \"juniper--k3x9\"\n    chat_id: \"juniper-chat--h6j7/juniper--k3x9\"\n  - name: \"fred--k3x9\"\n    platform: \"relay\"\n    profile: \"fred--k3x9\"\n    chat_id: \"fred-chat--b3c4/fred--k3x9\"\n"
+    assert profile_routes(agents[1..2], chats) == "" // maple, with no chat found, has none
+    assert profile_routes([], chats) == ""
+}
+
+/// Valid: of the fragments an agent is in, the chat first by name.
+/// Invalid: an app, its own fragment, or none: no chat.
+test "an agent is routed by a chat it is in" {
+    let list = [listed("todo--p2m4", "app", false), listed("garden--r2d5", "chat", false), listed("allotment--a1b2", "chat", false), listed("fern--k3x9", "chat", false)]
+    assert route_chat("fern--k3x9", list) == .Some("allotment--a1b2")
+    assert route_chat("fern--k3x9", list[0..1]) == .None // an app is no chat
+    assert route_chat("fern--k3x9", list[3..list.len()]) == .None // nor its own fragment
+    assert route_chat("fern--k3x9", []) == .None
+}

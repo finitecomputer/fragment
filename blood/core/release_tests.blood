@@ -1,0 +1,122 @@
+namespace fragment.core.release
+
+/// Valid: a call from the object's own release is admitted, whatever
+/// the id looks like (`dev`, a commit, a dirty tree's).
+test "its own release is admitted" {
+    for own in ["dev", "bc8b87e7a1b2", "bc8b87e7a1b2-dirty-1760918400"] {
+        assert (try admit(.Some(own.clone()), own)).is_ok() // {own}
+    }
+}
+
+/// Invalid, both ways: a newer caller at an older object and an older
+/// caller at a newer one are refused alike, each naming both releases.
+test "another release is refused both ways" {
+    let (old, new) = ("33e323cd0a1b", "bc8b87e7a1b2")
+    let skew = base.refusal((try admit(.Some(new.clone()), old)))
+    assert skew == Skew { caller: .Some(new.clone()), callee: old.clone() }
+    assert skew.message().starts_with("a deploy is going out; try again in a few seconds")
+    assert skew.message().contains(new) && skew.message().contains(old)
+    let skew = base.refusal((try admit(.Some(old.clone()), new)))
+    assert skew == Skew { caller: .Some(old.clone()), callee: new.clone() }
+    // a prefix, a case, a dirty tree of the same commit: another release
+    for other in ["bc8b87e7", "BC8B87E7A1B2", "bc8b87e7a1b2-dirty-1"] {
+        assert (try admit(.Some(other.clone()), new)).is_err() // {other}
+    }
+}
+
+/// Invalid: a call that names no release (one from before releases
+/// were named: the first deploy of this check meets such callers), an
+/// empty one, or one malformed is refused as another release's; a
+/// malformed one is never echoed into the message.
+test "a missing or malformed release is refused" {
+    let own = "bc8b87e7a1b2"
+    assert base.refusal((try admit(.None, own))) == Skew { caller: .None, callee: own.clone() }
+    assert base.refusal((try admit(.None, own))).message().contains("from release none named")
+    for bad in ["", "bc8b87e7a1b2\r\nx-evil: 1", "release with spaces", std.text.repeat("a", ID_MAX_BYTES + 1)] {
+        assert base.refusal((try admit(.Some(bad.clone()), own))) == Skew { caller: .None, callee: own.clone() } // {bad:?}
+    }
+}
+
+/// The object's own release is checked as its isolate starts; one that
+/// is not an id is a host fault, never a release that admits.
+test "an objects own release is valid" {
+    // should_panic(expected = "an object's own release is a valid id")
+    provide { std.test.TrapChild } { std.test.expect_trap({ => let _ = try admit(.Some(""), "") }) }
+}
+
+/// What two releases say to each other is never renamed: a release that
+/// called it otherwise would be refused by every other as naming none,
+/// and would not know their refusals for what they are.
+test "the refusal between releases keeps its names" {
+    assert HEADER == "x-fragment-release"
+    assert REFUSED == "x-fragment-release-refused"
+    assert fragment.proto.ErrorCode.Deploying.status() == 503
+    assert shape.of(fragment.proto.ErrorCode.Deploying) == shape.of("deploying")
+}
+
+test "only a direct preflight refusal promises no model dispatch" {
+    assert MODEL_NOT_DISPATCHED == "x-fragment-model-not-dispatched"
+    assert model_not_dispatched(fragment.proto.ErrorCode.Deploying, .Some("old-release"))
+    // A nested deploying error and a provider's 503 are not proof that
+    // the original model request did nothing. Neither is retried.
+    assert !model_not_dispatched(fragment.proto.ErrorCode.Deploying, .None)
+    assert !model_not_dispatched(fragment.proto.ErrorCode.UpstreamFailed, .Some("old-release"))
+    for bad in ["", "release with spaces", "old\r\nx-forged: 1"] {
+        assert !model_not_dispatched(fragment.proto.ErrorCode.Deploying, .Some(bad.clone()))
+    }
+}
+
+test "ids are header safe" {
+    assert valid("dev") && valid(std.text.repeat("f", ID_MAX_BYTES)) && valid("a.b_c-1")
+    assert !valid("") && !valid(std.text.repeat("f", ID_MAX_BYTES + 1)) && !valid("a b") && !valid("é") && !valid("a\n")
+}
+
+/// Replay: a refused call is asked again after each wait, `ASKS` times
+/// in all and about two seconds, and never once more.
+test "a refused call is asked again a bounded number of times" {
+    let waits: Vec<u64> = []
+    while again_after_ms(waits.len() + 1) is .Some(ms) {
+        waits.push(ms)
+    }
+    assert waits == AGAIN_AFTER_MS
+    assert waits.len() + 1 == ASKS // the first ask, and one after each wait
+    assert ASKS == 4
+    assert waits.fold(0u64, { sum, x => sum + x }) == 1_750 // a person waits under two seconds before the refusal
+    assert again_after_ms(0) == .None // nothing refused, nothing to wait for
+    assert again_after_ms(ASKS) == .None
+    assert again_after_ms(u64.MAX) == .None
+}
+
+/// Restart: the check keeps no state, so an object that restarts on the
+/// new release admits the call it refused a moment before.
+test "a call refused before the deploy finishes is admitted after" {
+    let (old, new) = ("33e323cd0a1b", "bc8b87e7a1b2")
+    assert (try admit(.Some(new.clone()), old)).is_err() // the object still runs the old release
+    assert (try admit(.Some(new.clone()), new)).is_ok() // and once restarted on the new one, the same call is admitted
+}
+
+/// Valid and invalid: a deploy time is seconds as digits, and anything
+/// else names none (never a time read from part of it).
+test "a deploy time is whole seconds" {
+    assert deployed("1792616138") == .Some(1_792_616_138)
+    assert deployed("0") == .Some(0)
+    assert deployed(std.text.repeat("9", DEPLOYED_MAX_DIGITS)) == .Some(999_999_999_999)
+    for bad in ["", " 1792616138", "1792616138 ", "-1", "+1", "1.5", "17926e3", "0x10", std.text.repeat("9", DEPLOYED_MAX_DIGITS + 1), "١٢"] {
+        assert deployed(bad) == .None // {bad:?}
+    }
+}
+
+/// Valid and invalid: each build's file of an exact release, and
+/// nothing for another file, another path or a version that is not one.
+test "a cli download names its exact release" {
+    for asset in CLI_ASSETS {
+        let file = "fragment-$asset.tar.gz"
+        assert cli_download("0.15.26", file) == .Some("https://github.com/finitecomputer/fragment/releases/download/v0.15.26/$file")
+    }
+    for file in ["fragment-Windows-x86_64.tar.gz", "fragment-Linux-x86_64.zip", "fragment-Linux-x86_64", "Linux-x86_64.tar.gz", "fragment-.tar.gz", "fragment-Linux-x86_64.tar.gz/../x", "fragment-linux-x86_64.tar.gz", ""] {
+        assert cli_download("0.15.26", file) == .None // {file:?}
+    }
+    for version in ["", "latest", "v0.15.26", "0.15", "0.15.26-rc1", "0.15.26/../x"] {
+        assert cli_download(version, "fragment-Linux-x86_64.tar.gz") == .None // {version:?}
+    }
+}

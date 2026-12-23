@@ -1,0 +1,41 @@
+/// What a statement's `?` is given: Rust's `Into<SqlStorageValue>`, as
+/// `binds: [name.bound(), .Integer(now)]`.
+namespace fragment.cell.bind
+
+pub trait Bind {
+    fn bound(x: Self) -> worker.SqlStorageValue
+}
+
+impl Bind for str {
+    fn bound(x: Self) -> worker.SqlStorageValue { .String(x.clone()) }
+}
+
+impl Bind for i64 {
+    fn bound(x: Self) -> worker.SqlStorageValue { .Integer(x) }
+}
+
+impl Bind for bool {
+    fn bound(x: Self) -> worker.SqlStorageValue { .Boolean(x) }
+}
+
+impl Bind for f64 {
+    fn bound(x: Self) -> worker.SqlStorageValue { .Float(x) }
+}
+
+impl Bind for Vec<u8> {
+    fn bound(x: Self) -> worker.SqlStorageValue { .Blob(x.clone()) }
+}
+
+impl Bind for worker.SqlStorageValue {
+    fn bound(x: Self) -> worker.SqlStorageValue { x.clone() }
+}
+
+/// None is `NULL`.
+impl<T: Bind> Bind for Option<T> {
+    fn bound(x: Self) -> worker.SqlStorageValue {
+        match x {
+            .Some(v) => v.bound(),
+            .None => .Null,
+        }
+    }
+}

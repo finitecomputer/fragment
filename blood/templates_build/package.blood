@@ -1,0 +1,8 @@
+/// The templates' build step: `crates/templates/build.rs` and `bundle.rs` as
+/// a program. From blood/: `blood run templates_build -- ..` (the repo's
+/// folder) writes `templates/index.blood`, the index of every file the
+/// release serves, and the two `templates_embed` packages, their bytes; the
+/// built pages stay in `out/templates`. Run it again when a file under
+/// `templates/`, `cell/shell/` or the agent docs changes (a test of
+/// `templates` fails until then).
+Package { name: "fragment.templates_build", entry: "fragment.templates_build.main", deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }, Dep { name: "fragment.os", source: .Path { path: "../os" }, allow_ffi: true }], ffi: Ffi {} }

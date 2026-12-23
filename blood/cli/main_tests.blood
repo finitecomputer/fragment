@@ -1,0 +1,556 @@
+namespace fragment.cli
+
+/// Goal: login's opener is started, not waited for: one that never
+/// returns (a browser `xdg-open` ran in the foreground) costs nothing.
+/// Invalid: no opener at all is an error, never a panic.
+test "the link opens without waiting for the browser" {
+    provide { fcli.Host } {
+        let t0 = os.Instant.now()
+        let browser = open_link("sleep", "30")?
+        assert t0.elapsed() < os.secs(5) // waited {:?} for the opener
+        assert browser.try_wait()?.is_none() // the opener still runs, ours to leave
+        browser.kill()?
+        browser.wait()?
+        assert (try open_link("/nonexistent/xdg-open", "https://x.test")).is_err()
+    }
+}
+
+/// An org named as `orgs` prints it, or as its ledger is named; any
+/// other name is a usage error, never a call. A credit with no
+/// reference is refused.
+test "an org is named by its id" {
+    assert org_id("org-0123456789abcdef")? == "org-0123456789abcdef"
+    assert org_id("org:org-0123456789abcdef")? == "org-0123456789abcdef"
+    for bad in ["org-xyz", "org:", "npub1abc", "", "org:org-0123456789ABCDEF"] {
+        assert code_of(try org_id(bad)) == fragment.cli.api.Code.InvalidUsage // {bad:?}
+    }
+    // an org's credit names its reference, so a retry credits it once
+    assert parses(["fragment", "operator", "credit", "org-0123456789abcdef", "5", "--why", "an invoice", "--id", "inv-12"])
+    assert !parses(["fragment", "operator", "credit", "org-0123456789abcdef", "5", "--why", "an invoice"])
+}
+
+/// Whether clap takes this line.
+priv fn parses(args: [str]) -> bool {
+    (try commands.read_line(args)).is_ok()
+}
+
+pub fn code_of<T>(move r: Result<T, fcli.Error>) -> fragment.cli.api.Code {
+    classify_err(base.refusal(r))
+}
+
+priv fn some(s: str) -> Option<str> {
+    .Some(s.clone())
+}
+
+/// Goal: `fragment schedule`'s fragment and record. Valid: a fragment
+/// named, an agent on a computer leaving its own out, a record as
+/// given, and an agent's routine on its `tasks`. Invalid: no fragment
+/// named off a computer, nothing to append, a record that is no JSON
+/// (each invalid_usage, saying how).
+test "a schedule names its fragment and its record" {
+    let on_computer = fragment.cli.api.AgentMode { agent: "juniper--k3x9", acting_for: .None }
+    assert schedule_fragment(.None, some("todo--k3x9"), "add")? == "todo--k3x9"
+    assert schedule_fragment(.Some(on_computer.clone()), .None, "add")? == "juniper--k3x9" // an agent's own
+    assert schedule_fragment(.Some(on_computer.clone()), some("todo--k3x9"), "add")? == "todo--k3x9" // a name given wins
+    assert fragment_and(.Some(on_computer), ["3"], "rm")? == ("juniper--k3x9", "3")
+    assert fragment_and(.None, ["todo--k3x9", "3"], "rm")? == ("todo--k3x9", "3")
+    assert scheduled_record(some("pings"), some(r#"{"n":1}"#), .None, .None)? == ("pings", js.obj([("n", js.of(1i64))]))
+    assert scheduled_record(.None, .None, some("water the plants"), some("talk--k3x9"))? == ("tasks", js.obj([("kind", js.text("routine")), ("text", js.text("water the plants")), ("chat", js.text("talk--k3x9"))]))
+    assert scheduled_record(.None, .None, some("remind me to call mom"), .None)? == ("tasks", js.obj([("kind", js.text("routine")), ("text", js.text("remind me to call mom"))])) // no --chat: its owner's home, as it fires
+    assert code_of(try scheduled_record(some("pings"), some(r#"{"n":1}"#), some("both"), .None)) == fragment.cli.api.Code.InvalidUsage // a record and a routine at once
+    let alone = try schedule_fragment(.None, .None, "list")
+    assert (alone is .Err(e) && "$e".contains("name the fragment")) // {alone:?}
+    assert code_of(alone) == fragment.cli.api.Code.InvalidUsage
+    assert code_of(try fragment_and(.None, [], "rm")) == fragment.cli.api.Code.InvalidUsage
+    assert code_of(try fragment_and(.None, ["a--k3x9", "b", "c"], "rm")) == fragment.cli.api.Code.InvalidUsage
+    assert code_of(try scheduled_record(.None, .None, .None, .None)) == fragment.cli.api.Code.InvalidUsage
+    assert code_of(try scheduled_record(some("pings"), some("{not json"), .None, .None)) == fragment.cli.api.Code.InvalidUsage
+}
+
+priv fn check_case(cron: str, channel: str, record: std.json.Value, want_code: fragment.cli.api.Code, want_json: str) {
+    let refused = base.refusal((try fragment.core.schedule.check(fragment.proto.AddSchedule {
+        cron: cron.clone(),
+        channel: channel.clone(),
+        record: record.clone(),
+        when: .None,
+    })))
+    let code = classify_err(schedule_refusal(refused))
+    assert code == want_code
+    assert code.as_str() == want_json
+    assert code.exit_status() == 1
+}
+
+/// Goal (FIN-1081): local schedule preflight preserves the platform error
+/// contract (`invalid_request`, `too_large`, `forbidden` with exit status 1)
+/// rather than downgrading refusals to `invalid_usage` (exit 2).
+test "schedule preflight preserves refusal codes and exit status" {
+    check_case("*/5 * * * *", "tasks", js.obj([("kind", js.text("routine")), ("text", js.text("look again"))]), fragment.cli.api.Code.InvalidRequest, "invalid_request")
+    let huge = std.text.repeat("x", fragment.proto.limits.RECORD_SCHEDULE_BODY_MAX_BYTES + 1)
+    check_case("0 9 * * *", "tasks", js.obj([("kind", js.text("routine")), ("text", js.of(huge))]), fragment.cli.api.Code.TooLarge, "too_large")
+    check_case("0 9 * * *", "chat", js.obj([("text", js.text("hi")), ("relayed", js.obj([("via", js.text("telegram"))]))]), fragment.cli.api.Code.Forbidden, "forbidden")
+}
+
+/// Goal: the agent mode is on only when the computer names an agent, and
+/// says exactly what is wrong otherwise. Valid: an agent, alone or acting
+/// for an identity. Invalid: a name that is no agent fragment's, a `for`
+/// that is no identity, a `for` with no agent.
+test "the agent mode reads what the computer names" {
+    assert agent_mode_of(.None, .None)? == .None // no agent: this machine's key signs
+    assert agent_mode_of(some(""), some("  "))? == .None // empty is unset
+    assert agent_mode_of(some("juniper--k3x9"), .None)? == .Some(fragment.cli.api.AgentMode { agent: "juniper--k3x9", acting_for: .None })
+    let id = "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+    assert agent_mode_of(some(" juniper--k3x9 "), some(id))? == .Some(fragment.cli.api.AgentMode { agent: "juniper--k3x9", acting_for: some(id) })
+    for bad in ["juniper", "Juniper--K3X9", "a/b--k3x9", "juniper--k3x9?for=x", "juniper.paul"] {
+        assert code_of(try agent_mode_of(some(bad), .None)) == fragment.cli.api.Code.InvalidUsage // {bad}
+    }
+    for bad in ["paul", "npub1", "id:0123456789abcdef0123456789abcdef", "NPUB180CVV07TJDRRGPA0J7J7TMNYL2YR6YR7L8J4S3EVF6U64TH6GKWSYJH6W6", "npub1paul&x=1", "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"] {
+        assert code_of(try agent_mode_of(some("juniper--k3x9"), some(bad))) == fragment.cli.api.Code.InvalidUsage // {bad}
+    }
+    assert code_of(try agent_mode_of(.None, some(id))) == fragment.cli.api.Code.InvalidUsage // for whom, with no agent?
+}
+
+/// An agent reaches the platform only through its computer: `--host`,
+/// then `FRAGMENT_HOST`, then `FRAGMENT_API`, and never a default.
+test "an agent calls its computers api" {
+    assert agent_host(some("http://a"), some("http://b"), some("http://c"))? == "http://a"
+    assert agent_host(.None, some("http://b"), some("http://c"))? == "http://b"
+    assert agent_host(.None, .None, some("http://api.fragment.internal"))? == "http://api.fragment.internal"
+    assert code_of(try agent_host(.None, .None, .None)) == fragment.cli.api.Code.InvalidUsage
+    assert code_of(try agent_host(.None, some(" "), .None)) == fragment.cli.api.Code.InvalidUsage
+}
+
+/// A fragment's status whose links name `platform`.
+priv fn status(platform: str) -> fragment.proto.FragmentStatus {
+    status_with(platform, .None)
+}
+
+priv fn status_with(platform: str, inbox: Option<str>) -> fragment.proto.FragmentStatus {
+    let urls = js.obj([("canonical", js.text("https://g--k3x9.fragment.boats/")), ("platform", js.text(platform))])
+    if inbox is .Some(i) {
+        js.put(mut urls, "inbox", js.text(i))
+    }
+    let v = js.obj([
+        ("name", js.text("g--k3x9")),
+        ("npub", js.text("n")),
+        ("owner", js.text("npub1p")),
+        ("role", js.text("owner")),
+        ("visibility", js.text("link")),
+        ("repo", js.text("r")),
+        ("pins", js.obj([("main", .Null), ("live", .Null)])),
+        ("counts", js.obj([("files", js.of(0u64)), ("events", js.of(0u64)), ("members", js.of(1u64))])),
+        ("code", js.obj([("sha", .Null), ("operations", js.obj([])), ("error", .Null)])),
+        ("viewToken", .Null),
+        ("inboxToken", .Null),
+        ("urls", urls),
+    ])
+    base.sure((try js.read<fragment.proto.FragmentStatus>(v)), "a status")
+}
+
+/// A link a person opens names the platform's own origin, which a
+/// status says, never the internal host a computer's CLI calls.
+test "links for people name the platform" {
+    let agent = fragment.cli.api.Client.new("http://api.fragment.internal", fragment.cli.api.Signer.Agent(fragment.cli.api.AgentMode { agent: "j--k3x9", acting_for: .None }))
+    assert platform_of(agent, status("https://fragment.club/")) == "https://fragment.club"
+    assert platform_of(agent, status("")) == "http://api.fragment.internal" // an older host names none
+    // a webhook's sender: a box's public inbox where the status names
+    // one, else the platform, as before
+    assert inbox_of(agent, status_with("https://chat.example.net", .Some("https://inbox.tailnet.ts.net/"))) == "https://inbox.tailnet.ts.net"
+    assert inbox_of(agent, status("https://fragment.club/")) == "https://fragment.club"
+    assert inbox_of(agent, status("")) == "http://api.fragment.internal"
+    assert platform_of(agent, status_with("https://chat.example.net", .Some("https://inbox.tailnet.ts.net"))) == "https://chat.example.net" // a join link stays on the platform
+}
+
+priv fn counted(routes: sorted.Map<str, u32>) -> Vec<(str, u32)> {
+    routes.pairs()
+}
+
+/// The same, as a test writes it: by route.
+priv fn counted_of(routes: [(str, u32)]) -> Vec<(str, u32)> {
+    let m: sorted.Map<str, u32> = sorted.Map.new()
+    for one in routes { let _ = m.insert(one.0.clone(), one.1) }
+    m.pairs()
+}
+
+/// Goal: a deploy of a folder mints one storage token, reads main's
+/// head once (its sync's), lists once, and nudges the pins once.
+/// Method: count the fake's requests for a first deploy and for one
+/// after an edit. Before, each minted two tokens, read main's head four
+/// times, listed twice, and refreshed twice.
+test "a deploy mints one token and refreshes once" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [])
+            let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+            let dir = paths.join(os.temp_dir(), "fragment-deploy-${os.pid()}")
+            let _ = (try files.remove_dir_all(dir))
+            files.create_dir_all(paths.join(dir, "site"))?
+            files.write(paths.join(dir, "site/index.html"), b"<h1>one</h1>")?
+            let _ = mock.take_requests("")
+            let .Live { live_tip, .. } = deploy(c, "t--k3x9", .Some(dir.clone()), .None)? else { fail base.oops("a live deploy") }
+            assert (mock.branch("t--k3x9", "live"), mock.branch("t--k3x9", "main")) == (.Some(live_tip.clone()), .Some(live_tip.clone())) // live at main's tip
+            assert counted(mock.take_requests("")) == counted_of([("GET storage-token", 1), ("GET branch", 1), ("GET files/metadata", 1), ("POST commit-pack", 1), ("POST deploy", 1), ("POST refresh", 1)]) // main's head, one listing, one token, the platform's deploy, one nudge
+
+            files.write(paths.join(dir, "site/index.html"), b"<h1>two</h1>")?
+            let .Live { live_tip, .. } = deploy(c, "t--k3x9", .Some(dir.clone()), .Some("two"))? else { fail base.oops("a live deploy") }
+            assert mock.file_at("t--k3x9", "live", "site/index.html") == .Some(b"<h1>two</h1>".to_vec())
+            assert mock.branch("t--k3x9", "live") == .Some(live_tip.clone())
+            assert counted(mock.take_requests("")) == counted_of([("GET storage-token", 1), ("GET branch", 1), ("GET files/metadata", 1), ("POST commit-pack", 1), ("POST deploy", 1), ("POST refresh", 1)])
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+/// Goal: a deploy of a folder whose files live holds already commits
+/// nothing and says nothing changed, naming live as it was; a deploy
+/// that changes something says it changed. Method: the fake host
+/// answers `changed` as the cell does; a deploy, the same deploy
+/// again, then one after an edit, each one's answer and the second's
+/// requests read.
+test "a deploy of what is live already says nothing changed" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [])
+            let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+            let dir = paths.join(os.temp_dir(), "fragment-deploy-same-${os.pid()}")
+            let _ = (try files.remove_dir_all(dir))
+            files.create_dir_all(paths.join(dir, "site"))?
+            files.write(paths.join(dir, "site/index.html"), b"<h1>one</h1>")?
+            let .Live { live_tip: first, changed, .. } = deploy(c, "t--k3x9", .Some(dir.clone()), .None)? else { fail base.oops("a live deploy") }
+            assert changed == .Some(true) // the first deploy makes live
+            let _ = mock.take_requests("")
+
+            let .Live { live_tip, changed, synced } = deploy(c, "t--k3x9", .Some(dir.clone()), .None)? else { fail base.oops("a live deploy") }
+            assert (live_tip.clone(), changed) == (first.clone(), .Some(false)) // live where it was, and the answer says so
+            assert (synced is .Some(r) && r.pushed.is_empty()) // the folder's sync sent nothing
+            let requests = mock.take_requests("")
+            assert requests.get("POST commit-pack").is_none() // no commit: {requests:?}
+            assert mock.branch("t--k3x9", "live") == .Some(first.clone())
+            assert nothing_changed(live_tip) == "Nothing changed: live is still ${first[..12]}, which already holds main's files."
+
+            files.write(paths.join(dir, "site/index.html"), b"<h1>two</h1>")?
+            let .Live { live_tip, changed, .. } = deploy(c, "t--k3x9", .Some(dir.clone()), .None)? else { fail base.oops("a live deploy") }
+            assert changed == .Some(true) // a deploy that changes something says so
+            assert live_tip != first
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+/// Goal: `fragment agent` refuses what the platform would before
+/// anything is sent (the host here answers nothing), so a bad picture
+/// never leaves a rename half done: a blank name, one past 120
+/// characters, a picture file that is no image, missing, or past 256
+/// KiB (`face::check_picture`), each usage (exit 2) or an error,
+/// naming why.
+test "an agents name and picture are checked before anything is sent" {
+    provide { fcli.Host } {
+        let c = fragment.cli.api.Client.new("http://127.0.0.1:9", fragment.cli.auth.fixed(7))
+        for name in ["  ", std.text.repeat("n", fragment.proto.limits.TITLE_MAX_CHARS + 1)] {
+            let err = base.refusal((try agent_face(c, "j--k3x9", .Some(name.clone()), .None, false)))
+            assert classify_err(err) == fragment.cli.api.Code.InvalidUsage
+            assert "$err".contains("1 to 120 characters") // {err}
+        }
+        assert !agent_face(c, "j--k3x9", .None, .None, false)? // nothing asked, nothing sent
+        let dir = paths.join(os.temp_dir(), "fragment-agent-face-${os.pid()}")
+        files.create_dir_all(dir)?
+        let (text, big) = (paths.join(dir, "me.txt"), paths.join(dir, "big.png"))
+        files.write(text, b"not a picture")?
+        files.write(big, seq.joined(b"\x89PNG", Vec.zeroed_u8(fragment.proto.limits.PICTURE_MAX_BYTES)))?
+        for (file, said) in [(text, "is not a picture"), (big, "a picture is at most 262144")] {
+            let err = base.refusal((try agent_face(c, "j--k3x9", .Some("Frank"), .Some(file.clone()), false)))
+            assert classify_err(err) == fragment.cli.api.Code.InvalidUsage // {}
+            assert "$err".contains("$file") && "$err".contains(said) // {err}
+        }
+        let err = "${base.refusal((try agent_face(c, "j--k3x9", .Some("Frank"), .Some(paths.join(dir, "gone.png")), false)))}"
+        assert err.contains("reading") && err.contains("gone.png") // {err}
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+pub fn coded(code: fragment.cli.api.Code) -> fcli.Error {
+    fcli.own(fragment.cli.api.CodedError { code, msg: "the answer was lost" })
+}
+
+/// Goal: a failed operation call always names its id, and one whose
+/// outcome is unknown says to call it again with that id. Method: the
+/// envelope of a call's outcome_unknown, of its refusal, and of the same
+/// outcome_unknown from a write with no id.
+test "a failed call names its id" {
+    let (err, code) = error_body(coded(fragment.cli.api.Code.OutcomeUnknown).calling(fcli.CallId.call("cli-00000000000000ab")))
+    assert (js.at(err, "code").as_str(), code.exit_status()) == (.Some("outcome_unknown"), 1)
+    assert js.at(err, "id") == js.of("cli-00000000000000ab")
+    assert (js.at(err, "hint").as_str() is .Some(h) && h.contains("--id cli-00000000000000ab")) // {err}
+    assert (js.at(err, "message").as_str() is .Some(m) && m.starts_with("operation id cli-00000000000000ab: ")) // {err}
+
+    let (err, _) = error_body(coded(fragment.cli.api.Code.Forbidden).calling(fcli.CallId.call("mine")))
+    assert (js.at(err, "code").as_str(), js.at(err, "id").as_str()) == (.Some("forbidden"), .Some("mine"))
+    assert !(js.at(err, "hint").as_str() ?? "").contains("--id") // a refusal is not retried by id: {err}
+
+    let (err, _) = error_body(coded(fragment.cli.api.Code.OutcomeUnknown))
+    assert js.at(err, "id").is_null() && !(js.at(err, "hint").as_str() ?? "").contains("--id") // {err}
+}
+
+/// Goal: a SimpleX move refused because its connector's name is taken
+/// (a move that stopped made it) says `--back`, and never hints that
+/// the fragment be removed. Invalid: any other refusal keeps its own
+/// code and hint.
+test "a stopped making says back never remove" {
+    let taken = fcli.coded(fragment.cli.api.Code.NameTaken, "its connector's making: 409 already_exists: juniper-simplex--k3x9 exists")
+    let (err, _) = error_body(stopped_making(taken))
+    let (message, hint) = ((js.at(err, "message").as_str() ?? ""), (js.at(err, "hint").as_str() ?? ""))
+    assert message.contains("--back archives it, then --yes") // {err}
+    assert !hint.contains("fragment rm") && !message.contains("fragment rm") // {err}
+    let (err, _) = error_body(stopped_making(coded(fragment.cli.api.Code.Conflict)))
+    assert (js.at(err, "code").as_str(), js.at(err, "hint").as_str()) == (.Some("conflict"), .Some(fragment.cli.api.Code.Conflict.hint()))
+}
+
+/// A config with a key beside those the CLI knows.
+priv fn config_with(host: str) -> std.json.Value {
+    js.obj([("host", js.text(host)), ("secret_key", js.text(std.text.repeat("07", 32))), ("note", js.text("kept"))])
+}
+
+/// Goal: `fragment host <url>` changes the host and keeps the config's
+/// other keys (it rewrote the file with `host` and `secret_key` only,
+/// so any other key was lost). Method: the config lives
+/// under HOME, so this test runs the command with a HOME of its own (`ran`),
+/// then reads the file.
+test "host keeps the other config keys" {
+    provide { fcli.Host } {
+        let home = paths.join(os.temp_dir(), "fragment-host-config-${os.pid()}")
+        let file = config_at(home)
+        files.create_dir_all(paths.parent(file) ?? "")?
+        files.write(file, std.bytes.of_str(std.json.encode(config_with("http://127.0.0.1:1"))))?
+        let child = ran(["host", "http://127.0.0.1:2"], at_home(home), "")
+        let after = js.parse_bytes(files.read(file)?)?
+        let _ = try files.remove_dir_all(home)
+        assert child.status == 0
+        assert js.same(after, config_with("http://127.0.0.1:2"))
+    }
+}
+
+/// Goal: with nothing named, the CLI calls production's platform, and
+/// a host named once wins after: `--host`, then `FRAGMENT_HOST`, then
+/// the config's. Method: each order of them.
+test "the default host is finite chat and a named one wins" {
+    let saved = Config { host: some("https://preview.finite.build"), secret_key: .None }
+    let none = Config { host: .None, secret_key: .None }
+    assert host_of(.None, .None, none) == "https://finite.chat"
+    assert host_of(.None, .None, saved) == "https://preview.finite.build"
+    assert host_of(.None, some("http://127.0.0.1:8790"), saved) == "http://127.0.0.1:8790"
+    assert host_of(some("http://a"), some("http://127.0.0.1:8790"), saved) == "http://a"
+}
+
+/// Goal: `fragment skill` and `fragment guide` name the host they would
+/// call, and leave no blank. Method: each printed for a dev stack's host.
+test "the agent docs name the cli host" {
+    provide { fcli.Host } {
+        let host = Option.Some("http://127.0.0.1:8790/")
+        for text in [agent_doc(SKILL, host), agent_doc(GUIDE, host)] {
+            assert text.contains("fragment login --host http://127.0.0.1:8790") && text.contains(fragment.templates.ANY_FRAGMENT) // {text}
+            assert !text.contains(fragment.templates.PLATFORM_BLANK) && !text.contains(fragment.templates.FRAGMENT_BLANK)
+        }
+    }
+}
+
+/// GUIDE.md's command reference: each `fragment …` entry of its block,
+/// its comment cut, as the commands it names (the first word, split on
+/// `|`) and every word of it (split on spaces and `[]<>|`).
+pub fn reference_entries() -> Vec<(Vec<str>, Vec<str>)> {
+    let (_, rest) = base.must(base.split_once(GUIDE, "## Command reference\n\n```\n"), "GUIDE.md has a command reference")
+    let (block, _) = base.must(base.split_once(rest, "\n```"), "and it ends")
+    let entries: Vec<(Vec<str>, Vec<str>)> = []
+    for line in block.lines() {
+        let line = if base.split_once(line, " # ") is .Some((entry, _)) { entry } else { line.clone() }
+        for entry in line.split("fragment ") {
+            let entry = base.trim(entry)
+            if entry.is_empty() {
+                continue
+            }
+            let names = (seq.first(entry.split(" ")) ?? "").split("|")
+            let words = base.split_where(entry, { c => std.text.is_whitespace(c) || c == '[' || c == ']' || c == '<' || c == '>' || c == '|' }).filter({ w => !w.is_empty() })
+            entries.push((names.map({ n => n.clone() }), words))
+        }
+    }
+    entries
+}
+
+/// Goal: a secret's value and an inbox token never come from argv,
+/// and a secret is never set without the hosts it may go to (the
+/// audit's M3). Method: the command lines clap takes and refuses.
+test "secrets and tokens never come from argv" {
+    assert parses(["fragment", "secret", "set", "x--k3x9", "API_KEY", "--to", "api.example.com"])
+    assert parses(["fragment", "secret", "set", "x--k3x9", "API_KEY", "--to", "api.example.com", "--to", "eu.example.com"])
+    assert !parses(["fragment", "secret", "set", "x--k3x9", "API_KEY"]) // a secret names its hosts
+    assert !parses(["fragment", "secret", "set", "x--k3x9", "API_KEY", "sk-live-value", "--to", "api.example.com"]) // no value on argv
+    assert !parses(["fragment", "secret", "set", "x--k3x9", "API_KEY", "sk-live-value"])
+    assert parses(["fragment", "vault", "set", "linear", "--agent", "ada--k3x9", "--to", "api.linear.app"])
+    assert parses(["fragment", "vault", "set", "nostr-ada", "--agent", "ada--k3x9", "--to", "finite.site", "--sign", "nip98"])
+    assert !parses(["fragment", "vault", "set", "linear", "--to", "api.linear.app"]) // a Vault secret names its agents or apps
+    assert parses(["fragment", "vault", "set", "telegram-ada", "--app", "tg--k3x9=TELEGRAM_BOT_TOKEN", "--to", "api.telegram.org", "--keep-value"]) // an app alone
+    assert parses(["fragment", "vault", "set", "linear", "--agent", "ada--k3x9", "--app", "dash--k3x9=LINEAR_KEY", "--to", "api.linear.app"])
+    assert !parses(["fragment", "vault", "set", "linear", "--app", "dash--k3x9", "--to", "api.linear.app"]) // an app names the key its code fills
+    assert !parses(["fragment", "vault", "set", "linear", "lin_api_value", "--agent", "ada--k3x9"]) // no value on argv
+    // a value kept takes a flag of its own, and still names its agents
+    assert parses(["fragment", "vault", "set", "nostr-ada--k3x9", "--agent", "ada--k3x9", "--to", "finite.site", "--sign", "nip98", "--keep-value"])
+    assert !parses(["fragment", "vault", "set", "nostr-ada--k3x9", "--to", "finite.site", "--sign", "nip98", "--keep-value"]) // a kept value's secret names its agents
+    assert !parses(["fragment", "vault", "set", "nostr-ada--k3x9", "--agent", "ada--k3x9", "--keep-value=yes"]) // a flag, no value of its own
+    // a Vault name of its form alone goes in a URL: none chooses another route
+    for bad in ["../computers/x", "%2e%2e/delete/nostr", "..%2fdelete%2fnostr", "linear/x", "Linear"] {
+        assert !parses(["fragment", "vault", "set", bad.clone(), "--agent", "ada--k3x9"]) // vault set {bad}
+        assert !parses(["fragment", "vault", "rm", bad.clone()]) // vault rm {bad}
+    }
+    assert parses(["fragment", "vault", "rm", "linear"]) // a name of its form
+    // a person's secret is lent from their Vault, never moved out of it (FIN-615, PR 13)
+    assert !parses(["fragment", "secret", "set", "bot", "TOKEN", "--to", "api.telegram.org", "--from-vault", "telegram-bot"]) // no --from-vault
+    assert !parses(["fragment", "vault", "set", "linear", "--agent", "ada--k3x9", "--header", "x-key", "--query", "key"]) // one place
+    assert !parses(["fragment", "vault", "set", "linear", "--agent", "ada--k3x9", "--format", "Bearer {}"]) // a format is a header's
+    assert parses(["fragment", "vault", "list"]) && parses(["fragment", "vault", "rm", "linear"])
+    assert parses(["fragment", "vault", "ask", "github", "--why", "Push code", "--to", "api.github.com"])
+    assert parses(["fragment", "vault", "ask", "github", "--why", "Push code", "--to", "api.github.com", "--no-wait"])
+    assert parses(["fragment", "vault", "ask", "cloudflare", "--replace", "--why", "the API refused the key you gave", "--to", "api.cloudflare.com"])
+    assert !parses(["fragment", "vault", "ask", "cloudflare", "--replace=yes", "--why", "x"]) // a flag, no value of its own
+    assert parses(["fragment", "vault", "wait", "0123456789abcdef0123456789abcdef"])
+    assert !parses(["fragment", "vault", "wait", "not-an-id"]) // vault wait requires 32 lower-case hex
+    assert parses(["fragment", "inbox", "x--k3x9", "--payload", "{}"])
+    assert !parses(["fragment", "inbox", "x--k3x9", "--token", "t0ken", "--payload", "{}"]) // no inbox token on argv
+}
+
+/// Goal: a connected service is called through the `connection` noun
+/// (`fragment connection call`), as the CLI's other groups are. `api`
+/// is the platform's word (docs/api.md), and no release or image
+/// shipped an `api` subcommand, so it is cut, never kept as an alias.
+/// Method: the command lines clap takes and refuses.
+test "a connected service is called through its connection" {
+    let graphql = ["linear", "POST", "https://api.linear.app/graphql", "--query", "query { viewer { name } }"]
+    assert parses(seq.joined(["fragment", "connection", "call"], graphql))
+    assert parses(["fragment", "connection", "call", "google", "GET", "https://www.googleapis.com/drive/v3/files", "--param", "pageSize=5", "--out", "f.json", "--env", "GOOGLE_OAUTH_ACCESS_TOKEN", "--timeout", "600"])
+    assert parses(["fragment", "connection", "call", "github", "PATCH", "https://api.github.com/repos/o/r/issues/1", "--body", "@b.json", "--header", "Accept: application/vnd.github+json"])
+    assert !parses(["fragment", "connection", "call", "linear", "POST"]) // a call names its address
+    assert !parses(["fragment", "connection", "linear", "GET", "https://api.linear.app/graphql"]) // a call is named
+    assert !parses(seq.joined(["fragment", "api"], graphql)) // no `api` subcommand
+}
+
+/// Goal: a write is one file's text, or several files from a folder in
+/// one commit, never both. Method: the command lines clap takes and
+/// refuses.
+test "a write is one files text or several from a folder" {
+    assert parses(["fragment", "write", "x--k3x9", "a.md", "--text", "t"])
+    assert parses(["fragment", "write", "x--k3x9", "a.md", "b.json", "--dir", "out"])
+    assert !parses(["fragment", "write", "x--k3x9", "a.md", "--text", "t", "--dir", "out"]) // --text names no folder
+    assert !parses(["fragment", "write", "x--k3x9", "a.md", "--from", "f", "--dir", "out"]) // --from names no folder
+    assert !parses(["fragment", "write", "x--k3x9", "--dir", "out"]) // a write names its paths
+}
+
+/// Goal: `fragment rm` deletes only what was typed back in full at a
+/// terminal's prompt, and a script says --yes or is not asked (Paul,
+/// 2026-11-17). Valid: the name, its line end or spaces aside. Invalid:
+/// nothing, a bare label, another case, another fragment's name.
+test "rm deletes only its name typed back" {
+    for typed in ["garden--k3x9\n", "garden--k3x9", "  garden--k3x9 \r\n"] {
+        assert rm_confirmed("garden--k3x9", typed) // {typed:?}
+    }
+    for typed in ["", "\n", "y\n", "yes\n", "garden\n", "Garden--k3x9\n", "garden--k3x8\n", "garden--k3x9x\n"] {
+        assert !rm_confirmed("garden--k3x9", typed) // {typed:?}
+    }
+    assert parses(["fragment", "rm", "garden--k3x9"]) && parses(["fragment", "rm", "garden--k3x9", "--yes"])
+    assert parses(["fragment", "archive", "garden--k3x9"]) && parses(["fragment", "unarchive", "garden"])
+    assert !parses(["fragment", "archive"]) && !parses(["fragment", "unarchive", "a--k3x9", "b--k3x9"]) // one fragment each
+}
+
+/// Goal: GUIDE.md's command reference is the CLI's, not a copy that
+/// drifts from it. Method: walk clap's tree; every command and
+/// subcommand that is not hidden has an entry in the reference that
+/// names it (its parents first, it among the entry's words), and each
+/// long flag of its own is in one of its entries (`--host`, `--json`
+/// and `-v`, global, are listed under the block). Invalid: an entry
+/// for no command.
+test "the guide lists every command and flag" {
+    let entries = reference_entries()
+    let missing: Vec<str> = []
+    let cli = commands.all()
+    let stack: Vec<(Vec<str>, clap.Command)> = seq.map(cli.subs, { c => ([c.name.clone()], c.clone()) })
+    while (try stack.pop()) is .Ok((path, cmd)) {
+        let its = seq.filter_map(entries, { pair => if seq.has(pair.0, path[0]) && path[1..].all({ p => seq.has(pair.1, p) }) { .Some(pair.1.clone()) } else { .None } })
+        if its.is_empty() {
+            missing.push("fragment ${std.text.join(path, " ")}")
+        }
+        for a in cmd.args {
+            if a.global || a.long.is_none() {
+                continue
+            }
+            let flag = "--${a.long ?? ""}"
+            if !its.any({ words => seq.has(words, flag) }) {
+                missing.push("fragment ${std.text.join(path, " ")} $flag")
+            }
+        }
+        for c in cmd.subs {
+            stack.push((seq.joined(path, [c.name.clone()]), c.clone()))
+        }
+    }
+    missing.sort()
+    assert missing.is_empty() // GUIDE.md's command reference lacks: {}
+    for (names, _) in entries {
+        assert names.all({ n => cli.subs.any({ c => c.name == n }) }) // GUIDE.md's reference names {names:?}, no command
+    }
+}
+
+/// A platform that knows no key: it answers every request 401, as a
+/// host answers a key no one approved yet, but for `POST /cli/begin`: no one
+/// holds the key yet, so it asks for a code to be typed.
+priv fn knows_no_key(url: str, r: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    if r.method == "POST" && r.path == "/cli/begin" {
+        return fragment.fakes.http.Response.json(200, js.obj([("code", js.text("WDJB-MJHT")), ("url", js.text("$url/cli")), ("expiresAt", js.of(0u64))]))
+    }
+    fragment.fakes.http.Response.json(401, js.obj([("error", js.text("unauthenticated")), ("message", js.text("this key belongs to no one"))]))
+}
+
+/// `fragment login` at `home`, naming the host `named` (none when empty),
+/// with FRAGMENT_HOST as `env` has it.
+priv fn login(home: str, named: str, env: Option<str>) -> Ran needs { fcli.All } {
+    let args: Vec<str> = ["login", "--no-wait", "--no-browser"]
+    if !named.is_empty() {
+        args.push("--host")
+        args.push(named.clone())
+    }
+    let vars = at_home(home)
+    vars.push(("FRAGMENT_HOST", env.clone()))
+    ran(args, vars, "")
+}
+
+/// Goal: `fragment login --host` is typed once: the host it named,
+/// once it answered, is the config's, so every later command (and the
+/// next `fragment login`, after a `--no-wait`) calls it. Valid: a named
+/// host that answers as a platform does (401: this key is no one's yet;
+/// its code to type, from `POST /cli/begin`)
+/// is kept, beside the key. Invalid: a named host that does not answer
+/// is not kept, nor is a FRAGMENT_HOST (the environment's to keep
+/// naming). Method: each login runs with a HOME of its own (`ran`),
+/// against such a platform, a closed port, and another platform
+/// named by the environment.
+test "login keeps the host it named" {
+    provide { fcli.Host } {
+        let (platform, other) = (fragment.fakes.http.Server.start(0)?, fragment.fakes.http.Server.start(0)?)
+        defer { platform.free(); other.free() }
+        scope {
+            let one = fork { platform.serves({ r => knows_no_key(platform.url, r) }) }
+            let two = fork { other.serves({ r => knows_no_key(other.url, r) }) }
+            defer { platform.stop(); other.stop(); std.tasks.Task.join_ok(move one); std.tasks.Task.join_ok(move two) }
+            let home = paths.join(os.temp_dir(), "fragment-login-host-${os.pid()}")
+            let file = config_at(home)
+            let out = login(home, platform.url, .None)
+            assert out.status == 0
+            let kept = js.parse_bytes(files.read(file)?)?
+            assert js.at(kept, "host").as_str() == .Some(platform.url.clone()) // the host it named is kept
+            assert (js.at(kept, "secret_key").as_str() is .Some(k) && k.len() == 64) // beside its key
+            let refused = login(home, "http://127.0.0.1:1", .None)
+            let after_refused = js.parse_bytes(files.read(file)?)?
+            let by_env = login(home, "", .Some(other.url.clone()))
+            let after_env = js.parse_bytes(files.read(file)?)?
+            let _ = try files.remove_dir_all(home)
+            assert refused.status != 0 // a host that does not answer is no login
+            assert js.same(after_refused, kept) // and is not kept
+            assert by_env.status == 0 && by_env.stdout.contains(other.url)
+            assert js.same(after_env, kept) // a FRAGMENT_HOST is not kept
+        }
+    }
+}

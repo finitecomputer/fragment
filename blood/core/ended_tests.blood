@@ -1,0 +1,82 @@
+namespace fragment.core.ended
+
+/// Goal: a part failing for now is tried again, waiting longer each
+/// time, and is held after `TRIES_MAX` failed tries: tried daily, never
+/// spun on. Method: fail one part `TRIES_MAX + 2` times in a row.
+test "a failing part backs off then is held" {
+    let now = 1_000_000i64
+    let attempts = 0i64
+    let waits: Vec<i64> = []
+    for _ in 0..TRIES_MAX + 2 {
+        let r = after_failure(attempts, Failure.Transient("503"), now)
+        assert r.attempts == attempts + 1 // each failed try counts once
+        waits.push(r.next_at - now)
+        attempts = r.attempts
+    }
+    assert waits[..3] == [2_000, 4_000, 8_000] // the outboxes' backoff
+    let before_held = (TRIES_MAX - 1).to_u64()
+    assert seq.windows(waits[..before_held], 2).all({ w => w[0] <= w[1] }) // waits never shorten: {waits:?}
+    assert waits[..before_held].all({ w => w <= 600_000 }) // at most ten minutes before it is held
+    assert waits[before_held..].all({ w => w == HELD_RETRY_MS }) // held: a day between tries
+    assert !held(TRIES_MAX - 1) && held(TRIES_MAX) && held(TRIES_MAX + 5)
+}
+
+/// Goal: a refused part is held at its first failure (no try of the
+/// same call passes); one already held stays so. Method: refuse a new
+/// part, and one with failed tries.
+test "a refused part is held at once" {
+    let now = 5
+    let r = after_failure(0, Failure.Refused("403"), now)
+    assert r == Retry { attempts: TRIES_MAX, next_at: now + HELD_RETRY_MS }
+    let r = after_failure(TRIES_MAX + 3, Failure.Refused("400"), now)
+    assert r.attempts == TRIES_MAX + 4
+    // a stored count no try makes is still counted from zero
+    assert after_failure(-7, Failure.Transient("x"), now).attempts == 1
+}
+
+/// Goal: a list's delivery is done on its 200 only; its own 4xx is a
+/// refusal, anything else (a 5xx, no answer) a failure for now; the
+/// error kept is bounded and on one line. Method: each answer.
+test "a lists answer is told apart" {
+    assert (try list_told(.Some(200), "")).is_ok()
+    assert ((try list_told(.Some(400), "body")) is .Err(.Refused(_)))
+    assert ((try list_told(.Some(404), "")) is .Err(.Refused(_)))
+    let others: Vec<Option<u16>> = [.Some(500), .Some(503), .Some(302), .None]
+    for s in others {
+        assert ((try list_told(s, "x")) is .Err(.Transient(_))) // {s:?}
+    }
+    let long = base.refusal((try list_told(.Some(500), std.text.repeat("y\n", 1000))))
+    assert std.text.char_count(long.message()) <= ERROR_MAX_CHARS && !long.message().contains("\n")
+}
+
+/// Goal: an ended agent's leaving is done when what it leaves is gone
+/// (404), tried again for a failure that may pass (429, 5xx), and held
+/// for any other refusal; the error kept is bounded. Method: each code.
+test "an agents leaving is told apart" {
+    assert (try agent_left(fragment.proto.ErrorCode.NotFound, "no such computer (its owner was wiped)")).is_ok()
+    for code in [fragment.proto.ErrorCode.RateLimited, fragment.proto.ErrorCode.HostFailed, fragment.proto.ErrorCode.UpstreamFailed, fragment.proto.ErrorCode.RegistryUnavailable, fragment.proto.ErrorCode.NodeFull] {
+        assert ((try agent_left(code, "x")) is .Err(.Transient(_))) // {code:?}
+    }
+    for code in [fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.AlreadyExists] {
+        assert ((try agent_left(code, "x")) is .Err(.Refused(_))) // {code:?}
+    }
+    let long = base.refusal((try agent_left(fragment.proto.ErrorCode.HostFailed, std.text.repeat("z\n", 1000))))
+    assert long.message().starts_with("500 ") && std.text.char_count(long.message()) <= ERROR_MAX_CHARS
+}
+
+/// Goal: an ended connector's door's end is done once it answers 200
+/// (an end asked again answers so too), tried again for a failure that
+/// may pass (429, 5xx: its object deploying), and held for any other
+/// refusal (a door that is another's); the error kept is bounded.
+/// Method: each status.
+test "a doors end is told apart" {
+    assert (try door_ended(200, "")).is_ok()
+    for status in [429u16, 500, 503] {
+        assert ((try door_ended(status, "deploying")) is .Err(.Transient(_))) // {status}
+    }
+    for status in [400u16, 404, 409] {
+        assert ((try door_ended(status, "x")) is .Err(.Refused(_))) // {status}
+    }
+    let long = base.refusal((try door_ended(503, std.text.repeat("z\n", 1000))))
+    assert long.message().starts_with("its door answered 503 ") && std.text.char_count(long.message()) <= ERROR_MAX_CHARS
+}

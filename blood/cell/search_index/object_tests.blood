@@ -1,0 +1,51 @@
+/// What an isolate holds of its indexes' sign codes, and a question's
+/// filter: `blood test cell -k "index:"`.
+namespace fragment.cell.search_index.object
+
+priv fn codes(bytes: u64, width: u64) -> Codes {
+    Codes { ids: [1, 2], codes: std.Vec.filled(bytes, 0), width }
+}
+
+priv fn asked() -> fragment.core.search_index.Table {
+    fragment.core.search_index.Table.of(fragment.core.search_index.unit([1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) ?? [])
+}
+
+test "index: the codes used longest ago go first" {
+    let r = Resident.new()
+    let size = 15u64 << 20
+    let table = asked()
+    r.put("a", codes(size, 1))
+    r.put("b", codes(size, 1))
+    assert r.bytes == 2 * (size + 16)
+    // `a` is asked, so `b` is the one used longest ago
+    assert r.scored("a", 1, table, .Some(sorted.Set.new())).is_some()
+    r.put("c", codes(size, 1))
+    assert r.by.contains("a") && !r.by.contains("b") && r.by.contains("c")
+    assert r.bytes == 2 * (size + 16)
+}
+
+test "index: codes put again take the place of the last, and too many are not held" {
+    let r = Resident.new()
+    r.put("a", codes(2, 1))
+    r.put("a", codes(6, 3))
+    assert r.bytes == 16 + 6 && r.by.len() == 1
+    // of another width, they are read again
+    assert r.scored("a", 1, asked(), .None).is_none()
+    r.put("a", codes(RESIDENT_MAX_BYTES, 1))
+    assert r.bytes == 0 && r.by.len() == 0
+    r.forget("nobody")
+    assert r.bytes == 0
+}
+
+test "index: scores are of those allowed, over as many as were" {
+    let held = Codes { ids: [4, 5, 6], codes: [0, 1, 255], width: 1 }
+    let table = asked()
+    let (over, all) = held.scored(table, .None)
+    assert over == 3 && all.map({ s => s.0 }) == [4, 5, 6]
+    assert all[1].1 == table.score([1]) && all[0].1 == table.score([0])
+    let some: sorted.Set<i64> = sorted.Set.new()
+    let _ = some.insert(6)
+    let _ = some.insert(99)
+    let (over, few) = held.scored(table, .Some(some))
+    assert over == 2 && few.len() == 1 && few[0].0 == 6
+}

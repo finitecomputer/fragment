@@ -1,0 +1,153 @@
+/// What the runs' tests start from.
+namespace fragment.bench_memory
+
+/// A row that passed.
+priv fn dummy_rec(id: str, trial: u64, drifted: bool) -> fragment.bench_memory.report.CaseRunResult {
+    fragment.bench_memory.report.CaseRunResult {
+        id: id.clone(),
+        trial,
+        bucket: "answering",
+        tracks: ["FIN-960"],
+        chat: "fresh",
+        trigger: "chat",
+        prompt: "q",
+        answer: "a",
+        visible_reply_count: 1,
+        status: "scored",
+        grade: fragment.bench_memory.grade.GradeResult {
+            passed: true,
+            deterministic_passed: true,
+            provisional: false,
+            reasons: [],
+            judge_passed: .None,
+            judge_reason: .None,
+            judge_error: .None,
+        },
+        tool_steps: 1,
+        tools: [],
+        tool_trace: [],
+        state_checks: [],
+        wall_latency_ms: 100,
+        turn_latency_ms: .Some(90),
+        cost_micros: .None,
+        agent_cost_micros: .None,
+        outcome: "idle",
+        infra_error: .None,
+        world_drifted_at_turn: drifted,
+        dispatched_text: .None,
+        pre_turn_commits_hash: .None,
+        pre_turn_pins: sorted.Map.new(),
+        pre_turn_writes: sorted.Map.new(),
+        observed_post_turn_pins: sorted.Map.new(),
+        state_check_pending: false,
+        terminal: false,
+        pre_block_status: .None,
+        pre_block_reasons: .None,
+        is_regrade_update: false,
+        dispatched: true,
+        post_turn_pins: sorted.Map.new(),
+    }
+}
+
+priv fn case_of(f: fragment.bench_memory.fixture.Fixture, id: str) -> fragment.bench_memory.fixture.EvalCase fails { base.Oops } {
+    f.cases.find({ c => c.id == id }) ?? fail base.oops("no case $id")
+}
+
+/// A key like no other.
+priv fn a_key() -> fragment.nip98.Keys needs { std.sys.Random } fails { base.Oops } {
+    fragment.nip98.Keys.generate() catch { e => fail base.oops("no random bytes: errno ${e.code}") }
+}
+
+priv fn make_mock_seed_state(base_url: str, f: fragment.bench_memory.fixture.Fixture, seed_id: str) -> fragment.bench_memory.client.SeedState {
+    let brains: sorted.Map<str, str> = sorted.Map.new()
+    let head_shas: sorted.Map<str, str> = sorted.Map.new()
+    for b in f.brains.keys() {
+        let _ = brains.insert(b.clone(), "$b-mock")
+        let _ = head_shas.insert(b.clone(), "$b-sha-initial")
+    }
+    let chats: sorted.Map<str, str> = sorted.Map.new()
+    for c in f.chats {
+        let _ = chats.insert(c.id.clone(), "${c.id}-mock")
+    }
+    fragment.bench_memory.client.SeedState {
+        seed_id: seed_id.clone(),
+        base_url: base_url.clone(),
+        fixture_name: f.meta.name.clone(),
+        as_of_date: f.meta.as_of_date.clone(),
+        world_hash: f.world_hash.clone(),
+        scale: 0,
+        noise_seed: 42,
+        ablate: .None,
+        principal_mode: "multi",
+        owner_key_file: "unused.key",
+        owner_id: "npub1owner",
+        computer_id: .None,
+        computer_image: "hermes",
+        computer_models: sorted.Map.new(),
+        agent_fragment: "kestrel-agent-mock",
+        agent_identity: "npub1agent",
+        configured_runtime: "hermes",
+        configured_tier: "cheap",
+        model_label: "mock",
+        seed_mode: "live-feedback",
+        stack_git_commit: "aaa",
+        stack_git_branch: "test",
+        stack_git_dirty: false,
+        brains,
+        commit1_shas: head_shas.clone(),
+        head_shas,
+        indexed_pages: sorted.Map.new(),
+        chats,
+        schedules: sorted.Map.new(),
+        sessions_fragment: .None,
+        seed_turns: [],
+    }
+}
+
+priv fn make_mock_server_state(f: fragment.bench_memory.fixture.Fixture) -> MockServerState {
+    let brain_pins: sorted.Map<str, str> = sorted.Map.new()
+    let brain_files: sorted.Map<Spot, str> = sorted.Map.new()
+    let brain_index_writes: sorted.Map<str, u64> = sorted.Map.new()
+    for (logical, brain) in f.brains.pairs() {
+        let full = "$logical-mock"
+        let _ = brain_pins.insert(full.clone(), "$logical-sha-initial")
+        let _ = brain_index_writes.insert(full.clone(), 5)
+        for (p, text) in fragment.bench_memory.fixture.Fixture.head_files(brain).pairs() {
+            let _ = brain_files.insert(spot(full, p), text.clone())
+        }
+    }
+    MockServerState {
+        owner_id: "npub1owner",
+        agent_fragment: "kestrel-agent-mock",
+        agent_identity: "npub1agent",
+        brain_pins,
+        brain_files,
+        brain_index_writes,
+        channels: sorted.Map.new(),
+        held_ids: sorted.Map.new(),
+        post_counts: sorted.Map.new(),
+        replayed_counts: sorted.Map.new(),
+        posted_msg_ids: sorted.Map.new(),
+        create_chat_count: 0,
+        file_commit_count: 0,
+        fail_reconcile_status: .None,
+        turn_effects: [],
+    }
+}
+
+priv fn test_grader_info() -> fragment.bench_memory.report.GraderInfo {
+    fragment.bench_memory.report.GraderInfo {
+        mode: "deterministic",
+        impl_fingerprint: .Some(fragment.bench_memory.grade.grader_impl_fingerprint()),
+        judge_url: .None,
+        judge_model: .None,
+    }
+}
+
+/// The run a sidecar's header names.
+priv fn read_header_run_id(sidecar: str) -> str needs { os.All } fails { base.Oops } {
+    let content = files.read_to_string(sidecar) catch { e => fail base.oops(e.says) }
+    let first = seq.first(std.text.lines(content)) ?? fail base.oops("an empty sidecar")
+    let header: fragment.bench_memory.report.StreamHeader = js.decode(first) catch { e => fail base.oops(js.says(e)) }
+    header.run_id ?? fail base.oops("no run id")
+}

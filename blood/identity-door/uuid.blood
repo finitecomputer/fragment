@@ -1,0 +1,71 @@
+/// An account's id: a UUID, as text in JSON (the crate `uuid`'s way).
+namespace fragment.identity_door
+
+@derive(Copy, Eq)
+pub struct Uuid { pub id: std.Uuid }
+
+/// A new one, by the OS's generator (version 4).
+pub fn Uuid.new_v4() -> Uuid needs { os.All } {
+    Uuid { id: base.sure((try std.Uuid.v4()), "the OS's random generator answers") }
+}
+
+/// Its 16 bytes.
+pub fn Uuid.bytes(me: Uuid) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let text = me.id.text()
+    let high: Option<u8> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == '-' {
+            continue
+        }
+        let digit = base.must(std.enc.hex_nibble(text.byte(i)), "a UUID's text is hex")
+        if high is .Some(h) {
+            out.push(h * 16 + digit)
+            high = .None
+        } else {
+            high = .Some(digit)
+        }
+    }
+    out
+}
+
+/// Its text in any of the forms the crate `uuid` reads: with its dashes or
+/// without, in braces, or after `urn:uuid:`.
+pub fn Uuid.parse(text: str) -> Option<Uuid> {
+    let bare = if text.len() == 38 && text.starts_with("{") && text.ends_with("}") {
+        text[1..37].clone()
+    } else if text.len() == 45 && text.starts_with("urn:uuid:") {
+        text[9..].clone()
+    } else if text.len() == 32 && !text.contains("-") {
+        "${text[..8]}-${text[8..12]}-${text[12..16]}-${text[16..20]}-${text[20..]}"
+    } else {
+        text.clone()
+    }
+    match (try std.Uuid.parse(bare)) {
+        .Ok(id) => .Some(Uuid { id }),
+        .Err(_) => .None,
+    }
+}
+
+impl Show for Uuid {
+    fn show(x: Uuid, mut out: str) {
+        out.push(x.id.text())
+    }
+}
+
+impl std.Json for Uuid {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.name(x.id.text(), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Uuid.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        Uuid.parse(text) ?? fail js.refused(start, "it is no UUID")
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a UUID")
+    }
+}

@@ -1,0 +1,426 @@
+namespace fragment.core.computer.disk
+
+priv const GB: u64 = 1_000_000_000
+/// A computer's disk, as production's `df` reads it.
+priv const DISK: u64 = 20_000_002_048
+priv const FLOOR: u64 = RESTORE_FLOOR_MAX
+
+priv fn read(total: u64, free: u64, data: Option<u64>, at: i64) -> ComputerDisk {
+    ComputerDisk { total, free, at, generation: 1, data }
+}
+
+priv fn with_room(room: u64) -> ComputerDisk {
+    read(DISK, room + FLOOR, .None, fragment.core.computer.testing.T)
+}
+
+/// Goal (2026-11-20: a computer ran with 2.1 GB free, saved, and its
+/// restore stopped at the shim's floor, every start after it too): the
+/// room a disk has is what a restore of its `/data` leaves beside the
+/// largest image, less the restore's floor, or what is free less the
+/// floor, whichever is less, never what `df` says alone. Valid (each
+/// term the least, exactly at the edges), the incident's numbers,
+/// invalid (more than the disk: no room, never an overflow), and a
+/// host's shared disk.
+test "room is what a restore leaves" {
+    assert restore_floor(DISK) == 1024 * 1024 * 256 // a computer's disk: 256 MiB
+    assert restore_floor(2 * GB) == 100_000_000 // a small disk: a twentieth
+    assert restore_floor(0) == 0
+    // no read of /data yet: what is free, less the floor
+    assert room(read(DISK, 3 * GB, .None, fragment.core.computer.testing.T)) == 3 * GB - FLOOR
+    assert room(read(DISK, FLOOR - 1, .None, fragment.core.computer.testing.T)) == 0 // below the floor: none
+    // /data read: what its restore writes (1% past du) leaves beside the largest image
+    assert restore_writes(14 * GB) == 14_140_000_000
+    assert restore_writes(99) == 99 // under 100 bytes, nothing past it
+    let left = DISK - IMAGE_DISK_MAX - FLOOR - 14_140_000_000
+    assert room(read(DISK, 10 * GB, .Some(14 * GB), fragment.core.computer.testing.T)) == left // compressed while running, 10 GB free: a restore of 14 GB leaves 2.6 GB
+    assert room(read(DISK, left + FLOOR - 1, .Some(14 * GB), fragment.core.computer.testing.T)) == left - 1 // what is free now, when less
+    // the incident, as the bench made it (2026-11-20): 2.1 GB free
+    // running, du 16.8 GB; its restore stopped 6.7 MB short of the floor
+    let incident = read(DISK, 2_099_998_720, .Some(16_812_892_160), fragment.core.computer.testing.T)
+    assert room(incident) == 0 // its save would not restore
+    assert disk_filling(incident)
+    assert room(read(DISK, 2_100_000_000, .None, fragment.core.computer.testing.T)) == 2_100_000_000 - FLOOR // what df alone said: room it never had
+    // more than the disk holds: no room, no overflow
+    assert room(read(DISK, DISK, .Some(u64.MAX), fragment.core.computer.testing.T)) == 0
+    assert room(read(u64.MAX, u64.MAX, .Some(u64.MAX), fragment.core.computer.testing.T)) == 0
+    // a host's shared disk (a dev box's, CI's): room to spare
+    assert !disk_filling(read(2_000 * GB, 300 * GB, .Some(5 * GB), fragment.core.computer.testing.T))
+    // told at ROOM_TOLD_MAX, cleared at ROOM_CLEAR_MIN, exactly
+    assert disk_filling(with_room(ROOM_TOLD_MAX)) && !disk_filling(with_room(ROOM_TOLD_MAX + 1)) // told at 3 GB of room, a byte more is not
+    assert disk_clear(with_room(ROOM_CLEAR_MIN)) && !disk_clear(with_room(ROOM_CLEAR_MIN - 1)) // clear at 4 GB
+    // its view says the same
+    let v = read(DISK, 10 * GB, .Some(14 * GB), fragment.core.computer.testing.T).view(true)
+    assert (v.room, v.filling, v.data) == (left, true, .Some(14 * GB)) && (v.total, v.free) == (DISK, 10 * GB)
+}
+
+priv fn told_of(s: fragment.core.computer.saves.Saves) -> Vec<fragment.proto.computer.ComputerNotice> {
+    fragment.core.computer.notices.notices(fragment.core.computer.lifecycle.Lifecycle.new(), s, fragment.core.computer.images.Images.default(), fragment.core.computer.lifecycle.event.Rules.default())
+}
+
+priv fn told_after(rooms: [u64]) -> Vec<bool> {
+    let s = fragment.core.computer.saves.Saves.default()
+    let out: Vec<bool> = []
+    for i in 0..rooms.len() {
+        let room = rooms[i]
+        assert s.measured(read(DISK, room + FLOOR, .None, fragment.core.computer.testing.T + i.to_i64()))
+        let said = told_of(s)
+        out.push((said.len() == 1 && said[0] is .DiskFilling { total, free, room: r } && total == DISK && free == room + FLOOR && r == room))
+    }
+    out
+}
+
+/// Goal (2026-11-03: a disk that filled left a computer that could not
+/// start; 2026-11-20: one whose save no longer fit): its owner is told
+/// its disk is filling once a read finds at most `ROOM_TOLD_MAX` of
+/// room, and no more only once a read finds at least `ROOM_CLEAR_MIN`:
+/// a disk hovering at either edge, reads a few KB apart, never shows and
+/// clears it in turn (Codex on #1015). A start's read (no `du`) keeps
+/// the newest read of `/data`. Valid (each edge, exactly), oscillation
+/// around both edges, replay and order (a read of an earlier moment
+/// changes nothing), invalid (more free than its size is refused),
+/// saves stored before (none told).
+test "a disk filling is told until a read finds room" {
+    let kb: u64 = 8_192
+    // a run of reads, each a moment later, with the room each leaves
+    // (what is free less the floor: a start's read), and whether it
+    // is told after each
+    // around the told edge: shown, and it stays until 4 GB of room
+    assert told_after([3 * GB + kb, 3 * GB, 3 * GB + kb, 3 * GB, 3 * GB + 500_000_000, 4 * GB - 1, 4 * GB, 4 * GB - kb, 3 * GB + kb, 3 * GB]) == [false, true, true, true, true, true, false, false, false, true]
+    // around the cleared edge: once clear, never told again until the told edge
+    assert told_after([3 * GB, 4 * GB, 4 * GB - kb, 4 * GB, 4 * GB - kb, 3 * GB + kb]) == [true, false, false, false, false, false]
+    // a start's read keeps /data's size from the read after the save
+    let s = fragment.core.computer.saves.Saves.default()
+    assert s.measured(read(DISK, 10 * GB, .Some(15 * GB), fragment.core.computer.testing.T))
+    assert s.measured(read(DISK, 11 * GB, .None, fragment.core.computer.testing.T + 1))
+    assert s.disk().map({ move d => (d.free, d.data) }) == .Some((11 * GB, .Some(15 * GB))) // kept, its free from the new read
+    assert told_of(s) == [fragment.proto.computer.ComputerNotice.DiskFilling { total: DISK, free: 11 * GB, room: DISK - IMAGE_DISK_MAX - FLOOR - restore_writes(15 * GB) }]
+    // replay and order
+    let s = fragment.core.computer.saves.Saves.default()
+    assert told_of(s).is_empty() && s.disk().is_none() // never read: nothing told
+    assert s.measured(read(DISK, 3 * GB, .None, fragment.core.computer.testing.T + 10))
+    assert !s.measured(read(DISK, 15 * GB, .None, fragment.core.computer.testing.T + 5)) // a late read of an earlier moment
+    assert told_of(s) == [fragment.proto.computer.ComputerNotice.DiskFilling { total: DISK, free: 3 * GB, room: 3 * GB - FLOOR }]
+    assert s.measured(read(DISK, 3 * GB, .None, fragment.core.computer.testing.T + 10)) // the same read again: the same
+    assert told_of(s).len() == 1
+    provide { std.test.TrapChild } { std.test.expect_trap({ => let s = fragment.core.computer.saves.Saves.default(); let _ = s.measured(read(GB, 2 * GB, .None, fragment.core.computer.testing.T)) }) } // more free than its size
+    // a read stored by a release before reads named their start or /data's size: kept, its start 0
+    let stored = shape.of(s)
+    let disk = js.at(stored, "disk")
+    js.drop(mut disk, "generation")
+    js.put(mut stored, "disk", disk)
+    let old: fragment.core.computer.saves.Saves = base.sure((try shape.read<fragment.core.computer.saves.Saves>(stored)), "it reads")
+    assert old.disk() == .Some(ComputerDisk { total: DISK, free: 3 * GB, at: fragment.core.computer.testing.T + 10, generation: 0, data: .None })
+    assert told_of(old) == told_of(s)
+    // saves stored before the disk was read, or before the latch: none told
+    let stored = shape.of(s)
+    js.drop(mut stored, "disk")
+    js.drop(mut stored, "diskTold")
+    let old: fragment.core.computer.saves.Saves = base.sure((try shape.read<fragment.core.computer.saves.Saves>(stored)), "it reads")
+    assert old.disk().is_none() && told_of(old).is_empty()
+}
+
+/// Goal: after an event, a disk is read only once an awake save's
+/// `Saved` was applied; never after a start's `Ready` (a start reads its
+/// own in the start, before its guest runs: FIN-462), a late `Ready` of
+/// a start no longer under way, a sleep's save (its stop follows), nor
+/// any other event. Method: the lifecycle's steps, and what each says to
+/// read after.
+test "a disk is read after an awake save only" {
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    l.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Owner }, fragment.core.computer.testing.T)
+    assert reads_disk_after(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Owner }, l) == .None // starting: nothing read
+    // the deadline passes first: the late Ready is no start's, and nothing is read
+    let late = l.clone()
+    late.apply(fragment.core.computer.lifecycle.event.Event.Alarm, fragment.core.computer.testing.T + fragment.core.computer.limits.START_DEADLINE_MS)
+    late.apply(fragment.core.computer.lifecycle.event.Event.Ready { generation: 1 }, fragment.core.computer.testing.T + fragment.core.computer.limits.START_DEADLINE_MS + 1)
+    assert reads_disk_after(fragment.core.computer.lifecycle.event.Event.Ready { generation: 1 }, late) == .None
+    // ready within it: awake, and nothing read after (its start read it)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Ready { generation: 1 }, fragment.core.computer.testing.T + fragment.core.computer.limits.START_DEADLINE_MS - 1)
+    assert (l.phase is .Awake { generation: 1, .. }) && (s.alarm_ms is .Some(a) && a > fragment.core.computer.testing.T + fragment.core.computer.limits.START_DEADLINE_MS - 1)
+    assert reads_disk_after(fragment.core.computer.lifecycle.event.Event.Ready { generation: 1 }, l) == .None
+    // an awake save that worked: read after; another start's: not
+    assert reads_disk_after(fragment.core.computer.lifecycle.event.Event.Saved { generation: 1, seq: 1 }, l) == .Some(1)
+    assert reads_disk_after(fragment.core.computer.lifecycle.event.Event.Saved { generation: 2, seq: 1 }, l) == .None
+    // a sleep's save: its stop follows, nothing read
+    l.apply(fragment.core.computer.lifecycle.event.Event.Sleep, fragment.core.computer.testing.T + fragment.core.computer.limits.START_DEADLINE_MS + 10)
+    assert reads_disk_after(fragment.core.computer.lifecycle.event.Event.Saved { generation: 1, seq: 1 }, l) == .None
+}
+
+/// Goal: a disk read from `df -P -B1 /` as GNU's (the Hermes image) and
+/// BusyBox's (the stub) print it; anything else is no read. Valid,
+/// invalid (no header, no line, not numbers, free past its size, size 0).
+test "a disk is read from df" {
+    let gnu = "Filesystem          1-blocks          Used    Available Capacity Mounted on\noverlay        1998232485888 1450459369472 536433389568      74% /\n"
+    let busybox = "Filesystem           1-blocks       Used Available Capacity Mounted on\noverlay              1998232485888 1450465140736 536427945984  73% /\n"
+    assert disk_of_df(gnu, fragment.core.computer.testing.T, 3) == .Some(ComputerDisk { total: 1_998_232_485_888, free: 536_433_389_568, at: fragment.core.computer.testing.T, generation: 3, data: .None })
+    assert disk_of_df(busybox, fragment.core.computer.testing.T, 3).map({ move d => d.free }) == .Some(536_427_945_984)
+    for bad in ["", "overlay 10 5 5 50% /", "Filesystem 1-blocks Used Available Capacity Mounted on", "Filesystem x\noverlay ten 5 five 50% /", "Filesystem x\noverlay 10 0 11 0% /", "Filesystem x\noverlay 0 0 0 0% /"] {
+        assert disk_of_df(bad, fragment.core.computer.testing.T, 3) == .None // {bad:?}
+    }
+}
+
+/// Goal: a disk's data is its own filesystem's used bytes, from its
+/// `df` of `/data` alone or a sizes read's first lines (GNU's and
+/// BusyBox's), the walk's records never counted. Invalid: no `df`, used
+/// past its size, not a number.
+test "a disks data is its filesystems used bytes" {
+    let gnu = "Filesystem     1-blocks      Used   Available Capacity Mounted on\n/dev/loop0  20618805248 141561856 20477243392       1% /data\n"
+    let busybox = "Filesystem           1-blocks       Used Available Capacity Mounted on\n/dev/loop0           20618805248  141561856 20477243392   1% /data\n"
+    let want = ComputerDisk { total: 20_618_805_248, free: 20_477_243_392, at: fragment.core.computer.testing.T, generation: 4, data: .Some(141_561_856) }
+    assert disk_of_df_on_disk(gnu, fragment.core.computer.testing.T, 4) == .Some(want)
+    assert disk_of_df_on_disk(busybox, fragment.core.computer.testing.T, 4) == .Some(want)
+    // a sizes read's answer: its df first, its records never the data
+    let sized = "${gnu}home 99999999 102399998976\nwork 1 1024\nfolders\n"
+    assert disk_of_df_on_disk(sized, fragment.core.computer.testing.T, 4) == .Some(want)
+    for bad in ["", "Filesystem x\n/dev/loop0 10 11 0 100% /data", "Filesystem x\n/dev/loop0 10 lots 5 50% /data", "Filesystem x\n/dev/loop0 10 5"] {
+        assert disk_of_df_on_disk(bad, fragment.core.computer.testing.T, 4) == .None // {bad:?}
+    }
+}
+
+/// Goal: a disk's sleep runs one `df` of its `/data` (its filesystem's
+/// own count), never a walk of its files, which grows with them, and
+/// nothing beside it (cell `measure_asleep` runs this argv alone).
+test "a disks sleep reads one df and walks nothing" {
+    assert DISK_SLEEP_ARGV == ["sh", "-c", "df -P -B1 /data"]
+    assert read_on_disk(DISK_READ) == DISK_READ_ON_DISK
+    // one command: nothing rides along in its shell
+    let script = DISK_SLEEP_ARGV[2]
+    assert !base.any_char(script, { c => ";&|$$`\n".contains(std.text.from_scalar(c)) }) && !base.words(script).any({ w => w == "du" || w == "find" || w == "ls" }) // {script:?}
+}
+
+/// Goal: a disk's breakdown is shown only as of its last read: the one
+/// taken with it (an export's walk, its df the same moment) or after it
+/// (none read since). Invalid: a sleep's read after it, which says a
+/// total the breakdown does not.
+test "a disks breakdown older than its last read is not shown" {
+    assert sizes_current(fragment.core.computer.testing.T, .Some(fragment.core.computer.testing.T))
+    assert sizes_current(fragment.core.computer.testing.T, .None)
+    assert sizes_current(fragment.core.computer.testing.T + 5, .Some(fragment.core.computer.testing.T))
+    assert !sizes_current(fragment.core.computer.testing.T, .Some(fragment.core.computer.testing.T + 1))
+}
+
+/// `s` with the first `old` in it replaced (`replacen(…, 1)`).
+priv fn replaced_once(s: str, old: str, new: str) -> str {
+    let (before, after) = base.must(base.split_once(s, old), "it is there")
+    "$before$new$after"
+}
+
+priv fn the_read(home: str, work: str) -> str {
+    let m = "m() { n=$#; for p; do [ -e \"$$p\" ] && set -- \"$@\" \"--exclude=$$p\"; done; shift $$n; echo \"$(du -sxk \"$@\" . 2>/dev/null | cut -f1) $(du -sxb \"$@\" . 2>/dev/null | cut -f1)\"; }"
+    "s=$(date +%s); df -P -B1 /; if du -s --exclude=x /dev/null > /dev/null 2>&1; then $m; cd /data && echo \"home $(m$home)\"; { cd /data/work && echo \"work $(m$work)\"; } || echo work; else cd /data && echo \"all $(du -sxk . 2>/dev/null | cut -f1) $(du -sxb . 2>/dev/null | cut -f1)\"; fi; $LISTING"
+}
+
+/// Goal: what a restore of `/data` writes, read after a save as the
+/// Hermes image's GNU `du` and the stub's BusyBox `du` answer it (both
+/// answers the images' own, 2026-11-20, for an 8 MiB file hard-linked
+/// between /data/hermes and the work, a uv cache left out holding a
+/// 4 MiB file linked into a venv and a 2 MiB file of its own, a 3 MiB
+/// file in a project's own `home/.cache/uv` (kept: the pattern's `*` is
+/// one name), a 1 MiB one in a dot-folder's (left out by the save,
+/// counted: the shell's `*` skips a leading `.`), and a copied state.db
+/// left out): each record as its save takes it, so the link across the
+/// records counts in each (each restores its copy) and the venv's link
+/// counts though its cache is left out (Codex and Alex on #1421), the
+/// project's cache counts (GNU's own `--exclude` read 12,288 KiB for the
+/// work, missing it: Codex on #1421), BusyBox all of it once. Valid, a
+/// sparse file and small files, a record unread (none of data, never a
+/// part), invalid (no `df`, an unsafe pattern, which is never used, a
+/// guest naming its whole work, which its work's record keeps), and a
+/// guest's largest answer, within one exec's argument.
+test "data is read from du" {
+    let gnu = "Filesystem          1-blocks          Used    Available Capacity Mounted on\noverlay        1998232485888 1788574265344 188868038656      91% /\nhome 8192 8388608\nwork 16384 16777216\n"
+    let busybox = "Filesystem           1-blocks       Used Available Capacity Mounted on\noverlay              1998232485888 1788574343168 188867993600  90% /\nall 18436 18874656\n"
+    assert disk_of_sizes(gnu, fragment.core.computer.testing.T, 2).and_then({ move d => d.data }) == .Some((8192 + 16384) * 1024) // the link in each record, the venv's link and the project's cache, not the agent's cache
+    assert disk_of_sizes(busybox, fragment.core.computer.testing.T, 2).and_then({ move d => d.data }) == .Some(18436 * 1024) // all of it, once: allocated, past apparent
+    assert disk_of_sizes(gnu, fragment.core.computer.testing.T, 2).map({ move d => (d.total, d.free, d.generation) }) == .Some((1_998_232_485_888, 188_868_038_656, 2))
+    // a sparse file: apparent past allocated; small files: allocated past apparent
+    let df = "Filesystem x\noverlay 100 50 50 50% /\n"
+    assert disk_of_sizes("${df}home 4 9000000\nwork 100 1000\n", fragment.core.computer.testing.T, 2).and_then({ move d => d.data }) == .Some(9_000_000 + 102_400)
+    // a record unread: no data (the last one is kept), never a part of it; no df: none
+    for unread in ["home 4 10\n", "home 4 10\nwork\n", "home 4 10\nwork 1\n", "work 4 10\n", "home x 10\nwork 1 1\n", "all \n", ""] {
+        assert disk_of_sizes("$df$unread", fragment.core.computer.testing.T, 2).map({ move d => d.data }) == .Some(.None) // {unread:?}
+    }
+    assert disk_of_sizes("home 4 10\nwork 4 10\n", fragment.core.computer.testing.T, 2) == .None
+    assert disk_of_sizes("noise\n${df}all 1 1\n", fragment.core.computer.testing.T, 2).map({ move d => d.data }) == .Some(.Some(1024)) // df's header anywhere
+    // the read itself: each record measured as its save takes it (each
+    // pattern a glob of the shell's, once), BusyBox's all
+    assert sizes_read([]) == the_read(" ./work", "")
+    // on a disk, its df is of its /data, and the rest is the same
+    let read_all = sizes_read([])
+    assert read_on_disk(read_all) == replaced_once(read_all, "df -P -B1 /;", "df -P -B1 /data;")
+    assert read_on_disk(read_all).contains("s=$(date +%s); df -P -B1 /data; if du")
+    assert read_on_disk(DISK_READ) == "df -P -B1 /data"
+    assert sizes_read(["/work/*/home/.cache/uv/", "/hermes/state.db", "/../etc/", "/a b/", "/x;rm/", "/x'y/", "/x$(id)/", ""]) == the_read(" ./work ./hermes/state.db", " ./*/home/.cache/uv") // the home leaves out its work and what was named outside it; the work what was named under it; never an unsafe pattern
+    assert sizes_read(["/work/"]) == the_read(" ./work", "") // a guest naming its whole work: its work's record keeps it all, and so does its measure
+    // a guest's largest answer: within one exec's argument, each pattern once (Codex on #1421)
+    let most: Vec<str> = seq.range(0, fragment.core.computer.held.LEFT_OUT_MAX).map({ i => "/work/${base.fmt(i, "03")}${std.text.repeat("a", fragment.core.computer.held.HELD_ANSWER_MAX_BYTES / fragment.core.computer.held.LEFT_OUT_MAX - 11)}" })
+    assert most.map({ p => p.len() + 1 }).fold(0u64, { sum, x => sum + x }) <= fragment.core.computer.held.HELD_ANSWER_MAX_BYTES && most.all({ p => p.len() <= fragment.core.computer.held.LEFT_OUT_PATTERN_MAX_BYTES }) // a valid answer
+    let read = sizes_read(most)
+    assert read.len() <= EXEC_ARG_MAX_BYTES // {} bytes
+    assert std.text.count(read, "/000aaa") == 1 // each pattern once
+}
+
+/// The listing `sizes_read` begins with: all of `/data`, framed, bounded.
+priv const LISTING: str = "cd /data; if du -0 -s /dev/null > /dev/null 2>&1; then z=-0; framed() { tr '\\n\\0' '?\\n'; }; else z=; framed() { cat; }; fi; echo folders; { t=$(( 24 - $(date +%s) + s )); [ $$t -gt 8 ] && t=8; [ $$t -gt 0 ] && timeout $$t du $$z -xk -d 4 . 2>/dev/null; } | framed | LC_ALL=C awk 'length < 424' | sort -rn | head -n 65; echo files; { t=$(( 24 - $(date +%s) + s )); [ $$t -gt 8 ] && t=8; [ $$t -gt 0 ] && timeout $$t find . -xdev -type f -size +10240k -exec du $$z -k {} + 2>/dev/null; } | framed | LC_ALL=C awk 'length < 424' | sort -rn | head -n 32"
+
+priv fn named_sizes(l: [fragment.proto.computer.SizeEntry]) -> Vec<(str, u64)> {
+    seq.map(l, { e => (e.path.clone(), e.bytes) })
+}
+
+priv fn kib(p: str, k: u64) -> (str, u64) {
+    ("$p", k * 1024)
+}
+
+/// Goal: what takes the disk, read after a save as the Hermes image's GNU
+/// tools and the stub's BusyBox answer `sizes_read` (both answers the
+/// images' own, 2026-11-20: a 20 MiB video, a 12 MiB file in a uv cache
+/// linked into a venv, a 4 MiB file in that cache alone, and a folder
+/// whose name holds a newline and a forged line): `/data`'s total, its
+/// biggest folders (its caches too) and files, paths below `/data`; a
+/// newline in a name forges no line on GNU (Codex on #1426); its df and
+/// records before the listing, read as ever, a line in it never theirs. Valid, small files, invalid (no
+/// listing, a path past its bound, a control character, too many).
+test "what takes the disk is listed" {
+    let gnu = base.must(sizes_of(GNU_ANSWER, fragment.core.computer.testing.T), "it lists")
+    assert gnu.at == fragment.core.computer.testing.T
+    assert gnu.total == .Some(48_132 * 1024)
+    assert named_sizes(gnu.folders) == [kib("work/juniper", 48_128), kib("work", 48_128), kib("work/juniper/home/.cache", 16_384), kib("work/juniper/home", 16_384), kib("hermes", 4), kib("work/juniper/proj/.venv", 0), kib("work/juniper/proj", 0)] // its caches too; the link counted once, where du found it first; the odd name (a tab in it) left out
+    assert named_sizes(gnu.files) == [kib("work/juniper/talk.mp4", 20_480), kib("work/juniper/home/.cache/uv/pkg.bin", 12_288)] // a newline forges no line
+    assert disk_of_sizes(GNU_ANSWER, fragment.core.computer.testing.T, 2).and_then({ move d => d.data }) == .Some(4096 + 44_032 * 1024) // its records after its listing: the work without its cache, the venv's link kept
+    let busybox = base.must(sizes_of(BUSYBOX_ANSWER, fragment.core.computer.testing.T), "it lists")
+    assert busybox.total == .Some(48_132 * 1024) // its total its own record's, never a forged `.` line
+    assert seq.first_of(named_sizes(busybox.files), 3) == [kib("forged/clip.bin", 999_999), kib("work/juniper/talk.mp4", 20_480), kib("work/juniper/home/.cache/uv/pkg.bin", 12_288)] // BusyBox frames no name: a newline forges a line (the stub's only)
+    assert disk_of_sizes(BUSYBOX_ANSWER, fragment.core.computer.testing.T, 2).and_then({ move d => d.data }) == .Some(48_132 * 1024)
+    // its total: `.`'s, or an `all` record's after `end`, never one before it
+    assert sizes_of("folders\n100\t.\nfiles\n", fragment.core.computer.testing.T).map({ move s => (s.total, s.folders.len(), s.files.len()) }) == .Some((.Some(102_400), 0, 0))
+    assert sizes_of("all 9 1\nfolders\n100\t.\nall 7 1\nfiles\n", fragment.core.computer.testing.T).and_then({ move s => s.total }) == .Some(9 * 1024) // its record's, before the listing, never a line in it (Codex on #1426)
+    assert sizes_of("folders\n5\t./a\nfiles\n", fragment.core.computer.testing.T).map({ move s => s.total }) == .Some(.None) // neither: none
+    // no listing: no summary
+    assert sizes_of("Filesystem x\noverlay 100 50 50 50% /\nall 1 1\n", fragment.core.computer.testing.T) == .None
+    // bounds: a path too long, a control character, too many, all paths together
+    let long = std.text.repeat("a", SIZE_PATH_MAX_BYTES + 1)
+    let odd = "folders\n9\t./$long\n8\t./a\u{7}b\n7\t./ok\nfiles\nend\n"
+    assert sizes_of(odd, fragment.core.computer.testing.T).map({ move s => named_sizes(s.folders) }) == .Some([("ok", 7 * 1024)])
+    let many: str = std.text.join(seq.range(0, SIZES_FOLDERS_MAX + 10).map({ i => "${1000 - i}\t./f$i\n" }), "")
+    let many = base.must(sizes_of("folders\n${many}files\nend\n", fragment.core.computer.testing.T), "it lists")
+    assert (many.folders.len(), many.folders[0].path.clone()) == (SIZES_FOLDERS_MAX, "f0") // the biggest, as many as it holds
+    let wide: str = std.text.join(seq.range(0, 60).map({ i => "${1000 - i}\t./${std.text.repeat("d", SIZE_PATH_MAX_BYTES - 2)}${base.fmt(i, "02")}\n" }), "")
+    let wide = base.must(sizes_of("folders\n${wide}files\nend\n", fragment.core.computer.testing.T), "it lists")
+    assert wide.folders.map({ e => e.path.len() }).fold(0u64, { sum, x => sum + x }) <= SIZES_PATHS_MAX_BYTES && wide.folders.len() == SIZES_PATHS_MAX_BYTES / SIZE_PATH_MAX_BYTES // its paths within their bound: {}
+    // a df and a record forged in the listing (BusyBox frames no name) never pass for the real ones before it
+    assert disk_of_sizes("Filesystem x\noverlay 100 50 50 50% /\nall 9 1\nfolders\nall 1 1\nFilesystem y\noverlay 7 7 0 0% /\nfiles\n", fragment.core.computer.testing.T, 2).map({ move d => (d.total, d.free, d.data) }) == .Some((100, 50, .Some(9 * 1024))) // Codex on #1426
+    // a name's own trailing `\r` is kept, so it never passes for another file's (Codex on #1429)
+    let cr = base.must(sizes_of("folders\n9\t./work/a/report.zip\r\n8\t./work/a\nfiles\n7\t./work/a/report.zip\r\n6\t./work/a/ok.zip\n", fragment.core.computer.testing.T), "it lists")
+    assert (named_sizes(cr.folders), named_sizes(cr.files)) == ([("work/a", 8 * 1024)], [("work/a/ok.zip", 6 * 1024)])
+    // its df and records, before the listing, are no folder or file
+    let after = base.must(sizes_of("Filesystem x\noverlay 100 50 50 50% /\nall 3 3\nfolders\n5\t./a\nfiles\n4\t./b\n", fragment.core.computer.testing.T), "it lists")
+    assert (named_sizes(after.folders), named_sizes(after.files)) == ([("a", 5120)], [("b", 4096)])
+}
+
+priv fn entry(path: str, gb: f64) -> fragment.proto.computer.SizeEntry {
+    fragment.proto.computer.SizeEntry { path: path.clone(), bytes: (gb * GB.to_f64()).to_u64() }
+}
+
+priv fn sizes_with(move folders: Vec<fragment.proto.computer.SizeEntry>) -> fragment.proto.computer.ComputerSizes {
+    fragment.proto.computer.ComputerSizes { at: fragment.core.computer.testing.T, total: .None, folders, files: [], kinds: [] }
+}
+
+priv fn told_kinds(s: fragment.proto.computer.ComputerSizes) -> Vec<(fragment.proto.computer.StorageKind, u64)> {
+    storage_kinds(s).map({ k => (k.kind, k.bytes) })
+}
+
+/// Goal (Paul, 2026-11-20: Settings → Computer → Storage, in plain
+/// categories): a summary's folders by kind. Its agents' own is `/data`
+/// but its work (all of it, its total known); in its work, caches, browser data and downloads, each
+/// once at its shallowest folder listed (a cache inside a browser's
+/// profile is the browser's); projects the rest of its work. Valid, a
+/// kind nested in another, nothing in a kind (left out), no work,
+/// nothing at all.
+test "a summary is told by kind" {
+    let gb: u64 = 1_000_000_000
+    let full = sizes_with([
+        entry("work", 20.0),
+        entry("work/juniper", 18.0),
+        entry("work/juniper/home", 5.0),
+        entry("work/juniper/home/.cache", 2.0),
+        entry("work/juniper/browser-profile", 3.0),
+        entry("work/juniper/browser-profile/Cache", 1.0),
+        entry("work/juniper/downloads", 4.0),
+        entry("work/juniper/home/Downloads", 1.0),
+        entry("work/juniper/proj", 6.0),
+        entry("hermes", 1.5),
+        entry("hermes/sessions", 1.0),
+        entry("bridge", 0.1),
+    ])
+    assert told_kinds(full) == [(fragment.proto.computer.StorageKind.Projects, 10 * GB), (fragment.proto.computer.StorageKind.Downloads, 5 * GB), (fragment.proto.computer.StorageKind.Browser, 3 * GB), (fragment.proto.computer.StorageKind.Caches, 2 * GB), (fragment.proto.computer.StorageKind.Agents, (1.6 * GB.to_f64()).to_u64())] // the browser's own Cache is the browser's, once
+    assert told_kinds(sizes_with([entry("work", 2.0), entry("work/a/proj", 2.0)])) == [(fragment.proto.computer.StorageKind.Projects, 2 * GB)] // nothing in a kind: left out
+    assert told_kinds(sizes_with([entry("hermes", 1.0)])) == [(fragment.proto.computer.StorageKind.Agents, GB)] // no work
+    assert told_kinds(sizes_with([])) == [] // nothing at all
+    // its total known: its agents' own is all of /data but its work, its own files too (Codex on #1428)
+    let whole = fragment.proto.computer.ComputerSizes { total: .Some(23 * GB), ..full.clone() }
+    assert told_kinds(whole).find({ k => k.0 == fragment.proto.computer.StorageKind.Agents }) == .Some((fragment.proto.computer.StorageKind.Agents, 3 * GB)) // 1.6 GB of folders and 1.4 GB of /data's own files
+    assert told_kinds(fragment.proto.computer.ComputerSizes { total: .Some(GB), ..full.clone() }).find({ k => k.0 == fragment.proto.computer.StorageKind.Agents }) == .None // a total under its work: none, never an overflow
+    // the Hermes image's real answer: its cache is a kind, its venv's link its project's
+    let real = base.must(sizes_of(GNU_ANSWER, fragment.core.computer.testing.T), "it lists")
+    assert told_kinds(real) == [(fragment.proto.computer.StorageKind.Projects, 31_744 * 1024), (fragment.proto.computer.StorageKind.Caches, 16_384 * 1024), (fragment.proto.computer.StorageKind.Agents, 4 * 1024)]
+}
+
+priv fn ran(path: str) -> str {
+    base.sure((try delete_read(path)), "it is a file of the work")
+}
+
+/// Goal (Paul, 2026-11-20: Delete, done by the platform in the
+/// container, never on a path outside /data/work): what a Delete runs
+/// for a path as its summary names it. Valid: a file of the work, a
+/// name with spaces and a quote, quoted for sh. Invalid: outside the
+/// work, the work or an agent's folder's parent itself, `..`, `.`, an
+/// empty part, an absolute path, a control character, past its bound.
+/// What the command does on both images (a file gone; a folder, a link,
+/// a link to a folder elsewhere and nothing there refused, untouched)
+/// is the Docker check in the PR that added it.
+test "a delete is a file of the work alone" {
+    assert ran("work/juniper/downloads/talk.mp4").starts_with("p='/data/work/juniper/downloads/talk.mp4'; r=$(readlink -f -- \"$$p\") || exit 3;")
+    assert ran("work/juniper/downloads/talk.mp4").ends_with("case \"$$r\" in /data/work/*) ;; *) exit 3 ;; esac; { [ -f \"$$r\" ] && [ ! -L \"$$p\" ]; } || exit 3; rm -f -- \"$$r\"")
+    assert ran("work/a b/it's.mp4").starts_with("p='/data/work/a b/it'\\''s.mp4';") // a quote closes, is escaped, and opens again
+    assert ran("work/x").starts_with("p='/data/work/x';")
+    for bad in ["", "work", "work/", "/work/x", "hermes/state.db", "x/work/y", "work/../hermes/state.db", "work/./x", "work//x", "work/x/", "work/a\nb", "work/a\u{0}b", "work/${std.text.repeat("a", SIZE_PATH_MAX_BYTES)}", "work/a?b", "work/odd?999999\t./forged/clip.bin"] {
+        assert (try delete_read(bad)).is_err() // {bad:?}
+    }
+    assert DELETE_REFUSED == 3
+}
+
+/// `sizes_read`'s answer from the Hermes image (GNU), 2026-11-20 (its
+/// records the shell's globs: Codex on #1421).
+priv const GNU_ANSWER: str = "Filesystem          1-blocks          Used    Available Capacity Mounted on\noverlay        1998232485888 1789511987200 187965280256      91% /\nhome 4 3\nwork 44032 45088768\nfolders\n48132\t.\n48128\t./work/juniper\n48128\t./work\n16384\t./work/juniper/home/.cache\n16384\t./work/juniper/home\n11264\t./work/juniper/odd?999999\t./forged\n11264\t./work/juniper/odd?999999\t.\n4\t./hermes\n0\t./work/juniper/proj/.venv\n0\t./work/juniper/proj\nfiles\n20480\t./work/juniper/talk.mp4\n12288\t./work/juniper/home/.cache/uv/pkg.bin\n11264\t./work/juniper/odd?999999\t./forged/clip.bin\n"
+/// The same from the stub (BusyBox).
+priv const BUSYBOX_ANSWER: str = "Filesystem           1-blocks       Used Available Capacity Mounted on\noverlay              1998232485888 1789512024064 187965276160  90% /\nall 48132 49283285\nfolders\n999999\t./forged\n999999\t.\n48132\t.\n48128\t./work/juniper\n48128\t./work\n16384\t./work/juniper/home/.cache\n16384\t./work/juniper/home\n11264\t./work/juniper/odd\n11264\t./work/juniper/odd\n4\t./hermes\n0\t./work/juniper/proj/.venv\n0\t./work/juniper/proj\nfiles\n999999\t./forged/clip.bin\n20480\t./work/juniper/talk.mp4\n12288\t./work/juniper/home/.cache/uv/pkg.bin\n11264\t./work/juniper/odd\n"
+
+/// Goal (production, 2026-11-20): a restore that stopped for want of
+/// room is told from every other failure by its words alone, narrowly:
+/// the sandbox runtime's guard, as the cell hears it (alone, or under
+/// the host's `restore '<dir>':`, or the lever's), and a disk that
+/// filled (`ENOSPC`). Invalid: a transfer, a timeout, an archive gone,
+/// a near miss of the guard's words, and a disk read's own.
+test "a restore that found no room is told by its words" {
+    let guard = "restore stopped with ~203 MB free, below the 268435456 byte floor"
+    for yes in [
+        "$guard",
+        "restore '/data/work': $guard",
+        "$guard (the test lever's fail-restore of save 2)",
+        "ENOSPC: restore '/data/work': write failed",
+        "restore '/data': No space left on device (os error 28)",
+    ] {
+        assert restore_found_no_room(yes) // {yes}
+    }
+    for no in [
+        "BACKUP_TRANSFER: the download stopped",
+        "the restore of /data/work: no answer within 540000 ms",
+        "BACKUP_NOT_FOUND: no object",
+        "restore stopped with an error",
+        "restore '/data': EXDEV: cross-device link",
+        "the disk is 91% used",
+        "",
+    ] {
+        assert !restore_found_no_room(no) // {no}
+    }
+}

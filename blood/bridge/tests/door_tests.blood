@@ -1,0 +1,829 @@
+/// A SimpleX door against the real core: the door's own image
+/// (images/simplex-door/Dockerfile) on the SimpleX lab's network (a local
+/// SMP server, a person's simplex-chat), with a fake door on the host in
+/// place of its Durable Object: it keeps every save, numbers every effect
+/// (its mark), says when a save is behind, gives each runner life a
+/// generation of its own and fences saves by it, as the door's protocol
+/// says (images/simplex-door/src/door.rs).
+///
+/// Lower rung, labeled so: the lab's server, not SimpleX's presets, and a
+/// container per start on this machine's Docker, not Cloudflare's.
+///
+/// Run by hand, as the lab's own tests are:
+/// `cargo test -p fragment-bridge --test door -- --ignored --nocapture`.
+namespace fragment.bridge.tests.door
+
+/// The first that is a text.
+priv fn either(a: std.json.Value, b: std.json.Value) -> Option<str> {
+    if a.as_str() is .Some(text) { .Some(text) } else { b.as_str() }
+}
+
+/// One sync, forced by its door or the core's own.
+priv fn one_sync(s: std.json.Value) -> bool {
+    (js.at(s, "forcedSyncs").as_u64() is .Some(n) && n <= 1) && js.items(js.at(s, "notices")).any({ x => x == js.text("Resynced") })
+}
+
+/// Whether its newest save holds reply `key` done.
+priv fn holds_replied(door: FakeDoor, key: str) -> bool {
+    match door.with({ mut s => seq.last(s.saves) }) {
+        .Some(k) => js.items(js.at(kept_of(k.bytes), "replied")).any({ x => x == js.of(key) }),
+        .None => false,
+    }
+}
+
+/// Goal: a door outside any computer holds one link through everything
+/// its container meets, nothing lost or doubled either way: a new door
+/// linked by its invitation, as its QR code in its state holds it;
+/// messages each way; a reply asked again sent
+/// once; an ask under a stale mark refused; a crash (SIGKILL) with 300
+/// messages saved and not yet delivered, its next start reading them on
+/// from its cursor, in order; a rollback to a save from before both, healed
+/// by the one forced sync the door's "behind" asks; a planned restart
+/// (SIGTERM) as a burst arrives, its core stopped before its last save, so
+/// nothing is lost and the next start is in step with no sync; and a start
+/// superseded by a newer generation, whose save is refused, ending it;
+/// and an agent's question, worded as every door words one, reaching the
+/// person whole, their answer coming back once. Method: the door's real image and SimpleX's real core, a person's real
+/// client, and a fake door on the host as its Durable Object would be.
+@tag("docker")
+test "the door against the real core" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        build_image()
+        let lab = fragment.bridge.tests.support.simplex.Lab.up("door")
+        let door = FakeDoor.start()
+        scope {
+            let serves = fork { door.serves() }
+            door.with({ mut s => s.keep = .Some(lab.dir.clone()) })
+
+            // a new door: no save, a new profile, its first save
+            let g1 = start(lab, door, 1)
+            let _ = g1.until(os.secs(60), { s => js.at(s, "ready") == js.of(true) })
+            let first = base.must(door.with({ mut s => seq.first(s.heads) }), "its first call")
+            assert first == ("GET", "/save", false, 1) // a restore's GET carries no length
+            fragment.bridge.tests.support.waits(os.secs(10), os.ms(100), { => door.with({ mut s => !s.saves.is_empty() }) }, { => "the new profile is saved" })
+
+            // linked by its invitation
+            let (code, _) = g1.call("POST", "/link", .Some(door.mark()), .None)
+            assert code == 202
+            let s = g1.until(os.secs(60), { s => js.at(s, "phase") == js.text("inviting") })
+            // its QR code, as its owner's page draws it (templates/simplex
+            // setup.js): of its short link where there is one, whole; the person
+            // connects with what it holds
+            let drawn = base.must(either(js.at(s, "short"), js.at(s, "link")), "its invitation")
+            let qr = base.sure((try fragment.formats.qr.encode(std.bytes.of_str(drawn), .M)), "drawn")
+            let dark = std.text.join(seq.map(qr.dark, { d => if d { "1" } else { "0" } }), "")
+            assert js.at(js.at(s, "qr"), "size").as_u64() == .Some(qr.width) // its state's QR code is its invitation's
+            assert js.at(js.at(s, "qr"), "dark").as_str() == .Some(dark) // its state's QR code is its invitation's
+            let person = lab.start("person", false)
+            let r = person.cmd("/connect $drawn")
+            assert fragment.bridge.tests.support.simplex.tag(r) == "sentConfirmation" // {r}
+            let _ = g1.until(os.secs(90), { s => js.at(s, "phase") == js.text("linked") && js.at(s, "name") == js.text("person") })
+            let agent = base.must(js.at(js.at(person.wait(os.secs(90), { e => fragment.bridge.tests.support.simplex.tag(e) == "contactConnected" }), "contact"), "contactId").as_i64(), "the door, at the person's")
+            // the first save that holds the link, as its own state says: the
+            // rollback's, later
+            let t0 = clock.now()
+            let linked_save = loop {
+                let saves = door.with({ mut s => s.saves.clone() })
+                let found = saves.find_index({ k => js.at(js.at(kept_of(k.bytes), "link"), "phase") == js.text("linked") })
+                if found is .Some(i) {
+                    break i
+                }
+                assert clock.now() - t0 < os.secs(20) // the link is saved
+                let _ = task.sleep(os.ms(200))
+            }
+
+            // messages each way, and a reply asked again sent once
+            let sent: Vec<str> = []
+            for n in 1..=10 {
+                let _ = fragment.bridge.tests.support.simplex.say(mut person, agent, "p$n")
+                sent.push("p$n")
+            }
+            fragment.bridge.tests.support.waits(os.secs(60), os.ms(200), { => door.texts() == sent }, { => "the person's messages reach the door, each once, in order: ${door.told()}" })
+            let got: Vec<str> = []
+            for n in 1..=5 {
+                g1.reply(door, "chat:$n", "r$n")
+            }
+            // asked again once done, under a new mark: done, and sent once
+            let (code, v) = g1.call("POST", "/reply", .Some(door.mark()), .Some(js.obj([("key", js.text("chat:5")), ("text", js.text("r5"))])))
+            assert code == 200 && v == js.obj([("done", js.yes(true))]) // a key asked again
+            // an ask under a mark older than one the runner has seen (its request
+            // overtaken): refused, for its door to ask again under a new mark
+            let (code, v) = g1.call("POST", "/reply", .Some(1), .Some(js.obj([("key", js.text("chat:stale")), ("text", js.text("never"))])))
+            assert code == 409 // a stale mark: {v}
+            person_got(mut person, mut got, ["r1", "r2", "r3", "r4", "r5"])
+
+            // a crash with messages saved and not yet delivered (its door could
+            // not take them): its next start delivers them from its cursor; and one
+            // sent while it was down arrives then
+            // 300 of them, past the link's own catch-up (256 back from the newest:
+            // the review of #1430, the runner dropped what passed its queue and read
+            // back no further than that): the core's database is the queue. Sent
+            // as a phone's app sends a burst, in step with the door's receipts
+            // (`BURST_AHEAD`: at the API's speed it outran SimpleX's quota)
+            door.with({ mut s => s.closed = true })
+            for n in 11..=310 {
+                say_in_burst(mut person, agent, "p$n", sent[10..].to_vec())
+                sent.push("p$n")
+            }
+            // until the newest save holds all 600 (the core's chat database in it)
+            let t0 = clock.now()
+            loop {
+                let newest = base.must(door.with({ mut s => seq.last(s.saves) }), "a save")
+                let held = received_in(newest.bytes, lab.dir)
+                if seq.last(held) == .Some("p310") {
+                    break
+                }
+                if clock.now() - t0 >= os.secs(180) {
+                    fragment.bridge.tests.support.broken<()>("the 300 are saved: ${held.len()} so far")
+                }
+                let _ = task.sleep(os.ms(500))
+            }
+            g1.kill("KILL")
+            assert g1.exited() == 137
+            g1.drop()
+            assert door.texts() == sent[..10].to_vec() // none of the 300 was delivered before the crash
+            door.with({ mut s => s.closed = false })
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, agent, "p311")
+            sent.push("p311")
+            let g2 = start(lab, door, 2)
+            let s = g2.until(os.secs(180), { s => js.at(s, "ready") == js.of(true) && js.at(s, "phase") == js.text("linked") && js.at(s, "syncing") == js.of(false) })
+            assert js.at(s, "forcedSyncs") == js.of(0u64) // nothing moved past its save: no sync: {s}
+            fragment.bridge.tests.support.waits(os.secs(180), os.ms(200), { => door.texts() == sent }, { => "nothing lost in the crash: ${door.texts().len()} of ${sent.len()}" })
+            g2.reply(door, "chat:6", "r6")
+            person_got(mut person, mut got, ["r6"])
+
+            // a rollback to the save that held the link alone, behind both bursts:
+            // one sync, then each way in step, nothing delivered again. The sync is
+            // the one the door's "behind" forces, or the core's own when a message
+            // of the person's reaches the rolled-back ratchet first (their receipt
+            // for r6, sent as the crash came: the link then waits on that one,
+            // link.rs `ContactInfo`); either way the link says it is in step
+            // (`Notice::Resynced`), which a door that never synced does not
+            g2.kill("KILL")
+            g2.drop()
+            door.with({ mut s => s.pinned = .Some(linked_save) })
+            let g3 = start(lab, door, 3)
+            let _ = g3.until(os.secs(60), { s => js.at(s, "ready") == js.of(true) && one_sync(s) })
+            door.with({ mut s => s.pinned = .None })
+            let _ = g3.until(os.secs(180), { s => js.at(s, "syncing") == js.of(false) })
+            fragment.bridge.tests.support.simplex.recovered(mut person, agent, os.secs(180), { => true })
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, agent, "p312")
+            sent.push("p312")
+            fragment.bridge.tests.support.waits(os.secs(60), os.ms(200), { => door.texts() == sent }, { => "a message after the rollback, once: ${door.told()}" })
+            g3.reply(door, "chat:7", "r7")
+            person_got(mut person, mut got, ["r7"])
+            let s = g3.state()
+            assert one_sync(s) // one sync, the door's or the core's own, not more: {s}
+
+            // a planned restart: the core stopped first, so its last save holds
+            // what the core took (a burst sent as it stops, the review of #1430)
+            // and its newest mark, and the next start is in step with no sync
+            g3.reply(door, "chat:8", "r8")
+            for n in 313..=322 {
+                let _ = fragment.bridge.tests.support.simplex.say(mut person, agent, "p$n")
+                sent.push("p$n")
+            }
+            g3.kill("TERM")
+            assert g3.exited() == 0 // a planned stop ends well: {}
+            g3.drop()
+            let newest = base.must(door.with({ mut s => seq.last(s.saves) }), "its last save")
+            assert newest.start == 3 && newest.mark == door.with({ mut s => s.marks }) // the last save is the stop's, at the newest mark
+            let g4 = start(lab, door, 4)
+            let s = g4.until(os.secs(60), { s => js.at(s, "ready") == js.of(true) && js.at(s, "syncing") == js.of(false) })
+            assert js.at(s, "forcedSyncs") == js.of(0u64) // in step: no sync: {s}
+            fragment.bridge.tests.support.waits(os.secs(60), os.ms(200), { => door.texts() == sent }, { => "nothing lost in the stop: ${door.told()}" })
+            person_got(mut person, mut got, ["r8"])
+            g4.reply(door, "chat:9", "r9")
+            person_got(mut person, mut got, ["r9"])
+            // its save that holds r9 done, before it is superseded: a reply sent
+            // after the newest save a start restores is sent again (never lost,
+            // maybe twice: run 4 of 5 on 11-21 met it here), which is not what
+            // this step tries
+            fragment.bridge.tests.support.waits(os.secs(30), os.ms(200), { => holds_replied(door, "chat:9") }, { => "a save that holds r9 done" })
+
+            // superseded: a newer generation started, this one's save refused, and
+            // it ends
+            door.with({ mut s => s.started = 5 })
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, agent, "p323")
+            sent.push("p323")
+            assert g4.exited() == 1 // a start superseded ends: {}
+            assert door.with({ mut s => s.refused }) >= 1
+            g4.drop()
+            let g5 = start(lab, door, 5)
+            let _ = g5.until(os.secs(60), { s => js.at(s, "ready") == js.of(true) && js.at(s, "syncing") == js.of(false) })
+            fragment.bridge.tests.support.simplex.recovered(mut person, agent, os.secs(180), { => true })
+            fragment.bridge.tests.support.waits(os.secs(60), os.ms(200), { => door.texts() == sent }, { => door.told() })
+            g5.reply(door, "chat:10", "r10")
+            person_got(mut person, mut got, ["r10"])
+            assert got == ["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"] // every reply once, in order
+
+            // its agent's question, as every door words one for its owner's app
+            // (src/questions.json, FIN-747): their app has it whole, and their
+            // answer comes back to the door, once
+            let cases = base.sure((try js.parse(EMBED_QUESTIONS_JSON)), "the questions")
+            let question = base.must(js.at(js.nth(js.at(cases, "cases"), 0), "said").as_str(), "a question")
+            assert question.contains("\n\n(Answer with one of: ") // {question}
+            g5.reply(door, "work:1", question)
+            let asked: Vec<str> = []
+            person_got(mut person, mut asked, [question.clone()])
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, agent, "Mint")
+            sent.push("Mint")
+            fragment.bridge.tests.support.waits(os.secs(60), os.ms(200), { => door.texts() == sent }, { => "its answer, once: ${door.told()}" })
+            assert door.with({ mut s => s.heads.clone() }).all({ h => h.0 != "GET" || !h.2 }) // no GET carried a length
+            g5.drop()
+            person.free()
+            door.ends()
+            std.tasks.Task.join_ok(move serves)
+        }
+        door.free()
+        lab.drop()
+    }
+}
+
+/// Whether a person's burst, or a phone gone offline, stalls a door's
+/// sends (the lab's crash step did, 5 of 5, on 11-20). Two ways, by
+/// `BURST_REPLIES`:
+/// - 0: the person sends `BURST_N` messages `BURST_PACE_MS` apart,
+///   reading its own events the whole time when `BURST_READ=1`, or not
+///   at all until 15 s after the burst (`BURST_READ=0`); then every
+///   delivery receipt is waited for (60 s), and one reply after (120 s);
+/// - `n`: the person's app frozen (`docker pause`: a phone offline) while
+///   its door sends it `n` replies, then back; every reply waited for (10
+///   minutes).
+/// Prints what came, when, and what the door's newest save holds of the
+/// core's sends still waiting. Lower rung: the lab's server and client.
+/// Run by hand, one at a time, e.g. `BURST_REPLIES=150 cargo test -p
+/// fragment-bridge --test door a_burst -- --ignored --nocapture`
+/// (`SIMPLEX_LAB_LOG_AGENT=1` keeps the person's SMP agent's log).
+@tag("docker")
+test "a burst against the real core" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        build_image()
+        let lab = fragment.bridge.tests.support.simplex.Lab.up("burst")
+        let door = FakeDoor.start()
+        scope {
+            let serves = fork { door.serves() }
+            bursts(mut lab, door, says("BURST_N", 40), says("BURST_PACE_MS", 300), says("BURST_READ", 1) == 1, says("BURST_REPLIES", 0))
+            door.ends()
+            std.tasks.Task.join_ok(move serves)
+        }
+        door.free()
+        lab.drop()
+    }
+}
+
+priv fn says(k: str, d: u64) -> u64 needs { bridge.All } {
+    nums.read_u64(os.env(k) ?? "") ?? d
+}
+
+/// Whether the person's app has shown `text`.
+priv fn came(person: fragment.bridge.tests.support.simplex.Api, text: str) -> bool {
+    for e in person.events {
+        if fragment.bridge.tests.support.simplex.tag(e) == "newChatItems" && js.items(js.at(e, "chatItems")).any({ ci => fragment.bridge.tests.support.simplex.deep(ci, ["chatItem", "content", "msgContent", "text"]) == js.of(text) }) {
+            return true
+        }
+    }
+    false
+}
+
+/// What the door's newest save holds of its core's sends still waiting,
+/// and the slowest of their retries (in µs).
+priv fn waiting(lab: fragment.bridge.tests.support.simplex.Lab, door: FakeDoor) -> (i64, str) needs { bridge.All } {
+    let newest = base.must(door.with({ mut s => seq.last(s.saves) }), "a save")
+    let path = paths.join(lab.dir, "burst-agent.db")
+    base.sure((try files.write(path, file_of(newest.bytes, "sx_agent.db"))), "written")
+    let sends = base.sure((try rows_of(path, "SELECT count(*) FROM snd_message_deliveries")[0].get<i64>(0)), "its deliveries")
+    let slow = base.sure((try rows_of(path, "SELECT max(retry_int_slow) FROM snd_messages")[0].get<Option<i64>>(0)), "its retries")
+    (sends, if slow is .Some(us) { "Some($us)" } else { "None" })
+}
+
+/// `ns` as Rust's `{:?}` of a Duration is read: in ms here.
+priv fn took(ns: u64) -> str {
+    "${ns / os.ms(1)} ms"
+}
+
+priv fn bursts(mut lab: fragment.bridge.tests.support.simplex.Lab, door: FakeDoor, n: u64, pace: u64, read: bool, offline: u64) needs { bridge.All } {
+    let g1 = start(lab, door, 1)
+    let _ = g1.until(os.secs(60), { s => js.at(s, "ready") == js.of(true) })
+    let (code, _) = g1.call("POST", "/link", .Some(door.mark()), .None)
+    if code != 202 {
+        fragment.bridge.tests.support.broken<()>("its link: $code")
+    }
+    let s = g1.until(os.secs(60), { s => js.at(s, "phase") == js.text("inviting") })
+    let person = lab.start("person", false)
+    let r = person.cmd("/connect ${base.must(js.at(s, "link").as_str(), "its invitation")}")
+    if fragment.bridge.tests.support.simplex.tag(r) != "sentConfirmation" {
+        fragment.bridge.tests.support.broken<()>(std.json.encode(r))
+    }
+    let _ = g1.until(os.secs(90), { s => js.at(s, "phase") == js.text("linked") })
+    let agent = base.must(fragment.bridge.tests.support.simplex.deep(person.wait(os.secs(90), { e => fragment.bridge.tests.support.simplex.tag(e) == "contactConnected" }), ["contact", "contactId"]).as_i64(), "the door, at the person's")
+    if offline > 0 {
+        let ctr = lab.container("person")
+        let _ = base.sure((try fragment.bridge.tests.support.simplex.docker(["pause", ctr.clone()])), "paused")
+        let t0 = clock.now()
+        for i in 0..offline {
+            g1.reply(door, "chat:o$i", "o$i")
+        }
+        let asked_in = clock.now() - t0
+        let _ = base.sure((try fragment.bridge.tests.support.simplex.docker(["unpause", ctr])), "back")
+        let t1 = clock.now()
+        // bounded: 600 s
+        while !every_one(person, offline) && clock.now() - t1 < os.secs(600) {
+            person.drain(os.ms(500))
+        }
+        let all = every_one(person, offline)
+        let back = clock.now() - t1
+        let (sends, slow) = waiting(lab, door)
+        os.line("OFFLINE replies=$offline: asked in ${took(asked_in)}; every one arrived: $all, ${took(back)} after the phone was back; the door's newest save: $sends sends waiting, slowest retry $slow µs")
+        person.free()
+        g1.drop()
+        return
+    }
+    let t0 = clock.now()
+    for i in 0..n {
+        let _ = fragment.bridge.tests.support.simplex.say(mut person, agent, "b$i")
+        if read {
+            person.drain(os.ms(std.num.max(pace, 1)))
+        } else if pace > 0 {
+            let _ = task.sleep(os.ms(pace))
+        }
+    }
+    let sent_in = clock.now() - t0
+    if !read {
+        let _ = task.sleep(os.secs(15))
+    }
+    let t1 = clock.now()
+    // bounded: 60 s
+    while receipted(person).len() < n && clock.now() - t1 < os.secs(60) {
+        person.drain(os.ms(500))
+    }
+    let (receipts, receipts_in) = (receipted(person).len(), clock.now() - t1)
+    let t2 = clock.now()
+    g1.reply(door, "chat:after", "after")
+    // bounded: 120 s
+    while !came(person, "after") && clock.now() - t2 < os.secs(120) {
+        person.drain(os.ms(500))
+    }
+    let reply = if came(person, "after") { "Some(${took(clock.now() - t2)})" } else { "None" }
+    let (sends, slow) = waiting(lab, door)
+    os.line("BURST n=$n pace=${pace}ms read=$read: sent in ${took(sent_in)}; receipts $receipts/$n in ${took(receipts_in)}; the reply after: $reply; the door's newest save: $sends sends waiting, slowest retry $slow µs")
+    person.free()
+    g1.drop()
+}
+
+/// Whether the person's app has shown every reply sent while it was away.
+priv fn every_one(person: fragment.bridge.tests.support.simplex.Api, offline: u64) -> bool {
+    seq.range(0, offline).all({ i => came(person, "o$i") })
+}
+
+/// Goal (S1): a door carries files both ways, against the real core: a
+/// person's voice message (past what goes inline: over XFTP) is received
+/// by the door's core, given whole to its door (its SHA-256, typed as the
+/// apps record one) and delivered naming it; a reply's file, which its
+/// door holds, reaches the person whole after the reply's text, the reply
+/// done once the core took it. The core's XFTP traffic goes only through
+/// its door's relay (a container on Cloudflare reaches no XFTP server on
+/// 443 itself): the fake door's relay is the lab's XFTP server's one way
+/// in from the door, and it carried more than both files. Lower rung,
+/// labeled so: the lab's SMP and XFTP servers, a fake door's relay (a
+/// byte pipe), not the cell's. Needs the host's ffmpeg.
+@tag("docker")
+test "files against the real core" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        build_image()
+        let lab = fragment.bridge.tests.support.simplex.Lab.up_with("door-files", true)
+        let door = FakeDoor.start()
+        scope {
+            let serves = fork { door.serves() }
+            door.with({ mut s => s.keep = .Some(lab.dir.clone()) })
+            let ip = base.sure((try fragment.bridge.tests.support.simplex.docker(["inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", lab.container("xftp")])), "its address")
+            let to = base.sure((try std.sys.SocketAddr.parse("${base.trimmed(ip)}:443")), "an address")
+            let _ = door.with({ mut s => s.relay_to.insert(fragment.bridge.tests.support.simplex.XFTP_HOST.clone(), to) })
+
+            let g1 = start(lab, door, 1)
+            let _ = g1.until(os.secs(60), { s => js.at(s, "ready") == js.of(true) && js.at(s, "files") == js.of(true) })
+            let (code, _) = g1.call("POST", "/link", .Some(door.mark()), .None)
+            assert code == 202
+            let s = g1.until(os.secs(60), { s => js.at(s, "phase") == js.text("inviting") })
+            let person = lab.start("person", false)
+            let r = person.cmd("/connect ${base.must(js.at(s, "link").as_str(), "its invitation")}")
+            assert fragment.bridge.tests.support.simplex.tag(r) == "sentConfirmation" // {r}
+            let _ = g1.until(os.secs(90), { s => js.at(s, "phase") == js.text("linked") })
+            let agent = base.must(js.at(js.at(person.wait(os.secs(90), { e => fragment.bridge.tests.support.simplex.tag(e) == "contactConnected" }), "contact"), "contactId").as_i64(), "the door, at the person's")
+
+            // the person's voice message, over XFTP (past 255 KB), then a word
+            let name = "memo.m4a"
+            let voice = paths.join(paths.join(lab.db_dir("person"), "files"), name)
+            fragment.bridge.tests.support.simplex.voice_file(voice, 120, true)
+            let bytes = base.sure((try files.read(voice)), "the voice message")
+            assert bytes.len() > 255 * 1024 // past what goes inline: {}
+            let body = js.list([js.obj([
+                ("msgContent", js.obj([("type", js.text("voice")), ("text", js.text("")), ("duration", js.of(120i64))])),
+                ("filePath", js.of("/data/files/$name")),
+            ])])
+            let r = person.cmd("/_send @$agent json ${std.json.encode(body)}")
+            assert fragment.bridge.tests.support.simplex.tag(r) == "newChatItems" // the person's voice message: {r}
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, agent, "after the memo")
+            let t0 = clock.now()
+            fragment.bridge.tests.support.waits(os.secs(180), os.ms(250), { => door.with({ mut s => s.deliveries.len() }) >= 2 }, { => "the voice message and the word after it are delivered: ${door.with({ mut s => std.json.encode(js.list(s.deliveries.clone())) })} ${fragment.bridge.tests.support.simplex.logs(g1.ctr)}" })
+            let (first, second) = door.with({ mut s => (s.deliveries[0].clone(), s.deliveries[1].clone()) })
+            os.line("the voice message delivered in ${(clock.now() - t0) / os.ms(1)} ms: ${std.json.encode(first)}")
+            assert js.at(first, "kind") == js.of("voice")
+            assert js.at(js.at(first, "file"), "sha256") == js.of(sha256_hex(bytes)) // its file whole, named by its SHA-256
+            assert js.at(js.at(first, "file"), "type") == js.of("audio/mp4") && js.at(js.at(first, "file"), "size").as_u64() == .Some(bytes.len()) && js.at(js.at(first, "file"), "name") == js.of(name)
+            assert base.must(door.with({ mut s => s.files.get(sha256_hex(bytes)) }), "its door holds it") == bytes // its door holds it whole
+            assert js.at(second, "text") == js.of("after the memo") // deliveries stay in order: the word after the memo comes after it
+            let up_in = door.with({ mut s => s.relay_down })
+            assert up_in > bytes.len() // the voice message came through the door's relay: {up_in} bytes down
+
+            // a reply's file, which its door holds: after its text, whole
+            let file: Vec<u8> = seq.map(seq.range(0, 400_000), { n => (n % 251).to_u8() })
+            let sha = sha256_hex(file)
+            let _ = door.with({ mut s => s.files.insert(sha.clone(), file.clone()) })
+            let ask = js.obj([
+                ("key", js.text("chat:9")),
+                ("text", js.text("here is the file")),
+                ("files", js.list([js.obj([
+                    ("sha256", js.of(sha)),
+                    ("name", js.text("notes.bin")),
+                    ("type", js.text("application/octet-stream")),
+                    ("size", js.of(file.len())),
+                ])])),
+            ])
+            let t0 = clock.now()
+            // bounded: 120 s
+            loop {
+                let (code, v) = g1.call("POST", "/reply", .Some(door.mark()), .Some(ask.clone()))
+                if code == 200 {
+                    assert v == js.obj([("done", js.yes(true))])
+                    break
+                }
+                assert code == 202 || code == 503 // the reply with a file: {code} {v}
+                if clock.now() - t0 >= os.secs(120) {
+                    fragment.bridge.tests.support.broken<()>("the reply with a file is done: ${std.json.encode(g1.state())}")
+                }
+                let _ = task.sleep(os.ms(200))
+            }
+            assert door.with({ mut s => s.read }) == 1 // its file read from its door once
+            // its file first (the words' wait would take its message's event too)
+            let (content, path) = fragment.bridge.tests.support.simplex.received_file(mut person, paths.join(lab.db_dir("person"), "files"), "file", os.secs(120))
+            let _ = fragment.bridge.tests.support.simplex.received(mut person, os.secs(60), { got => got.any({ t => t == "here is the file" }) })
+            assert fragment.bridge.tests.support.simplex.sha256_of(path) == sha // the reply's file reaches the person whole: {content}
+            let (up, down) = door.with({ mut s => (s.relay_up, s.relay_down) })
+            os.line("the reply's file whole at the person's in ${(clock.now() - t0) / os.ms(1)} ms; the relay carried $up bytes up, $down down")
+            assert up > file.len() // the reply's file went through the door's relay: {up} bytes up
+            let s = g1.until(os.secs(60), { s => js.at(s, "sending") == js.of(0u64) })
+            assert js.at(s, "replies") == js.of(0u64) // nothing waits
+            let left = base.sure((try fragment.bridge.tests.support.simplex.docker(["exec", g1.ctr.clone(), "sh", "-c", "ls -A /data/door/out | wc -l"])), "what is left")
+            assert base.trimmed(left) == "0" // its copy let go once uploaded
+            person.free()
+            g1.drop()
+            door.ends()
+            std.tasks.Task.join_ok(move serves)
+        }
+        door.free()
+        lab.drop()
+    }
+}
+
+/// The platform's handover of juniper's link, as the cell's Computer
+/// object asks it (its screen port, a handover's ticket): its status, its
+/// door's first save and the SHA-256 its answer says.
+priv fn hand_over(c: fragment.bridge.tests.support.simplex.Computer, ticket: std.json.Value, into: str) -> (u16, Vec<u8>, str) needs { bridge.All } {
+    let url = "http://127.0.0.1:${c.port}/simplex/handover?agent=juniper--k3x9"
+    let out = base.sure((try proc.Command.new("curl").args(["-s", "-X", "POST", "-D", "-", "-o"]).arg(into).args(["-H", "content-type: application/json", "--data-binary", std.json.encode(ticket), url]).output()), "curl runs")
+    let head = std.text.from_utf8_lossy(out.stdout).lines()
+    let first = (seq.first(head) ?? "").split(" ")
+    let status = if first.len() > 1 { nums.read_u16(base.trimmed(first[1])) ?? 0 } else { 0 }
+    let sha = ""
+    for l in head {
+        if l.starts_with("x-door-sha256: ") {
+            sha = base.trimmed(base.cut_start(l, "x-door-sha256: "))
+            break
+        }
+    }
+    (status, files.read(into) catch { _ => [] }, sha)
+}
+
+/// The way back, as the cell's Computer object asks it: its ticket, and its
+/// door's newest save (`behind` its door's newest effects or not).
+priv fn hand_back(c: fragment.bridge.tests.support.simplex.Computer, ticket: std.json.Value, save: str, behind: bool) -> (u16, std.json.Value) needs { bridge.All } {
+    let url = "http://127.0.0.1:${c.port}/simplex/back?agent=juniper--k3x9"
+    // named by its SHA-256, as its door names it
+    let kept: Vec<u8> = files.read(save) catch { _ => [] }
+    let sha = sha256_hex(kept)
+    let out = base.sure((try proc.Command.new("curl")
+        .args(["-s", "-X", "POST", "-w", "\n%{http_code}", "-H", "x-door-ticket: ${std.json.encode(ticket)}", "-H", "x-door-behind: ${if behind { "1" } else { "0" }}", "-H", "x-door-sha256: $sha", "--data-binary"])
+        .arg("@$save")
+        .arg(url)
+        .output()), "curl runs")
+    fragment.bridge.tests.support.simplex.curled(std.text.from_utf8_lossy(out.stdout))
+}
+
+priv fn relayed_on(fake: fragment.bridge.tests.support.fake.Fake, chat: str) -> Vec<std.json.Value> {
+    let all = fake.with({ mut w => w.records(chat, "chat") })
+    seq.keep(all, { r => fragment.bridge.tests.support.simplex.deep(r, ["body", "relayed", "via"]) == js.text("simplex") })
+}
+
+/// Goal (D4, Paul's FIN-731: the move carries the data): a computer's
+/// SimpleX link moves into a door with nothing for its owner to do, and
+/// back. Linked on a computer (the bridge's own core and chat), the
+/// owner's message answered; handed over by the platform's ticket: the
+/// computer's core stopped for good, its answer the door's first save,
+/// whose SHA-256 it says; a second handover's ticket refused. The door
+/// restores it: the same contact, linked, with no invitation; the owner's
+/// next message arrives there once, and nothing the computer's chat holds
+/// comes again, though the computer never heard one was taken; refused
+/// while that chat can't say what it holds, or while a message's file is
+/// on the computer alone, its core runs on. The door's
+/// reply reaches the owner's app once. The way back: the
+/// door's planned stop saves last, the computer places that save, takes its
+/// door key back, and its core runs again on it: the owner's next message
+/// is answered in the computer's chat. Method: the real bridge image (the
+/// lab's computer) and the door's real image, SimpleX's real core, a
+/// person's real client, fakes for the platform and the door's object.
+@tag("docker")
+test "a computers link moves into a door and back" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        build_image()
+        fragment.bridge.tests.support.simplex.build_bridge_image()
+        let lab = fragment.bridge.tests.support.simplex.Lab.up_with("door-move", true)
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let door = FakeDoor.start()
+        scope {
+            let work = fork { ground.run() }
+            let serves = fork { door.serves() }
+            let person = lab.start("person", false)
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            fake.with({ mut w =>
+                js.put(mut w.computer, "alwaysOn", js.yes(true))
+                js.put(mut w.computer, "generation", js.of(1i64))
+            })
+            let data = paths.join(lab.dir, "computer-data")
+            let c = fragment.bridge.tests.support.simplex.Computer.start(lab, fake, data)
+            let _ = c.state_until(os.secs(60), "its state", { v => js.at(v, "phase") == js.text("off") })
+            let _ = c.link(fake)
+            let v = c.state_until(os.secs(60), "an invitation", { v => js.at(v, "phase") == js.text("inviting") })
+            let _ = person.cmd("/connect ${base.must(js.at(v, "link").as_str(), "its link")}")
+            let _ = c.state_until(os.secs(90), "linked", { v => js.at(v, "phase") == js.text("linked") })
+            let agent = base.must(js.at(js.at(person.wait(os.secs(60), { e => fragment.bridge.tests.support.simplex.tag(e) == "contactConnected" }), "contact"), "contactId").as_i64(), "the agent, at the person's")
+            let _ = fragment.bridge.tests.support.simplex.received(mut person, os.secs(30), { got => got.any({ t => t.contains("You're linked") }) })
+            fake.until(30_000, "its SimpleX chat", { w => w.made.len() == 1 })
+            let chat = fake.with({ mut w => w.made[0].clone() })
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, agent, "before the move")
+            let _ = fragment.bridge.tests.support.simplex.received(mut person, os.secs(60), { got => got.any({ t => t == "echo: [paul] before the move" }) })
+            assert relayed_on(fake, chat).len() == 1
+
+            // a voice message whose every post is refused, its file received here:
+            // its move waits, refused as busy and saying why (a save carries no
+            // files), and its core, running again, carries it, its file with it
+            // (Codex's last round on #1541)
+            fragment.bridge.tests.support.simplex.voice_file(paths.join(paths.join(lab.db_dir("person"), "files"), "kept.m4a"), 2, false)
+            fake.with({ mut w => w.fail_channel = .Some(("chat", fragment.bridge.limits.POST_TRIES_MAX, false)) })
+            let body = js.list([js.obj([
+                ("msgContent", js.obj([("type", js.text("voice")), ("text", js.text("")), ("duration", js.of(2i64))])),
+                ("filePath", js.text("/data/files/kept.m4a")),
+            ])])
+            let r = person.cmd("/_send @$agent json ${std.json.encode(body)}")
+            assert fragment.bridge.tests.support.simplex.tag(r) == "newChatItems" // the person's voice message: {r}
+            fake.until(300_000, "its every try refused", { w => (w.fail_channel is .Some((_, n, _)) && n == 0) })
+            fake.with({ mut w => w.fail_channel = .None })
+            let waiting_at = paths.join(lab.dir, "waits.sxd")
+            let t0 = clock.now()
+            let said = loop {
+                let (code, body, _) = hand_over(c, fake.ticket("juniper", "handover"), waiting_at)
+                let said = std.text.from_utf8_lossy(body)
+                if code == 409 && said.contains("on this computer alone") {
+                    break said
+                }
+                if code != 409 || clock.now() - t0 >= os.secs(30) {
+                    fragment.bridge.tests.support.broken<()>("busy while its file is here alone: $code ${said}")
+                }
+                let _ = task.sleep(os.ms(500))
+            }
+            fragment.bridge.tests.support.waits(os.secs(30), os.ms(250), { => c.cores() == 1 }, { => "its core runs again: ${said}" })
+            fragment.bridge.tests.support.waits(os.secs(120), os.ms(500), { => relayed_on(fake, chat).len() == 2 }, { => "its core, running again, carries it: ${std.json.encode(js.list(relayed_on(fake, chat)))}" })
+            let carried = relayed_on(fake, chat)[1].clone()
+            assert js.items(js.at(js.at(carried, "body"), "attachments")).len() == 1 // its file with it: {carried}
+
+            // a message its chat took whose every answer was lost: the bridge gives
+            // up on it, its cursor before it and no record of it kept; the chat's
+            // own word (`held`) keeps its door from delivering it again (Codex's
+            // rounds on #1541)
+            fake.with({ mut w => w.lose_relayed = .Some(("chat", fragment.bridge.limits.POST_TRIES_MAX)) })
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, agent, "taken, unheard")
+            fake.until(300_000, "its every try's answer lost", { w => (w.lose_relayed is .Some((_, n)) && n == 0) })
+            fake.with({ mut w => w.lose_relayed = .None })
+            assert relayed_on(fake, chat).len() == 3 // taken once
+
+            // its chat unasked (its `held` answering 503): nothing handed over,
+            // and its core runs again, its link at one end (Codex's rounds on #1541)
+            fake.with({ mut w => w.fail_held = 1 })
+            let unasked = paths.join(lab.dir, "unasked.sxd")
+            let t0 = clock.now()
+            loop {
+                let (code, body, _) = hand_over(c, fake.ticket("juniper", "handover"), unasked)
+                if code == 503 {
+                    break
+                }
+                if code != 409 || clock.now() - t0 >= os.secs(30) {
+                    fragment.bridge.tests.support.broken<()>("refused while its chat answers nothing: $code ${std.text.from_utf8_lossy(body)}")
+                }
+                let _ = task.sleep(os.ms(500))
+            }
+            fragment.bridge.tests.support.waits(os.secs(30), os.ms(250), { => c.cores() == 1 }, { => "its core runs again" })
+
+            // handed over: once its posts are acknowledged (busy until then)
+            fake.with({ mut w =>
+                js.put(mut w.computer, "simplexMoved", js.list([js.text("juniper--k3x9")]))
+                w.view_changed()
+            })
+            let ticket = fake.ticket("juniper", "handover")
+            let first = paths.join(lab.dir, "handover.sxd")
+            let t0 = clock.now()
+            let (bytes, sha) = loop {
+                let (code, bytes, sha) = hand_over(c, fake.ticket("juniper", "handover"), first)
+                if code == 200 {
+                    break (bytes, sha)
+                }
+                if code != 409 || clock.now() - t0 >= os.secs(30) {
+                    fragment.bridge.tests.support.broken<()>("handed over within 30 s: $code ${std.text.from_utf8_lossy(bytes)}")
+                }
+                let _ = task.sleep(os.ms(500))
+            }
+            assert sha256_hex(bytes) == sha // its answer names its save's SHA-256
+            assert js.at(js.at(kept_of(bytes), "link"), "phase") == js.of("linked")
+            // its chat database names each message's sender as its posts did: the
+            // post id a handover asks of (`save::received_past`) is the one posted
+            let ids = sent_ids_in(bytes, lab.dir)
+            let posted: Vec<str> = fake.with({ mut w => w.fragments.at(chat).channels.at("chat").ids.keys() })
+            assert !ids.is_empty() && ids.all({ id => seq.has(posted, fragment.bridge.records.relayed_id("juniper--k3x9", id)) }) // {ids:?} posted as {posted:?}
+            let again = paths.join(lab.dir, "again.sxd")
+            let (code, _, _) = hand_over(c, ticket, again)
+            assert code == 409 // another handover's ticket, once moved
+            fragment.bridge.tests.support.waits(os.secs(10), os.ms(100), { => c.cores() == 0 }, { => "its core stopped" })
+
+            // the door restores it as its first save
+            door.with({ mut s =>
+                s.keep = .Some(lab.dir.clone())
+                s.saves.push(Kept { start: 0, life: 0, seq: 1, mark: 0, bytes: bytes.clone() })
+            })
+            let g1 = start(lab, door, 1)
+            let s = g1.until(os.secs(90), { s => js.at(s, "ready") == js.of(true) && js.at(s, "phase") == js.text("linked") })
+            assert js.at(s, "name") == js.of("person") // the same contact, with no invitation: {s}
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, agent, "after the move")
+            fragment.bridge.tests.support.waits(os.secs(60), os.ms(200), { => door.texts() == ["after the move"] }, { => "the owner's next message at the door, and nothing again: ${door.told()}" })
+            let got: Vec<str> = []
+            g1.reply(door, "chat:1", "from the door")
+            person_got(mut person, mut got, ["from the door"])
+            assert relayed_on(fake, chat).len() == 3 // nothing more on the computer's chat
+            assert c.cores() == 0 // the computer's core never ran beside the door's
+            assert seq.keep(door.with({ mut s => s.delivered.clone() }), { one => one.1 == "after the move" }).len() == 1 // delivered once
+
+            // the way back: the door's planned stop saves last; the computer places it
+            let saves = door.with({ mut s => s.saves.len() })
+            g1.kill("TERM")
+            assert g1.exited() == 0 // a planned stop
+            let newest = base.must(door.with({ mut s => seq.last(s.saves) }), "its last save")
+            let behind = newest.mark < door.with({ mut s => s.marks })
+            assert door.with({ mut s => s.saves.len() }) > saves // its last save taken
+            let newest_at = paths.join(lab.dir, "newest.sxd")
+            base.sure((try files.write(newest_at, newest.bytes)), "written")
+            fake.with({ mut w =>
+                js.put(mut w.computer, "simplexMoved", js.list([]))
+                w.view_changed()
+            })
+            let (code, v) = hand_back(c, fake.ticket("juniper", "back"), newest_at, behind)
+            assert code == 200 // {v}
+            assert fake.with({ mut w => w.doors.contains("juniper--k3x9") }) // its door key taken back
+            let _ = c.state_until(os.secs(90), "running again", { v => js.at(v, "running") == js.of(true) && js.at(v, "phase") == js.text("linked") })
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, agent, "after the way back")
+            let _ = fragment.bridge.tests.support.simplex.received(mut person, os.secs(90), { got => got.any({ t => t == "echo: [paul] after the way back" }) })
+            assert relayed_on(fake, chat).len() == 4 // on the computer's chat again, nothing twice
+            os.line("moved and back: the door's save ${bytes.len()} bytes, behind $behind")
+            g1.drop()
+            person.free()
+            c.drop()
+            fake.free()
+            ground.end()
+            door.ends()
+            std.tasks.Task.join_ok(move work)
+            std.tasks.Task.join_ok(move serves)
+        }
+        ground.free()
+        door.free()
+        lab.drop()
+    }
+}
+
+/// Goal (D4, Paul's FIN-731 and his answer of 11-24: offered, never kept
+/// for them): an owner's SimpleX chat with their old finite.computer agent,
+/// staged on their computer by that move and never kept there, moves into a
+/// door as staged. Its handover is the computer's read of it (as its own
+/// adoption reads one, the old agent's core alone on it), its answer a save
+/// whose state holds that read and an unbound link; the computer offers it
+/// no more. Kept at its owner's word (its connector's connect `keep`), the
+/// door adopts it as it restores: their contact bound, no code to scan, and
+/// their app told it moved; what the phone sent while it moved arrives
+/// once, nothing from before it; and the door's reply reaches the phone.
+/// Method: the old core (v7.0.2) as finite.computer ran it, the lab's
+/// computer, the door's real image, fakes for the platform and the door's
+/// object.
+@tag("docker")
+test "a staged chat moves into a door and is kept" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        build_image()
+        fragment.bridge.tests.support.simplex.build_bridge_image()
+        let lab = fragment.bridge.tests.support.simplex.Lab.up("door-staged")
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let door = FakeDoor.start()
+        scope {
+            let work = fork { ground.run() }
+            let serves = fork { door.serves() }
+            let person = lab.start("phone", false)
+            let friend = lab.start("friend", false)
+            let old = lab.start_old("old")
+            let a = old.cmd("/address")
+            let address = base.must(either(js.at(js.at(a, "connLinkContact"), "connShortLink"), js.at(js.at(a, "connLinkContact"), "connFullLink")), "its address")
+            assert fragment.bridge.tests.support.simplex.tag(old.cmd("/auto_accept on")) == "userContactLinkUpdated"
+            // each connects, the person first
+            let _ = person.cmd("/c $address")
+            let at_person = base.must(js.at(js.at(person.wait(os.secs(90), { e => fragment.bridge.tests.support.simplex.tag(e) == "contactConnected" }), "contact"), "contactId").as_i64(), "the old agent, at theirs")
+            let _ = friend.cmd("/c $address")
+            let _ = base.must(js.at(js.at(friend.wait(os.secs(90), { e => fragment.bridge.tests.support.simplex.tag(e) == "contactConnected" }), "contact"), "contactId").as_i64(), "the old agent, at theirs")
+            let owner = base.must(js.at(js.at(old.wait(os.secs(60), { e => fragment.bridge.tests.support.simplex.tag(e) == "contactConnected" && js.at(js.at(js.at(e, "contact"), "profile"), "displayName") == js.text("phone") }), "contact"), "contactId").as_i64(), "the owner, at the old agent's")
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, at_person, "before the move")
+            let _ = old.wait(os.secs(30), { e => fragment.bridge.tests.support.simplex.tag(e) == "newChatItems" && std.json.encode(e).contains("before the move") })
+            old.free()
+            lab.stop("old")
+            let olddir = lab.db_dir("old")
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, at_person, "while moving")
+            let owner_json = paths.join(lab.dir, "owner.json")
+            base.sure((try files.write_text(owner_json, "{\"contact\":$owner}")), "written")
+            let zip = fragment.bridge.tests.support.simplex.stage_zip(lab.dir, [(fragment.bridge.simplex.stage.CHAT, paths.join(olddir, "identity_chat.db")), (fragment.bridge.simplex.stage.AGENT, paths.join(olddir, "identity_agent.db")), (fragment.bridge.simplex.stage.OWNER, owner_json)])
+
+            // staged on its new agent's computer, as finite.computer's move left it
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let _ = fake.chat_named("juniper-chat--h6j7", ["juniper"])
+            fake.with({ mut w =>
+                js.put(mut w.computer, "alwaysOn", js.yes(true))
+                js.put(mut w.computer, "generation", js.of(1i64))
+                let _ = w.stages.insert("old1.p1.1", ("juniper--k3x9", zip.clone()))
+            })
+            let data = paths.join(lab.dir, "computer-data")
+            let smp = "BRIDGE_SIMPLEX_SMP=${lab.server}"
+            let c = fragment.bridge.tests.support.simplex.Computer.start_with(lab, fake, data, ["-e", smp])
+            let _ = c.state_until(os.secs(60), "its state", { v => js.at(v, "phase") == js.text("off") })
+            fragment.bridge.tests.support.simplex.move_routine(fake, "juniper", "old1.p1.1")
+            let _ = c.state_until(os.secs(60), "staged", { v => js.at(v, "staged") == js.of(true) })
+
+            // handed over as staged: its read in its save, its link unbound
+            fake.with({ mut w =>
+                js.put(mut w.computer, "simplexMoved", js.list([js.text("juniper--k3x9")]))
+                w.view_changed()
+            })
+            let (code, bytes, sha) = hand_over(c, fake.ticket("juniper", "handover"), paths.join(lab.dir, "staged.sxd"))
+            assert code == 200 // {}
+            assert sha256_hex(bytes) == sha
+            let kept = kept_of(bytes)
+            assert js.at(js.at(kept, "link"), "phase") == js.of("off") && js.at(js.at(kept, "adopt"), "owner").as_i64() == .Some(owner) // {kept}
+            assert js.items(js.at(js.at(kept, "adopt"), "leftovers")).any({ x => js.at(x, "contact").as_i64().is_some() }) // the friend, to let go: {kept}
+            let _ = c.state_until(os.secs(10), "offered here no more", { v => js.at(v, "staged") != js.of(true) })
+            assert c.cores() == 0
+
+            // kept at its owner's word: the door adopts it as it restores
+            door.with({ mut s =>
+                s.keep = .Some(lab.dir.clone())
+                s.saves.push(Kept { start: 0, life: 0, seq: 1, mark: 0, bytes: bytes.clone() })
+            })
+            let g1 = start(lab, door, 1)
+            let s = g1.until(os.secs(120), { s => js.at(s, "ready") == js.of(true) && js.at(s, "phase") == js.text("linked") })
+            assert js.at(s, "name") == js.of("phone") // its owner's contact, with no code to scan: {s}
+            fragment.bridge.tests.support.simplex.phone_got(mut person, "Hi, it's Juniper. I've moved to my new home: write to me here, as before.", os.secs(90))
+            fragment.bridge.tests.support.waits(os.secs(60), os.ms(200), { => seq.has(door.texts(), "while moving") }, { => "what the phone sent while it moved: ${door.told()}" })
+            let _ = fragment.bridge.tests.support.simplex.say(mut person, at_person, "after the move")
+            fragment.bridge.tests.support.waits(os.secs(60), os.ms(200), { => door.texts() == ["while moving", "after the move"] }, { => "each once, nothing from before the move: ${door.told()}" })
+            let got: Vec<str> = []
+            g1.reply(door, "chat:1", "from the door")
+            person_got(mut person, mut got, ["from the door"])
+            os.line("a staged chat moved and kept: its save ${bytes.len()} bytes")
+            g1.drop()
+            friend.free()
+            person.free()
+            c.drop()
+            fake.free()
+            ground.end()
+            door.ends()
+            std.tasks.Task.join_ok(move work)
+            std.tasks.Task.join_ok(move serves)
+        }
+        ground.free()
+        door.free()
+        lab.drop()
+    }
+}

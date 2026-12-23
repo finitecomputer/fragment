@@ -1,0 +1,251 @@
+namespace fragment.core.computer.notices
+
+priv fn went_back(c: fragment.core.computer.testing.Computer) -> Option<fragment.proto.computer.ComputerNotice> {
+    fragment.core.computer.notices.notices(c.life, c.saves, c.images, fragment.core.computer.lifecycle.event.Rules.default()).find({ n => (n is .WentBack { .. }) })
+}
+
+/// Goal (told afterwards, once): a start that went back in time is told
+/// to its owner, with what it went back to (which save, when it was
+/// taken) and why (a crash, an unsaved stop, a restart's failed save, a
+/// save that would not restore); while it is asleep after the loss, the
+/// same notice says it will. Once they say they saw it, it is told no
+/// more, nor is any loss before it, whatever starts follow; a loss not
+/// told is refused; seeing it twice is the same. It survives a restart
+/// of the Durable Object. Method: one computer's history.
+test "its owner is told once what a start went back to" {
+    let rules = fragment.core.computer.lifecycle.event.Rules.default()
+    let c = fragment.core.computer.testing.Computer.new()
+    c.wake()
+    c.sleep(.Some("b1"))
+    let saved_at = c.saves.current().map({ move s => s.at_ms })
+    let r = c.wake()
+    assert went_back(c) == .None // a wake from its sleep's save went back nowhere
+    // a message for its agent, then a crash before any turn took it up:
+    // it comes back from b1, and nothing ran on it since (`unchanged`)
+    c.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Record })
+    let g = r.generation
+    let s = c.apply(fragment.core.computer.lifecycle.event.Event.Exited { generation: g, no_room: false })
+    let crashed_at = c.now
+    let s = c.owed(s)
+    let .Some(.Start { generation }) = (s.actions.find({ a => (a is .Start { .. }) })) else { return base.broken("${shape.text(s.actions)}") }
+    let pending = fragment.proto.computer.ComputerNotice.WentBack { life: g, cause: fragment.proto.computer.LossCause.Crash, ended_at: .Some(crashed_at), pending: true, save: .Some(1), saved_at, at: .None, unchanged: true, too_big: false }
+    assert went_back(c) == .Some(pending) // starting again: it goes back to b1
+    let r = c.come_up(generation)
+    let told = fragment.proto.computer.ComputerNotice.WentBack { life: g, cause: fragment.proto.computer.LossCause.Crash, ended_at: .Some(crashed_at), pending: false, save: .Some(1), saved_at, at: .Some(r.at), unchanged: true, too_big: false }
+    assert went_back(c) == .Some(told.clone())
+    // a sleep that saves, and a wake from it: the loss is still told
+    c.sleep(.Some("b2"))
+    c.wake()
+    assert went_back(c) == .Some(told) // told until seen, whatever starts follow
+    assert !c.saves.saw(g + 7) && !c.saves.saw(0) // no notice of those was ever told
+    assert c.saves.saw(g - 1) && went_back(c).is_some() // an older notice seen hides only itself
+    assert c.saves.saw(g) && c.saves.saw(g) // seen, and again the same
+    assert went_back(c) == .None
+    // a turn, then an unsaved stop: pending while asleep, then told as
+    // it comes up
+    let g = c.life.generation()
+    c.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    c.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    c.sleep(.None)
+    let pending = base.must(went_back(c), "it is told")
+    assert (pending is .WentBack { life, cause: .Unsaved, pending: true, save: .Some(2), .. } && life == g) // {pending:?}
+    // seen while pending: the start after it tells it no more
+    assert c.saves.saw(g)
+    c.wake()
+    assert went_back(c) == .None // seen as it was pending
+    // a save that will not restore: the start falls back, told as such
+    c.sleep(.Some("b3"))
+    let s = c.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Owner })
+    let .Some(.Start { generation }) = s.actions.get_view(0) else { return base.broken("${shape.text(s.actions)}") }
+    assert c.saves.unusable("b3")
+    let s = c.apply(fragment.core.computer.lifecycle.event.Event.RestoreFailed { generation, why: "corrupt", older: true })
+    let s = c.owed(s)
+    let .Some(.Start { generation }) = s.actions.get_view(0) else { return base.broken("${shape.text(s.actions)}") }
+    let r = c.come_up(generation)
+    assert r.rollback
+    let n = base.must(went_back(c), "it is told")
+    assert (n is .WentBack { cause: .Unusable, save: .Some(2), pending: false, .. }) // {n:?}
+    // what it knows survives a restart of its Durable Object
+    let back: fragment.core.computer.saves.Saves = shape.decode(shape.text(c.saves))?
+    assert back == c.saves
+    assert fragment.core.computer.notices.notices(c.life, back, c.images, rules) == fragment.core.computer.notices.notices(c.life, c.saves, c.images, rules)
+    // a record stored before notices reads as none told
+    let v = shape.of(c.saves)
+    for k in ["wentBack", "seen", "fresh"] {
+        let _ = js.drop(mut v, k)
+    }
+    let older: fragment.core.computer.saves.Saves = shape.read(v)?
+    assert older.went_back().is_none() && !older.fresh()
+}
+
+/// Goal (Paul, 2026-10-23: "if the user had no activity between last
+/// good save and stop I don't know if we even need the notice at all"):
+/// a stop that lost nothing tells its owner nothing. Something done on
+/// the lost life after the save it goes back to (a keepalive or a port
+/// tab opened or closed, a record or a join woke it, even as that save
+/// was taken): told, pending and once it came up. Nothing done since
+/// (its turns ended and were saved; a keepalive only stayed counted
+/// open, as the preview's did for 14 hours): nothing told, nor to see,
+/// while its guest still reads a rollback and it is counted. A loss
+/// told before and unseen stays told. Replay: a late report changes
+/// nothing. Restart: an end, or a lifecycle, stored before this was
+/// kept is told as any loss. Method: one computer's lives, `notices`
+/// read after each step.
+test "a stop that lost nothing tells nothing" {
+    let rules = fragment.core.computer.lifecycle.event.Rules.default()
+    let c = fragment.core.computer.testing.Computer.new()
+    c.wake()
+    c.sleep(.Some("b1"))
+    // a turn, its end saved, then only a wake that brings no work (a
+    // port tab's), its owner's port tab open since before that save and
+    // unused: its exit loses nothing, and is a sleep (an open tab holds
+    // nothing: only its use)
+    let g = c.wake().generation
+    c.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Tab })
+    c.turn_saved("b2")
+    c.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Tab })
+    let next = c.crash()
+    assert went_back(c) == .None // it starts again from b2, which holds all it did
+    assert !c.saves.saw(g) // nothing told, so nothing to see
+    let r = c.come_up(next)
+    assert (r.save, r.after, r.rollback, c.saves.rollbacks()) == (.Some("b2"), .Some(fragment.proto.computer.LifeEnd.Sleep), false, 0) // a sleep, no rollback: {r:?}
+    assert (went_back(c), c.saves.went_back()) == (.None, .None)
+    let before = (c.life.clone(), c.saves.clone())
+    assert c.apply(fragment.core.computer.lifecycle.event.Event.Exited { generation: g, no_room: false }).actions.is_empty() && (c.life.clone(), c.saves.clone()) == before // the crash's report again changes nothing
+    // the preview's (2026-10-23): a keepalive counted open across its
+    // busy saves and nothing else; save b3 works, and the next one's
+    // backup fails as its container goes
+    let g = c.life.generation()
+    c.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    c.now += fragment.core.computer.limits.SAVE_EVERY_MS
+    assert seq.last(c.apply(fragment.core.computer.lifecycle.event.Event.Alarm).actions) == .Some(fragment.core.computer.lifecycle.event.Action.Hold { generation: g }) // busy: saved on its timer
+    c.saved_as("b3")
+    c.now += fragment.core.computer.limits.SAVE_EVERY_MS
+    assert seq.last(c.apply(fragment.core.computer.lifecycle.event.Event.Alarm).actions) == .Some(fragment.core.computer.lifecycle.event.Action.Hold { generation: g })
+    let (_, _, n) = fragment.core.computer.testing.save_asked(c.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }))
+    let next = c.crash()
+    assert c.apply(fragment.core.computer.lifecycle.event.Event.SaveFailed { generation: g, seq: n, why: "backup: sandbox-shim returned truncated control data" }).actions.is_empty()
+    assert went_back(c) == .None // nothing was done since b3
+    let r = c.come_up(next)
+    assert (r.save, r.rollback, went_back(c)) == (.Some("b3"), true, .None)
+    // a life with no save of its own, nothing done: back to the save it came up from
+    let next = c.crash()
+    assert went_back(c) == .None // back to b3, which it came up from
+    c.come_up(next)
+    assert went_back(c) == .None
+    // invalid for quiet: a message after its save, told
+    let g = c.life.generation()
+    c.turn_saved("b4")
+    c.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Record })
+    let next = c.crash()
+    let pending = base.must(went_back(c), "it is told")
+    assert (pending is .WentBack { life, cause: .Crash, pending: true, save: .Some(4), .. } && life == g) // {pending:?}
+    c.come_up(next)
+    let told = base.must(went_back(c), "it is told")
+    assert (told is .WentBack { life, pending: false, save: .Some(4), .. } && life == g) // {told:?}
+    // a quiet stop after it (idle and saved: a sleep): the loss told
+    // before, unseen, is still told
+    c.turn_saved("b5")
+    let next = c.crash()
+    assert went_back(c) == .Some(told.clone()) // asleep after a stop that lost nothing
+    c.come_up(next)
+    assert went_back(c) == .Some(told) // and once it came up
+    assert c.saves.saw(g) && went_back(c).is_none() && !c.saves.saw(g + 1) // seen; the quiet one never told
+    // a keepalive that closed as its save was taken: its end may not be in it
+    let g = c.life.generation()
+    c.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    c.now += fragment.core.computer.limits.SAVE_EVERY_MS
+    assert seq.last(c.apply(fragment.core.computer.lifecycle.event.Event.Alarm).actions) == .Some(fragment.core.computer.lifecycle.event.Action.Hold { generation: g })
+    c.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    c.saved_as("b6")
+    let next = c.crash()
+    assert (went_back(c) is .Some(.WentBack { life, save: .Some(6), .. }) && life == g) // {:?}
+    // a tab, or a join, on a life with no save of its own: told, as
+    // nothing changed (nothing ran on it that may change its files); a
+    // tab its person used: told as a change lost
+    let tab_used = [fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Tab }, fragment.core.computer.lifecycle.event.Event.TabUsed]
+    assert c.saves.saw(g)
+    c.come_up(next)
+    for (work, still) in [(tab_used[..1], true), ([fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Joined }][..], true), (tab_used[..], false)] {
+        let g = c.life.generation()
+        for e in work {
+            c.apply(e.clone())
+        }
+        next = c.crash()
+        assert (went_back(c) is .Some(.WentBack { life, save: .Some(6), pending: true, unchanged, .. }) && life == g && unchanged == still) // {work:?}: {:?}
+        c.come_up(next)
+        assert (went_back(c) is .Some(.WentBack { life, pending: false, unchanged, .. }) && life == g && unchanged == still) // told the same once it came up, {work:?}: {:?}
+        assert c.saves.saw(g)
+    }
+    let next = c.crash()
+    // a sleep that slept unsaved, nothing done since its save: nothing
+    c.come_up(next)
+    c.sleep(.None)
+    assert went_back(c) == .None // slept unsaved, back to b6, which it came up from
+    assert c.wake().rollback && went_back(c).is_none()
+    // restart: an end stored before `quiet` was kept is told (a crash:
+    // a keepalive open since before its save, a busy save's)
+    let g = c.life.generation()
+    c.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    c.now += fragment.core.computer.limits.SAVE_EVERY_MS
+    assert seq.last(c.apply(fragment.core.computer.lifecycle.event.Event.Alarm).actions) == .Some(fragment.core.computer.lifecycle.event.Action.Hold { generation: g })
+    c.saved_as("b7")
+    let next = c.crash()
+    assert went_back(c) == .None
+    let v = shape.of(c.saves)
+    let ended = js.at(v, "ended")
+    let _ = js.drop(mut ended, "quiet")
+    js.put(mut v, "ended", ended)
+    let older: fragment.core.computer.saves.Saves = shape.read(v)?
+    assert fragment.core.computer.notices.notices(c.life, older, c.images, rules).any({ n => (n is .WentBack { pending: true, .. }) }) // told as any loss
+    let back: fragment.core.computer.saves.Saves = shape.decode(shape.text(c.saves))?
+    assert fragment.core.computer.notices.notices(c.life, back, c.images, rules) == fragment.core.computer.notices.notices(c.life, c.saves, c.images, rules) // the same after its Durable Object restarts
+    // and a lifecycle stored before its work was kept counts none kept,
+    // even after a save of its own
+    assert c.come_up(next).rollback
+    let g = c.life.generation()
+    let v = shape.of(c.life)
+    let _ = js.drop(mut v, "worked_ms")
+    let _ = js.drop(mut v, "kept_ms")
+    c.life = shape.read(v)?
+    c.turn_saved("b8")
+    c.crash()
+    assert (went_back(c) is .Some(.WentBack { life, save: .Some(8), .. }) && life == g) // {:?}
+}
+
+/// Valid: an https page or a mailto address. Invalid: anything a link
+/// should not be, or too long.
+test "a support link is a page or an address" {
+    for ok in ["https://help.example.dev", "https://example.dev/support?from=computer", "mailto:help@example.dev"] {
+        assert support_url_ok(ok) // {ok}
+    }
+    for bad in ["", "http://example.dev", "https://", "javascript:alert(1)", "mailto:nobody", "https://a b", "https://a\"b", "https://a<b", "https://é.dev"] {
+        assert !support_url_ok(bad) // {bad:?}
+    }
+    assert support_url_ok("https://${std.text.repeat("a", SUPPORT_URL_MAX_BYTES - 8)}")
+    assert !support_url_ok("https://${std.text.repeat("a", SUPPORT_URL_MAX_BYTES - 7)}")
+}
+
+/// Goal: won't wake is told, with its why, and goes once its owner's
+/// restart starts it.
+test "its owner is told it wont wake until a restart" {
+    let rules = fragment.core.computer.lifecycle.event.Rules.default()
+    let c = fragment.core.computer.testing.Computer.new()
+    let s = c.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Owner })
+    let .Some(.Start { generation }) = s.actions.get_view(0) else { return base.broken("${shape.text(s.actions)}") }
+    for _ in 0..fragment.core.computer.limits.STARTS_FAILED_MAX {
+        let s = c.apply(fragment.core.computer.lifecycle.event.Event.StartFailed { generation, why: "the image would not pull" })
+        if s.alarm_ms is .Some(at) {
+            c.now = at
+            let s = c.apply(fragment.core.computer.lifecycle.event.Event.Alarm)
+            let .Some(.Start { generation: next }) = s.actions.get_view(0) else { return base.broken("${shape.text(s.actions)}") }
+            generation = next
+        }
+    }
+    assert fragment.core.computer.notices.notices(c.life, c.saves, c.images, rules) == [fragment.proto.computer.ComputerNotice.WontWake { why: "the image would not pull" }]
+    let s = c.apply(fragment.core.computer.lifecycle.event.Event.Restart { generation })
+    assert fragment.core.computer.notices.notices(c.life, c.saves, c.images, rules).is_empty() && c.life.starting(c.now) // starting again, its start owed
+    let s = c.owed(s)
+    assert (s.actions.get_view(0) is .Some(.Start { .. })) // {s:?}
+    assert fragment.core.computer.notices.notices(c.life, c.saves, c.images, rules).is_empty() // starting again
+}

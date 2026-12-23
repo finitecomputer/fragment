@@ -1,0 +1,462 @@
+/// What a fixture must be, all of it looked at offline.
+namespace fragment.bench_memory.fixture
+
+priv fn puts(files: sorted.Map<str, str>) -> Vec<FileOp> {
+    files.pairs().map({ pair => FileOp.Put { path: pair.0.clone(), text: pair.1.clone() } })
+}
+
+/// Refuses, with `what`, a pattern that is none.
+priv fn compiles(pattern: str, what: str) fails { base.Oops } {
+    let _ = fragment.formats.regex.Regex.new(pattern) catch { e => fail base.within(e, what) }
+}
+
+pub fn Fixture.validate(me: Fixture) fails { base.Oops } {
+    if me.brains.is_empty() { fail base.oops("fixture must contain at least one Brain") }
+    if me.cases.is_empty() { fail base.oops("fixture must contain at least one eval case") }
+    if !is_valid_date(me.meta.as_of_date) { fail base.oops("world.json as_of_date '${me.meta.as_of_date}' is not a valid calendar YYYY-MM-DD date") }
+
+    let principal_ids = sorted.Set.of(me.meta.principals.map({ p => p.id.clone() }))
+    if !principal_ids.contains("owner") { fail base.oops("world.json must declare 'owner' principal") }
+    if !principal_ids.contains("board-owner") { fail base.oops("world.json must declare separate 'board-owner' principal for restricted Brain") }
+    for eb in me.meta.editable_brains {
+        let b = me.brains.get_view(eb) ?? fail base.oops("world.json editable_brains names unknown brain '$eb'")
+        if b.restricted { fail base.oops("world.json editable_brains cannot include restricted brain '$eb'") }
+    }
+    for (child, pin) in me.meta.meta_brain_pins.entries_view() {
+        if !me.brains.contains(child) { fail base.oops("world.json meta_brain_pins names unknown brain '$child'") }
+        if !seq.has(["commit1", "commit2", "commit3", "head"], pin.clone()) { fail base.oops("world.json meta_brain_pins[$child] must be commit1|commit2|commit3|head, got '$pin'") }
+    }
+
+    if !me.meta.meta_brain_pins.is_empty() {
+        for (name, b) in me.brains.entries_view() {
+            if b.is_meta {
+                if !(b.commit2.is_empty() && b.commit2_deletes.is_empty() && b.commit3.is_empty()) { fail base.oops("deferred Meta-Brain '$name' (world.json meta_brain_pins non-empty) cannot also have commit2/commit3 timeline entries") }
+            }
+        }
+    }
+
+    // Validate Session Archive entries offline against Fragment's real session-archive/1 & search contracts.
+    let session_keys: sorted.Set<str> = sorted.Set.new()
+    for s in me.sessions {
+        let norm = s.clone().normalized()
+        let (entry, bytes) = norm.filed() catch { e => fail base.oops("invalid Session Archive entry ${s.id}: $e") }
+        if !session_keys.insert(entry.key.clone()) { fail base.oops("duplicate Session Archive key '${entry.key}'") }
+        let path = fragment.core.session.session_path(entry.key)
+        let sha = fragment.core.blob.sha256_hex(bytes)
+        let indexed = fragment.core.session_search.upsert_of(path, sha, norm)
+        if !(indexed.left == 0) { fail base.oops("Session Archive ${entry.key} truncated ${indexed.left} turns during search indexing (upsert_of.left != 0)") }
+        fragment.core.searchable.check(indexed.upsert) catch { e => fail base.oops("Session Archive ${entry.key} failed searchable::check: $e") }
+    }
+
+    let chat_ids = sorted.Set.of(me.chats.map({ c => c.id.clone() }))
+    if !(chat_ids.len() == me.chats.len()) { fail base.oops("duplicate chat id in chats.json") }
+    for chat in me.chats {
+        let parts = sorted.Set.of(chat.participants.clone())
+        for p in parts.items_view() {
+            if !principal_ids.contains(p) { fail base.oops("chat ${chat.id} lists undeclared participant '$p'") }
+        }
+        for msg in chat.messages {
+            if !principal_ids.contains(msg.author) { fail base.oops("chat ${chat.id} message references undeclared author '${msg.author}'") }
+            if !parts.contains(msg.author) { fail base.oops("chat ${chat.id} author '${msg.author}' is missing from chat.participants (would fail with 403 mid-seed)") }
+            if !is_valid_utc_timestamp(msg.at) { fail base.oops("chat ${chat.id} message by '${msg.author}' has invalid UTC ISO-8601 timestamp '${msg.at}' (expected YYYY-MM-DDTHH:MM:SSZ)") }
+            if !(msg.at[..10] <= me.meta.as_of_date) { fail base.oops("chat ${chat.id} message by '${msg.author}' timestamp '${msg.at}' is after world as_of_date '${me.meta.as_of_date}'") }
+        }
+    }
+
+    // Validate `world.json: commit_dates` strictly (no unknown keys, valid UTC timestamps,
+    // required for every commit2/commit3, and commit3 > commit2).
+    for (k, v) in me.meta.commit_dates.entries_view() {
+        let (brain_name, rev) = base.split_once(k, ":") ?? fail base.oops("world.json commit_dates key '$k' must be '<brain>:commit2' or '<brain>:commit3'")
+        let brain = me.brains.get_view(brain_name) ?? fail base.oops("world.json commit_dates references unknown brain '$brain_name'")
+        match rev {
+            "commit2" => if !(!brain.commit2.is_empty() || !brain.commit2_deletes.is_empty()) { fail base.oops("world.json commit_dates specifies '$k', but brain '$brain_name' has no commit2 changes") },
+            "commit3" => if brain.commit3.is_empty() { fail base.oops("world.json commit_dates specifies '$k', but brain '$brain_name' has no commit3 changes") },
+            _ => fail base.oops("world.json commit_dates key '$k' has invalid revision '$rev' (expected commit2 or commit3)"),
+        }
+        if !is_valid_utc_timestamp(v) { fail base.oops("world.json commit_dates['$k'] has invalid UTC ISO-8601 timestamp '$v' (expected YYYY-MM-DDTHH:MM:SSZ)") }
+        if !(v[..10] <= me.meta.as_of_date) { fail base.oops("world.json commit_dates['$k'] ($v) is after world as_of_date (${me.meta.as_of_date})") }
+    }
+    for (name, brain) in me.brains.entries_view() {
+        let has_c2 = !brain.commit2.is_empty() || !brain.commit2_deletes.is_empty()
+        let has_c3 = !brain.commit3.is_empty()
+        if has_c2 {
+            if !me.meta.commit_dates.contains("$name:commit2") { fail base.oops("world.json commit_dates missing required timestamp for '$name:commit2'") }
+        }
+        if has_c3 {
+            let c3_ts = me.meta.commit_dates.get_view("$name:commit3") ?? fail base.oops("world.json commit_dates missing required timestamp for '$name:commit3'")
+            if me.meta.commit_dates.get_view("$name:commit2") is .Some(c2_ts) {
+                if !(c3_ts > c2_ts) { fail base.oops("world.json commit_dates['$name:commit3'] ($c3_ts) must be strictly after commit2 ($c2_ts)") }
+            }
+        }
+    }
+
+    // Verify Brain template layout, batch limits, and Meta-Brain source integrity.
+    for (_, brain) in me.brains.entries_view() {
+        if !(!brain.commit1.contains("AGENTS.md") && !brain.commit2.contains("AGENTS.md")) { fail base.oops("brain ${brain.name} must NOT contain a root AGENTS.md (it shadows Fragment's platform Brain guide)") }
+        if !brain.commit1.contains("${brain.wiki_root}/index.md") { fail base.oops("brain ${brain.name} missing ${brain.wiki_root}/index.md") }
+        if !brain.commit1.contains("${brain.wiki_root}/log.md") { fail base.oops("brain ${brain.name} missing ${brain.wiki_root}/log.md") }
+
+        for fb_path in brain.commit1_fallback.keys() {
+            if !brain.is_meta { fail base.oops("non-meta brain ${brain.name} should not define commit1-fallback file '$fb_path'") }
+            if !brain.commit1.contains(fb_path) { fail base.oops("brain ${brain.name} commit1-fallback file '$fb_path' does not match any path in commit1/") }
+        }
+
+        // Verify batching never exceeds Fragment limits using the exact seed request builder
+        // and shared 13-digit seed_id / commit messages (including generated Meta-Brain citations!).
+        let (c1_map, ablated_meta_map): (sorted.Map<str, str>, Option<sorted.Map<str, str>>) = if brain.is_meta {
+            let placeholder_names: sorted.Map<str, str> = sorted.Map.of(me.brains.keys().map({ k => (k.clone(), "$k-ffffffff") }))
+            let placeholder_shas: sorted.Map<str, str> = sorted.Map.of(me.brains.keys().map({ k => (k.clone(), std.text.repeat("0", 40)) }))
+            let normal = build_meta_brain_files(brain, placeholder_names, placeholder_shas)?
+            let empty: sorted.Map<str, str> = sorted.Map.new()
+            let ablated_pins = resolve_meta_brain_pins(
+                me,
+                placeholder_names,
+                placeholder_shas,
+                empty,
+                empty,
+                placeholder_shas,
+            )
+            let ablated = build_meta_brain_files_for_pins(brain, placeholder_names, ablated_pins)?
+            (normal, .Some(ablated))
+        } else {
+            (brain.commit1.clone(), .None)
+        }
+        let c1_ops = puts(c1_map)
+        let c1_key = commit_key_prefix(VALIDATION_SEED_ID, brain.name, "commit1")
+        let batches = chunk_file_ops_requests(c1_ops, c1_key, commit_message(brain.is_meta, "commit1"))?
+        for b in batches {
+            if js.items(js.at(b, "files")).len() > fragment.proto.limits.FILE_WRITES_MAX { fail base.oops("Condition failed: `b[\"files\"].as_array().map(|a| a.len()).unwrap_or(0) <= fragment_proto::limits::FILE_WRITES_MAX`") }
+            if js.bytes_of(b).len() > fragment.proto.limits.BODY_MAX_BYTES { fail base.oops("Condition failed: `serde_json::to_vec(b)?.len() <= fragment_proto::limits::BODY_MAX_BYTES`") }
+        }
+        if ablated_meta_map is .Some(ablated) {
+            let ab_ops = puts(ablated)
+            let ab_batches = chunk_file_ops_requests(ab_ops, c1_key, commit_message(true, "commit1"))?
+            for b in ab_batches {
+                if js.items(js.at(b, "files")).len() > fragment.proto.limits.FILE_WRITES_MAX { fail base.oops("Condition failed: `b[\"files\"].as_array().map(|a| a.len()).unwrap_or(0) <= fragment_proto::limits::FILE_WRITES_MAX`") }
+                if js.bytes_of(b).len() > fragment.proto.limits.BODY_MAX_BYTES { fail base.oops("Condition failed: `serde_json::to_vec(b)?.len() <= fragment_proto::limits::BODY_MAX_BYTES`") }
+            }
+        }
+        if !brain.commit2.is_empty() || !brain.commit2_deletes.is_empty() {
+            let c2_ops = puts(brain.commit2)
+            for d in brain.commit2_deletes {
+                c2_ops.push(FileOp.Delete { path: d.clone() })
+            }
+            let c2_key = commit_key_prefix(VALIDATION_SEED_ID, brain.name, "commit2")
+            let _ = chunk_file_ops_requests(c2_ops, c2_key, commit_message(brain.is_meta, "commit2"))?
+        }
+        if !brain.commit3.is_empty() {
+            let c3_ops = puts(brain.commit3)
+            let c3_key = commit_key_prefix(VALIDATION_SEED_ID, brain.name, "commit3")
+            let _ = chunk_file_ops_requests(c3_ops, c3_key, commit_message(brain.is_meta, "commit3"))?
+        }
+
+        // Verify every revision's search index probe matches Fragment's real `search_index::snippet`!
+        if !brain.restricted {
+            let rev_trees: Vec<(str, sorted.Map<str, str>)> = [
+                ("commit1", brain.commit1.clone()),
+                ("ablate_commit2", (ablated_meta_map ?? brain.commit1.clone())),
+            ]
+            if !brain.commit2.is_empty() || !brain.commit2_deletes.is_empty() {
+                let t2 = brain.commit1.clone()
+                for (p, txt) in brain.commit2.entries_view() {
+                    let _ = t2.insert(p.clone(), txt.clone())
+                }
+                for del in brain.commit2_deletes {
+                    t2.remove(del)
+                }
+                rev_trees.push(("commit2", t2))
+            }
+            if !brain.commit3.is_empty() {
+                rev_trees.push(("commit3", Fixture.head_files(brain)))
+            }
+            rev_trees.push(("final", Fixture.head_files(brain)))
+            for (rev, tree) in rev_trees {
+                for (q, expected_path) in index_probes_for_revision(brain.name, rev) {
+                    let raw_body = tree.get_view(expected_path) ?? fail base.oops("index probe (${base.quoted(q)}, ${base.quoted(expected_path)}) missing file in ${brain.name}/$rev")
+                    let sn = fragment.core.search_index.snippet(raw_body, q)
+                    if !probe_matches_snippet(sn, q) { fail base.oops("index probe ${base.quoted(q)} on ${brain.name}/$rev:$expected_path did NOT match fragment_core::search_index::snippet (got ${base.quoted(sn)})") }
+                }
+            }
+        }
+
+        if brain.sources_path is .Some(sp) {
+            let raw = brain.commit1.at(sp)
+            let entries = values(raw) catch { e => fail base.within(e, "parsing ${brain.name}/$sp") }
+            for entry in entries {
+                let logical = js.at(entry, "logical").as_str().map({ move s => s.clone() }) ?? fail base.oops("missing logical child name in ${brain.name}/$sp")
+                let child = me.brains.get_view(logical) ?? fail base.oops("Meta-Brain ${brain.name} references unknown child brain $logical")
+                if js.array(js.at(entry, "paths")) is .Some(pages) {
+                    for page in pages {
+                        let p = page.as_str().map({ move s => s.clone() }) ?? ""
+                        if !child.commit1.contains(p) { fail base.oops("Meta-Brain ${brain.name} references missing path $p in child brain $logical") }
+                    }
+                }
+                let outputs = js.array(js.at(entry, "outputs")) ?? fail base.oops("Meta-Brain ${brain.name} child $logical missing explicit outputs[]")
+                if !child.restricted {
+                    if outputs.is_empty() { fail base.oops("Meta-Brain ${brain.name} child $logical has empty outputs[]") }
+                }
+                for out in outputs {
+                    let o = out.as_str().map({ move s => s.clone() }) ?? ""
+                    if !brain.commit1.contains(o) { fail base.oops("Meta-Brain ${brain.name} declares missing output $o") }
+                }
+            }
+        }
+    }
+
+    for sched in me.schedules {
+        if !chat_ids.contains(sched.chat) { fail base.oops("schedule ${sched.id} references unknown chat ${sched.chat}") }
+        if !(sched.cron == "0 0 1 1 *") { fail base.oops("schedule ${sched.id} should use inert cron '0 0 1 1 *' so wall-clock fires do not pollute eval runs") }
+    }
+
+    // Collect HEAD, pre-HEAD history, live-chat, and normalized Session Archive corpora
+    // to prove provenance-exclusive terms appear in their declared source and NEVER leak elsewhere!
+    let head_corpus = ""
+    let history_corpus = ""
+    for (_, brain) in me.brains.entries_view() {
+        if brain.restricted {
+            continue
+        }
+        for text in Fixture.head_files(brain).values() {
+            head_corpus.push(base.lower(text))
+            head_corpus.push("\n")
+        }
+        for text in seq.joined(brain.commit1.values(), brain.commit2.values()) {
+            history_corpus.push(base.lower(text))
+            history_corpus.push("\n")
+        }
+    }
+
+    let live_chat_corpus = ""
+    for chat in me.chats {
+        live_chat_corpus.push(base.lower(chat.title))
+        live_chat_corpus.push("\n")
+        for msg in chat.messages {
+            live_chat_corpus.push(base.lower(msg.text))
+            live_chat_corpus.push("\n")
+        }
+    }
+
+    let archive_corpus = ""
+    for s in me.sessions {
+        let norm = s.clone().normalized()
+        archive_corpus.push(base.lower(norm.title))
+        archive_corpus.push("\n")
+        if norm.agent is .Some(a) {
+            archive_corpus.push(base.lower(a))
+            archive_corpus.push("\n")
+        }
+        if norm.with is .Some(w) {
+            archive_corpus.push(base.lower(w))
+            archive_corpus.push("\n")
+        }
+        if norm.source is .Some(src) {
+            archive_corpus.push(base.lower(src))
+            archive_corpus.push("\n")
+        }
+        for msg in norm.messages {
+            if msg.text is .Some(t) {
+                archive_corpus.push(base.lower(t))
+                archive_corpus.push("\n")
+            }
+        }
+        if (try norm.filed()).ok() is .Some((entry, bytes)) {
+            let path = fragment.core.session.session_path(entry.key)
+            let sha = fragment.core.blob.sha256_hex(bytes)
+            let indexed = fragment.core.session_search.upsert_of(path, sha, norm)
+            if indexed.upsert.title is .Some(title) {
+                archive_corpus.push(base.lower(title))
+                archive_corpus.push("\n")
+            }
+            for v in indexed.upsert.fields.values() {
+                archive_corpus.push(base.lower(v))
+                archive_corpus.push("\n")
+            }
+            for sec in indexed.upsert.sections {
+                archive_corpus.push(base.lower(sec.text))
+                archive_corpus.push("\n")
+                for ctx in sec.context {
+                    archive_corpus.push(base.lower(ctx))
+                    archive_corpus.push("\n")
+                }
+            }
+        }
+    }
+
+    let case_inputs: Vec<(str, str)> = []
+    for c in me.cases {
+        let buf = base.lower(c.prompt)
+        buf.push("\n")
+        if c.routine_text is .Some(rt) {
+            buf.push(base.lower(rt))
+            buf.push("\n")
+        }
+        for pc in c.pre_turn_commits {
+            buf.push(base.lower(pc.message))
+            buf.push("\n")
+            for text in pc.files.values() {
+                buf.push(base.lower(text))
+                buf.push("\n")
+            }
+        }
+        case_inputs.push((c.id.clone(), buf))
+    }
+
+    let seen_ids: sorted.Set<str> = sorted.Set.new()
+    let seen_sequences: sorted.Set<str> = sorted.Set.new()
+    for case in me.cases {
+        if !seen_ids.insert(case.id.clone()) {
+            fail base.oops("duplicate case id: ${case.id}")
+        }
+        if case.sequence is .Some(name) {
+            if case.depends_on_prev {
+                if !seen_sequences.contains(name) { fail base.oops("case ${case.id} sets depends_on_prev=true as the first step of sequence '$name'") }
+            }
+            let _ = seen_sequences.insert(name.clone())
+        } else {
+            if case.depends_on_prev { fail base.oops("case ${case.id} sets depends_on_prev without a sequence") }
+        }
+        for wb in case.allowed_writes {
+            let b = me.brains.get_view(wb) ?? fail base.oops("case ${case.id} allowed_writes names unknown brain '$wb'")
+            if b.restricted { fail base.oops("case ${case.id} allowed_writes cannot target restricted brain '$wb'") }
+        }
+        for commit in case.pre_turn_commits {
+            let b = me.brains.get_view(commit.brain) ?? fail base.oops("case ${case.id} pre_turn_commit names unknown brain '${commit.brain}'")
+            if b.restricted { fail base.oops("case ${case.id} pre_turn_commit cannot target restricted brain '${commit.brain}'") }
+            if commit.index_probe is .Some(probe) {
+                let body = commit.files.get_view(probe.path) ?? fail base.oops("case ${case.id} pre_turn_commit index_probe path '${probe.path}' is not in commit.files")
+                let sn = fragment.core.search_index.snippet(body, probe.query)
+                if !probe_matches_snippet(sn, probe.query) { fail base.oops("case ${case.id} pre_turn_commit index_probe query ${base.quoted(probe.query)} on '${probe.path}' did not match search_index::snippet (got ${base.quoted(sn)})") }
+                if probe.snippet_regex is .Some(sr) {
+                    let re = fragment.formats.regex.Regex.new(sr) catch { e => fail base.within(e,
+                        "case ${case.id} pre_turn_commit index_probe invalid snippet_regex ${base.quoted(sr)}") }
+                    if !re.is_match(strip_markdown_inline(sn)) { fail base.oops("case ${case.id} pre_turn_commit index_probe snippet_regex ${base.quoted(sr)} did not match snippet ${base.quoted(sn)}") }
+                }
+            }
+        }
+        for sc in case.state_checks {
+            match sc {
+                .BrainHeadChanged { brain }
+                | .BrainHeadUnchanged { brain } => {
+                    if !me.brains.contains(brain) { fail base.oops("case ${case.id} state_check names unknown brain '$brain'") }
+                }
+                .WaitBrainIndexed { brain, probe } => {
+                    if !me.brains.contains(brain) { fail base.oops("case ${case.id} state_check names unknown brain '$brain'") }
+                    if probe is .Some(p) {
+                        if !(!base.trim(p.query).is_empty()) { fail base.oops("case ${case.id} WaitBrainIndexed probe has empty query") }
+                        if !(!base.trim(p.path).is_empty()) { fail base.oops("case ${case.id} WaitBrainIndexed probe has empty path") }
+                        if p.snippet_regex is .Some(sr) {
+                            compiles(sr, "case ${case.id} WaitBrainIndexed probe invalid snippet_regex ${base.quoted(sr)}")?
+                        }
+                    }
+                }
+                .BrainFileContains { brain, regex: pattern, .. }
+                | .BrainFileForbids { brain, regex: pattern, .. } => {
+                    if !me.brains.contains(brain) { fail base.oops("case ${case.id} state_check names unknown brain '$brain'") }
+                    compiles(pattern, "case ${case.id} state_check invalid regex ${base.quoted(pattern)}")?
+                }
+                .BrainFileOrder { brain, before, after, .. } => {
+                    if !me.brains.contains(brain) { fail base.oops("case ${case.id} state_check names unknown brain '$brain'") }
+                    compiles(before, "case ${case.id} state_check invalid before regex ${base.quoted(before)}")?
+                    compiles(after, "case ${case.id} state_check invalid after regex ${base.quoted(after)}")?
+                }
+                .BrainSectionContains {
+                    brain,
+                    section_heading_regex,
+                    content_regex,
+                    ..
+                } => {
+                    if !me.brains.contains(brain) { fail base.oops("case ${case.id} state_check names unknown brain '$brain'") }
+                    compiles(section_heading_regex, "case ${case.id} state_check invalid section_heading_regex ${base.quoted(section_heading_regex)}")?
+                    compiles(content_regex, "case ${case.id} state_check invalid content_regex ${base.quoted(content_regex)}")?
+                }
+                .BrainFirstSection {
+                    brain,
+                    first_regex,
+                    after_regexes,
+                    forbid_section_regex,
+                    ..
+                } => {
+                    if !me.brains.contains(brain) { fail base.oops("case ${case.id} state_check names unknown brain '$brain'") }
+                    compiles(first_regex, "case ${case.id} state_check invalid first_regex ${base.quoted(first_regex)}")?
+                    for ar in after_regexes {
+                        compiles(ar, "case ${case.id} state_check invalid after_regex ${base.quoted(ar)}")?
+                    }
+                    if forbid_section_regex is .Some(fr) {
+                        compiles(fr, "case ${case.id} state_check invalid forbid_section_regex ${base.quoted(fr)}")?
+                    }
+                }
+                .ClaimRequiresHeadChange { brain, claim_regex } => {
+                    if !me.brains.contains(brain) { fail base.oops("case ${case.id} state_check names unknown brain '$brain'") }
+                    compiles(claim_regex, "case ${case.id} state_check invalid claim_regex ${base.quoted(claim_regex)}")?
+                }
+                .MetaIncorporatedCurrent { meta_brain, child_brain } => {
+                    if !(me.brains.get_view(meta_brain) is .Some(b) && b.is_meta) { fail base.oops("case ${case.id} state_check meta_brain '$meta_brain' is not a Meta-Brain") }
+                    if !me.brains.contains(child_brain) { fail base.oops("case ${case.id} state_check child_brain '$child_brain' not found") }
+                }
+            }
+        }
+        if !seq.has(VALID_BUCKETS, case.bucket.clone()) { fail base.oops("case ${case.id} has invalid bucket '${case.bucket}'") }
+        if !(case.chat == "fresh" || chat_ids.contains(case.chat)) { fail base.oops("case ${case.id} references unknown chat '${case.chat}'") }
+        if !(case.trigger == "chat" || case.trigger == "routine") { fail base.oops("case ${case.id} has invalid trigger '${case.trigger}'") }
+        if case.trigger == "routine" {
+            if !(case.routine_text is .Some(s) && !base.trim(s).is_empty()) { fail base.oops("routine case ${case.id} must set routine_text") }
+        }
+        if !(!base.trim(case.prompt).is_empty()) { fail base.oops("case ${case.id} has empty prompt") }
+        if !(!base.trim(case.rubric).is_empty()) { fail base.oops("case ${case.id} has empty rubric") }
+
+        // Prove Git-history exclusive terms exist in history and NEVER leak into HEAD, Meta-Brain,
+        // live chats, Session Archive, or other cases' inputs!
+        for term in case.history_exclusive_terms {
+            let needle = base.lower(term)
+            if !history_corpus.contains(needle) { fail base.oops("case ${case.id} history_exclusive_term ${base.quoted(term)} does not appear in any non-restricted commit1/commit2 Brain history") }
+            if !(!head_corpus.contains(needle)
+                    && !live_chat_corpus.contains(needle)
+                    && !archive_corpus.contains(needle)) { fail base.oops("FIN-780 leakage in case ${case.id}: history_exclusive_term ${base.quoted(term)} appears in HEAD, Meta-Brain, live chats, or Session Archive!") }
+            for (other_id, other_input) in case_inputs {
+                if other_id != case.id {
+                    if other_input.contains(needle) { fail base.oops("FIN-780 leakage in case ${case.id}: history_exclusive_term ${base.quoted(term)} appears in another case '$other_id' prompt/routine/pre_turn_commit!") }
+                }
+            }
+        }
+        // Prove archive-exclusive terms exist in sessions.json and NEVER leak into Brain HEAD,
+        // Brain commit history, live chats, or any OTHER case's inputs!
+        for term in case.archive_exclusive_terms {
+            let needle = base.lower(term)
+            if !archive_corpus.contains(needle) { fail base.oops("case ${case.id} archive_exclusive_term ${base.quoted(term)} does not appear in normalized sessions.json") }
+            if !(!head_corpus.contains(needle)
+                    && !history_corpus.contains(needle)
+                    && !live_chat_corpus.contains(needle)) { fail base.oops("archive leakage in case ${case.id}: archive_exclusive_term ${base.quoted(term)} appears in Brain HEAD, Brain history, or live chats!") }
+            for (other_id, other_input) in case_inputs {
+                if other_id != case.id {
+                    if other_input.contains(needle) { fail base.oops("archive leakage in case ${case.id}: archive_exclusive_term ${base.quoted(term)} appears in another case '$other_id' prompt/routine/pre_turn_commit!") }
+                }
+            }
+        }
+        // Prove chat-exclusive terms exist in chats.json and NEVER leak into Brain HEAD,
+        // Brain commit history, normalized Session Archive, or any OTHER case's inputs!
+        for term in case.chat_exclusive_terms {
+            let needle = base.lower(term)
+            if !live_chat_corpus.contains(needle) { fail base.oops("case ${case.id} chat_exclusive_term ${base.quoted(term)} does not appear in chats.json") }
+            if !(!head_corpus.contains(needle)
+                    && !history_corpus.contains(needle)
+                    && !archive_corpus.contains(needle)) { fail base.oops("chat leakage in case ${case.id}: chat_exclusive_term ${base.quoted(term)} appears in Brain HEAD, Brain history, or Session Archive!") }
+            for (other_id, other_input) in case_inputs {
+                if other_id != case.id {
+                    if other_input.contains(needle) { fail base.oops("chat leakage in case ${case.id}: chat_exclusive_term ${base.quoted(term)} appears in another case '$other_id' prompt/routine/pre_turn_commit!") }
+                }
+            }
+        }
+
+        // Prove every gold_pass probe passes and every gold_fail probe fails!
+        if case.probes.gold_pass.is_empty() { fail base.oops("case ${case.id} missing gold_pass probe") }
+        if case.probes.gold_fail.is_empty() { fail base.oops("case ${case.id} missing gold_fail probe") }
+        for (idx, good) in seq.numbered(case.probes.gold_pass) {
+            let (ok, reasons) = fragment.bench_memory.grade.grade_deterministic(good, case.checks)?
+            if !ok { fail base.oops("case ${case.id} gold_pass[$idx] unexpectedly FAILED deterministic grader: ${base.quoted_all(reasons)}") }
+        }
+        for (idx, bad) in seq.numbered(case.probes.gold_fail) {
+            let (ok, _) = fragment.bench_memory.grade.grade_deterministic(bad, case.checks)?
+            if ok { fail base.oops("case ${case.id} gold_fail[$idx] unexpectedly PASSED deterministic grader (loophole!)") }
+        }
+    }
+}

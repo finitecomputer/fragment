@@ -1,0 +1,16 @@
+/// `blood test cell -k "simplex_move:"`.
+namespace fragment.cell.simplex_move
+
+test "simplex_move: an agent's label" {
+    assert label_of("juniper--k3x9") == "juniper"
+    assert label_of("juniper") == "juniper"
+    assert label_of("a--b--k3x9") == fragment.proto.split_fragment_name("a--b--k3x9").map_or("a--b--k3x9", { move p => p.0.clone() })
+}
+
+test "simplex_move: a record's words" {
+    let v = js.parse(r#"{"step":"made","n":5}"#)?
+    assert text(v, "step") == "made"
+    assert text(v, "n") == ""
+    assert text(v, "none") == ""
+    assert text(js.parse("[]")?, "step") == ""
+}

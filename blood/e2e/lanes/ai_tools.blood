@@ -1,0 +1,313 @@
+/// A job's text step with tools and drafts (docs/api.md, AI), in the `ai`
+/// section, on the Workers AI fake: a tool loop of two calls with no
+/// computer; a 429 on the model answered by the fallback, sent the same
+/// tools; tools and drafts refused before any call; a draft a page sees
+/// live (thinking, then its text growing, at most 4 frames a second, then
+/// the record that replaces it); a step retried after its paid call,
+/// charged once; and a stream the gateway holds open past its `[DONE]`:
+/// a step reads it to there and drops it, and the model route settles its
+/// call there, while the stream is still open.
+namespace fragment.e2e.lanes.ai_tools
+
+priv const TOOLS_APP: [u8; 2043] = EMBED_TOOLS_MJS
+priv const TOOLS_JSON: [u8; 143] = EMBED_TOOLS_JSON
+
+/// The fixture's tool, as the model is sent it.
+pub fn lookup() -> std.json.Value {
+    js.obj([
+        ("type", js.text("function")),
+        ("function", js.obj([
+            ("name", js.text("lookup")),
+            ("description", js.text("Looks a word up in the dictionary.")),
+            ("parameters", js.obj([
+                ("type", js.text("object")),
+                ("properties", js.obj([("word", js.obj([("type", js.text("string"))]))])),
+                ("required", js.list([js.text("word")])),
+            ])),
+        ])),
+    ])
+}
+
+/// The model asks for the fixture's tool on `word`.
+pub fn asks(word: str) -> fragment.fakes.workers_ai.Reply {
+    fragment.fakes.workers_ai.Reply.Tools([("lookup", js.obj([("word", js.text(word))]))])
+}
+
+priv fn charge(model: str, u: fragment.fakes.workers_ai.Used) -> i64 fails { base.Oops } {
+    let usage = fragment.core.price.usage.Usage.Tokens { model: model.clone(), input: u.prompt - u.cached, cached_input: u.cached, cache_write: 0, output: u.completion }
+    e2e.priced(fragment.core.price.book.PriceBook.defaults(), usage, "the book prices the tiers' models")?.charge
+}
+
+/// A fragment running the fixture (crates/e2e/fixtures/tools.mjs).
+pub fn tools_fragment(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, base: str) -> str needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, base)?
+    let c = s.create(api, owner, name)?
+    fragment.e2e.lanes.app.ship(s, c, TOOLS_APP, TOOLS_JSON)?
+    name
+}
+
+/// The fixture's tool loop on `question`, as `owner`, settled.
+pub fn look_up(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, id: str, move input: std.json.Value, wait: u64) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.op(owner, name, "look_up", id, input.clone())?
+    fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+}
+
+priv fn text_tools_run(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, wait: u64, id: str, op: str, input: std.json.Value) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.op(owner, name, op, id, input.clone())?
+    fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+}
+
+priv fn text_tools_cost(r: std.json.Value) -> i64 {
+    (js.at(r, "costMicros").as_i64() ?? 0)
+}
+
+priv fn text_tools_refused(r: std.json.Value, says: str) -> bool {
+    js.at(r, "status") == js.text("held") && (js.at(r, "error").as_str() is .Some(e) && e.contains(says)) && text_tools_cost(r) == 0
+}
+
+pub fn text_tools(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, wait: u64) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let name = tools_fragment(mut s, api, owner, "tools")?
+
+    // ---- valid: a tool loop of two calls, with no computer
+    s.ai()?.reply_next([asks("shard"), fragment.fakes.workers_ai.Reply.Text("A shard is a small piece of something larger.")])
+    let calls = s.ai()?.calls().len()
+    let r = text_tools_run(api, owner, name, wait, "loop", "look_up", js.obj([("question", js.text("What is a shard?"))]))?
+    let made = s.ai()?.calls()[calls..].to_vec()
+    let first = js.nth(js.at(js.at(r, "output"), "answers"), 0)
+    let asked = js.nth(js.at(js.at(first, "message"), "tool_calls"), 0)
+    s.ok(
+        "a job's text step offers the model its tools, streamed, and answers the tool call it asked for as a message",
+        js.at(r, "status") == js.text("succeeded")
+            && made.len() == 2
+            && js.at(made[0].body, "tools") == js.list([lookup()])
+            && js.at(made[0].body, "stream") == js.yes(true)
+            && js.at(first, "finish_reason") == js.text("tool_calls")
+            && js.at(first, "text") == js.text("")
+            && js.at(asked, "type") == js.text("function")
+            && js.at(js.at(asked, "function"), "name") == js.text("lookup")
+            && js.at(js.at(asked, "function"), "arguments").as_str().and_then({ move a => (try js.parse(a)).ok() }) == .Some(js.obj([("word", js.text("shard"))])),
+        js.obj([("run", js.of(r)), ("calls", js.of(made.len()))]),
+    )
+    let sent = if made.len() > 1 { js.at(made[1].body, "messages") } else { std.json.Value.Null }
+    s.ok(
+        "the job runs the tool and calls again: the model reads the assistant's tool call and the tool's result",
+        js.nth(sent, 1) == js.at(first, "message")
+            && js.nth(sent, 2) == js.obj([
+                ("role", js.text("tool")),
+                ("tool_call_id", js.at(asked, "id")),
+                ("content", js.text("a small piece of something larger")),
+            ])
+            && js.at(js.nth(js.at(js.at(r, "output"), "answers"), 1), "finish_reason") == js.text("stop")
+            && js.at(js.at(r, "output"), "text") == js.text("A shard is a small piece of something larger."),
+        js.obj([("sent", sent), ("answers", js.at(js.at(r, "output"), "answers"))]),
+    )
+    let timing = js.at(first, "timing")
+    let (first_ms, ms) = ((js.at(timing, "first_ms").as_i64() ?? -1), (js.at(timing, "ms").as_i64() ?? -1))
+    s.ok(
+        "each answer says its timing: when the model began, how long it took, the model, its calls and its tries",
+        js.at(timing, "model") == js.text(fragment.core.models.CHEAP_MODEL) && js.at(timing, "calls") == js.of(1i64) && js.at(timing, "tries") == js.of(1i64) && first_ms >= 0 && ms >= first_ms,
+        timing,
+    )
+    s.ok("and the run is charged its two calls", text_tools_cost(r) > 0 && (js.array(js.at(js.at(r, "output"), "answers")) is .Some(a) && a.all({ a => js.at(js.at(a, "usage"), "completion_tokens").as_u64().is_some() })), r)
+
+    // ---- the fallback: a 429 on the model; the fallback is sent the same tools, and asks for the tool
+    s.ai()?.fail_next([429])
+    s.ai()?.reply_next([asks("fragment"), fragment.fakes.workers_ai.Reply.Text("A part broken off.")])
+    let calls = s.ai()?.calls().len()
+    let r = text_tools_run(api, owner, name, wait, "fell", "look_up", js.obj([("question", js.text("What is a fragment?"))]))?
+    let made = s.ai()?.calls()[calls..].to_vec()
+    let models: Vec<str> = made.map({ c => c.model.clone() })
+    let first = js.nth(js.at(js.at(r, "output"), "answers"), 0)
+    s.ok(
+        "a 429 on the model falls back: the fallback model is sent the same request, its tools too, and its tool call is the answer",
+        js.at(r, "status") == js.text("succeeded")
+            && models == [fragment.core.models.CHEAP_MODEL, fragment.core.models.FALLBACK_MODEL_DEFAULT, fragment.core.models.CHEAP_MODEL]
+            && made[0].body == made[1].body
+            && js.at(made[1].body, "tools") == js.list([lookup()])
+            && js.at(first, "model") == js.text(fragment.core.models.FALLBACK_MODEL_DEFAULT)
+            && js.at(first, "finish_reason") == js.text("tool_calls")
+            && js.at(js.at(first, "timing"), "calls") == js.of(2i64)
+            && js.at(js.at(first, "timing"), "model") == js.text(fragment.core.models.FALLBACK_MODEL_DEFAULT)
+            && js.at(js.nth(js.at(js.at(r, "output"), "answers"), 1), "model") == js.text(fragment.core.models.CHEAP_MODEL)
+            && js.at(js.at(r, "output"), "text") == js.text("A part broken off."),
+        js.obj([("run", js.of(r)), ("models", js.of(models))]),
+    )
+
+    // ---- invalid: refused, saying why, before anything is reserved or called
+    let calls = s.ai()?.calls().len()
+    let bad_schema = js.obj([
+        ("type", js.text("function")),
+        ("function", js.obj([("name", js.text("lookup")), ("parameters", js.obj([("type", js.text("string"))]))])),
+    ])
+    let schema = text_tools_run(api, owner, name, wait, "bad-schema", "tooled", js.obj([("prompt", js.text("p")), ("tools", js.list([bad_schema]))]))?
+    let many: Vec<std.json.Value> = [js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("t$i"))]))]) for i in 0..=fragment.core.models.TOOLS_MAX]
+    let too_many = text_tools_run(api, owner, name, wait, "too-many", "tooled", js.obj([("prompt", js.text("p")), ("tools", js.list(many))]))?
+    let unknown = text_tools_run(api, owner, name, wait, "bad-key", "tooled", js.obj([
+        ("prompt", js.text("p")),
+        ("tools", js.list([js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("f")), ("code", js.text("rm -rf /"))]))])])),
+    ]))?
+    let choice = text_tools_run(api, owner, name, wait, "bad-choice", "tooled", js.obj([
+        ("prompt", js.text("p")),
+        ("tools", js.list([lookup()])),
+        ("tool_choice", js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("other"))]))])),
+    ]))?
+    let undeclared = text_tools_run(api, owner, name, wait, "bad-draft", "tooled", js.obj([("prompt", js.text("p")), ("draft", js.obj([("channel", js.text("nowhere")), ("turn", js.text("t1"))]))]))?
+    let huge = text_tools_run(api, owner, name, wait, "too-big", "tooled", js.obj([("prompt", js.text("x")), ("repeat", js.of(fragment.core.models.AI_TEXT_MAX_BYTES))]))?
+    s.ok(
+        "a tool whose parameters is no object schema, more than 64 tools, a key a tool does not take, a choice of none of them, a draft to a channel the app does not declare, and arguments past 512 KiB are refused, saying why, before any call",
+        text_tools_refused(schema, "JSON Schema of an object")
+            && text_tools_refused(too_many, "at most 64 tools")
+            && text_tools_refused(unknown, "and no other key")
+            && text_tools_refused(choice, "a function among the tools")
+            && text_tools_refused(undeclared, "declares no \"nowhere\"")
+            && text_tools_refused(huge, "arguments are at most 524288 bytes")
+            && s.ai()?.calls().len() == calls,
+        js.list([js.at(schema, "error"), js.at(too_many, "error"), js.at(unknown, "error"), js.at(choice, "error"), js.at(undeclared, "error"), js.at(huge, "error")]),
+    )
+
+    // ---- a streamed draft, seen live by a page
+    let page = fragment.e2e.api.Socket.open(api, name, "__live", .Some(owner.clone()), .None)?
+    defer page.free()
+    page.until("hello", 5)?
+    page.send(js.obj([("type", js.text("subscribe")), ("channel", js.text("answers")), ("after", js.of(0i64))]))?
+    page.until("subscribed", 20)?
+    page.patience(os.secs(20))?
+    let said = "A shard is a small piece of something larger, broken off."
+    s.ai()?.pace_next([fragment.fakes.workers_ai.Pace { every_ms: 300, thinking: 4, hold_ms: 0 }])
+    s.ai()?.say_next([said.clone()])
+    let turn = "turn:live-1"
+    let r = api.op(owner, name, "look_up", "live", js.obj([
+        ("question", js.text("What is a shard?")),
+        ("draft", js.obj([("channel", js.text("answers")), ("turn", js.text(turn))])),
+    ]))?
+    let drafts: Vec<std.json.Value> = []
+    let record = std.json.Value.Null
+    // bounded: the drafts of one paced answer, then its record
+    for _ in 0..100 {
+        let .Ok(f) = try page.next() else { break }
+        if js.at(f, "type") == js.text("draft") && js.at(f, "turn") == js.text(turn) {
+            drafts.push(f)
+        } else if js.at(f, "type") == js.text("record") && js.at(js.at(f, "body"), "turn") == js.text(turn) {
+            record = f
+            break
+        }
+    }
+    page.close()
+    let ran = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    let thinking: Vec<i64> = seq.filter_map(drafts, { d => js.at(d, "thinking").as_i64() })
+    let texts: Vec<str> = seq.filter_map(seq.keep(drafts, { d => d.get_view("thinking").is_none() }), { d => js.at(d, "text").as_str() })
+    let ats: Vec<i64> = seq.filter_map(drafts, { d => js.at(d, "at").as_i64() })
+    s.ok(
+        "a page sees the step's draft live: thinking first (Thinking… 1s), as the run's principal",
+        seq.first(thinking) == .Some(0)
+            && thinking.any({ t => t >= 1000 })
+            && seq.keep(drafts, { d => d.get_view("thinking").is_some() }).all({ d => js.at(d, "text") == js.text("") })
+            && drafts.all({ d => js.at(d, "principal") == js.at(record, "principal") && js.at(d, "channel") == js.text("answers") }),
+        js.list(drafts.clone()),
+    )
+    s.ok(
+        "then its text as it streams, each draft the whole text so far, growing, the last the whole answer",
+        texts.len() >= 3 && seq.windows(texts, 2).all({ w => w[1].len() > w[0].len() && w[1].starts_with(w[0]) }) && seq.last(texts) == .Some(said.clone()),
+        js.of(texts),
+    )
+    s.ok("at most 4 frames a second", ats.len() == drafts.len() && seq.windows(ats, 2).all({ w => w[1] - w[0] >= 250 }), js.of(ats))
+    let timing = js.at(js.nth(js.at(js.at(ran, "output"), "answers"), 0), "timing")
+    s.ok(
+        "then the record the job posts under the draft's turn, which replaces it; the step's answer is the whole text, its first data long before its end",
+        js.at(js.at(record, "body"), "text") == js.text(said)
+            && js.at(ran, "status") == js.text("succeeded")
+            && js.at(js.at(ran, "output"), "text") == js.text(said)
+            && (js.at(timing, "first_ms").as_i64() is .Some(first) && js.at(timing, "ms").as_i64() is .Some(ms) && first < 1000 && ms >= 2000),
+        js.obj([("record", record), ("run", ran)]),
+    )
+
+    // ---- a step retried after its paid call answers what it kept: one call, one charge
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.text(name)), ("op", js.text("fail-after-paid")), ("times", js.of(1i64))])))?
+    let (u1, u2) = (fragment.fakes.workers_ai.Used { prompt: 100, cached: 0, completion: 10 }, fragment.fakes.workers_ai.Used { prompt: 200, cached: 0, completion: 5 })
+    s.ai()?.reply_next([asks("shard"), fragment.fakes.workers_ai.Reply.Text("Once.")])
+    s.ai()?.set_usage([u1, u2])
+    let calls = s.ai()?.calls().len()
+    let r = text_tools_run(api, owner, name, wait, "paid-once", "look_up", js.obj([("question", js.text("What is a shard?"))]))?
+    s.ok(
+        "a tool step that failed after its paid call is tried again from what it kept: two calls in the loop, each charged once",
+        js.at(r, "status") == js.text("succeeded") && js.at(js.at(r, "output"), "text") == js.text("Once.") && s.ai()?.calls().len() == calls + 2 && text_tools_cost(r) == charge(fragment.core.models.CHEAP_MODEL, u1)? + charge(fragment.core.models.CHEAP_MODEL, u2)?,
+        js.obj([
+            ("run", r),
+            ("calls", js.of(s.ai()?.calls().len() - calls)),
+            ("expected", js.of(charge(fragment.core.models.CHEAP_MODEL, u1)? + charge(fragment.core.models.CHEAP_MODEL, u2)?)),
+        ]),
+    )
+
+    // ---- a stream held open past its [DONE]: read to there, and dropped
+    let hold = os.secs(30)
+    let hung = s.ai()?.hung_up()
+    s.ai()?.pace_next([fragment.fakes.workers_ai.Pace { every_ms: 0, thinking: 0, hold_ms: e2e.millis(hold) }])
+    let t0 = clock.now()
+    let r = text_tools_run(api, owner, name, wait, "held", "tooled", js.obj([("prompt", js.text("quick"))]))?
+    let took = e2e.since(t0)
+    let dropped = s.eventually(os.secs(5), { => s.ai()?.hung_up() > hung })
+    s.ok(
+        "a step whose stream the gateway holds open after its [DONE] answers at its [DONE], and drops the connection",
+        js.at(r, "status") == js.text("succeeded") && js.at(js.at(r, "output"), "text") == js.text("echo: quick") && took < hold / 2 && dropped,
+        "${e2e.took(took)}, dropped: $dropped: ${std.json.encode(r)}",
+    )
+    route_held_open(mut s, api, owner)?
+}
+
+priv fn route_held_open_aig(api: fragment.e2e.api.Api, owner_id: str) -> Vec<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.ledger.entries(api, owner_id, "aig:")
+}
+
+/// The model route (models.rs `complete`) on a stream held open past its
+/// `[DONE]`: the call is charged from its usage at its `[DONE]`, while the
+/// stream is still open, not when (or if) it ends (the optchat survey's
+/// late settle); the client reads it as it came.
+priv fn route_held_open(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let hold = os.secs(12)
+    let owner_id = api.identity(owner)?
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.text(api.proof(hand, "POST", reg, owner)))])))?
+    if !(r.status == 200) { fail base.oops("an agent of the owner's: $r") }
+    let before = route_held_open_aig(api, owner_id).len()
+    let used = fragment.fakes.workers_ai.Used { prompt: 40, cached: 0, completion: 12 }
+    s.ai()?.set_usage([used])
+    s.ai()?.pace_next([fragment.fakes.workers_ai.Pace { every_ms: 0, thinking: 0, hold_ms: e2e.millis(hold) }])
+    let body = js.obj([
+        ("model", js.text("cheap")),
+        ("stream", js.yes(true)),
+        ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("held"))])])),
+    ])
+    let due = charge(fragment.core.models.CHEAP_MODEL, used)?
+    let t0 = clock.now()
+    let answered = std.sync.Atomic.new(false)
+    let (answer, settled, open_at_settle) = scope {
+        let call = fork {
+            let r = try api.signed(hand, "POST", "/api/models/v1/chat/completions", .Some(body.clone()))
+            let took = e2e.since(t0)
+            answered.store(true, .SeqCst)
+            (r, took)
+        }
+        let settled = s.eventually(hold / 2, { => route_held_open_aig(api, owner_id).any({ e => fragment.e2e.lanes.ledger.charged(e) == .Some(due) }) })
+        let open = !answered.load(.SeqCst)
+        (std.tasks.Task.join_ok(move call), settled, open)
+    }
+    let (r, answered) = answer
+    let r = r?
+    s.ok(
+        "the model route charges a call from its usage at its [DONE], while the gateway still holds the stream open",
+        settled && open_at_settle && r.status == 200 && route_held_open_aig(api, owner_id).len() == before + 1,
+        "settled: $settled, the stream still open then: $open_at_settle; the client's answer after ${e2e.took(answered)}: ${std.json.encode(js.list(route_held_open_aig(api, owner_id)))}",
+    )
+    // a stream whose events come apart in time reaches the client whole
+    s.ai()?.pace_next([fragment.fakes.workers_ai.Pace { every_ms: 50, thinking: 2, hold_ms: 0 }])
+    let r = api.signed(hand, "POST", "/api/models/v1/chat/completions", .Some(body.clone()))?
+    let events = seq.filter_map(seq.filter_map(r.text.lines(), { l => (try l.strip_prefix("data: ")).ok() }), { d => (try js.parse(d)).ok() })
+    let said = base.concat(seq.filter_map(events, { v => js.at(js.at(js.nth(js.at(v, "choices"), 0), "delta"), "content").as_str() }))
+    s.ok(
+        "a paced stream reaches the client whole, in OpenAI's shape, through to its [DONE]",
+        r.status == 200 && said == "echo: held" && r.text.trim_end().ends_with("data: [DONE]"),
+        r.text,
+    )
+}

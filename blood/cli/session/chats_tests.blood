@@ -1,0 +1,343 @@
+namespace fragment.cli.session.chats
+
+/// An export's `chats/` under `root`, as export.py writes one: a chat
+/// of its own, and a month's scheduled runs together.
+pub fn export(root: str) needs { fcli.All } fails { os.Error } {
+    let chats = paths.join(root, "chats")
+    files.create_dir_all(paths.join(chats, "sessions"))?
+    files.create_dir_all(paths.join(chats, "runs"))?
+    let chat = js.obj([
+        ("id", js.text("c1")),
+        ("file", js.text("chats/sessions/c1.json")),
+        ("title", js.text("Beans")),
+        ("kind", js.text("chat")),
+        ("source", js.text("finitechat")),
+        ("with", js.text("Ann")),
+        ("model", js.text("m")),
+        ("started_at", js.text("2026-10-01T09:00:00Z")),
+        ("ended_at", js.text("2026-10-01T10:00:00Z")),
+        ("messages", js.of(2i64)),
+        ("preview", js.text("plant")),
+        ("sessions", js.list([js.text("c1"), js.text("c1b")])),
+    ])
+    let run = js.obj([
+        ("id", js.text("r1")),
+        ("file", js.text("chats/runs/cron-2026-10.json")),
+        ("title", js.text("Digest")),
+        ("kind", js.text("cron")),
+        ("started_at", js.text("2026-10-02T06:00:00Z")),
+        ("messages", js.of(1i64)),
+        ("sessions", js.list([js.text("r1")])),
+    ])
+    files.write_text(paths.join(chats, "index.json"), js.raw_of(js.obj([
+        ("format", js.of(FORMAT)),
+        ("agent", js.text("Juniper")),
+        ("exported_at", js.text("2026-10-29T18:30:00Z")),
+        ("conversations", js.list([run.clone(), chat.clone()])),
+    ])))?
+    let chat_file = chat.clone()
+    js.put(mut chat_file, "format", js.of(FORMAT))
+    js.put(mut chat_file, "messages", js.list([js.obj([("role", js.text("user")), ("at", js.text("2026-10-01T09:00:00Z")), ("text", js.text("plant beans"))]), js.obj([
+        ("role", js.text("assistant")),
+        ("at", js.text("2026-10-01T09:00:05.123456Z")),
+        ("tool_calls", js.list([js.obj([("name", js.text("web")), ("arguments", js.text("{}"))])])),
+    ]), js.obj([
+        ("role", js.text("tool")),
+        ("at", js.text("2026-10-01T09:00:06Z")),
+        ("tool", js.text("web")),
+        ("text", js.text("found")),
+    ]), js.obj([("role", js.text("assistant")), ("at", js.text("2026-10-01T09:00:07Z")), ("text", js.text("in spring"))])]))
+    files.write_text(paths.join(chats, "sessions/c1.json"), js.raw_of(chat_file))?
+    let run_file = run.clone()
+    js.put(mut run_file, "messages", js.list([js.obj([
+        ("role", js.text("user")),
+        ("at", js.text("2026-10-02T06:00:00Z")),
+        ("text", js.text("\u{0}json:[{\"type\":\"text\",\"text\":\"digest\"}]")),
+    ])]))
+    files.write_text(paths.join(chats, "runs/cron-2026-10.json"), js.raw_of(js.obj([("format", js.of(FORMAT)), ("conversations", js.obj([("r1", run_file)]))])))?
+}
+
+priv fn spool() -> fragment.cli.session.Spool needs { fcli.All } {
+    base.sure(try fragment.cli.session.Spool.new(sorted.Set.new<fragment.core.session.Kind>()), "a spool")
+}
+
+priv const UPLOAD_MAX: u64 = fragment.proto.limits.UPLOAD_MAX_BYTES_DEFAULT
+
+priv fn read_back(spool: fragment.cli.session.Spool, key: str) -> fragment.core.session.Session needs { fcli.All } {
+    let bytes = base.sure(try files.read(spool.path(key)), "the spool holds $key")
+    base.sure(try js.decode_bytes<fragment.core.session.Session>(bytes), "it is a conversation")
+}
+
+/// A file as `File::create(…).set_len(…)` makes one: `len` bytes, all
+/// zeros, none of them written.
+priv fn sparse(path: str, len: u64) needs { fcli.All } {
+    let f = base.sure(try files.create(path), "making $path")
+    defer { f.close() }
+    base.sure(try f.set_len(len), "sizing $path")
+}
+
+/// An attachment as the export names one: a picture at `path`.
+priv fn plot(path: str, sha: str, size: u64) -> std.json.Value {
+    js.obj([
+        ("name", js.text("plot.png")),
+        ("media_type", js.text("image/png")),
+        ("size", js.of(size)),
+        ("sha256", js.of(sha)),
+        ("path", js.of(path)),
+    ])
+}
+
+/// A list as the platform answers it, naming an upload's bound or not.
+priv fn listed(limits: Option<u64>) -> fragment.proto.FragmentList {
+    let v = match limits {
+        .Some(most) => js.obj([
+            ("fragments", js.list([])),
+            ("limits", js.obj([("uploadMaxBytes", js.of(most)), ("filesPerMessage", js.of(fragment.proto.limits.FILES_PER_MESSAGE))])),
+        ]),
+        .None => js.obj([("fragments", js.list([]))]),
+    }
+    base.sure(try js.read<fragment.proto.FragmentList>(v), "it is a list")
+}
+
+/// Goal: an export's chats read as the conversations it holds, each
+/// as it was written. Method: a chat and a scheduled run, found from
+/// the export's root and from its `chats/`.
+test "an export reads as its conversations" {
+    provide { fcli.Host } {
+        let root = fragment.cli.session.tempdir()
+        defer { root.free() }
+        export(root.path)?
+        assert root_of(root.path) == .Some(root.path.clone())
+        assert root_of(paths.join(root.path, "chats")) == .Some(root.path.clone())
+        assert root_of(paths.join(root.path, "chats/sessions")) == .None
+        let s = spool()
+        defer { s.free() }
+        let problems = read(root.path, mut s, UPLOAD_MAX)?
+        assert problems.is_empty() // {problems:?}
+        let c = read_back(s, "hermes-c1")
+        assert c.kind == fragment.core.session.Kind.Chat && c.title == "Beans" && c.with == .Some("Ann") && c.agent == .Some("Juniper")
+        assert c.reader == READER && c.parts.len() == 2 && c.messages.len() == 4
+        assert c.messages[1].tool_calls[0].name == "web"
+        let run = read_back(s, "hermes-r1")
+        assert run.kind == fragment.core.session.Kind.Cron && run.messages[0].text == .Some("digest") // Hermes' structured text, which the export copied raw, reads as text
+    }
+}
+
+/// Goal: a file is read as what its conversations keep, so one past
+/// the size they keep (a picture's base64, which export.py copied as
+/// Hermes stored it) reads, and one past `FILE_MAX_BYTES` is refused
+/// alone without being read. Method: a chat holding a 4 MiB picture,
+/// and a sparse file a byte past the cap.
+test "an export reads as what it keeps" {
+    provide { fcli.Host } {
+        let root = fragment.cli.session.tempdir()
+        defer { root.free() }
+        export(root.path)?
+        let picture = std.text.repeat("A", 4 * 1024 * 1024)
+        let parts = js.list([js.obj([("type", js.text("text")), ("text", js.text("look"))]), js.obj([("type", js.text("image_url")), ("image_url", js.obj([("url", js.of("data:image/png;base64,$picture"))]))])])
+        let photo = js.obj([
+            ("id", js.text("p1")),
+            ("file", js.text("chats/sessions/p1.json")),
+            ("kind", js.text("chat")),
+            ("started_at", js.text("2026-10-03T09:00:00Z")),
+            ("messages", js.list([js.obj([("role", js.text("user")), ("at", js.text("2026-10-03T09:00:00Z")), ("text", js.of("\u{0}json:${std.json.encode(parts)}"))]), js.obj([("role", js.text("assistant")), ("at", js.text("2026-10-03T09:00:01Z")), ("text", js.text("a bean"))])])),
+        ])
+        files.write_text(paths.join(root.path, "chats/sessions/p1.json"), js.raw_of(photo))?
+        sparse(paths.join(root.path, "chats/sessions/big.json"), FILE_MAX_BYTES + 1)
+        let index = paths.join(root.path, "chats/index.json")
+        let v = js.parse_bytes(files.read(index)?)?
+        for (id, file) in [("p1", "chats/sessions/p1.json"), ("b1", "chats/sessions/big.json")] {
+            js.within(mut v, "conversations", { mut l => let _ = js.push(mut l, js.obj([("id", js.of(id)), ("file", js.of(file))])) })
+        }
+        files.write_text(index, js.raw_of(v))?
+        let s = spool()
+        defer { s.free() }
+        let problems = read(root.path, mut s, UPLOAD_MAX)?
+        assert problems.len() == 1 // {problems:?}
+        assert problems[0].contains("past the 512 MiB") // {problems:?}
+        let p = read_back(s, "hermes-p1")
+        assert p.messages[0].text == .Some("look\n[image]")
+        assert s.bytes < 64 * 1024 // the spool holds what is kept: {}
+    }
+}
+
+/// Goal: a message's files come with it, by their hash, each once; one
+/// whose bytes are not what it names, missing, or outside `chats/` is
+/// left out of its message, said, and the message kept.
+test "a messages files come with it" {
+    provide { fcli.Host } {
+        let root = fragment.cli.session.tempdir()
+        defer { root.free() }
+        let chats = paths.join(root.path, "chats")
+        files.create_dir_all(paths.join(chats, "media"))?
+        let png = b"\x89PNG fake bytes"
+        files.write(paths.join(chats, "media/plot.png"), png)?
+        files.write(paths.join(root.path, "outside.png"), png)?
+        let sha = fragment.core.blob.sha256_hex(png)
+
+        let chat = js.obj([
+            ("format", js.of(FORMAT)),
+            ("id", js.text("c1")),
+            ("kind", js.text("chat")),
+            ("messages", js.list([js.obj([
+                ("role", js.text("user")),
+                ("at", js.text("2026-10-01T09:00:00Z")),
+                ("attachments", js.list([plot("media/plot.png", sha, png.len()), plot("media/plot.png", std.text.repeat("0", 64), png.len()), plot("../outside.png", sha, png.len()), plot("media/missing.png", sha, png.len())])),
+            ]), js.obj([
+                ("role", js.text("user")),
+                ("at", js.text("2026-10-01T09:01:00Z")),
+                ("text", js.text("again")),
+                ("attachments", js.list([plot("media/plot.png", sha, png.len())])),
+            ])])),
+        ])
+        files.write_text(paths.join(chats, "c1.json"), js.raw_of(chat))?
+        files.write_text(paths.join(chats, "index.json"), js.raw_of(js.obj([
+            ("format", js.of(FORMAT)),
+            ("conversations", js.list([js.obj([("id", js.text("c1")), ("file", js.text("chats/c1.json"))])])),
+        ])))?
+        let s = spool()
+        defer { s.free() }
+        let problems = read(root.path, mut s, UPLOAD_MAX)?
+        assert problems.len() == 3 // {problems:?}
+        let c = read_back(s, "hermes-c1")
+        assert c.messages[0].attachments.len() == 1
+        assert c.messages[0].attachments[0].path == "media/$sha.png"
+        assert c.messages[1].attachments.len() == 1 // a file two messages hold
+        assert s.media.len() == 1 // is kept once
+        assert files.read("${s.media.at("media/$sha.png")}")? == png
+
+        // the platform's bound decides, below the default or above it: a
+        // file past it is left out, said; one within it comes
+        let tight = spool()
+        defer { tight.free() }
+        let problems = read(root.path, mut tight, png.len() - 1)?
+        assert problems.any({ p => p.contains("is ${png.len()} bytes, past the ${png.len() - 1} this platform takes") }) // {problems:?}
+        assert read_back(tight, "hermes-c1").messages[0].attachments.is_empty() && tight.media.is_empty()
+        let roomy = spool()
+        defer { roomy.free() }
+        let _ = read(root.path, mut roomy, 2 * UPLOAD_MAX)?
+        assert roomy.media.len() == 1 // a deployment past the default takes it
+    }
+}
+
+/// Goal: a file past a person's default upload comes where the signer
+/// may send it: an agent's import, acting for its owner (its list names
+/// a blob's bound; an older platform's names none, and the agent's is a
+/// blob's still), or a person's where the deployment takes more; it is
+/// left out, said, where the person's bound is the default. Method: a
+/// real file one byte past it (sparse, its bytes zeros), each bound
+/// chosen from a list as the platform answers it (`upload_max`).
+test "a file past the default comes where the signer may send it" {
+    provide { fcli.Host } {
+        let root = fragment.cli.session.tempdir()
+        defer { root.free() }
+        let chats = paths.join(root.path, "chats")
+        files.create_dir_all(paths.join(chats, "media"))?
+        let size = UPLOAD_MAX + 1
+        sparse(paths.join(chats, "media/scan.tiff"), size)
+        let sha = fragment.core.blob.sha256_hex(Vec.zeroed_u8(size))
+        let chat = js.obj([
+            ("format", js.of(FORMAT)),
+            ("id", js.text("c1")),
+            ("kind", js.text("chat")),
+            ("messages", js.list([js.obj([
+                ("role", js.text("user")),
+                ("at", js.text("2026-10-01T09:00:00Z")),
+                ("text", js.text("the scan")),
+                ("attachments", js.list([js.obj([
+                    ("name", js.text("scan.tiff")),
+                    ("media_type", js.text("image/tiff")),
+                    ("size", js.of(size)),
+                    ("sha256", js.of(sha)),
+                    ("path", js.text("media/scan.tiff")),
+                ])])),
+            ])])),
+        ])
+        files.write_text(paths.join(chats, "c1.json"), js.raw_of(chat))?
+        files.write_text(paths.join(chats, "index.json"), js.raw_of(js.obj([
+            ("format", js.of(FORMAT)),
+            ("conversations", js.list([js.obj([("id", js.text("c1")), ("file", js.text("chats/c1.json"))])])),
+        ])))?
+
+        let blob_max = fragment.proto.limits.BLOB_MAX_BYTES
+        let cases: Vec<(str, u64, bool)> = [
+            ("an agent, acting for its owner", fragment.cli.session.upload_max(listed(.Some(blob_max)), true), true),
+            ("an agent, on an older platform", fragment.cli.session.upload_max(listed(.None), true), true),
+            ("a person, where the deployment takes more", fragment.cli.session.upload_max(listed(.Some(2 * UPLOAD_MAX)), false), true),
+            ("a person, at the default", fragment.cli.session.upload_max(listed(.Some(UPLOAD_MAX)), false), false),
+            ("a person, on an older platform", fragment.cli.session.upload_max(listed(.None), false), false),
+        ]
+        for (who, most, kept) in cases {
+            let s = spool()
+            defer { s.free() }
+            let problems = read(root.path, mut s, most)?
+            let held = read_back(s, "hermes-c1").messages[0].attachments.len()
+            if kept {
+                assert problems.is_empty() && held == 1 // {who}: {problems:?}
+                assert files.metadata("${s.media.at("media/$sha.tiff")}")?.len == size // {who}
+            } else {
+                assert problems.any({ p => p.contains("is $size bytes, past the $UPLOAD_MAX this platform takes") }) // {who}: {problems:?}
+                assert held == 0 && s.media.is_empty() // {who}: left out, its message kept
+            }
+        }
+    }
+}
+
+/// Goal: a conversation of a kind not asked for has none of its files
+/// read. Method: the export with a picture on its chat, read for its
+/// scheduled runs alone.
+test "a kind not asked for has no files read" {
+    provide { fcli.Host } {
+        let root = fragment.cli.session.tempdir()
+        defer { root.free() }
+        export(root.path)?
+        let png = b"\x89PNG fake bytes"
+        files.create_dir_all(paths.join(root.path, "chats/media"))?
+        files.write(paths.join(root.path, "chats/media/plot.png"), png)?
+        let chat_path = paths.join(root.path, "chats/sessions/c1.json")
+        let chat = js.parse_bytes(files.read(chat_path)?)?
+        let messages = js.items(js.at(chat, "messages"))
+        js.put(mut messages[0], "attachments", js.list([plot("media/plot.png", fragment.core.blob.sha256_hex(png), png.len())]))
+        js.put(mut chat, "messages", js.list(messages))
+        files.write_text(chat_path, js.raw_of(chat))?
+        let s = fragment.cli.session.Spool.new(sorted.Set.of([fragment.core.session.Kind.Cron]))?
+        defer { s.free() }
+        let problems = read(root.path, mut s, UPLOAD_MAX)?
+        assert problems.is_empty() // {problems:?}
+        assert s.entries.keys() == ["hermes-r1"]
+        assert s.media.is_empty() // the chat's picture is not read
+    }
+}
+
+/// Goal: an export is read only inside its `chats/`, and what it cannot
+/// read is a problem said, the rest read. Invalid: an index naming a
+/// file outside `chats/`, a file that is missing, a link out of the
+/// export, a device, another format.
+test "an export reads nothing outside its chats" {
+    provide { fcli.Host } {
+        let root = fragment.cli.session.tempdir()
+        defer { root.free() }
+        export(root.path)?
+        files.write_text(paths.join(root.path, "secret.json"), "{}")?
+        files.symlink(paths.join(root.path, "secret.json"), paths.join(root.path, "chats/sessions/linked.json"))?
+        files.symlink("/dev/zero", paths.join(root.path, "chats/sessions/zero.json"))?
+        files.symlink(paths.join(root.path, "chats/sessions"), paths.join(root.path, "chats/through"))?
+        let index = paths.join(root.path, "chats/index.json")
+        let v = js.parse_bytes(files.read(index)?)?
+        for (id, file) in [("x", "chats/../secret.json"), ("y", "chats/sessions/missing.json"), ("l", "chats/sessions/linked.json"), ("z", "chats/sessions/zero.json"), ("t", "chats/through/c1.json")] {
+            js.within(mut v, "conversations", { mut l => let _ = js.push(mut l, js.obj([("id", js.of(id)), ("file", js.of(file))])) })
+        }
+        files.write_text(index, js.raw_of(v))?
+        let s = spool()
+        defer { s.free() }
+        let problems = read(root.path, mut s, UPLOAD_MAX)?
+        assert s.entries.len() == 2
+        assert problems.len() == 5 // {problems:?}
+        assert problems.filter({ p => p.contains("no regular file of the export's") }).len() == 3 // {problems:?}
+        js.put(mut v, "format", js.text("finite-chat-archive/2"))
+        files.write_text(index, js.raw_of(v))?
+        let again = spool()
+        defer { again.free() }
+        assert base.refusal(try read(root.path, mut again, UPLOAD_MAX)).whole().contains("not the old Finite's export")
+    }
+}

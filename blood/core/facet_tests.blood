@@ -1,0 +1,149 @@
+namespace fragment.core.facet
+
+test "a runtime limit on the facet is told from the apps own failure" {
+    // as the runtime threw them on a preview
+    assert fragment.core.facet.at_limit("Too many subrequests by single Worker invocation. To configure this limit, refer to https://developers.cloudflare.com/workers/wrangler/configuration/#limits")
+    assert fragment.core.facet.at_limit("Worker exceeded CPU time limit.")
+    // the app's own, and the platform's refusal for now
+    assert !fragment.core.facet.at_limit("TypeError: x is not a function")
+    assert !fragment.core.facet.at_limit("Dynamic worker concurrency limit exceeded")
+    assert !fragment.core.facet.at_limit("")
+}
+
+priv const PLATFORM_JS: str = EMBED_PLATFORM_MJS
+
+/// The names `export const|function <name>` declares.
+priv fn exports(module: str) -> Vec<str> {
+    seq.filter_map(module
+        .lines(), { l => base.either((try l.strip_prefix("export const ")).ok(), (try l.strip_prefix("export function ")).ok()) })
+        .map({ rest => rest.split(" ")[0].split("(")[0].clone() })
+}
+
+/// The names platform.mjs imports from `./limits.js`.
+priv fn imported() -> Vec<str> {
+    let from = base.sure((try PLATFORM_JS.find(r#"} from "./limits.js";"#)), "platform.mjs imports from ./limits.js")
+    let start = base.sure((try PLATFORM_JS[..from].rfind("import {")), "the import opens") + "import {".len()
+    PLATFORM_JS[start..from].split(",").map({ n => base.trim(n) }).filter({ n => !n.is_empty() })
+}
+
+test "every name platform imports is exported once" {
+    let module = limits_js()
+    let exported = exports(module)
+    let names = imported()
+    assert !names.is_empty() // platform.mjs reads its limits from limits.js
+    for name in names {
+        assert exported.filter({ e => e == name }).len() == 1 // limits.js exports {name} once
+    }
+    // a module that failed to link would stop every app from loading
+    assert exported.len() == names.len() // limits.js exports only what platform.mjs imports: {exported:?} vs {names:?}
+}
+
+test "platform defines none of the limits itself" {
+    for (name, _) in numbers() {
+        assert !PLATFORM_JS.contains("const $name =") // platform.mjs redefines {name}
+    }
+    for literal in ["64 * 1024", "256 * 1024", "16 * 1024 * 1024", "\"constructor\"", "git-lfs"] {
+        assert !PLATFORM_JS.contains(literal) // platform.mjs spells out {literal} instead of importing it
+    }
+}
+
+test "the values are the rust ones" {
+    let module = limits_js()
+    // literal numbers, not the constants: a changed limit shows up here
+    for line in [
+        "export const RECORD_BODY_MAX_BYTES = 65536;",
+        "export const EFFECTS_MAX = 64;",
+        "export const PATH_MAX_BYTES = 300;",
+        "export const POINTER_MAX_BYTES = 200;",
+        "export const PUSH_WHO_MAX_CHARS = 64;",
+        "export const PUSH_PAYLOAD_MAX_BYTES = 3800;",
+        "export const PEOPLE_MAX = 64;",
+        "export const AI_TEXT_MAX_BYTES = 524288;",
+        r#"export const RESERVED_OP_NAMES = new Set(["constructor","fetch","alarm","webSocketMessage","webSocketClose","webSocketError"]);"#,
+    ] {
+        assert module.lines().any({ l => l == line }) // {line}
+    }
+}
+
+test "refusals decode to their codes" {
+    for (text, code) in [
+        (r#"{"error":"unknown_operation"}"#, fragment.proto.ErrorCode.UnknownOperation),
+        (r#"{"error":"conflicting_body"}"#, fragment.proto.ErrorCode.ConflictingBody),
+        (r#"{"error":"storage_full"}"#, fragment.proto.ErrorCode.StorageFull),
+    ] {
+        match (try decode<Mutated>(text)) {
+            .Ok(.Refused(r)) => { assert r.code() == code }
+            .Ok(.Ran(_)) => base.broken<()>("$text: it ran"),
+            .Err(why) => base.broken<()>("$text: ${why.says}"),
+        }
+    }
+    // a code the platform code never refuses with is not a refusal
+    assert (try decode<Queried>(r#"{"error":"app_failed"}"#)).is_err()
+    assert (try decode<Queried>(r#"{"error":"conflicting_body","result":1}"#)).is_err()
+}
+
+test "answers decode strictly" {
+    let .Ok(.Ran(m)) = (try decode<Mutated>(r#"{"replayed":true,"run":4,"effects":[],"result":{"id":1}}"#)) else { return base.broken("a replay") }
+    assert m.replayed && m.run == .Some(4) && m.result == r#"{"id":1}"#
+    // an ephemeral mutation keeps no ledger row, so it names no run
+    let .Ok(.Ran(m)) = (try decode<Mutated>(r#"{"replayed":false,"run":null,"effects":[],"result":1}"#)) else { return base.broken("an ephemeral run") }
+    assert m.run.is_none()
+    let .Ok(.Ran(m)) = (try decode<Mutated>(r#"{"replayed":false,"result":null,"effects":[{"push":"*","payload":{}}],"run":7}"#)) else { return base.broken("a run") }
+    assert (m.replayed, m.run, m.result) == (false, .Some(7), "null")
+    // what the author's realm could make of it: a missing key, a wrong type, an extra key, not JSON
+    for bad in [
+        r#"{"result":1,"effects":[],"run":7}"#,
+        r#"{"replayed":false,"result":1,"effects":[]}"#,
+        r#"{"replayed":"no","result":1,"effects":[],"run":7}"#,
+        r#"{"replayed":false,"result":1,"effects":[],"run":7,"principal":"x"}"#,
+        r#"{"replayed":false,"effects":[],"run":7}"#,
+        "[]",
+        "",
+    ] {
+        assert (try decode<Mutated>(bad)).is_err() // {bad}
+    }
+    let .Ok(.Ran(q)) = (try decode<Queried>(r#"{"result":[1, 2]}"#)) else { return base.broken("a query") }
+    assert q.result == "[1, 2]" // the result is the text the app answered, not re-serialized
+    assert (try decode<Queried>(r#"{"replayed":false,"result":1}"#)).is_err()
+    // a result spliced in from stored text cannot forge the envelope around it
+    for forged in [r#"{"result":1,"result":2}"#, r#"{"result":1}}"#, r#"{"result":1,"x":2}"#, r#"{"result":}"#] {
+        assert (try decode<Queried>(forged)).is_err() // {forged}
+    }
+    assert (try decode<Mutated>(r#"{"replayed":true,"run":1,"effects":[],"result":1,"run":2}"#)).is_err()
+}
+
+/// Goal: a result holding half a character is the app's failure, as it
+/// was when results were parsed (a raw value is checked only as JSON).
+/// Method: halves alone, in pairs, escaped, and after other escapes.
+test "half characters" {
+    for bad in [r#""\ud800""#, r#""\udc00""#, r#"["\ud83d"]"#, r#""\ud83d\u0041""#, r#""\ude00\ud83d""#, r#""a\n\udbff""#, r#""\\\ud800""#] {
+        assert has_lone_surrogate(bad) // {bad}
+        assert (try shape.decode<std.json.Value>(bad)).is_err() // serde_json's reader refuses {bad} too
+    }
+    for good in [r#""\ud83d\ude00""#, r#""😀""#, r#""\\ud800""#, r#""\u0041\n""#, r#"{"a":[1,"\"x\\"]}"#, "null"] {
+        assert !has_lone_surrogate(good) // {good}
+        assert (try shape.decode<std.json.Value>(good)).is_ok() // {good}
+    }
+    let .Err(why) = (try decode<Queried>(r#"{"result":"\ud800"}"#)) else { return base.broken("a half character is refused") }
+    assert why.says.contains("half of a character") // {why}
+}
+
+/// Goal: the cell's raw answer is the wire's `OpResult`. Method: what
+/// `Answered` writes, read back as the clients read it.
+test "answered is an op result" {
+    let result = js.raw(r#"{"id": 1, "text": "é"}"#)?
+    let text = shape.text(Answered { result, replayed: true })
+    let read: fragment.proto.OpResult = shape.decode(text)?
+    assert read == fragment.proto.OpResult { result: js.obj([("id", shape.of(1i64)), ("text", js.text("é"))]), replayed: true }
+}
+
+test "ledger rows decode strictly" {
+    assert decode_ledger(r#"{"result":null}"#)?.is_none()
+    let row = base.must((decode_ledger(r#"{"result":{"run":3,"effects":null}}"#)?), "it is there")
+    assert (row.run, row.effects.is_null()) == (3, true)
+    // every row holds the run it committed: one without is no row the platform code wrote
+    let unnumbered = r#"{"result":{"run":null,"effects":[]}}"#
+    for bad in [r#"{}"#, r#"{"result":{"effects":[]}}"#, r#"{"result":{"run":3}}"#, r#"{"result":{"id":"x","run":3,"effects":[]}}"#, unnumbered] {
+        assert (try decode_ledger(bad)).is_err() // {bad}
+    }
+}

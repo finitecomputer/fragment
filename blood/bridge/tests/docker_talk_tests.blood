@@ -1,0 +1,938 @@
+/// The Docker tests (`docker_tests` says what they are): a chat's words, cards, notices and files.
+namespace fragment.bridge.tests.docker
+
+/// Goal (the seam: docs/computers.md, "Data and the restore gate"): a temp file an
+/// agent's tools make is its work (`/data/work/<profile>/tmp`), saved with
+/// it, never Hermes' home. Hermes points every child's `TMPDIR` at its
+/// home's `cache/scratch` (`hermes_constants.apply_scratch_tmp_env`), for an
+/// agent's the profile's, which until 2026-10-07 was a directory under
+/// Hermes' home (`/data/hermes/profiles/juniper--k3x9/cache/scratch`); the
+/// image makes it a link into the work (`hermes::tmp_dir`). Each way a tool
+/// runs is given its environment its own way, so each is asked: its
+/// terminal (`mktemp`), a background process it starts (`mktemp`, its path
+/// written to a file), and execute_code (Python's `tempfile`), whose
+/// scripts Hermes gives the gateway's own temp directory instead
+/// (docs/technical-debt-ledger.md, "An agent's execute_code makes its temp
+/// files in Hermes' home"): pinned here, so the day Hermes fixes it this
+/// fails and the entry goes. Then Hermes' own use of the scratch: a file
+/// made there and named in the reply's `MEDIA:` tag, as Hermes' prompts
+/// suggest, is still sent, read through the link.
+@tag("docker")
+test "a tools temp files are its work" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let chat = fake.chat("temp", ["juniper"])
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [])
+            within(fake, chat, c, 180_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+            let its_tmp = "/data/work/juniper--k3x9/tmp"
+            let terminal = tool_said(fake, chat, c, "run: echo tmpdir=$$TMPDIR made=$(mktemp)")
+            let started = "/data/work/juniper--k3x9/started-temp.txt"
+            let background = tool_said(fake, chat, c, "start: echo made=$(mktemp) > $started")
+            let background = started_said(c, started, background)
+            let code = tool_said(fake, chat, c, "code: import tempfile; print('made=' + tempfile.mkstemp()[1])")
+            let made = [("its terminal", terminal.clone()), ("a background process", background), ("execute_code", code)]
+            for (tool, text) in made {
+                let path = said(text, "made")
+                os.warn("temp: $tool made ${base.quoted(path)}, in ${base.quoted(leads_to(c, path))}")
+            }
+            os.warn("temp: the gateway's own scratch holds ${base.quoted(c.exec_out(["ls", "-A", "/data/hermes/cache/scratch"]))}")
+            let tmpdir = said(terminal, "tmpdir")
+            assert leads_to(c, tmpdir) == its_tmp // its terminal's TMPDIR ({tmpdir:?}) is its work's: {terminal}
+            for (tool, text) in made {
+                let path = said(text, "made")
+                assert path.starts_with("/") // {tool} said where it made its temp file: {text:?}
+                let in_fact = leads_to(c, path)
+                if tool == "execute_code" {
+                    assert in_fact.starts_with("/data/hermes/cache/scratch/") // execute_code's temp file is no longer the gateway's own but {in_fact:?}: Hermes now keeps its scratch marker for execute_code's scripts, so drop the ledger's entry ("An agent's execute_code makes its temp files in Hermes' home") and hold it to its work with the rest
+                } else {
+                    assert in_fact.starts_with("$its_tmp/") // {tool}'s temp file {path:?} is in its work, not {in_fact:?}
+                }
+            }
+            let turn = asked(fake, chat, c, "send: f=$(mktemp --suffix=.txt) && echo temp-sent > $$f && echo made=$$f", { w, turn => reply_with_file(w, chat, turn).is_some() })
+            {
+                let w = fake.seen()
+                let reply = base.must(reply_with_file(w, chat, turn), "it is there")
+                let sent = blob_of(w, chat, js.word(js.nth(js.at(reply, "attachments"), 0), "sha256"))
+                assert sent == .Some(b"temp-sent\n".to_vec()) // the temp file Hermes sent is the one in its work: {reply}
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// What the background process that `terminal` told of wrote to `started`,
+/// once it has.
+priv fn started_said(c: Container, started: str, terminal: str) -> str needs { bridge.All } {
+    let t = clock.now()
+    // bounded: a minute
+    while !c.exec(["test", "-s", started.clone()]) {
+        holds(c, clock.now() - t < os.secs(60), "the background process wrote nothing; the terminal said ${base.quoted(terminal)}")
+        let _ = task.sleep(os.ms(250))
+    }
+    c.exec_out(["cat", started.clone()])
+}
+
+/// `turn`'s reply in `chat` that carries a file.
+priv fn reply_with_file(w: fragment.bridge.tests.support.fake.World, chat: str, turn: str) -> Option<std.json.Value> {
+    w.bodies(chat, "chat", "reply").find({ r => js.word(r, "turn") == turn && js.pointer(r, "/attachments").is_some() })
+}
+
+/// The bytes of `chat`'s blob `sha`.
+priv fn blob_of(w: fragment.bridge.tests.support.fake.World, chat: str, sha: str) -> Option<Vec<u8>> {
+    let (_, bytes) = w.fragments.at(chat).blobs.get(sha)?
+    .Some(bytes)
+}
+
+
+/// How many recordings the route has transcribed.
+priv fn transcribed(model: fragment.bridge.tests.support.model.Model) -> u64 {
+    seq.keep(model.calls(), { c => c.path.ends_with("/audio/transcriptions") }).len()
+}
+
+/// `audio` said in `chat` by paul as the recording `name`, no words with it.
+priv fn say_memo(fake: fragment.bridge.tests.support.fake.Fake, chat: str, name: str, audio: [u8]) needs { bridge.All } {
+    let sha = put_blob(fake, chat, "audio/wav", audio)
+    let _ = fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([
+        ("attachments", js.list([js.obj([
+            ("sha256", js.of(sha)),
+            ("size", js.of(audio.len())),
+            ("type", js.text("audio/wav")),
+            ("name", js.of(name)),
+        ])])),
+    ]))
+}
+
+/// Goal (Paul on preview, 2026-10-16: asked its version, an agent read
+/// "0.0.0" from Hermes' package metadata, and found `hermes` only by its
+/// full path): an agent runs Hermes' own CLI by name, each way its tools
+/// run a command. Its terminal and a background process it starts run in
+/// a login shell (`bash -l`, `bash -lic`), where Debian's `/etc/profile`
+/// sets PATH anew, without the image's `/opt/hermes/bin`; the image puts
+/// `hermes` in `/usr/local/bin` (images/hermes/Dockerfile). Pinned that
+/// it is the image's that the terminal finds, so the day Hermes' login
+/// shell keeps the image's PATH this fails and that file goes. Invalid
+/// (Paul, 2026-10-20: an agent asked to check something hourly had no
+/// scheduler that lasted): `hermes cron` in its terminal is refused (exit
+/// 2), saying to add a schedule (`fragment schedule add`) instead.
+@tag("docker")
+test "an agent runs hermes by name" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let chat = fake.chat("by-name", ["juniper"])
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [])
+            within(fake, chat, c, 180_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+            // what Hermes says it is, by its full path: `Hermes Agent v0.21.7`
+            let full = c.exec_out(["/command/s6-setuidgid", "hermes", "/opt/hermes/bin/hermes", "--version"])
+            let version = (seq.first(full.lines()) ?? "").split(" (")[0]
+            assert version.starts_with("Hermes Agent v") // Hermes says its version by its full path: {full:?}
+            let terminal = tool_said(fake, chat, c, "run: echo found=$(command -v hermes) && hermes --version")
+            let started = "/data/work/juniper--k3x9/started-hermes.txt"
+            let background = tool_said(fake, chat, c, "start: hermes --version > $started 2>&1")
+            let background = started_said(c, started, background)
+            let code = tool_said(fake, chat, c, "code: import subprocess; print(subprocess.run(['hermes', '--version'], capture_output=True, text=True).stdout)")
+            let ran = [("its terminal", terminal.clone()), ("a background process", background), ("execute_code", code)]
+            for (tool, text) in ran {
+                os.warn("by name: $tool said ${base.quoted(text)}")
+            }
+            for (tool, text) in ran {
+                assert text.contains(version) // {tool} runs `hermes` by name, as {version:?}: {text:?}
+            }
+            let found = said(terminal, "found")
+            assert found == "/usr/local/bin/hermes" // its terminal found Hermes' CLI at {found:?}: at /opt/hermes/bin/hermes, Hermes' login shell keeps the image's PATH now, and /usr/local/bin/hermes (images/hermes/Dockerfile) can go
+            // Hermes' own scheduler is off (decision 38): in its terminal, `hermes
+            // cron` is refused, pointing at the platform's routines; `--version`
+            // passed through above
+            let cron = tool_said(fake, chat, c, "run: hermes cron list 2>&1; echo cron-exit=$?")
+            os.warn("by name: hermes cron said ${base.quoted(cron)}")
+            assert said(cron, "cron-exit") == "2" // the image's hermes refuses `hermes cron`: {cron:?}
+            assert cron.contains("fragment schedule add --routine") // and says to add a schedule instead: {cron:?}
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (FIN-980): tunnels are not allowed on a computer, and the image
+/// ships none. Run by name in an agent's terminal, as an agent following a
+/// skill would, `cloudflared tunnel --url …` and `ngrok http …` start
+/// nothing: each is the image's stand-in (images/hermes/no-tunnel), which
+/// exits 1 saying tunnels and port forwarding are not allowed, why, and to
+/// publish with `fragment deploy` instead.
+@tag("docker")
+test "a tunnel by name says to deploy instead" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            for (name, run) in [("cloudflared", "cloudflared tunnel --url http://localhost:8080"), ("ngrok", "ngrok http 8080")] {
+                let out = tool_said(fake, chat, c, "run: echo found=$(command -v $name); $run 2>&1; echo tunnel-exit=$?")
+                os.warn("tunnels: $run said ${base.quoted(out)}")
+                assert said(out, "found") == "/usr/local/bin/$name" // the image's stand-in, by name: {out:?}
+                assert said(out, "tunnel-exit") == "1" // {run} starts nothing: {out:?}
+                for says in ["$name is not available on this computer", "tunnels and port forwarding are not allowed here", "your owner's accounts and credit", "fragment deploy"] {
+                    assert out.contains(says) // {run} says {says:?}: {out:?}
+                }
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (Paul on p5, 2026-10-09: "'other' type your answer for questions
+/// doesn't work very well"): real Hermes' clarify with choices is a card
+/// showing its question, its "Other" answered in words; answered so on the
+/// card, the words reach the clarify as its answer (the bridge sends them
+/// right after the answer, and Hermes waits on words as it takes it), and
+/// the turn's one reply quotes them: nothing asks "Type your answer:".
+@tag("docker")
+test "other answered in words on its card" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let said = says(fake, chat, "clarify: Which color? | red | blue")
+            let turn = turn_of("juniper--k3x9", chat, said)
+            within(fake, chat, c, 120_000, "the clarify's card", { w => card_of(w, chat, turn).is_some() })
+            let p = base.must(card_of(fake.seen(), chat, turn), "it is there")
+            let words = seq.map(js.items(js.at(p, "options")), { o => (js.word(o, "id"), js.at(o, "words") == js.yes(true)) })
+            // its question without the glyph (v0.21.6 adds a line on "skip")
+            assert js.word(p, "text").starts_with("Which color?") // {p}
+            assert words == [("c0", false), ("c1", false), ("other", true)] // {p}
+            let _ = fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([
+                ("kind", js.text("prompt_response")),
+                ("prompt", js.at(p, "prompt")),
+                ("option", js.text("other")),
+                ("text", js.text("purple")),
+            ]))
+            within(fake, chat, c, 120_000, "the turn's end", { w => ended_turn(w, chat, turn) })
+            {
+                let w = fake.seen()
+                let replies = texts_of(w, chat, turn)
+                assert replies.len() == 1 && replies[0].contains("purple") // its one reply quotes the words, nothing asks for them: {replies:?}
+                let closed = base.must(w.bodies(chat, "work", "turn.prompt.closed").find({ x => js.word(x, "turn") == turn }), "it is there")
+                assert js.word(closed, "option") == "other" && js.word(closed, "text") == "purple" // {closed}
+                let end = base.must(end_of(w, chat, turn), "it is there")
+                assert js.word(end, "outcome") == "idle" // {end}
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (the review of #1936, 2026-12-21: a voice message sent as the
+/// reply to an open card of choices closed it with `voice.ogg`, and Hermes
+/// never got the recording): real Hermes' clarify card answered by a voice
+/// memo alone is answered with what the memo says, transcribed once
+/// through the route, its card saying a voice message answered it, and the
+/// answer starts no turn of its own. Method: the card, then a memo (a WAV
+/// that says its words, as the scripted model reads them) said as a
+/// message in the chat; the route's transcriptions, and the turn's reply,
+/// which quotes the clarify's answer.
+@tag("docker")
+test "a card answered by a voice memo is answered with its words" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let said = says(fake, chat, "clarify: Which color? | red | blue")
+            let turn = turn_of("juniper--k3x9", chat, said)
+            within(fake, chat, c, 120_000, "the clarify's card", { w => card_of(w, chat, turn).is_some() })
+            let words = "purple like a plum"
+            let audio = fragment.bridge.tests.support.model.memo(words)
+            let heard_before = transcribed(model)
+            say_memo(fake, chat, "voice.wav", audio)
+            within(fake, chat, c, 120_000, "the turn's end", { w => ended_turn(w, chat, turn) })
+            let heard = transcribed(model) - heard_before
+            {
+                let w = fake.seen()
+                let replies = texts_of(w, chat, turn)
+                assert (seq.last(replies) is .Some(r) && r.contains(words) && !r.contains("voice.wav")) // the memo's words answered the clarify, not its file: {replies:?}
+                let closed = base.must(w.bodies(chat, "work", "turn.prompt.closed").find({ x => js.word(x, "turn") == turn }), "it is there")
+                assert js.word(closed, "option") == "other" && js.word(closed, "text") == "Voice message" // {closed}
+                assert w.bodies(chat, "work", "turn.start").len() == 2 // the answer started no turn of its own (hello, then this one)
+            }
+            assert heard == 1 // the memo transcribed once, through the route
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (the owner's commands, docs/chat-records.md; Hermes v0.21.6's
+/// manifest, relay/menu.rs): real Hermes takes a `{kind: "command"}` the
+/// bridge says as it is, as its own command, never as words for its model:
+/// `/usage` is answered with the session's usage, no model call; `/steer`
+/// lands in the running turn (its words in the model's next request,
+/// after the tool), and Hermes' word on it is a message of its own; a
+/// message quoting the agent's reply reaches the model as Hermes' quoted
+/// reply (`[Replying to your previous message: "…"]`); `/new` starts a new
+/// session for the chat, so the next message's request holds none of the
+/// chat before; `/model … --global` is refused, its end saying why, and
+/// Hermes never hears it.
+@tag("docker")
+test "commands and quotes reach hermes" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+
+            // /usage: Hermes' own answer, no model call
+            let before = model.calls().len()
+            let usage = turn_of("juniper--k3x9", chat, command(fake, chat, "usage", ""))
+            within(fake, chat, c, 120_000, "/usage's end", { w => ended_turn(w, chat, usage) })
+            let said = reply_text(fake.seen(), chat, usage) ?? ""
+            os.warn("commands: /usage said ${base.quoted(said)}")
+            assert std.text.lower(said).contains("token") || std.text.lower(said).contains("usage") // Hermes' usage, not the model's words: {said:?}; {}
+            assert !said.starts_with("scripted:") // {said:?}
+            assert !named_since(model, before, "/usage") // no model call for it
+
+            // a quote of the agent's first reply
+            let first = base.must(fake.seen().records(chat, "chat").find({ r => js.at(js.at(r, "body"), "turn").as_str().is_some() }), "it is there")
+            let quoted = js.word(js.at(first, "body"), "text")
+            let q = turn_of("juniper--k3x9", chat, fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([("text", js.text("what did you mean")), ("reply_to", js.at(first, "seq"))])))
+            within(fake, chat, c, 120_000, "the quoting message's end", { w => ended_turn(w, chat, q) })
+            let (words, _) = base.must(asked_with(model.calls(), "what did you mean"), "a request for the quoting message; ${told(fake, chat, c)}")
+            os.warn("commands: the quote as the model saw it: ${base.quoted(words)}")
+            assert words.contains("[Replying to your previous message: \"$quoted\"]") // Hermes' quoted reply, its own: {asked:?}
+
+            // /steer while a turn runs its tool: into that turn
+            let slow = turn_of("juniper--k3x9", chat, says(fake, chat, "use the terminal slowly"))
+            within(fake, chat, c, 120_000, "the slow tool is running", { _ => c.exec(["pgrep", "-f", "^sleep 8$"]) })
+            let steer = command(fake, chat, "steer", "and say blue")
+            within(fake, chat, c, 120_000, "the slow turn's end", { w => ended_turn(w, chat, slow) })
+            let steered = named_since(model, 0, "and say blue")
+            let word = fake.seen().bodies(chat, "chat", "reply").find({ r => js.word(r, "text").starts_with("⏩") })
+            os.warn("commands: steer's word ${std.json.encode(word ?? .Null)}")
+            assert steered // the steer is in a request of the running turn's; {}
+            {
+                let w = fake.seen()
+                assert w.bodies(chat, "work", "turn.start").all({ s => js.at(js.at(s, "cause"), "seq") != js.at(steer, "seq") }) // the steer is no turn of its own
+                let word = base.must(word, "Hermes' word on the steer")
+                assert js.word(word, "turn") != slow // a message of its own, not the running turn's: {word}
+            }
+
+            // /new: a new session for the chat
+            let fresh = turn_of("juniper--k3x9", chat, command(fake, chat, "new", ""))
+            within(fake, chat, c, 120_000, "/new's end", { w => ended_turn(w, chat, fresh) })
+            os.warn("commands: /new said ${base.quoted(reply_text(fake.seen(), chat, fresh) ?? "")}")
+            let after = turn_of("juniper--k3x9", chat, says(fake, chat, "a fresh start"))
+            within(fake, chat, c, 120_000, "the next message's end", { w => ended_turn(w, chat, after) })
+            let request = base.must(model.calls().find({ x => x.path.ends_with("/chat/completions") && asked_with([x.clone()], "a fresh start").is_some() }), "a request for the next message")
+            let history = std.json.encode(js.at(request.body, "messages"))
+            for before in ["what did you mean", "use the terminal slowly", "[paul] hello"] {
+                assert !history.contains(before) // the new session holds none of the chat before ({earlier:?}): {history}
+            }
+
+            // /model: the model its tier runs, by its id, and the ids the route takes
+            let before = model.calls().len()
+            let shown = model_shown(fake, chat, c)
+            os.warn("commands: /model said ${base.quoted(shown)}")
+            assert shown.contains(fragment.bridge.tests.support.model.CHEAP_ID) && !shown.starts_with("scripted:") // Hermes' /model names the real model: {shown:?}; {}
+            assert !named_since(model, before, "/model") // no model call for it
+
+            // refused: never said to Hermes
+            let global = turn_of("juniper--k3x9", chat, command(fake, chat, "model", "glm --global"))
+            within(fake, chat, c, 30_000, "the refused command's end", { w => ended_turn(w, chat, global) })
+            {
+                let w = fake.seen()
+                let end = base.must(end_of(w, chat, global), "it is there")
+                assert js.word(end, "outcome") == "error" // {end}
+                assert js.word(end, "error").contains("this chat's session alone") // {end}
+            }
+            assert !c.logs().lines().any({ l => l.contains("\"relay.inbound\"") && l.contains(global) }) // never handed to Hermes
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// The owner's command `name` with `args`, said by paul in `chat`: its record.
+priv fn command(fake: fragment.bridge.tests.support.fake.Fake, chat: str, name: str, args: str) -> std.json.Value needs { bridge.All } {
+    fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([("kind", js.text("command")), ("command", js.of(name)), ("args", js.of(args))]))
+}
+
+/// Whether a request to the model from `since` on holds `words` in its messages.
+priv fn named_since(model: fragment.bridge.tests.support.model.Model, since: u64, words: str) -> bool {
+    model.calls()[since..].any({ x => std.json.encode(js.at(x.body, "messages")).contains(words) })
+}
+
+/// Match the full lane's short narration and instant command: one final
+/// reply, with pre-tool words retaining their non-final semantics.
+@tag("docker")
+test "short narration keeps its interim semantics" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            for _ in 0..6 {
+                let turn = asked(fake, chat, c, "brief narration\nnarrate: echo narrated-ran", { w, turn => ended_turn(w, chat, turn) })
+                let replies = replies_of(fake.seen(), chat, turn)
+                assert replies.len() == 2 // {replies:?}
+                assert replies[0] == js.obj([("turn", js.of(turn)), ("text", js.text("Let me check that.")), ("interim", js.yes(true))])
+                assert js.pointer(replies[1], "/interim").is_none() // {replies:?}
+                assert js.word(replies[1], "text").contains("narrated-ran")
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (the finite-mono parity audit, 2026-10-09: an image an agent made
+/// with FAL's image generation showed as a bare link): real Hermes sends a
+/// reply's image link by its URL (`send_media`), and the bridge fetches it:
+/// the reply carries the image as the chat's blob, its bytes the
+/// provider's, and no link as text. Method: the scripted model answers
+/// `image: <url>` with that image as markdown, as a model whose tool made
+/// one does, and its own server is the provider's CDN; it is on this host,
+/// a local address, so the bridge is told it may fetch from one
+/// (`BRIDGE_MEDIA_LOCAL=allow`, a test's: refused otherwise, tests/relay.rs).
+@tag("docker")
+test "an image sent by url is the replys file" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [("BRIDGE_MEDIA_LOCAL", "allow")])
+            within(fake, chat, c, 180_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+            let url = "http://model.fragment.internal:${model.addr.port()}/generated/cat.png"
+            let turn = asked(fake, chat, c, "image: $url", { w, turn => ended_turn(w, chat, turn) })
+            {
+                let w = fake.seen()
+                let said = replies_of(w, chat, turn)
+                os.warn("image: the turn said ${listed(said)}")
+                let file = base.must(said.find({ r => js.pointer(r, "/attachments").is_some() }), "a reply with the image: ${listed(said)}")
+                let sent = js.nth(js.at(file, "attachments"), 0)
+                assert js.word(sent, "type") == "image/png" // {file}
+                assert blob_of(w, chat, js.word(sent, "sha256")) == .Some(fragment.bridge.tests.support.model.IMAGE[..].to_vec()) // the chat's blob is the provider's image
+                assert !said.any({ r => js.word(r, "text").contains(url) }) // no link as text: {said:?}
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (Skyler's agent on production, 2026-10-26: its routine every 15
+/// minutes, which had nothing to tell, posted "⚠️ The model returned only a
+/// silence marker for a message that needed a reply" at each fire): on the
+/// real Hermes, a routine whose model answers exactly `[SILENT]` says
+/// nothing in its chat (no reply, no notice) and ends idle, as Hermes' own
+/// cron delivers nothing for it. A person's message answered so gets
+/// Hermes' warning, its reply, in the words the bridge knows it by
+/// (`wire::UNEXPECTED_SILENCE`: a Hermes that says it otherwise fails here);
+/// a routine with something to say says it. Method: the scripted model
+/// answers `[SILENT]` to a message telling it to end its turn with exactly
+/// that.
+@tag("docker")
+test "a routine may say nothing" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+
+            let t0 = clock.now()
+            let quiet = routine(fake, chat, "check the shelf; if it has not changed, end this turn with exactly [SILENT]")
+            within(fake, chat, c, 180_000, "the silent routine's end", { w => end_of(w, chat, quiet).is_some() })
+            os.warn("silent: a routine with nothing to tell ended in ${(clock.now() - t0) / os.ms(1)} ms")
+            let theirs = asked(fake, chat, c, "end this turn with exactly [SILENT]", { w, turn => end_of(w, chat, turn).is_some() })
+            let tells = routine(fake, chat, "water the plants")
+            within(fake, chat, c, 180_000, "the routine's reply", { w => end_of(w, chat, tells).is_some() })
+            // what Hermes would say after a turn's end (a notice, a late reply), said by now
+            let _ = task.sleep(os.secs(5))
+            let detail = told(fake, chat, c)
+            {
+                let w = fake.seen()
+                assert js.word(base.must(end_of(w, chat, quiet), "it is there"), "outcome") == "idle" // {detail}
+                assert spoken(w, chat, quiet).is_empty() // the silent routine says nothing: {detail}
+                assert !w.bodies(chat, "work", "turn.notice").any({ n => js.word(n, "turn") == quiet }) // nor a notice: {detail}
+                assert spoken(w, chat, theirs) == [fragment.bridge.runtime.relay.wire.UNEXPECTED_SILENCE] // a person's message answered with silence gets Hermes' warning, in these words: {detail}
+                assert js.word(base.must(end_of(w, chat, theirs), "it is there"), "outcome") == "idle"
+                let reply = spoken(w, chat, tells)
+                assert reply.len() == 1 && reply[0].starts_with("scripted:") && reply[0].contains("water the plants") // the routine with something to tell says it: {detail}
+            }
+            let logs = c.logs()
+            let ops = seq.keep(logs.lines(), { l => l.contains(quiet) && (l.contains("\"relay.op\"") || l.contains("\"relay.silent\"")) })
+            os.warn("silent: what Hermes sent for the routine ${base.quoted_all(ops)}")
+            assert ops.any({ l => l.contains("\"relay.silent\"") }) // the bridge said why it said nothing: {ops:?}
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// The agent's routine saying `text`, for `chat`: the turn it starts.
+priv fn routine(fake: fragment.bridge.tests.support.fake.Fake, chat: str, text: str) -> str needs { bridge.All } {
+    let fired = fake.with({ mut w => w.append("juniper--k3x9", "tasks", "npub1juniper", js.obj([("kind", js.text("routine")), ("text", js.of(text)), ("chat", js.of(chat))])) })
+    fragment.bridge.records.turn_id("juniper--k3x9", "juniper--k3x9", "tasks", base.must(js.at(fired, "seq").as_u64(), "it is there"))
+}
+
+/// The words of `turn`'s replies in `chat`, of those that have some.
+priv fn spoken(w: fragment.bridge.tests.support.fake.World, chat: str, turn: str) -> Vec<str> {
+    seq.filter_map(replies_of(w, chat, turn), { r => js.at(r, "text").as_str() })
+}
+
+/// Goal (the finite-mono parity audit, 2026-10-09: a question in words left
+/// the page saying "Juniper is working"): real Hermes' open clarify (no
+/// choices: `❓ <question>`) is the turn's reply, then a `turn.asked` naming
+/// its asker, once; the asker's next message is its answer, and the turn's
+/// reply after quotes it.
+@tag("docker")
+test "a question in words says whose answer it waits for" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let said = says(fake, chat, "clarify: What should I call the plant?")
+            let turn = turn_of("juniper--k3x9", chat, said)
+            within(fake, chat, c, 120_000, "the question, and whose answer it waits for", { w => !work_of(w, chat, "turn.asked", turn).is_empty() })
+            {
+                let w = fake.seen()
+                assert work_of(w, chat, "turn.asked", turn) == [js.obj([
+                    ("kind", js.text("turn.asked")),
+                    ("turn", js.of(turn)),
+                    ("asks", js.of(fragment.bridge.tests.support.fake.person("paul"))),
+                ])]
+                let replies = texts_of(w, chat, turn)
+                assert replies.len() == 1 && replies[0].starts_with("What should I call the plant?") // the question is its reply, before: {replies:?}
+            }
+            let _ = says(fake, chat, "Fernando")
+            within(fake, chat, c, 120_000, "the turn's end", { w => ended_turn(w, chat, turn) })
+            {
+                let w = fake.seen()
+                let replies = texts_of(w, chat, turn)
+                assert (seq.last(replies) is .Some(r) && r.contains("Fernando")) // the answer reached the clarify: {replies:?}
+                assert work_of(w, chat, "turn.asked", turn).len() == 1 // asked once
+                let started = w.bodies(chat, "work", "turn.start").len()
+                assert started == 2 // the answer started no turn of its own (hello, then this one)
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (Austin, 2026-11-17: a voice memo sent as the answer to a question
+/// in words was never transcribed, so the agent transcribed it itself):
+/// real Hermes' open clarify answered with a voice memo is answered with
+/// what the memo says, transcribed once through the route, and the answer
+/// starts no turn of its own. Method: the question, then a memo (a WAV that
+/// says its words, as the scripted model reads them) said as the answer;
+/// the route's transcriptions, and the turn's reply after, which quotes
+/// the clarify's answer.
+@tag("docker")
+test "a question in words is answered by a voice memo" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let said = says(fake, chat, "clarify: What should I call the plant?")
+            let turn = turn_of("juniper--k3x9", chat, said)
+            within(fake, chat, c, 120_000, "the question, and whose answer it waits for", { w => !work_of(w, chat, "turn.asked", turn).is_empty() })
+            let words = "call it fernando the fern"
+            let audio = fragment.bridge.tests.support.model.memo(words)
+            let heard_before = transcribed(model)
+            say_memo(fake, chat, "voice-memo.wav", audio)
+            within(fake, chat, c, 120_000, "the turn's end", { w => ended_turn(w, chat, turn) })
+            let heard = transcribed(model) - heard_before
+            assert heard == 1 // the memo transcribed once, through the route
+            {
+                let w = fake.seen()
+                let replies = texts_of(w, chat, turn)
+                assert (seq.last(replies) is .Some(r) && r.contains(words)) // the memo's words answered the clarify: {replies:?}
+                assert work_of(w, chat, "turn.asked", turn).len() == 1 // asked once
+                assert w.bodies(chat, "work", "turn.start").len() == 2 // the answer started no turn of its own (hello, then this one)
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (the council on this change, 2026-11-17): a voice memo Hermes hears
+/// no words in leaves its clarify open, and says nothing, so the bridge
+/// keeps the question open too: the asker's retry, in words, answers it,
+/// and no turn of its own is started. Method: the question, a memo that
+/// says nothing (the scripted model hears it so), then the words; the
+/// turn's reply quotes the clarify's answer.
+@tag("docker")
+test "a voice memo heard as nothing leaves the question to answer again" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let said = says(fake, chat, "clarify: What should I call the plant?")
+            let turn = turn_of("juniper--k3x9", chat, said)
+            within(fake, chat, c, 120_000, "the question, and whose answer it waits for", { w => !work_of(w, chat, "turn.asked", turn).is_empty() })
+            let audio = fragment.bridge.tests.support.model.memo("")
+            say_memo(fake, chat, "voice-memo.wav", audio)
+            // Hermes heard it as nothing, and keeps its clarify
+            let t = clock.now()
+            while !c.logs().contains("voice transcription produced no usable text") && !c.exec_out(["sh", "-c", "grep -rl 'voice transcription produced no usable text' /data/hermes/logs /data/hermes/profiles/*/logs 2>/dev/null | head -1"]).contains("log") {
+                assert (clock.now() - t) < os.secs(90) // Hermes never kept its clarify for a memo with no words
+                let _ = task.sleep(os.ms(500))
+            }
+            let _ = says(fake, chat, "Fernando")
+            within(fake, chat, c, 120_000, "the turn's end", { w => ended_turn(w, chat, turn) })
+            {
+                let w = fake.seen()
+                let replies = texts_of(w, chat, turn)
+                assert (seq.last(replies) is .Some(r) && r.contains("Fernando")) // the retry answered the clarify: {replies:?}
+                assert w.bodies(chat, "work", "turn.start").len() == 2 // the retry started no turn of its own (hello, then this one)
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (the finite-mono parity audit, 2026-10-09: a step read as its raw
+/// tool name and its arguments cut at 40 characters): real Hermes' steps
+/// say what they do. Its terminal, write_file and execute_code calls are
+/// each their tool, their category, and Hermes' own preview of the call
+/// whole up to the bridge's 140 (the image's plugin asks for that), not
+/// Hermes' 40.
+@tag("docker")
+test "steps say what they do" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+
+            // each past Hermes' default preview of 40
+            let command = "echo a-command-that-runs-well-past-forty-characters-0123456789"
+            let path = "/data/work/juniper--k3x9/a-file-whose-path-runs-past-forty-characters.txt"
+            let code = "print('a script whose one line runs well past forty characters')"
+            for (said, tool, category, args) in [("run: $command", "terminal", "shell", command), ("write: $path", "write_file", "write", path), ("code: $code", "execute_code", "shell", code)] {
+                let turn = asked(fake, chat, c, said, { w, turn => ended_turn(w, chat, turn) })
+                let got = work_of(fake.seen(), chat, "turn.step", turn)
+                os.warn("steps: ${base.quoted(said)} is ${listed(got)}")
+                assert got.any({ s => js.word(s, "tool") == tool && js.word(s, "category") == category && js.word(s, "args") == args }) // {said:?}: a step {want:?}, its preview whole; got {got:?}
+                recorded_before(c, fake.seen(), chat, turn, said)
+            }
+            // phase 4 (Alex on #823): three responses of one turn each name their
+            // call `call_0`, the last two the same command: each is a call of its
+            // own, recorded under its response, which its step names
+            let said = "reuse: echo first-of-three | echo again-of-three | echo again-of-three"
+            let turn = asked(fake, chat, c, said, { w, turn => ended_turn(w, chat, turn) })
+            recorded_before(c, fake.seen(), chat, turn, said)
+            {
+                let w = fake.seen()
+                let calls = work_of(w, chat, "turn.call", turn)
+                let shown = seq.map(calls, { c => (js.word(c, "tool_call_id"), js.word(c, "args")) })
+                assert shown == [("call_0", "echo first-of-three"), ("call_0", "echo again-of-three"), ("call_0", "echo again-of-three")] // each call its own record: {calls:#?}
+                let responses = sorted.Set.of(seq.filter_map(calls, { c => js.at(c, "response").as_str() }))
+                assert responses.len() == 3 // each its own response's: {calls:#?}
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// phase 4: each step's call was recorded as asked for before it, by
+/// Hermes' post_api_request, under the response its step names (its own
+/// id, or Hermes' rename of it: `call_0_d2`), with its tool and preview.
+priv fn recorded_before(c: Container, w: fragment.bridge.tests.support.fake.World, chat: str, turn: str, said: str) needs { bridge.All } {
+    let work = seq.keep(w.records(chat, "work"), { r => js.word(js.at(r, "body"), "turn") == turn })
+    for (i, record) in seq.numbered(work) {
+        let step = js.at(record, "body")
+        if js.word(step, "kind") != "turn.step" {
+            continue
+        }
+        let response = js.at(step, "response")
+        holds(c, response.as_str().is_some(), "${base.quoted(said)}: the image's step names its response: ${std.json.encode(record)}")
+        let called = work[..i].any({ r =>
+            let b = js.at(r, "body")
+            js.word(b, "kind") == "turn.call" && js.at(b, "response") == response && js.at(b, "tool") == js.at(step, "tool") && js.at(b, "args") == js.at(step, "args")
+        })
+        holds(c, called, "${base.quoted(said)}: the call of step ${std.json.encode(record)} recorded before it, under its response; work: ${listed(work)}")
+    }
+}
+
+/// Goal (Paul on production, 2026-10-24: an agent's words mid-turn were
+/// cut to a step's 300 characters and folded into its steps, "I can't read
+/// it all"; everything the agent says is a reply in the chat): real
+/// Hermes' words before a tool call, said in the response that calls it,
+/// are a reply of their own, whole, posted before the step and marked
+/// `interim`; the step carries no words; the turn's answer is a reply after
+/// it. Two full replies, one step. Method: the scripted model says a long
+/// answer before its instant terminal call (`narrate:`). The companion
+/// short-narration test also covers a result overtaking the first Relay send.
+@tag("docker")
+test "words before a tool call are a reply" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let turn = asked(fake, chat, c, "narrate: echo narrated-ran", { w, turn => ended_turn(w, chat, turn) })
+            {
+                let w = fake.seen()
+                let replies = seq.keep(w.records(chat, "chat"), { r => js.word(js.at(r, "body"), "turn") == turn })
+                let steps = seq.keep(w.records(chat, "work"), { r => js.word(js.at(r, "body"), "turn") == turn && js.word(js.at(r, "body"), "kind") == "turn.step" })
+                let said = seq.map(replies, { r => js.at(r, "body") })
+                os.warn("words: replies ${listed(said)}; steps ${listed(steps)}")
+                assert said.len() == 2 // its words and its answer: {said:?}
+                let words = fragment.bridge.tests.support.model.narrated()
+                assert std.text.char_count(words) > 1000
+                assert said[0] == js.obj([("text", js.of(words)), ("turn", js.of(turn)), ("interim", js.yes(true))]) // the words before the call, whole (never cut to 300), interim
+                assert (js.at(said[1], "text").as_str() is .Some(t) && t.contains("narrated-ran")) && js.pointer(said[1], "/interim").is_none() // the answer after: {said:?}
+                assert steps.len() == 1 // one step: {steps:?}
+                assert js.word(js.at(steps[0], "body"), "tool") == "terminal" && js.word(js.at(steps[0], "body"), "category") == "shell"
+                assert js.pointer(js.at(steps[0], "body"), "/text").is_none() // the step carries no words: {steps:?}
+                assert time_of(replies[0]) < time_of(steps[0]) && time_of(steps[0]) < time_of(replies[1]) // the words, the step, then the answer
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// When a record was made.
+priv fn time_of(r: std.json.Value) -> i64 {
+    base.must(js.at(r, "at").as_i64(), "a record's time")
+}
+
+/// The first notice of a memory review in `chat`.
+priv fn reviewed(w: fragment.bridge.tests.support.fake.World, chat: str) -> Option<std.json.Value> {
+    w.bodies(chat, "work", "turn.notice").find({ n => js.word(n, "category") == "memory" })
+}
+
+/// How many times the model was asked to review a conversation.
+priv fn reviews(model: fragment.bridge.tests.support.model.Model) -> u64 {
+    seq.keep(model.calls(), { call => content_text(seq.last(js.items(js.at(call.body, "messages"))) ?? .Null).starts_with("Review the conversation") }).len()
+}
+
+/// Where in `work` the record of `kind` is, of the turn `n` names.
+priv fn place_of(work: [std.json.Value], kind: str, n: std.json.Value) -> Option<u64> {
+    work.find_index({ b => js.word(b, "kind") == kind && js.at(b, "turn") == js.at(n, "turn") })
+}
+
+/// Goal (the finite-mono parity audit, 2026-10-09: Hermes' notices read as
+/// steps, `💾 Self-improvement review: Memory updated` one named
+/// "Self-improvement"; Paul keeps these): real Hermes' review of its memory,
+/// which it runs after every tenth turn of a session (its
+/// `memory.nudge_interval`) and announces once the turn is done, is a
+/// `turn.notice` of the turn it reviewed (`memory`), never a step nor a
+/// reply. Nor is its review's memory call a step (the review of #664: it
+/// was, when it ended before its turn did): Hermes runs the review as a
+/// fork sharing the turn's session and context, whose calls the image's
+/// plugin tells from the turn's own. Since v0.23 Hermes holds a review's
+/// message until its turn's response has landed (its gateway's
+/// `_make_bg_review_callbacks`), so the notice may follow that turn's end,
+/// and is that turn's either way. Method: short turns until one is reviewed, the
+/// scripted model saving one thing when asked to review; each answer shows
+/// an image its provider serves slowly, so the review saves while its turn
+/// is still delivering.
+@tag("docker")
+test "a memory review is a notice" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [("BRIDGE_MEDIA_LOCAL", "allow")])
+            within(fake, chat, c, 180_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+            let turns: Vec<str> = []
+            // bounded: the nudge's ten turns, and a few more. Once the model is
+            // asked to review, nothing more is said: Hermes cancels a review a live
+            // turn of its session meets (`cancel_background_review_for_live_turn`)
+            for n in 0..14 {
+                let image = "http://model.fragment.internal:${model.addr.port()}/generated/slow-$n.png"
+                turns.push(asked(fake, chat, c, "remember this: fact number $n\nimage: $image", { w, turn => ended_turn(w, chat, turn) }))
+                let t = clock.now()
+                // bounded: four seconds
+                while reviews(model) == 0 && (clock.now() - t) < os.secs(4) {
+                    let _ = task.sleep(os.ms(200))
+                }
+                if reviews(model) > 0 {
+                    break
+                }
+            }
+            if !came(fake, 60_000, { w => reviewed(w, chat).is_some() }) {
+                let logs = c.exec_out(["sh", "-c", "grep -rhi 'review' /data/hermes/logs /data/hermes/profiles/juniper--k3x9/logs 2>/dev/null | tail -30"])
+                lost(c, "no review's notice after ${turns.len()} turns; the model was asked to review ${reviews(model)} times; Hermes logged:\n$logs\n${told(fake, chat, c)}")
+            }
+            {
+                let w = fake.seen()
+                let n = base.must(reviewed(w, chat), "it is there")
+                let work = seq.map(w.records(chat, "work"), { r => js.at(r, "body") })
+                os.warn("review: ${std.json.encode(n)} after ${turns.len()} turns; work: ${base.quoted_all(seq.map(seq.reversed(work), { b => js.word(b, "kind") }))}")
+                assert js.word(n, "text") == "Self-improvement review: Memory updated" // {n}
+                assert turns.any({ t => js.word(n, "turn") == t }) // the notice is a turn's it reviewed: {n}
+                assert place_of(work, "turn.notice", n).is_some() && place_of(work, "turn.end", n).is_some() // the reviewed turn ended, and its notice was told: {work:?}
+                let steps = w.bodies(chat, "work", "turn.step")
+                assert steps.is_empty() // no step: its turns call nothing, and the review's call is none of theirs: {steps:?}
+                let said = w.bodies(chat, "chat", "reply")
+                assert !said.any({ r => js.word(r, "text").contains("Self-improvement") }) // no reply: {said:?}
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+// ---- a card nobody answers (Paul on p5, 2026-10-05: "I missed the 1hr
+// window and now it's not responding to chats") ----

@@ -1,0 +1,626 @@
+/// Deliveries (phase 2 slice F): HTTP requests the platform sends on a
+/// fragment's behalf, outside any request: records to channel
+/// subscribers, and web push. Each is first written to the
+/// fragment's delivery outbox (`delivery_outbox`), in the same turn as
+/// what caused it: the record, or the push effect as it is accepted. The
+/// outbox is drained just after the answer (fragment.rs `later`) and again
+/// from the alarm: each delivery is built whole (a push is encrypted and
+/// signed for its browser) and put on the `fragment-deliveries` queue, and
+/// its row goes once the queue has it, so a failure between the record and
+/// the queue delays a delivery but never loses it. Receivers see a
+/// delivery at least once. The consumer here, a stateless isolate, sends
+/// it, a record only once its fragment says, again, that its subscriber
+/// may read it now (subscriptions.rs `deliverable`), before its first send
+/// and each retry. A push service that answers 404 or 410 has dropped the
+/// subscription, so the fragment drops it too; a 429, 5xx, or network
+/// failure is retried with a delay that grows with the message's age; one
+/// that runs out of retries lands on the dead-letter queue and in the
+/// fragment's event log.
+///
+/// An agent's wake subscription (`agent:<its fragment>`) is a wake, not a
+/// request: the drain tells the agent's own fragment (`AgentWake`), which
+/// wakes the computer it runs on (its guest reads the record: runs_on.rs),
+/// never through the queue, and its row goes once the agent answers. The
+/// outbox is its retry: a wake that fails for now waits as a row the queue
+/// did not take waits. One made before wakes went to agents
+/// (`computer:<id>`) wakes its computer itself, until 2027-01-31
+/// (docs/technical-debt-ledger.md, "Wake subscriptions that name a
+/// computer").
+namespace fragment.cell.deliveries
+
+pub const DEAD_QUEUE: str = "fragment-deliveries-dead"
+priv const SEND_TIMEOUT: std.time.Duration = std.time.seconds(30)
+/// Outbox rows one drain takes.
+priv const DRAIN_ROWS: i64 = 100
+/// Messages per `sendBatch` (the queue's cap), and so per push batch.
+priv const QUEUE_BATCH: u64 = 100
+/// Messages one consumer batch may hold: the queues' `max_batch_size`
+/// (wrangler.jsonc: 20 for deliveries, the default 10 for dead letters)
+/// is at most this, and all of a batch's sends are in flight at once.
+priv const CONSUME_BATCH_MAX: u64 = 100
+/// Batches one push may take: its subscriptions are capped.
+priv const PUSH_BATCHES_MAX: u64 = fragment.proto.limits.PUSH_SUBS_MAX / QUEUE_BATCH + 1
+/// How long a drain holds the rows it is sending: another drain (a
+/// request's, the alarm's) skips them meanwhile.
+priv const CLAIM_MS: i64 = 60_000
+/// Tries at queuing one row before it is dropped, with an event: with the
+/// wait doubling to ten minutes, about two and a half hours of a queue
+/// that will not take it.
+priv const OUTBOX_ATTEMPTS_MAX: i64 = 20
+
+// a push's batches cover every subscription
+priv const HOLDS_1: () = { assert QUEUE_BATCH * (PUSH_BATCHES_MAX - 1) >= fragment.proto.limits.PUSH_SUBS_MAX }
+
+/// One outbox row, decoded once.
+priv enum Pending {
+    /// Record `seq` of `channel`, to the channel subscription `sub`.
+    Record { sub: i64, channel: str, seq: i64 },
+    Push(PendingPush),
+}
+
+/// A push to the subscriptions tagged `who` (`*`: all) with ids in
+/// (`after`, `upto`]: `after` moves as each batch is queued.
+priv struct PendingPush {
+    who: str,
+    payload: str,
+    after: i64,
+    upto: i64,
+}
+
+/// Which chat has news, for whom: a wake's notice its computer's guest
+/// is sent on its notices socket (computer/calls.rs `WakeUp`), naming
+/// record `seq` of `channel` in `fragment` for the agent `agent`.
+pub fn posted(agent: str, frag: str, channel: str, seq: i64) -> str {
+    shape.text(js.obj([
+        ("type", js.text("posted")),
+        ("agent", shape.of(fragment.core.npub.display(agent))),
+        ("fragment", shape.of(frag)),
+        ("channel", shape.of(channel)),
+        ("seq", shape.of(seq)),
+    ]))
+}
+
+/// Whom a wake subscription wakes, by its URL (runs_on.rs `wake_url`).
+priv enum Waking {
+    /// An agent, by its fragment, which wakes the computer it runs on.
+    Agent(str),
+    /// A computer, by its id: a subscription made before wakes went to
+    /// agents, until 2027-01-31 (docs/technical-debt-ledger.md, "Wake
+    /// subscriptions that name a computer").
+    Computer(str),
+}
+
+/// Whom `url` wakes; none for a receiver's URL.
+priv fn Waking.of(url: str) -> Option<Waking> {
+    match (try url.strip_prefix(fragment.cell.runs_on.WAKE_PREFIX)).ok() {
+        .Some(agent) => .Some(Waking.Agent(agent.clone())),
+        .None => base.then(url.starts_with(fragment.cell.runs_on.COMPUTER_WAKE_PREFIX), { => Waking.Computer(url.clone()) }),
+    }
+}
+
+/// The wake that outbox row `id` holds, for record `seq` of `channel`,
+/// posted at `at` (ms), by subscription `sub`.
+pub struct Wake {
+    pub id: i64,
+    pub attempts: i64,
+    pub sub: i64,
+    pub to: Waking,
+    pub channel: str,
+    pub seq: i64,
+    pub at: Option<i64>,
+}
+
+/// How a wake went.
+priv enum Woken {
+    Up,
+    /// Not sent: its subscriber may not read the channel now.
+    Withheld,
+    /// Nothing to wake: its agent runs on no computer.
+    Nowhere,
+    /// For good: it won't wake, its owner cannot pay, or it is gone.
+    Refused(str),
+    /// For now: the outbox tries it again.
+    Later(str),
+}
+
+/// What one drain sent.
+@derive(Default)
+pub struct Drained {
+    /// Deliveries the queue took.
+    pub queued: u64,
+    /// Agents (and computers, by a subscription from before) that
+    /// answered their wake.
+    pub woken: u64,
+}
+
+/// What a delivery carries: a record to a channel subscriber, or a web
+/// push. The outbox's `kind` column, a queued delivery, and the consumer's
+/// report all name it this way.
+@derive(std.Json, Copy, Eq, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum DeliveryKind {
+    Record,
+    Push,
+}
+
+pub fn DeliveryKind.as_str(move me: DeliveryKind) -> str {
+    match me {
+        .Record => "record",
+        .Push => "push",
+    }
+}
+
+/// Only this module and its callers write the outbox: a row that does not
+/// decode is corruption, not input.
+priv fn decode(row: std.json.Value) -> Pending {
+    match (shape.read<DeliveryKind>(js.at(row, "kind")) catch { _ => base.broken<DeliveryKind>("a delivery_outbox row of kind ${shape.text(js.at(row, "kind"))}") }) {
+        .Record => Pending.Record { sub: row_int(row, "sub"), channel: row_text(row, "channel"), seq: row_int(row, "seq") },
+        .Push => Pending.Push(PendingPush { who: row_text(row, "who"), payload: row_text(row, "body"), after: row_int(row, "after_sub"), upto: row_int(row, "upto_sub") }),
+    }
+}
+
+priv fn row_text(row: std.json.Value, k: str) -> str {
+    base.must(js.at(row, k).as_str(), "a delivery_outbox row has no $k: ${shape.text(row)}")
+}
+
+priv fn row_int(row: std.json.Value, k: str) -> i64 {
+    base.must(js.at(row, k).as_i64(), "a delivery_outbox row has no $k: ${shape.text(row)}")
+}
+
+/// One request, ready to send.
+@derive(shape.Serde)
+pub struct Delivery {
+    pub fragment: str,
+    pub incarnation: str,
+    pub kind: DeliveryKind,
+    pub url: str,
+    pub headers: Vec<(str, str)>,
+    /// base64
+    pub body: str,
+    /// The push or channel subscription it goes to (dropped on 404 or 410).
+    @shape.Serde(default: true)
+    pub sub: Option<i64>,
+}
+
+impl std.Json for Delivery {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("fragment", x.fragment)
+        o.field("incarnation", x.incarnation)
+        o.field("kind", x.kind)
+        o.field("url", x.url)
+        o.field("headers", js.twos(x.headers))
+        o.field("body", x.body)
+        o.field("sub", x.sub)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Delivery.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let headers: std.json.Value = f.need("headers")?
+        Delivery {
+            fragment: f.need("fragment")?,
+            incarnation: f.need("incarnation")?,
+            kind: f.need("kind")?,
+            url: f.need("url")?,
+            headers: js.read_twos<str, str>(headers)?,
+            body: f.need("body")?,
+            sub: f.or("sub", .None)?,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Delivery")
+    }
+}
+
+/// A JSON body to `url`.
+pub fn Delivery.json(fragment: str, incarnation: str, kind: DeliveryKind, move url: str, body: str, sub: Option<i64>) -> Delivery {
+    let (fragment, incarnation) = ("$fragment", "$incarnation")
+    let body = base64.encode(body)
+    Delivery { fragment, incarnation, kind, url, headers: [("content-type", "application/json")], body, sub }
+}
+
+/// Puts deliveries on the queue (at most `QUEUE_BATCH` a call).
+pub fn fragment.cell.fragment.FragmentCell.enqueue(me: fragment.cell.fragment.FragmentCell, deliveries: [Delivery]) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert deliveries.len() <= QUEUE_BATCH // a queue send takes at most {QUEUE_BATCH} messages
+    if deliveries.is_empty() {
+        return
+    }
+    me.test_countdown(fragment.cell.fragment.MetaKey.TestFailDeliveries, "the queue send failed")?
+    let bodies: Vec<std.json.Value> = seq.map(deliveries, { d => shape.of(d) })
+    fragment.cell.js.queue_send(me.env.raw(), "DELIVERIES", bodies)?
+}
+
+/// When the outbox next has a row due (for the alarm): the MIN of the
+/// `next_at` index, not a scan.
+pub fn fragment.cell.fragment.FragmentCell.outbox_due_at(me: fragment.cell.fragment.FragmentCell) -> Option<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    seq.first(me.rows("SELECT MIN(next_at) AS at FROM delivery_outbox", [])?).and_then({ move r => js.at(r, "at").as_i64() })
+}
+
+/// Sends the outbox's due rows: each delivery built whole and queued,
+/// its row gone once the queue has it, and each agent's wake asked of
+/// its fragment, its row gone once it answers. A row the queue did
+/// not take, or a wake that failed for now, waits, doubling, and is
+/// tried again from the alarm; after `OUTBOX_ATTEMPTS_MAX` tries it is
+/// dropped, with a `delivery.failed` event (never silently). Answers
+/// what it sent.
+pub fn fragment.cell.fragment.FragmentCell.drain_deliveries(me: fragment.cell.fragment.FragmentCell) -> Drained needs { worker.Host } {
+    let now = fragment.cell.js.now_ms()
+    let drained = Drained.default()
+    // claim the due rows in one statement: another drain skips them
+    let .Ok(rows) = try me.rows(
+        "UPDATE delivery_outbox SET next_at = ? WHERE id IN (SELECT id FROM delivery_outbox WHERE next_at <= ? ORDER BY id LIMIT ?) RETURNING *",
+        [.Integer(now + CLAIM_MS), .Integer(now), .Integer(DRAIN_ROWS)],
+    ) else {
+        return drained
+    }
+    if rows.is_empty() {
+        return drained
+    }
+    rows.sort_unstable_by({ a, b => js.at(a, "id").as_i64().cmp(js.at(b, "id").as_i64()) })
+    let (.Ok(name), .Ok(incarnation)) = (try me.must(fragment.cell.fragment.MetaKey.Name), try me.must(fragment.cell.fragment.MetaKey.CreatedAt)) else { return drained }
+    let failed = false
+    // records go a queue batch at a time; each push goes on its own;
+    // each wake goes to its agent
+    let singles = Vec<(i64, i64, Delivery)>.new()
+    let wakes = Vec<Wake>.new()
+    for row in rows {
+        let (id, attempts) = (base.must(js.at(row, "id").as_i64(), "delivery_outbox.id"), base.must(js.at(row, "attempts").as_i64(), "delivery_outbox.attempts"))
+        match decode(row) {
+            .Record { sub, channel, seq } => match (try me.record_delivery(sub, channel, seq, name, incarnation)) {
+                .Ok(.Some(d)) => match Waking.of(d.url) {
+                    .Some(to) => {
+                        let at = me.record_at(channel, seq)
+                        wakes.push(Wake { id, attempts, sub, to, channel, seq, at })
+                    }
+                    .None => singles.push((id, attempts, d)),
+                },
+                .Ok(.None) => me.outbox_done(id),
+                .Err(e) => me.outbox_failed(mut failed, id, attempts, e.message()),
+            },
+            .Push(push) => me.drain_push(mut failed, id, attempts, push, name, incarnation),
+        }
+    }
+    // the wakes go out beside the queue's sends, each on its own: an
+    // agent whose computer takes its time starting holds up nothing else
+    let was_failing = failed
+    let (woken, (queued, failing)) = worker.join(
+        { => worker.join_all(wakes, { w => me.wake(w, name, incarnation) }) },
+        { => me.send_singles(singles, was_failing) },
+    )
+    drained.queued += queued
+    failed = failing
+    for (w, woken) in seq.zip(wakes, woken) {
+        match woken {
+            .Up => {
+                me.outbox_done(w.id)
+                drained.woken += 1
+            }
+            .Withheld | .Nowhere => me.outbox_done(w.id),
+            .Refused(why) => {
+                me.outbox_done(w.id)
+                me.event("delivery.failed", "an agent's wake: $why", js.obj([("kind", shape.of(DeliveryKind.Record.as_str())), ("status", shape.of(0i64))]))
+            }
+            .Later(why) => me.outbox_failed(mut failed, w.id, w.attempts, why),
+        }
+    }
+    if failed || rows.len().to_i64() == DRAIN_ROWS {
+        let _ = try me.schedule()
+    }
+    drained
+}
+
+/// The queue's sends of a drain, a batch at a time: how many it took, and
+/// whether a row has failed by now (one had already, `failed`).
+priv fn fragment.cell.fragment.FragmentCell.send_singles(me: fragment.cell.fragment.FragmentCell, singles: [(i64, i64, Delivery)], failed: bool) -> (u64, bool) needs { worker.Host } {
+    let failing = failed
+    let queued = 0u64
+    let refused = false
+    for chunk in seq.chunks(singles, QUEUE_BATCH) {
+        // after a failure the rest wait too: the queue is refusing
+        if refused {
+            for (id, attempts, _) in chunk {
+                me.outbox_failed(mut failing, id, attempts, "an earlier batch was refused")
+            }
+            continue
+        }
+        let deliveries: Vec<Delivery> = chunk.map({ row => row.2.clone() })
+        match (try me.enqueue(deliveries)) {
+            .Ok(_) => {
+                for (id, _, _) in chunk {
+                    me.outbox_done(id)
+                }
+                queued += chunk.len()
+            }
+            .Err(e) => {
+                for (id, attempts, _) in chunk {
+                    me.outbox_failed(mut failing, id, attempts, e.message())
+                }
+                refused = true
+            }
+        }
+    }
+    (queued, failing)
+}
+
+/// Tells the agent a wake subscription names of record `seq` of
+/// `channel` (its fragment wakes the computer it runs on, whose guest
+/// reads the record itself), with when the record was posted (whether
+/// its guest has taken it up yet: docs/computers.md, Lifecycle), and
+/// says how it went in one line.
+priv fn fragment.cell.fragment.FragmentCell.wake(me: fragment.cell.fragment.FragmentCell, w: Wake, frag: str, incarnation: str) -> Woken needs { worker.Host } {
+    let laps = fragment.cell.js.Laps.start()
+    // asked again as it goes: the drain's other rows awaited since it
+    // was decided, and a wake starts a computer its owner pays for
+    // (FIN-656); a check that fails is tried again
+    let (woken, error): (Woken, Option<fragment.proto.ErrorCode>) = match (try me.sub_may_read(w.sub, incarnation)) {
+        .Ok(true) => match (try me.wake_up(w, frag, incarnation)) {
+            .Ok(true) => (Woken.Up, .None),
+            .Ok(false) => (Woken.Nowhere, .None),
+            // one that won't wake, whose owner cannot pay, or that is
+            // gone, is not worth retrying
+            .Err(e) if (e.code is .WontWake | .BudgetUsedUp | .NotFound) => (Woken.Refused(e.message().clone()), .Some(e.code)),
+            .Err(e) => (Woken.Later(e.message().clone()), .Some(e.code)),
+        },
+        .Ok(false) => (Woken.Withheld, .None),
+        .Err(e) => (Woken.Later(e.message().clone()), .Some(e.code)),
+    }
+    let outcome = match woken {
+        .Up => "up",
+        .Withheld => "withheld",
+        .Nowhere => "nowhere",
+        .Refused(_) => "refused",
+        .Later(_) => "later",
+    }
+    let (agent, computer): (Option<str>, Option<str>) = match w.to {
+        .Agent(agent) => (.Some(agent.clone()), .None),
+        .Computer(computer) => (.None, .Some(computer.clone())),
+    }
+    // its outcome and its error's code, never its words: those its
+    // outbox row keeps (FIN-1108)
+    laps.log("delivery.wake", js.obj([
+        ("agent", shape.of(agent)),
+        ("computer", shape.of(computer)),
+        ("fragment", shape.of(frag)),
+        ("channel", shape.of(w.channel)),
+        ("seq", shape.of(w.seq)),
+        ("attempts", shape.of(w.attempts)),
+        ("outcome", shape.of(outcome)),
+        ("error", shape.of(error)),
+    ]))
+    woken
+}
+
+/// Wakes whom `w` names, in the turn that found its subscriber may read
+/// its record: its agent's fragment (this one, an agent's own, at
+/// once), or a computer by a subscription from before. Whether anything
+/// was woken.
+priv fn fragment.cell.fragment.FragmentCell.wake_up(me: fragment.cell.fragment.FragmentCell, w: Wake, frag: str, incarnation: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // its subscriber, in the turn `sub_may_read` decided in (its guest
+    // reads the record as that agent)
+    let .Some((identity, _)) = me.sub_of(w.sub, incarnation)? else { return false }
+    match w.to {
+        .Agent(agent) => {
+            let asked = fragment.cell.fragment.calls.AgentWake { identity, fragment: frag.clone(), channel: w.channel.clone(), seq: w.seq, at: w.at }
+            match agent == frag {
+                true => me.agent_wake(asked)?,
+                false => fragment.cell.fragment.call<bool, fragment.cell.fragment.calls.AgentWake>(me.env, agent, asked)?,
+            }
+        }
+        .Computer(computer) => {
+            let notice = Option.Some(posted(identity, frag, w.channel, w.seq))
+            let asked = fragment.cell.computer.calls.WakeUp { why: fragment.core.computer.lifecycle.event.Wake.Record, at: w.at, notice }
+            let _ = fragment.cell.computer.tell(me.env, computer, asked)?
+            true
+        }
+    }
+}
+
+/// One push row: its subscriptions a batch at a time, the cursor
+/// moving as each batch is queued, so a failure re-sends none of the
+/// batches before it. A row not done sets `failed`.
+priv fn fragment.cell.fragment.FragmentCell.drain_push(me: fragment.cell.fragment.FragmentCell, mut failed: bool, id: i64, attempts: i64, push: PendingPush, name: str, incarnation: str) needs { worker.Host } {
+    let PendingPush { who, payload, after, upto } = push
+    let vapid = match (try me.vapid()) {
+        .Ok(v) => v,
+        .Err(e) => return me.outbox_failed(mut failed, id, attempts, e.message()),
+    }
+    // one token per push service for all of this push's batches
+    let tokens = fragment.core.webpush.Tokens.new(vapid, me.cfg.platform_url, fragment.cell.js.now_ms() / 1000)
+    for _ in 0..PUSH_BATCHES_MAX {
+        let subs = match (try me.rows(
+            "SELECT id, endpoint, p256dh, auth FROM push_subs WHERE id > ? AND id <= ? AND (? = '*' OR who = ?) ORDER BY id LIMIT ?",
+            [.Integer(after), .Integer(upto), who.bound(), who.bound(), .Integer(QUEUE_BATCH.to_i64())],
+        )) {
+            .Ok(s) => s,
+            .Err(e) => return me.outbox_failed(mut failed, id, attempts, e.message()),
+        }
+        let .Some(last) = seq.last(subs).map({ move s => base.must(js.at(s, "id").as_i64(), "push_subs.id") }) else {
+            return me.outbox_done(id)
+        }
+        assert last > after // a push's cursor moves forward
+        let deliveries = me.push_deliveries(mut tokens, subs, payload, name, incarnation)
+        if (try me.enqueue(deliveries)) is .Err(e) {
+            return me.outbox_failed(mut failed, id, attempts, e.message())
+        }
+        after = last
+        let _ = try me.exec("UPDATE delivery_outbox SET after_sub = ? WHERE id = ?", [.Integer(after), .Integer(id)])
+    }
+    base.broken("a push took more than $PUSH_BATCHES_MAX batches of $QUEUE_BATCH: its subscriptions are capped at ${fragment.proto.limits.PUSH_SUBS_MAX}")
+}
+
+priv fn fragment.cell.fragment.FragmentCell.outbox_done(me: fragment.cell.fragment.FragmentCell, id: i64) needs { worker.Host } {
+    let _ = try me.exec("DELETE FROM delivery_outbox WHERE id = ?", [.Integer(id)])
+}
+
+/// A row the queue did not take: it waits, or after its last try it
+/// goes, with an event. The drain's first failure asks, before it
+/// writes, whether any row waits already (the partial index of waiting
+/// rows: one lookup, not a scan); when none does, this row's first
+/// failure begins an outage and says so once (an outage is one event,
+/// not one per delivery).
+priv fn fragment.cell.fragment.FragmentCell.outbox_failed(me: fragment.cell.fragment.FragmentCell, mut failed: bool, id: i64, attempts: i64, why: str) needs { worker.Host } {
+    let begins_outage = !failed && ((try me.rows("SELECT id FROM delivery_outbox WHERE attempts > 0 LIMIT 1", [])) is .Ok(w) && w.is_empty())
+    failed = true
+    let attempts = attempts + 1
+    if attempts >= OUTBOX_ATTEMPTS_MAX {
+        me.outbox_done(id)
+        me.event("delivery.failed", "a delivery the queue did not take in $attempts tries was dropped: $why", js.obj([("outbox", shape.of(id))]))
+        return
+    }
+    let _ = try me.exec(
+        "UPDATE delivery_outbox SET attempts = ?, next_at = ? WHERE id = ?",
+        [.Integer(attempts), .Integer(fragment.cell.js.now_ms() + fragment.core.backoff.outbox_retry_ms(attempts)), .Integer(id)],
+    )
+    if attempts == 1 && begins_outage {
+        me.event("delivery.deferred", "deliveries wait in the outbox: $why", js.obj([("outbox", shape.of(id))]))
+    }
+}
+
+/// The consumer's report (`calls::Report`): a subscription is gone, or
+/// a delivery failed for good.
+pub fn fragment.cell.fragment.FragmentCell.delivery_report(me: fragment.cell.fragment.FragmentCell, report: fragment.cell.fragment.calls.Report) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.meta(fragment.cell.fragment.MetaKey.CreatedAt)? != .Some(report.incarnation.clone()) {
+        return
+    }
+    let (kind, url) = (report.kind.as_str(), report.url.clone())
+    let host = (try std.url.parse(url)).ok().and_then({ move u => base.some_text(u.host) }) ?? ""
+    match report.outcome {
+        .Gone => {
+            let (table, event) = match report.kind {
+                .Record => ("subs", "subscription.gone"),
+                .Push => ("push_subs", "push.gone"),
+            }
+            let sub = (report.sub ?? fail fragment.cell.error.CellError.invalid("a $kind delivery reported gone names its subscription"))
+            me.exec("DELETE FROM $table WHERE id = ?", [.Integer(sub)])?
+            me.event(event, "a subscription at $host is gone; dropped", js.obj([("sub", shape.of(sub))]))
+        }
+        .Failed => me.event("delivery.failed", "$kind to $host: ${report.error}", js.obj([("kind", shape.of(kind)), ("status", shape.of(report.status))])),
+    }
+}
+
+priv fn report(env: worker.Env, d: Delivery, outcome: fragment.cell.fragment.calls.Outcome, status: u16, error: str) needs { worker.Host } fails { base.Oops } {
+    let report = fragment.cell.fragment.calls.Report { incarnation: d.incarnation.clone(), kind: d.kind, url: d.url.clone(), sub: d.sub, outcome, status, error: error.clone() }
+    // a supervisor of another release refuses it unread: tried again with the message
+    let _ = fragment.cell.fragment.pass<fragment.cell.error.Nothing, fragment.cell.fragment.calls.Report>(env, d.fragment, report) catch { e => fail base.oops(e.message()) }
+}
+
+/// Sends one delivery: `Ok(None)` done, `Ok(Some(why))` worth retrying.
+priv fn send(env: worker.Env, d: Delivery) -> Option<str> needs { worker.Host } fails { base.Oops } {
+    let body = base64.decode(d.body) ?? Vec<u8>.new()
+    let headers = worker.Headers.new()
+    for (k, v) in d.headers {
+        headers.set(k, v)?
+    }
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Post)
+    init.with_headers(headers)
+    init.with_body(.Some(worker.JsValue.from_bytes(body)))
+    let req = worker.Request.new_with_init(d.url, init)?
+    let resp = match (try fragment.cell.cs.fetch(req, SEND_TIMEOUT)) {
+        .Ok(r) => r,
+        .Err(fragment.cell.cs.FetchFailed(why)) => return .Some(why),
+    }
+    let status = resp.status_code()
+    match status {
+        n if n >= 200 && n <= 299 => .None,
+        404 | 410 if (d.kind is .Push | .Record) => {
+            report(env, d, fragment.cell.fragment.calls.Outcome.Gone, status, "")?
+            .None
+        }
+        n if (n == 429 || n >= 500 && n <= 599) => .Some("answered $status"),
+        _ => {
+            report(env, d, fragment.cell.fragment.calls.Outcome.Failed, status, "answered $status")?
+            .None
+        }
+    }
+}
+
+/// The queue consumer: `fragment-deliveries` sends, its dead-letter queue
+/// reports. A batch's messages go out together, each acked or retried on
+/// its own: one slow receiver holds up only its own delivery, never the
+/// rest of the batch (other fragments' included). The queue's
+/// `max_batch_size` (wrangler.jsonc) bounds how many are in flight.
+pub fn consume(batch: worker.MessageBatch, env: worker.Env) needs { worker.Host } fails { base.Oops } {
+    let laps = fragment.cell.js.Laps.start()
+    let cfg = fragment.cell.config.Config.from_env(env)
+    // a branch deployment's queue is named for its branch after this
+    let dead = batch.queue().starts_with(DEAD_QUEUE)
+    let messages = batch.raw_iter()
+    assert messages.len() <= CONSUME_BATCH_MAX // a delivery batch holds at most {CONSUME_BATCH_MAX} messages, not {}
+    // how long its messages waited on the queue, from their send to this batch
+    let waited: Vec<i64> = messages.map({ m => fragment.cell.js.now_ms() - m.timestamp().as_millis().to_i64() })
+    let n = messages.len()
+    let _ = worker.join_all(messages, { raw => consume_one(raw, env, cfg, dead) })
+    laps.lap("send")
+    let (least, most) = (seq.least(waited), seq.most(waited))
+    laps.log("delivery.batch", js.obj([("queue", shape.of(batch.queue())), ("messages", shape.of(n)), ("queuedMs", js.list([shape.of(least), shape.of(most)]))]))
+}
+
+priv fn consume_one(raw: worker.RawMessage, env: worker.Env, cfg: fragment.cell.config.Config, dead: bool) needs { worker.Host } {
+    let id = raw.id()
+    let message = match (try worker.Message.try_from<Delivery>(raw)) {
+        .Ok(m) => m,
+        .Err(_) => {
+            // one no cell of this release sends (an older one's, say): no
+            // receiver can take it; neither retried nor marked, it is acked
+            // with its batch, and the rest of the batch goes on
+            worker.console_error(shape.text(js.obj([("event", js.text("delivery.unreadable")), ("id", shape.of(id))])))
+            return
+        }
+    }
+    let d = message.body()
+    if dead {
+        let _ = try report(env, d, fragment.cell.fragment.calls.Outcome.Failed, 0, "out of retries")
+        message.raw().ack()
+        return
+    }
+    if d.kind == DeliveryKind.Record {
+        match fragment.core.subscription.at_send(asked(env, d)) {
+            .Send => {}
+            .Withhold => {
+                worker.console_log(shape.text(js.obj([("event", js.text("delivery.withheld")), ("fragment", shape.of(d.fragment)), ("sub", shape.of(d.sub))])))
+                message.raw().ack()
+                return
+            }
+            .Retry => return retry(message, cfg),
+        }
+    }
+    match (try send(env, d)) {
+        .Ok(.None) => message.raw().ack(),
+        .Ok(.Some(_)) | .Err(_) => retry(message, cfg),
+    }
+}
+
+/// Asks a record delivery's fragment whether its subscriber may still be
+/// sent it (`calls::Deliverable`): the queue holds the URL and the record,
+/// and access may have narrowed since the outbox queued it. `None`: a
+/// delivery that names no subscription, which no one can be asked about.
+priv fn asked(env: worker.Env, d: Delivery) -> Option<fragment.core.subscription.Asked> needs { worker.Host } {
+    let sub = d.sub?
+    let said = match (try fragment.cell.fragment.call<bool, fragment.cell.fragment.calls.Deliverable>(env, d.fragment, fragment.cell.fragment.calls.Deliverable { incarnation: d.incarnation.clone(), sub })) {
+        .Ok(true) => fragment.core.subscription.Asked.Yes,
+        .Ok(false) => fragment.core.subscription.Asked.No,
+        .Err(e) => {
+            worker.console_error(shape.text(js.obj([
+                ("event", js.text("delivery.unasked")),
+                ("fragment", shape.of(d.fragment)),
+                ("sub", shape.of(sub)),
+                ("error", shape.of(e.code)),
+            ])))
+            fragment.core.subscription.Asked.Unanswered
+        }
+    }
+    .Some(said)
+}
+
+/// Tries a message again: no attempt count in workers-rs 0.8.5, so the
+/// delay grows with the message's age.
+priv fn retry(message: worker.Message<Delivery>, cfg: fragment.cell.config.Config) needs { worker.Host } {
+    let age_s = std.num.max(((fragment.cell.js.now_ms() - message.raw().timestamp().as_millis().to_i64()) / 1000), 0).to_u32()
+    let delay = std.num.min(std.num.max(age_s, cfg.delivery_retry_s), cfg.delivery_retry_max_s)
+    message.raw().retry_after(delay)
+}

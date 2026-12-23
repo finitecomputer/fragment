@@ -1,0 +1,258 @@
+/// The test levers (`/api/test/*`, cell/src/levers.rs), as a preview has
+/// them: they answer only a request that carries the fleet's test secret,
+/// and to anyone else are the 404 any missing route is. Their e2e sign-in
+/// makes `<name>@e2e.test` people under an issuer of their own (never
+/// anyone WorkOS signs in), seats whose paid calls are capped at what the
+/// sign-in asked for. On a branch deployment (a preview, or the hosted
+/// lane's rehearsal on the local node) they reach the e2e's own things
+/// alone. Valid, invalid and replay, here and on a preview.
+namespace fragment.e2e.lanes.levers
+
+/// A lever's request as anyone may send it: `secret` in its header, or
+/// none (the client adds the run's own to no request of this kind).
+priv fn unlocked(api: fragment.e2e.api.Api, path: str, secret: Option<str>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call_without_secret(fragment.e2e.api.Call {
+        method: "POST",
+        url: "${api.base}$path",
+        body: .Some(b"{}".clone()),
+        content_type: .Some("application/json"),
+        extra: match secret {
+            .Some(s) => [(fragment.core.levers.SECRET_HEADER, s.clone())],
+            .None => [],
+        },
+        ..fragment.e2e.api.Call.default()
+    })?
+}
+
+// the router's 404 names the path it has no route for
+priv fn levers_as_missing(missing: fragment.e2e.api.Reply, path: str, r: fragment.e2e.api.Reply) -> bool {
+    r.status == 404 && r.text == missing.text.replace("/api/no-such-route", path)
+}
+
+priv fn levers_signin(api: fragment.e2e.api.Api, email: str, paid_calls: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/signin", .Some(js.obj([("email", js.of(email)), ("paidCalls", js.of(paid_calls))])))?
+}
+
+pub fn levers(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("levers", [fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    // the gate: no secret, an empty one, or another is the 404 any missing route is
+    let missing = unlocked(api, "/api/no-such-route", .None)?
+    let tried = [
+        ("/api/test/people", unlocked(api, "/api/test/people", .None)?),
+        ("/api/test/people", unlocked(api, "/api/test/people", .Some(""))?),
+        ("/api/test/signin", unlocked(api, "/api/test/signin", .Some(std.text.repeat("f", 64)))?),
+        ("/api/test/computer", unlocked(api, "/api/test/computer", .None)?),
+    ]
+    s.ok(
+        "a lever without the fleet's secret, with an empty one, or with another, is the 404 any missing route is, word for word",
+        missing.status == 404 && missing.text.contains("/api/no-such-route") && tried.all({ pair => let (path, r) = pair; levers_as_missing(missing, path, r) }),
+        "${std.text.join(seq.map(tried, { pair => let (_, r) = pair; "$r" }), " / ")} / $missing",
+    )
+    let people = api.unsigned("POST", "/api/test/people", .Some(js.obj([])))?
+    s.ok("with it, the lever answers", people.status == 200 && js.at(people.body, "people").is_array(), people)
+
+    // the e2e sign-in: valid
+    let email = "levers-${e2e.key().pubkey_hex()[..12]}@e2e.test"
+    let first = api.unsigned("POST", "/api/test/signin", .Some(js.obj([("email", js.of(email))])))?
+    let session = "${(js.at(first.body, "session").as_str() ?? "")}"
+    let identity = "${(js.at(first.body, "identity").as_str() ?? "")}"
+    let me = fragment.e2e.lanes.signin.who(api, session)?
+    s.ok(
+        "an e2e person signs in by their @e2e.test email: a person made, a platform session that works, no paid calls unless asked",
+        first.status == 200 && js.at(first.body, "created") == js.yes(true) && js.at(first.body, "paidCalls") == js.of(0i64) && js.at(me, "id") == js.of(identity) && js.at(me, "kind") == js.text("person"),
+        js.obj([("signin", js.of(first.body)), ("me", js.of(me))]),
+    )
+    let ledger = shell_get(api, session, "/api/ledger")?
+    s.ok("they are a seat (the e2e makes fragments)", ledger.status == 200 && js.at(ledger.body, "plan") == js.text("seat"), ledger)
+    // replay: the same email is the same person, with a session of its own
+    let again = levers_signin(api, email, js.of(0i64))?
+    let again_session = "${(js.at(again.body, "session").as_str() ?? "")}"
+    s.ok(
+        "the same email again is the same person, not made again, in a new session; both work",
+        again.status == 200 && js.at(again.body, "identity") == js.of(identity) && js.at(again.body, "created") == js.yes(false) && again_session != session && js.at(fragment.e2e.lanes.signin.who(api, session)?, "id") == js.of(identity) && js.at(fragment.e2e.lanes.signin.who(api, again_session)?, "id") == js.of(identity),
+        again,
+    )
+    // a sign-in that names no paid calls (a sweep's, beside a run still
+    // spending them) leaves their cap as it is
+    let lent = levers_signin(api, email, js.of(1i64))?
+    let kept = api.unsigned("POST", "/api/test/signin", .Some(js.obj([("email", js.of(email))])))?
+    let cap = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(identity)), ("op", js.text("paid-calls"))])))?
+    s.ok(
+        "a sign-in lent paid calls caps them; another that names none (a sweep's) leaves the cap as it is",
+        js.at(lent.body, "paidCalls") == js.of(1i64) && kept.status == 200 && js.at(kept.body, "paidCalls") == js.of(1i64) && cap.status == 200 && js.of(cap.body) == js.obj([("max", js.of(1i64)), ("used", js.of(0i64))]),
+        js.list([js.of(js.at(lent.body, "paidCalls")), js.of(js.at(kept.body, "paidCalls")), js.of(cap.body)]),
+    )
+    // a preview may hold many e2e people: their pages, until this one's
+    let (found, after, pages): (bool, std.json.Value, u64) = (false, std.json.Value.Null, 0)
+    // bounded: a hundred people a page, at most a hundred pages
+    while !found && pages < 100 {
+        let listed = api.unsigned("POST", "/api/test/people", .Some(js.obj([("after", js.of(after))])))?
+        if !(listed.status == 200) { fail base.oops("the e2e people: $listed") }
+        found = js.items(js.at(listed.body, "people")).any({ p => js.at(p, "identity") == js.of(identity) && js.at(p, "email") == js.of(email) })
+        after = js.at(listed.body, "next").clone()
+        pages += 1
+        if after.is_null() {
+            break
+        }
+    }
+    s.ok("the sweep's list finds them, by identity and email", found, "$pages pages")
+    // invalid
+    let answers = [
+        levers_signin(api, "paul@example.com", js.of(0i64))?,
+        levers_signin(api, "Levers@e2e.test", js.of(0i64))?,
+        levers_signin(api, "levers@e2e.test.example.com", js.of(0i64))?,
+        levers_signin(api, email, js.of(fragment.core.levers.E2E_PAID_CALLS_MAX + 1))?,
+        api.unsigned("POST", "/api/test/signin", .Some(js.obj([("email", js.of(email)), ("plan", js.text("seat_always_on"))])))?,
+    ]
+    let refused: Vec<(str, u16)> = [(r.error(), r.status) for r in answers]
+    s.ok(
+        "a sign-in for anyone not @e2e.test, more paid calls than an e2e person makes, or a field it does not take is refused (400)",
+        refused.all({ pair => let (code, status) = pair; status == 400 && code == "invalid_request" }),
+        "${e2e.debug(refused)}",
+    )
+
+    if s.hosted() {
+        scoped(mut s, api, email, identity)?
+    } else {
+        not_a_workos_person(mut s, api, email)?
+        paid_calls(mut s, api)?
+        mail(mut s, api)?
+    }
+
+}
+
+/// A GET as the shell makes it, with a platform session.
+priv fn shell_get(api: fragment.e2e.api.Api, session: str, path: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call {
+        method: "GET",
+        url: "${api.base}$path",
+        cookie: .Some("fragment_session=$session"),
+        extra: [("x-fragment-shell", "1"), ("sec-fetch-site", "same-origin")],
+        ..fragment.e2e.api.Call.default()
+    })?
+}
+
+/// On a branch deployment (a preview, or the rehearsal's node) the levers
+/// reach the e2e's own things alone: no registry lever, no fragment not
+/// labelled `e2e-`, no ledger of someone not an e2e person.
+priv fn scoped(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, email: str, identity: str) needs { e2e.All } fails { base.Oops } {
+    let r = api.unsigned("POST", "/api/test/registry", .Some(js.obj([("calls", .Null)])))?
+    s.ok("on a preview the registry's levers (the whole deployment's) are no route (404)", r.status == 404, r)
+    let r = api.unsigned("POST", "/api/test/mail", .Some(js.obj([("to", js.text("someone@e2e.test")), ("subject", js.text("s")), ("text", js.text("t"))])))?
+    s.ok("nor the mail lever: a preview's mail is real (404)", r.status == 404, r)
+    let keys = e2e.key()
+    let session = api.sign_in(email)?
+    api.approve(session, keys)?
+    // a fragment the e2e did not label as its own (made and deleted here)
+    let plain = "plain-${keys.pubkey_hex()[..8]}"
+    let made = api.create(keys, plain)?
+    if !(made.status == 200) { fail base.oops("making $plain: $made") }
+    let name = "${(js.at(made.body, "name").as_str() ?? fail base.oops("a create names the fragment"))}"
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("alarm"))])))?
+    let deleted = api.signed(keys, "DELETE", "/api/f/$name", .None)?
+    s.ok("nor a fragment not labelled e2e- (403)", r.status == 403 && r.code() == .Some(fragment.proto.ErrorCode.Forbidden) && deleted.status == 200, r)
+    let own = s.named(api, keys, "levers")?
+    let made = api.create(keys, own)?
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(own)), ("op", js.text("alarm"))])))?
+    s.ok("while one labelled e2e- is the e2e's own", made.status == 200 && r.status == 200, r)
+    let stranger = fragment.core.npub.identity_of(std.text.repeat("0", 64))
+    let theirs = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(stranger)), ("op", js.text("totals"))])))?
+    let mine = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(identity)), ("op", js.text("totals"))])))?
+    s.ok("and a ledger lever reaches e2e people alone (403 for anyone else)", theirs.status == 403 && mine.status == 200, "$theirs / $mine")
+
+}
+
+priv fn mail_send(api: fragment.e2e.api.Api, to: str, subject: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/mail", .Some(js.obj([("to", js.of(to)), ("subject", js.of(subject)), ("text", js.text("Open it: https://example.com/x"))])))?
+}
+
+/// Locally: the platform's mail (cell/src/mail.rs) reaches the mail fake,
+/// from the deployment's address, as the Email Sending binding would take
+/// it; a message it cannot send, or a service that refuses one, says why.
+priv fn mail(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let to = "${s.name("mail")}@example.com"
+    let r = mail_send(api, to, "Paul shared a thing with you")?
+    let sent = s.mail()?.sent_to(to)
+    s.ok(
+        "the platform's mail reaches Email Sending (the fake) from the deployment's address, as it was asked",
+        r.status == 200 && (js.at(r.body, "messageId").as_str() is .Some(id) && !id.is_empty()) && sent.len() == 1 && js.of(sent[0].from) == js.obj([("email", js.text("mail@fragment.localhost")), ("name", js.text("fragment"))]) && sent[0].subject == "Paul shared a thing with you",
+        r,
+    )
+    let before = s.mail()?.sent().len()
+    let refused = [mail_send(api, "not an address", "s")?, mail_send(api, "$to, eve@example.com", "s")?, mail_send(api, to, "two\nlines")?]
+    s.ok(
+        "a message to anything but one plain address, or with a subject of two lines, is refused (400), and nothing is sent",
+        refused.all({ r => r.status == 400 }) && s.mail()?.sent().len() == before && s.mail()?.sent_to(to).len() == 1,
+        std.text.join(seq.map(refused, { x => "$x" }), " / "),
+    )
+    s.mail()?.fail_next("E_RATE_LIMIT_EXCEEDED")
+    let r = mail_send(api, to, "s")?
+    s.ok("the service's refusal says so: too many sent is 429", r.status == 429 && r.message().contains("E_RATE_LIMIT_EXCEEDED"), r)
+
+}
+
+/// Locally: an e2e person is never anyone a real sign-in reaches. The same
+/// email through WorkOS (the fake) is refused: an e2e person is under an
+/// issuer of their own, and an email names one person (decision 45).
+priv fn not_a_workos_person(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, email: str) needs { e2e.All } fails { base.Oops } {
+    let r = api.workos_callback(email)?
+    s.ok(
+        "the same email through WorkOS reaches no one: it is the e2e person's, and an email names one person (409, on a page)",
+        r.status == 409 && r.header("content-type").starts_with("text/html") && std.text.from_utf8_lossy(r.bytes).contains("another account"),
+        r,
+    )
+
+}
+
+priv fn paid_calls_call(api: fragment.e2e.api.Api, hand: fragment.nip98.Keys, text: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(hand, "POST", "/api/models/v1/chat/completions", .Some(js.obj([
+    ("model", js.text("cheap")),
+    ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.of(text))])])),
+])))?
+}
+
+priv fn paid_calls_calls(identity: str, api: fragment.e2e.api.Api) -> u64 needs { e2e.All } {
+    let r = (try api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(identity)), ("op", js.text("entries")), ("prefix", js.text("aig:"))]))))
+    (r.ok().map({ move r => js.array(js.at(r.body, "entries")).map_or(0u64, { move x => x.len() }) }) ?? 0)
+}
+
+/// Locally, on the Workers AI fake: an e2e person lent one paid call makes
+/// one model call (their agent's, through the model route), charged after
+/// it. A gate that has heard nothing of them since (as an isolate made
+/// anew) lets one more start, asking their ledger beside it (ledger.rs
+/// `may_beside`), and refuses the one after before it is made: the cap
+/// overshoots by a call an isolate, and by what starts within the minute
+/// its gate trusts what it heard.
+priv fn paid_calls(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let keys = e2e.key()
+    let email = fragment.e2e.api.Api.email_of(keys)
+    let r = api.unsigned("POST", "/api/test/signin", .Some(js.obj([("email", js.of(email)), ("paidCalls", js.of(1i64))])))?
+    if !(r.status == 200 && js.at(r.body, "paidCalls") == js.of(1i64)) { fail base.oops("an e2e person lent one paid call: $r") }
+    let session = "${(js.at(r.body, "session").as_str() ?? "")}"
+    let identity = "${(js.at(r.body, "identity").as_str() ?? "")}"
+    api.approve(session, keys)?
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let made = api.signed(keys, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, keys)))])))?
+    if !(made.status == 200) { fail base.oops("an agent of theirs: $made") }
+    let one = paid_calls_call(api, hand, "one")?
+    let charged = s.eventually(os.secs(20), { => paid_calls_calls(identity, api) == 1 })
+    s.ok("their first model call is made, and charged after it", one.status == 200 && js.at(js.at(js.nth(js.at(one.body, "choices"), 0), "message"), "content") == js.text("echo: one") && charged, one)
+    // the gate heard their ledger before that call: it forgets, as an isolate made anew holds nothing
+    fragment.e2e.lanes.ledger.forget_gate(api, identity)?
+    let two = paid_calls_call(api, hand, "two")?
+    let taught = fragment.e2e.lanes.ledger.gate_hears(s, api, identity, "refused")
+    let charged = s.eventually(os.secs(20), { => paid_calls_calls(identity, api) == 2 })
+    let asked = s.ai()?.chats().len()
+    let three = paid_calls_call(api, hand, "three")?
+    s.ok(
+        "the next, its gate cold, starts (its ledger asked beside it) and is charged; the one after is refused by the gate before it is made (402), and the model is not asked",
+        two.status == 200 && taught && charged && three.status == 402 && three.message().contains("agents are stopped") && paid_calls_calls(identity, api) == 2 && s.ai()?.chats().len() == asked,
+        js.obj([("two", js.of(two.status)), ("taught", js.of(taught)), ("three", js.of(three.body))]),
+    )
+    let cap = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(identity)), ("op", js.text("paid-calls")), ("max", js.of(1i64))])))?
+    s.ok("(the ledger counts both calls that started)", cap.status == 200 && js.of(cap.body) == js.obj([("max", js.of(1i64)), ("used", js.of(2i64))]), cap)
+
+}

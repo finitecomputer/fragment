@@ -1,0 +1,28 @@
+/// What `?` does in Rust where one error type becomes another (`From`):
+/// Blood's `?` crosses none, so a call of another type's is written
+///
+///     x catch { e => fail e.cell() }
+///
+/// and here is what it calls. A type of the cell's own (`fails { E }`) says
+/// its own beside it, as `ledger.LedgerError` and `cs.FetchFailed` do.
+namespace fragment.cell.error
+
+/// Rust's `From<E> for CellError`.
+pub trait ToCell {
+    fn cell(e: Self) -> CellError
+}
+
+/// So that a call which already fails as the cell does reads the same.
+impl ToCell for CellError {
+    fn cell(e: Self) -> CellError {
+        e.clone()
+    }
+}
+
+/// A refusal of two texts, Rust's `Result<_, (String, String)>`: an error
+/// row takes no tuple.
+@derive(Eq)
+pub struct Said {
+    pub code: str,
+    pub words: str,
+}

@@ -1,0 +1,538 @@
+/// An ask answered back (docs/chat-records.md, "An ask"), run whole: the
+/// bridge in process against the fake API, its runtime scripted, through
+/// crashes, a lost answer, a rollback, refusals and a loop. One agent
+/// (juniper) asks another of its computer's (rowan) in their pair chat, as
+/// `fragment ask --return-to` posts it, and is answered in its chat with
+/// its owner (home) as a turn of its own there.
+namespace fragment.bridge.tests.ask
+
+priv const WAIT: u64 = 12_000
+priv const JUNIPER: str = "juniper--k3x9"
+
+/// juniper's question, answered back in `home`.
+priv fn question(home: str, text: str) -> std.json.Value {
+    js.obj([("text", js.text(text)), ("to", js.list([js.text(fragment.bridge.tests.support.fake.person("rowan"))])), ("return_to", js.text(home))])
+}
+
+/// rowan's turn of the record at `seq` in `pair`.
+priv fn asked_turn(pair: str, said: std.json.Value) -> str {
+    fragment.bridge.tests.support.read.turn_of_agent("rowan--k3x9", pair, said)
+}
+
+/// The answers on juniper's `tasks`, as records.
+priv fn answers(w: fragment.bridge.tests.support.fake.World) -> Vec<std.json.Value> {
+    seq.keep(w.records(JUNIPER, "tasks"), { r => fragment.bridge.tests.support.read.at(r, "/body/kind") == "answer" })
+}
+
+/// juniper's turn at home woken by the answer `a`.
+priv fn woke(a: std.json.Value) -> str {
+    fragment.bridge.records.turn_id(JUNIPER, JUNIPER, "tasks", fragment.bridge.tests.support.read.seq_of(a))
+}
+
+/// `turn`'s records of `kind` on `chat`'s work.
+priv fn of(w: fragment.bridge.tests.support.fake.World, chat: str, kind: str, turn: str) -> u64 {
+    fragment.bridge.tests.support.read.work_of(w, chat, turn, kind).len()
+}
+
+/// Both agents follow their own `tasks` and each chat they are in.
+priv fn following(fake: fragment.bridge.tests.support.fake.Fake, sockets: u64) needs { bridge.All } {
+    fake.until(WAIT, "the bridge to follow its channels", { w => w.follows() >= sockets })
+}
+
+priv fn posts_to(w: fragment.bridge.tests.support.fake.World, path: str) -> u64 {
+    seq.keep(w.calls, { c => c.starts_with("POST ") && c.contains(path) }).len()
+}
+
+/// One answer, and juniper's turn that it woke at home at `kind`.
+priv fn woken(w: fragment.bridge.tests.support.fake.World, home: str, kind: str) -> bool {
+    let a = answers(w)
+    a.len() == 1 && of(w, home, kind, woke(a[0])) == 1
+}
+
+/// Goal: juniper's question is rowan's turn in their chat, like any
+/// message; once that turn is over, juniper (whose own turn, and CLI, are
+/// long gone) is woken at home by an answer on its own `tasks`: a turn of
+/// its owner's business, told what rowan said. One run each.
+test "an answer wakes its asker after it has gone" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper", "rowan"])
+            let pair = fake.chat("pair", ["juniper", "rowan"])
+            let home = fake.chat("home", ["juniper"])
+            let runs = fragment.bridge.tests.support.Runs.new()
+            let dir = fragment.bridge.tests.support.dir("ask-answer")
+            let bridge = fragment.bridge.tests.support.start(stage, fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings()), fragment.bridge.tests.support.counting(stage, fragment.bridge.tests.support.script(), runs))
+            following(fake, 5)
+            let said = fake.say(pair, fragment.bridge.tests.support.fake.person("juniper"), question(home, "What is the weather?"))
+            let asked = asked_turn(pair, said)
+            fake.until(WAIT, "juniper woken at home", { w => !w.bodies(home, "work", "turn.end").is_empty() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let replied = w.bodies(pair, "chat", "reply")
+            assert replied == [js.obj([("text", js.text("echo: [Juniper] What is the weather?")), ("turn", js.text(asked))])] // rowan answers where it was asked
+            let a = answers(w)
+            assert a.len() == 1
+            assert js.word(a[0], "principal") == fragment.bridge.tests.support.fake.person("juniper") // posted by juniper's own bridge
+            let text = "Rowan answered your question in $pair (\"What is the weather?\"):\n\necho: [Juniper] What is the weather?"
+            let want = js.obj([
+                ("kind", js.text("answer")),
+                ("chat", js.text(home)),
+                ("text", js.text(text)),
+                ("by", js.text(fragment.bridge.tests.support.fake.person("rowan"))),
+                ("name", js.text("Rowan")),
+                ("asked", js.obj([("fragment", js.text(pair)), ("seq", js.at(said, "seq"))])),
+                ("turn", js.text(asked)),
+                ("outcome", js.text("idle")),
+                ("hop", js.of(3u64)),
+            ])
+            assert js.at(a[0], "body") == want // rowan called by its name
+            let woke = woke(a[0])
+            let start = w.bodies(home, "work", "turn.start")[0].clone()
+            assert js.word(start, "turn") == woke && js.word(start, "asker") == fragment.bridge.tests.support.fake.person("rowan") // asked as the agent that answered
+            assert js.at(start, "cause") == js.obj([("fragment", js.text(JUNIPER)), ("channel", js.text("tasks")), ("seq", js.at(a[0], "seq"))])
+            assert w.bodies(home, "chat", "reply") == [js.obj([("text", js.text("echo: [Rowan] $text")), ("turn", js.text(woke))])] // told by rowan
+            assert replied.all({ r => !fragment.bridge.tests.support.read.has(r, "to") }) // an answer hands nothing off
+            assert (runs.of(asked), runs.of(woke), runs.all().len()) == (1, 1, 2)
+            let _ = bridge.stop()
+            runs.free()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (#721): the files the asked agent sends with its answer go with
+/// it: blobs of the chat it was asked in, named on the answer, which its
+/// asker's turn at home reads as the asker (the platform's rule on who
+/// reads that chat) and has on its computer. A question answered with no
+/// files names none (the test above).
+test "an answer carries the files the asked agent sent" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper", "rowan"])
+            let pair = fake.chat("pair", ["juniper", "rowan"])
+            let home = fake.chat("home", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("ask-files")
+            let bridge = fragment.bridge.tests.support.start(stage, fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings()), fragment.bridge.tests.support.script())
+            following(fake, 5)
+            let said = fake.say(pair, fragment.bridge.tests.support.fake.person("juniper"), question(home, "draw"))
+            let asked = asked_turn(pair, said)
+            fake.until(WAIT, "juniper woken at home", { w => !w.bodies(home, "work", "turn.end").is_empty() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let reply = base.must(seq.find(w.bodies(pair, "chat", "reply"), { r => js.word(r, "turn") == asked }), "rowan's reply")
+            let sent = js.at(reply, "attachments")
+            assert seq.map(js.items(sent), { f => js.word(f, "name") }) == ["drawing.txt"] // rowan drew: {reply}
+            let a = js.at(answers(w)[0], "body")
+            assert js.at(a, "files") == sent && fragment.bridge.tests.support.read.at(a, "/asked/fragment") == pair // the answer names them, in the chat it was asked in: {a}
+            let told = w.bodies(home, "chat", "reply")
+            assert told.any({ r => js.word(r, "text").contains("[got 1: drawing.txt]") }) // juniper had the file at home: {told}
+            assert w.calls.any({ c => c.starts_with("GET ") && c.contains("/f/$pair/blobs/") }) // read from the asked chat
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: a crash before the answer is posted, and one after it was posted
+/// but before its answer came back: the next life posts it again under the
+/// same id and body (a replay when it had landed), so there is one answer,
+/// rowan ran once, and juniper is woken once at most, its turn started and
+/// ended once.
+test "a crash before or after the answer is posted" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            for after in [false, true] {
+                let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper", "rowan"])
+                let pair = fake.chat("pair", ["juniper", "rowan"])
+                let home = fake.chat("home", ["juniper"])
+                let runs = fragment.bridge.tests.support.Runs.new()
+                let dir = fragment.bridge.tests.support.dir("ask-crash")
+                let cfg = fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings())
+                let times: u32 = if after { 1 } else { std.u32.MAX }
+                fake.with({ mut w => w.fail_channel = .Some(("tasks", times, after)) })
+                let bridge = fragment.bridge.tests.support.start_killable(stage, cfg.clone(), fragment.bridge.tests.support.counting(stage, fragment.bridge.tests.support.script(), runs))
+                following(fake, 5)
+                let said = fake.say(pair, fragment.bridge.tests.support.fake.person("juniper"), question(home, "q"))
+                let asked = asked_turn(pair, said)
+                if after {
+                    fake.until(WAIT, "the answer landed, its answer lost", { w => answers(w).len() == 1 })
+                } else {
+                    fake.until(WAIT, "the answer refused once", { w => posts_to(w, "/api/f/$JUNIPER/channels/tasks") >= 1 })
+                    assert answers(fragment.bridge.tests.support.read.world(fake)).is_empty()
+                }
+                bridge.kill()
+                fake.until(WAIT, "its sockets closed", { w => w.follows() == 0 })
+                fake.with({ mut w => w.fail_channel = .None })
+                let again = fragment.bridge.tests.support.start_killable(stage, cfg, fragment.bridge.tests.support.counting(stage, fragment.bridge.tests.support.script(), runs))
+                fake.until(WAIT, "juniper woken, its turn over", { w => woken(w, home, "turn.end") })
+                let _ = task.sleep(os.ms(500))
+                let w = fragment.bridge.tests.support.read.world(fake)
+                let a = answers(w)
+                assert a.len() == 1 // after: {after}
+                assert fragment.bridge.tests.support.read.at(a[0], "/body/outcome") == "idle" // rowan's turn had ended before the crash
+                let woke = woke(a[0])
+                assert (of(w, home, "turn.start", woke), of(w, home, "turn.end", woke)) == (1, 1)
+                assert (of(w, pair, "turn.start", asked), of(w, pair, "turn.end", asked)) == (1, 1)
+                assert runs.of(asked) == 1 // after: {after}
+                assert runs.of(woke) <= 1 // after: {after}
+                again.kill()
+                runs.free()
+                fake.free()
+            }
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: `/data` put back to before the question was read, after it was
+/// answered and juniper woken: the next life reads both again and runs
+/// neither (another life's claims), posts no second answer, and is told it
+/// forgot them.
+test "a rollback answers once" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper", "rowan"])
+            let pair = fake.chat("pair", ["juniper", "rowan"])
+            let home = fake.chat("home", ["juniper"])
+            let runs = fragment.bridge.tests.support.Runs.new()
+            let dir = fragment.bridge.tests.support.dir("ask-rollback")
+            let cfg = fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings())
+            let bridge = fragment.bridge.tests.support.start_killable(stage, cfg.clone(), fragment.bridge.tests.support.counting(stage, fragment.bridge.tests.support.script(), runs))
+            following(fake, 5)
+            let saved = fragment.bridge.tests.support.save_state(dir)
+            let said = fake.say(pair, fragment.bridge.tests.support.fake.person("juniper"), question(home, "q"))
+            let asked = asked_turn(pair, said)
+            fake.until(WAIT, "juniper woken, its turn over", { w => woken(w, home, "turn.end") })
+            bridge.kill()
+            fake.until(WAIT, "its sockets closed", { w => w.follows() == 0 })
+            fragment.bridge.tests.support.restore_state(dir, saved)
+            let (pair_work, home_work, tasks) = ("/api/f/$pair/channels/work", "/api/f/$home/channels/work", "/api/f/$JUNIPER/channels/tasks")
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let (before_pair, before_home, before_tasks) = (posts_to(w, pair_work), posts_to(w, home_work), posts_to(w, tasks))
+            let again = fragment.bridge.tests.support.start_killable(stage, cfg, fragment.bridge.tests.support.counting(stage, fragment.bridge.tests.support.script(), runs))
+            // rowan's claim and its end (as lost), its answer (lost), juniper's
+            // claim and its end: each 409, another life's
+            fake.until(WAIT, "both read again", { w => posts_to(w, pair_work) >= before_pair + 2 && posts_to(w, tasks) > before_tasks && posts_to(w, home_work) >= before_home + 2 })
+            let _ = task.sleep(os.ms(500))
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let a = answers(w)
+            assert a.len() == 1 // one answer
+            assert fragment.bridge.tests.support.read.at(a[0], "/body/outcome") == "idle" // the first life's
+            let woke = woke(a[0])
+            assert (of(w, pair, "turn.start", asked), of(w, pair, "turn.end", asked)) == (1, 1)
+            assert (of(w, home, "turn.start", woke), of(w, home, "turn.end", woke)) == (1, 1)
+            assert (runs.of(asked), runs.of(woke), runs.all().len()) == (1, 1, 2)
+            again.kill()
+            runs.free()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: rowan's turn cut by a crash (waiting on its owner's card) is
+/// answered lost, never run again for a better answer.
+test "a cut turn is answered lost" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper", "rowan"])
+            let pair = fake.chat("pair", ["juniper", "rowan"])
+            let home = fake.chat("home", ["juniper"])
+            let runs = fragment.bridge.tests.support.Runs.new()
+            let dir = fragment.bridge.tests.support.dir("ask-cut")
+            let cfg = fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings())
+            let bridge = fragment.bridge.tests.support.start_killable(stage, cfg.clone(), fragment.bridge.tests.support.counting(stage, fragment.bridge.tests.support.script(), runs))
+            following(fake, 5)
+            let said = fake.say(pair, fragment.bridge.tests.support.fake.person("juniper"), question(home, "risky"))
+            let asked = asked_turn(pair, said)
+            fake.until(WAIT, "rowan waiting on its owner", { w => of(w, pair, "turn.prompt", asked) == 1 })
+            bridge.kill()
+            fake.until(WAIT, "its sockets closed", { w => w.follows() == 0 })
+            let again = fragment.bridge.tests.support.start_killable(stage, cfg, fragment.bridge.tests.support.counting(stage, fragment.bridge.tests.support.script(), runs))
+            fake.until(WAIT, "juniper woken", { w => woken(w, home, "turn.start") })
+            let a = js.at(answers(fragment.bridge.tests.support.read.world(fake))[0], "body")
+            assert (js.word(a, "outcome"), js.word(a, "error"), js.word(a, "name")) == ("error", fragment.bridge.engine.LOST, "Rowan") // called by its name though no view is read yet
+            assert js.word(a, "text") == "Rowan could not answer your question in $pair (\"risky\"): ${fragment.bridge.engine.LOST}."
+            assert runs.of(asked) == 1 // never run again
+            again.kill()
+            runs.free()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// The turn juniper's second answer woke, asked of paul in words.
+priv fn asks_paul(w: fragment.bridge.tests.support.fake.World, home: str) -> bool {
+    let a = answers(w)
+    a.len() == 2 && of(w, home, "turn.asked", woke(a[1])) > 0
+}
+
+/// Whether `turn` said something that ends so.
+priv fn said_ending(w: fragment.bridge.tests.support.fake.World, chat: str, turn: str, end: str) -> bool {
+    fragment.bridge.tests.support.read.said_of(w, chat, turn).any({ t => t.ends_with(end) })
+}
+
+/// juniper's first answer turn started.
+priv fn first_started(w: fragment.bridge.tests.support.fake.World, home: str) -> bool {
+    let a = answers(w)
+    !a.is_empty() && of(w, home, "turn.start", woke(a[0])) == 1
+}
+
+/// Goal (Paul, 2026-10-30): juniper's answer turn is asked as rowan, and
+/// is its owner's business at home still: paul's Stop stops one, and his
+/// words answer one that asks him something (never a turn of their own).
+/// Rowan's own turn, asked by juniper, that asks back in words is told no
+/// answer is coming, and goes on.
+test "an answers owner stops it and answers its question" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper", "rowan"])
+            let pair = fake.chat("pair", ["juniper", "rowan"])
+            let home = fake.chat("home", ["juniper"])
+            let runs = fragment.bridge.tests.support.Runs.new()
+            let dir = fragment.bridge.tests.support.dir("ask-owner")
+            // slow turns take 4 s: time for a Stop
+            let bridge = fragment.bridge.tests.support.start(stage, fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings()), fragment.bridge.tests.support.counting(stage, fragment.bridge.tests.support.script_paced(os.ms(200)), runs))
+            following(fake, 5)
+
+            let _ = fake.say(pair, fragment.bridge.tests.support.fake.person("juniper"), question(home, "slow"))
+            fake.until(WAIT * 2, "juniper's slow answer turn", { w => first_started(w, home) })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let stopped = woke(answers(w)[0])
+            assert js.word(w.bodies(home, "work", "turn.start")[0], "asker") == fragment.bridge.tests.support.fake.person("rowan")
+            let _ = fragment.bridge.tests.support.read.paul(fake, home, fragment.bridge.tests.support.read.stop(stopped))
+            fake.until(WAIT, "paul's Stop", { w => fragment.bridge.tests.support.read.work_of(w, home, stopped, "turn.end").any({ e => js.word(e, "outcome") == "stopped" }) })
+
+            let _ = fake.say(pair, fragment.bridge.tests.support.fake.person("juniper"), question(home, "x ask-me x"))
+            fake.until(WAIT, "juniper's answer turn asking paul", { w => asks_paul(w, home) })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let a = answers(w)[1].clone()
+            let text = fragment.bridge.tests.support.read.at(a, "/body/text")
+            assert text.contains("What should I call it?") && text.contains("(told: ${fragment.bridge.engine.ASKED_BACK})") // rowan, asked by an agent, was told no answer is coming and went on: {a}
+            let (asking, rowans) = (woke(a), fragment.bridge.tests.support.read.at(a, "/body/turn"))
+            assert js.word(fragment.bridge.tests.support.read.work_of(w, home, asking, "turn.asked")[0], "asks") == fragment.bridge.tests.support.fake.person("paul") // it waits for paul
+            let basil = fragment.bridge.tests.support.read.paul(fake, home, fragment.bridge.tests.support.read.words("Basil"))
+            fake.until(WAIT, "paul's words told to it", { w => said_ending(w, home, asking, "(told: Basil)") })
+            let own = fragment.bridge.records.turn_id(JUNIPER, home, "chat", fragment.bridge.tests.support.read.seq_of(basil))
+            assert (runs.of(asking), runs.of(rowans), runs.of(own)) == (1, 1, 0) // each ran once; paul's words started no turn
+            let _ = bridge.stop()
+            runs.free()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: rowan may not answer where it was asked (held below editor
+/// there): juniper is told so. Invalid: an answer back to a chat juniper is
+/// not in runs nothing there.
+test "refusals on either side" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper", "rowan"])
+            let pair = fake.chat("pair", ["juniper"])
+            fake.with({ mut w => {
+                let f = w.fragments.held(pair, "the pair chat")
+                f[0].1.members.push(fragment.bridge.tests.support.fake.Member { principal: fragment.bridge.tests.support.fake.person("rowan"), role: "viewer", kind: "agent", added_at: 20, door: .None })
+            } })
+            let home = fake.chat("home", ["juniper"])
+            let theirs = fake.chat("theirs", [])
+            let runs = fragment.bridge.tests.support.Runs.new()
+            let dir = fragment.bridge.tests.support.dir("ask-refused")
+            let bridge = fragment.bridge.tests.support.start(stage, fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings()), fragment.bridge.tests.support.counting(stage, fragment.bridge.tests.support.script(), runs))
+            following(fake, 5)
+            let said = fake.say(pair, fragment.bridge.tests.support.fake.person("juniper"), question(home, "q"))
+            fake.until(WAIT, "juniper told", { w => !w.bodies(home, "chat", "reply").is_empty() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let a = js.at(answers(w)[0], "body")
+            assert (js.word(a, "outcome"), js.word(a, "error")) == ("error", "it may not answer in $pair")
+            assert w.records(pair, "work").is_empty() // nothing where rowan may not post
+            assert runs.of(asked_turn(pair, said)) == 0
+
+            let said = fake.say(pair, fragment.bridge.tests.support.fake.person("juniper"), question(theirs, "q"))
+            fake.until(WAIT, "the second answer", { w => answers(w).len() == 2 })
+            let _ = task.sleep(os.ms(500))
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert w.records(theirs, "work").is_empty() && w.records(theirs, "chat").is_empty() // nothing in a chat juniper is not in
+            let a = answers(w)[1].clone()
+            assert js.at(js.at(js.at(a, "body"), "asked"), "seq") == js.at(said, "seq")
+            assert runs.of(woke(a)) == 0
+            let _ = bridge.stop()
+            runs.free()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// What `AskingAgain` asks with, and where.
+priv struct Asks { api: fragment.bridge.api.Api, pair: str }
+
+/// Rust's `AskingAgain`, a runtime round another (`Runtime.Lent`): `inner`,
+/// but each turn of juniper's first asks rowan again, in `pair`,
+/// to be answered back in that turn's chat (as `fragment ask --return-to`
+/// does from a tool call), and holds the turn until the bridge has read
+/// it: so the question is read while the turn that asked it runs.
+priv fn asking_again(inner: chan.Queue<fragment.bridge.runtime.Runtime>, ios: chan.Queue<fragment.bridge.runtime.RuntimeIo>, ended: chan.Queue<Result<(), fragment.bridge.runtime.RuntimeError>>, fake: fragment.bridge.tests.support.fake.Fake, pair: str) needs { bridge.All } {
+    let .Some(io) = move ios.recv() else { return }
+    let fragment.bridge.runtime.RuntimeIo { commands, events, shutdown, held, unquiet } = move io
+    let to_inner = chan.Queue.new<fragment.bridge.runtime.Command>(256)
+    let given = chan.Queue.new<fragment.bridge.runtime.RuntimeIo>(1)
+    let its = fragment.bridge.runtime.RuntimeIo { commands: to_inner.share(), events: move events, shutdown: move shutdown, held: move held, unquiet: move unquiet }
+    if given.put(move its) is .Some(back) {
+        back.free()
+    }
+    let asks = Asks { api: base.sure((try fragment.bridge.api.Api.new(fake.url())), "the fake's address"), pair: pair.clone() }
+    let r = race {
+        inner_ran(inner, given)
+        asks_first(commands, to_inner, fake, asks)
+        let_go(ended)
+    }
+    asks.api.free()
+    given.free_with({ move io => io.free() })
+    to_inner.close()
+    to_inner.free()
+    commands.close()
+    commands.free()
+    if r is .Some(r) {
+        let _ = ended.send(r)
+    }
+}
+
+priv fn inner_ran(inner: chan.Queue<fragment.bridge.runtime.Runtime>, given: chan.Queue<fragment.bridge.runtime.RuntimeIo>) -> Option<Result<(), fragment.bridge.runtime.RuntimeError>> needs { bridge.All } {
+    let .Some(io) = move given.recv() else { return .None }
+    match move inner.recv() {
+        .Some(r) => .Some(try r.run(move io)),
+        .None => {
+            io.free()
+            .None
+        }
+    }
+}
+
+/// The bridge's commands handed on, juniper's turns once they asked.
+priv fn asks_first(commands: chan.Queue<fragment.bridge.runtime.Command>, to_inner: chan.Queue<fragment.bridge.runtime.Command>, fake: fragment.bridge.tests.support.fake.Fake, asks: Asks) -> Option<Result<(), fragment.bridge.runtime.RuntimeError>> needs { bridge.All } {
+    // bounded by the bridge: ends when it closes its queue
+    while commands.recv() is .Some(c) {
+        if c is .Start(ts) && ts.agent.fragment == JUNIPER {
+            let posted = base.sure((try asks.api.post(JUNIPER, asks.pair, "chat", "ask-${ts.turn}", question(ts.fragment, "again?"))), "asked")
+            let seq = base.must(posted.seq, "its seq")
+            let late = clock.after(os.ms(1_500))
+            // bounded: a question past the chain starts nothing, so at most 1.5 s
+            while !fake.with({ mut w => read_at(w, asks.pair, seq) }) && clock.now() < late {
+                let _ = task.sleep(os.ms(20))
+            }
+        }
+        if !to_inner.send(c) {
+            break
+        }
+    }
+    to_inner.close()
+    // its inner ends by itself, or is let go
+    let _ = task.sleep(os.secs(3_600))
+    .None
+}
+
+/// Whether the record at `seq` in `pair` started a turn.
+priv fn read_at(w: fragment.bridge.tests.support.fake.World, pair: str, seq: u64) -> bool {
+    w.bodies(pair, "work", "turn.start").any({ b => js.at(js.at(b, "cause"), "seq") == js.of(seq) })
+}
+
+/// Once the bridge no longer waits for its end.
+priv fn let_go(ended: chan.Queue<Result<(), fragment.bridge.runtime.RuntimeError>>) -> Option<Result<(), fragment.bridge.runtime.RuntimeError>> needs { bridge.All } {
+    let _ = task.select<()>({ mut w => if ended.poll(w) is .Some(_) { .Some(()) } else { .None } })
+    .None
+}
+
+/// juniper's questions in `pair`.
+priv fn questions(w: fragment.bridge.tests.support.fake.World, pair: str) -> u64 {
+    seq.keep(w.records(pair, "chat"), { r => js.word(r, "principal") == fragment.bridge.tests.support.fake.person("juniper") }).len()
+}
+
+/// Goal: an answer cannot restart a loop. juniper asks rowan again from
+/// every turn, its answers' turns too: each answer is one hop past the
+/// turn that answered, so after paul's message (hop 0) rowan answers at
+/// hop 1 and 3, juniper's answers run at 2 and 3, and the question asked
+/// from the last is past the chain: refused, and answered so, as a turn
+/// of juniper's at home that never runs (paul sees why where he asked),
+/// so nothing asks again.
+test "an answer cannot restart a loop" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper", "rowan"])
+            let pair = fake.chat("pair", ["juniper", "rowan"])
+            let home = fake.chat("home", ["juniper"])
+            let runs = fragment.bridge.tests.support.Runs.new()
+            let dir = fragment.bridge.tests.support.dir("ask-loop")
+            let ios = chan.Queue.new<fragment.bridge.runtime.RuntimeIo>(1)
+            let ended = chan.Queue.new<Result<(), fragment.bridge.runtime.RuntimeError>>(1)
+            let inner = chan.Queue.new<fragment.bridge.runtime.Runtime>(1)
+            if inner.put(fragment.bridge.tests.support.script()) is .Some(back) {
+                back.free()
+            }
+            let asking = fragment.bridge.runtime.Runtime.Lent { it: fragment.bridge.runtime.Lent { name: "script", menu: [], hears: false, memory: .None, ios: ios.share(), ended: ended.share() } }
+            scope {
+                let asker = fork { asking_again(inner, ios, ended, fake, pair) }
+                let bridge = fragment.bridge.tests.support.start(stage, fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings()), fragment.bridge.tests.support.counting(stage, move asking, runs))
+                following(fake, 5)
+                let _ = fragment.bridge.tests.support.read.paul(fake, home, fragment.bridge.tests.support.read.words("start"))
+                fake.until(WAIT, "three questions, three answers", { w => questions(w, pair) == 3 && w.bodies(home, "work", "turn.end").len() == 4 })
+                let _ = task.sleep(os.secs(2))
+                let w = fragment.bridge.tests.support.read.world(fake)
+                assert questions(w, pair) == 3 // and no more
+                let ends = w.bodies(pair, "work", "turn.end")
+                assert seq.keep(ends, { e => js.word(e, "outcome") == "idle" }).len() == 2 // rowan answered two
+                assert ends.any({ e => js.word(e, "error") == fragment.bridge.engine.refused_deep() }) // and refused the third: {ends}
+                let a = answers(w)
+                assert seq.map(a, { a => (js.at(js.at(a, "body"), "hop"), js.is_true(js.at(a, "body"), "refused")) }) == [(js.of(2u64), false), (js.of(3u64), false), (js.of(3u64), true)]
+                let refused = woke(a[2])
+                let home_ends = w.bodies(home, "work", "turn.end")
+                assert home_ends.len() == 4 // paul's turn, two answers, and the refusal
+                assert home_ends.any({ e => js.word(e, "turn") == refused && js.word(e, "error").contains("agents handed this on") }) // said where paul asked: {home_ends}
+                assert runs.all().len() == 5 // the refusal ran nothing
+                let _ = bridge.stop()
+                std.tasks.Task.join_ok(move asker)
+            }
+            inner.free_with({ move r => r.free() })
+            ios.free_with({ move io => io.free() })
+            ended.close()
+            ended.free()
+            runs.free()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}

@@ -1,0 +1,102 @@
+/// Cloudflare Email Sending, faked over HTTP: in dev and the e2e the cell
+/// POSTs its binding's input (`{to, from, subject, text}`) to `/send`
+/// (`FRAGMENT_MAIL_URL`; cell/src/mail.rs), and this answers as the
+/// binding does: `{messageId}`, or an error with the binding's `code`.
+/// Every message sent is kept for a test to read (`sent`); `cargo xtask
+/// dev` prints each, since dev never sends real mail. Lever: the next send
+/// fails with a code of the binding's.
+namespace fragment.fakes.mail
+
+/// A message as the platform sent it.
+@derive(Eq)
+pub struct Sent {
+    pub to: str,
+    pub from: std.json.Value,
+    pub subject: str,
+    pub text: str,
+}
+
+struct State {
+    sent: Vec<Sent> = [],
+    /// The code the next send fails with.
+    fail_next: Option<str> = .None,
+}
+
+pub struct Mailer {
+    pub url: str,
+    print: bool,
+    state: std.sync.Mutex<State>,
+    server: fragment.fakes.http.Server,
+}
+
+/// The binding's refusal of a message it would not send.
+priv fn refused(status: u16, code: str, message: str) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(status, js.obj([("code", js.of(code)), ("message", js.of(message))]))
+}
+
+/// On `port` (0: any); `print`: each message to stdout as it is sent.
+pub fn Mailer.start(port: u16, print: bool) -> Mailer needs { task.All } fails { os.Error } {
+    let server = fragment.fakes.http.Server.start(port)?
+    Mailer { url: server.url.clone(), print, state: std.sync.Mutex.new(State {}), server }
+}
+
+/// Answers until `stop`: fork it.
+pub fn Mailer.serves(me: Mailer) needs { task.All } {
+    me.server.serves({ req => me.handles(req) })
+}
+
+/// Its answer to one request, as its server gives it.
+pub fn Mailer.handles(me: Mailer, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    me.state.with({ mut s => answer(mut s, me.print, req) })
+}
+
+pub fn Mailer.stop(me: Mailer) {
+    me.server.stop()
+}
+
+pub fn Mailer.free(move me: Mailer) needs { task.All } {
+    let Mailer { state, server, .. } = move me
+    let _ = std.sync.Mutex.into_inner(move state)
+    server.free()
+}
+
+priv fn answer(mut s: State, print: bool, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    if req.method != "POST" || req.path != "/send" {
+        return fragment.fakes.http.Response.json(404, js.obj([("error", js.text("not_found"))]))
+    }
+    if s.fail_next.take() is .Some(code) {
+        return refused(500, code, "a failure the test asked for")
+    }
+    let body = js.parse_bytes(req.body) ?? std.json.Value.Null
+    let sent = Sent { to: field(body, "to"), from: js.at(body, "from"), subject: field(body, "subject"), text: field(body, "text") }
+    // the binding's own checks, as far as the platform's mail reaches them
+    let from_email = sent.from.as_str() ?? field(sent.from, "email")
+    if sent.to.is_empty() || from_email.is_empty() || sent.subject.is_empty() || sent.text.is_empty() {
+        return refused(400, "E_FIELD_MISSING", "to, from, subject and text are required")
+    }
+    if print {
+        os.line("mail to ${sent.to} from ${sent.from.encode()}: ${sent.subject}\n${sent.text}\n")
+    }
+    s.sent.push(sent)
+    fragment.fakes.http.Response.json(200, js.obj([("messageId", js.text("fake-${s.sent.len()}"))]))
+}
+
+priv fn field(body: std.json.Value, k: str) -> str {
+    js.at(body, k).as_str() ?? ""
+}
+
+/// Every message sent, oldest first.
+pub fn Mailer.sent(me: Mailer) -> Vec<Sent> {
+    me.state.with({ mut s => s.sent.clone() })
+}
+
+/// The messages sent to `to`, oldest first.
+pub fn Mailer.sent_to(me: Mailer, to: str) -> Vec<Sent> {
+    me.sent().filter({ m => m.to == to })
+}
+
+/// The next send fails with the binding's `code` (`E_RATE_LIMIT_EXCEEDED`, …).
+pub fn Mailer.fail_next(me: Mailer, code: str) {
+    me.state.with({ mut s => s.fail_next = .Some(code.clone()) })
+}
+

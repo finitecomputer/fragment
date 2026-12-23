@@ -1,0 +1,576 @@
+/// The link's rules applied, its names, its files on disk, its view; and what
+/// every test of `simplex.run` stands on.
+namespace fragment.bridge.simplex.run
+
+/// Its slots let go, as a bridge that ends lets them.
+fn forgotten(mut m: Manager) {
+    let old = std.mem.replace(mut m.slots, Vec.new_linear<Slot>())
+    Vec.drain_with(move old, { move s => s.free() })
+}
+
+/// Whether these two come one after the other in `args`.
+fn windows_has(args: [str], one: str, two: str) -> bool {
+    for i in 1..args.len() {
+        if args[i - 1] == one && args[i] == two {
+            return true
+        }
+    }
+    false
+}
+
+/// The one agent these tests run: its slot is `m.slots[0]`.
+const JUNIPER: str = "juniper--k3x9"
+
+/// `sent_lines`, the lines alone.
+fn only_lines(lines: [(str, str)]) -> Vec<str> {
+    seq.map(lines, { x => x.1.clone() })
+}
+
+/// A ticket's nonce, of these two digits.
+fn nonce_of(two: str) -> str {
+    std.text.repeat(two, 16)
+}
+
+/// The next message handed to its poster.
+fn took(posts: chan.Queue<Post>) -> Post {
+    base.must(posts.try_recv().ok(), "a post")
+}
+
+/// The status an ask was refused with; 0 when it was not.
+fn refused<T>(r: Result<T, Refused>) -> u16 {
+    match r {
+        .Ok(_) => 0,
+        .Err(e) => e.status,
+    }
+}
+
+/// What `captured` gave, let go.
+fn over(move m: Manager, move sent: chan.Queue<str>, move posts: chan.Queue<Post>) needs { bridge.All } {
+    m.free()
+    sent.free()
+    posts.free()
+}
+
+fn agent() -> fragment.bridge.runtime.Agent {
+    fragment.bridge.runtime.Agent { fragment: JUNIPER.clone(), identity: "npub1juniper", name: "juniper", owner: "npub1paul", credentials: [], key: .None, runtime: .None, claude: std.Default.default() }
+}
+
+fn computer(always_on: bool, generation: u64, restored: Option<(u64, bool)>) -> fragment.bridge.api.Computer {
+    fragment.bridge.api.Computer {
+        computer: "computer:00aa",
+        owner: "npub1paul",
+        image: "",
+        agents: [agent()],
+        credential_env: [],
+        relay: .None,
+        models: .None,
+        always_on,
+        generation,
+        restored: match restored {
+            .Some(r) => .Some(fragment.bridge.api.Restored { generation: r.0, rollback: r.1 }),
+            .None => .None,
+        },
+        disk: .None,
+        simplex_moved: [],
+        partial: false,
+    }
+}
+
+/// A manager with juniper's core up as epoch 1, its commands and its
+/// poster's posts captured, its files folder made; the core's writer
+/// holds `room` frames.
+fn captured(dir: str, room: u64) -> (Manager, chan.Queue<str>, chan.Queue<Post>) needs { bridge.All } {
+    let _ = (try files.remove_dir_all(dir))
+    let key = agent_key(paths.join(dir, "key"))
+    let m = manager(dir, key, fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" })
+    let writer = chan.Queue.new<str>(room)
+    let sent = writer.share()
+    let posts_tx = chan.Queue.new<Post>(16)
+    let posts = posts_tx.share()
+    m.slots[0].door = .Some(key.clone())
+    m.slots[0].put_poster(move posts_tx)
+    m.slots[0].put_core(Core { pid: 0, writer: move writer, room, exited: chan.Watch.new(false), planned: false })
+    m.slots[0].up = true
+    m.slots[0].epoch = 1
+    base.sure((try files.create_dir_all(paths.join(m.slots[0].dir, "files"))), "its files")
+    (move m, move sent, move posts)
+}
+
+fn voice(item: i64, path: Option<str>) -> fragment.bridge.simplex.link.Inbound {
+    fragment.bridge.simplex.link.Inbound { id: "m$item", kind: "voice", text: "", at: "2026-10-25T17:00:00Z", item, file: .Some(fragment.bridge.simplex.wire.FileRef { id: item, name: "voice.m4a", size: 9_000, path: path.clone() }) }
+}
+
+/// An instant past `FILE_WAIT_MS` for every file forwarded so far, and
+/// no earlier than `after`: a file's wait counts from its forward, on
+/// the real clock, however long the forwards took (a write each).
+fn all_overdue(after: u64) -> u64 needs { bridge.All } {
+    std.num.max(after, clock.now()) + os.ms(FILE_WAIT_MS)
+}
+
+/// The core's commands sent so far: (corrId, line).
+fn sent_lines(sent: chan.Queue<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    while sent.try_recv() is .Ok(fr) {
+        let v = base.sure((try std.json.decode<std.json.Value>(fr)), "a frame")
+        out.push((base.must(js.at(v, "corrId").as_str(), "its corrId").clone(), base.must(js.at(v, "cmd").as_str(), "its line").clone()))
+    }
+    out
+}
+
+/// Goal (Paul, 2026-10-26: SimpleX is a chat of its own; Alex's review
+/// of #620): a linked agent's SimpleX chat has one name, chosen as the
+/// link is bound and written to its link's file before anything makes
+/// it (write-ahead), so the engine knows its owner's phone before any
+/// record could be in it, and a restart, its lists stale or not, reads
+/// the same name back (the bridge's start, `linked_on_disk`, too) and
+/// makes no second; its poster starts on it. Only while linked is it the
+/// phone; an unlink keeps the name, a link again is that chat again; a
+/// name someone else holds is chosen again, written too.
+test "a linked agents simplex chat is named once" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-phone-${bridge.unique()}")
+        let (m, sent, posts) = captured(dir, 16)
+        let f = JUNIPER
+        m.slots[0].drop_poster()
+        m.publish_relaying()
+        let chat = base.must(m.slots[0].saved.chat.clone(), "named")
+        assert chat.starts_with("juniper-simplex--") && chat.len() == "juniper-simplex--".len() + 4 // {chat}
+        assert base.must(load(m.slots[0].dir, agent()), "its file").chat == .Some(chat.clone()) // written before it is made
+        assert posting(m) // its poster started on it
+        assert m.relaying.get() == sorted.Map.of([(f.clone(), .Some(chat.clone()))]) // its owner's phone, at once
+        // a restart: the same name, from the start
+        assert linked_on_disk(dir, [agent()]) == [(f.clone(), .Some(chat.clone()))]
+        let again = manager(dir, agent_key(paths.join(dir, "key2")), fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" })
+        again.slots[0].saved = base.must(load(m.slots[0].dir, agent()), "its file")
+        again.publish_relaying()
+        assert again.slots[0].saved.chat == .Some(chat.clone()) // a restart names it the same
+        again.free()
+        // unlinked, then linked again
+        m.slots[0].saved.link.phase = fragment.bridge.simplex.link.Phase.Off
+        m.publish_relaying()
+        assert m.relaying.get().is_empty() // unlinked: none
+        assert m.slots[0].saved.chat == .Some(chat.clone()) // kept for a link again
+        m.slots[0].saved.link.phase = fragment.bridge.simplex.link.Phase.Linked { contact: 4, name: "paul" }
+        m.publish_relaying()
+        assert m.relaying.get() == sorted.Map.of([(f.clone(), .Some(chat.clone()))]) // linked again: the same chat
+        // someone else's name: another, written
+        m.on(Msg.ChatTaken { agent: f.clone(), chat: "juniper-simplex--zzzz" })
+        assert m.slots[0].saved.chat == .Some(chat.clone()) // a word of another name changes nothing
+        m.on(Msg.ChatTaken { agent: f.clone(), chat: chat.clone() })
+        let other = base.must(m.slots[0].saved.chat.clone(), "named again")
+        assert other != chat && other.starts_with("juniper-simplex--") // {other}
+        assert base.must(load(m.slots[0].dir, agent()), "its file").chat == .Some(other.clone())
+        assert m.relaying.get() == sorted.Map.of([(f.clone(), .Some(other.clone()))])
+        over(move m, move sent, move posts)
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Whether its poster takes messages.
+fn posting(m: Manager) -> bool {
+    match m.slots[0].poster {
+        .Some(p) => !p.is_closed(),
+        .None => false,
+    }
+}
+
+/// Goal (Paul, 2026-10-26: his SimpleX app showed his agent by the name
+/// it had before he renamed it): the core's profile shows the agent's
+/// name as its title says it now. Valid: once the name is read, its
+/// running core is asked for it, once, and its greeting says it; a
+/// rename is one command more. Replay: the same name again asks
+/// nothing, nor does the core's answer. Invalid: a read that fails
+/// changes nothing (never back to the label); no title, or one of
+/// nothing the core takes, is its label. Restart: each core that comes
+/// up is asked again (its database keeps the profile its first start
+/// made); one that is down is asked nothing until it is up. Bounded:
+/// read only while its core runs, one read at a time, every
+/// `TITLE_EVERY_MS`.
+test "a rename names the cores profile" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-named-${bridge.unique()}")
+        let (m, sent, posts) = captured(dir, 64)
+        let f = JUNIPER
+        let t0 = clock.now()
+        assert m.names_due(t0) == [f.clone()] // its core runs: its name is read
+        assert m.names_due(t0 + os.ms(2 * TITLE_EVERY_MS)).is_empty() // one read at a time
+        m.on(titled(.Ok(.Some("Juniper"))))
+        let asked = sent_lines(sent)
+        assert only_lines(asked) == ["/p 'Juniper'"]
+        assert m.names_due(t0 + os.ms(TITLE_EVERY_MS - 1)).is_empty() // not again within its wait
+        assert m.names_due(t0 + os.ms(TITLE_EVERY_MS)) == [f.clone()]
+        // replay: the same name, and the core's answer, ask nothing
+        m.on(titled(.Ok(.Some("Juniper"))))
+        let answer = js.obj([
+            ("corrId", js.text(asked[0].0)),
+            ("resp", js.obj([("type", js.text("userProfileUpdated")), ("toProfile", js.obj([("displayName", js.text("Juniper"))]))])),
+        ])
+        m.frame(f, 1, std.json.encode(answer))
+        assert sent_lines(sent).is_empty() // asked once a name
+        // a rename: one command, and the greeting says it
+        m.on(titled(.Ok(.Some("Waffle. Bot"))))
+        assert profiles(sent) == ["/p 'Waffle Bot'"]
+        m.act(f, fragment.bridge.simplex.link.Action.Tell(fragment.bridge.simplex.link.Notice.Linked { name: "paul" }))
+        assert only_lines(sent_lines(sent)).any({ l => l.contains("Hi, it's Waffle Bot.") }) // its greeting says its name
+        // invalid: a read that fails keeps it; no title is its label
+        m.on(titled(.Err("no answer in 15000 ms")))
+        assert profiles(sent).is_empty()
+        assert m.slots[0].name == .Some("Waffle Bot") // never back to the label for a read that failed
+        m.on(titled(.Ok(.None)))
+        assert profiles(sent) == ["/p 'juniper'"] // no title: its label
+        m.on(titled(.Ok(.Some("<<>>"))))
+        assert profiles(sent).is_empty() // nothing the core takes: its label, as it is already
+        // restart: down, asked nothing; each core that comes up, asked once
+        m.slots[0].up = false
+        m.on(titled(.Ok(.Some("Basil"))))
+        assert profiles(sent).is_empty() // a core that is down is asked nothing
+        m.up(f, 1)
+        assert profiles(sent) == ["/p 'Basil'"]
+        m.up(f, 1)
+        assert profiles(sent) == ["/p 'Basil'"] // a core that came up again is asked again: its database keeps its first start's profile
+        // no core: no read
+        no_core(mut m)
+        assert m.names_due(t0 + os.ms(10 * TITLE_EVERY_MS)).is_empty() // no core, no read
+        over(move m, move sent, move posts)
+        // a core taking no commands now (its writer full): asked at the next read
+        let (m, sent, posts) = captured(dir, 1)
+        m.act(f, fragment.bridge.simplex.link.Action.Ask(fragment.bridge.simplex.wire.Cmd.Invite))
+        m.on(titled(.Ok(.Some("Juniper"))))
+        assert sent_lines(sent).len() == 1 // the writer was full: only what filled it
+        m.on(titled(.Ok(.Some("Juniper"))))
+        assert profiles(sent) == ["/p 'Juniper'"] // asked once there is room
+        over(move m, move sent, move posts)
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// The names its core was asked to show.
+fn profiles(sent: chan.Queue<str>) -> Vec<str> {
+    seq.keep(only_lines(sent_lines(sent)), { l => l.starts_with("/p ") })
+}
+
+/// Its title as its status said it.
+fn titled(title: Result<Option<str>, str>) -> Msg {
+    Msg.Titled { agent: JUNIPER.clone(), title: title.clone() }
+}
+
+/// Its core taken from it, as if it never ran.
+fn no_core(mut m: Manager) {
+    match move std.mem.replace(mut m.slots[0].core, .None) {
+        .Some(c) => c.free(),
+        .None => {}
+    }
+}
+
+/// Goal: what settles a cancel. The core took it, or refused it for
+/// good (a store or a chat error: the file unknown, done, cancelled);
+/// its agent's or database's failures are tried again.
+test "what settles a cancel" {
+    for (answer, settled) in [
+        (fragment.bridge.simplex.wire.Resp.Other("rcvFileCancelled"), true),
+        (fragment.bridge.simplex.wire.Resp.Error { what: "errorStore fileNotFound" }, true),
+        (fragment.bridge.simplex.wire.Resp.Error { what: "error fileAlreadyReceiving" }, true),
+        (fragment.bridge.simplex.wire.Resp.Error { what: "errorAgent BROKER NETWORK NETLSError" }, false),
+        (fragment.bridge.simplex.wire.Resp.Error { what: "errorDatabase errorDatabase" }, false),
+    ] {
+        assert cancel_settled(answer) == settled // {answer:?}
+    }
+}
+
+/// Goal: a core reaches SMP servers on their own port, never on 443
+/// (Cloudflare Containers reset a TLS hello there that names no
+/// server), with the presets or a test's servers alike.
+test "a core reaches smp servers off 443" {
+    let presets = Config { bin: "/nowhere", dir: "/data/simplex", smp: .None, xftp: .None }
+    let lab = Config { smp: .Some("smp://fp@smp.lab"), xftp: .Some("xftp://fp@xftp.lab"), ..presets.clone() }
+    let words = [core_words(presets), core_words(lab)]
+    for args in words {
+        assert windows_has(args, "--smp-web-port-servers", "off") // {args:?}
+        assert windows_has(args, "-p", "0") && windows_has(args, "-d", "/data/simplex/a/sx") // its port its own pick: {args:?}
+    }
+    assert !words[0].contains("-s") // the presets: no server named
+    for args in words {
+        assert windows_has(args, "--socks-proxy", "127.0.0.1:40123") && windows_has(args, "--host-mode", "public") // through the bridge's proxy, by name: {args:?}
+    }
+    let unproxied = core_args(presets, paths.join("/d", "sx"), "/d", "J", .None)
+    assert !unproxied.any({ a => a.starts_with("--socks") || a == "--host-mode" }) // no proxy bound: straight out
+    assert windows_has(words[1], "-s", "smp://fp@smp.lab")
+}
+
+/// A core's words, behind the bridge's proxy.
+fn core_words(cfg: Config) -> Vec<str> {
+    core_args(cfg, paths.join("/data/simplex/a", "sx"), "/data/simplex/a", "Juniper", .Some(40123))
+}
+
+/// Goal: a start went back in time only when the platform says this
+/// start did and the link last ran in an earlier one: a bridge started
+/// again in the same start forces nothing twice, and a platform that
+/// says nothing (an old one) forces nothing.
+test "a rollback is this starts and once" {
+    assert rolled_back(computer(true, 5, .Some((5, true))), saved_at(4))
+    assert !rolled_back(computer(true, 5, .Some((5, true))), saved_at(5)) // this start's, handled already
+    assert !rolled_back(computer(true, 5, .Some((4, true))), saved_at(3)) // an older start's restore
+    assert !rolled_back(computer(true, 5, .Some((5, false))), saved_at(4)) // a sleep that saved
+    assert !rolled_back(computer(true, 0, .None), saved_at(0)) // a platform that says nothing
+}
+
+/// A link last run in this start.
+fn saved_at(generation: u64) -> Saved {
+    Saved { generation, ..Saved.fresh("npub1juniper") }
+}
+
+/// Goal: a link's file reads back as written; one of another agent, or
+/// one that does not read, is set aside (kept, renamed), never guessed.
+test "a links file is its agents or set aside" {
+    provide { bridge.Host } {
+        let root = paths.join(os.temp_dir(), "simplex-run-${bridge.unique()}")
+        let _ = try files.remove_dir_all(root)
+        let dir = paths.join(root, JUNIPER)
+        assert load(dir, agent()) == .None // none yet
+        let saved = Saved { identity: "npub1juniper", generation: 7, link: fragment.bridge.simplex.link.Link { phase: fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" }, ..fragment.bridge.simplex.link.Link.default() }, used: sorted.Map.of([(nonce_of("0f"), 5i64)]), abandoned: sorted.Map.of([(7i64, Abandoned.Cancelling)]), receiving: sorted.Set.of([9i64]), sending: sorted.Map.of([(11i64, Sending { folder: "1-0", kind: fragment.bridge.simplex.wire.Kind.Voice { secs: 3 } })]), chat: .Some("juniper-simplex--w9x2"), moved: .None, carried: [] }
+        store(dir, saved)?
+        assert load(dir, agent()) == .Some(saved.clone())
+        assert linked_on_disk(root, [agent()]) == [("juniper--k3x9", .Some("juniper-simplex--w9x2"))]
+        let other = fragment.bridge.runtime.Agent { identity: "npub1other", ..agent() }
+        assert load(dir, other) == .None // another agent's
+        assert !files.exists(dir) // set aside
+        assert files.read_dir(root)?.any({ e => e.name.starts_with("juniper--k3x9.set-aside-") })
+        store(dir, saved)?
+        files.write_text(paths.join(dir, LINK_FILE), r#"{"identity":"npub1juniper","phase":"off","syncing":true}"#)?
+        assert load(dir, agent()) == .None // one that contradicts itself
+        assert linked_on_disk(root, [agent()]).is_empty()
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Goal: the cores' state is the bridge's alone, 0700: made so when it is
+/// missing, and made so again when a save from before the rule restored
+/// it open (the Docker lane: the agent's own user reads none of it).
+test "the cores state is the bridges alone" {
+    provide { bridge.Host } {
+        let root = paths.join(os.temp_dir(), "simplex-private-${bridge.unique()}")
+        let _ = try files.remove_dir_all(root)
+        let dir = paths.join(root, "simplex")
+        keep_private(dir)?
+        assert files.metadata(dir)?.mode & 0o777 == 0o700 // made private
+        files.set_mode(dir, 0o755)?
+        keep_private(dir)?
+        assert files.metadata(dir)?.mode & 0o777 == 0o700 // a restored open one is closed again
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Goal: a file is named what it is, a voice message as SimpleX's apps
+/// record one; a file that cannot be carried says so in plain words.
+test "files are what they are" {
+    assert media_type("voice", "voice_2026.m4a") == "audio/mp4"
+    assert media_type("voice", "noext") == "audio/mp4"
+    assert media_type("voice", "memo.wav") == "audio/wav" // its name first
+    assert media_type("image", "IMG_1.JPG") == "image/jpeg"
+    assert media_type("file", "report.pdf") == "application/pdf"
+    assert media_type("file", "x") == "application/octet-stream"
+    assert file_note("voice", "did not arrive") == "(I sent a voice message over SimpleX that did not arrive.)"
+}
+
+/// Goal: an agent's SimpleX name is its title, cleaned and cut to a name
+/// the core takes as it is (`display_name` asserts `wire::name_ok`), else
+/// its label; a fragment's name is a directory only in its own shape.
+test "names are clean" {
+    assert display_name(.Some("Waffle"), "pulsar-360") == "Waffle"
+    assert display_name(.Some("  Wa<ff>le! 🧇 "), "x") == "Wa<ff>le! 🧇" // a symbol and punctuation the core keeps
+    assert display_name(.Some("<<>>"), "pulsar-360") == "pulsar-360"
+    assert display_name(.None, "pulsar-360") == "pulsar-360"
+    assert display_name(.None, "") == "Agent"
+    assert display_name(.Some(std.text.repeat("a", 80)), "x").len() == DISPLAY_NAME_MAX
+    // what the core refuses or changes (`'` and `.` are invalidDisplayName)
+    assert display_name(.Some("Paul's Bot"), "x") == "Pauls Bot"
+    assert display_name(.Some("  Dr.   Who\t"), "x") == "Dr Who"
+    assert display_name(.Some("--x a--b _c @d #e f-_g"), "x") == "x a-b _c d e f-g"
+    assert display_name(.Some("\u{93e}Bot a-\u{93e}b"), "x") == "Bot a-b" // a combining mark only after a letter
+    assert display_name(.Some("日本語 ボット R2-D2 x² Ⅻ"), "x") == "日本語 ボット R2-D2 x"
+    assert display_name(.Some("${std.text.repeat("a", DISPLAY_NAME_MAX - 1)} b"), "x") == std.text.repeat("a", DISPLAY_NAME_MAX - 1) // no space left at its end
+    assert dir_name_ok("juniper--k3x9")
+    for bad in ["", "../x", "a/b", "Juniper", "a.b"] {
+        assert !dir_name_ok(bad) // {bad}
+    }
+}
+
+fn slot(dir: str, phase: fragment.bridge.simplex.link.Phase) -> Slot {
+    Slot.new(agent(), dir, Saved { generation: 1, link: fragment.bridge.simplex.link.Link { phase: phase.clone(), ..fragment.bridge.simplex.link.Link.default() }, ..Saved.fresh("npub1juniper") })
+}
+
+/// Goal: the page says why SimpleX does not run, in plain words, and
+/// shows the invitation only while it is one, and only to the page
+/// whose ticket asked for it (the agent's tools reach this port too).
+test "its view says what it is" {
+    let s = slot("/x", fragment.bridge.simplex.link.Phase.Inviting { conn: 1, link: "simplex:/invitation#/x", short: .None })
+    s.session = .Some(nonce_of("0f"))
+    let v = s.view(true, .Some(nonce_of("0f")))
+    assert v.phase == "inviting" && v.link == .Some("simplex:/invitation#/x") && !v.hidden && !v.running && v.why.is_none()
+    let others: [Option<str>; 2] = [.None, .Some(nonce_of("1f"))]
+    for other in others {
+        let v = s.view(true, other)
+        assert v.phase == "inviting" && v.link.is_none() && v.short.is_none() && v.hidden // {other:?}: no invitation to another
+    }
+    s.session = .None
+    assert s.view(true, .None).link.is_none() // no page asked: no one is shown it
+    let v = s.view(false, .None)
+    assert (v.why ?? "").contains("always-on") // not always on: says so
+    s.saved.link.phase = fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" }
+    s.broken = .Some("SimpleX stopped 3 times")
+    let v = s.view(true, .None)
+    assert v.phase == "linked" && v.link.is_none() && v.name == .Some("paul")
+    assert v.why == .Some("SimpleX stopped 3 times")
+    let json = js.of(v)
+    assert js.at(json, "alwaysOn").as_bool() == .Some(true) && js.at(json, "hidden").is_null()
+    s.free()
+}
+
+/// A manager over one agent, juniper, whose key is `key`, on
+/// `computer:00aa` (always on), its state in `dir`; nothing started.
+fn manager(dir: str, key: fragment.bridge.simplex.door.Key, phase: fragment.bridge.simplex.link.Phase) -> Manager needs { bridge.All } {
+    let m = of_slot(dir, slot(paths.join(dir, JUNIPER), phase))
+    m.slots[0].agent.key = .Some(key.public_hex())
+    m
+}
+
+/// A manager over that one slot, its state in `dir`; nothing started.
+fn of_slot(dir: str, move s: Slot) -> Manager needs { bridge.All } {
+    let cfg = Config { bin: "/nowhere", dir: dir.clone(), smp: .None, xftp: .None }
+    let api = base.sure((try fragment.bridge.api.Api.new("http://127.0.0.1:9")), "an address")
+    let slots = Vec.new_linear<Slot>()
+    slots.push_linear(move s)
+    Manager { cfg, api, quiet: std.sync.Shared.new_atomic(true), hold: paths.join(dir, "hold"), tx: chan.Queue.new<Msg>(4), jobs: task.Jobs.new<Job>(), slots: move slots, computer: .Some(computer(true, 1, .None)), held: false, pulse: chan.Watch.new(false), pulse_until: .None, relaying: chan.Watch.new<sorted.Map<str, Option<str>>>(sorted.Map.new()), socks: .None, listener: .None, offer: chan.Watch.new<Option<fragment.bridge.api.RelayOffer>>(.None), stop: chan.Watch.new(false) }
+}
+
+/// Goal (D4, Codex's fix-check of #1541): what a way back carried from its
+/// door goes to its owner's app once its core is up, once, then is let
+/// go, on disk too: never asked of a core that is not there.
+test "carried replies go once its core is up" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-carried-${bridge.unique()}")
+        let (m, sent, posts) = captured(dir, 16)
+        let f = JUNIPER
+        m.slots[0].up = false
+        m.slots[0].saved.carried = ["taken, not yet sent"]
+        base.sure((try store(m.slots[0].dir, m.slots[0].saved)), "written")
+        m.up(f, 1)
+        let lines = only_lines(sent_lines(sent))
+        assert seq.keep(lines, { l => l.contains("taken, not yet sent") }).len() == 1 // sent once: {lines:?}
+        assert m.slots[0].saved.carried.is_empty() && base.must(load(m.slots[0].dir, agent()), "its file").carried.is_empty() // let go
+        over(move m, move sent, move posts)
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// The vectors' agent key (crates/core/src/door.rs: secret 0x07 × 32),
+/// made the way the bridge reads a door key.
+fn agent_key(dir: str) -> fragment.bridge.simplex.door.Key needs { bridge.All } {
+    base.sure((try files.create_dir_all(dir)), "a directory")
+    base.sure((try files.write(paths.join(dir, fragment.bridge.simplex.door.KEY_FILE), std.text.repeat("07", 32))), "written")
+    base.must(fragment.bridge.simplex.door.Key.load(dir), "a key")
+}
+
+/// Goal (FIN-483, Codex's review): a core whose queues another client
+/// took is stopped to start again, and a reply posted meanwhile waits
+/// in its link's outbox for that start, never sent to no core.
+test "a reply while its core starts again waits for it" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-taken-${bridge.unique()}")
+        let (m, sent, posts) = captured(dir, 16)
+        let f = JUNIPER
+        // its process gone already (the test runs none): what retake does after
+        no_core(mut m)
+        m.apply(f, fragment.bridge.simplex.link.Input.Said(fragment.bridge.simplex.wire.Resp.AnotherClient { contact: 3 }))
+        assert m.slots[0].taken
+        m.retake()
+        assert !m.slots[0].taken && m.slots[0].retry_at.is_some() // started again after a while
+        m.apply(f, fragment.bridge.simplex.link.Input.Reply("the answer"))
+        assert m.slots[0].saved.link.outbox == ["the answer"] // held for its next start
+        let back = base.must(load(m.slots[0].dir, agent()), "its file")
+        assert back.link.outbox.len() == 1 // and in its file, across a restart
+        over(move m, move sent, move posts)
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// A waiting sync polls state at the timer's bound, before and after
+/// acceptance, and stops polling once it is ready. No timer replaces
+/// the keys of an accepted negotiation.
+test "a waiting sync polls state without replacing keys" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-sync-timer-${bridge.unique()}")
+        let (m, sent, posts) = captured(dir, 16)
+        let f = JUNIPER
+        m.apply(f, fragment.bridge.simplex.link.Input.Started { rollback: true })
+        let _ = sent_lines(sent)
+        m.resync()
+        let first = base.must(m.slots[0].resync_at, "its next read, set")
+        assert first > clock.now()
+        assert sent_lines(sent).is_empty() // nothing before the bound
+        for accepted in [false, true] {
+            if accepted {
+                m.apply(f, fragment.bridge.simplex.link.Input.Said(fragment.bridge.simplex.wire.Resp.SyncStarted { contact: 3 }))
+                assert !m.slots[0].saved.link.forced
+            }
+            m.slots[0].resync_at = .Some(clock.now() - os.ms(1))
+            m.resync()
+            assert only_lines(sent_lines(sent)) == ["/_info @3"]
+            assert base.must(m.slots[0].resync_at, "its next") > clock.now() // read, and the next one set
+        }
+        m.apply(f, fragment.bridge.simplex.link.Input.Said(fragment.bridge.simplex.wire.Resp.Sync { contact: 3, status: fragment.bridge.simplex.wire.SyncStatus.Ok }))
+        let _ = sent_lines(sent)
+        m.resync()
+        assert m.slots[0].resync_at.is_none() // ok: nothing more
+        assert sent_lines(sent).is_empty()
+        over(move m, move sent, move posts)
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Goal (Alex's re-review of #548): what a start reads back to moves
+/// only with posts confirmed on the chat: short of a message still
+/// waiting for its file, and never past one this life did not post (a
+/// refusal), so the next start reads that one again and carries it.
+test "only a confirmed post moves what was delivered" {
+    provide { bridge.Host } {
+        let s = slot(paths.join(os.temp_dir(), "simplex-ack-${bridge.unique()}"), fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" })
+        s.epoch = 1
+        s.up = true
+        s.started = true
+        let m = of_slot("/nowhere", move s)
+        let f = JUNIPER
+        forwarded(mut m, 10)
+        m.delivered(f, 10, true)
+        assert m.slots[0].saved.link.delivered == 10
+        // 12 forwarded (its voice note receiving, then queued once whole), 15
+        // after it posted first: the mark stops just before 12, whatever
+        // state 12 is in, until 12's own post
+        forwarded(mut m, 12)
+        forwarded(mut m, 15)
+        m.delivered(f, 15, true)
+        assert m.slots[0].saved.link.delivered == 11 // 12 still outstanding
+        m.delivered(f, 12, true)
+        assert m.slots[0].saved.link.delivered == 15 // 12 posted: on to the newest acknowledged
+        // 18 dropped past a bound (its files' or its poster's): nothing more moves it
+        forwarded(mut m, 18)
+        m.dropped(f, 18)
+        forwarded(mut m, 19)
+        m.delivered(f, 19, true)
+        assert m.slots[0].saved.link.delivered == 15 // the next start reads back to before the dropped one
+        // a refusal does the same, in a life of its own
+        m.slots[0].gap = false
+        forwarded(mut m, 20)
+        m.delivered(f, 20, false)
+        forwarded(mut m, 21)
+        m.delivered(f, 21, true)
+        assert m.slots[0].saved.link.delivered == 15 // the next start reads back to before the refused one
+        let _ = try files.remove_dir_all(m.slots[0].dir)
+        m.free()
+    }
+}
+
+/// A message of its owner's, forwarded.
+fn forwarded(mut m: Manager, item: i64) {
+    let _ = m.slots[0].outstanding.insert(item)
+}

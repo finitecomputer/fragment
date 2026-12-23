@@ -1,0 +1,78 @@
+/// What the system calls its errors, where std does not know: its
+/// `Errno.message()` says "Unknown error 8" of a program that is none.
+namespace os
+
+/// `strerror(code)`, in glibc's words on Linux.
+fn message(code: i32) -> str {
+    let known = std.os.Errno { code }.message()
+    if !known.starts_with("Unknown error") {
+        return known
+    }
+    let own = if std.os.target() is .Linux { on_linux(code) } else { on_macos(code) }
+    if own != "" {
+        return own
+    }
+    match code {
+        7 => "Argument list too long",
+        8 => "Exec format error",
+        14 => "Bad address",
+        15 => "Block device required",
+        26 => "Text file busy",
+        31 => "Too many links",
+        33 => "Numerical argument out of domain",
+        _ => known,
+    }
+}
+
+priv fn on_linux(code: i32) -> str {
+    match code {
+        6 => "No such device or address",
+        19 => "No such device",
+        35 => "Resource deadlock avoided",
+        37 => "No locks available",
+        61 => "No data available",
+        75 => "Value too large for defined data type",
+        84 => "Invalid or incomplete multibyte or wide character",
+        89 => "Destination address required",
+        94 => "Socket type not supported",
+        96 => "Protocol family not supported",
+        100 => "Network is down",
+        102 => "Network dropped connection on reset",
+        108 => "Cannot send after transport endpoint shutdown",
+        112 => "Host is down",
+        116 => "Stale file handle",
+        117 => "Structure needs cleaning",
+        121 => "Remote I/O error",
+        122 => "Disk quota exceeded",
+        123 => "No medium found",
+        125 => "Operation canceled",
+        _ => "",
+    }
+}
+
+priv fn on_macos(code: i32) -> str {
+    match code {
+        6 => "Device not configured",
+        11 => "Resource deadlock avoided",
+        19 => "Operation not supported by device",
+        39 => "Destination address required",
+        44 => "Socket type not supported",
+        46 => "Protocol family not supported",
+        50 => "Network is down",
+        52 => "Network dropped connection on reset",
+        58 => "Can't send after socket shutdown",
+        64 => "Host is down",
+        67 => "Too many processes",
+        69 => "Disc quota exceeded",
+        70 => "Stale NFS file handle",
+        77 => "No locks available",
+        79 => "Inappropriate file type or format",
+        84 => "Value too large to be stored in data type",
+        85 => "Bad executable (or shared library)",
+        86 => "Bad CPU type in executable",
+        88 => "Malformed Mach-o file",
+        89 => "Operation canceled",
+        92 => "Illegal byte sequence",
+        _ => "",
+    }
+}

@@ -1,0 +1,328 @@
+/// Operation input schemas: a bounded subset of JSON Schema, checked when
+/// `fragment.json` is read and enforced on every call. An operation's
+/// schema is also its tool schema for agents, so the subset is the part
+/// model tool-calling uses.
+///
+/// Validation keywords: `type` (one or a list of `null`, `boolean`,
+/// `integer`, `number`, `string`, `array`, `object`), `enum`, `const`,
+/// `minLength`/`maxLength` (characters), `minimum`/`maximum`/
+/// `exclusiveMinimum`/`exclusiveMaximum`, `items`, `minItems`/`maxItems`,
+/// `uniqueItems`, `properties`, `required`, `additionalProperties`
+/// (boolean or schema), `minProperties`/`maxProperties`. Annotations
+/// (`title`, `description`, `default`, `examples`, `$comment`, `$schema`)
+/// are allowed and ignored. Anything else is refused at deploy rather than
+/// silently not enforced.
+namespace fragment.core.schema
+
+/// A schema's JSON text.
+pub const SCHEMA_MAX_BYTES: u64 = 16 * 1024
+/// Nesting of schemas within a schema.
+pub const SCHEMA_MAX_DEPTH: u64 = 16
+
+priv const ANNOTATIONS: [str; 6] = ["title", "description", "default", "examples", "$$comment", "$$schema"]
+priv const KEYWORDS: [str; 18] = [
+    "type",
+    "enum",
+    "const",
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "items",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "properties",
+    "required",
+    "additionalProperties",
+    "minProperties",
+    "maxProperties",
+]
+priv const TYPES: [str; 7] = ["null", "boolean", "integer", "number", "string", "array", "object"]
+
+/// Checks that `schema` is inside the subset.
+pub fn check(schema: std.json.Value) fails { base.Oops } {
+    let text = schema.encode()
+    if text.len() > SCHEMA_MAX_BYTES {
+        fail base.oops("the schema is over $SCHEMA_MAX_BYTES bytes")
+    }
+    check_at(schema, "", 0)?
+}
+
+/// What is wrong with the keyword `k` at `at`.
+priv fn bad(at: str, k: str, what: str) -> base.Oops {
+    base.oops("$at/$k: must be $what")
+}
+
+priv fn is_type(t: std.json.Value) -> bool {
+    t.as_str() is .Some(t) && seq.has(TYPES, t)
+}
+
+priv fn check_at(schema: std.json.Value, at: str, depth: u64) fails { base.Oops } {
+    if depth > SCHEMA_MAX_DEPTH {
+        fail base.oops("$at: schemas nest at most $SCHEMA_MAX_DEPTH deep")
+    }
+    let obj = match schema {
+        .Bool { .. } => return,
+        .Object { .. } => js.members(schema),
+        _ => fail base.oops("$at: a schema is an object or a boolean"),
+    }
+    for (k, v) in obj {
+        if seq.has(ANNOTATIONS, k) {
+            continue
+        }
+        if !seq.has(KEYWORDS, k) {
+            fail base.oops("$at: `$k` is not in the supported schema subset")
+        }
+        match k {
+            "type" => {
+                let valid = match v {
+                    .List { items: a } => a.len() > 0 && js.items(v).all({ t => is_type(t) }),
+                    _ => is_type(v),
+                }
+                if !valid {
+                    fail bad(at, k, "a type name or a list of them")
+                }
+            }
+            "enum" if js.items(v).is_empty() => fail bad(at, k, "a non-empty array"),
+            "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties" if v.as_u64().is_none() => {
+                fail bad(at, k, "a non-negative integer")
+            }
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" if !v.is_number() => fail bad(at, k, "a number"),
+            "uniqueItems" if v.as_bool().is_none() => fail bad(at, k, "a boolean"),
+            "required" => {
+                if !v.is_array() || !js.items(v).all({ p => p.as_str().is_some() }) {
+                    fail bad(at, k, "an array of property names")
+                }
+            }
+            "items" => check_at(v, "$at/items", depth + 1)?,
+            "additionalProperties" => check_at(v, "$at/additionalProperties", depth + 1)?,
+            "properties" => {
+                if !v.is_object() {
+                    fail base.oops("$at/properties: must be an object")
+                }
+                for (name, s) in js.members(v) {
+                    check_at(s, "$at/properties/$name", depth + 1)?
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn type_of(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { value: n } if !js.is_double(n) => "integer",
+        .Number { .. } => "number",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+priv fn type_matches(want: str, v: std.json.Value) -> bool {
+    let got = type_of(v)
+    want == got || (want == "number" && got == "integer") || (want == "integer" && (v.as_f64() is .Some(f) && std.f64.is_finite(f) && std.f64.trunc(f) == f))
+}
+
+/// Validates `v` against a schema that passed [`check`]. The error names
+/// the JSON pointer of the first offending value.
+pub fn validate(schema: std.json.Value, v: std.json.Value) fails { base.Oops } {
+    validate_at(schema, v, "")?
+}
+
+priv fn plural(n: u64, noun: str) -> str {
+    if n == 1 {
+        "1 $noun"
+    } else {
+        "$n ${noun}s"
+    }
+}
+
+priv fn at_or_root(at: str) -> str {
+    if at.is_empty() {
+        "the input"
+    } else {
+        at.clone()
+    }
+}
+
+priv fn refused(at: str, msg: str) -> base.Oops {
+    base.oops("${at_or_root(at)}: $msg")
+}
+
+/// The keyword `k` of the schema `s` as a number, where it is one.
+priv fn num(s: std.json.Value, k: str) -> Option<f64> {
+    s.get_view(k)?.as_f64()
+}
+
+priv fn count(s: std.json.Value, k: str) -> Option<u64> {
+    s.get_view(k)?.as_u64()
+}
+
+priv fn validate_at(s: std.json.Value, v: std.json.Value, at: str) fails { base.Oops } {
+    match s {
+        .Bool { value: true } => return,
+        .Bool { value: false } => fail base.oops("${at_or_root(at)}: no value is allowed here"),
+        .Object { .. } => {}
+        _ => return,
+    }
+    if s.get_view("type") is .Some(t) {
+        let wants: Vec<str> = match t {
+            .List { .. } => seq.filter_map(js.items(t), { t => t.as_str() }),
+            _ => seq.some(t.as_str()),
+        }
+        if !wants.any({ w => type_matches(w, v) }) {
+            fail refused(at, "must be ${std.text.join(wants, " or ")}, not ${type_of(v)}")
+        }
+    }
+    if s.get_view("enum") is .Some(allowed) && allowed.is_array() {
+        if !js.items(allowed).any({ a => js.same(a, v) }) {
+            fail refused(at, "must be one of ${allowed.encode()}")
+        }
+    }
+    if s.get_view("const") is .Some(c) {
+        if !js.same(c, v) {
+            fail refused(at, "must be ${c.encode()}")
+        }
+    }
+    match v {
+        .Str { value: text } => {
+            let n = std.text.char_count(text)
+            if count(s, "minLength").filter({ m => n < m }) is .Some(m) {
+                fail refused(at, "must be at least ${plural(m, "character")}")
+            }
+            if count(s, "maxLength").filter({ m => n > m }) is .Some(m) {
+                fail refused(at, "must be at most ${plural(m, "character")}")
+            }
+        }
+        .Number { .. } => {
+            let x = (v.as_f64() ?? std.f64.NAN)
+            if (num(s, "minimum") is .Some(m) && x < m) {
+                fail refused(at, "must be at least ${js.at(s, "minimum").encode()}")
+            }
+            if (num(s, "maximum") is .Some(m) && x > m) {
+                fail refused(at, "must be at most ${js.at(s, "maximum").encode()}")
+            }
+            if (num(s, "exclusiveMinimum") is .Some(m) && x <= m) {
+                fail refused(at, "must be more than ${js.at(s, "exclusiveMinimum").encode()}")
+            }
+            if (num(s, "exclusiveMaximum") is .Some(m) && x >= m) {
+                fail refused(at, "must be less than ${js.at(s, "exclusiveMaximum").encode()}")
+            }
+        }
+        .List { .. } => {
+            let items = js.items(v)
+            let n = items.len()
+            if count(s, "minItems").filter({ m => n < m }) is .Some(m) {
+                fail refused(at, "must have at least ${plural(m, "item")}")
+            }
+            if count(s, "maxItems").filter({ m => n > m }) is .Some(m) {
+                fail refused(at, "must have at most ${plural(m, "item")}")
+            }
+            if js.at(s, "uniqueItems").as_bool() == .Some(true) {
+                if first_repeat(items) is .Some(i) {
+                    fail refused(at, "item $i repeats an earlier item")
+                }
+            }
+            if s.get_view("items") is .Some(item_schema) {
+                for i in 0..items.len() {
+                    validate_at(item_schema, items[i], "$at/$i")?
+                }
+            }
+        }
+        .Object { .. } => validate_object(s, v, at)?,
+        _ => {}
+    }
+}
+
+/// The first item equal to an earlier one. Public callers reach this with
+/// up to 256 KiB of input, so each item is keyed once by its canonical
+/// JSON (a set lookup each) rather than compared with every earlier item.
+/// The keys are sorted, not hashed: std's `Set` hashes with no seed, so
+/// chosen items could make it crawl.
+priv fn first_repeat(items: [std.json.Value]) -> Option<u64> {
+    let keys: Vec<(str, u64)> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let key = ""
+        unique_key(items[i], mut key)
+        keys.push((key, i))
+    }
+    keys.sort()
+    let first = Option<u64>.None
+    for i in 1..keys.len() {
+        // of equal keys the first is the earliest item, the next its repeat
+        if keys[i].0 == keys[i - 1].0 && (first ?? u64.MAX) > keys[i].1 {
+            first = .Some(keys[i].1)
+        }
+    }
+    first
+}
+
+/// A key equal for two values exactly when they are equal as JSON values
+/// (`Value`'s own equality): object keys in order, and a float zero written
+/// one way, since `-0.0 == 0.0`. Recursion is bounded by the input's
+/// nesting, which parsing already limits.
+priv fn unique_key(v: std.json.Value, mut out: str) {
+    match v {
+        .Object { keys, values } => {
+            let map = sorted.Map.of(js.members(v))
+            let entries = map.entries_view()
+            out.push("{")
+            for i in 0..entries.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(js.text(entries[i].0).encode())
+                out.push(":")
+                unique_key(entries[i].1, mut out)
+            }
+            out.push("}")
+        }
+        .List { items: items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                unique_key(items[i], mut out)
+            }
+            out.push("]")
+        }
+        .Number { value: n } if js.is_double(n) && v.as_f64() == .Some(0.0) => out.push("0.0"),
+        _ => out.push(v.encode()),
+    }
+}
+
+priv fn validate_object(s: std.json.Value, v: std.json.Value, at: str) fails { base.Oops } {
+    let fields = js.members(v)
+    let n = fields.len()
+    if (count(s, "minProperties") is .Some(m) && n < m) {
+        fail base.oops("${at_or_root(at)}: must have at least ${(count(s, "minProperties") ?? 0)} properties")
+    }
+    if (count(s, "maxProperties") is .Some(m) && n > m) {
+        fail base.oops("${at_or_root(at)}: must have at most ${(count(s, "maxProperties") ?? 0)} properties")
+    }
+    for name in seq.filter_map(js.items(js.at(s, "required")), { name => name.as_str() }) {
+        if v.get_view(name).is_none() {
+            fail base.oops("$at/$name: is required")
+        }
+    }
+    let props = js.at(s, "properties")
+    for (name, value) in fields {
+        let child = "$at/$name"
+        match props.get_view(name) {
+            .Some(ps) => validate_at(ps, value, child)?,
+            .None => {
+                if s.get_view("additionalProperties") is .Some(extra) {
+                    validate_at(extra, value, child) catch { e => fail if extra == js.yes(false) { base.oops("$child: is not an allowed property") } else { e } }
+                }
+            }
+        }
+    }
+}
+

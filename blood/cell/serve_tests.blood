@@ -1,0 +1,33 @@
+/// What of a page's serving is reckoned without the runtime:
+/// `blood test cell -k "serve:"`.
+namespace fragment.cell.serve
+
+test "serve: two texts the same, whatever their bytes" {
+    assert eq_ct("", "") && eq_ct("tök", "tök")
+    assert !eq_ct("a", "") && !eq_ct("", "a") && !eq_ct("abc", "abd") && !eq_ct("abc", "Abc") && !eq_ct("abc", "abcd")
+}
+
+test "serve: a cookie names one anonymous principal, never itself" {
+    assert anon_principal("abc") == "anon:ba7816bf8f01cfea414140de5dae2223"
+    assert anon_principal("abd") != anon_principal("abc") && !anon_principal("abc").contains("abc")
+}
+
+test "serve: which paths' answers are someone's" {
+    for path in ["__op/x", "__op/", "__secrets/KEY", "__push-key", "__push-sub", "__push-unsub", "__watch", "__live", "__door", "__search"] {
+        assert answers_someone(path)
+    }
+    for path in ["", "index.html", "__op", "__secrets", "__watch/", "__files", "__file/a", "x/__op/y", "__searches", "__Live"] {
+        assert !answers_someone(path)
+    }
+}
+
+test "serve: a file that may be a pointer is not kept" {
+    assert kept_bytes(0) && kept_bytes(fragment.core.blob.POINTER_MAX_BYTES + 1) && !kept_bytes(fragment.core.blob.POINTER_MAX_BYTES)
+}
+
+test "serve: the files page escapes its name and its title" {
+    let page = files_page("a--b", "<b>\"Ann\" & co</b>")
+    assert !page.contains("<b>") && page.contains("<title>${fragment.core.site.html_escape("<b>\"Ann\" & co</b>")}</title>")
+    assert page.contains("<body data-fragment=\"a--b\" data-title=\"${fragment.core.site.html_escape("<b>\"Ann\" & co</b>")}\">")
+    assert page.starts_with("<!doctype html>\n<html lang=\"en\">\n") && page.ends_with("</html>") && !page.contains("http")
+}

@@ -1,0 +1,425 @@
+namespace fragment.core.export
+
+/// Goal: an export's look at a disk's save gives up at its bound, and a
+/// give-up after a look that woke the computer drops that ask, so no
+/// later moment takes a save for no one. Method: a look within the
+/// wait, one past it that woke (sent within it, answered after), one
+/// past it that woke nothing, and one that found the save.
+test "a disk saves look gives up at its bound and drops the ask it made" {
+    let max = fragment.core.export.limits.COMPUTER_WAIT_MAX_MS
+    assert computer_look(true, max - 1, true) == ComputerLook.Again
+    assert computer_look(true, max, true) == ComputerLook.GiveUp { drop: true } // sent within the wait, answered past it: its ask goes
+    assert computer_look(true, max + 1, false) == ComputerLook.GiveUp { drop: false } // the last look asked nothing, and dropped it itself
+    assert computer_look(false, max + 1, true) == ComputerLook.Done // the save came, late or not
+}
+/// The README, as the release's file holds it.
+pub const README: str = EMBED_EXPORT_README_MD
+
+pub const NAME: str = "todo--k3x9"
+
+/// An archive of `entries`, as the build writes one: each header, its
+/// bytes and their padding, then the end, through parts of `part`.
+pub fn archive(entries: [(str, Vec<u8>)], part: u64) -> (Vec<u8>, Vec<u64>) {
+    let tail = Tail.new(part, [])
+    let out: Vec<u8> = []
+    let sizes: Vec<u64> = []
+    for (path, bytes) in entries {
+        let parts = tail.push(header(path, bytes.len(), 1_791_000_000))
+        take(parts, mut out, mut sizes)
+        take(tail.push(bytes), mut out, mut sizes)
+        take(tail.push(Vec.filled(padding(bytes.len()), 0u8)), mut out, mut sizes)
+    }
+    take(tail.push(END), mut out, mut sizes)
+    let last = tail.into_bytes()
+    sizes.push(last.len())
+    out.append_move(last)
+    (out, sizes)
+}
+
+priv fn take(parts: Vec<Vec<u8>>, mut out: Vec<u8>, mut sizes: Vec<u64>) {
+    for p in parts {
+        sizes.push(p.len())
+        out.append_cloned(p)
+    }
+}
+
+pub fn read(tar_bytes: [u8]) -> Vec<(str, Vec<u8>)> {
+    let entries = fragment.formats.tar.Entries.new()
+    let out: Vec<(str, Vec<u8>)> = []
+    // bounded by the archive's length: each turn takes a block or more
+    loop {
+        let .Some(e) = base.sure((try entries.next(tar_bytes)), "a tar reads") else { break }
+        out.push((e.path(), e.data(tar_bytes).to_vec()))
+    }
+    out
+}
+
+/// Goal: what the build writes is a tar every reader takes, with each
+/// path and its bytes as written: short ones, one only ustar's prefix
+/// holds, one past both (pax), one not ASCII, empty and odd sizes.
+test "a tar of every path" {
+    let deep = "a/${std.text.repeat("d", 140)}/b.txt"
+    let past = "${std.text.repeat("p", 300)}/x"
+    let entries = [
+        (readme_path(), std.bytes.of_str(README).clone()),
+        (manifest_path(), b"{}\n".clone()),
+        (file_path(NAME, "index.html"), b"<p>hi</p>\n".clone()),
+        (file_path(NAME, deep), seq.repeat(7, 513)),
+        (file_path(NAME, "notes/caf\u{e9} \u{1f600}.md"), b"accents".clone()),
+        ("$ROOT/$past", []),
+        (blob_path(NAME, std.text.repeat("a", 64)), seq.repeat(1, 1024)),
+    ]
+    let (bytes, sizes) = archive(entries, 5 * BLOCK)
+    assert bytes.len() % BLOCK == 0 // an archive is whole blocks
+    assert sizes[..sizes.len() - 1].all({ s => s == 5 * BLOCK }) // every part but the last is a part: {sizes:?}
+    assert base.must(seq.last(sizes), "it is there") <= 5 * BLOCK
+    assert read(bytes) == entries // every entry reads back, path and bytes
+    // a reader without pax still finds an entry in ASCII
+    let pax = header(file_path(NAME, "caf\u{e9}"), 3, 0)
+    assert pax.len() == 3 * BLOCK // a pax header, its record, then the entry's header
+    assert pax[156] == 'x'
+    assert pax[2 * BLOCK + 156] == '0'
+}
+
+/// Goal: an entry past ustar's size field (8 GiB less a byte: a
+/// computer's save may be) is named by a pax `size` record, which a
+/// reader takes over the header's; one within it is plain ustar.
+test "an entry past ustar size" {
+    let big = USTAR_SIZE_MAX + 1 + 12345
+    for path in [save_path("computer:${std.text.repeat("ab", 12)}", "/data"), file_path(NAME, "caf\u{e9}.bin")] {
+        let h = header(path, big, 7)
+        assert h.len() % BLOCK == 0 // a header is whole blocks
+        let entries = fragment.formats.tar.Entries.new()
+        let entry = base.must(entries.next(h)?, "one entry")
+        assert (entry.path(), entry.size) == (path.clone(), big) // the pax record's path and size are the entry's
+    }
+    assert header(readme_path(), USTAR_SIZE_MAX, 0).len() == BLOCK // at ustar's most, one block
+}
+
+/// Goal: a header's checksum is ustar's, and a path that is no relative
+/// path (absolute, `..`, empty segments) is never written.
+test "headers hold only relative paths" {
+    let h = header("fragment-export/README.md", 10, 0)
+    let field = std.text.from_utf8_slice(h[148..154])?
+    let blank = h.clone()
+    put(mut blank, 148, b"        ")
+    let sum = blank.fold(0u32, { sum, b => sum + b.to_u32() })
+    assert nums.in_radix(field, 8, 0xFFFF_FFFF) == .Some(sum.to_u64())
+    for bad in ["/etc/passwd", "a/../b", "a//b", "", "./a"] {
+        provide { std.os.Libc, std.test.TrapChild } { std.test.expect_trap({ => let _ = header(bad, 0, 0) }) } // {bad:?} is refused
+    }
+    assert padding(0) == 0
+    assert padding(1) == 511
+    assert padding(512) == 0
+    assert padding(513) == 511
+}
+
+/// Goal: a pax record's length counts its own digits, at every boundary.
+test "pax lengths" {
+    for n in 0..300 {
+        let r = pax_record("path", std.text.repeat("x", n))
+        let (len, _) = base.must(base.split_once(r, " "), "it is there")
+        assert ints.u64_radix(len, 10)? == r.len()
+    }
+}
+
+/// Goal: the parts leave whole and the same size, and less than one is
+/// ever held: a tail kept across alarms is under a part.
+test "parts are whole" {
+    let t = Tail.new(4, [])
+    assert t.push(b"abc").is_empty()
+    assert t.push(b"defghij") == [b"abcd".clone(), b"efgh".clone()]
+    assert t.bytes() == b"ij"
+    let again = Tail.new(4, t.bytes().to_vec())
+    assert again.push(b"kl") == [b"ijkl".clone()]
+    assert again.is_empty()
+    provide { std.os.Libc, std.test.TrapChild } { std.test.expect_trap({ => let _ = Tail.new(4, b"abcd".clone()) }) } // a tail kept is less than a part
+}
+
+priv fn at(id: str, t: i64, building: bool) -> Begun {
+    Begun { id: id.clone(), started_at: t, building }
+}
+
+/// Goal: a press while one builds is that one (replay); a fourth in 24
+/// hours is refused, saying when the next may start; a day later, one
+/// starts again.
+test "presses" {
+
+    let now = 10 * fragment.core.export.limits.DAY_MS
+    assert start([], now) == Start.New
+    assert start([at("a", now - 5, true)], now) == Start.Replay("a")
+    let three = [at("a", now - 3000, false), at("b", now - 2000, false), at("c", now - 1000, false)]
+    assert start(three, now) == Start.Refused { next_at: now - 3000 + fragment.core.export.limits.DAY_MS }
+    assert start(three, now - 3000 + fragment.core.export.limits.DAY_MS) == Start.New // the oldest left the day
+    // a building one is answered even past the day's count
+    let busy = three.to_vec()
+    busy.push(at("d", now - 10, true))
+    assert start(busy, now) == Start.Replay("d")
+    assert retry_ms(0) == 5_000
+    assert retry_ms(3) == 40_000
+    assert retry_ms(30) == 300_000
+}
+
+/// Goal: every name becomes one safe path segment, and the layout's
+/// paths are under the one folder.
+test "layout" {
+    assert segment("notes") == "notes"
+    assert segment("a/b c") == "a%2Fb%20c"
+    assert segment("..") == "%2E%2E"
+    assert segment("") == "%"
+    assert segment("caf\u{e9}") == "caf%C3%A9"
+    assert table_path(NAME, "../x") == "fragment-export/fragments/todo--k3x9/database/..%2Fx.jsonl"
+    assert channel_path(NAME, "chat") == "fragment-export/fragments/todo--k3x9/channels/chat.jsonl"
+    let id = "computer:${std.text.repeat("ab", 12)}"
+    assert save_path(id, "/data") == "fragment-export/computers/${std.text.repeat("ab", 12)}/data.tar.zst"
+    assert set_aside_path(id, "/data/work") == "fragment-export/computers/${std.text.repeat("ab", 12)}/set-aside/data-work.tar.zst"
+    assert save_path(id, "/data/work") == "fragment-export/computers/${std.text.repeat("ab", 12)}/data-work.tar.zst"
+    provide { std.os.Libc, std.test.TrapChild } { std.test.expect_trap({ => let _ = computer_dir("computer:../x") }) }
+    provide { std.os.Libc, std.test.TrapChild } { std.test.expect_trap({ => let _ = fragment_dir("../x") }) }
+    provide { std.os.Libc, std.test.TrapChild } { std.test.expect_trap({ => let _ = file_path(NAME, "../x") }) }
+    provide { std.os.Libc, std.test.TrapChild } { std.test.expect_trap({ => let _ = channel_path(NAME, "../x") }) }
+}
+
+priv fn rec(channel: str, n: i64, principal: str, body: std.json.Value) -> (str, i64, str, std.json.Value) {
+    ("$channel", n, "$principal", body.clone())
+}
+
+/// Goal: a chat's records read as a conversation: who said what and
+/// when, an attachment's file, each step, a question and its answer, a
+/// turn's error; the records a person never reads there add nothing.
+test "a transcript" {
+    let names = Names.default()
+    names.display.insert("npub1person", "paul@example.com")
+    names.display.insert("npub1agent", "Juniper")
+    names.members.insert("npub1person", .None)
+    names.members.insert("npub1agent", .Some("npub1person"))
+
+    let sha = std.text.repeat("b", 64)
+    let recs = [
+        rec("chat", 1, "npub1person", js.obj([
+            ("text", js.text("hi @juniper")),
+            ("attachments", js.list([js.obj([("sha256", shape.of(sha)), ("name", js.text("cat.png")), ("type", js.text("image/png"))])])),
+        ])),
+        rec("work", 1, "npub1agent", js.obj([("kind", js.text("turn.start")), ("turn", js.text("t"))])),
+        rec("work", 2, "npub1agent", js.obj([
+            ("kind", js.text("turn.step")),
+            ("category", js.text("shell")),
+            ("tool", js.text("terminal")),
+            ("args", js.text("ls `-la`")),
+            ("ok", js.yes(false)),
+        ])),
+        rec("work", 3, "npub1agent", js.obj([
+            ("kind", js.text("turn.prompt")),
+            ("text", js.text("Run it?")),
+            ("options", js.list([js.obj([("id", js.text("once")), ("label", js.text("Allow once"))]), js.obj([("id", js.text("deny")), ("label", js.text("Deny"))])])),
+        ])),
+        rec("work", 4, "npub1agent", js.obj([
+            ("kind", js.text("turn.prompt.closed")),
+            ("outcome", js.text("answered")),
+            ("option", js.text("once")),
+            ("by", js.text("npub1person")),
+        ])),
+        rec("chat", 2, "npub1agent", js.obj([("text", js.text("Hello!\n\nI am Juniper.")), ("turn", js.text("t"))])),
+        rec("work", 5, "npub1agent", js.obj([("kind", js.text("turn.end")), ("outcome", js.text("error")), ("error", js.text("the runtime failed"))])),
+        rec("work", 6, "npub1agent", js.obj([("kind", js.text("turn.end")), ("outcome", js.text("idle"))])),
+        rec("chat", 3, "npub1gone0000000000000000000000000000000000000000000000000000", js.obj([("kind", js.text("stop"))])),
+        rec("chat", 4, "anon:ab", js.text("a bare string")),
+        rec("chat", 5, "npub1person", js.obj([("kind", js.text("draft-ui-thing"))])),
+    ]
+    let out = transcript_head(NAME, .Some("Garden"), 1_791_000_000_000)
+    for i in 0..recs.len() {
+        let (channel, n, principal, body) = recs[i].clone()
+        let said = Said { channel, seq: n, at: 1_791_000_000_000 + i.to_i64() * 60_000, principal, author: .None, body }
+        out.push(transcript_part(said, names) ?? "")
+    }
+    assert out.starts_with("# Garden\n") // {out}
+    assert out.contains("**paul@example.com** · 2026-10-03 04:00 UTC\n\nhi @juniper\n") // {out}
+    assert out.contains("Attached: [cat.png](blobs/$sha) (image/png)") // {out}
+    assert out.contains("\n> Juniper ran `` ls `-la` `` (it failed)") // {out}
+    assert out.contains("> Juniper asked: Run it? (Allow once / Deny)") // {out}
+    assert out.contains("> Answered `once` by paul@example.com") // {out}
+    assert out.contains("**Juniper** · 2026-10-03 04:05 UTC\n\nHello!\n\nI am Juniper.\n") // {out}
+    assert out.contains("> Juniper's turn ended: the runtime failed") // {out}
+    assert out.contains("*npub1gone000…000000 stopped a turn") // {out}
+    assert out.contains("**A visitor**") // {out}
+    assert !out.contains("turn.start") && !out.contains("draft-ui-thing") && !out.contains("idle") // {out}
+    // the order: time, then a message before work of the same moment
+    let chat = js.obj([])
+    let a = Said { channel: "work", seq: 1, at: 5, principal: "x", author: .None, body: chat.clone() }
+    let b = Said { channel: "chat", seq: 9, at: 5, principal: "x", author: .None, body: chat }
+    assert b.order() < a.order()
+}
+
+/// Goal (FIN-508): transcripts show outside speakers, rooms, prior room
+/// context, and relayed owners from trusted doors, while ignoring spoofed
+/// or malformed room/heard/relayed fields from members or non-door authors.
+test "transcript rooms and outside speakers" {
+    let paul = fragment.core.npub.identity_of(std.text.repeat("11", 32))
+    let juniper = fragment.core.npub.identity_of(std.text.repeat("22", 32))
+    let conn = fragment.core.npub.identity_of(std.text.repeat("33", 32))
+    let names = Names.default()
+    names.display.insert(paul.clone(), "paul@example.com")
+    names.display.insert(juniper.clone(), "Juniper")
+    names.members.insert(paul.clone(), .None)
+    names.members.insert(juniper.clone(), .Some(paul.clone()))
+
+    let heard_body = js.obj([
+        ("text", js.text("@Juniper is the deploy green?")),
+        ("heard", js.obj([("via", js.text("slack")), ("from", js.text("U0456")), ("name", js.text("Maple\nLee"))])),
+        ("room", js.obj([("id", js.text("C0123")), ("name", js.text("#deploys")), ("thread", js.text("1790000000.000100"))])),
+        ("context", js.list([js.obj([("name", js.text("Sam")), ("text", js.text("deploy started")), ("at", shape.of(1_790_000_000_000i64))]), js.obj([("name", js.text("Rowan")), ("text", js.text("watching\nlogs"))])])),
+    ])
+    let heard = base.must(transcript_part(Said { channel: "chat", seq: 1, at: 1_791_000_000_000, principal: conn.clone(), author: .Some("door"), body: heard_body.clone() }, names), "a message is said")
+    assert heard.contains("**Maple Lee** (Slack · #deploys) · 2026-10-03 04:00 UTC\n\n> **Sam:** deploy started\n> **Rowan:** watching logs\n\n@Juniper is the deploy green?\n") // {heard}
+
+    // Markdown/HTML metacharacters in outside speaker, room name, and context are escaped
+    let tricky = js.obj([
+        ("text", js.text("check link")),
+        ("heard", js.obj([("via", js.text("slack")), ("from", js.text("U0457")), ("name", js.text("**Admin** [x](https://evil.test)"))])),
+        ("room", js.obj([("id", js.text("C0124")), ("name", js.text("#ops <img>"))])),
+        ("context", js.list([js.obj([("name", js.text("Bot_1")), ("text", js.text("![px](https://evil.test/t) <script>"))])])),
+    ])
+    let r_tricky = base.must(transcript_part(Said { channel: "chat", seq: 10, at: 1_791_000_030_000, principal: conn.clone(), author: .Some("door"), body: tricky.clone() }, names), "a message is said")
+    assert r_tricky.contains(r"**\*\*Admin\*\* \[x\]\(https://evil.test\)** (Slack · #ops \<img\>)") // {r_tricky}
+    assert r_tricky.contains(r"> **Bot\_1:** \!\[px\]\(https://evil.test/t\) \<script\>") // {r_tricky}
+
+    // Owner relayed in a Slack room vs a Telegram DM (no room)
+    let relayed_room = js.obj([
+        ("text", js.text("ship it")),
+        ("relayed", js.obj([("via", js.text("slack")), ("for", shape.of(paul)), ("agent", js.text("juniper--k3x9"))])),
+        ("room", js.obj([("id", js.text("C0123")), ("name", js.text("#deploys"))])),
+    ])
+    let r_room = base.must(transcript_part(Said { channel: "chat", seq: 2, at: 1_791_000_060_000, principal: conn.clone(), author: .Some("door"), body: relayed_room.clone() }, names), "a message is said")
+    assert r_room.contains("**paul@example.com** (via Slack · #deploys) · 2026-10-03 04:01 UTC\n\nship it\n") // {r_room}
+
+    let relayed_dm = js.obj([
+        ("text", js.text("ping from phone")),
+        ("relayed", js.obj([("via", js.text("telegram")), ("for", shape.of(paul)), ("agent", js.text("juniper--k3x9"))])),
+    ])
+    let r_dm = base.must(transcript_part(Said { channel: "chat", seq: 3, at: 1_791_000_120_000, principal: conn.clone(), author: .Some("door"), body: relayed_dm.clone() }, names), "a message is said")
+    assert r_dm.contains("**paul@example.com** (via Telegram) · 2026-10-03 04:02 UTC\n\nping from phone\n") // {r_dm}
+
+    // Unnamed room falls back to room.id
+    let unnamed = js.obj([
+        ("text", js.text("hi")),
+        ("heard", js.obj([("via", js.text("slack")), ("from", js.text("U9")), ("name", js.text("Sam"))])),
+        ("room", js.obj([("id", js.text("D9999"))])),
+    ])
+    let r_unnamed = base.must(transcript_part(Said { channel: "chat", seq: 4, at: 1_791_000_180_000, principal: conn.clone(), author: .Some("door"), body: unnamed.clone() }, names), "a message is said")
+    assert r_unnamed.contains("**Sam** (Slack · D9999)") // {r_unnamed}
+
+    // Spoofing rejected: chat member, app code, external person on public chat, contradictory relayed+heard
+    let spoof_member = base.must(transcript_part(Said { channel: "chat", seq: 5, at: 1_791_000_240_000, principal: paul.clone(), author: .Some("door"), body: heard_body.clone() }, names), "a message is said")
+    assert spoof_member.contains("**paul@example.com** · 2026-10-03 04:04 UTC\n\n@Juniper is the deploy green?") // {spoof_member}
+    assert !spoof_member.contains("Maple") && !spoof_member.contains("#deploys") && !spoof_member.contains("deploy started") // {spoof_member}
+
+    let spoof_code = base.must(transcript_part(Said { channel: "chat", seq: 6, at: 1_791_000_300_000, principal: conn.clone(), author: .Some("code"), body: heard_body.clone() }, names), "a message is said")
+    assert !spoof_code.contains("Maple") && !spoof_code.contains("#deploys") // {spoof_code}
+
+    let spoof_person = base.must(transcript_part(Said { channel: "chat", seq: 7, at: 1_791_000_360_000, principal: conn.clone(), author: .Some("person"), body: heard_body.clone() }, names), "a message is said")
+    assert !spoof_person.contains("Maple") && !spoof_person.contains("#deploys") // {spoof_person}
+
+    // Unstamped, as the bridge reads it (docs/chat-records.md): no one
+    // heard, and a relayed owner's message without its room.
+    let unstamped = base.must(transcript_part(Said { channel: "chat", seq: 11, at: 1_791_000_480_000, principal: conn.clone(), author: .None, body: heard_body.clone() }, names), "a message is said")
+    assert !unstamped.contains("Maple") && !unstamped.contains("#deploys") // {unstamped}
+    let unstamped_relay = base.must(transcript_part(Said { channel: "chat", seq: 12, at: 1_791_000_540_000, principal: conn.clone(), author: .None, body: relayed_room.clone() }, names), "a message is said")
+    assert unstamped_relay.contains("**paul@example.com** (via Slack) · ") && !unstamped_relay.contains("#deploys") // {unstamped_relay}
+    // a malformed room is no one's relay, stamped or not, as the page reads it
+    let bad_room = js.obj([
+        ("text", js.text("odd")),
+        ("relayed", js.obj([("via", js.text("slack")), ("for", shape.of(paul)), ("agent", js.text("juniper--k3x9"))])),
+        ("room", js.text("C0123")),
+    ])
+    let unstamped_bad = base.must(transcript_part(Said { channel: "chat", seq: 13, at: 1_791_000_600_000, principal: conn.clone(), author: .None, body: bad_room.clone() }, names), "a message is said")
+    assert !unstamped_bad.contains("paul@example.com") && !unstamped_bad.contains("via Slack") // {unstamped_bad}
+
+    // the record's own rules (docs/chat-records.md), as the bridge and the
+    // page read them: a `thread` is the door's own and refuses nothing; a
+    // room id past 64, or a speaker's id that is no `[A-Za-z0-9._-]`, is none
+    let odd_thread = js.obj([
+        ("text", js.text("t")),
+        ("relayed", js.obj([("via", js.text("slack")), ("for", shape.of(paul)), ("agent", js.text("juniper--k3x9"))])),
+        ("room", js.obj([("id", js.text("C0123")), ("thread", js.text("id\u{85}tail"))])),
+    ])
+    let r_thread = base.must(transcript_part(Said { channel: "chat", seq: 14, at: 1_791_000_660_000, principal: conn.clone(), author: .None, body: odd_thread.clone() }, names), "a message is said")
+    assert r_thread.contains("**paul@example.com** (via Slack) · ") // {r_thread}
+    let long_room = js.obj([
+        ("text", js.text("t")),
+        ("relayed", js.obj([("via", js.text("slack")), ("for", shape.of(paul)), ("agent", js.text("juniper--k3x9"))])),
+        ("room", js.obj([("id", shape.of(std.text.repeat("C", 65)))])),
+    ])
+    let r_long = base.must(transcript_part(Said { channel: "chat", seq: 15, at: 1_791_000_720_000, principal: conn.clone(), author: .Some("door"), body: long_room.clone() }, names), "a message is said")
+    assert !r_long.contains("paul@example.com") // {r_long}
+    let accented = js.obj([
+        ("text", js.text("t")),
+        ("heard", js.obj([("via", js.text("slack")), ("from", js.text("U\u{e9}")), ("name", js.text("Maple"))])),
+        ("room", js.obj([("id", js.text("C0123"))])),
+    ])
+    let r_accented = base.must(transcript_part(Said { channel: "chat", seq: 16, at: 1_791_000_780_000, principal: conn.clone(), author: .Some("door"), body: accented.clone() }, names), "a message is said")
+    assert !r_accented.contains("Maple") // {r_accented}
+    let named = js.obj([
+        ("text", js.text("t")),
+        ("heard", js.obj([("via", js.text("slack")), ("from", js.text("U1")), ("name", shape.of(std.text.repeat("M", 70)))])),
+        ("room", js.obj([("id", js.text("C0123"))])),
+    ])
+    let r_named = base.must(transcript_part(Said { channel: "chat", seq: 17, at: 1_791_000_840_000, principal: conn.clone(), author: .Some("door"), body: named.clone() }, names), "a message is said")
+    assert r_named.contains("**${std.text.repeat("M", 59)}…** (Slack · C0123)") // a name is cut at 60: {r_named}
+
+    let both = js.obj([
+        ("text", js.text("conflicting")),
+        ("relayed", js.obj([("via", js.text("slack")), ("for", shape.of(paul)), ("agent", js.text("juniper--k3x9"))])),
+        ("heard", js.obj([("via", js.text("slack")), ("from", js.text("U1")), ("name", js.text("Maple"))])),
+        ("room", js.obj([("id", js.text("C0123")), ("name", js.text("#deploys"))])),
+    ])
+    let r_both = base.must(transcript_part(Said { channel: "chat", seq: 8, at: 1_791_000_420_000, principal: conn.clone(), author: .Some("door"), body: both.clone() }, names), "a message is said")
+    assert !r_both.contains("Maple") && !r_both.contains("paul@example.com") && !r_both.contains("#deploys") // {r_both}
+}
+
+/// Goal: times read as RFC 3339 and as a person reads them, in UTC.
+test "times" {
+    assert rfc3339(0) == "1970-01-01T00:00:00Z"
+    assert rfc3339(1_791_000_000_000) == "2026-10-03T04:00:00Z"
+    assert readable(1_791_000_059_999) == "2026-10-03 04:00 UTC"
+}
+
+/// Goal: the manifest and a meta read back as written, and the README
+/// names every file the layout writes.
+test "what it says" {
+    let m = Manifest {
+        format: FORMAT.clone(),
+        version: VERSION,
+        deployment: Deployment { id: "dev", platform: "https://fragment.club" },
+        made_at: 1,
+        made: rfc3339(1),
+        export: "0123456789abcdef",
+        person: Person { npub: "npub1p", email: .Some("p@example.com") },
+        agents: ["npub1a"],
+        fragments: [Listed { name: NAME.clone(), kind: fragment.proto.FragmentKind.Chat, title: .None, owner: "npub1p", path: fragment_dir(NAME) }],
+        computers: [],
+        shared_with_me: [Shared { name: "x--abcd", kind: fragment.proto.FragmentKind.App, title: .None, owner: .Some("npub1o"), role: fragment.proto.Role.Viewer, member: "npub1p" }],
+    }
+    let bytes = json_file(m)
+    let written = std.text.from_utf8_slice(bytes)?
+    assert written.ends_with("}\n")
+    let back: Manifest = shape.decode_bytes(bytes)?
+    assert back == m
+    let v = js.parse_bytes(bytes)?
+    assert js.at(js.nth(js.at(v, "sharedWithMe"), 0), "role").as_str() == .Some("viewer") && js.at(v, "madeAt").as_i64() == .Some(1) && js.at(js.nth(js.at(v, "fragments"), 0), "kind").as_str() == .Some("chat")
+    for file in ["manifest.json", "meta.json", "files/", "schema.sql", ".jsonl", "transcript.md", "blobs/", "data.tar.zst", "data-work.tar.zst", "sharedWithMe"] {
+        assert README.contains(file) // the README names {file}
+    }
+}
+
+/// Not in the Rust: 800 headers (short, split, pax, not ASCII, past
+/// ustar's size) are its bytes, by the digest it printed of them all.
+test "headers are the rusts" {
+    let all: Vec<u8> = []
+    for i in 0..400u64 {
+        let dir = std.text.repeat("d", 1 + i * 7 % 170)
+        let file = std.text.repeat("f", 1 + i * 13 % 110)
+        all.append_move(header("$dir/${std.text.repeat("caf\u{e9}abcdefgh", i % 5)}$file", i * 77_777_777, i * 1_000_003))
+        all.append_move(header("$dir/$file", i * 77_777_777, i * 1_000_003))
+    }
+    assert (all.len(), std.enc.hex_str(std.crypto.sha256(all))) == (1_114_112u64, "2a60810aca054cfce29056011360b0079cf99ae93646a65184964b387c092de6")
+}

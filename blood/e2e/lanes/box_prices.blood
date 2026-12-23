@@ -1,0 +1,126 @@
+/// A self-hosted box's prices (FIN-1238), the `box-prices` section. A
+/// box's client pays each model provider directly, so the box charges its
+/// people what the providers list, with no hosted credits fee or margin
+/// (`FRAGMENT_PRICES=list`, which crates/box sets; docs/ledger.md, "The
+/// price book").
+///
+/// Goal: on the plain node (hosted), an agent's model call is charged as
+/// the default book charges it: list, with the fee and the margin. Started
+/// again as a box (`Shape::AtList`), the ledger's book is that book with
+/// no fee and no margin and nothing else changed; the row charged before,
+/// and the balance, are as they were (no past row is priced again); the
+/// same call is charged its list price, and a quote says so. Started plain
+/// again, the book is the hosted one, byte for byte.
+namespace fragment.e2e.lanes.box_prices
+
+priv const WAIT: u64 = os.secs(40)
+/// What each of the section's calls reports it used: tokens no other
+/// section's call reports.
+priv const USED: fragment.fakes.workers_ai.Used = fragment.fakes.workers_ai.Used { prompt: 2_345, cached: 0, completion: 678 }
+
+priv fn usage() -> fragment.core.price.usage.Usage {
+    fragment.core.price.usage.Usage.Tokens { model: fragment.e2e.lanes.ledger.CHEAP.clone(), input: USED.prompt, cached_input: 0, cache_write: 0, output: USED.completion }
+}
+
+/// The book `identity`'s ledger charges with: its release's (the ledger's
+/// `book` lever).
+priv fn book_of(api: fragment.e2e.api.Api, identity: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(identity)), ("op", js.text("book"))])))?
+    if !(r.status == 200 && js.at(r.body, "book").is_object()) { fail base.oops("the ledger's book: $r") }
+    js.at(r.body, "book").clone()
+}
+
+/// The balance of `owner`'s ledger, micro-dollars.
+priv fn balance(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) -> i64 needs { e2e.All } {
+    (js.at(fragment.e2e.lanes.ledger.ledger(api, owner), "balanceMicros").as_i64() ?? i64.MIN)
+}
+
+/// One cheap call by `hand` reporting `USED`, and the charge of the row it
+/// made in `owner_id`'s ledger once that lands (`None` if none does).
+priv fn charged_call(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, hand: fragment.nip98.Keys, owner_id: str) -> Option<i64> needs { e2e.All } fails { base.Oops } {
+    let before = fragment.e2e.lanes.ledger.entries(api, owner_id, "aig:")
+    s.ai()?.set_usage([USED])
+    let r = api.signed(hand, "POST", fragment.e2e.lanes.ledger.MODEL_ROUTE, .Some(js.obj([
+        ("model", js.text("cheap")),
+        ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hello"))])])),
+    ])))?
+    if !(r.status == 200) { fail base.oops("the agent's call: $r") }
+    let row: Option<i64> = .None
+    s.eventually(WAIT, { =>
+        row = fragment.e2e.lanes.ledger.entries(api, owner_id, "aig:").find({ e => !before.contains(e) }).and_then({ move e => fragment.e2e.lanes.ledger.charged(e) })
+        row.is_some()
+    })
+    row
+}
+
+priv fn box_prices_checked_now(api: fragment.e2e.api.Api, owner_id: str, hosted_book: std.json.Value, mut s: fragment.e2e.Suite, owner: fragment.nip98.Keys, paid: i64, rows: Vec<std.json.Value>, hand: fragment.nip98.Keys, list: i64) needs { e2e.All } fails { base.Oops } {
+    let book = book_of(api, owner_id)?
+    let expected = hosted_book.clone()
+    js.put(mut expected, "margin_bp", js.of(0i64))
+    js.put(mut expected, "credits_fee_bp", js.of(0i64))
+    s.ok(
+        "started again as a self-hosted box (FRAGMENT_PRICES=list), the ledger charges with the hosted book less its credits fee and margin, nothing else changed",
+        book == expected,
+        js.obj([("book", js.of(book)), ("hosted", js.of(hosted_book))]),
+    )
+    let kept = (balance(api, owner), fragment.e2e.lanes.ledger.entries(api, owner_id, "aig:"))
+    s.ok("the row charged before, and the balance, are as they were: no past row is priced again", kept == (paid, rows.clone()), js.obj([("kept", js.two(kept)), ("before", js.list([js.of(paid), js.of(rows)]))]))
+    let at_list = charged_call(mut s, api, hand, owner_id)?
+    let after = balance(api, owner)
+    s.ok(
+        "the same call is charged its list price, and the balance moves by that alone",
+        at_list == .Some(list) && after == paid - list,
+        js.obj([("charged", js.of(at_list)), ("list", js.of(list)), ("balance", js.of(after)), ("before", js.of(paid))]),
+    )
+    let quoted = api.signed(hand, "POST", "/api/ledger/quote", .Some(js.obj([
+        ("items", js.list([js.obj([("model", js.text("cheap")), ("input", js.of(USED.prompt)), ("output", js.of(USED.completion))])])),
+    ])))?
+    s.ok("a quote says the list price too", quoted.status == 200 && js.at(js.nth(js.at(quoted.body, "items"), 0), "chargeMicros") == js.of(list), quoted)
+}
+
+pub fn box_prices(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("box-prices", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    s.ai()?.clear_script()
+    let owner = api.person()?
+    let owner_id = api.identity(owner)?
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, owner)))])))?
+    if !(r.status == 200) { fail base.oops("an agent of the owner's: $r") }
+    let list = e2e.priced(fragment.core.price.book.PriceBook.defaults(), usage(), "the default book prices the cheap tier's model")?.list
+    let marked = fragment.e2e.lanes.ledger.charge(usage())?
+    if !(marked > list) { fail base.oops("the hosted charge is over list: $marked against $list") }
+
+    let hosted_book = book_of(api, owner_id)?
+    let first = charged_call(mut s, api, hand, owner_id)?
+    s.ok(
+        "hosted (FRAGMENT_PRICES unset), an agent's model call is charged list with the credits fee and the margin, as the default book charges it",
+        first == .Some(marked) && js.at(hosted_book, "margin_bp") == js.of(fragment.core.price.limits.MARGIN_BP_DEFAULT) && js.at(hosted_book, "credits_fee_bp") == js.of(fragment.core.price.limits.CREDITS_FEE_BP_DEFAULT),
+        js.obj([
+            ("charged", js.of(first)),
+            ("expected", js.of(marked)),
+            ("list", js.of(list)),
+            ("margin_bp", js.of(js.at(hosted_book, "margin_bp"))),
+            ("credits_fee_bp", js.of(js.at(hosted_book, "credits_fee_bp"))),
+        ]),
+    )
+    let (paid, rows) = (balance(api, owner), fragment.e2e.lanes.ledger.entries(api, owner_id, "aig:"))
+
+    s.stop()?
+    // a start that failed leaves no node to stop, and says why itself
+    let checked: Result<(), base.Oops> = match (try s.start_at_list()) {
+        .Ok(api) => {
+            let checked = try box_prices_checked_now(api, owner_id, hosted_book, mut s, owner, paid, rows, hand, list)
+            s.stop()?
+            checked
+        }
+        .Err(e) => Result<(), base.Oops>.Err(base.within(e, "starting the node as a box, at list")),
+    }
+    // the node as the sections after expect it: hosted
+    let api = s.start(false)?
+    let back = book_of(api, owner_id)?
+    s.ok("started plain again, the book is the hosted one, byte for byte", back == hosted_book, js.obj([("book", js.of(back)), ("hosted", js.of(hosted_book))]))
+    checked?
+}

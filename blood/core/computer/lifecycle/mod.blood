@@ -1,0 +1,1314 @@
+/// A computer's lifecycle: where it is (`Phase`), what it keeps beside its
+/// phase (`Lifecycle`), and each event applied to it (`Lifecycle::apply_with`).
+namespace fragment.core.computer.lifecycle
+
+/// Where its lifecycle is, each phase with what is only true of it. A
+/// phase stored before FIN-395 C is filled from the flags that release
+/// kept beside it (`Lifecycle::read`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(tag: "phase", rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case", tag: "phase")
+pub enum Phase {
+    /// No container. `retry`: a start due at its time, a failed start's
+    /// retry or one owed once its container went.
+    Asleep {
+        @std.Json(omit_empty: true)
+        @shape.Serde(default: true, omit_empty: true)
+        retry: Option<Retry>,
+    },
+    /// `destroying`: the start failed, and is destroying what it started
+    /// (`Event::StartFailing`): that container's exit is its own destroy,
+    /// never a crash, and the start's own report is the one that counts.
+    Starting {
+        generation: u64,
+        since_ms: i64,
+        @std.Json(default: true)
+        @shape.Serde(default: true)
+        destroying: bool,
+    },
+    Awake { generation: u64, since_ms: i64 },
+    /// `owner`: its owner's sleep (no keepalive cancels it); `restarting`:
+    /// their restart (a save that fails keeps no container); `owes_start`:
+    /// a start follows its stop (a restart's, or a wake heard as it went
+    /// that did not cancel it: `Lifecycle::cancels_sleep`).
+    Sleeping {
+        generation: u64,
+        since_ms: i64,
+        @std.Json(default: true)
+        @shape.Serde(default: true)
+        owner: bool,
+        @std.Json(default: true)
+        @shape.Serde(default: true)
+        restarting: bool,
+        @std.Json(default: true)
+        @shape.Serde(default: true)
+        owes_start: bool,
+    },
+    /// Its starts kept failing: it won't wake until its owner asks, or a
+    /// wake not its owner's `WONT_WAKE_RETRY_MS` after `since_ms` (0 in a
+    /// phase stored before it was kept: past that) tries once.
+    Failed {
+        why: str,
+        @std.Json(default: true)
+        @shape.Serde(default: true)
+        since_ms: i64,
+    },
+}
+
+/// For `skip_serializing_if`: a field at its default is not stored.
+pub fn is_zero(n: i64) -> bool {
+    n == 0
+}
+
+/// Asleep with no start due.
+pub const Phase.ASLEEP: Phase = Phase.Asleep { retry: .None }
+
+/// A start due while asleep: at `at_ms`, and `owed` (made whether or not
+/// anything still wants it: a restart's, or a wake's after a sleep) or a
+/// failed start's retry (made only while something wants it).
+///
+/// Stored as `[at_ms, owed]`: a pair costs the cell's Wasm less than a
+/// struct of its own.
+@derive(Copy, Eq)
+pub struct Retry {
+    pub at_ms: i64,
+    pub owed: bool,
+}
+
+impl shape.Serde for Retry {
+    fn write_json(x: Self, mut w: shape.Writer) { shape.Serde.write_json((x.at_ms, x.owed), mut w) }
+    fn read_json(mut r: shape.Reader) -> Self { Retry.from_i64_bool(shape.Serde.read_json(mut r)) }
+}
+
+impl std.Json for Retry {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.write("[${x.at_ms},${x.owed}]", mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Retry.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let pair = js.array(js.parse(std.json.raw_value_at(bytes, mut at, depth)?)?) ?? fail js.refused(start, "expected a tuple of size 2")
+        if pair.len() != 2 {
+            fail js.refused(start, "invalid length ${pair.len()}, expected a tuple of size 2")
+        }
+        Retry.from_i64_bool((js.read<i64>(pair[0])?, js.read<bool>(pair[1])?))
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Retry")
+    }
+}
+
+pub fn Retry.from_i64_bool(pair0: (i64, bool)) -> Retry {
+let (at_ms, owed) = pair0
+    Retry { at_ms, owed }
+}
+
+pub fn Retry.into_i64_bool(r: Retry) -> (i64, bool) {
+    (r.at_ms, r.owed)
+}
+
+@derive(Eq, shape.Serde)
+pub struct Lifecycle {
+    pub phase: Phase,
+    /// The last start's generation, or a life the platform took since
+    /// (`mint`).
+    pub generation: u64,
+    pub keepalives: u32,
+    /// Port tabs open. A tab holds it only by its use (`Event::TabUsed`),
+    /// never by being open: a page left open says nothing.
+    pub tabs: u32,
+    /// With no keepalive open, it is held awake until this.
+    pub held_until_ms: i64,
+    /// Starts of this wake that failed in a row: a count across its phases
+    /// (asleep for the retry, starting, gone), so beside them.
+    pub failures: u32,
+    pub always_on: bool,
+    /// Awake time is metered up to here (while awake).
+    pub metered_to_ms: i64,
+    /// The running start came up (it was ready): its end is a life's end.
+    /// A lifecycle stored before this field reads `false`, so a computer
+    /// awake across that deploy reports no end for that one life.
+    @shape.Serde(default: true)
+    pub ready: bool,
+    /// This wake already fell back from a snapshot that would not start:
+    /// a second fallback before a start comes up is a failure like any.
+    @shape.Serde(default: true)
+    pub fell_back: bool,
+    /// The save under way, awake or a sleep's. A lifecycle stored before
+    /// saves were its own reads none: a sleep then under way is in its stop.
+    @shape.Serde(default: true)
+    pub saving: Option<fragment.core.computer.lifecycle.saving.Saving>,
+    /// A save is asked for at this time: the settle after work ended, or a
+    /// failed save's next try.
+    @shape.Serde(default: true)
+    pub save_due_ms: Option<i64>,
+    /// Since when a keepalive has stayed open while awake (none while idle).
+    @shape.Serde(default: true)
+    pub busy_since_ms: Option<i64>,
+    /// When the last save of this life was asked for (its start, before any).
+    @shape.Serde(default: true)
+    pub save_asked_ms: i64,
+    /// The last save's number (`Saving::Save`'s `seq`): a late answer to an
+    /// earlier one changes nothing.
+    @shape.Serde(default: true)
+    pub save_seq: u64,
+    /// Saves of this life that failed in a row (the retry's pause grows).
+    @shape.Serde(default: true)
+    pub save_failures: u32,
+    /// A sleep's save has failed since then, and no save has worked since:
+    /// it stays awake, within `Rules::unsaved_max_ms` of this.
+    @shape.Serde(default: true)
+    pub unsaved_since_ms: Option<i64>,
+    /// Starts of this wake that fell back from a save that would not
+    /// restore (at most `SAVES_KEPT`: each is from an older save).
+    @shape.Serde(default: true)
+    pub restore_fallbacks: u32,
+    /// This life's saves failing in a row, awake or a sleep's: since when,
+    /// and why (none once one works).
+    @shape.Serde(default: true)
+    pub failing: Option<fragment.core.computer.lifecycle.unsaved.Failing>,
+    /// Awake time its owner is not charged (Paul, 2026-10-08: the time a
+    /// computer is kept for saves the platform failed is the platform's),
+    /// `[from, to)` in ms: from the start of the try whose save failed
+    /// first (its sleep's hold, however long it hung before it failed) to
+    /// the bound after that failure, or past it to the failure of the try
+    /// under way at the bound; none once the window ends (a save works, or
+    /// it stops). Opened and ended beside `unsaved_since_ms`, the failure
+    /// itself, which the bound counts from.
+    @shape.Serde(default: true)
+    pub unmetered: Option<(i64, i64)>,
+    /// When this life last saw something done on it (`worked`): a keepalive
+    /// or a port tab opened or closed, or a record or a join woke it. 0:
+    /// nothing since it came up.
+    @shape.Serde(default: true)
+    pub worked_ms: i64,
+    /// What this life did before this is in a save: its start, then the ask
+    /// of each of its saves that worked. 0 in a lifecycle stored before it
+    /// was kept: none of that life's work is counted kept (`Ended::quiet`).
+    @shape.Serde(default: true)
+    pub kept_ms: i64,
+    /// A record or a join for its agents was posted at this time
+    /// (`Event::Posted`) after its guest last opened a keepalive, with none
+    /// open: work its guest has not taken up, which no save holds. Cleared
+    /// when a keepalive opens, or at a sleep that owes no start. None in a
+    /// lifecycle stored before it was kept.
+    @shape.Serde(default: true, omit_empty: true)
+    pub owed_ms: Option<i64>,
+    /// When its guest last opened a keepalive (began work it was given): a
+    /// record posted before it was there for that work to take up. Its
+    /// opening, never a close: a close the object only infers (a socket a
+    /// deploy cut) says nothing of when its guest's work ended. 0 when none
+    /// has, or stored before it was kept.
+    @shape.Serde(default: true, omit_empty: true)
+    pub opened_ms: i64,
+    /// Since when a person has used its port tabs with no save asked
+    /// since: their first use after the last ask (one before it is stale).
+    /// While a tab is open, an awake save is due `SAVE_EVERY_MS` after it,
+    /// as one is while a keepalive is open.
+    @shape.Serde(default: true, omit_empty: true)
+    pub used_since_ms: Option<i64>,
+    /// When a person's use of its port tabs was last heard (`TabUsed`): one
+    /// since may not be heard yet, up to `TAB_USED_EVERY_MS` after it,
+    /// while a tab is open (`Lifecycle::tab_unheard_ms`). 0 for none.
+    @shape.Serde(default: true, omit_empty: true)
+    pub tab_used_ms: i64,
+    /// When this life last ran something that may change its files: a
+    /// turn (a keepalive opened or closed) or a person's use of a port tab
+    /// (`changed`). Narrower than `worked_ms`, which a tab's opening or a
+    /// record's wake moves too. 0: nothing since it came up. None in a
+    /// lifecycle stored before it was kept: its work counts as change.
+    @shape.Serde(default: true, omit_empty: true)
+    pub changed_ms: Option<i64>,
+    /// Since when the starts of this wake have found the container before
+    /// them still running (`Event::StartBlocked`): none once one comes up,
+    /// or as a wake or a restart counts its strikes anew.
+    @shape.Serde(default: true, omit_empty: true)
+    pub blocked_since_ms: Option<i64>,
+    /// Its `/data` is a disk (docs/computers.md, "A disk"; `fpac`): written
+    /// to R2 as it goes, so it is never saved for itself. A sleep's hold
+    /// waits for the disk to ship what it holds (the cell's), and its stop
+    /// follows at once; no save is due awake but its owner's export's
+    /// (`export_due_ms`). Set as it is made, or as it moves onto one at a
+    /// sleep (`moved_onto_disk`), and cleared only by an operator's choice
+    /// of a save it had before its move (`left_disk`): false in every
+    /// lifecycle stored before it was kept.
+    @shape.Serde(default: true, omit_empty: true)
+    pub disk: bool,
+    /// A disk's save its owner's export asked for (`Event::ExportAsked`):
+    /// due from then, taken awake under the hold as any awake save; one
+    /// that failed is due again after its pause. None once one is saved,
+    /// as its export gives up, and whenever no start runs (asked asleep, or
+    /// its start or life ended): the export asks again while it waits.
+    @shape.Serde(default: true, omit_empty: true)
+    pub export_due_ms: Option<i64>,
+    /// When its last save that landed (`Event::Saved`; a disk's sleep is no
+    /// save) was asked for: an export begun before then takes no second
+    /// (`Event::ExportAsked`). Its ask, never its landing: the save is
+    /// stored before its event, so an export begun between finds it too old
+    /// and asks again, and is heard (Codex on #1552).
+    @shape.Serde(default: true, omit_empty: true)
+    pub saved_asked_ms: Option<i64>,
+    /// The start that slept, while the platform has taken lives past it
+    /// (`mint`): a page that read it before asks a restart of it, still its
+    /// owner's to make (`restarts`). None once a start takes a newer one,
+    /// and in a lifecycle stored before it was kept.
+    @shape.Serde(default: true, omit_empty: true)
+    pub minted_past: Option<u64>,
+    /// Its agents' awake holds (FIN-1198; `AwakeHold`): each keeps the start
+    /// that asked awake until its end, at most one an agent. None in a
+    /// lifecycle stored before they were kept, and a release before them
+    /// drops them as it writes its lifecycle (its computer then sleeps as
+    /// it always did).
+    @shape.Serde(default: true, omit_empty: true)
+    pub awake: Vec<fragment.core.computer.lifecycle.awake_hold.AwakeHold>,
+}
+
+impl std.Json for Lifecycle {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("phase", x.phase)
+        o.field("generation", x.generation)
+        o.field("keepalives", x.keepalives)
+        o.field("tabs", x.tabs)
+        o.field("held_until_ms", x.held_until_ms)
+        o.field("failures", x.failures)
+        o.field("always_on", x.always_on)
+        o.field("metered_to_ms", x.metered_to_ms)
+        o.field("ready", x.ready)
+        o.field("fell_back", x.fell_back)
+        o.field("saving", x.saving)
+        o.field("save_due_ms", x.save_due_ms)
+        o.field("busy_since_ms", x.busy_since_ms)
+        o.field("save_asked_ms", x.save_asked_ms)
+        o.field("save_seq", x.save_seq)
+        o.field("save_failures", x.save_failures)
+        o.field("unsaved_since_ms", x.unsaved_since_ms)
+        o.field("restore_fallbacks", x.restore_fallbacks)
+        o.field("failing", x.failing)
+        o.field("unmetered", x.unmetered.map({ move pair => let (from, to) = pair; [from, to].to_vec() }))
+        o.field("worked_ms", x.worked_ms)
+        o.field("kept_ms", x.kept_ms)
+        o.field_if(x.owed_ms.is_some(), "owed_ms", x.owed_ms)
+        o.field_if(!is_zero(x.opened_ms), "opened_ms", x.opened_ms)
+        o.field_if(x.used_since_ms.is_some(), "used_since_ms", x.used_since_ms)
+        o.field_if(!is_zero(x.tab_used_ms), "tab_used_ms", x.tab_used_ms)
+        o.field_if(x.changed_ms.is_some(), "changed_ms", x.changed_ms)
+        o.field_if(x.blocked_since_ms.is_some(), "blocked_since_ms", x.blocked_since_ms)
+        o.field_if(x.disk, "disk", x.disk)
+        o.field_if(x.export_due_ms.is_some(), "export_due_ms", x.export_due_ms)
+        o.field_if(x.saved_asked_ms.is_some(), "saved_asked_ms", x.saved_asked_ms)
+        o.field_if(x.minted_past.is_some(), "minted_past", x.minted_past)
+        o.field_if(!x.awake.is_empty(), "awake", x.awake)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Lifecycle.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Lifecycle {
+            phase: f.need("phase")?,
+            generation: f.need("generation")?,
+            keepalives: f.need("keepalives")?,
+            tabs: f.need("tabs")?,
+            held_until_ms: f.need("held_until_ms")?,
+            failures: f.need("failures")?,
+            always_on: f.need("always_on")?,
+            metered_to_ms: f.need("metered_to_ms")?,
+            ready: f.or("ready", std.Default.default())?,
+            fell_back: f.or("fell_back", std.Default.default())?,
+            saving: f.or("saving", std.Default.default())?,
+            save_due_ms: f.or("save_due_ms", std.Default.default())?,
+            busy_since_ms: f.or("busy_since_ms", std.Default.default())?,
+            save_asked_ms: f.or("save_asked_ms", std.Default.default())?,
+            save_seq: f.or("save_seq", std.Default.default())?,
+            save_failures: f.or("save_failures", std.Default.default())?,
+            unsaved_since_ms: f.or("unsaved_since_ms", std.Default.default())?,
+            restore_fallbacks: f.or("restore_fallbacks", std.Default.default())?,
+            failing: f.or("failing", std.Default.default())?,
+            unmetered: match f.or<Option<Vec<i64>>>("unmetered", .None)? {
+                .Some(pair) if pair.len() == 2 => .Some((pair[0], pair[1])),
+                .Some(pair) => fail js.refused(start, "invalid length ${pair.len()}, expected a tuple of size 2"),
+                .None => .None,
+            },
+            worked_ms: f.or("worked_ms", std.Default.default())?,
+            kept_ms: f.or("kept_ms", std.Default.default())?,
+            owed_ms: f.or("owed_ms", std.Default.default())?,
+            opened_ms: f.or("opened_ms", std.Default.default())?,
+            used_since_ms: f.or("used_since_ms", std.Default.default())?,
+            tab_used_ms: f.or("tab_used_ms", std.Default.default())?,
+            changed_ms: f.or("changed_ms", std.Default.default())?,
+            blocked_since_ms: f.or("blocked_since_ms", std.Default.default())?,
+            disk: f.or("disk", std.Default.default())?,
+            export_due_ms: f.or("export_due_ms", std.Default.default())?,
+            saved_asked_ms: f.or("saved_asked_ms", std.Default.default())?,
+            minted_past: f.or("minted_past", std.Default.default())?,
+            awake: f.or("awake", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Lifecycle")
+    }
+}
+
+impl std.Default for Lifecycle {
+    fn default() -> Lifecycle {
+        Lifecycle.new()
+    }
+}
+
+/// Why a disk's sleep did not stop: its wait ended with writes unshipped.
+pub const DISK_UNSHIPPED: str = "its disk still had writes to ship when its wait ended"
+
+/// Whether it stays awake whatever is open (a `seat_always_on` seat's,
+/// as its owner's seat says: the registry tells it).
+pub fn Lifecycle.always_on(me: Lifecycle) -> bool {
+    me.always_on
+}
+
+/// Whether its `/data` is a disk (`disk`'s doc).
+pub fn Lifecycle.disk(me: Lifecycle) -> bool {
+    me.disk
+}
+
+/// It is made on a disk: before its first start (a computer with saves
+/// moves onto one at a sleep: `moved_onto_disk`).
+pub fn Lifecycle.set_disk(mut me: Lifecycle) {
+    assert me.generation == 0 && (me.phase is .Asleep { .. }) // a computer is put on a disk as it is made
+    me.disk = true
+}
+
+/// It moved onto a disk at the stop of start `generation`, whose save
+/// worked (docs/computers.md, "A move onto a disk"): a disk computer
+/// from now on, as one made on one. Its stop goes on as it was (its
+/// container is the saves' life's), its next start a disk's.
+pub fn Lifecycle.moved_onto_disk(mut me: Lifecycle, generation: u64) {
+    let stop = (me.phase is .Sleeping { generation: g, .. } && g == generation) && (me.saving is .Some(.Stop { saved: true, .. }))
+    assert !me.disk && stop // a computer moves at the stop of a sleep whose save worked
+    me.disk = true
+}
+
+/// An operator chose a save it had before it moved onto its disk
+/// (docs/computers.md, "A move onto a disk"): asleep, it is off its
+/// disk, its saves its authority again.
+pub fn Lifecycle.left_disk(mut me: Lifecycle) {
+    assert me.disk && me.running().is_none() // a computer leaves its disk while no start runs
+    me.disk = false
+    me.export_due_ms = .None
+}
+
+/// Whether this wake fell back from a snapshot that would not start
+/// (until a start comes up).
+pub fn Lifecycle.fell_back(me: Lifecycle) -> bool {
+    me.fell_back
+}
+
+pub fn Lifecycle.new() -> Lifecycle {
+    Lifecycle {
+        phase: Phase.ASLEEP,
+        generation: 0,
+        keepalives: 0,
+        tabs: 0,
+        held_until_ms: 0,
+        failures: 0,
+        always_on: false,
+        metered_to_ms: 0,
+        ready: false,
+        fell_back: false,
+        saving: .None,
+        save_due_ms: .None,
+        busy_since_ms: .None,
+        save_asked_ms: 0,
+        save_seq: 0,
+        save_failures: 0,
+        unsaved_since_ms: .None,
+        restore_fallbacks: 0,
+        failing: .None,
+        unmetered: .None,
+        worked_ms: 0,
+        kept_ms: 0,
+        owed_ms: .None,
+        opened_ms: 0,
+        used_since_ms: .None,
+        tab_used_ms: 0,
+        changed_ms: .None,
+        blocked_since_ms: .None,
+        disk: false,
+        export_due_ms: .None,
+        saved_asked_ms: .None,
+        minted_past: .None,
+        awake: [],
+    }
+}
+
+/// A stored lifecycle, and whether its phase was filled from the flags
+/// a release before FIN-395 C kept beside it (`legacy`), which the cell
+/// logs. Decoded here, in one function the cell calls: its own decoder
+/// (`crate::json_text`) in its place costs the cell's Wasm 7,523 bytes
+/// more (measured 2026-11-16).
+pub fn Lifecycle.read(text: str) -> (Lifecycle, bool) fails { std.json.Bad } {
+    // its bytes, never `from_str`: the cell decodes JSON text through
+    // one decoder per type (`crate::json_text`, cell/clippy.toml)
+    let life: Lifecycle = shape.decode_bytes(base.bytes(text))?
+    let filled = fragment.core.computer.lifecycle.legacy.filled(text, life.phase)?
+    let old = filled.is_some()
+    if filled is .Some(phase) {
+        life.phase = phase
+    }
+    (life, old)
+}
+
+pub fn Lifecycle.generation(me: Lifecycle) -> u64 {
+    me.generation
+}
+
+/// A life of the platform's own while it sleeps (its disk's compaction,
+/// `computer::compact`): the next start's number, taken, so every later
+/// start's is higher and the head's rules fence it out. Only asleep
+/// with no start due; none otherwise.
+pub fn Lifecycle.mint(mut me: Lifecycle) -> Option<u64> {
+    if !(me.phase is .Asleep { retry: .None }) {
+        return .None
+    }
+    let _ = base.get_or_insert(mut me.minted_past, me.generation)
+    me.generation += 1
+    .Some(me.generation)
+}
+
+/// The running start, when one is running (starting, awake, or going
+/// to sleep): the start a container that runs now belongs to.
+pub fn Lifecycle.running(me: Lifecycle) -> Option<u64> {
+    match me.phase {
+        .Starting { generation, .. } | .Awake { generation, .. } | .Sleeping { generation, .. } => .Some(generation),
+        .Asleep { .. } | .Failed { .. } => .None,
+    }
+}
+
+/// Whether something open keeps it awake: a keepalive (a turn running).
+/// A port tab never does by being open: its use holds it, `IDLE_MS`
+/// after each (`Event::TabUsed`), as a record does.
+pub fn Lifecycle.open(me: Lifecycle) -> bool {
+    me.keepalives > 0
+}
+
+/// The guest's keepalives it counts open now (its turns running).
+pub fn Lifecycle.keepalives(me: Lifecycle) -> u32 {
+    me.keepalives
+}
+
+/// The keepalives it counts beyond the `held` sockets its Durable
+/// Object's runtime still holds open for the running start, at most
+/// `KEEPALIVES_LOST_MAX`: each went without a close it heard. A deploy
+/// disconnects every socket, and the guest's close after it reaches no
+/// release (#557): counted open for good, the computer never slept,
+/// saved every 15 minutes and metered. The DO closes each
+/// (`Event::Closed`), as its close would have, before each event. One
+/// the runtime holds is never among them, and none is ever counted open
+/// for a socket the lifecycle did not hear open.
+pub fn Lifecycle.keepalives_lost(me: Lifecycle, held: u64) -> u32 {
+    let held = (nums.to_u32(held) ?? u32.MAX)
+    std.num.min(me.keepalives.saturating_sub(held), fragment.core.computer.limits.KEEPALIVES_LOST_MAX)
+}
+
+pub fn Lifecycle.held_until_ms(me: Lifecycle) -> i64 {
+    me.held_until_ms
+}
+
+/// When a save is asked for (`save_due_ms`): the settle after work
+/// ended, or a failed save's next try.
+pub fn Lifecycle.save_due_ms(me: Lifecycle) -> Option<i64> {
+    me.save_due_ms
+}
+
+pub fn Lifecycle.hold(mut me: Lifecycle, until_ms: i64) {
+    me.held_until_ms = std.num.max(me.held_until_ms, until_ms)
+}
+
+/// Whether anything still wants it awake at `now`.
+pub fn Lifecycle.wanted(me: Lifecycle, now_ms: i64) -> bool {
+    me.always_on || me.open() || now_ms < me.held_until_ms
+}
+
+/// When it would sleep for want of anything holding it, if nothing
+/// opens: when its holds run out (an awake hold's at its end, no idle
+/// wait after it), or, while a sleep's failed save pauses before its
+/// next try, at that try.
+pub fn Lifecycle.idle_at_ms(me: Lifecycle) -> Option<i64> {
+    if me.always_on || me.open() {
+        return .None
+    }
+    let held = std.num.max(me.held_until_ms, (me.awake_until_ms() ?? i64.MIN))
+    match (me.unsaved_since_ms, me.save_due_ms) {
+        (.Some(_), .Some(due)) => .Some(std.num.max(held, due)),
+        _ => .Some(held),
+    }
+}
+
+/// When a save is due because it is in use: every `SAVE_EVERY_MS` while
+/// a keepalive stays open or an awake hold keeps it (its job writes as
+/// a turn does), counted from the last save asked for, or from a port
+/// tab's first use since that ask while a tab is open.
+pub fn Lifecycle.busy_save_due_ms(me: Lifecycle) -> Option<i64> {
+    let turn = me.busy_since_ms.filter({ _ => me.keepalives > 0 }).map({ move since => std.num.max(since, me.save_asked_ms) })
+    let tab = me.used_since_ms.filter({ since => me.tabs > 0 && since >= me.save_asked_ms })
+    let held = me.awake_since_ms().map({ move since => std.num.max(since, me.save_asked_ms) })
+    .Some(seq.least(seq.joined(seq.joined(seq.some(turn), seq.some(tab)), seq.some(held)))? + fragment.core.computer.limits.SAVE_EVERY_MS)
+}
+
+/// A person used one of its open port tabs (its page spoke): work, held
+/// `IDLE_MS` as a tab's opening is, and counted for its saves; for a
+/// start that came up only, as all work is (`worked`).
+pub fn Lifecycle.tab_used(mut me: Lifecycle, now_ms: i64) {
+    assert me.tabs > 0 // a use is of a tab it counts open
+    if !me.ready {
+        return
+    }
+    me.worked(now_ms)
+    me.changed(now_ms)
+    me.tab_used_ms = std.num.max(me.tab_used_ms, now_ms)
+    if !(me.used_since_ms is .Some(since) && !(since < me.save_asked_ms)) {
+        me.used_since_ms = .Some(now_ms)
+    }
+}
+
+/// Heard late (`ALARM_LATE_MS`) while its container runs: the last
+/// moment it was shown up, to which it is metered, and none of the time
+/// since (FIN-511); a sleep's try under way, which what is heard may
+/// fail (its whole time free: `begin_unsaved`), no further than its
+/// start. None when heard in time, or with no container running.
+pub fn Lifecycle.heard_late(me: Lifecycle, now_ms: i64) -> Option<i64> {
+    if !(me.phase is .Awake { .. } | .Sleeping { .. }) {
+        return .None
+    }
+    let shown = me.shown_up_ms()
+    if now_ms > shown + fragment.core.computer.limits.ALARM_LATE_MS {
+        let tried = match (me.phase, me.saving) {
+            (.Sleeping { .. }, .Some(.Hold { .. } | .Save { .. })) => me.save_asked_ms,
+            _ => i64.MAX,
+        }
+        .Some(std.num.min(shown, tried))
+    } else {
+        .None
+    }
+}
+
+/// Awake time up to `now`, once, but what falls in the unsaved window
+/// (`unmetered`): its owner pays for none of it (at most two intervals,
+/// before the window and after it).
+pub fn Lifecycle.meter(mut me: Lifecycle, now_ms: i64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    if now_ms > me.metered_to_ms {
+        me.meter_span(me.metered_to_ms, now_ms, mut step)
+        me.metered_to_ms = now_ms
+    }
+}
+
+/// Its life ended by its end (a wipe: its agent's delete, or its
+/// person's wipe, whose ledger step comes after its computers'): the
+/// awake time its owner owes metered to `now_ms`, as its container's
+/// going meters it (`gone`), but what falls in its unsaved window, and
+/// none after. The intervals metered (`Action::Meter`'s); none unless
+/// its container runs (awake, or going to sleep).
+pub fn Lifecycle.metered_to_end(mut me: Lifecycle, now_ms: i64) -> Vec<(i64, i64)> {
+    let step = fragment.core.computer.lifecycle.event.Step.default()
+    // heard late, as an event is (`heard_late`): none of its silence
+    // (Codex, FIN-1223)
+    if me.heard_late(now_ms) is .Some(to) {
+        me.meter(to, mut step)
+        me.metered_to_ms = std.num.max(me.metered_to_ms, now_ms)
+    } else if (me.phase is .Awake { .. } | .Sleeping { .. }) {
+        me.meter(now_ms, mut step)
+    }
+    let spans: Vec<(i64, i64)> = (seq.filter_map(step.actions, { a => if a is .Meter { from_ms, to_ms } { .Some((from_ms, to_ms)) } else { .None } }))
+    assert spans.len() <= 2 // at most two intervals, either side of its unsaved window
+    spans
+}
+
+/// A disk's stop's time is the platform's, never its owner's: its final
+/// flush awaited, kept while its storage is unreachable (FIN-783), for
+/// as long as the start that runs was told, whatever the deployment says
+/// now. Free from its beginning (or its unsaved window's) until it is
+/// gone, which closes it (`gone`). Off a disk, nothing.
+pub fn Lifecycle.stop_free(mut me: Lifecycle, now_ms: i64) {
+    assert (me.saving is .Some(.Stop { .. })) // a stop's window opens with its stop
+    if me.disk {
+        me.unmetered = .Some((me.unmetered.map_or(now_ms, { move pair => let (from, _) = pair; std.num.min(from, now_ms) }), i64.MAX))
+    }
+}
+
+/// Awake time `[from, to)`, but what falls in the unsaved window, and
+/// none while always on.
+pub fn Lifecycle.meter_span(me: Lifecycle, from: i64, to: i64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    if from < to && !me.always_on {
+        let (free_from, free_to) = (me.unmetered ?? (to, to))
+        assert free_from <= free_to // a window runs forward
+        if from < std.num.min(free_from, to) {
+            step.actions.push(fragment.core.computer.lifecycle.event.Action.Meter { from_ms: from, to_ms: std.num.min(free_from, to) })
+        }
+        if std.num.max(free_to, from) < to && me.unmetered.is_some() {
+            step.actions.push(fragment.core.computer.lifecycle.event.Action.Meter { from_ms: std.num.max(free_to, from), to_ms: to })
+        }
+    }
+}
+
+/// The last moment its running container was shown up: its last meter,
+/// its phase's beginning or its sleep's step's, or work done on it.
+pub fn Lifecycle.shown_up_ms(me: Lifecycle) -> i64 {
+    let phase = match me.phase {
+        .Awake { since_ms, .. } | .Sleeping { since_ms, .. } => since_ms,
+        .Asleep { .. } | .Starting { .. } | .Failed { .. } => i64.MIN,
+    }
+    let step = me.saving.map_or(i64.MIN, fragment.core.computer.lifecycle.saving.Saving.since_ms)
+    std.num.max(std.num.max(std.num.max(me.metered_to_ms, phase), step), me.worked_ms)
+}
+
+pub fn Lifecycle.next_alarm(me: Lifecycle) -> Option<i64> {
+    match me.phase {
+        .Asleep { retry } => retry.map({ move r => r.at_ms }),
+        .Failed { .. } => .None,
+        .Starting { since_ms, .. } => .Some(since_ms + fragment.core.computer.limits.START_DEADLINE_MS),
+        .Sleeping { since_ms, .. } => .Some((me.saving ?? fragment.core.computer.lifecycle.saving.Saving.Stop { since_ms: since_ms, saved: false }).deadline_ms()),
+        .Awake { .. } => {
+            let meter = me.metered_to_ms + fragment.core.computer.limits.METER_EVERY_MS
+            let at = match me.idle_at_ms() {
+                .Some(idle) => std.num.min(meter, idle),
+                .None => meter,
+            }
+            // an awake hold goes from its owner's notices at its end,
+            // its agent reminded before it
+            if seq.least(seq.joined(seq.some(me.awake_ends_ms()), seq.some(me.awake_reminder_ms()))) is .Some(end) {
+                at = std.num.min(at, end)
+            }
+            match me.saving {
+                .Some(s) => at = std.num.min(at, s.deadline_ms()),
+                // a disk is saved awake only for its owner's export
+                .None if me.disk => {
+                    if me.export_due_ms is .Some(due) {
+                        at = std.num.min(at, due)
+                    }
+                }
+                .None => {
+                    if me.save_due_ms.filter({ _ => me.keepalives == 0 }) is .Some(due) {
+                        at = std.num.min(at, due)
+                    }
+                    if me.busy_save_due_ms() is .Some(due) {
+                        at = std.num.min(at, due)
+                    }
+                }
+            }
+            .Some(at)
+        }
+    }
+}
+
+/// Applies `event` at `now_ms`, under the default rules.
+pub fn Lifecycle.apply(mut me: Lifecycle, event: fragment.core.computer.lifecycle.event.Event, now_ms: i64) -> fragment.core.computer.lifecycle.event.Step {
+    me.apply_with(event, now_ms, fragment.core.computer.lifecycle.event.Rules.default())
+}
+
+/// Applies `event` at `now_ms`, under the deployment's `rules`.
+pub fn Lifecycle.apply_with(mut me: Lifecycle, event: fragment.core.computer.lifecycle.event.Event, now_ms: i64, rules: fragment.core.computer.lifecycle.event.Rules) -> fragment.core.computer.lifecycle.event.Step {
+    assert rules.unsaved_max_ms >= 0 // a bound is a span of time
+    let step = fragment.core.computer.lifecycle.event.Step.default()
+    // what was metered, or passed over as silence, as this event came
+    let metered_before = me.metered_to_ms
+    if me.heard_late(now_ms) is .Some(to) {
+        me.meter(to, mut step)
+        me.metered_to_ms = now_ms
+    }
+    // a job its agents keep it awake for may write at any moment: work
+    // that changes its files, heard at each of its events (its meter's
+    // alarm comes every `METER_EVERY_MS`)
+    if me.held_awake(now_ms) {
+        me.worked(now_ms)
+        me.changed(now_ms)
+    }
+    match (me.phase.clone(), event) {
+        (_, .AwakeAsked { .. } | .AwakeEnded { .. }) => me.awake_event(event, now_ms, mut step),
+        (_, .Posted { at_ms }) => {
+            // a guest at work queues it; one whose last work began after
+            // it was posted took it up
+            if me.keepalives == 0 && at_ms > me.opened_ms {
+                me.owed_ms = .Some(me.owed_ms.map_or(at_ms, { move owed => std.num.min(owed, at_ms) }))
+            }
+        }
+        (phase, .Wake { why }) => {
+            // a message for its agents, or a fragment to follow: work
+            if (why is .Record | .Joined) {
+                me.worked(now_ms)
+            }
+            match phase {
+                .Failed { why: failed, since_ms } if why != fragment.core.computer.lifecycle.event.Wake.Owner && now_ms < since_ms + fragment.core.computer.limits.WONT_WAKE_RETRY_MS => {
+                    step.refused = .Some("it won't wake: $failed (its owner can try again)")
+                }
+                .Failed { .. } if why != fragment.core.computer.lifecycle.event.Wake.Owner => {
+                    // its pause passed and something wants it: one try,
+                    // its last strike (failing, it gives up again at once)
+                    me.failures = fragment.core.computer.limits.STARTS_FAILED_MAX - 1
+                    me.restore_fallbacks = 0
+                    me.blocked_since_ms = .None
+                    me.hold(now_ms + why.hold_ms())
+                    me.start(now_ms, mut step)
+                }
+                .Failed { .. } | .Asleep { .. } => {
+                    me.failures = 0
+                    me.restore_fallbacks = 0
+                    me.blocked_since_ms = .None
+                    me.hold(now_ms + why.hold_ms())
+                    me.start(now_ms, mut step)
+                }
+                .Sleeping { generation, .. } if me.cancels_sleep() => {
+                    // wanted before its idle sleep's stop began: it
+                    // stays awake on the container it has
+                    me.hold(now_ms + why.hold_ms())
+                    me.sleep_cancelled(generation, now_ms, mut step)
+                }
+                .Sleeping { generation, since_ms, owner, restarting, .. } => {
+                    // its owner's sleep, or one whose stop began: a
+                    // start once its container is gone
+                    me.hold(now_ms + why.hold_ms())
+                    me.phase = Phase.Sleeping { generation, since_ms, owner, restarting, owes_start: true }
+                }
+                .Starting { .. } | .Awake { .. } => me.hold(now_ms + why.hold_ms()),
+            }
+        }
+        (_, .Restart { generation: asked }) if !me.restarts(asked) => {
+            // an earlier start's restart, made already: nothing
+        }
+        (phase, .Restart { .. }) => {
+            // what it starts to is held as its owner's wake holds it
+            me.hold(now_ms + fragment.core.computer.limits.IDLE_MS)
+            match phase {
+                .Asleep { .. } | .Failed { .. } => {
+                    // as its owner's wake: a won't-wake computer tries
+                    // again. Its start is owed, as after the stop of one
+                    // awake: made by the alarm it asks for, never by the
+                    // restart's own request, so a restart answers
+                    // `starting` whatever it restarted (`starting`)
+                    me.failures = 0
+                    me.restore_fallbacks = 0
+                    me.blocked_since_ms = .None
+                    me.phase = Phase.Asleep { retry: .Some(Retry { at_ms: now_ms, owed: true }) }
+                }
+                // the start under way is the restart's
+                .Starting { .. } => {}
+                .Awake { generation, .. } => {
+                    // its keepalives close with its container, as at its
+                    // owner's sleep; its tabs close as the sleep begins,
+                    // each close (and a use it carries) heard
+                    me.keepalives = 0
+                    me.sleep(generation, now_ms, (true, true, true), mut step)
+                }
+                .Sleeping { generation, since_ms, .. } => {
+                    // the sleep under way is the restart's: nothing cancels it
+                    me.phase = Phase.Sleeping { generation, since_ms, owner: true, restarting: true, owes_start: true }
+                }
+            }
+        }
+        // its owner's export asks a disk for a save: due now, or when
+        // one that failed may go again (asked again meanwhile, it waits
+        // its pause), taken by its alarm once it runs (the export wakes
+        // it), never in the ask's own step: the export only looks. A
+        // computer with saves of its own has its newest, and asks none
+        (_, .ExportAsked { since_ms }) if me.disk && me.running().is_some() && !(me.saved_asked_ms is .Some(at) && !(at < since_ms)) => {
+            let _ = base.get_or_insert(mut me.export_due_ms, now_ms)
+        }
+        (_, .ExportAsked { .. }) => {}
+        (_, .ExportDropped) => me.export_due_ms = .None,
+        (.Asleep { .. } | .Failed { .. }, .SaveChosen) => {
+            me.failures = 0
+            me.restore_fallbacks = 0
+            me.blocked_since_ms = .None
+            if (me.phase is .Failed { .. }) {
+                me.phase = Phase.ASLEEP
+            }
+        }
+        (_, .SaveChosen) => {}
+        (.Starting { generation, .. }, .Ready { generation: g }) if g == generation => {
+            me.failures = 0
+            me.blocked_since_ms = .None
+            me.fell_back = false
+            me.ready = true
+            me.metered_to_ms = now_ms
+            me.phase = Phase.Awake { generation, since_ms: now_ms }
+            me.begin_life(now_ms)
+        }
+        (.Starting { generation, .. }, .StartFailed { generation: g, why }) if g == generation => me.failed(why.clone(), now_ms),
+        (.Starting { generation, .. }, .StartBlocked { generation: g }) if g == generation => {
+            // nothing of it ran: made again at once, as it was asked,
+            // no strike, while the container before it may still be its
+            // sleep's, held by a snapshot; then each try is a failure
+            let since = base.get_or_insert(mut me.blocked_since_ms, now_ms)
+            if now_ms < since + fragment.core.computer.limits.SLEEP_DEADLINE_MS {
+                me.phase = Phase.Asleep { retry: .Some(Retry { at_ms: now_ms, owed: true }) }
+            } else {
+                me.failed("the container before it still ran ${(now_ms - since) / 1000} s after its first try", now_ms)
+            }
+        }
+        (.Starting { generation, .. }, .SnapshotFailed { generation: g, why }) if g == generation => {
+            if std.mem.replace(mut me.fell_back, true) {
+                // its snapshot went at the first: this one is the image's
+                me.failed(why.clone(), now_ms)
+            } else {
+                // never awake: nothing since it last was is metered, and
+                // it starts again (from the image and the save) while wanted
+                me.metered_to_ms = now_ms
+                me.gone(now_ms, mut step)
+            }
+        }
+        (.Starting { generation, .. }, .RestoreFailed { generation: g, why, older }) if g == generation => {
+            if older && (me.restore_fallbacks.to_u64()) < fragment.core.computer.limits.SAVES_KEPT {
+                // the save was at fault, not the computer: the one
+                // before it, at once, metering nothing (it was never up),
+                // owed whether or not what woke it still holds it (a big
+                // save's restore takes minutes, and three can outlast a
+                // wake's hold: Codex on the no-room PR)
+                me.restore_fallbacks += 1
+                me.metered_to_ms = now_ms
+                me.gone(now_ms, mut step)
+                me.phase = Phase.Asleep { retry: .Some(Retry { at_ms: now_ms, owed: true }) }
+            } else {
+                me.failed(why.clone(), now_ms)
+            }
+        }
+        // a completion of an earlier start, or a report of one that is
+        // not running: nothing it says is true of this one
+        (
+            _,
+            .Ready { .. }
+            | .StartFailed { .. }
+            | .SnapshotFailed { .. }
+            | .RestoreFailed { .. }
+            | .Held { .. }
+            | .HomeSaved { .. }
+            | .Saved { .. }
+            | .SaveFailed { .. }
+            | .Asleep { .. }
+            | .AsleepUnshipped { .. }
+            | .Exited { .. }
+            | .StartFailing { .. }
+            | .StartBlocked { .. },
+        ) if !(me.phase is .Sleeping { .. } | .Awake { .. } | .Starting { .. }) => {}
+        (.Starting { generation, since_ms, .. }, .StartFailing { generation: g }) if g == generation => {
+            me.phase = Phase.Starting { generation, since_ms, destroying: true }
+        }
+        // its own destroy (`StartFailing`): the start's own report counts,
+        // a restore's or a snapshot's fallback no strike (#1004: as a
+        // crash, one transient error was three strikes in three seconds)
+        (.Starting { generation, destroying: true, .. }, .Exited { generation: g, .. }) if g == generation => {}
+        (.Sleeping { generation, owes_start, .. }, .Asleep { generation: g }) if g == generation => {
+            // a sleep that owes no start let go of any wake it held: its
+            // hold ran out, or its owner put it to sleep
+            if !owes_start {
+                me.owed_ms = .None
+            }
+            me.end_life(fragment.proto.computer.LifeEnd.Sleep, now_ms, mut step)
+            me.gone(now_ms, mut step)
+        }
+        (.Sleeping { generation, owes_start, .. }, .AsleepUnshipped { generation: g }) if g == generation => {
+            // its final flush ended in no clean head: its last moments'
+            // writes may not have shipped, so its life ends unsaved,
+            // saying so, never recorded as saved
+            if me.saving is .Some(.Stop { since_ms, .. }) {
+                me.saving = .Some(fragment.core.computer.lifecycle.saving.Saving.Stop { since_ms, saved: false })
+            }
+            step.note = fragment.core.computer.lifecycle.event.SaveNote.Says("its sleep's final flush did not finish: what it wrote in its last moments may not have shipped")
+            if !owes_start {
+                me.owed_ms = .None
+            }
+            me.end_life(fragment.proto.computer.LifeEnd.Sleep, now_ms, mut step)
+            me.gone(now_ms, mut step)
+        }
+        (.Starting { generation, .. }, .Exited { generation: g, no_room }) if g == generation => {
+            // it died before it was ready: a start that failed, one strike
+            // and its pause, as the start's own report is. The two race
+            // (a start that fails destroys what it started, and that
+            // container's end reports too): whichever comes first counts,
+            // and the other is of a start no longer under way. It was
+            // never awake, so nothing since it last was is metered (its
+            // sleep, its start). Its sockets went with it; a guest that
+            // held one is held as a record holds it, so its retry runs.
+            me.metered_to_ms = now_ms
+            if me.keepalives > 0 {
+                me.hold(now_ms + fragment.core.computer.limits.IDLE_MS)
+            }
+            me.keepalives = 0
+            me.tabs = 0
+            // a start the runtime refused for want of room says so, in
+            // our words (its own go to the logs): its owner's notice
+            // tells them (`said::wont_start`, FIN-1237)
+            let said = if no_room { ": ${fragment.core.computer.lifecycle.event.NO_ROOM}" } else { "" }
+            me.failed("its container kept stopping: start $generation stopped before it was ready$said", now_ms)
+        }
+        // stopped unasked while idle, all it did kept: a sleep
+        (.Awake { generation, .. }, .Exited { generation: g, .. }) if g == generation && me.idle_and_kept(now_ms) => me.slept_unasked(now_ms, mut step),
+        (.Awake { generation, .. }, .Exited { generation: g, .. }) if g == generation => {
+            // a guest that died busy had turns open: its next life ends
+            // them, so it is held as a record holds it, and starts again
+            // however long the turn ran (docs/computers.md, Lifecycle).
+            if me.keepalives > 0 {
+                me.hold(now_ms + fragment.core.computer.limits.IDLE_MS)
+            }
+            me.end_life(fragment.proto.computer.LifeEnd.Exit, now_ms, mut step)
+            // a container that died under us counts against its starts
+            me.failures += 1
+            if me.failures >= fragment.core.computer.limits.STARTS_FAILED_MAX {
+                me.meter(now_ms, mut step)
+                me.saving = .None
+                me.save_due_ms = .None
+                me.busy_since_ms = .None
+                me.unsaved_since_ms = .None
+                me.unmetered = .None
+                me.failing = .None
+                me.save_failures = 0
+                me.phase = Phase.Failed { why: "its container kept stopping", since_ms: now_ms }
+            } else {
+                me.gone(now_ms, mut step)
+            }
+        }
+        // its stop signalled it: the stop's own end (`Asleep`) reports
+        // that, so the start after it (a restart's, a wake's) is owed by
+        // the stop's end, made by whatever performed the stop (the
+        // restart's own request) or the alarm it asks for, never by this
+        // report, a request of its own
+        (.Sleeping { generation, .. }, .Exited { generation: g, .. }) if g == generation && me.stopping() => {}
+        (.Sleeping { generation, .. }, .Exited { generation: g, .. }) if g == generation => {
+            // it died as it was held or saved, before the sleep stopped it
+            me.end_life(fragment.proto.computer.LifeEnd.Exit, now_ms, mut step)
+            me.gone(now_ms, mut step)
+        }
+        (.Sleeping { generation, .. }, .Held { generation: g, held }) if g == generation && me.disk && me.holding() => {
+            if held {
+                // a disk's hold waited for it to ship what it held:
+                // nothing to save, its stop now (its final flush sends
+                // the writes since its last look)
+                me.saved(now_ms, mut step)
+                me.saving = .Some(fragment.core.computer.lifecycle.saving.Saving.Stop { since_ms: now_ms, saved: true })
+                me.stop_free(now_ms)
+                step.actions.push(fragment.core.computer.lifecycle.event.Action.Stop { generation, saved: true })
+            } else {
+                // its wait ended with writes still unshipped, or no word
+                // of them: it never stops with them in it. As a sleep
+                // whose save failed, it stays awake on its container and
+                // its next sleep waits again; past the bound it stops
+                // unsaved, saying so (Codex on #1552)
+                me.sleep_save_failed(generation, DISK_UNSHIPPED, now_ms, rules, mut step)
+            }
+        }
+        (.Awake { generation, .. } | .Sleeping { generation, .. }, .Held { generation: g, held }) if g == generation && me.holding() => {
+            me.save(generation, held, now_ms, mut step)
+        }
+        (.Awake { .. } | .Sleeping { .. }, .HomeSaved { generation, seq }) => me.home_saved(generation, seq, mut step),
+        (.Awake { generation, .. }, .Held { generation: g, .. }) if g == generation && me.saving.is_none() => {
+            // a hold whose sleep was cancelled as it was made: its touch
+            // may have landed after the cancel let go of it, so it is
+            // let go again, and no guest stays held for nothing
+            step.actions.push(fragment.core.computer.lifecycle.event.Action.Unhold { generation })
+        }
+        (.Awake { generation, .. }, .Saved { generation: g, seq }) if g == generation && me.saves(seq) => {
+            // let go again, though it let go once its home was in: that
+            // unhold's exec may have failed (Codex on #1378)
+            me.saving = .None
+            me.export_due_ms = .None
+            me.saved_asked_ms = .Some(me.save_asked_ms)
+            me.saved(now_ms, mut step)
+            step.actions.push(fragment.core.computer.lifecycle.event.Action.Unhold { generation })
+        }
+        (.Sleeping { generation, .. }, .Saved { generation: g, seq }) if g == generation && me.saves(seq) => {
+            // its try heard late (its meter passed over the time since,
+            // stopping at its start) and saved: what it was shown
+            // running for up to its save's start is its owner's, from
+            // its sleep or what was metered or passed over before this
+            // event, whichever is later, so never a silence passed over
+            // before it (a hold asked again after one). One passed over
+            // by a late event before its outcome keeps what it showed
+            // before that silence unbilled: never charged falsely
+            if me.saving is .Some(.Save { since_ms, .. }) {
+                if me.metered_to_ms > since_ms {
+                    me.meter_span(std.num.max(me.save_asked_ms, metered_before), since_ms, mut step)
+                }
+            }
+            me.export_due_ms = .None
+            me.saved_asked_ms = .Some(me.save_asked_ms)
+            me.saved(now_ms, mut step)
+            me.saving = .Some(fragment.core.computer.lifecycle.saving.Saving.Stop { since_ms: now_ms, saved: true })
+            me.stop_free(now_ms)
+            step.actions.push(fragment.core.computer.lifecycle.event.Action.Stop { generation, saved: true })
+        }
+        (.Awake { generation, .. }, .SaveFailed { generation: g, seq, why }) if g == generation && me.answers(seq) => {
+            // awake, it is tried again after a pause; a sleep saves anyway
+            me.awake_save_failed(generation, why, now_ms, mut step)
+        }
+        (.Sleeping { generation, .. }, .SaveFailed { generation: g, seq, why }) if g == generation && me.answers(seq) => {
+            me.sleep_save_failed(generation, why, now_ms, rules, mut step)
+        }
+        (
+            _,
+            .Ready { .. }
+            | .StartFailed { .. }
+            | .SnapshotFailed { .. }
+            | .RestoreFailed { .. }
+            | .Held { .. }
+            | .HomeSaved { .. }
+            | .Saved { .. }
+            | .SaveFailed { .. }
+            | .Asleep { .. }
+            | .AsleepUnshipped { .. }
+            | .Exited { .. }
+            | .StartFailing { .. }
+            | .StartBlocked { .. },
+        ) => {}
+        (_, .Opened { socket }) => {
+            match socket {
+                .Keepalive => {
+                    me.keepalives += 1
+                    // its guest took up the work it was woken for
+                    me.owed_ms = .None
+                    me.opened_ms = std.num.max(me.opened_ms, now_ms)
+                    me.changed(now_ms)
+                }
+                .Tab => me.tabs += 1,
+            }
+            me.worked(now_ms)
+            match me.phase {
+                .Asleep { .. } => {
+                    me.hold(now_ms + fragment.core.computer.limits.IDLE_MS)
+                    me.start(now_ms, mut step)
+                }
+                // a tab's opening holds it as a record does, and only
+                // its use after holds it longer
+                .Starting { .. } | .Awake { .. } if socket == fragment.core.computer.lifecycle.event.Socket.Tab => me.hold(now_ms + fragment.core.computer.limits.IDLE_MS),
+                .Awake { .. } if socket == fragment.core.computer.lifecycle.event.Socket.Keepalive => {
+                    if me.keepalives == 1 {
+                        me.busy_since_ms = .Some(now_ms)
+                    }
+                    // work began again: its end is what saves
+                    me.save_due_ms = .None
+                }
+                .Sleeping { generation, owner: false, .. } if socket == fragment.core.computer.lifecycle.event.Socket.Keepalive && me.holding() => {
+                    // the guest took work as its idle sleep held it: it
+                    // stays awake, and nothing it claimed is cut (P2)
+                    me.sleep_cancelled(generation, now_ms, mut step)
+                }
+                _ => {}
+            }
+        }
+        (_, .Closed { socket }) => {
+            let was = match socket {
+                .Keepalive => me.keepalives,
+                .Tab => me.tabs,
+            }
+            match socket {
+                .Keepalive => me.keepalives = was.saturating_sub(1),
+                .Tab => me.tabs = was.saturating_sub(1),
+            }
+            // one it counted (none after its owner's sleep let go of them)
+            if was > 0 {
+                me.worked(now_ms)
+                if socket == fragment.core.computer.lifecycle.event.Socket.Keepalive {
+                    me.changed(now_ms)
+                }
+            }
+            // a socket that closes as its container goes down (or after)
+            // holds nothing up
+            if (me.phase is .Starting { .. } | .Awake { .. }) {
+                me.hold(now_ms + fragment.core.computer.limits.IDLE_MS)
+            }
+            // a tab used since the last save asked: its person's work
+            // through it ended, whatever other tabs it counts (one a
+            // deploy cut may be counted still)
+            let used = socket == fragment.core.computer.lifecycle.event.Socket.Tab && was > 0 && (me.used_since_ms is .Some(since) && since >= me.save_asked_ms)
+            if (was == 1 || used) && (me.phase is .Awake { .. }) {
+                // work ended, its turns' or what its owner did through its
+                // ports: it is saved once it settles (a close within it
+                // puts that off, so a burst of them saves once)
+                if socket == fragment.core.computer.lifecycle.event.Socket.Keepalive {
+                    me.busy_since_ms = .None
+                }
+                me.save_due_ms = .Some(now_ms + fragment.core.computer.limits.SAVE_SETTLE_MS)
+            }
+        }
+        // a use of no tab it counts open (heard after its close, or as
+        // its container went) is nothing
+        (_, .TabUsed) if me.tabs == 0 || me.running().is_none() => {}
+        (phase, .TabUsed) => {
+            // a sleep closes its tabs as it begins, before its hold (the
+            // cell's): a use heard during it was sent before, and is in
+            // its save; it holds nothing up, nor cancels it
+            me.tab_used(now_ms)
+            if (phase is .Starting { .. } | .Awake { .. }) {
+                me.hold(now_ms + fragment.core.computer.limits.IDLE_MS)
+            }
+        }
+        (.Awake { .. }, .Worked) => {
+            me.worked(now_ms)
+            me.changed(now_ms)
+            me.hold(now_ms + fragment.core.computer.limits.IDLE_MS)
+        }
+        (_, .Worked) => {}
+        (.Starting { generation, .. } | .Awake { generation, .. }, .Sleep) => {
+            // a start that never came up was never metered: its sleep is
+            // metered from here, as a life is from its `Ready` (FIN-511)
+            if (me.phase is .Starting { .. }) {
+                me.metered_to_ms = now_ms
+            }
+            me.held_until_ms = now_ms
+            me.keepalives = 0
+            me.sleep(generation, now_ms, (true, false, false), mut step)
+        }
+        (.Sleeping { generation, since_ms, .. }, .Sleep) => {
+            // the newest ask wins: what held it is let go, as awake, so a
+            // wake or a restart asked before it starts nothing after it
+            me.held_until_ms = now_ms
+            me.phase = Phase.Sleeping { generation, since_ms, owner: true, restarting: false, owes_start: false }
+        }
+        (.Asleep { retry }, .Sleep) => {
+            // the newest ask wins, asleep as going to sleep: a start owed
+            // after its stop (a wake's, a restart's), a failed start's
+            // retry, and what held it, all let go; one always on is
+            // wanted still, and starts again, as after a sleep of it awake
+            me.held_until_ms = now_ms
+            let retry = retry.filter({ _ => me.wanted(now_ms) }).map({ move r => Retry { owed: false, ..r } })
+            me.phase = Phase.Asleep { retry }
+        }
+        (.Failed { .. }, .Sleep) => {}
+        (_, .AlwaysOn { on }) => {
+            me.always_on = on
+            if on && (me.phase is .Asleep { .. }) {
+                me.start(now_ms, mut step)
+            }
+        }
+        (.Asleep { retry: .Some(retry) }, .Alarm) => {
+            if now_ms >= retry.at_ms {
+                if retry.owed || me.wanted(now_ms) {
+                    me.start(now_ms, mut step)
+                } else {
+                    me.phase = Phase.ASLEEP
+                }
+            }
+        }
+        (.Asleep { retry: .None }, .Alarm) => {}
+        (.Starting { generation, since_ms, .. }, .Alarm) => {
+            if now_ms >= since_ms + fragment.core.computer.limits.START_DEADLINE_MS {
+                me.failed("start $generation was not ready within ${fragment.core.computer.limits.START_DEADLINE_MS / 1000}s", now_ms)
+            }
+        }
+        (.Awake { generation, .. }, .Alarm) => {
+            me.meter(now_ms, mut step)
+            if (me.idle_at_ms() is .Some(idle) && now_ms >= idle) {
+                // a sleep saves: any save that was due, or under way (its
+                // step lost with an isolate), is the sleep's own
+                me.sleep(generation, now_ms, (false, false, false), mut step)
+            } else if me.saving is .Some(s) {
+                if now_ms >= s.deadline_ms() {
+                    me.overdue(generation, s, now_ms, rules, mut step)
+                }
+            } else if !me.disk {
+                let settled = me.keepalives == 0 && (me.save_due_ms is .Some(due) && now_ms >= due)
+                let busy = (me.busy_save_due_ms() is .Some(due) && now_ms >= due)
+                if settled || busy {
+                    me.hold_for_save(generation, now_ms, mut step)
+                }
+            } else if (me.export_due_ms is .Some(due) && now_ms >= due) {
+                me.hold_for_save(generation, now_ms, mut step)
+            }
+        }
+        (.Sleeping { generation, since_ms, .. }, .Alarm) => {
+            let s = (me.saving ?? fragment.core.computer.lifecycle.saving.Saving.Stop { since_ms, saved: false })
+            if now_ms >= s.deadline_ms() {
+                me.overdue(generation, s, now_ms, rules, mut step)
+            } else if (me.saving is .Some(.Stop { .. })) {
+                step.actions.push(fragment.core.computer.lifecycle.event.Action.Look { generation })
+            }
+        }
+        (.Failed { .. }, .Alarm) => {}
+    }
+    // an awake hold is its start's, while awake, until its end, its
+    // agent reminded before it
+    me.awake_kept(now_ms)
+    me.awake_reminds(now_ms, mut step)
+    // an export's ask is for a computer that runs: one whose start
+    // failed, or whose life ended, has none (its export asks again)
+    if me.running().is_none() {
+        me.export_due_ms = .None
+    }
+    step.alarm_ms = me.next_alarm().map({ move at => match me.saving {
+        // a stop under way is looked at every `STOP_LOOK_MS` up to its
+        // deadline: a new isolate's look finds one its isolate lost
+        .Some(.Stop { since_ms, .. }) => std.num.min(at, since_ms + ((now_ms - since_ms) / fragment.core.computer.limits.STOP_LOOK_MS + 1) * fragment.core.computer.limits.STOP_LOOK_MS),
+        _ => at,
+    }
+    })
+    me.assert_valid()
+    step
+}
+
+/// Whether its save is at its hold (`Saving.Hold`).
+priv fn Lifecycle.holding(me: Lifecycle) -> bool {
+    me.saving is .Some(.Hold { .. })
+}
+
+/// Whether its sleep is at its stop (`Saving.Stop`).
+priv fn Lifecycle.stopping(me: Lifecycle) -> bool {
+    me.saving is .Some(.Stop { .. })
+}
+
+/// Whether the save under way is save `seq` (past its hold).
+priv fn Lifecycle.saves(me: Lifecycle, seq: u64) -> bool {
+    me.saving is .Some(.Save { seq: s, .. }) && s == seq
+}
+
+/// Whether a save's failure `seq` answers the save under way: its own
+/// number, or 0 from its hold (which found no container to save).
+pub fn Lifecycle.answers(me: Lifecycle, seq: u64) -> bool {
+    match me.saving {
+        .Some(.Save { seq: s, .. }) => s == seq,
+        .Some(.Hold { .. }) => seq == 0,
+        .Some(.Stop { .. }) | .None => false,
+    }
+}
+
+pub fn Lifecycle.assert_valid(me: Lifecycle) {
+    match me.phase {
+        .Starting { generation, .. } | .Awake { generation, .. } | .Sleeping { generation, .. } => {
+            assert generation == me.generation // the running phase is the last start's
+        }
+        .Asleep { .. } | .Failed { .. } => {}
+    }
+    if me.phase is .Sleeping { owner, restarting: true, owes_start, .. } {
+        assert owner && owes_start // a restart is its owner's sleep, a start after it
+    }
+    assert me.failures <= fragment.core.computer.limits.STARTS_FAILED_MAX // failures stop counting at the limit
+    if me.ready {
+        assert (me.phase is .Awake { .. } | .Sleeping { .. }) // only a start that came up, and is not gone, is ready
+    }
+    match me.saving {
+        .Some(.Stop { .. }) => { assert (me.phase is .Sleeping { .. }) }
+        .Some(_) => { assert (me.phase is .Awake { .. } | .Sleeping { .. }) }
+        .None => {}
+    }
+    if me.save_due_ms.is_some() || me.busy_since_ms.is_some() {
+        assert (me.phase is .Awake { .. }) // only an awake computer has a save due
+    }
+    if me.unsaved_since_ms.is_some() {
+        assert (me.phase is .Awake { .. } | .Sleeping { .. }) // a failed save keeps a running container
+    }
+    assert me.restore_fallbacks.to_u64() <= fragment.core.computer.limits.SAVES_KEPT // each fallback is to an older save
+    // a free window is its unsaved window's (one stored before windows
+    // were free has none: its time is metered as it was), or a disk's
+    // stop's, its final flush awaited (FIN-783)
+    if me.unmetered is .Some((from, to)) {
+        let disks_stop = me.disk && (me.saving is .Some(.Stop { .. }))
+        assert disks_stop || (me.unsaved_since_ms is .Some(since) && from <= since) // the free window opens with the unsaved one, at the start of the try that failed, or with a disk's stop
+        assert from <= to // a window runs forward
+    }
+    // (a lifecycle stored before `failing` was kept may count failures
+    // with none told: its next failure tells it)
+    if me.failing.is_some() {
+        assert me.save_failures > 0 // a run of failed saves counts one at least
+        assert (me.phase is .Awake { .. } | .Sleeping { .. }) // only a running container's saves fail
+    }
+}

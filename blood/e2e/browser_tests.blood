@@ -1,0 +1,146 @@
+namespace fragment.e2e.browser
+
+/// Over https a host cookie is set as the cell sets it there (`__Host-`,
+/// Secure, the host's root); over http, and any other cookie, as named.
+test "a cookie is set as its host names it" {
+    let c = cookie("https://e2e.finite.place/", "fragment_session", "s")
+    assert (js.at(c, "name").as_str(), js.at(c, "secure").as_bool(), js.at(c, "path").as_str()) == (.Some("__Host-fragment_session"), .Some(true), .Some("/"))
+    let c = cookie("http://127.0.0.1:8790/", "fragment_session", "s")
+    assert js.at(c, "name").as_str() == .Some("fragment_session") && c.get_view("secure").is_none()
+    let c = cookie("https://e2e.finite.place/", "theme", "dark")
+    assert js.at(c, "name").as_str() == .Some("theme") && c.get_view("secure").is_none()
+}
+
+priv fn written_port(dir: str, text: str) -> Option<u16> needs { e2e.All } {
+    base.sure((try files.write_text(paths.join(dir, "DevToolsActivePort"), text)), "the file is written")
+    devtools_port(dir)
+}
+
+/// Chrome's own port is read from its profile once it has written it
+/// whole: the port, then its browser's path. A file not there yet, one
+/// line of it, a port 0 or no number, and another path are none.
+test "chromes port is read from its profile" {
+    provide { e2e.Host } {
+        let dir = paths.join(os.temp_dir(), "e2e-devtools-port-${fragment.devstack.random_hex(4)}")
+        files.create_dir_all(dir)?
+        assert devtools_port(dir) == .None // not written yet
+        assert written_port(dir, "40123\n/devtools/browser/0e1f-a2b3") == .Some(40123)
+        assert written_port(dir, "40123\n/devtools/browser/0e1f-a2b3\n") == .Some(40123)
+        for half in ["40123", "40123\n", "0\n/devtools/browser/0e1f", "port\n/devtools/browser/0e1f", "40123\n/devtools/page/0e1f"] {
+            assert written_port(dir, half) == .None // {half:?}
+        }
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// A process's stat is read from its last `)`, whatever its name
+/// holds; its reaped children's time and faults count as its own.
+test "a process is read from its stat" {
+    let stat = "8114 (chrome (main) x) S 8000 8114 8000 0 -1 4194560 100 20 3 4 50 7 2 1 20 0 30 0 99 1 2 3\n"
+    let p = base.must(Process.parse(stat), "a stat")
+    assert p == Process { pid: 8114, ppid: 8000, name: "chrome (main) x", state: letter("S"), ticks: 60, faults: 120, reads: 7 }
+    for bad in ["", "8114 chrome S 8000", "8114 (chrome) S", "x (chrome) S 8000 1 1 0 -1 0 1 1 1 1 1 1 1 1"] {
+        assert Process.parse(bad) == .None // {bad:?}
+    }
+}
+
+priv fn letter(s: str) -> std.text.Char { base.must(seq.first(seq.chars(s)), "a letter") }
+
+priv fn p(pid: u32, ppid: u32) -> Process {
+    Process { pid, ppid, name: "p$pid", state: letter("S"), ticks: pid.to_u64(), faults: 1, reads: 0 }
+}
+
+/// A tree is its root and every process under it, however deep, and
+/// nothing beside it; a root that is gone is none.
+test "a tree is its root and all under it" {
+
+    // 10 → 11 → 13 → 14, 10 → 12; 20 → 21 beside it; 1 above it
+    let all: Vec<Process> = [p(14, 13), p(1, 0), p(11, 10), p(21, 20), p(10, 1), p(13, 11), p(12, 10), p(20, 1)]
+    let tree = base.must(Tree.of(10, all.clone()), "its tree")
+    let pids: Vec<u32> = seq.map(tree.v0, { p => p.pid })
+    pids.sort()
+    assert pids == [10, 11, 12, 13, 14]
+    assert tree.work() == Work { processes: 5, ticks: 60, faults: 5, reads: 0 }
+    assert Tree.of(99, all.clone()).is_none()
+}
+
+/// Read from `/proc`, a process's tree holds the children it started,
+/// and a process at work (a shell's busy loop) shows its main thread's
+/// CPU time growing; a stopped one's stays as it was.
+test "a working thread shows its work" {
+    provide { e2e.Host } {
+        if e2e.on_macos() { return } // Rust's is Linux's alone: `/proc`
+        let child = proc.Command.new("sh").args(["-c", "while :; do :; done"]).spawn()?
+        let pid = child.id()
+        defer killed(child)
+        assert base.must(Tree.read(os.pid()), "ours").v0.any({ p => p.pid == pid }) // ours holds the child
+        let before = main_thread_of(pid)
+        let t0 = clock.now()
+        while main_thread_of(pid).ticks == before.ticks {
+            assert e2e.since(t0) < os.secs(10) // a busy loop's CPU time never grew
+        }
+        assert proc.Command.new("kill").args(["-STOP", "$pid"]).status()?.success() // the shell stops
+        while main_thread_of(pid).state != letter("T") {}
+        let stopped = main_thread_of(pid)
+        let still = main_thread_of(pid)
+        assert (still.ticks, still.faults) == (stopped.ticks, stopped.faults) // a stopped thread does nothing
+    }
+}
+
+/// Rust's `Killed`, dropped at the test's end.
+priv fn killed(child: proc.Child) needs { e2e.All } {
+    let gone = child
+    let _ = try gone.kill()
+    let _ = try gone.wait()
+}
+
+priv fn main_thread_of(pid: u32) -> Process needs { e2e.All } {
+    base.must(Process.read("/proc/$pid/task/$pid/stat"), "its main thread")
+}
+
+priv fn launched(scratch: str) -> Browser needs { e2e.All } {
+    base.must(base.sure((try Browser.launch(scratch)), "a launch"), "a Chrome here")
+}
+
+/// Chromes started together each answer on the port each picked and
+/// wrote, never another's. By hand, with a Chrome:
+/// `cargo test -p fragment-e2e chromes_started_together -- --ignored`.
+@tag("tools")
+test "chromes started together each answer on their own port" {
+    provide { e2e.Host } {
+        let scratch = paths.join(os.temp_dir(), "e2e-chromes-${fragment.devstack.random_hex(4)}")
+        files.create_dir_all(scratch)?
+        let started: Vec<Browser> = scope {
+            let one = fork { launched(scratch) }
+            let two = fork { launched(scratch) }
+            let three = fork { launched(scratch) }
+            let four = fork { launched(scratch) }
+            [std.tasks.Task.join_ok(move one), std.tasks.Task.join_ok(move two), std.tasks.Task.join_ok(move three), std.tasks.Task.join_ok(move four)]
+        }
+        let ports: Vec<u16> = []
+        for b in started { ports.push(base.must(devtools_port(b.chrome[0].profile), "its port")) }
+        let many = started.len()
+        for b in move started { b.end() }
+        assert sorted.Set.of(ports).len() == many // each its own port: {ports:?}
+        let _ = try files.remove_dir_all(scratch)
+    }
+}
+
+/// A message serde_json reads is read as it is; one holding a body's
+/// bytes as lone surrogates is read with U+FFFD in their place, every
+/// other escape (an escaped backslash before `ud800` among them) kept;
+/// one that is no JSON is still refused.
+test "a message with a bodys bytes is read" {
+    provide { e2e.Host } {
+        let plain = r#"{"id":3,"result":{"s":"a\"b\\c\u00e9"}}"#
+        assert message(plain)? == js.parse(plain)?
+        let paused = r#"{"method":"Fetch.requestPaused","params":{"requestId":"interception-job-1.0","request":{"postData":"\u0089PNG\ud800\udc00x\udfff","url":"http://x/icon"}}}"#
+        assert (try js.parse(paused)).is_err() // serde_json refuses a lone surrogate
+        let v = message(paused)?
+        assert js.at(js.at(v, "params"), "requestId") == js.of("interception-job-1.0")
+        assert js.at(js.at(js.at(v, "params"), "request"), "postData") == js.of("\u{89}PNG\u{fffd}\u{fffd}x\u{fffd}")
+        let escaped = r#"{"a":"\\ud800","b":"\udc00"}"#
+        assert js.of(message(escaped)?) == js.obj([("a", js.text("\\ud800")), ("b", js.text("\u{fffd}"))])
+        assert (try message(r#"{"id":"#)).is_err()
+    }
+}

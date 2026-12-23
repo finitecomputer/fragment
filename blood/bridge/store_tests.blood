@@ -1,0 +1,685 @@
+/// The state on disk (store.rs): what a step writes, what a crash at each
+/// action on disk leaves, what a save's copy holds, and what an older
+/// bridge reads.
+namespace fragment.bridge.store
+
+priv const PAUL: str = "npub1paul"
+
+// The state's two files as a copy found them (none: not there).
+pub struct Files { pub snapshot: Option<Vec<u8>>, pub log: Option<Vec<u8>> }
+
+priv fn taken(d: str) -> Files needs { bridge.All } {
+    Files { snapshot: (try files.read(paths.join(d, SNAPSHOT))).ok(), log: (try files.read(paths.join(d, LOG))).ok() }
+}
+
+/// How long the log on disk is.
+priv fn log_len(d: str) -> u64 needs { bridge.All } {
+    base.sure((try files.metadata(paths.join(d, LOG))), "a log").len
+}
+
+/// A fresh directory for one test's state.
+priv fn dir(name: str) -> str needs { bridge.All } {
+    let d = paths.join(os.temp_dir(), "bridge-store-${os.pid()}-$name-${bridge.unique()}")
+    let _ = (try files.remove_dir_all(d))
+    d
+}
+
+/// A queued turn of `agent`'s in `fragment`, caused by `chat` record `seq`.
+priv fn turn(agent: str, frag: str, seq: u64, order: u64, text: str) -> fragment.bridge.engine.Turn {
+    base.sure((try js.read<fragment.bridge.engine.Turn>(js.obj([
+        ("id", js.of(fragment.bridge.records.turn_id(agent, frag, fragment.bridge.records.CHAT, seq))),
+        ("agent", js.of(agent)),
+        ("fragment", js.of(frag)),
+        ("cause", js.obj([("fragment", js.of(frag)), ("channel", js.of(fragment.bridge.records.CHAT)), ("seq", js.of(seq))])),
+        ("asker", js.of(PAUL)),
+        ("asker_name", js.text("Paul")),
+        ("text", js.of(text)),
+        ("attachments", js.list([])),
+        ("routine", js.yes(false)),
+        ("hop", js.of(0i64)),
+        ("order", js.of(order)),
+        ("phase", js.text("queued")),
+        ("last_ms", js.of(0i64)),
+        ("steps", js.of(0i64)),
+        ("replies", js.of(0i64)),
+        ("last_part", js.of(0i64)),
+        ("prompts", js.list([])),
+        ("stop_requested", js.yes(false)),
+        ("owed", js.list([])),
+    ]))), "a turn")
+}
+
+/// A computer's state: `agents` agents, each following `fragments` chats
+/// (`chat` and `work`), at `seq`; none of their turns open.
+priv fn computer(agents: u64, fragments: u64, seq: u64) -> fragment.bridge.engine.State {
+    let s = fragment.bridge.engine.State.default()
+    for a in 0..agents {
+        for f in 0..fragments {
+            for channel in [fragment.bridge.records.CHAT, fragment.bridge.records.WORK] {
+                s.cursors.insert(fragment.bridge.engine.cursor_key("agent$a--k3x9", "chat$f--k3x9", channel), seq)
+            }
+        }
+    }
+    s
+}
+
+/// `s` once `agent` read `chat` record `seq` in `fragment`, a turn of it
+/// admitted.
+priv fn admitted(s: fragment.bridge.engine.State, agent: str, frag: str, seq: u64, text: str) -> fragment.bridge.engine.State {
+    let s = s.clone()
+    s.cursors.insert(fragment.bridge.engine.cursor_key(agent, frag, fragment.bridge.records.CHAT), seq)
+    s.admitted += 1
+    let t = turn(agent, frag, seq, s.admitted, text)
+    s.turns.insert(t.id.clone(), t)
+    s
+}
+
+/// What an older bridge (before the log) reads: `state.json` alone, as its
+/// `load` did.
+priv fn older_bridge_reads(dir: str) -> fragment.bridge.engine.State needs { bridge.All } {
+    let bytes = base.sure((try files.read(paths.join(dir, SNAPSHOT))), "a snapshot")
+    let value: std.json.Value = base.sure((try std.json.decode_bytes<std.json.Value>(bytes)), "JSON")
+    let version = base.must(js.at(value, "version").as_u64(), "a version")
+    assert fragment.bridge.engine.STATE_VERSIONS.any({ v => v.to_u64() == version }) // a format it reads: {version}
+    let state: fragment.bridge.engine.State = base.sure((try js.read<fragment.bridge.engine.State>(value)), "a state")
+    base.sure((try fragment.bridge.engine.check(state)), "whole")
+    state
+}
+
+priv fn open(dir: str) -> Store needs { bridge.All } {
+    let (store, _) = base.sure((try Store.open(dir, Gate.new(false))), "opens")
+    store
+}
+
+/// What `dir`'s state reads as, opened (and written whole) and let go.
+priv fn reopened(dir: str) -> fragment.bridge.engine.State needs { bridge.All } {
+    let (store, state) = base.sure((try Store.open(dir, Gate.new(false))), "opens")
+    store.free()
+    state
+}
+
+priv fn log_lines(dir: str) -> u64 needs { bridge.All } {
+    base.sure((try files.read(paths.join(dir, LOG))), "a log").filter({ b => b == '\n' }).len()
+}
+
+/// The steps of a conversation on a computer of 3 agents in 20 chats each:
+/// each record read, a turn admitted, run and ended, a helper.
+priv fn conversation() -> Vec<fragment.bridge.engine.State> {
+    let s0 = computer(3, 20, 4)
+    let s1 = admitted(s0, "agent0--k3x9", "chat0--k3x9", 5, "What's on today?")
+    let id = fragment.bridge.records.turn_id("agent0--k3x9", "chat0--k3x9", fragment.bridge.records.CHAT, 5)
+    let s2 = s1.clone()
+    let t = s2.turns.held(id, "its turn")
+    t[0].1.phase = fragment.bridge.engine.Phase.Running
+    t[0].1.steps = 1
+    let spot = s2.cursors.held(fragment.bridge.engine.cursor_key("agent0--k3x9", "chat0--k3x9", fragment.bridge.records.WORK), "a cursor")
+    spot[0].1 = 6
+    let s3 = s2.clone()
+    s3.children.push(fragment.bridge.engine.Helper { agent: "agent0--k3x9", fragment: "chat0--k3x9", turn: id.clone(), child: "0123456789abcdef01234567", goal: "look it up", since: 1 })
+    s3.agent_turns.insert("chat0--k3x9", [10, 20])
+    s3.said += 1
+    let s4 = s3.clone()
+    let spot = s4.turns.held(id, "its turn")
+    spot[0].1.replies = 1
+    let spot = s4.cursors.held(fragment.bridge.engine.cursor_key("agent1--k3x9", "chat3--k3x9", fragment.bridge.records.CHAT), "a cursor")
+    spot[0].1 = 9
+    let s5 = s4.clone()
+    s5.children.clear()
+    s5.turns.remove(id)
+    s5.version = 2
+    s5.boot += 1
+    s5.agent_turns.clear()
+    s5.cursors.remove(fragment.bridge.engine.cursor_key("agent2--k3x9", "chat19--k3x9", fragment.bridge.records.WORK))
+    [s0, s1, s2, s3, s4, s5]
+}
+
+/// Goal: a step writes what it changed, appended to the log, and never the
+/// snapshot; each reads back. The measure (F14): a record read, before
+/// the log, wrote the whole state (here a computer of 3 agents in 20
+/// chats, its cursors only) and synced twice; now one line and one sync.
+test "a step appends only what it changed" {
+    provide { bridge.Host } {
+        let d = dir("appends")
+        let s0 = computer(3, 20, 4)
+        let (store, read) = Store.open(d, Gate.new(false))?
+        defer store.free()
+        assert read == fragment.bridge.engine.State.default() // nothing written yet
+        base.sure((try store.write(s0)), "written")
+        let snapshot = files.read(paths.join(d, SNAPSHOT))?
+        let log = log_len(d)
+        // a record read: its cursor
+        let s1 = s0.clone()
+        let spot = s1.cursors.held(fragment.bridge.engine.cursor_key("agent1--k3x9", "chat7--k3x9", fragment.bridge.records.CHAT), "a cursor")
+        spot[0].1 = 5
+        base.sure((try store.write(s1)), "written")
+        let line = log_len(d) - log
+        let whole = js.bytes_of(s1).len()
+        os.warn("a record read: $line bytes appended, one sync (before: $whole bytes written whole, two syncs)")
+        assert line < 100 // one cursor's line: {line} bytes
+        assert whole > 50 * line // not the state: {whole} bytes whole
+        assert files.read(paths.join(d, SNAPSHOT))? == snapshot // the snapshot untouched
+        assert load(d)? == s1
+        // nothing changed: nothing written
+        base.sure((try store.write(s1)), "written")
+        assert log_len(d) == log + line
+        let _ = (try files.remove_dir_all(d))
+    }
+}
+
+/// Valid: every field of the state, set, changed and removed, reads back
+/// after each step, and again once opened (written whole).
+test "every change reads back" {
+    provide { bridge.Host } {
+        let d = dir("every")
+        let store = open(d)
+        defer store.free()
+        let steps = conversation()
+        for i in 0..steps.len() { let s = steps[i];
+            base.sure((try store.write(s)), "written")
+            assert load(d)? == s // step {i}
+        }
+        assert log_lines(d) == 1 + steps.len() // its first line, then one per step
+        let read = reopened(d)
+        assert read == base.must(seq.last(steps), "it is there")
+        assert older_bridge_reads(d) == read // opened, it is whole in the snapshot
+        assert log_lines(d) == 1 // and the log is empty
+        let _ = (try files.remove_dir_all(d))
+    }
+}
+
+/// Restart: a crash at each action on disk (an append's write and sync, a
+/// compaction's writes, renames and syncs) leaves the state as of the step
+/// before or the step written, never another; and the next start opens
+/// it and goes on, as a crash did when the state was written whole.
+test "a crash at each disk action leaves a state written" {
+    provide { bridge.Host } {
+        let steps = conversation()
+        for whole in [false, true] {
+            let crashed = 0u64
+            for fuel in 0..1000u32 {
+                let d = dir("crash")
+                if !crashes(d, steps, whole, fuel) {
+                    let _ = (try files.remove_dir_all(d))
+                    break
+                }
+                crashed += 1
+                // the next life opens it, and its steps are written
+                let next = open(d)
+                defer next.free()
+                base.sure((try next.write(steps[5])), "written")
+                assert load(d)? == steps[5]
+                let _ = (try files.remove_dir_all(d))
+            }
+            assert crashed == (if whole { 3 } else { 2 }) // each action crashed once
+        }
+        // and a crash as a start writes the state whole
+        for fuel in 0..6u32 {
+            let d = dir("crash-open")
+            written(d, steps)
+            let state = load(d)?
+            let store = Store { dir: d.clone(), last: state.clone(), log: .None, log_bytes: 0, snapshot_bytes: 0, log_steps: true, gate: Gate.new(false), fuel: .Some(fuel) }
+            defer store.free()
+            assert (try store.compact(state)).is_err() // crashed at {fuel}
+            assert load(d)? == state // a start's crash at action {fuel} loses nothing
+            let _ = (try files.remove_dir_all(d))
+        }
+    }
+}
+
+/// A store of `dir` that wrote each of `steps`, let go.
+priv fn written(dir: str, steps: [fragment.bridge.engine.State]) needs { bridge.All } {
+    let store = open(dir)
+    defer store.free()
+    for s in steps {
+        base.sure((try store.write(s)), "written")
+    }
+}
+
+/// The step from `steps[3]` to `steps[4]`, crashed at the disk action
+/// `fuel` (held first, when `whole`), then written again; false when it
+/// took fewer actions than that.
+priv fn crashes(d: str, steps: [fragment.bridge.engine.State], whole: bool, fuel: u32) -> bool needs { bridge.All } {
+    let (before, after) = (steps[3].clone(), steps[4].clone())
+    let store = open(d)
+    for s in steps[..4] {
+        base.sure((try store.write(s)), "written")
+    }
+    // held: its first write (as the hold comes) whole with an empty
+    // log, then the step's, the snapshot alone
+    store.gate.set_holding(whole)
+    base.sure((try store.settle()), "settles")
+    store.fuel = .Some(fuel)
+    let r = try store.write(after)
+    let crashed = r.is_err()
+    let read = base.sure((try load(d)), "reads")
+    if r is .Err(e) && !(e is .Disk(_)) {
+        base.broken<()>("$e")
+    }
+    let again = after.clone()
+    if crashed {
+        // the same step written again, by a store that failed it, lands
+        store.fuel = .None
+        base.sure((try store.write(after)), "written again")
+        again = base.sure((try load(d)), "reads")
+    }
+    store.free()
+    assert read == after || (crashed && read == before) // written, or crashed on one side of it
+    assert again == after // a step that failed at action {fuel} (whole: {whole}) is written when asked again
+    crashed
+}
+
+/// Restart: a crash mid-append tears the log's last line, at any byte, or
+/// leaves zeros past it (a size the disk kept without its data): the log is
+/// read up to it, the step before.
+test "a torn last line is read up to" {
+    provide { bridge.Host } {
+        let d = dir("torn")
+        let steps = conversation()
+        written(d, steps)
+        let log = files.read(paths.join(d, LOG))?
+        let last = 0u64
+        for i in 0..log.len() - 1 {
+            if log[i] == '\n' { last = i + 1 }
+        }
+        let before = steps[steps.len() - 2]
+        for cut in last..log.len() {
+            files.write(paths.join(d, LOG), log[..cut])?
+            assert load(d)? == before // cut at byte {cut} of {}
+        }
+        let zeros = log[..last].to_vec()
+        zeros.append_cloned(seq.repeat(0u8, 300))
+        files.write(paths.join(d, LOG), zeros)?
+        assert load(d)? == before // zeros past the last whole line
+        // a byte of the last line changed: its checksum fails
+        let flipped = log.clone()
+        flipped[last + 20] ^= 0x01
+        files.write(paths.join(d, LOG), flipped)?
+        assert load(d)? == before // a line whose checksum fails ends the log
+        // and the next start goes on from it, the torn line dropped
+        files.write(paths.join(d, LOG), log[..log.len() - 3])?
+        let next = open(d)
+        defer next.free()
+        assert log_lines(d) == 1 // written whole: the torn line gone
+        base.sure((try next.write(steps[1])), "written")
+        assert load(d)? == steps[1]
+        let _ = (try files.remove_dir_all(d))
+    }
+}
+
+/// Goal (a save's copy): the platform copies `/data` file by file, so a
+/// save may hold the snapshot as of one action and the log as of another.
+/// Every such pair, across a compaction and the appends around it, reads
+/// as a state the bridge wrote: never a log made to a snapshot it does not
+/// follow.
+test "any copy a save takes reads as a state written" {
+    provide { bridge.Host } {
+        let steps = conversation()
+        // the files after each action: appends, a compaction (held), appends
+        let copies: Vec<Files> = []
+        for fuel in 0..1000u32 {
+            let d = dir("copies")
+            let ran = try run_out(d, steps, fuel)
+            copies.push(taken(d))
+            let _ = (try files.remove_dir_all(d))
+            if ran.is_ok() {
+                break
+            }
+        }
+        assert copies.len() > 10 // {} moments
+        let written = seq.joined<fragment.bridge.engine.State>([fragment.bridge.engine.State.default()], steps)
+        for i in 0..copies.len() {
+            for j in 0..copies.len() {
+                let d = dir("copy")
+                files.create_dir_all(d)?
+                if copies[i].snapshot is .Some(s) {
+                    files.write(paths.join(d, SNAPSHOT), s)?
+                }
+                if copies[j].log is .Some(l) {
+                    files.write(paths.join(d, LOG), l)?
+                }
+                let read = load(d)?
+                assert seq.has(written, read) // the snapshot after action {i} and the log after action {j}: {read:?}
+                let _ = (try files.remove_dir_all(d))
+            }
+        }
+    }
+}
+
+/// Appends, a compaction (held), appends, crashed after `fuel` actions.
+priv fn run_out(d: str, steps: [fragment.bridge.engine.State], fuel: u32) needs { bridge.All } fails { fragment.bridge.driver.BridgeError } {
+    let store = open(d)
+    defer store.free()
+    store.fuel = .Some(fuel)
+    store.write(steps[0])?
+    store.write(steps[1])?
+    store.write(steps[2])?
+    store.gate.set_holding(true)
+    store.write(steps[3])?
+    store.gate.set_holding(false)
+    store.write(steps[4])?
+    store.write(steps[5])?
+}
+
+/// Goal (a rollback): under a hold the state is written whole into the
+/// snapshot before the hold is answered, and so is every write while held
+/// (the snapshot alone, two syncs, as before the log: the log, naming an
+/// earlier snapshot, is read as none), so a save holds the state whole in
+/// `state.json`, which is all an older bridge (before the log) reads. No
+/// write while held says the log holds a change, even one cut short, so a
+/// busy turn never keeps the answer back. Once the hold goes, the first
+/// write is whole with a fresh log, and steps append after it.
+test "held the snapshot holds the state whole" {
+    provide { bridge.Host } {
+        let d = dir("held")
+        let gate = Gate.new(false)
+        defer gate.free()
+        let (store, _) = Store.open(d, gate.share())?
+        defer store.free()
+        let steps = conversation()
+        base.sure((try store.write(steps[0])), "written")
+        base.sure((try store.write(steps[1])), "written")
+        base.sure((try store.settle()), "settles")
+        assert gate.has_logged() // not held: the log keeps its steps
+        assert older_bridge_reads(d) != steps[1] // an older bridge would read less
+        gate.set_holding(true)
+        base.sure((try store.settle()), "settles")
+        assert !gate.has_logged() // held: the hold may be answered
+        assert older_bridge_reads(d) == steps[1] // held: whole in the snapshot
+        let log = files.read(paths.join(d, LOG))?
+        for s in steps[2..4] {
+            base.sure((try store.write(s)), "written")
+            assert older_bridge_reads(d) == s // every write while held is whole
+            assert load(d)? == s // and the log read as none
+            assert files.read(paths.join(d, LOG))? == log // the log untouched while held
+            assert !gate.has_logged()
+        }
+        // a held write cut short: still never said to be in the log
+        store.fuel = .Some(0)
+        assert (try store.write(steps[4])).is_err()
+        assert !gate.has_logged() // a held write never holds the answer back
+        store.fuel = .None
+        gate.set_holding(false)
+        base.sure((try store.write(steps[4])), "written")
+        assert log_lines(d) == 1 // the hold gone, written whole with a fresh log
+        assert older_bridge_reads(d) == steps[4]
+        base.sure((try store.write(steps[5])), "written")
+        assert log_lines(d) == 2 // then appended
+        assert load(d)? == steps[5]
+        let _ = (try files.remove_dir_all(d))
+    }
+}
+
+/// Goal (a save under the hold): the platform copies `state.json` and
+/// `state.log` once the hold is answered, at moments of its own. A log's
+/// steps follow the snapshot it names; held, the state may change back to
+/// that very snapshot's bytes (a helper started before the hold, another
+/// during it, both gone). No copy taken after the answer may then read the
+/// old steps over it: every pair reads as a state written since the answer.
+/// So the first write held is whole with an empty log, before the answer,
+/// and a crash at each of its actions leaves the step before or this one.
+test "a save under a hold reads no older than its answer" {
+    provide { bridge.Host } {
+        let first = computer(1, 1, 3)
+        let x = first.clone()
+        x.children.push(helper("0123456789abcdef01234567"))
+        let y = first.clone()
+        y.children.push(helper("76543210fedcba9876543210"))
+        // the files after each action from the answer on: the hold comes as
+        // y is written (its first held write), is answered, then the state
+        // goes back to the snapshot's bytes
+        let copies: Vec<Files> = []
+        let answered: Option<Files> = .None
+        for fuel in 0..1000u32 {
+            let d = dir("save-held")
+            files.create_dir_all(d)?
+            files.write(paths.join(d, SNAPSHOT), js.bytes_of(first))?
+            let (at_answer, back) = held_since(d, first, x, y, fuel)
+            let .Some(at_answer) = at_answer else {
+                let read = load(d)?
+                assert read == x || read == y // a crash at the first held write's action {fuel} leaves the step before or this one: {read:?}
+                let _ = (try files.remove_dir_all(d))
+                continue
+            }
+            if answered.is_none() {
+                answered = .Some(at_answer.clone())
+            }
+            copies.push(taken(d))
+            let _ = (try files.remove_dir_all(d))
+            if back {
+                break
+            }
+        }
+        base.sure((try copies.insert(0, base.must(answered, "answered"))), "room")
+        let since = [y.clone(), first.clone()]
+        for i in 0..copies.len() {
+            for j in 0..copies.len() {
+                let d = dir("save-copy")
+                files.create_dir_all(d)?
+                files.write(paths.join(d, SNAPSHOT), copies[i].snapshot ?? base.broken("a snapshot"))?
+                files.write(paths.join(d, LOG), copies[j].log ?? base.broken("a log"))?
+                let read = load(d)?
+                assert seq.has(since, read) // the snapshot after action {i} and the log after action {j} of the hold read as a state from before its answer: {read:?}
+                let _ = (try files.remove_dir_all(d))
+            }
+        }
+    }
+}
+
+priv fn helper(child: str) -> fragment.bridge.engine.Helper {
+    fragment.bridge.engine.Helper { agent: "agent0--k3x9", fragment: "chat0--k3x9", turn: fragment.bridge.records.turn_id("agent0--k3x9", "chat0--k3x9", fragment.bridge.records.CHAT, 3), child: child.clone(), goal: "g", since: 1 }
+}
+
+/// A helper starts (`x`, appended), the hold comes, `y` is written with
+/// `fuel` disk actions left and answered: the files then (none: the write
+/// crashed); then the state goes back to `first`, and whether that was
+/// written.
+priv fn held_since(d: str, first: fragment.bridge.engine.State, x: fragment.bridge.engine.State, y: fragment.bridge.engine.State, fuel: u32) -> (Option<Files>, bool) needs { bridge.All } {
+    let (store, _) = base.sure((try Store.open(d, Gate.new(false))), "opens")
+    base.sure((try store.write(x)), "a helper starts: appended")
+    store.gate.set_holding(true)
+    store.fuel = .Some(fuel)
+    let wrote = (try store.write(y)).is_ok()
+    let logged = store.gate.has_logged()
+    let answered: Option<Files> = if wrote { .Some(taken(d)) } else { .None }
+    let back = wrote && (try store.write(first)).is_ok()
+    store.free()
+    assert !(wrote && logged) // answered once written
+    (answered, back)
+}
+
+/// Restart: an append whose line was written and whose sync failed leaves
+/// that line on disk. Held next, the state the store counts as written goes
+/// whole into the snapshot (the same bytes the log follows): the failed
+/// step is never read over it.
+test "a failed append is never read over a held snapshot" {
+    provide { bridge.Host } {
+        let d = dir("failed-append")
+        let the_base = computer(1, 1, 3)
+        files.create_dir_all(d)?
+        files.write(paths.join(d, SNAPSHOT), js.bytes_of(the_base))?
+        let gate = Gate.new(false)
+        defer gate.free()
+        let (store, _) = Store.open(d, gate.share())?
+        defer store.free()
+        let x = the_base.clone()
+        x.said = 1
+        store.fuel = .Some(1)
+        assert (try store.write(x)).is_err() // its sync failed
+        store.fuel = .None
+        assert log_lines(d) == 2 // its line is on disk
+        gate.set_holding(true)
+        base.sure((try store.settle()), "settles")
+        assert load(d)? == the_base // the state written, not the failed step
+        let _ = (try files.remove_dir_all(d))
+    }
+}
+
+/// Upgrade: a state an older bridge wrote (no log), as it wrote it, reads;
+/// and this bridge's snapshot is in the format it wrote, byte for byte.
+test "an older bridges state reads" {
+    provide { bridge.Host } {
+        let d = dir("older")
+        files.create_dir_all(d)?
+        let id = fragment.bridge.records.turn_id("juniper--k3x9", "talk--k3x9", "chat", 3)
+        // as the bridge before the log wrote it (`driver::save`: serde_json's
+        // compact form of the state)
+        let older = "{\"version\":2,\"boot\":7,\"cursors\":{\"juniper--k3x9|juniper--k3x9|tasks\":2,\"juniper--k3x9|talk--k3x9|chat\":3,\"juniper--k3x9|talk--k3x9|work\":12},\"turns\":{\"$id\":{\"id\":\"$id\",\"agent\":\"juniper--k3x9\",\"fragment\":\"talk--k3x9\",\"cause\":{\"fragment\":\"talk--k3x9\",\"channel\":\"chat\",\"seq\":3},\"asker\":\"npub1paul\",\"asker_name\":\"Paul\",\"text\":\"hi\",\"attachments\":[],\"routine\":false,\"hop\":0,\"order\":4,\"phase\":\"queued\",\"last_ms\":0,\"steps\":0,\"replies\":0,\"last_part\":0,\"prompts\":[],\"stop_requested\":false,\"owed\":[]}},\"admitted\":4,\"said\":1}"
+        files.write_text(paths.join(d, SNAPSHOT), older)?
+        let (store, state) = Store.open(d, Gate.new(false))?
+        defer store.free()
+        assert state.boot == 7
+        assert base.must(state.turns.get(id), "a turn").text == "hi"
+        assert files.read_to_string(paths.join(d, SNAPSHOT))? == older // written again as it was
+        assert older_bridge_reads(d) == state
+        let next = state.clone()
+        next.boot += 1
+        base.sure((try store.write(next)), "written")
+        assert load(d)? == next
+        let _ = (try files.remove_dir_all(d))
+    }
+}
+
+/// Rollback and forward again: an older bridge writes `state.json` whole
+/// and leaves the log as it was; this bridge, back, reads its snapshot and
+/// not the log, which follows another one.
+test "a log an older bridge left is read as none" {
+    provide { bridge.Host } {
+        let d = dir("left")
+        let steps = conversation()
+        written(d, steps[..3])
+        // the older bridge: its own state, written whole (`driver::save`)
+        let theirs = older_bridge_reads(d)
+        theirs.boot += 1
+        files.write(paths.join(d, SNAPSHOT), js.bytes_of(theirs))?
+        assert load(d)? == theirs // its snapshot, the log set aside
+        let read = reopened(d)
+        assert read == theirs
+        let _ = (try files.remove_dir_all(d))
+    }
+}
+
+/// Invalid: a log of another format, past its bound, with a line whose
+/// checksum holds and is no change, or whose steps make the state another
+/// format, is read up to there or set aside, never refused; a snapshot
+/// that does not read still is.
+test "a log it cannot read is set aside" {
+    provide { bridge.Host } {
+        let d = dir("aside")
+        let steps = conversation()
+        written(d, steps[..2])
+        let snapshot = files.read(paths.join(d, SNAPSHOT))?
+        let log = files.read(paths.join(d, LOG))?
+        let first = base.must(log[..].find_index({ b => b == '\n' }), "a first line") + 1
+        let older = older_bridge_reads(d)
+        // another format
+        let other = frame(std.bytes.of_str("${std.json.encode(js.obj([("log", js.of(2i64)), ("snapshot", js.of(snapshot_id(snapshot)))]))}"))
+        other.append_cloned(log[first..].to_vec())
+        files.write(paths.join(d, LOG), other)?
+        assert load(d)? == older
+        // past its bound
+        let big = log.clone()
+        big.append_cloned(seq.repeat(0x78u8, fragment.bridge.limits.STATE_FILE_MAX_BYTES))
+        files.write(paths.join(d, LOG), big)?
+        assert load(d)? == older
+        // a whole line that is no change: read up to it
+        let odd = log.clone()
+        odd.append_cloned(frame(b"{\"turns\":7}"))
+        odd.append_cloned(frame(js.bytes_of(changed(steps[1], steps[2]))))
+        files.write(paths.join(d, LOG), odd)?
+        assert load(d)? == steps[1] // up to the line that is no change
+        // a step to another format: set aside, as a snapshot of one is
+        let newer = log.clone()
+        newer.append_cloned(frame(b"{\"version\":99}"))
+        files.write(paths.join(d, LOG), newer)?
+        assert load(d)? == fragment.bridge.engine.State.default()
+        // no log: the snapshot alone
+        files.remove_file(paths.join(d, LOG))?
+        assert load(d)? == older
+        // a snapshot that does not read is refused, as it was
+        files.write(paths.join(d, SNAPSHOT), b"{\"version\": 2, ")?
+        assert ((try load(d)) is .Err(.Corrupt(_)))
+        let _ = (try files.remove_dir_all(d))
+    }
+}
+
+/// Bounds: the log never passes its room, and is written whole into the
+/// snapshot as it would; a state near its bound is written whole at each
+/// step, so one past it is found at the step that passed it. Method: a
+/// turn's text of 40 KB, changed at each step (a record's cursor is ~60
+/// bytes: thousands of steps between compactions).
+test "the log stays within its room" {
+    provide { bridge.Host } {
+        let d = dir("room")
+        let store = open(d)
+        defer store.free()
+        let s = admitted(computer(2, 5, 1), "agent0--k3x9", "chat0--k3x9", 2, "")
+        let id = fragment.bridge.records.turn_id("agent0--k3x9", "chat0--k3x9", fragment.bridge.records.CHAT, 2)
+        base.sure((try store.write(s)), "written")
+        let (compactions, steps, since) = (0u64, 0u64, 0u64)
+        // bounded: one step per pass, until the log was written whole twice
+        while compactions < 2 {
+            steps += 1
+            since += 1
+            let spot = s.turns.held(id, "its turn")
+            spot[0].1.text = std.text.repeat("${base.fmt(steps, "08")}", 5_000)
+            let was = store.log_bytes
+            base.sure((try store.write(s)), "written")
+            assert store.log_bytes <= room(store.snapshot_bytes) // {} bytes past its room
+            assert log_len(d) == store.log_bytes
+            if store.log_bytes < was {
+                compactions += 1
+                assert older_bridge_reads(d) == s // written whole
+                assert since >= fragment.bridge.limits.STATE_LOG_FLOOR_BYTES / 41_000 // the log filled first: {since} steps
+                since = 0
+            }
+        }
+        assert load(d)? == s
+        assert room(fragment.bridge.limits.STATE_FILE_MAX_BYTES - 10) == 10 // near its bound, little room: written whole
+        assert room(10) == fragment.bridge.limits.STATE_LOG_FLOOR_BYTES
+        assert room(3 * 1024 * 1024) == 1024 * 1024 // the bound, not the snapshot's size
+        let _ = (try files.remove_dir_all(d))
+    }
+}
+
+/// A state a step changes by a field the store does not know would not be
+/// written: every field is named (`changed`, `apply`), and a state that
+/// differs in each reads back.
+test "each field is written" {
+    let the_base = computer(1, 1, 3)
+    let id = fragment.bridge.records.turn_id("agent0--k3x9", "chat0--k3x9", fragment.bridge.records.CHAT, 3)
+    let variants: sorted.Map<str, fragment.bridge.engine.State> = sorted.Map.new()
+    let v = the_base.clone()
+    v.boot = 9
+    variants.insert("boot", v)
+    let v = admitted(the_base, "agent0--k3x9", "chat0--k3x9", 3, "q")
+    let spot = v.turns.held(id, "a turn")
+    spot[0].1.ret = .Some(base.sure((try js.read<fragment.bridge.engine.Return>(js.obj([("agent", js.text("agent1--k3x9")), ("chat", js.text("chat0--k3x9")), ("name", js.text("Rowan"))]))), "a return"))
+    v.version = 3
+    variants.insert("version", v)
+    let v = the_base.clone()
+    v.said = 4
+    variants.insert("said", v)
+    let v = the_base.clone()
+    v.admitted = 4
+    variants.insert("admitted", v)
+    let v = the_base.clone()
+    v.agent_turns.insert("chat0--k3x9", [1])
+    variants.insert("agent_turns", v)
+    variants.insert("turns", admitted(the_base, "agent0--k3x9", "chat0--k3x9", 3, "q"))
+    let v = the_base.clone()
+    v.cursors.insert("x|y|chat", 1)
+    variants.insert("cursors", v)
+    let v = the_base.clone()
+    v.children.push(fragment.bridge.engine.Helper { agent: "agent0--k3x9", fragment: "chat0--k3x9", turn: id.clone(), child: "0123456789abcdef01234567", goal: "g", since: 1 })
+    variants.insert("children", v)
+    provide { bridge.Host } { for (field, v) in variants.pairs() {
+        let d = dir("field")
+        let store = open(d)
+        defer store.free()
+        base.sure((try store.write(the_base)), "written")
+        base.sure((try store.write(v)), "written")
+        assert load(d)? == v // {field}
+        let _ = (try files.remove_dir_all(d))
+    } }
+}
+

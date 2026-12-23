@@ -1,0 +1,220 @@
+/// Mail the platform sends (docs/api.md, Mail): transactional only (an
+/// invite, a seat, a trial), one recipient, plain text. What a message may
+/// hold is checked here; the cell sends it (cell/src/mail.rs) through
+/// Cloudflare Email Sending's binding, or in dev and the e2e to the fake.
+namespace fragment.core.mail
+
+/// What the platform calls itself to people: the shell's name (its page's
+/// title and brand, and its web manifest's name: a test below holds them
+/// to this), and what every mail it sends says they were invited to.
+pub const PRODUCT: str = "Finite.Computer"
+
+/// An address, at most (RFC 5321's path limit).
+pub const ADDRESS_MAX_BYTES: u64 = 320
+/// A subject, at most.
+pub const SUBJECT_MAX_CHARS: u64 = 200
+/// A message's text, at most: far below the service's 5 MiB, since what
+/// the platform sends is a few lines and a link.
+pub const TEXT_MAX_BYTES: u64 = 16 * 1024
+
+/// A sender's display name, at most: the platform's name is a few words.
+pub const SENDER_NAME_MAX_CHARS: u64 = 200
+
+/// The deployment's sender, checked once when its config is read.
+@derive(Eq)
+pub struct Sender {
+    priv email: str,
+    priv name: Option<str>,
+}
+
+@derive(Copy, Eq)
+pub enum SenderError {
+    Format,
+    Address,
+    Name,
+}
+
+impl Show for SenderError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Format => out.push("use one bare email address or an unquoted Name <address>, with no control characters"),
+            .Address => out.push("the sender's address must be one plain email address"),
+            .Name => out.push("the sender's unquoted name must be 1 to $SENDER_NAME_MAX_CHARS characters, without <>,;\"()[]\\@ or control characters"),
+        }
+    }
+}
+
+/// A bare address or `Name <address>`. This is a config format, not
+/// an RFC mailbox parser: quoted names, comments and lists are refused.
+pub fn Sender.parse(from: str) -> Sender fails { SenderError } {
+    if base.any_char(from, base.is_control) {
+        fail SenderError.Format
+    }
+    let from = base.trimmed(from)
+    let (email, name) = match base.split_once(from, "<") {
+        .None => (from.clone(), Option<str>.None),
+        .Some((name, address)) => {
+            let email = ((try address.strip_suffix(">")).ok() ?? fail SenderError.Format)
+            let name = base.trimmed(name)
+            if name.is_empty()
+                || std.text.char_count(name) > SENDER_NAME_MAX_CHARS
+                || base.any_char(name, { c => is_mark(c) || c == '@' })
+            {
+                fail SenderError.Name
+            }
+            (email, Option<str>.Some(name))
+        }
+    }
+    if !valid_address(email) {
+        fail SenderError.Address
+    }
+    Sender {
+        email,
+        name,
+    }
+}
+
+/// Cloudflare's Workers binding uses `email` (not the REST API's
+/// `address`): https://developers.cloudflare.com/email-service/api/send-emails/workers-api/
+pub fn Sender.binding_value(me: Sender) -> std.json.Value {
+    match me.name {
+        .Some(name) => js.obj([("email", shape.of(me.email)), ("name", shape.of(name))]),
+        .None => shape.of(me.email),
+    }
+}
+
+/// One message to one person.
+@derive(Eq)
+pub struct Mail {
+    pub to: str,
+    pub subject: str,
+    pub text: str,
+}
+
+/// Whether `address` is one plain address: `local@domain`, nothing that
+/// could name a second recipient or a header (no spaces, commas, angle
+/// brackets, or control characters).
+pub fn valid_address(address: str) -> bool {
+    let .Some((local, domain)) = base.split_once(address, "@") else { return false }
+    address.len() <= ADDRESS_MAX_BYTES
+        && !local.is_empty()
+        && domain.contains(".")
+        && !domain.starts_with(".")
+        && !domain.ends_with(".")
+        && !domain.contains("@")
+        && base.every_char(address, { c => !std.text.is_whitespace(c) && !base.is_control(c) && !is_mark(c) })
+}
+
+/// One of `<>,;"()[]\`, which write more than one address or a header.
+priv fn is_mark(c: std.text.Char) -> bool {
+    c == '<' || c == '>' || c == ',' || c == ';' || c == '"' || c == '(' || c == ')' || c == '[' || c == ']' || c == '\\'
+}
+
+/// Why `mail` cannot be sent, if it cannot.
+pub fn refusal(mail: Mail) -> Option<str> {
+    if !valid_address(mail.to) {
+        return .Some("${base.quoted(truncated(mail.to))} is not one plain email address")
+    }
+    let subject_chars = std.text.char_count(mail.subject)
+    if subject_chars == 0 || subject_chars > SUBJECT_MAX_CHARS || base.any_char(mail.subject, base.is_control) {
+        return .Some("a subject is 1 to $SUBJECT_MAX_CHARS characters on one line")
+    }
+    if mail.text.is_empty() || mail.text.len() > TEXT_MAX_BYTES {
+        return .Some("a message's text is 1 to $TEXT_MAX_BYTES bytes")
+    }
+    .None
+}
+
+/// The Email Sending binding's input for `mail` from `from` (the
+/// deployment's address), which the fake takes as it is.
+pub fn message(from: Sender, mail: Mail) -> std.json.Value {
+    assert refusal(mail).is_none() // a message is checked before it is built
+    js.obj([
+        ("to", shape.of(mail.to)),
+        ("from", shape.of(from.binding_value())),
+        ("subject", shape.of(mail.subject)),
+        ("text", shape.of(mail.text)),
+    ])
+}
+
+/// A subject's longest title and sharer, in characters.
+priv const SUBJECT_PART_MAX: u64 = 80
+
+/// `s` on one line, at most `max` characters.
+priv fn one_line(s: str, max: u64) -> str {
+    let line = base.trimmed(base.map_chars(s, { c => if base.is_control(c) { std.text.Char(' ') } else { c } }))
+    if std.text.char_count(line) > max { "${base.first_chars(line, max)}\u{2026}" } else { line }
+}
+
+/// The mail an invite by email sends `to` (docs/cloudflare-v1.md,
+/// decisions 48 and 63): who shares what, whether they may edit it, and
+/// the platform's page (`link`), where they sign in and accept it, or
+/// decline it. It waits `days`, and is theirs only once they accept it.
+pub fn invite(to: str, from: str, title: str, edit: bool, link: str, days: i64) -> Mail {
+    let (title, from) = (one_line(title, SUBJECT_PART_MAX), one_line(from, SUBJECT_PART_MAX))
+    let may = if edit { "edit" } else { "view" }
+    Mail {
+        to: "$to",
+        subject: "$from invited you to \u{201c}$title\u{201d}",
+        text: "$from invited you to $may \u{201c}$title\u{201d} on $PRODUCT.\n\nAccept it: $link\n\nSign in as $to, then accept or decline it there. The invite waits $days days.\n\nIf you did not expect this, ignore this mail: nothing happens unless you accept it.\n",
+    }
+}
+
+/// The mail a fragment's owner (`to`) is sent when someone signed in as
+/// `from` asks for access to it (FIN-502): who asks for what, and the
+/// platform's page (`link`), where the request waits among their notices
+/// to share it or dismiss it. The requester has nothing until they do.
+pub fn access_asked(to: str, from: str, title: str, link: str) -> Mail {
+    let (title, from) = (one_line(title, SUBJECT_PART_MAX), one_line(from, SUBJECT_PART_MAX))
+    Mail {
+        to: "$to",
+        subject: "$from asked for access to \u{201c}$title\u{201d}",
+        text: "$from asked for access to \u{201c}$title\u{201d} on $PRODUCT.\n\nShare it with them, or dismiss the request: $link\n\nThey have no access until you share it with them.\n",
+    }
+}
+
+/// How a key came to be added to a person, as the mail about it says.
+pub enum KeyHow {
+    /// A CLI's, its code typed at the platform's `/cli` by the person
+    /// (`cli_code`): what asked for that code.
+    Code(fragment.core.cli_code.Asked),
+    /// Added by a key the person already held (`POST /api/identities/{id}/
+    /// keys`: `fragment keys rotate`, or any key add), named by its npub.
+    ByKey(str),
+    /// An MCP client's connection (`crate::oauth`), added by the person's
+    /// yes at the platform's consent page: what its key is called, and
+    /// whether they let it change things.
+    Connection { label: str, write: bool },
+    /// A place of theirs's own (docs/api.md, Places), paired as they opened
+    /// it signed in here: the place's origin.
+    Place(str),
+}
+
+/// The mail a person is sent on every key added to them (docs/api.md,
+/// Sign-in): which key (`npub`, its ending as the page showed it), how it
+/// came (for a code, where and when it was asked for, as of `now_ms`, and
+/// never to type one someone sent), where, and how to revoke it from a
+/// machine they trust.
+pub fn key_added(to: str, npub: str, platform: str, how: KeyHow, now_ms: i64) -> Mail {
+    assert npub.starts_with("npub1") && npub.len() > 8 // a key is named by its npub
+    let tail = npub[npub.len() - 8..]
+    let came = match how {
+        .Code(asked) => "a fragment CLI's, added when its code was typed at $platform/cli, signed in as you. The code was ${asked.line(now_ms)}.\n\n${fragment.core.cli_code.NEVER_SENT}",
+        .Connection { label, write } => "the connection of $label, added when you said yes to it at $platform, signed in as you. It can ${if write { "read and change" } else { "read" }} your fragments. Settings lists it with your keys, to revoke there: $platform/settings",
+        .ByKey(by) => {
+            assert by.starts_with("npub1") && by.len() > 8 // a key is named by its npub
+            "added by your key ending in ${by[by.len() - 8..]} (`fragment keys rotate` adds one this way)."
+        }
+        .Place(origin) => "your private home's at $origin, added when you opened it signed in here. Settings shows it under Account, where Disconnect revokes it.",
+    }
+    Mail {
+        to: "$to",
+        subject: "A key ending in $tail was added to your $PRODUCT account",
+        text: "A key ending in $tail can now act as you on $platform: $came\n\nThe whole key: $npub\n\nIf this was not you, revoke it from a machine you trust:\n  fragment keys revoke $npub\n",
+    }
+}
+
+priv fn truncated(s: str) -> str {
+    base.first_chars(s, 80)
+}
+

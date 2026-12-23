@@ -1,0 +1,69 @@
+/// Named time zones, as the CLI takes them from `jiff::tz`: the same data
+/// carried in the program (`zone_data`), so that a zone is known, and means
+/// the same, on a machine that has no zones of its own.
+namespace zone
+
+/// `TimeZone::get(name).ok()`: `America/New_York`, in any case of letters.
+/// None when there is no such zone.
+pub fn named(name: str) -> Option<time.TimeZone> {
+    if name.eq_ignore_ascii_case("UTC") || name.eq_ignore_ascii_case("Etc/Unknown") {
+        return .Some(time.TimeZone.utc())
+    }
+    for line in std.text.lines(NAMES) {
+        if line.len() <= name.len() || line.byte(name.len()) != ' ' || !line[..name.len()].eq_ignore_ascii_case(name) {
+            continue
+        }
+        let until = std.bytes.find_byte(line, name.len() + 1, line.len(), 32)
+        let (from, to) = (number(line[name.len() + 1..until]), number(line[until + 1..]))
+        return .Some(time.TimeZone.parse(file(from, to)) catch { _ => base.broken("zone_data holds no zone at $line") })
+    }
+    .None
+}
+
+/// `jiff::tz::db().available()`: every name there is.
+pub fn names() -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.lines(NAMES) {
+        if line.len() > 0 {
+            out.push(line[..std.bytes.find_byte(line, 0, line.len(), 32)].clone())
+        }
+    }
+    out
+}
+
+priv fn number(s: str) -> u64 {
+    std.text.parse_u64(s) catch { _ => base.broken("zone_data: $s") }
+}
+
+/// Bytes a line of `FILES` holds, and its letters with the line's end.
+priv const HELD: u64 = 3072
+priv const WIDE: u64 = 4097
+
+priv fn file(from: u64, to: u64) -> Vec<u8> {
+    let all: [u8] = FILES
+    let out: Vec<u8> = []
+    for line in from / HELD..=(to - 1) / HELD {
+        let end = std.num.min((line + 1) * WIDE, all.len) - 1
+        out.push_bytes(std.enc.base64_decode_vec(all[line * WIDE..end], .Standard) catch { _ => base.broken<Vec<u8>>("zone_data is not base64") })
+    }
+    let skipped = from / HELD * HELD
+    out[from - skipped..to - skipped].to_vec()
+}
+
+/// `tz.to_offset(at)`: seconds east of UTC at that second since 1970.
+pub fn offset(z: time.TimeZone, at_s: i64) -> i64 {
+    z.offset_at(at_s).offset_secs.to_i64()
+}
+
+/// `civil.to_zoned(tz)` in seconds since 1970, by jiff's "compatible" rule:
+/// a time the clocks show twice is the first of them, and one they skip is
+/// as far past the gap as it was into it.
+pub fn instant(z: time.TimeZone, at: std.time.DateTime) -> i64 {
+    let shown = clock.utc_seconds(at)
+    let east = match z.resolve_local(shown) {
+        .Unique(one) => one.offset_secs,
+        .Ambiguous { earlier, .. } => earlier.offset_secs,
+        .Gap { before, .. } => before.offset_secs,
+    }
+    shown - east.to_i64()
+}

@@ -1,0 +1,196 @@
+/// Slack's Web API, for the Slack connector's lane (templates/slack):
+/// `auth.test`, `users.info`, `conversations.info`, `conversations.history`,
+/// `conversations.replies`, `chat.postMessage`, `reactions.add` and
+/// `reactions.remove` at `/api/<method>`, each refused (`invalid_auth`) for
+/// any bearer token but its bot's. It knows its people and a channel's
+/// history as the lane sets them, and records each message the bot sent and
+/// each reaction, in order. A lane delivers events to the connector's inbox
+/// as Slack would (`event`, `dm`, `mention`), signed by its own hand.
+namespace fragment.fakes.slack
+
+/// Its workspace, and its bot user, as `auth.test` answers them.
+pub const TEAM: str = "T0E2ETEAM"
+pub const TEAM_NAME: str = "E2E Team"
+pub const BOT_USER: str = "U0E2EBOT"
+pub const BOT_NAME: str = "juniper"
+
+struct World {
+    /// Each person's id and display name.
+    people: sorted.Map<str, str> = sorted.Map.new(),
+    /// Each channel's name, and its messages, newest first, as Slack
+    /// answers `conversations.history`.
+    channels: sorted.Map<str, (str, Vec<std.json.Value>)> = sorted.Map.new(),
+    /// What the bot sent: `{channel, markdown_text, thread_ts}`.
+    sent: Vec<std.json.Value> = [],
+    /// Its reactions: `{method, channel, timestamp, name}`.
+    reactions: Vec<std.json.Value> = [],
+}
+
+pub struct Slack {
+    pub url: str,
+    bearer: str,
+    world: std.sync.Mutex<World>,
+    server: fragment.fakes.http.Server,
+}
+
+priv fn ok(move answer: std.json.Value) -> fragment.fakes.http.Response {
+    js.put(mut answer, "ok", js.yes(true))
+    fragment.fakes.http.Response.json(200, answer)
+}
+
+priv fn refused(error: str) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(200, js.obj([("ok", js.yes(false)), ("error", js.of(error))]))
+}
+
+/// Its bot's token is `token`.
+pub fn Slack.start(token: str) -> Slack needs { task.All } fails { os.Error } {
+    let server = fragment.fakes.http.Server.start(0)?
+    Slack { url: server.url.clone(), bearer: "Bearer $token", world: std.sync.Mutex.new(World {}), server }
+}
+
+/// Answers until `stop`: fork it.
+pub fn Slack.serves(me: Slack) needs { task.All } {
+    me.server.serves({ req => me.handles(req) })
+}
+
+/// Its answer to one request, as its server gives it.
+pub fn Slack.handles(me: Slack, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    me.world.with({ mut world => answer(mut world, me.bearer, req) })
+}
+
+pub fn Slack.stop(me: Slack) {
+    me.server.stop()
+}
+
+pub fn Slack.free(move me: Slack) needs { task.All } {
+    let Slack { world, server, .. } = move me
+    let _ = std.sync.Mutex.into_inner(move world)
+    server.free()
+}
+
+priv fn param(req: fragment.fakes.http.Request, body: std.json.Value, k: str) -> str {
+    req.query.lookup(k) ?? js.at(body, k).as_str() ?? ""
+}
+
+priv fn answer(mut world: World, bearer: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let method = req.path.strip_prefix("/api/") ?? return fragment.fakes.http.Response.json(404, js.obj([("ok", js.yes(false)), ("error", js.text("unknown_method"))]))
+    if req.header("authorization") != .Some(bearer.clone()) {
+        return refused("invalid_auth")
+    }
+    let body = js.parse_bytes(req.body) ?? std.json.Value.Null
+    match method {
+        "auth.test" => ok(js.obj([
+            ("team_id", js.of(TEAM)),
+            ("team", js.of(TEAM_NAME)),
+            ("user_id", js.of(BOT_USER)),
+            ("user", js.of(BOT_NAME)),
+            ("bot_id", js.text("B0E2EBOT")),
+        ])),
+        "users.info" => match world.people.get(param(req, body, "user")) {
+            .Some(name) => ok(js.obj([
+                ("user", js.obj([
+                    ("id", js.of(param(req, body, "user"))),
+                    ("name", js.of(base.lower(name))),
+                    ("profile", js.obj([("display_name", js.of(name))])),
+                ])),
+            ])),
+            .None => refused("user_not_found"),
+        },
+        "conversations.info" => match world.channels.get(param(req, body, "channel")) {
+            .Some((name, _)) => ok(js.obj([("channel", js.obj([("id", js.of(param(req, body, "channel"))), ("name", js.of(name))]))])),
+            .None => refused("channel_not_found"),
+        },
+        "conversations.history" => match world.channels.get(param(req, body, "channel")) {
+            .Some((_, messages)) => ok(js.obj([("messages", js.of(messages)), ("has_more", js.yes(false))])),
+            .None => refused("channel_not_found"),
+        },
+        "conversations.replies" => {
+            let ts = param(req, body, "ts")
+            let .Some((_, messages)) = world.channels.get(param(req, body, "channel")) else { return refused("channel_not_found") }
+            let thread: Vec<std.json.Value> = messages.filter({ m => js.at(m, "ts") == js.text(ts) || js.at(m, "thread_ts") == js.text(ts) })
+            thread.reverse()
+            ok(js.obj([("messages", js.of(thread)), ("has_more", js.yes(false))]))
+        }
+        "chat.postMessage" => {
+            world.sent.push(js.obj([
+                ("channel", js.of(js.at(body, "channel"))),
+                ("markdown_text", js.of(js.at(body, "markdown_text"))),
+                ("thread_ts", js.of(js.at(body, "thread_ts"))),
+            ]))
+            ok(js.obj([("channel", js.of(js.at(body, "channel"))), ("ts", js.of("1790009${base.fmt(world.sent.len(), "03")}.000100"))]))
+        }
+        "reactions.add" | "reactions.remove" => {
+            world.reactions.push(js.obj([
+                ("method", js.of(method)),
+                ("channel", js.of(js.at(body, "channel"))),
+                ("timestamp", js.of(js.at(body, "timestamp"))),
+                ("name", js.of(js.at(body, "name"))),
+            ]))
+            ok(js.obj([]))
+        }
+        _ => fragment.fakes.http.Response.json(404, js.obj([("ok", js.yes(false)), ("error", js.text("unknown_method"))])),
+    }
+}
+
+/// A person of its workspace, `id` named `name`.
+pub fn Slack.person(me: Slack, id: str, name: str) {
+    let _ = me.world.with({ mut s => s.people.insert(id.clone(), name.clone()) })
+}
+
+/// A channel, `id` named `name`, its messages as `conversations.history`
+/// answers them (newest first).
+pub fn Slack.channel(me: Slack, id: str, name: str, move messages: Vec<std.json.Value>) {
+    let _ = me.world.with({ mut s => s.channels.insert(id.clone(), (name.clone(), messages.clone())) })
+}
+
+/// What the bot sent, in order.
+pub fn Slack.sent(me: Slack) -> Vec<std.json.Value> {
+    me.world.with({ mut s => s.sent.clone() })
+}
+
+/// Its reactions, added and removed, in order.
+pub fn Slack.reactions(me: Slack) -> Vec<std.json.Value> {
+    me.world.with({ mut s => s.reactions.clone() })
+}
+
+/// An Events API delivery of `event`, from its workspace.
+pub fn Slack.event(move event: std.json.Value) -> std.json.Value {
+    let id = (js.at(event, "ts").as_str() ?? "0").replace(".", "")
+    js.obj([
+        ("token", js.text("deprecated")),
+        ("team_id", js.of(TEAM)),
+        ("api_app_id", js.text("A0E2E")),
+        ("type", js.text("event_callback")),
+        ("event_id", js.of("Ev$id")),
+        ("event_time", js.of(1_790_000_000i64)),
+        ("event", js.of(event)),
+    ])
+}
+
+/// A DM to the bot: `text` from `user`, in their DM with it, `D<user>`.
+pub fn Slack.dm(user: str, text: str, ts: str) -> std.json.Value {
+    Slack.event(js.obj([
+        ("type", js.text("message")),
+        ("channel_type", js.text("im")),
+        ("channel", js.of("D$user")),
+        ("user", js.of(user)),
+        ("text", js.of(text)),
+        ("ts", js.of(ts)),
+    ]))
+}
+
+/// A message in `channel` that mentions the bot, as `app_mention`.
+pub fn Slack.mention(channel: str, user: str, text: str, ts: str) -> std.json.Value {
+    Slack.event(js.obj([
+        ("type", js.text("app_mention")),
+        ("channel", js.of(channel)),
+        ("user", js.of(user)),
+        ("text", js.of("<@$BOT_USER> $text")),
+        ("ts", js.of(ts)),
+    ]))
+}
+
+/// Slack's check of an app's Request URL.
+pub fn Slack.url_check(challenge: str) -> std.json.Value {
+    js.obj([("token", js.text("deprecated")), ("challenge", js.of(challenge)), ("type", js.text("url_verification"))])
+}

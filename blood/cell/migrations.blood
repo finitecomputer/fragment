@@ -1,0 +1,1652 @@
+/// The finite.computer move (FIN-463; docs/migrations.md): one
+/// `Migrations` Durable Object, named `migrations`, owns every old agent's
+/// move. It holds the roster's rows, each move (`fragment_core::migrations`,
+/// a pure machine it asks for every change, stored as plain columns), the
+/// mover's mailbox and uploads, and the one clock: its alarm, which wakes
+/// at the earliest deadline of any move. Everyone else is asked; nothing
+/// else holds a copy.
+///
+/// The router's half is here too: the mover's routes
+/// (`/api/migrations/mover/*`, signed by the key the deployment's
+/// `migrations.mover` names, and no other), the new agent's
+/// (`/api/migrations/stages/*`: its own stage, while it imports), and the
+/// operators' (`/api/admin/migrations`, the whole admin surface). After a
+/// pass of its deadlines, the alarm sends what it queued: each routine that
+/// starts an import, and the deletion of each stage done with. A deployment with no
+/// `migrations` answers none of them. Removable whole (the debt ledger's
+/// "The finite.computer move").
+///
+/// Lean by structure (the cell's Wasm budget): the router reads no body of
+/// the mover's but a complete's, and passes each on as text to one call of
+/// the object's, named by its path (`migrations/<op>/<args>`), with no
+/// envelope to encode or decode; the object answers synchronously and asks
+/// no one; the router does what waits (the registry, R2 through the
+/// export's own multipart shims in js.rs) in boxed steps, one copy each,
+/// and passes the object's answers on unread.
+namespace fragment.cell.migrations
+
+/// The one object's name.
+pub const NAME: str = "migrations"
+/// The bucket stages are kept in (docs/migrations.md, "The stage"): the
+/// platform's alone, through its binding.
+pub const STAGE: str = "STAGE"
+/// Moves an operator's list answers at once.
+priv const PAGE: u64 = 100
+/// Moves one alarm pass looks at: the rest at the next, a second later.
+priv const PASS_MAX: u64 = 200
+priv const AGAIN_MS: i64 = 1_000
+/// The roster's word on one old agent (`RosterAgent`), kept whole for the
+/// page that offers it, at most.
+priv const OFFER_MAX_BYTES: u64 = 64 * 1024
+/// Staff's acts (`AdminAct`'s `op`).
+priv const ACTS: [str; 5] = ["retry", "restart-old", "retire", "withdraw", "include"]
+/// Stages one alarm pass deletes, and the pages of keys of each: one, so
+/// at most 1,000 objects a stage a pass (R2 lists and deletes 1,000 a
+/// call; docs/migrations.md, "Deletion").
+priv const SWEEPS_A_PASS: i64 = 4
+priv const SWEEP_PAGES: u64 = 1
+/// Routines one pass sends, the tries each gets, and the wait after a
+/// failed one (doubling).
+priv const ROUTINES_A_PASS: i64 = 16
+priv const ROUTINE_TRIES: i64 = 5
+priv const ROUTINE_RETRY_MS: i64 = 30_000
+/// A person's pages told of a change to their moves, at most, by one call
+/// (a roster may change many): the rest read theirs as they reconnect.
+priv const TELLS_MAX: u64 = 32
+/// An old agent's picture, read for its person (`…/picture`): its bytes at
+/// most, and the kinds a page shows (never SVG, which runs script).
+priv const PICTURE_MAX_BYTES: u64 = 1024 * 1024
+priv const PICTURE_TYPES: [str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"]
+/// A person's notices when the move has none for them.
+priv const NO_NOTICES: [u8; 14] = b"{\"notices\":[]}"
+/// On a read of a stage the move took as its import's word (a minute apart
+/// at most: `machine::heard`): the agent's egress holds its computer while
+/// it runs (computer.rs `egress_api`, `Event::Worked`), so a copy left
+/// running after its turn ended isn't cut by a sleep (FIN-868).
+pub const HEARD: str = "x-fragment-import-heard"
+
+/// A move's columns (`fragment_core::migrations::COLUMNS`), as SQL names
+/// and binds them, and the queries built of them: whole at compile time.
+priv const COLUMNS: str = "old, workos_id, state, reason, held_from, phase, attempt, agent, command, seq, since_ms, progress_ms, staged_ms, routine_ms, routines, opened, expires_ms, by_staff, generation, why, dropped, deadline_ms"
+priv const MARKS: str = "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"
+/// A move as staff read it: states and sizes, never a stage's bytes; and
+/// staff's why while they keep it out (the will-not-move list).
+priv const ADMIN_ROW: str = "SELECT m.old, m.workos_id, p.person, m.agent, m.state, m.reason, m.phase, m.attempt,
+    CASE WHEN m.command IS NULL THEN NULL ELSE m.old || ':' || m.attempt || ':' || m.command END AS command,
+    m.since_ms, m.deadline_ms, m.staged_ms, CASE WHEN m.by_staff = 1 THEN COALESCE(m.why, '') END AS why
+    FROM moves m LEFT JOIN people p ON p.workos_id = m.workos_id"
+/// The unasked, whom a roster withdraws and the cutoff archives.
+priv const UNASKED: str = "state IN ('listed', 'open', 'later', 'never')"
+priv const INSERT_MOVE: str = "INSERT INTO moves (${COLUMNS}, offer) VALUES (${MARKS}, ?)"
+priv const UPDATE_MOVE: str = "UPDATE moves SET (${COLUMNS}) = (${MARKS}) WHERE old = ?"
+priv const ADMIN_PAGE: str = "${ADMIN_ROW} WHERE m.old > ? ORDER BY m.old LIMIT ?"
+priv const ADMIN_ONE: str = "${ADMIN_ROW} WHERE m.old = ?"
+/// What a roster that does not name them withdraws: the unasked, and
+/// staff's withdrawn it has not dropped yet.
+priv const DROPPABLE: str = "SELECT * FROM moves WHERE ${UNASKED} OR (state = 'withdrawn' AND by_staff = 1 AND dropped = 0)"
+priv const UNASKED_FIRST: str = "SELECT * FROM moves WHERE ${UNASKED} ORDER BY old LIMIT ?"
+priv const UNASKED_COUNT: str = "SELECT COUNT(*) AS n FROM moves WHERE ${UNASKED}"
+
+// ---- the router's half
+
+// A step of the router's that waits, boxed: awaited by reference, so its
+// code is one copy however many routes take it.
+// `Waits<T>`: Result<T, fragment.cell.error.CellError>
+
+priv fn not_mover() -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the deployment's mover (migrations.mover) calls this")
+}
+
+/// `/api/migrations/…`: the mover's routes, its signature checked against
+/// the deployment's `migrations.mover` before anything is done.
+pub fn route(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, rest: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(m) = cfg.migrations else { fail fragment.cell.no_route(url.path) }
+    if req.method() is .Put && routes.of(rest) is .At("mover", .At("stages", .At(stage, .At("parts", .At(n, .End))))) {
+        return part(req, env, url, m.mover, stage, n)?
+    }
+    if routes.of(rest) is .At("stages", .At(stage, .At(op, .End))) {
+        return stage_route(req, env, cfg, url, stage, op)?
+    }
+    if routes.of(rest) is .At("offers", .At(old, .At(op, .End))) {
+        return offer_route(req, env, cfg, url, old, op)?
+    }
+    if routes.of(rest) is .At("offers", .End) {
+        return offer_route(req, env, cfg, url, "", "")?
+    }
+    let .At("mover", tail_segs) = routes.of(rest) else { fail fragment.cell.no_route(url.path) }
+    let tail = tail_segs.list()
+    let bytes = fragment.cell.read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+    if fragment.cell.authenticate(req, url, fragment.nip98.Payload.of(bytes))? != m.mover {
+        fail not_mover()
+    }
+    let body = text(bytes)?
+    let op = match (req.method(), routes.of(tail)) {
+        (.Post, .At("stages", .At(stage, .At("complete", .End)))) => return complete(env, stage, body)?,
+        (.Put, .At("roster", .End)) => "roster",
+        (.Get, .At("mailbox", .End)) => "mailbox",
+        (.Post, .At("agents", .At(old, .At("secrets", .End)))) => {
+            old_ok(old)?
+            return handoff(env, old, body)?
+        }
+        (.Post, .At("agents", .At(old, .At("report", .End)))) => {
+            old_ok(old)?
+            "report/$old"
+        }
+        (.Get, .At("stages", .At(stage, .At("parts", .End)))) => "parts/$stage",
+        _ => fail fragment.cell.no_route(url.path),
+    }
+    pass(env, op, body)?
+}
+
+/// `/api/admin/migrations…`, for an operator (`by`, checked by the caller):
+/// the moves, a page at a time (`GET`), and staff's act on one (`POST
+/// …/{old}` `AdminAct {op}`).
+pub fn admin(env: worker.Env, cfg: fragment.cell.config.Config, by: str, method: worker.Method, rest: [str], url: std.url.Url, body: [u8]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if cfg.migrations.is_none() {
+        fail fragment.cell.no_route(url.path)
+    }
+    let op = match (method, routes.of(rest)) {
+        (.Get, .End) => {
+            let after = query(url, "after")
+            if !after.is_empty() {
+                old_ok(after)?
+            }
+            "list/$after"
+        }
+        (.Post, .At(old, .End)) => {
+            old_ok(old)?
+            let fragment.proto.migrations.AdminAct { op, why } = fragment.cell.json_body<fragment.proto.migrations.AdminAct>(body)?
+            if !seq.has(ACTS, op) {
+                fail fragment.cell.error.CellError.invalid("an act is one of ${std.text.join(ACTS.to_vec(), ", ")}")
+            }
+            // who, then a withdrawal's why (the object checks it)
+            return pass(env, "act/$old/$op", "$by\n${(why ?? std.Default.default())}")?
+        }
+        (m, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $m /api/admin/migrations/${std.text.join(rest.to_vec(), "/")}"),
+    }
+    pass(env, op, "$by")?
+}
+
+/// `POST /api/test/migrations`: the levers the `move` lane needs and no
+/// route gives: the object's clock (`clock {offsetMs}`, its supervisor
+/// run then), a person's answers until their page lands (`answer {old,
+/// answer, agent?}`, `visit {who}`: an email or npub), and what `STAGE`
+/// holds under a prefix (`objects {prefix}`: its keys, never its bytes).
+pub fn lever(env: worker.Env, cfg: fragment.cell.config.Config, body: [u8]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if cfg.migrations.is_none() {
+        fail fragment.cell.no_route("/api/test/migrations")
+    }
+    let v: std.json.Value = js.parse_bytes(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+    match js.at(v, "op").as_str() {
+        .Some("objects") => {
+            let (keys, _) = fragment.cell.js.blob_list(env, STAGE, js.at(v, "prefix").as_str() ?? "")?
+            return fragment.cell.json_response.json_answer(js.obj([("keys", shape.of(keys))]))?
+        }
+        .Some("visit") => return visit(env, cfg, lookup(env, js.at(v, "who"))?.id)?,
+        // Yes binds an agent of the person's own: whose it is, the registry's
+        .Some("answer") if js.at(v, "answer").as_str() == .Some("yes") => {
+            let agent = lookup(env, js.at(v, "agent"))?
+            js.put(mut v, "agent", shape.of(agent.id))
+            js.put(mut v, "owner", shape.of(agent.owner))
+        }
+        _ => {}
+    }
+    pass(env, "test", shape.text(v))?
+}
+
+/// `lever`'s: who `w` (an email or npub) is.
+priv fn lookup(env: worker.Env, w: std.json.Value) -> fragment.proto.Identity needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = w.as_str() ?? ""
+    fragment.cell.ask_registry<fragment.proto.Identity, fragment.cell.registry.calls.Lookup>(env, fragment.cell.registry.calls.Lookup { who })?
+}
+
+/// A person opening the move (F6's page; until it lands, the levers'
+/// `visit`): the old agents of the WorkOS user they signed in as, bound to
+/// them. Who they are is the registry's, asked then, not copied ahead.
+pub fn visit(env: worker.Env, cfg: fragment.cell.config.Config, person: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let subject = (fragment.cell.connections.workos_user(env, cfg, person)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "this person signed in with no WorkOS user"))
+    // a WorkOS user's id is of the old ids' alphabet: a path segment as it is
+    if !fragment.proto.migrations.valid_old(subject) {
+        fail fragment.cell.error.CellError.host("a WorkOS user's id is not one")
+    }
+    let told = ask(env, "bind/$subject", person.clone())?
+    let bound = fragment.cell.json_body<Bound>(told)?
+    if bound.comp {
+        comp(env, person, subject)?
+    }
+    fragment.cell.json_response.json_answer(bound)?
+}
+
+/// The move's comp (F5), once a person: a comped seat with no end, which
+/// lasts until staff end it or place them in an org (one they hold
+/// already, theirs, is left as it is), then Migrations told, so no visit
+/// gives it again. Cut off anywhere, the next visit does it again, the
+/// registry answering the same comp as it did. No credit: the seat
+/// includes its month's (`fragment_core::ledger::SEAT_INCLUDED`).
+priv fn comp(env: worker.Env, person: str, subject: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let profiles = fragment.cell.ask_registry<fragment.cell.registry.calls.ProfilesAnswer, fragment.cell.registry.calls.Profiles>(env, fragment.cell.registry.calls.Profiles { ids: ["$person"], emails_of: ["$person"] })?
+    let email = (profiles.profiles.get_view(person).and_then({ move p => p.email.clone() }) ?? fail fragment.cell.error.CellError.host("$person has no email to comp"))
+    let comp = fragment.proto.org.CompSeat { email, kind: fragment.proto.org.SeatKind.Seat, org: .None, until_ms: .None }
+    match (try fragment.cell.ask_registry<fragment.proto.org.Comped, fragment.cell.registry.orgs.CompSeatCall>(env, fragment.cell.registry.orgs.CompSeatCall { by: NAME.clone(), comp })) {
+        // a seat of theirs already (paid, or another kind): theirs, as it
+        // is. Any other refusal is no seat: told nothing, the next visit
+        // tries again
+        .Err(e) if e.reason() == .Some(fragment.proto.Reason.HoldsSeat) => worker.console_log("migrations.comp: $person holds a seat: ${fragment.cell.error.named(e.code)}"),
+        r => {
+            let _ = r?
+        }
+    }
+    let _ = ask(env, "comped/$subject", "")?
+}
+
+/// `GET /api/notices`, the move's part (`notices::route`): `person`'s open
+/// moves, each an offer that must be answered. A person it does not know
+/// yet is bound first, by the WorkOS user they sign in as (asked of the
+/// registry once: then they are known, roster or not, and a roster after
+/// offers their rows at once). One with no WorkOS user, or whose user is
+/// another person's here, is told nothing. Its bytes, a `NoticeList`.
+pub fn notices(env: worker.Env, cfg: fragment.cell.config.Config, person: str) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if cfg.migrations.is_none() {
+        return NO_NOTICES.to_vec()
+    }
+    (of_person(env, cfg, "notices", person)? ?? NO_NOTICES.to_vec())
+}
+
+/// The object's `op` for `person` (`notices`, `offers`): asked as they are,
+/// and, when it does not know them yet, asked again with the WorkOS user
+/// they sign in as (the registry's, asked once), which binds them. `None`:
+/// it knows them by no WorkOS user.
+priv fn of_person(env: worker.Env, cfg: fragment.cell.config.Config, op: str, person: str) -> Option<Vec<u8>> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let told = ask(env, op.clone(), "$person")?
+    if !told.is_empty() {
+        return .Some(told)
+    }
+    match fragment.cell.connections.workos_user(env, cfg, person)? {
+        .Some(subject) if fragment.proto.migrations.valid_old(subject) => Option<Vec<u8>>.Some(ask(env, op.clone(), "$person\n$subject")?).filter({ t => !t.is_empty() }),
+        _ => .None,
+    }
+}
+
+/// `/api/migrations/offers/{old}/…`: the person's own answers to an offer
+/// (`later`, `never`, `ask-again`; `yes {agent}`, an agent of their own,
+/// from `/move`), and its picture, read for them. The object says whether
+/// the move is theirs.
+priv fn offer_route(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, old: str, op: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let bytes = fragment.cell.read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+    let who = fragment.cell.signer(env, req, url, bytes)?.identity
+    if who.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "an offer is its person's to answer")
+    }
+    // their moves (`/move`): opened (POST), binding them and giving the comp
+    if old.is_empty() {
+        if req.method() == worker.Method.Post {
+            let _ = visit(env, cfg, who.id)?
+        }
+        let listed = (of_person(env, cfg, "offers", who.id)? ?? b"{\"offers\":[]}".to_vec())
+        return fragment.cell.json_response.json_passed(listed)?
+    }
+    old_ok(old)?
+    match (req.method(), op) {
+        (.Get, "picture") => picture(cfg, text(ask(env, "picture/$old", who.id.clone())?)?)?,
+        (.Post, "later" | "never" | "ask-again") => pass(env, "answer/$old/$op", who.id.clone())?,
+        (.Post, "yes") => {
+            let fragment.proto.migrations.OfferYes { agent, chat } = fragment.cell.json_body<fragment.proto.migrations.OfferYes>(bytes)?
+            // the chat its import is to run in, named by its routine: its
+            // name alone is checked, as the agent's owner may post such a
+            // routine on its `tasks` already (FIN-702)
+            if (chat is .Some(c) && !fragment.proto.valid_fragment_name(c)) {
+                fail fragment.cell.error.CellError.invalid("a Yes names its chat by a fragment's full name")
+            }
+            let agent = fragment.cell.ask_registry<fragment.proto.Identity, fragment.cell.registry.calls.Lookup>(env, fragment.cell.registry.calls.Lookup { who: agent })?
+            let owner = if agent.kind == fragment.proto.IdentityKind.Agent { agent.owner.clone() ?? "" } else { "" }
+            pass(env, "answer/$old/yes", "${who.id}\n${agent.id}\n$owner\n${chat ?? ""}")?
+        }
+        _ => fail fragment.cell.no_route(url.path),
+    }
+}
+
+/// An old agent's picture, as the roster names it, read for its person:
+/// https alone (http too on a local fleet, whose pictures are its own), an
+/// image a page shows, within `PICTURE_MAX_BYTES`.
+priv fn picture(cfg: fragment.cell.config.Config, move at: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let local = cfg.test_hooks && !cfg.levers_scoped
+    if !(at.starts_with("https://") || (local && at.starts_with("http://"))) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "this old agent has no picture to show")
+    }
+    let from = base.url(at) catch { _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "this old agent has no picture to show") }
+    let resp = worker.Fetch.Url(from).send() catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "the picture did not answer: $e") }
+    let named = resp.headers().get("content-type") catch { e => fail e.cell() }
+    let kind = named ?? ""
+    let kind = std.text.ascii_lower_str(base.trim(base.split_once(kind, ";").map_or(kind.clone(), { move cut => cut.0 })))
+    if resp.status_code() != 200 || !seq.has(PICTURE_TYPES, kind) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "the picture answered ${resp.status_code()} ($kind)")
+    }
+    let (bytes, cut) = fragment.cell.cs.read_answer(mut resp, PICTURE_MAX_BYTES)?
+    if cut {
+        fail fragment.cell.error.CellError.too_large("a picture", PICTURE_MAX_BYTES + 1, PICTURE_MAX_BYTES)
+    }
+    let h = worker.Headers.new()
+    h.set("content-type", kind) catch { e => fail e.cell() }
+    // kept by no cache: its URL is the same for whoever signs in next on
+    // this browser, and the shell reads it with its own header anyway
+    h.set("cache-control", "no-store") catch { e => fail e.cell() }
+    h.set("x-content-type-options", "nosniff") catch { e => fail e.cell() }
+    (worker.Response.from_bytes(bytes) catch { e => fail e.cell() }).with_headers(h)
+}
+
+/// One call into the object (`migrations/<op>`, `body` its text), asked
+/// again while it refuses this release (it did nothing then): its answer's
+/// bytes, or its refusal.
+priv fn ask(env: worker.Env, move op: str, move body: str) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.routed.object_answer(env, "MIGRATIONS", NAME, "migrations/$op", body)?
+}
+
+/// `ask`, its answer passed on as it is, unread.
+priv fn pass(env: worker.Env, move op: str, move body: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.json_response.json_passed(ask(env, op, body)?)?
+}
+
+/// `/api/migrations/stages/{stage}/…`: a new agent's own stage, signed as
+/// itself (its computer's egress signs so). The object says whether the
+/// stage is that agent's to read now: only the agent its person's Yes
+/// bound, while the move imports it. `open` answers its manifest; `zip`
+/// its bytes, whole or by a range; `copy` one range of them into a
+/// fragment's blobs; `done` ends the import.
+priv fn stage_route(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, stage: str, op: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let bytes = fragment.cell.read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+    if req.method() == worker.Method.Post && op == "copy" {
+        // as the agent, or for its owner (`for`): the fragment it writes
+        // is often its owner's, as a fragment's own routes take it
+        let who = fragment.cell.signer_for(env, req, url, bytes)?
+        return copy(env, cfg, url, stage, who)?
+    }
+    let agent = fragment.cell.signer(env, req, url, bytes)?.identity.id
+    match (req.method(), op) {
+        (.Post, "open") => pass(env, "open/$stage/$agent", "")?,
+        (.Get, "zip") => {
+            let (key, heard) = readable(env, stage, agent)?
+            let range = req.headers().get("range") catch { e => fail e.cell() }
+            let zip = (fragment.cell.js.blob_get(env, STAGE, key, range)? ?? fail fragment.cell.error.CellError.host("stage $stage imports, and its zip is gone"))
+            heard_said(fragment.cell.blobs.ranged(zip, "application/zip", .None)?, heard)?
+        }
+        (.Post, "done") => pass(env, "done/$stage/$agent", text(bytes)?)?,
+        _ => fail fragment.cell.no_route(url.path),
+    }
+}
+
+/// `POST …/copy?into=&offset=&bytes=`: one range of the stage's zip (a
+/// file's bytes, or a part of them) into the blobs of `into`, on the
+/// platform: never through the agent's computer, which may hold far less
+/// than its stage (2026-11-18: a 47 GB import failed on 20 GB). Hashed as
+/// R2 reads it, with its CRC-32 (the zip's own check, which the caller
+/// compares with the entry's: a damaged one is never taken for the file),
+/// then read again into `into`'s blob upload as the agent (or for its
+/// owner): the fragment checks the caller edits it, and the hash again as
+/// the bytes arrive. Answers `StageCopied`: the blob, by its bytes'
+/// SHA-256, and their CRC-32.
+priv fn copy(env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, stage: str, who: fragment.cell.routed.Signed) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let into = fragment.cell.named_fragment(query(url, "into"))?
+    let (offset, len) = ((nums.read_u64(query(url, "offset")) ?? fail fragment.cell.error.CellError.invalid("a copy's offset is a number of bytes")), (nums.read_u64(query(url, "bytes")) ?? fail fragment.cell.error.CellError.invalid("a copy's bytes is a number of bytes")))
+    let most = cfg.uploads_for(who.identity.kind).upload_max_bytes
+    if len == 0 {
+        fail fragment.cell.error.CellError.invalid("a copy holds a byte at least")
+    }
+    if len > most {
+        // Rust's `as usize`, 32 bits in the Wasm: what it says wraps there
+        fail fragment.cell.error.CellError.too_large("a copy", len & 0xffff_ffff, most & 0xffff_ffff)
+    }
+    let (key, heard) = readable(env, stage, who.identity.id)?
+    let size = (fragment.cell.js.object_size(env, STAGE, key)? ?? fail fragment.cell.error.CellError.host("stage $stage imports, and its zip is gone"))
+    let end = ((try offset.checked_add(len)).ok().filter({ e => e <= size }) ?? fail fragment.cell.error.CellError.invalid("bytes $offset to $offset+$len are past the zip's $size"))
+    let range = "bytes=$offset-${end - 1}"
+    let (sha, crc) = fragment.cell.js.digest_and_crc((fragment.cell.js.blob_get(env, STAGE, key, .Some(range.clone()))? ?? fail fragment.cell.error.CellError.host("stage $stage imports, and its zip is gone")).body)?
+    let body = (fragment.cell.js.blob_get(env, STAGE, key, .Some(range))? ?? fail fragment.cell.error.CellError.host("stage $stage imports, and its zip is gone")).body
+    let routed = fragment.cell.routed.Routed { name: into, url: url.clone(), signed: .Some(who.clone()), credential: .None }
+    let stored = fragment.cell.stream_to(env, routed, worker.Method.Put, "/api/blobs/$sha", body, len)?
+    if stored.status_code() != 200 {
+        return stored
+    }
+    // `StageCopied`, its hash 64 hex
+    heard_said(fragment.cell.json_response.json_passed(std.bytes.of_str("{\"sha256\":\"$sha\",\"bytes\":$len,\"crc32\":$crc}"))?, heard)?
+}
+
+/// Whether `agent` may read `stage` now (else the object's refusal): its
+/// zip's key, and whether this read is its import's word (`HEARD`).
+priv fn readable(env: worker.Env, stage: str, agent: str) -> (str, bool) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let at = text(ask(env, "readable/$stage/$agent", "")?)?
+    match base.split_once(at, "\n") {
+        .Some((key, _)) => (key.clone(), true),
+        .None => (at, false),
+    }
+}
+
+/// A stage read's answer, saying it was its import's word (`HEARD`).
+priv fn heard_said(move r: worker.Response, heard: bool) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if heard {
+        r.headers_mut().set(HEARD, "1") catch { e => fail e.cell() }
+    }
+    r
+}
+
+/// The mover's hand-off of an old agent's secrets (F11): the object says
+/// whether its command takes these kinds now, and whose Vault and agent
+/// they are for (it never sees a value); each value goes from here
+/// straight into that Vault, bound to the new agent's fragment, once per
+/// old agent and kind: the Vault keeps its receipt in the turn that puts
+/// it, so the same hand-off again, cut short or beside another, puts
+/// nothing (a person may have moved one out since). One the Vault refuses
+/// (its rules, a full Vault, a name another agent's secret holds) is left
+/// out of the answer; a Vault that could not be asked fails the call, and
+/// the mover tries again. No value is logged or put in an error: a body
+/// that does not read is refused in words of its own, never serde's,
+/// which quote what they read.
+priv fn handoff(env: worker.Env, old: str, move body: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let h: fragment.proto.migrations.Handoff = shape.decode_bytes<fragment.proto.migrations.Handoff>(base.bytes(body)) catch { _ => fail fragment.cell.error.CellError.invalid("a hand-off is {command, items: [{kind, value}]}, its kinds telegram_bot_token, openrouter_key and nostr_nsec") }
+    let kinds = fragment.core.migrations.handoff_kinds(h) catch { e => fail refused(e) }
+    let named = std.text.join(kinds.map({ k => k.as_str() }), ",")
+    let at = text(ask(env, "handoff/$old", "${h.command}\n$named")?)?
+    let (person, agent) = (base.split_once(at, "\n") ?? fail fragment.cell.error.CellError.host("a hand-off's Vault"))
+    let frag = agent_fragment(env, agent)?
+    let handed: Vec<str> = []
+    for item in h.items {
+        let put: Result<Vec<u8>, fragment.cell.error.CellError> = match fragment.core.migrations.vault_secret(item.kind, frag, item.value) {
+            .Some((name, put)) => try fragment.cell.vault.hand_off(env, person, name, "$old ${item.kind.as_str()}", put),
+            .None => .Err(fragment.cell.error.CellError.invalid("not a Nostr key")),
+        }
+        match put {
+            .Ok(_) => handed.push("\"${item.kind.as_str()}\""),
+            // refused by its rules: left on the old platform
+            .Err(e) => {
+                let status = e.code.status()
+                if status >= 500 {
+                    fail e
+                }
+                worker.console_log("migrations.handoff: $old ${item.kind.as_str()} refused ($status)")
+            }
+        }
+    }
+    // `HandedOff`, its kinds fixed words
+    fragment.cell.json_response.json_passed(std.bytes.of_str("{\"handed\":[${std.text.join(handed, ",")}]}"))?
+}
+
+/// The agent fragment `agent` (an identity) was made from: where its
+/// routines go, and what its Vault secrets name.
+priv fn agent_fragment(env: worker.Env, agent: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let profiles = fragment.cell.ask_registry<fragment.cell.registry.calls.ProfilesAnswer, fragment.cell.registry.calls.Profiles>(env, fragment.cell.registry.calls.Profiles { ids: ["$agent"], emails_of: [] })?
+    profiles.profiles.get_view(agent).and_then({ move p => p.fragment.clone() }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "$agent has no agent fragment")
+}
+
+/// One part of a stage's zip: the object says whether the mover may upload
+/// this stage now, and where (its upload made here once, the first part's);
+/// the request's own stream goes to R2 unread; the object takes the part.
+/// A refusal after the signature waits for the bytes it did not read.
+priv fn part(req: worker.Request, env: worker.Env, url: std.url.Url, mover: str, stage: str, n: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let sha = query(url, "sha256")
+    if sha.len() != 64 || !base.bytes(sha).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }) {
+        fail fragment.cell.error.CellError.invalid("a part's sha256 is 64 lowercase hex")
+    }
+    // its signed URL names its bytes' hash
+    if fragment.cell.authenticate(req, url, fragment.nip98.Payload.Streamed { sha256_hex: sha.clone() })? != mover {
+        fail not_mover()
+    }
+    let answered: Result<worker.Response, fragment.cell.error.CellError> = try part_taken(req, env, stage, n, sha)
+    if answered.is_err() {
+        fragment.cell.js.drain(req)?
+    }
+    answered?
+}
+
+/// `part`'s, once the mover signed it: its place asked, its stream sent to
+/// R2, and the object told.
+priv fn part_taken(req: worker.Request, env: worker.Env, stage: str, n: str, sha: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let n = (nums.read_u16(n).filter({ n => ((n.to_u32()) >= 1 && (n.to_u32()) <= fragment.proto.migrations.PARTS_MAX) }) ?? fail fragment.cell.error.CellError.invalid("a part's number is 1 to ${fragment.proto.migrations.PARTS_MAX}"))
+    let declared = req.headers().get("content-length") catch { e => fail e.cell() }
+    let bytes = declared.and_then({ move l => nums.read_u64(l) }) ?? 0
+    if bytes == 0 || bytes > fragment.proto.migrations.PART_MAX_BYTES {
+        fail fragment.cell.error.CellError.invalid("a part declares its content-length, 1 to ${fragment.proto.migrations.PART_MAX_BYTES} bytes")
+    }
+    // its key, then its upload (none yet: this part makes it)
+    let at = text(ask(env, "upload/$stage", "")?)?
+    let (key, upload) = (base.split_once(at, "\n") ?? fail fragment.cell.error.CellError.host("an upload's place"))
+    if upload.is_empty() {
+        let made = fragment.cell.js.upload_start(env, STAGE, key, "application/zip")?
+        let kept = text(ask(env, "upload/$stage", made.clone())?)?
+        upload = base.split_once(kept, "\n").map_or("", { move pair => pair.1 })
+        // another part made one first: this one goes
+        if upload != made {
+            fragment.cell.js.upload_abort(env, STAGE, key, made)?
+        }
+    }
+    let body = (req.body() ?? fail fragment.cell.error.CellError.invalid("a part has a body"))
+    let etag = fragment.cell.js.upload_part(env, STAGE, key, upload, n, worker.Data.ReadableStream(body))?
+    pass(env, "part/$stage/$n/$bytes/$sha", etag)?
+}
+
+/// The stage made whole from its parts, then its manifest written, last:
+/// the object checks the manifest and says which parts (`Migrations::
+/// complete`'s lines), R2 makes the zip, and the object is told it is done.
+priv fn complete(env: worker.Env, stage: str, move body: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let c: Complete = shape.decode_bytes<Complete>(base.bytes(body)) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+    let manifest = c.manifest
+    if manifest.len() > fragment.proto.migrations.MANIFEST_MAX_BYTES {
+        fail fragment.cell.error.CellError.too_large("a manifest", manifest.len(), fragment.proto.migrations.MANIFEST_MAX_BYTES)
+    }
+    let at = text(ask(env, "complete/$stage", "$manifest")?)?
+    let lines = at.lines()
+    let (prefix, upload, zip_bytes, done, simplex) = (line(lines, 0), line(lines, 1), line(lines, 2), line(lines, 3), line(lines, 4))
+    let zip_bytes = nums.read_u64(zip_bytes) ?? fail fragment.cell.error.CellError.host("a complete's size")
+    if !done.is_empty() {
+        return fragment.cell.json_response.json_answer(fragment.proto.migrations.StageCompleted { manifest_sha256: done.clone(), zip_bytes })?
+    }
+    // before the zip is made: a failure here is the mover's complete,
+    // tried again
+    if !simplex.is_empty() {
+        simplex_on(env, simplex)?
+    }
+    let parts = (seq.whole(seq.map(seq.after(lines, 5), { l => part_line(l) })) ?? fail fragment.cell.error.CellError.host("a complete's parts"))
+    // a complete cut off between the zip and its manifest is not done
+    // again: its attempt stalls, and the next stages afresh
+    let size = fragment.cell.js.upload_complete(env, STAGE, "$prefix${fragment.proto.migrations.STAGE_ZIP}", upload, parts)?
+    if size != zip_bytes {
+        fail fragment.cell.error.CellError.host("the zip made is $size bytes, its parts $zip_bytes")
+    }
+    // the manifest last: its presence is what staged means
+    fragment.cell.js.blob_put_bytes(env, STAGE, "$prefix${fragment.proto.migrations.STAGE_MANIFEST}", base.bytes(manifest))?
+    let sha = fragment.core.blob.sha256_hex(base.bytes(manifest))
+    pass(env, "completed/$stage/$sha/$size", "$manifest")?
+}
+
+/// `complete`'s: the line `n`, or none said.
+priv fn line(lines: [str], n: u64) -> str {
+    if n < lines.len() { lines[n].clone() } else { "" }
+}
+
+/// `complete`'s: a part's line, `<number> <etag>`.
+priv fn part_line(l: str) -> Option<(u16, str)> {
+    let .Some((n, etag)) = base.split_once(l, " ") else { return .None }
+    let .Some(n) = nums.read_u16(n) else { return .None }
+    .Some((n, etag))
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Complete {
+    @std.Json(raw: true)
+    @shape.Serde(raw: true)
+    priv manifest: str,
+}
+
+/// A stage that carries its owner's SimpleX chat (its manifest's
+/// `simplex`): their comped `seat` made always-on, as SimpleX runs only on
+/// a computer that stays on (FIN-492; a mover's, 2026-11-20). A seat that is
+/// paid, always-on already, or none is left as it is; so is a person wiped
+/// since the move bound them, whose stage lands as any other.
+priv fn simplex_on(env: worker.Env, person: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let mine = match (try fragment.cell.ask_registry<fragment.cell.registry.orgs.Mined, fragment.cell.registry.orgs.Mine>(env, fragment.cell.registry.orgs.Mine { by: fragment.cell.registry.calls.By.Identity("$person") })) {
+        .Ok(m) => m.mine.clone(),
+        // wiped (404) or being wiped (403, registry.rs `by`): no seat to
+        // keep on, and failing would fail every complete of the stage
+        .Err(e) if (e.code is .NotFound | .Forbidden) => {
+            worker.console_log("migrations.simplex: $person holds no seat to keep on: ${fragment.cell.error.named(e.code)}")
+            return
+        }
+        .Err(e) => fail e,
+    }
+    if mine.seat.filter({ s => s.comped && s.kind == fragment.proto.org.SeatKind.Seat }) is .Some(seat) {
+        let _ = fragment.cell.ask_registry<fragment.proto.org.OrgMember, fragment.cell.registry.orgs.CompKind>(env, fragment.cell.registry.orgs.CompKind { by: NAME.clone(), seat: seat.id, kind: fragment.proto.org.SeatKind.SeatAlwaysOn })?
+        worker.console_log("migrations.simplex: $person's comped seat made always-on")
+    }
+}
+
+priv fn query(url: std.url.Url, key: str) -> str {
+    seq.find(forms.of_url(url), { pair => pair.0 == key }).map_or("", { move pair => pair.1 })
+}
+
+priv fn text(move bytes: Vec<u8>) -> str fails { fragment.cell.error.CellError } {
+    std.text.from_utf8(bytes) catch { _ => fail fragment.cell.error.CellError.invalid("body: not UTF-8") }
+}
+
+priv fn old_ok(old: str) fails { fragment.cell.error.CellError } {
+    match fragment.proto.migrations.valid_old(old) {
+        true => {},
+        false => fail fragment.cell.error.CellError.invalid("an old agent's id is 1 to 64 of A-Z, a-z, 0-9, _ and -"),
+    }
+}
+
+priv fn text_ok(what: str, s: str) fails { fragment.cell.error.CellError } {
+    match s.len() <= fragment.proto.migrations.TEXT_MAX_BYTES {
+        true => {},
+        false => fail fragment.cell.error.CellError.too_large(what, s.len(), fragment.proto.migrations.TEXT_MAX_BYTES),
+    }
+}
+
+/// A refusal of the machine's, as the route answers it.
+priv fn refused(r: fragment.core.migrations.Refused) -> fragment.cell.error.CellError {
+    let code = match r {
+        .NotNow(_) | .Stale | .Begun | .Taken | .RetryTaken => fragment.proto.ErrorCode.Conflict,
+        .NotYours => fragment.proto.ErrorCode.Forbidden,
+        .NoStage => fragment.proto.ErrorCode.NotFound,
+        .Unfit(_) | .Why => fragment.proto.ErrorCode.InvalidRequest,
+    }
+    fragment.cell.error.CellError.new(code, r.message())
+}
+
+/// A hand-off as the object reads it: its command, then its kinds.
+priv fn handoff_in(body: str) -> (str, Vec<fragment.proto.migrations.SecretKind>) fails { fragment.cell.error.CellError } {
+    let (command, kinds) = (base.split_once(body, "\n") ?? (body.clone(), ""))
+    let read: Vec<fragment.proto.migrations.SecretKind> = []
+    for k in kinds.split(",") {
+        if !k.is_empty() {
+            read.push(fragment.proto.migrations.SecretKind.parse(k) ?? fail fragment.cell.error.CellError.invalid("no secret kind $k"))
+        }
+    }
+    (command, read)
+}
+
+// ---- the object
+
+/// A roster as the object reads it: its ids, and each agent's offer kept as
+/// it came (the page that offers it reads that).
+@derive(std.Json, shape.Serde)
+priv struct RosterIn {
+    priv snapshot: str,
+    priv people: Vec<PersonIn>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct PersonIn {
+    priv workos_id: str,
+    priv email: str,
+    priv agents: Vec<js.Raw>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct AgentIn {
+    priv old: str,
+}
+
+/// A bind's answer (`visit`): how many moves it offered, and whether its
+/// person is owed the comp (`comp_owed`).
+@derive(std.Json, shape.Serde)
+priv struct Bound {
+    priv bound: u32,
+    priv comp: bool,
+}
+
+/// An offer as its notice reads it (`RosterAgent`'s name and picture).
+@derive(std.Json, shape.Serde)
+priv struct OfferIn {
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv name: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv picture_url: Option<str>,
+}
+
+/// A manifest as the object checks it (the importer reads the rest).
+@derive(std.Json, shape.Serde)
+priv struct ManifestIn {
+    priv format: str,
+    priv old: str,
+    priv phase: str,
+    priv attempt: u32,
+    priv zip_bytes: u64,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv simplex: bool,
+}
+
+// A roster within its bounds, each WorkOS id and old id once: its people,
+// and each one's agents (old id, offer).
+// `Agents`: Vec<Vec<(str, str)>>
+
+priv fn read_roster(text: str) -> (RosterIn, Vec<Vec<(str, str)>>) fails { fragment.cell.error.CellError } {
+    let r: RosterIn = fragment.cell.json_body<RosterIn>(base.bytes(text))?
+    text_ok("snapshot", r.snapshot)?
+    if r.snapshot.is_empty() || r.people.len() > fragment.proto.migrations.ROSTER_PEOPLE_MAX {
+        fail fragment.cell.error.CellError.invalid("a roster names its snapshot, and at most ${fragment.proto.migrations.ROSTER_PEOPLE_MAX} people")
+    }
+    let agents: Vec<Vec<(str, str)>> = []
+    for p in r.people {
+        text_ok("workos_id", p.workos_id)?
+        text_ok("email", p.email)?
+        if p.workos_id.is_empty() || p.agents.len() > fragment.proto.migrations.ROSTER_AGENTS_MAX {
+            fail fragment.cell.error.CellError.invalid("a WorkOS id is not empty, with at most ${fragment.proto.migrations.ROSTER_AGENTS_MAX} old agents")
+        }
+        let theirs: Vec<(str, str)> = []
+        for a in p.agents {
+            let offer = a.text
+            let AgentIn { old } = fragment.cell.json_body<AgentIn>(base.bytes(offer))?
+            if !fragment.proto.migrations.valid_old(old) || offer.len() > OFFER_MAX_BYTES {
+                fail fragment.cell.error.CellError.invalid("an old agent's id is 1 to 64 of A-Z, a-z, 0-9, _ and -, its offer at most $OFFER_MAX_BYTES bytes")
+            }
+            theirs.push((old, "$offer"))
+        }
+        agents.push(theirs)
+    }
+    // each person and old agent once: an old agent under two people is
+    // whose? (refused, not guessed)
+    if twice(r.people.map({ p => p.workos_id.clone() })) || twice(seq.flat_map(agents, { theirs => theirs.map({ pair => pair.0.clone() }) })) {
+        fail fragment.cell.error.CellError.invalid("a roster names each WorkOS id and old agent once")
+    }
+    (r, agents)
+}
+
+/// `read_roster`'s: whether an id is there twice.
+priv fn twice(move ids: Vec<str>) -> bool {
+    let all = ids.len()
+    sorted.Set.of(ids).len() != all
+}
+
+// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
+pub struct MigrationsCell {
+    priv state: worker.State,
+    priv env: worker.Env,
+    priv raw: worker.JsValue,
+    priv cfg: fragment.cell.config.Config,
+    priv schema: fragment.cell.schema.Schema,
+    /// The WorkOS users whose moves this call changed: their people's
+    /// pages are told after it (`tell`).
+    priv changed: worker.RefCell<Vec<str>>,
+}
+
+pub fn MigrationsCell.new(state: worker.State, env: worker.Env) -> MigrationsCell needs { worker.Host } {
+    let raw = state.raw()
+    let schema = fragment.cell.schema.Schema.start(raw, state.storage().sql(), fragment.core.migrate.MIGRATIONS, "${state.id()}")
+    let cfg = fragment.cell.config.Config.from_env(env)
+    MigrationsCell { state, env, raw, cfg, schema, changed: worker.RefCell.new([]) }
+}
+
+pub fn MigrationsCell.fetch(me: MigrationsCell, req: worker.Request) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    if fragment.cell.routed.refused(req, me.cfg.deploy_id)? is .Some(refused) {
+        return refused
+    }
+    if fragment.cell.routed.probed(req, me.schema)? is .Some(probed) {
+        // a deploy's probe, the first to open it on new code: its alarm
+        // as this code arms it (an import quiet as it deploys is asked
+        // again with no other call: FIN-868)
+        if (try me.schema.ready()).is_ok() {
+            if (try me.arm()) is .Err(e) {
+                worker.console_error("migrations.arm-failed: ${fragment.cell.error.named(e.code)}")
+            }
+        }
+        return probed
+    }
+    match (try me.route(req)) {
+        .Ok(answer) => answer,
+        .Err(e) => e.response()?,
+    }
+}
+
+pub fn MigrationsCell.alarm(me: MigrationsCell) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    if me.schema.refused_alarm(me.state, .None)? {
+        return worker.Response.ok("")?
+    }
+    let ran: Result<(), fragment.cell.error.CellError> = match (try me.supervise()) {
+        .Ok(()) => try me.outboxes(),
+        .Err(e) => .Err(e),
+    }
+    if ran is .Err(e) {
+        worker.console_error("migrations.alarm-failed: ${fragment.cell.error.named(e.code)}")
+        // looked at again in a minute
+        let _ = try fragment.cell.js.set_alarm(me.raw, fragment.cell.js.now_ms() + 60_000)
+    }
+    me.tell()
+    worker.Response.ok("")?
+}
+
+priv fn MigrationsCell.parts(me: MigrationsCell) -> Parts needs { worker.Host } {
+    Parts { sql: me.state.storage().sql(), changed: me.changed.clone() }
+}
+
+/// The object's clock: real time, moved by the `clock` lever on a fleet
+/// with levers.
+priv fn MigrationsCell.now(me: MigrationsCell) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let offset = match me.cfg.test_hooks {
+        true => (me.parts().meta("clock_offset")?.and_then({ move o => nums.read_i64(o) }) ?? 0),
+        false => 0,
+    }
+    fragment.cell.js.now_ms() + offset
+}
+
+/// Changes, each stored with its effects queued, in one transaction.
+priv fn MigrationsCell.commit(me: MigrationsCell, move steps: Vec<fragment.core.migrations.Step>, now: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if steps.is_empty() {
+        return
+    }
+    let parts = me.parts()
+    fragment.cell.js.transaction_sync(me.raw, { => try parts.apply_all(steps, now) })?
+}
+
+/// Its one route: a call, named by its path, its body as text,
+/// answered at once (it asks no one), and its alarm set to its earliest
+/// deadline after.
+priv fn MigrationsCell.route(me: MigrationsCell, req: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.schema.ready()?
+    let body = req.text() catch { e => fail e.cell() }
+    let answer: Result<worker.Response, fragment.cell.error.CellError> = try me.call(req.path(), body)
+    me.arm()?
+    me.tell()
+    answer?
+}
+
+/// The people whose moves changed, told (`principal::calls::Changed`), so
+/// each open page reads its notices again: at most `TELLS_MAX`, best
+/// effort (a page that missed it reads them as it reconnects).
+priv fn MigrationsCell.tell(me: MigrationsCell) needs { worker.Host } {
+    let workos: Vec<str> = me.changed.replace([])
+    workos.sort()
+    workos.dedup()
+    let parts = me.parts()
+    let people: Vec<str> = seq.filter_map(workos, { w => base.flat((try parts.person_of(w)).ok()) })
+    people.sort()
+    people.dedup()
+    for person in seq.first_of(people, TELLS_MAX) {
+        if (try fragment.cell.principal.ask<fragment.cell.error.Nothing, fragment.cell.principal.calls.Changed>(me.env, person, fragment.cell.principal.calls.Changed {})) is .Err(e) {
+            worker.console_error("migrations.tell-failed: $person: ${fragment.cell.error.named(e.code)}")
+        }
+    }
+}
+
+priv fn MigrationsCell.call(me: MigrationsCell, path: str, move body: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let parts = me.parts()
+    let at: Vec<str> = path.split("/")
+    let .At(_, .At("migrations", .At(op, args_segs))) = routes.of(at) else { fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $path") }
+    let args = args_segs.list()
+    match (op, routes.of(args)) {
+        ("roster", .End) => fragment.cell.json_response.json_answer(me.roster(body)?)?,
+        ("bind", .At(workos_id, .End)) => {
+            let bound = me.bind(workos_id, body)?
+            fragment.cell.json_response.json_answer(Bound { bound, comp: me.comp_owed(workos_id)? })?
+        }
+        // the comp given (F5): never again
+        ("comped", .At(workos_id, .End)) => {
+            parts.exec("UPDATE people SET comped_ms = COALESCE(comped_ms, ?) WHERE workos_id = ?", [.Integer(me.now()?), text_value(workos_id)])?
+            worker.Response.ok("") catch { e => fail e.cell() }
+        }
+        ("mailbox", .End) => fragment.cell.json_response.json_answer(me.mailbox()?)?,
+        ("report", .At(old, .End)) => fragment.cell.json_response.json_answer(me.report(old, fragment.cell.json_body<fragment.proto.migrations.Report>(base.bytes(body))?)?)?,
+        // the mover's hand-off (F11; body: its command, then its kinds):
+        // whose Vault, and which agent's
+        ("handoff", .At(old, .End)) => {
+            let (command, kinds) = handoff_in(body)?
+            let m = (parts.get(old)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no old agent $old in the move"))
+            fragment.core.migrations.handoff(m, command, kinds) catch { e => fail refused(e) }
+            let person = (parts.person_of(m.workos_id)? ?? fail fragment.cell.error.CellError.host("$old moves with no person bound"))
+            worker.Response.ok("$person\n${(m.agent ?? std.Default.default())}") catch { e => fail e.cell() }
+        }
+        ("list", .At(after, .End)) => {
+            let rows = parts.rows(ADMIN_PAGE, [text_value(after), .Integer(PAGE.to_i64() + 1)])?
+            let next = base.then(rows.len() > PAGE, { => js.at(rows[PAGE - 1], "old") })
+            fragment.cell.json_response.json_answer(js.obj([("moves", js.list(seq.map(seq.first_of(rows, PAGE), { r => js.sorted(r) }))), ("next", shape.of(next))]))?
+        }
+        ("act", .At(old, .At(act, .End))) => {
+            let (by, why) = (base.split_once(body, "\n") ?? (body.clone(), ""))
+            me.act(old, act, why)?
+            worker.console_log("migrations.staff: $act $old by $by")
+            fragment.cell.json_response.json_answer(seq.last(parts.rows(ADMIN_ONE, [text_value(old)])?).map({ move r => js.sorted(r) }))?
+        }
+        // where its zip goes, and its upload: the one the router made
+        // (the body) held, unless one is already
+        ("upload", .At(stage, .End)) => {
+            let m = me.may_upload(stage)?
+            if !body.is_empty() {
+                parts.exec("INSERT INTO uploads (stage, upload_id, created_ms) VALUES (?, ?, ?) ON CONFLICT (stage) DO NOTHING", [text_value(stage), text_value(body), .Integer(me.now()?)])?
+            }
+            let upload = (parts.rows("SELECT upload_id FROM uploads WHERE stage = ?", [text_value(stage)])?.get_view(0).and_then({ move r => js.at(r, "upload_id").as_str() }) ?? "")
+            worker.Response.ok("${fragment.proto.migrations.stage_prefix(m.phase, m.old, m.attempt)}${fragment.proto.migrations.STAGE_ZIP}\n$upload") catch { e => fail e.cell() }
+        }
+        ("part", .At(stage, .At(n, .At(bytes, .At(sha256, .End))))) => {
+            let _ = me.may_upload(stage)?
+            let part = fragment.proto.migrations.StagePart { n: (nums.read_u64(n) ?? fail fragment.cell.error.CellError.invalid("$n is no number")).to_u32(), bytes: (nums.read_u64(bytes) ?? fail fragment.cell.error.CellError.invalid("$bytes is no number")), sha256: "$sha256", etag: body }
+            parts.exec(
+                "INSERT INTO parts (stage, n, bytes, sha256, etag) VALUES (?, ?, ?, ?, ?) ON CONFLICT (stage, n) DO UPDATE SET bytes = excluded.bytes, sha256 = excluded.sha256, etag = excluded.etag",
+                [text_value(stage), .Integer(part.n.to_i64()), .Integer(part.bytes.to_i64()), text_value(part.sha256), text_value(part.etag)],
+            )?
+            fragment.cell.json_response.json_answer(part)?
+        }
+        ("parts", .At(stage, .End)) => {
+            let _ = me.may_upload(stage)?
+            fragment.cell.json_response.json_answer(fragment.proto.migrations.StageParts { parts: parts.stage_parts(stage)? })?
+        }
+        ("complete", .At(stage, .End)) => {
+            let lines = me.complete(stage, body)?
+            worker.Response.ok(lines) catch { e => fail e.cell() }
+        }
+        // the manifest written (the body), kept for the new agent's open
+        ("completed", .At(stage, .At(sha, .At(bytes, .End)))) => {
+            let _ = me.may_upload(stage)?
+            let done = fragment.proto.migrations.StageCompleted { manifest_sha256: "$sha", zip_bytes: (nums.read_u64(bytes) ?? fail fragment.cell.error.CellError.invalid("$bytes is no number")) }
+            parts.exec("UPDATE uploads SET manifest_sha256 = ?, zip_bytes = ?, manifest = ? WHERE stage = ?", [text_value(sha), .Integer(done.zip_bytes.to_i64()), text_value(body), text_value(stage)])?
+            fragment.cell.json_response.json_answer(done)?
+        }
+        // the new agent's reads, each its own stage's, while it imports
+        // `StageOpened`: the stage's id (of the old ids' alphabet, checked
+        // by `of_stage`) and the manifest as its complete read it whole,
+        // JSON as it was written: set in place, read again by no one here
+        ("open", .At(stage, .At(agent, .End))) => {
+            let m = me.of_stage(stage)?
+            if (fragment.core.migrations.open(m, agent, stage) catch { e => fail refused(e) }) is .Some(s) {
+                me.commit([s], me.now()?)?
+            }
+            let manifest = (parts.rows("SELECT manifest FROM uploads WHERE stage = ?", [text_value(stage)])?.get_view(0).and_then({ move r => js.at(r, "manifest").as_str() }) ?? fail fragment.cell.error.CellError.host("stage $stage imports, and its manifest is gone"))
+            fragment.cell.json_response.json_passed(std.bytes.of_str("{\"stage\":\"$stage\",\"manifest\":$manifest}"))?
+        }
+        // its key; and, a line after, that the read is its import's word
+        // (FIN-868: a quiet import is asked again, and its computer held)
+        ("readable", .At(stage, .At(agent, .End))) => {
+            let (m, now) = (me.of_stage(stage)?, me.now()?)
+            let heard = fragment.core.migrations.heard(m, agent, stage, now) catch { e => fail refused(e) }
+            let said = if heard.is_some() { "\nheard" } else { "" }
+            if heard is .Some(s) {
+                me.commit([s], now)?
+            }
+            worker.Response.ok("${fragment.proto.migrations.stage_prefix(m.phase, m.old, m.attempt)}${fragment.proto.migrations.STAGE_ZIP}$said") catch { e => fail e.cell() }
+        }
+        ("done", .At(stage, .At(agent, .End))) => {
+            let done: fragment.proto.migrations.StageDone = fragment.cell.json_body<fragment.proto.migrations.StageDone>(base.bytes(body))?
+            if done.why is .Some(why) {
+                text_ok("why", why)?
+            }
+            let m = me.of_stage(stage)?
+            let now = me.now()?
+            let state = match fragment.core.migrations.done(m, agent, stage, done, now) catch { e => fail refused(e) } {
+                .None => m.state,
+                .Some(s) => {
+                    let state = s.to.state
+                    me.commit([s], now)?
+                    state
+                }
+            }
+            fragment.cell.json_response.json_answer(fragment.proto.migrations.MoveAt { state })?
+        }
+        // a person's: their open moves' offers (none known: empty, for the
+        // router to bind them by their WorkOS user, the body's 2nd line)
+        ("notices", .End) => me.notices(body)?,
+        ("offers", .End) => me.offers(body)?,
+        // a person's answer (body: who; a Yes's agent, its owner and
+        // the chat it names after, if any)
+        ("answer", .At(old, .At(op, .End))) => {
+            let lines = body.lines()
+            let person = line(lines, 0)
+            let agent = base.then(lines.len() > 2, { => (lines[1].clone(), lines[2].clone()) })
+            let chat = base.some_text(line(lines, 3))
+            let (state, _) = me.answer(old, .Some(person), op, agent, chat)?
+            fragment.cell.json_response.json_answer(fragment.proto.migrations.MoveAt { state })?
+        }
+        // where its picture is, for its person alone
+        ("picture", .At(old, .End)) => {
+            let (_, offer) = me.offer_of(old, body)?
+            worker.Response.ok((offer.picture_url ?? std.Default.default())) catch { e => fail e.cell() }
+        }
+        ("test", .End) if me.cfg.test_hooks => me.r#test(js.parse(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") })?,
+        _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $path"),
+    }
+}
+
+/// A roster, whole: new rows listed (or open, their person bound here
+/// already), rows the last listed and this does not withdrawn unless
+/// asked, and rows withdrawn by an earlier roster listed again.
+priv fn MigrationsCell.roster(me: MigrationsCell, roster: str) -> fragment.proto.migrations.RosterTaken needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (r, agents) = read_roster(roster)?
+    let parts = me.parts()
+    if parts.meta("snapshot")? == .Some(r.snapshot.clone()) {
+        return fragment.proto.migrations.RosterTaken { bound: 0, withdrawn: 0, replay: true }
+    }
+    let now = me.now()?
+    fragment.cell.js.transaction_sync(me.raw, { => try parts.take_roster(r, agents, now) })?
+}
+
+/// A person opening the move: the WorkOS user's rows bound to them (a
+/// user is one person's: another's is refused), each listed move
+/// offered. How many were.
+priv fn MigrationsCell.bind(me: MigrationsCell, workos_id: str, person: str) -> u32 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let parts = me.parts()
+    if (parts.person_of(workos_id)? is .Some(p) && p != person) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "this WorkOS user is another person's here")
+    }
+    let now = me.now()?
+    fragment.cell.js.transaction_sync(me.raw, { => try parts.bind_people(workos_id, person, now) })?
+}
+
+/// A person's open moves, oldest first, each as the offer that must be
+/// answered; `body` is who (`person`), then the WorkOS user to bind them
+/// by when the router asked. One not known here answers nothing at all.
+priv fn MigrationsCell.notices(me: MigrationsCell, body: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(person) = me.known(body)? else { return worker.Response.ok("") catch { e => fail e.cell() } }
+    let parts = me.parts()
+    let rows = parts.rows(
+        "SELECT m.old, m.offer FROM moves m JOIN people p ON p.workos_id = m.workos_id WHERE p.person = ? AND m.state = 'open' ORDER BY m.since_ms, m.old",
+        [text_value(person)],
+    )?
+    let page = "${me.cfg.platform()}/move"
+    let notices: Vec<fragment.proto.notice.Notice> = []
+    for r in rows {
+        let o = fragment.cell.json_body<OfferIn>(base.bytes(js.at(r, "offer").as_str() ?? ""))?
+        notices.push(fragment.core.migrations.offer(js.at(r, "old").as_str() ?? "", o.name, o.picture_url.is_some(), page))
+    }
+    fragment.cell.json_response.json_answer(fragment.proto.notice.NoticeList { notices, changelog: .None })?
+}
+
+/// Who a person's read is for (`body`: who, then the WorkOS user to bind
+/// them by when the router asked), known here: `None` when not. Their
+/// WorkOS user being another person's here, they are known by none.
+priv fn MigrationsCell.known(me: MigrationsCell, body: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (person, subject) = (base.split_once(body, "\n") ?? (body.clone(), ""))
+    if !subject.is_empty() {
+        match (try me.bind(subject, person)) {
+            .Ok(_) => {}
+            .Err(e) if e.code == fragment.proto.ErrorCode.Conflict => {
+                worker.console_error("migrations.known: $person: ${fragment.cell.error.named(e.code)}")
+                return .None
+            }
+            .Err(e) => fail e,
+        }
+        // this read answers what binding them offered
+        me.changed.with({ mut it => it.clear() })
+    }
+    let known = !me.parts().rows("SELECT 1 AS n FROM people WHERE person = ? LIMIT 1", [text_value(person)])?.is_empty()
+    base.then(known, { => person.clone() })
+}
+
+/// A person's old agents, each where its move is, in the server's words
+/// (`Offers`, for `/move`): all but those no roster offers them now.
+priv fn MigrationsCell.offers(me: MigrationsCell, body: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(person) = me.known(body)? else { return worker.Response.ok("") catch { e => fail e.cell() } }
+    let rows = me.parts().rows(
+        "SELECT m.*, c.value AS named_chat FROM moves m JOIN people p ON p.workos_id = m.workos_id LEFT JOIN meta c ON c.key = 'chat:' || m.old WHERE p.person = ? AND m.state <> 'withdrawn' ORDER BY m.since_ms, m.old",
+        [text_value(person)],
+    )?
+    let offers: Vec<fragment.proto.migrations.Offer> = []
+    for r in rows {
+        let m = fragment.core.migrations.Move.read(r) catch { e => fail fragment.cell.error.CellError.host("$e") }
+        let o = fragment.cell.json_body<OfferIn>(base.bytes(js.at(r, "offer").as_str() ?? ""))?
+        let chat = js.at(r, "named_chat").as_str()
+        offers.push(fragment.proto.migrations.Offer { said: fragment.core.migrations.said(m, o.name), image: base.then(o.picture_url.is_some(), { => "/api/migrations/offers/${m.old}/picture" }), state: m.state, agent: m.agent, chat, name: o.name, old: m.old })
+    }
+    fragment.cell.json_response.json_answer(fragment.proto.migrations.Offers { offers })?
+}
+
+/// `old`'s move and its roster offer, if it is `person`'s (404 otherwise:
+/// no one learns of another's).
+priv fn MigrationsCell.offer_of(me: MigrationsCell, old: str, person: str) -> (fragment.core.migrations.Move, OfferIn) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let parts = me.parts()
+    let m = (parts.get(old)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no offer $old of yours"))
+    if parts.person_of(m.workos_id)? != .Some(person.clone()) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no offer $old of yours")
+    }
+    let offer = (seq.last(parts.rows("SELECT offer FROM moves WHERE old = ?", [text_value(old)])?).and_then({ move r => js.at(r, "offer").as_str() }) ?? "")
+    (m, fragment.cell.json_body<OfferIn>(base.bytes(offer))?)
+}
+
+/// A person's answer to `old`'s offer (`later`, `never`, `ask-again`,
+/// `yes` with an agent and its owner): `person` names who answers, its
+/// move theirs (404 otherwise); `None` is a lever's, for its person.
+/// A Yes binds an agent of the person's own alone (403): a new one, or
+/// one they had already, that no other move is bound to (409,
+/// `machine::yes_into`), and keeps the chat it names (`chat_key`), or
+/// none, with that binding. The move's state and attempt after.
+priv fn MigrationsCell.answer(me: MigrationsCell, old: str, person: Option<str>, op: str, agent: Option<(str, str)>, chat: Option<str>) -> (fragment.proto.migrations.MoveState, u32) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let parts = me.parts()
+    let m = match person {
+        .Some(p) => me.offer_of(old, p)?.0,
+        .None => (parts.get(old)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no old agent $old")),
+    }
+    let theirs = (parts.person_of(m.workos_id)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "its person is not known here yet"))
+    let now = me.now()?
+    let outcome: Option<fragment.core.migrations.Step> = match (op, agent) {
+        ("later", _) => fragment.core.migrations.later(m, now) catch { e => fail refused(e) },
+        ("never", _) => fragment.core.migrations.never(m, now) catch { e => fail refused(e) },
+        ("ask-again" | "ask_again", _) => fragment.core.migrations.ask_again(m, now) catch { e => fail refused(e) },
+        ("yes", .Some((agent, owner))) if fragment.core.permit.owner_is(theirs, owner) => {
+            let elsewhere = me.bound_elsewhere(old, agent)?
+            fragment.core.migrations.yes_into(m, agent, elsewhere, now) catch { e => fail refused(e) }
+        }
+        ("yes", _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "yes binds an agent of the person's own"),
+        (other, _) => fail fragment.cell.error.CellError.invalid("no answer $other"),
+    }
+    match outcome {
+        .None => (m.state, m.attempt),
+        .Some(s) if op == "yes" => {
+            let at = (s.to.state, s.to.attempt)
+            fragment.cell.js.transaction_sync(me.raw, { => try parts.said_yes(s, chat, now) })?
+            at
+        }
+        .Some(s) => {
+            let at = (s.to.state, s.to.attempt)
+            me.commit([s], now)?
+            at
+        }
+    }
+}
+
+/// Whether a move other than `old`'s is bound to `agent`: an agent takes
+/// in one move, ever (`machine::yes_into`, `machine::retry_into`).
+priv fn MigrationsCell.bound_elsewhere(me: MigrationsCell, old: str, agent: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    !me.parts().rows("SELECT old FROM moves WHERE agent = ? AND old <> ? LIMIT 1", [text_value(agent), text_value(old)])?.is_empty()
+}
+
+/// Whether the WorkOS user's person is owed the move's comp (F5): an
+/// old agent the roster offers or moves, and not comped yet. (Their
+/// `comp_until_ms`, the 30-day end a release before wrote, is read by
+/// nothing now: the seat has no end.)
+priv fn MigrationsCell.comp_owed(me: MigrationsCell, workos_id: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.parts().rows(
+        "SELECT 1 AS owed FROM people WHERE workos_id = ? AND comped_ms IS NULL AND EXISTS (SELECT 1 FROM moves m WHERE m.workos_id = people.workos_id AND m.state <> 'withdrawn')",
+        [text_value(workos_id)],
+    )?
+    !rows.is_empty()
+}
+
+/// The mover's commands, oldest first.
+priv fn MigrationsCell.mailbox(me: MigrationsCell) -> fragment.proto.migrations.Mailbox needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let moves = me.parts().moves("SELECT * FROM moves WHERE command IS NOT NULL ORDER BY since_ms, old LIMIT ?", [.Integer(fragment.proto.migrations.MAILBOX_MAX.to_i64())])?
+    fragment.proto.migrations.Mailbox { commands: seq.filter_map(moves, { m => m.command() }) }
+}
+
+priv fn MigrationsCell.report(me: MigrationsCell, old: str, r: fragment.proto.migrations.Report) -> fragment.proto.migrations.Reported needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let parts = me.parts()
+    let m = (parts.get(old)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no old agent $old in the move"))
+    // staged means its stage is complete: its manifest written, the one reported
+    if r.kind == "staged" && m.command_id() == .Some(r.command.clone()) && r.seq > m.seq {
+        let stage = m.stage() ?? ""
+        let written = parts.rows("SELECT manifest_sha256 FROM uploads WHERE stage = ?", [text_value(stage)])?.get_view(0).and_then({ move u => js.at(u, "manifest_sha256").as_str() })
+        if written.is_none() || written != r.manifest_sha256 {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "staged, but its stage is not complete with that manifest (POST …/complete first)")
+        }
+    }
+    let now = me.now()?
+    match fragment.core.migrations.report(m, r, now) catch { e => fail refused(e) } {
+        .None => fragment.proto.migrations.Reported { state: m.state, attempt: m.attempt, taken: false },
+        .Some(s) => {
+            let answer = fragment.proto.migrations.Reported { state: s.to.state, attempt: s.to.attempt, taken: true }
+            me.commit([s], now)?
+            answer
+        }
+    }
+}
+
+/// Staff's act on `old`'s move. A withdrawal of an old agent no roster
+/// has listed yet keeps a row of its own (`Move::unlisted`), which the
+/// roster's then fills in.
+priv fn MigrationsCell.act(me: MigrationsCell, old: str, act: str, why: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let parts = me.parts()
+    let now = me.now()?
+    let found = parts.get(old)?
+    let m = match (found.clone(), act) {
+        (.Some(m), _) => m,
+        (.None, "withdraw") => fragment.core.migrations.Move.unlisted(old, now),
+        (.None, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no old agent $old in the move"),
+    }
+    let outcome: Option<fragment.core.migrations.Step> = match act {
+        // a retry imports into its agent again: refused while another
+        // move is bound to that agent, as a Yes into it is
+        "retry" => {
+            let elsewhere = match m.agent {
+                .Some(a) => me.bound_elsewhere(old, a)?,
+                .None => false,
+            }
+            fragment.core.migrations.retry_into(m, elsewhere, now) catch { e => fail refused(e) }
+        }
+        "restart-old" => fragment.core.migrations.restart_old(m, now) catch { e => fail refused(e) },
+        "retire" => fragment.core.migrations.retire(m, now) catch { e => fail refused(e) },
+        "withdraw" => fragment.core.migrations.withdraw(m, why, now) catch { e => fail refused(e) },
+        "include" => {
+            let bound = parts.person_of(m.workos_id)?.is_some()
+            fragment.core.migrations.include(m, bound, now) catch { e => fail refused(e) }
+        }
+        other => fail fragment.cell.error.CellError.invalid("no act $other"),
+    }
+    let repair = act == "retry" && m.awaits_retire()
+    match (outcome, found) {
+        (.Some(s), .None) => parts.insert(s.to, "{}")?,
+        (.Some(s), .Some(_)) if repair => fragment.cell.js.transaction_sync(me.raw, { => try parts.repaired(s, now) })?,
+        (.Some(s), .Some(_)) => me.commit([s], now)?,
+        (.None, _) => {},
+    }
+}
+
+/// The move whose stage `stage` names, if any (404 otherwise).
+priv fn MigrationsCell.of_stage(me: MigrationsCell, stage: str) -> fragment.core.migrations.Move needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (old, _, _) = (fragment.proto.migrations.parse_stage(stage) ?? fail refused(fragment.core.migrations.Refused.NoStage))
+    let parts = me.parts()
+    (parts.get(old)? ?? fail refused(fragment.core.migrations.Refused.NoStage))
+}
+
+/// Whether the mover may upload `stage` now: its move (403 for a stage
+/// that is not its current command's, 409 while it does not stage).
+priv fn MigrationsCell.may_upload(me: MigrationsCell, stage: str) -> fragment.core.migrations.Move needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (old, _, _) = (fragment.proto.migrations.parse_stage(stage) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "not the stage this old agent's current stop_and_stage names"))
+    let parts = me.parts()
+    let m = (parts.get(old)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "not the stage this old agent's current stop_and_stage names"))
+    fragment.core.migrations.uploadable(m, stage) catch { r => fail match r {
+        .NotYours => fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "not the stage this old agent's current stop_and_stage names"),
+        r => refused(r),
+    } }
+    m
+}
+
+/// A complete's manifest checked against its move and its parts: what
+/// the router makes the zip of, as lines (its prefix, its upload, the
+/// zip's size, the manifest's SHA-256 when this complete was done
+/// already, then each part's number and etag), none of it the
+/// router's to read but there.
+priv fn MigrationsCell.complete(me: MigrationsCell, stage: str, manifest: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let m = me.may_upload(stage)?
+    let parts = me.parts()
+    let upload = (seq.last(parts.rows("SELECT upload_id, manifest_sha256, zip_bytes FROM uploads WHERE stage = ?", [text_value(stage)])?) ?? fail fragment.cell.error.CellError.invalid("no part of this stage was taken"))
+    let (prefix, upload_id) = (fragment.proto.migrations.stage_prefix(m.phase, m.old, m.attempt), js.at(upload, "upload_id").as_str() ?? "")
+    if js.at(upload, "manifest_sha256").as_str() is .Some(done) {
+        return "$prefix\n$upload_id\n${(js.at(upload, "zip_bytes").as_u64() ?? 0)}\n$done\n\n"
+    }
+    let taken = parts.stage_parts(stage)?
+    let zip_bytes: u64 = taken.fold(0u64, { sum, p => sum + p.bytes })
+    let f: ManifestIn = fragment.cell.json_body<ManifestIn>(base.bytes(manifest))?
+    // a part missing shows here; one too small, R2 refuses; the zip's
+    // own hash is the importer's to check (its manifest's `zip_sha256`)
+    if f.format != fragment.proto.migrations.STAGE_FORMAT || f.old != m.old || f.phase != m.phase.as_str() || f.attempt != m.attempt || taken.is_empty() || zip_bytes != f.zip_bytes {
+        fail fragment.cell.error.CellError.invalid("the stage is not complete: its manifest is not this attempt's in ${fragment.proto.migrations.STAGE_FORMAT}, or its parts, $zip_bytes bytes, are not its zip")
+    }
+    // whose comped seat its SimpleX chat makes always-on (`simplex_on`)
+    let simplex = if f.simplex { parts.person_of(m.workos_id)? ?? "" } else { "" }
+    let lines = "$prefix\n$upload_id\n$zip_bytes\n\n$simplex\n"
+    for p in taken {
+        lines.push("${p.n} ${p.etag}\n")
+    }
+    lines
+}
+
+/// The supervisor: each move whose deadline passed, then phase 2's
+/// cutoff. A pass is bounded; one that left work runs again soon.
+priv fn MigrationsCell.supervise(me: MigrationsCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = me.now()?
+    let parts = me.parts()
+    let due = parts.moves("SELECT * FROM moves WHERE deadline_ms IS NOT NULL AND deadline_ms <= ? ORDER BY deadline_ms LIMIT ?", [.Integer(now), .Integer(PASS_MAX.to_i64())])?
+    // and the opened imports gone quiet, whose time no row stores (FIN-868)
+    let quiet = parts.moves("SELECT * FROM moves WHERE ${fragment.core.migrations.QUIET_WHERE} AND ${fragment.core.migrations.QUIET_AT_SQL} <= ? LIMIT ?", [.Integer(fragment.core.migrations.QUIET_MS), .Integer(now), .Integer(PASS_MAX.to_i64())])?
+    let busy = due.len() == PASS_MAX || quiet.len() == PASS_MAX
+    let quiet = quiet.filter({ q => !due.any({ d => d.old == q.old }) })
+    me.commit(seq.filter_map(seq.joined(due, quiet), { m => fragment.core.migrations.tick(m, now) }), now)?
+    if me.cutoff_ms().filter({ c => now >= c }) is .Some(cutoff_ms) {
+        let in_flight = parts.count("SELECT COUNT(*) AS n FROM moves WHERE state = 'archiving'")?
+        let room = fragment.core.migrations.ARCHIVING_MAX.saturating_sub(in_flight)
+        if room > 0 {
+            let unasked = parts.moves(UNASKED_FIRST, [.Integer(room.to_i64())])?
+            busy = busy || unasked.len() == room
+            me.commit(seq.filter_map(unasked, { m => fragment.core.migrations.cutoff(m, cutoff_ms, now) }), now)?
+        }
+    }
+    match busy {
+        true => fragment.cell.js.set_alarm(me.raw, fragment.cell.js.now_ms() + AGAIN_MS)?,
+        false => me.arm()?,
+    }
+}
+
+/// What the alarm sends after its pass: each stage done with deleted
+/// (its unfinished upload aborted first), a few a pass; and each routine
+/// due appended to its agent's own fragment, keyed by its stage and how
+/// many it had, so a retry appends it once. One that keeps failing goes
+/// after `ROUTINE_TRIES` (the move's own deadline holds it, unopened).
+/// Then the alarm again, at the next.
+priv fn MigrationsCell.outboxes(me: MigrationsCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let parts = me.parts()
+    for r in parts.rows("SELECT prefix FROM sweeps ORDER BY at_ms, prefix LIMIT ?", [.Integer(SWEEPS_A_PASS)])? {
+        let prefix = js.at(r, "prefix").as_str() ?? ""
+        // the stage its prefix is (`p1/<old>/<attempt>/`)
+        let stage = match routes.of(base.cut_end(prefix, "/").splitn("/", 3)) {
+            .At(phase, .At(old, .At(attempt, .End))) if (phase is "p1" | "p2") => "$old.$phase.$attempt",
+            _ => fail fragment.cell.error.CellError.host("$prefix is no stage's prefix"),
+        }
+        if parts.rows("SELECT upload_id FROM uploads WHERE stage = ? AND manifest_sha256 IS NULL", [text_value(stage)])?.get_view(0) is .Some(u) {
+            fragment.cell.js.upload_abort(me.env, STAGE, "$prefix${fragment.proto.migrations.STAGE_ZIP}", js.at(u, "upload_id").as_str() ?? "")?
+        }
+        if !fragment.cell.js.blob_delete_under(me.env, STAGE, prefix, SWEEP_PAGES)?.1 {
+            for q in ["DELETE FROM parts WHERE stage = ?", "DELETE FROM uploads WHERE stage = ?"] {
+                parts.exec(q, [text_value(stage)])?
+            }
+            parts.exec("DELETE FROM sweeps WHERE prefix = ?", [text_value(prefix)])?
+        }
+    }
+    let now = me.now()?
+    for r in parts.rows("SELECT stage, agent, tries FROM routines WHERE next_ms <= ? ORDER BY next_ms LIMIT ?", [.Integer(now), .Integer(ROUTINES_A_PASS)])? {
+        let (stage, tries) = (js.at(r, "stage").as_str() ?? "", js.at(r, "tries").as_i64() ?? 0)
+        match (try me.routine(stage, js.at(r, "agent").as_str() ?? "")) {
+            .Ok(()) => parts.exec("DELETE FROM routines WHERE stage = ?", [text_value(stage)])?,
+            .Err(e) if tries + 1 >= ROUTINE_TRIES => {
+                worker.console_error("migrations.routine-dropped: $stage: ${fragment.cell.error.named(e.code)}")
+                parts.exec("DELETE FROM routines WHERE stage = ?", [text_value(stage)])?
+            }
+            .Err(e) => {
+                worker.console_error("migrations.routine-failed: $stage (try ${tries + 1}): ${fragment.cell.error.named(e.code)}")
+                let next = now + (ROUTINE_RETRY_MS << std.num.clamp(tries, 0, 10))
+                parts.exec("UPDATE routines SET tries = ?, next_ms = ? WHERE stage = ?", [.Integer(tries + 1), .Integer(next), text_value(stage)])?
+            }
+        }
+    }
+    me.arm()?
+}
+
+/// One routine into `agent`'s own fragment, for `stage`, while the
+/// move still imports it.
+priv fn MigrationsCell.routine(me: MigrationsCell, stage: str, agent: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let m = me.of_stage(stage)?
+    if m.state != fragment.proto.migrations.MoveState.Importing || m.stage() != .Some(stage.clone()) {
+        return
+    }
+    // the chat its Yes named while it still holds the import: deleted,
+    // or the agent out of it, since, it is let go, and the routine runs
+    // in the agent's home, which `/move` then opens
+    let chat: Option<str> = match me.parts().meta(chat_key(m.old))? {
+        .Some(chat) => {
+            if me.holds(chat, agent, m.workos_id)? {
+                .Some(chat)
+            } else {
+                worker.console_log("migrations.chat-let-go: $stage: $chat holds its import no more")
+                me.parts().let_chat_go(m.old, chat)?
+                .None
+            }
+        }
+        .None => .None,
+    }
+    let frag = agent_fragment(me.env, agent)?
+    let key = (m.routine_key() ?? fail fragment.cell.error.CellError.host("$stage is no import's"))
+    let text = match me.parts().meta(repair_key(m.old))?.is_some() {
+        true => fragment.core.migrations.repair_routine_text(stage),
+        false => fragment.core.migrations.routine_text(stage),
+    }
+    let _ = fragment.cell.fragment.call<fragment.cell.error.Nothing, fragment.cell.fragment.calls.Routine>(me.env, frag, fragment.cell.fragment.calls.Routine { key, text, chat })?
+}
+
+/// Whether `chat` can hold a move's import: a life of it stands, its
+/// person's (the WorkOS user's), with the move's `agent` in it.
+priv fn MigrationsCell.holds(me: MigrationsCell, chat: str, agent: str, workos_id: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(person) = me.parts().person_of(workos_id)? else { return false }
+    if fragment.cell.fragment.call<Option<str>, fragment.cell.fragment.calls.LifeOf>(me.env, chat, fragment.cell.fragment.calls.LifeOf {})?.is_none() {
+        return false
+    }
+    let whose = fragment.cell.fragment.call<fragment.cell.fragment.calls.Owned, fragment.cell.fragment.calls.Whose>(me.env, chat, fragment.cell.fragment.calls.Whose { principal: "$agent" })?
+    whose.member && fragment.core.permit.owner_is(person, whose.owner)
+}
+
+priv fn MigrationsCell.cutoff_ms(me: MigrationsCell) -> Option<i64> {
+    me.cfg.migrations.clone().and_then({ move m => m.cutoff_ms })
+}
+
+/// The alarm when it next has work: the earliest deadline of any move,
+/// or the cutoff while a move waits for it and there is room to archive
+/// (`machine::next_wake`); the soonest an opened import goes quiet; a
+/// routine's next try; or at once while a stage waits to be deleted.
+/// None when nothing is due.
+priv fn MigrationsCell.arm(me: MigrationsCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let parts = me.parts()
+    let deadline = parts.rows("SELECT MIN(deadline_ms) AS at FROM moves", [])?.get_view(0).and_then({ move r => js.at(r, "at").as_i64() })
+    let (unasked, archiving) = match me.cutoff_ms() {
+        .Some(_) => (parts.count(UNASKED_COUNT)?, parts.count("SELECT COUNT(*) AS n FROM moves WHERE state = 'archiving'")?),
+        .None => (0u64, 0u64),
+    }
+    let routine = parts.rows("SELECT MIN(next_ms) AS at FROM routines", [])?.get_view(0).and_then({ move r => js.at(r, "at").as_i64() })
+    let quiet = parts.rows("SELECT MIN(${fragment.core.migrations.QUIET_AT_SQL}) AS at FROM moves WHERE ${fragment.core.migrations.QUIET_WHERE}", [.Integer(fragment.core.migrations.QUIET_MS)])?.get_view(0).and_then({ move r => js.at(r, "at").as_i64() })
+    let sweep: Option<i64> = match parts.count("SELECT COUNT(*) AS n FROM sweeps")? {
+        0 => .None,
+        _ => .Some(me.now()?),
+    }
+    let moves = fragment.core.migrations.next_wake(deadline, me.cutoff_ms(), unasked, archiving, me.now()?)
+    match seq.least(seq.filter_map([moves, quiet, routine, sweep], { at => at.clone() })) {
+        // the clock lever moves the object's time, not the alarm's
+        .Some(at) => fragment.cell.js.set_alarm(me.raw, std.num.max((at - (me.now()? - fragment.cell.js.now_ms())), fragment.cell.js.now_ms() + 1))?,
+        .None => {},
+    }
+}
+
+/// The levers (`/api/test/migrations`, a fleet with levers alone): the
+/// clock, its supervisor run at once (what that queued, the alarm sends
+/// right after); and a person's answers.
+priv fn MigrationsCell.r#test(me: MigrationsCell, move v: std.json.Value) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let parts = me.parts()
+    if js.at(v, "op").as_str() == .Some("clock") {
+        let offset = (js.at(v, "offsetMs").as_i64() ?? fail fragment.cell.error.CellError.invalid("clock names its offsetMs"))
+        parts.set_meta("clock_offset", "$offset")?
+        me.supervise()?
+        return fragment.cell.json_response.json_answer(js.obj([("offsetMs", shape.of(offset)), ("now", shape.of(me.now()?))]))?
+    }
+    let (.Some("answer"), .Some(answer)) = (js.at(v, "op").as_str(), js.at(v, "answer").as_str()) else { fail fragment.cell.error.CellError.invalid("no migrations lever ${shape.text(js.at(v, "op"))}") }
+    let agent = js.at(v, "agent").as_str().map({ move a => (a, js.at(v, "owner").as_str() ?? "") })
+    let chat = js.at(v, "chat").as_str().filter({ c => fragment.proto.valid_fragment_name(c) })
+    let (state, attempt) = me.answer(js.at(v, "old").as_str() ?? "", .None, answer, agent, chat)?
+    fragment.cell.json_response.json_answer(js.obj([("state", shape.of(state.as_str())), ("attempt", shape.of(attempt))]))?
+}
+
+/// Where a move keeps the chat its Yes named for its import (FIN-702): a
+/// `meta` row, not a column of `moves`, as a schema step would have the
+/// object refuse the release before (docs/technical-debt-ledger.md, "A
+/// move's chat is a meta row"). Its routine names that chat, and `/move`
+/// opens it (the offer's `chat`). The release before reads no such row:
+/// its routines name no chat, and run in the agent's home.
+priv fn chat_key(old: str) -> str {
+    "chat:$old"
+}
+
+/// Whether `old`'s current retry started from a finished upgrade waiting on
+/// staff's retire (`Move::awaits_retire`, FIN-1136): a `meta` row, like
+/// `chat_key`, so production keeps its rollback (docs/technical-debt-ledger.md).
+priv fn repair_key(old: str) -> str {
+    "repair:$old"
+}
+
+priv fn text_value(s: str) -> worker.SqlStorageValue {
+    worker.SqlStorageValue.String("$s")
+}
+
+/// Its rows, as a transaction's closure holds them (`'static`). Rows read
+/// as `Value`, whose reader every object shares; a typed row reader is a
+/// deserializer of its own per row type.
+priv struct Parts {
+    priv sql: worker.SqlStorage,
+    priv changed: worker.RefCell<Vec<str>>,
+}
+
+priv fn Parts.rows(me: Parts, q: str, move binds: Vec<worker.SqlStorageValue>) -> Vec<std.json.Value> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cursor = me.sql.exec(q, binds) catch { e => fail e.cell() }
+    cursor.to_array<std.json.Value>() catch { e => fail e.cell() }
+}
+
+priv fn Parts.exec(me: Parts, q: str, move binds: Vec<worker.SqlStorageValue>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.sql.exec(q, binds) catch { e => fail e.cell() }
+
+}
+
+priv fn Parts.count(me: Parts, q: str) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (me.rows(q, [])?.get_view(0).and_then({ move r => js.at(r, "n").as_u64() }) ?? fail fragment.cell.error.CellError.host("a count answered no number: $q"))
+}
+
+priv fn Parts.meta(me: Parts, key: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.rows("SELECT value FROM meta WHERE key = ?", [text_value(key)])?.get_view(0).and_then({ move r => js.at(r, "value").as_str() })
+}
+
+priv fn Parts.set_meta(me: Parts, key: str, value: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [text_value(key), text_value(value)])?
+}
+
+/// The chat `old`'s Yes named for its import, kept or let go.
+priv fn Parts.name_chat(me: Parts, old: str, chat: Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match chat {
+        .Some(chat) => me.set_meta(chat_key(old), chat)?,
+        .None => me.exec("DELETE FROM meta WHERE key = ?", [text_value(chat_key(old))])?,
+    }
+}
+
+/// `chat` let go as `old`'s, while it still is: a Yes that named
+/// another while a routine's look was out keeps its own.
+priv fn Parts.let_chat_go(me: Parts, old: str, chat: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec("DELETE FROM meta WHERE key = ? AND value = ?", [text_value(chat_key(old)), text_value(chat)])?
+}
+
+/// Whether `old`'s current retry started from a finished upgrade waiting
+/// for staff's retire (`repair_key`): kept across retries of a held
+/// repair, cleared once the move finishes, retires, or restarts the old
+/// agent.
+priv fn Parts.set_repair(me: Parts, old: str, repair: bool) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match repair {
+        true => me.set_meta(repair_key(old), "1")?,
+        false => me.exec("DELETE FROM meta WHERE key = ?", [text_value(repair_key(old))])?,
+    }
+}
+
+priv fn Parts.person_of(me: Parts, workos_id: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.rows("SELECT person FROM people WHERE workos_id = ?", [text_value(workos_id)])?.get_view(0).and_then({ move r => js.at(r, "person").as_str() })
+}
+
+priv fn Parts.moves(me: Parts, q: str, move binds: Vec<worker.SqlStorageValue>) -> Vec<fragment.core.migrations.Move> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let moves: Vec<fragment.core.migrations.Move> = []
+    for r in me.rows(q, binds)? {
+        moves.push(fragment.core.migrations.Move.read(r) catch { e => fail fragment.cell.error.CellError.host("$e") })
+    }
+    moves
+}
+
+priv fn Parts.get(me: Parts, old: str) -> Option<fragment.core.migrations.Move> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    seq.last(me.moves("SELECT * FROM moves WHERE old = ?", [text_value(old)])?)
+}
+
+priv fn Parts.stage_parts(me: Parts, stage: str) -> Vec<fragment.proto.migrations.StagePart> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT n, bytes, sha256, etag FROM parts WHERE stage = ? ORDER BY n", [text_value(stage)])?
+    (rows.map({ r => fragment.proto.migrations.StagePart { n: (js.at(r, "n").as_u64() ?? 0).to_u32(), bytes: (js.at(r, "bytes").as_u64() ?? 0), sha256: js.at(r, "sha256").as_str() ?? "", etag: js.at(r, "etag").as_str() ?? "" } }))
+}
+
+/// `MigrationsCell.roster`'s, in its transaction.
+priv fn Parts.take_roster(me: Parts, r: RosterIn, agents: Vec<Vec<(str, str)>>, now: i64) -> fragment.proto.migrations.RosterTaken needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (bound, withdrawn) = (0u32, 0u32)
+    let listed = sorted.Set.new<str>()
+    for (p, theirs) in seq.zip(r.people, agents) {
+        let person = me.person_of(p.workos_id)?
+        me.exec("INSERT INTO people (workos_id, email) VALUES (?, ?) ON CONFLICT (workos_id) DO UPDATE SET email = excluded.email", [text_value(p.workos_id), text_value(p.email)])?
+        for (old, offer) in theirs {
+            let step: Option<fragment.core.migrations.Step> = match me.get(old)? {
+                .None => {
+                    me.insert(fragment.core.migrations.Move.listed(old, p.workos_id, person.is_some(), now), offer)?
+                    if person.is_some() {
+                        bound += 1
+                    }
+                    .None
+                }
+                .Some(m) => {
+                    me.exec("UPDATE moves SET offer = ? WHERE old = ?", [text_value(offer), text_value(old)])?
+                    let relisted = fragment.core.migrations.relisted(m, p.workos_id, person.is_some(), now)
+                    if relisted.is_none() && person.is_some() { fragment.core.migrations.bind(m, now) } else { relisted }
+                }
+            }
+            if step is .Some(s) {
+                if s.to.state == fragment.proto.migrations.MoveState.Open {
+                    bound += 1
+                }
+                me.apply(s, now)?
+            }
+            let _ = listed.insert(old.clone())
+        }
+    }
+    // a move it no longer names keeps its state (an archived one waits
+    // for a late Yes); one unasked is withdrawn, one staff withdrew
+    // marked dropped
+    for m in me.moves(DROPPABLE, [])? {
+        if !listed.contains(m.old) {
+            if fragment.core.migrations.withdrawn(m, now) is .Some(s) {
+                if m.unasked() {
+                    withdrawn += 1
+                }
+                me.apply(s, now)?
+            }
+        }
+    }
+    me.set_meta("snapshot", r.snapshot)?
+    fragment.proto.migrations.RosterTaken { bound, withdrawn, replay: false }
+}
+
+/// `MigrationsCell.bind`'s, in its transaction.
+priv fn Parts.bind_people(me: Parts, workos_id: str, person: str, now: i64) -> u32 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // before its roster, too: the roster's rows come in bound
+    me.exec("INSERT INTO people (workos_id, email, person) VALUES (?, '', ?) ON CONFLICT (workos_id) DO UPDATE SET person = excluded.person", [text_value(workos_id), text_value(person)])?
+    let bound = 0u32
+    for m in me.moves("SELECT * FROM moves WHERE workos_id = ? AND state = 'listed'", [text_value(workos_id)])? {
+        if fragment.core.migrations.bind(m, now) is .Some(s) {
+            bound += 1
+            me.apply(s, now)?
+        }
+    }
+    bound
+}
+
+/// `MigrationsCell.answer`'s Yes, in its transaction: with it the chat it
+/// names, or none, and no repair.
+priv fn Parts.said_yes(me: Parts, s: fragment.core.migrations.Step, chat: Option<str>, now: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.apply(s, now)?
+    me.name_chat(s.to.old, chat)?
+    me.set_repair(s.to.old, false)?
+}
+
+/// `MigrationsCell.act`'s retry of a repair, in its transaction.
+priv fn Parts.repaired(me: Parts, s: fragment.core.migrations.Step, now: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.apply(s, now)?
+    me.set_repair(s.to.old, true)?
+}
+
+/// `MigrationsCell.commit`'s, in its transaction.
+priv fn Parts.apply_all(me: Parts, steps: [fragment.core.migrations.Step], now: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    for s in steps {
+        me.apply(s, now)?
+    }
+}
+
+/// A move's columns as SQLite binds them.
+priv fn Parts.binds(m: fragment.core.migrations.Move) -> Vec<worker.SqlStorageValue> {
+    m.values()
+        .map({ c => match c {
+            .Null => worker.SqlStorageValue.Null,
+            .Int(n) => worker.SqlStorageValue.Integer(n),
+            .Text(t) => worker.SqlStorageValue.String(t.clone()),
+        }
+        })
+}
+
+/// A new row, its person told when it comes in offered (bound already).
+priv fn Parts.insert(me: Parts, m: fragment.core.migrations.Move, offer: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let binds = Parts.binds(m)
+    binds.push(text_value(offer))
+    me.exec(INSERT_MOVE, binds)?
+    if m.state == fragment.proto.migrations.MoveState.Open {
+        me.changed.with({ mut it => it.push(m.workos_id.clone()) })
+    }
+
+}
+
+/// A change: the move stored, its sweeps and routines queued for after
+/// (the alarm sends them), in the caller's transaction.
+priv fn Parts.apply(me: Parts, s: fragment.core.migrations.Step, now: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let binds = Parts.binds(s.to)
+    binds.push(text_value(s.to.old))
+    me.exec(UPDATE_MOVE, binds)?
+    // its chat is its agent's binding's: let go with it (staff's
+    // `restart-old`)
+    if s.to.agent.is_none() {
+        me.name_chat(s.to.old, .None)?
+    }
+    // repair applies only while that retry runs or is held for another try
+    if s.to.agent.is_none() || !(s.to.state is .Asked | .Staging | .Importing | .Held) {
+        me.set_repair(s.to.old, false)?
+    }
+    me.changed.with({ mut it => it.push(s.to.workos_id.clone()) })
+    for e in s.effects {
+        match e {
+            .Sweep { prefix } => me.exec("INSERT INTO sweeps (prefix, at_ms) VALUES (?, ?) ON CONFLICT (prefix) DO NOTHING", [text_value(prefix), .Integer(now)])?,
+            .Routine { agent, stage } => me.exec(
+                "INSERT INTO routines (stage, agent, tries, next_ms) VALUES (?, ?, 0, ?) ON CONFLICT (stage) DO UPDATE SET agent = excluded.agent, tries = 0, next_ms = excluded.next_ms",
+                [text_value(stage), text_value(agent), .Integer(now)],
+            )?,
+            .Forget => {
+                me.exec("DELETE FROM moves WHERE old = ?", [text_value(s.to.old)])?
+                me.name_chat(s.to.old, .None)?
+                me.set_repair(s.to.old, false)?
+            }
+        }
+    }
+
+}

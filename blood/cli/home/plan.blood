@@ -1,0 +1,431 @@
+/// What `fragment home files` brings of an agent's own files, and what it
+/// leaves behind and why (FIN-463 §4, "The files cap"): the one rule the
+/// survey shows and the import follows.
+///
+/// 1. **Never brought:** dependencies and caches, build output beside the
+///    project file that builds it, hidden folders, compiled code,
+///    archives, installers and model weights, and what a project's
+///    `.gitignore` ignores.
+/// 2. **Left behind, listed:** a file past one upload's most (the
+///    caller's limit as its platform advertises it, at most a blob's
+///    `BLOB_MAX_BYTES`), or whose name can't be a file's here.
+/// 3. **Brought first:** photos, video, audio and documents, newest first;
+///    then everything else (source and data), newest first, while the
+///    cap holds (`FILES_MAX_BYTES`, and `FILES_MAX` files).
+namespace fragment.cli.home.plan
+
+/// The bytes of files one agent's import brings, at most (Paul, FIN-463):
+/// what a person's export keeps room for in one fragment.
+pub const FILES_MAX_BYTES: u64 = fragment.core.export.limits.HOME_FILES_MAX_BYTES
+/// The files it brings, at most: what a person's export takes of one
+/// fragment (`export::limits::FILES_MAX`), less room for the fragment's
+/// own (its manifest, `left-behind.md`).
+pub const FILES_MAX: u64 = fragment.core.export.limits.FILES_MAX - FILES_ROOM
+priv const FILES_ROOM: u64 = 16
+/// Where the files go in the fragment they are brought to.
+pub const PREFIX: str = "files"
+/// A `.gitignore` read, at most, and how many one plan reads.
+priv const GITIGNORE_MAX_BYTES: u64 = 64 * 1024
+priv const GITIGNORES_MAX: u64 = 1_000
+
+/// Why a file, or a folder of them, stays behind.
+@derive(Copy, Eq, Ord, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Why {
+    /// Dependencies or a cache (`node_modules`, `.venv`).
+    Dependencies,
+    /// Built beside the project file that builds it (`dist` by `package.json`).
+    BuildOutput,
+    /// A hidden folder (`.obsidian`).
+    Hidden,
+    /// Compiled code, an archive, an installer or model weights.
+    Never,
+    /// A project's `.gitignore` ignores it.
+    Ignored,
+    /// Its name says it may hold a secret.
+    Secret,
+    /// Larger than one upload here may be (`file_max_bytes`).
+    TooLarge,
+    /// Its path can't be a file's here.
+    Name,
+    /// Past the cap's bytes.
+    OverCap,
+    /// Past the cap's count of files.
+    OverCount,
+}
+
+/// A reason as an object's key, spelled as its value is.
+impl sorted.Key for Why {
+    fn spell(k: Self) -> str {
+        match k {
+            .Dependencies => "dependencies",
+            .BuildOutput => "build_output",
+            .Hidden => "hidden",
+            .Never => "never",
+            .Ignored => "ignored",
+            .Secret => "secret",
+            .TooLarge => "too_large",
+            .Name => "name",
+            .OverCap => "over_cap",
+            .OverCount => "over_count",
+        }
+    }
+    fn read(s: str) -> Option<Self> {
+        (try js.decode<Why>("\"$s\"")).ok()
+    }
+}
+
+pub fn Why.said(move me: Why) -> str {
+    match me {
+        .Dependencies => "dependencies or a cache, made again by the tools that made them",
+        .BuildOutput => "build output, made again from its project",
+        .Hidden => "a hidden folder",
+        .Never => "compiled code, an archive, an installer or model weights",
+        .Ignored => "its project's .gitignore leaves it out",
+        .Secret => "its name says it may hold a password or key",
+        .TooLarge => "larger than one upload here may be",
+        .Name => "its name can't be a file's name here",
+        .OverCap => "past the 10 GiB brought",
+        .OverCount => "past the number of files brought",
+    }
+}
+
+/// A file, or a folder of them (its path ends in `/`), left behind.
+@derive(std.Json)
+pub struct Left {
+    /// Relative to the work folder.
+    pub path: str,
+    pub files: u64,
+    pub bytes: u64,
+    pub why: Why,
+    @std.Json(omit_empty: true)
+    pub kind: Option<fragment.cli.home.rules.Kind>,
+}
+
+/// A file brought.
+@derive(std.Json)
+pub struct Picked {
+    /// Its path in the source.
+    pub from: str,
+    /// Its path in the fragment.
+    pub to: str,
+    pub bytes: u64,
+    pub kind: fragment.cli.home.rules.Kind,
+}
+
+@derive(Default)
+pub struct Plan {
+    /// The work folder, if the layout names one the source has.
+    pub root: Option<str>,
+    /// In the order they are brought.
+    pub picked: Vec<Picked>,
+    /// Folders first (by path), then files, the largest first.
+    pub left: Vec<Left>,
+    /// The caller's upload limit, as its platform advertised it; None when
+    /// planned offline, not knowing it (`file_max_bytes`).
+    pub upload_max_bytes: Option<u64>,
+}
+
+/// The most one file brought may be: the caller's upload limit, never past
+/// a blob's most; offline, a blob's most (the import reads the limit, and
+/// a file past it stays behind then).
+pub fn file_max_bytes(upload_max_bytes: Option<u64>) -> u64 {
+    std.num.min(upload_max_bytes ?? fragment.proto.limits.BLOB_MAX_BYTES, fragment.proto.limits.BLOB_MAX_BYTES)
+}
+
+/// The plan for `src`'s work folder (the layout's), within `cap_bytes`
+/// and `cap_files`, each file within the caller's `upload_max_bytes` (None:
+/// not known, offline).
+pub fn plan(src: fragment.cli.home.source.Source, layout: fragment.cli.home.layout.Layout, cap_bytes: u64, cap_files: u64, upload_max_bytes: Option<u64>) -> Plan needs { fcli.All } {
+    let file_max = file_max_bytes(upload_max_bytes)
+    let none = Plan { upload_max_bytes, ..Plan.default() }
+    let .Some(work) = layout.work.clone() else { return none }
+    if work != "." && !src.has_folder(work) {
+        return none
+    }
+    let skip = if work == "." { 0u64 } else { work.len() + 1 }
+    let listed: Vec<(fragment.cli.home.source.Entry, str)> = seq.map(src.under(work), { e => (e.clone(), e.path[skip..].clone()) })
+    // the layout's parts are brought their own way: not these files
+    let parts: Vec<str> = []
+    for p in layout.parts.values() {
+        if work == "." {
+            parts.push("$p/")
+        } else if (try p.strip_prefix("$work/")) is .Ok(r) {
+            parts.push("$r/")
+        }
+    }
+    let projects: sorted.Set<str> = sorted.Set.new<str>()
+    for (_, rel) in listed {
+        if fragment.cli.home.rules.project_file(name_of(rel)) {
+            let _ = projects.insert(parent_of(rel))
+        }
+    }
+    let ignores = gitignores(src, listed)
+
+    let folders: sorted.Map<str, Left> = sorted.Map.new<str, Left>()
+    // what the source left out unread for its name (`home::open`), named
+    let left: Vec<Left> = []
+    for e in src.skipped {
+        if skip == 0 {
+            left.push(Left { path: e.path.clone(), files: 1, bytes: e.size, why: Why.Secret, kind: .None })
+        } else if (try e.path.strip_prefix("$work/")) is .Ok(rel) {
+            left.push(Left { path: rel.clone(), files: 1, bytes: e.size, why: Why.Secret, kind: .None })
+        }
+    }
+    let candidates: Vec<(fragment.cli.home.source.Entry, str, fragment.cli.home.rules.Kind)> = []
+    for (e, rel) in listed {
+        if parts.any({ p => rel.starts_with(p) }) {
+            continue
+        }
+        if left_folder(rel, projects) is .Some((folder, why)) {
+            let l = folders.entry(folder.clone(), Left { path: folder.clone(), files: 0, bytes: 0, why, kind: .None })
+            l[0].1.files += 1
+            l[0].1.bytes += e.size
+            continue
+        }
+        let kind = fragment.cli.home.rules.Kind.of(name_of(rel))
+        let why: Option<Why> = if fragment.cli.home.rules.secret_name(name_of(rel)) {
+            .Some(Why.Secret)
+        } else if kind.never() {
+            .Some(Why.Never)
+        } else if ignored(ignores, rel) {
+            .Some(Why.Ignored)
+        } else if e.size > file_max {
+            .Some(Why.TooLarge)
+        } else if !fragment.core.codestorage.git_takes("$PREFIX/$rel") {
+            // past a repo path, or a path git refuses (a worktree's `.git`
+            // file, FIN-863): left for storage, which keeps it elsewhere
+            .Some(Why.Name)
+        } else {
+            .None
+        }
+        match why {
+            .Some(why) => left.push(Left { path: rel.clone(), files: 1, bytes: e.size, why, kind: .Some(kind) }),
+            .None => candidates.push((e.clone(), rel.clone(), kind)),
+        }
+    }
+    // newest first, and a file whose time is not known after them all
+    candidates.sort_by_key({ c => (!c.2.first(), 0i64 - (c.0.mtime ?? -1i64), c.1.clone()) })
+    let bytes = 0u64
+    let picked: Vec<Picked> = []
+    for (e, rel, kind) in candidates {
+        let why: Option<Why> = if picked.len() >= cap_files {
+            .Some(Why.OverCount)
+        } else if bytes + e.size > cap_bytes {
+            .Some(Why.OverCap)
+        } else {
+            .None
+        }
+        match why {
+            .Some(why) => left.push(Left { path: rel.clone(), files: 1, bytes: e.size, why, kind: .Some(kind) }),
+            .None => {
+                bytes += e.size
+                picked.push(Picked { from: e.path.clone(), to: "$PREFIX/$rel", bytes: e.size, kind })
+            }
+        }
+    }
+    largest_first(mut left)
+    Plan { root: .Some(work.clone()), picked, left: seq.joined(folders.values(), left), upload_max_bytes }
+}
+
+priv fn largest_first(mut left: Vec<Left>) {
+    left.sort_by({ a, b => b.bytes.cmp(a.bytes).then_with({ => a.path.cmp(b.path) }) })
+}
+
+priv fn name_of(rel: str) -> str {
+    match base.rsplit_once(rel, "/") {
+        .Some((_, name)) => name.clone(),
+        .None => rel.clone(),
+    }
+}
+
+/// The folder `rel` is in (`""`: the work folder itself).
+priv fn parent_of(rel: str) -> str {
+    match base.rsplit_once(rel, "/") {
+        .Some((dir, _)) => dir.clone(),
+        .None => "",
+    }
+}
+
+/// The outermost folder on `rel`'s way that is left behind whole, and why.
+priv fn left_folder(rel: str, projects: sorted.Set<str>) -> Option<(str, Why)> {
+    let dirs: Vec<str> = rel.split("/")
+    for i in 0u64..dirs.len() - 1 {
+        let name = dirs[i].clone()
+        let why = if fragment.cli.home.rules.dependency_dir(name) {
+            Why.Dependencies
+        } else if name.starts_with(".") {
+            Why.Hidden
+        } else if fragment.cli.home.rules.build_dir(name) && projects.contains(std.text.join(dirs[..i].to_vec(), "/")) {
+            Why.BuildOutput
+        } else {
+            continue
+        }
+        return .Some(("${std.text.join(dirs[..i + 1].to_vec(), "/")}/", why))
+    }
+    .None
+}
+
+/// Each `.gitignore` among `listed` (outside folders left behind), as a
+/// matcher of paths relative to its folder, by its folder.
+priv fn gitignores(src: fragment.cli.home.source.Source, listed: [(fragment.cli.home.source.Entry, str)]) -> Vec<(str, fragment.formats.gitignore.Gitignore)> needs { fcli.All } {
+    let out: Vec<(str, fragment.formats.gitignore.Gitignore)> = []
+    let nothing = sorted.Set.new<str>()
+    for (e, rel) in listed {
+        if name_of(rel) != ".gitignore" || e.size > GITIGNORE_MAX_BYTES || out.len() >= GITIGNORES_MAX || left_folder(rel, nothing).is_some() {
+            continue
+        }
+        let read = (try src.text(e.path))
+        let .Ok(.Some(text)) = read else { continue }
+        let b = fragment.formats.gitignore.GitignoreBuilder.new(".")
+        for line in fragment.cli.home.rules.lines(text) {
+            let _ = (try b.add_line(line))
+        }
+        out.push((parent_of(rel), b.build()))
+    }
+    // the deepest first: a nearer .gitignore decides before a farther one
+    out.sort_by_key({ pair => 0i64 - (if pair.0.is_empty() { 0i64 } else { pair.0.split("/").len().to_i64() }) })
+    out
+}
+
+/// What the `.gitignore`s say of `rel` (a folder, `is_dir`) by itself:
+/// the nearest that names it decides, and `None` when none does.
+priv fn decides(ignores: [(str, fragment.formats.gitignore.Gitignore)], rel: str, is_dir: bool) -> Option<bool> {
+    for (dir, g) in ignores {
+        let sub = if dir.is_empty() {
+            rel.clone()
+        } else {
+            let under = (try rel.strip_prefix("$dir/"))
+            let .Ok(sub) = under else { continue }
+            sub.clone()
+        }
+        let m = g.matched(sub, is_dir)
+        if m.is_ignore() {
+            return .Some(true)
+        }
+        if m.is_whitelist() {
+            return .Some(false)
+        }
+    }
+    .None
+}
+
+/// Whether git would ignore `rel`, as git decides: a file under a folder
+/// that is ignored stays ignored whatever a later `!` says of the file
+/// (git never looks inside an ignored folder); else what the nearest
+/// `.gitignore` naming the file says.
+priv fn ignored(ignores: [(str, fragment.formats.gitignore.Gitignore)], rel: str) -> bool {
+    let parts: Vec<str> = rel.split("/")
+    for n in 1u64..parts.len() {
+        if decides(ignores, std.text.join(parts[..n].to_vec(), "/"), true) == .Some(true) {
+            return true
+        }
+    }
+    decides(ignores, rel, false) == .Some(true)
+}
+
+/// What a plan brings and leaves, counted: by kind, and by why.
+@derive(std.Json)
+pub struct Counted {
+    pub root: Option<str>,
+    pub cap_bytes: u64,
+    pub cap_files: u64,
+    /// The upload limit planned with; null when not known (offline).
+    pub upload_max_bytes: Option<u64>,
+    /// The most one file brought may be (`file_max_bytes`).
+    pub file_max_bytes: u64,
+    pub brought: Tally,
+    pub left: Tally,
+    /// Each reason: its count, and its largest (at most `EXAMPLES`).
+    pub left_by_why: sorted.Map<Why, Reason>,
+}
+
+@derive(Default)
+pub struct Tally {
+    pub files: u64,
+    pub bytes: u64,
+    pub by_kind: sorted.Map<fragment.cli.home.rules.Kind, Count>,
+}
+
+impl std.Json for Tally {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("files", x.files)
+        o.field("bytes", x.bytes)
+        o.field_if(!x.by_kind.is_empty(), "by_kind", x.by_kind)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Tally.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Tally {
+            files: f.need("files")?,
+            bytes: f.need("bytes")?,
+            by_kind: f.need("by_kind")?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Tally")
+    }
+}
+
+/// `files` more of them, of `bytes`, counted by kind where it is known.
+priv fn Tally.add(mut me: Tally, files: u64, bytes: u64, kind: Option<fragment.cli.home.rules.Kind>) {
+    me.files += files
+    me.bytes += bytes
+    if kind is .Some(k) {
+        let c = me.by_kind.entry(k, Count.default())
+        c[0].1.files += files
+        c[0].1.bytes += bytes
+    }
+}
+
+@derive(Default, Copy, std.Json)
+pub struct Count {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+@derive(Default, std.Json)
+pub struct Reason {
+    pub files: u64,
+    pub bytes: u64,
+    pub largest: Vec<Left>,
+}
+
+/// The largest of a reason the survey names.
+priv const EXAMPLES: u64 = 10
+
+pub fn Plan.counted(me: Plan, cap_bytes: u64, cap_files: u64) -> Counted {
+    let brought = Tally.default()
+    for p in me.picked {
+        brought.add(1, p.bytes, .Some(p.kind))
+    }
+    let left = Tally.default()
+    let by_why: sorted.Map<Why, Reason> = sorted.Map.new<Why, Reason>()
+    for l in me.left {
+        left.add(l.files, l.bytes, l.kind)
+        let r = by_why.entry(l.why, Reason.default())
+        r[0].1.files += l.files
+        r[0].1.bytes += l.bytes
+        r[0].1.largest.push(l.clone())
+    }
+    let reasons = by_why.entries_mut()
+    for i in 0u64..reasons.len() {
+        largest_first(mut reasons[i].1.largest)
+        reasons[i].1.largest.truncate(EXAMPLES)
+    }
+    Counted { root: me.root.clone(), cap_bytes, cap_files, upload_max_bytes: me.upload_max_bytes, file_max_bytes: file_max_bytes(me.upload_max_bytes), brought, left, left_by_why: by_why }
+}
+
+/// Why files stay behind, in words, with the limit a file was past.
+pub fn Counted.said(me: Counted, why: Why) -> str {
+    match why {
+        .TooLarge => "${why.said()} (${fragment.cli.home.survey.size(me.file_max_bytes)})",
+        _ => "${why.said()}",
+    }
+}
+

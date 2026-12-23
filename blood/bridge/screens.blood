@@ -1,0 +1,143 @@
+/// Each agent's screen, as the image names it (`BRIDGE_SCREENS_FILE`,
+/// docs/bridge.md): an image whose agents each have a desktop of their own
+/// (ours: Hermes gives every profile its own) lists, per agent, the RFB
+/// server that is its display, and the files its runtime keeps about it:
+/// the lease of who drives it (lease.rs), and the file whose time says when
+/// it was last used (which the screen touches while a person watches it,
+/// so a desktop being watched is never idle). Without the setting no agent
+/// has a display (the stub).
+///
+/// The file is `{"screens": [{"agent", "rfb", "lease"?, "activity"?}]}`,
+/// the image's, written whole and renamed into place, so a read never sees
+/// half of one. A missing file names no screen. One that does not read
+/// keeps the screens before it (an image's bug must not take away the
+/// screens it had named), and says so.
+namespace fragment.bridge.screens
+
+/// The file is at most this many bytes: `AGENTS_MAX` entries, each three
+/// paths of at most `PATH_MAX_BYTES` and a name, with room for the JSON.
+pub const SCREENS_FILE_MAX_BYTES: u64 = 64 * 1024
+/// A path in it is at most this long.
+pub const PATH_MAX_BYTES: u64 = 512
+
+priv const HOLDS_1: () = { assert fragment.bridge.limits.AGENTS_MAX * (3 * PATH_MAX_BYTES + fragment.bridge.screen.AGENT_MAX_BYTES + 64) < SCREENS_FILE_MAX_BYTES }
+
+/// One agent's screen.
+@derive(Eq)
+pub struct Display {
+    pub rfb: fragment.bridge.screen.Target,
+    pub lease: Option<str>,
+    pub activity: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct File {
+    priv screens: Vec<Entry>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Entry {
+    priv agent: str,
+    priv rfb: str,
+    @std.Json(default: true)
+    priv lease: Option<str>,
+    @std.Json(default: true)
+    priv activity: Option<str>,
+}
+
+priv fn path(p: Option<str>, what: str, agent: str) -> Option<str> fails { base.Oops } {
+    let .Some(p) = p else { return .None }
+    if p.len() > PATH_MAX_BYTES || !p.starts_with("/") {
+        fail base.oops("$agent's $what is no absolute path of at most $PATH_MAX_BYTES bytes")
+    }
+    .Some(p.clone())
+}
+
+/// The screens a file names, by agent.
+pub fn parse(bytes: [u8]) -> sorted.Map<str, Display> fails { base.Oops } {
+    if bytes.len() > SCREENS_FILE_MAX_BYTES {
+        fail base.oops("${bytes.len()} bytes, past $SCREENS_FILE_MAX_BYTES")
+    }
+    let f: File = js.decode_bytes(bytes) catch { e => fail base.oops("$e") }
+    if f.screens.len() > fragment.bridge.limits.AGENTS_MAX {
+        fail base.oops("${f.screens.len()} screens; a computer runs at most ${fragment.bridge.limits.AGENTS_MAX} agents")
+    }
+    let out = sorted.Map.new()
+    for e in f.screens {
+        if !fragment.bridge.screen.agent_name_ok(e.agent) {
+            fail base.oops("${base.quoted(e.agent)} is no agent fragment's name")
+        }
+        if e.rfb.len() > PATH_MAX_BYTES {
+            fail base.oops("${e.agent}'s rfb is past $PATH_MAX_BYTES bytes")
+        }
+        let rfb = fragment.bridge.screen.Target.parse(e.rfb)?
+        let display = Display { rfb, lease: path(e.lease, "lease", e.agent)?, activity: path(e.activity, "activity", e.agent)? }
+        if out.insert(e.agent.clone(), display).is_some() {
+            fail base.oops("${e.agent} is named twice")
+        }
+    }
+    out
+}
+
+// What tells one version of the file from the next.
+// type Signature = Option<(u64, u64, i64, i64)>;
+
+/// The screens file, read again when it changes.
+pub struct Screens {
+    priv path: str,
+    priv seen: Option<(u64, u64, i64, i64)>,
+    priv read_once: bool,
+    priv screens: sorted.Map<str, Display>,
+}
+
+pub fn Screens.new(path: str) -> Screens {
+    Screens { path: path.clone(), seen: .None, read_once: false, screens: sorted.Map.new() }
+}
+
+pub fn Screens.get(me: Screens, agent: str) -> Option<Display> {
+    me.screens.get(agent)
+}
+
+pub fn Screens.agents(me: Screens) -> Vec<str> {
+    me.screens.keys()
+}
+
+priv fn Screens.signature(me: Screens) -> Option<(u64, u64, i64, i64)> needs { bridge.All } {
+    let m = (try files.metadata(me.path)).ok()?
+    .Some(bridge.signed(m))
+}
+
+/// The file as it is now.
+priv fn read(path: str) -> sorted.Map<str, Display> needs { bridge.All } fails { base.Oops } {
+    parse(files.read(path) catch { e => fail base.oops("$e") })?
+}
+
+/// Reads the file again if it changed since the last look (always on
+/// the first): whether the screens changed.
+pub fn Screens.refresh(mut me: Screens) -> bool needs { bridge.All } {
+    let sig = me.signature()
+    if me.read_once && sig == me.seen {
+        return false
+    }
+    me.read_once = true
+    me.seen = sig
+    let next = match sig {
+        .None => sorted.Map.new(),
+        .Some(_) => match (try read(me.path)) {
+            .Ok(s) => s,
+            .Err(e) => {
+                fragment.bridge.log.event("screens_file.unread", js.obj([("path", js.of("${me.path}")), ("error", js.text("$e")), ("kept", js.of(me.screens.len()))]))
+                return false
+            }
+        },
+    }
+    if next == me.screens {
+        return false
+    }
+    fragment.bridge.log.event("screens_file.read", js.obj([("agents", js.of(next.keys()))]))
+    me.screens = next
+    true
+}
+

@@ -1,0 +1,72 @@
+namespace fragment.core.price.usage
+
+/// Usages are tagged by kind, in snake_case, and refuse unknown fields.
+test "a usage is tagged by kind" {
+    let u = fragment.core.price.testing.tokens(fragment.core.price.testing.FLASH, 1, 2, 3, 4)
+    assert shape.of(u) == js.obj([
+            ("kind", js.text("tokens")),
+            ("model", shape.of(fragment.core.price.testing.FLASH)),
+            ("input", shape.of(1i64)),
+            ("cached_input", shape.of(2i64)),
+            ("cache_write", shape.of(3i64)),
+            ("output", shape.of(4i64)),
+        ])
+    let s = Usage.Storage { class: StorageClass.Sqlite, byte_hours: 9 }
+    assert shape.of(s) == js.obj([("kind", js.text("storage")), ("class", js.text("sqlite")), ("byte_hours", shape.of(9i64))])
+    assert (try shape.read<Usage>(js.obj([("kind", js.text("requests")), ("count", shape.of(1i64)), ("extra", shape.of(2i64))]))).is_err()
+    assert (try shape.read<Usage>(js.obj([("kind", js.text("requests")), ("count", shape.of(-1i64))]))).is_err() // quantities are unsigned
+    let billed = js.obj([("kind", js.text("billed")), ("vendor", js.text("openrouter")), ("micros", shape.of(1i64))])
+    assert (try shape.read<Usage>(billed)).is_err() // a vendor's own bill went with OpenRouter: every meter is Cloudflare's
+}
+
+/// A usage's `kind` is a name, a string, as the tagged reading's tag
+/// was: serde's other spelling of a variant, an object
+/// (`{"requests": null}`), is no kind, for every kind (FIN-453 M7,
+/// review: it was charged).
+test "a usage kind is named by a string alone" {
+    let every = [
+        fragment.core.price.testing.tokens(fragment.core.price.testing.FLASH, 1, 2, 3, 4),
+        Usage.Neurons { milli: 1 },
+        Usage.Awake { instance: fragment.core.price.defaults.INSTANCE.clone(), ms: 1 },
+        Usage.Storage { class: StorageClass.R2, byte_hours: 1 },
+        Usage.Requests { count: 1_000_000 },
+        Usage.DynamicWorkers { count: 1 },
+        Usage.Browser { ms: 1 },
+        Usage.Images { count: 1 },
+        Usage.Key { key: "brave", units: 1 },
+    ]
+    for usage in every {
+        let text = shape.text(usage)
+        assert (try shape.decode_bytes<Usage>(std.bytes.of_str(text))).ok() == .Some(usage.clone()) // {text}
+        let kind = "${base.must(js.at(shape.of(usage), "kind").as_str(), "it is there")}"
+        let object = text.replace("\"kind\":\"$kind\"", "\"kind\":{\"$kind\":null}")
+        assert object != text
+        let e = js.says(base.refusal((try shape.decode_bytes<Usage>(std.bytes.of_str(object)))))
+        assert e.contains("invalid type: map") // {object}: {e}
+    }
+}
+
+priv fn read_usage(text: str) -> Usage fails { std.json.Bad } {
+    shape.decode_bytes<Usage>(std.bytes.of_str(text))?
+}
+
+/// Read as its fields, a usage is as strict as the tagged reading was:
+/// its kind's every field, no other kind's, in any order, from bytes.
+test "a usage reads as its kinds fields alone" {
+    assert (try read_usage(r#"{"ms":5,"instance":"standard-1","kind":"awake"}"#)) == .Ok(Usage.Awake { instance: "standard-1", ms: 5 }) // the tag anywhere
+    assert (try read_usage(r#"{"kind":"key","key":"brave","units":2}"#)) == .Ok(Usage.Key { key: "brave", units: 2 })
+    for (text, says) in [
+        (r#"{"kind":"requests","count":1,"ms":2}"#, "unknown field"),
+        (r#"{"kind":"browser","ms":1,"instance":"standard-1"}"#, "unknown field"),
+        (r#"{"kind":"tokens","model":"m","input":1,"cached_input":0,"cache_write":0}"#, "missing field `output`"),
+        (r#"{"kind":"awake","ms":5}"#, "missing field `instance`"),
+        (r#"{"count":1}"#, "missing field `kind`"),
+        (r#"{"kind":"storage","class":"disk","byte_hours":1}"#, "unknown variant `disk`"),
+        (r#"{"kind":"images","count":null}"#, "invalid type: null"),
+        (r#"{"kind":"requests","count":1000000,"ms":null}"#, "invalid type: null"),
+        (r#"{"kind":"key","key":"brave","units":1,"model":null}"#, "invalid type: null"),
+    ] {
+        let e = js.says(base.refusal((try read_usage(text))))
+        assert e.contains(says) // {text}: {e}
+    }
+}

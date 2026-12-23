@@ -1,0 +1,50 @@
+namespace fragment.xtask.schema_lock
+
+/// Not the Rust's (its proof was `cargo xtask check`): the tree's lock is
+/// what the steps make, read the way `check` reads it.
+test "the trees schema lock holds" {
+    provide { task.Host, rusqlite.Raw } {
+        holds(fragment.devstack.repo_root())?
+    }
+}
+
+/// Not the Rust's: a step's file edited alone (core's copy as it was) is
+/// refused as the Rust refuses it, and one edited that no lock holds yet is
+/// refused for the copy.
+test "a released step edited in its file is refused" {
+    provide { task.Host, rusqlite.Raw } {
+        let root = fragment.xtask.tests.scratch("schema-lock")
+        let from = fragment.devstack.repo_root()
+        for class in fragment.core.migrate.CLASSES {
+            let dir = "crates/core/migrations/${std.text.ascii_lower_str(class.name)}"
+            sh.create_dir_all(paths.join(root, dir))?
+            for e in sh.read_dir(paths.join(from, dir))? {
+                sh.write_text(paths.join(paths.join(root, dir), e.name), sh.read_text(paths.join(paths.join(from, dir), e.name))?)?
+            }
+        }
+        let locked = sh.read_text(paths.join(from, fragment.core.migrate.host.LOCK_PATH))?
+        let (classes, stale) = declared(root)?
+        assert stale.is_empty()
+        assert fragment.core.migrate.host.drift(locked, classes).is_empty()
+        assert base.sure((try fragment.core.migrate.host.lock(classes)), "lock the tree") == base.sure((try fragment.core.migrate.host.platform_lock()), "lock core")
+
+        let path = "crates/core/migrations/ledger/0002_uses.sql"
+        sh.write_text(paths.join(root, path), "${sh.read_text(paths.join(root, path))?}-- more\n")?
+        let (edited, now) = declared(root)?
+        assert now == [path.clone()]
+        let found = fragment.core.migrate.host.drift(locked, edited)
+        assert found.len() == 1
+        assert found[0].message().contains("Ledger step 2 (uses) is not as the lock froze it")
+        let .Err(why) = try carried(now) else { fail base.oops("a stale copy is refused") }
+        assert "$why".contains(path)
+        assert (try core_carries(root)).is_err()
+
+        // a step the Rust alone declares, its lock not written yet
+        sh.write_text(paths.join(root, path), sh.read_text(paths.join(from, path))?)?
+        core_carries(root)?
+        sh.write_text(paths.join(root, "crates/core/migrations/ledger/0004_more.sql"), "SELECT 1;\n")?
+        let .Err(more) = try core_carries(root) else { fail base.oops("a step core lacks is refused") }
+        assert "$more".contains("crates/core/migrations/ledger/0004_more.sql")
+        sh.remove_dir_all(root)?
+    }
+}

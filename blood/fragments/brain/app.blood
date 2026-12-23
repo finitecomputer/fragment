@@ -1,0 +1,145 @@
+/// The brain template's code (docs/cloudflare-v1.md, decision 30). A brain
+/// is a fragment app whose files are the knowledge, laid out as Finite Brain
+/// lays it out: each top-level folder a wiki (raw/ wiki/ inventory/
+/// datasets/ output/, index.md, log.md), and the brain's AGENTS.md on how an
+/// agent keeps one (guide.blood). It runs from the platform's release
+/// (decision 40): a brain's repo holds only its face (fragment.json) and its
+/// files; the release adds AGENTS.md and a front page (index.md) beneath
+/// them.
+///
+/// Its page is the platform's files view (fragment.json `files`, FIN-372):
+/// the tree and reader every fragment has, with the fragment's search, and
+/// this brain's status line (`index_status`'s `line` and `busy`). It catches
+/// up on its own: each move of main (its file trigger), each new release
+/// (installed), and when someone comes back to it (woke: once an activation
+/// of its object, for a person or an agent), a run of `changed`, two steps
+/// when nothing is left.
+namespace brain
+
+const RESULTS_DEFAULT: i64 = 10
+const RESULTS_MAX: i64 = 50
+const SKIPPED_LISTED: i64 = 20
+
+@export("app")
+pub fn main() needs { app.Host } {
+    app.serve({ mut ops =>
+        ops.start({ => try start() })
+        ops.query("search", { it, call => try search(it, call) })
+        ops.query("index_status", { it, call => try index_status(it, call) })
+        ops.query("guide", { it, call => try guide(it, call) })
+        ops.job("changed", { it, job => try changed(it, job) })
+        ops.mutation("mark", { it, call => try mark(it, call) })
+        ops.query("reindex", { it, call => try reindex(it, call) })
+        ops.job("ingest", { it, job => try ingest(it, job) })
+        ops.mutation("ingest_plan", { it, call => try ingest_plan(it, call) })
+        ops.mutation("ingest_record", { it, call => try ingest_record(it, call) })
+        ops.query("pending_captures", { it, call => try pending_captures(it, call) })
+        ops.mutation("ack_captures", { it, call => try ack_captures(it, call) })
+        ops.query("gardener_status", { it, call => try gardener_status(it, call) })
+        ops.mutation("gardener_configure", { it, call => try gardener_configure(it, call) })
+        ops.query("gardener_check", { it, call => try gardener_check(it, call) })
+    })
+}
+
+@derive(app.Shape) struct Nothing {}
+
+@derive(app.Shape) struct Asked { q: str, limit: Option<i64>, wiki: Option<str> }
+@derive(app.Shape) struct Question { q: str, limit: i64, @app.Shape(omit_empty: true) fields: Option<Fields> }
+/// The index's answer: what the brain only hands on is as the index has it.
+@derive(app.Shape) struct Hit { source: str, title: Option<std.json.Value>, heading: Option<str>, context: Option<Vec<str>>, snippet: Option<std.json.Value>, signals: Option<std.json.Value> }
+@derive(app.Shape) struct Hits { results: Vec<Hit>, semantic: Option<std.json.Value> }
+@derive(app.Shape) struct Result {
+    rank: u64,
+    path: str,
+    wiki: str,
+    @app.Shape(omit_empty: true) title: Option<std.json.Value>,
+    heading: Option<str>,
+    ancestry: Vec<str>,
+    @app.Shape(omit_empty: true) snippet: Option<std.json.Value>,
+    @app.Shape(omit_empty: true) signals: Option<std.json.Value>,
+}
+@derive(app.Shape) struct Found {
+    q: str,
+    results: Vec<Result>,
+    @app.Shape(omit_empty: true) semantic: Option<std.json.Value>,
+    pending: i64,
+    indexing: bool,
+    waiting_ms: i64,
+    @app.Shape(omit_empty: true) hint: Option<str>,
+}
+
+/// Ranked sections, by words and by meaning: `{q, results: [{rank, path,
+/// wiki, title, heading, ancestry, snippet, signals}], semantic, pending,
+/// indexing, waiting_ms, hint?}`. While the index is behind (`indexing`),
+/// its answer may be incomplete, and `hint` says how to finish it, or that
+/// the search service asked for a pause (`waiting_ms` left of it).
+fn search(it: Asked, _: app.Call) -> Found needs { app.Host } fails { base.Oops } {
+    let limit = std.num.clamp(it.limit ?? RESULTS_DEFAULT, 1, RESULTS_MAX)
+    let fields: Option<Fields> = match it.wiki { .Some(wiki) => .Some(Fields { wiki: clip(clean(wiki), FIELD_MAX_BYTES) }), .None => .None }
+    let found: Hits = app.search("query", Question { q: it.q.clone(), limit, fields })?
+    let results: Vec<Result> = []
+    for h in found.results {
+        results.push(Result {
+            rank: results.len() + 1, path: h.source.clone(), wiki: wiki_of(h.source), title: h.title.clone(), heading: h.heading.clone(),
+            ancestry: h.context.clone() ?? [], snippet: h.snippet.clone(), signals: h.signals.clone(),
+        })
+    }
+    let pending = pending()?
+    let waiting_ms = if pending > 0 { waiting()? } else { 0 }
+    let hint: Option<str> = if waiting_ms > 0 {
+        .Some("Indexing: waiting for the search service, which asked for a pause. Its changed job goes on by itself.")
+    } else if pending > 0 {
+        .Some("Indexing: results may be incomplete. Its changed job finishes it: fragment call <this brain> changed")
+    } else {
+        .None
+    }
+    Found { q: it.q.clone(), results, semantic: found.semantic.clone(), pending, indexing: pending > 0, waiting_ms, hint }
+}
+
+@derive(app.Shape) struct LeftOut { path: str, skipped: str }
+@derive(app.Shape) struct Skipped { path: str, why: str }
+@derive(app.Shape) struct Index {
+    @app.Shape(omit_empty: true) chunks: Option<std.json.Value>,
+    @app.Shape(omit_empty: true) chunks_split: Option<std.json.Value>,
+    @app.Shape(omit_empty: true) chunks_max: Option<std.json.Value>,
+    @app.Shape(omit_empty: true) semantic: Option<std.json.Value>,
+}
+@derive(app.Shape) struct Status {
+    line: str, busy: bool, format: str, pages: i64, sections: i64, pending: i64, indexing: bool, running: bool, waiting_ms: i64, writes: i64,
+    skipped: Vec<Skipped>, index: Index,
+}
+
+fn plural(n: i64, one: str) -> str { "$n $one${if n == 1 { "" } else { "s" }}" }
+
+fn status_line(pages: i64, left_out: i64, pending: i64, waiting_ms: i64) -> str {
+    if waiting_ms > 0 { return "Indexing: waiting for the search service" }
+    if pending > 0 { return "Indexing: ${plural(pending, "page")} to go" }
+    if pages == 0 { return "No pages yet" }
+    if left_out > 0 { "${plural(pages, "page")} searchable, $left_out left out" } else { "${plural(pages, "page")}, all searchable" }
+}
+
+/// What the index holds: the brain's pages and their sections, what is
+/// pending, whether a run is on it and what is left of a pause the search
+/// service asked for, how many pages it has written, the pages it skipped,
+/// and the fragment's index's own counts and limits; and, for its page's
+/// status line (fragment.json `files.status`), all that said in a `line`,
+/// `busy` while there is work under way.
+fn index_status(_: Nothing, _: app.Call) -> Status needs { app.Host } fails { base.Oops } {
+    let skipped = app.sql("SELECT path, skipped FROM pages WHERE skipped IS NOT NULL ORDER BY path LIMIT ?", [app.of(SKIPPED_LISTED)])?.all<LeftOut>()?
+    let pending = pending()?
+    let waiting_ms = if pending > 0 { waiting()? } else { 0 }
+    let pages = count("SELECT COUNT(*) AS n FROM pages WHERE skipped IS NULL", [])?
+    let left_out = count("SELECT COUNT(*) AS n FROM pages WHERE skipped IS NOT NULL", [])?
+    let index: Index = app.search("status", Nothing {})?
+    Status {
+        line: status_line(pages, left_out, pending, waiting_ms), busy: pending > 0, format: FORMAT,
+        pages: count("SELECT COUNT(*) AS n FROM pages", [])?, sections: count("SELECT COALESCE(SUM(sections), 0) AS n FROM pages", [])?,
+        pending, indexing: pending > 0, running: running()?, waiting_ms, writes: kept_number("writes")?,
+        skipped: skipped.map({ r => Skipped { path: r.path.clone(), why: r.skipped.clone() } }), index,
+    }
+}
+
+@derive(app.Shape) struct Guide { text: str }
+
+/// The brain's AGENTS.md, for an agent with the CLI.
+fn guide(_: Nothing, _: app.Call) -> Guide needs { app.Host } fails { base.Oops } { Guide { text: GUIDE } }

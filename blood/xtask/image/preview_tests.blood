@@ -1,0 +1,260 @@
+namespace fragment.xtask.image.preview
+
+/// Whether an image's inputs hold `path`, itself or a folder of it.
+priv fn covered_by(inputs: [str], path: str) -> bool {
+    seq.find(inputs, { p => path == p || path.starts_with("$p/") }).is_some()
+}
+
+/// Each image's Dockerfile and every local COPY of it are covered by
+/// its inputs. Stage copies and inline heredocs are already content of
+/// the Dockerfile; remote ADDs are checksum-pinned.
+test "the key covers the dockerfiles local inputs" {
+    provide { task.Host } {
+        for image in fragment.xtask.image.images() {
+            assert covered_by(image.inputs, image.dockerfile) // its inputs lack its Dockerfile
+            let text = sh.read_text(paths.join(fragment.devstack.repo_root(), image.dockerfile))?
+            for line in seq.filter_map(std.text.lines(text), { l => (try l.strip_prefix("COPY ")).ok() }) {
+                if line.contains("--from=") || line.contains("<<") { continue }
+                let fields = base.words(line)
+                for field in fields[..fields.len() - 1] {
+                    assert !field.starts_with("-") // new COPY syntax needs review: {line}
+                    assert covered_by(image.inputs, field) // the input key lacks {field}
+                }
+            }
+            for line in std.text.lines(text).filter({ l => l.starts_with("ADD ") }) {
+                assert line.contains("--checksum=sha256:") && line.contains("https://") // local ADD or unpinned remote inputs need review: {line}
+            }
+            for path in ["cell/src/lib.rs", "cell/shell/index.html", "templates/chat/index.html", "xtask/src/main.rs", "crates/e2e/src/main.rs"] {
+                assert !covered_by(image.inputs, path) // not an input: {path}
+            }
+        }
+    }
+}
+
+/// An input as a workflow's filter names it.
+priv fn glob_of(root: str, input: str) -> str needs { os.All } {
+    if files.is_dir(paths.join(root, input)) { "$input/**" } else { input.clone() }
+}
+
+/// The paths images.yml's filter `name` lists.
+priv fn filter_of(workflow: str, name: str) -> Vec<str> {
+    let lines = std.text.lines(workflow)
+    let at = base.must(lines.find_index({ l => base.trim(l) == "$name:" && l.starts_with("            ") }), "the filter is there")
+    let globs: Vec<str> = []
+    for line in lines[at + 1..] {
+        let l = base.trim(line)
+        if (try l.strip_prefix("- ")).ok() is .Some(glob) {
+            globs.push(glob.clone())
+        } else if !l.starts_with("#") {
+            break
+        }
+    }
+    globs
+}
+
+/// images.yml's Docker lane runs on a change to any input of the Hermes
+/// image, which it builds (#715): each is in its `docker` filter. The
+/// workflow itself starts on every change (no `paths` filter of its own:
+/// a required check that never starts never reports).
+test "the docker lane watches every input" {
+    provide { task.Host } {
+        let root = fragment.devstack.repo_root()
+        let workflow = sh.read_text(paths.join(root, ".github/workflows/images.yml"))?
+        let lines = std.text.lines(workflow)
+        assert !lines.any({ l => base.trim_left(l).starts_with("paths:") }) // the workflow starts on every change; its jobs decide
+        for input in base.must(fragment.xtask.image.by_name("hermes"), "xtask builds it").inputs {
+            let glob = glob_of(root, input)
+            assert lines.any({ l => base.trim(l) == "- $glob" }) // the docker filter lacks {glob}
+        }
+    }
+}
+
+/// images.yml publishes the SimpleX door's image for boxes on a master
+/// push that changes any of its inputs, which it builds: each is in its
+/// `door` filter, and the filter names nothing else but the workflow.
+test "the door image watches every input" {
+    provide { task.Host } {
+        let root = fragment.devstack.repo_root()
+        let got = filter_of(sh.read_text(paths.join(root, ".github/workflows/images.yml"))?, "door")
+        let want: Vec<str> = [".github/workflows/images.yml"]
+        for input in base.must(fragment.xtask.image.by_name("door"), "xtask builds it").inputs {
+            want.push(glob_of(root, input))
+        }
+        want.sort()
+        got.sort()
+        assert got == want // the door filter is the door image's inputs and the workflow
+    }
+}
+
+/// images.yml's `check` runs on a change to anything the images'
+/// workspace compiles in: images/, and each file outside it that one of
+/// its sources includes (`include_str!`, `include_bytes!`), each in
+/// the `check` filter, itself or under a `/**` of it.
+test "the images check watches what it compiles" {
+    provide { task.Host } {
+        let root = fragment.devstack.repo_root()
+        let globs = filter_of(sh.read_text(paths.join(root, ".github/workflows/images.yml"))?, "check")
+        assert globs.contains("images/**") // {globs:?}
+        let outside = 0u64
+        for source in rust_under(paths.join(root, "images"))? {
+            let text = sh.read_text(source)?
+            for macro_ in ["include_str!(\"", "include_bytes!(\""] {
+                for at in sh.indices(text, macro_) {
+                    let named = base.must(base.split_once(text[at + macro_.len()..], "\""), "the name ends").0
+                    let normal = normal_of(base.must(paths.parent(source), "a file is in a folder"), named)
+                    let path = base.must((try normal.strip_prefix("$root/")).ok(), "$source includes $named, inside the repo")
+                    if !path.starts_with("images/") {
+                        outside += 1
+                    }
+                    assert globs.any({ g => g == path || (base.part(g, 0, g.len() - 3) is .Some(dir) && g.ends_with("/**") && path.starts_with("$dir/")) }) // {source} includes {path}, which the `check` filter does not watch
+                }
+            }
+        }
+        assert outside > 0 // the images' sources include files outside images/ (as of 2026-10-31)
+    }
+}
+
+/// Every Rust source under `dir`, its build output left out.
+priv fn rust_under(dir: str) -> Vec<str> needs { task.All } fails { base.Oops } {
+    let sources: Vec<str> = []
+    let dirs: Vec<str> = [dir.clone()]
+    // bounded by the images workspace's tree
+    while dirs.try_pop() is .Some(dir) {
+        for entry in sh.read_dir(dir)? {
+            if files.is_dir(entry.path) && entry.name != "target" {
+                dirs.push(entry.path.clone())
+            } else if paths.extension(entry.path) == .Some("rs") {
+                sources.push(entry.path.clone())
+            }
+        }
+    }
+    sources
+}
+
+/// `named` from the folder `at`, its `..` steps taken.
+priv fn normal_of(at: str, named: str) -> str {
+    let full = at.clone()
+    for step in named.split("/") {
+        if step == ".." {
+            full = base.must(paths.parent(full), "it stays under /")
+        } else if step != "." {
+            full = paths.join(full, step)
+        }
+    }
+    full
+}
+
+/// logrus's line of a fatal message.
+priv fn logged(message: str) -> str {
+    "time=\"2026-10-29T00:00:00Z\" level=fatal msg=${std.json.encode(js.text(message))}"
+}
+
+/// Found manifests keep their actual bytes' digest. Only an explicit
+/// absence at the requested manifest authorizes building; auth,
+/// transport, server, malformed and unrelated 404 errors do not.
+test "direct manifest lookup distinguishes absence from failure" {
+    let tagged = "registry.cloudflare.com/account/repo:inputs-abc"
+    let manifest = b"{\"schemaVersion\":2,\"layers\":[]}"
+    assert inspect_answer(tagged, true, manifest, b"")? == .Some("sha256:${fragment.core.blob.sha256_hex(manifest)}")
+    assert (try inspect_answer(tagged, true, b"", b"")).is_err()
+    let context = "Error parsing image name \"docker://$tagged\": reading manifest inputs-abc in registry.cloudflare.com/account/repo: "
+    for missing in ["manifest unknown", "manifest unknown: manifest unknown", "manifest unknown: The named manifest is not known to the registry.", "StatusCode: 404, Not Found"] {
+        let message = "$context$missing"
+        for diagnostic in [message.clone(), logged(message)] {
+            assert inspect_answer(tagged, false, b"", std.bytes.of_str(diagnostic))? == .None // {diagnostic}
+        }
+    }
+    for error in ["unauthorized: authentication required", "denied: access forbidden", "StatusCode: 429, Too Many Requests", "StatusCode: 500, Internal Server Error", "context deadline exceeded", "unknown: manifest unknown", "unknown: 404 Not Found"] {
+        assert (try inspect_answer(tagged, false, b"", std.bytes.of_str(logged("$context$error")))).is_err() // {error}
+    }
+    for error in ["manifest unknown", "404 Not Found", "pinging registry: StatusCode: 404, Not Found", "malformed response"] {
+        assert (try inspect_answer(tagged, false, b"", std.bytes.of_str(error))).is_err() // {error}
+    }
+    let missing = logged("${context}manifest unknown")
+    assert (try inspect_answer("registry.cloudflare.com/account/repo:another-tag", false, b"", std.bytes.of_str(missing))).is_err()
+    assert (try inspect_answer(tagged, false, manifest, std.bytes.of_str(missing))).is_err()
+}
+
+/// One way to run at a time, refused before any key, registry or
+/// file is touched: a probe, `--build` or `--dry-run`, and a summary
+/// only from `--build`, the run that names the deployed image.
+test "a run is one of its modes" {
+    provide { task.Host } {
+        let output = paths.join(os.temp_dir(), "preview-modes-${os.pid()}")
+        assert refused(["--output", "$output", "--build", "--dry-run"]).contains("one at a time")
+        assert refused(["--output", "$output", "--dry-run", "--summary", "s.md"]).contains("--dry-run")
+        assert refused(["--output", "$output", "--build", "--all"]).starts_with("usage:")
+        assert refused(["--output", "$output", "--queue"]).starts_with("usage:")
+        assert refused(["--build"]).starts_with("usage:")
+        assert !files.exists(output)
+    }
+}
+
+/// What a run with these arguments is refused with.
+priv fn refused(args: [str]) -> str needs { task.All } {
+    "${base.refusal((try run(args)))}"
+}
+
+/// A checkout of the test's own.
+priv fn git(root: str, args: [str]) needs { task.All } fails { base.Oops } {
+    let out = sh.output(proc.Command.new("git").args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"]).args(args).current_dir(root))?
+    if !out.status.success() { fail base.oops(sh.text(out.stderr)) }
+}
+
+/// Each image's key in it, the door's and Hermes's.
+priv fn keys_in(root: str) -> (str, str) needs { task.All } fails { base.Oops } {
+    let keys = input_keys(root)?
+    let names = keys.map({ pair => pair.0.name.clone() })
+    names.sort()
+    assert names == ["door", "hermes"] // one key for each image preview follows
+    let door = base.must(keys.find({ pair => pair.0.name == "door" }).clone(), "the door's")
+    let hermes = base.must(keys.find({ pair => pair.0.name == "hermes" }).clone(), "Hermes's")
+    (door.1.clone(), hermes.1.clone())
+}
+
+priv fn commit(root: str, path: str, text: str, message: str) -> (str, str) needs { task.All } fails { base.Oops } {
+    sh.write_text(paths.join(root, path), text)?
+    git(root, ["add", path.clone()])?
+    git(root, ["commit", "-qm", message.clone()])?
+    keys_in(root)?
+}
+
+/// A new commit, dirty unrelated files, or a restarted process cannot
+/// change identity. A changed input does; reverting its content reuses
+/// the old key. Dirty inputs must never be built under a committed key.
+/// Preview resolves each image by its own key: the CLI moves Hermes
+/// alone, the door's runner the door alone, and the bridge, in both,
+/// both.
+test "identity is inputs not the commit or build cache" {
+    provide { task.Host } {
+        let root = paths.join(os.temp_dir(), "preview-inputs-${os.pid()}-${sh.nanos()}")
+        for dir in ["cli", "images/bridge", "images/simplex-door"] {
+            sh.create_dir_all(paths.join(root, dir))?
+        }
+        git(root, ["init", "-q"])?
+        sh.write_text(paths.join(root, "cli/main.rs"), "first")?
+        sh.write_text(paths.join(root, "images/bridge/lib.rs"), "first")?
+        sh.write_text(paths.join(root, "images/simplex-door/main.rs"), "first")?
+        git(root, ["add", "cli", "images"])?
+        git(root, ["commit", "-qm", "first"])?
+        let first = keys_in(root)?
+        let (first_door, first_hermes) = first.clone()
+        assert first_door != first_hermes
+        sh.write_text(paths.join(root, "cell.txt"), "not in image")?
+        assert keys_in(root)? == first
+        assert commit(root, "cell.txt", "not in image", "cell changed")? == first
+        sh.write_text(paths.join(root, "cli/main.rs"), "second")?
+        assert (try keys_in(root)).is_err()
+        let (door, hermes) = commit(root, "cli/main.rs", "second", "CLI changed")?
+        assert hermes != first_hermes && door == first_door // the CLI moves Hermes alone
+        assert commit(root, "cli/main.rs", "first", "CLI restored")? == first
+        let (door, hermes) = commit(root, "images/simplex-door/main.rs", "second", "door changed")?
+        assert door != first_door && hermes == first_hermes // the door's runner moves the door alone
+        assert commit(root, "images/simplex-door/main.rs", "first", "door restored")? == first
+        let (door, hermes) = commit(root, "images/bridge/lib.rs", "second", "bridge changed")?
+        assert door != first_door && hermes != first_hermes // the bridge moves both
+        sh.write_text(paths.join(root, "cli/untracked.rs"), "not keyed")?
+        assert (try keys_in(root)).is_err()
+        sh.remove_dir_all(root)?
+    }
+}

@@ -1,0 +1,113 @@
+/// The Telegram connector (docs/api.md, "An agent's doors": a hosted door).
+/// A chat that is also its owner's direct messages with their own bot:
+///
+/// - Its owner, in person, gives the bot's token and a webhook secret from
+///   the page (`__secrets`, never this code's), then `connect` checks the
+///   token (getMe) and points the bot's webhook at this chat's inbox, which
+///   takes a delivery only with that secret in Telegram's header
+///   (fragment.json `inbox`).
+/// - `pair` makes one pairing, for ten minutes, answered either way: its
+///   single-use link (`/start <nonce>`), which a phone with Telegram opens,
+///   or its six-digit code, which its owner sends the bot from their phone
+///   while they set it up on a computer. The Telegram account that answers
+///   it is proposed, and its owner confirms it on the page (`confirm`): its
+///   numeric user and chat ids are bound, its name only shown.
+/// - `intake` (the inbox's trigger alone) takes a direct message from that
+///   account and publishes it here as its owner's words to their agent
+///   (`job.door`'s `relayed`, `to` that agent), which the platform takes
+///   only while its owner has bound this chat as that agent's `telegram`
+///   door. A message they forward, or send through an inline bot, is not
+///   their words: it goes marked so (`marked`), its text quoted. Its words
+///   keep their hidden links (`linked`); a sticker, a place, a contact or a
+///   roll of the dice goes as words (`described`). A reply to a message of
+///   this chat quotes that message's record (`reply_to`, as the chat's own
+///   Reply does: `said` remembers which record each Telegram message is),
+///   and an edit (`edited_message`) goes as a correction of the message it
+///   edits (applib/edited.blood). A photo, voice message or file they send
+///   (`file_of`) is kept as one of this chat's blobs first, as a file
+///   attached in the chat is, and goes as the message's attachment, its
+///   caption its words; one too big, or of a kind it does not carry, is
+///   answered so there. What they send together (an album, a text just
+///   before a photo, a long paste Telegram splits) goes as one message: a
+///   batch, gathered until it has been quiet a moment (`gather`). A line
+///   of theirs that starts with `/` and names a command on their agent's
+///   menu (`/usage`, `/model opus`, `/stop`: applib/command.blood) is that
+///   command, as typed in the chat; any other line is words. A tap on one of a question's buttons (`tapped`) answers
+///   it, as pressing it in the chat does.
+/// - `mirror` (each reply an agent posts here, and what of its turns on
+///   `work` its owner hears: its questions, a turn's start and end, and the
+///   platform's own card asking them, as applib/turn_status.blood takes and
+///   words each) sends it to that account, while the door is open. A
+///   reply, and a question, answers the message its turn answers (`took`,
+///   kept as `intake` publishes it): a reply's words, whole (`say`, in
+///   parts past a message's length), then each of its files (`send_file`),
+///   from this chat's blobs, as Telegram shows it (a photo, a voice
+///   message, an audio file, or a document by its name); one that cannot
+///   go is said so, in a line after them. A question's choices go as
+///   buttons (`ask`), which go once it closes, however it was answered;
+///   their next message answers a question that takes words. The agent's
+///   menu, as it posts it, is the bot's `/` menu (`set_menu`). A
+///   refusal Telegram would give again however often it is asked (its
+///   bot's token revoked, the bot blocked, the account gone) ends its run,
+///   which returns saying so and keeps it as this door's trouble
+///   (`refused`, applib/refusals.blood), never thrown, so its trigger is
+///   never paused for it; what Telegram delivers next from the chat that
+///   refused it, or a pairing, ends a chat's, and a connect any.
+/// - `typing`, started by `intake` as it relays a message, shows that
+///   account the bot typing while its agent works on it, as the chat's page
+///   shows it working: until `mirror` sends the agent's answer or its work
+///   here ends (its turn's end, with none after it), again as a turn starts
+///   (the next one, after one before it; a cut turn's continuation), and for
+///   at most TYPING_ROUNDS_MAX rounds from the message, after which a
+///   message its agent never started on is said so. Whichever turn takes
+///   the message (its own, or one it answers in words) is its agent's.
+///
+/// No one but its owner edits this chat: its secrets, its code, its pages
+/// and the operations here that are an editor's are theirs alone, the
+/// platform's rule for a connector (docs/api.md, "An agent's doors").
+///
+/// Telegram carries it all in the clear to and from its servers: it is not
+/// end-to-end encrypted. Direct messages only; text and its edits, voice
+/// messages, photos and files in (stickers, places, contacts and dice as
+/// words), text, voice messages, photos and files out.
+namespace telegram
+
+@export("app")
+pub fn main() needs { app.Host } {
+    app.serve({ mut ops =>
+        ops.start({ => try start() })
+        ops.query("state", { it, call => try state(it, call) })
+        ops.job("connect", { it, job => try connect(it, job) })
+        ops.mutation("hold", { it, call => try hold(it, call) })
+        ops.mutation("pair", { it, call => try pair(it, call) })
+        ops.mutation("confirm", { it, call => try confirm(it, call) })
+        ops.mutation("unpair", { it, call => try unpair(it, call) })
+        ops.mutation("refused", { it, call => try refused(it, call) })
+        ops.mutation("known", { it, call => try known(it, call) })
+        ops.mutation("subscribing", { it, call => try subscribing(it, call) })
+        ops.mutation("subscribed", { it, call => try subscribed(it, call) })
+        ops.mutation("propose", { it, call => try propose(it, call) })
+        ops.mutation("seen", { it, call => try seen(it, call) })
+        ops.mutation("took", { it, call => try took(it, call) })
+        ops.query("answers", { it, call => try answers(it, call) })
+        ops.mutation("said", { it, call => try said(it, call) })
+        ops.mutation("gather", { it, call => try gather(it, call) })
+        ops.mutation("kept", { it, call => try kept(it, call) })
+        ops.mutation("take", { it, call => try take(it, call) })
+        ops.mutation("went", { it, call => try went(it, call) })
+        ops.query("quoted", { it, call => try quoted(it, call) })
+        ops.query("route", { it, call => try route(it, call) })
+        ops.mutation("owe", { it, call => try owe(it, call) })
+        ops.query("owed", { it, call => try owed(it, call) })
+        ops.mutation("answered", { it, call => try answered(it, call) })
+        ops.mutation("started", { it, call => try started(it, call) })
+        ops.mutation("ended", { it, call => try ended(it, call) })
+        ops.mutation("menu", { it, call => try menu(it, call) })
+        ops.mutation("card", { it, call => try card(it, call) })
+        ops.mutation("tap", { it, call => try tap(it, call) })
+        ops.mutation("close", { it, call => try close(it, call) })
+        ops.job("intake", { it, job => try intake(it, job) })
+        ops.job("typing", { it, job => try typing(it, job) })
+        ops.job("mirror", { it, job => try mirror(it, job) })
+    })
+}

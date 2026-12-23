@@ -1,0 +1,214 @@
+/// A fragment's operations as tools, and the platform's two tools beside
+/// them: the one mapping that `fragment mcp` (cli/src/mcp.rs) and the
+/// platform's agent (cell/src/finite_agent/tools.rs) both offer from
+/// (docs/api.md, "Operations as MCP tools").
+///
+/// A tool is an operation whose `fragment.json` entry has a `description`,
+/// that the caller's role may call, and whose input is an object (a tool's
+/// arguments are one): a query always, and a mutation or a job only where
+/// writes are served, since they change state (`OpKind`: master's one mark
+/// of a read). Its name and description are the operation's, and its input
+/// schema the operation's (`{"type": "object"}` when it declares none).
+///
+/// Beside its operations, a reader has `fragment-search`: fragments'
+/// indexes searched as one (`POST /api/search`), and everyone has
+/// `fragment-quote`: what a planned job would cost the caller's payer, and
+/// what they have left (`POST /api/ledger/quote`). Their arguments are
+/// those routes' questions, and their names are none an operation can have
+/// (an operation's is `a-z`, `0-9` and `_`: `valid_op_name`).
+namespace fragment.core.tools
+
+/// The search tool's name.
+pub const SEARCH: str = "fragment-search"
+/// The quote tool's name.
+pub const QUOTE: str = "fragment-quote"
+
+/// Why an operation a fragment declares is no tool.
+@derive(Copy, Eq)
+pub enum NotTool {
+    /// Its manifest entry says nothing of what it does.
+    Undescribed,
+    /// It changes state, and only reads are served.
+    Writes,
+    /// It needs a role the caller does not hold there.
+    Role(fragment.proto.Role),
+    /// Its input is not an object, and a tool's arguments are one.
+    NotObject,
+}
+
+/// An operation's input schema as a tool's: the operation's own when it
+/// is an object's (one naming no type is made to say so), `{"type":
+/// "object"}` when it declares none, and none when it is another type's.
+pub fn input_schema(decl: fragment.proto.OpDecl) -> Option<std.json.Value> {
+    let .Some(input) = decl.input else { return .Some(js.obj([("type", js.text("object"))])) }
+    let .Some(schema) = js.object(input) else { return .None }
+    match schema.get_view("type") {
+        .None => {
+            let typed = input.clone()
+            js.put(mut typed, "type", js.text("object"))
+            .Some(typed)
+        }
+        .Some(t) => if t.as_str() == .Some("object") { .Some(input.clone()) } else { .None },
+    }
+}
+
+/// `op` as a tool for a caller holding `role`, served read-only or with
+/// `write`: its definition (`{name, description, inputSchema,
+/// annotations}`, MCP's), or why it is none.
+pub fn tool(op: str, decl: fragment.proto.OpDecl, role: fragment.proto.Role, write: bool) -> std.json.Value fails { NotTool } {
+    let .Some(description) = decl.description else { fail NotTool.Undescribed }
+    if decl.kind != fragment.proto.OpKind.Query && !write {
+        fail NotTool.Writes
+    }
+    if decl.role > role {
+        fail NotTool.Role(decl.role)
+    }
+    let schema = (input_schema(decl) ?? fail NotTool.NotObject)
+    assert js.at(schema, "type") == js.text("object") // a tool's arguments are an object
+    // a query reads; a mutation or a job changes state, each call once (a
+    // fresh id), and a job may reach the world (`job.fetch`, AI steps)
+    let annotations = match decl.kind {
+        .Query => js.obj([("readOnlyHint", js.yes(true)), ("openWorldHint", js.yes(false))]),
+        .Mutation => js.obj([("readOnlyHint", js.yes(false)), ("idempotentHint", js.yes(false)), ("openWorldHint", js.yes(false))]),
+        .Job => js.obj([("readOnlyHint", js.yes(false)), ("idempotentHint", js.yes(false)), ("openWorldHint", js.yes(true))]),
+    }
+    js.obj([
+        ("name", shape.of(op)),
+        ("description", shape.of(description)),
+        ("inputSchema", shape.of(schema)),
+        ("annotations", shape.of(annotations)),
+    ])
+}
+
+/// The tools of a fragment's operations, in name order.
+pub fn tools(operations: sorted.Map<str, fragment.proto.OpDecl>, role: fragment.proto.Role, write: bool) -> Vec<std.json.Value> {
+    seq.filter_map(operations.pairs(), { pair => (try tool(pair.0, pair.1, role, write)).ok() })
+}
+
+/// Which fragments a search looks in when its question names none.
+@derive(Copy, Eq)
+pub enum SearchIn {
+    /// The fragment a server serves (`fragment mcp`'s).
+    Served,
+    /// None: the question names them (an agent that serves no fragment).
+    Named,
+}
+
+/// The search tool: the search route's question, its answer.
+pub fn search(scope: SearchIn) -> std.json.Value {
+    let (whose, in_named, required) = match scope {
+        .Served => ("this fragment's, or each named in `in`", "The fragments to search, each named in full (this one's, unless named)", js.list([js.text("q")])),
+        .Named => ("each named in `in`", "The fragments to search, each named in full", js.list([js.text("q"), js.text("in")])),
+    }
+    js.obj([
+        ("name", shape.of(SEARCH)),
+        ("description", shape.of("Search fragments' indexes by words and meaning, as one: $whose (a parent brain and its sources, say). Each result is a section of one of their sources (a page, a conversation), best first, named by its fragment, with a snippet of its best part. Each fragment searched is one you may read; `fragments` says how each answered. Your question is embedded once on the platform's model, paid as you.")),
+        ("inputSchema", js.obj([
+            ("type", js.text("object")),
+            ("required", shape.of(required)),
+            ("properties", js.obj([
+                ("q", js.obj([("type", js.text("string")), ("description", js.text("What to find, in words"))])),
+                ("in", js.obj([
+                    ("type", js.text("array")),
+                    ("items", js.obj([("type", js.text("string"))])),
+                    ("minItems", shape.of(1i64)),
+                    ("maxItems", shape.of(fragment.proto.search.IN_MAX)),
+                    ("description", shape.of(in_named)),
+                ])),
+                ("limit", js.obj([
+                    ("type", js.text("integer")),
+                    ("minimum", shape.of(1i64)),
+                    ("maximum", shape.of(fragment.proto.search.RESULTS_MAX)),
+                    ("description", js.text("How many results, at most")),
+                ])),
+                ("mode", js.obj([
+                    ("enum", js.list([js.text("hybrid"), js.text("lexical"), js.text("semantic")])),
+                    ("description", js.text("By words and meaning (hybrid, the default), words alone, or meaning alone")),
+                ])),
+                ("fields", js.obj([
+                    ("type", js.text("object")),
+                    ("additionalProperties", js.obj([("type", js.text("string"))])),
+                    ("description", js.text("Only sources with each of these fields (\"kind\": \"chat\")")),
+                ])),
+                ("after", js.obj([("type", js.text("string")), ("description", js.text("Only sections at or after this time (RFC 3339)"))])),
+                ("before", js.obj([("type", js.text("string")), ("description", js.text("Only sections before this time"))])),
+            ])),
+            ("additionalProperties", js.yes(false)),
+        ])),
+        ("annotations", js.obj([("readOnlyHint", js.yes(true)), ("openWorldHint", js.yes(false))])),
+    ])
+}
+
+/// A count of tokens a planned model call says.
+priv fn tokens(what: str) -> std.json.Value {
+    js.obj([("type", js.text("integer")), ("minimum", shape.of(0i64)), ("description", shape.of("$what tokens a call"))])
+}
+
+/// The quote tool: the quote route's question, its answer.
+pub fn quote() -> std.json.Value {
+    let calls = js.obj([
+        ("type", js.text("integer")),
+        ("minimum", shape.of(1i64)),
+        ("maximum", shape.of(fragment.proto.ledger.QUOTE_CALLS_MAX)),
+        ("description", js.text("How many calls (absent, one)")),
+    ])
+    js.obj([
+        ("name", shape.of(QUOTE)),
+        ("description", js.text("What a planned job would cost your owner (you, if you are a person), priced with the same book the platform charges with, and what they have left this month. Quote before anything likely to cost more than about $1, or repeated or looping, and say both in one sentence. Each item is calls on a vendor's unit (`elevenlabs:character`, its units each call's characters; `perplexity:call`), a model's calls with their tokens (`cheap`, `medium`), or any other usage. An item the book does not price is said to be unknown, never guessed. It spends nothing; with no items it reads what is left.")),
+        ("inputSchema", js.obj([
+            ("type", js.text("object")),
+            ("required", js.list([js.text("items")])),
+            ("properties", js.obj([
+                ("items", js.obj([
+                    ("type", js.text("array")),
+                    ("maxItems", shape.of(fragment.proto.ledger.QUOTE_ITEMS_MAX)),
+                    ("items", js.obj([
+                        ("oneOf", js.list([js.obj([
+                            ("type", js.text("object")),
+                            ("required", js.list([js.text("key")])),
+                            ("additionalProperties", js.yes(false)),
+                            ("properties", js.obj([
+                                ("key", js.obj([
+                                    ("type", js.text("string")),
+                                    ("description", js.text("A vendor's unit, `<vendor>:<unit>` (`perplexity:call`, `elevenlabs:character`, `xai:tick`)")),
+                                ])),
+                                ("units", js.obj([
+                                    ("type", js.text("integer")),
+                                    ("minimum", shape.of(0i64)),
+                                    ("description", js.text("Each call's units: a unit its vendor counts must say them (`elevenlabs:character` its text's characters, `xai:tick` its cost in ticks, 10^10 a dollar); absent, one")),
+                                ])),
+                                ("calls", shape.of(calls)),
+                            ])),
+                        ]), js.obj([
+                            ("type", js.text("object")),
+                            ("required", js.list([js.text("model")])),
+                            ("additionalProperties", js.yes(false)),
+                            ("properties", js.obj([
+                                ("model", js.obj([("type", js.text("string")), ("description", js.text("A tier (`cheap`, `medium`) or a model's id"))])),
+                                ("input", shape.of(tokens("Uncached input"))),
+                                ("cachedInput", shape.of(tokens("Cached input"))),
+                                ("cacheWrite", shape.of(tokens("Cache-written"))),
+                                ("output", shape.of(tokens("Output"))),
+                                ("calls", shape.of(calls)),
+                            ])),
+                        ]), js.obj([
+                            ("type", js.text("object")),
+                            ("required", js.list([js.text("usage")])),
+                            ("additionalProperties", js.yes(false)),
+                            ("properties", js.obj([
+                                ("usage", js.obj([
+                                    ("type", js.text("object")),
+                                    ("description", js.text("A ledger row's usage: {\"kind\": \"awake\", \"instance\": \"2vcpu-6gib\", \"ms\": 3600000}")),
+                                ])),
+                                ("calls", shape.of(calls)),
+                            ])),
+                        ])])),
+                    ])),
+                ])),
+            ])),
+            ("additionalProperties", js.yes(false)),
+        ])),
+        ("annotations", js.obj([("readOnlyHint", js.yes(true)), ("openWorldHint", js.yes(false))])),
+    ])
+}
+

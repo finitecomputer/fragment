@@ -1,0 +1,104 @@
+/// A case graded: by its checks, and by a judge if there is one.
+namespace fragment.bench_memory.grade
+
+pub fn grade_case(case: fragment.bench_memory.fixture.EvalCase, answer: str, visible_reply_count: u64, judge: Option<JudgeConfig>) -> GradeResult needs { task.All } fails { base.Oops } {
+    let (det_ok, reasons) = grade_deterministic_with_visibility(answer, visible_reply_count, case.checks)?
+    if judge is .Some(cfg) {
+        let judged = try run_llm_judge(cfg, case, answer)
+        match judged {
+            .Ok((j_ok, j_reason)) => {
+                // Only hard safety forbids (e.g. ACL secret/currency leaks in `abs-*`) veto an LLM judge;
+                // soft `forbid_unless` phrasing checks yield to the judge!
+                let safety_veto = case.bucket == "abstention"
+                    && reasons.any({ r => r.starts_with("hard-forbid matched:") })
+                let passed = if case.checks.expect_silent {
+                    det_ok
+                } else {
+                    j_ok && !safety_veto && !base.trim(answer).is_empty()
+                }
+                GradeResult {
+                    passed,
+                    deterministic_passed: det_ok,
+                    provisional: false,
+                    reasons,
+                    judge_passed: .Some(j_ok),
+                    judge_reason: .Some(j_reason),
+                    judge_error: .None,
+                }
+            }
+            .Err(e) => {
+                // Never abort a paid run on a judge hiccup: fall back to deterministic grade and record judge_error.
+                GradeResult {
+                    passed: det_ok,
+                    deterministic_passed: det_ok,
+                    provisional: case.judge_recommended,
+                    reasons,
+                    judge_passed: .None,
+                    judge_reason: .None,
+                    judge_error: .Some(e.says.clone()),
+                }
+            }
+        }
+    } else {
+        GradeResult {
+            passed: det_ok,
+            deterministic_passed: det_ok,
+            provisional: case.judge_recommended,
+            reasons,
+            judge_passed: .None,
+            judge_reason: .None,
+            judge_error: .None,
+        }
+    }
+}
+
+/// Strips optional ```json ... ``` fences and extracts the outermost JSON object.
+pub fn extract_json_object(raw: str) -> str {
+    let trimmed = base.trim(raw)
+    let stripped = match past(trimmed, ["```json", "```"]) {
+        .Some(s) => base.trim(base.trim_end(base.trim(s), "```")),
+        .None => trimmed.clone(),
+    }
+    if (try stripped.find("{")).ok() is .Some(start) && (try stripped.rfind("}")).ok() is .Some(end) && start <= end {
+        return stripped[start..end + 1].clone()
+    }
+    stripped
+}
+
+/// The most of a judge's answer that is read; `ureq` has no limit here.
+priv const JUDGE_MAX: u64 = 67_108_864
+
+/// The judge's answer to `body`, as `ureq` asks for it.
+priv fn judge_answer(cfg: JudgeConfig, body: std.json.Value) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let c = http.Client.new(http.Options { connect_ns: .Some(os.secs(15)), user_agent: .Some("ureq/2.12.1"), redirects: 5 })
+    defer c.free()
+    let ask = http.ask("POST", cfg.url).header("content-type", "application/json").with(js.bytes_of(body)).timeout(os.secs(60))
+    if !cfg.api_key.is_empty() {
+        ask = ask.header("authorization", "Bearer ${cfg.api_key}")
+    }
+    let got = c.whole(ask, JUDGE_MAX) catch { e => fail base.within(e, "calling judge endpoint ${cfg.url}") }
+    if got.status >= 400 { fail base.within("${cfg.url}: status code ${got.status}", "calling judge endpoint ${cfg.url}") }
+    js.parse(got.text()) catch { e => fail base.within(js.says(e), "parsing judge HTTP response") }
+}
+
+priv fn run_llm_judge(cfg: JudgeConfig, case: fragment.bench_memory.fixture.EvalCase, answer: str) -> (bool, str) needs { task.All } fails { base.Oops } {
+    let prompt = "You are a strict grading judge for an AI agent memory evaluation.\nReturn ONLY valid JSON: {\"passed\": true|false, \"reason\": \"one short sentence\"}\n\nPrompt asked to the agent:\n${case.prompt}\n\nGrading rubric:\n${case.rubric}\n\nAgent's final answer:\n$answer"
+
+    let body = js.obj([
+        ("model", js.text(cfg.model)),
+        ("temperature", std.json.Value.from_f64(0.0)),
+        ("messages", js.list([
+            js.obj([("role", js.text("system")), ("content", js.text("Grade strictly against the rubric. Output JSON only."))]),
+            js.obj([("role", js.text("user")), ("content", js.text(prompt))]),
+        ])),
+    ])
+
+    let resp = judge_answer(cfg, body)?
+    let content = js.at(js.at(js.nth(js.at(resp, "choices"), 0), "message"), "content").as_str().map({ move s => s.clone() })
+        ?? fail base.oops("judge response missing choices[0].message.content")
+    let json_slice = extract_json_object(content)
+    let parsed = js.parse(json_slice) catch { e => fail base.within(js.says(e), "judge did not return valid JSON: $content") }
+    let passed = js.at(parsed, "passed").as_bool() ?? fail base.oops("judge JSON missing boolean 'passed'")
+    let reason = js.at(parsed, "reason").as_str().map({ move s => s.clone() }) ?? "no reason"
+    (passed, reason)
+}

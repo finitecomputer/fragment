@@ -1,0 +1,16 @@
+/// The system prompt of a turn: who the agent is, as its host says (its own
+/// words and the place's rules), then its memory's stable view.
+namespace fragment.finite_agent.prompt
+
+/// The cache-stable system prompt (`[the agent's own words][<chat> view]`).
+/// What changes each turn (`now`, the active chat) belongs in the user
+/// message, so the whole system prefix stays the same across chats.
+pub fn build_system_prompt(own: str, stable_memory_block: str) -> str {
+    let prompt = base.trimmed_end(own)
+    if !stable_memory_block.is_empty() {
+        prompt.push("\n\nWhat you remember across chats (a stable view):\n")
+        prompt.push(stable_memory_block)
+    }
+    prompt
+}
+

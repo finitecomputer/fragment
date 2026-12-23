@@ -1,0 +1,155 @@
+/// What a vendor's answer says a call used (FIN-616): the whole number a
+/// catalog row's charge names (`catalog::Charge`), read from a header, from
+/// a JSON body read whole, or from an event stream's last event naming it.
+/// Nothing here guesses from the request: a number the answer does not
+/// say is none.
+namespace fragment.core.price.reported
+
+/// Segments a meter's JSON pointer may have: a usage field is never
+/// deeper than a few objects (`/usage/cost_in_usd_ticks`,
+/// `/data/metadata/creditsUsed`), and a pointer's walk goes one level a
+/// segment.
+pub const POINTER_SEGMENTS_MAX: u64 = 8
+/// The longest event-stream line read for its number: a usage chunk is a
+/// few hundred bytes, but a Responses stream's last event carries its
+/// whole answer beside its usage; a longer line is skipped, never held.
+pub const EVENT_LINE_MAX_BYTES: u64 = 4 * 1024 * 1024
+
+/// The segments of JSON pointer `pointer` (RFC 6901), `~1` and `~0`
+/// unescaped, when it is one a meter may name: `/` first, 1 to
+/// `POINTER_SEGMENTS_MAX` segments, none empty, a `~` only as `~0` or `~1`.
+pub fn pointer_segments(pointer: str) -> Option<Vec<str>> {
+    let rest = (try pointer.strip_prefix("/")).ok()?
+    if seq.after(rest.split("~"), 1).any({ after => !after.starts_with("0") && !after.starts_with("1") }) {
+        return .None
+    }
+    let segments: Vec<str> = rest.split("/").map({ s => s.replace("~1", "/").replace("~0", "~") })
+    match segments.len() <= POINTER_SEGMENTS_MAX && segments.all({ s => !s.is_empty() }) {
+        true => .Some(segments),
+        false => .None,
+    }
+}
+
+/// The whole number `value` is (a header's), when it is one: ASCII digits,
+/// no sign, no fraction.
+pub fn number(value: str) -> Option<u64> {
+    let digits = base.trimmed(value)
+    match !digits.is_empty() && base.bytes(digits).all({ b => std.text.is_ascii_digit(b) }) {
+        true => (try ints.u64_radix(digits, 10)).ok(),
+        false => .None,
+    }
+}
+
+/// The whole number at `path` in JSON `text`, when there is one: walked
+/// to, every other value skipped unread (`IgnoredAny`), so a large answer
+/// is never built in memory. A value there that is no whole number (a
+/// float, a string, a negative) is none.
+pub fn number_at(text: [u8], path: [str]) -> Option<u64> {
+    assert !path.is_empty() && path.len() <= POINTER_SEGMENTS_MAX // a charge's pointer is checked when its row is
+    number_in(text, path) catch { _ => .None }
+}
+
+priv fn number_in(text: [u8], path: [str]) -> Option<u64> fails { std.json.Bad } {
+    // the whole answer reads as one JSON value: a body with more after
+    // its value is no JSON answer
+    let whole = std.json.Cursor.new(text)
+    whole.skip_value()?
+    let rest = text[whole.offset()..]
+    if !rest.all({ b => b == ' ' || b == '\n' || b == '\r' || b == '\t' }) {
+        return .None
+    }
+    walk(std.json.Cursor.new(text), path)?
+}
+
+/// The walk to a pointer's value: one level a segment.
+priv fn walk(move c: std.json.Cursor, path: [str]) -> Option<u64> fails { std.json.Bad } {
+    if path.is_empty() {
+        return (try c.as_u64()).ok()
+    }
+    let found: Option<u64> = .None
+    match c.kind()? {
+        .Object => {
+            // bounded by the answer, which is read once
+            while c.next_field()? is .Some(f) {
+                if found.is_none() && f.key_eq(path[0]) {
+                    found = walk(f.value, path[1..])?
+                }
+            }
+        }
+        .Array => {
+            let .Some(index) = (try ints.u64_radix(path[0], 10)).ok() else { return .None }
+            let n = 0u64
+            while c.next_elem()? is .Some(item) {
+                if n == index {
+                    found = walk(item, path[1..])?
+                }
+                n += 1
+            }
+        }
+        _ => {}
+    }
+    found
+}
+
+/// An event stream's events read as they stream, each `data:` line's JSON
+/// for the number at a pointer: the last event naming it is the call's
+/// (a stream's usage is on its last chunk, cumulative). A line past
+/// `EVENT_LINE_MAX_BYTES` is skipped, never held.
+pub struct Events {
+    priv path: Vec<str>,
+    priv line: Vec<u8>,
+    /// The line being read is past its limit: skipped to its end.
+    priv skipping: bool,
+    priv last: Option<u64>,
+}
+
+pub fn Events.new(move path: Vec<str>) -> Events {
+    Events { path, line: [], skipping: false, last: .None }
+}
+
+/// The next piece of the stream, as it came.
+pub fn Events.push(mut me: Events, piece: [u8]) {
+    // bounded by the piece
+    for b in piece {
+        match b {
+            '\n' => me.end_line(),
+            _ if me.skipping => {}
+            _ if me.line.len() < EVENT_LINE_MAX_BYTES => me.line.push(b),
+            _ => {
+                me.line.clear()
+                me.skipping = true
+            }
+        }
+    }
+}
+
+/// The stream has ended: the last number an event named.
+pub fn Events.finish(move me: Events) -> Option<u64> {
+    me.end_line()
+    me.last
+}
+
+priv fn Events.end_line(mut me: Events) {
+    if !me.skipping {
+        // the line's own `\r` is space, trimmed with the rest
+        if seq.part(me.line, 0, 5) is .Some(head) && head == b"data:" {
+            if number_at(trimmed(me.line[5..]), me.path) is .Some(n) {
+                me.last = .Some(n)
+            }
+        }
+    }
+    me.line.clear()
+    me.skipping = false
+}
+
+/// `trim_ascii`: std's also takes a vertical tab.
+priv fn trimmed(line: [u8]) -> [u8] from { line } {
+    let (from, to) = (0u64, line.len())
+    while from < to && is_space(line[from]) { from += 1 }
+    while to > from && is_space(line[to - 1]) { to -= 1 }
+    line[from..to]
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c
+}

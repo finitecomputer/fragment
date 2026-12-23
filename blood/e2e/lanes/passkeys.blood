@@ -1,0 +1,580 @@
+/// Passkeys at the identity door (crates/identity-door/src/passkeys.rs),
+/// the `passkeys` section, after `door`: a private home's door (TEE
+/// milestone 1) signs its people in by their passkeys alone. Its accounts
+/// are its own, each made from an invite: the home's owner's (its first
+/// account's), or, before it has one, an invite the deployment's inviter
+/// asks for (NIP-98). The node is started again as a box bound to that
+/// door, as in `door`, and plain after.
+///
+/// Goal: only the inviter's signed ask makes an invite, once; the invite
+/// has the person save their backup words, then makes their passkey on
+/// their device and sends them on to the platform; the first account made
+/// is the home's owner, and withdraws every other open invite; the person
+/// signs in to the platform with that passkey alone; from then on the
+/// inviter's asks start no one else, and the owner invites from the door's
+/// passkey page with their passkey; their passkey adds another on their
+/// next device; with every device lost, their backup words make a new
+/// passkey from the sign-in's "Lost your passkey?", which replaces the
+/// others; new words, approved by a passkey, end the old ones; a door
+/// restarted keeps its accounts; the owner's invitee joins on their own
+/// device, and the owner sees the home's people and removes them, after
+/// which they sign in no more; invited again, their own account comes
+/// back (no link, so no one else becomes them), and they sign in with the
+/// passkey still on their device as the same person to the platform.
+/// Method: Chrome, its WebAuthn virtual authenticator as the person's
+/// device (a platform authenticator that verifies its user), driving the
+/// door's own pages at `http://localhost:<port>` (a passkey's relying
+/// party is a name, never an address); the inviter's asks over HTTP. One
+/// device at a time: Chrome takes one platform authenticator, and with a
+/// second one beside it answers no ceremony.
+namespace fragment.e2e.lanes.passkeys
+
+/// The door's own secret (its state's seal, its verifiers and nonces).
+priv const DOOR_SECRET: [u8; 59] = b"the e2e passkey door's own secret, thirty-two bytes or more"
+pub const WAIT: u64 = os.secs(20)
+
+priv fn now_s() -> i64 needs { e2e.All } {
+    e2e.seconds(e2e.wall()).to_i64()
+}
+
+/// A passkey door on `port` at `http://localhost:<port>`, its state in
+/// `state`, `inviter`'s asks making its invites, its sign-in framed by
+/// `embedded_by`'s page alone, if any.
+pub fn door_on(port: u16, state: str, inviter: fragment.nip98.Keys, callback: str, embedded_by: Option<str>) -> fragment.identity_door.serve.Door needs { e2e.All } fails { base.Oops } {
+    let url = "http://localhost:$port"
+    let passkeys = fragment.identity_door.passkeys.PasskeysConfig {
+        rp_id: "localhost",
+        origin: base.url(url)?,
+        rp_name: "Fragment",
+        state_dir: state.clone(),
+        inviter: .Some(inviter.pubkey_hex()),
+        embedded_by: embedded_by.clone(),
+    }
+    let client = fragment.identity_door.config.Client.with_secret(fragment.e2e.DOOR_CLIENT, fragment.e2e.DOOR_KEY, [callback.clone()]) catch { e => fail base.oops("$e") }
+    let config = fragment.identity_door.config.Config.with_passkeys(std.sys.SocketAddr.localhost(port), url, DOOR_SECRET.to_vec(), passkeys, [client]) catch { e => fail base.oops("$e") }
+    fragment.identity_door.serve.Door.start(move config) catch { e => fail base.oops("$e") }
+}
+
+/// The inviter's ask (or another's) for `email`'s invite: its answer, and
+/// the request's header and body, to send again.
+pub fn ask(port: u16, by: fragment.nip98.Keys, email: str, nonce: str) -> (fragment.e2e.api.Reply, str, Vec<u8>) needs { e2e.All } fails { base.Oops } {
+    // signed for the door's public URL; sent to its address
+    let signed_for = "http://localhost:$port/passkeys/invites"
+    let body = js.bytes_of(js.obj([("email", js.of(email)), ("nonce", js.of(nonce))]))
+    let header = by.header("POST", signed_for, body, now_s())
+    let r = send_ask(port, .Some(header.clone()), body)?
+    (r, header, body)
+}
+
+/// An ask sent to the door itself: the suite's `Api` sends every call to
+/// the node, whatever its URL names.
+priv fn send_ask(port: u16, header: Option<str>, body: [u8]) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let req = http.ask("POST", "http://127.0.0.1:$port/passkeys/invites").header("content-type", "application/json").with(body)
+    if header is .Some(h) {
+        req = req.header("authorization", h)
+    }
+    let resp = e2e.asked(req, WAIT)?
+    let text = resp.text()
+    fragment.e2e.api.Reply { status: resp.status, body: (js.parse(text) ?? std.json.Value.Null), text, bytes: resp.body.clone(), headers: resp.headers.clone() }
+}
+
+/// Waits for the door's page to answer (its script marks it ready).
+pub fn ready(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page) -> bool needs { e2e.All } {
+    b.until(page, "document.querySelector('main')?.dataset.ready === '1'", WAIT)
+}
+
+/// What the door's page said last, and whether it said it as a refusal.
+pub fn said(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page) -> (str, bool) needs { e2e.All } {
+    let v = (b.eval(page, "(() => { const p = document.getElementById('said'); return [p?.textContent || '', p?.className === 'bad']; })()") ?? std.json.Value.Null)
+    ("${(js.nth(v, 0).as_str() ?? "")}", (js.nth(v, 1).as_bool() ?? false))
+}
+
+/// Whether the door's page shows its element `id` (laid out and visible,
+/// not just without `hidden`: a style can show what the page hides).
+pub fn shows(id: str) -> str {
+    "document.getElementById(${std.json.encode(js.of(id))}).checkVisibility()"
+}
+
+/// The words the door's page shows, once it shows them (its `#shown`).
+pub fn shown_words(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page) -> str needs { e2e.All } {
+    b.until(page, "document.querySelectorAll('#shown li').length === 12 && ${shows("words")}", WAIT)
+    ((try b.eval(page, "Array.from(document.querySelectorAll('#shown li'), (li) => li.textContent).join(' ')")).ok().and_then({ move v => v.as_str().map({ move x => "$x" }) }) ?? "")
+}
+
+/// The person types `words` back into the page's words form, as one who
+/// wrote them down does.
+pub fn type_back(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, words: str) needs { e2e.All } fails { base.Oops } {
+    let _ = b.eval(page, "(() => { const f = document.getElementById('keep'); f.words.value = ${std.json.encode(js.of(words))}; f.requestSubmit(); })()")?
+
+}
+
+/// The door's account for `email`, as its state file holds it.
+priv fn account_in(state: str, email: str) -> std.json.Value needs { e2e.All } {
+    let file: std.json.Value = ((try files.read(paths.join(state, "accounts.json"))).ok().and_then({ move b => (try js.parse_bytes(b)).ok() }) ?? std.json.Value.Null)
+    (js.array(js.at(file, "accounts")).and_then({ move a => a.find({ a => js.at(a, "email") == js.of(email) }) }) ?? std.json.Value.Null)
+}
+
+/// The emails of the door's accounts, in the order made: a state file that
+/// can't be read, or holds no list of accounts, is an error.
+priv fn accounts_in(state: str) -> Vec<str> needs { e2e.All } fails { base.Oops } {
+    let bytes = files.read(paths.join(state, "accounts.json")) catch { e => fail base.oops("$e") }
+    let file: std.json.Value = js.parse_bytes(bytes) catch { e => fail base.oops("$e") }
+    let accounts = (js.array(js.at(file, "accounts")) ?? fail base.oops("the door's state holds no list of accounts"))
+    (accounts.map({ a => "${(js.at(a, "email").as_str() ?? "")}" }))
+}
+
+/// Whether the door's state holds an open invite for `email`, in the
+/// accounts' file or in the owner's invites' own (`invites-owned.json`,
+/// none until the owner's first): a state file that can't be read, or
+/// holds no list of invites, is an error, never "none".
+priv fn invited_in(state: str, email: str) -> bool needs { e2e.All } fails { base.Oops } {
+    let bytes = files.read(paths.join(state, "accounts.json")) catch { e => fail base.oops("$e") }
+    let file: std.json.Value = js.parse_bytes(bytes) catch { e => fail base.oops("$e") }
+    let invites = (js.array(js.at(file, "invites")) ?? fail base.oops("the door's state holds no list of invites"))
+    let owned: std.json.Value = match (try files.read(paths.join(state, "invites-owned.json"))) {
+        .Ok(bytes) => (js.parse_bytes(bytes) catch { e => fail base.oops("$e") }),
+        .Err(e) if e.kind is .NotFound => js.list([]),
+        .Err(e) => fail base.oops("$e"),
+    }
+    let owned = (js.array(owned) ?? fail base.oops("the owner's invites' file holds no list of invites"))
+    seq.joined(invites, owned).any({ i => js.at(i, "email") == js.of(email) })
+}
+
+/// The person recovers `email`'s account at the door's recovery page with
+/// `words`, on the browser's device: what the page said, and whether as a
+/// refusal.
+priv fn recover(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, email: str, words: str) -> (str, bool) needs { e2e.All } fails { base.Oops } {
+    if !(ready(mut b, page)) { fail base.oops("the door's recovery page is ready") }
+    b.eval(page, "(() => { const f = document.getElementById('recover'); f.email.value = ${std.json.encode(js.of(email))}; f.words.value = ${std.json.encode(js.of(words))}; f.requestSubmit(); })()")?
+    b.until(page, "document.getElementById('said').textContent !== ''", WAIT)
+    said(mut b, page)
+}
+
+/// The person signs in to the platform in the browser, through the door,
+/// with the passkey on whichever device the browser has: the session the
+/// platform then set, if any.
+pub fn sign_in(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, api: fragment.e2e.api.Api, door: str, email: str) -> Option<str> needs { e2e.All } fails { base.Oops } {
+    // signed out of the platform first, so this session is this sign-in's
+    b.clear_cookies()?
+    b.navigate(page,"${api.base}/auth/login?return=/x&login_hint=${fragment.e2e.api.url_enc(email)}")?
+    let at_door = b.until(page, "location.origin === '$door' && document.querySelector('main')?.dataset.ready === '1'", WAIT)
+    if !(at_door) { fail base.oops("the platform's sign-in reached the door's page: ${e2e.debug((try b.eval(page, "location.href")))}") }
+    b.eval(page, "document.querySelector('#signin button').click()")?
+    b.until(page, "location.origin === '${api.base}'", WAIT)
+    let session = b.cookies()?.find({ c => js.at(c, "name") == js.text("fragment_session") && js.at(c, "domain") == js.text("127.0.0.1") }).and_then({ move c => js.at(c, "value").as_str().map({ move x => "$x" }) }).filter({ v => !v.is_empty() })
+    session
+}
+
+/// The person adds a passkey on another device at the door's passkey
+/// page: approved by their passkey on `from`, made on a new device. Chrome
+/// answers no ceremony while two virtual authenticators are attached, so
+/// the page is held between the two steps (a pause before its
+/// `navigator.credentials.create`), as a person picks up their other
+/// device: `from` goes, the new one comes. What the page said, and the
+/// new device.
+priv fn add(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, door: str, email: str, from: str) -> (str, bool, str) needs { e2e.All } fails { base.Oops } {
+    b.navigate(page, "$door/passkeys")?
+    if !(ready(mut b, page)) { fail base.oops("the door's passkey page is ready") }
+    b.eval(page, "(() => { const make = navigator.credentials.create.bind(navigator.credentials); navigator.credentials.create = async (o) => { window.e2eMaking = true; await new Promise((go) => { window.e2eGo = go; }); return make(o); }; })()")?
+    let fill = "(() => { const f = document.getElementById('add'); f.email.value = ${std.json.encode(js.of(email))}; f.requestSubmit(); })()"
+    b.eval(page, fill)?
+    let proved = b.until(page, "window.e2eMaking === true || document.getElementById('said').textContent !== ''", WAIT) && b.eval(page, "window.e2eMaking === true")? == js.yes(true)
+    if !(proved) { fail base.oops("the passkey on the first device approved the add: ${e2e.debug(said(mut b, page))}") }
+    b.lose_authenticator(page, from)?
+    let to = b.authenticator(page)?
+    b.eval(page, "window.e2eGo()")?
+    b.until(page, "document.getElementById('said').textContent !== ''", WAIT)
+    let (text, refused) = said(mut b, page)
+    (text, refused, to)
+}
+
+pub fn passkeys(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("passkeys", [fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Chrome]) {
+        return
+    }
+    let inviter = e2e.key()
+    let state = s.dir("passkeys-door")?
+    // the door keeps its state to itself, whatever the umask made
+    files.set_mode(state, 0o700) catch { e => fail base.oops("$e") }
+    let port = fragment.devstack.free_port()?
+    let callback = "${api.base}/auth/callback"
+    let door = door_on(port, state, inviter, callback, .None)?
+    let node = fragment.e2e.lanes.door.started_behind(mut s, "http://localhost:$port") catch { e => {
+        door.free()
+        fail e
+    } }
+    let checked = try two_doors(mut s, node, port, state, inviter, move door)
+    // the node as the sections after expect it, whatever the cases did
+    s.stop()?
+    s.start(false)?
+    checked?
+}
+
+/// What the cases before the door's restart leave to those after it.
+priv struct Joined {
+    page: fragment.e2e.browser.Page,
+    /// The person the inviter asked for, and their id at the platform.
+    ada: str,
+    id: str,
+    /// Their own invitee, and the link the door gave for them.
+    bo: str,
+    link: str,
+}
+
+/// The cases, the door restarted near their end. The browser is held here,
+/// for both doors.
+priv fn two_doors(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, port: u16, state: str, inviter: fragment.nip98.Keys, move door: fragment.identity_door.serve.Door) needs { e2e.All } fails { base.Oops } {
+    let chrome: Option<fragment.e2e.browser.Browser> = .None
+    let met = fragment.e2e.lanes.door.behind(move door, { => try cases(mut s, api, port, state, inviter, mut chrome) })
+    let .Some(b) = move chrome else {
+        // no browser: said already
+        met?
+        return
+    }
+    defer b.end()
+    if met? is .Some(met) { second_door(mut s, mut b, api, port, state, inviter, met)? }
+}
+
+/// A door restarted keeps its accounts and their passkeys.
+priv fn second_door(mut s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, api: fragment.e2e.api.Api, port: u16, state: str, inviter: fragment.nip98.Keys, met: Joined) needs { e2e.All } fails { base.Oops } {
+    let door = door_on(port, state, inviter, "${api.base}/auth/callback", .None)?
+    fragment.e2e.lanes.door.behind<Result<(), base.Oops>>(move door, { => try restarted(mut s, mut b, api, port, state, met) })?
+}
+
+priv fn cases(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, port: u16, state: str, inviter: fragment.nip98.Keys, mut chrome: Option<fragment.e2e.browser.Browser>) -> Option<Joined> needs { e2e.All } fails { base.Oops } {
+    let door_url = "http://localhost:$port"
+    let callback = "${api.base}/auth/callback"
+    let ada = "ada@home.e2e.test"
+
+    // only the inviter's signed ask makes an invite, and only once
+    let (asked, header, body) = ask(port, inviter, ada, "first")?
+    let invite = "${(js.at(asked.body, "invite").as_str() ?? "")}"
+    let again = send_ask(port, .Some(header), body)?
+    let (stranger, _, _) = ask(port, e2e.key(), "bo@home.e2e.test", "first")?
+    let unsigned = send_ask(port, .None, js.bytes_of(js.obj([("email", js.text("cy@home.e2e.test"))])))?
+    s.ok(
+        "the inviter's signed ask makes a new email's invite at the door; the same ask again, another key's, and an unsigned one make none (401)",
+        asked.status == 200 && invite.starts_with("$door_url/invite/") && again.status == 401 && stranger.status == 401 && unsigned.status == 401,
+        "$asked / $again / $stranger / $unsigned",
+    )
+
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the door's passkeys (set CHROME_BIN)", false, "no Chrome found")
+        return .None
+    }
+    let met = try at_first_door(mut s, mut b, api, port, state, inviter, invite)
+    if std.mem.replace(mut chrome, .Some(move b)) is .Some(old) { old.end() }
+    .Some(met?)
+}
+
+/// The cases a browser makes at the door before its restart.
+priv fn at_first_door(mut s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, api: fragment.e2e.api.Api, port: u16, state: str, inviter: fragment.nip98.Keys, invite: str) -> Joined needs { e2e.All } fails { base.Oops } {
+    let door_url = "http://localhost:$port"
+    let ada = "ada@home.e2e.test"
+    let page = b.open("about:blank")?
+    let phone = b.authenticator(page)?
+
+    // a browser whose WebCrypto has no Ed25519 (Chrome before 137) is told
+    // so before any words are shown: none are written down for nothing
+    let (asked, _, _) = ask(port, inviter, "old@home.e2e.test", "old")?
+    let old = "${(js.at(asked.body, "invite").as_str() ?? "")}"
+    let no_ed25519 = "(() => { const imp = crypto.subtle.importKey.bind(crypto.subtle); crypto.subtle.importKey = (f, k, a, ...r) => (a?.name ?? a) === 'Ed25519' ? Promise.reject(new DOMException('Unrecognized name', 'NotSupportedError')) : imp(f, k, a, ...r); })()"
+    let older = b.open_with_script(old, no_ed25519)?
+    if !(ready(mut b, older)) { fail base.oops("the old browser's invite page is ready") }
+    b.until(older, "document.getElementById('said').textContent !== ''", WAIT)
+    let (told, told_bad) = said(mut b, older)
+    let shown_old = b.eval(older, "[${shows("words")}, ${shows("enroll")}]")?
+    b.close(older)?
+    s.ok(
+        "a browser without WebCrypto's Ed25519 is told to update before any backup words or passkey button are shown",
+        told_bad && told.contains("update it") && js.of(shown_old) == js.list([js.yes(false), js.yes(false)]),
+        js.obj([("said", js.of(told)), ("words and button shown", js.of(shown_old))]),
+    )
+
+    // the invite shows the backup words first; a person who types them
+    // back wrong goes no further
+    b.navigate(page, invite)?
+    if !(ready(mut b, page)) { fail base.oops("the invite's page is ready") }
+    let words = shown_words(mut b, page)
+    let before = b.eval(page, shows("enroll"))?
+    let wrong: Vec<str> = words.split(" ")
+    wrong.swap(0, 1)
+    type_back(mut b, page, std.text.join(wrong, " "))?
+    b.until(page, "document.getElementById('said').textContent !== ''", WAIT)
+    let (mistyped, mistyped_refused) = said(mut b, page)
+    let still = b.eval(page, shows("enroll"))?
+    s.ok(
+        "the invite's page shows 12 backup words before any passkey (its button not shown), and words typed back out of order go no further",
+        words.split(" ").len() == 12 && js.of(before) == js.yes(false) && mistyped_refused && js.of(still) == js.yes(false),
+        js.obj([
+            ("words", js.of(words.split(" ").len())),
+            ("said", js.of(mistyped)),
+            ("the passkey's button shown, before", js.of(before)),
+            ("and after", js.of(still)),
+        ]),
+    )
+
+    // typed back right, the invite makes the passkey and the account with
+    // the words' key, and sends the person on to the platform
+    type_back(mut b, page, words)?
+    b.until(page, shows("enroll"), WAIT)
+    b.eval(page, "document.querySelector('#enroll button').click()")?
+    let shown = b.until(page, shows("made"), WAIT)
+    let next = b.eval(page, "document.querySelector('#made a').href")?
+    let on_phone = b.passkeys_on(page, phone)?
+    let kept = account_in(state, ada)
+    let key = (fragment.identity_door.passkeys.backup.key_of(words).map({ move k => fragment.identity_door.passkeys.backup.public_hex(k) }) ?? "")
+    s.ok(
+        "the invite's page makes the person's passkey on their device (Chrome's virtual authenticator) and their account with the backup key their words make (the door keeps its public key alone, the same key backup.rs makes of those words), and sends them on to the platform",
+        shown && on_phone == 1 && js.of(next) == js.text("${api.base}/") && js.at(js.at(kept, "backup"), "public_key") == js.of(key) && !"${std.json.encode(kept)}".contains((seq.first(words.split(" ")) ?? "-")),
+        js.obj([
+            ("said", js.of(said(mut b, page).0)),
+            ("continue", js.of(next)),
+            ("passkeys on the device", js.of(on_phone)),
+            ("backup kept", js.of(js.at(kept, "backup"))),
+            ("words' key", js.of(key)),
+        ]),
+    )
+    b.navigate(page, invite)?
+    let used = b.eval(page, "document.title")?
+    b.navigate(page, old)?
+    let withdrawn = b.eval(page, "document.title")?
+    s.ok(
+        "the invite is used: its page is gone; and the first account made is the home's owner, so the other invite asked before it is withdrawn",
+        used == js.text("No such invite") && withdrawn == js.text("No such invite"),
+        js.obj([("the used invite", js.of(used)), ("the other", js.of(withdrawn))]),
+    )
+
+    // the passkey alone signs the person in to the platform
+    let session = sign_in(mut b, page, api, door_url, ada)?
+    let me = match session {
+        .Some(s) => fragment.e2e.lanes.signin.who(api, s)?,
+        .None => std.json.Value.Null,
+    }
+    let id = "${(js.at(me, "id").as_str() ?? "")}"
+    s.ok(
+        "the person signs in to the platform through the door with their passkey alone: a session for their email",
+        js.at(me, "kind") == js.text("person") && js.at(me, "email") == js.of(ada) && !id.is_empty(),
+        me,
+    )
+    let (has, _, _) = ask(port, inviter, ada, "second")?
+    s.ok(
+        "the inviter's ask for the owner's email makes no invite: it points to the sign-in",
+        has.status == 200 && js.at(has.body, "invite").is_null() && (js.at(has.body, "signIn").as_str() is .Some(u) && u.starts_with(door_url)),
+        has,
+    )
+    let bo = "bo@home.e2e.test"
+    let (other, _, _) = ask(port, inviter, bo, "after")?
+    s.ok(
+        "once the home has its owner, the inviter's ask for anyone else is refused (400): it makes no invite",
+        other.status == 400 && js.at(other.body, "invite").is_null() && !invited_in(state, bo)?,
+        other,
+    )
+
+    // the owner invites from the door's passkey page, approved by their
+    // passkey: the link shown opens the invite for that email
+    b.navigate(page, "$door_url/passkeys")?
+    if !(ready(mut b, page)) { fail base.oops("the door's passkey page is ready") }
+    let link_before = b.eval(page, shows("link"))?
+    b.eval(page, "(() => { const f = document.getElementById('invite'); f.email.value = ${std.json.encode(js.of(ada))}; f.invitee.value = ${std.json.encode(js.of(bo))}; f.requestSubmit(); })()")?
+    b.until(page, "document.getElementById('said').textContent !== ''", WAIT)
+    let (made, made_refused) = said(mut b, page)
+    let link_shown = b.eval(page, shows("link"))?
+    let link = "${(b.eval(page, "document.getElementById('link').value")?.as_str() ?? "")}"
+    b.navigate(page, link)?
+    if !(ready(mut b, page)) { fail base.oops("the owner's invite's page is ready") }
+    let for_whom = b.eval(page, "document.querySelector('main p')?.textContent")?
+    s.ok(
+        "the home's owner invites someone from the door's passkey page, approved by their passkey: the link it shows opens that email's invite",
+        !made_refused && js.of(link_before) == js.yes(false) && js.of(link_shown) == js.yes(true) && link.starts_with("$door_url/invite/") && js.of(for_whom) == js.of("For $bo.") && invited_in(state, bo)?,
+        js.obj([("said", js.of(made)), ("the link shown", js.of(link_shown)), ("its page", js.of(for_whom))]),
+    )
+
+    // another passkey, approved by the person's own, on their next device;
+    // it signs them in alone
+    let (added, add_refused, tablet) = add(mut b, page, door_url, ada, phone)?
+    let on_tablet = b.passkeys_on(page, tablet)?
+    let via = sign_in(mut b, page, api, door_url, ada)?
+    let me = match via {
+        .Some(s) => fragment.e2e.lanes.signin.who(api, s)?,
+        .None => std.json.Value.Null,
+    }
+    s.ok(
+        "the person's passkey adds another on their next device, and that one signs in the same person",
+        !add_refused && added.contains("The new passkey is added") && on_tablet == 1 && js.at(me, "id") == js.of(id),
+        js.obj([("said", js.of(added)), ("passkeys on the new device", js.of(on_tablet)), ("me", js.of(me))]),
+    )
+
+    // every device lost: the sign-in's "Lost your passkey?" opens the
+    // recovery, and the backup words make a new passkey, which replaces
+    // the others
+    b.lose_authenticator(page, tablet)?
+    let spare = b.authenticator(page)?
+    b.clear_cookies()?
+    b.navigate(page, "${api.base}/auth/login?return=/x&login_hint=${fragment.e2e.api.url_enc(ada)}")?
+    let at_door = b.until(page, "location.origin === '$door_url' && document.querySelector('main')?.dataset.ready === '1'", WAIT)
+    b.eval(page, "document.getElementById('lost').click()")?
+    let at_recovery = b.until(page, "location.pathname.endsWith('/passkeys/recover')", WAIT)
+    let (recovered, recover_refused) = recover(mut b, page, ada, words)?
+    let form_shown = b.eval(page, shows("recover"))?
+    let on_spare = b.passkeys_on(page, spare)?
+    let passkeys_kept = js.array(js.at(account_in(state, ada), "passkeys")).map_or(0u64, { move x => x.len() })
+    let via = sign_in(mut b, page, api, door_url, ada)?
+    let me = match via {
+        .Some(s) => fragment.e2e.lanes.signin.who(api, s)?,
+        .None => std.json.Value.Null,
+    }
+    s.ok(
+        "with every device lost, the sign-in's \"Lost your passkey?\" opens the recovery; the backup words make a new passkey, which replaces the account's others and signs the same person in",
+        at_door && at_recovery && !recover_refused && recovered.contains("Your new passkey is made") && js.of(form_shown) == js.yes(false) && on_spare == 1 && passkeys_kept == 1 && js.at(me, "id") == js.of(id),
+        js.obj([
+            ("said", js.of(recovered)),
+            ("the form still shown", js.of(form_shown)),
+            ("passkeys on the new device", js.of(on_spare)),
+            ("the account's passkeys", js.of(passkeys_kept)),
+            ("me", js.of(me)),
+        ]),
+    )
+
+    // new words, approved by the person's passkey, end the old ones
+    b.navigate(page, "$door_url/passkeys")?
+    if !(ready(mut b, page)) { fail base.oops("the door's passkey page is ready") }
+    b.eval(page, "(() => { const f = document.getElementById('replace'); f.email.value = ${std.json.encode(js.of(ada))}; f.requestSubmit(); })()")?
+    let new_words = shown_words(mut b, page)
+    type_back(mut b, page, new_words)?
+    b.until(page, "document.getElementById('said').textContent.includes('saved') || document.getElementById('said').className === 'bad'", WAIT)
+    let (replaced, replace_refused) = said(mut b, page)
+    let new_key = (fragment.identity_door.passkeys.backup.key_of(new_words).map({ move k => fragment.identity_door.passkeys.backup.public_hex(k) }) ?? "")
+    let kept = account_in(state, ada)
+    let held = b.passkey_ids(page, spare)?
+    b.navigate(page, "$door_url/passkeys/recover")?
+    let (old, old_refused) = recover(mut b, page, ada, words)?
+    let still_held = b.passkey_ids(page, spare)?
+    s.ok(
+        "new backup words, approved by the person's passkey, replace the old: the door keeps the new words' key, and the old words recover nothing, refused before the device is asked for a passkey (its passkeys are as they were)",
+        !replace_refused && replaced.contains("new backup words are saved") && new_words != words && js.at(js.at(kept, "backup"), "public_key") == js.of(new_key) && old_refused && held.len() == 1 && still_held == held,
+        js.obj([
+            ("said", js.of(replaced)),
+            ("backup kept", js.of(js.at(kept, "backup"))),
+            ("new words' key", js.of(new_key)),
+            ("the old words", js.of(old)),
+            ("the device's passkeys, before", js.of(held)),
+            ("and after", js.of(still_held)),
+        ]),
+    )
+
+    Joined { page, ada, id, bo, link }
+}
+
+/// The cases after the door's restart.
+priv fn restarted(mut s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, api: fragment.e2e.api.Api, port: u16, state: str, met: Joined) needs { e2e.All } fails { base.Oops } {
+    let door_url = "http://localhost:$port"
+    let Joined { page, ada, id, bo, link } = met
+    let after = sign_in(mut b, page, api, door_url, ada)?
+    let me = match after {
+        .Some(s) => fragment.e2e.lanes.signin.who(api, s)?,
+        .None => std.json.Value.Null,
+    }
+    s.ok("a door restarted keeps its accounts: the person signs in again with their passkey", js.at(me, "id") == js.of(id), me)
+
+    // the owner's invitee joins on their own device (a tab of its own, its
+    // own authenticator), and signs in to the platform
+    let their = b.open(link)?
+    let their_device = b.authenticator(their)?
+    if !(ready(mut b, their)) { fail base.oops("the invitee's invite page is ready") }
+    let their_words = shown_words(mut b, their)
+    type_back(mut b, their, their_words)?
+    b.until(their, shows("enroll"), WAIT)
+    b.eval(their, "document.querySelector('#enroll button').click()")?
+    let made = b.until(their, shows("made"), WAIT)
+    let them = match sign_in(mut b, their, api, door_url, bo)? {
+        .Some(session) => fragment.e2e.lanes.signin.who(api, session)?,
+        .None => std.json.Value.Null,
+    }
+    let their_id = "${(js.at(them, "id").as_str() ?? "")}"
+    s.ok(
+        "the owner's invitee saves their backup words and makes their passkey on their own device, and signs in to the platform with it",
+        made && js.at(them, "email") == js.of(bo) && !their_id.is_empty() && b.passkeys_on(their, their_device)? == 1 && accounts_in(state)? == [ada.clone(), bo.clone()],
+        js.obj([("made", js.of(made)), ("me", js.of(them))]),
+    )
+
+    // the owner sees the home's people, themselves first with no way to
+    // remove themselves, and removes the invitee, approved by their passkey
+    b.navigate(page, "$door_url/passkeys")?
+    if !(ready(mut b, page)) { fail base.oops("the door's passkey page is ready") }
+    let list_before = b.eval(page, shows("listed"))?
+    b.eval(page, "(() => { const f = document.getElementById('people'); f.email.value = ${std.json.encode(js.of(ada))}; f.requestSubmit(); })()")?
+    b.until(page, "${shows("listed")} || document.getElementById('said').className === 'bad'", WAIT)
+    let listed = b.eval(page, "Array.from(document.querySelectorAll('#listed li'), (li) => [li.dataset.email, li.querySelector('button') !== null])")?
+    // the owner's page with the home's people, wide and narrow, light and
+    // dark, for review
+    let shots = s.dir("passkeys")?
+    for scheme in ["light", "dark"] {
+        b.color_scheme(page, scheme)?
+        for (width, height, mobile) in [(1280u32, 1500u32, false), (390u32, 1900u32, true)] {
+            b.viewport(page, width, height, mobile)?
+            let _ = (try b.screenshot(page, paths.join(shots, "people-$width-$scheme.png")))
+        }
+    }
+    b.color_scheme(page, "light")?
+    b.viewport(page, 1280, 900, false)?
+    b.eval(page, "document.querySelector(${std.json.encode(js.of("#listed li[data-email=\"$bo\"] button"))}).click()")?
+    b.until(page, "document.getElementById('said').textContent.includes('removed') || document.getElementById('said').className === 'bad'", WAIT)
+    let (removed, remove_refused) = said(mut b, page)
+    let after = b.eval(page, "Array.from(document.querySelectorAll('#listed li'), (li) => li.dataset.email)")?
+    for (width, height, mobile, scheme) in [(1280u32, 1500u32, false, "light"), (390u32, 1900u32, true, "dark")] {
+        b.color_scheme(page, scheme)?
+        b.viewport(page, width, height, mobile)?
+        let _ = (try b.screenshot(page, paths.join(shots, "removed-$width-$scheme.png")))
+    }
+    b.color_scheme(page, "light")?
+    b.viewport(page, 1280, 900, false)?
+    let gone = accounts_in(state)? == [ada.clone()]
+    s.ok(
+        "the owner sees the home's people (themselves first, with no Remove of their own) and removes one with their passkey: that account and its passkeys go from the door, and the list shows the rest",
+        js.of(list_before) == js.yes(false) && js.of(listed) == js.list([js.list([js.of(ada), js.yes(false)]), js.list([js.of(bo), js.yes(true)])]) && !remove_refused && removed.contains("is removed") && js.of(after) == js.list([js.of(ada)]) && gone,
+        js.obj([("listed", js.of(listed)), ("said", js.of(removed)), ("after", js.of(after)), ("account gone", js.of(gone))]),
+    )
+
+    // removed, they sign in no more: the door refuses their passkey's
+    // sign-in, the passkey still on their device
+    b.clear_cookies()?
+    b.navigate(their, "${api.base}/auth/login?return=/x&login_hint=${fragment.e2e.api.url_enc(bo)}")?
+    let at_door = b.until(their, "location.origin === '$door_url' && document.querySelector('main')?.dataset.ready === '1'", WAIT)
+    b.eval(their, "document.querySelector('#signin button').click()")?
+    b.until(their, "document.getElementById('said').textContent !== ''", WAIT)
+    let (refusal, refused) = said(mut b, their)
+    let still_on_device = b.passkeys_on(their, their_device)?
+    let session = b.cookies()?.any({ c => js.at(c, "name") == js.text("fragment_session") && js.at(c, "domain") == js.text("127.0.0.1") && (js.at(c, "value").as_str() is .Some(v) && !v.is_empty()) })
+    s.ok(
+        "someone removed signs in no more: the door refuses the passkey still on their device (no account has their email), and the platform sets no session",
+        at_door && refused && refusal.contains("no account here has that email") && still_on_device == 1 && !session,
+        js.obj([("said", js.of(refusal)), ("passkeys on their device", js.of(still_on_device))]),
+    )
+
+    // invited again by the owner, their own account comes back, no link
+    // given (whoever followed one would be them), and they sign in with
+    // the passkey still on their device: the same person to the platform
+    b.navigate(page, "$door_url/passkeys")?
+    if !(ready(mut b, page)) { fail base.oops("the door's passkey page is ready") }
+    b.eval(page, "(() => { const f = document.getElementById('invite'); f.email.value = ${std.json.encode(js.of(ada))}; f.invitee.value = ${std.json.encode(js.of(bo))}; f.requestSubmit(); })()")?
+    b.until(page, "document.getElementById('said').textContent.includes('is back') || document.getElementById('said').className === 'bad'", WAIT)
+    let (brought, back_refused) = said(mut b, page)
+    let no_link = b.eval(page, "document.getElementById('link').hidden")? == js.yes(true)
+    b.viewport(page, 1280, 1500, false)?
+    b.eval(page, "document.getElementById('said').scrollIntoView({ block: 'center' })")?
+    let _ = (try b.screenshot(page, paths.join(shots, "back-1280-light.png")))
+    b.viewport(page, 1280, 900, false)?
+    let back = match sign_in(mut b, their, api, door_url, bo)? {
+        .Some(session) => fragment.e2e.lanes.signin.who(api, session)?,
+        .None => std.json.Value.Null,
+    }
+    let still_one = b.passkeys_on(their, their_device)?
+    b.close(their)?
+    s.ok(
+        "invited again, someone removed is back as their own account, no link given, and signs in to the platform with the passkey still on their device as the same person they were",
+        !back_refused && brought.contains("$bo is back") && no_link && js.at(back, "email") == js.of(bo) && js.at(back, "id") == js.of(their_id) && still_one == 1 && accounts_in(state)? == [ada.clone(), bo.clone()],
+        js.obj([("said", js.of(brought)), ("link hidden", js.of(no_link)), ("me", js.of(back)), ("before", js.of(their_id))]),
+    )
+
+}

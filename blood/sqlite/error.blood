@@ -1,0 +1,88 @@
+/// What SQLite, or this package, refused.
+namespace rusqlite
+
+/// `rusqlite::Error`: its words, and SQLite's code when it is SQLite's.
+pub struct Error {
+    pub says: str,
+    /// SQLite's extended code, 0 for one that is not SQLite's.
+    pub extended_code: i32,
+}
+
+impl Show for Error {
+    fn show(e: Error, mut out: str) { out.push(e.says) }
+}
+
+/// One of ours, not SQLite's.
+fn Error.of(says: str) -> Error { Error { says: says.clone(), extended_code: 0 } }
+
+fn Error.said(code: i32, says: str) -> Error { Error { says: says.clone(), extended_code: code } }
+
+priv const NO_ROWS: str = "Query returned no rows"
+
+fn Error.no_rows() -> Error { Error.of(NO_ROWS) }
+
+/// `Error::QueryReturnedNoRows`.
+pub fn Error.is_no_rows(e: Error) -> bool { e.extended_code == 0 && e.says == NO_ROWS }
+
+/// Whether SQLite said it (`Error::SqliteFailure`).
+pub fn Error.is_sqlite(e: Error) -> bool { e.extended_code != 0 }
+
+/// `rusqlite::ErrorCode`.
+@derive(Copy, Eq, Show)
+pub enum ErrorCode {
+    InternalMalfunction,
+    PermissionDenied,
+    OperationAborted,
+    DatabaseBusy,
+    DatabaseLocked,
+    OutOfMemory,
+    ReadOnly,
+    OperationInterrupted,
+    SystemIoFailure,
+    DatabaseCorrupt,
+    NotFound,
+    DiskFull,
+    CannotOpen,
+    FileLockingProtocolFailed,
+    SchemaChanged,
+    TooBig,
+    ConstraintViolation,
+    TypeMismatch,
+    ApiMisuse,
+    NoLargeFileSupport,
+    AuthorizationForStatementDenied,
+    ParameterOutOfRange,
+    NotADatabase,
+    /// SQLITE_ERROR (a mistake in the SQL), or an error that is not SQLite's.
+    Unknown,
+}
+
+/// Its kind (`Error::sqlite_error_code`).
+pub fn Error.code(e: Error) -> ErrorCode {
+    match e.extended_code & 0xFF {
+        2 => .InternalMalfunction,
+        3 => .PermissionDenied,
+        4 => .OperationAborted,
+        5 => .DatabaseBusy,
+        6 => .DatabaseLocked,
+        7 => .OutOfMemory,
+        8 => .ReadOnly,
+        9 => .OperationInterrupted,
+        10 => .SystemIoFailure,
+        11 => .DatabaseCorrupt,
+        12 => .NotFound,
+        13 => .DiskFull,
+        14 => .CannotOpen,
+        15 => .FileLockingProtocolFailed,
+        17 => .SchemaChanged,
+        18 => .TooBig,
+        19 => .ConstraintViolation,
+        20 => .TypeMismatch,
+        21 => .ApiMisuse,
+        22 => .NoLargeFileSupport,
+        23 => .AuthorizationForStatementDenied,
+        25 => .ParameterOutOfRange,
+        26 => .NotADatabase,
+        _ => .Unknown,
+    }
+}

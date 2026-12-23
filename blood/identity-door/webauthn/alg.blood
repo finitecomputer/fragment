@@ -1,0 +1,70 @@
+/// The signature algorithms COSE numbers (RFC 9053) that the crate the Rust
+/// door uses knows by name. Knowing one is not taking it: a passkey is made
+/// with one of `ALGS` alone.
+namespace fragment.identity_door.webauthn
+
+@derive(Copy, Eq)
+pub enum Alg { Es256, Es384, Es521, Rs256, Rs384, Rs512, Ps256, Ps384, Ps512, EdDsa, InsecureRs1 }
+
+/// What a new passkey may be made with, in the order the door prefers.
+pub const ALGS: [Alg; 3] = [.Es256, .Es384, .Rs256]
+
+priv const EVERY: [Alg; 11] = [.Es256, .Es384, .Es521, .Rs256, .Rs384, .Rs512, .Ps256, .Ps384, .Ps512, .EdDsa, .InsecureRs1]
+
+pub fn Alg.id(a: Alg) -> i64 {
+    match a {
+        .Es256 => -7,
+        .Es384 => -35,
+        .Es521 => -36,
+        .Rs256 => -257,
+        .Rs384 => -258,
+        .Rs512 => -259,
+        .Ps256 => -37,
+        .Ps384 => -38,
+        .Ps512 => -39,
+        .EdDsa => -8,
+        .InsecureRs1 => -65535,
+    }
+}
+
+/// Its name in what the door keeps, as the Rust door writes it.
+pub fn Alg.name(a: Alg) -> str {
+    match a {
+        .Es256 => "ES256",
+        .Es384 => "ES384",
+        .Es521 => "ES521",
+        .Rs256 => "RS256",
+        .Rs384 => "RS384",
+        .Rs512 => "RS512",
+        .Ps256 => "PS256",
+        .Ps384 => "PS384",
+        .Ps512 => "PS512",
+        .EdDsa => "EDDSA",
+        .InsecureRs1 => "INSECURE_RS1",
+    }
+}
+
+priv fn alg_of_id(id: Cbor) -> Option<Alg> {
+    seq.find(EVERY, { a => cbor_int(a.id()) == id })
+}
+
+priv fn alg_named(name: str) -> Option<Alg> {
+    seq.find(EVERY, { a => a.name() == name })
+}
+
+impl std.Json for Alg {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.name(x.name(), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Alg.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let name = std.json.get_str(bytes, mut at)?
+        alg_named(name) ?? fail js.refused(start, "unknown variant `$name`")
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an algorithm")
+    }
+}

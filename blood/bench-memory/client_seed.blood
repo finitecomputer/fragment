@@ -1,0 +1,540 @@
+/// The whole world of a fixture, seeded.
+namespace fragment.bench_memory.client
+
+pub struct SeedOptions {
+    pub owner_key_file: Option<str>,
+    pub board_key_file: Option<str>,
+    pub single_principal: bool,
+    pub generated_key_dir: str,
+    pub existing_agent: Option<(str, str)>,
+    pub tier: str,
+    pub runtime: Option<str>,
+    pub model_label: str,
+    pub seed_mode: str,
+    pub ablate: Option<str>,
+    pub allow_stub: bool,
+    pub stack_git_commit: str,
+    pub stack_git_branch: str,
+    pub stack_git_dirty: bool,
+}
+
+/// `opts.ablate == Some(what)`.
+priv fn SeedOptions.ablates(opts: SeedOptions, what: str) -> bool { opts.ablate is .Some(a) && a == what }
+
+/// Creates a NEW secret key file with owner-only `0600` permissions (`create_new(true)` so
+/// a second seed can NEVER clobber an existing state's signing key!).
+priv fn create_unique_secret_file(path: str, secret_hex: str) needs { task.All } fails { base.Oops } {
+    if paths.parent(path) is .Some(parent) && !parent.is_empty() {
+        files.create_dir_all(parent) catch { e => fail base.oops(e.says) }
+    }
+    let how = files.Open { write: true, create_new: true, mode: 0x180, ..files.how() }
+    let f = how.open(path) catch { e => fail base.within(e.says, "creating unique secret key file $path") }
+    let wrote = try f.write_all(std.bytes.of_str("$secret_hex\n"))
+    f.close()
+    if wrote is .Err(e) { fail base.oops(e.says) }
+}
+
+/// The key kept in the file at `path`, which `what` names.
+priv fn key_of(path: str, reading: str, invalid: str) -> fragment.nip98.Keys needs { task.All } fails { base.Oops } {
+    let hex = files.read_to_string(path) catch { e => fail base.within(e.says, reading) }
+    fragment.nip98.Keys.from_secret_hex(base.trim(hex)) ?? fail base.oops(invalid)
+}
+
+/// Whether a Brain's page is one its index counts: `.md`, and no `AGENTS.md` or `_index.md`.
+priv fn is_page(p: str) -> bool {
+    p.ends_with(".md") && !p.ends_with("/AGENTS.md") && p != "AGENTS.md" && !p.ends_with("/_index.md")
+}
+
+/// How many of `paths` are.
+priv fn pages_in(files: sorted.Map<str, str>) -> u64 { seq.keep(files.keys(), { p => is_page(p) }).len() }
+
+/// Every file of `files`, to put.
+priv fn puts_of(files: sorted.Map<str, str>) -> Vec<fragment.bench_memory.fixture.FileOp> {
+    files.pairs().map({ pair =>
+        let (p, t) = pair
+        fragment.bench_memory.fixture.FileOp.Put { path: p.clone(), text: t.clone() }
+    })
+}
+
+/// A sha's first eight characters, a moment's first ten.
+priv fn head_of(s: str, n: u64) -> str { s[..std.num.min(s.len(), n)].clone() }
+
+/// Who a principal is: `Name (role)`, or its id.
+priv fn name_of(fixture: fragment.bench_memory.fixture.Fixture, id: str) -> str {
+    seq.find(fixture.meta.principals, { p => p.id == id }).map({ move p => "${p.name} (${p.role})" }) ?? id.clone()
+}
+
+/// A person of the eval: its key, its id, its email.
+priv struct Person { keys: fragment.nip98.Keys, id: str, email: str }
+
+/// Seeds the entire multi-Brain + Meta-Brain + separate-owner restricted Brain + multi-author chat + paused schedule world
+/// in **chronological order** (Commit 1 -> Meta-Brain -> pre-Commit-2 chat turns -> Commit 2/3 -> post-Commit-2 chat turns).
+pub fn seed_fixture(client: FragmentClient, fixture: fragment.bench_memory.fixture.Fixture, opts: SeedOptions) -> SeedState needs { task.All } fails { base.Oops } {
+    let seed_id = "seed-${now_ms()}"
+    let (owner_keys, owner_id, owner_key_file) = match opts.owner_key_file {
+        .Some(path) => {
+            let k = key_of(path, "reading $path", "invalid NIP-98 secret hex")?
+            let id = client.identity_of(k)?
+            (k, id, path.clone())
+        }
+        .None => {
+            fragment.bench_memory.report.say("Provisioning fresh local eval owner at ${client.base_url}...")
+            let (k, id, _) = client.provision_local_person("owner")?
+            let key_path = paths.join(opts.generated_key_dir, "owner-$seed_id.key")
+            create_unique_secret_file(key_path, k.secret_hex())?
+            (k, id, key_path)
+        }
+    }
+
+    // Provision or load separate local principals for restricted board Brain & multi-author chats.
+    // Map: logical_id -> (Keys, npub, email)
+    let principals: sorted.Map<str, Person> = sorted.Map.new()
+    let _ = principals.insert("owner", Person { keys: owner_keys.clone(), id: owner_id.clone(), email: "" })
+
+    // Board owner MUST always be a distinct principal (even on `--key-file` / celld via `--board-key-file`!).
+    if opts.board_key_file is .Some(board_key_path) {
+        let bk = key_of(board_key_path, "reading board key $board_key_path", "invalid board NIP-98 secret hex")?
+        let bid = client.identity_of(bk)?
+        if bid == owner_id { fail base.oops("--board-key-file must belong to a different principal than the eval owner") }
+        let _ = principals.insert("board-owner", Person { keys: bk, id: bid, email: "" })
+    } else {
+        let (bk, bid, bemail) = client.provision_local_person("board-owner") catch { e => fail base.within(e,
+            "provisioning separate 'board-owner' principal failed; on non-WorkOS stacks (e.g. celld), pass --board-key-file <path>") }
+        let _ = principals.insert("board-owner", Person { keys: bk, id: bid, email: bemail })
+    }
+
+    let principal_mode = if opts.single_principal {
+        "single"
+    } else if opts.owner_key_file.is_some() {
+        fail base.oops("--key-file cannot auto-provision distinct teammate principals without WorkOS fake; either run against `cargo xtask dev --clean --real-agent` without --key-file, or pass --single-principal explicitly")
+    } else {
+        for p in fixture.meta.principals {
+            if p.id == "owner" || p.id == "board-owner" {
+                continue
+            }
+            let (tk, tid, temail) = client.provision_local_person(p.id)?
+            let _ = principals.insert(p.id.clone(), Person { keys: tk, id: tid, email: temail })
+        }
+        "multi"
+    }
+
+    let (computer_id, computer_image, computer_models, agent_fragment, agent_identity, configured_runtime, configured_tier) =
+        match opts.existing_agent {
+            .Some((frag, ident)) => {
+                let (rt, tier) = client.read_configured_agent_config(owner_keys, frag)?
+                let (cid, img, models): (Option<str>, str, sorted.Map<str, str>) = match client.find_computer_for_agent(owner_keys, frag)? {
+                    .Some((c, i, m)) => {
+                        ensure_verified_computer_image(i, opts.allow_stub, "existing agent $frag")?
+                        (.Some(c), i, m)
+                    }
+                    .None => {
+                        if !opts.allow_stub {
+                            fail base.oops("cannot verify computer image for existing agent $frag (not found in GET /api/computers); pass --allow-stub only if intentionally running without computer verification")
+                        }
+                        (.None, "unknown", sorted.Map.new())
+                    }
+                }
+                (cid, img, models, frag.clone(), ident.clone(), rt, tier)
+            }
+            .None => {
+                fragment.bench_memory.report.say("Provisioning eval computer + agent (tier=${opts.tier}, runtime=${(opts.runtime ?? "default/hermes")})...")
+                let (cid, img, models, frag, ident, cfg_rt, cfg_tier) = client.provision_agent(
+                    owner_keys,
+                    opts.tier,
+                    opts.runtime,
+                    fixture.meta.as_of_date,
+                    opts.allow_stub,
+                )?
+                (Option.Some(cid), img, models, frag, ident, cfg_rt, cfg_tier)
+            }
+        }
+
+    let brain_names: sorted.Map<str, str> = sorted.Map.new()
+    let commit1_shas: sorted.Map<str, str> = sorted.Map.new()
+    let commit2_shas: sorted.Map<str, str> = sorted.Map.new()
+    let commit3_shas: sorted.Map<str, str> = sorted.Map.new()
+    let head_shas: sorted.Map<str, str> = sorted.Map.new()
+    let indexed_pages: sorted.Map<str, u64> = sorted.Map.new()
+    let editable_set: sorted.Set<str> = sorted.Set.of(fixture.meta.editable_brains.clone())
+    let defer_meta = !fixture.meta.meta_brain_pins.is_empty()
+
+    // Pass 1: Create all non-meta Brains and write Commit 1.
+    for (logical, brain) in fixture.brains.entries_view() {
+        if brain.is_meta {
+            continue
+        }
+        let creator_keys = if brain.restricted {
+            principals.at("board-owner").keys.clone()
+        } else {
+            owner_keys.clone()
+        }
+        let full_name = client.create_brain(creator_keys, logical, pretty_title(logical))?
+        let c1_ops = puts_of(brain.commit1)
+        let sha1 = client.commit_ops(
+            creator_keys,
+            full_name,
+            fragment.bench_memory.fixture.commit_key_prefix(seed_id, logical, "commit1"),
+            fragment.bench_memory.fixture.commit_message(false, "commit1"),
+            c1_ops,
+        )?
+        let role = if editable_set.contains(logical) { "editor" } else { "viewer" }
+        fragment.bench_memory.report.say("  Brain $logical -> $full_name (commit1=${head_of(sha1, 8)}, agent_role=$role)")
+        if !brain.restricted {
+            client.add_own_agent(owner_keys, full_name, agent_identity, role)?
+        } else {
+            let denied = client.signed(owner_keys, "GET", "/api/f/$full_name/status", .None)?
+            if !(denied.status == 403 || denied.status == 404) { fail base.oops("ACL boundary broken: eval owner could read restricted Brain $full_name (status=${denied.status})") }
+            fragment.bench_memory.report.say("    (restricted: owned by separate board-owner; verified owner denied HTTP ${denied.status})")
+        }
+        let _ = brain_names.insert(logical.clone(), full_name)
+        let _ = commit1_shas.insert(logical.clone(), sha1.clone())
+        let _ = head_shas.insert(logical.clone(), sha1)
+    }
+
+    // Pass 2: Create Meta-Brain pinned to Commit 1 SHAs unless deferred for mixed-revision pins or ablated.
+    if !opts.ablates("meta") && !defer_meta {
+        for (logical, brain) in fixture.brains.entries_view() {
+            if !brain.is_meta {
+                continue
+            }
+            let full_name = client.create_brain(owner_keys, logical, pretty_title(logical))?
+            let files = fragment.bench_memory.fixture.build_meta_brain_files(brain, brain_names, commit1_shas)?
+            let ops = puts_of(files)
+            let sha1 = client.commit_ops(
+                owner_keys,
+                full_name,
+                fragment.bench_memory.fixture.commit_key_prefix(seed_id, logical, "commit1"),
+                fragment.bench_memory.fixture.commit_message(true, "commit1"),
+                ops,
+            )?
+            let role = if editable_set.contains(logical) { "editor" } else { "viewer" }
+            client.add_own_agent(owner_keys, full_name, agent_identity, role)?
+            fragment.bench_memory.report.say("  Meta-Brain $logical -> $full_name (pinned to child commit1 SHAs, agent_role=$role)")
+            let _ = brain_names.insert(logical.clone(), full_name)
+            let _ = commit1_shas.insert(logical.clone(), sha1.clone())
+            let _ = head_shas.insert(logical.clone(), sha1)
+        }
+    }
+
+    // Pass 3: Create chats, invite & accept human teammates (real Fragment invite flow!), add agent,
+    // and add paused schedules (`0 0 1 1 *`).
+    let chat_names: sorted.Map<str, str> = sorted.Map.new()
+    for chat in fixture.chats {
+        let full_name = client.create_chat(owner_keys, chat.id, chat.title)?
+        if principal_mode == "multi" {
+            for p_id in chat.participants {
+                if p_id != "owner" {
+                    if principals.get(p_id) is .Some(who) {
+                        client.invite_and_accept(owner_keys, full_name, who.keys, who.email, "editor")?
+                    }
+                }
+            }
+        }
+        if !opts.ablates("chats") && opts.seed_mode == "history-import" {
+            let hist_msgs: Vec<std.json.Value> = chat.messages.map({ m =>
+                let author_name = name_of(fixture, m.author)
+                js.obj([
+                    ("role", js.text("user")),
+                    ("at", js.of(m.at)),
+                    ("text", js.text("[${head_of(m.at, 10)} · $author_name]: ${m.text}")),
+                ])
+            })
+            let _ = client.post_chat_record(
+                owner_keys,
+                full_name,
+                "history",
+                js.obj([
+                    ("kind", js.text("history")),
+                    ("title", js.of(chat.title)),
+                    ("messages", js.list(hist_msgs)),
+                    ("earlier", js.of(0i64)),
+                ]),
+            )?
+        }
+        client.add_own_agent(owner_keys, full_name, agent_identity, "editor")?
+        fragment.bench_memory.report.say("  Chat ${chat.id} -> $full_name (mode=${opts.seed_mode}, principals=$principal_mode)")
+        let _ = chat_names.insert(chat.id.clone(), full_name)
+    }
+
+    let schedule_ids: sorted.Map<str, i64> = sorted.Map.new()
+    for sched in fixture.schedules {
+        let target_chat = chat_names.at(sched.chat).clone()
+        let id = client.add_paused_routine_schedule(owner_keys, agent_fragment, sched.cron, target_chat, sched.routine)?
+        let _ = schedule_ids.insert(sched.id.clone(), id)
+    }
+
+    if computer_id is .Some(cid) {
+        let home = chat_names.get("home-chat") ?? (seq.first(chat_names.values()) ?? fail base.oops("fixture has no chats"))
+        fragment.bench_memory.report.say("Waking computer $cid and waiting for agent readiness...")
+        client.wake_and_wait_ready(owner_keys, cid, home, agent_identity, os.secs(240))?
+    }
+    for (logical, full_chat) in chat_names.entries_view() {
+        client.wait_chat_subscribed(owner_keys, full_chat, agent_identity, os.secs(60)) catch { e => fail base.within(e, "waiting for agent subscription on $logical ($full_chat)") }
+    }
+
+    // Wait for Commit-1 Brain indexes BEFORE running any live chat turns (eliminates half-indexed seeding)!
+    fragment.bench_memory.report.say("Verifying Commit-1 Brain search indexes before live chat replay...")
+    for (logical, brain) in fixture.brains.entries_view() {
+        if brain.restricted {
+            continue
+        }
+        let full_name = brain_names.get(logical) ?? continue
+        let c1_pages = pages_in(brain.commit1)
+        let c1_probes = fragment.bench_memory.fixture.index_probes_for_revision(logical, "commit1")
+        let pages = client.wait_brain_indexed(owner_keys, full_name, c1_pages, c1_probes, os.secs(120))?
+        let _ = indexed_pages.insert(logical.clone(), pages)
+    }
+
+    // Build unified chronological timeline interleaving chat messages AND child Brain Commit 2 / Commit 3
+    // by exact scenario timestamps (`world.json: commit_dates` and `chats.json: msg.at`) so no live turn
+    // can ever observe future Brain commits!
+
+    let events: Vec<TimelineEvent> = []
+    if !opts.ablates("chats") && opts.seed_mode == "live-feedback" {
+        for chat in fixture.chats {
+            for idx in 0..chat.messages.len() {
+                let msg = chat.messages[idx]
+                events.push(TimelineEvent.Chat {
+                    at: msg.at.clone(),
+                    chat_id: chat.id.clone(),
+                    idx,
+                    author: msg.author.clone(),
+                    text: msg.text.clone(),
+                })
+            }
+        }
+    }
+    if !opts.ablates("commit2") {
+        for (logical, brain) in fixture.brains.entries_view() {
+            if !brain.commit2.is_empty() || !brain.commit2_deletes.is_empty() {
+                let at = fixture.meta.commit_dates.get("$logical:commit2") ?? fail base.oops("missing validated commit_dates entry for $logical:commit2")
+                events.push(TimelineEvent.BrainCommit2 { at, logical: logical.clone() })
+            }
+            if !brain.commit3.is_empty() {
+                let at = fixture.meta.commit_dates.get("$logical:commit3") ?? fail base.oops("missing validated commit_dates entry for $logical:commit3")
+                events.push(TimelineEvent.BrainCommit3 { at, logical: logical.clone() })
+            }
+        }
+    }
+    events.sort_by({ a, b => a.at().cmp(b.at()).then_with({ => a.sort_rank().cmp(b.sort_rank()) }) })
+
+    let seed_turns: Vec<SeedTurnRecord> = []
+    for ev in events {
+        match ev {
+            .Chat { at, chat_id, idx, author, text: msg_text } => {
+                let full_chat = chat_names.at(chat_id).clone()
+                let sender_keys = if principal_mode == "multi" {
+                    let who = principals.get(author) ?? fail base.oops("missing principal keys for author '$author'")
+                    who.keys
+                } else {
+                    owner_keys.clone()
+                }
+                let author_label = name_of(fixture, author)
+                let date_str = head_of(at, 10)
+                let text = if author == "owner" {
+                    "[$date_str] $msg_text"
+                } else {
+                    "[$date_str · $author_label] $msg_text"
+                }
+                fragment.bench_memory.report.say("  [timeline $date_str] chat $chat_id #$idx ($author)")
+                let turn = client.run_turn_and_wait(
+                    sender_keys,
+                    owner_keys,
+                    full_chat,
+                    agent_fragment,
+                    agent_identity,
+                    "$seed_id-live-$chat_id-$idx",
+                    "chat",
+                    text,
+                    os.secs(240),
+                )?
+                if !(turn.outcome == "idle" || turn.outcome == "asked" || turn.outcome == "prompt") { fail base.oops("live-seed turn $chat_id #$idx failed with outcome '${turn.outcome}' (cannot continue with incomplete seed)") }
+                fragment.bench_memory.report.say("    -> outcome=${turn.outcome} (${base.decimals(turn.wall_latency_ms.to_f64() / 1000.0, 1)}s, ${turn.tool_steps} tool steps)")
+                seed_turns.push(SeedTurnRecord {
+                    chat: chat_id.clone(),
+                    author: author.clone(),
+                    at: at.clone(),
+                    index: idx,
+                    outcome: turn.outcome,
+                    latency_ms: turn.turn_latency_ms ?? turn.wall_latency_ms,
+                })
+            }
+            .BrainCommit2 { at, logical } => {
+                let brain = fixture.brains.at(logical)
+                let full_name = brain_names.at(logical).clone()
+                let c2_ops = puts_of(brain.commit2)
+                for del in brain.commit2_deletes {
+                    c2_ops.push(fragment.bench_memory.fixture.FileOp.Delete { path: del.clone() })
+                }
+                let sha2 = client.commit_ops(
+                    owner_keys,
+                    full_name,
+                    fragment.bench_memory.fixture.commit_key_prefix(seed_id, logical, "commit2"),
+                    fragment.bench_memory.fixture.commit_message(false, "commit2"),
+                    c2_ops,
+                )?
+                fragment.bench_memory.report.say("  [timeline ${head_of(at, 10)}] Brain $logical commit2=${head_of(sha2, 8)}")
+                let _ = commit2_shas.insert(logical.clone(), sha2.clone())
+                let _ = head_shas.insert(logical.clone(), sha2)
+                // Wait for Commit-2 search index readiness BEFORE dispatching any subsequent live chat turn!
+                if !brain.restricted {
+                    let c2_tree = brain.commit1.clone()
+                    for (p, t) in brain.commit2.entries_view() {
+                        let _ = c2_tree.insert(p.clone(), t.clone())
+                    }
+                    for del in brain.commit2_deletes {
+                        let _ = c2_tree.remove(del)
+                    }
+                    let c2_pages = pages_in(c2_tree)
+                    let c2_probes = fragment.bench_memory.fixture.index_probes_for_revision(logical, "commit2")
+                    let pages = client.wait_brain_indexed(owner_keys, full_name, c2_pages, c2_probes, os.secs(120))?
+                    let _ = indexed_pages.insert(logical.clone(), pages)
+                }
+            }
+            .BrainCommit3 { at, logical } => {
+                let brain = fixture.brains.at(logical)
+                let full_name = brain_names.at(logical).clone()
+                let c3_ops = puts_of(brain.commit3)
+                let sha3 = client.commit_ops(
+                    owner_keys,
+                    full_name,
+                    fragment.bench_memory.fixture.commit_key_prefix(seed_id, logical, "commit3"),
+                    fragment.bench_memory.fixture.commit_message(false, "commit3"),
+                    c3_ops,
+                )?
+                fragment.bench_memory.report.say("  [timeline ${head_of(at, 10)}] Brain $logical commit3=${head_of(sha3, 8)}")
+                let _ = commit3_shas.insert(logical.clone(), sha3.clone())
+                let _ = head_shas.insert(logical.clone(), sha3)
+                // Wait for Commit-3 search index readiness BEFORE dispatching any subsequent live chat turn!
+                if !brain.restricted {
+                    let c3_pages = fragment.bench_memory.fixture.Fixture.expected_indexed_pages(brain)
+                    let c3_probes = fragment.bench_memory.fixture.index_probes_for_revision(logical, "commit3")
+                    let pages = client.wait_brain_indexed(owner_keys, full_name, c3_pages, c3_probes, os.secs(120))?
+                    let _ = indexed_pages.insert(logical.clone(), pages)
+                }
+            }
+        }
+    }
+
+    // If the fixture uses mixed per-child Meta-Brain pins (`meta_brain_pins`), seed the Meta-Brain
+    // now that child commit1/commit2/commit3 SHAs are all known.
+    let seeded_meta_pages: sorted.Map<str, u64> = sorted.Map.new()
+    if !opts.ablates("meta") && defer_meta {
+        let resolved_pins = fragment.bench_memory.fixture.resolve_meta_brain_pins(
+            fixture,
+            brain_names,
+            commit1_shas,
+            commit2_shas,
+            commit3_shas,
+            head_shas,
+        )
+        let effective_pin_revs = std.text.join(resolved_pins.pairs().map({ pair =>
+            let (k, v) = pair
+            "${base.quoted(k)}: ${base.quoted(v.revision)}"
+        }), ", ")
+        for (logical, brain) in fixture.brains.entries_view() {
+            if !brain.is_meta {
+                continue
+            }
+            let full_name = client.create_brain(owner_keys, logical, pretty_title(logical))?
+            let files = fragment.bench_memory.fixture.build_meta_brain_files_for_pins(brain, brain_names, resolved_pins)?
+            let meta_pages = seq.keep(files.keys(), { p => is_page(p) && p != "_index.md" }).len()
+            let _ = seeded_meta_pages.insert(logical.clone(), meta_pages)
+            let ops = puts_of(files)
+            let sha1 = client.commit_ops(
+                owner_keys,
+                full_name,
+                fragment.bench_memory.fixture.commit_key_prefix(seed_id, logical, "commit1"),
+                fragment.bench_memory.fixture.commit_message(true, "commit1"),
+                ops,
+            )?
+            let role = if editable_set.contains(logical) { "editor" } else { "viewer" }
+            client.add_own_agent(owner_keys, full_name, agent_identity, role)?
+            fragment.bench_memory.report.say("  Meta-Brain $logical -> $full_name (mixed pins={$effective_pin_revs}, agent_role=$role)")
+            let _ = brain_names.insert(logical.clone(), full_name)
+            let _ = commit1_shas.insert(logical.clone(), sha1.clone())
+            let _ = head_shas.insert(logical.clone(), sha1)
+        }
+    }
+
+    // Seed native Session Archive (`sessions.json`) unless ablated.
+    let sessions_fragment: Option<str> = if !fixture.sessions.is_empty() && !opts.ablates("archive") {
+        .Some(client.seed_sessions_archive(owner_keys, agent_identity, seed_id, fixture.sessions)?)
+    } else {
+        .None
+    }
+
+    // Final index verification across every accessible Brain on final HEAD revision!
+    fragment.bench_memory.report.say("Verifying final Brain search indexes...")
+    for (logical, brain) in fixture.brains.entries_view() {
+        if brain.restricted {
+            continue
+        }
+        let full_name = brain_names.get(logical) ?? continue
+        let expected = if seeded_meta_pages.get(logical) is .Some(meta_pages) {
+            meta_pages
+        } else if opts.ablates("commit2") {
+            pages_in(brain.commit1)
+        } else {
+            fragment.bench_memory.fixture.Fixture.expected_indexed_pages(brain)
+        }
+        let rev = if opts.ablates("commit2") { "ablate_commit2" } else { "final" }
+        let probes = fragment.bench_memory.fixture.index_probes_for_revision(logical, rev)
+        let pages = client.wait_brain_indexed(owner_keys, full_name, expected, probes, os.secs(120))?
+        fragment.bench_memory.report.say("  Indexed $logical: $pages pages (expected >= $expected, verified ${probes.len()} revision probes)")
+        let _ = indexed_pages.insert(logical.clone(), pages)
+    }
+
+    SeedState {
+        seed_id,
+        base_url: client.base_url.clone(),
+        fixture_name: fixture.meta.name.clone(),
+        as_of_date: fixture.meta.as_of_date.clone(),
+        world_hash: fixture.world_hash.clone(),
+        scale: fixture.scale,
+        noise_seed: fixture.noise_seed,
+        ablate: opts.ablate.clone(),
+        principal_mode,
+        owner_key_file,
+        owner_id,
+        computer_id,
+        computer_image,
+        computer_models,
+        agent_fragment,
+        agent_identity,
+        configured_runtime,
+        configured_tier,
+        model_label: opts.model_label.clone(),
+        seed_mode: opts.seed_mode.clone(),
+        stack_git_commit: opts.stack_git_commit.clone(),
+        stack_git_branch: opts.stack_git_branch.clone(),
+        stack_git_dirty: opts.stack_git_dirty,
+        brains: brain_names,
+        commit1_shas,
+        head_shas,
+        indexed_pages,
+        chats: chat_names,
+        schedules: schedule_ids,
+        sessions_fragment,
+        seed_turns,
+    }
+}
+
+priv enum TimelineEvent {
+    Chat { at: str, chat_id: str, idx: u64, author: str, text: str },
+    BrainCommit2 { at: str, logical: str },
+    BrainCommit3 { at: str, logical: str },
+}
+
+priv fn TimelineEvent.at(me: TimelineEvent) -> str {
+    match me {
+        .Chat { at, .. } | .BrainCommit2 { at, .. } | .BrainCommit3 { at, .. } => at.clone(),
+    }
+}
+priv fn TimelineEvent.sort_rank(me: TimelineEvent) -> u8 {
+    match me {
+        .BrainCommit2 { .. } => 0,
+        .BrainCommit3 { .. } => 1,
+        .Chat { .. } => 2,
+    }
+}

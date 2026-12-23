@@ -1,0 +1,82 @@
+/// The types of oracle/src/main.rs, in Blood.
+namespace both
+
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct Leaf { a_b: i64, b: Option<str>, @shape.Serde(rename: "type") kind: bool }
+
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "kebab-case")
+pub enum Colour { Red, DeepBlue, @shape.Serde(rename: "g") Green }
+impl std.Default for Colour { fn default() -> Colour { .DeepBlue } }
+
+@derive(Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Tree {
+    name: str, leaves: Vec<Leaf>,
+    @shape.Serde(default: true, omit_empty: true) one: Option<Leaf>,
+    @shape.Serde(default: true, omit_empty: true) live: bool,
+    @shape.Serde(default: true) n: u8,
+    @shape.Serde(yes: true, omit_empty: true) dock: bool,
+    colour: Colour,
+    @shape.Serde(given: true, omit_empty: true) was: Option<Option<u32>>,
+}
+
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "snake_case")
+pub enum Held { Nothing, One(u32), ManyOf { x_y: str, @shape.Serde(default: true) z: Vec<u8> }, Deep(Leaf) }
+
+@derive(Eq, shape.Serde)
+@shape.Serde(tag: "kind", rename_all: "snake_case")
+pub enum Step { Start, GoOn { at: u32, @shape.Serde(default: true, omit_empty: true) why: Option<str> }, Whole(Leaf) }
+
+@derive(Eq, shape.Serde)
+@shape.Serde(tag: "op", deny_unknown_fields: true, rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum Shut { DoIt { the_id: u64, held: Held, step: Option<Step> }, Stop }
+
+@derive(Eq, shape.Serde)
+@shape.Serde(transparent: true)
+pub struct Id { it: str }
+
+@derive(Eq, shape.Serde)
+pub struct Outer { id: Id, @shape.Serde(flatten: true) step: Step, last: u16 }
+
+@derive(shape.Serde)
+pub struct Loose { id: u32, @shape.Serde(flatten: true) rest: sorted.Map<str, std.json.Value> }
+
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub enum On { Cron(str), Files(Vec<str>), Woke(bool) }
+
+@derive(Eq, shape.Serde)
+pub struct Trigger { @shape.Serde(flatten: true) on: On, run: str, @shape.Serde(default: true, omit_empty: true) kinds: Vec<Colour> }
+
+@derive(shape.Serde)
+pub struct Many {
+    big: u64, small: i32, short: u16, far: f64,
+    @shape.Serde(default: true, omit_empty: true) colour: Colour,
+    by: sorted.Map<str, Step>, set: sorted.Set<str>, any: std.json.Value,
+    @shape.Serde(default: true, omit_empty: true) maybe: Option<std.json.Value>,
+    @shape.Serde(given: true, omit_empty: true) kept: Option<std.json.Value>,
+    @shape.Serde(needed: true) needed: Option<bool>,
+    @shape.Serde(raw: true) raw: str,
+    list: Vec<Option<Shut>>,
+    @shape.Serde(default: true, omit_empty: true) map: sorted.Map<str, Vec<i64>>,
+    @shape.Serde(default: true, omit_empty: true) text: str,
+    @shape.Serde(default: true, omit_empty: true) zero: u64,
+}
+
+@derive(Eq, shape.Serde)
+@shape.Serde(tag: "kind", content: "args", rename_all: "snake_case")
+pub enum Paired { Keep, Set(str), Maybe(Option<u32>), Open { a: u8, @shape.Serde(default: true) b: bool }, Whole(Leaf) }
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "snake_case")
+pub enum Sort { One, Three, @shape.Serde(other: true) Other }
+@derive(Eq, shape.Serde)
+@shape.Serde(tag: "t")
+pub enum Sorted { A { x: u8 }, @shape.Serde(other: true) Rest }
+@derive(Eq, shape.Serde)
+pub struct Mixed { p: Paired, s: Option<Sort>, @shape.Serde(flatten: true) z: Sorted, @shape.Serde(skip: true) n: u8, q: Vec<Paired>, pair: (i64, bool), @shape.Serde(or: "Green") or: Colour, two: Two, @shape.Serde(unsaid: true, default: true) un: Option<u8> }
+@derive(Eq, shape.Serde)
+@shape.Serde(list: true)
+pub struct Two { v0: str, v1: u8 }

@@ -1,0 +1,50 @@
+/// HMAC-SHA256, HKDF-SHA256 and comparison in constant time, shaped as the
+/// Rust crates `hmac`, `hkdf` and `subtle` shaped them, over `std.crypto`.
+/// UNAUDITED: see package.blood.
+namespace fragment.crypto
+
+/// `Hmac<Sha256>`: a running MAC. Its key is of any length.
+pub struct Hmac { priv state: std.crypto.HmacSha256 }
+
+pub fn Hmac.new(key: [u8]) -> Hmac { Hmac { state: std.crypto.HmacSha256.new(key) } }
+
+pub fn Hmac.update(mut m: Hmac, data: [u8]) { m.state.update(data) }
+
+/// The tag (Rust's `finalize().into_bytes()`).
+pub fn Hmac.finalize(move m: Hmac) -> [u8; 32] { m.state.finish() }
+
+/// Whether `tag` is the whole tag, in constant time.
+pub fn Hmac.verify_slice(move m: Hmac, tag: [u8]) -> bool {
+    tag.len() == 32 && std.crypto.ct_eq_fixed(tag, m.state.finish())
+}
+
+/// Whether `tag` is the tag's first bytes, one at least, in constant time.
+pub fn Hmac.verify_truncated_left(move m: Hmac, tag: [u8]) -> bool {
+    let n = tag.len()
+    if n == 0 || n > 32 { return false }
+    let whole = m.state.finish()
+    std.crypto.ct_eq_fixed(tag, whole[0..n])
+}
+
+/// `Hkdf<Sha256>` (RFC 5869). No salt is the empty one.
+pub struct Hkdf { priv prk: [u8; 32] }
+
+/// Extract.
+pub fn Hkdf.new(salt: [u8], ikm: [u8]) -> Hkdf { Hkdf { prk: std.crypto.hkdf_sha256_extract(salt, ikm) } }
+
+/// Expand: fills `okm`, 255 blocks of 32 bytes at most.
+pub fn Hkdf.expand(h: Hkdf, info: [u8], mut okm: [u8]) fails { std.crypto.HkdfError } {
+    std.crypto.hkdf_sha256_expand_into(h.prk, info, mut okm)?
+}
+
+/// Both steps at once, for the usual 16 or 32 bytes: traps past 255 blocks.
+pub fn hkdf_sha256(salt: [u8], ikm: [u8], info: [u8], mut okm: [u8]) requires okm.len <= 8160 {
+    let filled = try Hkdf.new(salt, ikm).expand(info, mut okm)
+    assert filled is .Ok(_)
+}
+
+/// Whether two byte strings are the same, in a time that depends on their
+/// lengths alone (`subtle`'s `ct_eq`).
+pub fn ct_eq(a: [u8], b: [u8]) -> bool {
+    a.len() == b.len() && std.crypto.ct_eq_fixed(a, b)
+}

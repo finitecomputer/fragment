@@ -1,0 +1,717 @@
+/// The run every lane is handed: its fakes, its sections, its checks (main.rs).
+namespace fragment.e2e
+
+/// A vendor fake, the lanes' on a local run only: a section that touches
+/// one declares `Need::Fakes`, and the hosted lane skips it before it
+/// could. A rehearsal's node still runs on the fakes (`node`), hidden from
+/// the lanes as a preview's vendors are.
+pub struct Fake<T> {
+    pub what: str,
+    pub fake: Option<view T>,
+    /// The lanes may use it (a local run's).
+    pub lanes: bool,
+}
+
+/// The fake, where the lanes may use it (a local run's).
+pub fn Fake.lanes<T: ?Discard>(me: Fake<T>) -> Option<view T> from { me } {
+    if me.lanes { me.fake } else { .None }
+}
+
+/// The fake as the node is configured with it.
+pub fn Fake.node<T: ?Discard>(me: Fake<T>) -> view T from { me } fails { base.Oops } {
+    match me.fake {
+        .Some(fake) => fake,
+        .None => fail e2e.broke("a hosted run starts no node on the ${me.what} fake"),
+    }
+}
+
+/// The fake as a lane reaches it (Rust's `Deref`): `s.ai()?`, `s.workos()?`
+/// and the seven others below.
+pub fn Fake.it<T: ?Discard>(me: Fake<T>) -> view T from { me } fails { base.Oops } {
+    match me.fake {
+        .Some(fake) if me.lanes => fake,
+        .None if me.what == "code.storage" => fail e2e.broke("the code.storage fake is not this run's (a hosted run, or git in macrofiche): a section that uses it declares Need::Fakes, a check that pulls one of its levers asks Suite::store_levers first, and reads go through Suite::file_at, head and repo_url"),
+        _ => fail e2e.broke("the ${me.what} fake on the hosted lane: a section that uses it declares Need::Fakes"),
+    }
+}
+
+/// Where a repo's main stood, to count the commits it took after
+/// (`Suite::commits_since`).
+pub enum Mark {
+    /// The commit packs the fake was sent for the repo, answered or not
+    /// (`CodeStorage::requests`).
+    Packs(u32),
+    /// The commit packs the fake was sent for any repo, answered or not
+    /// (`CodeStorage::commit_pack_count`): a check that a write lands in
+    /// no repo at all.
+    Global(u32),
+    /// main's head on macrofiche (`None`: no main yet).
+    Head(Option<str>),
+}
+
+/// One section as a dry run plans it: what it needs, what it uses where
+/// the run has it (`Suite::section_using`), and why it would be skipped
+/// (`None`: it would run).
+pub struct Planned {
+    pub section: str,
+    pub needs: Vec<fragment.e2e.needs.Need>,
+    pub uses: Vec<fragment.e2e.needs.Need>,
+    pub skip: Option<str>,
+}
+
+/// Phase 2's cutoff on the local node (2100-01-01): the move lane moves its
+/// object's clock past it.
+pub const MIGRATIONS_CUTOFF_MS: i64 = 4_102_444_800_000
+
+/// The run, as `mut s` in every lane. Linear: whoever makes one (`local`,
+/// hosted.rs) ends it with `free`, Rust's drop.
+pub linear struct Suite {
+    /// The stack its node, OpenBao and macrofiche run on (`None`: a hosted
+    /// run's or a plan's, which starts nothing).
+    pub stack: Option<view fragment.devstack.Stack>,
+    /// The sections to run (`None`: all of them), and those not to.
+    pub only: Option<Vec<str>>,
+    pub except: Vec<str>,
+    /// The table's shard to run, `k` of `--shard k/n` (from 1; `None`: no split).
+    pub shard: Option<u32>,
+    /// Where the run is: under `wrangler dev` with the fakes, or a preview.
+    pub rung: fragment.e2e.needs.Rung,
+    /// The hosted lane's rules: on a preview, or its rehearsal on the local
+    /// node (shaped as a branch deployment, its fakes hidden from the lanes).
+    pub hosted_rules: bool,
+    /// The preview a hosted run targets (`None`: the local node).
+    pub preview: Option<fragment.e2e.api.Preview>,
+    /// A hosted run's upgrade (`--upgrade-from`: docs/computers.md,
+    /// "Preview and production"): agent-restart's computer starts on this
+    /// image, then upgrades into the deployment's default and back. `None`:
+    /// its restart restarts it on the default.
+    pub upgrade_from: Option<str>,
+    /// A dry run's plan (`Some`: nothing runs, each section is planned).
+    pub plan: Option<Vec<Planned>>,
+    /// What the run's APIs share: the levers' secret, and (hosted) its
+    /// people and the paid calls it may lend.
+    pub shared: fragment.e2e.api.Run,
+    /// Who made each fragment `create` made (hosted: commits and deploys
+    /// go through the API as its owner, where locally a writer pushes to
+    /// the code.storage fake).
+    pub owners: std.sync.Mutex<sorted.Map<str, fragment.nip98.Keys>>,
+    /// Every section a lane asked for, run or not: a name given to
+    /// `--only` or `--except` that is none of them fails the run.
+    pub asked: Vec<str>,
+    pub passed: u64,
+    pub failed: Vec<str>,
+    /// Checks this rung cannot make, each with why and where it is made.
+    pub skipped: Vec<str>,
+    /// The sections that ran, in order: the last is the one running.
+    pub ran: Vec<str>,
+    /// What the section running said it needs and uses (`section_using`).
+    pub declared: Vec<fragment.e2e.needs.Need>,
+    /// A lane stopped early: the next section to run gets the node back as
+    /// the lanes expect it first.
+    pub recovery_due: bool,
+    /// Why the node could not be brought back: every later section is a FAIL.
+    pub lost: Option<str>,
+    /// The cron fragment, deployed sections before `triggers` checks its
+    /// tick (lanes/mod.rs), or why it was not.
+    pub cron: Option<Result<Option<fragment.e2e.lanes.jobs.Cron>, str>>,
+    /// Chrome, started when a lane first asks for it and shared after.
+    pub chrome: fragment.e2e.browser.Shared,
+    /// The local node's tools (`None`: a hosted run, which starts no node).
+    pub tools: Option<fragment.devstack.Tools>,
+    /// celld's, when the local node runs on it (`FRAGMENT_E2E_RUNTIME=celld`).
+    pub celld: Option<fragment.devstack.celld.CelldTools>,
+    /// OpenBao, where celld reads the cell's secrets from (celld's default,
+    /// or `FRAGMENT_E2E_SECRETS=openbao`; `vars` for a file of their values:
+    /// docs/self-host.md, seam 12), its state and audit log in the run's
+    /// scratch.
+    /// None or one (a `Vec`: what holds an Atomic cannot be looked at
+    /// inside an Option).
+    pub openbao: Vec<fragment.devstack.openbao.OpenBao>,
+    pub node: Option<fragment.devstack.Node>,
+    /// The private home's own cell, while its section runs (`start_home`).
+    pub home: Option<fragment.devstack.Node>,
+    /// The node's port, held for the whole run: each of the node's lives
+    /// listens on it (`devstack::NodeOptions::listener`), so no other socket
+    /// takes it first or while the node is down. `None`: a hosted run.
+    pub listener: Option<fragment.devstack.front.Held>,
+    pub port: u16,
+    /// Distinguishes this run's fragment names from any earlier state.
+    pub run: str,
+    pub fake: Fake<fragment.fakes.codestorage.CodeStorage>,
+    /// macrofiche, when the node's git lives there (`FRAGMENT_E2E_CODESTORE`,
+    /// store.rs): its REST API, and the process, stopped at the run's end.
+    pub store: Option<fragment.e2e.store.External>,
+    pub macrofiche: Option<fragment.devstack.codestore.Macrofiche>,
+    /// The model route's vendor boundary, text and images: Workers AI, scripted.
+    pub ai: Fake<fragment.fakes.workers_ai.WorkersAi>,
+    pub push: Fake<fragment.fakes.push.PushService>,
+    /// The platform's mail: Email Sending, faked; what was sent is read here.
+    pub mail: Fake<fragment.fakes.mail.Mailer>,
+    /// Stripe: seats sold, faked; its events go to the node's webhook.
+    pub stripe: Fake<fragment.fakes.stripe.Stripe>,
+    /// Workers Observability, faked: the operators' glance reads the log
+    /// lines a lane plants in it.
+    pub observability: Fake<fragment.fakes.observability.Observability>,
+    /// The operator's private home, its door the real one (lanes/
+    /// private_agent.rs): the node lists it. Local alone.
+    pub private_home: Option<view fragment.e2e.lanes.private_agent.PrivateHome>,
+    pub org_key: str,
+    pub host_secret: str,
+    /// The node's test levers' secret (`FRAGMENT_TEST_SECRET`), made per run.
+    pub test_secret: str,
+    /// Sign-in's stand-in: people sign in through it (`Api::person`), and
+    /// Pipes', which hands out connections' tokens.
+    pub workos: Fake<fragment.fakes.workos.WorkOs>,
+    /// The provider APIs a computer's swap sends to.
+    pub upstream: Fake<fragment.fakes.upstream.Upstream>,
+    /// OpenRouter: an own key's sign-in (the browser's and the cell's
+    /// own calls), and its models (a guest's, through `upstream`).
+    pub openrouter: Fake<fragment.fakes.openrouter.OpenRouter>,
+    /// The fleet's operator (`FRAGMENT_OPERATORS`): a key a person approves
+    /// when a lane needs it.
+    pub operator: fragment.nip98.Keys,
+    /// The finite.computer mover's key (`FRAGMENT_MIGRATIONS_MOVER`):
+    /// the fake mover signs with it (lanes/moves.rs).
+    pub mover: fragment.nip98.Keys,
+    /// An operator key no person holds (`FRAGMENT_OPERATORS` lists it, and
+    /// nothing ever approves it): a wipe's (`Need::Operator`). Local: made
+    /// per run; hosted: `--operator-key-file`'s, or none.
+    pub wiper: Option<fragment.nip98.Keys>,
+    pub cli: str,
+    pub scratch: str,
+    /// The node's own copy of the cell project (never `cell/`, where `xtask dev` runs).
+    pub project: str,
+    /// On celld, the run's directory in RAM (devstack::shm), where `project`
+    /// is staged, so where `celld dev` keeps its state, and where OpenBao
+    /// keeps its: removed as the run ends, however it ends.
+    pub ram: Option<fragment.devstack.shm.RunDir>,
+    /// The identity door a node shaped `Shape::Door` signs people in
+    /// through (`start_through_door`).
+    pub door_url: Option<str>,
+    /// The one other site's page that may frame the next node's platform
+    /// (`FRAGMENT_EMBEDDED_BY`: `start_embedded`), as a private home's is
+    /// framed by finite.chat.
+    pub embedder: Option<str>,
+    /// The next node's shape (`start_as_browsers_see_it`).
+    pub shape: Shape,
+    /// Where the node's secrets are (`FRAGMENT_E2E_SECRETS`, `secrets_of`):
+    /// wrangler's local store, or celld's secrets backend.
+    pub secrets: fragment.devstack.Secrets,
+    /// Whether the containers the run's nodes left are removed
+    /// (`remove_containers`): at its end, or as it drops.
+    pub containers_removed: bool,
+    /// Whether the run's local node runs computers and SimpleX doors (their
+    /// container classes, and their images built as it boots): when a
+    /// section it runs uses them (`node_classes`).
+    pub node_computers: bool,
+    pub node_doors: bool,
+    /// Where the run notes what it asked and checked (supervise.blood), and
+    /// the sections a run that died before it has settled.
+    pub journal: Option<str>,
+    pub settled: Vec<str>,
+}
+
+/// A suite on `rung` with no node yet: a local run's, on `stack` with what
+/// serves `beside` it (`hidden` from its lanes on a rehearsal), or one with
+/// neither, a hosted run's or a plan's (hosted.rs).
+pub fn Suite.made(move stack: Option<view fragment.devstack.Stack>, move beside: Option<view Beside>, hidden: bool, only: Option<Vec<str>>, move except: Vec<str>, rung: fragment.e2e.needs.Rung, shared: fragment.e2e.api.Run, cli: str, scratch: str) -> Suite from { stack, beside } needs { e2e.All } {
+    let local = beside.is_some()
+    let owners: sorted.Map<str, fragment.nip98.Keys> = sorted.Map.new()
+    Suite {
+        stack,
+        only: only.clone(),
+        except,
+        shard: .None,
+        rung,
+        hosted_rules: false,
+        preview: .None,
+        upgrade_from: .None,
+        plan: .None,
+        shared: shared.clone(),
+        owners: std.sync.Mutex.new(owners),
+        asked: [],
+        passed: 0,
+        failed: [],
+        skipped: [],
+        ran: [],
+        declared: [],
+        recovery_due: false,
+        lost: .None,
+        cron: .None,
+        chrome: fragment.e2e.browser.Shared.new(scratch),
+        tools: .None,
+        celld: .None,
+        openbao: Vec.new_linear<fragment.devstack.openbao.OpenBao>(),
+        node: .None,
+        home: .None,
+        listener: .None,
+        port: 0,
+        run: run_name(),
+        fake: Fake { what: "code.storage", fake: match beside { .Some(b) => if b.code.len() == 1 { .Some(b.code[0]) } else { .None }, .None => .None }, lanes: local && !hidden },
+        store: .None,
+        macrofiche: .None,
+        ai: Fake { what: "Workers AI", fake: match beside { .Some(b) => .Some(b.ai), .None => .None }, lanes: local && !hidden },
+        push: Fake { what: "push service", fake: match beside { .Some(b) => .Some(b.push), .None => .None }, lanes: local && !hidden },
+        mail: Fake { what: "mail", fake: match beside { .Some(b) => .Some(b.mail), .None => .None }, lanes: local && !hidden },
+        stripe: Fake { what: "Stripe", fake: match beside { .Some(b) => .Some(b.stripe), .None => .None }, lanes: local && !hidden },
+        observability: Fake { what: "Workers Observability", fake: match beside { .Some(b) => .Some(b.observability), .None => .None }, lanes: local && !hidden },
+        private_home: match beside { .Some(b) => if b.home.len() == 1 { .Some(b.home[0]) } else { .None }, .None => .None },
+        org_key: "",
+        host_secret: "",
+        test_secret: "",
+        workos: Fake { what: "WorkOS", fake: match beside { .Some(b) => .Some(b.workos), .None => .None }, lanes: local && !hidden },
+        upstream: Fake { what: "upstream", fake: match beside { .Some(b) => .Some(b.upstream), .None => .None }, lanes: local && !hidden },
+        openrouter: Fake { what: "OpenRouter", fake: match beside { .Some(b) => .Some(b.openrouter), .None => .None }, lanes: local && !hidden },
+        // hosted, no operator the deployment names: a section that needs one declares Need::Deployment
+        operator: e2e.key(),
+        // hosted, read as the run starts (`sections`): a dry run reads no secret
+        mover: e2e.key(),
+        wiper: .None,
+        cli: cli.clone(),
+        scratch: scratch.clone(),
+        project: "",
+        ram: .None,
+        shape: Shape.Plain,
+        door_url: .None,
+        embedder: .None,
+        secrets: fragment.devstack.Secrets.Store,
+        containers_removed: false,
+        node_computers: false,
+        node_doors: false,
+        journal: .None,
+        settled: [],
+    }
+}
+
+/// The run is this process' (never a plan): it notes what it does, and goes
+/// on where one that died stopped, with its counts.
+pub fn Suite.supervised(mut me: Suite) needs { e2e.All } fails { base.Oops } {
+    let .Some(path) = supervise.journal() else { return }
+    let before = supervise.read(path)?
+    me.settled = before.asked.clone()
+    me.asked = before.asked.clone()
+    me.passed = before.passed
+    me.failed = before.failed.clone()
+    me.skipped = before.skipped.clone()
+    me.journal = .Some(path)
+}
+
+/// A lane asked for the section `name`: false when it is settled.
+priv fn Suite.asks(mut me: Suite, name: str) -> bool needs { e2e.All } {
+    if seq.has(me.settled, name) {
+        return false
+    }
+    me.asked.push("$name")
+    supervise.note(me.journal, ["asked", name.clone()])
+    true
+}
+
+/// Its drop. A run that ends early (an error out of `local`, a panic) leaves
+/// none of its containers either: its node is killed first (its own
+/// drop), so it makes none after they are removed.
+pub fn Suite.free(move me: Suite) needs { e2e.All } {
+    me.end_home()
+    me.drop_node()
+    if (try me.remove_containers()) is .Err(e) {
+        os.line("      could not remove this run's containers or images: $e")
+    }
+    let Suite { stack, node, home, openbao, macrofiche, ram, listener, chrome, store, owners, scratch, .. } = move me
+    gone(move node, stack)
+    gone(move home, stack)
+    // its state in RAM goes with it (the field's drop), OpenBao's logs
+    // kept in the scratch first, once OpenBao is stopped
+    for bao in move openbao { bao.free() }
+    if move ram is .Some(ram) {
+        keep_openbao_logs(ram.path(), scratch)
+        ram.free()
+    }
+    if move macrofiche is .Some(m) { m.free() }
+    if move store is .Some(store) { store.free() }
+    if move listener is .Some(held) { held.free() }
+    chrome.close()
+    chrome.free()
+    let _ = owners.into_inner()
+}
+
+/// `drop(self.node.take())`: a node still up is killed.
+fn Suite.drop_node(mut me: Suite) needs { e2e.All } {
+    gone(me.node.take(), me.stack)
+}
+
+/// A node let go of, killed if it is up (Rust's `Drop for Node`).
+fn gone(move node: Option<fragment.devstack.Node>, stack: Option<view fragment.devstack.Stack>) needs { e2e.All } {
+    if move node is .Some(node) {
+        // only a run on a stack starts one
+        node.free(stack ?? base.broken("a node is on a stack"))
+    }
+}
+
+/// The stack a local run's processes are on.
+pub fn Suite.on_stack(me: Suite) -> view fragment.devstack.Stack from { me } fails { base.Oops } {
+    match me.stack {
+        .Some(stack) => stack,
+        .None => fail base.oops("only a local run has a stack"),
+    }
+}
+
+/// The fakes as the lanes use them (`Fake.it`).
+pub fn Suite.fake(me: Suite) -> view fragment.fakes.codestorage.CodeStorage from { me } fails { base.Oops } { me.fake.it()? }
+pub fn Suite.ai(me: Suite) -> view fragment.fakes.workers_ai.WorkersAi from { me } fails { base.Oops } { me.ai.it()? }
+pub fn Suite.push(me: Suite) -> view fragment.fakes.push.PushService from { me } fails { base.Oops } { me.push.it()? }
+pub fn Suite.mail(me: Suite) -> view fragment.fakes.mail.Mailer from { me } fails { base.Oops } { me.mail.it()? }
+pub fn Suite.stripe(me: Suite) -> view fragment.fakes.stripe.Stripe from { me } fails { base.Oops } { me.stripe.it()? }
+pub fn Suite.observability(me: Suite) -> view fragment.fakes.observability.Observability from { me } fails { base.Oops } { me.observability.it()? }
+pub fn Suite.workos(me: Suite) -> view fragment.fakes.workos.WorkOs from { me } fails { base.Oops } { me.workos.it()? }
+pub fn Suite.upstream(me: Suite) -> view fragment.fakes.upstream.Upstream from { me } fails { base.Oops } { me.upstream.it()? }
+pub fn Suite.openrouter(me: Suite) -> view fragment.fakes.openrouter.OpenRouter from { me } fails { base.Oops } { me.openrouter.it()? }
+
+/// The deployment's secrets (label, value): the platform Worker holds
+/// them, never an app. A local run's alone: a section that reads them
+/// declares `Need::Deployment`.
+pub fn Suite.deployment_secrets(me: Suite) -> Vec<(str, str)> needs { e2e.All } fails { base.Oops } {
+    e2e.hold(!me.hosted_rules, "the hosted lane holds none of the deployment's secrets: a section that reads them declares Need::Deployment")?
+    let secrets: Vec<(str, str)> = [
+        ("host secret", me.host_secret.clone()),
+        // a line of the PEM's body: found however the PEM was escaped
+        ("code.storage key", base.trim(seq.find(me.org_key.lines(), { l => !l.starts_with("-----") && !base.trim(l).is_empty() }) ?? "")),
+        ("WorkOS API key", WORKOS_KEY.clone()),
+        ("test secret", me.test_secret.clone()),
+    ]
+    // the cell's OpenBao token: secret zero, the one given outside it
+    if me.has_openbao() && (try files.read_to_string(me.openbao[0].layout().cell_token())) is .Ok(t) {
+        secrets.push(("OpenBao token", base.trim(t)))
+    }
+    secrets
+}
+
+/// Whether this run's rung offers `need` (`needs::unmet`), for a
+/// section that runs a part of itself only where it is offered.
+pub fn Suite.meets(me: Suite, need: fragment.e2e.needs.Need) -> bool {
+    fragment.e2e.needs.unmet([need], me.rung).is_none()
+}
+
+/// Whether the cell's secrets are OpenBao's: celld's node reads them there.
+pub fn Suite.has_openbao(me: Suite) -> bool {
+    me.openbao.len() == 1
+}
+
+/// OpenBao stops: to the cell, its secrets' service is down.
+pub fn Suite.openbao_down(mut me: Suite) needs { e2e.All } fails { base.Oops } {
+    if !me.has_openbao() { fail base.oops("the run's secrets are OpenBao's") }
+    me.openbao[0].down() catch { e => fail base.oops("$e") }
+}
+
+/// OpenBao starts again on its state: unsealed by its static seal.
+pub fn Suite.openbao_up(mut me: Suite) -> u64 needs { e2e.All } fails { base.Oops } {
+    if !me.has_openbao() { fail base.oops("the run's secrets are OpenBao's") }
+    // taken out while it starts: the stack is lent from `me` meanwhile
+    let held = std.mem.replace(mut me.openbao, Vec.new_linear<fragment.devstack.openbao.OpenBao>())
+    let up: Result<u64, base.Oops> = match me.stack {
+        .Some(stack) => (try held[0].up(stack)).map_err({ move e => base.oops("$e") }),
+        .None => .Err(base.oops("only a local run has a stack")),
+    }
+    let empty = std.mem.replace(mut me.openbao, move held)
+    for none in move empty { none.free() }
+    up?
+}
+
+/// How many times the run's OpenBao initialised its state.
+pub fn Suite.openbao_initialisations(me: Suite) -> u64 needs { e2e.All } fails { base.Oops } {
+    if !me.has_openbao() { fail base.oops("the run's secrets are OpenBao's") }
+    fragment.devstack.openbao.initialisations(me.openbao[0].layout()) catch { e => fail base.oops("$e") }
+}
+
+/// Whether the run keeps the hosted lane's rules (on a preview, or its
+/// rehearsal): a section adapts a check, or skips it, where a real
+/// vendor or the deployment's own image answers.
+pub fn Suite.hosted(me: Suite) -> bool {
+    me.hosted_rules
+}
+
+/// Whether the local node runs on celld (`FRAGMENT_E2E_RUNTIME=celld`).
+pub fn Suite.on_celld(me: Suite) -> bool {
+    me.celld.is_some()
+}
+
+/// Whether the run names the computer-dns section: its computers then
+/// reach the internet (`Fleet::computer_internet`), as a deployment's
+/// do, so their sidecar asks public DNS first, which the section drops.
+pub fn Suite.reaches_internet(me: Suite) -> bool {
+    (me.only is .Some(only) && only.any({ o => o == fragment.e2e.lanes.dns.SECTION }))
+}
+
+/// Whether the run names a real SimpleX link (`simplex-link`): its
+/// doors then reach the internet (`Fleet::door_internet`).
+pub fn Suite.links_simplex(me: Suite) -> bool {
+    (me.only is .Some(only) && only.any({ o => o == fragment.e2e.lanes.simplex_setup.LINK }))
+}
+
+/// Whether the stack runs SimpleX doors: a deployment whose config names
+/// them; a local one whose node runs them (`node_doors`: a run of the
+/// door's lane, which runs by name alone).
+pub fn Suite.runs_doors(me: Suite) -> bool {
+    fragment.e2e.needs.missing(fragment.e2e.needs.Need.Doors, me.rung).is_none() && (me.preview.is_some() || me.node_doors)
+}
+
+/// Whether the local node runs computers: wrangler's always, celld's on
+/// the krun engine alone (docs/self-host.md, seam 2).
+/// The section asking has said it uses them, or its lone run's node
+/// would have none (`node_classes`).
+pub fn Suite.runs_computers(me: Suite) -> bool fails { base.Oops } {
+    me.declares_computers("runs_computers")?
+    me.runtime_runs_computers()
+}
+
+/// `runs_computers`, for the node's own boot, which is no section's.
+pub fn Suite.runtime_runs_computers(me: Suite) -> bool {
+    !(me.celld is .Some(c) && !(c.engine.computers()))
+}
+
+/// The section running said it uses computers (in what it needs, or in
+/// what it uses where the run has them): `asked` is how it asks for
+/// one now. One that had not is planned as using none, so run alone
+/// its node has none, while a whole run's node would let it pass.
+pub fn Suite.declares_computers(me: Suite, asked: str) fails { base.Oops } {
+    let section = seq.last(me.ran) ?? ""
+    e2e.hold(uses_computers(me.declared), "$section asks for a computer ($asked) and never said it uses one: name Need::Computers in what it needs, or in what it uses (Suite::section_using)")?
+}
+
+/// Whether the node runs its Worker and every object in one isolate
+/// (local workerd), so a lever that reads or clears one isolate's
+/// memory (the ledger gate's) reaches the caller's. celld runs each
+/// object in an isolate of its own, as Cloudflare may: there a check
+/// keeps what callers see, not what a lever reads of the gate.
+pub fn Suite.one_isolate(me: Suite) -> bool {
+    !me.on_celld()
+}
+
+/// Whether a job's sleep outlives a crash of the node: celld's
+/// Workflows keep it (each instance a cell, its sleep an alarm); local
+/// workerd's hold it as a timer in the process.
+pub fn Suite.durable_workflows(me: Suite) -> bool {
+    me.on_celld()
+}
+
+/// Whether the node shoots preview cards: celld has no Browser
+/// Rendering (its `BROWSER` binding rejects every fetch, so every shot
+/// fails there).
+pub fn Suite.shoots_cards(me: Suite) -> bool {
+    !me.on_celld()
+}
+
+/// A check of a card's shot on a node that takes none: a skip.
+pub fn Suite.skip_card(mut me: Suite, label: str) needs { e2e.All } {
+    me.skip(label, "celld has no Browser Rendering, so the node shoots no cards (docs/self-host.md)")
+}
+
+/// Whether the node makes and fits icons: celld has no Images binding
+/// (its `IMAGES` binding rejects every call, so every icon made or
+/// uploaded fails there).
+pub fn Suite.makes_icons(me: Suite) -> bool {
+    !me.on_celld()
+}
+
+/// A check of an icon made or fitted on a node that makes none: a skip.
+pub fn Suite.skip_icon(mut me: Suite, label: str) needs { e2e.All } {
+    me.skip(label, "celld has no Images binding, so the node makes and fits no icons (docs/self-host.md)")
+}
+
+/// Whether the node's vendors are the fakes: a local run, or its
+/// rehearsal (whose fakes no lane reaches, but which answer the node).
+pub fn Suite.on_fakes(me: Suite) -> bool {
+    me.preview.is_none()
+}
+
+/// Whether `--only` names `name`, a part of a section that runs by name
+/// alone, the section named beside it: counted as asked, so naming it
+/// is no unknown name.
+pub fn Suite.names(mut me: Suite, name: str) -> bool needs { e2e.All } {
+    let _ = me.asks(name)
+    (me.only is .Some(only) && only.any({ o => o == name }))
+}
+
+/// A heavy section runs only when `--only` names it (the real-Hermes
+/// lane builds a 3.8 GB image); otherwise it is a skip that says how.
+pub fn Suite.section_by_name(mut me: Suite, name: str, needs: [fragment.e2e.needs.Need], why: str) -> bool needs { e2e.All } {
+    if (me.only is .Some(only) && only.any({ o => o == name })) {
+        return me.section(name, needs)
+    }
+    if !me.asks(name) {
+        return false
+    }
+    if me.selected(name) {
+        // what it needs first: by name it would be skipped all the same
+        let why = match (fragment.e2e.needs.unmet(needs, me.rung), me.preview) {
+            (.Some((need, missing)), _) => "$missing (${need.name()})",
+            (.None, .Some(preview)) => "$why: run it by name, cargo xtask e2e --hosted --config <deploy config> --branch ${preview.branch} --only $name",
+            (.None, .None) => "$why: run it by name, cargo xtask e2e --only $name",
+        }
+        match me.plan.is_some() {
+            true => base.edit(mut me.plan, { mut plan => plan.push(Planned { section: name.clone(), needs: needs.to_vec(), uses: [], skip: .Some(why.clone()) }) }),
+            false => me.skip("the $name section", why),
+        }
+    }
+    false
+}
+
+/// Whether `--only`, `--except` and `--shard` select the section `name`.
+pub fn Suite.selected(me: Suite, name: str) -> bool {
+    if seq.has(me.settled, name) {
+        return false
+    }
+    let named = !(me.only is .Some(only) && !(only.any({ o => o == name }))) && !me.except.any({ e => e == name })
+    named && !(me.shard is .Some(k) && !(fragment.e2e.lanes.shard_runs(k, name)))
+}
+
+/// Whether the section `name`, needing `needs`, runs in this suite:
+/// selected, on a rung that has what it needs, and not a dry run.
+pub fn Suite.runs(me: Suite, name: str, needs: [fragment.e2e.needs.Need]) -> bool fails { base.Oops } {
+    // the section running, asking whether it has a computer to check
+    if me.plan.is_none() && (seq.last(me.ran) is .Some(running) && running == name) && uses_computers(needs) {
+        me.declares_computers("Suite::runs")?
+    }
+    me.selected(name) && me.plan.is_none() && fragment.e2e.needs.unmet(needs, me.rung).is_none()
+}
+
+/// Whether the section `name` runs (it prints its header when it does).
+/// It needs `needs`: on a rung without one of them it is a skip that
+/// says which, and a dry run plans it instead.
+pub fn Suite.section(mut me: Suite, name: str, needs: [fragment.e2e.needs.Need]) -> bool needs { e2e.All } {
+    me.section_using(name, needs, [])
+}
+
+/// `section`, for one that also uses `uses` where the run has them
+/// (its checks of them ask `runs`): a local run plans its node with
+/// them (`node_classes`), so the section finds them there.
+pub fn Suite.section_using(mut me: Suite, name: str, needs: [fragment.e2e.needs.Need], uses: [fragment.e2e.needs.Need]) -> bool needs { e2e.All } {
+    if !me.asks(name) || !me.selected(name) {
+        return false
+    }
+    let unmet = fragment.e2e.needs.unmet(needs, me.rung)
+    if me.plan.is_some() {
+        let skip = unmet.map({ move pair => let (need, why) = pair; "$why (${need.name()})" })
+        base.edit(mut me.plan, { mut plan => plan.push(Planned { section: name.clone(), needs: needs.to_vec(), uses: uses.to_vec(), skip: skip.clone() }) })
+        return false
+    }
+    if unmet is .Some((need, why)) {
+        me.skip("the $name section", "$why (${need.name()})")
+        return false
+    }
+    os.line("\n# $name")
+    me.ran.push("$name")
+    supervise.note(me.journal, ["section", name.clone()])
+    me.declared = seq.joined(needs, uses)
+    me.shared.section_starts(name, uses_computers(me.declared))
+    // a section that stopped early leaves Stripe's events as it held
+    // them: each starts with them going out (billing-page's early stop
+    // once held trials' webhooks back, failing its checks besides)
+    if me.stripe.lanes() is .Some(stripe) {
+        stripe.release_events(false)
+    }
+    if me.lost.clone() is .Some(why) {
+        me.fail("$name did not run: no node", why)
+        return false
+    }
+    if std.mem.take(mut me.recovery_due) {
+        if (try me.recover()) is .Err(e) {
+            let why = "$e"
+            me.fail("$name did not run: the node would not start again", why)
+            me.lost = .Some(why)
+            return false
+        }
+    }
+    true
+}
+
+pub fn Suite.ok<T: e2e.Detail>(mut me: Suite, label: str, cond: bool, detail: T) needs { e2e.All } {
+    if cond {
+        me.passed += 1
+        supervise.note(me.journal, ["ok"])
+        os.line("ok    $label")
+    } else {
+        me.fail(label, T.said(detail))
+    }
+}
+
+/// A check local workerd cannot make (it is the hosted lane's): said,
+/// counted, and never a pass.
+pub fn Suite.skip(mut me: Suite, label: str, why: str) needs { e2e.All } {
+    me.skipped.push("$label")
+    supervise.note(me.journal, ["skip", label.clone()])
+    os.line("skip  $label: $why")
+}
+
+pub fn Suite.fail(mut me: Suite, label: str, detail: str) needs { e2e.All } {
+    me.failed.push("$label")
+    supervise.note(me.journal, ["fail", label.clone()])
+    os.line("FAIL  $label: $detail")
+}
+
+/// A lane that returned an error or panicked after its section began:
+/// one FAIL, and the next section gets the node back first.
+pub fn Suite.stopped_early(mut me: Suite, why: str) needs { e2e.All } {
+    let section = seq.last(me.ran) ?? ""
+    me.fail("$section stopped early", why)
+    me.recovery_due = true
+}
+
+/// The node as the lanes expect it, after a lane that stopped early:
+/// started again (so no test lever that lane pulled, the registry held
+/// down among them, outlives it), fragments on their own hosts, the
+/// platform on 127.0.0.1, no extra settings, and no model answers left
+/// scripted.
+pub fn Suite.recover(mut me: Suite) needs { e2e.All } fails { base.Oops } {
+    if me.hosted() {
+        // the deployment is not the run's to restart; a hosted lane pulls
+        // levers on its own fragments and people alone
+        return
+    }
+    me.ai()?.clear_script()
+    me.shape = Shape.Plain
+    if me.node.is_some() {
+        // one that does not stop in time is killed, and starts all the same
+        if (try me.stop()) is .Err(e) {
+            os.line("      $e")
+        }
+    }
+    let _ = me.start(false)?
+}
+
+/// The node's API as the lanes use it: fragments on their own hosts
+/// (hosted: the preview's).
+pub fn Suite.api(me: Suite) -> fragment.e2e.api.Api {
+    match (me.preview, me.hosted_rules) {
+        // a dry run's: it sends nothing
+        (.Some(preview), _) if me.plan.is_some() => fragment.e2e.api.Api.planned(preview, me.shared),
+        (.Some(preview), _) => fragment.e2e.api.Api.hosted(preview, me.shared),
+        // a local run's plan (`hosted::plan_local`): it sends nothing
+        (.None, rehearsal) if me.plan.is_some() => {
+            let api = fragment.e2e.api.Api.planned_local(me.port, SUFFIX, me.shared)
+            if rehearsal { api.branch(REHEARSAL_BRANCH) } else { api }
+        }
+        // a rehearsal's node is shaped as a branch deployment
+        (.None, true) => fragment.e2e.api.Api.new(me.port, SUFFIX, me.shared).branch(REHEARSAL_BRANCH),
+        (.None, false) => fragment.e2e.api.Api.new(me.port, SUFFIX, me.shared),
+    }
+}
+
+/// The shared Chrome, in a context of the lane's own (`None`: no Chrome
+/// is installed). Its pages close when the lease is dropped.
+pub fn Suite.browser(me: Suite) -> Option<fragment.e2e.browser.Browser> needs { e2e.All } fails { base.Oops } {
+    me.chrome.lease()?
+}
+
+/// A label for this run (a fragment's full name adds a suffix:
+/// `named`). Hosted, it is `e2e-<run>-<base>`, so the run's sweep
+/// finds it, and leaves every other run's (hosted/sweep.rs).
+pub fn Suite.name(me: Suite, base: str) -> str {
+    match me.hosted_rules {
+        true => fragment.e2e.hosted.sweep.label(me.run, base),
+        false => "$base-${me.run}",
+    }
+}
+
+/// `base`'s full name for this run, for `owner` (`Api::qualified`).
+pub fn Suite.named(me: Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, base: str) -> str needs { e2e.All } fails { base.Oops } {
+    api.qualified(owner, me.name(base))?
+}

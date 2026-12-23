@@ -1,0 +1,86 @@
+namespace fragment.core.connectors
+
+/// Goal: a connector's conversation is never paused by its pace (the
+/// SimpleX door spike: 100 messages each way tripped the breaker on
+/// `intake`, then `mirror`, and the connector said nothing until its
+/// owner unpaused it; Telegram's the same past 120 messages an hour).
+/// Valid: an app's operation trips at its hourly count, not before.
+/// Invalid: a connector's, however many.
+test "a connectors triggers never trip the hourly breaker" {
+    let cap = fragment.proto.limits.TRIGGERED_RUNS_PER_HOUR
+    assert !trips_hourly_breaker(cap - 1, false) // within its count
+    assert trips_hourly_breaker(cap, false) // an app's, at its count
+    for n in [cap, cap * 10, u64.MAX] {
+        assert !trips_hourly_breaker(n, true) // a connector's, at {n}
+    }
+}
+
+/// Goal: the default is today's SimpleX relay, Telegram and Slack; `[]` allows
+/// nothing but an unlink; an id the policy lacks is refused; bad ids are
+/// refused.
+test "the default is simplex and an empty policy allows only unlink" {
+    let p = Policy.default()
+    assert p.targets().len() == fragment.core.relay.HOSTS.len()
+    assert p.targets().all({ t => t.port == fragment.core.relay.PORT })
+    let none = Policy.parse("[]")?
+    for a in [Action.Link, Action.Redeem, Action.Check, Action.Relay] {
+        assert (try p.authorize("npub1paul", "juniper--abcd", "simplex", a)).is_ok() // {a:?}
+        assert (try p.authorize("npub1paul", "juniper--abcd", "telegram", a)).is_ok() // {a:?}
+        assert (try p.authorize("npub1paul", "juniper--abcd", "slack", a)).is_ok() // {a:?}
+        assert (try none.authorize("npub1paul", "juniper--abcd", "simplex", a)).is_err() // {a:?}
+        assert (try p.authorize("npub1paul", "juniper--abcd", "signal", a)).is_err() // {a:?}
+    }
+    assert (try none.authorize("npub1paul", "juniper--abcd", "simplex", Action.Unlink)).is_ok()
+    assert (try p.authorize("", "juniper--abcd", "simplex", Action.Link)).is_err()
+    assert (try p.authorize("npub1paul", "../x", "simplex", Action.Link)).is_err()
+    assert (try none.authorize("npub1paul", "juniper--abcd", "../x", Action.Unlink)).is_err()
+    assert (try Policy.parse(r#"[{"id":"telegram"}]"#)).is_ok() // a hosted connector needs no relay
+    for id in ["", "../simplex", "SimpleX", "-a", "a-", "a--b", "a_b", "1a", std.text.repeat("a", 33)] {
+        assert !id_ok(id) // {id:?}
+    }
+    for id in ["simplex", "telegram", "other-2", std.text.repeat("a", 32)] {
+        assert id_ok(id) // {id:?}
+    }
+}
+
+/// Goal: Settings offers a messenger only where a person could set it
+/// up: allowed by the policy, and SimpleX's only with doors to run it.
+/// Valid: the default with doors, all three; a policy of some, those.
+/// Invalid: SimpleX without doors, and an id no template has (a
+/// relay's alone), are never offered. Replay: asked again, the same.
+test "only what a person could set up is offered" {
+    let templates = ["simplex", "telegram", "slack"]
+    for _ in 0..2 {
+        assert Policy.default().offered(templates, true) == ["simplex", "telegram", "slack"]
+        assert Policy.default().offered(templates, false) == ["telegram", "slack"] // no doors, no SimpleX
+        let some = Policy.parse(r#"[{"id":"slack"},{"id":"simplex"},{"id":"other-2"}]"#)?
+        assert some.offered(templates, true) == ["simplex", "slack"] // in the templates' order, a relay's own id never
+        assert some.offered(templates, false) == ["slack"]
+        assert Policy.parse("[]")?.offered(templates, true).is_empty() // none allowed, none offered
+    }
+}
+
+/// Of the port's own: a policy that is no JSON is told in words, not as
+/// the reader's own struct.
+test "a policy that does not read says why" {
+    let why = "${base.refusal((try Policy.parse(r#"[{"id":7}]"#)))}"
+    assert why == "invalid type: integer `7`, expected a string at line 1 column 8"
+}
+
+/// Goal: a policy names exact public DNS targets only, each once.
+test "targets are exact public names" {
+    for host in ["*.example.com", "example.com.", "127.0.0.1", "8.8.8.8", "010.010.010.010", "10.0.0.1", "api.internal", "localhost", "host.local", "[::1]", "example.com:443", "Example.com"] {
+        let v = js.list([js.obj([("id", js.text("test")), ("relayTargets", js.list([js.obj([("host", shape.of(host)), ("port", shape.of(443i64))])]))])])
+        assert (try Policy.parse(v.encode())).is_err() // {host}
+    }
+    for bad in [
+        r#"[{"id":"a","relayTargets":[{"host":"x.example.com","port":0}]}]"#,
+        r#"[{"id":"a","relayTargets":[{"host":"x.example.com","port":443},{"host":"x.example.com","port":443}]}]"#,
+        r#"[{"id":"a"},{"id":"a"}]"#,
+        r#"[{"id":"a","extra":1}]"#,
+    ] {
+        assert (try Policy.parse(bad)).is_err() // {bad}
+    }
+    let many = seq.range(0, CONNECTORS_MAX + 1).map({ i => js.obj([("id", shape.of("c$i"))]) })
+    assert (try Policy.parse(js.list(many).encode())).is_err()
+}

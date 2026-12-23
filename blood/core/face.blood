@@ -1,0 +1,199 @@
+/// An identity's face: what a page shows it by. A fragment's title and an
+/// agent's role are its own, kept by its cell and set through its face
+/// route; an agent's picture is its `avatar.png` at main, which the cell
+/// reads as main moves (docs/api.md, "An agent's name and picture"). A
+/// person's picture is the registry's. Both pictures are served at
+/// `/api/identities/<npub>/picture` and take the same images.
+namespace fragment.core.face
+
+/// Where an agent fragment keeps its picture: one path, whatever the
+/// image's type, which its bytes tell.
+pub const AGENT_PICTURE: str = "avatar.png"
+
+/// A picture's type from its first bytes (a request's content-type and a
+/// path's extension are not trusted).
+pub fn picture_type(bytes: [u8]) -> Option<str> {
+    if bytes.starts_with([0x89, 'P', 'N', 'G']) {
+        .Some("image/png")
+    } else if bytes.starts_with([0xFF, 0xD8, 0xFF]) {
+        .Some("image/jpeg")
+    } else if bytes.starts_with(['G', 'I', 'F', '8']) {
+        .Some("image/gif")
+    } else if bytes.starts_with(['R', 'I', 'F', 'F']) && bytes.len() >= 12 && bytes[8..].starts_with(['W', 'E', 'B', 'P']) {
+        .Some("image/webp")
+    } else {
+        .None
+    }
+}
+
+/// Why a picture is refused.
+@derive(Copy, Eq)
+pub enum Refused {
+    /// Its bytes, past `limits::PICTURE_MAX_BYTES`.
+    TooLarge(u64),
+    NotAnImage,
+}
+
+/// What its maker is told, `what` naming it (`avatar.png`).
+pub fn Refused.message(move me: Refused, what: str) -> str {
+    match me {
+        .TooLarge(size) => "$what is $size bytes; a picture is at most ${fragment.proto.limits.PICTURE_MAX_BYTES} (256 KiB): make it smaller (512×512 or less)",
+        .NotAnImage => "$what is not a picture: a picture is a PNG, JPEG, WebP or GIF",
+    }
+}
+
+/// A picture's type, or why it is refused: at most
+/// `limits::PICTURE_MAX_BYTES`, and a PNG, JPEG, WebP or GIF by its bytes.
+pub fn check_picture(bytes: [u8]) -> str fails { Refused } {
+    if bytes.len() > fragment.proto.limits.PICTURE_MAX_BYTES {
+        fail Refused.TooLarge(bytes.len())
+    }
+    picture_type(bytes) ?? fail Refused.NotAnImage
+}
+
+/// An agent's name as its face keeps it: its title, trimmed, when it says
+/// anything; none when it says nothing (no title, or only spaces), so every
+/// reader falls back to the label alike, and none shows a blank.
+pub fn title(title: Option<str>) -> Option<str> {
+    let .Some(t) = title else { return .None }
+    let t = base.trim(t)
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+/// An agent's role as its face keeps it, as its title is: trimmed when
+/// it says anything, else none, so no reader shows a blank tag.
+pub fn role(role: Option<str>) -> Option<str> {
+    fragment.core.face.title(role)
+}
+
+/// A change to a fragment's face, as its route takes it (`PUT
+/// /api/f/{name}/face`): a title, trimmed, of 1 to `TITLE_MAX_CHARS`
+/// characters; a role, an agent's alone, trimmed, of at most
+/// `ROLE_MAX_CHARS`, none when it says nothing. What each becomes (the
+/// outer `None`: not asked), or why it is refused.
+pub fn change(title: Option<str>, role: Option<str>, agent: bool) -> (Option<str>, Option<Option<str>>) fails { base.Oops } {
+    let title: Option<str> = match title {
+        .Some(t) => {
+            let t = base.trim(t)
+            if t.is_empty() || std.text.char_count(t) > fragment.proto.limits.TITLE_MAX_CHARS {
+                fail base.oops("a title is 1 to ${fragment.proto.limits.TITLE_MAX_CHARS} characters")
+            }
+            .Some(t)
+        }
+        .None => .None,
+    }
+    let role: Option<Option<str>> = match role {
+        .Some(_) if !agent => fail base.oops("a role is an agent's alone"),
+        .Some(r) => {
+            let r = base.trim(r)
+            if std.text.char_count(r) > fragment.proto.limits.ROLE_MAX_CHARS {
+                fail base.oops("a role is at most ${fragment.proto.limits.ROLE_MAX_CHARS} characters")
+            }
+            .Some(fragment.core.face.role(.Some(r)))
+        }
+        .None => .None,
+    }
+    if title.is_none() && role.is_none() {
+        fail base.oops("name its title, its role, or both")
+    }
+    (title, role)
+}
+
+/// What an agent is called in the platform's own words (the CLI's, and any
+/// fragment's Open Graph title, `site::inject_og`, which its page reads):
+/// its name (`title`), else its fragment's label, which `@mentions` it.
+/// Never a word it was not given ("Agent").
+pub fn agent_name(title: Option<str>, name: str) -> str {
+    if fragment.core.face.title(title) is .Some(named) { return named }
+    match fragment.proto.split_fragment_name(name) {
+        .Some((label, _)) => label,
+        .None => name.clone(),
+    }
+}
+
+/// An agent's job (`SOUL.md`) a rename rewrites, at most: bigger, or
+/// bigger once rewritten, and it is left as it is (a job is a few lines).
+pub const JOB_RENAME_MAX_BYTES: u64 = 64 * 1024
+/// Where an agent's job lives in its fragment.
+pub const JOB: str = "SOUL.md"
+
+/// The name the shell's first job gave its agent, from 2026-10-03 until
+/// 2026-10-16, when a job stopped naming its agent: "You are <name>,
+/// <owner>'s default agent: …" on its first line (the owner an email or a
+/// username, with no ", "). None for any other first line: a name is read
+/// only where that template wrote it, never guessed.
+pub fn job_first_name(job: str) -> Option<str> {
+    let line = (try job.lines().get_cloned(0)?.strip_prefix("You are ")).ok()?
+    let said = line[..(try line.find("'s default agent: ")).ok()?]
+    let name = said[..(try said.rfind(", ")).ok()?]
+    if !base.trim(name).is_empty() && std.text.char_count(name) <= fragment.proto.limits.TITLE_MAX_CHARS { .Some(name.clone()) } else { .None }
+}
+
+/// Whether a character touching a mention makes it a part of a word.
+priv fn word(c: Option<std.text.Char>) -> bool {
+    c is .Some(x) && (std.text.is_alphanumeric(x) || x == '_')
+}
+
+/// The character `s` begins with.
+priv fn first_char(s: str) -> Option<std.text.Char> {
+    if s.is_empty() { .None } else { .Some(std.text.decode_char(s, 0).c) }
+}
+
+/// The character `s` ends with.
+priv fn last_char(s: str) -> Option<std.text.Char> {
+    if s.is_empty() { .None } else { .Some(std.text.decode_char(s, s.floor_char_boundary(s.len() - 1)).c) }
+}
+
+/// Whether `job` says `o` at `at`, as a whole word.
+priv fn whole(job: str, at: u64, o: str) -> bool {
+    job[at..].starts_with(o) && !word(last_char(job[..at])) && !word(first_char(job[at + o.len()..]))
+}
+
+/// An agent's job as its owner's rename leaves it (the shell's Rename and
+/// `fragment agent --name`, a commit beside the rename; docs/api.md, "An agent's
+/// name and picture"): each whole-word mention of one of `olds`
+/// (case and all; a mention is whole when no letter, digit or `_` touches
+/// it) said as `name` instead, in one pass, the longest old name first;
+/// where `name` stands already (an old one may begin it), it is kept.
+/// None when there is nothing to rewrite: no old name but `name` itself,
+/// none mentioned, or a job past `JOB_RENAME_MAX_BYTES` before or after.
+/// So asking again, with the name it has now, changes nothing.
+pub fn job_renamed(job: str, olds: [str], name: str) -> Option<str> {
+    let name = base.trim(name)
+    let olds: Vec<str> = seq.map(olds, { o => base.trim(o) }).filter({ o => !o.is_empty() && o != name })
+    if name.is_empty() || olds.is_empty() || job.len() > JOB_RENAME_MAX_BYTES {
+        return .None
+    }
+    let (out, at, changed) = ("", 0u64, false)
+    // bounded by the job: each pass takes at least one char of it
+    while at < job.len() {
+        // the longest whole mention here (its length); the new name where it
+        // stands already (an old one may begin it) is kept as it is
+        let old: Option<u64> = .None
+        for o in olds {
+            if whole(job, at, o) && !(old is .Some(n) && n > o.len()) { old = .Some(o.len()) }
+        }
+        if !(old is .Some(n) && n >= name.len()) && whole(job, at, name) {
+            out.push(name)
+            at += name.len()
+        } else if old is .Some(n) {
+            out.push(name)
+            at += n
+            changed = true
+        } else {
+            let c = std.text.decode_char(job, at)
+            out.push_char(c.c)
+            at += c.len
+        }
+    }
+    if changed && out.len() <= JOB_RENAME_MAX_BYTES { .Some(out) } else { .None }
+}
+
+/// Where an identity's picture is served, on the platform's origin: its
+/// address names the picture's SHA-256 (its first 12 digits), so a new
+/// picture is a new address.
+pub fn picture_path(identity: str, sha256: str) -> str {
+    assert sha256.len() >= 12 && sha256.is_char_boundary(12) // a picture is named by its SHA-256
+    "/api/identities/$identity/picture?v=${sha256[..12]}"
+}
+

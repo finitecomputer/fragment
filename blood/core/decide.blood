@@ -1,0 +1,724 @@
+/// Typed decisions (docs/api.md, Decisions): a job's `ai.decide` step and
+/// an agent's `POST /api/models/v1/decide`, on Workers AI's Clef family.
+/// Fragment's names are its own: the provider's System One wire says
+/// `state` for `input`, `noul` for `predicate` and `criteria` for
+/// `options` and `levels`, and apps never see those.
+///
+/// The models (developers.cloudflare.com/workers-ai/models/clef,
+/// clef-flash and clef-omni, their schemas and the pricing page, read
+/// 2026-10-14): `clef-flash` (the default, a 24,576-token context, $0.038
+/// per million input tokens), `clef` (65,536 tokens, $0.24) and
+/// `clef-omni` (64,000 tokens, $0.15). All three read images (PNG, JPEG,
+/// WebP); only clef-omni hears audio (WAV, MP3) and watches video (MP4,
+/// WebM). Media is billed as input tokens, and output never: a call's cost
+/// is its reported `usage.input_tokens` at its model's input price.
+///
+/// The bound on a call's input is its model's context window. Clef scores
+/// every question in one pass over one context: "Media tokens count toward
+/// the model's context window, together with the questions. If they exceed
+/// the context window, the request fails. Otherwise, the text `state` is
+/// truncated to fit the remaining space." So no call's input passes it. A
+/// call is charged after its answer at the usage it reported (past the
+/// window too: the ledger prices what happened), and one missing is
+/// charged nothing, said aloud (decision 62).
+///
+/// Media is a fragment's own blob by its SHA-256 (`{sha256, type}`, as
+/// `fragment.blob(file)` and a chat's attachments name one), which the
+/// cell reads, or bytes inline (`{data}`, a base64 `data:` URL). A job's
+/// inline media is small (its args travel with the run); an agent's media
+/// is all inline (it has no fragment's blob store), bounded by its route's
+/// body. Every limit is checked before anything is sent.
+///
+/// The request is read by hand from its JSON (`bound`), not derived: each
+/// way it is wrong is a refusal of its own, and the cell's Wasm carries no
+/// deserializer per shape (xtask's `CELL_WASM_MAX_BYTES`).
+namespace fragment.core.decide
+
+/// The family, by the name a request gives it (`model`).
+@derive(Copy, Eq)
+pub enum Model {
+    ClefFlash,
+    Clef,
+    ClefOmni,
+}
+
+pub const MODELS: [Model; 3] = [Model.ClefFlash, Model.Clef, Model.ClefOmni]
+/// What a request naming no model runs: the cheapest, for the many small
+/// decisions an app or an agent makes.
+pub const DEFAULT_MODEL: Model = Model.ClefFlash
+
+/// The name a request gives it, and its System One selector (`model`).
+pub fn Model.name(move me: Model) -> str {
+    match me {
+        .ClefFlash => "clef-flash",
+        .Clef => "clef",
+        .ClefOmni => "clef-omni",
+    }
+}
+
+/// Its Workers AI catalog id: the price book's row, and the route's path.
+pub fn Model.id(move me: Model) -> str {
+    match me {
+        .ClefFlash => "@cf/cloudflare/clef-flash",
+        .Clef => "@cf/cloudflare/clef",
+        .ClefOmni => "@cf/cloudflare/clef-omni",
+    }
+}
+
+pub fn Model.named(name: str) -> Option<Model> {
+    seq.find(MODELS, { m => m.name() == name })
+}
+
+pub fn Model.of_id(id: str) -> Option<Model> {
+    seq.find(MODELS, { m => m.id() == id })
+}
+
+/// Its context window, in tokens: the most one call's input counts
+/// (the module's doc).
+pub fn Model.context_tokens(move me: Model) -> u64 {
+    match me {
+        .ClefFlash => 24_576,
+        .Clef => 65_536,
+        .ClefOmni => 64_000,
+    }
+}
+
+/// Its list price, micro-dollars per million input tokens (the price
+/// book's rows: crate::price::DEFAULT_MODELS).
+pub fn Model.input_price(move me: Model) -> i64 {
+    match me {
+        .ClefFlash => 38_000,
+        .Clef => 240_000,
+        .ClefOmni => 150_000,
+    }
+}
+
+/// Whether it reads media of `kind`: images all, audio and video
+/// clef-omni alone.
+pub fn Model.takes(move me: Model, kind: Kind) -> bool {
+    kind == Kind.Image || me == Model.ClefOmni
+}
+
+/// The most bytes a request's input and questions encode to, without
+/// its media: under its context (a byte-level token is at least a
+/// byte), with room left for media and the model's own framing.
+pub fn Model.request_max_bytes(move me: Model) -> u64 {
+    match me {
+        .ClefFlash => 16 * 1024,
+        .Clef | .ClefOmni => 48 * 1024,
+    }
+}
+
+priv const HOLDS_1: () = {
+    let i = 0
+    while i < MODELS.len() {
+        let m = MODELS[i]
+        assert m.request_max_bytes() < m.context_tokens() // a request's text leaves room in its model's context
+        i += 1
+    }
+}
+
+/// A media item's kind, as Clef's input takes it (`images`, `audio`, `videos`).
+@derive(Copy, Eq)
+pub enum Kind {
+    Image,
+    Audio,
+    Video,
+}
+
+pub fn Kind.as_str(move me: Kind) -> str {
+    match me {
+        .Image => "image",
+        .Audio => "audio",
+        .Video => "video",
+    }
+}
+
+/// One item's most bytes (decoded): Clef's own for an image (4 MiB)
+/// and audio (8 MiB); for a video ours, under Clef's 16 MiB, so that
+/// every item at its most fits `MEDIA_TOTAL_MAX_BYTES`.
+pub fn Kind.max_bytes(move me: Kind) -> u64 {
+    match me {
+        .Image => 4 * MIB,
+        .Audio | .Video => 8 * MIB,
+    }
+}
+
+/// The field of Clef's input that carries it.
+priv fn Kind.field(move me: Kind) -> str {
+    match me {
+        .Image => "images",
+        .Audio => "audio",
+        .Video => "videos",
+    }
+}
+
+priv const MIB: u64 = 1024 * 1024
+pub const QUESTIONS_MAX: u64 = 64
+pub const ID_MAX_BYTES: u64 = 100
+pub const OPTIONS_MAX: u64 = 255
+pub const LEVELS_MAX: u64 = 10
+/// Media items in one decision, and videos among them (Clef's: at most 4
+/// images, 4 audio clips, 2 videos).
+pub const MEDIA_MAX: u64 = 4
+pub const VIDEOS_MAX: u64 = 2
+/// All of one decision's media, decoded. Its base64 and the request's
+/// text stay under Clef's 13 MiB request body, and a step's or a route's
+/// copies of it well under a Worker's 128 MB.
+pub const MEDIA_TOTAL_MAX_BYTES: u64 = 8 * MIB
+/// A job's inline media, all of it, as its `data:` URLs' bytes: a run's
+/// step args travel with it (the Workflow), so large media is a blob.
+pub const JOB_INLINE_MAX_BYTES: u64 = 256 * 1024
+/// Clef's whole request body (its schema's `images` description).
+pub const CLEF_BODY_MAX_BYTES: u64 = 13 * MIB
+// a decision's media as base64, with its text and Clef's framing, fits Clef's request body
+priv const HOLDS_2: () = { assert nums.div_ceil(MEDIA_TOTAL_MAX_BYTES, 3) * 4 + 48 * 1024 + 4096 < CLEF_BODY_MAX_BYTES }
+priv const HOLDS_3: () = { assert Kind.Image.max_bytes() <= MEDIA_TOTAL_MAX_BYTES && Kind.Video.max_bytes() <= MEDIA_TOTAL_MAX_BYTES }
+
+/// The media types it takes, each the type sent to Clef and its kind.
+priv const TYPES: [(str, Kind); 7] = [
+    ("image/png", Kind.Image),
+    ("image/jpeg", Kind.Image),
+    ("image/webp", Kind.Image),
+    ("audio/wav", Kind.Audio),
+    ("audio/mpeg", Kind.Audio),
+    ("video/mp4", Kind.Video),
+    ("video/webm", Kind.Video),
+]
+/// The other names a browser or an SDK gives the same type, each beside
+/// the type sent.
+priv const ALIASES: [(str, str); 3] = [("audio/x-wav", "audio/wav"), ("audio/wave", "audio/wav"), ("audio/mp3", "audio/mpeg")]
+
+/// A type it takes, as sent, and its kind; parameters dropped, any case.
+pub fn media_type(declared: str) -> Option<(str, Kind)> {
+    let bare = match base.split_once(declared, ";") {
+        .Some((head, _)) => head,
+        .None => declared.clone(),
+    }
+    let essence = std.text.ascii_lower_str(base.trim(bare))
+    let sent = match seq.find(ALIASES, { pair => pair.0 == essence }) {
+        .Some((_, t)) => t,
+        .None => essence,
+    }
+    seq.find(TYPES, { pair => pair.0 == sent })
+}
+
+/// The keys a request takes; any other is refused.
+priv const REQUEST_KEYS: [str; 4] = ["model", "input", "questions", "media"]
+/// The keys a media item takes: a blob's hash and type, or inline data;
+/// `size` and `name` are what `fragment.blob(file)` and a chat's
+/// attachments carry beside a blob's, so an attachment passes as it is,
+/// neither read.
+priv const MEDIA_KEYS: [str; 5] = ["sha256", "type", "data", "size", "name"]
+
+/// Who asks: a job's step (its media blobs of its fragment, or small and
+/// inline), or an agent on the model route (all inline).
+@derive(Copy, Eq)
+pub enum Asker {
+    Job,
+    Agent,
+}
+
+/// Why a decision is refused before anything is sent.
+@derive(Copy, Eq)
+pub enum Refusal {
+    /// Not an object of `REQUEST_KEYS`.
+    Request,
+    Model,
+    Input,
+    Questions,
+    Name,
+    /// A question that is none of the three shapes.
+    Question,
+    Instructions,
+    Options,
+    Levels,
+    TooLarge(Model),
+    /// A list of media that is no list, or an item that is neither
+    /// `{sha256, type}` nor `{data}`.
+    MediaItem,
+    /// A type it does not take (`TYPES`).
+    MediaType,
+    /// Audio or video for a model that does not take it.
+    MediaModel(Kind, Model),
+    /// More than `MEDIA_MAX` items, or `VIDEOS_MAX` videos.
+    MediaCount,
+    /// An item past its kind's bytes.
+    ItemTooLarge(Kind),
+    /// All the media past `MEDIA_TOTAL_MAX_BYTES`.
+    MediaTooLarge,
+    /// A job's inline media past `JOB_INLINE_MAX_BYTES`.
+    InlineTooLarge,
+    /// A blob on the model route: an agent sends its media inline.
+    BlobOnRoute,
+    /// A blob its fragment does not hold (the cell's to find).
+    BlobMissing,
+}
+
+/// Said whole, its limits written out (a test holds each to its const).
+pub fn Refusal.message(move me: Refusal) -> str {
+    match me {
+        .Request => "ai.decide takes {model?, input, questions, media?} and nothing else",
+        .Model => "ai.decide's model is one of clef-flash, clef, clef-omni (clef-flash unless named)",
+        .Input => "ai.decide's input is nonempty text, an object or an array",
+        .Questions => "ai.decide takes 1 to 64 questions",
+        .Name => "ai.decide's question ids are 1 to 100 ASCII letters, digits, '_', '.' or '-'",
+        .Question => "ai.decide's question is {type: \"choice\", instructions, options}, {type: \"predicate\", instructions} or {type: \"score\", instructions, levels}",
+        .Instructions => "ai.decide's instructions are nonempty text",
+        .Options => "ai.decide's choice has 2 to 255 nonempty option ids, at most 100 bytes each, with nonempty descriptions",
+        .Levels => "ai.decide's score has 2 to 10 nonempty level descriptions",
+        .TooLarge(.ClefFlash) => "ai.decide's input and questions encode to at most 16384 bytes on clef-flash (49152 on clef and clef-omni)",
+        .TooLarge(_) => "ai.decide's input and questions encode to at most 49152 bytes on clef and clef-omni",
+        .MediaItem => "ai.decide's media is a list of blobs, {sha256, type}, or inline items, {data: a base64 data: URL}",
+        .MediaType => "ai.decide's media is one of image/png, image/jpeg, image/webp, audio/wav, audio/mpeg, video/mp4, video/webm",
+        .MediaModel { .. } => "ai.decide's audio and video are heard and watched by clef-omni alone",
+        .MediaCount => "ai.decide takes at most 4 media items, 2 of them videos",
+        .ItemTooLarge(.Image) => "ai.decide's image is at most 4 MiB",
+        .ItemTooLarge(.Audio) => "ai.decide's audio is at most 8 MiB",
+        .ItemTooLarge(.Video) => "ai.decide's video is at most 8 MiB",
+        .MediaTooLarge => "ai.decide's media is at most 8 MiB together",
+        .InlineTooLarge => "a job's inline media is at most 256 KiB together: upload larger media as a blob (fragment.blob(file)) and name its sha256",
+        .BlobOnRoute => "an agent's decision carries its media inline, {data: a base64 data: URL}: the route reads no fragment's blobs",
+        .BlobMissing => "ai.decide's media names a blob this fragment does not hold: upload it first (fragment.blob(file))",
+    }
+}
+
+/// Why a paid answer is none the platform passes on.
+@derive(Copy, Eq)
+pub enum AnswerFault {
+    Shape,
+    Questions,
+    Type,
+    Probability,
+    Choice,
+    Score,
+}
+
+pub fn AnswerFault.message(move me: AnswerFault) -> str {
+    match me {
+        .Shape => "ai.decide's model returned an invalid JSON answer",
+        .Questions => "ai.decide's model returned an invalid question set",
+        .Type => "ai.decide's model returned an invalid answer type",
+        .Probability => "ai.decide's model returned an invalid probability distribution",
+        .Choice => "ai.decide's model returned an invalid choice",
+        .Score => "ai.decide's model returned an invalid score",
+    }
+}
+
+/// Where an item's bytes are.
+@derive(Eq)
+pub enum Bytes {
+    /// A blob of the asking fragment, by its SHA-256: the cell reads it.
+    Blob(str),
+    /// Inline: its base64, checked, and its decoded size.
+    Inline { base64: str, size: u64 },
+}
+
+/// One item, checked: its kind, the type Clef is sent, and its bytes.
+@derive(Eq)
+pub struct Item {
+    pub kind: Kind,
+    pub media_type: str,
+    pub bytes: Bytes,
+}
+
+/// What a question asked, to check its answer by.
+@derive(Eq)
+priv enum Asked {
+    /// The option ids, in the order the wire lists them.
+    Choice(Vec<str>),
+    Predicate,
+    /// The levels, as asked: an answer names them back.
+    Score(std.json.Value),
+}
+
+/// A decision, checked: the model, its wire input less media, what it
+/// asked, and its media.
+@derive(Eq)
+pub struct DecisionCall {
+    pub model: Model,
+    /// System One's input without `images`, `audio` or `videos`.
+    priv wire: std.json.Value,
+    priv asked: Vec<(str, Asked)>,
+    pub media: Vec<Item>,
+}
+
+priv fn nonempty(v: std.json.Value) -> bool {
+    (v.as_str() is .Some(s) && !base.trim(s).is_empty())
+}
+
+priv fn valid_id(id: str) -> bool {
+    ((id.len()) >= 1 && (id.len()) <= ID_MAX_BYTES) && base.bytes(id).all({ b => std.text.is_ascii_alnum(b) || seq.has(b"_.-", b) })
+}
+
+/// Whether it is an object that holds only `keys`.
+priv fn only(o: std.json.Value, keys: [str]) -> bool {
+    match o {
+        .Object { keys: held, .. } => {
+            for i in 0..held.len() {
+                if !seq.has(keys, held[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// One question, checked: its System One wire and what it asked.
+priv fn question(q: std.json.Value) -> (std.json.Value, Asked) fails { Refusal } {
+    let o = (js.object(q) ?? fail Refusal.Question)
+    let asks = js.at(q, "type")
+    let (kind, list) = match asks.as_str() {
+        .Some("choice") => ("choice", "options"),
+        .Some("predicate") => ("noul", ""),
+        .Some("score") => ("score", "levels"),
+        _ => fail Refusal.Question,
+    }
+    let taken = if list.is_empty() { 2u64 } else { 3u64 }
+    let keys = ["type", "instructions", list.clone()]
+    if !only(q, keys[..taken]) || !o.contains("instructions") || (!list.is_empty() && !o.contains(list)) {
+        fail Refusal.Question
+    }
+    let instructions = js.at(q, "instructions")
+    if !nonempty(instructions) {
+        fail Refusal.Instructions
+    }
+    let asked = match kind {
+        "choice" => {
+            let options = (js.object(js.at(q, "options")) ?? fail Refusal.Options)
+            let valid = ((options.len()) >= 2 && (options.len()) <= OPTIONS_MAX) && options.entries_view().all({ pair => !base.trim(pair.0).is_empty() && pair.0.len() <= ID_MAX_BYTES && nonempty(pair.1) })
+            if !valid {
+                fail Refusal.Options
+            }
+            Asked.Choice(options.keys())
+        }
+        "score" => {
+            let levels = (js.array(js.at(q, "levels")) ?? fail Refusal.Levels)
+            if !((levels.len()) >= 2 && (levels.len()) <= LEVELS_MAX) || !levels.all({ v => nonempty(v) }) {
+                fail Refusal.Levels
+            }
+            Asked.Score(js.at(q, "levels"))
+        }
+        _ => Asked.Predicate,
+    }
+    let wire = js.obj([("type", js.text(kind)), ("instructions", instructions)])
+    if !list.is_empty() {
+        js.put(mut wire, "criteria", js.at(q, list))
+    }
+    (wire, asked)
+}
+
+/// An inline item's type, kind and base64, from its `data:` URL.
+priv fn inline(url: str) -> (str, Kind, str) fails { Refusal } {
+    let (head, b64) = (base.split_once(url, ",") ?? fail Refusal.MediaItem)
+    let declared = (typed(head) ?? fail Refusal.MediaItem)
+    let (t, kind) = (media_type(declared) ?? fail Refusal.MediaType)
+    (t, kind, b64)
+}
+
+/// The type a `data:` URL's head declares, when its data is base64.
+priv fn typed(head: str) -> Option<str> {
+    let rest = (try head.strip_prefix("data:")).ok()?
+    let t = (try rest.strip_suffix(";base64")).ok()?
+    .Some(t.clone())
+}
+
+/// The decoded size of standard, padded base64, or `None` when it is none
+/// (checked without decoding it: no copy of the media).
+priv fn decoded_size(b64: str) -> Option<u64> {
+    let b = base.bytes(b64)
+    if b.is_empty() || !(b.len() % 4 == 0) {
+        return .None
+    }
+    let pad = 0u64
+    while pad < b.len() && b[b.len() - 1 - pad] == '=' {
+        pad += 1
+    }
+    if pad <= 2 && b[..b.len() - pad].all({ c => std.text.is_ascii_alnum(c) || c == '+' || c == '/' }) {
+        .Some(b.len() / 4 * 3 - pad)
+    } else {
+        .None
+    }
+}
+
+/// One media item, checked as `asker` may send it.
+priv fn item(m: std.json.Value, asker: Asker) -> Item fails { Refusal } {
+    if !only(m, MEDIA_KEYS) {
+        fail Refusal.MediaItem
+    }
+    let (named, inlined) = (said(m, "sha256") || said(m, "type"), said(m, "data"))
+    if inlined && !named {
+        let url = m.get_view("data").and_then({ move v => v.as_str() }) ?? fail Refusal.MediaItem
+        let (media_type, kind, b64) = inline(url)?
+        let size = (decoded_size(b64) ?? fail Refusal.MediaItem)
+        return Item { kind, media_type, bytes: Bytes.Inline { base64: b64, size } }
+    }
+    let (sha, declared) = (js.at(m, "sha256"), js.at(m, "type"))
+    if inlined || sha.as_str().is_none() || declared.as_str().is_none() {
+        fail Refusal.MediaItem
+    }
+    if asker == Asker.Agent {
+        fail Refusal.BlobOnRoute
+    }
+    let sha = (sha.as_str().filter({ s => fragment.core.blob.valid_sha(s) }) ?? fail Refusal.MediaItem)
+    let (media_type, kind) = (media_type(declared.as_str() ?? "") ?? fail Refusal.MediaType)
+    Item { kind, media_type, bytes: Bytes.Blob(sha.clone()) }
+}
+
+/// Whether the object holds `key`, whatever its value.
+priv fn said(o: std.json.Value, key: str) -> bool {
+    o.get_view(key).is_some()
+}
+
+/// Reads and validates a request (`{model?, input, questions, media?}`)
+/// before anything is sent, and translates it to the wire. A blob's
+/// size is the cell's to read: `DecisionCall::sized` checks it.
+pub fn bound(request: std.json.Value, asker: Asker) -> DecisionCall fails { Refusal } {
+    if !only(request, REQUEST_KEYS) {
+        fail Refusal.Request
+    }
+    let model = match request.get_view("model") {
+        .None | .Some(.Null) => DEFAULT_MODEL,
+        .Some(name) => (name.as_str().and_then({ move n => Model.named(n) }) ?? fail Refusal.Model),
+    }
+    let input = js.at(request, "input")
+    let filled = match input {
+        .Str { value: s } => !base.trim(s).is_empty(),
+        .Object { keys, .. } => keys.len() > 0,
+        .List { items: a } => a.len() > 0,
+        _ => false,
+    }
+    if !filled {
+        fail Refusal.Input
+    }
+    let questions = (js.object(js.at(request, "questions")) ?? fail Refusal.Questions)
+    if !((questions.len()) >= 1 && (questions.len()) <= QUESTIONS_MAX) {
+        fail Refusal.Questions
+    }
+    let wires: Vec<(str, std.json.Value)> = []
+    let asked: Vec<(str, Asked)> = []
+    // bounded: at most QUESTIONS_MAX
+    for (id, q) in questions.entries_view() {
+        if !valid_id(id) {
+            fail Refusal.Name
+        }
+        let (wire, a) = question(q)?
+        wires.push((id.clone(), wire))
+        asked.push((id.clone(), a))
+    }
+    let wire = js.obj([("model", js.text(model.name())), ("state", input), ("questions", js.obj(wires))])
+    if wire.encode().len() > model.request_max_bytes() {
+        fail Refusal.TooLarge(model)
+    }
+    let media = items_of(request, model, asker)?
+    let call = DecisionCall { model, wire, asked, media }
+    // inline items are sized now, blobs once the cell reads theirs
+    call.sized([])?
+    assert call.asked.len() == questions.len() // each question asked once
+    call
+}
+
+/// The request's media, each item checked and the list with them.
+priv fn items_of(request: std.json.Value, model: Model, asker: Asker) -> Vec<Item> fails { Refusal } {
+    let media: Vec<Item> = []
+    let inline_bytes = 0u64
+    match request.get_view("media") {
+        .None | .Some(.Null) => {}
+        .Some(.List { items: listed }) => {
+            if listed.len() > MEDIA_MAX {
+                fail Refusal.MediaCount
+            }
+            // bounded: at most MEDIA_MAX items
+            for at in 0..listed.len() {
+                let i = item(listed[at], asker)?
+                if !model.takes(i.kind) {
+                    fail Refusal.MediaModel(i.kind, model)
+                }
+                if i.bytes is .Inline { base64: b64, .. } {
+                    inline_bytes += b64.len()
+                }
+                media.push(i)
+            }
+        }
+        .Some(_) => fail Refusal.MediaItem,
+    }
+    if media.count({ i => i.kind == Kind.Video }) > VIDEOS_MAX {
+        fail Refusal.MediaCount
+    }
+    if asker == Asker.Job && inline_bytes > JOB_INLINE_MAX_BYTES {
+        fail Refusal.InlineTooLarge
+    }
+    media
+}
+
+priv fn probability(v: std.json.Value) -> f64 fails { AnswerFault } {
+    v.as_f64().filter({ p => p.is_finite() && (p >= 0.0 && p <= 1.0) }) ?? fail AnswerFault.Probability
+}
+
+/// A complete distribution over exactly `keys`, summing to 1: each key's
+/// probability, in their order.
+priv fn distribution(v: std.json.Value, keys: [str]) -> Vec<f64> fails { AnswerFault } {
+    let values = (js.object(v).filter({ o => o.len() == keys.len() }) ?? fail AnswerFault.Probability)
+    let ps: Vec<f64> = []
+    let sum = 0.0f64
+    for k in keys {
+        let p = probability((values.get(k) ?? fail AnswerFault.Probability))?
+        sum += p
+        ps.push(p)
+    }
+    if (sum - 1.0).abs() > 0.001 {
+        fail AnswerFault.Probability
+    }
+    ps
+}
+
+/// A distribution as an answer names it: each key's probability.
+priv fn named(keys: [str], ps: [f64]) -> std.json.Value {
+    // bounded: at most OPTIONS_MAX keys
+    js.obj(seq.map(seq.zip(keys, ps), { pair => (pair.0.clone(), shape.of(pair.1)) }))
+}
+
+/// The blobs it names, in order: the cell reads their sizes, then
+/// their bytes.
+pub fn DecisionCall.blobs(me: DecisionCall) -> Vec<str> {
+    seq.filter_map(me.media, { i => match i.bytes {
+            .Blob(sha) => Option<str>.Some(sha.clone()),
+            .Inline { .. } => Option<str>.None,
+        }
+        })
+}
+
+/// Checks the blobs' sizes (in `blobs()` order, as the store holds
+/// them; none before they are read): each within its kind's, and every
+/// item's together within `MEDIA_TOTAL_MAX_BYTES`.
+pub fn DecisionCall.sized(me: DecisionCall, blob_sizes: [u64]) fails { Refusal } {
+    let read = 0u64
+    let total = 0u64
+    // bounded: at most MEDIA_MAX items
+    for item in me.media {
+        let size = match item.bytes {
+            .Inline { size, .. } => size,
+            .Blob(_) => {
+                if read == blob_sizes.len() {
+                    continue
+                }
+                read += 1
+                blob_sizes[read - 1]
+            }
+        }
+        if size > item.kind.max_bytes() {
+            fail Refusal.ItemTooLarge(item.kind)
+        }
+        total += size
+    }
+    assert read == blob_sizes.len() // a size for each blob, no more
+    if total > MEDIA_TOTAL_MAX_BYTES {
+        fail Refusal.MediaTooLarge
+    }
+}
+
+/// System One's input: the wire, and each item as a `data:` URL in its
+/// kind's field, in the order they came; `blobs` the bytes of
+/// `blobs()`, sized and in order.
+pub fn DecisionCall.input(me: DecisionCall, blobs: [Vec<u8>]) -> std.json.Value {
+    assert blobs.len() == me.blobs().len() // the bytes of each blob it names
+    let wire = me.wire.clone()
+    let read = 0u64
+    let urls: Vec<(Kind, str)> = []
+    // bounded: at most MEDIA_MAX items
+    for item in me.media {
+        let url = match item.bytes {
+            .Inline { base64: b64, .. } => "data:${item.media_type};base64,$b64",
+            .Blob(_) => {
+                read += 1
+                "data:${item.media_type};base64,${base64.encode(blobs[read - 1])}"
+            }
+        }
+        urls.push((item.kind, url))
+    }
+    for kind in [Kind.Image, Kind.Audio, Kind.Video] {
+        let field = seq.filter_map(urls, { pair => if pair.0 == kind { .Some(js.text(pair.1)) } else { .None } })
+        if !field.is_empty() {
+            js.put(mut wire, kind.field(), js.list(field))
+        }
+    }
+    wire
+}
+
+/// Its input tokens, media and questions included; output is never
+/// billed. `None` when missing or malformed: the cell charges nothing,
+/// said aloud (decision 62).
+pub fn DecisionCall.usage(me: DecisionCall, response: std.json.Value) -> Option<fragment.core.price.usage.Usage> {
+    let usage = tokens(me.model, js.at(js.at(response, "usage"), "input_tokens").as_u64()?)
+    if (try usage.validate()).is_ok() { .Some(usage) } else { .None }
+}
+
+/// Only complete, type-correct answers leave the platform: `{model,
+/// answers, usage}`, each answer in Fragment's names.
+pub fn DecisionCall.answer(me: DecisionCall, response: std.json.Value) -> std.json.Value fails { AnswerFault } {
+    let raw = (js.object(js.at(response, "answers")) ?? fail AnswerFault.Shape)
+    if raw.len() != me.asked.len() {
+        fail AnswerFault.Questions
+    }
+    let answers: Vec<(str, std.json.Value)> = []
+    // bounded: at most QUESTIONS_MAX
+    for (id, asked) in me.asked {
+        let a = (raw.get(id) ?? fail AnswerFault.Questions)
+        answers.push((id.clone(), answered(asked, a)?))
+    }
+    assert answers.len() == me.asked.len() // an answer for each question
+    js.obj([("model", js.text(me.model.id())), ("answers", js.obj(answers)), ("usage", js.at(response, "usage"))])
+}
+
+/// One question's answer, checked by what it asked, in Fragment's names.
+priv fn answered(asked: Asked, a: std.json.Value) -> std.json.Value fails { AnswerFault } {
+    let kind = match asked {
+        .Predicate => "noul",
+        .Choice(_) => "choice",
+        .Score(_) => "score",
+    }
+    if js.at(a, "type") != js.text(kind) {
+        fail AnswerFault.Type
+    }
+    match asked {
+        .Predicate => js.obj([("type", js.text("predicate")), ("probability", shape.of(probability(js.at(a, "noul"))?))]),
+        .Choice(options) => {
+            let ps = distribution(js.at(a, "probabilities"), options)?
+            let chose = js.at(a, "choice")
+            let at = (chose.as_str().and_then({ move c => options.find_index({ o => o == c }) }) ?? fail AnswerFault.Choice)
+            if ps.any({ p => p > ps[at] + 0.001 }) {
+                fail AnswerFault.Choice
+            }
+            js.obj([
+                ("type", js.text("choice")),
+                ("choice", js.text(options[at])),
+                ("probabilities", named(options, ps)),
+                ("confidence", shape.of(probability(js.at(a, "confidence"))?)),
+            ])
+        }
+        .Score(levels) => {
+            let keys: Vec<str> = seq.map(seq.range(0, js.items(levels).len()), { i => "$i" })
+            let ps = distribution(js.at(a, "probabilities"), keys)?
+            let expected = 0.0f64
+            for i in 0..ps.len() {
+                expected += i.to_f64() * ps[i]
+            }
+            let top = (keys.len() - 1).to_f64()
+            let score = (js.at(a, "score").as_f64().filter({ s => s.is_finite() && (s >= 0.0 && s <= top) && (s - expected).abs() <= 0.01 }) ?? fail AnswerFault.Score)
+            js.obj([
+                ("type", js.text("score")),
+                ("score", shape.of(score)),
+                ("levels", levels.clone()),
+                ("probabilities", named(keys, ps)),
+                ("confidence", shape.of(probability(js.at(a, "confidence"))?)),
+            ])
+        }
+    }
+}
+
+priv fn tokens(model: Model, input: u64) -> fragment.core.price.usage.Usage {
+    fragment.core.price.usage.Usage.Tokens { model: model.id(), input, cached_input: 0, cache_write: 0, output: 0 }
+}
+

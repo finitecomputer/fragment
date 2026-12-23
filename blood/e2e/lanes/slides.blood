@@ -1,0 +1,271 @@
+/// The slides template (templates/slides): a deck built with open-slide,
+/// scaffolded and deployed with the CLI as an agent does (`fragment new
+/// --template slides`, then `fragment deploy`). The template holds no build
+/// (nothing of the deck's toolchain or output rides in the CLI), so its
+/// starter deck's build is this crate's fixture (fixtures/slides-site,
+/// made by its scripts/build.mjs; its stamp is checked below), copied in
+/// as the build would write it: no npm runs here. Valid: the deck opens at its own
+/// address and at open-slide's (`/s/deck`, its presenter's view), its
+/// hashed assets are served; an editor presents live on the `present`
+/// channel and a second, anonymous page follows page by page, also in
+/// open-slide's present mode, stops following and follows again; a note
+/// left on a page reaches the other page live, and one typed while the
+/// page moves keeps the page it was started on. Invalid: a reader's post to
+/// `present` (editors and up present), and an anonymous one (sign in). With
+/// `FRAGMENT_E2E_KEEP`, the run keeps the two pages' screenshots in
+/// `slides-media/`.
+namespace fragment.e2e.lanes.slides
+
+priv const WAIT: u64 = os.secs(20)
+priv const NOTE: str = "Could this page say who follows?"
+priv const KEPT: str = "Started on page 4, sent from page 2."
+
+/// The bar's text on a page (empty before it is drawn).
+priv fn bar(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page) -> str needs { e2e.All } {
+    ((try chrome.eval(page, "document.querySelector('.sl-bar')?.innerText ?? ''")).ok().and_then({ move v => v.as_str().map({ move x => "$x" }) }) ?? std.Default.default())
+}
+
+/// Clicks the bar's button whose text starts with `label`.
+priv fn press_button(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, label: str) needs { e2e.All } fails { base.Oops } {
+    let marked = chrome.eval(
+        page,
+        "(() => { const b = [...document.querySelectorAll('.sl-bar button, .sl-panel button')].find((b) => b.innerText.startsWith(${base.quoted(label)})); if (!b) return false; b.setAttribute('data-e2e', 'press'); return true; })()",
+    )?
+    if !(marked == js.yes(true)) { fail base.oops("no button ${base.quoted(label)}: ${bar(mut chrome, page)}") }
+    chrome.click(page, "[data-e2e=press]")?
+    let _ = chrome.eval(page, "document.querySelector('[data-e2e=press]')?.removeAttribute('data-e2e')")?
+
+}
+
+/// Whether the page shows open-slide's page `p` (1 for the first).
+priv fn at_page(p: u32) -> str {
+    "new URLSearchParams(location.search).get('p') === '$p' && location.pathname === '/s/deck'"
+}
+
+/// The starter deck's build (fixtures/slides-site).
+fn fixture() -> str needs { e2e.All } {
+    paths.join(fragment.devstack.repo_root(), "crates/e2e/fixtures/slides-site")
+}
+
+priv fn copy_dir(from: str, to: str) needs { e2e.All } fails { base.Oops } {
+    files.create_dir_all(to) catch { e => fail base.oops("$e") }
+    for entry in (files.read_dir(from) catch { e => fail base.oops("$e") }) {
+        let target = paths.join(to, entry.name)
+        if entry.kind is .Dir {
+            copy_dir(entry.path, target)?
+        } else {
+            files.copy(entry.path, target) catch { e => fail base.oops("$e") }
+        }
+    }
+
+}
+
+priv fn shot(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, dir: str, name: str) needs { e2e.All } {
+    let _ = (try chrome.screenshot(page, paths.join(dir, name)))
+}
+
+// fragment.json's `immutable: ["assets/**"]`: kept for good below 1 MiB
+// (a file of 1 MiB or more, and every page, is asked about again)
+priv fn slides_kept(r: std.json.Value) -> bool {
+    (js.at(r, "cache").as_str() is .Some(c) && c.contains("immutable"))
+}
+
+priv fn slides_big(r: std.json.Value) -> bool {
+    (js.at(r, "bytes").as_u64() ?? 0) >= 1024 * 1024
+}
+
+priv fn slides_presented(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    let last = (try api.signed(owner, "GET", "/api/f/$name/channels/present", .None))
+    (last.ok().and_then({ move r => js.array(js.at(r.body, "records")).map({ move r => r.map({ r => js.at(r, "body").clone() }) }) }) ?? std.Default.default())
+}
+
+pub fn slides(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("slides", [fragment.e2e.needs.Need.Chrome]) {
+        return
+    }
+    let home = s.dir("slides-home")?
+    s.login(api, home)?
+    let owner = s.cli_keys(home) ?? fail base.oops("the CLI logged in")
+    let made = s.cli_json(api, home, ["create", s.name("slides"), "--visibility", "public", "--json"])?
+    let name = "${(js.at(made, "name").as_str() ?? "")}"
+    if !(!name.is_empty()) { fail base.oops("no deck to test: ${std.json.encode(made)}") }
+    let dir = paths.join(s.dir("slides")?, "deck")
+    let dir_s = "${dir}"
+    let out = s.cli(api, home, ["new", dir_s.clone(), "--template", "slides"])?
+    s.ok(
+        "fragment new scaffolds the slides template: the deck, its pins and lockfile, its build script, and no build",
+        out.status.success()
+            && files.is_file(paths.join(dir, "slides/deck/index.tsx"))
+            && files.is_file(paths.join(dir, "package-lock.json"))
+            && files.is_file(paths.join(dir, "scripts/build.mjs"))
+            && ((try files.read_to_string(paths.join(dir, "site/index.html"))) is .Ok(p) && p.contains("isn't built yet"))
+            && !files.exists(paths.join(dir, "site/build.json")),
+        std.text.from_utf8_lossy(out.stderr),
+    )
+    // the build, as scripts/build.mjs writes it
+    files.remove_dir_all(paths.join(dir, "site")) catch { e => fail base.oops("$e") }
+    copy_dir(fixture(), paths.join(dir, "site"))?
+    let out = s.cli(api, home, ["deploy", name.clone(), "--dir", dir_s])?
+    s.ok("it deploys as it is", out.status.success(), std.text.from_utf8_lossy(out.stderr))
+    let st = api.status(owner, name)?
+    let ops: Vec<str> = (js.object(js.at(js.at(st.body, "code"), "operations")).map({ move o => o.keys() }) ?? [])
+    s.ok("its code installs the notes' operations", js.at(js.at(st.body, "code"), "error").is_null() && ops == ["annotate", "notes", "remove_note", "resolve"], js.at(st.body, "code"))
+
+    // the deck at every address a site has for it, and its assets
+    let root = api.page(name, "", .None)?
+    let deep = api.page(name, "s/deck", .None)?
+    let presenter = api.page(name, "s/deck/presenter", .None)?
+    s.ok(
+        "the deck's page is served at /, at /s/deck and at its presenter's view, with the live layer",
+        [root.clone(), deep.clone(), presenter.clone()].all({ r => r.status == 200 && r.text.contains("/slides-route.js") && r.text.contains("/slides-live.js") }),
+        "$root / $deep / $presenter",
+    )
+    let assets: Vec<str> = []
+    let from = 0u64
+    // bounded by the page: each round starts past the last
+    while (try std.text.find_from(root.text, "/assets/", from)) is .Ok(at) {
+        let rest = "${root.text[at + 1..]}"
+        assets.push(base.split_once(rest, "\"").map({ move cut => cut.0 }) ?? rest)
+        from = at + "/assets/".len()
+    }
+    let served: Vec<std.json.Value> = []
+    for a in assets {
+        let r = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, a), ..fragment.e2e.api.Call.default() })?
+        served.push(js.obj([
+            ("path", js.of(a)),
+            ("status", js.of(r.status)),
+            ("type", js.of(r.header("content-type"))),
+            ("bytes", js.of(r.bytes.len())),
+            ("cache", js.of(r.header("cache-control"))),
+        ]))
+    }
+    s.ok(
+        "the page's own hashed assets are served, the 1.4 MB app among them",
+        assets.len() >= 3 && served.all({ r => js.at(r, "status") == js.of(200i64) }) && served.any({ r => (js.at(r, "bytes").as_u64() ?? 0) > 1024 * 1024 }),
+        js.of(served),
+    )
+    s.ok(
+        "its assets under 1 MiB are kept for good, the app's 1.4 MB bundle and the page are not",
+        served.filter({ r => !slides_big(r) }).all({ r => slides_kept(r) }) && served.filter({ r => slides_big(r) }).all({ r => !slides_kept(r) }) && !root.header("cache-control").contains("immutable"),
+        js.obj([("assets", js.of(served)), ("page", js.of(root.header("cache-control")))]),
+    )
+
+    // who presents: editors and up post to `present`
+    let reader = api.person()?
+    let r = api.signed(reader, "POST", "/api/f/$name/channels/present", .Some(js.obj([
+        ("id", js.text("r1")),
+        ("body", js.obj([("page", js.of(2i64)), ("live", js.yes(true)), ("from", js.text("x"))])),
+    ])))?
+    let r2 = api.browser_op(name, "channels/present", "a1", js.obj([("page", js.of(2i64)), ("live", js.yes(true)), ("from", js.text("x"))]), .None)?
+    s.ok("a reader's post to present is refused, and an anonymous visitor is asked to sign in", r.status == 403 && r2.status == 401, "$r / $r2")
+    let records = api.signed(owner, "GET", "/api/f/$name/channels/present", .None)?
+    s.ok("and nothing is presented", records.status == 200 && (js.array(js.at(records.body, "records")) is .Some(x) && x.is_empty()), records)
+
+    // Chrome: the owner presents, and an anonymous page follows
+    let .Some(chrome) = s.browser()? else {
+        s.ok("Chrome is installed for the deck's pages (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer chrome.end()
+    let media = s.dir("slides-media")?
+    let session = api.sign_in(fragment.e2e.cli_email(fragment.core.npub.encode(owner.pubkey_hex()))?)?
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let url = api.site_url(name, "")
+    let a = chrome.open(url)?
+    chrome.viewport(a, 1280, 800, false)?
+    let other = chrome.another_context()?
+    let b = chrome.open_in(other, url)?
+    chrome.viewport(b, 1280, 800, false)?
+    let drawn = "location.pathname === '/s/deck' && !!document.querySelector('.sl-bar') && document.body.innerText.includes('Your deck')"
+    let opened = chrome.until(a, drawn, WAIT) && chrome.until(b, drawn, WAIT)
+    s.ok("each page opens the deck at its own address, with the live bar", opened, js.obj([("a", js.of(bar(mut chrome, a))), ("b", js.of(bar(mut chrome, b)))]))
+
+    // the owner's page signs in on the deck (a public deck's visitor is anonymous until then)
+    chrome.eval(a, "location.href = '/__signin?return=' + encodeURIComponent(location.pathname)")?
+    let consent = chrome.until(a, "location.pathname === '/auth/fragment' && document.body.innerText.includes('Continue to')", WAIT)
+    if consent && chrome.until(a, "document.querySelector('button[data-arm]')?.disabled === false", os.secs(5)) {
+        chrome.click(a, "button[data-arm]")?
+    }
+    let editor = chrome.until(a, "$drawn && document.querySelector('.sl-bar').innerText.includes('Present live')", WAIT)
+    let reader_bar = bar(mut chrome, b)
+    s.ok("signed in, the owner may present live; the anonymous page may not", editor && !reader_bar.contains("Present live"), js.obj([("a", js.of(bar(mut chrome, a))), ("b", js.of(reader_bar))]))
+
+    press_button(mut chrome, a, "Present live")?
+    let live = chrome.until(a, "document.querySelector('.sl-bar').innerText.includes('Live')", WAIT)
+    let follows = chrome.until(b, "document.querySelector('.sl-bar').innerText.includes('Following')", WAIT)
+    s.ok("presenting live, the other page follows", live && follows, js.obj([("a", js.of(bar(mut chrome, a))), ("b", js.of(bar(mut chrome, b)))]))
+    chrome.press(a, "ArrowRight", false)?
+    let moved = chrome.until(a, at_page(2), WAIT)
+    let followed = chrome.until(b, "${at_page(2)} && document.body.innerText.includes('Everyone with the link moves with you')", WAIT)
+    shot(mut chrome, a, media, "1-presenter.png")
+    shot(mut chrome, b, media, "2-follower.png")
+    s.ok("the presenter's next page is the follower's", moved && followed, js.obj([("a", js.of(chrome.eval(a, "location.href")?)), ("b", js.of(chrome.eval(b, "location.href")?))]))
+
+    // in open-slide's present mode, the follower's player follows too
+    chrome.eval(b, "dispatchEvent(new KeyboardEvent('keydown', { key: 'p' }))")?
+    // open-slide's player: its own controls' layer (`data-osd-chrome`)
+    let playing = chrome.until(b, "!!document.querySelector('[data-osd-chrome]')", WAIT)
+    chrome.press(a, "ArrowRight", false)?
+    let in_player = chrome.until(b, "${at_page(3)} && document.body.innerText.includes('Your agent reads them')", WAIT)
+    shot(mut chrome, b, media, "3-follower-present-mode.png")
+    s.ok("a follower in present mode moves with the presenter", playing && in_player, js.obj([("b", js.of(chrome.eval(b, "location.href")?))]))
+    chrome.press(b, "Escape", false)?
+
+    // a follower may stop following, and follow again
+    press_button(mut chrome, b, "Stop following")?
+    chrome.press(a, "ArrowRight", false)?
+    let a_on = chrome.until(a, at_page(4), WAIT)
+    let stayed = !chrome.until(b, at_page(4), os.secs(3)) && chrome.until(b, at_page(3), WAIT)
+    press_button(mut chrome, b, "Follow")?
+    let back = chrome.until(b, at_page(4), WAIT)
+    s.ok("a follower stops following, stays put, and catches up when it follows again", a_on && stayed && back, js.obj([("b", js.of(chrome.eval(b, "location.href")?)), ("bar", js.of(bar(mut chrome, b)))]))
+
+    // a note on page 4, from the presenter's page, reaches the follower live
+    press_button(mut chrome, a, "Notes")?
+    let writing = chrome.until(a, "!!document.querySelector('.sl-panel textarea')", WAIT)
+    chrome.click(a, ".sl-panel textarea")?
+    chrome.type_text(a, NOTE)?
+    chrome.click(a, ".sl-panel button[type=submit]")?
+    let posted = writing && chrome.until(a, "document.querySelector('.sl-panel').innerText.includes(${base.quoted(NOTE)})", WAIT)
+    let stored = api.op(owner, name, "notes", "q", js.obj([]))?
+    let theirs: Vec<std.json.Value> = (js.items(js.at(js.at(stored.body, "result"), "notes")))
+    s.ok("the owner leaves a note on the page they are on", posted && theirs.any({ n => js.at(n, "anchor") == js.text("p4") && js.at(n, "text") == js.of(NOTE) }), js.of(theirs))
+    let counted = chrome.until(b, "document.querySelector('.sl-bar').innerText.includes('Notes · 1')", WAIT)
+    press_button(mut chrome, b, "Notes")?
+    let seen = chrome.until(b, "document.querySelector('.sl-panel').innerText.includes(${base.quoted(NOTE)}) && !!document.querySelector('.sl-panel a.sl-signin')", WAIT)
+    shot(mut chrome, a, media, "4-presenter-note.png")
+    shot(mut chrome, b, media, "5-follower-sees-note.png")
+    s.ok("the follower sees it live, and is asked to sign in to leave one", counted && seen, chrome.eval(b, "document.querySelector('.sl-panel')?.innerText ?? ''")?)
+
+    // the presenter stops: the follower no longer follows. Its page ends the
+    // presence at once and posts the Stop record after (slides-live.js), so
+    // the follower stops before the record lands: wait for the record
+    press_button(mut chrome, a, "Stop")?
+    let ended = chrome.until(b, "!document.querySelector('.sl-bar').innerText.includes('Following')", WAIT)
+    s.eventually(WAIT, { => (seq.last(slides_presented(api, owner, name)) is .Some(b) && js.at(b, "live") == js.yes(false)) })
+    let bodies = slides_presented(api, owner, name)
+    s.ok(
+        "stopping ends it for everyone, and the channel holds each page presented",
+        ended && (seq.last(bodies) is .Some(b) && js.at(b, "live") == js.yes(false)) && seq.range(1, 5).all({ p => bodies.any({ b => js.at(b, "page") == js.of(p) && js.at(b, "live") == js.yes(true) }) }),
+        js.of(bodies),
+    )
+
+    // a note keeps the page it was started on: typed on page 4, sent after
+    // the page moved to 2 (as following moves it), it is page 4's
+    let typing = chrome.until(a, "document.querySelector('.sl-panel textarea')?.dataset.anchor === 'p4'", WAIT)
+    chrome.click(a, ".sl-panel textarea")?
+    chrome.type_text(a, KEPT)?
+    chrome.eval(a, "(() => { const u = new URL(location.href); u.searchParams.set('p', '2'); history.replaceState(history.state, '', u); dispatchEvent(new PopStateEvent('popstate', { state: history.state })); })()")?
+    let moved = chrome.until(a, at_page(2), WAIT)
+    chrome.click(a, ".sl-panel button[type=submit]")?
+    let sent = chrome.until(a, "document.querySelector('.sl-panel').innerText.includes(${base.quoted(KEPT)}) || document.querySelector('.sl-panel').innerText.includes('Page 2')", WAIT)
+    let kept = api.op(owner, name, "notes", "q2", js.obj([]))?
+    let kept: Vec<std.json.Value> = (js.items(js.at(js.at(kept.body, "result"), "notes")))
+    s.ok(
+        "a note typed on page 4 and sent after the page moved stays page 4's",
+        typing && moved && sent && kept.any({ n => js.at(n, "text") == js.of(KEPT) && js.at(n, "anchor") == js.text("p4") }) && !kept.any({ n => js.at(n, "text") == js.of(KEPT) && js.at(n, "anchor") != js.text("p4") }),
+        js.of(kept),
+    )
+
+}
+

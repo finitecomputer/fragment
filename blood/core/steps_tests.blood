@@ -1,0 +1,301 @@
+namespace fragment.core.steps
+
+test "a missing workflow instance is known by either runtimes words" {
+    // Cloudflare's, as its binding said it on preview's account
+    // (2026-11-22), and local workerd's
+    assert no_such_instance("(instance.not_found) Instance not found")
+    assert no_such_instance("WORKFLOW_ERROR: instance does not exist")
+    // the binding not answering, or another refusal: never a gone run
+    for other in [
+        "(instance.cannot_terminate) Cannot terminate instance since its on a finite state",
+        "Subrequest depth limit exceeded. This request looped back into the Workers runtime too many times. This can happen e.g. if you have a Worker or Durable Object that calls other Workers or objects recursively.",
+        "Network connection lost.",
+        "internal error",
+        "",
+    ] {
+        assert !no_such_instance(other) // {other}
+    }
+}
+
+priv fn step(kind: str, move args: std.json.Value) -> Step fails { base.Oops } {
+    Step.from_parts(kind, args)?
+}
+
+/// One of each kind, with the args platform.mjs builds for it.
+priv fn every_kind() -> Vec<(str, std.json.Value)> {
+    [
+        ("call", js.obj([("op", js.text("save")), ("input", js.obj([("texts", js.list([]))]))])),
+        ("fetch", js.obj([
+            ("url", js.text("https://example.com/")),
+            ("method", js.text("GET")),
+            ("headers", js.obj([("authorization", js.text("Bearer {{KEY}}"))])),
+        ])),
+        ("publish", js.obj([("channel", js.text("feed")), ("kind", js.text("digest")), ("body", js.obj([("n", shape.of(1i64))]))])),
+        ("push", js.obj([("who", js.text("*")), ("payload", js.obj([("title", js.text("hi"))]))])),
+        ("sleep", js.obj([("ms", shape.of(20000i64))])),
+        ("files.read", js.obj([("path", js.text("log.txt"))])),
+        ("files.list", js.obj([("prefix", js.text(""))])),
+        ("files.stat", js.obj([("path", js.text("log.txt"))])),
+        ("files.write", js.obj([("path", js.text("log.txt")), ("text", js.text("a\n")), ("expect", .Null)])),
+        ("files.write_batch", js.obj([
+            ("writes", js.list([js.obj([("path", js.text("a.md")), ("text", js.text("a\n")), ("expect", .Null)]), js.obj([("path", js.text("b.md")), ("text", js.text("b\n")), ("expect", .Null)])])),
+        ])),
+        ("files.remove", js.obj([("path", js.text("log.txt"))])),
+        ("ai.text", js.obj([
+            ("model", js.text("medium")),
+            ("prompt", js.text("hi")),
+            ("reasoning_effort", js.text("low")),
+            ("max_tokens", shape.of(100i64)),
+        ])),
+        (
+            "ai.text",
+            js.obj([
+                ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hi"))]), js.obj([
+                    ("role", js.text("assistant")),
+                    ("content", js.text("")),
+                    ("tool_calls", js.list([js.obj([
+                        ("id", js.text("c1")),
+                        ("type", js.text("function")),
+                        ("function", js.obj([("name", js.text("zoom")), ("arguments", js.text("{}"))])),
+                    ])])),
+                ]), js.obj([("role", js.text("tool")), ("tool_call_id", js.text("c1")), ("content", js.text("x"))])])),
+                ("tools", js.list([js.obj([
+                    ("type", js.text("function")),
+                    ("function", js.obj([
+                        ("name", js.text("zoom")),
+                        ("description", js.text("d")),
+                        ("parameters", js.obj([("type", js.text("object"))])),
+                    ])),
+                ])])),
+                ("tool_choice", js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("zoom"))]))])),
+                ("draft", js.obj([("channel", js.text("log")), ("turn", js.text("turn:t_1"))])),
+            ]),
+        ),
+        ("ai.decide", js.obj([
+            ("input", js.text("chips")),
+            ("questions", js.obj([("snack", js.obj([("type", js.text("predicate")), ("instructions", js.text("Is this a snack?"))]))])),
+        ])),
+        ("ai.image", js.obj([("prompt", js.text("a cat")), ("path", js.text("cat.jpg")), ("steps", shape.of(6i64))])),
+        ("ai.video", js.obj([
+            ("prompt", js.text("waves")),
+            ("path", js.text("v.mp4")),
+            ("duration", shape.of(6i64)),
+            ("resolution", js.text("1080p")),
+            ("aspect_ratio", js.text("9:16")),
+        ])),
+        ("members", js.obj([])),
+        ("people", js.obj([("ids", js.list([js.text("id:00112233445566778899aabbccddeeff")]))])),
+        ("presence", js.obj([])),
+        ("read", js.obj([("fragment", js.text("notes--a1b2")), ("op", js.text("items")), ("input", js.obj([]))])),
+        ("invoke", js.obj([
+            ("fragment", js.text("brain--c3d4")),
+            ("op", js.text("ingest")),
+            ("input", js.obj([("items", js.list([]))])),
+            ("wait", js.yes(true)),
+        ])),
+    ]
+}
+
+test "every kind platform mjs sends decodes as itself" {
+    let kinds = every_kind()
+    assert kinds.len() == 21 // a new kind of step is added here too
+    for (kind, args) in kinds {
+        let s = (step(kind, args.clone()) catch { e => base.broken("$kind: $e") })
+        assert s.kind() == kind
+        // what the supervisor would hand on (the advance's call step) reads back the same
+        let wire = shape.of(s)
+        assert js.at(wire, "kind") == js.text(kind)
+        assert (try step(kind, js.at(wire, "args").clone())) == .Ok(s) // {kind} round trips
+    }
+}
+
+/// Why `form`, changed so, is refused.
+priv fn with(form: Form, edit: (mut Form) -> ()) -> str {
+    let f = form.clone()
+    edit(mut f)
+    base.refusal((try f.around("fragment-7"))).says
+}
+
+/// Valid: a form's step (as platform.mjs builds it) decodes, and is
+/// written as its text fields, then its blob's part, named and typed.
+/// Invalid: each shape no form a fetch sends is refused, saying why.
+test "a form is written around its file or refused" {
+    let .Ok(.Fetch(f)) = try step("fetch", js.obj([
+        ("url", js.text("https://x/")),
+        ("method", js.text("POST")),
+        ("headers", js.obj([])),
+        ("blob", js.text("ab")),
+        ("form", js.obj([
+            ("fields", js.obj([("chat_id", js.text("42"))])),
+            ("file", js.obj([("field", js.text("document")), ("name", js.text("report.pdf")), ("type", js.text("application/pdf"))])),
+        ])),
+    ])) else { return base.broken("panic") }
+    let form = base.must(f.form, "it is there")
+    let (before, after) = form.around("fragment-7")?
+    let sent = seq.joined(seq.joined(before, b"%PDF"), after)
+    let p = fragment.core.multipart.parts(sent, "fragment-7")?
+    assert p.len() == 2 && p[0].name == "chat_id" && p[0].filename == .None && p[0].content_type == .None && p[0].data(sent) == b"42"
+    assert p[1].name == "document" && p[1].filename == .Some("report.pdf") && p[1].content_type == .Some("application/pdf") && p[1].data(sent) == b"%PDF"
+    let untyped = Form { file: FormFile { kind: .None, ..form.file.clone() }, ..form.clone() }
+    assert std.text.from_utf8_lossy(untyped.around("b")?.0).ends_with("Content-Type: application/octet-stream\r\n\r\n") // a file of no type said is bytes
+    assert with(form, { mut f => f.file.name = "a\r\nb.pdf" }).contains("control character")
+    assert with(form, { mut f => f.file.kind = .Some("text/plain\r\nX-Evil: 1") }).contains("media type")
+    assert with(form, { mut f => f.file.kind = .Some("text/plain; charset=utf-8") }).contains("media type")
+    assert with(form, { mut f => f.file.field = "doc\"ument" }).contains("field name")
+    assert with(form, { mut f => let _ = f.fields.insert("a;b", "1") }).contains("field name")
+    assert with(form, { mut f => let _ = f.fields.insert("document", "1") }).contains("named once")
+    assert with(form, { mut f => f.fields = sorted.Map.of(seq.map(seq.range(0, fragment.core.multipart.PARTS_MAX), { i => ("f$i", "") })) }).contains("at most 15 fields")
+    assert with(form, { mut f => let _ = f.fields.insert("caption", std.text.repeat("x", FORM_TEXT_MAX_BYTES)) }).contains("at most")
+    assert with(form, { mut f => let _ = f.fields.insert("caption", "--fragment-7") }).contains("send it again")
+}
+
+test "the args are typed" {
+    assert (try step("call", js.obj([("op", js.text("save")), ("input", shape.of(7i64))]))) == .Ok(Step.Call { op: "save", input: shape.of(7i64) })
+    let .Ok(.Fetch(f)) = try step("fetch", js.obj([("url", js.text("https://x/")), ("method", js.text("post")), ("headers", js.obj([])), ("body", js.text("{}"))])) else { return base.broken("panic") }
+    assert f.method == "post" && f.body == .Some("{}") && f.blob == .None && !f.keep // a fetch carries no blob, and keeps nothing, unless it says so
+    let .Ok(.Fetch(f)) = try step("fetch", js.obj([
+        ("url", js.text("https://x/")),
+        ("method", js.text("PUT")),
+        ("headers", js.obj([])),
+        ("blob", js.text("ab")),
+        ("keep", js.yes(true)),
+    ])) else { return base.broken("panic") }
+    assert f.blob == .Some("ab") && f.keep && f.kept_type == .None
+    let .Ok(.Fetch(f)) = try step("fetch", js.obj([
+        ("url", js.text("https://x/")),
+        ("method", js.text("GET")),
+        ("headers", js.obj([])),
+        ("keep", js.yes(true)),
+        ("type", js.text("image/jpeg")),
+    ])) else { return base.broken("panic") }
+    assert f.keep && f.kept_type == .Some("image/jpeg") // a kept file's type, as its job names it
+    let .Ok(.AiImage(i)) = try step("ai.image", js.obj([("prompt", js.text("p")), ("path", js.text("a.jpg"))])) else { return base.broken("panic") }
+    assert i.steps == .None // the model's own default unless named
+    // meatproxy's shape: a prompt, a path and a duration, the rest the model's defaults
+    let .Ok(.AiVideo(v)) = try step("ai.video", js.obj([("prompt", js.text("waves")), ("path", js.text("v.mp4")), ("duration", shape.of(6i64))])) else { return base.broken("panic") }
+    assert v.duration == .Some(6) && v.resolution == .None && v.aspect_ratio == .None
+    let .Ok(.AiText(t)) = try step("ai.text", js.obj([
+        ("model", js.text("cheap")),
+        ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hi"))])])),
+        ("extra", js.yes(true)),
+    ])) else { return base.broken("panic") }
+    assert t.prompt == .None && (t.messages is .Some(m) && m.len() == 1) // a key the platform does not read is ignored
+    let .Ok(.AiText(t)) = try step("ai.text", js.obj([("prompt", js.text("hi"))])) else { return base.broken("panic") }
+    assert t.model == .None // the tier is the default unless named
+}
+
+priv fn refused(kind: str, args: std.json.Value, says: str) {
+    let e = base.refusal((try step(kind, args.clone()))).says
+    assert e.contains(says) // {kind} {args}: {e}
+}
+
+test "a step that does not fit says why" {
+    refused("ai.foo", js.obj([]), "unknown variant `ai.foo`")
+    refused("call", js.obj([("input", js.obj([]))]), "missing field `op`")
+    refused("call", js.obj([("op", js.text("save"))]), "missing field `input`")
+    refused("ai.text", js.obj([("model", js.text("cheap")), ("max_tokens", js.text("100"))]), "invalid type")
+    refused("ai.text", js.obj([("model", shape.of(7i64))]), "invalid type")
+    refused("ai.text", js.obj([("model", js.text("cheap")), ("reasoning_effort", js.yes(true))]), "invalid type")
+    // a tool's and a draft's shapes are crate::models' to refuse (`text_body`); a list is a list
+    refused("ai.text", js.obj([("prompt", js.text("p")), ("tools", js.obj([("type", js.text("function"))]))]), "invalid type")
+    refused("ai.image", js.obj([("prompt", js.text("p"))]), "missing field `path`")
+    refused("ai.image", js.obj([("prompt", js.text("p")), ("path", js.text("a.jpg")), ("model", js.text("google/gemini-3.1-flash-lite-image"))]), "unknown field `model`")
+    refused("ai.image", js.obj([("prompt", js.text("p")), ("path", js.text("a.jpg")), ("steps", shape.of(-1i64))]), "invalid value")
+    refused("ai.video.start", js.obj([("prompt", js.text("p"))]), "unknown variant `ai.video.start`")
+    refused("ai.video", js.obj([("path", js.text("v.mp4"))]), "missing field `prompt`")
+    refused("ai.video", js.obj([("prompt", js.text("p")), ("path", js.text("v.mp4")), ("model", js.text("minimax/hailuo-3-max"))]), "unknown field `model`")
+    refused("ai.video", js.obj([("prompt", js.text("p")), ("path", js.text("v.mp4")), ("duration", js.text("6"))]), "invalid type")
+    refused("fetch", js.obj([("url", js.text("https://x/")), ("method", js.text("GET")), ("headers", js.obj([("n", shape.of(1i64))]))]), "invalid type")
+    refused("publish", js.obj([("channel", js.text("feed")), ("body", js.obj([]))]), "missing field `kind`")
+    refused("push", js.obj([("payload", js.obj([]))]), "missing field `who`")
+    refused("files.read", js.text("log.txt"), "invalid type")
+    refused("people", js.obj([]), "missing field `ids`")
+    refused("people", js.obj([("ids", js.text("id:x"))]), "invalid type")
+    refused("people", js.obj([("ids", js.list([shape.of(7i64)]))]), "invalid type")
+}
+
+priv fn as_map(kind: str, args: std.json.Value) -> Step fails { base.Oops } {
+    shape.read<Step>(js.obj([("kind", js.text(kind)), ("args", args.clone())])) catch { e => fail base.oops(js.says(e)) }
+}
+
+/// Every step's decode, ok or refused, as the map `{kind, args}` read it
+/// before `from_parts` handed in the sequence `[kind, args]`.
+test "the sequence decodes as the map did" {
+    let cases = every_kind()
+    let more: Vec<(str, std.json.Value)> = [
+        ("ai.foo", js.obj([])),
+        ("call", js.obj([("input", js.obj([]))])),
+        ("call", js.obj([("op", js.text("save"))])),
+        ("call", .Null),
+        ("ai.text", js.obj([("model", js.text("cheap")), ("max_tokens", js.text("100"))])),
+        ("ai.image", js.obj([("prompt", js.text("p")), ("path", js.text("a.jpg")), ("model", js.text("x"))])),
+        ("ai.image", js.obj([("prompt", js.text("p")), ("path", js.text("a.jpg")), ("steps", shape.of(-1i64))])),
+        ("files.read", js.text("log.txt")),
+        ("files.write", js.obj([("path", js.text("a"))])),
+        ("files.remove", js.obj([("path", js.text("a")), ("expect", shape.of(5i64))])),
+        ("members", .Null),
+        ("members", js.obj([("extra", shape.of(1i64))])),
+        ("presence", js.list([])),
+        ("people", js.obj([("ids", js.list([shape.of(7i64)]))])),
+        ("sleep", js.obj([("ms", shape.of(-1i64))])),
+        ("", js.obj([])),
+    ]
+    for case in more {
+        cases.push(case.clone())
+    }
+    for (kind, args) in cases {
+        assert (try step(kind, args.clone())) == (try as_map(kind, args)) // {kind} {args}
+    }
+}
+
+priv fn write(args: std.json.Value) -> FileWrite fails { base.Oops } {
+    match step("files.write", args.clone())? {
+        .FilesWrite(w) => w,
+        other => base.broken("a write read as ${other.kind()}"),
+    }
+}
+
+test "a writes content is text or base64" {
+    let w = write(js.obj([("path", js.text("a")), ("text", js.text("hi"))]))?
+    assert w.content == fragment.core.effects.FileContent.Text("hi") && w.expect == .None
+    assert (try w.content.into_bytes()) == .Ok(b"hi".clone())
+    let w = write(js.obj([("path", js.text("a")), ("base64", js.text("AAE="))]))?
+    assert (try w.content.into_bytes()) == .Ok([0, 1])
+    assert base.refusal((try write(js.obj([("path", js.text("a")), ("text", js.text("hi")), ("base64", js.text("AAE="))])))).says.contains("text or base64")
+    assert base.refusal((try write(js.obj([("path", js.text("a"))])))).says.contains("text or base64")
+}
+
+priv fn expected(args: std.json.Value) -> Option<Option<str>> {
+    match (try step("files.remove", args.clone())) {
+        .Ok(.FilesRemove { expect, .. }) => expect.clone(),
+        _ => base.broken("a removal"),
+    }
+}
+
+test "expect null is not the same as no expect" {
+    assert expected(js.obj([("path", js.text("a"))])) == .None // no check
+    assert expected(js.obj([("path", js.text("a")), ("expect", .Null)])) == .Some(.None) // must not exist
+    assert expected(js.obj([("path", js.text("a")), ("expect", js.text("abc"))])) == .Some(.Some("abc")) // must be that blob
+    let .Ok(.FilesWrite(w)) = try step("files.write", js.obj([("path", js.text("a")), ("text", js.text("")), ("expect", .Null)])) else { return base.broken("panic") }
+    assert w.expect == .Some(.None)
+    assert (try step("files.remove", js.obj([("path", js.text("a")), ("expect", shape.of(5i64))]))).is_err() // an expect that is no sha is refused, not read as absent
+}
+
+test "the workflow takes a step with its index" {
+    let next = NextStep { index: 0, step: Step.Call { op: "save", input: js.obj([("n", shape.of(1i64))]) } }
+    assert shape.of(next) == js.obj([
+        ("index", shape.of(0i64)),
+        ("kind", js.text("call")),
+        ("args", js.obj([("op", js.text("save")), ("input", js.obj([("n", shape.of(1i64))]))])),
+    ])
+}
+
+test "a result is a value or an error" {
+    let value = StepResult { kind: "call", outcome: StepOutcome.Value(js.obj([("n", shape.of(1i64))])) }
+    assert shape.of(value) == js.obj([("kind", js.text("call")), ("value", js.obj([("n", shape.of(1i64))]))])
+    let error = StepResult { kind: "fetch", outcome: StepOutcome.Error("no") }
+    assert shape.of(error) == js.obj([("kind", js.text("fetch")), ("error", js.text("no"))])
+    let slept: StepResult = shape.read(js.obj([("kind", js.text("sleep")), ("value", .Null)]))?
+    assert slept.outcome == StepOutcome.Value(std.json.Value.Null)
+    assert (try shape.read<StepResult>(js.obj([("kind", js.text("call"))]))).is_err() // a result names its outcome
+}

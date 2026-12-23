@@ -1,0 +1,165 @@
+namespace fragment.proto.computer
+
+/// An agent's connections and account are named even when `null`: a
+/// body without the field is refused, never read as the default.
+test "a null is named and a missing field refused" {
+    assert connections(r#"{"connections":null}"#)?.is_none()
+    assert connections(r#"{"connections":["github"]}"#)? == .Some(["github"])
+    assert js.says(base.refusal(try connections("{}"))).contains("missing field `connections`")
+    assert account(r#"{"account":null}"#)?.is_none()
+    assert account(r#"{"account":"acct_1"}"#)? == .Some("acct_1")
+    assert js.says(base.refusal(try account("{}"))).contains("missing field `account`")
+}
+
+priv fn connections(text: str) -> Option<Vec<str>> fails { std.json.Bad } {
+    let AgentConnections { connections } = shape.decode<AgentConnections>(text)?
+    connections
+}
+
+priv fn account(text: str) -> Option<str> fails { std.json.Bad } {
+    let AgentAccount { account, accounts: _ } = shape.decode<AgentAccount>(text)?
+    account
+}
+
+/// Valid: the port's root, or a path and query an image reads. Invalid:
+/// anything that is not a path on the port.
+test "a tickets landing is a path on its port" {
+    for ok in ["/", "/?agent=juniper.paul", "/novnc/core/rfb.js", "/a/b?c=d&e=f%20g", "/?q=a/../b"] {
+        assert valid_port_path(ok) // {ok}
+    }
+    for bad in ["", "?agent=juniper.paul", "agent", "//evil.example/", "/a//b", "/../6081/", "/a/./b", "/a/..", "/a b", "/a#b", "/a\\b", "/\u{e9}", "/\n"] {
+        assert !valid_port_path(bad) // {bad:?}
+    }
+    assert valid_port_path("/${std.text.repeat("a", PORT_PATH_MAX_BYTES - 1)}")
+    assert !valid_port_path("/${std.text.repeat("a", PORT_PATH_MAX_BYTES)}")
+    let ask: PortTicketAsk = shape.decode("{}")?
+    assert ask.path == .None // no path: the port's root
+    assert (try shape.decode<PortTicketAsk>(r#"{"next":"/"}"#)).is_err() // a field it does not know is refused
+}
+
+test "computer ids and their labels" {
+    let id = "computer:0123456789abcdef01234567"
+    assert valid_computer_id(id)
+    assert computer_label(id) == .Some("0123456789abcdef01234567--computer")
+    assert computer_of_label("0123456789abcdef01234567--computer") == .Some(id)
+    for bad in ["computer:", "computer:0123456789ABCDEF01234567", "computer:0123", "id:0123456789abcdef01234567"] {
+        assert !valid_computer_id(bad) // {bad}
+    }
+    assert computer_of_label("todo--k3x9") == .None
+    // a computer's label is never a fragment's name: a name has no `--`
+    assert !fragment.proto.valid_fragment_name("0123456789abcdef01234567--computer")
+}
+
+/// Goal: an agent's connections are every one its owner has unless a
+/// list narrows them (decision 44), and `null` says so on the wire.
+test "an agents connections are all unless narrowed" {
+    let all: AgentConnections = shape.decode(r#"{"connections":null}"#)?
+    assert all.connections == .None
+    let narrowed: AgentConnections = shape.decode(r#"{"connections":["github"]}"#)?
+    assert narrowed.connections == .Some(["github"])
+    let agent = ComputerAgent { fragment: "juniper--k3x9", identity: "id:a", label: "juniper", owner: "id:p", connections: .None, model_providers: [], credentials: [], accounts: std.Default.default(), account_sets: std.Default.default(), key: .None, grants_unread: false }
+    let v = shape.of(agent)
+    assert js.at(v, "connections") == std.json.Value.Null // the default is named, as null
+    assert v.get_view("grantsUnread").is_none() // grants answered, nothing said
+    let unread = ComputerAgent { grants_unread: true, ..agent.clone() }
+    assert js.at(shape.of(unread), "grantsUnread") == shape.of(true) // grants unanswered, said so
+    assert v.get_view("credentials").is_none() // the owner's view names no placeholder
+    assert v.get_view("modelProviders").is_none() // none whose models it may run, left out
+    assert js.at(v, "name") == js.text("juniper") && v.get_view("label").is_none() // its label, on the wire as `name`, as it always was
+    let own = ComputerAgent { model_providers: ["openrouter"], ..agent }
+    assert js.at(shape.of(own), "modelProviders") == js.list([js.text("openrouter")])
+    let older: ComputerAgent = shape.decode(r#"{"fragment":"juniper--k3x9","identity":"id:a","name":"juniper","owner":"id:p"}"#)?
+    assert older.label == "juniper"
+    assert older.connections == .None
+    assert older.credentials.is_empty() && older.model_providers.is_empty()
+}
+
+/// What its owner is told, on the wire as the shell reads it: a kind,
+/// camelCase fields, what is unknown left out.
+test "a computers notices on the wire" {
+    let unsaved = ComputerNotice.Unsaved { since: 10, save: .Some(3), failing_since: 20, failures: 2, why: "R2", stops_at: .None }
+    assert shape.of(unsaved) == js.obj([
+        ("kind", js.text("unsaved")),
+        ("since", shape.of(10i64)),
+        ("save", shape.of(3i64)),
+        ("failingSince", shape.of(20i64)),
+        ("failures", shape.of(2i64)),
+        ("why", js.text("R2")),
+    ])
+    let back = ComputerNotice.WentBack { life: 4, cause: LossCause.Unsaved, ended_at: .Some(30), pending: true, save: .None, saved_at: .None, at: .None, unchanged: false, too_big: false }
+    assert shape.of(back) == js.obj([
+        ("kind", js.text("went_back")),
+        ("life", shape.of(4i64)),
+        ("cause", js.text("unsaved")),
+        ("endedAt", shape.of(30i64)),
+        ("pending", js.yes(true)),
+    ])
+    let quiet = ComputerNotice.WentBack { life: 4, cause: LossCause.Crash, ended_at: .Some(30), pending: false, save: .Some(2), saved_at: .Some(20), at: .Some(40), unchanged: true, too_big: false }
+    assert js.at(shape.of(quiet), "unchanged") == shape.of(true) // told only when so
+    assert shape.of(ComputerNotice.WontWake { why: "x" }) == js.obj([("kind", js.text("wont_wake")), ("why", js.text("x"))])
+    let update = ComputerNotice.Update { version: "0123456789ab", room_first: false }
+    assert shape.of(update) == js.obj([("kind", js.text("update")), ("version", js.text("0123456789ab"))])
+    let waits = ComputerNotice.Update { version: "0123456789ab", room_first: true }
+    assert shape.of(waits) == js.obj([("kind", js.text("update")), ("version", js.text("0123456789ab")), ("roomFirst", js.yes(true))])
+    for n in [unsaved, back, quiet, update, waits] {
+        assert shape.read<ComputerNotice>(shape.of(n))? == n
+    }
+    // a view from before notices reads as none, at no start
+    let v: ComputerView = shape.decode(r#"{"computer":"computer:0123456789abcdef01234567","owner":"id:p","image":"stub","phase":"asleep","agents":[],"origin":"https://x"}"#)?
+    assert v.notices.is_empty() && v.generation == 0 && v.version.is_none() && v.latest.is_none()
+    let ask: RestartAsk = shape.decode("{}")?
+    assert ask.generation == .None
+    assert (try shape.decode<RestartAsk>(r#"{"gen":1}"#)).is_err() && (try shape.decode<NoticeSeen>(r#"{"life":1,"x":2}"#)).is_err() // a field it does not know is refused
+    assert (try shape.decode<UpdateLater>(r#"{"version":"0123456789ab","life":1}"#)).is_err() && (try shape.decode<UpdateLater>("{}")).is_err() // it names a version, and only that
+}
+
+/// The guest's credentials on the wire, as an image reads them.
+test "a guests credential" {
+    let c = AgentCredential {
+        provider: "google",
+        kind: ProviderKind.Connection,
+        env: ["GOOGLE_OAUTH_ACCESS_TOKEN"],
+        placeholder: "fcx_google_00",
+        hosts: ["www.googleapis.com"],
+        model_base: .None,
+        account_id: .None,
+        account: .None,
+        nickname: .None,
+        default: false,
+        access: .None,
+        granted: .None,
+    }
+    let v = shape.of(c)
+    assert v == js.obj([
+        ("provider", js.text("google")),
+        ("kind", js.text("connection")),
+        ("env", js.list([js.text("GOOGLE_OAUTH_ACCESS_TOKEN")])),
+        ("placeholder", js.text("fcx_google_00")),
+        ("hosts", js.list([js.text("www.googleapis.com")])),
+    ])
+    // multi-account credential carries account metadata additively
+    let multi = AgentCredential {
+        account_id: .Some("data_installation_1"),
+        account: .Some("work@acme.com"),
+        nickname: .Some("Work"),
+        default: true,
+        access: .Some(ConnectionAccess.Write),
+        granted: .Some(["mail.read"]),
+        ..c.clone()
+    }
+    let mv = shape.of(multi)
+    assert js.at(mv, "accountId") == js.text("data_installation_1")
+    assert js.at(mv, "account") == js.text("work@acme.com")
+    assert js.at(mv, "nickname") == js.text("Work")
+    assert js.at(mv, "default") == js.yes(true)
+    assert js.at(mv, "access") == js.text("write")
+    // an own key's provider that serves models names their base
+    let own = AgentCredential { provider: "openrouter", kind: ProviderKind.Own, env: ["OPENROUTER_API_KEY"], placeholder: "fck_openrouter_00", hosts: ["openrouter.ai"], model_base: .Some("https://openrouter.ai/api/v1"), ..c }
+    assert js.at(shape.of(own), "modelBase") == shape.of("https://openrouter.ai/api/v1")
+    assert shape.of(ProviderState.NeedsReauthorization) == shape.of("needs_reauthorization")
+    // AgentAccount still reads legacy `{account}` and new `{account, accounts}`
+    let legacy: AgentAccount = shape.decode(r#"{"account":"data_1"}"#)?
+    assert (legacy.account, legacy.accounts) == (.Some("data_1"), .None)
+    let subset: AgentAccount = shape.decode(r#"{"account":null,"accounts":["data_1","data_2"]}"#)?
+    assert (subset.account, subset.accounts) == (.None, .Some(["data_1", "data_2"]))
+}

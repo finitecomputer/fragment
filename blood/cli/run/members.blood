@@ -1,0 +1,98 @@
+/// Who is in a fragment, and who is invited.
+namespace fragment.cli
+
+fn run_members(c: fragment.cli.api.Client, j: bool, sub: commands.MembersCmd) needs { fcli.All } fails { fcli.Error } {
+    match sub {
+        .List { name } => {
+            let v: fragment.proto.MemberList = c.call_as(c.get("/api/f/$name/members")?)?
+            json_exit(j, v)?
+            for m in v.members {
+                // an agent's owner, named with what it is
+                let owned = match (m.owner, m.kind) {
+                    (.Some(o), .Some(kind)) => "\t${kind.as_str()} of $o",
+                    (.Some(o), .None) => "\towned by $o",
+                    (.None, _) => "",
+                }
+                // a person by their email too, to the owner and their agent (decision 48)
+                let email = if m.email is .Some(e) { "\t$e" } else { "" }
+                os.line("${m.role.as_str()}\t${m.principal}$email$owned")
+            }
+        }
+        .Add { name, who, role } => {
+            let role = (fragment.proto.Role.parse(role) ?? fail usage("--role is viewer or editor, not ${base.quoted(role)}"))
+            let v: fragment.proto.Member = match fragment.cli.auth.member_of(who)? {
+                .Email(email) => {
+                    // read before the invite, so a failed read invites no one:
+                    // whether they can talk to the owner's agent there (a chat
+                    // it is in; Paul, 2026-10-23 and 10-24)
+                    let st: fragment.proto.FragmentStatus = c.call_as(c.get("/api/f/$name/status")?)?
+                    let warns = match st.kind {
+                        .Chat => {
+                            let members: fragment.proto.MemberList = c.call_as(c.get("/api/f/$name/members")?)?
+                            fragment.core.permit.talks_to_owners_agent(st.kind, members.members)
+                        }
+                        _ => false,
+                    }
+                    let body = fragment.proto.CreateInvite { email: email.clone(), role }
+                    match c.call_as<fragment.proto.Shared>(c.post_json("/api/f/$name/invites", body)?)? {
+                        .Member(m) => m,
+                        .Invited(i) => {
+                            json_exit(j, fragment.proto.Shared.Invited(i.clone()))?
+                            let expires_s = (nums.to_u64(i.expires_at / 1000) ?? 0)
+                            // mailed, unless the platform sends no mail (a self-hosted box)
+                            os.line("invited $email as ${i.role.as_str()} on $name: it waits for them, signed in as $email, and they are in once they accept it")
+                            os.line("  it waits until ${chrono_like(expires_s)}; `fragment invite revoke $name $email` takes it back")
+                            if warns {
+                                os.line("  ${fragment.core.permit.asked_here("your agent")}")
+                            }
+                            return
+                        }
+                    }
+                }
+                .Npub(npub) => c.call_as(c.put_bytes("/api/f/$name/members/$npub", js.bytes_of(fragment.proto.SetRole { role }))?)?,
+            }
+            json_exit(j, v)?
+            os.line("${v.principal} is now ${v.role.as_str()} on $name")
+            if v.owner is .Some(owner) {
+                os.line("  an agent: its owner $owner can read $name too")
+            }
+        }
+        .Role { name, who, role } => {
+            let role = (fragment.proto.Role.parse(role) ?? fail usage("a role is viewer or editor, not ${base.quoted(role)}"))
+            let who = fragment.cli.auth.member_of(who)?
+            let v: fragment.proto.Member = c.call_as(c.put_bytes("/api/f/$name/members/$who", js.bytes_of(fragment.proto.SetRole { role }))?)?
+            json_exit(j, v)?
+            os.line("${v.principal} is now ${v.role.as_str()} on $name")
+        }
+        .Rm { name, who } => {
+            let who = fragment.cli.auth.member_of(who)?
+            let v = c.call(c.delete("/api/f/$name/members/$who")?)?
+            json_exit(j, v)?
+            os.line("removed $who from $name")
+        }
+        .Leave { name } => {
+            let v = c.call(c.delete("/api/f/$name/members/me")?)?
+            json_exit(j, v)?
+            os.line("left $name")
+        }
+    }
+}
+
+fn run_invite(c: fragment.cli.api.Client, j: bool, sub: commands.InviteCmd) needs { fcli.All } fails { fcli.Error } {
+    match sub {
+        .List { name } => {
+            let v: fragment.proto.InviteList = c.call_as(c.get("/api/f/$name/invites")?)?
+            json_exit(j, v)?
+            for i in v.invites {
+                let expires_s = (nums.to_u64(i.expires_at / 1000) ?? 0)
+                os.line("${i.email}\t${i.role.as_str()}\texpires ${chrono_like(expires_s)}")
+            }
+        }
+        .Revoke { name, email } => {
+            let email = std.text.ascii_lower_str(base.trim(email))
+            let v = c.call(c.delete("/api/f/$name/invites/$email")?)?
+            json_exit(j, v)?
+            os.line("revoked the invite waiting on $email")
+        }
+    }
+}

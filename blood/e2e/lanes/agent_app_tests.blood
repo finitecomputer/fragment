@@ -1,0 +1,434 @@
+namespace fragment.e2e.lanes.agent_app
+
+priv const ORIGIN: str = "http://groceries--ann.fragment.localhost:8790"
+
+priv fn event(method: str, move params: std.json.Value) -> std.json.Value {
+    js.obj([("method", js.of(method)), ("sessionId", js.text("s")), ("params", js.of(params))])
+}
+
+priv fn document(request: str, url: str, status: u16) -> std.json.Value {
+    event("Network.responseReceived", js.obj([
+        ("requestId", js.of(request)),
+        ("type", js.text("Document")),
+        ("response", js.obj([("url", js.of(url)), ("status", js.of(status))])),
+    ]))
+}
+
+priv fn sent(request: str, move frame: std.json.Value) -> std.json.Value {
+    event("Network.webSocketFrameSent", js.obj([
+        ("requestId", js.of(request)),
+        ("response", js.obj([("opcode", js.of(1i64)), ("payloadData", js.of("${std.json.encode(frame)}"))])),
+    ]))
+}
+
+priv fn received(request: str, move frame: std.json.Value) -> std.json.Value {
+    event("Network.webSocketFrameReceived", js.obj([
+        ("requestId", js.of(request)),
+        ("response", js.obj([("opcode", js.of(1i64)), ("payloadData", js.of("${std.json.encode(frame)}"))])),
+    ]))
+}
+
+/// A page that opened its socket and was said hello, as a healthy one is.
+priv fn opened(request: str, id: str, present: u64) -> Vec<std.json.Value> {
+    [
+        event("Network.webSocketCreated", js.obj([("requestId", js.of(request)), ("url", js.text("ws://groceries--ann.fragment.localhost:8790/__live"))])),
+        event("Network.webSocketHandshakeResponseReceived", js.obj([("requestId", js.of(request)), ("response", js.obj([("status", js.of(101i64))]))])),
+        received(request, js.obj([
+            ("type", js.text("hello")),
+            ("id", js.of(id)),
+            ("principal", js.text("npub1ann")),
+            ("presence", js.of(seq.repeat(js.obj([("id", js.text("x"))]), present))),
+        ])),
+    ]
+}
+
+priv fn kinds() -> sorted.Map<str, str> {
+    sorted.Map.of(seq.map([("list", "query"), ("add", "mutation")], { pair => let (a, b) = pair; ("$a", "$b") }))
+}
+
+/// Goal: Paul's grocery list, read as it was. Method: its page's events
+/// as Chrome sent them: its document through the sign-in's redirects,
+/// then the throw that stopped its script before it asked for live.
+test "a page that threw says so first" {
+    provide { e2e.Host } {
+        let events: Vec<std.json.Value> = [
+            event("Network.requestWillBeSent", js.obj([
+                ("requestId", js.text("d")),
+                ("type", js.text("Document")),
+                ("request", js.obj([("url", js.of("$ORIGIN/__signin?token=secret")), ("method", js.text("GET"))])),
+                ("redirectResponse", js.obj([
+                    ("url", js.text("http://127.0.0.1:8790/auth/fragment?name=groceries--ann&return=/")),
+                    ("status", js.of(302i64)),
+                ])),
+            ])),
+            document("d", "$ORIGIN/", 200),
+            event("Runtime.exceptionThrown", js.obj([
+                ("exceptionDetails", js.obj([
+                    ("text", js.text("Uncaught")),
+                    ("url", js.of("$ORIGIN/")),
+                    ("lineNumber", js.of(41i64)),
+                    ("columnNumber", js.of(20i64)),
+                    ("exception", js.obj([
+                        ("type", js.text("object")),
+                        ("subtype", js.text("error")),
+                        ("description", js.text("TypeError: Cannot set properties of null (setting 'onsubmit')\n    at http://a/:42:21")),
+                    ])),
+                ])),
+            ])),
+        ]
+        let seen = Seen.read(events, 0, ORIGIN)
+        assert !seen.quiet() && !seen.live()
+        assert seen.document() == .Some(("$ORIGIN/", 200))
+        assert seen.documents.all({ pair => let (at, _) = pair; !at.contains("secret") }) // a sign-in's token is never evidence: {:?}
+        let why = seen.why(kinds())
+        assert why.starts_with("the page threw: TypeError: Cannot set properties of null (setting 'onsubmit') (at http://groceries--ann.fragment.localhost:8790/:42:21)") // {why}
+        assert why.contains("it opened no socket to its fragment's __live") // {why}
+        // the form, with no handler, submits itself: the page loads again at `/?` and throws again
+        let again = events.clone()
+        again.push(event("Runtime.exceptionThrown", js.obj([
+            ("exceptionDetails", js.obj([
+                ("text", js.text("Uncaught")),
+                ("url", js.of("$ORIGIN/?")),
+                ("lineNumber", js.of(41i64)),
+                ("columnNumber", js.of(20i64)),
+                ("exception", js.obj([
+                    ("type", js.text("object")),
+                    ("subtype", js.text("error")),
+                    ("description", js.text("TypeError: Cannot set properties of null (setting 'onsubmit')")),
+                ])),
+            ])),
+        ])))
+        let why = Seen.read(again, 0, ORIGIN).why(kinds())
+        assert why.starts_with("the page threw: TypeError: Cannot set properties of null (setting 'onsubmit') (at http://groceries--ann.fragment.localhost:8790/:42:21) (2 times)") // {why}
+        assert std.text.count(why, "the page threw") == 1 // {why}
+    }
+}
+
+/// Goal: a page that works reads as one: live up, its query answered,
+/// the other tab's presence heard, nothing said wrong.
+test "a working page reads as one" {
+    let events: Vec<std.json.Value> = [document("d", "$ORIGIN/", 200)]
+    events.append_cloned(opened("w1", "me", 1))
+    events.append_cloned([
+        sent("w1", js.obj([("type", js.text("query")), ("id", js.text("live-1")), ("op", js.text("list")), ("input", js.obj([]))])),
+        received("w1", js.obj([("type", js.text("result")), ("id", js.text("live-1")), ("result", js.obj([("items", js.list([]))]))])),
+        sent("w1", js.obj([("type", js.text("presence")), ("data", js.obj([("joined", js.of(1i64))]))])),
+        // its own presence, echoed, is not another's
+        received("w1", js.obj([
+            ("type", js.text("presence")),
+            ("id", js.text("me")),
+            ("principal", js.text("npub1ann")),
+            ("data", js.obj([("joined", js.of(1i64))])),
+        ])),
+        received("w1", js.obj([("type", js.text("changed"))])),
+        // a live query's next run shares its id
+        sent("w1", js.obj([("type", js.text("query")), ("id", js.text("live-1")), ("op", js.text("list")), ("input", js.obj([]))])),
+        received("w1", js.obj([
+            ("type", js.text("result")),
+            ("id", js.text("live-1")),
+            ("result", js.obj([("items", js.list([js.text("oat milk")]))])),
+        ])),
+        event("Runtime.consoleAPICalled", js.obj([("type", js.text("log")), ("args", js.list([js.obj([("type", js.text("string")), ("value", js.text("hi"))])]))])),
+    ])
+    let seen = Seen.read(events, 0, ORIGIN)
+    assert seen.quiet() && seen.live() // {}
+    assert seen.why(kinds()) == "nothing went wrong that it said"
+    assert [seen.asked.len(), seen.pending(), seen.presence_sent, seen.others_heard, seen.present_at_hello()] == [2u64, 0, 1, 0, 1]
+    assert seen.queries(kinds()).all({ q => js.at(q, "answer") == js.text("result") })
+    let more = events.clone()
+    more.push(received("w1", js.obj([
+        ("type", js.text("presence")),
+        ("id", js.text("other")),
+        ("principal", js.text("npub1ann")),
+        ("data", js.obj([("joined", js.of(2i64))])),
+    ])))
+    more.push(received("w1", js.obj([("type", js.text("presence")), ("id", js.text("gone")), ("principal", js.text("npub1ann")), ("data", .Null)])))
+    assert Seen.read(more, 0, ORIGIN).others_heard == 1 // another's arrival is heard; a leaving is not one
+}
+
+/// Goal: each way the live connection fails is said as itself.
+test "a socket that failed says how" {
+    provide { e2e.Host } {
+        let created = event("Network.webSocketCreated", js.obj([("requestId", js.text("w")), ("url", js.text("ws://groceries--ann.fragment.localhost:8790/__live"))]))
+        let refused = Seen.read([created.clone(), event("Network.webSocketHandshakeResponseReceived", js.obj([("requestId", js.text("w")), ("response", js.obj([("status", js.of(403i64))]))]))], 0, ORIGIN)
+        assert !refused.live() && refused.why(kinds()).contains("its socket to __live was refused: 403")
+        let silent = Seen.read([created.clone(), event("Network.webSocketHandshakeResponseReceived", js.obj([("requestId", js.text("w")), ("response", js.obj([("status", js.of(101i64))]))]))], 0, ORIGIN)
+        assert !silent.live() && silent.why(kinds()).contains("never said hello")
+        let unanswered = Seen.read([created.clone()], 0, ORIGIN)
+        assert unanswered.why(kinds()).contains("never got an answer")
+        let closed = opened("w", "me", 0)
+        closed.push(event("Network.webSocketClosed", js.obj([("requestId", js.text("w"))])))
+        assert !Seen.read(closed, 0, ORIGIN).live()
+        // a socket to another origin, or another path, is not its live connection
+        let elsewhere = Seen.read([event("Network.webSocketCreated", js.obj([("requestId", js.text("x")), ("url", js.text("ws://other--ann.fragment.localhost:8790/__live"))]))], 0, ORIGIN)
+        assert elsewhere.sockets.is_empty()
+        assert is_live("wss://a--b--p5.finite.place/__live", "https://a--b--p5.finite.place") && !is_live("wss://a--b--p5.finite.place/__live/x", "https://a--b--p5.finite.place")
+        let said = opened("w", "me", 0)
+        said.push(received("w", js.obj([("type", js.text("error")), ("message", js.text("unknown channel groceries"))])))
+        assert Seen.read(said, 0, ORIGIN).why(kinds()).contains("the fragment said: unknown channel groceries")
+    }
+}
+
+/// Goal: the page's own query is every run it made, over its socket or
+/// HTTP (an operation its manifest calls a query), and one that
+/// answered an error, or not at all, says so; a mutation is no query.
+test "its queries and calls are read with their answers" {
+    provide { e2e.Host } {
+        let events = opened("w", "me", 0)
+        events.append_cloned([
+            sent("w", js.obj([("type", js.text("query")), ("id", js.text("live-1")), ("op", js.text("list")), ("input", js.obj([]))])),
+            received("w", js.obj([
+                ("type", js.text("result")),
+                ("id", js.text("live-1")),
+                ("error", js.text("app_error")),
+                ("status", js.of(500i64)),
+                ("message", js.text("no such table: items")),
+            ])),
+            sent("w", js.obj([("type", js.text("query")), ("id", js.text("live-2")), ("op", js.text("count")), ("input", js.obj([]))])),
+            event("Network.requestWillBeSent", js.obj([
+                ("requestId", js.text("h1")),
+                ("type", js.text("Fetch")),
+                ("request", js.obj([("url", js.of("$ORIGIN/__op/list")), ("method", js.text("POST"))])),
+            ])),
+            event("Network.responseReceived", js.obj([
+                ("requestId", js.text("h1")),
+                ("type", js.text("Fetch")),
+                ("response", js.obj([("url", js.of("$ORIGIN/__op/list")), ("status", js.of(200i64))])),
+            ])),
+            event("Network.requestWillBeSent", js.obj([
+                ("requestId", js.text("h2")),
+                ("type", js.text("Fetch")),
+                ("request", js.obj([("url", js.of("$ORIGIN/__op/add")), ("method", js.text("POST"))])),
+            ])),
+            event("Network.responseReceived", js.obj([
+                ("requestId", js.text("h2")),
+                ("type", js.text("Fetch")),
+                ("response", js.obj([("url", js.of("$ORIGIN/__op/add")), ("status", js.of(400i64))])),
+            ])),
+            event("Network.requestWillBeSent", js.obj([
+                ("requestId", js.text("h3")),
+                ("type", js.text("Fetch")),
+                ("request", js.obj([("url", js.of("$ORIGIN/__op/add")), ("method", js.text("POST"))])),
+            ])),
+            event("Network.loadingFailed", js.obj([("requestId", js.text("h3")), ("type", js.text("Fetch")), ("errorText", js.text("net::ERR_CONNECTION_RESET"))])),
+        ])
+        let seen = Seen.read(events, 0, ORIGIN)
+        let queries = seen.queries(kinds())
+        assert queries.map({ q => (base.must(js.at(q, "op").as_str(), "its op"), base.must(js.at(q, "via").as_str(), "its way"), js.at(q, "answer").clone()) }) == [
+            ("list", "socket", js.text("500 app_error: no such table: items")),
+            ("count", "socket", js.text("no answer")),
+            ("list", "http", js.text("result")),
+        ]
+        assert seen.pending() == 1 // the count asked, unanswered
+        let why = seen.why(kinds())
+        assert why.contains("its query list (socket) answered 500 app_error: no such table: items") && why.contains("its query count (socket) answered no answer") // {why}
+        // a query's own error comes before its echo, the load the browser says failed
+        let echoed = events.clone()
+        echoed.push(event("Log.entryAdded", js.obj([
+            ("entry", js.obj([
+                ("source", js.text("network")),
+                ("level", js.text("error")),
+                ("text", js.text("Failed to load resource: the server responded with a status of 422 (Unprocessable Entity)")),
+                ("url", js.of("$ORIGIN/__op/list")),
+            ])),
+        ])))
+        let why = Seen.read(echoed, 0, ORIGIN).why(kinds())
+        assert base.must((try why.find("its query list")).ok(), "the query") < base.must((try why.find("a load failed")).ok(), "the load") // {why}
+        assert why.contains("its call add answered 400") && why.contains("its call add failed: net::ERR_CONNECTION_RESET") // {why}
+        // a page that asked nothing has no query, and says nothing of one
+        assert Seen.read(opened("w", "me", 0), 0, ORIGIN).queries(kinds()).is_empty()
+    }
+}
+
+/// Goal: a page sent to a refusal (another's app, a session the
+/// fragment's origin lost) is not a page that loaded; one past what is
+/// kept says so.
+test "a refused document and a flood are said" {
+    provide { e2e.Host } {
+        let seen = Seen.read([document("d", "$ORIGIN/", 403)], 0, ORIGIN)
+        assert seen.why(kinds()).contains("its document answered 403")
+        let none = Seen.read([], 0, ORIGIN)
+        assert none.why(kinds()).contains("no document answered") && none.document().is_none()
+        let flood = Seen.read(opened("w", "me", 0), 7, ORIGIN)
+        assert !flood.quiet() && flood.why(kinds()).contains("7 of its events came past") // {}
+    }
+}
+
+/// A main-frame document requested: its frame `F`, its loader its request.
+priv fn navigated(request: str, url: str) -> std.json.Value {
+    event("Network.requestWillBeSent", js.obj([
+        ("requestId", js.of(request)),
+        ("loaderId", js.of(request)),
+        ("frameId", js.text("F")),
+        ("type", js.text("Document")),
+        ("request", js.obj([("url", js.of(url)), ("method", js.text("GET"))])),
+    ]))
+}
+
+priv const ITEM: str = "oat milk 1a2b"
+
+/// The first tab, loaded and live, its list run once (empty): a page
+/// as `app_works` stamps it before the item is added.
+priv fn loaded() -> Vec<std.json.Value> {
+    let events: Vec<std.json.Value> = [navigated("d", "$ORIGIN/"), document("d", "$ORIGIN/", 200)]
+    events.append_cloned(opened("w", "me", 0))
+    events.append_cloned([
+        sent("w", js.obj([("type", js.text("query")), ("id", js.text("live-1")), ("op", js.text("list")), ("input", js.obj([]))])),
+        received("w", js.obj([("type", js.text("result")), ("id", js.text("live-1")), ("result", js.obj([("todos", js.list([]))]))])),
+        sent("w", js.obj([("type", js.text("subscribe")), ("channel", js.text("activity")), ("last", js.of(20i64))])),
+    ])
+    events
+}
+
+/// The item added: its line of activity, and the fragment's word that
+/// its state changed.
+priv fn added() -> Vec<std.json.Value> {
+    [
+        received("w", js.obj([
+            ("type", js.text("record")),
+            ("channel", js.text("activity")),
+            ("seq", js.of(1i64)),
+            ("body", js.obj([("did", js.text("added")), ("text", js.of(ITEM))])),
+        ])),
+        received("w", js.obj([("type", js.text("changed"))])),
+    ]
+}
+
+/// Goal (Alex's review of #547): the item is in the list its query
+/// backs, not anywhere in the page. Method: a page whose activity
+/// arrives, and whose list is never run again, fails, though a line of
+/// activity names the item; one whose query answers with it, over its
+/// socket or HTTP, passes.
+test "the item is in the list its query answers" {
+    provide { e2e.Host } {
+        let stale = loaded()
+        stale.append_cloned(added())
+        let seen = Seen.read(stale, 0, ORIGIN)
+        let why = base.refusal((try listed(seen, true, [], ITEM, seen.loads()))).says
+        assert why.contains("no run of its own query answered with “oat milk 1a2b”") // {why}
+        // its query run again, answered with it (in another case: what the app stored)
+        let fresh = stale.clone()
+        fresh.append_cloned([
+            sent("w", js.obj([("type", js.text("query")), ("id", js.text("live-1")), ("op", js.text("list")), ("input", js.obj([]))])),
+            received("w", js.obj([
+                ("type", js.text("result")),
+                ("id", js.text("live-1")),
+                ("result", js.obj([
+                    ("todos", js.list([js.obj([("id", js.of(1i64)), ("text", js.text("Oat milk 1a2b")), ("done", js.yes(false))])])),
+                ])),
+            ])),
+        ])
+        let seen = Seen.read(fresh, 0, ORIGIN)
+        assert (try listed(seen, true, [], ITEM, 1)).is_ok()
+        // and a list that does not show it, though its query answered with it
+        assert base.refusal((try listed(seen, false, [], ITEM, 1))).says.contains("its list does not show “oat milk 1a2b”")
+        // over HTTP: a run's answer, its body
+        let seen = Seen.read(stale, 0, ORIGIN)
+        assert (try listed(seen, true, [r#"{"todos":[{"text":"oat milk 1a2b"}]}"#], ITEM, 1)).is_ok()
+        assert (try listed(seen, true, [r#"{"todos":[]}"#], ITEM, 1)).is_err()
+    }
+}
+
+/// Goal (Alex's review of #547): a page that reloads to show the item
+/// is no live update. Method: its main frame loads again after the
+/// stamp and its new document's query answers with the item: it fails,
+/// saying it reloaded; the sign-in's redirects are one load, and a
+/// frame inside the page is not the page.
+test "a reload is no live update" {
+    provide { e2e.Host } {
+        let events: Vec<std.json.Value> = [
+            event("Network.requestWillBeSent", js.obj([
+                ("requestId", js.text("d")),
+                ("loaderId", js.text("d")),
+                ("frameId", js.text("F")),
+                ("type", js.text("Document")),
+                ("request", js.obj([("url", js.of("$ORIGIN/"))])),
+            ])),
+            event("Network.requestWillBeSent", js.obj([
+                ("requestId", js.text("d")),
+                ("loaderId", js.text("d")),
+                ("frameId", js.text("F")),
+                ("type", js.text("Document")),
+                ("request", js.obj([("url", js.of("$ORIGIN/__signin?token=secret"))])),
+                ("redirectResponse", js.obj([
+                    ("url", js.text("http://127.0.0.1:8790/auth/fragment?name=groceries--ann&return=/")),
+                    ("status", js.of(302i64)),
+                ])),
+            ])),
+        ]
+        events.append_cloned(seq.after(loaded(), 1))
+        events.push(event("Network.requestWillBeSent", js.obj([
+            ("requestId", js.text("i")),
+            ("loaderId", js.text("i")),
+            ("frameId", js.text("G")),
+            ("type", js.text("Document")),
+            ("request", js.obj([("url", js.text("https://example.com/"))])),
+        ])))
+        let seen = Seen.read(events, 0, ORIGIN)
+        assert seen.loads() == 1 // {:?}
+        let stamp = seen.loads()
+        events.append_cloned(added())
+        events.push(navigated("d2", "$ORIGIN/?"))
+        events.push(document("d2", "$ORIGIN/", 200))
+        events.append_cloned(opened("w2", "me2", 0))
+        events.append_cloned([
+            sent("w2", js.obj([("type", js.text("query")), ("id", js.text("live-1")), ("op", js.text("list")), ("input", js.obj([]))])),
+            received("w2", js.obj([
+                ("type", js.text("result")),
+                ("id", js.text("live-1")),
+                ("result", js.obj([("todos", js.list([js.obj([("text", js.of(ITEM))])]))])),
+            ])),
+        ])
+        let seen = Seen.read(events, 0, ORIGIN)
+        let why = base.refusal((try listed(seen, true, [], ITEM, stamp))).says
+        assert why.starts_with("the page loaded again while the item was added (at $ORIGIN/)") // {why}
+        assert (try listed(seen, true, [], ITEM, seen.loads())).is_ok() // stamped after the reload, it is the page
+    }
+}
+
+/// Goal (Alex's review of #547): a page past what a watched page keeps
+/// passes nothing on what came after. Method: a healthy page's events,
+/// to the limit, then its query failing and a throw, past it: each
+/// check that reads the whole visit fails, saying how many were unread.
+test "a page past what is kept is unread" {
+    provide { e2e.Host } {
+        let w = fragment.e2e.browser.Watched.default()
+        let healthy = loaded()
+        healthy.append_cloned(added())
+        healthy.append_cloned([
+            sent("w", js.obj([("type", js.text("query")), ("id", js.text("live-1")), ("op", js.text("list")), ("input", js.obj([]))])),
+            received("w", js.obj([
+                ("type", js.text("result")),
+                ("id", js.text("live-1")),
+                ("result", js.obj([("todos", js.list([js.obj([("text", js.of(ITEM))])]))])),
+            ])),
+        ])
+        let log = event("Runtime.consoleAPICalled", js.obj([
+            ("type", js.text("log")),
+            ("args", js.list([js.obj([("type", js.text("string")), ("value", js.text("tick"))])])),
+        ]))
+        let pad = fragment.e2e.browser.WATCHED_EVENTS_MAX - healthy.len()
+        for e in seq.joined(healthy, seq.repeat(log, pad)) {
+            w.keep(e.clone())
+        }
+        let prefix = Seen.read(w.events, w.dropped, ORIGIN)
+        assert prefix.quiet() && (try all_answered([("first", prefix.clone())], kinds())).is_ok() && (try listed(prefix, true, [], ITEM, 1)).is_ok() // {}
+        w.keep(sent("w", js.obj([("type", js.text("query")), ("id", js.text("live-1")), ("op", js.text("list")), ("input", js.obj([]))])))
+        w.keep(received("w", js.obj([
+            ("type", js.text("result")),
+            ("id", js.text("live-1")),
+            ("error", js.text("app_error")),
+            ("status", js.of(500i64)),
+            ("message", js.text("no such table: todos")),
+        ])))
+        w.keep(event("Runtime.exceptionThrown", js.obj([
+            ("exceptionDetails", js.obj([("text", js.text("Uncaught")), ("exception", js.obj([("description", js.text("TypeError: x is undefined"))]))])),
+        ])))
+        assert (w.events.len(), w.dropped) == (fragment.e2e.browser.WATCHED_EVENTS_MAX, 3)
+        let seen = Seen.read(w.events, w.dropped, ORIGIN)
+        let unread = "3 of its events came past the ${fragment.e2e.browser.WATCHED_EVENTS_MAX} a watched page keeps, so what it did after them is unread"
+        assert !seen.quiet() && seen.why(kinds()).contains(unread) // {}
+        assert base.refusal((try all_answered([("first", seen.clone())], kinds()))).says == "the first tab: $unread"
+        assert base.refusal((try listed(seen, true, [], ITEM, 1))).says == unread
+    }
+}

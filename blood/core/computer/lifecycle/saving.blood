@@ -1,0 +1,196 @@
+/// Its saves, as the lifecycle runs them (docs/computers.md, Durability): an
+/// awake save once work ends or runs long, and a sleep's hold, save and stop.
+namespace fragment.core.computer.lifecycle.saving
+
+/// The save under way (awake, or a sleep's), by its step, and since when
+/// that step began (its deadline counts from there).
+@derive(Copy, Eq, shape.Serde)
+@shape.Serde(rename_all: "snake_case", tag: "step")
+pub enum Saving {
+    /// The DO touched the hold and waits for the guest's `held`.
+    Hold { since_ms: i64 },
+    /// The DO saves `/data` (`held`: the guest answered), as save `seq`.
+    /// `unheld`: awake, it let go of its hold once its home's record was
+    /// taken (`Event::HomeSaved`), and takes its work's as its guest works.
+    Save {
+        since_ms: i64,
+        held: bool,
+        seq: u64,
+        @shape.Serde(default: true, omit_empty: true)
+        unheld: bool,
+    },
+    /// A sleep's last step: snapshot (`saved`: its save worked), signal,
+    /// wait, destroy.
+    Stop { since_ms: i64, saved: bool },
+}
+
+/// `unheld` is written only where it is true, and read false where it is
+/// left out (`skip_serializing_if`), which the derive cannot say.
+impl std.Json for Saving {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        match x {
+            .Hold { since_ms } => {
+                o.field("step", "hold")
+                o.field("since_ms", since_ms)
+            }
+            .Save { since_ms, held, seq, unheld } => {
+                o.field("step", "save")
+                o.field("since_ms", since_ms)
+                o.field("held", held)
+                o.field("seq", seq)
+                o.field_if(unheld, "unheld", unheld)
+            }
+            .Stop { since_ms, saved } => {
+                o.field("step", "stop")
+                o.field("since_ms", since_ms)
+                o.field("saved", saved)
+            }
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Saving.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = js.fields(bytes, mut at, depth)?
+        let named: str = f.need("step")?
+        match named {
+            "hold" => Saving.Hold { since_ms: f.need("since_ms")? },
+            "save" => Saving.Save { since_ms: f.need("since_ms")?, held: f.need("held")?, seq: f.need("seq")?, unheld: f.or("unheld", false)? },
+            "stop" => Saving.Stop { since_ms: f.need("since_ms")?, saved: f.need("saved")? },
+            _ => fail js.refused(start, "unknown variant `$named`"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Saving")
+    }
+}
+
+pub fn Saving.since_ms(move me: Saving) -> i64 {
+    match me {
+        .Hold { since_ms } | .Save { since_ms, .. } | .Stop { since_ms, .. } => since_ms,
+    }
+}
+
+pub fn Saving.deadline_ms(move me: Saving) -> i64 {
+    let ms = match me {
+        .Hold { .. } => fragment.core.computer.limits.HOLD_DEADLINE_MS,
+        .Save { .. } => fragment.core.computer.limits.SAVE_DEADLINE_MS,
+        .Stop { .. } => fragment.core.computer.limits.SLEEP_DEADLINE_MS,
+    }
+    me.since_ms() + ms
+}
+
+/// The save under way, if one is.
+pub fn fragment.core.computer.lifecycle.Lifecycle.saving(me: fragment.core.computer.lifecycle.Lifecycle) -> Option<Saving> {
+    me.saving
+}
+
+/// Begins a sleep: its hold first (any save that was due, or under way,
+/// is the sleep's own). `owner`, `restarting`, `owes_start`: the
+/// `Phase::Sleeping` it is.
+pub fn fragment.core.computer.lifecycle.Lifecycle.sleep(mut me: fragment.core.computer.lifecycle.Lifecycle, generation: u64, now_ms: i64, pair3: (bool, bool, bool), mut step: fragment.core.computer.lifecycle.event.Step) {
+let (owner, restarting, owes_start) = pair3
+    me.phase = fragment.core.computer.lifecycle.Phase.Sleeping { generation, since_ms: now_ms, owner, restarting, owes_start }
+    me.saving = .Some(Saving.Hold { since_ms: now_ms })
+    me.save_due_ms = .None
+    me.busy_since_ms = .None
+    me.save_asked_ms = now_ms
+    step.actions.push(fragment.core.computer.lifecycle.event.Action.Sleep { generation })
+}
+
+/// Whether something that wants it now cancels the sleep under way: an
+/// idle one (not its owner's, nor a restart) still at its hold or its
+/// save. Once its stop begins, its container is going: not then.
+pub fn fragment.core.computer.lifecycle.Lifecycle.cancels_sleep(me: fragment.core.computer.lifecycle.Lifecycle) -> bool {
+    (me.phase is .Sleeping { owner: false, .. }) && (me.saving is .Some(.Hold { .. } | .Save { .. }))
+}
+
+/// Its idle sleep is cancelled (`cancels_sleep`): awake again on the
+/// container it has, nothing restored and nothing started. A hold not
+/// answered yet is let go at once, and the save it was for is due when
+/// work settles (a turn's end saves instead). A save under way goes on
+/// as an awake save, held to its end as any is: a backup cut short is
+/// never sure to be whole or gone, and one that goes on is reported,
+/// and kept or failed, as every awake save is. It is awake as it was
+/// before its sleep began (a moment before it), so its sleep's save,
+/// asked as that began, is one this awake run made (`idle_and_kept`);
+/// a keepalive open is busy from now (its saves every `SAVE_EVERY_MS`).
+pub fn fragment.core.computer.lifecycle.Lifecycle.sleep_cancelled(mut me: fragment.core.computer.lifecycle.Lifecycle, generation: u64, now_ms: i64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    assert me.cancels_sleep() // only an idle sleep, before its stop, is cancelled
+    let slept_ms = match me.phase {
+        .Sleeping { since_ms, .. } => since_ms,
+        _ => base.broken("a cancel is of a sleep"),
+    }
+    me.phase = fragment.core.computer.lifecycle.Phase.Awake { generation, since_ms: slept_ms - 1 }
+    if me.keepalives > 0 {
+        me.busy_since_ms = .Some(now_ms)
+    }
+    if (me.saving is .Some(.Hold { .. })) {
+        me.saving = .None
+        if me.keepalives == 0 {
+            me.save_due_ms = .Some(now_ms + fragment.core.computer.limits.SAVE_SETTLE_MS)
+        }
+        step.actions.push(fragment.core.computer.lifecycle.event.Action.Unhold { generation })
+    }
+}
+
+/// Begins a save while it stays awake: its hold first.
+pub fn fragment.core.computer.lifecycle.Lifecycle.hold_for_save(mut me: fragment.core.computer.lifecycle.Lifecycle, generation: u64, now_ms: i64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    assert (me.phase is .Awake { .. }) && me.saving.is_none() // an awake save begins with none under way
+    me.saving = .Some(Saving.Hold { since_ms: now_ms })
+    me.save_due_ms = .None
+    me.save_asked_ms = now_ms
+    step.actions.push(fragment.core.computer.lifecycle.event.Action.Hold { generation })
+}
+
+/// The hold answered (or its wait ran out): the save itself.
+pub fn fragment.core.computer.lifecycle.Lifecycle.save(mut me: fragment.core.computer.lifecycle.Lifecycle, generation: u64, held: bool, now_ms: i64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    me.save_seq += 1
+    me.saving = .Some(Saving.Save { since_ms: now_ms, held, seq: me.save_seq, unheld: false })
+    step.actions.push(fragment.core.computer.lifecycle.event.Action.Save { generation, held, seq: me.save_seq })
+}
+
+/// Save `seq`'s home's record is taken (`Event::HomeSaved`). The hold
+/// was for the home, whose databases the guest copied under it
+/// (docs/computers.md, "The hold"): an awake save lets go of it now,
+/// once, so its guest claims turns again while its work is copied, as
+/// tools already running always wrote to it during a save. A sleep's
+/// save keeps its hold until its container is gone.
+pub fn fragment.core.computer.lifecycle.Lifecycle.home_saved(mut me: fragment.core.computer.lifecycle.Lifecycle, generation: u64, seq: u64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    let .Some(.Save { since_ms, held, seq: s, unheld }) = me.saving else { return }
+    if s == seq && !unheld && (me.phase is .Awake { generation: g, .. } && g == generation) {
+        me.saving = .Some(Saving.Save { since_ms, held, seq: s, unheld: true })
+        step.actions.push(fragment.core.computer.lifecycle.event.Action.Unhold { generation })
+    }
+}
+
+/// Whether the guest of start `generation` may be let go of now: it is
+/// awake (or starting, from a snapshot its sleep held), and no hold,
+/// nor a save that holds it, is under way (none, or an awake save past
+/// its home). The DO asks it as it unmarks, so an unhold never takes a
+/// newer hold's mark (a sleep's, asked meanwhile).
+pub fn fragment.core.computer.lifecycle.Lifecycle.lets_go(me: fragment.core.computer.lifecycle.Lifecycle, generation: u64) -> bool {
+    let runs = match me.phase {
+        .Awake { generation: g, .. } | .Starting { generation: g, .. } => g == generation,
+        _ => false,
+    }
+    runs && (me.saving.is_none() || (me.saving is .Some(.Save { unheld: true, .. })))
+}
+
+/// A save worked: nothing of this life is unsaved since it was asked,
+/// and what its view said of its saves goes, whichever life said it (a
+/// life before it that slept unsaved says so until a save works).
+pub fn fragment.core.computer.lifecycle.Lifecycle.saved(mut me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    // what was done before its ask is in it (stored before `kept_ms`, never)
+    if me.kept_ms > 0 {
+        me.kept_ms = std.num.max(me.kept_ms, me.save_asked_ms)
+    }
+    me.save_failures = 0
+    me.failing = .None
+    me.end_unsaved(now_ms, mut step)
+    step.note = fragment.core.computer.lifecycle.event.SaveNote.Clear
+}
+

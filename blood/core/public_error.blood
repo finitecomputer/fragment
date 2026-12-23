@@ -1,0 +1,169 @@
+/// What a refusal says to whoever asked, outside the platform
+/// (docs/security/error-responses.md, for the CASA assessment). The
+/// platform's own failures (`host_failed`, a 500) carry messages for
+/// operators: a JavaScript error's text, a store's answer, a binding's
+/// name, an internal id. Past the cell's edge they say a fixed sentence
+/// and a reference instead, and the detail goes only to the Worker's logs
+/// under that reference.
+///
+/// Every other code's message is the asker's to act on, written for them
+/// (what was wrong, what to do), and stays. That includes
+/// `upstream_failed` (a 502): its messages say which service failed and
+/// whether a model's call was charged. A vendor's own words (its answer's
+/// body or `message`) are kept out of them where they are made, and
+/// logged there instead (cell/src/cs.rs, keys.rs, stripe.rs).
+///
+/// Inside the platform (an object answering the router) a refusal keeps
+/// its whole message: it is cut at the edge (cell/src/lib.rs).
+namespace fragment.core.public_error
+
+/// The words a refusal of `code` says in place of its own past the edge,
+/// or `None` where its own message is the asker's to read.
+pub fn redacted(code: fragment.proto.ErrorCode) -> Option<str> {
+    match code {
+        .HostFailed => .Some("something went wrong on our side; try again, and if it keeps happening, tell us this reference"),
+        // its message wraps the registry's own refusal, a storage error's
+        // words among them (cell/src/lib.rs `registry_round_trip`)
+        .RegistryUnavailable => .Some("the identity registry did not answer; try again shortly, and if it keeps happening, tell us this reference"),
+        _ => .None,
+    }
+}
+
+/// Marks a refusal one of the platform's objects answered (the cell's
+/// `CellError::response`), its value the refusal's code (`mark`), so the
+/// edge says it from the mark alone (`said`), whatever its body holds or
+/// however long it is. Never a foreign answer's: an app's, a computer
+/// image's or a vendor's is stripped of it where it enters the platform
+/// (`forged`), and every answer leaving the Worker is stripped of it (the
+/// cell's `error::public_answer`), so no one outside sends or reads it.
+pub const MARK: str = "x-fragment-platform-refusal"
+
+/// `MARK`'s value on a refusal of `code`: the code's wire name.
+pub fn mark(code: fragment.proto.ErrorCode) -> str {
+    let quoted = shape.text(code)
+    "${quoted.trim_matches("\"")}"
+}
+
+/// The code a marked answer's `MARK` names. Only the platform sets one,
+/// in this release (an object refuses another release's call,
+/// docs/MODEL.md), so an unknown one is no answer to trust: `host_failed`,
+/// said as the platform's own failure is, none of its body.
+pub fn marked(mark: str) -> fragment.proto.ErrorCode {
+    // as a JSON string: a mark with a quote or a backslash in it is none
+    (shape.decode_bytes(base.bytes("\"$mark\"")) ?? fragment.proto.ErrorCode.HostFailed)
+}
+
+/// What a marked answer (`mark`, its `MARK`) says past the platform's
+/// edge, or to an app's own code (its `env.FILES`, `env.SEARCH`: it may
+/// pass it on to anyone): a redacted code's fixed sentence and
+/// `reference`, at its code's status (`ErrorCode::status`); `None` where
+/// its own message is the asker's (`schema_refused`, a 500 too), and it
+/// passes as it came. The mark decides, never the body: `read` is its
+/// body when it could be read (bounded) as a refusal, and one too large,
+/// not JSON or of another code says the sentence all the same, never
+/// itself.
+pub fn said(mark: str, read: Option<fragment.proto.ErrorBody>, reference: str) -> Option<fragment.proto.ErrorBody> {
+    let code = marked(mark)
+    redacted(code)?
+    let read: Option<fragment.proto.ErrorBody> = match read { .Some(b) if b.error == code => .Some(b.clone()), _ => .None }
+    .Some(fragment.proto.ErrorBody {
+        error: code,
+        message: public_message(code, "", reference),
+        reason: match read { .Some(b) => b.reason.clone(), .None => .None },
+        retry_after_ms: match read { .Some(b) => b.retry_after_ms, .None => .None },
+    })
+}
+
+/// The names among a foreign answer's headers that it is stripped of
+/// where it enters the platform (an app's facet, a computer's port, a
+/// vendor's answer passed through): `MARK`, in any case, so nothing from
+/// outside passes for the platform's own refusal, nor has its message
+/// logged as one under a request's reference.
+pub fn forged(names: Vec<str>) -> Vec<str> {
+    names.filter({ n => std.text.eq_ignore_ascii_case(n, MARK) })
+}
+
+/// The codes `redacted` says words for.
+pub const REDACTED: [fragment.proto.ErrorCode; 2] = [fragment.proto.ErrorCode.HostFailed, fragment.proto.ErrorCode.RegistryUnavailable]
+
+/// The words a call into one of the platform's objects throws when the
+/// runtime will not run the object now: Cloudflare's for an object that
+/// takes no more work (its troubleshooting page, "Durable Object is
+/// overloaded"), and a self-hosted box's for a server with no room left
+/// for it (celld says Cloudflare's, as it does for the rest).
+pub const OVERLOADED: str = "Durable Object is overloaded"
+
+/// What its caller hears then (`ErrorCode::NodeFull`, a 503).
+pub const BUSY: str = "the server is busy right now; try again shortly"
+
+/// The code a call into one of the platform's objects that threw
+/// `thrown` answers: `node_full` when the runtime would not run the object
+/// (`OVERLOADED`), whose caller may try again shortly, else the
+/// platform's own failure (`host_failed`).
+pub fn thrown(thrown: str) -> fragment.proto.ErrorCode {
+    if thrown.contains(OVERLOADED) {
+        fragment.proto.ErrorCode.NodeFull
+    } else {
+        fragment.proto.ErrorCode.HostFailed
+    }
+}
+
+/// The most bytes of an OAuth error code a sign-in's page names.
+pub const OAUTH_ERROR_MAX_BYTES: u64 = 64
+
+/// The OAuth error code (RFC 6749 §4.1.2.1, `access_denied`) a sign-in's
+/// callback names on its page, when its redirect's `error` is shaped like
+/// one: a link anyone made may bring it, so it is checked, not trusted.
+/// Its `error_description` is said only as `oauth_description` allows.
+pub fn oauth_error(error: str) -> Option<str> {
+    let shaped = !error.is_empty() && error.len() <= OAUTH_ERROR_MAX_BYTES && base.bytes(error).all({ b => std.text.is_ascii_lower(b) || b == '_' })
+    (if shaped { .Some(error.clone()) } else { .None })
+}
+
+/// The most characters of a sign-in provider's own description a
+/// sign-in's page says (the identity door cuts its own at 200).
+pub const OAUTH_DESCRIPTION_MAX_CHARS: u64 = 300
+
+/// The `error_description` a sign-in's callback says on its page, beside
+/// its code (`oauth_error`): why the sign-in did not finish, in the words
+/// of the provider of that sign-in (the identity door's own explanations,
+/// docs/self-host.md seam 4; WorkOS's). Only when the redirect's `state` is
+/// the one this browser's own sign-in holds (`bound`, the cell's
+/// `auth::trip_bound`): no one who made a link knows it, so an unbound
+/// redirect's words are whoever made it, and go to the logs alone. Then
+/// without control characters, and at most `OAUTH_DESCRIPTION_MAX_CHARS`
+/// of it: the provider's words to the person, as OAuth means them (RFC
+/// 6749 §4.1.2.1), never an answer's body. The page escapes it.
+pub fn oauth_description(description: str, bound: bool) -> Option<str> {
+    if !bound {
+        return .None
+    }
+    let said = base.map_chars(base.first_chars(description, OAUTH_DESCRIPTION_MAX_CHARS), { c => if base.is_control(c) { std.text.Char(' ') } else { c } })
+    let said = base.trim(said)
+    (if (!said.is_empty()) { .Some("$said") } else { .None })
+}
+
+/// The most bytes of a reference a request may bring (`Cf-Ray` is 16 hex
+/// digits, a dash and an airport code); a longer one is not used.
+pub const REFERENCE_MAX_BYTES: u64 = 40
+
+/// A request's reference, as a log line and its refusal name it: its
+/// `Cf-Ray` when Cloudflare set a well-formed one (so an operator finds
+/// the request in Cloudflare's logs too), else `fallback` (random, made
+/// by the cell).
+pub fn reference(ray: Option<str>, fallback: str) -> str {
+    match ray {
+        .Some(r) => if !r.is_empty() && r.len() <= REFERENCE_MAX_BYTES && base.bytes(r).all({ b => std.text.is_ascii_alnum(b) || b == '-' }) { r.clone() } else { fallback.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+/// A refusal's message past the edge: its own, or `redacted`'s with the
+/// reference that finds its detail in the logs.
+pub fn public_message(code: fragment.proto.ErrorCode, message: str, reference: str) -> str {
+    match redacted(code) {
+        .Some(words) => "$words (reference $reference)",
+        .None => "$message",
+    }
+}
+

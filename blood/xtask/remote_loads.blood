@@ -1,0 +1,390 @@
+/// `cargo xtask check`'s remote-load pass: no page of this repo loads a
+/// script, stylesheet or font, or any file, from another domain. "Not from
+/// any external domain (like google fonts, or third party scripts. huge
+/// security hole and privacy leak)" (Paul, 2026-11-19): another host's
+/// script runs as our origin, and every load tells that host who opened
+/// the page. We serve our own files from the release (crates/templates) on
+/// the page's own origin, and loading one late or preloading it is fine.
+/// Our origin differs per deployment (dev, preview, production), so a page
+/// names its own files by a relative or root path: an absolute URL in a
+/// load (`http:`, `https:` or `//`) is another domain's by definition, and
+/// every one is refused.
+///
+/// What a load is, by kind of file:
+/// - a page (`.html`, `.htm`, `.svg`): a tag's `src`, a `<link>`'s `href`
+///   (a stylesheet, preconnect, preload or icon: each loads or connects),
+///   spaces around their `=` or not, and its inline styles' and scripts'
+///   loads below;
+/// - a stylesheet (`.css`): `@import`, and `url()` (a font's `src`, an image);
+/// - a script (`.js`, `.mjs`, `.cjs`): a statement's `import … from` and
+///   `import "…"` (not the words in a string of prose), `import()`,
+///   `importScripts()`, and an element's `.src` or `.href` set, a `src` or
+///   `href` property (`Object.assign(link, {href: …})`), or
+///   `setAttribute("src" | "href", …)`, to a URL written out (a script that
+///   adds a stylesheet: an anchor's `href` a person follows is no load, and
+///   is named in `ALLOWED`);
+/// - Rust that renders pages (`RENDERS_PAGES`): a tag's `src`, a
+///   `<link>`'s `href`, and `@import` (not `url(`, a Rust function's name).
+///
+/// Which files: each one git tracks or would add (`js_syntax::listed`) of
+/// those kinds that is served (`served`: not a test), less
+/// `js_syntax::VENDORED`, found in code and in comments alike (so no
+/// exception hides in one). A person's own fragment is theirs and may load
+/// what it likes: this pass reads this repo alone.
+///
+/// An exception is a place that must name another domain where a load
+/// would: `ALLOWED`, each with why (today, two anchors a person follows).
+/// As in html_sinks.rs, an entry that no longer matches fails the check.
+///
+/// What a text scan cannot see, and review must: a URL a script builds at
+/// run time (`link.href = host + path`, `new Worker(url)`), and a load in a
+/// kind of file not named above.
+namespace fragment.xtask.remote_loads
+
+/// Where Rust renders pages of its own: the cell's notices and views, and
+/// the images' servers' pages.
+priv const RENDERS_PAGES: [str; 2] = ["cell/src/", "images/"]
+
+/// The places that must name another domain where a load would, each
+/// `(path, URL prefix, why)`.
+pub const ALLOWED: [(str, str, str); 2] = [
+    ("cell/shell/settings.js", "https://github.com/finitecomputer/fragment/commit/", "an anchor a person follows (Settings' release, its commit): a link, not a load"),
+    ("images/bridge/src/simplex/page.html", "https://simplex.chat/", "an anchor a person follows (where to get SimpleX): a link, not a load"),
+]
+
+/// Files the walk must read: a walk that misses one is broken, not clean.
+priv const MUST_READ: [str; 6] = [
+    "cell/fragment.css",
+    "cell/shell/index.html",
+    "cell/src/share.rs",
+    "templates/chat/site/index.html",
+    "templates/sessions/site/index.html",
+    "images/bridge/src/simplex/page.html",
+]
+
+/// More files than this means the walk reached something it should not
+/// (an unignored node_modules or target): the repo has about 1,000.
+priv const FILES_MAX: u64 = 5_000
+
+/// How a file loads, by its kind.
+@derive(Copy, Eq)
+pub enum Kind {
+    Page,
+    Style,
+    Script,
+    Rust,
+}
+
+/// A file's kind, by its path: none for a file this pass does not read.
+pub fn kind(path: str) -> Option<Kind> {
+    let name = base.last_part(path, "/")
+    match base.rsplit_once(name, ".")?.1 {
+        "html" | "htm" | "svg" => .Some(Kind.Page),
+        "css" => .Some(Kind.Style),
+        "js" | "mjs" | "cjs" | "ts" => .Some(Kind.Script),
+        "rs" => if RENDERS_PAGES.any({ p => path.starts_with(p) }) { .Some(Kind.Rust) } else { .None },
+        _ => .None,
+    }
+}
+
+/// A file to read: its path, kind and text.
+pub struct Source {
+    pub path: str,
+    pub kind: Kind,
+    pub text: str,
+}
+
+/// A load from another domain: where, what loads, and its URL.
+@derive(Eq)
+pub struct Load {
+    pub path: str,
+    pub line: u64,
+    pub what: str,
+    pub url: str,
+}
+
+/// Whether a file is one a browser may be served: a test is run, never
+/// served (`*.test.mjs`, the e2e's harness and fixtures in crates/e2e/), and
+/// mocks pages' URLs freely.
+pub fn served(path: str) -> bool {
+    !(path.starts_with("crates/e2e/") || path.ends_with(".test.mjs") || path.ends_with(".test.js"))
+}
+
+/// The repo's served files of the kinds read, less the vendored.
+pub fn sources(root: str) -> Vec<Source> needs { task.All } fails { base.Oops } {
+    let out = []
+    for path in fragment.xtask.js_syntax.listed(root)?.list() {
+        let .Some(kind) = kind(path) else { continue }
+        if fragment.xtask.js_syntax.vendored(path) || !served(path) {
+            continue
+        }
+        let text = sh.read_text(paths.join(root, path)) catch { e => fail base.within(e, "read $path") }
+        out.push(Source { path: path.clone(), kind, text })
+        if !(out.len() <= FILES_MAX) { fail base.oops("more than $FILES_MAX files to read for remote loads: is node_modules or target no longer ignored?") }
+    }
+    for path in MUST_READ {
+        if !(out.any({ s => s.path == path })) { fail base.oops("the walk did not read $path: it is broken") }
+    }
+    out
+}
+
+/// Where the absolute URL `lower` names from `from` lies, past spaces, a
+/// backslash (a Rust string's escaped quote) and a quote: `http:`,
+/// `https:` or `//`, in any case (`lower` is lowercase). A relative or
+/// root path, `data:` and a template's blank are none.
+priv fn absolute(lower: str, from: u64) -> Option<(u64, u64)> {
+    let start = sh.past(lower, from, " \t\n\r\\\"'`")
+    if !(sh.at(lower, start, "http:") || sh.at(lower, start, "https:") || sh.at(lower, start, "//")) {
+        return .None
+    }
+    .Some((start, sh.until(lower, start, "\"'`)\\ \t\n\r>")))
+}
+
+/// A byte of an identifier: past ASCII there is none.
+priv fn ident(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '$' || b == '-'
+}
+
+/// Whether an identifier's character stands at `i`.
+priv fn ident_at(lower: str, i: u64) -> bool {
+    i < lower.len() && ident(lower.byte(i))
+}
+
+/// Where `word` starts a word in `lower`: no identifier character before it.
+priv fn starts(lower: str, word: str) -> Vec<u64> requires word.len() > 0 {
+    sh.indices(lower, word).filter({ i => i == 0 || !ident_at(lower, i - 1) })
+}
+
+/// Where the text at `i` goes on, past its spaces.
+priv fn spaced(text: str, i: u64) -> u64 {
+    sh.past(text, i, " \t\n\r")
+}
+
+/// Where the text goes on after its spaces and `mark`, when `mark` follows.
+priv fn marked(text: str, i: u64, mark: str) -> Option<u64> {
+    let to = spaced(text, i)
+    if sh.at(text, to, mark) { .Some(to + mark.len()) } else { .None }
+}
+
+/// Each tag in `lower` (`<` and a letter, to its `>` outside an
+/// attribute's quoted value: `data-label="x > y"` ends no tag; a quote
+/// counts only right after an `=`, so Rust's `&'static` opens none): where
+/// it starts and ends, and its name.
+priv fn tags(lower: str) -> Vec<(u64, u64, str)> {
+    let out: Vec<(u64, u64, str)> = []
+    for open in sh.indices(lower, "<") {
+        let named = open + 1
+        while named < lower.len() && std.text.is_ascii_alnum(lower.byte(named)) { named += 1 }
+        if named == open + 1 || std.text.is_ascii_digit(lower.byte(open + 1)) { continue }
+        let quote: Option<u8> = .None
+        let last: u8 = ' '
+        let i = open + 1
+        // every step moves `i` on, or stops at the tag's end
+        while i < lower.len() {
+            let c = lower.byte(i)
+            match quote {
+                .Some(q) => if c == q { quote = .None },
+                .None => {
+                    if c == '>' { break }
+                    if (c == '"' || c == '\'') && last == '=' { quote = .Some(c) }
+                },
+            }
+            if !std.text.is_ascii_space(c) { last = c }
+            i += 1
+        }
+        out.push((open, i, "${lower[open + 1..named]}"))
+    }
+    out
+}
+
+/// Where `attr`'s values start in the tag `lower[open..end]`: its name
+/// after a space (so `data-src` is no `src`), then `=`, spaces around it
+/// or not (so `srcset` is no `src`).
+priv fn attribute(lower: str, whole: (u64, u64), attr: str) -> Vec<u64> requires attr.len() > 0 {
+    let (open, end) = whole
+    let tag = lower[open..end]
+    seq.filter_map(sh.indices(tag, attr), { i =>
+        if i == 0 || !std.text.is_ascii_space(tag.byte(i - 1)) { return .None }
+        marked(tag, i + attr.len(), "=").map({ move v => open + v })
+    })
+}
+
+/// Where a script sets an element's `.src` or `.href` (`el.src = …`, not
+/// `==`, `.srcset` or `.hrefs`), names a `src` or `href` property
+/// (`{href: …}`, `{"src": …}`), or calls `setAttribute("src" | "href",
+/// …)`: what, and where its value starts.
+priv fn dom_sets(lower: str) -> Vec<(u64, str, u64)> {
+    let out: Vec<(u64, str, u64)> = []
+    for prop in [".src", ".href"] {
+        for i in sh.indices(lower, prop) {
+            let after = i + prop.len()
+            if ident_at(lower, after) { continue }
+            let .Some(value) = marked(lower, after, "=") else { continue }
+            if !sh.one_of(lower, value, "=>") { out.push((i, "a script's .src or .href", value)) }
+        }
+    }
+    for key in ["src", "href"] {
+        for i in starts(lower, key) {
+            let after = i + key.len()
+            let after = if sh.one_of(lower, after, "\"'") { after + 1 } else { after }
+            if ident_at(lower, after) { continue }
+            let .Some(value) = marked(lower, after, ":") else { continue }
+            out.push((i, "a script's src or href property", value))
+        }
+    }
+    let call = "setattribute("
+    for i in sh.indices(lower, call) {
+        let args = spaced(lower, i + call.len())
+        if !sh.one_of(lower, args, "\"'`") { continue }
+        let end = args + 1
+        while end < lower.len() && lower.byte(end) != lower.byte(args) { end += 1 }
+        if end == lower.len() { continue }
+        let name = "${lower[args + 1..end]}"
+        let .Some(value) = marked(lower, end + 1, ",") else { continue }
+        if name is "src" | "href" { out.push((i, "a script's setAttribute()", value)) }
+    }
+    out
+}
+
+/// A page's inline scripts' bodies, where each starts and ends.
+priv fn script_bodies(lower: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at = 0u64
+    // each pass moves `at` past a script's body, or stops
+    while (try lower[at..].find("<script")).ok() is .Some(i) {
+        let open = at + i
+        let .Some(shut) = (try lower[open..].find(">")).ok() else { break }
+        let body = open + shut + 1
+        let end = match (try lower[body..].find("</script")).ok() {
+            .Some(i) => body + i,
+            .None => lower.len(),
+        }
+        out.push((body, end))
+        at = end
+    }
+    out
+}
+
+/// Whether the word at `at` starts a statement: only spaces back to the
+/// text's start, a line's, a `;`, a brace or a tag's `>`.
+priv fn statement_start(lower: str, at: u64) -> bool requires at <= lower.len() {
+    let before = sh.before(lower, at, " \t")
+    before == 0 || sh.one_of(lower, before - 1, "\n\r;{}>")
+}
+
+/// Whether the `from` at `at` ends an import's or an export's clause: the
+/// nearest `import` or `export` before it starts a statement, and only
+/// names, braces, commas, `*` and spaces lie between (`import a,\n  { b as
+/// c } from`, `export * from`), so the words in a string of prose are none
+/// (`'Get it from "https://…"'`, `'please import it from "…"'`).
+priv fn ends_clause(lower: str, at: u64) -> bool {
+    let .Some(kw) = seq.most(seq.filter_map(["import", "export"], { w => (try lower[..at].rfind(w)).ok() })) else { return false }
+    let i = kw + "import".len()
+    if i < at && (std.text.is_ascii_alnum(lower.byte(i)) || sh.one_of(lower, i, "_$")) { return false }
+    while i < at {
+        if !(std.text.is_ascii_alnum(lower.byte(i)) || sh.one_of(lower, i, "_$,{}* \t\n\r")) { return false }
+        i += 1
+    }
+    statement_start(lower, kw)
+}
+
+/// Where a module's specifier starts after the word at `at`, when a
+/// string follows it and the word stands alone (`important`, `fromage` and
+/// `importScripts` are none): `import(` anywhere, a statement's `import
+/// "…"`, and a clause's `from "…"` (`ends_clause`).
+priv fn specifier(lower: str, at: u64) -> Option<u64> {
+    let word = if sh.at(lower, at, "from") { "from" } else { "import" }
+    let after = at + word.len()
+    if ident_at(lower, after) {
+        return .None
+    }
+    let rest = spaced(lower, after)
+    let from = if word == "import" && sh.at(lower, rest, "(") {
+        spaced(lower, rest + 1)
+    } else if (word == "import" && statement_start(lower, at)) || (word == "from" && ends_clause(lower, at)) {
+        rest
+    } else {
+        return .None
+    }
+    if sh.one_of(lower, from, "\"'`") { .Some(from) } else { .None }
+}
+
+/// Whether the byte at `i` is a script's: any of a script file's, one of a
+/// page's inline scripts' (`bodies`).
+priv fn in_script(kind: Kind, bodies: [(u64, u64)], i: u64) -> bool {
+    kind == Kind.Script || seq.find(bodies, { b => b.0 <= i && i < b.1 }).is_some()
+}
+
+/// Every load from another domain in `source`, in the order found.
+pub fn loads(source: Source) -> Vec<Load> {
+    // ASCII lowercase keeps byte offsets: they index `text` as they index `lower`
+    let text = source.text
+    let lower = std.text.ascii_lower_str(text)
+    let markup = source.kind == Kind.Page || source.kind == Kind.Rust
+    let style = source.kind == Kind.Page || source.kind == Kind.Style
+    // a page's script is its inline scripts: elsewhere its words are prose
+    let bodies: Vec<(u64, u64)> = if source.kind == Kind.Page { script_bodies(lower) } else { [] }
+    // (where the load is, what loads, where its URL is named from)
+    let found: Vec<(u64, str, u64)> = []
+    if markup {
+        for (open, end, name) in tags(lower) {
+            for v in attribute(lower, (open, end), "src") { found.push((v, "an element's src", v)) }
+            if name == "link" {
+                for v in attribute(lower, (open, end), "href") { found.push((v, "a <link>'s href", v)) }
+            }
+        }
+    }
+    if markup || style {
+        for i in starts(lower, "@import") {
+            let after = spaced(lower, i + "@import".len())
+            let after = if sh.at(lower, after, "url(") { after + "url(".len() } else { after }
+            found.push((i, "a stylesheet's @import", after))
+        }
+    }
+    if style {
+        for i in starts(lower, "url(") { found.push((i, "a stylesheet's url()", i + "url(".len())) }
+    }
+    for word in ["from", "import"] {
+        for i in starts(lower, word) {
+            if in_script(source.kind, bodies, i) && specifier(lower, i) is .Some(v) { found.push((i, "a module's import", v)) }
+        }
+    }
+    for i in starts(lower, "importscripts(") {
+        if in_script(source.kind, bodies, i) { found.push((i, "a worker's importScripts()", i + "importscripts(".len())) }
+    }
+    for (i, what, v) in dom_sets(lower) {
+        if in_script(source.kind, bodies, i) { found.push((i, what.clone(), v)) }
+    }
+    found.sort()
+    let named: Set<u64> = Set.new()
+    let out: Vec<Load> = []
+    for (_, what, from) in found {
+        let .Some((start, end)) = absolute(lower, from) else { continue }
+        // a URL is one load (an `@import url(…)`'s is the import's, found
+        // first), named at its own line
+        if named.contains(start) { continue }
+        named.insert(start)
+        out.push(Load { path: source.path.clone(), line: sh.indices(text[..start], "\n").len() + 1, what: what.clone(), url: "${text[start..end]}" })
+    }
+    out
+}
+
+/// Fails on every load from another domain `allowed` does not name, and
+/// on an `allowed` entry that names nothing found.
+pub fn check(sources: [Source], allowed: [(str, str, str)]) fails { base.Oops } {
+    let used = seq.repeat(false, allowed.len)
+    let listed: Vec<str> = []
+    for source in sources {
+        for l in loads(source) {
+            let i = 0u64
+            while i < allowed.len && !(allowed[i].0 == l.path && l.url.starts_with(allowed[i].1)) { i += 1 }
+            if i < allowed.len { used[i] = true } else { listed.push("${l.path}:${l.line}: ${l.what} loads ${l.url}") }
+        }
+    }
+    if !(listed.is_empty()) { fail base.oops("a page of this repo loads a script, stylesheet or font from another domain (xtask/src/remote_loads.rs), ${listed.len()} place(s): a security hole and a privacy leak (Paul, 2026-11-19). Serve it ourselves, in the release's files, by a path of the page's own origin (async if it helps); name a place in remote_loads::ALLOWED, with why, only where it is no load (an anchor a person follows):\n${std.text.join(listed, "\n")}") }
+    for i in 0..allowed.len { let (path, prefix, why) = allowed[i];
+        if !(used[i]) { fail base.oops("remote_loads::ALLOWED names $prefix in $path ($why), and it is not there: remove the entry") }
+    }
+
+}
+

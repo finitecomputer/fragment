@@ -1,0 +1,273 @@
+/// A model's answer as it streams, in OpenAI's format, as messages: each
+/// piece of text or thought as it comes, and tool calls once each is whole.
+/// The tokens an answer used are not read here: the Rust gives them beside
+/// the messages, and a turn drops them (`provider.blood` counts its own).
+namespace oi_kit
+
+/// A tool call in the making.
+priv struct Making {
+    id: str,
+    name: str,
+    arguments: str,
+    extra: std.json.Value,
+}
+
+/// What an answer has come to so far.
+priv struct Reading {
+    accumulated_reasoning_content: str,
+    think_filter: ThinkFilter,
+    saw_structured_reasoning: bool,
+    yielded_reasoning_content_len: u64,
+    last_signature: Option<str>,
+    // Buffer inline <think>...</think> content until we know whether structured
+    // reasoning will arrive. Emitting it immediately and then receiving
+    // reasoning_content in a later chunk would produce duplicated reasoning.
+    pending_inline_thinking: str,
+    last_response_id: Option<str>,
+    output_token_limit_reached: bool,
+    output_token_limit_metadata_emitted: bool,
+}
+
+/// What a line of the stream was.
+priv enum Line {
+    Chunk(StreamingChunk),
+    /// Nothing to read: a comment, a metadata-only frame.
+    Nothing,
+    Done,
+    End,
+}
+
+/// The next line. `inside` a tool call an empty `data:` is no JSON, and an
+/// error; elsewhere it is nothing.
+priv fn next_line(next: || -> Result<Option<str>, base.Oops>, inside: bool) -> Line fails { base.Oops } {
+    let .Some(response) = next()? else { return .End }
+    let .Some(line) = strip_data_prefix(response) else { return .Nothing }
+    if line == "[DONE]" { return .Done }
+    if line.is_empty() && !inside { return .Nothing }
+    let parsed = try parse_streaming_chunk(line)
+    match parsed {
+        .Ok(.Some(chunk)) => .Chunk(chunk),
+        .Ok(.None) => .Nothing,
+        .Err(e) => fail base.oops(e.words()),
+    }
+}
+
+/// Notes what a chunk says beside its content: its id, its thoughts, and
+/// why the answer ended.
+priv fn Reading.note(mut r: Reading, chunk: StreamingChunk) {
+    if chunk.id.is_some() { r.last_response_id = chunk.id.clone() }
+    if chunk.choices.is_empty() { return }
+    if chunk.choices[0].delta.reasoning_text() is .Some(rc) {
+        r.accumulated_reasoning_content.push(rc)
+        r.saw_structured_reasoning = true
+        r.pending_inline_thinking = ""
+    }
+    if chunk.choices[0].finish_reason == .Some("length") { r.output_token_limit_reached = true }
+}
+
+priv fn assistant(id: Option<str>, move content: Vec<Content>) -> Message {
+    Message.new(.Assistant, content).with_id(id)
+}
+
+/// Reads the lines `next` gives and hands `each` message they come to. Why
+/// it stopped short is in words, a provider's kind of error lost, as goose
+/// loses it.
+pub fn response_to_streaming_message(next: || -> Result<Option<str>, base.Oops>, each: |Message| -> ()) fails { base.Oops } {
+    let r = Reading {
+        accumulated_reasoning_content: "",
+        think_filter: ThinkFilter.new(),
+        saw_structured_reasoning: false,
+        yielded_reasoning_content_len: 0,
+        last_signature: .None,
+        pending_inline_thinking: "",
+        last_response_id: .None,
+        output_token_limit_reached: false,
+        output_token_limit_metadata_emitted: false,
+    }
+
+    loop {
+        match next_line(next, false)? {
+            .Done | .End => break,
+            .Nothing => {}
+            .Chunk(chunk) => {
+                r.note(chunk)
+                if chunk.choices.is_empty() { continue }
+                if !chunk.choices[0].delta.tool_calls.is_empty() {
+                    let making = started(chunk.choices[0].delta.tool_calls)
+                    let is_complete = chunk.choices[0].finish_reason == .Some("tool_calls") || chunk.choices[0].finish_reason == .Some("length")
+                    if !is_complete {
+                        if !grown(next, mut r, mut making)? { break }
+                    }
+                    let thought = inline_thinking(mut r)
+                    if !thought.is_empty() { each(assistant(chunk.id, thought)) }
+                    each(tool_requests(mut r, chunk.id, making))
+                } else {
+                    let content = said(mut r, chunk.choices[0].delta)
+                    if !content.is_empty() { each(assistant(chunk.id, content)) }
+                }
+            }
+        }
+    }
+
+    let filtered = r.think_filter.finish()
+    let content = ended(mut r, filtered)
+    if !content.is_empty() {
+        let message = assistant(r.last_response_id, content)
+        message.metadata.output_token_limit_reached = r.output_token_limit_reached && !r.output_token_limit_metadata_emitted
+        if message.metadata.output_token_limit_reached { r.output_token_limit_metadata_emitted = true }
+        each(message)
+    }
+
+    if r.output_token_limit_reached && !r.output_token_limit_metadata_emitted {
+        let marker = assistant(r.last_response_id, [])
+        marker.metadata.output_token_limit_reached = true
+        each(marker)
+    }
+}
+
+/// The text and the thoughts of a chunk with no tool call.
+priv fn said(mut r: Reading, delta: Delta) -> Vec<Content> {
+    let content: Vec<Content> = []
+
+    if delta.reasoning_text() is .Some(reasoning) {
+        content.push(.Thinking { thinking: reasoning, signature: r.last_signature.clone() ?? "" })
+        r.yielded_reasoning_content_len = r.accumulated_reasoning_content.len()
+    }
+
+    let (text, signature) = extract_content_and_signature(delta.content)
+    if signature.is_some() { r.last_signature = signature }
+
+    if text is .Some(text) {
+        let filtered = r.think_filter.push(text)
+        if !r.saw_structured_reasoning { r.pending_inline_thinking.push(filtered.thinking) }
+        if !filtered.content.is_empty() { content.push(.Text(filtered.content)) }
+    }
+
+    content
+}
+
+priv fn extract_content_and_signature(content: Option<DeltaContent>) -> (Option<str>, Option<str>) {
+    match content {
+        .Some(.Text(text)) => (.Some(text.clone()), .None),
+        .Some(.Parts(parts)) => {
+            let texts = parts.filter({ p => p.kind == "text" })
+            let text = base.concat(seq.filter_map(texts, { p => p.text.clone() }))
+            (base.some_text(text), seq.find_map(texts, { p => p.thought_signature.clone() }))
+        }
+        .None => (.None, .None),
+    }
+}
+
+/// The calls a chunk starts, by their index.
+priv fn started(calls: Vec<DeltaToolCall>) -> sorted.Map<i64, Making> {
+    let making: sorted.Map<i64, Making> = sorted.Map.new()
+    for (position, call) in seq.numbered(calls) {
+        if making_of(call) is .Some(new) { let _ = making.insert(call.index ?? position.to_i64(), new) }
+    }
+    making
+}
+
+priv fn making_of(call: DeltaToolCall) -> Option<Making> {
+    match (call.id, call.name) {
+        (.Some(id), .Some(name)) => .Some(Making { id: id.clone(), name: name.clone(), arguments: call.arguments.clone(), extra: call.extra.clone() }),
+        _ => .None,
+    }
+}
+
+/// Reads on until the calls are whole; false when the stream said it was
+/// done before they were, and they are dropped.
+priv fn grown(next: || -> Result<Option<str>, base.Oops>, mut r: Reading, mut making: sorted.Map<i64, Making>) -> bool fails { base.Oops } {
+    loop {
+        match next_line(next, true)? {
+            .End => return true,
+            .Done => return false,
+            // A metadata frame here must NOT end accumulation, which would
+            // truncate this tool call's arguments.
+            .Nothing => {}
+            .Chunk(chunk) => {
+                r.note(chunk)
+                if chunk.choices.is_empty() { return true }
+                for call in chunk.choices[0].delta.tool_calls {
+                    if call.index is .Some(index) { grow(mut making, index, call) }
+                }
+                if chunk.choices[0].finish_reason.is_some() { return true }
+            }
+        }
+    }
+}
+
+priv fn grow(mut making: sorted.Map<i64, Making>, index: i64, call: DeltaToolCall) {
+    let .Some(now) = making.get(index) else {
+        if making_of(call) is .Some(new) { let _ = making.insert(index, new) }
+        return
+    }
+    if call.name is .Some(name) {
+        if !name.is_empty() { now.name = name.clone() }
+    }
+    now.arguments.push(call.arguments)
+    for pair in js.members(call.extra) {
+        if member(now.extra, pair.0).is_none() { js.place(mut now.extra, pair.0, pair.1.clone()) }
+    }
+    let _ = making.insert(index, now)
+}
+
+/// The inline thoughts held back until now, with what the filter lets go.
+priv fn inline_thinking(mut r: Reading) -> Vec<Content> {
+    let filtered = r.think_filter.push("")
+    ended(mut r, filtered)
+}
+
+priv fn ended(mut r: Reading, filtered: FilterOut) -> Vec<Content> {
+    let content: Vec<Content> = []
+    if !filtered.content.is_empty() { content.push(.Text(filtered.content.clone())) }
+    if !r.saw_structured_reasoning {
+        let thinking = "${r.pending_inline_thinking}${filtered.thinking}"
+        if !thinking.is_empty() { content.push(.Thinking { thinking, signature: "" }) }
+    }
+    r.pending_inline_thinking = ""
+    content
+}
+
+/// The whole calls as one message, after the thoughts not yet given.
+priv fn tool_requests(mut r: Reading, id: Option<str>, making: sorted.Map<i64, Making>) -> Message {
+    let contents: Vec<Content> = []
+    if r.yielded_reasoning_content_len < r.accumulated_reasoning_content.len() {
+        contents.push(.Thinking { thinking: r.accumulated_reasoning_content[r.yielded_reasoning_content_len..].clone(), signature: "" })
+    }
+    r.accumulated_reasoning_content = ""
+    r.yielded_reasoning_content_len = 0
+
+    for call in making.values() {
+        let metadata = call.extra.clone()
+        if r.last_signature is .Some(signature) { js.place(mut metadata, GEMINI_THOUGHT_SIGNATURE_KEY, js.text(signature)) }
+        contents.push(.ToolRequest(ToolRequest {
+            id: call.id.clone(),
+            tool_call: requested(call, r.output_token_limit_reached),
+            metadata: if metadata.len() == 0 { .None } else { .Some(metadata) },
+        }))
+    }
+
+    let message = assistant(id, contents)
+    message.metadata.output_token_limit_reached = r.output_token_limit_reached
+    if r.output_token_limit_reached { r.output_token_limit_metadata_emitted = true }
+    message
+}
+
+priv fn requested(call: Making, output_token_limit_reached: bool) -> Result<ToolCall, ErrorData> {
+    let (id, name) = (call.id.clone(), call.name.clone())
+    let wrong = if output_token_limit_reached {
+        "Tool arguments for $name (id $id) were truncated because the model reached its output token limit"
+    } else {
+        match parse_tool_arguments(call.arguments) {
+            .Some(arguments) => {
+                if arguments.is_object() { return .Ok(ToolCall { name: name.clone(), arguments }) }
+                // Valid JSON but NOT an object (a bare array/string/number).
+                // Surface a tool error so the model retries instead of
+                // crashing the run.
+                "Tool arguments for $name (id $id) must be a JSON object, got ${describe_json_value(arguments)}. Raw arguments: '${call.arguments}'"
+            }
+            .None => truncation_error_message(call.arguments) ?? "Could not interpret tool use parameters for id $id",
+        }
+    }
+    .Err(ErrorData { code: INVALID_PARAMS, message: wrong })
+}

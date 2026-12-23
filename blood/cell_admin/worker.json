@@ -1,0 +1,6 @@
+{
+  "worker": "admin_worker",
+  "events": [
+    "fetch"
+  ]
+}

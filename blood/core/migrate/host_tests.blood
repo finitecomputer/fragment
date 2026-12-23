@@ -1,0 +1,148 @@
+namespace fragment.core.migrate.host
+
+/// The repo, from the folder the tests run in (`blood/`).
+priv const ROOT: str = ".."
+
+priv fn checked_in() -> str needs { os.All } fails { os.Error } {
+    files.read_to_string(paths.join(ROOT, LOCK_PATH))?
+}
+
+/// Goal: the lock checked in is what the declared steps make (what
+/// `cargo xtask check` holds the tree to). Method: rendered, compared.
+test "the checked in lock is current" {
+    provide { os.Host, rusqlite.Raw } {
+        let lock = checked_in()?
+        assert drift(lock, fragment.core.migrate.CLASSES) == []
+        assert lock == platform_lock()? // {LOCK_PATH} is stale: run `cargo xtask schema-lock`
+    }
+}
+
+/// Goal: the guard fails a schema changed with no step: a column put
+/// into a locked step's `CREATE TABLE` (the edit `IF NOT EXISTS` never
+/// applied to objects made before it), a step removed (#197's), and
+/// a step not locked. Method: classes planted with each, against the
+/// lock of the classes as declared.
+test "the guard fails a ddl change with no step" {
+    provide { rusqlite.Raw } {
+        // the Ledger at its baseline alone, whatever steps it has since
+        let one = fragment.core.migrate.stepped(fragment.core.migrate.LEDGER.steps[..1], fragment.core.migrate.LEDGER)
+        let lock = lock([fragment.core.migrate.FRAGMENT, one.clone()])?
+        let edited_sql = fragment.core.migrate.LEDGER.steps[0].sql.replace("caps (fragment TEXT PRIMARY KEY, micros INTEGER NOT NULL)", "caps (fragment TEXT PRIMARY KEY, micros INTEGER NOT NULL, note TEXT)")
+        assert edited_sql != fragment.core.migrate.LEDGER.steps[0].sql // the plant took
+        let edited = fragment.core.migrate.stepped([fragment.core.migrate.Step { name: "baseline", sql: edited_sql }], fragment.core.migrate.LEDGER)
+        let found = drift(lock, [fragment.core.migrate.FRAGMENT, edited.clone()])
+        assert found.len() == 1 && (found[0] is .Changed(m) && m.starts_with("Ledger step 1 (baseline) is not as the lock froze it") && m.contains("0001_baseline.sql")) // {found:?}
+
+        let grown = fragment.core.migrate.stepped([fragment.core.migrate.Step { name: "baseline", sql: fragment.core.migrate.LEDGER.steps[0].sql }, fragment.core.migrate.Step { name: "caps_note", sql: "ALTER TABLE caps ADD COLUMN note TEXT;\n" }], fragment.core.migrate.LEDGER)
+        let longer = fragment.core.migrate.host.lock([fragment.core.migrate.FRAGMENT, grown.clone()])?
+        let found = drift(longer, [fragment.core.migrate.FRAGMENT, one])
+        assert found.len() == 1 && (found[0] is .Removed(m) && m.starts_with("the lock names Ledger step 2 (caps_note)")) // {found:?}
+
+        let found = drift(lock, [fragment.core.migrate.FRAGMENT, grown])
+        assert found.len() == 1 && (found[0] is .Unlocked(m) && m.contains("cargo xtask schema-lock")) // {found:?}
+        assert longer.contains("Ledger table caps: CREATE TABLE caps (fragment TEXT PRIMARY KEY, micros INTEGER NOT NULL, note TEXT)") // the lock shows what the step made
+
+        // the tree's lock against master's: a released step edited, its
+        // line deleted by hand and locked again, passes the tree's own
+        // check, and not master's
+        let relocked = fragment.core.migrate.host.lock([fragment.core.migrate.FRAGMENT, edited.clone()])?
+        assert drift(relocked, [fragment.core.migrate.FRAGMENT, edited]) == [] // the tree's own check passes
+        let gone = lost(lock, relocked)
+        assert gone.len() == 1 && (gone[0].starts_with("master's lock names `step Ledger 1 baseline ")) // {lost:?}
+        assert fragment.core.migrate.host.lost(longer, lock).len() == 1 // a step removed is lost too
+        assert fragment.core.migrate.host.lost(lock, longer) == [] // a step added loses none
+        assert fragment.core.migrate.host.lost("", lock) == [] // a base with no lock (before #383) holds none
+    }
+}
+
+/// Goal: a step that a Durable Object's SQLite refuses (`user_version`,
+/// a transaction's statements, a savepoint, ATTACH, a TEMP table) never
+/// locks: the host's SQLite refuses it as workerd does, where rusqlite
+/// alone would run it. Method: a class with each as its step 2.
+test "a step durable objects refuse never locks" {
+    provide { rusqlite.Raw } {
+        let refused = [
+            "PRAGMA user_version = 2;\n",
+            "BEGIN;\nCREATE TABLE notes (a TEXT);\nCOMMIT;\n",
+            "SAVEPOINT s;\nCREATE TABLE notes (a TEXT);\nRELEASE s;\n",
+            "CREATE TEMP TABLE notes (a TEXT);\n",
+            "ATTACH DATABASE ':memory:' AS other;\n",
+            "PRAGMA foreign_keys = ON;\n",
+        ]
+        for sql in refused {
+            let class = fragment.core.migrate.stepped([fragment.core.migrate.Step { name: "baseline", sql: fragment.core.migrate.LEDGER.steps[0].sql }, fragment.core.migrate.Step { name: "refused", sql: sql.clone() }], fragment.core.migrate.LEDGER)
+            let refused = base.refusal((try lock([class])))
+            assert (refused is .StepFailed { version: 2, error, .. }) && error.contains("not authorized") // {sql}: {locked:?}
+        }
+        let fine = fragment.core.migrate.stepped([fragment.core.migrate.Step { name: "baseline", sql: fragment.core.migrate.LEDGER.steps[0].sql }, fragment.core.migrate.Step { name: "caps_note", sql: "ALTER TABLE caps ADD COLUMN note TEXT;\n" }], fragment.core.migrate.LEDGER)
+        assert (try lock([fine])).is_ok() // a step it takes locks
+    }
+}
+
+priv fn keep_schedule(body: str, by: str, asker: str) -> str {
+    "INSERT INTO record_schedules (cron, channel, body, created_by, created_at, asker) VALUES ('0 9 * * *', 'pings', '$body', '$by', 1, $asker)"
+}
+
+/// Who made the schedule a clause as the cell runs it finds, and its asker.
+priv fn same(db: Lite, body: str, asker: str, by: str, when: str, life: str) -> Option<str> needs { rusqlite.Raw } {
+    let clause = fragment.core.schedule.SAME_SCHEDULE.clone()
+    for bind in ["0 9 * * *", "pings", body.clone(), when.clone(), life.clone(), asker.clone(), by.clone()] {
+        let (before, after) = base.must(base.split_once(clause, "?"), "a bind of the clause's")
+        clause = "$before'$bind'$after"
+    }
+    let rows = db.rows("SELECT created_by, asker FROM record_schedules WHERE $clause ORDER BY id LIMIT 1") catch { e => base.broken("$e") }
+    rows.get_view(0).map({ move r => "${js.at(r, "created_by").as_str() ?? ""} ${js.at(r, "asker").as_str() ?? "-"}" })
+}
+
+priv fn a_run(asker: str) -> str {
+    "INSERT INTO runs (op, via, principal, role, depth, call_id, input, status, attempt, created_at, asker) VALUES ('sync', 'call', 'npub1juniper', 'editor', 0, 'sync', '{}', 'queued', 0, 1, $asker)"
+}
+
+/// Goal (FIN-720): a schedule's replay is the same one asked by the
+/// same one (`schedule::SAME_SCHEDULE`). Valid: Ben adding his again
+/// finds his (a retry); a row from before askers is its maker's, found
+/// by its maker's add, for whomever it asks. Invalid: Ana's identical
+/// add, after Ben (its asker) left, finds none: hers is a schedule of
+/// her own, which fires. Method: the steps as checked in, on the host's
+/// SQLite, the clause as the cell runs it.
+test "a schedules replay is its askers own" {
+    provide { rusqlite.Raw } {
+        let db = Lite.new()
+        defer db.close()
+        db.migrate(fragment.core.migrate.FRAGMENT, 1)?
+        db.exec(keep_schedule("water", "npub1ben", "'npub1ben'"))?
+        db.exec(keep_schedule("legacy", "npub1juniper", "NULL"))?
+        assert same(db, "water", "npub1ben", "npub1ben", "", "") == .Some("npub1ben npub1ben") // Ben's retry: his
+        assert same(db, "water", "npub1ben", "npub1ben", r#"{"field":"due","op":"check"}"#, "") == .None // a different when guard is a different schedule
+        assert same(db, "water", "npub1ben", "npub1ben", "", "npub1newlife") == .None // a different target life is a different schedule
+        assert same(db, "water", "npub1ana", "npub1ana", "", "") == .None // Ana's identical one is hers, not Ben's
+        assert same(db, "water", "npub1ana", "npub1juniper", "", "") == .None // nor her agent's for her
+        assert same(db, "legacy", "npub1ana", "npub1juniper", "", "") == .Some("npub1juniper -") // one from before askers: its maker's add finds it
+        assert same(db, "legacy", "npub1ana", "npub1ana", "", "") == .None // and no one else's
+        assert same(db, "legacy", "npub1ben", "", "", "") == .None // nor its maker's add on someone else's ask, which binds no maker
+    }
+}
+
+/// Goal (FIN-720, Fragment step 15): a run's call id is its caller's,
+/// and an agent's for someone else than its owner is theirs: Juniper's
+/// `sync` for Ana (no asker) and for Ben are two runs; the same again
+/// for either is refused, so a replay finds the one there, as a run
+/// from before the step does. Method: the steps as checked in, on the
+/// host's SQLite.
+test "a runs call id is its askers own" {
+    provide { rusqlite.Raw } {
+        let db = Lite.new()
+        defer db.close()
+        db.migrate(fragment.core.migrate.FRAGMENT, 1)?
+        assert (try db.exec(a_run("NULL"))).is_ok() // for its owner
+        assert (try db.exec(a_run("'npub1ben'"))).is_ok() // the same id, for Ben: his own
+        for again in ["NULL", "'npub1ben'"] {
+            assert base.refusal((try db.exec(a_run(again)))).says.contains("UNIQUE") // the same call again ({again}) is the one there
+        }
+        assert db.count("SELECT COUNT(*) FROM runs") == 2
+        // a replay's lookup (cell jobs.rs `start_run`) seeks by its key, never walks a caller's ids
+        let plan = db.rows("EXPLAIN QUERY PLAN SELECT id FROM runs WHERE principal = 'npub1juniper' AND call_id = 'sync' AND asker IS NULL")?
+        let plan = js.list(plan).encode()
+        assert plan.contains("USING INDEX runs_asked (principal=? AND call_id=?") // {plan}
+    }
+}

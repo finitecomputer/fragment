@@ -1,0 +1,664 @@
+/// OpenID Connect's rules, with no I/O: the door's half of a sign-in at
+/// the provider its configuration names (on a tailnet, Tailscale's tsidp;
+/// on an intranet, the org's own: Entra, Okta, Google Workspace, Keycloak,
+/// Authentik, Dex). Brought over from fragment#1244, which put them in the
+/// cell (`fragment_core::oidc`); here they are the door's alone, and the
+/// cell has none of them. `provider.rs` fetches; `jws.rs` checks an
+/// id_token's signature and reads its claims; these functions decide.
+///
+/// - **Discovery** (OpenID Connect Discovery 1.0): `<issuer>/.well-known/
+///   openid-configuration`, its `issuer` exactly the configured one (4.3),
+///   its endpoints https (http only beside an issuer on loopback: dev and
+///   the e2e's fake).
+/// - **The request**: an authorization code with PKCE (S256, RFC 7636:
+///   always sent, since tsidp assumes `plain` without it), the door's
+///   state (`state.rs`), and a nonce the id_token must carry back. The
+///   verifier and the nonce are derived from the door's secret and its
+///   state (`SignInSecrets`): nothing of them is stored, a door restarted
+///   mid sign-in derives the same, and only the door can make them.
+/// - **The token request**: form-encoded (RFC 6749 4.1.3), the client
+///   authenticated with `client_secret_basic` (2.3.1: id and secret each
+///   form-encoded before base64) or `client_secret_post`.
+/// - **The id_token**: signed RS256 or ES256 alone (`Alg`: never `none`,
+///   never an HMAC), by a key of the provider's JWKS (`jws.rs`); its claims
+///   checked (`verified`): `iss`, `aud` (with `azp`), `exp`, `iat` and `nbf`
+///   within `SKEW_S`, `nonce`, and `sub` (OpenID Connect Core 1.0, 3.1.3.7).
+/// - **Caches**: the metadata and the JWKS are kept `METADATA_TTL_MS`; the
+///   JWKS is fetched again for a key it does not hold, at once, then not
+///   again for such a key within `JWKS_REFETCH_MIN_MS`.
+namespace fragment.identity_door.oidc
+
+/// The largest id_token taken (Entra's, with groups, run to a few KiB).
+pub const ID_TOKEN_MAX_BYTES: u64 = 16 * 1024
+/// The largest discovery document, JWKS, or token answer read.
+pub const METADATA_MAX_BYTES: u64 = 64 * 1024
+/// The clock skew allowed between the provider and the door.
+pub const SKEW_S: i64 = 120
+/// How old an id_token may be when it arrives: it is minted at the token
+/// request, moments before, and a sign-in lasts ten minutes at most.
+pub const ID_TOKEN_AGE_MAX_S: i64 = 15 * 60
+/// A subject's length (OpenID Connect Core 1.0, 2: at most 255 ASCII).
+pub const SUBJECT_MAX: u64 = 255
+/// The longest authorization code taken (Entra's run to a couple of KiB).
+pub const CODE_MAX: u64 = 4096
+/// How long the provider's metadata and keys are kept.
+pub const METADATA_TTL_MS: i64 = 60 * 60 * 1000
+/// A fetch of the provider's metadata, keys or token, answered whole within this.
+pub const FETCH_TIMEOUT_MS: i64 = 15 * 1000
+/// The shortest wait between two fetches of the JWKS for a key it lacks.
+/// Only the provider's own token endpoint hands the door an id_token (for
+/// a code and a verifier), so a `kid` the door lacks is the provider's
+/// doing: a rotation is picked up at the first token its new key signs,
+/// and a provider naming keys it never published is asked again at most
+/// four times a minute.
+pub const JWKS_REFETCH_MIN_MS: i64 = 15 * 1000
+/// The scopes asked for when the config names none.
+pub const DEFAULT_SCOPES: str = "openid email profile"
+pub const SCOPES_MAX: u64 = 512
+/// A claim's name in `provider.email_claim`.
+pub const CLAIM_NAME_MAX: u64 = 64
+/// A setting's value, or a provider's word, kept in an error, at most.
+pub const SAID_MAX: u64 = 200
+/// The claims the rules read themselves: none of them is an email.
+pub const RESERVED_CLAIMS: [str; 9] = ["iss", "sub", "aud", "azp", "exp", "iat", "nbf", "nonce", "email_verified"]
+/// What a sign-in's verifier and nonce are derived from the door's secret
+/// with (`SignInSecrets`).
+pub const DERIVE_SALT: [u8; 35] = b"fragment identity door oidc sign-in"
+pub const DERIVE_INFO: [u8; 2] = b"v1"
+/// The door's secret at least (`SignInSecrets`, `state.rs`).
+pub const SECRET_MIN_BYTES: u64 = 32
+
+/// The fields of a provider's metadata the door reads, in this order
+/// (`Provider::from_fields`).
+pub const DISCOVERY_FIELDS: [str; 7] = [
+    "issuer",
+    "authorization_endpoint",
+    "token_endpoint",
+    "jwks_uri",
+    "id_token_signing_alg_values_supported",
+    "token_endpoint_auth_methods_supported",
+    "code_challenge_methods_supported",
+]
+
+priv const HOLDS_1: () = { assert SKEW_S > 0 && JWKS_REFETCH_MIN_MS < METADATA_TTL_MS && FETCH_TIMEOUT_MS > 0 && ID_TOKEN_AGE_MAX_S > SKEW_S && ID_TOKEN_MAX_BYTES < METADATA_MAX_BYTES }
+
+pub fn cut(s: str) -> str {
+    base.first_chars(s, SAID_MAX)
+}
+
+/// base64url, no padding (JOSE's, and PKCE's).
+pub fn b64url(bytes: [u8]) -> str {
+    base64.encode_url(bytes)
+}
+
+/// PKCE's S256 challenge of a verifier (RFC 7636, 4.2).
+pub fn challenge(verifier: str) -> str {
+    b64url(std.crypto.sha256(std.bytes.of_str(verifier)))
+}
+
+/// A verifier RFC 7636 takes: 43 to 128 unreserved characters.
+pub fn valid_verifier(v: str) -> bool {
+    v.len() >= 43 && v.len() <= 128 && std.bytes.of_str(v).all({ b => std.text.is_ascii_alnum(b) || seq.has(b"-._~", b) })
+}
+
+/// A value read from a provider's JSON (`jws::fields_of`): a string, a
+/// number, a boolean, a list of strings, absent, or something else, which
+/// the rules refuse where they read that field.
+@derive(Eq)
+pub enum Field {
+    Absent,
+    Other,
+    Str(str),
+    Num(f64),
+    Bool(bool),
+    List(Vec<str>),
+}
+
+/// What a provider, its answer, or the door's settings got wrong.
+@derive(Eq)
+pub enum OidcError {
+    /// A setting the config gave is not usable (it names which, and why).
+    Config(str),
+    /// The provider's metadata, keys or answer are not what the specs say.
+    Provider(str),
+    /// The token endpoint refused the code (its `error` and description).
+    Refused { status: u16, error: str, description: str },
+}
+
+impl Show for OidcError {
+    fn show(e: OidcError, mut out: str) {
+        out.push(match e {
+            .Config(why) => "the sign-in settings: $why",
+            .Provider(why) => "the sign-in provider: $why",
+            .Refused { status, error, description } => "the sign-in provider refused the code ($status $error): $description",
+        })
+    }
+}
+
+pub fn provider_err(why: str) -> OidcError {
+    OidcError.Provider(why.clone())
+}
+
+/// Whether `host` is this machine's own (a dev provider may be plain http there).
+pub fn loopback(host: str) -> bool {
+    host == "localhost" || host == "127.0.0.1" || host == "[::1]" || host.ends_with(".localhost")
+}
+
+/// Where an issuer's metadata is: its URL less a trailing `/`, then
+/// `/.well-known/openid-configuration` (Discovery 1.0, 4).
+pub fn discovery_url(issuer: str) -> str {
+    "${base.trim_end(issuer, "/")}/.well-known/openid-configuration"
+}
+
+/// How the door proves itself at the token endpoint. A secret is always
+/// held: tsidp takes no public client, and the door is a confidential one.
+@derive(Copy, Eq)
+pub enum ClientAuth {
+    /// HTTP Basic, the id and secret form-encoded first (RFC 6749, 2.3.1).
+    Basic,
+    /// The id and secret in the form.
+    Post,
+}
+
+/// `provider.auth`, by its registered name.
+pub fn ClientAuth.parse(s: str) -> ClientAuth fails { OidcError } {
+    match s {
+        "client_secret_basic" => ClientAuth.Basic,
+        "client_secret_post" => ClientAuth.Post,
+        other => fail OidcError.Config("provider.auth is client_secret_basic or client_secret_post, not ${base.quoted(cut(other))}"),
+    }
+}
+
+pub fn ClientAuth.name(me: ClientAuth) -> str {
+    match me {
+        .Basic => "client_secret_basic",
+        .Post => "client_secret_post",
+    }
+}
+
+/// The provider settings of the door's config, checked. The client's
+/// secret is not here: `config.rs` reads it from its file.
+@derive(Eq)
+pub struct Settings {
+    /// An https URL (http only on loopback), kept as given, since `iss` is
+    /// compared to it exactly.
+    pub issuer: str,
+    pub client_id: str,
+    /// `DEFAULT_SCOPES` unless named, `openid` among them.
+    pub scopes: str,
+    /// The claim that is the person's email (default `email`).
+    pub email_claim: str,
+    /// Unset: chosen from what the provider lists (`Provider::client_auth`).
+    pub auth: Option<ClientAuth>,
+}
+
+/// The provider settings as the config gives them (each `None` when unset).
+@derive(Default)
+pub struct Vars {
+    pub issuer: str,
+    pub client_id: str,
+    pub scopes: Option<str>,
+    pub email_claim: Option<str>,
+    pub auth: Option<str>,
+    /// Whether the config vouches for any email domain (`person::Rules`):
+    /// an email claim other than `email` is taken only so, since
+    /// `email_verified` speaks for `email` alone.
+    pub vouches: bool,
+}
+
+pub fn Settings.parse(vars: Vars) -> Settings fails { OidcError } {
+    check_issuer(vars.issuer)?
+    let client_ok = !vars.client_id.is_empty() && vars.client_id.len() <= 256 && std.bytes.of_str(vars.client_id).all({ b => base.is_graphic(b) })
+    if !client_ok {
+        fail OidcError.Config("provider.client_id names the client: 1 to 256 printable characters")
+    }
+    let scopes = std.text.join(base.words(vars.scopes ?? DEFAULT_SCOPES), " ")
+    let scopes_ok = scopes.len() <= SCOPES_MAX && scopes.split(" ").any({ x => x == "openid" }) && std.bytes.of_str(scopes).all({ b => b == ' ' || (base.is_graphic(b) && b != '"' && b != '\\') })
+    if !scopes_ok {
+        fail OidcError.Config("provider.scopes is space-separated scopes, `openid` among them, at most $SCOPES_MAX bytes")
+    }
+    let email_claim = vars.email_claim.clone() ?? "email"
+    if email_claim.is_empty() || email_claim.len() > CLAIM_NAME_MAX || seq.has(RESERVED_CLAIMS, email_claim) {
+        fail OidcError.Config("provider.email_claim names a claim of 1 to $CLAIM_NAME_MAX bytes that is not one of ${listed(RESERVED_CLAIMS)}")
+    }
+    if email_claim != "email" && !vars.vouches {
+        fail OidcError.Config("provider.email_claim is ${base.quoted(email_claim)}, but email_verified speaks for `email` alone: name the domains the door vouches for (vouched_domains)")
+    }
+    let auth: Option<ClientAuth> = match vars.auth {
+        .Some(a) => .Some(ClientAuth.parse(a)?),
+        .None => .None,
+    }
+    Settings { issuer: vars.issuer.clone(), client_id: vars.client_id.clone(), scopes, email_claim, auth }
+}
+
+/// A list of texts as Rust's `{:?}` writes it.
+pub fn listed(xs: [str]) -> str {
+    let quoted: Vec<str> = seq.map(xs, { x => base.quoted(x) })
+    "[${std.text.join(quoted, ", ")}]"
+}
+
+/// An issuer the config may name: an https URL with no query, fragment or
+/// credentials, or http on loopback (a dev provider, the fake).
+pub fn check_issuer(issuer: str) fails { OidcError } {
+    let .Ok(u) = (try base.url(issuer)) else { fail bad_issuer(issuer, "is not a URL") }
+    if u.query.is_some() || u.fragment.is_some() || !u.userinfo.is_empty() {
+        fail bad_issuer(issuer, "has a query, a fragment, or credentials")
+    }
+    let ok = !u.host.is_empty() && (u.scheme == "https" || (u.scheme == "http" && loopback(u.host)))
+    if !ok {
+        fail bad_issuer(issuer, "is not https (http only on loopback)")
+    }
+}
+
+priv fn bad_issuer(issuer: str, why: str) -> OidcError {
+    OidcError.Config("provider.issuer ${base.quoted(cut(issuer))} $why")
+}
+
+/// A signature algorithm sign-in takes. Nothing else is: not `none`, not
+/// an HMAC (whose key would be the client secret, or a public key misread
+/// as one); and no key the token carries is taken.
+@derive(Copy, Eq)
+pub enum Alg {
+    Rs256,
+    Es256,
+}
+
+pub fn Alg.parse(s: str) -> Option<Alg> {
+    match s {
+        "RS256" => .Some(Alg.Rs256),
+        "ES256" => .Some(Alg.Es256),
+        _ => .None,
+    }
+}
+
+pub fn Alg.name(me: Alg) -> str {
+    match me {
+        .Rs256 => "RS256",
+        .Es256 => "ES256",
+    }
+}
+
+/// A provider's metadata (Discovery 1.0, 3), as much as sign-in reads,
+/// checked (`Provider::from_fields`).
+pub struct Provider {
+    pub authorization_endpoint: str,
+    pub token_endpoint: str,
+    pub jwks_uri: str,
+    /// The algorithms both it and the rules allow (RS256, ES256).
+    pub algs: Vec<Alg>,
+    /// Its token endpoint's client authentication methods (empty: it
+    /// lists none, so `client_secret_basic`, the default).
+    pub auth_methods: Vec<str>,
+}
+
+/// A list of strings, or none (`Absent`); anything else is the provider's fault.
+pub fn list(f: Field, name: str) -> Option<Vec<str>> fails { OidcError } {
+    match f {
+        .Absent => .None,
+        .List(l) => .Some(l.clone()),
+        _ => fail provider_err("its $name is not a list of strings"),
+    }
+}
+
+/// The metadata `issuer` answered (`DISCOVERY_FIELDS`, in order),
+/// checked: its `issuer` is exactly the configured one (Discovery 1.0,
+/// 4.3: else another provider could stand in), its endpoints are https
+/// URLs (http only beside a loopback issuer), it signs id_tokens with an
+/// algorithm the rules allow, and it does not refuse PKCE's S256.
+pub fn Provider.from_fields(issuer: str, fields: [Field]) -> Provider fails { OidcError } {
+    if fields.len() != DISCOVERY_FIELDS.len() {
+        fail provider_err("its metadata was read without its fields")
+    }
+    if fields[0] != Field.Str(issuer.clone()) {
+        fail provider_err("its metadata names another issuer than ${base.quoted(issuer)} (they must match exactly)")
+    }
+    let dev = issuer.starts_with("http:")
+    let algs: Vec<Alg> = match list(fields[4], DISCOVERY_FIELDS[4])? {
+        .Some(listed) => seq.filter_map(listed, { a => Alg.parse(a) }),
+        // REQUIRED in the metadata; RS256 is every provider's default (Core 1.0, 15.1)
+        .None => [Alg.Rs256],
+    }
+    if algs.is_empty() {
+        fail provider_err("it signs id_tokens with neither RS256 nor ES256")
+    }
+    if list(fields[6], DISCOVERY_FIELDS[6])? is .Some(m) && !seq.has(m, "S256") {
+        fail provider_err("it lists PKCE methods without S256")
+    }
+    Provider {
+        authorization_endpoint: endpoint(DISCOVERY_FIELDS[1], fields[1], dev)?,
+        token_endpoint: endpoint(DISCOVERY_FIELDS[2], fields[2], dev)?,
+        jwks_uri: endpoint(DISCOVERY_FIELDS[3], fields[3], dev)?,
+        algs,
+        auth_methods: list(fields[5], DISCOVERY_FIELDS[5])? ?? [],
+    }
+}
+
+/// One of its endpoints: an https URL (http beside a loopback issuer: `dev`).
+priv fn endpoint(name: str, f: Field, dev: bool) -> str fails { OidcError } {
+    let .Str(raw) = f else { fail provider_err("its metadata has no $name") }
+    let ok = match (try base.url(raw)) {
+        .Ok(u) => u.fragment.is_none() && (u.scheme == "https" || (u.scheme == "http" && dev && loopback(u.host))),
+        .Err(_) => false,
+    }
+    if !ok {
+        fail provider_err("its $name ${base.quoted(cut(raw))} is not an https URL")
+    }
+    raw.clone()
+}
+
+/// How the door authenticates: as configured, else the first of Basic
+/// and Post the provider lists (Basic when it lists none, the spec's
+/// default).
+pub fn Provider.client_auth(me: Provider, configured: Option<ClientAuth>) -> ClientAuth fails { OidcError } {
+    if configured is .Some(c) {
+        return c
+    }
+    let methods = me.auth_methods
+    if methods.is_empty() || seq.has(methods, ClientAuth.Basic.name()) {
+        return ClientAuth.Basic
+    }
+    if seq.has(methods, ClientAuth.Post.name()) {
+        return ClientAuth.Post
+    }
+    fail provider_err("its token endpoint takes neither client_secret_basic nor client_secret_post (it lists ${listed(methods)})")
+}
+
+/// A sign-in's PKCE verifier and nonce, derived from the door's secret and
+/// its state (`state.rs`'s sealed one): HKDF-SHA256 of the secret under a
+/// label of its own, then an HMAC of the state for each. Nothing of them is
+/// stored; the browser carries the state, and only the door can make the
+/// verifier from it. A sign-in that spans a change of the door's secret
+/// fails (its state no longer opens), and the person starts again.
+@derive(Eq)
+pub struct SignInSecrets {
+    /// 43 base64url characters: RFC 7636's least.
+    pub verifier: str,
+    pub nonce: str,
+}
+
+pub fn SignInSecrets.of(secret: [u8], state: str) -> SignInSecrets {
+    assert secret.len() >= SECRET_MIN_BYTES // the door's secret is checked before a sign-in derives from it
+    assert !state.is_empty() // a sign-in's secrets are its state's
+    let key = [0u8; 32]
+    fragment.crypto.hkdf_sha256(DERIVE_SALT, secret, DERIVE_INFO, mut key)
+    let secrets = SignInSecrets { verifier: labelled(key, b"verifier\0", state), nonce: labelled(key, b"nonce\0", state) }
+    assert valid_verifier(secrets.verifier) && secrets.verifier != secrets.nonce // a verifier is 43 base64url characters, and no nonce
+    secrets
+}
+
+/// `state`'s MAC under a label.
+priv fn labelled(key: [u8], label: [u8], state: str) -> str {
+    let m = fragment.crypto.Hmac.new(key)
+    m.update(label)
+    m.update(std.bytes.of_str(state))
+    b64url(m.finalize())
+}
+
+/// The authorization request (Core 1.0, 3.1.2.1, with PKCE).
+pub struct Authorize {
+    pub endpoint: str,
+    pub settings: Settings,
+    pub redirect_uri: str,
+    pub state: str,
+    pub secrets: SignInSecrets,
+    /// Who the person says they are, passed on (Core 1.0's `login_hint`;
+    /// tsidp ignores it).
+    pub login_hint: Option<str>,
+}
+
+/// Where the browser goes to sign in: the provider's endpoint, its own
+/// query kept, with the request's parameters added.
+pub fn authorize_url(a: Authorize) -> str {
+    assert !a.state.is_empty() && !a.secrets.nonce.is_empty() // a sign-in carries a state and a nonce
+    let u = base.sure((try base.url(a.endpoint)), "Provider::from_fields checked the endpoint")
+    let q = forms.new()
+        .pair("response_type", "code")
+        .pair("client_id", a.settings.client_id)
+        .pair("redirect_uri", a.redirect_uri)
+        .pair("scope", a.settings.scopes)
+        .pair("state", a.state)
+        .pair("nonce", a.secrets.nonce)
+        .pair("code_challenge", challenge(a.secrets.verifier))
+        .pair("code_challenge_method", "S256")
+    if a.login_hint is .Some(hint) {
+        q.add("login_hint", hint)
+    }
+    q.onto(u)
+}
+
+pub fn form_enc(s: str) -> str {
+    forms.escape(s)
+}
+
+/// A token request, ready to POST as `application/x-www-form-urlencoded`.
+@derive(Eq)
+pub struct TokenRequest {
+    pub body: str,
+    /// The `Authorization` header (`client_secret_basic`'s).
+    pub authorization: Option<str>,
+}
+
+/// The code exchanged (RFC 6749, 4.1.3, with PKCE's verifier).
+pub fn token_request(auth: ClientAuth, client_id: str, secret: str, code: str, redirect_uri: str, verifier: str) -> TokenRequest {
+    assert valid_verifier(verifier) // the verifier is the one the challenge was made from
+    assert !secret.is_empty() // the door is a confidential client
+    let body = forms.new().pair("grant_type", "authorization_code").pair("code", code).pair("redirect_uri", redirect_uri).pair("code_verifier", verifier)
+    let authorization: Option<str> = .None
+    match auth {
+        .Basic => authorization = .Some("Basic ${base64.encode(std.bytes.of_str("${form_enc(client_id)}:${form_enc(secret)}"))}"),
+        .Post => {
+            body.add("client_id", client_id)
+            body.add("client_secret", secret)
+        }
+    }
+    TokenRequest { body: body.finish(), authorization }
+}
+
+// -------------------------------------------------------------- id_token
+
+/// Why an id_token is not accepted.
+@derive(Eq)
+pub enum IdTokenError {
+    TooLarge,
+    Malformed(str),
+    /// Signed with an algorithm the rules do not allow (`none`, an HMAC,
+    /// one the provider did not list).
+    Alg(str),
+    /// Its header names an extension sign-in does not understand.
+    Critical,
+    /// No key of the provider's JWKS fits it (the `kid`, if it names one),
+    /// after the door fetched it again where it may.
+    UnknownKey(Option<str>),
+    Signature,
+    /// The key its JWKS holds could not be used (its size, its encoding): why.
+    Unchecked(str),
+    Issuer,
+    Audience,
+    AuthorizedParty,
+    Expired,
+    NotYetValid,
+    TooOld,
+    Nonce,
+    Subject,
+}
+
+impl Show for IdTokenError {
+    fn show(e: IdTokenError, mut out: str) {
+        out.push(match e {
+            .TooLarge => "the id_token is over $ID_TOKEN_MAX_BYTES bytes",
+            .Malformed(why) => "the id_token is malformed: $why",
+            .Alg(alg) => "the id_token is signed ${base.quoted(alg)}, which sign-in does not take",
+            .Critical => "the id_token's header names an extension sign-in does not understand (crit)",
+            .UnknownKey(.None) => "the id_token is signed by a key (none named) the provider's JWKS does not hold",
+            .UnknownKey(.Some(k)) => "the id_token is signed by a key ($k) the provider's JWKS does not hold",
+            .Signature => "the id_token's signature does not verify",
+            .Unchecked(why) => "the id_token's signature could not be checked: $why",
+            .Issuer => "the id_token is from another issuer",
+            .Audience => "the id_token is for another client",
+            .AuthorizedParty => "the id_token was issued to another party (azp)",
+            .Expired => "the id_token has expired",
+            .NotYetValid => "the id_token is not valid yet (iat or nbf in the future)",
+            .TooOld => "the id_token was issued too long ago",
+            .Nonce => "the id_token is for another sign-in (its nonce)",
+            .Subject => "the id_token names no subject, or one over $SUBJECT_MAX bytes",
+        })
+    }
+}
+
+/// The claims read of an id_token, in this order (`Claims`), the email
+/// from the claim the settings name.
+pub fn claim_names(settings: Settings) -> [str; 10] {
+    ["iss", "sub", "aud", "azp", "exp", "iat", "nbf", "nonce", settings.email_claim.clone(), "email_verified"]
+}
+
+/// An id_token's claims, their types checked.
+@derive(Default, Eq)
+pub struct Claims {
+    pub iss: Option<str>,
+    pub sub: Option<str>,
+    pub aud: Vec<str>,
+    pub azp: Option<str>,
+    pub exp: Option<i64>,
+    pub iat: Option<i64>,
+    pub nbf: Option<i64>,
+    pub nonce: Option<str>,
+    pub email: Option<str>,
+    pub email_verified: Option<bool>,
+}
+
+pub fn malformed(why: str) -> IdTokenError {
+    IdTokenError.Malformed("$why")
+}
+
+pub fn string(f: Field, name: str) -> Option<str> fails { IdTokenError } {
+    match f {
+        .Absent => .None,
+        .Str(s) => .Some(s.clone()),
+        _ => fail malformed("its $name is not a string"),
+    }
+}
+
+/// A NumericDate (seconds, maybe fractional), floored.
+pub fn seconds(f: Field, name: str) -> Option<i64> fails { IdTokenError } {
+    match f {
+        .Absent => .None,
+        .Num(n) => {
+            // (a NaN is less than nothing, so refused here too)
+            if !(n > -1e15 && n < 1e15) {
+                fail malformed("its $name is not a time")
+            }
+            .Some(n.floor().to_i64())
+        }
+        _ => fail malformed("its $name is not a time"),
+    }
+}
+
+/// An id_token's claims (`claim_names`' values), once its signature
+/// verified under `alg`: checked again that `alg` is one `algs` allows,
+/// then each claim's type.
+pub fn claims_of(alg: Alg, values: [Field], algs: [Alg]) -> Claims fails { IdTokenError } {
+    if !seq.has(algs, alg) {
+        fail IdTokenError.Alg(alg.name())
+    }
+    if values.len() != 10 {
+        fail malformed("its claims were read without their fields")
+    }
+    let iss = string(values[0], "iss")?
+    let sub = string(values[1], "sub")?
+    let aud: Vec<str> = match values[2] {
+        .Absent => [],
+        .Str(a) => [a.clone()],
+        .List(l) => l.clone(),
+        _ => fail malformed("its aud is not an audience, or a list of them"),
+    }
+    let azp = string(values[3], "azp")?
+    let exp = seconds(values[4], "exp")?
+    let iat = seconds(values[5], "iat")?
+    let nbf = seconds(values[6], "nbf")?
+    let nonce = string(values[7], "nonce")?
+    let email = string(values[8], "email claim")?
+    let email_verified: Option<bool> = match values[9] {
+        .Absent => .None,
+        .Bool(b) => .Some(b),
+        _ => fail malformed("its email_verified is not a boolean"),
+    }
+    Claims { iss, sub, aud, azp, exp, iat, nbf, nonce, email, email_verified }
+}
+
+/// What an id_token must say to sign someone in.
+pub struct Expect {
+    pub settings: Settings,
+    /// The nonce this sign-in sent.
+    pub nonce: str,
+    pub now_s: i64,
+}
+
+/// An id_token that verified: its subject, and the email claim the
+/// settings name, with whether the provider says it verified it.
+@derive(Eq)
+pub struct Verified {
+    pub subject: str,
+    pub email: Option<str>,
+    pub email_verified: bool,
+}
+
+/// An id_token's claims checked for this sign-in (Core 1.0, 3.1.3.7):
+/// `iss` exactly, `aud` this client (and `azp` it when there are several
+/// audiences), `exp`, `iat` and `nbf` within `SKEW_S`, an `iat` at most
+/// `ID_TOKEN_AGE_MAX_S` old, this sign-in's nonce, and a `sub`.
+pub fn verified(c: Claims, expect: Expect) -> Verified fails { IdTokenError } {
+    let settings = expect.settings
+    assert !settings.issuer.is_empty() && !settings.client_id.is_empty() && !expect.nonce.is_empty() // a sign-in expects an issuer, a client, and a nonce
+    if c.iss != .Some(settings.issuer.clone()) {
+        fail IdTokenError.Issuer
+    }
+    if !c.aud.contains(settings.client_id) {
+        fail IdTokenError.Audience
+    }
+    // more audiences than this client: the party it was issued to must be this one
+    if (c.azp is .Some(a) && a != settings.client_id) || (c.aud.len() > 1 && c.azp.is_none()) {
+        fail IdTokenError.AuthorizedParty
+    }
+    let now = expect.now_s
+    let exp = (c.exp ?? fail malformed("it has no exp"))
+    if exp.saturating_add(SKEW_S) <= now {
+        fail IdTokenError.Expired
+    }
+    let iat = (c.iat ?? fail malformed("it has no iat"))
+    if iat > now.saturating_add(SKEW_S) || (c.nbf is .Some(n) && n > now.saturating_add(SKEW_S)) {
+        fail IdTokenError.NotYetValid
+    }
+    if iat < now.saturating_sub(ID_TOKEN_AGE_MAX_S + SKEW_S) {
+        fail IdTokenError.TooOld
+    }
+    if c.nonce != .Some(expect.nonce.clone()) {
+        fail IdTokenError.Nonce
+    }
+    let subject = c.sub.clone().filter({ s => !s.is_empty() && s.len() <= SUBJECT_MAX }) ?? fail IdTokenError.Subject
+    Verified { subject, email: c.email.clone(), email_verified: c.email_verified == .Some(true) }
+}
+
+/// Why a provider's answer to a sign-in's code signs no one in.
+@derive(Eq)
+pub enum Refusal {
+    /// The token endpoint refused the code; a 400 is the code's: used,
+    /// expired, or another sign-in's.
+    Code(OidcError),
+    /// The provider could not be reached, or answered out of shape (its
+    /// metadata, its token answer, its keys): its fault, not the person's.
+    Provider(str),
+    /// The id_token it gave is not one to trust.
+    IdToken(IdTokenError),
+}
+
+
+
+impl Show for Refusal {
+    fn show(e: Refusal, mut out: str) {
+        out.push(match e {
+            .Code(why) => "$why",
+            .Provider(why) => "the sign-in provider: $why",
+            .IdToken(why) => "the sign-in provider's answer was not one to trust: $why",
+        })
+    }
+}

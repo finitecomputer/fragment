@@ -1,0 +1,170 @@
+/// A fleet rendered for a node: its variables, its bindings and its secrets.
+namespace fragment.devstack
+
+/// Renders the deployment for a node on `project`: its settings into
+/// the project's `.dev.vars`, its secrets' bindings into its local
+/// config (`local_config`), and the secrets where `secrets` says: into
+/// wrangler's local store in the project's state directory
+/// (`store::seed_local`, which skips values it holds already); into the
+/// celld node's secrets file (`celld::secrets_file`, mode 600); or into
+/// OpenBao (`openbao::Target::seed`, which writes only what changed),
+/// the node's file naming it and the path of the token that reads them
+/// (renewed, or made when it has lapsed). Clear the state first
+/// (`clear_state`), not after.
+/// `tools` (the pinned Node and its wrangler) seed wrangler's store, and
+/// only it: a celld node's backend needs none (a box has no Node).
+pub fn Fleet.configure(me: Fleet, tools: Option<Tools>, project: str) needs { task.All } fails { base.Oops } {
+    let bound = me.bound()
+    // wrangler's store is wrangler's alone: its node is wrangler's
+    let on_wrangler = me.secrets is .Store
+    let _ = write_local_config(project, bound.cell(), bound.admin(), me.images, me.computers, me.doors, me.door_image, on_wrangler)?
+    let values = me.values(bound)?
+    match me.secrets {
+        .Store => {
+            let .Some(tools) = tools else { fail base.oops("wrangler's local Secrets Store is seeded by its own wrangler: name the tools") }
+            fragment.devstack.store.seed_local(tools, state_dir(project), values) catch { e => fail base.oops("seed the local Secrets Store: $e") }
+            // a celld stack's file of values, left from a run before, goes
+            let _ = try files.remove_file(fragment.devstack.celld.secrets_file(project))
+        }
+        .Vars => {
+            let held = js.obj(seq.map(values, { v => (v.0.clone(), js.text(v.1)) }))
+            fragment.devstack.celld.write_secrets_file(project, js.obj([("backend", js.text("vars")), ("values", held)]))?
+        }
+        .OpenBao(target) => {
+            let _ = target.seed(values) catch { e => fail base.oops("seed OpenBao: $e") }
+            let _ = target.cell_token() catch { e => fail base.oops("the node's OpenBao token: $e") }
+            fragment.devstack.celld.write_secrets_file(project, target.node_config())?
+        }
+    }
+    write_dev_vars(project, me.vars(os.now_ms() / 1000)?)?
+}
+
+/// Its settings as the Worker's variables, in the order they are written.
+/// The node's one release (`dev`) is deployed as it is configured
+/// (`deployed_at`, in seconds), as a deploy names its second: what the
+/// levers' older and newer stand-ins are ordered against
+/// (fragment_core::release `restarts`).
+fn Fleet.vars(me: Fleet, deployed_at: u64) -> Vec<(str, str)> fails { base.Oops } {
+    let vars: Vec<(str, str)> = [
+        ("CODESTORAGE_ORG", me.codestorage_org.clone()),
+        ("CODESTORAGE_API_URL", me.codestorage_url.clone()),
+        ("FRAGMENT_PLATFORM_URL", me.platform_url.clone()),
+        ("FRAGMENT_POLL_INTERVAL_S", "${me.poll_interval_s}"),
+        ("FRAGMENT_JOB_RETRY_DELAY_S", "${me.job_retry_delay_s}"),
+        ("FRAGMENT_DEPLOYED_AT", "$deployed_at"),
+    ]
+    if me.deploy_id is .Some(id) {
+        if !fragment.core.release.valid(id) {
+            fail base.oops("a release id is 1 to ${fragment.core.release.ID_MAX_BYTES} of letters, digits, `.`, `_` and `-`, not ${base.quoted(id)}")
+        }
+        vars.push(("FRAGMENT_DEPLOY_ID", id.clone()))
+    }
+    if me.cli_version is .Some(v) {
+        if fragment.core.release.cli_version(v).is_none() {
+            fail base.oops("a CLI release is major.minor.patch, not ${base.quoted(v)}")
+        }
+        vars.push(("FRAGMENT_CLI_VERSION", v.clone()))
+    }
+    set_when(mut vars, me.egress_local, "FRAGMENT_EGRESS_LOCAL", "allow")
+    set_number(mut vars, "FRAGMENT_UPLOAD_MAX_BYTES", me.upload_max_bytes)
+    set_some(mut vars, "FRAGMENT_MAIL_URL", me.mail_url)
+    set_some(mut vars, "FRAGMENT_MAIL_FROM", me.mail_from)
+    set_some(mut vars, "FRAGMENT_AI_URL", me.ai_url)
+    set_some(mut vars, "AI_GATEWAY_ID", me.ai_gateway)
+    set_some(mut vars, "FRAGMENT_MODELS", me.models)
+    set_some(mut vars, "FRAGMENT_DEFAULT_PLAN", me.default_plan)
+    set_some(mut vars, "FRAGMENT_PRICES", me.prices.var())
+    set_some(mut vars, "FRAGMENT_SHARING", me.shareable.var())
+    set_number(mut vars, "FRAGMENT_DELIVERY_RETRY_S", me.delivery_retry_s.map({ move s => s.to_u64() }))
+    vars.push(("FRAGMENT_HOST_SUFFIX", me.host_suffix.clone()))
+    set_some(mut vars, "FRAGMENT_HOST_LABEL_SUFFIX", me.host_label_suffix)
+    me.service_vars(mut vars)
+    me.computer_vars(mut vars)
+    set_some(mut vars, "FRAGMENT_PROVIDERS", me.providers)
+    set_some(mut vars, "FRAGMENT_CONNECTION_TOKENS", me.connection_tokens)
+    set_some(mut vars, "FRAGMENT_SWAP_UPSTREAM", me.swap_upstream)
+    set_some(mut vars, "FRAGMENT_CONNECTORS", me.connectors)
+    set_some(mut vars, "FRAGMENT_EMBEDDED_BY", me.embedded_by)
+    set_some(mut vars, "FRAGMENT_HOME_OF", me.home_of)
+    set_some(mut vars, "FRAGMENT_INBOX_URL", me.inbox_url)
+    vars
+}
+
+/// Who signs in and pays, who runs it, and its test levers.
+priv fn Fleet.service_vars(me: Fleet, mut vars: Vec<(str, str)>) {
+    if me.workos is .Some(w) {
+        set_some(mut vars, "WORKOS_API_URL", w.api_url)
+    }
+    if me.stripe is .Some(s) {
+        set_some(mut vars, "STRIPE_API_URL", s.api_url)
+        set_some(mut vars, "FRAGMENT_STRIPE_PORTAL", s.portal)
+        set_when(mut vars, !s.tax, "FRAGMENT_STRIPE_TAX", "off")
+    }
+    set_some(mut vars, "FRAGMENT_OPERATORS", me.operators)
+    set_some(mut vars, "FRAGMENT_ALLOWED_EMAILS", me.allowed_emails)
+    // its operators may run an agent on the platform (cell/src/finite_agent.rs)
+    vars.push(("FRAGMENT_PLATFORM_AGENTS", "on"))
+    if me.migrations is .Some((mover, cutoff_ms)) {
+        vars.push(("FRAGMENT_MIGRATIONS_MOVER", mover.clone()))
+        vars.push(("FRAGMENT_MIGRATIONS_CUTOFF_MS", cutoff_ms.clone()))
+    }
+    if me.private_homes is .Some(h) {
+        vars.push(("FRAGMENT_PRIVATE_HOMES", h.homes.clone()))
+    }
+    if me.observability is .Some(o) {
+        vars.push(("FRAGMENT_ACCOUNT_ID", o.account_id.clone()))
+        vars.push(("FRAGMENT_WORKER_NAME", o.script.clone()))
+        vars.push(("CLOUDFLARE_API_URL", o.api_url.clone()))
+    }
+    set_number(mut vars, "FRAGMENT_SIGNINS_PENDING_MAX", me.signins_pending_max)
+    set_number(mut vars, "FRAGMENT_CLI_BEGINS_PER_IP_MINUTE", me.cli_begins_per_ip_minute.map({ move n => n.to_u64() }))
+    set_some(mut vars, "FRAGMENT_TEST_SECRET", me.test_secret)
+}
+
+/// Its computers and doors.
+priv fn Fleet.computer_vars(me: Fleet, mut vars: Vec<(str, str)>) {
+    set_some(mut vars, "FRAGMENT_COMPUTER_IMAGE", me.computer_image)
+    set_when(mut vars, !me.computer_snapshots, "FRAGMENT_COMPUTER_SNAPSHOTS", "off")
+    set_when(mut vars, !me.computer_internet, "FRAGMENT_COMPUTER_INTERNET", "off")
+    // no door's container (`write_local_config` drops its class), so the
+    // cell offers no SimpleX (cell/src/config.rs `doors`)
+    set_when(mut vars, !me.doors, "FRAGMENT_DOORS", "off")
+    set_when(mut vars, !me.door_internet, "FRAGMENT_DOOR_INTERNET", "off")
+    set_some(mut vars, "FRAGMENT_COMPUTER_PIN", me.computer_pin)
+    set_some(mut vars, "FRAGMENT_COMPUTER_DISKS", me.computer_disks)
+    // its disks' cleaner deletes what it plans: the disks lane checks
+    // that a wake after it finds every file (docs/computers.md, "A disk")
+    set_when(mut vars, me.computer_disks.is_some(), "FRAGMENT_DISK_CLEANER", "delete")
+    set_number(mut vars, "FRAGMENT_COMPUTER_UNSAVED_MAX_MS", me.computer_unsaved_max_ms)
+}
+
+priv fn set_some(mut vars: Vec<(str, str)>, name: str, value: Option<str>) {
+    if value is .Some(v) {
+        vars.push((name.clone(), v.clone()))
+    }
+}
+
+priv fn set_number(mut vars: Vec<(str, str)>, name: str, value: Option<u64>) {
+    if value is .Some(n) {
+        vars.push((name.clone(), "$n"))
+    }
+}
+
+priv fn set_when(mut vars: Vec<(str, str)>, when: bool, name: str, value: str) {
+    if when {
+        vars.push((name.clone(), value.clone()))
+    }
+}
+
+/// Writes a project's `.dev.vars` (dotenv, one line per value, mode 600).
+pub fn write_dev_vars(project: str, vars: [(str, str)]) needs { os.All } fails { base.Oops } {
+    let text = ""
+    for (k, v) in vars {
+        let plain = !k.is_empty() && std.bytes.of_str(k).all({ b => b >= 'A' && b <= 'Z' || std.text.is_ascii_digit(b) || b == '_' })
+        if !plain {
+            os.broken<()>("var name $k")
+        }
+        text.push("$k=${v.replace("\n", "\\n")}\n")
+    }
+    write_over(paths.join(project, ".dev.vars"), 0o600, std.bytes.of_str(text)) catch { e => fail base.oops("$e") }
+}

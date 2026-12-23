@@ -1,0 +1,38 @@
+namespace fragment.cli.sync.journal
+
+test "atomic write leaves no partial" {
+    provide { fcli.Host } {
+        let dir = fragment.cli.sync.tests.tmpdir("atomic")
+        atomic_write(paths.join(dir, "a.txt"), b"content")?
+        assert files.read(paths.join(dir, "a.txt"))? == b"content"
+        let leftovers = seq.keep(files.read_dir(dir)?, { e => e.name.contains("partial") })
+        assert leftovers.is_empty()
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+test "old state reads fresh" {
+    provide { fcli.Host } {
+        let dir = fragment.cli.sync.tests.tmpdir("oldstate")
+        files.create_dir_all(paths.join(dir, ".fragment"))?
+        files.write(paths.join(dir, ".fragment/state.json"), b"{\"name\":\"x\",\"files\":{\"a\":{\"rev\":1}}}")?
+        let st = load_state(dir, "x")?
+        assert st.files.is_empty() // v2 → fresh
+        assert st.schema_version == 3
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Goal: files written at once never share a partial file. Before,
+/// `a.md` and `a.txt` both wrote `a.fragment-partial-<pid>`.
+test "partial files are named for their whole file" {
+    provide { fcli.Host } {
+    let dir = "/folder/notes"
+    let (md, txt) = (partial_path(paths.join(dir, "a.md")), partial_path(paths.join(dir, "a.txt")))
+    assert md != txt
+    assert partial_path(paths.join(dir, "a.md")) != md // and each write its own
+    assert paths.parent(md) == .Some(dir) // beside its file, for the rename
+    let name = base.must(paths.file_name(md), "a name")
+    assert name.starts_with("a.md.") && !fragment.cli.sync.scan.syncable("notes/$name") // {name}
+    }
+}

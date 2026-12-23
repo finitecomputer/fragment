@@ -1,0 +1,65 @@
+/// `fragment search "<question>" --in a,b`: fragments' own indexes searched
+/// by their words and their meaning as one (docs/api.md, "Search across
+/// fragments"), through the platform's `POST /api/search`, as whoever the
+/// CLI signs as (this machine's key, or on a computer its agent). Each
+/// fragment asked decides alone, as if asked by itself: a reader's role
+/// there at least. One fragment is `--in a`. `fragment mcp` serves the same
+/// as its `fragment-search` tool.
+namespace fragment.cli.search
+
+/// The question `fragment search` asks: `fields` as `name=value`, each.
+pub fn across(move q: str, move fragments: Vec<str>, limit: Option<u64>, mode: Option<fragment.proto.search.Mode>, fields: [str], after: Option<str>, before: Option<str>) -> fragment.proto.search.Across fails { fcli.Error } {
+    let named: sorted.Map<str, str> = sorted.Map.new()
+    for f in fields {
+        let (name, value) = base.split_once(f, "=") ?? ("", "")
+        if name.is_empty() || value.is_empty() {
+            fail fcli.oops("--field is name=value (kind=chat), not ${base.quoted(f)}")
+        }
+        if named.insert(name.clone(), value.clone()).is_some() {
+            fail fcli.oops("--field $name is named twice")
+        }
+    }
+    fragment.proto.search.Across { q, fragments, limit, mode: mode ?? fragment.proto.search.Mode.default(), fields: named, after: after.clone(), before: before.clone() }
+}
+
+/// What `--all` asks: the caller's brains and Session Archive (not one
+/// they archived), at most `IN_MAX` of them by name, and how many more
+/// there were.
+pub fn all(list: fragment.proto.FragmentList) -> (Vec<str>, u64) {
+    let names = seq.filter_map(list.fragments, { f => if (f.kind is .Brain | .Sessions) && !f.archived { .Some(f.name.clone()) } else { .None } })
+    names.sort()
+    let left = names.len().saturating_sub(fragment.proto.search.IN_MAX)
+    (seq.first_of(names, fragment.proto.search.IN_MAX), left)
+}
+
+/// `asked`, each fragment named in full (a bare label resolved), asked.
+pub fn search(client: fragment.cli.api.Client, move asked: fragment.proto.search.Across) -> fragment.proto.search.FoundAcross needs { fcli.All } fails { fcli.Error } {
+    let full: Vec<str> = []
+    for f in asked.fragments {
+        full.push(client.fragment(f)?)
+    }
+    asked.fragments = full
+    client.call_as(client.post_json("/api/search", asked)?)?
+}
+
+/// The answer as a person reads it: a hit a line, its snippet under it,
+/// then each fragment that was not searched, and why.
+pub fn print(answer: fragment.proto.search.FoundAcross) needs { fcli.All } {
+    for r in answer.results {
+        let h = r.hit
+        let trail = seq.keep(seq.joined(seq.joined([h.title.clone()], h.context), [if h.heading is .Some(t) { t.clone() } else { "" }]), { t => !t.is_empty() })
+        os.line("${h.rank}. ${r.fragment} ${h.source} #${h.section}  ${std.text.join(trail, " › ")}  (${std.text.join(h.signals, "+")})")
+        os.line("   ${h.snippet.replace("\n", " ")}")
+    }
+    if answer.results.is_empty() {
+        os.warn("nothing found")
+    }
+    for f in answer.fragments.filter({ f => f.state != fragment.proto.search.Reached.Searched }) {
+        let why = if f.message is .Some(m) { ": $m" } else { "" }
+        os.warn("${f.name} not searched (${js.of(f.state).as_str() ?? ""})$why")
+    }
+    if answer.semantic != "on" {
+        os.warn("(by its words alone: you asked for words alone, or this deployment embeds nothing)")
+    }
+}
+

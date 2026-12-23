@@ -1,0 +1,263 @@
+/// The Docker tests (`docker_tests` says what they are): an agent's home on either runtime.
+namespace fragment.bridge.tests.docker
+
+/// What one runtime shows of an agent's home.
+struct Homes {
+    /// Whether Hermes takes the runtime for a container.
+    priv container: bool,
+    /// The agent's terminal's `HOME`, and where it leads.
+    priv terminal: str,
+    priv terminal_real: str,
+    /// Where Hermes' write_file put `~/fragment-home.txt`, as it said, and
+    /// where that leads.
+    priv written: str,
+    priv written_real: str,
+    /// The modes of Hermes' home and its directories (`<mode> <path>`).
+    priv modes: str,
+}
+
+/// The value after `name=` in what a tool said, up to a space or a quote.
+fn said(text: str, name: str) -> str {
+    let rest = match base.split_once(text, "$name=") {
+        .Some((_, rest)) => rest,
+        .None => return "",
+    }
+    let out = ""
+    for c in seq.chars(rest) {
+        if std.text.is_whitespace(c) || c == '"' || c == '\\' || c == ',' {
+            break
+        }
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+/// The path of `fragment-home.txt` that a tool's words name, or nothing:
+/// the absolute one, of those they name.
+priv fn written_path(wrote: str) -> str {
+    let before = ""
+    let rest = wrote.clone()
+    while base.split_once(rest, "fragment-home.txt") is .Some((a, b)) {
+        before = "$before$a"
+        let dir = before.clone()
+        for apart in ["\"", " ", "'"] {
+            if base.rsplit_once(dir, apart) is .Some((_, its)) {
+                dir = its
+            }
+        }
+        if dir.starts_with("/") {
+            return "${dir}fragment-home.txt"
+        }
+        before = "${before}fragment-home.txt"
+        rest = b
+    }
+    ""
+}
+
+/// The Hermes image on `runtime`: juniper's terminal says its `HOME`, and
+/// its write_file writes under `~`.
+fn homes(ground: fragment.bridge.tests.support.Stage, model: fragment.bridge.tests.support.model.Model, runtime: Runtime) -> Homes needs { bridge.All } {
+    let on = match runtime {
+        .Docker => "Docker",
+        .Hosted => "Containers' way",
+    }
+    let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+    let chat = fake.chat("home", ["juniper"])
+    let c = Container.run_on(runtime, hermes_tag(), fake.addr.port(), model.addr.port(), [])
+    within(fake, chat, c, 180_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+    let guess = c.exec_out(["/command/s6-setuidgid", "hermes", "/opt/hermes/.venv/bin/python", "-c", "import os; os.chdir('/opt/hermes'); from hermes_platform.host.runtime import is_container; print(is_container())"])
+    let turn = turn_of("juniper--k3x9", chat, says(fake, chat, "run: echo home=$$HOME real=$$HERMES_REAL_HOME path=$$PATH"))
+    within(fake, chat, c, 240_000, "the terminal's reply", { w => reply_of(w, chat, turn).is_some() })
+    let terminal = reply_text(fake.seen(), chat, turn) ?? ""
+    os.warn("home: on $on the terminal said ${base.quoted(terminal)}")
+    let turn = turn_of("juniper--k3x9", chat, says(fake, chat, "write: ~/fragment-home.txt"))
+    within(fake, chat, c, 240_000, "write_file's reply", { w => reply_of(w, chat, turn).is_some() })
+    let wrote = reply_text(fake.seen(), chat, turn) ?? ""
+    // the absolute path it wrote, of those it names
+    let written = written_path(wrote)
+    os.warn("home: on $on write_file said ${base.quoted(wrote)}")
+    if !written.is_empty() {
+        holds(c, c.exec_out(["cat", written.clone()]) == fragment.bridge.tests.support.model.WRITTEN, "write_file wrote where it said")
+    }
+    let dirs: Vec<str> = ["/data/hermes", "/data/hermes/sessions", "/data/hermes/logs", "/data/hermes/memories", "/data/hermes/cron", "/data/hermes/cache/scratch", "/data/hermes/profiles/juniper--k3x9", "/data/hermes/profiles/juniper--k3x9/sessions", "/data/work/juniper--k3x9/tmp", "/data/work/juniper--k3x9/home"]
+    let modes = c.exec_out(["sh", "-c", "stat -c '%a %n' ${std.text.join(dirs, " ")} 2>/dev/null"])
+    let terminal = said(terminal, "home")
+    let its = Homes { container: base.trimmed(guess) == "True", terminal_real: real(c, terminal), terminal, written_real: real(c, written), written, modes }
+    c.drop()
+    fake.free()
+    its
+}
+
+/// Where the path `p` leads in `c`.
+priv fn real(c: Container, p: str) -> str needs { bridge.All } {
+    if p.is_empty() { "" } else { base.trimmed(c.exec_out(["realpath", p.clone()])) }
+}
+
+priv fn homes_told(h: Homes) -> str {
+    "a container: ${h.container}; its terminal's HOME ${h.terminal} (${h.terminal_real}); written ${h.written} (${h.written_real}); modes\n${h.modes}"
+}
+
+/// Goal: an agent's home is the same on Docker and on Containers, though
+/// Hermes takes only Docker for a container: its terminal's `HOME` and its
+/// file tools' `~` are its profile's own `home` (each agent its own, as
+/// Hermes gives a container), a link to its home in its work, and Hermes
+/// leaves its home's modes as the image makes them. Pinned by the image
+/// (`RUNTIME_ENV`), not guessed.
+@tag("docker")
+test "an agents home is the same on either runtime" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (docker, hosted) = all { homes(ground, model, Runtime.Docker), homes(ground, model, Runtime.Hosted) }
+            os.warn("home: Docker ${homes_told(docker)}\nhome: Containers' way ${homes_told(hosted)}")
+            assert docker.container && !hosted.container // Hermes takes Docker for a container and the hosted rung for none (else this proves nothing): {docker:?} {hosted:?}
+            let profile_home = "/data/hermes/profiles/juniper--k3x9/home"
+            let home = "/data/work/juniper--k3x9/home"
+            for h in [docker.clone(), hosted.clone()] {
+                assert h.terminal == profile_home // on {on}, the agent's terminal's HOME is its profile's: {h:#?}
+                assert h.terminal_real == home // on {on}, which is its home in its work: {h:#?}
+                assert h.written.ends_with("/fragment-home.txt") // on {on}, write_file said where it wrote: {h:#?}
+                assert h.written_real == "$home/fragment-home.txt" // on {on}, its file tools' `~` is the same home: {h:#?}
+            }
+            assert docker.modes == hosted.modes // Hermes leaves its home's modes alike on both
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal: an agent's terminal's `HOME` is its profile's own `home` where
+/// Hermes takes the computer for no container, as on Cloudflare Containers,
+/// production's runtime, and in a container alike. Since v0.23 Hermes reads
+/// a served profile's home mode from that profile's own terminal policy,
+/// which takes nothing from the environment (its `tools/terminal_scope.py`:
+/// an omitted key is its default, `auto`), so the image's environment pin
+/// (`hermes::RUNTIME_ENV`) reached no agent's turn: there, every agent's
+/// commands ran with the gateway's `HOME`, `/data/hermes`, one shared by
+/// all (master's CI, 2026-11-17). Method: Hermes' own decision for a turn
+/// of the profile's, its scope bound as the gateway binds it, with its
+/// container guess forced each way. Forced, because this box's Docker
+/// marks every container (the containerd snapshotter names the root
+/// mount), so its hosted rung shows only the container's way
+/// (`an_agents_home_is_the_same_on_either_runtime` shows both on a runner).
+@tag("docker")
+test "an agents terminal home is its own where hermes sees no container" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, _, c) = hermes_running(ground, model)
+            let script: str = r#"import json
+from hermes_platform.host import runtime as host
+from agent.runtime_scope import bind_profile_scope
+from hermes_constants import get_subprocess_home
+profile = '/data/hermes/profiles/juniper--k3x9'
+homes = {}
+for container in (True, False):
+    host._container_detected = container
+    with bind_profile_scope(profile, hydrate_secrets=False):
+        homes['container' if container else 'none'] = get_subprocess_home({'HERMES_HOME': profile, 'HOME': '/data/hermes'})
+print(json.dumps(homes))
+"#
+            let homes = hermes_python(c, [], script)
+            os.warn("terminal home: ${std.json.encode(homes)}")
+            for runtime in ["container", "none"] {
+                assert js.word(homes, runtime) == "/data/hermes/profiles/juniper--k3x9/home" // where Hermes sees {runtime}, an agent's terminal's HOME is its profile's own home, never the gateway's: {homes}
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// The image's last `held` event: what its last hold copied, and kept hot.
+fn held_event(c: Container) -> Option<std.json.Value> needs { bridge.All } {
+    seq.last(seq.keep(read_lines(c.logs()), { v => js.word(v, "event") == "held" }))
+}
+
+/// A Chromium's databases under those folders of `c`.
+priv fn dbs(c: Container, under: str) -> str needs { bridge.All } {
+    c.exec_out(["sh", "-c", "find $under \\( -name '*.db' -o -name History -o -name Cookies \\) -path '*chrom*' 2>/dev/null"])
+}
+
+/// Goal (Paul, 2026-10-07: an agent's `~` is its work): a Chromium the
+/// agent runs from its terminal, headless with no profile named, the full
+/// one as its desktop runs it, keeps its databases out of Hermes' home, so
+/// a hold while it runs keeps none of them hot (`locked` empty), and none
+/// is under Hermes' home for a restore's check to find. Before, its profile
+/// was under Hermes' home (on Containers `/data/hermes/.config/…`; with the
+/// home pinned, the profile's `home/.config/…`), and its
+/// `declarative_performance_observer.db` was held locked. Chrome 153 (Hermes
+/// v0.21.5's image) kept that temporary profile under `~`, in its work;
+/// Chrome 145 (Hermes v0.21.6) keeps it in `TMPDIR`, which Hermes points at
+/// its profile's scratch (a link into its work, saved with it), so the
+/// image's Chromium gives it the container's `/tmp` (hermes.rs,
+/// `CHROMIUM_TMP`).
+/// The agent starts it as Hermes' background process (`start:`).
+@tag("docker")
+test "a browser the agent runs keeps its databases in its work" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let chat = fake.chat("browse", ["juniper"])
+            let c = Container.run_on(Runtime.Hosted, hermes_tag(), fake.addr.port(), model.addr.port(), [])
+            within(fake, chat, c, 180_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+            let said = says(fake, chat, "start: DISPLAY=:99 /opt/fragment/bin/chromium --headless=new about:blank")
+            let turn = turn_of("juniper--k3x9", chat, said)
+            within(fake, chat, c, 240_000, "the terminal's reply", { w => reply_of(w, chat, turn).is_some() })
+            let t = clock.now()
+            while base.trimmed(dbs(c, "/data/ /tmp/")).is_empty() {
+                holds(c, clock.now() - t < os.secs(60), "the agent's Chromium made no databases; the terminal said ${reply_text(fake.seen(), chat, turn) ?? "nothing"}")
+                let _ = task.sleep(os.ms(500))
+            }
+            assert c.exec(["pgrep", "-f", "/usr/lib/chromium/chromium"]) // the agent's regular Chromium runs into the hold
+            let left_out = holding(c)
+            let event = held_event(c)
+            if event.is_none() {
+                lost(c, "no held event; the container said:\n${last_lines(c.logs(), 80)}")
+            }
+            let held = event ?? .Null
+            os.warn("browse: held ${std.json.encode(held)}; left out ${base.quoted_all(left_out)}\nbrowse: its Chromium's databases:\n${dbs(c, "/data/ /tmp/")}")
+            assert c.exec(["pgrep", "-f", "/usr/lib/chromium/chromium"]) // and through it
+            assert js.at(held, "locked") == js.list([]) // no database kept hot for being locked: {held}
+            assert base.trimmed(dbs(c, "/data/hermes/")) == "" // none of its databases is under Hermes' home
+            assert !base.trimmed(dbs(c, "/tmp/")).is_empty() // the regular browser's headless throwaway profile stays in the container's /tmp
+            assert base.trimmed(dbs(c, "/data/work/juniper--k3x9/home/")).is_empty() // a headless throwaway profile is not saved as the agent's work
+            unhold(c)
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+// ---- a disk (docs/computers.md, "A disk") ----

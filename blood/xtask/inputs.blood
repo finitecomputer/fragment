@@ -1,0 +1,87 @@
+/// Content identity shared by the preview image and CLI releases. Git's
+/// path/mode/blob records survive unrelated commits and cache eviction.
+namespace fragment.xtask.inputs
+
+pub fn key(root: str, paths: [str]) -> str needs { task.All } fails { base.Oops } {
+    let status = sh.output(proc.Command.new("git").args(["status", "--porcelain", "--untracked-files=normal", "--"]).args(paths).current_dir(root))?
+    if !(status.status.success() && status.stdout.is_empty()) { fail base.oops("build inputs must be committed and clean") }
+    let tree = sh.output(proc.Command.new("git").args(["ls-tree", "-rz", "HEAD", "--"]).args(paths).current_dir(root))?
+    if !(tree.status.success() && !tree.stdout.is_empty()) { fail base.oops("git did not name the build inputs") }
+    fragment.core.blob.sha256_hex(tree.stdout)
+}
+
+pub fn working_key(root: str, start: str, listed: [u8]) -> str needs { task.All } fails { base.Oops } {
+    // Hash actual working bytes, including untracked inputs, mode changes,
+    // symlink targets and deletions. Never stage the user's working tree.
+    let root = sh.canonicalize(root)?
+    let checked: sorted.Set<str> = sorted.Set.new()
+    let digest = std.crypto.Sha256.new()
+    digest.update(std.bytes.of_str(start))
+    digest.update(b"\n")
+    let at = 0u64
+    while at < listed.len() {
+        let end = at
+        while end < listed.len() && listed[end] != 0 { end += 1 }
+        let path = listed[at..end].to_vec()
+        at = end + 1
+        if !path.is_empty() {
+            take_in(mut digest, mut checked, root, path)?
+        }
+    }
+    std.enc.hex_str(digest.finish())
+}
+
+/// One listed path: its name, its mode, and what it holds.
+priv fn take_in(mut digest: std.crypto.Sha256, mut checked: sorted.Set<str>, root: str, path: [u8]) needs { task.All } fails { base.Oops } {
+    let file = paths.join(root, base.utf8(path)?)
+    digest.update(little(path.len(), 8))
+    digest.update(path)
+    let meta = match (try files.symlink_metadata(file)) {
+        .Err(e) => {
+            if e.kind is .NotFound {
+                digest.update([0u8])
+                return
+            }
+            fail base.oops("$e")
+        }
+        .Ok(m) => m,
+    }
+    digest.update(mode_of(meta))
+    // Git may still list tracked children of a replaced directory.
+    // Do not follow a parent link out of the checkout either.
+    let parent = paths.parent(file) ?? fail base.oops("missing build input parent")
+    if checked.insert(parent.clone()) {
+        if !paths.starts_with(sh.canonicalize(parent)?, root) { fail base.oops("build input outside checkout") }
+    }
+    if meta.is_symlink() {
+        let link = files.read_link(file) catch { e => fail base.oops("$e") }
+        digest.update(std.bytes.of_str(fragment.core.blob.sha256_hex(std.bytes.of_str(link))))
+        let target = sh.canonicalize(file)?
+        if !paths.starts_with(target, root) { fail base.oops("symlink outside checkout: $file") }
+        digest.update(mode_of(sh.metadata(target)?))
+        file = target
+    }
+    if !files.is_file(file) { fail base.oops("cannot fingerprint $file") }
+    digest.update(std.crypto.sha256(sh.read(file)?))
+}
+
+/// `permissions().mode()`, as Rust digests it: the file's type and its
+/// permission bits (`st_mode`), four bytes, the least first.
+priv fn mode_of(m: files.Meta) -> Vec<u8> {
+    let kind: u32 = match m.kind {
+        .File => 0o100000,
+        .Dir => 0o040000,
+        .Symlink => 0o120000,
+        _ => base.broken("a build input is a file, a folder or a link"),
+    }
+    little((kind | m.mode).to_u64(), 4)
+}
+
+/// `to_le_bytes` of a number of `size` bytes.
+priv fn little(n: u64, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..size {
+        out.push((n >> (8 * i) & 0xff).to_u8())
+    }
+    out
+}

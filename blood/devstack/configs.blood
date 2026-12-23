@@ -1,0 +1,412 @@
+/// The node's configs: the project's own (the cell's, its admin Worker's,
+/// its cleaner's), read, paired, staged, and rendered as a local node runs
+/// them.
+namespace fragment.devstack
+
+/// A project's wrangler config, parsed.
+pub fn read_config(project: str) -> std.json.Value needs { os.All } fails { base.Oops } {
+    read_jsonc(paths.join(project, "wrangler.jsonc"))?
+}
+
+/// A JSONC file, parsed.
+fn read_jsonc(path: str) -> std.json.Value needs { os.All } fails { base.Oops } {
+    let text = files.read_to_string(path) catch { e => fail base.within(e, "read $path") }
+    js.parse(strip_comments(text)) catch { e => fail base.oops("parse $path: ${js.says(e)}") }
+}
+
+/// The admin Worker's config, beside the cell's in its project
+/// (cell/src/admin.rs).
+pub const ADMIN_CONFIG: str = "wrangler.admin.jsonc"
+/// The cell's binding to the admin Worker (cell/wrangler.jsonc `services`).
+pub const ADMIN_BINDING: str = "ADMIN"
+/// The disks' cleaner Worker's config, beside the cell's (cell/src/cleaner.rs).
+pub const CLEANER_CONFIG: str = "wrangler.cleaner.jsonc"
+/// The cell's binding to the cleaner Worker.
+pub const CLEANER_BINDING: str = "CLEANER"
+/// The Workers beside the cell, by the cell's bindings to them, in its
+/// config's order: its only services.
+pub const SERVICES: [str; 2] = [ADMIN_BINDING, CLEANER_BINDING]
+/// The cell's bucket the cleaner binds: its blobs', where its disks are.
+pub const CLEANER_BUCKET: str = "BLOBS"
+
+/// The project's admin Worker's config (`ADMIN_CONFIG`), parsed.
+pub fn read_admin_config(project: str) -> std.json.Value needs { os.All } fails { base.Oops } {
+    read_jsonc(paths.join(project, ADMIN_CONFIG))?
+}
+
+/// The project's cleaner Worker's config (`CLEANER_CONFIG`), parsed.
+pub fn read_cleaner_config(project: str) -> std.json.Value needs { os.All } fails { base.Oops } {
+    read_jsonc(paths.join(project, CLEANER_CONFIG))?
+}
+
+/// The cell's binding `binding` (one of `SERVICES`) names the Worker
+/// `name`: the cell binds exactly those Workers, so a config out of that
+/// shape is refused, never guessed at.
+fn bind_service(mut cell: std.json.Value, binding: str, name: str) fails { base.Oops } {
+    let services = js.array(js.at(cell, "services")) ?? fail base.oops("the cell's config binds the Workers beside it (`services`)")
+    let bound = seq.map(services, { s => js.word(s, "binding") })
+    if !same_words(bound, SERVICES) {
+        fail base.oops("the cell's config binds the Workers ${quoted_list(SERVICES)}, and no other service, not ${quoted_list(bound)}")
+    }
+    let named = seq.map(services, { s => {
+        let one = s.clone()
+        if js.word(s, "binding") == binding {
+            js.put(mut one, "service", js.text(name))
+        }
+        one
+    } })
+    js.put(mut cell, "services", js.list(named))
+}
+
+priv fn same_words(a: [str], b: [str]) -> bool {
+    a.len() == b.len() && seq.range(0, a.len()).all({ i => a[i] == b[i] })
+}
+
+/// `{:?}` of a list of strings.
+fn quoted_list(words: [str]) -> str {
+    "[${std.text.join(seq.map(words, { w => base.quoted(w) }), ", ")}]"
+}
+
+/// The cell's config and the cleaner Worker's, rendered for one deployment
+/// whose cleaner is named `cleaner_name`: the cell's `CLEANER` binding names
+/// it, and it takes the cell's compatibility date and its blobs' bucket
+/// (`CLEANER_BUCKET`), and nothing else of the cell's.
+pub fn pair_cleaner(mut cell: std.json.Value, mut cleaner: std.json.Value, cleaner_name: str) fails { base.Oops } {
+    bind_service(mut cell, CLEANER_BINDING, cleaner_name)?
+    let date = compatibility_date(cell)?
+    let blobs = buckets(cell, CLEANER_BUCKET)
+    if blobs.len() != 1 {
+        fail base.oops("the cell's config binds its blobs' bucket ($CLEANER_BUCKET) once")
+    }
+    if js.object(cleaner).is_none() {
+        fail base.oops("the cleaner Worker's config is an object")
+    }
+    for key in ["compatibility_date", "r2_buckets", "durable_objects"] {
+        if cleaner.get_view(key).is_some() {
+            fail base.oops("the cleaner Worker's config names no $key: it takes the cell's, or none")
+        }
+    }
+    js.put(mut cleaner, "name", js.text(cleaner_name))
+    js.put(mut cleaner, "compatibility_date", date)
+    js.put(mut cleaner, "r2_buckets", js.list(blobs))
+}
+
+priv fn compatibility_date(cell: std.json.Value) -> std.json.Value fails { base.Oops } {
+    let date = js.at(cell, "compatibility_date")
+    if date.as_str().is_none() {
+        fail base.oops("the cell's config names its compatibility date")
+    }
+    date
+}
+
+/// The cell's buckets bound as `binding`.
+priv fn buckets(cell: std.json.Value, binding: str) -> Vec<std.json.Value> {
+    seq.keep(js.items(js.at(cell, "r2_buckets")), { b => js.word(b, "binding") == binding })
+}
+
+/// The cell's config and the admin Worker's, rendered for one deployment
+/// (a local node's, a deploy's) whose admin Worker is named `admin_name`:
+/// the cell's `ADMIN` binding names it; and it takes what it shares with
+/// the cell from the cell's config, so the two cannot drift: the cell's
+/// compatibility date; every one of the cell's object bindings, by its
+/// name and class, bound to the cell's script (as `cell` names it now:
+/// render the cell's name first); and the bindings its routes read as the
+/// cell's did (`ADMIN_SHARES`), the move's stage bucket among them when
+/// the cell binds it.
+pub fn pair_admin(mut cell: std.json.Value, mut admin: std.json.Value, admin_name: str) fails { base.Oops } {
+    let cell_name = js.at(cell, "name")
+    if cell_name.as_str().is_none() {
+        fail base.oops("the cell's config names its Worker")
+    }
+    bind_service(mut cell, ADMIN_BINDING, admin_name)?
+    let date = compatibility_date(cell)?
+    let objects = js.array(js.at(js.at(cell, "durable_objects"), "bindings")) ?? fail base.oops("the cell's config binds its objects")
+    let bindings = seq.map(objects, { b => {
+        if js.object(b).is_none() {
+            fail base.oops("an object binding is an object")
+        }
+        if b.get_view("script_name").is_some() {
+            fail base.oops("the cell binds its own classes, not another script's: ${b.encode()}")
+        }
+        let one = b.clone()
+        js.put(mut one, "script_name", cell_name.clone())
+        one
+    } })
+    let stage = buckets(cell, ADMIN_BUCKET)
+    if js.object(admin).is_none() {
+        fail base.oops("the admin Worker's config is an object")
+    }
+    for key in seq.joined(["compatibility_date", "durable_objects", "r2_buckets"], ADMIN_SHARES) {
+        if has_key(admin, key) {
+            fail base.oops("the admin Worker's config names no $key: it takes the cell's")
+        }
+    }
+    js.put(mut admin, "name", js.text(admin_name))
+    js.put(mut admin, "compatibility_date", date)
+    js.put(mut admin, "durable_objects", js.obj([("bindings", js.list(bindings))]))
+    for key in ADMIN_SHARES {
+        if has_key(cell, key) {
+            js.put(mut admin, key, js.at(cell, key))
+        }
+    }
+    if !stage.is_empty() {
+        js.put(mut admin, "r2_buckets", js.list(stage))
+    }
+}
+
+/// The cell's bindings the admin Worker's routes read as the cell's did,
+/// taken whole: the platform's mail (a trial code's, a comp's) and the
+/// release's files (its page, `admin.html`, read by the index both carry).
+pub const ADMIN_SHARES: [str; 2] = ["send_email", "assets"]
+/// The cell's one bucket the admin reads: the move's stages, its staff's
+/// view of a move (cell/src/migrations.rs `admin`).
+pub const ADMIN_BUCKET: str = "STAGE"
+/// The cell's shim, as a staged copy needs it: `entry.mjs` and each module
+/// it imports from beside it, and theirs (a deploy runs it from the source
+/// tree, so only a staged copy can miss one:
+/// `the_staged_shim_holds_what_it_imports`).
+pub const SHIM_FILES: [str; 8] = ["entry.mjs", "backups.mjs", "clock.mjs", "intercepts.mjs", "fpac.mjs", "relay.mjs", "door.mjs", "door-rules.mjs"]
+
+/// A copy of the built cell project at `dir`: its config (without its
+/// `build` step: a staged copy has no source to build), its shim, and its
+/// `build/`, so a node run from it keeps its state and variables apart from
+/// the source tree, where `xtask dev` runs. Only the release's finished
+/// build is staged (built.rs): never one `xtask dev` rebuilt.
+pub fn stage_project(dir: str) -> str needs { task.All } fails { base.Oops } {
+    let from = cell_dir()
+    made_dir(dir)?
+    let config = read_config(from)?
+    if js.object(config).is_none() {
+        fail base.oops("a wrangler config is an object")
+    }
+    let _ = js.drop(mut config, "build")
+    absolute_images(mut config, from)?
+    write_pretty(paths.join(dir, "wrangler.jsonc"), config)?
+    for config in [ADMIN_CONFIG, CLEANER_CONFIG] {
+        let _ = files.copy(paths.join(from, config), paths.join(dir, config)) catch { e => fail base.within(e, "stage $config") }
+    }
+    for shim in SHIM_FILES {
+        let _ = files.copy(paths.join(from, shim), paths.join(dir, shim)) catch { e => fail base.within(e, "stage $shim") }
+    }
+    let own = paths.join(dir, "build")
+    let _ = try files.remove_dir_all(own)
+    // no build writes among the files as they are copied
+    let source = paths.join(from, "build")
+    let reading = fragment.devstack.built.reading(source) catch { e => fail base.oops("$e") }
+    let copied = try copy_dir(source, own)
+    reading.free()
+    (move copied)? catch { e => fail base.within(e, "stage $source (run `cargo xtask build`)") }
+    // the copy is the release's, finished, never `cargo xtask dev`'s
+    let _ = fragment.devstack.built.release(own) catch { e => fail base.oops("$e") }
+    dir.clone()
+}
+
+priv fn copy_dir(from: str, to: str) needs { os.All } fails { os.Error } {
+    files.create_dir_all(to)?
+    for entry in files.read_dir(from)? {
+        let source = paths.join(from, entry.name)
+        let target = paths.join(to, entry.name)
+        if files.is_dir(source) {
+            copy_dir(source, target)?
+        } else {
+            let _ = files.copy(source, target)?
+        }
+    }
+}
+
+/// A wrangler config's container images with their Dockerfiles and build
+/// contexts as absolute paths (they name paths beside `from`, the config's
+/// own directory), so the config works from anywhere.
+pub fn absolute_images(mut config: std.json.Value, from: str) needs { os.All } fails { base.Oops } {
+    each_image(mut config, { _name, image => {
+        let one = image.clone()
+        for key in ["dockerfile", "build_context"] {
+            if js.at(image, key).as_str() is .Some(rel) && rel.starts_with(".") {
+                let abs = absolute(paths.join(from, rel)) catch { e => fail base.within(e, "resolve $rel") }
+                js.put(mut one, key, js.text(abs))
+            }
+        }
+        one
+    } })
+}
+
+/// Every image a config's containers name, by its name, put through
+/// `change`, in place. A config with no containers, and a container with no
+/// images, are as they were.
+@inline
+fn each_image(mut config: std.json.Value, change: |str, std.json.Value| -> std.json.Value) {
+    if js.array(js.at(config, "containers")) is .Some(containers) {
+        let done: Vec<std.json.Value> = []
+        for c in containers {
+            let one = c.clone()
+            let images = js.at(c, "images")
+            if js.object(images).is_some() {
+                let changed = images.clone()
+                for (name, image) in js.members(images) {
+                    js.put(mut changed, name, change(name, image))
+                }
+                js.put(mut one, "images", changed)
+            }
+            done.push(one)
+        }
+        js.put(mut config, "containers", js.list(done))
+    }
+}
+
+/// The computers' container class (cell/src/computer.rs): in a local
+/// node's config only when it runs computers (`Fleet::computers`).
+/// `wrangler dev` builds every image its config names as it starts (the
+/// stub's two, 7 to 20 s of every boot when all of it is cached), which a
+/// node whose run makes no computer needs none of.
+pub const COMPUTER_CLASS: str = "Computer"
+/// The SimpleX door's container class (cell/door.mjs): in a local node's
+/// config only when it runs doors (`Fleet::doors`). Its image (SimpleX's
+/// core and its runner, built from source, or a box's pinned one,
+/// `Fleet::door_image`) would be every stack's cost; a node without it
+/// still has the door's object, which says it runs none.
+pub const DOOR_CLASS: str = "SimplexDoor"
+/// The image a node's door class runs (cell/door.mjs takes `images.door`).
+pub const DOOR_IMAGE: str = "door"
+
+/// `config` less the container class `class`: a node's that runs none of
+/// its containers (`COMPUTER_CLASS`, `DOOR_CLASS`) builds none of its images.
+priv fn without_class(mut config: std.json.Value, class: str) fails { base.Oops } {
+    let .Some(containers) = js.array(js.at(config, "containers")) else { return }
+    let kept = seq.keep(containers, { c => js.word(c, "class_name") != class })
+    if kept.len() + 1 < containers.len() {
+        fail base.oops("one $class container class at most")
+    }
+    js.put(mut config, "containers", js.list(kept))
+}
+
+/// Bindings `wrangler dev` always runs against Cloudflare itself: it starts
+/// a remote session for them as it boots, which takes a login and an
+/// account, so a local node runs without them. The model route's AI
+/// binding is one; dev and the e2e point the route at the Workers AI fake
+/// instead (`FRAGMENT_AI_URL`), and the cell never reads the binding then.
+pub const REMOTE_ONLY_BINDINGS: [str; 1] = ["ai"]
+
+/// Where a project's config, as a local node runs it, is written
+/// (`write_local_config`): beside its own, so its paths resolve the same.
+pub fn local_config(project: str) -> str {
+    paths.join(project, "wrangler.local.jsonc")
+}
+
+/// Where its admin Worker's is, beside it (and its `.dev.vars`, which a
+/// node reads beside each Worker's config: every Worker gets the same).
+pub fn admin_local_config(project: str) -> str {
+    paths.join(project, "wrangler.admin.local.jsonc")
+}
+
+/// Where its cleaner Worker's is, beside it.
+pub fn cleaner_local_config(project: str) -> str {
+    paths.join(project, "wrangler.cleaner.local.jsonc")
+}
+
+/// The project's config as a local node runs it (`local_config`): less the
+/// remote-only bindings, its secrets bound by name (`secrets`, each a
+/// binding and its secret's name) in the local node's store (wrangler's,
+/// or celld's backend), as a deploy binds them in the account's, `images`
+/// beside its own computer images, `door_image` (a box's, pinned) in place
+/// of the door class's own, and, for a wrangler node (`own_images`),
+/// every one built from a Dockerfile of its own (`containers::scope_images`),
+/// so that no other stack's teardown removes its computers. A celld node's
+/// are the images' own: celld names its containers itself, and an image
+/// labeled for a project would be a new image every run, which its krun
+/// engine loads again and keeps (docs/self-host.md, seam 2).
+fn write_local_config(project: str, secrets: [(str, str)], admin_secrets: [(str, str)], images: [(str, std.json.Value)], computers: bool, doors: bool, door_image: Option<std.json.Value>, own_images: bool) -> str needs { os.All } fails { base.Oops } {
+    let config = read_config(project)?
+    for (runs, class) in [(computers, COMPUTER_CLASS), (doors, DOOR_CLASS)] {
+        if !runs {
+            without_class(mut config, class)?
+        }
+    }
+    if !computers && !images.is_empty() {
+        fail base.oops("computer images beside the config's own are for a node that runs computers")
+    }
+    if !images.is_empty() {
+        with_images(mut config, images)?
+    }
+    if door_image is .Some(image) {
+        if !doors {
+            fail base.oops("a door image is for a node that runs doors")
+        }
+        with_door_image(mut config, project, image)?
+    }
+    absolute_images(mut config, project)?
+    if own_images {
+        fragment.devstack.containers.scope_images(mut config, project)?
+    }
+    if js.object(config).is_none() {
+        fail base.oops("a wrangler config is an object")
+    }
+    for b in REMOTE_ONLY_BINDINGS {
+        let _ = js.drop(mut config, b)
+    }
+    if config.get_view("secrets_store_secrets").is_some() {
+        fail base.oops("${paths.join(project, "wrangler.jsonc")} binds no secrets of its own: the fleet's are bound here")
+    }
+    js.put(mut config, "secrets_store_secrets", fragment.devstack.store.bindings_json(fragment.devstack.store.LOCAL_STORE_ID, secrets))
+    // the admin Worker, under its checked-in name, as the cell is
+    let admin = read_admin_config(project)?
+    let admin_name = js.at(admin, "name").as_str() ?? fail base.oops("the admin Worker's config names it")
+    let admin_name = "$admin_name"
+    pair_admin(mut config, mut admin, admin_name)?
+    if !admin_secrets.is_empty() {
+        js.put(mut admin, "secrets_store_secrets", fragment.devstack.store.bindings_json(fragment.devstack.store.LOCAL_STORE_ID, admin_secrets))
+    }
+    write_pretty(admin_local_config(project), admin)?
+    // the cleaner Worker, under its checked-in name, as the cell is
+    let cleaner = read_cleaner_config(project)?
+    let cleaner_name = js.at(cleaner, "name").as_str() ?? fail base.oops("the cleaner Worker's config names it")
+    let cleaner_name = "$cleaner_name"
+    pair_cleaner(mut config, mut cleaner, cleaner_name)?
+    write_pretty(cleaner_local_config(project), cleaner)?
+    let path = local_config(project)
+    write_pretty(path, config)?
+    path
+}
+
+/// `images` beside the ones the config's computer container names.
+priv fn with_images(mut config: std.json.Value, images: [(str, std.json.Value)]) fails { base.Oops } {
+    let containers = js.items(js.at(config, "containers"))
+    let named = if containers.is_empty() { std.json.Value.Null } else { js.at(containers[0], "images") }
+    if js.object(named).is_none() {
+        fail base.oops("the config's computer container names its images")
+    }
+    for (name, image) in images {
+        if named.get_view(name).is_some() {
+            fail base.oops("the image $name is the config's own already")
+        }
+        js.put(mut named, name, image.clone())
+    }
+    let first = containers[0].clone()
+    js.put(mut first, "images", named)
+    js.put(mut config, "containers", js.list(seq.joined([first], seq.after(containers, 1))))
+}
+
+/// Whether an object has the member `key`.
+priv fn has_key(v: std.json.Value, key: str) -> bool {
+    (try v.get(key)) is .Ok(_)
+}
+
+/// `image` in place of the door class's own.
+priv fn with_door_image(mut config: std.json.Value, project: str, image: std.json.Value) fails { base.Oops } {
+    let containers = js.array(js.at(config, "containers")) ?? fail base.oops("the config names its containers")
+    let at = seq.find(seq.range(0, containers.len()), { i => js.word(containers[i], "class_name") == DOOR_CLASS }) ?? fail base.oops("${paths.join(project, "wrangler.jsonc")} has no $DOOR_CLASS class to run doors in")
+    let door = containers[at].clone()
+    js.put(mut door, "images", js.obj([(DOOR_IMAGE, image.clone())]))
+    containers[at] = door
+    js.put(mut config, "containers", js.list(containers))
+}
+
+/// Discards a project's local state on either runtime (its Durable
+/// Objects, R2, Workflows, queues, and the local store's secrets): before
+/// its fleet is configured, which seeds the store again.
+pub fn clear_state(project: str) needs { os.All } fails { base.Oops } {
+    for state in [state_dir(project), fragment.devstack.celld.state_dir(project)] {
+        if files.exists(state) {
+            files.remove_dir_all(state) catch { e => fail base.within(e, "clear $state") }
+        }
+    }
+}

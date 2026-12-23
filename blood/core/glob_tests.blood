@@ -1,0 +1,104 @@
+namespace fragment.core.glob
+
+test "patterns" {
+    assert fragment.core.glob.matches_path("*.md", "a.md")
+    assert !fragment.core.glob.matches_path("*.md", "notes/a.md") // * stays in a segment
+    assert fragment.core.glob.matches_path("**/*.md", "a.md")
+    assert fragment.core.glob.matches_path("**/*.md", "notes/deep/a.md")
+    assert fragment.core.glob.matches_path("notes/**", "notes/a/b.txt")
+    assert !fragment.core.glob.matches_path("notes/**", "notesx/a")
+    assert fragment.core.glob.matches_path("notes/", "notes/a/b.txt")
+    assert !fragment.core.glob.matches_path("notes/", "notes")
+    assert !fragment.core.glob.matches_path("notes/", "notesx/a")
+    assert fragment.core.glob.matches_path("data/history.json", "data/history.json")
+    assert !fragment.core.glob.matches_path("data/history.json", "data/history.jsonx")
+    assert fragment.core.glob.matches_path("data/?.json", "data/a.json")
+    assert !fragment.core.glob.matches_path("data/?.json", "data/ab.json")
+    assert fragment.core.glob.matches_path("**", "anything/at/all")
+}
+
+/// The backtracking matcher this replaced: the meaning every pattern
+/// keeps, as a reference on inputs small enough for it.
+priv fn reference(p: [u8], s: [u8]) -> bool {
+    if p.is_empty() {
+        s.is_empty()
+    } else if p.starts_with(b"**/") {
+        for i in 0..=s.len() {
+            if (i == 0 || s[i - 1] == '/') && reference(p[3..], s[i..]) {
+                return true
+            }
+        }
+        false
+    } else if p.starts_with(b"**") {
+        for i in 0..=s.len() {
+            if reference(p[2..], s[i..]) {
+                return true
+            }
+        }
+        false
+    } else if p[0] == '*' {
+        for i in 0..=s.len() {
+            if !(i == 0 || s[i - 1] != '/') {
+                break
+            }
+            if reference(p[1..], s[i..]) {
+                return true
+            }
+        }
+        false
+    } else if p[0] == '?' {
+        !s.is_empty() && s[0] != '/' && reference(p[1..], s[1..])
+    } else {
+        !s.is_empty() && s[0] == p[0] && reference(p[1..], s[1..])
+    }
+}
+
+/// Every string up to `max` bytes over `alphabet`.
+priv fn all(alphabet: [u8], max: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [[]]
+    let last: Vec<Vec<u8>> = [[]]
+    for _ in 0..max {
+        let longer: Vec<Vec<u8>> = []
+        for w in last {
+            for c in alphabet {
+                let one = w.clone()
+                one.push(c)
+                longer.push(one)
+            }
+        }
+        out.append_cloned(longer)
+        last = longer
+    }
+    out
+}
+
+test "same meaning as the backtracking matcher" {
+    let patterns = all(b"a*?/", 5)
+    let paths = all(b"ab/", 5)
+    let matched = 0
+    for p in patterns {
+        for s in paths {
+            let want = reference(p, s)
+            assert matches(p, s) == want // pattern {:?} path {:?}
+            matched += (if want { 1u64 } else { 0 })
+        }
+    }
+    assert matched > 10_000 // the comparison covered matches, not only misses ({matched})
+}
+
+test "a pathological pattern is one pass" {
+    // Thirteen stars against a hundred bytes that almost match: the
+    // backtracking matcher tried on the order of 10^15 suffixes here.
+    let pattern = "${std.text.repeat("*a", 13)}b"
+    assert fragment.core.glob.valid(pattern)
+    let path = std.text.repeat("a", 100)
+    provide { os.Host } {
+        let t0 = os.Instant.now()
+        assert !fragment.core.glob.matches_path(pattern, path)
+        assert fragment.core.glob.matches_path(pattern, "${path}b")
+        let deep = "${std.text.repeat("**/", 4)}*a*a*a*a*a*a*a*a*b"
+        assert fragment.core.glob.valid(deep)
+        assert !fragment.core.glob.matches_path(deep, std.text.repeat("a/", 50))
+        assert t0.elapsed_ms() < 1_000 // {:?}
+    }
+}

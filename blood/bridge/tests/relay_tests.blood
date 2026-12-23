@@ -1,0 +1,2074 @@
+/// The `relay` runtime against a scripted Hermes gateway (tests/support/
+/// hermes.rs, which dials and turns as Hermes v0.21.5's does) and the fake
+/// fragment API. Method: the scripted gateway dials the bridge's Relay with
+/// its token; people speak in chats; the chats' records show what Hermes
+/// did, translated.
+namespace fragment.bridge.tests.relay
+
+priv const WAIT: u64 = 10_000
+priv const SECRET: str = "0123456789abcdef0123456789abcdef"
+
+/// A port of the test's own, bound for as long as it is held: each life of
+/// its bridge listens on a clone (`relay`), so no other socket takes the
+/// port before the first life or between two, as one picked and let go may.
+priv fn bound_port() -> net.Listener needs { bridge.All } {
+    base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a port")
+}
+
+/// Where the gateway dials it.
+priv fn address(port: net.Listener) -> std.sys.SocketAddr needs { bridge.All } {
+    std.sys.SocketAddr.localhost(base.sure((try port.port()), "its port"))
+}
+
+priv fn relay_config(listen: std.sys.SocketAddr, dir: str) -> fragment.bridge.runtime.relay.RelayConfig {
+    fragment.bridge.runtime.relay.RelayConfig { listen, gateway_id: "computer-test", secret: SECRET.clone(), media_dir: paths.join(dir, "relay-media"), media_max_bytes: fragment.bridge.limits.SCRATCH_MAX_BYTES, media_local: true, home: .None }
+}
+
+priv fn relay(port: net.Listener, dir: str) -> fragment.bridge.runtime.Runtime needs { bridge.All } {
+    relay_as(port, relay_config(address(port), dir))
+}
+
+priv fn relay_as(port: net.Listener, config: fragment.bridge.runtime.relay.RelayConfig) -> fragment.bridge.runtime.Runtime needs { bridge.All } {
+    fragment.bridge.runtime.Runtime.Relay { it: fragment.bridge.runtime.relay.Relay { config: config.clone(), listener: base.sure((try port.share()), "the port once more") } }
+}
+
+/// Of a test of one bridge's life: the port is the bridge's alone.
+priv fn setup(play: fragment.bridge.tests.support.hermes.Play, name: str, agents: [str]) -> (fragment.bridge.tests.support.fake.Fake, fragment.bridge.tests.support.Running, fragment.bridge.tests.support.hermes.Hermes, str) needs { bridge.All } {
+    setup_with(play, name, agents, fragment.bridge.tests.support.settings())
+}
+
+priv fn setup_with(play: fragment.bridge.tests.support.hermes.Play, name: str, agents: [str], settings: fragment.bridge.engine.Settings) -> (fragment.bridge.tests.support.fake.Fake, fragment.bridge.tests.support.Running, fragment.bridge.tests.support.hermes.Hermes, str) needs { bridge.All } {
+    let fake = fragment.bridge.tests.support.fake.Fake.start(play.stage, "127.0.0.1:0", agents)
+    let dir = fragment.bridge.tests.support.dir(name)
+    let port = bound_port()
+    let listen = address(port)
+    let bridge = fragment.bridge.tests.support.start(play.stage, fragment.bridge.tests.support.config(fake.url(), dir, settings), relay(port, dir))
+    port.close()
+    let hermes = fragment.bridge.tests.support.hermes.Hermes.spawn(play, listen, "computer-test", SECRET)
+    (move fake, move bridge, move hermes, dir)
+}
+
+/// The test's end: its bridge stopped as SIGTERM stops it.
+priv fn done(move fake: fragment.bridge.tests.support.fake.Fake, move bridge: fragment.bridge.tests.support.Running, move hermes: fragment.bridge.tests.support.hermes.Hermes) needs { bridge.All } {
+    let _ = bridge.stop()
+    hermes.free()
+    fake.free()
+}
+
+priv fn follows(fake: fragment.bridge.tests.support.fake.Fake, n: u64) needs { bridge.All } {
+    fake.until(WAIT, "the bridge to follow", { w => w.follows() >= n })
+}
+
+/// What Hermes heard, in order.
+priv fn heard_by(hermes: fragment.bridge.tests.support.hermes.Hermes) -> Vec<std.json.Value> {
+    let all: Vec<std.json.Value> = Vec.new()
+    hermes.with({ mut s => all.append_cloned(s.heard) })
+    all
+}
+
+/// What it heard under a message's id.
+priv fn heard_as(heard: [std.json.Value], id: str) -> std.json.Value {
+    base.must(seq.find(heard, { e => js.word(e, "message_id") == id }), "heard")
+}
+
+/// Where a card's `option` was answered among what Hermes heard.
+priv fn answered_at(heard: [std.json.Value], option: str) -> u64 {
+    base.must(heard.find_index({ e => fragment.bridge.tests.support.read.at(e, "/prompt_response/option_id") == option }), "the answer")
+}
+
+/// A card's life in the expiry tests: the bridge's prompt life and the
+/// scripted Hermes' approval timeout, the same, as the Hermes image sets
+/// both (`HERMES_BOOT_CARD_TIMEOUT_S`).
+priv const CARD_MS: u64 = 1_500
+
+priv fn card_settings() -> fragment.bridge.engine.Settings {
+    fragment.bridge.engine.Settings { prompt_ttl_ms: CARD_MS, ..fragment.bridge.tests.support.settings() }
+}
+
+/// Goal: Hermes' turn reaches the chat as the bridge's records: its tool
+/// calls' ends as steps, its draft frames as the chat's drafts, its final
+/// send as the reply, its reactions as the turn's end.
+test "a reply with steps and drafts" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-reply", ["juniper"])
+            // (the Rust's runs on one thread, its Hermes too: while the state is
+            // written, no time passes. Here Hermes goes on, and on a slow disk
+            // both drafts and the reply would be there at once, 30 ms apart)
+            hermes.with({ mut s => s.turn_ms = 300 })
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "use a tool please")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", chat, turn, "turn.end")
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert fragment.bridge.tests.support.read.replies(w, chat) == [js.obj([("text", js.text("echo: [paul] use a tool please")), ("turn", js.text(turn))])]
+            // each call its tool, what it does, and its preview; its progress
+            // text is no step
+            let steps = seq.map(w.bodies(chat, "work", "turn.step"), { s => (js.word(s, "tool"), js.word(s, "category"), js.word(s, "args")) })
+            assert steps == [("terminal", "shell", "ls"), ("web_search", "web", "x")]
+            let reply = "echo: [paul] use a tool please"
+            let partial = w.drafts.any({ d => d.2 == turn && d.3 is .Some(t) && t.len() < reply.len() && reply.starts_with(t) })
+            assert partial // Hermes' draft frames are the chat's drafts: {w.drafts}
+            assert js.word(w.bodies(chat, "work", "turn.end")[0], "outcome") == "idle"
+            let e = heard_by(hermes)[0].clone()
+            assert fragment.bridge.tests.support.read.at(e, "/source/profile") == "juniper--k3x9" // routed to the agent's profile
+            assert fragment.bridge.tests.support.read.at(e, "/source/chat_id") == fragment.bridge.runtime.relay.wire.chat_id(chat, "juniper--k3x9", .None)
+            assert fragment.bridge.tests.support.read.at(e, "/source/user_name") == "paul"
+            assert js.word(e, "message_id") == turn
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Something an agent's door heard in one of its rooms.
+priv fn heard_in(room: str, from: str, who: str, text: str) -> std.json.Value {
+    js.obj([
+        ("text", js.text(text)),
+        ("to", js.list([js.text("npub1juniper")])),
+        ("heard", js.obj([("via", js.text("slack")), ("from", js.text(from)), ("name", js.text(who))])),
+        ("room", js.obj([("id", js.text(room)), ("name", js.text("#${base.lower(room)}"))])),
+        ("context", js.list([js.obj([("name", js.text("Sam")), ("text", js.text("deploy started"))])])),
+    ])
+}
+
+/// An inbound's read-only context, as text.
+priv fn context_of(e: std.json.Value) -> str {
+    std.text.join(seq.map(js.items(js.at(e, "context")), { i => js.word(i, "text") }), "\n")
+}
+
+/// Goal (FIN-508, a session per room): what an agent's door heard in two
+/// rooms of its chat reaches Hermes as two chats of their own (each its
+/// own session), each said by its speaker by name, door and room, told
+/// where it is and what was said there just before; its owner's words on
+/// the chat's page stay the chat's own. The same record unstamped (no
+/// door's: `author`), in a chat that is no door of the agent's, is its
+/// carrier's, in no room.
+test "each room of a door is a chat of its own to hermes" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-rooms", ["juniper"])
+            let door = fake.connector("slack", "juniper", .Some("slack"))
+            let plain = fake.connector("plain", "juniper", .None)
+            follows(fake, 3)
+            let a = fragment.bridge.tests.support.read.turn_of(door, fake.say_as_door(door, "npub1slack", heard_in("C0123", "U0456", "Maple", "is it green?")))
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the first room's turn", door, a, "turn.end")
+            let b = fragment.bridge.tests.support.read.turn_of(door, fake.say_as_door(door, "npub1slack", heard_in("D0789", "U0789", "Rowan", "hello")))
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the second room's turn", door, b, "turn.end")
+            let c = fragment.bridge.tests.support.read.turn_of(door, fake.say(door, "npub1paul", fragment.bridge.tests.support.read.words("from the page")))
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the page's turn", door, c, "turn.end")
+            let d = fragment.bridge.tests.support.read.turn_of(plain, fake.say(plain, "npub1plain", heard_in("C0123", "U0456", "Maple", "not through a door")))
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the plain chat's turn", plain, d, "turn.end")
+            let heard = heard_by(hermes)
+            let (ea, eb, ec, ed) = (heard_as(heard, a), heard_as(heard, b), heard_as(heard, c), heard_as(heard, d))
+            assert fragment.bridge.tests.support.read.at(ea, "/source/chat_id") == fragment.bridge.runtime.relay.wire.chat_id(door, "juniper--k3x9", .Some("C0123"))
+            assert fragment.bridge.tests.support.read.at(eb, "/source/chat_id") == fragment.bridge.runtime.relay.wire.chat_id(door, "juniper--k3x9", .Some("D0789"))
+            assert fragment.bridge.tests.support.read.at(ec, "/source/chat_id") == fragment.bridge.runtime.relay.wire.chat_id(door, "juniper--k3x9", .None) // the page's: the chat's own
+            assert fragment.bridge.tests.support.read.at(ed, "/source/chat_id") == fragment.bridge.runtime.relay.wire.chat_id(plain, "juniper--k3x9", .None) // no door: no room
+            assert fragment.bridge.tests.support.read.at(ea, "/source/user_name") == "Maple · Slack · #c0123"
+            assert fragment.bridge.tests.support.read.at(ea, "/source/user_id") == "slack:U0456"
+            assert fragment.bridge.tests.support.read.at(ed, "/source/user_id") == "npub1plain" // its carrier's
+            let context = context_of(ea)
+            assert context.contains("You are in Slack #c0123") && context.contains("Maple is not your owner.") && context.contains("> Sam: deploy started") // {context}
+            assert !context_of(ec).contains("You are in") // the page's turn is told no room
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert seq.find(fragment.bridge.tests.support.read.replies(w, door), { r => js.word(r, "turn") == a }).map({ move r => js.word(r, "text") }) == .Some("echo: [Maple · Slack · #c0123] is it green?")
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal: a turn ends at its `❌` though it said nothing (only a `✅`
+/// waits for something said: the startup gate's empty bracket's), with no
+/// clock; Hermes' notice after it is no step of the failed turn's but a
+/// message of its own.
+test "a failed turn ends at its cross" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-fail", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "fail please")
+            fake.until(WAIT, "the turn's end, and the notice", { w => !fragment.bridge.tests.support.read.work_of(w, chat, turn, "turn.end").is_empty() && !fragment.bridge.tests.support.read.replies(w, chat).is_empty() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert js.word(fragment.bridge.tests.support.read.work_of(w, chat, turn, "turn.end")[0], "outcome") == "error"
+            assert w.bodies(chat, "work", "turn.step").is_empty() // the notice is no step
+            let notice = fragment.bridge.tests.support.read.replies(w, chat)
+            assert notice.len() == 1
+            assert js.word(notice[0], "text") == fragment.bridge.tests.support.hermes.FAILURE
+            assert js.word(notice[0], "turn") != turn // said after the turn's end, the notice is a turn of its own
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// A routine of juniper's fires, for `chat`: its turn.
+priv fn routine(fake: fragment.bridge.tests.support.fake.Fake, chat: str, text: str) -> str needs { bridge.All } {
+    let fired = fake.with({ mut w => w.append("juniper--k3x9", "tasks", "npub1juniper", js.obj([("kind", js.text("routine")), ("text", js.text(text)), ("chat", js.text(chat))])) })
+    fragment.bridge.records.turn_id("juniper--k3x9", "juniper--k3x9", "tasks", fragment.bridge.tests.support.read.seq_of(fired))
+}
+
+/// Goal (Skyler's agent on production, 2026-10-26: its routine every 15
+/// minutes, which had nothing to tell, posted "⚠️ The model returned only a
+/// silence marker for a message that needed a reply" each time): a routine
+/// whose model answers exactly `[SILENT]` says nothing in its chat (no
+/// reply, no notice; its tool's steps are still its steps) and ends idle,
+/// as Hermes' own cron delivers nothing for it. A person's message answered
+/// so still gets Hermes' warning, as its reply; a routine with something to
+/// say says it. A restart runs the silent routine no more, whatever it did
+/// not say.
+test "a routine may say nothing" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(play.stage, "127.0.0.1:0", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("relay-silent")
+            let port = bound_port()
+            let listen = address(port)
+            let cfg = fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings())
+            let bridge = fragment.bridge.tests.support.start(play.stage, cfg.clone(), relay(port, dir))
+            let hermes = fragment.bridge.tests.support.hermes.Hermes.spawn(play, listen, "computer-test", SECRET)
+            follows(fake, 2)
+
+            // valid: a routine with nothing to tell, after a tool
+            let quiet = routine(fake, chat, "use a tool to check the shelf, silent unless it changed")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the silent routine's end", chat, quiet, "turn.end")
+            // invalid: a person's message answered with bare silence
+            let asked = fragment.bridge.tests.support.read.asked(fake, chat, "be silent")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the person's turn's end", chat, asked, "turn.end")
+            // a routine with something to tell
+            let told = routine(fake, chat, "water the plants")
+            fake.until(WAIT, "the routine's reply", { w => !fragment.bridge.tests.support.read.said_of(w, chat, told).is_empty() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert js.word(fragment.bridge.tests.support.read.work_of(w, chat, quiet, "turn.end")[0], "outcome") == "idle" // it ends idle, at its ✅
+            assert fragment.bridge.tests.support.read.said_of(w, chat, quiet).is_empty() // the silent routine says nothing
+            assert fragment.bridge.tests.support.read.work_of(w, chat, quiet, "turn.notice").is_empty() // nor a notice
+            assert fragment.bridge.tests.support.read.work_of(w, chat, quiet, "turn.step").len() == 2 // its tool's steps are its own still
+            assert fragment.bridge.tests.support.read.said_of(w, chat, asked) == [fragment.bridge.runtime.relay.wire.UNEXPECTED_SILENCE.clone()] // a person's message answered with silence gets Hermes' warning
+            assert js.word(fragment.bridge.tests.support.read.work_of(w, chat, asked, "turn.end")[0], "outcome") == "idle"
+            assert fragment.bridge.tests.support.read.said_of(w, chat, told) == ["echo: [your routine] water the plants"]
+            let _ = bridge.stop()
+
+            // restart: the next life runs the silent routine no more
+            let again = fragment.bridge.tests.support.start(play.stage, cfg, relay(port, dir))
+            let after = hermes.after(play, listen, "computer-test", SECRET)
+            let next = routine(fake, chat, "feed the cat")
+            fake.until(WAIT, "the next routine's reply", { w => !fragment.bridge.tests.support.read.said_of(w, chat, next).is_empty() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            for t in [quiet.clone(), asked, told, next.clone()] {
+                assert fragment.bridge.tests.support.read.work_of(w, chat, t, "turn.start").len() == 1 // each ran once
+            }
+            assert fragment.bridge.tests.support.read.said_of(w, chat, quiet).is_empty()
+            assert heard_by(after).all({ e => js.word(e, "message_id") == next }) // the next life's Hermes heard the next routine alone
+            hermes.free()
+            port.close()
+            done(move fake, move again, move after)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal (the finite-mono parity audit, 2026-10-09: Hermes' notices read as
+/// steps named after their first word): a message Hermes sends that starts
+/// with one of its notice glyphs is a `turn.notice` of its turn, never a
+/// step nor a reply: its inactivity warning before the reply, and its
+/// self-improvement review sent after the turn's `✅`, which is still that
+/// turn's (Paul keeps these). The turn's one reply is its answer.
+test "hermes notices are notices" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-notices", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "notice this")
+            fake.until(WAIT, "the turn's end, and both notices", { w => !fragment.bridge.tests.support.read.work_of(w, chat, turn, "turn.end").is_empty() && w.bodies(chat, "work", "turn.notice").len() == 2 })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let got = seq.map(w.bodies(chat, "work", "turn.notice"), { n => (js.word(n, "turn"), js.word(n, "category"), js.word(n, "text")) })
+            let stuck = base.trim_start(fragment.bridge.tests.support.hermes.STUCK, "⚠️ ").clone()
+            assert got == [(turn.clone(), "warning", stuck), (turn.clone(), "memory", "Self-improvement review: Memory updated")]
+            let posted = w.fragments.at(chat).channels.at("work").ids.clone()
+            assert posted.contains(fragment.bridge.records.work_id(turn, "n1")) && posted.contains(fragment.bridge.records.work_id(turn, "n2")) // numbered in the turn
+            assert w.bodies(chat, "work", "turn.step").is_empty() // no notice is a step
+            assert fragment.bridge.tests.support.read.replies(w, chat) == [js.obj([("text", js.text("echo: [paul] notice this")), ("turn", js.text(turn))])] // its one reply, and no notice is one
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// A turn's records in one of `chat`'s channels, whole.
+priv fn on(w: fragment.bridge.tests.support.fake.World, chat: str, channel: str, turn: str) -> Vec<std.json.Value> {
+    seq.keep(w.records(chat, channel), { r => fragment.bridge.tests.support.read.at(r, "/body/turn") == turn })
+}
+
+/// When a record was made.
+priv fn when(r: std.json.Value) -> i64 {
+    base.sure((try js.read<i64>(js.at(r, "at"))), "a record's time")
+}
+
+priv fn kind_among(rs: [std.json.Value], kind: str) -> Option<std.json.Value> {
+    seq.find(rs, { r => fragment.bridge.tests.support.read.at(r, "/body/kind") == kind })
+}
+
+/// A reply's body, as the bridge posts it.
+priv fn reply_body(text: str, turn: str, interim: bool) -> std.json.Value {
+    let o = js.obj([("text", js.text(text)), ("turn", js.text(turn))])
+    if interim {
+        js.put(mut o, "interim", js.yes(true))
+    }
+    o
+}
+
+/// Goal (Paul on production, 2026-10-24: the words an agent said mid-turn
+/// were cut to a step's 300 characters and folded into its steps, "I can't
+/// read it all"; everything the agent says is a reply in the chat, and the
+/// steps hold only tool steps): the model's text beside a tool call, which
+/// Hermes' stream consumer sends at the tool boundary as a send answering
+/// the turn (whatever its interim setting), is a reply of its own, whole,
+/// posted before the step, whether the tool's progress reaches the bridge
+/// after that send or before it (the step waits for it); words past 300
+/// characters are never cut; the chat's draft of them becomes that reply
+/// and lingers not. A step whose words do not come within `STEP_HOLD_MS`
+/// posts, and the words after it. Words before a work call are `interim`
+/// (the chat's push leaves them out); an answer said only beside a
+/// housekeeping call (Hermes sends nothing after it) is held until the turn
+/// ends, then its one reply, not interim (#729). Method: the scripted
+/// gateway's orders.
+test "text beside a tool call is a reply of its own" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-narrate", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let narration = fragment.bridge.tests.support.hermes.NARRATION.clone()
+            let long = fragment.bridge.tests.support.hermes.long_narration()
+            assert seq.chars(long).len() > 1000 // past a step's old 300 characters, well past
+            for (text, words) in [("narrate please", narration.clone()), ("narrate late please", narration.clone()), ("narrate long please", long), ("narrate stalled please", narration), ("narrate only please", "echo: [paul] narrate only please")] {
+                let answer = "echo: [paul] $text"
+                let turn = fragment.bridge.tests.support.read.asked(fake, chat, text)
+                fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", chat, turn, "turn.end")
+                let w = fragment.bridge.tests.support.read.world(fake)
+                let replies = on(w, chat, "chat", turn)
+                let bodies = seq.map(replies, { r => js.at(r, "body") })
+                let work = on(w, chat, "work", turn)
+                let steps = seq.keep(work, { r => fragment.bridge.tests.support.read.at(r, "/body/kind") == "turn.step" })
+                assert steps.len() == 1 // {text}: {steps}
+                assert !fragment.bridge.tests.support.read.has(js.at(steps[0], "body"), "text") // {text}: the words are no part of the step
+                if text.contains("only") {
+                    assert bodies == [reply_body(words, turn, false)] // {text}: its one reply, its answer, not interim
+                    assert when(steps[0]) < when(replies[0]) // {text}: the step, then the answer, held until the turn ended with nothing after it (#729)
+                } else if text.contains("stalled") {
+                    assert bodies == [reply_body(words, turn, false), reply_body(answer, turn, false)] // {text}: the words, whole, then the answer
+                    assert when(steps[0]) < when(replies[0]) // {text}: the step waited its bound, then posted, its words after it
+                } else {
+                    assert bodies == [reply_body(words, turn, true), reply_body(answer, turn, false)] // {text}: the words, whole and interim, then the answer
+                    assert when(replies[0]) < when(steps[0]) && when(steps[0]) < when(replies[1]) // {text}: the words, the step, then the answer
+                }
+                assert kind_among(work, "turn.end").map({ move r => fragment.bridge.tests.support.read.at(r, "/body/outcome") }) == .Some("idle")
+                // the words were drafted (the lane sends a turn's newest draft
+                // alone), and the draft put away: the reply is them
+                let drafts = seq.map(seq.keep(w.drafts, { d => d.2 == turn }), { d => d.3.clone() })
+                assert drafts.any({ d => d is .Some(d) && !d.is_empty() && words.starts_with(d) }) // {text}: {drafts}
+                assert !drafts.is_empty() && drafts[drafts.len() - 1].is_none() // {text}: the draft lingers not: {drafts}
+            }
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal: an approval is Hermes' `prompt` op as a card; the owner's answer
+/// goes back as a structured `prompt_response` mid-turn, and the turn
+/// finishes with it.
+test "an approval through the relay" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-approval", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let _ = fragment.bridge.tests.support.read.asked(fake, chat, "something risky")
+            fake.until(WAIT, "the prompt card", { w => !w.bodies(chat, "work", "turn.prompt").is_empty() })
+            let p = fragment.bridge.tests.support.read.world(fake).bodies(chat, "work", "turn.prompt")[0].clone()
+            assert seq.map(js.items(js.at(p, "options")), { o => js.word(o, "id") }) == ["once", "session", "deny"]
+            let _ = task.sleep(os.ms(300))
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert w.keepalive_open == 0 && w.keepalive_log == [true, false] // the card releases the computer
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.pressed(p, "once"))
+            fake.until(WAIT, "the reply", { w => !fragment.bridge.tests.support.read.replies(w, chat).is_empty() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert js.word(fragment.bridge.tests.support.read.replies(w, chat)[0], "text").ends_with("(approved)")
+            assert js.word(w.bodies(chat, "work", "turn.prompt.closed")[0], "option") == "once"
+            // Hermes' own confirmation ("✅ Approved once", an interim send) is
+            // a notice, never a step
+            assert w.bodies(chat, "work", "turn.step").is_empty()
+            let acked = seq.map(w.bodies(chat, "work", "turn.notice"), { n => (js.word(n, "category"), js.word(n, "text")) })
+            assert acked == [("info", "Approved once")]
+            let heard = heard_by(hermes)
+            let answer = base.must(seq.find(heard, { e => fragment.bridge.tests.support.read.has(e, "prompt_response") }), "a structured answer")
+            assert fragment.bridge.tests.support.read.at(answer, "/prompt_response/option_id") == "once"
+            assert fragment.bridge.tests.support.read.at(answer, "/prompt_response/prompt_id") == js.word(p, "prompt")
+            assert js.word(answer, "message_id") != js.word(heard[0], "message_id") // its own message id, so Hermes never drops it as a replay
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal (Paul on p5, 2026-10-09: "'other' type your answer for questions
+/// doesn't work very well"): Hermes' clarify with choices is a card that
+/// shows its question, whose "Other" is answered in words on the card: they
+/// go to Hermes right after the answer, in the chat, as its clarify's
+/// answer; Hermes' `✏️ Type your answer:` shows nothing and asks nothing;
+/// the card's close says the words, and the turn's one reply follows. Then
+/// "Other" answered with no words (an older page) still asks for them,
+/// and the asker's next message answers.
+test "other answered in words through the relay" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-other", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "clarify a color")
+            fake.until(WAIT, "the clarify's card", { w => !w.bodies(chat, "work", "turn.prompt").is_empty() })
+            let p = fragment.bridge.tests.support.read.world(fake).bodies(chat, "work", "turn.prompt")[0].clone()
+            assert js.word(p, "text") == "Which color?" // the question, without its glyph
+            assert js.at(p, "options") == fragment.bridge.tests.support.read.json(r#"[{ "id": "c0", "label": "red" }, { "id": "c1", "label": "blue" }, { "id": "other", "label": "✏️ Other (type answer)", "words": true }]"#)
+            let purple = fragment.bridge.tests.support.read.pressed(p, "other")
+            js.put(mut purple, "text", js.text("purple"))
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, purple)
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", chat, turn, "turn.end")
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert fragment.bridge.tests.support.read.said_of(w, chat, turn) == ["echo: [paul] clarify a color (chose: purple)"] // its one reply, and no 'Type your answer:'
+            let closed = fragment.bridge.tests.support.read.work_of(w, chat, turn, "turn.prompt.closed")[0].clone()
+            assert js.word(closed, "option") == "other" && js.word(closed, "text") == "purple" // {closed}
+            let heard = heard_by(hermes)
+            let at = answered_at(heard, "other")
+            assert js.word(heard[at + 1], "text") == "purple" // the words right after it, in its chat
+            assert fragment.bridge.tests.support.read.at(heard[at + 1], "/source/chat_id") == fragment.bridge.tests.support.read.at(heard[at], "/source/chat_id")
+
+            // "Other" with no words: Hermes asks for them, and the next message answers
+            let again = fragment.bridge.tests.support.read.asked(fake, chat, "clarify again")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the second card", chat, again, "turn.prompt")
+            let p = fragment.bridge.tests.support.read.work_of(fragment.bridge.tests.support.read.world(fake), chat, again, "turn.prompt")[0].clone()
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.pressed(p, "other"))
+            fake.until(WAIT, "Hermes' ask for words", { w => seq.has(fragment.bridge.tests.support.read.said_of(w, chat, again), "Type your answer:") })
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the chat told whose answer it waits for", chat, again, "turn.asked")
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert fragment.bridge.tests.support.read.work_of(w, chat, again, "turn.asked") == [js.obj([("kind", js.text("turn.asked")), ("turn", js.text(again)), ("asks", js.text("npub1paul"))])]
+            assert fragment.bridge.tests.support.read.work_of(w, chat, turn, "turn.asked").is_empty() // words given on the card ask nothing
+            let _ = fragment.bridge.tests.support.read.asked(fake, chat, "green")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the second turn's end", chat, again, "turn.end")
+            assert fragment.bridge.tests.support.read.said_of(fragment.bridge.tests.support.read.world(fake), chat, again) == ["Type your answer:", "echo: [paul] clarify again (chose: green)"]
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal (#717's re-review): an ask's turn (juniper asked rowan, to be
+/// answered back) whose clarify asks back in words is told at once, through
+/// Relay, that no answer is coming: Hermes' clarify takes the bridge's
+/// words as its answer, the turn goes on and ends, nothing waits on an
+/// agent's words, and its answer goes back to juniper. Before, the bridge
+/// ended the turn and left Hermes' clarify holding the chat for an hour.
+test "an asks turn that asks back in words goes on" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-asked-back", ["juniper", "rowan"])
+            let pair = fake.chat("pair", ["juniper", "rowan"])
+            let home = fake.chat("home", ["juniper"])
+            follows(fake, 5)
+            let said = fake.say(pair, fragment.bridge.tests.support.fake.person("juniper"), js.obj([("text", js.text("clarify a color")), ("to", js.list([js.text(fragment.bridge.tests.support.fake.person("rowan"))])), ("return_to", js.text(home))]))
+            let turn = fragment.bridge.tests.support.read.turn_of_agent("rowan--k3x9", pair, said)
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the clarify's card", pair, turn, "turn.prompt")
+            // its owner presses "Other" with no words: Hermes asks for them
+            let p = fragment.bridge.tests.support.read.work_of(fragment.bridge.tests.support.read.world(fake), pair, turn, "turn.prompt")[0].clone()
+            let _ = fragment.bridge.tests.support.read.paul(fake, pair, fragment.bridge.tests.support.read.pressed(p, "other"))
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", pair, turn, "turn.end")
+            // its answer goes after the turn's records in its chat (#721)
+            fake.until(WAIT, "its answer", { w => !on(w, "juniper--k3x9", "tasks", turn).is_empty() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert js.word(fragment.bridge.tests.support.read.work_of(w, pair, turn, "turn.end")[0], "outcome") == "idle" // it went on and answered
+            assert fragment.bridge.tests.support.read.work_of(w, pair, turn, "turn.asked").is_empty() // waiting for no one
+            assert fragment.bridge.tests.support.read.said_of(w, pair, turn) == ["Type your answer:", "echo: [Juniper] clarify a color (chose: ${fragment.bridge.engine.ASKED_BACK})"] // Hermes' clarify took the bridge's words
+            let a = on(w, "juniper--k3x9", "tasks", turn)[0].clone()
+            assert fragment.bridge.tests.support.read.at(a, "/body/text").contains("(chose: No answer is coming") // and its answer went back: {a}
+            assert heard_by(hermes).any({ e => js.word(e, "text") == fragment.bridge.engine.ASKED_BACK }) // told in words, in its chat
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// How a message's file is named to Hermes, in its words.
+priv fn told_of(name: str, kind: str, dir: str, sha: str) -> str {
+    "[paul sent a file: '$name' ($kind). It is on your computer at: ${paths.join(paths.join(dir, "media"), sha)}]"
+}
+
+/// Goal (Paul on production, 2026-10-22: his answer typed in the message box
+/// stayed queued, the card open): a clarify's card is answered by its
+/// owner's message in the chat as by "Other" with those words on the card:
+/// Hermes is given `other`, then the words as its clarify's answer, and
+/// its turn replies once; the card closes with the words. Then an answer
+/// in words that is a file alone (after "Other" pressed with none): Hermes
+/// is told, in its words, where the file is on the computer.
+test "a card answered by a message through the relay" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, dir) = move setup(play, "relay-card-told", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let bytes = b"a photo of basil"
+            let sha = fragment.bridge.tests.support.read.blob(fake, chat, "image/png", bytes)
+            follows(fake, 2)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "clarify a color")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the clarify's card", chat, turn, "turn.prompt")
+            let _ = fragment.bridge.tests.support.read.asked(fake, chat, "purple")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", chat, turn, "turn.end")
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert fragment.bridge.tests.support.read.said_of(w, chat, turn) == ["echo: [paul] clarify a color (chose: purple)"] // its one reply, and no 'Type your answer:'
+            let closed = fragment.bridge.tests.support.read.work_of(w, chat, turn, "turn.prompt.closed")[0].clone()
+            assert js.word(closed, "outcome") == "answered" && js.word(closed, "option") == "other" && js.word(closed, "text") == "purple" // {closed}
+            assert w.bodies(chat, "work", "turn.start").len() == 1 // the answer started no turn
+            let heard = heard_by(hermes)
+            assert js.word(heard[answered_at(heard, "other") + 1], "text") == "purple" // the words right after it, in its chat
+
+            // "Other" pressed with no words; a file alone is the answer
+            let again = fragment.bridge.tests.support.read.asked(fake, chat, "clarify again")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the second card", chat, again, "turn.prompt")
+            let p = fragment.bridge.tests.support.read.work_of(fragment.bridge.tests.support.read.world(fake), chat, again, "turn.prompt")[0].clone()
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.pressed(p, "other"))
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the chat told whose answer it waits for", chat, again, "turn.asked")
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.with_files(.None, [fragment.bridge.tests.support.read.attached(sha, bytes.len(), "image/png", "basil.png")]))
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the second turn's end", chat, again, "turn.end")
+            let last = base.must(seq.last(heard_by(hermes)), "heard")
+            assert js.word(last, "text") == told_of("basil.png", "image/png", dir, sha) // where the file is, in its answer's words
+            assert !fragment.bridge.tests.support.read.has(last, "media") // a picture is its words alone, as the clarify takes words
+            assert fragment.bridge.tests.support.read.world(fake).bodies(chat, "work", "turn.start").len() == 2 // the answer started no turn
+            assert base.sure((try files.read(paths.join(paths.join(dir, "media"), sha))), "the file") == b"a photo of basil".to_vec()
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// The address an URL of the relay's own names.
+priv fn address_of(url: str) -> std.sys.SocketAddr {
+    let (at, _) = base.must(base.split_once(base.cut_start(url, "http://"), "/"), "the relay's own address")
+    base.sure((try std.sys.SocketAddr.parse(at)), "the relay's own address")
+}
+
+/// Goal (Austin, 2026-11-17: a voice memo sent as the answer to a question
+/// in words reached Hermes as its file's line alone, so Hermes never
+/// transcribed it and the agent did, itself): an answer in words that is a
+/// voice memo comes to Hermes with its audio as its media, as a turn's
+/// start's does, which Hermes transcribes and answers its clarify with;
+/// its words still name where the file is. Method: the scripted gateway's
+/// card, "Other" pressed with no words, a WAV said as the answer; what
+/// Hermes heard last, and its media fetched as Hermes fetches it.
+test "a voice memo answer brings hermes its audio" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, dir) = move setup(play, "relay-voice-answer", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let bytes = b"RIFF a voice memo saying blue"
+            let sha = fragment.bridge.tests.support.read.blob(fake, chat, "audio/wav", bytes)
+            follows(fake, 2)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "clarify a color")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the clarify's card", chat, turn, "turn.prompt")
+            let p = fragment.bridge.tests.support.read.work_of(fragment.bridge.tests.support.read.world(fake), chat, turn, "turn.prompt")[0].clone()
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.pressed(p, "other"))
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the chat told whose answer it waits for", chat, turn, "turn.asked")
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.with_files(.None, [fragment.bridge.tests.support.read.attached(sha, bytes.len(), "audio/wav", "voice-memo.wav")]))
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", chat, turn, "turn.end")
+            let heard = base.must(seq.last(heard_by(hermes)), "Hermes heard the answer")
+            let told = told_of("voice-memo.wav", "audio/wav", dir, sha)
+            assert js.word(heard, "text") == told // its words still name the file: {heard}
+            assert js.items(js.at(heard, "media")).len() == 1 // its audio is its media: {heard}
+            assert fragment.bridge.tests.support.read.at(heard, "/media/0/mime") == "audio/wav" // {heard}
+            let url = fragment.bridge.tests.support.read.at(heard, "/media/0/url")
+            assert js.at(heard, "media_urls") == js.list([js.text(url)]) // {heard}
+            assert fragment.bridge.tests.support.hermes.download_from(address_of(url), "computer-test", SECRET, url) == .Some(bytes.to_vec()) // the memo itself, at {url}
+            assert fragment.bridge.tests.support.read.world(fake).bodies(chat, "work", "turn.start").len() == 1 // the answer started no turn
+
+            // words typed with a memo are a written answer: Hermes would answer a
+            // clarify heard in audio with the audio's words alone
+            let again = fragment.bridge.tests.support.read.asked(fake, chat, "clarify again")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the second card", chat, again, "turn.prompt")
+            let p = fragment.bridge.tests.support.read.work_of(fragment.bridge.tests.support.read.world(fake), chat, again, "turn.prompt")[0].clone()
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.pressed(p, "other"))
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the chat told whose answer it waits for", chat, again, "turn.asked")
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.with_files(.Some("Basilio"), [fragment.bridge.tests.support.read.attached(sha, bytes.len(), "audio/wav", "voice-memo.wav")]))
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the second turn's end", chat, again, "turn.end")
+            let heard = base.must(seq.last(heard_by(hermes)), "Hermes heard the answer")
+            assert js.word(heard, "text") == "Basilio\n$told" // its words, then where the memo is: {heard}
+            assert !fragment.bridge.tests.support.read.has(heard, "media") // words with it: no audio to answer with instead: {heard}
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal (the review of #1936, 2026-12-21: a voice message sent as the
+/// reply to an open card closed it with `voice.ogg`, and Hermes was given
+/// the file's line alone): a clarify's card answered by its owner's voice
+/// memo alone, sent as a message, gives Hermes `other`, then the memo with
+/// its audio as its media, as a question in words' answer does, which
+/// Hermes transcribes and answers its clarify with; the card closes saying
+/// a voice message answered it. Method: the scripted gateway's card, an
+/// Ogg said as a message; what Hermes heard after the answer, and its
+/// media fetched as Hermes fetches it.
+test "a card answered by a voice memo brings hermes its audio" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, dir) = move setup(play, "relay-card-voice", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let bytes = b"OggS a voice memo saying blue"
+            let sha = fragment.bridge.tests.support.read.blob(fake, chat, "audio/ogg", bytes)
+            follows(fake, 2)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "clarify a color")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the clarify's card", chat, turn, "turn.prompt")
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.with_files(.None, [fragment.bridge.tests.support.read.attached(sha, bytes.len(), "audio/ogg", "voice.ogg")]))
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", chat, turn, "turn.end")
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let closed = fragment.bridge.tests.support.read.work_of(w, chat, turn, "turn.prompt.closed")[0].clone()
+            assert js.word(closed, "outcome") == "answered" && js.word(closed, "option") == "other" && js.word(closed, "text") == "Voice message" // {closed}
+            assert w.bodies(chat, "work", "turn.start").len() == 1 // the answer started no turn
+            let all = heard_by(hermes)
+            let at = answered_at(all, "other")
+            assert at + 1 < all.len() // the memo right after it, in its chat
+            let heard = all[at + 1].clone()
+            assert js.items(js.at(heard, "media")).len() == 1 // its audio is its media: {heard}
+            assert fragment.bridge.tests.support.read.at(heard, "/media/0/mime") == "audio/ogg" // {heard}
+            let url = fragment.bridge.tests.support.read.at(heard, "/media/0/url")
+            assert fragment.bridge.tests.support.hermes.download_from(address_of(url), "computer-test", SECRET, url) == .Some(bytes.to_vec()) // the memo itself, at {url}
+            assert js.word(heard, "text") == told_of("voice.ogg", "audio/ogg", dir, sha) // its words still name the file: {heard}
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// How many times it heard the memo that says nothing.
+priv fn heard_silence(hermes: fragment.bridge.tests.support.hermes.Hermes) -> u64 {
+    seq.keep(heard_by(hermes), { e => js.word(e, "text").contains("'silence.ogg'") }).len()
+}
+
+/// Goal (the review of #1936's fix, 2026-12-21): a card's voice memo
+/// Hermes hears nothing in leaves its clarify waiting, so the bridge keeps
+/// the question open: the owner's next message, in words, answers it, and
+/// starts no turn; and a Stop meanwhile says `skip` to the waiting clarify,
+/// so the turn ends (Hermes' `✏️ Type your answer:` after its "Other" is no
+/// going on). Method: the scripted gateway's card, a memo it hears as
+/// nothing (`silence.ogg`), then words, or a Stop.
+test "a cards voice memo heard as nothing is answered again or stopped" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-card-silence", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let bytes = b"OggS a voice memo saying nothing"
+            let sha = fragment.bridge.tests.support.read.blob(fake, chat, "audio/ogg", bytes)
+            follows(fake, 2)
+            let silence = fragment.bridge.tests.support.read.with_files(.None, [fragment.bridge.tests.support.read.attached(sha, bytes.len(), "audio/ogg", "silence.ogg")])
+            for stop in [false, true] {
+                let turn = fragment.bridge.tests.support.read.asked(fake, chat, "clarify a color")
+                fragment.bridge.tests.support.read.until_work(fake, WAIT, "the clarify's card", chat, turn, "turn.prompt")
+                let before = heard_silence(hermes)
+                let _ = fragment.bridge.tests.support.read.paul(fake, chat, silence)
+                let late = clock.after(os.ms(WAIT))
+                while heard_silence(hermes) == before {
+                    assert clock.now() < late // Hermes heard the memo
+                    let _ = task.sleep(os.ms(20))
+                }
+                let _ = task.sleep(os.ms(200))
+                if stop {
+                    let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.stop(turn))
+                    fragment.bridge.tests.support.read.until_work(fake, WAIT, "the stopped turn's end", chat, turn, "turn.end")
+                    assert js.word(base.must(seq.last(heard_by(hermes)), "heard"), "text") == "skip" // the Stop let the waiting clarify go
+                    assert js.word(fragment.bridge.tests.support.read.work_of(fragment.bridge.tests.support.read.world(fake), chat, turn, "turn.end")[0], "outcome") == "stopped"
+                } else {
+                    let _ = fragment.bridge.tests.support.read.asked(fake, chat, "blue")
+                    fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", chat, turn, "turn.end")
+                    let w = fragment.bridge.tests.support.read.world(fake)
+                    assert fragment.bridge.tests.support.read.said_of(w, chat, turn) == ["echo: [paul] clarify a color (chose: blue)"] // the retry answered the clarify
+                    assert w.bodies(chat, "work", "turn.start").len() == 1 // the retry started no turn
+                }
+            }
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Whether `turn` had a draft yet.
+priv fn drafted(w: fragment.bridge.tests.support.fake.World, turn: str) -> bool {
+    w.drafts.any({ d => d.2 == turn })
+}
+
+/// Goal: Stop is `interrupt_inbound` to Hermes; its turn ends stopped with
+/// no reply, and the chat's draft is stopped.
+test "stop interrupts hermes" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-stop", ["juniper"])
+            hermes.with({ mut s => s.turn_ms = 200 })
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "slow please")
+            fake.until(WAIT, "a draft", { w => drafted(w, turn) })
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.stop(turn))
+            fake.until(WAIT, "the turn's end, then its draft stopped", { w => !w.bodies(chat, "work", "turn.end").is_empty() && !w.drafts.is_empty() && w.drafts[w.drafts.len() - 1].3.is_none() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert js.word(w.bodies(chat, "work", "turn.end")[0], "outcome") == "stopped"
+            assert fragment.bridge.tests.support.read.replies(w, chat).is_empty()
+            assert hermes.with({ mut s => s.interrupted }) == 1
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// The bridge of the tests that let a quiet turn go.
+priv fn quiet_settings() -> fragment.bridge.engine.Settings {
+    fragment.bridge.engine.Settings { turn_idle_ms: 800, ..fragment.bridge.tests.support.settings() }
+}
+
+priv fn let_go(fake: fragment.bridge.tests.support.fake.Fake, chat: str) needs { bridge.All } {
+    fake.until(WAIT, "the quiet turn let go", { w => w.bodies(chat, "work", "turn.end").any({ b => js.word(b, "error") == "the agent stopped answering" }) })
+}
+
+/// Waits until Hermes says so (`seen`), 20 ms at a time.
+priv fn until_hermes(hermes: fragment.bridge.tests.support.hermes.Hermes, what: str, seen: |mut fragment.bridge.tests.support.hermes.Seen| -> bool) needs { bridge.All } {
+    let late = clock.after(os.ms(WAIT))
+    while !hermes.with(seen) {
+        if clock.now() >= late {
+            base.broken<()>("waited $WAIT ms for $what")
+        }
+        let _ = task.sleep(os.ms(20))
+    }
+}
+
+/// Goal (FIN-720): a turn the bridge lets go (gone quiet past its bound)
+/// is interrupted at Hermes before it is forgotten, so it works on no
+/// more as no one's ask once its proof is gone; the turn ends as quiet.
+test "a let go turn is interrupted at hermes" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup_with(play, "relay-let-go", ["juniper"], quiet_settings())
+            hermes.with({ mut s => s.turn_ms = 20_000 })
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let _ = fragment.bridge.tests.support.read.asked(fake, chat, "slow please")
+            let_go(fake, chat)
+            until_hermes(hermes, "the interrupt", { mut s => s.interrupted > 0 })
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal (FIN-720): a let-go turn's interrupt survives Hermes' socket
+/// dropping: lost then, it is sent again at Hermes' next dial.
+test "a let go turns interrupt is sent again at the next dial" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup_with(play, "relay-let-go-redial", ["juniper"], quiet_settings())
+            hermes.with({ mut s => s.turn_ms = 20_000 })
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "slow please")
+            fake.until(WAIT, "its first draft", { w => drafted(w, turn) })
+            // away: its socket closes, so the let-go turn's interrupt is lost
+            hermes.with({ mut s => s.away = true })
+            let_go(fake, chat)
+            assert hermes.with({ mut s => s.interrupts_heard }) == 0 // Hermes was away
+            hermes.with({ mut s => s.away = false })
+            until_hermes(hermes, "the interrupt once it dialed again", { mut s => s.interrupts_heard > 0 })
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal (FIN-720): a turn let go before Hermes took it is never handed
+/// again. Its start was on Hermes' socket when the socket dropped; let go
+/// while Hermes was away, its proof is closed, and at the next dial Hermes
+/// would hear it for the first time and run it as no one's ask (beside
+/// another's open turn). It is dropped there, its chat interrupted, and
+/// the next message runs.
+test "a let go turn hermes never took is not handed again" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup_with(play, "relay-let-go-untaken", ["juniper"], quiet_settings())
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            until_hermes(hermes, "Hermes dialed", { mut s => s.dials >= 1 })
+            // handed to a Hermes that drops it unacked, then its socket closes
+            hermes.with({ mut s => s.deaf = true })
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "never taken")
+            until_hermes(hermes, "its start on Hermes' socket", { mut s => s.dropped >= 1 })
+            hermes.with({ mut s => s.away = true })
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the quiet turn let go", chat, turn, "turn.end")
+            let heard = hermes.with({ mut s => s.interrupts_heard })
+            hermes.with({ mut s => {
+                s.deaf = false
+                s.away = false
+            } })
+            until_hermes(hermes, "its interrupt at the next dial", { mut s => s.dials >= 2 && s.interrupts_heard > heard })
+            assert !heard_by(hermes).any({ e => js.word(e, "text") == "never taken" }) // the let-go turn was never handed again
+            let _ = fragment.bridge.tests.support.read.asked(fake, chat, "and now?")
+            fake.until(WAIT, "the next message answered", { w => fragment.bridge.tests.support.read.replies(w, chat).len() == 1 })
+            let all = heard_by(hermes)
+            assert !all.any({ e => js.word(e, "text") == "never taken" }) // nor after
+            assert seq.keep(all, { e => js.word(e, "text") == "and now?" }).len() == 1
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal: Stop while a turn waits on an approval closes its card as
+/// stopped and interrupts Hermes, which ends the turn with no reply.
+test "stop during an approval" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-stop-approval", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "something risky")
+            fake.until(WAIT, "the prompt card", { w => !w.bodies(chat, "work", "turn.prompt").is_empty() })
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.stop(turn))
+            fake.until(WAIT, "the turn's end", { w => !w.bodies(chat, "work", "turn.end").is_empty() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert js.word(w.bodies(chat, "work", "turn.prompt.closed")[0], "outcome") == "stopped"
+            assert js.word(w.bodies(chat, "work", "turn.end")[0], "outcome") == "stopped"
+            assert fragment.bridge.tests.support.read.replies(w, chat).is_empty()
+            assert hermes.with({ mut s => s.interrupted }) == 1 // Hermes heard the Stop mid-approval
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal (the hermes e2e lane, 2026-10-14: a Stop on a turn waiting on a
+/// clarify's card closed the card, but the turn ran on until the clarify's
+/// hour was out): Stop while a turn waits on a clarify's card of choices
+/// closes it as stopped, interrupts Hermes, and answers the clarify `skip`
+/// (its wait never reads an interrupt), so the turn ends stopped with no
+/// reply, and the word starts no turn of its own.
+test "stop during a clarifys card" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-stop-clarify", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "clarify a color")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the clarify's card", chat, turn, "turn.prompt")
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.stop(turn))
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", chat, turn, "turn.end")
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert js.word(fragment.bridge.tests.support.read.work_of(w, chat, turn, "turn.prompt.closed")[0], "outcome") == "stopped"
+            assert js.word(fragment.bridge.tests.support.read.work_of(w, chat, turn, "turn.end")[0], "outcome") == "stopped"
+            assert fragment.bridge.tests.support.read.replies(w, chat).is_empty()
+            assert w.bodies(chat, "work", "turn.start").len() == 1 // `skip` is no turn
+            let (interrupted, answers) = hermes.with({ mut s => (s.interrupted, s.clarify_answers.clone()) })
+            assert interrupted == 1 && answers == [fragment.bridge.runtime.relay.wire.STOP_WORDS.clone()] // Hermes heard the Stop, and its clarify was let go
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// A computer as it slept under a card, or was cut: the hold and its
+/// answer, then the container gone, its bridge with it.
+priv fn asleep(fake: fragment.bridge.tests.support.fake.Fake, dir: str, move bridge: fragment.bridge.tests.support.Running) needs { bridge.All } {
+    fragment.bridge.tests.support.hold(dir)
+    fragment.bridge.tests.support.until(WAIT, "the bridge's answer to the hold", { => fragment.bridge.tests.support.held(dir) })
+    bridge.kill()
+}
+
+/// What `turn` was answered, its first reply's words.
+priv fn answer_to(w: fragment.bridge.tests.support.fake.World, chat: str, turn: str) -> Option<str> {
+    seq.find(fragment.bridge.tests.support.read.replies(w, chat), { r => js.word(r, "turn") == turn }).map({ move r => js.word(r, "text") })
+}
+
+/// Goal (Paul on p5, 2026-10-05: "the agent asked me for permission for
+/// something but I missed the 1hr window and now it's not responding to
+/// chats"): a card nobody answers is closed `expired` at its `expiresAt`,
+/// its turn ends once, as Hermes ends it (its approval times out with the
+/// card: the command is not run, and it says so), and the next message is
+/// claimed and answered: answered, not met by the card's request asked
+/// again.
+///
+/// Method: the Computer DO's idle rule, in a test's time (crates/core/src/
+/// computer.rs, `IDLE_MS`): a computer with no keepalive open sleeps 20
+/// minutes after its last record; here, at once. If the bridge lets its
+/// keepalive go while the card waits, the computer is put to sleep as the DO
+/// does it (the hold, its answer, the container gone, Hermes with it) and
+/// woken from its state by the next message, after the card's `expiresAt`;
+/// otherwise it stays awake through the expiry. As in the real image,
+/// after_boot closes the cut turn in the scripted Hermes session.
+test "an expired card ends its turn and the next message is answered" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(play.stage, "127.0.0.1:0", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("relay-expired")
+            let port = bound_port()
+            let listen = address(port)
+            let cfg = fragment.bridge.tests.support.config(fake.url(), dir, card_settings())
+            let bridge = fragment.bridge.tests.support.start_killable(play.stage, cfg.clone(), relay(port, dir))
+            let hermes = fragment.bridge.tests.support.hermes.Hermes.spawn(play, listen, "computer-test", SECRET)
+            // Hermes' approval timeout is the card's life (the image sets both)
+            hermes.with({ mut s => s.approval_ms = CARD_MS })
+            follows(fake, 2)
+            let risky = fragment.bridge.tests.support.read.asked(fake, chat, "something risky")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the card", chat, risky, "turn.prompt")
+            let expires_at = base.sure((try js.read<u64>(js.at(fragment.bridge.tests.support.read.work_of(fragment.bridge.tests.support.read.world(fake), chat, risky, "turn.prompt")[0], "expiresAt"))), "its life")
+            // the DO's idle rule: what the keepalive does while the card waits
+            let _ = task.sleep(os.ms(300))
+            let let_go = fragment.bridge.tests.support.read.world(fake).keepalive_open == 0
+            assert let_go // waiting on a card permits idle sleep
+            // asleep under the card: the hold and its answer, then the
+            // container gone, its bridge and its Hermes with it
+            asleep(fake, dir, move bridge)
+            hermes.with({ mut s => s.dead = true })
+            fake.until(WAIT, "its sockets closed", { w => w.follows() == 0 })
+            // bounded: the card's life
+            while fragment.bridge.log.now_ms() < expires_at + 200 {
+                let _ = task.sleep(os.ms(50))
+            }
+            // the next message wakes it: no hold, its /data as it slept
+            let next = fragment.bridge.tests.support.read.asked(fake, chat, "good morning")
+            fragment.bridge.tests.support.unhold(dir)
+            let again = fragment.bridge.tests.support.start_killable(play.stage, cfg, relay(port, dir))
+            let woken = hermes.after_boot(play, listen, "computer-test", SECRET)
+            hermes.free()
+            port.close()
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the next message's turn to end", chat, next, "turn.end")
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert seq.map(fragment.bridge.tests.support.read.work_of(w, chat, risky, "turn.prompt.closed"), { c => js.word(c, "outcome") }) == ["expired"] // the card closed once, expired
+            assert fragment.bridge.tests.support.read.work_of(w, chat, risky, "turn.end").len() == 1 // its turn ends once
+            assert fragment.bridge.tests.support.read.work_of(w, chat, next, "turn.prompt").is_empty() // the next message asks nothing: the expired card's request is not asked again
+            assert answer_to(w, chat, next) == .Some("echo: [paul] good morning") // the next message is answered, and only it
+            assert js.word(fragment.bridge.tests.support.read.work_of(w, chat, next, "turn.end")[0], "outcome") == "idle"
+            assert woken.with({ mut s => s.session.is_empty() }) // nothing is left unanswered in its session
+            done(move fake, move again, move woken)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal (P5; F10, bit on p5 on 2026-10-05): a turn a restart cuts (here an
+/// owner's sleep while its card waits) is never redone by the chat's next
+/// message. The next life hands Hermes that message as a turn of its own:
+/// its words alone as the text, the new turn as its id, and the platform's
+/// note on what was cut (from the journal) as the inbound's read-only
+/// context. With the cut turn closed in Hermes' session by our image's
+/// boot (`Hermes::after_boot`; the real Hermes in tests/docker.rs), its
+/// model is handed the note and the message, never the cut request joined
+/// to it: the cut command's approval is not asked again, and the message
+/// after is told nothing.
+test "a turn cut by a restart is told and never folded" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(play.stage, "127.0.0.1:0", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("relay-cut-told")
+            let port = bound_port()
+            let listen = address(port)
+            let cfg = fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings())
+            let bridge = fragment.bridge.tests.support.start_killable(play.stage, cfg.clone(), relay(port, dir))
+            let hermes = fragment.bridge.tests.support.hermes.Hermes.spawn(play, listen, "computer-test", SECRET)
+            follows(fake, 2)
+            let risky = fragment.bridge.tests.support.read.asked(fake, chat, "something risky")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the card", chat, risky, "turn.prompt")
+            // the owner's sleep under the card: the hold and its answer, then the
+            // container gone, its bridge and its Hermes with it
+            asleep(fake, dir, move bridge)
+            fake.until(WAIT, "its sockets closed", { w => w.follows() == 0 })
+            // the next message wakes it, its /data as it slept
+            let next = fragment.bridge.tests.support.read.asked(fake, chat, "good morning")
+            fragment.bridge.tests.support.unhold(dir)
+            let again = fragment.bridge.tests.support.start_killable(play.stage, cfg, relay(port, dir))
+            let woken = hermes.after_boot(play, listen, "computer-test", SECRET)
+            hermes.free()
+            port.close()
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the next message's turn to end", chat, next, "turn.end")
+            let after = fragment.bridge.tests.support.read.asked(fake, chat, "and after that")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn after's end", chat, after, "turn.end")
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert js.word(fragment.bridge.tests.support.read.work_of(w, chat, risky, "turn.end")[0], "error") == "lost when the computer restarted" // the cut turn ends once, as lost
+            assert fragment.bridge.tests.support.read.work_of(w, chat, next, "turn.prompt").is_empty() // the cut approval is not asked again
+            assert answer_to(w, chat, next) == .Some("echo: [paul] good morning") // the next message is answered, and only it
+            assert answer_to(w, chat, after) == .Some("echo: [paul] and after that")
+            assert woken.with({ mut s => s.closed }) == 1 // the boot closed the cut turn
+            let heard = heard_by(woken)
+            let n = heard_as(heard, next)
+            assert js.word(n, "text") == "good morning" // the message's words alone: {n}
+            let note = fragment.bridge.tests.support.read.at(n, "/context/0/text") // the note, as the inbound's context
+            for said in ["Your previous turn in this chat was cut short: your computer restarted before it finished.", "Check what it already did before you do any of it again", "It was answering: “something risky”", "It asked: “⚠️ **Dangerous command** `rm -rf x`” (unanswered)"] {
+                assert note.contains(said) // {said} in {note}
+            }
+            assert !fragment.bridge.tests.support.read.has(heard_as(heard, after), "context") // the turn after is told nothing
+            let handed: Vec<str> = woken.with({ mut s => s.handed.map({ pair => pair.1.clone() }) })
+            assert handed == ["[Recent channel messages]\n$note\n\n[New message]\n[paul] good morning", "[paul] and after that"] // its model is handed the note and the message, never the cut request joined to it
+            done(move fake, move again, move woken)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal: a message said while a card is open waits behind its turn (one
+/// turn of an agent in a chat at a time), and is claimed and answered once
+/// the card expires and its turn ends: nothing queues behind an expired
+/// card. Its asker is not the card's (only the owner answers a card).
+test "a message behind an expired card is answered" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup_with(play, "relay-expired-behind", ["juniper"], card_settings())
+            hermes.with({ mut s => s.approval_ms = CARD_MS })
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let risky = fragment.bridge.tests.support.read.asked(fake, chat, "something risky")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the card", chat, risky, "turn.prompt")
+            let paul = fragment.bridge.tests.support.read.asked(fake, chat, "hello?")
+            let skyler = fragment.bridge.tests.support.read.turn_of(chat, fake.say(chat, fragment.bridge.tests.support.fake.person("skyler"), fragment.bridge.tests.support.read.words("me too")))
+            fake.until(WAIT, "both answered", { w => !fragment.bridge.tests.support.read.work_of(w, chat, paul, "turn.end").is_empty() && !fragment.bridge.tests.support.read.work_of(w, chat, skyler, "turn.end").is_empty() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert js.word(fragment.bridge.tests.support.read.work_of(w, chat, risky, "turn.prompt.closed")[0], "outcome") == "expired"
+            assert seq.map(w.bodies(chat, "work", "turn.start"), { s => js.word(s, "turn") }) == [risky.clone(), paul.clone(), skyler.clone()] // in order, each once
+            for t in [risky, paul, skyler] {
+                assert fragment.bridge.tests.support.read.work_of(w, chat, t, "turn.end").len() == 1 // {t} ends once
+                assert answer_to(w, chat, t) is .Some(_) // {t} is answered
+            }
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// How many times `turn` was claimed.
+priv fn started(w: fragment.bridge.tests.support.fake.World, chat: str, turn: str) -> u64 {
+    fragment.bridge.tests.support.read.work_of(w, chat, turn, "turn.start").len()
+}
+
+/// Goal (P1): a turn is claimed only while Hermes is on its socket. A
+/// message said while Hermes is away waits, unclaimed, for any life to
+/// claim (the bridge has it: it holds the computer awake for it), and is
+/// claimed and answered once Hermes dials. Within a life, a turn handed is
+/// kept until Hermes acks it: one handed to a Hermes that never took it is
+/// handed again on its next dial, and answered once.
+test "kept until acked" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-away", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            // bounded: Hermes dials within its first backoffs
+            for _ in 0..200 {
+                if hermes.with({ mut s => s.dials >= 1 }) {
+                    break
+                }
+                let _ = task.sleep(os.ms(10))
+            }
+
+            // away: its socket closes, and the bridge hears it go
+            hermes.with({ mut s => s.away = true })
+            let _ = task.sleep(os.ms(200))
+            let t1 = fragment.bridge.tests.support.read.asked(fake, chat, "are you there")
+            fake.until(WAIT, "the bridge holding the computer awake for it", { w => w.keepalive_open == 1 })
+            assert started(fragment.bridge.tests.support.read.world(fake), chat, t1) == 0 // Hermes is away: not claimed
+            hermes.with({ mut s => s.away = false })
+            fake.until(WAIT, "the reply once Hermes is back", { w => fragment.bridge.tests.support.read.replies(w, chat).len() == 1 })
+            assert started(fragment.bridge.tests.support.read.world(fake), chat, t1) == 1 // claimed once Hermes dialed
+
+            // handed to a Hermes that drops it unacked, then dials again
+            hermes.with({ mut s => s.deaf = true })
+            let t2 = fragment.bridge.tests.support.read.asked(fake, chat, "still there?")
+            fake.until(WAIT, "the second message claimed and handed", { w => started(w, chat, t2) == 1 })
+            hermes.with({ mut s => s.away = true })
+            let _ = task.sleep(os.ms(200))
+            hermes.with({ mut s => {
+                s.deaf = false
+                s.away = false
+            } })
+            fake.until(WAIT, "its reply once Hermes dials again", { w => fragment.bridge.tests.support.read.replies(w, chat).len() == 2 })
+            // one more, so a second answer to either would have come before its own
+            let t3 = fragment.bridge.tests.support.read.asked(fake, chat, "and now?")
+            fake.until(WAIT, "the third reply", { w => fragment.bridge.tests.support.read.replies(w, chat).len() == 3 })
+            assert seq.map(fragment.bridge.tests.support.read.replies(fragment.bridge.tests.support.read.world(fake), chat), { r => js.word(r, "turn") }) == [t1, t2, t3] // each answered once
+            assert hermes.with({ mut s => s.dials }) >= 3
+            let heard = heard_by(hermes)
+            for text in ["are you there", "still there?", "and now?"] {
+                assert seq.keep(heard, { e => js.word(e, "text") == text }).len() == 1 // {text}: heard once, by the gateway that acked it
+            }
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Who posted a chat's reply.
+priv fn posted_by(w: fragment.bridge.tests.support.fake.World, chat: str) -> str {
+    js.word(base.must(seq.find(w.records(chat, "chat"), { r => fragment.bridge.tests.support.read.has(js.at(r, "body"), "turn") }), "a reply"), "principal")
+}
+
+/// Goal: two agents on one computer are two Hermes profiles on one
+/// gateway: each message is routed to its agent's profile, and each reply
+/// is posted as its agent.
+test "two profiles on one gateway" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-profiles", ["juniper", "rowan"])
+            let talk = fake.chat("talk", ["juniper"])
+            let notes = fake.chat("notes", ["rowan"])
+            follows(fake, 4)
+            let _ = fragment.bridge.tests.support.read.paul(fake, talk, fragment.bridge.tests.support.read.words("a"))
+            let _ = fragment.bridge.tests.support.read.paul(fake, notes, fragment.bridge.tests.support.read.words("b"))
+            fake.until(WAIT, "both replies", { w => fragment.bridge.tests.support.read.replies(w, talk).len() == 1 && fragment.bridge.tests.support.read.replies(w, notes).len() == 1 })
+            let profiles = seq.map(heard_by(hermes), { e => fragment.bridge.tests.support.read.at(e, "/source/profile") })
+            profiles.sort()
+            assert profiles == ["juniper--k3x9", "rowan--k3x9"]
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert (posted_by(w, talk), posted_by(w, notes)) == ("npub1juniper", "npub1rowan")
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// A turn's reply, in words alone, and one with files.
+priv fn plain_reply(w: fragment.bridge.tests.support.fake.World, chat: str, turn: str) -> Option<std.json.Value> {
+    seq.find(fragment.bridge.tests.support.read.replies_of(w, chat, turn), { r => !fragment.bridge.tests.support.read.has(r, "attachments") })
+}
+
+priv fn file_reply(w: fragment.bridge.tests.support.fake.World, chat: str, turn: str) -> Option<std.json.Value> {
+    seq.find(fragment.bridge.tests.support.read.replies_of(w, chat, turn), { r => fragment.bridge.tests.support.read.has(r, "attachments") })
+}
+
+/// How often the bridge read a blob.
+priv fn reads_of(fake: fragment.bridge.tests.support.fake.Fake, sha: str) -> u64 needs { bridge.All } {
+    let calls = fragment.bridge.tests.support.read.world(fake).calls
+    seq.keep(calls, { c => c.ends_with("/blobs/$sha") }).len()
+}
+
+/// The last message Hermes heard, and the last its model was handed.
+priv fn last_heard(hermes: fragment.bridge.tests.support.hermes.Hermes) -> std.json.Value {
+    base.must(seq.last(heard_by(hermes)), "heard")
+}
+
+priv fn last_handed(hermes: fragment.bridge.tests.support.hermes.Hermes) -> str {
+    let handed: Vec<str> = hermes.with({ mut s => s.handed.map({ pair => pair.1.clone() }) })
+    base.must(seq.last(handed), "handed")
+}
+
+/// Goal: files both ways through Relay's media plane: a message's
+/// attachment is re-hosted for Hermes (behind its token), and a file Hermes
+/// uploads and sends is the chat's blob on its reply.
+test "media both ways" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, dir) = move setup(play, "relay-media", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let sha = fragment.bridge.tests.support.read.blob(fake, chat, "image/png", b"twelve bytes")
+            let png = fragment.bridge.tests.support.read.attached(sha, 12, "image/png", "a.png")
+            follows(fake, 2)
+            let turn = fragment.bridge.tests.support.read.turn_of(chat, fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.with_files(.Some("look"), [png.clone()])))
+            fake.until(WAIT, "its reply", { w => plain_reply(w, chat, turn).is_some() })
+            assert js.word(base.must(plain_reply(fragment.bridge.tests.support.read.world(fake), chat, turn), "its reply"), "text").ends_with("[media: 1 files, 12 bytes]")
+            let note = told_of("a.png", "image/png", dir, sha)
+            let event = last_heard(hermes)
+            assert js.word(event, "text") == "look\n$note" // the caption precedes its file note
+            assert !fragment.bridge.tests.support.read.has(event, "context") // a file belongs to the new message
+            assert last_handed(hermes) == "[paul] look\n$note"
+            // A second message with the same blob reuses the downloaded original.
+            let before = reads_of(fake, sha)
+            let turn = fragment.bridge.tests.support.read.turn_of(chat, fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.with_files(.Some("look again"), [png.clone()])))
+            fake.until(WAIT, "the repeated file's reply", { w => plain_reply(w, chat, turn).is_some() })
+            assert reads_of(fake, sha) == before // no second download
+            assert js.word(last_heard(hermes), "text") == "look again\n$note"
+            // A file alone is a new message too, with its name, type and path.
+            let turn = fragment.bridge.tests.support.read.turn_of(chat, fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.with_files(.Some(""), [png])))
+            fake.until(WAIT, "the file-only message's reply", { w => plain_reply(w, chat, turn).is_some() })
+            assert js.word(last_heard(hermes), "text") == note
+            assert !fragment.bridge.tests.support.read.has(last_heard(hermes), "context")
+            assert last_handed(hermes) == "[paul] $note"
+            let turn = fragment.bridge.tests.support.read.turn_of(chat, fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.with_files(.Some("an unread file"), [fragment.bridge.tests.support.read.attached(std.text.repeat("f", 64), 12, "application/pdf", "missing.pdf")])))
+            fake.until(WAIT, "the message survives an unread file", { w => plain_reply(w, chat, turn).is_some() })
+            assert js.word(last_heard(hermes), "text") == "an unread file\n[paul also sent 1 file that could not be read]"
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "send media")
+            fake.until(WAIT, "a reply with a file", { w => file_reply(w, chat, turn).is_some() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let r = base.must(file_reply(w, chat, turn), "the file")
+            assert js.word(r, "text") == "a cat"
+            assert fragment.bridge.tests.support.read.at(r, "/attachments/0/name") == "cat.png"
+            assert fragment.bridge.tests.support.read.blob_of(w, chat, fragment.bridge.tests.support.read.at(r, "/attachments/0/sha256")).is_some()
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal (FIN-405): files past Hermes' own 25 MiB, both ways. A message's
+/// 40 MiB file streams to the computer's disk and is named to Hermes by its
+/// path alone, never hosted for it to read whole; a 40 MiB file Hermes
+/// uploads streams to disk and up to the chat's blobs, on its reply.
+test "large files both ways" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, dir) = move setup(play, "relay-large", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let bytes = fragment.bridge.tests.support.big(fragment.bridge.tests.support.BIG_BYTES)
+            let size = bytes.len()
+            let sha = fragment.bridge.tests.support.read.blob(fake, chat, "video/mp4", bytes)
+            follows(fake, 2)
+            let turn = fragment.bridge.tests.support.read.turn_of(chat, fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.with_files(.Some("look"), [fragment.bridge.tests.support.read.attached(sha, size, "video/mp4", "film.mp4")])))
+            fake.until(30_000, "its reply", { w => !fragment.bridge.tests.support.read.replies_of(w, chat, turn).is_empty() })
+            let path = paths.join(paths.join(dir, "media"), sha)
+            assert base.sure((try files.read(path)), "the file") == bytes // the original, whole, on disk
+            let event = last_heard(hermes)
+            assert js.word(event, "text") == "look\n${told_of("film.mp4", "video/mp4", dir, sha)}"
+            assert !fragment.bridge.tests.support.read.has(event, "media_urls") && !fragment.bridge.tests.support.read.has(event, "media") // never hosted for Hermes to read whole: {event}
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "send a film")
+            fake.until(30_000, "a reply with the film", { w => file_reply(w, chat, turn).is_some() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let film = js.items(js.at(base.must(file_reply(w, chat, turn), "the film"), "attachments"))[0].clone()
+            assert js.word(film, "name") == "film.mp4" && js.at(film, "size") == js.of(size) && js.word(film, "sha256") == sha // {film}
+            assert fragment.bridge.tests.support.read.blob_of(w, chat, sha) == .Some(bytes) // the chat's blob is Hermes' file
+            // an upload the platform refuses as too large (413: an egress that
+            // reads a body whole) loses the reply's file, never its words
+            fake.with({ mut w => {
+                w.blob_put_max = .Some(32 * 1024 * 1024)
+                let f = w.fragments.held(chat, "the chat")
+                f[0].1.blobs.clear()
+            } })
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "send a film again")
+            fake.until(30_000, "the film's reply, its words alone", { w => seq.keep(fragment.bridge.tests.support.read.said_of(w, chat, turn), { t => t.contains("could not be attached here") }).len() > 0 })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert w.fragments.at(chat).blobs.is_empty() && file_reply(w, chat, turn).is_none()
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+            fragment.bridge.tests.support.done_with(dir) // 120 MB
+        }
+        play.free()
+    }
+}
+
+/// Hermes' uploads whole on disk.
+priv fn uploads(media: str) -> Vec<str> needs { bridge.All } {
+    // none yet: no folder
+    let names = if (try files.read_dir(media)) is .Ok(names) { names } else { Vec.new() }
+    seq.keep(seq.map(names, { e => e.name.clone() }), { n => n.starts_with("up-") && !n.ends_with(".part") })
+}
+
+priv fn next_upload(media: str, before: [str]) -> str needs { bridge.All } {
+    let late = clock.after(os.ms(WAIT))
+    loop {
+        if seq.find(uploads(media), { n => !seq.has(before, n) }) is .Some(n) {
+            return n
+        }
+        if clock.now() >= late {
+            base.broken<()>("Hermes' upload of the reply's file")
+        }
+        let _ = task.sleep(os.ms(20))
+    }
+}
+
+/// The reply of a file's words.
+priv fn with_cat(w: fragment.bridge.tests.support.fake.World, chat: str, turn: str) -> Option<std.json.Value> {
+    seq.find(fragment.bridge.tests.support.read.replies_of(w, chat, turn), { r => js.word(r, "text").starts_with("a cat") })
+}
+
+/// Goal (FIN-405, review of #1062): a reply's file is kept from the moment
+/// the relay takes it until its post is done. With the chat's posts held
+/// (a slow lane ahead of the reply), later uploads fill a 100-byte scratch:
+/// the relay lets its table's hold on the reply's file go for room, and the
+/// file stays all the same, its post carrying it. And a reply whose file
+/// is gone all the same posts its words saying so, never silently without
+/// it.
+test "a replys file is kept until its post" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(play.stage, "127.0.0.1:0", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("relay-kept")
+            let port = bound_port()
+            let listen = address(port)
+            let media = paths.join(dir, "relay-media")
+            let config = fragment.bridge.runtime.relay.RelayConfig { media_max_bytes: 100, ..relay_config(listen, dir) }
+            let bridge = fragment.bridge.tests.support.start(play.stage, fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings()), relay_as(port, config))
+            port.close()
+            let hermes = fragment.bridge.tests.support.hermes.Hermes.spawn(play, listen, "computer-test", SECRET)
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+
+            fake.with({ mut w => w.chat_post_delay_ms = 2_000 })
+            let before = uploads(media)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "send media")
+            let cat = next_upload(media, before)
+            for i in 0u8..5 {
+                assert fragment.bridge.tests.support.hermes.upload_to(listen, "computer-test", SECRET, Vec.filled(40, i)) // a later upload {i} finds room
+            }
+            assert files.exists(paths.join(media, cat)) // the reply's file stayed, its post still to come
+            fake.with({ mut w => w.chat_post_delay_ms = 0 })
+            fake.until(30_000, "the reply with its file", { w => with_cat(w, chat, turn).is_some() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let r = base.must(with_cat(w, chat, turn), "the reply")
+            assert js.word(r, "text") == "a cat" // {r}
+            assert fragment.bridge.tests.support.read.blob_of(w, chat, fragment.bridge.tests.support.read.at(r, "/attachments/0/sha256")) == .Some(b"a picture of a cat".to_vec()) // its file attached
+
+            // its file gone all the same (removed under it): said, never silent
+            fake.with({ mut w => w.chat_post_delay_ms = 2_000 })
+            let before = uploads(media)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "send media again")
+            let cat = next_upload(media, before)
+            base.sure((try files.remove_file(paths.join(media, cat))), "removed")
+            fake.with({ mut w => w.chat_post_delay_ms = 0 })
+            fake.until(30_000, "the reply that lost its file", { w => with_cat(w, chat, turn).is_some() })
+            let r = base.must(with_cat(fragment.bridge.tests.support.read.world(fake), chat, turn), "the reply")
+            assert js.word(r, "text") == "a cat\n\n(Its file could not be attached.)" // {r}
+            assert !fragment.bridge.tests.support.read.has(r, "attachments")
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// The posts to a chat, those held too.
+priv fn posts_to(fake: fragment.bridge.tests.support.fake.Fake, chat: str) -> u64 needs { bridge.All } {
+    let calls = fragment.bridge.tests.support.read.world(fake).calls
+    seq.keep(calls, { c => c == "POST /api/f/$chat/channels/chat" }).len()
+}
+
+/// Goal (FIN-405, review of #1062): a message's file that a later reply
+/// sends on (`send_media` of its `/relay/media/in-…` URL) is kept for that
+/// reply, its own turn long over. With the chat's posts held behind a slow
+/// lane, another chat's download needs the room: it finds none, and the
+/// file reaches the reply.
+test "a messages file sent on is kept for the reply" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(play.stage, "127.0.0.1:0", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("relay-sent-on")
+            let port = bound_port()
+            let listen = address(port)
+            let cfg = fragment.bridge.driver.Config { media_max_bytes: 100, ..fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings()) }
+            let bridge = fragment.bridge.tests.support.start(play.stage, cfg, relay(port, dir))
+            port.close()
+            let hermes = fragment.bridge.tests.support.hermes.Hermes.spawn(play, listen, "computer-test", SECRET)
+            let (chat, other) = (fake.chat("talk", ["juniper"]), fake.chat("other", ["juniper"]))
+            let (sha_f, sha_g) = (fragment.bridge.tests.support.read.blob(fake, chat, "image/png", Vec.filled(60, 1u8)), fragment.bridge.tests.support.read.blob(fake, other, "image/png", Vec.filled(60, 2u8)))
+            let (at_f, at_g) = (paths.join(paths.join(dir, "media"), sha_f), paths.join(paths.join(dir, "media"), sha_g))
+            follows(fake, 3)
+            let first = fragment.bridge.tests.support.read.turn_of(chat, fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.with_files(.Some("look"), [fragment.bridge.tests.support.read.attached(sha_f, 60, "image/png", "f.png")])))
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "its turn's end", chat, first, "turn.end")
+
+            fake.with({ mut w => w.chat_post_delay_ms = 3_000 })
+            let before = posts_to(fake, chat)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "image:http://$listen/relay/media/in-$first-0")
+            fragment.bridge.tests.support.until(WAIT, "the reply's first post, held", { => posts_to(fake, chat) != before })
+            let _ = task.sleep(os.ms(300))
+            let _ = fragment.bridge.tests.support.read.paul(fake, other, fragment.bridge.tests.support.read.with_files(.Some("and this"), [fragment.bridge.tests.support.read.attached(sha_g, 60, "image/png", "g.png")]))
+            fake.until(WAIT, "the other chat's turn", { w => !w.bodies(other, "work", "turn.start").is_empty() })
+            assert files.exists(at_f) && !files.exists(at_g) // the file sent on stayed; the other found no room
+            fake.with({ mut w => w.chat_post_delay_ms = 0 })
+            // (its URL says `media`, so the scripted Hermes sends its cat too)
+            fake.until(30_000, "the reply with the file sent on", { w => seq.has(seq.map(fragment.bridge.tests.support.read.replies_of(w, chat, turn), { r => fragment.bridge.tests.support.read.at(r, "/attachments/0/sha256") }), sha_f) })
+            assert !fragment.bridge.tests.support.read.said_of(fragment.bridge.tests.support.read.world(fake), chat, turn).any({ t => t.contains("could not be attached") })
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// A chat's replies with files.
+priv fn with_files(w: fragment.bridge.tests.support.fake.World, chat: str) -> Vec<std.json.Value> {
+    seq.keep(fragment.bridge.tests.support.read.replies(w, chat), { r => fragment.bridge.tests.support.read.has(r, "attachments") })
+}
+
+/// A background completion's upload or provider URL is a reply even after
+/// the parent turn ends. Its bytes land once, in the chat's own blob store.
+/// A background completion's upload or provider URL is a reply even after
+/// the parent turn ends. Its bytes land once, in the chat's own blob store.
+test "media after the parent turn is delivered" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-background-media", ["juniper"])
+            let cdn = fragment.bridge.tests.support.hermes.provider(play)
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            for (i, text) in [(0u64, "send media outside turn"), (1, "image:http://$cdn/cat.png outside turn")] {
+                let expected = if i == 0 { b"a picture of a cat".to_vec() } else { fragment.bridge.tests.support.hermes.cat() }
+                let parent = fragment.bridge.tests.support.read.asked(fake, chat, text)
+                fragment.bridge.tests.support.read.until_work(fake, WAIT, "the parent to end", chat, parent, "turn.end")
+                fake.until(WAIT, "the background file", { w => with_files(w, chat).len() == i + 1 })
+                let w = fragment.bridge.tests.support.read.world(fake)
+                let r = with_files(w, chat)[i].clone()
+                assert js.word(r, "turn") != parent
+                assert js.word(r, "text") == "a cat"
+                assert fragment.bridge.tests.support.read.blob_of(w, chat, fragment.bridge.tests.support.read.at(r, "/attachments/0/sha256")) == .Some(expected)
+            }
+            let _ = task.sleep(os.ms(150))
+            assert with_files(fragment.bridge.tests.support.read.world(fake), chat).len() == 2
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal (the finite-mono parity audit, 2026-10-09: an image Hermes made
+/// with FAL showed as a bare link): a file Hermes sends by a URL of its
+/// provider's is fetched and posted as the reply's attachment, the chat's
+/// blob, as an uploaded one is; a redirect is followed. Invalid: a page (a
+/// type no chat shows), a file past 25 MiB, and, but for a test's local
+/// setting, a plain-http URL on a local address: each refused, and Hermes
+/// sends the link as text instead (its base adapter's send_image).
+test "an image sent by url is fetched" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-image-url", ["juniper"])
+            let cdn = fragment.bridge.tests.support.hermes.provider(play)
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            for (path, fetched) in [("cat.png", true), ("moved.png", true), ("page.html", false), ("big.png", false)] {
+                let url = "http://$cdn/$path"
+                let turn = fragment.bridge.tests.support.read.asked(fake, chat, "show me image:$url")
+                fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", chat, turn, "turn.end")
+                let w = fragment.bridge.tests.support.read.world(fake)
+                let said = fragment.bridge.tests.support.read.said_of(w, chat, turn)
+                let file = file_reply(w, chat, turn)
+                if fetched {
+                    let file = base.must(file, "$path: a reply with the file")
+                    assert (js.word(file, "text"), fragment.bridge.tests.support.read.at(file, "/attachments/0/type"), fragment.bridge.tests.support.read.at(file, "/attachments/0/name")) == ("a cat", "image/png", "cat.png") // {path}
+                    assert fragment.bridge.tests.support.read.blob_of(w, chat, fragment.bridge.tests.support.read.at(file, "/attachments/0/sha256")) == .Some(fragment.bridge.tests.support.hermes.cat()) // {path}: the chat's blob is the provider's bytes
+                    assert !said.any({ t => t.contains(url) && t.starts_with("a cat") }) // {path}: no link as text
+                } else {
+                    assert file.is_none() // {path}: refused: {said}
+                    assert said.contains("a cat\n$url") // {path}: the link as text instead: {said}
+                }
+            }
+            done(move fake, move bridge, move hermes)
+
+            // a bridge not set for local servers: plain http, and a local address, are refused
+            let fake = fragment.bridge.tests.support.fake.Fake.start(play.stage, "127.0.0.1:0", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("relay-image-url-public")
+            let port = bound_port()
+            let listen = address(port)
+            let config = fragment.bridge.runtime.relay.RelayConfig { media_local: false, ..relay_config(listen, dir) }
+            let bridge = fragment.bridge.tests.support.start(play.stage, fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings()), relay_as(port, config))
+            port.close()
+            let hermes = fragment.bridge.tests.support.hermes.Hermes.spawn(play, listen, "computer-test", SECRET)
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let url = "http://$cdn/cat.png"
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "show me image:$url")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", chat, turn, "turn.end")
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert file_reply(w, chat, turn).is_none() && fragment.bridge.tests.support.read.said_of(w, chat, turn).contains("a cat\n$url") // refused, the link as text
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal (the parity audit, 2026-10-09, as real Hermes does it: a streamed
+/// reply's image links are sent as nothing but text): a reply's image link
+/// (markdown, its URL an image's) is fetched and is the reply's file, the
+/// link gone from its text; the turn ends once it is in hand. A link that
+/// is not fetched (gone at its provider) stays in the text, and the turn
+/// still ends.
+test "a replys image link is its file" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-picture", ["juniper"])
+            let cdn = fragment.bridge.tests.support.hermes.provider(play)
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            for (path, fetched) in [("cat.png", true), ("slow/cat.png", true), ("gone.png", false)] {
+                let url = "http://$cdn/$path"
+                let turn = fragment.bridge.tests.support.read.asked(fake, chat, "draw picture:$url")
+                fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", chat, turn, "turn.end")
+                let w = fragment.bridge.tests.support.read.world(fake)
+                let said = fragment.bridge.tests.support.read.replies_of(w, chat, turn)
+                assert said.len() == 1 // {path}: its one reply: {said}
+                let echo = "echo: [paul] draw picture:$url"
+                if fetched {
+                    assert js.word(said[0], "text") == echo // {path}: the link gone from the text
+                    assert (fragment.bridge.tests.support.read.at(said[0], "/attachments/0/type"), fragment.bridge.tests.support.read.at(said[0], "/attachments/0/name")) == ("image/png", "cat.png") // {path}
+                    assert fragment.bridge.tests.support.read.blob_of(w, chat, fragment.bridge.tests.support.read.at(said[0], "/attachments/0/sha256")) == .Some(fragment.bridge.tests.support.hermes.cat())
+                } else {
+                    assert js.word(said[0], "text") == "$echo\n\n![a cat]($url)" // {path}: the link stays
+                    assert !fragment.bridge.tests.support.read.has(said[0], "attachments")
+                }
+                assert js.word(fragment.bridge.tests.support.read.work_of(w, chat, turn, "turn.end")[0], "outcome") == "idle"
+            }
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal (Alex's review of #584: the words before a tool call whose image
+/// was still being fetched lost their file, and the answer after them was
+/// sealed by the step that had waited, `interim`, so it was never pushed):
+/// while a reply's image links are fetched, everything of its turn after
+/// it waits, in order (the step, a later reply, a card, a file, the end),
+/// so the words keep their file and the answer stays the answer. Method:
+/// the words end with a PNG its provider serves 1.5 s late; the tool's
+/// progress, then the answer and the end (or first a card, answered once
+/// it shows, or a file after the answer) all come before it is fetched.
+test "later parts wait for a replys image" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-picture-race", ["juniper"])
+            let cdn = fragment.bridge.tests.support.hermes.provider(play)
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let url = "http://$cdn/slower/cat.png"
+            for then in ["", "risky", "media"] {
+                let text = "narrate words-picture:$url $then".trim_end()
+                let turn = fragment.bridge.tests.support.read.asked(fake, chat, text)
+                if then == "risky" {
+                    fragment.bridge.tests.support.read.until_work(fake, WAIT, "the card, once the words have their file", chat, turn, "turn.prompt")
+                    let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.pressed(fragment.bridge.tests.support.read.work_of(fragment.bridge.tests.support.read.world(fake), chat, turn, "turn.prompt")[0], "once"))
+                }
+                fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", chat, turn, "turn.end")
+                let w = fragment.bridge.tests.support.read.world(fake)
+                let (replies, work) = (on(w, chat, "chat", turn), on(w, chat, "work", turn))
+                let step = base.must(kind_among(work, "turn.step"), "its step")
+                let end = base.must(kind_among(work, "turn.end"), "its end")
+                let words = replies[0].clone()
+                assert fragment.bridge.tests.support.read.at(words, "/body/text") == fragment.bridge.tests.support.hermes.NARRATION // {then}: the link gone from the words: {replies}
+                assert fragment.bridge.tests.support.read.at(words, "/body/attachments/0/name") == "cat.png" && js.is_true(js.at(words, "body"), "interim") // {then}: the words keep their file: {replies}
+                assert when(words) < when(step) // {then}: the words, then the step
+                let answer = base.must(seq.find(replies, { r => fragment.bridge.tests.support.read.at(r, "/body/text").starts_with("echo: [paul] narrate") }), "the answer")
+                assert !fragment.bridge.tests.support.read.has(js.at(answer, "body"), "interim") // {then}: the answer is no interim reply (it is pushed): {answer}
+                assert when(step) < when(answer) && when(answer) < when(end) // {then}: the step, the answer, the end
+                if then == "risky" {
+                    let card = base.must(kind_among(work, "turn.prompt"), "its card")
+                    assert when(step) < when(card) && when(card) < when(answer) // the card after the step, before the answer
+                } else if then == "media" {
+                    let file = base.must(seq.find(replies, { r => fragment.bridge.tests.support.read.at(r, "/body/text") == "a cat" && fragment.bridge.tests.support.read.has(js.at(r, "body"), "attachments") }), "the file sent after the answer")
+                    assert when(answer) < when(file) && when(file) < when(end) // the file after the answer
+                } else {
+                    assert replies.len() == 2 // the words and the answer: {replies}
+                }
+                assert fragment.bridge.tests.support.read.at(end, "/body/outcome") == "idle"
+            }
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// A record of a turn, in a few words.
+priv fn in_words(r: std.json.Value) -> str {
+    let b = js.at(r, "body")
+    if fragment.bridge.tests.support.read.has(b, "kind") {
+        return "${js.word(b, "kind")} ${js.word(b, "args")}".trim_end().clone()
+    }
+    let name = fragment.bridge.tests.support.read.at(b, "/attachments/0/name")
+    let file = if name == "" { "-" } else { name }
+    let how = if js.is_true(b, "interim") { "interim" } else { "said" }
+    "reply ${js.word(b, "text")} $file $how"
+}
+
+/// Goal (Alex's re-review of #584: the place the awaited words go in a
+/// turn's queue did not move when a fetched file was put before it, so the
+/// second call's words landed before the first call's step, sealing the
+/// first words without their file and not interim): two narrated calls,
+/// each's progress before its words' `send`, the first's words with a PNG
+/// served 1.5 s late, which comes in while the second's words are awaited
+/// (`pause:2400`, within `STEP_HOLD_MS`), or, the control, after they came
+/// (`pause:100`). Either way: the first words with their file, interim,
+/// its step, the second words, interim, its step, the answer, the end.
+test "a file fetched while words are awaited keeps the order" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-picture-overlap", ["juniper"])
+            let cdn = fragment.bridge.tests.support.hermes.provider(play)
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let url = "http://$cdn/slower/cat.png"
+            for pause in [2_400u64, 100] {
+                let turn = fragment.bridge.tests.support.read.asked(fake, chat, "narrate twice late words-picture:$url pause:$pause")
+                fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", chat, turn, "turn.end")
+                let w = fragment.bridge.tests.support.read.world(fake)
+                let all = on(w, chat, "chat", turn)
+                all.append_cloned(on(w, chat, "work", turn))
+                all.sort_by_key({ r => when(r) })
+                let answer = "reply echo: [paul] narrate twice late words-picture:$url pause:$pause - said"
+                let want = ["turn.start", "reply ${fragment.bridge.tests.support.hermes.NARRATION} cat.png interim", "turn.step echo 1", "reply ${fragment.bridge.tests.support.hermes.SECOND_NARRATION} - interim", "turn.step echo 2", answer, "turn.end"]
+                assert seq.map(all, { r => in_words(r) }) == want // pause {pause}
+            }
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal (Alex's review of #584: narration spent the replies a turn may post,
+/// and the answer was dropped): a turn that narrates more tool calls than
+/// `REPLIES_PER_TURN_MAX` posts every call's words, and then its answer,
+/// whole and not interim. Method: the scripted gateway's `narrate many`.
+test "many narrated calls keep the answer" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-narrate-many", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "narrate many please")
+            fragment.bridge.tests.support.read.until_work(fake, 30_000, "the turn's end", chat, turn, "turn.end")
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let n = fragment.bridge.tests.support.hermes.NARRATED_CALLS.to_u64()
+            assert fragment.bridge.tests.support.hermes.NARRATED_CALLS > fragment.bridge.limits.REPLIES_PER_TURN_MAX
+            let said = fragment.bridge.tests.support.read.replies_of(w, chat, turn)
+            assert said.len() == n + 1 // each call's words, then the answer
+            for i in 0..n {
+                assert js.word(said[i], "text") == "Checking part ${i + 1}." && js.is_true(said[i], "interim")
+            }
+            assert said[n] == reply_body("echo: [paul] narrate many please", turn, false) // the answer, whole and not interim
+            assert fragment.bridge.tests.support.read.work_of(w, chat, turn, "turn.step").len() == n
+            assert js.word(fragment.bridge.tests.support.read.work_of(w, chat, turn, "turn.end")[0], "outcome") == "idle"
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal (I3, through the relay): Hermes hears each message once across a
+/// crash of the bridge and a rollback of its state. Method: two turns, a
+/// save after the first, a kill after the second, the save put back and a
+/// new life on the same port (Hermes dials it again); a third message's
+/// end proves the older records were read again first. Hermes' own record
+/// of what it heard is the count of runs.
+test "hermes hears each message once across a rollback" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(play.stage, "127.0.0.1:0", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("relay-rollback")
+            let port = bound_port()
+            let listen = address(port)
+            let cfg = fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings())
+            let hermes = fragment.bridge.tests.support.hermes.Hermes.spawn(play, listen, "computer-test", SECRET)
+
+            let bridge = fragment.bridge.tests.support.start_killable(play.stage, cfg.clone(), relay(port, dir))
+            follows(fake, 2)
+            let t1 = fragment.bridge.tests.support.read.asked(fake, chat, "one")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "one's end", chat, t1, "turn.end")
+            let saved = fragment.bridge.tests.support.save_state(dir)
+            let t2 = fragment.bridge.tests.support.read.asked(fake, chat, "two")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "two's end", chat, t2, "turn.end")
+            bridge.kill()
+            fake.until(WAIT, "its sockets closed", { w => w.follows() == 0 })
+
+            fragment.bridge.tests.support.restore_state(dir, saved)
+            let again = fragment.bridge.tests.support.start_killable(play.stage, cfg, relay(port, dir))
+            port.close()
+            let t3 = fragment.bridge.tests.support.read.asked(fake, chat, "three")
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "three's end, Hermes dialing the new life", chat, t3, "turn.end")
+            assert seq.map(heard_by(hermes), { e => js.word(e, "message_id") }) == [t1, t2, t3] // each message once
+            assert hermes.with({ mut s => s.dials }) >= 2 // it dialed the new life
+            assert fragment.bridge.tests.support.read.replies(fragment.bridge.tests.support.read.world(fake), chat).len() == 3 // one reply each
+            done(move fake, move again, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Invalid: a dial with another secret is closed 4401 `unauthorized`, and
+/// no message reaches it.
+test "a wrong token is refused" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(play.stage, "127.0.0.1:0", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("relay-refused")
+            let port = bound_port()
+            let listen = address(port)
+            let bridge = fragment.bridge.tests.support.start(play.stage, fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings()), relay(port, dir))
+            port.close()
+            let impostor = fragment.bridge.tests.support.hermes.Hermes.spawn(play, listen, "computer-test", "not-the-secret-not-the-secret-00")
+            follows(fake, 2)
+            let _ = fragment.bridge.tests.support.read.asked(fake, chat, "hi")
+            let _ = task.sleep(os.ms(800))
+            let closes: Vec<u16> = impostor.with({ mut s => s.closes.clone() })
+            assert closes.contains(4401)
+            assert heard_by(impostor).is_empty()
+            done(move fake, move bridge, move impostor)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// The owner's command of the menu.
+priv fn command(name: str, args: Option<str>) -> std.json.Value {
+    let o = js.obj([("kind", js.text("command")), ("command", js.text(name))])
+    if args is .Some(a) {
+        js.put(mut o, "args", js.text(a))
+    }
+    o
+}
+
+/// What Hermes heard in these words.
+priv fn heard_text(hermes: fragment.bridge.tests.support.hermes.Hermes, text: str) -> Option<std.json.Value> {
+    seq.find(heard_by(hermes), { e => js.word(e, "text") == text })
+}
+
+/// Goal: the owner's command of the menu (relay/menu.rs) reaches Hermes as
+/// it is (`/usage`), a turn of its own, where the same words as a message
+/// are kept from reading as one; `/steer` and `/btw` go beside the running
+/// turn at once, and what answers them (the steer's word, the side
+/// question's start and its answer, which answers nothing) is each a
+/// message of its own, never the running turn's reply or step; a message
+/// quoting the agent's reply carries Hermes' quoted reply, its text read
+/// from the chat. Invalid: a command off the menu (`/update`) never
+/// reaches Hermes.
+test "commands said as they are" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "relay-commands", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            follows(fake, 2)
+
+            let tu = fragment.bridge.tests.support.read.turn_of(chat, fragment.bridge.tests.support.read.paul(fake, chat, command("usage", .None)))
+            fake.until(WAIT, "the command's reply", { w => answer_to(w, chat, tu).is_some() })
+            assert heard_text(hermes, "/usage").map({ move e => js.word(e, "message_id") }) == .Some(tu.clone()) // said as it is, its turn's message
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, command("update", .None))
+            let tt = fragment.bridge.tests.support.read.asked(fake, chat, "/usage")
+            fake.until(WAIT, "the typed one's reply", { w => answer_to(w, chat, tt).is_some() })
+            assert heard_text(hermes, "\u{200b}/usage").is_some() // a message's leading slash is kept from reading as a command
+            assert !heard_by(hermes).any({ e => js.word(e, "text").contains("/update") }) // off the menu, never said
+
+            // a quote of the agent's reply
+            let answered = fragment.bridge.tests.support.read.seq_of(on(fragment.bridge.tests.support.read.world(fake), chat, "chat", tu)[0])
+            let quote = fragment.bridge.tests.support.read.words("about that")
+            js.put(mut quote, "reply_to", js.of(answered))
+            let tq = fragment.bridge.tests.support.read.turn_of(chat, fragment.bridge.tests.support.read.paul(fake, chat, quote))
+            fake.until(WAIT, "the quoting message's reply", { w => answer_to(w, chat, tq).is_some() })
+            let q = base.must(heard_text(hermes, "about that"), "heard")
+            assert js.word(q, "reply_to_message_id") == fragment.bridge.records.turn_id("juniper--k3x9", chat, "chat", answered)
+            assert js.at(q, "reply_to") == js.obj([("text", js.text("echo: [paul] /usage")), ("is_own", js.yes(true))])
+
+            // beside a running turn
+            hermes.with({ mut s => s.turn_ms = 300 })
+            let ts = fragment.bridge.tests.support.read.asked(fake, chat, "slow please")
+            fake.until(WAIT, "the slow turn's drafts", { w => drafted(w, ts) })
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, command("steer", .Some("use blue")))
+            let _ = fragment.bridge.tests.support.read.paul(fake, chat, command("btw", .Some("which file?")))
+            fake.until(WAIT, "the side question's answer", { w => seq.keep(fragment.bridge.tests.support.read.replies(w, chat), { r => js.word(r, "text").starts_with("💬 /btw:") }).len() > 0 })
+            fake.until(20_000, "the slow turn's reply", { w => answer_to(w, chat, ts).is_some() })
+            let steered: Vec<str> = hermes.with({ mut s => s.steered.clone() })
+            assert steered == ["use blue"]
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let said = seq.keep(fragment.bridge.tests.support.read.replies(w, chat), { r => js.word(r, "text").starts_with("⏩") || js.word(r, "text").starts_with("💬") })
+            assert said.len() == 3 // the steer's word, the side question's start and its answer: {said}
+            assert said.all({ r => js.word(r, "turn") != ts }) // each a message of its own, never the running turn's: {said}
+            assert fragment.bridge.tests.support.read.work_of(w, chat, ts, "turn.step").is_empty() // nor its steps
+            assert answer_to(w, chat, ts) == .Some("echo: [paul] slow please")
+            assert w.bodies(chat, "work", "turn.start").len() == 4 // usage, the typed one, the quote, the slow one: the steer and the side question are no turns
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal: a tool call's end and the words said before the call come on two
+/// sockets, with no order between them, and the turn still says which of
+/// its words are its answer. An end that comes first, before even a draft
+/// of those words, makes neither them the answer nor a lone answer interim;
+/// the answer streaming while another call ends leaves them interim (the
+/// review of #664: they were posted as the answer); and past the 200 steps
+/// a turn posts, each call still makes the words before it interim (the
+/// review: they were posted as answers, and 64 of them cost the turn its
+/// answer). Method: the scripted gateway's `observed boundary` turns.
+test "words and steps out of order keep the answer" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "observer-boundary", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            fake.until(WAIT, "chat followed", { w => w.follows() >= 2 })
+            let narrated = [(fragment.bridge.tests.support.hermes.NARRATION, true), (fragment.bridge.tests.support.hermes.SECOND_NARRATION, true)]
+            // each turn's replies, whether each is interim, and how many steps it posts
+            let steps_max = fragment.bridge.limits.STEPS_PER_TURN_MAX.to_u64()
+            for (text, before, steps) in [("observed boundary", 0u64, 1u64), ("observed boundary with words", 1, 1), ("observed boundary with words streamed", 1, 2), ("observed boundary many", 2, steps_max)] {
+                let want = seq.joined(narrated[..before], [("the final answer", false)])
+                let turn = fragment.bridge.tests.support.read.asked(fake, chat, text)
+                fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", chat, turn, "turn.end")
+                let w = fragment.bridge.tests.support.read.world(fake)
+                let got = seq.map(fragment.bridge.tests.support.read.replies_of(w, chat, turn), { r => (js.word(r, "text"), js.is_true(r, "interim")) })
+                assert got == want // {text}
+                assert fragment.bridge.tests.support.read.work_of(w, chat, turn, "turn.step").len() == steps // {text}
+            }
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal: Hermes' progress text is no step, sent and edited as it is, when
+/// no call's end is observed (a hard cut: nothing reads it).
+test "progress without observations is no step" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "no-progress-parser", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            fake.until(WAIT, "chat followed", { w => w.follows() >= 2 })
+            let _ = fragment.bridge.tests.support.read.asked(fake, chat, "use a tool without observations")
+            fake.until(WAIT, "turn ended", { w => !w.bodies(chat, "work", "turn.end").is_empty() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert w.bodies(chat, "work", "turn.step").is_empty()
+            assert fragment.bridge.tests.support.read.replies(w, chat).len() == 1
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// A clarify answered (by a voice memo, or in words), then the model's next
+/// response a tool call alone (its intent, `Called`, on the activity
+/// socket), then a Stop while the tool runs: what Hermes heard. A voice
+/// answer's question is open until the turn goes on (`Inflight::hearing`),
+/// and a call is the turn going on, so the Stop says no `skip` to a clarify
+/// no longer waiting (Hermes would take it as a message: the council on
+/// this change, 2026-11-17).
+priv fn stop_while_a_call_runs_after_an_answer(play: fragment.bridge.tests.support.hermes.Play, answer_by_voice: bool) -> Vec<std.json.Value> needs { bridge.All } {
+    let (fake, bridge, hermes, _) = move setup(play, if answer_by_voice { "relay-call-voice" } else { "relay-call-words" }, ["juniper"])
+    let chat = fake.chat("talk", ["juniper"])
+    let bytes = b"RIFF a voice memo saying blue"
+    let sha = fragment.bridge.tests.support.read.blob(fake, chat, "audio/wav", bytes)
+    follows(fake, 2)
+    let turn = fragment.bridge.tests.support.read.asked(fake, chat, "clarify a color then call")
+    fragment.bridge.tests.support.read.until_work(fake, WAIT, "the clarify's card", chat, turn, "turn.prompt")
+    let p = fragment.bridge.tests.support.read.work_of(fragment.bridge.tests.support.read.world(fake), chat, turn, "turn.prompt")[0].clone()
+    let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.pressed(p, "other"))
+    fragment.bridge.tests.support.read.until_work(fake, WAIT, "the chat told whose answer it waits for", chat, turn, "turn.asked")
+    if answer_by_voice {
+        let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.with_files(.None, [fragment.bridge.tests.support.read.attached(sha, bytes.len(), "audio/wav", "voice-memo.wav")]))
+    } else {
+        let _ = fragment.bridge.tests.support.read.asked(fake, chat, "blue")
+    }
+    fragment.bridge.tests.support.read.until_work(fake, WAIT, "the call's intent posted", chat, turn, "turn.call")
+    let _ = fragment.bridge.tests.support.read.paul(fake, chat, fragment.bridge.tests.support.read.stop(turn))
+    fragment.bridge.tests.support.read.until_work(fake, WAIT, "the turn's end", chat, turn, "turn.end")
+    let _ = task.sleep(os.ms(500))
+    let heard = heard_by(hermes)
+    done(move fake, move bridge, move hermes)
+    heard
+}
+
+/// Goal: a Stop while a tool runs after a written answer says no `skip`.
+test "a stop after a written answer and a call says no skip" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let heard = seq.map(stop_while_a_call_runs_after_an_answer(play, false), { e => js.word(e, "text") })
+            assert !heard.is_empty() && !heard.contains(fragment.bridge.runtime.relay.wire.STOP_WORDS) // no stray skip: {heard}
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal: as after a written answer, after a voice answer Hermes heard.
+test "a stop after a voice answer and a call says no skip" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let heard = seq.map(stop_while_a_call_runs_after_an_answer(play, true), { e => js.word(e, "text") })
+            assert !heard.is_empty() && !heard.contains(fragment.bridge.runtime.relay.wire.STOP_WORDS) // a stray `skip` reached Hermes after its clarify was answered: {heard}
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal: what Hermes sends from a room's conversation once its turn is
+/// done (a background file) is a reply in that room, as its turn's were,
+/// so the door routes it there and no other conversation quotes it.
+test "a rooms background file is a reply in that room" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let (fake, bridge, hermes, _) = move setup(play, "room-background-file", ["juniper"])
+            let chat = fake.connector("slack", "juniper", .Some("slack"))
+            follows(fake, 2)
+            let said = fake.say_as_door(chat, "npub1slack", fragment.bridge.tests.support.read.json(r#"{
+                "text": "send media outside turn", "to": ["npub1juniper"],
+                "heard": { "via": "slack", "from": "U123", "name": "Maple" },
+                "room": { "id": "D0001", "name": "DM" }
+            }"#))
+            let parent = fragment.bridge.tests.support.read.turn_of(chat, said)
+            fragment.bridge.tests.support.read.until_work(fake, WAIT, "the room's turn to end", chat, parent, "turn.end")
+            fake.until(WAIT, "the room's background file", { w => !with_files(w, chat).is_empty() })
+            let r = with_files(fragment.bridge.tests.support.read.world(fake), chat)[0].clone()
+            assert js.word(r, "room") == "D0001" // a background file stays in its room: {r}
+            done(move fake, move bridge, move hermes)
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}

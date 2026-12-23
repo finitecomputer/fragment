@@ -1,0 +1,386 @@
+/// `cargo xtask check`'s eval pass: no runtime code runs a string as
+/// script. "A check would be good so eval doesn't land in our runtime code"
+/// (Paul, 2026-10-20). Today none does: the preview cards drive Chrome over
+/// DevTools only to open, size and capture a page (cell/src/card.rs), and the
+/// platform's pages and a fragment's Worker run only the code deployed with
+/// them. The e2e evaluates in Chrome freely (crates/e2e/src/browser.rs); it is
+/// not runtime code.
+///
+/// Which files: runtime code is what ships or runs for people (`RUNTIME`: the
+/// cell, the templates, the computer images, the CLI, and the crates the cell
+/// and the CLI are built of), each file there git tracks or would add, less
+/// tests (a `tests` directory), `js_syntax::VENDORED` and prose. Each is read
+/// as its language reads it (`Lang`): Rust, JavaScript, a page's inline
+/// scripts, or a `#`-commented script (Python, shell, a Dockerfile). Every
+/// other directory is in `NOT_RUNTIME`, with why; a tracked file in neither
+/// fails the check, so a new crate or directory is placed before its code can
+/// go unread.
+///
+/// What is refused (`REFUSED`), each found where its language has code, never
+/// in a comment (so one may say what the rule is), and in a string only where
+/// a string is the danger:
+/// - DevTools: `Runtime.evaluate`, `Runtime.callFunctionOn`,
+///   `Runtime.compileScript`, `Page.addScriptToEvaluateOnNewDocument`, and any
+///   method of the `Debugger.` domain, in code and strings alike (a method is a
+///   string on the wire) and in every language. The middle three by their
+///   method's own name, so one whose domain is joined on at run time
+///   (`format!("{domain}.callFunctionOn")`) is found too; `evaluate` alone is
+///   too common a word, so `Runtime.evaluate` is found whole.
+/// - A page driver's evaluators, called as a method: Puppeteer's and
+///   Playwright's `.evaluate(`, `.evaluateHandle(`, `.evaluateOnNewDocument(`,
+///   `.addInitScript(`, `.$eval(` and `.$$eval(` (Browser Rendering offers a
+///   Worker either), and chromiumoxide's and headless_chrome's `.evaluate(`: a
+///   driver names no DevTools method in our source. XPath's
+///   `document.evaluate(` is found too.
+/// - JavaScript's own, in its code: the identifier `eval`, wherever it stands
+///   (a module is strict, so `eval` is the global's or a property's name:
+///   `(0, eval)(s)` and `globalThis.eval(s)` are found, not only `eval(s)`);
+///   `Function` called, with `new` or without (only called: `instanceof
+///   Function` and `Function.prototype` are ordinary code); `setTimeout` or
+///   `setInterval` whose first argument is a string literal; `import(` of
+///   anything but one string literal, and of a `data:` or `blob:` one (code
+///   from a string, by its URL); and a string that is `eval` or `Function`
+///   alone, the name to reach one by (`globalThis["eval"]`).
+/// - The JavaScript a Rust string carries (the cell's pages and their scripts
+///   are Rust strings: cell/src/share.rs, cell/src/auth.rs): each string's
+///   value, read as JavaScript under the same rules; and js_sys's evaluators
+///   in Rust code, `eval(` and `Function::new_no_args` or `new_with_args`.
+///
+/// What a text scan cannot see, and review must: a timer handed a variable
+/// that holds a string; a name made at run time (`globalThis[name]`, a method
+/// named apart from its domain's `Runtime`); a constructor reached through
+/// another (`(async () => {}).constructor`); a `Worker` or `importScripts` of
+/// a `blob:` URL; a `<script>` or an event handler a page makes
+/// (html_sinks.rs refuses those); and what this repo does not write: Hermes'
+/// own browser tool (browser_exec) drives a browser on a computer, as
+/// Hermes' code.
+///
+/// An exception is a place that must run a string as script: `ALLOWED`, each
+/// with why, empty today. Like html_sinks' list, an entry that no longer
+/// matches fails the check, so a stale one never waves a new use through.
+namespace fragment.xtask.eval_sinks
+
+/// Where runtime code is: what ships or runs for people.
+pub const RUNTIME: [(str, str); 12] = [
+    ("ios/", "the native iOS client (its Tests and UITests are tests)"),
+    ("cell/", "the Worker: its Rust, entry.mjs and the platform's JavaScript, and the shell"),
+    ("templates/", "the templates' apps, sites and skills, which fragments and computers run"),
+    ("images/", "the computer images: the bridge, Hermes' boot, plugins and hooks, the screen pages"),
+    ("cli/", "the CLI"),
+    ("crates/core/", "the cell's pure logic"),
+    ("crates/finite-agent/", "the platform's agent runtime, in FiniteAgent's Wasm module"),
+    ("crates/proto/", "the wire types"),
+    ("crates/templates/", "the release's files, embedded in the cell and the CLI"),
+    ("crates/nip98/", "NIP-98 signatures, the cell's and the CLI's"),
+    ("crates/identity-door/", "the identity door: a self-hosted box's sign-in service"),
+    ("crates/box/", "a self-hosted box: its release, config and stack"),
+]
+
+/// The repo's other directories, each with why its code is not runtime code.
+pub const NOT_RUNTIME: [(str, str); 9] = [
+    ("bench/", "benchmarks, run by hand on a machine of one's own"),
+    ("crates/e2e/", "the e2e, which drives Chrome by Runtime.evaluate (crates/e2e/src/browser.rs)"),
+    ("crates/fakes/", "the vendors' fakes, for dev and the e2e"),
+    ("crates/devstack/", "the dev stack, for dev and the e2e"),
+    ("xtask/", "the repo's tooling"),
+    ("docs/", "prose"),
+    ("deploy/", "a deployment's example config"),
+    (".github/", "CI's workflows"),
+    (".cargo/", "cargo's config"),
+]
+
+/// What runs a string as script, each with what it does: the name a failure
+/// reports, and an `ALLOWED` entry names.
+pub const REFUSED: [(str, str); 19] = [
+    ("evaluateJavaScript", "WKWebView: runs a JavaScript string in a page"),
+    ("callAsyncJavaScript", "WKWebView: runs a JavaScript function body from a string"),
+    ("Runtime.evaluate", "DevTools: runs a string as script in a page"),
+    ("callFunctionOn", "DevTools' Runtime.callFunctionOn: runs a function's source in a page"),
+    ("compileScript", "DevTools' Runtime.compileScript: compiles a string as script, for Runtime.runScript"),
+    ("addScriptToEvaluateOnNewDocument", "DevTools' Page.addScriptToEvaluateOnNewDocument: runs a string in each document a page opens"),
+    ("Debugger.", "DevTools' Debugger domain: evaluates on a paused frame, rewrites a script's source"),
+    (".evaluate(", "a page driver's (Puppeteer, Playwright, chromiumoxide, headless_chrome): runs a function's source or a string in a page"),
+    (".evaluateHandle(", "Puppeteer's and Playwright's: runs a function's source in a page"),
+    (".evaluateOnNewDocument(", "Puppeteer's: runs a function's source in each document a page opens"),
+    (".addInitScript(", "Playwright's: runs a function's source or a string in each document a page opens"),
+    (".$$eval(", "Puppeteer's and Playwright's: runs a function's source on a page's element"),
+    (".$$$$eval(", "Puppeteer's and Playwright's: runs a function's source on a page's elements"),
+    ("eval", "runs a string as code"),
+    ("Function(", "makes a function of a string"),
+    ("setTimeout", "runs its string first argument as code"),
+    ("setInterval", "runs its string first argument as code"),
+    ("import(", "loads a module by a URL made at run time, or a data: or blob: URL's (code from a string)"),
+    ("js_sys::Function", "Function::new_no_args and new_with_args make a function of a string"),
+]
+
+/// The DevTools names, found in code and strings.
+priv const DEVTOOLS: [str; 5] = ["Runtime.evaluate", "callFunctionOn", "compileScript", "addScriptToEvaluateOnNewDocument", "Debugger."]
+/// A page driver's evaluators, found as a method called in code.
+priv const DRIVERS: [str; 6] = [".evaluate(", ".evaluateHandle(", ".evaluateOnNewDocument(", ".addInitScript(", ".$$eval(", ".$$$$eval("]
+
+/// The places that must, each `(path, name, why)`.
+pub const ALLOWED: [(str, str, str); 0] = []
+
+/// More files than this means the walk reached something it should not: the
+/// repo's runtime code is about 230.
+pub const FILES_MAX: u64 = 2_000
+/// The file whose DevTools calls this pass exists to hold: a walk that misses
+/// it is broken, not clean.
+priv const CARDS: str = "cell/src/card.rs"
+
+/// How a file is read.
+@derive(Copy, Eq)
+pub enum Lang {
+    Rust,
+    /// Blood, which the Rust does not read (eval_sinks_blood.blood)
+    Blood,
+    /// Swift: its strings' text as literals, each interpolation's code as code (`lex_swift`).
+    Swift,
+    JavaScript,
+    /// a page: its inline scripts, as JavaScript
+    Html,
+    /// `#` comments: Python, a shell script, a Dockerfile
+    Hash,
+}
+
+/// How a repo path is read, by its name; `None` when it holds no code.
+pub fn lang(path: str) -> Option<Lang> {
+    let name = base.last_part(path, "/")
+    let ext = base.rsplit_once(name, ".").map({ move pair => pair.1.clone() }) ?? ""
+    match ext {
+        "rs" => .Some(Lang.Rust),
+        "blood" => .Some(Lang.Blood),
+        "swift" => .Some(Lang.Swift),
+        // TypeScript is JavaScript with types, read the same way
+        "js" | "mjs" | "cjs" | "ts" => .Some(Lang.JavaScript),
+        "html" => .Some(Lang.Html),
+        "py" | "sh" => .Some(Lang.Hash),
+        _ if name == "Dockerfile" => .Some(Lang.Hash),
+        _ => .None,
+    }
+}
+
+/// A runtime file, read.
+pub struct File {
+    pub path: str,
+    pub lang: Lang,
+    pub text: str,
+}
+
+/// A refused use found: where, and which.
+@derive(Eq, Ord)
+pub struct Hit {
+    pub path: str,
+    pub line: u64,
+    pub name: str,
+}
+
+/// The repo's runtime code, read: each tracked file placed first
+/// (`placed`), then what `select` takes of what git tracks or would add.
+pub fn sources(root: str) -> Vec<File> needs { task.All } fails { base.Oops } {
+    placed(fragment.xtask.js_syntax.tracked(root)?)?
+    let out: Vec<File> = []
+    for (path, lang) in select(fragment.xtask.js_syntax.listed(root)?.list())? {
+        let text = sh.read_text(paths.join(root, path)) catch { e => fail base.within(e, "read $path") }
+        out.push(File { path: path.clone(), lang, text })
+    }
+    out
+}
+
+/// Fails on a tracked file in a directory neither `RUNTIME` nor
+/// `NOT_RUNTIME` names (a file at the top is config or prose), and on an
+/// entry of either that names no tracked file.
+pub fn placed(tracked: sorted.Set<str>) fails { base.Oops } {
+    let tracked = tracked.list()
+    let lists = seq.joined(seq.joined(RUNTIME, NOT_RUNTIME), blood_lists(tracked))
+    let unplaced: Vec<str> = tracked.filter({ p => p.contains("/") && !lists.any({ pair => p.starts_with(pair.0) }) })
+    if !(unplaced.is_empty()) { fail base.oops("tracked files in a directory xtask/src/eval_sinks.rs does not place: name it in RUNTIME (shipped or run for people, so read) or NOT_RUNTIME (with why not):\n${std.text.join(unplaced, "\n")}") }
+    for (dir, why) in lists {
+        if !(tracked.any({ p => p.starts_with(dir) })) { fail base.oops("eval_sinks names $dir ($why), and git tracks nothing there: remove or move the entry") }
+    }
+
+}
+
+/// The runtime code among `paths`, sorted as they come, with how each is
+/// read: under `RUNTIME`, in no `tests` directory, not vendored, and code.
+pub fn select(paths: [str]) -> Vec<(str, Lang)> fails { base.Oops } {
+    let found = []
+    for path in paths {
+        let runtime = seq.find(RUNTIME, { pair => path.starts_with(pair.0) }).is_some() || blood_runtime(path)
+        let tests = path.split("/").any({ c => c == "tests" || c == "Tests" || c == "UITests" })
+        if !runtime || tests || fragment.xtask.js_syntax.vendored(path) { continue }
+        let lang = lang(path) ?? continue
+        found.push((path.clone(), lang))
+        if !(found.len() <= FILES_MAX) { fail base.oops("more than $FILES_MAX runtime files to read: is node_modules or target no longer ignored?") }
+    }
+    if !(found.any({ pair => let (p, _) = pair; p == CARDS })) { fail base.oops("the walk did not find $CARDS: it is broken") }
+    found
+}
+
+/// Every refused use in `file`, by line, each once.
+pub fn hits(file: File) -> Vec<Hit> {
+    let b = std.bytes.of_str(file.text)
+    let at: Vec<(u64, str)> = []
+    match file.lang {
+        .JavaScript => {
+            let parts = lex_js(b)
+            devtools(b, parts, mut at)
+            drivers(b, parts, mut at)
+            javascript(b, parts, mut at)
+        }
+        .Html => {
+            for script in scripts(b) {
+                let s = b[script.start..script.end]
+                let parts = lex_js(s)
+                let found: Vec<(u64, str)> = []
+                devtools(s, parts, mut found)
+                drivers(s, parts, mut found)
+                javascript(s, parts, mut found)
+                for (i, name) in found { at.push((script.start + i, name.clone())) }
+            }
+        }
+        .Hash => {
+            let parts = lex_hash(b)
+            devtools(b, parts, mut at)
+            drivers(b, parts, mut at)
+        }
+        .Swift => {
+            let parts = lex_swift(b)
+            devtools(b, parts, mut at)
+            drivers(b, parts, mut at)
+            for word in ["evaluateJavaScript", "callAsyncJavaScript"] {
+                called(b, parts, word, word, mut at)
+            }
+        }
+        .Rust => {
+            let parts = lex_rust(b)
+            devtools(b, parts, mut at)
+            drivers(b, parts, mut at)
+            for (word, name) in [("eval", "eval"), ("new_no_args", "js_sys::Function"), ("new_with_args", "js_sys::Function")] {
+                called(b, parts, word, name, mut at)
+            }
+            // the JavaScript each string carries (a page's scripts, when it
+            // holds a page), found at its byte in the file
+            for run in literals(parts) {
+                let (value, from) = rust_string(b, run) ?? continue
+                carried(value, from, mut at)
+            }
+        }
+        .Blood => blood_hits(b, mut at),
+    }
+    let lines: sorted.Set<(u64, str)> = sorted.Set.of(at.map({ pair => (line_of(b, pair.0), pair.1.clone()) }))
+    lines.list().map({ pair => Hit { path: file.path.clone(), line: pair.0, name: pair.1.clone() } })
+}
+
+/// The refused uses in the JavaScript a string's `value` carries, each at
+/// the byte of the file it comes `from`.
+priv fn carried(value: [u8], from: [u64], mut at: Vec<(u64, str)>) {
+    let whole = Span { start: 0, end: value.len }
+    let pieces = if find(lowered(value), 0, b"<script").is_some() { scripts(value) } else { [whole].to_vec() }
+    for piece in pieces {
+        let s = value[piece.start..piece.end]
+        let parts = lex_js(s)
+        let found: Vec<(u64, str)> = []
+        drivers(s, parts, mut found)
+        javascript(s, parts, mut found)
+        for (i, name) in found { at.push((from[piece.start + i], name.clone())) }
+    }
+}
+
+/// Fails on every refused use `allowed` does not name, and on an `allowed`
+/// entry that names nothing found.
+pub fn check(files: [File], allowed: [(str, str, str)]) fails { base.Oops } {
+    let used = seq.repeat(false, allowed.len())
+    let refused: Vec<Hit> = []
+    for file in files {
+        for hit in hits(file) {
+            match allowed.find_index({ a => a.0 == hit.path && a.1 == hit.name }) {
+                .Some(i) => { used[i] = true },
+                .None => refused.push(hit.clone()),
+            }
+        }
+    }
+    let listed: Vec<str> = refused.map({ h => "${h.path}:${h.line}: ${h.name} (${why(h.name)})" })
+    if !(listed.is_empty()) { fail base.oops("runtime code runs a string as script (xtask/src/eval_sinks.rs), ${listed.len()} place(s): \"a check would be good so eval doesn't land in our runtime code\" (Paul, 2026-10-20), so do without it, or name the place in eval_sinks::ALLOWED with why it must:\n${std.text.join(listed, "\n")}") }
+    for i in 0..allowed.len() {
+        let (path, name, why) = allowed[i]
+        if !(used[i]) { fail base.oops("eval_sinks::ALLOWED names $name in $path ($why), and it is not there: remove the entry") }
+    }
+
+}
+
+/// What the refused `name` does.
+priv fn why(name: str) -> str {
+    seq.find(REFUSED, { pair => pair.0 == name }).map({ move pair => pair.1.clone() }) ?? ""
+}
+
+// --- the rules, each over a source's bytes and what each byte is, adding (offset, name)
+
+/// Each `word` of code that a `(` follows, reported as `name`.
+priv fn called(b: [u8], parts: [Part], word: str, name: str, mut out: Vec<(u64, str)>) {
+    for i in words(b, parts, word, code) {
+        if call_args(b, parts, i + word.len()).is_some() { out.push((i, name.clone())) }
+    }
+}
+
+priv fn code(p: Part) -> bool {
+    p == Part.Code
+}
+
+/// Code or a string: what is not a comment.
+priv fn said(p: Part) -> bool {
+    p != Part.Comment
+}
+
+/// The DevTools names, in code and strings: a method is a string on the wire.
+priv fn devtools(b: [u8], parts: [Part], mut out: Vec<(u64, str)>) {
+    for name in DEVTOOLS {
+        for i in words(b, parts, name, said) {
+            // `Debugger.` is a domain: a method's name follows
+            let end = i + name.len()
+            if !name.ends_with(".") || (end < b.len && is_ident(b[end])) { out.push((i, name.clone())) }
+        }
+    }
+}
+
+/// A page driver's evaluators, each a method called in code.
+priv fn drivers(b: [u8], parts: [Part], mut out: Vec<(u64, str)>) {
+    for name in DRIVERS {
+        called(b, parts, base.trim_end(name, "("), name, mut out)
+    }
+}
+
+/// JavaScript's own ways to run a string, in its code.
+priv fn javascript(b: [u8], parts: [Part], mut out: Vec<(u64, str)>) {
+    for i in words(b, parts, "eval", code) { out.push((i, "eval")) }
+    called(b, parts, "Function", "Function(", mut out)
+    for timer in ["setTimeout", "setInterval"] {
+        for i in words(b, parts, timer, code) {
+            let string_first = call_args(b, parts, i + timer.len()) is .Some(p) && string_at(b, parts, p).is_some()
+            if string_first { out.push((i, timer.clone())) }
+        }
+    }
+    for i in words(b, parts, "import", code) {
+        // `x.import(` is a method's; `import x from`, `import.meta` take no `(`
+        let p = call_args(b, parts, i + "import".len()) ?? continue
+        if before(b, parts, i) == .Some('.') { continue }
+        if !fixed(b, parts, p) { out.push((i, "import(")) }
+    }
+    // a name to reach one by: `globalThis["eval"]`
+    for run in literals(parts) {
+        if !is_quote(b[run.start]) { continue }
+        let name = sh.text(string_body(b, run))
+        if name == "eval" { out.push((run.start, "eval")) }
+        if name == "Function" { out.push((run.start, "Function(")) }
+    }
+}
+
+/// Whether `import(`'s first argument, at `p`, is one string literal, and no
+/// `data:` or `blob:` one.
+priv fn fixed(b: [u8], parts: [Part], p: u64) -> bool {
+    let s = string_at(b, parts, p) ?? return false
+    let after = skip_space(b, parts, s.end)
+    let alone = after < b.len && (b[after] == ')' || b[after] == ',')
+    let url = std.text.ascii_lower_str(sh.text(string_body(b, s)))
+    alone && !url.starts_with("data:") && !url.starts_with("blob:")
+}

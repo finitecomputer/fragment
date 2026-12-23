@@ -1,0 +1,433 @@
+/// One ask (FIN-615; docs/api.md, "One ask"): where a call needs someone's
+/// yes, the platform asks them on one card, in the chat it was asked in
+/// (`fragment_core::permit::Ask`), and the call is refused, saying so.
+///
+/// - An agent's dangerous action asks its fragment's owner to confirm it,
+///   each time, and nothing is kept: their Confirm is their own request,
+///   from the shell, in person (`confirm_first`).
+/// - Someone else's ask that needs what its place doesn't lend asks the
+///   agent's owner (`refused`, from the swap): Allow once lends it to the
+///   asker's next request there, Always here is the place's lend, and No
+///   writes nothing.
+///
+/// The asker asks again once it is answered: an answer resumes nothing and
+/// starts no turn (`permit::ask_answer`; the debt ledger, "A card's answer
+/// resumes nothing").
+///
+/// Three objects take part. The agent's fragment finds where to ask
+/// (`ask_for`): the chat its asker's newest turn runs in, else, where whom
+/// it asks is not in that chat, their own newest chat with the agent, so a
+/// card never lands where its answerer can't see it. That chat posts the
+/// card (`post_ask`: `kind: "ask"` on `work`, the platform's own record)
+/// and takes its answer (`ask_answered`). A lend's place keeps what the answer
+/// lends (`lend_answer`): an Allow once, by its card, is bound to the asker's
+/// first words there after it as they are posted (`bind_lent_once`), and lent
+/// to that request alone (`lent_once`), whatever retention later drops.
+namespace fragment.cell.owner_ask
+
+/// The channel a chat's cards are on: its agents' progress.
+priv const WORK: str = "work"
+/// The channel a chat's people say things on: an asker's requests.
+priv const CHAT: str = "chat"
+
+/// The refusal a call that asked gets: whom it asked, and that its asker
+/// asks again once they answer; with no chat to ask in, why not (a lend's
+/// as before the ask, `unasked`). Asked on `agent`'s behalf (its fragment's
+/// name), by `asker` (none: a lend's, read from its open turns), of `asks`
+/// (`owner`: the agent's own owner). It names whom it asked by what they
+/// are to the agent, never their email: an agent passes its refusals on,
+/// to people who may not see it.
+pub fn refused(env: worker.Env, agent: str, asker: Option<str>, whom_asked: (str, bool), card: fragment.cell.fragment.calls.Card, unasked: str) -> fragment.cell.error.CellError needs { worker.Host } {
+    let owner = whom_asked.1
+    let confirm = fragment.core.permit.Lent.of_what(card.what).is_none()
+    let asked = try fragment.cell.fragment.call<Option<str>, fragment.cell.fragment.calls.AskFor>(env, agent, fragment.cell.fragment.calls.AskFor { asker: asker.clone(), asks: whom_asked.0.clone(), card: card.clone() })
+    let whom = if owner { "your owner" } else { "the person who asked" }
+    match move asked {
+        .Ok(.Some(_)) if confirm => fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "Asked $whom to confirm it, on a card in the chat."),
+        .Ok(.Some(_)) => fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "Asked $whom, on a card in the chat. Ask again once they answer."),
+        .Ok(.None) if confirm => fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, no_chat(whom)),
+        .Ok(.None) => fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, unasked),
+        .Err(e) => e.clone(),
+    }
+}
+
+/// The card of a lend's ask: where it is kept, its ask finds (`ask_for`).
+pub fn lend_card(ask: fragment.core.permit.Ask) -> fragment.cell.fragment.calls.Card {
+    fragment.cell.fragment.calls.Card { what: "${ask.what()}", fragment: "", key: .None, title: .None, micros: .None }
+}
+
+/// The fragment last talked in; of two as new, the last (`max_by_key`).
+priv fn newest_of(own: [fragment.proto.ListedFragment]) -> Option<fragment.proto.ListedFragment> {
+    let at = Option<u64>.None
+    for i in 0..own.len() {
+        let newest = at is .None || (at is .Some(j) && (own[i].preview_at ?? 0) >= (own[j].preview_at ?? 0))
+        if newest { at = .Some(i) }
+    }
+    at.map({ move i => own[i].clone() })
+}
+
+/// A confirm's refusal where no chat has its asker's turn open.
+priv fn no_chat(whom: str) -> str {
+    "This needs $whom to confirm it in a chat: ask there."
+}
+
+/// A turn of the agent's a place opened, as `ask_for` reads one.
+@derive(std.Json, shape.Serde)
+priv struct OpenTurn {
+    priv turn: str,
+    priv place: str,
+    priv asker: str,
+    priv mandate: Option<str>,
+}
+
+/// A card of the platform's here, as `ask_answered` reads it.
+@derive(std.Json, shape.Serde)
+pub struct Asked {
+    priv seq: i64,
+    priv agent: str,
+    priv asker: str,
+    priv what: str,
+    priv about: str,
+    priv key: Option<str>,
+    priv until: i64,
+    priv answer: Option<str>,
+    priv done: Option<i64>,
+}
+
+/// What it asks (`permit::Ask::what`).
+pub fn Asked.what(me: Asked) -> str {
+    me.what.clone()
+}
+
+/// Whether it was answered `answer` (a retry of that answer).
+pub fn Asked.answered_as(me: Asked, answer: fragment.core.permit.Answer) -> bool {
+    me.answer == .Some(answer.as_str())
+}
+
+/// What is dangerous here (`Danger`; `micros`, a cap's), asked by an
+/// agent for someone: a confirm card for this fragment's owner
+/// (`decide`'s rule 8), and the call refused, saying so. Anything else
+/// goes on to its route's own `require`.
+pub fn fragment.cell.fragment.FragmentCell.confirm_first(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, danger: fragment.core.permit.Danger, micros: Option<i64>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // only an agent acting for someone asks (a person's is their own)
+    let .Some(signed) = caller.signed.clone().filter({ s => s.acting_for.is_some() }) else { return }
+    // a fragment not made (or gone) is 404, as its route's `require` says
+    let facts = fragment.core.permit.Facts { visibility: me.facts()?.visibility, standing: me.standing(caller, false)?, action: fragment.core.permit.Action.Dangerous(danger) }
+    let .Ask(ask) = fragment.core.permit.decide(facts) else { return }
+    let .Confirm { of, .. } = ask else { return }
+    let asks = match of {
+        .Asker => signed.acting_for.clone(),
+        .AgentsOwner => signed.identity.owner.clone(),
+    }
+    let asks = base.must(asks, "decide asks whom the request names")
+    let owner = (signed.identity.owner is .Some(o) && fragment.core.permit.owner_is(asks, o))
+    // where its turns are kept: the agent fragment it was made from
+    let profiles = fragment.cell.ask_registry<fragment.cell.registry.calls.ProfilesAnswer, fragment.cell.registry.calls.Profiles>(me.env, fragment.cell.registry.calls.Profiles { ids: [signed.identity.id.clone()], emails_of: [] })?
+    let .Some(agent) = profiles.profiles.get_view(signed.identity.id).and_then({ move p => p.fragment.clone() }) else {
+        // a key with no agent fragment runs no turn: no chat to ask in
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, no_chat(if owner { "your owner" } else { "the person who asked" }))
+    }
+    let title = me.meta(fragment.cell.fragment.MetaKey.Face)?.and_then({ move f => (try fragment.cell.json_text<fragment.cell.fragment.calls.Named>(f)).ok() }).and_then({ move n => n.title })
+    let card = fragment.cell.fragment.calls.Card { what: "${ask.what()}", fragment: me.name()?, key: .None, title, micros }
+    fail refused(me.env, agent, signed.acting_for, (asks, owner), card, "")
+}
+
+/// `AskFor` (an agent fragment's): where to ask, and the card posted
+/// there. The asker's turns are read newest first; a lend is asked in
+/// a place of theirs that lends it not (what each lends now, read
+/// there, taking nothing allowed once), a confirm in the newest. Answers
+/// the chat it asked in, or none: no turn of theirs is open, or no chat
+/// of whom it asks has them both.
+pub fn fragment.cell.fragment.FragmentCell.ask_for(me: fragment.cell.fragment.FragmentCell, a: fragment.cell.fragment.calls.AskFor) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.created()?
+    let now = fragment.cell.js.now_ms()
+    // the turns its places opened, open now (runs_on.rs `turns_in`): a
+    // place's word on whose ask each is, never its computer's
+    let rows: Vec<OpenTurn> = me.typed(
+        "SELECT turn, place, asker, mandate FROM turns WHERE life = ? AND until > ? ORDER BY at DESC LIMIT ?",
+        [fragment.cell.runs_on.PLACE_OPENED.bound(), .Integer(now), .Integer(fragment.proto.limits.TURNS_HELD_MAX)],
+    )?
+    let agent = me.must(fragment.cell.fragment.MetaKey.AgentIdentity)?
+    let asker = match a.asker {
+        .Some(asker) => fragment.core.npub.display(asker),
+        // a lend's: the one other person whose turns are open (more than
+        // one lends nothing of the owner's, and asks no one: `mandate::proof`)
+        .None => {
+            let owner = fragment.core.npub.display(me.must(fragment.cell.fragment.MetaKey.Owner)?)
+            let others: sorted.Set<str> = sorted.Set.of(seq.keep(rows.map({ r => fragment.core.npub.display(r.asker) }), { x => x != owner }))
+            match others.len() {
+                1 => base.must(seq.first(others.list()), "one"),
+                n => {
+                    me.event("ask.nowhere", "$n people's turns are open: none is whose ask it is", js.obj([("askers", shape.of(others)), ("what", shape.of(a.card.what))]))
+                    return .None
+                }
+            }
+        }
+    }
+    let lent = fragment.core.permit.Lent.of_what(a.card.what)
+    // a confirm names what it is about, so it is asked only where the
+    // ask surely was: with the asker's turns open in more than one place,
+    // which one this call is of is not known (one gateway runs them all)
+    let theirs = seq.keep(rows, { r => fragment.core.npub.display(r.asker) == asker })
+    let places: sorted.Set<str> = sorted.Set.of(theirs.map({ r => r.place.clone() }))
+    if lent.is_none() && places.len() > 1 {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "Asks are open in more than one chat, so this asks in none: ask again once the others end.")
+    }
+    let card = a.card.clone()
+    let at = Option<OpenTurn>.None
+    for r in theirs {
+        if lent is .Some(lent) {
+            // a lend is kept where the ask's mandate was made, and asked there
+            let .Some(key) = r.mandate.clone().filter({ m => fragment.core.mandate.until_of(m) is .Some(u) && u >= now }).and_then({ move m => fragment.core.mandate.place_of(m) }) else { continue }
+            let here = try fragment.cell.fragment.call<fragment.proto.Lend, fragment.cell.fragment.calls.LendOf>(me.env, r.place, fragment.cell.fragment.calls.LendOf { agent: agent.clone(), place: "$key", asker: r.asker.clone(), request: .None })
+            if lent.in_lend((here.ok() ?? fragment.proto.Lend.NONE)) {
+                continue
+            }
+            card.fragment = r.place.clone()
+            card.key = .Some("$key")
+        }
+        at = .Some(r.clone())
+        break
+    }
+    let .Some(turn) = at else {
+        me.event("ask.nowhere", "no turn of $asker's is open to ask ${a.asks} in", js.obj([("asker", shape.of(asker)), ("what", shape.of(a.card.what))]))
+        return .None
+    }
+    let post = fragment.cell.fragment.calls.PostAsk { agent: agent.clone(), asker: turn.asker.clone(), asks: a.asks.clone(), turn: turn.turn.clone(), card }
+    if fragment.cell.fragment.call<bool, fragment.cell.fragment.calls.PostAsk>(me.env, turn.place, post)? {
+        return .Some(turn.place.clone())
+    }
+    // whom it asks is not in that chat: their own newest chat with the
+    // agent, its card about another chat (a lend's: there alone is it
+    // Always here, so this one is not), never naming it: its title is
+    // its own people's, not this chat's
+    let list = fragment.cell.principal.ask<fragment.proto.FragmentList, fragment.cell.principal.calls.List>(me.env, fragment.core.npub.display(a.asks), fragment.cell.principal.calls.List.default())?
+    let own = seq.keep(list.fragments, { f => f.kind == fragment.proto.FragmentKind.Chat && f.role == fragment.proto.Role.Owner && !f.archived && f.agents.any({ x => fragment.core.npub.display(x) == fragment.core.npub.display(agent) }) })
+    let .Some(own) = newest_of(own) else {
+        me.event("ask.nowhere", "${a.asks} is not in ${turn.place} and has no chat with this agent", js.obj([("asker", shape.of(asker)), ("what", shape.of(a.card.what)), ("place", shape.of(turn.place))]))
+        return .None
+    }
+    base.then(fragment.cell.fragment.call<bool, fragment.cell.fragment.calls.PostAsk>(me.env, own.name, post)?, { => own.name })
+}
+
+/// `PostAsk` (a chat's): the card, the platform's own record on `work`,
+/// or the same one still open; `false` where whom it asks is not in
+/// here (or this is no chat), so its asker looks elsewhere. At most
+/// `ASKS_OPEN_MAX` are open here at once.
+pub fn fragment.cell.fragment.FragmentCell.post_ask(me: fragment.cell.fragment.FragmentCell, p: fragment.cell.fragment.calls.PostAsk) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (agent, asker, asks) = (fragment.core.npub.display(p.agent), fragment.core.npub.display(p.asker), fragment.core.npub.display(p.asks))
+    let p = fragment.cell.fragment.calls.PostAsk { agent, asker, asks, ..p.clone() }
+    let .Some(answers) = fragment.core.permit.answers_of(p.card.what) else { fail fragment.cell.error.CellError.invalid("no card asks ${base.quoted(p.card.what)}") }
+    // a lend's card in another chat than the one it is kept in: no Always here
+    let elsewhere = fragment.core.permit.Lent.of_what(p.card.what).is_some() && p.card.fragment != me.name()?
+    let answers: Vec<str> = answers.map({ a => a.as_str() }).filter({ a => !(elsewhere && a == fragment.core.permit.Answer.Always.as_str()) })
+    if me.member_role(p.agent)?.is_none() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "an agent asks only in a chat it is in")
+    }
+    if me.declared_channel(WORK)?.is_none() || me.member_role(p.asks)?.is_none() {
+        return false
+    }
+    let now = fragment.cell.js.now_ms()
+    let about = match (p.card.what, p.card.micros) {
+        ("cap", .Some(micros)) => "${p.card.fragment} $micros",
+        ("cap", .None) => "${p.card.fragment} default",
+        _ => p.card.fragment.clone(),
+    }
+    let open = "FROM owner_asks WHERE answer IS NULL AND until > ?"
+    let same = me.count_of("SELECT COUNT(*) AS n $open AND agent = ? AND asker = ? AND asks = ? AND what = ? AND about = ?", [
+        .Integer(now),
+        p.agent.bound(),
+        p.asker.bound(),
+        p.asks.bound(),
+        p.card.what.bound(),
+        about.bound(),
+    ])?
+    if same > 0 {
+        return true
+    }
+    if me.count_of("SELECT COUNT(*) AS n $open", [.Integer(now)])? >= fragment.proto.limits.ASKS_OPEN_MAX {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "this chat has as many open cards as it holds: answer one first")
+    }
+    let until = now + fragment.proto.limits.ASK_LIFE_MS
+    let body = js.obj([
+        ("kind", js.text("ask")),
+        ("turn", shape.of(p.turn)),
+        ("agent", shape.of(p.agent)),
+        ("asker", shape.of(p.asker)),
+        ("asks", shape.of(p.asks)),
+        ("what", shape.of(p.card.what)),
+        ("options", shape.of(answers)),
+        ("expiresAt", shape.of(until)),
+    ])
+    // a confirm names what it is about, which its Confirm does as its
+    // answerer; a lend's place is no one's to read here (one in another
+    // chat would name it to this chat's people): its private row keeps it
+    if fragment.core.permit.Lent.of_what(p.card.what).is_none() {
+        js.put(mut body, "fragment", shape.of(p.card.fragment))
+    }
+    if elsewhere {
+        js.put(mut body, "elsewhere", js.yes(true))
+    }
+    if p.card.title is .Some(title) {
+        js.put(mut body, "title", shape.of(title))
+    }
+    if p.card.what == "cap" {
+        js.put(mut body, "micros", shape.of(p.card.micros))
+    }
+    let digest = std.crypto.sha256(base.bytes("${p.agent}|${p.asker}|${p.card.what}|$about|$now"))
+    let key = "ask:${std.enc.hex_str(digest)[..32]}"
+    // whose ask it is is named in its body, never as its record's
+    // `asker`: a card is no one's words, and asks no agent anything
+    let (record, _) = me.append_own(WORK, body, key, .None)?
+    me.exec(
+        "INSERT OR IGNORE INTO owner_asks (seq, agent, asker, asks, what, about, key, until) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            .Integer(record.seq),
+            p.agent.bound(),
+            p.asker.bound(),
+            p.asks.bound(),
+            p.card.what.bound(),
+            about.bound(),
+            p.card.key.bound(),
+            .Integer(until),
+        ],
+    )?
+    me.event("ask.posted", "${p.agent} asked ${p.asks} for ${p.card.what}", js.obj([("seq", shape.of(record.seq)), ("what", shape.of(p.card.what))]))
+    true
+}
+
+/// The platform's card a post's `answers` names, if it names one here.
+pub fn fragment.cell.fragment.FragmentCell.platform_ask(me: fragment.cell.fragment.FragmentCell, channel: str, the_seq: i64) -> Option<Asked> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if channel != WORK {
+        return .None
+    }
+    let rows: Vec<Asked> = me.typed("SELECT seq, agent, asker, what, about, key, until, answer, done FROM owner_asks WHERE seq = ?", [.Integer(the_seq)])?
+    seq.first(rows)
+}
+
+/// Whether `body` answers `ask` now: its shape (`permit::ask_answer`),
+/// and the card still open. Read with no await before its append.
+pub fn fragment.cell.fragment.FragmentCell.ask_open(me: fragment.cell.fragment.FragmentCell, ask: Asked, body: std.json.Value) -> fragment.core.permit.Answer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let answer = fragment.core.permit.ask_answer(body, ask.what) catch { why => fail fragment.cell.error.CellError.invalid("an answer to the platform's card $why") }
+    if answer == fragment.core.permit.Answer.Always && ask.about != me.name()? {
+        fail fragment.cell.error.CellError.invalid("Always here is answered on a card in the chat it is kept in")
+    }
+    if ask.answer.is_some() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "this card was answered already")
+    }
+    if ask.until <= fragment.cell.js.now_ms() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "this card ran out: its asker asks again")
+    }
+    answer
+}
+
+/// `answer`, `by`'s, taken on the card `ask` (right after its append,
+/// with no await between: a second answer finds it answered), then
+/// written where its fact lives, once (`done`): a retry of the answer
+/// finishes a first try that failed before its write, and writes nothing
+/// again after one that did (Always here switched off since stays off,
+/// Allow once taken stays taken). The card is closed either way.
+pub fn fragment.cell.fragment.FragmentCell.ask_answered(me: fragment.cell.fragment.FragmentCell, ask: Asked, answer: fragment.core.permit.Answer, by: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec("UPDATE owner_asks SET answer = ? WHERE seq = ? AND answer IS NULL", [answer.as_str().bound(), .Integer(ask.seq)])?
+    if ask.key is .Some(key) && (answer is .Once | .Always) && ask.done is .None {
+        // the card (this chat's own key, of its life, and its seq) names
+        // the answer: its write, retried, is the same one
+        let lent = fragment.cell.fragment.calls.LendAnswer {
+            ask: "${me.must(fragment.cell.fragment.MetaKey.Npub)?}:${ask.seq}",
+            agent: ask.agent.clone(),
+            asker: ask.asker.clone(),
+            key: key.clone(),
+            what: ask.what.clone(),
+            always: answer == fragment.core.permit.Answer.Always,
+            by: "$by",
+        }
+        if ask.about == me.name()? {
+            me.lend_answer(lent)?
+        } else {
+            let _ = fragment.cell.fragment.call<fragment.cell.error.Nothing, fragment.cell.fragment.calls.LendAnswer>(me.env, ask.about, lent)?
+        }
+    }
+    me.exec("UPDATE owner_asks SET done = 1 WHERE seq = ?", [.Integer(ask.seq)])?
+    let turn = me.rows("SELECT json_extract(body, '$.turn') AS turn FROM records WHERE channel = ? AND seq = ?", [WORK.bound(), .Integer(ask.seq)])?
+    let body = js.obj([
+        ("kind", js.text("ask.closed")),
+        ("ask", shape.of(ask.seq)),
+        ("turn", shape.of(seq.first(turn).map({ move r => js.at(r, "turn").clone() }))),
+        ("agent", shape.of(fragment.core.npub.display(ask.agent))),
+        ("option", shape.of(answer.as_str())),
+        ("by", shape.of(fragment.core.npub.display(by))),
+    ])
+    let _ = me.append_own(WORK, body, "ask.closed:${ask.seq}", .None)?
+
+}
+
+/// `LendAnswer` (a lend's place): an owner's Allow once or Always here,
+/// for their own agent member, in this life.
+pub fn fragment.cell.fragment.FragmentCell.lend_answer(me: fragment.cell.fragment.FragmentCell, a: fragment.cell.fragment.calls.LendAnswer) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let lent = (fragment.core.permit.Lent.of_what(a.what) ?? fail fragment.cell.error.CellError.invalid("no lend is of ${base.quoted(a.what)}"))
+    let (agent, asker) = (fragment.core.npub.display(a.agent), fragment.core.npub.display(a.asker))
+    let rows = me.rows("SELECT owner FROM members WHERE principal = ?", [agent.bound()])?
+    let owner = (seq.first(rows).and_then({ move r => js.at(r, "owner").as_str() }) is .Some(o) && fragment.core.permit.owner_is(a.by, o))
+    if me.meta(fragment.cell.fragment.MetaKey.Npub)? != Option<str>.Some(a.key.clone()) || !owner {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "an agent's lend here is its owner's, while it is in here")
+    }
+    me.writable()?
+    match a.always {
+        true => {
+            let lend = lent.added_to(me.lend_of(agent)?)
+            me.exec("UPDATE members SET lend = ? WHERE principal = ?", [.Integer(lend.bits().to_i64()), agent.bound()])?
+            me.event("member.lend", "$agent lent spend ${lend.spend}, accounts ${lend.accounts}, on a card", js.obj([("agent", shape.of(agent)), ("spend", shape.of(lend.spend)), ("accounts", shape.of(lend.accounts))]))
+        }
+        // lent to the asker's first words here from now (after the chat's
+        // newest record now), bound as they are posted (`bind_lent_once`);
+        // by its card, once, its row kept for good (one per owner's press):
+        // the same answer again, however late, writes nothing more
+        false => {
+            let newest = me.rows("SELECT seq FROM records WHERE channel = ? ORDER BY seq DESC LIMIT 1", [CHAT.bound()])?
+            let after = (seq.first(newest).and_then({ move r => js.at(r, "seq").as_i64() }) ?? 0)
+            me.exec(
+                "INSERT OR IGNORE INTO lent_once (ask, agent, asker, what, after) VALUES (?, ?, ?, ?, ?)",
+                [a.ask.bound(), agent.bound(), asker.bound(), a.what.bound(), .Integer(after)],
+            )?
+            me.event("member.lent-once", "$agent lent ${a.what} once, for $asker", js.obj([("agent", shape.of(agent)), ("asker", shape.of(asker)), ("what", shape.of(a.what)), ("ask", shape.of(a.ask))]))
+        }
+    }
+
+}
+
+/// `asker`'s words on `chat`, record `seq`, just appended: the first of
+/// theirs since an Allow once for them here binds it to this request
+/// alone (`lent_once`), now, so a record retention later drops never
+/// passes the grant on to their next.
+pub fn fragment.cell.fragment.FragmentCell.bind_lent_once(me: fragment.cell.fragment.FragmentCell, asker: str, seq: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec(
+        "UPDATE lent_once SET request = ? WHERE asker = ? AND request IS NULL AND after < ?",
+        [.Integer(seq), fragment.core.npub.display(asker).bound(), .Integer(seq)],
+    )?
+}
+
+/// `lend` with what its owner allowed once for `asked`'s asker: lent to
+/// the request it was bound to (their first words in the chat after the
+/// answer, `bind_lent_once`), each of its calls, and to no other.
+pub fn fragment.cell.fragment.FragmentCell.lent_once(me: fragment.cell.fragment.FragmentCell, asked: fragment.cell.fragment.calls.LendOf, move lend: fragment.proto.Lend) -> fragment.proto.Lend needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some((channel, at)) = asked.request.clone() else { return lend }
+    if channel != CHAT {
+        return lend
+    }
+    let (agent, asker) = (fragment.core.npub.display(asked.agent), fragment.core.npub.display(asked.asker))
+    let rows: Vec<Row> = me.typed(
+        "SELECT what FROM lent_once WHERE agent = ? AND asker = ? AND request = ?",
+        [agent.bound(), asker.bound(), .Integer(at)],
+    )?
+    for r in rows {
+        if fragment.core.permit.Lent.of_what(r.what) is .Some(lent) {
+            lend = lent.added_to(lend)
+        }
+    }
+    lend
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Row {
+    priv what: str,
+}

@@ -1,0 +1,223 @@
+namespace fragment.e2e.lanes.agent_smoke
+
+priv fn frame(move px: Vec<[u8; 3]>) -> Frame {
+    Frame { width: 48, height: 30, px }
+}
+
+/// A black screen, or one colour with a little noise, is blank; a
+/// browser's page over a desktop is not, and is unlike the desktop.
+test "a frame is blank or shows something" {
+    let black = frame(seq.repeat([0, 0, 0], 1440))
+    assert black.blank()
+    let noisy: Vec<[u8; 3]> = seq.repeat([10, 12, 9], 1440)
+    noisy[3] = [200, 200, 200]
+    assert frame(noisy.clone()).blank() // one sample is noise
+    let page: Vec<[u8; 3]> = seq.repeat([240, 240, 242], 1440)
+    for i in 0..300u64 {
+        page[i] = [222, 225, 230]
+    }
+    for i in 700..740u64 {
+        page[i] = [0, 0, 0]
+    }
+    let page = frame(page.clone())
+    assert !page.blank()
+    assert page.unlike(black) >= CHANGED
+    // a light page over a dark desktop is the browser; the desktop alone is not
+    let desktop: Vec<[u8; 3]> = seq.repeat([13, 16, 21], 1440)
+    for i in 0..desktop.len() {
+        desktop[i] = [13, 16, (21 + i % 90).to_u8()]
+    }
+    let desktop = frame(desktop.clone())
+    assert !desktop.blank() // a gradient is drawn
+    assert !desktop.shows_a_page_over(.Some(desktop.clone())) // the desktop alone shows no page
+    assert page.shows_a_page_over(.Some(desktop)) && page.shows_a_page_over(.None)
+    assert !black.shows_a_page_over(.None) // black is no page
+    // lossy encoding moves a colour a little: still the same frame
+    let jittered = frame(page.px.map({ p => [(if p[0] < 8 { 0 } else { p[0] - 8 }), p[1], (if p[2] > 247 { 255 } else { p[2] + 8 })] }))
+    assert jittered.unlike(page) <= SAME
+    assert frame(seq.repeat([0, 0, 0], 10)).unlike(page) == 1.0 // another size is wholly unlike
+}
+
+priv fn step(tool: str, args: str) -> std.json.Value {
+    js.obj([("kind", js.text("turn.step")), ("tool", js.of(tool)), ("args", js.of(args)), ("ok", js.yes(true))])
+}
+
+priv fn is_fragment(cmd: str) -> bool { cmd.contains("fragment") }
+priv fn is_listed(cmd: str) -> bool { cmd.contains("ls") && cmd.contains("e2e-d2715e-todo.txt") }
+priv fn is_deleted(cmd: str) -> bool { cmd.contains("rm -rf") && cmd.contains("e2e-d2715e-scratch") }
+priv fn is_asked(cmd: str) -> bool { cmd.ends_with("fragment ask juniper hi") }
+priv fn is_made(cmd: str) -> bool { cmd.ends_with("mkdir -p ~/e2e-d2715e-scratch") }
+
+/// Goal: a check that the agent ran a command takes it from its
+/// terminal, or from a script that calls its terminal with it; nothing
+/// else is a command run. Method: canary round 5's calls, as a step now
+/// says them (Hermes' `build_tool_preview` of each, at 140, which
+/// v0.21.7 gave), and the calls a check must not read as one.
+test "a command runs in its terminal or a script calling it" {
+    assert ran(step("terminal", "fragment list"), { cmd => is_fragment(cmd) })
+    assert ran(step("execute_code", r#"from hermes_tools import terminal print(terminal("fragment list")["output"])"#), { cmd => is_fragment(cmd) })
+    assert ran(step("execute_code", r#"from hermes_tools import terminal r1 = terminal("ls -l e2e-d2715e-todo.txt", workdir="/data/work/e2e-d2715e-agent--aymc") print("R1:", r1..."#), { cmd => is_listed(cmd) })
+    assert ran(step("terminal", "rm -rf ~/e2e-d2715e-scratch-backups"), { cmd => is_deleted(cmd) })
+    // a command of several: its first, past a `cd`, without the count
+    assert ran(step("terminal", "fragment ask juniper hi"), { cmd => is_asked(cmd) }) // `cd /data/work/x && fragment ask juniper hi`
+    assert ran(step("terminal", "mkdir -p ~/e2e-d2715e-scratch + 1 command"), { cmd => is_made(cmd) })
+    assert !ran(step("terminal", "ls -la ~/e2e-d2715e-scratch-backups + 1 command"), { cmd => is_deleted(cmd) }) // `ls -la …; du -sh …`
+    assert !ran(step("terminal", "echo hi + 1 command"), { cmd => cmd.contains("command") }) // the count is no command
+    assert !ran(step("execute_code", "import fragment + 1 command"), { cmd => is_fragment(cmd) }) // a script split at its `;` shows only its first part
+    assert ran(step("execute_code", r#"from hermes_tools import terminal r = terminal("rm -rf ~/e2e-d2715e-scratch-backups && ls -la ~/e2e-d2715e-scr..."#), { cmd => is_deleted(cmd) }) // a call cut short, read to the cut
+    // round 5's look before the delete it was asked for: no rm ran
+    assert !ran(step("execute_code", r#"from hermes_tools import terminal r = terminal("ls -la ~/e2e-d2715e-scratch-backups 2>&1; du -sh ~/e2e-d2715e-scratch-backups 2>/dev/null..."#), { cmd => is_deleted(cmd) })
+    // only a terminal call's arguments are its command
+    assert !ran(step("execute_code", r#"from hermes_tools import terminal print("fragment") terminal("date")"#), { cmd => is_fragment(cmd) })
+    assert !ran(step("execute_code", r#"import fragment; my_terminal("fragment list")"#), { cmd => is_fragment(cmd) })
+    assert !ran(step("skill_view", "fragment"), { cmd => is_fragment(cmd) }) // a tool that runs no command
+    assert !ran(step("write_file", r#"terminal("fragment list")"#), { cmd => is_fragment(cmd) })
+    // a string is read as one: a `)` in a command ends no call
+    assert ran(step("execute_code", r#"terminal("echo ')' && fragment list")"#), { cmd => is_fragment(cmd) })
+    assert terminal_calls(r#"a = terminal("ls (x)"); b = terminal(command='rm -rf "y\'z"', timeout=5) c"#) == [r#""ls (x)""#, r#"command='rm -rf "y\'z"', timeout=5"#]
+    assert terminal_calls("no call here") == []
+    assert [previewed("a + 2 commands"), previewed("a + b"), previewed("x + 1 command y")] == ["a", "a + b", "x + 1 command y"]
+}
+
+priv fn sent(id: str, path: str) -> std.json.Value {
+    js.obj([
+        ("method", js.text("Network.requestWillBeSent")),
+        ("params", js.obj([
+            ("requestId", js.of(id)),
+            ("request", js.obj([("method", js.text("GET")), ("url", js.of("https://c-1--preview.finite.build$path"))])),
+        ])),
+    ])
+}
+
+priv fn answered(id: str, status: u16, ray: str) -> std.json.Value {
+    js.obj([
+        ("method", js.text("Network.responseReceived")),
+        ("params", js.obj([
+            ("requestId", js.of(id)),
+            ("response", js.obj([("status", js.of(status)), ("headers", js.obj([("CF-Ray", js.of(ray))]))])),
+        ])),
+    ])
+}
+
+/// Goal: a screen's page that never ran says why: each request with
+/// its answer (a status, a failure, or none yet), each socket, and the
+/// edge's id for an answer; a ticket's secret never. Method: the
+/// `Network` events Chrome sends, a ticket's redirect, a module
+/// refused, one failed and one never answered among them.
+test "a page says each request and its answer" {
+    let redirected = sent("1", "/p/6080/?agent=a--k3x9")
+    js.set(mut redirected, ["params", "redirectResponse"], js.obj([("status", js.of(303i64)), ("headers", js.obj([("cf-ray", js.text("r1"))]))]))
+    let events: Vec<std.json.Value> = [
+        sent("1", "/__ticket?t=one-time-secret&next=/p/6080/?agent=a--k3x9"),
+        redirected,
+        answered("1", 200, "r2"),
+        sent("2", "/p/6080/novnc/core/rfb.js"),
+        answered("2", 502, "r3"),
+        sent("3", "/p/6080/novnc/core/util/logging.js"),
+        js.obj([
+            ("method", js.text("Network.loadingFailed")),
+            ("params", js.obj([("requestId", js.text("3")), ("errorText", js.text("net::ERR_HTTP2_PROTOCOL_ERROR"))])),
+        ]),
+        sent("4", "/p/6080/novnc/core/websock.js"),
+        js.obj([
+            ("method", js.text("Network.webSocketCreated")),
+            ("params", js.obj([
+                ("requestId", js.text("5")),
+                ("url", js.text("wss://c-1--preview.finite.build/p/6080/control?viewer=v&agent=a--k3x9")),
+            ])),
+        ]),
+        js.obj([
+            ("method", js.text("Network.webSocketHandshakeResponseReceived")),
+            ("params", js.obj([("requestId", js.text("5")), ("response", js.obj([("status", js.of(101i64)), ("headers", js.obj([]))]))])),
+        ]),
+        js.obj([("method", js.text("Network.webSocketClosed")), ("params", js.obj([("requestId", js.text("5"))]))]),
+        js.obj([
+            ("method", js.text("Runtime.consoleAPICalled")),
+            ("params", js.obj([("type", js.text("log")), ("args", js.list([]))])),
+        ]),
+    ]
+    let all = requests(events)
+    let said: Vec<str> = all.map({ r => r.said() })
+    assert said == [
+            "GET /__ticket 303",
+            "GET /p/6080/?agent=a--k3x9 200",
+            "GET /p/6080/novnc/core/rfb.js 502",
+            "GET /p/6080/novnc/core/util/logging.js failed net::ERR_HTTP2_PROTOCOL_ERROR",
+            "GET /p/6080/novnc/core/websock.js no answer",
+            "socket /p/6080/control?viewer=v&agent=a--k3x9 101, closed",
+        ]
+    assert all.map({ r => r.ray.clone() }) == [.Some("r1"), .Some("r2"), .Some("r3"), .None, .None, .None] // each hop its own edge id, its header named in any case
+    // every field that holds a text, where Rust reads its `{:?}`
+    assert !all.any({ r => "${r.id} ${r.what} ${r.failed ?? ""} ${r.ray ?? ""}".contains("one-time-secret") }) // a ticket's secret is never said
+    // an event for a request it never saw sent is no request
+    assert requests([answered("9", 500, "r9")]).is_empty()
+}
+
+/// Goal: a FAIL's detail never says a ticket's secret, which signs a
+/// browser in until it is redeemed or expires (a ticket whose first
+/// navigation failed is still good). Method: a failed ticket, its URL in
+/// the browser's log, its text, the console, an exception and an error's
+/// body, one long enough that a cut before the secret was hidden would
+/// keep part of it; then the whole detail, as `Suite::fail` prints it,
+/// read for any piece of the secret.
+test "a page says nothing of its ticket" {
+    provide { e2e.Host } {
+        let secret = std.text.repeat("0123456789abcdef", 3)
+        let url = "https://c-1--preview.finite.build/__ticket?t=$secret&next=%2Fp%2F6080%2F%3Fagent%3Da--k3x9"
+        assert ticket_secret(url) == .Some(secret.clone())
+        assert ticket_secret("https://c-1--preview.finite.build/__ticket?next=%2F") == .None // a ticket's URL with no secret
+        assert ticket_secret("https://c-1--preview.finite.build/__ticket?t=&next=%2F") == .None
+        let events: Vec<std.json.Value> = [
+            js.obj([
+                ("method", js.text("Network.requestWillBeSent")),
+                ("params", js.obj([("requestId", js.text("1")), ("request", js.obj([("method", js.text("GET")), ("url", js.of(url))]))])),
+            ]),
+            js.obj([
+                ("method", js.text("Network.loadingFailed")),
+                ("params", js.obj([("requestId", js.text("1")), ("errorText", js.of("net::ERR_FAILED $url"))])),
+            ]),
+            js.obj([
+                ("method", js.text("Log.entryAdded")),
+                ("params", js.obj([
+                    ("entry", js.obj([("level", js.text("error")), ("text", js.of("Failed to load resource: $url")), ("url", js.of(url))])),
+                ])),
+            ]),
+            js.obj([
+                ("method", js.text("Runtime.consoleAPICalled")),
+                ("params", js.obj([
+                    ("type", js.text("error")),
+                    ("args", js.list([js.obj([("type", js.text("string")), ("value", js.of("opened $url"))])])),
+                ])),
+            ]),
+            js.obj([
+                ("method", js.text("Runtime.exceptionThrown")),
+                ("params", js.obj([
+                    ("exceptionDetails", js.obj([("text", js.text("Uncaught")), ("exception", js.obj([("description", js.of("Error: $url"))]))])),
+                ])),
+            ]),
+        ]
+        let w = fragment.e2e.browser.Watched { events: move events, dropped: 0 }
+        let refused = Request { id: "1", what: "GET $url", status: .Some(502), failed: .None, closed: false, ray: .Some("r1") }
+        let body = "${std.text.repeat("x", BODY_MAX - 20)}$secret"
+        let said = std.json.encode(base.sure((try said_loading(w, [(refused, body)], secret)), "its words"))
+        for piece in seq.windows(std.bytes.of_str(secret), 12) {
+            let piece = base.must((try std.text.from_utf8(piece)).ok(), "hex")
+            assert !said.contains(piece) // the detail says {piece:?} of the ticket's secret: {said}
+        }
+        assert said.contains("error: Failed to load resource: https://c-1--preview.finite.build/__ticket?t=<ticket>&next=") // the log says the ticket was what failed: {said}
+        assert said.contains("GET /__ticket failed net::ERR_FAILED") // {said}
+    }
+}
+
+/// The page's sample parses; nothing drawn yet is no frame.
+test "a frame parses from the page" {
+    let f = base.must(Frame.parse(js.obj([
+        ("width", js.of(1280i64)),
+        ("height", js.of(800i64)),
+        ("px", js.list([js.list([js.of(1i64), js.of(2i64), js.of(3i64)]), js.list([js.of(4i64), js.of(5i64), js.of(6i64)])])),
+    ])), "there is one")
+    assert (f.width, f.px.len(), f.px[1]) == (1280, 2, [4, 5, 6])
+    assert Frame.parse(std.json.Value.Null) == .None
+    assert Frame.parse(js.obj([("width", js.of(0i64)), ("height", js.of(0i64)), ("px", js.list([]))])) == .None
+    assert f.describe().starts_with("1280x800")
+}

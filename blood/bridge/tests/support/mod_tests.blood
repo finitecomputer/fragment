@@ -1,0 +1,622 @@
+/// What the bridge's integration tests share: the fake fragment API, the
+/// scripted Hermes, and a bridge run in process (stopped and started again
+/// over the same state, as a restart does; or killed, as a crash does).
+///
+/// The tools of the failure cases (docs/computers.md, Durability):
+///
+/// - `Running::kill`: an abrupt stop. A bridge from `start_killable` runs on
+///   a tokio runtime of its own, and a kill shuts that runtime down: every
+///   task it spawned ends at its next await, with no SIGTERM path, and the
+///   state file is as the last step wrote it, which is what a crash leaves;
+/// - `save_state`, `restore_state`, `lose_state`: a save of the bridge's
+///   state directory, put back (a rollback), or removed (a lost `/data`);
+/// - `counting`: a runtime that records each turn it is given
+///   (`Command::Start`). A second run of a turn leaves the records as they
+///   were (its posts are replays of the first's, or 409s), so a test counts
+///   runs, not records.
+namespace fragment.bridge.tests.support
+
+/// The platform the Docker lane builds and runs the images for:
+/// `FRAGMENT_DOCKER_PLATFORM`, or Cloudflare's, linux/amd64. The lane's
+/// arm64 jobs (images.yml) set linux/arm64, a self-hosted box's on Apple
+/// silicon, on an arm64 runner: native, never emulated.
+pub fn platform() -> str needs { bridge.All } {
+    match os.env("FRAGMENT_DOCKER_PLATFORM") ?? "linux/amd64" {
+        "linux/amd64" => "linux/amd64",
+        "linux/arm64" => "linux/arm64",
+        other => base.broken("FRAGMENT_DOCKER_PLATFORM is linux/amd64 or linux/arm64, not ${base.quoted(other)}"),
+    }
+}
+
+/// A fresh directory under the system's temporary one (Rust: Cargo's), for one test's state.
+/// It stays after the test, to be read, until the next run's first asks for one.
+pub fn dir(name: str) -> str needs { bridge.All } {
+    let _ = once("old-folders", { =>
+        old_folders_gone(target_tmp())
+        "gone"
+    })
+    let d = paths.join(target_tmp(), "$name-${of_process(os.pid().to_u64())}-${bridge.unique()}")
+    base.sure((try files.create_dir_all(d)), "a test dir")
+    d
+}
+
+/// A large file's length: past Hermes' own 25 MiB, and past the 32 MiB a
+/// whole-body read took before (the egress, `/relay/media`).
+pub const BIG_BYTES: u64 = 40 * 1024 * 1024
+
+/// `n` bytes no two runs differ in, none repeating within a page.
+pub fn big(n: u64) -> Vec<u8> {
+    [n for n in 0..n].map({ i => (i.to_u32()).wrapping_mul(2_654_435_761).rotate_right(13).to_u8() })
+}
+
+pub fn settings() -> fragment.bridge.engine.Settings {
+    fragment.bridge.engine.Settings { prompt_ttl_ms: 60_000, turn_idle_ms: 60_000 }
+}
+
+pub fn script() -> fragment.bridge.runtime.Runtime needs { bridge.All } {
+    script_paced(os.ms(15))
+}
+
+/// The scripted agent with drafts `pace` apart (`slow` is twenty of them).
+pub fn script_paced(pace: u64) -> fragment.bridge.runtime.Runtime needs { bridge.All } {
+    fragment.bridge.runtime.Runtime.Script { it: fragment.bridge.runtime.script.Script { config: fragment.bridge.runtime.script.ScriptConfig { pace, scratch: paths.join(os.temp_dir(), "bridge-test-script"), data: paths.join(os.temp_dir(), "bridge-test-data"), memory: .None } } }
+}
+
+/// The scripted agent (drafts `pace` apart) keeping its memory of each
+/// agent's chats under `dir` (`memory_dir`), as Hermes keeps a profile on
+/// `/data`: a rollback (`restore_state`) takes it back, and a loss
+/// (`lose_state`, `lose_memory`) takes it, and its turns are told the chat
+/// then.
+pub fn script_remembering(dir: str, pace: u64) -> fragment.bridge.runtime.Runtime needs { bridge.All } {
+    fragment.bridge.runtime.Runtime.Script { it: fragment.bridge.runtime.script.Script { config: fragment.bridge.runtime.script.ScriptConfig { pace, scratch: paths.join(os.temp_dir(), "bridge-test-script"), data: paths.join(os.temp_dir(), "bridge-test-data"), memory: .Some(memory_dir(dir)) } } }
+}
+
+pub fn memory_dir(dir: str) -> str {
+    paths.join(dir, "memory")
+}
+
+/// The runtime's memory lost alone, the bridge's state kept (a profile
+/// gone: FIN-543).
+pub fn lose_memory(dir: str) needs { bridge.All } {
+    let _ = (try files.remove_dir_all(memory_dir(dir)))
+}
+
+/// `from` copied whole into `to` (made fresh), when it is there.
+pub fn copy_tree(from: str, to: str) needs { bridge.All } {
+    let _ = (try files.remove_dir_all(to))
+    let .Ok(entries) = try files.read_dir(from) else { return }
+    base.sure((try files.create_dir_all(to)), "a copy's directory")
+    for e in entries {
+        if e.kind == .Dir {
+            copy_tree(e.path, paths.join(to, e.name))
+        } else {
+            let _ = base.sure((try files.copy(e.path, paths.join(to, e.name))), "a copy")
+        }
+    }
+}
+
+/// What the tests' tokio runtime was: where whatever outlives the function
+/// that starts it runs (a bridge, a fake's server, a runtime round
+/// another). A test holds one:
+///
+///     let stage = fragment.bridge.tests.support.Stage.new()
+///     scope {
+///         let work = fork { stage.run() }
+///         let fake = Fake.start(stage, "127.0.0.1:0", ["juniper"])
+///         let bridge = start(stage, cfg, script())
+///         …
+///         let _ = bridge.stop()
+///         fake.free()
+///         stage.end()
+///         std.tasks.Task.join_ok(move work)
+///     }
+///     stage.free()
+pub struct Stage { priv jobs: task.Jobs<Job> }
+
+/// What runs on it, by who starts it.
+priv enum Job {
+    /// `Fake.start`: its server.
+    Serves { listener: net.Listener, stop: chan.Watch<bool>, stand: fragment.bridge.tests.support.fake.Stand },
+    /// `start` and `start_killable`: a bridge.
+    Bridge { cfg: fragment.bridge.driver.Config, runtimes: fragment.bridge.runtime.Runtimes, screen: Option<fragment.bridge.screen.ScreenConfig>, stop: chan.Watch<bool>, kill: chan.Watch<bool>, ended: chan.Answer<Result<(), fragment.bridge.driver.BridgeError>> },
+    /// `Display.start` and `Down.start`: a fake display.
+    Shows { shown: fragment.bridge.tests.support.display.Shown },
+    /// `Remote.start`: a disk's remote.
+    Remote { served: fragment.bridge.tests.support.fpac.Served },
+    /// `counting` and `refusing`: a runtime round another.
+    Round { round: Round },
+}
+
+pub fn Stage.new() -> Stage {
+    Stage { jobs: task.Jobs.new<Job>() }
+}
+
+/// Runs what is given to it until its `end`, and each has ended.
+pub fn Stage.run(me: Stage) needs { bridge.All } {
+    me.jobs.run({ move j => did(move j) })
+}
+
+/// Nothing more is given to it: what runs is to end by its own handle
+/// (`Fake.free`, `Running.stop`, `Running.kill`).
+pub fn Stage.end(me: Stage) {
+    me.jobs.close()
+}
+
+pub fn Stage.free(move me: Stage) needs { bridge.All } {
+    let Stage { jobs } = move me
+    jobs.free_with({ move j => did(move j) })
+}
+
+pub fn Stage.serves(me: Stage, move listener: net.Listener, move stop: chan.Watch<bool>, move stand: fragment.bridge.tests.support.fake.Stand) needs { bridge.All } {
+    me.jobs.go(.Serves { listener: move listener, stop: move stop, stand: move stand })
+}
+
+pub fn Stage.shows(me: Stage, move shown: fragment.bridge.tests.support.display.Shown) {
+    me.jobs.go(.Shows { shown: move shown })
+}
+
+pub fn Stage.remote(me: Stage, move served: fragment.bridge.tests.support.fpac.Served) {
+    me.jobs.go(.Remote { served: move served })
+}
+
+priv fn did(move j: Job) needs { bridge.All } {
+    match move j {
+        .Serves { listener, stop, stand } => {
+            fragment.bridge.tests.support.fake.serves(listener, stop, stand)
+            listener.close()
+            stop.free()
+            stand.free()
+        }
+        .Bridge { cfg, runtimes, screen, stop, kill, ended } => {
+            // a race's side takes nothing linear with it: it finds it here
+            let its = chan.Queue.new<Lot>(1)
+            if its.put(Lot { runtimes: move runtimes, screen: move screen }) is .Some(back) { unrun(move back) }
+            let r = race {
+                ran(cfg, its, stop)
+                killed(kill)
+            }
+            its.free_with({ move r => unrun(move r) })
+            stop.free()
+            kill.free()
+            let _ = ended.send(r)
+        }
+        .Shows { shown } => shown.run(),
+        .Remote { served } => served.run(),
+        .Round { round } => round.run(),
+    }
+}
+
+/// What a bridge owns as it runs.
+struct Lot { runtimes: fragment.bridge.runtime.Runtimes, screen: Option<fragment.bridge.screen.ScreenConfig> }
+
+/// What no bridge ran, let go.
+fn unrun(move lot: Lot) needs { bridge.All } {
+    let Lot { runtimes, screen } = move lot
+    let fragment.bridge.runtime.Runtimes { v0 } = move runtimes
+    v0.drain_with({ move pair => { let (_, r) = move pair; r.free() } })
+    match move screen {
+        .Some(sc) => {
+            let fragment.bridge.screen.ScreenConfig { listener, .. } = move sc
+            listener.close()
+        }
+        .None => {}
+    }
+}
+
+priv fn ran(cfg: fragment.bridge.driver.Config, its: chan.Queue<Lot>, stop: chan.Watch<bool>) -> Result<(), fragment.bridge.driver.BridgeError> needs { bridge.All } {
+    match move its.recv() {
+        .Some(lot) => {
+            let Lot { runtimes, screen } = move lot
+            try fragment.bridge.driver.run(cfg, move runtimes, move screen, stop)
+        }
+        .None => .Ok(()),
+    }
+}
+
+/// Once it is killed: the bridge beside it is then cancelled, each of its
+/// waits answering nothing.
+priv fn killed(kill: chan.Watch<bool>) -> Result<(), fragment.bridge.driver.BridgeError> needs { bridge.All } {
+    let _ = kill.wait_for({ k => k })
+    .Ok(())
+}
+
+/// A bridge running in this process (`start`), one that a kill may end
+/// (`start_killable`).
+pub struct Running {
+    priv stop: chan.Watch<bool>,
+    priv kill: chan.Watch<bool>,
+    priv ended: chan.Asked<Result<(), fragment.bridge.driver.BridgeError>>,
+    priv killable: bool,
+}
+
+pub fn config(api: str, state: str, settings: fragment.bridge.engine.Settings) -> fragment.bridge.driver.Config {
+    fragment.bridge.driver.Config { api: "$api", state_dir: paths.join(state, "bridge"), media_dir: paths.join(state, "media"), media_max_bytes: fragment.bridge.limits.SCRATCH_MAX_BYTES, restore_pending: false, restored: paths.join(state, "restored"), hold: hold_path(state), held: held_path(state), saving: paths.join(state, "saving"), left_out: [], settings, agents_file: .None, keepalive_ping: os.ms(fragment.bridge.limits.KEEPALIVE_PING_MS), list_every: os.ms(fragment.bridge.limits.DISCOVER_EVERY_MS), simplex: .None }
+}
+
+/// A bridge on the test's stage, beside the fakes; stopped with `stop`.
+pub fn start(stage: Stage, move cfg: fragment.bridge.driver.Config, move runtime: fragment.bridge.runtime.Runtime) -> Running needs { bridge.All } {
+    start_runtimes(stage, cfg, fragment.bridge.runtime.Runtimes.from_runtime(move runtime))
+}
+
+/// `start`, running several runtimes, each for the agents that name it.
+pub fn start_runtimes(stage: Stage, move cfg: fragment.bridge.driver.Config, move runtimes: fragment.bridge.runtime.Runtimes) -> Running needs { bridge.All } {
+    started(stage, cfg, move runtimes, .None, false)
+}
+
+/// `start`, with a screen (the Rust's `cfg.screen`): its port is the
+/// bridge's from here on.
+pub fn start_screened(stage: Stage, move cfg: fragment.bridge.driver.Config, move screen: fragment.bridge.screen.ScreenConfig, move runtime: fragment.bridge.runtime.Runtime) -> Running needs { bridge.All } {
+    started(stage, cfg, fragment.bridge.runtime.Runtimes.from_runtime(move runtime), .Some(move screen), false)
+}
+
+/// A bridge with a screen over several runtimes (the CLIs' sign-in tests).
+pub fn start_screened_runtimes(stage: Stage, move cfg: fragment.bridge.driver.Config, move screen: fragment.bridge.screen.ScreenConfig, move runtimes: fragment.bridge.runtime.Runtimes) -> Running needs { bridge.All } {
+    started(stage, move cfg, move runtimes, .Some(move screen), false)
+}
+
+/// A bridge that `kill` may end whole.
+pub fn start_killable(stage: Stage, move cfg: fragment.bridge.driver.Config, move runtime: fragment.bridge.runtime.Runtime) -> Running needs { bridge.All } {
+    start_killable_runtimes(stage, cfg, fragment.bridge.runtime.Runtimes.from_runtime(move runtime))
+}
+
+/// `start_killable`, running several runtimes.
+pub fn start_killable_runtimes(stage: Stage, move cfg: fragment.bridge.driver.Config, move runtimes: fragment.bridge.runtime.Runtimes) -> Running needs { bridge.All } {
+    started(stage, cfg, move runtimes, .None, true)
+}
+
+priv fn started(stage: Stage, move cfg: fragment.bridge.driver.Config, move runtimes: fragment.bridge.runtime.Runtimes, move screen: Option<fragment.bridge.screen.ScreenConfig>, killable: bool) -> Running needs { bridge.All } {
+    fragment.bridge.log.set_quiet(os.env("BRIDGE_TEST_LOG").is_none())
+    let (stop, kill) = (chan.Watch.new(false), chan.Watch.new(false))
+    let (tx, ended) = chan.once<Result<(), fragment.bridge.driver.BridgeError>>()
+    stage.jobs.go(.Bridge { cfg, runtimes: move runtimes, screen: move screen, stop: stop.share(), kill: kill.share(), ended: move tx })
+    Running { stop: move stop, kill: move kill, ended: move ended, killable }
+}
+
+/// Stops it, as SIGTERM does: how long it took to be gone.
+pub fn Running.stop(move me: Running) -> u64 needs { bridge.All } {
+    let Running { stop, kill, ended, .. } = move me
+    let t = clock.now()
+    let _ = stop.set(true)
+    let r = ended.recv_within(os.secs(5))
+    stop.free()
+    kill.free()
+    if base.must(r, "the bridge stops within 5 s") is .Err(e) {
+        base.broken<()>("it stopped cleanly: $e")
+    }
+    clock.now() - t
+}
+
+/// Kills it, as a crash does: every task ends where it is (its sockets
+/// close; a port the test holds stays the test's), nothing is flushed, and the
+/// state file is as its last step wrote it (written whole and renamed,
+/// so a crash leaves the old state or the new). Only a bridge started
+/// with `start_killable`.
+pub fn Running.kill(move me: Running) needs { bridge.All } {
+    if !me.killable {
+        base.broken<()>("a killed bridge was started with start_killable")
+    }
+    me.shut_down()
+}
+
+/// A bridge let go as its test ends, without a word (Rust's drop of the
+/// test's runtime, or of `Running`).
+pub fn Running.free(move me: Running) needs { bridge.All } {
+    me.shut_down()
+}
+
+priv fn Running.shut_down(move me: Running) needs { bridge.All } {
+    let Running { stop, kill, ended, .. } = move me
+    let _ = kill.set(true)
+    let gone = ended.recv_within(os.secs(5))
+    stop.free()
+    kill.free()
+    let _ = base.must(gone, "the bridge's tasks ended")
+}
+
+// ---- the state directory: a save, a restore, a loss ----
+
+/// A copy of the bridge's state directory (`<dir>/bridge`), as a save of
+/// `/data` holds it (none, when the bridge had written none yet).
+pub struct Saved {
+    pub copy: str,
+}
+
+pub fn state_dir(dir: str) -> str {
+    paths.join(dir, "bridge")
+}
+
+/// Copies the state of the directory `from` into `to` (made fresh): its
+/// snapshot and its log (store.rs), each if there is one. Their temporary
+/// twins are left behind: the bridge renames them into place whole and
+/// never reads them, so a save that caught one would hold nothing a
+/// restore uses.
+pub fn copy_state(from: str, to: str) needs { bridge.All } {
+    let _ = (try files.remove_dir_all(to))
+    base.sure((try files.create_dir_all(to)), "a copy's directory")
+    for name in [fragment.bridge.store.SNAPSHOT, fragment.bridge.store.LOG] {
+        match (try files.copy(paths.join(from, name), paths.join(to, name))) {
+            .Ok(_) => {}
+            .Err(e) if e.kind == os.Kind.NotFound => {}
+            .Err(e) => base.broken<()>("$from: $e"),
+        }
+    }
+}
+
+/// The steps the state's log in `state` (`<dir>/bridge`) holds past its
+/// snapshot (its lines but the first), and its bytes.
+pub fn logged(state: str) -> (u64, u64) needs { bridge.All } {
+    let log = base.sure((try files.read(paths.join(state, fragment.bridge.store.LOG))), "a log")
+    (log.filter({ b => b == '\n' }).len().saturating_sub(1), log.len())
+}
+
+/// The save: the state directory as it is now, and the runtime's memory
+/// (`script_remembering`) beside it.
+pub fn save_state(dir: str) -> Saved needs { bridge.All } {
+    let copy = paths.join(dir, "saved-${bridge.unique()}")
+    copy_state(state_dir(dir), copy)
+    copy_tree(memory_dir(dir), paths.join(copy, "memory"))
+    Saved { copy }
+}
+
+/// The restore: the state directory, and the runtime's memory, go back to
+/// the save (a rollback).
+pub fn restore_state(dir: str, saved: Saved) needs { bridge.All } {
+    copy_state(saved.copy, state_dir(dir))
+    copy_tree(paths.join(saved.copy, "memory"), memory_dir(dir))
+}
+
+/// The loss: no state directory at all, and no memory of the runtime's (a
+/// `/data` gone).
+pub fn lose_state(dir: str) needs { bridge.All } {
+    let _ = (try files.remove_dir_all(state_dir(dir)))
+    lose_memory(dir)
+}
+
+// ---- the hold (docs/computers.md: a sleep's mark before its save) ----
+
+/// Where the tests' bridges look for the hold.
+pub fn hold_path(dir: str) -> str {
+    paths.join(dir, "hold")
+}
+
+/// Waits until `done` (looked at every 50 ms), for at most `ms`.
+pub fn until(ms: u64, what: str, done: () -> bool) needs { bridge.All } {
+    let started = std.sys.Clock.now()
+    // bounded by `ms`
+    while !done() {
+        assert std.sys.Clock.now().saturating_sub(started) < os.ms(ms) // waited {ms} ms for {what}
+        let _ = task.sleep(os.ms(50))
+    }
+}
+
+/// Where the tests' bridges answer the hold.
+pub fn held_path(dir: str) -> str {
+    paths.join(dir, "held")
+}
+
+/// The platform holds the computer, as a save does (a sleep's included),
+/// clearing any answer to an earlier hold first.
+pub fn hold(dir: str) needs { bridge.All } {
+    let _ = (try files.remove_file(held_path(dir)))
+    base.sure((try files.write(hold_path(dir), b"")), "the hold touched")
+}
+
+/// Whether the bridge answered the hold (`held`).
+pub fn held(dir: str) -> bool needs { bridge.All } {
+    files.exists(held_path(dir))
+}
+
+/// The hold is gone (the save done, the sleep called off, or a new
+/// container), and its answer with it.
+pub fn unhold(dir: str) needs { bridge.All } {
+    let _ = (try files.remove_file(hold_path(dir)))
+    let _ = (try files.remove_file(held_path(dir)))
+}
+
+// ---- runs ----
+
+/// Each turn a runtime was given (`Command::Start`), in order, across every
+/// life of a test.
+/// (A handle: `share` for each holder, `free` at its end.)
+pub struct Runs { priv v0: std.sync.Shared<std.sync.Mutex<Vec<str>>> }
+
+pub fn Runs.new() -> Runs {
+    Runs { v0: std.sync.Shared.new_mutex([]) }
+}
+
+pub fn Runs.all(me: Runs) -> Vec<str> {
+    me.v0.with_mutex({ mut all => all.clone() })
+}
+
+/// How many times `turn` was run.
+pub fn Runs.of(me: Runs, turn: str) -> u64 {
+    me.v0.with_mutex({ mut all => all.filter({ t => t == turn }).len() })
+}
+
+pub fn Runs.share(me: Runs) -> Runs {
+    Runs { v0: me.v0.share() }
+}
+
+pub fn Runs.free(move me: Runs) {
+    let Runs { v0 } = move me
+    v0.release_mutex()
+}
+
+/// `inner`, recording each turn it is given in `runs`.
+pub fn counting(stage: Stage, move inner: fragment.bridge.runtime.Runtime, runs: Runs) -> fragment.bridge.runtime.Runtime needs { bridge.All } {
+    around(stage, move inner, .Counts { runs: runs.share() })
+}
+
+/// `inner`, but a turn whose message says `refuse` ends at once, as a
+/// runtime that could not take it (Claude Code stopped while it signs in):
+/// an error, never `Event::Taken`.
+pub fn refusing(stage: Stage, move inner: fragment.bridge.runtime.Runtime) -> fragment.bridge.runtime.Runtime needs { bridge.All } {
+    around(stage, move inner, .Refuses)
+}
+
+/// A runtime round another (Rust's `Counting` and `Refusing`), which the
+/// bridge has as `Runtime.Lent`.
+priv struct Round {
+    inner: fragment.bridge.runtime.Runtime,
+    how: How,
+    ios: chan.Queue<fragment.bridge.runtime.RuntimeIo>,
+    ended: chan.Queue<Result<(), fragment.bridge.runtime.RuntimeError>>,
+}
+
+priv enum How { Counts { runs: Runs }, Refuses }
+
+priv fn around(stage: Stage, move inner: fragment.bridge.runtime.Runtime, move how: How) -> fragment.bridge.runtime.Runtime needs { bridge.All } {
+    let ios = chan.Queue.new<fragment.bridge.runtime.RuntimeIo>(1)
+    let ended = chan.Queue.new<Result<(), fragment.bridge.runtime.RuntimeError>>(1)
+    let lent = fragment.bridge.runtime.Lent { name: inner.name(), menu: [], hears: false, memory: inner.memory(), ios: ios.share(), ended: ended.share() }
+    stage.jobs.go(.Round { round: Round { inner: move inner, how: move how, ios: move ios, ended: move ended } })
+    fragment.bridge.runtime.Runtime.Lent { it: move lent }
+}
+
+priv fn Round.run(move me: Round) needs { bridge.All } {
+    let Round { inner, how, ios, ended } = move me
+    match move ios.recv() {
+        .Some(io) => {
+            let fragment.bridge.runtime.RuntimeIo { commands, events, shutdown, held, unquiet } = move io
+            let to_inner = chan.Queue.new<fragment.bridge.runtime.Command>(256)
+            let its = fragment.bridge.runtime.RuntimeIo { commands: to_inner.share(), events: events.share(), shutdown: move shutdown, held: move held, unquiet: move unquiet }
+            // it ends as its inner does, or with the bridge that lent it, a
+            // kill's included
+            let given = chan.Queue.new<(fragment.bridge.runtime.Runtime, fragment.bridge.runtime.RuntimeIo)>(1)
+            if given.put((move inner, move its)) is .Some(back) {
+                let (r, io) = move back
+                r.free()
+                io.free()
+            }
+            let r = race {
+                inner_ran(given)
+                hands_on(commands, events, to_inner, how)
+                let_go(ended)
+            }
+            given.free_with({ move g => { let (r, io) = move g; r.free(); io.free() } })
+            to_inner.close()
+            to_inner.free()
+            commands.close()
+            commands.free()
+            events.free()
+            if r is .Some(r) {
+                let _ = ended.send(r)
+            }
+        }
+        // never run
+        .None => inner.free(),
+    }
+    match move how {
+        .Counts { runs } => runs.free(),
+        .Refuses => {}
+    }
+    ios.free_with({ move io => io.free() })
+    ended.close()
+    ended.free()
+}
+
+priv fn inner_ran(given: chan.Queue<(fragment.bridge.runtime.Runtime, fragment.bridge.runtime.RuntimeIo)>) -> Option<Result<(), fragment.bridge.runtime.RuntimeError>> needs { bridge.All } {
+    match move given.recv() {
+        .Some(g) => {
+            let (inner, io) = move g
+            .Some(try inner.run(move io))
+        }
+        .None => .None,
+    }
+}
+
+/// The bridge's commands handed on, each turn counted or refused.
+priv fn hands_on(commands: chan.Queue<fragment.bridge.runtime.Command>, events: chan.Queue<fragment.bridge.runtime.Event>, to_inner: chan.Queue<fragment.bridge.runtime.Command>, how: How) -> Option<Result<(), fragment.bridge.runtime.RuntimeError>> needs { bridge.All } {
+    // bounded by the bridge: ends when it closes its queue
+    while commands.recv() is .Some(c) {
+        if c is .Start(ts) {
+            match how {
+                .Counts { runs } => runs.v0.with_mutex({ mut all => all.push(ts.turn.clone()) }),
+                .Refuses => if ts.text.contains("refuse") {
+                    let outcome = fragment.bridge.records.Outcome.Error("it could not take it")
+                    let _ = events.send(fragment.bridge.runtime.Event.End { turn: ts.turn.clone(), outcome })
+                    continue
+                },
+            }
+        }
+        if !to_inner.send(c) {
+            break
+        }
+    }
+    to_inner.close()
+    // its inner ends by itself, or is let go
+    let _ = task.select<()>({ mut w => if w.at(clock.NEVER) { .Some(()) } else { .None } })
+    .None
+}
+
+/// Once the bridge no longer waits for its end.
+priv fn let_go(ended: chan.Queue<Result<(), fragment.bridge.runtime.RuntimeError>>) -> Option<Result<(), fragment.bridge.runtime.RuntimeError>> needs { bridge.All } {
+    let _ = task.select<()>({ mut w => if ended.poll(w) is .Some(_) { .Some(()) } else { .None } })
+    .None
+}
+
+/// The next connection, or none once `over` turns true.
+pub fn next_of(l: net.Listener, over: chan.Watch<bool>) -> Option<net.Stream> needs { bridge.All } {
+    // bounded by the test
+    loop {
+        let r = task.select<Option<net.Stream>>({ mut w =>
+            match move l.poll(mut w) {
+                .Some(.Ok(s)) => .Some(.Some(move s)),
+                .Some(.Err(_)) => .None,
+                .None => if over.is(true, w) { .Some(.None) } else { .None },
+            }
+        })
+        match move r {
+            .Some(s) => return move s,
+            .None => return .None,
+        }
+    }
+}
+
+/// `n.to_be_bytes()`.
+pub fn be16(n: u16) -> Vec<u8> {
+    [(n >> 8).to_u8(), (n & 0xff).to_u8()]
+}
+
+pub fn be32(n: u32) -> Vec<u8> {
+    [(n >> 24).to_u8(), ((n >> 16) & 0xff).to_u8(), ((n >> 8) & 0xff).to_u8(), (n & 0xff).to_u8()]
+}
+
+/// The same for an `i32`, its two's complement.
+pub fn be_i32(n: i32) -> Vec<u8> {
+    be32((n.to_i64() & 0xffff_ffff).to_u32())
+}
+
+/// `n.unsigned_abs()`.
+pub fn unsigned(n: i32) -> u64 {
+    let n = n.to_i64()
+    (if n < 0 { -n } else { n }).to_u64()
+}
+
+/// One HTTP/1.1 request to the screen port, read to its end: its status
+/// and body.
+pub fn http(the_base: fragment.bridge.net.Base, method: str, path: str, headers: [(str, str)], body: [u8]) -> (u16, str) needs { bridge.All } {
+    let s = base.sure((try net.connect(the_base.host, the_base.port, clock.after(os.secs(30)))), "the screen answers")
+    let req = "$method $path HTTP/1.1\r\nhost: ${the_base.authority()}\r\nconnection: close\r\ncontent-length: ${body.len()}\r\n"
+    for (k, v) in headers {
+        req.push("$k: $v\r\n")
+    }
+    req.push("\r\n")
+    base.sure((try s.write_all(std.bytes.of_str(req))), "its head goes")
+    base.sure((try s.write_all(body)), "its body goes")
+    let got: Vec<u8> = []
+    let buf = Vec.zeroed_u8(64 * 1024)
+    loop {
+        let n = base.sure((try s.read(mut buf)), "its answer comes")
+        if n == 0 {
+            break
+        }
+        got.push_bytes(buf[..n])
+    }
+    s.close()
+    let got = std.text.from_utf8_lossy(got)
+    let words = seq.keep(got.split(" "), { w => !w.is_empty() })
+    let status: u16 = if words.len() > 1 { (try ints.u16_radix(base.trim(words[1]), 10)).ok() ?? 0 } else { 0 }
+    let body = if base.split_once(got, "\r\n\r\n") is .Some((_, b)) { b.clone() } else { "" }
+    (status, body)
+}

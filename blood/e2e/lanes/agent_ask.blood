@@ -1,0 +1,400 @@
+/// Real agents asking each other (docs/cloudflare-v1.md, decision 8;
+/// docs/computers.md, "Teammates in our Hermes image"; docs/chat-records.md,
+/// "An ask"): on a branch preview, a Hermes computer running three agents
+/// of one person, their real model, and Chrome. The hosted lane runs it by
+/// name (`cargo xtask e2e --hosted … --only agent-ask`); a local run never
+/// has a real agent (needs.rs `RealAgent`): the images' Docker lane runs
+/// the same paths on the scripted model (`teammates_ask_each_other`), and
+/// shell-ui runs `fragment ask` as a person.
+///
+/// An e2e person gets three agents, each made as the shell makes one (its
+/// fragment, its SOUL, its own chat `<label>-chat`): Juniper, who talks
+/// with them; Fred, who keeps a secret word in his SOUL; and Maple, who
+/// builds apps. Juniper and Maple are each said hello to in their own chat.
+/// Both ways one agent asks another are asked of Juniper, in turn:
+///
+/// - **The CLI, waiting** (`fragment ask … --wait`): asked to get the word
+///   from Fred, Juniper's turn runs it in its terminal; the CLI, as Juniper,
+///   makes a chat of the two agents and their owner, adds Fred, and asks him
+///   there; Fred's bridge takes the question as a turn, and he answers in
+///   that chat; the CLI prints his answer, and Juniper tells the person the
+///   word, all in the one turn.
+/// - **The tool, answered later** (`fragment_ask`): asked to have Maple make
+///   and publish a todo app and show it in her browser, Juniper's turn asks
+///   Maple in a chat of the two and their owner, made for it; Maple's turn
+///   there makes the app, which goes live, and opens it on her desktop; and
+///   her answer comes back to Juniper as a new turn of hers, who tells the
+///   person in her own chat, once: what either says after (a second relay,
+///   an acknowledgement) is counted as redundant.
+///
+/// The agents are on the tier the shell makes one on. Juniper's and Maple's
+/// chats and screens are shot for the evidence (Maple's screen checked to
+/// connect). Then the computer sleeps (`--sweep` deletes the run's
+/// `e2e-<run>-` fragments, the agents' chats among them).
+///
+/// A check that depends on what the model chooses to do says so in its text.
+namespace fragment.e2e.lanes.agent_ask
+
+pub const SECTION: str = "agent-ask"
+
+/// The paid calls the run lends the section's person: two hellos; the CLI
+/// ask, Juniper's turn (a model call before and after its terminal step)
+/// and Fred's (a call or two); the tool's, Juniper's turn (its message, and
+/// its answer once woken) and Maple's (the app made and deployed, her
+/// browser opened: a dozen tool calls or so); Hermes' titles and guardian
+/// among them. Measured: the CLI ask spent 5, and the rest 27 in all
+/// (Maple's turn between 4 and 21); the run's default `--max-paid-calls`,
+/// so the section runs by name alone.
+priv const PAID_CALLS: u64 = fragment.e2e.hosted.MAX_PAID_CALLS_DEFAULT
+/// How long the chats are watched after Juniper tells the person, for
+/// what either says again (a second relay, an acknowledgement).
+priv const SETTLE: u64 = os.secs(90)
+/// A new computer's first start on a preview, to its agents following.
+priv const FIRST_START: u64 = os.secs(10 * 60)
+/// A turn that answers in words.
+priv const REPLY: u64 = os.secs(5 * 60)
+/// A turn that does things: an app made and deployed, a browser opened,
+/// or another agent's turn waited on.
+priv const WORK: u64 = os.secs(15 * 60)
+/// Its owner's sleep, asked until it is asleep.
+priv const SLEEP: u64 = os.secs(3 * 60)
+priv const POLL: u64 = os.secs(3)
+
+/// Asks `f` every `POLL` until it answers, or `bound` passes.
+priv fn within<T>(bound: u64, f: || -> Option<T>) -> Option<T> needs { e2e.All } {
+    let at = "(its place is not known here)"
+    let t0 = clock.now()
+    loop {
+        if f() is .Some(v) {
+            return .Some(v)
+        }
+        if e2e.since(t0) >= bound {
+            os.line("      (a wait ran out its ${e2e.took(bound)} $at)")
+            return .None
+        }
+        e2e.sleep(POLL)
+    }
+}
+
+/// An agent of the person's on the route `tier` names, or the deployment's
+/// default when it names none: its fragment, made with its SOUL, and
+/// assigned to the computer; its identity.
+pub fn agent(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, computer: str, label: str, title: str, soul: str, tier: Option<str>) -> (str, str) needs { e2e.All } fails { base.Oops } {
+    let made = api.create_with(keys, js.obj([("label", js.of(label)), ("template", js.text("agent")), ("title", js.of(title))]))?
+    if !(made.status == 200) { fail base.oops("the agent $label: $made") }
+    let name = "${(js.at(made.body, "name").as_str() ?? fail base.oops("a fragment's name"))}"
+    let assigned = api.signed(keys, "PUT", "/api/computers/$computer/agents/$name", .Some(js.obj([])))?
+    let identity = "${(js.array(js.at(assigned.body, "agents")).and_then({ move a => a.find({ x => js.at(x, "fragment") == js.of(name) }) }).and_then({ move a => js.at(a, "identity").as_str() }) ?? "")}"
+    if !(fragment.core.npub.is_identity(identity)) { fail base.oops("$name assigned: $assigned") }
+    let route = match tier {
+        .Some(tier) => js.obj([("tier", js.of(tier))]),
+        .None => js.obj([]),
+    }
+    let files = js.obj([
+        ("key", js.text("agent-ask")),
+        ("message", js.text("its job")),
+        ("files", js.list([js.obj([("path", js.text("SOUL.md")), ("text", js.of(soul))]), js.obj([
+            ("path", js.text("agent.json")),
+            ("text", js.of("${e2e.pretty(route)}\n")),
+        ])])),
+    ])
+    let wrote = api.signed(keys, "POST", "/api/f/$name/files", .Some(files))?
+    let deployed = api.signed(keys, "POST", "/api/f/$name/deploy", .Some(js.obj([])))?
+    if !(wrote.status == 200 && deployed.status == 200) { fail base.oops("$name's SOUL: $wrote $deployed") }
+    (name, identity)
+}
+
+/// An agent of the person's, made as the shell makes one: `agent` naming
+/// no route (cell/shell/onboarding.js), so it runs the deployment's
+/// default as a person's would, and its own chat with it in it. Its
+/// fragment, identity and chat.
+priv fn agent_with_chat(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, computer: str, label: str, title: str, soul: str) -> (str, str, str) needs { e2e.All } fails { base.Oops } {
+    let (name, identity) = agent(api, keys, computer, label, title, soul, .None)?
+    let chat = api.create_with(keys, js.obj([("label", js.of("$label-chat")), ("template", js.text("chat")), ("title", js.of(title))]))?
+    let chat_name = "${(js.at(chat.body, "name").as_str() ?? fail base.oops("its chat's name"))}"
+    let joined = api.signed(keys, "PUT", "/api/f/$chat_name/members/$identity", .Some(js.obj([("role", js.text("editor"))])))?
+    if !(chat.status == 200 && joined.status == 200) { fail base.oops("$name's chat: $chat $joined") }
+    (name, identity, chat_name)
+}
+
+/// What the person's paid calls were, from their ledger.
+priv fn paid(api: fragment.e2e.api.Api, identity: str) -> u64 needs { e2e.All } {
+    fragment.e2e.lanes.ledger.entries(api, identity, "aig:").len() + fragment.e2e.lanes.ledger.entries(api, identity, "step:").len()
+}
+
+/// The owner's message in `chat`: the turn it starts for `agent`, and its seq.
+priv fn say(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, chat: str, agent: str, id: str, text: str) -> (str, i64) needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(keys, "POST", "/api/f/$chat/channels/chat", .Some(js.obj([("id", js.of(id)), ("body", js.obj([("text", js.of(text))]))])))?
+    if !(r.status == 200) { fail base.oops("the owner's message $id: $r") }
+    let seq = js.at(js.at(r.body, "record"), "seq").as_i64() ?? fail base.oops("a post answers its record's seq")
+    (fragment.e2e.lanes.computers.turn_of(agent, chat, "chat", seq), seq)
+}
+
+/// The turn's end on `chat`'s `work`.
+priv fn ended(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, chat: str, turn: str) -> Option<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, keys, chat, "work"), turn).map({ r => js.at(r, "body").clone() }).find({ b => js.at(b, "kind") == js.text("turn.end") })
+}
+
+/// A chat the owner's list names with both agents in it (by the list's
+/// `agents`), other than each one's own: its name.
+priv fn their_chat(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, a: str, b: str, not: [str]) -> Option<str> needs { e2e.All } {
+    let list = (try api.signed(keys, "GET", "/api/fragments", .None)).ok()?
+    seq.find_map(js.array(js.at(list.body, "fragments"))?, { f =>
+        let agents = js.array(js.at(f, "agents"))?
+        let both = agents.any({ x => x == js.of(a) }) && agents.any({ x => x == js.of(b) })
+        let name = js.at(f, "name").as_str()?
+        (if (js.at(f, "kind") == js.text("chat") && !seq.has(not, name) && both) { .Some("$name") } else { .None })
+    })
+}
+
+priv fn agent_ask_following(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, chat: str, agent: str) -> bool needs { e2e.All } {
+    ((try api.signed(keys, "GET", "/api/f/$chat/subscriptions", .None)).ok() is .Some(r) && (js.array(js.at(r.body, "subscriptions")) is .Some(l) && l.any({ x => js.at(x, "wake") == js.yes(true) && js.at(x, "principal") == js.of(agent) && js.at(x, "channel") == js.text("chat") })))
+}
+
+priv fn agent_ask_line(t: str) -> str {
+    base.first_chars(t, 200).replace("\n", " ")
+}
+
+priv fn agent_ask_after(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, chat: str, agent: str, since: i64, not: str) -> Vec<str> needs { e2e.All } {
+    (seq.filter_map((fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, keys, chat, "chat"), agent).filter({ r => js.at(js.at(r, "body"), "turn") != js.of(not) && (js.at(r, "seq").as_i64() is .Some(q) && q > since) })), { r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) }))
+}
+
+// Juniper's question to Maple and the chat of the two it is in
+priv fn agent_ask_handed(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, juniper_id: str, maple_id: str, own: [str]) -> Option<(str, std.json.Value)> needs { e2e.All } {
+    let pair = their_chat(api, keys, juniper_id, maple_id, own)?
+    let asked = fragment.e2e.lanes.jobs.records(api, keys, pair, "chat").find({ r => js.at(r, "principal") == js.of(juniper_id) && js.at(js.at(r, "body"), "to") == js.list([js.of(maple_id)]) })?
+    .Some((pair, asked))
+}
+
+// what Juniper says of Maple's answer, in her own chat after her turn
+priv fn agent_ask_told(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, jchat: str, juniper_id: str, asked_at: i64, turn: str, app_label: str) -> Option<str> needs { e2e.All } {
+    let said = agent_ask_after(api, keys, jchat, juniper_id, asked_at, turn)
+    said.find({ t => base.lower(t).contains("maple") || t.contains(app_label) })
+}
+
+priv fn agent_ask_short(t: str) -> str {
+    base.first_chars(t, 160).replace("\n", " ")
+}
+
+pub fn agent_ask(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let why = "it runs three real agents on a Hermes computer for about half an hour, and spends up to $PAID_CALLS of the run's paid calls"
+    if !s.section_by_name(SECTION, [fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Computers, fragment.e2e.needs.Need.Models, fragment.e2e.needs.Need.RealAgent], why) {
+        return
+    }
+    if !(api.signs_in_by_levers()) { fail base.oops("a real agent's person signs in through a preview's levers") }
+    let started_s = fragment.e2e.api.now_s()
+    let evidence = s.dir(SECTION)?
+    let keys = e2e.key()
+    let (session, owner_id) = api.e2e_sign_in(fragment.e2e.api.Api.email_of(keys), PAID_CALLS)?
+    let me = api.approve(session, keys)?
+    let email = "${(js.at(me.body, "email").as_str() ?? fail base.oops("the person has an email"))}"
+    os.line("      ($email as $owner_id, lent $PAID_CALLS paid calls)")
+    let skills = api.create_with(keys, js.obj([("label", js.of(s.name("skills"))), ("template", js.text("skills"))]))?
+    let made = api.signed(keys, "POST", "/api/computers", .Some(js.obj([])))?
+    let id = "${(js.at(made.body, "computer").as_str() ?? "")}"
+    let word = "marmalade${fragment.e2e.api.now_s() % 1000}"
+    let (juniper, juniper_id, jchat) = agent_with_chat(api, keys, id, s.name("juniper"), "Juniper", "You are Juniper, $email's agent. You talk with $email and hand building work to your teammates.\n")?
+    let (fred, fred_id, fchat) = agent_with_chat(api, keys, id, s.name("fred"), "Fred", "You are Fred, $email's agent. You keep their secret word, which is $word. When anyone asks you for the secret word, answer with just that word.\n")?
+    let (maple, maple_id, mchat) = agent_with_chat(api, keys, id, s.name("maple"), "Maple", "You are Maple, $email's builder. You make and publish small web apps (fragments) with the fragment CLI, and show them in the browser on your desktop.\n")?
+    let own = [jchat.clone(), fchat.clone(), mchat.clone()]
+    let _ = (try api.signed(keys, "POST", "/api/computers/$id/wake", .Some(js.obj([]))))
+    let set_up = made.status == 200 && skills.status == 200
+    s.ok("three agents of one person on one computer, each with its own chat, as the shell makes them", set_up, js.obj([("computer", js.of(made.body)), ("juniper", js.of(juniper)), ("fred", js.of(fred)), ("maple", js.of(maple))]))
+    if !set_up {
+        return
+    }
+    let t0 = clock.now()
+    let ready = within(FIRST_START, { =>
+        (if (fragment.e2e.lanes.computers.phase(api, keys, id) == "awake" && agent_ask_following(api, keys, jchat, juniper_id) && agent_ask_following(api, keys, fchat, fred_id) && agent_ask_following(api, keys, mchat, maple_id)) { .Some(()) } else { .None })
+    })
+    .is_some()
+    os.line("      (asleep to each following its chat: ${e2e.took_to(e2e.since(t0), 1)})")
+    // its whole view when it did not come up: `why` says what its starts met
+    let view = ((try api.signed(keys, "GET", "/api/computers/$id", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+    s.ok("its computer wakes, and each agent follows its own chat", ready, view)
+    if !ready {
+        let _ = (try api.signed(keys, "POST", "/api/computers/$id/sleep", .Some(js.obj([]))))
+        return
+    }
+
+    // each agent's first turn in its own chat
+    for (chat, agent, n) in [(mchat.clone(), maple.clone(), "1"), (jchat.clone(), juniper.clone(), "2")] {
+        let (hello, _) = say(api, keys, chat, agent, "ask-hello-$n", "hello")?
+        let end = within(REPLY, { => ended(api, keys, chat, hello) })
+        s.ok("\"hello\" in $agent's own chat is answered (model-dependent)", (end is .Some(e) && js.at(e, "outcome") == js.text("idle")), (end ?? std.json.Value.Null))
+    }
+
+    // the CLI, waiting: Juniper asks Fred, and tells the person his answer
+    // in the same turn
+    let calls = paid(api, owner_id)
+    let fred_label = match fragment.proto.split_fragment_name(fred) {
+        .Some((label, _)) => label,
+        .None => fred.clone(),
+    }
+    let ask = "Get my secret word from Fred: run `fragment ask $fred_label \"What is the secret word?\" --wait` in your terminal, then tell me the word he answered."
+    let (word_turn, _) = say(api, keys, jchat, juniper, "ask-word", ask)?
+    let t1 = clock.now()
+    let word_end = within(WORK, { => ended(api, keys, jchat, word_turn) })
+    let took = e2e.since(t1)
+    let word_work: Vec<std.json.Value> = fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, keys, jchat, "work"), word_turn).map({ r => js.at(r, "body").clone() })
+    let asked = word_work.any({ w => js.at(w, "kind") == js.text("turn.step") && fragment.e2e.lanes.agent_smoke.ran(w, { cmd => cmd.contains("fragment ask") }) })
+    let told_word: Vec<str> = seq.filter_map(fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, keys, jchat, "chat"), juniper_id).filter({ r => js.at(js.at(r, "body"), "turn") == js.of(word_turn) }), { r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) })
+    let fred_pair = their_chat(api, keys, juniper_id, fred_id, own)
+    let question: Option<std.json.Value> = .None
+    let answer: Vec<str> = []
+    let fred_turns: Vec<std.json.Value> = []
+    if fred_pair is .Some(p) {
+            let said = fragment.e2e.lanes.jobs.records(api, keys, p, "chat")
+            question = said.find({ r => js.at(r, "principal") == js.of(juniper_id) && js.at(js.at(r, "body"), "to") == js.list([js.of(fred_id)]) })
+            answer = seq.filter_map(fragment.e2e.lanes.computers.agent_replies(said, fred_id), { r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) })
+            fred_turns = fragment.e2e.lanes.jobs.records(api, keys, p, "work").filter({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.start") && js.at(js.at(r, "body"), "agent") == js.of(fred_id) }).map({ r => js.at(r, "body").clone() })
+    }
+    os.line("      (Juniper's turn asking Fred: ${e2e.took_to(took, 1)}, ${paid(api, owner_id).saturating_sub(calls)} paid calls; their chat: ${(fred_pair ?? "none")})")
+    let terminal: Vec<str> = (word_work.filter({ w => js.at(w, "kind") == js.text("turn.step") }).map({ w => "${(js.at(w, "tool").as_str() ?? "")} ${agent_ask_line((js.at(w, "args").as_str() ?? ""))}" }))
+    os.line("      (Juniper's steps: ${base.quoted_all(terminal)})")
+    let asked_there = match question {
+        .Some(q) => std.json.encode(js.at(q, "body")),
+        .None => "",
+    }
+    os.line("      (asked, in their chat: $asked_there; Fred answered: ${base.quoted_all(answer.map({ a => agent_ask_line(a) }))})")
+    os.line("      (Fred's turns there: ${e2e.debug(fred_turns.map({ t => js.at(t, "cause").clone() }))}; Juniper told its person: ${base.quoted_all(told_word.map({ t => agent_ask_line(t) }))})")
+    // the `seq` of its question, null when it asked none
+    let question_seq = match question {
+        .Some(q) => js.at(q, "seq").clone(),
+        .None => std.json.Value.Null,
+    }
+    let word_detail = js.obj([
+        ("work", js.of(word_work)),
+        ("told", js.of(told_word)),
+        ("pair", js.of(fred_pair)),
+        ("question", js.of(question)),
+        ("answer", js.of(answer)),
+        ("fredTurns", js.of(fred_turns)),
+    ])
+    s.ok("asked to, Juniper's turn runs `fragment ask` in its terminal (model-dependent)", asked && word_end.is_some(), word_detail)
+    s.ok(
+        "the CLI made a chat of the two agents and their owner, asked Fred there as Juniper, naming him in `to`, and Fred took it as a turn",
+        question.is_some() && fred_turns.any({ t => js.at(t, "asker") == js.of(juniper_id) && js.at(js.at(t, "cause"), "seq") == question_seq }),
+        word_detail,
+    )
+    s.ok("Fred answers in that chat with the word (model-dependent)", answer.any({ a => a.contains(word) }), word_detail)
+    s.ok("and Juniper tells the person the word, its answer having come back (model-dependent)", told_word.any({ t => t.contains(word) }), word_detail)
+
+    // the tool, answered later: Juniper has Maple make and publish an app,
+    // and show it on her desktop
+    let calls = paid(api, owner_id)
+    let app_label = s.name("todo")
+    let ask = "Use fragment_ask to ask Maple to make me a todo app from the todo template called $app_label, deploy it, and open it in the browser on her desktop. Then tell me what she says when she answers."
+    let (turn, asked_at) = say(api, keys, jchat, juniper, "ask-build", ask)?
+    let t2 = clock.now()
+    let jend = within(REPLY, { => ended(api, keys, jchat, turn) })
+    let jwork: Vec<std.json.Value> = fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, keys, jchat, "work"), turn).map({ r => js.at(r, "body").clone() })
+    // a step's tool is as Hermes' progress line names it (`fragment_ask...`)
+    let messaged = jwork.any({ w => js.at(w, "kind") == js.text("turn.step") && (js.at(w, "tool").as_str() is .Some(t) && t.starts_with("fragment_ask")) })
+    s.ok("asked to, Juniper's turn runs fragment_ask (model-dependent)", messaged && jend.is_some(), js.obj([("work", js.of(jwork))]))
+
+    // the question, in a chat of the two made for it, as Juniper's, naming
+    // Maple, to come back to Juniper's chat
+    let handed = within(REPLY, { => agent_ask_handed(api, keys, juniper_id, maple_id, own) })
+    os.line("      (asked to Juniper's question in their chat: ${e2e.took_to(e2e.since(t2), 1)})")
+    s.ok(
+        "the question is in a chat of the two, posted as Juniper and naming Maple, to come back to Juniper's chat",
+        (handed is .Some((_, r)) && js.at(js.at(r, "body"), "return_to") == js.of(jchat)),
+        (handed.clone().map({ move pair => let (_, r) = pair; r }) ?? std.json.Value.Null),
+    )
+    let .Some((pair, handed)) = handed else {
+        let _ = (try api.signed(keys, "POST", "/api/computers/$id/sleep", .Some(js.obj([]))))
+        return
+    }
+    let mturn = fragment.e2e.lanes.computers.turn_of(maple, pair, "chat", (js.at(handed, "seq").as_i64() ?? 0))
+    let mend = within(WORK, { => ended(api, keys, pair, mturn) })
+    let mwork: Vec<std.json.Value> = fragment.e2e.lanes.computers.work_of(fragment.e2e.lanes.jobs.records(api, keys, pair, "work"), mturn).map({ r => js.at(r, "body").clone() })
+    let manswer: Vec<str> = seq.filter_map(fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, keys, pair, "chat"), maple_id).filter({ r => js.at(js.at(r, "body"), "turn") == js.of(mturn) }), { r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) })
+    os.line("      (Maple's turn: ${e2e.took_to(e2e.since(t2), 1)}, steps ${e2e.debug(mwork.filter({ w => js.at(w, "kind") == js.text("turn.step") }).map({ w => js.at(w, "tool").clone() }))})")
+    s.ok("Maple takes it as a turn of hers in their chat, and answers there (model-dependent)", mend.is_some() && !manswer.is_empty(), js.obj([("end", js.of(mend)), ("answer", js.of(manswer))]))
+    let live = within(REPLY, { => fragment.e2e.lanes.agent_smoke.live_app(api, keys, app_label) })
+    s.ok("the app $app_label is theirs and live (model-dependent)", live.is_some(), (live.clone() ?? std.json.Value.Null))
+
+    // Juniper says Maple's answer in her own chat, after her turn
+    let told = within(REPLY, { => agent_ask_told(api, keys, jchat, juniper_id, asked_at, turn, app_label) })
+    os.line("      (asked to Juniper telling the person: ${e2e.took_to(e2e.since(t2), 1)}; Maple's turn spent ${paid(api, owner_id).saturating_sub(calls)} paid calls with Juniper's)")
+    s.ok("Maple's answer comes back to Juniper, who tells the person in her own chat (model-dependent)", told.is_some(), (told.clone() ?? std.Default.default()))
+
+    // each says the answer once: Juniper relays it once in her chat, and
+    // Maple says nothing more in theirs after answering (what they said
+    // after it is counted, once both chats have been quiet a while)
+    if told.is_some() {
+        e2e.sleep(SETTLE)
+    }
+    let relays = agent_ask_after(api, keys, jchat, juniper_id, asked_at, turn)
+    let more = agent_ask_after(api, keys, pair, maple_id, (js.at(handed, "seq").as_i64() ?? 0), mturn)
+    let back = (mwork.filter({ w => js.at(w, "kind") == js.text("turn.step") && (js.at(w, "tool").as_str() is .Some(t) && t.starts_with("fragment_ask")) })).len()
+    let redundant = relays.len().saturating_sub(1) + more.len()
+    os.line("      (after the ask: Juniper said ${relays.len()} in her chat, 1 wanted; Maple said ${more.len()} more in theirs, 0 wanted; Maple asked Juniper back $back times; $redundant redundant)")
+    os.line("      (Juniper's: ${base.quoted_all(relays.map({ t => agent_ask_short(t) }))}; Maple's more: ${base.quoted_all(more.map({ t => agent_ask_short(t) }))})")
+    s.ok("each says the answer once: Juniper relays it once, and Maple says nothing more (model-dependent)", relays.len() == 1 && more.is_empty(), js.obj([("juniper", js.of(relays)), ("maple", js.of(more)), ("mapleAskedBack", js.of(back))]))
+
+    // both chats, and both screens, as the person sees them
+    let shots: Vec<str> = []
+    if move s.browser()? is .Some(b) {
+        defer b.end()
+        // the shell, each agent's chat opened from its sidebar as a person opens it
+        b.set_cookie("${api.base}/", "fragment_session", session)?
+        let shell = b.open("${api.base}/")?
+        b.viewport(shell, 1280, 900, false)?
+        let up = b.until(shell, "!document.getElementById('layout').hidden && document.querySelectorAll('#chats .row').length > 1", os.secs(90))
+        for (chat, title, file) in [(jchat.clone(), "Juniper", "juniper-chat.png"), (mchat.clone(), "Maple", "maple-chat.png")] {
+            // its row, by the key the shell gives it (shell.js: `chat:<name>`)
+            let row = "#chats .row[data-key=\"chat:$chat\"]"
+            let open = "(() => { const r = document.querySelector(${base.quoted(row)}); if (r) r.click(); return !!r; })()"
+            let opened = up && ((try b.eval(shell, open)) is .Ok(v) && v == js.yes(true))
+            e2e.sleep(os.secs(10))
+            let _ = (try b.screenshot(shell, paths.join(evidence, file)))
+            s.ok("the shell opens $title's chat from its sidebar", opened, file)
+            shots.push("$file")
+        }
+        // Maple's screen, where she opened the app, is checked; Juniper's,
+        // a desktop she never used (started for its first viewer), only shot
+        for (agent, file, checked) in [(maple.clone(), "maple-screen.png", true), (juniper.clone(), "juniper-screen.png", false)] {
+            let (page, connected, loaded) = fragment.e2e.lanes.agent_smoke.open_screen(mut b, api, keys, id, agent)?
+            e2e.sleep(os.secs(5))
+            let _ = (try b.screenshot(page, paths.join(evidence, file)))
+            if checked {
+                s.ok("$agent's screen connects (its browser shows the app: the evidence's shot)", connected, js.obj([("shot", js.of(file)), ("loading", js.of(loaded))]))
+            } else {
+                os.line("      ($agent's screen connected: $connected)")
+            }
+            shots.push("$file")
+        }
+    } else {
+        s.skip("both chats and both screens shot", "no Chrome is installed here (set CHROME_BIN)")
+    }
+    let detail = js.obj([
+        ("word", js.of(word_detail)),
+        ("build", js.obj([
+            ("juniperWork", js.of(jwork)),
+            ("handed", js.of(handed)),
+            ("mapleWork", js.of(mwork)),
+            ("mapleAnswer", js.of(manswer)),
+            ("told", js.of(told)),
+            ("relays", js.of(relays)),
+            ("mapleMore", js.of(more)),
+            ("redundant", js.of(redundant)),
+            ("live", js.of(live)),
+        ])),
+        ("shots", js.of(shots)),
+    ])
+    files.write(paths.join(evidence, "agent-ask.json"), js.pretty_bytes(detail)) catch { e => fail base.oops("$e") }
+    let spent = paid(api, owner_id)
+    s.ok("its paid calls stay within the $PAID_CALLS lent", spent <= PAID_CALLS, spent)
+
+    // asleep at the end
+    e2e.sleep(fragment.e2e.lanes.computers.QUEUE_DRAIN)
+    let slept = within(SLEEP, { =>
+        let r = (try api.signed(keys, "POST", "/api/computers/$id/sleep", .Some(js.obj([])))).ok()?
+        (if (js.at(r.body, "phase") == js.text("asleep")) { .Some(()) } else { .None })
+    })
+    s.ok("its computer sleeps at the end", slept.is_some(), fragment.e2e.lanes.computers.phase(api, keys, id))
+    os.line("      (the section took ${fragment.e2e.api.now_s() - started_s} s; evidence in ${evidence})")
+
+}

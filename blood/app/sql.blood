@@ -1,0 +1,88 @@
+/// The app's own SQLite.
+namespace app
+
+/// What a `?` of a statement is.
+pub enum Bind {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(str),
+    Bytes(Vec<u8>),
+}
+
+/// What can be bound: `app.of(x)`.
+pub trait Binds {
+    fn bind(x: Self) -> Bind
+}
+
+impl Binds for i64 { fn bind(x: i64) -> Bind { .Int(x) } }
+impl Binds for f64 { fn bind(x: f64) -> Bind { .Real(x) } }
+impl Binds for str { fn bind(x: str) -> Bind { .Text(x.clone()) } }
+impl Binds for Vec<u8> { fn bind(x: Vec<u8>) -> Bind { .Bytes(x.clone()) } }
+impl<T: Binds> Binds for Option<T> {
+    fn bind(x: Option<T>) -> Bind {
+        match x { .Some(v) => v.bind(), .None => .Null }
+    }
+}
+
+/// `x` as a statement's `?`.
+pub fn of<T: Binds>(x: T) -> Bind { x.bind() }
+
+// How binds cross: a tag, then what it holds, little-endian. `js/app.mjs`
+// has the same numbers.
+priv const TAG_NULL: u8 = 0
+priv const TAG_NUMBER: u8 = 1
+priv const TAG_TEXT: u8 = 2
+priv const TAG_BYTES: u8 = 3
+
+priv fn Bind.pack(b: Bind, mut out: Vec<u8>) {
+    match b {
+        .Null => out.push(TAG_NULL),
+        // as JavaScript's number, exact to 2^53, as every app's numbers are
+        .Int(n) => { out.push(TAG_NUMBER); out.push_u64_le(std.f64.to_bits(n.to_f64())) }
+        .Real(x) => { out.push(TAG_NUMBER); out.push_u64_le(std.f64.to_bits(x)) }
+        .Text(s) => { out.push(TAG_TEXT); out.push_u32_le(s.len().to_u32()); out.append_copy(std.bytes.of_str(s)) }
+        .Bytes(b) => { out.push(TAG_BYTES); out.push_u32_le(b.len().to_u32()); out.append_copy(b) }
+    }
+}
+
+/// A statement's rows, all read.
+pub struct Rows { priv json: str }
+
+/// Runs statements; the last one's rows are the answer's. Each `?` is one of
+/// `binds`, in order.
+pub fn sql(query: str, binds: [Bind]) -> Rows needs { Host } fails { base.Oops } {
+    let packed: Vec<u8> = []
+    for b in binds { b.pack(mut packed) }
+    Rows { json: text_of(Host.sql(query, packed))? ?? "[]" }
+}
+
+/// The rows, each read by its columns' names.
+pub fn Rows.all<T: Shape>(rows: Rows) -> Vec<T> fails { base.Oops } {
+    from_json<Vec<T>>(rows.json) catch { e => fail unread(e) }
+}
+
+/// The first row, if there is one.
+pub fn Rows.first<T: Shape>(rows: Rows) -> Option<T> fails { base.Oops } {
+    let all = rows.all<T>()?
+    if all.is_empty() { return .None }
+    .Some(all.swap_remove(0) ?? base.broken("a first row is there"))
+}
+
+/// The one row there is: none, or a second, is a failure.
+pub fn Rows.one<T: Shape>(rows: Rows) -> T fails { base.Oops } {
+    let all = rows.all<T>()?
+    only(all.len())?
+    all.pop() ?? base.broken("one row is one")
+}
+
+@inline(never)
+priv fn only(rows: u64) fails { base.Oops } {
+    if rows == 0 { fail base.oops("Expected exactly one result from SQL query, but got no results.") }
+    if rows > 1 { fail base.oops("Expected exactly one result from SQL query, but got multiple results.") }
+}
+
+/// How many rows there are.
+pub fn Rows.len(rows: Rows) -> u64 fails { base.Oops } {
+    rows.all<std.json.Value>()?.len()
+}

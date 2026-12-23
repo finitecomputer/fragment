@@ -1,0 +1,109 @@
+/// A person's export of everything that is theirs, on the wire (docs/api.md,
+/// Export: `POST|GET /api/export`, `GET /api/export/{id}/download`). The
+/// archive's layout, its limits and its build are `fragment_core::export`'s.
+namespace fragment.proto.export
+
+/// Where an export is.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum ExportState {
+    /// Its archive is being written, in the background.
+    Building,
+    /// Its archive is whole, and downloads until `expiresAt`.
+    Ready,
+    /// It stopped, saying why (`error`); nothing is kept.
+    Failed,
+    /// Its archive was deleted, its days up (or another export replaced it).
+    Expired,
+}
+
+/// Why an export failed: a limit it would pass, a part of it that kept
+/// failing, something it was reading that changed under it, or its time.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum ExportFailure {
+    /// The archive, or one fragment's part of it, would pass its size.
+    TooLarge,
+    /// More fragments, files, blobs, tables or entries than it takes.
+    TooMany,
+    /// A part kept failing for a reason that may pass (an outage): export again.
+    Unavailable,
+    /// A computer's save or a blob it was copying went away as it read it
+    /// (the computer saved three times since): export again.
+    SourceChanged,
+    /// It did not finish within its time.
+    TimedOut,
+}
+
+/// An export's failure, as its view says it.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct ExportError {
+    pub code: ExportFailure,
+    pub message: str,
+}
+
+/// How far a build got: `done` of `total` parts (its README and manifest,
+/// each fragment, each computer), and the archive's bytes so far.
+@derive(Copy, Default, Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct ExportProgress {
+    pub done: u32,
+    pub total: u32,
+    pub bytes: u64,
+}
+
+/// One export, as its person sees it (`POST /api/export`'s answer, and
+/// `GET /api/export`'s `export`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct ExportView {
+    /// 16 hex.
+    pub id: str,
+    pub state: ExportState,
+    pub started_at: i64,
+    pub progress: ExportProgress,
+    /// The archive's size, once it is whole.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub size: Option<u64>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub ready_at: Option<i64>,
+    /// When its archive is deleted (seven days after it was ready).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub expires_at: Option<i64>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub error: Option<ExportError>,
+    /// Where it downloads, while it is ready: a path on the platform's
+    /// origin, for its person alone.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub download: Option<str>,
+}
+
+/// `GET /api/export`: the person's export (their newest), or none.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct ExportStatus {
+    pub export: Option<ExportView>,
+}
+
+/// The path an export downloads at (`ExportView::download`).
+pub fn download_path(id: str) -> str {
+    "/api/export/$id/download"
+}
+
+/// An export's id: 16 lowercase hex.
+pub fn valid_export_id(id: str) -> bool {
+    id.len() == 16 && base.bytes(id).all({ b => ((b >= '0' && b <= '9' || b >= 'a' && b <= 'f')) })
+}
+

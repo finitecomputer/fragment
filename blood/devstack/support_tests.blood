@@ -1,0 +1,207 @@
+/// What the tests here share: a stack's work done beside them, scratch
+/// folders, and nodes that are scripts.
+namespace fragment.devstack
+
+/// `body` with a stack at work beside it, freed once it is done.
+fn staged(body: |Stack| -> Result<(), base.Oops>) needs { task.All } {
+    let stack = Stack.new()
+    let did: Result<(), base.Oops> = .Ok(())
+    scope {
+        let work = fork { stack.run() }
+        did = body(stack)
+        stack.close()
+        std.tasks.Task.join_ok(move work)
+    }
+    stack.free()
+    if did is .Err(e) {
+        base.broken<()>("$e")
+    }
+}
+
+/// A folder of its own under the temporary one, made.
+fn scratch(what: str) -> str needs { os.All } fails { base.Oops } {
+    let dir = paths.join(os.temp_dir(), "devstack-$what-${random_hex(6)}")
+    files.create_dir_all(dir) catch { e => fail base.oops("$e") }
+    dir
+}
+
+/// A gzipped tarball of `files` (path, mode, contents).
+fn tarball(holds: [(str, u32, str)]) -> Vec<u8> fails { base.Oops } {
+    let builder = fragment.formats.tar.Builder.new()
+    for (path, mode, contents) in holds {
+        let header = fragment.formats.tar.Header.new_gnu()
+        header.set_size(contents.len())
+        header.set_mode(mode)
+        header.set_cksum()
+        builder.append_data(mut header, path, std.bytes.of_str(contents)) catch { e => fail base.oops("${e.says}") }
+    }
+    fragment.formats.flate.gz_encode(builder.finish(), 1)
+}
+
+/// `run(command)`'s output, as a text.
+fn heard(cmd: proc.Command) -> str needs { os.All } fails { base.Oops } {
+    let out = cmd.output() catch { e => fail base.oops("$e") }
+    std.text.from_utf8_lossy(out.stdout)
+}
+
+/// A node of `script` (`sh -c`) in a process group of its own, as
+/// `start` makes wrangler's, listed live, its front on a free port; and
+/// the pid the script prints first (a process of its group).
+fn scripted_node(stack: Stack, script: str) -> (Node, u32) needs { task.All } fails { base.Oops } {
+    let (here, theirs) = proc.pipe() catch { e => fail base.oops("$e") }
+    let cmd = proc.Command.new("sh").args(["-c", script.clone()]).process_group(0)
+    let begun = try cmd.start_kid(.Null, .To { fd: theirs }, .Inherit)
+    proc.shut(theirs)
+    let kid = (move begun)? catch { e => fail base.oops("$e") }
+    let buf = Vec.zeroed_u8(64)
+    let line: Vec<u8> = []
+    while !line.any({ b => b == '\n' }) {
+        let n = base.sure((try std.os.Libc.read(here, mut buf)), "a script's first line")
+        assert n > 0 // it says a pid
+        line.push_bytes(buf[0..n.to_u64()])
+    }
+    proc.shut(here)
+    let member = nums.read_u32(base.trimmed(std.text.from_utf8_lossy(line))) ?? fail base.oops("not a pid")
+    let live = stack.live.lent()
+    live.groups.push(kid)
+    stack.live.back(move live)
+    let held = hold_port(0)?
+    let port = held.port()
+    let log = paths.join(os.temp_dir(), "devstack-node-${kid.pid}.log")
+    let file = base.sure((try files.create(log)), "a node's log")
+    let said = fragment.devstack.front.Log.new(move file)
+    let named = fragment.devstack.front.Heard.new()
+    let front = fragment.devstack.front.Front.serve(stack, held, named, said)
+    held.free()
+    said.free()
+    named.free()
+    (Node.begun(kid, true, "a test node", port, log, move front), member)
+}
+
+/// Whether `pid` runs (a zombie does not).
+fn runs(pid: u32) -> bool needs { os.All } {
+    let stat = base.trimmed(base.sure((try heard(proc.Command.new("ps").args(["-o", "stat=", "-p", "$pid"]))), "ps runs"))
+    !stat.is_empty() && !stat.starts_with("Z")
+}
+
+fn gone(pid: u32) needs { os.All } {
+    let t0 = os.Instant.now()
+    // bounded: five seconds for a SIGKILL to land
+    while runs(pid) {
+        assert t0.elapsed() < os.secs(5) // {pid} still runs
+        os.sleep_ms(20)
+    }
+}
+
+/// `assert!(ok, "{why}")`, where a value is held that must be freed: Blood's
+/// own `assert` is refused there, being a way out. `why` is said, which a
+/// trap does not.
+fn holds(ok: bool, why: str) needs { os.All } {
+    if !ok {
+        os.broken<()>(why)
+    }
+}
+
+/// Set (to anything) where the tests the Rust marks `#[ignore]` may run.
+priv const ASKED: str = "FRAGMENT_DOCKER_TESTS"
+
+/// A test the Rust ignores: it goes on only where the run asks for it. Blood
+/// has no test it passes over by itself, so such a test is `@tag("tools")`,
+/// and `blood test devstack --skip-tag tools` is `cargo test`'s own choice.
+fn asked() needs { os.All } {
+    if os.env(ASKED).is_none() {
+        base.broken<()>("ignored: it runs pinned tools (OpenBao, Node, wrangler), fetched into target/tools. Run it as `$ASKED=1 blood test devstack --tag tools`")
+    }
+}
+
+/// Where this test's own programs are (`programs/child.blood`), built once a
+/// run: whoever asks first builds it, and the others wait for it.
+/// `FRAGMENT_DEVSTACK_CHILD` names one built already.
+fn child_program() -> str needs { os.All } {
+    if os.env("FRAGMENT_DEVSTACK_CHILD") is .Some(at) {
+        return at
+    }
+    let dir = paths.join(os.temp_dir(), "devstack-tests-${system.parent()}")
+    base.sure((try files.create_dir_all(dir)), "the tests' folder")
+    let at = paths.join(dir, "child")
+    let lock = base.sure((try files.Open { read: true, append: true, create: true, ..files.how() }.open(paths.join(dir, "lock"))), "a lock")
+    base.sure((try lock.lock()), "locked")
+    if !files.exists(at) {
+        // (a test runs in blood/)
+        let made = base.sure((try proc.Command.new("blood").args(["build", "fragment.devstack.programs.child.main", "-o", "$at.new", "--dev"]).output()), "blood runs")
+        if !made.status.success() {
+            base.broken<()>("blood builds the tests' program: ${std.text.from_utf8_lossy(made.stderr)}")
+        }
+        base.sure((try files.rename("$at.new", at)), "in its place")
+    }
+    lock.close()
+    at
+}
+
+/// A process started with its output to be read, line by line.
+struct Ran {
+    kid: proc.Kid,
+    out: i32,
+    /// Read, and not yet said.
+    held: Vec<u8>,
+}
+
+fn Ran.start(cmd: proc.Command) -> Ran needs { os.All } {
+    let (here, theirs) = base.sure((try proc.pipe()), "a pipe")
+    let begun = try cmd.start_kid(.Null, .To { fd: theirs }, .Inherit)
+    proc.shut(theirs)
+    Ran { kid: base.sure(begun, "the child starts"), out: here, held: [] }
+}
+
+/// Its next line, its end included; what is left at its end, or nothing.
+fn Ran.line(mut me: Ran) -> str needs { os.All } {
+    let buf = Vec.zeroed_u8(4096)
+    loop {
+        let lf = std.bytes.find_byte(me.held, 0, me.held.len(), '\n')
+        if lf < me.held.len() {
+            let line = std.text.from_utf8_lossy(me.held[0..lf + 1])
+            me.held = seq.after(me.held, lf + 1)
+            return line
+        }
+        let n = base.sure((try std.os.Libc.read(me.out, mut buf)), "its output").to_u64()
+        if n == 0 {
+            let line = std.text.from_utf8_lossy(me.held)
+            me.held = []
+            return line
+        }
+        me.held.push_bytes(buf[0..n])
+    }
+}
+
+fn Ran.signal(me: Ran, sig: i32) needs { os.All } {
+    me.kid.signal(sig, false)
+}
+
+/// The child's exit, within `most`, and the rest of what it printed.
+fn Ran.ended(mut me: Ran, most: u64) -> (proc.Status, str) needs { os.All } {
+    if !exited_unreaped(me.kid, (most / 1_000_000).to_i32()) {
+        me.signal(child.KILL)
+        base.broken<()>("the child did not end")
+    }
+    let rest = ""
+    loop {
+        let line = me.line()
+        if line.is_empty() {
+            break
+        }
+        rest.push(line)
+    }
+    proc.shut(me.out)
+    (reaped(me.kid), rest)
+}
+
+/// Its status, once it has ended.
+fn reaped(kid: proc.Kid) -> proc.Status needs { os.All } {
+    loop {
+        if kid.status() is .Some(s) {
+            kid.leave()
+            return s
+        }
+        os.sleep_ms(1)
+    }
+}

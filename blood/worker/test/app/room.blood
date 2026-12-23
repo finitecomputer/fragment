@@ -1,0 +1,171 @@
+/// The test Worker's Durable Object: SQLite, an alarm, hibernating sockets.
+namespace app
+
+struct Room {
+    state: worker.State,
+    env: worker.Env,
+    sql: worker.SqlStorage,
+    /// How many events this object heard since it woke.
+    heard: worker.RefCell<u64>,
+    lock: worker.Mutex,
+    /// What only the state holds, dropped with it.
+    held: Vec<str>,
+}
+
+@export("Room")
+pub fn room_object(ctx: u32, env: u32) needs { worker.Host } {
+    let state = worker.State.given(ctx)
+    let sql = worker.SqlStorage.at(state.storage().sql().raw().keep())
+    let _made = sql.exec("CREATE TABLE IF NOT EXISTS lines (id INTEGER PRIMARY KEY, line TEXT NOT NULL)", []) catch { e => worker.broken("the room's table: $e") }
+    let held: Vec<str> = ["one of ${state.id()}", "two of ${state.id()}"]
+    let room = Room { state, env: worker.Env.given(env), sql, heard: worker.RefCell.new<u64>(0), lock: worker.Mutex.new(), held }
+    worker.serve(room, { me, move ev => try me.on(ev) })
+}
+
+@derive(shape.Serde)
+struct Line { id: i64, line: str }
+
+@derive(shape.Serde)
+struct Told { lines: Vec<str>, heard: u64, alarm: bool }
+
+fn Room.on(me: Room, move ev: worker.Event) -> worker.Answer needs { worker.Host } fails { base.Oops } {
+    me.heard.with({ mut n => n = n + 1 })
+    match move ev {
+        .Fetch { req, env: _, ctx: _ } => .Response(me.fetch(req)?),
+        .Alarm { retry_count, is_retry: _ } => { me.say("alarm $retry_count")?; .Done }
+        .Message { ws, message } => { me.message(ws, message)?; .Done }
+        .Closed { ws: _, code, reason, was_clean: _ } => { me.say("closed $code $reason")?; .Done }
+        .Errored { ws: _, error } => { me.say("errored ${error.said()}")?; .Done }
+        .Task(t) => { let line = t.take<str>(); worker.sleep_ms(1); me.say(line)?; .Done }
+        _ => fail base.oops("an event a room does not know"),
+    }
+}
+
+fn Room.say(me: Room, line: str) needs { worker.Host } fails { base.Oops } {
+    let _one = me.sql.exec("INSERT INTO lines (line) VALUES (?)", [.String(line.clone())])?
+}
+
+priv fn Room.lines(me: Room) -> Vec<str> needs { worker.Host } fails { base.Oops } {
+    me.sql.exec("SELECT id, line FROM lines ORDER BY id", [])?.to_array<Line>()?.map({ l => l.line.clone() })
+}
+
+priv fn Room.fetch(me: Room, req: worker.Request) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let url = req.url()?
+    let parts = url.path.split("/")
+    match parts[parts.len() - 1] {
+        "say" => { me.say(asked(url, "line"))?; worker.Response.ok("said")? }
+        "told" => worker.Response.from_json<Told>(Told { lines: me.lines()?, heard: me.heard.get(), alarm: me.state.storage().get_alarm()?.is_some() })?,
+        "both" => me.both(asked(url, "fail") == "1")?,
+        "alarm" => {
+            me.state.storage().set_alarm(.after(std.time.millis(50)))?
+            worker.Response.ok("set ${me.state.storage().get_alarm()?.is_some()}")?
+        }
+        "kv" => {
+            let storage = me.state.storage()
+            storage.put<Line>("k/one", Line { id: 7, line: "kept" })?
+            storage.put_unconfirmed("k/two", worker.JsValue.of<Line>(Line { id: 8, line: "loose" }))?
+            let back = storage.get<Line>("k/one")? ?? fail base.oops("nothing kept")
+            let all = storage.list<Line>("k/", 10)?
+            let gone = storage.delete("k/one")?
+            worker.Response.ok("${back.line} ${all.len()} ${all[1].1.id} $gone ${storage.get<Line>("k/one")?.is_none()}")?
+        }
+        "raw" => me.raw()?,
+        "later" => { me.state.wait_until<str>("a task's line"); worker.Response.ok("soon")? }
+        "slow" => {
+            // one at a time: a count read, waited on and written stays right
+            let held = me.lock.lock()
+            defer held.release()
+            let n = me.sql.exec("SELECT COUNT(*) AS id, '' AS line FROM lines", [])?.one<Line>()?.id
+            worker.sleep_ms(number(url, "ms", 2))
+            me.say("slow $n")?
+            worker.Response.ok("$n")?
+        }
+        "ws" => {
+            let pair = worker.WebSocketPair.new()?
+            me.state.accept_websocket_with_tags(pair.server, ["ears", asked(url, "who")])?
+            pair.server.serialize_attachment<Line>(Line { id: 1, line: asked(url, "who") })?
+            worker.Response.from_websocket(pair.client)?
+        }
+        "client" => me.client()?,
+        "id" => worker.Response.ok("${me.state.id()} ${me.state.id().name() ?? "unnamed"}")?,
+        "leave" => { me.state.abort("left ${me.held[1]}"); worker.Response.ok("left")? }
+        "trap" => worker.broken("the room's trap"),
+        "fails" => fail base.oops("this room fails"),
+        "unfit" => { let _none = me.sql.exec("SELECT nope FROM lines", [])?; worker.Response.ok("fine")? }
+        _ => worker.Response.error("no such route in a room", 404)?,
+    }
+}
+
+/// Two lines at once: both, or, asked to fail between them, neither.
+priv fn Room.both(me: Room, fails: bool) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let ran = me.state.storage().transaction_sync({ => try me.pair(fails) })?
+    match ran {
+        .Ok(n) => worker.Response.ok("wrote $n")?,
+        .Err(e) => worker.Response.error("rolled back: $e", 409)?,
+    }
+}
+
+priv fn Room.pair(me: Room, fails: bool) -> u64 needs { worker.Host } fails { base.Oops } {
+    me.say("first of two")?
+    if fails { fail base.oops("asked to") }
+    me.say("second of two")?
+    2
+}
+
+/// Every kind of value there and back.
+priv fn Room.raw(me: Room) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let blob: Vec<u8> = [0, 1, 254, 255]
+    let rows = me.sql.exec("SELECT ? AS a, ? AS b, ? AS c, ? AS d, ? AS e UNION ALL SELECT 1, 2, 3, 4, 5", [.Null, .Integer(-9_007_199_254_740_991), .Float(0.5), .String("né ✓"), .Blob(blob)])?.raw()?
+    let said: Vec<str> = []
+    for row in rows {
+        for v in row {
+            said.push(match v {
+                .Null => "null",
+                .Boolean(b) => "bool $b",
+                .Integer(n) => "int $n",
+                .Float(x) => "float $x",
+                .String(s) => "text $s",
+                .Blob(b) => "blob ${hex(b)}",
+            })
+        }
+    }
+    worker.Response.ok(std.text.join(said, ", "))?
+}
+
+/// A hibernating socket's message, echoed with who sent it.
+priv fn Room.message(me: Room, ws: worker.WebSocket, move message: worker.WebSocketIncomingMessage) needs { worker.Host } fails { base.Oops } {
+    let who = ws.deserialize_attachment<Line>()? ?? fail base.oops("a socket without its name")
+    match move message {
+        .String(text) => {
+            if text == "bye" { ws.close(.Some(4001), .Some("asked"))?; return }
+            let ears = me.state.get_websockets_with_tag("ears").len()
+            ws.send_with_str("${who.line}: $text ($ears, ${std.text.join(me.state.get_tags(ws), "+")}, ${me.heard.get()})")?
+        }
+        .Binary(bytes) => ws.send_with_bytes(bytes)?,
+    }
+}
+
+/// A socket this object is the client of: what it says and hears.
+priv fn Room.client(me: Room) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let headers = worker.Headers.new()
+    headers.set("upgrade", "websocket")?
+    let init = worker.RequestInit.new()
+    init.with_headers(headers)
+    let resp = worker.Fetch.Request(worker.Request.new_with_init("http://upstream.test/ws", init)?).send()?
+    let ws = resp.websocket() ?? fail base.oops("no socket: ${resp.status_code()}")
+    let events = ws.events()?
+    ws.accept()?
+    ws.send_with_str("ping")?
+    let heard: Vec<str> = []
+    while events.next()? is .Some(ev) {
+        match ev {
+            .Message(m) => {
+                heard.push(m.text() ?? "${(m.bytes() ?? []).len()} bytes")
+                if heard.len() == 2 { ws.send_with_str("bye")? }
+            }
+            .Close(c) => heard.push("closed ${c.code()} ${c.reason()}"),
+        }
+    }
+    let _me = me
+    worker.Response.ok(std.text.join(heard, ", "))?
+}

@@ -1,0 +1,34 @@
+namespace base
+
+/// The answers are Rust's own, printed by it.
+test "text is cut where Rust cuts it" {
+    let nbsp = std.text.from_scalar(0xA0)
+    let wide = std.text.from_scalar(0x3000)
+    assert trimmed("$nbsp a b$wide\n") == "a b"
+    assert trimmed_start(" $nbsp é ") == "é "
+    assert trimmed_end(" é $nbsp") == " é"
+    assert trimmed("$nbsp \t") == ""
+    assert trimmed("") == ""
+    assert trimmed("x${std.text.from_scalar(0x200B)}") == "x${std.text.from_scalar(0x200B)}" // no White_Space
+    assert words(" a${nbsp}b  c\n") == ["a", "b", "c"]
+    assert words(" ").is_empty()
+    assert split_where(",a,,b,", { c => c == ',' }) == ["", "a", "", "b", ""]
+    assert split_where("", { c => c == ',' }) == [""]
+    assert find_where("éa{b", { c => c == '{' || c == '}' }) == .Some(3)
+    assert find_where("éa", { c => c == '{' }) == .None
+    assert first_chars("éab", 2) == "éa"
+    assert first_chars("é", 9) == "é"
+    assert first_chars("é", 0) == ""
+}
+
+test "a character is quoted as Rust quotes it" {
+    assert quoted_char(std.text.Char(0)) == "'\\0'"
+    assert quoted_char(std.text.Char(7)) == "'\\u{7}'"
+    assert quoted_char(std.text.Char(0x1b)) == "'\\u{1b}'"
+    assert quoted_char(std.text.Char(0x7f)) == "'\\u{7f}'"
+    assert quoted_char(std.text.Char(0x85)) == "'\\u{85}'"
+    assert quoted_char(std.text.Char('\t')) == "'\\t'"
+    assert quoted_char(std.text.Char('\'')) == "'\\''"
+    assert quoted_char(std.text.Char('"')) == "'\"'"
+    assert quoted_char(std.text.Char('a')) == "'a'"
+}

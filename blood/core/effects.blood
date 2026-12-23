@@ -1,0 +1,194 @@
+/// A mutation's effects, decoded and checked before any is applied
+/// (docs/api.md, Apps). Platform code in the app facet checks the
+/// same rules first, so an author sees a refusal while the mutation can
+/// still roll back; but that code shares a realm with the author's, which
+/// can patch whatever it relies on, so this is the check that holds. Job
+/// steps that publish use the same record check.
+namespace fragment.core.effects
+
+/// A file's content as an effect, a job step, or a read carries it:
+/// `{"text": …}` when it is UTF-8, `{"base64": …}` otherwise.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "lowercase")
+pub enum FileContent {
+    Text(str),
+    Base64(str),
+}
+
+impl std.Json for FileContent {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        match x {
+            .Text(t) => o.field("text", t),
+            .Base64(b) => o.field("base64", b),
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FileContent.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = js.fields(bytes, mut at, depth)?
+        let kind = f.sole(start)?
+        match kind {
+            "text" => FileContent.Text(f.need("text")?),
+            "base64" => FileContent.Base64(f.need("base64")?),
+            _ => fail js.refused(start, "unknown variant `$kind`, expected `text` or `base64`"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a file's content")
+    }
+}
+
+/// Bytes as they travel: text when they are UTF-8.
+pub fn FileContent.of(bytes: [u8]) -> FileContent {
+    match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(text) => FileContent.Text(text),
+        .Err(_) => FileContent.Base64(base64.encode(bytes)),
+    }
+}
+
+/// The content an object's `text` or `base64` names; `None` when it
+/// names neither (an effect's removal). Both, or either not a string,
+/// is refused.
+pub fn FileContent.from_fields(obj: sorted.Map<str, std.json.Value>) -> Option<FileContent> fails { base.Oops } {
+    match (obj.get_view("text"), obj.get_view("base64")) {
+        (.None, .None) => .None,
+        (.Some(.Str { value: t }), .None) => .Some(FileContent.Text(t.clone())),
+        (.None, .Some(.Str { value: b })) => .Some(FileContent.Base64(b.clone())),
+        _ => fail base.oops("a file's content is text or base64"),
+    }
+}
+
+pub fn FileContent.into_bytes(me: FileContent) -> Vec<u8> fails { base.Oops } {
+    match me {
+        .Text(t) => std.bytes.of_str(t),
+        .Base64(b) => base64.decode(b) catch { e => fail base.within(e, "base64") },
+    }
+}
+
+/// One thing a committed mutation asked for.
+@derive(Eq)
+pub enum Effect {
+    /// A record appended to one of the app's declared channels.
+    Record { channel: str, kind: str, body: std.json.Value },
+    /// A file written to `main` (`None` removes it); a mutation's files are one commit.
+    File { path: fragment.proto.RepoPath, bytes: Option<Vec<u8>> },
+    /// A web push to the subscriptions tagged `who` (`*`: all).
+    Push { who: str, payload: std.json.Value },
+}
+
+/// Checks a record an app publishes, from a mutation or a job step: only to
+/// a channel its fragment.json declares (never `events`, `ops`, or `inbox`,
+/// which are the platform's), never to one that says `from` (its records
+/// are its posters' own: a member of that kind, posting as itself; an
+/// app's record would be named for whoever called it), with a valid kind
+/// and a bounded body. It relays no one (`relayed`), unless the fragment is
+/// a hosted door (`hosted`) and it says exactly what that door relays.
+pub fn check_record(channel: str, kind: str, body: std.json.Value, decl: Option<fragment.proto.ChannelDecl>, hosted: Option<fragment.core.door.Hosted>) fails { base.Oops } {
+    if seq.has(fragment.proto.BUILTIN_CHANNELS, channel) {
+        fail base.oops("channel ${base.quoted(channel)} is the platform's; an app publishes to the channels its fragment.json declares")
+    }
+    let .Some(decl) = decl else {
+        fail base.oops("channel ${base.quoted(channel)} is not declared in fragment.json")
+    }
+    if decl.from is .Some(from) {
+        fail base.oops("channel ${base.quoted(channel)} takes posts from the fragment's ${from.as_str()} members only, each as itself: an app publishes none there")
+    }
+    if !fragment.proto.valid_kind(kind) {
+        fail base.oops("kind must match ^[a-z][a-z0-9._-]{0,63}$")
+    }
+    if fragment.core.door.relays(body) && !(hosted is .Some(h) && !(js.at(body, "relayed") != h.relayed())) {
+        fail base.oops("a record that relays its agent's owner (`relayed`) is posted through that agent's door: an app publishes one only as the connector its owner bound as that door, `relayed` exactly {via, for, agent}")
+    }
+    // app code speaks for no one, so it answers no one's question
+    // (`permit::may_answer`): refused here, before any effect is applied
+    if fragment.core.permit.answers(body).is_some() {
+        fail base.oops("app code answers no question: an answer (`answers` naming a record by its seq) is its asked person's own post")
+    }
+    let size = body.encode().len()
+    if size > fragment.proto.limits.RECORD_BODY_MAX_BYTES {
+        fail base.oops("a record's body is at most ${fragment.proto.limits.RECORD_BODY_MAX_BYTES} bytes")
+    }
+    // one serde_json will not keep as raw JSON (fragment_proto::RESERVED_KEY)
+    // would be refused at its append, after the effects before it: refused
+    // here, with the rest
+    let _ = fragment.proto.kept_raw(fragment.proto.canonical_json(body)) catch { why => fail base.oops("a record's body: $why") }
+}
+
+priv fn string(obj: sorted.Map<str, std.json.Value>, key: str) -> str fails { base.Oops } {
+    let v = (obj.get(key) ?? fail base.oops("$key is missing"))
+    v.as_str().map({ move s => s.clone() }) ?? fail base.oops("$key must be a string")
+}
+
+priv fn only(obj: sorted.Map<str, std.json.Value>, keys: [str]) fails { base.Oops } {
+    for k in obj.keys() {
+        if !seq.has(keys, k) {
+            fail base.oops("an unknown key ${base.quoted(k)}")
+        }
+    }
+}
+
+priv fn decode_one(v: std.json.Value, declared: sorted.Map<str, fragment.proto.ChannelDecl>, hosted: Option<fragment.core.door.Hosted>) -> Effect fails { base.Oops } {
+    let obj = (js.object(v) ?? fail base.oops("an effect is an object"))
+    if obj.contains("channel") {
+        only(obj, ["channel", "kind", "body"])?
+        let (channel, kind) = (string(obj, "channel")?, string(obj, "kind")?)
+        let body = (obj.get("body") ?? fail base.oops("body is missing"))
+        check_record(channel, kind, body, declared.get(channel), hosted)?
+        Effect.Record { channel, kind, body }
+    } else if obj.contains("file") {
+        only(obj, ["file", "text", "base64"])?
+        let given = string(obj, "file")?
+        let path = fragment.proto.RepoPath.parse(given) catch { _ => fail base.oops("${base.quoted(given)} is not a file path (relative, no . or .. segments, at most ${fragment.proto.limits.PATH_MAX_BYTES} bytes)") }
+        let bytes = match FileContent.from_fields(obj)? { .Some(content) => Option<Vec<u8>>.Some(content.into_bytes()?), .None => Option<Vec<u8>>.None }
+        if (bytes is .Some(b) && fragment.core.blob.parse(b).is_some()) {
+            fail base.oops("$path: an app does not write blob pointers")
+        }
+        Effect.File { path, bytes }
+    } else if obj.contains("push") {
+        only(obj, ["push", "payload"])?
+        let who = string(obj, "push")?
+        if std.text.char_count(who) > fragment.proto.limits.PUSH_WHO_MAX_CHARS {
+            fail base.oops("a push's who is at most ${fragment.proto.limits.PUSH_WHO_MAX_CHARS} characters")
+        }
+        let payload = (obj.get("payload") ?? fail base.oops("payload is missing"))
+        if payload.encode().len() > fragment.core.webpush.PAYLOAD_MAX_BYTES {
+            fail base.oops("a push payload is at most ${fragment.core.webpush.PAYLOAD_MAX_BYTES} bytes")
+        }
+        Effect.Push { who, payload }
+    } else {
+        fail base.oops("an effect is a record (channel), a file (file), or a push (push)")
+    }
+}
+
+/// Decodes what a committed mutation asked for, all or nothing: one
+/// refusal refuses every effect, before any is applied.
+pub fn decode(effects: std.json.Value, declared: sorted.Map<str, fragment.proto.ChannelDecl>, hosted: Option<fragment.core.door.Hosted>) -> Vec<Effect> fails { base.Oops } {
+    let list = (js.array(effects) ?? fail base.oops("a mutation's effects are an array"))
+    if list.len() > fragment.proto.limits.EFFECTS_MAX {
+        fail base.oops("a mutation has at most ${fragment.proto.limits.EFFECTS_MAX} effects, not ${list.len()}")
+    }
+    let out: Vec<Effect> = []
+    let (files, file_bytes) = (0u64, 0u64)
+    for i in 0..list.len() {
+        let effect = decode_one(list[i], declared, hosted) catch { why => fail base.oops("effect $i: $why") }
+        if effect is .File { bytes, .. } {
+            files += 1
+            file_bytes += (match bytes { .Some(b) => b.len(), .None => 0 })
+            if files > fragment.proto.limits.FILE_WRITES_MAX {
+                fail base.oops("a mutation writes at most ${fragment.proto.limits.FILE_WRITES_MAX} files")
+            }
+            if file_bytes > fragment.proto.limits.FILE_WRITE_MAX_BYTES {
+                fail base.oops("a mutation writes at most ${fragment.proto.limits.FILE_WRITE_MAX_BYTES} bytes of files")
+            }
+        }
+        out.push(effect)
+    }
+    assert out.len() == list.len() // every effect decoded or the list was refused
+    assert out.len() <= fragment.proto.limits.EFFECTS_MAX // the list is within its limit
+    out
+}
+

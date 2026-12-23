@@ -1,0 +1,680 @@
+/// A fragment's icon (docs/api.md, Icons; issue #587): made, kept,
+/// uploaded, served and removed, end to end on workerd, its vendors the
+/// Workers AI fake (a lower rung at the vendor boundary: its subject named
+/// as asked, its drawings already cut out, since local Images cuts
+/// nothing, and Clef's checks passed; fragment_fakes::workers_ai) and
+/// local Images (miniflare's), which fits and flattens.
+///
+/// A making offers `icon::CANDIDATES` drawings of one subject, each a
+/// `icon::SIZE` PNG with clear corners, best first, every vendor call one
+/// row on the owner's ledger; one kept is served as those bytes, by its
+/// hash, to viewers and up, and is the fragment's picture in its members'
+/// lists; an upload is fitted; a making whose drawings are all tiles offers
+/// none and says why. Refused: a viewer's making, keeping and removing, a
+/// hint too long or not text, an upload that is no image or past the body
+/// limit, an agent fragment's icon, and the hour's eleventh making, also
+/// when the makings come at once and the ledger is slow to answer. At its
+/// cap a fragment's making is its owner's and their agents' alone, and
+/// read-only (its owner past the overdraft) its icon is neither kept nor
+/// removed, nothing fitted. That a node's restart keeps the icon is not
+/// checked here: it needs the node (`Need::Node`), restart.rs's.
+namespace fragment.e2e.lanes.icons
+
+priv const WAIT: u64 = os.secs(30)
+
+/// A photograph's stand-in: a 40×24 JPEG of one colour, wider than tall,
+/// so fitting it pads it.
+priv const PHOTO: str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAAYACgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFgEBAQEAAAAAAAAAAAAAAAAAAAYH/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AngEi1YAAAAAAAAAB/9k="
+
+pub fn photo() -> Vec<u8> needs { e2e.All } fails { base.Oops } {
+    e2e.must((try base64.decode(PHOTO)).ok(), "a fixture JPEG")?
+}
+
+priv fn route(fragment: str) -> str {
+    "/api/f/$fragment/icon"
+}
+
+pub fn make(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, fragment: str, move body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "POST", "${route(fragment)}/make", .Some(body))?
+}
+
+/// `PUT` an image's bytes as its icon, signed over them.
+pub fn put(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, frag: str, bytes: [u8]) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let url = "${api.base}${route(frag)}"
+    api.call(fragment.e2e.api.Call { method: "PUT", url, body: .Some(bytes.to_vec()), content_type: .Some("application/octet-stream"), keys: .Some(keys.clone()), ..fragment.e2e.api.Call.default() })?
+}
+
+/// `GET` its icon, as one holding `etag` (`if-none-match`) when one.
+priv fn get(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, frag: str, etag: Option<str>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let extra: Vec<(str, str)> = match etag {
+        .Some(e) => [("if-none-match", e.clone())],
+        .None => [],
+    }
+    api.call(fragment.e2e.api.Call { method: "GET", url: "${api.base}${route(frag)}", keys: .Some(keys.clone()), extra, ..fragment.e2e.api.Call.default() })?
+}
+
+/// A PNG read as the cell reads one: its sides, and whether its four
+/// corners are clear (`None`: no PNG).
+fn read(png: [u8]) -> Option<(u32, u32, bool)> needs { e2e.All } {
+    let (w, h, alpha) = (try fragment.core.icon.alpha_of(png)).ok()?
+    let corners: [u64; 4] = [0, w.to_u64() - 1, (w * (h - 1)).to_u64(), (w * h).to_u64() - 1]
+    .Some((w, h, corners.all({ i => alpha[i] == 0 })))
+}
+
+/// A making's candidates' PNGs, decoded.
+priv fn pngs(r: fragment.e2e.api.Reply) -> Vec<Vec<u8>> needs { e2e.All } {
+    seq.filter_map(js.items(js.at(r.body, "candidates")), { c => js.at(c, "png").as_str().and_then({ move p => (try base64.decode(p)).ok() }) })
+}
+
+/// A making's answer, told without its PNGs' base64.
+priv fn told(r: fragment.e2e.api.Reply) -> std.json.Value needs { e2e.All } {
+    let candidates: Vec<std.json.Value> = (js.items(js.at(r.body, "candidates"))
+        .map({ c =>
+            let png = (js.at(c, "png").as_str().and_then({ move p => (try base64.decode(p)).ok() }) ?? [])
+            js.obj([("bytes", js.of(png.len())), ("read", js.of("${e2e.debug(read(png))}")), ("score", js.of(js.at(c, "score")))])
+        }))
+    js.obj([
+        ("status", js.of(r.status)),
+        ("subject", js.of(js.at(r.body, "subject"))),
+        ("candidates", js.of(candidates)),
+        ("flaws", js.of(js.at(r.body, "flaws"))),
+        ("error", js.of(js.at(r.body, "error"))),
+        ("message", js.of(js.at(r.body, "message"))),
+    ])
+}
+
+/// The call a meter row's reference names (`icon::meter_ref`'s last part).
+fn call_of(entry: std.json.Value) -> str {
+    js.at(entry, "ref").as_str().and_then({ move r => base.rsplit_once(r, ":") }).map_or("", { move pair => let (_, call) = pair; "$call" })
+}
+
+/// Whether a ledger entry is a row of `want`'s usage, charged as the book
+/// prices it.
+priv fn priced(entry: std.json.Value, want: |fragment.core.price.usage.Usage| -> bool) -> bool needs { e2e.All } fails { base.Oops } {
+    let used: Option<fragment.core.price.usage.Usage> = (try js.read(fragment.e2e.lanes.ledger.usage(entry).clone())).ok()
+    (used is .Some(u) && want(u) && fragment.e2e.lanes.ledger.charged(entry) == .Some(fragment.e2e.lanes.ledger.charge(u)?))
+}
+
+/// The making a row's reference names: `<started>.<nonce>`.
+priv fn icons_start(e: std.json.Value, prefix: str) -> Option<str> {
+    let rest = (try js.at(e, "ref").as_str()?.strip_prefix(prefix)).ok()?
+    seq.first(seq.after(rest.split(":"), 1))
+}
+
+/// Whether a row is priced as its call's vendor bills it: a subject and a
+/// check in their models' tokens, a drawing in the neurons Workers AI
+/// said, and each Images step one transformation.
+fn priced_as_its_call(entry: std.json.Value) -> bool needs { e2e.All } fails { base.Oops } {
+    let call = call_of(entry)
+    match (seq.first(call.split("-")) ?? "") {
+        "subject" => priced(entry, { u => (u is .Tokens { model, .. } && model == fragment.core.icon.SUBJECT_MODEL) })?,
+        "check" => priced(entry, { u => (u is .Tokens { model, .. } && model == fragment.core.icon.CHECK_MODEL.id()) })?,
+        "draw" => priced(entry, { u => u == fragment.core.price.usage.Usage.Neurons { milli: fragment.core.icon.DRAWN_MILLI_NEURONS } })?,
+        "cut" | "fit" | "flat" | "upload" => priced(entry, { u => u == fragment.core.price.usage.Usage.Images { count: 1 } })?,
+        _ => false,
+    }
+}
+
+pub fn icons(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("icons", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    if !s.makes_icons() {
+        s.skip_icon("icons made, fitted, kept, served, limited and charged, by the API and the CLI, and favicons")
+        return
+    }
+    cli_icons(mut s, api)?
+    let owner = api.person()?
+    let owner_id = api.identity(owner)?
+    let name = s.named(api, owner, "icons")?
+    s.create(api, owner, name)?
+    let n = fragment.core.icon.CANDIDATES
+    // the makings on `name` that answered, which the hour's limit counts
+    let made: u64 = 0
+
+    // ---- valid: its owner makes icons
+    let mark = s.ai()?.calls().len()
+    let r = make(api, owner, name, js.obj([]))?
+    made += (if r.status == 200 { 1u64 } else { 0 })
+    let offered = pngs(r)
+    let scores: Vec<f64> = seq.filter_map(js.items(js.at(r.body, "candidates")), { c => js.at(c, "score").as_f64() })
+    s.ok(
+        "its owner makes icons: 4 candidates, each a 256×256 PNG with clear corners, best first, of a subject named, nothing refused",
+        r.status == 200
+            && offered.len() == n
+            && scores.len() == n
+            && offered.all({ p => read(p) == .Some((fragment.core.icon.SIZE, fragment.core.icon.SIZE, true)) })
+            && seq.windows(scores, 2).all({ w => w[0] >= w[1] })
+            && scores.all({ s => s > 0.0 && s <= 1.0 })
+            && js.at(r.body, "subject") == js.of(fragment.fakes.workers_ai.ICON_SUBJECT)
+            && js.at(r.body, "flaws") == js.obj([]),
+        told(r),
+    )
+    let calls = seq.after(s.ai()?.calls(), mark)
+    let asked = calls.filter({ c => c.model == fragment.core.icon.SUBJECT_MODEL && fragment.fakes.workers_ai.icon_subject(c.body).is_some() })
+    let drawn = calls.filter({ c => c.model == fragment.core.icon.IMAGE_MODEL })
+    let checked = calls.filter({ c => c.model == fragment.core.icon.CHECK_MODEL.id() })
+    let seeds = sorted.Set.of(drawn.map({ c => std.json.encode(js.at(c.body, "seed")) }))
+    s.ok(
+        "at its vendors: one subject asked (unstreamed, its tokens bounded), 4 drawings of it at 512×512 each its own seed, and Clef's check of each with its picture",
+        asked.len() == 1
+            && !(asked[0].body.get_view("stream") is .Some(v) && !(js.of(v) == js.yes(false)))
+            && js.at(asked[0].body, "max_tokens") == js.of(fragment.core.icon.SUBJECT_MAX_TOKENS)
+            && drawn.len() == n
+            && seeds.len() == n
+            && drawn.all({ c => js.at(c.body, "prompt") == js.of(fragment.core.icon.prompt(fragment.fakes.workers_ai.ICON_SUBJECT)) && js.at(c.body, "width") == js.of(fragment.core.icon.DRAWN_PX) && js.at(c.body, "height") == js.of(fragment.core.icon.DRAWN_PX) })
+            && checked.len() == n
+            && checked.all({ c => js.array(js.at(c.body, "images")).map({ move x => x.len() }) == .Some(1) }),
+        js.of(calls.map({ c => js.obj([
+            ("model", js.of(c.model)),
+            ("seed", js.of(js.at(c.body, "seed"))),
+            ("prompt", js.of(js.at(c.body, "prompt"))),
+            ("max_tokens", js.of(js.at(c.body, "max_tokens"))),
+        ])
+        })),
+    )
+    // each call a row on the owner's ledger, all of one making
+    let prefix = "icon:$name@"
+    let wanted: sorted.Set<str> = sorted.Set.of(seq.joined(["subject"], seq.flat_map(seq.range(0, n), { i => seq.map(["draw", "cut", "fit", "flat", "check"], { step => "$step-$i" }) })))
+    let landed = s.eventually(WAIT, { =>
+        let _ = (try fragment.e2e.lanes.ledger.lever(api, name, "meter-now", js.obj([("sample", js.yes(false))])))
+        fragment.e2e.lanes.ledger.entries(api, owner_id, prefix).len() >= wanted.len()
+    })
+    let rows = fragment.e2e.lanes.ledger.entries(api, owner_id, prefix)
+    let named: sorted.Set<str> = sorted.Set.of(rows.map({ e => call_of(e) }))
+    let starts: sorted.Set<str> = sorted.Set.of(seq.filter_map(rows, { e => icons_start(e, prefix) }))
+    s.ok(
+        "each vendor call is one row on its owner's ledger (`icon:<name>@<life>:<started>.<nonce>:<call>`, the making named alike in each), priced by the book: the subject's and checks' tokens, the drawings' neurons as Workers AI said them, one Images transformation a step",
+        landed && rows.len() == wanted.len() && named == wanted && starts.len() == 1 && starts.list().all({ op => (base.split_once(op, ".") is .Some((at, nonce)) && nums.read_i64(at).is_some() && nonce.len() == 8) }) && rows.all({ e => priced_as_its_call(e)? }),
+        js.of(rows),
+    )
+
+    // ---- one kept, as it is; served by its hash; the fragment's picture
+    let chosen: Vec<u8> = (offered.get(0) ?? [])
+    let sha = std.enc.hex_str(std.crypto.sha256(chosen))
+    let path = fragment.core.icon.icon_path(name, sha)
+    let kept = put(api, owner, name, chosen)?
+    s.ok(
+        "one kept (its bytes PUT) is kept as it is: the answer names its address by its SHA-256",
+        kept.status == 200 && js.at(kept.body, "icon") == js.of(path) && js.at(kept.body, "sha256") == js.of(sha) && js.at(kept.body, "size") == js.of(chosen.len()),
+        kept,
+    )
+    let got = get(api, owner, name, .None)?
+    let etag = "\"$sha\""
+    let held = get(api, owner, name, .Some(etag.clone()))?
+    s.ok(
+        "it is served as those very bytes, a PNG tagged by its SHA-256, and not again to one who holds it (304)",
+        got.status == 200 && got.bytes == chosen && got.header("content-type") == "image/png" && got.header("etag") == etag && held.status == 304,
+        "${got.status} ${got.header("content-type")} etag ${got.header("etag")} / ${held.status}",
+    )
+    let again = put(api, owner, name, chosen)?
+    s.ok("kept again, it answers the same (a replay)", again.status == 200 && again.body == kept.body, again)
+    let listed = s.eventually(WAIT, { => js.at(fragment.e2e.lanes.faces.row(api, owner, name), "picture") == js.of(path) })
+    s.ok("its owner's list shows it as the fragment's picture", listed, fragment.e2e.lanes.faces.row(api, owner, name))
+
+    // ---- a viewer sees it and changes nothing; an outsider sees nothing
+    let viewer = api.person()?
+    let r = api.share(name, viewer.pubkey_hex(), "viewer")?
+    if !(r.status == 200) { fail base.oops("a viewer: $r") }
+    let seen = get(api, viewer, name, .None)?
+    let theirs = s.eventually(WAIT, { => js.at(fragment.e2e.lanes.faces.row(api, viewer, name), "picture") == js.of(path) })
+    s.ok("a viewer is served it, and their list shows it too", seen.status == 200 && seen.bytes == chosen && theirs, "${seen.status} / ${e2e.said(fragment.e2e.lanes.faces.row(api, viewer, name))}")
+    let before = s.ai()?.calls().len()
+    let (m, p) = (make(api, viewer, name, js.obj([]))?, put(api, viewer, name, photo()?)?)
+    let d = api.signed(viewer, "DELETE", route(name), .None)?
+    let still = get(api, owner, name, .None)?
+    s.ok(
+        "a viewer makes, keeps and removes none (403 each), nothing is called, and the icon stays",
+        [m.clone(), p.clone(), d.clone()].all({ r => r.status == 403 && r.code() == .Some(fragment.proto.ErrorCode.Forbidden) }) && s.ai()?.calls().len() == before && still.bytes == chosen,
+        "make $m / put $p / delete $d",
+    )
+    let stranger = api.person()?
+    let r = get(api, stranger, name, .None)?
+    s.ok("someone not in it is served none (403)", r.status == 403, r)
+
+    // ---- an editor's upload is fitted, at its owner's charge
+    let editor = api.person()?
+    let r = api.share(name, editor.pubkey_hex(), "editor")?
+    if !(r.status == 200) { fail base.oops("an editor: $r") }
+    let up = put(api, editor, name, photo()?)?
+    let fitted = get(api, owner, name, .None)?
+    let fitted_sha = std.enc.hex_str(std.crypto.sha256(fitted.bytes))
+    s.ok(
+        "an editor uploads a photograph (a 40×24 JPEG): it is fitted into a 256×256 PNG padded clear, which becomes the icon",
+        up.status == 200
+            && fitted.status == 200
+            && read(fitted.bytes) == .Some((fragment.core.icon.SIZE, fragment.core.icon.SIZE, true))
+            && js.at(up.body, "sha256") == js.of(fitted_sha)
+            && js.at(up.body, "icon") == js.of(fragment.core.icon.icon_path(name, fitted_sha))
+            && js.at(up.body, "size") == js.of(fitted.bytes.len()),
+        "$up / ${fitted.status} ${e2e.debug(read(fitted.bytes))}",
+    )
+    let fitted_path = fragment.core.icon.icon_path(name, fitted_sha)
+    let versioned = api.signed(owner, "GET", fitted_path, .None)?
+    let stale = api.signed(owner, "GET", path, .None)?
+    let unrelated_path = fragment.core.icon.icon_path(name, std.text.repeat("00", 32))
+    let unrelated = api.signed(owner, "GET", unrelated_path, .None)?
+    s.ok(
+        "a versioned read serves the bytes its version names; a stale or unrelated version is 404, not cached, never the current icon",
+        versioned.status == 200
+            && versioned.bytes == fitted.bytes
+            && stale.status == 404
+            && unrelated.status == 404
+            && stale.header("cache-control") == "no-store"
+            && unrelated.header("cache-control") == "no-store",
+        "current $versioned / stale $stale / unrelated $unrelated",
+    )
+    let paid = s.eventually(WAIT, { =>
+        let _ = (try fragment.e2e.lanes.ledger.lever(api, name, "meter-now", js.obj([("sample", js.yes(false))])))
+        fragment.e2e.lanes.ledger.entries(api, owner_id, prefix).any({ e => call_of(e) == "upload" && priced_as_its_call(e)? })
+    })
+    s.ok("its fitting is one Images row on the owner's ledger (`upload`), whoever uploads", paid, js.of(fragment.e2e.lanes.ledger.entries(api, owner_id, prefix).filter({ e => call_of(e) == "upload" })))
+
+    favicon(mut s, api, owner)?
+    template_icon(mut s, api, owner)?
+
+    // ---- a making whose drawings are all tiles offers none, saying why
+    let r = make(api, owner, name, js.obj([("hint", js.text("a square"))]))?
+    made += (if r.status == 200 { 1u64 } else { 0 })
+    s.ok(
+        "a making whose every drawing is a tile (its hint, a square) offers none, and counts why: {tile: 4}",
+        r.status == 200 && js.at(r.body, "subject") == js.text("a square") && js.at(r.body, "candidates") == js.list([]) && js.at(r.body, "flaws") == js.obj([("tile", js.of(n))]),
+        told(r),
+    )
+
+    // ---- invalid hints and uploads
+    let longest = std.text.repeat("x", fragment.core.icon.HINT_MAX_CHARS)
+    let r = make(api, owner, name, js.obj([("hint", js.of(longest))]))?
+    made += (if r.status == 200 { 1u64 } else { 0 })
+    s.ok("a hint of 200 characters is taken", r.status == 200 && pngs(r).len() == n, told(r))
+    let before = s.ai()?.calls().len()
+    let long = make(api, owner, name, js.obj([("hint", js.of("${longest}x"))]))?
+    let number = make(api, owner, name, js.obj([("hint", js.of(42i64))]))?
+    s.ok(
+        "a hint past 200 characters, or not text, is refused (400 invalid_request) before anything is called",
+        [long.clone(), number.clone()].all({ r => r.status == 400 && r.code() == .Some(fragment.proto.ErrorCode.InvalidRequest) }) && s.ai()?.calls().len() == before,
+        "$long / $number",
+    )
+    let text = put(api, owner, name, b"hello, I am no picture")?
+    let big: Vec<u8> = b"\x89PNG\r\n\x1a\n".to_vec()
+    big.append_cloned(seq.repeat(0u8, fragment.proto.limits.BODY_MAX_BYTES + 1 - big.len()))
+    let large = put(api, owner, name, big)?
+    let unmoved = get(api, owner, name, .None)?
+    s.ok(
+        "an upload that is no image is refused (400), one past the body limit (2 MiB) 413, and the icon stays",
+        text.status == 400 && text.code() == .Some(fragment.proto.ErrorCode.InvalidRequest) && large.status == 413 && unmoved.bytes == fitted.bytes,
+        "$text / $large",
+    )
+
+    // ---- an agent fragment's picture is its avatar
+    let agent = s.named(api, owner, "icons-agent")?
+    let r = api.create_with(owner, js.obj([("name", js.of(agent)), ("template", js.text("agent")), ("title", js.text("Juniper"))]))?
+    if !(r.status == 200) { fail base.oops("the agent fragment: $r") }
+    s.owned(r.body, owner)?
+    let known = s.eventually(WAIT, { => js.at(fragment.e2e.lanes.faces.row(api, owner, agent), "kind") == js.text("agent") })
+    let before = s.ai()?.calls().len()
+    let (m, p) = (make(api, owner, agent, js.obj([]))?, put(api, owner, agent, chosen)?)
+    s.ok(
+        "an agent fragment takes no icon (its picture is its avatar.png): its making and an upload are refused (400), nothing called",
+        known && [m.clone(), p.clone()].all({ r => r.status == 400 && r.code() == .Some(fragment.proto.ErrorCode.InvalidRequest) }) && s.ai()?.calls().len() == before,
+        "make $m / put $p",
+    )
+
+    // ---- removed
+    let gone = api.signed(owner, "DELETE", route(name), .None)?
+    let none = get(api, owner, name, .None)?
+    let unlisted = s.eventually(WAIT, { =>
+        let r = fragment.e2e.lanes.faces.row(api, owner, name)
+        js.at(r, "name") == js.of(name) && r.get_view("picture").is_none()
+    })
+    let again = api.signed(owner, "DELETE", route(name), .None)?
+    s.ok(
+        "removed (DELETE), none is served (404) and no list shows one; removed again, it answers the same",
+        gone.status == 200 && js.of(gone.body) == js.obj([("icon", .Null)]) && none.status == 404 && unlisted && again.status == 200 && again.body == gone.body,
+        "$gone / $none / ${e2e.said(fragment.e2e.lanes.faces.row(api, owner, name))} / $again",
+    )
+    let events = api.signed(owner, "GET", "/api/f/$name/events", .None)?
+    s.ok(
+        "its event log tells each: icon.made, icon.set, icon.removed",
+        events.status == 200 && ["icon.made", "icon.set", "icon.removed"].all({ e => events.text.contains(e) }),
+        events,
+    )
+
+    // ---- the hour's limit: the makings the refusals above counted none of
+    let last: Option<std.json.Value> = .None
+    // bounded: at most MAKINGS_PER_HOUR makings
+    while made < fragment.core.icon.MAKINGS_PER_HOUR {
+        let r = make(api, owner, name, js.obj([("hint", js.text("a square"))]))?
+        if r.status != 200 {
+            last = .Some(told(r))
+            break
+        }
+        made += 1
+    }
+    let r = make(api, owner, name, js.obj([]))?
+    let kept = put(api, owner, name, chosen)?
+    s.ok(
+        "the hour's 11th making of a fragment is refused (429 rate_limited), the refusals before it counting none; keeping one is no making",
+        made == fragment.core.icon.MAKINGS_PER_HOUR && r.status == 429 && r.code() == .Some(fragment.proto.ErrorCode.RateLimited) && kept.status == 200,
+        js.obj([("made", js.of(made)), ("stopped", js.of(last)), ("then", js.of(told(r))), ("kept", js.of("$kept"))]),
+    )
+    at_once(mut s, api)?
+    capped(mut s, api)?
+    read_only(mut s, api)?
+
+}
+
+priv fn cli_icons(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let home = s.dir("cli-icons-home")?
+    s.login(api, home)?
+    let keys = e2e.must(s.cli_keys(home), "the icon CLI logged in")?
+    let name = s.named(api, keys, "cli-icons")?
+    s.cli_json(api, home, ["create", name.clone(), "--template", "blank", "--title", "Tea timer", "--json"])?
+    let made = s.cli_json(api, home, ["icon", "generate", name.clone(), "--hint", "a teapot", "--json"])?
+    let got = get(api, keys, name, .None)?
+    s.ok(
+        "CLI icon generation sets a real PNG and returns metadata without dumping candidates, saying what was drawn (`subject`)",
+        (js.at(made, "sha256").as_str() is .Some(s) && s.len() == 64) && js.at(made, "subject") == js.text("a teapot") && made.get_view("candidates").is_none() && got.status == 200 && read(got.bytes).is_some(),
+        made,
+    )
+    let image = paths.join(s.scratch, "cli-icon.jpg")
+    let drawn = photo()?
+    files.write(image, drawn) catch { e => fail base.oops("$e") }
+    let uploaded = s.cli_json(api, home, ["icon", "set", name.clone(), image.clone(), "--json"])?
+    let got = get(api, keys, name, .None)?
+    s.ok("CLI icon set uploads an image the platform fits", js.at(uploaded, "sha256").is_str() && got.status == 200 && read(got.bytes).is_some(), uploaded)
+    let removed = s.cli_json(api, home, ["icon", "remove", name.clone(), "--json"])?
+    let gone = get(api, keys, name, .None)?
+    s.ok("CLI icon remove restores the default", js.at(removed, "icon").is_null() && gone.status == 404, removed)
+
+}
+
+/// The vendor calls since `mark` that asked for a subject: one a making.
+priv fn subjects_since(s: fragment.e2e.Suite, mark: u64) -> u64 fails { base.Oops } {
+    (e2e.reach(s.ai()?.calls(), mark, .None) ?? []).filter({ c => c.model == fragment.core.icon.SUBJECT_MODEL && fragment.fakes.workers_ai.icon_subject(c.body).is_some() }).len()
+}
+
+priv fn at_once_slow(api: fragment.e2e.api.Api, owner_id: str, ms: u64) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(owner_id)), ("op", js.text("slow")), ("ms", js.of(ms))])))?
+}
+
+/// Makings asked all at once, while the owner's ledger is slow (its gate,
+/// cold, waits its 1.5 s for it): each is admitted against the others',
+/// so the hour's limit holds, at most 10 started and the rest refused
+/// (429) before anything is called.
+priv fn at_once(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let owner_id = api.identity(owner)?
+    let name = s.named(api, owner, "icons-race")?
+    s.create(api, owner, name)?
+    let slowed = at_once_slow(api, owner_id, 3_000)?
+    fragment.e2e.lanes.ledger.forget_gate(api, owner_id)?
+    let mark = s.ai()?.calls().len()
+    let asked = fragment.core.icon.MAKINGS_PER_HOUR + 2
+    let answers = scope {
+        let each: Vec<std.tasks.Task<fragment.e2e.api.Reply, base.Oops>> = []
+        for _ in 0..asked {
+            each.push(fork { make(api, owner, name, js.obj([("hint", js.text("a square"))]))? })
+        }
+        let answers: Vec<Result<fragment.e2e.api.Reply, base.Oops>> = []
+        for h in move each { answers.push(std.tasks.Task.join(move h)) }
+        answers
+    }
+    let restored = at_once_slow(api, owner_id, 0)?
+    let answers: Vec<fragment.e2e.api.Reply> = [r.clone()? for r in answers]
+    let made = answers.filter({ r => r.status == 200 }).len()
+    let busy = answers.filter({ r => r.status == 429 && r.code() == .Some(fragment.proto.ErrorCode.RateLimited) }).len()
+    let subjects = subjects_since(s, mark)?
+    s.ok(
+        "12 makings asked at once, the owner's ledger slow to answer: 10 are made, 2 refused (429) before anything is called (one subject a making)",
+        slowed.status == 200 && restored.status == 200 && made == fragment.core.icon.MAKINGS_PER_HOUR && busy == 2 && subjects == fragment.core.icon.MAKINGS_PER_HOUR,
+        js.obj([
+            ("made", js.of(made)),
+            ("busy", js.of(busy)),
+            ("subjects", js.of(subjects)),
+            ("statuses", js.of(answers.map({ r => r.status }))),
+        ]),
+    )
+
+}
+
+priv fn capped_asked(api: fragment.e2e.api.Api, owner_id: str, s: fragment.e2e.Suite, name: str, who: fragment.nip98.Keys) -> (fragment.e2e.api.Reply, u64) needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.lanes.ledger.forget_gate(api, owner_id)?
+    let mark = s.ai()?.calls().len()
+    let r = make(api, who, name, js.obj([("hint", js.text("a square"))]))?
+    (r, subjects_since(s, mark)?)
+}
+
+/// At its cap a fragment's making is its owner's, and their agents', alone
+/// (docs/ledger.md, Caps): an editor's is refused (402) before anything is
+/// called.
+priv fn capped(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let owner_id = api.identity(owner)?
+    let name = s.named(api, owner, "icons-cap")?
+    s.create(api, owner, name)?
+    let editor = api.person()?
+    let r = api.share(name, editor.pubkey_hex(), "editor")?
+    if !(r.status == 200) { fail base.oops("an editor: $r") }
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, owner)))])))?
+    if !(r.status == 200) { fail base.oops("an agent of the owner's: $r") }
+    let r = api.share(name, hand.pubkey_hex(), "editor")?
+    if !(r.status == 200) { fail base.oops("the owner's agent, an editor: $r") }
+    let cap = api.signed(owner, "PUT", "/api/f/$name/cap", .Some(js.obj([("id", js.text("icons-cap")), ("micros", js.of(0i64))])))?
+    let (theirs, their_calls) = capped_asked(api, owner_id, s, name, editor)?
+    let (ours, our_calls) = capped_asked(api, owner_id, s, name, owner)?
+    let (agents, agent_calls) = capped_asked(api, owner_id, s, name, hand)?
+    s.ok(
+        "at its cap ($0 here) an editor's making is refused (402, saying so) before anything is called; its owner's and their agent's are made",
+        cap.status == 200
+            && theirs.status == 402
+            && theirs.code() == .Some(fragment.proto.ErrorCode.BudgetUsedUp)
+            && theirs.message().contains("cap")
+            && their_calls == 0
+            && ours.status == 200
+            && our_calls == 1
+            && agents.status == 200
+            && agent_calls == 1,
+        "cap $cap / editor $theirs / owner ${std.json.encode(told(ours))} / agent ${std.json.encode(told(agents))}",
+    )
+
+}
+
+fn read_only_uploads(api: fragment.e2e.api.Api, name: str, owner_id: str, prefix: str) -> u64 needs { e2e.All } {
+    let _ = (try fragment.e2e.lanes.ledger.lever(api, name, "meter-now", js.obj([("sample", js.yes(false))])))
+    fragment.e2e.lanes.ledger.entries(api, owner_id, prefix).filter({ e => call_of(e) == "upload" }).len()
+}
+
+/// Read-only (its owner past the overdraft), a fragment's icon stays as it
+/// is: keeping one and removing it are writes, refused (402, saying why)
+/// before anything is fitted, stored or called.
+fn read_only(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let owner_id = api.identity(owner)?
+    let name = s.named(api, owner, "icons-read-only")?
+    s.create(api, owner, name)?
+    let kept = put(api, owner, name, photo()?)?
+    if !(kept.status == 200) { fail base.oops("an icon first: $kept") }
+    let icon_was = get(api, owner, name, .None)?.bytes
+    let prefix = "icon:$name@"
+    let fitted_once = s.eventually(WAIT, { => read_only_uploads(api, name, owner_id, prefix) == 1 })
+    // past the overdraft: a making whose subject costs the balance and $3 more
+    let balance = (js.at(fragment.e2e.lanes.ledger.ledger(api, owner), "balanceMicros").as_i64() ?? 0)
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 10, cached: 0, completion: fragment.e2e.lanes.ledger.tokens_costing(fragment.core.icon.SUBJECT_MODEL, 10, balance + 3 * fragment.e2e.lanes.ledger.USD)? }])
+    let r = make(api, owner, name, js.obj([("hint", js.text("a square"))]))?
+    s.ai()?.clear_script()
+    let over = s.eventually(WAIT, { =>
+        let _ = (try fragment.e2e.lanes.ledger.lever(api, name, "meter-now", js.obj([("sample", js.yes(false))])))
+        js.at(js.at(fragment.e2e.lanes.ledger.ledger(api, owner), "standing"), "standing") == js.text("read_only")
+    })
+    // what the fragment and its gate heard of the owner within the minute
+    fragment.e2e.lanes.ledger.lever(api, name, "forget-standing", js.obj([]))?
+    fragment.e2e.lanes.ledger.forget_gate(api, owner_id)?
+    let calls = s.ai()?.calls().len()
+    let p = put(api, owner, name, photo()?)?
+    let d = api.signed(owner, "DELETE", route(name), .None)?
+    let still = get(api, owner, name, .None)?
+    let refused = [p.clone(), d.clone()].all({ r => r.status == 402 && r.code() == .Some(fragment.proto.ErrorCode.BudgetUsedUp) && r.message().contains("read-only") })
+    s.ok(
+        "read-only (its owner past the overdraft), keeping an icon and removing it are refused (402, saying why); nothing is called or fitted, and the icon stays",
+        fitted_once && r.status == 200 && over && refused && s.ai()?.calls().len() == calls && still.status == 200 && still.bytes == icon_was && read_only_uploads(api, name, owner_id, prefix) == 1 && js.at(fragment.e2e.lanes.faces.row(api, owner, name), "picture") == js.at(kept.body, "icon"),
+        "put $p / delete $d / ${still.status} / ${read_only_uploads(api, name, owner_id, prefix)} uploads / ${std.json.encode(js.at(fragment.e2e.lanes.ledger.ledger(api, owner), "standing"))}",
+    )
+
+}
+
+priv fn favicon_ask(api: fragment.e2e.api.Api, name: str, cookie: str, etag: Option<str>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let extra: Vec<(str, str)> = match etag {
+        .Some(e) => [("if-none-match", e.clone())],
+        .None => [],
+    }
+    api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "favicon.ico"), cookie: .Some(cookie.clone()), extra, ..fragment.e2e.api.Call.default() })?
+}
+
+priv fn icon_headed(r: fragment.e2e.api.Reply) -> str { "$r ${e2e.debug(r.headers)}" }
+
+priv fn favicon_head(api: fragment.e2e.api.Api, name: str, cookie: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "HEAD", url: api.site_url(name, "favicon.ico"), cookie: .Some(cookie.clone()), ..fragment.e2e.api.Call.default() })?
+}
+
+/// A page that names no icon of its own is asked its favicon on the
+/// fragment's origin (`favicon.ico`): the fragment's icon, revalidated by its
+/// hash, to whoever may open its pages (here a share link's holder); a live
+/// with its own favicon.ico serves that; with no icon, none (404).
+priv fn favicon(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "favicon")?
+    let c = s.create(api, owner, name)?
+    let cookie = "fragview=${(js.at(c, "viewToken").as_str() ?? "")}"
+    s.commit(c, [("site/index.html", .Some(b"<!doctype html><html><head></head><body>hi</body></html>"))])?
+    s.deploy(c)?
+    let none = favicon_ask(api, name, cookie, .None)?
+    let kept = put(api, owner, name, photo()?)?
+    let sha = "${(js.at(kept.body, "sha256").as_str() ?? "")}"
+    let icon = get(api, owner, name, .None)?
+    let r = favicon_ask(api, name, cookie, .None)?
+    let again = favicon_ask(api, name, cookie, .Some("\"$sha\""))?
+    s.ok(
+        "a page with no icon of its own is asked favicon.ico on its origin: none before, then the fragment's icon (a PNG, revalidated by its hash: 304)",
+        none.status == 404
+            && kept.status == 200
+            && r.status == 200
+            && r.header("content-type") == fragment.core.icon.MEDIA_TYPE
+            && r.bytes == icon.bytes
+            && r.header("etag") == "\"$sha\""
+            && r.header("cache-control").contains("no-cache")
+            && again.status == 304,
+        "$none / $r / $again",
+    )
+    s.commit(c, [("site/favicon.ico", .Some(b"\0\0\x01\0its own"))])?
+    s.deploy(c)?
+    let own = s.eventually(WAIT, { => ((try favicon_ask(api, name, cookie, .None)) is .Ok(r) && r.status == 200 && r.bytes.len() >= 7 && r.bytes[r.bytes.len() - 7..] == b"its own") })
+    s.ok("a live with its own favicon.ico serves that, icon or not", own, favicon_ask(api, name, cookie, .None)?)
+    s.commit(c, [("site/favicon.ico", .None)])?
+    s.deploy(c)?
+    let headed = s.eventually(WAIT, { =>
+        ((try favicon_head(api, name, cookie)) is .Ok(r) && r.status == 200 && r.header("content-type") == fragment.core.icon.MEDIA_TYPE && r.header("etag") == "\"$sha\"" && r.bytes.is_empty())
+    })
+    s.ok("its own favicon.ico gone, a HEAD says the icon's headers and sends no bytes", headed, icon_headed(favicon_head(api, name, cookie)?))
+    api.signed(owner, "DELETE", route(name), .None)?
+    let gone = s.eventually(WAIT, { => ((try favicon_ask(api, name, cookie, .None)) is .Ok(r) && r.status == 404) })
+    s.ok("its icon removed, and no favicon.ico of its own, none is served (404)", gone, favicon_ask(api, name, cookie, .None)?)
+    app_favicon(mut s, api, owner)?
+}
+
+/// A brain shows its template's icon (fragment_templates::blessed::icon)
+/// with no one making one: listed and served from the release, by its
+/// hash; an icon of its own wins over it, and removed, the template's is
+/// shown again and is what `DELETE` answers.
+priv fn template_icon(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let release = e2e.must(fragment.templates.blessed.icon("brain"), "the brain template's icon")?
+    let name = s.named(api, owner, "icons-brain")?
+    let r = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("brain"))]))?
+    if !(r.status == 200) { fail base.oops("the brain: $r") }
+    s.owned(r.body, owner)?
+    let shown = fragment.core.icon.icon_path(name, release.sha256)
+    let listed = s.eventually(WAIT, { => js.at(fragment.e2e.lanes.faces.row(api, owner, name), "picture") == js.of(shown) })
+    let got = get(api, owner, name, .None)?
+    let versioned = api.signed(owner, "GET", shown, .None)?
+    let again = get(api, owner, name, .Some(got.header("etag")))?
+    s.ok(
+        "a new brain lists its template's icon, made by no one, and serves its bytes from the release (a PNG, tagged by its hash: 304 for that tag)",
+        listed
+            && got.status == 200
+            && got.header("content-type") == fragment.core.icon.MEDIA_TYPE
+            && std.enc.hex_str(std.crypto.sha256(got.bytes)) == release.sha256
+            && got.header("etag") == "\"${release.sha256}\""
+            && versioned.status == 200
+            && versioned.bytes == got.bytes
+            && again.status == 304,
+        "${e2e.said(fragment.e2e.lanes.faces.row(api, owner, name))} / $got / $versioned / $again",
+    )
+    let kept = put(api, owner, name, photo()?)?
+    let own = "${(js.at(kept.body, "icon").as_str() ?? "")}"
+    let relisted = s.eventually(WAIT, { => js.at(fragment.e2e.lanes.faces.row(api, owner, name), "picture") == js.of(own) })
+    let mine = get(api, owner, name, .None)?
+    s.ok(
+        "an icon of its own wins over its template's: listed and served",
+        kept.status == 200 && own != shown && relisted && mine.status == 200 && std.enc.hex_str(std.crypto.sha256(mine.bytes)) == (js.at(kept.body, "sha256").as_str() ?? ""),
+        "$kept / ${e2e.said(fragment.e2e.lanes.faces.row(api, owner, name))}",
+    )
+    let gone = api.signed(owner, "DELETE", route(name), .None)?
+    let back = s.eventually(WAIT, { => js.at(fragment.e2e.lanes.faces.row(api, owner, name), "picture") == js.of(shown) })
+    let served = get(api, owner, name, .None)?
+    s.ok(
+        "its own removed, it shows its template's again, which DELETE answers",
+        gone.status == 200 && js.of(gone.body) == js.obj([("icon", js.of(shown))]) && back && served.status == 200 && std.enc.hex_str(std.crypto.sha256(served.bytes)) == release.sha256,
+        "$gone / ${e2e.said(fragment.e2e.lanes.faces.row(api, owner, name))}",
+    )
+
+}
+
+/// An app that answers `/favicon.ico` from its own route (App.fetch), its
+/// page naming it, with no such file in its live.
+priv const FAVICON_APP: str = r#"import { DurableObject } from "cloudflare:workers";
+export class App extends DurableObject {
+  async fetch(request) {
+    if (new URL(request.url).pathname !== "/favicon.ico") return new Response("no such route", { status: 404 });
+    return new Response("the app's own icon", { headers: { "content-type": "image/x-icon", "etag": "\"the-app\"" } });
+  }
+}
+"#
+
+priv fn app_favicon_ask(api: fragment.e2e.api.Api, name: str, cookie: str, method: str, etag: Option<str>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let extra: Vec<(str, str)> = match etag {
+        .Some(e) => [("if-none-match", e.clone())],
+        .None => [],
+    }
+    api.call(fragment.e2e.api.Call { method: method.clone(), url: api.site_url(name, "favicon.ico"), cookie: .Some(cookie.clone()), extra, ..fragment.e2e.api.Call.default() })?
+}
+
+priv fn app_favicon_the_apps(r: fragment.e2e.api.Reply, head: bool) -> bool {
+    r.status == 200 && r.header("content-type") == "image/x-icon" && (head || r.bytes == b"the app's own icon")
+}
+
+/// An app's own favicon route wins over the fragment's icon: set, it
+/// changes nothing there (a GET, a HEAD, a GET naming the icon's hash),
+/// and removed, the app still answers.
+priv fn app_favicon(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "favicon-app")?
+    let c = s.create(api, owner, name)?
+    let cookie = "fragview=${(js.at(c, "viewToken").as_str() ?? "")}"
+    let page: [u8] = b"<!doctype html><html><head><link rel=\"icon\" href=\"/favicon.ico\"></head><body>hi</body></html>"
+    s.commit(c, [("site/index.html", .Some(page.to_vec())), ("app.mjs", .Some(std.bytes.of_str(FAVICON_APP).clone())), ("fragment.json", .Some(b"{ \"name\": \"favicon-app\" }"))])?
+    s.deploy(c)?
+    let before = s.eventually(WAIT, { => ((try app_favicon_ask(api, name, cookie, "GET", .None)) is .Ok(r) && app_favicon_the_apps(r, false)) })
+    let kept = put(api, owner, name, photo()?)?
+    let sha = "${(js.at(kept.body, "sha256").as_str() ?? "")}"
+    let (got, head, held) = (app_favicon_ask(api, name, cookie, "GET", .None)?, app_favicon_ask(api, name, cookie, "HEAD", .None)?, app_favicon_ask(api, name, cookie, "GET", .Some("\"$sha\""))?)
+    s.ok(
+        "an app whose own route answers favicon.ico (its page naming it) keeps it with an icon set: a GET, a HEAD and a GET naming the icon's hash are the app's",
+        before && kept.status == 200 && app_favicon_the_apps(got, false) && app_favicon_the_apps(head, true) && app_favicon_the_apps(held, false),
+        "$got / $head / $held",
+    )
+    let gone = api.signed(owner, "DELETE", route(name), .None)?
+    let after = app_favicon_ask(api, name, cookie, "GET", .None)?
+    s.ok("its icon removed, the app's route still answers it", gone.status == 200 && app_favicon_the_apps(after, false), after)
+
+}
+

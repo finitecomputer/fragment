@@ -1,0 +1,259 @@
+/// The server, spoken to in bytes.
+namespace http
+
+/// What the tests' server answers.
+priv fn routed(mut call: Call) -> Response needs { task.All } {
+    let path = call.request.path()
+    if path == "/echo" {
+        return match (try call.body(1_000_000)) {
+            .Ok(b) => respond(200, "text/plain", b),
+            .Err(e) => respond(if e.why is .TooLarge { 413 } else { 400 }, "text/plain", std.bytes.of_str(e.says)),
+        }
+    }
+    if path == "/stream" {
+        let _ = try call.begin(response(200).header("content-type", "text/event-stream"))
+        for n in 0..3 {
+            let _ = try call.write(std.bytes.of_str("data: $n\n\n"))
+        }
+        return sent()
+    }
+    if path == "/slow" {
+        let _ = task.sleep(os.ms(200))
+        return respond(200, "text/plain", std.bytes.of_str("slow"))
+    }
+    if path == "/held" {
+        let _ = task.select({ mut w => if call.peer_gone(mut w) { .Some(()) } else { .None } })
+        return unanswered()
+    }
+    if path == "/lost" {
+        return unanswered()
+    }
+    if path == "/take" {
+        if call.take() is .Some(got) {
+            let (s, kept) = move got
+            let _ = try s.write_all(std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\n\r\n"))
+            let _ = try s.write_all(kept)
+            s.close()
+        }
+        return sent()
+    }
+    if path == "/head" {
+        return respond(200, "x", std.bytes.of_str(call.request.header("X-Asked") ?? "none")).header("x-two", "1").header("x-one", "2").header("x-two", "3")
+    }
+    if path == "/204" || path == "/304" {
+        return response(if path == "/204" { 204 } else { 304 })
+    }
+    if path == "/close" {
+        return response(200).header("connection", "close").with(std.bytes.of_str("x"))
+    }
+    if path == "/len" {
+        let _ = try call.begin(response(200).header("content-length", "3"))
+        let _ = try call.write(std.bytes.of_str("abc"))
+        return sent()
+    }
+    respond(404, "text/plain", std.bytes.of_str("no ${call.request.target}"))
+}
+
+/// What a server with these limits says to each: `ask`, and whether its
+/// peer ends its side after it. (An `assert` may not be in a closure of a
+/// function that forks, so the asking is all done here.)
+priv fn answers(limits: Limits, asks: [(str, bool)]) -> Vec<str> needs { task.All } fails { os.Error } {
+    let l = net.listen(std.sys.SocketAddr.localhost(0))?
+    let port = l.port() ?? 0
+    let stop = chan.Watch.new(false)
+    let out: Vec<str> = []
+    scope {
+        let t = fork { serve(l, stop, limits, { mut call => routed(mut call) }) }
+        for (ask, ends) in asks {
+            out.push(said(port, ask, ends))
+        }
+        let _ = stop.set(true)
+        std.tasks.Task.join_ok(move t)
+    }
+    stop.free()
+    l.close()
+    out
+}
+
+/// The same of one, that leaves its side open.
+priv fn answer(ask: str) -> str needs { task.All } fails { os.Error } {
+    answers(Limits {}, [(ask.clone(), false)])?[0].clone()
+}
+
+/// Sends `ask`, says the end if `ends`, and reads until the server closes or
+/// says nothing for a while; the date is made one.
+priv fn said(port: u16, ask: str, ends: bool) -> str needs { task.All } {
+    let s = net.connect("127.0.0.1", port, clock.after(os.secs(5))) catch { e => return "no connection: ${e.says}" }
+    let out: Vec<u8> = []
+    let _ = try s.write_all(std.bytes.of_str(ask))
+    if ends {
+        let _ = try s.shutdown_write()
+    }
+    let buf = Vec.zeroed_u8(4096)
+    loop {
+        s.deadline(clock.after(os.ms(400)))
+        let n = s.read(mut buf[0..4096]) catch { e => {
+            out.push_str(if e.kind is .TimedOut { "[open]" } else { "[${e.says}]" })
+            break
+        } }
+        if n == 0 {
+            out.push_str("[closed]")
+            break
+        }
+        out.push_bytes(buf[0..n])
+    }
+    s.close()
+    undated(std.text.from_utf8_lossy(out))
+}
+
+/// Each `date:` as `date: D`.
+priv fn undated(text: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    while base.split_once(rest, "date: ") is .Some((before, after)) {
+        out.push(before)
+        out.push("date: D")
+        rest = match base.split_once(after, "GMT") {
+            .Some((_, tail)) => tail.clone(),
+            .None => "",
+        }
+    }
+    out.push(rest)
+    out
+}
+
+test "an answer's bytes are hyper's" {
+    provide { task.Host } {
+        assert answer("GET /none?a=1 HTTP/1.1\r\nhost: h\r\n\r\n")? == "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 12\r\ndate: D\r\n\r\nno /none?a=1[open]"
+        assert answer("GET /head HTTP/1.1\r\nx-asked:  yes \r\n\r\n")? == "HTTP/1.1 200 OK\r\ncontent-type: x\r\nx-two: 1\r\nx-two: 3\r\nx-one: 2\r\ncontent-length: 3\r\ndate: D\r\n\r\nyes[open]"
+        assert answer("HEAD /head HTTP/1.1\r\nconnection: close\r\n\r\n")? == "HTTP/1.1 200 OK\r\ncontent-type: x\r\nx-two: 1\r\nx-two: 3\r\nx-one: 2\r\nconnection: close\r\ncontent-length: 4\r\ndate: D\r\n\r\n[closed]"
+        assert answer("GET /none HTTP/1.0\r\n\r\n")? == "HTTP/1.0 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 8\r\ndate: D\r\n\r\nno /none[closed]"
+        assert answer("GET /none HTTP/1.0\r\nconnection: keep-alive\r\n\r\n")? == "HTTP/1.0 404 Not Found\r\ncontent-type: text/plain\r\nconnection: keep-alive\r\ncontent-length: 8\r\ndate: D\r\n\r\nno /none[open]"
+        assert answer("GET /stream HTTP/1.1\r\nconnection: close\r\n\r\n")? == "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ntransfer-encoding: chunked\r\ndate: D\r\n\r\n9\r\ndata: 0\n\n\r\n9\r\ndata: 1\n\n\r\n9\r\ndata: 2\n\n\r\n0\r\n\r\n[closed]"
+        assert answer("GET /stream HTTP/1.0\r\n\r\n")? == "HTTP/1.0 200 OK\r\ncontent-type: text/event-stream\r\ndate: D\r\n\r\ndata: 0\n\ndata: 1\n\ndata: 2\n\n[closed]"
+    }
+}
+
+test "bodies come by length and in chunks, one request after another" {
+    provide { task.Host } {
+        let ok = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 5\r\ndate: D\r\n\r\nhello"
+        assert answer("POST /echo HTTP/1.1\r\ncontent-length: 5\r\n\r\nhelloPOST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n2;x=y\r\nhe\r\n3\r\nllo\r\n0\r\nx: y\r\n\r\n")? == "$ok$ok[open]"
+        let halved = answers(Limits {}, [("POST /echo HTTP/1.1\r\ncontent-length: 5\r\nexpect: 100-continue\r\n\r\n", true)])?
+        assert halved[0] == "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"
+        // a body nobody read is passed over when it is there
+        assert answer("POST /none HTTP/1.1\r\ncontent-length: 5\r\n\r\nhelloPOST /echo HTTP/1.1\r\ncontent-length: 5\r\n\r\nhello")? == "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: 8\r\ndate: D\r\n\r\nno /none$ok[open]"
+        assert answer("POST /echo HTTP/1.1\r\ncontent-length: 1000001\r\nconnection: close\r\n\r\n")? == "HTTP/1.1 413 Payload Too Large\r\ncontent-type: text/plain\r\nconnection: close\r\ncontent-length: 21\r\ndate: D\r\n\r\nlength limit exceeded[closed]"
+        assert answer("POST /echo HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n")? == "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain\r\ncontent-length: 36\r\ndate: D\r\n\r\nerror reading a body from connection[closed]"
+    }
+}
+
+test "what is not HTTP is refused as hyper refuses it" {
+    provide { task.Host } {
+        let bad = "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"
+        let asks: Vec<(str, bool)> = []
+        for ask in ["GET\r\n\r\n", "GET / HTTP/2.0\r\n\r\n", "G@T / HTTP/1.1\r\n\r\n", "GET /a<b HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\na b: c\r\n\r\n", "GET / HTTP/1.1\r\na: b\r\n c\r\n\r\n", "GET / HTTP/1.1\r\n: c\r\n\r\n", "POST / HTTP/1.1\r\ncontent-length: +5\r\n\r\n", "POST / HTTP/1.1\r\ncontent-length: 5\r\ncontent-length: 6\r\n\r\n", "POST / HTTP/1.1\r\ntransfer-encoding: gzip\r\n\r\n", "POST / HTTP/1.0\r\ntransfer-encoding: chunked\r\n\r\n", "GET / HTTP/1.1\r\na: \u{1}\r\n\r\n"] {
+            asks.push((ask.clone(), false))
+        }
+        let got = answers(Limits {}, asks)?
+        for i in 0..asks.len() {
+            assert "${asks[i].0}${got[i]}" == "${asks[i].0}$bad"
+        }
+        // at once, though no line of it has ended: a TLS hello, half a word
+        assert answer("\u{16}\u{3}\u{1}\0\u{1}")? == bad && answer("G@")? == bad && answer("\nGET\n")? == bad
+        assert answer("GET")? == "[open]" && answer("GET /")? == "[open]"
+        let big = "HTTP/1.1 431 Request Header Fields Too Large\r\nconnection: close\r\ncontent-length: 0\r\ndate: D\r\n\r\n[closed]"
+        assert answers(Limits { headers: 3, head_bytes: 300 }, [("GET / HTTP/1.1\r\na: 1\r\nb: 2\r\nc: 3\r\nd: 4\r\n\r\n", false), ("GET /${std.text.repeat("x", 400)}", false)])? == [big.clone(), big]
+    }
+}
+
+test "a peer that hangs, closes halfway or is not answered" {
+    provide { task.Host } {
+        let got = answers(Limits { head_ns: os.ms(100), connection_ns: os.ms(300) }, [
+            // half a head, then silence or its end: closed, unanswered
+            ("GET / HT", false),
+            ("GET / HT", true),
+            // nothing at all: at the connection's limit
+            ("", false),
+            ("GET /lost HTTP/1.1\r\n\r\n", false),
+            // an answer held open hears that its peer has gone
+            ("GET /held HTTP/1.1\r\n\r\n", true),
+            ("GET /take HTTP/1.1\r\n\r\nmore", false),
+        ])?
+        assert got == ["[closed]", "[closed]", "[closed]", "[closed]", "[closed]", "HTTP/1.1 101 Switching Protocols\r\n\r\nmore[closed]"]
+    }
+}
+
+test "a peer that says nothing holds its place no longer than it may" {
+    provide { task.Host } {
+        let since = clock.now()
+        let got = answers(Limits { wait_ns: os.ms(100), connection_ns: os.secs(60) }, [
+            // nothing at all, and half a head
+            ("", false),
+            ("GET / HT", false),
+            // nothing more, after an answer
+            ("GET /none HTTP/1.1\r\n\r\n", false),
+            // the wait is for a request, not for its answer
+            ("GET /slow HTTP/1.1\r\nconnection: close\r\n\r\n", false),
+        ])?
+        assert clock.now() - since < os.secs(30)
+        assert got[0] == "[closed]" && got[1] == "[closed]"
+        assert got[2].ends_with("no /none[closed]") && got[3].ends_with("slow[closed]")
+    }
+}
+
+test "past its connections the next waits for one to end" {
+    provide { task.Host } {
+        let l = net.listen(std.sys.SocketAddr.localhost(0))?
+        let port = l.port() ?? 0
+        let stop = chan.Watch.new(false)
+        scope {
+            let t = fork { serve(l, stop, Limits { connections: 1, wait_ns: os.ms(100) }, { mut call => routed(mut call) }) }
+            // the one says nothing, and holds the only place for 100 ms
+            let one = fork { said(port, "", false) }
+            let _ = task.sleep(os.ms(30))
+            let other = fork { said(port, "GET /none HTTP/1.1\r\n\r\n", false) }
+            assert std.tasks.Task.join_ok(move one) == "[closed]"
+            assert std.tasks.Task.join_ok(move other).ends_with("no /none[closed]")
+            let _ = stop.set(true)
+            std.tasks.Task.join_ok(move t)
+        }
+        stop.free()
+        l.close()
+    }
+}
+
+test "a stop ends the idle at once and waits for the others" {
+    provide { task.Host } {
+        let l = net.listen(std.sys.SocketAddr.localhost(0))?
+        let port = l.port() ?? 0
+        let stop = chan.Watch.new(false)
+        scope {
+            let t = fork { serve(l, stop, Limits { grace_ns: os.secs(5) }, { mut call => routed(mut call) }) }
+            let idle = fork { said(port, "GET /none HTTP/1.1\r\n\r\n", false) }
+            let busy = fork { said(port, "GET /slow HTTP/1.1\r\n\r\n", false) }
+            let _ = task.sleep(os.ms(100))
+            let since = clock.now()
+            let _ = stop.set(true)
+            std.tasks.Task.join_ok(move t)
+            let took = clock.now() - since
+            assert took > os.ms(50) && took < os.ms(1500)
+            assert std.tasks.Task.join_ok(move idle).ends_with("no /none[closed]")
+            assert std.tasks.Task.join_ok(move busy) == "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\ncontent-length: 4\r\ndate: D\r\n\r\nslow[closed]"
+        }
+        stop.free()
+        l.close()
+    }
+}
+
+test "a head is read a byte at a time as well" {
+    let whole = std.bytes.of_str("GET /a HTTP/1.1\r\nhost: x\r\n\r\nrest")
+    let looked = 0u64
+    for n in 0..whole.len() {
+        let end = head_end(whole[0..n], looked)
+        assert end == (if n >= 28 { .Some(28u64) } else { .None })
+        if n < 28 {
+            looked = n
+        }
+    }
+    assert blank_lines(std.bytes.of_str("\r\n\nGET")) == 3
+}

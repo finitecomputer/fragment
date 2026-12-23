@@ -1,0 +1,913 @@
+/// Following by notices (FIN-1133): the platform tells the computer which
+/// chat has news (`GET /api/computer/notices`, `posted`), and the bridge
+/// reads that chat from its cursor; each time the socket opens, a sweep
+/// reads every chat once. Method: the fake fragment API, whose notices
+/// follow the cell's wake rule (`outbox_record`), and the `script` runtime,
+/// as tests/bridge.rs.
+namespace fragment.bridge.tests.notices
+
+priv const WAIT: u64 = 8_000
+
+priv fn turn_of(agent: str, chat: str, said: std.json.Value) -> str {
+    fragment.bridge.tests.support.read.turn_of_agent("$agent--k3x9", chat, said)
+}
+
+/// The agents' fragments listed (`GET /api/fragments`), failed or not.
+priv fn listings(w: fragment.bridge.tests.support.fake.World) -> u64 {
+    calls_of(w, "GET /api/fragments")
+}
+
+/// The reads of the computer's view.
+priv fn views(w: fragment.bridge.tests.support.fake.World) -> u64 {
+    calls_of(w, "GET /api/computer")
+}
+
+priv fn calls_of(w: fragment.bridge.tests.support.fake.World, call: str) -> u64 {
+    w.calls.filter({ c => c == call }).len()
+}
+
+/// What was asked of a fragment.
+priv fn asked_of(w: fragment.bridge.tests.support.fake.World, fragment: str) -> u64 {
+    w.calls.filter({ c => c.contains("/api/f/$fragment/") }).len()
+}
+
+/// The fragments with a wake subscription.
+priv fn subscribed(w: fragment.bridge.tests.support.fake.World) -> u64 {
+    let n = 0u64
+    for f in w.fragments.values() {
+        if !f.subscriptions.is_empty() {
+            n += 1
+        }
+    }
+    n
+}
+
+/// The bridge is following: the notices socket open, and `channels` read
+/// since.
+priv fn following(fake: fragment.bridge.tests.support.fake.Fake, channels: u64) needs { bridge.All } {
+    fake.until(WAIT, "the bridge to follow its channels", { w => w.follows() >= channels })
+}
+
+/// Until `chat` has `n` replies.
+priv fn replied(fake: fragment.bridge.tests.support.fake.Fake, ms: u64, what: str, chat: str, n: u64) needs { bridge.All } {
+    fake.until(ms, what, { w => fragment.bridge.tests.support.read.replies(w, chat).len() == n })
+}
+
+/// The fake, its one agent, and the bridge on the `script` runtime.
+priv fn begun(stage: fragment.bridge.tests.support.Stage, fake: fragment.bridge.tests.support.fake.Fake, dir: str) -> fragment.bridge.tests.support.Running needs { bridge.All } {
+    fragment.bridge.tests.support.start(stage, fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings()), fragment.bridge.tests.support.script())
+}
+
+/// The same, its sockets pinged every `ping` ms.
+priv fn begun_pinging(stage: fragment.bridge.tests.support.Stage, fake: fragment.bridge.tests.support.fake.Fake, dir: str, ping: u64) -> fragment.bridge.tests.support.Running needs { bridge.All } {
+    fragment.bridge.tests.support.start(stage, fragment.bridge.driver.Config { keepalive_ping: os.ms(ping), ..fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings()) }, fragment.bridge.tests.support.script())
+}
+
+/// The same, its fragments listed every `every` ms.
+priv fn begun_listing(stage: fragment.bridge.tests.support.Stage, fake: fragment.bridge.tests.support.fake.Fake, dir: str, every: u64) -> fragment.bridge.tests.support.Running needs { bridge.All } {
+    fragment.bridge.tests.support.start(stage, fragment.bridge.driver.Config { list_every: os.ms(every), ..fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings()) }, fragment.bridge.tests.support.script())
+}
+
+priv fn two(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn three(n: u64) -> str {
+    if n < 100 { "0${two(n)}" } else { "$n" }
+}
+
+/// Goal (FIN-1133): an agent in more chats than a bridge before notices
+/// followed (200, a socket each) hears a message in one it never touched:
+/// each chat is read once by the start's sweep, and again only at its
+/// notice; no `__live` socket opens. Method: 300 chats that list before
+/// the agent's own fragment and one after it, none spoken in; a message in
+/// the last once the bridge has subscribed to 200 of them. A bridge before
+/// notices follows the first 200 listed, and never answers it.
+test "an agent in more than 200 chats hears one it never touched" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let old: Vec<str> = Vec.new()
+            for i in 0u64..300 {
+                old.push(fake.chat("a-old-${three(i)}", ["juniper"]))
+            }
+            let last = fake.chat("z-last", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("notices-past-200")
+            let bridge = begun(stage, fake, dir)
+            fake.until(WAIT * 2, "200 chats subscribed", { w => subscribed(w) >= 200 })
+            let _ = task.sleep(os.ms(1_000))
+            let said = fragment.bridge.tests.support.read.paul(fake, last, fragment.bridge.tests.support.read.words("hello from the last chat"))
+            replied(fake, WAIT, "its reply in the chat it never touched", last, 1)
+            let _ = task.sleep(os.ms(500))
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert js.word(fragment.bridge.tests.support.read.replies(w, last)[0], "turn") == turn_of("juniper", last, said)
+            assert w.live_opens == 0 // no `__live` socket
+            assert subscribed(w) == 302 // every chat, and its tasks, subscribed
+            assert old.all({ c => w.reads_of(c, "chat") == 1 }) // each other chat read once, by the sweep
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-1133): an agent assigned to the computer while it is awake
+/// is followed at once: the platform says the computer's view changed,
+/// and the bridge reads it then, and at no other time. Method: a bridge
+/// up; no read of its view for 3 s; a chat with maple, then maple
+/// assigned (a `computer` notice), and a message to it. A bridge that read
+/// its view once a minute answered only after that minute.
+test "an agent assigned while awake is followed at its notice" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let _ = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("notices-view-assigned")
+            let bridge = begun(stage, fake, dir)
+            following(fake, 2)
+            let _ = task.sleep(os.ms(1_000))
+            let before = views(fragment.bridge.tests.support.read.world(fake))
+            let _ = task.sleep(os.ms(3_000))
+            assert views(fragment.bridge.tests.support.read.world(fake)) == before // no read of its view while nothing changed
+            let grove = fake.chat("grove", ["maple"])
+            fake.add_agent("maple")
+            let said = fragment.bridge.tests.support.read.paul(fake, grove, fragment.bridge.tests.support.read.words("hello maple"))
+            replied(fake, WAIT, "maple's reply", grove, 1)
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert js.word(fragment.bridge.tests.support.read.replies(w, grove)[0], "turn") == turn_of("maple", grove, said)
+            assert views(w) == before + 1 // its view read once, at its notice
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-1133): a read of the view that fails is asked again on a
+/// backoff, so a change told once is not lost to it. Method: the next two
+/// reads of the view (and listings) answer 503; maple assigned.
+test "a failed view read is asked again" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let _ = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("notices-view-failed")
+            let bridge = begun(stage, fake, dir)
+            following(fake, 2)
+            let grove = fake.chat("grove", ["maple"])
+            fake.with({ mut w => w.fail_computer_reads = 2 })
+            fake.add_agent("maple")
+            let _ = fragment.bridge.tests.support.read.paul(fake, grove, fragment.bridge.tests.support.read.words("hello maple"))
+            replied(fake, WAIT, "maple's reply, its view read again", grove, 1)
+            assert fragment.bridge.tests.support.read.world(fake).fail_computer_reads == 0 // both failed reads were asked
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-1133): an agent assigned whose `agent.json` did not read at
+/// its notice is read again on a backoff, not left out until the view
+/// changes once more. Method: the next two reads of any `agent.json`
+/// answer 503 (the computer's two agents', each read again); maple
+/// assigned and spoken to.
+test "an agent whose file did not read is read again" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let _ = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("notices-view-unread")
+            let bridge = begun(stage, fake, dir)
+            following(fake, 2)
+            let grove = fake.chat("grove", ["maple"])
+            fake.with({ mut w => w.fail_agent_json = 2 })
+            fake.add_agent("maple")
+            let _ = fragment.bridge.tests.support.read.paul(fake, grove, fragment.bridge.tests.support.read.words("hello maple"))
+            replied(fake, WAIT, "maple's reply, its file read again", grove, 1)
+            assert fragment.bridge.tests.support.read.world(fake).fail_agent_json == 0 // both failed reads were asked
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-1133): a view the platform served short of its credentials
+/// (`partial`) is read again on a backoff until it is whole, and no more
+/// after. Method: the next two reads of the view say `partial`; maple
+/// assigned; the view's reads counted.
+test "a partial view is read again until whole" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let _ = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("notices-view-partial")
+            let bridge = begun(stage, fake, dir)
+            following(fake, 2)
+            let _ = task.sleep(os.ms(1_000))
+            let before = views(fragment.bridge.tests.support.read.world(fake))
+            fake.with({ mut w => w.partial_views = 2 })
+            fake.add_agent("maple")
+            fake.until(WAIT, "two partial reads and a whole one", { w => w.partial_views == 0 && views(w) == before + 3 })
+            let _ = task.sleep(os.ms(3_000))
+            assert views(fragment.bridge.tests.support.read.world(fake)) == before + 3 // no read once it was whole
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-1133, a rollback): against a cell before the view's notices
+/// (its notices socket says nothing of the view), a bridge reads its view
+/// once a ping's interval passes with nothing said, and on the sweep's
+/// beat after, so an agent assigned is still followed. Method: the fake's
+/// socket says no `computer`; pings every 2 s; maple assigned and spoken
+/// to as soon as the socket opened.
+test "a cell before view notices has its view read on a beat" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let _ = fake.chat("talk", ["juniper"])
+            fake.with({ mut w => w.notices_say_no_view = true })
+            let dir = fragment.bridge.tests.support.dir("notices-view-older")
+            let bridge = begun_pinging(stage, fake, dir, 2_000)
+            following(fake, 2)
+            let grove = fake.chat("grove", ["maple"])
+            fake.add_agent("maple")
+            let _ = fragment.bridge.tests.support.read.paul(fake, grove, fragment.bridge.tests.support.read.words("hello maple"))
+            replied(fake, WAIT, "maple's reply, its view read on the older cell's beat", grove, 1)
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-1133, #1772's case): a chat whose reads fail during the
+/// start's sweep is read again after a backoff and answered, and keeps no
+/// other chat waiting. Method: twenty chats, the first's next two reads
+/// answering 503; a message in the last, then in the first.
+test "a chat whose read fails keeps no other waiting" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let chats: Vec<str> = Vec.new()
+            for i in 0u64..20 {
+                chats.push(fake.chat("c-${two(i)}", ["juniper"]))
+            }
+            fake.with({ mut w => { let _ = w.fail_reads_of.insert(chats[0].clone(), 2) } })
+            let dir = fragment.bridge.tests.support.dir("notices-failed-read")
+            let bridge = begun(stage, fake, dir)
+            // its tasks and the nineteen that read
+            following(fake, 20)
+            let t = clock.now()
+            let _ = fragment.bridge.tests.support.read.paul(fake, chats[19], fragment.bridge.tests.support.read.words("hello last"))
+            replied(fake, WAIT, "the last chat's reply", chats[19], 1)
+            assert clock.now() - t < os.secs(2) // not held behind the failing chat
+            let _ = fragment.bridge.tests.support.read.paul(fake, chats[0], fragment.bridge.tests.support.read.words("hello first"))
+            replied(fake, WAIT, "the failing chat's reply, read again", chats[0], 1)
+            assert fragment.bridge.tests.support.read.world(fake).fail_reads_of.get(chats[0]) == .Some(0) // both failed reads were asked
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Whether the state on disk keeps `turn`.
+priv fn kept(state_dir: str, turn: str) -> bool needs { bridge.All } {
+    if (try fragment.bridge.store.load(state_dir)) is .Ok(s) { s.turns.get_view(turn).is_some() } else { false }
+}
+
+/// Goal (FIN-1133, #1772's case): after a restart, a turn recovered from
+/// the state takes its Stop through a notice, and a chat spoken in while
+/// the bridge was down is answered by the start's sweep. Method: a card
+/// open in one chat and a turn queued behind it; the bridge stops; a new
+/// chat, spoken in; the bridge starts again.
+test "a restart hears its recovered turn and a new chat" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let busy = fake.chat("z-busy", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("notices-restart")
+            let state_dir = paths.join(dir, "bridge")
+            let bridge = begun(stage, fake, dir)
+            following(fake, 2)
+            let _ = fragment.bridge.tests.support.read.paul(fake, busy, fragment.bridge.tests.support.read.words("approve this"))
+            fake.until(WAIT, "the open card", { w => !w.bodies(busy, "work", "turn.prompt").is_empty() })
+            let queued = turn_of("juniper", busy, fragment.bridge.tests.support.read.paul(fake, busy, fragment.bridge.tests.support.read.words("steer-me please")))
+            fragment.bridge.tests.support.until(WAIT, "the queued turn kept", { => kept(state_dir, queued) })
+            let _ = bridge.stop()
+            fake.until(WAIT, "its notices socket closed", { w => w.notices_open == 0 })
+
+            let first = fake.chat("a-first", ["juniper"])
+            let _ = fragment.bridge.tests.support.read.paul(fake, first, fragment.bridge.tests.support.read.words("hello while you were away"))
+            let again = begun(stage, fake, dir)
+            fake.until(WAIT, "the recovered turn running", { w => waiting(w, queued) })
+            let _ = fragment.bridge.tests.support.read.paul(fake, busy, fragment.bridge.tests.support.read.stop(queued))
+            fake.until(WAIT, "the recovered turn stopped", { w => stopped(w, busy, queued) })
+            replied(fake, WAIT, "the new chat answered", first, 1)
+            assert fragment.bridge.tests.support.read.world(fake).live_opens == 0 // no `__live` socket
+            let _ = again.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Whether `turn` said it waits to be steered.
+priv fn waiting(w: fragment.bridge.tests.support.fake.World, turn: str) -> bool {
+    w.drafts.any({ d => d.2 == turn && d.3 == .Some("waiting to be steered…") })
+}
+
+priv fn stopped(w: fragment.bridge.tests.support.fake.World, chat: str, turn: str) -> bool {
+    fragment.bridge.tests.support.read.work_of(w, chat, turn, "turn.end").any({ e => js.word(e, "outcome") == "stopped" })
+}
+
+/// Goal (FIN-1133, #1772's case): a start's listing that answers late keeps
+/// no chat from its news: a chat spoken in and one joined meanwhile are
+/// both answered before it answers (a notice names the one; the `joined`
+/// on its `tasks`, read at once, names the other). Method: a life that
+/// followed its chat; the next start's listing answers 10 s late.
+test "a slow listing keeps no chat waiting" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let talk = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("notices-slow-listing")
+            let bridge = begun(stage, fake, dir)
+            following(fake, 2)
+            let _ = bridge.stop()
+            fake.until(WAIT, "its notices socket closed", { w => w.notices_open == 0 })
+
+            fake.with({ mut w => w.list_delay_ms = 10_000 })
+            let t = clock.now()
+            let again = begun(stage, fake, dir)
+            fake.until(WAIT, "the notices socket open", { w => w.notices_open == 1 })
+            let _ = fragment.bridge.tests.support.read.paul(fake, talk, fragment.bridge.tests.support.read.words("hello while it lists"))
+            let next = fake.chat("next", [])
+            fake.join(next, "juniper")
+            let _ = fragment.bridge.tests.support.read.paul(fake, next, fragment.bridge.tests.support.read.words("hello in the new chat"))
+            fake.until(WAIT, "both answered", { w => fragment.bridge.tests.support.read.replies(w, talk).len() == 1 && fragment.bridge.tests.support.read.replies(w, next).len() == 1 })
+            assert clock.now() - t < os.secs(10) // before the listing answered
+            let _ = again.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-1133): a chat an agent joins is followed by the name its
+/// `joined` says, with no listing of its fragments.
+test "a join is followed without a listing" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let _ = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("notices-join")
+            let bridge = begun(stage, fake, dir)
+            following(fake, 2)
+            let _ = task.sleep(os.ms(300))
+            let listed = listings(fragment.bridge.tests.support.read.world(fake))
+            let next = fake.chat("next", [])
+            fake.join(next, "juniper")
+            let _ = fragment.bridge.tests.support.read.paul(fake, next, fragment.bridge.tests.support.read.words("hello in the new chat"))
+            replied(fake, WAIT, "its reply there", next, 1)
+            let _ = task.sleep(os.ms(500))
+            assert listings(fragment.bridge.tests.support.read.world(fake)) == listed // no listing
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// A burst's notices (`a_burst_of_notices_is_two_reads`): each record moves
+/// the engine's cursor, its state synced to disk each time, so a slow disk
+/// takes seconds for a thousand.
+priv const BURST: u32 = 100
+// fewer than a page, so each read of the burst is one page asked (a read
+// asks for the next page whenever one comes back full): the fake counts pages
+priv const HOLDS_1: () = { assert BURST < fragment.bridge.limits.CATCHUP_PAGE_RECORDS }
+
+priv fn noted(n: Option<u32>) -> std.json.Value {
+    let o = js.obj([("kind", js.text("note"))])
+    if n is .Some(n) {
+        js.put(mut o, "n", js.of(n))
+    }
+    o
+}
+
+/// Goal (FIN-1133): notices that come while a chat is read fold into one
+/// read after it, however many come: a burst of records, each with its
+/// notice, is two reads, and the chat's next message one more. Method,
+/// with no clock: the chat's reads held; the burst's first record, whose
+/// notice starts a read, which waits at the hold; the rest of the burst,
+/// then a record in a second chat. The bridge takes notices in the order
+/// its one socket brings them, so once that second chat is read, every
+/// notice of the burst was taken while the first read waited. Then the
+/// hold let go. Records of a kind no turn starts at. Before, the test
+/// counted a thousand records' reads after a fixed wait: a full page is
+/// two pages asked, so a fast machine counted three, and a slow one passed
+/// only because it was still feeding the records to its engine.
+test "a burst of notices is two reads" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let talk = fake.chat("talk", ["juniper"])
+            let mark = fake.chat("mark", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("notices-burst")
+            let bridge = begun(stage, fake, dir)
+            following(fake, 3)
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let (before, marked) = (w.reads_of(talk, "chat"), w.reads_of(mark, "chat"))
+            let paul = fragment.bridge.tests.support.fake.person("paul")
+            fake.with({ mut w => {
+                let _ = w.hold_reads_of.insert(talk.clone())
+                let _ = w.append(talk, "chat", paul, noted(.Some(0)))
+            } })
+            fake.until(WAIT, "the burst's first read held", { w => w.reads_held == 1 })
+            fake.with({ mut w => {
+                for n in 1..BURST {
+                    let _ = w.append(talk, "chat", paul, noted(.Some(n)))
+                }
+                let _ = w.append(mark, "chat", paul, noted(.None))
+            } })
+            fake.until(WAIT, "the second chat read, after every notice of the burst", { w => w.reads_of(mark, "chat") > marked })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert (w.reads_held, w.reads_of(talk, "chat")) == (1, before) // the burst's first read still held, and no other
+            fake.with({ mut w => { let _ = w.hold_reads_of.remove(talk) } })
+            fake.until(WAIT, "the first read and the one the burst owes", { w => w.reads_of(talk, "chat") >= before + 2 })
+            // and it reads on as ever: the next message is read after any read
+            // still owed (a chat's reads are one at a time, in order)
+            let _ = fragment.bridge.tests.support.read.paul(fake, talk, fragment.bridge.tests.support.read.words("still there?"))
+            replied(fake, WAIT, "its reply", talk, 1)
+            assert fragment.bridge.tests.support.read.world(fake).reads_of(talk, "chat") - before == 3 // {BURST} notices are two reads, and the next message one more
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// The seqs of an agent's replies.
+priv fn by(w: fragment.bridge.tests.support.fake.World, chat: str, principal: str) -> Vec<u64> {
+    let its = seq.keep(w.records(chat, "chat"), { r => js.word(r, "principal") == principal && fragment.bridge.tests.support.read.has(js.at(r, "body"), "turn") })
+    seq.map(its, { r => fragment.bridge.tests.support.read.seq_of(r) })
+}
+
+priv fn told(w: fragment.bridge.tests.support.fake.World, chat: str, agent: str, at: u64) -> bool {
+    w.notices_sent.any({ n => n.0 == agent && n.1 == chat && n.2 == "chat" && n.3 == at })
+}
+
+/// Goal (FIN-1133): two agents of one computer in one chat are told each
+/// other's words (the cell's wake rule passes over a subscriber's own words
+/// alone, not every agent of the poster's computer), so one's hand-off
+/// reaches the other; neither is told of its own. Method: a person asks
+/// juniper to ask rowan; juniper's reply names rowan, who answers it.
+test "agents of one computer are told each others words" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper", "rowan"])
+            let group = fake.chat("group", ["juniper", "rowan"])
+            let dir = fragment.bridge.tests.support.dir("notices-two-agents")
+            let bridge = begun(stage, fake, dir)
+            following(fake, 4)
+            let _ = fragment.bridge.tests.support.read.paul(fake, group, js.obj([("text", js.text("juniper, ask @rowan too")), ("to", js.list([js.text("npub1juniper")]))]))
+            replied(fake, WAIT, "juniper's hand-off, and rowan's answer to it", group, 2)
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let (juniper, rowan) = (by(w, group, "npub1juniper"), by(w, group, "npub1rowan"))
+            assert (juniper.len(), rowan.len()) == (1, 1) // juniper hands off, rowan answers
+            assert told(w, group, "npub1rowan", juniper[0]) && !told(w, group, "npub1juniper", juniper[0]) // juniper's words told to rowan alone
+            assert told(w, group, "npub1juniper", rowan[0]) && !told(w, group, "npub1rowan", rowan[0]) // rowan's told to juniper alone
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-1133): a notices socket a deploy cut silently (no close
+/// reaches the bridge, its pings unanswered) is opened again after twice
+/// its ping with nothing heard, and the sweep as it opens reads what was
+/// said meanwhile. Method: pings every 200 ms; the socket cut; a message.
+test "a silent notices socket is opened again and swept" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let talk = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("notices-cut")
+            let bridge = begun_pinging(stage, fake, dir, 200)
+            following(fake, 2)
+            fake.cut_notices()
+            let _ = fragment.bridge.tests.support.read.paul(fake, talk, fragment.bridge.tests.support.read.words("hello through the cut"))
+            replied(fake, WAIT, "its reply, read by the sweep", talk, 1)
+            assert fragment.bridge.tests.support.read.world(fake).notices_opens == 2 // opened again once
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// juniper removed from a chat; `unsubscribed` too, as the platform removes
+/// a member.
+priv fn left(fake: fragment.bridge.tests.support.fake.Fake, chat: str, unsubscribed: bool) needs { bridge.All } {
+    fake.with({ mut w => {
+        let kept = seq.keep(w.fragments.at(chat).members, { m => m.principal != "npub1juniper" })
+        let f = w.fragments.held(chat, "a chat")
+        f[0].1.members = kept
+        if unsubscribed {
+            f[0].1.subscriptions = Vec.new()
+        }
+    } })
+}
+
+/// Goal (FIN-1133): a chat its agent was removed from is asked of once
+/// more, at the next sweep, where the bridge finds the agent gone, and by
+/// no sweep after: the bridge keeps no chat it no longer follows. Method:
+/// the agent removed from one of two chats, then two sweeps (the notices
+/// socket cut twice).
+test "a chat its agent left is read by no later sweep" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let talk = fake.chat("talk", ["juniper"])
+            let grove = fake.chat("grove", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("notices-left")
+            let bridge = begun_pinging(stage, fake, dir, 200)
+            following(fake, 3)
+            left(fake, grove, false)
+            let before = asked_of(fragment.bridge.tests.support.read.world(fake), grove)
+            fake.cut_notices()
+            fake.until(WAIT, "the next sweep, grove asked of", { w => w.notices_opens == 2 && w.reads_of(talk, "chat") == 2 && asked_of(w, grove) > before })
+            let _ = task.sleep(os.ms(500))
+            let after = asked_of(fragment.bridge.tests.support.read.world(fake), grove)
+            fake.cut_notices()
+            fake.until(WAIT, "the sweep after", { w => w.notices_opens == 3 && w.reads_of(talk, "chat") == 3 })
+            let _ = task.sleep(os.ms(500))
+            assert asked_of(fragment.bridge.tests.support.read.world(fake), grove) == after // grove asked of by no later sweep
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-1133 review): a read owed to one agent's chat outlives
+/// another agent of the computer joining it. Method: juniper's read held
+/// (a writer its view never named, asked for slowly), and meanwhile a
+/// second message for juniper and rowan joined; juniper answers it.
+test "a join keeps the read another agent owes the chat" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper", "rowan"])
+            let talk = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("notices-join-owed")
+            let bridge = begun(stage, fake, dir)
+            following(fake, 3)
+            let before = people_of(fragment.bridge.tests.support.read.world(fake), talk)
+            fake.with({ mut w => w.people_delay_ms = 2_000 })
+            let _ = fake.say(talk, fragment.bridge.tests.support.fake.person("ivy"), fragment.bridge.tests.support.read.words("hello from someone new"))
+            fake.until(WAIT, "juniper's read held, asking who wrote", { w => people_of(w, talk) > before })
+            let second = fragment.bridge.tests.support.read.paul(fake, talk, js.obj([("text", js.text("and again")), ("to", js.list([js.text("npub1juniper")]))]))
+            fake.join(talk, "rowan")
+            let turn = turn_of("juniper", talk, second)
+            fake.until(WAIT, "juniper's answer to the second", { w => !fragment.bridge.tests.support.read.replies_of(w, talk, turn).is_empty() })
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// How often a chat's names were asked for.
+priv fn people_of(w: fragment.bridge.tests.support.fake.World, chat: str) -> u64 {
+    w.calls.filter({ c => c.ends_with("/f/$chat/__people") }).len()
+}
+
+/// Goal (FIN-1133 review): a chat its agent was removed from while the
+/// notices socket stays open (no sweep comes) is asked of once more at the
+/// next listing, where the bridge finds the agent gone (the engine lets
+/// its turns there go), and by no listing after. Method: listings every
+/// 500 ms; the agent removed from one of two chats, as the platform
+/// removes a member (its wake subscription dropped).
+test "a chat its agent left is found gone at the next listing" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let _ = fake.chat("talk", ["juniper"])
+            let grove = fake.chat("grove", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("notices-left-listing")
+            let bridge = begun_listing(stage, fake, dir, 500)
+            following(fake, 3)
+            left(fake, grove, true)
+            let before = asked_of(fragment.bridge.tests.support.read.world(fake), grove)
+            fake.until(WAIT, "grove asked of at a listing", { w => asked_of(w, grove) > before })
+            let _ = task.sleep(os.ms(600))
+            let after = asked_of(fragment.bridge.tests.support.read.world(fake), grove)
+            let _ = task.sleep(os.ms(2_000))
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert asked_of(w, grove) == after // grove asked of by no listing after
+            assert w.notices_opens == 1 // no sweep: one notices socket
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-1133 review): a public chat its agent left, read by anyone,
+/// is looked at again at the next listing, never read with the members
+/// from before: no message there starts a turn of the agent's. Method: a
+/// public chat the agent is removed from, its wake subscription gone with
+/// it, then a message mentioning it; listings every 500 ms. A reader that
+/// only read again would feed that message as the agent's to answer.
+test "a public chat its agent left starts no turn there" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let _ = fake.chat("talk", ["juniper"])
+            let grove = fake.chat("grove", ["juniper"])
+            fake.with({ mut w => {
+                let f = w.fragments.held(grove, "a chat")
+                f[0].1.public = true
+            } })
+            let dir = fragment.bridge.tests.support.dir("notices-left-public")
+            let bridge = begun_listing(stage, fake, dir, 500)
+            following(fake, 3)
+            left(fake, grove, true)
+            let before = listings(fragment.bridge.tests.support.read.world(fake))
+            let _ = fragment.bridge.tests.support.read.paul(fake, grove, fragment.bridge.tests.support.read.words("@juniper are you still here?"))
+            fake.until(WAIT, "two listings since", { w => listings(w) >= before + 2 })
+            let _ = task.sleep(os.ms(1_000))
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let there = w.calls.filter({ c => c.contains(grove) })
+            assert !there.contains("POST /api/f/$grove/channels/work") // no turn claimed in a chat it left: {there}
+            assert fragment.bridge.tests.support.read.replies(w, grove).is_empty() // no reply there
+            // why: looked at again, its wake subscription refused a non-member
+            assert there.contains("POST /api/f/$grove/subscriptions") // grove looked at again
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// How many of `chats` were looked at.
+priv fn looked(w: fragment.bridge.tests.support.fake.World, chats: [str]) -> u64 {
+    seq.keep(chats, { c => w.calls.contains("GET /api/f/$c/channels") }).len()
+}
+
+/// Goal (FIN-1133 review): a listing's first looks at many chats hold up
+/// no read of a chat followed: they wait on a pool of their own. Method: an
+/// agent followed in one chat; 120 chats it joins, found at the next
+/// listing, each look at them answered 400 ms late; a message in the chat
+/// followed while they are looked at. Sharing the reads' 8 permits, it
+/// would wait about 6 s behind them.
+test "first looks at many chats hold up no read" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let talk = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("notices-looks-apart")
+            let bridge = begun_listing(stage, fake, dir, 500)
+            following(fake, 2)
+            fake.with({ mut w => w.channels_delay_ms = 400 })
+            let new: Vec<str> = Vec.new()
+            for i in 0u64..120 {
+                new.push(fake.chat("n-${three(i)}", ["juniper"]))
+            }
+            fake.until(WAIT, "the new chats looked at", { w => looked(w, new) >= 8 })
+            let t = clock.now()
+            let _ = fragment.bridge.tests.support.read.paul(fake, talk, fragment.bridge.tests.support.read.words("hello while it looks"))
+            replied(fake, WAIT, "its reply", talk, 1)
+            assert clock.now() - t < os.secs(2) // not held behind the looks
+            assert looked(fragment.bridge.tests.support.read.world(fake), new) < new.len() // still looking as it answered
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-1133 review): a fragment with no chat the agent may post in
+/// is looked at again at each listing, so one that gains a chat is
+/// followed: its wake subscription made, its messages answered. Method:
+/// listings every 500 ms; a fragment of the agent's whose `chat` is made
+/// after the bridge first looked at it.
+test "a fragment that gains a chat is followed at the next listing" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let app = fake.chat("app", ["juniper"])
+            fake.with({ mut w => {
+                let f = w.fragments.held(app, "a fragment")
+                let _ = f[0].1.channels.remove("chat")
+            } })
+            let dir = fragment.bridge.tests.support.dir("notices-gains-chat")
+            let bridge = begun_listing(stage, fake, dir, 500)
+            fake.until(WAIT, "the fragment looked at", { w => w.calls.contains("GET /api/f/$app/channels") })
+            fake.with({ mut w => {
+                let f = w.fragments.held(app, "a fragment")
+                let _ = f[0].1.channels.insert("chat", fragment.bridge.tests.support.fake.Chan { post: .Some("viewer"), ..fragment.bridge.tests.support.fake.Chan.default() })
+            } })
+            fake.until(WAIT, "its wake subscription made", { w => !w.fragments.at(app).subscriptions.is_empty() })
+            let _ = fragment.bridge.tests.support.read.paul(fake, app, fragment.bridge.tests.support.read.words("hello in its new chat"))
+            replied(fake, WAIT, "its reply", app, 1)
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-1133 review): while an agent's listing fails, one listing is
+/// under way at a time, asked again on its backoff (0.5-1.5 s, then 1-3 s,
+/// then 2-6 s), however many listing times pass. Method: every listing
+/// failing, listings due every 200 ms; listings asked in 4 s counted.
+test "a failing listing is one at a time" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            fake.with({ mut w => w.fail_lists = 1_000 })
+            let dir = fragment.bridge.tests.support.dir("notices-listing-outage")
+            let bridge = begun_listing(stage, fake, dir, 200)
+            following(fake, 1)
+            let before = listings(fragment.bridge.tests.support.read.world(fake))
+            let _ = task.sleep(os.ms(4_000))
+            let asked = listings(fragment.bridge.tests.support.read.world(fake)) - before
+            assert asked <= 4 // {asked} listings asked in 4 s: one at a time, on its backoff
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-1133; docs/technical-debt-ledger.md): on a platform that
+/// refuses the notices socket (one before it: a rolled-back cell answers
+/// 401), every chat is read every `NOTICES_REFUSED_SWEEP_MS` instead, so a
+/// message is answered within it; no `__live` socket opens. Method: the
+/// route refused from the start; a message once the start's sweep read.
+test "a refused notices socket has every chat read every 30 s" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let talk = fake.chat("talk", ["juniper"])
+            fake.with({ mut w => w.refuse_notices = true })
+            let dir = fragment.bridge.tests.support.dir("notices-refused")
+            let bridge = begun(stage, fake, dir)
+            fake.until(WAIT, "the start's sweep", { w => w.reads_of(talk, "chat") == 1 })
+            let _ = fragment.bridge.tests.support.read.paul(fake, talk, fragment.bridge.tests.support.read.words("hello without notices"))
+            let within = fragment.bridge.limits.NOTICES_REFUSED_SWEEP_MS + WAIT
+            replied(fake, within, "its reply, read by the next sweep", talk, 1)
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert (w.notices_opens, w.live_opens) == (0, 0) // no notices socket, nor `__live`
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-1203): the message that wakes a busy computer is read first,
+/// not at its turn among every chat its agents follow: the platform holds
+/// a wake's notice its socket was not open to hear, and says it as the
+/// socket opens. Method: two agents in 40 chats each, every one
+/// subscribed by a first life; asleep, a message in one; a new life, the
+/// platform 200 ms away (a hop more than the woken chat's look and read
+/// for any other chat's listing). The woken chat is the first chat read
+/// (each agent's own `tasks` is read before any); a cell before it
+/// (`drop_unheard`) has it read after other chats, at its turn in the
+/// sweep, and answered all the same.
+test "a wakes notice has its chat read first" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let agents = ["aspen", "juniper"]
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", agents)
+            for a in agents {
+                for i in 0u64..40 {
+                    let _ = fake.chat("$a-chat-${two(i)}", [a.clone()])
+                }
+            }
+            let woken = fake.chat("m-woken", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("notices-wake-first")
+            let bridge = begun(stage, fake, dir)
+            fake.until(WAIT * 2, "every chat, and each tasks, subscribed", { w => subscribed(w) == 81 + 2 })
+            let _ = bridge.stop()
+            fake.until(WAIT, "its notices socket closed", { w => w.notices_open == 0 })
+            fake.with({ mut w => w.hop_ms = 200 })
+            for (wake, drop_unheard) in [(1u64, false), (2, true)] {
+                fake.with({ mut w => w.drop_unheard = drop_unheard })
+                let said = fragment.bridge.tests.support.read.paul(fake, woken, fragment.bridge.tests.support.read.words("wake $wake"))
+                let from = fragment.bridge.tests.support.read.world(fake).reads.len()
+                let bridge = begun(stage, fake, dir)
+                replied(fake, WAIT * 4, "the woken chat's reply", woken, wake)
+                let w = fragment.bridge.tests.support.read.world(fake)
+                let chats = seq.map(seq.keep(w.reads[from..], { r => r.2 == "chat" }), { r => r.1.clone() })
+                let first = base.must(chats.find_index({ f => f == woken }), "the woken chat read")
+                assert js.word(fragment.bridge.tests.support.read.replies(w, woken)[wake - 1], "turn") == turn_of("juniper", woken, said)
+                if drop_unheard {
+                    assert first > 0 // dropped, it is read at its turn in the sweep: {chats}
+                } else {
+                    assert first == 0 // held, its notice has it read first: {chats}
+                }
+                let _ = bridge.stop()
+                fake.until(WAIT, "its notices socket closed", { w => w.notices_open == 0 })
+            }
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}

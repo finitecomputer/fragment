@@ -1,0 +1,1238 @@
+/// Signed and unsigned HTTP against the node, the way the CLI and a
+/// browser call it. Fragment hosts (`<name>.<suffix>`) are reached by
+/// sending the node the right `Host` header; a hosted run's, at their own
+/// names over https (`Target::Hosted`).
+namespace fragment.e2e.api
+
+pub fn url_enc(s: str) -> str {
+    base.concat(seq.map(std.bytes.of_str(s), { b => match b {
+        n if (n >= 'A' && n <= 'Z' || n >= 'a' && n <= 'z' || n >= '0' && n <= '9' || n == '-' || n == '.' || n == '_' || n == '~') => std.text.from_utf8_lossy([n]),
+        _ => "%${base.fmt(b, "02X")}",
+    } }))
+}
+
+pub fn now_s() -> i64 needs { e2e.All } {
+    e2e.seconds(e2e.wall()).to_i64()
+}
+
+pub fn now_ms() -> i64 needs { e2e.All } {
+    e2e.millis(e2e.wall()).to_i64()
+}
+
+/// The wall clock as the node's logs stamp their lines (UTC, to the
+/// millisecond), so a call that failed can be found in them.
+pub fn clock() -> str needs { e2e.All } {
+    let ms = e2e.millis(e2e.wall())
+    let s = (ms / 1000) % 86_400
+    "${base.fmt(s / 3600, "02")}:${base.fmt((s / 60) % 60, "02")}:${base.fmt(s % 60, "02")}.${base.fmt(ms % 1000, "03")}Z"
+}
+
+/// How long workerd keeps an idle keep-alive connection: it leaves kj's
+/// `HttpServerSettings::pipelineTimeout` at its default, and closes a
+/// connection 5 s after its last answer (measured under `wrangler dev`).
+priv const SERVER_KEEP_ALIVE: u64 = os.secs(5)
+/// How long a hosted run's client keeps an idle connection to use again:
+/// under the server's. A request written onto a connection as the server
+/// closes it gets no answer ("connection closed before message completed",
+/// or a reset), and the client does not send a POST again: the hermes
+/// lane's skills polls, 5 s apart, lost one now and then (2026-10-05).
+/// Under the server's, the pool never hands out a connection the server
+/// may be closing.
+const POOL_IDLE: u64 = os.secs(4)
+// the client drops an idle connection before the server does
+priv const HOLDS_1: () = { assert e2e.millis(POOL_IDLE) < e2e.millis(SERVER_KEEP_ALIVE) }
+
+/// How the run's client keeps its connections. A local node's requests
+/// each take a new one (`Fresh`): workerd times an idle connection from
+/// its last answer, and with its loop slow (a busy machine, a computer's
+/// image pinned) it closes one whose next request had come in time but
+/// was not yet read, so a request sent at 3.8 s idle was lost (#817; a
+/// stalled loop lost 4 to 6 of 8 such, and none on a new connection, which
+/// workerd waits 15 s for: kj's `headerTimeout`). A hosted one's keep
+/// theirs under `POOL_IDLE`: a TLS handshake each would slow the lane.
+@derive(Copy)
+enum Pool {
+    Fresh,
+    Idle(u64),
+}
+
+/// A request's body, as `wrangler dev` can send it again: a GET or HEAD
+/// with none goes with none, not `Content-Length: 0`. Its ProxyWorker
+/// retries a GET whose connection to the Worker dropped (the same 5 s
+/// keep-alive race, on its own hop) by making the request again, which
+/// throws "Cannot reconstruct a Request with a used body" for one whose
+/// body stream the first try read, and that request is never answered:
+/// lockdown's `GET /healthz` hung 60 s so (CI, 2026-10-13). A bodyless one
+/// is retried and answered. Upstream: cloudflare/workers-sdk, ProxyWorker.ts
+/// `attemptUserWorkerFetch` (wrangler 4.145.0; an issue drafted for Paul to
+/// post, 2026-10-14).
+fn with_body(move req: http.Ask, method: str, body: [u8]) -> http.Ask {
+    let bodyless = std.text.eq_ignore_ascii_case(method, "GET") || std.text.eq_ignore_ascii_case(method, "HEAD")
+    match (bodyless, body.is_empty()) {
+        (true, true) => req,
+        // Rust's blocking client names the length of any body it is given
+        (_, true) => req.with(body).header("content-length", "0"),
+        _ => req.with(body),
+    }
+}
+
+/// A client that keeps its connections as `pool` says. The program keeps
+/// one of each (`e2e.State`), and an `Api` names which it sends with: a
+/// client here reads its TLS roots when it first needs them, so none is
+/// made apart for the plans, which send nothing (Rust's `UNSENT`).
+fn client(pool: Pool) -> http.Client needs { task.All } {
+    client_waiting(pool, REQUEST_WAIT)
+}
+
+/// How long a request waits for its answer, unless a lane asks for more
+/// (`Api::patient`).
+priv const REQUEST_WAIT: u64 = os.secs(60)
+
+priv fn client_waiting(pool: Pool, wait: u64) -> http.Client needs { task.All } {
+    let idle_ns = match pool {
+        .Fresh => 0u64,
+        .Idle(idle) => idle,
+    }
+    http.Client.new(http.Options { call_ns: .Some(wait), redirects: 0, idle_ns })
+}
+
+/// The current second, waited for until it has just begun: a request sent
+/// now reaches the node within the same second (it shares this clock), so
+/// a timestamp at the exact edge of a window is judged at that edge.
+pub fn second_start() -> i64 needs { e2e.All } {
+    let into = e2e.subsec_millis(e2e.wall())
+    e2e.sleep(os.ms((1000 - into) + 5))
+    now_s()
+}
+
+pub struct Reply {
+    pub status: u16,
+    pub body: std.json.Value,
+    pub text: str,
+    pub bytes: Vec<u8>,
+    pub headers: http.Headers,
+}
+
+impl Show for Reply {
+    fn show(me: Self, mut out: str) {
+        out.push("${me.status} ${base.first_chars(me.text, 400)}")
+    }
+}
+
+pub fn Reply.error(me: Reply) -> str {
+    (js.at(me.body, "error").as_str() ?? "")
+}
+
+pub fn Reply.message(me: Reply) -> str {
+    (js.at(me.body, "message").as_str() ?? "")
+}
+
+/// The refusal's typed code (`{"error": code}`), when the body names one:
+/// a check matches it, never the message.
+pub fn Reply.code(me: Reply) -> Option<fragment.proto.ErrorCode> needs { e2e.All } {
+    (try js.read(js.at(me.body, "error"))).ok()
+}
+
+pub fn Reply.header(me: Reply, name: str) -> str {
+    me.headers.get(name) ?? ""
+}
+
+/// `name=value` of each Set-Cookie, a `__Host-` name as its plain one
+/// (over https the platform's and a site's sessions are `__Host-`
+/// cookies: the hosted run's checks read them as a local run's).
+pub fn Reply.cookies(me: Reply) -> Vec<str> {
+    seq.map(me.headers.all_of("set-cookie"), { c =>
+        let c = match base.split_once(c, ";") {
+            .Some((first, _)) => first,
+            .None => c.clone(),
+        }
+        plain_set_cookie(c)
+    })
+}
+
+/// What the suite's `fragment login` stand-in calls itself (`Api::cli_begin`).
+pub const CLI_AGENT: str = "fragment-e2e/1"
+
+/// The prefix browsers hold an https host's own cookies under (auth.rs `cookie_name`).
+pub const HOST_PREFIX: str = "__Host-"
+/// The cookies the cell names `__Host-` over https, at a host's root.
+pub const HOST_COOKIES: [str; 9] = ["fragment_session", "fragment_site", "fragment_frame", "fragment_login", "fragment_switch", "fragment_own_key", "fragment_computer", "fragview", "fragment_anon"]
+
+/// A `Set-Cookie` as a local run reads it: a `__Host-` name as its plain one.
+pub fn plain_set_cookie(set: str) -> str {
+    base.cut_start(set, HOST_PREFIX)
+}
+
+/// A `Cookie` header as a browser on https sends it: each of the cell's
+/// host cookies under its `__Host-` name, the rest as they are.
+pub fn https_cookies(header: str) -> str {
+    let cookies: Vec<str> = []
+    for c in header.split(";") {
+        let c = c.trim()
+        if c.is_empty() { continue }
+        cookies.push(match base.split_once(c, "=") {
+            .Some((name, value)) => if seq.has(HOST_COOKIES, name) { "$HOST_PREFIX$name=$value" } else { "$c" },
+            .None => "$c",
+        })
+    }
+    std.text.join(cookies, "; ")
+}
+
+/// One request's shape.
+@derive(Default)
+pub struct Call {
+    pub method: str,
+    /// Absolute URL as the server will see it (the Host header derives from it).
+    pub url: str,
+    pub body: Option<Vec<u8>>,
+    pub content_type: Option<str>,
+    pub cookie: Option<str>,
+    pub keys: Option<fragment.nip98.Keys>,
+    /// Sent verbatim (tests of forged headers).
+    pub extra: Vec<(str, str)>,
+}
+
+/// Whether a call made a computer: the platform's answer to `POST
+/// /api/computers` (docs/api.md) that it did. A local node's section that
+/// makes one says it uses computers, so the node runs them when the
+/// section runs alone (`node_classes`). In a whole run the node has them
+/// whoever asks, so only this call tells a section that never said so:
+/// `Api::send` fails it there, as its lone run would fail on a node with
+/// none. A refusal made none, and is any section's to ask.
+fn made_computer(method: str, path: str, status: u16) -> bool {
+    method == "POST" && path == "/api/computers" && (status >= 200 && status < 300)
+}
+
+/// Where a run's requests go.
+@derive(Eq)
+pub enum Target {
+    /// The local node: every request to 127.0.0.1 on its port, the site
+    /// named in `Host` (`*.localhost`, as a browser resolves it).
+    Local,
+    /// A branch deployment (a preview), over https at its own hosts: the
+    /// platform at `<branch>.<zone>`, a fragment at
+    /// `<name>--<branch>.<zone>`.
+    Hosted(Preview),
+}
+
+/// A branch deployment, as the hosted run reaches it.
+@derive(Eq)
+pub struct Preview {
+    pub zone: str,
+    pub branch: str,
+    /// `https`, but in the client's own tests, which serve http on a port.
+    priv scheme: str,
+    priv port: Option<u16>,
+}
+
+pub fn Preview.new(zone: str, branch: str) -> Preview {
+    Preview { zone: "$zone", branch: "$branch", scheme: "https", port: .None }
+}
+
+/// The platform's origin.
+pub fn Preview.platform(me: Preview) -> str {
+    "${me.scheme}://${me.branch}.${me.zone}${me.port_part()}"
+}
+
+/// A fragment's origin (`name` is `<label>--<suffix>`).
+pub fn Preview.fragment(me: Preview, name: str) -> str {
+    "${me.scheme}://$name--${me.branch}.${me.zone}${me.port_part()}"
+}
+
+priv fn Preview.port_part(me: Preview) -> str {
+    (me.port.map({ move p => ":$p" }) ?? std.Default.default())
+}
+
+/// A preview served over http on `port`: the client's own tests'.
+pub fn Preview.local_http(zone: str, branch: str, port: u16) -> Preview {
+    Preview { zone: "$zone", branch: "$branch", scheme: "http", port: .Some(port) }
+}
+
+/// What every API of one run shares: the levers' secret (sent to the
+/// platform's `/api/test/*` and nowhere else), and, hosted, the people it
+/// signed in and the paid calls it may still lend them.
+/// Rust's `Arc<Run>`: a plain value here, whose changing part (`Held`) the
+/// program keeps by its number (`e2e.State`), so an `Api` is plain too: a
+/// lane clones it, keeps it across `mut s`, and hands it to its tasks.
+pub struct Run {
+    priv secret: str,
+    /// People sign in through the levers (the hosted lane's rules: a
+    /// preview, or its rehearsal on the local node), not through WorkOS.
+    priv levers_sign_in: bool,
+    priv n: u64,
+}
+
+/// What a run's calls change. Lanes call from tasks of their own
+/// (site.rs): shared under a lock.
+pub struct Held {
+    priv people: Vec<str>,
+    /// The emails they signed in by (the levers'), oldest first: all a
+    /// sweep of this run signs in again (hosted/sweep.rs `Who::These`).
+    priv emails: Vec<str>,
+    /// The people a lane wiped (docs/api.md, Operators): their ledgers went
+    /// with them, so the run's spend counts them apart.
+    priv wiped: Vec<str>,
+    priv budget: Budget,
+    /// The section running and whether it said it uses computers
+    /// (`Suite::section_using`), for `Api::send` to hold it to
+    /// (`made_computer`). None before the first: what sets a run up is no
+    /// section's.
+    priv section: Option<(str, bool)>,
+}
+
+/// One change of what a run holds.
+priv enum Change {
+    Nothing,
+    Section(str, bool),
+    /// So many paid calls lent, where as many are left.
+    Lent(u64),
+    /// A person, and their email.
+    SignedIn(str, str),
+    Wiped(str),
+}
+
+/// `to`, under the lock; what stood there before it.
+priv fn Run.change(me: Run, to: Change) -> Held needs { e2e.All } {
+    e2e.look({ x => changed(x, me.n, to) })
+}
+
+priv fn changed(x: e2e.State, n: u64, to: Change) -> Held needs { task.All } {
+    x.runs.with({ mut all =>
+        let was = all[n].clone()
+        all[n].takes(to)
+        was
+    })
+}
+
+priv fn Held.takes(mut h: Held, to: Change) {
+    match to {
+        .Nothing => {}
+        .Section(name, uses_computers) => h.section = .Some((name.clone(), uses_computers)),
+        .Lent(n) => {
+            let before = h.budget
+            if n <= before.left {
+                h.budget = Budget { left: before.left - n, lent: before.lent + n }
+                assert h.budget.left + h.budget.lent == before.left + before.lent // lending moves calls, and makes none
+            }
+        }
+        .SignedIn(identity, email) => {
+            if !seq.has(h.people, identity) {
+                h.people.push(identity.clone())
+            }
+            if !seq.has(h.emails, email) {
+                h.emails.push(email.clone())
+            }
+        }
+        .Wiped(identity) => {
+            if !seq.has(h.wiped, identity) {
+                h.wiped.push(identity.clone())
+            }
+        }
+    }
+}
+
+/// What a run holds now.
+priv fn Run.now(me: Run) -> Held needs { e2e.All } {
+    me.change(.Nothing)
+}
+
+/// The run's paid calls: those it may still lend, and those it lent.
+@derive(Copy)
+priv struct Budget {
+    priv left: u64,
+    priv lent: u64,
+}
+
+/// A local run's: people sign in through the WorkOS fake.
+pub fn Run.new(move secret: str, paid_calls: u64) -> Run needs { e2e.All } {
+    Run.make(secret.clone(), false, paid_calls)
+}
+
+/// The hosted lane's: people sign in through the levers, each lent
+/// some of `paid_calls`.
+pub fn Run.signing_in_by_levers(move secret: str, paid_calls: u64) -> Run needs { e2e.All } {
+    Run.make(secret.clone(), true, paid_calls)
+}
+
+priv fn Run.make(move secret: str, levers_sign_in: bool, paid_calls: u64) -> Run needs { e2e.All } {
+    assert secret.len() >= fragment.core.levers.SECRET_BYTES_MIN // a test secret is long
+    let n = e2e.look({ s => s.runs.with({ mut all =>
+        all.push(Held { people: [], emails: [], wiped: [], budget: Budget { left: paid_calls, lent: 0 }, section: .None })
+        all.len() - 1
+    }) })
+    Run { secret, levers_sign_in, n }
+}
+
+/// The section `name` starts: whether it said it uses computers (in
+/// what it needs, or in what it uses where the run has them).
+pub fn Run.section_starts(me: Run, name: str, uses_computers: bool) needs { e2e.All } {
+    let _ = me.change(.Section(name.clone(), uses_computers))
+}
+
+/// The section running, when it never said it uses computers.
+priv fn Run.unsaid(me: Run) -> Option<str> needs { e2e.All } {
+    match me.now().section {
+        .Some((name, said)) if !said => .Some(name),
+        _ => .None,
+    }
+}
+
+/// The people this run signed in (hosted), oldest first.
+pub fn Run.people(me: Run) -> Vec<str> needs { e2e.All } {
+    me.now().people
+}
+
+/// The emails the run's people signed in by (the levers'), oldest first.
+pub fn Run.emails(me: Run) -> Vec<str> needs { e2e.All } {
+    me.now().emails
+}
+
+/// The people a lane wiped, oldest first.
+pub fn Run.wiped(me: Run) -> Vec<str> needs { e2e.All } {
+    me.now().wiped
+}
+
+/// The paid calls the run may still lend, and those it lent.
+pub fn Run.paid_calls_left(me: Run) -> u64 needs { e2e.All } {
+    me.now().budget.left
+}
+
+pub fn Run.paid_calls_lent(me: Run) -> u64 needs { e2e.All } {
+    me.now().budget.lent
+}
+
+/// Lends `n` of the run's paid calls to a person about to sign in;
+/// refused when the run has fewer left.
+priv fn Run.lend(me: Run, n: u64) needs { e2e.All } fails { base.Oops } {
+    // under one lock, so two sign-ins never spend the same calls
+    let before = me.change(.Lent(n)).budget
+    if !(n <= before.left) { fail base.oops("the run's paid calls are spent: $n asked, ${before.left} left (--max-paid-calls)") }
+}
+
+/// Notes a person this run signed in, once.
+priv fn Run.signed_in(me: Run, identity: str, email: str) needs { e2e.All } {
+    let _ = me.change(.SignedIn(identity.clone(), email.clone()))
+}
+
+pub struct Api {
+    /// How its client keeps its connections, and how long a request of its
+    /// waits: which of the program's clients it sends with (`client`).
+    priv pool: Pool,
+    priv wait: u64,
+    /// Hosts resolved to one address (`hosted_at`).
+    priv resolved: Vec<str>,
+    priv at: Option<std.sys.SocketAddr>,
+    pub base: str,
+    pub port: u16,
+    pub suffix: str,
+    /// A branch's mark on its fragments' hosts (`--<branch>`), on a local
+    /// node shaped as a branch deployment (the hosted lane's rehearsal).
+    priv label_suffix: str,
+    pub target: Target,
+    priv run: Run,
+}
+
+/// The local node's API (`suffix`: where fragments have their hosts).
+pub fn Api.new(port: u16, suffix: str, run: Run) -> Api {
+    Api { pool: Pool.Fresh, wait: REQUEST_WAIT, resolved: [], at: .None, base: "http://127.0.0.1:$port", port, suffix: suffix.clone(), label_suffix: "", target: Target.Local, run: run.clone() }
+}
+
+/// The local node's API, the node shaped as the branch `branch`.
+pub fn Api.branch(move me: Api, branch: str) -> Api {
+    me.label_suffix = "--$branch"
+    me
+}
+
+/// A preview's API, at its own hosts over https.
+pub fn Api.hosted(preview: Preview, run: Run) -> Api {
+    Api { pool: Pool.Idle(POOL_IDLE), wait: REQUEST_WAIT, resolved: [], at: .None, base: preview.platform(), port: preview.port ?? 443, suffix: preview.zone.clone(), label_suffix: "", target: Target.Hosted(preview.clone()), run: run.clone() }
+}
+
+/// `hosted` for a dry run's plan, which sends nothing: every plan's
+/// lanes share one client. A client reads its TLS roots as it is built,
+/// the system's too where the CLI's `rustls-tls-native-roots` joins
+/// this crate's reqwest (a workspace build: `cargo xtask check`'s),
+/// about 40 ms in debug; one per lane made each plan cost 1.7 s, and
+/// the plan's tests 10 s of the check (FIN-452).
+pub fn Api.planned(preview: Preview, run: Run) -> Api {
+    Api.hosted(preview, run)
+}
+
+/// `new` for a local run's plan (`hosted::plan_local`), which sends
+/// nothing: its lanes share the plans' one client, as `planned`'s do.
+pub fn Api.planned_local(port: u16, suffix: str, run: Run) -> Api {
+    Api.new(port, suffix, run)
+}
+
+/// `hosted`, each of `hosts` resolved to `at`: the client's own tests,
+/// against a server of theirs.
+pub fn Api.hosted_at(preview: Preview, run: Run, hosts: [str], at: std.sys.SocketAddr) -> Api {
+    let api = Api.hosted(preview, run)
+    api.wait = os.secs(10)
+    api.resolved = hosts.to_vec()
+    api.at = .Some(at)
+    api
+}
+
+/// This API, its requests waiting up to `wait` for their answers: a
+/// request that answers only once something slow is done (a computer's
+/// restart on a preview: its save, then its start) is read whole, as a
+/// browser's fetch waits for it.
+pub fn Api.patient(me: Api, wait: u64) -> Api {
+    assert wait >= REQUEST_WAIT // patience waits longer, never shorter
+    me.waiting(wait)
+}
+
+/// The same API, its requests given up on after `wait`: a client that
+/// stops waiting on a call that hangs, as an agent runtime's stale
+/// detector does.
+pub fn Api.impatient(me: Api, wait: u64) -> Api {
+    assert wait < REQUEST_WAIT // impatience waits less, never more
+    me.waiting(wait)
+}
+
+priv fn Api.waiting(me: Api, wait: u64) -> Api {
+    let api = me.clone()
+    api.wait = wait
+    api
+}
+
+/// A handle on the client this API sends with (the program's: `client`);
+/// whoever takes one frees it.
+fn Api.client(me: Api) -> http.Client needs { e2e.All } {
+    e2e.look({ s => match me.pool {
+        .Fresh => s.fresh.share(),
+        .Idle(_) => s.kept.share(),
+    } })
+}
+
+/// A lane wiped `identity`, one of the run's people, who was lent no
+/// paid call: their ledger is gone, and the run's spend says so.
+pub fn Api.wiped(me: Api, identity: str) needs { e2e.All } {
+    let _ = me.run.change(.Wiped(identity.clone()))
+}
+
+/// Whether people sign in through the levers (the hosted lane's rules).
+pub fn Api.signs_in_by_levers(me: Api) -> bool {
+    me.run.levers_sign_in
+}
+
+/// The emails this run's people signed in by (`Run::emails`).
+pub fn Api.run_emails(me: Api) -> Vec<str> needs { e2e.All } {
+    me.run.emails()
+}
+
+/// The mark a branch deployment's fragments' hosts carry
+/// (`--<branch>`), or nothing: the end of their host label.
+pub fn Api.host_mark(me: Api) -> str {
+    match me.target {
+        .Hosted(preview) => "--${preview.branch}",
+        .Local => me.label_suffix.clone(),
+    }
+}
+
+/// The URL of `path` on a fragment's own host (`<name>.<suffix>`).
+pub fn Api.site_url(me: Api, name: str, path: str) -> str {
+    match me.target {
+        .Hosted(preview) => "${preview.fragment(name)}/$path",
+        .Local => "http://$name${me.label_suffix}.${me.suffix}:${me.port}/$path",
+    }
+}
+
+/// A fragment's own origin, as a browser on its page names it (`Origin`).
+pub fn Api.site_origin(me: Api, name: str) -> str {
+    base.origin(base.sure((try base.url(me.site_url(name, ""))), "a fragment's URL parses"))
+}
+
+/// Whether a request to `url` is a lever's: the platform's `/api/test/*`.
+priv fn Api.is_lever(me: Api, url: str) -> bool needs { e2e.All } {
+    ((try url.strip_prefix(me.base)).ok() is .Some(path) && path.starts_with("/api/test/"))
+}
+
+pub fn Api.call(me: Api, c: Call) -> Reply needs { e2e.All } fails { base.Oops } {
+    me.send(c, true)?
+}
+
+/// `call`, without the run's secret even on a lever's route: the gate's
+/// own checks send none, or another.
+pub fn Api.call_without_secret(me: Api, c: Call) -> Reply needs { e2e.All } fails { base.Oops } {
+    me.send(c, false)?
+}
+
+/// `signed`'s POST of `body`, read to its first event (a blank line)
+/// and then hung up, as a client that goes away mid-answer: its status
+/// and what it read.
+pub fn Api.signed_hung_up(me: Api, keys: fragment.nip98.Keys, path: str, body: std.json.Value) -> (u16, str) needs { e2e.All } fails { base.Oops } {
+    let body = std.bytes.of_str("${std.json.encode(body)}")
+    let c = Call { method: "POST", url: "${me.base}$path", content_type: .Some("application/json"), keys: .Some(keys.clone()), ..Call.default() }
+    let ask = me.builder(c, body, true)?
+    let client = me.client()
+    defer client.free()
+    let resp = client.send(ask) catch { e => fail base.within(e2e.chained(e), "POST $path") }
+    defer resp.free()
+    let status = resp.status
+    let read: Vec<u8> = []
+    let buf = Vec.zeroed_u8(4096)
+    // bounded by the answer: each pass reads some of it, or its end
+    while !seq.windows(read, 2).any({ w => w == b"\n\n" }) {
+        let n = resp.read(mut buf) catch { e => fail base.within(e2e.chained(e), "POST $path: its first event") }
+        if n == 0 { break }
+        read.append_cloned(buf[..n].to_vec())
+    }
+    (status, std.text.from_utf8_lossy(read))
+}
+
+priv fn Api.send(me: Api, c: Call, secret: bool) -> Reply needs { e2e.All } fails { base.Oops } {
+    let body = c.body.clone() ?? []
+    let ask = me.builder(c, body, secret)?
+    // when it went and how long it waited, so a failure tells a refused
+    // or dropped connection (at once) from a request that hung
+    let (sent, t0) = (clock(), clock.now())
+    let client = me.client()
+    defer client.free()
+    let whole = client.whole(ask, std.u64.MAX) catch { e => fail base.within(e2e.chained(e), "${c.method} ${c.url} (sent $sent, failed after ${e2e.took_to(e2e.since(t0), 1)})") }
+    let http.Whole { status, headers, body: bytes, .. } = whole
+    let text = std.text.from_utf8_lossy(bytes)
+    let body = js.parse(text) ?? .Null
+    if me.target == Target.Local && made_computer(c.method, c.url.strip_prefix(me.base) ?? "", status) {
+        if me.run.unsaid() is .Some(section) {
+            fail base.oops("$section made a computer (${c.method} ${c.url}: $status) and never said it uses one: name Need::Computers in what it needs, or in what it uses (Suite::section_using)")
+        }
+    }
+    Reply { status, body, text, bytes, headers }
+}
+
+/// The request `c` makes, `body` its body.
+priv fn Api.builder(me: Api, c: Call, body: [u8], secret: bool) -> http.Ask needs { e2e.All } fails { base.Oops } {
+    let url = base.url(c.url)?
+    let req = http.ask(c.method, c.url).per_call(me.wait)
+    match me.target {
+        // Everything goes to the node; the Host header names the site.
+        .Local => {
+            req.address = .Some(std.sys.SocketAddr.localhost(me.port))
+            req = req.header("host", "${url.host}:${base.port(url) ?? 80}")
+        }
+        // A deployment's hosts are its own, over https.
+        .Hosted(_) => if seq.has(me.resolved, url.host) { req.address = me.at },
+    }
+    req = with_body(req, c.method, body)
+    if c.content_type is .Some(ct) {
+        req = req.header("content-type", ct)
+    }
+    if c.cookie is .Some(cookie) {
+        let cookie = match url.scheme == "https" {
+            true => https_cookies(cookie),
+            false => cookie.clone(),
+        }
+        req = req.header("cookie", cookie)
+    }
+    if c.keys is .Some(keys) {
+        req = req.header("authorization", keys.header(c.method, c.url, body, now_s()))
+    }
+    // the secret goes to the platform's levers, never to a fragment's
+    // host, where an app's code reads the request's headers
+    if secret && me.is_lever(c.url) {
+        req = req.header(fragment.core.levers.SECRET_HEADER, me.run.secret)
+    }
+    for (k, v) in c.extra {
+        req = req.header(k, v)
+    }
+    req
+}
+
+/// The control API, signed by `keys`.
+pub fn Api.signed(me: Api, keys: fragment.nip98.Keys, method: str, path: str, body: Option<std.json.Value>) -> Reply needs { e2e.All } fails { base.Oops } {
+    me.call(Call {
+        method: method.clone(),
+        url: "${me.base}$path",
+        body: if body is .Some(b) { .Some(std.bytes.of_str(std.json.encode(b))) } else { .None },
+        content_type: if body is .Some(_) { .Some("application/json") } else { .None },
+        keys: .Some(keys.clone()),
+        ..Call.default()
+    })?
+}
+
+pub fn Api.unsigned(me: Api, method: str, path: str, body: Option<std.json.Value>) -> Reply needs { e2e.All } fails { base.Oops } {
+    me.call(Call {
+        method: method.clone(),
+        url: "${me.base}$path",
+        body: if body is .Some(b) { .Some(std.bytes.of_str(std.json.encode(b))) } else { .None },
+        content_type: if body is .Some(_) { .Some("application/json") } else { .None },
+        ..Call.default()
+    })?
+}
+
+/// A GET to another service (the WorkOS fake), as it is.
+pub fn Api.external(me: Api, url: str) -> Reply needs { e2e.All } fails { base.Oops } {
+    let client = me.client()
+    defer client.free()
+    let http.Whole { status, headers, body: bytes, .. } = client.whole(http.ask("GET", url).per_call(me.wait), std.u64.MAX) catch { e => fail base.within(e2e.chained(e), "GET $url") }
+    let text = std.text.from_utf8_lossy(bytes)
+    Reply { status, body: js.parse(text) ?? .Null, text, bytes, headers }
+}
+
+/// A browser signing in as `email`: the platform session's cookie
+/// value. Locally through WorkOS (the fake); hosted, through the
+/// levers' e2e sign-in, with no paid calls.
+pub fn Api.sign_in(me: Api, email: str) -> str needs { e2e.All } fails { base.Oops } {
+    match me.run.levers_sign_in {
+        false => me.sign_in_through_workos(email)?,
+        true => {
+            let (session, _) = me.e2e_session(email)?
+            session
+        }
+    }
+}
+
+/// An e2e person's platform session and identity, from the levers'
+/// sign-in (`POST /api/test/signin`): a seat whose paid calls (model
+/// calls and AI steps) are capped at `paid_calls`, lent from the run's
+/// budget. Their identity joins the run's people (its spend is theirs).
+/// The paid calls the run may still lend (`--max-paid-calls`).
+pub fn Api.paid_calls_left(me: Api) -> u64 needs { e2e.All } {
+    me.run.paid_calls_left()
+}
+
+pub fn Api.e2e_sign_in(me: Api, email: str, paid_calls: u64) -> (str, str) needs { e2e.All } fails { base.Oops } {
+    me.run.lend(paid_calls)?
+    me.levers_sign_in(email, .Some(paid_calls), false)?
+}
+
+/// Another session for an e2e person (a new one's: a seat lent
+/// nothing), leaving the paid calls they were lent as they are: a
+/// sweep's, which signs in every e2e person beside runs still spending.
+pub fn Api.e2e_session(me: Api, email: str) -> (str, str) needs { e2e.All } fails { base.Oops } {
+    me.levers_sign_in(email, .None, false)?
+}
+
+/// A world may put even an empty person's computers to sleep, so it
+/// must never adopt an existing person (even on an email collision).
+pub fn Api.fresh_e2e_session(me: Api, email: str) -> (str, str) needs { e2e.All } fails { base.Oops } {
+    me.levers_sign_in(email, .None, true)?
+}
+
+priv fn Api.levers_sign_in(me: Api, email: str, paid_calls: Option<u64>, fresh: bool) -> (str, str) needs { e2e.All } fails { base.Oops } {
+    let asked = match paid_calls {
+        .Some(n) => js.obj([("email", js.of(email)), ("paidCalls", js.of(n))]),
+        .None => js.obj([("email", js.of(email))]),
+    }
+    let r = me.unsigned("POST", "/api/test/signin", .Some(asked))?
+    if !(r.status == 200) { fail base.oops("the e2e sign-in of $email: $r") }
+    if !(!fresh || js.at(r.body, "created") == js.yes(true)) { fail base.oops("expected a fresh scenario identity") }
+    let session = "${(js.at(r.body, "session").as_str() ?? fail base.oops("an e2e sign-in answers a session"))}"
+    let identity = "${(js.at(r.body, "identity").as_str() ?? fail base.oops("an e2e sign-in answers an identity"))}"
+    if paid_calls is .Some(n) {
+        if !(js.at(r.body, "paidCalls") == js.of(n)) { fail base.oops("the e2e sign-in capped $email at ${std.json.encode(js.at(r.body, "paidCalls"))}, not $n") }
+    }
+    me.run.signed_in(identity, email)
+    (session, identity)
+}
+
+/// Someone who signs, with `paid_calls` of the run's budget to spend
+/// (hosted; locally `person`, whose model is the fake's).
+pub fn Api.person_paying(me: Api, paid_calls: u64) -> fragment.nip98.Keys needs { e2e.All } fails { base.Oops } {
+    if !me.run.levers_sign_in {
+        return me.person()?
+    }
+    let keys = e2e.key()
+    let (session, _) = me.e2e_sign_in(Api.email_of(keys), paid_calls)?
+    let me = me.approve(session, keys)?
+    if !(me.status == 200 && js.at(me.body, "id").is_str()) { fail base.oops("an approved key works: $me") }
+    keys
+}
+
+/// A browser signing in as `email` through WorkOS (the fake): the
+/// platform session's cookie value.
+priv fn Api.sign_in_through_workos(me: Api, email: str) -> str needs { e2e.All } fails { base.Oops } {
+    let done = me.workos_callback(email)?
+    if !(done.status == 302) { fail base.oops("the callback: $done") }
+    let session = seq.find_map(done.cookies(), { c => (try c.strip_prefix("fragment_session=")).ok().map({ move x => "$x" }) }) ?? fail base.oops("a session cookie")
+    session
+}
+
+/// A sign-in through WorkOS (the fake) as `email`, to the platform's
+/// answer to its callback.
+pub fn Api.workos_callback(me: Api, email: str) -> Reply needs { e2e.All } fails { base.Oops } {
+    let path = "/auth/login?return=/&login_hint=${url_enc(email)}"
+    let start = me.unsigned("GET", path, .None)?
+    if !(start.status == 302) { fail base.oops("GET $path: $start") }
+    let bound = start.cookies().find({ c => c.starts_with("fragment_login=") }) ?? fail base.oops("a login cookie")
+    let back = me.external(start.header("location"))?
+    if !(back.status == 302) { fail base.oops("WorkOS (fake) authorize: $back") }
+    me.call(Call { method: "GET", url: back.header("location"), cookie: .Some(bound), ..Call.default() })?
+}
+
+/// `fragment login`'s ask for a code (`POST /cli/begin`), signed by the
+/// new key itself: `{code, url, expiresAt}`. It names itself
+/// (`CLI_AGENT`), as the CLI does, which the confirming page shows.
+pub fn Api.cli_begin(me: Api, keys: fragment.nip98.Keys) -> Reply needs { e2e.All } fails { base.Oops } {
+    me.cli_begin_from(keys, .None)?
+}
+
+/// `cli_begin` from an address of its own (`CF-Connecting-IP`, as
+/// Cloudflare sets it; a local node takes it from the request): what a
+/// limit by address counts. A deployment's edge sets its own.
+pub fn Api.cli_begin_from(me: Api, keys: fragment.nip98.Keys, address: Option<str>) -> Reply needs { e2e.All } fails { base.Oops } {
+    let extra: Vec<(str, str)> = [("user-agent", "$CLI_AGENT")]
+    if address is .Some(a) {
+        extra.push(("cf-connecting-ip", "$a"))
+    }
+    me.call(Call {
+        method: "POST",
+        url: "${me.base}/cli/begin",
+        body: .Some(b"{}".clone()),
+        content_type: .Some("application/json"),
+        keys: .Some(keys.clone()),
+        extra,
+        ..Call.default()
+    })?
+}
+
+/// One of `/cli`'s forms (`path`: `/cli`, the code typed, or
+/// `/cli/approve`, the key added) posted by the signed-in browser
+/// `session` from the platform's own page, with `fields` as the page's
+/// form holds them.
+pub fn Api.cli_form(me: Api, session: str, path: str, fields: [(str, str)]) -> Reply needs { e2e.All } fails { base.Oops } {
+    let body = std.text.join(seq.map(fields, { pair => let (k, v) = pair; "$k=${url_enc(v)}" }), "&")
+    me.call(Call {
+        method: "POST",
+        url: "${me.base}$path",
+        body: .Some(std.bytes.of_str(body)),
+        content_type: .Some("application/x-www-form-urlencoded"),
+        cookie: .Some("fragment_session=$session"),
+        extra: [("origin", me.base.clone())],
+        ..Call.default()
+    })?
+}
+
+/// A form token for one of `/cli`'s forms (`purpose`), as its page
+/// would hold it: the session's own HMAC, dated past the armed delay
+/// (`fragment_core::form`), so a lane need not wait it out.
+pub fn Api.cli_token(session: str, purpose: str) -> str needs { e2e.All } {
+    fragment.core.form.issue(session, purpose, now_ms() - fragment.core.form.DELAY_MS - 50)
+}
+
+/// The signed-in browser types `code` at `/cli`: the confirming page
+/// (whom the key would act as), or why not.
+pub fn Api.type_code(me: Api, session: str, code: str) -> Reply needs { e2e.All } fails { base.Oops } {
+    me.cli_form(session, "/cli", [("form", Api.cli_token(session, "cli")), ("code", code.clone())])?
+}
+
+/// The confirming page's press: the key `code` names added to the
+/// signed-in browser's person (the "Key added" page), or why not.
+pub fn Api.add_code(me: Api, session: str, code: str) -> Reply needs { e2e.All } fails { base.Oops } {
+    let kept = (fragment.core.cli_code.normalize(code) ?? std.Default.default())
+    me.cli_form(session, "/cli/approve", [("form", Api.cli_token(session, "cli-approve:$kept")), ("code", kept)])?
+}
+
+/// Whom a browser's platform session names, as the shell asks it
+/// (`GET /api/identities/me` with the session: lib.rs `shell_session`):
+/// their identity, or 401's `Null`.
+pub fn Api.who(me: Api, session: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = me.call(Call {
+        method: "GET",
+        url: "${me.base}/api/identities/me",
+        cookie: .Some("fragment_session=$session"),
+        extra: [("x-fragment-shell", "1"), ("sec-fetch-site", "same-origin")],
+        ..Call.default()
+    })?
+    if r.status == 200 { r.body } else { std.json.Value.Null }
+}
+
+/// The signed-in browser adds `keys` as `fragment login` does, and it
+/// works: the answer is the key's `GET /api/identities/me`. As the CLI
+/// does, it asks that first: a key paired already needs no code (it
+/// must be the session's person's, as adding one someone else holds is
+/// refused); else the key's code, typed, then the press.
+pub fn Api.approve(me: Api, session: str, keys: fragment.nip98.Keys) -> Reply needs { e2e.All } fails { base.Oops } {
+    let paired = me.signed(keys, "GET", "/api/identities/me", .None)?
+    if paired.status == 200 {
+        let person = me.who(session)?
+        if !(js.at(paired.body, "id") == js.at(person, "id")) { fail base.oops("the key is someone else's (${std.json.encode(js.at(paired.body, "id"))}), not the session's person's (${std.json.encode(js.at(person, "id"))})") }
+        return paired
+    }
+    let begun = me.cli_begin(keys)?
+    if !(begun.status == 200) { fail base.oops("asking for a CLI code: $begun") }
+    let code = "${(js.at(begun.body, "code").as_str() ?? fail base.oops("a CLI code"))}"
+    let typed = me.type_code(session, code)?
+    if !(typed.status == 200) { fail base.oops("typing a CLI code: $typed") }
+    let added = me.add_code(session, code)?
+    if !(added.status == 200) { fail base.oops("adding a CLI key: $added") }
+    me.signed(keys, "GET", "/api/identities/me", .None)?
+}
+
+/// `label`'s full name for whoever `keys` is, as the e2e names its
+/// fragments: the label, and a suffix drawn from a digest of the key and
+/// the label, so a lane knows a name before it creates it (a create
+/// names it in full: `create`), and two people's are two.
+pub fn Api.qualified(me: Api, keys: fragment.nip98.Keys, label: str) -> str fails { base.Oops } {
+    if !(fragment.proto.valid_label(label)) { fail base.oops("${base.quoted(label)} is no label") }
+    let digest = std.crypto.sha256(std.bytes.of_str("e2e name\0${keys.pubkey_hex()}\0$label"))
+    fragment.proto.fragment_name(label, [digest[0], digest[1], digest[2]])
+}
+
+/// Someone who signs: a person signed in through WorkOS (the fake),
+/// with a new CLI key they approved.
+pub fn Api.person(me: Api) -> fragment.nip98.Keys needs { e2e.All } fails { base.Oops } {
+    let keys = e2e.key()
+    let session = me.sign_in(Api.email_of(keys))?
+    let me = me.approve(session, keys)?
+    if !(me.status == 200 && js.at(me.body, "id").is_str()) { fail base.oops("an approved key works: $me") }
+    keys
+}
+
+/// The email `person` signs in with: a lane connects that WorkOS
+/// user's accounts (Pipes) by it.
+/// A new agent of `owner`'s, and its identity: the one kind of member a
+/// fragment with reach takes besides its owner (FIN-352).
+pub fn Api.own_agent(me: Api, owner: fragment.nip98.Keys) -> (fragment.nip98.Keys, str) needs { e2e.All } fails { base.Oops } {
+    let keys = e2e.key()
+    let reg = "/api/identities"
+    let r = me.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(me.proof(keys, "POST", reg, owner)))])))?
+    if !(r.status == 200) { fail base.oops("registering an agent: $r") }
+    let id = "${(js.at(r.body, "id").as_str() ?? "")}"
+    (keys, id)
+}
+
+pub fn Api.email_of(keys: fragment.nip98.Keys) -> str {
+    "p-${keys.pubkey_hex()[..12]}@e2e.test"
+}
+
+/// The identity `keys` belongs to.
+pub fn Api.identity(me: Api, keys: fragment.nip98.Keys) -> str needs { e2e.All } fails { base.Oops } {
+    let r = me.signed(keys, "GET", "/api/identities/me", .None)?
+    if !(r.status == 200) { fail base.oops("GET /api/identities/me: $r") }
+    "${(js.at(r.body, "id").as_str() ?? fail base.oops("an identity has an id"))}"
+}
+
+/// A key proof by `new` for a request `signer` signs.
+pub fn Api.proof(me: Api, new: fragment.nip98.Keys, method: str, path: str, signer: fragment.nip98.Keys) -> str needs { e2e.All } {
+    new.proof(method, "${me.base}$path", signer.pubkey_hex(), now_s())
+}
+
+/// A create of `name`: a name in full as it is, or a label the
+/// platform names (as the CLI's create does).
+pub fn Api.create(me: Api, keys: fragment.nip98.Keys, name: str) -> Reply needs { e2e.All } fails { base.Oops } {
+    match fragment.proto.valid_fragment_name(name) {
+        true => me.create_with(keys, js.obj([("name", js.of(name))]))?,
+        false => me.create_with(keys, js.obj([("label", js.of(name))]))?,
+    }
+}
+
+pub fn Api.create_with(me: Api, keys: fragment.nip98.Keys, move body: std.json.Value) -> Reply needs { e2e.All } fails { base.Oops } {
+    me.signed(keys, "POST", "/api/fragments", .Some(body))?
+}
+
+pub fn Api.status(me: Api, keys: fragment.nip98.Keys, name: str) -> Reply needs { e2e.All } fails { base.Oops } {
+    me.signed(keys, "GET", "/api/f/$name/status", .None)?
+}
+
+/// `who` (an npub, a key, or a person's email) made a member of `name`
+/// at `role`, as its owner would, by a test lever (the fragment's
+/// `member`): `PUT members` adds only the owner's own agents, and
+/// anyone else joins by their yes to an invite (decision 63), which a
+/// setup need not mail and accept. Answers the member, as `PUT
+/// members` does.
+pub fn Api.share(me: Api, name: str, who: str, role: str) -> Reply needs { e2e.All } fails { base.Oops } {
+    me.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("member")), ("who", js.of(who)), ("role", js.of(role))])))?
+}
+
+pub fn Api.op(me: Api, keys: fragment.nip98.Keys, name: str, op: str, id: str, move input: std.json.Value) -> Reply needs { e2e.All } fails { base.Oops } {
+    me.signed(keys, "POST", "/api/f/$name/ops/$op", .Some(js.obj([("id", js.of(id)), ("input", js.of(input))])))?
+}
+
+/// A page of the fragment's site, as a browser with `cookie` asks.
+pub fn Api.page(me: Api, name: str, path: str, cookie: Option<str>) -> Reply needs { e2e.All } fails { base.Oops } {
+    me.call(Call { method: "GET", url: me.site_url(name, path), cookie: cookie.clone(), ..Call.default() })?
+}
+
+/// A browser's operation call.
+pub fn Api.browser_op(me: Api, name: str, op: str, id: str, move input: std.json.Value, cookie: Option<str>) -> Reply needs { e2e.All } fails { base.Oops } {
+    me.call(Call {
+        method: "POST",
+        url: me.site_url(name, "__op/$op"),
+        body: .Some(std.bytes.of_str("${std.json.encode(js.obj([("id", js.of(id)), ("input", js.of(input))]))}")),
+        content_type: .Some("application/json"),
+        cookie: cookie.clone(),
+        ..Call.default()
+    })?
+}
+
+/// Opens the change feed; `keys` signs the upgrade. A read of it waits 10 s.
+pub fn watch(api: Api, name: str, query: str, keys: Option<fragment.nip98.Keys>) -> Socket needs { e2e.All } fails { base.Oops } {
+    let (feed, _) = watched(api, name, query, keys)?
+    feed
+}
+
+/// `watch`, with the headers of the answer that opened it.
+pub fn watched(api: Api, name: str, query: str, keys: Option<fragment.nip98.Keys>) -> (Socket, http.Headers) needs { e2e.All } fails { base.Oops } {
+    let the_http = "${api.base}/f/$name/__watch$query"
+    let headers = http.headers()
+    if keys is .Some(k) {
+        headers.set("authorization", k.header("GET", the_http, [], now_s()))
+    }
+    let ws = wsock.connect("ws${base.cut_start(the_http, "http")}", headers, wsock.Limits {}, clock.now() + REQUEST_WAIT) catch { e => fail base.oops("$e") }
+    let answer = ws.headers.clone()
+    (Socket { v0: only(move ws), wait: os.secs(10) }, answer)
+}
+
+/// A socket to a fragment's `__watch` or `__live`, read as JSON frames.
+/// Whoever opens one frees it: `defer page.free()` on the line after,
+/// which is Rust's drop.
+pub struct Socket {
+    /// None once it is closed.
+    /// None once it is closed (a `Vec` of one: what holds an Atomic cannot
+    /// be looked at inside an Option).
+    priv v0: Vec<wsock.Socket>,
+    /// How long one read, or one write, may take (`patience`).
+    priv wait: u64,
+}
+
+/// An open socket's `v0`.
+priv fn only(move ws: wsock.Socket) -> Vec<wsock.Socket> {
+    let v0 = Vec.new_linear<wsock.Socket>()
+    v0.push(move ws)
+    v0
+}
+
+/// `drop(socket)`: closed, with nothing said.
+pub fn Socket.free(move me: Socket) needs { e2e.All } {
+    let Socket { v0, .. } = move me
+    for ws in move v0 { ws.free() }
+}
+
+/// The socket under it, its next read or write given `wait`.
+priv fn Socket.on(me: Socket) -> view wsock.Socket from { me } needs { e2e.All } fails { base.Oops } {
+    if me.v0.is_empty() { fail base.oops("the socket is closed") }
+    me.v0[0].deadline(clock.now() + me.wait)
+    me.v0[0]
+}
+
+/// tungstenite's `read`: the next message; a failure on a timeout, or once
+/// it has ended.
+pub fn Socket.read(mut me: Socket) -> wsock.Message needs { e2e.All } fails { base.Oops } {
+    match me.on()?.recv() {
+        .Some(.Ok(m)) => m,
+        .Some(.Err(e)) => fail base.oops("$e"),
+        .None => fail base.oops("Connection closed normally"),
+    }
+}
+
+/// The next message's words (tungstenite's `to_text`): a close's are its
+/// reason.
+pub fn Socket.read_text(mut me: Socket) -> str needs { e2e.All } fails { base.Oops } {
+    match me.read()? {
+        .Text { text } => text,
+        .Binary { bytes } | .Ping { bytes } | .Pong { bytes } => std.text.from_utf8(bytes) catch { _ => fail base.oops("UTF-8 encoding error") },
+        .Close { reason, .. } => reason,
+    }
+}
+
+/// The parts a `Server-Timing` value names (`<part>;dur=<ms>, …`), in order.
+pub fn timing_parts(value: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    for p in value.split(",") {
+        let p = match base.split_once(p, ";") {
+            .Some((name, _)) => name,
+            .None => "$p",
+        }
+        let p = p.trim()
+        if !p.is_empty() { parts.push("$p") }
+    }
+    parts
+}
+
+/// Opens `/f/<name>/<path>` (reachable in place on every fleet);
+/// `keys` signs the upgrade, `cookie` rides along like a browser's.
+pub fn Socket.open(api: Api, name: str, path: str, keys: Option<fragment.nip98.Keys>, cookie: Option<str>) -> Socket needs { e2e.All } fails { base.Oops } {
+    let (socket, _) = Socket.open_answered(api, name, path, keys, cookie)?
+    socket
+}
+
+/// `open`, with the cookies the upgrade's answer set. A cookie rides
+/// along as a browser's does: from a page on the fragment's own origin,
+/// which the upgrade names (one that names none is no browser's, and
+/// its cookies count for nothing).
+pub fn Socket.open_answered(api: Api, name: str, path: str, keys: Option<fragment.nip98.Keys>, cookie: Option<str>) -> (Socket, Vec<str>) needs { e2e.All } fails { base.Oops } {
+    let origin: Option<str> = if cookie.is_some() { .Some(api.site_origin(name)) } else { .None }
+    Socket.connect(api, "${api.base}/f/$name/$path", keys, cookie, origin)?
+}
+
+/// A socket to `path` on the fragment's own host, opened as a page on
+/// `origin` opens one (`None`: a client that names no page, as the CLI).
+pub fn Socket.on_host(api: Api, name: str, path: str, keys: Option<fragment.nip98.Keys>, cookie: Option<str>, origin: Option<str>) -> Socket needs { e2e.All } fails { base.Oops } {
+    let (socket, _) = Socket.connect(api, api.site_url(name, path), keys, cookie, origin)?
+    socket
+}
+
+/// A socket to `http`, whichever host it names, opened as a page on
+/// `origin` opens one.
+pub fn Socket.connect(api: Api, http: str, keys: Option<fragment.nip98.Keys>, cookie: Option<str>, origin: Option<str>) -> (Socket, Vec<str>) needs { e2e.All } fails { base.Oops } {
+    let (socket, answer) = Socket.handshake(api, http, keys, cookie, origin)?
+    (move socket, answer.all_of("set-cookie"))
+}
+
+/// What `/f/<name>/<path>`'s accept said it waited on (its upgrade's
+/// `Server-Timing`), the socket closed after.
+pub fn Socket.accepted_timing(api: Api, name: str, path: str, keys: Option<fragment.nip98.Keys>) -> str needs { e2e.All } fails { base.Oops } {
+    let (socket, answer) = Socket.handshake(api, "${api.base}/f/$name/$path", keys, .None, .None)?
+    socket.close()
+    socket.free()
+    answer.get("server-timing") ?? ""
+}
+
+/// The socket, and its answer's headers.
+priv fn Socket.handshake(api: Api, the_http: str, keys: Option<fragment.nip98.Keys>, cookie: Option<str>, origin: Option<str>) -> (Socket, http.Headers) needs { e2e.All } fails { base.Oops } {
+    let url = base.url(the_http)?
+    if !(url.scheme == "http" || url.scheme == "https") { fail base.oops("$the_http is not http(s)") }
+    let to = "ws${base.cut_start(the_http, "http")}"
+    let headers = http.headers()
+    if keys is .Some(k) {
+        headers.set("authorization", k.header("GET", the_http, [], now_s()))
+    }
+    if cookie is .Some(c) {
+        let c = match url.scheme == "https" {
+            true => https_cookies(c),
+            false => c.clone(),
+        }
+        headers.set("cookie", c)
+    }
+    if origin is .Some(o) {
+        headers.set("origin", o)
+    }
+    let until = clock.now() + REQUEST_WAIT
+    let ws = match api.target {
+        // the node is reached at 127.0.0.1, the site in `Host` (as `call` does)
+        .Local => {
+            let stream = net.connect_to(std.sys.SocketAddr.localhost(api.port), until) catch { e => fail base.oops("$e") }
+            wsock.connect_over(move stream, to, headers, wsock.Limits {}, until) catch { e => fail base.oops("$e") }
+        }
+        // a deployment's hosts are its own, over TLS
+        .Hosted(_) => (wsock.connect(to, headers, wsock.Limits {}, until) catch { e => fail base.oops("$e") }),
+    }
+    let answer = ws.headers.clone()
+    (Socket { v0: only(move ws), wait: os.secs(5) }, answer)
+}
+
+pub fn Socket.send(mut me: Socket, v: std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let ws = me.on()?
+    ws.send(.Text { text: "${std.json.encode(v)}" }) catch { e => fail base.oops("$e") }
+}
+
+/// The next frame; `Err` on a timeout or a close (its code in the message).
+pub fn Socket.next(mut me: Socket) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    loop {
+        match me.read()? {
+            .Text { text } => return (js.parse(text) catch { e => fail base.oops("$e") }),
+            .Close { code, .. } => fail base.oops("closed ${code ?? 0}"),
+            _ => {}
+        }
+    }
+}
+
+/// The close that ends it, its frames before it read and dropped (at
+/// most `limit`): its code and reason. `Err` on a timeout.
+pub fn Socket.closed(mut me: Socket, limit: u64) -> (u16, str) needs { e2e.All } fails { base.Oops } {
+    for _ in 0..limit {
+        if me.read()? is .Close { code, reason } {
+            return match code {
+                .Some(code) => (code, reason.clone()),
+                .None => (1005, ""),
+            }
+        }
+    }
+    fail base.oops("no close within $limit frames")
+}
+
+/// Sends `bytes` as one binary frame (an RFB client's).
+pub fn Socket.send_bytes(mut me: Socket, bytes: [u8]) needs { e2e.All } fails { base.Oops } {
+    let ws = me.on()?
+    ws.send(.Binary { bytes: bytes.to_vec() }) catch { e => fail base.oops("$e") }
+}
+
+/// An RFB server's handshake, as a viewer: RFB 3.8, no authentication,
+/// shared. The name of the desktop it serves, from its ServerInit (our
+/// Hermes image's are Hermes' `hermes:<profile>`, one per agent).
+pub fn Socket.rfb_desktop(mut me: Socket) -> str needs { e2e.All } fails { base.Oops } {
+    // one server message may come in several frames, or several in one
+    let buf: Vec<u8> = []
+    let version = me.take(mut buf, 12)?
+    if !(seq.first_of(version, 8) == b"RFB 003.") { fail base.oops("no RFB greeting: ${base.quoted(std.text.from_utf8_lossy(version))}") }
+    me.send_bytes(b"RFB 003.008\n")?
+    let count = me.take(mut buf, 1)?
+    let n = count[0].to_u64()
+    if !(n > 0) { fail base.oops("the RFB server refused the viewer") }
+    let types = me.take(mut buf, n)?
+    if !(types.contains(1)) { fail base.oops("no security type None among ${e2e.debug(types)}") }
+    me.send_bytes([1])?
+    let result = me.take(mut buf, 4)?
+    if !(result == [0, 0, 0, 0]) { fail base.oops("security result ${e2e.debug(result)}") }
+    me.send_bytes([1])?
+    let init = me.take(mut buf, 24)?
+    let len = nums.from_be(init[20..24])
+    if !(len <= 1024) { fail base.oops("a desktop's name of $len bytes") }
+    std.text.from_utf8_lossy(me.take(mut buf, len)?)
+}
+
+/// The next `n` bytes of the stream, `buf` holding what came beyond the
+/// last take.
+priv fn Socket.take(mut me: Socket, mut buf: Vec<u8>, n: u64) -> Vec<u8> needs { e2e.All } fails { base.Oops } {
+    // bounded by the socket's read timeout
+    while buf.len() < n {
+        match me.read()? {
+            .Binary { bytes } => buf.append_cloned(bytes),
+            .Close { code, .. } => fail base.oops("closed ${code ?? 0}"),
+            _ => {}
+        }
+    }
+    let taken = seq.first_of(buf, n)
+    buf = seq.after(buf, n)
+    taken
+}
+
+/// The very next frame, which must be of `kind`: a check that nothing
+/// else came first (`until` would skip it).
+pub fn Socket.expect(mut me: Socket, kind: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let v = me.next()?
+    if !(js.at(v, "type") == js.of(kind)) { fail base.oops("the next frame is not $kind: ${std.json.encode(v)}") }
+    v
+}
+
+/// Frames until one of `kind` arrives (at most `limit` frames).
+/// How long one frame may take to come (5 s unless set): a real
+/// runtime's first reply after a wake may take longer.
+pub fn Socket.patience(mut me: Socket, wait: u64) fails { base.Oops } {
+    me.wait = wait
+}
+
+pub fn Socket.until(mut me: Socket, kind: str, limit: u64) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    me.until_where(kind, limit, { _ => true })?
+}
+
+/// The first frame of `kind` that `wanted` holds for, within `limit`
+/// frames: one of another turn's (its draft cleared after its reply)
+/// may still arrive first.
+@inline
+pub fn Socket.until_where(mut me: Socket, kind: str, limit: u64, wanted: |std.json.Value| -> bool) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    for _ in 0..limit {
+        let v = me.next()?
+        if js.at(v, "type") == js.of(kind) && wanted(v) {
+            return v
+        }
+    }
+    fail base.oops("no $kind frame that was wanted in $limit frames")
+}
+
+/// `close`, which in Rust takes the socket: its close said, and the
+/// connection ended with it.
+pub fn Socket.close(mut me: Socket) needs { e2e.All } {
+    if (try me.on()) is .Ok(ws) { let _ = try ws.close(.None, "") }
+    me.hang_up()
+}
+
+/// `drop(socket)` before its lane ends: the connection ended, nothing said.
+pub fn Socket.hang_up(mut me: Socket) needs { e2e.All } {
+    let was = std.mem.replace(mut me.v0, Vec.new_linear<wsock.Socket>())
+    for ws in move was { ws.free() }
+}
+

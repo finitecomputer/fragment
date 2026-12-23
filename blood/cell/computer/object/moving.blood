@@ -1,0 +1,600 @@
+/// A computer's move onto a disk (docs/computers.md, "A move onto a disk";
+/// `fragment_core::computer::moving`): begun at the stop of a sleep whose
+/// save worked, while its container still runs, before its snapshot. Each
+/// step is a job of its own in the guest, so the move outlasts the alarm of
+/// the sleep it began in: the stop stays open, as a disk's final flush
+/// keeps it, and each look at it (`Action::Look`, an overdue stop asked
+/// again) follows the job (`move_pass`). Its step is kept in meta
+/// (`MoveStep`), so an isolate that takes over goes on with it.
+///
+/// `computer-move copy` copies `/data` onto a new disk under the
+/// computer's own prefix, its route armed for that disk alone; its final
+/// flush posts a clean head, which this DO keeps in meta (`MoveHead`), never
+/// in the `disk` table. `computer-move check` mounts that head read-only, as
+/// the life after it (a read-only FPAC opens only an older life's head),
+/// and reads every file back from storage. Then one transaction makes it a
+/// disk computer. Anything less fails the move: its saves stay its only
+/// authority, a try is spent, and what the try put in the bucket is
+/// deleted at a later sleep's move, before anything is put again.
+namespace fragment.cell.computer.object.moving
+
+/// What a sleep's stop does about a move.
+pub enum Moved {
+    /// No move: its stop goes on as a saves computer's.
+    No,
+    /// A move under way: its stop stays open, looked at again.
+    Under,
+    /// It moved: its stop goes on with no snapshot, its next start a disk's.
+    Switched,
+    /// No move, its job's kill not seen to end it: its stop goes on with no
+    /// snapshot, which that job could still be writing beside (its destroy
+    /// ends it; Codex on FIN-851).
+    Unkilled,
+}
+
+// a move's container is kept past its bound (`arm`'s idle), within the
+// runtime's cap
+// a move's idle fits the runtime's cap
+priv const HOLDS_1: () = { assert fragment.core.computer.moving.MOVE_MAX_MS + fragment.cell.computer.object.RUNTIME_IDLE_MS <= fragment.core.computer.fpac.IDLE_TIMEOUT_MAX_MS }
+
+/// The test levers' failures (`fpac-move-fail`), taken by the next move.
+priv const LEVER_STEPS: [str; 5] = ["copy", "flush", "mismatch", "check", "cut"]
+/// The lever's `mismatch`: every file's hash in the copy's manifest made
+/// one no file has, before its check.
+priv const LEVER_MISMATCH: str = r#"sed -i 's/"h":"/"h":"0/' /run/fpac-move/manifest.jsonl"#
+
+/// The test lever's failure for this move, if one is set.
+priv fn fragment.cell.computer.object.ComputerCell.move_lever(me: fragment.cell.computer.object.ComputerCell) -> Option<str> needs { worker.Host } {
+    base.flat(base.then(me.cfg.test_hooks, { => base.flat((try me.meta(fragment.cell.computer.object.MetaKey.MoveFail)).ok()) }))
+}
+
+/// The start whose move is under way, if one is.
+priv fn fragment.cell.computer.object.ComputerCell.move_life(me: fragment.cell.computer.object.ComputerCell) -> Option<u64> needs { worker.Host } {
+    base.flat((try me.meta(fragment.cell.computer.object.MetaKey.MoveLife)).ok()).and_then({ move g => nums.read_u64(g) })
+}
+
+/// Start `generation`'s move's step, and when the move began. Out of
+/// line: `arm` and the disk routes each read it.
+priv fn fragment.cell.computer.object.ComputerCell.move_step(me: fragment.cell.computer.object.ComputerCell, generation: u64) -> Option<(fragment.core.computer.moving.Step, i64)> needs { worker.Host } {
+    base.flat(base.then(me.move_life() == .Some(generation), { => base.flat((try me.meta(fragment.cell.computer.object.MetaKey.MoveStep)).ok()).and_then({ move k => fragment.core.computer.moving.read_step(k) }) }))
+}
+
+/// Whether start `generation`'s move is under way: its stop stays open,
+/// each look at it a pass (`Action::Look`).
+pub fn fragment.cell.computer.object.ComputerCell.move_under_way(me: fragment.cell.computer.object.ComputerCell, generation: u64) -> bool needs { worker.Host } {
+    me.move_step(generation).is_some()
+}
+
+/// A pass of a sleep's move, in its stop (`stop`), its save `saved`,
+/// within this drive's time (`until_ms`): begun, or followed. One pass
+/// at a time in an isolate; another meanwhile finds it under way.
+pub fn fragment.cell.computer.object.ComputerCell.try_move(me: fragment.cell.computer.object.ComputerCell, generation: u64, id: str, saved: bool, until_ms: i64) -> Moved needs { worker.Host } {
+    if me.moving.get() {
+        return Moved.Under
+    }
+    me.moving.set(true)
+    let moved = me.move_pass(generation, id, saved, until_ms)
+    me.moving.set(false)
+    moved
+}
+
+priv fn fragment.cell.computer.object.ComputerCell.move_pass(me: fragment.cell.computer.object.ComputerCell, generation: u64, id: str, saved: bool, until_ms: i64) -> Moved needs { worker.Host } {
+    // a move of an earlier start whose stop ended another way: a try spent
+    if me.move_life().filter({ l => l != generation }) is .Some(life) {
+        me.move_failed(life, id, "its stop ended as it ran", "")
+    }
+    let step = match me.move_step(generation) {
+        .Some(step) => step,
+        .None => match me.move_begin(generation, id, saved) {
+            .Some(step) => step,
+            .None => return Moved.No,
+        },
+    }
+    let moved = me.move_follow(generation, id, step, until_ms)
+    if !(moved is .Under) {
+        let _ = try me.delete_meta(fragment.cell.computer.object.MetaKey.MoveFail)
+    }
+    moved
+}
+
+/// Its move begun, if it is due: its copy's job started.
+priv fn fragment.cell.computer.object.ComputerCell.move_begin(me: fragment.cell.computer.object.ComputerCell, generation: u64, id: str, saved: bool) -> Option<(fragment.core.computer.moving.Step, i64)> needs { worker.Host } {
+    let on_disk = ((try me.lifecycle()) is .Ok(l) && l.disk()) || base.flat((try me.disk()).ok()).is_some()
+    let on_disks = (base.flat((try me.meta(fragment.cell.computer.object.MetaKey.Image)).ok()) is .Some(image) && me.cfg.computer_disks.contains(image))
+    let tries = (base.flat((try me.meta(fragment.cell.computer.object.MetaKey.MoveTries)).ok()).and_then({ move t => nums.read_u32(t) }) ?? 0)
+    match (try fragment.core.computer.moving.due(saved, on_disk, on_disks, tries)) {
+        .Ok(()) => {}
+        // what every sleep of a computer that never moves says: nothing
+        .Err(.OnDisk | .NotOnDisks) => return .None,
+        .Err(stays) => {
+            me.move_said(id, generation, "not now", stays.word(), "", 0)
+            return .None
+        }
+    }
+    let g = worker.JsValue.from_f64(generation.to_f64())
+    // an image from before the move's steps never moves, no try spent
+    if me.move_sh(g, fragment.core.computer.moving.HAS_MOVE).0 != .Some(0) {
+        me.move_said(id, generation, "not now", "its image has no computer-move", "", 0)
+        return .None
+    }
+    // what an earlier try put in the bucket, deleted first: its life
+    // ended long since, so nothing of it lands after (`WIPE_SETTLE_MS`)
+    if base.flat((try me.meta(fragment.cell.computer.object.MetaKey.MoveLeftovers)).ok()).is_some() {
+        let prefix = fragment.core.computer.fpac.disk_prefix(id)?
+        match (try fragment.cell.js.blob_delete_under(me.env, fragment.cell.js.BLOBS, prefix, fragment.cell.computer.object.WIPE_PAGES_PER_CALL)) {
+            .Ok((objects, false)) => {
+                let _ = try me.delete_meta(fragment.cell.computer.object.MetaKey.MoveLeftovers)
+                me.move_said(id, generation, "leftovers deleted", "an earlier try's objects", "", objects.to_i64())
+            }
+            .Ok((objects, true)) => {
+                me.move_said(id, generation, "not now", "an earlier try's objects are still being deleted", "", objects.to_i64())
+                return .None
+            }
+            .Err(e) => {
+                me.move_said(id, generation, "not now", "an earlier try's objects: ${fragment.cell.error.named(e.code)}", e.message(), 0)
+                return .None
+            }
+        }
+    }
+    // its state before anything is put: a try from here is spent or switched
+    let began = me.now()
+    let kept = (try me
+        .set_meta(fragment.cell.computer.object.MetaKey.MoveLife, "$generation"))
+        .and_then({ move pair => let () = pair; try me.set_meta(fragment.cell.computer.object.MetaKey.MoveLeftovers, "1") })
+        .and_then({ move pair => let () = pair; try me.delete_meta(fragment.cell.computer.object.MetaKey.MoveHead) })
+        .and_then({ move pair => let () = pair; try me.set_meta(fragment.cell.computer.object.MetaKey.MoveStep, fragment.core.computer.moving.write_step(fragment.core.computer.moving.Step.Copy, began)) })
+    if kept is .Err(e) {
+        me.move_said(id, generation, "not now", "its state was not kept: ${fragment.cell.error.named(e.code)}", e.message(), 0)
+        return .None
+    }
+    if (try me.move_start(generation, id, fragment.core.computer.moving.Step.Copy, began)) is .Err(fragment.cell.error.Said { code: why, words: said }) {
+        me.move_failed(generation, id, why, said)
+        return .None
+    }
+    // the lever's `copy`: its job killed as it runs
+    if me.move_lever() == .Some("copy") {
+        me.move_kill(g, (id.clone(), generation), fragment.core.computer.moving.Step.Copy)
+    }
+    .Some((fragment.core.computer.moving.Step.Copy, began))
+}
+
+/// `step`'s job started, its route armed for it first (`move_props`).
+priv fn fragment.cell.computer.object.ComputerCell.move_start(me: fragment.cell.computer.object.ComputerCell, generation: u64, id: str, step: fragment.core.computer.moving.Step, began: i64) needs { worker.Host } fails { fragment.cell.error.Said } {
+    let hosts = (me.armed.get().filter({ pair => let (a, _) = pair; a == generation }).map({ move pair => let (_, h) = pair; h.clone() }) ?? std.Default.default())
+    match (try me.arm(generation, id, hosts)) {
+        .Ok(true) => {}
+        .Ok(false) => fail fragment.cell.error.Said { code: "its start is no longer the one running", words: "" },
+        .Err(e) => fail fragment.cell.error.Said { code: "its disk's route: ${fragment.cell.error.named(e.code)}", words: e.message().clone() },
+    }
+    let ms = std.num.max((began + fragment.core.computer.moving.MOVE_MAX_MS - fragment.core.computer.moving.JOB_SLACK_MS - me.now()), 1)
+    let g = worker.JsValue.from_f64(generation.to_f64())
+    match me.move_sh(g, fragment.core.computer.moving.start_script(step, ms)) {
+        (.Some(0), _) => {},
+        (exit, out) => fail fragment.cell.error.Said { code: "its ${step.word()} did not start: exit ${fragment.cell.computer.object.code_said(exit)}", words: base.first_chars(out, 300) },
+    }
+}
+
+/// Its move followed, within this drive's time: each job's status read
+/// every `moving::POLL_MS`, its check started once its copy is done, and
+/// the switch once its check is. Under way past this pass's time; failed
+/// past the move's bound.
+priv fn fragment.cell.computer.object.ComputerCell.move_follow(me: fragment.cell.computer.object.ComputerCell, generation: u64, id: str, pair3: (fragment.core.computer.moving.Step, i64), until_ms: i64) -> Moved needs { worker.Host } {
+let (step, began) = pair3
+    let g = worker.JsValue.from_f64(generation.to_f64())
+    // what this pass may take: a stop's end after it, and a snapshot's
+    // least time should it fail (`snapshot_ms`)
+    let pass_until = until_ms - fragment.cell.computer.object.AFTER_SNAPSHOT_MS - fragment.cell.computer.object.SNAPSHOT_MIN_MS
+    // bounded: by this pass's time, each turn a poll's wait
+    loop {
+        let (exit, out) = me.move_sh(g, fragment.core.computer.moving.status_script(step))
+        let said = fragment.core.computer.moving.answer(out, step.done())
+        let now = me.now()
+        // a wake asked as it moves (not its owner's Restart, whose start
+        // waits for it), read after its status (Codex on FIN-851): the
+        // move gives way, no try spent, and its stop goes on to that
+        // start; unless its check is done, its switch at once
+        let woken = ((try me.lifecycle()).map({ move l => l.phase }) is .Ok(.Sleeping { owes_start: true, restarting: false, .. }))
+        // its status unread (the read cut short or refused: its script
+        // ends 0 whatever it finds): its job may run on, so it is
+        // killed, seen gone, before its stop goes on (Codex on FIN-851)
+        if exit != .Some(0) {
+            let killed = me.move_kill(g, (id.clone(), generation), step)
+            let (why, said) = ("its ${step.word()}'s status was not read", base.first_chars(out, 200))
+            match woken {
+                true => me.move_gives_way(generation, id, why, said, now - began),
+                false => me.move_failed(generation, id, why, said),
+            }
+            return if killed { Moved.No } else { Moved.Unkilled }
+        }
+        if woken && ((said is .Running) || (said is .Done(_)) && step == fragment.core.computer.moving.Step.Copy) {
+            let killed = !(said is .Running) || me.move_kill(g, (id.clone(), generation), step)
+            me.move_gives_way(generation, id, "woken as it moved", "", now - began)
+            return if killed { Moved.No } else { Moved.Unkilled }
+        }
+        let past = now >= began + fragment.core.computer.moving.MOVE_MAX_MS
+        let pass_over = now + fragment.core.computer.moving.POLL_MS.to_i64() >= pass_until
+        match said {
+            .Running if past => {
+                let killed = me.move_kill(g, (id.clone(), generation), step)
+                me.move_failed(generation, id, "its ${step.word()} ran past the move's ${fragment.core.computer.moving.MOVE_MAX_MS / 60_000} minutes", "")
+                return if killed { Moved.No } else { Moved.Unkilled }
+            }
+            .Running if pass_over => {
+                me.move_said(id, generation, "under way", step.word(), "", now - began)
+                return Moved.Under
+            }
+            .Running => worker.Delay.from(std.time.millis(fragment.core.computer.moving.POLL_MS.to_i64())),
+            // nothing switched: no try spent, its state gone
+            .Waits(why) => {
+                me.move_gives_way(generation, id, "its ${step.word()} waits", why, now - began)
+                return Moved.No
+            }
+            // too little room on its container's disk (FIN-1204): its
+            // disk read as a start reads it, so its owner is told it is
+            // filling (a move needs less than where that is told) and
+            // the glance counts it; never a wait no one sees
+            .NoRoom(why) => {
+                me.move_gives_way(generation, id, "its ${step.word()} waits for room", why, now - began)
+                // within this pass's time (or a later sleep's wait reads it)
+                if me.now() + fragment.cell.computer.object.DISK_READ_MS <= pass_until {
+                    me.read_disk(generation, false)
+                }
+                return Moved.No
+            }
+            .Failed(why) => {
+                me.move_failed(generation, id, "its ${step.word()} failed", why)
+                return Moved.No
+            }
+            .Done(said) if step == fragment.core.computer.moving.Step.Copy => {
+                me.move_did(id, generation, "copied", said)
+                // the lever's `cut`: as if this isolate went here; the
+                // next look goes on from its step
+                if me.move_lever() == .Some("cut") {
+                    let _ = try me.delete_meta(fragment.cell.computer.object.MetaKey.MoveFail)
+                    me.move_said(id, generation, "under way", "the lever's cut", "", now - began)
+                    return Moved.Under
+                }
+                if me.move_lever() == .Some("mismatch") {
+                    me.move_sh(g, LEVER_MISMATCH)
+                }
+                if me.move_head_checked(generation).is_none() {
+                    me.move_failed(generation, id, "its final flush posted no clean head", "")
+                    return Moved.No
+                }
+                if (try me.set_meta(fragment.cell.computer.object.MetaKey.MoveStep, fragment.core.computer.moving.write_step(fragment.core.computer.moving.Step.Check, began))) is .Err(e) {
+                    me.move_failed(generation, id, "its step was not kept: ${fragment.cell.error.named(e.code)}", e.message())
+                    return Moved.No
+                }
+                if (try me.move_start(generation, id, fragment.core.computer.moving.Step.Check, began)) is .Err(fragment.cell.error.Said { code: why, words: said }) {
+                    me.move_failed(generation, id, why, said)
+                    return Moved.No
+                }
+                step = fragment.core.computer.moving.Step.Check
+            }
+            .Done(said) => {
+                me.move_did(id, generation, "checked", said)
+                let switched: Result<(), fragment.cell.error.CellError> = match me.move_head_checked(generation) {
+                    .Some(head) => try me.switch(generation, head),
+                    .None => .Err(fragment.cell.error.CellError.host("its head changed as it was checked")),
+                }
+                return match switched {
+                    .Ok(()) => {
+                        // one line per move (lesson 14)
+                        me.move_said(id, generation, "switched", head_line(me) ?? "", "", me.now() - began)
+                        Moved.Switched
+                    }
+                    .Err(e) => {
+                        me.move_failed(generation, id, "its switch: ${fragment.cell.error.named(e.code)}", e.message())
+                        Moved.No
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `step`'s job killed, with every process of its group: whether it was
+/// seen to end.
+priv fn fragment.cell.computer.object.ComputerCell.move_kill(me: fragment.cell.computer.object.ComputerCell, g: worker.JsValue, pair2: (str, u64), step: fragment.core.computer.moving.Step) -> bool needs { worker.Host } {
+let (id, generation) = pair2
+    let (exit, out) = me.move_sh(g, fragment.core.computer.moving.kill_script(step))
+    if exit != .Some(0) {
+        me.move_said(id, generation, "job outlived its kill", "its ${step.word()}: exit ${fragment.cell.computer.object.code_said(exit)}", base.first_chars(out, 300), 0)
+    }
+    exit == .Some(0)
+}
+
+/// A wake asked between a move's passes (none runs in this isolate): its
+/// stop is looked at now, not at its next minute, so the move gives way
+/// at once (Codex on FIN-851).
+pub fn fragment.cell.computer.object.ComputerCell.move_look_now(me: fragment.cell.computer.object.ComputerCell) needs { worker.Host } {
+    let woken = match ((try me.lifecycle()).map({ move l => l.phase })) {
+        .Ok(.Sleeping { generation, owes_start: true, restarting: false, .. }) => Option.Some(generation),
+        _ => Option<u64>.None,
+    }
+    let .Some(generation) = woken.filter({ g => me.move_under_way(g) && !me.moving.get() }) else { return }
+    let id = (base.flat((try me.meta(fragment.cell.computer.object.MetaKey.Id)).ok()) ?? std.Default.default())
+    match (try me.alarm_by(me.now())) {
+        .Ok(()) => me.move_said(id, generation, "look asked", "woken as it moved", "", 0),
+        .Err(e) => me.move_said(id, generation, "look not asked", "${fragment.cell.error.named(e.code)}", e.message(), 0),
+    }
+}
+
+/// The head its copy's final flush posted, if clean and of this life.
+priv fn fragment.cell.computer.object.ComputerCell.move_head_checked(me: fragment.cell.computer.object.ComputerCell, generation: u64) -> Option<fragment.core.computer.fpac.Head> needs { worker.Host } {
+    let head = base.flat((try me.meta(fragment.cell.computer.object.MetaKey.MoveHead)).ok()).and_then({ move l => fragment.core.computer.fpac.Head.decode(l) })
+    head.filter({ h => h.epoch == generation && h.clean && h.checkpoint.is_some() })
+}
+
+/// One short run of `sh -c <script>` in its container (`MARK_EXEC_MS`):
+/// its exit (none when it was cut short) and its output's last bytes.
+priv fn fragment.cell.computer.object.ComputerCell.move_sh(me: fragment.cell.computer.object.ComputerCell, g: worker.JsValue, script: str) -> (Option<i64>, str) needs { worker.Host } {
+    let keep = worker.JsValue.from_f64(fragment.core.computer.moving.ANSWER_KEEP_BYTES.to_f64())
+    let argv = fragment.cell.js.to_js(js.list([js.text("sh"), js.text("-c"), shape.of(script)]))
+    match ((try me.call("exec", [g.clone(), argv, worker.JsValue.from_f64(fragment.cell.computer.object.MARK_EXEC_MS.to_f64()), keep])).and_then({ move o => (try fragment.cell.js.from_js(o)).map_err({ move x => fragment.cell.error.CellError.host(x.says) }) })) {
+        .Ok(out) => (js.at(out, "exitCode").as_i64(), "${(js.at(out, "output").as_str() ?? std.Default.default())}"),
+        .Err(e) => (.None, e.message()),
+    }
+}
+
+/// The move's disk's props for its route (`disk_props`, a computer on no
+/// disk), while start `generation`'s move is under way: its own prefix;
+/// for its copy, that life, handed no head (a new disk); for its check,
+/// the life after it, handed the copy's head (the lever's `check`: none).
+/// From its meta, so an isolate that takes over arms it the same.
+pub fn fragment.cell.computer.object.ComputerCell.move_props(me: fragment.cell.computer.object.ComputerCell, id: str, generation: u64) -> worker.JsValue needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some((step, _)) = me.move_step(generation) else { return worker.JsValue.NULL }
+    let prefix = (fragment.core.computer.fpac.disk_prefix(id) ?? fail fragment.cell.error.CellError.host("$id names no disk"))
+    let name = "${base.cut_end(base.cut_start(prefix, "disks/"), "/")}"
+    let (epoch, head) = match step {
+        .Copy => (generation, Option<str>.None),
+        .Check => (generation + 1, base.flat(base.then(me.move_lever() != .Some("check"), { => base.flat((try me.meta(fragment.cell.computer.object.MetaKey.MoveHead)).ok()) }))),
+    }
+    fragment.cell.js.to_js(js.obj([
+        ("prefix", shape.of(prefix)),
+        ("name", shape.of(name)),
+        ("epoch", shape.of(epoch)),
+        ("volume", shape.of(fragment.core.computer.fpac.DISK_VOLUME_BYTES)),
+        ("head", shape.of(head)),
+    ]))
+}
+
+/// A head the move's disk posts (`disk_head`, a computer on no disk):
+/// taken by the head's rules against the one kept (`MoveHead`), from
+/// the running life's move alone. The lever's `flush`: its clean head
+/// refused, as a final flush that cannot post one.
+pub fn fragment.cell.computer.object.ComputerCell.move_head(me: fragment.cell.computer.object.ComputerCell, epoch: u64, line: str) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let moving = me.meta(fragment.cell.computer.object.MetaKey.MoveLife)?.and_then({ move g => nums.read_u64(g) })
+    if moving != .Some(epoch) || me.lifecycle()?.running() != .Some(epoch) {
+        return js.obj([("refused", shape.of("this computer is on no disk")), ("status", shape.of(404i64))])
+    }
+    let .Some(proposed) = fragment.core.computer.fpac.Head.decode(line) else { return js.obj([("refused", shape.of("a malformed head")), ("status", shape.of(400i64))]) }
+    if proposed.epoch != epoch {
+        return js.obj([("refused", shape.of("only the running life posts a head")), ("status", shape.of(409i64))])
+    }
+    if proposed.clean && me.move_lever() == .Some("flush") {
+        return js.obj([("refused", shape.of("the lever refuses its clean head")), ("status", shape.of(409i64))])
+    }
+    let kept = me.meta(fragment.cell.computer.object.MetaKey.MoveHead)?.and_then({ move l => fragment.core.computer.fpac.Head.decode(l) })
+    match fragment.core.computer.fpac.decide(kept, epoch, proposed) {
+        .Take => {
+            me.set_meta(fragment.cell.computer.object.MetaKey.MoveHead, proposed.encode())?
+            js.obj([("answer", js.text("taken"))])
+        }
+        .Same => js.obj([("answer", js.text("same"))]),
+        .Refuse(why) => js.obj([("refused", shape.of(why)), ("status", shape.of(409i64))]),
+    }
+}
+
+/// A move that gives way for a later sleep: no try spent, its state
+/// gone but its leftovers' mark (what it put is deleted at the next try).
+priv fn fragment.cell.computer.object.ComputerCell.move_gives_way(me: fragment.cell.computer.object.ComputerCell, generation: u64, id: str, why: str, said: str, ms: i64) needs { worker.Host } {
+    let _ = ((try me.delete_meta(fragment.cell.computer.object.MetaKey.MoveLife)).and_then({ move pair => let () = pair; try me.delete_meta(fragment.cell.computer.object.MetaKey.MoveStep) }).and_then({ move pair => let () = pair; try me.delete_meta(fragment.cell.computer.object.MetaKey.MoveHead) }))
+    me.move_said(id, generation, "not now", why, said, ms)
+}
+
+/// A move that failed: a try spent, its state gone but its leftovers'
+/// mark (deleted at the next try). Its line says whether the tries are
+/// spent: operators read it. Its job, if it runs on, goes with its
+/// container at this stop's destroy.
+priv fn fragment.cell.computer.object.ComputerCell.move_failed(me: fragment.cell.computer.object.ComputerCell, generation: u64, id: str, why: str, said: str) needs { worker.Host } {
+    let tries = (base.flat((try me.meta(fragment.cell.computer.object.MetaKey.MoveTries)).ok()).and_then({ move t => nums.read_u32(t) }) ?? 0) + 1
+    let kept = (try me
+        .set_meta(fragment.cell.computer.object.MetaKey.MoveTries, "$tries"))
+        .and_then({ move pair => let () = pair; try me.delete_meta(fragment.cell.computer.object.MetaKey.MoveLife) })
+        .and_then({ move pair => let () = pair; try me.delete_meta(fragment.cell.computer.object.MetaKey.MoveStep) })
+        .and_then({ move pair => let () = pair; try me.delete_meta(fragment.cell.computer.object.MetaKey.MoveHead) })
+    // its tries the number; the last says they are spent
+    let spent = if tries >= fragment.core.computer.moving.TRIES_MAX { " (its tries are spent)" } else { "" }
+    me.move_said(id, generation, "failed", "$why$spent", said, tries.to_i64())
+    if kept is .Err(e) {
+        me.move_said(id, generation, "state not kept", "${fragment.cell.error.named(e.code)}", e.message(), tries.to_i64())
+    }
+}
+
+/// The switch (rule B): in one transaction, its disk's row with the
+/// head checked (a disk a life of which came up: never started afresh),
+/// its lifecycle a disk's, its move's state gone. Refused, nothing
+/// changed, unless its stop is still this sleep's, its save worked.
+priv fn fragment.cell.computer.object.ComputerCell.switch(me: fragment.cell.computer.object.ComputerCell, generation: u64, head: fragment.core.computer.fpac.Head) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let life = me.lifecycle()?
+    let this_stop = (life.phase is .Sleeping { generation: g, .. } && g == generation) && (life.saving() is .Some(.Stop { saved: true, .. }))
+    if life.disk() || !this_stop {
+        fail fragment.cell.error.CellError.host("its sleep changed as it moved")
+    }
+    // a pin as it moved (no disk row yet, so its pin's rule let it) to
+    // an image that mounts no disk: its next start could not mount one
+    // (Codex on FIN-851)
+    if !(me.meta(fragment.cell.computer.object.MetaKey.Image)? is .Some(image) && me.cfg.computer_disks.contains(image)) {
+        fail fragment.cell.error.CellError.host("it was pinned to an image that mounts no disk as it moved")
+    }
+    let ck = (head.checkpoint ?? fail fragment.cell.error.CellError.host("a clean head names its checkpoint"))
+    life.moved_onto_disk(generation)
+    let text = shape.text(life)
+    let now = me.now()
+    // its saves set aside: kept a week whatever its exports save since
+    let saves = me.saves()?
+    let lost = saves.set_all_aside(now)
+    let saves = shape.text(saves)
+    let head_row: Vec<worker.SqlStorageValue> = [(fragment.core.computer.fpac.DISK_VOLUME_BYTES.to_i64()).bound(), (head.epoch.to_i64()).bound(), (ck.epoch.to_i64()).bound(), (ck.seq.to_i64()).bound(), std.enc.hex_str(ck.sum).bound()]
+    let writes: Vec<(str, Vec<worker.SqlStorageValue>)> = [
+        ("INSERT INTO disk (id, volume_bytes, head_epoch, head_ck_epoch, head_ck_seq, head_ck_sum, head_clean, came_up) VALUES (0, ?, ?, ?, ?, ?, 1, 1)", head_row),
+        (SET_META, [fragment.cell.computer.object.MetaKey.Lifecycle.key().bound(), text.bound()]),
+        (SET_META, [fragment.cell.computer.object.MetaKey.Saves.key().bound(), saves.bound()]),
+        (SET_META, [fragment.cell.computer.object.MetaKey.MovedAt.key().bound(), "$now".bound()]),
+    ]
+    writes.append_cloned(seq.map([fragment.cell.computer.object.MetaKey.MoveLife, fragment.cell.computer.object.MetaKey.MoveStep, fragment.cell.computer.object.MetaKey.MoveHead, fragment.cell.computer.object.MetaKey.MoveTries, fragment.cell.computer.object.MetaKey.MoveLeftovers], { k => (DELETE_META, [k.key().bound()]) }))
+    me.write_all(writes)?
+    for record in lost {
+        worker.console_error(shape.text(js.obj([
+            ("computer", shape.of(base.flat((try me.meta(fragment.cell.computer.object.MetaKey.Id)).ok()))),
+            ("unforgotten", shape.of(js.at(record, "id"))),
+        ])))
+    }
+    let stored = me.disk()?.and_then({ move d => d.head })
+    assert stored == .Some(head) // the head checked is the head stored
+
+}
+
+/// At a disk's sleep: the saves it had before it moved go, a week on
+/// (`moving::SAVES_KEPT_MS`), their records deleted.
+pub fn fragment.cell.computer.object.ComputerCell.trim_moved(me: fragment.cell.computer.object.ComputerCell) needs { worker.Host } {
+    let .Some(at) = base.flat((try me.meta(fragment.cell.computer.object.MetaKey.MovedAt)).ok()).and_then({ move t => nums.read_i64(t) }) else { return }
+    if !fragment.core.computer.moving.saves_expired(at, me.now()) || !((try me.saves()) is .Ok(s) && s.every_save().any({ v => v.at_ms <= at })) {
+        return
+    }
+    match (try me.update_saves({ mut s => s.let_go_taken_by(at) })) {
+        .Ok(lost) => me.forget(lost),
+        .Err(e) => me.say_failed(js.obj([
+            ("computer", shape.of(base.flat((try me.meta(fragment.cell.computer.object.MetaKey.Id)).ok()))),
+            ("move", js.text("old saves kept")),
+            ("error", shape.of(e.code)),
+        ]), js.obj([("message", shape.of(e.message()))])),
+    }
+}
+
+/// The way back after a move: an operator's choice of save `number`,
+/// one it had before it moved (`choose_save`). Off its disk, asleep,
+/// its next start restores that save, and it is never moved again by
+/// itself (its tries spent). One transaction with the choice: a choice
+/// refused writes nothing (Codex on FIN-851). What its disk holds stays
+/// in the bucket (never condemn a copy: it may hold newer writes) until
+/// its wipe. `None`: no such move or save, the usual choice's.
+pub fn fragment.cell.computer.object.ComputerCell.way_back(me: fragment.cell.computer.object.ComputerCell, id: str, number: u64, now_ms: i64) -> Option<Result<Vec<std.json.Value>, fragment.core.computer.saves.NotChosen>> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(moved_at) = me.meta(fragment.cell.computer.object.MetaKey.MovedAt)?.and_then({ move t => nums.read_i64(t) }) else { return .None }
+    let life = me.lifecycle()?
+    let saves = me.saves()?
+    if !life.disk() || me.disk()?.is_none() || !saves.every_save().any({ s => s.number == number && s.at_ms <= moved_at }) {
+        return .None
+    }
+    let chosen = try saves.choose(number, now_ms)
+    if chosen.is_err() || life.running().is_some() {
+        return .Some(chosen)
+    }
+    life.left_disk()
+    // its strikes counted anew, one that won't wake asleep, in this
+    // write (its caller's drive tells it again, the same: Codex on
+    // FIN-851, an isolate gone between left it off its disk, won't wake)
+    life.apply_with(fragment.core.computer.lifecycle.event.Event.SaveChosen, now_ms, me.rules())
+    let text = shape.text(life)
+    let saves = shape.text(saves)
+    me.write_all([
+        ("DELETE FROM disk WHERE id = 0", []),
+        (SET_META, [fragment.cell.computer.object.MetaKey.Lifecycle.key().bound(), text.bound()]),
+        (SET_META, [fragment.cell.computer.object.MetaKey.Saves.key().bound(), saves.bound()]),
+        (SET_META, [fragment.cell.computer.object.MetaKey.MoveTries.key().bound(), "${fragment.core.computer.moving.TRIES_MAX}".bound()]),
+        // its disk's objects, kept, for its wipe to find
+        (SET_META, [fragment.cell.computer.object.MetaKey.MoveLeftovers.key().bound(), "1".bound()]),
+        (DELETE_META, [fragment.cell.computer.object.MetaKey.MovedAt.key().bound()]),
+    ])?
+    me.move_said(id, 0, "went back", "an operator chose a save it had before its move", "", number.to_i64())
+    .Some(chosen)
+}
+
+/// The lever `fpac-move-fail`: the next move fails at `step`.
+pub fn fragment.cell.computer.object.ComputerCell.move_fail_lever(me: fragment.cell.computer.object.ComputerCell, step: Option<str>) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let step = (step.clone().filter({ s => seq.has(LEVER_STEPS, s) }) ?? fail fragment.cell.error.CellError.invalid("fpac-move-fail names its step: one of ${base.quoted_all(LEVER_STEPS)}"))
+    me.set_meta(fragment.cell.computer.object.MetaKey.MoveFail, step)?
+    js.obj([("moveFail", shape.of(step))])
+}
+
+/// The lever `fpac-saves`: a computer made on a disk, never started,
+/// made one with saves, as one made before its deployment put
+/// computers on disks (its disk's row gone, its lifecycle a saves').
+pub fn fragment.cell.computer.object.ComputerCell.saves_lever(me: fragment.cell.computer.object.ComputerCell) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let life = me.lifecycle()?
+    let fresh = (me.disk()? is .Some(d) && d.head.is_none()) && life.disk() && life.generation() == 0 && life.running().is_none()
+    if !fresh {
+        fail fragment.cell.error.CellError.invalid("fpac-saves takes a computer made on a disk, never started")
+    }
+    life.left_disk()
+    let text = shape.text(life)
+    me.write_all([("DELETE FROM disk WHERE id = 0", []), (SET_META, [fragment.cell.computer.object.MetaKey.Lifecycle.key().bound(), text.bound()])])?
+    js.obj([("disk", js.yes(false))])
+}
+
+/// Its move's state, for the lever `fpac`'s read.
+pub fn fragment.cell.computer.object.ComputerCell.move_view(me: fragment.cell.computer.object.ComputerCell) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    js.obj([
+        ("life", shape.of(me.meta(fragment.cell.computer.object.MetaKey.MoveLife)?)),
+        ("step", shape.of(me.meta(fragment.cell.computer.object.MetaKey.MoveStep)?)),
+        ("head", shape.of(me.meta(fragment.cell.computer.object.MetaKey.MoveHead)?)),
+        ("tries", shape.of((me.meta(fragment.cell.computer.object.MetaKey.MoveTries)?.and_then({ move t => nums.read_u32(t) }) ?? 0))),
+        ("leftovers", shape.of(me.meta(fragment.cell.computer.object.MetaKey.MoveLeftovers)?.is_some())),
+        ("movedAt", shape.of(me.meta(fragment.cell.computer.object.MetaKey.MovedAt)?.and_then({ move t => nums.read_i64(t) }))),
+    ])
+}
+
+// What one transaction writes (`write_all`).
+// `Writes`: Vec<(str, Vec<worker.SqlStorageValue>)>
+priv const SET_META: str = "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value"
+priv const DELETE_META: str = "DELETE FROM meta WHERE key = ?"
+
+/// `writes`, all or none (`js::transaction_sync`): one path for each
+/// of the move's transactions, so the cell's Wasm holds one.
+priv fn fragment.cell.computer.object.ComputerCell.write_all(me: fragment.cell.computer.object.ComputerCell, writes: Vec<(str, Vec<worker.SqlStorageValue>)>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.wiped.get() {
+        fail fragment.cell.computer.object.wiped_computer()
+    }
+    let sql = me.sql()
+    fragment.cell.js.transaction_sync(me.raw, { => try run_all(sql, writes) })?
+}
+
+/// `writes` in their order, up to the first refused.
+priv fn run_all(sql: worker.SqlStorage, writes: [(str, Vec<worker.SqlStorageValue>)]) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    for write in writes {
+        let _ = sql.exec(write.0, write.1) catch { e => fail e.cell() }
+    }
+}
+
+/// One line of a move's (lesson 14): what it did and why, in the
+/// platform's words, naming its computer, and a number (the time it had
+/// left, or objects deleted); what its job or an error said (`said`,
+/// which may hold a path) only while its owner lets Finite diagnose it
+/// (FIN-1108). Not async, so each caller's state machine holds no
+/// encoder of its own.
+priv fn fragment.cell.computer.object.ComputerCell.move_said(me: fragment.cell.computer.object.ComputerCell, id: str, generation: u64, what: str, why: str, said: str, n: i64) needs { worker.Host } {
+    let line = js.obj([
+        ("computer", shape.of(id)),
+        ("move", shape.of(what)),
+        ("generation", shape.of(generation)),
+        ("why", shape.of(why)),
+        ("n", shape.of(n)),
+    ])
+    let said = if said.is_empty() { std.json.Value.Null } else { js.obj([("said", shape.of(said))]) }
+    match what {
+        "failed" | "job outlived its kill" | "state not kept" | "look not asked" => me.say_failed(line, said),
+        _ => me.say(line, said),
+    }
+}
+
+/// A step's answer on its line (`copied`, `checked`): what its job said,
+/// only while its owner lets Finite diagnose it.
+priv fn fragment.cell.computer.object.ComputerCell.move_did(me: fragment.cell.computer.object.ComputerCell, id: str, generation: u64, what: str, said: std.json.Value) needs { worker.Host } {
+    me.say(js.obj([("computer", shape.of(id)), ("move", shape.of(what)), ("generation", shape.of(generation))]), js.obj([("said", shape.of(said))]))
+}
+
+/// The head stored, for the switch's line.
+priv fn head_line(c: fragment.cell.computer.object.ComputerCell) -> Option<str> needs { worker.Host } {
+    base.flat((try c.disk()).ok()).and_then({ move d => d.head }).map({ move h => h.encode() })
+}

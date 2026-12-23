@@ -1,0 +1,649 @@
+/// The files a link carries, either way.
+namespace fragment.bridge.simplex.run
+
+/// Every kept file up to `last` given up on, in batches of what may wait,
+/// each cancel failing: the time it is then.
+fn given_up(mut m: Manager, sent: chan.Queue<str>, last: i64) -> u64 needs { bridge.All } {
+    let t = clock.now()
+    let next = 1i64
+    while next <= last {
+        let end = std.num.min(next + FILES_MAX.to_i64(), last + 1)
+        while next < end {
+            m.forward(JUNIPER, voice(next, .None))
+            next += 1
+        }
+        t = all_overdue(t)
+        m.files_overdue(t)
+        for (corr, line) in sent_lines(sent) {
+            if line.starts_with("/fcancel") {
+                m.frame(JUNIPER, 1, failed(corr))
+            }
+        }
+    }
+    t
+}
+
+/// The core's answer to a cancel that its database failed.
+fn failed(corr: str) -> str {
+    "{\"corrId\":\"$corr\",\"resp\":{\"type\":\"chatCmdError\",\"chatError\":{\"type\":\"errorDatabase\",\"databaseError\":{\"type\":\"errorSQL\"}}}}"
+}
+
+/// Goal: a file never received (the core retries a server it cannot
+/// reach for good, and says nothing) is given up on after
+/// `FILE_WAIT_MS`: its receiving cancelled at the core and its message
+/// posted once, with a note, never left waiting silently. One received
+/// in time is posted with its file; a catch-up's forward of one waiting
+/// already waits for it once; one given up on that completes anyway is
+/// removed, never posted. Method: the manager's own methods, its core's
+/// commands and its poster's posts captured (Alex's review).
+test "a file that never arrives is said not to" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-overdue-${bridge.unique()}")
+        let (m, sent, posts) = captured(dir, 16)
+        let f = JUNIPER
+        let t0 = clock.now()
+        m.forward(f, voice(7, .None))
+        m.forward(f, voice(7, .None))
+        m.forward(f, voice(8, .None))
+        assert m.slots[0].files.len() == 2 // 7 forwarded twice waits once
+        assert only_lines(sent_lines(sent)) == ["/freceive 7", "/freceive 7", "/freceive 8"]
+        m.files_overdue(t0 + os.ms(FILE_WAIT_MS / 2))
+        assert m.slots[0].files.len() == 2 // within its wait: still waiting
+        assert sent_lines(sent).is_empty() && posts.try_recv().is_err() // nothing asked or posted within it
+        // 8 arrives in time: posted with its file
+        m.file_event(f, fragment.bridge.simplex.wire.Resp.FileDone { file: 8, path: "voice_8.m4a" })
+        let p8 = took(posts)
+        assert p8.inbound.item == 8 && p8.file.is_some() && p8.note.is_none()
+        // 7 never does: cancelled at the core, posted once with a note
+        m.files_overdue(all_overdue(t0))
+        assert m.slots[0].files.is_empty()
+        assert only_lines(sent_lines(sent)) == ["/fcancel 7"]
+        let p7 = took(posts)
+        assert p7.inbound.item == 7 && p7.file.is_none()
+        assert p7.note == .Some("(I sent a voice message over SimpleX that did not arrive.)")
+        m.files_overdue(t0 + os.ms(2 * FILE_WAIT_MS))
+        assert posts.try_recv().is_err() && sent_lines(sent).is_empty() // given up on once
+        // its transfer completes anyway (the cancel raced it): removed, not posted
+        let late = paths.join(paths.join(m.slots[0].dir, "files"), "voice_7.m4a")
+        base.sure((try files.write(late, b"late")), "written")
+        m.file_event(f, fragment.bridge.simplex.wire.Resp.FileDone { file: 7, path: "voice_7.m4a" })
+        assert !files.exists(late) // a file given up on that came anyway is removed
+        assert posts.try_recv().is_err() // and not posted again
+        over(move m, move sent, move posts)
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Goal (Alex's review of #610): only a file the bridge gave up on is
+/// ever deleted. A transfer a restart resumed, completing before its
+/// message's catch-up, keeps its file, and the catch-up carries it; a
+/// completion said again never deletes the file a post is carrying;
+/// one given up on that comes anyway is deleted, and its message's
+/// catch-up posts the note again, never the file.
+test "only a file given up on is ever deleted" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-abandon-${bridge.unique()}")
+        let (m, sent, posts) = captured(dir, 16)
+        let f = JUNIPER
+        let came = paths.join(m.slots[0].dir, "files")
+        // resumed after a restart: done before its message is forwarded again
+        base.sure((try files.write(paths.join(came, "voice_9.m4a"), b"resumed")), "written")
+        m.file_event(f, fragment.bridge.simplex.wire.Resp.FileDone { file: 9, path: "voice_9.m4a" })
+        assert files.exists(paths.join(came, "voice_9.m4a")) // not given up on: kept
+        m.forward(f, voice(9, .Some("voice_9.m4a")))
+        let p = took(posts)
+        assert p.inbound.item == 9 && p.file.is_some() && p.note.is_none() // its catch-up carries it
+        // done, posted with its file, then done again
+        m.forward(f, voice(8, .None))
+        base.sure((try files.write(paths.join(came, "voice_8.m4a"), b"queued")), "written")
+        m.file_event(f, fragment.bridge.simplex.wire.Resp.FileDone { file: 8, path: "voice_8.m4a" })
+        let p = took(posts)
+        assert p.inbound.item == 8 && p.file.is_some()
+        m.file_event(f, fragment.bridge.simplex.wire.Resp.FileDone { file: 8, path: "voice_8.m4a" })
+        assert files.exists(paths.join(came, "voice_8.m4a")) // a completion said again never deletes what a post carries
+        assert posts.try_recv().is_err() // nor posts it again
+        // given up on, then done anyway: deleted; its catch-up posts the note
+        let t0 = clock.now()
+        m.forward(f, voice(7, .None))
+        m.files_overdue(all_overdue(t0))
+        let p = took(posts)
+        assert p.inbound.item == 7 && p.note.is_some()
+        base.sure((try files.write(paths.join(came, "voice_7.m4a"), b"late")), "written")
+        m.file_event(f, fragment.bridge.simplex.wire.Resp.FileDone { file: 7, path: "voice_7.m4a" })
+        assert !files.exists(paths.join(came, "voice_7.m4a")) // one given up on is deleted as it comes
+        m.forward(f, voice(7, .Some("voice_7.m4a")))
+        let p = took(posts)
+        assert p.file.is_none() && p.note.is_some() // its note again, never a file it deleted
+        assert base.must(load(m.slots[0].dir, agent()), "its file").abandoned.get(7) == .Some(Abandoned.Settled) // kept in its link's file
+        let _ = sent_lines(sent)
+        over(move m, move sent, move posts)
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// A reply's file on disk, as the runtime hands one.
+fn reply_file(dir: str, name: str, media_type: str, bytes: [u8]) -> fragment.bridge.runtime.LocalFile needs { bridge.All } {
+    base.sure((try files.create_dir_all(dir)), "its directory")
+    let path = paths.join(dir, name)
+    base.sure((try files.write(path, bytes)), "written")
+    fragment.bridge.runtime.LocalFile { path, media_type: media_type.clone(), name: name.clone(), size: bytes.len(), pin: fragment.bridge.runtime.Kept { v0: .None } }
+}
+
+/// One file's reply (a PDF named `name`), handed to the manager: its
+/// copy's path.
+fn reply_one(mut m: Manager, src: str, name: str) -> str needs { bridge.All } {
+    let out = paths.join(m.slots[0].dir, OUT_DIR)
+    let (copies, kept) = outgoing(out, [reply_file(src, name, "application/pdf", b"%PDF")])
+    if !kept.is_empty() {
+        base.broken<()>("kept: ${kept[0]}")
+    }
+    let path = copies[0].path.clone()
+    m.on(Msg.Reply { agent: JUNIPER.clone(), text: "", files: copies })
+    path
+}
+
+/// The core's answer to the send under `corr`: its item, carrying file `id`.
+fn sent_answer(corr: str, id: i64) -> str {
+    std.json.encode(js.obj([
+        ("corrId", js.of(corr)),
+        ("resp", js.obj([
+            ("type", js.text("newChatItems")),
+            ("chatItems", js.list([js.obj([
+                ("chatInfo", js.obj([("type", js.text("direct")), ("contact", js.obj([("contactId", js.of(3i64))]))])),
+                ("chatItem", js.obj([
+                    ("chatDir", js.obj([("type", js.text("directSnd"))])),
+                    ("content", js.obj([("type", js.text("sndMsgContent")), ("msgContent", js.obj([("type", js.text("file")), ("text", js.text(""))]))])),
+                    ("meta", js.obj([("itemId", js.of(50 + id)), ("itemSharedMsgId", js.of("s$id"))])),
+                    ("file", js.obj([
+                        ("fileId", js.of(id)),
+                        ("fileName", js.text("x")),
+                        ("fileSize", js.of(9i64)),
+                        ("fileStatus", js.obj([("type", js.text("sndStored"))])),
+                    ])),
+                ])),
+            ])])),
+        ])),
+    ]))
+}
+
+/// The core's event: file `id`'s upload ended, sent or not.
+fn upload_ended(id: i64, ok: bool) -> str {
+    std.json.encode(js.obj([
+        ("resp", js.obj([
+            ("type", js.of(if ok { "sndFileCompleteXFTP" } else { "sndFileError" })),
+            ("fileTransferMeta", js.obj([("fileId", js.of(id))])),
+            ("errorMessage", js.text("x")),
+        ])),
+    ]))
+}
+
+/// The texts the core was asked to send, in order.
+fn texts(lines: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in bodies(lines) {
+        if js.at(js.at(b.1, "msgContent"), "type").as_str() == .Some("text") {
+            out.push(base.must(js.at(js.at(b.1, "msgContent"), "text").as_str(), "its text").clone())
+        }
+    }
+    out
+}
+
+/// What the core was asked to send: (corrId, the first message's body).
+fn bodies(lines: [(str, str)]) -> Vec<(str, std.json.Value)> {
+    seq.filter_map(lines, { x =>
+        let said = "/_send @3 json "
+        if x.1.starts_with(said) {
+            let v = base.sure((try std.json.decode<std.json.Value>(base.cut_start(x.1, said))), "a body")
+            .Some((x.0.clone(), base.sure((try v.at(0)), "a message").clone()))
+        } else {
+            .None
+        }
+    })
+}
+
+/// The files the core was asked to send: (corrId, path, kind).
+fn file_sends(lines: [(str, str)]) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for b in bodies(lines) {
+        if js.at(b.1, "filePath").as_str() is .Some(path) {
+            out.push((b.0.clone(), path.clone(), base.must(js.at(js.at(b.1, "msgContent"), "type").as_str(), "a type").clone()))
+        }
+    }
+    out
+}
+
+/// Goal (B, valid and invalid): a reply's files go to its owner's app
+/// after its text, an MP3 as a voice message with its length, a PNG as
+/// an image, anything else as a file, each from a copy of its own under
+/// its own name; one too large, empty or unread stays in the chat,
+/// noted in the text. Each copy is let go once its upload ends: sent,
+/// nothing said; refused or failed, its note sent. An end said again,
+/// or of a send the link does not know, is nothing.
+test "a replys files go and their copies are let go" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-sends-${bridge.unique()}")
+        let (m, sent, posts) = captured(dir, 32)
+        let f = JUNIPER
+        let src = paths.join(dir, "media")
+        let big = reply_file(src, "huge.bin", "application/octet-stream", b"")
+        grown(big.path, FILE_BYTES_MAX + 1)
+        let given = [
+            reply_file(src, "tts_1.mp3", "audio/mpeg", fragment.bridge.simplex.audio.silence_mp3(3)),
+            reply_file(src, "../a pic.png", "image/png", b"\x89PNG not really"),
+            reply_file(src, "report.pdf", "application/pdf; charset=binary", b"%PDF-1.7"),
+            reply_file(src, "empty.txt", "text/plain", b""),
+            big,
+            fragment.bridge.runtime.LocalFile { path: paths.join(src, "gone.ogg"), media_type: "audio/ogg", name: "gone.ogg", size: 3, pin: fragment.bridge.runtime.Kept { v0: .None } },
+        ]
+        let out = paths.join(m.slots[0].dir, OUT_DIR)
+        let (copies, kept) = outgoing(out, given)
+        assert seq.map(copies, { o => o.kind }) == [fragment.bridge.simplex.wire.Kind.Voice { secs: 3 }, fragment.bridge.simplex.wire.Kind.Image, fragment.bridge.simplex.wire.Kind.File]
+        assert kept == ["a file", "a file", "a voice message"] // empty, past the bound, unread: noted by their type
+        let names = seq.map(copies, { o => base.must(paths.file_name(o.path), "a name").clone() })
+        assert names == ["tts_1.mp3", "a pic.png", "report.pdf"] // their own names, made safe
+        for o in copies {
+            assert paths.parent(base.must(paths.parent(o.path), "its folder")) == .Some(out.clone()) && files.exists(o.path) // each a copy in a folder of its own
+        }
+        m.on(Msg.Reply { agent: f.clone(), text: noted("Here you go.", kept), files: copies.clone() })
+        let lines = sent_lines(sent)
+        assert texts(lines) == ["Here you go.\n\n(I sent a file, in our chat.)\n\n(I sent a file, in our chat.)\n\n(I sent a voice message, in our chat.)"] // its text first, what stays noted
+        let sends = file_sends(lines)
+        assert seq.map(sends, { x => (x.1.clone(), x.2.clone()) }) == [(copies[0].path.clone(), "voice"), (copies[1].path.clone(), "image"), (copies[2].path.clone(), "file")]
+        // the voice answered with its file: kept until its upload ends, in the link's file too
+        m.frame(f, 1, sent_answer(sends[0].0, 21))
+        assert base.must(m.slots[0].saved.sending.get(21), "its send").kind == fragment.bridge.simplex.wire.Kind.Voice { secs: 3 }
+        assert base.must(load(m.slots[0].dir, agent()), "its file").sending.contains(21) // written
+        // the image refused: its copy let go, its note sent
+        m.frame(f, 1, std.json.encode(js.obj([
+            ("corrId", js.text(sends[1].0)),
+            ("resp", js.obj([
+                ("type", js.text("chatCmdError")),
+                ("chatError", js.obj([("type", js.text("error")), ("errorType", js.obj([("type", js.text("fileNotFound"))]))])),
+            ])),
+        ])))
+        assert !files.exists(copies[1].path) && texts(sent_lines(sent)) == ["(I sent an image, in our chat.)"]
+        // the file answered, then failed: its copy let go, said so
+        m.frame(f, 1, sent_answer(sends[2].0, 23))
+        m.frame(f, 1, upload_ended(23, false))
+        assert !files.exists(copies[2].path) && texts(sent_lines(sent)) == ["(A file I sent didn't arrive here: it's in our chat.)"]
+        // the voice sent: its copy let go, nothing said; said again, nothing
+        m.frame(f, 1, upload_ended(21, true))
+        assert !files.exists(copies[0].path) && m.slots[0].saved.sending.is_empty() && m.slots[0].sends.is_empty()
+        for again in [upload_ended(21, true), upload_ended(21, false), upload_ended(99, false)] {
+            m.frame(f, 1, again)
+        }
+        assert sent_lines(sent).is_empty() // an end it does not know is nothing
+        assert base.must(load(m.slots[0].dir, agent()), "its file").sending.is_empty()
+        assert base.sure((try files.read_dir(out)), "it").len() == 0 // no copy left
+        over(move m, move sent, move posts)
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// The file at `path`, of `len` bytes from here on.
+fn grown(path: str, len: u64) needs { bridge.All } {
+    let f = base.sure((try files.Open { write: true, ..files.how() }.open(path)), "it")
+    let grew = try f.set_len(len)
+    f.close()
+    base.sure(grew, "its length")
+}
+
+/// Goal (B, bounds): a file goes only while its link can send it (bound,
+/// in step, its core up) and fewer than `SENDING_MAX` are under way;
+/// else its copy is let go and its note goes in its place, held with
+/// the replies while the ratchet synchronizes. One not uploaded within
+/// `SEND_WAIT_MS` is cancelled at the core and said so; an unlink lets
+/// every send go.
+test "a file goes only while it can and never waits for good" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-sends-bound-${bridge.unique()}")
+        let (m, sent, posts) = captured(dir, 64)
+        let f = JUNIPER
+        let out = paths.join(m.slots[0].dir, OUT_DIR)
+        let src = paths.join(dir, "media")
+        // SENDING_MAX under way: the next is noted, its copy let go
+        for i in 0..SENDING_MAX {
+            let _ = reply_one(mut m, src, "$i.pdf")
+        }
+        let sends = file_sends(sent_lines(sent))
+        assert sends.len() == SENDING_MAX
+        for i in 0..sends.len() {
+            m.frame(f, 1, sent_answer(sends[i].0, 100 + i.to_i64()))
+        }
+        let past = reply_one(mut m, src, "past.pdf")
+        assert !files.exists(past) && texts(sent_lines(sent)) == ["(I sent a file, in our chat.)"] // past the bound: noted
+        // given up on past SEND_WAIT_MS: cancelled once, its copy let go, said so
+        m.sends_overdue(clock.now() + os.ms(SEND_WAIT_MS))
+        let lines = sent_lines(sent)
+        assert seq.keep(lines, { x => x.1.starts_with("/fcancel ") }).len() == SENDING_MAX
+        assert texts(lines).len() == SENDING_MAX
+        assert texts(lines).all({ t => t == "(A file I sent didn't arrive here: it's in our chat.)" })
+        assert m.slots[0].saved.sending.is_empty() && base.sure((try files.read_dir(out)), "out").len() == 0
+        // its cancel's answer settles nothing: no receive is given up on
+        m.frame(f, 1, std.json.encode(js.obj([
+            ("corrId", js.text(lines[0].0)),
+            ("resp", js.obj([
+                ("type", js.text("chatCmdError")),
+                ("chatError", js.obj([("type", js.text("error")), ("errorType", js.obj([("type", js.text("fileCancel"))]))])),
+            ])),
+        ])))
+        assert m.slots[0].saved.abandoned.is_empty()
+        // syncing: noted, the note held with the replies
+        m.slots[0].saved.link.syncing = true
+        let held = reply_one(mut m, src, "held.pdf")
+        assert !files.exists(held) && sent_lines(sent).is_empty()
+        assert m.slots[0].saved.link.outbox == ["(I sent a file, in our chat.)"]
+        m.slots[0].saved.link.syncing = false
+        m.slots[0].saved.link.outbox = []
+        // its core down: noted (as a text is, unsent)
+        m.slots[0].up = false
+        let down = reply_one(mut m, src, "down.pdf")
+        assert !files.exists(down) && file_sends(sent_lines(sent)).is_empty()
+        m.slots[0].up = true
+        // an unlink lets every send under way go
+        let going = reply_one(mut m, src, "going.pdf")
+        let corr = file_sends(sent_lines(sent))[0].0.clone()
+        m.frame(f, 1, sent_answer(corr, 300))
+        m.apply(f, fragment.bridge.simplex.link.Input.Unlink)
+        assert !files.exists(going) && m.slots[0].saved.sending.is_empty() && m.slots[0].sends.is_empty()
+        over(move m, move sent, move posts)
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Goal (B, restart): the sends under way are kept across a restart (the
+/// core resumes their uploads) and waited for again from the start;
+/// any other copy (a send asked as the last life ended, never answered)
+/// is let go before anything of this life is sent.
+test "a restart keeps the sends under way and no other copy" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-sends-restart-${bridge.unique()}")
+        let _ = try files.remove_dir_all(dir)
+        let key = agent_key(paths.join(dir, "key"))
+        let m = manager(dir, key, fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" })
+        let f = JUNIPER
+        let adir = m.slots[0].dir.clone()
+        let out = paths.join(adir, OUT_DIR)
+        for (folder, name) in [("1-0", "kept.mp3"), ("1-1", "orphan.pdf"), ("2-0", "orphan.png")] {
+            base.sure((try files.create_dir_all(paths.join(out, folder))), "a folder")
+            base.sure((try files.write(paths.join(paths.join(out, folder), name), b"x")), "a copy")
+        }
+        base.sure((try files.write(paths.join(out, "stray"), b"x")), "a stray file")
+        let _ = m.slots[0].saved.sending.insert(41, Sending { folder: "1-0", kind: fragment.bridge.simplex.wire.Kind.Voice { secs: 2 } })
+        base.sure((try store(adir, m.slots[0].saved)), "written")
+        // the bridge again: its slot made anew from the link's file
+        forgotten(mut m)
+        m.computer(computer(true, 1, .None), [agent()])
+        assert m.slots[0].saved.sending.keys() == [41i64]
+        assert m.slots[0].sends.contains(41) // waited for again
+        let left = seq.map(base.sure((try files.read_dir(out)), "out"), { e => e.name.clone() })
+        assert left == ["1-0"] // the send under way's copy alone
+        // its upload ends in this life: let go
+        m.slots[0].put_core(Core { pid: 0, writer: chan.Queue.new<str>(4), room: 4, exited: chan.Watch.new(false), planned: false })
+        m.slots[0].epoch = 1
+        m.frame(f, 1, upload_ended(41, true))
+        assert !files.exists(paths.join(out, "1-0")) && m.slots[0].saved.sending.is_empty()
+        m.free()
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Goal: a file's name is its own, made safe for a path and its
+/// receiver's eyes; a note is short and true.
+test "a files name and its notes" {
+    provide { bridge.Host } {
+        assert file_name("tts_20261026.mp3") == "tts_20261026.mp3"
+        assert file_name("../../etc/passwd") == "etcpasswd"
+        assert file_name("...") == "file"
+        assert file_name(".hidden.txt") == "hidden.txt"
+        assert file_name("a\u{0}b/c\nd.pdf") == "abcd.pdf"
+        assert file_name(std.text.repeat("é", 200)).len() == 100
+        assert file_kind("audio/mpeg", fragment.bridge.simplex.audio.silence_mp3(4)) == fragment.bridge.simplex.wire.Kind.Voice { secs: 4 }
+        assert file_kind("audio/mpeg", b"not an mp3") == fragment.bridge.simplex.wire.Kind.File // audio whose length does not read goes as a file
+        assert file_kind("audio/ogg", b"OggS") == fragment.bridge.simplex.wire.Kind.File // SimpleX's apps play no Ogg voice
+        assert file_kind("IMAGE/JPEG", b"x") == fragment.bridge.simplex.wire.Kind.Image
+        assert file_kind("image/webp", b"x") == fragment.bridge.simplex.wire.Kind.File
+        assert noted("", []) == ""
+        assert noted("hi  \n", ["an image"]) == "hi\n\n(I sent an image, in our chat.)"
+        assert unsent_note("a voice message") == "(A voice message I sent didn't arrive here: it's in our chat.)"
+        let outside = paths.join(os.temp_dir(), "simplex-letgo-${bridge.unique()}")
+        base.sure((try files.create_dir_all(paths.join(outside, "keep"))), "on disk")
+        base.sure((try files.create_dir_all(paths.join(paths.join(outside, "link"), OUT_DIR))), "on disk")
+        let_go(paths.join(paths.join(outside, "keep"), "x"))
+        for folder in ["..", "../../keep", ".", ""] {
+            remove_copy(paths.join(outside, "link"), folder)
+        }
+        assert files.exists(paths.join(outside, "keep")) && files.exists(paths.join(paths.join(outside, "link"), OUT_DIR)) // only a folder in an out directory is ever let go
+        let _ = try files.remove_dir_all(outside)
+    }
+}
+
+/// Goal (Alex's review of #610): a file's cancel is kept until its core
+/// takes it: with no core, with its writer full, after an answer that
+/// says to try again, and across a restart, it is asked again (never
+/// twice at once), and an answer that settles it ends the asking; its
+/// message is posted with its note once, whatever the asking.
+test "a cancel is kept until the core takes it" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-cancel-${bridge.unique()}")
+        let (m, sent, posts) = captured(dir, 1)
+        let f = JUNIPER
+        let t = clock.now()
+        let retry = os.ms(CANCEL_RETRY_MS + 1)
+        // given up on while its core is down (a hold): kept, not sent
+        m.forward(f, voice(7, .None))
+        let _ = sent_lines(sent)
+        let core = base.must(move std.mem.replace(mut m.slots[0].core, .None), "its core")
+        m.slots[0].up = false
+        t = all_overdue(t)
+        m.files_overdue(t)
+        let p = took(posts)
+        assert p.inbound.item == 7 && p.note.is_some() // its note, once
+        assert m.slots[0].saved.abandoned.get(7) == .Some(Abandoned.Cancelling)
+        // its core back, its writer full: not sent, still kept
+        base.sure(core.writer.try_send("filler"), "fills the writer")
+        m.slots[0].put_core(move core)
+        m.slots[0].up = true
+        m.files_overdue(t)
+        assert sent.try_recv().ok() == .Some("filler") // nothing but the filler
+        assert m.slots[0].saved.abandoned.get(7) == .Some(Abandoned.Cancelling)
+        // asked again past its pace; the core says to try again
+        t += retry
+        m.files_overdue(t)
+        let asked = sent_lines(sent)
+        assert only_lines(asked) == ["/fcancel 7"]
+        m.files_overdue(t + retry)
+        assert sent_lines(sent).is_empty() // never asked twice while one is unanswered
+        let again = "{\"corrId\":\"${asked[0].0}\",\"resp\":{\"type\":\"chatCmdError\",\"chatError\":{\"type\":\"errorAgent\",\"agentError\":{\"type\":\"BROKER\",\"brokerErr\":{\"type\":\"NETWORK\"}}}}}"
+        m.frame(f, 1, again)
+        assert m.slots[0].saved.abandoned.get(7) == .Some(Abandoned.Cancelling) // an agent's failure is tried again
+        // a restart reads it back, and asks it again once its core runs
+        let saved = base.must(load(m.slots[0].dir, agent()), "its file")
+        assert saved.abandoned.get(7) == .Some(Abandoned.Cancelling) // kept across a restart
+        t += retry
+        m.files_overdue(t)
+        let asked = sent_lines(sent)
+        assert only_lines(asked) == ["/fcancel 7"]
+        // an answer that settles it: asked no more
+        let done = "{\"corrId\":\"${asked[0].0}\",\"resp\":{\"type\":\"chatCmdError\",\"chatError\":{\"type\":\"errorStore\",\"storeError\":{\"type\":\"fileNotFound\",\"fileId\":7}}}}"
+        m.frame(f, 1, done)
+        assert m.slots[0].saved.abandoned.get(7) == .Some(Abandoned.Settled)
+        m.files_overdue(t + retry * 3)
+        assert sent_lines(sent).is_empty() // settled: asked no more
+        assert posts.try_recv().is_err() // its note was posted once, whatever the asking
+        over(move m, move sent, move posts)
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Goal (Alex's review of #612): no cancel still to be taken is ever let
+/// go of. With every kept file's cancel unsettled (the core failing each
+/// one), a new file is not received at all (nothing asked of the core,
+/// its message posted with its note), the oldest cancel stays in its
+/// link's file across a restart and is asked again, and a late
+/// completion of it is deleted, which settles it and lets a new file in.
+test "no unsettled cancel is let go" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-unsettled-${bridge.unique()}")
+        let (m, sent, posts) = captured(dir, 4 * ABANDONED_MAX)
+        let f = JUNIPER
+        let retry = os.ms(CANCEL_RETRY_MS + 1)
+        // every kept file given up on, in batches of what may wait, each cancel failing
+        let t = given_up(mut m, sent, ABANDONED_MAX.to_i64())
+        let unsettled = seq.keep(m.slots[0].saved.abandoned.values(), { a => a == Abandoned.Cancelling }).len()
+        assert unsettled == ABANDONED_MAX // every cancel kept, none settled
+        while posts.try_recv().is_ok() {}
+        // one more: not received, posted with its note at once, nothing let go
+        m.forward(f, voice(1_000, .None))
+        assert sent_lines(sent).is_empty() // nothing asked of the core for it
+        let p = took(posts)
+        assert p.inbound.item == 1_000 && p.note.is_some() && p.file.is_none()
+        assert m.slots[0].files.is_empty() && !m.slots[0].saved.abandoned.contains(1_000)
+        assert m.slots[0].saved.abandoned.get(1) == .Some(Abandoned.Cancelling) // the oldest still kept
+        // a restart reads them all back, the oldest among them, and asks it again
+        let saved = base.must(load(m.slots[0].dir, agent()), "its file")
+        assert saved.abandoned.len() == ABANDONED_MAX && saved.abandoned.get(1) == .Some(Abandoned.Cancelling)
+        t += retry
+        m.files_overdue(t)
+        let asked = only_lines(sent_lines(sent))
+        assert asked.contains("/fcancel 1") && asked.len() == ABANDONED_MAX // every unsettled cancel asked again, the oldest too: {}
+        // the oldest arrives anyway: deleted, settled, and a new file is let in
+        let late = paths.join(paths.join(m.slots[0].dir, "files"), "voice_1.m4a")
+        base.sure((try files.write(late, b"late")), "written")
+        m.file_event(f, fragment.bridge.simplex.wire.Resp.FileDone { file: 1, path: "voice_1.m4a" })
+        assert !files.exists(late) // its late file deleted
+        assert m.slots[0].saved.abandoned.get(1) == .Some(Abandoned.Settled)
+        m.forward(f, voice(1_001, .None))
+        assert only_lines(sent_lines(sent)) == ["/freceive 1001"] // room again: it is received
+        over(move m, move sent, move posts)
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Goal (Alex's review of #612): a receive asked before a restart keeps
+/// its place after it. With the link one short of its bound (63 cancels
+/// unsettled) and one receive under way, then a restart (the core
+/// resumes it from its own database; the bridge's waits are gone), the
+/// receive is waited for again and carried, whichever comes first: a
+/// newer message's file (held back: its note) or the older message's
+/// catch-up.
+test "a receive asked before a restart keeps its place" {
+    provide { bridge.Host } {
+        for live_first in [true, false] {
+            let dir = paths.join(os.temp_dir(), "simplex-resumed-${bridge.unique()}-$live_first")
+            let (m, sent, posts) = captured(dir, 4 * ABANDONED_MAX)
+            let f = JUNIPER
+            // 63 cancels unsettled
+            let _ = given_up(mut m, sent, ABANDONED_MAX.to_i64() - 1)
+            // one receive under way: the last place
+            m.forward(f, voice(65, .None))
+            assert only_lines(sent_lines(sent)).any({ l => l == "/freceive 65" })
+            while posts.try_recv().is_ok() {}
+            // a restart: its waits gone, its link's file read back
+            m.slots[0].files = sorted.Map.new()
+            m.slots[0].pending = sorted.Map.new()
+            m.slots[0].saved = base.must(load(m.slots[0].dir, agent()), "its file")
+            assert m.slots[0].saved.receiving.contains(65) // the receive under way, kept
+            let order: [i64; 2] = if live_first { [66, 65] } else { [65, 66] }
+            for item in order {
+                m.forward(f, voice(item, .None))
+            }
+            assert only_lines(sent_lines(sent)) == ["/freceive 65"] // live first {live_first}: 65 waited for again, 66 not received
+            let p = took(posts)
+            assert p.inbound.item == 66 && p.note.is_some() && p.file.is_none() // live first {live_first}: the newer file held back, with its note
+            assert m.slots[0].files.contains(65) // 65 waited for
+            // the resumed receive completes: carried, its place let go
+            let whole = paths.join(paths.join(m.slots[0].dir, "files"), "voice_65.m4a")
+            base.sure((try files.write(whole, b"resumed")), "written")
+            m.file_event(f, fragment.bridge.simplex.wire.Resp.FileDone { file: 65, path: "voice_65.m4a" })
+            let p = took(posts)
+            assert p.inbound.item == 65 && p.file.is_some() && p.note.is_none() // live first {live_first}: carried with its file
+            assert files.exists(whole) // and kept for its post
+            assert base.must(load(m.slots[0].dir, agent()), "its file").receiving.is_empty() // its place let go
+            over(move m, move sent, move posts)
+            let _ = try files.remove_dir_all(dir)
+        }
+    }
+}
+
+/// Goal (Alex's review of d9345ddc): the reservations kept are what
+/// was written. A receive whose reservation could not be written is not
+/// asked of the core (its message posted with its note), and the same
+/// file asked again once the disk takes it is reserved and received; a
+/// file given up on leaves receiving in the same write, and one an older
+/// write left in both is read back as given up on alone, holding no
+/// place.
+test "the reservations kept are what was written" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-durable-${bridge.unique()}")
+        let (m, sent, posts) = captured(dir, 16)
+        let f = JUNIPER
+        let link_dir = m.slots[0].dir.clone()
+        // the disk refuses: nothing asked, its note posted, nothing reserved
+        let blocker = paths.join(link_dir, "$LINK_FILE.tmp")
+        base.sure((try files.create_dir_all(blocker)), "on disk")
+        m.forward(f, voice(5, .None))
+        assert sent_lines(sent).is_empty() // no receive without its reservation written
+        assert (posts.try_recv() is .Ok(p) && p.inbound.item == 5 && p.note.is_some() && p.file.is_none())
+        assert m.slots[0].saved.receiving.is_empty() && m.slots[0].files.is_empty() // nothing held in memory either
+        // the disk takes it again: the same file, asked again, is reserved and received
+        base.sure((try files.remove_dir_all(blocker)), "on disk")
+        m.forward(f, voice(5, .None))
+        assert only_lines(sent_lines(sent)) == ["/freceive 5"]
+        assert base.must(load(link_dir, agent()), "its file").receiving.contains(5) // written
+        // given up on: out of receiving in the same write
+        m.files_overdue(clock.now() + os.ms(FILE_WAIT_MS + 1_000))
+        let saved = base.must(load(link_dir, agent()), "its file")
+        assert saved.abandoned.contains(5) && !saved.receiving.contains(5)
+        // an older write's overlap is read back as given up on alone
+        let both = saved.clone()
+        both.receiving.insert(5)
+        base.sure((try store(link_dir, both)), "on disk")
+        let read = base.must(load(link_dir, agent()), "its file")
+        assert read.abandoned.contains(5) && read.receiving.is_empty() // no place held by one given up on
+        over(move m, move sent, move posts)
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Goal (Alex's review of 880ef4b2): a reservation released while the
+/// disk refuses is released for good. Through each way a receive ends
+/// (its file done, its file failed, a catch-up finding it received), the
+/// release stays done, and the link's next write (here, its delivered
+/// mark's, as its post is acknowledged) carries it: read back after a
+/// restart, no reservation is left without a transfer.
+test "a release the disk refused is released for good" {
+    provide { bridge.Host } {
+        for case in ["done", "failed", "caught up"] {
+            let dir = paths.join(os.temp_dir(), "simplex-release-${bridge.unique()}-${case.replace(" ", "-")}")
+            let (m, sent, posts) = captured(dir, 16)
+            let f = JUNIPER
+            let link_dir = m.slots[0].dir.clone()
+            m.slots[0].outstanding.insert(7)
+            m.forward(f, voice(7, .None))
+            assert base.must(load(link_dir, agent()), "its file").receiving.contains(7)
+            let _ = sent_lines(sent)
+            // the disk refuses as the receive ends
+            let blocker = paths.join(link_dir, "$LINK_FILE.tmp")
+            base.sure((try files.create_dir_all(blocker)), "on disk")
+            match case {
+                "done" => m.file_event(f, fragment.bridge.simplex.wire.Resp.FileDone { file: 7, path: "voice_7.m4a" }),
+                "failed" => m.file_event(f, fragment.bridge.simplex.wire.Resp.FileFailed { file: 7 }),
+                _ => {
+                    m.slots[0].files.clear()
+                    m.forward(f, voice(7, .Some("voice_7.m4a")))
+                }
+            }
+            assert (posts.try_recv() is .Ok(p) && p.inbound.item == 7) // {case}: posted
+            assert !m.slots[0].saved.receiving.contains(7) // {case}: released in memory
+            // the disk takes writes again: its post acknowledged, its mark written
+            base.sure((try files.remove_dir_all(blocker)), "on disk")
+            m.delivered(f, 7, true)
+            let read = base.must(load(link_dir, agent()), "its file")
+            assert read.link.delivered == 7 // {case}: its mark written
+            assert read.receiving.is_empty() // {case}: and its release with it: no stale reservation after a restart
+            over(move m, move sent, move posts)
+            let _ = try files.remove_dir_all(dir)
+        }
+    }
+}

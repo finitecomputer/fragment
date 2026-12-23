@@ -1,0 +1,432 @@
+/// Orgs and seats (docs/billing.md; docs/cloudflare-v1.md, decisions 51 to
+/// 53): the rules the registry keeps them by, host-tested. An org is who
+/// pays; its people are admins, seats' holders, or both, each a person or
+/// an email a seat waits on. A seat is comped (an operator's, outside
+/// Stripe) or paid (counted on the org's subscription, whose status is
+/// Stripe's). The registry is the one writer of a seat holder's plan: it
+/// tells their ledger and their computer what `desired` says.
+namespace fragment.core.org
+
+/// Seats one org holds (pending ones included).
+pub const SEATS_PER_ORG_MAX: u64 = 200
+/// Admins one org has (pending ones included); it keeps at least one.
+pub const ADMINS_PER_ORG_MAX: u64 = 10
+/// Orgs that may offer one email a seat or an admin's place at once (it
+/// accepts one, or declines them).
+pub const OFFERS_PER_EMAIL_MAX: u64 = 10
+/// Offers one org has mailed in a day (UTC), at most: each offer is a mail
+/// to an address its admin typed, so this bounds what an org sends.
+pub const OFFER_MAILS_PER_ORG_DAILY_MAX: u64 = 50
+/// An org's name: an org of one is named by its email, so as long as one.
+pub const ORG_NAME_MAX_BYTES: u64 = 320
+/// People whose plans one run of the registry's alarm pushes.
+pub const SYNC_BATCH: u32 = 20
+/// How soon a push that failed is tried again.
+pub const SYNC_RETRY_MS: i64 = 10_000
+
+/// A subscription's status, as Stripe names it.
+@derive(Copy, Eq)
+pub enum Status {
+    Trialing,
+    Active,
+    PastDue,
+    Canceled,
+    Unpaid,
+    Incomplete,
+    IncompleteExpired,
+    Paused,
+}
+
+pub fn Status.parse(s: str) -> Option<Status> {
+    .Some(match s {
+        "trialing" => Status.Trialing,
+        "active" => Status.Active,
+        "past_due" => Status.PastDue,
+        "canceled" => Status.Canceled,
+        "unpaid" => Status.Unpaid,
+        "incomplete" => Status.Incomplete,
+        "incomplete_expired" => Status.IncompleteExpired,
+        "paused" => Status.Paused,
+        _ => return .None,
+    })
+}
+
+pub fn Status.as_str(move me: Status) -> str {
+    match me {
+        .Trialing => "trialing",
+        .Active => "active",
+        .PastDue => "past_due",
+        .Canceled => "canceled",
+        .Unpaid => "unpaid",
+        .Incomplete => "incomplete",
+        .IncompleteExpired => "incomplete_expired",
+        .Paused => "paused",
+    }
+}
+
+/// Decision 53: trialing, active and past due are good (Stripe's
+/// retries are the grace); anything else lapses the org's paid seats,
+/// whichever last step (cancel, or mark unpaid) the account's retry
+/// settings take.
+pub fn Status.is_good(move me: Status) -> bool {
+    (me is .Trialing | .Active | .PastDue)
+}
+
+/// Stripe will never bill it again: `canceled` and
+/// `incomplete_expired` are final. Any other may still charge a card
+/// (an `unpaid` one whose invoice is paid comes back), so an org that
+/// ends cancels it.
+pub fn Status.is_ended(move me: Status) -> bool {
+    (me is .Canceled | .IncompleteExpired)
+}
+
+/// A person's place in their org, as they go from it (leaving, stepping
+/// down, accepting another org's offer, or wiped): what the registry counts
+/// of its rows. Offers are no one yet: only people count.
+@derive(Copy, Eq)
+pub struct Place {
+    /// They admin it.
+    pub admin: bool,
+    /// They hold a seat in it.
+    pub seat: bool,
+    /// Its admins who said yes (people, not offers), them included.
+    pub admins: u64,
+    /// Its other people (members who said yes); offers waiting are not.
+    pub others: u64,
+    /// They pay for it (their Checkout made its subscription) and that has
+    /// not ended: their card may still be charged (one set to cancel at its
+    /// period's end may be renewed, so it counts).
+    pub pays: bool,
+}
+
+/// How a person goes, by their own yes (or, stepping down, another
+/// admin's removal of their admin's place).
+@derive(Copy, Eq)
+pub enum Departure {
+    /// A seat's holder leaves the org (`POST /api/seat/leave`).
+    Leave,
+    /// An admin stops being one (`DELETE /api/org/admins/{id}`).
+    StepDown,
+    /// They accept another org's offer.
+    Move,
+}
+
+/// What their going does to their row.
+@derive(Copy, Eq)
+pub enum Change {
+    /// Their row goes; the org stays, its seats' count pushed.
+    Delete,
+    /// They stay, holding their seat, no longer its admin.
+    Unadmin,
+    /// No one else is in it: it ends with them, every row of it (its
+    /// offers withdrawn) going, and with no paid seat left its
+    /// subscription is canceled.
+    EndOrg,
+}
+
+/// Why a person may not go (the review of #367, as Alex put it and Paul
+/// approved, 2026-10-18: a payer's going is refused, never a cancel).
+@derive(Copy, Eq)
+pub enum Stuck {
+    /// Their card pays for the org, and its subscription has not ended:
+    /// they cancel it first, or an operator hands its billing to someone
+    /// else by hand (docs/billing.md, "Who pays").
+    Pays,
+    /// They are the last admin of an org other people are in: no one would
+    /// manage it.
+    LastAdmin,
+    /// An admin leaves only by stepping down first.
+    Admin,
+}
+
+pub fn Stuck.message(move me: Stuck, org: str) -> str {
+    match me {
+        .Pays => "you pay for $org: cancel its subscription in Payment and invoices first (until it has ended you stay), or ask an operator to hand its billing to someone else",
+        .LastAdmin => "you are the last admin of $org: make someone else its admin first",
+        .Admin => "you admin $org: step down as its admin first, then leave",
+    }
+}
+
+/// The one rule for a person's going from their org: whoever pays for it
+/// stays while its subscription lives, however they would go; the last
+/// admin of other people stays; an admin leaves by stepping down first.
+/// Otherwise: a leave deletes their row; a step-down keeps their seat, or
+/// deletes a row with none; a move deletes their row, or, alone there
+/// (offers aside), ends the org.
+pub fn departing(p: Place, how: Departure) -> Change fails { Stuck } {
+    assert !p.admin || p.admins >= 1 // an admin is counted among its admins
+    if p.pays {
+        fail Stuck.Pays
+    }
+    let change = match how {
+        .Leave if p.admin => fail Stuck.Admin,
+        .Leave => Change.Delete,
+        .StepDown => {
+            assert p.admin // only an admin steps down
+            if p.admins == 1 {
+                fail Stuck.LastAdmin
+            }
+            if p.seat { Change.Unadmin } else { Change.Delete }
+        }
+        .Move if p.others == 0 => Change.EndOrg,
+        .Move if p.admin && p.admins == 1 => fail Stuck.LastAdmin,
+        .Move => Change.Delete,
+    }
+    assert change != Change.EndOrg || p.others == 0 // only an org no one else is in ends
+    change
+}
+
+/// What a wipe of a person does to their org: never refused. It ends when
+/// no one else is in it or they are its last admin (everyone else's seat
+/// there lapses: no one is left to manage or pay for it); its subscription
+/// is canceled when it ends or their card pays for it, so a wiped person's
+/// card is charged nothing more.
+@derive(Copy, Eq)
+pub struct Wiped {
+    pub ends: bool,
+    pub cancels: bool,
+}
+
+pub fn wiped(p: Place) -> Wiped {
+    assert !p.admin || p.admins >= 1 // an admin is counted among its admins
+    let ends = p.others == 0 || (p.admin && p.admins == 1)
+    let w = Wiped { ends, cancels: ends || p.pays }
+    assert !w.ends || w.cancels // an org that ends bills nothing more
+    w
+}
+
+/// How a paid seat would come to someone in an org (`seating`).
+@derive(Copy, Eq)
+pub enum Seating {
+    /// An admin asks for a seat that is already as asked (held, or offered
+    /// the same): answered as it is, nothing written or billed.
+    Again,
+    /// An admin offers a new paid seat, or gives one to a member who holds
+    /// none: one more seat on the subscription.
+    Add,
+    /// Someone accepts a paid seat offered to them: from then they hold it,
+    /// and their ledger is granted its included credit.
+    Accept,
+}
+
+/// Why an org takes no further paid seat now.
+@derive(Copy, Eq)
+pub enum Unseated {
+    /// Its subscription is not in good standing, or it has none: it buys
+    /// again first.
+    NotPaying,
+    /// Its subscription is a trial, which is for a seat of one.
+    TrialSeatOfOne,
+}
+
+/// Whether an org whose subscription is `status` (`None`: it has none)
+/// takes a paid seat `how`. A trial is for a seat of one (docs/billing.md,
+/// "Trials": "One trial per person ever, for a seat of one"; team trials
+/// are not in v1), so while it runs no seat is added and no offer is
+/// accepted, an offer made before it (or before this rule) included: an
+/// accept is when a ledger is granted a seat's included credit, so it waits
+/// until the org pays, and the offer stays to be accepted then (its admin
+/// may withdraw it). What exists is answered as it is. `past_due` is good
+/// here as everywhere (decision 53).
+pub fn seating(status: Option<Status>, how: Seating) fails { Unseated } {
+    if !paying(status) {
+        fail Unseated.NotPaying
+    }
+    match (status, how) {
+        (.Some(.Trialing), .Add | .Accept) => fail Unseated.TrialSeatOfOne,
+        _ => {},
+    }
+}
+
+/// Whether an org's subscription, where it has one, is in good standing.
+priv fn paying(status: Option<Status>) -> bool {
+    match status {
+        .Some(s) => s.is_good(),
+        .None => false,
+    }
+}
+
+/// A seat its holder holds, as the registry reads it.
+@derive(Copy, Eq)
+pub struct Held {
+    pub kind: fragment.proto.org.SeatKind,
+    pub comped: bool,
+    /// The org's subscription's status (`None`: it has none).
+    pub status: Option<Status>,
+    /// Their choice to let a `seat_always_on` computer sleep.
+    pub sleeps: bool,
+}
+
+/// A comped seat is always good; a paid one, while its org's
+/// subscription is.
+pub fn Held.good(me: Held) -> bool {
+    me.comped || paying(me.status)
+}
+
+/// What a person's ledger and computer are told.
+@derive(Copy, Eq)
+pub struct Desired {
+    /// Their plan, while they hold a seat (`None`: left as it is).
+    pub plan: Option<fragment.proto.ledger.Plan>,
+    pub seat: fragment.proto.ledger.SeatState,
+    pub always_on: bool,
+}
+
+/// What holding `held` (or no seat) means for a person: their seat's plan,
+/// active while it is good and canceled when it lapses or goes (decision
+/// 53: today's `canceled`, the plan kept); a `seat_always_on` computer
+/// awake while it is good, unless they let it sleep (decision 57).
+pub fn desired(held: Option<Held>) -> Desired {
+    match held {
+        .None => Desired { plan: .None, seat: fragment.proto.ledger.SeatState.Canceled, always_on: false },
+        .Some(h) => {
+            let good = h.good()
+            Desired {
+                plan: .Some(h.kind.plan()),
+                seat: if good { fragment.proto.ledger.SeatState.Active } else { fragment.proto.ledger.SeatState.Canceled },
+                always_on: good && h.kind == fragment.proto.org.SeatKind.SeatAlwaysOn && !h.sleeps,
+            }
+        }
+    }
+}
+
+/// The next push's place in a ledger's seat order (`SetSeat::seq`): later
+/// than the last, and never behind the clock in ms (the order any other
+/// writer's `seq` was given in).
+pub fn next_seq(now_ms: i64, last: u64) -> u64 {
+    let now = base.must(nums.to_u64(std.num.max(now_ms, 0)), "a non-negative i64 fits a u64")
+    std.num.max(now, last.saturating_add(1))
+}
+
+/// An org's name as kept: trimmed, 1 to `ORG_NAME_MAX_BYTES` bytes, no
+/// control characters.
+pub fn org_name(raw: str) -> Option<str> {
+    let name = base.trimmed(raw)
+    (if (!name.is_empty() && name.len() <= ORG_NAME_MAX_BYTES && !base.any_char(name, base.is_control)) { .Some("$name") } else { .None })
+}
+
+/// An org's id: `org-` and 16 lowercase hex.
+pub fn valid_org_id(id: str) -> bool {
+    id.starts_with("org-") && hex16(id[4..])
+}
+
+/// A member row's id (a seat, an admin, or both): `mem-` and 16 lowercase hex.
+pub fn valid_member_id(id: str) -> bool {
+    id.starts_with("mem-") && hex16(id[4..])
+}
+
+priv fn hex16(s: str) -> bool {
+    s.len() == 16 && base.bytes(s).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// A search as a SQL LIKE prefix (`ESCAPE '\'`): trimmed, lower case,
+/// its wildcards escaped.
+pub fn like_prefix(q: str) -> str {
+    let p = ""
+    for c in std.text.ascii_lower_str(base.trimmed(q)).chars() {
+        if (c is '%' | '_' | '\\') {
+            p.push("\\")
+        }
+        p.push_char(c)
+    }
+    p.push("%")
+    p
+}
+
+// ------------------------------------------------------------- trials
+
+/// A trial code's alphabet: base32 without O, I, 0 and 1, so a code read
+/// aloud or typed from paper is never ambiguous (finite-mono's).
+pub const TRIAL_ALPHABET: [u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+/// A trial's days, and a code's places (decision 56).
+pub const TRIAL_DAYS_MAX: u32 = 30
+pub const TRIAL_CAPACITY_MAX: u64 = 10_000
+/// A code's name, as operators read it.
+pub const TRIAL_NAME_MAX_BYTES: u64 = 120
+/// Codes a fleet keeps (each with its uses).
+pub const TRIAL_CODES_MAX: u64 = 1_000
+
+/// A code as typed: its letters and digits, upper case, spaces and dashes
+/// dropped; 8 to 64 of them, all of the alphabet's.
+pub fn trial_code(raw: str) -> Option<str> {
+    let code = std.text.ascii_upper_str(base.keep_chars(raw, { c => !std.text.is_whitespace(c) && c != '-' }))
+    if code.len() < 8 || code.len() > 64 {
+        return .None
+    }
+    (if base.bytes(code).all({ b => seq.has(TRIAL_ALPHABET, b) }) { .Some(code) } else { .None })
+}
+
+/// A new code from 10 random bytes: 16 of the alphabet's characters (80
+/// bits), as `XXXX-XXXX-XXXX-XXXX`.
+pub fn new_trial_code(random: [u8; 10]) -> str {
+    let chars: Vec<u8> = []
+    for i in 0u64..16 {
+        // five bits from bit 5i on, the highest first: within two bytes
+        let at = 5 * i
+        let two = random[at / 8].to_u64() << 8 | (if at / 8 < 9 { random[at / 8 + 1].to_u64() } else { 0 })
+        chars.push(TRIAL_ALPHABET[(two >> (11 - at % 8)) & 31])
+    }
+    std.text.join(seq.chunks(chars, 4).map({ c => std.text.from_utf8_lossy(c) }), "-")
+}
+
+/// A code as it is shown: in groups of four.
+pub fn shown_trial_code(code: str) -> str {
+    std.text.join(seq.chunks(base.bytes(code), 4).map({ c => std.text.from_utf8_lossy(c) }), "-")
+}
+
+/// Whether a code has a place: its uses that bought a subscription, and
+/// its Checkouts still open, are fewer than its capacity. A Checkout never
+/// completed frees its place when it expires, with nothing to clean up.
+pub fn trial_has_place(capacity: u64, subscribed: u64, open: u64) -> bool {
+    subscribed.saturating_add(open) < capacity
+}
+
+/// The fewest places an operator may lower a code to: those taken, and
+/// one at least. Nothing taken is given back, so a code lowered to its
+/// floor is full.
+pub fn trial_capacity_floor(subscribed: u64, open: u64) -> u64 {
+    std.num.max(subscribed.saturating_add(open), 1)
+}
+
+/// The most Checkouts a person's held trial place names
+/// (`trial_uses.attempts`); past it the oldest give way to `HOLD_KEPT`.
+pub const TRIAL_HOLD_ATTEMPTS_MAX: u64 = 16
+/// An attempt that never gives the place back: one from before attempts
+/// were named, or one the bound let go of. The place is then held until
+/// its expiry, as every Checkout's was.
+pub const HOLD_KEPT: str = "kept"
+
+/// The Checkouts holding a person's trial place once `attempt` takes it:
+/// added to those of their open hold of the same code (`open`), or alone.
+/// Each is one Checkout under way or made; none is ever taken out but by
+/// its own failure (`hold_released`), so the place goes only once every
+/// one of them failed, and one made, or still under way, keeps it.
+pub fn hold_taken(move open: Option<Vec<str>>, attempt: str) -> Vec<str> {
+    assert !attempt.is_empty() && attempt != HOLD_KEPT // an attempt is named, and not as the kept one
+    let ids = open ?? []
+    ids.push("$attempt")
+    if ids.len() > TRIAL_HOLD_ATTEMPTS_MAX {
+        // the oldest give way to one that never leaves: the place is never
+        // given back early for them
+        let from = ids.len() - (TRIAL_HOLD_ATTEMPTS_MAX - 1)
+        let kept: Vec<str> = ["$HOLD_KEPT"]
+        for i in ids[from..] {
+            kept.push(i.clone())
+        }
+        ids = kept
+    }
+    assert ids.len() <= TRIAL_HOLD_ATTEMPTS_MAX
+    ids
+}
+
+/// What a Checkout that never was (`attempt`) leaves of a held place's
+/// attempts (`ids`): `None` when it holds no part of it (released already,
+/// or it is another hold's); else the attempts left, none meaning the place
+/// goes.
+pub fn hold_released(ids: [str], attempt: str) -> Option<Vec<str>> {
+    if attempt == HOLD_KEPT || !ids.any({ i => i == attempt }) {
+        return .None
+    }
+    .Some(seq.keep(ids, { i => i != attempt }))
+}
+

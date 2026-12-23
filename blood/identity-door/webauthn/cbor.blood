@@ -1,0 +1,236 @@
+/// CBOR (RFC 8949), as much of it as a passkey's answer has: read whole,
+/// with the bounds and the leniencies of the crate the Rust door reads it
+/// with (`serde_cbor_2` 0.13), so what that refuses is refused here. An
+/// answer comes from a stranger: nothing is allocated for a length before
+/// its bytes are there, and nesting is bounded.
+namespace fragment.identity_door.webauthn
+
+/// Containers and tags inside one another, at most.
+priv const CBOR_DEPTH_MAX: u64 = 127
+
+/// A value. A tag is dropped and what it marks is kept; `undefined` is null.
+@derive(Eq)
+pub enum Cbor {
+    /// `n`, or `-1 - n` when it is `below` zero.
+    Int { below: bool, n: u64 },
+    Bytes(Vec<u8>),
+    Text(str),
+    List(Vec<Cbor>),
+    /// Its pairs as they came: of a key given twice the last is the one
+    /// (`Cbor.get`).
+    Map(Vec<CborPair>),
+    Bool(bool),
+    Null,
+    /// A number no passkey's answer has a use for.
+    Float { bits: u64 },
+}
+
+@derive(Eq)
+pub struct CborPair {
+    pub key: Cbor,
+    pub value: Cbor,
+    /// The first byte of the value as it was written, past any tags: a text
+    /// in pieces, or `undefined`, is told apart by it where that matters.
+    pub head: u8,
+}
+
+/// Not CBOR this reads: malformed, cut short, or nested too deep.
+@derive(Copy, Eq, Show)
+pub struct BadCbor {}
+
+priv struct CborReader {
+    priv bytes: Vec<u8>,
+    priv at: u64,
+}
+
+/// `serde_cbor::from_slice::<Value>`: one value, and nothing after it.
+pub fn cbor(bytes: [u8]) -> Cbor fails { BadCbor } {
+    let (value, used) = cbor_first(bytes)?
+    if used != bytes.len() {
+        fail BadCbor {}
+    }
+    value
+}
+
+/// The value `bytes` begin with, and how many bytes it is.
+pub fn cbor_first(bytes: [u8]) -> (Cbor, u64) fails { BadCbor } {
+    let r = CborReader { bytes: bytes.to_vec(), at: 0 }
+    let value = r.value(0)?
+    (value, r.at)
+}
+
+/// The number `i` as CBOR has it.
+pub fn cbor_int(i: i64) -> Cbor {
+    if i < 0 { Cbor.Int { below: true, n: (-1 - i).to_u64() } } else { Cbor.Int { below: false, n: i.to_u64() } }
+}
+
+/// A map's value for `key`: the last one it gives.
+pub fn Cbor.get(me: Cbor, key: Cbor) -> Option<Cbor> {
+    let .Map(pairs) = me else { return .None }
+    let found: Option<Cbor> = .None
+    for p in pairs {
+        if p.key == key {
+            found = .Some(p.value.clone())
+        }
+    }
+    found
+}
+
+/// Whether serde could hold it on the way to a type that does not say what
+/// it holds (`Content`): every integer in an i64's or a u64's reach.
+pub fn Cbor.fits(me: Cbor) -> bool {
+    match me {
+        .Int { below, n } => !below || n <= std.i64.MAX.to_u64(),
+        .List(xs) => xs.all({ x => x.fits() }),
+        .Map(ps) => ps.all({ p => p.key.fits() && p.value.fits() }),
+        _ => true,
+    }
+}
+
+priv fn CborReader.byte(mut me: CborReader) -> u8 fails { BadCbor } {
+    if me.at >= me.bytes.len() {
+        fail BadCbor {}
+    }
+    let b = me.bytes[me.at]
+    me.at += 1
+    b
+}
+
+/// `n` bytes on: none are copied unless all are there.
+priv fn CborReader.take(mut me: CborReader, n: u64) -> Vec<u8> fails { BadCbor } {
+    if n > me.bytes.len() - me.at {
+        fail BadCbor {}
+    }
+    let out = me.bytes[me.at..me.at + n].to_vec()
+    me.at += n
+    out
+}
+
+/// What a head's low five bits say: a number, or `None` for a length not
+/// given (31).
+priv fn CborReader.argument(mut me: CborReader, low: u8) -> Option<u64> fails { BadCbor } {
+    if low < 24 {
+        return .Some(low.to_u64())
+    }
+    if low == 31 {
+        return .None
+    }
+    if low > 27 {
+        fail BadCbor {}
+    }
+    let n = 0u64
+    for b in me.take(1 << (low - 24).to_u64())? {
+        n = n << 8 | b.to_u64()
+    }
+    .Some(n)
+}
+
+/// A string of bytes or of text, whole or in pieces of its own kind.
+priv fn CborReader.string(mut me: CborReader, major: u8, length: Option<u64>) -> Vec<u8> fails { BadCbor } {
+    if length is .Some(n) {
+        return me.take(n)?
+    }
+    let out: Vec<u8> = []
+    loop {
+        let head = me.byte()?
+        if head == 0xff {
+            return out
+        }
+        if head >> 5 != major {
+            fail BadCbor {}
+        }
+        // a piece has a length: pieces hold no pieces
+        let n = me.argument(head & 31)? ?? fail BadCbor {}
+        let piece = me.take(n)?
+        out.push_bytes(piece)
+    }
+}
+
+/// Whether a list or a map goes on: by its count, or to the byte that ends it.
+priv fn CborReader.more(mut me: CborReader, count: Option<u64>, had: u64) -> bool fails { BadCbor } {
+    match count {
+        .Some(n) => had < n,
+        .None => {
+            if me.at >= me.bytes.len() {
+                fail BadCbor {}
+            }
+            let ends = me.bytes[me.at] == 0xff
+            if ends {
+                me.at += 1
+            }
+            !ends
+        }
+    }
+}
+
+priv fn CborReader.value(mut me: CborReader, depth: u64) -> Cbor fails { BadCbor } {
+    let head = me.byte()?
+    let major = head >> 5
+    let low = head & 31
+    if major == 7 {
+        return me.simple(low)?
+    }
+    let n = me.argument(low)?
+    // numbers and tags have no open length
+    if n.is_none() && (major < 2 || major == 6) {
+        fail BadCbor {}
+    }
+    if major >= 4 && depth >= CBOR_DEPTH_MAX {
+        fail BadCbor {}
+    }
+    match major {
+        0 => Cbor.Int { below: false, n: n ?? 0 },
+        1 => Cbor.Int { below: true, n: n ?? 0 },
+        2 => Cbor.Bytes(me.string(2, n)?),
+        3 => {
+            let bytes = me.string(3, n)?
+            Cbor.Text(std.text.from_utf8_slice(bytes) catch { _ => fail BadCbor {} })
+        }
+        4 => {
+            let items: Vec<Cbor> = []
+            while me.more(n, items.len())? {
+                items.push(me.value(depth + 1)?)
+            }
+            Cbor.List(items)
+        }
+        5 => {
+            let pairs: Vec<CborPair> = []
+            while me.more(n, pairs.len())? {
+                let key = me.value(depth + 1)?
+                let head = me.untagged()
+                pairs.push(CborPair { key, value: me.value(depth + 1)?, head })
+            }
+            Cbor.Map(pairs)
+        }
+        _ => me.value(depth + 1)?,
+    }
+}
+
+/// The byte the next value begins with, past its tags; 0xff, which begins
+/// none, where there is no more.
+priv fn CborReader.untagged(me: CborReader) -> u8 {
+    let at = me.at
+    while at < me.bytes.len() {
+        let b = me.bytes[at]
+        if b >> 5 != 6 {
+            return b
+        }
+        let low = (b & 31).to_u64()
+        at += 1 + (if low >= 24 && low <= 27 { 1u64 << (low - 24) } else { 0 })
+    }
+    0xff
+}
+
+/// False, true, null, undefined and the floating-point numbers.
+priv fn CborReader.simple(mut me: CborReader, low: u8) -> Cbor fails { BadCbor } {
+    match low {
+        20 => Cbor.Bool(false),
+        21 => Cbor.Bool(true),
+        22 => Cbor.Null,
+        23 => Cbor.Null,
+        25 => Cbor.Float { bits: me.argument(low)? ?? 0 },
+        26 => Cbor.Float { bits: me.argument(low)? ?? 0 },
+        27 => Cbor.Float { bits: me.argument(low)? ?? 0 },
+        _ => fail BadCbor {},
+    }
+}

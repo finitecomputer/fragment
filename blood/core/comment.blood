@@ -1,0 +1,149 @@
+/// Comments on a fragment's pages (docs/api.md, Comments; FIN-205): a
+/// member points at an element of an app's page and leaves a note there,
+/// for the people in it and for an agent told to act on it. The platform
+/// keeps them, one store for every app (cell/src/comments.rs), so no app
+/// has to build its own (the doc template's notes, the old annotation
+/// kit, each did).
+///
+/// Here: what a comment may be, checked once for every way one is added
+/// (`check`), and what each use of them asks `permit::decide` for (`READ`,
+/// `WRITE`, `RESOLVE`, `delete`). Who may is `decide`'s alone, and whose a
+/// comment is, `permit::owner_is`.
+namespace fragment.core.comment
+
+/// Reading an app's comments: a member's read, signed in. No share link or
+/// public floor reaches it: a link counts as a viewer only where it is
+/// brought, and the comments' routes never bring it.
+pub const READ: fragment.core.permit.Action = fragment.core.permit.Action.Read(fragment.proto.Role.Viewer)
+/// Adding a comment or a reply: a member's act of their own. An agent's
+/// owner reads through it (`READ`) but never comments through it.
+pub const WRITE: fragment.core.permit.Action = fragment.core.permit.Action.Act(fragment.proto.Role.Viewer)
+/// Resolving or reopening a thread: its editors' and its owner's.
+pub const RESOLVE: fragment.core.permit.Action = fragment.core.permit.Action.Act(fragment.proto.Role.Editor)
+
+/// Deleting a comment: its author's own act (`own`, `permit::owner_is`), or
+/// an editor's on anyone's.
+pub fn delete(own: bool) -> fragment.core.permit.Action {
+    if own {
+        WRITE
+    } else {
+        RESOLVE
+    }
+}
+
+/// An element's size, and its page's width, at most this many CSS pixels:
+/// anything larger is not a page.
+pub const PIXELS_MAX: u32 = 100_000
+/// A tag's name, at most this many characters (`custom-element-names`).
+pub const TAG_MAX_CHARS: u64 = 64
+/// Where in its element a comment was clicked, in thousandths: its far
+/// edge.
+pub const AT_MAX: u16 = 1000
+
+/// Why a comment is refused.
+@derive(Eq)
+pub enum Refusal {
+    /// Its words are empty, once trimmed.
+    Empty,
+    /// Its words are longer than `COMMENT_TEXT_MAX_CHARS`: their length.
+    TooLong(u64),
+    /// A first comment names no element, or a reply names one.
+    Target,
+    /// Its target is not one the picker sends: which part, and why.
+    BadTarget(str),
+    /// Comments are on apps' pages: not a chat's, an agent's or another
+    /// kind's.
+    Kind,
+}
+
+pub fn Refusal.code(me: Refusal) -> fragment.proto.ErrorCode {
+    fragment.proto.ErrorCode.InvalidRequest
+}
+
+impl Show for Refusal {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Empty => out.push("a comment says something: its text is empty"),
+            .TooLong(n) => out.push("a comment is at most ${fragment.proto.limits.COMMENT_TEXT_MAX_CHARS} characters, not $n"),
+            .Target => out.push("a comment points at an element (`target`) or replies to a thread (`replyTo`), one of the two"),
+            .BadTarget(why) => out.push("a comment's target: $why"),
+            .Kind => out.push("comments are on apps' pages, not on chats or agents"),
+        }
+    }
+}
+
+/// A comment checked: its words, trimmed, and its target or thread.
+@derive(Eq)
+pub struct Checked {
+    pub text: str,
+    pub target: Option<fragment.proto.CommentTarget>,
+    pub reply_to: Option<i64>,
+}
+
+/// Whether a fragment of `kind` takes comments: an app's pages (a site is
+/// an app), not a chat, an agent, a person's skills or sessions.
+pub fn takes_comments(kind: fragment.proto.FragmentKind) -> bool {
+    (kind is .App | .Brain)
+}
+
+/// A comment as one may be added: words, at most the bound, and either an
+/// element (a first comment) or a thread (a reply).
+pub fn check(add: fragment.proto.AddComment) -> Checked fails { Refusal } {
+    let text = "${base.trimmed(add.text)}"
+    if text.is_empty() {
+        fail Refusal.Empty
+    }
+    let chars = std.text.char_count(text)
+    if chars > fragment.proto.limits.COMMENT_TEXT_MAX_CHARS {
+        fail Refusal.TooLong(chars)
+    }
+    match (add.target.clone(), add.reply_to) {
+        (.Some(t), .None) => check_target(t)?,
+        (.None, .Some(id)) if id > 0 => {}
+        _ => fail Refusal.Target,
+    }
+    Checked { text, target: add.target.clone(), reply_to: add.reply_to }
+}
+
+priv fn check_target(t: fragment.proto.CommentTarget) fails { Refusal } {
+
+    if !t.path.starts_with("/") || !within(t.path, fragment.proto.limits.COMMENT_PATH_MAX_CHARS) {
+        fail Refusal.BadTarget("its path starts with / and is at most COMMENT_PATH_MAX_CHARS")
+    }
+    if base.trimmed(t.selector).is_empty() || !within(t.selector, fragment.proto.limits.COMMENT_SELECTOR_MAX_CHARS) {
+        fail Refusal.BadTarget("its selector names the element, at most COMMENT_SELECTOR_MAX_CHARS")
+    }
+    // none: an agent named it by selector alone
+    let tag_ok = t.tag.len() <= TAG_MAX_CHARS && base.bytes(t.tag).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+    if !tag_ok {
+        fail Refusal.BadTarget("its tag is an element's name, lower case, or none")
+    }
+    if !within(t.text, fragment.proto.limits.COMMENT_ELEMENT_TEXT_MAX_CHARS) || !within(t.html, fragment.proto.limits.COMMENT_ELEMENT_HTML_MAX_CHARS) {
+        fail Refusal.BadTarget("its text and html are cut to COMMENT_ELEMENT_TEXT_MAX_CHARS and COMMENT_ELEMENT_HTML_MAX_CHARS")
+    }
+    if t.width > PIXELS_MAX || t.height > PIXELS_MAX || t.viewport > PIXELS_MAX {
+        fail Refusal.BadTarget("its size and the page's width are pixels on a screen")
+    }
+    if (t.at_x is .Some(x) && x > AT_MAX) || (t.at_y is .Some(y) && y > AT_MAX) {
+        fail Refusal.BadTarget("where it was clicked is thousandths of the element, 0 to 1000")
+    }
+    // an area: its size within its element, both or neither, ending inside
+    // it (summed wider than u16: a size near its top would wrap)
+    let area_ok = match (t.at_w, t.at_h) {
+        (.None, .None) => true,
+        (.Some(w), .Some(h)) => w > 0 && h > 0 && inside(t.at_x, w) && inside(t.at_y, h),
+        _ => false,
+    }
+    if !area_ok {
+        fail Refusal.BadTarget("an area is its width and height in thousandths of its element, inside it")
+    }
+}
+
+priv fn within(s: str, max: u64) -> bool {
+    std.text.char_count(s) <= max
+}
+
+priv fn inside(at: Option<u16>, size: u16) -> bool {
+    (at ?? 0).to_u32() + size.to_u32() <= AT_MAX.to_u32()
+}
+

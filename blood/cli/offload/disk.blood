@@ -1,0 +1,227 @@
+/// What a move and a back do on this disk, and the check that a copy is there.
+namespace fragment.cli.offload
+
+/// A file to move, as it was read.
+priv struct Local {
+    priv abs: str,
+    priv rel: str,
+    priv size: u64,
+    priv mode: u32,
+    priv modified: i64,
+    /// Its device, inode and change time (unix): a file replaced, or
+    /// written with its time put back, is another.
+    priv id: (u64, u64, i64),
+}
+
+/// A file's or a folder's permission bits.
+priv fn mode_of(m: files.Meta) -> u32 {
+    m.mode & 0o777
+}
+
+/// A file's identity beside its size and time (`Local::id`).
+priv fn id_of(m: files.Meta) -> (u64, u64, i64) {
+    (m.dev, m.ino, m.changed)
+}
+
+priv fn local(abs: str, rel: str, m: files.Meta) -> Local {
+    Local { abs: abs.clone(), rel: rel.clone(), size: m.len, mode: mode_of(m), modified: m.modified, id: id_of(m) }
+}
+
+/// A file unchanged since it was read: the same file (`Local::id`), its
+/// size and its time.
+priv fn unchanged(l: Local) -> bool needs { fcli.All } {
+    (try files.symlink_metadata(l.abs)) is .Ok(m) && m.is_file() && m.len == l.size && m.modified == l.modified && id_of(m) == l.id
+}
+
+/// A file's sha256 (hex) and CRC-32, as `Moved::matches` takes them.
+priv fn sums_of(path: str) -> (str, u32) needs { fcli.All } fails { fcli.Error } {
+    let (sha, crc) = (std.crypto.Sha256.new(), fcli.Crc32.new())
+    let f = files.open(path) catch { e => fail fcli.within(e, "reading $path") }
+    defer { f.close() }
+    let buf = Vec.filled(fragment.cli.api.PIECE_BYTES, 0u8)
+    loop {
+        let got = f.read(mut buf) catch { e => fail fcli.own(e) }
+        if got == 0 {
+            break
+        }
+        sha.update(buf[..got])
+        crc.update(buf[..got])
+    }
+    (std.enc.hex_str(sha.finish()), crc.finalize())
+}
+
+/// A new file in `dir` under a random hidden name, made exclusively and
+/// private: never one that was there, nor through a link.
+priv fn fresh(dir: str) -> (str, files.File) needs { fcli.All } fails { fcli.Error } {
+    loop {
+        let path = paths.join(dir, ".offload-${fcli.random_hex(16)}")
+        match move (try fcli.create_new(path, 0o600)) {
+            .Ok(f) => return (path, f),
+            .Err(e) => if !(e.kind is .AlreadyExists) {
+                fail fcli.within(e, "writing in $dir")
+            }
+        }
+    }
+}
+
+/// Writes `text` as the note at `path` whole or not at all: into a fresh
+/// file, synced, then linked into place (never over a note there), and its
+/// folder synced. A disk too full for it keeps no part of it.
+pub fn publish(path: str, text: str) needs { fcli.All } fails { fcli.Error } {
+    let dir = base.must(paths.parent(path), "a note has a folder")
+    let (tmp, f) = fresh(dir) catch { e => fail fcli.within(e, "writing $path; nothing was removed") }
+    let wrote = try written(f, text, tmp, path)
+    f.close()
+    let _ = try files.remove_file(tmp)
+    if wrote is .Err(e) {
+        fail fcli.within(e, "writing $path; nothing was removed (a disk with no room for it needs a little room made first)")
+    }
+    sync_dir(dir)?
+}
+
+/// `text` in the fresh file `f`, synced, then linked at `path`.
+priv fn written(f: files.File, text: str, tmp: str, path: str) needs { fcli.All } fails { os.Error } {
+    f.write_all(std.bytes.of_str(text))?
+    f.sync_all()?
+    files.hard_link(tmp, path)?
+}
+
+/// The lock of the folder a move or a back works in, held while it works:
+/// one at a time (another is refused at once, never waited on).
+priv fn lock(dir: str) -> files.File needs { fcli.All } fails { fcli.Error } {
+    let f = files.open(dir) catch { e => fail fcli.within(e, "opening $dir") }
+    match (try f.try_lock()) {
+        .Ok(true) => f,
+        .Ok(false) => {
+            f.close()
+            fail coded(fragment.cli.api.Code.Conflict, "another fragment offload is working in $dir: run this again once it is done")
+        }
+        .Err(e) => {
+            f.close()
+            fail fcli.within(e, "locking $dir")
+        }
+    }
+}
+
+pub fn sync_dir(dir: str) needs { fcli.All } fails { fcli.Error } {
+    let d = files.open(dir) catch { e => fail fcli.within(e, "syncing $dir") }
+    defer { d.close() }
+    d.sync_all() catch { e => fail fcli.within(e, "syncing $dir") }
+}
+
+/// Removes the planned files, then their folders from the deepest, each
+/// only once empty: the folders that kept something new are named.
+priv fn remove(p: Planned) -> Vec<str> needs { fcli.All } fails { fcli.Error } {
+    let kept: Vec<str> = []
+    for l in p.files {
+        // changed since it was read (and its copy made): it stays
+        if !unchanged(l) {
+            kept.push(l.abs.clone())
+            continue
+        }
+        files.remove_file(l.abs) catch { e => fail fcli.within(e, "removing ${l.abs} (its copy is in place)") }
+    }
+    // the folders it read, the deepest first (a child sorts after its
+    // parent), each only once empty: one made since stays, and so does
+    // the folder holding it
+    let dirs: Vec<str> = seq.map(p.dirs, { d => d.path.clone() })
+    dirs.sort()
+    for d in seq.reversed(dirs) {
+        let d = paths.join(p.dir, d)
+        if (try files.remove_dir(d)).is_err() && files.exists(d) {
+            kept.push(d)
+        }
+    }
+    sync_dir(p.dir)?
+    kept
+}
+
+priv fn set_mode(path: str, mode: u32) needs { fcli.All } fails { fcli.Error } {
+    files.set_mode(path, mode & 0o777) catch { e => fail fcli.own(e) }
+}
+
+/// A file's bytes hashed as they pass: its part's and its whole's. (Rust's
+/// wrote them on as well; here what they pass to is `reads_back`'s.)
+priv struct Hashing {
+    priv part: std.crypto.Sha256,
+    priv whole: std.crypto.Sha256,
+    priv crc: fcli.Crc32,
+    priv n: u64,
+}
+
+priv fn Hashing.take(mut me: Hashing, buf: [u8]) {
+    me.part.update(buf)
+    me.whole.update(buf)
+    me.crc.update(buf)
+    me.n += buf.len()
+}
+
+/// Reads `f` back from `rev` of the fragment, each part as git holds it
+/// (its blob's bytes from the store), each piece of it to `piece`: an error
+/// unless every part and the whole hash as the record says.
+priv fn reads_back(c: fragment.cli.api.Client, mut held: fragment.cli.codestorage.Held, r: Record, rev: str, f: Moved, piece: |[u8]| -> Result<(), os.Error>) needs { fcli.All } fails { fcli.Error } {
+    let h = Hashing { part: std.crypto.Sha256.new(), whole: std.crypto.Sha256.new(), crc: fcli.Crc32.new(), n: 0 }
+    for (path, len) in r.parts(f) {
+        let git = part_at(c, mut held, r, rev, path)?
+        h.part = std.crypto.Sha256.new()
+        h.n = 0
+        match fragment.core.blob.parse(git) {
+            .Some(p) if p.size == len => {
+                let at = "/api/f/${r.fragment}/blobs/${p.sha256}"
+                let resp = c.downloading(at, len) catch { e => fail e.context("reading $path's bytes back") }
+                defer { resp.free() }
+                let buf = Vec.filled(fragment.cli.api.PIECE_BYTES, 0u8)
+                loop {
+                    let got = resp.read(mut buf) catch { e => fail fragment.cli.api.broke_off(e, at).context("reading $path's bytes back") }
+                    if got == 0 {
+                        break
+                    }
+                    if piece(buf[..got]) is .Err(e) {
+                        fail fcli.own(e).context("request or response body error").context("GET $at: the download broke off").context("reading $path's bytes back")
+                    }
+                    h.take(buf[..got])
+                }
+                if h.n != len || std.enc.hex_str(h.part.finish()) != p.sha256 {
+                    fail fcli.oops("$path's bytes read back are not those stored (${h.n} of $len bytes)")
+                }
+            }
+            .Some(_) => fail fcli.oops("$path in ${r.fragment} names a blob of another size than the part it holds"),
+            .None => {
+                if piece(git) is .Err(e) {
+                    fail fcli.own(e)
+                }
+                h.take(git)
+            }
+        }
+        if h.n != len {
+            fail fcli.oops("$path reads back as ${h.n} bytes, not the $len moved")
+        }
+    }
+    if !f.matches(std.enc.hex_str(h.whole.finish()), h.crc.finalize()) {
+        fail fcli.oops("${f.path} reads back from ${r.fragment} as other bytes than were moved")
+    }
+}
+
+/// What git holds at `path` of `rev`: a part of a file moved.
+priv fn part_at(c: fragment.cli.api.Client, mut held: fragment.cli.codestorage.Held, r: Record, rev: str, path: str) -> Vec<u8> needs { fcli.All } fails { fcli.Error } {
+    let storage = held.get(c) catch { e => fail fcli.own(e) }
+    match move (try storage.read_file(path, rev)) {
+        .Ok(git) => git,
+        .Err(e) => {
+            if e is .NotFound(_) {
+                fail coded(fragment.cli.api.Code.NotFound, "${r.fragment} has no $path at $rev: its copy is not there")
+            }
+            fail fcli.within(e, "reading $path back")
+        }
+    }
+}
+
+/// Reads `f` back (`reads_back`), and keeps nothing of it.
+pub fn read_back(c: fragment.cli.api.Client, mut held: fragment.cli.codestorage.Held, r: Record, rev: str, f: Moved) needs { fcli.All } fails { fcli.Error } {
+    reads_back(c, mut held, r, rev, f, { _ => .Ok(()) })?
+}
+
+/// Reads `f` back (`reads_back`) into `out`.
+priv fn read_back_into(c: fragment.cli.api.Client, mut held: fragment.cli.codestorage.Held, r: Record, rev: str, f: Moved, out: files.File) needs { fcli.All } fails { fcli.Error } {
+    reads_back(c, mut held, r, rev, f, { bytes => try out.write_all(bytes) })?
+}

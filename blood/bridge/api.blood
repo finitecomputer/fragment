@@ -1,0 +1,1170 @@
+/// The fragment API, as the guest speaks it (docs/computers.md, "The
+/// fragment API"; docs/api.md): `FRAGMENT_API` over plain HTTP, every
+/// request acting as one of the computer's agents (`x-fragment-agent`)
+/// except the computer's own routes. The intercept signs; the guest holds
+/// no credential.
+///
+/// Every route the bridge calls is a method here, so the platform side can
+/// match them one for one (docs/bridge.md lists them).
+namespace fragment.bridge.api
+
+/// The header naming the agent a request acts as.
+pub const AGENT_HEADER: str = "x-fragment-agent"
+/// Identities one `__people` call names, at most (the platform's limit).
+pub const PEOPLE_MAX: u64 = 64
+
+/// Why a call failed, typed so callers match without reading strings.
+@derive(Eq)
+pub enum ApiError {
+    /// The platform answered, and refused: its status and `{error, message}`.
+    Refused { status: u16, error: str, message: str },
+    /// No answer: the connection, or the time it took.
+    Transport(str),
+    /// An answer that is not what the route returns.
+    Decode(str),
+    /// An answer past the bound the bridge reads.
+    TooLarge,
+}
+
+/// The agent is not (or no longer) in that fragment, or it is gone.
+pub fn ApiError.gone(me: ApiError) -> bool {
+    (me is .Refused { status: 403 | 404, .. })
+}
+
+/// Worth asking again: no answer, too many asks, or the platform's own
+/// failure (every post carries its id, so a retry is the same record).
+pub fn ApiError.retryable(me: ApiError) -> bool {
+    match me {
+        .Transport(_) => true,
+        .Refused { status, .. } => status == 429 || status >= 500,
+        .Decode(_) | .TooLarge => false,
+    }
+}
+
+pub fn ApiError.status(me: ApiError) -> Option<u16> {
+    match me {
+        .Refused { status, .. } => .Some(status),
+        _ => .None,
+    }
+}
+
+impl Show for ApiError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Refused { status, error, message } => out.push("$status $error: $message"),
+            .Transport(m) => out.push("no answer: $m"),
+            .Decode(m) => out.push("an answer that does not decode: $m"),
+            .TooLarge => out.push("an answer past the bound"),
+        }
+    }
+}
+
+/// `GET /api/computer`.
+/// What a fragment is called, from its status: its title, and an agent
+/// fragment's role (docs/api.md, "An agent's name and picture").
+@derive(Default, Eq, std.Json)
+pub struct Face {
+    @std.Json(default: true)
+    pub title: Option<str>,
+    @std.Json(default: true, rename: "agentRole")
+    pub role: Option<str>,
+}
+
+@derive(Eq, std.Json)
+pub struct Computer {
+    pub computer: str,
+    pub owner: str,
+    @std.Json(default: true)
+    pub image: str,
+    pub agents: Vec<fragment.bridge.runtime.Agent>,
+    /// Every environment variable a credential of the deployment may be
+    /// in, whether its agents hold it now or not.
+    @std.Json(default: true, rename: "credentialEnv")
+    pub credential_env: Vec<str>,
+    /// The deployment's model routes as it names them now
+    /// (docs/computers.md, "A model by its id"); none from a platform
+    /// before them.
+    @std.Json(default: true)
+    pub models: Option<ModelIds>,
+    /// It stays awake whatever is open: its owner's always-on seat
+    /// (docs/billing.md). SimpleX runs only while it does.
+    @std.Json(default: true, rename: "alwaysOn")
+    pub always_on: bool,
+    /// Its newest start (the Computer DO's generation; 0 from a platform
+    /// before it).
+    @std.Json(default: true)
+    pub generation: u64,
+    /// What its last start that came up restored; none before its first.
+    @std.Json(default: true)
+    pub restored: Option<Restored>,
+    /// What the platform's XFTP relay carries (`GET /api/computer/relay`):
+    /// none from a platform without one, whose cores then reach no file
+    /// server from a Cloudflare computer.
+    @std.Json(default: true)
+    pub relay: Option<RelayOffer>,
+    /// Its disk as the platform last read it, and the room it has left
+    /// (docs/computers.md, "Room to restore"); none from a platform before
+    /// it, or before its first read.
+    @std.Json(default: true)
+    pub disk: Option<Disk>,
+    /// Its agents whose SimpleX link was handed over to a door (the
+    /// platform's record of each move, which a save restored from before
+    /// it cannot take back): none of their cores starts here again.
+    @std.Json(default: true, rename: "simplexMoved")
+    pub simplex_moved: Vec<str>,
+    /// A part of it went unread at the platform (its owner's Vault, or
+    /// their connections' states): its credentials may be short, and it is
+    /// read again shortly (`driver::reread`). False from a platform before it.
+    @std.Json(default: true)
+    pub partial: bool,
+}
+
+/// A computer's disk, as its view says it: the room it has left before its
+/// save may no longer restore (bytes), whether it is told filling, and
+/// when it was read.
+@derive(Copy, Eq, std.Json)
+pub struct Disk {
+    pub room: u64,
+    @std.Json(default: true)
+    pub filling: bool,
+    pub at: i64,
+}
+
+/// The hosts and the port the platform's XFTP relay carries.
+@derive(Eq, std.Json)
+pub struct RelayOffer {
+    pub hosts: Vec<str>,
+    pub port: u16,
+}
+
+/// The host it carries that `host` names (any case), on `port`.
+pub fn RelayOffer.carried(me: RelayOffer, host: str, port: u16) -> Option<str> {
+    me.hosts.find({ h => port == me.port && std.text.eq_ignore_ascii_case(h, host) })
+}
+
+/// What a start restored, as far as the bridge reads it (docs/computers.md,
+/// "What a wake restored").
+@derive(Copy, Eq, std.Json)
+pub struct Restored {
+    /// The start it is of.
+    pub generation: u64,
+    /// It went back in time: what the life before it did since its save is
+    /// in no save.
+    pub rollback: bool,
+}
+
+/// Whether this start went back in time, as the platform recorded it.
+pub fn Computer.rolled_back(me: Computer) -> bool {
+    me.generation > 0 && (me.restored is .Some(r) && r.rollback && r.generation == me.generation)
+}
+
+/// The deployment's model routes as the computer's view lists them (`GET
+/// /api/computer`'s `models`; docs/computers.md, Models): every route in
+/// its config's order and the default's name (FIN-1185), and the ids of
+/// the models that read images. The two fixed routes the view carries
+/// beside the list for images older than it (`cheap`, `medium`,
+/// `fallback`, `vision`, `routes`) are not read.
+@derive(Default, Eq, std.Json)
+pub struct ModelIds {
+    @std.Json(omit_empty: true)
+    pub images: Option<Vec<str>>,
+    /// Empty from a cell older than the list.
+    @std.Json(omit_empty: true)
+    pub choices: Vec<RouteChoice>,
+    /// The route an agent naming none, or one not listed, runs on.
+    @std.Json(omit_empty: true)
+    pub default: Option<str>,
+}
+
+/// A route as the view lists it: its name (what `agent.json`'s `tier`
+/// stores and its calls say, `x-fragment-tier`), its model's id (its
+/// Fast), its fallback's id, which its agents' stalls fall back to (Paul,
+/// 2026-10-24: "a fallback on private should fall back to something
+/// private, a fallback on normal should fall back to something normal"),
+/// the effort its turns think at, and its Deep. Its label and its vision
+/// are Settings' and the route's own: the image names `vision` by that
+/// alias, its route said.
+@derive(Eq, std.Json)
+pub struct RouteChoice {
+    pub name: str,
+    pub id: str,
+    pub fallback: str,
+    @std.Json(omit_empty: true)
+    pub reasoning: Option<Reasoning>,
+    @std.Json(omit_empty: true)
+    pub deep: Option<RouteMode>,
+}
+
+/// A deployment's routes, at most (fragment_core::models::ROUTES_MAX).
+pub const ROUTES_MAX: u64 = 8
+/// A route's name's most bytes (fragment_core::models::SLOT_NAME_MAX_BYTES).
+pub const ROUTE_NAME_MAX_BYTES: u64 = 24
+
+/// Whether `name` may name a route: 1 to `ROUTE_NAME_MAX_BYTES` of
+/// lower-case letters, digits and `_`, a letter first, as the platform
+/// names one (fragment_core::models::valid_slot_name).
+pub fn route_name_ok(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    ((b.len()) >= 1 && (b.len()) <= ROUTE_NAME_MAX_BYTES) && std.text.is_ascii_lower(b[0]) && b.all({ c => std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '_' })
+}
+
+/// A route's delegated-work mode, its Deep (decision 65). Absent on an
+/// older cell.
+@derive(Eq, std.Json)
+pub struct RouteMode {
+    pub id: str,
+    @std.Json(omit_empty: true)
+    pub reasoning: Option<Reasoning>,
+    @std.Json(omit_empty: true)
+    pub fallback: Option<str>,
+}
+
+/// The efforts the platform accepts, shared by a tier's modes and an
+/// owner's model selection. Unknown efforts are rejected in the view.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Reasoning {
+    Low,
+    High,
+    Max,
+}
+
+pub fn Reasoning.name(move me: Reasoning) -> str {
+    match me {
+        .Low => "low",
+        .High => "high",
+        .Max => "max",
+    }
+}
+
+/// An owner's model setting, High when absent or invalid. Platform
+/// tiers use their route's effort instead of this personal setting.
+pub fn Reasoning.of(agent_json: Option<[u8]>) -> Reasoning {
+    let v = if agent_json is .Some(b) { js.parse_bytes(b) ?? std.json.Value.Null } else { std.json.Value.Null }
+    js.read<Reasoning>(js.at(v, "reasoning")) ?? Reasoning.High
+}
+
+/// A model's id, at most (`anthropic/claude-sonnet-5.5`; the platform's
+/// catalog holds its offer to the same).
+pub const MODEL_ID_MAX_BYTES: u64 = 128
+
+/// A model's id: 1 to `MODEL_ID_MAX_BYTES` letters, digits and `.`, `_`,
+/// `-`, `:`, `/`, `@` (the platform's `catalog::valid_model_id`).
+pub fn model_id_ok(id: str) -> bool {
+    ((id.len()) >= 1 && (id.len()) <= MODEL_ID_MAX_BYTES) && std.bytes.of_str(id).all({ b => std.text.is_ascii_alnum(b) || (b is '.' | '_' | '-' | ':' | '/' | '@') })
+}
+
+@derive(Eq, std.Json)
+pub struct FragmentEntry {
+    pub name: str,
+    @std.Json(default: true)
+    pub role: str,
+    /// What it is (`app`, `chat`, `agent`, `brain`, `skills`): its live
+    /// `fragment.json`'s `kind`.
+    @std.Json(default: true)
+    pub kind: str,
+    /// Listed `for` someone: whether they own it.
+    @std.Json(default: true)
+    pub owned: bool,
+    /// Its title, as its owner named it (an agent's is its name: the shell
+    /// titles an agent fragment so); empty when it has none.
+    @std.Json(default: true)
+    pub title: str,
+}
+
+/// A fragment name's label: `todo` of `todo--k3x9` (decision 47).
+pub fn label(name: str) -> str {
+    base.rsplit_once(name, "--").map_or(name.clone(), { move pair => let (label, _) = pair; label })
+}
+
+/// An agent's own chat with its owner: the chat fragment the shell makes
+/// with it (cell/shell/shell.js, `makeAgent`: labelled `<label>-chat`
+/// beside the agent's `<label>`), which `fragment ask` finds as a person's
+/// direct chat with it too (cli/src/ask.rs, `direct_label`), and its
+/// owner's home unless they chose its SimpleX chat (`home_chat`). A chat's
+/// name has a random suffix of its own, so it is found, never derived: in
+/// the agent's list for its owner (`fragments`), the chat its owner owns
+/// with that label. None until there is one.
+pub fn own_chat(agent_fragment: str, fragments: [FragmentEntry]) -> Option<str> {
+    let want = "${label(agent_fragment)}-chat"
+    seq.find(fragments, { f => f.kind == "chat" && f.owned && label(f.name) == want }).map({ move f => f.name.clone() })
+}
+
+/// What an agent's SimpleX chat is titled as its bridge makes it: the
+/// shell shows it as "<agent> · SimpleX" while it keeps the title (a chat's
+/// title is its own, never its agent's name, which a rename changes).
+pub const SIMPLEX_CHAT_TITLE: str = "SimpleX"
+
+/// An agent's `agent.json` is read at most this long (its settings: a few
+/// hundred bytes; hermes-boot reads it as large).
+pub const AGENT_JSON_MAX_BYTES: u64 = 64 * 1024
+
+/// The label of an agent's SimpleX chat: its own, then `-simplex`.
+pub fn simplex_label(agent_fragment: str) -> str {
+    "${label(agent_fragment)}-simplex"
+}
+
+/// What a fragment's name's suffix is drawn from (docs/api.md, "Names":
+/// lowercase letters and digits less `l`, `o`, `0` and `1`).
+priv const SUFFIX_ALPHABET: [u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789"
+
+/// An agent's SimpleX chat's name in full (docs/api.md, "An agent's home"):
+/// its label (`simplex_label`) and a suffix drawn from `random`, chosen
+/// before the chat is made and kept with its link (simplex/run.rs,
+/// `Saved::chat`), so the chat is made by that name once, whatever restarts.
+pub fn simplex_chat_name(agent_fragment: str, random: [u8; 4]) -> str {
+    let suffix = ""
+    for b in random {
+        suffix.push_byte(SUFFIX_ALPHABET[b.to_u64() % 32])
+    }
+    "${simplex_label(agent_fragment)}--$suffix"
+}
+
+/// Where an agent reaches its owner when no one asked (docs/api.md, "An
+/// agent's home"): its `agent.json`'s `home`.
+@derive(Copy, Eq)
+pub enum Home {
+    /// Its own chat with its owner (`own_chat`): absent, or anything but
+    /// `"simplex"`.
+    Chat,
+    /// Its SimpleX chat, while its link is bound.
+    Simplex,
+}
+
+/// From `agent.json`'s bytes as the platform answered them (none: there
+/// is no file).
+pub fn Home.of(agent_json: Option<[u8]>) -> Home {
+    let v = if agent_json is .Some(b) { js.parse_bytes(b) ?? std.json.Value.Null } else { std.json.Value.Null }
+    let simplex = js.at(v, "home") == js.text("simplex")
+    if simplex {
+        Home.Simplex
+    } else {
+        Home.Chat
+    }
+}
+
+/// Where a routine that names no chat runs (`home_chat`).
+@derive(Eq)
+pub enum HomeChat {
+    In(str),
+    /// Not yet: its home is its SimpleX chat, which its link has named and
+    /// not made yet.
+    Unmade,
+    /// Nowhere: it has no chat with its owner.
+    Nowhere,
+}
+
+/// Whether a chat's label is a SimpleX chat's: `…-simplex`, or a label
+/// Settings took after it (`…-simplex-<n>`, shell.js `freeLabel`), as it
+/// labels a SimpleX connector (`connectorLabel`). Settings offers a door
+/// as an agent's SimpleX home by the same rule (connections.js).
+pub fn simplex_labelled(label: str) -> bool {
+    let base = base.rsplit_once(label, "-").filter({ pair => let (_, n) = pair; !n.is_empty() && std.bytes.of_str(n).all({ b => std.text.is_ascii_digit(b) }) }).map_or(label.clone(), { move pair => let (base, _) = pair; base })
+    base.ends_with("-simplex")
+}
+
+/// The chats an agent's SimpleX door may be (a connector its owner bound
+/// from Settings, templates/simplex), in the order their members are read
+/// (`HOME_DOORS_MAX` at most): its owner's chats it is in that are
+/// labelled as SimpleX chats (`simplex_labelled`), its own label's first,
+/// then by name, as Settings orders them (connections.js
+/// `doorCandidates`), so both take the same one. Which one is its door its
+/// row of that chat's members says (`Member::door`), never a label.
+pub fn door_candidates(agent_fragment: str, owners: [FragmentEntry], mine: [FragmentEntry]) -> Vec<str> {
+    let sx = simplex_label(agent_fragment)
+    let out: Vec<FragmentEntry> = seq.keep(owners, { f => f.kind == "chat" && f.owned && simplex_labelled(label(f.name)) && mine.any({ m => m.name == f.name }) })
+    out.sort_by({ a, b => match (label(a.name).starts_with(sx), label(b.name).starts_with(sx)) {
+        (true, false) => .Less,
+        (false, true) => .Greater,
+        _ => a.name.cmp(b.name),
+    } })
+    seq.map(seq.first_of(out, fragment.bridge.limits.HOME_DOORS_MAX), { f => f.name.clone() })
+}
+
+/// The chat an agent's home names: its SimpleX chat (`door`, the chat bound
+/// as its SimpleX door, else `simplex`, the one its computer's link
+/// mirrors, while bound) when its home is SimpleX, else its own chat,
+/// one of its owner's (`owners`: the agent's list for them) that the agent
+/// is in (`mine`: its own list), so one an earlier agent of its label left,
+/// or one it has left, is none; none when it has neither. Its SimpleX chat
+/// is named before it is made (simplex/run.rs, `Saved::chat`), so it is the
+/// home once it is in `mine`; until then a routine waits for it (Alex's
+/// review of #620: its making refused for now, or a restart between its
+/// naming and its making), unless it has `waited` its most
+/// (`limits::HOME_CHAT_WAIT_MS`): then its own chat, never dropped.
+pub fn home_chat(agent_fragment: str, home: Home, simplex: Option<str>, door: Option<str>, owners: [FragmentEntry], mine: [FragmentEntry], waited: bool) -> HomeChat {
+    if home == Home.Simplex {
+        for c in [door.clone(), simplex.clone()] {
+            if c is .Some(chat) && mine.any({ m => m.name == chat }) {
+                return HomeChat.In(chat.clone())
+            }
+        }
+        if simplex.is_some() && !waited {
+            return HomeChat.Unmade
+        }
+    }
+    let theirs: Vec<FragmentEntry> = seq.keep(owners, { f => mine.any({ m => m.name == f.name }) })
+    match own_chat(agent_fragment, theirs) {
+        .Some(chat) => HomeChat.In(chat),
+        .None => HomeChat.Nowhere,
+    }
+}
+
+@derive(Eq, std.Json)
+pub struct ChannelInfo {
+    pub name: str,
+    @std.Json(default: true)
+    pub post: Option<str>,
+    @std.Json(default: true)
+    pub seq: u64,
+}
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Member {
+    pub principal: str,
+    @std.Json(default: true)
+    pub role: str,
+    @std.Json(default: true)
+    pub kind: str,
+    @std.Json(default: true)
+    pub added_at: i64,
+    @std.Json(default: true)
+    pub owner: Option<str>,
+    /// On a connector bound as an agent's door, that agent's row alone:
+    /// the door it is (`telegram`), while it is open (docs/api.md, "An
+    /// agent's doors"). None from a platform before it.
+    @std.Json(default: true)
+    pub door: Option<str>,
+}
+
+@derive(Eq, std.Json)
+pub struct Subscription {
+    pub id: std.json.Value,
+    pub channel: str,
+    @std.Json(default: true)
+    pub principal: Option<str>,
+    @std.Json(default: true)
+    pub wake: bool,
+}
+
+/// The platform's answer to a post.
+@derive(Copy, Eq)
+pub struct Posted {
+    /// The id was posted before, with this body.
+    pub replayed: bool,
+    /// The record's place in its channel (`None` from a platform that does
+    /// not say).
+    pub seq: Option<u64>,
+}
+
+/// A page of records: `{channel, records, next, more}`.
+@derive(Eq, std.Json)
+pub struct Page {
+    pub records: Vec<fragment.bridge.records.Record>,
+    pub next: u64,
+    /// Records remain past it: a page cut short by its bodies' bytes
+    /// (`limits::CHANNEL_PAGE_MAX_BYTES`) says so. False from a platform
+    /// before it, whose pages end at their count alone.
+    @std.Json(default: true)
+    pub more: bool,
+}
+
+/// One file of a fragment at main (`GET /api/f/{name}/files`).
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FileEntry {
+    pub path: str,
+    @std.Json(default: true)
+    pub size: u64,
+    @std.Json(default: true)
+    pub last_commit_sha: str,
+}
+
+/// One change of a commit (`POST /api/f/{name}/files`).
+@derive(Eq)
+pub enum FileChange {
+    Text { path: str, text: str },
+    Base64 { path: str, base64: str },
+    Delete { path: str, delete: bool },
+}
+
+/// By its fields alone (serde's `untagged`): the first variant they make.
+impl std.Json for FileChange {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        match x {
+            .Text { path, text } => {
+                o.field("path", path)
+                o.field("text", text)
+            }
+            .Base64 { path, base64 } => {
+                o.field("path", path)
+                o.field("base64", base64)
+            }
+            .Delete { path, delete } => {
+                o.field("path", path)
+                o.field("delete", delete)
+            }
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FileChange.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let path = f.maybe_value("path")?.and_then({ move v => v.as_str() })
+        let text = f.maybe_value("text")?.and_then({ move v => v.as_str() })
+        let base64 = f.maybe_value("base64")?.and_then({ move v => v.as_str() })
+        let delete = f.maybe_value("delete")?.and_then({ move v => v.as_bool() })
+        if path is .Some(path) {
+            if text is .Some(text) { return FileChange.Text { path, text } }
+            if base64 is .Some(base64) { return FileChange.Base64 { path, base64 } }
+            if delete is .Some(delete) { return FileChange.Delete { path, delete } }
+        }
+        fail js.refused(at, "data did not match any variant of untagged enum FileChange")
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("FileChange")
+    }
+}
+
+/// The fragment API at `FRAGMENT_API`. A handle: `share` for each holder
+/// (Rust's clone), `free` at its end.
+pub struct Api {
+    priv base: fragment.bridge.net.Base,
+    priv client: http.Client,
+    /// The same for `put_blob_file`, whose limit starts again as bytes move.
+    priv uploads: http.Client,
+}
+
+priv fn encode(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    for b in std.bytes.of_str(s) {
+        if std.text.is_ascii_alnum(b) || (b is '-' | '_' | '.' | '~') {
+            out.push_byte(b)
+        } else {
+            out.push("%${base.fmt(b, "02X")}")
+        }
+    }
+    out
+}
+
+/// An error's words, its sources' after it, as hyper-util's client has them
+/// (reqwest's first line, which names the URL, is not among them).
+priv fn chain(e: http.Error) -> str {
+    if e.cause.is_empty() { e.says.clone() } else { e.cause.clone() }
+}
+
+/// The first of those: hyper-util's error alone.
+priv fn head_word(e: http.Error) -> str {
+    let all = chain(e)
+    match base.split_once(all, ": ") {
+        .Some((first, _)) => first,
+        .None => all,
+    }
+}
+
+/// A call the platform never answered: counted for its next read of the
+/// view (`reach::failed`), its words its error's and its sources'.
+priv fn unanswered(e: http.Error) -> ApiError needs { bridge.All } {
+    let words = chain(e)
+    fragment.bridge.reach.failed(words)
+    ApiError.Transport(words)
+}
+
+/// A call that got no answer within its deadline: counted, as any
+/// unanswered call is (`reach::failed`).
+priv fn timed_out(path: str) -> ApiError needs { bridge.All } {
+    let words = "$path: no answer in ${fragment.bridge.limits.HTTP_TIMEOUT_MS} ms"
+    fragment.bridge.reach.failed(words)
+    ApiError.Transport(words)
+}
+
+/// A refusal's answer: its status and `{error, message}`.
+priv fn refused(status: u16, bytes: [u8]) -> ApiError {
+    let v: std.json.Value = (js.parse_bytes(bytes) ?? std.json.Value.Null)
+    ApiError.Refused {
+        status: status,
+        error: (js.at(v, "error").as_str() ?? ""),
+        message: (js.at(v, "message").as_str() ?? std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), 300)])),
+    }
+}
+
+/// A fragment's name in a path: a name's characters only, so no name ever
+/// reaches another route.
+priv fn name(fragment: str) -> str fails { ApiError } {
+    let ok = !fragment.is_empty() && fragment.len() <= 128 && std.bytes.of_str(fragment).all({ b => std.text.is_ascii_alnum(b) || (b is '.' | '-' | '_') })
+    if ok {
+        fragment.clone()
+    } else {
+        fail ApiError.Decode("${base.quoted(fragment)} is not a fragment name")
+    }
+}
+
+pub fn Api.new(base_url: str) -> Api fails { base.Oops } {
+    let at = fragment.bridge.net.Base.parse(base_url)?
+    let timeout = os.ms(fragment.bridge.limits.HTTP_TIMEOUT_MS)
+    // `bare`, as hyper-util is: a redirect is an answer, and no header is its own but `host`
+    let client = http.Client.new(http.Options { bare: true, connect_ns: .Some(timeout), redirects: 0, idle_ns: os.secs(30) })
+    let uploads = http.Client.new(http.Options { bare: true, connect_ns: .Some(timeout), call_ns: .Some(os.ms(fragment.bridge.limits.TRANSFER_STALL_MS)), redirects: 0, idle_ns: os.secs(30) })
+    Api { base: at, client: move client, uploads: move uploads }
+}
+
+/// `clone()`: the same connections, for another holder.
+pub fn Api.share(me: Api) -> Api {
+    Api { base: me.base.clone(), client: me.client.share(), uploads: me.uploads.share() }
+}
+
+/// Rust's drop: its connections close with the last of its holders.
+pub fn Api.free(move me: Api) needs { bridge.All } {
+    let Api { client, uploads, .. } = move me
+    client.free()
+    uploads.free()
+}
+
+pub fn Api.base(me: Api) -> view fragment.bridge.net.Base from { me } {
+    me.base
+}
+
+/// One call: its status and body (bounded by `max`), or why not.
+priv fn Api.call(me: Api, method: str, path: str, agent: Option<str>, body: Option<(str, Vec<u8>)>, max: u64) -> Vec<u8> needs { bridge.All } fails { ApiError } {
+    let ask = http.ask(method, me.base.url(path)).timeout(os.ms(fragment.bridge.limits.HTTP_TIMEOUT_MS))
+    if agent is .Some(a) {
+        ask = ask.header(AGENT_HEADER, a)
+    }
+    if body is .Some((content_type, bytes)) {
+        ask = ask.header("content-type", content_type).with(bytes)
+    }
+    let res = me.client.send(ask) catch { e => {
+        fail if e.is_timeout() { timed_out(path) } else { unanswered(e) }
+    } }
+    let status = res.status
+    let read = try res.body(max)
+    res.free()
+    let bytes = match read {
+        .Ok(b) => b,
+        .Err(e) => fail match e.why {
+            .TooLarge => ApiError.TooLarge,
+            .Timeout => timed_out(path),
+            _ => ApiError.Transport(e.says),
+        },
+    }
+    if status >= 200 && status < 300 {
+        return bytes
+    }
+    fail refused(status, bytes)
+}
+
+/// A request whose answer's body is the caller's to read: its head
+/// within `HTTP_TIMEOUT_MS`, a refusal read whole (at most
+/// `ANSWER_MAX_BYTES`) as `Refused`. Its reads end when the caller says
+/// (`Answer.deadline`), and it frees it.
+priv fn Api.head_of(me: Api, move ask: http.Ask, path: str) -> http.Answer needs { bridge.All } fails { ApiError } {
+    let res = me.client.send(ask.timeout(os.ms(fragment.bridge.limits.HTTP_TIMEOUT_MS))) catch { e => {
+        fail if e.is_timeout() { timed_out(path) } else { unanswered(e) }
+    } }
+    if res.status >= 200 && res.status < 300 {
+        res.deadline(clock.NEVER)
+        return res
+    }
+    let status = res.status
+    res.deadline(clock.after(os.ms(fragment.bridge.limits.HTTP_TIMEOUT_MS)))
+    let bytes = res.body(fragment.bridge.limits.ANSWER_MAX_BYTES) ?? []
+    res.free()
+    fail refused(status, bytes)
+}
+
+priv fn Api.json<T: std.Json>(me: Api, method: str, path: str, agent: Option<str>, body: Option<std.json.Value>) -> T needs { bridge.All } fails { ApiError } {
+    let body: Option<(str, Vec<u8>)> = body.clone().map({ move v => ("application/json", std.bytes.of_str(v.encode())) })
+    let bytes = me.call(method, path, agent, body, fragment.bridge.limits.ANSWER_MAX_BYTES)?
+    decoded<T>(path, bytes)?
+}
+
+priv fn decoded<T: std.Json>(path: str, bytes: [u8]) -> T fails { ApiError } {
+    match (try js.decode_bytes<T>(bytes)) {
+        .Ok(v) => v,
+        .Err(e) => fail ApiError.Decode("$path: ${js.says(e)}"),
+    }
+}
+
+// ---- the computer's own routes (no agent) ----
+
+/// `GET /api/computer`: the agents to run. `simplex`: the image does
+/// SimpleX (it names its core), which the read says
+/// (`?simplex=1`), so its owner's Settings offer it (docs/bridge.md,
+/// "SimpleX").
+/// A computer on a disk says what its mount did with it, until one read
+/// has (`disk::query`: the start line's numbers).
+pub fn Api.computer(me: Api, simplex: bool) -> Computer needs { bridge.All } fails { ApiError } {
+    let disk = fragment.bridge.disk.query()
+    let (reach, told) = fragment.bridge.reach.query()
+    let query: Vec<str> = seq.keep([if simplex { "simplex=1" } else { "" }, disk.clone(), reach], { q => !q.is_empty() })
+    let path = if query.is_empty() { "/api/computer" } else { "/api/computer?${std.text.join(query, "&")}" }
+    let c: Computer = match (try me.json<Computer>("GET", path, .None, .None)) {
+        .Ok(c) => c,
+        .Err(e) => {
+            fragment.bridge.reach.unsaid(told)
+            fail e
+        }
+    }
+    if !disk.is_empty() {
+        fragment.bridge.disk.said()
+    }
+    fragment.bridge.reach.said(told)
+    if c.agents.len() > fragment.bridge.limits.AGENTS_MAX {
+        fail ApiError.Decode("${c.agents.len()} agents; a computer runs at most ${fragment.bridge.limits.AGENTS_MAX}")
+    }
+    if c.agents.any({ a => a.credentials.len() > fragment.bridge.runtime.CREDENTIALS_MAX }) || c.credential_env.len() > fragment.bridge.runtime.CREDENTIALS_MAX * 4 {
+        fail ApiError.Decode("more credentials than a deployment offers (at most ${fragment.bridge.runtime.CREDENTIALS_MAX})")
+    }
+    if c.models is .Some(m) {
+        if m.choices.len() > ROUTES_MAX { fail ApiError.Decode("models.choices lists at most $ROUTES_MAX routes") }
+        if (m.images is .Some(ids) && ids.len() > 8) { fail ApiError.Decode("models.images names at most 8 models") }
+        let routed: Vec<str> = []
+        for r in m.choices {
+            routed.push(r.id.clone())
+            routed.push(r.fallback.clone())
+            if r.deep is .Some(d) {
+                routed.push(d.id.clone())
+                if d.fallback is .Some(f) { routed.push(f.clone()) }
+            }
+        }
+        if m.images is .Some(ids) { routed.append_cloned(ids) }
+        if routed.find({ id => !model_id_ok(id) }) is .Some(bad) {
+            fail ApiError.Decode("models: ${base.quoted(bad)} is no model id")
+        }
+        let names: Vec<str> = m.choices.map({ r => r.name.clone() })
+        if m.default is .Some(d) { names.push(d.clone()) }
+        if names.find({ n => !route_name_ok(n) }) is .Some(bad) {
+            fail ApiError.Decode("models: ${base.quoted(bad)} is no route's name")
+        }
+        let listed = m.default is .Some(d) && m.choices.any({ r => r.name == d })
+        if !m.choices.is_empty() && !listed {
+            fail ApiError.Decode("models.default names none of models.choices")
+        }
+    }
+    c
+}
+
+/// `POST /unusable {why}` on its disk's route (an `Api` of
+/// `disk::ROUTE`): its boot found the head it was handed would not
+/// mount (`disk::Unmounted::Unusable`), so that start falls back past it
+/// (docs/computers.md, "A disk"). The route names its life and the head,
+/// so the word fails that start alone. Whether the platform took it.
+pub fn Api.disk_unusable(me: Api, why: str, blank: bool, unmountable: bool) -> bool needs { bridge.All } fails { ApiError } {
+    let why = base.first_chars(why, 500)
+    let v: std.json.Value = me.json("POST", "/unusable", .None, .Some(js.obj([("why", js.of(why)), ("blank", js.of(blank)), ("unmountable", js.of(unmountable))])))?
+    js.at(v, "taken") == js.yes(true)
+}
+
+/// `POST /api/computer/door {agent, door, nonce, key}`: a link's ticket
+/// redeemed at the platform, which registers its door's public key for
+/// `agent` (fragment_core::door). Refused (403) for a ticket that is not
+/// the link its owner started last, or past its time.
+pub fn Api.door(me: Api, agent: str, door: str, nonce: str, key: str) needs { bridge.All } fails { ApiError } {
+    let _: std.json.Value = me.json("POST", "/api/computer/door", .None, .Some(js.obj([("agent", js.of(name(agent)?)), ("door", js.of(door)), ("nonce", js.of(nonce)), ("key", js.of(key))])))?
+
+}
+
+/// `GET /api/computer/relay?host=&port=`, a WebSocket that carries raw
+/// bytes to `host`:`port` (an XFTP server) and back, untouched. Refused
+/// for a host or port it does not carry, or past its bounds.
+pub fn Api.relay(me: Api, host: str, port: u16) -> wsock.Socket needs { bridge.All } fails { base.Oops } {
+    fragment.bridge.net.connect_ws(me.base, "/api/computer/relay?host=${encode(host)}&port=$port", [])?
+}
+
+/// `GET /api/computer/keepalive`, a WebSocket held while busy.
+pub fn Api.keepalive(me: Api) -> wsock.Socket needs { bridge.All } fails { base.Oops } {
+    fragment.bridge.net.connect_ws(me.base, "/api/computer/keepalive", [])?
+}
+
+/// `GET /api/computer/notices`, a WebSocket that says which chat has
+/// news for which agent (`posted`), holding nothing awake; refused by a
+/// platform before it (`WsError::Refused`).
+pub fn Api.notices(me: Api) -> wsock.Socket needs { bridge.All } fails { fragment.bridge.net.WsError } {
+    fragment.bridge.net.open_ws(me.base, "/api/computer/notices", [])?
+}
+
+// ---- as an agent ----
+
+/// `GET /api/fragments`: the fragments the agent holds a role on.
+pub fn Api.fragments(me: Api, agent: str) -> Vec<FragmentEntry> needs { bridge.All } fails { ApiError } {
+    let a: A = me.json("GET", "/api/fragments", .Some(agent.clone()), .None)?
+    a.fragments
+}
+
+/// `GET /api/f/{name}/status`'s title: what the fragment is called, as
+/// its live `fragment.json` last said (none when it names none). An
+/// agent's own is its name (docs/api.md, "An agent's name and picture").
+pub fn Api.title(me: Api, agent: str, fragment: str) -> Option<str> needs { bridge.All } fails { ApiError } {
+    me.face(agent, fragment)?.title
+}
+
+/// `GET /api/f/{name}/status`'s title and, an agent fragment's, its role
+/// (`agentRole`; none from a platform before roles).
+pub fn Api.face(me: Api, agent: str, fragment: str) -> Face needs { bridge.All } fails { ApiError } {
+    me.json("GET", "/api/f/${name(fragment)?}/status", .Some(agent.clone()), .None)?
+}
+
+/// `GET /api/f/{name}/channels`.
+pub fn Api.channels(me: Api, agent: str, fragment: str) -> Vec<ChannelInfo> needs { bridge.All } fails { ApiError } {
+    let a: A_2 = me.json("GET", "/api/f/${name(fragment)?}/channels", .Some(agent.clone()), .None)?
+    a.channels
+}
+
+/// `GET /api/f/{name}/members`.
+pub fn Api.members(me: Api, agent: str, fragment: str) -> Vec<Member> needs { bridge.All } fails { ApiError } {
+    let a: A_3 = me.json("GET", "/api/f/${name(fragment)?}/members", .Some(agent.clone()), .None)?
+    a.members
+}
+
+/// `GET /f/{name}/__people?id=…`: what to call each identity (at most
+/// `PEOPLE_MAX`): a person by their email, which a member is shown (decision 48);
+/// an agent by its name, its agent fragment's title, else its label
+/// (docs/api.md, "An agent's name and picture").
+pub fn Api.people(me: Api, agent: str, fragment: str, ids: [str]) -> sorted.Map<str, str> needs { bridge.All } fails { ApiError } {
+    let ids: Vec<str> = seq.first_of(ids, PEOPLE_MAX)
+    if ids.is_empty() {
+        return sorted.Map.new()
+    }
+    let query: Vec<str> = ids.map({ i => "id=${encode(i)}" })
+    let v: std.json.Value = me.json("GET", "/f/${name(fragment)?}/__people?${std.text.join(query, "&")}", .Some(agent.clone()), .None)?
+    let out = sorted.Map.new()
+    if js.object(js.at(v, "profiles")) is .Some(profiles) {
+        for (id, p) in profiles.entries_view() {
+            let title = js.at(p, "title").as_str().map({ move t => base.trim(t) }).filter({ t => !t.is_empty() })
+            let named = if js.at(p, "kind") == js.text("agent") {
+                base.either(title, js.at(p, "name").as_str())
+            } else {
+                js.at(p, "email").as_str()
+            }
+            if named is .Some(n) {
+                let _ = out.insert(id.clone(), n)
+            }
+        }
+    }
+    out
+}
+
+/// `GET /api/f/{name}/subscriptions`: the agent's own.
+pub fn Api.subscriptions(me: Api, agent: str, fragment: str) -> Vec<Subscription> needs { bridge.All } fails { ApiError } {
+    let a: A_4 = me.json("GET", "/api/f/${name(fragment)?}/subscriptions", .Some(agent.clone()), .None)?
+    a.subscriptions
+}
+
+/// `POST /api/f/{name}/subscriptions {channel, wake: true}`: a record on
+/// the channel wakes this computer.
+pub fn Api.subscribe_wake(me: Api, agent: str, fragment: str, channel: str) -> Subscription needs { bridge.All } fails { ApiError } {
+    me.json("POST", "/api/f/${name(fragment)?}/subscriptions", .Some(agent.clone()), .Some(js.obj([("channel", js.of(channel)), ("wake", js.yes(true))])))?
+}
+
+/// `GET /api/f/{name}/channels/{channel}?after=&limit=`, read whole up
+/// to a page's own bound (`PAGE_ANSWER_MAX_BYTES`).
+pub fn Api.records(me: Api, agent: str, frag: str, channel: str, after: u64, limit: u32) -> Page needs { bridge.All } fails { ApiError } {
+    let path = "/api/f/${name(frag)?}/channels/${encode(channel)}?after=$after&limit=$limit"
+    let bytes = me.call("GET", path, .Some(agent.clone()), .None, fragment.bridge.limits.PAGE_ANSWER_MAX_BYTES)?
+    decoded<Page>(path, bytes)?
+}
+
+/// A recovery page, capped by the lookup's remaining byte budget before
+/// collecting the body. The byte count includes JSON/wire overhead.
+pub fn Api.history_records(me: Api, agent: str, frag: str, channel: str, after: u64, limit: u32, bytes: u64) -> (Page, u64) needs { bridge.All } fails { ApiError } {
+    let path = "/api/f/${name(frag)?}/channels/${encode(channel)}?after=$after&limit=$limit"
+    let body = me.call("GET", path, .Some(agent.clone()), .None, std.num.min(bytes, fragment.bridge.limits.ANSWER_MAX_BYTES))?
+    let page = decoded<Page>(path, body)?
+    (page, body.len())
+}
+
+/// `POST /api/f/{name}/channels/{channel} {id, body}` → `{record,
+/// replayed}`: `replayed` when the id was posted before (with this
+/// body), and the record's seq (the first post's, for a replay).
+pub fn Api.post(me: Api, agent: str, fragment: str, channel: str, id: str, body: std.json.Value) -> Posted needs { bridge.All } fails { ApiError } {
+    let v: std.json.Value = me.json("POST", "/api/f/${name(fragment)?}/channels/${encode(channel)}", .Some(agent.clone()), .Some(js.obj([("id", js.of(id)), ("body", js.of(body))])))?
+    Posted { replayed: (js.at(v, "replayed").as_bool() ?? false), seq: js.at(js.at(v, "record"), "seq").as_u64().filter({ s => s > 0 }) }
+}
+
+/// `POST /api/f/{name}/channels/{channel}/held {ids}` → `{held}`: which
+/// of `ids` (at most `limits::HELD_IDS_MAX`) the channel holds as this
+/// agent's own posts.
+pub fn Api.held(me: Api, agent: str, fragment: str, channel: str, ids: [str]) -> Vec<str> needs { bridge.All } fails { ApiError } {
+    let path = "/api/f/${name(fragment)?}/channels/${encode(channel)}/held"
+    let v: std.json.Value = me.json("POST", path, .Some(agent.clone()), .Some(js.obj([("ids", js.all(ids))])))?
+    let held = (js.array(js.at(v, "held")) ?? fail ApiError.Decode("$path: no held"))
+    let out: Vec<str> = []
+    for id in held {
+        out.push(id.as_str() ?? fail ApiError.Decode("$path: a held id is no string"))
+    }
+    out
+}
+
+/// `PUT /api/f/{name}/channels/{channel}/draft {turn, text}`.
+pub fn Api.draft(me: Api, agent: str, fragment: str, channel: str, turn: str, text: Option<str>) needs { bridge.All } fails { ApiError } {
+    let _: std.json.Value = me.json("PUT", "/api/f/${name(fragment)?}/channels/${encode(channel)}/draft", .Some(agent.clone()), .Some(js.obj([("turn", js.of(turn)), ("text", js.of(text))])))?
+
+}
+
+/// `PUT /api/f/{name}/blobs/{sha256}`, typed `content-type`: the file at
+/// `path`, its first `size` bytes (whose hash is `sha256`), streamed with
+/// its length declared. Cut when the platform takes no byte for
+/// `TRANSFER_STALL_MS`, or does not answer within `HTTP_TIMEOUT_MS` of
+/// the last (transfer.rs, `Paced`).
+pub fn Api.put_blob_file(me: Api, agent: str, frag: str, sha256: str, content_type: str, path: str, size: u64) needs { bridge.All } fails { ApiError } {
+    assert sha256.len() == 64 // a blob is named by its sha256
+    let route = "/api/f/${name(frag)?}/blobs/$sha256"
+    let file = files.open(path) catch { e => fail ApiError.Transport("$path: $e") }
+    let ask = http.ask("PUT", me.base.url(route)).header(AGENT_HEADER, agent).header("content-type", content_type)
+    let sent = try me.put_file(ask, file, size, route)
+    file.close()
+    let (status, bytes) = sent?
+    if status >= 200 && status < 300 {
+        return
+    }
+    fail refused(status, bytes)
+}
+
+/// `ask` with the first `size` bytes of `file`: its answer's status and
+/// body, or cut as it stalls. (`uploads` starts its limit again with each
+/// piece, and `TRANSFER_STALL_MS` is `HTTP_TIMEOUT_MS`: `HOLDS_PACE`.)
+priv fn Api.put_file(me: Api, ask: http.Ask, file: files.File, size: u64, route: str) -> (u16, Vec<u8>) needs { bridge.All } fails { ApiError } {
+    let up = me.uploads.upload(ask, .Some(size)) catch { e => fail stalled_or(e, route) }
+    if (try fragment.bridge.transfer.send_file(file, size, mut up)) is .Err(why) {
+        up.free()
+        fail match why {
+            .Asked(e) => stalled_or(e, route),
+            // hyper's own words for a body that failed
+            .Read(_) => ApiError.Transport("client error (SendRequest)"),
+        }
+    }
+    let res = up.finish() catch { e => fail stalled_or(e, route) }
+    let status = res.status
+    let read = try res.body(fragment.bridge.limits.ANSWER_MAX_BYTES)
+    res.free()
+    let bytes = match read {
+        .Ok(b) => b,
+        .Err(e) => fail if e.is_timeout() { ApiError.Transport("$route: stalled") } else { ApiError.Transport(e.says) },
+    }
+    (status, bytes)
+}
+
+priv const HOLDS_PACE: () = { assert fragment.bridge.limits.TRANSFER_STALL_MS == fragment.bridge.limits.HTTP_TIMEOUT_MS }
+
+priv fn stalled_or(e: http.Error, route: str) -> ApiError {
+    if e.is_timeout() { ApiError.Transport("$route: stalled") } else { ApiError.Transport(head_word(e)) }
+}
+
+/// `GET /api/f/{name}/blobs/{sha256}` from byte `from` on (`Range`, past
+/// the first): the answer's head, its body streamed by the caller
+/// (transfer.rs, `download`).
+pub fn Api.blob_from(me: Api, agent: str, fragment: str, sha256: str, from: u64) -> http.Answer needs { bridge.All } fails { ApiError } {
+    let route = "/api/f/${name(fragment)?}/blobs/${encode(sha256)}"
+    let ask = http.ask("GET", me.base.url(route)).header(AGENT_HEADER, agent)
+    if from > 0 {
+        ask = ask.header("range", "bytes=$from-")
+    }
+    me.head_of(move ask, route)?
+}
+
+/// `GET /api/migrations/stages/{stage}/zip`, bytes `from` to `to`
+/// (inclusive), as `agent`: its own stage, which the platform answers
+/// only while its move imports (docs/migrations.md). The bytes, and the
+/// zip's whole size (its `content-range`): at most `to - from + 1`
+/// bytes, read within `HTTP_TIMEOUT_MS`.
+pub fn Api.stage_range(me: Api, agent: str, stage: str, from: u64, to: u64) -> (Vec<u8>, u64) needs { bridge.All } fails { ApiError } {
+    assert to >= from && to - from < 64 << 20 // a stage's range is bounded
+    let ok = !stage.is_empty() && stage.len() <= 96 && std.bytes.of_str(stage).all({ b => std.text.is_ascii_alnum(b) || (b is '_' | '-' | '.') })
+    if !ok {
+        fail ApiError.Decode("${base.quoted(stage)} is not a stage's id")
+    }
+    let route = "/api/migrations/stages/$stage/zip"
+    let ask = http.ask("GET", me.base.url(route)).header(AGENT_HEADER, agent).header("range", "bytes=$from-$to")
+    let res = me.head_of(move ask, route)?
+    let place = match base.rsplit_once(res.headers.get("content-range") ?? "", "/") {
+        .Some((_, t)) => nums.read_u64(t),
+        .None => Option<u64>.None,
+    }
+    let total = match (res.status, place) {
+        (206, .Some(t)) => t,
+        _ => {
+            res.free()
+            fail ApiError.Decode("$route: a range answered without its place in the whole")
+        }
+    }
+    let max = to - from + 1
+    res.deadline(clock.after(os.ms(fragment.bridge.limits.HTTP_TIMEOUT_MS)))
+    let read = try res.body(max)
+    res.free()
+    match read {
+        .Ok(b) => (b.clone(), total),
+        .Err(e) if e.is_timeout() => fail ApiError.Transport("$route: its bytes did not come in ${fragment.bridge.limits.HTTP_TIMEOUT_MS} ms"),
+        .Err(e) => fail ApiError.Transport(e.says.clone()),
+    }
+}
+
+/// `GET /api/f/{name}/files`: the files at main.
+pub fn Api.files(me: Api, agent: str, fragment: str) -> Vec<FileEntry> needs { bridge.All } fails { ApiError } {
+    let a: A_5 = me.json("GET", "/api/f/${name(fragment)?}/files", .Some(agent.clone()), .None)?
+    a.files
+}
+
+/// `GET /api/f/{name}/file?path=`: one file's bytes at main.
+pub fn Api.file(me: Api, agent: str, fragment: str, path: str, max: u64) -> Vec<u8> needs { bridge.All } fails { ApiError } {
+    me.call("GET", "/api/f/${name(fragment)?}/file?path=${encode(path)}", .Some(agent.clone()), .None, max)?
+}
+
+// ---- as an agent acting for a person (`for`: decision 36) ----
+
+/// `GET /api/fragments?for=`: the fragments the agent reaches acting for
+/// `person`, each with its kind.
+pub fn Api.fragments_for(me: Api, agent: str, person: str) -> Vec<FragmentEntry> needs { bridge.All } fails { ApiError } {
+    let a: A_6 = me.json("GET", "/api/fragments?for=${encode(person)}", .Some(agent.clone()), .None)?
+    a.fragments
+}
+
+/// `POST /api/fragments?for= {name, template, title}`: a fragment made
+/// by its name in full for `person` (the agent's owner: theirs, billed to
+/// them, the agent its maker and an editor, which the platform tells it
+/// as a `joined`); a name taken is 409.
+pub fn Api.create_named_for(me: Api, agent: str, person: str, fragment: str, template: str, title: str) needs { bridge.All } fails { ApiError } {
+    let _: std.json.Value = me.json("POST", "/api/fragments?for=${encode(person)}", .Some(agent.clone()), .Some(js.obj([("name", js.of(name(fragment)?)), ("template", js.of(template)), ("title", js.of(title))])))?
+
+}
+
+/// An agent's home (`Home`), as its `agent.json` says now: none when it
+/// could not be read (a 404, no file, is `Home::Chat`).
+pub fn Api.home(me: Api, agent: str) -> Home needs { bridge.All } fails { ApiError } {
+    match (try me.file(agent, agent, "agent.json", AGENT_JSON_MAX_BYTES)) {
+        .Ok(b) => Home.of(.Some(b)),
+        .Err(e) if e.status() == .Some(404) => Home.of(.None),
+        .Err(e) => fail e,
+    }
+}
+
+/// `GET /api/f/{name}/files?for=`: the files at main, a blessed
+/// template's data among them.
+pub fn Api.files_for(me: Api, agent: str, fragment: str, person: str) -> Vec<FileEntry> needs { bridge.All } fails { ApiError } {
+    let a: A_7 = me.json("GET", "/api/f/${name(fragment)?}/files?for=${encode(person)}", .Some(agent.clone()), .None)?
+    a.files
+}
+
+/// `GET /api/f/{name}/file?path=&for=`: one file's bytes at main.
+pub fn Api.file_for(me: Api, agent: str, fragment: str, person: str, path: str, max: u64) -> Vec<u8> needs { bridge.All } fails { ApiError } {
+    me.call("GET", "/api/f/${name(fragment)?}/file?path=${encode(path)}&for=${encode(person)}", .Some(agent.clone()), .None, max)?
+}
+
+/// `POST /api/f/{name}/files {files, message, key}`: one commit to main.
+pub fn Api.commit(me: Api, agent: str, fragment: str, files: [FileChange], message: str, key: str) -> str needs { bridge.All } fails { ApiError } {
+    let v: std.json.Value = me.json("POST", "/api/f/${name(fragment)?}/files", .Some(agent.clone()), .Some(js.obj([("files", js.all(files)), ("message", js.of(message)), ("key", js.of(key))])))?
+    "${(js.at(v, "commit").as_str() ?? "")}"
+}
+
+/// `GET /api/f/{name}/schedules?for=`: a fragment's scheduled records
+/// (docs/api.md, "Scheduled records"), as the agent acting for its
+/// owner, as `fragment schedule list` asks on a computer. The script
+/// runtime's `schedule` (the stub's).
+pub fn Api.schedules(me: Api, agent: str, owner: str, fragment: str) -> std.json.Value needs { bridge.All } fails { ApiError } {
+    me.json("GET", "/api/f/${name(fragment)?}/schedules?for=${encode(owner)}", .Some(agent.clone()), .None)?
+}
+
+/// `POST /api/f/{name}/schedules?for= {cron, channel, record}`: a
+/// scheduled record, as the agent acting for its owner (`{schedule,
+/// replayed}`).
+pub fn Api.add_schedule(me: Api, agent: str, owner: str, fragment: str, cron: str, channel: str, record: std.json.Value) -> std.json.Value needs { bridge.All } fails { ApiError } {
+    let body = js.obj([("cron", js.of(cron)), ("channel", js.of(channel)), ("record", js.of(record))])
+    me.json("POST", "/api/f/${name(fragment)?}/schedules?for=${encode(owner)}", .Some(agent.clone()), .Some(body))?
+}
+
+/// `DELETE /api/f/{name}/schedules/{id}?for=`: one of them removed.
+pub fn Api.remove_schedule(me: Api, agent: str, owner: str, fragment: str, id: u64) -> std.json.Value needs { bridge.All } fails { ApiError } {
+    me.json("DELETE", "/api/f/${name(fragment)?}/schedules/$id?for=${encode(owner)}", .Some(agent.clone()), .None)?
+}
+
+/// `POST /api/f/{name}/door?for=`: the agent asking, for its owner, to
+/// bind a connector as its own door, which the platform refuses whomever
+/// an agent acts for (docs/api.md, "An agent's doors"): the script's
+/// `door bind` asks it, for the platform's lanes.
+pub fn Api.bind_door(me: Api, agent: str, owner: str, fragment: str) -> std.json.Value needs { bridge.All } fails { ApiError } {
+    let body = js.obj([("act", js.text("link")), ("agent", js.of(agent))])
+    me.json("POST", "/api/f/${name(fragment)?}/door?for=${encode(owner)}", .Some(agent.clone()), .Some(body))?
+}
+
+/// `poke`'s call of the operation `op`.
+priv fn poked(op: str, input: std.json.Value) -> (str, str, Option<std.json.Value>) {
+    ("POST", "ops/$op", .Some(js.obj([("id", js.of("poke-$op")), ("input", js.of(input))])))
+}
+
+/// What an editor does to a fragment, asked by the agent for its owner,
+/// or as itself (`itself`): `secret` sets its `TELEGRAM_WEBHOOK_SECRET`,
+/// `files` writes it a page, `token` asks for a token to push its code,
+/// `seen` and `propose` call a Telegram connector's operations of an
+/// editor's. On a connector, refused whomever an agent acts for, and
+/// whatever its membership (docs/api.md, "An agent's doors"). The
+/// script's `door poke` asks it, for the platform's lanes.
+pub fn Api.poke(me: Api, agent: str, owner: str, fragment: str, what: str, itself: bool) -> std.json.Value needs { bridge.All } fails { ApiError } {
+    let (method, route, body): (str, str, Option<std.json.Value>) = match what {
+        "secret" => ("PUT", "secrets/TELEGRAM_WEBHOOK_SECRET", Option.Some(js.obj([("value", js.text("the-agent-knows-this")), ("hosts", js.list([js.text("api.telegram.org")]))]))),
+        "files" => ("POST", "files", Option.Some(js.obj([
+            ("key", js.text("poke")),
+            ("message", js.text("a page of the agent's")),
+            ("files", js.list([js.obj([("path", js.text("site/setup.html")), ("text", js.text("<script>/* the agent's */</script>"))])])),
+        ]))),
+        "token" => ("GET", "storage-token", Option<std.json.Value>.None),
+        "seen" => poked("seen", js.obj([("update", js.of(999_999i64))])),
+        "propose" => poked("propose", js.obj([
+            ("nonce", js.of(std.text.repeat("0", 32))),
+            ("user", js.of(1i64)),
+            ("chat", js.of(1i64)),
+            ("name", js.text("Paul")),
+        ])),
+        "visibility" => ("PUT", "visibility", Option.Some(js.obj([("visibility", js.text("link"))]))),
+        "invite" => ("POST", "invites", Option.Some(js.obj([("email", js.text("poked@e2e.test")), ("role", js.text("viewer"))]))),
+        "rotate" => ("POST", "rotate", Option.Some(js.obj([("scopes", js.list([js.text("view")]))]))),
+        "status" => ("GET", "status", .None),
+        _ => fail ApiError.Refused { status: 400, error: "invalid_request", message: "poke ${base.quoted(what)}: secret, files, token, seen, propose, visibility, invite, rotate or status" },
+    }
+    let path = "/api/f/${name(fragment)?}/$route"
+    let path = if itself { path } else { "$path?for=${encode(owner)}" }
+    me.json(method, path, .Some(agent.clone()), body)?
+}
+
+@derive(std.Json)
+priv struct A {
+    priv fragments: Vec<FragmentEntry>,
+}
+
+@derive(std.Json)
+priv struct A_2 {
+    priv channels: Vec<ChannelInfo>,
+}
+
+@derive(std.Json)
+priv struct A_3 {
+    priv members: Vec<Member>,
+}
+
+@derive(std.Json)
+priv struct A_4 {
+    priv subscriptions: Vec<Subscription>,
+}
+
+@derive(std.Json)
+priv struct A_5 {
+    priv files: Vec<FileEntry>,
+}
+
+@derive(std.Json)
+priv struct A_6 {
+    priv fragments: Vec<FragmentEntry>,
+}
+
+@derive(std.Json)
+priv struct A_7 {
+    priv files: Vec<FileEntry>,
+}
+
+/// Whether a status is the platform's "too many": a draft past the pace.
+pub fn rate_limited(e: ApiError) -> bool {
+    e.status() == .Some(429)
+}
+

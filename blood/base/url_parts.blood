@@ -1,0 +1,62 @@
+/// What a URL names, as the crate `url` reads it off one.
+namespace base
+
+/// A URL's host: `url::Host`.
+@derive(Eq)
+pub enum Host {
+    Domain(str),
+    Ipv4(std.sys.Ipv4Addr),
+    Ipv6(std.sys.Ipv6Addr),
+}
+
+/// The schemes the web knows: a URL of one always has a host (`file`
+/// aside), and a host of digits there is an address.
+priv const SPECIAL: [(str, Option<u16>); 6] = [("http", .Some(80)), ("https", .Some(443)), ("ws", .Some(80)), ("wss", .Some(443)), ("ftp", .Some(21)), ("file", .None)]
+
+/// `url.host()`: none where it names none. A host of a scheme the web does
+/// not know is a name, whatever it looks like.
+pub fn host(url: std.url.Url) -> Option<Host> {
+    let host = url.host
+    if host.is_empty() {
+        return .None
+    }
+    if host.starts_with("[") {
+        let v6 = base.must((try std.sys.Ipv6Addr.parse(host[1..host.len() - 1])).ok(), "a URL's own IPv6 address")
+        return .Some(Host.Ipv6(v6))
+    }
+    if SPECIAL.any({ s => s.0 == url.scheme }) {
+        if (try std.sys.Ipv4Addr.parse(host)) is .Ok(v4) {
+            return .Some(Host.Ipv4(v4))
+        }
+    }
+    .Some(Host.Domain(host.clone()))
+}
+
+/// `url.port_or_known_default()`.
+pub fn port(url: std.url.Url) -> Option<u16> {
+    if url.port is .Some(p) {
+        return .Some(p)
+    }
+    for (scheme, usual) in SPECIAL {
+        if scheme == url.scheme {
+            return usual
+        }
+    }
+    .None
+}
+
+/// `url.origin().ascii_serialization()`: its scheme, host and port (none
+/// where it is the scheme's own), or `null` for one with no origin to
+/// share (`data:`, `file:`, a scheme the web does not know).
+pub fn origin(url: std.url.Url) -> str {
+    if url.scheme == "blob" {
+        return match (try std.url.parse(url.path)) { .Ok(inner) => origin(inner), .Err(_) => "null" }
+    }
+    if !seq.has(["http", "https", "ws", "wss", "ftp"], url.scheme) {
+        return "null"
+    }
+    match url.port {
+        .Some(p) => "${url.scheme}://${url.host}:$p",
+        .None => "${url.scheme}://${url.host}",
+    }
+}

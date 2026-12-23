@@ -1,0 +1,128 @@
+namespace fragment.bridge.api
+
+priv fn listed(name: str, kind: str, owned: bool) -> FragmentEntry {
+    FragmentEntry { name: name.clone(), role: "editor", kind: kind.clone(), owned, title: "" }
+}
+
+/// Valid: the chat its owner owns labelled `<label>-chat`, whatever its
+/// suffix. Invalid: none, an app of that label, a chat of someone
+/// else's of it, another agent's chat, or a chat whose label only
+/// starts the same: no chat of its own.
+test "an agents own chat is its owners labelled for it" {
+    let list = [
+        listed("juniper-chat--p2m4", "app", true),
+        listed("juniper-chat--r7t5", "chat", false),
+        listed("juniper-chats--b3c4", "chat", true),
+        listed("maple-chat--z8w6", "chat", true),
+        listed("juniper-chat--h6j7", "chat", true),
+    ]
+    assert own_chat("juniper--k3x9", list) == .Some("juniper-chat--h6j7")
+    assert own_chat("maple--q4w5", list) == .Some("maple-chat--z8w6") // a chat's suffix is its own
+    assert own_chat("maple-2--q4w5", list) == .None
+    assert own_chat("juniper--k3x9", list[..4]) == .None // only its owner's chat of that label
+    assert own_chat("loner--k3x9", []) == .None
+}
+
+/// Goal (Paul, 2026-10-26): an agent's SimpleX chat has one name, its
+/// label's, chosen once (a valid name, its suffix the platform's
+/// alphabet), and its home is that chat only while its agent.json says
+/// `simplex` and its link names it, else its own chat. Valid: either
+/// way. Invalid: agent.json naming anything else or not JSON; `simplex`
+/// with no SimpleX chat (its own chat); its SimpleX chat named and not
+/// made yet (waited for, then its own chat); its own chat one it is not
+/// in, or another agent's, or someone else's (none).
+test "an agents home is its simplex chat or its own" {
+    assert simplex_label("juniper--k3x9") == "juniper-simplex"
+    assert simplex_chat_name("juniper--k3x9", [0, 31, 32, 255]) == "juniper-simplex--a9a9"
+    let made = simplex_chat_name("juniper--k3x9", [7, 100, 200, 13])
+    assert made.starts_with("juniper-simplex--") && made.len() == "juniper-simplex--".len() + 4 && (try name(made)).is_ok() // {made}
+    assert std.bytes.of_str(made[17..]).all({ b => seq.has(SUFFIX_ALPHABET, b) }) // {made}
+    let simplex = b"{\"tier\":\"cheap\",\"home\":\"simplex\"}"
+    assert Home.of(.Some(simplex)) == Home.Simplex
+    assert Home.of(.None) == Home.Chat
+    for chat in ["{\"tier\":\"cheap\"}", "{\"home\":\"chat\"}", "{\"home\":\"telegram\"}", "{\"home\":true}", "not json"] {
+        assert Home.of(.Some(std.bytes.of_str(chat))) == Home.Chat // {chat:?}
+    }
+    let list = [listed("juniper-chat--p2m4", "app", true), listed("juniper-chat--r7t5", "chat", false), listed("maple-chat--z8w6", "chat", true), listed("juniper-chat--h6j7", "chat", true)]
+    let sx = Option.Some("juniper-simplex--w9x2")
+    let own = HomeChat.In("juniper-chat--h6j7")
+    // its SimpleX chat made (in its own list): its home, waited or not
+    let made: Vec<FragmentEntry> = list.to_vec()
+    made.push(listed("juniper-simplex--w9x2", "chat", true))
+    for waited in [false, true] {
+        assert home_chat("juniper--k3x9", Home.Simplex, sx, .None, made, made, waited) == HomeChat.In("juniper-simplex--w9x2")
+    }
+    // named and not made yet (Alex's review of #620): waited for, then its own chat; none of its own, nowhere
+    assert home_chat("juniper--k3x9", Home.Simplex, sx, .None, list, list, false) == HomeChat.Unmade
+    assert home_chat("juniper--k3x9", Home.Simplex, sx, .None, list, list, true) == own // waited its most: its own chat
+    assert home_chat("loner--k3x9", Home.Simplex, sx, .None, [], [], true) == HomeChat.Nowhere
+    assert home_chat("juniper--k3x9", Home.Chat, sx, .None, list, list, false) == own // its home its own chat: no wait
+    assert home_chat("juniper--k3x9", Home.Simplex, .None, .None, list, list, false) == own // no SimpleX chat: its own
+    assert home_chat("juniper--k3x9", Home.Chat, .None, .None, list, list[..3], false) == HomeChat.Nowhere // its own chat, left: none
+    assert home_chat("juniper--k3x9", Home.Chat, .None, .None, list[..3], list, false) == HomeChat.Nowhere // only its owner's chat of that label
+    assert home_chat("maple-2--q4w5", Home.Chat, .None, .None, list, list, false) == HomeChat.Nowhere
+    assert home_chat("loner--k3x9", Home.Simplex, .None, .None, [], [], false) == HomeChat.Nowhere
+    // its SimpleX a door (D3): that chat, its computer's link first while it has one
+    let door = Option.Some("juniper-simplex--d3d3")
+    let with_door: Vec<FragmentEntry> = list.to_vec()
+    with_door.push(listed("juniper-simplex--d3d3", "chat", true))
+    assert home_chat("juniper--k3x9", Home.Simplex, .None, door, with_door, with_door, false) == HomeChat.In("juniper-simplex--d3d3")
+    let both: Vec<FragmentEntry> = seq.joined(made, [listed("juniper-simplex--d3d3", "chat", true)])
+    assert home_chat("juniper--k3x9", Home.Simplex, sx, door, both, both, false) == HomeChat.In("juniper-simplex--d3d3") // its door first, as Settings shows it
+    assert home_chat("juniper--k3x9", Home.Simplex, sx, door, both, made, false) == HomeChat.In("juniper-simplex--w9x2") // a door it is not in: its link's chat
+    assert home_chat("juniper--k3x9", Home.Simplex, sx, door, with_door, with_door, false) == HomeChat.In("juniper-simplex--d3d3") // its link's chat not made: its door, no wait
+    assert home_chat("juniper--k3x9", Home.Chat, .None, door, with_door, with_door, false) == own // its home its own chat: never its door
+    assert home_chat("juniper--k3x9", Home.Simplex, .None, door, list, list, false) == own // a door it is no longer in: its own chat
+}
+
+/// Goal: the chats a routine's home reads the members of, to find its
+/// agent's SimpleX door: its owner's chats it is in labelled as SimpleX
+/// chats (as Settings labels a connector, and offers one), its own
+/// label's first, a bounded few. Invalid: a chat of another label,
+/// another owner's, one it is not in, an app.
+test "a simplex doors candidates are its owners simplex chats it is in" {
+    for (l, yes) in [("juniper-simplex", true), ("juniper-simplex-2", true), ("long-name-simplex-12", true), ("simplex", false), ("juniper-simplexy", false), ("juniper-simplex-", false), ("juniper-simplex-a", false), ("juniper-chat", false)] {
+        assert simplex_labelled(l) == yes // {l}
+    }
+    let owners = [
+        listed("juniper-chat--h6j7", "chat", true),
+        listed("weekend-simplex--f6f6", "chat", true),
+        listed("talk--a1a1", "chat", true),
+        listed("juniper-simplex-2--b2b2", "chat", true),
+        listed("theirs-simplex--c3c3", "chat", false),
+        listed("juniper-simplex--d4d4", "app", true),
+        listed("left-simplex--e5e5", "chat", true),
+    ]
+    let mine: Vec<FragmentEntry> = seq.keep(owners, { f => f.name != "left-simplex--e5e5" })
+    assert door_candidates("juniper--k3x9", owners, mine) == ["juniper-simplex-2--b2b2", "weekend-simplex--f6f6"]
+    // its own label's first, then by name, whatever order the list has them in (as Settings orders them)
+    let two: Vec<FragmentEntry> = [listed("weekend-simplex--f6f6", "chat", true), listed("juniper-simplex-2--b2b2", "chat", true), listed("alpha-simplex--g7g7", "chat", true), listed("juniper-simplex--z9z9", "chat", true)].clone()
+    let want = ["juniper-simplex--z9z9", "juniper-simplex-2--b2b2", "alpha-simplex--g7g7", "weekend-simplex--f6f6"]
+    assert door_candidates("juniper--k3x9", two, two) == want
+    two.reverse()
+    assert door_candidates("juniper--k3x9", two, two) == want
+    let many: Vec<FragmentEntry> = [n for n in 0..20].map({ i => listed("talk-$i-simplex--k3x9", "chat", true) })
+    assert door_candidates("juniper--k3x9", many, many).len() == fragment.bridge.limits.HOME_DOORS_MAX
+}
+
+test "names and queries stay in their route" {
+    assert (try name("talk--k3x9")).is_ok()
+    for bad in ["", "../x", "a/b", "a?b", "a b"] {
+        assert (try name(bad)).is_err() // {bad}
+    }
+    assert encode("id:ab cd/") == "id%3Aab%20cd%2F"
+    assert (ApiError.Refused { status: 503, error: "", message: "" }).retryable()
+    assert (ApiError.Refused { status: 429, error: "", message: "" }).retryable()
+    assert !(ApiError.Refused { status: 409, error: "", message: "" }).retryable()
+    assert (ApiError.Refused { status: 403, error: "", message: "" }).gone()
+    assert ApiError.Transport("x").retryable()
+}
+
+test "file changes are the routes" {
+    let v = js.all([
+        FileChange.Text { path: "SOUL.md", text: "x" },
+        FileChange.Base64 { path: "a.png", base64: "AA==" },
+        FileChange.Delete { path: "old.md", delete: true },
+    ])
+    assert v == js.list([js.obj([("path", js.text("SOUL.md")), ("text", js.text("x"))]), js.obj([("path", js.text("a.png")), ("base64", js.text("AA=="))]), js.obj([("path", js.text("old.md")), ("delete", js.yes(true))])])
+}

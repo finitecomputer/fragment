@@ -1,0 +1,30 @@
+/// What of a call is reckoned without its runtime: `blood test cell -k "ops:"`.
+namespace fragment.cell.ops
+
+test "ops: a callers id is its own, and an askers apart from its agents" {
+    assert callers_id("npub1a", .None, "x/y") == "npub1a/x/y"
+    assert callers_id("npub1a", .Some("anon:b"), "x") == "npub1a~anon:b/x"
+}
+
+test "ops: an app is told whom an agent calls for, and which agent" {
+    assert told("anon:a", .None) == ("anon:a", .None)
+    assert told("anon:a", .Some("anon:b")) == ("anon:b", .Some("anon:a"))
+}
+
+test "ops: an ids input is kept as one hash of its operation and text" {
+    // printf 'say\n{"text":"hi"}' | shasum -a 256
+    assert input_sha("say", r#"{"text":"hi"}"#) == "a13514a48be6ff5c52e4cce0b945e7fbdcc085633ce79196c1c34649028ed7fd"
+}
+
+test "ops: what the facet refuses" {
+    assert refused(fragment.core.facet.Refusal.StorageFull, "say").message() == "the app's database is full (${fragment.proto.limits.APP_DB_MAX_BYTES / (1024 * 1024)} MiB): the mutation was rolled back"
+    assert refused(fragment.core.facet.Refusal.UnknownOperation, "say").message() == "the app has no method \"say\""
+    assert refused(fragment.core.facet.Refusal.ConflictingBody, "say").code == fragment.core.facet.Refusal.ConflictingBody.code()
+}
+
+test "ops: a levers wait is a duration" {
+    assert lever_ms(js.parse(r#"{"ms":0}"#)?)? == 0 && lever_ms(js.parse(r#"{"ms":5}"#)?)? == 5
+    for bad in ["{}", r#"{"ms":-1}"#, r#"{"ms":1.5}"#, r#"{"ms":"5"}"#] {
+        assert (try lever_ms(js.parse(bad)?)) is .Err(e) && e.message() == "ms is a duration"
+    }
+}

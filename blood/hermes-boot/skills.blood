@@ -1,0 +1,736 @@
+/// The skills every profile finds beyond its own (docs/computers.md):
+///
+/// - The managed skills (decision 17): the owner's skills fragment's
+///   `skills/`, the blessed `skills` template's release beneath any file of
+///   the fragment's own at the same path. The boot installs them read-only
+///   at `MANAGED_DIR`. The owner's skills fragment is found as the
+///   computer's first agent acting for its owner (`for`): of the owner's
+///   fragments, one of kind `skills` they own. None
+///   means no managed skills, and what was installed goes: the skills a
+///   person's settings list are their agents' (the shell reads the same
+///   fragment).
+/// - Hermes' pinned bundled skills, except its Google OAuth skill (the
+///   managed google-workspace-finite uses the platform's connection).
+///   Read-only copies in PLATFORM_VIEW, withheld when a managed skill takes
+///   the same name or alias: Hermes' external dirs share one rank.
+/// - Hermes' optional skills the owner switched on: one marker file each in
+///   their skills fragment (`optional/hermes/<id>.on`, the shell's Skills
+///   page writes it). Read-only copies of the image's own
+///   (`OPTIONAL_DIR`) in PLATFORM_VIEW, beside the bundled ones; withheld
+///   when a managed or bundled skill takes the same name or alias, and
+///   removed once switched off (`settle_optional`).
+/// - The platform skill, `fragment`, unless a managed skill takes its name:
+///   the `fragment` CLI's own skill (`fragment skill`) after a page of what
+///   the computer adds (`computer.md`), written at the image's build into
+///   `PLATFORM_DIR` (`hermes-boot build-info`), so it is the binary's in the
+///   image, and shown to the profiles in `PLATFORM_VIEW` (`settle_platform`,
+///   at each start and after each install).
+///
+/// Every profile names both in `skills.external_dirs` (hermes.rs). Hermes
+/// ranks a profile's own `skills/` (its agent fragment's, synced: sync.rs)
+/// above its external dirs, so an agent's own skill wins over a managed one
+/// or the platform's. Its external dirs are one rank: two skills there of
+/// one name are ambiguous, and Hermes finds neither by it (since v0.21.6;
+/// v0.21.5 took the first dir's). So a managed `fragment` wins
+/// over the platform skill by the platform skill leaving the view.
+///
+/// The plan is a pure function (`pick`, `plan`); `install` carries it out.
+namespace fragment.hermes_boot.skills
+
+/// Where the managed skills are installed: under `/data`, so a wake finds
+/// the last install and fetches only what changed since.
+pub const MANAGED_DIR: str = "/data/hermes/managed-skills"
+/// What the installed files were, by path under `MANAGED_DIR`: the
+/// listing's version of each (`lastCommitSha`).
+pub const MANIFEST: str = "/data/hermes-sync/managed-skills.json"
+/// The managed set's files in the skills fragment.
+pub const PREFIX: str = "skills/"
+/// Bounds on what one install takes (the platform's own are below these:
+/// crates/templates `blessed::DATA_*`): files, each file, and all of them.
+pub const FILES_MAX: u64 = 1_000
+pub const FILE_MAX_BYTES: u64 = 256 * 1024
+pub const TOTAL_MAX_BYTES: u64 = 8 * 1024 * 1024
+/// Files fetched at once.
+pub const FETCH_AT_ONCE: u64 = 8
+/// A path under `MANAGED_DIR` is at most this long, and this deep.
+priv const PATH_MAX: u64 = 300
+priv const DEPTH_MAX: u64 = 8
+/// While the owner has no skills fragment, it is looked for this often
+/// rather than every `SKILLS_EVERY_MS` (main.rs): a person who lacks one
+/// adds it from the shell's settings, and their agents have it within
+/// about this.
+pub const ABSENT_EVERY_MS: u64 = 60_000
+
+/// The skill files Hermes indexes into a system prompt under `dirs` (the
+/// SKILL.md and DESCRIPTION.md files, links followed, as its skills-index
+/// snapshot watches them; it passes over some folders this walks, such as
+/// a skill's `scripts/`, which only asks a refresh it did not need), each
+/// its path and bytes, for `hermes::prompt_inputs`; and whether a bound cut
+/// it short. Each dir gives at most `FILES_MAX` files (an install's own
+/// bound, so the managed set is watched whole beside the platform's), each
+/// of at most `FILE_MAX_BYTES` (a larger one counts as its size alone),
+/// `DEPTH_MAX` deep. A directory that cannot be read counts as empty.
+pub fn indexed(dirs: [str]) -> (Vec<(str, Vec<u8>)>, bool) needs { bridge.All } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let cut = false
+    for root in dirs {
+        let found = 0u64
+        let full = false
+        let pending: Vec<(str, u64)> = [(root.clone(), 0)]
+        while !full {
+            let (dir, depth) = pending.pop() ?? { break }
+            let entries: Vec<str> = seq.map(files.read_dir(dir) ?? [], { e => e.path.clone() })
+            entries.sort()
+            for path in entries {
+                let meta = files.metadata(path) ?? { continue }
+                let name = paths.file_name(path) ?? ""
+                if meta.is_dir() {
+                    if depth < DEPTH_MAX {
+                        pending.push((path.clone(), depth + 1))
+                    } else {
+                        cut = true
+                    }
+                } else if name == "SKILL.md" || name == "DESCRIPTION.md" {
+                    if found >= FILES_MAX {
+                        cut = true
+                        full = true
+                        break
+                    }
+                    found += 1
+                    let bytes = if meta.len <= FILE_MAX_BYTES { files.read(path) ?? [] } else { std.bytes.of_str("${meta.len}") }
+                    out.push((path.clone(), bytes))
+                }
+            }
+        }
+    }
+    (out, cut)
+}
+
+/// Where the platform skill is: in the image, read-only to the agents.
+pub const PLATFORM_DIR: str = "/opt/fragment/skills"
+/// Hermes' skills, moved out of its sync source at the image's build.
+pub const BUNDLED_DIR: str = "/opt/fragment/bundled-skills"
+/// Where the profiles find it: a copy of it while no managed skill takes
+/// its name (`settle_platform`), the boot's, read-only to the agents. In
+/// the boot's run directory: made at each start, never saved.
+pub const PLATFORM_VIEW: str = "/var/lib/fragment-run/platform-skills"
+/// Its name, which a managed or an agent's own skill of the same name
+/// shadows; and its path under `PLATFORM_DIR` (`<category>/<name>/`).
+pub const PLATFORM_NAME: str = "fragment"
+pub const PLATFORM_PATH: str = "platform/fragment/SKILL.md"
+/// Hermes' optional skills, in the image as upstream ships them (any
+/// depth: `<category>/<name>` or `<category>/<group>/<name>`), not
+/// activated by default: the owner switches each on.
+pub const OPTIONAL_DIR: str = "/opt/hermes/optional-skills"
+/// The owner's switches in their skills fragment: an `<id>.on` file under
+/// this prefix for each optional skill switched on, its id its path under
+/// `OPTIONAL_DIR`. One file a switch, so two pages switching two skills
+/// never undo each other. What a file holds is not read.
+pub const OPTIONAL_PREFIX: str = "optional/hermes/"
+pub const OPTIONAL_SUFFIX: str = ".on"
+/// At most this many are switched on (the rest are refused): each is a
+/// line of every turn's skills index.
+pub const OPTIONAL_MAX: u64 = 256
+/// The last install's switches, under `/data`: a wake shows them before
+/// its first install answers.
+pub const OPTIONAL_CHOSEN: str = "/data/hermes-sync/optional-skills.json"
+/// Which optional skills the view holds, beside it in the boot's run
+/// directory (made at each start, as the view is): what a switch turned
+/// off removes.
+pub const OPTIONAL_SHOWN: str = "/var/lib/fragment-run/optional-skills.json"
+/// The external dirs every profile names: the managed set, and the
+/// platform skill's view.
+pub const EXTERNAL_DIRS: [str; 2] = [MANAGED_DIR, PLATFORM_VIEW]
+/// The page the computer adds to the CLI's skill.
+priv const COMPUTER_PAGE: str = EMBED_COMPUTER_MD
+/// The platform skill's description, which Hermes lists in every turn's
+/// prompt (its skills index): what makes an agent load it.
+priv const PLATFORM_DESCRIPTION: str = "You are an agent on a Fragment computer: what that is, and the `fragment` CLI in your terminal, which acts as you. Load it before you list, read, make, change, deploy or share your owner's fragments (apps, sites, brains, chats), when asked what you can do here, to ask another of your owner's agents (`fragment ask`), for anything later or recurring (`fragment schedule`), to search past conversations and brains (`fragment search`), and for your owner's connections (Google: GOOGLE_OAUTH_ACCESS_TOKEN) or your desktop."
+/// The platform skill is a page or two, not a manual. 20 KiB since
+/// 2026-10-22: the computer's page's "Files your owner sends you" took it
+/// past 16 KiB, which it had all but reached. 21 KiB since 2026-11-18:
+/// what a sleep ends took it past 20 KiB, which it had reached exactly.
+/// 22 KiB since 2026-12-07: Firecrawl deep-research, OCR, and monitoring
+/// pointers in computer.md (FIN-1128..FIN-1130), and how a long job keeps
+/// its computer awake (FIN-1198), took it past 21 KiB. 23 KiB since
+/// 2026-12-16: how an agent acts on people's comments on an app's
+/// elements (FIN-205) took it past 22 KiB, which it had all but reached.
+pub const PLATFORM_MAX_BYTES: u64 = 23 * 1024
+
+/// The platform skill: `cli_skill` (what `fragment skill` prints, a skill
+/// named `fragment`) with the computer's page before its body, and the
+/// computer's description. Refused unless the CLI's skill is one named
+/// `fragment`, and the whole is within `PLATFORM_MAX_BYTES`.
+pub fn platform_skill(cli_skill: str) -> str fails { base.Oops } {
+    let rest = cli_skill.strip_prefix("---\n") ?? fail base.oops("`fragment skill` printed no skill: no frontmatter")
+    let (front, body) = base.split_once(rest, "\n---\n") ?? fail base.oops("`fragment skill` printed no skill: no frontmatter")
+    if !front.lines().any({ l => base.trimmed_end(l) == "name: $PLATFORM_NAME" }) {
+        fail base.oops("`fragment skill` printed a skill not named $PLATFORM_NAME: ${base.quoted(front)}")
+    }
+    let description = std.json.encode(PLATFORM_DESCRIPTION)
+    let skill = "---\nname: $PLATFORM_NAME\ndescription: $description\n---\n\n${base.trimmed(COMPUTER_PAGE)}\n\n${base.trimmed(body)}\n"
+    if skill.len() > PLATFORM_MAX_BYTES {
+        fail base.oops("the platform skill is ${skill.len()} bytes, past $PLATFORM_MAX_BYTES")
+    }
+    skill
+}
+
+/// Writes the platform skill whole under `dir` (the image's build: root's,
+/// readable by all).
+pub fn write_platform_skill(dir: str, skill: str) needs { bridge.All } fails { os.Error } {
+    write_file(dir, PLATFORM_PATH, std.bytes.of_str(skill))?
+}
+
+/// At image build, every concrete reference mentioned by a bundled or
+/// platform skill must exist. Walk bounded trees iteratively, and check
+/// their text helpers too: a reference may itself point to another file.
+pub fn check_references(dir: str) needs { bridge.All } fails { os.Error } {
+    let pending: Vec<(str, Option<str>, u64)> = [(dir.clone(), .None, 0)]
+    let count = 0u64
+    while pending.try_pop() is .Some((dir, root, depth)) {
+        assert depth <= DEPTH_MAX // the image's skill tree is bounded
+        let root = if files.is_file(paths.join(dir, "SKILL.md")) { Option.Some(dir.clone()) } else { root }
+        for entry in files.read_dir(dir)? {
+            count += 1
+            assert count <= 10_000 // the pinned bundled set is bounded
+            if entry.kind is .Dir {
+                pending.push((entry.path.clone(), root.clone(), depth + 1))
+            } else if root is .Some(root) {
+                let bytes = files.read(entry.path)?
+                let text = std.text.from_utf8(bytes) ?? { continue }
+                for reference in fragment.hermes_boot.skill_references.paths(text) {
+                    if !files.exists(paths.join(root, reference)) {
+                        fail os.error(.InvalidData, "${entry.path} mentions missing $reference")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// When the next install of the managed skills is due after one that found
+/// the owner's skills fragment (`Some(true)`), found none (`Some(false)`),
+/// or did not answer (`None`): sooner while there is none.
+pub fn next_install_ms(found: Option<bool>, every_ms: u64) -> u64 {
+    match found {
+        .Some(false) => std.num.min(every_ms, ABSENT_EVERY_MS),
+        .Some(true) | .None => every_ms,
+    }
+}
+
+/// The owner's skills fragment among the fragments the agent reaches acting
+/// for them: kind `skills`, owned by them (a skills fragment someone else
+/// shared with them is not theirs to install). One labelled `skills` first
+/// (the shell makes it so), else the first by name.
+pub fn pick(fragments: [fragment.bridge.api.FragmentEntry]) -> Option<str> {
+    let theirs: Vec<str> = seq.map(seq.keep(fragments, { f => f.kind == "skills" && f.owned }), { f => f.name.clone() })
+    theirs.sort()
+    let labelled = theirs.find({ n => (base.rsplit_once(n, "--") is .Some((label, _)) && label == "skills") })
+    if labelled is .Some(_) { return labelled }
+    if theirs.is_empty() { .None } else { .Some(theirs[0].clone()) }
+}
+
+// `Installed`, below, is sorted.Map<str, str>:
+// Installed files: path under `MANAGED_DIR` → the version installed.
+
+/// One install's steps.
+@derive(Default, Eq)
+pub struct Plan {
+    /// (path under `MANAGED_DIR`, its path in the fragment, its version)
+    pub fetch: Vec<(str, str, str)>,
+    /// paths under `MANAGED_DIR` to delete
+    pub remove: Vec<str>,
+    /// what is installed once it is done
+    pub wanted: sorted.Map<str, str>,
+    /// files of the listing left out, and why
+    pub refused: Vec<(str, str)>,
+}
+
+/// Whether `rel` is a path a managed file may have under `MANAGED_DIR`.
+pub fn valid_rel(rel: str) -> bool {
+    let parts: Vec<str> = rel.split("/")
+    !rel.is_empty()
+        && rel.len() <= PATH_MAX
+        && parts.len() <= DEPTH_MAX
+        && parts.all({ p => !p.is_empty() && p != "." && p != ".." && !p.starts_with(".") && p != "__pycache__" })
+        && std.bytes.of_str(rel).all({ b => b > 0x20 && b < 0x7f && b != '\\' })
+}
+
+/// The steps from what is installed to the listing's managed set: fetch
+/// what is new or changed, remove what the listing no longer has. A file
+/// past a bound or at a path that is no safe path is refused, never
+/// fetched; the rest of the set still installs.
+pub fn plan(listing: Option<Vec<fragment.bridge.api.FileEntry>>, installed: sorted.Map<str, str>) -> Plan {
+    let out = Plan.default()
+    let total = 0u64
+    for f in listing ?? [] {
+        let rel = f.path.strip_prefix(PREFIX) ?? { continue }
+        let refused = if !valid_rel(rel) {
+            "not a safe path"
+        } else if f.size > FILE_MAX_BYTES {
+            "larger than a managed file may be"
+        } else if out.wanted.len() >= FILES_MAX {
+            "past the managed set's files"
+        } else if total + f.size > TOTAL_MAX_BYTES {
+            "past the managed set's bytes"
+        } else {
+            ""
+        }
+        if !refused.is_empty() {
+            out.refused.push((f.path.clone(), refused.clone()))
+            continue
+        }
+        total += f.size
+        if installed.get(rel) != .Some(f.last_commit_sha.clone()) || f.last_commit_sha.is_empty() {
+            out.fetch.push((rel.clone(), f.path.clone(), f.last_commit_sha.clone()))
+        }
+        out.wanted.insert(rel.clone(), f.last_commit_sha.clone())
+    }
+    out.remove = seq.keep(installed.keys(), { p => !out.wanted.contains(p) })
+    out
+}
+
+/// Which installed paths are a skill's `SKILL.md`: what the profiles see.
+pub fn skill_names(installed: sorted.Map<str, str>) -> sorted.Set<str> {
+    let dirs = seq.filter_map(installed.keys(), { p => (try p.strip_suffix("/SKILL.md")).ok().map({ move d => d.clone() }) })
+    sorted.Set.of(dirs.map({ d => last_part(d) }))
+}
+
+/// What is after the last `/` of `rel`: Rust's `rsplit('/').next()`.
+priv fn last_part(rel: str) -> str {
+    match base.rsplit_once(rel, "/") {
+        .Some((_, name)) => name,
+        .None => rel.clone(),
+    }
+}
+
+/// The name Hermes gives the skill whose `SKILL.md` reads `text`, in a
+/// directory named `dir_name`: its frontmatter's `name` (quoted or not),
+/// else the directory's.
+pub fn skill_name(text: str, dir_name: str) -> str {
+    let text = (text.strip_prefix("\u{feff}") ?? text).replace("\r\n", "\n")
+    let rest = text.strip_prefix("---\n") ?? ""
+    let front = match base.split_once(rest, "\n---") {
+        .Some((front, _)) => front,
+        .None => "",
+    }
+    for l in front.lines() {
+        let v = l.strip_prefix("name:") ?? { continue }
+        let name = base.trimmed(unquoted(base.trimmed(v)))
+        return if name.is_empty() { dir_name.clone() } else { name.clone() }
+    }
+    dir_name.clone()
+}
+
+/// `s` with every quote at its ends off: Rust's `trim_matches(['"', '\''])`.
+priv fn unquoted(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let (from, to) = (0u64, b.len())
+    while from < to && (b[from] == '"' || b[from] == '\'') { from += 1 }
+    while to > from && (b[to - 1] == '"' || b[to - 1] == '\'') { to -= 1 }
+    base.part(s, from, to) ?? ""
+}
+
+/// Whether a managed skill takes the platform skill's name: a `SKILL.md`
+/// installed under `dir` (as `installed` lists them) that Hermes names
+/// `PLATFORM_NAME`.
+pub fn shadows_platform(dir: str, installed: sorted.Map<str, str>) -> bool needs { bridge.All } {
+    for rel in installed.keys() {
+        if rel != "SKILL.md" && !rel.ends_with("/SKILL.md") { continue }
+        let path = paths.join(dir, rel)
+        let dir_name = paths.file_name(paths.parent(path) ?? "") ?? ""
+        // bounded: a managed file is at most FILE_MAX_BYTES
+        let text = files.read_to_string(path) ?? { continue }
+        if skill_name(text, dir_name) == PLATFORM_NAME { return true }
+    }
+    false
+}
+
+/// Shows the platform skill to the profiles: in `view`, a copy of
+/// `platform`'s (written whole when it differs) unless a managed skill
+/// installed in `dir` (as `manifest` lists them) takes its name, when it
+/// leaves the view. The view is there either way: Hermes skips an external
+/// dir it does not find until the profile's config changes. Whether it is
+/// shown.
+pub fn settle_platform(dir: str, manifest: str, platform: str, view: str) -> bool needs { bridge.All } fails { os.Error } {
+    files.create_dir_all(view)?
+    if shadows_platform(dir, load_manifest(manifest)) {
+        remove_file(view, PLATFORM_PATH)
+        return false
+    }
+    let skill = files.read(paths.join(platform, PLATFORM_PATH))?
+    let there = (try files.read(paths.join(view, PLATFORM_PATH))).ok()
+    if there != .Some(skill.clone()) {
+        write_file(view, PLATFORM_PATH, skill)?
+    }
+    true
+}
+
+/// Expose the image's bundled skills without copying them into a saved
+/// profile. Upstream's pinned tree is category/name/SKILL.md, at most
+/// FILES_MAX directories. Managed names and aliases win by withholding the
+/// corresponding copy; removal restores it on the next settle. Agent-owned
+/// skills win through Hermes' own higher profile tier.
+pub fn settle_bundled(dir: str, manifest: str, bundled: str, view: str) needs { bridge.All } fails { os.Error } {
+    let managed = managed_names(dir, manifest)?
+    for (rel, name, alias) in bundled_skills(bundled)? {
+        let target = paths.join(view, rel)
+        if managed.contains(name) || managed.contains(alias) || managed.contains(rel) {
+            if files.exists(target) { files.remove_dir_all(target)? }
+        } else if !files.is_file(paths.join(target, "SKILL.md")) {
+            // The source is immutable for this image's life and the
+            // view is rebuilt at every boot, so copy once. Copies keep
+            // Hermes' resolved-path trust check inside its search root;
+            // symlinks outside it warn on every skill_view call.
+            copy_bundled_skill(paths.join(bundled, rel), target)?
+        }
+    }
+}
+
+/// The names, aliases and paths of the managed skills installed in `dir`
+/// (as `manifest` lists them): what an image's skill of the same yields to.
+priv fn managed_names(dir: str, manifest: str) -> sorted.Set<str> needs { bridge.All } fails { os.Error } {
+    let managed: sorted.Set<str> = sorted.Set.new()
+    for rel in load_manifest(manifest).keys() {
+        if rel != "SKILL.md" && !rel.ends_with("/SKILL.md") { continue }
+        let parent = base.must(paths.parent(rel), "a skill has a directory")
+        let alias = base.must(if paths.file_name(parent) is .Some(n) { Option.Some(n) } else { paths.file_name(dir) }, "a skill has a name")
+        let text = files.read_to_string(paths.join(dir, rel))?
+        managed.insert(skill_name(text, alias))
+        managed.insert(alias)
+        managed.insert(parent)
+    }
+    managed
+}
+
+/// Each skill of the image's bundled tree (`<category>/<name>/SKILL.md`):
+/// its path under the tree, its name, and its alias (its directory's).
+priv fn bundled_skills(bundled: str) -> Vec<(str, str, str)> needs { bridge.All } fails { os.Error } {
+    let out: Vec<(str, str, str)> = []
+    for category in files.read_dir(bundled)? {
+        if !(category.kind is .Dir) { continue }
+        for skill in files.read_dir(category.path)? {
+            let page = paths.join(skill.path, "SKILL.md")
+            if !(skill.kind is .Dir) || !files.is_file(page) { continue }
+            assert out.len() < FILES_MAX // the pinned bundled tree is bounded
+            let name = skill_name(files.read_to_string(page)?, skill.name)
+            out.push((paths.join(category.name, skill.name), name, skill.name.clone()))
+        }
+    }
+    out
+}
+
+/// The optional skills a skills fragment's listing switches on: each
+/// `<id>.on` under `OPTIONAL_PREFIX` whose id is a safe path, at most
+/// `OPTIONAL_MAX`. The rest are refused, and why.
+pub fn switched_on(listing: [fragment.bridge.api.FileEntry]) -> (sorted.Set<str>, Vec<(str, str)>) {
+    let on: sorted.Set<str> = sorted.Set.new()
+    let refused: Vec<(str, str)> = []
+    for f in listing {
+        let p = f.path.strip_prefix(OPTIONAL_PREFIX) ?? { continue }
+        let id = p.strip_suffix(OPTIONAL_SUFFIX) ?? { continue }
+        if !valid_rel(id) {
+            refused.push((f.path.clone(), "not a safe path"))
+        } else if on.len() >= OPTIONAL_MAX {
+            refused.push((f.path.clone(), "past the optional skills switched on"))
+        } else {
+            on.insert(id.clone())
+        }
+    }
+    (on, refused)
+}
+
+/// What one settle of the optional skills did, for the log.
+@derive(Default, Eq)
+pub struct OptionalShown {
+    /// in the view now
+    pub shown: Vec<str>,
+    /// switched on, but this image has no such skill (another pin's)
+    pub missing: Vec<str>,
+    /// switched on, but a managed or bundled skill takes its name
+    pub withheld: Vec<str>,
+    /// could not be copied, and why
+    pub failed: Vec<(str, str)>,
+}
+
+/// Shows the optional skills switched on (as `chosen` lists them) to the
+/// profiles: read-only copies of the image's (`optional`) in `view`, at
+/// their path under it, as bundled ones are. One the image lacks, or whose
+/// name or alias a managed skill, a bundled one or the platform skill
+/// takes, is left out: Hermes' external dirs share one rank, where two of
+/// a name are ambiguous. One switched off since goes (`shown` lists what
+/// the view holds). One that fails to copy is said and the rest show.
+pub fn settle_optional(dir: str, manifest: str, bundled: str, optional: str, chosen: str, shown: str, view: str) -> OptionalShown needs { bridge.All } fails { os.Error } {
+    let wanted: sorted.Set<str> = sorted.Set.of(seq.keep(load_set(chosen).list(), { id => valid_rel(id) }))
+    let before: sorted.Set<str> = sorted.Set.of(seq.keep(load_set(shown).list(), { id => valid_rel(id) }))
+    // switched off goes first, whatever fails below
+    for id in before.list() {
+        if !wanted.contains(id) { remove_dir(view, id) }
+    }
+    let taken = managed_names(dir, manifest)?
+    taken.insert(PLATFORM_NAME.clone())
+    if files.is_dir(bundled) {
+        for (rel, name, alias) in bundled_skills(bundled)? {
+            taken.insert(name.clone())
+            taken.insert(alias.clone())
+            taken.insert(rel.clone())
+        }
+    }
+    let out = OptionalShown.default()
+    let show: sorted.Set<str> = sorted.Set.new()
+    for id in wanted.list() {
+        // bounded: the image's own file
+        let text = files.read_to_string(paths.join(paths.join(optional, id), "SKILL.md")) ?? {
+            out.missing.push(id.clone())
+            continue
+        }
+        let alias = last_part(id)
+        let name = skill_name(text, alias)
+        if taken.contains(name) || taken.contains(alias) || taken.contains(id) {
+            out.withheld.push(id.clone())
+        } else {
+            show.insert(id.clone())
+        }
+    }
+    for id in before.list() {
+        if !show.contains(id) { remove_dir(view, id) }
+    }
+    // listed before any is copied: a copy cut short still goes once
+    // switched off
+    let either = before.list()
+    either.append_move(show.list())
+    save_json(shown, sorted.Set.of(either))?
+    for id in show.list() {
+        let target = paths.join(view, id)
+        if !files.is_file(paths.join(target, "SKILL.md")) {
+            if (try copy_bundled_skill(paths.join(optional, id), target)) is .Err(e) {
+                remove_dir(view, id)
+                out.failed.push((id.clone(), "$e"))
+                continue
+            }
+        }
+        out.shown.push(id.clone())
+    }
+    // one that would not go is tried again at the next settle
+    let listed = out.shown.clone()
+    for id in before.list() {
+        if !seq.has(out.shown, id) && files.exists(paths.join(view, id)) { listed.push(id.clone()) }
+    }
+    save_json(shown, listed)?
+    out
+}
+
+/// A bounded, iterative copy of one immutable skill into the temporary
+/// view. Publish the directory whole, so a failed copy is retried and a
+/// profile never loads a skill before its helpers are present.
+priv fn copy_bundled_skill(source: str, target: str) needs { bridge.All } fails { os.Error } {
+    let scratch = paths.with_file_name(target, ".${base.must(paths.file_name(target), "a skill has a name")}.fragment-tmp")
+    if files.exists(scratch) { files.remove_dir_all(scratch)? }
+    let copied = try copy_tree(source, scratch)
+    if copied is .Ok(_) { copied = try files.rename(scratch, target) }
+    if copied is .Err(e) {
+        // no half a skill left where Hermes looks
+        let _ = try files.remove_dir_all(scratch)
+        fail e
+    }
+}
+
+priv fn copy_tree(source: str, scratch: str) needs { bridge.All } fails { os.Error } {
+    let pending: Vec<(str, str, u64)> = [(source.clone(), scratch.clone(), 0)]
+    let count = 0u64
+    while pending.try_pop() is .Some((from, to, depth)) {
+        assert depth <= DEPTH_MAX // the pinned skill's tree is bounded
+        files.create_dir_all(to)?
+        for entry in files.read_dir(from)? {
+            count += 1
+            assert count <= FILES_MAX // the pinned skill's files are bounded
+            let dest = paths.join(to, entry.name)
+            if entry.kind is .Dir {
+                pending.push((entry.path.clone(), dest, depth + 1))
+            } else if entry.kind is .File {
+                files.copy(entry.path, dest)?
+            } else {
+                fail os.error(.InvalidData, "an image's skill has a non-file: ${entry.path}")
+            }
+        }
+    }
+}
+
+pub fn load_manifest(path: str) -> sorted.Map<str, str> needs { bridge.All } {
+    let b = files.read(path) ?? []
+    std.json.decode_bytes<sorted.Map<str, str>>(b) ?? sorted.Map.new()
+}
+
+/// A set of ids saved by `save_json`; none when it is missing or unread.
+priv fn load_set(path: str) -> sorted.Set<str> needs { bridge.All } {
+    let b = files.read(path) ?? []
+    std.json.decode_bytes<sorted.Set<str>>(b) ?? sorted.Set.new()
+}
+
+/// Writes `value` as JSON at `path` whole (a temporary file renamed over it).
+priv fn save_json<T: std.Json>(path: str, value: T) needs { bridge.All } fails { os.Error } {
+    if paths.parent(path) is .Some(dir) {
+        files.create_dir_all(dir)?
+    }
+    let tmp = paths.with_extension(path, "json.tmp")
+    files.write_text(tmp, std.json.encode(value))?
+    files.rename(tmp, path)?
+}
+
+/// Writes `bytes` at `dir/rel` whole (a temporary file renamed over it), so
+/// Hermes never reads half a skill. Owned by the boot (root), readable by
+/// all: the managed set is read-only to the agents.
+priv fn write_file(dir: str, rel: str, bytes: [u8]) needs { bridge.All } fails { os.Error } {
+    let target = paths.join(dir, rel)
+    let parent = base.must(paths.parent(target), "a managed file has a directory")
+    files.create_dir_all(parent)?
+    let tmp = paths.with_file_name(target, ".${paths.file_name(target) ?? "file"}.fragment-tmp")
+    files.write(tmp, bytes)?
+    files.set_mode(tmp, 0o644)?
+    files.rename(tmp, target)?
+}
+
+/// Removes `dir/rel`, then each directory it leaves empty up to `dir`.
+priv fn remove_file(dir: str, rel: str) needs { bridge.All } {
+    let target = paths.join(dir, rel)
+    let _ = try files.remove_file(target)
+    prune(dir, target)
+}
+
+/// Removes the directory `dir/rel` whole, then each directory it leaves
+/// empty up to `dir`.
+priv fn remove_dir(dir: str, rel: str) needs { bridge.All } {
+    let target = paths.join(dir, rel)
+    let _ = try files.remove_dir_all(target)
+    prune(dir, target)
+}
+
+/// Removes each directory above `target` that is empty, up to `dir`.
+priv fn prune(dir: str, target: str) needs { bridge.All } {
+    let parent = paths.parent(target)
+    // bounded by the path's depth
+    while parent.clone() is .Some(p) {
+        if p == dir || (try files.remove_dir(p)) is .Err(_) {
+            break
+        }
+        parent = paths.parent(p)
+    }
+}
+
+/// What one install did, for the log.
+@derive(Default, Eq, std.Json)
+pub struct Done {
+    pub fragment: Option<str>,
+    pub fetched: u32,
+    pub removed: u32,
+    pub refused: u32,
+    pub skills: u32,
+    /// optional skills switched on
+    pub optional: u32,
+}
+
+/// Why an install stopped: the platform did not answer as it should, or a
+/// file could not be written. Either way what is installed stays whole.
+pub enum InstallError {
+    Api(fragment.bridge.api.ApiError),
+    Disk(str),
+}
+
+impl Show for InstallError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Api(e) => out.push("$e"),
+            .Disk(e) => out.push("writing the managed skills: $e"),
+        }
+    }
+}
+
+pub fn InstallError.from_api_error(move e: fragment.bridge.api.ApiError) -> InstallError {
+    InstallError.Api(e)
+}
+
+/// One install of the owner's managed skills into `dir`, read as `reader`
+/// acting for `owner`, and of the optional skills they switched on, saved
+/// at `chosen` for `settle_optional`. An answer the platform did not give
+/// (a transport error, a refusal) changes nothing installed: the last
+/// install stays.
+pub fn install(api: fragment.bridge.api.Api, reader: fragment.bridge.runtime.Agent, owner: str, dir: str, manifest: str, chosen: str) -> Done needs { bridge.All } fails { InstallError } {
+    // what the manifest says is installed and is still on disk (a file gone
+    // from under it is fetched again)
+    let installed: sorted.Map<str, str> = sorted.Map.new()
+    for (rel, version) in load_manifest(manifest).pairs() {
+        if valid_rel(rel) && files.is_file(paths.join(dir, rel)) { installed.insert(rel.clone(), version.clone()) }
+    }
+    let fragments = api.fragments_for(reader.fragment, owner) catch { e => fail InstallError.Api(e) }
+    let theirs = pick(fragments)
+    let listing: Option<Vec<fragment.bridge.api.FileEntry>> = match theirs.clone() {
+        .Some(f) => .Some(api.files_for(reader.fragment, f, owner) catch { e => fail InstallError.Api(e) }),
+        .None => .None,
+    }
+    let steps = plan(listing.clone(), installed)
+    let (on, refused_on) = switched_on(listing ?? [])
+    let done = Done { fragment: theirs.clone(), refused: (steps.refused.len() + refused_on.len()).to_u32(), optional: on.len().to_u32(), ..Done.default() }
+    for (path, why) in steps.refused {
+        fragment.bridge.log.event("skills.refused", js.obj([("path", js.text(path)), ("why", js.text(why))]))
+    }
+    for (path, why) in refused_on {
+        fragment.bridge.log.event("skills.refused", js.obj([("path", js.text(path)), ("why", js.text(why))]))
+    }
+    files.create_dir_all(dir) catch { e => fail InstallError.Disk("$dir: $e") }
+    if theirs is .Some(f) {
+        for batch in seq.chunks(steps.fetch, FETCH_AT_ONCE) {
+            let got = fetch_at_once(api, reader, f, owner, batch)
+            for ((rel, _, version), bytes) in seq.zip(batch, got) {
+                let bytes = match bytes {
+                    .Ok(b) => b,
+                    .Err(e) => fail InstallError.Api(e.clone()),
+                }
+                write_file(dir, rel, bytes) catch { e => fail InstallError.Disk("$rel: $e") }
+                installed.insert(rel.clone(), version.clone())
+                done.fetched += 1
+            }
+            // saved as it goes: a cut install fetches only what it lacks next time
+            if (try save_json(manifest, installed)) is .Err(e) {
+                fragment.bridge.log.event("skills.unsaved", js.obj([("error", js.text("$e"))]))
+            }
+        }
+    }
+    for rel in steps.remove {
+        remove_file(dir, rel)
+        installed.remove(rel)
+        done.removed += 1
+    }
+    assert installed == steps.wanted // an install that answered whole installs exactly the listing's set
+    if (try save_json(manifest, installed)) is .Err(e) {
+        fragment.bridge.log.event("skills.unsaved", js.obj([("error", js.text("$e"))]))
+    }
+    save_json(chosen, on) catch { e => fail InstallError.Disk("$chosen: $e") }
+    done.skills = skill_names(installed).len().to_u32()
+    done
+}
+
+/// One batch of `FETCH_AT_ONCE` files, read at once: each one's bytes, or
+/// why not, in the batch's order.
+priv fn fetch_at_once(api: fragment.bridge.api.Api, reader: fragment.bridge.runtime.Agent, f: str, owner: str, batch: [(str, str, str)]) -> Vec<Result<Vec<u8>, fragment.bridge.api.ApiError>> needs { bridge.All } {
+    let got: Vec<Result<Vec<u8>, fragment.bridge.api.ApiError>> = []
+    scope {
+        let reads = Vec.new_linear<std.tasks.Task<Result<Vec<u8>, fragment.bridge.api.ApiError>, std.tasks.NoError>>()
+        for i in seq.range(0, batch.len()) {
+            reads.push_linear(fork { try api.file_for(reader.fragment, f, owner, batch[i].1, FILE_MAX_BYTES) })
+        }
+        Vec.drain_with(move reads, { move t => got.push(std.tasks.Task.join_ok(move t)) })
+    }
+    got
+}
+
+/// The agent the boot reads the managed set as: the computer's first agent
+/// whose owner is the computer's (one computer per person: decision 13).
+pub fn reader(agents: [fragment.bridge.runtime.Agent], owner: str) -> Option<fragment.bridge.runtime.Agent> {
+    seq.find(agents, { a => a.owner == owner })
+}
+
+/// The managed directory every profile names (hermes.rs).
+pub fn managed_dir() -> str {
+    MANAGED_DIR
+}
+

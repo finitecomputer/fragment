@@ -1,0 +1,237 @@
+/// The passkey tests' own side: a device that answers as a browser's
+/// authenticator does, an inviter's asks, and each ceremony whole.
+namespace fragment.identity_door.passkeys
+
+/// The door's inviter, and a key that is not it.
+priv fn inviter() -> fragment.nip98.Keys {
+    base.must(fragment.nip98.Keys.from_secret_hex(std.text.repeat("11", 32)), "a key")
+}
+priv fn stranger() -> fragment.nip98.Keys {
+    base.must(fragment.nip98.Keys.from_secret_hex(std.text.repeat("22", 32)), "a key")
+}
+priv const ASK_URL: str = "https://home.example.com/__door/passkeys/invites"
+
+priv fn unix_now() -> i64 needs { task.All } {
+    os.now_ms().to_i64() / 1000
+}
+
+/// An ask for `email`, signed by `by` at `at`, and its body.
+priv fn ask(by: fragment.nip98.Keys, email: str, at: i64) -> (str, Vec<u8>) {
+    let body = std.bytes.of_str(js.obj([("email", js.text(email))]).encode())
+    (by.header("POST", ASK_URL, body, at), body)
+}
+
+/// The door's secret, in tests.
+priv const SECRET: str = "a door secret of at least thirty-two bytes, for tests"
+
+priv fn door(name: str) -> (Passkeys, str) needs { task.All } {
+    let d = paths.join(os.temp_dir(), "door-passkeys-$name-${os.pid()}")
+    let _ = try files.remove_dir_all(d)
+    let origin = base.sure((try base.url("https://home.example.com")), "a URL")
+    let config = PasskeysConfig { rp_id: "home.example.com", origin, rp_name: "Fragment", state_dir: d.clone(), inviter: .Some(inviter().pubkey_hex()), embedded_by: .None }
+    (base.sure((try Passkeys.new(config, std.bytes.of_str(SECRET))), "a door"), d)
+}
+
+/// The same door, restarted: a new process on the same state and secret.
+priv fn restarted(p: Passkeys) -> Passkeys needs { task.All } {
+    base.sure((try Passkeys.new(p.config, std.bytes.of_str(SECRET))), "a door")
+}
+
+/// A passkey on a device the tests hold: a P-256 key that
+/// answers as a browser's authenticator does for `home.example.com`,
+/// user verified, its counter 0 (as a synced passkey keeps it) unless
+/// it is `counted`,
+/// so nothing but the door's own spent flows refuses a replay.
+pub struct Device {
+    priv id: Vec<u8>,
+    priv key: fragment.crypto.SigningKey,
+}
+
+priv fn random(n: u64) -> Vec<u8> needs { task.All } {
+    base.sure((try std.sys.Random.bytes(n)), "the OS's random generator answers")
+}
+
+/// The challenge an options' JSON carries, its bytes.
+priv fn challenge_of(options: std.json.Value) -> Vec<u8> {
+    let c = base.must(js.at(js.at(options, "publicKey"), "challenge").as_str(), "a challenge")
+    base.sure((try base64.decode_url(c)), "base64url")
+}
+
+pub fn Device.new() -> Device needs { task.All } {
+    let key = base.sure((try fragment.crypto.SigningKey.from_slice(random(32))), "a key")
+    Device { id: random(16), key }
+}
+
+/// One whose credential id is as long as WebAuthn allows (1023
+/// bytes), as a security key's may be.
+pub fn Device.long() -> Device needs { task.All } {
+    Device { id: random(1023), key: Device.new().key }
+}
+
+/// Its authenticator data: the relying party's hash, its flags
+/// (user present and verified; `made` adds the credential), and
+/// `counter`.
+pub fn Device.data(me: Device, made: bool, counter: u32) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push_bytes(std.crypto.sha256(b"home.example.com"))
+    d.push(if made { 0x45 } else { 0x05 })
+    for shift in [24u32, 16, 8, 0] {
+        d.push(((counter >> shift) & 0xff).to_u8())
+    }
+    if made {
+        d.push_bytes([0u8; 16])
+        d.push((me.id.len() / 256).to_u8())
+        d.push((me.id.len() % 256).to_u8())
+        d.push_bytes(me.id)
+        // 0x04, x, y
+        let point = me.key.verifying_key().to_sec1_bytes()
+        // its COSE key in CBOR: {1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: x, -3: y}
+        d.push_bytes([0xa5u8, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20])
+        d.push_bytes(point[1..33])
+        d.push_bytes([0x22u8, 0x58, 0x20])
+        d.push_bytes(point[33..65])
+    }
+    d
+}
+
+pub fn Device.client_data(kind: str, challenge: [u8]) -> Vec<u8> {
+    std.bytes.of_str(js.obj([
+        ("type", js.text(kind)),
+        ("challenge", js.text(base64.encode_url(challenge))),
+        ("origin", js.text("https://home.example.com")),
+        ("crossOrigin", js.yes(false)),
+    ]).encode())
+}
+
+/// A new passkey for `options`' challenge, attested "none".
+pub fn Device.create(me: Device, options: std.json.Value) -> fragment.identity_door.webauthn.RegisterPublicKeyCredential {
+    let data = me.data(true, 0)
+    // {"fmt": "none", "attStmt": {}, "authData": data}, in CBOR
+    let att: Vec<u8> = [0xa3, 0x63]
+    att.push_bytes(b"fmt")
+    att.push(0x64)
+    att.push_bytes(b"none")
+    att.push(0x67)
+    att.push_bytes(b"attStmt")
+    att.push_bytes([0xa0u8, 0x68])
+    att.push_bytes(b"authData")
+    att.push(0x59)
+    att.push((data.len() / 256).to_u8())
+    att.push((data.len() % 256).to_u8())
+    att.push_bytes(data)
+    let client = Device.client_data("webauthn.create", challenge_of(options))
+    registration(base64.encode_url(me.id), base64.encode_url(att), base64.encode_url(client))
+}
+
+priv fn registration(id: str, att: str, client: str) -> fragment.identity_door.webauthn.RegisterPublicKeyCredential {
+    let said = js.obj([
+        ("id", js.text(id)),
+        ("rawId", js.text(id)),
+        ("type", js.text("public-key")),
+        ("response", js.obj([("attestationObject", js.text(att)), ("clientDataJSON", js.text(client))])),
+    ])
+    base.sure((try js.decode<fragment.identity_door.webauthn.RegisterPublicKeyCredential>(said.encode())), "a new passkey")
+}
+
+/// Its assertion for `options`' challenge.
+pub fn Device.get(me: Device, options: std.json.Value) -> fragment.identity_door.webauthn.PublicKeyCredential {
+    me.counted(options, 0)
+}
+
+/// An answer whose authenticator counts `counter` (a security
+/// key's, not a synced passkey's).
+pub fn Device.counted(me: Device, options: std.json.Value, counter: u32) -> fragment.identity_door.webauthn.PublicKeyCredential {
+    let data = me.data(false, counter)
+    let client = Device.client_data("webauthn.get", challenge_of(options))
+    let signed = data.clone()
+    signed.push_bytes(std.crypto.sha256(client))
+    let id = base64.encode_url(me.id)
+    let said = js.obj([
+        ("id", js.text(id)),
+        ("rawId", js.text(id)),
+        ("type", js.text("public-key")),
+        ("response", js.obj([
+            ("authenticatorData", js.text(base64.encode_url(data))),
+            ("clientDataJSON", js.text(base64.encode_url(client))),
+            ("signature", js.text(base64.encode_url(me.key.sign(signed).to_der()))),
+        ])),
+    ])
+    base.sure((try js.decode<fragment.identity_door.webauthn.PublicKeyCredential>(said.encode())), "an answer")
+}
+
+priv fn dummy_registration() -> fragment.identity_door.webauthn.RegisterPublicKeyCredential {
+    registration("AAAA", "AAAA", "AAAA")
+}
+
+/// `email`'s account, enrolled by an invite with `device`, its backup
+/// words `words_for(email)`.
+priv fn enroll(p: Passkeys, device: Device, email: str, now: i64) needs { task.All } fails { PasskeyError } {
+    let t = p.invite(email, 3600, now)?
+    joined(p, device, t, email, now)?
+}
+
+/// `email`'s account, enrolled by `invite` with `device`.
+priv fn joined(p: Passkeys, device: Device, invite: str, email: str, now: i64) needs { task.All } fails { PasskeyError } {
+    let (flow, options) = p.enroll_begin(invite, now)?
+    p.enroll_finish(flow, device.create(options), offer(words_for(email), fragment.identity_door.passkeys.backup.Purpose.Enroll, flow), now)?
+}
+
+/// An invite for `invitee`, asked by `email`'s account, approved by
+/// `device`: its link's token.
+priv fn owner_invite(p: Passkeys, device: Device, email: str, invitee: str, now: i64) -> str needs { task.All } fails { PasskeyError } {
+    match act_of(p, device, email, Act.Invite { invitee: invitee.clone() }, now)? {
+        .Invited(t) => t,
+        _ => base.broken("an invite gives its token"),
+    }
+}
+
+/// `act`, asked by `email`'s account, approved by `device`.
+priv fn act_of(p: Passkeys, device: Device, email: str, act: Act, now: i64) -> Done needs { task.All } fails { PasskeyError } {
+    let (flow, options) = p.owner_begin(email, act, now)?
+    p.owner_finish(flow, device.get(options), now)?
+}
+
+/// Backup words of the tests' own, one set an email.
+priv fn words_for(email: str) -> str {
+    let hash = std.crypto.sha256(std.bytes.of_str(email))
+    let entropy = [0u8; 16]
+    for i in 0..16 { entropy[i] = hash[i] }
+    fragment.identity_door.passkeys.backup.words_of(entropy)
+}
+
+/// What a browser sends for `words`' key, signed for `purpose` in `flow`.
+priv fn offer(words: str, purpose: fragment.identity_door.passkeys.backup.Purpose, flow: str) -> fragment.identity_door.passkeys.backup.Offered {
+    let key = base.must(fragment.identity_door.passkeys.backup.key_of(words), "a backup key's words")
+    fragment.identity_door.passkeys.backup.Offered { public_key: .Some(fragment.identity_door.passkeys.backup.public_hex(key)), signature: fragment.identity_door.passkeys.backup.sign(key, purpose, flow) }
+}
+
+/// `email`'s account recovered by `words` onto `device`, as the door's
+/// page does it: the words checked before the device makes a passkey.
+priv fn recover(p: Passkeys, device: Device, email: str, words: str, now: i64) needs { task.All } fails { PasskeyError } {
+    let (flow, options) = p.recover_begin(email, now)?
+    let signature = offer(words, fragment.identity_door.passkeys.backup.Purpose.Recover, flow).signature
+    p.recover_check(flow, signature, now)?
+    p.recover_finish(flow, device.create(options), signature, now)?
+}
+
+/// New `words` for `email`'s account, approved by `device`.
+priv fn replace(p: Passkeys, device: Device, email: str, words: str, now: i64) needs { task.All } fails { PasskeyError } {
+    let (flow, options) = p.replace_begin(email, now)?
+    p.replace_finish(flow, device.get(options), offer(words, fragment.identity_door.passkeys.backup.Purpose.Replace, flow), now)?
+}
+
+priv fn begun() -> fragment.identity_door.state.Begun {
+    fragment.identity_door.state.Begun { client_id: "c", callback: 0, client_state: .None, at_s: 0, salt: "s" }
+}
+
+/// `email` signed in by `device`.
+priv fn sign_in(p: Passkeys, device: Device, email: str, now: i64) -> fragment.identity_door.person.Person needs { task.All } fails { PasskeyError } {
+    let (flow, options) = p.signin_begin(begun(), email, now)?
+    let (_, person) = p.signin_finish(flow, device.get(options), now)?
+    person
+}
+
+/// An account with no way in, for the tests that only count them.
+priv fn bare_account(email: str) -> fragment.identity_door.passkeys.store.Account needs { task.All } {
+    fragment.identity_door.passkeys.store.Account { id: fragment.identity_door.Uuid.new_v4(), email: email.clone(), created_at_s: 0, passkeys: [], spent: [], backup: .None }
+}

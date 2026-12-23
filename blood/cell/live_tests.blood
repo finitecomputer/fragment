@@ -1,0 +1,62 @@
+/// What this activation remembers of its live sockets: `blood test cell -k "live:"`.
+namespace fragment.cell.live
+
+priv fn following(id: str, principal: str) -> Follows {
+    Follows { id: id.clone(), principal: principal.clone(), role: fragment.proto.Role.Viewer, subs: ["chat"], checked_at: 0, key: .None, held: false }
+}
+
+priv fn on_channel(me: LiveMemory, channel: str) -> Option<Vec<str>> {
+    let followers = me.followers.clone()?
+    let sockets = followers.get(channel)?
+    .Some(sockets.list())
+}
+
+test "live: followers are kept only once they were gathered" {
+    let me: LiveMemory = std.Default.default()
+    me.follows("chat", "s1", true)
+    assert on_channel(me, "chat").is_none() && me.followers.is_none()
+    me.followers = .Some(sorted.Map.new())
+    me.follows("chat", "s1", true)
+    me.follows("chat", "s2", true)
+    me.follows("work", "s1", true)
+    assert on_channel(me, "chat") == .Some(["s1", "s2"])
+    me.follows("chat", "s1", false)
+    assert on_channel(me, "chat") == .Some(["s2"]) && on_channel(me, "work") == .Some(["s1"])
+    me.found("work", sorted.Set.new())
+    assert on_channel(me, "work") == .Some([])
+}
+
+test "live: frames are held for the agent they are held for, in order" {
+    let me: LiveMemory = std.Default.default()
+    assert !me.hold(following("s1", "npub1a"), "one")
+    let _ = me.held.insert("npub1a", [])
+    assert me.hold(following("s1", "npub1a"), "one") && me.hold(following("s2", "npub1a"), "two") && !me.hold(following("s3", "npub1b"), "three")
+    assert me.held.get("npub1a") == .Some([("s1", "one"), ("s2", "two")])
+}
+
+test "live: a principals queries share one budget, given back as each is done" {
+    let me: LiveMemory = std.Default.default()
+    let admitted = 0u64
+    while (try me.admit("npub1a", "s1:q$admitted")).is_ok() {
+        admitted += 1
+        assert admitted < 1000
+    }
+    assert admitted > 0
+    assert (try me.admit("npub1b", "s2:q0")).is_ok() // another's is another budget
+    me.let_go(Running { principal: "npub1a", run: "s1:q0" })
+    assert (me.queries.get("npub1a") is .Some(b) && !b.idle())
+    for i in 0..admitted {
+        me.let_go(Running { principal: "npub1a", run: "s1:q$i" })
+    }
+    assert (me.queries.get("npub1a") is .Some(b) && b.idle())
+    me.let_go(Running { principal: "nobody", run: "x" }) // pruned meanwhile
+}
+
+priv fn reads(role: fragment.proto.Role, read: fragment.proto.Role) -> bool {
+    (try socket_reads(role, read)).is_ok()
+}
+
+test "live: a socket reads by the role it kept" {
+    assert reads(fragment.proto.Role.Viewer, fragment.proto.Role.Viewer) && reads(fragment.proto.Role.Owner, fragment.proto.Role.Editor) && reads(fragment.proto.Role.Public, fragment.proto.Role.Public)
+    assert !reads(fragment.proto.Role.Viewer, fragment.proto.Role.Editor) && !reads(fragment.proto.Role.Public, fragment.proto.Role.Viewer)
+}

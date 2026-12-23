@@ -1,0 +1,258 @@
+/// `fake-agy`: Antigravity's ACP wire (`agy acp`), recorded from the real
+/// `agy` and replayed, for the bridge's tests of its `antigravity` runtime
+/// (tests/antigravity.rs), and the stub image's Antigravity.
+///
+/// It reads what to do from `fake-agy.json` beside its own executable
+/// (each test copies it into a directory of its own):
+///
+/// - `{"mode": "record", "real": <agy>, "home": <HOME>, "out": <dir>}`:
+///   runs the real `agy acp` with `home` its home, one holding nothing of
+///   its person's (`isolated`: its sign-in is in their keyring, which it
+///   finds there), passes every line both ways unchanged, and writes them in
+///   the order they came to `<dir>/<n>.jsonl`, as `{"args"}`, then `{"in"}`
+///   and `{"out"}` lines, then `{"exit"}`, scrubbed of the machine and the
+///   account (`scrub`; its plan, its commands, its usage and its settings
+///   are passed on and never written). It refuses a turn on any model but
+///   `RECORD_MODEL`.
+/// - `{"mode": "replay", "script": <dir>}`: plays `<dir>/<n>.jsonl`, the
+///   next one no process played yet: each `in` waits for the next line of
+///   its input, which must be of the same kind (`kind`; else it exits 3,
+///   saying what it expected); each `out` is written; `sleep_ms` (a
+///   composed script's) pauses; `exit` exits.
+/// - `{"mode": "echo"}`: answers each turn `echo: <its words>`, keeping its
+///   sessions in `$HOME/.gemini/fake-sessions/` (so a later process resumes
+///   one, and one gone is refused as the real one refuses it); with
+///   `"resume_refused": <why>`, it refuses every resume and load so.
+///
+/// Each line it is given is appended to `heard.jsonl` beside it; each
+/// process first appends its arguments there (`{"args": [...]}`).
+///
+/// `agy login --no-browser` is a Google sign-in, in any mode, as the real
+/// one's (agy 1.5.32): it says Google's sign-in (its `state`
+/// `SIGN_IN_STATE`), asks for the code it shows, and takes `SIGN_IN_CODE`
+/// (or an address holding it), writing its login in its home; another code
+/// it refuses, saying it back (as a login might), and exits 1. `agy login
+/// --status` is signed in unless its config says `"signed_out": true` and
+/// no sign-in completed; once one did, it takes `status_ms` to say so.
+namespace fragment.bridge.tests.support.fake_agy
+
+/// The model a recording may run (the cheapest: Paul, 2026-12-15).
+priv const RECORD_MODEL: str = "gemini-4-hydrogen-low"
+
+/// The code its sign-in takes, and its sign-in's state.
+pub const SIGN_IN_CODE: str = "4/0FAKE-1234"
+pub const SIGN_IN_STATE: str = "fake-state"
+
+pub fn main() needs { std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    provide { bridge.Host } {
+        runs(args)
+    }
+}
+
+priv fn runs(args: [str]) needs { bridge.All } {
+    if args == ["--version"] {
+        os.line("1.5.32")
+        return
+    }
+    let cfg = fragment.bridge.tests.support.fakes.config("fake-agy.json")
+    let home = os.env("HOME") ?? "."
+    let login_file = paths.join(home, ".gemini/antigravity-cli/fake-login")
+    if fragment.bridge.tests.support.fakes.nth(args, 0) == "login" {
+        match fragment.bridge.tests.support.fakes.nth(args, 1) {
+            "--status" => {
+                // `status_ms`: a check that takes its time once signed in here
+                if files.is_file(login_file) {
+                    fragment.bridge.tests.support.fakes.pause(cfg, "status_ms")
+                }
+                let signed_in = !js.is_true(cfg, "signed_out") || files.is_file(login_file)
+                os.line(if signed_in { "Signed in as someone@example.com (Google OAuth)." } else { "Error: not signed in; run 'agy login' to sign in" })
+                os.exit<()>(if signed_in { 0 } else { 1 })
+            }
+            "--no-browser" => login(login_file),
+            other => base.broken<()>("fake-agy: no `login ${base.quoted(other)}`"),
+        }
+    }
+    fragment.bridge.tests.support.fakes.heard(js.raw_of(js.obj([("args", js.of(args.to_vec()))])))
+    if fragment.bridge.tests.support.fakes.nth(args, 0) != "acp" {
+        base.broken<()>("fake-agy: ${base.quoted(std.text.join(args.to_vec(), " "))}")
+    }
+    let input = fragment.bridge.tests.support.fakes.Input.new()
+    match js.word(cfg, "mode") {
+        "record" => record(cfg, args, input),
+        "replay" => fragment.bridge.tests.support.fakes.replay("fake-agy", js.word(cfg, "script"), mut input),
+        "echo" => echo(cfg, home, mut input),
+        other => base.broken<()>("fake-agy: no mode ${base.quoted(other)}"),
+    }
+}
+
+/// Its login, as the real `agy login --no-browser`: Google's sign-in, then
+/// the code its person pastes.
+priv fn login(login_file: str) needs { bridge.All } {
+    let url = "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=fake.apps.googleusercontent.com&code_challenge=fake&code_challenge_method=S256&prompt=consent&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fflexible-api&state=$SIGN_IN_STATE"
+    fragment.bridge.tests.support.fakes.out("Open this URL in a browser to sign in with Google:\n\n  $url\n\nPaste the authorization code (or full callback URL) and press Enter: ")
+    let input = fragment.bridge.tests.support.fakes.Input.new()
+    let line = input.read()
+    if line.is_none() {
+        os.warn("Error: login cancelled: no authorization code was entered")
+        os.exit<()>(1)
+    }
+    let pasted = base.trim(line ?? "")
+    if pasted == SIGN_IN_CODE || pasted.contains("code=$SIGN_IN_CODE&") {
+        base.sure((try files.create_dir_all(base.must(paths.parent(login_file), "its folder"))), "its folder")
+        base.sure((try files.write(login_file, b"{}")), "its login")
+        os.line("\nSigned in as someone@example.com.")
+        os.exit<()>(0)
+    }
+    os.warn("Error: login failed: invalid authorization code $pasted")
+    os.exit<()>(1)
+}
+
+priv fn answers(id: std.json.Value, move result: std.json.Value) needs { bridge.All } {
+    fragment.bridge.tests.support.fakes.say(js.obj([("jsonrpc", js.text("2.0")), ("id", id.clone()), ("result", result)]))
+}
+
+priv fn refuses(id: std.json.Value, code: i64, move why: std.json.Value) needs { bridge.All } {
+    fragment.bridge.tests.support.fakes.say(js.obj([("jsonrpc", js.text("2.0")), ("id", id.clone()), ("error", js.obj([("code", js.of(code)), ("message", why)]))]))
+}
+
+/// A scripted Antigravity (the stub image's: images/stub/Dockerfile): each
+/// turn answered `echo: <its words>` on Antigravity's own wire, its
+/// sessions kept in `home` as files (so a later process resumes one), a
+/// cancel answered.
+priv fn echo(cfg: std.json.Value, home: str, mut input: fragment.bridge.tests.support.fakes.Input) needs { bridge.All } {
+    let sessions = paths.join(home, ".gemini/fake-sessions")
+    let n = 0u64
+    // bounded by its input: one line per pass
+    while input.next() is .Some(line) {
+        let v = (try js.parse(line)).ok() ?? std.json.Value.Null
+        let id = js.at(v, "id")
+        let params = js.at(v, "params")
+        let session = js.word(params, "sessionId")
+        let kept = !session.is_empty() && files.is_file(paths.join(sessions, session))
+        let refused = js.at(cfg, "resume_refused")
+        n += 1
+        let method = js.word(v, "method")
+        match method {
+            "initialize" => answers(id, js.obj([
+                ("protocolVersion", js.of(1u64)),
+                ("agentCapabilities", js.obj([("loadSession", js.yes(true))])),
+                ("agentInfo", js.obj([("name", js.text("fake-agy")), ("version", js.text("1.5.32"))])),
+                ("authMethods", js.list([])),
+            ])),
+            "session/new" => {
+                let made = "${base.fmt(os.pid(), "x")}-${os.now_ns()}-$n"
+                base.sure((try files.create_dir_all(sessions)), "its sessions")
+                base.sure((try files.write(paths.join(sessions, made), b"")), "its session")
+                answers(id, js.obj([("sessionId", js.text(made))]))
+            }
+            "session/resume" | "session/load" => {
+                let resumes = method == "session/resume"
+                if refused is .Str { .. } {
+                    refuses(id, -32603, refused)
+                } else if kept {
+                    answers(id, if resumes { js.obj([("sessionId", js.text(session))]) } else { js.obj([]) })
+                } else if resumes {
+                    refuses(id, -32603, js.text("Failed to read session $session; retry, or load it with session/load"))
+                } else {
+                    refuses(id, -32002, js.text("Session not found: $session"))
+                }
+            }
+            "session/prompt" => {
+                let said = js.word(js.nth(js.at(params, "prompt"), 0), "text")
+                let update = js.obj([
+                    ("sessionUpdate", js.text("agent_message_chunk")),
+                    ("content", js.obj([("type", js.text("text")), ("text", js.text("echo: $said"))])),
+                    ("messageId", js.text("step-$n")),
+                ])
+                fragment.bridge.tests.support.fakes.say(js.obj([("jsonrpc", js.text("2.0")), ("method", js.text("session/update")), ("params", js.obj([("sessionId", js.text(session)), ("update", update)]))]))
+                answers(id, js.obj([("stopReason", js.text("end_turn"))]))
+            }
+            "" => {}
+            _ => if !(id is .Null) { answers(id, js.obj([])) },
+        }
+    }
+}
+
+/// Lines of the account, its plan, its commands, its usage and its
+/// settings: passed on, never written (a recording is public).
+pub fn unwritten(v: std.json.Value) -> bool {
+    let kinds: [str; 5] = ["available_commands_update", "config_option_update", "usage_update", "session_info_update", "current_mode_update"]
+    seq.has(kinds, js.word(js.at(js.at(v, "params"), "update"), "sessionUpdate"))
+}
+
+/// Why a line is not to be recorded, when it is not. `model`: the one its
+/// session was last given.
+pub fn refused(v: std.json.Value, mut model: Option<str>) -> Option<str> {
+    match js.word(v, "method") {
+        "session/set_model" => {
+            model = if js.at(js.at(v, "params"), "modelId") is .Str { value } { Option.Some(value.clone()) } else { Option<str>.None }
+            .None
+        }
+        "session/prompt" => if model == Option.Some(RECORD_MODEL) { Option<str>.None } else { Option.Some("fake-agy records only turns on $RECORD_MODEL: ${model ?? "None"}") },
+        _ => .None,
+    }
+}
+
+/// Whether a recording's home holds nothing its person wrote: no
+/// instructions, settings, servers or plugins of theirs reach a recording,
+/// which is public. (What Antigravity makes there itself is no one's: its
+/// state, its logs, its own empty settings.)
+priv fn isolated(home: str) -> bool needs { bridge.All } {
+    let g = paths.join(home, ".gemini")
+    let servers = (try files.read(paths.join(g, "config/mcp_config.json"))).ok().and_then({ move b => (try js.parse_bytes(b)).ok() })
+    if !js.members(js.at(servers ?? std.json.Value.Null, "mcpServers")).is_empty() {
+        return false
+    }
+    for f in ["GEMINI.md", "AGENTS.md", "antigravity-cli/settings.json", "skills", "plugins", "antigravity-cli/plugins"] {
+        if files.exists(paths.join(g, f)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn record(cfg: std.json.Value, args: [str], move input: fragment.bridge.tests.support.fakes.Input) needs { bridge.All } {
+    let home = js.word(cfg, "home")
+    if !isolated(home) {
+        os.warn("fake-agy records only in a home with nothing of its person's: $home")
+        os.exit<()>(3)
+    }
+    let (_, path) = fragment.bridge.tests.support.fakes.next_file(js.word(cfg, "out"), "recorded")
+    // its own updates off, so a recording runs the version it names
+    let cmd = proc.Command.new(js.word(cfg, "real")).args(args).env("HOME", home).env("AGY_CLI_DISABLE_AUTO_UPDATE", "1").stderr(.Null)
+    fragment.bridge.tests.support.fakes.records(.Agy, cmd, path, args, input)
+}
+
+/// A recorded line, without the machine or the account it was recorded
+/// on: its plan and settings (`_meta`, the models, modes and options a
+/// session offers), its client's description, its working directory (where
+/// its tools ran) the image's, `/data/work/<agent>`, its home `~`, and its
+/// user's name, as a word, `user`.
+pub fn scrub(v: std.json.Value) -> std.json.Value needs { bridge.All } {
+    let v = v.clone()
+    for at in ["result", "params"] {
+        let o = js.at(v, at)
+        if !(o is .Object { .. }) { continue }
+        for k in ["_meta", "models", "modes", "configOptions", "clientInfo"] {
+            let _ = js.drop(mut o, k)
+        }
+        let c = js.at(o, "agentCapabilities")
+        if c is .Object { .. } {
+            let _ = js.drop(mut c, "_meta")
+            js.put(mut o, "agentCapabilities", c)
+        }
+        js.put(mut v, at, o)
+    }
+    let own = dirs_home()
+    (try js.parse(fragment.bridge.tests.support.fakes.unnamed(js.raw_of(v), [os.env("HOME") ?? "", own.clone()], own))).ok() ?? v
+}
+
+/// Its user's own home, as the system names it (a recording's `HOME` is
+/// another).
+priv fn dirs_home() -> str needs { bridge.All } {
+    match (try system.user(os.uid())) {
+        .Ok(.Some(u)) => u.home.clone(),
+        _ => "",
+    }
+}

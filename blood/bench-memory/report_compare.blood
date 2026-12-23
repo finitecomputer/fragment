@@ -1,0 +1,242 @@
+/// Two scorecards beside each other.
+namespace fragment.bench_memory.report
+
+/// A case and its trial: what the two reports are matched by.
+@derive(Eq, Ord)
+priv struct Pair { priv id: str, priv trial: u64 }
+
+priv fn pair_of(c: CaseRunResult) -> Pair { Pair { id: c.id.clone(), trial: c.trial } }
+
+priv fn labels(pairs: sorted.Set<Pair>) -> Vec<str> { pairs.list().map({ p => "${p.id}#t${p.trial}" }) }
+
+/// `a.intersection(b)`.
+priv fn both<T: Ord + Clone>(a: sorted.Set<T>, b: sorted.Set<T>) -> sorted.Set<T> { sorted.Set.of(a.list().filter({ x => b.contains(x) })) }
+
+/// `a.difference(b)`.
+priv fn without<T: Ord + Clone>(a: sorted.Set<T>, b: sorted.Set<T>) -> sorted.Set<T> { sorted.Set.of(a.list().filter({ x => !b.contains(x) })) }
+
+/// `{:?}` of the grader.
+pub fn shown(g: GraderInfo) -> str {
+    "GraderInfo { mode: ${base.quoted(g.mode)}, impl_fingerprint: ${base.quoted_some(g.impl_fingerprint)}, judge_url: ${base.quoted_some(g.judge_url)}, judge_model: ${base.quoted_some(g.judge_model)} }"
+}
+
+/// `{:?}` of an order's seed.
+priv fn seed_shown(o: Option<u64>) -> str { if o is .Some(n) { "Some($n)" } else { "None" } }
+
+/// Computes strict matched `(case_id, trial)` comparison metrics with full provenance guards.
+pub fn compute_compare_metrics(old: EvalReport, cand: EvalReport, force: bool) -> CompareMetrics fails { base.Oops } {
+    let mismatches: Vec<str> = []
+    if old.world_hash != cand.world_hash {
+        mismatches.push("world_hash differs (${short_sha(old.world_hash)} vs ${short_sha(cand.world_hash)})")
+    }
+    if old.cases_hash != cand.cases_hash {
+        mismatches.push("cases_hash differs (${short_sha(old.cases_hash)} vs ${short_sha(cand.cases_hash)})")
+    }
+    if old.ablate != cand.ablate {
+        mismatches.push("ablate differs (${base.quoted_some(old.ablate)} vs ${base.quoted_some(cand.ablate)})")
+    }
+    if old.principal_mode != cand.principal_mode {
+        mismatches.push("principal_mode differs (${old.principal_mode} vs ${cand.principal_mode})")
+    }
+    if old.seed_mode != cand.seed_mode {
+        mismatches.push("seed_mode differs (${old.seed_mode} vs ${cand.seed_mode})")
+    }
+    if old.grader != cand.grader {
+        mismatches.push("grader differs (${shown(old.grader)} vs ${shown(cand.grader)})")
+    }
+    if old.order_seed != cand.order_seed {
+        mismatches.push("order_seed differs (${seed_shown(old.order_seed)} vs ${seed_shown(cand.order_seed)})")
+    }
+    if old.partial != cand.partial {
+        mismatches.push("partial run mismatch (${old.partial} vs ${cand.partial})")
+    }
+    if old.world_drifted || cand.world_drifted {
+        mismatches.push("world_drifted detected (base=${old.world_drifted}, cand=${cand.world_drifted})")
+    }
+
+    // Match strictly on `(case_id, trial)` pairs for BOTH end-to-end and jointly-scored metrics
+    // so an extra passing trial on candidate can NEVER inflate the baseline-vs-candidate delta!
+    let base_by_pair: sorted.Map<Pair, CaseRunResult> = sorted.Map.of(old.cases.map({ c => (pair_of(c), c.clone()) }))
+    let cand_by_pair: sorted.Map<Pair, CaseRunResult> = sorted.Map.of(cand.cases.map({ c => (pair_of(c), c.clone()) }))
+    let base_pairs = sorted.Set.of(base_by_pair.keys())
+    let cand_pairs = sorted.Set.of(cand_by_pair.keys())
+    let matched_pairs = both(base_pairs, cand_pairs)
+    let matched_labels = sorted.Set.of(labels(matched_pairs))
+    if !old.execution_order.is_empty() || !cand.execution_order.is_empty() {
+        let order_mismatch = false
+        if !old.execution_order.is_empty() && !cand.execution_order.is_empty() {
+            let base_dispatched = sorted.Set.of(old.execution_order.clone())
+            let cand_dispatched = sorted.Set.of(cand.execution_order.clone())
+            // Compare relative dispatch order (including repeated-retry multiplicity!) strictly over
+            // labels dispatched in BOTH reports so a candidate whose prerequisite failed (blocking its
+            // dependent) or whose turn wasn't dispatched on one side remains comparable end-to-end!
+            let common_dispatched = both(both(base_dispatched, cand_dispatched), matched_labels)
+            let base_order = seq.keep(old.execution_order, { k => common_dispatched.contains(k) })
+            let cand_order = seq.keep(cand.execution_order, { k => common_dispatched.contains(k) })
+            if base_order != cand_order {
+                order_mismatch = true
+            }
+        }
+        // Always refuse any repeated physical dispatch (`count > 1`) on matched pairs — whether
+        // one side retried (`[A,B]` vs `[A,B,B]`, `[]` vs `[A,A]`) or both sides retried
+        // (`[A,B,B]` vs `[A,B,B]`) — because retried turns pollute agent/brain state.
+        let base_counts: sorted.Map<str, u64> = sorted.Map.new()
+        for k in old.execution_order {
+            if matched_labels.contains(k) {
+                base_counts.edit(k.clone(), 0, { mut n => n += 1 })
+            }
+        }
+        let cand_counts: sorted.Map<str, u64> = sorted.Map.new()
+        for k in cand.execution_order {
+            if matched_labels.contains(k) {
+                cand_counts.edit(k.clone(), 0, { mut n => n += 1 })
+            }
+        }
+        let has_repeated_dispatch = matched_labels.items_view().any({ lbl =>
+            (base_counts.get(lbl) ?? 0) > 1 || (cand_counts.get(lbl) ?? 0) > 1
+        })
+        if order_mismatch || has_repeated_dispatch {
+            mismatches.push("case execution order differs between reports")
+        }
+    }
+    let only_base_pairs = labels(without(base_pairs, cand_pairs))
+    let only_cand_pairs = labels(without(cand_pairs, base_pairs))
+
+    // Detect matched scored pairs that mixed LLM-judge verdicts with deterministic fallback grades
+    // (e.g. transient HTTP 503 on one side) so a judge outage can NEVER appear as an improvement/regression!
+    let mixed_pair_keys: sorted.Set<Pair> = sorted.Set.new()
+    for pair in matched_pairs.items_view() {
+        let b = base_by_pair.at(pair)
+        let c = cand_by_pair.at(pair)
+        if b.status == "scored"
+            && c.status == "scored"
+            && (b.grade.judge_passed.is_some() != c.grade.judge_passed.is_some()
+                || b.grade.judge_error.is_some() != c.grade.judge_error.is_some())
+        {
+            let _ = mixed_pair_keys.insert(pair.clone())
+        }
+    }
+    let mixed_grader_pairs = labels(mixed_pair_keys)
+    if !mixed_grader_pairs.is_empty() {
+        mismatches.push("mixed judge vs fallback grades on matched pairs (${mixed_grader_pairs.len()}): ${std.text.join(mixed_grader_pairs, ", ")}")
+    }
+
+    if !mismatches.is_empty() && !force {
+        fail base.oops("refusing apples-to-oranges comparison (pass --force to override):\n  - ${std.text.join(mismatches, "\n  - ")}")
+    }
+    if matched_pairs.is_empty() {
+        fail base.oops("no overlapping (case_id, trial) pairs between baseline and candidate reports")
+    }
+
+    let like_for_like_pairs = without(matched_pairs, mixed_pair_keys)
+    let base_matched = seq.keep(old.cases, { c => like_for_like_pairs.contains(pair_of(c)) })
+    let cand_matched = seq.keep(cand.cases, { c => like_for_like_pairs.contains(pair_of(c)) })
+    let base_e2e = summarize_refs(base_matched)
+    let cand_e2e = summarize_refs(cand_matched)
+
+    let base_scored_keys = sorted.Set.of(seq.keep(base_matched, { c => c.status == "scored" }).map({ c => pair_of(c) }))
+    let cand_scored_keys = sorted.Set.of(seq.keep(cand_matched, { c => c.status == "scored" }).map({ c => pair_of(c) }))
+    let joint_keys = both(base_scored_keys, cand_scored_keys)
+    let base_joint = seq.keep(base_matched, { c => joint_keys.contains(pair_of(c)) })
+    let cand_joint = seq.keep(cand_matched, { c => joint_keys.contains(pair_of(c)) })
+    let bj = summarize_refs(base_joint)
+    let cj = summarize_refs(cand_joint)
+
+    // End-to-end per-case pass rates strictly over like-for-like matched `(case_id, trial)` pairs!
+    let br = e2e_by_id(base_matched)
+    let cr = e2e_by_id(cand_matched)
+    let matched_ids = sorted.Set.of(like_for_like_pairs.list().map({ pair => pair.id.clone() }))
+
+    let improved: Vec<str> = []
+    let regressed: Vec<str> = []
+    let status_changed: Vec<str> = []
+    for id in matched_ids.items_view() {
+        if br.get(id) is .Some(Tally { passed: bp, of: bt, how: bs }) && cr.get(id) is .Some(Tally { passed: cp, of: ct, how: cs }) {
+            if bt > 0 && ct > 0 {
+                let brate = bp.to_f64() / bt.to_f64()
+                let crate_ = cp.to_f64() / ct.to_f64()
+                if crate_ > brate + 1e-9 {
+                    improved.push("$id ($bp/$bt->$cp/$ct)")
+                } else if crate_ + 1e-9 < brate {
+                    regressed.push("$id ($bp/$bt->$cp/$ct; ${base.quoted_all(bs)}->${base.quoted_all(cs)})")
+                } else if bs != cs {
+                    status_changed.push("$id (${base.quoted_all(bs)}->${base.quoted_all(cs)})")
+                }
+            }
+        }
+    }
+
+    CompareMetrics {
+        matched_pairs: like_for_like_pairs.len(),
+        only_base_pairs,
+        only_cand_pairs,
+        mixed_grader_pairs,
+        base_e2e,
+        cand_e2e,
+        joint_pairs: joint_keys.len(),
+        base_joint: bj,
+        cand_joint: cj,
+        improved,
+        regressed,
+        status_changed,
+        warnings: mismatches,
+    }
+}
+
+/// How often a case passed, of how many trials, and how each went.
+priv struct Tally { priv passed: u64, priv of: u64, priv how: Vec<str> }
+
+priv fn e2e_by_id(list: [CaseRunResult]) -> sorted.Map<str, Tally> {
+    let m: sorted.Map<str, Tally> = sorted.Map.new()
+    for c in list {
+        if c.status == "not_applicable" {
+            continue
+        }
+        let ok = c.status == "scored" && c.grade.passed
+        let word = if ok { "pass" } else { if c.status == "scored" { "fail" } else { c.status.clone() } }
+        m.edit(c.id.clone(), Tally { passed: 0, of: 0, how: [] }, { mut e =>
+            e.of += 1
+            if ok { e.passed += 1 }
+            e.how.push(word.clone())
+        })
+    }
+    m
+}
+
+/// Compares two scorecards strictly on **matched `(case_id, trial)` pairs** with full provenance guards.
+pub fn compare_reports(old: EvalReport, cand: EvalReport, force: bool) needs { os.All } fails { base.Oops } {
+    let m = compute_compare_metrics(old, cand, force)?
+
+    say("=== Fragment Memory Eval Comparison (Matched (case_id, trial) Pairs) ===")
+    say("Baseline : stack=${short_sha(old.stack_version.git_commit)} (${old.stack_version.git_branch}) | runtime=${old.configured_runtime} tier=${old.configured_tier} model=${old.model_label} | seed=${old.seed_mode} ablate=${base.quoted_some(old.ablate)}")
+    say("Candidate: stack=${short_sha(cand.stack_version.git_commit)} (${cand.stack_version.git_branch}) | runtime=${cand.configured_runtime} tier=${cand.configured_tier} model=${cand.model_label} | seed=${cand.seed_mode} ablate=${base.quoted_some(cand.ablate)}")
+    if !m.warnings.is_empty() {
+        say("WARNING (--force): ${std.text.join(m.warnings, "; ")}")
+    }
+    if !m.only_base_pairs.is_empty() {
+        say("OMITTED in candidate (${m.only_base_pairs.len()}): ${std.text.join(m.only_base_pairs, ", ")}")
+    }
+    if !m.only_cand_pairs.is_empty() {
+        say("ADDED in candidate   (${m.only_cand_pairs.len()}): ${std.text.join(m.only_cand_pairs, ", ")}")
+    }
+    if !m.mixed_grader_pairs.is_empty() {
+        say("MIXED GRADER (excluded from like-for-like delta, ${m.mixed_grader_pairs.len()}): ${std.text.join(m.mixed_grader_pairs, ", ")}")
+    }
+
+    if m.matched_pairs == 0 || m.base_e2e.applicable == 0 || m.cand_e2e.applicable == 0 {
+        say("\nEND-TO-END (0 applicable like-for-like matched pairs): N/A")
+    } else {
+        say("\nEND-TO-END (${m.matched_pairs} matched pairs, timeouts/errors count as fail): ${base.decimals(m.base_e2e.end_to_end_pass_rate * 100.0, 1)}% -> ${base.decimals(m.cand_e2e.end_to_end_pass_rate * 100.0, 1)}% (${base.signed_decimals((m.cand_e2e.end_to_end_pass_rate - m.base_e2e.end_to_end_pass_rate) * 100.0, 1)} pp) | err/to ${m.base_e2e.infra_errors}/${m.base_e2e.timeouts} -> ${m.cand_e2e.infra_errors}/${m.cand_e2e.timeouts}")
+    }
+    if m.joint_pairs == 0 {
+        say("JOINTLY SCORED (0 like-for-like pairs): N/A")
+    } else {
+        say("JOINTLY SCORED (${m.joint_pairs} pairs): ${base.decimals(m.base_joint.scored_pass_rate * 100.0, 1)}% -> ${base.decimals(m.cand_joint.scored_pass_rate * 100.0, 1)}% (${base.signed_decimals((m.cand_joint.scored_pass_rate - m.base_joint.scored_pass_rate) * 100.0, 1)} pp) | steps ${base.decimals(m.base_joint.avg_tool_steps, 2)} -> ${base.decimals(m.cand_joint.avg_tool_steps, 2)} (${base.signed_decimals(m.cand_joint.avg_tool_steps - m.base_joint.avg_tool_steps, 2)}) | p50 ${base.decimals(m.base_joint.p50_latency_ms.to_f64() / 1000.0, 1)}s -> ${base.decimals(m.cand_joint.p50_latency_ms.to_f64() / 1000.0, 1)}s (${base.signed_decimals((m.cand_joint.p50_latency_ms.to_f64() - m.base_joint.p50_latency_ms.to_f64()) / 1000.0, 1)}s)")
+    }
+
+    say("\nImproved       (${m.improved.len()}): ${if m.improved.is_empty() { "none" } else { std.text.join(m.improved, ", ") }}")
+    say("Regressed      (${m.regressed.len()}): ${if m.regressed.is_empty() { "none" } else { std.text.join(m.regressed, ", ") }}")
+    if !m.status_changed.is_empty() {
+        say("Status changed (${m.status_changed.len()}): ${std.text.join(m.status_changed, ", ")}")
+    }
+}

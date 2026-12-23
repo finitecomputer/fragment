@@ -1,0 +1,49 @@
+namespace fragment.templates_assets
+
+/// A file's bytes, by its hash, from the package that holds them.
+pub fn bytes(f: fragment.templates.File) -> Vec<u8> {
+    fragment.templates_embed.bytes(f.sha256) ?? base.must(fragment.templates_embed_platform.bytes(f.sha256), "templates_build wrote every file's bytes")
+}
+
+/// Writes every file of `release_files` into `dir`, each named by its
+/// SHA-256 (as cell/src/assets.rs reads it), and removes anything else
+/// there: the directory a cell build uploads as its Static Assets
+/// (cell/wrangler.jsonc, `assets`). Each file's bytes are checked against
+/// its hash first. Answers how many files, and their bytes.
+pub fn write_assets(dir: str) -> (u64, u64) needs { os.All } fails { os.Error } {
+    let served = fragment.templates.release_files()
+    let tmp = paths.with_extension(dir, "tmp")
+    files.create_dir_all(dir)?
+    files.create_dir_all(tmp)?
+    let total = 0u64
+    for f in served {
+        let held = bytes(f)
+        assert std.enc.hex_str(std.crypto.sha256(held)) == f.sha256 // {}: its bytes are its hash's
+        assert held.len() == f.size // {}: its bytes are its size
+        total += f.size
+        let at = paths.join(dir, f.sha256)
+        // named by its hash: a file there of its size is its bytes
+        if (try files.metadata(at)) is .Ok(m) && m.len == f.size {
+            continue
+        }
+        // whole or not at all: a node watching the directory never reads half a file
+        let part = paths.join(tmp, f.sha256)
+        files.write(part, held)?
+        files.rename(part, at)?
+    }
+    files.remove_dir_all(tmp)?
+    let names = sorted.Set.of(served.map({ f => f.sha256.clone() }))
+    // bounded: what the directory holds
+    for entry in files.read_dir(dir)? {
+        if names.contains(entry.name) {
+            continue
+        }
+        // a link is removed itself, never what it names
+        if files.symlink_metadata(entry.path)?.is_dir() {
+            files.remove_dir_all(entry.path)?
+        } else {
+            files.remove_file(entry.path)?
+        }
+    }
+    (served.len(), total)
+}

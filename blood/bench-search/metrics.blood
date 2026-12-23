@@ -1,0 +1,73 @@
+/// Scores over pages: a result is a section, judged by the page it is in.
+/// A page's second section in the top k earns nothing: what an agent sees
+/// in k results is k sections, however few pages they are. A question's
+/// `judged` are its pages and how well each answers it (2 answers it, 1
+/// helps).
+namespace fragment.bench_search.metrics
+
+pub fn page_of(id: str) -> str {
+    match base.rsplit_once(id, "#") { .Some(pair) => pair.0.clone(), .None => id.clone() }
+}
+
+/// Each of the top `k` results' gain, and whether its page is judged.
+priv fn gains(ids: [str], judged: sorted.Map<str, u8>, k: u64) -> Vec<u8> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<u8> = []
+    for id in ids[..std.num.min(k, ids.len)] {
+        let page = page_of(id)
+        out.push(if seen.insert(page.clone()) { judged.get(page) ?? 0 } else { 0 })
+    }
+    out
+}
+
+pub fn recall(ids: [str], judged: sorted.Map<str, u8>, k: u64) -> f64 {
+    let relevant = judged.values().filter({ g => g > 0 }).len()
+    if relevant == 0 {
+        return 0.0
+    }
+    gains(ids, judged, k).filter({ g => g > 0 }).len().to_f64() / relevant.to_f64()
+}
+
+pub fn success(ids: [str], judged: sorted.Map<str, u8>, k: u64) -> f64 {
+    if gains(ids, judged, k).any({ g => g > 0 }) { 1.0 } else { 0.0 }
+}
+
+/// The gains, each discounted by its place.
+priv fn dcg(gs: [u8]) -> f64 {
+    // `iter().sum()` of floats starts at -0.0.
+    let sum = -0.0
+    for i in 0..gs.len { sum += ((1u32 << gs[i].to_u32()) - 1).to_f64() / (i + 2).to_f64().log2() }
+    sum
+}
+
+/// nDCG with gains 2^g − 1 and log2 discounts.
+pub fn ndcg(ids: [str], judged: sorted.Map<str, u8>, k: u64) -> f64 {
+    let ideal: Vec<u8> = judged.values().filter({ g => g > 0 })
+    ideal.sort_by({ a, b => b.cmp(a) })
+    ideal.truncate(k)
+    let best = dcg(ideal)
+    if best == 0.0 { 0.0 } else { dcg(gains(ids, judged, k)) / best }
+}
+
+/// The `p`th percentile (0–100) of `xs`, by nearest rank.
+pub fn percentile(xs: [f64], p: f64) -> f64 {
+    if xs.is_empty() {
+        return 0.0
+    }
+    let s = xs.to_vec()
+    s.sort_by({ a, b => nums.total_cmp(a, b) })
+    let rank = std.num.max(((p / 100.0) * s.len().to_f64()).ceil(), 1.0).to_u64()
+    s[std.num.min(rank, s.len()) - 1]
+}
+
+/// `iter().sum::<f64>()`.
+pub fn sum(xs: [f64]) -> f64 {
+    // `iter().sum()` of floats starts at -0.0.
+    let all = -0.0
+    for x in xs { all += x }
+    all
+}
+
+pub fn mean(xs: [f64]) -> f64 {
+    if xs.is_empty() { 0.0 } else { sum(xs) / xs.len.to_f64() }
+}

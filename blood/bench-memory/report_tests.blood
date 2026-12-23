@@ -1,0 +1,207 @@
+namespace fragment.bench_memory.report
+
+priv fn near(off: f64) -> bool { off < 1e-9 && off > -1e-9 }
+
+priv fn mk_case(id: str, trial: u64, status: str, passed: bool) -> CaseRunResult {
+    CaseRunResult {
+        id: id.clone(),
+        trial,
+        bucket: "answering",
+        tracks: ["FIN-960"],
+        chat: "fresh",
+        trigger: "chat",
+        prompt: "q",
+        answer: "a",
+        visible_reply_count: 1,
+        status: status.clone(),
+        grade: fragment.bench_memory.grade.GradeResult {
+            passed,
+            deterministic_passed: passed,
+            provisional: false,
+            reasons: [],
+            judge_passed: .None,
+            judge_reason: .None,
+            judge_error: .None,
+        },
+        tool_steps: 2,
+        tools: ["terminal"],
+        tool_trace: [],
+        state_checks: [],
+        wall_latency_ms: 1500,
+        turn_latency_ms: .Some(1200),
+        cost_micros: .Some(5000),
+        agent_cost_micros: .Some(4000),
+        outcome: if status == "scored" { "idle" } else { status.clone() },
+        infra_error: .None,
+        world_drifted_at_turn: false,
+        dispatched_text: .None,
+        pre_turn_commits_hash: .None,
+        pre_turn_pins: sorted.Map.new(),
+        pre_turn_writes: sorted.Map.new(),
+        observed_post_turn_pins: sorted.Map.new(),
+        state_check_pending: false,
+        terminal: false,
+        pre_block_status: .None,
+        pre_block_reasons: .None,
+        is_regrade_update: false,
+        dispatched: status == "scored" || status == "timeout",
+        post_turn_pins: sorted.Map.new(),
+    }
+}
+
+priv fn mk_report(move cases: Vec<CaseRunResult>, cases_hash: str, ablate: Option<str>, partial: bool) -> EvalReport {
+    let (overall, by_bucket, by_ticket, tool_histogram) = EvalReport.summarize(cases)
+    EvalReport {
+        schema_version: 3,
+        timestamp_utc: "1",
+        seed_id: "s1",
+        harness_version: GitVersion { git_commit: "aaa", git_branch: "main", git_dirty: false },
+        stack_version: GitVersion { git_commit: "bbb", git_branch: "main", git_dirty: false },
+        fixture_name: "kestrel-v2",
+        as_of_date: "2026-10-30",
+        world_hash: "wh1",
+        cases_hash: cases_hash.clone(),
+        scale: 1,
+        noise_seed: 42,
+        ablate: ablate.clone(),
+        principal_mode: "multi",
+        target_url: "http://127.0.0.1:8790",
+        computer_image: "hermes",
+        computer_models: sorted.Map.new(),
+        configured_runtime: "hermes",
+        configured_tier: "medium",
+        model_label: "test",
+        seed_mode: "live-feedback",
+        grader: GraderInfo {
+            mode: "deterministic",
+            impl_fingerprint: .Some("fp-v1"),
+            judge_url: .None,
+            judge_model: .None,
+        },
+        trials: 1,
+        order_seed: .None,
+        execution_order: [],
+        partial,
+        world_drifted: false,
+        tool_histogram,
+        overall,
+        by_bucket,
+        by_ticket,
+        cases,
+    }
+}
+
+test "compare guards cases hash ablate judge url and unpaired trials" {
+    provide { os.Host } {
+        let old = mk_report([mk_case("c1", 1, "scored", true), mk_case("c2", 1, "scored", false)], "ch1", .None, false)
+        let diff_cases = mk_report([mk_case("c1", 1, "scored", true), mk_case("c2", 1, "scored", false)], "ch2", .None, false)
+        assert (try compare_reports(old, diff_cases, false)).is_err() // must refuse cases_hash mismatch
+
+        let diff_ablate = mk_report([mk_case("c1", 1, "scored", true), mk_case("c2", 1, "scored", false)], "ch1", .Some("chats"), false)
+        assert (try compare_reports(old, diff_ablate, false)).is_err() // must refuse ablate mismatch
+
+        // Changing judge_url while keeping judge_model must be refused.
+        let j1 = mk_report([mk_case("c1", 1, "scored", true)], "ch1", .None, false)
+        j1.grader = GraderInfo {
+            mode: "deterministic+judge",
+            impl_fingerprint: .Some("fp-v1"),
+            judge_url: .Some("http://judge-a/v1"),
+            judge_model: .Some("m1"),
+        }
+        let j2 = j1.clone()
+        j2.grader.judge_url = .Some("http://judge-b/v1")
+        assert (try compare_reports(j1, j2, false)).is_err() // must refuse judge_url mismatch
+
+        // Changing only the grader implementation fingerprint (identical cases_hash and judge config)
+        // must be refused by default and allowed only under --force.
+        let g2 = old.clone()
+        g2.grader.impl_fingerprint = .Some("fp-v2")
+        assert (try compare_reports(old, g2, false)).is_err() // must refuse grader impl_fingerprint mismatch
+        assert (try compare_reports(old, g2, true)).is_ok() // --force must allow overriding grader impl_fingerprint mismatch
+
+        // Fail turning into timeout must keep end_to_end_pass_rate at 50% (NOT jump to 100%!).
+        let with_timeout = mk_report([mk_case("c1", 1, "scored", true), mk_case("c2", 1, "timeout", false)], "ch1", .None, false)
+        assert near(with_timeout.overall.end_to_end_pass_rate - 0.5)
+        assert (try compare_reports(old, with_timeout, false)).is_ok()
+
+        // Unpaired candidate trial 2 (passing) must NOT inflate end-to-end delta over shared trial 1 (both failing)!
+        let b_one = mk_report([mk_case("c1", 1, "scored", false)], "ch1", .None, false)
+        let c_two = mk_report([mk_case("c1", 1, "scored", false), mk_case("c1", 2, "scored", true)], "ch1", .None, false)
+        let m = compute_compare_metrics(b_one, c_two, false)?
+        assert m.matched_pairs == 1
+        assert m.only_cand_pairs == ["c1#t2"]
+        assert near(m.base_e2e.end_to_end_pass_rate - 0.0)
+        assert near(m.cand_e2e.end_to_end_pass_rate - 0.0)
+        assert m.improved.is_empty()
+
+        // Mixing an LLM-judge fail with an HTTP-503 deterministic fallback pass must be refused by default
+        // and excluded from like-for-like deltas under --force!
+        let judged_fail = mk_case("adv-01", 1, "scored", false)
+        judged_fail.grade.judge_passed = .Some(false)
+        let fallback_pass = mk_case("adv-01", 1, "scored", true)
+        fallback_pass.grade.provisional = true
+        fallback_pass.grade.judge_error = .Some("HTTP 503")
+        let r_base = mk_report([judged_fail], "ch1", .None, false)
+        let r_cand = mk_report([fallback_pass], "ch1", .None, false)
+        r_base.grader = GraderInfo {
+            mode: "deterministic+judge",
+            impl_fingerprint: .Some("fp-v1"),
+            judge_url: .Some("http://j/v1"),
+            judge_model: .Some("m1"),
+        }
+        r_cand.grader = r_base.grader.clone()
+        assert (try compare_reports(r_base, r_cand, false)).is_err() // must refuse mixed judge vs fallback comparison
+        let mf = compute_compare_metrics(r_base, r_cand, true)?
+        assert mf.mixed_grader_pairs == ["adv-01#t1"]
+        assert mf.matched_pairs == 0
+        assert mf.improved.is_empty()
+
+        // Legacy report (no execution_order, sorted cases) vs new report (with execution_order,
+        // matching order_seed) must remain comparable, while two new reports with different
+        // observed execution_order must be refused!
+        let legacy = mk_report([mk_case("c1", 1, "scored", true), mk_case("c2", 1, "scored", true)], "ch1", .None, false)
+        let modern_a = mk_report([mk_case("c2", 1, "scored", true), mk_case("c1", 1, "scored", true)], "ch1", .None, false)
+        modern_a.execution_order = ["c2#t1", "c1#t1"]
+        assert (try compare_reports(legacy, modern_a, false)).is_ok() // legacy report without execution_order must remain comparable with modern report
+        let modern_b = modern_a.clone()
+        modern_b.execution_order = ["c1#t1", "c2#t1"]
+        assert (try compare_reports(modern_a, modern_b, false)).is_err() // two reports with different observed execution_order must be refused
+
+        // Candidate failing a prerequisite (leaving dependent blocked & undispatched) must remain comparable!
+        let base_ep = mk_report(
+            [mk_case("ep-write", 1, "scored", true), mk_case("ep-recall", 1, "scored", true)],
+            "ch1",
+            .None,
+            false,
+        )
+        base_ep.execution_order = ["ep-write#t1", "ep-recall#t1"]
+        let cand_ep = mk_report(
+            [mk_case("ep-write", 1, "scored", false), mk_case("ep-recall", 1, "blocked", false)],
+            "ch1",
+            .None,
+            false,
+        )
+        cand_ep.execution_order = ["ep-write#t1"]
+        assert (try compare_reports(base_ep, cand_ep, false)).is_ok() // ordinary regression where candidate blocks dependent must be comparable
+
+        // Candidate retrying a dispatched case (`A, B, B` vs `A, B`) OR retrying a case that
+        // baseline never dispatched (`A, B, B` vs `A`) must be refused!
+        let retried = modern_a.clone()
+        retried.execution_order = ["c2#t1", "c1#t1", "c1#t1"]
+        assert (try compare_reports(modern_a, retried, false)).is_err() // repeated dispatch retry (`A,B,B` vs `A,B`) must be refused
+        let base_one = base_ep.clone()
+        base_one.cases[1] = mk_case("ep-recall", 1, "blocked", false)
+        base_one.execution_order = ["ep-write#t1"]
+        let cand_dup_b = base_ep.clone()
+        cand_dup_b.execution_order = ["ep-write#t1", "ep-recall#t1", "ep-recall#t1"]
+        assert (try compare_reports(base_one, cand_dup_b, false)).is_err() // repeated dispatch of a case never dispatched on the other side must be refused
+        // Repeated dispatch versus an empty execution_order (`[A, A]` vs `[]`) must also be refused!
+        let zero_dispatched = mk_report([mk_case("c1", 1, "infra_error", false)], "ch1", .None, false)
+        zero_dispatched.execution_order = []
+        let two_dispatched = mk_report([mk_case("c1", 1, "scored", true)], "ch1", .None, false)
+        two_dispatched.execution_order = ["c1#t1", "c1#t1"]
+        assert (try compare_reports(zero_dispatched, two_dispatched, false)).is_err() // repeated dispatch vs empty execution_order must be refused
+        // Repeated dispatch on BOTH sides (`[A,B,B]` vs `[A,B,B]`) must also be refused without `--force`.
+        assert (try compare_reports(retried, retried, false)).is_err() // repeated dispatch on both sides must be refused without --force
+    }
+}

@@ -1,0 +1,315 @@
+/// What a local deployment is configured with, and where its secrets are.
+namespace fragment.devstack
+
+/// Where a local node's secrets are. Either way the local config binds
+/// each by name, as a deploy binds the account's, and the cell reads it as
+/// it reads the store's (cell/src/keys.rs: `await env.<BINDING>.get()`).
+@derive(Eq)
+pub enum Secrets {
+    /// wrangler's local Secrets Store in the node's state directory
+    /// (`wrangler dev`).
+    Store,
+    /// celld's secrets backend `vars`: the values in the node's secrets
+    /// file (`celld::secrets_file`), which only `celld dev` reads.
+    Vars,
+    /// celld's secrets backend `openbao` (openbao.rs): each secret seeded
+    /// under its store name, and the node given the path of a token that
+    /// reads them, and nothing else.
+    OpenBao(fragment.devstack.openbao.Target),
+}
+
+/// What a local deployment is configured with. The cell reads its
+/// settings as Worker variables, from `.dev.vars` (mode 600), and its keys
+/// from Secrets Store bindings (cell/src/keys.rs), which `configure` binds
+/// as a deploy does, under the names `store::Bound::conventional` gives
+/// them: under `wrangler dev` from wrangler's local store in its state
+/// directory, which `configure` seeds with these values; under `celld dev`
+/// from the node's secrets backend (`Secrets::Vars`, `Secrets::OpenBao`).
+/// A dev or test deployment points code.storage at the fake in
+/// `crates/fakes`.
+pub struct Fleet {
+    pub host_secret: str,
+    pub codestorage_org: str,
+    pub codestorage_key_pem: str,
+    pub codestorage_url: str,
+    /// Fragments are served from `<name>.<suffix>`.
+    pub host_suffix: str,
+    /// A branch deployment's mark on its fragments' hosts (`--<branch>`:
+    /// `<name>--<branch>.<suffix>`), which also scopes its
+    /// test levers to the e2e's own things (the hosted lane's rehearsal).
+    pub host_label_suffix: Option<str>,
+    pub poll_interval_s: u32,
+    /// Jobs may fetch loopback and private addresses (the local fakes).
+    pub egress_local: bool,
+    /// The first retry delay of a failed job step (it doubles each time).
+    pub job_retry_delay_s: u32,
+    /// One file a person may send, at most (`FRAGMENT_UPLOAD_MAX_BYTES`;
+    /// `None`: the cell's default, a zone's).
+    pub upload_max_bytes: Option<u64>,
+    /// Where the model route sends its calls, text and images
+    /// (`FRAGMENT_AI_URL`: the Workers AI fake in dev and the e2e; `None`:
+    /// the AI binding, through `ai_gateway`).
+    pub ai_url: Option<str>,
+    pub ai_gateway: Option<str>,
+    /// Where the model route's names run (`FRAGMENT_MODELS`:
+    /// `fragment_core::models::Models`' JSON, each slot an upstream; `None`:
+    /// every route on Workers AI, and no transcription), and the key of each that runs on an
+    /// OpenAI-compatible API (`ModelKey`).
+    pub models: Option<str>,
+    pub model_keys: Vec<ModelKey>,
+    /// Where the platform's mail goes (`FRAGMENT_MAIL_URL`: the mail fake in
+    /// dev and the e2e; `None`: the Email Sending binding), and the address
+    /// it comes from (`FRAGMENT_MAIL_FROM`).
+    pub mail_url: Option<str>,
+    pub mail_from: Option<str>,
+    /// A new person's plan (`FRAGMENT_DEFAULT_PLAN`; `None`: the cell's, guest).
+    pub default_plan: Option<str>,
+    /// What it charges over list (`FRAGMENT_PRICES`,
+    /// `fragment_core::price::Prices`): `Marked`, the hosted platform's fee
+    /// and margin (dev's and the e2e's); `List`, neither (a self-hosted
+    /// box's, whose client pays its providers directly).
+    pub prices: fragment.core.price.book.Prices,
+    /// How far its fragments are shared (`FRAGMENT_SHARING`,
+    /// `fragment_core::permit::Shareable`): `AsSet`, as each owner sets it
+    /// (dev's, the e2e's, a box's); `MembersOnly`, nothing beyond its
+    /// members (a private home's).
+    pub shareable: fragment.core.permit.Shareable,
+    /// The wait before a delivery is retried, every time (`None`: the
+    /// cell's, 10 s growing with the delivery's age to an hour).
+    pub delivery_retry_s: Option<u32>,
+    /// Sign-in: WorkOS AuthKit (the real one, or the fake in `crates/fakes`).
+    pub workos: Option<WorkOsVars>,
+    /// Seats sold: Stripe (the fake in `crates/fakes`; docs/billing.md).
+    pub stripe: Option<StripeVars>,
+    /// The account's Workers Logs, which the operators' glance reads (the
+    /// fake in `crates/fakes`; `None`: the glance says they are not configured).
+    pub observability: Option<ObservabilityVars>,
+    /// Its people's private homes (`FRAGMENT_PRIVATE_HOMES`, and the key
+    /// their doors trust, bound as a deploy binds `private_homes.key`'s;
+    /// `None`: no one has one).
+    pub private_homes: Option<PrivateHomesVars>,
+    /// The platform's origin (sign-in, the platform session;
+    /// `FRAGMENT_PLATFORM_URL`, which every fleet names).
+    pub platform_url: str,
+    /// Where outside senders reach apps' inboxes, when not the platform
+    /// (`FRAGMENT_INBOX_URL`): a self-hosted box's public inbox
+    /// (public_inbox.rs). `None`: the platform's.
+    pub inbox_url: Option<str>,
+    /// The other platform whose page may frame this one's
+    /// (`FRAGMENT_EMBEDDED_BY`, an origin): a private home's, framed by
+    /// finite.chat. `None`: no page frames the platform's.
+    pub embedded_by: Option<str>,
+    /// The platform this node is a person's private home at
+    /// (`FRAGMENT_HOME_OF`, `{"platform", "fragments", "email"}`:
+    /// `fragment_core::places::HomeOf`). `None`: no home.
+    pub home_of: Option<str>,
+    /// The release this deployment runs (`FRAGMENT_DEPLOY_ID`, a release id:
+    /// `fragment_core::release::valid`): a self-hosted box's, its release's
+    /// version; `None`, the cell's `dev`.
+    pub deploy_id: Option<str>,
+    /// The CLI release this deployment names (`FRAGMENT_CLI_VERSION`,
+    /// major.minor.patch): its `x-fragment-cli`, and where its `/cli/`
+    /// install sends each machine. `None`: it names none, and that 404s.
+    pub cli_version: Option<str>,
+    /// Who may grant credit and set plans (`FRAGMENT_OPERATORS`).
+    pub operators: Option<str>,
+    /// Optional comma-separated sign-in allowlist (`FRAGMENT_ALLOWED_EMAILS`).
+    pub allowed_emails: Option<str>,
+    /// The finite.computer move (`FRAGMENT_MIGRATIONS_MOVER`,
+    /// `FRAGMENT_MIGRATIONS_CUTOFF_MS`: the mover's npub, and phase 2's
+    /// cutoff in ms): the e2e's `move` lane's.
+    pub migrations: Option<(str, str)>,
+    /// Pending sign-ins the Registry keeps (`None`: the cell's default,
+    /// `limits::SIGNINS_PENDING_MAX_DEFAULT`).
+    pub signins_pending_max: Option<u64>,
+    /// CLI codes one address may ask for a minute
+    /// (`FRAGMENT_CLI_BEGINS_PER_IP_MINUTE`; `None`: the cell's default,
+    /// `limits::CLI_BEGINS_PER_IP_MINUTE_DEFAULT`).
+    pub cli_begins_per_ip_minute: Option<u32>,
+    /// The test levers' secret (`FRAGMENT_TEST_SECRET`: `/api/test/*`
+    /// answers requests that carry it; the registry can be made to fail).
+    /// The e2e's, made per run; never dev's.
+    pub test_secret: Option<str>,
+    /// The image new computers are pinned to (a name in cell/wrangler.jsonc's
+    /// `containers` images, or in `images`), and whether they sleep with a
+    /// snapshot.
+    pub computer_image: Option<str>,
+    /// Computer images beside the project's own (its stubs), by name, each
+    /// as its config names one: dev's Hermes image (`hermes_image`), with
+    /// `cargo xtask dev --real-agent`.
+    pub images: Vec<(str, std.json.Value)>,
+    /// The SimpleX doors' image in place of the config's own (its
+    /// Dockerfile, built as the node starts), as its config names one: a
+    /// box's, pinned by its digest (its release's `door_image`), which its
+    /// engine pulls. Only with `doors`.
+    pub door_image: Option<std.json.Value>,
+    pub computer_snapshots: bool,
+    /// Whether it runs computers (`COMPUTER_CLASS`'s container, and its
+    /// images built as the node starts): dev's always, an e2e run's when a
+    /// section it runs makes them.
+    pub computers: bool,
+    /// Whether it runs SimpleX doors (`DOOR_CLASS`'s container, and its
+    /// image built as the node starts): the e2e's door lane's alone. Off,
+    /// the cell is told so too (`FRAGMENT_DOORS=off`), and offers no SimpleX.
+    pub doors: bool,
+    /// Whether computers reach the internet (`FRAGMENT_COMPUTER_INTERNET`,
+    /// `off` when not). Locally, workerd's networking sidecar answers a
+    /// container's DNS: with internet on, it asks public DNS first for
+    /// every name, the platform's intercepted hosts included
+    /// (`backups.sandbox.internal`, `api.fragment.internal`), and answers
+    /// them itself only once public DNS says there is no such name. Off,
+    /// it answers them at once, asking no one. The e2e's are off: its
+    /// computers reach only hosts the platform intercepts, and a run must not
+    /// depend on public DNS (#1017: every save of a boot failed when it did
+    /// not answer). `cargo xtask dev`'s are on, as a deployment's are.
+    pub computer_internet: bool,
+    /// Whether SimpleX doors reach the internet (`FRAGMENT_DOOR_INTERNET`,
+    /// `off` when not), as `computer_internet` says of computers: the e2e's
+    /// are off but for a run whose door links to SimpleX's servers for real
+    /// (its `simplex-link`); `cargo xtask dev`'s are on.
+    pub door_internet: bool,
+    /// Where a computer's guest pins the platform's names
+    /// (`FRAGMENT_COMPUTER_PIN`; docs/computers.md, "The platform's
+    /// names"): workerd's sidecar's address for them
+    /// (`containers::WORKERD_PIN`) on wrangler, none on celld, whose engine
+    /// answers each name itself at an address of its own.
+    pub computer_pin: Option<str>,
+    /// How long a computer whose sleep's save keeps failing stays awake
+    /// before it sleeps unsaved (`FRAGMENT_COMPUTER_UNSAVED_MAX_MS`; `None`:
+    /// the cell's thirty minutes). The e2e's is short, so its lane sees the
+    /// bound run out.
+    pub computer_unsaved_max_ms: Option<u64>,
+    /// The images whose new computers go on a disk
+    /// (`FRAGMENT_COMPUTER_DISKS`, docs/computers.md "A disk"): an e2e
+    /// run's disk lane's node, on a runtime that gives a container FUSE
+    /// and loop devices (krun's).
+    pub computer_disks: Option<str>,
+    /// What a computer's swap offers: the provider catalog
+    /// (`FRAGMENT_PROVIDERS`, `fragment_core::catalog`'s JSON: connections,
+    /// operator keys and own keys, each with its hosts, placements,
+    /// environment variables and a key's price), and the operator keys'
+    /// values. `swap_upstream` (tests only) takes every swapped request in
+    /// place of its host.
+    pub providers: Option<str>,
+    pub operator_key_values: Vec<(str, str)>,
+    pub connection_secret_values: Vec<(str, str)>,
+    /// Where its people's connection tokens are kept
+    /// (`FRAGMENT_CONNECTION_TOKENS`, `held_connections::Custody`): `None`,
+    /// WorkOS Pipes (hosted's, and the WorkOS fake's); `vault`, each
+    /// person's Vault, refreshed by the platform (a self-hosted box's).
+    pub connection_tokens: Option<str>,
+    pub swap_upstream: Option<str>,
+    /// The connectors its people may link (`FRAGMENT_CONNECTORS`, the
+    /// policy's JSON; `None`: the cell's default). A self-hosted stack's
+    /// are its messengers' alone (`celld::messengers`, `celld::connectors`):
+    /// never Telegram, and Slack only with a public inbox.
+    pub connectors: Option<str>,
+    /// Where its secrets are (`Secrets`): the runtime's.
+    pub secrets: Secrets,
+}
+
+/// A Stripe account as the cell reads it.
+pub struct StripeVars {
+    pub key: str,
+    pub webhook_secret: str,
+    /// `None`: Stripe itself.
+    pub api_url: Option<str>,
+    /// The deployment's portal configuration (`FRAGMENT_STRIPE_PORTAL`).
+    pub portal: Option<str>,
+    /// Automatic tax on a Checkout (`FRAGMENT_STRIPE_TAX`).
+    pub tax: bool,
+}
+
+/// The account's Workers Observability as the cell reads it: its read-only
+/// key (bound as a deploy binds `observability_read`'s), the account
+/// (`FRAGMENT_ACCOUNT_ID`), this deployment's Worker (`FRAGMENT_WORKER_NAME`),
+/// and where its API is (`CLOUDFLARE_API_URL`).
+pub struct ObservabilityVars {
+    pub key: str,
+    pub account_id: str,
+    pub script: str,
+    pub api_url: str,
+}
+
+/// The store name devstack binds the glance's key under, as
+/// deploy/example.jsonc names it.
+pub const OBSERVABILITY_READ_NAME: str = "fragment-observability-read"
+
+/// Private homes as the admin asks them: whose home is where (the JSON
+/// list `FRAGMENT_PRIVATE_HOMES` takes), and the nostr key (64 hex) the
+/// admin signs with.
+pub struct PrivateHomesVars {
+    pub homes: str,
+    pub key: str,
+}
+
+/// The store name devstack binds the private homes' key under.
+pub const PRIVATE_HOME_KEY_NAME: str = "fragment-private-home-key"
+
+/// The key of a slot of the model route on an OpenAI-compatible API
+/// (`fragment_core::models::SLOTS`): its secret's name in the store, bound
+/// for the slot as a deploy binds the one its config names, and its value.
+/// Two slots may name one secret (Finite's tiers name one key), at one value.
+pub struct ModelKey {
+    pub slot: str,
+    pub name: str,
+    pub value: str,
+}
+
+/// A WorkOS environment as the cell reads it.
+pub struct WorkOsVars {
+    pub client_id: str,
+    pub api_key: str,
+    /// `None`: WorkOS itself.
+    pub api_url: Option<str>,
+}
+
+/// The store secrets its Worker is bound to, by name.
+fn Fleet.bound(me: Fleet) -> fragment.devstack.store.Bound {
+    let providers = seq.map(me.operator_key_values, { p => p.0.clone() })
+    fragment.devstack.store.Bound {
+        model_keys: seq.map(me.model_keys, { k => (k.slot.clone(), k.name.clone()) }),
+        connection_secrets: seq.map(me.connection_secret_values, { p => (p.0.clone(), "fragment-${p.0}-oauth-secret") }),
+        observability_read: if me.observability.is_some() { .Some("$OBSERVABILITY_READ_NAME") } else { .None },
+        private_home_key: if me.private_homes.is_some() { .Some("$PRIVATE_HOME_KEY_NAME") } else { .None },
+        ..fragment.devstack.store.Bound.conventional(me.workos.is_some(), me.stripe.is_some(), providers, [])
+    }
+}
+
+/// Each store secret's name, and its value, once each.
+fn Fleet.values(me: Fleet, bound: fragment.devstack.store.Bound) -> Vec<(str, str)> fails { base.Oops } {
+    let values: Vec<(str, str)> = [(bound.host_secret.clone(), me.host_secret.clone()), (bound.codestorage_key.clone(), me.codestorage_key_pem.clone())]
+    if bound.workos is .Some((client, key)) && me.workos is .Some(w) {
+        values.push((client.clone(), w.client_id.clone()))
+        values.push((key.clone(), w.api_key.clone()))
+    }
+    if bound.stripe is .Some((key, webhook)) && me.stripe is .Some(s) {
+        values.push((key.clone(), s.key.clone()))
+        if webhook is .Some(w) {
+            values.push((w.clone(), s.webhook_secret.clone()))
+        }
+    }
+    // each secret once: two slots naming one name one value
+    for key in me.model_keys {
+        match seq.find(values, { v => v.0 == key.name }) {
+            .Some((_, value)) => if value != key.value {
+                fail base.oops("the model key ${key.name} is one secret, at one value")
+            },
+            .None => values.push((key.name.clone(), key.value.clone())),
+        }
+    }
+    for ((_, name), (_, value)) in seq.zip(bound.operator_keys, me.operator_key_values) {
+        values.push((name.clone(), value.clone()))
+    }
+    for ((_, name), (_, value)) in seq.zip(bound.connection_secrets, me.connection_secret_values) {
+        values.push((name.clone(), value.clone()))
+    }
+    if bound.observability_read is .Some(name) && me.observability is .Some(o) {
+        values.push((name.clone(), o.key.clone()))
+    }
+    if bound.private_home_key is .Some(name) && me.private_homes is .Some(h) {
+        values.push((name.clone(), h.key.clone()))
+    }
+    assert values.len() == bound.secrets().len() // every secret bound has its value, once
+    values
+}

@@ -1,0 +1,909 @@
+namespace fragment.core.vault
+
+priv fn catalog() -> fragment.core.catalog.Catalog {
+    fragment.core.catalog.Catalog.parse(r#"[{"name": "openrouter", "kind": "own", "hosts": ["openrouter.ai"], "placements": [{"header": "authorization", "format": "Bearer {}"}], "env": ["OPENROUTER_API_KEY"]}]"#) catch { _ => base.broken("a catalog") }
+}
+
+priv fn strings(l: [str]) -> Vec<str> {
+    seq.map(l, { h => "$h" })
+}
+
+test "a vault sends to at most eight hosts" {
+    let eight: Vec<str> = seq.range(0, fragment.core.computer.egress.VAULT_HOSTS_MAX).map({ i => "h$i.example.com" })
+    let ninth = strings(["h8.example.com"])
+    // eight across its other secrets: a ninth host is refused, and says why
+    let refused = base.refusal((try room(ninth, eight, eight)))
+    assert "$refused".contains("at most 8 hosts") && "$refused".contains("would make 9") // {refused}
+    // one it goes to already costs nothing more; a catalog's host counts as any other
+    assert (try room(strings(["h0.example.com", "h1.example.com"]), eight, eight)).is_ok()
+    assert (try room(strings(["openrouter.ai"]), eight, eight)).is_err() // a catalog's host is one of the eight
+    // the secret that went to h7 moved to h8: still eight
+    assert (try room(ninth, eight[..7], eight)).is_ok()
+    // a Vault over the cap from before it: set again as it is, or with fewer, is fine
+    let twelve: Vec<str> = seq.range(0, 12).map({ i => "h$i.example.com" })
+    assert (try room(twelve[..2], twelve[2..], twelve)).is_ok()
+    assert (try room(twelve[..1], twelve[2..], twelve)).is_ok()
+    assert (try room(strings(["new.example.com"]), twelve[2..], twelve)).is_err() // a host it does not go to yet
+}
+
+priv fn put(value: str, hosts: [str], place: fragment.proto.vault.Place, agents: [str]) -> fragment.proto.vault.PutSecret {
+    fragment.proto.vault.PutSecret { value: .Some(value.clone()), hosts: seq.map(hosts, { h => "$h" }), place: place.clone(), agents: seq.map(agents, { a => "$a" }), apps: [], connection: .None, held: .None, renew: [] }
+}
+
+priv const AGENT: str = "ada--k3x9"
+priv const NSEC: str = "abababababababababababababababababababababababababababababababab"
+
+test "a token toward a host by default goes as a bearer and is stored so" {
+    let c = check("linear", put("lin_api_abc", ["api.linear.app", "api.linear.app"], fragment.proto.vault.Place.default(), [AGENT, AGENT]), .None, catalog(), false)?
+    assert c.hosts == ["api.linear.app"]
+    assert c.agents == [AGENT]
+    assert c.placing == Placing.Fill(fragment.core.catalog.Placement.Header { name: "authorization", format: "Bearer {}" })
+    assert c.place == fragment.proto.vault.Place { header: .Some("authorization"), format: .Some("Bearer {}"), ..fragment.proto.vault.Place.default() }
+}
+
+test "each place reads as the catalog s and a signature as its header" {
+    let q = check("k", put("v", ["a.example.com"], fragment.proto.vault.Place { query: .Some("key"), ..fragment.proto.vault.Place.default() }, [AGENT]), .None, catalog(), false)?
+    assert q.placing == Placing.Fill(fragment.core.catalog.Placement.Query { name: "key" })
+    let b = check("k", put("v", ["a.example.com"], fragment.proto.vault.Place { basic: .Some("password"), ..fragment.proto.vault.Place.default() }, [AGENT]), .None, catalog(), false)?
+    assert b.placing == Placing.Fill(fragment.core.catalog.Placement.Basic { half: fragment.core.catalog.Half.Password })
+    let h = check("k", put("v", ["a.example.com"], fragment.proto.vault.Place { header: .Some("x-api-key"), ..fragment.proto.vault.Place.default() }, [AGENT]), .None, catalog(), false)?
+    assert h.placing == Placing.Fill(fragment.core.catalog.Placement.Header { name: "x-api-key", format: "{}" })
+    let s = check("nostr-ada", put(NSEC, ["finite.site"], fragment.proto.vault.Place { sign: .Some("nip98"), ..fragment.proto.vault.Place.default() }, [AGENT]), .None, catalog(), false)?
+    assert s.placing == Placing.Nip98
+    assert s.placing.placement() == fragment.core.catalog.Placement.Header { name: "authorization", format: "Nostr {}" }
+}
+
+test "a secret with no hosts is parked and valid" {
+    let c = check("telegram-ada", put("123:abc", [], fragment.proto.vault.Place.default(), [AGENT]), .None, catalog(), false)?
+    assert c.hosts.is_empty()
+}
+
+test "names a key uses or of another form are refused" {
+    for name in ["openrouter", "", "Linear", "-x", "x-", "a_b", std.text.repeat("x", 33)] {
+        assert ((try check(name, put("v", ["a.example.com"], fragment.proto.vault.Place.default(), [AGENT]), .None, catalog(), false)) is .Err(.Name(_))) // {name:?}
+    }
+}
+
+/// A connection's name may name a secret (its placeholder is `fcx_`,
+/// the secret's `fck_`): one a person named before the deployment
+/// offered that connection is set again as it was; a key's name never.
+test "a connections name may name a secret and a keys never" {
+    let c = fragment.core.catalog.Catalog.parse(r#"[{"name": "openrouter", "kind": "own", "hosts": ["openrouter.ai"], "placements": [{"header": "authorization", "format": "Bearer {}"}], "env": ["OPENROUTER_API_KEY"]},
+            {"name": "linear", "kind": "connection", "hosts": ["api.linear.app"], "placements": [{"header": "authorization", "format": "Bearer {}"}], "env": ["LINEAR_OAUTH_ACCESS_TOKEN"]},
+        {"name": "perplexity", "kind": "operator", "hosts": ["api.perplexity.ai"], "placements": [{"header": "authorization", "format": "Bearer {}"}], "env": ["PERPLEXITY_API_KEY"]}]"#)?
+    assert (try check("linear", put("lin_api_abc", ["api.linear.app"], fragment.proto.vault.Place.default(), [AGENT]), .None, c, false)).is_ok()
+    for key in ["openrouter", "perplexity"] {
+        let refused = try check(key, put("v", ["a.example.com"], fragment.proto.vault.Place.default(), [AGENT]), .None, c, false)
+        assert (refused is .Err(.Name(why)) && why.contains("is a key this deployment offers")) // {key}: {refused:?}
+    }
+}
+
+test "values are printable tokens or a nostr key as hex" {
+    for v in ["", "   ", "tab\tin", "é", std.text.repeat("x", VALUE_MAX_BYTES + 1)] {
+        assert ((try check("k", put(v, ["a.example.com"], fragment.proto.vault.Place.default(), [AGENT]), .None, catalog(), false)) is .Err(.Value(_))) // {v:?}
+    }
+    assert (try check("k", put(std.text.repeat("x", VALUE_MAX_BYTES), ["a.example.com"], fragment.proto.vault.Place.default(), [AGENT]), .None, catalog(), false)).is_ok() // at the bound
+    let sign = fragment.proto.vault.Place { sign: .Some("nip98"), ..fragment.proto.vault.Place.default() }
+    // not hex, upper case, short
+    for v in ["nsec1abc", std.text.upper(NSEC), NSEC[..62]] {
+        assert ((try check("k", put(v, ["a.example.com"], sign.clone(), [AGENT]), .None, catalog(), false)) is .Err(.Value(_))) // {v:?}
+    }
+}
+
+priv fn query() -> fragment.proto.vault.Place {
+    fragment.proto.vault.Place { query: .Some("key"), ..fragment.proto.vault.Place.default() }
+}
+
+priv fn header(name: str, format: str) -> fragment.proto.vault.Place {
+    fragment.proto.vault.Place { header: .Some(name.clone()), format: .Some(format.clone()), ..fragment.proto.vault.Place.default() }
+}
+
+priv fn basic(half: str) -> fragment.proto.vault.Place {
+    fragment.proto.vault.Place { basic: .Some(half.clone()), ..fragment.proto.vault.Place.default() }
+}
+
+/// Valid (FIN-1144): a paste's spaces and line ends at either end are
+/// no part of the value (`trimmed`, as it is checked and kept), a
+/// Nostr key's too; the bound is the trimmed value's.
+test "a value is checked and kept trimmed" {
+    assert trimmed("  lin_api_x\r\n") == "lin_api_x"
+    assert trimmed("\tab cd \n") == "ab cd" // inside, a space stays
+    assert trimmed("\u{a0}x\u{200b}") == "\u{a0}x\u{200b}" // ASCII's whitespace alone: what else a paste holds is refused, not dropped
+    for place in [fragment.proto.vault.Place.default(), query(), basic("user")] {
+        assert (try check("k", put(" lin_api_x\n", ["a.example.com"], place.clone(), [AGENT]), .None, catalog(), false)).is_ok() // {place:?}
+    }
+    let wide = " ${std.text.repeat("x", VALUE_MAX_BYTES)} \n"
+    assert (try check("k", put(wide, ["a.example.com"], fragment.proto.vault.Place.default(), [AGENT]), .None, catalog(), false)).is_ok() // the bound is the value's, its ends trimmed
+    let sign = fragment.proto.vault.Place { sign: .Some("nip98"), ..fragment.proto.vault.Place.default() }
+    assert (try check("k", put(" $NSEC\n", ["finite.site"], sign, [AGENT]), .None, catalog(), false)).is_ok()
+    // replay: the same put checks the same
+    let p = put(" a b ", ["a.example.com"], fragment.proto.vault.Place.default(), [AGENT])
+    assert check("k", p, .None, catalog(), false)? == check("k", p, .None, catalog(), false)?
+}
+
+/// Valid: a space inside a value is kept where its place carries one as
+/// it is: a header (the default, or one named with its format) and
+/// either half of basic auth. Invalid: in a query parameter, refused in
+/// words that say why and where, never the value.
+test "a space inside goes in a header or basic auth never a query" {
+    let spaced = "Ab12 cd34"
+    for place in [fragment.proto.vault.Place.default(), header("x-api-key", "{}"), header("authorization", "Token {}"), basic("user"), basic("password")] {
+        assert (try check("k", put(spaced, ["a.example.com"], place.clone(), [AGENT]), .None, catalog(), false)).is_ok() // {place:?}
+    }
+    let .Err(.Value(why)) = try check("k", put(spaced, ["a.example.com"], query(), [AGENT]), .None, catalog(), false) else { return base.broken("a space in a query") }
+    assert why == "it has a space after the 4th character, and a value sent in a query parameter can't hold one: paste it again without it"
+}
+
+priv fn said(v: str, place: fragment.proto.vault.Place) -> str {
+    match (try check("k", put(v, ["a.example.com"], place, [AGENT]), .None, catalog(), false)) {
+        .Err(.Value(why)) => why.clone(),
+        .Err(other) => base.broken("${base.quoted(v)}: $other"),
+        .Ok(_) => base.broken("${base.quoted(v)}: it passed"),
+    }
+}
+
+/// Invalid: every other character outside plain ASCII's printing ones,
+/// refused by its kind and where it is (after how many characters),
+/// never echoing the value: an invisible or format one, a space that
+/// isn't plain, a control character, and any other outside ASCII.
+test "a refused value says what kind of character and where never the value" {
+    let cases = [
+        ("ghp_AbCdEfGh\u{200b}IjKl", "it has an invisible character after the 12th character (often added when copying from a message app): paste it again without it"),
+        ("\u{feff}ghp_AbCd", "it has an invisible character at its start (often added when copying from a message app): paste it again without it"),
+        ("ghp_Ab\u{ad}Cd", "it has an invisible character after the 6th character (often added when copying from a message app): paste it again without it"),
+        ("g\u{2060}h", "it has an invisible character after the 1st character (often added when copying from a message app): paste it again without it"),
+        ("gh\u{a0}p", "it has a space that isn't a plain one after the 2nd character (often added when copying from a message app): paste it again without it"),
+        ("ghp\tAb", "it has a control character after the 3rd character (a tab or a line break, say): paste it again without it"),
+        ("ghp\nAb", "it has a control character after the 3rd character (a tab or a line break, say): paste it again without it"),
+        ("ghp_AbCdEfGhIjK\u{2014}x", "it has a character outside plain ASCII after the 15th character (a curly quote, a long dash or an accented letter, say): paste it again without it"),
+        ("ghp_AbCdEfGhIjKlMnOpQ\u{e9}", "it has a character outside plain ASCII after the 21st character (a curly quote, a long dash or an accented letter, say): paste it again without it"),
+    ]
+    for (v, want) in cases {
+        for place in [fragment.proto.vault.Place.default(), query(), basic("password")] {
+            let why = said(v, place)
+            assert why == want // {v:?}
+            assert !why.contains("ghp") && !why.contains("Ab") // never the value: {why}
+        }
+    }
+    // the first refused character is the one named
+    assert said("ab\u{200b}c d", query()).starts_with("it has an invisible character after the 2nd")
+    assert said("ab cd\u{200b}", query()).starts_with("it has a space after the 2nd")
+    assert said("", fragment.proto.vault.Place.default()) == "it is empty: paste the whole secret"
+    assert said(std.text.repeat("x", VALUE_MAX_BYTES + 1), fragment.proto.vault.Place.default()) == "it is longer than $VALUE_MAX_BYTES characters: paste the secret alone"
+    // past the bound in bytes, not in characters: the character is named
+    let wide = "${std.text.repeat("x", VALUE_MAX_BYTES - 1)}\u{e9}"
+    assert said(wide, fragment.proto.vault.Place.default()).starts_with("it has a character outside plain ASCII after the 4095th character")
+    let shown = "${VaultError.Value(said("a\u{200b}", fragment.proto.vault.Place.default()))}"
+    assert shown.starts_with("a secret's value: it has an invisible character after the 1st character") // {shown}
+}
+
+test "ordinals read as said" {
+    let got: Vec<str> = seq.map([1u64, 2, 3, 4, 10, 11, 12, 13, 21, 22, 23, 101, 111, 112, 4095], { n => ordinal(n) })
+    assert got == ["1st", "2nd", "3rd", "4th", "10th", "11th", "12th", "13th", "21st", "22nd", "23rd", "101st", "111th", "112th", "4095th"]
+}
+
+test "hosts are exact public names and at most eight" {
+    for h in ["1.2.3.4", "[::1]", "localhost", "api.fragment.internal", "fragment.internal", "*.example.com", "Example.com", "example.com:443", "https://example.com", "example", "example.com."] {
+        assert ((try check("k", put("v", [h.clone()], fragment.proto.vault.Place.default(), [AGENT]), .None, catalog(), false)) is .Err(.Hosts(_))) // {h:?}
+    }
+    let nine: Vec<str> = seq.range(0, 9).map({ i => "h$i.example.com" })
+    assert ((try check("k", put("v", nine, fragment.proto.vault.Place.default(), [AGENT]), .None, catalog(), false)) is .Err(.Hosts(_)))
+}
+
+test "places are one of the four and held to the catalog s rules" {
+    let two = fragment.proto.vault.Place { header: .Some("authorization"), query: .Some("key"), ..fragment.proto.vault.Place.default() }
+    let format_alone = fragment.proto.vault.Place { format: .Some("Bearer {}"), ..fragment.proto.vault.Place.default() }
+    let hop = fragment.proto.vault.Place { header: .Some("host"), ..fragment.proto.vault.Place.default() }
+    let ours = fragment.proto.vault.Place { header: .Some("x-fragment-agent"), ..fragment.proto.vault.Place.default() }
+    let no_slot = fragment.proto.vault.Place { header: .Some("authorization"), format: .Some("Bearer"), ..fragment.proto.vault.Place.default() }
+    let sign_and_header = fragment.proto.vault.Place { header: .Some("authorization"), sign: .Some("nip98"), ..fragment.proto.vault.Place.default() }
+    let other_half = fragment.proto.vault.Place { basic: .Some("both"), ..fragment.proto.vault.Place.default() }
+    let other_sign = fragment.proto.vault.Place { sign: .Some("nip46"), ..fragment.proto.vault.Place.default() }
+    for p in [two, format_alone, hop, ours, no_slot, sign_and_header, other_half, other_sign] {
+        assert ((try check("k", put(NSEC, ["a.example.com"], p.clone(), [AGENT]), .None, catalog(), false)) is .Err(.Place(_))) // {p:?}
+    }
+}
+
+test "a secret names one to sixteen agents by fragment name" {
+    assert ((try check("k", put("v", ["a.example.com"], fragment.proto.vault.Place.default(), []), .None, catalog(), false)) is .Err(.Agents(_)))
+    assert ((try check("k", put("v", ["a.example.com"], fragment.proto.vault.Place.default(), ["ada"]), .None, catalog(), false)) is .Err(.Agents(_)))
+    let many: Vec<str> = seq.range(0, 17).map({ i => "a$i--k3x9" })
+    assert ((try check("k", put("v", ["a.example.com"], fragment.proto.vault.Place.default(), many), .None, catalog(), false)) is .Err(.Agents(_)))
+}
+
+priv fn app(app: str, key: str) -> fragment.proto.vault.AppUse {
+    fragment.proto.vault.AppUse { app: app.clone(), key: key.clone() }
+}
+
+priv fn with_apps(put: fragment.proto.vault.PutSecret, apps: [fragment.proto.vault.AppUse]) -> fragment.proto.vault.PutSecret {
+    fragment.proto.vault.PutSecret { apps: apps.to_vec(), ..put.clone() }
+}
+
+priv const APP: str = "tg--k3x9"
+
+/// Goal: a secret is bound per app as per agent (FIN-615, PR 12), an app
+/// under the name its code fills. Method: an app alone, apps beside
+/// agents, repeats; then each way an app's binding is wrong.
+test "a secret may name apps each once under a name its code fills" {
+    let alone = check("telegram-ada", with_apps(put("123:abc", ["api.telegram.org"], fragment.proto.vault.Place.default(), []), [app(APP, "TELEGRAM_BOT_TOKEN")]), .None, catalog(), false)?
+    assert (alone.agents.len(), alone.apps) == (0, [app(APP, "TELEGRAM_BOT_TOKEN")])
+    let both = check("linear", with_apps(put("lin", ["api.linear.app"], fragment.proto.vault.Place.default(), [AGENT]), [app("b--k3x9", "LINEAR"), app("a--k3x9", "LINEAR"), app("b--k3x9", "LINEAR")]), .None, catalog(), false)?
+    assert both.apps == [app("a--k3x9", "LINEAR"), app("b--k3x9", "LINEAR")] // sorted, each once
+    let bad: Vec<Vec<fragment.proto.vault.AppUse>> = [
+        [app("tg", "TOKEN")],
+        [app(APP, "token")],
+        [app(APP, "_TOKEN")],
+        [app(APP, "TOKEN"), app(APP, "OTHER")],
+        seq.range(0, APPS_MAX + 1).map({ i => app("a$i--k3x9", "TOKEN") }),
+    ]
+    for apps in bad {
+        let refused = try check("k", with_apps(put("v", ["a.example.com"], fragment.proto.vault.Place.default(), []), apps), .None, catalog(), false)
+        assert (refused is .Err(.Apps(_))) // {apps:?}: {refused:?}
+    }
+    // a key that signs never leaves its Vault, so no app's code places it
+    let signer = try check("nostr-ada", with_apps(put(NSEC, ["finite.site"], sign(), [AGENT]), [app(APP, "NOSTR")]), .None, catalog(), false)
+    assert (signer is .Err(.Apps(why)) && why.contains("never leaves")) // {signer:?}
+}
+
+/// Goal: an app's key is filled by one secret of its person's. Method:
+/// another secret binding the same app's key, the same app under
+/// another key, and the secret itself set again.
+test "an apps key is bound by one secret alone" {
+    let tg = [app(APP, "TELEGRAM_BOT_TOKEN")]
+    let other = [app(APP, "OTHER"), app("b--k3x9", "TELEGRAM_BOT_TOKEN")]
+    let held: Vec<(str, [fragment.proto.vault.AppUse])> = [("telegram-ada", tg[..]), ("other", other[..])]
+    assert binds_already("telegram-new", tg, held) == .Some(("telegram-ada", tg[0].clone()))
+    assert binds_already("telegram-ada", tg, held) == .None // the secret set again is not another
+    assert binds_already("x", [app(APP, "THIRD")], held) == .None
+}
+
+/// Goal: a lend adds one app's name for a secret and nothing else, held
+/// to a put's rules. Method: a new app, the same app renamed, a signing
+/// key, a bad name.
+test "a lend names one app once and is held to a puts rules" {
+    let bearer = fragment.proto.vault.Place { header: .Some("authorization"), format: .Some("Bearer {}"), ..fragment.proto.vault.Place.default() }
+    let held = [app("b--k3x9", "OTHER")]
+    assert lend(held, bearer, APP, "TOKEN")? == [app("b--k3x9", "OTHER"), app(APP, "TOKEN")]
+    assert lend([app(APP, "OLD")], bearer, APP, "NEW")? == [app(APP, "NEW")] // an app's name for it replaced, never two
+    assert ((try lend([], sign(), APP, "TOKEN")) is .Err(.Apps(_))) // a key that signs is lent to no app
+    assert ((try lend([], bearer, APP, "token")) is .Err(.Apps(_)))
+}
+
+/// Goal: a dev or e2e fleet's fakes may be a Vault secret's hosts, as an
+/// app's own secret's, and nowhere else; `.internal` never. Method: each
+/// host, local and not.
+test "a local fleet takes its own hosts and never an internal one" {
+    for h in ["127.0.0.1", "10.0.0.7", "localhost"] {
+        assert host_ok(h, true) // {h}
+        assert !host_ok(h, false) // {h}
+    }
+    for h in ["api.fragment.internal", "fragment.internal", "Localhost", "127.0.0.1:8080"] {
+        assert !host_ok(h, true) // {h}
+    }
+    assert host_ok("api.telegram.org", true) && host_ok("api.telegram.org", false)
+}
+
+/// Goal: rows and puts from before apps read as they did, and a secret
+/// with none writes none (the wire's lock: added, nothing an older client
+/// feels). Method: the old forms, decoded and encoded.
+test "a secret from before apps reads with none and writes none" {
+    let row: fragment.proto.vault.Secret = shape.decode(r#"{"name":"linear","hosts":["api.linear.app"],"place":{},"agents":["ada--k3x9"],"setAt":7}"#)?
+    assert row.apps.is_empty()
+    assert !shape.text(row).contains("apps")
+    let put: fragment.proto.vault.PutSecret = shape.decode(r#"{"hosts":["api.telegram.org"],"agents":[],"apps":[{"app":"tg--k3x9","key":"TELEGRAM_BOT_TOKEN"}]}"#)?
+    assert put.apps == [app(APP, "TELEGRAM_BOT_TOKEN")]
+    assert (try shape.decode<fragment.proto.vault.PutSecret>(r#"{"hosts":[],"agents":[],"apps":[{"app":"tg--k3x9","key":"K","as":"x"}]}"#)).is_err() // an app's binding is its two fields
+}
+
+/// Goal: a secret granted to an agent or app is used by the life it was
+/// granted in, never by a fragment made again under its name (FIN-678;
+/// Codex on #1548: a replacement agent inherited a Vault grant). A grant
+/// from before lives were kept binds to the first life that uses it,
+/// so no agent is cut off by the release. Method: each case of
+/// `life_use`, on lives as a put keeps them.
+test "a grant is its lifes and a name made again uses none" {
+    let (old, new) = ("npub1old", "npub1new")
+    let lives: sorted.Map<str, Option<str>> = sorted.Map.of([(AGENT.clone(), .Some(old.clone())), (APP.clone(), .None)])
+    assert life_use(lives, AGENT, old) == LifeUse.Its // the live agent keeps using it
+    assert life_use(lives, AGENT, new) == LifeUse.Not // the agent made again under its name uses none of it
+    assert life_use(lives, APP, new) == LifeUse.Not // a name no fragment held as it was granted: none, whatever is made since
+    assert life_use(sorted.Map.new<str, Option<str>>(), AGENT, new) == LifeUse.Binds // granted before lives were kept: the first life that uses it
+    let checked = check("linear", with_apps(put("v", ["api.linear.app"], fragment.proto.vault.Place.default(), [AGENT, "bo--k3x9"]), [app(APP, "LINEAR"), app(AGENT, "LINEAR")]), .None, catalog(), false)?
+    assert checked.named() == ([AGENT, "bo--k3x9"], [AGENT, APP]) // its agents and its apps, each grant's own
+    // a name both an agent and an app: a lend renews the app's grant alone
+    let both = fragment.proto.vault.Lives.default()
+    both.agents.insert(AGENT.clone(), .Some(old.clone()))
+    both.apps.insert(AGENT.clone(), .Some(new.clone()))
+    assert life_use(both.agents, AGENT, new) == LifeUse.Not // the agent made again uses no agent grant a lend to its app renewed
+    assert life_use(both.apps, AGENT, new) == LifeUse.Its
+}
+
+/// Goal: a grant from before lives were kept stays usable by the life
+/// holding its name (no agent or app loses one with the release), and
+/// once a life of the name ends, it is that life's: the name made again
+/// binds none of it (Codex on #1548). A grant bound already keeps its
+/// life, and another name's is untouched. Method: `ended` on a secret
+/// from before lives, then `life_use` for the next life.
+test "a grant from before lives is its ended lifes and never the next" {
+    let (old, new) = ("npub1old", "npub1new")
+    let agents = ["$AGENT", "bo--k3x9"]
+    let apps = [app(APP, "LINEAR")]
+    let lives = fragment.proto.vault.Lives.default()
+    assert life_use(lives.agents, AGENT, old) == LifeUse.Binds // before any end: the life holding the name binds it
+    assert ended(agents, apps, mut lives, AGENT, old)
+    assert life_use(lives.agents, AGENT, new) == LifeUse.Not // the agent made again binds none of it
+    assert life_use(lives.agents, "bo--k3x9", new) == LifeUse.Binds // another agent's grant is untouched
+    assert ended(agents, apps, mut lives, APP, old)
+    assert life_use(lives.apps, APP, new) == LifeUse.Not
+    lives.agents.insert("bo--k3x9", .Some(new.clone()))
+    assert !ended(agents, apps, mut lives, "bo--k3x9", old) // a grant bound already keeps its life
+    assert life_use(lives.agents, "bo--k3x9", new) == LifeUse.Its
+    assert !ended(agents, apps, mut lives, "zed--k3x9", old) // a name it doesn't grant: nothing
+}
+
+/// Goal: every grant from before lives were kept is bound once, as its
+/// first use would have bound it: to the life holding its name now, or
+/// to none where no fragment holds it (that life ended); a grant bound
+/// already keeps its life, and a name not answered stays unbound, for a
+/// later run. Asked again, nothing changes (replay). Method: `unbound`
+/// and `bind_all` on a secret from before lives, then `life_use`.
+test "grants from before lives are bound once to the life holding each name" {
+    let (old, now_its) = ("npub1old", "npub1now")
+    let agents = ["$AGENT", "bo--k3x9", "gone--k3x9", "slow--k3x9"]
+    let apps = [app(APP, "LINEAR"), app(AGENT, "LINEAR")]
+    let lives = fragment.proto.vault.Lives.default()
+    lives.agents.insert("bo--k3x9", .Some(old.clone()))
+    assert unbound(agents, apps, lives) == [AGENT, "gone--k3x9", "slow--k3x9", APP] // each unbound name once, an agent's and an app's grant of one name together, in order
+    let now: sorted.Map<str, Option<str>> =
+        sorted.Map.of([("$AGENT", Option.Some("$now_its")), ("$APP", .Some("$now_its")), ("gone--k3x9", .None), ("bo--k3x9", .Some("$now_its"))])
+    assert bind_all(agents, apps, mut lives, now)
+    assert life_use(lives.agents, AGENT, now_its) == LifeUse.Its // the life holding the name uses it, as it did
+    assert life_use(lives.apps, AGENT, now_its) == LifeUse.Its // an app's grant of the name too, its own
+    assert life_use(lives.apps, APP, now_its) == LifeUse.Its
+    assert life_use(lives.agents, "gone--k3x9", now_its) == LifeUse.Not // no fragment holds it: none, whatever is made since
+    assert life_use(lives.agents, "bo--k3x9", old) == LifeUse.Its // a grant bound already keeps its life
+    assert life_use(lives.agents, "slow--k3x9", now_its) == LifeUse.Binds // a name not answered stays for a later run
+    assert unbound(agents, apps, lives) == ["slow--k3x9"]
+    let kept = lives.clone()
+    assert !bind_all(agents, apps, mut lives, now) // asked again: nothing to bind
+    assert lives == kept
+}
+
+/// Goal: a secret kept before lives reads with none, and one with lives
+/// writes them as `{name: npub | null}` (the wire's lock: added).
+test "a secret from before lives reads with none and writes them since" {
+    let row: fragment.proto.vault.Secret = shape.decode(r#"{"name":"linear","hosts":["api.linear.app"],"place":{},"agents":["ada--k3x9"],"setAt":7}"#)?
+    assert row.lives.is_empty()
+    assert shape.text(row).contains(r#""lives":{}"#) // none, written as none
+    let lives = fragment.proto.vault.Lives { agents: sorted.Map.of([("$AGENT", .Some("npub1old"))]), apps: sorted.Map.of([("$APP", .None)]) }
+    let lived = fragment.proto.vault.Secret { lives, ..row }
+    let text = shape.text(lived)
+    assert text.contains(r#""lives":{"agents":{"ada--k3x9":"npub1old"},"apps":{"tg--k3x9":null}}"#) // {text}
+    assert shape.decode<fragment.proto.vault.Secret>(text)? == lived
+}
+
+priv fn keep(hosts: [str], place: fragment.proto.vault.Place, agents: [str]) -> fragment.proto.vault.PutSecret {
+    fragment.proto.vault.PutSecret { value: .None, ..put("unused", hosts, place, agents) }
+}
+
+priv fn sign() -> fragment.proto.vault.Place {
+    fragment.proto.vault.Place { sign: .Some("nip98"), ..fragment.proto.vault.Place.default() }
+}
+
+/// A Nostr key handed off parked (FIN-463 F11) is pointed at its host
+/// by its person with no value: kept, and still a signer.
+test "a parked key set again with no value keeps it toward its new hosts" {
+    let parked = check("nostr-ada--k3x9", put(NSEC, [], sign(), [AGENT]), .None, catalog(), false)?
+    let parked_sec = held([], parked.place, [AGENT])
+    let c = check("nostr-ada--k3x9", keep(["finite.site"], sign(), [AGENT]), .Some(parked_sec.clone()), catalog(), false)?
+    assert (c.hosts, c.placing) == (["finite.site"], Placing.Nip98)
+    // a fill's value kept from one fill place to another
+    let bearer = check("linear", put("lin_api_abc", ["api.linear.app"], fragment.proto.vault.Place.default(), [AGENT]), .None, catalog(), false)?
+    let bearer_sec = held(["api.linear.app"], bearer.place, [AGENT])
+    let q = check("linear", keep(["api.linear.app"], fragment.proto.vault.Place { query: .Some("key"), ..fragment.proto.vault.Place.default() }, [AGENT, "bo--k3x9"]), .Some(bearer_sec.clone()), catalog(), false)?
+    assert (q.placing, q.agents) == (Placing.Fill(fragment.core.catalog.Placement.Query { name: "key" }), ["$AGENT", "bo--k3x9"])
+}
+
+test "no value for a new secret or across sign and fill is refused" {
+    let new = try check("nostr-ada", keep(["finite.site"], sign(), [AGENT]), .None, catalog(), false)
+    assert (new is .Err(.Value(why)) && why.contains("a new one needs its value")) // {new:?}
+    let signer = held([], sign(), [AGENT])
+    let to_fill = try check("nostr-ada", keep(["finite.site"], fragment.proto.vault.Place.default(), [AGENT]), .Some(signer.clone()), catalog(), false)
+    assert (to_fill is .Err(.Value(why)) && why.contains("Nostr key that signs")) // {to_fill:?}
+    let bearer = held(["api.linear.app"], fragment.proto.vault.Place { header: .Some("authorization"), format: .Some("Bearer {}"), ..fragment.proto.vault.Place.default() }, [AGENT])
+    let to_sign = try check("linear", keep(["api.linear.app"], sign(), [AGENT]), .Some(bearer.clone()), catalog(), false)
+    assert (to_sign is .Err(.Value(why)) && why.contains("set it again with a Nostr key")) // {to_sign:?}
+    // a stored place that reads as none keeps nothing
+    let two = held(["api.linear.app"], fragment.proto.vault.Place { header: .Some("authorization"), query: .Some("key"), ..fragment.proto.vault.Place.default() }, [AGENT])
+    assert ((try check("linear", keep(["api.linear.app"], fragment.proto.vault.Place.default(), [AGENT]), .Some(two.clone()), catalog(), false)) is .Err(.Value(_)))
+}
+
+/// With no value, everything else is checked as with one.
+test "no value is no pass on the name hosts place or agents" {
+    let signer = held([], sign(), [AGENT])
+    let held = Option.Some(signer.clone())
+    assert ((try check("openrouter", keep(["finite.site"], sign(), [AGENT]), held, catalog(), false)) is .Err(.Name(_)))
+    assert ((try check("k", keep(["1.2.3.4"], sign(), [AGENT]), held, catalog(), false)) is .Err(.Hosts(_)))
+    assert ((try check("k", keep(["finite.site"], fragment.proto.vault.Place { sign: .Some("nip46"), ..fragment.proto.vault.Place.default() }, [AGENT]), held, catalog(), false)) is .Err(.Place(_)))
+    assert ((try check("k", keep(["finite.site"], sign(), []), held, catalog(), false)) is .Err(.Agents(_)))
+    assert ((try check("k", keep(["finite.site"], sign(), ["ada"]), held, catalog(), false)) is .Err(.Agents(_)))
+}
+
+/// An older client's put, a value and all, reads as it did, and one
+/// with no value writes no `value` field at all.
+test "a put with a value reads as before and one without names none" {
+    let old: fragment.proto.vault.PutSecret = shape.decode(r#"{"value":"lin_api_abc","hosts":["api.linear.app"],"agents":["ada--k3x9"]}"#)?
+    assert old == put("lin_api_abc", ["api.linear.app"], fragment.proto.vault.Place.default(), [AGENT])
+    let none: fragment.proto.vault.PutSecret = shape.decode(r#"{"hosts":["finite.site"],"place":{"sign":"nip98"},"agents":["ada--k3x9"]}"#)?
+    assert none.value == .None
+    assert !shape.text(none).contains("value")
+}
+
+test "a name that could choose another route is no name" {
+    for bad in ["../delete/nostr", "%2e%2e/delete/nostr", "%2E%2E%2Fdelete%2Fnostr", "..%2fdelete%2fnostr", "nostr/x", "nostr/../delete", "..", ".", "a.b", "a%2fb", "a\\b", "a?b", "a#b", ""] {
+        assert (try name_form(bad)).is_err() // {bad:?}
+    }
+    assert (try name_form("telegram-bot")).is_ok()
+}
+priv fn ask(name: str, why: str, hosts: [str]) -> fragment.proto.vault.AskSecret {
+    fragment.proto.vault.AskSecret { name: name.clone(), why: why.clone(), hosts: seq.map(hosts, { h => "$h" }), replace: false }
+}
+
+/// `ask`, asking its person to replace the secret (`--replace`).
+priv fn replacing(name: str, why: str, hosts: [str]) -> fragment.proto.vault.AskSecret {
+    fragment.proto.vault.AskSecret { replace: true, ..ask(name, why, hosts) }
+}
+
+/// Goal: an agent asks for a secret by a Vault name, in one short line,
+/// toward a secret's hosts. Method: each part valid, then each wrong.
+test "an ask names a secret why in a line and a secrets hosts" {
+    assert (try ask_ok(ask("github", "To push your shop's code", ["api.github.com"]), catalog(), false)).is_ok()
+    assert (try ask_ok(ask("github", "Kept for later", []), catalog(), false)).is_ok() // no hosts: parked, as a put may be
+    for (bad, what) in [
+        (ask("openrouter", "a key the deployment offers", []), "name"),
+        (ask("GitHub", "x", []), "name"),
+        (ask("github", "", []), "why"),
+        (ask("github", "   ", []), "why"),
+        (ask("github", std.text.repeat("x", WHY_MAX_CHARS + 1), []), "why"),
+        (ask("github", "two\nlines", []), "why"),
+        (ask("github", "x", ["https://api.github.com"]), "hosts"),
+        (ask("github", "x", ["*.github.com"]), "hosts"),
+        (ask("github", "x", ["api.fragment.internal"]), "hosts"),
+        (ask("github", "x", seq.repeat("a.example.com", 9)), "hosts"),
+    ] {
+        assert (try ask_ok(bad, catalog(), false)).is_err() // {what}: {bad:?}
+    }
+    assert (try ask_ok(ask("github", std.text.repeat("é", WHY_MAX_CHARS), []), catalog(), false)).is_ok() // counted in characters, not bytes
+}
+
+test "an ask is held to the vaults hosts as its answer would be" {
+    let eight: Vec<str> = seq.range(0, fragment.core.computer.egress.VAULT_HOSTS_MAX).map({ i => "h$i.example.com" })
+    // a new secret toward a ninth host: refused as the ask is made, in the cap's words
+    let new = ask_hosts(ask("ninth", "a ninth", ["h8.example.com"]), .None)
+    assert new == strings(["h8.example.com"])
+    let refused = "${base.refusal((try room(new, eight, eight)))}"
+    assert refused.contains("at most 8 hosts") && refused.contains("would make 9") // {refused}
+    // a catalog's host is one of the eight too
+    assert (try room(ask_hosts(ask("router", "a catalog host", ["openrouter.ai"]), .None), eight, eight)).is_err()
+    // one toward a host the Vault goes to already costs nothing
+    assert (try room(ask_hosts(ask("again", "same host", ["h0.example.com"]), .None), eight, eight)).is_ok()
+    // an Allow's hosts are the kept secret's and the asked ones together
+    let kept = held(["h7.example.com"], fragment.proto.vault.Place.default(), ["other"])
+    let kept = Option.Some(kept.clone())
+    let allow = ask_hosts(ask("site7", "and a ninth", ["h8.example.com"]), kept)
+    assert allow == strings(["h7.example.com", "h8.example.com"])
+    assert (try room(allow, eight[..7], eight)).is_err() // Allow adding a ninth host
+    assert (try room(ask_hosts(ask("site7", "no new host", []), kept), eight[..7], eight)).is_ok()
+}
+
+/// An app lent a secret under the name `KEY`.
+priv fn under_key(a: str) -> fragment.proto.vault.AppUse {
+    fragment.proto.vault.AppUse { app: a.clone(), key: "KEY" }
+}
+
+/// Goal: an ask's answer grants the asking agent the life it asked as,
+/// and every other name its secret grants keeps its own life: an app or
+/// agent made again since is never renewed by it; a name from before
+/// lives were kept stays without one.
+test "an answer grants the asker its life and keeps the rest" {
+    let h = held(["h0.example.com"], fragment.proto.vault.Place.default(), ["old-agent", "legacy-agent"])
+    h.apps = [under_key("bot--1")]
+    h.lives.agents.insert("old-agent", .Some("npub-old-agent-life"))
+    h.lives.apps.insert("bot--1", .Some("npub-first-bot-life"))
+    // an Allow: the asker added beside what the secret grants
+    let put = fragment.proto.vault.PutSecret { value: .None, hosts: [], place: fragment.proto.vault.Place.default(), agents: ["old-agent", "legacy-agent", "asker"], apps: [under_key("bot--1")], connection: .None, held: .None, renew: [] }
+    let lives = answer_lives(.Some(h.clone()), put, "asker", "npub-asker-life")
+    assert lives.agents.get("asker") == .Some(.Some("npub-asker-life"))
+    assert lives.agents.get("old-agent") == .Some(.Some("npub-old-agent-life")) // kept, whatever holds the name now
+    assert lives.agents.get("legacy-agent") == .None // granted before lives: still without one
+    assert lives.apps.get("bot--1") == .Some(.Some("npub-first-bot-life"))
+    // the asker already granted, as another life: the one it asked as
+    h.lives.agents.insert("asker", .Some("npub-earlier-asker"))
+    h.agents.push("asker")
+    assert answer_lives(.Some(h.clone()), put, "asker", "npub-asker-life").agents.get("asker") == .Some(.Some("npub-asker-life"))
+    // a new secret: the asker alone
+    let save = fragment.proto.vault.PutSecret { value: .Some("v"), hosts: [], place: fragment.proto.vault.Place.default(), agents: ["asker"], apps: [], connection: .None, held: .None, renew: [] }
+    let lives = answer_lives(.None, save, "asker", "npub-asker-life")
+    assert (lives.agents.len(), lives.apps.len()) == (1, 0)
+    // kept_lives names nothing a secret does not grant
+    assert kept_lives(.Some(h.clone()), ["someone-new"], [under_key("other--2")]).agents.is_empty()
+}
+
+/// An edit in Settings of the secret `an edit keeps…` holds.
+priv fn edit(renew: [str]) -> fragment.proto.vault.PutSecret {
+    fragment.proto.vault.PutSecret {
+        held: .Some("rev1"),
+        renew: renew.to_vec(),
+        apps: [under_key("bot--b4t2")],
+        ..keep(["h0.example.com"], fragment.proto.vault.Place.default(), ["kept--k3x9", "remade--k3x9", "added--k3x9"])
+    }
+}
+
+/// Goal: a Settings edit keeps each grant it leaves as it was (a
+/// fragment made again since stays without the secret), grants each
+/// name it adds the life that name holds now, and grants an agent it
+/// renews (its person turning it on again) the life it holds now; a
+/// renew outside an edit, or of an agent it does not name, is refused.
+test "an edit keeps what it leaves and grants what it adds or renews now" {
+    let h = held(["h0.example.com"], fragment.proto.vault.Place.default(), ["kept--k3x9", "remade--k3x9"])
+    h.apps = [under_key("bot--b4t2")]
+    h.lives.agents.insert("kept--k3x9", .Some("npub-first-life"))
+    h.lives.agents.insert("remade--k3x9", .Some("npub-old-life"))
+    h.lives.apps.insert("bot--b4t2", .Some("npub-first-bot"))
+
+    let checked = check("github", edit([]), .Some(h.clone()), catalog(), false)?
+    assert edit_asks(.Some(h.clone()), checked) == ["added--k3x9"] // only what it adds
+    let now: sorted.Map<str, Option<str>> = sorted.Map.of([("added--k3x9", .Some("npub-added-now"))])
+    let lives = edit_lives(.Some(h.clone()), checked, now)
+    assert lives.agents.get("kept--k3x9") == .Some(.Some("npub-first-life")) // kept, though a fragment of its name may be another now
+    assert lives.agents.get("remade--k3x9") == .Some(.Some("npub-old-life")) // made again since: still without it
+    assert lives.agents.get("added--k3x9") == .Some(.Some("npub-added-now"))
+    assert lives.apps.get("bot--b4t2") == .Some(.Some("npub-first-bot"))
+    // its person turns the agent made again since on: it, as it is now
+    let renewed = check("github", edit(["remade--k3x9"]), .Some(h.clone()), catalog(), false)?
+    assert edit_asks(.Some(h.clone()), renewed) == ["added--k3x9", "remade--k3x9"]
+    let now: sorted.Map<str, Option<str>> = sorted.Map.of([("added--k3x9", .Some("npub-added-now")), ("remade--k3x9", .Some("npub-new-life"))])
+    let lives = edit_lives(.Some(h.clone()), renewed, now)
+    assert lives.agents.get("remade--k3x9") == .Some(.Some("npub-new-life"))
+    assert lives.agents.get("kept--k3x9") == .Some(.Some("npub-first-life")) // the others keep theirs
+    // a renew is an edit's, of an agent or app it names
+    let outside = fragment.proto.vault.PutSecret { held: .None, ..edit(["remade--k3x9"]) }
+    assert ((try check("github", outside, .Some(h.clone()), catalog(), false)) is .Err(.Agents(e)) && e.contains("held"))
+    assert ((try check("github", edit(["someone--k3x9"]), .Some(h.clone()), catalog(), false)) is .Err(.Agents(e)) && e.contains("not one of the agents"))
+}
+
+priv fn held(hosts: [str], place: fragment.proto.vault.Place, agents: [str]) -> fragment.proto.vault.Secret {
+    fragment.proto.vault.Secret {
+        name: "github",
+        hosts: seq.map(hosts, { h => "$h" }),
+        place: place.clone(),
+        agents: seq.map(agents, { a => "$a" }),
+        apps: [],
+        connection: .None,
+        lives: std.Default.default(),
+        set_at: 1,
+        revision: .None,
+    }
+}
+
+test "ask id and url follow their forms" {
+    let id = "0123456789abcdef0123456789abcdef"
+    assert ask_id_ok(id)
+    for bad in ["", "0123", std.text.repeat("A", 32), std.text.repeat("g", 32), "../0123456789abcdef0123456789abc"] {
+        assert !ask_id_ok(bad) // {bad:?}
+    }
+    assert ask_url("https://finite.chat/", id) == "https://finite.chat/vault/ask/$id"
+    assert ask_url("https://finite.chat", id) == "https://finite.chat/vault/ask/$id"
+}
+
+/// Goal: an answer makes a new secret for the asking agent alone when none
+/// is held, and an Allow for an existing secret keeps its sealed value,
+/// place and lent apps while adding the asking agent and unioning hosts.
+/// Method: new, shared to second agent (with lent apps preserved), widened
+/// with new host, and every invalid mix.
+test "an answer makes a new secret or allows an existing one without overwriting" {
+    let new_ans = fragment.proto.vault.AnswerAsk { held: "none", value: .Some(" ghp_abc \n"), allow: false, replace: false }
+    let new = answered(ask("github", "push", ["uploads.github.com", "api.github.com"]), AGENT, .None, new_ans)?
+    assert new == fragment.proto.vault.PutSecret { value: .Some("ghp_abc"), hosts: ["api.github.com", "uploads.github.com"], place: fragment.proto.vault.Place.default(), agents: [AGENT.clone()], apps: [], connection: .None, held: .None, renew: [] } // trimmed as a paste ends
+    assert (try check("github", new, .None, catalog(), false)).is_ok()
+
+    let blanks: Vec<Option<str>> = [.None, .Some(""), .Some("  \n")]
+    for blank in blanks {
+        let bad = fragment.proto.vault.AnswerAsk { held: "none", value: blank.clone(), allow: false, replace: false }
+        assert ((try answered(ask("github", "push", []), AGENT, .None, bad)) is .Err(.Ask(_))) // {blank:?}
+    }
+    assert ((try answered(ask("github", "push", []), AGENT, .None, fragment.proto.vault.AnswerAsk { held: "none", value: .None, allow: true, replace: false })) is .Err(.Ask(_))) // cannot Allow when no secret exists
+
+    // existing secret: second agent allowed, keeping value, place and lent apps, adding agent & unioning hosts
+    let custom_place = fragment.proto.vault.Place { header: .Some("x-token"), format: .Some("Token {}"), ..fragment.proto.vault.Place.default() }
+    let lent: Vec<fragment.proto.vault.AppUse> = [fragment.proto.vault.AppUse { app: APP.clone(), key: "BOT_TOKEN" }]
+    let existing = held(["api.github.com"], custom_place.clone(), [AGENT])
+    existing.apps = lent.clone()
+    let allow_ans = fragment.proto.vault.AnswerAsk { held: "rev1", value: .None, allow: true, replace: false }
+    let shared = answered(ask("github", "upload", ["uploads.github.com"]), "bea--k3x9", .Some(existing.clone()), allow_ans)?
+    assert shared == fragment.proto.vault.PutSecret {
+        value: .None,
+        hosts: ["api.github.com", "uploads.github.com"],
+        place: custom_place.clone(),
+        agents: [AGENT.clone(), "bea--k3x9"],
+        apps: lent,
+        connection: .None,
+        held: .None,
+        renew: [],
+    }
+    assert (try check("github", shared, .Some(existing.clone()), catalog(), false)).is_ok()
+
+    // existing secret: refuses overwrite (allow: false) or value on Allow
+    assert ((try answered(ask("github", "rotate", []), AGENT, .Some(existing.clone()), fragment.proto.vault.AnswerAsk { held: "rev1", value: .Some("new_val"), allow: false, replace: false })) is .Err(.Ask(_)))
+    assert ((try answered(ask("github", "share", []), "bea--k3x9", .Some(existing.clone()), fragment.proto.vault.AnswerAsk { held: "rev1", value: .Some("new_val"), allow: true, replace: false })) is .Err(.Ask(_)))
+    // exceeding host cap on union is refused
+    let eight = held(["a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com", "f.example.com", "g.example.com", "h.example.com"], fragment.proto.vault.Place.default(), [AGENT])
+    assert ((try answered(ask("github", "more", ["i.example.com"]), "bea--k3x9", .Some(eight.clone()), allow_ans)) is .Err(.Hosts(_)))
+}
+
+/// Goal: the card says who asks, why, where it goes, and that the
+/// agent never sees it: Save + masked field for a new secret, and
+/// Allow + Decline (no field, carrying held revision) when the secret
+/// already exists (sharing to another agent, widening hosts, or
+/// changing nothing). Method: every card variant on the wire.
+test "the card says who why where and carries the field or allow" {
+    let id = "0123456789abcdef0123456789abcdef"
+    let n = ask_notice(id, ask("github", "To push your shop's code", ["api.github.com"]), AGENT, "Juniper", .Some("/p"), 9, (.None, "none"))
+    assert n.title == "Juniper asks for github"
+    assert n.text == .Some("To push your shop's code")
+    assert n.detail == .Some("Only api.github.com would receive it. Juniper gets a stand-in to send there, never the secret itself.")
+    assert n.until == .Some(fragment.proto.notice.Until { at: 9, said: "Expires" })
+    assert n.actions[0].body == .Some(js.obj([("held", js.text("none"))]))
+    // its main answer, and what the page says once it is taken: the name
+    assert (n.actions[0].label.clone(), n.actions[0].done.clone()) == ("Save to Vault", .Some("github saved to your Vault"))
+    assert n.actions[1].done.is_none() // a Decline says nothing
+    assert n.field.is_some() && n.actions[0].field && n.actions[0].post == .Some("/api/vault/asks/0123456789abcdef0123456789abcdef")
+    assert !n.actions[1].field && n.actions[1].post == .Some("/api/vault/asks/0123456789abcdef0123456789abcdef/decline")
+    // the asking agent, so a client shows the card in its chat (FIN-1056)
+    assert n.agent == .Some(AGENT)
+    assert js.at(shape.of(n), "agent") == shape.of(AGENT) // on the wire as `agent`
+
+    let open = linked(n.clone(), "https://finite.chat/vault/ask/a1")
+    assert open.field.is_none() && open.title == n.title && open.detail == n.detail && open.agent == n.agent // {open:?}
+    assert open.actions.map({ a => (a.label.clone(), a.open.clone(), a.post.is_some()) }) == [("Open", .Some("https://finite.chat/vault/ask/a1"), false), ("Decline", .None, true)]
+    // what lets the secret in, and the page where that is pressed, grant
+    // (NoticeAction::grants: a client in another site's page takes them
+    // in the platform's own tab alone); Decline grants nothing
+    assert n.actions.map({ a => a.grants }) == [true, false]
+    assert open.actions.map({ a => a.grants }) == [true, false]
+    let parked = ask_notice(id, ask("github", "Kept for later", []), AGENT, "Juniper", .None, 9, (.None, "none"))
+    assert parked.detail == .Some("It goes nowhere until you say where, and Juniper never sees it.")
+
+    // Another agent asking for an existing secret (same hosts): Allow,
+    // Replace (the field's, FIN-1144) and Decline
+    let existing = held(["api.github.com"], fragment.proto.vault.Place.default(), [AGENT])
+    let share = ask_notice(id, ask("github", "Review PRs", ["api.github.com"]), "bea--k3x9", "Bea", .None, 9, (.Some(existing.clone()), "rev1"))
+    assert share.title == "Bea asks to use github"
+    assert share.field.clone().map({ move f => f.placeholder }) == .Some("Paste a new value")
+    assert share.actions.map({ a => a.label.clone() }) == ["Allow", "Replace", "Decline"]
+    assert share.actions[0].done == .Some("github allowed")
+    assert !share.actions[0].field
+    assert share.actions[0].body == .Some(js.obj([("allow", js.yes(true)), ("held", js.text("rev1"))]))
+    assert share.actions[1].field && share.actions[1].post == share.actions[0].post
+    assert share.actions[1].body == .Some(js.obj([("replace", js.yes(true)), ("held", js.text("rev1"))]))
+    assert share.actions[1].done == .Some("github replaced in your Vault")
+    assert !share.actions[2].field
+    assert share.actions.map({ a => a.grants }) == [true, true, false] // Allow and Replace grant; Decline does not
+    assert share.detail == .Some("You already keep github for api.github.com. Allowing shares it with Bea. Bea gets a stand-in, never the secret itself. To change its value, paste a new one and press Replace.")
+
+    // Another agent asking for an existing secret + new host: calls out new host & other agents
+    let widen = ask_notice(id, ask("github", "Upload release", ["uploads.github.com"]), "bea--k3x9", "Bea", .None, 9, (.Some(existing.clone()), "rev1"))
+    assert widen.detail == .Some("You already keep github for api.github.com. Allowing shares it with Bea and sends it to uploads.github.com too. Your other agents that use it can send there too. Bea gets a stand-in, never the secret itself. To change its value, paste a new one and press Replace.")
+
+    // Widening hosts on a secret also lent to an app calls out apps too
+    let lent_existing = existing.clone()
+    lent_existing.apps.push(fragment.proto.vault.AppUse { app: APP.clone(), key: "BOT_TOKEN" })
+    let widen_lent = ask_notice(id, ask("github", "Upload release", ["uploads.github.com"]), "bea--k3x9", "Bea", .None, 9, (.Some(lent_existing.clone()), "rev1"))
+    assert (widen_lent.detail is .Some(d) && d.contains("other agents and apps")) // {:?}
+
+    // Same agent asking to widen hosts
+    let same_widen = ask_notice(id, ask("github", "Upload release", ["uploads.github.com"]), AGENT, "Juniper", .None, 9, (.Some(existing.clone()), "rev1"))
+    assert (same_widen.detail is .Some(d) && d.contains("Allowing sends it to uploads.github.com too.") && !d.contains("other agents")) // {:?}
+    assert same_widen.actions[0].label == "Allow"
+
+    // Same agent already has secret and host: Allow changes nothing
+    let same_have = ask_notice(id, ask("github", "Need token", ["api.github.com"]), AGENT, "Juniper", .None, 9, (.Some(existing.clone()), "rev1"))
+    assert same_have.field.is_some() && same_have.actions[0].label == "Allow" && same_have.actions[1].label == "Replace"
+    assert (same_have.detail is .Some(d) && d.contains("Allowing changes nothing saved.")) // {:?}
+
+    // Host cap exceeded: Decline alone
+    let eight = held(["a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com", "f.example.com", "g.example.com", "h.example.com"], fragment.proto.vault.Place.default(), [AGENT])
+    let capped = ask_notice(id, ask("github", "One more", ["i.example.com"]), "bea--k3x9", "Bea", .None, 9, (.Some(eight.clone()), "rev8"))
+    assert capped.field.is_none() && capped.actions.len() == 1 && capped.actions[0].label == "Decline"
+    // a client that draws no field: Open and Decline, whatever the card's answers
+    let open = linked(share.clone(), "https://finite.chat/vault/ask/a1")
+    assert open.field.is_none()
+    assert open.actions.map({ a => a.label.clone() }) == ["Open", "Decline"]
+}
+
+/// Valid (FIN-1144): an agent asking its person to replace a secret
+/// they keep gets a card that leads with the masked field and Replace,
+/// beside Decline, saying what a Replace swaps and adds, and who else
+/// gets the new value. For a new name the ask is the same as any.
+/// Invalid: past the secret's limits, Decline alone. A client that
+/// draws no field is sent Open, as for any ask.
+test "asked to replace a kept secret the card leads with its field and replace" {
+    let id = "0123456789abcdef0123456789abcdef"
+    let existing = held(["api.cloudflare.com"], fragment.proto.vault.Place.default(), [AGENT])
+    let n = ask_notice(id, replacing("cloudflare", "The API refused the token you gave", ["api.cloudflare.com"]), AGENT, "Juniper", .None, 9, (.Some(existing.clone()), "rev1"))
+    assert n.title == "Juniper asks you to replace cloudflare"
+    assert n.text == .Some("The API refused the token you gave")
+    assert n.field.map({ move f => f.placeholder }) == .Some("Paste a new value")
+    assert n.actions.map({ a => (a.label.clone(), a.field) }) == [("Replace", true), ("Decline", false)]
+    assert n.actions[0].body == .Some(js.obj([("replace", js.yes(true)), ("held", js.text("rev1"))]))
+    assert n.actions[0].post == .Some("/api/vault/asks/0123456789abcdef0123456789abcdef")
+    assert n.actions[0].done == .Some("cloudflare replaced in your Vault")
+    assert n.detail == .Some("You already keep cloudflare for api.cloudflare.com. Replacing it swaps its saved value. Juniper gets a stand-in, never the secret itself.")
+    // another agent, a new host, a secret others use too: each said
+    let shared = held(["api.cloudflare.com"], fragment.proto.vault.Place.default(), [AGENT, "cy--k3x9"])
+    shared.apps.push(fragment.proto.vault.AppUse { app: APP.clone(), key: "CF_TOKEN" })
+    let n = ask_notice(id, replacing("cloudflare", "Refused", ["dash.cloudflare.com"]), "bea--k3x9", "Bea", .None, 9, (.Some(shared.clone()), "rev2"))
+    assert n.detail == .Some("You already keep cloudflare for api.cloudflare.com. Replacing it swaps its saved value, shares it with Bea and sends it to dash.cloudflare.com too. Your other agents and apps that use it get the new value too. Your other agents and apps that use it can send there too. Bea gets a stand-in, never the secret itself.")
+    // a new name: the new secret's card, as any ask's
+    let fresh = ask_notice(id, replacing("cloudflare", "Refused", ["api.cloudflare.com"]), AGENT, "Juniper", .None, 9, (.None, "none"))
+    assert fresh == ask_notice(id, ask("cloudflare", "Refused", ["api.cloudflare.com"]), AGENT, "Juniper", .None, 9, (.None, "none"))
+    // past its limits: Decline alone, in words of a Replace
+    let eight = held(["a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com", "f.example.com", "g.example.com", "h.example.com"], fragment.proto.vault.Place.default(), [AGENT])
+    let capped = ask_notice(id, replacing("cloudflare", "One more", ["i.example.com"]), AGENT, "Juniper", .None, 9, (.Some(eight.clone()), "rev8"))
+    assert capped.field.is_none() && capped.actions.len() == 1 && capped.actions[0].label == "Decline"
+    assert (capped.detail is .Some(d) && d.contains("Replacing it here would pass its limit")) // {:?}
+    let open = linked(ask_notice(id, replacing("cloudflare", "Refused", []), AGENT, "Juniper", .None, 9, (.Some(existing.clone()), "rev1")), "https://finite.chat/vault/ask/a1")
+    assert open.field.is_none()
+    assert open.actions.map({ a => a.label.clone() }) == ["Open", "Decline"]
+}
+
+priv fn replace(value: Option<str>) -> fragment.proto.vault.AnswerAsk {
+    fragment.proto.vault.AnswerAsk { held: "rev1", value: value.clone(), allow: false, replace: true }
+}
+
+/// Valid (FIN-1144): a Replace answer puts the value pasted in place of
+/// the sealed one, keeping the secret's place, hosts and lent apps,
+/// adding the asking agent and any asked host, as an Allow; and it is
+/// checked as that put is (the value rule's words). Invalid: a Replace
+/// with no value, one beside Allow, and one for a secret not kept.
+/// Replay: the same answer makes the same put.
+test "a replace swaps the value and keeps the rest" {
+    let place = fragment.proto.vault.Place { header: .Some("authorization"), format: .Some("Bearer {}"), ..fragment.proto.vault.Place.default() }
+    let lent: Vec<fragment.proto.vault.AppUse> = [fragment.proto.vault.AppUse { app: APP.clone(), key: "CF_TOKEN" }]
+    let existing = held(["api.cloudflare.com"], place.clone(), [AGENT])
+    existing.apps = lent.clone()
+
+    let asked = replacing("cloudflare", "Refused", ["dash.cloudflare.com"])
+    let put = answered(asked, "bea--k3x9", .Some(existing.clone()), replace(.Some(" cf_new token\n")))?
+    assert put == fragment.proto.vault.PutSecret {
+            value: .Some(" cf_new token\n"),
+            hosts: ["api.cloudflare.com", "dash.cloudflare.com"],
+            place: place.clone(),
+            agents: [AGENT.clone(), "bea--k3x9"],
+            apps: lent,
+            connection: .None,
+            held: .None,
+            renew: [],
+        }
+    assert (try check("cloudflare", put, .None, catalog(), false)).is_ok() // checked as its write is: trimmed, a space inside a header's value kept
+    assert answered(asked, "bea--k3x9", .Some(existing.clone()), replace(.Some(" cf_new token\n")))? == put // replay: the same put
+    // an Allow card's Replace (the agent didn't ask): the same answer
+    assert ((try answered(ask("cloudflare", "Use it", []), AGENT, .Some(existing.clone()), replace(.Some("cf_new")))) is .Ok(p) && p.value == .Some("cf_new"))
+    // checked as its write: the value rule's words, never the value
+    let zwsp = answered(asked, AGENT, .Some(existing.clone()), replace(.Some("cf_new\u{200b}")))?
+    let .Err(.Value(why)) = try check("cloudflare", zwsp, .None, catalog(), false) else { return base.broken("an invisible character") }
+    assert why.starts_with("it has an invisible character after the 6th character") && !why.contains("cf_new") // {why}
+    let blanks: Vec<Option<str>> = [.None, .Some(""), .Some(" \n")]
+    for value in blanks {
+        assert base.refusal((try answered(asked, AGENT, .Some(existing.clone()), replace(value)))) == VaultError.Ask("paste the new value first") // {value:?}
+    }
+    let both = fragment.proto.vault.AnswerAsk { allow: true, ..replace(.Some("cf_new")) }
+    assert ((try answered(asked, AGENT, .Some(existing.clone()), both)) is .Err(.Ask(_)))
+    assert ((try answered(asked, AGENT, .None, replace(.Some("cf_new")))) is .Err(.Ask(_))) // no secret to replace: paste it to save it
+    // its limits are an Allow's
+    let eight = held(["a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com", "f.example.com", "g.example.com", "h.example.com"], fragment.proto.vault.Place.default(), [AGENT])
+    assert ((try answered(replacing("cloudflare", "x", ["i.example.com"]), AGENT, .Some(eight.clone()), replace(.Some("v")))) is .Err(.Hosts(_)))
+}
+
+priv fn conn_catalog() -> fragment.core.catalog.Catalog {
+    fragment.core.catalog.Catalog.parse(
+        r#"[
+                {"name": "openrouter", "kind": "own", "hosts": ["openrouter.ai"], "placements": [{"header": "authorization", "format": "Bearer {}"}], "env": ["OPENROUTER_API_KEY"]},
+                {"name": "linear", "kind": "connection", "hosts": ["api.linear.app"], "placements": [{"header": "authorization", "format": "Bearer {}"}], "env": ["LINEAR_TOKEN"]},
+                {"name": "google", "kind": "connection", "hosts": ["gmail.googleapis.com"], "placements": [{"header": "authorization", "format": "Bearer {}"}], "env": ["GOOGLE_TOKEN"], "accounts_max": 5, "connection_oauth": {"authorize": "https://accounts.google.com/o/oauth2/v2/auth", "exchange": "https://oauth2.googleapis.com/token", "client_id": "cid", "access": {"read": {"scopes": ["https://www.googleapis.com/auth/gmail.readonly"]}}}}
+            ]"#,
+    ) catch { _ => base.broken("a catalog") }
+}
+
+priv fn put_conn(provider: str, account: Option<str>, apps: [fragment.proto.vault.AppUse]) -> fragment.proto.vault.PutSecret {
+    fragment.proto.vault.PutSecret {
+        value: .None,
+        hosts: [],
+        place: fragment.proto.vault.Place.default(),
+        agents: [],
+        apps: apps.to_vec(),
+        connection: .Some(fragment.proto.vault.ConnectionRef { provider: provider.clone(), account: account.clone() }),
+        held: .None,
+        renew: [],
+    }
+}
+
+test "a vault connection entry validates provider account apps and rejects secret fields" {
+    let c = conn_catalog()
+    let linear = check("linear-work", put_conn("linear", .None, [app(APP, "LINEAR_TOKEN")]), .None, c, false)?
+    assert linear.connection == .Some(fragment.proto.vault.ConnectionRef { provider: "linear", account: .None })
+    assert linear.hosts.is_empty() && linear.agents.is_empty()
+    assert linear.apps == [app(APP, "LINEAR_TOKEN")]
+
+    // multi-account requires explicit account id; single-account rejects it
+    let google = check("google-work", put_conn("google", .Some("data_installation_1"), [app(APP, "GOOGLE_TOKEN")]), .None, c, false)?
+    assert google.connection.and_then({ move r => r.account }) == .Some("data_installation_1")
+    assert ((try check("google-work", put_conn("google", .None, [app(APP, "GOOGLE_TOKEN")]), .None, c, false)) is .Err(.Connection(_)))
+    assert ((try check("google-work", put_conn("google", .Some("../bad"), [app(APP, "GOOGLE_TOKEN")]), .None, c, false)) is .Err(.Connection(_)))
+    assert ((try check("linear-work", put_conn("linear", .Some("acct_1"), [app(APP, "LINEAR_TOKEN")]), .None, c, false)) is .Err(.Connection(_)))
+
+    // non-connection or unknown provider refused
+    assert ((try check("or-work", put_conn("openrouter", .None, [app(APP, "OR_KEY")]), .None, c, false)) is .Err(.Connection(_)))
+    assert ((try check("nope", put_conn("unknown", .None, [app(APP, "KEY")]), .None, c, false)) is .Err(.Connection(_)))
+
+    // refuses value, hosts, place, agents, empty apps
+    let with_val = put_conn("linear", .None, [app(APP, "LINEAR_TOKEN")])
+    with_val.value = .Some("tok")
+    assert ((try check("linear-work", with_val, .None, c, false)) is .Err(.Value(_)))
+
+    let with_hosts = put_conn("linear", .None, [app(APP, "LINEAR_TOKEN")])
+    with_hosts.hosts = ["api.linear.app"]
+    assert ((try check("linear-work", with_hosts, .None, c, false)) is .Err(.Hosts(_)))
+
+    let with_place = put_conn("linear", .None, [app(APP, "LINEAR_TOKEN")])
+    with_place.place = fragment.proto.vault.Place { query: .Some("k"), ..fragment.proto.vault.Place.default() }
+    assert ((try check("linear-work", with_place, .None, c, false)) is .Err(.Place(_)))
+
+    let with_agents = put_conn("linear", .None, [app(APP, "LINEAR_TOKEN")])
+    with_agents.agents = [AGENT.clone()]
+    assert ((try check("linear-work", with_agents, .None, c, false)) is .Err(.Agents(_)))
+
+    assert ((try check("linear-work", put_conn("linear", .None, []), .None, c, false)) is .Err(.Apps(_)))
+
+    // refuses kind switches without deleting first
+    let saved_secret = held(["api.linear.app"], fragment.proto.vault.Place.default(), [AGENT])
+    assert ((try check("linear-work", put_conn("linear", .None, [app(APP, "LINEAR_TOKEN")]), .Some(saved_secret), c, false)) is .Err(.Connection(_)))
+    let saved_conn = held([], fragment.proto.vault.Place.default(), [])
+    saved_conn.connection = .Some(fragment.proto.vault.ConnectionRef { provider: "linear", account: .None })
+    saved_conn.apps = [app(APP, "LINEAR_TOKEN")]
+    assert ((try check("linear-work", keep(["api.linear.app"], fragment.proto.vault.Place.default(), [AGENT]), .Some(saved_conn.clone()), c, false)) is .Err(.Connection(_)))
+    assert ((try check("linear-work", put("secret", ["api.linear.app"], fragment.proto.vault.Place.default(), [AGENT]), .Some(saved_conn.clone()), c, false)) is .Err(.Connection(_)))
+
+    // agent asks cannot Allow or Replace an existing connection entry
+    let allow = fragment.proto.vault.AnswerAsk { held: "rev1", value: .None, allow: true, replace: false }
+    assert ((try answered(ask("linear-work", "need it", []), AGENT, .Some(saved_conn.clone()), allow)) is .Err(.Ask(_)))
+    let card = ask_notice("0123456789abcdef0123456789abcdef", ask("linear-work", "need it", []), AGENT, "Ada", .None, 9, (.Some(saved_conn.clone()), "rev1"))
+    assert card.field.is_none() && card.actions.len() == 1 && card.actions[0].label == "Decline"
+
+    // editing a connection entry preserves other app lives and renews only named app
+    saved_conn.apps = [app("a--k3x9", "LINEAR_TOKEN"), app("b--k3x9", "LINEAR_TOKEN")]
+    saved_conn.lives.apps.insert("a--k3x9", .Some("npub-a-old"))
+    saved_conn.lives.apps.insert("b--k3x9", .Some("npub-b-old"))
+    let edit = put_conn("linear", .None, [app("a--k3x9", "LINEAR_TOKEN"), app("b--k3x9", "LINEAR_TOKEN")])
+    edit.held = .Some("rev1")
+    edit.renew = ["a--k3x9"]
+    let checked = check("linear-work", edit, .Some(saved_conn.clone()), c, false)?
+    assert edit_asks(.Some(saved_conn.clone()), checked) == ["a--k3x9"]
+    let now: sorted.Map<str, Option<str>> = sorted.Map.of([("a--k3x9", .Some("npub-a-new"))])
+    let lives = edit_lives(.Some(saved_conn.clone()), checked, now)
+    assert lives.apps.get("a--k3x9") == .Some(.Some("npub-a-new"))
+    assert lives.apps.get("b--k3x9") == .Some(.Some("npub-b-old"))
+
+    // a release from before connections reads such an entry as one
+    // parked, for no agent: it fills nothing
+    let json = shape.text(saved_conn)
+    let legacy: LegacyBound = shape.decode(json)?
+    assert legacy.hosts.is_empty() && legacy.agents.is_empty() && legacy.apps.len() == 2
+}
+
+@derive(std.Json, shape.Serde)
+priv struct LegacyBound {
+priv hosts: Vec<str>,
+priv agents: Vec<str>,
+priv apps: Vec<fragment.proto.vault.AppUse>,
+}

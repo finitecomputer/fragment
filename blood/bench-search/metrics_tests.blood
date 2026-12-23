@@ -1,0 +1,33 @@
+namespace fragment.bench_search.metrics
+
+priv fn ids(xs: [str]) -> Vec<str> {
+    xs.to_vec()
+}
+
+test "a page counts once" {
+    let judged: sorted.Map<str, u8> = sorted.Map.of([("a.md", 2), ("b.md", 1)])
+    let r = ids(["a.md#0", "a.md#3", "c.md#1", "b.md#0"])
+    assert recall(r, judged, 10) == 1.0
+    assert recall(r, judged, 2) == 0.5
+    assert success(ids(["c.md#0"]), judged, 10) == 0.0
+    let perfect = ids(["a.md#0", "b.md#0"])
+    assert (ndcg(perfect, judged, 10) - 1.0).abs() < 1e-9
+    assert ndcg(r, judged, 10) < 1.0
+    assert ndcg(r, judged, 10) > ndcg(ids(["c.md#0", "b.md#0", "a.md#0"]), judged, 10)
+}
+
+test "percentiles by nearest rank" {
+    let xs: Vec<f64> = seq.range(1, 21).map({ x => x.to_f64() })
+    assert percentile(xs, 50.0) == 10.0
+    assert percentile(xs, 95.0) == 19.0
+    assert percentile([3.0], 95.0) == 3.0
+}
+
+/// Not in the Rust: its floats' `sum()` starts at -0.0, so a question
+/// nothing answers scores -0.0, and the report prints `-0.000`.
+test "a sum of nothing keeps the Rust's sign" {
+    let judged: sorted.Map<str, u8> = sorted.Map.of([("a.md", 2)])
+    assert base.decimals(ndcg([], judged, 10), 3) == "-0.000"
+    assert base.decimals(mean([ndcg([], judged, 10)]), 3) == "-0.000"
+    assert base.decimals(mean([]), 3) == "0.000"
+}

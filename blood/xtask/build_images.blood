@@ -1,0 +1,147 @@
+/// The images a run needs, built ahead of its node, and the push of one.
+namespace fragment.xtask.build
+
+/// The images the cell's config names (`containers[].images`) that the
+/// run's node builds (`ahead`: those of the container classes it runs,
+/// `classes`), each built as `wrangler dev` builds it at boot (wrangler's
+/// `constructBuildCommand`: `docker build --load --platform linux/amd64
+/// --provenance=false [--build-arg …] -f - <context>`, the Dockerfile on
+/// stdin), so the boot's build finds every layer cached. A cold build of
+/// the stub compiles its bridge in Docker: minutes that pass beside the
+/// Rust and Wasm builds instead of after them. In CI the build reads its
+/// layers from the Actions cache (`image_cache_args`); a build beside it
+/// that read them for itself warmed nothing here (BuildKit takes a remote
+/// cache's hits without fetching them, and a build that exports nothing
+/// keeps nothing), so the stub compiled its bridge on every shard.
+pub fn images(classes: [str]) needs { task.All } fails { base.Oops } {
+    let cell = fragment.devstack.cell_dir()
+    for (name, image, cache) in ahead(fragment.devstack.read_config(cell)?, cell, classes, { k => os.env(k) })? {
+        let t0 = os.Instant.now()
+        let built = docker_build(image, .None, [ahead_output(cache)], cache) catch { e => fail base.within(e, "building the $name image ahead of the node") }
+        let (cached, steps) = cached_steps(built)
+        os.line("image $name built ahead of the node in ${sh.took(t0.elapsed())} ($cached of $steps steps cached)")
+    }
+}
+
+/// The images `images` builds ahead of the node, by name, each with its
+/// cache flags: those of `config` (the cell's, from `cell`) that the run's
+/// node builds as it boots, its container classes' (`classes`: the stub's
+/// for a run that makes computers, the door's for a run of its lane).
+/// The Actions cache (`image_cache_args`) is one scope, the first image's
+/// (the stub's): the first writes it, and an image from the same
+/// Dockerfile (the stub's next build) reads it. An image from another
+/// Dockerfile (the door's) builds with no cache flags: none of its layers
+/// are there, and its write would replace the stub's (a scope holds one
+/// build's). No CI run names the door's lane, so CI never builds it.
+priv fn ahead(config: std.json.Value, cell: str, classes: [str], env: |str| -> Option<str>) -> Vec<(str, std.json.Value, Vec<str>)> needs { os.All } fails { base.Oops } {
+    let config = config.clone()
+    fragment.devstack.absolute_images(mut config, cell)?
+    // the cache's Dockerfile: the config's first image's (the stub's), whichever classes run
+    let cached: Option<std.json.Value> = .None
+    let all: Vec<(str, std.json.Value, Vec<str>)> = []
+    // bounded: the images one config names
+    for c in js.items(js.at(config, "containers")) {
+        let class = js.at(c, "class_name").as_str() ?? ""
+        for (name, image) in js.members(js.at(c, "images")) {
+            let dockerfile = js.at(image, "dockerfile")
+            if cached.is_none() { cached = .Some(dockerfile.clone()) }
+            if !seq.has(classes, class) { continue }
+            let flags = if cached == .Some(dockerfile) { image_cache_args(env, all.is_empty()) } else { [] }
+            all.push((name.clone(), image.clone(), flags))
+        }
+    }
+    all
+}
+
+/// Where a build ahead of the node puts its result, given its cache flags
+/// (`ahead`). Its layers, in the builder's cache, are all the node's build
+/// needs; an image loaded into Docker's store is one no one tags (each
+/// node builds its own, labeled for its project: devstack's
+/// `scope_images`), and a box kept every one (1,087 untagged stubs, 11.5 GB
+/// on 2026-11-23). So nothing (`type=cacheonly`), but for a build that
+/// reads a remote cache (CI's): BuildKit takes a remote cache's hits
+/// without fetching them, and only an exported result fetches them into
+/// the builder for the node's build to find (`--load`; a runner's store
+/// goes with it).
+priv fn ahead_output(cache: [str]) -> str {
+    if seq.has(cache, "--cache-from") { "--load" } else { "--output=type=cacheonly" }
+}
+
+/// The Actions cache an image built ahead of the node reads, and writes
+/// when asked (.github/actions/e2e-build, which hands the build the
+/// Actions runtime BuildKit's `type=gha` cache needs): `FRAGMENT_IMAGE_CACHE`
+/// names it (`type=gha,scope=…`), and `FRAGMENT_IMAGE_CACHE_SAVE=true`
+/// (master's pushes alone) writes it, every stage's layers. Only the
+/// config's `first` image writes: the others share its layers, and one
+/// writer keeps the scope one build's. Neither set (a local run, any run
+/// outside Actions), an image builds with no cache flags, from the
+/// builder's own layers.
+priv fn image_cache_args(env: |str| -> Option<str>, first: bool) -> Vec<str> {
+    let cache = env("FRAGMENT_IMAGE_CACHE") ?? ""
+    if cache.is_empty() { return [] }
+    let args: Vec<str> = ["--cache-from", cache.clone()]
+    if first && env("FRAGMENT_IMAGE_CACHE_SAVE") == .Some("true") {
+        args.push("--cache-to")
+        args.push("$cache,mode=max,ignore-error=true")
+    }
+    args
+}
+
+/// How many of a build's steps BuildKit took from its cache, of all it
+/// ran (its plain progress: `#N [stage k/n] …`, then `#N CACHED`).
+priv fn cached_steps(progress: str) -> (u64, u64) {
+    let steps: sorted.Set<str> = sorted.Set.new()
+    let cached: sorted.Set<str> = sorted.Set.new()
+    for line in std.text.lines(progress) {
+        let .Some((id, rest)) = base.split_once(line, " ") else { continue }
+        let .Ok(number) = (try id.strip_prefix("#")) else { continue }
+        if nums.read_u64(number).is_none() { continue }
+        if rest.starts_with("[") && !rest.starts_with("[internal]") && !rest.starts_with("[auth]") {
+            let _ = steps.insert(id.clone())
+        } else if rest == "CACHED" {
+            let _ = cached.insert(id.clone())
+        }
+    }
+    let both = 0u64
+    for id in cached.items_view() {
+        if steps.contains(id) { both += 1 }
+    }
+    (both, steps.len())
+}
+
+/// One image built and pushed as `tag` straight from BuildKit's builder:
+/// never loaded into Docker's own store, which would hold it a second time
+/// and send it there as a tarball first (the Hermes image: 5.9 GB more of
+/// a runner's disk, a 72 GB runner's filled so, and 44 s; FIN-360).
+/// BuildKit writes what it pushed to `metadata` (its digest,
+/// `containerimage.digest`).
+pub fn image_push(image: std.json.Value, tag: str, metadata: str) needs { task.All } fails { base.Oops } {
+    let _ = docker_build(image, .Some(tag.clone()), ["--push", "--metadata-file", metadata.clone()], [])?
+}
+
+/// `docker build` of `image` as wrangler builds it, `how` its output
+/// (`--load`, none: `ahead_output`; or `--push`), `cache` its cache flags. Untagged (ahead of the
+/// node), its output is kept, shown only when it fails, and answered (its
+/// progress); a push's (`tag`: image.rs) is shown as it runs.
+priv fn docker_build(image: std.json.Value, tag: Option<str>, how: [str], cache: [str]) -> str needs { task.All } fails { base.Oops } {
+    let dockerfile = js.at(image, "dockerfile").as_str() ?? fail base.oops("an image names its dockerfile")
+    let context = js.at(image, "build_context").as_str() ?? fail base.oops("an image names its build context")
+    let text = sh.read(dockerfile) catch { e => fail base.within(e, "read $dockerfile") }
+    let cmd = proc.Command.new("docker").arg("build").args(how).args(["--platform", "linux/amd64", "--provenance=false"]).args(cache)
+    if tag is .Some(tag) {
+        cmd = cmd.args(["-t", tag.clone()])
+    }
+    for (k, v) in js.members(js.at(image, "build_vars")) {
+        let v = v.as_str() ?? fail base.oops("build var $k is a string")
+        cmd = cmd.args(["--build-arg", "$k=$v"])
+    }
+    cmd = cmd.args(["-f", "-", context])
+    let shown = fragment.xtask.shown(cmd)
+    // a push's own words are shown as it runs
+    if tag.is_some() { cmd = cmd.stdout(proc.Stdio.Inherit).stderr(proc.Stdio.Inherit) }
+    let out = sh.output_of(cmd, text) catch { e => fail base.within(e, "could not start $shown (is Docker running?)") }
+    if !out.status.success() {
+        fail base.oops("$shown failed: ${out.status}\n${sh.text(out.stdout)}${sh.text(out.stderr)}")
+    }
+    sh.text(out.stderr)
+}

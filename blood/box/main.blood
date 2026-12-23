@@ -1,0 +1,96 @@
+/// `fragment-box`: a self-hosted box, run from one release and one config
+/// file (docs/self-host.md, "The box"; the operator's steps:
+/// docs/self-host/install.md and operate.md).
+///
+///   fragment-box run --config <file>
+///                    the box's stack in the foreground, for the unit that
+///                    runs it (stack.rs); it exits non-zero when its node
+///                    stops unasked, so the unit restarts it. A stop
+///                    (the unit's SIGINT) leaves the agents' computers
+///                    running, each taken back by its own agent at the
+///                    next start (stack.rs `KEEP_VAR`)
+///   fragment-box check --config <file>
+///                    reads the config, every file it names and this
+///                    release's files, asks the engine, and says what would
+///                    run, changing nothing
+///   fragment-box activate [--trusted-images <file>]
+///                    makes this release (the one this binary is part of)
+///                    current under its prefix, the one it replaces previous
+///                    (release.rs), having checked every file of it, and
+///                    first writes the engine's list of its images
+///                    (/etc/sandcastle/release-images.json, or the file
+///                    named); run it as root, then restart the box
+///   fragment-box rollback [--trusted-images <file>]
+///                    makes the previous release current again, and its
+///                    list the engine's, unless the two differ in schema;
+///                    then restart the box
+///   fragment-box version
+///                    this release's version, commit, schema, celld and
+///                    agents' image
+namespace fragment.box
+
+pub const USAGE: str = "usage: fragment-box run --config <file> | check --config <file> | activate [--trusted-images <file>] | rollback [--trusted-images <file>] | version"
+
+priv fn config_arg(args: [str]) -> str fails { base.Oops } {
+    if args.len() != 2 || args[0] != "--config" { fail base.oops(USAGE) }
+    args[1].clone()
+}
+
+/// The engine's list of the release's images: sandcastle's own path, or
+/// the one `--trusted-images` names.
+priv fn trust_arg(args: [str]) -> fragment.box.release.TrustList fails { base.Oops } {
+    if args.is_empty() { return fragment.box.release.TrustList { path: fragment.box.release.TRUSTED_IMAGES.clone() } }
+    if args.len() != 2 || args[0] != "--trusted-images" || !paths.is_absolute(args[1]) { fail base.oops(USAGE) }
+    fragment.box.release.TrustList { path: args[1].clone() }
+}
+
+pub fn main() {
+    provide { task.Host } {
+        if (try cli(std.os.args())) is .Err(e) {
+            os.warn("fragment-box: $e")
+            os.exit<()>(1)
+        }
+    }
+}
+
+pub fn cli(args: [str]) needs { task.All } fails { base.Oops } {
+    if args.is_empty() { fail base.oops(USAGE) }
+    let rest = args[1..]
+    match args[0] {
+        "run" => {
+            let config = fragment.box.config.Config.read(config_arg(rest)?)?
+            let release = fragment.box.release.Release.this()?
+            fragment.box.stack.run(config, release)?
+        }
+        "check" => {
+            let config = fragment.box.config.Config.read(config_arg(rest)?)?
+            let release = fragment.box.release.Release.this()?
+            for line in fragment.box.stack.check(config, release)? {
+                os.line(line)
+            }
+            os.line("ok")
+        }
+        "activate" => {
+            let trust = trust_arg(rest)?
+            let release = fragment.box.release.Release.this()?
+            let prefix = fragment.box.release.Prefix.of(release)?
+            let said = prefix.activate(release, trust) catch { e => fail base.within(e, "activate") }
+            os.line(said)
+            os.line("restart the box to run it: sudo systemctl restart fragment-box")
+        }
+        "rollback" => {
+            let trust = trust_arg(rest)?
+            let release = fragment.box.release.Release.this()?
+            let prefix = fragment.box.release.Prefix.of(release)?
+            let said = prefix.rollback(trust) catch { e => fail base.within(e, "rollback") }
+            os.line(said)
+            os.line("restart the box to run it: sudo systemctl restart fragment-box")
+        }
+        "version" => {
+            if !rest.is_empty() { fail base.oops(USAGE) }
+            let m = fragment.box.release.Release.this()?.manifest
+            os.line("fragment-box ${m.version} (${m.commit}, ${m.arch}, schema ${m.schema}, ${m.celld}; agents' image ${m.computer_image ?? "none named"})")
+        }
+        _ => fail base.oops(USAGE),
+    }
+}

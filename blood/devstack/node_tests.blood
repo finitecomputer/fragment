@@ -1,0 +1,178 @@
+namespace fragment.devstack.node
+
+/// Each machine the repo runs on gets its own tarball and the hash
+/// pinned for it; any other machine gets none. Method: the table, read
+/// through `tarball_for`, and the hashes' shape.
+test "each platform gets its tarball and hash" {
+    provide { os.Host } {
+        let darwin = base.must(tarball_for("macos", "aarch64"), "Apple silicon")
+        assert darwin.platform == "darwin-arm64"
+        assert darwin.sha256 == "89c682593d76cd44233fa53b1563264e7de9cbb189cad169135c5b4fadfbc0a7"
+        assert darwin.url() == "https://nodejs.org/dist/v${fragment.devstack.node_release.NODE_VERSION}/node-v${fragment.devstack.node_release.NODE_VERSION}-darwin-arm64.tar.gz"
+        assert base.must(tarball_for("macos", "x86_64"), "an Intel Mac").platform == "darwin-x64"
+        assert base.must(tarball_for("linux", "aarch64"), "an arm64 Linux").platform == "linux-arm64"
+        let linux = base.must(tarball_for("linux", "x86_64"), "CI's runners")
+        assert (linux.platform.clone(), linux.sha256.clone()) == ("linux-x64", "eb6728e77c576a35162c122c45ccadf224d89ff00abc8dae46cc2897c6002d7c")
+        assert linux.dir_name() == "node-v${fragment.devstack.node_release.NODE_VERSION}-linux-x64"
+        for (os, arch) in [("windows", "x86_64"), ("freebsd", "x86_64"), ("linux", "riscv64"), ("macos", "powerpc")] {
+            assert tarball_for(os, arch).is_none() // {os}/{arch}
+        }
+        for i in 0..fragment.devstack.node_release.TARBALLS.len() {
+            let t = fragment.devstack.node_release.TARBALLS[i]
+            assert t.sha256.len() == 64 && std.bytes.of_str(t.sha256).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }) // {}'s hash is SHA-256 hex
+            assert fragment.devstack.node_release.TARBALLS[0..i].all({ o => o.platform != t.platform && o.sha256 != t.sha256 }) // {} is pinned once
+        }
+    }
+}
+
+/// A tarball that is not the pinned one is refused before anything of
+/// it is unpacked; the one pinned is unpacked and takes its name only
+/// once its node answers as the pin. Method: a small tarball shaped as
+/// Node's, pinned under a test platform, installed with its own hash
+/// and with another.
+test "a tarball whose hash differs is refused unpacked" {
+    provide { os.Host } {
+        let tools = fragment.devstack.scratch("node-hash")?
+        let top = "node-v${fragment.devstack.node_release.NODE_VERSION}-test-x64"
+        let node = "#!/bin/sh\necho v${fragment.devstack.node_release.NODE_VERSION}\n"
+        let bytes = fragment.devstack.tarball([("$top/bin/node", 0o755, node), ("$top/$NPM_CLI", 0o644, "// npm")])?
+        let other = sha256_hex(b"another tarball")
+        let wrong = fragment.devstack.node_release.Tarball { platform: "test-x64", sha256: other.clone() }
+        match (try install(bytes, wrong, tools)) {
+            .Err(.HashMismatch { expected, actual, .. }) => {
+                assert (expected, actual) == (other, sha256_hex(bytes))
+            }
+            .Err(e) => base.broken<()>("a mismatch is refused, got $e"),
+            .Ok(at) => base.broken<()>("a mismatch is refused, got $at"),
+        }
+        assert !files.exists(paths.join(tools, top)) && !files.exists(paths.join(tools, ".partial")) // nothing was unpacked
+
+        let right = fragment.devstack.node_release.Tarball { platform: "test-x64", sha256: sha256_hex(bytes) }
+        let home = install(bytes, right, tools)?
+        assert home == paths.join(tools, top)
+        assert !files.exists(paths.join(tools, ".partial")) // the staging directory is gone
+        let node = installed(home)?
+        assert node.bin == paths.join(home, "bin")
+        // a node that answers otherwise (Hermes' v26 alpha, say) is not the pin
+        files.write_text(paths.join(home, "bin/node"), "#!/bin/sh\necho v26.8.0-alpha.0.0.0\n")?
+        assert ((try installed(home)) is .Err(.Corrupt { .. }))
+        files.remove_dir_all(tools)?
+    }
+}
+
+/// A node, executable, and a descriptor open for writing on it (as a
+/// fork's child holds one until its exec): Linux refuses its run with
+/// ETXTBSY while it is open.
+priv fn busy_node(name: str) -> (str, str, files.File) needs { os.All } fails { base.Oops, os.Error } {
+    let dir = fragment.devstack.scratch("node-$name")?
+    let node = paths.join(dir, "node")
+    files.write_text(node, "#!/bin/sh\necho v${fragment.devstack.node_release.NODE_VERSION}\n")?
+    files.set_mode(node, 0o755)?
+    let held = files.Open { write: true, ..files.how() }.open(node)?
+    (dir, node, held)
+}
+
+/// The file let go, 30 ms in.
+priv fn let_go(held: std.sync.Mutex<Option<files.File>>) needs { os.All } {
+    os.sleep_ms(30)
+    if held.with({ mut at => std.mem.replace(mut at, .None) }) is .Some(file) {
+        file.close()
+    }
+}
+
+/// A node just written, its file still held open for writing a moment
+/// (run 39655637106: another test's fork, in parallel), runs once it is
+/// let go. Method: the descriptor dropped 30 ms in, within the tries'
+/// pauses (20, then 40 ms).
+test "a node busy a moment runs once let go" {
+    provide { task.Host } {
+        let (dir, node, held) = busy_node("busy-moment")?
+        // (std.sync's Mutex takes the file into the fork, and out of it)
+        let held = std.sync.Mutex.new(Option.Some(move held))
+        let ran: Result<(bool, str), os.Error> = .Ok((false, ""))
+        scope {
+            let letting_go = fork { let_go(held) }
+            ran = try answers_as_pin(node)
+            std.tasks.Task.join_ok(move letting_go)
+        }
+        if std.sync.Mutex.into_inner(move held) is .Some(file) {
+            file.close()
+        }
+        assert (ran is .Ok((true, _))) // it runs, as the pin: {ran:?}
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// Held busy throughout, its run is tried BUSY_TRIES times and then
+/// refused as busy: the tries are bounded.
+test "a node busy throughout is refused after its tries" {
+    provide { os.Host } {
+        if !(std.os.target() is .Linux) {
+            return
+        }
+        let (dir, node, held) = busy_node("busy-throughout")?
+        let t0 = os.Instant.now()
+        let ran = try answers_as_pin(node)
+        let took = t0.elapsed()
+        held.close()
+        assert ran is .Err(e) && e.code == .Some(TEXT_BUSY) // refused as busy: {ran:?}
+        let paused = 0u64
+        for tried in 1..BUSY_TRIES {
+            paused += BUSY_PAUSE * tried
+        }
+        assert took >= paused && took < paused + os.secs(2) // tried {BUSY_TRIES} times: {took:?}
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// An entry outside the tarball's one directory is refused.
+test "a tarball entry outside its directory is refused" {
+    provide { os.Host } {
+        let into = fragment.devstack.scratch("node-outside")?
+        let top = "node-v${fragment.devstack.node_release.NODE_VERSION}-test-x64"
+        let bytes = fragment.devstack.tarball([("$top/bin/node", 0o755, "x"), ("elsewhere/x", 0o644, "x")])?
+        assert ((try unpack(bytes, top, into)) is .Err(.Unpack { .. }))
+        assert !files.exists(paths.join(into, "elsewhere"))
+        assert inside("$top/lib/x.js", top)
+        assert !inside("$top/../x", top) && !inside("/$top/x", top)
+        files.remove_dir_all(into)?
+    }
+}
+
+/// A JavaScript process finds this Node first on its PATH, keeps the
+/// rest of it, keeps its caches under the repo, and inherits none of
+/// the variables that change what node runs.
+test "a script runs on this node first on path" {
+    provide { os.Host } {
+        let node = Node { node: "/r/target/tools/n/bin/node", bin: "/r/target/tools/n/bin", npm_cli: "/r/target/tools/n/npm-cli.js" }
+        let path = node.path(.Some("/home/me/.local/bin:/usr/bin"))?
+        assert path == "/r/target/tools/n/bin:/home/me/.local/bin:/usr/bin"
+        assert node.path(.None)? == "/r/target/tools/n/bin"
+        // (proc keeps what a command holds to itself: a script stands in for the
+        // node and says how it was started, by a process of its own that has
+        // every variable the Rust's test has from cargo, and those cleared)
+        let bin = paths.join(fragment.devstack.scratch("node-script")?, "bin")
+        files.create_dir_all(bin)?
+        let stand_in = paths.join(bin, "node")
+        files.write_text(stand_in, "#!/bin/sh\necho \"program=$$0\"\necho \"args=$$*\"\nenv\n")?
+        files.set_mode(stand_in, 0o755)?
+        let cmd = proc.Command.new(fragment.devstack.child_program()).args(["script", bin.clone()])
+        for var in ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME", VARS_CLEARED[0].clone(), VARS_CLEARED[1].clone()] {
+            cmd = cmd.env(var, "/x")
+        }
+        let said = std.text.lines(fragment.devstack.heard(cmd)?)
+        assert seq.has(said, "program=$stand_in")
+        assert seq.has(said, "args=/r/x.js")
+        let path = seq.find(said, { l => l.starts_with("PATH=") }) ?? base.broken("PATH is set")
+        assert std.text.split(path, ":")[0] == "PATH=$bin"
+        assert seq.has(said, "XDG_CACHE_HOME=/r/target/cache")
+        for var in VARS_CLEARED {
+            assert !said.any({ l => l.starts_with("$var=") }) // {var} is cleared
+        }
+        // cargo sets these for this test, as `cargo run` does for xtask
+        for var in ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME"] {
+            assert !said.any({ l => l.starts_with("$var=") }) // {var} is not passed on
+        }
+        files.remove_dir_all(paths.parent(bin) ?? bin)?
+    }
+}

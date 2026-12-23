@@ -1,0 +1,268 @@
+/// The Workers AI fake's OpenAI-compatible face, and the decision models.
+namespace fragment.fakes.workers_ai
+
+/// The OpenAI-compatible face (the module's doc): Finite Private, as its
+/// limiter answers.
+fn openai_answer(mut s: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    if req.method != "POST" {
+        return limiter_error(405, "invalid_request_error", "method_not_allowed", "chat completions are a POST")
+    }
+    let body = js.parse_bytes(req.body) ?? std.json.Value.Null
+    let model = js.word(body, "model")
+    let authorization = req.header("authorization")
+    s.calls.push(AiCall { face: .OpenAi, model: model.clone(), body: body.clone(), metadata: .Null, affinity: req.header("x-session-affinity"), authorization: authorization.clone() })
+    if req.body.len() > OPENAI_BODY_MAX_BYTES {
+        return limiter_error(413, "invalid_request_error", "payload_too_large", "length limit exceeded")
+    }
+    if unkeyed(s, model, authorization) is .Some(refused) {
+        return refused
+    }
+    if !seq.has(OPENAI_MODELS, model) {
+        return limiter_error(400, "invalid_request_error", "unsupported_model", "The requested model is not available through Finite Private.")
+    }
+    if next_of(mut s.failures) is .Some(.Some(status)) {
+        return failure(.OpenAi, status)
+    }
+    if s.down.contains(model) {
+        return limiter_error(502, "server_error", "upstream_unavailable", "Finite Private's model did not answer.")
+    }
+    s.answers += 1
+    if image_refusal(model, body) is .Some(why) {
+        return limiter_error(400, "invalid_request_error", "invalid_request", why)
+    }
+    chat_answer(mut s, .OpenAi, model, body)
+}
+
+/// The limiter's 401 for a call to `model` without the key the test let in
+/// for it, or none when it carries that key.
+fn unkeyed(s: State, model: str, authorization: Option<str>) -> Option<fragment.fakes.http.Response> {
+    let presented = match authorization {
+        .Some(a) => match after_word(a, "Bearer ") { .Some(p) => Option<str>.Some(base.trimmed(p)), .None => Option<str>.None },
+        .None => Option<str>.None,
+    }
+    let wanted = match seq.find(s.model_keys, { held => held.0 == model }) { .Some(held) => Option<str>.Some(held.1), .None => s.key.clone() }
+    if presented.is_none() {
+        .Some(limiter_error(401, "invalid_api_key", "missing_authorization", "Finite Private API key is required."))
+    } else if presented == wanted {
+        .None
+    } else {
+        .Some(limiter_error(401, "usage_limit", "invalid_api_key", "Finite Private API key is invalid or revoked."))
+    }
+}
+
+/// The OpenAI-compatible face's embeddings: `{model, input}` in, OpenAI's
+/// `{object, data: [{object, index, embedding}], model, usage}` out, its
+/// tokens a word each; keyed and failed by the same levers as its chat.
+fn openai_embeddings(mut s: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let body = js.parse_bytes(req.body) ?? std.json.Value.Null
+    let model = js.word(body, "model")
+    let authorization = req.header("authorization")
+    s.calls.push(AiCall { face: .OpenAi, model: model.clone(), body: body.clone(), metadata: .Null, affinity: .None, authorization: authorization.clone() })
+    if unkeyed(s, model, authorization) is .Some(refused) {
+        return refused
+    }
+    if model != OPENAI_EMBEDDING_MODEL {
+        return limiter_error(400, "invalid_request_error", "unsupported_model", "The requested model is not available here.")
+    }
+    if next_of(mut s.failures) is .Some(.Some(status)) {
+        return failure(.OpenAi, status)
+    }
+    let .Some(texts) = texts_of(js.at(body, "input")) else { return limiter_error(400, "invalid_request_error", "invalid_request", "input is a string or strings") }
+    s.answers += 1
+    let tokens = 0u64
+    let data: Vec<std.json.Value> = []
+    for (index, t) in seq.numbered(texts) {
+        tokens += std.num.max(base.words(t).len(), 1)
+        data.push(js.obj([("object", js.text("embedding")), ("index", js.of(index)), ("embedding", vector_json(embedding(t, EMBEDDING_DIMENSIONS)))]))
+    }
+    fragment.fakes.http.Response.json(200, js.obj([
+        ("object", js.text("list")),
+        ("data", js.list(data)),
+        ("model", js.text(model)),
+        ("usage", js.obj([("prompt_tokens", js.of(tokens)), ("total_tokens", js.of(tokens))])),
+    ]))
+}
+
+/// The refusal of a form that is no transcription's.
+fn no_form(why: str) -> fragment.fakes.http.Response {
+    limiter_error(400, "invalid_request_error", "invalid_request", why)
+}
+
+/// What a form's field `name` says, as text.
+fn field_text(parts: [fragment.core.multipart.Part], body: [u8], name: str) -> Option<str> {
+    match seq.find(parts, { p => p.name == name }) {
+        .Some(p) => .Some(std.text.from_utf8_lossy(p.data(body))),
+        .None => .None,
+    }
+}
+
+/// The OpenAI-compatible face's transcriptions (the module's doc): a form
+/// in, kept as its fields; answered in the format it asked for.
+fn openai_transcription(mut s: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let content_type = req.header("content-type") ?? ""
+    let .Ok(boundary) = try fragment.core.multipart.boundary(content_type) else { return no_form("a transcription is a multipart/form-data form") }
+    let .Ok(parts) = try fragment.core.multipart.parts(req.body, boundary) else { return no_form("the form is out of shape") }
+    let body = js.obj([])
+    for name in ["model", "response_format", "language", "prompt"] {
+        if field_text(parts, req.body, name) is .Some(v) {
+            js.put(mut body, name, js.text(v))
+        }
+    }
+    let file = seq.find(parts, { p => p.name == "file" })
+    if file is .Some(f) {
+        js.put(mut body, "file", js.text(base64.encode(f.data(req.body))))
+        js.put(mut body, "filename", js.of(f.filename))
+        js.put(mut body, "content_type", js.of(f.content_type))
+    }
+    let model = field_text(parts, req.body, "model") ?? ""
+    let authorization = req.header("authorization")
+    s.calls.push(AiCall { face: .OpenAi, model: model.clone(), body, metadata: .Null, affinity: .None, authorization: authorization.clone() })
+    if unkeyed(s, model, authorization) is .Some(refused) {
+        return refused
+    }
+    if model != OPENAI_TRANSCRIBE_MODEL {
+        return limiter_error(400, "invalid_request_error", "unsupported_model", "The requested model is not available here.")
+    }
+    if next_of(mut s.failures) is .Some(.Some(status)) {
+        return failure(.OpenAi, status)
+    }
+    if next_of(mut s.redirects) is .Some(location) {
+        return fragment.fakes.http.Response.json(307, js.obj([("error", js.obj([("message", js.text("moved"))]))])).with_header("location", location)
+    }
+    let audio: Vec<u8> = match file { .Some(f) => seq.joined([], f.data(req.body)), .None => [] }
+    if audio.is_empty() {
+        return no_form("file is the audio")
+    }
+    s.answers += 1
+    let (words, duration) = heard(audio)
+    let usage = js.obj([("type", js.text("duration")), ("seconds", js.of(duration.ceil()))])
+    let format = field_text(parts, req.body, "response_format") ?? "json"
+    if format == "verbose_json" {
+        return fragment.fakes.http.Response.json(
+            200,
+            js.obj([
+                ("task", js.text("transcribe")),
+                ("language", js.text(field_text(parts, req.body, "language") ?? "english")),
+                ("duration", js.of(duration)),
+                ("text", js.text(words)),
+                ("segments", js.list([js.obj([("id", js.of(0u64)), ("start", js.of(0.0f64)), ("end", js.of(duration)), ("text", js.text(words))])])),
+                ("usage", usage),
+            ]),
+        )
+    }
+    if format == "json" {
+        return fragment.fakes.http.Response.json(200, js.obj([("text", js.text(words)), ("usage", usage)]))
+    }
+    if format == "text" {
+        return fragment.fakes.http.Response.bytes(200, "text/plain", std.bytes.of_str(words))
+    }
+    no_form("response_format $format is not one this server answers")
+}
+
+/// Whether a decision's input is an icon's check (`icon::check`, by its
+/// input, which the wire carries as `state`).
+fn icon_check(input: std.json.Value) -> bool {
+    js.at(input, "state") == js.at(fragment.core.icon.check("", ""), "input")
+}
+
+/// A decision's input tokens as the fake counts them (the module's doc),
+/// or why its input is refused: a selector not its own, media its model
+/// does not take, a field that is no list of base64 `data:` URLs of its
+/// kind, or more than its context window.
+pub fn decision_tokens(model: fragment.core.decide.Model, input: std.json.Value) -> u64 fails { base.Oops } {
+    if js.at(input, "model").as_str() != .Some(model.name()) {
+        fail base.oops("${model.id()}: model is ${base.quoted(model.name())}")
+    }
+    let text = js.obj([("state", js.at(input, "state")), ("questions", js.at(input, "questions"))]).encode().len()
+    let tokens = std.num.max(text / CHARS_PER_TOKEN, 1)
+    let media: Vec<(str, fragment.core.decide.Kind, str)> = [("images", .Image, "image/"), ("audio", .Audio, "audio/"), ("videos", .Video, "video/")]
+    for (field, kind, prefix) in media {
+        let .Some(items) = js.pointer(input, "/$field") else { continue }
+        if !model.takes(kind) {
+            fail base.oops("${model.id()} takes no $field: an unknown field")
+        }
+        for url in js.array(items) ?? fail base.oops("$field is a list") {
+            let url = url.as_str() ?? fail base.oops("$field holds data: URLs")
+            let (head, data) = data_url(url) ?? fail base.oops("$field holds data: URLs; a remote URL is not accepted")
+            if !head.starts_with(prefix) || !head.ends_with(";base64") {
+                fail base.oops("$field holds base64 $prefix* data: URLs, not ${base.quoted(head)}")
+            }
+            let bytes = base64.decode(data) catch { e => fail base.oops("$field: not base64: $e") }
+            if kind == .Image {
+                let seen = kind_of(bytes) ?? "GIF"
+                if seen == "GIF" {
+                    fail base.oops("an image is a PNG, a JPEG or a WebP")
+                }
+                tokens += IMAGE_TOKENS
+            } else {
+                tokens += std.num.max(nums.div_ceil(bytes.len(), 1024), 1)
+            }
+        }
+    }
+    if tokens > model.context_tokens() {
+        fail base.oops("the request's media and questions ($tokens tokens) exceed the context window of ${model.id()}")
+    }
+    tokens
+}
+
+/// Every one of `n` keys at 0.0, but the first at 1.0.
+fn first_likely(keys: [str]) -> std.json.Value {
+    js.obj(seq.map(seq.numbered(keys), { k => (k.1.clone(), js.of(if k.0 == 0 { 1.0f64 } else { 0.0f64 })) }))
+}
+
+/// The mechanical answer to the question `id` (the module's doc), of an
+/// icon's check or not.
+fn mechanical(id: str, q: std.json.Value, icon: bool) -> std.json.Value {
+    let kind = js.word(q, "type")
+    if kind == "noul" {
+        let p = 0.5f64
+        for (asked, sure) in ICON_CHECKED {
+            if icon && asked == id {
+                p = sure
+            }
+        }
+        return js.obj([("type", js.text("noul")), ("noul", js.of(p))])
+    }
+    if kind == "choice" {
+        let keys = seq.map(js.members(js.at(q, "criteria")), { m => m.0.clone() })
+        return js.obj([
+            ("type", js.text("choice")),
+            ("choice", if keys.is_empty() { std.json.Value.Null } else { js.text(keys[0]) }),
+            ("probabilities", first_likely(keys)),
+            ("confidence", js.of(1.0f64)),
+        ])
+    }
+    if kind == "score" {
+        let levels = seq.map(seq.range(0, js.items(js.at(q, "criteria")).len()), { i => "$i" })
+        return js.obj([
+            ("type", js.text("score")),
+            ("score", js.of(0.0f64)),
+            ("probabilities", first_likely(levels)),
+            ("confidence", js.of(1.0f64)),
+        ])
+    }
+    .Null
+}
+
+/// A decision model's answer (the module's doc). Tests supply semantic
+/// answers explicitly (`decide_next`); a refused input takes none of them.
+fn decision_answer(mut s: State, model: fragment.core.decide.Model, input: std.json.Value, log_id: str) -> fragment.fakes.http.Response {
+    let counted = match (try decision_tokens(model, input)) {
+        .Ok(n) => n,
+        .Err(why) => return problem(400, why.says),
+    }
+    let answer = match next_of(mut s.decisions) {
+        .Some(said) => said,
+        .None => {
+            let icon = icon_check(input)
+            let answers = js.obj(seq.map(js.members(js.at(input, "questions")), { m => (m.0.clone(), mechanical(m.0, m.1, icon)) }))
+            let tokens = match next_of(mut s.usage) { .Some(u) => u.prompt, .None => counted }
+            js.obj([
+                ("model", js.text(model.name())),
+                ("answers", answers),
+                ("usage", js.obj([("input_tokens", js.of(tokens)), ("output_tokens", js.of(0u64))])),
+            ])
+        }
+    }
+    fragment.fakes.http.Response.json(200, answer).with_header("cf-aig-log-id", log_id)
+}

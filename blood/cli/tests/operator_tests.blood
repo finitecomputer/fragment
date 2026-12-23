@@ -1,0 +1,109 @@
+/// `fragment operator wake` as an operator runs it: the binary, signed
+/// with an operator key's file, against a host that wakes some objects
+/// and refuses others. Its stdout is one line in either JSON selector
+/// (`--json`, `FRAGMENT_OUTPUT=json`), whatever the objects answered,
+/// and it exits nonzero when any refused.
+namespace fragment.cli.operator
+
+priv const READY: str = "aa"
+priv const REFUSED: str = "bb"
+
+/// A host whose Fragment objects with ids starting `aa` wake ready, and
+/// with `bb` refuse, as one that requires a reset does.
+priv fn waking(r: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let id = js.word((try js.parse_bytes(r.body)).ok() ?? std.json.Value.Null, "id")
+    match (r.method, r.path) {
+        ("POST", "/api/admin/objects/Fragment/wake") if id.starts_with(READY) => fragment.fakes.http.Response.json(200, js.obj([("class", js.text("Fragment")), ("id", js.of(id)), ("ready", js.yes(true))])),
+        ("POST", "/api/admin/objects/Fragment/wake") => fragment.fakes.http.Response.json(500, js.obj([("error", js.text("schema_refused")), ("message", js.of("Fragment $id: reset required"))])),
+        _ => fragment.fakes.http.Response.json(404, js.obj([("error", js.text("not_found")), ("message", js.text("nothing here"))])),
+    }
+}
+
+/// A directory of its own: an operator key's file, and a file of `ids`.
+priv fn laid(tag: str, ids: [str]) -> (str, str, str) needs { fcli.All } fails { os.Error } {
+    let dir = paths.join(os.temp_dir(), "fragment-wake-$tag-${os.pid()}")
+    let _ = (try files.remove_dir_all(dir))
+    files.create_dir_all(dir)?
+    let (key, list) = (paths.join(dir, "operator-key"), paths.join(dir, "ids"))
+    files.write_text(key, std.text.repeat("07", 32))?
+    let lines = std.text.join(seq.keep(ids, { _ => true }), "\n")
+    files.write_text(list, "$lines\n")?
+    (dir, key, list)
+}
+
+/// How the run asks for JSON, if it does.
+@derive(Copy, Eq, Show)
+priv enum Asks {
+    Human,
+    Flag,
+    Env,
+}
+
+/// The program as an operator runs it (in this process: `fragment.cli.ran`).
+priv fn wake(host: str, dir: str, key: str, list: str, mode: Asks) -> fragment.cli.Ran needs { fcli.All } {
+    let line: Vec<str> = ["operator", "wake", "Fragment", list.clone(), "--key-file", key.clone(), "--host", host.clone()]
+    let vars = fragment.cli.at_home(dir)
+    match mode {
+        .Human => {}
+        .Flag => line.push("--json"),
+        .Env => vars.push(("FRAGMENT_OUTPUT", .Some("json"))),
+    }
+    fragment.cli.ran(line, vars, "")
+}
+
+/// `n` objects' ids, each starting with `start`.
+priv fn named(start: str, n: u64) -> Vec<str> {
+    seq.map(seq.range(0, n), { i => "$start${base.fmt(i, "062x")}" })
+}
+
+/// Goal: a script reads a wake's outcome from stdout, refused or not
+/// (review of #857: a refusal printed the people's summary above the
+/// failure envelope, two lines no parser reads). Valid: every object
+/// ready, one line `{"ok":true,"data":{class, asked, ready}}`, exit 0.
+/// Invalid: all refused, or some, one line `{"ok":false,"error":…}`
+/// naming how many and which, exit nonzero; each refusal on stderr. For
+/// people, the summary line, and the same exits. Method: the program,
+/// each batch in each mode, against a fake host.
+test "a wake answers one line of json whatever the objects answer" {
+    provide { fcli.Host } {
+        let server = fragment.fakes.http.Server.start(0)?
+        defer { server.free() }
+        scope {
+            let served = fork { server.serves({ r => waking(r) }) }
+            defer { server.stop(); std.tasks.Task.join_ok(move served) }
+            let batches = [("ready", named(READY, 2), 0u64), ("refused", named(REFUSED, 2), 2), ("mixed", seq.joined(named(READY, 2), named(REFUSED, 1)), 1)]
+            for (tag, ids, refusals) in batches {
+                let (dir, key, list) = laid(tag, ids)?
+                for mode in [Asks.Flag, Asks.Env, Asks.Human] {
+                    one_line(wake(server.url, dir, key, list, mode), tag, ids, refusals, mode)?
+                }
+                let _ = try files.remove_dir_all(dir)
+            }
+        }
+    }
+}
+
+priv fn one_line(out: fragment.cli.Ran, tag: str, ids: [str], refusals: u64, mode: Asks) needs { fcli.All } fails { std.json.Bad } {
+    let (stdout, stderr) = (out.stdout.clone(), out.stderr.clone())
+    os.warn("$tag $mode: exit ${out.status}\nstdout: $stdout\nstderr: $stderr")
+    assert (out.status == 0) == (refusals == 0) // {said}
+    assert stdout.lines().len() == 1 // one line on stdout: {said}
+    assert stderr.lines().filter({ l => l.starts_with("Fragment $REFUSED") && l.ends_with("reset required") }).len() == refusals // each refusal on stderr: {said}
+    let summary = "${ids.len() - refusals} of ${ids.len()} Fragment objects ready"
+    if mode == Asks.Human {
+        assert base.trim_end(stdout, "\n") == summary // {said}
+        return
+    }
+    let v = js.parse(stdout)?
+    if refusals == 0 {
+        assert js.same(v, js.obj([
+            ("ok", js.yes(true)),
+            ("data", js.obj([("class", js.text("Fragment")), ("asked", js.of(ids.len())), ("ready", js.of(ids.len()))])),
+        ])) // {said}
+    } else {
+        let message = js.word(js.at(v, "error"), "message")
+        assert js.at(v, "ok").as_bool() == .Some(false) // {said}
+        assert message.starts_with("$refusals of ${ids.len()} Fragment objects did not wake") // {said}
+        assert seq.keep(ids, { id => id.starts_with(REFUSED) }).all({ id => message.contains(id) }) // naming which: {said}
+    }
+}

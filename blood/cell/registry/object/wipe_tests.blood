@@ -1,0 +1,32 @@
+/// What a wipe's billing step says, pure of the storage (the Rust had no
+/// unit test of it; each text is worked out from its `format!`s).
+namespace fragment.cell.registry.object.wipe
+
+priv fn found(name: str, ends: bool, cancels: bool, move lapses: Vec<str>) -> fragment.proto.wipe.OrgFound {
+    fragment.proto.wipe.OrgFound { org: "org_1", name: name.clone(), ends, cancels, lapses }
+}
+
+test "slice 4: a billing step names what it did to each org" {
+    let ended = found("Acme", true, true, ["a@x.co", "b@x.co"])
+    let on = found("Bolt", false, true, ["c@x.co"])
+    let left = found("Core", false, false, [])
+    let bare = found("Dune", true, false, [])
+    let canceled = found("Echo", false, true, [])
+    assert billing_note([ended, on, left, bare, canceled], [], []) == .Some("Acme ended with them: its subscription canceled at once, its Stripe customer kept; the seats of a@x.co, b@x.co end. Bolt goes on without them: its subscription, which their card paid, canceled at once; the paid seats of c@x.co lapse until its admins buy again. they left Core: its seats' count pushed to Stripe. Dune ended with them. Echo goes on without them: its subscription, which their card paid, canceled at once")
+}
+
+test "slice 4: a billing step going on says what it recorded, and what waits" {
+    let rows = [WipedOrgRow { org: "a", ended: 1, canceled: 1, lapsed: 3 }, WipedOrgRow { org: "b", ended: 0, canceled: 1, lapsed: 2 }]
+    assert billing_note([], rows, []) == .Some("2 org(s) settled: 1 ended, 2 subscription(s) canceled, 5 other seat(s) ended or lapsed")
+    assert billing_note([], rows, ["a", "b"]) == .Some("2 org(s) settled: 1 ended, 2 subscription(s) canceled, 5 other seat(s) ended or lapsed. waiting on Stripe for a, b (its push or cancel failed this time): the next call tries again")
+    assert billing_note([], [], []) == .None
+    // one just settled is named, and not counted again
+    assert billing_note([found("Core", false, false, [])], rows, []) == .Some("they left Core: its seats' count pushed to Stripe")
+}
+
+test "slice 4: ten names are said, and how many more" {
+    let ten: Vec<str> = seq.range(0, 10).map({ i => "p$i" })
+    assert names(ten) == "p0, p1, p2, p3, p4, p5, p6, p7, p8, p9"
+    let twelve: Vec<str> = seq.range(0, 12).map({ i => "p$i" })
+    assert names(twelve) == "p0, p1, p2, p3, p4, p5, p6, p7, p8, p9 and 2 more"
+}

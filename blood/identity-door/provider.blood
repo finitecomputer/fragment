@@ -1,0 +1,176 @@
+/// The door's calls to its OpenID Connect provider: its metadata, its
+/// keys, and a code's redemption, each answered whole within
+/// `FETCH_TIMEOUT_MS` and `METADATA_MAX_BYTES`, following no redirect.
+/// Over HTTPS (TLS 1.3, the machine's own roots, and the operator's CA when
+/// the config names one), or plain HTTP to a loopback issuer alone (the
+/// rules' `check_issuer`: dev and the e2e's fake).
+///
+/// The metadata and the JWKS are kept `METADATA_TTL_MS`. A token signed by
+/// a key the JWKS does not hold fetches it again at once (a rotation), and
+/// then not again for such a key within `JWKS_REFETCH_MIN_MS`.
+namespace fragment.identity_door.provider
+
+priv const FETCH_TIMEOUT: u64 = fragment.identity_door.oidc.FETCH_TIMEOUT_MS.to_u64() * 1_000_000
+priv const METADATA_TTL: u64 = fragment.identity_door.oidc.METADATA_TTL_MS.to_u64() * 1_000_000
+priv const JWKS_REFETCH_MIN: u64 = fragment.identity_door.oidc.JWKS_REFETCH_MIN_MS.to_u64() * 1_000_000
+
+/// What is kept, each with when it was fetched (`clock.now()`).
+priv struct Cache {
+    priv provider: Option<(fragment.identity_door.oidc.Provider, u64)>,
+    priv jwks: Option<(fragment.identity_door.jws.Jwks, u64)>,
+    /// When the JWKS was last fetched again for a key it lacked.
+    priv refetched: Option<u64>,
+}
+
+/// Why the door's HTTP client could not be made.
+@derive(Eq)
+pub enum ClientError {
+    Ca(str),
+    Build(str),
+}
+
+impl Show for ClientError {
+    fn show(e: ClientError, mut out: str) {
+        out.push(match e {
+            .Ca(why) => "the provider's CA file is no PEM certificate: $why",
+            .Build(why) => "the door's HTTP client: $why",
+        })
+    }
+}
+
+pub struct ProviderClient {
+    pub settings: fragment.identity_door.oidc.Settings,
+    priv secret: str,
+    priv http: http.Client,
+    priv cache: std.sync.Mutex<Cache>,
+}
+
+/// A client of the provider `settings` name, authenticating with
+/// `secret`, trusting `ca_pem` beside the machine's own roots when given
+/// (a CA that is no certificate is refused here, at the door's start).
+pub fn ProviderClient.new(settings: fragment.identity_door.oidc.Settings, move secret: str, ca_pem: Option<Vec<u8>>) -> ProviderClient fails { ClientError } {
+    assert !secret.is_empty() // the door is a confidential client
+    let more: Vec<str> = []
+    if ca_pem is .Some(pem) {
+        let text = files.text(pem) catch { _ => fail ClientError.Ca("it is not text") }
+        let roots = net.Roots.only([text.clone()]) catch { e => fail ClientError.Ca(e.says) }
+        roots.free()
+        more.push(text)
+    }
+    let http = http.Client.new(http.Options { connect_ns: .Some(FETCH_TIMEOUT), limit_ns: .Some(FETCH_TIMEOUT), redirects: 0, roots_pem: more })
+    ProviderClient { settings: settings.clone(), secret, http, cache: std.sync.Mutex.new(Cache { provider: .None, jwks: .None, refetched: .None }) }
+}
+
+/// Closes the connections it keeps.
+pub fn ProviderClient.free(move me: ProviderClient) needs { task.All } {
+    let ProviderClient { http, cache, .. } = move me
+    http.free()
+    let _ = std.sync.Mutex.into_inner(move cache)
+}
+
+/// An answer's status and body, read whole within `METADATA_MAX_BYTES`.
+priv fn ProviderClient.send(me: ProviderClient, request: http.Ask, what: str) -> (u16, Vec<u8>) needs { task.All } fails { base.Oops } {
+    let max = fragment.identity_door.oidc.METADATA_MAX_BYTES
+    let answer = me.http.send(request) catch { e => fail base.oops("$what did not answer: $e") }
+    let status = answer.status
+    let body = try answer.body(max)
+    answer.free()
+    match body {
+        .Ok(body) => (status, body),
+        .Err(e) => fail base.oops(if e.why is .TooLarge { "$what answered more than $max bytes" } else { "$what's answer broke off: $e" }),
+    }
+}
+
+priv fn ProviderClient.get_json(me: ProviderClient, url: str, what: str) -> Vec<u8> needs { task.All } fails { fragment.identity_door.oidc.Refusal } {
+    let (status, body) = me.send(http.ask("GET", url).header("accept", "application/json"), what) catch { e => fail fragment.identity_door.oidc.Refusal.Provider(e.says) }
+    if status != 200 {
+        fail fragment.identity_door.oidc.Refusal.Provider("$what answered $status")
+    }
+    body
+}
+
+/// The provider's metadata, checked (`Provider::from_fields`).
+pub fn ProviderClient.provider(me: ProviderClient) -> fragment.identity_door.oidc.Provider needs { task.All } fails { fragment.identity_door.oidc.Refusal } {
+    let kept = me.cache.with({ mut c => c.provider.clone() })
+    if kept is .Some((p, at)) {
+        if clock.now().saturating_sub(at) < METADATA_TTL {
+            return p.clone()
+        }
+    }
+    let issuer = me.settings.issuer
+    let body = me.get_json(fragment.identity_door.oidc.discovery_url(issuer), "its metadata")?
+    let doc = js.parse_bytes(body) catch { e => fail fragment.identity_door.oidc.Refusal.Provider("its metadata is not a JSON object: ${js.says(e)}") }
+    if !doc.is_object() {
+        fail fragment.identity_door.oidc.Refusal.Provider("its metadata is not a JSON object: invalid type")
+    }
+    let provider = fragment.identity_door.oidc.Provider.from_fields(issuer, fragment.identity_door.jws.fields_of(doc, fragment.identity_door.oidc.DISCOVERY_FIELDS)) catch { e => fail fragment.identity_door.oidc.Refusal.Provider("$e") }
+    let now = clock.now()
+    me.cache.with({ mut c => c.provider = .Some((provider.clone(), now)) })
+    provider
+}
+
+priv fn ProviderClient.fetch_jwks(me: ProviderClient, provider: fragment.identity_door.oidc.Provider) -> fragment.identity_door.jws.Jwks needs { task.All } fails { fragment.identity_door.oidc.Refusal } {
+    let body = me.get_json(provider.jwks_uri, "its JWKS")?
+    let jwks = fragment.identity_door.jws.Jwks.parse(body) catch { e => fail fragment.identity_door.oidc.Refusal.Provider(e.says) }
+    let now = clock.now()
+    me.cache.with({ mut c => c.jwks = .Some((jwks.clone(), now)) })
+    jwks
+}
+
+/// The provider's keys for a token signed by `kid`: those kept, or
+/// fetched again when they are old, or lack `kid` and the last such
+/// fetch was `JWKS_REFETCH_MIN` ago or more.
+priv fn ProviderClient.jwks_for(me: ProviderClient, provider: fragment.identity_door.oidc.Provider, kid: Option<str>) -> fragment.identity_door.jws.Jwks needs { task.All } fails { fragment.identity_door.oidc.Refusal } {
+    let now = clock.now()
+    let .Some((kept, at)) = me.cache.with({ mut c => c.jwks.clone() }) else { return me.fetch_jwks(provider)? }
+    if now.saturating_sub(at) >= METADATA_TTL {
+        return me.fetch_jwks(provider)?
+    }
+    let lacks = kid is .Some(k) && !kept.holds(k)
+    if !lacks {
+        return kept
+    }
+    // one caller of several takes the turn
+    let may = me.cache.with({ mut c =>
+        let may = match c.refetched { .None => true, .Some(at) => now.saturating_sub(at) >= JWKS_REFETCH_MIN }
+        if may {
+            c.refetched = .Some(now)
+        }
+        may
+    })
+    if may { me.fetch_jwks(provider)? } else { kept }
+}
+
+/// The provider's `code`, redeemed for this sign-in (its `secrets`,
+/// sent to `redirect_uri`): the id_token it answers, its signature and
+/// claims verified.
+pub fn ProviderClient.redeem(me: ProviderClient, code: str, redirect_uri: str, secrets: fragment.identity_door.oidc.SignInSecrets, now_s: i64) -> fragment.identity_door.oidc.Verified needs { task.All } fails { fragment.identity_door.oidc.Refusal } {
+    let provider = me.provider()?
+    let auth = provider.client_auth(me.settings.auth) catch { e => fail fragment.identity_door.oidc.Refusal.Provider("$e") }
+    let req = fragment.identity_door.oidc.token_request(auth, me.settings.client_id, me.secret, code, redirect_uri, secrets.verifier)
+    let request = http.ask("POST", provider.token_endpoint).header("content-type", "application/x-www-form-urlencoded").header("accept", "application/json").with(std.bytes.of_str(req.body))
+    if req.authorization is .Some(authorization) {
+        request = request.header("authorization", authorization)
+    }
+    let (status, body) = me.send(request, "its token endpoint") catch { e => fail fragment.identity_door.oidc.Refusal.Provider(e.says) }
+    let answer = js.parse_bytes(body) catch { _ => std.json.Value.Null }
+    if status != 200 {
+        fail fragment.identity_door.oidc.Refusal.Code(fragment.identity_door.oidc.OidcError.Refused { status, error: said(answer, "error"), description: said(answer, "error_description") })
+    }
+    let .Some(token) = js.at(answer, "id_token").as_str() else {
+        fail fragment.identity_door.oidc.Refusal.Provider("its token answer has no id_token (is `openid` among the scopes?)")
+    }
+    let header = fragment.identity_door.jws.header_of(token, provider.algs) catch { e => fail fragment.identity_door.oidc.Refusal.IdToken(e) }
+    let jwks = me.jwks_for(provider, header.kid)?
+    let (alg, claims) = fragment.identity_door.jws.verify(token, jwks, provider.algs) catch { e => fail fragment.identity_door.oidc.Refusal.IdToken(e) }
+    let claims = fragment.identity_door.oidc.claims_of(alg, fragment.identity_door.jws.fields_of(claims, fragment.identity_door.oidc.claim_names(me.settings)), provider.algs) catch { e => fail fragment.identity_door.oidc.Refusal.IdToken(e) }
+    fragment.identity_door.oidc.verified(claims, fragment.identity_door.oidc.Expect { settings: me.settings.clone(), nonce: secrets.nonce.clone(), now_s }) catch { e => fail fragment.identity_door.oidc.Refusal.IdToken(e) }
+}
+
+/// The provider's word for `k`, cut short; empty when it gives none.
+priv fn said(answer: std.json.Value, k: str) -> str {
+    match js.at(answer, k).as_str() {
+        .Some(s) => fragment.identity_door.oidc.cut(s),
+        .None => "",
+    }
+}

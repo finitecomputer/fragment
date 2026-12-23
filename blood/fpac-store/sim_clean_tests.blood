@@ -1,0 +1,350 @@
+/// The simulator's compactions, a cache with no room, and a key that is
+/// not the disk's.
+namespace fpac_store.sim
+
+/// A disk with garbage: 400 extents written in four cuts, then 90% of them
+/// written again, so the first segments are mostly dead; slept. Answers
+/// the model after the sleep.
+pub fn disk_with_garbage(mut w: World) -> sorted.Map<u64, Vec<u8>> fails { Crash, fpac_store.StoreError } {
+    let life = open(mut w, 1, sorted.Map.new(), u64.MAX)
+    life.post_head(mut w)?
+    for round in 0..2 {
+        for e in 0..400 {
+            if round == 1 && e % 10 == 9 {
+                continue
+            }
+            let b = content(1000 * round + e)
+            life.store.write(mut w.remote, mut life.cache, e, 0, b)?
+            let _ = life.model.live.insert(e, b)
+            if e % 100 == 99 {
+                life.flush()?
+                life.land_all(mut w, mut Rng { v: 8 })?
+            }
+        }
+    }
+    life.sleep(mut w, mut Rng { v: 8 })?
+    life.model.after_crash(w.remote)
+}
+
+pub fn segment_sizes(remote: SimRemote) -> sorted.Map<fpac_format.SegId, u64> {
+    let out: sorted.Map<fpac_format.SegId, u64> = sorted.Map.new()
+    for (n, b) in remote.objects.entries_view() {
+        let of_life = (try std.text.strip_prefix(n, "e")).ok() ?? continue
+        let (e, rest) = base.split_once(of_life, "/") ?? continue
+        let epoch = nums.read_u64(e) ?? continue
+        let q = (try std.text.strip_prefix(rest, "s")).ok() ?? continue
+        let _ = out.insert(fpac_format.SegId { epoch, seq: nums.read_u64(q) ?? continue }, b.len())
+    }
+    out
+}
+
+// Goal: compaction moves the live extents of mostly dead segments into new
+// ones and keeps every byte: the next life reads what the model says, the
+// live list is shorter, and a delete pass planned from the kept
+// checkpoints removes the dead segments and leaves a disk that still opens
+// and reads every extent; each segment it moves is read in one ranged get
+// (40 gets for 4 segments when it read run by run). Method: a disk with
+// garbage, a tenth live and scattered, compacted by a life of the
+// platform's, then a delete pass, each followed by a life that reads all
+// 400 extents.
+test "compaction keeps every byte and lets the dead go" {
+    compacted_and_cleaned(17, .None)?
+}
+
+// Goal: a sealed disk is compacted by a cleaner life that holds its key,
+// as a plain one is (every byte kept, the dead let go, one ranged get per
+// segment), and a cleaner without the key is refused at its open, before
+// it posts anything. Method: the same run as the plain one, sealed, after
+// a compaction without the key.
+test "a sealed disk is compacted by a life with its key" {
+    compacted_and_cleaned(20, .Some(fpac_format.seal.Sealer.new([9u8; 32], "sim")))?
+}
+
+/// A disk with garbage, compacted by a life of the platform's, then a
+/// delete pass, each followed by a life that reads all 400 extents.
+pub fn compacted_and_cleaned(seed: u64, seal: Option<fpac_format.seal.Sealer>) fails { Crash, fpac_store.StoreError } {
+    let w = World.new(SimRemote.new(seed, CALM))
+    w.remote.seal = seal.clone()
+    let exp = disk_with_garbage(mut w)?
+    let sizes = segment_sizes(w.remote)
+    if seal.is_some() {
+        w.platform.running = 2
+        let head = w.platform.head
+        let without = fpac_store.OpenInfo { epoch: 2, volume_bytes: VOLUME, head, seal: .None }
+        let platform = w.platform.clone()
+        let r = try fpac_store.clean.compact(mut w.remote, without, sizes, fpac_store.clean.COMPACT_BYTES_MAX, { h => platform.post(h) })
+        w.platform = platform.clone()
+        assert r.is_err() // a cleaner without the key
+        assert w.platform.head == head // it posted nothing
+    }
+    w.platform.running = 3
+    let info = fpac_store.OpenInfo { epoch: 3, volume_bytes: VOLUME, head: w.platform.head, seal: seal.clone() }
+    let gate = Stopping { inner: w.remote.clone(), left: u64.MAX, ranged: 0 }
+    let c = fpac_store.clean.compact(mut gate, info, sizes, fpac_store.clean.COMPACT_BYTES_MAX, { h => w.platform.post(h) })?
+    w.remote = gate.inner.clone()
+    assert c.segments_compacted >= 2 && c.extents_moved >= 20 // {c:?}
+    assert c.live_after < c.live_before // {c:?}
+    assert gate.ranged == c.segments_compacted // one ranged get per segment moved: {c:?}
+    w.platform.running = 4
+    let life = open(mut w, 4, exp.clone(), u64.MAX)
+    for e in 0..400 {
+        life.read_check(mut w, e)?
+    }
+    // two more lives write and sleep: the checkpoints that named the dead
+    // segments leave the kept window (KEPT_CHECKPOINTS)
+        for epoch in [4u64, 5] {
+        if epoch == 5 {
+            w.platform.running = 5
+            life = open(mut w, 5, exp.clone(), u64.MAX)
+        }
+        life.post_head(mut w)?
+        let b = content(5000 + epoch)
+        life.store.write(mut w.remote, mut life.cache, 0, 0, b)?
+        let _ = life.model.live.insert(0, b)
+        life.sleep(mut w, mut Rng { v: 8 })?
+        exp = life.model.after_crash(w.remote)
+    }
+    // the delete pass: the stored head, its kept checkpoints (a sealed
+    // disk's are authenticated, read without the key), a day old
+    let head = base.must(w.platform.head, "a head")
+    let names = w.remote.objects.keys()
+    let kept: Vec<fpac_format.Checkpoint> = []
+    for (e, q) in fpac_store.clean.kept_checkpoints(head, names) {
+        kept.push(fpac_store.clean.read_checkpoint(object(w.remote, fpac_format.checkpoint_name(e, q)))?)
+    }
+    let day = fpac_store.clean.CLEAN_AGE_MS_MIN
+    let listing: Vec<(str, u64)> = seq.map(names, { n => (n.clone(), day) })
+    let gone = fpac_format.plan_deletes(kept, head.epoch, listing, day)
+    assert gone.any({ n => n.starts_with("e1/s") }) // the dead segments go: {gone:?}
+    for n in gone {
+        let _ = w.remote.objects.remove(n)
+    }
+    w.platform.running = 6
+    let life = open(mut w, 6, exp, u64.MAX)
+    for e in 0..400 {
+        life.read_check(mut w, e)?
+    }
+}
+
+/// A cache whose disk has no room left: a write that takes new room (an
+/// extent it does not hold, a copy kept apart) fails as a full disk does.
+/// On a copy-on-write disk (`cow`), an overwrite in place needs room too.
+pub struct NoRoom {
+    pub inner: fpac_store.MemCache,
+    pub shadows_fit: bool,
+    pub cow: bool,
+}
+
+pub fn full() -> fpac_store.CacheError {
+    fpac_store.CacheError { says: "no storage space", storage_full: true }
+}
+
+impl fpac_store.CacheGate for NoRoom {
+    fn read(mut me: NoRoom, extent: u64, mut buf: [u8]) fails { fpac_store.CacheError } {
+        me.inner.read(extent, mut buf)?
+    }
+    fn write(mut me: NoRoom, extent: u64, bytes: [u8]) fails { fpac_store.CacheError } {
+        if me.cow || !me.inner.extents.contains(extent) {
+            fail full()
+        }
+        me.inner.write(extent, bytes)?
+    }
+    fn punch(mut me: NoRoom, extent: u64) fails { fpac_store.CacheError } {
+        me.inner.punch(extent)?
+    }
+    fn shadow_save(mut me: NoRoom, extent: u64, seq: u64) fails { fpac_store.CacheError } {
+        if !me.shadows_fit {
+            fail full()
+        }
+        me.inner.shadow_save(extent, seq)?
+    }
+    fn shadow_take(mut me: NoRoom, extent: u64, seq: u64, mut buf: [u8]) fails { fpac_store.CacheError } {
+        me.inner.shadow_take(extent, seq, mut buf)?
+    }
+}
+
+// Goal: a write the cache's disk has no room for fails typed (NoSpace,
+// which the daemon answers ENOSPC, not EIO), changes nothing, and loses
+// nothing written before: everything written reads back while the disk is
+// full, the same write lands once room comes back, and the next life reads
+// it all. Method: a life writes 50 extents and cuts them (frozen, not yet
+// built); with no room, a write to a new extent, to a frozen one whose copy
+// cannot be kept apart, and to a frozen one on a copy-on-write disk (its
+// copy kept apart, the overwrite refused) each fail NoSpace; every extent
+// reads back; room returns, the last write is made again; a sleep; the
+// next life reads every extent.
+test "a write with no room fails typed and loses nothing" {
+    let w = World.new(SimRemote.new(21, CALM))
+    let life = open(mut w, 1, sorted.Map.new(), u64.MAX)
+    life.post_head(mut w)?
+    for e in 0..50 {
+        let b = content(e)
+        life.store.write(mut w.remote, mut life.cache, e, 0, b)?
+        let _ = life.model.live.insert(e, b)
+    }
+    life.flush()?
+    let cache = NoRoom { inner: life.cache.clone(), shadows_fit: false, cow: false }
+    for (e, shadows_fit, cow) in [(100u64, false, false), (7, false, false), (8, true, true)] {
+        cache.shadows_fit = shadows_fit
+        cache.cow = cow
+        let r = try life.store.write(mut w.remote, mut cache, e, 0, content(1000 + e))
+        assert (r is .Err(.NoSpace(_))) // extent {e}: {r:?}
+    }
+    let buf = Vec.zeroed_u8(EXT)
+    for e in 0..50 {
+        life.store.read(mut w.remote, mut cache, e, mut buf)?
+        assert buf == life.model.get(e) // extent {e} as acknowledged, while the disk is full
+    }
+    life.store.read(mut w.remote, mut cache, 100, mut buf)?
+    assert buf[..].all({ b => b == 0 }) // the refused write changed nothing
+    // room again: the write to the frozen extent whose copy was kept apart
+    // is made again (its copy is the cut's still)
+    life.cache = cache.inner.clone()
+    let b = content(1008)
+    life.store.write(mut w.remote, mut life.cache, 8, 0, b)?
+    let _ = life.model.live.insert(8, b)
+    life.sleep(mut w, mut Rng { v: 9 })?
+    let exp = life.model.after_crash(w.remote)
+    w.platform.running = 2
+    let life = open(mut w, 2, exp, u64.MAX)
+    for e in 0..50 {
+        life.read_check(mut w, e)?
+    }
+    life.read_check(mut w, 100)?
+}
+
+// Goal: while the cache's disk is full, a read of an extent the cache
+// does not hold is answered (fetched, not kept), so reads go on; once
+// there is room, a read keeps what it fetched again. Method: a disk
+// written and slept; the next life, its cache with no room, reads every
+// extent twice (right bytes, nothing kept, fetched both times), then with
+// room once more.
+test "reads go on while the disk is full" {
+    let w = World.new(SimRemote.new(22, CALM))
+    let life = open(mut w, 1, sorted.Map.new(), u64.MAX)
+    life.post_head(mut w)?
+    for e in 0..40 {
+        let b = content(e)
+        life.store.write(mut w.remote, mut life.cache, e, 0, b)?
+        let _ = life.model.live.insert(e, b)
+    }
+    life.sleep(mut w, mut Rng { v: 10 })?
+    let exp = life.model.after_crash(w.remote)
+    w.platform.running = 2
+    let life = open(mut w, 2, exp, u64.MAX)
+    let cache = NoRoom { inner: life.cache.clone(), shadows_fit: false, cow: false }
+    let held = cache.inner.extents.len()
+    let buf = Vec.zeroed_u8(EXT)
+    for round in 0..2 {
+        let gets = w.remote.gets
+        for e in 0..40 {
+            life.store.read(mut w.remote, mut cache, e, mut buf) catch { err => base.broken<()>("round $round, extent $e: $err") }
+            assert buf == content(e) // round {round}, extent {e}
+        }
+        assert w.remote.gets > gets // round {round}: fetched from the store
+        assert cache.inner.extents.len() == held // round {round}: nothing kept with no room
+    }
+    life.cache = cache.inner.clone()
+    for e in 0..40 {
+        life.read_check(mut w, e)?
+    }
+    assert life.cache.extents.len() > held // with room, what is fetched is kept
+}
+
+/// A gate that stops answering after `left` calls: the cleaner's crash.
+pub struct Stopping {
+    pub inner: SimRemote,
+    pub left: u64,
+    /// Ranged gets made.
+    pub ranged: u64,
+}
+
+pub fn Stopping.take(mut me: Stopping) fails { fpac_remote.RemoteError } {
+    if me.left == 0 {
+        fail fpac_remote.RemoteError.Unavailable("sim: the cleaner stopped")
+    }
+    me.left -= 1
+}
+
+impl fpac_store.RemoteGate for Stopping {
+    fn get_range(mut me: Stopping, name: str, offset: u64, mut buf: [u8]) -> Option<u64> fails { fpac_remote.RemoteError } {
+        me.take()?
+        me.ranged += 1
+        me.inner.get_range(name, offset, mut buf)?
+    }
+    fn get(mut me: Stopping, name: str, sink: ([u8]) -> ()) -> Option<u64> fails { fpac_remote.RemoteError } {
+        me.take()?
+        me.inner.get(name, { b => sink(b) })?
+    }
+    fn put(mut me: Stopping, name: str, body: [u8]) -> fpac_remote.Put fails { fpac_remote.RemoteError } {
+        me.take()?
+        me.inner.put(name, body)?
+    }
+}
+
+// Goal: a cleaner stopped anywhere leaves a disk that opens to every byte
+// it held: each of its cuts is whole, and its head moves by the platform's
+// rules. Method: the same compaction stopped after each of its remote
+// calls in turn; after each, a life that reads all 400 extents.
+@timeout(ms: 600000)
+test "a cleaner stopped anywhere leaves a disk that opens" {
+    // how many calls a whole compaction makes
+    let calls = {
+        let w = World.new(SimRemote.new(18, CALM))
+
+        let _ = disk_with_garbage(mut w)?
+        let sizes = segment_sizes(w.remote)
+        w.platform.running = 2
+        let info = fpac_store.OpenInfo { epoch: 2, volume_bytes: VOLUME, head: w.platform.head, seal: .None }
+        let gate = Stopping { inner: w.remote.clone(), left: u64.MAX, ranged: 0 }
+        let _ = fpac_store.clean.compact(mut gate, info, sizes, fpac_store.clean.COMPACT_BYTES_MAX, { h => w.platform.post(h) })?
+        w.remote = gate.inner.clone()
+        u64.MAX - gate.left
+    }
+    assert calls > 5 // a compaction of several calls: {calls}
+    let stop = 0u64
+    while stop < calls {
+        let w = World.new(SimRemote.new(18, CALM))
+        let exp = disk_with_garbage(mut w)?
+        let sizes = segment_sizes(w.remote)
+        w.platform.running = 2
+        let info = fpac_store.OpenInfo { epoch: 2, volume_bytes: VOLUME, head: w.platform.head, seal: .None }
+        let gate = Stopping { inner: w.remote.clone(), left: stop, ranged: 0 }
+        let r = try fpac_store.clean.compact(mut gate, info, sizes, fpac_store.clean.COMPACT_BYTES_MAX, { h => w.platform.post(h) })
+        w.remote = gate.inner.clone()
+        assert r.is_err() // stopped after {stop} of {calls} calls
+        w.platform.running = 3
+        let life = open(mut w, 3, exp, u64.MAX)
+        for e in 0..400 {
+            life.read_check(mut w, e)?
+        }
+        stop += std.num.max(calls / 60, 1)
+    }
+}
+
+// Goal: a sealed disk opens only with its key: another key, another
+// disk's name, or no key at all is refused at the open, before any read.
+// Method: a sealed life that writes and sleeps; three opens of it.
+test "a sealed disk opens only with its key" {
+    let w = World.new(SimRemote.new(14, CALM))
+    w.remote.seal = .Some(fpac_format.seal.Sealer.new([1u8; 32], "sim"))
+    let life = open(mut w, 1, sorted.Map.new(), u64.MAX)
+    life.post_head(mut w)?
+    for e in [0u64, 4096] {
+        let b = content(600 + e)
+        life.store.write(mut w.remote, mut life.cache, e, 0, b)?
+        let _ = life.model.live.insert(e, b)
+    }
+    life.sleep(mut w, mut Rng { v: 5 })?
+    // segments and pages hidden; a checkpoint readable (what it names is
+    // the cleaner's to read) and authenticated
+    assert seq.keep(w.remote.objects.entries_view(), { x => !x.0.contains("/c") }).all({ x => !seq.windows(x.1, 8).any({ w => w[..] == b"FPACMAP1" || w[..] == b"FPACSEG1" }) }) // no segment or page in the clear
+    let cr = checkpoint_of(w)
+    let ck = object(w.remote, fpac_format.checkpoint_name(cr.epoch, cr.seq))
+    assert (try fpac_format.decode_checkpoint_unverified(ck)).is_ok() // the cleaner reads a sealed disk's checkpoint
+    let keys: Vec<Option<fpac_format.seal.Sealer>> = [.Some(fpac_format.seal.Sealer.new([2u8; 32], "sim")), .Some(fpac_format.seal.Sealer.new([1u8; 32], "other")), .None]
+    for seal in keys { // another key, another disk, no key
+        let info = fpac_store.OpenInfo { epoch: 2, volume_bytes: VOLUME, head: w.platform.head, seal: seal }
+        assert (try fpac_store.Store.open(mut w.remote, info)) is .Err(.Corrupt(_)) // each is refused
+    }
+}

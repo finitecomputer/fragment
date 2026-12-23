@@ -1,0 +1,589 @@
+/// The Registry's object (registry/object.rs): its part of orgs.rs, moved
+/// as it was, so the object can build into a Wasm module of its own
+/// (FIN-983, decision 72).
+namespace fragment.cell.registry.object.orgs
+
+/// `org_members`, read whole.
+@derive(std.Json, shape.Serde)
+pub struct MemberRow {
+    pub id: str,
+    pub org: str,
+    pub person: Option<str>,
+    pub email: str,
+    pub admin: i64,
+    pub seat: Option<str>,
+    pub comped: i64,
+    pub sleeps: i64,
+    pub added_at: i64,
+}
+
+pub const MEMBER_COLUMNS: str = "m.id, m.org, m.person, m.email, m.admin, m.seat, m.comped, m.sleeps, m.added_at"
+
+/// Whether this row makes its person an admin of `org`, when one is
+/// named (`permit::org_admin`, the one billing-admin test).
+pub fn MemberRow.admins(me: MemberRow, org: Option<str>) -> bool {
+    fragment.core.permit.org_admin(me.admin != 0, me.org, org)
+}
+
+pub fn MemberRow.seat(me: MemberRow) -> Option<fragment.proto.org.SeatKind> fails { fragment.cell.error.CellError } {
+    me.seat.clone().map({ move s => fragment.proto.org.SeatKind.parse(s) ?? fail fragment.cell.error.CellError.host("org_members.seat of ${me.id} is ${base.quoted(s)}") })
+}
+
+pub fn MemberRow.wire(me: MemberRow, email: Option<str>) -> fragment.proto.org.OrgMember fails { fragment.cell.error.CellError } {
+    fragment.proto.org.OrgMember {
+        id: me.id.clone(),
+        person: me.person.clone(),
+        email: email.clone() ?? me.email.clone(),
+        admin: me.admin != 0,
+        seat: me.seat()?,
+        comped: me.comped != 0,
+        added_at: me.added_at,
+    }
+}
+
+@derive(std.Json, shape.Serde)
+pub struct OrgRow {
+    pub id: str,
+    pub name: str,
+    pub created_at: i64,
+    pub status: Option<str>,
+}
+
+pub fn OrgRow.status(me: OrgRow) -> Option<fragment.core.org.Status> fails { fragment.cell.error.CellError } {
+    me.status.clone().map({ move s => fragment.core.org.Status.parse(s) ?? fail fragment.cell.error.CellError.host("orgs.status of ${me.id} is ${base.quoted(s)}") })
+}
+
+pub fn OrgRow.reference(me: OrgRow) -> fragment.proto.org.OrgRef {
+    fragment.proto.org.OrgRef { id: me.id.clone(), name: me.name.clone() }
+}
+
+@derive(std.Json, shape.Serde)
+priv struct SyncRow {
+    priv person: str,
+    priv since: i64,
+    priv tries: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct DueRow {
+    priv due: Option<i64>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct SeqRow {
+    priv seq: i64,
+}
+
+/// Who ends a comp whose end came (`comps_alarm`): the registry itself.
+priv const COMP_ENDS: str = "until"
+
+pub fn fresh_id(prefix: str) -> str needs { worker.Host } {
+    "$prefix${std.enc.hex_str(fragment.cell.js.random_bytes(8))}"
+}
+
+pub fn not_found(m: str) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, m)
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.member_of(me: fragment.cell.registry.object.RegistryCell, person: str) -> Option<MemberRow> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.row("SELECT $MEMBER_COLUMNS FROM org_members m WHERE m.person = ?", [person.bound()])?
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.member(me: fragment.cell.registry.object.RegistryCell, id: str) -> MemberRow needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.org.valid_member_id(id) {
+        fail not_found("no seat $id").because(fragment.proto.Reason.Gone)
+    }
+    (me.row<MemberRow>("SELECT $MEMBER_COLUMNS FROM org_members m WHERE m.id = ?", [id.bound()])? ?? fail not_found("no seat $id").because(fragment.proto.Reason.Gone))
+}
+
+/// When an org's trial ends (seconds), as its subscription says.
+priv fn fragment.cell.registry.object.RegistryCell.trial_end_of(me: fragment.cell.registry.object.RegistryCell, org: str) -> Option<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.row<TrialEndOfRow>("SELECT trial_end FROM orgs WHERE id = ?", [org.bound()])?.and_then({ move r => r.trial_end })
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.org_row(me: fragment.cell.registry.object.RegistryCell, id: str) -> Option<OrgRow> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.row<OrgRow>("SELECT id, name, created_at, status FROM orgs WHERE id = ?", [id.bound()])?
+}
+
+/// The org a row names: missing, the rows contradict each other.
+pub fn fragment.cell.registry.object.RegistryCell.stored_org(me: fragment.cell.registry.object.RegistryCell, id: str) -> OrgRow needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (me.org_row(id)? ?? fail fragment.cell.error.CellError.host("org_members names a missing org $id"))
+}
+
+/// Queues `person`'s plan to be pushed (again), in the caller's turn.
+pub fn fragment.cell.registry.object.RegistryCell.queue_sync(me: fragment.cell.registry.object.RegistryCell, person: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    me.exec(
+        "INSERT INTO plan_syncs (person, since, due, tries) VALUES (?, ?, ?, 0)
+         ON CONFLICT (person) DO UPDATE SET since = excluded.since, due = excluded.due, tries = 0",
+        [person.bound(), now.clone(), now],
+    )?
+    // their seat changed: what the registry tells them of it may have,
+    // though their ledger's standing has not (a lapsed seat removed)
+    me.tell_after(["$person"])
+
+}
+
+/// Arms the alarm for the earliest queued push, unless it is armed
+/// sooner already. After the turn that queued it: a failure here
+/// leaves the push queued for the alarm's next run.
+pub fn fragment.cell.registry.object.RegistryCell.arm_syncs(me: fragment.cell.registry.object.RegistryCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let due = me.row<DueRow>("SELECT MIN(due) AS due FROM plan_syncs", [])?.and_then({ move r => r.due })
+    match due {
+        .Some(due) => me.arm_at(due)?,
+        .None => {},
+    }
+}
+
+/// Arms the alarm for `due`, unless it is armed sooner already.
+pub fn fragment.cell.registry.object.RegistryCell.arm_at(me: fragment.cell.registry.object.RegistryCell, due: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let storage = me.state.storage()
+    match storage.get_alarm() catch { e => fail e.cell() } {
+        .Some(armed) if armed <= due => {},
+        _ => storage.set_alarm(fragment.cell.registry.object.signin.alarm_at(due)) catch { e => fail e.cell() },
+    }
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.check_seats_room(me: fragment.cell.registry.object.RegistryCell, org: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.count("SELECT COUNT(*) AS n FROM org_members WHERE org = ? AND seat IS NOT NULL", [org.bound()])? >= fragment.core.org.SEATS_PER_ORG_MAX {
+        fail fragment.cell.error.CellError.invalid("an org holds at most ${fragment.core.org.SEATS_PER_ORG_MAX} seats").because(fragment.proto.Reason.OrgFull)
+    }
+
+}
+
+/// A new org, `id` (a Checkout's carries the one its session named;
+/// a comp's is new). Only a Checkout paid (billing.rs) and an
+/// operator's comp make one.
+pub fn fragment.cell.registry.object.RegistryCell.new_org(me: fragment.cell.registry.object.RegistryCell, id: str, name: str, by: str) -> OrgRow needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert fragment.core.org.valid_org_id(id) // an org's id is org- and 16 hex
+    let name = (fragment.core.org.org_name(name) ?? fail fragment.cell.error.CellError.invalid("an org's name is 1-320 bytes, no control characters"))
+    let row = OrgRow { id: "$id", name, created_at: fragment.cell.js.now_ms(), status: .None }
+    me.seat_exec(
+        id,
+        "INSERT INTO orgs (id, name, created_at, created_by, status) VALUES (?, ?, ?, ?, NULL)",
+        [row.id.bound(), row.name.bound(), .Integer(row.created_at), by.bound()],
+    )?
+    row
+}
+
+/// An operator's comp: in `org` when named, else in the org the email's
+/// person is in, else in a new org of one, named by the email, whose
+/// seat's holder is its admin. A person's is theirs at once (operators
+/// are trusted: `Yes::Comped`); an email no one signs in with yet is
+/// offered it, theirs once they accept it, and so is someone in another
+/// org than the one named: they move by their own yes (FIN-562). A
+/// person who holds a seat already is refused, unless it is this same
+/// comp (a replay answers it again).
+priv fn fragment.cell.registry.object.RegistryCell.comp_seat(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.orgs.CompSeatCall) -> fragment.proto.org.Comped needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Staff, b.by)?
+    let email = (fragment.cell.registry.object.signin.email_of(b.comp.email) ?? fail fragment.cell.error.CellError.invalid("${base.quoted(b.comp.email)} is not an email"))
+    let kind = b.comp.kind
+    let named = match b.comp.org {
+        .Some(id) if fragment.core.org.valid_org_id(id) => Option.Some((me.org_row(id)? ?? fail not_found("no org $id"))),
+        .Some(id) => fail not_found("no org $id"),
+        .None => Option<OrgRow>.None,
+    }
+    let person = me.person_by_email(email)?
+    // in another org than the one named: offered its seat, as anyone
+    // with no person yet is, and in it only once they accept it
+    let elsewhere = false
+    if person is .Some(p) {
+        me.not_wiping_id(p)?
+        // in an org already (by their own yes): the comp is in theirs
+        if me.member_of(p)? is .Some(m) {
+            match named {
+                .Some(o) if o.id != m.org => elsewhere = true,
+                _ => return { let c = me.comp_member(b.by, m, kind, email)?; me.ending(c, b.comp.until_ms)? },
+            }
+        }
+    }
+    // an offer waiting on the email: in the org named, or the org a comp
+    // made for it (named by it, its admin's place, the org's first row
+    // in the org's order: others may be comped into it since). Never
+    // another org's offer: that waits on their own yes, and a comp
+    // named no org (the move's) makes their own
+    let waiting = match named {
+        .Some(o) => me.offer_in(o.id, email)?,
+        .None => me.row<MemberRow>(
+            "SELECT $MEMBER_COLUMNS FROM org_members m JOIN orgs g ON g.id = m.org AND g.name = m.email
+                 WHERE m.person IS NULL AND m.email = ? AND m.seat IS NOT NULL AND m.comped = 1 AND m.admin = 1
+                 AND NOT EXISTS (SELECT 1 FROM org_members o WHERE o.org = m.org AND (o.added_at < m.added_at OR (o.added_at = m.added_at AND o.id < m.id)))
+                 ORDER BY m.added_at LIMIT 1",
+            [email.bound()],
+        )?,
+    }
+    let (offer, created) = match waiting {
+        .Some(w) => match w.seat()? {
+            .Some(k) if w.comped != 0 && k == kind => (w, false),
+            .Some(_) => fail fragment.cell.registry.object.conflict("$email is offered a seat there already: it accepts or declines it first"),
+            .None => {
+                // an admin's place offered: the comped seat joins it
+                me.check_seats_room(w.org)?
+                me.seat_exec(w.org, "UPDATE org_members SET seat = ?, comped = 1 WHERE id = ?", [kind.as_str().bound(), w.id.bound()])?
+                me.log_admin(b.by, "comp", w.id, "${kind.as_str()} seat for $email in ${me.stored_org(w.org)?.name}")?
+                (me.member(w.id)?, true)
+            }
+        },
+        .None => {
+            if person.is_none() || elsewhere {
+                me.check_offer_room(email)?
+            }
+            let (org_row, admin) = match named {
+                .Some(o) => (o, false),
+                .None => (me.new_org(fresh_id("org-"), email, b.by)?, true),
+            }
+            me.check_seats_room(org_row.id)?
+            let o = me.insert_offer(org_row.id, email, admin, .Some(kind), true, b.by)?
+            me.log_admin(b.by, "comp", o.id, "${kind.as_str()} seat for $email in ${org_row.name}")?
+            (o, true)
+        }
+    }
+    let seat = match person {
+        .Some(p) if !elsewhere => me.enroll(offer, fragment.cell.registry.object.offers.Yes.Comped(p))?,
+        _ => offer,
+    }
+    assert !elsewhere || seat.person.is_none() // someone in another org is offered the comp, never moved by it
+    let org_row = me.stored_org(seat.org)?
+    me.ending(fragment.proto.org.Comped { seat: seat.wire(.None)?, org: org_row.reference(), created, mailed: false }, b.comp.until_ms)?
+}
+
+/// A new comp's end, when its comp names one (`CompSeat.until_ms`): a
+/// comp held already keeps its own.
+priv fn fragment.cell.registry.object.RegistryCell.ending(me: fragment.cell.registry.object.RegistryCell, c: fragment.proto.org.Comped, until_ms: Option<i64>) -> fragment.proto.org.Comped needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if c.created && until_ms is .Some(at) {
+        me.seat_exec(c.org.id, "UPDATE org_members SET until_ms = ? WHERE id = ?", [.Integer(at), c.seat.id.bound()])?
+    }
+    c.clone()
+}
+
+/// Comps whose end came (`until_ms`), ended as an operator's end is, a
+/// batch a pass; then the alarm armed for what that queued, and for
+/// the next end.
+pub fn fragment.cell.registry.object.RegistryCell.comps_alarm(me: fragment.cell.registry.object.RegistryCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let due = me.rows<fragment.cell.registry.object.IdRow>(
+        "SELECT id FROM org_members WHERE until_ms IS NOT NULL AND until_ms <= ? AND comped = 1 ORDER BY until_ms LIMIT ?",
+        [.Integer(fragment.cell.js.now_ms()), .Integer(fragment.core.org.SYNC_BATCH.to_i64())],
+    )?
+    for r in due {
+        me.seats_changed({ => try me.end_comp(fragment.cell.registry.orgs.EndComp { by: COMP_ENDS.clone(), seat: r.id.clone() }) })?
+    }
+    me.arm_syncs()?
+    me.arm_quantities()?
+    me.arm_comps()?
+}
+
+/// The alarm for the next comp's end, if any.
+pub fn fragment.cell.registry.object.RegistryCell.arm_comps(me: fragment.cell.registry.object.RegistryCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let due = me.row<DueRow>("SELECT MIN(until_ms) AS due FROM org_members WHERE until_ms IS NOT NULL AND comped = 1", [])?.and_then({ move r => r.due })
+    match due {
+        .Some(due) => me.arm_at(due)?,
+        .None => {},
+    }
+}
+
+/// An operator's comp for a member of an org (theirs, by their yes):
+/// the same comp again is answered again; a seat of another kind, or a
+/// paid one, is refused; an admin without a seat takes it.
+priv fn fragment.cell.registry.object.RegistryCell.comp_member(me: fragment.cell.registry.object.RegistryCell, by: str, m: MemberRow, kind: fragment.proto.org.SeatKind, email: str) -> fragment.proto.org.Comped needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let person = (m.person.clone() ?? fail fragment.cell.error.CellError.host("${m.id} is an offer, not a member"))
+    let org_row = me.stored_org(m.org)?
+    match m.seat()? {
+        .Some(k) if m.comped != 0 && k == kind => fragment.proto.org.Comped { seat: m.wire(.None)?, org: org_row.reference(), created: false, mailed: false },
+        .Some(_) => fail fragment.cell.registry.object.conflict("$email holds a seat already: change its kind, or end it first").because(fragment.proto.Reason.HoldsSeat),
+        .None => {
+            me.check_seats_room(m.org)?
+            me.seat_exec(m.org, "UPDATE org_members SET seat = ?, comped = 1 WHERE id = ?", [kind.as_str().bound(), m.id.bound()])?
+            me.queue_sync(person)?
+            me.log_admin(by, "comp", m.id, "${kind.as_str()} seat for $email in ${org_row.name}")?
+            fragment.proto.org.Comped { seat: me.member(m.id)?.wire(.None)?, org: org_row.reference(), created: true, mailed: false }
+        }
+    }
+}
+
+/// A comped seat, by its row's id: refused for a paid one (Stripe's).
+priv fn fragment.cell.registry.object.RegistryCell.comped(me: fragment.cell.registry.object.RegistryCell, id: str) -> (MemberRow, fragment.proto.org.SeatKind) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let m = me.member(id)?
+    match m.seat()? {
+        .Some(k) if m.comped != 0 => (m, k),
+        .Some(_) => fail fragment.cell.error.CellError.invalid("$id is a paid seat: its org's admins change it"),
+        .None => fail not_found("no seat $id"),
+    }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.comp_kind(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.orgs.CompKind) -> fragment.proto.org.OrgMember needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Staff, b.by)?
+    let (m, kind) = me.comped(b.seat)?
+    if kind != b.kind {
+        me.seat_exec(m.org, "UPDATE org_members SET seat = ? WHERE id = ?", [b.kind.as_str().bound(), m.id.bound()])?
+        if m.person is .Some(p) {
+            me.queue_sync(p)?
+        }
+        me.log_admin(b.by, "comp-kind", m.id, "${kind.as_str()} to ${b.kind.as_str()} for ${m.email}")?
+    }
+    me.member(m.id)?.wire(.None)?
+}
+
+/// An admin who holds it keeps their place, seatless; anyone else's
+/// row goes, an offer's whole (an org left with no one ends: seats.rs).
+priv fn fragment.cell.registry.object.RegistryCell.end_comp(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.orgs.EndComp) -> fragment.proto.org.OrgMember needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match b.by {
+        at if at == COMP_ENDS => fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.System, fragment.cell.registry.object.seat_log.SYSTEM)?,
+        by => fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Staff, by)?,
+    }
+    let (m, _) = me.comped(b.seat)?
+    if m.admin != 0 && m.person.is_some() {
+        me.seat_exec(m.org, "UPDATE org_members SET seat = NULL, comped = 0, sleeps = 0, until_ms = NULL WHERE id = ?", [m.id.bound()])?
+    } else {
+        me.seat_exec(m.org, "DELETE FROM org_members WHERE id = ?", [m.id.bound()])?
+    }
+    if m.person is .Some(p) {
+        me.queue_sync(p)?
+    }
+    me.queue_quantities(m.org)?
+    me.log_admin(b.by, "comp-end", m.id, "${(m.seat ?? "?")} seat of ${m.email}")?
+    m.wire(.None)?
+}
+
+/// The person a call names, a person (an agent holds no seat).
+pub fn fragment.cell.registry.object.RegistryCell.person_by(me: fragment.cell.registry.object.RegistryCell, by: fragment.cell.registry.calls.By) -> fragment.proto.Identity needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.by(by)?
+    if who.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "seats are people's: an agent's owner holds one")
+    }
+    who
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.mine(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.orgs.Mine) -> fragment.cell.registry.orgs.Mined needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.person_by(b.by)?
+    fragment.cell.registry.orgs.Mined { mine: me.my_seat(who.id)?, person: who.id }
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.my_seat(me: fragment.cell.registry.object.RegistryCell, person: str) -> fragment.proto.org.MySeat needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let m = me.member_of(person)?
+    let (seat, org_ref, admin) = match m {
+        .None => (Option<fragment.proto.org.SeatView>.None, Option<fragment.proto.org.OrgRef>.None, false),
+        .Some(m) => {
+            let o = me.stored_org(m.org)?
+            let seat = match m.seat()? {
+                .Some(kind) => {
+                    let held = fragment.core.org.Held { kind, comped: m.comped != 0, status: o.status()?, sleeps: m.sleeps != 0 }
+                    let trial_ends = match (held.comped, held.status) {
+                        (false, .Some(.Trialing)) => me.trial_end_of(o.id)?,
+                        _ => Option<i64>.None,
+                    }
+                    Option.Some(fragment.proto.org.SeatView { id: m.id.clone(), org: o.reference(), kind, comped: held.comped, good: held.good(), sleeps: held.sleeps, admin: m.admin != 0, trial_ends })
+                }
+                .None => Option<fragment.proto.org.SeatView>.None,
+            }
+            (seat, Option.Some(o.reference()), m.admin != 0)
+        }
+    }
+    let invoiced = match m {
+        .Some(m) => me.invoiced(m.org)?.is_some(),
+        .None => false,
+    }
+    let pays = match m {
+        .Some(m) => me.payer_of(m.org)? == .Some(person.clone()),
+        .None => false,
+    }
+    // every offer to an email of theirs, an admin's place alone too:
+    // nothing of one is theirs until they accept it
+    fragment.proto.org.MySeat { seat, org: org_ref, admin, pays, offered: me.offers_to(person)?, invoiced }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.sleeps(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.orgs.Sleeps) -> fragment.proto.org.MySeat needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.person_by(b.by)?
+    fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Person, who.id)?
+    let m = (me.member_of(who.id)?.filter({ m => m.seat.is_some() }) ?? fail fragment.cell.error.CellError.invalid("you hold no seat").because(fragment.proto.Reason.NoSeat))
+    if (m.sleeps != 0) != b.sleeps {
+        me.seat_exec(m.org, "UPDATE org_members SET sleeps = ? WHERE id = ?", [.Integer((if b.sleeps { 1 } else { 0 })), m.id.bound()])?
+        me.queue_sync(who.id)?
+    }
+    me.my_seat(who.id)?
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.org_of(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.orgs.OrgOf) -> fragment.proto.org.OrgView needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let org_row = match (b.by, b.org) {
+        // an operator's (the router checked them)
+        (.None, .Some(id)) if fragment.core.org.valid_org_id(id) => (me.org_row(id)? ?? fail not_found("no org $id")),
+        (.None, .Some(id)) => fail not_found("no org $id"),
+        (.None, .None) => fail fragment.cell.error.CellError.invalid("an operator names the org"),
+        (.Some(by), named) => {
+            let who = me.person_by(by)?
+            let m = (me.member_of(who.id)?.filter({ m => m.admins(named) }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only an org's admins see it").because(fragment.proto.Reason.NotAdmin))
+            me.stored_org(m.org)?
+        }
+    }
+    // a held seat shows its holder's latest sign-in's email; bounded: an
+    // org holds at most SEATS_PER_ORG_MAX seats and ADMINS_PER_ORG_MAX admins
+    let rows = me.rows<OrgOfRow>(
+        "SELECT $MEMBER_COLUMNS, (SELECT email FROM subjects WHERE identity = m.person ORDER BY signed_in_at DESC LIMIT 1) AS latest
+             FROM org_members m WHERE m.org = ? ORDER BY m.added_at, m.id",
+        [org_row.id.bound()],
+    )?
+    let members = rows.map({ r => r.m.wire(r.latest)? })
+    let invoiced = me.invoiced(org_row.id)?
+    let payer = me.payer_of(org_row.id)?
+    let trial_end = match org_row.status()? {
+        .Some(.Trialing) => me.trial_end_of(org_row.id)?,
+        _ => Option<i64>.None,
+    }
+    fragment.proto.org.OrgView { id: org_row.id, name: org_row.name, created_at: org_row.created_at, members, payer, invoiced, trial_end }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.sync_seat(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.orgs.SyncSeat) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if (me.member_of(b.person)? is .Some(m) && m.seat.is_some()) {
+        me.queue_sync(b.person)?
+    }
+
+}
+
+/// What `person`'s ledger and computer are told now.
+priv fn fragment.cell.registry.object.RegistryCell.desired_of(me: fragment.cell.registry.object.RegistryCell, person: str) -> fragment.core.org.Desired needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let held = match me.member_of(person)? {
+        .Some(m) => match m.seat()? {
+            .Some(kind) => Option.Some(fragment.core.org.Held { kind, comped: m.comped != 0, status: me.stored_org(m.org)?.status()?, sleeps: m.sleeps != 0 }),
+            .None => Option<fragment.core.org.Held>.None,
+        },
+        .None => Option<fragment.core.org.Held>.None,
+    }
+    fragment.core.org.desired(held)
+}
+
+/// The next place in the ledgers' seat order (`fragment_core::org::next_seq`),
+/// past `past` too (a ledger's that refused ours as stale; 0: none).
+priv fn fragment.cell.registry.object.RegistryCell.take_seq(me: fragment.cell.registry.object.RegistryCell, past: u64) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let last = me.row<SeqRow>("SELECT seq FROM plan_seq WHERE one = 1", [])?.map_or(0, { move r => std.num.max(r.seq, 0).to_u64() })
+    let seq = fragment.core.org.next_seq(fragment.cell.js.now_ms(), std.num.max(last, past))
+    let stored = ints.i64(seq) catch { _ => fail fragment.cell.error.CellError.host("the plans' seq outgrew an i64") }
+    me.exec("INSERT INTO plan_seq (one, seq) VALUES (1, ?) ON CONFLICT (one) DO UPDATE SET seq = excluded.seq", [.Integer(stored)])?
+    seq
+}
+
+/// Tells `person`'s ledger and computer what `d` says. Each command's id
+/// is its push's own, so a ledger keeps each once. A ledger whose seat is
+/// at a later order than `seq` refuses it as stale: the order moves past
+/// the ledger's and the seat is told again, once (a second refusal fails
+/// the push, which the alarm tries again).
+priv fn fragment.cell.registry.object.RegistryCell.push(me: fragment.cell.registry.object.RegistryCell, person: str, d: fragment.core.org.Desired, seq: u64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if d.plan is .Some(plan) {
+        fragment.cell.ledger.ask<fragment.cell.ledger.Done, fragment.proto.ledger.SetPlan>(me.env, person, fragment.proto.ledger.SetPlan { id: "org:$seq:plan", plan }) catch { e => fail fragment.cell.error.CellError.new(e.code, "$person's ledger: ${e.message}") }
+    }
+    match (try fragment.cell.ledger.ask<fragment.cell.ledger.Done, fragment.proto.ledger.SetSeat>(me.env, person, fragment.proto.ledger.SetSeat { id: "org:$seq:seat", seat: d.seat, seq: seq })) {
+        .Err(fragment.cell.ledger.LedgerError { refused: .Some(.StaleSeat { current }), .. }) => {
+            let past = me.take_seq(current)?
+            assert past > current // the seat's next order is past the ledger's
+            worker.console_log(shape.text(js.obj([("plan-sync", shape.of(person)), ("stale", shape.of(seq)), ("ledger", shape.of(current)), ("again", shape.of(past))])))
+            fragment.cell.ledger.ask<fragment.cell.ledger.Done, fragment.proto.ledger.SetSeat>(me.env, person, fragment.proto.ledger.SetSeat { id: "org:$past:seat", seat: d.seat, seq: past }) catch { e => fail fragment.cell.error.CellError.new(e.code, "$person's ledger: ${e.message}") }
+        }
+        .Err(e) => fail fragment.cell.error.CellError.new(e.code, "$person's ledger: ${e.message}"),
+        .Ok(_) => {},
+    }
+    let computer = fragment.core.computer.which.default_computer_of(person)
+    match (try fragment.cell.computer.tell(me.env, computer, fragment.cell.computer.calls.AlwaysOn { on: d.always_on })) {
+        // no computer yet: its making asks for a push, and fails (to be
+        // made again) when it cannot (cell/src/orgs.rs, `computer_made`)
+        .Err(e) if e.code == fragment.proto.ErrorCode.NotFound => {},
+        .Err(e) => fail e,
+        .Ok(_) => {},
+    }
+}
+
+/// The alarm's pushes: a batch of the queued ones that are due, each
+/// read fresh. A pushed one leaves the queue unless it was queued again
+/// meanwhile; a failed one is tried again later. Then the alarm is
+/// armed for the next due one.
+pub fn fragment.cell.registry.object.RegistryCell.sync_alarm(me: fragment.cell.registry.object.RegistryCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let due = me.rows<SyncRow>(
+        "SELECT person, since, tries FROM plan_syncs WHERE due <= ? ORDER BY due LIMIT ?",
+        [.Integer(now), .Integer(fragment.core.org.SYNC_BATCH.to_i64())],
+    )?
+    // bounded: at most SYNC_BATCH pushes a run
+    for r in due {
+        let d = me.desired_of(r.person)?
+        let seq = me.take_seq(0)?
+        let since = worker.SqlStorageValue.Integer(r.since)
+        match (try me.push(r.person, d, seq)) {
+            .Ok(()) => me.exec("DELETE FROM plan_syncs WHERE person = ? AND since = ?", [r.person.bound(), since])?,
+            .Err(e) => {
+                worker.console_error("${shape.text(js.obj([("plan-sync", shape.of(r.person)), ("tries", shape.of(r.tries + 1)), ("failed", shape.of(e.code))]))}")
+                let wait = fragment.core.org.SYNC_RETRY_MS.saturating_mul(1 << std.num.clamp(r.tries, 0, 6))
+                me.exec(
+                    "UPDATE plan_syncs SET tries = tries + 1, due = ? WHERE person = ? AND since = ?",
+                    [.Integer(fragment.cell.js.now_ms() + wait), r.person.bound(), since],
+                )?
+            }
+        }
+    }
+    me.arm_syncs()?
+}
+
+/// After a failed run: the next one, a retry's wait from now.
+pub fn fragment.cell.registry.object.RegistryCell.sync_later(me: fragment.cell.registry.object.RegistryCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.state.storage().set_alarm(fragment.cell.registry.object.signin.alarm_at(fragment.cell.js.now_ms() + fragment.core.org.SYNC_RETRY_MS)) catch { e => fail e.cell() }
+}
+
+/// The wipe's registry step, for orgs: the `billing` step before it
+/// took the person's place in their org (wipe.rs `wipe_billing`), so a
+/// row of theirs here is a contradiction; their queued pushes and
+/// what named them as a payer go.
+pub fn fragment.cell.registry.object.RegistryCell.wipe_orgs(me: fragment.cell.registry.object.RegistryCell, person: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.member_of(person)? is .Some(m) {
+        fail fragment.cell.error.CellError.host("$person is still in ${m.org} at the wipe's last step: its billing step did not take their place")
+    }
+    me.exec("DELETE FROM plan_syncs WHERE person = ?", [person.bound()])?
+    me.exec("DELETE FROM org_payers WHERE person = ?", [person.bound()])?
+
+}
+
+/// The registry's org routes, or `None` for a path that is not one.
+pub fn fragment.cell.registry.object.RegistryCell.org_route(me: fragment.cell.registry.object.RegistryCell, path: str, bytes: [u8]) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    .Some(match path {
+        at if at == fragment.cell.registry.orgs.CompSeatCall.PATH => fragment.cell.registry.object.reply(me.armed({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.orgs.CompSeatCall>(bytes)) { .Ok(b) => try me.comp_seat(b), .Err(e) => .Err(e) } })?)?,
+        at if at == fragment.cell.registry.orgs.CompKind.PATH => fragment.cell.registry.object.reply(me.armed({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.orgs.CompKind>(bytes)) { .Ok(b) => try me.comp_kind(b), .Err(e) => .Err(e) } })?)?,
+        at if at == fragment.cell.registry.orgs.EndComp.PATH => fragment.cell.registry.object.reply(me.armed({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.orgs.EndComp>(bytes)) { .Ok(b) => try me.end_comp(b), .Err(e) => .Err(e) } })?)?,
+        // its paid seats made comps push their holders' plans (content.rs)
+        at if at == fragment.cell.registry.content.MarkInvoiced.PATH => fragment.cell.registry.object.reply(me.armed({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.content.MarkInvoiced>(bytes)) { .Ok(b) => try me.mark_invoiced(b), .Err(e) => .Err(e) } })?)?,
+        at if at == fragment.cell.registry.orgs.Mine.PATH => fragment.cell.registry.object.reply(me.mine(fragment.cell.registry.object.body<fragment.cell.registry.orgs.Mine>(bytes)?)?)?,
+        at if at == fragment.cell.registry.orgs.Sleeps.PATH => fragment.cell.registry.object.reply(me.armed({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.orgs.Sleeps>(bytes)) { .Ok(b) => try me.sleeps(b), .Err(e) => .Err(e) } })?)?,
+        at if at == fragment.cell.registry.orgs.OrgOf.PATH => fragment.cell.registry.object.reply(me.org_of(fragment.cell.registry.object.body<fragment.cell.registry.orgs.OrgOf>(bytes)?)?)?,
+        at if at == fragment.cell.registry.orgs.SyncSeat.PATH => {
+            me.armed({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.orgs.SyncSeat>(bytes)) { .Ok(b) => try me.sync_seat(b), .Err(e) => .Err(e) } })?
+            fragment.cell.registry.object.reply(fragment.cell.error.Nothing {})?
+        }
+        _ => return .None,
+    })
+}
+
+/// A change in one turn, its seats logged, then the alarm armed for what
+/// it queued: its plan pushes, and its seats' counts (a comp ended may
+/// empty an org).
+priv fn fragment.cell.registry.object.RegistryCell.armed<T>(me: fragment.cell.registry.object.RegistryCell, change: () -> Result<T, fragment.cell.error.CellError> from {}) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let answer = me.seats_changed(change)?
+    me.arm_syncs()?
+    me.arm_quantities()?
+    me.arm_comps()?
+    answer
+}
+
+/// A person a wipe of whom runs is no one to comp.
+pub fn fragment.cell.registry.object.RegistryCell.not_wiping_id(me: fragment.cell.registry.object.RegistryCell, person: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.wiping(person)? {
+        fail not_found("$person is being wiped")
+    }
+
+}
+
+@derive(std.Json, shape.Serde)
+priv struct TrialEndOfRow {
+    priv trial_end: Option<i64>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct OrgOfRow {
+    @std.Json(flatten: true)
+    @shape.Serde(flatten: true)
+    priv m: MemberRow,
+    priv latest: Option<str>,
+}

@@ -1,0 +1,335 @@
+namespace fragment.devstack.celld
+
+/// Goal: the node's engine is none unless named, the krun engine by its
+/// socket's absolute path, given back as celld takes it; celld's Docker
+/// engine (no intercepts, no snapshots) and anything else are refused,
+/// saying what is taken. Replay: parsed again, the same.
+test "the engine is none or krun" {
+    for _ in 0..2u64 {
+        for none in [Option<str>.None, .Some(""), .Some("none")] {
+            let e = Engine.parse(none)?
+            assert e == Engine.None && !e.computers() && e.value() == "none"
+        }
+        let krun = Engine.parse(.Some("krun:/var/lib/sandcastle/engine.sock"))?
+        assert krun == Engine.Krun("/var/lib/sandcastle/engine.sock")
+        assert krun.computers()
+        assert krun.value() == "krun:/var/lib/sandcastle/engine.sock"
+        let e = "${base.refusal((try Engine.parse(.Some("docker"))))}"
+        assert e.contains("intercepts") && e.contains("snapshots") // {e}
+        for bad in ["krun:", "krun:engine.sock", "podman", "krun"] {
+            let e = "${base.refusal((try Engine.parse(.Some(bad.clone()))))}"
+            assert e.contains("krun:<") && e.contains(bad) // {bad}: {e}
+        }
+    }
+}
+
+/// Goal: a project's celld node and its containers are named as celld
+/// names them (values from the fork's dev.rs and container.rs, for this
+/// path), so `remove` finds that project's containers and no other's.
+test "a projects containers are named as celld names them" {
+    provide { task.Host } {
+        assert dev_node_of("/srv/fragment/target/e2e/0123456789/cell") == "dev-3d91734ffb1d"
+        assert container_prefix("dev-3d91734ffb1d") == "celld-0f30ad-"
+        let dir = paths.join(os.temp_dir(), "celld-names-${fragment.devstack.random_hex(6)}")
+        files.create_dir_all(dir)?
+        let node = dev_node(dir)?
+        assert node.starts_with("dev-") && node.len() == 16 // {node}
+        assert dev_node(paths.join(dir, "."))? == node // the canonical path's
+        let other = paths.join(dir, "other")
+        files.create_dir_all(other)?
+        assert container_prefix(dev_node(other)?) != container_prefix(node)
+        assert (try dev_node(paths.join(dir, "missing"))).is_err()
+        assert Engine.None.remove(dir)? == 0 // no engine, nothing to remove
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// Goal: an engine's chunked answer is joined; one cut short is refused.
+test "chunked answers" {
+    assert unchunk(b"4\r\nWiki\r\n5;x=y\r\npedia\r\n0\r\n\r\n")? == std.bytes.of_str("Wikipedia")
+    assert (try unchunk(b"9\r\nWiki\r\n")).is_err()
+    assert (try unchunk(b"zz\r\n")).is_err()
+}
+
+/// Goal: a krun engine that does not answer stops a stack at once,
+/// naming its socket; no engine needs no check.
+test "an engine that does not answer is refused" {
+    provide { task.Host } {
+        assert (try Engine.None.check()).is_ok()
+        let missing = paths.join(os.temp_dir(), "no-engine-${fragment.devstack.random_hex(6)}.sock")
+        let e = "${base.refusal((try Engine.Krun(missing.clone()).check()))}"
+        assert e.contains(missing) && e.contains(ENGINE_VAR) // {e}
+    }
+}
+
+/// The ids of the connectors a stack with these messengers names, as the
+/// cell takes them.
+priv fn ids(messengers: [str]) -> Vec<str> fails { base.Oops } {
+    seq.map(fragment.core.connectors.Policy.parse(connectors(messengers))?.entries(), { c => c.id.clone() })
+}
+
+priv fn refused(n: [str], public_inbox: bool, says: str) {
+    let e = "${base.refusal((try messengers(.Some(n), public_inbox)))}"
+    assert e.starts_with("messengers: ") && e.contains(says) // {n:?}: {e}
+}
+
+/// Goal: a self-hosted stack's messengers, unnamed, are today's: SimpleX,
+/// and Slack with its public inbox; named, those alone, in the default
+/// policy's order. Its connectors are the default's of those, which the
+/// cell takes as it takes a deployment's. Invalid: a name no connector
+/// has, one named twice, Telegram, and Slack without the public inbox
+/// are refused, saying what to change. Replay: asked again, the same.
+test "a self hosted stack offers only the messengers it can" {
+    for _ in 0..2u64 {
+        assert messengers(.None, false)? == ["simplex"] // no public inbox: SimpleX alone
+        assert messengers(.None, true)? == ["simplex", "slack"] // with it, Slack too
+        assert messengers(.Some(["slack", "simplex"]), true)? == ["simplex", "slack"] // in the policy's order
+        assert messengers(.Some(["slack"]), true)? == ["slack"] // SimpleX turned off
+        assert messengers(.Some([]), false)?.is_empty() // none
+    }
+    assert ids(messengers(.None, false)?)? == ["simplex"]
+    assert ids(messengers(.None, true)?)? == ["simplex", "slack"]
+    assert ids([])?.is_empty() // none: `[]`, no connector allowed
+    let policy = fragment.core.connectors.Policy.parse(connectors(messengers(.None, true)?))?
+    let default = fragment.core.connectors.Policy.default()
+    assert policy.entries()[0] == default.entries()[0] // SimpleX as the default names it
+    assert policy.entries()[1] == default.entries()[2] // Slack as the default names it
+    assert (try policy.authorize("npub1owner", "agent--k3x9", "telegram", fragment.core.connectors.Action.Link)).is_err() // never Telegram
+    refused(["signal"], true, "\"signal\" is none of simplex, telegram, slack")
+    refused(["SimpleX"], true, "none of")
+    refused(["simplex", "simplex"], true, "simplex is named twice")
+    refused(["telegram"], true, "Telegram doesn't run on a box yet")
+    refused(["slack"], false, "slack needs public_inbox, since its events come in through it")
+}
+
+/// The engine's view of a builder, labeled with its owner.
+priv fn builder(owner: str) -> std.json.Value {
+    js.obj([("name", js.text(BUILDER)), ("labels", js.obj([(BUILDER.clone(), js.text(owner))]))])
+}
+
+/// Goal: a builder whose celld is gone is told apart from a live one's,
+/// as the fork labels it. Valid: a live owner's is kept; a dead pid's,
+/// or a reused pid's (another start), goes. Invalid: no label, or one
+/// not of the form, is kept: it is not known to be an orphan.
+///
+/// (Read from `/proc`, so Linux's alone: the Rust's fails elsewhere.)
+test "an orphan builder is one whose celld is gone" {
+    provide { os.Host } {
+        if !(std.os.target() is .Linux) {
+            return
+        }
+        let mine = os.pid()
+        let started = base.must(proc_start(mine), "this process's start")
+        assert !orphan_builder(builder("$mine-$started"), { pid => proc_start(pid) }) // a live celld's
+        assert orphan_builder(builder("$mine-${started + 1}"), { pid => proc_start(pid) }) // a reused pid
+        assert orphan_builder(builder("4194305-1"), { pid => proc_start(pid) }) // past pid_max: gone
+        assert !orphan_builder(js.obj([("labels", js.obj([]))]), { pid => proc_start(pid) }) // no owner
+        assert !orphan_builder(builder("x"), { pid => proc_start(pid) })
+    }
+}
+
+/// Goal: a celld killed and not yet reaped (a zombie, its start time
+/// still in `/proc`) is gone: a run's Ctrl-C kills its node, then
+/// reaps the builder before it waits for the node.
+///
+/// (Linux's alone, as the one before.)
+test "a zombie owner is gone" {
+    provide { os.Host } {
+        if !(std.os.target() is .Linux) {
+            return
+        }
+        let child = proc.Command.new("true").spawn()?
+        let pid = child.id()
+        let t0 = os.Instant.now()
+        // bounded: `true` exits at once
+        loop {
+            let stat = (try files.read_to_string("/proc/$pid/stat")).ok() ?? ""
+            if base.rsplit_once(stat, ")") is .Some((_, rest)) && base.trimmed(rest).starts_with("Z") {
+                break
+            }
+            assert t0.elapsed() < os.secs(10) // the child is a zombie
+            os.sleep_ms(10)
+        }
+        assert proc_start(pid) == .None // a zombie runs no more
+        let _ = child.wait()?
+        assert proc_start(pid) == .None
+    }
+}
+
+/// Goal: devstack takes the builder's lock where celld does, so a
+/// session that holds it keeps its builder. Method: the fork's naming,
+/// a symlink to the socket naming the same lock, and the lock held.
+test "the builders lock is celld s" {
+    provide { os.Host } {
+        let dir = paths.join(os.temp_dir(), "celld-lock-${fragment.devstack.random_hex(6)}")
+        files.create_dir_all(dir)?
+        let socket = paths.join(dir, "engine.sock")
+        files.write_text(socket, "")?
+        files.symlink(socket, paths.join(dir, "link.sock"))?
+        let lock = builder_lock(socket, 1000, .Some(dir.clone()))
+        assert lock == builder_lock(paths.join(dir, "link.sock"), 1000, .Some(dir.clone()))
+        let name = base.must(paths.file_name(lock), "its name")
+        assert name.starts_with("celld-builder-1000-") && name.ends_with(".lock") && name.len() == "celld-builder-1000-".len() + 12 + 5 // {name}
+        assert builder_lock(socket, 1000, .None).starts_with("/tmp")
+        let held = files.create(lock)?
+        let first = try held.try_lock()
+        let other = try files.Open { write: true, ..files.how() }.open(lock)
+        let second = match move other {
+            .Ok(f) => {
+                let got = try f.try_lock()
+                f.close()
+                got
+            }
+            .Err(e) => Result<bool, os.Error>.Err(e),
+        }
+        held.close()
+        assert first? // taken
+        assert !(second?) // a session holds it: the builder is kept
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// Goal: celld runs the local configs a wrangler node runs, its secrets
+/// bound by name, less `build` (`DROPPED`): the cell's, its binding to
+/// the admin Worker kept, the services it does not run and the
+/// computers' containers in it, for celld binds them all; and the admin
+/// Worker's, each of the cell's objects bound by the cell's script. With
+/// no local config written yet, it is refused, naming the file. Replay:
+/// rendered twice, the same. Method: cell/wrangler.jsonc, through
+/// `write_local_config` with a secret bound.
+test "renders the local configs less build" {
+    provide { os.Host } {
+        // as a staged copy is: its images' Dockerfiles the source tree's
+        let dir = fragment.devstack.staged_config("celld-config")?
+        let e = "${base.refusal((try celld_config(dir)))}"
+        assert e.contains("wrangler.local.jsonc") // {e}
+        let _ = fragment.devstack.write_local_config(dir, [("HOST_SECRET", "fragment-host-secret")], [], [], true, false, .None, false)?
+        let local = fragment.devstack.written(fragment.devstack.local_config(dir))?
+        let admin_local = fragment.devstack.written(fragment.devstack.admin_local_config(dir))?
+        let cleaner_local = fragment.devstack.written(fragment.devstack.cleaner_local_config(dir))?
+        for _ in 0..2u64 {
+            let (cell, workers) = celld_config(dir)?
+            let (admin, cleaner) = (workers[0].clone(), workers[1].clone())
+            assert [paths.file_name(cell), paths.file_name(admin), paths.file_name(cleaner)] == [Option.Some("wrangler.celld.jsonc"), .Some("wrangler.admin.celld.jsonc"), .Some("wrangler.cleaner.celld.jsonc")]
+            let v = fragment.devstack.written(cell)?
+            assert v.get_view("build").is_none() // build dropped
+            assert local.get_view("build").is_some() // which the local config has
+            for (k, kept) in js.members(local) {
+                if !DROPPED.any({ d => d.0 == k }) {
+                    assert js.at(v, k) == kept // {k} kept as it is
+                }
+            }
+            for k in ["assets", "worker_loaders", "workflows", "r2_buckets", "queues", "durable_objects", "migrations", "send_email", "images", "browser", "containers", "secrets_store_secrets", "services"] {
+                assert v.get_view(k).is_some() // {k} kept
+            }
+            assert js.word(js.nth(js.at(v, "secrets_store_secrets"), 0), "secret_name") == "fragment-host-secret"
+            let a = fragment.devstack.written(admin)?
+            let c = fragment.devstack.written(cleaner)?
+            assert js.at(v, "services") == js.list([
+                js.obj([("binding", js.text(fragment.devstack.ADMIN_BINDING)), ("service", js.at(a, "name").clone())]),
+                js.obj([("binding", js.text(fragment.devstack.CLEANER_BINDING)), ("service", js.at(c, "name").clone())]),
+            ]) // the cell's bindings name its admin and its cleaner
+            assert a == admin_local // the admin's local config, which has no build to drop
+            assert c == cleaner_local // the cleaner's, too
+            let objects = js.items(js.at(js.at(v, "durable_objects"), "bindings"))
+            let bound = js.items(js.at(js.at(a, "durable_objects"), "bindings"))
+            assert !objects.is_empty() && seq.map(bound, { b => js.word(b, "class_name") }) == seq.map(objects, { b => js.word(b, "class_name") }) // every one of the cell's classes
+            assert bound.all({ b => js.at(b, "script_name") == js.at(v, "name") }) // each by the cell's script: {a}
+        }
+        // each config a node writes beside the project's own is one git
+        // ignores: a `--no-build` deploy ships only a clean checkout's build
+        // (`build::checkout_commit_at`), which a dev run leaves clean
+        let (cell, workers) = celld_config(dir)?
+        let (admin, cleaner) = (workers[0].clone(), workers[1].clone())
+        for at in [fragment.devstack.local_config(dir), fragment.devstack.admin_local_config(dir), fragment.devstack.cleaner_local_config(dir), cell, admin, cleaner] {
+            let path = paths.join(fragment.devstack.cell_dir(), base.must(paths.file_name(at), "a file's name"))
+            let ignored = proc.Command.new("git").args(["check-ignore", "-q", path]).current_dir(fragment.devstack.cell_dir()).status()?
+            assert ignored.success() // {} is a file git ignores
+        }
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// Goal: a start ends as soon as what runs beside the node ends (a
+/// self-hosted box's OpenBao), not at its readiness bound, and the
+/// node it started is stopped. Method: a celld that never says it is
+/// ready, a bound of an hour, and a `beside` that fails on its third
+/// look once the node runs. Valid: the start fails within seconds with
+/// `beside`'s error, and the node's process is gone.
+test "a start ends when what runs beside it ends" {
+    provide { task.Host } {
+        fragment.devstack.staged({ stack => ends_beside(stack) })
+    }
+}
+
+priv fn ends_beside(stack: fragment.devstack.Stack) -> Result<(), base.Oops> needs { task.All } {
+    let dir = paths.join(os.temp_dir(), "celld-beside-${fragment.devstack.random_hex(6)}")
+    base.sure((try files.create_dir_all(paths.join(dir, "bin"))), "its folder")
+    let pid_file = paths.join(dir, "node.pid")
+    let celld = paths.join(dir, "bin/celld")
+    base.sure((try files.write_text(celld, "#!/bin/sh\necho $$$$ > $pid_file\nexec sleep 3600\n")), "a celld")
+    base.sure((try files.set_mode(celld, 0o755)), "one to run")
+    base.sure((try files.write_text(paths.join(dir, "bin/esbuild"), "")), "an esbuild")
+    for config in [fragment.devstack.local_config(dir), fragment.devstack.admin_local_config(dir), fragment.devstack.cleaner_local_config(dir)] {
+        base.sure((try files.write_text(config, "{}")), "a config")
+    }
+    base.sure((try write_secrets_file(dir, js.obj([("backend", js.text("vars")), ("values", js.obj([]))]))), "its secrets")
+    let tools = CelldTools { celld, esbuild: paths.join(dir, "bin/esbuild"), engine: .None, settings: [] }
+    let opts = fragment.devstack.NodeOptions { project: dir.clone(), listener: base.sure((try fragment.devstack.hold_port(0)), "a port"), log_dir: paths.join(dir, "logs"), own_group: false }
+    let looks = 0u64
+    let t0 = os.Instant.now()
+    let begun = try start_within(stack, tools, opts, os.secs(3600), { => {
+        if files.exists(pid_file) {
+            looks += 1
+        }
+        if looks < 3 { .Ok(()) } else { .Err(base.oops("OpenBao exited")) }
+    } })
+    let took = t0.elapsed()
+    opts.free()
+    match move begun {
+        .Ok((node, _)) => {
+            node.free(stack)
+            base.broken<()>("a celld that never says so was taken as ready")
+        }
+        .Err(e) => {
+            assert "$e" == "OpenBao exited"
+        }
+    }
+    assert took < os.secs(10) // ended at once, not at its bound: {:?}
+    let pid = base.must(nums.read_u32(base.trimmed(base.sure((try files.read_to_string(pid_file)), "its pid"))), "a pid")
+    assert !fragment.devstack.runs(pid) // the node it started is stopped
+    base.sure((try files.remove_dir_all(dir)), "removed")
+    .Ok(())
+}
+
+/// Goal: the node's secrets file is its owner's alone (celld refuses
+/// one others may read), written whole, and replaced whole.
+test "the secrets file is owner only and replaced whole" {
+    provide { os.Host } {
+        let dir = paths.join(os.temp_dir(), "celld-secrets-${fragment.devstack.random_hex(6)}")
+        files.create_dir_all(dir)?
+        for value in ["one", "two"] {
+            write_secrets_file(dir, js.obj([("backend", js.text("vars")), ("values", js.obj([("s", js.text(value))]))]))?
+            let path = secrets_file(dir)
+            assert files.metadata(path)?.mode & 0o777 == 0o600
+            assert js.word(js.at(fragment.devstack.written(path)?, "values"), "s") == value
+            assert !files.exists(paths.with_extension(path, "json.new"))
+        }
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// Goal: a write that fails leaves no file of the secrets behind (the
+/// review's P2 on #1256): here the move fails, the file's place being a
+/// directory, and the `.json.new` it wrote first is gone.
+test "a failed secrets write leaves no secrets behind" {
+    provide { os.Host } {
+        let dir = paths.join(os.temp_dir(), "celld-secrets-${fragment.devstack.random_hex(6)}")
+        let path = secrets_file(dir)
+        files.create_dir_all(paths.join(path, "in-the-way"))?
+        let e = "${base.refusal((try write_secrets_file(dir, js.obj([("backend", js.text("vars")), ("values", js.obj([("s", js.text("dummy-secret"))]))]))))}"
+        assert e.contains("move") // {e:#}
+        assert !files.exists(paths.with_extension(path, "json.new")) // no secrets left beside the file
+        files.remove_dir_all(dir)?
+    }
+}

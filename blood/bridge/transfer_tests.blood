@@ -1,0 +1,274 @@
+namespace fragment.bridge.transfer
+
+/// How the test's server answers one request.
+@derive(Copy)
+priv enum Answer {
+    /// `200`, the whole of its bytes.
+    Whole,
+    /// `200` declaring them all, then the connection closed after this many.
+    CutAt(u64),
+    /// `200` declaring them all, then nothing more after this many.
+    StallAt(u64),
+    /// A range asked for honored (`206`), else whole.
+    Ranged,
+    Status(u16),
+}
+
+/// A server of one blob, answering each request as `answers` says in
+/// turn: the requests' `range` headers, as they came. (`act` is given its
+/// URL, and it ends with it.)
+priv fn server<T: std.Portable>(bytes: [u8], answers: [Answer], act: |str| -> T) -> (T, Vec<Option<str>>) needs { bridge.All } fails { os.Error } {
+    let listener = net.listen(std.sys.SocketAddr.localhost(0))?
+    let url = "http://127.0.0.1:${listener.port() ?? 0}"
+    let seen: std.sync.Mutex<Vec<Option<str>>> = std.sync.Mutex.new([])
+    let over = chan.Watch.new(false)
+    let got = scope {
+        let serves = fork { answers_all(listener, bytes, answers, seen, over) }
+        let got = act(url)
+        let _ = over.set(true)
+        std.tasks.Task.join_ok(move serves)
+        got
+    }
+    listener.close()
+    over.free()
+    (got, seen.into_inner())
+}
+
+priv fn answers_all(listener: net.Listener, bytes: [u8], answers: [Answer], seen: std.sync.Mutex<Vec<Option<str>>>, over: chan.Watch<bool>) needs { bridge.All } {
+    let stalled = Vec.new_linear<net.Stream>()
+    for answer in answers {
+        let came = task.select<Option<net.Stream>>({ mut w => if over.is(true, w) { .Some(.None) } else {
+            match listener.poll(mut w) {
+                .Some(.Ok(s)) => .Some(.Some(move s)),
+                .Some(.Err(_)) => .Some(.None),
+                .None => .None,
+            }
+        } })
+        let stream = match move came {
+            .Some(.Some(s)) => move s,
+            .Some(.None) => break,
+            .None => break,
+        }
+        stream.deadline(clock.after(os.secs(20)))
+        let range = range_asked(stream)
+        seen.with({ mut s => s.push(range.clone()) })
+        if (try answers_one(stream, bytes, answer, range)) is .Err(_) {
+            // its client went
+        }
+        if answer is .StallAt(_) {
+            stalled.push(move stream)
+            continue
+        }
+        let _ = try stream.shutdown_write()
+        stream.close()
+    }
+    Vec.drain_with(move stalled, { move s => s.close() })
+}
+
+/// A request's head read to its end: its `range`.
+priv fn range_asked(stream: net.Stream) -> Option<str> needs { bridge.All } {
+    let head = ""
+    let one = Vec.zeroed_u8(1)
+    while !head.ends_with("\r\n\r\n") {
+        let n = stream.read(mut one[0..1]) catch { _ => return .None }
+        if n == 0 {
+            return .None
+        }
+        head.push_byte(one[0])
+    }
+    for line in head.split("\r\n") {
+        if (try std.text.ascii_lower_str(line).strip_prefix("range: ")) is .Ok(v) {
+            return .Some(base.trim(v))
+        }
+    }
+    .None
+}
+
+priv fn head(status: str, len: u64, extra: str) -> Vec<u8> {
+    std.bytes.of_str("HTTP/1.1 $status\r\ncontent-length: $len\r\n${extra}connection: close\r\n\r\n")
+}
+
+priv fn answers_one(stream: net.Stream, bytes: [u8], answer: Answer, range: Option<str>) needs { bridge.All } fails { os.Error } {
+    let n = bytes.len()
+    match answer {
+        .Whole => {
+            stream.write_all(head("200 OK", n, ""))?
+            stream.write_all(bytes)?
+        }
+        .CutAt(at) | .StallAt(at) => {
+            stream.write_all(head("200 OK", n, ""))?
+            stream.write_all(bytes[..at])?
+        }
+        .Ranged => {
+            let from = 0u64
+            if range is .Some(r) && (try r.strip_prefix("bytes=")) is .Ok(r) && (try r.strip_suffix("-")) is .Ok(r) {
+                from = nums.read_u64(r) ?? 0
+            }
+            let extra = "content-range: bytes $from-${n - 1}/$n\r\n"
+            stream.write_all(head(if from > 0 { "206 Partial Content" } else { "200 OK" }, n - from, extra))?
+            stream.write_all(bytes[from..])?
+        }
+        .Status(code) => {
+            let body = r#"{"error":"not_found","message":"no such blob"}"#
+            stream.write_all(head("$code No", body.len(), ""))?
+            stream.write_all(std.bytes.of_str(body))?
+        }
+    }
+}
+
+priv fn blob(n: u64) -> (Vec<u8>, fragment.bridge.records.AttachmentRef) {
+    let bytes: Vec<u8> = [n for n in 0..n].map({ i => (i * 31 % 251).to_u8() })
+    let r = fragment.bridge.records.AttachmentRef { sha256: fragment.bridge.records.hex(std.crypto.sha256(bytes)), size: n, media_type: "video/mp4", name: "film.mp4" }
+    (bytes, r)
+}
+
+priv fn part(tag: str) -> str needs { bridge.All } {
+    paths.join(os.temp_dir(), "bridge-transfer-$tag-${os.pid()}-${base.fmt(fragment.bridge.net.jitter_seed(), "x")}.part")
+}
+
+priv fn fetch(bytes: [u8], r: fragment.bridge.records.AttachmentRef, answers: [Answer], tag: str) -> (Result<(), Unread>, Vec<u8>, Vec<Option<str>>) needs { bridge.All } fails { os.Error } {
+    let p = part(tag)
+    let (got, seen) = server(bytes, answers, { url =>
+        let api = base.sure((try fragment.bridge.api.Api.new(url)), "it is there")
+        let got = try fetch_into(api, "juniper--k3x9", "talk--k3x9", r, p, os.ms(300))
+        api.free()
+        got
+    })?
+    let written = files.read(p) ?? []
+    let _ = try files.remove_file(p)
+    (got, written, seen)
+}
+
+test "a cut download resumes where it stopped" {
+    provide { bridge.Host } {
+        let (bytes, r) = blob(300_000)
+        let (got, written, seen) = fetch(bytes, r, [Answer.CutAt(120_000), Answer.Ranged], "cut")?
+        assert got.is_ok() // {got:?}
+        assert written == bytes
+        assert seen == [.None, .Some("bytes=120000-")] // the second request asks for the rest alone
+    }
+}
+
+test "a stalled download is cut and resumed" {
+    provide { bridge.Host } {
+        let (bytes, r) = blob(300_000)
+        let (got, written, seen) = fetch(bytes, r, [Answer.StallAt(100_000), Answer.Ranged], "stall")?
+        assert got.is_ok() // {got:?}
+        assert written == bytes
+        assert seen == [.None, .Some("bytes=100000-")]
+    }
+}
+
+test "a range not honored starts again" {
+    provide { bridge.Host } {
+        let (bytes, r) = blob(300_000)
+        let (got, written, seen) = fetch(bytes, r, [Answer.CutAt(50_000), Answer.Whole], "whole")?
+        assert got.is_ok() // {got:?}
+        assert written == bytes // written from its start again, hashed afresh
+        assert seen.len() == 2
+    }
+}
+
+test "bytes that are not the record are refused" {
+    provide { bridge.Host } {
+        let (bytes, r) = blob(10_000)
+        let other = bytes.clone()
+        other[5] ^= 1
+        let (got, _, _) = fetch(other, r, [Answer.Whole], "hash")?
+        assert (got is .Err(.NotItsHash)) // {got:?}
+        let longer = bytes.clone()
+        longer.push(120)
+        let (got, _, _) = fetch(longer, r, [Answer.Whole], "long")?
+        assert (got is .Err(.TooLarge)) // {got:?}
+        let (got, _, seen) = fetch(bytes, r, [Answer.Status(404)], "gone")?
+        assert got is .Err(.Refused(e)) && e.status() == .Some(404) // {got:?}
+        assert seen.len() == 1 // a refusal is not asked again
+    }
+}
+
+test "a download lands whole or not at all" {
+    provide { bridge.Host } {
+        let (bytes, r) = blob(200_000)
+        let dir = paths.with_extension(part("scratch"), "d")
+        let scratch = fragment.bridge.scratch.Scratch.new(dir.clone(), fragment.bridge.limits.SCRATCH_MAX_BYTES)?
+        let ((path, had, same, refused), _) = base.sure((try server(bytes, [Answer.Whole, Answer.Status(404)], { url =>
+            let api = base.sure((try fragment.bridge.api.Api.new(url)), "it is there")
+            let (path, used) = base.sure((try download(api, "juniper--k3x9", "talk--k3x9", r, scratch)), "it is there")
+            let had = files.read(path) ?? []
+            let (same, again) = base.sure((try download(api, "juniper--k3x9", "talk--k3x9", r, scratch)), "it is there")
+            let (_, gone) = blob(1000)
+            let refused = (try download(api, "juniper--k3x9", "talk--k3x9", gone, scratch)).is_err()
+            used.drop()
+            again.drop()
+            api.free()
+            (path, had, same, refused)
+        })), "it is served")
+        assert had == bytes
+        assert same == path // one on disk is used again, unasked
+        assert refused
+        let names: Vec<str> = seq.map(base.sure((try files.read_dir(dir)), "it is there"), { e => e.name.clone() })
+        assert names == [r.sha256.clone()] // no part left behind
+        scratch.free()
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+test "an upload lands in its room or gives it back" {
+    provide { bridge.Host } {
+        let dir = paths.with_extension(part("receive"), "d")
+        let scratch = fragment.bridge.scratch.Scratch.bounded(dir.clone(), 100, 4)?
+        let first = base.sure((try scratch.reserve("up-1", 80)), "there is room")
+        let (size, used) = base.sure((try received(80, move first, paths.join(dir, "up-1"), 80)), "it lands")
+        assert size == 80
+        assert refused(scratch, "up-2", 30) // landed and in use: its room is taken
+        used.drop()
+        let room = base.sure((try scratch.reserve("up-2", 30)), "there is room")
+        assert !files.exists(paths.join(dir, "up-1")) // let go, it went for the next
+        assert (try received(31, move room, paths.join(dir, "up-2"), 30)) is .Err(.TooLarge)
+        assert !files.exists(paths.join(dir, "up-2")) && !files.exists(paths.join(dir, "up-2.part")) // nothing left behind
+        let room = base.sure((try scratch.reserve("up-3", 100)), "there is room")
+        assert (try received(0, move room, paths.join(dir, "up-3"), 100)) is .Err(.Empty)
+        base.sure((try scratch.reserve("up-4", 100)), "there is room").free()
+        scratch.free()
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// `receive` of a body of `n` bytes.
+priv fn received(n: u64, move room: fragment.bridge.scratch.Reservation, path: str, max: u64) -> (u64, fragment.bridge.scratch.InUse) needs { bridge.All } fails { Unreceived } {
+    let left = n
+    receive_from({ mut buf =>
+        let take = std.num.min(left, buf.len())
+        for i in 0..take { buf[i] = 9 }
+        left -= take
+        Result<u64, Cut>.Ok(take)
+    }, move room, path, max)?
+}
+
+/// Whether there is no room for it.
+priv fn refused(scratch: fragment.bridge.scratch.Scratch, name: str, size: u64) -> bool needs { bridge.All } {
+    match (try scratch.reserve(name, size)) {
+        .Ok(room) => {
+            room.free()
+            false
+        }
+        .Err(_) => true,
+    }
+}
+
+test "a file is hashed from disk within the bound" {
+    provide { bridge.Host } {
+        let p = part("hash")
+        files.write(p, b"abc")?
+        let (sha, size) = hash_file(p)?
+        assert (sha, size) == ("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", 3)
+        files.write(p, b"")?
+        assert (try hash_file(p)) is .Err(.Empty)
+        let f = files.Open { write: true, ..files.how() }.open(p)?
+        let longer = try f.set_len(fragment.bridge.limits.ATTACHMENT_MAX_BYTES + 1)
+        f.close()
+        longer?
+        assert (try hash_file(p)) is .Err(.TooLarge)
+        let _ = try files.remove_file(p)
+    }
+}

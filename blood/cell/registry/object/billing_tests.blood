@@ -1,0 +1,21 @@
+/// `orgs.items` as it is stored, and which statuses are good: pure of the
+/// storage (the Rust had no unit test of them).
+namespace fragment.cell.registry.object.billing
+
+test "slice 4: an org's items are lists of three" {
+    let text = r#"[["seat","si_1",3],["seat_always_on","si_2",0]]"#
+    let items = items_of(text)?
+    assert items.len() == 2
+    assert items[0].1 == "si_1" && items[0].2 == 3
+    assert items_text(items) == text
+    assert items_text([]) == "[]"
+    assert items_of("[]")?.is_empty()
+    assert (try items_of(r#"[["seat","si_1"]]"#)).is_err()
+    assert (try items_of(r#"[["other","si_1",3]]"#)).is_err()
+    assert (try items_of(r#"[["seat","si_1",-1]]"#)).is_err()
+}
+
+test "slice 4: a good status" {
+    assert good(.Some("active")) && good(.Some("trialing")) && good(.Some("past_due"))
+    assert !good(.Some("canceled")) && !good(.Some("unpaid")) && !good(.Some("words")) && !good(.None)
+}

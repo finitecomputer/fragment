@@ -1,0 +1,82 @@
+/// The disk's maps by extent number.
+namespace fpac_store
+
+/// Rust's `BTreeMap<u64, V>` for the extents. Base's `sorted.Map` moves
+/// every later entry on an insert, and a disk has up to 16 million extents,
+/// so this keeps one such map per map page (`PAGE_EXTENTS`): an insert
+/// moves at most a page's entries.
+pub struct Paged<V> {
+    priv pages: sorted.Map<u64, sorted.Map<u64, V>>,
+    priv count: u64,
+}
+
+priv const PAGE: u64 = fpac_format.limits.PAGE_EXTENTS.to_u64()
+
+pub fn Paged.new<V>() -> Paged<V> {
+    Paged { pages: sorted.Map.new(), count: 0 }
+}
+
+pub fn Paged.len<V>(me: Paged<V>) -> u64 {
+    me.count
+}
+
+pub fn Paged.get<V: Copy>(me: Paged<V>, extent: u64) -> Option<V> {
+    let page = me.pages.get_view(extent / PAGE)?
+    page.get(extent)
+}
+
+pub fn Paged.contains<V: Copy>(me: Paged<V>, extent: u64) -> bool {
+    me.get(extent).is_some()
+}
+
+/// Puts `v` at `extent`.
+pub fn Paged.insert<V: Copy>(mut me: Paged<V>, extent: u64, move v: V) {
+    let page = me.pages.entry(extent / PAGE, sorted.Map.new<u64, V>())
+    if page[0].1.contains(extent) {
+        let held = page[0].1.held(extent, "it is there")
+        held[0].1 = v
+        return
+    }
+    let _ = page[0].1.insert(extent, move v)
+    me.count += 1
+}
+
+pub fn Paged.remove<V: Copy>(mut me: Paged<V>, extent: u64) {
+    if !me.contains(extent) {
+        return
+    }
+    me.count -= 1
+    let page = me.pages.held(extent / PAGE, "its page")
+    if page[0].1.len() > 1 {
+        let _ = page[0].1.remove(extent)
+        return
+    }
+    let _ = me.pages.remove(extent / PAGE)
+}
+
+/// Every entry, in order.
+pub fn Paged.each<V: Copy>(me: Paged<V>, f: (u64, V) -> ()) {
+    for page in me.pages.entries_view() {
+        for e in page.1.entries_view() {
+            f(e.0, e.1)
+        }
+    }
+}
+
+/// One map page's entries, in order.
+pub fn Paged.page<V: Copy>(me: Paged<V>, page: u64) -> Vec<(u64, V)> {
+    if me.pages.get_view(page) is .Some(p) { p.pairs() } else { [] }
+}
+
+/// The extents whose value `f` takes, in order.
+pub fn Paged.keys_of<V: Copy>(me: Paged<V>, f: (V) -> bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    me.each({ e, v => if f(v) { out.push(e) } })
+    out
+}
+
+pub fn Paged.count_of<V: Copy>(me: Paged<V>, f: (V) -> bool) -> u64 {
+    let n = 0u64
+    me.each({ _, v => if f(v) { n += 1 } })
+    n
+}

@@ -1,0 +1,158 @@
+/// The test Worker: a route for each thing the platform does.
+namespace app
+
+/// The Worker itself. It holds no state of its own.
+@export("app")
+pub fn app() needs { worker.Host } {
+    worker.serve((), { _me, move ev => try heard(ev) })
+}
+
+/// What goes on after an answer: `wait_until`'s tasks.
+enum Job {
+    /// Writes these numbers' lines to a body somebody reads.
+    Count { writer: worker.PipeWriter, lines: u64, pause_ms: u64 },
+    /// Writes what a request brings to a body somebody reads.
+    Echo { from: worker.ByteStream, to: worker.PipeWriter },
+    /// Says a line to a room, a while later.
+    Tell { env: worker.Env, room: str, line: str },
+}
+
+priv fn heard(move ev: worker.Event) -> worker.Answer needs { worker.Host } fails { base.Oops } {
+    match move ev {
+        .Fetch { req, env, ctx } => .Response(routed(req, env, ctx)?),
+        .Queue { batch, env, ctx: _ } => { consumed(batch, env)?; .Done }
+        .Task(t) => { t.take<Job>().run()?; .Done }
+        .Call { name, args } => called(name, args)?,
+        _ => fail base.oops("an event this Worker does not know"),
+    }
+}
+
+/// What JavaScript calls by name: `Greeter.greet` answers at once,
+/// `Greeter.later` waits first, and `each` is a callback's.
+priv fn called(name: str, args: [worker.JsValue]) -> worker.Answer needs { worker.Host } fails { base.Oops } {
+    let who = if args.len() > 0 { args[0].as_string() ?? "?" } else { "nobody" }
+    match name {
+        "Greeter.greet" => .Value(worker.JsValue.from_str("hello $who")),
+        "Greeter.later" => { worker.sleep_ms(5); .Value(worker.JsValue.from_str("later $who")) }
+        "each" => .Value(worker.JsValue.from_f64((args[0].as_f64() ?? 0.0) * 2.0)),
+        _ => fail base.oops("no method $name"),
+    }
+}
+
+fn Job.run(move job: Job) needs { worker.Host } fails { base.Oops } {
+    match move job {
+        .Count { writer, lines, pause_ms } => {
+            for i in 0..lines {
+                worker.sleep_ms(pause_ms)
+                if !writer.write(base.bytes("line $i\n")) { worker.console_log("count: nobody reads"); return }
+            }
+            writer.close()
+        }
+        .Echo { from, to } => {
+            while from.next()? is .Some(piece) {
+                if !to.write(piece) { from.cancel(); return }
+            }
+            to.close()
+        }
+        .Tell { env, room, line } => {
+            worker.sleep_ms(20)
+            let _said = env.durable_object("ROOM")?.get_by_name(room)?.fetch_with_str("http://room/say?line=$line")?
+        }
+    }
+}
+
+/// `name=…` of the query, or "".
+fn asked(url: std.url.Url, name: str) -> str {
+    let query = url.query ?? ""
+    for pair in query.split("&") {
+        if pair.starts_with("$name=") { return pair[name.len() + 1..].clone() }
+    }
+    ""
+}
+
+fn number(url: std.url.Url, name: str, otherwise: u64) -> u64 {
+    std.num.parse_u64(asked(url, name)) ?? otherwise
+}
+
+priv fn routed(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let url = req.url()?
+    match url.path {
+        "/hello" => worker.Response.ok("hello from Blood")?,
+        "/echo" => {
+            let pipe = worker.Pipe.new()
+            ctx.wait_until(Job.Echo { from: req.stream()?, to: pipe.writer })
+            worker.Response.from_stream(pipe.body)?
+        }
+        "/count" => {
+            let pipe = worker.Pipe.new()
+            ctx.wait_until(Job.Count { writer: pipe.writer, lines: number(url, "lines", 3), pause_ms: number(url, "pause", 1) })
+            worker.Response.from_stream(pipe.body)?.with_header("content-type", "text/plain")?
+        }
+        "/text" => {
+            let said = req.text()?
+            worker.Response.from_json<Said>(Said { length: said.len(), text: said, method: req.method().as_str(), kind: req.headers().get("content-type")? })?
+        }
+        "/twice" => {
+            let first = req.text()?
+            let again = match (try req.text()) { .Ok(_) => "read twice", .Err(e) => e.says }
+            worker.Response.ok("$first; $again")?
+        }
+        "/nested" => {
+            let text = req.text()?
+            let v = js.parse(text) catch { e => fail base.oops(js.says(e)) }
+            worker.Response.ok(if v is .Object { keys: _, values: _ } { "an object" } else { "none" })?
+        }
+        "/out" => outside(req)?,
+        "/later" => {
+            ctx.wait_until(Job.Tell { env, room: asked(url, "room"), line: asked(url, "line") })
+            worker.Response.ok("soon")?
+        }
+        "/send" => {
+            let messages = [Order { room: asked(url, "room"), line: "one", tries: 1 }, Order { room: asked(url, "room"), line: "two", tries: 2 }]
+            env.queue("ORDERS")?.send_batch(messages)?
+            env.queue("ORDERS")?.send(Order { room: asked(url, "room"), line: "three", tries: 1 })?
+            worker.Response.ok("sent")?
+        }
+        "/bucket" => bucket(env)?,
+        "/waits" => waits(url)?,
+        "/together" => together(env)?,
+        "/locks" => locks(number(url, "n", 1), asked(url, "held") == "1")?,
+        "/arena" => arena(number(url, "n", 1), number(url, "hold", 0), number(url, "big", 0))?,
+        "/values" => values(env)?,
+        "/fails" => fail base.oops("this route fails"),
+        "/trap" => { worker.sleep_ms(1); worker.broken("the trap route") }
+        "/hang" => {
+            // a cancelled request ends here, while it waits
+            worker.sleep_ms(number(url, "ms", 60_000))
+            worker.Response.ok("woke up")?
+        }
+        path => {
+            if path.starts_with("/room/") {
+                let name = path.split("/")[2].clone()
+                return env.durable_object("ROOM")?.get_by_name(name)?.fetch_with_request(req)?
+            }
+            worker.Response.error("no such route", 404)?
+        }
+    }
+}
+
+@derive(shape.Serde)
+struct Said { length: u64, text: str, method: str, kind: Option<str> }
+
+@derive(shape.Serde)
+struct Order { room: str, line: str, tries: u16 }
+
+/// Each order said in its room, all at once; one that says so is asked for
+/// again until its `tries`th delivery.
+priv fn consumed(batch: worker.MessageBatch, env: worker.Env) needs { worker.Host } fails { base.Oops } {
+    let rooms = env.durable_object("ROOM")?
+    let said = worker.join_all(batch.messages<Order>()?, { m => try deliver(rooms, m) })
+    for one in move said { let _done = one? }
+}
+
+priv fn deliver(rooms: worker.ObjectNamespace, m: worker.Message<Order>) needs { worker.Host } fails { base.Oops } {
+    let order = m.body()
+    if m.raw().attempts() < order.tries { m.raw().retry_after(0); return }
+    let _said = rooms.get_by_name(order.room)?.fetch_with_str("http://room/say?line=${order.line}.${m.raw().attempts()}")?
+    m.raw().ack()
+}

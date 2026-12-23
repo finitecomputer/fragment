@@ -1,0 +1,301 @@
+/// A passkey's public key as an authenticator gives it (COSE, RFC 9052 and
+/// 9053), and what is signed with it. The signatures' arithmetic is
+/// `fragment.crypto`'s (P-256, RSA) and `fragment.tls`' (P-384).
+namespace fragment.identity_door.webauthn
+
+@derive(Copy, Eq)
+pub enum Curve { P256, P384, P521 }
+
+@derive(Eq)
+pub enum Key {
+    Ec { curve: Curve, x: Vec<u8>, y: Vec<u8> },
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+}
+
+/// The key with the algorithm it was made for.
+@derive(Eq)
+pub struct CoseKey {
+    pub alg: Alg,
+    pub key: Key,
+}
+
+/// A coordinate's bytes.
+priv fn Curve.len(c: Curve) -> u64 {
+    match c {
+        .P256 => 32,
+        .P384 => 48,
+        .P521 => 66,
+    }
+}
+
+/// Its name in what the door keeps, as the Rust door writes it.
+priv fn Curve.name(c: Curve) -> str {
+    match c {
+        .P256 => "SECP256R1",
+        .P384 => "SECP384R1",
+        .P521 => "SECP521R1",
+    }
+}
+
+priv fn curve_named(name: str) -> Option<Curve> {
+    match name {
+        "SECP256R1" => .Some(Curve.P256),
+        "SECP384R1" => .Some(Curve.P384),
+        "SECP521R1" => .Some(Curve.P521),
+        _ => .None,
+    }
+}
+
+/// A map's member that has to be there and be a number.
+priv fn number_at(m: Cbor, key: i64) -> Cbor fails { Error } {
+    let v = m.get(cbor_int(key)) ?? fail Error.CoseKeyInvalidCbor
+    if !(v is .Int { .. }) {
+        fail Error.CoseKeyInvalidCbor
+    }
+    v
+}
+
+/// A map's member that has to be there and be bytes.
+priv fn bytes_at(m: Cbor, key: i64) -> Vec<u8> fails { Error } {
+    match m.get(cbor_int(key)) {
+        .Some(.Bytes(b)) => b,
+        _ => fail Error.CoseKeyInvalidCbor,
+    }
+}
+
+/// The key an authenticator's data carries: well formed, on its curve, and
+/// one this door could check a signature by.
+pub fn CoseKey.read(m: Cbor) -> CoseKey fails { Error } {
+    if !(m is .Map(_)) {
+        fail Error.CoseKeyInvalidCbor
+    }
+    let kind = number_at(m, 1)?
+    let alg = alg_of_id(number_at(m, 3)?) ?? fail Error.CoseKeyInvalidAlgorithm
+    if kind == cbor_int(2) && (alg == Alg.Es256 || alg == Alg.Es384 || alg == Alg.Es521) {
+        return CoseKey { alg, key: ec_key(m)? }
+    }
+    if kind == cbor_int(3) && alg == Alg.Rs256 {
+        return CoseKey { alg, key: rsa_key(m)? }
+    }
+    if kind == cbor_int(1) && alg == Alg.EdDsa {
+        fail ed_refusal(m)?
+    }
+    fail Error.CoseKeyInvalidType
+}
+
+priv fn ec_key(m: Cbor) -> Key fails { Error } {
+    let named = number_at(m, -1)?
+    let curves: [Curve; 3] = [Curve.P256, Curve.P384, Curve.P521]
+    let i = [cbor_int(1), cbor_int(2), cbor_int(3)].find_index({ n => n == named }) ?? fail Error.CoseKeyInvalidCurve
+    let curve = curves[i]
+    let x = bytes_at(m, -2)?
+    let y = bytes_at(m, -3)?
+    if x.len() != curve.len() || y.len() != curve.len() {
+        fail Error.CoseKeyInvalidCoordinates
+    }
+    if !on_curve(curve, point_of(x, y)) {
+        fail Error.EcdsaPointInvalid
+    }
+    Key.Ec { curve, x, y }
+}
+
+/// 0x04, x, y (SEC 1, 2.3.3).
+priv fn point_of(x: [u8], y: [u8]) -> Vec<u8> {
+    let point: Vec<u8> = [4u8]
+    point.push_bytes(x)
+    point.push_bytes(y)
+    point
+}
+
+/// Whether an uncompressed point is one of the curve's. P-521 has no
+/// arithmetic here, so none is: a passkey may not be made with it anyway
+/// (`ALGS`).
+priv fn on_curve(curve: Curve, point: [u8]) -> bool {
+    match curve {
+        .P256 => tls.ec_point_valid(tls.Curve.P256, point),
+        .P384 => tls.ec_point_valid(tls.Curve.P384, point),
+        .P521 => false,
+    }
+}
+
+/// 2048 bits exactly, an odd exponent of three bytes: what the crate takes,
+/// and the first bit set besides, as `fragment.crypto` checks no shorter key.
+priv fn rsa_key(m: Cbor) -> Key fails { Error } {
+    let n = bytes_at(m, -1)?
+    let e = bytes_at(m, -2)?
+    if n.len() != 256 || e.len() != 3 {
+        fail Error.CoseKeyInvalidRsa
+    }
+    let exponent = bare(e)
+    let small = exponent.is_empty() || exponent == [1u8]
+    if n[0] < 0x80 || n[255] % 2 == 0 || e[2] % 2 == 0 || small {
+        fail Error.RsaParametersInvalid
+    }
+    Key.Rsa { n, e }
+}
+
+/// A number's bytes with no zeros in front.
+priv fn bare(n: [u8]) -> Vec<u8> {
+    seq.skip_while(n, { b => b == 0 })
+}
+
+/// An Ed25519 or Ed448 key is refused, and first for its shape.
+priv fn ed_refusal(m: Cbor) -> Error fails { Error } {
+    let curve = number_at(m, -1)?
+    let len = if curve == cbor_int(6) { 32u64 } else if curve == cbor_int(7) { 57u64 } else { fail Error.CoseKeyInvalidCurve }
+    if bytes_at(m, -2)?.len() != len {
+        fail Error.CoseKeyInvalidEdX
+    }
+    Error.CoseKeyEdUnsupported
+}
+
+/// Whether `signature` is this key's over `message`. The hash is the
+/// curve's: SHA-256 for P-256 and RSA, SHA-384 for P-384. An ECDSA
+/// signature that is no pair of numbers is told apart from a wrong one.
+pub fn CoseKey.verify(me: CoseKey, message: [u8], signature: [u8]) -> bool fails { Error } {
+    match me.key {
+        .Ec { curve, x, y } => match curve {
+            .P256 => p256_verify(point_of(x, y), message, signature)?,
+            .P384 => {
+                if !p384_signature(signature) {
+                    fail Error.SignatureInvalid
+                }
+                (try tls.ecdsa_verify(tls.Curve.P384, point_of(x, y), std.crypto.sha384(message), signature)).is_ok()
+            }
+            .P521 => false,
+        },
+        .Rsa { n, e } => (try fragment.crypto.rsa_pkcs1_sha256_verify(n, bare(e), message, signature)).is_ok(),
+    }
+}
+
+priv fn p256_verify(point: [u8], message: [u8], signature: [u8]) -> bool fails { Error } {
+    let key = fragment.crypto.VerifyingKey.from_sec1_bytes(point) catch { _ => fail Error.EcdsaPointInvalid }
+    let sig = fragment.crypto.Signature.from_der(signature) catch { _ => fail Error.SignatureInvalid }
+    (try key.verify(message, sig)).is_ok()
+}
+
+/// The order of P-384's points (SP 800-186, 3.2.1.4).
+priv const P384_ORDER: [u8; 48] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc7, 0x63, 0x4d, 0x81, 0xf4, 0x37, 0x2d, 0xdf,
+    0x58, 0x1a, 0x0d, 0xb2, 0x48, 0xb0, 0xa7, 0x7a, 0xec, 0xec, 0x19, 0x6a, 0xcc, 0xc5, 0x29, 0x73,
+]
+
+/// Whether it is a P-384 signature at all: a DER sequence of two integers,
+/// each from 1 to the order less one. (`tls.ecdsa_verify` refuses any other
+/// too, without saying which it was.)
+priv fn p384_signature(der: [u8]) -> bool {
+    // two numbers of 49 bytes at most, so every length is one byte
+    if der.len() < 8 || der.len() > 104 || der[0] != 0x30 || der[1].to_u64() != der.len() - 2 {
+        return false
+    }
+    let at = 2u64
+    p384_scalar(der, mut at) && p384_scalar(der, mut at) && at == der.len()
+}
+
+priv fn p384_scalar(der: [u8], mut at: u64) -> bool {
+    if der.len() - at < 3 || der[at] != 2 {
+        return false
+    }
+    let len = der[at + 1].to_u64()
+    if len == 0 || len > der.len() - at - 2 {
+        return false
+    }
+    let number = der[at + 2..at + 2 + len].to_vec()
+    at += 2 + len
+    let padded = len > 1 && number[0] == 0 && number[1] < 0x80
+    let digits = bare(number)
+    number[0] < 0x80 && !padded && !digits.is_empty() && under(digits, P384_ORDER)
+}
+
+/// Whether the first number, with no zeros in front, is under the second.
+priv fn under(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return a.len() < b.len()
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return a[i] < b[i]
+        }
+    }
+    false
+}
+
+/// `{"type_": "ES256", "key": {"EC_EC2": {"curve": "SECP256R1", "x": …, "y": …}}}`,
+/// or `{"RSA": {"n": …, "e": [1, 0, 1]}}`: as the Rust door keeps it.
+impl std.Json for CoseKey {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let inner = js.Out.new()
+        let kind = match x.key {
+            .Ec { curve, x, y } => {
+                inner.field("curve", curve.name())
+                inner.field("x", base64.encode_url(x))
+                inner.field("y", base64.encode_url(y))
+                "EC_EC2"
+            }
+            .Rsa { n, e } => {
+                inner.field("n", base64.encode_url(n))
+                inner.field("e", e)
+                "RSA"
+            }
+        }
+        let key = js.Out.new()
+        key.raw(kind, inner.text())
+        let o = js.Out.new()
+        o.field("type_", x.alg)
+        o.raw("key", key.text())
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        CoseKey.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let alg: Alg = f.need("type_")?
+        let held: KeptKey = f.need("key")?
+        CoseKey { alg, key: held.key }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a public key")
+    }
+}
+
+/// The key alone, read back.
+priv struct KeptKey { priv key: Key }
+
+impl std.Json for KeptKey {
+    fn to_json(_x: Self, mut _out: [u8], mut _at: u64) {
+        base.broken("a kept key is only read")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        KeptKey.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let v = js.variant(bytes, mut at, depth)?
+        match v.name {
+            "EC_EC2" => {
+                let k: KeptEc = v.value()?
+                let curve = curve_named(k.curve) ?? fail js.refused(start, "unknown variant `${k.curve}`")
+                KeptKey { key: Key.Ec { curve, x: k.x.bytes, y: k.y.bytes } }
+            }
+            "RSA" => {
+                let k: KeptRsa = v.value()?
+                if k.e.len() != 3 {
+                    fail js.refused(start, "an RSA exponent is three bytes")
+                }
+                KeptKey { key: Key.Rsa { n: k.n.bytes, e: k.e } }
+            }
+            _ => fail v.unknown(),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a public key")
+    }
+}
+
+@derive(std.Json)
+priv struct KeptEc { priv curve: str, priv x: B64, priv y: B64 }
+
+@derive(std.Json)
+priv struct KeptRsa { priv n: B64, priv e: Vec<u8> }

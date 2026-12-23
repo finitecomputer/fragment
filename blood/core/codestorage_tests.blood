@@ -1,0 +1,281 @@
+namespace fragment.core.codestorage
+
+/// A local fleet's code.storage, at a loopback address, is reached
+/// through the egress; a deployment's, and anything that only looks
+/// local, directly.
+test "a guest reaches only a loopback code storage through its egress" {
+    let through = "http://${fragment.core.codestorage.GUEST_HOST}"
+    for local in ["http://127.0.0.1:8792", "http://localhost:8792", "http://[::1]:8792", "http://127.0.0.1:8792/"] {
+        assert fragment.core.codestorage.guest_api(local) == .Some(through.clone()) // {local}
+    }
+    for direct in ["https://api.finite.code.storage", "http://127.0.0.1.example.com:8792", "http://localhost.example.com", "not a url", ""] {
+        assert fragment.core.codestorage.guest_api(direct) == .None // {direct}
+    }
+}
+
+priv fn key_pem() -> str {
+    let bytes: [u8; 32] = [9u8; 32]
+    base.sure((try fragment.crypto.SigningKey.from_slice(bytes)), "a key").to_pkcs8_pem()
+}
+
+test "tokens verify and carry claims" {
+    let pem = key_pem()
+    let key = OrgKey.from_pem(pem.replace("\n", "\\n"))?
+    let t = key.token(Claims { iss: "org", sub: "editor:ab", repo: "r-1", scopes: ["git:read", "git:write"], iat: 100, exp: 1000 })
+    let parts: Vec<str> = t.split(".")
+    assert parts.len() == 3
+    let claims = js.parse_bytes(base64.decode_url(parts[1])?)?
+    assert claims == js.obj([
+        ("iss", js.text("org")),
+        ("sub", js.text("editor:ab")),
+        ("repo", js.text("r-1")),
+        ("scopes", js.list([js.text("git:read"), js.text("git:write")])),
+        ("iat", shape.of(100i64)),
+        ("exp", shape.of(1000i64)),
+    ])
+    let sig = fragment.crypto.Signature.from_slice(base64.decode_url(parts[2])?)?
+    let vk = fragment.crypto.SigningKey.from_pkcs8_pem(pem)?.verifying_key()
+    vk.verify(std.bytes.of_str("${parts[0]}.${parts[1]}"), sig)?
+    assert (try OrgKey.from_pem("not a key")).is_err()
+}
+
+test "the token cache serves fresh tokens and stays bounded" {
+    let cache = TokenCache.new(3)
+    cache.insert("r1", ["git:read"], "t1", 1_000, 0)
+    assert cache.get("r1", ["git:read"], 900, 60) == .Some("t1")
+    assert cache.get("r1", ["git:read"], 940, 60) == .None // within the margin of its expiry
+    assert cache.get("r1", ["git:write"], 0, 60) == .None // keyed by its scopes
+    cache.insert("r2", ["git:read"], "t2", 500, 0)
+    cache.insert("r3", ["git:read"], "t3", 2_000, 0)
+    assert cache.entries.len() == 3
+    // full: the entry nearest its expiry goes
+    cache.insert("r4", ["git:read"], "t4", 3_000, 0)
+    assert cache.entries.len() == 3
+    assert cache.get("r2", ["git:read"], 0, 60) == .None
+    assert cache.get("r1", ["git:read"], 0, 60) == .Some("t1")
+    // replacing a present key evicts nothing
+    cache.insert("r4", ["git:read"], "t4b", 3_100, 0)
+    assert (cache.entries.len(), cache.get("r4", ["git:read"], 0, 60)) == (3, .Some("t4b"))
+    // an insert drops every expired entry first
+    cache.insert("r5", ["git:read"], "t5", 5_000, 2_500)
+    assert cache.entries.len() == 2 // r1 (1000) and r3 (2000) expired by 2500
+    assert cache.get("r4", ["git:read"], 2_500, 60) == .Some("t4b")
+}
+
+test "response shapes" {
+    let sha = std.text.repeat("a", 40)
+    assert branch_head(js.obj([("branch", js.obj([("head_sha", shape.of(sha))]))])) == .Some(sha.clone())
+    assert branch_head(js.obj([("branch", js.obj([("head_sha", js.text("short"))]))])) == .None
+    let page = js.obj([
+        ("files", js.list([js.obj([
+            ("path", js.text("a.md")),
+            ("size", shape.of(3i64)),
+            ("mode", js.text("100644")),
+            ("type", js.text("blob")),
+            ("last_commit_sha", shape.of(sha)),
+        ]), js.obj([("path", js.text("dir")), ("size", shape.of(0i64)), ("type", js.text("tree")), ("last_commit_sha", shape.of(sha))])])),
+        ("has_more", js.yes(true)),
+        ("next_cursor", js.text("c2")),
+    ])
+    let listed = tree_page(page)?
+    assert listed.entries.len() == 1
+    assert listed.entries[0].path.as_str() == "a.md"
+    assert listed.next == .Some("c2")
+    // a path the platform never writes is refused, never an entry
+    let planted = js.obj([
+        ("files", js.list([js.obj([
+            ("path", js.text("/Users/x/Library/LaunchAgents/a.plist")),
+            ("size", shape.of(3i64)),
+            ("type", js.text("blob")),
+            ("last_commit_sha", shape.of(sha)),
+        ]), js.obj([
+            ("path", js.text("../up.txt")),
+            ("size", shape.of(3i64)),
+            ("type", js.text("blob")),
+            ("last_commit_sha", shape.of(sha)),
+        ]), js.obj([("path", js.text("ok.txt")), ("size", shape.of(3i64)), ("type", js.text("blob")), ("last_commit_sha", shape.of(sha))])])),
+    ])
+    let listed = tree_page(planted)?
+    assert listed.entries.map({ e => e.path.as_str() }) == ["ok.txt"]
+    assert listed.refused == [fragment.proto.NotRepoPath { v0: "/Users/x/Library/LaunchAgents/a.plist" }, fragment.proto.NotRepoPath { v0: "../up.txt" }]
+    assert (try tree_page(js.obj([("files", js.list([js.obj([("path", js.text("x"))])]))]))).is_err()
+    // a size or last commit that is missing is refused, never read as 0 or ""
+    assert (try tree_page(js.obj([("files", js.list([js.obj([("path", js.text("x")), ("size", shape.of(1i64)), ("type", js.text("blob"))])]))]))).is_err()
+    assert (try tree_page(js.obj([
+        ("files", js.list([js.obj([("path", js.text("x")), ("last_commit_sha", shape.of(sha)), ("type", js.text("blob"))])])),
+    ]))).is_err()
+    // the last page ends the listing; a page with more and no cursor fails
+    assert tree_page(js.obj([("files", js.list([])), ("has_more", js.yes(false))]))?.next == .None
+    assert (try tree_page(js.obj([("files", js.list([])), ("has_more", js.yes(true))]))).is_err()
+    assert (try tree_page(js.obj([("files", js.list([])), ("has_more", js.yes(true)), ("next_cursor", js.text(""))]))).is_err()
+    let repos = js.obj([
+        ("repos", js.list([js.obj([("repo_name", js.text("a")), ("url", js.text("u-a"))]), js.obj([("repo_name", js.text("b")), ("url", js.text("u-b"))])])),
+        ("has_more", js.yes(true)),
+        ("next_cursor", js.text("c2")),
+    ])
+    assert listed_repo_url(repos, "b") == .Some("u-b") && listed_repo_url(repos, "c") == .None
+    assert next_repos_cursor(repos) == .Some("c2")
+    assert next_repos_cursor(js.obj([("repos", js.list([])), ("has_more", js.yes(false)), ("next_cursor", js.text("c3"))])) == .None
+    assert next_repos_cursor(js.obj([("repos", js.list([])), ("has_more", js.yes(true))])) == .None
+}
+
+/// Goal: a new fragment's repo name carries its life's own key, so a
+/// name made again, by its owner or anyone, never names a repo an
+/// earlier life made (a delete deletes that one), while a seed's try
+/// again in the same life names the same repo. Method: names derived
+/// for one life twice, a second life of the same name, another name,
+/// and the inputs the derivation refuses.
+test "a repo name is its lifes" {
+    let (first_life, second_life) = (fragment.core.npub.identity_of(std.text.repeat("a", 64)), fragment.core.npub.identity_of(std.text.repeat("b", 64)))
+    let first = base.must(repo_name("e2e--", "todo--k3x9", first_life), "it is there")
+    assert first.starts_with("e2e--todo--k3x9--") // {first}
+    assert first.len() == "e2e--todo--k3x9--".len() + REPO_LIFE_HEX // {first}
+    assert std.bytes.of_str(first["e2e--todo--k3x9--".len()..]).all({ b => std.text.is_ascii_hexdigit(b) }) // {first}
+    // the same life, again (a seed's try after a lost answer): the same repo
+    assert repo_name("e2e--", "todo--k3x9", first_life) == .Some(first.clone())
+    // the name made again (deleted, then created, by anyone): another repo
+    let second = base.must(repo_name("e2e--", "todo--k3x9", second_life), "it is there")
+    assert second != first
+    assert second.starts_with("e2e--todo--k3x9--") // {second}
+    // production's has no prefix; another name is another repo
+    assert base.must(repo_name("", "todo--k3x9", first_life), "it is there").starts_with("todo--k3x9--")
+    assert repo_name("", "notes--k3x9", first_life) != repo_name("", "todo--k3x9", first_life)
+    // not a fragment's name, or not a key's npub: no name
+    for (fragment, life) in [("todo", first_life.clone()), ("Todo--k3x9", first_life.clone()), ("todo.paul", first_life.clone()), ("todo--k3x9", "id:short"), ("todo--k3x9", "npub1x"), ("todo--k3x9", std.text.repeat("a", 64))] {
+        assert repo_name("", fragment, life) == .None // {fragment} {life}
+    }
+}
+
+/// Goal: a repo's delete is done once the service says it is gone,
+/// however often it is asked (a wipe run again asks again), and only
+/// then. Method: the service's documented answers, and others.
+test "a repo delete is done once it is gone" {
+    assert repo_deleted(200, b"{\"message\":\"deletion initiated\",\"repo_name\":\"x\"}") == RepoDeleted.Now
+    assert repo_deleted(404, b"") == RepoDeleted.Already // never there
+    assert repo_deleted(410, b"") == RepoDeleted.Already // gone
+    let deleted = b"{\"code\":\"repository_deleted\",\"detail\":\"repository already deleted\",\"status\":409}"
+    assert repo_deleted(409, deleted) == RepoDeleted.Already // a replay
+    assert repo_deleted(409, b"{\"code\":\"repository_thawing\"}") == RepoDeleted.Transient // a 409 that is not a delete's
+    for status in [408u16, 425, 429, 500, 502, 503, 504] {
+        assert repo_deleted(status, b"{}") == RepoDeleted.Transient // {status}: a retry may pass
+    }
+    for status in [400u16, 401, 403, 405, 422] {
+        assert repo_deleted(status, b"{}") == RepoDeleted.Refused // {status}: the same call cannot pass
+    }
+}
+
+/// The service's answer to a merge preview.
+priv fn preview(live: str, main: str, base_sha: str, result: str) -> std.json.Value {
+    js.obj([
+        ("status", js.text("clean")),
+        ("result", shape.of(result)),
+        ("source_branch", js.text("main")),
+        ("target_branch", js.text("live")),
+        ("source_tip_sha", shape.of(main)),
+        ("target_tip_sha", shape.of(live)),
+        ("merge_base_sha", shape.of(base_sha)),
+        ("conflict_paths", js.list([])),
+        ("conflicts", js.list([])),
+    ])
+}
+
+/// Goal: a deploy's steps follow the preview, and an answer that names
+/// no tips, an unknown result, or a diverged live without its merge
+/// base is refused, never read as a fast-forward. Method: the service's
+/// documented answers, and broken ones.
+test "a deploy follows the merge preview" {
+    let (live, main, base_sha) = (std.text.repeat("1", 40), std.text.repeat("2", 40), std.text.repeat("3", 40))
+    assert promotion(preview(live, main, base_sha, "fast_forward")) == .Some(Promotion.FastForward { live: live.clone() })
+    assert promotion(preview(live, main, base_sha, "no_op")) == .Some(Promotion.Restore { live: live.clone(), main: main.clone() })
+    assert promotion(preview(live, main, base_sha, "merge_commit")) == .Some(Promotion.RestoreThenMerge { live: live.clone(), base: base_sha.clone() })
+    let same = preview(live, main, base_sha, "no_op")
+    js.put(mut same, "source_tip_sha", shape.of(live))
+    assert promotion(same) == .Some(Promotion.Current { live: live.clone() })
+    assert promotion(preview(live, main, base_sha, "unknown")) == .None
+    let baseless = preview(live, main, base_sha, "merge_commit")
+    js.put(mut baseless, "merge_base_sha", js.text(""))
+    assert promotion(baseless) == .None
+    let tipless = preview(live, main, base_sha, "fast_forward")
+    js.put(mut tipless, "target_tip_sha", js.text("short"))
+    assert promotion(tipless) == .None
+
+    assert merge_conflicted(b"{\"error\":\"merge conflict\",\"conflict_type\":\"merge_conflict\",\"conflict_paths\":[\"a\"]}")
+    assert merge_conflicted(b"{\"type\":\"about:blank\",\"title\":\"Conflict\",\"status\":409,\"code\":\"merge_conflict\"}")
+    assert !merge_conflicted(b"{\"result\":{\"status\":\"precondition_failed\"}}") // a stale expected sha is not a conflict
+    assert !merge_conflicted(b"not json")
+
+    // the service's answer, read from a preview (2026-10-05)
+    let unchanged = b"{\"commit\":null,\"result\":{\"target_branch\":\"\",\"branch\":\"\",\"old_sha\":\"\",\"new_sha\":\"\",\"success\":false,\"status\":\"precondition_failed\",\"message\":\"no changes to commit\"}}"
+    assert nothing_to_commit(unchanged)
+    assert !nothing_to_commit(b"{\"result\":{\"status\":\"precondition_failed\",\"message\":\"expected branch head did not match current tip\"}}") // a stale expected sha is no such answer
+    assert !nothing_to_commit(b"not json")
+
+    let line = restore_commit("live", base_sha, live, "deploy x", ("a", "a@x"))
+    assert line.ends_with("\n") && line.lines().len() == 1 // {line:?}
+    let meta = js.at(js.parse(line)?, "metadata")
+    assert js.at(meta, "base_ref").as_str() == .Some(base_sha) && js.at(meta, "expected_target_sha").as_str() == .Some(live)
+}
+
+/// `git args…` in `dir`, given `input`: what it said, once it worked.
+priv fn git(dir: str, args: Vec<str>, input: str) -> Vec<u8> needs { os.All } fails { os.Error } {
+    let given = paths.join(dir, ".given")
+    files.write_text(given, input)?
+    let file = files.open(given)?
+
+    let ran = try proc.Command.new("git")
+        .args(["-c", "core.protectNTFS=true", "-c", "core.protectHFS=false", "-C"])
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(proc.Stdio.To { fd: file.raw_fd() })
+        .output()
+    file.close()
+    let out = ran?
+    assert out.status.success() // git {args:?}
+    out.stdout.clone()
+}
+
+/// Goal (FIN-863): `git_takes` is git's own rule, held to the `git`
+/// here with its Linux defaults: each name below, as a file's name at
+/// the top and in a folder, and as a folder's, is taken or refused as
+/// git's index takes or refuses it (`update-index`). Paths a repo path
+/// refuses already are never asked.
+test "git takes what git takes" {
+    let heads = [".git", ".GIT", ".gIt", "git~1", "GIT~1", "Git~1", "git~2", "git~10", ".gi", "git", ".git~1", "~git", "x"]
+    let tails = ["", ".", "..", " ", ". .", " x", ":", ":x", "::$$INDEX_ALLOCATION", ".x", "x", "ignore", "modules", "~1", ".part-0001-of-0002"]
+    let names: Vec<str> = seq.flat_map(heads, { h => seq.map(tails, { t => "$h$t" }) })
+    names.append_cloned(["\u{200c}.git", ".g\u{200c}it", ".git\u{200c}", "con", "a:b", "trailing.", " leading", "..."])
+    let asked: Vec<str> = []
+    for i in 0..names.len() {
+        for p in [names[i].clone(), "c$i/${names[i]}", "d$i/${names[i]}/f"] {
+            if fragment.proto.valid_repo_path(p) { asked.push(p.clone()) }
+        }
+    }
+
+    provide { os.Host } {
+        let dir = paths.join(os.temp_dir(), "fragment-git-takes-${os.pid()}-${os.now_ns()}")
+        files.create_dir_all(dir)?
+        let _ = git(dir, ["init", "-q"], "")?
+        let blob = std.text.from_utf8(git(dir, ["hash-object", "-w", "--stdin"], "")?)?
+        let info = ""
+        for p in asked {
+            info.push("100644 ${base.trimmed(blob)}\t$p\0")
+        }
+        let _ = git(dir, ["update-index", "-z", "--index-info"], info)?
+        let listed = std.text.from_utf8(git(dir, ["ls-files", "-z"], "")?)?
+        let _ = (try files.remove_dir_all(dir)).ok()
+        let taken = sorted.Set.of(listed.split("\0").filter({ p => !p.is_empty() }))
+
+        let wrong = asked.filter({ p => git_takes(p) != taken.contains(p) })
+        assert wrong.is_empty() // git takes these or refuses them, as git_takes does not: {wrong:?}
+        let refused = asked.filter({ p => !taken.contains(p) }).len()
+        assert refused >= 100 && taken.len() >= 300 // the names ask both ways: {refused} refused, {} taken
+    }
+    for p in ["home/a/.git", "home/a/.git/HEAD", "home/.GIT", "home/git~1/x", "home/.git. ", "home/.git::$$INDEX_ALLOCATION"] {
+        assert !git_takes(p) // {p}
+    }
+    for p in ["home/a/.gitignore", "home/.github/x", "home/~git", "home/.git.part-0001-of-0001", "home/git~2"] {
+        assert git_takes(p) // {p}
+    }
+}

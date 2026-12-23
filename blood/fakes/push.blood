@@ -1,0 +1,247 @@
+/// A web push service, and a receiver at `/notify` for the records a
+/// channel subscription delivers (phase 2 slice F).
+/// Subscriptions are made here as a browser would make them (a P-256 key
+/// and an auth secret per endpoint); a push is accepted only with a valid
+/// VAPID token for this service's origin, naming a contact a push service
+/// can reach (`reachable`), and decrypted as the browser would (RFC 8291),
+/// so tests read what the page would have shown.
+/// Levers: an endpoint that is gone (410), that fails a few times (503),
+/// or that is slow to answer. Each push is recorded with when it landed.
+namespace fragment.fakes.push
+
+struct Sub {
+    secret: fragment.crypto.SecretKey,
+    auth: Vec<u8>,
+    received: Vec<std.json.Value>,
+    /// When each push in `received` landed (`clock.now()`).
+    landed: Vec<u64>,
+    gone: bool,
+    failures: u32,
+    /// How long the endpoint waits before it answers each push, in
+    /// nanoseconds.
+    delay: u64,
+}
+
+struct State {
+    subs: sorted.Map<str, Sub> = sorted.Map.new(),
+    notified: Vec<std.json.Value> = [],
+    refused: Vec<str> = [],
+}
+
+pub struct PushService {
+    pub url: str,
+    state: std.sync.Mutex<State>,
+    server: fragment.fakes.http.Server,
+}
+
+/// What a page sends to `__push-sub`.
+pub struct Subscribed {
+    pub endpoint: str,
+    pub p256dh: str,
+    pub auth: str,
+}
+
+priv fn vapid_ok(header: str, origin: str) fails { base.Oops } {
+    let given = header.strip_prefix("vapid t=") ?? fail base.oops("not a vapid header")
+    let (t, k) = base.split_once(given, ", k=") ?? fail base.oops("not a vapid header")
+    let (signing_input, sig) = base.rsplit_once(t, ".") ?? fail base.oops("not a JWT")
+    let parts = signing_input.split(".")
+    if parts.len() < 2 {
+        fail base.oops("no claims")
+    }
+    let bytes = base64.decode_url(parts[1]) catch { _ => fail base.oops("claims") }
+    let claims = js.parse_bytes(bytes) catch { _ => fail base.oops("claims") }
+    let aud = js.at(claims, "aud")
+    if aud != js.text(origin) {
+        fail base.oops("aud ${aud.encode()} is not $origin")
+    }
+    let sub = js.at(claims, "sub").as_str() ?? ""
+    if !reachable(sub) {
+        fail base.oops("sub ${base.quoted(sub)} is no contact a push service can reach")
+    }
+    let point = base64.decode_url(k) catch { _ => fail base.oops("k") }
+    let key = fragment.crypto.VerifyingKey.from_sec1_bytes(point) catch { _ => fail base.oops("k is not a P-256 key") }
+    let signed = base64.decode_url(sig) catch { _ => fail base.oops("sig") }
+    let signature = fragment.crypto.Signature.from_slice(signed) catch { _ => fail base.oops("sig") }
+    key.verify(std.bytes.of_str(signing_input), signature) catch { _ => fail base.oops("the signature does not verify") }
+}
+
+/// Whether a token's `sub` names a contact, as Apple's push service holds
+/// it to (403 `BadJwtToken` otherwise): a `mailto:` or a URL (RFC 8292),
+/// on a domain that can exist, never the reserved `.invalid` (RFC 6761).
+/// Apple refuses an address it cannot reach (`localhost` too); the e2e's
+/// platform is on 127.0.0.1, so this fake holds the rest.
+priv fn reachable(sub: str) -> bool {
+    let host = match (try sub.strip_prefix("mailto:")) {
+        .Ok(address) => (base.rsplit_once(address, "@") ?? return false).1.clone(),
+        .Err(_) => {
+            let rest = sub.strip_prefix("https://") ?? sub.strip_prefix("http://") ?? return false
+            base.split_where(rest, { c => c == ':' || c == '/' })[0].clone()
+        }
+    }
+    !host.is_empty() && !std.text.ascii_lower_str(base.trim_end(host, ".")).ends_with(".invalid")
+}
+
+/// A browser's side of RFC 8291: one push's body decrypted with the
+/// subscription's key and auth secret. Written apart from the cell's
+/// `encrypt` (fragment_core::webpush), so the two halves meet only in the
+/// wire format, and each is checked against the RFC's section 5 example:
+/// a label both got wrong would still fail against a real browser.
+pub fn decrypt(ua_secret: fragment.crypto.SecretKey, auth: [u8], body: [u8]) -> Vec<u8> fails { base.Oops } {
+    // the aes128gcm header (RFC 8188 section 2.1): salt, record size, and
+    // the sender's key as the key id
+    if body.len < 16 || body.len - 16 < 5 {
+        fail base.oops("too short for an aes128gcm header")
+    }
+    let (salt, id_len) = (body[..16], body[20].to_u64())
+    if body.len - 21 < id_len {
+        fail base.oops("the key id overruns the body")
+    }
+    let (as_public, sealed) = (body[21..21 + id_len], body[21 + id_len..])
+    let sender = fragment.crypto.PublicKey.from_sec1_bytes(as_public) catch { _ => fail base.oops("the key id is not a P-256 point") }
+    let ecdh = ua_secret.diffie_hellman(sender)
+    // RFC 8291 section 3.4: the auth secret and both public keys make the
+    // input key; the salt makes the content key and nonce from it (RFC
+    // 8188 section 2.2)
+    let key_info = std.bytes.of_str("WebPush: info\0")
+    key_info.push_bytes(ua_secret.public_key().to_sec1_bytes())
+    key_info.push_bytes(as_public)
+    let ikm = [0u8; 32]
+    base.sure(try fragment.crypto.Hkdf.new(auth, ecdh).expand(key_info, mut ikm), "32 bytes is one HKDF block")
+    let content = fragment.crypto.Hkdf.new(salt, ikm)
+    let (cek, nonce) = ([0u8; 16], [0u8; 12])
+    base.sure(try content.expand(std.bytes.of_str("Content-Encoding: aes128gcm\0"), mut cek), "16 bytes is one HKDF block")
+    base.sure(try content.expand(std.bytes.of_str("Content-Encoding: nonce\0"), mut nonce), "12 bytes is one HKDF block")
+    let record = fragment.crypto.Aes128Gcm.new(cek).decrypt(nonce, sealed) catch { _ => fail base.oops("the record does not decrypt") }
+    // the last record ends with the delimiter 0x02, then any zero padding
+    let n = record.len()
+    while n > 0 && record[n - 1] == 0 {
+        n -= 1
+    }
+    if n == 0 || record[n - 1] != 0x02 {
+        fail base.oops("no last-record delimiter")
+    }
+    record.truncate(n - 1)
+    record
+}
+
+pub fn PushService.start() -> PushService needs { task.All } fails { os.Error } {
+    let server = fragment.fakes.http.Server.start(0)?
+    PushService { url: server.url.clone(), state: std.sync.Mutex.new(State {}), server }
+}
+
+/// Answers until `stop`: fork it.
+pub fn PushService.serves(me: PushService) needs { task.All } {
+    me.server.serves({ req => me.handles(req) })
+}
+
+pub fn PushService.stop(me: PushService) {
+    me.server.stop()
+}
+
+pub fn PushService.free(move me: PushService) needs { task.All } {
+    let PushService { state, server, .. } = move me
+    let _ = std.sync.Mutex.into_inner(move state)
+    server.free()
+}
+
+/// Its answer to one request, as its server gives it.
+pub fn PushService.handles(me: PushService, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    // a slow endpoint waits without holding the others up
+    if (try req.path.strip_prefix("/push/")) is .Ok(id) {
+        let delay = me.state.with({ mut s => match s.subs.get_view(id) { .Some(sub) => sub.delay, .None => 0u64 } })
+        if delay > 0 {
+            let _ = task.sleep(delay)
+        }
+    }
+    me.state.with({ mut s => answer(mut s, me.url, req) })
+}
+
+priv fn answer(mut s: State, origin: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    if req.path == "/notify" {
+        s.notified.push(js.parse_bytes(req.body) ?? std.json.Value.Null)
+        return fragment.fakes.http.Response.json(200, js.obj([("ok", js.yes(true))]))
+    }
+    let .Some(id) = (try req.path.strip_prefix("/push/")).ok() else { return fragment.fakes.http.Response.json(404, js.obj([])) }
+    if (try vapid_ok(req.header("authorization") ?? "", origin)) is .Err(why) {
+        s.refused.push(why.says)
+        return fragment.fakes.http.Response.json(403, js.obj([("error", js.text("vapid"))]))
+    }
+    if req.header("content-encoding") != .Some("aes128gcm") {
+        s.refused.push("content-encoding")
+        return fragment.fakes.http.Response.json(400, js.obj([]))
+    }
+    let .Some(sub) = s.subs.get(id) else { return fragment.fakes.http.Response.json(404, js.obj([])) }
+    if sub.gone {
+        return fragment.fakes.http.Response.json(410, js.obj([]))
+    }
+    if sub.failures > 0 {
+        if s.subs.get_mut(id) is .Some(held) {
+            held[0].1.failures -= 1
+        }
+        return fragment.fakes.http.Response.json(503, js.obj([]))
+    }
+    match (try decrypt(sub.secret, sub.auth, req.body)) {
+        .Ok(plain) => {
+            if s.subs.get_mut(id) is .Some(held) {
+                held[0].1.received.push(js.parse_bytes(plain) ?? std.json.Value.Null)
+                held[0].1.landed.push(clock.now())
+            }
+            fragment.fakes.http.Response.json(201, js.obj([]))
+        }
+        .Err(why) => {
+            s.refused.push(why.says)
+            fragment.fakes.http.Response.json(400, js.obj([]))
+        }
+    }
+}
+
+/// A browser's subscription at this service, under `id`.
+pub fn PushService.subscribe(me: PushService, id: str, seed: u8) -> Subscribed {
+    let secret = base.sure(try fragment.crypto.SecretKey.from_slice([std.num.max(seed, 1); 32]), "a valid scalar")
+    let auth = seq.repeat(seed, 16)
+    let p256dh = base64.encode_url(secret.public_key().to_sec1_bytes())
+    let sub = Sub { secret, auth: auth.clone(), received: [], landed: [], gone: false, failures: 0, delay: 0 }
+    let _ = me.state.with({ mut s => s.subs.insert(id.clone(), sub.clone()) })
+    Subscribed { endpoint: "${me.url}/push/$id", p256dh, auth: base64.encode_url(auth) }
+}
+
+pub fn PushService.received(me: PushService, id: str) -> Vec<std.json.Value> {
+    me.state.with({ mut s => match s.subs.get_view(id) { .Some(sub) => sub.received.clone(), .None => [] } })
+}
+
+/// The endpoint answers 410 from now on (the browser unsubscribed).
+pub fn PushService.forget(me: PushService, id: str) {
+    me.state.with({ mut s => if s.subs.get_mut(id) is .Some(held) {
+        held[0].1.gone = true
+    } })
+}
+
+/// The endpoint answers 503 this many times first.
+pub fn PushService.fail(me: PushService, id: str, times: u32) {
+    me.state.with({ mut s => if s.subs.get_mut(id) is .Some(held) {
+        held[0].1.failures = times
+    } })
+}
+
+/// The endpoint waits this long (nanoseconds) before it answers each push.
+pub fn PushService.slow(me: PushService, id: str, delay: u64) {
+    me.state.with({ mut s => if s.subs.get_mut(id) is .Some(held) {
+        held[0].1.delay = delay
+    } })
+}
+
+/// When each push the endpoint took landed (`clock.now()`), in order.
+pub fn PushService.landed(me: PushService, id: str) -> Vec<u64> {
+    me.state.with({ mut s => match s.subs.get_view(id) { .Some(sub) => sub.landed.clone(), .None => [] } })
+}
+
+pub fn PushService.notified(me: PushService) -> Vec<std.json.Value> {
+    me.state.with({ mut s => s.notified.clone() })
+}
+
+/// Pushes refused, and why (a bad token, a bad record).
+pub fn PushService.refused(me: PushService) -> Vec<str> {
+    me.state.with({ mut s => s.refused.clone() })
+}
+

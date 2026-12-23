@@ -1,0 +1,268 @@
+/// What the connector keeps, and the operations that read and change it.
+namespace slack
+
+const PAIRING_MS: i64 = 10 * 60_000
+// What it remembers, each bounded, the oldest let go first.
+const SEEN_MAX: i64 = 2000
+const NAMES_MAX: i64 = 2000
+const TURNS_MAX: i64 = 1000
+// A name looked up again after a day (a person renames themselves).
+const NAME_FRESH_MS: i64 = 24 * 60 * 60_000
+// Connect attempts whose answer is kept, the latest last.
+const ANSWERED_MAX: u64 = 16
+// A room's cap on others' messages an hour (decision 5).
+const ROOM_TURNS_PER_HOUR: i64 = 30
+const HOUR_MS: i64 = 60 * 60_000
+
+fn start() needs { app.Host } fails { base.Oops } {
+    let _ = app.sql(kv.TABLE, [])?
+    let _ = app.sql("CREATE TABLE IF NOT EXISTS seen (key TEXT PRIMARY KEY, at INTEGER NOT NULL)", [])?
+    let _ = app.sql("CREATE TABLE IF NOT EXISTS names (id TEXT PRIMARY KEY, name TEXT NOT NULL, at INTEGER NOT NULL)", [])?
+    let _ = app.sql("CREATE TABLE IF NOT EXISTS turns (turn TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT, ts TEXT NOT NULL, at INTEGER NOT NULL)", [])?
+    let _ = app.sql("CREATE TABLE IF NOT EXISTS rooms (room TEXT PRIMARY KEY, hour INTEGER NOT NULL, turns INTEGER NOT NULL, rested INTEGER NOT NULL)", [])?
+}
+
+@derive(app.Shape) struct Nothing {}
+@derive(app.Shape) struct Done { ok: bool }
+@derive(app.Shape) struct Bot { @app.Shape(omit_empty) team: Option<std.json.Value>, teamName: str, @app.Shape(omit_empty) user: Option<std.json.Value>, name: str }
+@derive(app.Shape) struct Candidate { user: str, dm: str, name: str }
+@derive(app.Shape) struct Pairing { code: str, expires: i64, candidate: Option<Candidate> }
+@derive(app.Shape) struct Paired { user: str, dm: str, name: str, @app.Shape(omit_empty) team: Option<std.json.Value> }
+
+fn is_verified() -> bool needs { app.Host } fails { base.Oops } { kv.get("verified")? is .Bool { value: true } }
+
+@derive(app.Shape) struct BotShown { name: std.json.Value, team: std.json.Value }
+@derive(app.Shape) struct Named { name: str }
+@derive(app.Shape) struct Asker { user: str, name: str }
+@derive(app.Shape) struct PairingShown { code: str, expires: i64, candidate: Option<Asker> }
+@derive(app.Shape) struct State { bot: Option<BotShown>, error: std.json.Value, verified: bool, paired: Option<Named>, pairing: Option<PairingShown>, answered: Vec<str>, refused: std.json.Value }
+
+fn state(_: std.json.Value, _: app.Call) -> State needs { app.Host } fails { base.Oops } {
+    let bot = kv.get("bot")?
+    let shown: Option<PairingShown> = .None
+    if kv.read<Pairing>("pairing")? is .Some(p) {
+        let candidate: Option<Asker> = .None
+        if p.candidate is .Some(c) { candidate = .Some(Asker { user: c.user.clone(), name: c.name.clone() }) }
+        if app.now() <= p.expires { shown = .Some(PairingShown { code: p.code.clone(), expires: p.expires, candidate }) }
+    }
+    let theirs: Option<Named> = .None
+    if kv.read<Paired>("paired")? is .Some(p) { theirs = .Some(Named { name: p.name.clone() }) }
+    State {
+        bot: if bot.is_null() { .None } else { .Some(BotShown { name: js.at(bot, "name"), team: js.at(bot, "teamName") }) },
+        error: kv.get("error")?,
+        // `verified`: a delivery signed by its secret came (Slack's URL
+        // check, or any event since), so Slack sends here
+        verified: is_verified()?,
+        paired: theirs,
+        pairing: shown,
+        answered: (kv.read<Vec<str>>("answered")? ?? []),
+        // `refused`: its door's trouble, a refusal of Slack's no retry mends
+        refused: kv.get("refused")?,
+    }
+}
+
+@derive(app.Shape) struct Trouble { error: str, at: Option<str> }
+
+/// Its door's trouble (applib/refusals.blood), in its owner's words, and
+/// the room that refused it (`at`; none for its token), until what mends
+/// it: a connect, for its token; that room reaching it again, for a room.
+fn refused(it: Trouble, _: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    kv.put("refused", app.cut(it.error, 300))?
+    match it.at { .Some(at) => kv.put("refused_at", app.cut(at, 64))?, .None => kv.forget("refused_at")? }
+    Done { ok: true }
+}
+
+@derive(app.Shape) struct Known { bot: Option<std.json.Value>, api: Option<str>, error: Option<str>, attempt: Option<str> }
+
+fn in_person(call: app.Call, does: str) fails { base.Oops } {
+    if !(call.agent ?? "").is_empty() { fail base.oops("its owner $does, in person") }
+}
+
+fn known(it: Known, call: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    in_person(call, "connects it")?
+    if it.attempt is .Some(attempt) {
+        let all = (kv.read<Vec<str>>("answered")? ?? [])
+        all.push(app.cut(attempt, 64))
+        kv.put("answered", all[all.len().saturating_sub(ANSWERED_MAX)..].to_vec())?
+    }
+    let error = it.error.clone() ?? ""
+    if !error.is_empty() {
+        kv.put("error", app.cut(error, 300))?
+        return Done { ok: false }
+    }
+    kv.forget("error")?
+    let was = kv.get("bot")?
+    let bot = it.bot.clone() ?? fail app.type_error("Cannot read properties of undefined (reading 'team')")
+    let (team, user) = (app.held(bot, "team"), app.held(bot, "user"))
+    // another workspace, or another bot: what it knew is another's (a URL
+    // check before its first connect is this app's own)
+    if !was.is_null() && (!app.same(app.held(was, "team"), team) || !app.same(app.held(was, "user"), user)) {
+        for k in ["paired", "pairing", "verified"] { kv.forget(k)? }
+        for t in ["seen", "names", "turns", "rooms"] { let _ = app.sql("DELETE FROM $t", [])? }
+    }
+    kv.put("bot", Bot { team, teamName: one_line(applib.word(bot, "teamName")), user, name: one_line(applib.word(bot, "name")) })?
+    // its last connect's own: a call without one is refused by the table
+    kv.put_text("api", match it.api { .Some(a) => .Some(app.json(a)), .None => .None })?
+    kv.forget("refused")?
+    kv.forget("refused_at")?
+    Done { ok: true }
+}
+
+@derive(app.Shape) struct Code { code: str, expires: i64 }
+
+fn pair(_: std.json.Value, call: app.Call) -> Code needs { app.Host } fails { base.Oops } {
+    in_person(call, "pairs it")?
+    if kv.text("bot")?.is_none() { fail base.oops("connect the app first") }
+    let code = app.hex(app.random(8))
+    let expires = app.now() + PAIRING_MS
+    kv.put("pairing", Pairing { code: code.clone(), expires, candidate: .None })?
+    Code { code, expires }
+}
+
+@derive(app.Shape) struct Proposal { code: str, user: str, dm: str, name: str }
+@derive(app.Shape) struct Proposed { proposed: bool, @app.Shape(omit_empty) conflict: Option<bool> }
+
+/// The inbox's run, with the code a DM carried: the account that sends it,
+/// while it holds, is proposed, never bound. Its inbox's records are its
+/// members' to read, so one who saw the code could propose an account of
+/// their choosing: its owner's own DM comes too, and two accounts sending
+/// one code propose no one.
+fn propose(it: Proposal, _: app.Call) -> Proposed needs { app.Host } fails { base.Oops } {
+    let no = Proposed { proposed: false, conflict: .None }
+    let p = kv.read<Pairing>("pairing")? ?? return no
+    if p.code != std.text.ascii_lower_str(it.code) || app.now() > p.expires { return no }
+    if p.candidate is .Some(c) {
+        if c.user == it.user && c.dm == it.dm { return Proposed { proposed: true, conflict: .None } }
+        kv.forget("pairing")?
+        return Proposed { proposed: false, conflict: .Some(true) }
+    }
+    let name = one_line(.Some(it.name.clone()))
+    let candidate = Candidate { user: it.user.clone(), dm: it.dm.clone(), name: if name.is_empty() { "someone" } else { name } }
+    kv.put("pairing", Pairing { code: p.code.clone(), expires: p.expires, candidate: .Some(candidate) })?
+    Proposed { proposed: true, conflict: .None }
+}
+
+@derive(app.Shape) struct User { user: str }
+@derive(app.Shape) struct Confirmed { paired: Named }
+
+fn confirm(it: User, call: app.Call) -> Confirmed needs { app.Host } fails { base.Oops } {
+    in_person(call, "confirms it")?
+    let none = base.oops("no account is waiting to be confirmed: pair again")
+    let p = kv.read<Pairing>("pairing")? ?? fail none
+    let c = p.candidate.clone() ?? fail none
+    if c.user != it.user || app.now() > p.expires { fail none }
+    kv.put("paired", Paired { user: c.user.clone(), dm: c.dm.clone(), name: c.name.clone(), team: app.held(kv.get("bot")?, "team") })?
+    kv.forget("pairing")?
+    Confirmed { paired: Named { name: c.name } }
+}
+
+fn unpair(_: std.json.Value, call: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    in_person(call, "unpairs it")?
+    kv.forget("paired")?
+    kv.forget("pairing")?
+    Done { ok: true }
+}
+
+@derive(app.Shape) struct Seen { key: str, channel: Option<str> }
+@derive(app.Shape) struct Fresh { fresh: bool }
+
+/// A message taken once (`<channel>:<ts>`): Slack sends one again until it
+/// hears a 2xx, and a DM's mention as two events. One new, from `channel`,
+/// mends its door's trouble met there; a token refused, met in no room, only
+/// a connect mends (the next refusal says any other again).
+fn seen(it: Seen, _: app.Call) -> Fresh needs { app.Host } fails { base.Oops } {
+    let fresh = app.sql("INSERT INTO seen (key, at) VALUES (?, ?) ON CONFLICT DO NOTHING RETURNING key", [app.of(app.cut(it.key, 200)), app.of(app.now())])?.len()? == 1
+    let _ = app.sql("DELETE FROM seen WHERE key NOT IN (SELECT key FROM seen ORDER BY at DESC, key LIMIT ?)", [app.of(SEEN_MAX)])?
+    let where_met = kv.get("refused_at")?.as_str()
+    if fresh && where_met.is_some() && where_met == it.channel {
+        kv.forget("refused")?
+        kv.forget("refused_at")?
+    }
+    Fresh { fresh }
+}
+
+fn verified(_: std.json.Value, _: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    kv.put("verified", true)?
+    Done { ok: true }
+}
+
+@derive(app.Shape) struct Ids { ids: Vec<str> }
+@derive(app.Shape) struct Names { names: std.json.Value }
+
+fn named(it: Ids, _: app.Call) -> Names needs { app.Host } fails { base.Oops } {
+    let fresh = app.now() - NAME_FRESH_MS
+    let (out, done): (Vec<(str, std.json.Value)>, Vec<str>) = ([], [])
+    for id in seq.first_of(it.ids, 64) {
+        if seq.has(done, id) { continue }
+        let row = app.sql("SELECT name FROM names WHERE id = ? AND at >= ?", [app.of(id), app.of(fresh)])?.first<Named>()? ?? continue
+        done.push(id.clone())
+        out.push((id.clone(), js.text(row.name)))
+    }
+    Names { names: app.object_of(out) }
+}
+
+fn remember(it: Names, _: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    for e in seq.first_of(app.entries(it.names), 64) {
+        let name = one_line(e.1.as_str())
+        if !applib.token(e.0, 128) || name.is_empty() { continue }
+        let _ = app.sql("INSERT INTO names (id, name, at) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name, at = excluded.at", [app.of(e.0), app.of(name), app.of(app.now())])?
+    }
+    let _ = app.sql("DELETE FROM names WHERE id NOT IN (SELECT id FROM names ORDER BY at DESC, id LIMIT ?)", [app.of(NAMES_MAX)])?
+    Done { ok: true }
+}
+
+@derive(app.Shape) struct Room { room: str }
+@derive(app.Shape) struct Turns { turns: i64, rested: i64 }
+@derive(app.Shape) struct Rested { ok: bool, @app.Shape(omit_empty) rest: Option<bool> }
+
+/// Others' messages in `room` this hour: taken while under the cap; past
+/// it, the first one refused says so (`rest`).
+fn room(it: Room, _: app.Call) -> Rested needs { app.Host } fails { base.Oops } {
+    let hour = app.now() / HOUR_MS
+    let _ = app.sql("DELETE FROM rooms WHERE hour < ?", [app.of(hour)])?
+    let row = app.sql("SELECT turns, rested FROM rooms WHERE room = ?", [app.of(it.room)])?.first<Turns>()? ?? Turns { turns: 0, rested: 0 }
+    if row.turns < ROOM_TURNS_PER_HOUR {
+        let _ = app.sql("INSERT INTO rooms (room, hour, turns, rested) VALUES (?, ?, ?, 0) ON CONFLICT (room) DO UPDATE SET turns = excluded.turns", [app.of(it.room), app.of(hour), app.of(row.turns + 1)])?
+        return Rested { ok: true, rest: .None }
+    }
+    let _ = app.sql("UPDATE rooms SET rested = 1 WHERE room = ?", [app.of(it.room)])?
+    Rested { ok: false, rest: .Some(row.rested == 0) }
+}
+
+@derive(app.Shape) struct Took { turn: str, channel: str, thread: Option<str>, ts: str }
+
+/// Where a turn's replies go: the thread of the message that started it.
+fn took(it: Took, _: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    let _ = app.sql("INSERT INTO turns (turn, channel, thread, ts, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (turn) DO NOTHING", [app.of(it.turn), app.of(it.channel), app.of(it.thread), app.of(it.ts), app.of(app.now())])?
+    let _ = app.sql("DELETE FROM turns WHERE turn NOT IN (SELECT turn FROM turns ORDER BY at DESC, turn LIMIT ?)", [app.of(TURNS_MAX)])?
+    Done { ok: true }
+}
+
+@derive(app.Shape) struct Turn { @app.Shape(omit_empty) turn: Option<str> }
+/// A place in Slack; `ts`: the message a turn answers there.
+@derive(app.Shape) struct Place { channel: str, thread: Option<str>, ts: str }
+@derive(app.Shape) struct Where { to: Option<Place> }
+
+fn thread(it: Turn, _: app.Call) -> Where needs { app.Host } fails { base.Oops } {
+    Where { to: app.sql("SELECT channel, thread, ts FROM turns WHERE turn = ?", [app.of(it.turn ?? "")])?.first<Place>()? }
+}
+
+@derive(app.Shape) struct Theirs { user: str, dm: str }
+@derive(app.Shape) struct Route { api: str, bot: std.json.Value, paired: Option<Theirs>, verified: bool }
+
+/// Where its runs talk to Slack, as whom, and with whom.
+fn route(_: std.json.Value, _: app.Call) -> Route needs { app.Host } fails { base.Oops } {
+    let theirs: Option<Theirs> = .None
+    if kv.read<Paired>("paired")? is .Some(p) { theirs = .Some(Theirs { user: p.user.clone(), dm: p.dm.clone() }) }
+    Route { api: kv.get("api")?.as_str() ?? SLACK, bot: kv.get("bot")?, paired: theirs, verified: is_verified()? }
+}
+
+@derive(app.Shape) struct Challenge { body: str }
+
+/// Slack's URL check (its `challenge`, said back); anything else, the
+/// platform's own answer.
+fn handshake(it: std.json.Value, _: app.Call) -> Option<Challenge> {
+    let p = js.at(js.at(js.at(it, "record"), "body"), "payload")
+    if !applib.is_word(p, "type", "url_verification") { return .None }
+    .Some(Challenge { body: applib.word(p, "challenge") ?? return .None })
+}

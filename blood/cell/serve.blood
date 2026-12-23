@@ -1,0 +1,957 @@
+/// Serving a fragment: its site from the `live` pin, the machine-read
+/// plane (`__files`, `__file`), a blob by its hash (`__blob`, and an
+/// editor's page uploading one there), browser calls (`__op`), who is in
+/// it (`__people`, `__members`), and the change feed (`__watch`). Who may
+/// see what follows the fragment's visibility:
+/// members always; on a `link` or `public` fragment, whoever holds the
+/// share link counts as a viewer (a `?view=` token sets a cookie on the
+/// fragment's origin, and a page's navigation goes on without it); on a
+/// `public` fragment, everyone else holds the
+/// `public` floor. An unsigned browser calling an operation gets an
+/// anonymous principal: a random cookie whose hash names it. A browser
+/// signed in on this origin (`__signin`, the router's) is its person.
+/// Sharing is the platform's (`/share/<name>`, share.rs), never here: a
+/// page here is the fragment's author's.
+///
+/// The router hands a site request's signer or session on unresolved: a
+/// page or a file answers alike for everyone who may see the fragment, so
+/// the registry is asked who is asking only when the anonymous standing may
+/// not read (`reader`), or when the answer is someone's (`answers_someone`,
+/// and the app's own routes).
+namespace fragment.cell.serve
+
+/// Marks a site request's refusal (401, 403) as the platform's, never an
+/// app's answer: the router answers a browser's navigation to one as a
+/// page (`auth::refused`), and drops the mark from any other answer. An
+/// app that sent it would only get its own fragment's refusal page, which
+/// a redirect of its own gets it anyway.
+pub const REFUSAL: str = "x-fragment-refusal"
+/// Marks the app's own answer (`app_owned`): its code's, and its site's
+/// pages and files, its own or its blessed template's. The router's
+/// `framing_floor` leaves who may frame one to the app
+/// (`answer_headers::Answered::FragmentApp`), and takes the mark off every
+/// answer. Every other answer here (the files view, `__file`, the preview
+/// image, the browser's scripts, an error) is the platform's, and gets the
+/// platform's floor. A header, since the answer passes `updating::answer`
+/// before the floor; an app that sends it gains nothing: its answers are
+/// marked anyway.
+pub const APP_ANSWER: str = "x-fragment-app-answer"
+priv const VIEW_COOKIE_AGE_S: i64 = 7 * 24 * 3600
+priv const ANON_COOKIE_AGE_S: i64 = 365 * 24 * 3600
+/// Pages up to this size get Open Graph tags from `meta`.
+priv const OG_MAX_BYTES: u64 = 1024 * 1024
+
+pub fn eq_ct(a: str, b: str) -> bool {
+    a.len() == b.len() && seq.zip(base.bytes(a), base.bytes(b)).fold(0u8, { acc, pair => let (x, y) = pair; acc | (x ^ y) }) == 0
+}
+
+pub struct Origin {
+    pub secure: bool,
+}
+
+/// One of the origin's own cookies, `__Host-` over https as its
+/// sessions are (`auth::set_cookie`), so no other fragment's page or
+/// answer can set one in its place.
+priv fn Origin.cookie(me: Origin, base: str, value: str, max_age_s: i64) -> str needs { worker.Host } {
+    fragment.cell.auth.set_cookie(base, value, "/", max_age_s, me.secure)
+}
+
+/// The anonymous principal a cookie names.
+priv fn anon_principal(cookie_value: str) -> str {
+    "${fragment.core.npub.ANON_PREFIX}${std.enc.hex_str(std.crypto.sha256(base.bytes(cookie_value)))[..32]}"
+}
+
+/// 304 for a request whose `If-None-Match` names `etag`, with the headers
+/// the full answer would carry; `None` otherwise.
+pub fn not_modified(req: worker.Request, etag: str, cache: str) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match req.headers().get("if-none-match") catch { e => fail e.cell() } {
+        .Some(tags) if fragment.core.site.not_modified(tags, etag) => {
+            let h = worker.Headers.new()
+            h.set("etag", etag) catch { e => fail e.cell() }
+            h.set("cache-control", cache) catch { e => fail e.cell() }
+            .Some((worker.Response.empty() catch { e => fail e.cell() }).with_status(304).with_headers(h))
+        }
+        _ => .None,
+    }
+}
+
+/// A browser file from the release's Static Assets, revalidated by its indexed SHA.
+priv fn browser_asset(req: worker.Request, env: worker.Env, file: fragment.templates.File, content_type: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let etag = "\"${file.sha256[..16]}\""
+    if not_modified(req, etag, "no-cache")? is .Some(resp) {
+        return resp
+    }
+    let h = worker.Headers.new()
+    h.set("content-type", content_type) catch { e => fail e.cell() }
+    h.set("cache-control", "no-cache") catch { e => fail e.cell() }
+    h.set("etag", etag) catch { e => fail e.cell() }
+    if req.method() == worker.Method.Head {
+        h.set("content-length", "${file.size}") catch { e => fail e.cell() }
+        return (worker.Response.empty() catch { e => fail e.cell() }).with_headers(h)
+    }
+    fragment.cell.assets.body(env, file, h)?
+}
+
+/// Whether a site path's answer is someone's, beyond whether they may see
+/// the fragment: an operation's call, a socket (`__live`'s presence; a
+/// member's `__watch` closes when they leave), or a push subscription. Its
+/// caller is resolved first.
+priv fn answers_someone(path: str) -> bool {
+    path.starts_with("__op/") || path.starts_with("__secrets/") || (path is "__push-key" | "__push-sub" | "__push-unsub" | "__watch" | "__live" | "__door" | "__search")
+}
+
+/// A browser's navigation to a page: a GET or HEAD that its Fetch
+/// Metadata names one (`Sec-Fetch-Mode: navigate`, which no page's script
+/// sets) and whose `Accept` names HTML. A link unfurler sends no Fetch
+/// Metadata, so it reads the page, and its Open Graph tags, where it asked.
+priv fn page_navigation(req: worker.Request) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let get = (req.method() is .Get | .Head)
+    let navigate = (req.headers().get("sec-fetch-mode") catch { e => fail e.cell() }) == .Some("navigate")
+    get && navigate && ((req.headers().get("accept") catch { e => fail e.cell() }) is .Some(a) && a.contains("text/html"))
+}
+
+/// The answer to a navigation that brought the share link: its cookie, and
+/// on to the same path and query without `view` (`302`, never cached),
+/// on this origin (`site::way_on`).
+priv fn without_view(url: std.url.Url, cookies: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let location = fragment.core.site.way_on(url.path, url.query)
+    let resp = (worker.Response.empty() catch { e => fail e.cell() }).with_status(302)
+    let h = resp.headers_mut()
+    h.set("location", location) catch { e => fail e.cell() }
+    h.set("cache-control", "no-store") catch { e => fail e.cell() }
+    with_cookies(resp, cookies)?
+}
+
+/// `__file`, the content plane: a content file is data, never a page of
+/// the fragment's, so HTML there is sandboxed (no script, an opaque origin)
+/// and renders inert. Scriptable media is the router's to sandbox, on every
+/// answer of the origin (`fragment_origin`, lib.rs); other types need
+/// nothing (nosniff keeps them the type they name), and a PDF must not be
+/// sandboxed: Chrome's viewer does not render under a CSP sandbox.
+priv fn content_file(move resp: worker.Response) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let h = resp.headers().copied()
+    let content_type = ((h.get("content-type") catch { e => fail e.cell() }) ?? std.Default.default())
+    if fragment.core.site.opened_as(content_type) == fragment.core.site.Opened.Page {
+        h.append("content-security-policy", "sandbox") catch { e => fail e.cell() }
+    }
+    resp.with_headers(h)
+}
+
+/// The app's own answer, marked (`APP_ANSWER`). Cloned: a facet's answer
+/// has immutable headers.
+priv fn app_owned(move resp: worker.Response) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let h = resp.headers().copied()
+    h.set(APP_ANSWER, "1") catch { e => fail e.cell() }
+    resp.with_headers(h)
+}
+
+priv fn with_cookies(move resp: worker.Response, cookies: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    for c in cookies {
+        resp.headers_mut().append("set-cookie", c) catch { e => fail e.cell() }
+    }
+    resp
+}
+
+/// A site request's answer, its refusal marked as the platform's (`REFUSAL`).
+pub fn fragment.cell.fragment.FragmentCell.serve(me: fragment.cell.fragment.FragmentCell, req: worker.Request, caller: fragment.cell.fragment.Caller, name: str, rest: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match (try me.answer(req, caller, name, rest)) {
+        .Err(e) if fragment.cell.auth.is_refusal(e.code) => {
+            let resp = e.response() catch { e => fail e.cell() }
+            resp.headers_mut().set(REFUSAL, "1") catch { e => fail e.cell() }
+            resp
+        }
+        answered => answered?,
+    }
+}
+
+priv fn fragment.cell.fragment.FragmentCell.answer(me: fragment.cell.fragment.FragmentCell, req: worker.Request, caller: fragment.cell.fragment.Caller, name: str, rest: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // A fragment's one service worker is the platform's: an app's
+    // would see every navigation on its scope before this origin does,
+    // a share link's `?view=` among them. A worker's script is asked
+    // for with `Service-Worker: script` (no page's code sets it).
+    if (req.headers().get("service-worker") catch { e => fail e.cell() }).is_some() && rest != "__sw.js" {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no service worker but the platform's (__sw.js) is served on a fragment's origin")
+    }
+    // the fragment's facts, read once for the whole request
+    let facts = me.facts()?
+    // the query string, as the request arrived (the router's URL)
+    let url = caller.url.clone()
+    let origin = Origin { secure: caller.url.scheme == "https" }
+    let cookies = ((req.headers().get("cookie") catch { e => fail e.cell() }) ?? std.Default.default())
+    let via_query = forms.of_url(url).any({ pair => let (k, v) = pair; k == "view" && eq_ct(v, facts.view_token) })
+    let via_cookie = (fragment.core.site.origin_cookie(cookies, fragment.core.site.VIEW_COOKIE, origin.secure) is .Some(v) && eq_ct(v, facts.view_token))
+    let link = via_query || via_cookie
+    let set: Vec<str> = []
+    if via_query {
+        set.push(origin.cookie(fragment.core.site.VIEW_COOKIE, facts.view_token, VIEW_COOKIE_AGE_S))
+        // A page's navigation keeps the token in the cookie alone: it
+        // goes on to its URL without `view`, so the page's code never
+        // reads the token from its address, nor reports it (a card's
+        // errors; the audit's M2). A frame's goes on too, and opens
+        // nothing: no cookie of this origin counts in a frame (lib.rs
+        // `fetched`), so a share link is never framed.
+        if page_navigation(req)? {
+            return without_view(url, set)?
+        }
+    }
+    let path: str = std.text.join(rest.split("/").map(fragment.cell.fragment.decode_segment), "/")
+    let anon = fragment.core.site.origin_cookie(cookies, fragment.core.site.ANON_COOKIE, origin.secure).filter({ v => v.len() == 64 && base.bytes(v).all({ b => std.text.is_ascii_hexdigit(b) }) }).map({ move v => anon_principal(v) })
+    // who a socket connected as is asked again later (live.rs)
+    let credential = if path == "__live" { caller.unresolved.clone() } else { Option<fragment.cell.routed.Credential>.None }
+    // what a socket's accept waited on, for its client (`Server-Timing`)
+    let laps = fragment.cell.js.Laps.start()
+    let caller = if answers_someone(path) {
+        me.identified(caller, name)?
+    } else {
+        caller
+    }
+    laps.lap("identity")
+    if path == "__live" && me.cfg.test_hooks {
+        me.held_live()?
+    }
+    let resp = if (try path.strip_prefix("__op/")).ok() is .Some(op) {
+        if req.method() != worker.Method.Post {
+            fail fragment.cell.error.CellError.invalid("call an operation with POST")
+        }
+        let is_json = ((req.headers().get("content-type") catch { e => fail e.cell() }) is .Some(c) && c.starts_with("application/json"))
+        if !is_json {
+            // A cross-site form cannot send JSON without a preflight.
+            fail fragment.cell.error.CellError.invalid("send the call as application/json")
+        }
+        let sent = req.bytes() catch { e => fail e.cell() }
+        let body: fragment.proto.OpCall = shape.decode_bytes<fragment.proto.OpCall>(sent) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+        let principal = match (caller.principal(), anon) {
+            (.Some(p), _) => "$p",
+            (.None, .Some(a)) => a,
+            (.None, .None) => {
+                let fresh = fragment.cell.js.random_hex(32)
+                set.push(origin.cookie(fragment.core.site.ANON_COOKIE, fresh, ANON_COOKIE_AGE_S))
+                anon_principal(fresh)
+            }
+        }
+        let result = me.call_op(caller, facts, principal, link, op, body, false)?
+        fragment.cell.json_response.json_response(result)?
+    } else if path == "__search" {
+        // its own index, asked from its page as the asker, who pays for
+        // the question's embedding (searchable.rs): viewers and up
+        if req.method() != worker.Method.Post || !((req.headers().get("content-type") catch { e => fail e.cell() }) is .Some(c) && c.starts_with("application/json")) {
+            fail fragment.cell.error.CellError.invalid("ask with POST, the question as application/json")
+        }
+        let body = fragment.cell.read_body(req, SEARCH_BODY_MAX_BYTES)?
+        let q = shape.decode_bytes<fragment.proto.search.Query>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+        me.search_page(caller, link, q)?
+    } else if (try path.strip_prefix("__push-")).ok().filter({ op => (op is "key" | "sub" | "unsub") }) is .Some(op) {
+        // web push: anyone who can see the fragment (push.rs)
+        me.admit(facts, caller, link, fragment.proto.Role.Public)?
+        let answer = if op == "key" {
+            me.push_key()?
+        } else {
+            if req.method() != worker.Method.Post || !((req.headers().get("content-type") catch { e => fail e.cell() }) is .Some(c) && c.starts_with("application/json")) {
+                fail fragment.cell.error.CellError.invalid("POST the subscription as application/json")
+            }
+            let sent = req.bytes() catch { e => fail e.cell() }
+            let body: std.json.Value = js.parse_bytes(sent) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            let principal = (base.either(caller.principal(), anon) ?? "anonymous")
+            if op == "sub" {
+                me.push_subscribe(body, principal)?
+            } else {
+                me.push_unsubscribe(body)?
+            }
+        }
+        fragment.cell.json_response.json_response(answer)?
+    } else if (try path.strip_prefix("__secrets/")).ok() is .Some(key) {
+        // one of its secrets set from its own page, by an editor there,
+        // as `PUT /api/f/{name}/secrets/{KEY}` sets it: written, never
+        // read back (a connector's bot token, pasted where only the
+        // platform keeps it)
+        if req.method() != worker.Method.Put || !((req.headers().get("content-type") catch { e => fail e.cell() }) is .Some(c) && c.starts_with("application/json")) {
+            fail fragment.cell.error.CellError.invalid("PUT the secret as application/json: {value, hosts}")
+        }
+        let key = "$key"
+        let body = req.bytes() catch { e => fail e.cell() }
+        me.put_secret(caller, key, body)?
+    } else if path == "__door" {
+        // its owner binding this connector as their agent's door, from its page (doors.rs)
+        if req.method() == worker.Method.Get {
+            fragment.cell.json_response.json_response(me.door_binding(caller)?)?
+        } else {
+            if req.method() != worker.Method.Post || !((req.headers().get("content-type") catch { e => fail e.cell() }) is .Some(c) && c.starts_with("application/json")) {
+                fail fragment.cell.error.CellError.invalid("POST the door's binding as application/json")
+            }
+            let sent = req.bytes() catch { e => fail e.cell() }
+            let body: std.json.Value = js.parse_bytes(sent) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            fragment.cell.json_response.json_response(me.bind_door(caller, body)?)?
+        }
+    } else if path == "__people" {
+        // names for a page: a person's picture, and their email to a
+        // member asking of a member (decision 48), or that it is an agent
+        me.reader(mut facts, caller, link, fragment.proto.Role.Public)?
+        let ids: Vec<str> = forms.of_url(url).filter({ pair => let (k, _) = pair; k == "id" }).map({ pair => let (_, v) = pair; v.clone() })
+        // who asks decides the emails: resolved, though the page is anyone's
+        let asker = me.identified(caller, facts.name)?
+        // a membership, not a role (decision 48: a member asking of a member)
+        let emails_of = match asker.principal() {
+            .Some(p) => if me.member_role(p)?.is_some() { me.members_among(ids)? } else { Vec<str>.new() },
+            .None => Vec<str>.new(),
+        }
+        fragment.cell.json_response.json_response(me.people(ids, emails_of)?)?
+    } else if (try path.strip_prefix("__channel/")).ok() is .Some(channel) {
+        if req.method() != worker.Method.Get {
+            fail fragment.cell.error.CellError.invalid("read a channel with GET")
+        }
+        // `__channel/<c>`: a page; `__channel/<c>/newest`: its posters' newest
+        let (channel, newest) = match (try channel.strip_suffix("/newest")).ok() {
+            .Some(c) => (c, true),
+            .None => (channel, false),
+        }
+        if !fragment.proto.valid_channel_name(channel) {
+            fail fragment.cell.error.CellError.invalid("invalid channel name")
+        }
+        let read = me.channel_read_role(channel)?
+        me.reader(mut facts, caller, link, read)?
+        if newest {
+            fragment.cell.json_response.json_response(me.channel_newest(channel)?)?
+        } else {
+            let (after, before, limit) = fragment.cell.channels.page_query(url)?
+            fragment.cell.json_response.json_response(me.channel_page(channel, after, before, limit)?)?
+        }
+    } else if path == "__members" {
+        // who is in it, for a page (a chat's agents, its lead the first
+        // added): viewers and up, as the API's list
+        me.reader(mut facts, caller, link, fragment.proto.Role.Viewer)?
+        fragment.cell.json_response.json_response(me.member_list()?)?
+    } else if path == "__schedules" {
+        // its scheduled records, for a page (schedules.rs): viewers and
+        // up, as the API's list
+        let caller = me.reader(mut facts, caller, link, fragment.proto.Role.Viewer)?
+        fragment.cell.json_response.json_response(me.schedule_list(caller)?)?
+    } else if (try path.strip_prefix("__blob/")).ok() is .Some(sha) {
+        match req.method() {
+            // one of this fragment's blobs by its hash (blobs.rs): viewers and up
+            .Get | .Head => {
+                me.reader(mut facts, caller, link, fragment.proto.Role.Viewer)?
+                me.serve_blob(req, sha)?
+            }
+            // a page's upload (a chat's attachment), its bytes streamed
+            // through the router: editors, as the API's (`put_blob`)
+            .Put => match (try me.identified(caller, name)) {
+                .Ok(caller) => me.put_blob(caller, sha, req)?,
+                .Err(e) => {
+                    // its bytes are read all the same (js::drain)
+                    fragment.cell.js.drain(req)?
+                    fail e
+                }
+            },
+            _ => fail fragment.cell.error.CellError.invalid("read a blob with GET or HEAD, or upload one with PUT"),
+        }
+    } else if path == "__sw.js" {
+        browser_asset(req, me.env, fragment.templates.SW_JS, "text/javascript; charset=utf-8")?
+    } else if path == "__watch" {
+        me.watch(req, caller, facts, link)?
+    } else if path == "__live" {
+        // an unsigned visitor without a cookie yet gets one, as a call
+        // does: its sockets share one principal, and one query budget
+        let principal = match (caller.principal(), anon) {
+            (.Some(p), _) => "$p",
+            (.None, .Some(a)) => a,
+            (.None, .None) => {
+                let fresh = fragment.cell.js.random_hex(32)
+                set.push(origin.cookie(fragment.core.site.ANON_COOKIE, fresh, ANON_COOKIE_AGE_S))
+                anon_principal(fresh)
+            }
+        }
+        // a browser's page names itself on its upgrade (`Origin`: the
+        // router took only this fragment's own, lib.rs `own_page_socket`);
+        // the CLI's and a computer's sign, and read a refusal's status
+        let page = (req.headers().get("origin") catch { e => fail e.cell() }).is_some() && !(credential is .Some(.Key(_)))
+        // the share link it came by as it holds now, in the step that
+        // accepts the socket: one rotated while who it is was asked
+        // (the await above) opens nothing by it
+        let link = link && me.facts()?.view_token == facts.view_token
+        match move (try me.live(req, caller, credential, principal, link)) {
+            .Ok(resp) => {
+                laps.lap("accept")
+                laps.stamp(resp) catch { e => fail e.cell() }
+            }
+            .Err(e) => {
+                if page && fragment.cell.auth.is_refusal(e.code) { return fragment.cell.live.refused_page(e.message())? }
+                fail e
+            }
+        }
+    } else {
+        match req.method() {
+            .Get | .Head => me.site(req, caller, mut facts, path, url, link, anon)?,
+            // Only the app's own routes take other methods.
+            _ => me.app_fetch(req, caller, facts, path, url, link, anon)?,
+        }
+    }
+    // whichever of its branches answered (live, main, the release's data, a HEAD)
+    let resp = if path == "__file" { content_file(resp)? } else { resp }
+    with_cookies(resp, set)?
+}
+
+/// `__file?path=<p>&v=<commit>` (FIN-340): the file at `main` or `live`
+/// whose last change is that commit, kept for good (`pinned_cache`, its
+/// `ETag` the commit, 304 to a browser that has it); a file whose
+/// version is another, a 302 to that one's URL (`no-store`): a URL
+/// answers its bytes or sends the browser on, never other bytes. None
+/// when neither pin has the file (its blessed template's data, or
+/// nothing, as without a version).
+priv fn fragment.cell.fragment.FragmentCell.versioned_file(me: fragment.cell.fragment.FragmentCell, req: worker.Request, facts: fragment.cell.fragment.Facts, p: str, v: str, public: bool, head: bool) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // the pins an unversioned `__file` reads, in its order
+    let current: Option<str> = .None
+    for which in me.content_pins()? {
+        match me.tree_row(which, p)? {
+            .Some(row) if row.last_commit == v => {
+                // a blob's bytes come by the pointer table, not by the
+                // commit `v` names: revalidated, never kept (`kept_bytes`)
+                let cache = if kept_bytes(row.size) { fragment.core.site.pinned_cache(public) } else { "no-cache" }
+                let etag = fragment.core.site.file_etag(v)
+                if not_modified(req, etag, cache)? is .Some(resp) {
+                    return .Some(resp)
+                }
+                let resp = if head {
+                    let size = match fragment.cell.blobs.maybe_pointer(row.size) {
+                        true => me.pointer(which, p)?.map_or(row.size, { move pair => pair.1 }),
+                        false => row.size,
+                    }
+                    let h = worker.Headers.new()
+                    h.set("content-type", fragment.core.site.mime_for_path(p)) catch { e => fail e.cell() }
+                    h.set("content-length", "$size") catch { e => fail e.cell() }
+                    (worker.Response.empty() catch { e => fail e.cell() }).with_headers(h)
+                } else {
+                    me.stream_file(facts, which, row, (req.headers().get("range") catch { e => fail e.cell() }))?
+                }
+                resp.headers_mut().set("cache-control", cache) catch { e => fail e.cell() }
+                resp.headers_mut().set("etag", etag) catch { e => fail e.cell() }
+                return .Some(resp)
+            }
+            .Some(row) => current = base.either(current.clone(), .Some(row.last_commit.clone())),
+            .None => {}
+        }
+    }
+    let .Some(now) = current else { return .None }
+    let to = forms.new().pair("path", p).pair("v", now)
+    let h = worker.Headers.new()
+    h.set("location", "__file?${to.finish()}") catch { e => fail e.cell() }
+    h.set("cache-control", "no-store") catch { e => fail e.cell() }
+    .Some((worker.Response.empty() catch { e => fail e.cell() }).with_status(302).with_headers(h))
+}
+
+/// The author's `fetch` for a path that is not a site file: it sees the
+/// fragment's public URL and who is asking (`x-fragment-principal`,
+/// `x-fragment-role`), so they are resolved first.
+priv fn fragment.cell.fragment.FragmentCell.app_fetch(me: fragment.cell.fragment.FragmentCell, req: worker.Request, caller: fragment.cell.fragment.Caller, facts: fragment.cell.fragment.Facts, path: str, url: std.url.Url, link: bool, anon: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let caller = me.identified(caller, facts.name)?
+    let role = me.admit(facts, caller, link, fragment.proto.Role.Public)?
+    let who = (base.either(caller.principal().map({ move x => fragment.core.npub.display(x) }), anon.clone()) ?? "anonymous")
+    let facet = match (try me.facet()) {
+        .Ok(f) => f,
+        .Err(e) if e.code == fragment.proto.ErrorCode.NoCode => {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no page or app route for ${req.method()} /$path")
+        }
+        .Err(e) => fail e,
+    }
+    let headers = worker.Headers.new()
+    for k in ["content-type", "accept", "if-none-match", "range"] {
+        if (req.headers().get(k) catch { e => fail e.cell() }) is .Some(v) {
+            headers.set(k, v) catch { e => fail e.cell() }
+        }
+    }
+    headers.set("x-fragment-principal", who) catch { e => fail e.cell() }
+    headers.set("x-fragment-role", role.as_str()) catch { e => fail e.cell() }
+    let init = worker.RequestInit.new()
+    // the app's redirect is the browser's to follow: followed here, it
+    // came back into the app at its Location (an app sending a blob's
+    // bytes to `__file`) and the app answered that path instead
+    init.with_method(req.method())
+    init.with_headers(headers)
+    init.with_redirect(worker.RequestRedirect.Manual)
+    if !(req.method() is .Get | .Head) {
+        let body = req.bytes() catch { e => fail e.cell() }
+        if !body.is_empty() {
+            init.with_body(.Some(worker.JsValue.from_bytes(body)))
+        }
+    }
+    // the share link's token is the platform's, never the app's to read
+    let query = (url.query.clone().and_then({ move x => fragment.core.site.query_without_view(x) }).map({ move q => "?$q" }) ?? std.Default.default())
+    let target = "${me.cfg.canonical(caller.url, facts.name)}$path$query"
+    app_owned((facet.fetch(worker.Request.new_with_init(target, init) catch { e => fail e.cell() }))?)?
+}
+
+/// The change feed for `fragment sync --watch`: a frame per external
+/// move of main. Viewers and up; a revoked member's feed closes.
+priv fn fragment.cell.fragment.FragmentCell.watch(me: fragment.cell.fragment.FragmentCell, req: worker.Request, caller: fragment.cell.fragment.Caller, facts: fragment.cell.fragment.Facts, link: bool) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !((req.headers().get("upgrade") catch { e => fail e.cell() }) is .Some(u) && std.text.eq_ignore_ascii_case(u, "websocket")) {
+        fail fragment.cell.error.CellError.invalid("__watch is a WebSocket; send Upgrade: websocket")
+    }
+    let standing = me.standing(caller, link)?
+    fragment.cell.fragment.decide(facts.visibility, standing, fragment.core.permit.Action.Read(fragment.proto.Role.Viewer))?
+    let pair = worker.WebSocketPair.new() catch { e => fail e.cell() }
+    let who = match caller.principal() {
+        .Some(p) if fragment.cell.fragment.as_themselves(standing) => "p:$p",
+        _ => "view",
+    }
+    me.state.accept_websocket_with_tags(pair.server, ["watch", who]) catch { e => fail e.cell() }
+    pair.server.send_with_str(shape.text(js.obj([("type", js.text("hello")), ("ref", js.text("main")), ("sha", shape.of(facts.pin_main))]))) catch { e => fail e.cell() }
+    worker.Response.from_websocket(pair.client) catch { e => fail e.cell() }
+}
+
+priv fn fragment.cell.fragment.FragmentCell.site(me: fragment.cell.fragment.FragmentCell, req: worker.Request, caller: fragment.cell.fragment.Caller, mut facts: fragment.cell.fragment.Facts, path: str, url: std.url.Url, link: bool, anon: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // a page or a file reads alike for everyone who may see the fragment
+    let reader = me.reader(mut facts, caller, link, fragment.proto.Role.Public)?
+    let caller: fragment.cell.fragment.Caller = reader
+    let head = req.method() == worker.Method.Head
+    if path == "__fragment.js" {
+        return browser_asset(req, me.env, fragment.templates.CLIENT_JS, "text/javascript; charset=utf-8")?
+    }
+    if path == "__comments.js" {
+        return browser_asset(req, me.env, fragment.templates.COMMENTS_JS, "text/javascript; charset=utf-8")?
+    }
+    if path == "__fragment.css" {
+        return browser_asset(req, me.env, fragment.templates.CLIENT_CSS, "text/css; charset=utf-8")?
+    }
+    if path == "__files.js" {
+        return browser_asset(req, me.env, fragment.templates.FILES_JS, "text/javascript; charset=utf-8")?
+    }
+    if path == "__files.css" {
+        return browser_asset(req, me.env, fragment.templates.FILES_CSS, "text/css; charset=utf-8")?
+    }
+    if path == "__markdown.js" {
+        return browser_asset(req, me.env, fragment.templates.MARKDOWN_JS, "text/javascript; charset=utf-8")?
+    }
+    if path == "__add.js" {
+        return browser_asset(req, me.env, fragment.templates.ADD_JS, "text/javascript; charset=utf-8")?
+    }
+    if path == "__add.css" {
+        return browser_asset(req, me.env, fragment.templates.ADD_CSS, "text/css; charset=utf-8")?
+    }
+    if me.phone(req, facts.name, path, facts.visibility == fragment.proto.Visibility.Public)? is .Some(resp) {
+        return resp
+    }
+    me.ensure_pins(mut facts)?
+    let name = facts.name.clone()
+    // before its first deploy, a template that seeds after its create's
+    // answer runs from the release (plane.rs `install_pending`): its
+    // site is the release's, no commit of its own (`""`), whether or
+    // not its repo is made yet
+    let live: str = match facts.pin_live {
+        .Some(live) => live.clone(),
+        .None => if me.stage()?.runs_release() { "" } else { fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "$name has no live commit yet: deploy first") },
+    }
+    let public = facts.visibility == fragment.proto.Visibility.Public
+    match path {
+        "__preview.svg" => {
+            let svg = fragment.core.site.preview_svg(name)
+            return (worker.Response.ok(svg) catch { e => fail e.cell() }).with_headers(site_headers(live, "image/svg+xml", if public { "public, max-age=3600" } else { "private, max-age=3600" })?)
+        }
+        "__files" => {
+            if !((req.headers().get("accept") catch { e => fail e.cell() }) is .Some(a) && a.contains("application/json")) {
+                let titled = me.title()? ?? name.clone()
+                return (worker.Response.ok(files_page(name, titled)) catch { e => fail e.cell() }).with_headers(site_headers(live, "text/html; charset=utf-8", "no-store")?)
+            }
+            // a path on both is the one `__file` reads (`content_pins`),
+            // with its version (`commit`: `__file?path=&v=`, FIN-340)
+            let sizes: sorted.Map<str, (u64, Option<str>)> = sorted.Map.new()
+            for which in seq.reversed(me.content_pins()?) {
+                let blobs = me.pointer_sizes(which)?
+                for r in me.tree_rows(which)?.filter({ r => !fragment.core.site.is_machinery(r.path) }) {
+                    let size = (blobs.get(r.path) ?? r.size)
+                    let _ = sizes.insert(r.path.clone(), (size, .Some(r.last_commit.clone())))
+                }
+            }
+            // beneath them, its blessed template's data (decision 40), no version of its own
+            let release: Vec<(str, (u64, Option<str>))> = {
+                let own: sorted.Set<str> = sorted.Set.of(sizes.keys())
+                me.release_data(own)?.map({ d => ("${d.path}", (d.size, Option<str>.None)) })
+            }
+            for (path, held) in release {
+                let _ = sizes.insert(path.clone(), held.clone())
+            }
+            let files: Vec<std.json.Value> = sizes.pairs()
+                .map({ pair => match pair.1.1 {
+                    .Some(commit) => js.obj([("path", shape.of(pair.0)), ("size", shape.of(pair.1.0)), ("commit", shape.of(commit))]),
+                    .None => js.obj([("path", shape.of(pair.0)), ("size", shape.of(pair.1.0))]),
+                }
+                })
+            let answer = js.obj([
+                ("type", js.text("files")),
+                ("count", shape.of(files.len())),
+                ("files", shape.of(files)),
+                ("title", shape.of((me.title()? ?? "$name"))),
+            ])
+            // the files view's layer (FIN-372): its search, and what its manifest says
+            if me.search_indexed()? {
+                js.put(mut answer, "searchable", js.yes(true))
+            }
+            if me.files_live()? is .Some(f) {
+                if f.home is .Some(home) {
+                    js.put(mut answer, "home", shape.of(home))
+                }
+                if f.status is .Some(status) {
+                    js.put(mut answer, "status", shape.of(status))
+                }
+                if f.graph {
+                    js.put(mut answer, "graph", js.yes(true))
+                }
+            }
+            return fragment.cell.json_response.json_response(answer)?
+        }
+        "__file" => {
+            let p = (forms.of_url(url).find({ pair => let (k, _) = pair; k == "path" }).map({ move pair => let (_, v) = pair; v.clone() }) ?? std.Default.default())
+            if !fragment.proto.valid_repo_path(p) || fragment.core.site.is_machinery(p) {
+                fail fragment.cell.error.CellError.invalid("path must be a content path (not the fragment's own machinery)")
+            }
+            // a version (FIN-340): the commit that last changed the file
+            // names its bytes, so its URL is kept for good; an older one
+            // goes on to the current (never other bytes at one URL)
+            let v = forms.of_url(url).find({ pair => let (k, _) = pair; k == "v" }).map({ move pair => let (_, v) = pair; v.clone() })
+            if v is .Some(v) {
+                if !fragment.core.site.valid_version(v) {
+                    fail fragment.cell.error.CellError.invalid("v is a file's version: the commit that last changed it (files.stat's `commit`), 40 or 64 lowercase hex characters")
+                }
+                if me.versioned_file(req, facts, p, v, public, head)? is .Some(resp) {
+                    return resp
+                }
+            }
+            // the first of its content pins that has it (`content_pins`)
+            let found: Option<(str, fragment.cell.plane.TreeRow)> = .None
+            for which in me.content_pins()? {
+                if me.tree_row(which, p)? is .Some(row) {
+                    found = .Some((which.clone(), row))
+                    break
+                }
+            }
+            let (which, row) = match found {
+                .Some(f) => f,
+                // beneath both, its blessed template's data (decision 40)
+                .None => match me.release_file(p)? {
+                    .Some(d) => return me.release_response(d, head)?,
+                    .None => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no file $p"),
+                },
+            }
+            if head {
+                return (worker.Response.empty() catch { e => fail e.cell() }).with_headers(site_headers(live, fragment.core.site.mime_for_path(p), "no-store")?)
+            }
+            let range = req.headers().get("range") catch { e => fail e.cell() }
+            let resp = me.stream_file(facts, which, row, range)?
+            resp.headers_mut().set("cache-control", "no-store") catch { e => fail e.cell() }
+            return resp
+        }
+        _ => {}
+    }
+    if !path.is_empty() && !fragment.proto.valid_repo_path(base.cut_end(path, "/")) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no such page")
+    }
+    // a fragment whose page is the files view (its manifest's
+    // `files.page`, FIN-372), with its Open Graph tags as a page's
+    if path.is_empty() && (me.files_live()? is .Some(f) && f.page) {
+        let page = files_page(name, (me.title()? ?? "$name"))
+        if me.og()? is .Some(meta) {
+            page = fragment.core.site.inject_og(page, name, meta, "${me.cfg.canonical(caller.url, name)}__preview.svg")
+        }
+        let h = site_headers(live, "text/html; charset=utf-8", "no-store")?
+        return if head { (worker.Response.empty() catch { e => fail e.cell() }).with_headers(h) } else { (worker.Response.from_html(page) catch { e => fail e.cell() }).with_headers(h) }
+    }
+    // a blessed template's fragment: its site is the platform release's (decision 40)
+    let blessed_site = me.meta(fragment.cell.fragment.MetaKey.Blessed)?
+    if blessed_site is .Some(installed) {
+        let (t, release) = (base.split_once(installed.clone(), "@") ?? (installed.clone(), ""))
+        for candidate in fragment.core.site.site_candidates(path) {
+            if fragment.templates.blessed.site_file(t, candidate) is .Some(file) {
+                return app_owned(me.blessed_page(req, caller, facts, file, t, release)?)?
+            }
+        }
+    }
+    // and only the release's: none of its own files is a page of its
+    // site (a path the release does not ship goes on as none was found,
+    // to its code's routes, else a 404). Its code's name says its pages
+    // are the platform's (shell.js, alerts-sw.js), and its repo holds
+    // only its face and data, read at `__file` (inert): a page of its
+    // own here would run as whoever opened it, written by any of its
+    // editors or anyone with a write token. None, not inert, so a path
+    // of the origin answers no bytes that the release did not ship.
+    let found: Option<fragment.cell.plane.TreeRow> = .None
+    if blessed_site.is_none() {
+        for candidate in fragment.core.site.site_candidates(path) {
+            if me.tree_row("live", candidate)? is .Some(row) {
+                found = .Some(row)
+                break
+            }
+        }
+    }
+    let .Some(row) = found else {
+        if !path.starts_with("__") {
+            let answered = try me.app_fetch(req, caller, facts, path, url, link, anon)
+            // what a browser asks of a page that names no icon of its
+            // own: the fragment's icon (icon.rs), when it has one and
+            // neither its live nor its app's own route answers there
+            let unanswered = match answered {
+                .Ok(r) => r.status_code() == 404,
+                .Err(e) => e.code == fragment.proto.ErrorCode.NotFound,
+            }
+            if path == "favicon.ico" && unanswered && (req.method() is .Get | .Head) {
+                if me.favicon(req, public, head)? is .Some(resp) {
+                    return resp
+                }
+            }
+            return answered?
+        }
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no page ${base.quoted(path)}")
+    }
+    let mime = fragment.core.site.mime_for_path(row.path)
+    // no await between the row's read and this: the same tree's paths.
+    // Never a file that may be a blob's pointer: its bytes are read by
+    // the pointer table, not by this tree (`kept_bytes`)
+    let cache = fragment.core.site.cache_control(kept_bytes(row.size) && me.declared_immutable(row.path)?, public)
+    // a file of a pointer's size may be one: its bytes are a blob's
+    let pointer = if fragment.cell.blobs.maybe_pointer(row.size) { me.pointer("live", row.path)? } else { Option<(str, u64)>.None }
+    // Only a page gets Open Graph tags, so only a page reads `meta`.
+    let page = pointer.is_none() && mime.starts_with("text/html") && row.size <= OG_MAX_BYTES
+    let og = if page { me.og()? } else { Option<fragment.core.manifest.Meta>.None }
+    // an app's page carries the comment picker (docs/api.md, Comments)
+    let picker = page && fragment.core.comment.takes_comments(me.kind()?)
+    // Revalidation is answered here, before code.storage is asked for
+    // anything: the tree row already names the bytes.
+    let joined = if picker { fragment.core.site.COMMENTS_TAG } else { "" }
+    let etag = match og {
+        .Some(meta) => fragment.core.site.page_etag(row.last_commit, live, "${fragment.core.site.og_tag(meta.title)}$joined"),
+        .None if picker => fragment.core.site.page_etag(row.last_commit, live, joined),
+        .None => fragment.core.site.file_etag(row.last_commit),
+    }
+    // the fragment's own file, its 304 too: a 304's headers join the
+    // cached answer's, so it names the framing the answer did
+    if not_modified(req, etag, cache)? is .Some(resp) {
+        return app_owned(resp)?
+    }
+    if head {
+        let size = pointer.clone().map_or(row.size, { move pair => pair.1 })
+        let h = site_headers(live, mime, cache)?
+        h.set("content-length", "$size") catch { e => fail e.cell() }
+        return with_etag((worker.Response.empty() catch { e => fail e.cell() }).with_headers(h), mime, cache, etag)?
+    }
+    let range = req.headers().get("range") catch { e => fail e.cell() }
+    if pointer is .Some((sha, _)) {
+        return with_etag(me.stream_blob(sha, mime, range)?, mime, cache, etag)?
+    }
+    if og.is_some() || picker {
+        let repo = base.must(facts.repo.clone(), "a live row is a commit of a repo made")
+        if me.cs()?.read(repo, live, row.path, OG_MAX_BYTES)? is .Some(bytes) {
+            let html = std.text.from_utf8_lossy(bytes)
+            let canonical = me.cfg.canonical(caller.url, name)
+            let page = match og {
+                .Some(meta) => fragment.core.site.inject_og(html, name, meta, "${canonical}__preview.svg"),
+                .None => html.clone(),
+            }
+            if picker {
+                page = fragment.core.site.inject_comments(page, fragment.core.site.COMMENTS_SRC, me.cfg.platform())
+            }
+            return with_etag((worker.Response.from_html(page) catch { e => fail e.cell() }).with_headers(site_headers(live, mime, cache)?), mime, cache, etag)?
+        }
+    }
+    with_etag(me.stream_git(facts, "live", row.path)?, mime, cache, etag)?
+}
+
+/// The headers `site` answers with: a type, how long it is kept, and the
+/// commit it is of (`live`).
+priv fn site_headers(live: str, ct: str, cache: str) -> worker.Headers needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let h = worker.Headers.new()
+    h.set("content-type", ct) catch { e => fail e.cell() }
+    h.set("cache-control", cache) catch { e => fail e.cell() }
+    h.set("x-fragment-ref", live) catch { e => fail e.cell() }
+    h
+}
+
+/// `site`'s answer of one of the fragment's own files, tagged and marked.
+priv fn with_etag(move resp: worker.Response, mime: str, cache: str, etag: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    resp.headers_mut().set("content-type", mime) catch { e => fail e.cell() }
+    resp.headers_mut().set("cache-control", cache) catch { e => fail e.cell() }
+    resp.headers_mut().set("etag", etag) catch { e => fail e.cell() }
+    app_owned(resp)?
+}
+
+/// Whether a file whose tree row is `size` bytes may be kept for good: its
+/// bytes the tree's own, never a blob's (a file of `BLOB_MIN_BYTES` or
+/// more, its git file a pointer). A pointer's bytes are read from the
+/// pointer table: any file the size of a pointer is revalidated (FIN-391),
+/// a rule made while a refresh rewrote that table path by path before it
+/// moved the tree and its pin. It is now published with them, all or none
+/// (plane.rs `Moved::publish`, FIN-407); whether such a file may be kept
+/// for good again is a change of its own.
+priv fn kept_bytes(size: u64) -> bool {
+    !fragment.cell.blobs.maybe_pointer(size)
+}
+
+/// A member's first pages, read with the same permissions as
+/// __members, __channel and __live. No await between admission and the reads.
+priv fn fragment.cell.fragment.FragmentCell.first_pages(me: fragment.cell.fragment.FragmentCell, facts: fragment.cell.fragment.Facts, caller: fragment.cell.fragment.Caller, spec: fragment.templates.blessed.FirstPage) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let role = me.admit(facts, caller, false, fragment.proto.Role.Public)?
+    let .Some(principal) = caller.principal() else {
+        return .None
+    }
+    if role < fragment.proto.Role.Viewer {
+        return .None
+    }
+    let channels: sorted.Map<str, fragment.proto.ChannelPage> = sorted.Map.new()
+    for (channel, count) in spec.channels {
+        if role < me.channel_read_role(channel)? {
+            return .None
+        }
+        // A window cut short by bytes can split a turn. Leave it to
+        // the live subscription, which pages through to the end.
+        let page = me.channel_page_with_budget(channel, 0, .Some(std.i64.MAX), count, fragment.proto.limits.CHANNEL_PAGE_MAX_BYTES)?
+        if page.more && page.records.len() < count {
+            return .None
+        }
+        let _ = channels.insert(channel.clone(), page)
+    }
+    let pages = Pages {
+        me: BootstrapMe { principal, role, platform: me.cfg.platform(), limits: me.cfg.uploads },
+        members: me.member_list()?.members,
+        channels,
+    }
+    let json = shape.text(pages)
+    // Script data is raw text, even for JSON. A post must never end the tag.
+    let safe = json.replace("<", "\\u003c")
+    .Some("<script type=\"application/json\" id=\"${spec.id}\">$safe</script>")
+}
+
+/// A file of a blessed template's site, from the release: a page gets
+/// the fragment's own Open Graph tags, as a site's page does. A 304 and
+/// a HEAD are answered from the release's index, before any read.
+priv fn fragment.cell.fragment.FragmentCell.blessed_page(me: fragment.cell.fragment.FragmentCell, req: worker.Request, caller: fragment.cell.fragment.Caller, facts: fragment.cell.fragment.Facts, file: fragment.templates.File, template: str, release: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let path = file.path
+    let mime = fragment.core.site.mime_for_path(path)
+    // the release's own files: kept for good by the platform's hash alone
+    let cache = fragment.core.site.cache_control(fragment.core.site.hashed(path), facts.visibility == fragment.proto.Visibility.Public)
+    let spec = fragment.templates.blessed.first_page(template, path).filter({ _ => facts.visibility == fragment.proto.Visibility.Members })
+    let page = mime.starts_with("text/html")
+    let og = if page { me.og()? } else { Option<fragment.core.manifest.Meta>.None }
+    // an app's page carries the comment picker (docs/api.md, Comments)
+    let picker = page && fragment.core.comment.takes_comments(me.kind()?)
+    let joined = if picker { fragment.core.site.COMMENTS_TAG } else { "" }
+    let live = (facts.pin_live ?? "")
+    let etag = match og {
+        .Some(meta) => "\"b-$release-${live[..std.num.min(live.len(), 12)]}-${fragment.core.site.og_tag(meta.title)}$joined\"",
+        .None => "\"b-$release$joined\"",
+    }
+    let h = worker.Headers.new()
+    h.set("content-type", mime) catch { e => fail e.cell() }
+    h.set("x-fragment-ref", live) catch { e => fail e.cell() }
+    if spec.is_some() {
+        h.set("cache-control", "no-store") catch { e => fail e.cell() }
+    } else {
+        if not_modified(req, etag, cache)? is .Some(resp) {
+            return resp
+        }
+        h.set("cache-control", cache) catch { e => fail e.cell() }
+        h.set("etag", etag) catch { e => fail e.cell() }
+        if req.method() == worker.Method.Head {
+            h.set("content-length", "${file.size}") catch { e => fail e.cell() }
+        }
+    }
+    if req.method() == worker.Method.Head {
+        return (worker.Response.empty() catch { e => fail e.cell() }).with_headers(h)
+    }
+    let first = if spec is .Some(spec) { me.first_pages(facts, caller, spec)? } else { Option<str>.None }
+    if og.is_some() || first.is_some() || picker {
+        let bytes = fragment.cell.assets.read(me.env, file)?
+        let html = std.text.from_utf8_lossy(bytes)
+        let canonical = me.cfg.canonical(caller.url, facts.name)
+        if og is .Some(meta) {
+            html = fragment.core.site.inject_og(html, facts.name, meta, "${canonical}__preview.svg")
+        }
+        if first is .Some(script) {
+            let at = base.must((try html.find("</head>")).ok(), "the release page has a head")
+            html = "${html[..at]}$script${html[at..]}"
+        }
+        if picker {
+            html = fragment.core.site.inject_comments(html, fragment.core.site.COMMENTS_SRC, me.cfg.platform())
+        }
+        return (worker.Response.from_html(html) catch { e => fail e.cell() }).with_headers(h)
+    }
+    fragment.cell.assets.body(me.env, file, h)?
+}
+
+@derive(std.Json, shape.Serde)
+pub struct BootstrapMe {
+    pub principal: str,
+    pub role: fragment.proto.Role,
+    pub platform: str,
+    pub limits: fragment.proto.UploadLimits,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Pages {
+    pub me: BootstrapMe,
+    pub members: Vec<fragment.proto.Member>,
+    pub channels: sorted.Map<str, fragment.proto.ChannelPage>,
+}
+
+/// A question to `__search`, at most: its words and filters.
+priv const SEARCH_BODY_MAX_BYTES: u64 = 16 * 1024
+
+/// `__files`, and the page of a fragment whose page it is: the files
+/// view (`files.mjs`), which lists the fragment's content files by asking
+/// `__files` for JSON, titled `title`.
+priv fn files_page(name: str, title: str) -> str {
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>${fragment.core.site.html_escape(title)}</title>\n<link rel=\"stylesheet\" href=\"./__files.css\">\n</head>\n<body data-fragment=\"${fragment.core.site.html_escape(name)}\" data-title=\"${fragment.core.site.html_escape(title)}\">\n<script type=\"module\" src=\"./__files.js\"></script>\n</body>\n</html>"
+}
+
+/// The pins its content files are read from (`__file`, `__files`, a
+/// version's read too), the first that has a path winning. Data an
+/// app writes lands on main, so a path not yet on live reads from
+/// there: live, then main. An agent's files (its job, its settings, its
+/// memories) are main's first: its computer's sync writes them there
+/// and never deploys (images/hermes/boot/src/sync.rs), so live keeps
+/// the job of its last deploy; so are a session archive's, whose
+/// imports write main and never deploy (templates/sessions/README.md).
+/// A fragment whose page is the files view (`files.page`: a brain, a
+/// notes vault) reads main alone, as its search and its sync do: a page
+/// edited or deleted there and not deployed is as main says, never
+/// live's older bytes, and nothing main deleted is listed (FIN-372).
+priv fn fragment.cell.fragment.FragmentCell.content_pins(me: fragment.cell.fragment.FragmentCell) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if (me.files_live()? is .Some(f) && f.page) {
+        return ["main"]
+    }
+    match me.kind()? {
+        .Agent | .Sessions => ["main", "live"],
+        _ => ["live", "main"],
+    }
+}
+
+/// Whether live's manifest keeps the site file at `path` (`site/…`) for
+/// good (`immutable`, site.rs `declared_immutable`): the paths stored
+/// for the commit live is at now, read with it in one statement, and
+/// asked with no await since the file's tree row was read, so of the
+/// very tree that row is of. Read only for a file that is no page, as a
+/// page never is.
+priv fn fragment.cell.fragment.FragmentCell.declared_immutable(me: fragment.cell.fragment.FragmentCell, path: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(rest) = (try path.strip_prefix("site/")).ok() else { return false }
+    if fragment.core.site.mime_for_path(rest).starts_with("text/html") {
+        return false
+    }
+    let got = me.metas([fragment.cell.fragment.MetaKey.ImmutableLive, fragment.cell.fragment.MetaKey.PinLive])?
+    let (declared, live) = (got[0].clone(), got[1].clone())
+    fragment.core.site.declared_immutable(declared, (live ?? ""), rest)
+}
+
+/// What live's manifest says of the files view (`files`), if anything.
+priv fn fragment.cell.fragment.FragmentCell.files_live(me: fragment.cell.fragment.FragmentCell) -> Option<fragment.core.manifest.FilesDecl> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.meta(fragment.cell.fragment.MetaKey.FilesLive)?
+        .map({ move text => fragment.cell.json_text<fragment.core.manifest.FilesDecl>(text) catch { e => fail fragment.cell.error.CellError.host("the stored files do not decode: $e") } })
+}
+
+/// The Open Graph tags its pages carry (`site::inject_og`), when its
+/// live manifest has a `meta` or its face a title: that `meta`, titled
+/// as its face is (a rename moves no commit: `site::og_tag` names it in
+/// a page's tag).
+priv fn fragment.cell.fragment.FragmentCell.og(me: fragment.cell.fragment.FragmentCell) -> Option<fragment.core.manifest.Meta> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let stored = me.meta(fragment.cell.fragment.MetaKey.MetaLive)?
+    let meta: fragment.core.manifest.Meta = match stored {
+        .Some(text) => fragment.cell.json_text(text) catch { e => fail fragment.cell.error.CellError.host("the stored meta does not decode: $e") },
+        .None => std.Default.default(),
+    }
+    meta.title = me.title()?
+    base.then(stored.is_some() || meta.title.is_some(), { => meta })
+}

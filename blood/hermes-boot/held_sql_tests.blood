@@ -1,0 +1,379 @@
+namespace fragment.hermes_boot.held
+
+priv fn db(path: str, rows: u32) needs { bridge.All } {
+    base.sure((try filled(path, rows)), "a database of $rows rows at $path")
+}
+
+priv fn filled(path: str, rows: u32) needs { bridge.All } fails { rusqlite.Error } {
+    let c = rusqlite.Connection.open(path)?
+    c.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE IF NOT EXISTS t (n INTEGER, s TEXT);")?
+    for n in 0..rows {
+        c.execute("INSERT INTO t VALUES (?1, ?2)", sql.row([sql.of(n), sql.of(std.text.repeat("x", 200))]))?
+    }
+    c.close()?
+}
+
+priv fn count(path: str) -> u32 needs { bridge.All } {
+    base.sure((try counted(path)), "the rows at $path")
+}
+
+priv fn counted(path: str) -> u32 needs { bridge.All } fails { rusqlite.Error } {
+    let c = rusqlite.Connection.open(path)?
+    let n = c.query_row("SELECT count(*) FROM t", [])?.get<i64>(0)?.to_u32()
+    c.close()?
+    n
+}
+
+/// The directory a path is in.
+priv fn above(path: str) -> str {
+    base.must(paths.parent(path), "$path is in a directory")
+}
+
+/// Valid: every SQLite database named `*.db` under the root is found
+/// but those it skips; a directory so named is walked (a database in it
+/// found), a link so named is not followed, and neither is an error.
+test "the walk finds every database and only databases" {
+    provide { bridge.Host } {
+        let root = dir("walk")?
+        files.create_dir_all(paths.join(root, "hermes/profiles/a"))?
+        files.create_dir_all(paths.join(root, "work"))?
+        db(paths.join(root, "hermes/state.db"), 1)
+        db(paths.join(root, "hermes/profiles/a/state.db"), 1)
+        db(paths.join(root, "work/app.db"), 1)
+        files.write_text(paths.join(root, "hermes/notes.txt"), "x")?
+        let found = databases(root, [paths.join(root, "work")])?
+        assert found == [paths.join(root, "hermes/profiles/a/state.db"), paths.join(root, "hermes/state.db")]
+        files.create_dir_all(paths.join(root, "hermes/odd.db"))?
+        db(paths.join(root, "hermes/odd.db/inner.db"), 1)
+        files.symlink(paths.join(root, "hermes/state.db"), paths.join(root, "hermes/link.db"))?
+        let found = databases(root, [paths.join(root, "work")])?
+        assert found == [paths.join(root, "hermes/odd.db/inner.db"), paths.join(root, "hermes/profiles/a/state.db"), paths.join(root, "hermes/state.db")]
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Goal (a teammate's computer, 2026-12-08: every hold failed, "more than
+/// 128 databases", each save then unheld): throwaway browser profiles
+/// and browser caches never fail a hold, nor are copied or checked; a
+/// database a person keeps beside them is. Method: /data as that
+/// computer had it (headless Chromium's leaked `scoped_dir*` profiles,
+/// three databases each, Hermes' own throwaway profiles of past lives,
+/// a retired agent's, a saved browser profile's `GPUPersistentCache`),
+/// past the bound
+/// with them, well within it without.
+test "throwaway browser profiles and caches are never copied" {
+    provide { bridge.Host } {
+        let root = dir("throwaway")?
+        let headless = paths.join(root, "hermes/.config/chromium-headless")
+        for i in 0..40 {
+            let profile = paths.join(headless, "scoped_dir${std.text.repeat("0", 6 - "$i".len())}$i")
+            for db_at in ["Default/declarative_performance_observer.db", "Default/heavy_ad_intervention_opt_out.db", "GPUPersistentCache/GPUCache/H4SH/cache.db"] {
+                files.create_dir_all(above(paths.join(profile, db_at)))?
+                db(paths.join(profile, db_at), 0)
+            }
+        }
+        for i in 0..9 {
+            let profile = paths.join(root, "hermes/profiles/maple--k3x9/cache/browser/chromium/0a1b2c3d4e5f6a7$i-41-90210-n0123456789ab")
+            files.create_dir_all(paths.join(profile, "Default"))?
+            db(paths.join(profile, "Default/heavy_ad_intervention_opt_out.db"), 0)
+        }
+        // a retired agent's profile, its throwaway one of its last life with it
+        let retired = paths.join(root, "hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab/Default")
+        files.create_dir_all(retired)?
+        db(paths.join(retired, "heavy_ad_intervention_opt_out.db"), 0)
+        let cache = paths.join(root, "hermes/.cache/chromium-headless/scoped_dirQ1w2E3/Default")
+        files.create_dir_all(cache)?
+        db(paths.join(cache, "x.db"), 0)
+        let saved = paths.join(root, "hermes/.config/chromium")
+        files.create_dir_all(paths.join(saved, "Default"))?
+        files.create_dir_all(paths.join(saved, "GPUPersistentCache/GPUCache/H4SH"))?
+        db(paths.join(saved, "GPUPersistentCache/GPUCache/H4SH/cache.db"), 0)
+        // what a person keeps, beside them
+        let kept = [
+            paths.join(root, "hermes/state.db"),
+            paths.join(root, "hermes/profiles/maple--k3x9/state.db"),
+            paths.join(root, "hermes-retired/maple--k3x9-1765000000000/state.db"),
+            paths.join(root, "hermes/.config/chromium/Default/declarative_performance_observer.db"),
+            paths.join(root, "hermes/.config/chromium-headless/mine/notes.db"),
+            paths.join(root, "hermes/projects/scoped_dir1/notes.db"),
+        ]
+        for k in kept {
+            files.create_dir_all(above(k))?
+            db(k, 1)
+        }
+        let want = kept.clone()
+        want.sort_by({ a, b => paths.order(a, b) })
+        assert databases(root, [])? == want // only what a person keeps
+        // the walk stays within the bound: the throwaway ones alone are past it
+        let all = seq.keep(sqlite_files(root)?, { p => named_db(p) }).len()
+        assert all > DATABASES_MAX // {all} databases in all
+        // and the answer leaves each throwaway profile out, as the save reads it
+        let staging = paths.join(root, "held-copies")
+        make_staging(staging, .None)?
+        let manifest = copy_all(want, staging)?
+        assert manifest.copies.len() == kept.len()
+        let said: Vec<str> = answer_with_caches(root, manifest.copies).lines()
+        for gone in ["hermes/.config/chromium-headless/scoped_dir000007/Default/heavy_ad_intervention_opt_out.db", "hermes/profiles/maple--k3x9/cache/browser/chromium/0a1b2c3d4e5f6a73-41-90210-n0123456789ab/Default/x", "hermes/.config/chromium/GPUPersistentCache/GPUCache/H4SH/cache.db", "hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab/Default/heavy_ad_intervention_opt_out.db"] {
+            assert left_out_by(said, gone) // {gone}
+        }
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Goal (FIN-851): a move onto a disk puts each held copy where a
+/// restore's check puts it back: the disk's database is the copy (the
+/// rows it had, not the live file's since), the staging never moved;
+/// the move's own check reads it all back, and the database passes
+/// its check there.
+test "a move puts the held copies where a restore would" {
+    provide { bridge.Host } {
+        let root = dir("move")?
+        let (data, disk) = (paths.join(root, "data"), paths.join(root, "disk"))
+        let staging = paths.join(data, "held-copies")
+        files.create_dir_all(paths.join(data, "hermes"))?
+        files.create_dir_all(disk)?
+        db(paths.join(data, "hermes/state.db"), 5)
+        make_staging(staging, .None)?
+        let manifest = copy_all([paths.join(data, "hermes/state.db")], staging)?
+        // the live database moves on after its hold's copy
+        db(paths.join(data, "hermes/state.db"), 3)
+        let (puts, skip) = move_puts(data, staging)?
+        assert puts.len() == 1 && skip == ["held-copies"]
+        let out = fragment.bridge.moving.left_out(data, answer(data, manifest.copies))?
+        let far = std.sys.Clock.now() + os.secs(60)
+        let listed = paths.join(root, "listed")
+        let to = fragment.bridge.moving.Written.new(base.sure((try files.create(listed)), "a list"))
+        let moved = try fragment.bridge.moving.copy_tree(data, disk, out, skip, puts, mut to, far)
+        base.sure((try to.close()), "the list is written")
+        let (copied, put) = moved?
+        assert copied.puts == 1
+        assert !files.exists(paths.join(disk, "held-copies")) // the staging never moves
+        let from = fragment.bridge.moving.Lines.new(base.sure((try files.open(listed)), "the list"))
+        let checked = try fragment.bridge.moving.check_tree(disk, mut from, put, far)
+        from.close()
+        let _ = checked?
+        assert count(paths.join(disk, "hermes/state.db")) == 5 // the hold's copy, not the live file
+        quick_check([paths.join(disk, "hermes/state.db")])?
+        // a database its hold did not copy (kept live, its copy locked, or
+        // made after it): no move until a hold copies it
+        let e = "${base.refusal((try move_puts(data, paths.join(data, "no-staging"))))}"
+        assert e.contains("state.db") && e.contains("kept live") // {e}
+        db(paths.join(data, "hermes/later.db"), 1)
+        assert "${base.refusal((try move_puts(data, staging)))}".contains("later.db")
+        // none to copy, none put
+        let empty = dir("move-empty")?
+        assert move_puts(empty, paths.join(empty, "held-copies"))?.0 == []
+        let _ = try files.remove_dir_all(root)
+        let _ = try files.remove_dir_all(empty)
+    }
+}
+
+/// Valid: a SimpleX core's databases are passed over as the hold's copy
+/// looks for databases (main.rs skips `SIMPLEX`): the bridge answers a
+/// hold only once its cores have stopped, so the save takes them whole.
+test "a simplex cores databases are not copied" {
+    provide { bridge.Host } {
+        let root = dir("simplex")?
+        files.create_dir_all(paths.join(root, "hermes"))?
+        files.create_dir_all(paths.join(root, "simplex/juniper--k3x9"))?
+        db(paths.join(root, "hermes/state.db"), 1)
+        db(paths.join(root, "simplex/juniper--k3x9/sx_chat.db"), 1)
+        db(paths.join(root, "simplex/juniper--k3x9/sx_agent.db"), 1)
+        assert databases(root, [paths.join(root, "simplex")])? == [paths.join(root, "hermes/state.db")]
+        assert databases(root, [])?.len() == 3 // found but for the skip
+        assert SIMPLEX.starts_with(DATA) && SIMPLEX != STAGING
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Valid: a copy taken while another connection writes is whole and of
+/// one moment; put back over a live database (its WAL with it gone), it
+/// opens with every row the copy had and passes its check; a second put
+/// back finds nothing. Invalid: a manifest cut short puts nothing back.
+test "a copy taken while written is whole and put back before a start" {
+    provide { bridge.Host } {
+        let root = dir("copy")?
+        let live = paths.join(root, "hermes/state.db")
+        files.create_dir_all(above(live))?
+        db(live, 50)
+        let writer = rusqlite.Connection.open(live)?
+        writer.execute_batch("BEGIN; INSERT INTO t VALUES (999, 'uncommitted');")?
+        let staging = paths.join(root, "held-copies")
+        make_staging(staging, .None)?
+        let manifest = copy_all([live.clone()], staging)?
+        writer.execute_batch("ROLLBACK;")?
+        writer.close()?
+        assert manifest.copies.len() == 1
+        let copy = paths.join(staging, manifest.copies[0].file)
+        assert count(copy) == 50 // the copy has what was committed, not what was in flight
+        assert !files.exists("$copy-wal") // the copy stands alone
+        // the live database moves on, a WAL of its own beside it, as the save leaves it out
+        db(live, 10)
+        assert count(live) == 60
+        let live_conn = rusqlite.Connection.open(live)?
+        live_conn.execute_batch("PRAGMA wal_autocheckpoint = 0; INSERT INTO t VALUES (7, 'only in the wal');")?
+        assert files.exists("${live}-wal")
+        live_conn.close()?
+        // a copy of a path outside the data root is refused, and puts nothing back
+        assert (base.refusal((try read_manifest(paths.join(root, "elsewhere"), staging))) is .Manifest(_))
+        // put back: the copy over the live file, the live WAL gone, as of the copy
+        let put = put_back(root, staging)?
+        assert put == [live.clone()]
+        assert !files.exists(staging) // the staging goes
+        assert !files.exists("${live}-wal") // the live file's WAL went with it
+        quick_check([live.clone()])?
+        assert count(live) == 50 // as of the copy
+        // again: nothing to put back
+        assert put_back(root, staging)? == []
+        // a manifest cut short (a copy missing) refuses; no manifest puts nothing back
+        make_staging(staging, .None)?
+        assert (try copy_all([live.clone()], staging)).is_ok()
+        assert (base.refusal((try copy_all([live.clone()], staging))) is .Staging(_)) // a staging that is not empty is refused
+        make_staging(staging, .None)?
+        let manifest = copy_all([live.clone()], staging)?
+        files.remove_file(paths.join(staging, manifest.copies[0].file))?
+        assert (base.refusal((try put_back(root, staging))) is .Manifest(_))
+        files.remove_file(paths.join(staging, MANIFEST))?
+        assert put_back(root, staging)? == []
+        assert !files.exists(staging)
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Goal: on a disk, a hold's copies (its export's save's) never go back
+/// over the live databases, which its disk kept as they were, newer than
+/// any copy; they go. Method: a copy taken, the live database moving on
+/// (its WAL beside it), then a start on a disk and one not.
+test "on a disk the live databases stay and a holds copies go" {
+    provide { bridge.Host } {
+        let root = dir("on-disk")?
+        let live = paths.join(root, "hermes/state.db")
+        files.create_dir_all(above(live))?
+        db(live, 50)
+        let staging = paths.join(root, "held-copies")
+        make_staging(staging, .None)?
+        let _ = copy_all([live.clone()], staging)?
+        // shipped since the hold: rows its copy never had
+        db(live, 10)
+        let conn = rusqlite.Connection.open(live)?
+        conn.execute_batch("INSERT INTO t VALUES (7, 'after the hold');")?
+        conn.close()?
+        let before = count(live)
+        assert before == 61
+        assert put_back_on(true, root, staging)? == [] // nothing put back on a disk
+        assert count(live) == before // the live database as its disk kept it, never the hold's 50
+        assert !files.exists(staging) // the copies go
+        // not on a disk: as before, the copy goes back
+        make_staging(staging, .None)?
+        let _ = copy_all([live.clone()], staging)?
+        db(live, 5)
+        assert put_back_on(false, root, staging)? == [live.clone()]
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Mesa's shader cache: its own format (`MESA_DB`, a version and a
+/// UUID, 20 bytes before any entry), in a file named `mesa_cache.db`,
+/// which the agent's desktop keeps under its profile once it has drawn
+/// (seen on the e2e preview, 2026-10-06: every hold after it unanswered).
+priv fn mesa_cache(path: str) needs { bridge.All } {
+    base.sure((try files.create_dir_all(above(path))), "its folder")
+    let bytes = std.bytes.of_str("MESA_DB\0")
+    // 1u32, then 0x5eedu64, little-endian
+    bytes.append_cloned([1, 0, 0, 0, 0xed, 0x5e, 0, 0, 0, 0, 0, 0])
+    base.sure((try files.write(path, bytes)), "Mesa's cache")
+}
+
+/// Valid: a file named `*.db` that is no SQLite database (Mesa's shader
+/// cache, an empty file) is not one to copy, so the hold is answered:
+/// the walk finds only the databases, each copies whole, and the check
+/// a restore runs passes; the save keeps the others as they are. Before
+/// (the hosted hold, 2026-10-06) the walk named Mesa's cache, its copy
+/// failed, and so every hold was refused and every restore unusable.
+test "a db that is no sqlite database is kept as it is and the hold answered" {
+    provide { bridge.Host } {
+        let root = dir("mesa")?
+        let live = paths.join(root, "hermes/state.db")
+        files.create_dir_all(above(live))?
+        db(live, 3)
+        let desktop = paths.join(root, "hermes/profiles/a/bot-desktop/xdg/.cache/mesa_shader_cache_db")
+        mesa_cache(paths.join(desktop, "part0/mesa_cache.db"))
+        mesa_cache(paths.join(desktop, "part1/mesa_cache.db"))
+        files.write_text(paths.join(root, "hermes/empty.db"), "")?
+        let found = databases(root, [])?
+        assert found == [live.clone()] // only the SQLite database
+        let staging = paths.join(root, "held-copies")
+        make_staging(staging, .None)?
+        let manifest = copy_all(found, staging)?
+        assert answer(root, manifest.copies) == "/hermes/state.db\n/hermes/state.db-wal\n/hermes/state.db-shm\n/hermes/state.db-journal\n"
+        quick_check(found)?
+        // what naming it did: its copy fails, so the hold went unanswered,
+        // and its check fails, so a restore of it was unusable
+        make_staging(staging, .None)?
+        let mesa = paths.join(desktop, "part0/mesa_cache.db")
+        assert (base.refusal((try copy_all([mesa.clone()], staging))) is .Copy { why, .. } && why.contains("not a database"))
+        assert (base.refusal((try quick_check([mesa.clone()]))) is .Check { .. })
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Valid: a database its owner holds in SQLite's exclusive locking mode
+/// (as a running Chromium keeps its own, the second thing seen on the e2e
+/// preview, 2026-10-06: `declarative_performance_observer.db`, still
+/// busy) is kept hot, and the rest is copied and answered: before, its
+/// copy failed the whole, so the hold went unanswered while Chromium ran.
+test "a database its owner holds locked is kept hot and the rest copied" {
+    provide { bridge.Host } {
+        let root = dir("locked")?
+        let live = paths.join(root, "hermes/state.db")
+        let chromium = paths.join(root, "hermes/.config/chromium/Default/declarative_performance_observer.db")
+        files.create_dir_all(above(live))?
+        files.create_dir_all(above(chromium))?
+        db(live, 3)
+        let owner = rusqlite.Connection.open(chromium)?
+        owner.execute_batch("PRAGMA locking_mode = EXCLUSIVE; PRAGMA journal_mode = TRUNCATE; CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1);")?
+        let found = databases(root, [])?
+        assert found == [chromium.clone(), live.clone()]
+        let staging = paths.join(root, "held-copies")
+        make_staging(staging, .None)?
+        let manifest = copy_all(found, staging)?
+        assert seq.map(manifest.copies, { c => c.path.clone() }) == [live.clone()] // only what could be copied
+        assert answer(root, manifest.copies) == "/hermes/state.db\n/hermes/state.db-wal\n/hermes/state.db-shm\n/hermes/state.db-journal\n"
+        let staged: Vec<str> = seq.map(files.read_dir(staging)?, { e => e.name.clone() })
+        staged.sort()
+        assert staged == [manifest.copies[0].file.clone(), "$MANIFEST"] // nothing of the locked one is staged
+        // put back at a start, the copy goes over its live path and the hot one is as it was
+        owner.close()?
+        assert put_back(root, staging)? == [live.clone()]
+        quick_check([chromium, live])?
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Invalid: a check of a database torn as a hot copy can tear it (its
+/// pages from two moments) fails, as does one that is not a database.
+test "a torn database fails its check" {
+    provide { bridge.Host } {
+        let root = dir("torn")?
+        let live = paths.join(root, "state.db")
+        db(live, 400)
+        let c = rusqlite.Connection.open(live)?
+        c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?
+        c.close()?
+        let bytes = files.read(live)?
+        // a page of the table's b-tree overwritten, as a copy read across a write would leave it
+        let page = 4096 * 3
+        assert bytes.len() > page + 4096 // {} bytes
+        for i in page..page + 4096 {
+            bytes[i] = 0xA5
+        }
+        let torn = paths.join(root, "torn.db")
+        files.write(torn, bytes)?
+        assert (base.refusal((try quick_check([torn.clone()]))) is .Check { .. })
+        files.write_text(paths.join(root, "not.db"), "no database at all, only words, more than a hundred bytes of them, so it is read as a file")?
+        assert (try quick_check([paths.join(root, "not.db")])).is_err()
+        assert sqlite_files(root)? == [live, torn] // found by their first bytes
+        let _ = try files.remove_dir_all(root)
+    }
+}
+

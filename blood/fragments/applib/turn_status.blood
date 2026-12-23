@@ -1,0 +1,160 @@
+/// What a door tells its owner's chat app of its agent's turns, beyond
+/// its replies: the records on `work` that a chat's page shows and no chat
+/// app sees, which left the person there waiting with no word (FIN-489,
+/// FIN-1294). Shared by every connector, as question.blood is.
+///
+/// - A question of its agent's to its owner (`turn.prompt`): worded by
+///   question.blood.
+/// - A turn that ended (`turn.end`): the door's sign that the agent works
+///   (Telegram's typing, Slack's 👀) stops, and one that failed says so in
+///   the chat page's words ("… could not finish: <why>").
+/// - The platform's own card asking its owner (`ask`: their credit, their
+///   accounts, a delete or a cap; docs/api.md, "One ask"), which only
+///   Finite answers: said so, and what it asks.
+/// - A turn that started (`turn.start`), for a door that says when its
+///   agent hasn't picked a message up (`NOT_PICKED_UP`, the chat page's
+///   line).
+/// - A question that closed (`turn.prompt.closed`) and its agent's menu
+///   (`commands`), for a door that shows buttons and a menu (Telegram):
+///   taken here as its agent's, worded by that door.
+///
+/// Whose record it is is decided here, once, for every door: its bound
+/// agent's own records, and the card the platform writes as the fragment
+/// itself (whose key a triggered run acts as: `job.principal`), never
+/// another member's.
+namespace applib
+
+/// What a door says of a message its agent has not started on in the
+/// time it shows it working, as the chat's page says it.
+pub const NOT_PICKED_UP: str = "Your agent hasn't picked this up yet. Open its chat in Finite to see why."
+
+fn sha24(s: str) -> str { app.sha256(std.bytes.of_str(s))[..24].clone() }
+
+/// A turn's id, as docs/chat-records.md defines it: the agent's, of the
+/// record on `chat` that started it.
+pub fn turn_of(agent: str, fragment: str, seq: i64) -> str { sha24("$agent|$fragment/chat/$seq") }
+
+/// The turns a restart's cut makes of `turn` (docs/chat-records.md,
+/// "Turns"; the bridge continues a turn once): its records go where its
+/// do.
+const CONTINUATIONS: u64 = 1
+pub fn continuations(turn: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = turn.clone()
+    while out.len() < CONTINUATIONS {
+        t = sha24("continue\0$t")
+        out.push(t.clone())
+    }
+    out
+}
+
+/// How a turn ended, in its owner's app: words when it failed, as the
+/// chat's page says it, of the agent as `name` (a room's people know it by
+/// its bot's); none for one that ended as asked (`idle`) or was stopped.
+pub fn ended(body: std.json.Value, name: str = "Your agent") -> Option<str> {
+    if !is_word(body, "kind", "turn.end") || !is_word(body, "outcome", "error") { return .None }
+    let why = app.trim(word(body, "error") ?? "")
+    // its last full stops and spaces, off
+    let to = 0u64
+    let at = 0u64
+    while at < why.len() {
+        let c = std.text.decode_char(why, at)
+        at += c.len
+        if c.c != 46 && !app.white(c.c) { to = at }
+    }
+    .Some(if to == 0 { "$name could not finish." } else { "$name could not finish: ${why[..to]}." })
+}
+
+/// `micros`, as dollars.
+fn dollars(micros: std.json.Value) -> str {
+    let n = micros.as_f64() ?? return "the default"
+    if n != n.floor() { return "the default" }
+    let size = if n < 0.0 { -n } else { n }
+    // past any whole number that is counted here
+    if size >= 1e19 { return "$$${app.shown(micros)}" }
+    let sign = if n < 0.0 { "-" } else { "" }
+    let whole = size.to_u64()
+    if whole % 1_000_000 == 0 { return "$$$sign${whole / 1_000_000}" }
+    let cents = hundredths(size / 1e6)
+    let rest = cents % 100
+    "$$$sign${cents / 100}.${rest / 10}${rest % 10}"
+}
+
+/// `x.toFixed(2)`, as a count of hundredths: the nearest to what `x`
+/// exactly is, a half up.
+fn hundredths(x: f64) -> u64 {
+    let bits = std.f64.to_bits(x)
+    let power = (bits >> 52) & 0x7FF
+    let mantissa = (bits & 0xF_FFFF_FFFF_FFFF) | (1u64 << 52)
+    // x is mantissa / 2^down
+    let down = 1075 - power
+    if down > 61 { return 0 }
+    (mantissa * 100 + (1u64 << (down - 1))) >> down
+}
+
+/// The platform's card, in its owner's app: what it asks, as the chat's
+/// page says it, and that it is answered in Finite alone.
+pub fn waiting(body: std.json.Value) -> str {
+    let title = word(body, "title") ?? ""
+    if title.is_empty() { title = word(body, "fragment") ?? "" }
+    let app_named = if title.is_empty() { "an app" } else { "“$title”" }
+    let place = if is_yes(body, "elsewhere") { " in another chat" } else { "" }
+    let wants = match word(body, "what") ?? "" {
+        "accounts" => "use your accounts$place",
+        "spend" => "spend your credit$place",
+        "delete" => "delete $app_named",
+        "cap" => "set $app_named's cap to ${dollars(js.at(body, "micros"))}",
+        _ => "",
+    }
+    let asks = if wants.is_empty() { "" } else { ": it wants to $wants" }
+    "Your agent is waiting for your OK in Finite$asks. Answer it on the card in its chat there."
+}
+
+/// What a record on `work` is to a door.
+pub enum Work {
+    /// Nothing of its door's, and why.
+    Not(str),
+    /// The platform's card asking its owner for its agent.
+    Ask(str),
+    /// Its agent's menu, for a door that shows one (Telegram's `/`).
+    Menu,
+    /// Its agent's question to its owner (question.blood's words).
+    Question { turn: str, text: str },
+    /// Its agent's turn started.
+    Start(str),
+    /// Its agent's turn ended; `text` says how, or is none.
+    End { turn: str, text: Option<str> },
+    /// Its agent's question of this turn closed, for a door that shows its
+    /// choices as buttons (Telegram's), which go then.
+    Closed(str),
+}
+
+/// What `record` on `work` is to a door bound as `door` (`job.door`), its
+/// run acting as `me` (`job.principal`), its agent called `name` where
+/// it says how a turn ended.
+pub fn on_work(record: std.json.Value, door: app.Door, me: str, name: str = "Your agent") -> Work {
+    let b = js.at(record, "body")
+    let kind = word(b, "kind") ?? ""
+    let owner = word(door.relayed, "for")
+    if kind == "ask" {
+        if !is_word(record, "principal", me) { return .Not("not the platform's card") }
+        if !is_word(b, "agent", door.to) { return .Not("not its bound agent's") }
+        if word(b, "asks") != owner { return .Not("it asks someone else") }
+        return .Ask(waiting(b))
+    }
+    if !is_word(record, "principal", door.to) { return .Not("not its bound agent's") }
+    if kind == "commands" { return .Menu }
+    let turn = word(b, "turn") ?? return .Not("not a turn's")
+    match kind {
+        "turn.prompt" => {
+            let text = asked(b) ?? ""
+            if text.is_empty() { return .Not("not a question") }
+            if word(b, "asks") != owner { return .Not("it asks someone else") }
+            .Question { turn, text }
+        }
+        "turn.start" => .Start(turn),
+        "turn.end" => .End { turn, text: ended(b, name) },
+        "turn.prompt.closed" => .Closed(turn),
+        _ => .Not("nothing its door tells"),
+    }
+}

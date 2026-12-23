@@ -1,0 +1,406 @@
+/// Cloudflare Secrets Store, through wrangler (`wrangler secrets-store`, on
+/// the pinned Node like every wrangler call): the deployment's own secrets
+/// live there (docs/secrets.md). `cargo xtask secret` sets and lists them,
+/// `cargo xtask deploy` checks that every one its config names is there and
+/// binds them by name, and dev and the e2e seed wrangler's local store with
+/// values of their own (`seed_local`).
+///
+/// A value reaches wrangler on its standard input, or through wrangler's
+/// own hidden prompt in a terminal, never on a command line (`--value` is
+/// never passed: `args_hold_no_value` checks every command built here), and
+/// nothing here prints one. wrangler's output never holds one either (it
+/// says `Value: REDACTED`), and its debug log leaves request bodies out
+/// (`WRANGLER_LOG_SANITIZE`, set on every command).
+namespace fragment.devstack.store
+
+/// A store secret's name, at most (our limit; wrangler takes
+/// `[A-Za-z0-9_-]+`).
+pub const NAME_MAX_BYTES: u64 = 64
+/// A value, at most: the store's own limit (wrangler refuses more too).
+pub const VALUE_MAX_BYTES: u64 = 64 * 1024
+/// The most secrets an account's store holds (Cloudflare's limit), so one
+/// page of a listing holds them all.
+pub const SECRETS_MAX: u64 = 100
+/// The store `cargo xtask secret set` makes when the account has none
+/// (an account has one store at most).
+pub const STORE_NAME: str = "fragment"
+/// The store dev and the e2e bind, in wrangler's local store: any name
+/// works there, and it names the directory miniflare keeps it in.
+pub const LOCAL_STORE_ID: str = "fragment-local"
+/// What `secret list` and `store list` say, on their error stream, when
+/// there is nothing to list (wrangler 4.145.0, src/secrets-store/commands.ts).
+priv const NO_SECRETS: str = "List request returned no secrets."
+priv const NO_STORES: str = "List request returned no stores."
+/// Where `seed_local` notes what it seeded, in the local state directory.
+priv const SEEDED_STAMP: str = "fragment-secrets-store.sha256"
+
+/// Whether `name` is a store secret's name as this repo writes them.
+pub fn valid_name(name: str) -> bool {
+    name.len() >= 1 && name.len() <= NAME_MAX_BYTES && std.bytes.of_str(name).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' })
+}
+
+/// Where a command acts.
+pub enum Store {
+    /// The account's own store (`--remote`).
+    Account { account_id: str, store_id: str },
+    /// wrangler's local store, persisted under a node's state directory
+    /// (`wrangler dev --persist-to`).
+    Local { persist: str },
+}
+
+priv fn Store.id(me: Store) -> str {
+    match me {
+        .Account { store_id, .. } => "$store_id",
+        .Local { .. } => "$LOCAL_STORE_ID",
+    }
+}
+
+priv fn Store.target(me: Store) -> Vec<str> {
+    match me {
+        .Account { .. } => ["--remote"],
+        .Local { persist } => ["--persist-to", "$persist"],
+    }
+}
+
+priv fn Store.account(me: Store) -> Option<str> {
+    match me {
+        .Account { account_id, .. } => .Some("$account_id"),
+        .Local { .. } => .None,
+    }
+}
+
+/// An account's store.
+@derive(Eq)
+pub struct AccountStore {
+    pub name: str,
+    pub id: str,
+}
+
+/// A secret in a store: its name and id, and when it was made and last
+/// changed (as wrangler prints them). Never its value: the store gives
+/// none back.
+@derive(Eq)
+pub struct Listed {
+    pub name: str,
+    pub id: str,
+    pub created: str,
+    pub modified: str,
+}
+
+/// A value to put in the store.
+pub enum Value {
+    /// wrangler's own hidden prompt, in this terminal.
+    Prompt,
+    /// Bytes read here (a file, a pipe) or made here, checked, and written
+    /// to wrangler's standard input.
+    Bytes(Vec<u8>),
+}
+
+/// `bytes` as a value, checked as the store checks one: text, not
+/// empty, within `VALUE_MAX_BYTES` once its trailing whitespace goes
+/// (wrangler trims it).
+pub fn Value.checked(bytes: [u8], from: str) -> Value fails { StoreError } {
+    let text = base.utf8(bytes) catch { _ => fail StoreError.InvalidValue("$from is not text") }
+    let kept = trimmed_end(text)
+    if kept == 0 {
+        fail StoreError.InvalidValue("$from is empty")
+    }
+    if kept > VALUE_MAX_BYTES {
+        fail StoreError.InvalidValue("$from holds $kept bytes; a store secret is at most $VALUE_MAX_BYTES")
+    }
+    let held: Vec<u8> = []
+    held.push_bytes(bytes)
+    Value.Bytes(held)
+}
+
+/// `text.trim_end().len()`.
+priv fn trimmed_end(text: str) -> u64 {
+    // a last letter of its own keeps the head's spaces out of the count
+    base.trimmed("x$text").len() - 1
+}
+
+/// A file's contents.
+pub fn Value.from_file(path: str) -> Value needs { os.All } fails { StoreError } {
+    let meta = files.metadata(path) catch { source => fail StoreError.Io { what: "read $path", source } }
+    let size = meta.len
+    // whitespace past the limit is still trimmed: a little slack, then refused unread
+    if size > VALUE_MAX_BYTES + 4096 {
+        fail StoreError.InvalidValue("$path holds $size bytes; a store secret is at most $VALUE_MAX_BYTES")
+    }
+    let bytes = files.read(path) catch { source => fail StoreError.Io { what: "read $path", source } }
+    Value.checked(bytes, path)?
+}
+
+/// This process's standard input, which is not a terminal: read to its
+/// end, bounded.
+pub fn Value.from_stdin() -> Value needs { os.All } fails { StoreError } {
+    let limit = VALUE_MAX_BYTES + 4096
+    let stdin = files.File.from_fd(std.os.from_raw(0))
+    let read = try stdin.read_most(limit + 1)
+    // the descriptor stays this process's
+    let _ = std.os.into_raw(stdin.into_fd())
+    let bytes = (move read)? catch { source => fail StoreError.Io { what: "read standard input", source } }
+    if bytes.len() > limit {
+        fail StoreError.InvalidValue("standard input holds more than $VALUE_MAX_BYTES bytes; a store secret is at most that")
+    }
+    Value.checked(bytes, "standard input")?
+}
+
+/// What a put did.
+@derive(Copy, Eq)
+pub enum Put {
+    Created,
+    Updated,
+}
+
+/// Why a store command did not do what was asked.
+pub enum StoreError {
+    InvalidName(str),
+    /// A value refused before wrangler runs.
+    InvalidValue(str),
+    /// wrangler failed: what was asked, and what it said (never a value).
+    Wrangler { what: str, said: str },
+    /// wrangler answered in a shape this does not read (another version?).
+    Unread { what: str, said: str },
+    /// The account has more than the one store Cloudflare allows.
+    Stores(Vec<AccountStore>),
+    Io { what: str, source: os.Error },
+}
+
+
+impl Show for StoreError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .InvalidName(name) => out.push("${base.quoted(name)} is not a store secret's name: 1-$NAME_MAX_BYTES of A-Z, a-z, 0-9, _ and -"),
+            .InvalidValue(why) => out.push("$why"),
+            .Wrangler { what, said } => out.push("wrangler could not $what:\n$said"),
+            .Unread { what, said } => out.push("wrangler's answer to $what is not one this reads (wrangler ${fragment.devstack.WRANGLER_VERSION}?):\n$said"),
+            .Stores(stores) => {
+                let listed: Vec<str> = stores.map({ s => "${s.name} (${s.id})" })
+                out.push("the account has ${stores.len()} Secrets Stores (${std.text.join(listed, ", ")}); this uses an account's one")
+            }
+            .Io { what, source } => out.push("$what: $source"),
+        }
+    }
+}
+
+priv fn checked_name(name: str) fails { StoreError } {
+    if !valid_name(name) {
+        fail StoreError.InvalidName("$name")
+    }
+}
+
+/// `secrets-store store list`: the account's stores (one page holds them).
+pub fn stores_args() -> Vec<str> {
+    ["secrets-store", "store", "list", "--remote", "--per-page", "10"]
+}
+
+/// `secrets-store store create <name>`: a store on the account.
+pub fn create_store_args(name: str) -> Vec<str> {
+    ["secrets-store", "store", "create", "$name", "--remote"]
+}
+
+/// `secrets-store secret list`: every secret in `store` (one page holds them).
+pub fn list_args(store: Store) -> Vec<str> {
+    seq.joined(["secrets-store", "secret", "list", store.id(), "--per-page", "$SECRETS_MAX"], store.target())
+}
+
+/// `secrets-store secret create`: `name` in `store`, for Workers, its value
+/// on standard input (or wrangler's prompt).
+pub fn create_args(store: Store, name: str) -> Vec<str> {
+    assert valid_name(name) // a name is checked before a command is built
+    seq.joined(["secrets-store", "secret", "create", store.id(), "--name", "$name", "--scopes", "workers"], store.target())
+}
+
+/// `secrets-store secret update`: the secret `secret_id` in `store`, its
+/// new value on standard input (or wrangler's prompt, after it asks
+/// whether to change the value).
+pub fn update_args(store: Store, secret_id: str) -> Vec<str> {
+    assert !secret_id.is_empty() && std.bytes.of_str(secret_id).all({ b => std.text.is_ascii_alnum(b) || b == '-' }) // a secret's id is the store's
+    seq.joined(["secrets-store", "secret", "update", store.id(), "--secret-id", "$secret_id"], store.target())
+}
+
+/// Whether a command's arguments hold no value: no `--value`, which
+/// would put one on a command line (and in shell history).
+pub fn args_hold_no_value(args: [str]) -> bool {
+    !args.any({ a => a.starts_with("--value") })
+}
+
+/// wrangler, for `account` (remote) or the local store, with no colours
+/// and its debug log sanitized.
+priv fn wrangler(tools: fragment.devstack.Tools, account: Option<str>, args: [str]) -> proc.Command needs { os.All } fails { StoreError } {
+    assert args_hold_no_value(args) // no value on a command line
+    let cmd = tools.wrangler() catch { e => fail StoreError.Io { what: "locate wrangler", source: os.other("$e") } }
+    let cmd = cmd.args(args).env("FORCE_COLOR", "0").env("WRANGLER_LOG_SANITIZE", "true").current_dir(fragment.devstack.repo_root())
+    match account {
+        .Some(a) => cmd.env("CLOUDFLARE_ACCOUNT_ID", a),
+        .None => cmd.env_remove("CLOUDFLARE_ACCOUNT_ID"),
+    }
+}
+
+/// wrangler's output, both streams, as text.
+priv fn said(out: proc.Output) -> str {
+    base.trimmed("${std.text.from_utf8_lossy(out.stdout)}${std.text.from_utf8_lossy(out.stderr)}")
+}
+
+/// Runs `cmd` with nothing on its standard input: (whether it succeeded, what it said).
+priv fn captured(move cmd: proc.Command, what: str) -> (bool, str) needs { os.All } fails { StoreError } {
+    let out = cmd.stdin(.Null).output() catch { source => fail StoreError.Io { what: "run wrangler to $what", source } }
+    (out.status.success(), said(out))
+}
+
+/// The rows of the first table in wrangler's output (cli-table3's box
+/// drawing), each a map from its column's heading to its cell.
+pub fn parse_table(text: str) -> Vec<sorted.Map<str, str>> {
+    let lines: Vec<Vec<str>> = []
+    for line in std.text.lines(text) {
+        let line = base.trimmed(line)
+        if line.starts_with("│") {
+            lines.push(cells(line))
+        }
+    }
+    if lines.is_empty() {
+        return []
+    }
+    let head = lines[0].clone()
+    let rows: Vec<sorted.Map<str, str>> = []
+    for r in lines[1..lines.len()] {
+        if r.len() == head.len() {
+            rows.push(sorted.Map.of(seq.zip(head, r)))
+        }
+    }
+    rows
+}
+
+/// A row's cells: what stands between its bars.
+priv fn cells(line: str) -> Vec<str> {
+    let bar = "│"
+    let row = "$line"
+    while row.starts_with(bar) {
+        row = row[bar.len()..row.len()].clone()
+    }
+    while row.ends_with(bar) {
+        row = row[0..row.len() - bar.len()].clone()
+    }
+    seq.map(row.split(bar), { c => base.trimmed(c) })
+}
+
+/// `secret list`'s answer, as secrets.
+pub fn parse_listed(ok: bool, text: str) -> Vec<Listed> fails { StoreError } {
+    let what = "list a store's secrets"
+    if !ok {
+        if text.contains(NO_SECRETS) {
+            return []
+        }
+        fail StoreError.Wrangler { what, said: "$text" }
+    }
+    let listed: Vec<Listed> = []
+    for row in parse_table(text) {
+        listed.push(Listed { name: cell(row, "Name", what, text)?, id: cell(row, "ID", what, text)?, created: cell(row, "Created", what, text)?, modified: cell(row, "Modified", what, text)? })
+    }
+    if listed.is_empty() {
+        fail StoreError.Unread { what, said: "$text" }
+    }
+    assert listed.len() <= SECRETS_MAX // a store holds at most {SECRETS_MAX} secrets
+    listed
+}
+
+priv fn cell(row: sorted.Map<str, str>, column: str, what: str, text: str) -> str fails { StoreError } {
+    row.get(column) ?? fail StoreError.Unread { what: "$what", said: "$text" }
+}
+
+/// `store list`'s answer, as stores.
+pub fn parse_stores(ok: bool, text: str) -> Vec<AccountStore> fails { StoreError } {
+    let what = "list the account's Secrets Stores"
+    if !ok {
+        if text.contains(NO_STORES) {
+            return []
+        }
+        fail StoreError.Wrangler { what, said: "$text" }
+    }
+    let rows = parse_table(text)
+    let stores: Vec<AccountStore> = []
+    for r in rows {
+        if r.get("Name") is .Some(name) && r.get("ID") is .Some(id) {
+            stores.push(AccountStore { name, id })
+        }
+    }
+    if stores.is_empty() || stores.len() != rows.len() {
+        fail StoreError.Unread { what, said: "$text" }
+    }
+    stores
+}
+
+/// `store create`'s answer: the new store's id (`Created store! (Name: …, ID: <id>)`).
+pub fn parse_created_store(text: str) -> Option<str> {
+    let line = seq.find(std.text.lines(text), { l => l.contains("Created store!") })?
+    let parts = line.split("ID: ")
+    if parts.len() < 2 {
+        return .None
+    }
+    let said = base.trimmed(parts[1])
+    while said.ends_with(")") {
+        said = said[0..said.len() - 1].clone()
+    }
+    let id = base.trimmed(said)
+    let ok = !id.is_empty() && std.bytes.of_str(id).all({ b => std.text.is_ascii_alnum(b) || b == '-' })
+    if ok { .Some(id) } else { .None }
+}
+
+/// The account's store: `None` when it has none yet, an error when it has
+/// more than one. Read-only.
+pub fn account_store(tools: fragment.devstack.Tools, account_id: str) -> Option<AccountStore> needs { os.All } fails { StoreError } {
+    let (ok, text) = captured(wrangler(tools, .Some("$account_id"), stores_args())?, "list the account's Secrets Stores")?
+    let stores = parse_stores(ok, text)?
+    if stores.len() > 1 {
+        fail StoreError.Stores(stores)
+    }
+    seq.last(stores)
+}
+
+/// Makes the account's store (`STORE_NAME`): the account has none.
+pub fn create_store(tools: fragment.devstack.Tools, account_id: str) -> AccountStore needs { os.All } fails { StoreError } {
+    let what = "make the account's Secrets Store"
+    let (ok, text) = captured(wrangler(tools, .Some("$account_id"), create_store_args(STORE_NAME))?, what)?
+    if !ok {
+        fail StoreError.Wrangler { what, said: text }
+    }
+    let id = parse_created_store(text) ?? fail StoreError.Unread { what, said: text }
+    AccountStore { name: "$STORE_NAME", id }
+}
+
+/// Every secret in `store`: names, ids and times, never a value. Read-only.
+pub fn list(tools: fragment.devstack.Tools, store: Store) -> Vec<Listed> needs { os.All } fails { StoreError } {
+    let (ok, text) = captured(wrangler(tools, store.account(), list_args(store))?, "list a store's secrets")?
+    parse_listed(ok, text)?
+}
+
+/// Puts `value` in `store` as `name`: an update of the secret `existing`
+/// (its id, from `list`) when there is one, else a new secret.
+pub fn put(tools: fragment.devstack.Tools, store: Store, name: str, value: Value, existing: Option<str>) -> Put needs { task.All } fails { StoreError } {
+    checked_name(name)?
+    let (args, put, what) = match existing {
+        .Some(id) => (update_args(store, id), Put.Updated, "update $name"),
+        .None => (create_args(store, name), Put.Created, "create $name"),
+    }
+    let cmd = wrangler(tools, store.account(), args)?
+    match value {
+        .Prompt => {
+            // wrangler prompts only when both of its ends are a terminal
+            let status = cmd.stdin(.Inherit).stdout(.Inherit).stderr(.Inherit).status() catch { source => fail StoreError.Io { what: "run wrangler to $what", source } }
+            if !status.success() {
+                fail StoreError.Wrangler { what, said: "it exited $status (its own words are above)" }
+            }
+        }
+        .Bytes(bytes) => {
+            // written beside the reads of its output, so neither pipe fills
+            // and stalls the other
+            let ran = child.output_of(cmd.stdout(.Piped).stderr(.Piped), bytes, clock.NEVER) catch { source => fail StoreError.Io { what: "run wrangler to $what", source } }
+            let .Some(out) = ran else { fail StoreError.Io { what: "run wrangler to $what", source: net.cancelled() } }
+            if !out.status.success() {
+                fail StoreError.Wrangler { what, said: said(out) }
+            }
+        }
+    }
+    put
+}

@@ -1,0 +1,206 @@
+/// What the platform's search holds of a session archive's conversation
+/// (`session-archive/1`): one source a conversation's file
+/// (`sessions/<key>.json`), its revision the file's sha256, and one
+/// section a turn. The importer writes it as it files the conversation,
+/// holding its bytes (`fragment session import`; cli/src/session/search.rs).
+///
+/// A turn is a person's message and what the agent said until their next
+/// one, as "Person: … / Agent: …": a tool's output left out and its call only
+/// named, reasoning left out, the files a message held named, and the summary
+/// a compression wrote a section of its own. A turn past
+/// `TEXT_MAX_CHARS` splits at its messages (a message past it,
+/// within the message, at a space where it can). Turns are numbered from the
+/// start (`t<n>`, a split's later parts `t<n>.<k>`), so a conversation that
+/// grew keeps its earlier sections' ids, and only its new turns are embedded
+/// again.
+///
+/// It is within what the platform takes of an upsert (`searchable::check`,
+/// the cell's own check, which the importer runs before it sends): at most
+/// `SECTIONS_MAX` sections of `TEXT_MAX_CHARS`, as sent at most
+/// `UPSERT_MAX_BYTES`, its title, fields and context bounded in bytes, and
+/// no control character but a line's end and a tab. A conversation past
+/// them keeps its first sections, and says how many it left out.
+namespace fragment.core.session_search
+
+/// A tool's or a file's name, as a turn names it.
+priv const NAME_MAX_BYTES: u64 = 64
+
+/// What a line of a section's text starts with (templates/sessions/README.md,
+/// "Section text"): a person's message, the agent's, a compression's
+/// summary. A shell renders them for people (`You`, the agent's name); an
+/// agent reading search reads them as they are.
+pub const PERSON: str = "Person: "
+pub const AGENT: str = "Agent: "
+pub const SUMMARY: str = "Summary: "
+
+/// A conversation's upsert, and how many of its sections the limits left out.
+@derive(Eq)
+pub struct Indexed {
+    pub upsert: fragment.proto.search.Upsert,
+    pub left: u64,
+}
+
+/// `text`'s first `max` characters.
+priv fn cut(text: str, max: u64) -> str {
+    base.first_chars(text, max)
+}
+
+/// `text`'s first `max` bytes, ending on a character's boundary.
+priv fn cut_bytes(text: str, max: u64) -> str {
+    let end = std.num.min(text.len(), max)
+    while !text.is_char_boundary(end) {
+        end -= 1
+    }
+    text[..end]
+}
+
+/// A name, a title or a filter: its whitespace (and any control
+/// character) one space, at most `max` bytes, no `=` (a filter's
+/// separator).
+priv fn short(text: str, max: u64) -> str {
+    let words = std.text.join(base.split_where(text, { c => std.text.is_whitespace(c) || base.is_control(c) }).filter({ w => !w.is_empty() }), " ").replace("=", " ")
+    base.trimmed_end(cut_bytes(words, max))
+}
+
+/// A message's text as a section holds it: no control character but a
+/// line's end and a tab.
+priv fn plain(text: str) -> str {
+    base.keep_chars(text, { c => !base.is_control(c) || c == std.text.Char('\n') || c == std.text.Char('\t') })
+}
+
+priv fn names(names: Vec<str>) -> str {
+    std.text.join(names.filter({ n => !n.is_empty() }), ", ")
+}
+
+/// A message as its turn reads it, or `None` when search keeps nothing of it.
+priv fn line_of(m: fragment.core.session.Message) -> Option<str> {
+    let text = plain((m.text ?? ""))
+    let text = base.trimmed(text)
+    if m.summary {
+        return (if (!text.is_empty()) { .Some("$SUMMARY$text") } else { .None })
+    }
+    let files = names(seq.joined(m.attachments.map({ a => a.name.clone() }), m.files_left.map({ f => f.name.clone() })).map({ n => short(n, NAME_MAX_BYTES) }))
+    let files: Option<str> = (if (!files.is_empty()) { .Some("[$files]") } else { .None })
+    let (who, used): (str, Option<str>) = match m.role {
+        "user" => (PERSON, .None),
+        "assistant" => {
+            let used = names(m.tool_calls.map({ c => short(c.name, NAME_MAX_BYTES) }))
+            (AGENT, (if (!used.is_empty()) { .Some("(used $used)") } else { .None }))
+        }
+        // a tool's output, the system's prompt: left out
+        _ => return .None,
+    }
+    let said: Vec<str> = seq.joined(seq.some(Option.Some(text).filter({ t => !t.is_empty() })), seq.joined(seq.some(files), seq.some(used)))
+    (if (!said.is_empty()) { .Some("$who${std.text.join(said, " ")}") } else { .None })
+}
+
+priv struct Turn {
+    priv n: u64,
+    priv at: Option<str>,
+    priv summary: bool,
+    /// Each message it keeps: its place, and its line.
+    priv lines: Vec<(u64, str)>,
+}
+
+/// The conversation's turns, numbered in order: one at each person's
+/// message (or at the first message, before any), a summary one of its own.
+priv fn turns_of(messages: [fragment.core.session.Message]) -> Vec<Turn> {
+    let turns: Vec<Turn> = []
+    let open = false
+    for i in 0..messages.len() { let m = messages[i];
+        if m.summary || m.role == "user" || !open {
+            turns.push(Turn { n: turns.len(), at: m.at.clone(), summary: m.summary, lines: [] })
+            open = !m.summary
+        }
+        if line_of(m) is .Some(line) && !turns.is_empty() {
+            turns[turns.len() - 1].lines.push((i, line))
+        }
+    }
+    turns.retain({ t => !t.lines.is_empty() })
+    turns
+}
+
+/// Where the last whitespace of `text` starts.
+priv fn last_space(text: str) -> Option<u64> {
+    let last: Option<u64> = .None
+    for (i, c) in text.char_indices() {
+        if std.text.is_whitespace(c) { last = .Some(i) }
+    }
+    last
+}
+
+/// A turn's parts: its lines joined up to the limit, one longer than it cut
+/// at its last space in reach (or where it must be).
+priv fn parts_of(turn: Turn) -> Vec<(fragment.proto.search.Location, str)> {
+    let max = fragment.proto.search.TEXT_MAX_CHARS
+    let parts: Vec<(fragment.proto.search.Location, str)> = []
+    let cur: Option<(fragment.proto.search.Location, str, u64)> = .None
+    for (i, line) in turn.lines {
+        let rest = line.clone()
+        while seq.chars(rest).len() > max {
+            if cur.take() is .Some((l, t, _)) { parts.push((l, t)) }
+            let reach = cut(rest, max)
+            let piece = match last_space(reach) {
+                .Some(at) if seq.chars(reach[..at]).len() > max / 2 => reach[..at].clone(),
+                _ => reach.clone(),
+            }
+            parts.push((fragment.proto.search.Location { from: i, to: i }, "$piece"))
+            rest = base.trimmed_start(rest[piece.len()..])
+        }
+        if rest.is_empty() {
+            continue
+        }
+        let n = seq.chars(rest).len()
+        cur = match cur.take() {
+            .Some((l, t, c)) if c + 1 + n <= max => {
+                t.push("\n")
+                t.push(rest)
+                .Some((fragment.proto.search.Location { from: l.from, to: i }, t, c + 1 + n))
+            }
+            other => {
+                if other is .Some((l, t, _)) { parts.push((l, t)) }
+                .Some((fragment.proto.search.Location { from: i, to: i }, "$rest", n))
+            }
+        }
+    }
+    if cur is .Some((l, t, _)) { parts.push((l, t)) }
+    parts
+}
+
+/// The upsert of `session`, filed at `source` with `revision` (its file's
+/// sha256), within the capability's limits.
+pub fn upsert_of(source: str, revision: str, session: fragment.core.session.Session) -> Indexed {
+    let context: Vec<str> = seq.joined(seq.some(session.source.clone()), seq.some(session.agent.clone())).map({ v => short(v, fragment.core.searchable.CONTEXT_ITEM_MAX_BYTES) }).filter({ v => !v.is_empty() })
+    let fields = sorted.Map.of<str, str>([("kind", session.kind.as_str()), ("origin", short(session.origin, fragment.core.searchable.FIELD_VALUE_MAX_BYTES))])
+    if session.source is .Some(s) {
+        fields.insert("source", short(s, fragment.core.searchable.FIELD_VALUE_MAX_BYTES))
+    }
+    fields.retain({ _, v => !v.is_empty() })
+    let title = Option.Some(short(session.title, fragment.core.searchable.TITLE_MAX_BYTES)).filter({ t => !t.is_empty() })
+    let upsert = fragment.proto.search.Upsert { source: "$source", revision: "$revision", replaces: .None, title, at: session.started_at.clone(), fields, sections: [], fence: .None }
+    // as sent: the envelope, and each section with its comma
+    let bytes = shape.bytes(upsert).len()
+    let left = 0u64
+    for turn in turns_of(session.messages) {
+        let parts = parts_of(turn)
+        for k in 0..parts.len() { let (location, text) = parts[k].clone();
+            let section = fragment.proto.search.Section {
+                id: if k == 0 { "t${turn.n}" } else { "t${turn.n}.$k" },
+                text,
+                heading: (if turn.summary { .Some("Summary") } else { .None }),
+                context: context.clone(),
+                at: turn.at.clone(),
+                location: .Some(location),
+            }
+            let size = shape.bytes(section).len() + 1
+            if upsert.sections.len() >= fragment.proto.search.SECTIONS_MAX || bytes.saturating_add(size) > fragment.proto.search.UPSERT_MAX_BYTES {
+                left += 1
+                continue
+            }
+            bytes += size
+            upsert.sections.push(section)
+        }
+    }
+    Indexed { upsert, left }
+}
+

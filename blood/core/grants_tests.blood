@@ -1,0 +1,250 @@
+namespace fragment.core.grants
+
+priv fn list(names: [str]) -> Option<Vec<str>> {
+    .Some(seq.map(names, { n => "$n" }))
+}
+
+test "every provider unless narrowed" {
+    let every = Grants.default()
+    assert every.may_use("google") && every.may_use("github")
+    let narrowed = Grants { connections: list(["github"]), ..Grants.default() }
+    assert narrowed.may_use("github") && !narrowed.may_use("google")
+    assert !Grants.none().may_use("github")
+}
+
+test "kept as written" {
+    let g = Grants { connections: list(["github", "google"]), ..Grants.default() }
+    g.accounts.insert("google", "data_installation_01")
+    assert (try Grants.read(g.stored())) == .Ok(g.clone())
+    assert g.account("google") == .Some("data_installation_01")
+    assert g.account("github") == .None
+    assert (try Grants.read(Grants.default().stored())) == .Ok(Grants.default())
+}
+
+test "invalid ones are refused" {
+    for stored in [
+        r#"{"connections":["google","github"],"accounts":{}}"#,
+        r#"{"connections":["github","github"],"accounts":{}}"#,
+        r#"{"connections":["-"],"accounts":{}}"#,
+        r#"{"connections":null,"accounts":{"google":"not an id"}}"#,
+        r#"{"connections":null,"accounts":{"Google":"data_1"}}"#,
+        r#"{"accounts":{}}"#,
+        r#"{"connections":null,"accounts":{},"more":1}"#,
+        "null",
+    ] {
+        assert (try Grants.read(stored)).is_err() // {stored} is refused
+    }
+    let many: Vec<str> = seq.range(0, fragment.core.catalog.PROVIDERS_MAX + 1).map({ i => "p${base.fmt(i, "03")}" })
+    assert !(Grants { connections: .Some(many), ..Grants.default() }).valid()
+}
+
+priv fn row(connections: str, accounts: [(str, str)]) -> Row {
+    Row { connections: connections.clone(), accounts: sorted.Map.of(accounts.to_vec()) }
+}
+
+test "the first ask takes the old row whole" {
+    let taken = answered(.None, .Some(row(r#"["github"]"#, [("google", "data_1")])), .None)?
+    assert (taken.connections.clone(), taken.account("google")) == (list(["github"]), .Some("data_1"))
+    assert (try answered(.None, .Some(row("[]", [])), .None)) == .Ok(Grants.none()) // narrowed to none is none, never every
+    assert (try answered(.None, .Some(row("{}", [])), .None)).is_err() // a row that does not read is a fault, never every provider
+    assert Row.of(row("null", [("google", "data_1")]).value()) == .Some(row("null", [("google", "data_1")]))
+}
+
+test "a later row is ignored" {
+    let held = Grants { connections: list(["github"]), accounts: sorted.Map.of([("google", "data_1")]), account_sets: sorted.Map.new(), lend: .None }
+    for later in [row("null", []), row(r#"["github","slack"]"#, [("google", "data_2")]), row("[]", [])] {
+        assert (try answered(.Some(held.clone()), .Some(later.clone()), .None)) == .Ok(held.clone()) // {later:?} changes nothing
+    }
+}
+
+test "a narrowing survives a delayed pre take ask" {
+    // Codex round 2 P1: an ask read the old row (every provider) before
+    // the narrowing took it, and arrives after (a release refusal's retry)
+    let legacy = row("null", [])
+    let narrowed = answered(.None, .Some(legacy.clone()), .Some(Change.Connections(.Some([]))))?
+    assert narrowed == Grants.none()
+    let viewed = answered(.Some(narrowed.clone()), .None, .None)?
+    assert (try answered(.Some(viewed), .Some(legacy.clone()), .None)) == .Ok(Grants.none()) // the delayed ask never widens
+    // and a reply lost: the same row sent again
+    assert (try answered(.Some(narrowed), .Some(legacy), .None)) == .Ok(Grants.none())
+}
+
+test "an agent with no old row starts fresh" {
+    assert (try answered(.None, .None, .None)) == .Ok(Grants.default()) // every provider, each connection's default account
+    let picked = answered(.None, .None, .Some(Change.Account { provider: "google", account: .Some("data_1"), accounts: .None }))?
+    assert (picked.connections.clone(), picked.account("google")) == (.None, .Some("data_1"))
+}
+
+test "multi account sets narrow and preserve legacy picks" {
+    let held = [
+        fragment.core.connection_accounts.Held { id: "data_1", state: fragment.proto.computer.ProviderState.Connected, account: .Some("work@acme.com"), nickname: .Some("Work"), default: true, access: .None, granted: .None },
+        fragment.core.connection_accounts.Held { id: "data_2", state: fragment.proto.computer.ProviderState.Connected, account: .Some("me@gmail.com"), nickname: .Some("Personal"), default: false, access: .None, granted: .None },
+    ]
+    // un-narrowed agent gets all connected accounts
+    let fresh = Grants.default()
+    assert fresh.allowed_accounts("google", held) == .None
+    assert fresh.allows_account("google", "data_1", held) && fresh.allows_account("google", "data_2", held)
+    // legacy single-account pick stays narrowed to that account (no silent widening)
+    let legacy = answered(.None, .None, .Some(Change.Account { provider: "google", account: .Some("data_1"), accounts: .None }))?
+    assert legacy.allowed_accounts("google", held) == .Some(["data_1"])
+    assert legacy.allows_account("google", "data_1", held) && !legacy.allows_account("google", "data_2", held)
+    // if that legacy single-pick is disconnected, fallback stays bounded to the single owner default (never widens to all remaining accounts)
+    let remaining = [
+        fragment.core.connection_accounts.Held { id: "data_2", state: fragment.proto.computer.ProviderState.Connected, account: .Some("me@gmail.com"), nickname: .None, default: false, access: .None, granted: .None },
+        fragment.core.connection_accounts.Held { id: "data_3", state: fragment.proto.computer.ProviderState.Connected, account: .Some("third@gmail.com"), nickname: .None, default: true, access: .None, granted: .None },
+    ]
+    assert legacy.allowed_accounts("google", remaining) == .Some(["data_3"])
+    assert !legacy.allows_account("google", "data_2", remaining) && legacy.allows_account("google", "data_3", remaining)
+    // explicit subset with agent default
+    let both = answered(.Some(legacy), .None, .Some(Change.Account { provider: "google", account: .Some("data_2"), accounts: .Some(["data_1", "data_2"]) }))?
+    assert both.allowed_accounts("google", held) == .Some(["data_1", "data_2"])
+    assert both.account("google") == .Some("data_2")
+    assert (try Grants.read(both.stored())) == .Ok(both.clone())
+    // explicit empty subset refuses all accounts
+    let none = answered(.Some(both), .None, .Some(Change.Account { provider: "google", account: .None, accounts: .Some([]) }))?
+    assert !none.allows_account("google", "data_1", held) && !none.allows_account("google", "data_2", held)
+    // reset back to un-narrowed
+    let reset = answered(.Some(none), .None, .Some(Change.Account { provider: "google", account: .None, accounts: .None }))?
+    assert reset.allowed_accounts("google", held) == .None
+    // unsorted or duplicate account_sets refused
+    assert (try Grants.read(r#"{"connections":null,"accounts":{},"account_sets":{"google":["data_2","data_1"]}}"#)).is_err()
+    assert (try Grants.read(r#"{"connections":null,"accounts":{},"account_sets":{"google":["data_1","data_1"]}}"#)).is_err()
+}
+
+// An agent's row at step 5: its fragment, its `agents.connections`
+// and its `agent_accounts` picks, provider to account.
+/// A computer at step 5 holding each of `rows`.
+priv fn at_step_5(rows: [(str, str, [(str, str)])]) -> fragment.core.migrate.host.Lite needs { rusqlite.Raw } {
+    let db = fragment.core.migrate.host.Lite.new()
+    let five = fragment.core.migrate.stepped(fragment.core.migrate.COMPUTER.steps[..5], fragment.core.migrate.COMPUTER)
+    assert db.transaction({ db => try db.migrate(five, 0) }) == .Ok(fragment.core.migrate.Ran.Made { version: 5 })
+    for i in 0..rows.len() { let (fragment, connections, picks) = rows[i];
+        db.harness("INSERT INTO agents (fragment, identity, owner, added_at, connections) VALUES ('$fragment', 'npub1$i', 'npub1o', $i, '$connections')")
+        for (provider, account) in picks {
+            db.harness("INSERT INTO agent_accounts (agent, provider, account) VALUES ('$fragment', '$provider', '$account')")
+        }
+    }
+    db
+}
+
+priv fn owed_of(db: fragment.core.migrate.host.Lite) -> Option<Owed> needs { rusqlite.Raw } fails { base.Oops } {
+    let rows = db.rows("SELECT value FROM meta WHERE key = 'grants_owed'")?
+    if rows.is_empty() { return .None }
+    .Some(Owed.read(base.must(js.at(rows[0], "value").as_str(), "a value is text"), 16)?)
+}
+
+/// Goal: step 6 drops the computer's old grant rows and loses none its
+/// agents' fragments have not taken: each is owed, read as the cell
+/// reads it, and taken whole as before (the upgrade path). A row taken,
+/// or one saying only the default, is not owed; narrowed to none is.
+/// Started again it changes nothing (replay, restart); the code of the
+/// step before refuses it (rollback). Method: a step-5 computer holding
+/// every kind of row, migrated by this code, then by the step before.
+test "step 6 owes each row not taken" {
+    provide { rusqlite.Raw } {
+        let newest = fragment.core.migrate.COMPUTER.steps.len().to_u32()
+        assert fragment.core.migrate.COMPUTER.steps[5].name == "grants_owed" // the drop's step is step 6
+        let db = at_step_5([
+            ("taken--a1", r#"["-"]"#, [("google", "data_stale")]),
+            ("narrowed--b2", r#"["github"]"#, [("google", "data_1")]),
+            ("default--c3", "null", []),
+            ("picked--d4", "null", [("google", "data_2")]),
+            ("none--e5", "[]", []),
+        ])
+        assert db.transaction({ db => try db.migrate(fragment.core.migrate.COMPUTER, 100) }) == .Ok(fragment.core.migrate.Ran.Migrated { from: 5, version: newest })
+        let owed = base.must(owed_of(db)?, "it is there")
+        let expected = Owed { v0: sorted.Map.of([
+            ("narrowed--b2", ("npub11", row(r#"["github"]"#, [("google", "data_1")]))),
+            ("picked--d4", ("npub13", row("null", [("google", "data_2")]))),
+            ("none--e5", ("npub14", row("[]", []))),
+        ]) }
+        assert owed == expected // each row not taken, and none other
+        let taken: sorted.Map<str, Grants> = sorted.Map.new()
+        for (f, held) in owed.v0.entries_view() {
+            taken.insert(f.clone(), answered(.None, .Some(held.1.clone()), .None)?)
+        }
+        assert (base.must(taken.get("narrowed--b2"), "it is owed").connections, base.must(taken.get("narrowed--b2"), "it is owed").account("google")) == (list(["github"]), .Some("data_1"))
+        assert (base.must(taken.get("picked--d4"), "it is owed").connections, base.must(taken.get("picked--d4"), "it is owed").account("google")) == (.None, .Some("data_2"))
+        assert base.must(taken.get("none--e5"), "it is owed") == Grants.none() // narrowed to none stays none, never every provider
+        assert db.columns("agents") == ["fragment", "identity", "owner", "added_at"] // the column is gone
+        assert db.count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'agent_accounts'") == 0 // the table is gone
+        assert db.count("SELECT COUNT(*) FROM agents") == 5 // every agent still runs here
+        // replay and restart
+        assert db.transaction({ db => try db.migrate(fragment.core.migrate.COMPUTER, 200) }) == .Ok(fragment.core.migrate.Ran.Current { version: newest })
+        assert owed_of(db)? == .Some(expected) // started again, it owes the same
+        // rollback
+        let before = fragment.core.migrate.stepped(fragment.core.migrate.COMPUTER.steps[..5], fragment.core.migrate.COMPUTER)
+        assert db.transaction({ db => try db.migrate(before, 300) }) == .Err(fragment.core.migrate.SchemaError.Newer { class: "Computer", held: newest, known: 5 }) // the release before refuses it
+        // a wipe makes its life again, as step 6 left it
+        db.transaction({ db => try db.remake(fragment.core.migrate.COMPUTER) })?
+        assert (db.columns("agents").len(), db.count("SELECT COUNT(*) FROM meta")) == (4, 0)
+    }
+}
+
+/// Goal: a computer whose agents' fragments took every row, or that
+/// held only defaults, owes nothing and keeps no row saying so.
+test "nothing owed keeps no row" {
+    provide { rusqlite.Raw } {
+        let all: Vec<Vec<(str, str, [(str, str)])>> = [[], [("taken--a1", r#"["-"]"#, []), ("default--c3", "null", [])]]
+        for rows in all {
+            let db = at_step_5(rows)
+            assert db.transaction({ db => try db.migrate(fragment.core.migrate.COMPUTER, 100) }) == .Ok(fragment.core.migrate.Ran.Migrated { from: 5, version: fragment.core.migrate.COMPUTER.steps.len().to_u32() })
+            assert owed_of(db)? == .None // {rows:?} owes nothing
+        }
+    }
+}
+
+/// Goal: what a computer owes reads back as it was kept, shrinks to
+/// nothing kept, and refuses what step 6 never writes.
+test "owed rows read as kept" {
+    let owed = Owed { v0: sorted.Map.of([("narrowed--b2", ("npub1b", row(r#"["github"]"#, [("google", "data_1")])))]) }
+    assert (try Owed.read(base.must(owed.stored(), "it is there"), 16)) == .Ok(owed.clone())
+    owed.v0.clear()
+    assert owed.stored() == .None // none owed, nothing kept
+    let one = r#"{"connections":"null","accounts":{}}"#
+    for stored in ["[]", "null", r#"{"a--b1":{"connections":"null","accounts":{}}}"#, r#"{"a--b1":{"identity":"npub1a","accounts":{}}}"#, r#"{"a--b1":{"identity":"npub1a","connections":"null","accounts":{"google":1}}}"#] {
+        assert (try Owed.read(stored, 16)).is_err() // {stored} is refused
+    }
+    let many: Vec<str> = seq.range(0, 3).map({ i => "\"f--$i\":{\"identity\":\"npub1a\",${one[1..]}" })
+    assert (try Owed.read("{${std.text.join(many, ",")}}", 2)).is_err() // more than its agents
+    assert (try Owed.read("{${std.text.join(many, ",")}}", 3)).is_ok()
+}
+
+test "downgraded single account enforces retained restrictions" {
+    let unrestricted = Grants.default()
+    assert !unrestricted.has_account_restriction("google")
+    assert unrestricted.allows_single_account("google", .None)
+    assert unrestricted.allows_single_account("google", .Some("data_personal"))
+
+    // Work-only account_sets retained after accounts_max drops back to 1
+    let work_only = Grants.default()
+    work_only.account_sets.insert("google", ["data_work"])
+    assert work_only.has_account_restriction("google")
+    assert !work_only.allows_single_account("google", .None) // unverifiable single-account token must fail closed
+    assert !work_only.allows_single_account("google", .Some("data_personal"))
+    assert work_only.allows_single_account("google", .Some("data_work"))
+
+    // Empty account_sets (`[]`) denies everything after downgrade
+    let empty_set = Grants.default()
+    empty_set.account_sets.insert("google", [])
+    assert empty_set.has_account_restriction("google")
+    assert !empty_set.allows_single_account("google", .None)
+    assert !empty_set.allows_single_account("google", .Some("data_personal"))
+
+    // Legacy single-account pick retained after downgrade
+    let legacy_pick = Grants.default()
+    legacy_pick.accounts.insert("google", "data_work")
+    assert legacy_pick.has_account_restriction("google")
+    assert !legacy_pick.allows_single_account("google", .None)
+    assert !legacy_pick.allows_single_account("google", .Some("data_personal"))
+    assert legacy_pick.allows_single_account("google", .Some("data_work"))
+
+    // Clearing restrictions restores single-account access
+    let cleared = answered(
+        .Some(work_only),
+        .None,
+        .Some(Change.Account { provider: "google", account: .None, accounts: .None }),
+    )?
+    assert !cleared.has_account_restriction("google")
+    assert cleared.allows_single_account("google", .None)
+}

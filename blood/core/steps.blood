@@ -1,0 +1,664 @@
+/// A job's steps (docs/api.md, Jobs): what a job's body asks the platform
+/// to do next, as platform.mjs names it (`{kind, args}`), the Workflow
+/// carries it (cell/entry.mjs), and the supervisor performs it
+/// (cell/src/jobs.rs, ai.rs). `Step` is the one list of step kinds. The
+/// args come from the app's realm, so a step that does not decode is the
+/// job's failure (it may catch it), never a default.
+namespace fragment.core.steps
+
+/// One step, decoded from its kind and args (`Step::from_parts`).
+@derive(Eq, shape.Serde)
+@shape.Serde(tag: "kind", content: "args")
+pub enum Step {
+    /// `job.call(op, input)`: an operation of this fragment, as the run's principal.
+    @shape.Serde(rename: "call")
+    Call { op: str, input: std.json.Value },
+    /// `job.fetch(url, init)`: the fragment's one way out.
+    @shape.Serde(rename: "fetch")
+    Fetch(Fetch),
+    /// `job.publish(channel, body, kind)`.
+    @shape.Serde(rename: "publish")
+    Publish { channel: str, kind: str, body: std.json.Value },
+    /// `job.push(who, payload)`.
+    @shape.Serde(rename: "push")
+    Push { who: str, payload: std.json.Value },
+    /// `job.sleep(…)`: the Workflow sleeps itself (entry.mjs); the
+    /// supervisor never performs one.
+    @shape.Serde(rename: "sleep")
+    Sleep { ms: u64 },
+    @shape.Serde(rename: "files.read")
+    FilesRead { path: str },
+    @shape.Serde(rename: "files.list")
+    FilesList { prefix: str },
+    @shape.Serde(rename: "files.stat")
+    FilesStat { path: str },
+    @shape.Serde(rename: "files.write")
+    FilesWrite(FileWrite),
+    /// `job.files.writeBatch(writes)`: up to `FILE_WRITES_MAX` files in one commit to `main`,
+    /// with per-file optional `expect` compare-and-swap checks.
+    @shape.Serde(rename: "files.write_batch")
+    FilesWriteBatch { writes: Vec<FileWrite> },
+    @shape.Serde(rename: "files.remove")
+    FilesRemove {
+        path: str,
+        /// As `FileWrite::expect`.
+        @shape.Serde(default: true, omit_empty: true, given: true)
+        expect: Option<Option<str>>,
+    },
+    @shape.Serde(rename: "ai.text")
+    AiText(AiText),
+    /// `job.ai.decide`: its request as the job gave it, read (and refused,
+    /// typed) by `crate::decide::bound`.
+    @shape.Serde(rename: "ai.decide")
+    AiDecide(std.json.Value),
+    @shape.Serde(rename: "ai.image")
+    AiImage(AiImage),
+    @shape.Serde(rename: "ai.video")
+    AiVideo(AiVideo),
+    /// `job.members()`: the fragment's members, as its page's `__members`
+    /// lists them (the first added first).
+    @shape.Serde(rename: "members", braced: true)
+    Members {},
+    /// `job.people(ids)`: names for identities, as its page's `__people`
+    /// answers (at most `PEOPLE_MAX`).
+    @shape.Serde(rename: "people")
+    People { ids: Vec<str> },
+    /// `job.presence()`: who is here now, as its pages' presence lists
+    /// hold them (`{id, principal, data}`, one a socket that shares any).
+    @shape.Serde(rename: "presence", braced: true)
+    Presence {},
+    /// `job.read(fragment, op, input)` (FIN-615, PR 16b): another
+    /// fragment's query, asked as this app's viewer, its owner, while the
+    /// app is theirs alone: its answer's `result`.
+    @shape.Serde(rename: "read")
+    Read { fragment: str, op: str, input: std.json.Value },
+    /// `job.invoke(fragment, op, input, { wait? })` (FIN-1121): another
+    /// fragment's operation, asked as this fragment's owner under an explicit
+    /// per-target grant (`call_grants`) while this fragment is theirs alone.
+    /// Works from background cron/trigger runs as well as direct calls.
+    @shape.Serde(rename: "invoke")
+    Invoke {
+        fragment: str,
+        op: str,
+        input: std.json.Value,
+        @shape.Serde(default: true, omit_empty: true)
+        wait: bool,
+    },
+}
+
+/// Every kind of step, as `Step` lists them.
+priv const KINDS: [str; 20] = ["call", "fetch", "publish", "push", "sleep", "files.read", "files.list", "files.stat", "files.write", "files.write_batch", "files.remove", "ai.text", "ai.decide", "ai.image", "ai.video", "members", "people", "presence", "read", "invoke"]
+
+/// A step as it travels: `{kind, args}`, its args the kind's fields.
+impl std.Json for Step {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("kind", x.kind())
+        o.raw("args", x.args())
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Step.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let kind: str = f.need("kind")?
+        let args = (f.take("args") ?? fail js.refused(at, "missing field `args`"))
+        read_step(kind, args)?
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a step")
+    }
+}
+
+/// A step's args, as JSON text.
+priv fn Step.args(me: Step) -> str {
+    let o = js.Out.new()
+    match me {
+        .Call { op, input } => { o.field("op", op); o.field("input", input) }
+        .Fetch(f) => return shape.text(f)
+        .Publish { channel, kind, body } => { o.field("channel", channel); o.field("kind", kind); o.field("body", body) }
+        .Push { who, payload } => { o.field("who", who); o.field("payload", payload) }
+        .Sleep { ms } => o.field("ms", ms)
+        .FilesRead { path } => o.field("path", path)
+        .FilesList { prefix } => o.field("prefix", prefix)
+        .FilesStat { path } => o.field("path", path)
+        .FilesWrite(w) => return shape.text(w)
+        .FilesWriteBatch { writes } => o.field("writes", writes)
+        .FilesRemove { path, expect } => {
+            o.field("path", path)
+            if expect is .Some(expect) {
+                o.field("expect", expect)
+            }
+        }
+        .AiText(t) => return shape.text(t)
+        .AiDecide(v) => return v.encode()
+        .AiImage(i) => return shape.text(i)
+        .AiVideo(v) => return shape.text(v)
+        .Members {} => {}
+        .People { ids } => o.field("ids", ids)
+        .Presence {} => {}
+        .Read { fragment: of, op, input } => { o.field("fragment", of); o.field("op", op); o.field("input", input) }
+        .Invoke { fragment: of, op, input, wait } => {
+            o.field("fragment", of)
+            o.field("op", op)
+            o.field("input", input)
+            o.field_if(wait, "wait", wait)
+        }
+    }
+    o.text()
+}
+
+/// The step `kind` names, from its args' JSON text.
+priv fn read_step(kind: str, args: str) -> Step fails { std.json.Bad } {
+    match kind {
+        "fetch" => return Step.Fetch(shape.decode(args)?),
+        "files.write" => return Step.FilesWrite(shape.decode(args)?),
+        "ai.text" => return Step.AiText(shape.decode(args)?),
+        "ai.decide" => return Step.AiDecide(js.parse(args)?),
+        "ai.image" => return Step.AiImage(shape.decode(args)?),
+        "ai.video" => return Step.AiVideo(shape.decode(args)?),
+        _ => {}
+    }
+    if !seq.has(KINDS, kind) {
+        fail js.refused(0, "unknown variant `$kind`, expected one of ${std.text.join(seq.map(KINDS, { k => "`$k`" }), ", ")}")
+    }
+    let at = 0u64
+    let f = js.fields(base.bytes(args), mut at, 0)?
+    match kind {
+        "call" => Step.Call { op: f.need("op")?, input: f.value("input")? },
+        "publish" => Step.Publish { channel: f.need("channel")?, kind: f.need("kind")?, body: f.value("body")? },
+        "push" => Step.Push { who: f.need("who")?, payload: f.value("payload")? },
+        "sleep" => Step.Sleep { ms: f.need("ms")? },
+        "files.read" => Step.FilesRead { path: f.need("path")? },
+        "files.list" => Step.FilesList { prefix: f.need("prefix")? },
+        "files.stat" => Step.FilesStat { path: f.need("path")? },
+        "files.write_batch" => Step.FilesWriteBatch { writes: f.need("writes")? },
+        "files.remove" => Step.FilesRemove { path: f.need("path")?, expect: f.given("expect")? },
+        "members" => Step.Members {},
+        "people" => Step.People { ids: f.need("ids")? },
+        "presence" => Step.Presence {},
+        "read" => Step.Read { fragment: f.need("fragment")?, op: f.need("op")?, input: f.value("input")? },
+        _ => Step.Invoke { fragment: f.need("fragment")?, op: f.need("op")?, input: f.value("input")?, wait: f.or("wait", false)? },
+    }
+}
+
+/// The identities one `job.people` step names: a page's `__people` limit.
+pub const PEOPLE_MAX: u64 = 64
+
+/// `job.fetch`'s request. Header values may name secrets as `{{NAME}}`.
+@derive(Eq, shape.Serde)
+pub struct Fetch {
+    pub url: str,
+    /// As the job gave it (the supervisor accepts the usual methods in any case).
+    pub method: str,
+    pub headers: sorted.Map<str, str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub body: Option<str>,
+    /// One of its fragment's blobs sent (`{blob: <sha256>}`), as the body
+    /// or as `form`'s file. Who may move a file out or in is one rule
+    /// (cell/src/jobs.rs `step_fetch`): a connector to or from its own
+    /// door, or an open hosted door with its vendor.
+    @shape.Serde(default: true, omit_empty: true)
+    pub blob: Option<str>,
+    /// `blob` sent as the one file of a multipart form, after its text
+    /// fields (`Form::around`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub form: Option<Form>,
+    /// The answer's body kept as one of its fragment's blobs (`{keep:
+    /// true}`): a connector's own door's answer, or an open hosted door's
+    /// GET of a file its owner sent through it (cell/src/jobs.rs).
+    @shape.Serde(default: true, omit_empty: true)
+    pub keep: bool,
+    /// The type a kept file is served as (`{keep: true, type}`), when it
+    /// is passive media (`blob::served_type`): what its owner's message
+    /// said it is, where the answer's own type says nothing (Telegram
+    /// serves every file as `application/octet-stream`).
+    @shape.Serde(rename: "type", default: true, omit_empty: true)
+    pub kept_type: Option<str>,
+}
+
+impl std.Json for Fetch {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("url", x.url)
+        o.field("method", x.method)
+        o.field("headers", x.headers)
+        o.field_if(x.body.is_some(), "body", x.body)
+        o.field_if(x.blob.is_some(), "blob", x.blob)
+        o.field_if(x.form.is_some(), "form", x.form)
+        o.field_if(x.keep, "keep", x.keep)
+        o.field_if(x.kept_type.is_some(), "type", x.kept_type)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Fetch.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Fetch {
+            url: f.need("url")?,
+            method: f.need("method")?,
+            headers: f.need("headers")?,
+            body: f.or("body", std.Default.default())?,
+            blob: f.or("blob", std.Default.default())?,
+            form: f.or("form", std.Default.default())?,
+            keep: f.or("keep", std.Default.default())?,
+            kept_type: f.or("type", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Fetch")
+    }
+}
+
+/// A multipart form a fetch sends (`job.fetch(url, {form: {<field>: <text>,
+/// <field>: {blob, name, type}}})`, platform.mjs): its text fields, then
+/// one of its fragment's blobs (`Fetch::blob`) as its one file, which the
+/// cell streams between the halves `around` writes, with the whole's
+/// length (a Bot API upload: Telegram's `sendDocument`).
+@derive(Eq, std.Json, shape.Serde)
+pub struct Form {
+    pub fields: sorted.Map<str, str>,
+    pub file: FormFile,
+}
+
+/// The file's part: its field, the name it goes by and its type.
+@derive(Eq, std.Json, shape.Serde)
+pub struct FormFile {
+    pub field: str,
+    pub name: str,
+    @std.Json(rename: "type", omit_empty: true)
+    @shape.Serde(rename: "type", default: true, omit_empty: true)
+    pub kind: Option<str>,
+}
+
+/// A form's text, its fields' names and values, at most: a fetch's text
+/// body's bound.
+pub const FORM_TEXT_MAX_BYTES: u64 = fragment.proto.limits.FETCH_BODY_MAX_BYTES
+
+priv const BOUNDARY_FOUND: str = "a form's boundary was in its fields: send it again"
+
+/// What goes before its file's bytes and after them, with `boundary`
+/// (its caller's, random), or why it is no form a fetch sends: a
+/// field's name or the file's type no header carries as it is
+/// (`multipart::header_safe`), the file's name none its quotes carry
+/// (`multipart::file_name`), a field named twice, more fields than a
+/// form has parts, or more text than a fetch's body.
+pub fn Form.around(me: Form, boundary: str) -> (Vec<u8>, Vec<u8>) fails { base.Oops } {
+    if me.fields.len() >= fragment.core.multipart.PARTS_MAX {
+        fail base.oops("a form has at most ${fragment.core.multipart.PARTS_MAX - 1} fields beside its file")
+    }
+    let text = 0u64
+    for (k, v) in me.fields.pairs() {
+        text += k.len() + v.len()
+    }
+    if text > FORM_TEXT_MAX_BYTES {
+        fail base.oops("a form's fields are at most $FORM_TEXT_MAX_BYTES bytes")
+    }
+    let names = me.fields.keys()
+    names.push(me.file.field.clone())
+    if names.find({ k => !fragment.core.multipart.header_safe(k) }) is .Some(bad) {
+        fail base.oops("a form's field name ${base.quoted(base.first_chars(bad, 64))} is 1 to ${fragment.core.multipart.HEADER_VALUE_MAX_BYTES} printable ASCII characters, with no quote, backslash or `;`")
+    }
+    if me.fields.contains(me.file.field) {
+        fail base.oops("a form's field ${base.quoted(me.file.field)} is its file's, named once")
+    }
+    let kind = (me.file.kind.clone() ?? "application/octet-stream")
+    if !fragment.core.multipart.header_safe(kind) {
+        fail base.oops("a form's file's type is a media type (`type/subtype`), as a header carries it")
+    }
+    let name = (fragment.core.multipart.file_name(me.file.name) ?? fail base.oops("a form's file's name is 1 to ${fragment.core.multipart.FILE_NAME_MAX_BYTES} bytes with no control character"))
+    let file = fragment.core.multipart.Field { name: me.file.field.clone(), filename: .Some(name), content_type: .Some(kind), data: b"" }
+    let whole = (text_fields(boundary, me.fields.pairs()) ?? fail base.oops(BOUNDARY_FOUND))
+    let (before, after) = (fragment.core.multipart.around(boundary, [], file) ?? fail base.oops(BOUNDARY_FOUND))
+    whole.append_cloned(before)
+    (whole, after)
+}
+
+/// A form's text fields, each as a form of its own writes it, without that
+/// form's end (a list holds no views of text, so no `multipart.form` of
+/// them all can be asked for); none when the boundary is in one's text.
+pub fn text_fields(boundary: str, fields: [(str, str)]) -> Option<Vec<u8>> {
+    let whole: Vec<u8> = []
+    for (k, v) in fields {
+        let field = fragment.core.multipart.Field { name: k.clone(), filename: .None, content_type: .None, data: base.bytes(v) }
+        let one = fragment.core.multipart.form(boundary, [field])?
+        whole.append_copy(one[..one.len() - "--$boundary--\r\n".len()].to_vec())
+    }
+    .Some(whole)
+}
+
+/// `job.files.write(path, content, {expect})`: one commit to `main`.
+@derive(Eq)
+pub struct FileWrite {
+    pub path: str,
+    pub content: fragment.core.effects.FileContent,
+    /// `None`: no check. `Some(None)`: the file must not exist. `Some(Some(sha))`:
+    /// it must be that blob (`stat`'s `sha`) at the head the commit lands on.
+    pub expect: Option<Option<str>>,
+}
+
+/// A write as it travels (`impl std.Json for FileWrite`).
+@derive(shape.Serde)
+priv struct FileWriteFields {
+    priv path: str,
+    @shape.Serde(default: true, omit_empty: true)
+    priv text: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    priv base64: Option<str>,
+    @shape.Serde(default: true, given: true, omit_empty: true)
+    priv expect: Option<Option<str>>,
+}
+
+priv fn FileWrite.from_file_write_fields(move f: FileWriteFields) -> FileWrite fails { base.Oops } {
+    let content = match (f.text.clone(), f.base64.clone()) {
+        (.Some(text), .None) => fragment.core.effects.FileContent.Text(text),
+        (.None, .Some(b64)) => fragment.core.effects.FileContent.Base64(b64),
+        _ => fail base.oops("a file's content is text or base64"),
+    }
+    FileWrite { path: f.path.clone(), content, expect: f.expect.clone() }
+}
+
+impl shape.Serde for FileWrite {
+    fn write_json(x: Self, mut w: shape.Writer) {
+        let (text, base64) = match x.content {
+            .Text(t) => (Option.Some(t.clone()), Option.None<str>),
+            .Base64(b) => (Option.None<str>, Option.Some(b.clone())),
+        }
+        FileWriteFields { path: x.path.clone(), text, base64, expect: x.expect.clone() }.write_json(mut w)
+    }
+    fn read_json(mut r: shape.Reader) -> Self {
+        let f: FileWriteFields = shape.Serde.read_json(mut r)
+        FileWrite.from_file_write_fields(move f) catch { e => {
+            r.refuse(e.says)
+            FileWrite { path: "", content: .Text(""), expect: .None }
+        } }
+    }
+}
+
+/// A write as it travels: the content is one of two keys beside the path.
+/// An `expect` that is present, even as `null`, is `Some`: `expect: null`
+/// says the file must not exist, while no `expect` checks nothing.
+impl std.Json for FileWrite {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("path", x.path)
+        match x.content {
+            .Text(t) => o.field("text", t),
+            .Base64(b) => o.field("base64", b),
+        }
+        if x.expect is .Some(expect) {
+            o.field("expect", expect)
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FileWrite.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let path: str = f.need("path")?
+        let text: Option<str> = f.or("text", .None)?
+        let base64: Option<str> = f.or("base64", .None)?
+        let content = match (text, base64) {
+            (.Some(t), .None) => fragment.core.effects.FileContent.Text(t),
+            (.None, .Some(b64)) => fragment.core.effects.FileContent.Base64(b64),
+            _ => fail js.missing("a file's content is text or base64"),
+        }
+        FileWrite { path, content, expect: f.given("expect")? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a write")
+    }
+}
+
+/// `job.ai.text`: chat completions through the platform's model route
+/// (cell/src/models.rs; crate::models bounds them, `text_body`). Keys the
+/// platform does not read are ignored.
+@derive(Eq, std.Json, shape.Serde)
+pub struct AiText {
+    /// A route of the deployment's by its name (`fragment_core::models::
+    /// Models::step_route`: its default unless named), never a model id.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub model: Option<str>,
+    /// The conversation, OpenAI's messages as given (an assistant's
+    /// `tool_calls` and `role: "tool"` results among them); without it,
+    /// `prompt` is one user message.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub messages: Option<Vec<std.json.Value>>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub prompt: Option<str>,
+    /// GLM's reasoning control (`low` or `high`; anything else is `low`:
+    /// crate::models).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub reasoning_effort: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub max_tokens: Option<u64>,
+    /// Functions the model may call, OpenAI's shape: checked, and refused
+    /// saying why, by crate::models (`text_body`), not by their decoding
+    /// here (the cell's Wasm stays within its budget).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub tools: Option<Vec<std.json.Value>>,
+    /// OpenAI's: a mode, or one of the tools by name (crate::models checks).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub tool_choice: Option<std.json.Value>,
+    /// Where its text so far is shown as it streams: `{channel, turn}`, one
+    /// of the app's channels' drafts under a turn, as `PUT
+    /// …/channels/<channel>/draft` puts one (crate::models `draft_of`).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub draft: Option<std.json.Value>,
+}
+
+/// `job.ai.image`: a JPEG drawn by the one image model (crate::media),
+/// written to `main` at `path`. A key it does not take (a model, an
+/// aspect ratio) is refused, not ignored: there is no other model.
+@derive(Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct AiImage {
+    pub prompt: str,
+    pub path: str,
+    /// Diffusion steps (crate::media: 4 unless named, at most 8).
+    @shape.Serde(default: true, omit_empty: true)
+    pub steps: Option<u32>,
+}
+
+impl std.Json for AiImage {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("prompt", x.prompt)
+        o.field("path", x.path)
+        o.field_if(x.steps.is_some(), "steps", x.steps)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AiImage.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = AiImage { prompt: f.need("prompt")?, path: f.need("path")?, steps: f.need("steps")? }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("AiImage")
+    }
+}
+
+/// `job.ai.video`: an MP4 made by the one video model (crate::media),
+/// written to `main` at `path`, in the shape meatproxy's took (`prompt`,
+/// `path`, `duration`, `resolution`, `aspect_ratio`). A key it does not take
+/// (a model) is refused, not ignored: there is no other model.
+@derive(Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct AiVideo {
+    pub prompt: str,
+    pub path: str,
+    /// Seconds (crate::media: 5 unless named, 3 to 15).
+    @shape.Serde(default: true, omit_empty: true)
+    pub duration: Option<u32>,
+    /// `720p` or `1080p` (720p unless named).
+    @shape.Serde(default: true, omit_empty: true)
+    pub resolution: Option<str>,
+    /// `16:9` unless named (crate::media's list).
+    @shape.Serde(default: true, omit_empty: true)
+    pub aspect_ratio: Option<str>,
+}
+
+impl std.Json for AiVideo {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("prompt", x.prompt)
+        o.field("path", x.path)
+        o.field_if(x.duration.is_some(), "duration", x.duration)
+        o.field_if(x.resolution.is_some(), "resolution", x.resolution)
+        o.field_if(x.aspect_ratio.is_some(), "aspect_ratio", x.aspect_ratio)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AiVideo.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = AiVideo { prompt: f.need("prompt")?, path: f.need("path")?, duration: f.need("duration")?, resolution: f.need("resolution")?, aspect_ratio: f.need("aspect_ratio")? }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("AiVideo")
+    }
+}
+
+/// A step from the kind and args the Workflow carries, decoded without
+/// rebuilding their JSON; the error says what does not fit. Handed in
+/// as the sequence `[kind, args]`, which an adjacently tagged enum
+/// reads in that order, not as the map `{kind, args}`, whose decoder
+/// also carries a buffered (`Content`) copy of every variant's for
+/// args that come before their kind: about 46 KB of the cell's Wasm
+/// for a path these parts never take.
+pub fn Step.from_parts(kind: str, move args: std.json.Value) -> Step fails { base.Oops } {
+    let step: Step = shape.read(js.list([js.text(kind), args])) catch { e => fail base.oops(js.says(e)) }
+    assert step.kind() == kind // a step decodes as the kind it names
+    step
+}
+
+/// Its kind, as platform.mjs names it and its result carries it back.
+pub fn Step.kind(me: Step) -> str {
+    match me {
+        .Call { .. } => "call",
+        .Fetch(_) => "fetch",
+        .Publish { .. } => "publish",
+        .Push { .. } => "push",
+        .Sleep { .. } => "sleep",
+        .FilesRead { .. } => "files.read",
+        .FilesList { .. } => "files.list",
+        .FilesStat { .. } => "files.stat",
+        .FilesWrite(_) => "files.write",
+        .FilesWriteBatch { .. } => "files.write_batch",
+        .FilesRemove { .. } => "files.remove",
+        .AiText(_) => "ai.text",
+        .AiDecide(_) => "ai.decide",
+        .AiImage(_) => "ai.image",
+        .AiVideo(_) => "ai.video",
+        .Members {} => "members",
+        .People { .. } => "people",
+        .Presence {} => "presence",
+        .Read { .. } => "read",
+        .Invoke { .. } => "invoke",
+    }
+}
+
+/// A step as the Workflow takes it from the supervisor (entry.mjs):
+/// `{index, kind, args}`.
+@derive(Eq, shape.Serde)
+pub struct NextStep {
+    pub index: u32,
+    @shape.Serde(flatten: true)
+    pub step: Step,
+}
+
+impl std.Json for NextStep {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("index", x.index)
+        o.flat(x.step)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        NextStep.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        NextStep { index: f.need("index")?, step: f.rest()? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a next step")
+    }
+}
+
+/// A step's result as the Workflow records it and the job's body reads it
+/// back (platform.mjs, `Job`): `{kind, value}`, or `{kind, error}` for a
+/// failure the job may catch.
+@derive(Eq, shape.Serde)
+pub struct StepResult {
+    pub kind: str,
+    @shape.Serde(flatten: true)
+    pub outcome: StepOutcome,
+}
+
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "lowercase")
+pub enum StepOutcome {
+    Value(std.json.Value),
+    Error(str),
+}
+
+impl std.Json for StepResult {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("kind", x.kind)
+        match x.outcome {
+            .Value(v) => o.field("value", v),
+            .Error(e) => o.field("error", e),
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        StepResult.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let kind: str = f.need("kind")?
+        // the first of the two it names, as serde's flattened enum reads it
+        let named = (f.first(["value", "error"]) ?? fail js.refused(at, "no variant of enum StepOutcome found in flattened data"))
+        let start = 0u64
+        let one = js.fields(base.bytes(named), mut start, depth)?
+        let outcome = match one.given_value("value")? {
+            .Some(v) => StepOutcome.Value(v),
+            .None => StepOutcome.Error(one.need("error")?),
+        }
+        StepResult { kind, outcome }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a step's result")
+    }
+}
+
+/// Whether the Workflows binding's `get(id)` refused for an instance it
+/// has no record of (the cell's reconcile holds that run), by its Error's
+/// message: Cloudflare's `(instance.not_found) Instance not found`, local
+/// workerd's `WORKFLOW_ERROR: instance does not exist`. Any other refusal
+/// is the binding not answering, asked again later.
+pub fn no_such_instance(message: str) -> bool {
+    message.contains("(instance.not_found)") || message.ends_with("instance does not exist")
+}
+

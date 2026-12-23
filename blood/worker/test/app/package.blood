@@ -1,0 +1,11 @@
+/// A small Worker with one Durable Object: what `test.sh` builds and runs in
+/// workerd, and what shows how a Worker is written.
+Package {
+    name: "fragment.worker_test",
+    caps: [],
+    deps: [
+        Dep { name: "fragment.base", source: .Path { path: "../../../base" } },
+        Dep { name: "fragment.worker", source: .Path { path: "../../../worker" }, allow_ffi: true },
+    ],
+    ffi: Ffi { symbols: ["app", "Room", "w_*"] },
+}

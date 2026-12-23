@@ -1,0 +1,114 @@
+/// MCP's envelope, JSON-RPC 2.0, as each server of fragment speaks it
+/// whatever carries it: `fragment mcp` over stdio (cli/src/mcp.rs). It
+/// holds no transport and no tools: a message read, its answer made, and
+/// a tool's result in MCP's shape. Which tools a server offers, and what
+/// each call asks of the platform, is `crate::tools`.
+namespace fragment.core.mcp
+
+/// The revisions a server answers in kind, newest first: it serves tools
+/// alone, whose messages they share. A client offering another is
+/// answered with the newest, and chooses whether to go on.
+pub const PROTOCOL_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+// JSON-RPC's error codes (MCP answers an unknown tool with -32602).
+pub const PARSE_ERROR: i64 = -32700
+pub const INVALID_REQUEST: i64 = -32600
+pub const METHOD_NOT_FOUND: i64 = -32601
+pub const INVALID_PARAMS: i64 = -32602
+pub const INTERNAL_ERROR: i64 = -32603
+
+/// An error answered as JSON-RPC's `error`, with the platform's (or the
+/// CLI's) own error in its `data` when there is one.
+@derive(Eq)
+pub struct RpcError {
+    pub code: i64,
+    pub message: str,
+    pub data: Option<std.json.Value>,
+}
+
+pub fn RpcError.new(code: i64, message: str) -> RpcError {
+    RpcError { code, message: message.clone(), data: .None }
+}
+
+/// A message, read.
+@derive(Eq)
+pub enum Incoming {
+    /// A request, to answer.
+    Request { id: std.json.Value, method: str, params: std.json.Value },
+    /// A notification (`initialized`, `cancelled`), or a client's answer
+    /// (a server of ours asks nothing of a client): nothing to answer.
+    Quiet,
+    /// Not a message a server can take: answered with this.
+    Refused(std.json.Value),
+}
+
+/// One message, as JSON-RPC reads it: an object (no batches) whose id is
+/// a string or a number, naming its method.
+pub fn read(move message: std.json.Value) -> Incoming {
+    let .Some(message) = js.object(message) else {
+        return Incoming.Refused(failure(std.json.Value.Null, RpcError.new(INVALID_REQUEST, "a message is one JSON-RPC object (no batches)")))
+    }
+    let id = message.get("id")
+    if id is .Some(id) && !(id is (.Str { .. } | .Number { .. })) {
+        return Incoming.Refused(failure(std.json.Value.Null, RpcError.new(INVALID_REQUEST, "an id is a string or a number")))
+    }
+    let .Some(method) = message.get("method").and_then({ move v => v.as_str() }) else {
+        let answers = message.contains("result") || message.contains("error")
+        return match id {
+            .Some(id) if !answers => Incoming.Refused(failure(id, RpcError.new(INVALID_REQUEST, "a request names its method"))),
+            _ => Incoming.Quiet,
+        }
+    }
+    let params = (message.get("params") ?? std.json.Value.Null)
+    match id {
+        .Some(id) => Incoming.Request { id, method, params },
+        .None => Incoming.Quiet,
+    }
+}
+
+/// A request's answer.
+pub fn answer(move id: std.json.Value, move result: Result<std.json.Value, RpcError>) -> std.json.Value {
+    match result {
+        .Ok(result) => js.obj([("jsonrpc", js.text("2.0")), ("id", id), ("result", result)]),
+        .Err(e) => failure(id, e),
+    }
+}
+
+/// A refusal, as JSON-RPC's `error`.
+pub fn failure(move id: std.json.Value, e: RpcError) -> std.json.Value {
+    let error = js.obj([("code", shape.of(e.code)), ("message", shape.of(e.message))])
+    if e.data is .Some(data) {
+        js.put(mut error, "data", data.clone())
+    }
+    js.obj([("jsonrpc", js.text("2.0")), ("id", id), ("error", error)])
+}
+
+/// The revision `initialize` is answered with: the client's, when it is
+/// one a server answers in kind, else the newest.
+pub fn version(params: std.json.Value) -> str {
+    let offered = js.at(params, "protocolVersion").as_str() ?? ""
+    (seq.find(PROTOCOL_VERSIONS, { v => v == offered }) ?? PROTOCOL_VERSIONS[0].clone())
+}
+
+/// `initialize`'s answer: the revision, a server of tools alone, its name
+/// and what it says to the model first.
+pub fn initialized(params: std.json.Value, title: str, version: str, instructions: str) -> std.json.Value {
+    js.obj([
+        ("protocolVersion", shape.of(fragment.core.mcp.version(params))),
+        ("capabilities", js.obj([("tools", js.obj([("listChanged", js.yes(false))]))])),
+        ("serverInfo", js.obj([("name", js.text("fragment")), ("title", shape.of(title)), ("version", shape.of(version))])),
+        ("instructions", shape.of(instructions)),
+    ])
+}
+
+/// A tool's result, in words for a model.
+pub fn said(move text: str) -> std.json.Value {
+    js.obj([("content", js.list([js.obj([("type", js.text("text")), ("text", shape.of(text))])])), ("isError", js.yes(false))])
+}
+
+/// A tool call that did not do what it asked, in words a model can act on
+/// (MCP's tool error: a result, not JSON-RPC's `error`).
+pub fn refused(move text: str) -> std.json.Value {
+    js.obj([("content", js.list([js.obj([("type", js.text("text")), ("text", shape.of(text))])])), ("isError", js.yes(true))])
+}
+

@@ -1,0 +1,33 @@
+namespace fragment.e2e.lanes.icons
+
+/// The upload's fixture is a JPEG as its bytes say, wider than tall.
+test "the photo is a wide jpeg" {
+    provide { e2e.Host } {
+        assert fragment.core.media.jpeg_size(photo()?) == .Some((40, 24))
+        assert fragment.core.face.picture_type(photo()?) == .Some("image/jpeg")
+    }
+}
+
+/// A PNG's corners are read clear or not, and what is no PNG is none.
+test "a pngs corners are read" {
+    provide { e2e.Host } {
+        let drawn = fragment.fakes.workers_ai.icon_drawing(fragment.core.icon.prompt(fragment.fakes.workers_ai.ICON_SUBJECT), 512, 512, 3)
+        assert read(drawn) == .Some((512, 512, true))
+        let tile = fragment.fakes.workers_ai.icon_drawing("a square", 256, 256, 0)
+        assert read(tile) == .Some((256, 256, true))
+        assert read(photo()?) == .None
+        let entry = js.obj([
+            ("ref", js.text("icon:icons-k3x9@1:2:draw-3")),
+            ("entry", js.obj([
+                ("entry", js.text("row")),
+                ("charge", js.of(fragment.e2e.lanes.ledger.charge(fragment.core.price.usage.Usage.Neurons { milli: fragment.core.icon.DRAWN_MILLI_NEURONS })?)),
+                ("row", js.obj([("usage", js.obj([("kind", js.text("neurons")), ("milli", js.of(fragment.core.icon.DRAWN_MILLI_NEURONS))]))])),
+            ])),
+        ])
+        assert call_of(entry) == "draw-3"
+        assert priced_as_its_call(entry)?
+        let wrong = entry.clone()
+        js.put(mut wrong, "ref", js.text("icon:icons-k3x9@1:2:cut-3"))
+        assert !priced_as_its_call(wrong)? // a cut is an Images step, not neurons
+    }
+}

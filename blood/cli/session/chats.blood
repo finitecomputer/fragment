@@ -1,0 +1,328 @@
+/// The old Finite's export of an agent's chats (`export.py`'s `chats/`,
+/// format `finite-chat-archive/1`) as a session archive's conversations.
+/// Its records are Hermes' sessions as the export joined them, keyed by
+/// their Hermes ids, so the same chats from another of Hermes' stores are
+/// the same conversations (`session::key`).
+///
+/// Its layout: `chats/index.json` lists every conversation (`file`, a path
+/// under the export's root); a chat's file is the conversation itself
+/// (`chats/sessions/<id>.json`); a month's scheduled runs or side tasks
+/// share one (`chats/runs/<kind>-<YYYY-MM>.json`, `{conversations: {<id>:
+/// …}}`). A message's files are named by its `attachments` (`{name,
+/// media_type, size, sha256, path}`, `path` under `chats/`), their bytes
+/// checked against their hash. Only regular files inside `chats/` are read
+/// (no link out of it, no device), each once and bounded, and each
+/// conversation goes to the spool as it is read.
+///
+/// **Read as typed records, streaming.** A file is read through as the
+/// records it holds, never a whole tree of it and a copy, and each message
+/// is kept as it is read (`Kept`): the base64 of a picture Hermes stored
+/// with a message (which export.py copied as it was stored) is held one
+/// message at a time, so reading a file holds about what its conversations
+/// keep.
+namespace fragment.cli.session.chats
+
+/// The export's chats' format.
+pub const FORMAT: str = "finite-chat-archive/1"
+/// The origin its conversations are keyed under: Hermes', whose ids they are.
+pub const ORIGIN: str = "hermes"
+/// Which read this is (`Session::reader`): 11 reads the files messages
+/// held (`attachments`), which 10 read none of, so it replaces 10's copy
+/// of a conversation as late.
+pub const READER: u32 = 11
+/// The largest of its files read: a month's runs share one, and a chat's
+/// holds its pictures' base64 as Hermes stored them (read through, never
+/// held whole: the module's doc).
+priv const FILE_MAX_BYTES: u64 = 512 * 1024 * 1024
+
+/// A conversation as the export wrote it: as its index lists it
+/// (`Record<IgnoredAny>`, its messages a count), and as its file holds it
+/// (`Record<Kept>`).
+@derive(std.Json)
+priv struct Record<M> {
+    id: str,
+    @std.Json(default: true)
+    file: Option<str>,
+    @std.Json(default: true)
+    title: Option<str>,
+    @std.Json(default: true)
+    kind: Option<str>,
+    @std.Json(default: true)
+    source: Option<str>,
+    @std.Json(default: true)
+    with: Option<str>,
+    @std.Json(default: true)
+    model: Option<str>,
+    @std.Json(default: true)
+    started_at: Option<str>,
+    @std.Json(default: true)
+    ended_at: Option<str>,
+    /// The Hermes sessions it joins.
+    @std.Json(default: true)
+    sessions: Vec<str>,
+    messages: Option<M>,
+}
+
+/// `serde::de::IgnoredAny`: a value passed over, kept by nobody.
+priv struct Passed {}
+
+impl std.Json for Passed {
+    fn to_json(_x: Self, mut out: [u8], mut at: u64) {
+        std.json.Value.Null.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Passed.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        std.json.skip_value_at(bytes, mut at, depth)?
+        Passed {}
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a value")
+    }
+}
+
+/// A conversation's messages, each kept as it is read
+/// (`Message::normalized`): never more of a message's text held than one.
+/// Their files are set aside as the export names them (by message), each
+/// back in its message once its bytes are kept (`media`).
+priv struct Kept {
+    messages: Vec<fragment.core.session.Message>,
+    files: Vec<(u64, fragment.core.session.Attachment)>,
+}
+
+impl std.Json for Kept {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.messages, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Kept.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        if at >= bytes.len() || bytes[at] != '[' {
+            let start = at
+            fail std.json.Bad { at: start, field: .None, expected: "a list of messages", found: std.json.lex(bytes, mut at) }
+        }
+        at = std.json.skip_ws(bytes, at + 1)
+        let kept: Vec<fragment.core.session.Message> = []
+        let files: Vec<(u64, fragment.core.session.Attachment)> = []
+        if at < bytes.len() && bytes[at] == ']' {
+            at += 1
+            return Kept { messages: kept, files }
+        }
+        loop {
+            let m: fragment.core.session.Message = std.Json.from_json_at(bytes, mut at, depth + 1)?
+            for a in m.attachments {
+                files.push((kept.len(), a.clone()))
+            }
+            m.attachments = []
+            kept.push((move m).normalized())
+            at = std.json.skip_ws(bytes, at)
+            if at < bytes.len() && bytes[at] == ',' {
+                at += 1
+                continue
+            }
+            if at < bytes.len() && bytes[at] == ']' {
+                at += 1
+                break
+            }
+            let start = at
+            fail std.json.Bad { at: start, field: .None, expected: "`,` or `]`", found: std.json.lex(bytes, mut at) }
+        }
+        Kept { messages: kept, files }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a list of messages")
+    }
+}
+
+/// A month's runs (`chats/runs/…`): each conversation by its id.
+@derive(std.Json)
+priv struct Runs {
+    conversations: sorted.Map<str, Record<Kept>>,
+}
+
+@derive(std.Json)
+priv struct IndexFile {
+    format: str,
+    /// The agent it exported.
+    @std.Json(default: true)
+    agent: Option<str>,
+    conversations: Vec<Record<Passed>>,
+}
+
+/// Where an export's chats are, from a path a person names: its `chats/`
+/// (holding `index.json`), or the folder holding that. The export's root
+/// (which every `file` is under) is the folder holding `chats/`.
+pub fn root_of(path: str) -> Option<str> needs { fcli.All } {
+    if is_index(path) {
+        return paths.parent(path)
+    }
+    if is_index(paths.join(path, "chats")) { .Some(path.clone()) } else { .None }
+}
+
+priv fn is_index(p: str) -> bool needs { fcli.All } {
+    regular(paths.join(p, "index.json")) && paths.file_name(p) == .Some("chats")
+}
+
+/// Whether `path` is a regular file itself, never through a link.
+priv fn regular(path: str) -> bool needs { fcli.All } {
+    (try files.symlink_metadata(path)) is .Ok(m) && m.is_file()
+}
+
+/// The conversations of the export whose root is `root` (`root_of`), each
+/// into `spool` as it is read. What it could not read, each in a sentence
+/// (the rest is read); an import past an archive's limits stops, refused.
+/// A file past `upload_max` (one the platform takes from a person: its
+/// `limits`) is left out of its message, said.
+pub fn read(root: str, mut spool: fragment.cli.session.Spool, upload_max: u64) -> Vec<str> needs { fcli.All } fails { fcli.Error } {
+    let index_path = paths.join(root, "chats/index.json")
+    let bytes = open_file(root, "chats/index.json", FILE_MAX_BYTES)?
+    let index = js.decode_bytes<IndexFile>(bytes) catch { e => fail fcli.within(e, "reading $index_path") }
+    if index.format != FORMAT {
+        fail fcli.oops("$index_path is format ${base.quoted(index.format)}, not the old Finite's export ($FORMAT)")
+    }
+    let IndexFile { format: _, agent, conversations } = move index
+    let problems: Vec<str> = []
+    let by_file = sorted.Map.new<str, Vec<Record<Passed>>>()
+    for r in move conversations {
+        if r.file is .Some(f) && inside_chats(f) {
+            let name = f.clone()
+            let of_it = by_file.remove(name) ?? []
+            of_it.push(r)
+            let _ = by_file.insert(name, of_it)
+        } else {
+            problems.push("conversation ${fragment.cli.session.said_id(r.id)}: its file is not one of the export's chats")
+        }
+    }
+    for (file, records) in by_file.entries_view() {
+        let read = try conversations_of(root, file)
+        if read is .Err(e) {
+            problems.push("$file: ${e.whole()}")
+            continue
+        }
+        let held = base.sure(move read, "the file was read")
+        for listed in records {
+            let .Some(h) = held.remove(listed.id) else {
+                problems.push("conversation ${fragment.cli.session.said_id(listed.id)}: not in $file")
+                continue
+            }
+            let one = try session(move h, listed, agent)
+            if one is .Err(e) {
+                problems.push("conversation ${fragment.cli.session.said_id(listed.id)} in $file: $e")
+                continue
+            }
+            let (s, named) = base.sure(move one, "it is a conversation")
+            // a kind not asked for: none of its files are read
+            if !spool.wants(s.kind) {
+                continue
+            }
+            media(root, mut s, named, mut spool, upload_max, mut problems)?
+            let _ = spool.add(s)?
+        }
+    }
+    problems
+}
+
+/// The conversations `file` holds: a month's runs name each by its id
+/// (`chats/runs/`); a chat's file is the conversation.
+priv fn conversations_of(root: str, file: str) -> sorted.Map<str, Record<Kept>> needs { fcli.All } fails { fcli.Error } {
+    let bytes = open_file(root, file, FILE_MAX_BYTES)?
+    if file.starts_with("chats/runs/") {
+        let runs = js.decode_bytes<Runs>(bytes) catch { e => fail fcli.within(e, file) }
+        let Runs { conversations } = move runs
+        return conversations
+    }
+    let h = js.decode_bytes<Record<Kept>>(bytes) catch { e => fail fcli.within(e, file) }
+    let held = sorted.Map.new<str, Record<Kept>>()
+    let _ = held.insert(h.id.clone(), h)
+    held
+}
+
+/// A conversation from its file's record (`held`), its index's `listed`
+/// filling in what the file left out.
+priv fn session(move held: Record<Kept>, listed: Record<Passed>, agent: Option<str>) -> (fragment.core.session.Session, Vec<(u64, fragment.core.session.Attachment)>) fails { base.Oops } {
+    let Record { id, file: _, title, kind: held_kind, source, with, model, started_at, ended_at, sessions, messages: held_messages } = move held
+    let kind_name = base.either(held_kind, listed.kind.clone()) ?? "chat"
+    // the export's kinds are this reader's to map: those it knows alone
+    let kind = fragment.core.session.Kind.known(kind_name) ?? fail base.oops("its kind ${base.quoted(fragment.cli.session.said_id(kind_name))} is none of chat, cron, subagent")
+    let .Some(kept) = move held_messages else {
+        fail base.oops("its file holds no messages")
+    }
+    let Kept { messages, files: named } = move kept
+    let s = fragment.core.session.Session {
+        format: "",
+        id,
+        origin: ORIGIN.clone(),
+        reader: READER,
+        kind,
+        agent: agent.clone(),
+        title: base.either(title, listed.title.clone()) ?? "",
+        source: base.either(source, listed.source.clone()),
+        with: base.either(with, listed.with.clone()),
+        model: base.either(model, listed.model.clone()),
+        started_at: base.either(started_at, listed.started_at.clone()),
+        ended_at: base.either(ended_at, listed.ended_at.clone()),
+        parts: if sessions.is_empty() { listed.sessions.clone() } else { sessions },
+        messages,
+    }
+    (s, named)
+}
+
+/// The files its messages hold, into `spool`: each read from `chats/` and
+/// back in its message when its bytes are what its attachment names; one
+/// that is not (or is missing, too large, or no file an archive keeps) is
+/// left out of its message, said.
+priv fn media(root: str, mut s: fragment.core.session.Session, move named: Vec<(u64, fragment.core.session.Attachment)>, mut spool: fragment.cli.session.Spool, upload_max: u64, mut problems: Vec<str>) needs { fcli.All } fails { fcli.Error } {
+    for (i, a) in move named {
+        if a.size > upload_max {
+            problems.push("conversation ${fragment.cli.session.said_id(s.id)}: its file ${fragment.cli.session.said_id(a.name)} is ${a.size} bytes, past the $upload_max this platform takes")
+            continue
+        }
+        let p = "chats/${a.path}"
+        let kept = false
+        if a.valid() && inside_chats(p) {
+            if (try open_file(root, p, upload_max)) is .Ok(bytes) {
+                kept = spool.add_media(a, bytes)?
+            }
+        }
+        if kept {
+            s.messages[i].attachments.push(a)
+        } else {
+            problems.push("conversation ${fragment.cli.session.said_id(s.id)}: its file ${fragment.cli.session.said_id(a.name)} is not what it names, or not there")
+        }
+    }
+}
+
+/// Whether an index's `file` is one of the export's chats: relative,
+/// under `chats/`, never out of it.
+priv fn inside_chats(file: str) -> bool {
+    file.starts_with("chats/") && paths.components(file).all({ c => c != ".." && c != "." && c != "/" })
+}
+
+/// `file` under `root`, read through: a regular file, every folder on
+/// the way to it a folder (no link out of the export), at most `max` bytes
+/// (as its size says, and read so whatever it says).
+priv fn open_file(root: str, file: str, max: u64) -> Vec<u8> needs { fcli.All } fails { fcli.Error } {
+    let path = paths.join(root, file)
+    let at = root.clone()
+    let size = 0u64
+    let parts = paths.components(file)
+    for i in 0..parts.len() {
+        at = paths.join(at, parts[i])
+        let m = files.symlink_metadata(at) catch { e => fail fcli.within(e, "reading $path") }
+        let ok = if i + 1 == parts.len() { m.is_file() } else { m.is_dir() }
+        if !ok {
+            fail fcli.oops("$at is no regular file of the export's (a link, or a device)")
+        }
+        size = m.len
+    }
+    if size > max {
+        fail fcli.oops("$path is past the ${max / (1024 * 1024)} MiB it may be")
+    }
+    // a file that grows while read is cut, and so fails to parse
+    let f = files.open(path) catch { e => fail fcli.within(e, "reading $path") }
+    defer { f.close() }
+    f.read_most(max) catch { e => fail fcli.within(e, "reading $path") }
+}

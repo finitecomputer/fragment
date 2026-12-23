@@ -1,0 +1,109 @@
+namespace fragment.core.listed
+
+priv fn decl() -> fragment.proto.ListedDecl {
+    fragment.proto.ListedDecl { kinds: ["turn.start", "turn.asked", "turn.end"], fields: ["asks", "turn"] }
+}
+
+priv fn shown_of(kind: str, fields: [(str, str)]) -> Shown {
+    Shown { kind: kind.clone(), fields: sorted.Map.of(fields.to_vec()) }
+}
+
+/// Goal: only a body naming a listed kind counts, and a list carries its
+/// listed fields that are strings, cut short, and nothing else of it.
+/// Method: bodies of every shape against one declaration.
+test "a record shows its kind and listed fields" {
+    let d = decl()
+    let asked = js.obj([
+        ("kind", js.text("turn.asked")),
+        ("turn", js.text("t1")),
+        ("asks", js.text("npub1paul")),
+        ("text", js.text("never carried")),
+    ])
+    assert shown(d, asked) == .Some(shown_of("turn.asked", [("asks", "npub1paul"), ("turn", "t1")]))
+    assert shown(d, js.obj([("kind", js.text("turn.end")), ("turn", shape.of(7i64)), ("asks", std.json.Value.Null)])) == .Some(shown_of("turn.end", [])) // a field that is no string is left out
+    for none in [js.obj([("kind", js.text("turn.step"))]), js.obj([("text", js.text("a message"))]), js.obj([("kind", shape.of(1i64))]), js.text("turn.start"), js.list([js.text("turn.start")]), std.json.Value.Null] {
+        assert shown(d, none) == .None // {none} lists nothing
+    }
+    let long = std.text.repeat("x", fragment.proto.limits.LISTED_VALUE_MAX_CHARS * 2)
+    let s = base.must(shown(d, js.obj([("kind", js.text("turn.start")), ("turn", shape.of(long))])), "it is there")
+    assert std.text.char_count(held(s.fields, "turn")) == fragment.proto.limits.LISTED_VALUE_MAX_CHARS // a long value is cut
+    let wide = std.text.repeat("é", fragment.proto.limits.LISTED_VALUE_MAX_CHARS + 1)
+    let s = base.must(shown(d, js.obj([("kind", js.text("turn.start")), ("turn", shape.of(wide))])), "it is there")
+    assert held(s.fields, "turn") == std.text.repeat("é", fragment.proto.limits.LISTED_VALUE_MAX_CHARS) // cut on a character, never inside one
+}
+
+/// Goal: a member's records send a change only when it shows something
+/// new, or the same once it has gone a minute; a replay or a record
+/// older than the one kept sends nothing. Method: `moves` over a kept
+/// record and its successors.
+test "a record moves the list only when it says more" {
+    let working = shown_of("turn.start", [("turn", "t1")])
+    assert moves(.None, working, 1, 1000) // a member's first listed record is sent
+    let kept = Kept { shown: working.clone(), seq: 4, at: 1000 }
+    assert !moves(.Some(kept.clone()), working, 5, 1000 + fragment.proto.limits.LISTED_FRESH_MS - 1) // the same again within a minute sends nothing
+    assert moves(.Some(kept.clone()), working, 5, 1000 + fragment.proto.limits.LISTED_FRESH_MS) // the same a minute on is sent, so its time moves
+    assert moves(.Some(kept.clone()), shown_of("turn.end", [("turn", "t1")]), 5, 1001) // another kind is sent at once
+    assert moves(.Some(kept.clone()), shown_of("turn.start", [("turn", "t2")]), 5, 1001) // another field is sent at once
+    assert !moves(.Some(kept.clone()), shown_of("turn.end", []), 4, 9_999_999) // the record kept, again, sends nothing
+    assert !moves(.Some(kept.clone()), shown_of("turn.end", []), 3, 9_999_999) // an older record never undoes a newer one
+}
+
+/// Goal: a kept record older than the install shows only what is
+/// listed now. Method: one kept record under declarations that drop its
+/// kind, a field, or neither.
+test "a kept record shows only what is listed still" {
+    let kept = shown_of("turn.asked", [("asks", "npub1p"), ("turn", "t1")])
+    assert still(decl(), kept.clone()) == .Some(kept.clone()) // listed as it was: the same
+    let fewer = fragment.proto.ListedDecl { kinds: ["turn.asked"], fields: ["asks"] }
+    assert still(fewer, kept.clone()) == .Some(shown_of("turn.asked", [("asks", "npub1p")])) // a field listed no more is dropped
+    let other = fragment.proto.ListedDecl { kinds: ["turn.end"], fields: ["asks", "turn"] }
+    assert still(other, kept) == .None // a kind listed no more shows nothing
+}
+
+/// The text a map holds at `key`.
+priv fn held(of: sorted.Map<str, str>, key: str) -> str {
+    base.must(of.get(key), key)
+}
+
+priv fn record(channel: str, at: i64) -> fragment.proto.ListedRecord {
+    fragment.proto.ListedRecord { channel: channel.clone(), principal: "npub1x", kind: "k", fields: sorted.Map.new(), at }
+}
+
+priv fn channels(all: [(fragment.proto.Role, fragment.proto.ListedRecord)], role: fragment.proto.Role) -> Vec<str> {
+    for_role(all, role).map({ r => r.channel.clone() })
+}
+
+/// Goal: a row carries only the records of channels its role may read,
+/// the newest first and bounded. Method: records of a viewers' and an
+/// editors' channel, read at each role.
+test "a row carries what its role reads" {
+    let all = [(fragment.proto.Role.Editor, record("secret", 3)), (fragment.proto.Role.Viewer, record("work", 2)), (fragment.proto.Role.Public, record("wall", 1))]
+    assert channels(all, fragment.proto.Role.Owner) == ["secret", "work", "wall"]
+    assert channels(all, fragment.proto.Role.Editor) == ["secret", "work", "wall"]
+    assert channels(all, fragment.proto.Role.Viewer) == ["work", "wall"] // a viewer's row never carries an editors' channel
+    assert channels(all, fragment.proto.Role.Public) == ["wall"]
+    let many: Vec<(fragment.proto.Role, fragment.proto.ListedRecord)> = seq.range(0, fragment.proto.limits.LISTED_POSTERS_MAX + 5).map({ i => (fragment.proto.Role.Viewer, record("work", 100 - i.to_i64())) })
+    let rows = for_role(many, fragment.proto.Role.Viewer)
+    assert rows.len() == fragment.proto.limits.LISTED_POSTERS_MAX // at most the bound
+    assert rows[0].at == 100 // the newest first, as given
+}
+
+/// Goal: a list takes only what a fragment sends. Method: one valid
+/// record, then each of its parts made invalid.
+test "a list takes only valid records" {
+    let npub = fragment.core.npub.encode(std.text.repeat("ab", 32))
+    let good = fragment.proto.ListedRecord { channel: "work", principal: npub, kind: "turn.asked", fields: sorted.Map.of([("asks", "npub1p")]), at: 1 }
+    assert valid(good)
+    let bad: Vec<fragment.proto.ListedRecord> = [
+        fragment.proto.ListedRecord { channel: "Work", ..good.clone() },
+        fragment.proto.ListedRecord { principal: "anon:abc", ..good.clone() },
+        fragment.proto.ListedRecord { kind: "turn asked", ..good.clone() },
+        fragment.proto.ListedRecord { fields: sorted.Map.of([("kind", "x")]), ..good.clone() },
+        fragment.proto.ListedRecord { fields: sorted.Map.of([("asks", std.text.repeat("x", fragment.proto.limits.LISTED_VALUE_MAX_CHARS + 1))]), ..good.clone() },
+        fragment.proto.ListedRecord { fields: sorted.Map.of(seq.range(0, fragment.proto.limits.LISTED_FIELDS_MAX + 1).map({ i => ("f$i", "") })), ..good.clone() },
+        fragment.proto.ListedRecord { at: -1, ..good.clone() },
+    ]
+    for r in bad {
+        assert !valid(r) // {r:?} is refused
+    }
+}

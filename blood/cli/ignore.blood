@@ -1,0 +1,269 @@
+/// What sync reads of a folder: the walk of the crate `ignore` 0.4.25 (over
+/// walkdir 2.5.0), as `sync/scan.blood` and `sync/refuse.blood` ask for it.
+/// Hidden files are walked; `.ignore`, and inside a repository `.gitignore`,
+/// `.git/info/exclude` and the person's own excludes, say what is not; a link
+/// is an entry and is never followed, but for the root itself. The entries of
+/// a folder come as the disk has them.
+///
+/// A name that is not UTF-8 is an entry like any other, which no `str`
+/// spells: see `DirEntry.named`.
+namespace fragment.cli.ignore
+
+/// One thing the walk met.
+pub struct DirEntry {
+    /// The root as it was given, with the names under it joined on.
+    pub path: str,
+    /// Whether `path` is its name: one that is not UTF-8 is shown in `path`
+    /// as Rust's `to_string_lossy` shows it, and opens nothing.
+    pub named: bool,
+    pub depth: u64,
+    /// Its own kind, a link's too.
+    pub kind: std.sys.FileKind,
+    priv odd: Option<Odd>,
+}
+
+/// A path that is not UTF-8.
+priv struct Odd {
+    raw: Vec<u8>,
+    /// What the patterns are matched against: each byte that is no part of a
+    /// character is one of ASCII that no pattern names, since the crate
+    /// matches bytes (`?` is any one of them).
+    seen: str,
+}
+
+pub fn DirEntry.is_file(e: DirEntry) -> bool {
+    e.kind is .File
+}
+
+/// Its last name, as `path` shows it.
+pub fn DirEntry.file_name(e: DirEntry) -> str {
+    paths.file_name(e.path) ?? e.path.clone()
+}
+
+priv fn DirEntry.raw(e: DirEntry) -> Vec<u8> {
+    match e.odd {
+        .Some(odd) => odd.raw.clone(),
+        .None => std.bytes.of_str(e.path),
+    }
+}
+
+priv fn DirEntry.seen(e: DirEntry) -> str {
+    match e.odd {
+        .Some(odd) => odd.seen.clone(),
+        .None => e.path.clone(),
+    }
+}
+
+/// `WalkBuilder`: what is walked, and how much is made of it.
+@derive(Copy)
+pub struct How {
+    /// Whether ignore files are read (`standard_filters`, less `hidden`).
+    pub rules: bool,
+    /// How far below the root an entry may be.
+    pub max_depth: u64,
+}
+
+/// `WalkBuilder::new(root)` with nothing but `hidden(false)` said of it.
+pub fn how() -> How {
+    How { rules: true, max_depth: 0xffff_ffff }
+}
+
+/// A walk under way (`Walk`). `next` gives one entry after another.
+pub struct Walk {
+    priv root: str,
+    priv how: How,
+    priv rules: fragment.cli.ignore.rules.Rules,
+    priv step: Step,
+    /// The folders it is in, the root first.
+    priv open: Vec<Folder>,
+}
+
+/// What `next` does first.
+priv enum Step {
+    /// The folders over the root have yet to say what they ignore.
+    Over,
+    Root,
+    /// This folder was given and has yet to be read.
+    Read(DirEntry),
+    On,
+}
+
+/// A folder and what is left of its entries.
+priv struct Folder {
+    entry: DirEntry,
+    names: Vec<Name>,
+    next: u64,
+}
+
+/// One name of a folder's listing.
+priv struct Name {
+    raw: Vec<u8>,
+    /// None where the disk does not say.
+    kind: Option<std.sys.FileKind>,
+}
+
+/// `builder.build()`.
+pub fn How.walk(how: How, root: str) -> Walk needs { fcli.All } {
+    Walk { root: root.clone(), how, rules: if how.rules { fragment.cli.ignore.rules.Rules.new() } else { fragment.cli.ignore.rules.Rules.none() }, step: .Over, open: [] }
+}
+
+/// The next entry, or why one could not be read; `None` at the end. What
+/// `keeps` says no to is left out, and a folder's whole tree with it
+/// (`filter_entry`); it is not asked of the root.
+pub fn Walk.next(mut w: Walk, keeps: |DirEntry| -> bool) -> Option<Result<DirEntry, fcli.Error>> needs { fcli.All } {
+    loop {
+        match std.mem.replace(mut w.step, Step.On) {
+            .Over => {
+                // `-` is standard input to the crate: an entry, never opened
+                if w.root == "-" {
+                    return .Some(.Ok(DirEntry { path: "<stdin>", named: true, depth: 0, kind: .Other, odd: .None }))
+                }
+                w.step = .Root
+                if w.how.rules && files.is_dir(w.root) && w.rules.over(w.root) is .Some(bad) {
+                    return .Some(.Err(fcli.oops(bad)))
+                }
+            }
+            .Root => return .Some(try w.start()),
+            .Read(entry) => {
+                match (try listing(entry.raw())) {
+                    .Ok(names) => w.open.push(Folder { entry, names, next: 0 }),
+                    .Err(e) => {
+                        w.rules.leave()
+                        return .Some(.Err(told(entry.path, e)))
+                    }
+                }
+            }
+            .On => {
+                let last = w.open.len()
+                if last == 0 {
+                    return .None
+                }
+                let at = w.open[last - 1].next
+                if at == w.open[last - 1].names.len() {
+                    w.open.truncate(last - 1)
+                    w.rules.leave()
+                    continue
+                }
+                w.open[last - 1].next = at + 1
+                let entry = match (try under(w.open[last - 1].entry, w.open[last - 1].names[at])) {
+                    .Ok(entry) => entry,
+                    .Err(e) => return .Some(.Err(e)),
+                }
+                if w.rules.ignores(entry.seen(), entry.kind is .Dir) || !keeps(entry) {
+                    continue
+                }
+                if entry.kind is .Dir && entry.depth < w.how.max_depth {
+                    w.enter(entry)
+                }
+                return .Some(.Ok(entry))
+            }
+        }
+    }
+}
+
+priv fn Walk.enter(mut w: Walk, entry: DirEntry) needs { fcli.All } {
+    if w.how.rules {
+        w.rules.enter(entry.seen(), entry.raw())
+    }
+    w.step = .Read(entry.clone())
+}
+
+/// The root: a link to a folder is walked, and stays a link by its kind.
+priv fn Walk.start(mut w: Walk) -> DirEntry needs { fcli.All } fails { fcli.Error } {
+    let meta = files.symlink_metadata(w.root) catch { e => fail told(w.root, e) }
+    let entry = DirEntry { path: w.root.clone(), named: true, depth: 0, kind: meta.kind, odd: .None }
+    let dir = if meta.is_symlink() {
+        (files.metadata(w.root) catch { e => fail told(w.root, e) }).is_dir()
+    } else {
+        meta.is_dir()
+    }
+    if dir && w.how.max_depth > 0 {
+        w.enter(entry)
+    }
+    entry
+}
+
+/// The entry `name` is, in the folder `over`.
+priv fn under(over: DirEntry, name: Name) -> DirEntry needs { fcli.All } fails { fcli.Error } {
+    let text = (try std.text.from_utf8_slice(name.raw)).ok()
+    let (path, odd): (str, Option<Odd>) = if over.odd.is_none() && text is .Some(text) {
+        (paths.join(over.path, text), .None)
+    } else {
+        let raw = over.raw()
+        if raw.is_empty() || raw[raw.len() - 1] != '/' {
+            raw.push('/')
+        }
+        raw.append_cloned(name.raw)
+        (std.text.from_utf8_lossy(raw), .Some(Odd { raw, seen: paths.join(over.seen(), plain(name.raw)) }))
+    }
+    let kind = match name.kind {
+        .Some(kind) => kind,
+        .None => {
+            let raw = match odd {
+                .Some(o) => o.raw.clone(),
+                .None => std.bytes.of_str(path),
+            }
+            kind_of(raw) catch { e => fail told(path, e) }
+        }
+    }
+    DirEntry { path, named: odd.is_none(), depth: over.depth + 1, kind, odd }
+}
+
+/// `name` with a control character for each byte that is no character's.
+priv fn plain(name: [u8]) -> str {
+    let out = ""
+    let at = 0u64
+    while at < name.len() {
+        let one = seq.find(seq.range(1, 5), { n => at + n <= name.len() && (try std.text.from_utf8_slice(name[at..at + n])).is_ok() })
+        match one {
+            .Some(n) => {
+                out.push(base.must((try std.text.from_utf8_slice(name[at..at + n])).ok(), "a character"))
+                at += n
+            }
+            .None => {
+                out.push("\u{1}")
+                at += 1
+            }
+        }
+    }
+    out
+}
+
+/// A folder's names, `.` and `..` not among them.
+priv fn listing(path: [u8]) -> Vec<Name> needs { fcli.All } fails { os.Error } {
+    let dir = std.os.DirFd.open_dir_bytes(path) catch { std.os.Errno { code } => fail os.of(code) }
+    defer dir.close_quiet()
+    let out: Vec<Name> = []
+    let buf = std.bytes.Bytes.new()
+    let cur = std.os.DirCursor.new()
+    while (cur.next(dir, mut buf, 32_768) catch { std.os.Errno { code } => fail os.of(code) }) is .Some(d) {
+        out.push(Name { raw: buf.view_of()[d.name_off..d.name_off + d.name_len].to_vec(), kind: kind_said(d.dtype) })
+    }
+    out
+}
+
+/// `d_type`.
+priv fn kind_said(d: u8) -> Option<std.sys.FileKind> {
+    match d {
+        0 => .None,
+        4 => .Some(.Dir),
+        8 => .Some(.File),
+        10 => .Some(.Symlink),
+        _ => .Some(.Other),
+    }
+}
+
+priv fn kind_of(path: [u8]) -> std.sys.FileKind needs { fcli.All } fails { os.Error } {
+    let st = std.os.lstat_bytes(path) catch { std.os.Errno { code } => fail os.of(code) }
+    match std.sys.stat_mode(st).to_u32() & 0xf000 {
+        0x8000 => .File,
+        0x4000 => .Dir,
+        0xa000 => .Symlink,
+        _ => .Other,
+    }
+}
+
+/// `ignore`'s words round walkdir's.
+priv fn told(path: str, e: os.Error) -> fcli.Error {
+    fcli.oops("$path: IO error for operation on $path: $e")
+}

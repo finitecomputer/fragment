@@ -1,0 +1,89 @@
+/// Why a passkey's making or its sign-in is refused, in the words of the
+/// crate the Rust door uses (`webauthn-rs` 0.6.2's `WebauthnError`): the
+/// ones this door can meet.
+namespace fragment.identity_door.webauthn
+
+@derive(Copy, Eq)
+pub enum Error {
+    Configuration,
+    InvalidUsername,
+    ParseJson,
+    ParseCbor,
+    /// The authenticator data: cut short, or its extensions out of shape
+    /// (the crate's `ParseNOMFailure`).
+    ParseData,
+    InvalidClientDataType,
+    MismatchedChallenge,
+    InvalidRpOrigin,
+    CrossOrigin,
+    InvalidRpIdHash,
+    UserNotPresent,
+    UserNotVerified,
+    MissingAttestationCredentialData,
+    AttestationNotSupported,
+    AttestationStatementMapInvalid,
+    AttestationStatementAlgMissing,
+    AttestationStatementAlgMismatch,
+    AttestationStatementSigMissing,
+    AttestationStatementSigInvalid,
+    CoseKeyInvalidCbor,
+    CoseKeyInvalidAlgorithm,
+    CoseKeyInvalidType,
+    CoseKeyInvalidCurve,
+    CoseKeyInvalidCoordinates,
+    CoseKeyInvalidRsa,
+    CoseKeyInvalidEdX,
+    CoseKeyEdUnsupported,
+    EcdsaPointInvalid,
+    RsaParametersInvalid,
+    CredentialAlteredAlgFromRequest,
+    CredentialMayNotBeHardwareBound,
+    CredentialNotFound,
+    CredentialBackupEligibilityInconsistent,
+    CredentialPossibleCompromise,
+    SignatureInvalid,
+    AuthenticationFailure,
+}
+
+impl Show for Error {
+    fn show(e: Error, mut out: str) {
+        out.push(match e {
+            .Configuration => "The configuration was invalid",
+            .InvalidUsername => "Invalid User Name supplied for registration",
+            .ParseJson => "A JSON parser failure has occurred",
+            .ParseCbor => "A CBOR parser failure has occurred",
+            .ParseData => "A NOM parser failure has occurred",
+            .InvalidClientDataType => "The JSON from the client did not indicate webauthn.<method> correctly",
+            .MismatchedChallenge => "The client response challenge differs from the latest challenge issued to the userId",
+            .InvalidRpOrigin => "The clients relying party origin does not match our servers information",
+            .CrossOrigin => "The credential was created in a cross-origin context (while cross-origin was disallowed)",
+            .InvalidRpIdHash => "The clients relying party id hash does not match the hash of our relying party id",
+            .UserNotPresent => "The user present bit is not set, and required",
+            .UserNotVerified => "The user verified bit is not set, and required by policy",
+            .MissingAttestationCredentialData => "The required attestation data is not present in the response",
+            .AttestationNotSupported => "The attestation format requested is not able to be processed by this server - please report an issue to add the attestation format",
+            .AttestationStatementMapInvalid => "The attestation statement map is not valid",
+            .AttestationStatementAlgMissing => "The attestation statement algorithm is not present",
+            .AttestationStatementAlgMismatch => "The attestation statement alg does not match algorithm of the credentialPublicKey in authenticatorData",
+            .AttestationStatementSigMissing => "The attestation statement signature is not present",
+            .AttestationStatementSigInvalid => "The attestation statement signature is not valid",
+            .CoseKeyInvalidCbor => "The COSEKey contains invalid CBOR which can not be processed",
+            .CoseKeyInvalidAlgorithm => "The COSEKey contains invalid cryptographic algorithm request",
+            .CoseKeyInvalidType => "The COSEKey type is not supported by this implementation",
+            .CoseKeyInvalidCurve => "The COSEKey uses a curve that is not supported by this implementation",
+            .CoseKeyInvalidCoordinates => "The COSEKey contains invalid ECDSA X/Y coordinate data",
+            .CoseKeyInvalidRsa => "The COSEKey contains invalid RSA modulus/exponent data",
+            .CoseKeyInvalidEdX => "The COSEKey contains invalid EDDSA X coordinate data",
+            .CoseKeyEdUnsupported => "ED25519 and ED448 keys are not supported by this implementation",
+            .EcdsaPointInvalid => "The SEC1 Affine Points of the provided ECDSA Public Key are invalid or compressed",
+            .RsaParametersInvalid => "The RSA parameters provided are invalid",
+            .CredentialAlteredAlgFromRequest => "A credential alg that was not allowed in the request was attempted.",
+            .CredentialMayNotBeHardwareBound => "The credential may be a passkey and not truly bound to hardware.",
+            .CredentialNotFound => "The credential requested could not be found",
+            .CredentialBackupEligibilityInconsistent => "The backup (passkey) eligibility of this device has changed, meaning it must be re-enrolled for security validation",
+            .CredentialPossibleCompromise => "The credential may have be compromised and should be inspected",
+            .SignatureInvalid => "A signature was not valid for the algorthim, and can not be validated",
+            .AuthenticationFailure => "Authentication has failed",
+        })
+    }
+}

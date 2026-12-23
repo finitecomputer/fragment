@@ -1,0 +1,15 @@
+/// What of a publish is reckoned without its runtime: `blood test cell -k "publish:"`.
+namespace fragment.cell.publish
+
+priv fn stamped_text(json: str, title: Option<str>) -> str {
+    base.must((try std.text.from_utf8(stamp(std.bytes.of_str(json), "room--ab2c", title))).ok(), "UTF-8")
+}
+
+test "publish: a templates fragment.json holds its fragments name and title, its keys sorted" {
+    assert stamped_text(r#"{"operations":{},"name":"t","meta":{"z":1,"title":"T"}}"#, .None) == "{\n  \"meta\": {\n    \"title\": \"T\",\n    \"z\": 1\n  },\n  \"name\": \"room--ab2c\",\n  \"operations\": {}\n}"
+    assert stamped_text(r#"{"meta":{"z":1,"title":"T"}}"#, .Some("Mine")) == "{\n  \"meta\": {\n    \"title\": \"Mine\",\n    \"z\": 1\n  },\n  \"name\": \"room--ab2c\"\n}"
+    assert stamped_text(r#"{"meta":7}"#, .Some("Mine")) == "{\n  \"meta\": {\n    \"title\": \"Mine\"\n  },\n  \"name\": \"room--ab2c\"\n}"
+    for kept in ["[1, 2]", "not json", ""] {
+        assert stamped_text(kept, .Some("Mine")) == kept
+    }
+}

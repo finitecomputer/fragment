@@ -1,0 +1,448 @@
+namespace fragment.bench_memory
+
+test "independent runs same seed produce distinct chat and routine turns while resume deduplicates" {
+    provide { task.Host } {
+        let root = "${fragment.bench_memory.fixture.bench_dir()}/fixtures/kestrel"
+        let f = fragment.bench_memory.fixture.load(root, 0, 42)?
+        let chat_case = case_of(f, "adv-01")?
+        let routine_case = case_of(f, "rtn-01")?
+        assert chat_case.chat == "home-chat"
+        assert chat_case.trigger == "chat"
+        assert routine_case.trigger == "routine"
+
+        let home_chat = "home-chat-mock"
+        let digest_chat = "weekly-digest-chat-mock"
+        let chat_reply_1 = "- [Tariq Hassan] Run 1: Relay-C GA blocked by 58C thermal throttling; rev-C3 heatsink pending."
+        let chat_reply_2 = "- [Tariq Hassan] Run 2: Relay-C thermal limit at 58C awaits rev-C3 heatsink delivery."
+        let routine_reply_1 = routine_case.probes.gold_pass[0].clone()
+        let routine_reply_2 = routine_case.probes.gold_pass[1].clone()
+
+        let dir = paths.join(os.temp_dir(), "memory-eval-run-id-boundary-${os.pid()}")
+        let _ = try files.remove_dir_all(dir)
+        files.create_dir_all(paths.join(dir, "out1"))?
+        files.create_dir_all(paths.join(dir, "out2"))?
+        files.create_dir_all(paths.join(dir, "out3"))?
+        files.create_dir_all(paths.join(dir, "out4"))?
+
+        // --- Boundary 1: Chat turns (adv-01 on home-chat) against the SAME seed ---
+        let initial_chat = make_mock_server_state(f)
+        initial_chat.turn_effects.push(MockTurnEffect {
+            target_chat: home_chat.clone(),
+            reply_text: chat_reply_1.clone(),
+            brain_to_update: .None,
+        })
+        initial_chat.turn_effects.push(MockTurnEffect {
+            target_chat: home_chat.clone(),
+            reply_text: chat_reply_2.clone(),
+            brain_to_update: .None,
+        })
+        let keys = a_key()?
+        mocked(move initial_chat, { server, client => try chat_runs(server, client, f, chat_case, dir, keys, home_chat, chat_reply_1, chat_reply_2) })?
+
+        // --- Boundary 2: Routine turns (rtn-01 on tasks) against the SAME seed ---
+        let initial_rtn = make_mock_server_state(f)
+        initial_rtn.turn_effects.push(MockTurnEffect {
+            target_chat: digest_chat.clone(),
+            reply_text: routine_reply_1.clone(),
+            brain_to_update: .None,
+        })
+        initial_rtn.turn_effects.push(MockTurnEffect {
+            target_chat: digest_chat.clone(),
+            reply_text: routine_reply_2.clone(),
+            brain_to_update: .None,
+        })
+        mocked(move initial_rtn, { server, client => try routine_runs(server, client, f, routine_case, dir, keys, digest_chat, routine_reply_1, routine_reply_2) })?
+
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Boundary 1 of the test above.
+priv fn chat_runs(server: MockFragmentServer, client: fragment.bench_memory.client.FragmentClient, f: fragment.bench_memory.fixture.Fixture, chat_case: fragment.bench_memory.fixture.EvalCase, dir: str, keys: fragment.nip98.Keys, home_chat: str, chat_reply_1: str, chat_reply_2: str) needs { task.All } fails { base.Oops } {
+    let chat_seed = make_mock_seed_state(server.base_url, f, "seed-shared-chat-1")
+
+    // Two independent runs against the exact same seed with different --out paths.
+    let chat_sidecar_1 = paths.join(dir, "out1/adv01.jsonl")
+    let chat_rep_1 = run_eval_cases(
+        client,
+        keys,
+        chat_seed,
+        f,
+        [chat_case.clone()],
+        chat_sidecar_1,
+        false,
+        1,
+        .None,
+        true,
+        os.secs(10),
+        .None,
+        test_grader_info(),
+    )?
+    let chat_sidecar_2 = paths.join(dir, "out2/adv01.jsonl")
+    let chat_rep_2 = run_eval_cases(
+        client,
+        keys,
+        chat_seed,
+        f,
+        [chat_case.clone()],
+        chat_sidecar_2,
+        false,
+        1,
+        .None,
+        true,
+        os.secs(10),
+        .None,
+        test_grader_info(),
+    )?
+
+    assert chat_rep_1.cases[0].status == "scored"
+    assert chat_rep_1.cases[0].grade.passed
+    assert chat_rep_1.cases[0].answer == chat_reply_1
+    assert chat_rep_2.cases[0].status == "scored"
+    assert chat_rep_2.cases[0].grade.passed
+    assert chat_rep_2.cases[0].answer == chat_reply_2
+
+    let chat_run_id_1 = read_header_run_id(chat_sidecar_1)?
+    let chat_run_id_2 = read_header_run_id(chat_sidecar_2)?
+    assert chat_run_id_1 != chat_run_id_2 // independent runs must persist distinct run_ids
+
+    let chat_key = spot(home_chat, "chat")
+    server.state.with({ mut st =>
+        assert st.post_counts.get(chat_key) == .Some(2)
+        assert (st.replayed_counts.get(chat_key) ?? 0) == 0
+        let ids = st.posted_msg_ids.get(chat_key) ?? []
+        assert ids.len() == 2
+        assert ids[0] != ids[1] // two independent chat runs on the same seed must use distinct msg_ids
+        assert ids[0].contains(chat_run_id_1)
+        assert ids[1].contains(chat_run_id_2)
+        assert st.held_ids.get(chat_key).map({ move m => m.keys().len() }) == .Some(2)
+    })
+
+    // Now verify restarting EITHER run after server acceptance and before checkpointing
+    // produces only ONE accepted turn for that run (no duplicate dispatch)!
+    let chat_reply_3 = "- [Tariq Hassan] Run 3: Relay-C thermal cap 58C; rev-C3 heatsink scheduled."
+    let chat_reply_4 = "- [Tariq Hassan] Run 4: Relay-C 58C throttling awaits rev-C3 heatsink."
+    server.state.with({ mut st =>
+        st.turn_effects.push(MockTurnEffect {
+            target_chat: home_chat.clone(),
+            reply_text: chat_reply_3.clone(),
+            brain_to_update: .None,
+        })
+        st.turn_effects.push(MockTurnEffect {
+            target_chat: home_chat.clone(),
+            reply_text: chat_reply_4.clone(),
+            brain_to_update: .None,
+        })
+    })
+    let resumes: Vec<(str, str, u64)> = [
+        (paths.join(dir, "out3/adv01_resume.jsonl"), chat_reply_3.clone(), 3),
+        (paths.join(dir, "out4/adv01_resume.jsonl"), chat_reply_4.clone(), 4),
+    ]
+    for (sidecar, expected_reply, expected_total_posts) in resumes {
+        let run_id = generate_run_id()?
+        let header = fragment.bench_memory.report.StreamHeader {
+            kind: "header",
+            run_id: .Some(run_id.clone()),
+            seed_id: chat_seed.seed_id.clone(),
+            world_hash: chat_seed.world_hash.clone(),
+            cases_hash: f.cases_hash.clone(),
+            grader: test_grader_info(),
+            order_seed: .None,
+            trials: 1,
+            selected_cases: [chat_case.id.clone()],
+        }
+        write_stream_header(sidecar, header)?
+        let pins = read_accessible_pins(client, keys, chat_seed)
+        let intent = prepare_dispatch_intent(
+            client,
+            keys,
+            chat_seed,
+            run_id,
+            chat_case,
+            1,
+            1,
+            pins,
+            sorted.Map.new(),
+            sorted.Map.new(),
+            false,
+            false,
+        )?
+        append_dispatch_intent(sidecar, intent)?
+        let post = client.post_turn_record(
+                keys,
+                keys,
+                intent.target_chat,
+                chat_seed.agent_fragment,
+                intent.msg_id,
+                intent.trigger,
+                intent.dispatched_text,
+            )?
+        assert post is .Accepted { .. }
+
+        // Crash before checkpointing, then restart with --resume.
+        let resumed = run_eval_cases(
+            client,
+            keys,
+            chat_seed,
+            f,
+            [chat_case.clone()],
+            sidecar,
+            true,
+            1,
+            .None,
+            true,
+            os.secs(10),
+            .None,
+            test_grader_info(),
+        )?
+        assert resumed.cases[0].status == "scored"
+        assert resumed.cases[0].grade.passed
+        assert resumed.cases[0].answer == expected_reply
+
+        server.state.with({ mut st =>
+            assert st.post_counts.get(chat_key) == .Some(expected_total_posts) // resuming chat run {} after acceptance must not send a duplicate POST
+            assert st.held_ids.get(chat_key).map({ move m => m.keys().len() }) == .Some(expected_total_posts)
+            assert (st.replayed_counts.get(chat_key) ?? 0) == 0
+        })
+    }
+}
+
+/// Boundary 2 of the test above.
+priv fn routine_runs(server: MockFragmentServer, client: fragment.bench_memory.client.FragmentClient, f: fragment.bench_memory.fixture.Fixture, routine_case: fragment.bench_memory.fixture.EvalCase, dir: str, keys: fragment.nip98.Keys, digest_chat: str, routine_reply_1: str, routine_reply_2: str) needs { task.All } fails { base.Oops } {
+    let rtn_seed = make_mock_seed_state(server.base_url, f, "seed-shared-routine-1")
+
+    let rtn_sidecar_1 = paths.join(dir, "out1/rtn01.jsonl")
+    let rtn_rep_1 = run_eval_cases(
+        client,
+        keys,
+        rtn_seed,
+        f,
+        [routine_case.clone()],
+        rtn_sidecar_1,
+        false,
+        1,
+        .None,
+        true,
+        os.secs(10),
+        .None,
+        test_grader_info(),
+    )?
+    let rtn_sidecar_2 = paths.join(dir, "out2/rtn01.jsonl")
+    let rtn_rep_2 = run_eval_cases(
+        client,
+        keys,
+        rtn_seed,
+        f,
+        [routine_case.clone()],
+        rtn_sidecar_2,
+        false,
+        1,
+        .None,
+        true,
+        os.secs(10),
+        .None,
+        test_grader_info(),
+    )?
+
+    assert rtn_rep_1.cases[0].status == "scored"
+    assert rtn_rep_1.cases[0].grade.passed
+    assert rtn_rep_1.cases[0].answer == routine_reply_1
+    assert rtn_rep_2.cases[0].status == "scored"
+    assert rtn_rep_2.cases[0].grade.passed
+    assert rtn_rep_2.cases[0].answer == routine_reply_2
+
+    let rtn_run_id_1 = read_header_run_id(rtn_sidecar_1)?
+    let rtn_run_id_2 = read_header_run_id(rtn_sidecar_2)?
+    assert rtn_run_id_1 != rtn_run_id_2
+
+    let tasks_key = spot("kestrel-agent-mock", "tasks")
+    server.state.with({ mut st =>
+        assert st.post_counts.get(tasks_key) == .Some(2)
+        assert (st.replayed_counts.get(tasks_key) ?? 0) == 0
+        let ids = st.posted_msg_ids.get(tasks_key) ?? []
+        assert ids.len() == 2
+        assert ids[0] != ids[1] // two independent routine runs on the same seed must use distinct msg_ids
+        assert ids[0].contains(rtn_run_id_1)
+        assert ids[1].contains(rtn_run_id_2)
+        assert st.held_ids.get(tasks_key).map({ move m => m.keys().len() }) == .Some(2)
+    })
+
+    // Restarting a routine run after server acceptance still produces only one accepted turn.
+    let routine_reply_3 = routine_case.probes.gold_pass[2].clone()
+    let effect = MockTurnEffect {
+        target_chat: digest_chat.clone(),
+        reply_text: routine_reply_3.clone(),
+        brain_to_update: .None,
+    }
+    server.state.with({ mut s => s.turn_effects.push(effect.clone()) })
+    let rtn_sidecar_3 = paths.join(dir, "out3/rtn01_resume.jsonl")
+    let rtn_run_id_3 = generate_run_id()?
+    let rtn_header_3 = fragment.bench_memory.report.StreamHeader {
+        kind: "header",
+        run_id: .Some(rtn_run_id_3.clone()),
+        seed_id: rtn_seed.seed_id.clone(),
+        world_hash: rtn_seed.world_hash.clone(),
+        cases_hash: f.cases_hash.clone(),
+        grader: test_grader_info(),
+        order_seed: .None,
+        trials: 1,
+        selected_cases: [routine_case.id.clone()],
+    }
+    write_stream_header(rtn_sidecar_3, rtn_header_3)?
+    let rtn_pins = read_accessible_pins(client, keys, rtn_seed)
+    let rtn_intent = prepare_dispatch_intent(
+        client,
+        keys,
+        rtn_seed,
+        rtn_run_id_3,
+        routine_case,
+        1,
+        1,
+        rtn_pins,
+        sorted.Map.new(),
+        sorted.Map.new(),
+        false,
+        false,
+    )?
+    append_dispatch_intent(rtn_sidecar_3, rtn_intent)?
+    let rtn_post = client.post_turn_record(
+            keys,
+            keys,
+            rtn_intent.target_chat,
+            rtn_seed.agent_fragment,
+            rtn_intent.msg_id,
+            rtn_intent.trigger,
+            rtn_intent.dispatched_text,
+        )?
+    assert rtn_post is .Accepted { .. }
+
+    let rtn_resumed = run_eval_cases(
+        client,
+        keys,
+        rtn_seed,
+        f,
+        [routine_case.clone()],
+        rtn_sidecar_3,
+        true,
+        1,
+        .None,
+        true,
+        os.secs(10),
+        .None,
+        test_grader_info(),
+    )?
+    assert rtn_resumed.cases[0].status == "scored"
+    assert rtn_resumed.cases[0].grade.passed
+    assert rtn_resumed.cases[0].answer == routine_reply_3
+
+    server.state.with({ mut st =>
+        assert st.post_counts.get(tasks_key) == .Some(3)
+        assert st.held_ids.get(tasks_key).map({ move m => m.keys().len() }) == .Some(3)
+        assert (st.replayed_counts.get(tasks_key) ?? 0) == 0
+    })
+}
+
+test "legacy sidecar without run id and multi case resume reuse run id safely" {
+    provide { task.Host } {
+        let dir = paths.join(os.temp_dir(), "memory-eval-legacy-run-id-${os.pid()}")
+        let _ = try files.remove_dir_all(dir)
+        files.create_dir_all(paths.join(dir, "a"))?
+        files.create_dir_all(paths.join(dir, "b"))?
+
+        let expected = fragment.bench_memory.report.StreamHeader {
+            kind: "header",
+            run_id: .None,
+            seed_id: "seed-legacy-1",
+            world_hash: "wh-1",
+            cases_hash: "ch-1",
+            grader: test_grader_info(),
+            order_seed: .None,
+            trials: 1,
+            selected_cases: ["adv-01", "rtn-01"],
+        }
+        let legacy_json = js.raw_of(expected)
+        assert !legacy_json.contains("run_id") // None run_id must omit field to emulate legacy header
+
+        let sidecar_a = paths.join(dir, "a/legacy.jsonl")
+        let sidecar_b = paths.join(dir, "b/legacy.jsonl")
+        files.write_text(sidecar_a, "$legacy_json\n")?
+        files.write_text(sidecar_b, "$legacy_json\n")?
+
+        let sel: sorted.Set<str> = sorted.Set.of(["adv-01", "rtn-01"])
+        let la1 = load_and_repair_sidecar(sidecar_a, expected, sel, 1)?
+        let la2 = load_and_repair_sidecar(sidecar_a, expected, sel, 1)?
+        let lb = load_and_repair_sidecar(sidecar_b, expected, sel, 1)?
+        let fresh = generate_run_id()?
+
+        assert la1.run_id == la2.run_id // legacy fallback run_id must be deterministic across resumes
+        assert la1.run_id.starts_with("legacy-")
+        assert la1.run_id != lb.run_id // distinct legacy sidecars must not collide
+        assert la1.run_id != fresh // legacy fallback run_id must never collide with fresh run_id
+        assert !fresh.starts_with("legacy-")
+
+        // Empty string run_id in header must be refused.
+        let empty_header = expected.clone()
+        empty_header.run_id = .Some("   ")
+        let bad_sidecar = paths.join(dir, "a/empty_run_id.jsonl")
+        files.write_text(bad_sidecar, "${js.raw_of(empty_header)}\n")?
+        assert (try load_and_repair_sidecar(bad_sidecar, expected, sel, 1)).is_err()
+
+        // Resuming a multi-case run after case 1 completed reuses the exact persisted run_id for case 2!
+        let root = "${fragment.bench_memory.fixture.bench_dir()}/fixtures/kestrel"
+        let f = fragment.bench_memory.fixture.load(root, 0, 42)?
+        let c1 = case_of(f, "adv-01")?
+        let c2 = case_of(f, "rtn-01")?
+        let srv_state = make_mock_server_state(f)
+        srv_state.turn_effects.push(MockTurnEffect {
+            target_chat: "weekly-digest-chat-mock",
+            reply_text: c2.probes.gold_pass[0].clone(),
+            brain_to_update: .None,
+        })
+        mocked(move srv_state, { server, client => try second_case_resumed(server, client, f, c1, c2, dir) })?
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// A run that stopped after its first case.
+priv fn second_case_resumed(server: MockFragmentServer, client: fragment.bench_memory.client.FragmentClient, f: fragment.bench_memory.fixture.Fixture, c1: fragment.bench_memory.fixture.EvalCase, c2: fragment.bench_memory.fixture.EvalCase, dir: str) needs { task.All } fails { base.Oops } {
+    let seeded = make_mock_seed_state(server.base_url, f, "seed-multi-resume-1")
+    let keys = a_key()?
+
+    let persisted_run_id = "run-persisted-multi-42"
+    let multi_sidecar = paths.join(dir, "a/multi.jsonl")
+    let multi_header = fragment.bench_memory.report.StreamHeader {
+        kind: "header",
+        run_id: .Some(persisted_run_id.clone()),
+        seed_id: seeded.seed_id.clone(),
+        world_hash: seeded.world_hash.clone(),
+        cases_hash: f.cases_hash.clone(),
+        grader: test_grader_info(),
+        order_seed: .None,
+        trials: 1,
+        selected_cases: [c1.id.clone(), c2.id.clone()],
+    }
+    write_stream_header(multi_sidecar, multi_header)?
+    append_jsonl(multi_sidecar, dummy_rec(c1.id, 1, false))?
+
+    let rep = run_eval_cases(
+        client,
+        keys,
+        seeded,
+        f,
+        [c1.clone(), c2.clone()],
+        multi_sidecar,
+        true,
+        1,
+        .None,
+        true,
+        os.secs(10),
+        .None,
+        test_grader_info(),
+    )?
+    assert rep.cases.len() == 2
+    assert rep.cases[1].status == "scored"
+    assert rep.cases[1].grade.passed
+    let tasks_ids = server.state.with({ mut s => s.posted_msg_ids.get(spot("kestrel-agent-mock", "tasks")) }) ?? []
+    assert tasks_ids.len() == 1
+    assert tasks_ids[0].contains(persisted_run_id) // resumed case 2 msg_id '{}' must reuse persisted run_id '{}'
+}

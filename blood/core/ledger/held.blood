@@ -1,0 +1,113 @@
+/// `Memory` as the ledger's `Store`. The Rust passed a store to each of the
+/// ledger's functions; here the store is a service (a trait's functions may
+/// not reach a Durable Object's SQLite), and who holds a `Memory` lends it for
+/// the call: `s.grant(mut l, g, now)` is the Rust's `l.grant(&mut s, g, now)`.
+namespace fragment.core.ledger
+
+/// The store of the changes made inside: `m`'s.
+pub layer Held(m: std.sync.Shared<std.sync.Mutex<Memory>>): Store {
+    fn entry(reference: str) -> Option<Entry> { m.with_mutex({ mut s => Memory.entry(s, reference) }) }
+    fn put_entry(reference: str, entry: Entry) { m.with_mutex({ mut s => Memory.put_entry(mut s, reference, entry) }) }
+    fn batch(id: str) -> Option<BatchRecord> { m.with_mutex({ mut s => Memory.batch(s, id) }) }
+    fn put_batch(id: str, record: BatchRecord) { m.with_mutex({ mut s => Memory.put_batch(mut s, id, record) }) }
+    fn command(id: str) -> Option<CommandRecord> { m.with_mutex({ mut s => Memory.command(s, id) }) }
+    fn put_command(id: str, record: CommandRecord) { m.with_mutex({ mut s => Memory.put_command(mut s, id, record) }) }
+    fn spent(month: Month, fragment: str) -> i64 { m.with_mutex({ mut s => Memory.spent(s, month, fragment) }) }
+    fn add_spent(month: Month, fragment: str, micros: i64) { m.with_mutex({ mut s => Memory.add_spent(mut s, month, fragment, micros) }) }
+    fn spends(month: Month, limit: u64) -> Vec<(str, i64)> { m.with_mutex({ mut s => Memory.spends(s, month, limit) }) }
+    fn month_spent(month: Month) -> i64 { m.with_mutex({ mut s => Memory.month_spent(s, month) }) }
+    fn cap(fragment: str) -> Option<i64> { m.with_mutex({ mut s => Memory.cap(s, fragment) }) }
+    fn set_cap(fragment: str, micros: Option<i64>) { m.with_mutex({ mut s => Memory.set_cap(mut s, fragment, micros) }) }
+    fn prune(before_ms: i64, before_month: Month) -> u64 { m.with_mutex({ mut s => Memory.prune(mut s, before_ms, before_month) }) }
+}
+
+/// The store of a question, which changes nothing (the Rust's `&S`).
+pub layer Lent(s: Memory): Store {
+    fn entry(reference: str) -> Option<Entry> { Memory.entry(s, reference) }
+    fn put_entry(reference: str, entry: Entry) { base.broken("a question changes nothing") }
+    fn batch(id: str) -> Option<BatchRecord> { Memory.batch(s, id) }
+    fn put_batch(id: str, record: BatchRecord) { base.broken("a question changes nothing") }
+    fn command(id: str) -> Option<CommandRecord> { Memory.command(s, id) }
+    fn put_command(id: str, record: CommandRecord) { base.broken("a question changes nothing") }
+    fn spent(month: Month, fragment: str) -> i64 { Memory.spent(s, month, fragment) }
+    fn add_spent(month: Month, fragment: str, micros: i64) { base.broken("a question changes nothing") }
+    fn spends(month: Month, limit: u64) -> Vec<(str, i64)> { Memory.spends(s, month, limit) }
+    fn month_spent(month: Month) -> i64 { Memory.month_spent(s, month) }
+    fn cap(fragment: str) -> Option<i64> { Memory.cap(s, fragment) }
+    fn set_cap(fragment: str, micros: Option<i64>) { base.broken("a question changes nothing") }
+    fn prune(before_ms: i64, before_month: Month) -> u64 { base.broken("a question changes nothing") }
+}
+
+// The ledger's functions on this store.
+
+pub fn Memory.grant(mut me: Memory, mut l: Ledger, c: fragment.proto.ledger.GrantCredit, now_ms: i64) fails { Refused } {
+    let m = std.sync.Shared.new_mutex(std.mem.take(mut me))
+    let r = provide { Held(m) } { try l.grant(c, now_ms) }
+    me = m.with_mutex({ mut s => std.mem.take(mut s) })
+    std.sync.Shared.release_mutex(move m)
+    r?
+}
+
+pub fn Memory.set_plan(mut me: Memory, mut l: Ledger, c: fragment.proto.ledger.SetPlan, now_ms: i64) fails { Refused } {
+    let m = std.sync.Shared.new_mutex(std.mem.take(mut me))
+    let r = provide { Held(m) } { try l.set_plan(c, now_ms) }
+    me = m.with_mutex({ mut s => std.mem.take(mut s) })
+    std.sync.Shared.release_mutex(move m)
+    r?
+}
+
+pub fn Memory.set_seat(mut me: Memory, mut l: Ledger, c: fragment.proto.ledger.SetSeat, now_ms: i64) fails { Refused } {
+    let m = std.sync.Shared.new_mutex(std.mem.take(mut me))
+    let r = provide { Held(m) } { try l.set_seat(c, now_ms) }
+    me = m.with_mutex({ mut s => std.mem.take(mut s) })
+    std.sync.Shared.release_mutex(move m)
+    r?
+}
+
+pub fn Memory.set_overdraft(mut me: Memory, mut l: Ledger, c: fragment.proto.ledger.SetOverdraft, now_ms: i64) fails { Refused } {
+    let m = std.sync.Shared.new_mutex(std.mem.take(mut me))
+    let r = provide { Held(m) } { try l.set_overdraft(c, now_ms) }
+    me = m.with_mutex({ mut s => std.mem.take(mut s) })
+    std.sync.Shared.release_mutex(move m)
+    r?
+}
+
+pub fn Memory.set_budget(mut me: Memory, mut l: Ledger, c: fragment.proto.ledger.OrgBudget, now_ms: i64) fails { Refused } {
+    let m = std.sync.Shared.new_mutex(std.mem.take(mut me))
+    let r = provide { Held(m) } { try l.set_budget(c, now_ms) }
+    me = m.with_mutex({ mut s => std.mem.take(mut s) })
+    std.sync.Shared.release_mutex(move m)
+    r?
+}
+
+pub fn Memory.meter(mut me: Memory, mut l: Ledger, payer: fragment.core.ledger.org.Payer, batch: Meter, now_ms: i64, book: fragment.core.price.book.PriceBook) -> Metered fails { Refused } {
+    let m = std.sync.Shared.new_mutex(std.mem.take(mut me))
+    let r = provide { Held(m) } { try l.meter(payer, batch, now_ms, book) }
+    me = m.with_mutex({ mut s => std.mem.take(mut s) })
+    std.sync.Shared.release_mutex(move m)
+    r?
+}
+
+pub fn Memory.sweep(mut me: Memory, mut l: Ledger, now_ms: i64) -> Swept {
+    let m = std.sync.Shared.new_mutex(std.mem.take(mut me))
+    let r = provide { Held(m) } { l.sweep(now_ms) }
+    me = m.with_mutex({ mut s => std.mem.take(mut s) })
+    std.sync.Shared.release_mutex(move m)
+    r
+}
+
+pub fn Memory.fragment_open(me: Memory, l: Ledger, fragment: str, now_ms: i64) fails { Refused } {
+    provide { Lent(me) } { l.fragment_open(fragment, now_ms)? }
+}
+
+pub fn Memory.may_spend(me: Memory, l: Ledger, spend: Spend, fragment: Option<str>, by_owner: bool, now_ms: i64) fails { Refused } {
+    provide { Lent(me) } { l.may_spend(spend, fragment, by_owner, now_ms)? }
+}
+
+pub fn Memory.status(me: Memory, l: Ledger, now_ms: i64, book: fragment.core.price.book.PriceBook) -> fragment.proto.ledger.LedgerStatus {
+    provide { Lent(me) } { l.status(now_ms, book) }
+}
+
+pub fn Memory.org_status(me: Memory, l: Ledger, org: str, now_ms: i64, book: fragment.core.price.book.PriceBook) -> fragment.proto.ledger.OrgLedgerStatus fails { Refused } {
+    provide { Lent(me) } { l.org_status(org, now_ms, book)? }
+}

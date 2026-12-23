@@ -1,0 +1,537 @@
+/// A pattern read: the crate regex-syntax's grammar, with Unicode on.
+namespace fragment.formats.regex
+
+/// What may be asked about the place between two characters.
+@derive(Copy, Eq)
+enum Look { Start, End, LineStart, LineEnd, Edge, NotEdge, WordStart, WordEnd }
+
+@derive(Copy, Eq)
+enum Perl { Word, Digit, Space, Letter, Number }
+
+/// A set of characters: a tree over the parser's `sets`.
+enum Set {
+    Run(u32, u32),
+    Class(Perl, bool),
+    Any(Vec<u64>),
+    Not(u64),
+    Both(u64, u64),
+    Minus(u64, u64),
+    One(u64, u64),
+}
+
+/// A pattern's part, over the parser's `nodes`.
+enum Node {
+    Empty,
+    Char(u32),
+    Set(u64),
+    Look(Look),
+    Seq(Vec<u64>),
+    Or(Vec<u64>),
+    Group(u64, u64),
+    Repeat { node: u64, least: u64, most: Option<u64>, greedy: bool },
+}
+
+@derive(Copy)
+struct Flags { any_case: bool, lines: bool, dot_all: bool, swap_greed: bool, spaced: bool }
+
+/// How deep groups and sets may nest (regex-syntax's limit).
+priv const DEEPEST: u64 = 250
+
+struct Parser {
+    text: Vec<u32>,
+    at: u64,
+    depth: u64,
+    nodes: Vec<Node>,
+    sets: Vec<Set>,
+    /// Each group's name, the whole match (group 0) first.
+    names: Vec<Option<str>>,
+}
+
+priv fn refused(p: Parser, why: str) -> base.Oops { base.oops("regex parse error at character ${p.at}: $why") }
+
+priv fn Parser.more(p: Parser) -> bool { p.at < p.text.len() }
+
+priv fn Parser.sees(p: Parser, c: str) -> bool { p.more() && p.text[p.at] == c.byte(0).to_u32() }
+
+/// Whether these come next.
+priv fn Parser.next_are(p: Parser, s: str) -> bool {
+    let bytes = std.bytes.of_str(s)
+    if p.at + bytes.len() > p.text.len() { return false }
+    for i in 0..bytes.len() {
+        if p.text[p.at + i] != bytes[i].to_u32() { return false }
+    }
+    true
+}
+
+priv fn Parser.take(mut p: Parser, s: str) -> bool {
+    if !p.next_are(s) { return false }
+    p.at += s.len()
+    true
+}
+
+priv fn Parser.node(mut p: Parser, move n: Node) -> u64 {
+    p.nodes.push(n)
+    p.nodes.len() - 1
+}
+
+priv fn Parser.set(mut p: Parser, move s: Set) -> u64 {
+    p.sets.push(s)
+    p.sets.len() - 1
+}
+
+/// With `(?x)`, passes over white space and comments.
+priv fn Parser.skip(mut p: Parser, flags: Flags) {
+    if !flags.spaced { return }
+    while p.more() {
+        let c = p.text[p.at]
+        if within(SPACES, c) {
+            p.at += 1
+        } else if c == 35 {
+            while p.more() && p.text[p.at] != 10 { p.at += 1 }
+        } else {
+            return
+        }
+    }
+}
+
+fn parsed(pattern: str, flags: Flags) -> (Parser, u64) fails { base.Oops } {
+    let text: Vec<u32> = []
+    for c in pattern.chars() { text.push(c & 0x1fffff) }
+    let p = Parser { text, at: 0, depth: 0, nodes: [], sets: [], names: [.None] }
+    let top = p.either(flags)?
+    if p.more() { fail refused(p, "unopened group") }
+    (p, top)
+}
+
+/// Alternatives up to the group's end; flags said within hold until there.
+priv fn Parser.either(mut p: Parser, flags: Flags) -> u64 fails { base.Oops } {
+    p.depth += 1
+    if p.depth > DEEPEST { fail refused(p, "exceeded the maximum number of nested parentheses/brackets ($DEEPEST)") }
+    let flags = flags
+    let ways: Vec<u64> = []
+    let parts: Vec<u64> = []
+    loop {
+        p.skip(flags)
+        if !p.more() || p.sees(")") { break }
+        if p.take("|") {
+            ways.push(p.seq(move parts))
+            parts = []
+            continue
+        }
+        if p.sees("*") || p.sees("+") || p.sees("?") || p.sees("{") {
+            let .Some(last) = (try parts.pop()).ok() else { fail refused(p, "repetition operator missing expression") }
+            parts.push(p.repeated(last, flags)?)
+            continue
+        }
+        if p.next_are("(?") && !p.next_are("(?:") && !p.next_are("(?P<") && !p.next_are("(?<") {
+            let (then, own) = p.flags(flags)?
+            if own {
+                let inner = p.either(then)?
+                if !p.take(")") { fail refused(p, "unclosed group") }
+                parts.push(p.node(.Seq([inner])))
+            } else {
+                flags = then
+                parts.push(p.node(.Empty))
+            }
+            continue
+        }
+        parts.push(p.one(flags)?)
+    }
+    p.depth -= 1
+    let last = p.seq(move parts)
+    if ways.is_empty() { return last }
+    ways.push(last)
+    p.node(.Or(ways))
+}
+
+priv fn Parser.seq(mut p: Parser, move parts: Vec<u64>) -> u64 {
+    if parts.len() == 1 { return parts[0] }
+    if parts.is_empty() { return p.node(.Empty) }
+    p.node(.Seq(parts))
+}
+
+/// `(?ims-x)` (what is left of the group is read so) or `(?i:` (a group is,
+/// true).
+priv fn Parser.flags(mut p: Parser, was: Flags) -> (Flags, bool) fails { base.Oops } {
+    p.at += 2
+    let flags = was
+    let on = true
+    let said = 0u64
+    loop {
+        if !p.more() { fail refused(p, "expected flag but got end of regex") }
+        let c = p.text[p.at]
+        p.at += 1
+        match c {
+            0x29 => {
+                if said == 0 { fail refused(p, "repetition operator missing expression") }
+                return (flags, false)
+            }
+            0x3a => return (flags, true),
+            0x2d => {
+                if !on { fail refused(p, "flag negation operator repeated") }
+                on = false
+                if p.sees(")") || p.sees(":") { fail refused(p, "dangling flag negation operator") }
+            }
+            0x69 => flags.any_case = on,
+            0x6d => flags.lines = on,
+            0x73 => flags.dot_all = on,
+            0x55 => flags.swap_greed = on,
+            0x78 => flags.spaced = on,
+            0x75 => if !on { fail refused(p, "not ported: a pattern of bytes, (?-u)") },
+            _ => fail refused(p, "unrecognized flag"),
+        }
+        said += 1
+    }
+}
+
+/// `node` with the repetition that follows it.
+priv fn Parser.repeated(mut p: Parser, node: u64, flags: Flags) -> u64 fails { base.Oops } {
+    if p.nodes[node] is .Empty { fail refused(p, "repetition operator missing expression") }
+    let (least, most): (u64, Option<u64>) = if p.take("*") {
+        (0, .None)
+    } else if p.take("+") {
+        (1, .None)
+    } else if p.take("?") {
+        (0, .Some(1))
+    } else {
+        p.at += 1
+        p.skip(flags)
+        let least = p.number()?
+        p.skip(flags)
+        if p.take("}") {
+            (least, .Some(least))
+        } else if p.take(",") {
+            p.skip(flags)
+            if p.take("}") {
+                (least, .None)
+            } else {
+                let most = p.number()?
+                p.skip(flags)
+                if !p.take("}") { fail refused(p, "unclosed counted repetition") }
+                if least > most { fail refused(p, "invalid repetition count range, the start must be <= the end") }
+                (least, .Some(most))
+            }
+        } else {
+            fail refused(p, "unclosed counted repetition")
+        }
+    }
+    p.skip(flags)
+    let lazy = p.take("?")
+    p.node(.Repeat { node, least, most, greedy: lazy == flags.swap_greed })
+}
+
+priv fn Parser.number(mut p: Parser) -> u64 fails { base.Oops } {
+    while p.more() && within(SPACES, p.text[p.at]) { p.at += 1 }
+    let n = 0u64
+    let digits = 0u64
+    while p.more() && p.text[p.at] >= 0x30 && p.text[p.at] <= 0x39 {
+        n = n * 10 + (p.text[p.at] - 0x30).to_u64()
+        if n > 0xffff_ffff { fail refused(p, "decimal literal invalid") }
+        digits += 1
+        p.at += 1
+    }
+    while p.more() && within(SPACES, p.text[p.at]) { p.at += 1 }
+    if digits == 0 { fail refused(p, "repetition quantifier expects a valid decimal") }
+    // a pattern this long is past the crate's limit of size
+    if n > 100_000 { fail refused(p, "Compiled regex exceeds size limit") }
+    n
+}
+
+/// A group, a set, an escape or a character.
+priv fn Parser.one(mut p: Parser, flags: Flags) -> u64 fails { base.Oops } {
+    if p.sees("(") { return p.group(flags)? }
+    if p.sees("[") {
+        let set = p.bracket(flags)?
+        return p.node(.Set(set))
+    }
+    if p.sees("\\") {
+        return match p.escape()? {
+            .Char(c) => p.char(c, flags),
+            .Perl(perl, not) => {
+                let set = p.class(perl, not, flags)
+                p.node(.Set(set))
+            }
+            .Look(look) => p.node(.Look(look)),
+        }
+    }
+    let c = p.text[p.at]
+    p.at += 1
+    match c {
+        0x2e => {
+            if flags.dot_all {
+                let all = p.set(.Run(0, 0x10ffff))
+                p.node(.Set(all))
+            } else {
+                let line_end = p.set(.Run(10, 10))
+                let rest = p.set(.Not(line_end))
+                p.node(.Set(rest))
+            }
+        }
+        0x5e => p.node(.Look(if flags.lines { Look.LineStart } else { Look.Start })),
+        0x24 => p.node(.Look(if flags.lines { Look.LineEnd } else { Look.End })),
+        _ => p.char(c, flags),
+    }
+}
+
+priv fn Parser.char(mut p: Parser, c: u32, flags: Flags) -> u64 {
+    if !flags.any_case || folds(c).is_empty() { return p.node(.Char(c)) }
+    let set = p.run(c, c, flags)
+    p.node(.Set(set))
+}
+
+priv fn Parser.group(mut p: Parser, flags: Flags) -> u64 fails { base.Oops } {
+    if p.take("(?:") {
+        let inner = p.either(flags)?
+        if !p.take(")") { fail refused(p, "unclosed group") }
+        // a group of its own: what follows repeats all of it
+        return p.node(.Seq([inner]))
+    }
+    let name: Option<str> = .None
+    if p.take("(?P<") || p.take("(?<") {
+        let said: Vec<u32> = []
+        while p.more() && !p.sees(">") {
+            let c = p.text[p.at]
+            let first = said.is_empty()
+            let good = c == 0x5f || is_word(c) && !(first && within(DIGITS, c)) || !first && (c == 0x2e || c == 0x5b || c == 0x5d)
+            if !good { fail refused(p, "invalid capture group character") }
+            said.push(c)
+            p.at += 1
+        }
+        if !p.take(">") { fail refused(p, "unclosed capture group name") }
+        if said.is_empty() { fail refused(p, "empty capture group name") }
+        let text = seq.text(said.map({ c => std.text.Char(c) }))
+        if p.names.any({ n => n == .Some(text.clone()) }) { fail refused(p, "duplicate capture group name") }
+        name = .Some(text)
+    } else {
+        p.at += 1
+    }
+    let index = p.names.len()
+    p.names.push(name)
+    let inner = p.either(flags)?
+    if !p.take(")") { fail refused(p, "unclosed group") }
+    p.node(.Group(index, inner))
+}
+
+@derive(Copy)
+enum Escape { Char(u32), Perl(Perl, bool), Look(Look) }
+
+priv fn Parser.escape(mut p: Parser) -> Escape fails { base.Oops } {
+    p.at += 1
+    if !p.more() { fail refused(p, "incomplete escape sequence, reached end of pattern prematurely") }
+    let c = p.text[p.at]
+    p.at += 1
+    match c {
+        0x64 => .Perl(.Digit, false),
+        0x44 => .Perl(.Digit, true),
+        0x73 => .Perl(.Space, false),
+        0x53 => .Perl(.Space, true),
+        0x77 => .Perl(.Word, false),
+        0x57 => .Perl(.Word, true),
+        0x62 => {
+            if p.take("{start}") { return .Look(.WordStart) }
+            if p.take("{end}") { return .Look(.WordEnd) }
+            if p.next_are("{start-half}") || p.next_are("{end-half}") { fail refused(p, "not ported: a half of a word's edge") }
+            .Look(.Edge)
+        }
+        0x42 => .Look(.NotEdge),
+        0x3c => .Look(.WordStart),
+        0x3e => .Look(.WordEnd),
+        0x41 => .Look(.Start),
+        0x7a => .Look(.End),
+        0x6e => .Char(10),
+        0x74 => .Char(9),
+        0x72 => .Char(13),
+        0x66 => .Char(12),
+        0x76 => .Char(11),
+        0x61 => .Char(7),
+        0x78 => .Char(p.hex(2)?),
+        0x75 => .Char(p.hex(4)?),
+        0x55 => .Char(p.hex(8)?),
+        0x70 | 0x50 => {
+            for (name, perl) in [("L", Perl.Letter), ("N", Perl.Number)] {
+                if p.take(name) || p.take("{$name}") { return .Perl(perl, c == 0x50) }
+            }
+            fail refused(p, "not ported: this class of Unicode's, \\p")
+        }
+        _ => {
+            // any of ASCII's that is no letter or digit may be escaped
+            let letter = c >= 0x30 && c <= 0x39 || c >= 0x41 && c <= 0x5a || c >= 0x61 && c <= 0x7a
+            if c >= 0x80 || letter { fail refused(p, if c >= 0x30 && c <= 0x39 { "backreferences are not supported" } else { "unrecognized escape sequence" }) }
+            .Char(c)
+        }
+    }
+}
+
+priv fn hex_digit(c: u32) -> Option<u32> {
+    if c >= 0x30 && c <= 0x39 { return .Some(c - 0x30) }
+    if c >= 0x61 && c <= 0x66 { return .Some(c - 0x57) }
+    if c >= 0x41 && c <= 0x46 { return .Some(c - 0x37) }
+    .None
+}
+
+/// `\x41` with `digits` of them, or `\x{41}`.
+priv fn Parser.hex(mut p: Parser, digits: u64) -> u32 fails { base.Oops } {
+    let braced = p.take("{")
+    let n = 0u64
+    let seen = 0u64
+    while p.more() && (braced || seen < digits) {
+        if braced && p.sees("}") { break }
+        let d = hex_digit(p.text[p.at]) ?? fail refused(p, "invalid hexadecimal digit")
+        n = n * 16 + d.to_u64()
+        if n > 0x10ffff { fail refused(p, "hexadecimal literal is not a Unicode scalar value") }
+        seen += 1
+        p.at += 1
+    }
+    if braced && !p.take("}") { fail refused(p, "incomplete escape sequence, reached end of pattern prematurely") }
+    if seen == 0 { fail refused(p, "hexadecimal literal empty") }
+    if !braced && seen < digits { fail refused(p, "incomplete escape sequence, reached end of pattern prematurely") }
+    if n >= 0xd800 && n <= 0xdfff { fail refused(p, "hexadecimal literal is not a Unicode scalar value") }
+    n.to_u32()
+}
+
+/// The characters from `a` to `b`, with those of the same letters in another
+/// case where the flags ask.
+priv fn Parser.run(mut p: Parser, a: u32, b: u32, flags: Flags) -> u64 {
+    if !flags.any_case { return p.set(.Run(a, b)) }
+    let all: Vec<u64> = [p.set(.Run(a, b))]
+    let i = first_at_least(FOLDS, a)
+    while i < FOLDS.len() && (FOLDS[i] >> 20).to_u32() <= b {
+        let other = (FOLDS[i] & 0xfffff).to_u32()
+        if other < a || other > b { all.push(p.set(.Run(other, other))) }
+        i += 1
+    }
+    if all.len() == 1 { return all[0] }
+    p.set(.Any(all))
+}
+
+/// `\w`, `\p{L}` and the like, or what they leave out.
+priv fn Parser.class(mut p: Parser, perl: Perl, not: bool, flags: Flags) -> u64 {
+    if !(flags.any_case && perl is .Letter) { return p.set(.Class(perl, not)) }
+    // the one mark that a letter (iota) turns into in another case
+    let letters = p.set(.Class(perl, false))
+    let mark = p.set(.Run(0x345, 0x345))
+    let all = p.set(.Any([letters, mark]))
+    if not { p.set(.Not(all)) } else { all }
+}
+
+/// `[…]`.
+priv fn Parser.bracket(mut p: Parser, flags: Flags) -> u64 fails { base.Oops } {
+    p.depth += 1
+    if p.depth > DEEPEST { fail refused(p, "exceeded the maximum number of nested parentheses/brackets ($DEEPEST)") }
+    p.at += 1
+    p.skip(flags)
+    let not = p.take("^")
+    p.skip(flags)
+    let items: Vec<u64> = []
+    while p.take("-") {
+        items.push(p.run(0x2d, 0x2d, flags))
+        p.skip(flags)
+    }
+    if items.is_empty() && p.take("]") { items.push(p.run(0x5d, 0x5d, flags)) }
+    // what stands before the last `&&`, `--` or `~~`, and which it was
+    let before: Option<(u64, u8)> = .None
+    loop {
+        p.skip(flags)
+        if !p.more() { fail refused(p, "unclosed character class") }
+        if p.take("]") { break }
+        if p.next_are("&&") || p.next_are("--") || p.next_are("~~") {
+            let which = p.text[p.at].to_u8()
+            let right = p.set(.Any(items))
+            before = .Some((p.joined(before, right), which))
+            items = []
+            p.at += 2
+            continue
+        }
+        if p.sees("[") {
+            if p.posix(flags) is .Some(set) { items.push(set) } else { items.push(p.bracket(flags)?) }
+            continue
+        }
+        items.push(p.item(flags)?)
+    }
+    p.depth -= 1
+    let right = p.set(.Any(items))
+    let whole = p.joined(before, right)
+    if not { p.set(.Not(whole)) } else { whole }
+}
+
+priv fn Parser.joined(mut p: Parser, before: Option<(u64, u8)>, right: u64) -> u64 {
+    let .Some((left, which)) = before else { return right }
+    match which {
+        0x26 => p.set(.Both(left, right)),
+        0x2d => p.set(.Minus(left, right)),
+        _ => p.set(.One(left, right)),
+    }
+}
+
+/// A character, an escape, or a range of them.
+priv fn Parser.item(mut p: Parser, flags: Flags) -> u64 fails { base.Oops } {
+    let first = p.item_of()?
+    p.skip(flags)
+    let a = match first {
+        .Perl(perl, not) => {
+            if p.sees("-") && !p.next_are("-]") && !p.next_are("--") { fail refused(p, "invalid range boundary, must be a literal") }
+            return p.class(perl, not, flags)
+        }
+        .Char(c) => c,
+        .Look(_) => fail refused(p, "invalid escape sequence found in character class"),
+    }
+    if !p.sees("-") || p.dash_ends(flags) { return p.run(a, a, flags) }
+    p.at += 1
+    p.skip(flags)
+    if !p.more() { fail refused(p, "unclosed character class") }
+    let .Char(b) = p.item_of()? else { fail refused(p, "invalid range boundary, must be a literal") }
+    if a > b { fail refused(p, "invalid character class range, the start must be <= the end") }
+    p.run(a, b, flags)
+}
+
+/// Whether the dash here is one, and no range's: before `]` or a dash.
+priv fn Parser.dash_ends(p: Parser, flags: Flags) -> bool {
+    let i = p.at + 1
+    if flags.spaced {
+        while i < p.text.len() && within(SPACES, p.text[i]) { i += 1 }
+    }
+    i < p.text.len() && (p.text[i] == 0x5d || p.text[i] == 0x2d)
+}
+
+priv fn Parser.item_of(mut p: Parser) -> Escape fails { base.Oops } {
+    if p.sees("\\") { return p.escape()? }
+    p.at += 1
+    .Char(p.text[p.at - 1])
+}
+
+/// `[:alpha:]` and its like, or nothing read.
+priv fn Parser.posix(mut p: Parser, flags: Flags) -> Option<u64> {
+    let start = p.at
+    if !p.take("[:") { return .None }
+    let not = p.take("^")
+    let name = ""
+    while p.more() && !p.sees(":") && !p.sees("]") {
+        name.push(seq.text([std.text.Char(p.text[p.at])]))
+        p.at += 1
+    }
+    let runs: Vec<(u32, u32)> = match name {
+        "alnum" => [(0x30, 0x39), (0x41, 0x5a), (0x61, 0x7a)],
+        "alpha" => [(0x41, 0x5a), (0x61, 0x7a)],
+        "ascii" => [(0, 0x7f)],
+        "blank" => [(9, 9), (0x20, 0x20)],
+        "cntrl" => [(0, 0x1f), (0x7f, 0x7f)],
+        "digit" => [(0x30, 0x39)],
+        "graph" => [(0x21, 0x7e)],
+        "lower" => [(0x61, 0x7a)],
+        "print" => [(0x20, 0x7e)],
+        "punct" => [(0x21, 0x2f), (0x3a, 0x40), (0x5b, 0x60), (0x7b, 0x7e)],
+        "space" => [(9, 13), (0x20, 0x20)],
+        "upper" => [(0x41, 0x5a)],
+        "word" => [(0x30, 0x39), (0x41, 0x5a), (0x5f, 0x5f), (0x61, 0x7a)],
+        "xdigit" => [(0x30, 0x39), (0x41, 0x46), (0x61, 0x66)],
+        _ => [],
+    }
+    if runs.is_empty() || !p.take(":]") {
+        p.at = start
+        return .None
+    }
+    let all: Vec<u64> = []
+    for (a, b) in runs { all.push(p.run(a, b, flags)) }
+    let set = p.set(.Any(all))
+    .Some(if not { p.set(.Not(set)) } else { set })
+}

@@ -1,0 +1,331 @@
+///! OpenBao's state and config, and, in the tests tagged `tools`, the
+///! pinned OpenBao itself (fetched into target/tools):
+///! `FRAGMENT_DOCKER_TESTS=1 blood test devstack --tag tools`. How celld reads
+///! it, the node's secrets backend, is celld's to test (its secrets.rs).
+namespace fragment.devstack.openbao
+
+priv fn scratch(name: str) -> str needs { os.All } {
+    paths.join(os.temp_dir(), "fragment-openbao-$name-${fragment.devstack.random_hex(6)}")
+}
+
+priv fn mode(p: str) -> u32 needs { os.All } fails { os.Error } {
+    files.metadata(p)?.mode & 0o777
+}
+
+/// The secrets one test seeds: a store name, and a value.
+priv const SEEDED: [(str, str); 2] = [("fragment-host-secret", "hs-e2e-0123456789abcdef0123456789abcdef"), ("fragment-oidc-client-secret", "oidc-e2e-secret")]
+
+// Goal: a state directory is made once, its secrets owner-only and of the
+// shape OpenBao needs, and kept as they are by every later start; one made
+// loose, cut short, or gone with its data still there is refused, saying
+// which. Method: prepare twice, then spoil each in turn.
+test "prepare makes its secrets once and refuses them spoiled" {
+    provide { os.Host } {
+        let dir = scratch("prepare")
+        let layout = prepare(dir)?
+        assert mode(dir)? == 0o700
+        assert mode(layout.data())? == 0o700
+        let key = files.read(layout.seal_key())?
+        assert key.len() == SEAL_KEY_BYTES // the static seal's key is 32 raw bytes
+        for f in [layout.seal_key(), layout.admin_role_id(), layout.admin_secret_id()] {
+            assert mode(f)? == 0o600 // {}
+        }
+        let ids: Vec<str> = [files.read_to_string(layout.admin_role_id())?, files.read_to_string(layout.admin_secret_id())?]
+        assert ids.all({ id => id.len() == 64 && std.bytes.of_str(id).all({ b => std.text.is_ascii_hexdigit(b) }) }) // ids are 32 random bytes as hex
+        assert ids[0] != ids[1]
+
+        let again = prepare(dir)?
+        assert again == layout
+        assert files.read(layout.seal_key())? == key // the key is made once
+        assert files.read_to_string(layout.admin_secret_id())? == ids[1]
+
+        files.set_mode(layout.seal_key(), 0o640)?
+        let e = "${base.refusal((try prepare(dir)))}"
+        assert e.contains("seal.key") && e.contains("mode 640") // {e}
+        files.set_mode(layout.seal_key(), 0o600)?
+        files.write(layout.seal_key(), key[0..16])?
+        let e = "${base.refusal((try prepare(dir)))}"
+        assert e.contains("16 bytes") // {e}
+        files.remove_file(layout.seal_key())?
+        let e = "${base.refusal((try prepare(dir)))}"
+        assert e.contains("is gone") && e.contains("remove") // a seal key gone with its data still there: {e}
+        assert !files.exists(layout.seal_key()) // no new key is made over data it would not open
+        files.remove_dir_all(dir)?
+
+        let quoted = paths.join(os.temp_dir(), "fragment-openbao-\"q\"-${fragment.devstack.random_hex(4)}")
+        assert ((try prepare(quoted)) is .Err(.BadPath(_)))
+        assert !files.exists(quoted)
+    }
+}
+
+// Goal: the config listens on loopback alone, keeps its data in the state,
+// unseals with the key file by an id named from the key, and initialises
+// the mount, the two policies, the cell's role and the stack's AppRole, in
+// that order, reading the AppRole's ids from their files: no secret is in
+// the config itself. The cell's policy reads the mount and nothing else.
+test "the config unseals by its key file and holds no secret" {
+    provide { os.Host } {
+        let dir = scratch("config")
+        let layout = prepare(dir)?
+        let config = render_config(layout, 18_402, false)?
+        let key_id = "fragment-${fragment.devstack.node.sha256_hex(files.read(layout.seal_key())?)[..16]}"
+        for want in [
+            "address = \"127.0.0.1:18402\"",
+            "tls_disable = true",
+            "disable_clustering = true",
+            "storage \"pebbledb\" {\n  path = \"${layout.data()}\"",
+            "current_key_id = \"$key_id\"",
+            "current_key = \"file://${layout.seal_key()}\"",
+            "path = \"${layout.admin_secret_id()}\"",
+        ] {
+            assert config.contains(want) // {want} in:\n{config}
+        }
+        let rest = config.clone()
+        for r in ["\"mount\"", "\"cell-policy\"", "\"admin-policy\"", "\"cell-role\"", "\"approle\"", "\"admin-role\"", "\"admin-role-id\"", "\"admin-secret-id\""] {
+            // the requests in order: each after the one before
+            rest = base.must(base.split_once(rest, "request $r"), "request $r").1
+        }
+        for secret in [layout.admin_role_id(), layout.admin_secret_id()] {
+            assert !config.contains(base.trimmed(files.read_to_string(secret)?)) // no id is in the config
+        }
+        assert !config.contains("audit") // no audit log unless asked
+        assert render_config(layout, 18_402, true)?.contains("file_path = \"${layout.audit()}\"")
+        assert cell_policy() == "path \"fragment/data/*\" { capabilities = [\"read\"] }\n"
+        assert !admin_policy().contains("delete") && !admin_policy().contains("sys/") // the stack's policy deletes nothing and reaches no sys path
+        files.write(layout.seal_key(), filled(7, SEAL_KEY_BYTES))?
+        assert !render_config(layout, 18_402, false)?.contains(key_id) // a new key is a new id
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// `[b; n]`.
+priv fn filled(b: u8, n: u64) -> Vec<u8> {
+    [b for _ in 0..n]
+}
+
+/// A gzipped tarball of `entries`: path, whether it is a link, contents.
+priv fn pack(entries: [(str, bool, str)]) -> Vec<u8> fails { base.Oops } {
+    let tar = fragment.formats.tar.Builder.new()
+    for (path, link, content) in entries {
+        let header = fragment.formats.tar.Header.new_gnu()
+        header.set_entry_type(if link { .Symlink } else { .Regular })
+        header.set_size(content.len())
+        header.set_mode(0o755)
+        if link {
+            header.set_link_name("/bin/sh") catch { e => fail base.oops(e.says) }
+        }
+        header.set_cksum()
+        tar.append_data(mut header, path, std.bytes.of_str(content)) catch { e => fail base.oops(e.says) }
+    }
+    fragment.formats.flate.gz_encode(tar.finish(), 1)
+}
+
+// Goal: only the pinned tarball is installed, an intranet's copy
+// (`FRAGMENT_OPENBAO_TARBALL`) checked as a fetch is, and only its `bao`,
+// a regular file, comes out of one. Method: a tarball that is not the pin,
+// by path; tarballs whose `bao` is a link, or missing.
+test "only the pinned tarball and its bao are taken" {
+    provide { task.Host } {
+        let good = pack([("LICENSE", false, "MPL-2.0"), ("bao", false, "#!/bin/sh\necho not bao\n")])?
+        assert binary_from(good, "t.tar.gz")? == std.bytes.of_str("#!/bin/sh\necho not bao\n")
+        assert "${base.refusal((try binary_from(pack([("bao", true, "")])?, "t.tar.gz")))}".contains("not a regular file")
+        assert "${base.refusal((try binary_from(pack([("LICENSE", false, "x")])?, "t.tar.gz")))}".contains("holds no bao")
+
+        let tools = scratch("tools")
+        files.create_dir_all(tools)?
+        let copy = paths.join(tools, "intranet-copy.tar.gz")
+        files.write(copy, good)?
+        let e = base.refusal((try locate_from(tools, .Some(copy))))
+        assert (e is .HashMismatch { .. }) // {e}
+        let tarball = this_tarball()?
+        assert !files.exists(paths.join(tools, tarball.dir_name())) && !files.exists(paths.join(tools, ".partial-openbao")) // nothing of it is installed
+        files.remove_dir_all(tools)?
+    }
+}
+
+// Goal: a cached `bao` that is not the pinned bytes is refused before
+// anything runs it, `bao version` included (Codex round 1 on #1254: a
+// replaced cache executable ran as the developer, printed the pin's
+// version, and was launched as the secrets server), whether it is found
+// by `locate` or handed to `OpenBao::start`. Method: an impostor in the
+// pinned cache directory that writes a marker and prints what the pin
+// prints. Replay: refused again, the marker never written.
+test "a cached bao that is not the pinned bytes is refused unrun" {
+    provide { task.Host } {
+        let tools = scratch("impostor")
+        let tarball = this_tarball()?
+        let home = paths.join(tools, tarball.dir_name())
+        files.create_dir_all(home)?
+        let marker = paths.join(tools, "impostor-ran")
+        let impostor = paths.join(home, BINARY)
+        files.write_text(impostor, "#!/bin/sh\ntouch '$marker'\necho 'OpenBao v${fragment.devstack.openbao_release.OPENBAO_VERSION} (0000000000000000000000000000000000000000), built 2026-10-26T00:00:00Z'\n")?
+        files.set_mode(impostor, 0o755)?
+        for _ in 0..2u64 {
+            let e = "${base.refusal((try locate_from(tools, .None)))}"
+            assert e.contains(impostor) // it names the path: {e}
+            assert !files.exists(marker) // refused unrun: {e}
+        }
+        fragment.devstack.staged({ stack => refused_too(stack, impostor) })
+        assert !files.exists(marker) // start refuses it unrun too: {:?}
+        files.remove_dir_all(tools)?
+    }
+}
+
+/// `OpenBao.start` of a `bao` that is not the pin's.
+priv fn refused_too(stack: fragment.devstack.Stack, impostor: str) -> Result<(), base.Oops> needs { task.All } {
+    let dir = scratch("impostor-state")
+    match (try OpenBao.start(stack, impostor, Options { dir: dir.clone(), port: 0, audit: false })) {
+        .Ok((bao, _)) => {
+            bao.free()
+            return .Err(base.oops("start took an impostor"))
+        }
+        .Err(_) => {}
+    }
+    let _ = try files.remove_dir_all(dir)
+    .Ok(())
+}
+
+/// The pinned `bao`, installed on first use.
+priv fn pinned() -> str needs { task.All } {
+    match (try locate(paths.join(fragment.devstack.repo_root(), fragment.devstack.TOOLS_DIR))) {
+        .Ok(bin) => bin,
+        .Err(e) => base.broken("the pinned OpenBao: $e"),
+    }
+}
+
+/// The pinned OpenBao, started on a fresh state in `dir`.
+priv fn started(stack: fragment.devstack.Stack, dir: str, audit: bool) -> OpenBao needs { task.All } {
+    let bin = pinned()
+    let port = base.sure((try fragment.devstack.free_port()), "a free port")
+    match (try OpenBao.start(stack, bin, Options { dir: dir.clone(), port, audit })) {
+        .Ok((bao, _)) => move bao,
+        .Err(e) => base.broken("$e"),
+    }
+}
+
+priv fn holds(ok: bool, why: str) needs { os.All } {
+    fragment.devstack.holds(ok, why)
+}
+
+/// `bao.up()` works.
+priv fn is_up(mut bao: OpenBao, stack: fragment.devstack.Stack, why: str) needs { task.All } {
+    if (try bao.up(stack)) is .Err(e) {
+        base.broken<()>("$why: $e")
+    }
+}
+
+priv fn seeded(target: Target, values: [(str, str)]) -> Seeded needs { task.All } {
+    match (try target.seed(values)) {
+        .Ok(s) => s,
+        .Err(e) => base.broken("seeded: $e"),
+    }
+}
+
+// Goal: OpenBao initialises itself once, on its first start, and unseals
+// itself from its key file at every start after, unattended; a seeding
+// again writes nothing new; a key that does not open its data stops the
+// start, saying so. Method: start, seed, stop, start again, seed again;
+// then start with another key.
+@tag("tools")
+test "openbao initialises once and unseals itself at every start" {
+    provide { task.Host } {
+        fragment.devstack.asked()
+        fragment.devstack.staged({ stack => restarts(stack) })
+    }
+}
+
+priv fn restarts(stack: fragment.devstack.Stack) -> Result<(), base.Oops> needs { task.All } {
+    let dir = scratch("restarts")
+    let bao = started(stack, dir, false)
+    let target = bao.target()
+    holds(seeded(target, SEEDED) == Seeded { written: 2, kept: 0 }, "both are written")
+    let key = base.sure((try files.read(target.layout.seal_key())), "its key")
+    base.sure((try bao.down()), "down")
+    is_up(mut bao, stack, "started again: unsealed by its key file")
+    holds(seeded(target, SEEDED) == Seeded { written: 0, kept: 2 }, "a restart writes no new version")
+    holds(seeded(target, [("fragment-host-secret", "rotated")]) == Seeded { written: 1, kept: 0 }, "a new value is written")
+    base.sure((try bao.down()), "down")
+    is_up(mut bao, stack, "up")
+    holds(base.sure((try initialisations(target.layout)), "its log") == 1, "initialised on the first start alone")
+    holds(base.sure((try files.read(target.layout.seal_key())), "its key") == key, "the same key")
+    base.sure((try bao.down()), "down")
+
+    base.sure((try files.write(target.layout.seal_key(), filled(9, SEAL_KEY_BYTES))), "another key")
+    let e = match (try bao.up(stack)) {
+        .Ok(_) => "it started",
+        .Err(e) => "$e",
+    }
+    holds(e.contains("stays sealed") && e.contains("does not open"), e)
+    holds(!bao.running(), "not running")
+    base.sure((try files.write(target.layout.seal_key(), key)), "its own key")
+    is_up(mut bao, stack, "its own key opens it again")
+    bao.free()
+    base.sure((try files.remove_dir_all(dir)), "removed")
+    .Ok(())
+}
+
+/// `method path`'s status with the token `t`.
+priv fn status(target: Target, method: str, path: str, t: str) -> u16 needs { task.All } {
+    let body = if method == "POST" { Option.Some(js.obj([("data", js.obj([("value", js.text("x"))]))])) } else { Option<std.json.Value>.None }
+    match (try target.call(method, path, .Some(t.clone()), body, path)) {
+        .Ok((status, _)) => status,
+        .Err(e) => base.broken("$path: $e"),
+    }
+}
+
+// Goal: the cell's token reads the mount and nothing else: no write, no
+// other mount, no sys path; a second start keeps (renews) it; one that is
+// not OpenBao's any more is replaced, owner-only. The stack's own token
+// reaches no sys path either. The audit log counts the token's reads, and
+// keeps tokens and values HMAC'd. The node's secrets file names the token
+// by its path, never its value.
+@tag("tools")
+test "the cells token reads its mount and nothing else" {
+    provide { task.Host } {
+        fragment.devstack.asked()
+        fragment.devstack.staged({ stack => reads_alone(stack) })
+    }
+}
+
+priv fn cell_token(target: Target) -> str needs { task.All } {
+    match (try target.cell_token()) {
+        .Ok(t) => t,
+        .Err(e) => base.broken("the cell's token: $e"),
+    }
+}
+
+priv fn reads_alone(stack: fragment.devstack.Stack) -> Result<(), base.Oops> needs { task.All } {
+    let dir = scratch("policy")
+    let bao = started(stack, dir, true)
+    let target = bao.target()
+    let _ = seeded(target, SEEDED)
+    let token = cell_token(target)
+    holds(base.sure((try mode(target.layout.cell_token())), "its mode") == 0o600, "owner-only")
+    holds(cell_token(target) == token, "kept, renewed")
+    holds((try target.renew_cell_token()).ok() == .Some(true), "renewed")
+    holds(status(target, "GET", "fragment/data/fragment-host-secret", token) == 200, "it reads")
+    holds(status(target, "GET", "fragment/data/nothing-here", token) == 404, "a missing secret is a 404 to it")
+    holds(status(target, "POST", "fragment/data/fragment-host-secret", token) == 403, "it writes nothing")
+    holds(status(target, "POST", "fragment/data/new-one", token) == 403, "nothing new")
+    for refused in ["sys/mounts", "sys/policies/acl/fragment-admin", "cubbyhole/x", "fragment/metadata/fragment-host-secret", "auth/token/lookup-self"] {
+        holds(status(target, "GET", refused, token) == 403, refused)
+    }
+    let admin = base.sure((try target.admin_token()), "the stack's token")
+    holds(status(target, "GET", "sys/mounts", admin) == 403, "the stack's token reaches no sys path")
+    holds(status(target, "GET", "fragment/data/nothing-here", "s.not-a-token") == 403, "a wrong token is refused")
+    let audit = base.sure((try audited(bao.layout())), "its audit log")
+    holds(audit.cell_reads == 2, "the audit log holds the token's two reads of the mount: ${audit.cell_reads}")
+    let log = base.sure((try files.read_to_string(bao.layout().audit())), "its audit log")
+    holds(!log.contains(token) && !log.contains(SEEDED[0].1), "the audit log keeps tokens and values HMAC'd")
+    let node = std.json.encode(target.node_config())
+    holds(!node.contains(token) && node.contains(target.layout.cell_token()), "the node's file names the token by its path")
+
+    base.sure((try files.write_text(target.layout.cell_token(), "s.lapsed-or-forged")), "a forged token")
+    let new = cell_token(target)
+    holds(new != token, "a new token")
+    holds(status(target, "GET", "fragment/data/fragment-host-secret", new) == 200, "it reads")
+    holds(base.sure((try mode(target.layout.cell_token())), "its mode") == 0o600, "owner-only")
+    bao.free()
+    base.sure((try files.remove_dir_all(dir)), "removed")
+    .Ok(())
+}

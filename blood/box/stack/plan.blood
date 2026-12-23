@@ -1,0 +1,176 @@
+/// The box's deployment, from its config and its release: what the cell
+/// is bound to, and the door's config.
+namespace fragment.box.stack
+
+/// What the box binds and runs, every file it reads read: the deployment
+/// (`devstack::Fleet`) less where its secrets are kept, which OpenBao,
+/// started after, decides.
+pub struct Plan {
+    pub fleet: fragment.devstack.Fleet,
+    pub door: fragment.identity_door.config.Config,
+}
+
+
+/// The connections the box offers (FIN-883; docs/self-host/connections.md):
+/// the catalog of the rows its config names, each as the release ships it
+/// (`deploy/providers/<row>.jsonc`, devstack::rows) with the org's client's
+/// id in it, checked as the cell reads one; and each client's secret, read
+/// from its file. None and none: it offers none. Their tokens are kept in
+/// their people's Vaults (`FRAGMENT_CONNECTION_TOKENS=vault`), since the
+/// door has no Pipes. Answers its catalog's JSON (none: it offers none),
+/// and each row's client secret, by row.
+pub fn connections(config: fragment.box.config.Config, release: fragment.box.release.Release) -> (Option<str>, Vec<(str, str)>) needs { os.All } fails { base.Oops } {
+    if config.connections.is_empty() {
+        return (.None, [])
+    }
+    let references: Vec<std.json.Value> = config.connections.map({ c => c.reference() })
+    let rows = fragment.devstack.rows.resolved(references, release.dir) catch { e => fail base.within(e, "connections: release ${release.manifest.version} ships no such row") }
+    let offered: Vec<std.json.Value> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        if js.object(row).is_none() { fail base.oops("a row is an object") }
+        // its secret is bound by its name, never written into the catalog
+        let _ = js.drop(mut row, "key")
+        if js.word(row, "kind") != "connection" { fail base.oops("connections.${config.connections[i].row}: the row is no connection") }
+        offered.push(row)
+    }
+    let catalog = js.list(offered).encode()
+    let _ = fragment.core.catalog.Catalog.parse(catalog) catch { e => fail base.oops("connections: $e") }
+    let secrets: Vec<(str, str)> = []
+    for c in config.connections {
+        let secret = fragment.box.config.read_secret(c.secret_file) catch { e => fail base.within(e, "connections.${c.row}.client_secret_file") }
+        // OpenBao takes a value of this at most; an OAuth client's secret is far less
+        if secret.len() > fragment.devstack.openbao.VALUE_BYTES_MAX || secret.contains("\n") || secret.contains("\r") { fail base.oops("connections.${c.row}.client_secret_file: ${c.secret_file} holds no client secret (one line, at most ${fragment.devstack.openbao.VALUE_BYTES_MAX} bytes)") }
+        secrets.push((c.row.clone(), secret))
+    }
+    (.Some(catalog), secrets)
+}
+
+/// The box's deployment, from its config and release, its own secrets made
+/// on first use (`State::secret`).
+pub fn plan(config: fragment.box.config.Config, release: fragment.box.release.Release, state: State) -> Plan needs { os.All } fails { base.Oops } {
+    let vouched = fragment.identity_door.person.Vouched.new(config.vouched_domains) catch { e => fail base.oops("door.vouched_domains: $e") }
+    let provider = config.provider.read(vouched) catch { e => fail base.oops("door.provider: $e") }
+    let door_secret = state.secret("door-secret", { => fragment.devstack.random_hex(32) })?
+    let client_secret = state.secret("door-client-secret", { => fragment.devstack.random_hex(32) })?
+    let client = fragment.identity_door.config.Client.with_secret(DOOR_CLIENT, client_secret, ["${config.platform_url}/auth/callback"]) catch { e => fail base.oops("the door's client: $e") }
+    let door = fragment.identity_door.config.Config.new(config.door_listen(), config.door_url, std.bytes.of_str(door_secret), provider, vouched, [client]) catch { e => fail base.oops("door: $e") }
+    let code_key = store_key(config)?
+    let operator_hex = state.secret("operator-key", { => new_operator_key() })?
+    let operator = fragment.nip98.Keys.from_secret_hex(base.trim(operator_hex)) ?? fail base.oops("${state.operator_key()} holds an operator key (64 hex)")
+    let operators = seq.joined([fragment.core.npub.encode(operator.pubkey_hex())], config.operators)
+    let model_keys: Vec<fragment.devstack.ModelKey> = []
+    for k in config.model_keys {
+        let value = fragment.box.config.read_secret(k.file) catch { e => fail base.within(e, "model_keys.${k.name}") }
+        model_keys.push(fragment.devstack.ModelKey { slot: k.slot.clone(), name: k.name.clone(), value })
+    }
+    let (providers, connection_secret_values) = connections(config, release)?
+    let fleet = fragment.devstack.Fleet {
+        host_secret: state.secret("host-secret", { => fragment.devstack.random_hex(32) })?,
+        codestorage_org: config.codestore.org.clone(),
+        codestorage_key_pem: code_key,
+        codestorage_url: config.codestore.url.clone(),
+        host_suffix: config.fragments.clone(),
+        host_label_suffix: .None,
+        poll_interval_s: POLL_INTERVAL_S,
+        // never on a box: apps' jobs reach public addresses only
+        egress_local: false,
+        job_retry_delay_s: JOB_RETRY_DELAY_S,
+        upload_max_bytes: .None,
+        // the AI binding (celld's refuses each call): every slot the config
+        // names runs on its own endpoint
+        ai_url: .None,
+        ai_gateway: .None,
+        models: .Some(config.models.clone()),
+        model_keys,
+        // the Email binding: celld has no mailer, so a send fails
+        mail_url: .None,
+        mail_from: .None,
+        default_plan: .Some(DEFAULT_PLAN.clone()),
+        // its client pays each model provider directly: a person's credit
+        // is spent at the provider's price, with no hosted fee or margin
+        prices: fragment.core.price.book.Prices.List,
+        // its fragments shared as each owner sets them (a private home's
+        // shares nothing beyond its members: xtask's home render)
+        shareable: fragment.core.permit.Shareable.AsSet,
+        delivery_retry_s: .None,
+        workos: .Some(fragment.devstack.WorkOsVars { client_id: DOOR_CLIENT.clone(), api_key: client_secret, api_url: .Some(config.door_url.clone()) }),
+        stripe: .None,
+        observability: .None,
+        private_homes: .None,
+        platform_url: config.platform_url.clone(),
+        deploy_id: .Some(release.manifest.version.clone()),
+        // the CLI release it was packed with: its `/cli/` install's
+        cli_version: release.manifest.cli.clone(),
+        operators: .Some(std.text.join(operators, ",")),
+        allowed_emails: .None,
+        migrations: .None,
+        signins_pending_max: .None,
+        cli_begins_per_ip_minute: .None,
+        test_secret: .None,
+        computer_image: .Some(COMPUTER_IMAGE.clone()),
+        images: [(COMPUTER_IMAGE.clone(), computer_image(release, config)?)],
+        // SimpleX doors, one always-on `lite` VM (256 MiB of the engine's
+        // budget) per person who links SimpleX, on its release's image
+        door_image: door_image(release),
+        computer_snapshots: false,
+        computers: true,
+        doors: release.manifest.door_image.is_some(),
+        computer_internet: true,
+        door_internet: true,
+        // the krun engine answers each intercepted name itself, at an
+        // address of its own: nothing to pin (docs/computers.md, "The
+        // platform's names")
+        computer_pin: .None,
+        computer_unsaved_max_ms: .None,
+        computer_disks: .None,
+        // the connections its config names, their tokens in their people's
+        // Vaults: the door has no Pipes
+        providers,
+        operator_key_values: [],
+        connection_secret_values,
+        connection_tokens: .Some("vault"),
+        swap_upstream: .None,
+        // the messengers its config allows (Slack only with the public
+        // inbox, its events' one way in), checked as it was read
+        connectors: .Some(fragment.devstack.celld.connectors(config.messengers)),
+        inbox_url: match config.public_inbox { .Some(p) => .Some(p.url.clone()), .None => .None },
+        embedded_by: .None,
+        home_of: .None,
+        // set once OpenBao runs (`run`)
+        secrets: fragment.devstack.Secrets.Vars,
+    }
+    Plan { fleet, door }
+}
+
+/// The key of the box's own operator, made at its first start.
+priv fn new_operator_key() -> str needs { os.All } {
+    base.sure((try fragment.nip98.Keys.generate()), "the OS's random bytes").secret_hex()
+}
+
+/// The code store's org key, read from its file and checked as the cell
+/// signs with it: a P-256 key in PKCS#8 PEM.
+priv fn store_key(config: fragment.box.config.Config) -> str needs { os.All } fails { base.Oops } {
+    let pem = fragment.box.config.read_secret(config.codestore.key_file) catch { e => fail base.within(e, "codestore.key_file") }
+    let _ = fragment.core.codestorage.OrgKey.from_pem(pem) catch { e => fail base.oops("codestore.key_file ${config.codestore.key_file}: $e") }
+    pem
+}
+
+/// Whether the code store at `url` answers: its repos' list, asked with no
+/// token, which a store refuses (401) once it serves. Any HTTP answer will
+/// do; no answer at all is the store missing or down.
+priv fn store_answers(url: str) needs { task.All } fails { base.Oops } {
+    let client = http.Client.new(http.Options { limit_ns: .Some(10_000_000_000) })
+    let got = try client.send(http.ask("GET", "$url/api/repos"))
+    match move got {
+        .Ok(answer) => {
+            answer.free()
+            client.free()
+        }
+        .Err(e) => {
+            client.free()
+            let because = if e.cause.is_empty() { "$e" } else { "$e: ${e.cause}" }
+            fail base.within(base.oops(because), "codestore.url $url does not answer: start the code store (install.md Step 6), or name the one that runs")
+        }
+    }
+}

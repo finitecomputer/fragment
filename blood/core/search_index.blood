@@ -1,0 +1,359 @@
+/// A fragment's search index, its arithmetic: how a vector is held, how
+/// each leg scores, and how the legs fuse. The cell's `SearchIndex` object
+/// (cell/src/search_index.rs, one per fragment life) holds the rows; this
+/// decides what they mean, the same in every index.
+///
+/// **A vector** is held as `fragment_proto::search::SCHEME` names it: the
+/// unit vector's components as int8 at the one scale `SCALE` (127/0.25:
+/// on BGE-M3's vectors, 0.012% of components clip), and their sign bits
+/// (`code`). Every index's int8 dot product over `SCALE`² is the same
+/// estimate of a cosine, so hits compare across fragments of one space.
+///
+/// **The meaning leg** reads every chunk's sign bits against the float
+/// question (`Table`: a byte's eight components' signed sum, looked up),
+/// keeps the best `candidates`, and reranks those by int8 (`dot`). On
+/// public BGE-M3 vectors (FIN-310, 300 questions over 2,184 chunks), the
+/// sign pass over the best 2.3% then int8 kept 0.967 of exact float's top
+/// 10, over 4.6% 0.980; int8 over every chunk, 0.981.
+///
+/// **Fusion** is reciprocal rank (k = `RRF_K`) of each leg's sections,
+/// each ranked by its best chunk, as the LanceDB service fused them.
+namespace fragment.core.search_index
+
+/// int8 per unit of a unit vector's component: 127 at 0.25.
+pub const SCALE: f32 = 508.0
+/// Reciprocal rank fusion's k.
+pub const RRF_K: f64 = 60.0
+/// The chunks each leg brings to the fusion.
+pub const DEPTH: u64 = 100
+/// The share of an index's chunks (percent) the sign pass hands to int8,
+/// at least `DEPTH`: the exact hits fall within a share of the corpus,
+/// not at a fixed rank (p99 2.8%, FIN-310).
+pub const CANDIDATES_PERCENT: u64 = 3
+/// A hit's snippet, at most, in bytes.
+pub const SNIPPET_MAX_BYTES: u64 = 300
+/// The question's distinct words the words leg asks for, at most.
+pub const WORDS_MAX: u64 = 32
+
+/// A vector as an index holds it.
+@derive(Eq)
+pub struct Held {
+    /// Component `i`'s sign (1: positive) at bit `i % 8` of byte `i / 8`.
+    pub code: Vec<u8>,
+    pub q: Vec<i8>,
+}
+
+/// The bytes of a `dims`-component vector's sign code.
+pub fn code_bytes(dims: u64) -> u64 {
+    nums.div_ceil(dims, 8)
+}
+
+/// `v` scaled to length 1, or none: a zero or non-finite vector has no
+/// direction.
+pub fn unit(v: [f32]) -> Option<Vec<f32>> {
+    let norm = seq.map(v, { x => x.to_f64() * x.to_f64() }).fold(0.0, { sum, x => sum + x }).sqrt()
+    if !norm.is_finite() || norm == 0.0 || v.any({ x => !x.is_finite() }) {
+        return .None
+    }
+    .Some(seq.map(v, { x => (x.to_f64() / norm).to_f32() }))
+}
+
+/// `v` held: made a unit vector first, so a model that returns another
+/// length is held alike. None for a vector with no direction.
+pub fn hold(v: [f32]) -> Option<Held> {
+    let u = unit(v)?
+    let q = u.map({ x => (x * SCALE).round().clamp(-127.0, 127.0).to_i8() })
+    let code = Vec.zeroed_u8(code_bytes(u.len()))
+    for i in 0..u.len() { let x = u[i];
+        if x > 0.0 {
+            code[i / 8] |= 1u8 << (i % 8).to_u8()
+        }
+    }
+    .Some(Held { code, q })
+}
+
+/// The int8 dot product of two held vectors: Wasm SIMD's, sixteen
+/// components a step, where the cell is built for it (`simd128`:
+/// xtask/src/build.rs), else `dot_scalar`'s. The two agree exactly (an
+/// i8·i8 product and its sums fit i32 at any dimensions a slot names).
+pub fn dot(a: [i8], b: [i8]) -> i32 {
+    assert a.len() == b.len() // held vectors of one space
+    let whole = a.len() / 16 * 16
+    let acc = std.simd.i32x4.splat(0)
+    let at = 0u64
+    while at < whole {
+        // sixteen products, summed in fours into the lanes
+        acc = std.simd.i8x16.sdot(acc, std.simd.i8x16.load_slice(a, at), std.simd.i8x16.load_slice(b, at))
+        at += 16
+    }
+    let lanes = std.simd.i32x4.to_array(acc)
+    lanes[0] + lanes[1] + lanes[2] + lanes[3] + dot_scalar(a[whole..], b[whole..])
+}
+
+/// `dot`, one component at a time: the reference SIMD's is checked against
+/// (the index's test lever, in the Wasm itself).
+pub fn dot_scalar(a: [i8], b: [i8]) -> i32 {
+    let sum = 0i32
+    for i in 0..std.num.min(a.len(), b.len()) { sum += a[i].to_i32() * b[i].to_i32() }
+    sum
+}
+
+/// Whether `dot` agrees with `dot_scalar` on a pseudo-random pair of each
+/// length from 0 to 1040, every one (a slot's 1024, its tails, and a
+/// step past): what the index's test lever answers, run in the very Wasm
+/// a deploy ships.
+pub fn dot_agrees() -> bool {
+    let s: u64 = 0x2545_f491_4f6c_dd1d
+    for len in 0..=1040u64 {
+        let (a, b): (Vec<i8>, Vec<i8>) = ([], [])
+        for _ in 0..len {
+            a.push(next(mut s))
+            b.push(next(mut s))
+        }
+        if dot(a, b) != dot_scalar(a, b) {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn next(mut s: u64) -> i8 {
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    (s >> 32).to_i8()
+}
+
+/// An int8 dot product as the cosine it estimates.
+pub fn cosine(dot: i32) -> f64 {
+    dot.to_f64() / (SCALE * SCALE).to_f64()
+}
+
+/// The float question against sign codes: for each byte of a code, each of
+/// its 256 values' signed sum of the question's eight components there
+/// (`+x` where the bit is set, `-x` where not), so a code's score is one
+/// lookup a byte.
+pub struct Table { pub v0: Vec<[f32; 256]> }
+
+pub fn Table.of(question: [f32]) -> Table {
+    let out = Vec.with_capacity(code_bytes(question.len()))
+    for part in seq.chunks(question, 8) {
+        let t = [0f32; 256]
+        t[0] = -part.fold(0.0, { sum, x => sum + x })
+        for v in 1..256u64 {
+            // `v` is `v` without its lowest set bit, plus that bit
+            let low = v.trailing_zeros()
+            t[v] = t[v & (v - 1)] + part.get_view(low).map_or(0.0, { move x => 2.0 * x })
+        }
+        out.push(t)
+    }
+    Table { v0: out }
+}
+
+/// The bytes of a code this table reads.
+pub fn Table.bytes(me: Table) -> u64 {
+    me.v0.len()
+}
+
+pub fn Table.score(me: Table, code: [u8]) -> f32 {
+    assert code.len() == me.v0.len() // a code of the question's space
+    let sum = 0.0f32
+    for i in 0..code.len() { sum += me.v0[i][code[i].to_u64()] }
+    sum
+}
+
+/// A fence, at most: what JavaScript holds exactly, and SQLite's integer.
+pub const FENCE_MAX: u64 = (1 << 53) - 1
+
+/// Whether a write or delete sent at fence `asked` is taken, the source's
+/// stored fence `stored` (none: none taken yet). Only a lower one is
+/// refused: the same batch's retry, at its own fence, is taken again.
+pub fn admits(stored: Option<u64>, asked: u64) -> bool {
+    assert asked <= FENCE_MAX // a fence is checked against FENCE_MAX before it is compared
+    !(stored is .Some(s) && !(asked >= s))
+}
+
+/// Whether an index holding `held` chunks takes a source's write of `new`
+/// chunks that replaces `replaced` of them, holding at most `max`: a
+/// source written again counts once, so one at capacity is replaced.
+pub fn fits(held: u64, replaced: u64, new: u64, max: u64) -> bool {
+    ((try held.saturating_sub(replaced).checked_add(new)) is .Ok(n) && n <= max)
+}
+
+/// How many of `n` chunks the sign pass hands to int8.
+pub fn candidates(n: u64) -> u64 {
+    std.num.min(std.num.max((n * CANDIDATES_PERCENT / 100), DEPTH), n)
+}
+
+/// The `k` best of `scored`, best first; ties by the lower index.
+pub fn best<T: Copy + Ord>(move scored: Vec<(T, f32)>, k: u64) -> Vec<(T, f32)> {
+    // sorted whole: std has no select_nth_unstable
+    scored.sort_unstable_by({ a, b => nums.total_cmp(b.1.to_f64(), a.1.to_f64()).then_with({ => a.0.cmp(b.0) }) })
+    scored.truncate(k)
+    scored
+}
+
+/// A vector sent as base64 of little-endian float32s, exactly `dims` of
+/// them, every one finite.
+pub fn vector_of(b64: str, dims: u32) -> Vec<f32> fails { base.Oops } {
+    let bytes = base64.decode(b64) catch { e => fail base.oops("a vector is base64: $e") }
+    if bytes.len() != dims.to_u64() * 4 {
+        fail base.oops("a vector is $dims float32s, not ${bytes.len()} bytes")
+    }
+    let v: Vec<f32> = seq.chunks(bytes, 4).map({ b => std.f32.from_bits(nums.from_be([b[3], b[2], b[1], b[0]]).to_u32()) })
+    if v.any({ x => !x.is_finite() }) {
+        fail base.oops("a vector's components are finite")
+    }
+    v
+}
+
+/// The question's words, as the words leg asks for them: its runs of
+/// alphanumerics, lower-cased, each once, in order, at most `WORDS_MAX`.
+pub fn words_of(q: str) -> Vec<str> {
+    let words: Vec<str> = []
+    for w in base.split_where(q, { c => !std.text.is_alphanumeric(c) }).filter({ w => !w.is_empty() }) {
+        let w = base.lower(w)
+        if !words.contains(w) {
+            words.push(w)
+        }
+        if words.len() == WORDS_MAX {
+            break
+        }
+    }
+    words
+}
+
+/// One word as FTS5 asks for it alone: quoted. Alphanumerics alone
+/// (`words_of`), so nothing to escape inside the quotes.
+pub fn phrase(word: str) -> str {
+    "\"$word\""
+}
+
+/// `words` as FTS5 asks for any of them.
+pub fn any_of(words: [str]) -> str {
+    std.text.join(seq.map(words, { w => phrase(w) }), " OR ")
+}
+
+/// The question's words as FTS5 asks for them: any of them (`words_of`);
+/// none, no words leg.
+pub fn match_of(q: str) -> Option<str> {
+    let words = words_of(q)
+    (if (!words.is_empty()) { .Some(any_of(words)) } else { .None })
+}
+
+/// A line's label, its first word or two and a colon ("Agent: "), at most
+/// this long: kept when a snippet starts inside its line, so a cut line still
+/// says whose words it holds (FIN-365: a Session Archive's "Agent: …").
+pub const LABEL_MAX_BYTES: u64 = 24
+
+/// `line`'s label, when it begins with one: letters (and spaces between
+/// them) then ": ", within `LABEL_MAX_BYTES`.
+pub fn label_of(line: str) -> Option<str> {
+    let head = 0u64
+    for (i, c) in line.char_indices() {
+        if i >= LABEL_MAX_BYTES { break }
+        head = i + std.text.from_scalar(c).len()
+    }
+    let colon = (try line[..head].find(": ")).ok()?
+    let name = line[..colon]
+    let worded = !name.is_empty() && base.every_char(base.first_chars(name, 1), { c => std.text.is_alphabetic(c) }) && base.every_char(name, { c => std.text.is_alphabetic(c) || c == std.text.Char(' ') })
+    (if (worded && colon + 2 <= LABEL_MAX_BYTES) { .Some(line[..colon + 2].clone()) } else { .None })
+}
+
+/// At most `SNIPPET_MAX_BYTES` of `body`, around the first of the
+/// question's words it holds (else its start), cut at characters; begun
+/// inside a line with a label, that label first (`label_of`).
+pub fn snippet(body: str, q: str) -> str {
+    let lower = base.lower(body)
+    let at = (seq.least(seq.filter_map(base.split_where(q, { c => !std.text.is_alphanumeric(c) })
+        .filter({ w => seq.chars(w).len() >= 2 }), { w => (try lower.find(base.lower(w))).ok() }))
+        // lower-casing may move a byte offset: one off a boundary starts over
+        .filter({ i => i < body.len() && body.is_char_boundary(i) }) ?? 0)
+    let start = at.saturating_sub(SNIPPET_MAX_BYTES / 3)
+    while !body.is_char_boundary(start) {
+        start -= 1
+    }
+    // the line it starts in, and that line's label: begun inside the label,
+    // it starts at the line; past it, the label leads
+    let line = (try body[..start].rfind("\n")).ok().map_or(0, { move i => i + 1 })
+    let label: Option<str> = if start > line { label_of(body[line..]) } else { .None }
+    if (label is .Some(l) && start < line + l.len()) {
+        start = line
+        label = .None
+    }
+    let budget = SNIPPET_MAX_BYTES - label.clone().map_or(0, { move l => l.len() })
+    let end = std.num.min((start + budget), body.len())
+    while !body.is_char_boundary(end) {
+        end -= 1
+    }
+    let s = ""
+    if label is .Some(l) {
+        s.push(l)
+    }
+    if start > 0 {
+        s.push("…")
+    }
+    s.push(base.trimmed(body[start..end]))
+    if end < body.len() {
+        s.push("…")
+    }
+    s
+}
+
+/// One chunk a leg found: its section, itself, and its score there (BM25,
+/// higher better; or a cosine).
+@derive(Copy, Eq)
+pub struct Found {
+    pub section: i64,
+    pub chunk: i64,
+    pub score: f64,
+}
+
+/// A section's place in one leg: its rank there (from 1) and its best
+/// chunk's score.
+@derive(Copy, Eq)
+pub struct Place {
+    pub rank: u64,
+    pub score: f64,
+}
+
+/// A section fused: its score, its place in each leg that found it, and
+/// the chunk it is shown by (the words leg's best when the words matched).
+@derive(Eq)
+pub struct Fused {
+    pub section: i64,
+    pub chunk: i64,
+    pub score: f64,
+    pub lexical: Option<Place>,
+    pub semantic: Option<Place>,
+}
+
+/// Each leg's sections, best chunk first (`lexical` and `semantic` best
+/// first), fused by reciprocal rank: the best `limit`, ties by section.
+pub fn fuse(lexical: [Found], semantic: [Found], limit: u64) -> Vec<Fused> {
+    let by = sorted.Map.new<i64, Fused>()
+    for (leg, found) in [(0u64, lexical), (1u64, semantic)] {
+        let rank = 0u64
+        for f in found {
+            let e = by.get(f.section) ?? Fused { section: f.section, chunk: f.chunk, score: 0.0, lexical: .None, semantic: .None }
+            if (if leg == 0 { e.lexical.is_some() } else { e.semantic.is_some() }) {
+                continue // a later chunk of a section this leg ranked
+            }
+            rank += 1
+            let place = Place { rank, score: f.score }
+            if leg == 0 {
+                e.lexical = .Some(place)
+            } else {
+                e.semantic = .Some(place)
+            }
+            e.score += 1.0 / (RRF_K + rank.to_f64())
+            by.insert(f.section, e)
+        }
+    }
+    let all: Vec<Fused> = by.values()
+    all.sort_unstable_by({ a, b => nums.total_cmp(b.score, a.score).then_with({ => a.section.cmp(b.section) }) })
+    all.truncate(limit)
+    all
+}
+

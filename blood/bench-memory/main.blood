@@ -1,0 +1,286 @@
+/// `memory-eval`: Agent-agnostic end-to-end memory evaluation CLI for Fragment (FIN-1082).
+namespace fragment.bench_memory
+
+pub fn main() needs { std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    provide { task.Host } {
+        os.exit(whole(args))
+    }
+}
+
+/// The program, less its end: the status it ends with.
+pub fn whole(line: [str]) -> u8 needs { task.All } {
+    let read = try Cli.read("memory-eval", line)
+    let done = match read {
+        .Ok(cli) => try run(cli),
+        .Err(stop) => {
+            if stop.fault {
+                let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(clap.plain(stop.text)))
+                return 2
+            }
+            fragment.bench_memory.report.say_part(clap.plain(stop.text))
+            return 0
+        }
+    }
+    if done is .Err(e) {
+        fragment.bench_memory.report.say_err("Error: ${e.says}")
+        return 1
+    }
+    0
+}
+
+/// `serde_json::from_str` of the file at `path`.
+priv fn read_from<T: std.Json>(path: str) -> T needs { os.All } fails { base.Oops } {
+    let text = files.read_to_string(path) catch { e => fail base.within(e.says, "reading $path") }
+    js.decode<T>(text) catch { e => fail base.oops(js.says(e)) }
+}
+
+/// The folder `path` is in, made if it names one.
+priv fn under(path: str) needs { os.All } fails { base.Oops } {
+    if paths.parent(path) is .Some(parent) && !parent.is_empty() {
+        files.create_dir_all(parent) catch { e => fail base.oops(e.says) }
+    }
+}
+
+priv fn saved_to(path: str, bytes: [u8]) needs { os.All } fails { base.Oops } {
+    files.write(path, bytes) catch { e => fail base.oops(e.says) }
+}
+
+/// `--judge-url` and its key, if they were given.
+priv fn judge_of(judge_url: Option<str>, judge_model: str, judge_key_file: Option<str>) -> Option<fragment.bench_memory.grade.JudgeConfig> needs { os.All } fails { base.Oops } {
+    let url = judge_url.clone() ?? return .None
+    let api_key = match judge_key_file {
+        .Some(p) => base.trim(files.read_to_string(p) catch { e => fail base.oops(e.says) }),
+        .None => "",
+    }
+    .Some(fragment.bench_memory.grade.JudgeConfig { url, model: judge_model.clone(), api_key })
+}
+
+priv fn grader_of(judge: Option<fragment.bench_memory.grade.JudgeConfig>) -> fragment.bench_memory.report.GraderInfo {
+    fragment.bench_memory.report.GraderInfo {
+        mode: if judge.is_some() { "deterministic+judge" } else { "deterministic" },
+        impl_fingerprint: .Some(fragment.bench_memory.grade.grader_impl_fingerprint()),
+        judge_url: judge.clone().map({ move j => j.url }),
+        judge_model: judge.clone().map({ move j => j.model }),
+    }
+}
+
+pub fn run(cli: Cli) needs { task.All } fails { base.Oops } {
+    match cli.cmd {
+        .Validate { fixture: path, scale, noise_seed } => cmd_validate(path, scale, noise_seed)?,
+        .Seed {
+            base_url,
+            fixture: path,
+            scale,
+            noise_seed,
+            state,
+            stack_repo,
+            key_file,
+            board_key_file,
+            single_principal,
+            agent,
+            agent_identity,
+            tier,
+            runtime,
+            model,
+            seed_mode,
+            ablate,
+            allow_stub,
+        } => {
+            let f = fragment.bench_memory.fixture.load(resolve_fixture(path), scale, noise_seed)?
+            let existing: Option<(str, str)> = if agent is .Some(a) && agent_identity is .Some(i) {
+                if !key_file.is_some() { fail base.oops("--agent requires --key-file") }
+                .Some((a.clone(), i.clone()))
+            } else if agent.is_none() && agent_identity.is_none() {
+                .None
+            } else {
+                fail base.oops("--agent and --agent-identity must be passed together")
+            }
+            let stack_dir = stack_repo.clone() ?? fragment.bench_memory.fixture.bench_dir()
+            let stack_ver = fragment.bench_memory.report.GitVersion.detect(stack_dir)
+            let parent = paths.parent(state) ?? ""
+            let gen_key_dir = if parent.is_empty() { "." } else { parent }
+
+            let client = fragment.bench_memory.client.FragmentClient.new(base_url)
+            let made = try fragment.bench_memory.client.seed_fixture(
+                client,
+                f,
+                fragment.bench_memory.client.SeedOptions {
+                    owner_key_file: key_file.clone(),
+                    board_key_file: board_key_file.clone(),
+                    single_principal,
+                    generated_key_dir: gen_key_dir,
+                    existing_agent: existing,
+                    tier: tier.clone(),
+                    runtime: runtime.clone(),
+                    model_label: model.clone(),
+                    seed_mode: seed_mode.clone(),
+                    ablate: ablate.clone(),
+                    allow_stub,
+                    stack_git_commit: stack_ver.git_commit,
+                    stack_git_branch: stack_ver.git_branch,
+                    stack_git_dirty: stack_ver.git_dirty,
+                },
+            )
+            client.free()
+            let seeded = made?
+
+            under(state)?
+            saved_to(state, js.pretty_bytes(seeded))?
+            fragment.bench_memory.report.say("\nSeed complete! State saved to $state")
+            fragment.bench_memory.report.say("  Agent     : ${seeded.agent_fragment} (${seeded.agent_identity})")
+            fragment.bench_memory.report.say("  Runtime   : configured=${seeded.configured_runtime} (tier=${seeded.configured_tier}, image=${seeded.computer_image})")
+            fragment.bench_memory.report.say("  World hash: ${seeded.world_hash[..12]} (scale=${seeded.scale}, noise_seed=${seeded.noise_seed}, principals=${seeded.principal_mode})")
+
+        }
+        .Run {
+            state,
+            fixture: path,
+            out,
+            resume,
+            only,
+            bucket,
+            trials,
+            order_seed,
+            timeout_secs,
+            judge_url,
+            judge_model,
+            judge_key_file,
+        } => {
+            if !(trials >= 1) { fail base.oops("--trials must be >= 1") }
+            let seeded: fragment.bench_memory.client.SeedState = read_from(state)?
+            let f = fragment.bench_memory.fixture.load(resolve_fixture(path), seeded.scale, seeded.noise_seed)?
+            if !(seeded.world_hash == f.world_hash) { fail base.oops("world_hash mismatch (seeded ${seeded.world_hash[..12]} vs current ${f.world_hash[..12]}); re-seed before running") }
+
+            let owner_hex = files.read_to_string(seeded.owner_key_file) catch { e => fail base.within(e.says, "reading owner key file ${seeded.owner_key_file}") }
+            let keys = fragment.nip98.Keys.from_secret_hex(base.trim(owner_hex)) ?? fail base.oops("invalid NIP-98 key in owner_key_file")
+            let client = fragment.bench_memory.client.FragmentClient.new(seeded.base_url)
+            let ran = try run_selected(client, keys, seeded, f, out, resume, only, bucket, trials, order_seed, timeout_secs, judge_url, judge_model, judge_key_file)
+            client.free()
+            let report = ran?
+            report.print_summary()
+
+            under(out)?
+            saved_to(out, js.pretty_bytes(report))?
+            fragment.bench_memory.report.say("\nSaved version-stamped report to $out")
+
+        }
+        .Compare { baseline, candidate, force } => {
+            let old: fragment.bench_memory.report.EvalReport = read_from(baseline)?
+            let cand: fragment.bench_memory.report.EvalReport = read_from(candidate)?
+            fragment.bench_memory.report.compare_reports(old, cand, force)?
+        }
+        .Regrade {
+            input,
+            fixture: fixture_path,
+            out,
+            force,
+            judge_url,
+            judge_model,
+            judge_key_file,
+        } => {
+            let saved: fragment.bench_memory.report.EvalReport = read_from(input)?
+            let f = fragment.bench_memory.fixture.load(resolve_fixture(fixture_path), saved.scale, saved.noise_seed)?
+            if !force && saved.world_hash != f.world_hash {
+                fail base.oops("world_hash mismatch between saved report (${saved.world_hash}) and fixture (${f.world_hash}); pass --force to override")
+            }
+            let judge = judge_of(judge_url, judge_model, judge_key_file)?
+            let updated = regrade_report(saved, f, judge, force)?
+            updated.print_summary()
+            under(out)?
+            saved_to(out, js.pretty_bytes(updated))?
+            fragment.bench_memory.report.say("\nSaved re-graded report to $out")
+
+        }
+    }
+}
+
+/// `Run`, from its client on.
+priv fn run_selected(client: fragment.bench_memory.client.FragmentClient, keys: fragment.nip98.Keys, seeded: fragment.bench_memory.client.SeedState, f: fragment.bench_memory.fixture.Fixture, out: str, resume: bool, only: Option<str>, bucket: Option<str>, trials: u64, order_seed: Option<u64>, timeout_secs: u64, judge_url: Option<str>, judge_model: str, judge_key_file: Option<str>) -> fragment.bench_memory.report.EvalReport needs { task.All } fails { base.Oops } {
+    if seeded.computer_id is .Some(cid) {
+        let home = if seeded.chats.get("home-chat") is .Some(h) { Option.Some(h) } else { seq.first(seeded.chats.values()) }
+        if home is .Some(h) {
+            client.wake_and_wait_ready(keys, cid, h, seeded.agent_identity, os.secs(240))?
+        }
+    }
+
+    let only_set: Option<Vec<str>> = only.clone().map({ move s =>
+        s.split(",").map({ x => base.trim(x) }).filter({ x => !x.is_empty() })
+    })
+    let partial = only_set.is_some() || bucket.is_some()
+    if only_set is .Some(ids) {
+        let valid: sorted.Set<str> = sorted.Set.of(f.cases.map({ c => c.id.clone() }))
+        for id in ids {
+            if !valid.contains(id) { fail base.oops("unknown case id in --only: '$id'") }
+        }
+    }
+    let picked: Vec<fragment.bench_memory.fixture.EvalCase> = f.cases
+        .filter({ c => if bucket is .Some(b) { c.bucket == b } else { true } })
+        .filter({ c => if only_set is .Some(ids) { seq.has(ids, c.id) } else { true } })
+    if picked.is_empty() { fail base.oops("case filter matched 0 cases") }
+    let selected_ids: sorted.Set<str> = sorted.Set.of(picked.map({ c => c.id.clone() }))
+
+    validate_selected_prerequisites(f.cases, selected_ids)?
+    let has_stateful_selection = picked.any({ c =>
+        c.sequence.is_some() || !c.allowed_writes.is_empty() || !c.pre_turn_commits.is_empty()
+    })
+    if !(trials <= 1 || !has_stateful_selection) { fail base.oops("--trials > 1 is not supported for stateful/sequenced eval cases on a single seeded world (trial 2 would inherit trial 1's remote Brain mutations and live agent memory); run separate `seed` + `run --trials 1` invocations instead") }
+
+    let selected = plan_case_order(picked, order_seed)
+
+    let judge = judge_of(judge_url, judge_model, judge_key_file)?
+    let grader_info = grader_of(judge)
+
+    let stream_path = paths.with_extension(out, "jsonl")
+    run_eval_cases(
+        client,
+        keys,
+        seeded,
+        f,
+        selected,
+        stream_path,
+        resume,
+        trials,
+        order_seed,
+        partial,
+        os.secs(timeout_secs),
+        judge,
+        grader_info,
+    )?
+}
+
+pub fn cmd_validate(path: str, scale: u8, noise_seed: u64) needs { os.All } fails { base.Oops } {
+    let f = fragment.bench_memory.fixture.load(resolve_fixture(path), scale, noise_seed)?
+    let s = f.stats()
+    fragment.bench_memory.report.say("Fixture '${s.name}' (as_of=${s.as_of_date}) validated cleanly!")
+    fragment.bench_memory.report.say("  World hash   : ${s.world_hash} (scale=${s.scale}, noise_seed=${s.noise_seed})")
+    fragment.bench_memory.report.say("  Cases hash   : ${s.cases_hash}")
+    fragment.bench_memory.report.say("  Brains       : ${s.brain_count} total (${s.meta_brain_count} meta, ${s.restricted_brain_count} restricted) | ${s.total_files} files (${base.decimals(s.total_bytes.to_f64() / 1024.0, 1)} KiB) | commit2=+${s.commit2_files} -${s.commit2_deletes}, commit3=+${s.commit3_files}")
+    fragment.bench_memory.report.say("  Chats        : ${s.chat_count} multi-author chats (${s.chat_turns} turns) | ${s.schedule_count} paused schedules")
+    if s.session_archive_count > 0 {
+        fragment.bench_memory.report.say("  Archive      : ${s.session_archive_count} Session Archive conversations (${s.session_archive_messages} messages)")
+    }
+    fragment.bench_memory.report.say("  Eval cases   : ${s.case_count} (${s.probes_verified} gold pass/fail probes verified!)")
+    fragment.bench_memory.report.say("  By bucket    : ${counts_shown(s.by_bucket)}")
+    fragment.bench_memory.report.say("  By ticket    : ${counts_shown(s.by_ticket)}")
+
+}
+
+/// `{:?}` of a map of counts.
+priv fn counts_shown(m: sorted.Map<str, u64>) -> str {
+    let each = m.pairs().map({ pair =>
+        let (k, n) = pair
+        "${base.quoted(k)}: $n"
+    })
+    "{${std.text.join(each, ", ")}}"
+}
+
+pub fn resolve_fixture(p: str) -> str needs { os.All } {
+    if files.exists(p) {
+        p.clone()
+    } else {
+        paths.join(fragment.bench_memory.fixture.bench_dir(), p)
+    }
+}
+
+pub fn now_epoch_s() -> u64 needs { os.All } { os.now_ms() / 1000 }

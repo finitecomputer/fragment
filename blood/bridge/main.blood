@@ -1,0 +1,358 @@
+/// `fragment-bridge`: the process a computer image runs to connect its agent
+/// runtime to the fragment API (docs/computers.md).
+///
+/// ```text
+/// fragment-bridge run      the bridge (BRIDGE_RUNTIME=relay|script, run for
+///                          every agent that names no other runtime), and
+///                          its screens on BRIDGE_SCREEN_LISTEN
+/// fragment-bridge version
+/// fragment-bridge move copy|check --ms <bound>
+///                          a move onto a disk's steps (moving.rs), the
+///                          stub's `computer-move`
+/// ```
+///
+/// Its settings are environment variables (docs/bridge.md, "Settings");
+/// secrets are files named by path, never values.
+namespace fragment.bridge
+
+pub fn env(name: str) -> Option<str> needs { bridge.All } {
+    os.env(name).filter({ v => !base.trimmed(v).is_empty() })
+}
+
+pub fn env_or(name: str, default: str) -> str needs { bridge.All } {
+    env(name) ?? default.clone()
+}
+
+/// The Rust's `fail`, a word Blood keeps for itself.
+pub fn misconfigured<T: ?Discard>(why: str) -> T needs { bridge.All } {
+    fragment.bridge.log.event("bridge.misconfigured", js.obj([("why", js.of(why))]))
+    os.exit(2)
+}
+
+pub fn parse_ms(name: str, default: u64) -> u64 needs { bridge.All } {
+    match env(name) {
+        .Some(v) => std.num.parse_u64(v) catch { _ => misconfigured<u64>("$name is not a number of ms") },
+        .None => default,
+    }
+}
+
+/// The runtimes the bridge runs: the default (`runtime()`), and each coding
+/// agent's CLI (Claude Code, Codex, Antigravity) for agents whose
+/// `agent.json` names it, only where the image sets its `BRIDGE_<NAME>_BIN`
+/// (docs/bridge.md, "The coding agents' runtimes").
+pub fn runtimes() -> fragment.bridge.runtime.Runtimes needs { bridge.All } {
+    let r = fragment.bridge.runtime.Runtimes.from_runtime(runtime())
+    if cli_config("CLAUDE", { h => fragment.bridge.runtime.claude.config_dir(h) }, fragment.bridge.runtime.claude.INSTALLER) is .Some(config) {
+        r = r.with(fragment.bridge.runtime.claude.NAME, .Claude { it: .{ config } })
+    }
+    if cli_config("CODEX", { h => fragment.bridge.runtime.codex.config_dir(h) }, fragment.bridge.runtime.codex.INSTALLER) is .Some(config) {
+        r = r.with(fragment.bridge.runtime.codex.NAME, .Codex { it: .{ config } })
+    }
+    if cli_config("ANTIGRAVITY", { h => fragment.bridge.runtime.antigravity.config_dir(h) }, fragment.bridge.runtime.antigravity.INSTALLER) is .Some(config) {
+        r = r.with(fragment.bridge.runtime.antigravity.NAME, .Antigravity { it: .{ config } })
+    }
+    r
+}
+
+/// A coding agent's CLI runtime, from its `BRIDGE_<NAME>_*` settings: none
+/// unless the image sets its `BIN`. Its `HOME` is the person's, where they
+/// installed it and signed in (its own folder, `config_dir`, in it): the
+/// agent runs that same CLI. Its person installs it from a turn's card
+/// (Paul, FIN-233), with its maker's installer, or the stand-in a test
+/// image names.
+pub fn cli_config(name: str, config_dir: |str| -> str, installer: str) -> Option<fragment.bridge.runtime.cli.CliConfig> needs { bridge.All } {
+    let bin = env(setting(name, "BIN"))?
+    let user = setting(name, "USER")
+    let run_as: Option<(u32, u32)> = .None
+    if env(user) is .Some(u) {
+        let (uid, gid) = base.split_once(u, ":") ?? misconfigured<(str, str)>("$user is uid:gid")
+        let uid = std.num.parse_u32(uid) catch { _ => misconfigured<u32>("$user's uid is a number") }
+        let gid = std.num.parse_u32(gid) catch { _ => misconfigured<u32>("$user's gid is a number") }
+        run_as = .Some((uid, gid))
+    }
+    let home = env_or(setting(name, "HOME"), "/data/${std.text.lower(name)}")
+    .Some(.{
+        bin,
+        config_dir: config_dir(home),
+        home,
+        work_dir: env_or(setting(name, "WORK_DIR"), "/data/work"),
+        state_dir: env_or(setting(name, "STATE_DIR"), "/data/bridge/${std.text.lower(name)}"),
+        model: env(setting(name, "MODEL")),
+        idle: os.ms(parse_ms(setting(name, "IDLE_MS"), 300_000)),
+        drain: os.ms(fragment.bridge.runtime.cli.DRAIN_MS_DEFAULT),
+        run_as,
+        installer: .Some(env_or(setting(name, "INSTALLER"), installer)),
+    })
+}
+
+priv fn setting(name: str, k: str) -> str {
+    "BRIDGE_${name}_$k"
+}
+
+/// The runtime agents that name none run (`runtime::DEFAULT`): Hermes'
+/// Relay, or the stub's scripted agent standing in for it.
+pub fn runtime() -> fragment.bridge.runtime.Runtime needs { bridge.All } {
+    match env_or("BRIDGE_RUNTIME", "relay") {
+        "relay" => {
+            let listen: std.sys.SocketAddr = std.sys.SocketAddr.parse(env_or("BRIDGE_RELAY_LISTEN", "127.0.0.1:8650")) catch { _ => misconfigured<std.sys.SocketAddr>("BRIDGE_RELAY_LISTEN is not host:port") }
+            let secret_file = env("BRIDGE_RELAY_SECRET_FILE") ?? misconfigured<str>("BRIDGE_RELAY_SECRET_FILE names the Relay secret's file")
+            let secret = base.trimmed(files.read_to_string(secret_file) catch { e => misconfigured<str>("$secret_file: $e") })
+            if secret.len() < 32 {
+                misconfigured<()>("the Relay secret is at least 32 characters")
+            }
+            let config = fragment.bridge.runtime.relay.RelayConfig {
+                listen,
+                gateway_id: env_or("GATEWAY_RELAY_ID", "fragment-computer"),
+                secret,
+                media_dir: env_or("BRIDGE_RELAY_MEDIA_DIR", "/tmp/bridge-relay-media"),
+                media_max_bytes: fragment.bridge.limits.SCRATCH_MAX_BYTES,
+                // a test's fake servers, local and plain http (runtime/relay/fetch.rs)
+                media_local: match env("BRIDGE_MEDIA_LOCAL") {
+                    .None => false,
+                    .Some(v) => if v == "allow" { true } else { misconfigured<bool>("BRIDGE_MEDIA_LOCAL is `allow`, or unset") },
+                },
+                home: .Some(env_or("BRIDGE_RELAY_HOME", "/data/hermes")),
+            }
+            // bound here, at the start: a port in use says so at once
+            match move (try net.listen(listen)) {
+                .Ok(listener) => .Relay { it: .{ config, listener: move listener } },
+                .Err(e) => misconfigured<fragment.bridge.runtime.Runtime>("listen $listen: $e"),
+            }
+        }
+        "script" => .Script { it: .{ config: .{ pace: os.ms(parse_ms("BRIDGE_SCRIPT_PACE_MS", 40)), scratch: env_or("BRIDGE_SCRIPT_SCRATCH", "/tmp/bridge-script"), data: env_or("BRIDGE_SCRIPT_DATA", "/data"), memory: .Some(env_or("BRIDGE_SCRIPT_MEMORY", "/data/script")) } } },
+        other => misconfigured<fragment.bridge.runtime.Runtime>("BRIDGE_RUNTIME ${base.quoted(other)} is neither relay nor script"),
+    }
+}
+
+/// `BRIDGE_HELD_LEAVE_OUT`: what the save may leave out (whitespace
+/// between), each a pattern the platform takes.
+pub fn left_out() -> Vec<str> needs { bridge.All } {
+    let patterns: Vec<str> = if env("BRIDGE_HELD_LEAVE_OUT") is .Some(v) { base.words(v) } else { [] }
+    if patterns.len() > fragment.bridge.limits.HELD_PATTERNS_MAX || !patterns.all({ p => fragment.bridge.driver.left_out_ok(p) }) {
+        misconfigured<()>("BRIDGE_HELD_LEAVE_OUT is at most ${fragment.bridge.limits.HELD_PATTERNS_MAX} patterns of letters, digits and ._-/*?[]")
+    }
+    patterns
+}
+
+pub fn screen_config() -> Option<fragment.bridge.screen.ScreenConfig> needs { bridge.All } {
+    let listen: std.sys.SocketAddr = std.sys.SocketAddr.parse(env("BRIDGE_SCREEN_LISTEN")?) catch { _ => misconfigured<std.sys.SocketAddr>("BRIDGE_SCREEN_LISTEN is not host:port") }
+    // one display for every agent was the cut model: each agent's is its own now
+    if env("BRIDGE_SCREEN_RFB").is_some() {
+        misconfigured<()>("BRIDGE_SCREEN_RFB is gone: name each agent's display in BRIDGE_SCREENS_FILE")
+    }
+    let screens_file = env("BRIDGE_SCREENS_FILE")
+    let start = env("BRIDGE_SCREEN_START").map({ move s => base.words(s) })
+    // bound here, at the start; a port in use leaves the bridge without a
+    // screen, as a screen that fails does (driver.rs), not without agents
+    let listener = match move (try net.listen(listen)) {
+        .Ok(l) => l,
+        .Err(e) => {
+            fragment.bridge.log.event("screen.failed", js.obj([("error", js.of("screen listen $listen: $e"))]))
+            return .None
+        }
+    }
+    .Some(.{ listener, at: .Some(listen), dir: env_or("BRIDGE_SCREEN_DIR", "/opt/fragment/screen"), screens_file, start })
+}
+
+/// `BRIDGE_SIMPLEX_BIN` and the rest: SimpleX, when the image names its
+/// core (simplex/run.rs); unset, none, and nothing of it runs.
+pub fn simplex_config() -> Option<fragment.bridge.simplex.run.Config> needs { bridge.All } {
+    let bin = env("BRIDGE_SIMPLEX_BIN")?
+    if !paths.is_absolute(bin) {
+        misconfigured<()>("BRIDGE_SIMPLEX_BIN is the core's absolute path")
+    }
+    let dir = env_or("BRIDGE_SIMPLEX_DIR", "/data/simplex")
+    if !paths.is_absolute(dir) {
+        misconfigured<()>("BRIDGE_SIMPLEX_DIR is an absolute path")
+    }
+    .Some(.{ bin, dir, smp: env("BRIDGE_SIMPLEX_SMP"), xftp: env("BRIDGE_SIMPLEX_XFTP") })
+}
+
+/// SIGTERM (or SIGINT) turns `stop` true; the process is gone within
+/// `SHUTDOWN_MS_MAX` of it, whatever is left (docs/computers.md).
+pub fn on_signal(signals: child.Signals, stop: chan.Watch<bool>, disk: bool) needs { bridge.All } {
+    let _ = signals.recv()
+    fragment.bridge.log.event("bridge.signal", js.obj([("graceMs", js.of(fragment.bridge.limits.SHUTDOWN_MS_MAX))]))
+    stop.set(true)
+    let _ = task.sleep(os.ms(fragment.bridge.limits.SHUTDOWN_MS_MAX))
+    fragment.bridge.log.event("bridge.forced_exit", js.obj([]))
+    // no SimpleX core outlives the bridge, even now
+    fragment.bridge.simplex.run.kill_cores()
+    // nor is its disk's final flush cut short (`flush_disk`), nor the
+    // stub's script's `linger-at-stop` past it
+    if disk {
+        flush_disk()
+        fragment.bridge.runtime.script.linger()
+    }
+    os.exit<()>(0)
+}
+
+/// Its disk mounted on /data before anything reads it (the stub's:
+/// fragment_bridge::disk). A head that will not open is said to the
+/// platform, which destroys this start and starts again from the head
+/// before it; any other failure to mount, the bridge exits.
+pub fn mount_disk() needs { bridge.All } {
+    match (try mounted()) {
+        .Ok(m) => fragment.bridge.log.event("bridge.disk_mounted", js.obj([("ms", js.of(m.ms)), ("misses", js.of(m.misses))])),
+        .Err(.Failed(why)) => misconfigured<()>("its disk: $why"),
+        .Err(e) => {
+            let (why, blank, unmountable) = match e {
+                .Blank(why) => (why, true, false),
+                .Unmountable(why) => (why, false, true),
+                .Unusable(why) | .Failed(why) => (why, false, false),
+            }
+            fragment.bridge.log.event("bridge.disk_unusable", js.obj([("why", js.of(why)), ("blank", js.of(blank)), ("unmountable", js.of(unmountable))]))
+            match (try fragment.bridge.api.Api.new(fragment.bridge.disk.ROUTE)) {
+                .Ok(a) => {
+                    let taken = try a.disk_unusable(why, blank, unmountable)
+                    a.free()
+                    match taken {
+                        // its start destroys it (`disk::TOLD_WAIT_MS`)
+                        .Ok(true) => {
+                            let _ = task.sleep(os.ms(fragment.bridge.disk.TOLD_WAIT_MS))
+                        }
+                        .Ok(false) => fragment.bridge.log.event("bridge.disk_unusable_untold", js.obj([("error", js.of("not taken: this life is not the one running"))])),
+                        .Err(e) => fragment.bridge.log.event("bridge.disk_unusable_untold", js.obj([("error", js.of("$e"))])),
+                    }
+                }
+                .Err(e) => fragment.bridge.log.event("bridge.disk_unusable_untold", js.obj([("error", js.of("$e"))])),
+            }
+            os.exit<()>(3)
+        }
+    }
+}
+
+priv fn mounted() -> fragment.bridge.disk.Mounted needs { bridge.All } fails { fragment.bridge.disk.Unmounted } {
+    let mounting = fragment.bridge.disk.start() catch { e => fail fragment.bridge.disk.Unmounted.Failed("$e") }
+    fragment.bridge.disk.Mounting.wait(move mounting)?
+}
+
+/// Its disk's final flush, waited for (fragment_bridge::disk::flush).
+pub fn flush_disk() needs { bridge.All } {
+    if fragment.bridge.disk.flush() is .Some(f) {
+        fragment.bridge.log.event("bridge.disk_flushed", js.obj([
+            ("flushed", js.of(f.flushed)),
+            ("unmounted", js.of(f.unmounted)),
+            ("ms", js.of(f.ms)),
+            ("termed", js.of(f.ended.termed)),
+            ("killed", js.of(f.ended.killed)),
+            ("left", js.of(f.ended.left)),
+        ]))
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    provide { bridge.Host } {
+        runs(args)
+    }
+}
+
+/// What `main` does with the command line past the program's own name.
+priv fn runs(args: [str]) needs { bridge.All, std.sys.Stdio } {
+    match if args.is_empty() { "run" } else { args[0].clone() } {
+        "version" => {
+            let _ = try std.sys.Stdio.write_out("fragment-bridge $VERSION\n")
+        }
+        // the stub copies no database under its hold: nothing held to put
+        "move" => fragment.bridge.moving.step(seq.after(args, 1), [], []),
+        // the start's pin, checked against the runtime's own answer in the
+        // background (fragment_bridge::hosts): an image whose boot pins the
+        // names itself (Hermes') runs it beside, past its exec of s6
+        "pin-check" => {
+            if env(fragment.bridge.hosts.PIN_ENV).and_then({ move v => (try fragment.bridge.hosts.address(v)).ok() }) is .Some(pin) {
+                fragment.bridge.hosts.check(pin)
+            }
+        }
+        "run" => {
+            // the stub's PID 1 pins the platform's names first, before
+            // anything looks one up (fragment_bridge::hosts); an image whose
+            // boot does (Hermes') runs its bridge without
+            let pin: Option<std.sys.Ipv4Addr> = if says_1("BRIDGE_PINS_HOSTS") { fragment.bridge.hosts.pin_from_env() } else { .None }
+            // the stub's PID 1 owns its disk (fragment_bridge::disk); an image
+            // whose boot does (Hermes') runs its bridge without
+            let disk = says_1("BRIDGE_MOUNTS_DISK") && fragment.bridge.disk.wanted()
+            // taken before anything else runs: its tasks inherit them
+            let signals = base.sure((try child.signals([child.TERM, child.INT])), "a SIGTERM handler")
+            let stop = chan.Watch.new(false)
+            scope {
+                let checks = fork {
+                    if pin is .Some(p) { fragment.bridge.hosts.check(p) }
+                }
+                let ends = fork { on_signal(signals, stop, disk) }
+                run(stop, disk)
+                std.tasks.scope_token().cancel()
+                std.tasks.Task.join_ok(move checks)
+                std.tasks.Task.join_ok(move ends)
+            }
+            signals.free()
+            stop.free()
+        }
+        other => misconfigured<()>("${base.quoted(other)}: run, version or move"),
+    }
+}
+
+priv fn says_1(name: str) -> bool needs { bridge.All } {
+    if env(name) is .Some(v) { v == "1" } else { false }
+}
+
+/// The bridge itself, until it ends or `stop` turns true; then the process
+/// ends.
+priv fn run(stop: chan.Watch<bool>, disk: bool) needs { bridge.All } {
+    let api = env("FRAGMENT_API") ?? misconfigured<str>("FRAGMENT_API is the fragment API's address")
+    if disk {
+        mount_disk()
+    }
+    let left_out = left_out()
+    let settings = fragment.bridge.engine.Settings { prompt_ttl_ms: parse_ms("BRIDGE_PROMPT_TTL_MS", fragment.bridge.limits.PROMPT_TTL_MS_DEFAULT), turn_idle_ms: parse_ms("BRIDGE_TURN_IDLE_MS", fragment.bridge.limits.TURN_IDLE_MS_MAX) }
+    let screen = screen_config()
+    let cfg = fragment.bridge.driver.Config {
+        api,
+        state_dir: env_or("BRIDGE_STATE_DIR", "/data/bridge"),
+        media_dir: env_or("BRIDGE_MEDIA_DIR", "/tmp/bridge-media"),
+        media_max_bytes: fragment.bridge.limits.SCRATCH_MAX_BYTES,
+        restore_pending: says_1("RESTORE_PENDING"),
+        restored: env_or("BRIDGE_RESTORED", "/run/computer/restored"),
+        hold: env_or("BRIDGE_HOLD", "/run/computer/hold"),
+        held: env_or("BRIDGE_HELD", "/run/computer/held"),
+        saving: env_or("BRIDGE_SAVING", "/run/computer/saving"),
+        left_out,
+        settings,
+        agents_file: env("BRIDGE_AGENTS_FILE"),
+        keepalive_ping: os.ms(match parse_ms("BRIDGE_KEEPALIVE_PING_MS", fragment.bridge.limits.KEEPALIVE_PING_MS) {
+            0 => misconfigured<u64>("BRIDGE_KEEPALIVE_PING_MS is more than 0"),
+            ms => ms,
+        }),
+        list_every: os.ms(match parse_ms("BRIDGE_LIST_EVERY_MS", fragment.bridge.limits.DISCOVER_EVERY_MS) {
+            0 => misconfigured<u64>("BRIDGE_LIST_EVERY_MS is more than 0"),
+            ms => ms,
+        }),
+        simplex: simplex_config(),
+    }
+    fragment.bridge.log.event("bridge.boot", js.obj([
+        ("computer", js.of(env("FRAGMENT_COMPUTER"))),
+        ("image", js.of(env("FRAGMENT_IMAGE"))),
+        ("restorePending", js.of(cfg.restore_pending)),
+        ("agentsFile", js.of(cfg.agents_file)),
+        ("simplex", js.of(cfg.simplex.is_some())),
+    ]))
+    let ran = try fragment.bridge.driver.run(cfg, runtimes(), move screen, stop)
+    // its SimpleX cores stopped and reaped first, within the shutdown's bound
+    fragment.bridge.simplex.run.stop_cores(os.ms(fragment.bridge.limits.SHUTDOWN_MS_MAX / 2))
+    if disk {
+        // the stub's script's `at-stop` writes, which only this
+        // flush ships (none on any other runtime)
+        fragment.bridge.runtime.script.write_at_stop()
+        flush_disk()
+        // and its `linger-at-stop`, a guest that stays up past its
+        // flush (FIN-1194's lane)
+        fragment.bridge.runtime.script.linger()
+    }
+    match ran {
+        .Ok(_) => os.exit<()>(0),
+        .Err(e) => {
+            fragment.bridge.log.event("bridge.failed", js.obj([("error", js.of("$e"))]))
+            os.exit<()>(1)
+        }
+    }
+}

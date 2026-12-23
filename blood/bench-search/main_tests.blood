@@ -1,0 +1,228 @@
+namespace fragment.bench_search
+
+/// `bench/search/fixtures/<name>` of the repo.
+priv fn fixtures(name: str) -> str needs { os.All } {
+    paths.join(paths.join(os.env("FRAGMENT_REPO") ?? "..", "bench/search/fixtures"), name)
+}
+
+/// A folder of this test's own.
+priv fn scratch(name: str) -> str needs { os.All } {
+    paths.join(os.temp_dir(), "search-bench-$name-${os.pid()}")
+}
+
+priv fn args_of(pairs: [(str, str)]) -> Args {
+    let map: Map<str, str> = Map.new()
+    for (k, v) in pairs { map.insert(k.clone(), v.clone()) }
+    Args { v0: map }
+}
+
+/// The synthetic fixtures, end to end on hashed vectors: every system
+/// answers, every engine sees an edit and a delete at once, and the
+/// brain's every-word rule misses what any-word rules find.
+test "synthetic fixtures end to end" {
+    provide { task.Host, rusqlite.Raw } {
+        let root = fixtures("synthetic")
+        let work = scratch("e2e")
+        let args = args_of([
+            ("corpus", paths.join(root, "corpus")),
+            ("questions", paths.join(root, "questions.jsonl")),
+            ("work", work.clone()),
+            ("hashed-embeddings", "64"),
+            ("runs", "1"),
+        ])
+        let report = run(args)?
+        assert (report.pages, report.questions, report.unanswerable) == (18u64, 12u64, 1u64)
+        // NOT PORTED: LanceDB's three systems, so ALL here is less those
+        assert report.scores.len() == System.ALL.len - 3
+        assert recall_of(report, "brain today") < recall_of(report, "fbrain lexical")
+        // NOT PORTED: `&& recall("LanceDB hybrid") > 0.5`: LanceDB is a Rust crate with no C interface
+        assert recall_of(report, "DO baseline hybrid") > 0.5
+        assert report.overlap_at_50.get("int8 scan") == .Some(1.0)
+        assert !report.freshness.is_empty()
+        for f in report.freshness {
+            assert f.lexical_visible && f.semantic_visible && f.lexical_gone && f.semantic_gone // f.engine
+        }
+        // NOT PORTED: `report.render().contains("| LanceDB hybrid")`: the same
+        assert report.render().contains("| DO baseline hybrid")
+        files.remove_dir_all(work)?
+    }
+}
+
+/// Recall@10 of the system whose name starts with `name`.
+priv fn recall_of(report: Report, name: str) -> f64 {
+    base.must(seq.find_map(report.scores, { s => if s.system.starts_with(name) { .Some(s.recall_at_10) } else { .None } }), "a system scored")
+}
+
+/// The corpus at `root`, cut and embedded in 64 hashed dimensions: its
+/// pages, their cuts, and each chunk's vector.
+pub struct Embedded {
+    priv pages: Vec<(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)>,
+    priv cuts: Vec<fragment.bench_search.across.Cut>,
+    priv vector_of: Map<str, Vec<f32>>,
+}
+
+priv fn embedded(root: str, mut embeddings: fragment.bench_search.embed.Embeddings) -> Embedded needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let marks = fragment.bench_search.corpus.Marks.new()
+    let (pages, _) = load(marks, paths.join(root, "corpus"))?
+    let cuts = fragment.bench_search.across.cut(marks, pages, 8192, .None)
+    let chunks = all_chunks(cuts)
+    let vectors = embeddings.documents(chunks.map({ c => c.input.clone() }), false)?
+    let vector_of = vectors_by_hash(chunks, move vectors)
+    Embedded { pages, cuts, vector_of }
+}
+
+/// The quality gate on the synthetic fixtures, on hashed vectors: the
+/// corpus cut by its folders, every system scored, the verdict written;
+/// and one fragment holding the whole corpus answers, merged, nearly as
+/// the union index does: the same first hit, and eight of its ten. (The
+/// merge places a hit among the asked hits, `asked_limit`, not among
+/// every hit its legs found, so the order below the first may move.)
+test "across gate end to end" {
+    provide { task.Host, rusqlite.Raw } {
+        let root = fixtures("synthetic")
+        let work = scratch("across")
+        let report_path = paths.join(work, "report.json")
+        files.create_dir_all(work)?
+        let args = args_of([
+            ("corpus", paths.join(root, "corpus")),
+            ("questions", paths.join(root, "questions.jsonl")),
+            ("work", work.clone()),
+            ("report", report_path.clone()),
+            ("hashed-embeddings", "64"),
+            ("document-prefix", "search_document: "),
+        ])
+        let _ = gate(args)?
+        let report = js.parse_bytes(files.read(report_path)?)?
+        assert (js.at(report, "pages").as_u64(), js.at(report, "wikis").as_u64(), js.at(report, "answerable").as_u64()) == (.Some(18u64), .Some(8u64), .Some(11u64))
+        assert js.items(js.at(report, "systems")).len() == 8
+        assert js.at(js.at(report, "gate"), "passed").as_bool().is_some()
+
+        let embeddings = fragment.bench_search.embed.Embeddings.open(.Hashed { dims: 64 }, work)?
+        let held = embedded(root, mut embeddings)?
+        let all = seq.range(0, held.cuts.len())
+        let union = fragment.bench_search.across.Index.build(paths.join(work, "one-union.sqlite3"), held.cuts, all, held.vector_of, 64)?
+        let one: Vec<fragment.bench_search.across.Index> = [fragment.bench_search.across.Index.build(paths.join(work, "one-fragment.sqlite3"), held.cuts, all, held.vector_of, 64)?]
+        for q in questions(paths.join(root, "questions.jsonl"), held.pages)? {
+            let (v, _) = embeddings.query(q.q)?
+            let alone = sections_of(union.search(q.q, v, K)?)
+            let merged = fragment.bench_search.across.federated(one, q.q, v, K)?
+            assert seq.first(merged) == seq.first(alone) // q.id
+            assert merged.filter({ s => alone.contains(s) }).len() >= 8 // q.id: merged vs alone
+            // a fragment's words leg scored with its own statistics as pooled ones is its own: the OR query's BM25
+            let own: Option<fragment.bench_search.across.Pooled> = .Some(fragment.bench_search.across.Pooled.of(one, q.q)?)
+            let plain = sections_of(one[0].search(q.q, v, K)?)
+            let pooled = sections_of(one[0].search_with(q.q, v, K, own)?)
+            assert pooled == plain // q.id: pooled statistics of one fragment are its own
+            // and B′ over one fragment re-scores its hits by its own statistics: today's merge
+            assert fragment.bench_search.across.federated_rescored(one, q.q, v, K)? == merged // q.id: B′ over one fragment is today's merge
+        }
+        union.free()
+        for f in move one { f.free() }
+        embeddings.free()
+        files.remove_dir_all(work)?
+    }
+}
+
+/// What the parity fixture keeps of an upsert.
+priv fn shape(up: fragment.proto.search.Upsert) -> std.json.Value {
+    let sections: Vec<std.json.Value> = up.sections.map({ s =>
+        let v = js.obj([("id", js.text(s.id)), ("text", js.text(s.text)), ("context", js.of(s.context))])
+        if s.heading is .Some(h) {
+            js.put(mut v, "heading", js.text(h))
+        }
+        v
+    })
+    js.obj([
+        ("source", js.text(up.source)),
+        ("title", js.of(up.title.clone())),
+        ("fields", js.of(up.fields)),
+        ("sections", js.list(sections)),
+    ])
+}
+
+/// What a page's chunks embed.
+priv fn inputs_of(u: fragment.proto.search.Upsert) -> Vec<str> {
+    fragment.core.searchable.chunked(u, 8192, .Some("search_document: ")).map({ c => c.input.clone() })
+}
+
+/// The gate measures what brains index: the bench's conversion of each
+/// parity fixture page is the brain's own (`upserts.json`, which the
+/// brain's Node test writes from templates/brain), and so is each chunk
+/// it embeds.
+test "across writes what the brain writes" {
+    provide { task.Host } {
+        let root = fixtures("parity")
+        let marks = fragment.bench_search.corpus.Marks.new()
+        let (pages, _) = load(marks, paths.join(root, "corpus"))?
+        let ours: Vec<fragment.proto.search.Upsert> = pages.map({ pair => fragment.bench_search.across.upsert(marks, pair.0, pair.1).0 })
+        ours.sort_by({ a, b => a.source.cmp(b.source) })
+        let golden = js.items(js.parse_bytes(files.read(paths.join(root, "upserts.json"))?)?)
+        assert !ours.is_empty() && ours.len() == golden.len()
+        for i in 0..ours.len() {
+            assert js.raw_of(shape(ours[i])) == js.raw_of(js.sorted(golden[i]))
+        }
+        for i in 0..ours.len() {
+            let g = golden[i].clone()
+            js.put(mut g, "revision", js.text("r"))
+            let theirs: fragment.proto.search.Upsert = js.read(g)?
+            assert inputs_of(ours[i]) == inputs_of(theirs) // up.source
+        }
+    }
+}
+
+test "questions must name the corpus pages" {
+    provide { task.Host } {
+        let dir = scratch("q")
+        files.create_dir_all(dir)?
+        let path = paths.join(dir, "q.jsonl")
+        assert (try asked_of(path, r#"{"id":"1","q":"x","relevant":{"a.md":2}}"#)).is_ok()
+        assert base.refusal(try asked_of(path, r#"{"id":"1","q":"x","relevant":{"b.md":2}}"#)).says.contains("not a page")
+        assert base.refusal(try asked_of(path, r#"{"id":"1","q":"x","relevant":{"a.md":3}}"#)).says.contains("0, 1 or 2")
+        assert base.refusal(try asked_of(path, "{\"id\":\"1\",\"q\":\"x\"}\n{\"id\":\"1\",\"q\":\"y\"}")).says.contains("twice")
+        assert (try asked_of(path, "")).is_err()
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// The questions of a file that holds `line`, over a corpus of one page.
+priv fn asked_of(path: str, line: str) -> Vec<Question> needs { os.All } fails { base.Oops } {
+    files.write_text(path, line) catch { e => fail base.oops(e.says) }
+    let pages: Vec<(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)> = [(fragment.bench_search.corpus.Page { path: "a.md", text: "" }, [])]
+    questions(path, pages)?
+}
+
+/// B′ is the route's own (#954): over the synthetic corpus cut by its
+/// folders, every fragment's answer holds together as the route checks
+/// it (each hit's word scores summing to its BM25, so none falls back
+/// to its own ranks unseen), and pooling moves some answer.
+test "rescored is the routes" {
+    provide { task.Host, rusqlite.Raw } {
+        let root = fixtures("synthetic")
+        let work = scratch("rescored")
+        files.create_dir_all(work)?
+        let embeddings = fragment.bench_search.embed.Embeddings.open(.Hashed { dims: 64 }, work)?
+        let held = embedded(root, mut embeddings)?
+        let fragments = wiki_indexes(work, held.pages, held.cuts, held.vector_of, 64)?
+        let space = fragment.proto.search.Space { model: "bench", dimensions: 64, version: .None, document_prefix: .None, query_prefix: .None }
+        let moved = 0u64
+        for q in questions(paths.join(root, "questions.jsonl"), held.pages)? {
+            let (v, _) = embeddings.query(q.q)?
+            for f in fragments {
+                let answer = f.asked(q.q, v, fragment.core.across.asked_limit(K), space)?
+                for h in base.must(js.array(js.at(answer, "results")), "a list") {
+                    let bm25 = js.at(js.at(h, "lexical"), "bm25").as_f64() ?? continue
+                    let sum = 0.0
+                    for s in base.must(js.array(js.at(h, "words")), "a list") { sum += base.must(s.as_f64(), "a number") }
+                    assert (sum - bm25).abs() <= 1e-9 * bm25.abs() // q.id: sum vs bm25
+                }
+            }
+            if fragment.bench_search.across.federated_rescored(fragments, q.q, v, K)? != fragment.bench_search.across.federated(fragments, q.q, v, K)? {
+                moved += 1
+            }
+        }
+        assert moved > 0 // pooled words move some answer
+        for f in move fragments { f.free() }
+        embeddings.free()
+        files.remove_dir_all(work)?
+    }
+}

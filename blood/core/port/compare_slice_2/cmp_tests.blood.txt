@@ -1,0 +1,88 @@
+/// Scratch: slice 2 against the Rust's random cases.
+namespace fragment.core.cmp
+
+pub const DIR: str = "@DIR@"
+
+pub fn unesc(s: str) -> str {
+    if !s.contains("\\") {
+        return s.clone()
+    }
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 92 && i + 1 < b.len() {
+            let c = b[i + 1]
+            out.push(if c == 116 { 9u8 } else if c == 110 { 10u8 } else if c == 114 { 13u8 } else { c })
+            i += 2
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    str.from_utf8(out) ?? base.broken("not text")
+}
+
+/// Every case of `tag` run; the ones that differ go to diff/<tag>.txt, and
+/// how many there are is the answer.
+pub fn differ(tag: str, run: (Vec<str>) -> str) -> str needs { os.All } fails { os.Error } {
+    let all = files.read_to_string("$DIR/cases.txt")?
+    let n: u64 = 0
+    let bad: u64 = 0
+    let out = ""
+    let head = "$tag\t"
+    for line in all.split("\n") {
+        if !line.starts_with(head) {
+            continue
+        }
+        let parts = line.split("\t").map({ p => unesc(p) })
+        let args = parts[1..parts.len() - 1].to_vec()
+        let want = parts[parts.len() - 1].clone()
+        let shown = std.text.join(args, "\n  ")
+        let got = run(args)
+        n += 1
+        if got != want {
+            bad += 1
+            if out.len() < 4_000_000 {
+                out.push("== $tag $n\n  $shown\n-- rust\n$want\n-- blood\n$got\n")
+            }
+        }
+    }
+    files.write_text("$DIR/diff/$tag.txt", out)?
+    files.write_text("$DIR/diff/$tag.n", "$bad of $n")?
+    assert n > 0
+    if bad == 0 { "" } else { "$bad of $n differ" }
+}
+
+pub fn s<T: std.Json>(x: T) -> str {
+    js.raw_of(x)
+}
+
+pub fn hexed(b: [u8]) -> str {
+    std.enc.hex_str(b)
+}
+
+pub fn bytes(h: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(h) ?? base.broken("not hex")
+}
+
+pub fn json(t: str) -> std.json.Value {
+    js.parse(t) ?? base.broken("not json: $t")
+}
+
+pub fn int(t: str) -> i64 {
+    std.num.parse_i64(t) ?? base.broken("not a number: $t")
+}
+
+pub fn count(t: str) -> u64 {
+    std.num.parse_u64(t) ?? base.broken("not a number: $t")
+}
+
+pub fn maybe(t: str) -> Option<str> {
+    if t == "-" { .None } else { .Some(t.clone()) }
+}
+
+pub fn book() -> fragment.core.price.book.PriceBook {
+    fragment.core.price.book.PriceBook.defaults()
+}
+

@@ -1,0 +1,20 @@
+/// How long a row of an outbox waits after a failed try: the index outbox
+/// (members.rs, a membership change to a person's `Principal` cell), the
+/// joined outbox (runs_on.rs, an agent member's notice to its computer),
+/// and the delivery outbox (deliveries.rs, a delivery to the queue) back
+/// off alike.
+namespace fragment.core.backoff
+
+/// The wait after try number `attempts` failed: 2^attempts seconds, at
+/// most ten minutes. `attempts` counts the failed tries, from 1 (a count
+/// of 0 or less waits one second), and the exponent stops at 10, so the
+/// shift never overflows.
+pub fn outbox_retry_ms(attempts: i64) -> i64 {
+    let wait_ms = 1000 * std.num.min((1i64 << std.num.clamp(attempts, 0, 10)), OUTBOX_RETRY_S_MAX)
+    assert (wait_ms >= 1000 && wait_ms <= OUTBOX_RETRY_S_MAX * 1000) // an outbox wait is a second to ten minutes
+    wait_ms
+}
+
+/// The longest wait between tries, in seconds.
+priv const OUTBOX_RETRY_S_MAX: i64 = 600
+

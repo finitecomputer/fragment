@@ -1,0 +1,326 @@
+/// A codec written by hand (`impl std.Json for X`), read line by line: what
+/// each field is written as and when, and how it is read back. Only the
+/// lines base/fields.blood's own example has are known; another is kept in
+/// `unread`, which refuses the type.
+namespace fragment.xtask.wire.source
+
+/// What a field's condition leaves unwritten.
+@derive(Copy, Eq)
+pub enum Omits {
+    Nothing,
+    /// `x.f.is_some()`
+    Null,
+    /// `!x.f.is_empty()`
+    Empty,
+    /// `x.f != std.Default.default()`
+    Default,
+    /// `!is_true(x.f)`
+    True,
+}
+
+/// How a field is read.
+@derive(Eq)
+pub enum How {
+    /// `f.need("w")?`: there, but for an Option, which is none without it.
+    Need,
+    /// `f.or("w", E)?`: E without it.
+    Or { filled: str },
+    /// `f.maybe_value("w")?`, or `f.given_value("w")? ?? …Null`: any JSON,
+    /// null without it.
+    AnyOrNull,
+    /// `NAME(f.need("w")?)`: a function of its own reads it.
+    Through { name: str },
+}
+
+pub struct Wrote {
+    pub field: str,
+    pub wire: str,
+    pub omits: Omits,
+}
+
+pub struct Reads {
+    pub field: str,
+    pub wire: str,
+    pub how: How,
+}
+
+/// A struct's codec, or one variant's.
+pub struct Codec {
+    pub wrote: Vec<Wrote>,
+    pub reads: Vec<Reads>,
+    /// It refuses a field it does not know (`f.done()?`).
+    pub closed: bool,
+    /// Its fields are another's, after its own (`o.flat`, `f.rest`).
+    pub flat: bool,
+    /// They are read through a value (`js.read<T>(f.rest_value()?)?`).
+    pub through: bool,
+    pub unread: Vec<str>,
+}
+
+pub fn Codec.new() -> Codec {
+    Codec { wrote: [], reads: [], closed: false, flat: false, through: false, unread: [] }
+}
+
+/// A variant's: what its `type` says, as it is written.
+pub struct Arm {
+    pub variant: str,
+    pub tag: str,
+    pub codec: Codec,
+}
+
+/// One function's lines of an impl, trimmed, its comments gone.
+fn method(lines: [str], name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let within = false
+    for line in lines {
+        if line.starts_with("    fn $name(") { within = true; continue }
+        if line == "    }" { within = false }
+        let l = base.trimmed(line)
+        if within && !l.is_empty() && !l.starts_with("//") { out.push(l) }
+    }
+    out
+}
+
+/// `text`'s middle, between these ends.
+fn between(text: str, start: str, end: str) -> Option<str> {
+    if text.len() < start.len() + end.len() || !text.starts_with(start) || !text.ends_with(end) { return .None }
+    .Some(text[start.len()..text.len() - end.len()].clone())
+}
+
+/// A quoted name.
+fn named(text: str) -> Option<str> {
+    let name = between(text, "\"", "\"")?
+    if wire_name_ok(name) { .Some(name) } else { .None }
+}
+
+/// The field whose value a codec's line writes, of what it calls each.
+priv fn field_of(as_said: [(str, str)], value: str) -> Option<str> {
+    seq.find_map(as_said, { s => if s.0 == value { .Some(s.1.clone()) } else { .None } })
+}
+
+/// Reads a line of `to_json`: `as_said` is each value's name there and the
+/// field it is of. Whether it is one it knows.
+priv fn Codec.write(mut me: Codec, line: str, as_said: [(str, str)]) -> bool {
+    if between(line, "o.field(", ")") is .Some(held) {
+        let parts = pieces(held)
+        if parts.len() != 2 { return false }
+        let (.Some(wire), .Some(field)) = (named(parts[0]), field_of(as_said, parts[1])) else { return false }
+        me.wrote.push(Wrote { field, wire, omits: Omits.Nothing })
+        return true
+    }
+    if between(line, "o.field_if(", ")") is .Some(held) {
+        let parts = pieces(held)
+        if parts.len() != 3 { return false }
+        let (.Some(wire), .Some(field)) = (named(parts[1]), field_of(as_said, parts[2])) else { return false }
+        let v = parts[2].clone()
+        let when = parts[0].clone()
+        let omits = if when == "$v.is_some()" { Omits.Null }
+            else if when == "!$v.is_empty()" { Omits.Empty }
+            else if when == "$v != std.Default.default()" { Omits.Default }
+            else if when == "!is_true($v)" { Omits.True }
+            else { return false }
+        me.wrote.push(Wrote { field, wire, omits })
+        return true
+    }
+    if between(line, "o.flat(", ")") is .Some(_) {
+        me.flat = true
+        return true
+    }
+    false
+}
+
+/// Reads `f.need("w")?` and its like into the field it fills.
+priv fn Codec.fill(mut me: Codec, field: str, text: str) -> bool {
+    let (wire, how) = if between(text, "f.need(", ")?") is .Some(w) { (named(w), How.Need) }
+        else if between(text, "f.value(", ")?") is .Some(w) { (named(w), How.Need) }
+        else if between(text, "f.maybe_value(", ")?") is .Some(w) { (named(w), How.AnyOrNull) }
+        else if between(text, "f.given_value(", ")? ?? std.json.Value.Null") is .Some(w) { (named(w), How.AnyOrNull) }
+        else if between(text, "f.or(", ")?") is .Some(held) {
+            let parts = pieces(held)
+            if parts.len() != 2 { return false }
+            (named(parts[0]), How.Or { filled: parts[1].clone() })
+        } else {
+            let name = ident(text)
+            match between(text, "$name(f.need(", ")?)") {
+                .Some(w) if !name.is_empty() => (named(w), How.Through { name }),
+                _ => return false,
+            }
+        }
+    let .Some(wire) = wire else { return false }
+    me.reads.push(Reads { field: field.clone(), wire, how })
+    true
+}
+
+/// Reads `{ a: READ, b }`'s pieces: a name alone is one a `let` read.
+priv fn Codec.fill_all(mut me: Codec, parts: [str]) {
+    for p in parts {
+        let name = ident(p)
+        if name == p && seq.find(seq.map(me.reads, { r => r.field.clone() }), { f => f == name }).is_some() { continue }
+        let ok = match between(p, "$name: ", "") { .Some(text) => me.fill(name, text), .None => false }
+        if !ok { me.unread.push(p.clone()) }
+    }
+}
+
+/// The lines of a codec's other two functions, where they are not the ones
+/// every codec has: `from_json` reads as `from_json_at` does, and a field of
+/// this type left out is refused, not filled in.
+priv fn beside(name: str, lines: [str]) -> Vec<str> {
+    seq.joined(
+        seq.keep(method(lines, "from_json"), { l => l != "$name.from_json_at(bytes, mut at, 0)?" }),
+        seq.keep(method(lines, "absent"), { l => !l.starts_with("fail ") }),
+    )
+}
+
+/// The codec of a struct `x`, whose fields these are.
+pub fn struct_codec(name: str, fields: [str], lines: [str]) -> Codec {
+    let c = Codec.new()
+    c.unread = beside(name, lines)
+    let as_said: Vec<(str, str)> = seq.map(fields, { f => ("x.$f", f.clone()) })
+    for l in method(lines, "to_json") {
+        if l is "let o = js.Out.new()" | "o.put(mut out, mut at)" { continue }
+        if !c.write(l, as_said) { c.unread.push(l.clone()) }
+    }
+    let filling = false
+    for l in method(lines, "from_json_at") {
+        if filling {
+            if l == "}" { filling = false } else { c.fill_all(pieces(l)) }
+            continue
+        }
+        if l is "let f = js.fields(bytes, mut at, depth)?" | "x" { continue }
+        if l == "f.done()?" { c.closed = true; continue }
+        let made = base.cut_start(l, "let x = ")
+        if made == "$name {" { filling = true; continue }
+        match between(made, "$name { ", " }") {
+            .Some(held) => c.fill_all(pieces(held)),
+            .None => c.unread.push(l.clone()),
+        }
+    }
+    c
+}
+
+/// A match's arms: what each is of, and its lines (one, or a block's). A
+/// line outside the match that is none of `around` goes to `unread`.
+priv fn arms(lines: [str], on: str, around: [str], mut unread: Vec<str>) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    let i = 0u64
+    while i < lines.len() && lines[i] != on {
+        if !seq.has(around, lines[i]) { unread.push(lines[i].clone()) }
+        i += 1
+    }
+    i += 1
+    while i < lines.len() && lines[i] != "}" {
+        let (head, rest) = base.split_once(lines[i], " => ") ?? (lines[i].clone(), "")
+        i += 1
+        let body: Vec<str> = [base.cut_end(rest, ",")]
+        // a block, or a value whose fields are a line each
+        if rest.ends_with("{") {
+            while i < lines.len() && !(lines[i] is "}" | "},") {
+                body.push(lines[i].clone())
+                i += 1
+            }
+            i += 1
+        }
+        out.push((head, body))
+    }
+    i += 1
+    while i < lines.len() {
+        if !seq.has(around, lines[i]) { unread.push(lines[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+/// The codec of an enum told apart by `tag`: each variant's, as it is
+/// written and read, and the lines it does not know.
+pub fn tagged_codec(name: str, tag: str, lines: [str]) -> (Vec<Arm>, Vec<str>) {
+    let out: Vec<Arm> = []
+    let unread = beside(name, lines)
+    for (head, body) in arms(method(lines, "to_json"), "match x {", ["let o = js.Out.new()", "o.put(mut out, mut at)"], mut unread) {
+        let variant = ident(base.cut_start(head, "."))
+        let c = Codec.new()
+        let as_said: Vec<(str, str)> = seq.map(pieces(between(head, ".$variant { ", " }") ?? ""), { p =>
+            let (field, value) = base.split_once(p, ": ") ?? (p.clone(), p.clone())
+            (value, field)
+        })
+        let said: Option<str> = .None
+        for l in body {
+            if l == "{" { continue }
+            if between(l, "o.field(\"$tag\", ", ")") is .Some(t) && said.is_none() { said = named(t); continue }
+            if !c.write(l, as_said) { c.unread.push(l.clone()) }
+        }
+        match said {
+            .Some(t) => out.push(Arm { variant, tag: t, codec: c }),
+            .None => unread.push(head.clone()),
+        }
+    }
+    let read: Vec<str> = []
+    let around = ["let start = at", "let f = js.fields(bytes, mut at, depth)?", "let kind: str = f.need(\"$tag\")?"]
+    for (head, body) in arms(method(lines, "from_json_at"), "match kind {", around, mut unread) {
+        // a tag it does not know is refused, not read as something else
+        if head == "_" && body[0].starts_with("fail ") { continue }
+        let at = 0u64
+        while at < out.len() && head != "\"${out[at].tag}\"" { at += 1 }
+        if at == out.len() || seq.has(read, head) { unread.push(head.clone()); continue }
+        read.push(head.clone())
+        let made = "$name.${out[at].variant}"
+        out[at].codec.read_arm(made, body)
+    }
+    for a in out {
+        if !seq.has(read, "\"${a.tag}\"") { unread.push("no reader of ${a.tag}") }
+    }
+    (out, unread)
+}
+
+/// Reads an arm that makes `made`: `X.V`, `X.V { … }`, `X.V(f.rest()?)`,
+/// or a block of `let`s that ends in one.
+priv fn Codec.read_arm(mut me: Codec, made: str, body: [str]) {
+    let filling = false
+    for l in body {
+        if l == "{" || l == made { continue }
+        if filling { me.fill_all(pieces(l)); continue }
+        if l == "f.done()?" { me.closed = true; continue }
+        if l == "$made {" { filling = true; continue }
+        if l == "$made(f.rest()?)" { me.flat = true; continue }
+        if between(l, "$made(js.read<", ">(f.rest_value()?)?)") is .Some(_) { me.flat = true; me.through = true; continue }
+        if between(l, "$made { ", " }") is .Some(held) { me.fill_all(pieces(held)); continue }
+        if between(l, "let ", "") is .Some(rest) && base.split_once(rest, " = ") is .Some((field, text)) && me.fill(field, text) { continue }
+        me.unread.push(l.clone())
+    }
+}
+
+/// The body of a type's codec by hand.
+pub fn Source.codec_of(me: Source, path: str) -> Vec<str> fails { base.Oops } {
+    me.codecs.get(path) ?? fail base.oops("$path has no codec by hand")
+}
+
+/// The body of a type's own function, that its codec calls.
+priv fn Source.fn_of(me: Source, def: Def, f: str) -> Vec<str> fails { base.Oops } {
+    me.fns.get("${def.path}.$f") ?? fail base.oops("${def.path}: read and written by its name, and has no `$f`")
+}
+
+/// The names an enum's `as_str` gives its variants, held to what its
+/// `parse` reads: a variant and its name each, and the variant an unknown
+/// name reads as, if its codec has one.
+pub fn Source.names_by_hand(me: Source, def: Def) -> (Vec<(str, str)>, Option<str>) fails { base.Oops } {
+    let names: Vec<(str, str)> = []
+    for l in seq.map(me.fn_of(def, "as_str")?, { l => base.trimmed(l) }) {
+        let .Some((v, n)) = base.split_once(base.cut_end(l, ","), " => ") else { continue }
+        names.push((base.cut_start(v, "."), named(n) ?? fail base.oops("${def.path}: `$l` is no name")))
+    }
+    for v in def.variants {
+        if seq.keep(names, { n => n.0 == v.name }).len() != 1 { fail base.oops("${def.path}: ${v.name} has no name of its own in `as_str`") }
+    }
+    let reads = method(me.codec_of(def.path)?, "from_json_at")
+    let other = seq.find_map(reads, { l => between(l, "${def.name}.parse(name) ?? ${def.name}.", "") })
+    let read = seq.map(me.fn_of(def, "parse")?, { l => base.trimmed(l) })
+    for (v, n) in names {
+        let arm = "\"$n\" => .Some(${def.name}.$v),"
+        if seq.has(read, arm) == (other == .Some(v.clone())) { fail base.oops("${def.path}: `$n` is written for $v, and `parse` does not read it as that") }
+    }
+    let known = ["let name: str = std.json.get_str(bytes, mut at)?", "${def.name}.parse(name) ?? ${def.name}.${other.clone() ?? ""}"]
+    let writes = method(me.codec_of(def.path)?, "to_json")
+    if !beside(def.name, me.codec_of(def.path)?).is_empty() || other.is_none() || reads != known || writes != ["js.write(std.json.encode(x.as_str()), mut out, mut at)"] {
+        fail base.oops("${def.path}: a codec by its name that this reader does not know (xtask/wire/codec.blood)")
+    }
+    (names, other)
+}

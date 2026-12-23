@@ -1,0 +1,37 @@
+namespace base
+
+test "either is the first there is" {
+    assert either<u64>(.Some(1), .Some(2)) == .Some(1)
+    assert either<u64>(.None, .Some(2)) == .Some(2)
+    assert either<u64>(.None, .None).is_none()
+}
+
+test "a trim takes every one at its end alone" {
+    assert trim_end("a//", "/") == "a"
+    assert trim_end("//", "/") == ""
+    assert trim_end("a/b", "/") == "a/b"
+    assert trim_end("0.1000", "0") == "0.1"
+    assert trim_end("é€€", "€") == "é"
+    assert trim_start("//a/", "/") == "a/"
+    assert trim_start("//", "/") == ""
+    assert trim_start("a", "/") == "a"
+    assert trim_start("€€é", "€") == "é"
+}
+
+test "the last part is what follows the last separator" {
+    assert last_part("a.b.c", ".") == "c"
+    assert last_part("abc", ".") == "abc"
+    assert last_part("a.", ".") == ""
+}
+
+test "each character is written as f says" {
+    assert map_chars("a\nb€", { c => if c == '\n' { std.text.Char(' ') } else { c } }) == "a b€"
+    assert is_graphic('~') && is_graphic('!') && !is_graphic(' ') && !is_graphic(0x7F)
+}
+
+test "characters picked, tested and counted out" {
+    assert any_char("aé", { c => c == 0xE9 }) && !any_char("ab", { c => c == 0xE9 }) && !any_char("", { _ => true })
+    assert every_char("aa", { c => c == 'a' }) && !every_char("ab", { c => c == 'a' }) && every_char("", { _ => false })
+    assert keep_chars("a-é-b", { c => c != '-' }) == "aéb"
+    assert concat(["a", "", "b"]) == "ab"
+}

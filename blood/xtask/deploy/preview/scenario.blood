@@ -1,0 +1,413 @@
+/// Persistent and disposable scenarios on a branch preview.
+namespace fragment.xtask.deploy.preview.scenario
+
+priv const USAGE: str = "cargo xtask scenario
+  up calendar [--on preview] [--config <dev.jsonc>] [--attach <branch> --release <commit>]
+  up world [--roles <a,b,...>] [--max-paid-calls <N>] [--exec <trusted-seed-program>] [preview deployment options]
+  run world [--roles <a,b,...>] [--max-paid-calls <N>] --exec <trusted-program> [preview deployment options]
+  status | paths | open [--role <role>] [--path </relative/path>] [--capture <png>]
+  reset --run <id> [--exec <trusted-seed-program>] | sync --run <id> | down --run <id>
+  run calendar (--capture <png> | --exec <trusted-program>) [--dir <skill-directory>] [same deployment options as up]
+  run calendar --on local|box --exec <trusted-program>  (replay the built release in cell/build)
+  run calendar --team --exec <trusted-program> [preview deployment options]
+  skill --run <id> --dir <skill-directory>
+  clean
+  teardown --branch <managed-name> [--dry-run]    after down, irreversible
+  --checkout <path> targets another trusted Fragment worktree. A deployment
+  runs its code with the dev account token.
+up reuses this worktree's run. reset replaces its people. Only a new world
+runs a seed program. Supply it again on reset. down removes only
+that run. clean retries interrupted run cleanup. An attached branch is never
+deployed to or torn down. Set CHROME_BIN to an isolated launcher for open/run."
+
+@derive(Default)
+struct Args {
+    options: fragment.xtask.deploy.preview.Options,
+    action: str,
+    run: Option<str>,
+    capture: Option<str>,
+    program: Option<str>,
+    skill: Option<str>,
+    target: Option<str>,
+    team: bool,
+    world: bool,
+    roles: Option<Vec<str>>,
+    paid: Option<u64>,
+    role: Option<str>,
+    path: Option<str>,
+}
+
+fn parse(args: [str]) -> Args fails { base.Oops } {
+    let it = sh.words(args)
+    let action = it.next() ?? fail base.oops(USAGE)
+    let start = action is "up" | "run"
+    let change = action is "reset" | "sync" | "down" | "skill"
+    if !(start || change || action is "open" | "status" | "paths" | "clean" | "teardown") { fail base.oops(USAGE) }
+    let scenario = if start { it.next() ?? fail base.oops(USAGE) } else { "" }
+    if start && !(scenario is "calendar" | "world") { fail base.oops(USAGE) }
+    let world = scenario == "world"
+    let out = Args { action, world, ..Args.default() }
+    while it.next() is .Some(flag) {
+        if flag == "--team" && !world && out.action == "run" && !out.team {
+            out.team = true
+            continue
+        }
+        if flag == "--dry-run" && out.action == "teardown" && !out.options.dry {
+            out.options.dry = true
+            continue
+        }
+        let value = it.next() ?? fail base.oops(USAGE)
+        if value.starts_with("--") { fail base.oops(USAGE) }
+        out.flagged(flag, value, start, change)?
+    }
+    out.agrees(change)?
+    out
+}
+
+/// One flag that takes a value, where the action takes it and it is new.
+priv fn Args.flagged(mut out: Args, flag: str, value: str, start: bool, change: bool) fails { base.Oops } {
+    let world = out.world
+    match flag {
+        "--branch" if out.action == "teardown" && out.options.branch.is_none() => { out.options.branch = .Some(value.clone()) }
+        "--checkout" if out.options.checkout.is_none() => { out.options.checkout = .Some(value.clone()) }
+        "--dir" if !world && out.action is "skill" | "run" && out.skill.is_none() => { out.skill = .Some(value.clone()) }
+        "--on" if start && out.target.is_none() && value is "box" | "local" | "preview" => { out.target = .Some(value.clone()) }
+        "--config" if start && out.options.config.is_none() => { out.options.config = .Some(value.clone()) }
+        "--attach" if start && out.options.attach.is_none() && fragment.proto.valid_branch(value) && !(value is "preview" | "production") => {
+            out.options.attach = .Some(value.clone())
+        }
+        "--release" if start && out.options.release.is_none() && fragment.core.release.valid(value) => { out.options.release = .Some(value.clone()) }
+        "--run" if change && out.run.is_none() => { out.run = .Some(value.clone()) }
+        "--roles" if world && out.roles.is_none() => { out.roles = .Some(fragment.devstack.scenario.roles(value)?) }
+        "--max-paid-calls" if world && out.paid.is_none() => {
+            let n = nums.read_u64(value) ?? fail base.oops("--max-paid-calls needs a whole number")
+            if n > MAX { fail base.oops("--max-paid-calls is at most $MAX") }
+            out.paid = .Some(n)
+        }
+        "--role" if out.action == "open" && out.role.is_none() => {
+            fragment.devstack.scenario.check_role(value)?
+            out.role = .Some(value.clone())
+        }
+        "--path" if out.action == "open" && out.path.is_none() => {
+            fragment.devstack.scenario.check_path(value)?
+            out.path = .Some(value.clone())
+        }
+        "--exec" if (world || out.action is "run" | "reset") && out.program.is_none() => { out.program = .Some(value.clone()) }
+        "--capture" if !world && out.action is "open" | "run" && out.capture.is_none() => { out.capture = .Some(value.clone()) }
+        _ => fail base.oops(USAGE),
+    }
+}
+
+priv const MAX: u64 = fragment.core.levers.E2E_PAID_CALLS_MAX
+
+/// Whether the flags given go together.
+priv fn Args.agrees(out: Args, change: bool) fails { base.Oops } {
+    let o = out.options
+    if out.target is .Some("box" | "local") {
+        let alone = o.checkout.is_none() && o.config.is_none() && o.attach.is_none() && out.skill.is_none() && !out.team
+        if !(!out.world && out.program.is_some() && alone) { fail base.oops("use run calendar --on box|local --exec <program>") }
+    }
+    if out.team && !(out.program.is_some() && out.skill.is_none()) { fail base.oops("use --team with --exec") }
+    if (out.action == "teardown") != o.branch.is_some() { fail base.oops(USAGE) }
+    if out.action == "skill" && out.skill.is_none() { fail base.oops(USAGE) }
+    if !(o.attach.is_some() == o.release.is_some()
+        && change == out.run.is_some()
+        && (out.action != "run" || out.capture.is_some() != out.program.is_some())) { fail base.oops(USAGE) }
+}
+
+struct World {
+    roles: Vec<str>,
+    paid: u64,
+}
+
+fn World.recorded(facts: std.json.Value) -> Option<World> fails { base.Oops } {
+    if js.at(facts, "scenario") != js.text("world") {
+        return .None
+    }
+    let people = js.object(js.at(facts, "people")) ?? fail base.oops("missing world roles")
+    if !people.contains("owner") { fail base.oops("missing owner") }
+    let roles = fragment.devstack.scenario.role_names(people.keys())?
+    let paid = js.at(js.at(facts, "providers"), "paid_calls").as_u64() ?? fail base.oops("missing world budget")
+    if paid > MAX { fail base.oops("invalid world budget") }
+    .Some(World { roles, paid })
+}
+
+// Omission is allowed, explicit null is not. Deserialize the envelope as a
+// struct so duplicate fields cannot hide an earlier value.
+priv struct Receipt {
+    landing_path: Option<str>,
+    fragments: std.json.Value,
+    world: Option<std.json.Value>,
+}
+
+impl std.Json for Receipt {
+    fn to_json(r: Receipt, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("landing_path", r.landing_path)
+        o.field("fragments", r.fragments)
+        o.field("world", r.world)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Receipt.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = js.fields(bytes, mut at, depth)?
+        let landing_path: Option<str> = f.given("landing_path")?
+        let fragments = f.given_value("fragments")? ?? js.obj([])
+        let world = f.given_value("world")?
+        f.done()?
+        if js.object(fragments).is_none() { fail js.refused(start, "expected a map of fragments") }
+        if world is .Some(w) && js.object(w).is_none() { fail js.refused(start, "expected a map of the world") }
+        Receipt { landing_path, fragments, world }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a scenario receipt")
+    }
+}
+
+/// What a receipt may never carry, at any depth.
+priv const PRIVATE: [str; 7] = ["cli_home", "storage_state", "secret_key", "cookies", "email", "session", "token"]
+
+fn apply_receipt(mut facts: std.json.Value, bytes: [u8]) fails { base.Oops } {
+    if !sh.text(bytes).trim_start().starts_with("{") { fail base.oops("expected a scenario receipt object") }
+    let receipt = js.decode_bytes<Receipt>(bytes) catch { e => fail base.within(base.oops(js.says(e)), "invalid scenario receipt") }
+    // Trusted programs must supply public metadata. Catch accidental copies
+    // of the private handoff, CLI config, pairing journal or browser state.
+    let values: Vec<std.json.Value> = [receipt.fragments.clone()]
+    if receipt.world is .Some(world) { values.push(world.clone()) }
+    while values.try_pop() is .Some(value) {
+        for item in js.items(value) { values.push(item.clone()) }
+        for (key, held) in js.members(value) {
+            if seq.has(PRIVATE, key) { fail base.oops("private field in scenario receipt") }
+            values.push(held.clone())
+        }
+    }
+    if receipt.landing_path is .Some(path) {
+        fragment.devstack.scenario.check_path(path)?
+        let platform = js.at(facts, "platform").as_str() ?? fail base.oops("missing platform")
+        js.put(mut facts, "url", js.text("$platform$path"))
+    }
+    if js.object(js.at(facts, "fragments")).is_none() { fail base.oops("missing fragments") }
+    for (name, held) in js.members(receipt.fragments) {
+        js.set(mut facts, ["fragments", name.clone()], held.clone())
+    }
+    if receipt.world is .Some(world) {
+        js.put(mut facts, "world", world.clone())
+    }
+}
+
+/// `value`, laid out for the terminal or a program, or written to a file.
+priv fn keep(path: str, value: std.json.Value) needs { task.All } fails { base.Oops } {
+    fragment.xtask.deploy.preview.write(path, js.bytes_of(value))?
+}
+
+priv fn read_facts(path: str) -> std.json.Value needs { task.All } fails { base.Oops } {
+    sh.parse_bytes(sh.read(path)?)?
+}
+
+/// The two places a person's CLI and browser state are kept.
+priv fn person(cli_home: str, storage_state: str) -> std.json.Value {
+    js.obj([("cli_home", js.text(cli_home)), ("storage_state", js.text(storage_state))])
+}
+
+fn invoke(env: fragment.xtask.deploy.preview.Environment, action: str, id: str) needs { task.All } fails { base.Oops } {
+    invoke_with(env, action, id, .None, .None)?
+}
+
+fn invoke_with(env: fragment.xtask.deploy.preview.Environment, action: str, id: str, world: Option<World>, args: Option<Args>) needs { task.All } fails { base.Oops } {
+    let binaries = paths.join(fragment.devstack.repo_root(), "target/scenario-tools")
+    let command = proc.Command.new(paths.join(binaries, "fragment-e2e"))
+    for key in ["SKILL", "ROLES", "ROLE", "PATH"] {
+        command = command.env_remove("FRAGMENT_SCENARIO_$key")
+    }
+    if world is .Some(w) {
+        command = command.env("FRAGMENT_SCENARIO_ROLES", std.text.join(w.roles, ","))
+    }
+    if args is .Some(a) {
+        if a.skill is .Some(path) { command = command.env("FRAGMENT_SCENARIO_SKILL", sh.canonicalize(path)?) }
+        if a.role is .Some(role) { command = command.env("FRAGMENT_SCENARIO_ROLE", role) }
+        if a.path is .Some(path) { command = command.env("FRAGMENT_SCENARIO_PATH", path) }
+    }
+    let zone = env.deployment.zone ?? fail base.oops("missing zone")
+    let paid = match world { .Some(w) => w.paid, .None => 0 }
+    let secret = env.deployment.test_secret_file ?? fail base.oops("missing test secret")
+    command = command
+        .args(["scenario", action.clone(), paths.join(env.dir, id), id.clone(), env.state.release.clone(), "--hosted"])
+        .args(["--zone", zone.clone(), "--branch", env.state.branch.clone(), "--max-paid-calls", "$paid"])
+        .args(["--secret-file", fragment.xtask.deploy.expand(secret)])
+        .env("FRAGMENT_BIN", paths.join(binaries, "fragment"))
+        .env_remove("CLOUDFLARE_API_TOKEN")
+        .stdout(.To { fd: 2 })
+    if action != "open" {
+        command = command.stdin(.To { fd: env.guard })
+    }
+    if !sh.status(command)?.success() { fail base.oops("scenario $action failed for run $id") }
+}
+
+fn manifest(env: fragment.xtask.deploy.preview.Environment, id: str) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let facts = read_facts(paths.join(paths.join(env.dir, id), "facts.json"))?
+    let platform = "https://${env.host()?}"
+    if !(js.at(facts, "run") == js.text(id) && js.at(facts, "platform") == js.text(platform)) { fail base.oops("wrong run directory") }
+    js.put(mut facts, "version", js.of(1u64))
+    if facts.get_view("scenario").is_none() || js.at(facts, "scenario") == js.text("calendar") {
+        js.put(mut facts, "scenario", js.text("calendar"))
+        js.put(mut facts, "providers", js.obj([("sign_in", js.text("test")), ("calendar", js.text("native")), ("paid_calls", js.of(0u64))]))
+    } else if js.at(facts, "scenario") != js.text("world") {
+        fail base.oops("unknown scenario")
+    }
+    let names = fragment.xtask.deploy.names(env.deployment, .Some(env.state.branch.clone()))?
+    let mark = names.label_suffix ?? fail base.oops("missing branch mark")
+    js.put(mut facts, "label_prefix", js.text("${fragment.core.levers.E2E_LABEL_PREFIX}$id-"))
+    js.put(mut facts, "label_room", js.of(fragment.proto.label_room(mark)))
+    js.put(mut facts, "target", js.text("preview"))
+    js.put(mut facts, "branch", js.text(env.state.branch))
+    js.put(mut facts, "release", js.text(env.state.release))
+    js.put(mut facts, "source", js.text(env.state.source))
+    js.put(mut facts, "attached", js.yes(env.state.attached))
+    let digests: Vec<str> = []
+    for pin in fragment.xtask.deploy.pinned_images(env.deployment) {
+        let parts = pin.split_once("@") catch { _ => continue }
+        digests.push(parts.after.clone())
+    }
+    js.put(mut facts, "images", js.of(digests))
+    facts
+}
+
+fn paths_of(env: fragment.xtask.deploy.preview.Environment, id: str, facts: std.json.Value) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let dir = paths.join(env.dir, id)
+    let out = person(paths.join(dir, "cli"), paths.join(dir, "storage.json"))
+    js.put(mut out, "run", js.text(id))
+    js.put(mut out, "people", js.obj([]))
+    let people = js.object(js.at(facts, "people")) ?? fail base.oops("missing scenario people")
+    for role in people.keys() {
+        let theirs = fragment.devstack.scenario.role_dir(dir, role)?
+        js.set(mut out, ["people", role.clone()], person(paths.join(theirs, "cli"), paths.join(theirs, "storage.json")))
+    }
+    let viewer_state = paths.join(dir, "viewer.json")
+    if js.at(facts, "scenario") == js.text("calendar") && files.is_file(viewer_state) {
+        let viewer = person(paths.join(dir, "viewer"), viewer_state)
+        js.set(mut out, ["people", "viewer"], viewer.clone())
+        js.put(mut out, "viewer", viewer)
+    }
+    out
+}
+
+// Keep the lock and the pending run until the consumer has finished.
+// Only trusted local programs should receive the run's credentials.
+fn consume(env: fragment.xtask.deploy.preview.Environment, id: str, mut said: std.json.Value, program: str) needs { task.All } fails { base.Oops } {
+    let dir = paths.join(env.dir, id)
+    let public = paths.join(dir, "scenario.json")
+    let secrets = paths.join(dir, "paths.json")
+    keep(public, said)?
+    keep(secrets, paths_of(env, id, said)?)?
+    let receipt = paths.join(dir, "receipt.json")
+    let is_world = js.at(said, "scenario") == js.text("world")
+    let command = proc.Command.new(program).env_remove("FRAGMENT_SCENARIO_RECEIPT")
+    if is_world {
+        command = command.env("FRAGMENT_SCENARIO_RECEIPT", receipt)
+    }
+    let status = sh.status(command
+        .env("FRAGMENT_SCENARIO", public)
+        .env("FRAGMENT_SCENARIO_PATHS", secrets)
+        .env_remove("CLOUDFLARE_API_TOKEN")
+        .stdin(.To { fd: env.guard })
+        .stdout(.To { fd: 2 }))?
+    if !status.success() { fail base.oops("scenario program exited with $status") }
+    if is_world && files.exists(receipt) {
+        if !sh.symlink_metadata(receipt)?.is_file() { fail base.oops("expected a regular receipt file") }
+        apply_receipt(mut said, sh.read(receipt)?)?
+        keep(paths.join(dir, "facts.json"), said)?
+        keep(public, said)?
+    }
+}
+
+fn active_world(env: fragment.xtask.deploy.preview.Environment, id: str, args: Args) -> Option<World> needs { task.All } fails { base.Oops } {
+    let facts = manifest(env, id)?
+    let recorded = World.recorded(facts)?
+    if args.action == "up" {
+        if args.world != recorded.is_some() { fail base.oops("different active scenario. Use scenario down --run $id first") }
+        if recorded is .Some(world) {
+            let same_paid = match args.paid { .Some(n) => n == world.paid, .None => true }
+            let same_roles = match args.roles { .Some(r) => r == world.roles, .None => true }
+            if !(same_paid && same_roles) { fail base.oops("different active roles or budget. Use scenario down --run $id first") }
+            if args.program.is_some() {
+                os.warn("Reusing the active world. To seed again use reset --run $id --exec <program>.")
+            }
+        }
+    }
+    if recorded.is_some() {
+        if args.action == "skill" { fail base.oops("skill requires a calendar scenario") }
+        if args.role is .Some(role) && js.at(facts, "people").get_view(role).is_none() { fail base.oops("unknown world role $role") }
+    } else {
+        if args.program.is_some() { fail base.oops("reset --exec requires a world scenario") }
+        let theirs = match args.path { .Some(p) => p == "/schedules", .None => true } && match args.role { .Some(r) => r == "owner", .None => true }
+        if !theirs { fail base.oops("calendar opens the owner's /schedules") }
+    }
+    recorded
+}
+
+fn provision(mut env: fragment.xtask.deploy.preview.Environment, args: Args, world: Option<World>) -> (str, std.json.Value) needs { task.All } fails { base.Oops } {
+    // Resolve a missing seed program before lending a fresh allowance.
+    let program: Option<str> = match args.program {
+        .Some(p) => .Some(sh.canonicalize(p) catch { e => fail base.within(e, "cannot resolve scenario program") }),
+        .None => .None,
+    }
+    let id = seed(mut env, world)?
+    if args.skill.is_some() {
+        invoke_with(env, "skill", id, .None, .Some(args.clone()))?
+    }
+    if args.team {
+        invoke(env, "team", id)?
+    }
+    let evidence = manifest(env, id)?
+    if args.team {
+        if js.pointer(evidence, "/people/viewer/id").and_then({ move v => v.as_str() }).is_none() { fail base.oops("missing viewer") }
+        js.set(mut evidence, ["providers", "google_calendar"], js.text("simulated_events_list"))
+        js.put(mut evidence, "checks", js.obj([("hidden_before_share", js.yes(true)), ("viewer_read", js.yes(true)), ("viewer_write_denied", js.yes(true)), ("imported_all_day", js.yes(true))]))
+    }
+    if program is .Some(p) {
+        if args.action == "run" {
+            js.put(mut evidence, "disposable", js.yes(true))
+        }
+        consume(env, id, mut evidence, p)?
+        env.verify()?
+    } else if args.capture.is_some() {
+        capture(env, id, args)?
+        js.put(mut evidence, "capture", js.of(args.capture))
+    }
+    (id, evidence)
+}
+
+fn clean(mut env: fragment.xtask.deploy.preview.Environment) needs { task.All } fails { base.Oops } {
+    while seq.last(env.state.pending) is .Some(id) {
+        let dir = paths.join(env.dir, id)
+        if files.exists(dir) {
+            invoke(env, "sweep", id) catch { e => fail base.within(e, "run is still recorded. Retry with scenario clean") }
+            sh.remove_dir_all(dir)?
+        }
+        let _ = env.state.pending.try_pop()
+        env.save()?
+    }
+}
+
+fn seed(mut env: fragment.xtask.deploy.preview.Environment, world: Option<World>) -> str needs { task.All } fails { base.Oops } {
+    let id = fragment.devstack.random_hex(5)
+    let dir = paths.join(env.dir, id)
+    files.create_dir_mode(dir, 0o700) catch { e => fail base.oops("$e") }
+    env.state.pending.push(id.clone())
+    env.save()?
+    invoke_with(env, if world.is_some() { "seed-world" } else { "seed" }, id, world, .None)?
+    id
+}
+
+fn capture(env: fragment.xtask.deploy.preview.Environment, id: str, args: Args) needs { task.All } fails { base.Oops } {
+    let path = args.capture ?? fail base.oops(USAGE)
+    invoke_with(env, "capture", id, .None, .Some(args.clone()))?
+    let shot = sh.read(paths.join(paths.join(env.dir, id), "capture.png"))?
+    let out = files.Open { write: true, create_new: true, mode: 0o600, ..files.how() }.open(path) catch { e => fail base.oops("$e") }
+    let done = try out.write_all(shot)
+    out.close()
+    if done is .Err(e) { fail base.oops("$e") }
+}

@@ -1,0 +1,441 @@
+/// The fixtures of the defaults' checker, as the Rust's tests derive them:
+/// each a type, and the two halves of its codec, given what it fills in for
+/// a field left out and what it leaves out. Their schemas, which say one
+/// default whatever the codec does, are in shapes_fixtures_tests.blood.
+namespace fragment.xtask.wire.fixtures
+
+/// Reads `v` as a `T`, beside another value or none, by a codec's halves.
+fn shown<T: std.Eq>(v: std.json.Value, beside: Option<std.json.Value>, read: |std.json.Value| -> Result<T, std.json.Bad>, write: |T| -> std.json.Value) -> Result<fragment.xtask.wire.defaults.Shown, str> {
+    let x = match read(v) { .Ok(x) => x, .Err(e) => return .Err(js.says(e)) }
+    let same = match beside {
+        .None => true,
+        .Some(b) => match read(b) { .Ok(o) => x == o, .Err(_) => false },
+    }
+    .Ok(fragment.xtask.wire.defaults.Shown { json: write(x), same })
+}
+
+/// The members of `v`, to be taken one by one.
+priv fn open(v: std.json.Value) -> js.In fails { std.json.Bad } {
+    let bytes = js.bytes_of(v)
+    let at = 0u64
+    js.fields(bytes, mut at, 0)?
+}
+
+priv fn made(o: js.Out) -> std.json.Value {
+    base.sure(try js.parse(o.text()), "an object")
+}
+
+priv fn no(what: str) -> std.json.Bad {
+    js.refused(0, what)
+}
+
+/// `{KEY: bool}`: `filled` left out; left out itself while `omit`.
+@derive(Copy, Eq)
+struct Flag {
+    on: bool,
+}
+
+fn read_flag(v: std.json.Value, key: str, filled: bool) -> Flag fails { std.json.Bad } {
+    let f = open(v)?
+    Flag { on: f.or(key, filled)? }
+}
+
+fn write_flag(x: Flag, key: str, omit: Option<bool>) -> std.json.Value {
+    let o = js.Out.new()
+    o.field_if(omit != .Some(x.on), key, x.on)
+    made(o)
+}
+
+/// `{flag: Option<bool>}`, absent `Some(filled)`, and written as nothing.
+@derive(Copy, Eq)
+struct MaybeFlag {
+    flag: Option<bool>,
+}
+
+fn read_maybe(v: std.json.Value, filled: bool) -> MaybeFlag fails { std.json.Bad } {
+    let f = open(v)?
+    MaybeFlag { flag: f.or("flag", Option<bool>.Some(filled))? }
+}
+
+fn write_maybe(x: MaybeFlag, omit: bool) -> std.json.Value {
+    let o = js.Out.new()
+    o.field_if(x.flag != .Some(omit), "flag", x.flag)
+    made(o)
+}
+
+/// `{id, dock}`: `filled` left out, and written as nothing.
+@derive(Eq)
+struct Docked {
+    id: str,
+    dock: bool,
+}
+
+fn read_docked(v: std.json.Value, filled: bool) -> Docked fails { std.json.Bad } {
+    let f = open(v)?
+    Docked { id: f.need("id")?, dock: f.or("dock", filled)? }
+}
+
+fn write_docked(x: Docked, omit: bool) -> std.json.Value {
+    let o = js.Out.new()
+    o.field("id", x.id)
+    o.field_if(x.dock != omit, "dock", x.dock)
+    made(o)
+}
+
+/// `{id}` and a flattened union tagged by `t`: `Docked {dock, kind}`, its
+/// `dock` `filled` left out, or `Other {other: u8}`.
+@derive(Eq)
+enum Flat {
+    Docked { id: str, dock: bool, kind: str },
+    Other { id: str, other: u8 },
+}
+
+fn read_flat(v: std.json.Value, filled: bool) -> Flat fails { std.json.Bad } {
+    let f = open(v)?
+    let id: str = f.need("id")?
+    match f.need<str>("t")? {
+        "Docked" => Flat.Docked { id, dock: f.or("dock", filled)?, kind: f.need("kind")? },
+        "Other" => Flat.Other { id, other: f.need("other")? },
+        _ => fail no("a `t` it does not have"),
+    }
+}
+
+fn write_flat(x: Flat, omit: bool) -> std.json.Value {
+    let o = js.Out.new()
+    match x {
+        .Docked { id, dock, kind } => {
+            o.field("id", id)
+            o.field("t", "Docked")
+            o.field_if(dock != omit, "dock", dock)
+            o.field("kind", kind)
+        }
+        .Other { id, other } => {
+            o.field("id", id)
+            o.field("t", "Other")
+            o.field("other", other)
+        }
+    }
+    made(o)
+}
+
+/// The flags of what a flattened tagged branch nests: `Row {inner: {dock}}`
+/// under `t`, or `Row {children: [{dock}, …]}` under `kind`; or `Other`.
+@derive(Eq)
+struct Rows {
+    id: str,
+    docks: Option<Vec<bool>>,
+    other: u8,
+}
+
+fn read_rows(v: std.json.Value, tag: str, filled: bool) -> Rows fails { std.json.Bad } {
+    let f = open(v)?
+    let id: str = f.need("id")?
+    match f.need<str>(tag)? {
+        "Row" => {
+            let held: Vec<std.json.Value> = if tag == "t" { [f.value("inner")?] } else { f.need("children")? }
+            let docks: Vec<bool> = []
+            for h in held { docks.push(read_flag(h, "dock", filled)?.on) }
+            Rows { id, docks: .Some(docks), other: 0 }
+        }
+        "Other" => Rows { id, docks: .None, other: f.need("other")? },
+        _ => fail no("a tag it does not have"),
+    }
+}
+
+fn write_rows(x: Rows, tag: str, omit: bool) -> std.json.Value {
+    let o = js.Out.new()
+    o.field("id", x.id)
+    match x.docks {
+        .Some(docks) => {
+            o.field(tag, "Row")
+            let held = seq.map(docks, { d => write_flag(.{ on: d }, "dock", .Some(omit)) })
+            if tag == "t" { o.field("inner", held[0]) } else { o.field("children", js.list(held)) }
+        }
+        .None => {
+            o.field(tag, "Other")
+            o.field("other", x.other)
+        }
+    }
+    made(o)
+}
+
+/// `next` in `next`, `layers` deep at most, a leaf's `dock` (false left
+/// out) in the last: how deep it goes, and the leaf.
+@derive(Copy, Eq)
+struct Layers {
+    deep: u64,
+    dock: Option<bool>,
+}
+
+fn read_layers(v: std.json.Value, layers: u64) -> Layers fails { std.json.Bad } {
+    let at = v.clone()
+    for deep in 0..layers {
+        let f = open(at)?
+        at = f.maybe_value("next")? ?? return Layers { deep, dock: .None }
+    }
+    Layers { deep: layers, dock: .Some(read_flag(at, "dock", false)?.on) }
+}
+
+fn write_layers(x: Layers) -> std.json.Value {
+    let out = match x.dock { .Some(d) => write_flag(.{ on: d }, "dock", .Some(false)), .None => js.obj([]) }
+    for _ in 0..x.deep { out = js.obj([("next", out)]) }
+    out
+}
+
+/// A recursive type: `{child, flag}`, its flags from the root down, true
+/// left out.
+@derive(Eq)
+struct Tree {
+    flags: Vec<bool>,
+}
+
+fn read_tree(v: std.json.Value) -> Tree fails { std.json.Bad } {
+    let flags: Vec<bool> = []
+    let at: Option<std.json.Value> = .Some(v.clone())
+    while at is .Some(here) {
+        let f = open(here)?
+        flags.push(f.or("flag", true)?)
+        at = f.maybe_value("child")?
+    }
+    Tree { flags }
+}
+
+fn write_tree(x: Tree) -> std.json.Value {
+    let out: Option<std.json.Value> = .None
+    for flag in seq.reversed(x.flags) {
+        let o = js.Out.new()
+        o.field_if(out.is_some(), "child", out)
+        o.field_if(!flag, "flag", flag)
+        out = .Some(made(o))
+    }
+    base.must(out, "a tree has a root")
+}
+
+/// An enum tagged by `kind`, each of whose variants has a `dock`: those of
+/// `on` read true of one left out, `off` false.
+@derive(Eq)
+struct Kinded {
+    kind: str,
+    dock: bool,
+}
+
+fn read_kinded(v: std.json.Value, on: [str], off: [str]) -> Kinded fails { std.json.Bad } {
+    let f = open(v)?
+    let kind: str = f.need("kind")?
+    if !seq.has(on, kind) && !seq.has(off, kind) { fail no("a kind it does not have") }
+    let dock = f.or("dock", seq.has(on, kind))?
+    Kinded { kind, dock }
+}
+
+fn write_kinded(x: Kinded, on: [str]) -> std.json.Value {
+    let o = js.Out.new()
+    o.field("kind", x.kind)
+    o.field_if(x.dock != seq.has(on, x.kind), "dock", x.dock)
+    made(o)
+}
+
+/// A name refused under two characters.
+@derive(Eq)
+struct Name {
+    text: str,
+}
+
+priv fn name_of(text: str) -> Name fails { std.json.Bad } {
+    if text.len() < 2 { fail no("${base.quoted(text)} is too short") }
+    Name { text: text.clone() }
+}
+
+/// D1: `{id: Name, dock}`, its default false, and beside it nested in a
+/// tagged branch (`{kind: "a", inner: {name, dock}}`) or in a flattened
+/// struct (`{id, name, dock}`).
+@derive(Eq)
+struct Named {
+    name: Name,
+    dock: bool,
+    other: Option<u8>,
+}
+
+fn read_named(v: std.json.Value, key: str) -> Named fails { std.json.Bad } {
+    let f = open(v)?
+    if key == "name" { let _ = f.need<str>("id")? }
+    Named { name: name_of(f.need<str>(key)?)?, dock: f.or("dock", false)?, other: .None }
+}
+
+fn write_named(x: Named, key: str) -> std.json.Value {
+    let o = js.Out.new()
+    o.field(key, x.name.text)
+    o.field_if(x.dock, "dock", x.dock)
+    made(o)
+}
+
+fn read_nest(v: std.json.Value) -> Named fails { std.json.Bad } {
+    let f = open(v)?
+    match f.need<str>("kind")? {
+        "a" => {
+            let inner = f.value("inner")?
+            let i = open(inner)?
+            Named { name: name_of(i.need<str>("name")?)?, dock: i.or("dock", false)?, other: .None }
+        }
+        "b" => Named { name: Name { text: "" }, dock: false, other: .Some(f.need("other")?) },
+        _ => fail no("a kind it does not have"),
+    }
+}
+
+fn write_nest(x: Named) -> std.json.Value {
+    match x.other {
+        .Some(n) => js.obj([("kind", js.text("b")), ("other", js.of(n))]),
+        .None => js.obj([("kind", js.text("a")), ("inner", write_named(x, "name"))]),
+    }
+}
+
+/// D2: `{n: u32}`, 7 left out, which its writer leaves out under 10. D3: one
+/// written unless 0, and never read (`read` false).
+@derive(Copy, Eq)
+struct Number {
+    n: u32,
+}
+
+fn read_number(v: std.json.Value, read: bool) -> Number fails { std.json.Bad } {
+    let f = open(v)?
+    if read { Number { n: f.or("n", 7u32)? } } else { Number { n: 0 } }
+}
+
+fn write_number(x: Number, omit_under: u32) -> std.json.Value {
+    let o = js.Out.new()
+    o.field_if(x.n >= omit_under, "n", x.n)
+    made(o)
+}
+
+/// What a tagged enum's `mode` is read as.
+@derive(Copy, Eq)
+enum ModeAs {
+    Any,
+    Text,
+    /// `Red` or `Blue`.
+    Mode,
+}
+
+/// F0, F2, F3: `a` reads `mode` as it is asked to; `b` as a `Mode`,
+/// `filled` left out, though its schema forbids it there.
+@derive(Eq)
+struct Moded {
+    kind: str,
+    mode: std.json.Value,
+}
+
+fn read_moded(v: std.json.Value, a: ModeAs, filled: str) -> Moded fails { std.json.Bad } {
+    let f = open(v)?
+    let kind: str = f.need("kind")?
+    let (mode, read_as) = match kind {
+        "a" => (f.value("mode")?, a),
+        "b" => (f.given_value("mode")? ?? js.text(filled), ModeAs.Mode),
+        _ => fail no("a kind it does not have"),
+    }
+    let ok = match read_as { .Any => true, .Text => mode.as_str().is_some(), .Mode => mode.as_str() == .Some("Red") || mode.as_str() == .Some("Blue") }
+    if !ok { fail no("a mode it does not have") }
+    Moded { kind, mode }
+}
+
+fn write_moded(x: Moded, omit: str) -> std.json.Value {
+    let o = js.Out.new()
+    o.field("kind", x.kind)
+    o.field_if(x.kind == "a" || x.mode.as_str() != .Some(omit.clone()), "mode", x.mode)
+    made(o)
+}
+
+/// F1: `{id, f: any, g: Name}`; `f` null and `g` "anon" left out.
+@derive(Eq)
+struct Branched {
+    id: str,
+    f: std.json.Value,
+    g: Name,
+}
+
+fn read_branched(v: std.json.Value) -> Branched fails { std.json.Bad } {
+    let f = open(v)?
+    Branched { id: f.need("id")?, f: f.given_value("f")? ?? std.json.Value.Null, g: name_of(f.or("g", "anon")?)? }
+}
+
+fn write_branched(x: Branched) -> std.json.Value {
+    let o = js.Out.new()
+    o.field("id", x.id)
+    o.field_if(!x.f.is_null(), "f", x.f)
+    o.field_if(x.g.text != "anon", "g", x.g.text)
+    made(o)
+}
+
+/// F4: `a` has an `f`, `b` refuses one, `c` reads one it may lack; each
+/// refuses what it does not know.
+@derive(Eq)
+struct Leafy {
+    kind: str,
+    f: Option<std.json.Value>,
+}
+
+fn read_leafy(v: std.json.Value) -> Leafy fails { std.json.Bad } {
+    let f = open(v)?
+    let kind: str = f.need("kind")?
+    let held: Option<std.json.Value> = match kind {
+        "a" => .Some(f.value("f")?),
+        "b" => .None,
+        "c" => f.maybe_value("f")?,
+        _ => fail no("a kind it does not have"),
+    }
+    f.done()?
+    Leafy { kind, f: held }
+}
+
+fn write_leafy(x: Leafy) -> std.json.Value {
+    let o = js.Out.new()
+    o.field("kind", x.kind)
+    o.field_if(x.f.is_some(), "f", x.f)
+    made(o)
+}
+
+/// Review 4: an untagged enum told apart by a constant its reader never
+/// reads: `A {kind, dock, n: Option<u8>}`, then `B {kind, dock, n: u16}`,
+/// whose `dock` left out is `filled`.
+@derive(Eq)
+struct Shadow {
+    b: bool,
+    kind: str,
+    dock: bool,
+    n: Option<u16>,
+}
+
+fn read_shadow(v: std.json.Value, filled: bool) -> Shadow fails { std.json.Bad } {
+    let f = open(v)?
+    let (kind, dock): (str, Option<bool>) = (f.need("kind")?, f.need("dock")?)
+    let n: Option<u16> = f.need("n")?
+    let b = n is .Some(n) && n > 255
+    Shadow { b, kind, dock: dock ?? (if b { filled } else { true }), n }
+}
+
+fn write_shadow(x: Shadow, omit: bool) -> std.json.Value {
+    let o = js.Out.new()
+    o.field("kind", x.kind)
+    o.field_if(x.dock != (if x.b { omit } else { true }), "dock", x.dock)
+    o.field_if(x.n.is_some(), "n", x.n)
+    made(o)
+}
+
+/// Review 9: an `Eq` written by hand that says any two are the same.
+struct Alike {
+    on: bool,
+}
+
+impl std.Eq for Alike {
+    fn eq(me: Alike, other: Alike) -> bool {
+        true
+    }
+}
+
+fn read_alike(v: std.json.Value, filled: bool) -> Alike fails { std.json.Bad } {
+    let f = open(v)?
+    Alike { on: f.or("flag", filled)? }
+}
+
+/// It writes nothing, whatever it holds.
+fn write_alike(x: Alike) -> std.json.Value {
+    js.obj([])
+}

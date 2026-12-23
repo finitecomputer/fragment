@@ -1,0 +1,319 @@
+namespace fragment.core.wipe_connections
+
+priv fn account(id: str, state: str) -> std.json.Value {
+    js.obj([
+        ("object", js.text("connected_account")),
+        ("id", shape.of(id)),
+        ("state", shape.of(state)),
+        ("created_at", js.text("2026-10-01T00:00:00.000Z")),
+    ])
+}
+
+priv fn list(provider: str, move accounts: std.json.Value) -> std.json.Value {
+    js.obj([
+        ("object", js.text("list")),
+        ("data", js.list([js.obj([
+            ("slug", js.text("other")),
+            ("connected_accounts", js.list([shape.of(account("data_installation_other", "connected"))])),
+        ]), js.obj([("slug", shape.of(provider)), ("connected_account", .Null), ("connected_accounts", shape.of(accounts))])])),
+    ])
+}
+
+/// Goal: the step ends each account the list names at a connection, by
+/// its id, in any state, of one account a person or several, and no
+/// other provider's; it never reaches an account by no id. Method: a
+/// list of three in three states; a single-account entry naming its
+/// one account only as `connected_account`; empty and faulty lists.
+test "the step ends each listed account by its id" {
+    let three = list("google", js.list([shape.of(account("data_installation_b", "needs_reauthorization")), shape.of(account("data_installation_a", "connected")), shape.of(account("data_installation_x", "disconnected"))]))
+    assert listed(three, "google")? == ["data_installation_b", "data_installation_a", "data_installation_x"] // each, in any state, none of `other`'s
+    let compatibility = js.obj([
+        ("data", js.list([js.obj([
+            ("slug", js.text("notion")),
+            ("connected_account", shape.of(account("data_installation_c", "connected"))),
+            ("connected_accounts", .Null),
+        ])])),
+    ])
+    assert listed(compatibility, "notion")? == ["data_installation_c"] // one account a person: by its id too, never by none
+    assert listed(js.obj([("data", js.list([]))]), "google")?.is_empty() // none there: nothing to end
+    assert listed(js.obj([("data", js.list([js.obj([("slug", js.text("google")), ("connected_account", .Null)])]))]), "google")?.is_empty()
+    let many: Vec<std.json.Value> = seq.range(0, 26).map({ i => account("data_installation_$i", "connected") })
+    for bad in [js.obj([]), list("google", js.list([shape.of(account("not an id", "connected"))])), list("google", js.list([js.obj([("state", js.text("connected"))])])), list("google", shape.of(many))] {
+        assert (try listed(bad, "google")).is_err() // {bad}
+    }
+}
+
+/// Goal: a call that stalled past the wipe's step (another finished the
+/// wipe, and someone new may have connected under the same WorkOS
+/// user) changes nothing, nor does one before the step; an old row
+/// that stopped before `registry` stands at it. Method: each count.
+test "the step acts only while the wipe stands before it" {
+    let at = fragment.core.wipe.Step.Connections.index().to_i64()
+    assert (try may_end(.Some(fragment.core.wipe.Progress.recorded(at, false)?))).is_ok()
+    assert (try may_end(.None)).is_err() // no wipe
+    for n in 0..at {
+        assert (try may_end(.Some(fragment.core.wipe.Progress.recorded(n, false)?))).is_err() // before it: {n}
+    }
+    assert (try may_end(.Some(fragment.core.wipe.Progress.recorded(at + 1, false)?))).is_err() // past it
+    assert base.refusal((try may_end(.Some(fragment.core.wipe.Progress.recorded(at + 2, true)?)))).says.contains("its end") // finished: the stale call
+}
+
+/// Goal: a vend and a revoke read as what they say of the grant: a
+/// token to revoke, none left only when Pipes says so in an answer it
+/// gives, and anything else a fault that keeps the account: a 200 cut
+/// short or unreadable (null here), one of no shape Pipes answers, and
+/// the provider's `invalid_token` for the access token Pipes vended (the
+/// refresh token behind it may live). Method: each answer.
+test "a try reads what pipes and the provider said" {
+    assert vended(200, js.obj([("active", js.yes(true)), ("access_token", js.obj([("access_token", js.text("ya29.x"))]))])) == Vended.Token("ya29.x")
+    assert vended(200, js.obj([("active", js.yes(false)), ("error", js.text("needs_reauthorization"))])) == Vended.NoGrant
+    assert vended(200, js.obj([("active", js.yes(false)), ("error", js.text("not_installed"))])) == Vended.NoGrant
+    assert vended(200, js.obj([("active", js.yes(false))])) == Vended.NoGrant // none installed, as the token path says it
+    assert vended(404, std.json.Value.Null) == Vended.NoGrant // the account gone
+    assert (vended(200, js.obj([("active", js.yes(true)), ("access_token", js.obj([("access_token", js.text(""))]))])) is .Failed(_))
+    for bad in [std.json.Value.Null, js.obj([]), js.list([]), js.text("ok"), js.obj([("active", js.text("false"))]), js.obj([("active", .Null)]), js.obj([("active", js.yes(false)), ("error", js.text("rate_limited"))]), js.obj([("active", js.yes(false)), ("error", shape.of(7i64))]), js.obj([("error", js.text("needs_reauthorization"))])] {
+        assert (vended(200, bad) is .Failed(_)) // a 200 of no shape Pipes gives proves nothing: {bad}
+    }
+    for s in [201u16, 401, 409, 429, 500, 503] {
+        assert (vended(s, js.obj([("active", js.yes(false))])) is .Failed(_)) // {s}
+    }
+    assert revoked(200, std.json.Value.Null) == Tried.Revoked
+    let invalid = js.obj([("error", js.text("invalid_token")), ("error_description", js.text("Token expired or revoked"))])
+    assert (revoked(400, invalid) is .Failed(_)) // an access token invalid says nothing of its refresh token
+    let kept: Vec<(u16, std.json.Value)> = [(400, js.obj([("error", js.text("invalid_request"))])), (401, std.json.Value.Null), (500, std.json.Value.Null), (503, js.obj([("error", js.text("invalid_token"))]))]
+    for (s, a) in kept {
+        assert (revoked(s, a) is .Failed(_)) // {s} {a}
+    }
+}
+
+/// One account at Pipes, a provider and the registry's `wipe_revokes`,
+/// each call taking its time on a clock the calls advance.
+priv struct Fake {
+    priv now: i64,
+    priv vend_ms: i64,
+    priv vend: (u16, std.json.Value),
+    priv revoke: (u16, std.json.Value),
+    priv revokes: u32,
+    priv vends: u32,
+    priv delete_fails: bool,
+    priv deleted: bool,
+    priv kept: Kept,
+}
+
+priv fn Fake.new(vend_ms: i64, revoke: (u16, std.json.Value)) -> Fake {
+    let vend: (u16, std.json.Value) = (200, js.obj([("active", js.yes(true)), ("access_token", js.obj([("access_token", js.text("ya29.x"))]))]))
+    Fake { now: 1_000_000, vend_ms, vend, revoke: revoke.clone(), revokes: 0, vends: 0, delete_fails: false, deleted: false, kept: Kept.default() }
+}
+
+/// One call of the step: its 20 s budget, Pipes listed in 2 s, then the account's end.
+priv fn Fake.call(mut me: Fake) -> Wiped {
+    me.call_listed(2_000)
+}
+
+/// One call of the step, Pipes listing in `list_ms`, its account
+/// the call's first, as the cell's (connections.rs `wipe`).
+priv fn Fake.call_listed(mut me: Fake, list_ms: i64) -> Wiped {
+    let deadline = me.now + 20_000
+    me.now += list_ms
+    let w = Wiped.default()
+    if !me.deleted {
+        let kept = me.kept
+        match (try me.end(kept, deadline, w.none_yet())) {
+            .Ok(e) => w.add("google", "data_installation_a", e),
+            .Err(_) => w.cut = true,
+        }
+    }
+    w
+}
+
+/// `end_account` of the fake's one account, over its calls.
+priv fn Fake.end(mut me: Fake, kept: Kept, deadline: i64, first: bool) -> Ending fails { base.Oops } {
+    let held = std.sync.Shared.new_mutex<Fake>(me.clone())
+    let ending = provide { Calls(held) } { try end_account("google", "data_installation_a", true, kept, deadline, first) }
+    me = held.with_mutex({ mut f => f.clone() })
+    held.release_mutex()
+    ending?
+}
+
+/// The fake's calls: the `Vendor` a test's account is ended over.
+priv layer Calls(held: std.sync.Shared<std.sync.Mutex<Fake>>): Vendor {
+    fn now() -> i64 {
+        held.with_mutex({ mut me => me.now })
+    }
+    fn vend(_: str, _: str) -> (u16, std.json.Value) fails { base.Oops } {
+        held.with_mutex({ mut me =>
+            me.vends += 1
+            me.now += me.vend_ms
+            me.vend.clone()
+        })
+    }
+    fn revoke(_: str, token: str) -> (u16, std.json.Value) fails { base.Oops } {
+        assert token == "ya29.x" // the token Pipes vended
+        held.with_mutex({ mut me =>
+            me.revokes += 1
+            me.now += 300
+            me.revoke.clone()
+        })
+    }
+    fn delete(_: str, _: str) fails { base.Oops } {
+        let (ended, fails) = held.with_mutex({ mut me =>
+            me.now += 300
+            if !me.delete_fails {
+                me.deleted = true
+            }
+            (me.kept.ended, me.delete_fails)
+        })
+        assert ended.is_some() // an account's end is kept before its delete
+        if fails {
+            fail base.oops("")
+        }
+    }
+    fn note(_: str, _: str, note: Note) -> u32 fails { base.Oops } {
+        held.with_mutex({ mut me =>
+            match note {
+                .Failed => {
+                    me.kept.failures = Failures { tries: me.kept.failures.tries + 1, first_ms: .Some(me.kept.failures.first_ms ?? me.now) }
+                }
+                .Ended(e) => me.kept.ended = .Some(e),
+            }
+            me.kept.failures.tries
+        })
+    }
+}
+
+/// Goal: a slow but working Pipes never stalls a wipe (Codex's case: a
+/// 2 s list and a 19 s vend in a 20 s budget): a token vended is spent
+/// on its revoke at once, the revoke kept, and the next call resumes at
+/// the delete, never revoking again (the provider would refuse a token
+/// it revoked) and nothing counted as a failure; a call whose time ran
+/// out before the vend counts nothing either. Method: calls of the step
+/// on the fake's clock.
+test "a slow vend never stalls the delete" {
+    let f = Fake.new(19_000, (200, std.json.Value.Null))
+    let first = f.call()
+    assert !first.done() && first.cut // the delete would begin past the deadline
+    assert (f.revokes, f.kept.ended, f.kept.failures.tries) == (1, .Some(Ended.Revoked), 0) // revoked, kept so, nothing failed
+    assert !base.must(first.note(), "it is there").contains("deleted at Pipes")
+    let second = f.call()
+    assert second.done() && f.deleted // the next call deletes it
+    assert (f.vends, f.revokes, second.deleted) == (1, 1, 1) // at once, no vend or revoke again
+    assert second.note() == .None
+
+    let f = Fake.new(19_000, (200, std.json.Value.Null))
+    let deadline = f.now - 1
+    let cut = f.end(Kept.default(), deadline, false)?
+    assert cut == Ending.Cut && f.vends == 0 && f.kept == Kept.default() // no time for the vend: not tried, nothing counted
+}
+
+/// Goal (the review at `ddd92c23`): a call whose list of accounts
+/// answered past its deadline still ends its first account, from its
+/// vend or, its revoke kept, at its delete, so a slow list never stalls
+/// the step; a second account of that call waits for the next. Method:
+/// Pipes listing in 21 s of the call's 20.
+test "a slow list still ends an account a call" {
+    let f = Fake.new(300, (200, std.json.Value.Null))
+    let w = f.call_listed(21_000)
+    assert w.cut && !f.deleted && (f.vends, f.revokes, f.kept.ended) == (1, 1, .Some(Ended.Revoked)) // its vend begins, its revoke kept; its delete waits for the next call
+    let w = f.call_listed(21_000)
+    assert w.done() && f.deleted && f.vends == 1 // which deletes it at once
+    let f = Fake.new(300, (200, std.json.Value.Null))
+    let deadline = f.now - 1
+    let second = f.end(Kept.default(), deadline, false)?
+    assert second == Ending.Cut && f.vends == 0 // a call's second account waits for the next call
+    let w = Wiped.default()
+    assert w.none_yet() // the next account is the call's first
+    w.add("google", "data_installation_a", Ending.Kept { why: "down", tries: 1 })
+    assert !w.none_yet() // one kept: the next is not
+}
+
+/// Goal: a revoke that keeps failing is given up only after its tries
+/// over a day, then its end kept before the delete, so a deadline or a
+/// failed delete resumes at the delete, and the report says the account
+/// deleted at Pipes only in the call whose delete answered. Method: a
+/// provider that answers `invalid_token`, calls a few hours apart, a
+/// slow vend, and a delete that fails once.
+test "a given up account is said deleted only once it is" {
+    let invalid: (u16, std.json.Value) = (400, js.obj([("error", js.text("invalid_token"))]))
+    let f = Fake.new(1_000, invalid)
+    for call in 1..REVOKE_TRIES_MAX {
+        let w = f.call()
+        assert !w.done() && w.kept.len() == 1 && w.given_up.is_empty() // call {call}: kept, the step not done
+        assert f.kept.failures.tries == call
+        f.now += REVOKE_GIVE_UP_AFTER_MS / (REVOKE_TRIES_MAX - 1).to_i64()
+    }
+    f.vend_ms = 19_000
+    let gave_up = f.call()
+    assert f.kept.ended == .Some(Ended.GivenUp) // given up, kept so
+    assert gave_up.cut && !f.deleted && gave_up.given_up.is_empty() // past the deadline: not deleted, not said deleted
+    assert !base.must(gave_up.note(), "it is there").contains("deleted at Pipes")
+    f.delete_fails = true
+    assert !f.call().done() // Pipes refused the delete
+    f.delete_fails = false
+    let revokes = f.revokes
+    let deleted = f.call()
+    assert deleted.done() && f.deleted && f.revokes == revokes // resumed at the delete
+    assert base.must(deleted.note(), "it is there").contains("deleted at Pipes") // {:?}
+    assert deleted.given_up.len() == 1
+}
+
+/// Goal: a vend Pipes answers unreadably never ends an account at once;
+/// it is a failure that counts toward giving it up. Method: a 200 of null.
+test "an unreadable vend keeps the account" {
+    let f = Fake.new(1_000, (200, std.json.Value.Null))
+    f.vend = (200, std.json.Value.Null)
+    let w = f.call()
+    assert !w.done() && !f.deleted && f.revokes == 0 && f.kept.failures.tries == 1 // {w:?}
+    f.vend = (200, js.obj([("active", js.yes(false)), ("error", js.text("needs_reauthorization"))]))
+    assert f.call().done() && f.deleted // Pipes saying it holds none ends it
+    assert (try Ended.of_code(Ended.code(.Some(Ended.GivenUp)))) == .Ok(.Some(Ended.GivenUp))
+    assert (try Ended.of_code(Ended.code(.None))) == .Ok(.None)
+    assert (try Ended.of_code(3)).is_err()
+}
+
+priv fn kept(db: rusqlite.Connection, account: str) -> (i64, i64, i64) needs { rusqlite.Raw } fails { rusqlite.Error } {
+    let r = db.query_row(KEPT, [sql.of("p"), sql.of("google"), sql.of(account)])?
+    (r.int(2), r.int(3), r.int(4))
+}
+
+/// Goal: the registry's record of a wipe's revokes counts each failure
+/// once, keeps the first's time, keeps how a revoke ended, and counts
+/// no failure of one ended already (a stale call's). Method: the
+/// statements on the migrated registry.
+test "the registry keeps each accounts revoke" {
+    provide { rusqlite.Raw } {
+        let db = rusqlite.Connection.open_in_memory()?
+        defer db.close()?
+        for step in fragment.core.migrate.REGISTRY.steps {
+            db.execute_batch(step.sql)?
+        }
+        db.execute(NOTE_FAILED, [sql.of("p"), sql.of("google"), sql.of("data_installation_a"), sql.of(10i64)])?
+        db.execute(NOTE_FAILED, [sql.of("p"), sql.of("google"), sql.of("data_installation_a"), sql.of(20i64)])?
+        assert kept(db, "data_installation_a")? == (2, 10, 0) // counted twice, the first's time kept
+        db.execute(NOTE_ENDED, [sql.of("p"), sql.of("google"), sql.of("data_installation_a"), sql.of(30i64), sql.of(Ended.code(.Some(Ended.GivenUp)))])?
+        db.execute(NOTE_FAILED, [sql.of("p"), sql.of("google"), sql.of("data_installation_a"), sql.of(40i64)])?
+        assert kept(db, "data_installation_a")? == (2, 10, 2) // given up, and no failure counted after
+        db.execute(NOTE_ENDED, [sql.of("p"), sql.of("google"), sql.of("data_installation_b"), sql.of(50i64), sql.of(Ended.code(.Some(Ended.Revoked)))])?
+        assert kept(db, "data_installation_b")? == (0, 50, 1) // revoked at its first try
+        let others: i64 = db.query_row("SELECT COUNT(*) FROM wipe_revokes WHERE identity <> 'p'", [])?.int(0)
+        assert others == 0
+    }
+}
+
+/// Goal: an account is deleted only once its grant is revoked or gone;
+/// a failed revoke keeps it and fails the step, and only after
+/// `REVOKE_TRIES_MAX` failed calls over a day is it given up (a burst
+/// of retries in one outage never is). Method: each outcome, and the
+/// failures' count and age either side of both bounds.
+test "a failed revoke keeps the account until it is given up" {
+    let failed = Tried.Failed("the provider did not revoke it (503)")
+    let now = 10 * REVOKE_GIVE_UP_AFTER_MS
+    assert then(Tried.Revoked, Failures.default(), now) == Then.Delete
+    assert then(Tried.NoGrant, Failures { tries: 3, first_ms: .Some(0) }, now) == Then.Delete
+    assert then(Tried.Cut, Failures { tries: REVOKE_TRIES_MAX, first_ms: .Some(0) }, now) == Then.Cut // no time to try is no failure
+    assert then(failed, Failures.default(), now) == Then.Retry // the first failure
+    let old = Option.Some(now - REVOKE_GIVE_UP_AFTER_MS)
+    assert then(failed, Failures { tries: REVOKE_TRIES_MAX - 2, first_ms: old }, now) == Then.Retry // a day on, too few tries
+    assert then(failed, Failures { tries: REVOKE_TRIES_MAX - 1, first_ms: .Some(now - 1000) }, now) == Then.Retry // enough tries, in one burst
+    assert then(failed, Failures { tries: REVOKE_TRIES_MAX - 1, first_ms: old }, now) == Then.GiveUp // enough tries over a day
+    assert then(failed, Failures { tries: u32.MAX, first_ms: .Some(i64.MIN) }, i64.MAX) == Then.GiveUp // no overflow
+}

@@ -1,0 +1,639 @@
+/// A person's session archive (templates/sessions/README.md) through the
+/// real CLI against the cell and code.storage: `fragment session import`
+/// of the old Finite's export and of Hermes' state.db, both synthetic
+/// fixtures made here; the same import again, a newer copy, an import
+/// after a crash, what it refuses, and an agent acting for its owner
+/// reaching the same archive. Hermes' chains and messages, the export's
+/// layout and the merge are host-tested (cli/src/session/,
+/// crates/core/src/session.rs).
+namespace fragment.e2e.lanes.sessions
+
+/// The old Finite's export's chats, as its export.py writes them: a chat,
+/// a chat large enough to be a blob, a month's scheduled runs, and a chat
+/// past what a conversation may hold.
+pub fn export(root: str) needs { e2e.All } fails { base.Oops } {
+    export_with(root, false)?
+}
+
+priv fn export_with_chat(format: str, id: str, title: str, at: str, words: Vec<std.json.Value>) -> std.json.Value {
+    js.obj([
+        ("format", js.of(format)),
+        ("id", js.of(id)),
+        ("file", js.of("chats/sessions/$id.json")),
+        ("title", js.of(title)),
+        ("kind", js.text("chat")),
+        ("source", js.text("finitechat")),
+        ("with", js.text("Ann")),
+        ("started_at", js.of(at)),
+        ("ended_at", js.of(at)),
+        ("messages", js.of(words)),
+        ("sessions", js.list([js.of(id)])),
+    ])
+}
+
+priv fn export_with_said(role: str, at: str, text: str) -> std.json.Value {
+    js.obj([("role", js.of(role)), ("at", js.of(at)), ("text", js.of(text))])
+}
+
+/// `export`, or a later one of the same agent (`later`): its first chat
+/// with a reply more, days after.
+priv fn export_with(root: str, later: bool) needs { e2e.All } fails { base.Oops } {
+    let chats = paths.join(root, "chats")
+    files.create_dir_all(paths.join(chats, "sessions")) catch { e => fail base.oops("$e") }
+    files.create_dir_all(paths.join(chats, "runs")) catch { e => fail base.oops("$e") }
+    let format = "finite-chat-archive/1"
+    // a picture the person sent with their first message, as an export
+    // that carries files names it (templates/sessions/README.md)
+    files.create_dir_all(paths.join(chats, "media")) catch { e => fail base.oops("$e") }
+    let dot = DOT_PNG()?
+    files.write(paths.join(chats, "media/plot.png"), dot) catch { e => fail base.oops("$e") }
+    let picture = js.obj([
+        ("name", js.text("plot.png")),
+        ("media_type", js.text("image/png")),
+        ("size", js.of(dot.len())),
+        ("sha256", js.of(std.enc.hex_str(std.crypto.sha256(dot)))),
+        ("path", js.text("media/plot.png")),
+    ])
+    let first = export_with_said("user", "2026-10-01T09:00:00Z", "plant beans?")
+    js.put(mut first, "attachments", js.list([js.of(picture)]))
+    let said_in_beans: Vec<std.json.Value> = [
+        first,
+        js.obj([
+            ("role", js.text("assistant")),
+            ("at", js.text("2026-10-01T09:00:02Z")),
+            ("reasoning", js.text("weigh the soil")),
+            ("tool_calls", js.list([js.obj([("name", js.text("web_search")), ("arguments", js.text("{\"q\":\"beans\"}"))])])),
+        ]),
+        js.obj([
+            ("role", js.text("tool")),
+            ("at", js.text("2026-10-01T09:00:03Z")),
+            ("tool", js.text("web_search")),
+            ("text", js.text("beans like warm soil")),
+        ]),
+        export_with_said("assistant", "2026-10-01T09:00:05Z", "in spring"),
+    ]
+    if later {
+        said_in_beans.push(export_with_said("user", "2026-10-04T09:00:00Z", "and peas?"))
+    }
+    let beans = export_with_chat(format, "e2e_beans", "Beans", "2026-10-01T09:00:00Z", said_in_beans)
+    let big = export_with_chat(format, "e2e_big", "A long letter", "2026-10-05T09:00:00Z", [export_with_said("user", "2026-10-05T09:00:00Z", std.text.repeat("a long letter ", 110_000))])
+    let huge = export_with_chat(format, "e2e_huge", "Too long", "2026-10-06T09:00:00Z", [export_with_said("user", "2026-10-06T09:00:00Z", std.text.repeat("w", fragment.core.session.SESSION_MAX_BYTES + 1))])
+    let run = js.obj([
+        ("id", js.text("e2e_digest")),
+        ("file", js.text("chats/runs/cron-2026-10.json")),
+        ("title", js.text("Digest")),
+        ("kind", js.text("cron")),
+        ("started_at", js.text("2026-10-02T06:00:00Z")),
+        ("messages", js.list([js.of(export_with_said("user", "2026-10-02T06:00:00Z", "the morning digest"))])),
+        ("sessions", js.list([js.text("e2e_digest")])),
+    ])
+    let listed: Vec<std.json.Value> = []
+    for c in [beans, big, huge] {
+        let id = (js.at(c, "id").as_str() ?? "")
+        files.write_text(paths.join(chats, "sessions/$id.json"), std.json.encode(c)) catch { e => fail base.oops("$e") }
+        listed.push(js.obj([
+            ("id", js.of(id)),
+            ("file", js.of(js.at(c, "file"))),
+            ("title", js.of(js.at(c, "title"))),
+            ("kind", js.text("chat")),
+        ]))
+    }
+    files.write_text(paths.join(chats, "runs/cron-2026-10.json"), std.json.encode(js.obj([("format", js.of(format)), ("conversations", js.obj([("e2e_digest", js.of(run))]))]))) catch { e => fail base.oops("$e") }
+    listed.push(js.obj([("id", js.text("e2e_digest")), ("file", js.text("chats/runs/cron-2026-10.json")), ("kind", js.text("cron"))]))
+    files.write_text(paths.join(chats, "index.json"), std.json.encode(js.obj([("format", js.of(format)), ("agent", js.text("Juniper")), ("conversations", js.of(listed))]))) catch { e => fail base.oops("$e") }
+
+}
+
+/// Goal: the person's Session Archive shows in their shell, below their
+/// chats, its chats newest first, and one opens read-only in the middle
+/// column in a chat's look, the agent's steps folded away; the archive's
+/// own list folds its scheduled runs away. Continue makes it a chat with
+/// their agent, its history first, which the chat shows and the agent is
+/// told at its first turn there (the stub's agent echoes what it is told),
+/// and the archive then offers that chat. Method: an export imported with
+/// the real CLI, the person's agent on a computer of theirs (the stub),
+/// then the shell in Chrome as its person, at Settings.
+pub fn sessions_ui(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("sessions-ui", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Chrome, fragment.e2e.needs.Need.LocalDocker]) {
+        return
+    }
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the session archive's lane (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let wait = os.secs(30)
+    // evidence for a person: the reader and the archive's list, as Chrome drew them
+    let shots = s.dir("sessions-ui")?
+    let home = s.dir("sessions-ui-home")?
+    s.login(api, home)?
+    let keys = s.cli_keys(home) ?? fail base.oops("the CLI logged in")
+    let root = s.dir("sessions-ui-export")?
+    export(root)?
+    let imported = s.cli_json(api, home, ["session", "import", root, "--json"])?
+    let name = "${(js.at(imported, "archive").as_str() ?? "")}"
+    // their agent, on a computer of theirs (the stub, which echoes)
+    let r = api.signed(keys, "POST", "/api/computers", .Some(js.obj([])))?
+    let computer = "${(js.at(r.body, "computer").as_str() ?? "")}"
+    let agent_name = s.named(api, keys, "juniper")?
+    let agent = s.create(api, keys, agent_name)?
+    s.commit(agent, [("fragment.json", .Some(fragment.e2e.lanes.computers.AGENT_JSON.to_vec()))])?
+    s.deploy(agent)?
+    fragment.e2e.lanes.computers.members_only(api, keys, agent_name)?
+    let r = api.signed(keys, "PUT", "/api/computers/$computer/agents/$agent_name", .Some(js.obj([])))?
+    let identity = "${(js.at(js.nth(js.at(r.body, "agents"), 0), "identity").as_str() ?? "")}"
+    if !(fragment.core.npub.is_identity(identity)) { fail base.oops("the agent on its computer: $r") }
+    let session = api.sign_in(fragment.e2e.cli_email(fragment.core.npub.encode(keys.pubkey_hex()))?)?
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let page = b.open("${api.base}/settings")?
+    b.viewport(page, 1400, 900, false)?
+    // History lists them, imported, newest first
+    let imported = "document.querySelectorAll('.history-row[data-kind=\"imported\"]')"
+    // the shell started (its layout shown, the link with it)
+    b.until(page, "!document.getElementById('layout').hidden && !!document.getElementById('history-link')?.offsetParent", wait)
+    b.click(page, "#history-link")?
+    b.until(page, "!!document.querySelector('.history-filter[data-filter=\"imported\"]')?.offsetParent", wait)
+    b.click(page, ".history-filter[data-filter=\"imported\"]")?
+    let listed = b.until(page, "$imported.length === 2", wait)
+    let rows = b.eval(page, "[...$imported].map((r) => r.querySelector('.history-line .label').textContent)")?
+    s.ok("History lists the archive's chats as imported, newest first", listed && js.of(rows) == js.list([js.text("A long letter"), js.text("Beans")]), rows)
+    let beans = ".history-row[data-key=\"imported:hermes-e2e_beans\"]"
+
+    // History's search finds one by words its title and first words lack,
+    // in the archive's own search (the import wrote it)
+    b.click(page, ".history-search input")?
+    b.type_text(page, "spring")?
+    let found = b.until(page, "$imported.length === 1 && !!document.querySelector('$beans .history-preview.found')?.textContent.includes('spring')", wait)
+    let seen = b.eval(page, "({ rows: [...$imported].map((r) => r.querySelector('.history-preview')?.textContent ?? ''), status: document.querySelector('.history-status')?.textContent ?? '' })")?
+    s.ok("History's search finds an imported chat by the words in it, with its snippet", found, seen)
+    b.screenshot(page, paths.join(shots, "history-search.png"))?
+    b.eval(page, "(() => { const i = document.querySelector('.history-search input'); i.value = ''; i.dispatchEvent(new Event('input')); return true; })()")?
+    b.until(page, "$imported.length === 2", wait)
+
+    b.click(page, "$beans .history-open")?
+    let opened = b.until(page, "document.getElementById('chat-title').textContent === 'Beans' && document.getElementById('chat-options').hidden", wait)
+    let frame = "?s=hermes-e2e_beans"
+    let drawn = s.eventually(wait, { => ((try b.eval_in_frame(page, frame, "document.querySelectorAll('.msg').length === 2")) is .Ok(v) && js.of(v) == js.yes(true)) })
+    let read = b.eval_in_frame(
+        page,
+        frame,
+        "({ title: document.querySelector('.archive-head h1')?.textContent, user: [...document.querySelectorAll('.msg.user .bubble')].map((e) => e.textContent), agent: [...document.querySelectorAll('.msg.agent .md')].map((e) => e.textContent.trim()), folded: [...document.querySelectorAll('details.tools')].map((d) => ({ open: d.open, steps: [...d.querySelectorAll('.step-verb')].map((v) => v.textContent) })), composer: !!document.querySelector('textarea, form') })",
+    )?
+    s.ok(
+        "one opens read-only in the middle column, in a chat's look: what was said, the agent's steps folded away",
+        opened && drawn && js.of(read) == js.obj([
+            ("title", js.text("Beans")),
+            ("user", js.list([js.text("plant beans?")])),
+            ("agent", js.list([js.text("in spring")])),
+            ("folded", js.list([js.obj([("open", js.yes(false)), ("steps", js.list([js.text("Thought"), js.text("web_search")]))])])),
+            ("composer", js.yes(false)),
+        ]),
+        read,
+    )
+    let pictured = s.eventually(wait, { => ((try b.eval_in_frame(page, frame, "document.querySelector('.msg.user img.archive-file')?.naturalWidth === 1")) is .Ok(v) && js.of(v) == js.yes(true)) })
+    s.ok("a picture the person sent shows with their message, from the archive", pictured, (((try b.eval_in_frame(page, frame, "document.querySelector('.msg.user')?.outerHTML ?? ''"))).ok() ?? std.json.Value.Null))
+    b.screenshot(page, paths.join(shots, "reader.png"))?
+
+    b.eval_in_frame(page, frame, "(location.href = './', true)")?
+    let folded = s.eventually(wait, { =>
+        ((try b.eval_in_frame(page, name, "[...document.querySelectorAll('details.kind')].map((d) => [d.open, d.querySelector('summary').textContent]).join('|') === 'false,Scheduled runs (1)'")) is .Ok(v) && js.of(v) == js.yes(true))
+    })
+    let headed = b.until(page, "document.getElementById('chat-title').textContent === 'Session Archive'", wait)
+    s.ok(
+        "the archive's own list shows its chats and folds its scheduled runs away, and the shell's heading follows it there",
+        folded && headed,
+        (b.eval_in_frame(page, name, "document.body.innerText.slice(0, 300)") ?? std.json.Value.Null),
+    )
+    b.screenshot(page, paths.join(shots, "list.png"))?
+    still_loading_in_frame(mut s, mut b, page, name, shots)?
+
+    // Continue: the shell asks with which agent (one here: "Continue"), and
+    // makes a chat with it, its history first
+    b.click(page, "#history-link")?
+    b.until(page, "!!document.querySelector('$beans .history-open')", wait)
+    b.click(page, "$beans .history-open")?
+    let offered = s.eventually(wait, { => ((try b.eval_in_frame(page, frame, "document.querySelector('.archive-continue:not([hidden])')?.textContent === 'Continue'")) is .Ok(v) && js.of(v) == js.yes(true)) })
+    b.eval_in_frame(page, frame, "(document.querySelector('.archive-continue').click(), true)")?
+    let asked = b.until(page, "document.querySelector('dialog.continue-ask[open] .continue-go')?.textContent === 'Continue'", wait)
+    b.screenshot(page, paths.join(shots, "continue-ask.png"))?
+    b.eval(page, "(document.querySelector('dialog.continue-ask .continue-go').click(), true)")?
+    let me = api.identity(keys)?
+    let chat = ""
+    let made = s.eventually(wait, { =>
+        let listed = ((try api.signed(keys, "GET", "/api/fragments", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+        chat = "${(js.items(js.at(listed, "fragments")).find({ f => js.at(f, "kind") == js.text("chat") && js.at(f, "title") == js.text("Beans") }).and_then({ move f => js.at(f, "name").as_str() }) ?? "")}"
+        !chat.is_empty()
+    })
+    // the shell posts the history as it makes the chat: its first record once there
+    let first = std.json.Value.Null
+    s.eventually(wait, { =>
+        first = (seq.first(fragment.e2e.lanes.jobs.records(api, keys, chat, "chat")) ?? std.json.Value.Null)
+        !first.is_null()
+    })
+    let tail: Vec<str> = seq.filter_map(js.items(js.at(js.at(first, "body"), "messages")), { m => js.at(m, "text").as_str() })
+    s.ok(
+        "Continue makes a chat with the person's agent, titled as the conversation, whose first record is its history, theirs",
+        offered && asked && made && js.at(js.at(first, "body"), "kind") == js.text("history") && js.at(first, "principal") == js.of(me) && tail == ["plant beans?", "in spring"] && js.at(js.at(first, "body"), "key") == js.text("hermes-e2e_beans"),
+        first,
+    )
+    let shown = s.eventually(wait, { => ((try b.eval_in_frame(page, chat, "document.querySelector('.history-block .history-head')?.textContent?.startsWith('From “Beans”') ?? false")) is .Ok(v) && v == js.yes(true)) })
+    let opened = b.until(page, "[...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment === ${base.quoted(chat)}", wait)
+    s.ok("it opens in the middle column, its history shown above the chat", shown && opened, (b.eval_in_frame(page, chat, "document.body.innerText.slice(0, 300)") ?? std.json.Value.Null))
+    b.screenshot(page, paths.join(shots, "continued.png"))?
+
+    // the agent is told it at its first turn there
+    let said = api.signed(keys, "POST", "/api/f/$chat/channels/chat", .Some(js.obj([("id", js.text("first")), ("body", js.obj([("text", js.text("and peas?"))]))])))?
+    let reply = ""
+    let answered = s.eventually(os.secs(120), { =>
+        reply = "${(fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, keys, chat, "chat"), identity).get_view(0).and_then({ move r => js.at(js.at(r, "body"), "text").as_str() }) ?? "")}"
+        !reply.is_empty()
+    })
+    s.ok(
+        "the agent is told what was said there at its first turn in the chat, as a note, whose words they were",
+        // this agent is not named as the conversation's was (Juniper): the
+        // note says whose words they were, never "you"
+        said.status == 200 && answered && reply.contains("(told: This chat goes on from a conversation your owner had with Juniper before they moved here, “Beans”") && reply.contains("Your owner: plant beans?\nJuniper: in spring"),
+        reply,
+    )
+
+    // History offers that chat now (one a conversation and agent), its row's
+    // Continue an Open, and opens it
+    b.click(page, "#history-link")?
+    let control = "$beans .continue-control .continue-go"
+    let open = b.until(page, "document.querySelector(${base.quoted(control)})?.textContent === 'Open'", wait)
+    b.screenshot(page, paths.join(shots, "history-open.png"))?
+    b.click(page, control)?
+    let reopened = b.until(page, "[...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment === ${base.quoted(chat)}", wait)
+    let listed = api.signed(keys, "GET", "/api/fragments", .None)?
+    let beans = js.items(js.at(listed.body, "fragments")).filter({ f => js.at(f, "kind") == js.text("chat") && js.at(f, "title") == js.text("Beans") }).len()
+    s.ok("Continue asked again offers the chat it made with that agent, and opens it, making none other", open && reopened && beans == 1, beans)
+    moved_home_files(mut s, api, mut b, page, home, name, shots)?
+}
+
+priv fn moved_home_sum(b: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(b))
+}
+
+priv fn moved_home_put(root: str, path: str, bytes: [u8]) needs { e2e.All } fails { base.Oops } {
+    let p = paths.join(root, path)
+    let dir = paths.parent(p) ?? fail base.oops("a parent")
+    files.create_dir_all(dir) catch { e => fail base.oops("$e") }
+    files.write(p, bytes) catch { e => fail base.oops("$e") }
+}
+
+/// A moved agent's home (layout `finite-computer`) whose chats name their
+/// files (FIN-789, FIN-790): a picture the person sent (Hermes' note names
+/// its place in the chat client's store), a report the agent sent (its
+/// `MEDIA:` tag), a sheet that never came over, and a voice note no chat
+/// names. Its state.db holds only the columns an older Hermes wrote.
+priv fn moved_home(root: str) needs { e2e.All } fails { base.Oops } {
+    let report = b"PK report as sent".clone()
+    moved_home_put(root, "agent/attachments/${moved_home_sum(DOT_PNG()?)}/plot.png", DOT_PNG()?)?
+    moved_home_put(root, "agent/attachments/${moved_home_sum(report)}/report.docx", report)?
+    moved_home_put(root, "agent/attachments/${moved_home_sum(b"OggS voice")}/voice.ogg", b"OggS voice")?
+    moved_home_put(root, "workspace/out/report.docx", report)?
+    files.create_dir_all(paths.join(root, "agent/hermes-home")) catch { e => fail base.oops("$e") }
+    let db = rusqlite.Connection.open(paths.join(root, "agent/hermes-home/state.db")) catch { e => fail base.oops("$e") }
+    let plot = "/data/agent/attachments/${moved_home_sum(DOT_PNG()?)}/plot.png"
+    db.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL, title TEXT);
+         CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+         INSERT INTO sessions VALUES ('e2e_moved', 'finitechat', 1790000000, 'Garden plan');
+         INSERT INTO messages VALUES (1, 'e2e_moved', 'user', 'here is my plot
+
+[If you need a closer look, use vision_analyze with image_url: $plot ~]', 1790000000);
+         INSERT INTO messages VALUES (2, 'e2e_moved', 'assistant', 'Here is the plan.
+
+MEDIA:/data/workspace/out/report.docx', 1790000060);
+         INSERT INTO messages VALUES (3, 'e2e_moved', 'assistant', 'And the budget: MEDIA:/data/workspace/budget.xlsx', 1790000090);") catch { e => fail base.oops("$e") }
+
+}
+
+/// Goal (FIN-789, FIN-790): a moved home's chat opens its files in the
+/// archive, beside the messages that sent them, and says which never came
+/// over, by name, never its old path; the files no chat names are a folder
+/// of their own in the archive's list, offering no Continue. Method: the
+/// home imported with the real CLI and the move's layout, then the archive
+/// in the shell, at 1280 and 390 px, light and dark.
+priv fn moved_home_files(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, home: str, name: str, shots: str) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(90)
+    let root = s.dir("sessions-ui-moved")?
+    moved_home(root)?
+    // the move's own layout, as the import skill names it
+    let layout = paths.join(fragment.devstack.repo_root(), "templates/skills/skills/productivity/import-agent-home/profiles/finite-computer.layout.json")
+    let imported = s.cli_json(api, home, ["session", "import", root, "--layout", layout, "--json"])?
+    let counted = js.obj([
+        ("store", js.of(3i64)),
+        ("unread", js.of(0i64)),
+        ("kept", js.of(3i64)),
+        ("beside_chats", js.of(2i64)),
+        ("in_folder", js.of(1i64)),
+        ("left", js.of(0i64)),
+        ("not_imported", js.of(0i64)),
+        ("own_copies", js.of(0i64)),
+        ("not_moved", js.of(1i64)),
+    ])
+    s.ok("a moved home's import says where its chat files went, by count: each of the store's kept, the one never moved said", js.at(imported, "files") == js.of(counted) && js.at(imported, "archive") == js.of(name), imported)
+
+    // its chat, from History, as a person opens it
+    b.reload(page)?
+    b.until(page, "!document.getElementById('layout').hidden && !!document.getElementById('history-link')?.offsetParent", wait)
+    b.click(page, "#history-link")?
+    let row = ".history-row[data-key=\"imported:hermes-e2e_moved\"] .history-open"
+    let listed = b.until(page, "!!document.querySelector('$row')", wait)
+    b.click(page, row)?
+    let frame = "?s=hermes-e2e_moved"
+    let drawn = s.eventually(wait, { => ((try b.eval_in_frame(page, frame, "document.querySelectorAll('.msg').length === 3 && document.querySelector('.msg.user img.archive-file')?.naturalWidth === 1")) is .Ok(v) && js.of(v) == js.yes(true)) })
+    let read = b.eval_in_frame(
+        page,
+        frame,
+        "({ sent: [...document.querySelectorAll('.msg.agent a.archive-file')].map((a) => [a.textContent, a.getAttribute('download')]), left: [...document.querySelectorAll('.archive-left')].map((e) => e.textContent), agent: [...document.querySelectorAll('.msg.agent .md')].map((e) => e.textContent.trim()), paths: document.body.innerText.includes('MEDIA:') || document.body.innerText.includes('/data/workspace') })",
+    )?
+    s.ok(
+        "its chat opens each file beside the message that sent it, and says the one that never came over by name",
+        listed && drawn && js.of(read) == js.obj([
+            ("sent", js.list([js.list([js.text("report.docx"), js.text("report.docx")])])),
+            ("left", js.list([js.text("budget.xlsx · wasn't moved")])),
+            ("agent", js.list([js.text("Here is the plan."), js.text("And the budget:")])),
+            ("paths", js.yes(false)),
+        ]),
+        read,
+    )
+    let fetched = b.eval_in_frame(page, frame, "fetch(document.querySelector('.msg.agent a.archive-file').href).then((r) => r.text())")?
+    s.ok("the sent file opens as the bytes it was sent as", js.of(fetched) == js.text("PK report as sent"), fetched)
+    for scheme in ["light", "dark"] {
+        b.color_scheme(page, scheme)?
+        for (width, height, mobile) in [(1280u32, 900u32, false), (390u32, 844u32, true)] {
+            b.viewport(page, width, height, mobile)?
+            let _ = (try b.screenshot(page, paths.join(shots, "moved-chat-$width-$scheme.png")))
+        }
+    }
+    b.color_scheme(page, "light")?
+    b.viewport(page, 1400, 900, false)?
+
+    // the archive's list: the folder under the chats; it opens, offering no Continue
+    b.eval_in_frame(page, frame, "(location.href = './', true)")?
+    let foldered = s.eventually(wait, { =>
+        ((try b.eval_in_frame(page, name, "[...document.querySelectorAll('ul.sessions a')].some((a) => a.querySelector('strong')?.textContent === 'Files from your old agent' && a.querySelector('small')?.textContent.endsWith('1 file'))")) is .Ok(v) && js.of(v) == js.yes(true))
+    })
+    s.ok("the archive's list shows the files no chat names, a folder of their own", foldered, (b.eval_in_frame(page, name, "document.body.innerText.slice(0, 400)") ?? std.json.Value.Null))
+    // the folder is named for its home: its first conversation's id
+    let folder = "?s=hermes-files-${std.enc.hex_str(std.crypto.sha256(b"e2e_moved"))[..12]}"
+    b.eval_in_frame(page, name, "(location.href = './$folder', true)")?
+    let folder = folder
+    let opened = s.eventually(wait, { => ((try b.eval_in_frame(page, folder, "[...document.querySelectorAll('a.archive-file')].map((a) => a.textContent).join() === 'voice.ogg'")) is .Ok(v) && js.of(v) == js.yes(true)) })
+    let shown = b.eval_in_frame(page, folder, "({ title: document.querySelector('.archive-head h1')?.textContent, continues: !!document.querySelector('.archive-continue') })")?
+    s.ok("the folder opens its file, and offers no Continue", opened && js.of(shown) == js.obj([("title", js.text("Files from your old agent")), ("continues", js.yes(false))]), shown)
+    for scheme in ["light", "dark"] {
+        b.color_scheme(page, scheme)?
+        for (width, height, mobile) in [(1280u32, 900u32, false), (390u32, 844u32, true)] {
+            b.viewport(page, width, height, mobile)?
+            let _ = (try b.screenshot(page, paths.join(shots, "moved-folder-$width-$scheme.png")))
+        }
+    }
+    b.color_scheme(page, "light")?
+    b.viewport(page, 1400, 900, false)?
+
+}
+
+/// The archive's page whose bundle does not come, in the shell's frame (a
+/// tab of the last release asks for a `sessions.<hash>.js` this one lacks):
+/// after a while it says it is still loading, with a reload of its own
+/// page, in its frame. Valid: a page that loads never says it (its script
+/// takes it away). Its bundle refused and the frame loaded again: nothing
+/// for a while, then "Still loading… Reload", the link to the frame's own
+/// page; its Reload, the bundle let through, draws the list again.
+priv fn still_loading_in_frame(mut s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, name: str, shots: str) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(30)
+    let line = "document.getElementById('still-loading')"
+    let listed = "!$line && !!document.querySelector('details.kind')"
+    let gone = b.eval_in_frame(page, name, "!$line")?
+    s.ok("the archive's page that loads never says it is still loading (its script took the line away)", js.of(gone) == js.yes(true), gone)
+    let frame = b.frame(name)?
+    b.block(frame, ["*/sessions.*.js"])?
+    b.eval(frame, "(location.reload(), true)")?
+    let styled = "!!$line && getComputedStyle($line).position === 'fixed'"
+    let quiet = b.until(frame, "$styled && getComputedStyle($line).visibility === 'hidden'", wait)
+    let t0 = clock.now()
+    let shown = quiet && b.until(frame, "$styled && getComputedStyle($line).visibility === 'visible'", wait)
+    let after = e2e.since(t0)
+    let seen = b.eval(frame, "({ said: $line?.textContent ?? null, link: $line?.querySelector('a')?.href ?? null, here: location.href })")?
+    let _ = (try b.screenshot(page, paths.join(shots, "still-loading.png")))
+    s.ok(
+        "its bundle refused, the archive's frame says nothing for a while, then \"Still loading… Reload\", the link to its own page",
+        shown && after >= os.secs(8) && js.at(seen, "said") == js.text("Still loading… Reload") && js.at(seen, "link") == js.at(seen, "here"),
+        js.obj([("seen", js.of(seen)), ("afterMs", js.of(e2e.millis(after)))]),
+    )
+    b.block(frame, [])?
+    b.eval(frame, "(document.querySelector('#still-loading a')?.click(), true)")?
+    let back = b.until(frame, listed, wait)
+    s.ok("its Reload, the bundle let through, draws the archive's list again", back, (b.eval(frame, "document.body.innerText.slice(0, 200)") ?? std.json.Value.Null))
+    b.detach(frame)?
+
+}
+
+/// A picture: one pixel, a PNG.
+priv fn DOT_PNG() -> Vec<u8> fails { base.Oops } {
+    e2e.sure((try base64.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")), "a PNG")?
+}
+
+priv fn code(out: proc.Output) -> i32 needs { e2e.All } {
+    (out.status.code() ?? -1)
+}
+
+priv fn sessions_path(p: str) -> str fails { base.Oops } {
+    "${p}"
+}
+
+priv fn sessions_file(api: fragment.e2e.api.Api, name: str, k: fragment.nip98.Keys, p: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(k, "GET", "/api/f/$name/file?path=$p", .None)?
+}
+
+priv fn sessions_keys_of(r: fragment.e2e.api.Reply) -> Vec<str> {
+    seq.filter_map(js.items(js.at(r.body, "sessions")), { e => js.at(e, "key").as_str().map({ move x => "$x" }) })
+}
+
+priv fn sessions_for_me(api: fragment.e2e.api.Api, agent: fragment.nip98.Keys, me: str, p: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(agent, "GET", "$p${if p.contains("?") { "&" } else { "?" }}for=$me", .None)?
+}
+
+pub fn sessions(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("sessions", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let home = s.dir("sessions-home")?
+    s.login(api, home)?
+    let keys = s.cli_keys(home) ?? fail base.oops("the CLI logged in")
+    let me = api.identity(keys)?
+    let root = s.dir("sessions-export")?
+    export(root)?
+
+    // valid: the first import makes the person's archive, private, and
+    // files each conversation, the one too large refused alone
+    let first = s.cli_json(api, home, ["session", "import", sessions_path(root)?, "--json"])?
+    let name = "${(js.at(first, "archive").as_str() ?? "")}"
+    let refused: Vec<str> = seq.filter_map(js.items(js.at(first, "refused")), { r => js.at(r, "id").as_str() })
+    s.ok(
+        "an export's chats are imported into an archive made for its person, the one past the limit refused alone",
+        js.at(first, "made") == js.yes(true) && js.at(first, "added") == js.of(3i64) && refused == ["e2e_huge"] && js.at(first, "holds") == js.obj([("chat", js.of(2i64)), ("cron", js.of(1i64)), ("subagent", js.of(0i64)), ("files", js.of(0i64))]),
+        first,
+    )
+    // every fragment has its search (the search section checks what it holds)
+    s.ok(
+        "the import writes its archive's search, one source each conversation it keeps",
+        js.at(js.at(first, "search"), "state") == js.text("written") && js.at(js.at(first, "search"), "written") == js.of(3i64) && js.at(js.at(first, "search"), "refused_count") == js.of(0i64),
+        js.at(first, "search"),
+    )
+    let status = api.status(keys, name)?
+    let listed = api.signed(keys, "GET", "/api/fragments", .None)?
+    let row = (js.array(js.at(listed.body, "fragments")).and_then({ move l => l.find({ f => js.at(f, "name") == js.of(name) }) }) ?? std.json.Value.Null)
+    s.ok(
+        "the archive is the person's own, of kind sessions, members only, on the blessed template",
+        js.at(row, "kind") == js.text("sessions") && js.at(row, "role") == js.text("owner") && js.at(status.body, "visibility") == js.text("members") && js.at(status.body, "title") == js.of(fragment.core.session.TITLE),
+        js.obj([("row", js.of(row)), ("status", js.of(status.body))]),
+    )
+    let index = sessions_file(api, name, keys, "index/chat.json")?
+    let repo_files = api.signed(keys, "GET", "/api/f/$name/files", .None)?
+    let big_row = (js.array(js.at(repo_files.body, "files")).and_then({ move l => l.find({ f => js.at(f, "path") == js.text("sessions/hermes-e2e_big.json") }) }) ?? std.json.Value.Null)
+    let big = sessions_file(api, name, keys, "sessions/hermes-e2e_big.json")?
+    let big_read = (try js.decode_bytes<fragment.core.session.Session>(big.bytes)).ok()
+    let picture = "media/${std.enc.hex_str(std.crypto.sha256(DOT_PNG()?))}.png"
+    let pic = sessions_file(api, name, keys, picture)?
+    s.ok("a picture a message held is kept in the archive by its hash", pic.status == 200 && pic.bytes == DOT_PNG()?, pic.status)
+    s.ok(
+        "its chats' index lists them newest first, and a conversation of 1 MiB or more is a blob that reads back whole",
+        sessions_keys_of(index) == ["hermes-e2e_big", "hermes-e2e_beans"] && js.at(big_row, "sha256").is_str() && (big_read is .Some(b) && (b.messages[0].text is .Some(t) && t.len() > 1_500_000)),
+        js.obj([("index", js.of(index.body)), ("big", js.of(big_row))]),
+    )
+
+    // replay: the same import again adds nothing and commits nothing
+    let repo = "${(js.at(status.body, "repo").as_str() ?? "")}"
+    let packs = s.mark(repo)?
+    let again = s.cli_json(api, home, ["session", "import", sessions_path(paths.join(root, "chats"))?, "--json"])?
+    s.ok(
+        "the same import again adds nothing twice and commits nothing",
+        js.at(again, "archive") == js.of(name) && js.at(again, "made") == js.yes(false) && js.at(again, "added") == js.of(0i64) && js.at(again, "unchanged") == js.of(3i64) && s.commits_since(repo, packs)? == 0,
+        again,
+    )
+
+    // a newer copy: a later export holds the first chat with a reply more,
+    // which replaces it; the earlier export again replaces nothing
+    let later = s.dir("sessions-later")?
+    export_with(later, true)?
+    let newer = s.cli_json(api, home, ["session", "import", sessions_path(later)?, "--json"])?
+    let beans = (try js.decode_bytes<fragment.core.session.Session>(sessions_file(api, name, keys, "sessions/hermes-e2e_beans.json")?.bytes)).ok()
+    let older = s.cli_json(api, home, ["session", "import", sessions_path(root)?, "--json"])?
+    s.ok(
+        "a later export updates the chat it holds a newer copy of, and the earlier one never takes it back",
+        js.at(newer, "updated") == js.of(1i64) && js.at(newer, "added") == js.of(0i64) && (beans is .Some(b) && b.messages.len() == 5) && js.at(older, "updated") == js.of(0i64) && js.at(older, "unchanged") == js.of(3i64),
+        js.obj([("newer", js.of(newer)), ("older", js.of(older))]),
+    )
+
+    // Hermes' own database (what Hermes v0.21.7 writes: the CLI's fixture),
+    // its conversations as Hermes joins them, from a better read
+    let hermes = s.dir("sessions-hermes")?
+    let db = rusqlite.Connection.open(paths.join(hermes, "state.db")) catch { e => fail base.oops("$e") }
+    let made = (try db.execute_batch("PRAGMA foreign_keys = OFF;\n$EMBED_HERMES_V0_21_7_SQL"))
+    let _ = (try db.close())
+    if made is .Err(e) { fail base.oops("$e") }
+    let from_hermes = s.cli_json(api, home, ["session", "import", sessions_path(hermes)?, "--json"])?
+    let reset = (try js.decode_bytes<fragment.core.session.Session>(sessions_file(api, name, keys, "sessions/hermes-20261002_090000_reset1.json")?.bytes)).ok()
+    s.ok(
+        "Hermes' own database is imported as Hermes joins its conversations, by its better read",
+        js.at(from_hermes, "added") == js.of(6i64) && (reset is .Some(r) && r.parts.len() == 2 && r.reader == 21),
+        from_hermes,
+    )
+
+    // a home's zip, as a stage brings one (FIN-463), read through its
+    // layout: its database copied out, the same conversations, nothing twice
+    let zipped = paths.join(s.dir("sessions-zip")?, "home.zip")
+    let db: Vec<u8> = files.read(paths.join(hermes, "state.db")) catch { e => fail base.oops("$e") }
+    fragment.fakes.old_home.zip(zipped, [("agent/hermes-home/state.db", db)]) catch { e => fail base.oops("$e") }
+    let from_zip = s.cli_json(api, home, ["session", "import", sessions_path(zipped)?, "--layout", sessions_path(fragment.fakes.old_home.layout(fragment.devstack.repo_root()))?, "--json"])?
+    s.ok("a home's zip, read through its layout, holds the same conversations, and adds none twice", js.at(from_zip, "added") == js.of(0i64) && js.at(from_zip, "unchanged") == js.of(6i64), from_zip)
+
+    // restart: an import that stopped after its conversations, before its
+    // indexes, is put right by the next
+    let orphan = (fragment.core.session.Session {
+        format: "",
+        id: "e2e_orphan",
+        origin: "hermes",
+        reader: 10,
+        kind: fragment.core.session.Kind.Subagent,
+        agent: .None,
+        title: "Left behind",
+        source: .None,
+        with: .None,
+        model: .None,
+        started_at: .Some("2026-10-04T09:00:00Z"),
+        ended_at: .None,
+        parts: [],
+        messages: [fragment.core.session.Message { role: "user", at: .Some("2026-10-04T09:00:00Z"), text: .Some("a side task"), ..std.Default.default() }],
+    })
+    .normalized()
+    let orphan_path = fragment.core.session.session_path("hermes-e2e_orphan")
+    let made = js.obj([("repo", js.of(repo)), ("name", js.of(name))])
+    s.owned(made, keys)?
+    s.commit(made, [(orphan_path, .Some(orphan.file()))])?
+    let repaired = s.cli_json(api, home, ["session", "import", sessions_path(root)?, "--json"])?
+    let side = sessions_file(api, name, keys, "index/subagent.json")?
+    s.ok("an import after one that stopped before its indexes lists what that one wrote", js.at(repaired, "added") == js.of(0i64) && sessions_keys_of(side).contains("hermes-e2e_orphan"), js.obj([("import", js.of(repaired)), ("index", js.of(side.body))]))
+
+    // invalid: a path that holds nothing an import reads
+    let empty = s.dir("sessions-empty")?
+    let out = s.cli(api, home, ["session", "import", sessions_path(empty)?, "--json"])?
+    let said: std.json.Value = (js.decode_bytes(out.stdout) ?? std.json.Value.Null)
+    s.ok("a folder holding no export is refused, saying what to name", code(out) == 2 && js.at(js.at(said, "error"), "code") == js.text("invalid_usage"), std.text.from_utf8_lossy(out.stdout))
+
+    // the person's agent, acting for them, reaches the same archive as an
+    // editor (the CLI on its computer acts so); someone else, none of it
+    let (agent, _) = fragment.e2e.lanes.delegation.agent_of(api, keys)?
+    let theirs = sessions_for_me(api, agent, me, "/api/fragments")?
+    let found = (js.array(js.at(theirs.body, "fragments")).and_then({ move l => l.find({ f => js.at(f, "kind") == js.text("sessions") }) }) ?? std.json.Value.Null)
+    let read = sessions_for_me(api, agent, me, "/api/f/$name/file?path=index/chat.json")?
+    let note = js.obj([
+        ("message", js.text("an agent's note")),
+        ("files", js.list([js.obj([("path", js.text("notes/agent.md")), ("text", js.text("read"))])])),
+    ])
+    let wrote = api.signed(agent, "POST", "/api/f/$name/files?for=$me", .Some(note))?
+    s.ok(
+        "an agent acting for its owner finds their archive, owned by them, reads it and writes to it",
+        js.at(found, "name") == js.of(name) && js.at(found, "owned") == js.yes(true) && read.status == 200 && wrote.status == 200,
+        js.obj([("found", js.of(found)), ("read", js.of(read.status)), ("wrote", js.of(wrote.status))]),
+    )
+    // what its import may send (`limits`, which the CLI reads): an agent's
+    // uploads go from its computer, a blob's at most; its owner's are the
+    // deployment's (this fleet's own, on a hosted run its zone's)
+    let owners = js.at(api.signed(keys, "GET", "/api/fragments", .None)?.body, "limits").clone()
+    let blob = fragment.proto.limits.BLOB_MAX_BYTES
+    let want_store_part = js.at(owners, "uploadMaxBytes").as_u64().map({ move o => std.num.min(o, fragment.proto.limits.UPLOAD_MAX_BYTES_DEFAULT) })
+    s.ok(
+        "an agent's list, acting for its owner, says its files may be a blob's size, past its owner's bound, with the same store part size",
+        js.at(js.at(theirs.body, "limits"), "uploadMaxBytes") == js.of(blob)
+            && js.at(js.at(theirs.body, "limits"), "filesPerMessage") == js.of(fragment.proto.limits.FILES_PER_MESSAGE)
+            && js.at(js.at(theirs.body, "limits"), "storePartBytes").as_u64() == want_store_part
+            && js.at(owners, "storePartBytes").as_u64() == want_store_part
+            && (s.hosted() || js.at(owners, "uploadMaxBytes") == js.of(fragment.e2e.UPLOAD_MAX_BYTES))
+            && (js.at(owners, "uploadMaxBytes").as_u64() is .Some(o) && o < blob),
+        js.obj([("agent", js.of(js.at(theirs.body, "limits"))), ("owner", js.of(owners))]),
+    )
+    // and one whose owner has none makes theirs, as the CLI does for them
+    let other = api.person()?
+    let other_id = api.identity(other)?
+    let (their_agent, _) = fragment.e2e.lanes.delegation.agent_of(api, other)?
+    let made = api.signed(their_agent, "POST", "/api/fragments?for=$other_id", .Some(js.obj([
+        ("label", js.of(fragment.core.session.LABEL)),
+        ("template", js.of(fragment.core.session.TEMPLATE)),
+        ("title", js.of(fragment.core.session.TITLE)),
+    ])))?
+    let listed = api.signed(other, "GET", "/api/fragments", .None)?
+    let theirs = (js.array(js.at(listed.body, "fragments")).and_then({ move l => l.find({ f => js.at(f, "name") == js.at(made.body, "name") }) }) ?? std.json.Value.Null)
+    s.ok(
+        "an agent acting for its owner makes their archive, theirs and members only",
+        made.status == 200 && js.at(made.body, "owner") == js.of(other_id) && js.at(made.body, "visibility") == js.text("members") && js.at(theirs, "kind") == js.text("sessions") && js.at(theirs, "role") == js.text("owner"),
+        js.obj([("made", js.of(made.body)), ("listed", js.of(theirs))]),
+    )
+    let stranger = api.person()?
+    let r = sessions_file(api, name, stranger, "index/chat.json")?
+    s.ok("anyone else reads none of it", (r.status is 403 | 404), r.status)
+
+}

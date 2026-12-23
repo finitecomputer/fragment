@@ -1,0 +1,55 @@
+/// The tools blessed skills declare (fragment_core::tools::declared): each
+/// skill's `tools.json` is a list every declaration of which may be
+/// offered, a name in one skill alone, and the release's index of them
+/// (build.rs, `TOOLS_INDEX`) is exactly their join, within what the
+/// platform's agent reads of it.
+namespace fragment.templates.declared_tools
+
+/// Each skill's `tools.json` under `dir`, by its path from the template's
+/// root (`skills/<category>/<skill>/tools.json`), in path order.
+priv fn declared_files(root: str) -> Vec<(str, str)> needs { os.All } {
+    let out: sorted.Map<str, str> = sorted.Map.new()
+    let stack: Vec<str> = [paths.join(root, "skills")]
+    while stack.try_pop() is .Some(dir) {
+        for e in base.sure(try files.read_dir(dir), "a folder of the template") {
+            if files.is_dir(e.path) {
+                stack.push(e.path.clone())
+            } else if e.name == fragment.core.tools.declared.DECLARED {
+                let rel = base.must(paths.strip_prefix(e.path, root), "beneath the template")
+                let _ = out.insert(rel, base.sure(try files.read_to_string(e.path), "a skill's tools.json"))
+            }
+        }
+    }
+    out.pairs()
+}
+
+/// Goal: a blessed skill declares only what may be offered, and the
+/// release serves those declarations, every one, in one index.
+test "the release indexes each skills declared tools and each may be offered" {
+    provide { os.Host } {
+        let held = declared_files(paths.join(fragment.templates.repo(), "templates/skills"))
+        assert held.any({ pair => pair.0 == "skills/research/deep-web-research-finite/tools.json" }) // the web's: {files:?}
+        let names: Vec<str> = []
+        for (rel, text) in held {
+            let tools: Vec<fragment.core.tools.declared.Declared> = js.decode(text) catch { e => base.broken("$rel: $e") }
+            assert !tools.is_empty() // {rel} declares none
+            for d in tools {
+                fragment.core.tools.declared.check(d) catch { e => base.broken<()>("$rel: $e") }
+                assert !names.contains(d.name) // {rel}: {} is another skill's too
+                names.push(d.name.clone())
+            }
+        }
+        let joined: Vec<str> = held.map({ pair => "{\"skill\":${base.quoted(pair.0.strip_suffix("/tools.json") ?? pair.0)},\"tools\":${pair.1.trim()}}" })
+        let expected = "{\"skills\":[${std.text.join(joined, ",")}]}\n"
+        let index: fragment.core.tools.declared.Index = js.decode(expected)?
+        assert index.skills.map({ s => s.tools.len() }).fold(0u64, { sum, x => sum + x }) == names.len()
+        let (offered, not) = fragment.core.tools.declared.offered(index)
+        assert not.is_empty() && offered.len() == names.len() // {not:?}
+        // the file the cell reads (finite_agent.rs `declared_tools`), the
+        // release's own, none of the skills fragment's
+        let served = fragment.templates.TOOLS_INDEX
+        assert (served.path.clone(), served.sha256.clone(), served.size) == (fragment.core.tools.declared.INDEX, std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(expected))), expected.len()) // the release's index is their join
+        assert served.size <= fragment.core.tools.declared.INDEX_MAX_BYTES // an agent reads the index whole: {} bytes
+        assert seq.has(fragment.templates.release_files(), served) && fragment.templates.SKILLS.file(fragment.core.tools.declared.INDEX).is_none() // in the release's files, not the skills template's
+    }
+}

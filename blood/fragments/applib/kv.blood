@@ -1,0 +1,37 @@
+/// What a connector keeps by name: its table `kv`, each value its JSON
+/// (each connector's own `get` and `put`).
+namespace kv
+
+pub const TABLE: str = "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL)"
+
+@derive(app.Shape) struct Row { v: str }
+
+/// The JSON kept as `k`; nothing where nothing is.
+@inline(never)
+pub fn text(k: str) -> Option<str> needs { app.Host } fails { base.Oops } {
+    let row = app.sql("SELECT v FROM kv WHERE k = ?", [app.of(k)])?.first<Row>()? ?? return .None
+    .Some(row.v)
+}
+
+/// `text`, as a value: null where nothing is.
+pub fn get(k: str) -> std.json.Value needs { app.Host } fails { base.Oops } { app.value(text(k)? ?? "null")? }
+
+/// `text`, as a `T`: nothing where nothing is.
+pub fn read<T: app.Shape>(k: str) -> Option<T> needs { app.Host } fails { base.Oops } {
+    let json = text(k)? ?? return .None
+    app.from_json<Option<T>>(json) catch { e => fail base.oops(js.says(e)) }
+}
+
+pub fn put<T: app.Shape>(k: str, x: T) needs { app.Host } fails { base.Oops } { put_text(k, .Some(app.json(x)))? }
+
+/// Keeps this JSON; none is refused by the table.
+@inline(never)
+pub fn put_text(k: str, json: Option<str>) needs { app.Host } fails { base.Oops } {
+    let _ = app.sql("INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v", [app.of(k), app.of(json)])?
+}
+
+/// `put(k, null)`.
+@inline(never)
+pub fn forget(k: str) needs { app.Host } fails { base.Oops } {
+    let _ = app.sql("DELETE FROM kv WHERE k = ?", [app.of(k)])?
+}

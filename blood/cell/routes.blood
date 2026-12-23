@@ -1,0 +1,36 @@
+/// A list as nested pairs, for a `match` to read as Rust's slice patterns
+/// do: `["api", "f", name]` is `.At("api", .At("f", .At(name, .End)))`, and
+/// `["api", ..]` is `.At("api", _)`. The router's paths are read so.
+/// (Of texts alone: the same of any `T` does not link, Blood 0.0.19:
+/// `generic_in_concrete`.)
+namespace routes
+
+pub enum Segs { End, At(str, Segs) }
+
+/// `xs`, its first item outermost.
+pub fn of(xs: [str]) -> Segs {
+    let out: Segs = .End
+    let i = xs.len()
+    while i > 0 {
+        i -= 1
+        out = .At(xs[i].clone(), move out)
+    }
+    out
+}
+
+/// What is left of the list, as a list again (`rest @ ..`).
+pub fn Segs.list(me: Segs) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = me.clone()
+    loop {
+        match at {
+            .End => { break },
+            .At(x, rest) => {
+                out.push(x.clone())
+                let next = rest.clone()
+                at = move next
+            },
+        }
+    }
+    out
+}

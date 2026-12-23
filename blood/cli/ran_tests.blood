@@ -1,0 +1,40 @@
+namespace fragment.cli
+
+/// What a run of the program came to: `std::process::Output`.
+pub struct Ran {
+    pub status: i32,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// The program run on `line` (its own name off it) with `stdin` to read and
+/// `vars` over this process's variables, `None` for unset: what the Rust's
+/// tests started the binary, or a copy of themselves, for. It has a state of
+/// its own (`fcli.State`), as a process has.
+pub fn ran(line: [str], vars: [(str, Option<str>)], stdin: str) -> Ran needs { fcli.All } {
+    provide { fcli.Kept.Live } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text(stdin)
+            for one in vars {
+                fcli.set_env(one.0, one.1)
+            }
+            let status = whole(line)
+            Ran {
+                status,
+                stdout: std.text.from_utf8_lossy(std.sys.Stdio.Capture.stdout_bytes()),
+                stderr: std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes()),
+            }
+        }
+    }
+}
+
+/// The variables that say whom and what the CLI calls, unset, and `home` for
+/// its config: what a run of a test's own starts with.
+pub fn at_home(home: str) -> Vec<(str, Option<str>)> {
+    [("HOME", .Some(home.clone())), ("XDG_CONFIG_HOME", .None), ("FRAGMENT_HOST", .None), ("FRAGMENT_API", .None), ("FRAGMENT_AS_AGENT", .None), ("FRAGMENT_FOR", .None), ("FRAGMENT_OUTPUT", .None), ("FRAGMENT_OPERATOR_KEY_FILE", .None)]
+}
+
+/// Where a run at `home` keeps its config.
+pub fn config_at(home: str) -> str {
+    paths.join(paths.join(home, if fcli.macos() { "Library/Application Support" } else { ".config" }), "fragment/config.json")
+}

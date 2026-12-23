@@ -1,0 +1,223 @@
+/// A celld e2e run's directory in RAM (`/dev/shm`): the run stages its
+/// project there, and with it `celld dev`'s state, which celld keeps beside
+/// the project (`PROJECT/.celld/dev`, celld::state_dir) and the e2e clears
+/// between the node's lives (`clear_state`).
+///
+/// On the home disk that state shared the disk with every other job on the
+/// box. A job writing gigabytes held every SQLite call of the node for
+/// seconds, its lease renewal and the read-back after it among them, and
+/// the node fenced itself (FIN-728, 2026-11-24). In RAM it waits on no disk.
+///
+/// RAM is not given back when a process dies, so each run's directory is
+/// held by a lock its run keeps open (`<run>.lock` beside it): the run
+/// removes the directory as it ends (`RunDir.remove`, or its `free`), its
+/// termination handler as it is stopped, and the next run removes every
+/// directory whose lock is free, the run that held it having been killed
+/// outright. A run starts only with room to spare in RAM (`ROOM_BYTES`).
+namespace fragment.devstack.shm
+
+/// What a run needs free in RAM before it starts. A celld run of every
+/// section (no engine) ended with 0.93 GB of state on 2026-11-24, and one
+/// of the container sections with 0.3 GB: this is three times the larger.
+pub const ROOM_BYTES: u64 = 3 * 1024 * 1024 * 1024
+
+/// This user's runs' directories: in `/dev/shm`, the RAM every Linux box
+/// mounts there, under a name of the user's own.
+pub fn root() -> str needs { os.All } {
+    "/dev/shm/fragment-e2e-${os.uid()}"
+}
+
+// What a caller knows of its runs, two closures (the Rust's struct `Runs`):
+// `is_run`, which names are runs' (the e2e's run ids; the sweep touches
+// nothing else), and `before_removing`, what to keep of a gone run before
+// its directory goes (a run killed outright kept nothing itself).
+
+/// One run's directory, held until the run ends: `free` removes it.
+pub linear struct RunDir {
+    dir: str,
+    lock: str,
+    held: files.File,
+}
+
+/// `run`'s directory under `root`, after removing every directory there
+/// whose run is gone (`is_run`, `before_removing`). Refused, saying why,
+/// when `root`'s file system has less than `room` free.
+pub fn RunDir.claim(root: str, run: str, room: u64, is_run: |str| -> bool, before_removing: |str| -> ()) -> RunDir needs { os.All } fails { base.Oops } {
+    if !is_run(run) {
+        fail base.oops("${base.quoted(run)} is not a run's name")
+    }
+    trusted_root(root)?
+    // A claim and a sweep hold this alike: a sweep never sees a run's
+    // lock file before its run holds it.
+    let claiming = match hold(paths.join(root, ".claims"), true)? {
+        .Some(f) => move f,
+        .None => fail base.oops("a claim's hold is waited for"),
+    }
+    let claimed = try claimed(root, run, room, is_run, before_removing)
+    claiming.close()
+    (move claimed)?
+}
+
+/// `claim`'s work while `.claims` is held.
+priv fn claimed(root: str, run: str, room: u64, is_run: |str| -> bool, before_removing: |str| -> ()) -> RunDir needs { os.All } fails { base.Oops } {
+    let _ = sweep(root, is_run, before_removing)?
+    let free = free_bytes(root) catch { e => fail base.within(e, "read the room in $root") }
+    if free < room {
+        fail base.oops("$root has ${gib(free)} free, and a celld e2e run keeps its node's state there, in RAM, until it ends: it needs ${gib(room)} free to start. Wait for another run to end, or free some of it")
+    }
+    let lock = paths.join(root, "$run.lock")
+    let held = files.Open { write: true, create_new: true, ..files.how() }.open(lock) catch { e => fail base.within(e, "$lock: this run's lock, made by another run first") }
+    let why: Option<str> = match (try held.try_lock()) {
+        .Ok(true) => .None,
+        .Ok(false) => .Some("lock $lock: try_lock failed because the operation would block"),
+        .Err(e) => .Some("lock $lock: $e"),
+    }
+    let dir = paths.join(root, run)
+    if why.is_none() && (try files.create_dir_mode(dir, 0o700)) is .Err(e) {
+        why = .Some("$dir: this run's directory, made by another run first: $e")
+    }
+    if why is .Some(why) {
+        held.close()
+        fail base.oops(why)
+    }
+    RunDir { dir, lock, held: move held }
+}
+
+pub fn RunDir.path(me: RunDir) -> str {
+    me.dir.clone()
+}
+
+/// What removes the directory from elsewhere: a termination handler,
+/// which the run's own value does not reach.
+pub fn RunDir.remover(me: RunDir) -> Remover {
+    Remover { dir: me.dir.clone(), lock: me.lock.clone() }
+}
+
+/// Removes the directory now, as the run ends. The end of a run calls
+/// this itself: `os.exit` frees nothing.
+pub fn RunDir.remove(me: RunDir) needs { os.All } fails { base.Oops } {
+    me.remover().remove()?
+}
+
+/// Its end: the directory removed, and its lock let go.
+pub fn RunDir.free(move me: RunDir) needs { os.All } {
+    let _ = try me.remove()
+    let RunDir { dir: _, lock: _, held } = move me
+    held.close()
+}
+
+/// A run's directory and lock, by path.
+pub struct Remover {
+    dir: str,
+    lock: str,
+}
+
+/// The directory, then its lock: a removal cut short between the two
+/// leaves a lock with nothing to hold, which the next sweep removes.
+pub fn Remover.remove(me: Remover) needs { os.All } fails { base.Oops } {
+    // remove_dir_all takes a link itself, never what it names
+    remove_dir(me.dir)?
+    if (try files.remove_file(me.lock)) is .Err(e) {
+        if !(e.kind is .NotFound) {
+            fail base.within(e, "remove ${me.lock}")
+        }
+    }
+}
+
+/// `root`, made if it is not there, and only if it is this user's own: a
+/// directory, not a link, owned by this user, that no one else may enter.
+/// `/dev/shm` is shared, and the root's name is known, so another user
+/// could make it first, as a link into this user's files or a directory
+/// they can write in, and the sweep would remove what they put there.
+fn trusted_root(root: str) needs { os.All } fails { base.Oops } {
+    if (try files.create_dir_mode(root, 0o700)) is .Err(e) {
+        if !(e.kind is .AlreadyExists) {
+            fail base.within(e, "make $root")
+        }
+    }
+    let meta = files.symlink_metadata(root) catch { e => fail base.within(e, "read $root") }
+    let uid = os.uid()
+    if !meta.is_dir() || meta.uid != uid || meta.mode & 0o077 != 0 {
+        fail base.oops("$root is not this user's private directory (a directory, not a link, owned by uid $uid, mode 0700): the e2e keeps and removes run state there only when it is. Remove it, or see who made it")
+    }
+}
+
+/// Removes each run's directory under `root` whose run is gone: its lock
+/// is free, or it has none. Answers how many. Its caller holds `.claims`.
+/// Only a run's own entries count: a real directory named as a run
+/// (`is_run`), or a regular file named as its lock. Anything else, a
+/// link among them, is left as it is. `before_removing` sees each
+/// directory before it goes.
+fn sweep(root: str, is_run: |str| -> bool, before_removing: |str| -> ()) -> u32 needs { os.All } fails { base.Oops } {
+    let removed = 0u32
+    for entry in files.read_dir(root) catch { e => fail base.within(e, "read $root") } {
+        // the entry itself, never what a link names
+        let kind = entry.kind
+        if (try entry.name.strip_suffix(".lock")) is .Ok(run) && is_run(run) {
+            if !(kind is .File) {
+                continue
+            }
+            // held while its run lives, by the kernel's count: free once
+            // the run is gone, however it went
+            match hold(entry.path, false)? {
+                .None => {}
+                .Some(free) => {
+                    let dir = paths.join(root, run)
+                    if files.is_dir(dir) {
+                        before_removing(dir)
+                    }
+                    let gone = try Remover { dir, lock: entry.path.clone() }.remove()
+                    free.close()
+                    gone?
+                    removed += 1
+                }
+            }
+        } else if is_run(entry.name) && kind is .Dir && !files.exists(paths.join(root, "${entry.name}.lock")) {
+            // its lock went first: a removal cut short
+            before_removing(entry.path)
+            remove_dir(entry.path)?
+            removed += 1
+        }
+    }
+    removed
+}
+
+/// `path`'s lock, held exclusively; with `wait`, once its holder lets go,
+/// else `None` while another holds it.
+priv fn hold(path: str, wait: bool) -> Option<files.File> needs { os.All } fails { base.Oops } {
+    let file = files.Open { write: true, create: true, ..files.how() }.open(path) catch { e => fail base.within(e, "open $path") }
+    match (try file.try_lock()) {
+        .Ok(true) => return .Some(move file),
+        .Ok(false) => if !wait {
+            file.close()
+            return .None
+        }
+        .Err(e) => {
+            file.close()
+            fail base.within(e, "lock $path")
+        }
+    }
+    if (try file.lock()) is .Err(e) {
+        file.close()
+        fail base.within(e, "lock $path")
+    }
+    .Some(move file)
+}
+
+priv fn remove_dir(dir: str) needs { os.All } fails { base.Oops } {
+    if (try files.remove_dir_all(dir)) is .Err(e) {
+        if !(e.kind is .NotFound) {
+            fail base.within(e, "remove $dir")
+        }
+    }
+}
+
+/// The bytes an unprivileged writer may still use on `path`'s file system.
+fn free_bytes(path: str) -> u64 needs { os.All } fails { os.Error } {
+    let space = system.space(path)?
+    space.available * space.block
+}
+
+fn gib(bytes: u64) -> str {
+    "${base.fixed(bytes.to_f64() / 1073741824.0, 1)} GiB"
+}

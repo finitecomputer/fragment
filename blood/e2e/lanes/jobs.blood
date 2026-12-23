@@ -1,0 +1,2509 @@
+/// Jobs and triggers (slice D): job runs as Workflows with durable steps,
+/// a fetch that carries a secret it never shows, retries, held runs and
+/// replays, sleeps; triggers from the inbox, a channel, files, and cron;
+/// the hop budget, auto-pause, and the inbox cap.
+namespace fragment.e2e.lanes.jobs
+
+priv const JOBS_APP: [u8; 6742] = EMBED_JOBS_MJS
+priv const JOBS_JSON: [u8; 1714] = EMBED_JOBS_JSON
+priv const SECRET: str = "sk-e2e-upstream-7f3a91"
+priv fn inbox_files() -> Vec<(str, Vec<u8>)> {
+    [
+        ("fragment.json", EMBED_FRAGMENT_JSON.to_vec()),
+        ("app.mjs", EMBED_APP_MJS.to_vec()),
+        ("site/index.html", EMBED_INDEX_HTML.to_vec()),
+        ("README.md", EMBED_README_MD.to_vec()),
+    ]
+}
+
+priv fn spellings_json(v: str) -> str {
+    base.concat(std.bytes.of_str(v).map({ b => "\\u${base.fmt(b, "04x")}" }))
+}
+
+/// Each of `values` as vendors write a value back (#814): each byte
+/// percent-encoded in lower-case hex, JSON-escaped, JSON-escaped within
+/// JSON, as HTML character references, and in base64.
+priv fn spellings(values: [str]) -> Vec<str> {
+    seq.flat_map(values, { v =>
+            [
+                base.concat(std.bytes.of_str(v).map({ b => "%${base.fmt(b, "02x")}" })),
+                spellings_json(v),
+                spellings_json(v).replace("\\", "\\\\"),
+                base.concat(std.bytes.of_str(v).map({ b => "&#$b;" })),
+                base64.encode(v),
+            ]
+        })
+}
+
+/// A request the upstream got.
+priv struct Hit {
+    priv path: str,
+    priv authorization: str,
+    priv hops: str,
+    priv idempotency: str,
+    /// Its query's `k`, if any.
+    priv key: str,
+    /// JSON bodies (a delivery's), else null.
+    priv body: std.json.Value,
+}
+
+impl e2e.Debug for Hit {
+    fn debug(x: Hit) -> str {
+        "Hit { path: ${e2e.debug(x.path)}, authorization: ${e2e.debug(x.authorization)}, hops: ${e2e.debug(x.hops)}, idempotency: ${e2e.debug(x.idempotency)}, key: ${e2e.debug(x.key)}, body: ${e2e.debug(x.body)} }"
+    }
+}
+
+/// What a job's fetch reaches: records what arrived, answers per path.
+priv linear struct Upstream {
+    priv server: fragment.fakes.http.Server,
+    priv seen: std.sync.Mutex<Vec<Hit>>,
+    priv flaky: std.sync.Atomic<u64>,
+}
+
+priv fn Upstream.start() -> Upstream needs { e2e.All } fails { base.Oops } {
+    Upstream { server: (fragment.fakes.http.Server.start(0) catch { e => fail base.oops("$e") }), seen: std.sync.Mutex.new([]), flaky: std.sync.Atomic.new(0u64) }
+}
+
+/// Until `stop` (`e2e.beside`).
+priv fn Upstream.serves(me: Upstream) needs { e2e.All } {
+    me.server.serves({ req => me.answer(req) })
+}
+
+priv fn Upstream.stop(me: Upstream) { me.server.stop() }
+
+priv fn Upstream.free(move me: Upstream) needs { e2e.All } {
+    let Upstream { server, seen, flaky: _ } = move me
+    let _ = std.sync.Mutex.into_inner(move seen)
+    server.free()
+}
+
+priv fn Upstream.answer(me: Upstream, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { e2e.All } {
+    let hit = Hit {
+        path: req.path.clone(),
+        authorization: header_of(req, "authorization"),
+        hops: header_of(req, "x-fragment-hops"),
+        idempotency: header_of(req, "idempotency-key"),
+        key: (req.query.get("k") ?? ""),
+        body: (js.parse_bytes(req.body) ?? std.json.Value.Null),
+    }
+    me.seen.with({ mut log => log.push(hit.clone()) })
+    match req.path {
+        "/data" => fragment.fakes.http.Response.json(200, js.obj([("items", js.list([js.text("alpha"), js.text("beta")]))])),
+        p if p.starts_with("/keyed/") => fragment.fakes.http.Response.json(200, js.obj([("items", js.list([js.text("keyed")]))])),
+        // an answer that echoes the URL it was asked at
+        p if p.starts_with("/echo/") => fragment.fakes.http.Response.json(302, js.obj([("asked", js.of(p))])).with_header("location", p),
+        // one that writes the request's path and authorization back
+        // as vendors spell them (`spellings`), a line each
+        p if p.starts_with("/spell/") => {
+            let asked: Vec<str> = [p["/spell/".len()..].clone(), header_of(req, "authorization")]
+            fragment.fakes.http.Response.bytes(200, "text/plain", std.bytes.of_str(std.text.join(spellings(asked), "\n")))
+        },
+        "/once" => fragment.fakes.http.Response.json(200, js.obj([("items", js.list([js.text("once")]))])),
+        "/flaky" => if me.flaky.fetch_add(1, .SeqCst) < 2 {
+            fragment.fakes.http.Response.json(503, js.obj([("error", js.text("busy"))]))
+        } else {
+            fragment.fakes.http.Response.json(200, js.obj([("items", js.list([js.text("gamma")]))]))
+        },
+        "/down" => fragment.fakes.http.Response.json(503, js.obj([("error", js.text("down"))])),
+        "/endless" => fragment.fakes.http.Response.endless(),
+        "/page" => fragment.fakes.http.Response.bytes(200, "text/html", b"<html><head><title> A page to title </title></head></html>"),
+        "/moved" => fragment.fakes.http.Response.json(302, js.obj([])).with_header("location", "http://127.0.0.1:1/private"),
+        _ => fragment.fakes.http.Response.json(404, js.obj([("error", js.text("no"))])),
+    }
+}
+
+priv fn header_of(req: fragment.fakes.http.Request, k: str) -> str { req.header(k) ?? "" }
+
+priv fn Upstream.url(me: Upstream, path: str) -> str {
+    "${me.server.url}$path"
+}
+
+priv fn Upstream.hits(me: Upstream, path: str) -> Vec<Hit> {
+    me.seen.with({ log => seq.keep(log, { h => h.path == path }) })
+}
+
+/// One more trigger of the fixture's manifest: a manifest that lists none
+/// is this file's own mistake, and ends the program.
+priv fn fixture_trigger(mut m: std.json.Value, trigger: std.json.Value) {
+    if !js.at(m, "triggers").is_array() { base.broken<()>("the fixture's triggers") }
+    js.within(mut m, "triggers", { mut triggers =>
+        let _ = js.push(mut triggers, trigger.clone())
+    })
+}
+
+/// A fragment running the jobs fixture, with `manifest` edits applied.
+pub fn jobs_fragment(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, the_base: str, edit: |mut std.json.Value| -> ()) -> (str, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, the_base)?
+    let c = s.create(api, owner, name)?
+    let manifest: std.json.Value = js.parse_bytes(JOBS_JSON) catch { e => fail base.oops("$e") }
+    edit(mut manifest)
+    fragment.e2e.lanes.app.ship(s, c, JOBS_APP, std.bytes.of_str("${std.json.encode(manifest)}"))?
+    (name, c)
+}
+
+/// Sets the fixture's `API_KEY` to `value`, for `hosts`, on the fragment
+/// made private first: a key is held only where its owner and their own
+/// agents alone are (FIN-352, cell reach.rs).
+pub fn set_secret(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, value: str, hosts: [str]) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let private = api.signed(keys, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    if !(private.status == 200) { fail base.oops("$name made private for its key: $private") }
+    api.signed(keys, "PUT", "/api/f/$name/secrets/API_KEY", .Some(js.obj([("value", js.of(value)), ("hosts", js.all(hosts))])))?
+}
+
+pub fn run(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, id: i64) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "GET", "/api/f/$name/runs/$id", .None)?
+}
+
+/// Waits for a run to reach one of `want`, answering it as last read.
+pub fn settle(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, id: i64, want: [str], timeout: u64) -> std.json.Value needs { e2e.All } {
+    let t0 = clock.now()
+    loop {
+        let r = ((try run(api, keys, name, id)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+        if want.any({ w => js.at(r, "status") == js.of(w) }) || e2e.since(t0) > timeout {
+            return r
+        }
+        e2e.sleep(os.ms(150))
+    }
+}
+
+pub fn runs(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, query: str) -> Vec<std.json.Value> needs { e2e.All } {
+    ((try api.signed(keys, "GET", "/api/f/$name/runs?limit=200$query", .None)).ok()
+        .and_then({ move r => js.array(js.at(r.body, "runs")) }) ?? std.Default.default())
+}
+
+/// The first of `op`'s runs after run `after` that `is` answers, each read
+/// whole: the list leaves out a run's output.
+pub fn first_after(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, op: str, after: i64, is: |std.json.Value| -> bool) -> std.json.Value needs { e2e.All } {
+    (seq.filter_map(seq.filter_map(runs(api, keys, name, "&op=$op"), { r => js.at(r, "id").as_i64() })
+        .filter({ id => id > after }), { id => (try run(api, keys, name, id)).ok().map({ move r => r.body }) })
+        .find({ r => is(r) }) ?? std.json.Value.Null)
+}
+
+/// The newest 500 events.
+pub fn events(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    let last = ((try api
+        .signed(keys, "GET", "/api/f/$name/channels", .None)).ok()
+        .and_then({ move r => js.array(js.at(r.body, "channels")).and_then({ move a => a.find({ c => js.at(c, "name") == js.text("events") }).and_then({ move c => js.at(c, "seq").as_i64() }) }) }) ?? 0)
+    ((try api.signed(keys, "GET", "/api/f/$name/events?since=${std.num.max((last - 500), 0)}", .None)).ok()
+        .and_then({ move r => js.array(js.at(r.body, "events")) }) ?? std.Default.default())
+}
+
+pub fn records(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, channel: str) -> Vec<std.json.Value> needs { e2e.All } {
+    ((try api.signed(keys, "GET", "/api/f/$name/channels/$channel", .None)).ok()
+        .and_then({ move r => js.array(js.at(r.body, "records")) }) ?? std.Default.default())
+}
+
+pub fn inbox(api: fragment.e2e.api.Api, name: str, token: str, body: std.json.Value, hops: Option<u32>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let extra: Vec<(str, str)> = [("x-fragment-inbox-token", "$token")]
+    if hops is .Some(h) {
+        extra.push(("x-fragment-hops", "$h"))
+    }
+    api.call(fragment.e2e.api.Call {
+        method: "POST",
+        url: "${api.base}/api/f/$name/inbox",
+        body: .Some(std.bytes.of_str("${std.json.encode(body)}")),
+        content_type: .Some("application/json"),
+        extra,
+        ..fragment.e2e.api.Call.default()
+    })?
+}
+
+pub fn started(r: fragment.e2e.api.Reply) -> i64 {
+    (js.at(js.at(r.body, "result"), "run").as_i64() ?? 0)
+}
+
+/// What the triggers section needs (its cron fragment is deployed sections
+/// before it, when it will run): a local upstream its webhook deliveries
+/// reach, and a fragment's levers.
+pub const TRIGGERS_NEEDS: [fragment.e2e.needs.Need; 2] = [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Levers]
+
+/// A fragment whose cron trigger fires every minute, for the triggers
+/// section to check.
+pub struct Cron {
+    priv owner: fragment.nip98.Keys,
+    priv name: str,
+    priv deployed: u64,
+}
+
+/// Deploys the cron fragment, when the triggers section will run. The
+/// suite calls this after its last node restart before that section, so in
+/// a full run a minute boundary has passed by the time it is checked, on
+/// the real alarm; alone, the section waits for one.
+pub fn cron(s: fragment.e2e.Suite, api: fragment.e2e.api.Api) -> Option<Cron> needs { e2e.All } fails { base.Oops } {
+    if !s.runs("triggers", TRIGGERS_NEEDS)? {
+        return .None
+    }
+    let owner = api.person()?
+    let (name, _) = jobs_fragment(s, api, owner, "cron", { mut m => js.put(mut m, "triggers", js.list([js.obj([("cron", js.text("* * * * *")), ("run", js.text("tick"))])])) })?
+    .Some(Cron { owner, name, deployed: clock.now() })
+}
+
+pub fn jobs(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("jobs", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let upstream = Upstream.start()?
+    let told = e2e.beside<Result<(), base.Oops>>({ => upstream.serves() }, { => upstream.stop() }, { => try jobs_at(mut s, api, upstream) })
+    upstream.free()
+    told?
+}
+
+priv fn jobs_at_forge(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, forger: str, long: u64, id: str, url: str, headers: std.json.Value, body: std.json.Value) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.op(owner, forger, "forge", id, js.obj([("url", js.of(url)), ("method", js.text("POST")), ("headers", js.of(headers)), ("body", js.of(body))]))?
+    settle(api, owner, forger, started(r), ["succeeded", "held"], long)
+}
+
+priv fn jobs_at_said(v: std.json.Value) -> str {
+    "${(js.at(js.at(v, "output"), "text").as_str() ?? "")}"
+}
+
+priv fn jobs_at_carried(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, forger: str, upstream: Upstream, long: u64, id: str, init: std.json.Value) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.op(owner, forger, "carry", id, js.obj([("url", js.of(upstream.url("/carried"))), ("init", js.of(init))]))?
+    settle(api, owner, forger, started(r), ["succeeded", "held"], long)
+}
+
+priv fn jobs_at_refused(v: std.json.Value) -> bool {
+    js.at(v, "status") == js.text("held") && (js.at(v, "error").as_str() is .Some(e) && e.contains("moves one of its blobs"))
+}
+
+// A run whose kept answers are lost fails closed: it is held (replay
+// it), never run on without them. It is caught between its sleep and
+// the advance after it (a test lever holds that advance: a latch, not
+// a clock), its answers are forgotten there, and then it goes on.
+priv fn jobs_at_lever(steps: str, api: fragment.e2e.api.Api, op: str, extra: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let body = js.obj([("fragment", js.of(steps)), ("op", js.of(op))])
+    e2e.extend(mut body, extra, "an object")?
+    api.unsigned("POST", "/api/test/fragment", .Some(body.clone()))?
+}
+
+/// The section, its upstream answering beside it.
+priv fn jobs_at(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, upstream: Upstream) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let (name, _) = jobs_fragment(s, api, owner, "jobs", { _ =>  })?
+    // its viewer its owner's own agent: it holds a key (FIN-352)
+    let (viewer, viewer_id) = api.own_agent(owner)?
+    let r = api.signed(owner, "PUT", "/api/f/$name/members/$viewer_id", .Some(js.obj([("role", js.text("viewer"))])))?
+    if !(r.status == 200) { fail base.oops("the jobs fragment's viewer: $r") }
+    let r = set_secret(api, owner, name, SECRET, ["127.0.0.1"])?
+    if !(r.status == 200) { fail base.oops("secret setup: $r") }
+    let long = os.secs(40)
+
+    // a job is started by a call, and a second call with its id is the same run
+    let input = js.obj([("url", js.of(upstream.url("/data")))])
+    let r = api.op(owner, name, "digest", "d1", input.clone())?
+    let id = started(r)
+    s.ok("calling a job answers its run", r.status == 200 && id > 0 && js.at(r.body, "replayed") == js.yes(false), r)
+    let r = api.op(owner, name, "digest", "d1", input.clone())?
+    s.ok("calling again with the id is the same run (replayed)", started(r) == id && js.at(r.body, "replayed") == js.yes(true), r)
+    let r = api.op(owner, name, "digest", "d1", js.obj([("url", js.of(upstream.url("/other")))]))?
+    s.ok("the id with another input is 409", r.status == 409 && r.error() == "conflicting_body", r)
+    let r = api.op(owner, name, "digest", "d2", js.obj([]))?
+    s.ok("a job's input is checked against its schema before it runs", r.status == 400 && r.message().contains("/url"), r)
+
+    let done = settle(api, owner, name, id, ["succeeded", "held"], long)
+    s.ok("the job runs to the end", js.at(done, "status") == js.text("succeeded") && js.at(js.at(done, "output"), "saved") == js.of(2i64) && js.at(js.at(done, "output"), "status") == js.of(200i64), done)
+    s.ok("the run records who, how, and what", js.at(done, "op") == js.text("digest") && js.at(done, "via") == js.text("call") && js.at(done, "input") == js.of(input) && js.at(done, "attempt") == js.of(1i64), done)
+    let hits = upstream.hits("/data")
+    s.ok("its fetch reached the upstream once", hits.len() == 1, "${e2e.debug(hits)}")
+    s.ok("the upstream got the secret in the header", (hits.get_view(0) is .Some(h) && h.authorization == "Bearer $SECRET"), "${e2e.debug(hits)}")
+    s.ok("a fetch says how deep in a chain it is (x-fragment-hops)", (hits.get_view(0) is .Some(h) && h.hops == "1"), "${e2e.debug(hits)}")
+    let items = api.op(owner, name, "items", "q", js.obj([]))?
+    s.ok("the job's call step ran the mutation", js.at(items.body, "result") == js.list([js.obj([("text", js.text("alpha")), ("source", js.text("digest"))]), js.obj([("text", js.text("beta")), ("source", js.text("digest"))])]), items)
+    let feed = records(api, owner, name, "feed")
+    let owner_id = api.identity(owner)?
+    s.ok(
+        "its mutation's records and its own publish land in the channel, as the caller",
+        feed.len() == 3 && js.at(feed[2], "kind") == js.text("digest") && js.at(js.at(feed[2], "body"), "digest") == js.of(2i64) && js.at(feed[2], "principal") == js.of(owner_id),
+        js.of(feed),
+    )
+    let everything = "${std.json.encode(done)}${std.json.encode(js.of(feed))}${std.json.encode(js.of(events(api, owner, name)))}"
+    s.ok("the secret appears in no run, record, or event", !everything.contains(SECRET), "the secret leaked")
+    let ops = records(api, owner, name, "ops")
+    s.ok("the step's mutation is ledgered under the run's step id", ops.any({ o => js.at(o, "body") == js.obj([("op", js.text("save")), ("id", js.of("job:$id:1"))]) }), js.of(ops))
+    // a secret in the URL's path and query, where an API takes it (a bot
+    // token's place: Telegram's), filled as a header's is
+    let keyed = js.obj([("url", js.of(upstream.url("/keyed/bot{{API_KEY}}/data?k={{API_KEY}}")))])
+    let r = api.op(owner, name, "digest", "d-url", keyed.clone())?
+    let keyed_run = settle(api, owner, name, started(r), ["succeeded", "held"], long)
+    let hits = upstream.hits("/keyed/bot$SECRET/data")
+    s.ok(
+        "a secret in a fetch's URL path and query is filled at the egress point, as one segment's and one value's bytes",
+        js.at(keyed_run, "status") == js.text("succeeded") && hits.len() == 1 && hits[0].key == SECRET,
+        js.obj([("run", js.of(keyed_run)), ("hits", js.of("${e2e.debug(hits)}"))]),
+    )
+    s.ok("its run names the URL as the job wrote it, never the secret", js.at(keyed_run, "input") == js.of(keyed) && !"${std.json.encode(keyed_run)}".contains(SECRET), keyed_run)
+    let r = api.op(owner, name, "probe", "probe-echo", js.obj([("url", js.of(upstream.url("/echo/{{API_KEY}}/x")))]))?
+    let echoed = settle(api, owner, name, started(r), ["succeeded", "held"], long)
+    s.ok(
+        "an answer that echoes a URL's secret (a redirect's location) reaches the job naming it as the job wrote it",
+        js.at(echoed, "status") == js.text("succeeded") && js.at(js.at(echoed, "output"), "location") == js.text("/echo/{{API_KEY}}/x") && !"${std.json.encode(echoed)}".contains(SECRET) && upstream.hits("/echo/$SECRET/x").len() == 1,
+        echoed,
+    )
+    // a vendor that writes the secret back in spellings of its own (#814)
+    let r = api.op(owner, name, "spell", "spell-1", js.obj([("url", js.of(upstream.url("/spell/{{API_KEY}}")))]))?
+    let spelled = settle(api, owner, name, started(r), ["succeeded", "held"], long)
+    let text = (js.at(js.at(spelled, "output"), "text").as_str() ?? "")
+    let forms = spellings([SECRET, "Bearer $SECRET"])
+    s.ok(
+        "an answer that writes a secret back as a vendor spells it (percent-encoded in lower-case hex, JSON-escaped, within JSON, as HTML, in base64), the URL's and the header's alike, reaches the job naming it as its placeholder",
+        js.at(spelled, "status") == js.text("succeeded") && text.lines().len() == forms.len() && text.lines().all({ l => l.contains("{{API_KEY}}") }) && forms.all({ f => !text.contains(f) }) && !"${std.json.encode(spelled)}".contains(SECRET),
+        spelled,
+    )
+
+    // a step that fails for now is retried; one that keeps failing is the job's to catch
+    let r = api.op(owner, name, "digest", "d3", js.obj([("url", js.of(upstream.url("/flaky")))]))?
+    let flaky = settle(api, owner, name, started(r), ["succeeded", "held"], long)
+    s.ok("an upstream 503 is retried until it answers", js.at(flaky, "status") == js.text("succeeded") && upstream.hits("/flaky").len() == 3, flaky)
+    let r = api.op(owner, name, "careful", "c1", js.obj([("url", js.of(upstream.url("/down"))), ("method", js.text("POST"))]))?
+    let careful_id = started(r)
+    let r = api.op(owner, name, "careful", "c2", js.obj([("url", js.text("ftp://example.com/x"))]))?
+    let refused = settle(api, owner, name, started(r), ["succeeded", "held"], long)
+    s.ok(
+        "a refused fetch fails its step at once, and the job may catch it",
+        js.at(js.at(refused, "output"), "caught") == js.yes(true) && js.at(js.at(refused, "output"), "name") == js.text("StepError") && (js.at(js.at(refused, "output"), "message").as_str() is .Some(m) && m.contains("http and https")),
+        refused,
+    )
+    let r = api.op(owner, name, "careful", "c3", js.obj([("url", js.of(upstream.url("/endless")))]))?
+    let endless = settle(api, owner, name, started(r), ["succeeded", "held"], long)
+    s.ok(
+        "a body that never ends is read to the fetch's limit, no further, and fails its step for good",
+        js.at(js.at(endless, "output"), "caught") == js.yes(true) && (js.at(js.at(endless, "output"), "message").as_str() is .Some(m) && m.contains("more than ${fragment.proto.limits.FETCH_RESPONSE_MAX_BYTES} bytes")),
+        endless,
+    )
+
+    let r = api.op(owner, name, "probe", "probe-1", js.obj([("url", js.of(upstream.url("/moved")))]))?
+    let moved = settle(api, owner, name, started(r), ["succeeded", "held"], long)
+    s.ok(
+        "a redirect is answered to the job, not followed",
+        js.at(moved, "output") == js.obj([("status", js.of(302i64)), ("location", js.text("http://127.0.0.1:1/private"))]) && upstream.hits("/moved").len() == 1,
+        moved,
+    )
+    // the platform's call marker (cell fragment/calls.rs), forged by a
+    // fragment's own code: its job's fetch reaches the platform as any
+    // client's does. Its inbox, the one door that passes a client's own
+    // headers on (unsigned, by its token), passes none of the platform's:
+    // the forged delivery is a delivery (marked, the fragment would answer
+    // it `no call`). And no outside path names a call.
+    let (forger, made) = jobs_fragment(s, api, owner, "forger", { _ =>  })?
+    let forger_token = "${(js.at(made, "inboxToken").as_str() ?? "")}"
+    let delivered = jobs_at_forge(api, owner, forger, long, 
+        "forge-inbox",
+        "${api.base}/api/f/$forger/inbox",
+        js.obj([("x-fragment-call", js.text("1")), ("x-fragment-inbox-token", js.of(forger_token))]),
+        js.obj([("source", js.text("forged")), ("payload", js.obj([("items", js.list([js.text("marked")]))]))]),
+    )?
+    let finish = jobs_at_forge(api, owner, forger, long, "forge-finish", "${api.base}/call/job/finish", js.obj([("x-fragment-call", js.text("1"))]), js.obj([("run", js.of(1i64)), ("attempt", js.of(1i64)), ("error", js.text("forged"))]))?
+    let kept = records(api, owner, forger, "inbox")
+    s.ok(
+        "a fragment's own job cannot forge a platform call: the call marker it sends its own inbox is dropped (the delivery is a record), and no path names a call (404)",
+        js.at(js.at(delivered, "output"), "status") == js.of(200i64)
+            && kept.len() == 1
+            && js.at(js.at(kept[0], "body"), "source") == js.text("forged")
+            && js.at(js.at(finish, "output"), "status") == js.of(404i64)
+            && ![delivered.clone(), finish.clone()].any({ v => jobs_at_said(v).contains("no call") }),
+        js.obj([("delivered", js.of(delivered)), ("finish", js.of(finish)), ("inbox", js.of(kept))]),
+    )
+    // a file moves only as a connector's (FIN-1279, cell jobs.rs
+    // `step_fetch`): an app that is none sends none of its blobs out, as
+    // its body or as a form's file, nor keeps an answer as one
+    let file = b"an app's own file".clone()
+    let sha = fragment.core.blob.sha256_hex(file)
+    let put = api.call(fragment.e2e.api.Call { method: "PUT", url: "${api.base}/api/f/$forger/blobs/$sha", body: .Some(file.to_vec()), keys: .Some(owner.clone()), ..fragment.e2e.api.Call.default() })?
+    if !(put.status == 200) { fail base.oops("the forger's own blob: $put") }
+    let raw = jobs_at_carried(api, owner, forger, upstream, long, "carry-raw", js.obj([("method", js.text("PUT")), ("blob", js.of(sha))]))?
+    let form = jobs_at_carried(api, owner, forger, upstream, long, "carry-form", js.obj([
+        ("method", js.text("POST")),
+        ("form", js.obj([
+            ("chat_id", js.text("1")),
+            ("document", js.obj([("blob", js.of(sha)), ("name", js.text("notes.txt")), ("type", js.text("text/plain"))])),
+        ])),
+    ]))?
+    let keep = jobs_at_carried(api, owner, forger, upstream, long, "carry-keep", js.obj([("keep", js.yes(true))]))?
+    s.ok(
+        "an app that is no connector sends none of its blobs out (as its body, or as a form's file) and keeps no answer as one: each fails its step, naming the rule, and reaches nothing",
+        jobs_at_refused(raw) && jobs_at_refused(form) && jobs_at_refused(keep) && upstream.hits("/carried").is_empty(),
+        js.obj([
+            ("raw", js.of(raw)),
+            ("form", js.of(form)),
+            ("keep", js.of(keep)),
+            ("hits", js.of(upstream.hits("/carried").len())),
+        ]),
+    )
+
+    // held, then replayed after the cause is fixed
+    let r = api.op(owner, name, "fragile", "f1", js.obj([]))?
+    let fragile = started(r)
+    let held = settle(api, owner, name, fragile, ["succeeded", "held"], long)
+    s.ok("a job that throws is held with its error", js.at(held, "status") == js.text("held") && (js.at(held, "error").as_str() is .Some(e) && e.contains("the flag is not set")), held)
+    let r = api.signed(viewer, "POST", "/api/f/$name/replay", .Some(js.obj([("run", js.of(fragile))])))?
+    s.ok("a viewer cannot replay", r.status == 403, r)
+    let r = api.signed(viewer, "GET", "/api/f/$name/runs?status=held", .None)?
+    s.ok("a viewer lists held runs", r.status == 200 && (js.array(js.at(r.body, "runs")) is .Some(a) && a.any({ x => js.at(x, "id") == js.of(fragile) })), r)
+    let r = api.unsigned("GET", "/api/f/$name/runs", .None)?
+    s.ok("runs are not public (401 unsigned)", r.status == 401, r)
+    api.op(owner, name, "set_flag", "on", js.obj([("on", js.yes(true))]))?
+    let r = api.signed(owner, "POST", "/api/f/$name/replay", .Some(js.obj([("run", js.of(fragile))])))?
+    s.ok("an editor replays a held run as its next attempt", r.status == 200 && js.at(r.body, "attempt") == js.of(2i64), r)
+    let replayed = settle(api, owner, name, fragile, ["succeeded", "held"], long)
+    s.ok("the replay succeeds once the cause is fixed", js.at(replayed, "status") == js.text("succeeded") && js.at(replayed, "attempt") == js.of(2i64) && js.at(replayed, "error").is_null(), replayed)
+    let r = api.signed(owner, "POST", "/api/f/$name/replay", .Some(js.obj([("run", js.of(fragile))])))?
+    s.ok("a succeeded run is not replayed", r.status == 400, r)
+    let r = api.signed(owner, "POST", "/api/f/$name/replay", .Some(js.obj([("run", js.of(99999i64))])))?
+    s.ok("replaying an unknown run is 404", r.status == 404, r)
+
+    // sleeps, jobs starting jobs, and steps that cannot run
+    let r = api.op(owner, name, "nap", "n1", js.obj([("ms", js.of(2500i64))]))?
+    let nap = started(r)
+    e2e.sleep(os.ms(800))
+    let mid = run(api, owner, name, nap)?.body
+    s.ok("a sleeping job is running", js.at(mid, "status") == js.text("running"), mid)
+    let woke = settle(api, owner, name, nap, ["succeeded", "held"], long)
+    s.ok("it wakes and finishes", js.at(woke, "status") == js.text("succeeded") && js.at(js.at(woke, "output"), "slept") == js.of(2500i64), woke)
+    let r = api.op(owner, name, "parent", "p1", js.obj([]))?
+    let parent = settle(api, owner, name, started(r), ["succeeded", "held"], long)
+    let child = (js.at(js.at(parent, "output"), "run").as_i64() ?? 0)
+    let child_run = settle(api, owner, name, child, ["succeeded", "held"], long)
+    s.ok(
+        "a job's call to a job starts it, one hop deeper",
+        child > 0 && js.at(child_run, "via") == js.text("job") && js.at(child_run, "depth") == js.of(1i64) && js.at(child_run, "status") == js.text("succeeded"),
+        "parent ${std.json.encode(parent)} child ${std.json.encode(child_run)}",
+    )
+    let r = api.op(owner, name, "wrong", "w1", js.obj([]))?
+    let wrong = settle(api, owner, name, started(r), ["succeeded", "held"], long)
+    s.ok("a call step to an unknown operation fails the job", js.at(wrong, "status") == js.text("held") && (js.at(wrong, "error").as_str() is .Some(e) && e.contains("no_such_op")), wrong)
+    let r = api.op(owner, name, "misfit", "m1", js.obj([]))?
+    let misfit = settle(api, owner, name, started(r), ["succeeded", "held"], long)
+    s.ok(
+        "a step whose args do not decode fails for good, naming what is missing, and the job may catch it",
+        js.at(misfit, "status") == js.text("succeeded")
+            && js.at(js.at(misfit, "output"), "caught") == js.yes(true)
+            && js.at(js.at(misfit, "output"), "name") == js.text("StepError")
+            && (js.at(js.at(misfit, "output"), "message").as_str() is .Some(m) && m.contains("ai.image") && m.contains("missing field `prompt`")),
+        misfit,
+    )
+
+    // the step that kept failing: retried with backoff, then the job caught it
+    let careful = settle(api, owner, name, careful_id, ["succeeded", "held"], os.secs(60))
+    s.ok(
+        "a step that keeps failing runs out of retries, and the job sees why",
+        js.at(js.at(careful, "output"), "caught") == js.yes(true) && (js.at(js.at(careful, "output"), "message").as_str() is .Some(m) && m.contains("503")) && upstream.hits("/down").len() == 5,
+        careful,
+    )
+    // a step the platform keeps failing (a fragment whose facts lost its
+    // repository): once its retries run out, the job reads a sentence and
+    // a reference, never its storage's words (`CellError::public_message`)
+    let (leery, _) = jobs_fragment(s, api, owner, "jobsleery", { _ =>  })?
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(leery)), ("op", js.text("forget-repo"))])))?
+    s.ok("(a test hook loses a fragment's repository from its facts)", r.status == 200, r)
+    // (a file it has: a path with none is answered before its repository is asked)
+    let r = api.op(owner, leery, "leery", "l1", js.obj([("path", js.text("app.mjs"))]))?
+    let caught = settle(api, owner, leery, started(r), ["succeeded", "held"], os.secs(90))
+    s.ok(
+        "a step the platform keeps failing runs out of retries, and the job reads a sentence and a reference, not its storage's words",
+        js.at(js.at(caught, "output"), "caught") == js.yes(true) && (js.at(js.at(caught, "output"), "message").as_str() is .Some(m) && m.contains("(reference ") && !m.contains("has no repo")),
+        caught,
+    )
+    // a step runs at least once: each try of a POST names the step, the same key every time
+    let keys: Vec<str> = upstream.hits("/down").map({ h => h.idempotency.clone() })
+    s.ok(
+        "a POST's every try carries its step's Idempotency-Key; a GET carries none",
+        keys.len() == 5 && keys.all({ k => k == keys[0] }) && keys[0].ends_with("-r$careful_id-s0") && upstream.hits("/data").all({ h => h.idempotency.is_empty() }),
+        "${e2e.debug(keys)}",
+    )
+    let r = api.signed(owner, "GET", "/api/f/$name/runs?op=digest", .None)?
+    s.ok("runs filter by operation, newest first", (js.array(js.at(r.body, "runs")) is .Some(a) && a.len() == 3 && js.at(a[0], "id").as_i64() > js.at(a[1], "id").as_i64() && js.at(a[1], "id").as_i64() > js.at(a[2], "id").as_i64()), r)
+
+    // a long job: each step's answer is kept by the cell, and the body
+    // reads all of them back, in order, at every step
+    let (steps, steps_c) = jobs_fragment(s, api, owner, "jobsteps", { _ =>  })?
+    let r = api.op(owner, steps, "count_up", "fifty", js.obj([("n", js.of(50i64))]))?
+    let fifty = settle(api, owner, steps, started(r), ["succeeded", "held"], os.secs(120))
+    let published: Vec<i64> = [n for n in 1i64..=45]
+    s.ok(
+        "a 50-step job (45 publishes, 5 sleeps) reads every earlier answer back, in order",
+        js.at(fifty, "status") == js.text("succeeded") && js.at(js.at(fifty, "output"), "seqs") == js.of(published) && records(api, owner, steps, "steps").len() == 45,
+        fifty,
+    )
+    // a step whose answer is lost on its way back to the Workflow: the
+    // retried step is answered from what the cell kept, not performed again
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(steps)), ("op", js.text("drop-effects")), ("times", js.of(1i64))])))?
+    s.ok("(the test fleet loses the fragment's next step answer)", r.status == 200, r)
+    let r = api.op(owner, steps, "probe", "once", js.obj([("url", js.of(upstream.url("/once")))]))?
+    let once = settle(api, owner, steps, started(r), ["succeeded", "held"], long)
+    s.ok(
+        "a fetch whose answer was lost is answered again from what the cell kept: the upstream sees one request",
+        js.at(once, "status") == js.text("succeeded") && js.at(js.at(once, "output"), "status") == js.of(200i64) && upstream.hits("/once").len() == 1,
+        "${std.json.encode(once)}; the upstream saw ${upstream.hits("/once").len()} requests",
+    )
+
+    jobs_at_lever(steps, api, "hold-advances", js.obj([("on", js.yes(true))]))?
+    let r = api.op(owner, steps, "nap", "lost", js.obj([("ms", js.of(100i64))]))?
+    let lost = started(r)
+    let caught = s.eventually(os.secs(20), { => ((try jobs_at_lever(steps, api, "advance-held", js.obj([]))) is .Ok(r) && js.at(r.body, "run") == js.of(lost)) })
+    jobs_at_lever(steps, api, "forget-steps", js.obj([]))?
+    jobs_at_lever(steps, api, "hold-advances", js.obj([("on", js.yes(false))]))?
+    let held = settle(api, owner, steps, lost, ["succeeded", "held"], long)
+    s.ok(
+        "a run whose kept answers are lost is held (replay it), not run on without them",
+        caught && js.at(held, "status") == js.text("held") && js.at(held, "attempt") == js.of(1i64) && (js.at(held, "error").as_str() is .Some(e) && e.contains("no kept answer")),
+        "caught between steps: $caught; ${std.json.encode(held)}",
+    )
+
+    // A deploy that changes the app's code while a run is between steps:
+    // its kept answers are the old code's, so it starts over, as its next
+    // attempt on the new code, with no one to replay it.
+    jobs_at_lever(steps, api, "hold-advances", js.obj([("on", js.yes(true))]))?
+    let r = api.op(owner, steps, "nap", "moved", js.obj([("ms", js.of(100i64))]))?
+    let moved = started(r)
+    let caught = s.eventually(os.secs(20), { => ((try jobs_at_lever(steps, api, "advance-held", js.obj([]))) is .Ok(r) && js.at(r.body, "run") == js.of(moved)) })
+    let next = JOBS_APP.to_vec()
+    for b in b"\n// the next version\n" { next.push(b) }
+    fragment.e2e.lanes.app.ship(s, steps_c, next, JOBS_JSON)?
+    jobs_at_lever(steps, api, "hold-advances", js.obj([("on", js.yes(false))]))?
+    let again = settle(api, owner, steps, moved, ["succeeded", "held"], long)
+    let restarted = events(api, owner, steps).any({ e => js.at(e, "kind") == js.text("run.restarted") && js.at(js.at(e, "data"), "run") == js.of(moved) && js.at(js.at(e, "data"), "attempt") == js.of(2i64) })
+    s.ok(
+        "a run whose app code changed between its steps starts over on the new code, and succeeds",
+        caught && restarted && js.at(again, "status") == js.text("succeeded") && js.at(again, "attempt") == js.of(2i64) && js.at(js.at(again, "output"), "slept") == js.of(100i64),
+        "caught between steps: $caught; run.restarted: $restarted; ${std.json.encode(again)}",
+    )
+
+    // the CLI
+    // the CLI as its owner: a fragment holding a key takes no one else in
+    // (FIN-352), so no other person's CLI
+    let home = s.dir("jobs-cli")?
+    let config = paths.join(paths.join(home, if (e2e.on_macos()) { "Library/Application Support" } else { ".config" }), "fragment")
+    files.create_dir_all(config) catch { e => fail base.oops("$e") }
+    files.write_text(paths.join(config, "config.json"), std.json.encode(js.obj([("secret_key", js.of(owner.secret_hex()))]))) catch { e => fail base.oops("$e") }
+    let cli = e2e.must(s.cli_keys(home), "the CLI's key")?
+    let wrong_id = "${(js.at(wrong, "id").as_i64() ?? 0)}"
+    let r = s.cli_json(api, home, ["runs", name.clone(), "--status", "held", "--json"])?
+    s.ok("fragment runs --status held lists the held runs", (js.array(js.at(r, "runs")) is .Some(a) && a.len() == 1 && js.at(a[0], "op") == js.text("wrong")), r)
+    let r = s.cli_json(api, home, ["runs", name.clone(), wrong_id.clone(), "--json"])?
+    s.ok("fragment runs <id> shows one in full", js.at(r, "input") == js.obj([]) && (js.at(r, "error").as_str() is .Some(e) && e.contains("no_such_op")), r)
+    let r = s.cli_json(api, home, ["triggers", name.clone(), "--json"])?
+    s.ok("fragment triggers lists them", js.array(js.at(r, "triggers")).map_or(0u64, { move a => a.len() }) == 4, r)
+    let r = s.cli_json(api, home, ["pause", name.clone(), "boom", "--json"])?
+    s.ok("fragment pause", js.at(r, "paused") == js.yes(true), r)
+    let r = s.cli_json(api, home, ["unpause", name.clone(), "boom", "--json"])?
+    s.ok("fragment unpause", js.at(r, "paused") == js.yes(false), r)
+    let r = s.cli_json(api, home, ["replay", name.clone(), wrong_id, "--json"])?
+    s.ok("fragment replay", js.at(r, "attempt") == js.of(2i64), r)
+    let r = s.cli_json(api, home, ["call", name, "nap", "--input", r#"{"ms":1}"#, "--json"])?
+    s.ok("fragment call on a job answers its run", js.at(js.at(r, "result"), "run").as_i64().is_some(), r)
+
+    // the inbox template: deliveries in, lines out
+    let tpl = s.named(api, cli, "inboxtpl")?
+    let c = s.create(api, cli, tpl)?
+    let files: Vec<(str, Option<Vec<u8>>)> = seq.map(inbox_files(), { pair => let (p, b) = pair; (p.clone(), .Some(b.clone())) })
+    s.commit(c, files)?
+    s.deploy(c)?
+    let token = "${(js.at(c, "inboxToken").as_str() ?? "")}"
+    let sent = s.cli_with_env(api, home, ["inbox", tpl.clone(), "--payload", r#"{"text":"hello from the cli"}"#], [("FRAGMENT_INBOX_TOKEN", token.clone())])?
+    s.ok("fragment inbox takes its token from the environment", sent.status.success(), std.text.from_utf8_lossy(sent.stderr))
+    inbox(api, tpl, token, js.obj([("source", js.text("e2e")), ("payload", js.obj([("url", js.of(upstream.url("/page")))]))]), .None)?
+    let list = std.json.Value.Null
+    let arrived = s.eventually(long, { =>
+        list = ((try api.op(cli, tpl, "list", "q", js.obj([]))).map({ move r => js.at(js.at(r.body, "result"), "items").clone() }).ok() ?? std.json.Value.Null)
+        (js.array(list) is .Some(a) && a.len() == 2)
+    })
+    let texts: Vec<str> = (js.array(list).map({ move a => seq.filter_map(a, { i => js.at(i, "text").as_str() }) }) ?? std.Default.default())
+    s.ok(
+        "the inbox template turns each delivery into a line (a url fetched for its title)",
+        arrived && texts.contains("hello from the cli") && texts.contains("A page to title (200)"),
+        list,
+    )
+    secret_hosts(mut s, api, owner, upstream)?
+    lent(mut s, api, upstream)?
+    inbox_secret(mut s, api, owner)?
+    inbox_hmac(mut s, api, owner)?
+    launched_across_lives(mut s, api, owner)?
+    queued_before_a_card(mut s, api, owner)?
+    channel_run_inputs(mut s, api, owner)?
+    reads_as_owner(mut s, api)?
+    invokes_with_grants(mut s, api)?
+}
+
+priv fn reads_as_owner_read(api: fragment.e2e.api.Api, ana: fragment.nip98.Keys, dash: str, long: u64, id: str, target: str, op: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.op(ana, dash, "reads", id, js.obj([("fragment", js.of(target)), ("op", js.of(op)), ("input", js.obj([]))]))?
+    if !(r.status == 200) { fail base.oops("the read started: $r") }
+    settle(api, ana, dash, started(r), ["succeeded", "held"], long)
+}
+
+priv fn reads_as_owner_alone(run: std.json.Value) -> bool {
+    js.at(run, "status") == js.text("held") && (js.at(run, "error").as_str() is .Some(e) && e.contains("This app can read your other apps only while it's yours alone."))
+}
+
+// shared by link, it reads none of hers, as a lent key goes nowhere a link opens
+priv fn reads_as_owner_visibility(api: fragment.e2e.api.Api, ana: fragment.nip98.Keys, dash: str, v: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(ana, "PUT", "/api/f/$dash/visibility", .Some(js.obj([("visibility", js.of(v))])))?
+}
+
+// the route, asked by someone who can't see her notes: no kind told
+priv fn reads_as_owner_asked(api: fragment.e2e.api.Api, carl: fragment.nip98.Keys, notes: str, op: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(carl, "POST", "/api/f/$notes/reads/$op", .Some(js.obj([("id", js.text("c1")), ("input", js.obj([]))])))?
+}
+
+/// Goal (FIN-615, PR 16b): an app reads another fragment's query as its
+/// viewer, its owner in person, while it is theirs alone: no one else in it
+/// (`Sharing::only_you`) and its code never written at anyone else's ask
+/// (`others_wrote`); what its owner may read there, a query alone. Method:
+/// Ana's dashboard and her notes (both members only, no one else in them)
+/// and Carl's own app. Valid: the dashboard's job reads her notes' items, as
+/// hers; again once Ben, a viewer, has left. Invalid: a mutation of her
+/// notes is refused (queries alone), and Carl's app (hers to read nowhere)
+/// refuses her; while Ben is in her dashboard, her agent's run for her, and
+/// after Carl edited its code and left, it reads none of her apps, saying
+/// why in plain words; shared by link, none either, saying so as a lent
+/// key does (`permit::may_use`, FIN-1277); and asked by Carl, who can't
+/// see her notes, the route tells a mutation from a missing operation by
+/// nothing.
+priv fn reads_as_owner(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let long = os.secs(40)
+    let (ana, ben, carl) = (api.person()?, api.person()?, api.person()?)
+    let ((dash, _), (notes, _), (carls, _)) = (jobs_fragment(s, api, ana, "dash", { _ =>  })?, jobs_fragment(s, api, ana, "notes", { _ =>  })?, jobs_fragment(s, api, carl, "carls", { _ =>  })?)
+    for (keys, name) in [(ana.clone(), dash.clone()), (ana.clone(), notes.clone()), (carl.clone(), carls.clone())] {
+        let r = api.signed(keys, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+        if !(r.status == 200) { fail base.oops("$name members only: $r") }
+    }
+    let saved = api.op(ana, notes, "save", "s1", js.obj([("texts", js.list([js.text("alpha")])), ("source", js.text("notes"))]))?
+    if !(saved.status == 200) { fail base.oops("a note saved: $saved") }
+    let hers = reads_as_owner_read(api, ana, dash, long, "r1", notes, "items")?
+    s.ok(
+        "her app, hers alone, reads her other app's query as her: its result whole",
+        js.at(hers, "status") == js.text("succeeded") && js.at(hers, "output") == js.list([js.obj([("text", js.text("alpha")), ("source", js.text("notes"))])]),
+        hers,
+    )
+    let (mutation, theirs) = (reads_as_owner_read(api, ana, dash, long, "r2", notes, "save")?, reads_as_owner_read(api, ana, dash, long, "r3", carls, "items")?)
+    s.ok(
+        "a mutation is refused (it reads queries alone), and an app she can't read refuses her",
+        js.at(mutation, "status") == js.text("held") && (js.at(mutation, "error").as_str() is .Some(e) && e.contains("is no query")) && js.at(theirs, "status") == js.text("held") && js.at(api.op(ana, notes, "items", "q2", js.obj([]))?.body, "result") == js.list([js.obj([("text", js.text("alpha")), ("source", js.text("notes"))])]),
+        js.obj([("mutation", js.of(mutation)), ("theirs", js.of(theirs))]),
+    )
+    let ben_id = api.identity(ben)?
+    let joined = api.share(dash, ben_id, "viewer")?
+    if !(joined.status == 200) { fail base.oops("Ben in her dashboard: $joined") }
+    let shared = reads_as_owner_read(api, ana, dash, long, "r4", notes, "items")?
+    s.ok("once someone else is in it, it reads none of her apps, and says why", reads_as_owner_alone(shared), shared)
+    let left = api.signed(ana, "DELETE", "/api/f/$dash/members/$ben_id", .None)?
+    if !(left.status == 200) { fail base.oops("Ben removed: $left") }
+    let again = reads_as_owner_read(api, ana, dash, long, "r5", notes, "items")?
+    s.ok("Ben gone (a viewer, who wrote none of its code), it reads her notes again", js.at(again, "status") == js.text("succeeded") && js.at(again, "output") == js.at(hers, "output"), again)
+    if !(reads_as_owner_visibility(api, ana, dash, "link")?.status == 200) { fail base.oops("her dashboard by link") }
+    let linked = reads_as_owner_read(api, ana, dash, long, "r5l", notes, "items")?
+    if !(reads_as_owner_visibility(api, ana, dash, "members")?.status == 200) { fail base.oops("her dashboard members only again") }
+    s.ok(
+        "shared by link, it reads none of her apps, saying so as a lent key does",
+        js.at(linked, "status") == js.text("held") && (js.at(linked, "error").as_str() is .Some(e) && e.contains("shared by link or public")),
+        linked,
+    )
+    // her own agent's run for her: capped where it reads, so as itself
+    let (agent, _) = api.own_agent(ana)?
+    let ana_id = api.identity(ana)?
+    let r = api.signed(agent, "POST", "/api/f/$dash/ops/reads?for=$ana_id", .Some(js.obj([
+        ("id", js.text("r6")),
+        ("input", js.obj([("fragment", js.of(notes)), ("op", js.text("items")), ("input", js.obj([]))])),
+    ])))?
+    if !(r.status == 200) { fail base.oops("her agent's read started: $r") }
+    let agents = settle(api, ana, dash, started(r), ["succeeded", "held"], long)
+    s.ok("her agent's run, for her, reads none of her apps (she reads as herself, in person)", reads_as_owner_alone(agents), agents)
+    // Carl, its editor: a write refused writes nothing, and leaves no mark
+    let carl_id = api.identity(carl)?
+    if !(api.share(dash, carl_id, "editor")?.status == 200) { fail base.oops("Carl in her dashboard") }
+    let refused = api.signed(carl, "POST", "/api/f/$dash/files", .Some(js.obj([("files", js.list([]))])))?
+    if !(api.signed(ana, "DELETE", "/api/f/$dash/members/$carl_id", .None)?.status == 200) { fail base.oops("Carl removed") }
+    let unwritten = reads_as_owner_read(api, ana, dash, long, "r7", notes, "items")?
+    s.ok("an editor's write refused (400) leaves no mark: gone, it reads her notes again", refused.status == 400 && js.at(unwritten, "status") == js.text("succeeded"), js.obj([("refused", js.of(refused.status)), ("run", js.of(unwritten))]))
+    // Carl wrote its code: even gone, it reads none again
+    if !(api.share(dash, carl_id, "editor")?.status == 200) { fail base.oops("Carl in her dashboard again") }
+    let wrote = api.signed(carl, "POST", "/api/f/$dash/files", .Some(js.obj([("files", js.list([js.obj([("path", js.text("site/carl.txt")), ("text", js.text("Carl's\n"))])]))])))?
+    if !(wrote.status == 200) { fail base.oops("Carl wrote a file: $wrote") }
+    if !(api.signed(ana, "DELETE", "/api/f/$dash/members/$carl_id", .None)?.status == 200) { fail base.oops("Carl removed again") }
+    let others = reads_as_owner_read(api, ana, dash, long, "r8", notes, "items")?
+    s.ok("once someone else wrote its code, it reads none of her apps, even with them gone", reads_as_owner_alone(others), others)
+    // the same through the app's own job: Dave, an editor of her second dashboard
+    let (dash2, _) = jobs_fragment(s, api, ana, "dash2", { _ =>  })?
+    let r = api.signed(ana, "PUT", "/api/f/$dash2/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    if !(r.status == 200) { fail base.oops("$dash2 members only: $r") }
+    let dave = api.person()?
+    let dave_id = api.identity(dave)?
+    if !(api.share(dash2, dave_id, "editor")?.status == 200) { fail base.oops("Dave in her second dashboard") }
+    let put = api.op(dave, dash2, "put_file", "d1", js.obj([("path", js.text("site/dave.txt")), ("text", js.text("Dave's\n"))]))?
+    if !(put.status == 200) { fail base.oops("Dave's job started: $put") }
+    let put = settle(api, dave, dash2, started(put), ["succeeded", "held"], long)
+    if !(api.signed(ana, "DELETE", "/api/f/$dash2/members/$dave_id", .None)?.status == 200) { fail base.oops("Dave removed") }
+    let r = api.op(ana, dash2, "reads", "r9", js.obj([("fragment", js.of(notes)), ("op", js.text("items")), ("input", js.obj([]))]))?
+    if !(r.status == 200) { fail base.oops("the read started: $r") }
+    let by_job = settle(api, ana, dash2, started(r), ["succeeded", "held"], long)
+    s.ok("code someone else wrote through the app's own job counts as theirs too", js.at(put, "status") == js.text("succeeded") && reads_as_owner_alone(by_job), js.obj([("put", js.of(put)), ("read", js.of(by_job))]))
+    let (mutation, missing) = (reads_as_owner_asked(api, carl, notes, "save")?, reads_as_owner_asked(api, carl, notes, "no_such_op")?)
+    s.ok(
+        "asked by Carl, who can't see her notes, a mutation and a missing operation answer alike",
+        mutation.status == missing.status && mutation.status >= 400 && !mutation.message().contains("is no query"),
+        js.obj([
+            ("mutation", js.list([js.of(mutation.status), js.of(mutation.message())])),
+            ("missing", js.list([js.of(missing.status), js.of(missing.message())])),
+        ]),
+    )
+
+}
+
+priv fn invokes_with_grants_invoke(api: fragment.e2e.api.Api, ana: fragment.nip98.Keys, src: str, dst: str, long: u64, id: str, op: str, input: std.json.Value, wait: bool) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.op(ana, src, "invokes", id, js.obj([("fragment", js.of(dst)), ("op", js.of(op)), ("input", js.of(input)), ("wait", js.of(wait))]))?
+    if !(r.status == 200) { fail base.oops("start invoke $id: $r") }
+    settle(api, ana, src, started(r), ["succeeded", "held", "blocked"], long)
+}
+
+/// Goal (FIN-1121; FIN-1277): generic cross-fragment `job.invoke` (with
+/// explicit per-target grants, target-life binding, and
+/// `job.files.writeBatch`) works across arbitrary fragments, for everyone
+/// its owner shares the app with (its owner's agents too, held or not), and
+/// fails closed on a link, recreation or missing grant.
+priv fn invokes_with_grants(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let long = os.secs(40)
+    let (ana, carl) = (api.person()?, api.person()?)
+    let ((src, _), (dst, _), (carls, _)) = (
+        jobs_fragment(s, api, ana, "invsrc", { _ =>  })?,
+        jobs_fragment(s, api, ana, "invdst", { _ =>  })?,
+        jobs_fragment(s, api, carl, "invcarl", { _ =>  })?,
+    )
+    for (keys, name) in [(ana.clone(), src.clone()), (ana.clone(), dst.clone()), (carl.clone(), carls.clone())] {
+        let r = api.signed(keys, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+        if !(r.status == 200) { fail base.oops("$name members only: $r") }
+    }
+    // Granting a private fragment Ana cannot access and a nonexistent fragment return the same 403 (no existence oracle).
+    let bad_private = api.signed(ana, "PUT", "/api/f/$src/grants", .Some(js.obj([("target", js.of(carls)), ("op", js.text("save"))])))?
+    let bad_missing = api.signed(ana, "PUT", "/api/f/$src/grants", .Some(js.obj([("target", js.text("no-such--aaaa")), ("op", js.text("save"))])))?
+    s.ok(
+        "granting an inaccessible or nonexistent target fails uniformly (no existence oracle)",
+        bad_private.status == 403 && bad_missing.status == 403,
+        js.obj([("private", js.of(bad_private.status)), ("missing", js.of(bad_missing.status))]),
+    )
+
+    // Grant src -> dst/save (mutation) and src -> dst/put_batch (job with wait: true).
+    if !(api.signed(ana, "PUT", "/api/f/$src/grants", .Some(js.obj([("target", js.of(dst)), ("op", js.text("save"))])))?.status == 200) { fail base.oops("grant save") }
+    if !(api.signed(ana, "PUT", "/api/f/$src/grants", .Some(js.obj([("target", js.of(dst)), ("op", js.text("put_batch"))])))?.status == 200) { fail base.oops("grant put_batch") }
+    let mut_run = invokes_with_grants_invoke(api, ana, src, dst, long, "inv-mut", "save", js.obj([("texts", js.list([js.text("via-invoke")])), ("source", js.text("chute"))]), false)?
+    let batch_run = invokes_with_grants_invoke(api, ana, src, dst, long, 
+        "inv-batch",
+        "put_batch",
+        js.obj([
+            ("writes", js.list([js.obj([("path", js.text("batch/a.txt")), ("content", js.text("alpha\n")), ("expect", .Null)]), js.obj([("path", js.text("batch/b.txt")), ("content", js.text("beta\n")), ("expect", .Null)])])),
+        ]),
+        true,
+    )?
+    // Re-running put_batch with expect: null on existing files fails cleanly with conflict.
+    let conflict_run = invokes_with_grants_invoke(api, ana, src, dst, long, 
+        "inv-batch-conflict",
+        "put_batch",
+        js.obj([
+            ("writes", js.list([js.obj([("path", js.text("batch/a.txt")), ("content", js.text("overwrite\n")), ("expect", .Null)])])),
+        ]),
+        true,
+    )?
+    let a_file = api.signed(ana, "GET", "/api/f/$dst/file?path=batch/a.txt", .None)?
+    let b_file = api.signed(ana, "GET", "/api/f/$dst/file?path=batch/b.txt", .None)?
+    let dst_batch_runs = runs(api, ana, dst, "&op=put_batch")
+    s.ok(
+        "job.invoke runs granted mutations and waits on granted batch file-write jobs (without re-invoking while polling), enforcing expect: null",
+        js.at(mut_run, "status") == js.text("succeeded")
+            && js.at(js.at(mut_run, "output"), "saved") == js.of(1i64)
+            && js.at(batch_run, "status") == js.text("succeeded")
+            && (js.at(js.at(batch_run, "output"), "commit").as_str() is .Some(c) && !c.is_empty())
+            && js.at(conflict_run, "status") == js.text("held")
+            && (js.at(conflict_run, "error").as_str() is .Some(e) && e.contains("conflict:"))
+            && dst_batch_runs.len() == 2
+            && a_file.text == "alpha\n"
+            && b_file.text == "beta\n",
+        js.obj([
+            ("mut", js.of(mut_run)),
+            ("batch", js.of(batch_run)),
+            ("conflict", js.of(conflict_run)),
+            ("dstRuns", js.of(dst_batch_runs.len())),
+            ("a", js.of(a_file.text)),
+            ("b", js.of(b_file.text)),
+        ]),
+    )
+
+    // What Ana lent `src` works for the people she shares it with (FIN-1277,
+    // `permit::may_use`): Carl, an editor, invokes through it; once removed,
+    // he starts nothing there.
+    if !(api.share(src, carl.pubkey_hex(), "editor")?.status == 200) { fail base.oops("share src with carl") }
+    let carl_start = api.op(carl, src, "invokes", "inv-carl", js.obj([
+        ("fragment", js.of(dst)),
+        ("op", js.text("save")),
+        ("input", js.obj([("texts", js.list([js.text("by-carl")])), ("source", js.text("carl"))])),
+        ("wait", js.yes(false)),
+    ]))?
+    if !(carl_start.status == 200) { fail base.oops("carl starts invoke: $carl_start") }
+    let carls = settle(api, ana, src, started(carl_start), ["succeeded", "held", "blocked"], long)
+    if !(api.signed(ana, "DELETE", "/api/f/$src/members/${carl.pubkey_hex()}", .None)?.status == 200) { fail base.oops("remove carl") }
+    let gone = api.op(carl, src, "invokes", "inv-carl-gone", js.obj([
+        ("fragment", js.of(dst)),
+        ("op", js.text("save")),
+        ("input", js.obj([("texts", js.list([js.text("after-removal")])), ("source", js.text("carl"))])),
+        ("wait", js.yes(false)),
+    ]))?
+    let dst_items = api.op(ana, dst, "items", "q-after-carl", js.obj([]))?
+    s.ok(
+        "an app's grant works for the people its owner shares it with, and someone removed starts nothing there",
+        js.at(carls, "status") == js.text("succeeded") && dst_items.text.contains("by-carl") && ((gone.status) >= 400 && (gone.status) < 500) && !dst_items.text.contains("after-removal"),
+        js.obj([("carl", js.of(carls)), ("removed", js.of(gone.status)), ("dstItems", js.of(dst_items.body))]),
+    )
+
+    // Her agent, held or not, uses the app's grant, which it holds none of
+    // itself: the app holds what she lent it.
+    let (agent, agent_id) = api.own_agent(ana)?
+    if !(api.signed(ana, "PUT", "/api/f/$src/members/$agent_id", .Some(js.obj([("role", js.text("editor"))])))?.status == 200) { fail base.oops("add ana agent to src") }
+    if !(api.signed(ana, "PUT", "/api/identities/$agent_id/held", .Some(js.obj([("held", js.text("editor"))])))?.status == 200) { fail base.oops("hold ana agent") }
+    let held_start = api.op(agent, src, "invokes", "inv-agent-held", js.obj([
+        ("fragment", js.of(dst)),
+        ("op", js.text("save")),
+        ("input", js.obj([("texts", js.list([js.text("held-agent")])), ("source", js.text("agent"))])),
+        ("wait", js.yes(false)),
+    ]))?
+    if !(held_start.status == 200) { fail base.oops("held agent starts invoke: $held_start") }
+    let held_run = settle(api, ana, src, started(held_start), ["succeeded", "held", "blocked"], long)
+    if !(api.signed(ana, "PUT", "/api/identities/$agent_id/held", .Some(js.obj([("held", .Null)])))?.status == 200) { fail base.oops("unhold ana agent") }
+    let dst_items_agent = api.op(ana, dst, "items", "q-after-agent", js.obj([]))?
+    s.ok(
+        "her agent uses the app's grant through the app, held or not",
+        js.at(held_run, "status") == js.text("succeeded") && dst_items_agent.text.contains("held-agent"),
+        js.obj([("held", js.of(held_run)), ("dstItems", js.of(dst_items_agent.body))]),
+    )
+
+    // Shared by link, it holds no lend: its grants stop, saying why, and
+    // none is given; members only again, they go on.
+    if !(api.signed(ana, "PUT", "/api/f/$src/visibility", .Some(js.obj([("visibility", js.text("link"))])))?.status == 200) { fail base.oops("src by link") }
+    let linked = invokes_with_grants_invoke(api, ana, src, dst, long, "inv-linked", "save", js.obj([("texts", js.list([js.text("by-link")])), ("source", js.text("chute"))]), false)?
+    let regrant = api.signed(ana, "PUT", "/api/f/$src/grants", .Some(js.obj([("target", js.of(dst)), ("op", js.text("items"))])))?
+    if !(api.signed(ana, "PUT", "/api/f/$src/visibility", .Some(js.obj([("visibility", js.text("members"))])))?.status == 200) { fail base.oops("src members only again") }
+    let again = invokes_with_grants_invoke(api, ana, src, dst, long, "inv-members-again", "save", js.obj([("texts", js.list([js.text("members-again")])), ("source", js.text("chute"))]), false)?
+    s.ok(
+        "shared by link, an app's grants stop and none is given, each saying why; members only again, they go on",
+        js.at(linked, "status") == js.text("held")
+            && (js.at(linked, "error").as_str() is .Some(e) && e.contains("shared by link or public"))
+            && regrant.status == 403
+            && regrant.message().contains("shared by link or public")
+            && js.at(again, "status") == js.text("succeeded"),
+        js.obj([
+            ("linked", js.of(linked)),
+            ("regrant", js.list([js.of(regrant.status), js.of(regrant.message())])),
+            ("again", js.of(again)),
+        ]),
+    )
+
+    // Target recreation invalidates the grant (bound to target_life, not name).
+    if !(api.signed(ana, "DELETE", "/api/f/$dst", .None)?.status == 200) { fail base.oops("delete dst") }
+    let recreated = s.create(api, ana, dst)?
+    fragment.e2e.lanes.app.ship(s, recreated, JOBS_APP, JOBS_JSON)?
+    let after_recreate = invokes_with_grants_invoke(api, ana, src, dst, long, "inv-recreated", "save", js.obj([("texts", js.list([js.text("stale")])), ("source", js.text("chute"))]), false)?
+    s.ok(
+        "deleting and recreating a target fragment invalidates existing cross-fragment grants",
+        js.at(after_recreate, "status") == js.text("held") && (js.at(after_recreate, "error").as_str() is .Some(e) && e.contains("recreated")),
+        after_recreate,
+    )
+
+}
+
+priv const LABEL: str = "a run queued while the alarm's pass works starts before that pass's card shot, never after it"
+
+priv fn queued_before_a_card_hold(api: fragment.e2e.api.Api, name: str, on: Option<bool>) -> std.json.Value needs { e2e.All } {
+    let extra = js.obj([])
+    if on is .Some(on) {
+        js.put(mut extra, "on", js.of(on))
+    }
+    ((try fragment.e2e.lanes.ledger.lever(api, name, "hold-card", extra.clone())).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+priv fn queued_before_a_card_first_card(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Option<u64> needs { e2e.All } {
+    events(api, owner, name).find_index({ e => js.at(e, "kind") == js.text("card.made") })
+}
+
+/// Goal: a run queued while the alarm's pass works starts before that
+/// pass's card shot (a browser's seconds), never after it (#1467's full
+/// e2e: a brain's run, queued as a pass began its shot, waited it out and
+/// started with a later run, which took its pages from it). The pass held
+/// where it chooses the shot (`hold-card`), the app deployed so its card
+/// is due, and a run queued, then let go: the run starts before the card
+/// is made. The hold goes on before the deploy wants the card, so no pass
+/// shoots it unheld, and the fragment's first card is the one the held
+/// pass chose about. Set after the deploy, the hold raced the deploy's own
+/// pass (armed 50 ms on): when that pass came first, it shot the card
+/// unheld, and the test took that card for the held pass's.
+priv fn queued_before_a_card(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    if !s.shoots_cards() {
+        s.skip_card(LABEL)
+        return
+    }
+    let wait = os.secs(30)
+    let name = s.named(api, owner, "cardwait")?
+    let c = s.create(api, owner, name)?
+    queued_before_a_card_hold(api, name, .Some(true))
+    fragment.e2e.lanes.app.ship(s, c, JOBS_APP, JOBS_JSON)?
+    let held = s.eventually(wait, { => js.at(queued_before_a_card_hold(api, name, .None), "waiting") == js.yes(true) })
+    let queued = api.op(owner, name, "count_up", "card-wait", js.obj([("n", js.of(1i64))]))?
+    let id = (js.at(js.at(queued.body, "result"), "run").as_i64() ?? 0)
+    queued_before_a_card_hold(api, name, .Some(false))
+    let run = settle(api, owner, name, id, ["succeeded", "held", "failed", "blocked"], os.secs(60))
+    let shot = s.eventually(os.secs(60), { => queued_before_a_card_first_card(api, owner, name).is_some() })
+    let ev = events(api, owner, name)
+    let started = ev.find_index({ e => js.at(e, "kind") == js.text("run.started") && js.at(js.at(e, "data"), "run") == js.of(id) })
+    let card = ev.find_index({ e => js.at(e, "kind") == js.text("card.made") })
+    s.ok(
+        LABEL,
+        held && shot && js.at(run, "status") == js.text("succeeded") && started.is_some() && card.is_some() && started < card,
+        js.obj([
+            ("held", js.of(held)),
+            ("shot", js.of(shot)),
+            ("run", js.of(js.at(run, "status"))),
+            ("startedAt", js.of(started)),
+            ("cardAt", js.of(card)),
+        ]),
+    )
+
+}
+
+priv fn launched_across_lives_hold(api: fragment.e2e.api.Api, name: str, on: Option<bool>) -> std.json.Value needs { e2e.All } {
+    let extra = js.obj([])
+    if on is .Some(on) {
+        js.put(mut extra, "on", js.of(on))
+    }
+    ((try fragment.e2e.lanes.ledger.lever(api, name, "hold-launch", extra.clone())).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+/// Goal: a launch answers only into the life it was asked for (the review
+/// of #1467). The alarm starts queued runs in one `createBatch`, and
+/// while it waits for the answer the fragment may be deleted and its name
+/// made again: the new life's first run has the same id and attempt as the
+/// old one's. Its batch held as it answers (`hold-launch`), the old life
+/// deleted, the name made again and a run queued there, then let go: that
+/// run starts and succeeds, never marked started by the old batch.
+priv fn launched_across_lives(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(30)
+    let (name, _) = jobs_fragment(s, api, owner, "relaunched", { _ =>  })?
+    launched_across_lives_hold(api, name, .Some(true))
+    let old = api.op(owner, name, "count_up", "relaunched-old", js.obj([("n", js.of(1i64))]))?
+    let held = s.eventually(wait, { => js.at(launched_across_lives_hold(api, name, .None), "waiting") == js.yes(true) })
+    let deleted = api.signed(owner, "DELETE", "/api/f/$name", .None)?
+    let c = s.create(api, owner, name)?
+    fragment.e2e.lanes.app.ship(s, c, JOBS_APP, JOBS_JSON)?
+    let new = api.op(owner, name, "count_up", "relaunched-new", js.obj([("n", js.of(1i64))]))?
+    launched_across_lives_hold(api, name, .Some(false))
+    let (old_id, new_id) = (js.at(js.at(old.body, "result"), "run").as_i64(), js.at(js.at(new.body, "result"), "run").as_i64())
+    let run = settle(api, owner, name, (new_id ?? 0), ["succeeded", "held", "failed", "blocked"], os.secs(90))
+    s.ok(
+        "a fragment deleted and made again while its alarm's launch waits for its batch's answer: the new life's run, its id the old one's, starts and succeeds, never marked started by the old batch",
+        held && deleted.status == 200 && old_id.is_some() && old_id == new_id && js.at(run, "status") == js.text("succeeded"),
+        js.obj([
+            ("held", js.of(held)),
+            ("deleted", js.of(deleted.status)),
+            ("old", js.of(old.body)),
+            ("new", js.of(new.body)),
+            ("run", js.of(run)),
+        ]),
+    )
+
+}
+
+priv const INBOX_SECRET_HOOK: str = "hook-e2e-4b1d93c0"
+
+priv fn inbox_secret_post(api: fragment.e2e.api.Api, name: str, extra: Vec<(str, str)>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let body = js.obj([("source", js.text("hook")), ("payload", js.obj([("items", js.list([js.text("hooked")]))]))])
+    api.call(fragment.e2e.api.Call { method: "POST", url: "${api.base}/api/f/$name/inbox", body: .Some(std.bytes.of_str("${std.json.encode(body)}")), content_type: .Some("application/json"), extra: extra.clone(), ..fragment.e2e.api.Call.default() })?
+}
+
+/// Goal: an inbox whose code names a secret header (a webhook's own, as
+/// Telegram's is) takes a delivery only with that header holding that
+/// secret, and its inbox token, which its editors read, admits nothing.
+/// Method: the jobs fixture naming one; deliveries before its secret is
+/// set, with its token, with a wrong value, and with its secret.
+priv fn inbox_secret(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let long = os.secs(40)
+    let (name, c) = jobs_fragment(s, api, owner, "inbox-secret", { mut m => js.put(mut m, "inbox", js.obj([("header", js.text("x-hook-secret")), ("secret", js.text("HOOK"))])) })?
+    let token = "${(js.at(c, "inboxToken").as_str() ?? "")}"
+    let r = inbox_secret_post(api, name, [("x-hook-secret", INBOX_SECRET_HOOK.clone())])?
+    s.ok("an inbox whose secret is not set takes nothing", r.status == 403 && r.text.contains("x-hook-secret"), r)
+    // its key held only while it is private (FIN-352)
+    if !(api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?.status == 200) { fail base.oops("made private") }
+    let r = api.signed(owner, "PUT", "/api/f/$name/secrets/HOOK", .Some(js.obj([("value", js.of(INBOX_SECRET_HOOK)), ("hosts", js.list([js.text("api.telegram.org")]))])))?
+    if !(r.status == 200) { fail base.oops("the inbox's secret: $r") }
+    let r = inbox_secret_post(api, name, [("x-fragment-inbox-token", token.clone())])?
+    s.ok("its inbox token, which its editors read, admits nothing", r.status == 403, r)
+    let r = inbox_secret_post(api, name, [("x-hook-secret", "${INBOX_SECRET_HOOK}x")])?
+    s.ok("a wrong value in its header admits nothing", r.status == 403 && !r.text.contains(INBOX_SECRET_HOOK), r)
+    let r = inbox_secret_post(api, name, [("x-hook-secret", INBOX_SECRET_HOOK.clone())])?
+    let run = settle(api, owner, name, (js.nth(js.at(r.body, "runs"), 0).as_i64() ?? 0), ["succeeded", "held"], long)
+    let items = api.op(owner, name, "items", "q", js.obj([]))?
+    s.ok(
+        "with its secret in that header, a delivery is taken and its trigger runs",
+        r.status == 200 && js.at(run, "status") == js.text("succeeded") && js.at(items.body, "result") == js.list([js.obj([("text", js.text("hooked")), ("source", js.text("hook"))])]),
+        js.obj([("post", js.of(r.body)), ("run", js.of(run)), ("items", js.of(items.body))]),
+    )
+
+}
+
+priv const INBOX_HMAC_HOOK: str = "8f742231b10e8888abcd99e2e4b1d93c"
+
+priv const CHALLENGE: str = "3eZbrw1aBm2rZgRNFdxV2595E9CY3gmdALWMmHkvFXO7tYXAYM8P"
+
+priv fn inbox_hmac_now() -> i64 needs { e2e.All } {
+    e2e.seconds(e2e.wall()).to_i64()
+}
+
+// signed under `key` at `at`, with `edit` to change its headers after
+priv fn inbox_hmac_post(decl: fragment.core.inbox.HmacDecl, api: fragment.e2e.api.Api, name: str, body: std.json.Value, key: [u8], at: i64, edit: |mut Vec<(str, str)>| -> ()) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let body = std.bytes.of_str(std.json.encode(body))
+    let at = "$at"
+    let sig = (decl.sign(key, { h: str => (if (h == "x-hook-time") { .Some(at.clone()) } else { .None }) }, body) ?? "")
+    let extra: Vec<(str, str)> = [("x-hook-time", at.clone()), ("x-hook-signature", sig)]
+    edit(mut extra)
+    api.call(fragment.e2e.api.Call { method: "POST", url: "${api.base}/api/f/$name/inbox", body: .Some(body.clone()), content_type: .Some("application/json"), extra, ..fragment.e2e.api.Call.default() })?
+}
+
+/// Goal: an inbox whose code names an HMAC (Slack's shape: a signature
+/// over its time and body, under one of its secrets) takes a delivery
+/// only signed by that secret, now, in that header, with that prefix; and
+/// its `answer` query says back a URL check's challenge, the platform's
+/// own answer otherwise. Nothing refused is stored or runs, a captured
+/// delivery re-timed included.
+/// Method: the jobs fixture naming one; deliveries before its secret is
+/// set, with its token, and signed well and badly in each way.
+priv fn inbox_hmac(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let long = os.secs(40)
+    let hmac = js.obj([
+        ("secret", js.text("HOOK")),
+        ("header", js.text("x-hook-signature")),
+        ("prefix", js.text("v0=")),
+        ("signed", js.text("v0:{x-hook-time}:{body}")),
+        ("fresh", js.text("x-hook-time")),
+        ("within_s", js.of(300i64)),
+    ])
+    let decl = fragment.core.inbox.HmacDecl.read(hmac) catch { e => fail base.oops("$e") }
+    let (name, c) = jobs_fragment(s, api, owner, "inbox-hmac", { mut m =>
+        js.set(mut m, ["operations", "handshake"], js.obj([("kind", js.text("query"))]))
+        js.put(mut m, "inbox", js.obj([("hmac", js.of(hmac)), ("answer", js.text("handshake"))]))
+    })?
+    let token = "${(js.at(c, "inboxToken").as_str() ?? "")}"
+    let event = js.obj([("source", js.text("hook")), ("payload", js.obj([("items", js.list([js.text("signed")]))]))])
+    let check = js.obj([("token", js.text("deprecated")), ("challenge", js.of(CHALLENGE)), ("type", js.text("url_verification"))])
+
+    let r = inbox_hmac_post(decl, api, name, check, std.bytes.of_str(INBOX_HMAC_HOOK), inbox_hmac_now(), { _ =>  })?
+    s.ok("an HMAC inbox whose secret is not set takes nothing, its URL check unanswered", r.status == 403 && r.text.contains("x-hook-signature") && !r.text.contains(CHALLENGE), r)
+    if !(api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?.status == 200) { fail base.oops("made private") }
+    let r = api.signed(owner, "PUT", "/api/f/$name/secrets/HOOK", .Some(js.obj([("value", js.of(INBOX_HMAC_HOOK)), ("hosts", js.list([js.text("api.telegram.org")]))])))?
+    if !(r.status == 200) { fail base.oops("the inbox's secret: $r") }
+    let r = api.call(fragment.e2e.api.Call {
+        method: "POST",
+        url: "${api.base}/api/f/$name/inbox",
+        body: .Some(std.bytes.of_str("${std.json.encode(event)}")),
+        content_type: .Some("application/json"),
+        extra: [("x-fragment-inbox-token", token)],
+        ..fragment.e2e.api.Call.default()
+    })?
+    s.ok("its inbox token, which its editors read, admits nothing", r.status == 403, r)
+
+    let refusals = [
+        ("signed by another secret", inbox_hmac_post(decl, api, name, event, b"another secret", inbox_hmac_now(), { _ =>  })?, "does not match"),
+        ("a bad signature", inbox_hmac_post(decl, api, name, event, std.bytes.of_str(INBOX_HMAC_HOOK), inbox_hmac_now(), { mut e => e[1].1 = "v0=${std.text.repeat("0", 64)}" })?, "does not match"),
+        ("a stale time, signed well", inbox_hmac_post(decl, api, name, event, std.bytes.of_str(INBOX_HMAC_HOOK), inbox_hmac_now() - 600, { _ =>  })?, "too far from now"),
+        ("a captured delivery, its time moved to now", inbox_hmac_post(decl, api, name, event, std.bytes.of_str(INBOX_HMAC_HOOK), inbox_hmac_now() - 600, { mut e => e[0].1 = "${((nums.read_i64(e[0].1) ?? 0) + 600)}" })?, "does not match"),
+        ("a time not in digits alone", inbox_hmac_post(decl, api, name, event, std.bytes.of_str(INBOX_HMAC_HOOK), inbox_hmac_now(), { mut e => e[0].1 = "+${e[0].1}" })?, "digits alone"),
+        ("the wrong prefix", inbox_hmac_post(decl, api, name, event, std.bytes.of_str(INBOX_HMAC_HOOK), inbox_hmac_now(), { mut e => e[1].1 = e2e.replace_first(e[1].1, "v0=", "v1=") })?, "prefix"),
+        ("no signature header", inbox_hmac_post(decl, api, name, event, std.bytes.of_str(INBOX_HMAC_HOOK), inbox_hmac_now(), { mut e => e.truncate(1) })?, "no x-hook-signature header"),
+        ("no time header", inbox_hmac_post(decl, api, name, event, std.bytes.of_str(INBOX_HMAC_HOOK), inbox_hmac_now(), { mut e =>
+            let _ = (try e.remove(0))
+        })?, "no x-hook-time header"),
+    ]
+    for (what, r, why) in refusals {
+        s.ok("$what admits nothing, saying why", r.status == 403 && r.text.contains(why), r)
+    }
+    s.ok("nothing refused is stored", records(api, owner, name, "inbox").is_empty(), js.of(records(api, owner, name, "inbox")))
+
+    let r = inbox_hmac_post(decl, api, name, event, std.bytes.of_str(INBOX_HMAC_HOOK), inbox_hmac_now(), { _ =>  })?
+    let run = settle(api, owner, name, (js.nth(js.at(r.body, "runs"), 0).as_i64() ?? 0), ["succeeded", "held"], long)
+    let items = api.op(owner, name, "items", "q", js.obj([]))?
+    s.ok(
+        "signed well, a delivery is taken, its trigger runs, and a null answer is the platform's own",
+        r.status == 200 && js.at(r.body, "ok") == js.yes(true) && js.at(r.body, "seq") == js.of(1i64) && js.at(run, "status") == js.text("succeeded") && js.at(items.body, "result") == js.list([js.obj([("text", js.text("signed")), ("source", js.text("hook"))])]),
+        js.obj([("post", js.of(r.body)), ("run", js.of(run)), ("items", js.of(items.body))]),
+    )
+    let r = inbox_hmac_post(decl, api, name, check, std.bytes.of_str(INBOX_HMAC_HOOK), inbox_hmac_now(), { _ =>  })?
+    let kind = "${(r.headers.get("content-type") ?? "")}"
+    s.ok("its answer query says back a URL check's challenge, as text", r.status == 200 && r.text == CHALLENGE && kind.starts_with("text/plain"), "$r ($kind)")
+    let recs = records(api, owner, name, "inbox")
+    s.ok("the URL check is stored as any delivery is", recs.len() == 2 && js.at(js.at(js.at(recs[1], "body"), "payload"), "challenge") == js.of(CHALLENGE), js.of(recs))
+
+}
+
+
+// a key is lent only where its owner and the people named are, as one
+// of its own is held (FIN-352)
+priv fn lent_private(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, app: str) needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(keys, "PUT", "/api/f/$app/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    if !(r.status == 200) { fail base.oops("$app made members only: $r") }
+}
+
+priv fn lent_spell(upstream: Upstream, api: fragment.e2e.api.Api, long: u64, keys: fragment.nip98.Keys, app: str, id: str, host: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let url = upstream.url("/spell/{{API_KEY}}").replace("127.0.0.1", host)
+    let r = api.op(keys, app, "spell", id, js.obj([("url", js.of(url))]))?
+    settle(api, keys, app, started(r), ["succeeded", "held"], long)
+}
+
+priv fn lent_needs(run: std.json.Value) -> bool {
+    js.at(run, "status") == js.text("held") && (js.at(run, "error").as_str() is .Some(e) && e.contains("This app needs API_KEY. Its owner can lend it from their Vault, or an editor can set the app's own."))
+}
+
+priv fn lent_vault(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, secret: str, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "PUT", "/api/vault/$secret", .Some(body.clone()))?
+}
+
+priv fn lent_binds(app: str) -> std.json.Value {
+    js.list([js.obj([("app", js.of(app)), ("key", js.text("API_KEY"))])])
+}
+
+priv fn lent_unread(forms: Vec<str>, lent_value: str, run: std.json.Value) -> bool {
+    let text = (js.at(js.at(run, "output"), "text").as_str() ?? "")
+    js.at(run, "status") == js.text("succeeded") && text.lines().len() == forms.len() && text.lines().all({ l => l.contains("{{API_KEY}}") }) && forms.all({ f => !text.contains(f) }) && !"${std.json.encode(run)}".contains(lent_value)
+}
+
+// its link open: lent nothing until it is members only again (FIN-352)
+priv fn lent_at(api: fragment.e2e.api.Api, ada: fragment.nip98.Keys, name: str, v: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(ada, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.of(v))])))?
+}
+
+priv fn lent_lever(api: fragment.e2e.api.Api, ada_id: str, op: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/vault", .Some(js.obj([("person", js.of(ada_id)), ("op", js.of(op))])))?
+}
+
+priv fn lent_sweep(api: fragment.e2e.api.Api, after: Option<str>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/registry", .Some(js.obj([("vaultBinds", js.of(after))])))?
+}
+
+priv fn lent_lives_of(api: fragment.e2e.api.Api, ada: fragment.nip98.Keys, secret: str) -> std.json.Value needs { e2e.All } {
+    let listed = ((try api.signed(ada, "GET", "/api/vault", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+    (js.array(js.at(listed, "secrets")).and_then({ move all => all.find({ x => js.at(x, "name") == js.of(secret) }) }).map({ move x => js.at(x, "lives").clone() }) ?? std.json.Value.Null)
+}
+
+/// Goal: a secret goes only to the hosts it names, over https (a local
+/// fleet's fakes over http: the audit's M3). Method: a fragment of its
+/// own, whose secret names the fake's host; a fetch to the same fake by
+/// another name, and to a host it names over http; neither reaches
+/// anything, and each fails its step saying why.
+/// Goal: an app fills `{{KEY}}` from its owner's Vault, bound to it as KEY
+/// (FIN-615, PR 12; docs/secrets.md, "A person's Vault"), where it holds no
+/// secret of its own by that name, and the value never reaches its code:
+/// not in its answer however the vendor writes it back, its run, or a log.
+/// Method: an app of Ada's with no `API_KEY` of its own, before and after
+/// she lends it one, run by her and by an editor who isn't her; then each
+/// way it is not lent (another host, another person's app, its link open,
+/// a second binding), and its own coming first.
+priv fn lent(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, upstream: Upstream) needs { e2e.All } fails { base.Oops } {
+    let long = os.secs(40)
+    let (ada, bob, ben) = (api.person()?, api.person()?, api.person()?)
+    let lent_value = "sk-lent-${e2e.key().pubkey_hex()[..20]}"
+    let (name, _) = jobs_fragment(s, api, ada, "lent", { _ =>  })?
+    lent_private(api, ada, name)?
+    let before = lent_spell(upstream, api, long, ada, name, "lent-none", "127.0.0.1")?
+    s.ok("an app with no API_KEY of its own, and none lent, fails its fetch saying so", lent_needs(before), before)
+
+    let set = lent_vault(api, ada, "jobs-key", js.obj([
+        ("value", js.of(lent_value.clone())),
+        ("hosts", js.list([js.text("127.0.0.1")])),
+        ("agents", js.list([])),
+        ("apps", js.of(lent_binds(name))),
+    ]))?
+    s.ok(
+        "its owner lends it a secret of her Vault as API_KEY, for this app alone, answered with its binding, never its value",
+        set.status == 200 && js.at(set.body, "apps") == js.of(lent_binds(name)) && js.at(set.body, "agents") == js.list([]) && !set.text.contains(lent_value),
+        set,
+    )
+    let ran = lent_spell(upstream, api, long, ada, name, "lent-ada", "127.0.0.1")?
+    // the vendor wrote the value back in each spelling (`spellings`): the
+    // app's code reads each as its placeholder, and none of them
+    let forms = spellings([lent_value.clone(), "Bearer $lent_value"])
+    let hit = upstream.hits("/spell/$lent_value")
+    s.ok(
+        "its fetch is filled from her Vault, and a vendor that writes the value back (each spelling) reaches the app's code as {{API_KEY}}, never the value",
+        lent_unread(forms, lent_value, ran) && hit.len() == 1 && hit[0].authorization == "Bearer $lent_value",
+        js.obj([("run", js.of(ran)), ("hits", js.of(hit.len()))]),
+    )
+    let ben_id = api.identity(ben)?
+    let joined = api.share(name, ben_id, "editor")?
+    if !(joined.status == 200) { fail base.oops("ben joins as an editor: $joined") }
+    let by_ben = lent_spell(upstream, api, long, ben, name, "lent-ben", "127.0.0.1")?
+    s.ok(
+        "an editor who isn't its owner runs it with the key she lent it (her grant to the app), never seeing the value",
+        lent_unread(forms, lent_value, by_ben) && upstream.hits("/spell/$lent_value").len() == 2,
+        by_ben,
+    )
+    let elsewhere = lent_spell(upstream, api, long, ada, name, "lent-elsewhere", "localhost")?
+    s.ok(
+        "toward a host its Vault doesn't name, nothing is lent, and the step fails naming no host (a viewer reads it)",
+        js.at(elsewhere, "status") == js.text("held") && (js.at(elsewhere, "error").as_str() is .Some(e) && e.contains("lent toward other hosts") && !e.contains("127.0.0.1") && !e.contains("localhost")) && upstream.hits("/spell/$lent_value").len() == 2,
+        elsewhere,
+    )
+    let second = lent_vault(api, ada, "jobs-key-2", js.obj([
+        ("value", js.text("other-value")),
+        ("hosts", js.list([js.text("127.0.0.1")])),
+        ("agents", js.list([])),
+        ("apps", js.of(lent_binds(name))),
+    ]))?
+    s.ok("a second secret of hers binding the same app's API_KEY is refused (409), and nothing is written", second.status == 409 && !api.signed(ada, "GET", "/api/vault", .None)?.text.contains("jobs-key-2"), second)
+
+    // another person's app, named in her Vault: it asks its own owner's
+    let (bobs, _) = jobs_fragment(s, api, bob, "lent-bob", { _ =>  })?
+    lent_private(api, bob, bobs)?
+    let named = lent_vault(api, ada, "for-bob", js.obj([
+        ("value", js.text("not-bobs")),
+        ("hosts", js.list([js.text("127.0.0.1")])),
+        ("agents", js.list([])),
+        ("apps", js.of(lent_binds(bobs))),
+    ]))?
+    if !(named.status == 200) { fail base.oops("her Vault names his app: $named") }
+    let bob_ran = lent_spell(upstream, api, long, bob, bobs, "lent-bob", "127.0.0.1")?
+    s.ok("another person's app named in her Vault is lent nothing of hers: it asks its own owner's Vault alone", lent_needs(bob_ran) && upstream.hits("/spell/not-bobs").is_empty(), bob_ran)
+
+    let link = lent_at(api, ada, name, "link")?
+    let linked = lent_spell(upstream, api, long, ada, name, "lent-link", "127.0.0.1")?
+    let back = lent_at(api, ada, name, "members")?
+    s.ok(
+        "while its link opens it, it is lent nothing, and says to make it members only",
+        link.status == 200 && back.status == 200 && js.at(linked, "status") == js.text("held") && (js.at(linked, "error").as_str() is .Some(e) && e.contains("shared by link or public")) && upstream.hits("/spell/$lent_value").len() == 2,
+        linked,
+    )
+    // its own comes first
+    let own_value = "sk-own-${e2e.key().pubkey_hex()[..20]}"
+    let own = set_secret(api, ada, name, own_value, ["127.0.0.1"])?
+    if !(own.status == 200) { fail base.oops("its own API_KEY: $own") }
+    let mine = lent_spell(upstream, api, long, ada, name, "lent-own", "127.0.0.1")?
+    s.ok(
+        "an API_KEY of the app's own fills first, and her Vault is not asked",
+        js.at(mine, "status") == js.text("succeeded") && upstream.hits("/spell/$own_value").len() == 1 && upstream.hits("/spell/$lent_value").len() == 2,
+        mine,
+    )
+    // a connector lent a key, then given other code (a fork's): what it was
+    // lent while its owner's alone to edit is not the new code's to send,
+    // as its own secrets go then (plane.rs)
+    let connector = s.named(api, ada, "lent-tg")?
+    let made = api.create_with(ada, js.obj([("name", js.of(connector)), ("template", js.text("telegram"))]))?
+    if !(made.status == 200) { fail base.oops("a Telegram connector: $made") }
+    s.owned(made.body, ada)?
+    let tg_value = "sk-tg-${e2e.key().pubkey_hex()[..20]}"
+    let lent_tg = lent_vault(api, ada, "tg-key", js.obj([
+        ("value", js.of(tg_value)),
+        ("hosts", js.list([js.text("127.0.0.1")])),
+        ("agents", js.list([])),
+        ("apps", js.of(lent_binds(connector))),
+    ]))?
+    if !(lent_tg.status == 200) { fail base.oops("lent to the connector: $lent_tg") }
+    fragment.e2e.lanes.app.ship(s, made.body, JOBS_APP, JOBS_JSON)?
+    lent_private(api, ada, connector)?
+    let unmade = lent_spell(upstream, api, long, ada, connector, "lent-unmade", "127.0.0.1")?
+    s.ok(
+        "a connector that ran other code is lent nothing its owner's Vault lent it as one, and says so",
+        js.at(unmade, "status") == js.text("held") && (js.at(unmade, "error").as_str() is .Some(e) && e.contains("was a connector")) && upstream.hits("/spell/$tg_value").is_empty(),
+        unmade,
+    )
+    // a grant is its life's (FIN-678): the app deleted and made again under
+    // its name is lent nothing its owner lent the one before, until she
+    // sets the secret again, for this one
+    let (again, first) = jobs_fragment(s, api, ada, "lent-again", { _ =>  })?
+    lent_private(api, ada, again)?
+    let again_value = "sk-again-${e2e.key().pubkey_hex()[..20]}"
+    let lent_again = lent_vault(api, ada, "again-key", js.obj([
+        ("value", js.of(again_value)),
+        ("hosts", js.list([js.text("127.0.0.1")])),
+        ("agents", js.list([])),
+        ("apps", js.of(lent_binds(again))),
+    ]))?
+    let before_delete = lent_spell(upstream, api, long, ada, again, "again-first", "127.0.0.1")?
+    let deleted = api.signed(ada, "DELETE", "/api/f/$again", .None)?
+    let remade = s.create(api, ada, again)?
+    fragment.e2e.lanes.app.ship(s, remade, JOBS_APP, JOBS_JSON)?
+    lent_private(api, ada, again)?
+    let after = lent_spell(upstream, api, long, ada, again, "again-remade", "127.0.0.1")?
+    let hits = upstream.hits("/spell/$again_value").len()
+    s.ok(
+        "an app deleted and made again under its name is lent nothing its owner lent the one before (the grant names the life it was set for)",
+        lent_again.status == 200
+            && js.at(js.at(js.at(lent_again.body, "lives"), "apps"), again) == js.at(first, "npub")
+            && js.at(before_delete, "status") == js.text("succeeded")
+            && deleted.status == 200
+            && js.at(remade, "npub") != js.at(first, "npub")
+            && lent_needs(after)
+            && hits == 1,
+        js.obj([
+            ("lent", js.of(lent_again.body)),
+            ("before", js.of(before_delete)),
+            ("deleted", js.of(deleted.status)),
+            ("after", js.of(after)),
+            ("hits", js.of(hits)),
+        ]),
+    )
+    let set_again = lent_vault(api, ada, "again-key", js.obj([("hosts", js.list([js.text("127.0.0.1")])), ("agents", js.list([])), ("apps", js.of(lent_binds(again)))]))?
+    let now_its = lent_spell(upstream, api, long, ada, again, "again-set", "127.0.0.1")?
+    s.ok(
+        "set again by its owner, with no value, the secret is the new life's, and its fetch is filled",
+        set_again.status == 200 && js.at(js.at(js.at(set_again.body, "lives"), "apps"), again) == js.at(remade, "npub") && js.at(now_its, "status") == js.text("succeeded") && upstream.hits("/spell/$again_value").len() == 2,
+        js.obj([("set", js.of(set_again.body)), ("run", js.of(now_its))]),
+    )
+    // a grant from before lives were kept (a lever leaves every grant of
+    // her Vault so) is bound to the life holding its name by the
+    // registry's sweep of every person's Vault, as its first use would
+    // have bound it, so no use binds one after (FIN-1176)
+    let (kept, kept_info) = jobs_fragment(s, api, ada, "lent-kept", { _ =>  })?
+    lent_private(api, ada, kept)?
+    let kept_value = "sk-kept-${e2e.key().pubkey_hex()[..20]}"
+    let lent_kept = lent_vault(api, ada, "kept-key", js.obj([
+        ("value", js.of(kept_value)),
+        ("hosts", js.list([js.text("127.0.0.1")])),
+        ("agents", js.list([])),
+        ("apps", js.of(lent_binds(kept))),
+    ]))?
+    let ada_id = api.identity(ada)?
+    let stripped = lent_lever(api, ada_id, "as-before-lives")?
+    let before = lent_lives_of(api, ada, "kept-key")
+    // past every person: the next run asks no one, and the sweep is done
+    let past = lent_sweep(api, .Some("npub1${std.text.repeat("z", 58)}"))?
+    let done = s.eventually(os.secs(30), { => ((try lent_sweep(api, .None)) is .Ok(r) && js.at(r.body, "sweeping") == js.yes(false)) })
+    // from just before her: her Vault is asked on the next run
+    let from_her = lent_sweep(api, .Some(ada_id[..ada_id.len() - 1].clone()))?
+    let after = std.json.Value.Null
+    let bound = s.eventually(os.secs(30), { =>
+        after = lent_lives_of(api, ada, "kept-key")
+        js.at(js.at(after, "apps"), kept) == js.at(kept_info, "npub")
+    })
+    let again = lent_lever(api, ada_id, "bind")?
+    let ran = lent_spell(upstream, api, long, ada, kept, "kept-bound", "127.0.0.1")?
+    s.ok(
+        "a grant from before lives were kept is bound to the life holding its name by the registry's sweep of every person's Vault (which ends once past everyone), its app lent it as before; asked again, nothing changes",
+        lent_kept.status == 200
+            && stripped.status == 200
+            && js.at(stripped.body, "changed").as_u64() >= .Some(1)
+            && js.of(before) == js.obj([])
+            && past.status == 200
+            && done
+            && from_her.status == 200
+            && bound
+            && again.status == 200
+            && js.at(again.body, "changed") == js.of(0i64)
+            && js.at(ran, "status") == js.text("succeeded")
+            && upstream.hits("/spell/$kept_value").len() == 1,
+        js.obj([
+            ("stripped", js.of(stripped.body)),
+            ("before", js.of(before)),
+            ("done", js.of(done)),
+            ("after", js.of(after)),
+            ("again", js.of(again.body)),
+            ("run", js.of(ran)),
+        ]),
+    )
+
+    let logs = fragment.e2e.lanes.vault.logs(s)
+    s.ok(
+        "no lent value is in any node log",
+        !logs.is_empty() && !logs.contains(lent_value) && !logs.contains(tg_value) && !logs.contains(again_value) && !logs.contains(kept_value),
+        "${logs.len()} bytes of logs",
+    )
+
+}
+
+priv fn secret_hosts(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, upstream: Upstream) needs { e2e.All } fails { base.Oops } {
+    let long = os.secs(40)
+    let (name, _) = jobs_fragment(s, api, owner, "secret-hosts", { _ =>  })?
+    let r = set_secret(api, owner, name, SECRET, ["127.0.0.1"])?
+    if !(r.status == 200) { fail base.oops("secret setup: $r") }
+    let reached = upstream.hits("/data").len()
+    let other = upstream.url("/data").replace("127.0.0.1", "localhost")
+    let r = api.op(owner, name, "digest", "other-host", js.obj([("url", js.of(other))]))?
+    let elsewhere = settle(api, owner, name, started(r), ["succeeded", "held"], long)
+    s.ok(
+        "a fetch toward a host the secret does not name fills nothing, and fails its step, naming no host (a viewer reads it)",
+        js.at(elsewhere, "status") == js.text("held")
+            && (js.at(elsewhere, "error").as_str() is .Some(e) && e.contains("may not go to this request's host") && !e.contains("127.0.0.1") && !e.contains("localhost")),
+        elsewhere,
+    )
+    let r = api.op(owner, name, "digest", "host-header", js.obj([("url", js.of(upstream.url("/data"))), ("headers", js.obj([("Host", js.text("evil.example"))]))]))?
+    let rerouted = settle(api, owner, name, started(r), ["succeeded", "held"], long)
+    s.ok(
+        "a fetch that carries a secret and names another host in a header fills nothing, and fails its step",
+        js.at(rerouted, "status") == js.text("held") && (js.at(rerouted, "error").as_str() is .Some(e) && std.text.ascii_lower_str(e).contains("sets no host header")),
+        rerouted,
+    )
+    let r = set_secret(api, owner, name, SECRET, ["127.0.0.1", "example.com"])?
+    if !(r.status == 200) { fail base.oops("secret hosts: $r") }
+    let r = api.op(owner, name, "digest", "cleartext", js.obj([("url", js.text("http://example.com/data"))]))?
+    let cleartext = settle(api, owner, name, started(r), ["succeeded", "held"], long)
+    s.ok(
+        "a fetch toward a host it names, over http, fills nothing, and fails its step",
+        js.at(cleartext, "status") == js.text("held") && (js.at(cleartext, "error").as_str() is .Some(e) && e.contains("https only")),
+        cleartext,
+    )
+    s.ok("and neither reached anything", upstream.hits("/data").len() == reached, upstream.hits("/data").len() - reached)
+    // a URL's secret: checked against its host as its header's is, and
+    // never let change where the request goes
+    let r = api.op(owner, name, "digest", "url-elsewhere", js.obj([("url", js.of(upstream.url("/keyed/{{API_KEY}}/x").replace("127.0.0.1", "localhost")))]))?
+    let elsewhere = settle(api, owner, name, started(r), ["succeeded", "held"], long)
+    s.ok("a secret in the URL toward a host it does not name fills nothing, and fails its step", js.at(elsewhere, "status") == js.text("held") && (js.at(elsewhere, "error").as_str() is .Some(e) && e.contains("may not go to this request's host")), elsewhere)
+    let r = set_secret(api, owner, name, "..", ["127.0.0.1"])?
+    if !(r.status == 200) { fail base.oops("secret value: $r") }
+    let r = api.op(owner, name, "digest", "url-moved", js.obj([("url", js.of(upstream.url("/keyed/{{API_KEY}}/x")))]))?
+    let moved = settle(api, owner, name, started(r), ["succeeded", "held"], long)
+    s.ok(
+        "a secret whose value would change where the fetch goes (a `..` segment) is not sent, and fails its step",
+        js.at(moved, "status") == js.text("held") && (js.at(moved, "error").as_str() is .Some(e) && e.contains("would change where this fetch goes")) && upstream.hits("/keyed/x").is_empty() && upstream.hits("/x").is_empty(),
+        moved,
+    )
+
+}
+
+/// Goal: a channel's run shows the record that started it only to a role
+/// that may read the channel (the audit's M1: the runs ledger showed an
+/// editor-read channel's records to every viewer). Method: `alarms` read
+/// by editors, its trigger's run read by a viewer and by an editor; then
+/// the app deployed without the channel, when it shows to no one.
+priv fn channel_run_inputs(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let viewer = api.person()?
+    let editor = api.person()?
+    let (name, c) = jobs_fragment(s, api, owner, "gated", { mut m => js.set(mut m, ["channels", "alarms"], js.obj([("read", js.text("editor"))])) })?
+    for (who, role) in [(viewer.clone(), "viewer"), (editor.clone(), "editor")] {
+        api.share(name, who.pubkey_hex(), role)?
+    }
+    api.op(owner, name, "raise", "gated-1", js.obj([]))?
+    let id = 0
+    s.eventually(os.secs(40), { =>
+        id = (runs(api, owner, name, "&op=boom").get_view(0).and_then({ move r => js.at(r, "id").as_i64() }) ?? 0)
+        id > 0
+    })
+    // `boom` throws: its error, as its input, may hold what the record said
+    let held = settle(api, owner, name, id, ["held"], os.secs(40))
+    let r = api.signed(viewer, "GET", "/api/f/$name/channels/alarms", .None)?
+    s.ok("a viewer may not read the editors' channel", r.status == 403, r)
+    let as_viewer = run(api, viewer, name, id)?
+    s.ok(
+        "a viewer reads that channel's run without its record or its error, marked withheld",
+        as_viewer.status == 200
+            && js.at(as_viewer.body, "via") == js.text("channel")
+            && js.at(as_viewer.body, "trigger") == js.text("alarms")
+            && as_viewer.body.get_view("input").is_none()
+            && as_viewer.body.get_view("error").is_none()
+            && js.at(as_viewer.body, "withheld") == js.yes(true)
+            && js.at(held, "status") == js.text("held"),
+        "$as_viewer | ${std.json.encode(held)}",
+    )
+    let listed = runs(api, viewer, name, "&op=boom")
+    s.ok(
+        "and the runs list withholds its error from a viewer too",
+        (listed.get_view(0) is .Some(r) && js.at(r, "id") == js.of(id) && r.get_view("error").is_none() && js.at(r, "withheld") == js.yes(true)),
+        js.of(listed),
+    )
+    let said: Vec<std.json.Value> = events(api, viewer, name).filter({ e => js.at(e, "kind") == js.text("run.held") && js.at(js.at(e, "data"), "run") == js.of(id) })
+    s.ok(
+        "the event log, a viewer's, says it was held, not why",
+        said.len() == 1 && (js.at(said[0], "summary").as_str() is .Some(t) && t.contains("withheld") && !t.contains("boom\"") && !t.contains("Error: boom")),
+        js.of(said),
+    )
+    let as_editor = run(api, editor, name, id)?
+    s.ok(
+        "an editor reads it with the record and its error",
+        js.at(js.at(as_editor.body, "input"), "channel") == js.text("alarms")
+            && js.at(js.at(js.at(as_editor.body, "input"), "record"), "body") == js.obj([("raised", js.yes(true))])
+            && (js.at(as_editor.body, "error").as_str() is .Some(e) && e.contains("boom"))
+            && as_editor.body.get_view("withheld").is_none(),
+        as_editor,
+    )
+    s.ok(
+        "the record a run is handed is as it was before records said who wrote them: no `author` (FIN-615), so an app's input schema reads it as ever",
+        js.at(js.at(as_editor.body, "input"), "record").is_object() && js.at(js.at(as_editor.body, "input"), "record").get_view("author").is_none(),
+        as_editor,
+    )
+    let without: std.json.Value = js.parse_bytes(JOBS_JSON) catch { e => fail base.oops("$e") }
+    if js.at(without, "channels").is_object() {
+        js.within(mut without, "channels", { mut channels =>
+            let _ = js.drop(mut channels, "alarms")
+        })
+    }
+    if js.array(js.at(without, "triggers")) is .Some(triggers) {
+        js.put(mut without, "triggers", js.list(triggers.filter({ t => js.at(t, "channel") != js.text("alarms") })))
+    }
+    fragment.e2e.lanes.app.ship(s, c, JOBS_APP, std.bytes.of_str("${std.json.encode(without)}"))?
+    let gone = run(api, editor, name, id)?
+    s.ok("with its channel gone, no one reads a run's record", gone.status == 200 && gone.body.get_view("input").is_none() && js.at(gone.body, "withheld") == js.yes(true), gone)
+
+}
+
+priv fn installed_trigger_refresh(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "POST", "/api/f/$name/refresh", .Some(js.obj([])))?
+}
+
+priv fn installed_trigger_installs(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    runs(api, owner, name, "&op=tick").filter({ r => js.at(r, "via") == js.text("installed") })
+}
+
+/// Scheduled records (docs/api.md, "Scheduled records") on an app: data
+/// schedules its editors add at run time, each appending a record to one of
+/// its channels as the fragment itself, where its channel trigger runs a
+/// job from it. Viewers list them and add none; each bound refused with a
+/// typed error (a record that relays someone among them); the same one
+/// added again is that one; an install keeps them; due (the `cron-now`
+/// lever), one fires once; paused it fires nothing, resumed it fires
+/// again; removed, it fires no more; and a
+/// fragment keeps at most 32.
+/// An installed trigger: each install of new code runs its operation once,
+/// as the fragment; asked again, nothing more; cut short by an outage, once
+/// after; a bad shape refused at deploy.
+priv fn installed_trigger(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, long: u64) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let (name, c) = jobs_fragment(s, api, owner, "installed", { mut m => js.put(mut m, "triggers", js.list([js.obj([("installed", js.yes(true)), ("run", js.text("tick"))])])) })?
+    let status = api.status(owner, name)?
+    let (own, code) = (js.at(status.body, "npub").clone(), js.at(status.body, "code").clone())
+    let first = (installed_trigger_installs(api, owner, name).get_view(0) ?? std.json.Value.Null)
+    let done = settle(api, owner, name, (js.at(first, "id").as_i64() ?? 0), ["succeeded", "held", "blocked"], long)
+    let ticked = api.op(owner, name, "ticks", "q", js.obj([]))?
+    s.ok(
+        "a deploy runs its installed trigger once, as the fragment, with the commit and code it installed",
+        installed_trigger_installs(api, owner, name).len() == 1
+            && js.at(done, "status") == js.text("succeeded")
+            && js.at(done, "principal") == js.of(own)
+            && js.at(done, "depth") == js.of(0i64)
+            && js.at(done, "trigger") == js.at(code, "id")
+            && js.at(ticked.body, "result") == js.list([js.obj([("ref", js.text("live")), ("commit", js.of(js.at(code, "sha"))), ("code", js.of(js.at(code, "id")))])]),
+        "${std.json.encode(done)} $ticked",
+    )
+    let r = api.signed(owner, "GET", "/api/f/$name/triggers", .None)?
+    s.ok("the triggers list names it", js.at(r.body, "triggers") == js.list([js.obj([("installed", js.yes(true)), ("run", js.text("tick")), ("paused", js.yes(false))])]), r)
+    installed_trigger_refresh(api, owner, name)?
+    s.deploy(c)?
+    s.commit(c, [("notes/only-main.md", .Some(b"main moves, live does not"))])?
+    installed_trigger_refresh(api, owner, name)?
+    s.ok("asked again, and a move of main alone, it starts nothing more", installed_trigger_installs(api, owner, name).len() == 1, js.of(installed_trigger_installs(api, owner, name)))
+
+    // an install cut short (code.storage down after live moved) starts
+    // nothing; the next refresh installs it whole, and runs it once
+    let cut_short = "an install cut short starts nothing; done once reads come back, it runs once"
+    let during = if s.store_levers() {
+        s.fake()?.fail_file_reads(true)
+        s.commit(c, [("README.md", .Some(b"v2"))])?
+        let during = s.deploy(c)?
+        let cut = (installed_trigger_installs(api, owner, name).len(), js.at(js.at(api.status(owner, name)?.body, "code"), "sha").clone())
+        s.fake()?.fail_file_reads(false)
+        installed_trigger_refresh(api, owner, name)?
+        installed_trigger_refresh(api, owner, name)?
+        let after = installed_trigger_installs(api, owner, name)
+        let newest = run(api, owner, name, (js.at(after[0], "id").as_i64() ?? 0))?
+        s.ok(cut_short, cut == (1, js.at(code, "sha").clone()) && after.len() == 2 && js.at(js.at(newest.body, "input"), "commit") == js.of(during), "cut short: ${e2e.debug(cut)}; after: ${std.json.encode(js.of(after))} $newest")
+        during
+    } else {
+        s.skip_lever(cut_short, "file-read outage")
+        s.commit(c, [("README.md", .Some(b"v2"))])?
+        let during = s.deploy(c)?
+        let installed = s.eventually(os.secs(20), { => installed_trigger_installs(api, owner, name).len() == 2 })
+        s.ok("(with no outage, the deploy installs it and runs it once)", installed, js.of(installed_trigger_installs(api, owner, name)))
+        during
+    }
+
+    // a bad shape is refused at deploy: the last good code stays, nothing runs
+    let bad: std.json.Value = js.parse_bytes(JOBS_JSON) catch { e => fail base.oops("$e") }
+    js.put(mut bad, "triggers", js.list([js.obj([("installed", js.yes(false)), ("run", js.text("tick"))])]))
+    s.commit(c, [("fragment.json", .Some(std.bytes.of_str(std.json.encode(bad))))])?
+    s.deploy(c)?
+    let r = api.status(owner, name)?
+    s.ok(
+        "an installed trigger that is not true is refused at deploy, the last good code kept, nothing run",
+        js.at(js.at(r.body, "code"), "sha") == js.of(during) && (js.at(js.at(r.body, "code"), "error").as_str() is .Some(e) && e.contains("installed must be true")) && installed_trigger_installs(api, owner, name).len() == 2,
+        r,
+    )
+
+}
+
+priv fn woke_trigger_woke(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    runs(api, owner, name, "&op=tick").filter({ r => js.at(r, "via") == js.text("woke") })
+}
+
+priv fn woke_trigger_lever(api: fragment.e2e.api.Api, name: str, op: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.of(op))])))?
+}
+
+priv fn woke_trigger_refresh(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "POST", "/api/f/$name/refresh", .Some(js.obj([])))?
+}
+
+// someone comes back (as if the object had just started, a request of
+// the owner's) and a run comes: the nth woke run, ended. A request
+// before may have been the wake: its run counts the same.
+priv fn woke_trigger_woke_to(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, long: u64, s: fragment.e2e.Suite, n: u64) -> bool needs { e2e.All } {
+    let _ = try woke_trigger_lever(api, name, "woke-reset")
+    let _ = (try api.status(owner, name))
+    s.eventually(long, { =>
+        let w = woke_trigger_woke(api, owner, name)
+        w.len() == n && w.all({ r => js.at(r, "status") != js.text("queued") && js.at(r, "status") != js.text("running") })
+    })
+}
+
+// someone comes back and nothing is due: once the wake is decided (its
+// chance spent: the lever says it had it), the woke runs are as they were
+priv fn woke_trigger_quiet(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, long: u64, s: fragment.e2e.Suite, n: u64) -> bool needs { e2e.All } {
+    let _ = try woke_trigger_lever(api, name, "woke-reset")
+    let _ = (try api.status(owner, name))
+    s.eventually(long, { => ((try woke_trigger_lever(api, name, "woke-reset")) is .Ok(r) && js.at(r.body, "had") == js.yes(true)) }) && woke_trigger_woke(api, owner, name).len() == n
+}
+
+// a wake decides again once the ledger answers, with no wait before
+// the run it starts: held there (a test lever, a latch), a files
+// trigger's run for the move, or a pause, that comes meanwhile is seen
+priv fn woke_trigger_hold(api: fragment.e2e.api.Api, name: str, on: bool) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("hold-woke")), ("on", js.of(on))])))?
+}
+
+priv fn woke_trigger_held(api: fragment.e2e.api.Api, name: str) -> bool needs { e2e.All } {
+    ((try api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("woke-held"))])))).map({ move r => js.at(r.body, "held") == js.yes(true) }).ok() ?? false)
+}
+
+priv fn woke_trigger_held_wake(name: str, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, long: u64, s: fragment.e2e.Suite) -> bool needs { e2e.All } {
+    let _ = try woke_trigger_hold(api, name, true)
+    let _ = try woke_trigger_lever(api, name, "woke-reset")
+    let _ = (try api.status(owner, name))
+    s.eventually(long, { => woke_trigger_held(api, name) })
+}
+
+priv fn woke_trigger_decided(name: str, long: u64, api: fragment.e2e.api.Api, s: fragment.e2e.Suite) -> bool needs { e2e.All } {
+    let _ = try woke_trigger_hold(api, name, false)
+    s.eventually(long, { => !woke_trigger_held(api, name) })
+}
+
+priv fn woke_trigger_lever2(active: str, api: fragment.e2e.api.Api, op: str, extra: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let body = js.obj([("fragment", js.of(active)), ("op", js.of(op))])
+    e2e.extend(mut body, extra, "an object")?
+    api.unsigned("POST", "/api/test/fragment", .Some(body.clone()))?
+}
+
+/// A woke trigger (FIN-372): when someone comes back, its operation runs
+/// only if there is something to catch up: main moved since its last
+/// triggered run, or that run did not succeed. Nothing changed, a move its
+/// files trigger took, or the operation paused, a wake starts nothing; and
+/// a wake after one that ran starts none.
+priv fn woke_trigger(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, long: u64) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let (name, c) = jobs_fragment(s, api, owner, "woke", { m =>
+        js.put(mut m, "triggers", js.list([js.obj([("woke", js.yes(true)), ("run", js.text("tick"))]), js.obj([("files", js.text("notes/**")), ("run", js.text("tick"))])]))
+    })?
+
+    let first = woke_trigger_woke_to(api, owner, name, long, s, 1)
+    let own = js.at(api.status(owner, name)?.body, "npub").clone()
+    s.ok("the first wake runs its operation once, as the fragment", first && js.at(woke_trigger_woke(api, owner, name)[0], "status") == js.text("succeeded") && js.at(woke_trigger_woke(api, owner, name)[0], "principal") == js.of(own), js.of(woke_trigger_woke(api, owner, name)))
+    s.ok("a wake with nothing changed since starts nothing", woke_trigger_quiet(api, owner, name, long, s, 1), js.of(woke_trigger_woke(api, owner, name)))
+
+    s.commit(c, [("other/moved.md", .Some(b"main moved where no files trigger looks"))])?
+    woke_trigger_refresh(api, owner, name)?
+    let moved = woke_trigger_woke_to(api, owner, name, long, s, 2)
+    s.ok("main moved with no run on it: a wake runs it once, and the next none", moved && woke_trigger_quiet(api, owner, name, long, s, 2), js.of(woke_trigger_woke(api, owner, name)))
+
+    s.commit(c, [("notes/taken.md", .Some(b"its files trigger runs it"))])?
+    woke_trigger_refresh(api, owner, name)?
+    let taken = s.eventually(long, { => (runs(api, owner, name, "&op=tick").get_view(0) is .Some(r) && js.at(r, "via") == js.text("files") && js.at(r, "status") == js.text("succeeded")) })
+    s.ok("a move its files trigger ran for: a wake starts nothing", taken && woke_trigger_quiet(api, owner, name, long, s, 2), js.of(runs(api, owner, name, "&op=tick")))
+
+    api.signed(owner, "POST", "/api/f/$name/pause", .Some(js.obj([("op", js.text("tick")), ("paused", js.yes(true))])))?
+    s.commit(c, [("notes/paused.md", .Some(b"moved while paused"))])?
+    woke_trigger_refresh(api, owner, name)?
+    let blocked = s.eventually(long, { => (runs(api, owner, name, "&op=tick").get_view(0) is .Some(r) && js.at(r, "via") == js.text("files") && js.at(r, "status") == js.text("blocked")) })
+    s.ok("paused, a wake starts nothing (its run would only be blocked)", blocked && woke_trigger_quiet(api, owner, name, long, s, 2), js.of(runs(api, owner, name, "&op=tick")))
+    api.signed(owner, "POST", "/api/f/$name/pause", .Some(js.obj([("op", js.text("tick")), ("paused", js.yes(false))])))?
+    let caught = woke_trigger_woke_to(api, owner, name, long, s, 3) && js.at(woke_trigger_woke(api, owner, name)[0], "status") == js.text("succeeded")
+    s.ok("unpaused, the run that did not succeed is caught up by a wake, once", caught && woke_trigger_quiet(api, owner, name, long, s, 3), js.of(woke_trigger_woke(api, owner, name)))
+
+    s.commit(c, [("other/held.md", .Some(b"main moved where no files trigger looks"))])?
+    woke_trigger_refresh(api, owner, name)?
+    let waiting = woke_trigger_held_wake(name, api, owner, long, s)
+    s.commit(c, [("notes/meanwhile.md", .Some(b"its files trigger runs it while the wake waits"))])?
+    woke_trigger_refresh(api, owner, name)?
+    let ran = s.eventually(long, { => (runs(api, owner, name, "&op=tick").get_view(0) is .Some(r) && js.at(r, "via") == js.text("files") && js.at(r, "status") == js.text("succeeded")) })
+    s.ok(
+        "a files trigger's run that comes while a wake waits for the ledger: the wake starts none",
+        waiting && ran && woke_trigger_decided(name, long, api, s) && woke_trigger_woke(api, owner, name).len() == 3,
+        js.of(runs(api, owner, name, "&op=tick")),
+    )
+    s.commit(c, [("other/held-again.md", .Some(b"main moved again, no run on it"))])?
+    woke_trigger_refresh(api, owner, name)?
+    let waiting = woke_trigger_held_wake(name, api, owner, long, s)
+    api.signed(owner, "POST", "/api/f/$name/pause", .Some(js.obj([("op", js.text("tick")), ("paused", js.yes(true))])))?
+    s.ok("a pause that comes while a wake waits for the ledger: the wake starts none (no blocked run)", waiting && woke_trigger_decided(name, long, api, s) && woke_trigger_woke(api, owner, name).len() == 3, js.of(woke_trigger_woke(api, owner, name)))
+    api.signed(owner, "POST", "/api/f/$name/pause", .Some(js.obj([("op", js.text("tick")), ("paused", js.yes(false))])))?
+    s.ok("and unpaused, the move is caught up by a wake, once", woke_trigger_woke_to(api, owner, name, long, s, 4) && woke_trigger_quiet(api, owner, name, long, s, 4), js.of(woke_trigger_woke(api, owner, name)))
+
+    // a run still on it, however old: a newer one that ended (blocked, a
+    // files run while paused) does not make a wake due
+    let (active, ca) = jobs_fragment(s, api, owner, "woke-active", { m =>
+        js.put(mut m, "triggers", js.list([js.obj([("woke", js.yes(true)), ("run", js.text("nap"))]), js.obj([("files", js.text("notes/**")), ("run", js.text("nap"))])]))
+    })?
+    woke_trigger_lever2(active, api, "hold-advances", js.obj([("on", js.yes(true))]))?
+    let older = started(api.op(owner, active, "nap", "older", js.obj([("ms", js.of(100i64))]))?)
+    let running = s.eventually(long, { => ((try woke_trigger_lever2(active, api, "advance-held", js.obj([]))) is .Ok(r) && js.at(r.body, "run") == js.of(older)) })
+    api.signed(owner, "POST", "/api/f/$active/pause", .Some(js.obj([("op", js.text("nap")), ("paused", js.yes(true))])))?
+    s.commit(ca, [("notes/newer.md", .Some(b"a files run, blocked while paused"))])?
+    api.signed(owner, "POST", "/api/f/$active/refresh", .Some(js.obj([])))?
+    let newer = s.eventually(long, { => (runs(api, owner, active, "&op=nap").get_view(0) is .Some(r) && js.at(r, "via") == js.text("files") && js.at(r, "status") == js.text("blocked")) })
+    api.signed(owner, "POST", "/api/f/$active/pause", .Some(js.obj([("op", js.text("nap")), ("paused", js.yes(false))])))?
+    // the wake, held were anything due: once it has had its chance, it never waited
+    let _ = try woke_trigger_hold(api, active, true)
+    let _ = try woke_trigger_lever2(active, api, "woke-reset", js.obj([]))
+    let _ = (try api.status(owner, active))
+    let had = s.eventually(long, { => ((try woke_trigger_lever2(active, api, "woke-reset", js.obj([]))) is .Ok(r) && js.at(r.body, "had") == js.yes(true)) })
+    let never_held = !woke_trigger_held(api, active)
+    let _ = try woke_trigger_hold(api, active, false)
+    let woke_active = runs(api, owner, active, "&op=nap").filter({ r => js.at(r, "via") == js.text("woke") }).len()
+    s.ok(
+        "an older run still running, a newer one ended blocked: a wake starts none",
+        running && newer && had && never_held && woke_active == 0,
+        js.of(runs(api, owner, active, "&op=nap")),
+    )
+    woke_trigger_lever2(active, api, "hold-advances", js.obj([("on", js.yes(false))]))?
+    let _ = settle(api, owner, active, older, ["succeeded", "held"], long)
+
+}
+
+/// What a later release writes, this one reads and leaves alone: a
+/// trigger of a kind it does not know starts nothing and is listed nowhere
+/// (the cron beside it keeps its next time), and a run of a via it does not
+/// know is listed as written.
+priv fn future_rows(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let (name, c) = jobs_fragment(s, api, owner, "future", { m =>
+        js.put(mut m, "triggers", js.list([js.obj([("files", js.text("notes/**")), ("run", js.text("tick"))]), js.obj([("cron", js.text("0 0 1 1 *")), ("run", js.text("tick"))])]))
+    })?
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("future-rows"))])))?
+    s.ok("(the test fleet stores a trigger and a run as a later release may)", r.status == 200 && js.at(r.body, "triggers") == js.of(1i64), r)
+    let future_run = (js.at(r.body, "run").as_i64() ?? 0)
+    let r = api.signed(owner, "GET", "/api/f/$name/triggers", .None)?
+    let listed = (js.items(js.at(r.body, "triggers")))
+    s.ok(
+        "the triggers list leaves out a kind it does not know; the cron beside it keeps its next time",
+        r.status == 200 && listed.len() == 1 && js.at(listed[0], "cron") == js.text("0 0 1 1 *") && js.at(listed[0], "nextAt").as_i64().is_some(),
+        r,
+    )
+    let moved = s.commit(c, [("notes/after.md", .Some(b"a path the unknown trigger matched"))])?
+    let again = api.signed(owner, "POST", "/api/f/$name/refresh", .Some(js.obj([])))?
+    let main = js.at(js.at(api.status(owner, name)?.body, "pins"), "main").clone()
+    let ticks = runs(api, owner, name, "&op=tick")
+    s.ok(
+        "a move of main is followed as ever, and the unknown trigger starts nothing",
+        again.status == 200 && js.of(main) == js.text(moved) && ticks.all({ r => js.at(r, "via") != js.text("files") }),
+        "$again; main ${std.json.encode(main)}; ${std.json.encode(js.of(ticks))}",
+    )
+    let listed = (ticks.find({ r => js.at(r, "id") == js.of(future_run) }) ?? std.json.Value.Null)
+    let one = run(api, owner, name, future_run)?
+    s.ok(
+        "a run of a via it does not know is listed, and read, as written",
+        js.at(listed, "via") == js.text("future") && js.at(listed, "status") == js.text("succeeded") && one.status == 200 && js.at(one.body, "via") == js.text("future"),
+        "${std.json.encode(listed)} $one",
+    )
+
+}
+
+/// A channel trigger's `kinds` (FIN-747): it starts a run for a record
+/// whose body's `kind` is one of them, a string, and for no other: not
+/// another kind, none, nor a number or a boolean that reads as one of
+/// them; listed in its manifest's order. A run is started as its record is
+/// appended, so the runs are there once the posts are answered.
+priv fn trigger_kinds(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let (name, _) = jobs_fragment(s, api, owner, "kinds", { m =>
+        js.set(mut m, ["channels", "pings"], js.obj([("read", js.text("viewer")), ("post", js.text("owner"))]))
+        fixture_trigger(mut m, js.obj([
+            ("channel", js.text("pings")),
+            ("kinds", js.list([js.text("turn.prompt"), js.text("1")])),
+            ("run", js.text("tick")),
+        ]))
+    })?
+    let listed = api.signed(owner, "GET", "/api/f/$name/triggers", .None)?
+    let mine = (js.array(js.at(listed.body, "triggers")).and_then({ move l => l.find({ t => js.at(t, "channel") == js.text("pings") }) }) ?? std.json.Value.Null)
+    let posted: Vec<u16> = []
+    let bodies: Vec<std.json.Value> = [js.obj([("kind", js.of(1i64))]), js.obj([("kind", js.yes(true))]), js.obj([("kind", js.text("turn.start"))]), js.obj([("text", js.text("no kind"))]), js.obj([("kind", js.text("1"))]), js.obj([("kind", js.text("turn.prompt"))])]
+    for i in 0..bodies.len() {
+        let r = api.signed(owner, "POST", "/api/f/$name/channels/pings", .Some(js.obj([("id", js.of("k$i")), ("body", bodies[i].clone())])))?
+        posted.push(r.status)
+    }
+    let ticked: Vec<std.json.Value> = runs(api, owner, name, "&op=tick").filter({ r => js.at(r, "trigger") == js.text("pings") })
+    let seqs: Vec<i64> = seq.filter_map(records(api, owner, name, "pings").filter({ r => js.at(js.at(r, "body"), "kind") == js.text("1") || js.at(js.at(r, "body"), "kind") == js.text("turn.prompt") }), { r => js.at(r, "seq").as_i64() })
+    s.ok(
+        "a channel trigger that names kinds starts a run for a record of one of them alone, by its body's kind as a string, and lists them in order",
+        js.at(mine, "kinds") == js.list([js.text("turn.prompt"), js.text("1")]) && posted.all({ s => s == 200 }) && ticked.len() == 2 && seqs.len() == 2,
+        js.obj([("trigger", js.of(mine)), ("posted", js.of(posted)), ("runs", js.of(ticked)), ("matching", js.of(seqs))]),
+    )
+
+}
+
+priv fn scheduled_records_list(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, path: str) -> Vec<std.json.Value> needs { e2e.All } {
+    ((try api.signed(owner, "GET", path, .None)).ok().and_then({ move r => js.array(js.at(r.body, "schedules")) }) ?? std.Default.default())
+}
+
+priv fn scheduled_records_add(api: fragment.e2e.api.Api, path: str, who: fragment.nip98.Keys, cron: str, channel: str, record: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(who, "POST", path, .Some(js.obj([("cron", js.of(cron)), ("channel", js.of(channel)), ("record", js.of(record))])))?
+}
+
+priv fn scheduled_records_pinged(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    records(api, owner, name, "pings")
+}
+
+// paused it fires nothing; resumed it fires again; removed, no more
+priv fn scheduled_records_put(api: fragment.e2e.api.Api, path: str, id: i64, who: fragment.nip98.Keys, paused: bool) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(who, "PUT", "$path/$id", .Some(js.obj([("paused", js.of(paused))])))?
+}
+
+// early, only on its asker's word: a fire appends it as theirs, so no
+// one else fires it, not even the owner and not even forced
+priv fn scheduled_records_fire(api: fragment.e2e.api.Api, path: str, sid: i64, who: fragment.nip98.Keys) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(who, "POST", "$path/$sid/fire", .Some(js.obj([("force", js.yes(true))])))?
+}
+
+priv fn scheduled_records_hold(api: fragment.e2e.api.Api, dana: fragment.nip98.Keys, helper_id: str, held: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(dana, "PUT", "/api/identities/$helper_id/held", .Some(js.obj([("held", js.of(held))])))?
+}
+
+priv fn scheduled_records(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, long: u64) needs { e2e.All } fails { base.Oops } {
+    let (owner, editor, viewer, stranger) = (api.person()?, api.person()?, api.person()?, api.person()?)
+    let (name, c) = jobs_fragment(s, api, owner, "schedules", { mut m =>
+        js.set(mut m, ["channels", "pings"], js.obj([("read", js.text("viewer")), ("post", js.text("editor"))]))
+        js.set(mut m, ["channels", "desk"], js.obj([("read", js.text("viewer")), ("post", js.text("owner"))]))
+        js.set(mut m, ["channels", "work"], js.obj([("read", js.text("viewer")), ("post", js.text("editor")), ("from", js.text("agent"))]))
+        fixture_trigger(mut m, js.obj([("channel", js.text("pings")), ("run", js.text("ingest"))]))
+    })?
+    for (who, role) in [(editor.clone(), "editor"), (viewer.clone(), "viewer")] {
+        api.share(name, who.pubkey_hex(), role)?
+    }
+    let (own, editor_id, own_owner) = ("${(js.at(api.status(owner, name)?.body, "npub").as_str() ?? "")}", api.identity(editor)?, api.identity(owner)?)
+    let path = "/api/f/$name/schedules"
+    let water = js.obj([("source", js.text("schedule")), ("payload", js.text("water the plants"))])
+
+    let (seen, added, stranger_seen) = (api.signed(viewer, "GET", path, .None)?, scheduled_records_add(api, path, viewer, "0 0 1 1 *", "pings", water.clone())?, api.signed(stranger, "GET", path, .None)?)
+    s.ok(
+        "a viewer lists its scheduled records and adds none (403); a stranger lists none",
+        seen.status == 200 && js.at(seen.body, "schedules") == js.list([]) && added.status == 403 && stranger_seen.status == 403,
+        js.list([js.of(seen.body), js.of(added.body), js.of(stranger_seen.body)]),
+    )
+    let big = js.obj([("t", js.of(std.text.repeat("w", fragment.proto.limits.RECORD_SCHEDULE_BODY_MAX_BYTES)))])
+    // the fragment's own key is no member, so a computer's bridge would take it as an agent's owner's
+    let relaying = js.obj([
+        ("text", js.text("water the plants")),
+        ("relayed", js.obj([("via", js.text("simplex")), ("for", js.of(editor_id)), ("agent", js.of(name))])),
+    ])
+    let refusals: Vec<(str, str, str, std.json.Value, u16, str)> = [
+        ("not five fields", "0 * * *", "pings", water.clone(), 400, "five fields"),
+        ("every 5 minutes", "*/5 * * * *", "pings", water.clone(), 400, "at most every 15 minutes"),
+        ("a record past 4 KiB", "0 * * * *", "pings", big, 413, "at most 4096"),
+        ("a channel it does not declare", "0 * * * *", "nowhere", water.clone(), 400, "declares no channel"),
+        ("the platform's own", "0 * * * *", "events", water.clone(), 400, "takes no posts"),
+        ("a channel that takes no posts", "0 * * * *", "feed", water.clone(), 400, "takes no posts"),
+        ("a channel only one kind of member posts on", "0 * * * *", "work", water.clone(), 400, "only its members of one kind"),
+        ("a channel only its owner posts on", "0 * * * *", "desk", water.clone(), 403, "needs the owner role"),
+        ("a record that relays someone, as a post would be", "0 0 1 1 *", "pings", relaying, 403, "relays no one"),
+        // the fragment's own key is asked nothing: a fire would answer for no one (docs/api.md, Questions and answers)
+        ("a record that answers a question", "0 0 1 1 *", "pings", js.obj([
+            ("kind", js.text("prompt_response")),
+            ("option", js.text("yes")),
+            ("answers", js.obj([("channel", js.text("pings")), ("seq", js.of(1i64))])),
+        ]), 403, "answers no question"),
+    ]
+    let each = true
+    let said: Vec<std.json.Value> = []
+    for (why, cron, channel, record, status, says) in refusals {
+        let r = scheduled_records_add(api, path, editor, cron, channel, record)?
+        let code = match status {
+            413 => "too_large",
+            403 => "forbidden",
+            _ => "invalid_request",
+        }
+        each = r.status == status && r.error() == code && r.message().contains(says) && each
+        said.push(js.obj([("why", js.of(why)), ("status", js.of(r.status)), ("body", js.of(r.body))]))
+    }
+    s.ok("its bounds refuse a schedule with a typed error saying which, and keep nothing", each && scheduled_records_list(api, owner, path).is_empty(), js.of(said))
+
+    // an editor adds one, due next new year: only the lever makes it due
+    let r = scheduled_records_add(api, path, editor, "0 0 1 1 *", "pings", water.clone())?
+    let first = js.at(r.body, "schedule").clone()
+    let id = (js.at(first, "id").as_i64() ?? 0)
+    s.ok(
+        "an editor schedules a record on one of its channels: its schedule in words, when it fires next, who added it",
+        r.status == 200
+            && js.at(r.body, "replayed") == js.yes(false)
+            && id > 0
+            && js.at(first, "said") == js.text("every year on January 1 at 00:00 UTC")
+            && js.at(first, "channel") == js.text("pings")
+            && js.at(first, "record") == js.of(water)
+            && js.at(first, "createdBy") == js.of(editor_id)
+            && js.at(first, "paused") == js.yes(false)
+            && (js.at(first, "nextAt").as_i64() is .Some(n) && n > now_ms()),
+        r,
+    )
+    let again = scheduled_records_add(api, path, editor, " 0 0 1 1  * ", "pings", js.obj([("payload", js.text("water the plants")), ("source", js.text("schedule"))]))?
+    s.ok(
+        "the same schedule added again by its asker is that one, added once (its cron's spacing and its record's key order aside)",
+        again.status == 200 && js.at(again.body, "replayed") == js.yes(true) && js.at(js.at(again.body, "schedule"), "id") == js.of(id) && scheduled_records_list(api, owner, path).len() == 1,
+        again,
+    )
+    s.commit(c, [("site/index.html", .Some(b"<p>a new install</p>\n"))])?
+    s.deploy(c)?
+    s.ok("an install of new code keeps it (its code's cron triggers are made again; its records' schedules are its data)", scheduled_records_list(api, owner, path) == [first.clone()], js.of(scheduled_records_list(api, owner, path)))
+
+    // due: it appends its record as the fragment, once, and the trigger's job runs from it
+    let before = scheduled_records_pinged(api, owner, name).len()
+    let lever = fragment.e2e.lanes.computers.cron_now(api, name)?
+    let ran = s.eventually(long, { => runs(api, owner, name, "&op=ingest").any({ r => js.at(r, "via") == js.text("channel") && js.at(r, "trigger") == js.text("pings") && js.at(r, "status") == js.text("succeeded") }) })
+    let recs = scheduled_records_pinged(api, owner, name)
+    s.ok(
+        "due, it appends its record on its channel, once, as the fragment itself, stamping its schedule id",
+        js.at(lever.body, "records") == js.of(1i64)
+            && recs.len() == before + 1
+            && (seq.last(recs) is .Some(x) && js.at(x, "principal") == js.of(own) && js.at(x, "body") == js.of(water) && js.at(x, "schedule") == js.of(id)),
+        js.obj([("lever", js.of(lever.body)), ("records", js.of(recs))]),
+    )
+    let items = api.op(owner, name, "items", "q", js.obj([]))?
+    s.ok(
+        "and the channel's trigger runs its job from it, as any record's",
+        ran && (js.array(js.at(items.body, "result")) is .Some(l) && l.any({ x => js.of(x) == js.obj([("text", js.text("water the plants")), ("source", js.text("schedule"))]) })),
+        items,
+    )
+    let moved = (scheduled_records_list(api, owner, path).get_view(0) ?? std.json.Value.Null)
+    s.ok("then it moves on to its next minute, and says when it last fired", js.at(moved, "nextAt") == js.at(first, "nextAt") && js.at(moved, "lastAt").as_i64().is_some(), moved)
+
+    let (by_viewer, p, p2) = (scheduled_records_put(api, path, id, viewer, true)?, scheduled_records_put(api, path, id, editor, true)?, scheduled_records_put(api, path, id, editor, true)?)
+    let before = scheduled_records_pinged(api, owner, name).len()
+    let lever = fragment.e2e.lanes.computers.cron_now(api, name)?
+    e2e.sleep(os.secs(3))
+    s.ok(
+        "paused by an editor (a viewer may not), it names no next time, and fires nothing",
+        by_viewer.status == 403 && p.status == 200 && js.at(js.at(p.body, "schedule"), "paused") == js.yes(true) && js.at(p.body, "schedule").get_view("nextAt").is_none() && p2.body == p.body && js.at(lever.body, "records") == js.of(0i64) && scheduled_records_pinged(api, owner, name).len() == before,
+        js.obj([("viewer", js.of(by_viewer.body)), ("paused", js.of(p.body)), ("lever", js.of(lever.body))]),
+    )
+    let resumed = scheduled_records_put(api, path, id, editor, false)?
+    let lever = fragment.e2e.lanes.computers.cron_now(api, name)?
+    let fired = s.eventually(long, { => scheduled_records_pinged(api, owner, name).len() == before + 1 })
+    s.ok("resumed, it fires again", js.at(js.at(resumed.body, "schedule"), "paused") == js.yes(false) && js.at(lever.body, "records") == js.of(1i64) && fired, js.obj([("resumed", js.of(resumed.body)), ("lever", js.of(lever.body))]))
+
+    // FIN-1081: edit a schedule's cron and record in place; subsequent fire appends the updated body under the same id
+    let edited_water = js.obj([("source", js.text("schedule")), ("payload", js.text("water the herbs"))])
+    let empty_edit = api.signed(editor, "PUT", "$path/$id", .Some(js.obj([])))?
+    let viewer_edit = api.signed(viewer, "PUT", "$path/$id", .Some(js.obj([("record", js.of(edited_water))])))?
+    let bad_cron_edit = api.signed(editor, "PUT", "$path/$id", .Some(js.obj([("cron", js.text("*/5 * * * *"))])))?
+    let edited = api.signed(editor, "PUT", "$path/$id", .Some(js.obj([("cron", js.text("0 12 1 1 *")), ("record", js.of(edited_water))])))?
+    let before = scheduled_records_pinged(api, owner, name).len()
+    let lever = fragment.e2e.lanes.computers.cron_now(api, name)?
+    let fired = s.eventually(long, { => scheduled_records_pinged(api, owner, name).len() == before + 1 })
+    let after_edit = scheduled_records_pinged(api, owner, name)
+    s.ok(
+        "an editor edits a schedule in place (empty/bad-cron 400, viewer 403), and its next fire appends the updated record with the same schedule id",
+        empty_edit.status == 400
+            && viewer_edit.status == 403
+            && bad_cron_edit.status == 400
+            && edited.status == 200
+            && js.at(js.at(edited.body, "schedule"), "id") == js.of(id)
+            && js.at(js.at(edited.body, "schedule"), "cron") == js.text("0 12 1 1 *")
+            && js.at(js.at(edited.body, "schedule"), "record") == js.of(edited_water)
+            && js.at(lever.body, "records") == js.of(1i64)
+            && fired
+            && (seq.last(after_edit) is .Some(x) && js.at(x, "body") == js.of(edited_water) && js.at(x, "schedule") == js.of(id)),
+        js.obj([
+            ("empty", js.of(empty_edit.status)),
+            ("viewer", js.of(viewer_edit.status)),
+            ("bad_cron", js.of(bad_cron_edit.status)),
+            ("edited", js.of(edited.body)),
+            ("last", js.of(seq.last(after_edit))),
+        ]),
+    )
+    let (by_viewer, rm, gone) = (api.signed(viewer, "DELETE", "$path/$id", .None)?, api.signed(editor, "DELETE", "$path/$id", .None)?, api.signed(editor, "DELETE", "$path/$id", .None)?)
+    let before = scheduled_records_pinged(api, owner, name).len()
+    let lever = fragment.e2e.lanes.computers.cron_now(api, name)?
+    e2e.sleep(os.secs(3))
+    s.ok(
+        "removed by an editor (a viewer may not), it fires no more; removed again, 404",
+        by_viewer.status == 403 && rm.status == 200 && js.at(rm.body, "removed") == js.of(id) && gone.status == 404 && js.at(lever.body, "records") == js.of(0i64) && scheduled_records_pinged(api, owner, name).len() == before && scheduled_records_list(api, owner, path).is_empty(),
+        js.obj([("viewer", js.of(by_viewer.body)), ("removed", js.of(rm.body)), ("again", js.of(gone.status))]),
+    )
+
+    // whose ask it is (FIN-720): its maker's, checked again at each fire
+    let theirs = js.obj([("source", js.text("schedule")), ("payload", js.text("the editor's"))])
+    let r = scheduled_records_add(api, path, editor, "0 0 1 1 *", "pings", theirs.clone())?
+    let sid = (js.at(js.at(r.body, "schedule"), "id").as_i64() ?? 0)
+    let before = scheduled_records_pinged(api, owner, name).len()
+    fragment.e2e.lanes.computers.cron_now(api, name)?
+    let fired = s.eventually(long, { => scheduled_records_pinged(api, owner, name).len() == before + 1 })
+    let rec = (seq.last(scheduled_records_pinged(api, owner, name)) ?? std.json.Value.Null)
+    s.ok(
+        "a schedule is its maker's ask: due, its record is the fragment's, written for them (its asker)",
+        r.status == 200 && fired && js.at(rec, "principal") == js.of(own) && js.at(rec, "author") == js.text("platform") && js.at(rec, "asker") == js.of(editor_id) && js.at(rec, "body") == js.of(theirs),
+        rec,
+    )
+    let before = scheduled_records_pinged(api, owner, name).len()
+    let (by_owner, by_viewer) = (scheduled_records_fire(api, path, sid, owner)?, scheduled_records_fire(api, path, sid, viewer)?)
+    let unasked = scheduled_records_pinged(api, owner, name).len()
+    let by_asker = scheduled_records_fire(api, path, sid, editor)?
+    let rec = (seq.last(scheduled_records_pinged(api, owner, name)) ?? std.json.Value.Null)
+    s.ok(
+        "a schedule fires early only for its asker: the owner, who did not ask for it, is refused even forced (403), a viewer too, and nothing is appended; its asker fires it, written for them",
+        by_owner.status == 403
+            && by_owner.message().contains("only for whoever asked for it")
+            && by_viewer.status == 403
+            && unasked == before
+            && by_asker.status == 200
+            && js.at(by_asker.body, "fired") == js.yes(true)
+            && scheduled_records_pinged(api, owner, name).len() == before + 1
+            && js.at(rec, "asker") == js.of(editor_id)
+            && js.at(rec, "schedule") == js.of(sid)
+            && js.at(rec, "body") == js.of(theirs),
+        js.obj([
+            ("owner", js.of(by_owner.body)),
+            ("viewer", js.of(by_viewer.body)),
+            ("asker", js.of(by_asker.body)),
+            ("record", js.of(rec)),
+        ]),
+    )
+    // one kept from before askers (its asker unset) is its maker's all the same
+    let legacy = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("legacy-schedule")), ("schedule", js.of(sid))])))?
+    let before = scheduled_records_pinged(api, owner, name).len()
+    fragment.e2e.lanes.computers.cron_now(api, name)?
+    let fired = s.eventually(long, { => scheduled_records_pinged(api, owner, name).len() == before + 1 })
+    let rec = (seq.last(scheduled_records_pinged(api, owner, name)) ?? std.json.Value.Null)
+    s.ok(
+        "one kept from before askers is its maker's ask: it fires written for them",
+        js.at(legacy.body, "schedules") == js.of(1i64) && fired && js.at(rec, "author") == js.text("platform") && js.at(rec, "asker") == js.of(editor_id) && js.at(rec, "body") == js.of(theirs),
+        js.obj([("lever", js.of(legacy.body)), ("record", js.of(rec))]),
+    )
+    let out = api.signed(owner, "DELETE", "/api/f/$name/members/$editor_id", .None)?
+    let before = scheduled_records_pinged(api, owner, name).len()
+    let lever = fragment.e2e.lanes.computers.cron_now(api, name)?
+    e2e.sleep(os.secs(3))
+    let unfired = (seq.reversed(events(api, owner, name)).find({ e => js.at(e, "kind") == js.text("schedule.unfired") }) ?? std.json.Value.Null)
+    s.ok(
+        "its maker gone from the fragment, it fires no more for them (one from before askers too), saying why; it is kept, for its owner to remove",
+        out.status == 200 && scheduled_records_pinged(api, owner, name).len() == before && js.at(js.at(unfired, "data"), "schedule") == js.of(sid) && std.json.encode(unfired).contains("no longer in this fragment") && scheduled_records_list(api, owner, path).any({ x => js.at(x, "id") == js.of(sid) }),
+        js.obj([
+            ("removed", js.of(out.status)),
+            ("lever", js.of(lever.body)),
+            ("pinged", js.of(scheduled_records_pinged(api, owner, name).len() - before)),
+            ("event", js.of(unfired)),
+        ]),
+    )
+    // the owner's identical one is theirs: it fires, for them
+    let mine = scheduled_records_add(api, path, owner, "0 0 1 1 *", "pings", theirs.clone())?
+    let oid = (js.at(js.at(mine.body, "schedule"), "id").as_i64() ?? 0)
+    fragment.e2e.lanes.computers.cron_now(api, name)?
+    let fired = s.eventually(long, { => scheduled_records_pinged(api, owner, name).len() == before + 1 })
+    let rec = (seq.last(scheduled_records_pinged(api, owner, name)) ?? std.json.Value.Null)
+    s.ok(
+        "its owner's identical one, added after its maker left, is theirs and not a replay of the departed maker's: it fires, for them",
+        mine.status == 200 && js.at(mine.body, "replayed") == js.yes(false) && oid != sid && fired && js.at(rec, "asker") == js.of(own_owner) && scheduled_records_list(api, owner, path).len() == 2,
+        js.obj([("added", js.of(mine.body)), ("record", js.of(rec))]),
+    )
+    api.share(name, editor.pubkey_hex(), "editor")?
+    fragment.e2e.lanes.computers.cron_now(api, name)?
+    let back = s.eventually(long, { => scheduled_records_pinged(api, owner, name).len() == before + 3 })
+    let gone = seq.map([sid, oid], { id => ((try api.signed(owner, "DELETE", "$path/$id", .None)).map({ move r => r.status }).ok() ?? 0) })
+    s.ok("back in, the maker's fires for them again, beside the owner's; its owner removes both", back && gone == [200, 200] && scheduled_records_list(api, owner, path).is_empty(), js.obj([("removed", js.of(gone))]))
+
+    // FIN-1277: its asker's role is `permit::decide`'s, as if they asked
+    // now: a person's agent, an editor here on its own, then beside its
+    // person (in after it), asks for one as itself; held below the
+    // channel's post role, it fires no more for it, saying why; let go, it
+    // fires again
+    let dana = api.person()?
+    let (helper, helper_id) = api.own_agent(dana)?
+    let r = api.share(name, helper_id, "editor")?
+    if !(r.status == 200) { fail base.oops("the agent an editor here: $r") }
+    let r = api.share(name, dana.pubkey_hex(), "editor")?
+    if !(r.status == 200) { fail base.oops("its person an editor beside it: $r") }
+    let its = js.obj([("source", js.text("schedule")), ("payload", js.text("the agent's"))])
+    let made = scheduled_records_add(api, path, helper, "0 0 1 1 *", "pings", its.clone())?
+    let aid = (js.at(js.at(made.body, "schedule"), "id").as_i64() ?? 0)
+    let before = scheduled_records_pinged(api, owner, name).len()
+    fragment.e2e.lanes.computers.cron_now(api, name)?
+    let fired = s.eventually(long, { => scheduled_records_pinged(api, owner, name).len() == before + 1 })
+    let rec = (seq.last(scheduled_records_pinged(api, owner, name)) ?? std.json.Value.Null)
+    s.ok(
+        "an agent's schedule, asked as itself beside its person, fires written for it",
+        made.status == 200 && fired && js.at(rec, "asker") == js.of(helper_id) && js.at(rec, "schedule") == js.of(aid),
+        js.obj([("added", js.of(made.body)), ("record", js.of(rec))]),
+    )
+    let held = scheduled_records_hold(api, dana, helper_id, js.text("viewer"))?
+    let before = scheduled_records_pinged(api, owner, name).len()
+    let lever = fragment.e2e.lanes.computers.cron_now(api, name)?
+    e2e.sleep(os.secs(3))
+    let unfired = (seq.reversed(events(api, owner, name)).find({ e => js.at(e, "kind") == js.text("schedule.unfired") && js.at(js.at(e, "data"), "schedule") == js.of(aid) }) ?? std.json.Value.Null)
+    s.ok(
+        "held at viewer by its person, below the channel's post role, it fires no more for it, saying why, as its own request would be refused",
+        held.status == 200 && js.at(lever.body, "records") == js.of(1i64) && scheduled_records_pinged(api, owner, name).len() == before && std.json.encode(unfired).contains("needs the editor role"),
+        js.obj([
+            ("held", js.of(held.body)),
+            ("lever", js.of(lever.body)),
+            ("pinged", js.of(scheduled_records_pinged(api, owner, name).len() - before)),
+            ("event", js.of(unfired)),
+        ]),
+    )
+    let freed = scheduled_records_hold(api, dana, helper_id, std.json.Value.Null)?
+    fragment.e2e.lanes.computers.cron_now(api, name)?
+    let again = s.eventually(long, { => scheduled_records_pinged(api, owner, name).len() == before + 1 })
+    let gone = api.signed(owner, "DELETE", "$path/$aid", .None)?
+    s.ok("let go, it fires again; its owner removes it", freed.status == 200 && again && gone.status == 200 && scheduled_records_list(api, owner, path).is_empty(), js.obj([("freed", js.of(freed.body)), ("removed", js.of(gone.status))]))
+
+    // at most 32 a fragment; the same one again at the bound is still that one
+    let filled: Vec<i64> = seq.filter_map([n for n in 1..=fragment.proto.limits.RECORD_SCHEDULES_MAX], { n => (try scheduled_records_add(api, path, editor, "0 0 1 1 *", "pings", js.obj([("n", js.of(n))]))).ok().and_then({ move r => js.at(js.at(r.body, "schedule"), "id").as_i64() }) })
+    let (over, still) = (scheduled_records_add(api, path, editor, "0 0 1 1 *", "pings", js.obj([("n", js.of(0i64))]))?, scheduled_records_add(api, path, editor, "0 0 1 1 *", "pings", js.obj([("n", js.of(1i64))]))?)
+    s.ok(
+        "a fragment keeps at most 32 scheduled records: the next is refused, saying so, and the same one again is still that one",
+        filled.len() == fragment.proto.limits.RECORD_SCHEDULES_MAX && over.status == 400 && over.message().contains("the most it may") && js.at(still.body, "replayed") == js.yes(true),
+        js.obj([("over", js.of(over.body)), ("filled", js.of(filled.len()))]),
+    )
+
+}
+
+priv fn now_ms() -> i64 needs { e2e.All } {
+    e2e.millis(e2e.wall()).to_i64()
+}
+
+priv fn fails_after_append_counts(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, failing: str) -> (u64, u64, u64) needs { e2e.All } {
+    (records(api, owner, failing, "alarms").len(), runs(api, owner, failing, "&op=tick").len(), runs(api, owner, failing, "&op=boom").len())
+}
+
+priv fn fails_after_append_seq_of(h: Hit) -> Option<i64> {
+    js.at(js.at(h.body, "record"), "seq").as_i64()
+}
+
+/// The trigger steps and outbox writes the test fleet fails after a
+/// record's append, on `fails`, whose alarms go to `hook`.
+priv fn fails_after_append(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, failing: str, hook: Upstream) needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "POST", "/api/f/$failing/subscriptions", .Some(js.obj([("channel", js.text("alarms")), ("url", js.of(hook.url("/data")))])))?
+    s.ok("(the owner subscribes to alarms)", r.status == 200, r)
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(failing)), ("op", js.text("fail-triggers")), ("times", js.of(1i64))])))?
+    s.ok("(the test fleet fails the fragment's next trigger step before its last run)", r.status == 200, r)
+    let r = api.op(owner, failing, "raise", "once", js.obj([]))?
+    let after = fails_after_append_counts(api, owner, failing)
+    s.ok(
+        "a trigger step that fails after the append fails the call: the record stands, its first run started, its last not",
+        r.status >= 500 && after == (1, 1, 0),
+        "$r; records, tick runs, boom runs: ${e2e.debug(after)}",
+    )
+    let delivered = s.eventually(os.secs(10), { => !hook.hits("/data").is_empty() })
+    s.ok("the record's delivery was written before its triggers: it goes out all the same", delivered, hook.hits("/data").len())
+    let r = api.op(owner, failing, "raise", "once", js.obj([]))?
+    let after = fails_after_append_counts(api, owner, failing)
+    s.ok(
+        "the same call again starts the run that did not start, and nothing twice",
+        r.status == 200 && js.at(r.body, "replayed") == js.yes(true) && after == (1, 1, 1),
+        "$r; records, tick runs, boom runs: ${e2e.debug(after)}",
+    )
+
+    // an outbox write that fails after its record's append: the call fails
+    // visibly and nothing is sent; the same call again writes the record's
+    // deliveries (the record was never marked outboxed), and sends it once
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(failing)), ("op", js.text("fail-outbox")), ("times", js.of(1i64))])))?
+    s.ok("(the test fleet fails the fragment's next outbox write)", r.status == 200, r)
+    let sent_before = hook.hits("/data").len()
+    let r = api.op(owner, failing, "raise", "outbox", js.obj([]))?
+    let appended = records(api, owner, failing, "alarms").len()
+    s.ok(
+        "an outbox write that fails after the append fails the call, and the record stands",
+        r.status >= 500 && appended == 2,
+        "$r; records: $appended",
+    )
+    let r = api.op(owner, failing, "raise", "outbox", js.obj([]))?
+    let delivered = s.eventually(os.secs(10), { => hook.hits("/data").len() > sent_before })
+    s.ok(
+        "a retry writes the record's delivery (it was never marked outboxed) and sends it once",
+        r.status == 200 && delivered && records(api, owner, failing, "alarms").len() == 2,
+        "$r; deliveries since: ${hook.hits("/data").len() - sent_before}",
+    )
+    // a third call, then a sentinel record through the same subscription:
+    // once the sentinel's delivery is in, one the third call wrote would be
+    let r = api.op(owner, failing, "raise", "outbox", js.obj([]))?
+    api.op(owner, failing, "raise", "sentinel", js.obj([]))?
+    let (retried, last) = (appended.to_i64(), records(api, owner, failing, "alarms").len().to_i64())
+    let sentinel = s.eventually(os.secs(10), { => hook.hits("/data").any({ h => fails_after_append_seq_of(h) == .Some(last) }) })
+    let sent = hook.hits("/data").filter({ h => fails_after_append_seq_of(h) == .Some(retried) }).len()
+    s.ok(
+        "and a third call writes nothing again",
+        r.status == 200 && last == retried + 1 && sentinel && sent == 1 && hook.hits("/data").len() == sent_before + 2,
+        "$r; the retried record was delivered $sent times; deliveries since: ${hook.hits("/data").len() - sent_before}",
+    )
+}
+
+priv const TRIGGERS_HOOK: str = "e2e0c0ffee5ec4e7a9f0b1c2d3e4f5061728394a5b6c7d8e9f001122334455"
+
+priv fn triggers_of(pings: Vec<std.json.Value>, status: str) -> u64 {
+    pings.filter({ r => js.at(r, "status") == js.of(status) }).len()
+}
+
+// held runs pause an operation's triggers at the count, not one
+// before; calls still work
+priv fn triggers_held(s: fragment.e2e.Suite, long: u64, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, n: u64) -> bool needs { e2e.All } {
+    s.eventually(long, { => runs(api, owner, name, "&op=boom&status=held").len() == n })
+}
+
+priv fn triggers_paused_ops(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/f/$name/runs", .None)).map({ move r => js.at(r.body, "paused").clone() }).ok() ?? std.json.Value.Null)
+}
+
+priv fn triggers_ticked_paths(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    ((try api.op(owner, name, "ticks", "q", js.obj([])))
+        .map({ move r => js.items(js.at(r.body, "result")).filter({ t => js.at(t, "ref") == js.text("main") }).map({ t => js.at(t, "paths").clone() }) }).ok() ?? std.Default.default())
+}
+
+priv fn triggers_ticks(api: fragment.e2e.api.Api, cron: Cron) -> Vec<std.json.Value> needs { e2e.All } {
+    runs(api, cron.owner, cron.name, "&op=tick")
+}
+
+pub fn triggers(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, cron: Option<Result<Option<Cron>, str>>) needs { e2e.All } fails { base.Oops } {
+    if !s.section("triggers", TRIGGERS_NEEDS) {
+        return
+    }
+    let cron = match cron {
+        .Some(.Ok(.Some(cron))) => cron,
+        .Some(.Err(why)) => fail base.oops("the cron fragment was not deployed: $why"),
+        .Some(.Ok(.None)) | .None => fail base.oops("the cron fragment is deployed whenever the triggers section runs, and was not"),
+    }
+    let owner = api.person()?
+    let (name, c) = jobs_fragment(s, api, owner, "triggers", { _ =>  })?
+    let token = "${(js.at(c, "inboxToken").as_str() ?? "")}"
+    let long = os.secs(40)
+    let own = "${(js.at(api.status(owner, name)?.body, "npub").as_str() ?? "")}"
+
+    let r = api.signed(owner, "GET", "/api/f/$name/triggers", .None)?
+    let list = (js.items(js.at(r.body, "triggers")))
+    let r_cron = api.signed(cron.owner, "GET", "/api/f/${cron.name}/triggers", .None)?
+    let next_at = js.at(js.nth(js.at(r_cron.body, "triggers"), 0), "nextAt").as_i64()
+    s.ok(
+        "the triggers list names each one, a cron trigger with its next time (on a minute)",
+        list.len() == 4 && js.of(list[0]) == js.obj([("channel", js.text("inbox")), ("run", js.text("ingest")), ("paused", js.yes(false))]) && (next_at is .Some(at) && at % 60_000 == 0),
+        "$r $r_cron",
+    )
+
+    // the inbox: a delivery is a record, and its trigger runs with it
+    let r = inbox(api, name, token, js.obj([("source", js.text("github")), ("payload", js.obj([("items", js.list([js.text("from the inbox")]))]))]), .None)?
+    let first = (js.nth(js.at(r.body, "runs"), 0).as_i64() ?? 0)
+    s.ok("an inbox post answers its record and the runs it started", r.status == 200 && js.at(r.body, "seq") == js.of(1i64) && first > 0, r)
+    let done = settle(api, owner, name, first, ["succeeded", "held"], long)
+    s.ok("the inbox's job runs as the fragment itself", js.at(done, "status") == js.text("succeeded") && js.at(done, "via") == js.text("channel") && js.at(done, "principal") == js.of(own), done)
+    let items = api.op(owner, name, "items", "q", js.obj([]))?
+    s.ok("and saved what was delivered", js.at(items.body, "result") == js.list([js.obj([("text", js.text("from the inbox")), ("source", js.text("github"))])]), items)
+    // its token posts, and asks nothing of what runs here: the quiet
+    // question is a door's of its own connector (Codex's check of 5038d9523)
+    let asked = api.call(fragment.e2e.api.Call { method: "POST", url: "${api.base}/api/f/$name/inbox/quiet", body: .Some(b"{}".clone()), content_type: .Some("application/json"), extra: [("x-fragment-inbox-token", token.clone())], ..fragment.e2e.api.Call.default() })?
+    s.ok("an inbox's token asks nothing of what runs there (its quiet question is a door's)", asked.status == 404 && asked.body.get_view("busy").is_none(), asked)
+    let recs = records(api, owner, name, "inbox")
+    s.ok("the inbox channel keeps the delivery", recs.len() == 1 && js.at(js.at(recs[0], "body"), "source") == js.text("github") && js.at(recs[0], "principal") == js.text("inbox"), js.of(recs))
+    let r = api.call(fragment.e2e.api.Call {
+        method: "POST",
+        url: "${api.base}/api/f/$name/inbox?t=$token",
+        body: .Some(b"plain text".clone()),
+        content_type: .Some("text/plain"),
+        ..fragment.e2e.api.Call.default()
+    })?
+    s.ok("the token may come as ?t=, and a body that is not JSON is text", r.status == 200, r)
+    let r = inbox(api, name, "wrong", js.obj([("payload", js.of(1i64))]), .None)?
+    s.ok("a bad inbox token is 403", r.status == 403, r)
+    // a delivery says how deep in a chain it already is: one at the hop
+    // budget runs, one a hop past it is blocked
+    let depth = fragment.proto.limits.HOP_DEPTH_MAX
+    let r = inbox(api, name, token, js.obj([("payload", js.obj([("items", js.list([js.text("at the budget")]))]))]), .Some(depth))?
+    let at_budget = settle(api, owner, name, (js.nth(js.at(r.body, "runs"), 0).as_i64() ?? 0), ["succeeded", "held", "blocked"], long)
+    let r = inbox(api, name, token, js.obj([("payload", js.obj([("items", js.list([js.text("past it")]))]))]), .Some(depth + 1))?
+    let past = settle(api, owner, name, (js.nth(js.at(r.body, "runs"), 0).as_i64() ?? 0), ["succeeded", "held", "blocked"], long)
+    s.ok(
+        "a delivery at the hop budget runs; one a hop past it is blocked",
+        js.at(at_budget, "status") == js.text("succeeded") && js.at(at_budget, "depth") == js.of(depth) && js.at(past, "status") == js.text("blocked") && js.at(past, "depth") == js.of(depth + 1),
+        "${std.json.encode(at_budget)} ${std.json.encode(past)}",
+    )
+
+    // a channel trigger that feeds itself runs out the hop budget, the
+    // ceiling for every chain (files and jobs count the same hops)
+    api.op(owner, name, "ping", "loop", js.obj([]))?
+    let looped = s.eventually(long, { => runs(api, owner, name, "&op=ping").any({ r => js.at(r, "status") == js.text("blocked") }) })
+    // the blocked one past the budget is recorded while the last may still be finishing
+    s.eventually(long, { => !runs(api, owner, name, "&op=ping").any({ r => js.at(r, "status") == js.text("running") || js.at(r, "status") == js.text("queued") }) })
+    let pings = runs(api, owner, name, "&op=ping")
+    s.ok(
+        "a trigger loop runs to the hop budget, then is blocked",
+        looped
+            && pings.filter({ r => js.at(r, "status") == js.text("succeeded") }).len() == depth.to_u64()
+            && js.at(pings[0], "depth") == js.of(depth + 1)
+            && js.at(pings[1], "depth") == js.of(depth)
+            && js.at(pings[1], "status") == js.text("succeeded"),
+        js.list(pings.map({ r => js.list([js.at(r, "depth").clone(), js.at(r, "status").clone()]) })),
+    )
+    s.ok("the event log says a loop was stopped", events(api, owner, name).any({ e => js.at(e, "kind") == js.text("cycle.detected") }), "no cycle.detected")
+    // a page's counts are every run's, of its op's alone when it names one:
+    // the SimpleX move's way back counts its connector's unfinished intake
+    // so, however many newer runs are past its page (Codex's round on #1541)
+    let page = api.signed(owner, "GET", "/api/f/$name/runs?op=ping&limit=1", .None)?
+    s.ok(
+        "a page of one run counts every run of its op by status, and its op's alone",
+        js.array(js.at(page.body, "runs")).map({ move x => x.len() }) == .Some(1) && js.at(page.body, "counts") == js.obj([("blocked", js.of(triggers_of(pings, "blocked"))), ("succeeded", js.of(triggers_of(pings, "succeeded")))]) && triggers_of(pings, "succeeded") > 1,
+        js.obj([("counts", js.of(js.at(page.body, "counts"))), ("pings", js.of(pings.len()))]),
+    )
+
+    for i in 0..fragment.proto.limits.AUTO_PAUSE_HELD - 1 {
+        api.op(owner, name, "raise", "r$i", js.obj([]))?
+    }
+    let below = triggers_held(s, long, api, owner, name, fragment.proto.limits.AUTO_PAUSE_HELD - 1) && js.of(triggers_paused_ops(api, owner, name)) == js.list([])
+    api.op(owner, name, "raise", "r${fragment.proto.limits.AUTO_PAUSE_HELD - 1}", js.obj([]))?
+    let paused = triggers_held(s, long, api, owner, name, fragment.proto.limits.AUTO_PAUSE_HELD)
+    let r = api.signed(owner, "GET", "/api/f/$name/runs", .None)?
+    s.ok(
+        "held runs auto-pause the operation at the count, not one before",
+        below && paused && js.at(r.body, "paused") == js.list([js.text("boom")]) && js.at(js.at(r.body, "counts"), "held").as_u64() >= .Some(fragment.proto.limits.AUTO_PAUSE_HELD),
+        r,
+    )
+    s.ok("the event log says why", events(api, owner, name).any({ e => js.at(e, "kind") == js.text("op.auto-paused") }), "no op.auto-paused")
+    api.op(owner, name, "raise", "past-the-count", js.obj([]))?
+    let blocked = runs(api, owner, name, "&op=boom")
+    s.ok("a paused operation's trigger records a blocked run", js.at(blocked[0], "status") == js.text("blocked"), js.of(blocked[0]))
+    let r = api.op(owner, name, "boom", "manual", js.obj([]))?
+    s.ok("a paused operation can still be called", r.status == 200 && js.at(js.at(r.body, "result"), "status") == js.text("queued"), r)
+    let r = api.signed(owner, "POST", "/api/f/$name/pause", .Some(js.obj([("op", js.text("boom")), ("paused", js.yes(false))])))?
+    s.ok("unpausing starts triggered runs again", r.status == 200 && js.at(r.body, "paused") == js.yes(false), r)
+    let r = api.signed(owner, "POST", "/api/f/$name/pause", .Some(js.obj([("op", js.text("nope")), ("paused", js.yes(true))])))?
+    s.ok("pausing an unknown operation is 404", r.status == 404, r)
+
+    // a move of main that touches a matching file
+    s.commit(c, [("notes/today.md", .Some(b"# today")), ("other.txt", .Some(b"x"))])?
+    let filed = s.eventually(long, { => runs(api, owner, name, "&op=tick").any({ r => js.at(r, "via") == js.text("files") && js.at(r, "status") == js.text("succeeded") }) })
+    s.ok("a file trigger runs with the matching paths", filed && triggers_ticked_paths(api, owner, name) == [js.list([js.text("notes/today.md")])], js.of(triggers_ticked_paths(api, owner, name)))
+    // a move that touches no matching file, then a sentinel move that does:
+    // moves are read in order, so once the sentinel's run has ticked the
+    // first move's would have too
+    s.commit(c, [("other.txt", .Some(b"y"))])?
+    s.commit(c, [("notes/sentinel.md", .Some(b"# sentinel"))])?
+    let sentinel = s.eventually(long, { => triggers_ticked_paths(api, owner, name).contains(js.list([js.text("notes/sentinel.md")])) })
+    let filed = runs(api, owner, name, "&op=tick").filter({ r => js.at(r, "via") == js.text("files") }).len()
+    s.ok(
+        "a move that touches no matching file starts nothing",
+        sentinel && filed == 2 && triggers_ticked_paths(api, owner, name) == [js.list([js.text("notes/today.md")]), js.list([js.text("notes/sentinel.md")])],
+        "$filed runs from files, ticked ${std.json.encode(js.of(triggers_ticked_paths(api, owner, name)))}",
+    )
+
+    // a trigger step that fails after its record is appended (here after
+    // its first run started, before its last): the call fails visibly, the
+    // record's delivery goes out, and the same call again starts the rest
+    let (fails, _) = jobs_fragment(s, api, owner, "trigfail", { m =>
+        js.put(mut m, "triggers", js.list([js.obj([("channel", js.text("alarms")), ("run", js.text("tick"))]), js.obj([("channel", js.text("alarms")), ("run", js.text("boom"))])]))
+    })?
+    let hook = Upstream.start()?
+    let told = e2e.beside<Result<(), base.Oops>>({ => hook.serves() }, { => hook.stop() }, { => try fails_after_append(mut s, api, owner, fails, hook) })
+    hook.free()
+    told?
+
+    // the rate ceiling: an operation's triggers start runs up to their
+    // hourly count, and the next one is blocked
+    let (busy, busy_c) = jobs_fragment(s, api, owner, "ceiling", { mut m => js.put(mut m, "triggers", js.list([js.obj([("channel", js.text("alarms")), ("run", js.text("tick"))])])) })?
+    for i in 0..=fragment.proto.limits.TRIGGERED_RUNS_PER_HOUR {
+        api.op(owner, busy, "raise", "b$i", js.obj([]))?
+    }
+    let ticks = runs(api, owner, busy, "&op=tick")
+    let r = api.signed(owner, "GET", "/api/f/$busy/runs?limit=1", .None)?
+    s.ok(
+        "the triggered run one past the hourly count is blocked and pauses the operation; the last within it ran",
+        ticks.len() == fragment.proto.limits.TRIGGERED_RUNS_PER_HOUR + 1 && js.at(ticks[0], "status") == js.text("blocked") && js.at(ticks[1], "status") != js.text("blocked") && js.at(r.body, "paused") == js.list([js.text("tick")]),
+        r,
+    )
+    let r = api.signed(owner, "GET", "/api/f/$busy/triggers", .None)?
+    s.ok("the triggers list shows the pause on the trigger", js.at(r.body, "paused") == js.list([js.text("tick")]) && js.at(js.nth(js.at(r.body, "triggers"), 0), "paused") == js.yes(true), r)
+
+    // a connector's own code is no loop: its inbox's deliveries past the
+    // hourly count each start a run, and its relay is never paused (the
+    // SimpleX door spike: a busy hour paused `intake`, and the connector
+    // said nothing until its owner unpaused it). Telegram's, its updates
+    // none of a paired account's, so each run only looks and ends.
+    let telegram = s.named(api, owner, "tgpace")?
+    let made = api.create_with(owner, js.obj([("name", js.of(telegram)), ("template", js.text("telegram"))]))?
+    if !(made.status == 200) { fail base.oops("making a Telegram connector: $made") }
+    s.owned(made.body, owner)?
+    let r = api.signed(owner, "PUT", "/api/f/$telegram/secrets/TELEGRAM_WEBHOOK_SECRET", .Some(js.obj([("value", js.of(TRIGGERS_HOOK)), ("hosts", js.list([js.text("api.telegram.org")]))])))?
+    if !(r.status == 200) { fail base.oops("its webhook's secret: $r") }
+    let taken = 0u64
+    for update in 0..=fragment.proto.limits.TRIGGERED_RUNS_PER_HOUR {
+        let body = std.bytes.of_str("${std.json.encode(js.obj([("update_id", js.of(update))]))}")
+        let extra: Vec<(str, str)> = [("x-telegram-bot-api-secret-token", "${TRIGGERS_HOOK}")]
+        let r = api.call(fragment.e2e.api.Call { method: "POST", url: "${api.base}/api/f/$telegram/inbox", body: .Some(body.clone()), content_type: .Some("application/json"), extra, ..fragment.e2e.api.Call.default() })?
+        if r.status == 200 { taken += 1 }
+    }
+    let intakes = runs(api, owner, telegram, "&op=intake")
+    let r = api.signed(owner, "GET", "/api/f/$telegram/runs?limit=1", .None)?
+    s.ok(
+        "a connector's triggers past the hourly count each start a run, and its relay is never paused",
+        taken == fragment.proto.limits.TRIGGERED_RUNS_PER_HOUR + 1 && intakes.len() == fragment.proto.limits.TRIGGERED_RUNS_PER_HOUR + 1 && intakes.all({ r => js.at(r, "status") != js.text("blocked") }) && js.at(r.body, "paused") == js.list([]),
+        js.obj([
+            ("taken", js.of(taken)),
+            ("runs", js.of(intakes.len())),
+            ("blocked", js.of(intakes.filter({ r => js.at(r, "status") == js.text("blocked") }).len())),
+            ("paused", js.of(js.at(r.body, "paused"))),
+        ]),
+    )
+
+    // a live commit with no app says nothing about the next code: the
+    // pause outlasts it, and the next good deploy comes back paused
+    s.commit(busy_c, [("app.mjs", .None)])?
+    s.deploy(busy_c)?
+    let r = api.status(owner, busy)?
+    s.ok("(a live commit without app.mjs installs no app)", js.at(js.at(r.body, "code"), "sha").is_null(), r)
+    let r = api.signed(owner, "GET", "/api/f/$busy/runs?limit=1", .None)?
+    s.ok("an operation stays paused while live has no app", js.at(r.body, "paused") == js.list([js.text("tick")]), r)
+    let same: std.json.Value = js.parse_bytes(JOBS_JSON) catch { e => fail base.oops("$e") }
+    js.put(mut same, "triggers", js.list([js.obj([("channel", js.text("alarms")), ("run", js.text("tick"))])]))
+    fragment.e2e.lanes.app.ship(s, busy_c, JOBS_APP, std.bytes.of_str("${std.json.encode(same)}"))?
+    let r = api.signed(owner, "GET", "/api/f/$busy/triggers", .None)?
+    s.ok("and the app deployed again comes back paused", js.at(r.body, "paused") == js.list([js.text("tick")]) && js.at(js.nth(js.at(r.body, "triggers"), 0), "paused") == js.yes(true), r)
+
+    // an operation the installed code no longer has loses its pause; one
+    // of that name later starts clean
+    let without: std.json.Value = js.parse_bytes(JOBS_JSON) catch { e => fail base.oops("$e") }
+    e2e.hold(js.at(without, "operations").is_object(), "operations")?
+    js.within(mut without, "operations", { mut operations =>
+        let _ = js.drop(mut operations, "tick")
+    })
+    js.put(mut without, "triggers", js.list([]))
+    fragment.e2e.lanes.app.ship(s, busy_c, JOBS_APP, std.bytes.of_str("${std.json.encode(without)}"))?
+    let r = api.signed(owner, "GET", "/api/f/$busy/runs?limit=1", .None)?
+    s.ok("an operation removed at install is no longer paused", r.status == 200 && js.at(r.body, "paused") == js.list([]), r)
+    let again: std.json.Value = js.parse_bytes(JOBS_JSON) catch { e => fail base.oops("$e") }
+    js.put(mut again, "triggers", js.list([js.obj([("channel", js.text("alarms")), ("run", js.text("tick"))])]))
+    fragment.e2e.lanes.app.ship(s, busy_c, JOBS_APP, std.bytes.of_str("${std.json.encode(again)}"))?
+    let r = api.signed(owner, "GET", "/api/f/$busy/triggers", .None)?
+    s.ok("and put back, it starts unpaused", js.at(r.body, "paused") == js.list([]) && js.at(js.nth(js.at(r.body, "triggers"), 0), "paused") == js.yes(false), r)
+
+    // the inbox cap: records whose runs have not succeeded
+    let full = s.named(api, owner, "inboxcap")?
+    let c2 = s.create(api, owner, full)?
+    fragment.e2e.lanes.app.ship(s, c2, JOBS_APP, JOBS_JSON)?
+    api.signed(owner, "POST", "/api/f/$full/pause", .Some(js.obj([("op", js.text("ingest")), ("paused", js.yes(true))])))?
+    let token2 = "${(js.at(c2, "inboxToken").as_str() ?? "")}"
+    let refused_at: Option<(u64, fragment.e2e.api.Reply)> = .None
+    for i in 0..=fragment.proto.limits.INBOX_PENDING_MAX {
+        let r = inbox(api, full, token2, js.obj([("payload", js.of(i))]), .None)?
+        if r.status != 200 {
+            refused_at = .Some((i, r))
+            break
+        }
+    }
+    s.ok(
+        "the inbox takes its count of pending records, then answers 429",
+        (refused_at is .Some((i, r)) && i == fragment.proto.limits.INBOX_PENDING_MAX && r.code() == .Some(fragment.proto.ErrorCode.RateLimited)),
+        (refused_at.map({ move pair => let (i, r) = pair; "$i: $r" }) ?? ""),
+    )
+    s.ok("the event log says the inbox was full", events(api, owner, full).any({ e => js.at(e, "kind") == js.text("inbox.rejected") }), "no inbox.rejected")
+
+    installed_trigger(mut s, api, long)?
+    woke_trigger(mut s, api, long)?
+    future_rows(mut s, api)?
+    scheduled_records(mut s, api, long)?
+    trigger_kinds(mut s, api)?
+
+    // cron, last: its fragment was deployed before the sections ahead of
+    // this one, so a full run has passed a minute boundary by now; alone,
+    // this waits for the one after the deploy
+    let waited = clock.now()
+    let remaining = std.num.max(os.secs(70).saturating_sub(e2e.since(cron.deployed)), os.secs(10))
+    let ticked = s.eventually(remaining, { => triggers_ticks(api, cron).any({ r => js.at(r, "via") == js.text("cron") && js.at(r, "status") == js.text("succeeded") }) })
+    os.line("      the cron check waited ${e2e.took(e2e.since(waited))}, ${e2e.took(e2e.since(cron.deployed))} after the deploy")
+    let tick = (triggers_ticks(api, cron).find({ r => js.at(r, "via") == js.text("cron") }) ?? std.json.Value.Null)
+    s.ok("a cron trigger runs on its minute", ticked && js.at(tick, "trigger") == js.text("* * * * *"), tick)
+
+}

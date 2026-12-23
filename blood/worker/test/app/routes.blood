@@ -1,0 +1,181 @@
+/// The longer routes of the test Worker.
+namespace app
+
+/// Asks the upstream: a POST with a header and a body, its answer handed on
+/// with a header more; and one that is aborted.
+fn outside(req: worker.Request) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let headers = worker.Headers.new()
+    headers.set("x-from", "blood")?
+    let init = worker.RequestInit.new()
+    init.with_method(.Post)
+    init.with_headers(headers)
+    init.with_body(req.body().map({ move b => b.raw() }))
+    let resp = worker.Fetch.Request(worker.Request.new_with_init("http://upstream.test/shout", init)?).send()?
+    let aborted = worker.AbortController.new()
+    let signal = aborted.signal()
+    let slow = worker.within(30, { => try worker.Fetch.Request(worker.Request.new("http://upstream.test/slow", .Get) catch { e => return Result<worker.Response, base.Oops>.Err(e) }).send_with_signal(signal) })
+    aborted.abort()
+    let kind = resp.headers().get("content-type")? ?? "none"
+    // what a fetch answered has headers nobody may change
+    let own = resp.headers().copied()
+    resp.with_headers(own).with_header("x-kind", kind)?.with_header("x-slow", if slow is .None { "gave up" } else { "answered" })?
+}
+
+@derive(shape.Serde)
+struct Stored { size: u64, sha: str, part: str, listed: Vec<str>, missing: bool, kind: Option<str>, refused: str, joined: str }
+
+fn hex(b: [u8]) -> str { let out = ""; std.enc.push_hex(mut out, b, b.len()); out }
+
+/// R2: put with its digest, get a range, list, head, multipart, delete.
+fn bucket(env: worker.Env) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let store = env.bucket("BUCKET")?
+    let bytes = std.bytes.of_str("the quick brown fox")
+    let digest = worker.DigestStream.new(.Sha256)?
+    let sink = worker.StreamWriter.new(digest.raw())?
+    sink.write(bytes)?
+    sink.close()?
+    let sha = digest.digest()?
+    let _put = store.put("a/fox", .Bytes(bytes)).sha256(sha).http_metadata(worker.HttpMetadata { content_type: .Some("text/fox"), ..worker.HttpMetadata.none() }).execute()?
+    let refused = match (try store.put("a/bad", .Text("another")).sha256(sha).execute()) { .Ok(_) => "taken", .Err(e) => e.says }
+    let part = store.get("a/fox").range(.OffsetWithLength { offset: 4, length: 5 }).execute()? ?? fail base.oops("no fox")
+    let text = (part.body() ?? fail base.oops("no body")).text()?
+    let head = store.head("a/fox")? ?? fail base.oops("no head")
+    let upload = store.create_multipart_upload("a/joined").execute()?
+    let one = upload.upload_part(1, .Text("only part"))?
+    let _whole = upload.complete([one])?
+    let whole = store.get("a/joined").execute()? ?? fail base.oops("no joined")
+    let joined = (whole.body() ?? fail base.oops("no body")).text()?
+    let listed = store.list().prefix("a/").limit(10).execute()?.objects().map({ o => o.key() })
+    store.delete_multiple(listed)?
+    worker.Response.from_json<Stored>(Stored {
+        size: head.size(),
+        sha: hex(head.checksum().sha256 ?? []),
+        part: text,
+        listed,
+        missing: store.get("a/fox").execute()?.is_none(),
+        kind: head.http_metadata().content_type,
+        refused,
+        joined,
+    })?
+}
+
+/// Waits `turns` times with a number of its own on the stack each time, as
+/// deep as `depth` calls: what a shared stack would mix up.
+fn waits(url: std.url.Url) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let id = number(url, "id", 0)
+    let sum = deep(id, number(url, "depth", 8), number(url, "turns", 6))
+    worker.Response.ok("$id $sum")?
+}
+
+priv fn deep(id: u64, depth: u64, turns: u64) -> u64 needs { worker.Host } {
+    let mine: Vec<u64> = []
+    for i in 0..turns { mine.push(id * 1000 + i) }
+    let below = if depth > 0 { deep(id, depth - 1, 1) } else { 0u64 }
+    let sum = below
+    for i in 0..turns {
+        worker.sleep_ms((id + i) % 7)
+        if mine[i] != id * 1000 + i { worker.broken<()>("another request's stack") }
+        sum = sum + mine[i]
+    }
+    sum
+}
+
+@derive(shape.Serde)
+struct Together { all: Vec<u64>, first: str, late: bool, order: str, took_ms: i64, passed: Vec<str>, tried: bool }
+
+/// `join_all`, `select`, `within`, a lock and a channel.
+fn together(env: worker.Env) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let began = worker.now_ms()
+    let all = worker.join_all([30u64, 10u64, 20u64], { ms => worker.sleep_ms(ms); ms * 2 })
+    let first = match worker.select({ => worker.sleep_ms(500); 1u64 }, { => worker.sleep_ms(5); "right" }) {
+        .Left(_) => "left",
+        .Right(text) => text,
+    }
+    let late = worker.within(5, { => worker.sleep_ms(400) }).is_none()
+    let lock = worker.Mutex.new()
+    let order = worker.RefCell.new<str>("")
+    let _turns = worker.join_all([1u64, 2u64, 3u64], { n =>
+        let held = lock.lock()
+        defer held.release()
+        order.with({ mut o => o.push("<$n") })
+        worker.sleep_ms(4 - n)
+        order.with({ mut o => o.push("$n>") })
+    })
+    let tried = match lock.try_lock() { .Some(held) => { held.release(); true }, .None => false }
+    let passed: Vec<str> = []
+    let line = worker.Channel.new<str>()
+    let _both = worker.join({ =>
+        for i in 0..3u64 { worker.sleep_ms(1); let _open = line.send("item $i") }
+        line.close()
+    }, { => while line.next() is .Some(item) { passed.push(item) } })
+    let _env = env
+    worker.Response.from_json<Together>(Together { all, first, late, order: order.release(), took_ms: worker.now_ms() - began, passed, tried })?
+}
+
+/// `n` locks kept for the instance, each taken, let go and forgotten; with
+/// `held`, one more is forgotten while it is held.
+fn locks(n: u64, held: bool) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    for _ in 0..n {
+        let lock = worker.Mutex.new().keep()
+        let mine = lock.lock()
+        mine.release()
+        lock.forget()
+    }
+    if held {
+        let lock = worker.Mutex.new()
+        let mine = lock.lock()
+        defer mine.release()
+        lock.forget()
+    }
+    worker.Response.ok("$n")?
+}
+
+/// An arena that spans waits: slices made in it before and between them must
+/// hold what was written after. Every tenth comes after a wait; the last wait
+/// takes `hold` ms. `big` bytes more overflow the arena's first block.
+fn arena(n: u64, hold: u64, big: u64) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let kept = provide { std.mem.Arena } {
+        let first = std.slice.new<u64>(50, n)
+        let good = 0u64
+        for i in 0..50u64 {
+            if i % 10 == 0 { worker.sleep_ms((n + i) % 5) }
+            // one block of its own a turn, that a wait must not free
+            let mine = std.slice.new<u64>(20, n * 100 + i)
+            if i % 10 == 9 { worker.sleep_ms(1) }
+            first[i] = mine[i % 20]
+        }
+        let wide = std.slice.new<u8>(big + 1, 7)
+        worker.sleep_ms(hold)
+        for i in 0..50u64 { if first[i] == n * 100 + i && wide[big] == 7 { good = good + 1 } }
+        good
+    }
+    worker.Response.ok("$n $kept")?
+}
+
+@derive(shape.Serde)
+struct Values { names: Vec<str>, called: f64, missing: str, wrong: str, thrown: str, uuid: u64, random: u64, date: u64, doubled: f64 }
+
+/// JavaScript values, and what a binding that is not there says.
+fn values(env: worker.Env) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let o = worker.JsValue.object()
+    o.set("b", worker.JsValue.from_f64(2.5)) catch { e => fail e.oops() }
+    o.set("a", worker.JsValue.from_str("x")) catch { e => fail e.oops() }
+    let keys = worker.JsValue.global("Object").call("keys", [o]) catch { e => fail e.oops() }
+    let max = worker.JsValue.global("Math").call("max", [worker.JsValue.from_f64(3.0), worker.JsValue.from_f64(7.0)]) catch { e => fail e.oops() }
+    let thrown = match (try worker.JsValue.NULL.get("x")) { .Ok(_) => "nothing", .Err(e) => e.said() }
+    let uuid = worker.JsValue.global("crypto").call("randomUUID", []) catch { e => fail e.oops() }
+    let each = worker.JsValue.callback("each")
+    let doubled = each.apply(worker.JsValue.UNDEFINED, [worker.JsValue.from_f64(21.0)]) catch { e => fail e.oops() }
+    let settled = doubled.settled() catch { e => fail e.oops() }
+    worker.Response.from_json<Values>(Values {
+        names: keys.read<Vec<str>>()?,
+        called: max.as_f64() ?? 0.0,
+        missing: match (try env.bucket("NOPE")) { .Ok(_) => "there", .Err(e) => e.says },
+        wrong: match (try env.bucket("ROOM")) { .Ok(_) => "a bucket", .Err(e) => e.says },
+        thrown,
+        uuid: (uuid.as_string() ?? "").len(),
+        random: worker.random_bytes(16).len(),
+        date: worker.Date.at(1234).as_millis(),
+        doubled: settled.as_f64() ?? 0.0,
+    })?
+}

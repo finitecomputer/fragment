@@ -1,0 +1,130 @@
+/// Durable Objects: the way to one, and one's own state.
+namespace worker
+
+/// A binding to a class of objects.
+@derive(Copy)
+pub struct ObjectNamespace { js: JsValue }
+
+/// The way to one object: requests to it.
+@derive(Copy)
+pub struct Stub { js: JsValue }
+
+/// An object's id. Its text is read as it is made, so showing it asks
+/// nothing of the host.
+pub struct ObjectId { js: JsValue, namespace_js: JsValue, text: str, name: Option<str> }
+
+impl Show for ObjectId {
+    fn show(id: ObjectId, mut out: str) { out.push(id.text) }
+}
+
+pub fn ObjectNamespace.raw(n: ObjectNamespace) -> JsValue { n.js }
+
+priv fn ObjectNamespace.asked(n: ObjectNamespace, method: str, args: [JsValue]) -> JsValue needs { Host } fails { base.Oops } {
+    n.js.call(method, args) catch { e => fail e.oops() }
+}
+
+pub fn ObjectNamespace.id_from_name(n: ObjectNamespace, name: str) -> ObjectId needs { Host } fails { base.Oops } {
+    ObjectId.of(n.asked("idFromName", [JsValue.from_str(name)])?, n.js)
+}
+
+pub fn ObjectNamespace.id_from_string(n: ObjectNamespace, hex_id: str) -> ObjectId needs { Host } fails { base.Oops } {
+    ObjectId.of(n.asked("idFromString", [JsValue.from_str(hex_id)])?, n.js)
+}
+
+pub fn ObjectNamespace.unique_id(n: ObjectNamespace) -> ObjectId needs { Host } fails { base.Oops } {
+    ObjectId.of(n.asked("newUniqueId", [])?, n.js)
+}
+
+pub fn ObjectNamespace.get_by_name(n: ObjectNamespace, name: str) -> Stub needs { Host } fails { base.Oops } {
+    Stub { js: n.asked("getByName", [JsValue.from_str(name)])? }
+}
+
+priv fn ObjectId.of(js: JsValue, namespace_js: JsValue) -> ObjectId needs { Host } {
+    let text = js.call("toString", []) catch { e => broken("DurableObjectId.toString: ${e.said()}") }
+    ObjectId { js, namespace_js, text: text.as_string() ?? "", name: js.field("name").as_string() }
+}
+
+/// The name it was made of; none for one made of its text, or on a runtime
+/// that does not say.
+pub fn ObjectId.name(id: ObjectId) -> Option<str> { id.name.clone() }
+
+/// The way to the object of this id. Its own object's id has no namespace.
+pub fn ObjectId.get_stub(id: ObjectId) -> Stub needs { Host } fails { base.Oops } {
+    if id.namespace_js.is_undefined() { fail base.oops("Cannot get stub from within a Durable Object") }
+    Stub { js: id.namespace_js.call("get", [id.js]) catch { e => fail e.oops() } }
+}
+
+pub fn Stub.raw(s: Stub) -> JsValue { s.js }
+
+pub fn Stub.fetch_with_request(s: Stub, req: Request) -> Response needs { Host } fails { base.Oops } {
+    Response.at(s.js.call_wait("fetch", [req.raw()]) catch { e => fail e.oops() })
+}
+
+pub fn Stub.fetch_with_str(s: Stub, url: str) -> Response needs { Host } fails { base.Oops } {
+    Response.at(s.js.call_wait("fetch", [JsValue.from_str(url)]) catch { e => fail e.oops() })
+}
+
+/// An object's own state (`DurableObjectState`): a copy is the same one.
+@derive(Copy)
+pub struct State { js: JsValue }
+
+pub fn State.at(js: JsValue) -> State { State { js } }
+
+/// The JavaScript `ctx` itself (workers-rs's `_inner`).
+pub fn State.raw(s: State) -> JsValue { s.js }
+
+/// The same under a handle that lives as long as the object does.
+pub fn State.kept(s: State) -> State needs { Host } { State { js: s.js.keep() } }
+
+pub fn State.id(s: State) -> ObjectId needs { Host } {
+    ObjectId.of(s.js.field("id"), JsValue.UNDEFINED)
+}
+
+pub fn State.storage(s: State) -> Storage needs { Host } {
+    Storage { js: s.js.field("storage") }
+}
+
+/// The object stays until `task` is done: it comes back as the object's
+/// event `.Task` (`Context.wait_until`).
+pub fn State.wait_until<T: std.Storable>(s: State, move task: T) needs { Host } {
+    start(s.js, move task)
+}
+
+/// Takes the socket for this object, which may sleep while it is open: what
+/// it says comes as the event `.Message`.
+pub fn State.accept_web_socket(s: State, ws: WebSocket) needs { Host } fails { base.Oops } {
+    s.js.tell("acceptWebSocket", [ws.raw()])?
+}
+
+pub fn State.accept_websocket_with_tags(s: State, ws: WebSocket, tags: [str]) needs { Host } fails { base.Oops } {
+    let list = JsValue.array([])
+    for tag in tags { list.push(JsValue.from_str(tag)) }
+    s.js.tell("acceptWebSocket", [ws.raw(), list])?
+}
+
+/// The open sockets this object took, awake or not since.
+pub fn State.get_websockets(s: State) -> Vec<WebSocket> needs { Host } {
+    s.sockets([])
+}
+
+pub fn State.get_websockets_with_tag(s: State, tag: str) -> Vec<WebSocket> needs { Host } {
+    s.sockets([JsValue.from_str(tag)])
+}
+
+priv fn State.sockets(s: State, args: [JsValue]) -> Vec<WebSocket> needs { Host } {
+    let all = s.js.call("getWebSockets", args) catch { e => broken("getWebSockets: ${e.said()}") }
+    let out: Vec<WebSocket> = []
+    let items = all.items() catch { e => broken("getWebSockets: ${e.said()}") }
+    for js in items { out.push(WebSocket.at(js)) }
+    out
+}
+
+pub fn State.get_tags(s: State, ws: WebSocket) -> Vec<str> needs { Host } {
+    let tags = s.js.call("getTags", [ws.raw()]) catch { e => broken("getTags: ${e.said()}") }
+    tags.read<Vec<str>>() catch { e => broken("getTags: $e") }
+}
+
+/// Ends the object where it stands (`ctx.abort`): its callers get `reason`.
+pub fn State.abort(s: State, reason: str) needs { Host } {
+    let _ = try s.js.call("abort", [JsValue.from_str(reason)])
+}

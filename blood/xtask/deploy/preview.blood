@@ -1,0 +1,289 @@
+/// A checkout owns a deployment. A run owns a person and that person's data.
+/// Publish a replacement only after provisioning it. Journal every unfinished
+/// run before touching the network so a later invocation can finish cleanup.
+namespace fragment.xtask.deploy.preview
+
+@derive(Default)
+pub struct Options {
+    pub config: Option<str>,
+    pub attach: Option<str>,
+    pub release: Option<str>,
+    pub optimized: bool,
+    pub checkout: Option<str>,
+    pub branch: Option<str>,
+    pub dry: bool,
+}
+
+pub fn private(dir: str) needs { task.All } fails { base.Oops } {
+    make_private(dir)?
+    let meta = sh.symlink_metadata(dir)?
+    if !(meta.is_dir() && meta.mode & 0o077 == 0) { fail base.oops("expected a private directory at $dir") }
+}
+
+/// The directory and those above it that are missing, none open to others.
+priv fn make_private(dir: str) needs { task.All } fails { base.Oops } {
+    if files.is_dir(dir) { return }
+    if paths.parent(dir) is .Some(above) && !above.is_empty() { make_private(above)? }
+    files.create_dir_mode(dir, 0o700) catch { e => if !files.is_dir(dir) { fail base.oops("$e") } }
+}
+
+pub fn write(file: str, data: [u8]) needs { task.All } fails { base.Oops } {
+    let temp = paths.with_extension(file, "${fragment.devstack.random_hex(8)}.tmp")
+    let f = files.Open { write: true, create_new: true, mode: 0o600, ..files.how() }.open(temp) catch { e => fail base.oops("$e") }
+    let done = try written(f, data)
+    f.close()
+    if done is .Err(e) { fail base.oops("$e") }
+    sh.rename(temp, file)?
+}
+
+priv fn written(f: files.File, data: [u8]) needs { os.All } fails { os.Error } {
+    f.write_all(data)?
+    f.sync_all()?
+}
+
+pub fn lock(path: str) -> files.File needs { task.All } fails { base.Oops } {
+    let f = files.Open { read: true, write: true, create: true, mode: 0o600, ..files.how() }.open(path) catch { e => fail base.oops("$e") }
+    let got = try f.try_lock()
+    if got is .Ok(true) { return f }
+    f.close()
+    if got is .Err(e) { fail base.within(e, "another command is using this branch preview") }
+    fail base.oops("another command is using this branch preview")
+}
+
+pub fn git(root: str, args: [str]) -> Vec<u8> needs { task.All } fails { base.Oops } {
+    let out = sh.output(proc.Command.new("git").current_dir(root).args(args))?
+    if !out.status.success() { fail base.oops("could not identify preview source with git ${args[0]}") }
+    out.stdout
+}
+
+pub fn source(root: str) -> str needs { task.All } fails { base.Oops } {
+    if fragment.xtask.build.checkout_commit_at(root) is .Some(commit) {
+        return commit
+    }
+    let head = base.utf8(git(root, ["rev-parse", "HEAD"])?)?
+    let changes = changed(root, base.trim(head), [])? ?? fail base.oops("dirty checkout has no fingerprintable changes")
+    "sha256:$changes"
+}
+
+pub fn changed(root: str, start: str, inputs: [str]) -> Option<str> needs { task.All } fails { base.Oops } {
+    let tracked = seq.joined(["diff", "--no-renames", "--name-only", "-z", start.clone(), "--"], inputs)
+    let others = seq.joined(["ls-files", "-z", "--others", "--exclude-standard", "--"], inputs)
+    let listed = git(root, tracked)?
+    listed.push_bytes(git(root, others)?)
+    if listed.is_empty() {
+        return .None
+    }
+    .Some(fragment.xtask.inputs.working_key(root, start, listed)?)
+}
+
+pub fn pr_branch(branch: str) -> bool {
+    let .Ok(id) = try branch.strip_prefix("pr-") else { return false }
+    id.len() >= 1 && id.len() <= 6 && !id.starts_with("0") && std.bytes.of_str(id).all({ b => std.text.is_ascii_digit(b) })
+}
+
+pub fn managed_branch(branch: str) -> bool {
+    if (try branch.strip_prefix("sc-")) is .Ok(id) && id.len() == 12 && std.bytes.of_str(id).all({ b => std.text.is_ascii_hexdigit(b) && !std.text.is_ascii_upper(b) }) {
+        return true
+    }
+    pr_branch(branch)
+}
+
+// The target checkout compiles its own deployer with its own embedded assets.
+// Only this private preview command accepts a profile. A normal deploy has
+// no flag or environment setting that could select development Wasm.
+@derive(std.Json)
+pub struct Publish {
+    pub profile: fragment.xtask.build.Profile,
+    pub source: str,
+}
+
+pub fn Publish.check(me: Publish, root: str) -> str needs { task.All } fails { base.Oops } {
+    if source(root)? != me.source { fail base.oops("preview source changed during deployment") }
+    let head = fragment.xtask.deploy.short_commit(root, "HEAD")?
+    let id = me.id(head)
+    if !fragment.core.release.valid(id) { fail base.oops("invalid preview release") }
+    id
+}
+
+// Different profiles must never admit each other's calls, even on a
+// clean tree. Bind a dirty attempt to the exact bytes journaled before
+// launch, instead of accepting any timestamp from this HEAD.
+pub fn Publish.id(me: Publish, head: str) -> str {
+    let id = head.clone()
+    if me.profile == fragment.xtask.build.Profile.Dev {
+        id.push("-dev")
+    }
+    if (try me.source.strip_prefix("sha256:")) is .Ok(hash) {
+        id.push("-dirty-")
+        id.push(base.first_chars(hash, 16))
+    }
+    id
+}
+
+// Select exactly one protocol from the target's sources before building or
+// publishing. A failed modern upload must never trigger a second deployment.
+@derive(Copy, Eq)
+pub enum Protocol {
+    Preview,
+    Legacy,
+}
+
+pub fn Protocol.at(root: str) -> Protocol needs { task.All } fails { base.Oops } {
+    let deploy = sh.read_text(paths.join(root, "xtask/src/deploy.rs"))?
+    let preview = paths.join(root, "xtask/src/deploy/preview.rs")
+    if files.exists(preview) && sh.read_text(preview)?.contains("\"--publish\"") {
+        return Protocol.Preview
+    }
+    if deploy.contains("preview::Publish") { fail base.oops("inconsistent checkout preview protocol") }
+    if !(deploy.contains("\"--pinned-only\"")
+        && deploy.contains("\"--no-build\"")
+        && deploy.contains("/healthz/objects")
+        && deploy.contains("/healthz/admin")
+        && deploy.contains("--cleaner")) { fail base.oops("checkout predates supported branch preview deployments") }
+    Protocol.Legacy
+}
+
+pub fn Protocol.request(me: Protocol, profile: fragment.xtask.build.Profile, source: str) -> Publish needs { os.All } {
+    if me == Protocol.Legacy && profile == fragment.xtask.build.Profile.Dev {
+        os.warn("This checkout predates incremental previews. Using the optimized release profile.")
+        return Publish { profile: fragment.xtask.build.Profile.Release, source: source.clone() }
+    }
+    Publish { profile, source: source.clone() }
+}
+
+pub fn Protocol.expected(me: Protocol, request: Publish, root: str) -> str needs { task.All } fails { base.Oops } {
+    let id = request.check(root)?
+    if me == Protocol.Legacy && request.source.starts_with("sha256:") {
+        return "${fragment.xtask.deploy.short_commit(root, "HEAD")?}-dirty-window-${now_secs()}-"
+    }
+    id
+}
+
+pub fn Protocol.publish(me: Protocol, cmd: proc.Command, request: Publish, config: str, branch: str, no_build: bool) -> (proc.Status, Option<str>) needs { task.All } fails { base.Oops } {
+    let cmd = match me {
+        .Preview => cmd.clone().args(["preview", "--publish", std.json.encode(request)]),
+        .Legacy => cmd.clone().arg("deploy"),
+    }
+    let cmd = cmd.args(["--config", config.clone(), "--branch", branch.clone(), "--pinned-only"])
+    if no_build {
+        cmd = cmd.arg("--no-build")
+    }
+    if me == Protocol.Preview {
+        return (sh.status(cmd.stdout(.To { fd: 2 }))?, .None)
+    }
+    let kid = child.start(cmd, child.How { stdout: true }) catch { e => fail base.oops("$e") }
+    let lines = base.must(kid.take_stdout(), "missing deploy stdout").lines()
+    let deployed: Option<str> = .None
+    while lines.next(1 << 20) is .Some(line) {
+        os.warn(line)
+        if parse_deployed_line(line) is .Some(id) {
+            deployed = .Some(id)
+        }
+    }
+    let failed = lines.failed()
+    lines.close()
+    let status = kid.wait()
+    kid.free()
+    if failed is .Some(e) { fail base.oops("$e") }
+    (status ?? fail base.oops("the wait for the deployer was cancelled"), deployed)
+}
+
+pub fn Protocol.cleaner(me: Protocol, release: str) -> Option<str> {
+    if me == Protocol.Preview { .Some(release.clone()) } else { .None }
+}
+
+pub fn now_secs() -> u64 needs { os.All } {
+    os.now_ms() / 1000
+}
+
+pub fn parse_deployed_line(line: str) -> Option<str> {
+    let rest = (try line.strip_prefix("deployed ")).ok()?
+    let id = (try rest.strip_suffix(", every object class answering it:")).ok()?
+    if fragment.core.release.valid(id) { .Some(id.clone()) } else { .None }
+}
+
+pub fn close_dirty_window(expected: str, end: u64) -> Option<str> {
+    let (_, rest) = base.split_once(expected, "-dirty-window-")?
+    if rest.ends_with("-") { .Some("$expected$end") } else { .None }
+}
+
+pub fn matches_release(expected: str, release: str) -> bool {
+    match base.split_once(expected, "-dirty-window-") {
+        .Some((head, window)) => within_window(head, window, release) ?? false,
+        .None => expected == release,
+    }
+}
+
+priv fn within_window(head: str, window: str, release: str) -> Option<bool> {
+    let (min_s, max_s) = base.split_once(window, "-")?
+    let min = nums.read_u64(min_s)?
+    let max: Option<u64> = if max_s.is_empty() { .None } else { .Some(nums.read_u64(max_s)?) }
+    let suffix = (try release.strip_prefix("$head-dirty-")).ok()?
+    let _ = fragment.core.release.deployed(suffix)?
+    let ts = nums.read_u64(suffix)?
+    .Some(ts >= min && (max is .None || max is .Some(hi) && ts <= hi))
+}
+
+pub fn classes(config: std.json.Value) -> sorted.Set<str> fails { base.Oops } {
+    let bindings = js.array(js.at(js.at(config, "durable_objects"), "bindings")) ?? fail base.oops("missing Durable Object bindings")
+    if bindings.is_empty() { fail base.oops("empty Durable Object bindings") }
+    let named = sorted.Set.new<str>()
+    for b in bindings {
+        let class = js.word(b, "class_name")
+        if class.is_empty() { fail base.oops("missing Durable Object class") }
+        let _ = named.insert(class)
+    }
+    named
+}
+
+pub fn target_classes(root: str) -> sorted.Set<str> needs { task.All } fails { base.Oops } {
+    classes(fragment.devstack.read_config(paths.join(root, "cell"))?)?
+}
+
+/// Whether every one of `some` is one of `all`.
+pub fn is_subset(some: sorted.Set<str>, all: sorted.Set<str>) -> bool {
+    some.list().all({ c => all.contains(c) })
+}
+
+pub fn shared_callback(provider: str) -> str {
+    "https://branch-connections.finite.build/api/connections/$provider/callback"
+}
+
+// A configured provider still needs callback registration and consent.
+pub fn configured(d: fragment.xtask.deploy.Deployment, platform: Option<str>) -> std.json.Value fails { base.Oops } {
+    let (catalog, _) = fragment.xtask.deploy.catalog_of(d)?
+    let connectors = d.connectors ?? fragment.core.connectors.Policy.default().entries().to_vec()
+    let connections: Vec<str> = []
+    let without_oauth: Vec<str> = []
+    let own_signins: Vec<str> = []
+    for p in catalog.providers() {
+        if p.connection_oauth.is_some() {
+            connections.push(p.name.clone())
+        } else if p.kind is .Connection {
+            without_oauth.push(p.name.clone())
+        } else if p.oauth.is_some() {
+            own_signins.push(p.name.clone())
+        }
+    }
+    let callbacks: std.json.Value = match platform {
+        .Some(url) => js.obj([
+            ("workos", js.text("$url/auth/callback")),
+            ("providers", js.of(seq.joined(connections, own_signins).map({ name => if d.preview_oauth.contains(name) { shared_callback(name) } else { "$url/api/connections/$name/callback" } }))),
+        ]),
+        .None => .Null,
+    }
+    js.obj([
+        ("callbacks", callbacks),
+        ("shared_callbacks", js.of(d.preview_oauth.map({ name => shared_callback(name) }))),
+        ("computers", js.yes(d.computers.is_some())),
+        ("doors", js.yes(d.doors.is_some())),
+        ("models", js.yes(d.ai_gateway.is_some())),
+        ("platform_agents", js.yes(d.platform_agents)),
+        ("signin_restricted", js.yes(!d.allowed_emails.is_empty())),
+        ("outgoing_mail", js.yes(d.mail_from.is_some())),
+        ("connections", js.of(connections)),
+        ("connections_without_oauth", js.of(without_oauth)),
+        ("own_key_signins", js.of(own_signins)),
+        ("connectors", js.of(connectors.map({ c => c.id.clone() }))),
+    ])
+}

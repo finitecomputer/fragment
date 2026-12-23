@@ -1,0 +1,233 @@
+/// Blessed templates (docs/cloudflare-v1.md, decision 40): a chat, an agent
+/// or a brain fragment names its template in `fragment.json` (`template`), and
+/// the platform's release serves that template's manifest, its site, and
+/// its app code (`app.mjs`, with `applib/`), so one deploy of the platform
+/// updates every chat, with no copies to drift. The fragment's own repo
+/// holds only its face (`meta`) and its data (an agent's `SOUL.md`). A
+/// fragment that wants other code forks: its files become its own, and its
+/// `fragment.json` names no template.
+///
+/// The cell installs a blessed fragment's code from here (cell/src/plane.rs:
+/// the release's code under the release's identity, `loader_id`, so a
+/// platform deploy that changes it starts a fresh worker, as a new commit
+/// would) and serves its site (cell/src/serve.rs), each file's bytes read
+/// from its Static Assets by the hash this index names (cell/src/assets.rs).
+namespace fragment.templates.blessed
+
+/// The blessed templates that are hosted doors (docs/api.md, "An agent's
+/// doors"): a fragment made from one is its owner's alone to edit, and may
+/// be bound as their agent's door of its name while it runs no other code
+/// (cell/src/doors.rs).
+pub const CONNECTORS: [str; 3] = ["simplex", "telegram", "slack"]
+
+/// A blessed template, when `name` is one: named statics, never
+/// `ALL`, so a binary links only the index of the templates it
+/// names (the cell carries the blessed ones and not `notes`).
+pub fn template(name: str) -> Option<fragment.templates.Template> {
+    match name {
+        "agent" => .Some(fragment.templates.AGENT),
+        "chat" => .Some(fragment.templates.CHAT),
+        "brain" => .Some(fragment.templates.BRAIN),
+        "skills" => .Some(fragment.templates.SKILLS),
+        "sessions" => .Some(fragment.templates.SESSIONS),
+        "telegram" => .Some(fragment.templates.TELEGRAM),
+        "simplex" => .Some(fragment.templates.SIMPLEX),
+        "slack" => .Some(fragment.templates.SLACK),
+        _ => .None,
+    }
+}
+
+/// A blessed template's data, all of its files at most this many and this
+/// large, each file at most `DATA_FILE_MAX_BYTES`: a fragment lists it whole
+/// in one answer, and a computer installs it file by file.
+pub const DATA_FILES_MAX: u64 = 1_000
+pub const DATA_MAX_BYTES: u64 = 4 * 1024 * 1024
+pub const DATA_FILE_MAX_BYTES: u64 = 256 * 1024
+
+/// A blessed template's icon, when it carries one (docs/api.md, Icons):
+/// the icon of each fragment on it that has none of its own, served from
+/// the release, so no fragment holds a copy (decision 40).
+pub const ICON: str = "icon.png"
+
+/// Whether `path` of a blessed template is its data: what every fragment on
+/// it lists and reads from the release (`GET …/files`, `…/file`, `__files`,
+/// `__file`), beneath its own files at the same path. Everything but its
+/// manifest, its README, its icon, its code and its site, which the release
+/// serves otherwise (decision 40: no copies to drift).
+pub fn is_data(path: str) -> bool {
+    path != "fragment.json" && path != "README.md" && path != ICON && !is_code(path) && !path.starts_with("site/")
+}
+
+/// A blessed template's icon (`ICON`), when it carries one.
+pub fn icon(name: str) -> Option<fragment.templates.File> {
+    template(name)?.file(ICON)
+}
+
+/// A data file's version, `release:<24 hex>` from its bytes' hash: its
+/// `lastCommitSha` in a listing, so a reader fetches again only what a
+/// release changed.
+pub fn data_version(f: fragment.templates.File) -> str {
+    "release:${f.sha256[..24]}"
+}
+
+/// A blessed template's data files, in path order (none for a template
+/// that is not blessed).
+pub fn data(name: str) -> Vec<fragment.templates.File> {
+    let t = template(name) ?? { return [] }
+    t.files.filter({ f => is_data(f.path) })
+}
+
+/// The connection a skill is for, as its frontmatter names it (`metadata:
+/// fragment: connection: <provider>`): the catalog row an agent must hold
+/// to use it (FIN-509). None for a skill of no connection.
+pub fn skill_connection(skill_md: str) -> Option<str> {
+    let front = base.split_once((try skill_md.strip_prefix("---\n")).ok()?, "\n---")?.0
+    // past `metadata:`, then past its `fragment:`, to the first
+    // `connection:` of the lines beneath
+    let depth = 0u64
+    for l in front.lines() {
+        match depth {
+            0 => {
+                if l.trim_end() == "metadata:" { depth = 1 }
+            }
+            1 => {
+                if !l.starts_with(" ") { return .None }
+                if l.trim_end() == "  fragment:" { depth = 2 }
+            }
+            _ => {
+                if !l.starts_with("    ") { return .None }
+                if (try l.trim().strip_prefix("connection:")) is .Ok(c) {
+                    let c = c.trim()
+                    return if c.is_empty() { .None } else { .Some(c) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// One data file of a blessed template, when `path` is one.
+pub fn data_file(name: str, path: str) -> Option<fragment.templates.File> {
+    template(name)?.file(path).filter({ f => is_data(f.path) })
+}
+
+/// A blessed template's manifest file, or why there is none.
+pub fn manifest_file(name: str) -> fragment.templates.File fails { base.Oops } {
+    let t = template(name) ?? { fail base.oops("no blessed template ${base.quoted(name)} (the platform serves ${std.text.join(fragment.templates.blessed_names.BLESSED.to_vec(), ", ")})") }
+    t.file("fragment.json") ?? { fail base.oops("the $name template has no fragment.json") }
+}
+
+/// A blessed template's manifest, as it runs, from its file's bytes
+/// (`manifest_file`'s).
+pub fn manifest(name: str, bytes: [u8]) -> fragment.core.manifest.Manifest fails { base.Oops } {
+    fragment.core.manifest.parse(bytes) catch { e => fail base.oops("the $name template's fragment.json: $e") }
+}
+
+/// Which release of a blessed template a fragment runs: a hash of its
+/// files, made by the build, so a platform deploy that changes any of them
+/// is seen at the fragment's next request (cell/src/plane.rs installs it
+/// again).
+pub fn release(name: str) -> Option<str> {
+    template(name).map({ move t => t.release })
+}
+
+/// The file a blessed template serves for repo path `path` (`site/…`).
+pub fn site_file(name: str, path: str) -> Option<fragment.templates.File> {
+    if !path.starts_with("site/") {
+        return .None
+    }
+    template(name)?.file(path)
+}
+
+/// A release page that asks for the member list and the newest records
+/// of these channels in its HTML. The page's usual subscriptions take
+/// over from there, or bring the same windows when the page came without.
+pub struct FirstPage {
+    pub id: str,
+    pub channels: Vec<(str, u64)>,
+}
+
+pub fn first_page(template: str, path: str) -> Option<FirstPage> {
+    match (template, path) {
+        ("chat", "site/index.html") => .Some(FirstPage { id: "chat-bootstrap", channels: [("chat", 100), ("work", 1000)] }),
+        _ => .None,
+    }
+}
+
+/// Whether `path` is app code: what a fragment on a blessed template may
+/// not carry of its own (it forks to), and what the release serves it.
+pub fn is_code(path: str) -> bool {
+    path == "app.mjs" || (path.starts_with("applib/") && (path.ends_with(".mjs") || path.ends_with(".js")))
+}
+
+/// A blessed template's app code as the cell installs it: `app.mjs`, its
+/// `applib/` modules by path, and its identity, `blessed:<name>@<release>`.
+@derive(Eq)
+pub struct Code {
+    pub id: str,
+    pub source: str,
+    pub modules: sorted.Map<str, str>,
+}
+
+/// Why a template's code is no code the cell installs (a build that
+/// carries it fails its tests: `every_blessed_template_runs`).
+@derive(Eq)
+pub enum CodeFault {
+    NotUtf8(str),
+    TooManyModules(u64),
+    TooLarge(u64),
+    /// `applib/` without an `app.mjs` to import it.
+    LibWithoutApp,
+}
+
+pub fn CodeFault.message(me: CodeFault) -> str {
+    match me {
+        .NotUtf8(p) => "$p is not UTF-8",
+        .TooManyModules(n) => "applib/ has $n modules; the limit is ${fragment.proto.limits.APPLIB_FILES_MAX}",
+        .TooLarge(n) => "app.mjs and applib/ are $n bytes; the limit is ${fragment.proto.limits.APP_MODULES_MAX_BYTES}",
+        .LibWithoutApp => "applib/ without an app.mjs",
+    }
+}
+
+/// A blessed template's code files, `app.mjs` and its `applib/` modules in
+/// path order, `None` when it carries none (its fragments are channels and
+/// a site), held to an app's own limits by the sizes the index names.
+pub fn code_files(name: str) -> Option<Vec<fragment.templates.File>> fails { CodeFault } {
+    let .Some(t) = template(name) else { return .None }
+    let files: Vec<fragment.templates.File> = t.files.filter({ f => is_code(f.path) })
+    let source = files.find({ f => f.path == "app.mjs" })
+    let modules = files.len() - (if source.is_some() { 1 } else { 0 })
+    let total: u64 = files.map({ f => f.size }).fold(0, { sum, x => sum + x })
+    if modules > fragment.proto.limits.APPLIB_FILES_MAX {
+        fail CodeFault.TooManyModules(modules)
+    }
+    if total > fragment.proto.limits.APP_MODULES_MAX_BYTES || (source is .Some(s) && s.size > fragment.proto.limits.SOURCE_MAX_BYTES) {
+        fail CodeFault.TooLarge(total)
+    }
+    match source {
+        .None if modules == 0 => .None,
+        .None => fail CodeFault.LibWithoutApp,
+        .Some(_) => .Some(files),
+    }
+}
+
+/// A blessed template's code from its code files' bytes (`code_files`'s,
+/// each with the bytes read for it).
+pub fn code(name: str, move read: Vec<(fragment.templates.File, Vec<u8>)>) -> Code fails { CodeFault } {
+    let release = base.must(release(name), "code files are a blessed template's")
+    let source: Option<str> = .None
+    let modules: sorted.Map<str, str> = sorted.Map.new()
+    for (f, bytes) in read {
+        assert is_code(f.path) // {} is code
+        let text = std.text.from_utf8_slice(bytes) catch { _ => fail CodeFault.NotUtf8(f.path.clone()) }
+        match f.path {
+            "app.mjs" => source = .Some(text),
+            lib => {
+                modules.insert(lib.clone(), text)
+            }
+        }
+    }
+    let source = (source ?? fail CodeFault.LibWithoutApp)
+    Code { id: "blessed:$name@$release", source, modules }
+}
+

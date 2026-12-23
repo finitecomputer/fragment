@@ -1,0 +1,153 @@
+/// What the page reported as it loaded, bounded as it is heard.
+namespace fragment.core.card.heard
+
+/// What one try heard the page report over CDP (`Runtime` and `Log`
+/// enabled on its target), bounded as it is heard.
+@derive(Default, Eq)
+pub struct Heard {
+    pub errors: Vec<fragment.proto.PageError>,
+    pub dropped: u32,
+    /// The share link's token, when the shot holds it: taken out of all
+    /// it keeps (`hiding`).
+    priv hidden: Option<str>,
+}
+
+/// What a report says where the share link's token was.
+pub const HIDDEN_TOKEN: str = "[share link]"
+
+/// What a shot that holds `view_token` (a link holder's) hears: the
+/// token taken out of every text and source it keeps, whatever the
+/// page logs, since every viewer reads the report (`status.page`, the
+/// `page.errors` event) and the token is its owner's alone. The shot
+/// never puts it in the page's URL; this is the second guard.
+pub fn Heard.hiding(view_token: Option<str>) -> Heard {
+    assert !(view_token is .Some(t) && !(!t.is_empty())) // a token hidden is a token
+    Heard { hidden: view_token.clone(), ..Heard.default() }
+}
+
+/// A message from the page's target, kept if it is one of the page's
+/// errors: `Runtime.exceptionThrown`, `Runtime.consoleAPICalled` of an
+/// error or a failed assert, `Log.entryAdded` of an error from the
+/// network or security. Anything else is not, nor a failed
+/// `/favicon.ico`: Chrome asks for it whether or not the page names it.
+pub fn Heard.hear(mut me: Heard, msg: std.json.Value) {
+    let p = js.at(msg, "params")
+    match js.at(msg, "method").as_str() ?? "" {
+        "Runtime.exceptionThrown" => {
+            let d = js.at(p, "exceptionDetails")
+            // the thrown value says it best ("TypeError: …" and its stack)
+            let text = if js.at(d, "exception").is_object() { remote_text(js.at(d, "exception")) } else { said(d, "text") }
+            me.keep(fragment.proto.PageErrorKind.Exception, text, source_of(d))
+        }
+        "Runtime.consoleAPICalled" => {
+            let kind = said(p, "type")
+            if kind != "error" && kind != "assert" { return }
+            let text = std.text.join(js.items(js.at(p, "args")).map({ a => remote_text(a) }), " ")
+            me.keep(fragment.proto.PageErrorKind.Console, text, source_of(js.nth(js.at(js.at(p, "stackTrace"), "callFrames"), 0)))
+        }
+        "Log.entryAdded" => {
+            let entry = js.at(p, "entry")
+            if said(entry, "level") != "error" { return }
+            let kind = match said(entry, "source") {
+                "network" => {
+                    if (try std.url.parse(said(entry, "url"))) is .Ok(u) && u.path == "/favicon.ico" { return }
+                    fragment.proto.PageErrorKind.Network
+                }
+                "security" => fragment.proto.PageErrorKind.Security,
+                _ => return,
+            }
+            me.keep(kind, said(entry, "text"), source_of(entry))
+        }
+        _ => {}
+    }
+}
+
+/// The text at `key`; nothing where there is none.
+priv fn said(v: std.json.Value, key: str) -> str {
+    js.at(v, key).as_str() ?? ""
+}
+
+/// `s` with the token, when there is one, taken out.
+priv fn hide(hidden: Option<str>, s: str) -> str {
+    match hidden {
+        .Some(token) => s.replace(token, HIDDEN_TOKEN),
+        .None => s.clone(),
+    }
+}
+
+/// One error, the token taken out and then cut to size (so no cut
+/// leaves part of it); past `ERRORS_MAX`, only counted.
+pub fn Heard.keep(mut me: Heard, kind: fragment.proto.PageErrorKind, text: str, source: Option<str>) {
+    if me.errors.len() >= fragment.core.card.limits.ERRORS_MAX {
+        me.dropped = me.dropped.saturating_add(1)
+        return
+    }
+    let from: Option<str> = match source {
+        .Some(s) => .Some(cut(hide(me.hidden, s))),
+        .None => .None,
+    }
+    let error = fragment.proto.PageError { kind, text: cut(hide(me.hidden, text)), source: from }
+    if me.hidden is .Some(token) {
+        assert !error.text.contains(token) && !(error.source is .Some(s) && s.contains(token)) // a kept error holds no token
+    }
+    me.errors.push(error)
+}
+
+/// A CDP `RemoteObject` as the console prints it, near enough: a string
+/// as itself, an object by its description (an `Error`'s is its message
+/// and stack), another value as JSON, `undefined` by its type.
+priv fn remote_text(o: std.json.Value) -> str {
+    let value = js.at(o, "value")
+    if value.as_str() is .Some(s) { return s.clone() }
+    if js.at(o, "description").as_str() is .Some(d) { return d.clone() }
+    if js.at(o, "unserializableValue").as_str() is .Some(d) { return d.clone() }
+    if value.is_null() && js.at(o, "subtype").as_str() != .Some("null") {
+        return js.at(o, "type").as_str() ?? "undefined"
+    }
+    shape.text(value)
+}
+
+/// Where a CDP exception, stack frame, or log entry points: its URL, with
+/// its line and column (1-based; CDP's are 0-based) when it has both.
+priv fn source_of(at: std.json.Value) -> Option<str> {
+    let url = said(at, "url")
+    if url.is_empty() { return .None }
+    if js.at(at, "lineNumber").as_u64() is .Some(line) && js.at(at, "columnNumber").as_u64() is .Some(column) {
+        return .Some("$url:${line + 1}:${column + 1}")
+    }
+    .Some(url)
+}
+
+/// `s` with no control character but a newline or a tab (any other is a
+/// space), cut on a character to at most `ERROR_BYTES_MAX` bytes, ending
+/// `…` when cut.
+pub fn cut(s: str) -> str {
+    // a control character is never shorter than a space
+    if s.len() <= fragment.core.card.limits.ERROR_BYTES_MAX {
+        return base.map_chars(s, { c => clean(c) })
+    }
+    let out = ""
+    for c in s.chars() {
+        let shown = std.text.from_scalar(clean(c))
+        if out.len() + shown.len() > fragment.core.card.limits.ERROR_BYTES_MAX - "…".len() {
+            break
+        }
+        out.push(shown)
+    }
+    out.push("…")
+    out
+}
+
+priv fn clean(c: std.text.Char) -> std.text.Char {
+    if base.is_control(c) && c != '\n' && c != '\t' { ' ' } else { c }
+}
+
+/// A `page.errors` event's summary: how many, of which live, and the
+/// first one's first line.
+pub fn summary(report: fragment.proto.PageReport) -> str {
+    assert fragment.core.card.schedule.valid_live(report.live) // a report names a commit
+    let n = report.errors.len() + report.dropped.to_u64()
+    let first = if report.errors.is_empty() { "" } else { report.errors[0].text.lines().get_cloned(0) ?? "" }
+    "the page reported $n error${if n == 1 { "" } else { "s" }} as it loaded (live ${report.live[..12]}): $first"
+}
+

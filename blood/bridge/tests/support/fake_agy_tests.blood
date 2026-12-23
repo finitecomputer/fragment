@@ -1,0 +1,4 @@
+/// Nothing: the program that stands for Antigravity's CLI is
+/// `bridge/fakes/agy.blood`, since `blood build` makes none of a file under
+/// `tests/` or whose name ends in `_tests`.
+namespace fragment.bridge.tests.support.fake_agy

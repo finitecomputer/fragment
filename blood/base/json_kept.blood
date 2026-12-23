@@ -1,0 +1,62 @@
+/// serde_json as it is with its feature `preserve_order`, which a few of
+/// the Rust's packages have: an object's keys stay in the order they came.
+/// A key is there once and a number is settled, as everywhere in `js`.
+namespace js
+
+/// The object these pairs make, in their order; a key given again takes its
+/// first one's place with its last value.
+pub fn kept(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let once: Vec<(str, std.json.Value)> = []
+    let seen: Map<str, u64> = []
+    for (key, value) in move pairs {
+        match (try seen.get(key)).ok() {
+            .Some(at) => once[at].1 = value,
+            .None => {
+                let _ = seen.insert(key.clone(), once.len())
+                once.push((key, value))
+            }
+        }
+    }
+    let o = std.json.object()
+    for (key, value) in move once { o.push(key, value) }
+    o.finish()
+}
+
+/// `serde_json::from_str::<Value>`, every object's keys in their order.
+pub fn parse_kept(s: str) -> std.json.Value fails { std.json.Bad } {
+    let v = decode<std.json.Value>(s) catch { e => fail told(e, std.bytes.of_str(s)) }
+    if !in_range(v, 128) {
+        fail told(std.json.Bad { at: 0, field: .None, expected: "number out of range", found: .Number }, std.bytes.of_str(s))
+    }
+    kept_in(v)
+}
+
+/// `v` with each of its objects' keys there once, and its numbers settled.
+pub fn kept_in(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { .. } => list(items(v).map({ x => kept_in(x) })),
+        .Object { .. } => kept(members(v).map({ pair => (pair.0.clone(), kept_in(pair.1)) })),
+        .Number { value } => .Number { value: std.json.Number { text: settled(value.text) ?? value.text.clone() } },
+        _ => v.clone(),
+    }
+}
+
+/// `Map::insert`: in the place `key` has, or as the last.
+pub fn place(mut v: std.json.Value, key: str, move value: std.json.Value) {
+    let pairs = members(v)
+    pairs.push((key.clone(), value))
+    v = kept(pairs)
+}
+
+/// `Map::remove`, which with `preserve_order` puts the last member in the
+/// place of the one it takes out.
+pub fn swap_out(mut v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let pairs = members(v)
+    let .Some(at) = seq.numbered(pairs).find({ pair => pair.1.0 == key }).map({ move pair => pair.0 }) else { return .None }
+    let taken = pairs[at].1.clone()
+    let end = pairs.len() - 1
+    if at != end { pairs[at] = pairs[end].clone() }
+    let _ = (try pairs.pop()).ok()
+    v = kept(pairs)
+    .Some(taken)
+}

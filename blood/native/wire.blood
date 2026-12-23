@@ -1,0 +1,327 @@
+/// A connection's bytes: what was read and is not used yet, and the bodies
+/// in them.
+namespace http
+
+struct Wire {
+    /// One, or none once the connection was taken for something else. (No
+    /// Option: Blood does not lend an Atomic out of one.)
+    stream: Vec<net.Stream>,
+    kept: Vec<u8>,
+    /// Where what is not used yet starts in `kept`.
+    at: u64,
+    /// What is still to be sent, from `sent` on, while an answer is read.
+    out: Vec<u8>,
+    sent: u64,
+}
+
+/// What is read at a time.
+priv const PIECE: u64 = 16_384
+
+/// The longest line of a chunk's size, and the most its trailers take:
+/// hyper's.
+priv const LINE_BYTES: u64 = 16_384
+
+fn Wire.new(move stream: net.Stream) -> Wire {
+    let one = Vec.new_linear<net.Stream>()
+    one.push_linear(move stream)
+    Wire { stream: move one, kept: [], at: 0, out: [], sent: 0 }
+}
+
+fn Wire.free(move w: Wire) needs { task.All } {
+    let Wire { stream, .. } = move w
+    Vec.drain_with(move stream, { move s => s.close() })
+}
+
+/// The stream itself, and what had been read past what was used.
+fn Wire.take(mut w: Wire) -> (Option<net.Stream>, Vec<u8>) {
+    let left = w.kept[w.at..w.kept.len()].to_vec()
+    w.kept = []
+    w.at = 0
+    (w.stream.try_pop(), left)
+}
+
+fn Wire.deadline(w: Wire, until: u64) {
+    if !w.stream.is_empty() {
+        w.stream[0].deadline(until)
+    }
+}
+
+fn Wire.have(w: Wire) -> u64 {
+    w.kept.len() - w.at
+}
+
+fn Wire.used(mut w: Wire, n: u64) {
+    w.at += n
+    if w.at == w.kept.len() {
+        w.kept.clear()
+        w.at = 0
+    }
+}
+
+priv fn gone() -> Error {
+    error(.Closed, "connection closed before message completed")
+}
+
+/// Reads more of it, 0 at its end.
+fn Wire.more(mut w: Wire) -> u64 needs { task.All } fails { Error } {
+    if w.at > 0 {
+        w.kept.drop_front(w.at)
+        w.at = 0
+    }
+    let piece = Vec.zeroed_u8(PIECE)
+    let n = w.read(mut piece[0..PIECE])?
+    w.kept.push_bytes(piece[0..n])
+    n
+}
+
+priv fn Wire.read(mut w: Wire, mut buf: [u8]) -> u64 needs { task.All } fails { Error } {
+    if w.stream.is_empty() {
+        fail gone()
+    }
+    if w.out.is_empty() {
+        return w.stream[0].read(mut buf) catch { e => fail of(e) }
+    }
+    let sent = w.sent
+    let n = w.stream[0].exchange(mut buf, w.out[0..w.out.len()], mut sent, false) catch { e => fail of(e) }
+    w.sent = sent
+    if w.sent >= w.out.len() {
+        w.out = []
+        w.sent = 0
+    }
+    n ?? 0
+}
+
+/// Sends what is still to be sent, and keeps what comes meanwhile, up to
+/// `most` bytes. False once its peer takes no more.
+fn Wire.push(mut w: Wire, most: u64) -> bool needs { task.All } fails { Error } {
+    if w.stream.is_empty() {
+        fail gone()
+    }
+    let piece = Vec.zeroed_u8(PIECE)
+    while w.have() < most {
+        let sent = w.sent
+        let read = w.stream[0].exchange(mut piece[0..PIECE], w.out[0..w.out.len()], mut sent, true) catch { e => fail of(e) }
+        w.sent = sent
+        if read is .Some(n) && n > 0 {
+            w.kept.push_bytes(piece[0..n])
+            continue
+        }
+        // sent, or its end was read: what it still takes goes out
+        break
+    }
+    if w.sent < w.out.len() {
+        let rest = w.out[w.sent..w.out.len()].to_vec()
+        w.sent = w.out.len()
+        if (try w.stream[0].write_all(rest)) is .Err(e) {
+            let said = of(e)
+            if !(said.why is .Closed) {
+                fail said
+            }
+            w.sent += 1
+        }
+    }
+    let taken = w.sent <= w.out.len()
+    w.out = []
+    w.sent = 0
+    taken
+}
+
+/// Keeps what has come by now, up to `most` bytes. What is wrong with the
+/// connection shows when it is read.
+fn Wire.peek(mut w: Wire, most: u64) needs { task.All } {
+    let piece = Vec.zeroed_u8(PIECE)
+    while !w.stream.is_empty() && w.have() < most && (try w.stream[0].try_read(mut piece[0..PIECE])) is .Ok(n) && n > 0 {
+        w.kept.push_bytes(piece[0..n])
+    }
+}
+
+fn Wire.write(w: Wire, bytes: [u8]) needs { task.All } fails { Error } {
+    if w.stream.is_empty() {
+        fail gone()
+    }
+    w.stream[0].write_all(bytes) catch { e => fail of(e) }
+}
+
+/// Up to `most` bytes: those kept first, else what comes.
+priv fn Wire.some(mut w: Wire, mut buf: [u8], most: u64) -> u64 needs { task.All } fails { Error } {
+    let want = std.num.min(buf.len(), most)
+    let have = std.num.min(w.have(), want)
+    if have > 0 {
+        let _ = std.slice.copy_bytes(mut buf[0..have], w.kept[w.at..w.at + have])
+        w.used(have)
+        return have
+    }
+    w.read(mut buf[0..want])?
+}
+
+/// A line that ends in CR LF, without them.
+priv fn Wire.line(mut w: Wire, max: u64) -> Vec<u8> needs { task.All } fails { Error } {
+    let seen = 0u64
+    loop {
+        let lf = std.bytes.find_byte(w.kept[0..w.kept.len()], w.at + seen, w.kept.len(), 10)
+        if lf < w.kept.len() {
+            let line = w.kept[w.at..lf].to_vec()
+            w.used(lf + 1 - w.at)
+            if line.is_empty() || line[line.len() - 1] != 13 || std.bytes.find_byte(line[0..line.len()], 0, line.len() - 1, 13) < line.len() - 1 {
+                fail error(.Malformed, "invalid chunk line ending")
+            }
+            line.truncate(line.len() - 1)
+            return line
+        }
+        seen = w.have()
+        if seen > max {
+            fail error(.Malformed, "chunk line over the limit")
+        }
+        if w.more()? == 0 {
+            fail gone()
+        }
+    }
+}
+
+priv fn chunk_size(line: [u8]) -> u64 fails { Error } {
+    let n = 0u64
+    let at = 0u64
+    while at < line.len() && std.text.is_ascii_hexdigit(line[at]) {
+        if n > 0x0FFF_FFFF_FFFF_FFFF {
+            fail error(.Malformed, "invalid chunk size: overflow")
+        }
+        let c = std.text.ascii_lower(line[at]).to_u64()
+        n = n * 16 + (if c > 57 { c - 87 } else { c - 48 })
+        at += 1
+    }
+    if at == 0 {
+        fail error(.Malformed, "Invalid chunk size line: missing size digit")
+    }
+    while at < line.len() && (line[at] == 32 || line[at] == 9) {
+        at += 1
+    }
+    if at < line.len() && line[at] != ';' {
+        fail error(.Malformed, "Invalid chunk size line: Invalid Size")
+    }
+    n
+}
+
+/// The next bytes of the body `rest` tells of, 0 at its end.
+fn Wire.body(mut w: Wire, mut rest: Rest, mut buf: [u8]) -> u64 needs { task.All } fails { Error } {
+    if buf.is_empty() {
+        return 0
+    }
+    loop {
+        match rest {
+            .Done => return 0,
+            .Length { left } => {
+                let n = w.some(mut buf, left)?
+                if n == 0 {
+                    fail error(.Closed, "end of file before message length reached")
+                }
+                rest = if n == left { Rest.Done } else { Rest.Length { left: left - n } }
+                return n
+            }
+            .Chunk { left } => {
+                let n = w.some(mut buf, left)?
+                if n == 0 {
+                    fail error(.Closed, "unexpected EOF during chunk size line")
+                }
+                rest = if n == left { Rest.ChunkEnd } else { Rest.Chunk { left: left - n } }
+                return n
+            }
+            .ToEnd => {
+                let n = w.some(mut buf, std.u64.MAX)?
+                if n == 0 {
+                    rest = Rest.Done
+                }
+                return n
+            }
+            .ChunkEnd => {
+                if !w.line(LINE_BYTES)?.is_empty() {
+                    fail error(.Malformed, "Invalid chunk body CR")
+                }
+                rest = Rest.Size
+            }
+            .Size => {
+                let size = chunk_size(w.line(LINE_BYTES)?)?
+                rest = if size > 0 { Rest.Chunk { left: size } } else { Rest.Done }
+                if size == 0 {
+                    w.trailers()?
+                }
+            }
+        }
+    }
+}
+
+/// Reads past the trailers, which nobody here asks for.
+priv fn Wire.trailers(mut w: Wire) needs { task.All } fails { Error } {
+    let bytes = 0u64
+    loop {
+        let line = w.line(LINE_BYTES)?
+        if line.is_empty() {
+            return
+        }
+        bytes += line.len()
+        if bytes > LINE_BYTES {
+            fail error(.Malformed, "chunk trailers bytes over limit")
+        }
+        let _ = read_header(line) catch { _ => fail error(.Malformed, "invalid trailer") }
+    }
+}
+
+/// All of that body, or `.TooLarge` past `max`.
+fn Wire.whole(mut w: Wire, mut rest: Rest, max: u64) -> Vec<u8> needs { task.All } fails { Error } {
+    if rest is .Length { left } && left > max {
+        fail error(.TooLarge, "length limit exceeded")
+    }
+    let out: Vec<u8> = []
+    let piece = Vec.zeroed_u8(PIECE)
+    loop {
+        let n = w.body(mut rest, mut piece[0..PIECE])?
+        if n == 0 {
+            return out
+        }
+        if out.len() + n > max {
+            fail error(.TooLarge, "length limit exceeded")
+        }
+        out.push_bytes(piece[0..n])
+    }
+}
+
+/// Bytes of a body going out, as `sends` has it, `head` before them.
+fn Wire.send(w: Wire, move head: Vec<u8>, mut sends: Sends, bytes: [u8]) needs { task.All } fails { Error } {
+    put(mut head, mut sends, bytes)
+    if !head.is_empty() {
+        w.write(head)?
+    }
+}
+
+/// `bytes` of a body after what is there, as `sends` has it.
+fn put(mut head: Vec<u8>, mut sends: Sends, bytes: [u8]) {
+    match sends {
+        .Nothing => {}
+        .Exactly { left } => {
+            // no more than was said, as hyper has it
+            let n = std.num.min(left, bytes.len())
+            sends = Sends.Exactly { left: left - n }
+            head.push_bytes(bytes[0..n])
+        }
+        .Chunks => if !bytes.is_empty() {
+            head.push_str(std.text.ascii_upper_str(base.fmt(bytes.len(), "x")))
+            head.push_str("\r\n")
+            head.push_bytes(bytes)
+            head.push_str("\r\n")
+        }
+        .ToClose => head.push_bytes(bytes),
+    }
+}
+
+/// The body's end. False when it was not all sent: the connection cannot go
+/// on.
+fn Wire.finish(w: Wire, sends: Sends) -> bool needs { task.All } fails { Error } {
+    match sends {
+        .Nothing => true,
+        .Exactly { left } => left == 0,
+        .Chunks => {
+            w.write(std.bytes.of_str("0\r\n\r\n"))?
+            true
+        }
+        .ToClose => false,
+    }
+}

@@ -1,0 +1,401 @@
+/// Wiping a person (docs/api.md, Operators): the pure parts of the
+/// operator's wipe, which deletes everything that is a person's or their
+/// agents' and frees their email and sign-in, so their next sign-in is a
+/// new person. The router runs it (cell/src/wipe.rs), the Registry keeps
+/// its progress and locks the person while it runs (cell/src/registry/
+/// wipe.rs); this file decides what those two would otherwise each decide:
+///
+/// - **whom** an operator names (`named`): an email or an identity;
+/// - **the steps**, in their order (`STEPS`), and how far a wipe has got
+///   (`Progress`): each step is idempotent, a step is done only after the
+///   one before it, and a wipe run again picks up at its first step not
+///   done, so a wipe cut anywhere (a crash, a timeout, a vendor's error)
+///   finishes when it is run again;
+/// - **the confirmation** a wipe takes (`confirmed`): the identity the dry
+///   run named, so an email that changed hands between the two is never
+///   the wrong person wiped;
+/// - **what a report shows** (`listed`): counts, and a bounded list of names.
+namespace fragment.core.wipe
+
+/// The names of fragments a report lists (its counts are whole).
+pub const NAMES_SHOWN_MAX: u64 = 50
+
+/// How long one wipe call works before it answers, the step it was in left
+/// for the next call: a step's every unit (a fragment, a page of saves) is
+/// bounded, so a call ends within this and one unit. The CLI calls again
+/// until the wipe is done.
+pub const CALL_BUDGET_MS: i64 = 20_000
+
+/// How long the CLI waits for a call's answer: its budget, then the one
+/// unit a step begun by the deadline may take. The longest is a call's
+/// first account at the `connections` step, which begins however slowly
+/// Pipes listed (`wipe_connections::end_account`): a list, a vend and a
+/// revoke, each within the vendor's 30 s, with the registry's asks
+/// between (the cell asserts it covers them). A client that lets go
+/// sooner cuts the call's work, and a slow vendor would keep every call
+/// from moving the wipe on.
+pub const CALL_ANSWER_MS: i64 = CALL_BUDGET_MS + 120_000
+
+/// Fragments one call ends or leaves at most (the rest are the next call's).
+pub const FRAGMENTS_PER_CALL: u64 = 64
+
+/// Whom an operator names: a person's email, or an identity (a wipe of one
+/// whose sign-ins are gone, or one finished, is named by its identity).
+@derive(Eq)
+pub enum Named {
+    /// A person's email (lower case), as a sign-in verified it.
+    Email(str),
+    Identity(str),
+}
+
+/// Why a wipe is refused before anything changes: each is the operator's
+/// to correct.
+@derive(Eq)
+pub enum Refusal {
+    /// Neither an email nor an identity.
+    Malformed(str),
+    /// An agent is wiped with its owner, never alone.
+    NotAPerson,
+    /// A wipe names the identity its dry run named.
+    Unconfirmed,
+    /// The person named is not the one the confirmation names.
+    Mismatch { named: str, confirmed: str },
+    /// An operator known by their identity wipes it: the wipe would
+    /// delete the keys and sessions it is asked with, so it could never
+    /// be run again (a dedicated operator key, held by no one, wipes
+    /// anyone, its holder included).
+    Themselves,
+}
+
+pub fn Refusal.message(me: Refusal) -> str {
+    match me {
+        .Malformed(what) => "${base.quoted(what)} is neither an email nor an identity (an npub)",
+        .NotAPerson => "that is an agent: an agent is wiped with its owner, so name the person",
+        .Unconfirmed => "a wipe names, in `confirm`, the identity its dry run answered",
+        .Mismatch { named, confirmed } => {
+            "the person named is $named, not $confirmed, whom the confirmation names: run the dry run again"
+        }
+        .Themselves => {
+            "an operator known by their identity does not wipe it (the wipe ends the keys it is asked with): sign with an operator key no one holds"
+        }
+    }
+}
+
+/// Whom `text` names: an npub an identity, else an email the person's.
+pub fn named(text: str) -> Named fails { Refusal } {
+    if fragment.core.npub.is_identity(text) {
+        return Named.Identity("$text")
+    }
+    if fragment.core.mail.valid_address(text) {
+        return Named.Email(std.text.ascii_lower_str(text))
+    }
+    fail Refusal.Malformed(base.first_chars(text, 80))
+}
+
+/// A wipe's confirmation: the identity the dry run answered, exactly.
+pub fn confirmed(identity: str, confirm: Option<str>) fails { Refusal } {
+    assert fragment.core.npub.is_identity(identity) // a wipe confirms an identity the registry named
+    match confirm {
+        .None | .Some("") => fail Refusal.Unconfirmed,
+        .Some(c) if c == identity => {},
+        .Some(c) => fail Refusal.Mismatch { named: "$identity", confirmed: base.first_chars(c, 80) },
+    }
+}
+
+/// Whether an operator may wipe `person`: one known only by a key always
+/// may; one known by their identity may not wipe that identity
+/// (`Refusal::Themselves`).
+pub fn may_wipe(operator_identity: Option<str>, person: str) fails { Refusal } {
+    match operator_identity {
+        .Some(me) if me == person => fail Refusal.Themselves,
+        _ => {},
+    }
+}
+
+/// The steps of a wipe after it began (the Registry's `begin` locked the
+/// person: their sessions and keys ended, no sign-in or agent made for
+/// them), in the order they run. Each is idempotent.
+@derive(Copy, Eq, Ord, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum Step {
+    /// Their computer: its container destroyed, its saves deleted from R2,
+    /// its storage emptied (its snapshot's id with it).
+    Computer,
+    /// Every fragment they own ended, through the delete's end of life,
+    /// each with its repo to delete.
+    Fragments,
+    /// Their and their agents' memberships in other people's fragments.
+    Memberships,
+    /// The ended fragments' cleanup done: their members' lists told, their
+    /// apps' databases, blobs and repos deleted.
+    Cleanup,
+    /// Their ledger, and their Vault (its secrets).
+    Ledger,
+    /// Their and their agents' lists of fragments (`Principal`s).
+    Lists,
+    /// Their picture's bytes (where no one else's is the same picture).
+    Pictures,
+    /// Their org (docs/billing.md): their place in it goes; an org it ends
+    /// (no one else in it, or they its last admin) loses every row and its
+    /// subscription, canceled at once, its Stripe customer kept (invoices,
+    /// tax, refunds) and the registry's link to it dropped; one whose
+    /// subscription their card pays has it canceled; any other has its
+    /// seats' count pushed. Done once Stripe has what the seats say.
+    Billing,
+    /// Their connections (FIN-588; `wipe_connections`): each account WorkOS
+    /// Pipes holds for their WorkOS user, its grant revoked at its provider,
+    /// then deleted at Pipes. Before `Registry`, which forgets their WorkOS
+    /// user and their connections' fences, and after `Computer`, so a
+    /// provider's fault never keeps their computer working; and where every
+    /// wipe begun before it was a step (2026-11-23) and not finished still
+    /// reaches it (`Progress::recorded`).
+    Connections,
+    /// The Registry's rows: identities, keys, sign-ins, sessions.
+    Registry,
+}
+
+/// Every step, in order. A step added is added just before `Registry`, the
+/// last, so a wipe begun before it was a step and not finished runs it too
+/// (a stored count is of the steps before it: `Billing`, 2026-10-17;
+/// `Connections`, 2026-11-23); one finished then stays finished
+/// (`Progress::recorded`).
+pub const STEPS: [Step; 10] = [
+    Step.Computer,
+    Step.Fragments,
+    Step.Memberships,
+    Step.Cleanup,
+    Step.Ledger,
+    Step.Lists,
+    Step.Pictures,
+    Step.Billing,
+    Step.Connections,
+    Step.Registry,
+]
+
+// the steps fit a small count
+priv const HOLDS_1: () = { assert STEPS.len() == 10 && STEPS.len() <= u8.MAX.to_u64() }
+
+pub fn Step.name(move me: Step) -> str {
+    match me {
+        .Computer => "computer",
+        .Fragments => "fragments",
+        .Memberships => "memberships",
+        .Cleanup => "cleanup",
+        .Ledger => "ledger",
+        .Lists => "lists",
+        .Pictures => "pictures",
+        .Billing => "billing",
+        .Connections => "connections",
+        .Registry => "registry",
+    }
+}
+
+/// Its place in `STEPS`.
+pub fn Step.index(move me: Step) -> u32 {
+    let i = base.must(STEPS.find_index({ s => s == me }), "every step is in STEPS")
+    base.must(nums.to_u32(i), "the steps are few")
+}
+
+/// How far a wipe has got: how many of `STEPS` are done. The Registry keeps
+/// it (`wipes.done`); the router asks it which step is next.
+@derive(Copy, Eq)
+pub struct Progress {
+    priv done: u32,
+}
+
+/// A step reported done.
+@derive(Copy, Eq)
+pub enum Completed {
+    /// It was the next step: the wipe moved on.
+    Advanced,
+    /// It was done already (a wipe run twice at once, or a report lost and
+    /// sent again): nothing changes.
+    Replayed,
+}
+
+/// A step reported done before the steps ahead of it: a bug in the caller,
+/// never a state to keep.
+@derive(Copy, Eq)
+pub struct OutOfOrder {
+    pub step: Step,
+    pub next: Option<Step>,
+}
+
+/// A stored count no wipe makes: the row is corrupt.
+@derive(Copy, Eq)
+pub struct Corrupt { pub v0: i64 }
+
+impl std.Default for Progress {
+    fn default() -> Progress {
+        Progress.new()
+    }
+}
+
+/// A wipe just begun: no step done.
+pub fn Progress.new() -> Progress {
+    Progress { done: 0 }
+}
+
+/// As a report counts it (`WipeFacts::done`): every step done is
+/// finished.
+pub fn Progress.stored(done: i64) -> Progress fails { Corrupt } {
+    let n = ints.u32(done) catch { _ => fail Corrupt { v0: done } }
+    if n.to_u64() > STEPS.len() { fail Corrupt { v0: done } }
+    Progress { done: n }
+}
+
+/// As the Registry's row keeps it: its count, and whether it finished
+/// (`finished_at`). A finished wipe stays finished when a step is added
+/// after it ran (`Billing`, 2026-10-17; `Connections`, 2026-11-23: it
+/// ran the steps there were); an unfinished one has a step left.
+pub fn Progress.recorded(done: i64, finished: bool) -> Progress fails { Corrupt } {
+    let n = ints.u32(done) catch { _ => fail Corrupt { v0: done } }
+    let p = if finished && n.to_u64() <= STEPS.len() {
+        Progress { done: STEPS.len().to_u32() }
+    } else if !finished && n.to_u64() < STEPS.len() {
+        Progress { done: n }
+    } else {
+        fail Corrupt { v0: done }
+    }
+    assert p.finished() == finished // a row's finish and its count agree
+    p
+}
+
+/// The count to store.
+pub fn Progress.done(move me: Progress) -> u32 {
+    assert me.done.to_u64() <= STEPS.len() // progress counts at most every step
+    me.done
+}
+
+/// The step to run next, or `None` once every step is done.
+pub fn Progress.next(move me: Progress) -> Option<Step> {
+    let at = me.done.to_u64()
+    if at < STEPS.len() { .Some(STEPS[at]) } else { .None }
+}
+
+/// Every step is done: the person is wiped.
+pub fn Progress.finished(move me: Progress) -> bool {
+    me.next().is_none()
+}
+
+/// Whether `step` is done.
+pub fn Progress.has_done(move me: Progress, step: Step) -> bool {
+    step.index() < me.done
+}
+
+/// `step` is done: the wipe moves past it, or (done already) stays.
+pub fn Progress.complete(mut me: Progress, step: Step) -> Completed fails { OutOfOrder } {
+    let before = me.done
+    let at = step.index()
+    let completed = match at.cmp(me.done) {
+        .Less => Completed.Replayed,
+        .Equal => {
+            me.done += 1
+            Completed.Advanced
+        }
+        .Greater => fail OutOfOrder { step, next: me.next() },
+    }
+    assert me.done >= before && me.done <= before + 1 // a step moves a wipe one step at most, never back
+    assert me.has_done(step) // a completed step is done
+    completed
+}
+
+/// One ended life of a fragment, and what its cleanup has left, as the
+/// fragment answers a wipe's `wipe/end` (cell/src/ended.rs `ended_lives`).
+@derive(Default, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct LifeLeft {
+    pub incarnation: i64,
+    /// Members' lists still to tell.
+    pub lists: u64,
+    /// Its app's database or blobs remain.
+    pub stored: bool,
+    /// Its repo is still to delete.
+    pub repo: bool,
+    /// The most failed tries of a part left.
+    pub tries: u64,
+    /// The last error of a part left (`part: error`), when one failed.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub error: Option<str>,
+}
+
+/// The ended lives one fragment's answer names at most (an object has one
+/// a delete or a wipe, rarely more).
+pub const LIVES_SHOWN_MAX: u64 = 8
+
+/// The fragments a cleanup's note names at most (`cleaning` names them all,
+/// up to `NAMES_SHOWN_MAX`).
+pub const NOTE_FRAGMENTS_MAX: u64 = 5
+
+/// What a fragment's ended lives have left, as a wipe's report says it.
+pub fn cleaning(name: str, lives: [LifeLeft]) -> fragment.proto.wipe.Cleaning {
+    let c = fragment.proto.wipe.Cleaning { fragment: name.clone(), ..std.Default.default() }
+    // the latest life's error first: the one a wipe ended
+    for l in seq.first_of(seq.reversed(lives), LIVES_SHOWN_MAX) {
+        c.lists += l.lists
+        c.stored = c.stored || l.stored
+        c.repo = c.repo || l.repo
+        c.tries = std.num.max(c.tries, l.tries)
+        if c.error.is_none() {
+            c.error = match l.error { .Some(e) => .Some(fragment.core.ended.kept_error(e)), .None => .None }
+        }
+    }
+    c.held = fragment.core.ended.held((nums.to_i64(c.tries) ?? i64.MAX))
+    c
+}
+
+/// One fragment in a cleanup's note: what it has left, its tries, its error.
+priv fn one(c: fragment.proto.wipe.Cleaning) -> str {
+    let parts: Vec<str> = []
+    if c.lists > 0 {
+        parts.push("${c.lists} list${if c.lists == 1 { "" } else { "s" }}")
+    }
+    if c.stored {
+        parts.push("app database or blobs")
+    }
+    if c.repo {
+        parts.push("repo")
+    }
+    let tries = if c.tries > 0 { ", ${c.tries} failed tries" } else { "" }
+    let error = match c.error { .Some(e) => "; last: $e", .None => "" }
+    "${c.fragment} (${std.text.join(parts, ", ")}$tries$error)"
+}
+
+/// The first `NOTE_FRAGMENTS_MAX` of `list`, and how many more there are.
+priv fn names_of(list: [fragment.proto.wipe.Cleaning]) -> str {
+    let shown = seq.map(seq.first_of(list, NOTE_FRAGMENTS_MAX), { c => one(c) })
+    let more = if list.len() > NOTE_FRAGMENTS_MAX { "; and ${list.len() - NOTE_FRAGMENTS_MAX} more" } else { "" }
+    "${std.text.join(shown, "; ")}$more"
+}
+
+/// The `cleanup` step's note when fragments are not cleaned yet: those held
+/// (failed past their tries, or refused) named first, with their errors, so
+/// a stuck cleanup says why; else what is still going. Bounded: at most
+/// `NOTE_FRAGMENTS_MAX` fragments, each error `ended::ERROR_MAX_CHARS`.
+pub fn cleanup_note(left: [fragment.proto.wipe.Cleaning]) -> str {
+    assert !left.is_empty() // a note says what is left
+    let (held, going) = seq.parted(left, { c => c.held })
+    let failed = "failed: ${held.len()} fragment(s) held after their tries (each wipe call tries them again): ${names_of(held)}"
+    match (held.is_empty(), going.is_empty()) {
+        (true, _) => "still cleaning ${going.len()} fragment(s): ${names_of(going)}",
+        (false, true) => failed,
+        (false, false) => "$failed. Still cleaning ${going.len()}: ${names_of(going)}",
+    }
+}
+
+/// `names` as a report lists them (`fragment_proto::wipe::Listed`): sorted,
+/// each once, all counted, the first `NAMES_SHOWN_MAX` shown.
+pub fn listed(names: Vec<str>) -> fragment.proto.wipe.Listed {
+    let all: Vec<str> = names.clone()
+    all.sort()
+    all.dedup()
+    let count = all.len()
+    let more = all.len() > NAMES_SHOWN_MAX
+    all.truncate(NAMES_SHOWN_MAX)
+    assert all.len() <= NAMES_SHOWN_MAX && all.len() <= count // a report's names are bounded
+    fragment.proto.wipe.Listed { count, names: all, more }
+}
+

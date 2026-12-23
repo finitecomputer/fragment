@@ -1,0 +1,85 @@
+/// Locks by name: one holder of a name at a time, and no lock kept for a
+/// name nobody holds. The Rust's `RefCell<BTreeMap<String, Arc<Mutex<()>>>>`
+/// with an `OwnedMutexGuard` and a `Drop` that takes the last holder's entry
+/// out, twice over (channels.rs `settling`, searchable.rs `search_sending`).
+namespace fragment.cell.lanes
+
+/// `.clone()` is the same lanes, as a `RefCell`'s is.
+pub struct Lanes {
+    priv lanes: worker.RefCell<sorted.Map<str, Lane>>,
+}
+
+/// One name's lock, and how many hold it or wait for it.
+priv struct Lane {
+    priv lock: worker.Mutex,
+    priv holders: u64,
+}
+
+/// A name held. It must be let go: `defer held.let_go()` beside its making.
+pub linear struct Lease {
+    priv lanes: Lanes,
+    priv name: str,
+    priv held: worker.Held,
+}
+
+/// Made with its object, before `serve`, so it lives as long.
+pub fn Lanes.new() -> Lanes needs { worker.Host } {
+    Lanes { lanes: worker.RefCell.new<sorted.Map<str, Lane>>(sorted.Map.new<str, Lane>()) }
+}
+
+/// Waits for `name`'s turn, then holds it.
+pub fn Lanes.hold(l: Lanes, name: str) -> Lease needs { worker.Host } {
+    let lock = l.entered(name)
+    let held = lock.lock()
+    Lease { lanes: l.clone(), name: name.clone(), held }
+}
+
+/// Holds `name`, if nobody does or waits to.
+pub fn Lanes.try_hold(l: Lanes, name: str) -> Option<Lease> needs { worker.Host } {
+    let lock = l.entered(name)
+    match move lock.try_lock() {
+        .Some(held) => .Some(Lease { lanes: l.clone(), name: name.clone(), held }),
+        .None => {
+            l.left(name)
+            .None
+        }
+    }
+}
+
+/// How many names are held or waited for.
+pub fn Lanes.len(l: Lanes) -> u64 needs { worker.Host } {
+    l.lanes.with({ mut lanes => lanes.len() })
+}
+
+pub fn Lanes.has(l: Lanes, name: str) -> bool needs { worker.Host } {
+    l.lanes.with({ mut lanes => lanes.contains(name) })
+}
+
+/// Lets the name go: whoever waits for it is next, and with no one waiting
+/// its entry goes, so there are only names in flight.
+pub fn Lease.let_go(move l: Lease) needs { worker.Host } {
+    let Lease { lanes, name, held } = move l
+    held.release()
+    lanes.left(name)
+}
+
+priv fn Lanes.entered(l: Lanes, name: str) -> worker.Mutex needs { worker.Host } {
+    let known = l.lanes.with({ mut lanes => lanes.get(name) })
+    // made in an event, kept past it: another event may wait for it
+    let lane = known ?? Lane { lock: worker.Mutex.new().keep(), holders: 0 }
+    let lock = lane.lock
+    lane.holders += 1
+    let _ = l.lanes.with({ mut lanes => lanes.insert(name.clone(), lane.clone()) })
+    lock
+}
+
+priv fn Lanes.left(l: Lanes, name: str) needs { worker.Host } {
+    let lane = l.lanes.with({ mut lanes => lanes.get(name) }) ?? base.broken("a lane is let go once")
+    if lane.holders <= 1 {
+        let _ = l.lanes.with({ mut lanes => lanes.remove(name) })
+        lane.lock.forget()
+        return
+    }
+    lane.holders -= 1
+    let _ = l.lanes.with({ mut lanes => lanes.insert(name.clone(), lane.clone()) })
+}

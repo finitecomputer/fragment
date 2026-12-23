@@ -1,0 +1,8 @@
+Package { name: "fragment.bridge", deps: [
+    Dep { name: "fragment.base", source: .Path { path: "../base" } },
+    Dep { name: "fragment.os", source: .Path { path: "../os" }, allow_ffi: true },
+    Dep { name: "fragment.native", source: .Path { path: "../native" }, allow_ffi: true },
+    Dep { name: "fragment.formats", source: .Path { path: "../formats" } },
+    Dep { name: "fragment.sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true },
+    Dep { name: "fragment.secp", source: .Path { path: "../secp" } },
+], ffi: Ffi {} }

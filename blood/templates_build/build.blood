@@ -1,0 +1,313 @@
+// Writes templates/index.blood: the files the release serves from the
+// cell's Static Assets, as an index of each one's path, SHA-256 and size
+// (the cell reads a file's bytes by its hash: cell/src/assets.rs); and,
+// where Rust has the `embed` feature, their bytes in packages of their own
+// (the CLI, xtask, which writes them into the assets, and the e2e). They
+// are one `Template` per directory under templates/ (every file but src/,
+// which holds sources of committed bundles) and `ALL`; the shell's files
+// (cell/shell/, `SHELL`); and the shared browser files (cell/, `BROWSER`),
+// agent docs (cli/SKILL.md, cli/GUIDE.md) and an export's README
+// (crates/core/src/export_readme.md). Each template's release, a hash of
+// its paths and bytes, is made here, so a cell that never holds the bytes
+// names it all the same.
+//
+// Blood has no features. Where the Rust is built without `platform` (the
+// CLI), use `SCAFFOLDS`, the templates a person or an agent scaffolds, for
+// its `ALL`, and `fragment.templates_embed` for its bytes: neither a blessed
+// template nor the shell is in it. `fragment.templates_embed_platform` holds
+// the rest.
+//
+// The pages `PAGES` names are built (bundle.blood), not held as written: the
+// shell's and the chat, Telegram and Session Archive pages, their scripts
+// bundled and every script and stylesheet of their own named by its hash.
+// Each built file is a file of its template or the shell like any other,
+// from the build's own folder; the shell's sources its bundle holds are no
+// file of the release (nothing asks for them), while a template's stay at
+// their names.
+//
+// A template may hold another's files through a symlink (the chat's
+// agent.png is the agent's, and so is the shell's): one asset, and
+// embedded, its bytes are in a binary once. A symlink in a template that
+// leaves templates/ fails the build.
+namespace fragment.templates_build
+
+/// The pages the release builds (bundle.blood), each where it sits: the
+/// shell's (`shell`, cell/shell/), or a blessed template's site/, and how
+/// it names a file beside it.
+priv const PAGES: [(str, str); 6] = [("chat", "./"), ("sessions", "./"), ("shell", "/__shell/"), ("telegram", "./"), ("simplex", "./"), ("slack", "./")]
+
+priv const BROWSER: [(str, str); 9] = [
+    ("CLIENT_JS", "client.mjs"),
+    ("CLIENT_CSS", "fragment.css"),
+    ("FILES_JS", "files.mjs"),
+    ("FILES_CSS", "files.css"),
+    ("MARKDOWN_JS", "markdown.mjs"),
+    ("ADD_JS", "add.mjs"),
+    ("ADD_CSS", "add.css"),
+    ("SW_JS", "sw.js"),
+    ("COMMENTS_JS", "comments.mjs"),
+]
+
+priv const DOCS: [(str, str); 3] = [("SKILL_MD", "cli/SKILL.md"), ("GUIDE_MD", "cli/GUIDE.md"), ("EXPORT_README", "crates/core/src/export_readme.md")]
+
+/// Every file under `dir`, by its path from `root` and where it is.
+priv fn collect(dir: str, root: str, mut out: Vec<(str, str)>) needs { os.All } {
+    let .Ok(entries) = try files.read_dir(dir) else { return }
+    for entry in entries {
+        if entry.name == "src" || entry.name == ".DS_Store" {
+            continue
+        }
+        if files.is_dir(entry.path) {
+            collect(entry.path, root, mut out)
+        } else {
+            out.push((base.must(paths.strip_prefix(entry.path, root), "it is there"), entry.path.clone()))
+        }
+    }
+}
+
+/// One file of the release: its path, and its bytes' hash and size.
+struct Entry {
+    path: str,
+    sha256: str,
+    size: u64,
+}
+
+/// Every distinct file's bytes, once, by their hash: the CLI's own, and the
+/// rest.
+struct Bytes {
+    scaffolds: sorted.Map<str, Vec<u8>>,
+    platform: sorted.Map<str, Vec<u8>>,
+}
+
+priv fn Bytes.entry(mut me: Bytes, path: str, move bytes: Vec<u8>, platform: bool) -> Entry {
+    let sha256 = std.enc.hex_str(std.crypto.sha256(bytes))
+    let e = Entry { path: path.clone(), sha256: sha256.clone(), size: bytes.len() }
+    if !platform {
+        let _ = me.scaffolds.insert(sha256, bytes)
+    } else if !me.scaffolds.contains(sha256) {
+        let _ = me.platform.insert(sha256, bytes)
+    }
+    e
+}
+
+/// What the build made: `index.blood`'s text, and the bytes it names.
+struct Release {
+    index: str,
+    bytes: Bytes,
+}
+
+/// The templates the platform serves from its release, as
+/// templates/blessed_names.blood lists them (Rust's `include!`).
+priv fn blessed_names(out: str) -> Vec<str> needs { os.All } {
+    let text = read_text(paths.join(out, "templates/blessed_names.blood"))
+    let (_, list) = base.must(base.split_once(text, "= ["), "the list")
+    let quoted = list.split("\"")
+    let names: Vec<str> = []
+    for i in 0..quoted.len() {
+        if i % 2 == 1 { names.push(quoted[i].clone()) }
+    }
+    names
+}
+
+/// The release's index and bytes, its built pages in `web`.
+priv fn release_of(repo: str, blood: str, web: str) -> Release needs { os.All, std.sys.Env } {
+    let tdir = paths.join(repo, "templates")
+    let blessed = blessed_names(blood)
+    let names: Vec<str> = []
+    let folders = files.read_dir(tdir) catch { e => base.broken("templates/: $e") }
+    for e in folders {
+        if files.is_dir(e.path) { names.push(e.name.clone()) }
+    }
+    names.sort()
+    assert blessed.all({ n => names.contains(n) })
+    // the CLI's first, so a file both hold is among its bytes
+    let bytes = Bytes { scaffolds: sorted.Map.new(), platform: sorted.Map.new() }
+    let docs = ""
+    for (name, at) in DOCS {
+        let file = base.must(paths.file_name(at), "a doc is a file")
+        docs.push("pub const $name: File = ${shown(bytes.entry(file, read(paths.join(repo, at)), false))}\n")
+    }
+    // the files a page's build made or named anew (bundle.blood): where, and
+    // path; and the shell's sources its bundle holds, which the release
+    // does not
+    let built: Vec<(str, str)> = []
+    let esbuild = bundle.Esbuild.installed(repo)
+    let src: sorted.Map<str, str> = sorted.Map.new()
+    let declared: Vec<(str, str)> = []
+    let (theirs, own) = seq.parted(names, { n => blessed.contains(n) })
+    for name in own {
+        let _ = src.insert(name.clone(), template_of(name, tdir, web, template_files(esbuild, name, repo, web, mut built), mut bytes, false))
+    }
+    for name in theirs {
+        let found = template_files(esbuild, name, repo, web, mut built)
+        // the tools its skills declare (fragment_core::tools::declared),
+        // each skill's `tools.json`, for `TOOLS_INDEX` below
+        if name == "skills" {
+            declared = found.filter({ pair => pair.0.starts_with("skills/") && pair.0.ends_with("/tools.json") })
+        }
+        let _ = src.insert(name.clone(), template_of(name, tdir, web, found, mut bytes, true))
+    }
+    let index = "$HEAD"
+    for name in names {
+        index.push(base.must(src.get(name), "each is made"))
+    }
+    index.push(templates_list("ALL", names))
+    index.push("/// `ALL` as the CLI's build has it: the templates a person or an agent\n/// scaffolds, none of them blessed.\n")
+    index.push(templates_list("SCAFFOLDS", own))
+    let list: Vec<str> = []
+    for (name, file) in BROWSER {
+        index.push("pub const $name: File = ${shown(bytes.entry(file, read(paths.join(repo, "cell/$file")), true))}\n")
+        list.push(name.clone())
+    }
+    index.push("pub const BROWSER: [File; ${list.len()}] = [${std.text.join(list, ", ")}]\n")
+    let shell_bundled: Vec<str> = []
+    let shell = shell_files(esbuild, repo, web, mut built, mut shell_bundled)
+    index.push("pub const SHELL: [File; ${shell.len()}] = [\n")
+    for (rel, path) in shell {
+        let real = files.canonicalize(path) catch { e => base.broken("cell/shell/$rel: $e") }
+        if !paths.starts_with(real, repo) {
+            base.broken<()>("cell/shell/$rel is a symlink out of the repo")
+        }
+        index.push("    ${shown(bytes.entry(rel, read(real), true))},\n")
+    }
+    index.push("]\n")
+    built.sort()
+    shell_bundled.sort()
+    index.push("/// The files a page's build made or named anew (templates_build): where (`shell`, or a template), and path.\n")
+    index.push("pub const BUILT: [(str, str); ${built.len()}] = [\n")
+    for (at, rel) in built {
+        index.push("    (${base.quoted(at)}, ${base.quoted(rel)}),\n")
+    }
+    index.push("]\n")
+    index.push("/// The files of cell/shell/ the release does not hold: those its page's bundle holds, and its TypeScript's types and config.\n")
+    index.push("pub const SHELL_BUNDLED: [str; ${shell_bundled.len()}] = [\n")
+    for rel in shell_bundled {
+        index.push("    ${base.quoted(rel)},\n")
+    }
+    index.push("]\n")
+    index.push(docs)
+    let tools = tools_index(declared)
+    index.push("/// Every blessed skill's declared tools, by its directory (fragment.core.tools.declared.Index).\n")
+    index.push("pub const TOOLS_INDEX: File = ${shown(bytes.entry("tools-index.json", std.bytes.of_str(tools), true))}\n")
+    Release { index, bytes }
+}
+
+priv fn templates_list(name: str, names: [str]) -> str {
+    "pub const $name: [Template; ${names.len()}] = [${std.text.join(seq.map(names, { n => std.text.upper(n) }), ", ")}]\n"
+}
+
+/// `page` built (bundle.blood), when `at` is one of `PAGES`.
+priv fn page(esbuild: bundle.Esbuild, at: str, dir: str, repo: str, web: str) -> Option<bundle.Made> needs { os.All } {
+    let (_, link) = seq.find(PAGES, { pair => pair.0 == at })?
+    .Some(bundle.build(esbuild, bundle.Page { dir: dir.clone(), link }, repo, paths.join(web, at)))
+}
+
+/// A template's files, by path and where each is, in path order.
+priv fn template_files(esbuild: bundle.Esbuild, name: str, repo: str, web: str, mut built: Vec<(str, str)>) -> Vec<(str, str)> needs { os.All } {
+    let dir = paths.join(repo, "templates/$name")
+    let found: Vec<(str, str)> = []
+    collect(dir, dir, mut found)
+    // its page built (bundle.blood), in place of its own; its sources stay
+    if page(esbuild, name, paths.join(dir, "site"), repo, web) is .Some(made) {
+        found.retain({ pair => pair.0 != "site/index.html" })
+        for b in made.files {
+            built.push((name.clone(), "site/${b.rel}"))
+            found.push(("site/${b.rel}", b.path.clone()))
+        }
+    }
+    found.sort()
+    found
+}
+
+/// A template's constant: its files' entries, and its release.
+priv fn template_of(name: str, tdir: str, web: str, found: [(str, str)], mut bytes: Bytes, platform: bool) -> str needs { os.All } {
+    let release = std.crypto.Sha256.new()
+    let entries = ""
+    for (rel, path) in found {
+        let real = files.canonicalize(path) catch { e => base.broken("templates/$name/$rel: $e") }
+        if !paths.starts_with(real, tdir) && !paths.starts_with(real, web) {
+            base.broken<()>("templates/$name/$rel is a symlink out of templates/")
+        }
+        let held = read(real)
+        // which release of the template a fragment runs (blessed.blood `release`)
+        release.update(std.bytes.of_str(rel))
+        release.update([0])
+        release.update(held)
+        release.update([0])
+        entries.push("        ${shown(bytes.entry(rel, held, platform))},\n")
+    }
+    let hash = std.enc.hex_str(release.finish()[..12])
+    "pub const ${std.text.upper(name)}: Template = Template {\n    name: ${base.quoted(name)},\n    release: ${base.quoted(hash)},\n    files: [\n$entries    ],\n}\n"
+}
+
+/// The shell's files, its page built in place of its own.
+priv fn shell_files(esbuild: bundle.Esbuild, repo: str, web: str, mut built: Vec<(str, str)>, mut shell_bundled: Vec<str>) -> Vec<(str, str)> needs { os.All } {
+    let shell = paths.join(repo, "cell/shell")
+    assert files.is_dir(shell) // cell/shell/: the platform's files hold the shell's
+    let found: Vec<(str, str)> = []
+    collect(shell, shell, mut found)
+    // its sources are files too: the shell has no src/ to skip
+    assert !files.exists(paths.join(shell, "src")) // cell/shell/src would be skipped
+    // its page built (bundle.blood), in place of its own: shell.js
+    // bundled, its stylesheets by their hash, and the sources the
+    // bundle holds no file of the release
+    let made = base.must(page(esbuild, "shell", shell, repo, web), "the shell's page is built")
+    let kept: Vec<(str, str)> = []
+    for (rel, path) in found {
+        let held = made.inputs.contains(files.canonicalize(path) catch { e => base.broken("cell/shell/$rel: $e") })
+        // its TypeScript is source alone, as its config is (`cargo xtask
+        // check` type-checks it: xtask typescript_checks): what the bundle
+        // holds is above, and what is types alone (wire.ts, read with
+        // `import type`) is no file of the release either
+        let source = rel.ends_with(".ts") || rel == "tsconfig.json"
+        if held || source {
+            shell_bundled.push(rel.clone())
+        } else if rel != "index.html" {
+            kept.push((rel.clone(), path.clone()))
+        }
+    }
+    for b in made.files {
+        built.push(("shell", b.rel.clone()))
+        kept.push((b.rel.clone(), b.path.clone()))
+    }
+    kept.sort()
+    kept
+}
+
+/// Every blessed skill's `tools.json`, joined as it is into one index the
+/// platform reads for its agent (cell/src/finite_agent.rs
+/// `declared_tools`): a file of the release, none of the skills
+/// template's own (tests/declared_tools.rs checks each and the join).
+priv fn tools_index(declared: [(str, str)]) -> str needs { os.All } {
+    let skills: Vec<str> = []
+    for (rel, path) in declared {
+        let skill = base.sure(try rel.strip_suffix("/tools.json"), "filtered so")
+        skills.push("{\"skill\":${base.quoted(skill)},\"tools\":${read_text(path).trim()}}")
+    }
+    "{\"skills\":[${std.text.join(skills, ",")}]}\n"
+}
+
+priv fn read(path: str) -> Vec<u8> needs { os.All } {
+    files.read(path) catch { e => base.broken("$path: $e") }
+}
+
+priv fn read_text(path: str) -> str needs { os.All } {
+    files.read_to_string(path) catch { e => base.broken("$path: $e") }
+}
+
+pub fn main() needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        base.broken<()>("usage: blood run templates_build -- REPO (from blood/)")
+    }
+    provide { os.Host } {
+        let repo = files.canonicalize(args[0]) catch { e => base.broken("${args[0]}: $e") }
+        let blood = files.canonicalize(".") catch { e => base.broken(".: $e") }
+        let web = paths.join(blood, "out/templates")
+        files.create_dir_all(web) catch { e => base.broken<()>("$web: $e") }
+        let made = release_of(repo, blood, web)
+        save(paths.join(blood, "templates/index.blood"), made.index)
+        embeds(paths.join(blood, "templates_embed"), "fragment.templates_embed", made.bytes.scaffolds)
+        embeds(paths.join(blood, "templates_embed_platform"), "fragment.templates_embed_platform", made.bytes.platform)
+    }
+}

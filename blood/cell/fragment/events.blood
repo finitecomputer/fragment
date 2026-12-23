@@ -1,0 +1,52 @@
+/// A fragment's object: what the runtime asks it (`impl DurableObject` in Rust), and
+/// what goes on after its answers.
+namespace fragment.cell.fragment
+
+/// Its work past an answer (`waitUntil`, `spawn_local`). The object stays
+/// while one runs, so a job is handed the object, never a copy of it.
+pub enum Job {
+    /// What a write leaves for after its answer (`later`).
+    AfterAnswer,
+    /// Its woke trigger's chance (`woke_chance`).
+    Woke { caller: Caller, name: str },
+    /// The computer it runs on told that its `agent.json` moved
+    /// (`agent_json_moved`).
+    AgentJsonMoved { computer: str },
+    /// The computer it runs on woken for a place its agent joined
+    /// (`agent_joined`).
+    JoinedWake { computer: str },
+    Shared(fragment.cell.later.Work),
+}
+
+pub fn Job.run(move job: Job, me: FragmentCell) needs { worker.Host } {
+    match move job {
+        .AfterAnswer => me.after_answer(),
+        .Woke { caller, name } => me.woke_run(caller, name),
+        .AgentJsonMoved { computer } => fragment.cell.computer.view_changed(me.env, computer, "agent-json"),
+        .JoinedWake { computer } => fragment.cell.runs_on.joined_wake(me.env, computer),
+        .Shared(work) => work.run(),
+    }
+}
+
+/// The one place it hears its events (docs: `worker.serve`). Each event is
+/// an activation of its own, as each call of Rust's handlers is.
+pub fn FragmentCell.on(me: FragmentCell, move ev: worker.Event) -> worker.Answer needs { worker.Host } fails { base.Oops } {
+    match move ev {
+        .Fetch { req, env: _, ctx: _ } => .Response(me.fetch(req)?),
+        .Alarm { .. } => { let _rung = me.alarm()?; .Done }
+        .Message { ws, message } => { me.websocket_message(ws, message)?; .Done }
+        .Closed { ws, code, reason, was_clean } => { me.websocket_close(ws, code.to_u64(), reason, was_clean)?; .Done }
+        .Errored { ws, error } => { me.websocket_error(ws, error.oops())?; .Done }
+        .Task(t) => { t.take<Job>().run(me); .Done }
+        // the app loader's callbacks, by the names js.blood gives them
+        .Call { name, args } => {
+            assert args.len() <= 1 // the loader hands an id, or nothing
+            match name {
+                at if at == fragment.cell.js.AppLoader.START => .Value(me.app_start()?),
+                at if at == fragment.cell.js.AppLoader.CODE => .Value(me.app_code(args[0])?),
+                _ => fail base.oops("a fragment's object has no method $name"),
+            }
+        }
+        _ => fail base.oops("an event a fragment's object does not know"),
+    }
+}

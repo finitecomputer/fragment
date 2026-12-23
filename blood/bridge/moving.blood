@@ -1,0 +1,819 @@
+/// A computer's move onto a disk (docs/computers.md, "A move onto a
+/// disk"): at a sleep of a computer with saves, after its save and under
+/// its hold, `/data` is copied onto a new disk beside it and read back from
+/// the disk's storage before the platform switches it. Two steps, each one
+/// run of the image's `computer-move` by the platform:
+///
+/// - `copy`: a second FPAC daemon mounts the new disk at `DEST`, with its
+///   own state and cache. `/data` is copied onto it, but what the hold's
+///   answer named as left out of the save (gitignore patterns, as the save
+///   reads them). Each file is hashed as it is read: the manifest holds the
+///   copier's SHA-256s, so the check compares with what was read, never
+///   with a second read of `/data`. An image's held copies (`Put`: Hermes'
+///   databases, copied whole under the hold) go where a restore's check
+///   would put them back. The daemon's SIGTERM then ships everything and
+///   posts a clean head.
+/// - `check`: a read-only FPAC mount of that head (FPAC v0.1.2 on, its own
+///   state and cache, so every byte comes from storage), read back against
+///   the manifest: every entry, its kind, size, mode, owner, times and
+///   SHA-256 (a link: its target). Anything else fails the move.
+///
+/// Nothing here writes to `/data`. Each step prints one JSON line, which
+/// the platform logs, and exits 0 only when it did all it says, or when
+/// it waits for a later sleep for a reason that passes (`waits`: an entry
+/// gone as the copy walked, which a rename makes too; an image's own; too
+/// little room on its container's disk, which says so: `room`).
+namespace fragment.bridge.moving
+
+/// Where a move runs: the image's paths, or a test's.
+pub struct Places {
+    /// What moves.
+    pub data: str,
+    /// The hold's answer: what the save left out.
+    pub held: str,
+    /// The new disk, mounted for the copy.
+    pub dest: str,
+    /// The same disk, mounted read-only for the check.
+    pub check: str,
+    /// Each daemon's state and log, and the manifest, on `/run`.
+    pub root: str,
+    /// Each daemon's cache, on the container's disk.
+    pub caches: str,
+}
+
+pub fn Places.image() -> Places {
+    Places {
+        data: "/data",
+        held: "/run/computer/held",
+        dest: "/run/fpac-move/disk",
+        check: "/run/fpac-move/check",
+        root: "/run/fpac-move",
+        caches: "/var/lib/fpac-move",
+    }
+}
+
+priv fn Places.manifest(me: Places) -> str {
+    paths.join(me.root, "manifest.jsonl")
+}
+
+priv fn Places.puts(me: Places) -> str {
+    paths.join(me.root, "puts.json")
+}
+
+/// Entries one move copies at most: past it, the move fails and the
+/// computer stays on its saves.
+pub const ENTRIES_MAX: u64 = 2_000_000
+/// What one read or write of a file moves at most.
+priv const CHUNK_BYTES: u64 = 1 << 20
+/// A mount is waited for this long at most (`disk::MOUNT_MS_MAX`).
+priv const MOUNT_MS_MAX: u64 = 100_000
+/// The unshipped budget the move's daemons are run with (`fpac mount
+/// --unshipped-max`, FPAC v0.1.4 on): FPAC's least, one cut
+/// (`UNSHIPPED_BYTES_MIN`). A copy streams, so it needs no room for a
+/// burst: past one cut unshipped, its writes wait for shipping. With
+/// FPAC's own 4 GiB, a container whose restored `/data` was past about 10
+/// GB never had the room for a move's disk, and so never moved
+/// (FIN-1204). A read-only mount writes nothing, and asks no more.
+priv const UNSHIPPED_BYTES: u64 = 256 << 20
+/// What FPAC keeps free on its cache's disk for everything else on it.
+priv const FPAC_HEADROOM_BYTES: u64 = 2 << 30
+/// A move's daemon's cache, given (`--cache-max`) so FPAC's own floor of
+/// three budgets free is not asked: at most `CACHE_MAX_BYTES`, at least
+/// `CACHE_MIN_BYTES`, with `ROOM_SLACK_BYTES` more left free.
+priv const CACHE_MAX_BYTES: u64 = 2 << 30
+priv const CACHE_MIN_BYTES: u64 = 256 << 20
+priv const ROOM_SLACK_BYTES: u64 = 512 << 20
+/// What a copy needs free on its container's disk: past it, it waits.
+pub const COPY_ROOM_BYTES: u64 = UNSHIPPED_BYTES + FPAC_HEADROOM_BYTES + ROOM_SLACK_BYTES + CACHE_MIN_BYTES
+/// Where the platform tells a computer's owner its disk is filling: at
+/// most `ROOM_TOLD_MAX` of room, what is free less the restore's floor
+/// (`fragment_core::computer::{ROOM_TOLD_MAX, RESTORE_FLOOR_MAX}`, which
+/// this workspace cannot name). A copy that waits for room is told at
+/// once (the platform reads its disk then): it needs less than that.
+priv const TOLD_FREE_BYTES: u64 = 3_000_000_000 + (1 << 28)
+// a copy that waits for room leaves its owner told their disk is filling
+priv const HOLDS_1: () = { assert COPY_ROOM_BYTES < TOLD_FREE_BYTES }
+/// The new disk's root holds this from its format; never moved or checked.
+priv const LOST_FOUND: str = "lost+found"
+/// What a hold's answer is (the cell's `fragment_core::computer::left_out`).
+priv const ANSWER_MAX_BYTES: u64 = 64 * 1024
+priv const PATTERNS_MAX: u64 = 512
+priv const PATTERN_MAX_BYTES: u64 = 256
+
+/// One entry the copy made, as the check must find it.
+@derive(Eq)
+pub struct Entry {
+    /// Its path under the root, `/` between names; `""` the root.
+    pub p: str,
+    /// `d` a folder, `f` a file, `l` a link.
+    pub k: str,
+    /// Its mode's permission bits, its owner and group.
+    pub m: u32,
+    pub u: u32,
+    pub g: u32,
+    /// A file's bytes and their SHA-256.
+    pub s: u64,
+    pub h: Option<str>,
+    /// A link's target.
+    pub t: Option<str>,
+    /// A file's or a folder's modification time (s, ns).
+    pub ts: i64,
+    pub tn: i64,
+}
+
+impl std.Json for Entry {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("p", x.p)
+        o.field("k", x.k)
+        o.field("m", x.m)
+        o.field("u", x.u)
+        o.field("g", x.g)
+        o.field_if(!is_zero(x.s), "s", x.s)
+        o.field_if(x.h.is_some(), "h", x.h)
+        o.field_if(x.t.is_some(), "t", x.t)
+        o.field("ts", x.ts)
+        o.field("tn", x.tn)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Entry.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Entry {
+            p: f.need("p")?,
+            k: f.need("k")?,
+            m: f.need("m")?,
+            u: f.need("u")?,
+            g: f.need("g")?,
+            s: f.or("s", std.Default.default())?,
+            h: f.or("h", std.Default.default())?,
+            t: f.or("t", std.Default.default())?,
+            ts: f.or("ts", std.Default.default())?,
+            tn: f.or("tn", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Entry")
+    }
+}
+
+priv fn is_zero(n: u64) -> bool {
+    n == 0
+}
+
+/// A file an image put in place of what the save left out (Hermes' held
+/// copy of a database): copied from `from` to `to` (under the root) with
+/// its owner and mode, and `replaces` (the live file and its sidecars)
+/// never copied.
+@derive(Eq)
+pub struct Put {
+    pub from: str,
+    pub to: str,
+    pub replaces: Vec<str>,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+/// What a copy did.
+@derive(Default, Eq)
+pub struct Copied {
+    pub entries: u64,
+    pub files: u64,
+    pub bytes: u64,
+    pub links: u64,
+    /// Sockets, pipes and devices: never moved.
+    pub specials: u64,
+    /// Entries gone as the copy walked (a tool's, under the hold).
+    pub gone: u64,
+    pub puts: u64,
+}
+
+/// What the hold's answer leaves out of the save, read as the save reads
+/// it (the cell's `save`, `fragment_core::computer::{SAVED_DIRS,
+/// work_left_out}`): `/data` but its work is one record, which leaves out
+/// every pattern (gitignore, anchored at `/data`); its work is another,
+/// which leaves out only the patterns under `/work/` (that prefix cut),
+/// never one at its top that could reach all of it (`**`), nor the work
+/// itself (Codex on FIN-851: `/work/` in an answer leaves no work out).
+pub struct LeftOut {
+    priv home: fragment.formats.gitignore.Gitignore,
+    priv work: fragment.formats.gitignore.Gitignore,
+    priv work_root: str,
+}
+
+/// Whether the save leaves `path` (under `/data`, a folder when `dir`) out.
+pub fn LeftOut.leaves_out(me: LeftOut, path: str, dir: bool) -> bool {
+    if path == me.work_root {
+        return false
+    }
+    let rules = if paths.starts_with(path, me.work_root) { me.work } else { me.home }
+    rules.matched(path, dir).is_ignore()
+}
+
+pub fn LeftOut.is_empty(me: LeftOut) -> bool {
+    me.home.is_empty()
+}
+
+/// The hold's `answer` read (`LeftOut`); one the platform would refuse fails
+/// the move (the save then kept everything, which no copy matches).
+pub fn left_out(data: str, answer: str) -> LeftOut fails { base.Oops } {
+    if answer.len() > ANSWER_MAX_BYTES {
+        fail base.oops("the hold's answer is ${answer.len()} bytes, past $ANSWER_MAX_BYTES")
+    }
+    let work_root = paths.join(data, "work")
+    let (home, work) = (fragment.formats.gitignore.GitignoreBuilder.new(data), fragment.formats.gitignore.GitignoreBuilder.new(work_root))
+    let n = 0u64
+    for line in answer.lines() {
+        let line = base.trim(line)
+        if line.is_empty() {
+            continue
+        }
+        n += 1
+        let ok = line.len() <= PATTERN_MAX_BYTES && std.bytes.of_str(line).all({ c => std.text.is_ascii_alnum(c) || seq.has(b"._-/*?[]", c) })
+        if !ok || n > PATTERNS_MAX {
+            fail base.oops("the hold's answer names ${base.quoted(line)}, which the save refuses")
+        }
+        home.add_line(line) catch { e => fail base.oops("the hold's answer: $e") }
+        if (try line.strip_prefix("/work/")) is .Ok(p) && !p.is_empty() && !p.starts_with("**") {
+            work.add_line("/$p") catch { e => fail base.oops("the hold's answer: $e") }
+        }
+    }
+    LeftOut { home: home.build(), work: work.build(), work_root }
+}
+
+priv fn time_of(meta: files.Meta) -> (i64, i64) {
+    // rounded down, so what is before the epoch has its nanoseconds after it
+    let s = meta.modified / 1_000_000_000 - if meta.modified % 1_000_000_000 < 0 { 1 } else { 0 }
+    (s, meta.modified - s * 1_000_000_000)
+}
+
+/// Copies `from` to `to` (made here, never followed), hashing what it
+/// reads: its bytes and SHA-256; `None` when `from` was gone as it opened
+/// (a tool's file, deleted as the copy walked). Owner, mode and times are
+/// set after.
+priv fn copy_file(from: str, to: str) -> Option<(u64, str)> needs { bridge.All } fails { base.Oops } {
+    let src = files.open(from) catch { e => if e.kind is .NotFound { return .None } else { fail base.oops("$from: $e") } }
+    defer src.close()
+    let dst = files.Open { write: true, create_new: true, mode: 0o600, flags: std.os.o_nofollow(), ..files.how() }.open(to) catch { e => fail base.oops("$to: $e") }
+    defer dst.close()
+    let hash = std.crypto.Sha256.new()
+    let buf = Vec.zeroed_u8(CHUNK_BYTES)
+    let bytes = 0u64
+    // bounded by the file's bytes as it is read
+    loop {
+        let n = src.read(mut buf) catch { e => fail base.oops("$from: $e") }
+        if n == 0 {
+            break
+        }
+        hash.update(buf[..n])
+        dst.write_all(buf[..n]) catch { e => fail base.oops("$to: $e") }
+        bytes += n
+    }
+    .Some((bytes, hex(hash.finish())))
+}
+
+priv fn hex(b: [u8]) -> str {
+    fragment.bridge.records.hex(b)
+}
+
+/// The SHA-256 of `path`'s bytes, and how many.
+priv fn hash_file(path: str) -> (u64, str) needs { bridge.All } fails { base.Oops } {
+    let f = files.open(path) catch { e => fail base.oops("$path: $e") }
+    defer f.close()
+    let hash = std.crypto.Sha256.new()
+    let buf = Vec.zeroed_u8(CHUNK_BYTES)
+    let bytes = 0u64
+    // bounded by the file's bytes
+    loop {
+        let n = f.read(mut buf) catch { e => fail base.oops("$path: $e") }
+        if n == 0 {
+            break
+        }
+        hash.update(buf[..n])
+        bytes += n
+    }
+    (bytes, hex(hash.finish()))
+}
+
+/// Sets `path`'s owner, then its mode (an owner's change clears set-id
+/// bits), then its times; a link's owner alone.
+priv fn set_meta(path: str, link: bool, owner: (u32, u32, u32), times: (i64, i64)) needs { bridge.All } fails { base.Oops } {
+    let (uid, gid, mode) = owner
+    files.lchown(path, uid, gid) catch { e => fail base.oops("chown $path: $e") }
+    if link {
+        return
+    }
+    files.set_mode(path, mode) catch { e => fail base.oops("chmod $path: $e") }
+    files.set_times(path, times.0 * 1_000_000_000 + times.1) catch { e => fail base.oops("utimensat $path: $e") }
+}
+
+/// Whether the entry at `p` (under the root, depth `depth`) is one the
+/// new disk's format made (`lost+found` at its root).
+priv fn formats(p: str, depth: u64) -> bool {
+    depth == 1 && p == LOST_FOUND
+}
+
+/// Copies `src` onto `dest` (empty but its format's `lost+found`), leaving
+/// out what `out` matches and what `skip` names (and what each put
+/// replaces), each entry written to `manifest` in the walk's order (names
+/// sorted), then each of `puts`, written to `puts_out`. Folders get their
+/// owner, mode and times last, deepest first. By `deadline`, or it fails.
+pub fn copy_tree(src: str, dest: str, out: LeftOut, skip: [str], puts: [Put], mut manifest: Written, deadline: u64) -> (Copied, Vec<Entry>) needs { bridge.All } fails { base.Oops } {
+    // never a silent hole: the new disk's root holds its format's own
+    if (try files.symlink_metadata(paths.join(src, LOST_FOUND))).is_ok() {
+        fail base.oops("$src holds $LOST_FOUND, which a new disk's format holds itself")
+    }
+    let there = std.os.list_dir_lossless(dest) catch { std.os.Errno { code } => fail base.oops("$dest: ${os.of(code)}") }
+    if !there.invalid.is_empty() || there.entries.any({ e => e.name != LOST_FOUND }) {
+        fail base.oops("the new disk at $dest is not empty")
+    }
+    let replaced: sorted.Set<str> = sorted.Set.of(seq.flat_map(puts, { p => seq.joined(p.replaces, [p.to.clone()]) }))
+    let device = (files.symlink_metadata(src) catch { e => fail base.oops("$src: $e") }).dev
+    let copied: Copied = std.Default.default()
+    // each folder, its owner and mode, and its times, set last
+    let folders: Vec<(str, (u32, u32, u32), (i64, i64))> = []
+    let walk = Walk.new(src)
+    // bounded by ENTRIES_MAX and the deadline
+    loop {
+        let e = (walk.next() catch { e => fail base.oops("reading $src: $e") }) ?? break
+        if e.named && (seq.has(skip, e.p) || replaced.contains(e.p) || (e.depth > 0 && out.leaves_out(e.path, e.dir))) {
+            walk.pass()
+            continue
+        }
+        copied.entries += 1
+        if copied.entries > ENTRIES_MAX {
+            fail base.oops("more than $ENTRIES_MAX entries")
+        }
+        if std.sys.Clock.now() > deadline {
+            fail base.oops("its time ran out after ${copied.entries} entries")
+        }
+        let p = e.rel()?
+        let meta = match (try files.symlink_metadata(e.path)) {
+            .Ok(m) => m,
+            .Err(err) => {
+                // gone as the copy walked: what it would have held is no one's now
+                if err.kind is .NotFound {
+                    copied.gone += 1
+                    walk.pass()
+                    continue
+                }
+                fail base.oops("${e.path}: $err")
+            }
+        }
+        // never a silent hole: what the save keeps on another filesystem
+        // under it, this copy cannot say
+        if meta.dev != device {
+            fail base.oops("$p is another filesystem's")
+        }
+        let to = if p.is_empty() { dest.clone() } else { paths.join(dest, p) }
+        let owner = (meta.uid, meta.gid, meta.mode & 0o7777)
+        let entry = Entry { p: p.clone(), k: "d", m: owner.2, u: owner.0, g: owner.1, s: 0, h: .None, t: .None, ts: 0, tn: 0 }
+        if meta.is_dir() {
+            if !p.is_empty() {
+                files.create_dir(to) catch { err => fail base.oops("$to: $err") }
+            }
+            let times = time_of(meta)
+            entry.ts = times.0
+            entry.tn = times.1
+            folders.push((to, owner, times))
+        } else if meta.is_file() {
+            let (bytes, sha) = copy_file(e.path, to)? ?? {
+                copied.gone += 1
+                continue
+            }
+            let times = time_of(meta)
+            entry.k = "f"
+            entry.s = bytes
+            entry.h = .Some(sha)
+            entry.ts = times.0
+            entry.tn = times.1
+            set_meta(to, false, owner, times)?
+            copied.files += 1
+            copied.bytes += bytes
+        } else if meta.is_symlink() {
+            let target = target_of(e.path, "${e.path} links to a name that is not UTF-8")?
+            files.symlink(target, to) catch { err => fail base.oops("$to: $err") }
+            set_meta(to, true, owner, (0, 0))?
+            entry.k = "l"
+            entry.t = .Some(target)
+            copied.links += 1
+        } else {
+            // a socket, a pipe, a device: nothing of it moves
+            copied.specials += 1
+            continue
+        }
+        manifest.line(js.raw_of(entry)) catch { err => fail base.oops("$err") }
+    }
+    let put_entries: Vec<Entry> = []
+    for put in puts {
+        let to = paths.join(dest, put.to)
+        if !files.is_dir(paths.parent(to) ?? "") {
+            fail base.oops("a held copy's folder for ${put.to} was left out")
+        }
+        let meta = files.symlink_metadata(put.from) catch { e => fail base.oops("${put.from}: $e") }
+        let (bytes, sha) = copy_file(put.from, to)? ?? fail base.oops("the held copy ${put.from} is gone")
+        let times = time_of(meta)
+        set_meta(to, false, (put.uid, put.gid, put.mode & 0o7777), times)?
+        put_entries.push(Entry { p: put.to.clone(), k: "f", m: put.mode & 0o7777, u: put.uid, g: put.gid, s: bytes, h: .Some(sha), t: .None, ts: times.0, tn: times.1 })
+        copied.puts += 1
+        copied.bytes += bytes
+    }
+    // deepest first: a folder's times are set once nothing more goes in it
+    for (dir, owner, times) in seq.reversed(folders) {
+        set_meta(dir, false, owner, times)?
+    }
+    (copied, put_entries)
+}
+
+/// Where the link at `path` leads; `unread`, when its target is no text.
+priv fn target_of(path: str, unread: str) -> str needs { bridge.All } fails { base.Oops } {
+    files.read_link(path) catch { err => if err.kind is .InvalidData { fail base.oops(unread) } else { fail base.oops("$path: $err") } }
+}
+
+/// What a check read.
+@derive(Default, Eq)
+pub struct Checked {
+    pub entries: u64,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// Reads `root` back against `manifest` (the copy's, in its walk's order)
+/// and `puts`: every entry found as the copy made it, none more, none
+/// fewer. The first difference fails it.
+pub fn check_tree(root: str, mut manifest: Lines, puts: [Entry], deadline: u64) -> Checked needs { bridge.All } fails { base.Oops } {
+    let want_puts: sorted.Map<str, Entry> = sorted.Map.of(seq.map(puts, { e => (e.p.clone(), e.clone()) }))
+    let checked: Checked = std.Default.default()
+    let walk = Walk.new(root)
+    // bounded by ENTRIES_MAX and the deadline
+    loop {
+        let e = (walk.next() catch { e => fail base.oops("reading $root: $e") }) ?? break
+        if e.named && formats(e.p, e.depth) {
+            walk.pass()
+            continue
+        }
+        checked.entries += 1
+        if checked.entries > ENTRIES_MAX + puts.len() {
+            fail base.oops("more than $ENTRIES_MAX entries")
+        }
+        if std.sys.Clock.now() > deadline {
+            fail base.oops("its time ran out after ${checked.entries} entries")
+        }
+        let p = e.rel()?
+        let meta = files.symlink_metadata(e.path) catch { err => fail base.oops("${e.path}: $err") }
+        let found = Entry { p: p.clone(), k: "d", m: meta.mode & 0o7777, u: meta.uid, g: meta.gid, s: 0, h: .None, t: .None, ts: 0, tn: 0 }
+        let times = time_of(meta)
+        if meta.is_dir() {
+            found.ts = times.0
+            found.tn = times.1
+        } else if meta.is_file() {
+            let (bytes, sha) = hash_file(e.path)?
+            found.k = "f"
+            found.s = bytes
+            found.h = .Some(sha)
+            found.ts = times.0
+            found.tn = times.1
+            checked.files += 1
+            checked.bytes += bytes
+        } else if meta.is_symlink() {
+            found.k = "l"
+            found.t = .Some(target_of(e.path, "$p: a link to a name that is not UTF-8")?)
+            // a link's times are its making's: never compared
+        } else {
+            fail base.oops("$p: a special file the copy never makes")
+        }
+        let want: Entry = match want_puts.remove(p) {
+            .Some(put) => put,
+            .None => {
+                let line = (manifest.next() catch { err => fail base.oops("the manifest: $err") }) ?? fail base.oops("$p: found, but the copy made nothing more")
+                js.decode<Entry>(line) catch { err => fail base.oops("the manifest: ${js.says(err)}") }
+            }
+        }
+        if want != found {
+            fail base.oops("$p: found ${js.raw_of(js.of(found))}, the copy made ${js.raw_of(js.of(want))}")
+        }
+    }
+    if (manifest.next() catch { err => fail base.oops("the manifest: $err") }) is .Some(line) {
+        fail base.oops("the copy made $line, which was not found")
+    }
+    if want_puts.first() is .Some((p, _)) {
+        fail base.oops("the copy put $p, which was not found")
+    }
+    checked
+}
+
+/// The cache a move's daemon is given for `free` bytes free on its disk,
+/// its unshipped budget `unshipped` (FPAC keeps that and its headroom free
+/// beside the cache) and `slack` more: none when that leaves less than
+/// `CACHE_MIN_BYTES`. The copy leaves `ROOM_SLACK_BYTES` for what it
+/// writes beside its disk (its manifest, its daemon's state), which its
+/// check, after it, may use (Codex on FIN-851).
+pub fn cache_for(free: u64, unshipped: u64, slack: u64) -> Option<u64> {
+    let kept = unshipped + FPAC_HEADROOM_BYTES + slack
+    if free < kept || free - kept < CACHE_MIN_BYTES {
+        return .None
+    }
+    .Some(std.num.min(free - kept, CACHE_MAX_BYTES) / (64 << 10) * (64 << 10))
+}
+
+/// What a filesystem holding `dir` has free (statvfs: what an unprivileged
+/// writer may take, as FPAC reads it).
+priv fn free_bytes(dir: str) -> u64 needs { bridge.All } fails { base.Oops } {
+    let room = system.space(dir) catch { e => fail base.oops("statvfs $dir: $e") }
+    room.available.saturating_mul(room.block)
+}
+
+/// Why a move's daemon did not mount.
+priv enum Unmounted {
+    /// Its cache's disk has `free` bytes free, under the `needs` its cache
+    /// asks: a later sleep, no try spent.
+    Room { free: u64, needs: u64 },
+    Failed(str),
+}
+
+/// A step's answer for a mount refused for room: it waits, saying so
+/// (`room`: the platform reads its disk then, so its owner is told).
+pub fn Unmounted.waits(free: u64, needs: u64) -> std.json.Value {
+    js.obj([
+        ("move", js.text("waits")),
+        ("why", js.of("the container's disk has $free bytes free, and a move's disk needs $needs")),
+        ("room", js.obj([("free", js.of(free)), ("needs", js.of(needs))])),
+    ])
+}
+
+/// A daemon of the move's, its log.
+priv linear struct Daemon {
+    child: child.Child,
+    log: str,
+}
+
+priv fn events(log: str) -> Vec<std.json.Value> needs { bridge.All } {
+    let f = files.open(log) ?? { return [] }
+    let lines = Lines.new(move f)
+    let out: Vec<std.json.Value> = []
+    for _ in 0..10_000 {
+        let l = ((try lines.next()).ok() ?? .None) ?? break
+        if (try js.parse(l)) is .Ok(v) {
+            out.push(v)
+        }
+    }
+    lines.close()
+    out
+}
+
+/// Whether one of a daemon's events is this one of its (`{"fpac": what}`).
+priv fn said(ev: [std.json.Value], what: str) -> bool {
+    ev.any({ e => js.at(e, "fpac") == js.text(what) })
+}
+
+/// Its last event of a kind.
+priv fn last_said(ev: [std.json.Value], what: str) -> Option<std.json.Value> {
+    seq.find(seq.reversed(ev), { e => js.at(e, "fpac") == js.text(what) })
+}
+
+/// What its last error says.
+priv fn why_of(ev: [std.json.Value]) -> str {
+    match last_said(ev, "error") {
+        .Some(e) => js.at(e, "why").as_str() ?? "it said nothing",
+        .None => "it said nothing",
+    }
+}
+
+/// Starts FPAC on `dir` with its own state (`<root>/<name>-state`) and
+/// cache (`<caches>/<name>-cache`, sized to the room there, `cache_for`),
+/// read-only for the check, and waits for its mount: a copy's disk must be
+/// new.
+priv fn mount(places: Places, name: str, dir: str, read_only: bool, deadline: u64) -> Daemon needs { bridge.All } fails { Unmounted } {
+    let state = paths.join(places.root, "$name-state")
+    let cache = paths.join(places.caches, "$name-cache")
+    let log = paths.join(places.root, "$name-log")
+    for d in [state.clone(), places.caches.clone(), dir.clone()] {
+        files.create_dir_all(d) catch { e => fail Unmounted.Failed("$d: $e") }
+    }
+    let slack = if read_only { 0 } else { ROOM_SLACK_BYTES }
+    let free = free_bytes(places.caches) catch { e => fail Unmounted.Failed(e.says.clone()) }
+    let cache_max = cache_for(free, UNSHIPPED_BYTES, slack) ?? fail Unmounted.Room { free, needs: UNSHIPPED_BYTES + FPAC_HEADROOM_BYTES + slack + CACHE_MIN_BYTES }
+    let out = files.create(log) catch { e => fail Unmounted.Failed("$log: $e") }
+    let cmd = proc.Command.new(fragment.bridge.disk.FPAC).args(["mount", "--dir", dir.clone(), "--state", state, "--cache", cache, "--cache-max", "$cache_max", "--unshipped-max", "$UNSHIPPED_BYTES"])
+    if read_only {
+        cmd = cmd.arg("--read-only")
+    }
+    let begun = try child.start(cmd.stdin(proc.Stdio.Null).stdout(proc.Stdio.Null).stderr(proc.Stdio.To { fd: out.raw_fd() }), child.How {})
+    out.close()
+    let kid = match move begun {
+        .Ok(kid) => move kid,
+        .Err(e) => fail Unmounted.Failed("${fragment.bridge.disk.FPAC}: $e"),
+    }
+    let t0 = std.sys.Clock.now()
+    // bounded by MOUNT_MS_MAX and the deadline
+    let why = loop {
+        let ev = events(log)
+        if said(ev, "mounted") {
+            if !read_only && !ev.any({ e => js.at(e, "fpac") == js.text("opened") && js.at(e, "new") == js.of(true) }) {
+                kid.signal(child.KILL)
+                break "the move's disk is not new"
+            }
+            return Daemon { child: move kid, log }
+        }
+        if kid.try_wait() is .Some(status) {
+            break "fpac exited ($status): ${why_of(ev)}"
+        }
+        if std.sys.Clock.now().saturating_sub(t0) > os.ms(MOUNT_MS_MAX) || std.sys.Clock.now() > deadline {
+            kid.signal(child.KILL)
+            break "no mount in time"
+        }
+        os.sleep_ms(20)
+    }
+    kid.free()
+    fail Unmounted.Failed(why)
+}
+
+/// SIGTERM, and its exit waited for by `deadline`: a writer's final
+/// flush must say it landed. Its log's last events.
+priv fn Daemon.stop(move me: Daemon, read_only: bool, deadline: u64) -> std.json.Value needs { bridge.All } fails { base.Oops } {
+    let Daemon { child: kid, log } = move me
+    defer kid.free()
+    kid.signal(child.TERM)
+    // bounded by the deadline
+    let status = loop {
+        if kid.try_wait() is .Some(status) {
+            break status
+        }
+        if std.sys.Clock.now() > deadline {
+            kid.signal(child.KILL)
+            fail base.oops("its daemon did not exit in time")
+        }
+        os.sleep_ms(20)
+    }
+    let ev = events(log)
+    let flushed = last_said(ev, "flushed")
+    if !status.success() {
+        fail base.oops("its daemon exited ($status): ${why_of(ev)}")
+    }
+    if read_only {
+        return std.json.Value.Null
+    }
+    match move flushed {
+        .Some(f) => if js.at(f, "error") is .Null { f } else { fail base.oops("its final flush did not land: ${js.raw_of(f)}") },
+        .None => fail base.oops("its final flush did not land: null"),
+    }
+}
+
+/// `copy`: the new disk mounted, `/data` copied onto it (`copy_tree`),
+/// synced and unmounted: its final flush posts its clean head.
+pub fn copy(places: Places, skip: [str], puts: [Put], deadline: u64) -> std.json.Value needs { bridge.All } fails { base.Oops } {
+    let t0 = std.sys.Clock.now()
+    let answer = files.read_to_string(places.held) catch { e => fail base.oops("the hold's answer (${places.held}): $e") }
+    let out = left_out(places.data, answer)?
+    files.create_dir_all(places.root) catch { e => fail base.oops("${places.root}: $e") }
+    let daemon = match move (try mount(places, "copy", places.dest, false, deadline)) {
+        .Ok(d) => move d,
+        // too little room for its disk's cache: a later sleep, no try spent
+        .Err(.Room { free, needs }) => return Unmounted.waits(free, needs),
+        .Err(.Failed(why)) => fail base.oops(why),
+    }
+    let mount_ms = since(t0)
+    let made = try made_on(places, out, skip, puts, deadline)
+    let copy_ms = since(t0) - mount_ms
+    // stopped whether or not the copy worked: what it holds goes with it
+    let flushed = try daemon.stop(false, deadline)
+    let copied = made?
+    // an entry gone as it walked may have been renamed to a path it had
+    // passed (Codex on FIN-851): a later sleep's copy, no try spent
+    if copied.gone > 0 {
+        return js.obj([
+            ("move", js.text("waits")),
+            ("why", js.of("${copied.gone} entries were gone as the copy reached them (moved or deleted as it ran)")),
+        ])
+    }
+    let flushed = flushed?
+    js.obj([
+        ("move", js.text("copied")),
+        ("entries", js.of(copied.entries)),
+        ("files", js.of(copied.files)),
+        ("bytes", js.of(copied.bytes)),
+        ("links", js.of(copied.links)),
+        ("specials", js.of(copied.specials)),
+        ("gone", js.of(copied.gone)),
+        ("puts", js.of(copied.puts)),
+        ("mountMs", js.of(mount_ms)),
+        ("copyMs", js.of(copy_ms)),
+        ("flushMs", js.of(since(t0) - mount_ms - copy_ms)),
+        ("flushed", flushed),
+    ])
+}
+
+/// The copy itself, onto the disk mounted for it: its manifest and its puts
+/// written beside it.
+priv fn made_on(places: Places, out: LeftOut, skip: [str], puts: [Put], deadline: u64) -> Copied needs { bridge.All } fails { base.Oops } {
+    let manifest = Written.new(files.create(places.manifest()) catch { e => fail base.oops("the manifest: $e") })
+    let done = try copy_tree(places.data, places.dest, out, skip, puts, mut manifest, deadline)
+    let flushed = try manifest.close()
+    let (copied, put_entries) = done?
+    if flushed is .Err(e) {
+        fail base.oops("the manifest: $e")
+    }
+    files.write(places.puts(), js.bytes_of(put_entries)) catch { e => fail base.oops("the puts: $e") }
+    copied
+}
+
+/// Milliseconds since `t0`.
+priv fn since(t0: u64) -> u64 needs { bridge.All } {
+    std.sys.Clock.now().saturating_sub(t0) / 1_000_000
+}
+
+/// `check`: the new disk's head mounted read-only, read back against the
+/// copy's manifest (`check_tree`).
+pub fn check(places: Places, deadline: u64) -> std.json.Value needs { bridge.All } fails { base.Oops } {
+    let t0 = std.sys.Clock.now()
+    let put_bytes = files.read(places.puts()) catch { e => fail base.oops("the puts: $e") }
+    let puts = js.decode_bytes<Vec<Entry>>(put_bytes) catch { e => fail base.oops("the puts: ${js.says(e)}") }
+    let manifest = Lines.new(files.open(places.manifest()) catch { e => fail base.oops("the manifest: $e") })
+    defer manifest.close()
+    // the copy's cache goes first: the check's reads all come from storage,
+    // and its room is the check's
+    for f in ["copy-cache", "copy-cache.shadow"] {
+        let _ = try files.remove_file(paths.join(places.caches, f))
+    }
+    let daemon = match move (try mount(places, "check", places.check, true, deadline)) {
+        .Ok(d) => move d,
+        // too little room even with the copy's slack: a later sleep, no try
+        .Err(.Room { free, needs }) => return Unmounted.waits(free, needs),
+        .Err(.Failed(why)) => fail base.oops(why),
+    }
+    let mount_ms = since(t0)
+    let read = try check_tree(places.check, mut manifest, puts, deadline)
+    let stopped = try daemon.stop(true, deadline)
+    let checked = read?
+    let _ = stopped?
+    js.obj([
+        ("move", js.text("checked")),
+        ("entries", js.of(checked.entries)),
+        ("files", js.of(checked.files)),
+        ("bytes", js.of(checked.bytes)),
+        ("mountMs", js.of(mount_ms)),
+        ("ms", js.of(since(t0))),
+    ])
+}
+
+/// A copy that cannot be taken at this sleep for a reason that passes (an
+/// image's: Hermes' database kept live by its hold): its one line,
+/// `{"move": "waits"}`, exit 0. The platform spends no try on it.
+pub fn waits(why: str) needs { bridge.All } {
+    os.line(js.raw_of(js.obj([("move", js.text("waits")), ("why", js.text(why))])))
+    os.exit<()>(0)
+}
+
+/// `computer-move copy|check --ms <bound>`: the step, its one line, and
+/// its exit (0 only when it did all it says). `skip` and `puts`: the
+/// image's (Hermes' held copies; none for the stub).
+///
+/// (The Rust's `main`: Blood calls no function of that name.)
+pub fn step(args: [str], skip: [str], puts: [Put]) needs { bridge.All } {
+    if args.is_empty() || bound(args).is_none() {
+        failed(.None, "computer-move copy|check --ms <bound>")
+        os.exit<()>(2)
+        return
+    }
+    let step = args[0]
+    let deadline = std.sys.Clock.now() + os.ms(bound(args) ?? 0)
+    let places = Places.image()
+    let done: Result<std.json.Value, base.Oops> = match step {
+        "copy" => try copy(places, skip, puts, deadline),
+        "check" => try check(places, deadline),
+        other => .Err(base.oops("${base.quoted(other)}: copy or check")),
+    }
+    match done {
+        .Ok(line) => {
+            os.line(js.raw_of(line))
+            os.exit<()>(0)
+        }
+        .Err(why) => {
+            failed(.Some(step.clone()), why.says)
+            os.exit<()>(1)
+        }
+    }
+}
+
+/// `--ms <bound>`.
+priv fn bound(args: [str]) -> Option<u64> {
+    for i in 0..args.len() {
+        if args[i] == "--ms" {
+            return if i + 1 < args.len() { nums.read_u64(args[i + 1]) } else { .None }
+        }
+    }
+    .None
+}
+
+/// A step's one line, when it did not do what it says.
+priv fn failed(step: Option<str>, why: str) needs { bridge.All } {
+    let line: Vec<(str, std.json.Value)> = [("move", js.text("failed")), ("why", js.text(why))]
+    if step is .Some(step) {
+        line.push(("step", js.text(step)))
+    }
+    os.line(js.raw_of(js.obj(line)))
+}

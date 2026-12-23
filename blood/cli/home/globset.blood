@@ -1,0 +1,565 @@
+/// Globs a layout names, as the crate `globset` 0.4.20 reads them with
+/// nothing said (`Glob::new`, `GlobSetBuilder`, `GlobSet::is_match`). They
+/// are no `.gitignore`'s rules (`fragment.formats.gitignore`), though they
+/// are written alike: a `*`, a `?` or a class may match a `/`, and a class
+/// nothing closes is refused.
+///
+/// A glob becomes a small program over a path's bytes, run at all its
+/// places at once: no path makes one slow. (The engine is that file's,
+/// whose own is private to it.)
+namespace fragment.cli.home.globset
+
+/// Why a glob was refused (`globset::Error`).
+@derive(Eq)
+pub struct Bad {
+    pub glob: str,
+    pub why: str,
+}
+
+impl Show for Bad {
+    fn show(e: Bad, mut out: str) {
+        out.push("error parsing glob '${e.glob}': ${e.why}")
+    }
+}
+
+impl fcli.Fault for Bad { fn fault(e: Bad) -> fcli.Error { fcli.oops("$e") } }
+
+/// Globs, asked together: `add` each, then `is_match`.
+pub struct GlobSet {
+    priv globs: Vec<SetGlob>,
+}
+
+priv struct SetGlob {
+    program: Program,
+    /// Whether the crate asks it of a path's last name (`MatchStrategy`'s
+    /// `BasenameLiteral`, `Extension` and `RequiredExtension`): a path that
+    /// ends in `..` has none, and matches no such glob.
+    by_name: bool,
+}
+
+pub fn GlobSet.new() -> GlobSet {
+    GlobSet { globs: [] }
+}
+
+/// `Glob::new(glob)`, added to the set.
+pub fn GlobSet.add(mut me: GlobSet, glob: str) fails { Bad } {
+    let tokens = parsed(glob) catch { e => fail Bad { glob: glob.clone(), why: e.says.clone() } }
+    let program = Program.of(tokens)
+    me.globs.push(SetGlob { program, by_name: by_name(tokens) })
+}
+
+pub fn GlobSet.len(me: GlobSet) -> u64 {
+    me.globs.len()
+}
+
+/// Whether any of the globs matches the whole of `path`.
+pub fn GlobSet.is_match(me: GlobSet, path: str) -> bool {
+    let bytes = std.bytes.of_str(path)
+    let nameless = path == ".." || path.ends_with("/..")
+    for i in 0..me.globs.len() {
+        if !(nameless && me.globs[i].by_name) && me.globs[i].program.matches(bytes) {
+            return true
+        }
+    }
+    false
+}
+
+/// `MatchStrategy::new`, as far as it changes what matches.
+priv fn by_name(tokens: [Token]) -> bool {
+    let n = tokens.len()
+    if n == 0 {
+        return false
+    }
+    // `basename_literal`: `**/name`
+    if tokens[0] is .RecursivePrefix && n > 1 && literals(tokens, 1, n) && !has_slash(tokens, 1) {
+        return true
+    }
+    // `literal`
+    if literals(tokens, 0, n) {
+        return false
+    }
+    // `ext`: `*.name` or `**/*.name`
+    let start: u64 = if tokens[0] is .RecursivePrefix { 1 } else { 0 }
+    if start + 1 < n && tokens[start] is .ZeroOrMore && is_letter(tokens[start + 1], '.') && literals(tokens, start + 2, n) && !has_slash(tokens, start + 2) && !has_dot(tokens, start + 2) {
+        return true
+    }
+    // `prefix` ends in no letter, so no path it matches is asked by name
+    // (`required_ext` neither); `suffix`: letters after a `*` or a `**/`
+    let from: u64 = if start < n && tokens[start] is .ZeroOrMore { start + 1 } else { start }
+    if from < n && literals(tokens, from, n) {
+        return false
+    }
+    // `required_ext`: whatever comes first, letters from a `.` on last
+    let i = n
+    while i > 0 {
+        i -= 1
+        if is_letter(tokens[i], '.') {
+            return true
+        }
+        if !(tokens[i] is .Literal(_)) || is_letter(tokens[i], '/') {
+            return false
+        }
+    }
+    false
+}
+
+priv fn literals(tokens: [Token], from: u64, to: u64) -> bool {
+    for i in from..to {
+        if !(tokens[i] is .Literal(_)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_letter(t: Token, c: u32) -> bool {
+    if t is .Literal(it) { it == c } else { false }
+}
+
+priv fn has_slash(tokens: [Token], from: u64) -> bool {
+    has_letter(tokens, from, '/')
+}
+
+priv fn has_dot(tokens: [Token], from: u64) -> bool {
+    has_letter(tokens, from, '.')
+}
+
+priv fn has_letter(tokens: [Token], from: u64, c: u32) -> bool {
+    for i in from..tokens.len() {
+        if is_letter(tokens[i], c) {
+            return true
+        }
+    }
+    false
+}
+
+/// What a glob is made of (`globset`'s `Token`).
+priv enum Token {
+    Literal(u32),
+    Any,
+    ZeroOrMore,
+    RecursivePrefix,
+    RecursiveSuffix,
+    RecursiveZeroOrMore,
+    Class { negated: bool, ranges: Vec<(u32, u32)> },
+    Alternates(Vec<Vec<Token>>),
+}
+
+/// `globset`'s `Parser`.
+priv struct Parser {
+    chars: Vec<u32>,
+    at: u64,
+    prev: Option<u32>,
+    cur: Option<u32>,
+    /// Where each group open now began in `branches`.
+    groups: Vec<u64>,
+    branches: Vec<Vec<Token>>,
+}
+
+priv const UNCLOSED_CLASS: str = "unclosed character class; missing ']'"
+priv const UNOPENED: str = "unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"
+priv const UNCLOSED: str = "unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"
+priv const DANGLING: str = "dangling '\\'"
+
+priv fn parsed(glob: str) -> Vec<Token> fails { base.Oops } {
+    let p = Parser { chars: seq.map(seq.chars(glob), { c => number(c) }), at: 0, prev: .None, cur: .None, groups: [], branches: [[]] }
+    p.parse()?
+    if p.branches.len() > 1 {
+        fail base.oops(UNCLOSED)
+    }
+    base.must((try p.branches.pop()).ok(), "a branch")
+}
+
+priv fn Parser.parse(mut p: Parser) fails { base.Oops } {
+    while p.bump() is .Some(c) {
+        if c == '?' {
+            p.push(Token.Any)?
+        } else if c == '*' {
+            p.star()?
+        } else if c == '[' {
+            p.class()?
+        } else if c == '{' {
+            p.groups.push(p.branches.len())
+            p.branches.push([])
+        } else if c == '}' {
+            p.close()?
+        } else if c == ',' && !p.groups.is_empty() {
+            p.branches.push([])
+        } else if c == '\\' {
+            let escaped = p.bump() ?? fail base.oops(DANGLING)
+            p.push(Token.Literal(escaped))?
+        } else {
+            p.push(Token.Literal(c))?
+        }
+    }
+}
+
+priv fn Parser.close(mut p: Parser) fails { base.Oops } {
+    if p.groups.is_empty() {
+        fail base.oops(UNOPENED)
+    }
+    let start = base.must((try p.groups.pop()).ok(), "a group")
+    let alternates: Vec<Vec<Token>> = []
+    while p.branches.len() > start {
+        alternates.push(base.must((try p.branches.pop()).ok(), "a branch"))
+    }
+    alternates.reverse()
+    p.push(Token.Alternates(alternates))?
+}
+
+priv fn Parser.push(mut p: Parser, move t: Token) fails { base.Oops } {
+    if p.branches.is_empty() {
+        fail base.oops(UNOPENED)
+    }
+    let last = p.branches.len() - 1
+    p.branches[last].push(t)
+}
+
+priv fn Parser.star(mut p: Parser) fails { base.Oops } {
+    let prev = p.prev
+    if p.peek() != .Some('*') {
+        p.push(Token.ZeroOrMore)?
+        return
+    }
+    let _ = p.bump()
+    if p.branches.is_empty() {
+        fail base.oops(UNOPENED)
+    }
+    let last = p.branches.len() - 1
+    if p.branches[last].is_empty() {
+        if p.peek() is .Some(c) && c != '/' {
+            p.push(Token.ZeroOrMore)?
+            p.push(Token.ZeroOrMore)?
+        } else {
+            p.push(Token.RecursivePrefix)?
+            let _ = p.bump()
+        }
+        return
+    }
+    if prev != .Some('/') && (p.branches.len() <= 1 || (prev != .Some(',') && prev != .Some('{'))) {
+        p.push(Token.ZeroOrMore)?
+        p.push(Token.ZeroOrMore)?
+        return
+    }
+    let next = p.peek()
+    let suffix = if next.is_none() {
+        let _ = p.bump()
+        true
+    } else if (next == .Some(',') || next == .Some('}')) && p.branches.len() >= 2 {
+        true
+    } else if next == .Some('/') {
+        let _ = p.bump()
+        false
+    } else {
+        p.push(Token.ZeroOrMore)?
+        p.push(Token.ZeroOrMore)?
+        return
+    }
+    // in place of the separator before it
+    let before = base.must((try p.branches[last].pop()).ok(), "a token")
+    p.push(match before {
+        .RecursivePrefix => Token.RecursivePrefix,
+        .RecursiveSuffix => Token.RecursiveSuffix,
+        _ => if suffix { Token.RecursiveSuffix } else { Token.RecursiveZeroOrMore },
+    })?
+}
+
+priv fn Parser.class(mut p: Parser) fails { base.Oops } {
+    let ranges: Vec<(u32, u32)> = []
+    let negated = p.peek() == .Some('!') || p.peek() == .Some('^')
+    if negated {
+        let _ = p.bump()
+    }
+    let first = true
+    let in_range = false
+    loop {
+        let c = p.bump() ?? fail base.oops(UNCLOSED_CLASS)
+        if c == ']' && !first {
+            break
+        }
+        if c == '-' && !first && !in_range {
+            in_range = true
+        } else if in_range {
+            let last = ranges.len() - 1
+            let from = ranges[last].0
+            if c < from {
+                fail base.oops("invalid range; '${text_of(from)}' > '${text_of(c)}'")
+            }
+            ranges[last] = (from, c)
+            in_range = false
+        } else {
+            ranges.push((c, c))
+        }
+        first = false
+    }
+    if in_range {
+        // the class' last character was a `-`: one of its own
+        ranges.push(('-', '-'))
+    }
+    p.push(Token.Class { negated, ranges })?
+}
+
+priv fn number(c: std.text.Char) -> u32 {
+    c
+}
+
+priv fn text_of(c: u32) -> str {
+    let out = ""
+    std.text.push_char(mut out, base.must(std.text.Char.check(c), "a character"))
+    out
+}
+
+priv fn Parser.bump(mut p: Parser) -> Option<u32> {
+    p.prev = p.cur
+    p.cur = p.peek()
+    if p.at < p.chars.len() {
+        p.at += 1
+    }
+    p.cur
+}
+
+priv fn Parser.peek(p: Parser) -> Option<u32> {
+    if p.at < p.chars.len() { .Some(p.chars[p.at]) } else { .None }
+}
+
+/// One step of a glob's program.
+@derive(Copy)
+priv enum Step {
+    /// This byte.
+    Byte(u8),
+    /// Any byte.
+    Any,
+    /// A byte of the set of this number.
+    Set(u64),
+    /// Both ways go on.
+    Fork { a: u64, b: u64 },
+    Jump(u64),
+}
+
+/// A glob as steps, done when a path ends at the last one's end.
+priv struct Program {
+    steps: Vec<Step>,
+    /// Bytes by their numbers, 64 in each word.
+    sets: Vec<[u64; 4]>,
+    /// The bytes every path it matches ends in.
+    tail: Vec<u8>,
+}
+
+priv fn Program.of(tokens: [Token]) -> Program {
+    let p = Program { steps: [], sets: [], tail: tail_of(tokens) }
+    // `**` alone is everything
+    if tokens.len() == 1 && tokens[0] is .RecursivePrefix {
+        p.any_run()
+    } else {
+        p.lay_all(tokens)
+    }
+    p
+}
+
+/// What a glob ends in, letter by letter.
+priv fn tail_of(tokens: [Token]) -> Vec<u8> {
+    let from = tokens.len()
+    while from > 0 && tokens[from - 1] is .Literal(_) {
+        from -= 1
+    }
+    let out: Vec<u8> = []
+    for i in from..tokens.len() {
+        if tokens[i] is .Literal(c) {
+            out.append_cloned(bytes_of(c))
+        }
+    }
+    out
+}
+
+priv fn bytes_of(c: u32) -> Vec<u8> {
+    std.bytes.of_str(text_of(c))
+}
+
+priv fn Program.lay_all(mut p: Program, tokens: [Token]) {
+    for i in 0..tokens.len() {
+        p.lay(tokens[i])
+    }
+}
+
+priv fn Program.lay(mut p: Program, t: Token) {
+    match t {
+        .Literal(c) => {
+            for b in bytes_of(c) {
+                p.steps.push(Step.Byte(b))
+            }
+        }
+        .Any => p.steps.push(Step.Any),
+        .ZeroOrMore => p.any_run(),
+        // `(?:/?|.*/)`: nothing, or anything up to a slash (a slash alone
+        // among it)
+        .RecursivePrefix => {
+            let fork = p.steps.len()
+            p.steps.push(Step.Jump(0))
+            p.any_run()
+            p.steps.push(Step.Byte('/'))
+            p.steps[fork] = Step.Fork { a: fork + 1, b: p.steps.len() }
+        }
+        // `/.*`
+        .RecursiveSuffix => {
+            p.steps.push(Step.Byte('/'))
+            p.any_run()
+        }
+        // `(?:/|/.*/)`
+        .RecursiveZeroOrMore => {
+            p.steps.push(Step.Byte('/'))
+            let fork = p.steps.len()
+            p.steps.push(Step.Jump(0))
+            p.any_run()
+            p.steps.push(Step.Byte('/'))
+            p.steps[fork] = Step.Fork { a: fork + 1, b: p.steps.len() }
+        }
+        .Class { negated, ranges } => {
+            p.sets.push(set_of(negated, ranges))
+            p.steps.push(Step.Set(p.sets.len() - 1))
+        }
+        .Alternates(ways) => p.lay_ways(ways),
+    }
+}
+
+/// `.*`: any number of bytes.
+priv fn Program.any_run(mut p: Program) {
+    let fork = p.steps.len()
+    p.steps.push(Step.Fork { a: fork + 1, b: fork + 3 })
+    p.steps.push(Step.Any)
+    p.steps.push(Step.Jump(fork))
+}
+
+/// One of `ways`, an empty one never one of them.
+priv fn Program.lay_ways(mut p: Program, ways: [Vec<Token>]) {
+    let some = seq.keep(seq.range(0, ways.len()), { i => !silent(ways[i]) })
+    let ends: Vec<u64> = []
+    for n in 0..some.len() {
+        let fork = p.steps.len()
+        let last = n + 1 == some.len()
+        if !last {
+            p.steps.push(Step.Jump(0))
+        }
+        p.lay_all(ways[some[n]])
+        if !last {
+            ends.push(p.steps.len())
+            p.steps.push(Step.Jump(0))
+            p.steps[fork] = Step.Fork { a: fork + 1, b: p.steps.len() }
+        }
+    }
+    for e in ends {
+        p.steps[e] = Step.Jump(p.steps.len())
+    }
+}
+
+/// Whether tokens make no expression at all: none of them, or only groups
+/// of nothing but such.
+priv fn silent(tokens: [Token]) -> bool {
+    for i in 0..tokens.len() {
+        if tokens[i] is .Alternates(ways) {
+            for w in 0..ways.len() {
+                if !silent(ways[w]) {
+                    return false
+                }
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// A class as the bytes it matches: the crate's expression is one of bytes,
+/// so a character of more than one stands for each of them, and a range is
+/// from the first's last byte to the last's first.
+priv fn set_of(negated: bool, ranges: [(u32, u32)]) -> [u64; 4] {
+    let set: [u64; 4] = [0, 0, 0, 0]
+    for r in ranges {
+        let (from, to) = (bytes_of(r.0), bytes_of(r.1))
+        if r.0 == r.1 {
+            for b in from {
+                put(mut set, b, b)
+            }
+        } else {
+            for i in 0..from.len() - 1 {
+                put(mut set, from[i], from[i])
+            }
+            put(mut set, from[from.len() - 1], to[0])
+            for i in 1..to.len() {
+                put(mut set, to[i], to[i])
+            }
+        }
+    }
+    if negated {
+        for i in 0u64..4 {
+            set[i] = ~set[i]
+        }
+    }
+    set
+}
+
+priv fn put(mut set: [u64; 4], from: u8, to: u8) {
+    for b in from.to_u64()..to.to_u64() + 1 {
+        set[b / 64] = set[b / 64] | (1u64 << (b % 64).to_u32())
+    }
+}
+
+/// Whether the whole of `path` is what the glob says.
+priv fn Program.matches(p: Program, path: [u8]) -> bool {
+    let n = p.tail.len()
+    if path.len() < n || path[path.len() - n..] != p.tail[..] {
+        return false
+    }
+    // the steps the path has reached, and those the next byte reaches
+    let now: Vec<u64> = []
+    let next: Vec<u64> = []
+    // for each step, the last byte it was reached at, plus one
+    let seen: Vec<u64> = Vec.filled(p.steps.len() + 1, 0u64)
+    p.reach(0, 1, mut now, mut seen)
+    for i in 0..path.len() {
+        if now.is_empty() {
+            return false
+        }
+        let b = path[i]
+        next.clear()
+        for at in now {
+            if at < p.steps.len() && p.takes(p.steps[at], b) {
+                p.reach(at + 1, i + 2, mut next, mut seen)
+            }
+        }
+        std.mem.swap(mut now, mut next)
+    }
+    seq.has(now, p.steps.len())
+}
+
+priv fn Program.takes(p: Program, s: Step, b: u8) -> bool {
+    match s {
+        .Byte(x) => x == b,
+        .Any => true,
+        .Set(n) => (p.sets[n][b.to_u64() / 64] >> (b % 64).to_u32()) & 1 == 1,
+        _ => false,
+    }
+}
+
+/// Step `at` and every one that it leads to for no byte, each once.
+priv fn Program.reach(p: Program, at: u64, turn: u64, mut into: Vec<u64>, mut seen: Vec<u64>) {
+    let waiting: Vec<u64> = [at]
+    while !waiting.is_empty() {
+        let at = base.must((try waiting.pop()).ok(), "one more")
+        if seen[at] == turn {
+            continue
+        }
+        seen[at] = turn
+        if at == p.steps.len() {
+            into.push(at)
+            continue
+        }
+        match p.steps[at] {
+            .Jump(to) => waiting.push(to),
+            .Fork { a, b } => {
+                waiting.push(b)
+                waiting.push(a)
+            }
+            _ => into.push(at),
+        }
+    }
+}

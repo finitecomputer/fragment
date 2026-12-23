@@ -1,0 +1,311 @@
+/// A disk's remote, as the platform's route answers its guest (FPAC's
+/// docs/contract.md, "The remote's calls"; the cell's `fpac.mjs`), from a
+/// folder on this host: a stand-in for that route and its bucket, so the
+/// Docker lane runs a real disk's daemon in a real image (docs/computers.md,
+/// "A disk"). One disk; each life's epoch named at its start (`life`). The
+/// head moves for the running life alone, as the contract's rules say
+/// (`fpac_store::head::decide`), less their checks within a life.
+///
+/// The daemon dials `fpac.fragment.internal` on port 80, which a test may
+/// not listen on: a forwarder in a container of its own carries it here
+/// (`Forwarder`), and the guest's `--add-host` names that container.
+namespace fragment.bridge.tests.support.fpac
+
+/// The disk's name, as `GET /open` says it.
+pub const DISK: str = "disk-1"
+/// The computer's 20 GB, as the platform gives it
+/// (`fragment_core::computer::fpac::DISK_VOLUME_BYTES`): FPAC refuses a
+/// cache under twice its unshipped budget, which a smaller volume is.
+pub const VOLUME_BYTES: u64 = 20_000 << 20
+/// An object's largest body: a pack's (`OBJECT_BYTES_MAX`).
+priv const OBJECT_BYTES_MAX: u64 = 96 << 20
+/// An object's name, at most (`NAME_BYTES_MAX`).
+priv const NAME_BYTES_MAX: u64 = 96
+/// A head's line, at most.
+priv const HEAD_BYTES_MAX: u64 = 1 << 10
+
+priv struct State {
+    priv root: str,
+    priv epoch: u64,
+    priv head: Option<str>,
+    /// Its puts' and gets' rates, as Cloudflare's carry a container's
+    /// (`pace`): none, as fast as this host's disk.
+    priv paced: Option<Paced>,
+}
+
+/// A link's rate each way, bytes a second, and when each is next free:
+/// a body takes its bytes' share of it, after any before it.
+@derive(Copy)
+priv struct Paced {
+    priv put_bytes_per_s: u64,
+    priv get_bytes_per_s: u64,
+    priv put_free: u64,
+    priv get_free: u64,
+}
+
+pub struct Remote {
+    pub addr: std.sys.SocketAddr,
+    priv state: std.sync.Shared<std.sync.Mutex<State>>,
+    priv stop: chan.Watch<bool>,
+}
+
+/// What the test's stage runs of a remote.
+pub struct Served {
+    priv listener: net.Listener,
+    priv state: std.sync.Shared<std.sync.Mutex<State>>,
+    priv stop: chan.Watch<bool>,
+}
+
+pub fn Served.run(move me: Served) needs { bridge.All } {
+    let Served { listener, state, stop } = move me
+    http.serve(listener, stop, http.Limits {}, { mut call => answer(mut call, state) })
+    listener.close()
+    std.sync.Shared.release_mutex(move state)
+    stop.free()
+}
+
+/// Its objects under `root` (made anew), its first life's epoch 1.
+pub fn Remote.start(stage: fragment.bridge.tests.support.Stage, root: str) -> Remote needs { bridge.All } {
+    let _ = (try files.remove_dir_all(root))
+    base.sure((try files.create_dir_all(root)), "the remote's folder")
+    let state = std.sync.Shared.new_mutex(State { root: root.clone(), epoch: 1, head: .None, paced: .None })
+    let any = base.sure((try std.sys.SocketAddr.parse("0.0.0.0:0")), "an address")
+    let listener = base.sure((try net.listen(any)), "the remote listens")
+    let port = base.sure((try listener.port()), "an address")
+    let stop = chan.Watch.new(false)
+    stage.remote(Served { listener: move listener, state: state.share(), stop: stop.share() })
+    Remote { addr: base.sure((try std.sys.SocketAddr.parse("0.0.0.0:$port")), "an address"), state: move state, stop: move stop }
+}
+
+/// Rust's drop: it answers no more.
+pub fn Remote.free(move me: Remote) needs { bridge.All } {
+    let Remote { state, stop, .. } = move me
+    let _ = stop.set(true)
+    stop.free()
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// The next start's life: its epoch, later than any before.
+pub fn Remote.life(me: Remote, epoch: u64) {
+    let was = me.state.with_mutex({ mut s => {
+        let was = s.epoch
+        s.epoch = epoch
+        was
+    } })
+    assert epoch > was // a life's epoch grows
+}
+
+/// The disk's head, as the last post of a running life left it.
+pub fn Remote.head(me: Remote) -> Option<str> {
+    me.state.with_mutex({ mut s => s.head.clone() })
+}
+
+/// Its objects' bodies carried at these rates from now (bytes a
+/// second), as a container's link to the bucket is, not this host's
+/// disk: what a move's copy waits on (FIN-1204).
+pub fn Remote.pace(me: Remote, put_bytes_per_s: u64, get_bytes_per_s: u64) needs { bridge.All } {
+    let now = clock.now()
+    me.state.with_mutex({ mut s => s.paced = .Some(Paced { put_bytes_per_s, get_bytes_per_s, put_free: now, get_free: now }) })
+}
+
+/// Waits for a body of `bytes` its share of the link, if paced: from when
+/// the link is next free, its bytes' time.
+priv fn paced(state: std.sync.Shared<std.sync.Mutex<State>>, put: bool, bytes: u64) needs { bridge.All } {
+    let now = clock.now()
+    let until: Option<u64> = state.with_mutex({ mut s => {
+        if s.paced is .Some(p) {
+            let (rate, free) = if put { (p.put_bytes_per_s, p.put_free) } else { (p.get_bytes_per_s, p.get_free) }
+            let took = (bytes.to_f64() / std.num.max(rate, 1).to_f64() * 1e9).to_u64()
+            let free = std.num.max(free, now) + took
+            s.paced = .Some(if put { Paced { put_free: free, ..p } } else { Paced { get_free: free, ..p } })
+            .Some(free)
+        } else {
+            .None
+        }
+    } })
+    if until is .Some(until) {
+        let _ = task.sleep(until.saturating_sub(clock.now()))
+    }
+}
+
+priv fn refuse(status: u16, why: str) -> http.Response {
+    fragment.bridge.net.respond(status, "text/plain", why)
+}
+
+/// `e<epoch>/<rest>`: its epoch, if the name is the contract's.
+priv fn name_epoch(name: str) -> Option<u64> {
+    if !name.starts_with("e") { return .None }
+    let (epoch, rest) = base.split_once(name[1..].clone(), "/")?
+    let after = std.bytes.of_str(rest)
+    let well_formed = name.len() <= NAME_BYTES_MAX
+        && !epoch.is_empty()
+        && epoch.len() <= 20
+        && !epoch.starts_with("0")
+        && std.bytes.of_str(epoch).all({ b => std.text.is_ascii_digit(b) })
+        && !after.is_empty() && std.text.is_ascii_lower(after[0])
+        && after.all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '.' || b == '-' })
+    if well_formed { (try std.num.parse_u64(epoch)).ok() } else { .None }
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    fragment.bridge.records.hex(bytes)
+}
+
+priv fn answer(mut call: http.Call, state: std.sync.Shared<std.sync.Mutex<State>>) -> http.Response needs { bridge.All } {
+    let path = call.request.path()
+    let method = call.request.method.clone()
+    if method == "GET" && path == "/open" {
+        let s = state.with_mutex({ mut s => s.clone() })
+        return http.response(200)
+            .header("x-fpac-disk", DISK)
+            .header("x-fpac-epoch", "${s.epoch}")
+            .header("x-fpac-volume-bytes", "$VOLUME_BYTES")
+            .header("x-fpac-head", s.head ?? "none")
+    }
+    if method == "POST" && path == "/head" {
+        let line: Option<str> = match (try call.body(HEAD_BYTES_MAX)) {
+            .Ok(b) => (try base.utf8(b)).ok(),
+            .Err(_) => .None,
+        }
+        let .Some(line) = line else { return refuse(400, "a head too long") }
+        let line = base.trimmed(line)
+        let epoch = (try std.num.parse_u64(line.split(" ")[0])).ok()
+        let answered: Option<bool> = state.with_mutex({ mut s => {
+            if epoch != .Some(s.epoch) {
+                .None
+            } else {
+                let same = s.head == .Some(line.clone())
+                s.head = .Some(line.clone())
+                .Some(same)
+            }
+        } })
+        let .Some(same) = answered else { return refuse(409, "another life's head") }
+        return http.response(200).header("x-fpac-head-answer", if same { "same" } else { "taken" })
+    }
+    if path.starts_with("/o/") {
+        let name = path[3..].clone()
+        let .Some(epoch) = name_epoch(name) else { return refuse(400, "a name outside the grammar") }
+        let s = state.with_mutex({ mut s => s.clone() })
+        let file = paths.join(s.root, name)
+        match method {
+            "GET" => {
+                let got = get(file, call.request.header("range"))
+                paced(state, false, got.body.len())
+                return got
+            }
+            "PUT" => {
+                if epoch != s.epoch {
+                    return refuse(403, "another life's epoch")
+                }
+                let .Ok(bytes) = try call.body(OBJECT_BYTES_MAX) else { return refuse(413, "past an object's bound") }
+                paced(state, true, bytes.len())
+                return put(file, bytes, call.request.header("x-fpac-sha256"))
+            }
+            _ => return refuse(405, "get or put"),
+        }
+    }
+    refuse(404, "not the contract's")
+}
+
+priv fn get(file: str, range: Option<str>) -> http.Response needs { bridge.All } {
+    let .Ok(whole) = try files.metadata(file) else { return refuse(404, "no such object") }
+    let .Some(range) = range else {
+        let bytes = base.sure((try files.read(file)), "an object read")
+        return http.response(200).header("x-fpac-sha256", hex(std.crypto.sha256(bytes))).with(bytes)
+    }
+    let .Some((first, last)) = span(range) else {
+        return refuse(400, "a range we do not serve")
+    }
+    let len = whole.len
+    if first >= len || last < first {
+        return refuse(416, "past its end")
+    }
+    let last = std.num.min(last, len - 1)
+    let bytes = Vec.zeroed_u8(last - first + 1)
+    let f = base.sure((try files.open(file)), "an object read")
+    base.sure((try f.seek_to(first)), "a range read")
+    base.sure((try f.read_exact(mut bytes)), "a range read")
+    f.close()
+    http.response(206).header("content-range", "bytes $first-$last/$len").with(bytes)
+}
+
+/// `bytes=<first>-<last>`.
+priv fn span(range: str) -> Option<(u64, u64)> {
+    if !range.starts_with("bytes=") { return .None }
+    let (first, last) = base.split_once(range["bytes=".len()..].clone(), "-")?
+    .Some(((try std.num.parse_u64(first)).ok()?, (try std.num.parse_u64(last)).ok()?))
+}
+
+/// Put-if-absent: created, the same bytes again (an answer lost), or
+/// another writer's.
+priv fn put(file: str, body: [u8], named: Option<str>) -> http.Response needs { bridge.All } {
+    let sum = hex(std.crypto.sha256(body))
+    if named != .Some(sum.clone()) {
+        return refuse(400, "a body that is not its checksum's")
+    }
+    let (status, stored): (u16, str) = match (try files.read(file)) {
+        .Ok(there) => if there[..] == body { (200, sum.clone()) } else { (409, hex(std.crypto.sha256(there))) },
+        .Err(_) => {
+            let tmp = paths.with_extension(file, "put")
+            base.sure((try files.create_dir_all(base.must(paths.parent(file), "e<epoch>/"))), "the epoch's folder")
+            base.sure((try files.write(tmp, body)), "the object kept")
+            base.sure((try files.rename(tmp, file)), "the object kept")
+            (201, sum.clone())
+        }
+    }
+    http.response(status).header("x-fpac-sha256", stored)
+}
+
+/// Port 80 of a container of its own, carried to `remote` on this host:
+/// the address a guest's `--add-host fpac.fragment.internal:<it>` names.
+/// Python's, from the image under test (it has no other forwarder).
+pub struct Forwarder {
+    pub ip: str,
+    priv id: str,
+    priv docker: str,
+}
+
+priv const FORWARD: str = r#"import asyncio, sys
+to = (sys.argv[1], int(sys.argv[2]))
+async def pipe(r, w):
+    try:
+        while (b := await r.read(1 << 16)):
+            w.write(b)
+            await w.drain()
+    finally:
+        w.close()
+async def serve(r, w):
+    tr, tw = await asyncio.open_connection(*to)
+    await asyncio.gather(pipe(r, tw), pipe(tr, w), return_exceptions=True)
+async def main():
+    s = await asyncio.start_server(serve, '0.0.0.0', 80)
+    async with s:
+        await s.serve_forever()
+asyncio.run(main())
+"#
+
+pub fn Forwarder.start(docker: str, image: str, remote: Remote) -> Forwarder needs { bridge.All } {
+    let out = base.sure((try proc.Command.new(docker)
+        .args(["run", "-d", fragment.bridge.tests.support.marked(), "--platform", fragment.bridge.tests.support.platform(), "--add-host", "host.docker.internal:host-gateway", "--entrypoint", "/usr/bin/python3", image.clone(), "-c", FORWARD, "host.docker.internal"])
+        .arg("${remote.addr.port()}")
+        .output()), "docker runs")
+    assert out.status.success() // the forwarder: {}
+    let id = base.trimmed(std.text.from_utf8_lossy(out.stdout))
+    let ip = base.sure((try proc.Command.new(docker).args(["inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", id.clone()]).output()), "docker runs")
+    let ip = base.trimmed(std.text.from_utf8_lossy(ip.stdout))
+    assert !ip.is_empty() // the forwarder's address
+    Forwarder { ip, id, docker: docker.clone() }
+}
+
+/// Rust runs this when the value goes; here its owner calls it.
+pub fn Forwarder.drop(me: Forwarder) needs { bridge.All } {
+    let _ = (try proc.Command.new(me.docker).args(["rm", "-f", me.id.clone()]).output())
+}
+
+test "a name is the contracts" {
+    assert name_epoch("e1/p0") == .Some(1)
+    assert name_epoch("e12/m3-0.pack") == .Some(12)
+    for bad in ["e0/p0", "e01/p0", "e1/", "e1/0p", "e1/P0", "e1/../x", "x1/p0", "e/p0", "e1"] {
+        assert name_epoch(bad) == .None // {bad}
+    }
+}

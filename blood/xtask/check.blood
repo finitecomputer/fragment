@@ -1,0 +1,225 @@
+/// `cargo xtask check` and the guards it runs over the repo's files.
+namespace fragment.xtask
+
+/// A merge conflict's markers (git's diff3 style too), at the start of a
+/// line: none may be committed.
+pub fn conflict_marker(line: str) -> bool {
+    ["<<<<<<< ", "||||||| ", ">>>>>>> "].any({ m => line.starts_with(m) }) || line == "======="
+}
+
+/// Fails on a tracked text file holding conflict markers: a rebase that
+/// committed one compiles when it lands in docs or a lockfile.
+pub fn no_conflict_markers(root: str) needs { task.All } fails { base.Oops } {
+    let out = sh.output(proc.Command.new("git").args(["ls-files", "-z"]).current_dir(root)) catch { e => fail base.within(e, "git ls-files") }
+    if !out.status.success() { fail base.oops("git ls-files: ${sh.text(out.stderr)}") }
+    let found: Vec<str> = []
+    for path in seq.keep(sh.text(out.stdout).split("\0"), { p => !p.is_empty() }) {
+        // a file that is not text (a font, an image) holds no markers
+        let .Ok(text) = try sh.read_text(paths.join(root, path)) else { continue }
+        let i = 0u64
+        for l in text.lines() {
+            i += 1
+            if conflict_marker(l) { found.push("$path:$i") }
+        }
+    }
+    if !found.is_empty() { fail base.oops("conflict markers are committed:\n${std.text.join(found, "\n")}") }
+}
+
+/// Every first-party JavaScript file parses, on the pinned Node (fetched
+/// into target/tools on first use; no node_modules needed): seconds here,
+/// where the e2e would find it most of an hour in (xtask/src/js_syntax.rs).
+pub fn javascript_parses(root: str) needs { task.All } fails { base.Oops } {
+    let node = fragment.devstack.node.locate(paths.join(root, fragment.devstack.TOOLS_DIR)) catch { e => fail base.oops("$e") }
+    let started = os.Instant.now()
+    let files = fragment.xtask.js_syntax.files(root)?
+    fragment.xtask.js_syntax.check(node, paths.join(root, fragment.devstack.CACHE_DIR), root, files)?
+    os.line("JavaScript: ${files.len()} files parse (node --check on Node v${fragment.devstack.node_release.NODE_VERSION}, ${sh.took(started.elapsed())})")
+}
+
+/// The shell's JavaScript tests pass (`*.test.mjs`, xtask/src/js_syntax.rs),
+/// on the same pinned Node.
+pub fn javascript_tests(root: str) needs { task.All } fails { base.Oops } {
+    let node = fragment.devstack.node.locate(paths.join(root, fragment.devstack.TOOLS_DIR)) catch { e => fail base.oops("$e") }
+    let files = fragment.xtask.js_syntax.files(root)?
+    let tests = fragment.xtask.js_syntax.tests(files)
+    fragment.xtask.js_syntax.r#test(node, paths.join(root, fragment.devstack.CACHE_DIR), root, tests)?
+    os.line("JavaScript: ${tests.len()} test files pass (node --test on Node v${fragment.devstack.node_release.NODE_VERSION})")
+}
+
+/// The shell's TypeScript type-checks (cell/shell/tsconfig.json, its
+/// `*.ts`: strict), with `tsc` as package.json pins it, on the pinned Node
+/// and the node_modules the pinned pnpm installs. esbuild only strips
+/// types as it bundles (crates/templates/bundle.rs): this is where they
+/// are held.
+pub fn typescript_checks(root: str) needs { task.All } fails { base.Oops } {
+    let tools = paths.join(root, fragment.devstack.TOOLS_DIR)
+    let cache = paths.join(root, fragment.devstack.CACHE_DIR)
+    let node = fragment.devstack.node.locate(tools) catch { e => fail base.oops("$e") }
+    fragment.devstack.pnpm.ensure_modules(node, root, tools, cache) catch { e => fail base.oops("$e") }
+    let started = os.Instant.now()
+    let tsc = node.script(paths.join(root, "node_modules/typescript/bin/tsc"), cache) catch { e => fail base.oops("$e") }
+    run(tsc.args(["--project", "cell/shell"]).current_dir(root))?
+    os.line("TypeScript: cell/shell type-checks (tsc, ${sh.took(started.elapsed())})")
+}
+
+/// No first-party JavaScript turns a string into markup
+/// (xtask/src/html_sinks.rs): text becomes DOM only by the DOM's own
+/// constructors, so no file or message can script a fragment's origin.
+pub fn no_html_sinks(root: str) needs { task.All } fails { base.Oops } {
+    let sources = fragment.xtask.html_sinks.sources(root)?
+    fragment.xtask.html_sinks.check(sources, fragment.xtask.html_sinks.ALLOWED)?
+    os.line("HTML sinks: none in ${sources.len()} sources (${fragment.xtask.html_sinks.ALLOWED.len()} allowed, each with why)")
+}
+
+/// No runtime code runs a string as script (xtask/src/eval_sinks.rs): no
+/// DevTools evaluate, no page driver's, no `eval`, `Function` or timer of a
+/// string, no `import()` of a URL made at run time.
+pub fn no_eval_sinks(root: str) needs { task.All } fails { base.Oops } {
+    let files = fragment.xtask.eval_sinks.sources(root)?
+    fragment.xtask.eval_sinks.check(files, fragment.xtask.eval_sinks.ALLOWED)?
+    os.line("eval sinks: none in ${files.len()} runtime files (${fragment.xtask.eval_sinks.ALLOWED.len()} allowed, each with why)")
+}
+
+/// No page of this repo loads a script, stylesheet or font from another
+/// domain (xtask/src/remote_loads.rs): a security hole and a privacy leak.
+/// We serve our own, from the release, on the page's own origin.
+pub fn no_remote_loads(root: str) needs { task.All } fails { base.Oops } {
+    let files = fragment.xtask.remote_loads.sources(root)?
+    fragment.xtask.remote_loads.check(files, fragment.xtask.remote_loads.ALLOWED)?
+    os.line("remote loads: none in ${files.len()} pages, stylesheets and scripts (${fragment.xtask.remote_loads.ALLOWED.len()} allowed, each with why)")
+}
+
+/// No crate of the workspace compiles in where its checkout is
+/// (xtask/src/built_paths.rs): cargo takes a build kept from another
+/// checkout as built, and such a path would still name that one.
+pub fn no_built_paths(root: str) needs { task.All } fails { base.Oops } {
+    let sources = fragment.xtask.built_paths.sources(root)?
+    fragment.xtask.built_paths.check(sources, fragment.xtask.built_paths.ALLOWED)?
+    os.line("built paths: no checkout's path compiled into ${sources.len()} Rust files (1 allowed, with why)")
+}
+
+pub fn check() needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let root = fragment.devstack.repo_root()
+    no_conflict_markers(root)?
+    no_html_sinks(root)?
+    no_eval_sinks(root)?
+    no_remote_loads(root)?
+    no_built_paths(root)?
+    no_latest_release(root)?
+    fragment.xtask.schema_lock.holds(root)?
+    fragment.xtask.wire.holds(root)?
+    let copies: Vec<(str, str, str)> = []
+    for (path, platform) in INSTALL_COPIES { copies.push((path.clone(), platform.clone(), read(root, path)?)) }
+    skill_installs_release(read(root, "cli/SKILL.md")?, read(root, ".github/workflows/release.yml")?, copies)?
+    javascript_parses(root)?
+    javascript_tests(root)?
+    typescript_checks(root)?
+    run(fragment.devstack.outside_cargo("cargo").args(["test", "--workspace", "--all-features"]).current_dir(root))?
+    run(fragment.devstack.outside_cargo("cargo")
+        .args(["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"])
+        .current_dir(root))?
+    // the platform's runtime, a workspace of its own (crates/finite-agent:
+    // oi-kit's serde_json features stay out of the root's)
+    let engine = paths.join(root, "crates/finite-agent")
+    run(fragment.devstack.outside_cargo("cargo").args(["test"]).current_dir(engine))?
+    run(fragment.devstack.outside_cargo("cargo").args(["clippy", "--all-targets", "--", "-D", "warnings"]).current_dir(engine))?
+    // the cell's build, then the admin Worker's, SearchIndex's module's, the
+    // Computer's, the Registry's, FiniteAgent's and the disks' cleaner Worker's
+    // (cell/src/lib.rs, "Two Workers, one crate"): each its own exports, and
+    // the object's code linted in its own build
+    let builds: [[str]; 7] = [
+        [],
+        ["--no-default-features", "--features", "admin"],
+        ["--no-default-features", "--features", "search_index"],
+        ["--no-default-features", "--features", "computer"],
+        ["--no-default-features", "--features", "registry"],
+        ["--no-default-features", "--features", "finite_agent"],
+        ["--no-default-features", "--features", "cleaner"],
+    ]
+    for features in builds {
+        run(fragment.devstack.outside_cargo("cargo")
+            .args(["clippy", "--target", "wasm32-unknown-unknown"])
+            .args(features)
+            .args(["--", "-D", "warnings"])
+            .env("CARGO_ENCODED_RUSTFLAGS", std.text.join(fragment.xtask.build.CELL_TARGET_FLAGS.to_vec(), "\u{1f}"))
+            .current_dir(fragment.devstack.cell_dir()))?
+    }
+    // last, so its warnings are the last lines a reader sees; never fails
+    fragment.xtask.retire.warn(root)
+}
+
+priv fn read(root: str, path: str) -> str needs { task.All } fails { base.Oops } {
+    sh.read_text(paths.join(root, path)) catch { e => fail base.within(e, "read $path") }
+}
+
+/// No committed file names GitHub's latest release (its downloads' or its
+/// API's): that is one flag per repository, which any release there takes
+/// by default, so an install that follows it breaks the day another
+/// release takes it. Each install names the exact version it fetches
+/// (`fragment_core::release::CLI_DOWNLOADS`, or a platform's `/cli/`).
+pub fn no_latest_release(root: str) needs { task.All } fails { base.Oops } {
+    // spelled in two, so this file does not name it
+    let latest = "releases/${"latest"}"
+    let out = sh.output(proc.Command.new("git").args(["grep", "-n", "-I", "-F", "-e", latest.clone()]).current_dir(root)) catch { e => fail base.within(e, "git grep") }
+    match out.status.code() {
+        .Some(1) => {}
+        .Some(0) => fail base.oops("$latest follows whichever release last took GitHub's one `latest` flag: name the exact version (releases/download/v<version>/…, or a platform's /cli/):\n${sh.text(out.stdout)}"),
+        _ => fail base.oops("git grep: ${sh.text(out.stderr)}"),
+    }
+}
+
+/// The CLI's one-line install (cli/SKILL.md), `{{from}}` where its file
+/// comes from: a platform's `/cli/`, which answers with the exact release
+/// that platform names (the cell's `cli_download`, `FRAGMENT_CLI_VERSION`).
+pub const INSTALL: str = r#"mkdir -p ~/.local/bin && curl -fsSL {{from}}fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin"#
+/// The skill's: its platform's `/cli/`.
+pub const INSTALL_FROM: str = "{{platform}}/cli/"
+/// The exact release the README and the self-host guide fetch, on GitHub,
+/// until finite.chat and a box release serve `/cli/`
+/// (docs/technical-debt-ledger.md, "Two install lines name a CLI release
+/// by hand", which says by when it goes).
+pub const PINNED_CLI: str = "https://github.com/finitecomputer/fragment/releases/download/v0.15.26/"
+/// Each copy of the install, and where it fetches from.
+pub const INSTALL_COPIES: [(str, str); 4] = [
+    ("cli/GUIDE.md", INSTALL_FROM),
+    ("cell/shell/settings.js", r#"${origin}/cli/"#),
+    ("README.md", PINNED_CLI),
+    ("docs/self-host/install.md", PINNED_CLI),
+]
+/// cli/SKILL.md (`fragment skill`) is a skill, and its one-line install
+/// (`INSTALL`), which GUIDE.md, the README, the shell's settings and the
+/// self-host guide copy, fetches `fragment-$(uname -s)-$(uname -m).tar.gz`
+/// of the release its platform names: the release workflow
+/// (`.github/workflows/release.yml`) must build exactly the assets the
+/// platform sends it to (`fragment_core::release::CLI_ASSETS`), each a
+/// tarball of `fragment` alone. Otherwise a renamed asset or a stale copy
+/// breaks the install, and nothing says so until someone runs it.
+pub fn skill_installs_release(skill: str, workflow: str, copies: [(str, str, str)]) fails { base.Oops } {
+    if !skill.starts_with("---\nname: fragment\ndescription: ") { fail base.oops("cli/SKILL.md opens with a skill's name and description") }
+    let install = INSTALL.replace("{{from}}", INSTALL_FROM)
+    if !skill.lines().any({ l => base.trim(l) == install }) { fail base.oops("cli/SKILL.md does not show the install command: $install") }
+    let version = PINNED_CLI.replace("${fragment.core.release.CLI_DOWNLOADS}v", "").replace("/", "")
+    if PINNED_CLI != "${fragment.core.release.CLI_DOWNLOADS}v$version/" || fragment.core.release.cli_version(version).is_none() { fail base.oops("$PINNED_CLI is no CLI release's downloads") }
+    for (path, from, text) in copies {
+        let install = INSTALL.replace("{{from}}", from)
+        if !text.contains(install) { fail base.oops("$path does not show cli/SKILL.md's install command: $install") }
+    }
+    let built: Vec<(str, str)> = seq.zip(field(workflow, "target: "), field(workflow, "asset: "))
+    if built != RELEASE_ASSETS { fail base.oops("the release builds ${pairs(built)}, not the assets the install fetches: ${pairs(RELEASE_ASSETS)}") }
+    let assets = seq.map(RELEASE_ASSETS, { pair => pair.1.clone() })
+    if assets != fragment.core.release.CLI_ASSETS { fail base.oops("the platform's /cli/ sends installs to ${sh.quoted_all(fragment.core.release.CLI_ASSETS)}, not the assets the release builds: ${sh.quoted_all(assets)}") }
+    let packed = r#"tar -czf "$RUNNER_TEMP/fragment-${{ matrix.asset }}.tar.gz" -C "target/${{ matrix.target }}/release" fragment"#
+    if !workflow.contains(packed) { fail base.oops("each release asset is a tarball of `fragment` alone: $packed") }
+    // called from ci.yml, the release shares its run, and its artifacts
+    if !(workflow.contains("pattern: fragment-*") && !workflow.contains("dist/*")) { fail base.oops("the release downloads and attaches its own assets alone") }
+}
+
+/// What the workflow's lines say after `key`, in order.
+priv fn field(workflow: str, key: str) -> Vec<str> {
+    seq.filter_map(workflow.lines(), { l => (try base.trim(l).strip_prefix(key)).ok() })
+}
+
+/// Pairs as Rust's `{:?}` writes them.
+priv fn pairs(all: [(str, str)]) -> str {
+    "[${std.text.join(seq.map(all, { pair => "(${base.quoted(pair.0)}, ${base.quoted(pair.1)})" }), ", ")}]"
+}

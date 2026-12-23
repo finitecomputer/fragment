@@ -1,0 +1,19 @@
+namespace forms
+
+test "pairs go after a urls own query and before its fragment" {
+    let f = new().pair("a b", "c&d").pair("e", "é")
+    let said = "a+b=c%26d&e=%C3%A9"
+    let cases = [
+        ("https://ex.com", "https://ex.com/?$said"),
+        ("https://ex.com/p?", "https://ex.com/p?$said"),
+        ("https://ex.com/p?x=1", "https://ex.com/p?x=1&$said"),
+        ("https://ex.com/p?x=1#top", "https://ex.com/p?x=1&$said#top"),
+        ("https://ex.com/p#", "https://ex.com/p?$said#"),
+    ]
+    for (from, to) in cases {
+        assert f.onto(std.url.parse(from)?) == to
+        // what was added reads back
+        assert of_url(std.url.parse(to)?).contains(("a b", "c&d"))
+    }
+    assert of_url(std.url.parse("https://ex.com/p")?).is_empty()
+}

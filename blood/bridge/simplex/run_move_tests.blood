@@ -1,0 +1,636 @@
+/// A link's moves: tickets, adoptions, handovers and ways back.
+namespace fragment.bridge.simplex.run
+
+/// Those of `ids` a chat holds.
+fn known_of(posted: sorted.Set<str>, ids: [str]) -> Vec<str> {
+    seq.keep(ids, { id => posted.contains(id) })
+}
+
+/// `v`'s member at `path`, a dot between names.
+fn json_of(v: std.json.Value, path: str) -> std.json.Value {
+    let at = v.clone()
+    for name in path.split(".") {
+        at = js.at(at, name).clone()
+    }
+    at
+}
+
+/// Whether its link's file marks nothing moved.
+fn unmarked(dir: str) -> bool needs { bridge.All } {
+    match load(dir, agent()) {
+        .Some(s) => s.moved.is_none(),
+        .None => true,
+    }
+}
+
+/// An ask's refusal.
+fn ask_refused<T>(r: Result<T, Refused>, what: str) -> Refused {
+    match r {
+        .Ok(_) => base.broken(what),
+        .Err(e) => e.clone(),
+    }
+}
+
+/// Databases as a core's are, by the tables a door's restore checks
+/// (save.rs `stage`), its owner contact `contact`.
+fn core_dbs(dir: str, contact: i64) needs { bridge.All } {
+    base.sure((try files.create_dir_all(dir)), "a directory")
+    let chat = base.sure((try rusqlite.Connection.open(paths.join(dir, "sx_chat.db"))), "opened")
+    base.sure((try chat.execute_batch("CREATE TABLE contacts (contact_id INTEGER PRIMARY KEY); CREATE TABLE chat_items (id INTEGER);")), "made")
+    let _ = base.sure((try chat.execute("INSERT INTO contacts (contact_id) VALUES (?1)", [.Integer(contact)])), "its owner")
+    base.sure((try chat.close()), "closed")
+    let agent = base.sure((try rusqlite.Connection.open(paths.join(dir, "sx_agent.db"))), "opened")
+    base.sure((try agent.execute_batch("CREATE TABLE connections (id INTEGER); CREATE TABLE ratchets (id INTEGER);")), "made")
+    base.sure((try agent.close()), "closed")
+}
+
+/// A manager that reads `dir`'s link afresh from its file, as a
+/// bridge's start does, given `computer`'s view: whether it tried to
+/// start its core (no binary here, so a try is `broken`).
+fn started_afresh(dir: str, key: fragment.bridge.simplex.door.Key, view: fragment.bridge.api.Computer) -> (bool, bool) needs { bridge.All } {
+    let m = manager(dir, key, fragment.bridge.simplex.link.Phase.Off)
+    forgotten(mut m)
+    m.computer(view, [agent()])
+    let said = (m.slots[0].broken.is_some(), m.moved(JUNIPER))
+    m.free()
+    said
+}
+
+/// Goal (D4, Paul's FIN-731): a link is handed over to its door whole,
+/// and once, and its core never runs here again. Invalid: a link whose
+/// agent works in its chat, or whose files or messages are on their
+/// way (`busy`), one not bound (`not_linked`), a forged ticket and
+/// another act's: refused, nothing marked. Valid: marked moved on disk
+/// before its core stops, its door's first save made from its stopped
+/// databases, holding its link (its cursor) as the door's runner keeps
+/// it, checked as the door's restore checks it. Replay: the same ticket
+/// again answers the same save, byte for byte; another handover's, and
+/// its owner's link and unlink, are refused (`moved`); its link changes
+/// no more. Restart: read afresh it never starts its core; nor does a
+/// link whose file went back to before the move (its computer restored
+/// from an older save), the platform's record of it in the view.
+test "a link is handed over whole and once" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-handover-${bridge.unique()}")
+        let _ = try files.remove_dir_all(dir)
+        let key = agent_key(paths.join(dir, "key"))
+        let f = JUNIPER
+        let m = manager(dir, key, fragment.bridge.simplex.link.Phase.Off)
+        let link_dir = m.slots[0].dir.clone()
+        core_dbs(link_dir, 3)
+        let r = ask_refused((try m.handover(f, signed("handover", nonce_of("01")))), "not bound")
+        assert (r.status, r.code) == (409, .Some("not_linked"))
+        assert unmarked(link_dir) // not bound: nothing marked
+        m.slots[0].saved.link.phase = fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" }
+        for (n, busy) in [(0u64, "working"), (1, "receiving"), (2, "outstanding")] {
+            match busy {
+                "working" => {
+                    let _ = m.slots[0].working.insert(5)
+                }
+                "receiving" => {
+                    let _ = m.slots[0].saved.receiving.insert(9)
+                }
+                _ => {
+                    let _ = m.slots[0].outstanding.insert(40)
+                }
+            }
+            let r = ask_refused((try m.handover(f, signed("handover", nonce_of(base.fmt(0x10 + n, "02x"))))), "busy")
+            assert (r.status, r.code) == (409, .Some("busy")) // {busy}: {}
+            assert unmarked(link_dir) // {busy}: nothing marked
+            m.slots[0].working = sorted.Set.new()
+            m.slots[0].saved.receiving = sorted.Set.new()
+            m.slots[0].outstanding = sorted.Set.new()
+        }
+        let forged = signed("handover", nonce_of("02"))
+        forged.sig = std.text.repeat("ab", 64)
+        assert refused((try m.handover(f, forged))) == 403 // forged
+        assert refused((try m.handover(f, signed("link", nonce_of("03"))))) == 403 // a link's
+        assert unmarked(link_dir) // forged, or another act's: nothing marked
+
+        m.slots[0].saved.link.delivered = 41
+        m.slots[0].saved.chat = .Some("juniper-simplex--w9x2")
+        let nonce = nonce_of("0a")
+        let h = base.sure((try m.handover(f, signed("handover", nonce))), "handed over")
+        let on_disk = base.must(load(link_dir, agent()), "its file")
+        assert base.must(on_disk.moved.clone(), "a mark").nonce == nonce // marked moved on disk
+        assert m.moved(f) && m.slots[0].handing && m.relaying.get().is_empty() // moved, relaying nothing
+        assert h.chat == .Some("juniper-simplex--w9x2")
+        let packed = base.sure((try pack_handover(h)), "packed")
+        m.packed(f, false)
+        assert m.moved(f) && !m.slots[0].handing
+        assert !files.exists(paths.join(link_dir, HANDOVER_DIR)) // its scratch gone
+        let at_door = paths.join(dir, "door")
+        let state = base.sure((try fragment.bridge.simplex.save.stage(packed, at_door)), "staged as its door's restore stages it")
+        assert base.sure((try fragment.bridge.simplex.save.staged_contact(at_door, 3)), "read") // its owner's contact in it
+        let kept = base.sure((try std.json.decode_bytes<std.json.Value>(state)), "json")
+        assert json_of(kept, "link.phase").as_str() == .Some("linked") // {kept}
+        assert json_of(kept, "link.contact").as_i64() == .Some(3) && json_of(kept, "link.delivered").as_i64() == .Some(41) // {kept}
+
+        // asked again after its time: taken once in its time, answered again
+        let again = base.sure((try m.handover(f, signed_until("handover", nonce, 1))), "answered again")
+        let same = base.sure((try pack_handover(again)), "packed")
+        assert sha256_hex(same) == sha256_hex(packed) // the same save, byte for byte
+        m.packed(f, false)
+        let r = ask_refused((try m.handover(f, signed("handover", nonce_of("0b")))), "another")
+        assert (r.status, r.code) == (409, .Some("moved"))
+        for act in ["link", "unlink"] {
+            let r = ask_refused((try m.take(f, signed(act, nonce_of("0c")), act)), "refused")
+            assert (r.status, r.code) == (409, .Some("moved")) // {act}
+        }
+        let before = m.slots[0].saved.clone()
+        m.apply(f, fragment.bridge.simplex.link.Input.Posted { seq: 9, item: 50 })
+        assert m.slots[0].saved == before // its link changes no more
+
+        assert started_afresh(dir, key, computer(true, 1, .None)) == (false, true) // read afresh: no core
+        let went_back = on_disk.clone()
+        went_back.moved = .None
+        base.sure((try store(link_dir, went_back)), "written")
+        let said = computer(true, 1, .None)
+        said.simplex_moved = [f.clone()]
+        assert started_afresh(dir, key, said) == (false, true) // its file from before the move: the platform's record holds
+        assert started_afresh(dir, key, computer(true, 1, .None)) == (true, false) // the control: no record anywhere, its core is started
+        m.free()
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Goal (D4): a handover whose save would not be made gives nothing
+/// and changes nothing. Its databases lack the contact its link is
+/// bound to (`corrupt`): moved no more, on disk too, so its core starts
+/// again.
+test "a handover that cannot pack changes nothing" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-handover-bad-${bridge.unique()}")
+        let _ = try files.remove_dir_all(dir)
+        let key = agent_key(paths.join(dir, "key"))
+        let f = JUNIPER
+        let m = manager(dir, key, fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" })
+        let link_dir = m.slots[0].dir.clone()
+        core_dbs(link_dir, 4)
+        let h = base.sure((try m.handover(f, signed("handover", nonce_of("0a")))), "taken")
+        let e = base.refusal((try pack_handover(h)))
+        assert save_refused(e).code == .Some("corrupt")
+        m.packed(f, true)
+        assert !m.moved(f) && !m.slots[0].handing
+        assert base.must(load(link_dir, agent()), "its file").moved.is_none() // unmarked on disk
+        m.free()
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Goal (D4, Paul's answer of 11-24: offered, never kept for them): an
+/// owner's chat with their old agent, staged here and never kept, is
+/// handed over as staged. Invalid: one its core cannot read (here, no
+/// core at all) is refused and changes nothing. Valid (its read kept in
+/// its mark, as a first ask leaves it): the same ticket again packs the
+/// staged databases, their state that read and an unbound link, the
+/// owner's contact in them; this computer offers it no more.
+test "a staged chat is handed over as staged" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-handover-staged-${bridge.unique()}")
+        let _ = try files.remove_dir_all(dir)
+        let key = agent_key(paths.join(dir, "key"))
+        let f = JUNIPER
+        let m = manager(dir, key, fragment.bridge.simplex.link.Phase.Off)
+        let link_dir = m.slots[0].dir.clone()
+        core_dbs(paths.join(link_dir, fragment.bridge.simplex.stage.STAGED_DIR), 3)
+        base.sure((try files.write_text(paths.join(paths.join(link_dir, fragment.bridge.simplex.stage.STAGED_DIR), "ready.json"), r#"{"stage":"old1.p1.1","owner":3}"#)), "written")
+        m.slots[0].staged = fragment.bridge.simplex.stage.ready(link_dir)
+        assert m.slots[0].view(true, .None).staged // offered here
+        assert refused((try m.handover(f, signed("handover", nonce_of("01"))))) == 502 // its core does not run here
+        assert !m.moved(f) && unmarked(link_dir) // nothing marked
+        let nonce = nonce_of("0a")
+        let read = Adoption { owner: 3, name: "paul", newest: 40, leftovers: [fragment.bridge.simplex.link.Leftover.Contact(4), fragment.bridge.simplex.link.Leftover.Address] }
+        m.slots[0].saved.moved = .Some(Moved { nonce: nonce.clone(), at: 1, staged: .Some(read.clone()) })
+        base.sure((try store(link_dir, m.slots[0].saved)), "written")
+        let h = base.sure((try m.handover(f, signed("handover", nonce))), "answered")
+        assert h.staged && h.chat.is_none()
+        let packed = base.sure((try pack_handover(h)), "packed")
+        m.packed(f, false)
+        let at_door = paths.join(dir, "door")
+        let state = base.sure((try fragment.bridge.simplex.save.stage(packed, at_door)), "staged as its door stages it")
+        assert base.sure((try fragment.bridge.simplex.save.staged_contact(at_door, 3)), "read")
+        let kept = base.sure((try std.json.decode_bytes<std.json.Value>(state)), "json")
+        assert json_of(kept, "link.phase").as_str() == .Some("off")
+        assert base.sure((try js.read<Adoption>(json_of(kept, "adopt"))), "its read") == read
+        assert !m.slots[0].view(true, .None).staged // offered here no more
+        // the way back, its door never run: no door key here, none taken
+        // back or made, nothing placed, and it is offered here again
+        let (_, key) = base.sure((try m.back(f, signed("back", nonce_of("0d")))), "taken, with no key")
+        assert key.is_none()
+        let _ = base.sure((try m.placed(f, Back.Untouched, false)), "placed")
+        assert !m.moved(f) && m.slots[0].view(true, .None).staged && !files.exists(paths.join(link_dir, fragment.bridge.simplex.door.KEY_FILE))
+        // a mark with nothing to pack (an older release's): refused, no panic
+        m.slots[0].saved.moved = .Some(Moved { nonce: nonce_of("0e"), at: 1, staged: .None })
+        let r = ask_refused((try m.handover(f, signed("handover", nonce_of("0e")))), "nothing to pack")
+        assert (r.status, r.code) == (409, .Some("moved")) // the platform's mark kept, for its way back
+        // a door's save of a staged chat it never kept is never placed as
+        // this link's: its staged copy here stays as it was
+        let read = Adoption { owner: 3, name: "paul", newest: 40, leftovers: [] }
+        let held = paths.join(dir, "held")
+        core_dbs(held, 3)
+        let unkept = base.sure((try fragment.bridge.simplex.save.make(held, paths.join(held, "work"), js.bytes_of(js.obj([("link", js.of(fragment.bridge.simplex.link.Link.default())), ("adopt", js.of(read))])))), "a save")
+        let before = (try files.read(paths.join(link_dir, "sx_chat.db"))).ok()
+        assert (try place_back(link_dir, unkept)) is .Ok(.Staged)
+        assert (try files.read(paths.join(link_dir, "sx_chat.db"))).ok() == before // nothing placed
+        assert !files.exists(paths.join(link_dir, "restoring")) && fragment.bridge.simplex.stage.ready(link_dir).is_some() // its staged copy as it was
+        m.free()
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Goal (#1541's hosted check, 11-25): a way back's save damaged on its
+/// way into its computer (seen once on Cloudflare: a streamed body,
+/// its gzip's checksum wrong) is told apart before anything is taken,
+/// so it is asked for again; the door's own bytes pass.
+test "a save damaged on its way back is told so" {
+    let save = b"its door's save, whole".to_vec()
+    let sha = sha256_hex(save)
+    assert damaged(save, .Some(sha.clone())).is_none() // its own bytes
+    let hurt = save.clone()
+    hurt[3] = hurt[3] ^ 0x10
+    let r = base.must(damaged(hurt, .Some(sha.clone())), "damaged")
+    assert (r.status, r.code) == (422, .Some("damaged"))
+    assert damaged(save[..save.len() - 1], .Some(sha.clone())).is_some() // cut short
+    // never placed unchecked (Codex's round on fa83432f9); none carried, nothing to check
+    let r = base.must(damaged(save, .None), "unnamed")
+    assert (r.status, r.code) == (400, .Some("unnamed"))
+    assert damaged([], .None).is_none() // its computer's own copy
+    // an empty body that names a save is a copy cut to nothing, never its
+    // computer's own copy (Codex's round on 45fc87eee)
+    let r = base.must(damaged([], .Some(sha.clone())), "cut to nothing")
+    assert (r.status, r.code) == (422, .Some("damaged"))
+    assert r.why.contains("--back") // it says how to go on: {}
+}
+
+/// Goal (D4): the way back from a door that never held a save (so never
+/// ran): nothing placed, its own databases and link its link's still,
+/// moved no more.
+test "a way back from a door that never ran places nothing" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-back-none-${bridge.unique()}")
+        let _ = try files.remove_dir_all(dir)
+        let key = agent_key(paths.join(dir, "key"))
+        let f = JUNIPER
+        let m = manager(dir, key, fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" })
+        m.slots[0].door = .Some(key.clone())
+        core_dbs(m.slots[0].dir, 3)
+        m.slots[0].saved.link.delivered = 41
+        let _ = base.sure((try m.handover(f, signed("handover", nonce_of("0a")))), "handed over")
+        m.packed(f, false)
+        let before = m.slots[0].saved.link.clone()
+        let _ = base.sure((try m.back(f, signed("back", nonce_of("0d")))), "taken")
+        let _ = base.sure((try m.placed(f, Back.Untouched, false)), "its own copy")
+        let read = base.must(load(m.slots[0].dir, agent()), "its file")
+        assert read.moved.is_none() && !m.moved(f) // moved no more
+        assert read.link == before // its own link
+        m.free()
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Goal: a handover names what its chat holds past its cursor by asking
+/// its chat, never by the bridge's own record of its posts (Codex's
+/// rounds on #1541). Valid: 42 posted, its answer lost so the bridge
+/// recorded nothing, and 43: its chat holds both, so its door relays
+/// neither; 41, never posted, it relays once. 600 asked in chunks of
+/// `HELD_IDS_MAX`, none cut. Invalid: an ask that fails, or an answer
+/// of a post not asked of: no answer, so no handover.
+test "a handover asks its chat what it holds" {
+    let agent = JUNIPER
+    let posted: sorted.Set<str> = sorted.Set.of([fragment.bridge.records.relayed_id(agent, "s42"), fragment.bridge.records.relayed_id(agent, "s43")])
+    let past: Vec<(i64, str)> = [(41, "s41"), (42, "s42"), (43, "s43")]
+    let held = held_of(agent, past.clone(), { ids => {
+        .Ok(known_of(posted, ids))
+    } })?
+    assert held == [(42i64, "s42"), (43, "s43")]
+    let many: Vec<(i64, str)> = seq.map(seq.range(1u64, 601), { i => (i.to_i64(), "s$i") })
+    let asks: Vec<u64> = []
+    let all = held_of(agent, many, { ids => {
+        asks.push(ids.len())
+        .Ok(ids.clone())
+    } })?
+    assert all.len() == 600 && asks == [256u64, 256, 88] // in chunks, none cut
+    assert (try held_of(agent, past.clone(), { _ => .Err(base.oops("refused")) })).is_err() // an ask that fails
+    assert (try held_of(agent, past.clone(), { _ => .Ok(["sx:not-asked"]) })).is_err() // an answer of a post not asked of
+}
+
+/// Goal (D4): the way back. Invalid: a link never handed over
+/// (`not_moved`), and a door's save whose databases lack the contact
+/// its link is bound to: nothing placed, still moved. Valid: its door's
+/// newest save placed as its databases and its link, moved no more;
+/// behind its door's newest effects, its link forces a sync first, as
+/// a rollback's does, and is one its next start reads (not set aside).
+test "the way back places its doors save" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "simplex-back-${bridge.unique()}")
+        let _ = try files.remove_dir_all(dir)
+        let key = agent_key(paths.join(dir, "key"))
+        let f = JUNIPER
+        let m = manager(dir, key, fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" })
+        m.slots[0].door = .Some(key.clone())
+        let link_dir = m.slots[0].dir.clone()
+        core_dbs(link_dir, 3)
+        let r = ask_refused((try m.back(f, signed("back", nonce_of("01")))), "not handed over")
+        assert (r.status, r.code) == (409, .Some("not_moved"))
+        let h = base.sure((try m.handover(f, signed("handover", nonce_of("0a")))), "handed over")
+        let _ = base.sure((try pack_handover(h)), "packed")
+        m.packed(f, false)
+        // its door went on: a newer cursor, the same databases
+        let at_door = fragment.bridge.simplex.link.Link { phase: fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" }, delivered: 57, ..fragment.bridge.simplex.link.Link.default() }
+        let door_dir = paths.join(dir, "door")
+        core_dbs(door_dir, 3)
+        let file = js.obj([
+            ("sha256", js.text(std.text.repeat("ab", 32))),
+            ("name", js.text("plan.pdf")),
+            ("type", js.text("application/pdf")),
+            ("size", js.of(4i64)),
+        ])
+        let replies = js.list([js.obj([
+            ("key", js.text("chat:7")),
+            ("text", js.text("sent before it stopped")),
+            ("contact", js.of(3i64)),
+            ("said", js.yes(true)),
+        ]), js.obj([("key", js.text("chat:8")), ("text", js.text("taken, not yet sent")), ("contact", js.of(3i64))]), js.obj([
+            ("key", js.text("chat:9")),
+            ("text", js.text("its words sent")),
+            ("contact", js.of(3i64)),
+            ("said", js.yes(true)),
+            ("files", js.list([file])),
+        ])])
+        let newest = base.sure((try fragment.bridge.simplex.save.make(door_dir, paths.join(door_dir, "work"), js.bytes_of(js.obj([
+            ("link", js.of(at_door)),
+            ("mark", js.of(9i64)),
+            ("replies", replies),
+            ("sending", js.obj([("44", js.obj([("folder", js.text("1-9")), ("kind", js.text("image")), ("contact", js.of(3i64))]))])),
+        ])))), "its door's save")
+        let stranger = fragment.bridge.simplex.link.Link { phase: fragment.bridge.simplex.link.Phase.Linked { contact: 8, name: "someone" }, ..fragment.bridge.simplex.link.Link.default() }
+        let wrong = base.sure((try fragment.bridge.simplex.save.make(door_dir, paths.join(door_dir, "work"), js.bytes_of(js.obj([("link", js.of(stranger))])))), "a save")
+        let (into, _) = base.sure((try m.back(f, signed("back", nonce_of("0d")))), "taken")
+        assert save_refused(base.refusal((try place_back(into, wrong)))).code == .Some("corrupt")
+        let _ = base.sure((try m.placed(f, Back.Failed, false)), "nothing placed")
+        assert m.moved(f) // nothing placed: still moved
+        let (into, _) = base.sure((try m.back(f, signed("back", nonce_of("0e")))), "taken")
+        let (link, carried) = placed_link(into, newest)
+        assert carried == ["taken, not yet sent", FILE_LEFT, FILE_LEFT] // what its door had not sent: words, and a note for each file it holds, one whose upload was under way too
+        let _ = base.sure((try m.placed(f, Back.Placed { link, unsent: carried }, true)), "placed")
+        let read = base.must(load(link_dir, agent()), "its file")
+        assert read.moved.is_none() && !m.moved(f) // moved no more
+        assert read.carried == ["taken, not yet sent", FILE_LEFT, FILE_LEFT] // kept for its core's next start, on disk
+        // the same way back again, its answer lost before the platform
+        // unmarked it (its view still says moved, so its bridge takes it):
+        // what its door had not sent is carried once, never twice
+        let (again, carried) = placed_link(into, newest)
+        let _ = base.sure((try m.placed(f, Back.Placed { link: again, unsent: carried }, true)), "placed again")
+        assert base.must(load(link_dir, agent()), "its file").carried == ["taken, not yet sent", FILE_LEFT, FILE_LEFT] // carried once (Codex's fix-check of #1541)
+        at_door.syncing = true
+        at_door.forced = true
+        assert read.link == at_door // its door's link, forced to sync as it was behind
+        assert !files.exists(paths.join(link_dir, "restoring")) // its stage placed
+        assert started_afresh(dir, key, computer(true, 1, .None)) == (true, false) // read afresh, its core is started
+        m.free()
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// A door's save placed in `into`: the link it holds, and what it had not
+/// sent.
+fn placed_link(into: str, packed: [u8]) -> (fragment.bridge.simplex.link.Link, Vec<str>) needs { bridge.All } {
+    match base.sure((try place_back(into, packed)), "placed") {
+        .Link { link, unsent } => (link.clone(), unsent.clone()),
+        .Staged => base.broken("a link's save"),
+    }
+}
+
+/// A ticket for `act` signed by the agent's key, valid for 10 minutes.
+fn signed(act: str, nonce: str) -> fragment.bridge.simplex.door.Ticket needs { bridge.All } {
+    signed_until(act, nonce, fragment.bridge.log.now_ms().to_i64() + 600_000)
+}
+
+/// `signed`, holding until `exp`.
+fn signed_until(act: str, nonce: str, exp: i64) -> fragment.bridge.simplex.door.Ticket {
+    let t = fragment.bridge.simplex.door.Ticket { door: fragment.bridge.simplex.door.DOOR.clone(), act: act.clone(), agent: JUNIPER.clone(), computer: "computer:00aa", nonce: nonce.clone(), exp, sig: std.text.repeat("ab", 64) }
+    let text = "fragment door ticket 1\n${t.door}\n${t.act}\n${t.agent}\n${t.computer}\n${t.nonce}\n${t.exp}"
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(text))
+    assert digest == t.digest() // the same digest as door.rs
+    t.sig = fragment.bridge.records.hex(base.must(fragment.secp.SigningKey.from_bytes([7u8; 32]), "a key").sign(digest, [0u8; 32]))
+    t
+}
+
+/// A staged identity in `dir` (an agent's SimpleX directory): its two
+/// databases (each its `seed`'s bytes), its owner contact 3.
+fn stage_in(dir: str, seed: u8) -> fragment.bridge.simplex.stage.Staged needs { bridge.All } {
+    base.sure((try fragment.bridge.simplex.stage.begin(dir, "old1.p1.1")), "begun")
+    let staged = paths.join(dir, fragment.bridge.simplex.stage.STAGED_DIR)
+    for (i, f) in [(0u8, "sx_chat.db"), (1, "sx_agent.db")] {
+        let db = b"SQLite format 3\0".to_vec()
+        for _ in 0..4_000 {
+            db.push(seed + i)
+        }
+        base.sure((try files.write(paths.join(staged, f), db)), "written")
+    }
+    base.sure((try files.write_text(paths.join(staged, "ready.json"), r#"{"stage":"old1.p1.1","owner":3}"#)), "written")
+    base.must(fragment.bridge.simplex.stage.ready(dir), "ready")
+}
+
+fn adoption() -> Adoption {
+    Adoption { owner: 3, name: "phone", newest: 40, leftovers: [fragment.bridge.simplex.link.Leftover.Contact(4), fragment.bridge.simplex.link.Leftover.Address] }
+}
+
+/// Goal (Alex's review of #1207): an adoption is finished whatever
+/// stops it midway, and never said done before its link's file holds
+/// it: a failed write of the link keeps the staged copy and the intent,
+/// says so, refuses any other link meanwhile, and is finished at the
+/// next start; a placement cut off between the two databases is placed
+/// whole at the next start, then the link bound.
+test "an adoption is finished whatever stops it midway" {
+    provide { bridge.Host } {
+        let root = paths.join(os.temp_dir(), "simplex-commit-${bridge.unique()}")
+        let _ = try files.remove_dir_all(root)
+        let key = agent_key(paths.join(root, "keys"))
+        let f = JUNIPER
+        let m = manager(root, key, fragment.bridge.simplex.link.Phase.Off)
+        let dir = m.slots[0].dir.clone()
+        let staged = stage_in(dir, 1)
+        let chat = base.sure((try files.read(paths.join(dir, "staged/sx_chat.db"))), "staged")
+        let nonce = nonce_of("21")
+        m.slots[0].staged = .Some(staged)
+        m.slots[0].adopting = .Some((nonce.clone(), .Some(adoption())))
+        // its link's file cannot be written (a directory where its temporary is)
+        base.sure((try files.create_dir_all(paths.join(dir, "$LINK_FILE.tmp"))), "in the way")
+        assert refused((try m.adopted(f, nonce, fresh_key()))) == 500 // never said done: {failed:?}
+        assert m.slots[0].saved.link.phase == fragment.bridge.simplex.link.Phase.Off // not bound in memory either
+        let held = load(dir, agent())
+        assert held.is_none() || base.must(held, "its file").link.phase == fragment.bridge.simplex.link.Phase.Off // nor in its file
+        assert fragment.bridge.simplex.stage.ready(dir).is_some() && fragment.bridge.simplex.stage.committed<Adoption>(dir) == .Some(adoption()) // its copy and intent kept
+        assert base.must(m.view(f, .None), "its view").phase == "adopting"
+        assert refused((try m.take(f, signed("link", nonce_of("22")), "link"))) == 409 // no other link meanwhile
+        // the way cleared, the bridge started again: finished first
+        base.sure((try files.remove_dir_all(paths.join(dir, "$LINK_FILE.tmp"))), "cleared")
+        forgotten(mut m)
+        m.computer(computer(true, 2, .None), [agent()])
+        let back = base.must(load(dir, agent()), "its file")
+        assert back.link.contact() == .Some(3) && back.link.delivered == 40 && back.generation == 2 // bound, what the chat held delivered, at this start
+        assert back.link.leftovers == [fragment.bridge.simplex.link.Leftover.Contact(4), fragment.bridge.simplex.link.Leftover.Address]
+        assert base.sure((try files.read(paths.join(dir, "sx_chat.db"))), "placed") == chat // its databases, the staged ones
+        assert fragment.bridge.simplex.stage.ready(dir).is_none() && m.slots[0].committing.is_none() // its copy let go only now
+        m.free()
+
+        // cut off between the two databases: placed whole at the next start
+        let root2 = paths.join(root, "cut")
+        let m = manager(root2, key, fragment.bridge.simplex.link.Phase.Off)
+        let dir = m.slots[0].dir.clone()
+        let _ = stage_in(dir, 7)
+        base.sure((try fresh_key().store(dir)), "its key")
+        base.sure((try fragment.bridge.simplex.stage.commit(dir, adoption())), "its intent")
+        let _ = base.sure((try files.copy(paths.join(dir, "staged/sx_chat.db"), paths.join(dir, "sx_chat.db"))), "one placed")
+        base.sure((try files.write(paths.join(dir, "sx_agent.db"), b"the database of a core before")), "the other not yet")
+        let agent_db = base.sure((try files.read(paths.join(dir, "staged/sx_agent.db"))), "staged")
+        forgotten(mut m)
+        m.computer(computer(true, 3, .None), [agent()])
+        assert base.sure((try files.read(paths.join(dir, "sx_agent.db"))), "placed") == agent_db // the pair whole
+        assert base.must(load(dir, agent()), "its file").link.contact() == .Some(3)
+        m.free()
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// A door key of its own.
+fn fresh_key() -> fragment.bridge.simplex.door.Key needs { bridge.All } {
+    base.sure((try fragment.bridge.simplex.door.Key.generate()), "a key")
+}
+
+/// Goal (FIN-463): an adoption is taken only by its owner's adoption
+/// ticket, once, only while its link is off with an identity staged
+/// and the computer always on; while one is under way no link is
+/// taken, and an unlink calls it off; the view says what is staged.
+test "an adoption is its owners once and only from a stage" {
+    provide { bridge.Host } {
+        let root = paths.join(os.temp_dir(), "simplex-adopt-${bridge.unique()}")
+        let _ = try files.remove_dir_all(root)
+        let key = agent_key(paths.join(root, "keys"))
+        let m = manager(root, key, fragment.bridge.simplex.link.Phase.Off)
+        let f = JUNIPER
+        let t = signed("adopt", nonce_of("11"))
+        assert refused((try m.take(f, t, "adopt"))) == 404 // nothing staged
+        let staged = fragment.bridge.simplex.stage.Staged { stage: "old1.p1.1", owner: 3 }
+        m.slots[0].staged = .Some(staged.clone())
+        assert base.must(m.view(f, .None), "its view").staged // its view says so
+        assert refused((try m.take(f, signed("link", nonce_of("12")), "adopt"))) == 403 // a link's ticket adopts nothing
+        m.computer = .Some(computer(false, 1, .None))
+        assert refused((try m.take(f, signed("adopt", nonce_of("13")), "adopt"))) == 409 // only while always on
+        m.computer = .Some(computer(true, 1, .None))
+        assert (try m.take(f, t, "adopt")).is_ok()
+        assert base.must(m.view(f, .None), "its view").phase == "adopting"
+        assert refused((try m.take(f, t, "adopt"))) == 403 // the same ticket twice
+        assert refused((try m.take(f, signed("adopt", nonce_of("14")), "adopt"))) == 409 // one under way
+        assert refused((try m.take(f, signed("link", nonce_of("15")), "link"))) == 409 // no link while it adopts
+        // a door key registered for a ticket that is not the one under way binds nothing
+        assert refused((try m.adopted(f, nonce_of("99"), fresh_key()))) == 409
+        // nor before its read found anything
+        assert refused((try m.adopted(f, t.nonce, fresh_key()))) == 409
+        assert m.slots[0].saved.link.phase == fragment.bridge.simplex.link.Phase.Off // nothing bound
+        assert m.slots[0].adopting == .Some((t.nonce.clone(), .None)) // the adoption under way, untouched
+        m.free()
+        // an unlink calls it off
+        let m = manager(paths.join(root, "again"), key, fragment.bridge.simplex.link.Phase.Off)
+        m.slots[0].staged = .Some(staged)
+        base.sure((try m.take(f, signed("adopt", nonce_of("16")), "adopt")), "taken")
+        base.sure((try m.take(f, signed("unlink", nonce_of("17")), "unlink")), "taken")
+        assert m.slots[0].adopting.is_none()
+        m.free()
+        // linked: no adoption, and a link bound by its invitation lets the staged identity go
+        let linked = manager(paths.join(root, "linked"), key, fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" })
+        linked.slots[0].staged = .Some(fragment.bridge.simplex.stage.Staged { stage: "old1.p1.1", owner: 3 })
+        assert refused((try linked.take(f, signed("adopt", nonce_of("18")), "adopt"))) == 409
+        assert !base.must(linked.view(f, .None), "its view").staged // nothing to keep while linked
+        linked.free()
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Goal (the signed link start): a link or an unlink is taken only by a
+/// ticket its agent's key signed, for this computer and agent, once
+/// (kept across a restart, in its file); a link's, never while linked.
+test "a ticket is taken signed and once" {
+    provide { bridge.Host } {
+        let root = paths.join(os.temp_dir(), "simplex-take-${bridge.unique()}")
+        let _ = try files.remove_dir_all(root)
+        let key = agent_key(paths.join(root, "keys"))
+        let m = manager(root, key, fragment.bridge.simplex.link.Phase.Off)
+        let unsigned = fragment.bridge.simplex.door.Ticket { sig: "", ..signed("link", nonce_of("01")) }
+        assert refused((try m.take(JUNIPER, unsigned, "link"))) == 403 // unsigned
+        let forged = fragment.bridge.simplex.door.Ticket { sig: std.text.repeat("ab", 64), ..signed("link", nonce_of("02")) }
+        assert refused((try m.take(JUNIPER, forged, "link"))) == 403 // forged
+        let t = signed("link", nonce_of("03"))
+        assert refused((try m.take(JUNIPER, t, "unlink"))) == 403 // a link's ticket unlinks nothing
+        assert (try m.take(JUNIPER, t, "link")).is_ok()
+        let replayed = ask_refused((try m.take(JUNIPER, t, "link")), "taken twice")
+        assert replayed.status == 403 && replayed.why.contains("used already") // {replayed:?}
+        m.free()
+        // a restart reads the nonces it took back from its file
+        let saved = base.must(load(paths.join(root, JUNIPER), agent()), "its file")
+        assert saved.used.contains(t.nonce)
+        let again = manager(root, key, fragment.bridge.simplex.link.Phase.Off)
+        again.slots[0].saved = saved
+        assert refused((try again.take(JUNIPER, t, "link"))) == 403 // replayed after a restart
+        again.free()
+        // linked: another link waits for an unlink, which an unlink's ticket takes
+        let linked = manager(paths.join(root, "linked"), key, fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" })
+        assert refused((try linked.take(JUNIPER, signed("link", nonce_of("04")), "link"))) == 409
+        assert (try linked.take(JUNIPER, signed("unlink", nonce_of("05")), "unlink")).is_ok()
+        // no key in its view (a platform before doors): nothing is taken
+        linked.slots[0].agent.key = .None
+        assert refused((try linked.take(JUNIPER, signed("unlink", nonce_of("06")), "unlink"))) == 403
+        linked.free()
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Goal (Alex's review of #560): a ticket is used only once it is
+/// written as used (a write that fails refuses it, and acts on
+/// nothing); at the bound a new ticket waits rather than a live one
+/// being forgotten; and a link's key is installed only by the link
+/// taken last, so a registration answered late (another link, or an
+/// unlink, started meanwhile) installs nothing.
+test "a ticket is kept used and only the last link installs its key" {
+    provide { bridge.Host } {
+        let root = paths.join(os.temp_dir(), "simplex-take-bound-${bridge.unique()}")
+        let _ = try files.remove_dir_all(root)
+        let key = agent_key(paths.join(root, "keys"))
+        let m = manager(root, key, fragment.bridge.simplex.link.Phase.Off)
+        let dir = paths.join(root, JUNIPER)
+        // its file cannot be written: refused, nothing taken
+        base.sure((try files.create_dir_all(paths.join(dir, "link.json.tmp"))), "in the way")
+        let t = signed("unlink", nonce_of("11"))
+        assert refused((try m.take(JUNIPER, t, "unlink"))) == 500
+        assert m.slots[0].saved.used.is_empty() // not taken
+        base.sure((try files.remove_dir_all(paths.join(dir, "link.json.tmp"))), "cleared")
+        assert (try m.take(JUNIPER, t, "unlink")).is_ok()
+        assert refused((try m.take(JUNIPER, t, "unlink"))) == 403 // then once only
+        // the bound: a new ticket waits; none still holding is forgotten
+        let later = fragment.bridge.log.now_ms().to_i64() + 600_000
+        for i in 0..USED_MAX - 1 {
+            let _ = m.slots[0].saved.used.insert(base.fmt(i, "032x"), later)
+        }
+        assert refused((try m.take(JUNIPER, signed("unlink", nonce_of("12")), "unlink"))) == 503
+        assert refused((try m.take(JUNIPER, t, "unlink"))) == 403 // the first still refused
+        m.slots[0].saved.used = sorted.Map.new()
+        // two links, their registrations answered in the other order: the later one's key alone
+        let a = signed("link", nonce_of("13"))
+        let b = signed("link", nonce_of("14"))
+        assert (try m.take(JUNIPER, a, "link")).is_ok()
+        assert (try m.take(JUNIPER, b, "link")).is_ok()
+        let (key_a, key_b) = (fresh_key(), fresh_key())
+        assert (try m.want(JUNIPER, key_b, b.nonce)).is_ok()
+        assert refused((try m.want(JUNIPER, key_a, a.nonce))) == 409 // the earlier answer, late
+        assert base.must(fragment.bridge.simplex.door.Key.load(dir), "its key").public_hex() == key_b.public_hex() // the key the platform holds
+        // an unlink while a link registers calls it off
+        let c = signed("link", nonce_of("15"))
+        assert (try m.take(JUNIPER, c, "link")).is_ok()
+        assert (try m.take(JUNIPER, signed("unlink", nonce_of("16")), "unlink")).is_ok()
+        assert refused((try m.want(JUNIPER, fresh_key(), c.nonce))) == 409
+        m.free()
+        let _ = try files.remove_dir_all(root)
+    }
+}

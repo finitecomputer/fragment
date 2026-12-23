@@ -1,0 +1,253 @@
+/// The public inbox (FIN-1068; crates/devstack/src/public_inbox.rs), the
+/// `public-inbox` section: the proxy a self-hosted box puts behind Tailscale
+/// Funnel, put in front of this run's node as a box runs it (its Unix
+/// socket, the node's port, the platform's URL), each request sent to it as
+/// tailscaled sends one (the sender in `X-Forwarded-For`).
+///
+/// Goal: from the public, the platform's pages, sign-in, its API (signed or
+/// not), an app's page and every other method or path of an app's inbox are
+/// refused by the proxy, though the node answers each of them directly; a
+/// webhook's delivery to an app's inbox, by its token, reaches the app as
+/// it was sent; a wrong token and an app that doesn't exist get one answer;
+/// and Slack's check of a Request URL, signed by the app's signing secret,
+/// is answered with its challenge, so a Slack app made from the connector's
+/// manifest can be pointed at a box.
+///
+/// Then the node started again as a box with its public inbox on
+/// (`Shape::PublicInbox`, `FRAGMENT_INBOX_URL`), and plain after: a node
+/// without one names no inbox origin (hosted is unchanged), and on celld
+/// refuses Slack's door; one with it tells pages (the live hello) and the
+/// CLI (a status's `urls.inbox`) where senders reach its apps' inboxes, so
+/// the Slack connector's page puts it in the app's manifest, and on celld
+/// its policy allows Slack's door.
+namespace fragment.e2e.lanes.public_inbox
+
+/// The sender tailscaled names, as Funnel hands a request on.
+priv const SENDER: str = "203.0.113.7"
+priv const SIGNING: str = "e2e0public0inbox0signing0secret0"
+
+/// What the proxy answered `raw`, sent to its socket whole: its status,
+/// its head, its body.
+priv fn through(socket: str, raw: [u8]) -> (u16, str, Vec<u8>) needs { e2e.All } fails { base.Oops } {
+    let c = net.connect_unix(socket) catch { e => fail base.within(e, "connect ${socket}") }
+    defer c.close()
+    c.write_all(raw) catch { e => fail base.oops("$e") }
+    let _ = try c.shutdown_write()
+    let out: Vec<u8> = []
+    let buf: [u8; 4096] = [0; 4096]
+    loop {
+        // each read waits a minute at most
+        c.deadline(clock.now() + os.secs(60))
+        let n = c.read(mut buf) catch { e => fail base.oops("$e") }
+        if n == 0 { break }
+        out.append_cloned(buf[..n].to_vec())
+    }
+    let split = seq.windows(out, 4).find_index({ w => w == b"\r\n\r\n" }).map_or(out.len(), { move i => i + 4 })
+    let head = std.text.from_utf8_lossy(out[..split])
+    let status = (seq.first(seq.after(head.split(" "), 1)).and_then({ move s => nums.read_u16(s) }) ?? 0)
+    (status, head, out[split..].to_vec())
+}
+
+/// A request as tailscaled hands one on, with `headers` and `body`.
+priv fn request(method: str, target: str, headers: [(str, str)], body: [u8]) -> Vec<u8> {
+    let raw = "$method $target HTTP/1.1\r\nhost: localhost\r\nx-forwarded-host: inbox.tailnet.e2e.test\r\nx-forwarded-proto: https\r\nx-forwarded-for: $SENDER\r\ntailscale-funnel-request: ?1\r\n"
+    for (k, v) in headers {
+        raw.push("$k: $v\r\n")
+    }
+    if method != "GET" || !body.is_empty() {
+        raw.push("content-length: ${body.len()}\r\n")
+    }
+    raw.push("\r\n")
+    let raw = std.bytes.of_str(raw)
+    raw.append_cloned(body.to_vec())
+    raw
+}
+
+// the proxy refuses each of these: the platform's pages, sign-in, the
+// API (signed by a person of the node's), an app's page, and the
+// inbox's other methods and paths. The node itself answers those
+// marked (anything but its 404), so a refusal is the proxy's own
+priv fn public_inbox_signed(owner: fragment.nip98.Keys, api: fragment.e2e.api.Api, method: str, path: str, body: [u8]) -> str needs { e2e.All } {
+    owner.header(method, "${api.base}$path", body, fragment.e2e.api.now_s())
+}
+
+priv fn public_inbox_sign(decl: fragment.core.inbox.HmacDecl, at: str, body: Vec<u8>, key: [u8]) -> str {
+    (decl.sign(key, { h: str => (if (h == "x-slack-request-timestamp") { .Some(at.clone()) } else { .None }) }, body) ?? std.Default.default())
+}
+
+priv fn public_inbox_slack_says(slack: str, at: str, body: Vec<u8>, sig: str) -> Vec<u8> {
+    request("POST", "/api/f/$slack/inbox", [("content-type", "application/json"), ("x-slack-request-timestamp", at.clone()), ("x-slack-signature", sig.clone())], body)
+}
+
+// the inbox origin the platform names: none without a public inbox,
+// its own with one
+priv fn public_inbox_hello(slack: str, owner: fragment.nip98.Keys, api: fragment.e2e.api.Api) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let live = fragment.e2e.api.Socket.open(api, slack, "__live", .Some(owner.clone()), .None)?
+    defer live.free()
+    let h = live.next()?
+    live.close()
+    h
+}
+
+priv fn public_inbox_named(owner: fragment.nip98.Keys, name: str, slack: str, api: fragment.e2e.api.Api) -> (std.json.Value, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let h = public_inbox_hello(slack, owner, api)?
+    let st = api.signed(owner, "GET", "/api/f/$name/status", .None)?
+    (js.at(h, "inbox"), js.at(js.at(st.body, "urls"), "inbox"))
+}
+
+// Slack's door, as its owner binds it: to an agent that isn't there, so
+// the deployment's policy is the first thing that can refuse it
+priv fn public_inbox_bind(owner: fragment.nip98.Keys, slack: str, api: fragment.e2e.api.Api) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "POST", "/api/f/$slack/door", .Some(js.obj([("act", js.text("link")), ("agent", js.text("nobody-agent--zz9z"))])))?
+}
+
+priv fn public_inbox_checked_now(api: fragment.e2e.api.Api, mut s: fragment.e2e.Suite, owner: fragment.nip98.Keys, name: str, slack: str) needs { e2e.All } fails { base.Oops } {
+    let (with_hello, with_status) = public_inbox_named(owner, name, slack, api)?
+    let with_bind = public_inbox_bind(owner, slack, api)?
+    s.ok(
+        "a box with its public inbox tells pages (the live hello's inbox) and the CLI (a status's urls.inbox) where senders reach its apps' inboxes, and its connectors allow Slack's door",
+        js.of(with_hello) == js.text(fragment.e2e.PUBLIC_INBOX_ORIGIN) && js.of(with_status) == js.text(fragment.e2e.PUBLIC_INBOX_ORIGIN) && !with_bind.text.contains("does not allow"),
+        js.obj([
+            ("hello", js.of(with_hello)),
+            ("status", js.of(with_status)),
+            ("bind", js.list([js.of(with_bind.status), js.of(with_bind.text)])),
+        ]),
+    )
+}
+
+/// What the public reaches while the proxy stands: the Slack connector it
+/// was asked for last.
+priv fn public_inbox_from_outside(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, token: str, socket: str) -> str needs { e2e.All } fails { base.Oops } {
+    let asks: Vec<(str, str, bool, bool)> = [
+        ("GET", "/", false, true),
+        ("GET", "/about", false, true),
+        ("GET", "/auth/login", false, true),
+        ("GET", "/cli", false, true),
+        ("POST", "/cli/begin", false, true),
+        ("GET", "/api/fragments", true, true),
+        ("GET", "/api/f/$name/status", true, true),
+        ("GET", "/api/f/$name/members", true, true),
+        ("GET", "/api/f/$name/channels/inbox", true, true),
+        ("POST", "/api/f/$name/ops/list", true, true),
+        ("GET", "/api/admin/people", true, false),
+        ("GET", "/f/$name/", false, false),
+        ("GET", "/api/f/$name/inbox?t=$token", false, false),
+        ("PUT", "/api/f/$name/inbox?t=$token", false, false),
+        ("POST", "/api/f/$name/inbox/quiet?t=$token", false, false),
+    ]
+    let answered: Vec<std.json.Value> = []
+    let (all_refused, node_answered) = (true, true)
+    for (method, path, sign, node_answers) in asks {
+        let body: [u8] = if method == "POST" || method == "PUT" { b"{\"id\":\"q\",\"input\":{}}" } else { b"" }
+        let auth: Vec<(str, str)> = if sign { [("authorization", public_inbox_signed(owner, api, method, path, body))] } else { [] }
+        let direct = api.call(fragment.e2e.api.Call { method: method.clone(), url: "${api.base}$path", body: (if (!body.is_empty()) { .Some(body.to_vec()) } else { .None }), content_type: (if (!body.is_empty()) { .Some("application/json") } else { .None }), extra: auth.clone(), ..fragment.e2e.api.Call.default() })?
+        let (proxied, _, said) = through(socket, request(method, path, seq.joined(auth, [("content-type", "application/json")]), body))?
+        all_refused = all_refused && proxied == 404 && said == b"{\"error\":\"not_found\"}"
+        node_answered = node_answered && (!node_answers || direct.status != 404)
+        answered.push(js.obj([("ask", js.of("$method $path")), ("node", js.of(direct.status)), ("public", js.of(proxied))]))
+    }
+    s.ok(
+        "through the public inbox, the platform's pages, sign-in, its API (signed or not), an app's page and the inbox's other methods and paths are refused by the proxy (404), though the node answers them directly",
+        all_refused && node_answered,
+        js.of(answered),
+    )
+
+    // a webhook's delivery by the app's token: taken, as sent
+    let payload = js.obj([("source", js.text("e2e-public")), ("payload", js.obj([("text", js.text("hello from outside"))]))])
+    let (taken, _, said) = through(socket, request("POST", "/api/f/$name/inbox?t=$token", [("content-type", "application/json"), ("cookie", "fragment_session=stolen")], std.bytes.of_str("${std.json.encode(payload)}")))?
+    let answer: std.json.Value = (js.decode_bytes(said) ?? std.json.Value.Null)
+    let arrived = s.eventually(os.secs(30), { => fragment.e2e.lanes.jobs.records(api, owner, name, "inbox").any({ r => js.at(js.at(js.at(r, "body"), "payload"), "text") == js.text("hello from outside") && js.at(js.at(r, "body"), "source") == js.text("e2e-public") }) })
+    s.ok("a webhook's delivery to an app's inbox, by its token, reaches the app through the public inbox as it was sent", taken == 200 && js.at(answer, "ok") == js.yes(true) && arrived, js.obj([("status", js.of(taken)), ("answer", js.of(answer))]))
+
+    // a wrong token, and an app that doesn't exist: one answer
+    let nobody = "${base.rsplit_once(name, "--").map_or("nobody", { move pair => let (l, _) = pair; l })}--zz9z"
+    let wrong = through(socket, request("POST", "/api/f/$name/inbox?t=${std.text.repeat("0", 32)}", [("content-type", "application/json")], b"{}"))?
+    let missing = through(socket, request("POST", "/api/f/$nobody/inbox?t=$token", [("content-type", "application/json")], b"{}"))?
+    let direct_missing = api.call(fragment.e2e.api.Call { method: "POST", url: "${api.base}/api/f/$nobody/inbox?t=$token", body: .Some(b"{}".clone()), content_type: .Some("application/json"), ..fragment.e2e.api.Call.default() })?
+    s.ok(
+        "a wrong token and an app that doesn't exist get the same answer from the public inbox (403 refused), though the node tells them apart",
+        (wrong.0, wrong.2) == (403, b"{\"error\":\"refused\"}".clone()) && (missing.0, missing.2) == (403, b"{\"error\":\"refused\"}".clone()) && direct_missing.status != 403,
+        js.obj([("wrong", js.of(wrong.0)), ("missing", js.of(missing.0)), ("missing_directly", js.of(direct_missing.status))]),
+    )
+
+    // Slack's check of a Request URL, as Slack signs it
+    let slack = s.named(api, owner, "slack")?
+    let made = api.create_with(owner, js.obj([("name", js.of(slack)), ("template", js.text("slack"))]))?
+    if !(made.status == 200) { fail base.oops("making the Slack connector: $made") }
+    s.owned(made.body, owner)?
+    let r = api.signed(owner, "PUT", "/api/f/$slack/secrets/SLACK_SIGNING_SECRET", .Some(js.obj([("value", js.of(SIGNING)), ("hosts", js.list([js.text("slack.com")]))])))?
+    if !(r.status == 200) { fail base.oops("its signing secret: $r") }
+    let hmac = js.obj([
+        ("secret", js.text("SLACK_SIGNING_SECRET")),
+        ("header", js.text("x-slack-signature")),
+        ("prefix", js.text("v0=")),
+        ("signed", js.text("v0:{x-slack-request-timestamp}:{body}")),
+        ("fresh", js.text("x-slack-request-timestamp")),
+        ("within_s", js.of(300i64)),
+    ])
+    let decl = fragment.core.inbox.HmacDecl.read(hmac) catch { e => fail base.oops("$e") }
+    let body = std.bytes.of_str("${std.json.encode(fragment.fakes.slack.Slack.url_check("e2e-public-challenge"))}")
+    let at = "${e2e.seconds(e2e.wall())}"
+    let forged = through(socket, public_inbox_slack_says(slack, at, body, public_inbox_sign(decl, at, body, b"another secret")))?
+    let check = through(socket, public_inbox_slack_says(slack, at, body, public_inbox_sign(decl, at, body, std.bytes.of_str(SIGNING))))?
+    let verified = s.eventually(os.secs(30), { => ((try api.op(owner, slack, "state", "state", js.obj([]))) is .Ok(r) && js.at(js.at(r.body, "result"), "verified") == js.yes(true)) })
+    s.ok(
+        "Slack's check of a Request URL on the public inbox: signed by another secret, refused; signed by the app's signing secret, answered with its challenge, and the connector knows Slack reaches it",
+        forged.0 == 403 && check.0 == 200 && check.2 == b"e2e-public-challenge" && check.1.contains("content-type: text/plain") && verified,
+        js.obj([
+            ("forged", js.of(forged.0)),
+            ("check", js.list([js.of(check.0), js.of(std.text.from_utf8_lossy(check.2))])),
+            ("verified", js.of(verified)),
+        ]),
+    )
+    slack
+}
+
+pub fn public_inbox(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    // the node's local port, which the proxy forwards to
+    if !s.section("public-inbox", [fragment.e2e.needs.Need.Node]) {
+        return
+    }
+    let owner = api.person()?
+    let name = s.named(api, owner, "hooks")?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("inbox"))]))?
+    if !(made.status == 200) { fail base.oops("making the inbox app: $made") }
+    s.owned(made.body, owner)?
+    let token = "${(js.at(made.body, "inboxToken").as_str() ?? "")}"
+    let status = api.signed(owner, "GET", "/api/f/$name/status", .None)?
+    let platform = "${(js.at(js.at(status.body, "urls"), "platform").as_str().filter({ p => !p.is_empty() }) ?? api.base)}"
+    let dir = paths.join(os.temp_dir(), "e2e-pi-${fragment.devstack.random_hex(4)}")
+    files.create_dir_all(dir) catch { e => fail base.oops("$e") }
+    let proxy = fragment.devstack.public_inbox.PublicInbox.start(s.on_stack()?, fragment.devstack.public_inbox.Options { socket: paths.join(dir, "inbox.sock"), upstream_port: api.port, platform_url: platform, limits: fragment.devstack.public_inbox.Limits.BOX })?
+    let socket = proxy.socket()
+
+    let told: Result<str, base.Oops> = (try public_inbox_from_outside(mut s, api, owner, name, token, socket))
+    proxy.free()
+    let slack = told?
+    let _ = (try files.remove_dir_all(dir))
+
+    let (before_hello, before_status) = public_inbox_named(owner, name, slack, api)?
+    let before_bind = public_inbox_bind(owner, slack, api)?
+    s.ok(
+        "a platform without a public inbox names no inbox origin, to pages or the CLI (hosted, unchanged), and a self-hosted one (celld) refuses Slack's door",
+        before_hello.is_null() && before_status.is_null() && (!s.on_celld() || (before_bind.status == 403 && before_bind.text.contains("does not allow"))),
+        js.obj([
+            ("hello", js.of(before_hello)),
+            ("status", js.of(before_status)),
+            ("bind", js.list([js.of(before_bind.status), js.of(before_bind.text)])),
+        ]),
+    )
+    s.stop()?
+    // a start that failed leaves no node to stop, and says why itself
+    let checked: Result<(), base.Oops> = match (try s.start_with_public_inbox()) {
+        .Ok(api) => {
+            let checked = try public_inbox_checked_now(api, mut s, owner, name, slack)
+            s.stop()?
+            checked
+        }
+        .Err(e) => .Err(base.within(e, "starting the node as a box with its public inbox")),
+    }
+    // the node as the sections after expect it
+    s.start(false)?
+    checked?
+}

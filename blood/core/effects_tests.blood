@@ -1,0 +1,168 @@
+namespace fragment.core.effects
+
+priv fn declared() -> sorted.Map<str, fragment.proto.ChannelDecl> {
+    sorted.Map.of([("room", fragment.proto.ChannelDecl { read: fragment.proto.Role.Viewer, post: .None, signed_in: false, from: .None, listed: .None, newest: [] })])
+}
+
+priv fn refusal(effects: std.json.Value) -> str {
+    base.refusal((try decode(effects, declared(), .None))).says
+}
+
+priv const SHA: str = "4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393"
+
+priv fn named(before: str) -> std.json.Value {
+    base.sure((try js.parse("{\"$before\":1,\"${fragment.proto.RESERVED_KEY}\":2}")), "an object")
+}
+
+/// A record serde_json will not keep as raw JSON (an object whose least
+/// key is `fragment_proto::RESERVED_KEY`) refuses the effects whole,
+/// the records before it too: none is applied. With a key before it,
+/// it is kept.
+test "a record serde json will not keep refuses the effects" {
+    let why = refusal(js.list([js.obj([("channel", js.text("room")), ("kind", js.text("said")), ("body", js.obj([("text", js.text("fine"))]))]), js.obj([("channel", js.text("room")), ("kind", js.text("said")), ("body", js.obj([("x", shape.of(named("b")))]))])]))
+    assert why.contains(fragment.proto.RESERVED_KEY) // {why}
+    assert (try decode(js.list([js.obj([("channel", js.text("room")), ("kind", js.text("said")), ("body", js.obj([("x", shape.of(named("!")))]))])]), declared(), .None)).is_ok()
+}
+
+priv fn at(p: str) -> fragment.proto.RepoPath { base.sure((try fragment.proto.RepoPath.parse(p)), "a path") }
+
+test "decodes each kind" {
+    let got = decode(
+        js.list([js.obj([("channel", js.text("room")), ("kind", js.text("said")), ("body", js.obj([("text", js.text("hi"))]))]), js.obj([("file", js.text("notes/a.md")), ("text", js.text("# A\n"))]), js.obj([("file", js.text("b.bin")), ("base64", js.text("AJ+Slg=="))]), js.obj([("file", js.text("gone.txt"))]), js.obj([("push", js.text("*")), ("payload", js.obj([("title", js.text("t"))]))])]),
+        declared(),
+        .None,
+    )?
+    assert got[0] == Effect.Record { channel: "room", kind: "said", body: js.obj([("text", js.text("hi"))]) }
+    assert got[1] == Effect.File { path: at("notes/a.md"), bytes: .Some(b"# A\n".clone()) }
+    assert got[2] == Effect.File { path: at("b.bin"), bytes: .Some([0, 159, 146, 150]) }
+    assert got[3] == Effect.File { path: at("gone.txt"), bytes: .None }
+    assert got[4] == Effect.Push { who: "*", payload: js.obj([("title", js.text("t"))]) }
+    assert decode(js.list([]), declared(), .None)?.is_empty()
+}
+
+test "records go only to declared app channels" {
+    for builtin in fragment.proto.BUILTIN_CHANNELS {
+        assert refusal(js.list([js.obj([("channel", shape.of(builtin)), ("kind", js.text("forged")), ("body", js.obj([]))])])).contains("the platform's") // {builtin}
+    }
+    assert refusal(js.list([js.obj([("channel", js.text("nowhere")), ("kind", js.text("k")), ("body", std.json.Value.Null)])])).contains("not declared")
+    assert refusal(js.list([js.obj([("channel", js.text("room")), ("kind", js.text("Bad")), ("body", std.json.Value.Null)])])).contains("kind must match")
+    assert refusal(js.list([js.obj([("channel", js.text("room")), ("kind", shape.of(std.text.repeat("k", 65))), ("body", std.json.Value.Null)])])).contains("kind must match")
+    assert refusal(js.list([js.obj([("channel", js.text("room")), ("kind", js.text("k"))])])).contains("body is missing")
+    let body = js.obj([("blob", shape.of(std.text.repeat("x", fragment.proto.limits.RECORD_BODY_MAX_BYTES)))])
+    assert refusal(js.list([js.obj([("channel", js.text("room")), ("kind", js.text("k")), ("body", shape.of(body))])])).contains("${fragment.proto.limits.RECORD_BODY_MAX_BYTES}")
+    // the job step's check is this one
+    assert (try check_record("room", "k", shape.of(std.text.repeat("x", 100)), declared().get("room"), .None)).is_ok()
+    assert (try check_record("inbox", "k", std.json.Value.Null, declared().get("inbox"), .None)).is_err()
+}
+
+/// Goal: a channel that says `from` holds only its posters' own records
+/// (audit M7: a chat's `work` is its agents'), so neither a mutation's
+/// effect nor a job step may publish there; the same channel without
+/// `from` takes them.
+test "an app publishes nothing to a from channel" {
+    let channels = declared()
+    channels.insert("work", fragment.proto.ChannelDecl { read: fragment.proto.Role.Viewer, post: .Some(fragment.proto.Role.Editor), signed_in: false, from: .Some(fragment.proto.IdentityKind.Agent), listed: .None, newest: [] })
+    channels.insert("notes", fragment.proto.ChannelDecl { read: fragment.proto.Role.Viewer, post: .Some(fragment.proto.Role.Editor), signed_in: false, from: .None, listed: .None, newest: [] })
+    let refused = base.refusal((try check_record("work", "turn.step", js.obj([("turn", js.text("t"))]), channels.get("work"), .None)))
+    assert refused.says.contains("agent members only") // {refused}
+    assert (try decode(js.list([js.obj([("channel", js.text("work")), ("kind", js.text("turn.step")), ("body", js.obj([]))])]), channels, .None)).is_err() // a mutation's effect is refused there
+    assert (try check_record("notes", "note", js.obj([]), channels.get("notes"), .None)).is_ok() // a channel without from takes an app's record
+    // nor does an app relay an agent's owner: that is a door's post alone (door.rs)
+    let relayed = js.obj([("text", js.text("yes")), ("relayed", js.obj([("via", js.text("simplex")), ("for", js.text("npub1paul"))]))])
+    assert base.refusal((try check_record("notes", "note", relayed, channels.get("notes"), .None))).says.contains("door") // a job step's record that relays
+    assert (try decode(js.list([js.obj([("channel", js.text("notes")), ("kind", js.text("message")), ("body", shape.of(relayed))])]), channels, .None)).is_err() // a mutation's effect that relays
+    // nor answers anyone's question (permit.rs `may_answer`): an
+    // `answers` naming a seq is refused whole, valid or not; one that
+    // names none is the app's own field
+    for answers in [js.obj([("channel", js.text("notes")), ("seq", shape.of(3i64))]), js.obj([("channel", js.text("notes")), ("seq", js.text("3"))])] {
+        let answer = js.obj([("kind", js.text("prompt_response")), ("option", js.text("yes")), ("answers", shape.of(answers))])
+        assert base.refusal((try check_record("notes", "note", answer, channels.get("notes"), .None))).says.contains("answers no question") // a job step's answer: {answer}
+        assert (try decode(js.list([js.obj([("channel", js.text("notes")), ("kind", js.text("message")), ("body", shape.of(answer))])]), channels, .None)).is_err() // a mutation's effect's answer: {answer}
+    }
+    assert (try check_record("notes", "quiz", js.obj([("answers", js.obj([("q1", js.text("b"))]))]), channels.get("notes"), .None)).is_ok() // a quiz's own answers
+}
+
+/// Goal: a hosted door's fragment publishes a record relaying its owner
+/// to its agent, `relayed` exactly its own, as a job step or a
+/// mutation's effect; any other (another door, agent or person, signed,
+/// a field more) is refused, and unbound, every one.
+test "a hosted door publishes exactly what it relays" {
+    let h = fragment.core.door.Hosted { door: "telegram", agent: "juniper--k3x9", owner: "npub1paul" }
+    let ok = js.obj([
+        ("text", js.text("hi from telegram")),
+        ("to", js.list([js.text("npub1juniper")])),
+        ("relayed", shape.of(h.relayed())),
+    ])
+    assert js.at(ok, "relayed") == js.obj([("via", js.text("telegram")), ("for", js.text("npub1paul")), ("agent", js.text("juniper--k3x9"))])
+    assert (try check_record("room", "message", ok, declared().get("room"), .Some(h.clone()))).is_ok()
+    assert (try decode(js.list([js.obj([("channel", js.text("room")), ("kind", js.text("message")), ("body", shape.of(ok))])]), declared(), .Some(h.clone()))).is_ok()
+    assert (try check_record("room", "message", ok, declared().get("room"), .None)).is_err() // unbound: none
+    for (k, v) in [("via", js.text("simplex")), ("agent", js.text("maple--k3x9")), ("for", js.text("npub1skyler")), ("sig", shape.of(std.text.repeat("ab", 64))), ("at", shape.of(1i64))] {
+        let bad = ok.clone()
+        js.set(mut bad, ["relayed", k.clone()], v.clone())
+        assert (try check_record("room", "message", bad, declared().get("room"), .Some(h.clone()))).is_err() // {k}: {v}
+        assert (try decode(js.list([js.obj([("channel", js.text("room")), ("kind", js.text("message")), ("body", shape.of(bad))])]), declared(), .Some(h.clone()))).is_err() // {k}: {v}
+    }
+    assert fragment.core.door.blessed_template("blessed:telegram@0f1e2d") == .Some("telegram")
+    for id in ["app:0f1e2d", "blessed:telegram", "telegram@0f1e2d", ""] {
+        assert fragment.core.door.blessed_template(id) == .None // {id}
+    }
+}
+
+test "counts are bounded before any effect" {
+    let one = js.obj([("channel", js.text("room")), ("kind", js.text("k")), ("body", std.json.Value.Null)])
+    let at_limit = js.list(seq.repeat(one.clone(), fragment.proto.limits.EFFECTS_MAX))
+    assert decode(at_limit, declared(), .None)?.len() == fragment.proto.limits.EFFECTS_MAX
+    let over = js.list(seq.repeat(one, fragment.proto.limits.EFFECTS_MAX + 1))
+    assert base.refusal((try decode(over, declared(), .None))).says.contains("${fragment.proto.limits.EFFECTS_MAX}")
+    let files: Vec<std.json.Value> = seq.range(0, fragment.proto.limits.FILE_WRITES_MAX + 1).map({ i => js.obj([("file", shape.of("f$i.txt")), ("text", js.text("x"))]) })
+    assert refusal(js.list(files)).contains("at most ${fragment.proto.limits.FILE_WRITES_MAX} files")
+    let half = std.text.repeat("x", fragment.proto.limits.FILE_WRITE_MAX_BYTES / 2 + 1)
+    assert refusal(js.list([js.obj([("file", js.text("a")), ("text", shape.of(half))]), js.obj([("file", js.text("b")), ("text", shape.of(half))])])).contains("bytes of files")
+}
+
+test "files are checked in bytes and never pointers" {
+    assert refusal(js.list([js.obj([("file", js.text("../escape.txt")), ("text", js.text("no"))])])).contains("not a file path")
+    // 101 characters of three bytes each: within 300 characters, over 300 bytes
+    let wide = std.text.repeat("\u{6587}", 101)
+    assert std.text.char_count(wide) <= fragment.proto.limits.PATH_MAX_BYTES && wide.len() > fragment.proto.limits.PATH_MAX_BYTES
+    assert refusal(js.list([js.obj([("file", shape.of(wide)), ("text", js.text("x"))])])).contains("not a file path")
+    let pointer = fragment.core.blob.pointer(SHA, 5)
+    assert refusal(js.list([js.obj([("file", js.text("big.bin")), ("text", shape.of(pointer))])])).contains("blob pointers")
+    let encoded = base64.encode(std.bytes.of_str(pointer))
+    assert refusal(js.list([js.obj([("file", js.text("big.bin")), ("base64", shape.of(encoded))])])).contains("blob pointers")
+    assert refusal(js.list([js.obj([("file", js.text("a")), ("text", js.text("x")), ("base64", js.text("eA=="))])])).contains("text or base64")
+    assert refusal(js.list([js.obj([("file", js.text("a")), ("base64", js.text("not base64!"))])])).contains("base64")
+    assert refusal(js.list([js.obj([("file", js.text("a")), ("text", shape.of(7i64))])])).contains("text or base64")
+}
+
+priv fn fields(v: std.json.Value) -> Option<FileContent> fails { base.Oops } {
+    FileContent.from_fields(base.must(js.object(v), "an object"))?
+}
+
+test "file content travels as text or base64" {
+    assert shape.of(FileContent.of(b"# A\n".clone())) == js.obj([("text", js.text("# A\n"))])
+    let bin = [0u8, 159, 146, 150]
+    assert shape.of(FileContent.of(bin.clone())) == js.obj([("base64", js.text("AJ+Slg=="))])
+    let back: FileContent = shape.read(js.obj([("base64", js.text("AJ+Slg=="))]))?
+    assert back.into_bytes()? == bin
+    assert fields(js.obj([("file", js.text("a"))]))? == .None
+    assert fields(js.obj([("text", js.text("x"))]))? == .Some(FileContent.Text("x"))
+    assert (try fields(js.obj([("text", js.text("x")), ("base64", js.text("eA=="))]))).is_err()
+    assert (try fields(js.obj([("base64", shape.of(7i64))]))).is_err()
+    assert (try FileContent.Base64("not base64!").into_bytes()).is_err()
+}
+
+test "pushes and shapes" {
+    assert refusal(js.list([js.obj([("push", shape.of(std.text.repeat("w", fragment.proto.limits.PUSH_WHO_MAX_CHARS + 1))), ("payload", js.obj([]))])])).contains("who")
+    assert (try decode(js.list([js.obj([("push", shape.of(std.text.repeat("\u{e9}", fragment.proto.limits.PUSH_WHO_MAX_CHARS))), ("payload", js.obj([]))])]), declared(), .None)).is_ok()
+    let big = js.obj([("body", shape.of(std.text.repeat("x", fragment.core.webpush.PAYLOAD_MAX_BYTES)))])
+    assert refusal(js.list([js.obj([("push", js.text("*")), ("payload", shape.of(big))])])).contains("push payload")
+    assert refusal(js.obj([("channel", js.text("room"))])).contains("an array")
+    assert refusal(js.list([js.text("x")])).contains("an object")
+    assert refusal(js.list([js.obj([("shout", js.text("hi"))])])).contains("a record (channel)")
+    assert refusal(js.list([js.obj([("channel", js.text("room")), ("kind", js.text("k")), ("body", shape.of(1i64)), ("extra", shape.of(1i64))])])).contains("unknown key")
+    assert refusal(js.list([js.obj([("channel", shape.of(5i64)), ("kind", js.text("k")), ("body", shape.of(1i64))])])).contains("channel must be a string")
+    // the refusal names the effect it found
+    assert refusal(js.list([js.obj([("channel", js.text("room")), ("kind", js.text("k")), ("body", shape.of(1i64))]), js.obj([("channel", js.text("events")), ("kind", js.text("k")), ("body", shape.of(1i64))])])).starts_with("effect 1:")
+}

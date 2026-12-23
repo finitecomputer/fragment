@@ -1,0 +1,92 @@
+/// Text's edges and words as Rust cuts them, and a character as `{:?}`
+/// writes it. std's `trim` and `split_whitespace` know ASCII's whitespace
+/// alone; Rust's know Unicode's (U+00A0, U+3000…).
+namespace base
+
+/// `s.trim()`.
+pub fn trimmed(s: str) -> str {
+    trimmed_start(trimmed_end(s))
+}
+
+/// `s.trim_start()`.
+pub fn trimmed_start(s: str) -> str {
+    let from = 0u64
+    for c in s.chars() {
+        if !std.text.is_whitespace(c) { break }
+        from += std.text.from_scalar(c).len()
+    }
+    s[from..].clone()
+}
+
+/// `s.trim_end()`.
+pub fn trimmed_end(s: str) -> str {
+    let (at, to) = (0u64, 0u64)
+    for c in s.chars() {
+        at += std.text.from_scalar(c).len()
+        if !std.text.is_whitespace(c) { to = at }
+    }
+    s[..to].clone()
+}
+
+/// `s.split_whitespace()`: the words, never an empty one.
+pub fn words(s: str) -> Vec<str> {
+    split_where(s, { c => std.text.is_whitespace(c) }).filter({ w => !w.is_empty() })
+}
+
+/// `s.split(f)`: the text between the characters `at` picks, the empty
+/// pieces too.
+pub fn split_where(s: str, at: (std.text.Char) -> bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    for c in s.chars() {
+        if at(c) {
+            out.push(now)
+            now = ""
+        } else {
+            now.push_char(c)
+        }
+    }
+    out.push(now)
+    out
+}
+
+/// `s.find(f)`: where the first character `is` picks starts, in bytes.
+pub fn find_where(s: str, is_it: (std.text.Char) -> bool) -> Option<u64> {
+    let at = 0u64
+    for c in s.chars() {
+        if is_it(c) { return .Some(at) }
+        at += std.text.from_scalar(c).len()
+    }
+    .None
+}
+
+/// `s.chars().take(n).collect::<String>()`.
+pub fn first_chars(s: str, n: u64) -> str {
+    let (at, seen) = (0u64, 0u64)
+    for c in s.chars() {
+        if seen == n { break }
+        at += std.text.from_scalar(c).len()
+        seen += 1
+    }
+    s[..at].clone()
+}
+
+/// A character as `{:?}` writes one, a control character (C1's too) or
+/// another nobody sees by its number.
+pub fn quoted_char(c: std.text.Char) -> str {
+    match c {
+        0 => "'\\0'",
+        '\n' => "'\\n'",
+        '\r' => "'\\r'",
+        '\t' => "'\\t'",
+        '\'' => "'\\''",
+        '\\' => "'\\\\'",
+        _ => if is_control(c) || (c >= 0x80 && hidden(c)) {
+            let out = "'\\u{"
+            std.text.push_hex_u64(mut out, c.to_u64(), 1)
+            "$out}'"
+        } else {
+            "'${std.text.from_scalar(c)}'"
+        },
+    }
+}

@@ -1,0 +1,1517 @@
+/// A deployment's provider catalog (decisions 22 and 37; docs/computers.md,
+/// "Connections and operator keys"): every credential its computers'
+/// guests may use, one typed row per provider, from the deployment's
+/// configuration (`FRAGMENT_PROVIDERS`, in parts: `part_var`). A row says
+///
+/// - what the provider is: a `connection` (WorkOS Pipes, acting as the
+///   person), an `operator` key (the operator's, metered at its price), or
+///   an `own` key (the person's own, which they give the platform);
+/// - its hosts: the only hosts its credential is ever sent to;
+/// - where the credential goes on a request (`Placement`): a header in a
+///   format (`Authorization: Bearer {}`), a query parameter, or a half of
+///   HTTP basic auth;
+/// - the environment variables a guest finds its placeholder in, the
+///   names the vendor's own SDK reads where it has one;
+/// - how an operator key's calls are charged (`charges`: what its
+///   vendor's answer says each used, or the price book's for its name,
+///   `fragment_core::price::DEFAULT_CHARGES`), and its own price a call
+///   for every call they don't price (`price`);
+/// - an own key's sign-in (`oauth`): the person connects it from settings,
+///   through the provider's own page, instead of pasting it (Paul,
+///   2026-10-08; `own_signin`);
+/// - an own key's models (`models`): the chat-completions base URL a guest
+///   sends its model calls to, and the few models a person is offered for
+///   an agent (its `agent.json`'s `model`);
+/// - a note (`note`): a line settings' Connections shows people in the
+///   provider's sheet, never on its card (a provider still reviewing the
+///   platform's sign-in, say);
+/// - a connection's account host (`account_host`): where each account
+///   lives at a host of its own under the provider's (a Salesforce org at
+///   its My Domain), the suffix those hosts are under and the Pipes
+///   metadata field naming each account's, to which alone its token goes;
+/// - an operator key's denied calls (`deny`): the account-wide calls its
+///   vendor can't scope away, which every agent shares the key for.
+///
+/// Adding a provider is a catalog row (and, for a connection, the provider
+/// enabled in the WorkOS environment): nothing in code names one.
+namespace fragment.core.catalog
+
+/// The most providers a deployment offers.
+pub const PROVIDERS_MAX: u64 = 64
+
+/// The Worker variable holding the `n`th part of a deployment's catalog
+/// (`Catalog::parts`, from 1): `FRAGMENT_PROVIDERS`, then
+/// `FRAGMENT_PROVIDERS_2`, `FRAGMENT_PROVIDERS_3`, … A Workers variable
+/// holds 5 KB (developers.cloudflare.com/workers/platform/limits), and one
+/// list of every connection's row is longer: Cloudflare refused preview's
+/// once it named Linear's (code 10054, 2026-11-30).
+pub fn part_var(n: u64) -> str {
+    assert n >= 1 // parts count from 1
+    match n {
+        1 => "FRAGMENT_PROVIDERS",
+        n => "FRAGMENT_PROVIDERS_$n",
+    }
+}
+/// The most hosts one provider names.
+pub const HOSTS_MAX: u64 = 16
+/// The most places one provider's credential may go.
+pub const PLACEMENTS_MAX: u64 = 4
+/// The most environment variables one provider's placeholder is in.
+pub const ENV_MAX: u64 = 4
+/// A header's format, at most.
+pub const FORMAT_MAX_BYTES: u64 = 64
+/// A header's or a query parameter's name, at most.
+pub const PLACE_NAME_MAX_BYTES: u64 = 64
+/// An environment variable's name, at most.
+pub const ENV_NAME_MAX_BYTES: u64 = 64
+/// A URL a row names (its sign-in's, its models' base), at most.
+pub const URL_MAX_BYTES: u64 = 512
+/// The most models one provider offers a person to pick from.
+pub const MODELS_OFFERED_MAX: u64 = 16
+/// A model's id as its provider names it, at most (`anthropic/claude-…`).
+pub const MODEL_ID_MAX_BYTES: u64 = 128
+/// A model's name for people, at most.
+pub const MODEL_NAME_MAX_BYTES: u64 = 64
+/// A provider's note for people, at most, in characters (a post's length:
+/// a line or two under its name).
+pub const NOTE_MAX_CHARS: u64 = 280
+/// The most characters of a provider's title, or of a scope's name.
+pub const TITLE_MAX_CHARS: u64 = 40
+/// The most scopes a connection's row names for people.
+pub const SCOPE_NAMES_MAX: u64 = 64
+/// The most accounts a person connects at one provider: Pipes' own limit
+/// (it answers 409 `connected_account_limit_reached` past it).
+pub const ACCOUNTS_MAX: u8 = 25
+/// The most calls one operator row denies.
+pub const DENY_MAX: u64 = 32
+/// A denied call as a row names it, at most.
+pub const DENY_ENTRY_MAX_BYTES: u64 = 256
+/// A row's `calls_an_hour`, at most.
+pub const CALLS_AN_HOUR_MAX: u32 = 100_000
+/// The operator keys held to a number of calls an hour each computer
+/// (`calls_an_hour`) unless a row names its own: Google Places, which no
+/// call is charged for (2026-11-20: kept free, rate-limited so no one
+/// calls it at very high volume). An agent's place lookups take a few
+/// calls each; 120 an hour is a lookup every 30 seconds.
+pub const DEFAULT_CALLS_AN_HOUR: [(str, u32); 1] = [("google-places", 120)]
+/// An operator row's charges, the calls each is for, a charge's JSON
+/// pointer and its unit's name.
+pub const CHARGES_MAX: u64 = 8
+pub const CHARGE_CALLS_MAX: u64 = 8
+pub const CHARGE_POINTER_MAX_BYTES: u64 = 128
+pub const CHARGE_UNIT_MAX_BYTES: u64 = 32
+
+/// Which half of HTTP basic auth (`user:password`) holds the credential.
+@derive(Copy, Eq, Ord, Hash, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum Half {
+    User,
+    Password,
+}
+
+/// Where a provider takes its credential. On the wire (the catalog's
+/// JSON): `{"header": "authorization", "format": "Bearer {}"}` (the format
+/// is `{}` unless named), `{"query": "key"}`, or `{"basic": "password"}`.
+@derive(Eq, Ord, Hash)
+pub enum Placement {
+    /// A header (its name lower case), its value the format with the
+    /// credential in place of `{}`.
+    Header { name: str, format: str },
+    /// A query parameter, its value the credential.
+    Query { name: str },
+    /// `Authorization: Basic`, the credential its user or its password.
+    Basic { half: Half },
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+priv struct PlacementWire {
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    priv header: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    priv format: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    priv query: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    priv basic: Option<Half>,
+}
+
+priv fn Placement.from_placement_wire(move w: PlacementWire) -> Placement fails { base.Oops } {
+    match (w.header, w.format, w.query, w.basic) {
+        (.Some(name), format, .None, .None) => Placement.Header { name, format: format ?? "{}" },
+        (.None, .None, .Some(name), .None) => Placement.Query { name },
+        (.None, .None, .None, .Some(half)) => Placement.Basic { half },
+        _ => fail base.oops("a placement is one of {\"header\", \"format\"?}, {\"query\"} or {\"basic\": \"user\"|\"password\"}"),
+    }
+}
+
+priv fn PlacementWire.from_placement(p: Placement) -> PlacementWire {
+    match p {
+        .Header { name, format } => PlacementWire { header: .Some(name.clone()), format: .Some(format.clone()), query: .None, basic: .None },
+        .Query { name } => PlacementWire { header: .None, format: .None, query: .Some(name.clone()), basic: .None },
+        .Basic { half } => PlacementWire { header: .None, format: .None, query: .None, basic: .Some(half) },
+    }
+}
+
+impl shape.Serde for Placement {
+    fn write_json(x: Self, mut w: shape.Writer) { PlacementWire.from_placement(x).write_json(mut w) }
+    fn read_json(mut r: shape.Reader) -> Self {
+        let wire: PlacementWire = shape.Serde.read_json(mut r)
+        Placement.from_placement_wire(wire) catch { e => {
+            r.refuse(e.says)
+            Placement.Query { name: "" }
+        } }
+    }
+}
+
+impl std.Json for Placement {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.write(std.json.encode(PlacementWire.from_placement(x)), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Placement.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let w = PlacementWire.from_json_at(bytes, mut at, depth)?
+        Placement.from_placement_wire(w) catch { e => fail js.refused(start, e.says) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a placement")
+    }
+}
+
+/// How a person reads it: `Authorization: Bearer {}`, `?key=`, `basic auth's password`.
+pub fn Placement.describe(me: Placement) -> str {
+    match me {
+        .Header { name, format } => "$name: $format",
+        .Query { name } => "?$name=",
+        .Basic { half: .User } => "basic auth's user",
+        .Basic { half: .Password } => "basic auth's password",
+    }
+}
+
+/// A call an operator key never goes on (`deny`): one that reaches the
+/// whole account its vendor gave the key for (every agent's history, a
+/// key minted from it), which every agent shares. On the wire `"GET
+/// /v1/history"`: a method or `*`, then a path in which a `*` segment is
+/// any one segment and a last `**` the rest, none or more. Without `**`
+/// the path is the whole path: `GET /v2/agent` denies the list and not
+/// `/v2/agent/{id}`. Matched case aside (`matches`); a GET entry covers
+/// HEAD, which a server answers as GET.
+@derive(Eq)
+pub struct Deny {
+    /// `None` is any method.
+    priv method: Option<str>,
+    /// Each a literal segment, or `*`.
+    priv segments: Vec<str>,
+    /// A last `**`.
+    priv rest: bool,
+}
+
+/// The methods a denied call names, or `*`.
+priv const DENY_METHODS: [str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+
+/// A literal segment of a denied call's path: a path's plain characters,
+/// never `.` or `..` (nothing a swap's reading of a path would let by:
+/// `swap::plain_segments`).
+priv fn deny_segment_ok(s: str) -> bool {
+    !s.is_empty() && s != "." && s != ".." && base.bytes(s).all({ b => std.text.is_ascii_alnum(b) || seq.has(b"-._~:@!$&'()+,=", b) })
+}
+
+priv fn not_a_call(text: str) -> base.Oops {
+    base.oops("${base.quoted(text)} is not a call to deny: METHOD /path (a method or *; a * segment is any one, a last ** the rest), at most $DENY_ENTRY_MAX_BYTES bytes")
+}
+
+pub fn Deny.from_str(text: str) -> Deny fails { base.Oops } {
+    let .Some((method, path)) = base.split_once(text, " ") else { fail not_a_call(text) }
+    if !path.starts_with("/") || text.len() > DENY_ENTRY_MAX_BYTES {
+        fail not_a_call(text)
+    }
+    let path: str = path[1..].clone()
+    let method: Option<str> = if method == "*" {
+        .None
+    } else if seq.has(DENY_METHODS, method) {
+        .Some(method)
+    } else {
+        fail not_a_call(text)
+    }
+    let segments: Vec<str> = if path.is_empty() { [] } else { path.split("/") }
+    let rest = !segments.is_empty() && segments[segments.len() - 1] == "**"
+    if rest {
+        let _ = segments.try_pop()
+    }
+    if !segments.all({ s => s == "*" || deny_segment_ok(s) }) {
+        fail not_a_call(text)
+    }
+    Deny { method, segments, rest }
+}
+
+pub fn Deny.into_str(d: Deny) -> str {
+    "$d"
+}
+
+impl Show for Deny {
+    fn show(me: Self, mut out: str) {
+        let path: Vec<str> = me.segments.clone()
+        if me.rest { path.push("**") }
+        out.push("${me.method.clone() ?? "*"} /${std.text.join(path, "/")}")
+    }
+}
+
+impl shape.Serde for Deny {
+    fn write_json(x: Self, mut w: shape.Writer) { w.str("$x") }
+    fn read_json(mut r: shape.Reader) -> Self {
+        let text = r.str()
+        Deny.from_str(text) catch { e => {
+            r.refuse(e.says)
+            Deny { method: .None, segments: [], rest: false }
+        } }
+    }
+}
+
+impl std.Json for Deny {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.write(std.json.encode("$x"), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Deny.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let text: str = std.json.get_str(bytes, mut at)?
+        Deny.from_str(text) catch { e => fail js.refused(start, e.says) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a call to deny")
+    }
+}
+
+/// Whether a call of `method` on a path read as `segments` (each
+/// decoded, none empty: `swap::plain_segments`) is this one. A literal
+/// segment is also itself and a `.` suffix (`history.json`), as some
+/// servers route a format suffix to the path without it.
+pub fn Deny.matches(me: Deny, method: str, segments: [Vec<u8>]) -> bool {
+    let method_is = match me.method {
+        .None => true,
+        .Some(m) => std.text.eq_ignore_ascii_case(m, method) || (m == "GET" && std.text.eq_ignore_ascii_case(method, "HEAD")),
+    }
+    let length = if me.rest { segments.len() >= me.segments.len() } else { segments.len() == me.segments.len() }
+    if !method_is || !length {
+        return false
+    }
+    for i in 0..me.segments.len() {
+        if !segment_is(me.segments[i], segments[i]) { return false }
+    }
+    true
+}
+
+priv fn segment_is(p: str, s: [u8]) -> bool {
+    if p == "*" { return true }
+    if s.len() < p.len() || (s.len() > p.len() && s[p.len()] != '.') { return false }
+    for i in 0..p.len() {
+        if lower_byte(s[i]) != lower_byte(p.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn lower_byte(b: u8) -> u8 {
+    if std.text.is_ascii_upper(b) { b + 32 } else { b }
+}
+
+/// An operator key's price at list: `micros` per `per` calls (the margin
+/// is added by the price book).
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Price {
+    pub micros: i64,
+    pub per: u64,
+}
+
+/// One way an operator key's calls are charged (FIN-616): the calls it is
+/// for (`calls`, each named as a `deny` names one), and what one costs.
+/// Naming a `header` of the answer or a `json` pointer (RFC 6901) into its
+/// body (a JSON object read whole, or an event stream's last event naming
+/// it), it charges the whole number there of `unit`s, at `price` a unit;
+/// naming neither, it charges one. Its usage is `<provider>:<unit>`. A
+/// row's charges are tried in order: the
+/// first that is for the call and whose number its answer says is the
+/// call's, and a call none of them prices is charged nothing. What is
+/// read is config, never a code path of the vendor's own: a row names its
+/// charges, or takes the price book's for its name
+/// (`price::DEFAULT_CHARGES`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Charge {
+    pub calls: Vec<Deny>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub header: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub json: Option<str>,
+    pub unit: str,
+    pub price: Price,
+}
+
+/// The name the book prices this charge's units by, on `provider`'s
+/// row: its `:` is in no provider's name, so it is never a row's own.
+pub fn Charge.priced_as(me: Charge, provider: str) -> str {
+    "$provider:${me.unit}"
+}
+
+/// The price book's charges for operator key `name` (`price::DEFAULT_CHARGES`).
+pub fn default_charges(name: str) -> Vec<Charge> {
+    let out: Vec<Charge> = []
+    for (n, charges) in fragment.core.price.defaults.DEFAULT_CHARGES {
+        if n != name { continue }
+        for c in charges {
+            out.push(Charge {
+                calls: seq.map(c.calls, { call => base.sure((try Deny.from_str(call)), "a default charge's calls are calls (the catalog's tests)") }),
+                header: c.header.clone(),
+                json: c.json.clone(),
+                unit: c.unit.clone(),
+                price: Price { micros: c.micros, per: c.per },
+            })
+        }
+        break
+    }
+    out
+}
+
+/// A charge a row may name: 1 to `CHARGE_CALLS_MAX` calls, at most one
+/// place to read, a header's name or a pointer an answer could have, a
+/// unit of `[a-z0-9-]`, and a price in the book's bounds.
+priv fn check_charge(c: Charge) fails { base.Oops } {
+    if c.calls.is_empty() || c.calls.len() > CHARGE_CALLS_MAX {
+        fail base.oops("1 to $CHARGE_CALLS_MAX calls, not ${c.calls.len()}")
+    }
+    match (c.header, c.json) {
+        (.None, .None) => {}
+        (.Some(h), .None) => {
+            if h.is_empty() || h.len() > PLACE_NAME_MAX_BYTES || !base.bytes(h).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' }) {
+                fail base.oops("a header is a lower-case header name")
+            }
+        }
+        (.None, .Some(p)) => {
+            if p.len() > CHARGE_POINTER_MAX_BYTES || fragment.core.price.reported.pointer_segments(p).is_none() {
+                fail base.oops("a JSON pointer is `/` then 1 to ${fragment.core.price.reported.POINTER_SEGMENTS_MAX} segments, none empty, at most $CHARGE_POINTER_MAX_BYTES bytes")
+            }
+        }
+        (.Some(_), .Some(_)) => fail base.oops("a header or a json pointer, not both"),
+    }
+    let unit_ok = !c.unit.is_empty() && c.unit.len() <= CHARGE_UNIT_MAX_BYTES && base.bytes(c.unit).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+    if !unit_ok {
+        fail base.oops("a unit is 1 to $CHARGE_UNIT_MAX_BYTES of a-z, 0-9 and -")
+    }
+    if !((c.price.micros) >= 1 && (c.price.micros) <= fragment.core.price.limits.PRICE_MAX) || !((c.price.per) >= 1 && (c.price.per) <= fragment.core.price.limits.QUANTITY_MAX) {
+        fail base.oops("a price is at least one micro-dollar per at least one unit, within the price book's bounds")
+    }
+
+}
+
+/// An own key the person connects through the provider's own sign-in,
+/// never pasted (Paul, 2026-10-08: "I don't want the user to need to use
+/// the cli or paste an api key though, they should be able to connect them
+/// from settings ideally"): an authorization with PKCE (S256) whose code
+/// the platform exchanges for a key the person owns, OpenRouter's shape
+/// (`own_signin`). On the wire: `{"authorize", "exchange", "manage"}`.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct KeyOAuth {
+    /// Where the person's browser goes; `callback_url`, `code_challenge`,
+    /// `code_challenge_method`, `state` and `key_label` are added to its
+    /// query.
+    pub authorize: str,
+    /// Where the code is exchanged for the key: `POST {code,
+    /// code_verifier, code_challenge_method}` → `{key}`.
+    pub exchange: str,
+    /// The provider's page where the person sees and revokes their keys.
+    pub manage: str,
+}
+
+/// Standard authorization-code connection. Fragment completes the browser
+/// round trip before importing tokens into Pipes; Pipes owns refresh.
+/// The same confidential client must be configured at Pipes. Fixed vendor
+/// options (for example offline access) may be in `authorize`'s query.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct ConnectionOAuth {
+    pub authorize: str,
+    pub exchange: str,
+    pub client_id: str,
+    /// What a person may let their agents do, picked as they connect: each
+    /// access's scopes (docs/pipes-browser-binding.md, Access).
+    pub access: Access,
+    /// Where a disconnect revokes the grant (RFC 7009, `POST token=`): a
+    /// token Pipes mints for the account, whose grant goes with it
+    /// (Google's `https://oauth2.googleapis.com/revoke` takes an access
+    /// token and revokes its refresh token too). Without it a disconnect
+    /// deletes the account at Pipes and the grant stays at the provider.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub revoke: Option<str>,
+    /// How its provider spells an authorization's scopes and answers its
+    /// grant, where not as RFC 6749 does (`scope`, joined by a space; the
+    /// answer itself, a bearer token): Slack's user token,
+    /// `{"scope_param": "user_scope", "scopes_joined": ",",
+    /// "grant_at": "authed_user", "token_type": "user"}`
+    /// (`connection_signin::answered`).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub format: Option<OAuthFormat>,
+    /// The provider's page where an admin installs the client's app in
+    /// their account, for a provider that authorizes no one in an account
+    /// its app is not installed in and whose authorization cannot install
+    /// it (monday.com, for an app not in its marketplace: its
+    /// `response_type=install` link). It returns nowhere, so settings
+    /// offers it as a step of its own beside Connect
+    /// (`connection_signin::install_url`, which adds `client_id`).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub install: Option<str>,
+}
+
+/// A provider's own OAuth spelling (`ConnectionOAuth::format`), each fact
+/// its row's, read by the one sign-in that names no provider.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct OAuthFormat {
+    /// The query parameter its authorization reads scopes in: `scope`, or
+    /// one of its own ending `_scope` (Slack's `user_scope`; its `scope` is
+    /// its bot's).
+    pub scope_param: str,
+    /// What joins its scopes there and in its answer: a space or a comma.
+    pub scopes_joined: str,
+    /// The field of its token answer that holds the grant (Slack's
+    /// `authed_user`, beside its app's own); none, the answer itself.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub grant_at: Option<str>,
+    /// The grant's `token_type`, where not `bearer` (Slack's `user`): its
+    /// token is sent as a bearer token all the same.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub token_type: Option<str>,
+}
+
+/// A connection whose accounts each live at a host of their own under its
+/// provider's (a Salesforce org at its My Domain, `acme.my.salesforce.com`):
+/// beside its named `hosts`, its token goes to a host under `under` only
+/// when that is the host the account's Pipes metadata names (`metadata`,
+/// Salesforce's `instance_url`, which Pipes keeps from the provider's token
+/// answers). A suffix's hosts are many owners' (anyone may make a free
+/// Salesforce org), so the suffix alone never lets a token go. On the wire:
+/// `{"metadata": "instance_url", "under": "my.salesforce.com"}`.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct AccountHost {
+    pub metadata: str,
+    pub under: str,
+}
+
+/// A metadata field's name, at most.
+pub const METADATA_NAME_MAX_BYTES: u64 = 64
+
+/// Whether `host` is under it: a host name of one label or more, then
+/// `.under`.
+pub fn AccountHost.covers(me: AccountHost, host: str) -> bool {
+    valid_host(host) && ((try host.strip_suffix(me.under)).ok() is .Some(rest) && rest.len() > 1 && rest.ends_with("."))
+}
+
+/// The egress intercept that catches its hosts: `*.under`.
+pub fn AccountHost.glob(me: AccountHost) -> str {
+    "*.${me.under}"
+}
+
+/// The host an account's Pipes metadata names: its field's URL's host,
+/// when the URL is https on its own port and names no user, and the
+/// host is under it. None otherwise: that account's token goes to no
+/// host under it.
+pub fn AccountHost.of_metadata(me: AccountHost, metadata: std.json.Value) -> Option<str> {
+    let named = js.at(metadata, me.metadata).as_str()?
+    let url: std.url.Url = (try std.url.parse(named)).ok()?
+    // no user and no password: `https://:@host` has neither
+    if url.scheme != "https" || url.port.is_some() || !(url.userinfo is "" | ":") {
+        return .None
+    }
+    if me.covers(url.host) { .Some(url.host.clone()) } else { .None }
+}
+
+priv fn check_account_host(a: AccountHost) fails { base.Oops } {
+    if !valid_host(a.under) {
+        fail base.oops("${base.quoted(a.under)} is not a lower-case host name to be under")
+    }
+    let named = ((a.metadata.len()) >= 1 && (a.metadata.len()) <= METADATA_NAME_MAX_BYTES) && base.bytes(a.metadata).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' })
+    if !named {
+        fail base.oops("${base.quoted(a.metadata)} is not a metadata field's name (^[a-z0-9_]{1,$METADATA_NAME_MAX_BYTES}$)")
+    }
+
+}
+
+/// How a provider takes a request's host (`Provider::takes`).
+@derive(Eq)
+pub enum Takes {
+    /// One of its named hosts.
+    Named,
+    /// A host under its account host's suffix: its token goes there only
+    /// if the account's metadata names it (`AccountHost::of_metadata`).
+    Account(AccountHost),
+}
+
+/// A connection's accesses, each what its authorization asks for: read only,
+/// read and write, or both (at least one, `connection_signin::check`). Where
+/// a row offers both, read and write asks for at least one scope read only
+/// does not, which is how a grant is told apart (`connection_signin::access_of`).
+/// Where its provider has no read-only scope (Salesforce's `api` is all its
+/// user may do), the row names write alone; where the platform only reads
+/// (Slack's `slack-user`, whose door handles sending), the row names read
+/// alone: there is nothing to pick.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Access {
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub read: Option<Grant>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub write: Option<Grant>,
+}
+
+/// What `access` asks for: none where the row offers no such access.
+pub fn Access.of(me: Access, access: fragment.proto.computer.ConnectionAccess) -> Option<Grant> {
+    match access {
+        .Read => me.read.clone(),
+        .Write => me.write.clone(),
+    }
+}
+
+/// The accesses a person may pick as they connect, read only first.
+pub fn Access.offered(me: Access) -> Vec<fragment.proto.computer.ConnectionAccess> {
+    let out: Vec<fragment.proto.computer.ConnectionAccess> = []
+    if me.read.is_some() { out.push(.Read) }
+    if me.write.is_some() { out.push(.Write) }
+    out
+}
+
+/// Each grant the row names, read first.
+pub fn Access.grants(me: Access) -> Vec<Grant> {
+    seq.joined(seq.some(me.read.clone()), seq.some(me.write.clone()))
+}
+
+/// What one access asks the provider for: its OAuth scopes.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Grant {
+    pub scopes: Vec<str>,
+}
+
+/// A model a person may pick for an agent: its id as the provider names it,
+/// and its name for people.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct OfferedModel {
+    pub id: str,
+    pub name: str,
+}
+
+/// The models an own key's provider serves in OpenAI's chat-completions
+/// shape: where a guest sends their calls (`base_url`, on one of the row's
+/// hosts, so the swap adds the key), and the few a person is offered for
+/// an agent (any of the provider's may be named in `agent.json`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Models {
+    pub base_url: str,
+    pub offer: Vec<OfferedModel>,
+}
+
+/// How a connection's OAuth client authenticates to its provider (RFC
+/// 6749 §2.3.1), under the names OAuth's metadata gives the two
+/// (`client_secret_post`, `client_secret_basic`): its row's `client_auth`,
+/// beside its `connection_oauth`. On the wire: `"post"` (a row that names
+/// none) or `"basic"`.
+@derive(Copy, Default, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum ClientAuth {
+    /// Its id and secret in the code exchange's form, and nothing at a
+    /// revocation (Google's, Linear's and Salesforce's take the token
+    /// alone).
+    @std.Default(default)
+    Post,
+    /// HTTP Basic, its id and secret in the `Authorization` header of the
+    /// code exchange and of a revocation, and in neither's body: what
+    /// Zoom's, Airtable's, Xero's and Notion's token endpoints ask
+    /// (`connection_signin::client_authorization`).
+    Basic,
+}
+
+priv fn ClientAuth.is_post(me: ClientAuth) -> bool {
+    me == ClientAuth.Post
+}
+
+/// One provider a deployment offers.
+@derive(Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Provider {
+    pub name: str,
+    pub kind: fragment.proto.computer.ProviderKind,
+    pub hosts: Vec<str>,
+    pub placements: Vec<Placement>,
+    pub env: Vec<str>,
+    /// An operator row's own price a call, at list, for every call none of
+    /// its charges prices (`Provider::charged`); never on another kind.
+    @shape.Serde(default: true, omit_empty: true)
+    pub price: Option<Price>,
+    /// How an operator key's calls are charged (`Charge`), at most
+    /// `CHARGES_MAX`: named on its row, or the price book's for its name.
+    @shape.Serde(default: true, omit_empty: true)
+    pub charges: Vec<Charge>,
+    /// The most calls an hour each computer makes on an operator key, 1 to
+    /// `CALLS_AN_HOUR_MAX`: named on its row, or the defaults' for its name
+    /// (`DEFAULT_CALLS_AN_HOUR`); none, no limit.
+    @shape.Serde(default: true, omit_empty: true)
+    pub calls_an_hour: Option<u32>,
+    /// An own key's sign-in: connected from settings, never pasted.
+    @shape.Serde(default: true, omit_empty: true)
+    pub oauth: Option<KeyOAuth>,
+    /// Absent means connection authorization is disabled; never falls back
+    /// to an unbound Pipes authorization URL.
+    @shape.Serde(default: true, omit_empty: true)
+    pub connection_oauth: Option<ConnectionOAuth>,
+    /// How many accounts a person may connect at it, 1 to `ACCOUNTS_MAX`
+    /// (absent: 1): a connection with `connection_oauth` only. Above 1 it
+    /// reads and writes Pipes' several connections (`several`;
+    /// docs/pipes-browser-binding.md, Several accounts); at 1 every call
+    /// is the compatibility connection's, as before the field was.
+    @shape.Serde(default: true, omit_empty: true)
+    pub accounts_max: Option<u8>,
+    /// A connection's accounts' own hosts (`AccountHost`): absent, its
+    /// token goes to its named hosts alone.
+    @shape.Serde(default: true, omit_empty: true)
+    pub account_host: Option<AccountHost>,
+    /// How a connection's OAuth client authenticates to its provider's
+    /// token and revocation endpoints (`ClientAuth`): a connection with
+    /// `connection_oauth` only. Absent, its id and secret in the code
+    /// exchange's body, as before the field was.
+    @shape.Serde(default: true, omit_empty: true)
+    pub client_auth: ClientAuth,
+    /// An own key's models, which a person may pick for their agents.
+    @shape.Serde(default: true, omit_empty: true)
+    pub models: Option<Models>,
+    /// What settings' Connections tells people in its sheet, whatever
+    /// their state: plain text, one line (`check_note`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub note: Option<str>,
+    /// What people call it (HubSpot, GitLab), where its name's words with
+    /// capitals (`notice::provider_name`) are not it: one line, at most
+    /// `TITLE_MAX_CHARS` characters.
+    @shape.Serde(default: true, omit_empty: true)
+    pub title: Option<str>,
+    /// A connection's scopes for people: each scope, as its provider
+    /// spells it, and what settings calls it (`Gmail (read)`). Settings
+    /// shows a granted scope by its name here and no other, so a row names
+    /// what people should see and leaves out its sign-in's. The row's, so a
+    /// connection is added with no change to the shell (FIN-509).
+    @shape.Serde(default: true, omit_empty: true)
+    pub scope_names: sorted.Map<str, str>,
+    /// An operator key's denied calls (`Deny`), at most `DENY_MAX`: the
+    /// swap refuses them before any provider is reached
+    /// (`swap::SwapError::Denied`). Empty denies nothing. Not an allowlist:
+    /// every other call the vendor offers goes as before.
+    @shape.Serde(default: true, omit_empty: true)
+    pub deny: Vec<Deny>,
+}
+
+impl std.Json for Provider {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("name", x.name)
+        o.field("kind", x.kind)
+        o.field("hosts", x.hosts)
+        o.field("placements", x.placements)
+        o.field("env", x.env)
+        o.field_if(x.price.is_some(), "price", x.price)
+        o.field_if(!x.charges.is_empty(), "charges", x.charges)
+        o.field_if(x.calls_an_hour.is_some(), "calls_an_hour", x.calls_an_hour)
+        o.field_if(x.oauth.is_some(), "oauth", x.oauth)
+        o.field_if(x.connection_oauth.is_some(), "connection_oauth", x.connection_oauth)
+        o.field_if(x.accounts_max.is_some(), "accounts_max", x.accounts_max)
+        o.field_if(x.account_host.is_some(), "account_host", x.account_host)
+        o.field_if(!ClientAuth.is_post(x.client_auth), "client_auth", x.client_auth)
+        o.field_if(x.models.is_some(), "models", x.models)
+        o.field_if(x.note.is_some(), "note", x.note)
+        o.field_if(x.title.is_some(), "title", x.title)
+        o.field_if(!x.scope_names.is_empty(), "scope_names", x.scope_names)
+        o.field_if(!x.deny.is_empty(), "deny", x.deny)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Provider.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Provider {
+            name: f.need("name")?,
+            kind: f.need("kind")?,
+            hosts: f.need("hosts")?,
+            placements: f.need("placements")?,
+            env: f.need("env")?,
+            price: f.or("price", std.Default.default())?,
+            charges: f.or("charges", std.Default.default())?,
+            calls_an_hour: f.or("calls_an_hour", std.Default.default())?,
+            oauth: f.or("oauth", std.Default.default())?,
+            connection_oauth: f.or("connection_oauth", std.Default.default())?,
+            accounts_max: f.or("accounts_max", std.Default.default())?,
+            account_host: f.or("account_host", std.Default.default())?,
+            client_auth: f.or("client_auth", std.Default.default())?,
+            models: f.or("models", std.Default.default())?,
+            note: f.or("note", std.Default.default())?,
+            title: f.or("title", std.Default.default())?,
+            scope_names: f.or("scope_names", std.Default.default())?,
+            deny: f.or("deny", std.Default.default())?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Provider")
+    }
+}
+
+/// What people call it: its row's `title`, else its name's words.
+pub fn Provider.title(me: Provider) -> str {
+    (me.title.clone() ?? fragment.core.notice.provider_name(me.name))
+}
+
+/// How many accounts a person may connect at it (`accounts_max`; 1
+/// when the row names none).
+pub fn Provider.accounts_max(me: Provider) -> u8 {
+    (me.accounts_max ?? 1)
+}
+
+/// Whether a person may connect several accounts at it: Pipes' plural
+/// calls, each naming its connected account. Otherwise every call is
+/// the compatibility connection's.
+pub fn Provider.several(me: Provider) -> bool {
+    me.accounts_max() > 1
+}
+
+/// Whether any of `methods` on `segments` is one of its calls. Its own
+/// function: one that both calls a closure it was given and writes one of
+/// its own in the same loop is refused.
+priv fn Charge.is_for(me: Charge, methods: [str], segments: [Vec<u8>]) -> bool {
+    me.calls.any({ d => methods.any({ m => d.matches(m, segments) }) })
+}
+
+/// What one call on this operator key is charged (FIN-616): the first
+/// of its charges for the call (any of its `methods`, the request's and
+/// any it overrides it with, on its plain path, `swap::call_of`) whose
+/// number its answer says (`said`: a charge reading a header or a JSON
+/// pointer, the whole number there; one reading neither, one), as
+/// `<provider>:<unit>`; else its own price a call (`price`, named on its
+/// row), as `<provider>`; else nothing. A call its vendor refused (no
+/// 2xx) made nothing, and is charged nothing.
+pub fn Provider.charged(me: Provider, methods: [str], segments: [Vec<u8>], status: u16, said: (Charge) -> Option<u64>) -> Option<fragment.core.price.usage.Usage> {
+    if me.kind != fragment.proto.computer.ProviderKind.Operator || !(status >= 200 && status < 300) {
+        return .None
+    }
+    for c in me.charges {
+        if !c.is_for(methods, segments) { continue }
+        // a charge that reads nothing counts one call
+        if c.header.is_none() && c.json.is_none() {
+            return .Some(fragment.core.price.usage.Usage.Key { key: c.priced_as(me.name), units: 1 })
+        }
+        if said(c) is .Some(units) {
+            return .Some(fragment.core.price.usage.Usage.Key { key: c.priced_as(me.name), units })
+        }
+    }
+    if me.price.is_none() {
+        return .None
+    }
+    .Some(fragment.core.price.usage.Usage.Key { key: me.name.clone(), units: 1 })
+}
+
+/// Whether a request to `host` may carry its credential, and how: one
+/// of its named hosts, or a host under its account host's suffix.
+pub fn Provider.takes(me: Provider, host: str) -> Option<Takes> {
+    if me.hosts.any({ h => h == host }) {
+        return .Some(Takes.Named)
+    }
+    let .Some(a) = me.account_host else { return .None }
+    if a.covers(host) { .Some(Takes.Account(a.clone())) } else { .None }
+}
+
+/// Where its credential may go, as a refusal names it: its hosts, and
+/// its account host's glob.
+pub fn Provider.where_taken(me: Provider) -> Vec<str> {
+    let out = me.hosts.clone()
+    if me.account_host is .Some(a) { out.push(a.glob()) }
+    out
+}
+
+/// Why a catalog is refused (the deploy checks it first; a node with a
+/// bad one refuses its first request).
+@derive(Eq)
+pub enum CatalogError {
+    /// Not a JSON list of providers.
+    Shape(str),
+    TooMany(u64),
+    /// A provider's name is not `^[a-z0-9-]{1,32}$` (no leading or trailing `-`).
+    Name(str),
+    /// Two rows name one provider.
+    Duplicate(str),
+    /// Its hosts are none, too many, or one is not a lower-case host name.
+    Hosts { provider: str, why: str },
+    /// Its placements are none, too many, conflicting, or one is malformed.
+    Placement { provider: str, why: str },
+    /// Its environment variables are none, too many, or one is not a name a
+    /// guest may be given.
+    Env { provider: str, why: str },
+    /// Two providers name one environment variable.
+    DuplicateEnv(str),
+    /// A price on a row that is no operator key, or one out of bounds.
+    Price { provider: str, why: str },
+    /// A sign-in on a row that is no own key, or one whose URLs are not
+    /// https (or a local fleet's loopback).
+    OAuth { provider: str, why: str },
+    /// Models on a row that is no own key, a base URL not on its hosts, or
+    /// an offer that is empty, too long, or names a model badly or twice.
+    Models { provider: str, why: str },
+    /// A note that is blank, over `NOTE_MAX_CHARS`, or more than one line
+    /// of plain text.
+    Note { provider: str, why: str },
+    /// `accounts_max` out of 1 to `ACCOUNTS_MAX`, or on a row that is no
+    /// connection with `connection_oauth`.
+    Accounts { provider: str, why: str },
+    /// An account host on a row that is no connection, or one whose suffix
+    /// is no host name or whose metadata field is no name.
+    AccountHost { provider: str, why: str },
+    /// `client_auth` on a row that is no connection with
+    /// `connection_oauth`: it has no OAuth client to authenticate.
+    ClientAuth { provider: str, why: str },
+    /// A title or a scope's name that is blank, too long or more than one
+    /// line, or scope names on a row that is no connection.
+    Names { provider: str, why: str },
+    /// `deny` on a row that is no operator key, or more than `DENY_MAX`.
+    Deny { provider: str, why: str },
+    /// Charges on a row that is no operator key, too many, or one malformed.
+    Charges { provider: str, why: str },
+    /// A row longer, as configured, than a part of the catalog holds
+    /// (`Catalog::parts`).
+    TooLong { provider: str, bytes: u64, max: u64 },
+}
+
+impl Show for CatalogError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Shape(e) => out.push("the providers are a list of {name, kind, hosts, placements, env, price?}: $e"),
+            .TooMany(n) => out.push("at most $PROVIDERS_MAX providers, not $n"),
+            .Name(n) => out.push("${base.quoted(n)} is not a provider's name (^[a-z0-9-]{1,32}$)"),
+            .Duplicate(n) => out.push("$n is named twice"),
+            .Hosts { provider, why } => out.push("$provider's hosts: $why"),
+            .Placement { provider, why } => out.push("$provider's placements: $why"),
+            .Env { provider, why } => out.push("$provider's env: $why"),
+            .DuplicateEnv(n) => out.push("two providers name the environment variable $n"),
+            .Price { provider, why } => out.push("$provider's price: $why"),
+            .OAuth { provider, why } => out.push("$provider's oauth: $why"),
+            .Models { provider, why } => out.push("$provider's models: $why"),
+            .Note { provider, why } => out.push("$provider's note: $why"),
+            .Accounts { provider, why } => out.push("$provider's accounts_max: $why"),
+            .AccountHost { provider, why } => out.push("$provider's account_host: $why"),
+            .ClientAuth { provider, why } => out.push("$provider's client_auth: $why"),
+            .Names { provider, why } => out.push("$provider's names: $why"),
+            .Deny { provider, why } => out.push("$provider's deny: $why"),
+            .Charges { provider, why } => out.push("$provider's charges: $why"),
+            .TooLong { provider, bytes, max } => out.push("$provider's row is $bytes bytes, past the $max a Workers variable holds: shorten it"),
+        }
+    }
+}
+
+/// A provider's or a key's name: Pipes' slugs (`google-calendar`) and the
+/// operator's own (`perplexity`).
+pub fn valid_name(name: str) -> bool {
+    ((name.len()) >= 1 && (name.len()) <= 32)
+        && base.bytes(name).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+        && !name.starts_with("-")
+        && !name.ends_with("-")
+}
+
+/// A host a credential is for: a lower-case DNS name with a dot (no port,
+/// no wildcard).
+pub fn valid_host(host: str) -> bool {
+    host.len() <= 253
+        && host.contains(".")
+        && host.split(".").all({ l => ((l.len()) >= 1 && (l.len()) <= 63) && base.bytes(l).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' }) && !l.starts_with("-") && !l.ends_with("-") })
+}
+
+/// Headers a credential may never be put in: the hop's own, the body's
+/// framing, cookies, and the platform's (`x-fragment-…`).
+priv const RESERVED_HEADERS: [str; 13] = ["connection", "keep-alive", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length", "content-type", "cookie", "set-cookie"]
+
+/// Environment variables a guest image relies on: never a credential's.
+priv const RESERVED_ENV: [str; 11] = ["PATH", "HOME", "SHELL", "USER", "ENV", "TERM", "PWD", "PYTHONPATH", "PYTHONSTARTUP", "NODE_OPTIONS", "SSL_CERT_FILE"]
+priv const RESERVED_ENV_PREFIXES: [str; 4] = ["FRAGMENT_", "LD_", "BASH_", "HERMES_"]
+
+priv fn header_name_ok(name: str) -> bool {
+    ((name.len()) >= 1 && (name.len()) <= PLACE_NAME_MAX_BYTES)
+        && base.bytes(name).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+        && !seq.has(RESERVED_HEADERS, name)
+        && !name.starts_with("x-fragment-")
+}
+
+priv fn format_ok(format: str) -> bool {
+    format.len() <= FORMAT_MAX_BYTES && base.bytes(format).all({ b => (b >= 0x20 && b <= 0x7e) }) && std.text.count(format, "{}") == 1 && std.text.count(format, "{") + std.text.count(format, "}") == 2
+}
+
+priv fn query_name_ok(name: str) -> bool {
+    ((name.len()) >= 1 && (name.len()) <= PLACE_NAME_MAX_BYTES) && base.bytes(name).all({ b => std.text.is_ascii_alnum(b) || (b is '_' | '.' | '-') })
+}
+
+/// Whether `name` is an environment variable a guest may be given a
+/// placeholder in: upper case, and none an image relies on.
+pub fn env_name_ok(name: str) -> bool {
+    ((name.len()) >= 1 && (name.len()) <= ENV_NAME_MAX_BYTES)
+        && base.bytes(name).all({ b => std.text.is_ascii_upper(b) || std.text.is_ascii_digit(b) || b == '_' })
+        && !std.text.is_ascii_digit(base.bytes(name)[0])
+        && !seq.has(RESERVED_ENV, name)
+        && !RESERVED_ENV_PREFIXES.any({ p => name.starts_with(p) })
+}
+
+/// Whether one place a credential may go is one: a header a credential
+/// may go in, in a format with `{}` once; a query parameter's name; or a
+/// half of basic auth. A person's Vault holds its secrets to the same
+/// rules (`vault`).
+pub fn placement_ok(placement: Placement) fails { base.Oops } {
+    match placement {
+        .Header { name, format } => {
+            if !header_name_ok(name) {
+                fail base.oops("${base.quoted(name)} is not a header a credential may go in (lower case; no hop, framing, cookie or x-fragment- header)")
+            }
+            if !format_ok(format) {
+                fail base.oops("${base.quoted(format)} is not a format: printable, at most $FORMAT_MAX_BYTES bytes, `{}` once where the credential goes")
+            }
+        }
+        .Query { name } => {
+            if !query_name_ok(name) {
+                fail base.oops("${base.quoted(name)} is not a query parameter's name")
+            }
+        }
+        .Basic { .. } => {}
+    }
+
+}
+
+priv fn check_placements(p: Provider) fails { base.Oops } {
+    if p.placements.is_empty() || p.placements.len() > PLACEMENTS_MAX {
+        fail base.oops("1 to $PLACEMENTS_MAX, not ${p.placements.len()}")
+    }
+    let headers: Vec<str> = []
+    let queries: Vec<str> = []
+    let basic = false
+    for placement in p.placements {
+        placement_ok(placement)?
+        match placement {
+            .Header { name, .. } => headers.push(name.clone()),
+            .Query { name } => queries.push(name.clone()),
+            .Basic { .. } => {
+                if basic {
+                    fail base.oops("basic auth is named twice")
+                }
+                basic = true
+            }
+        }
+    }
+    let sorted = headers.clone()
+    sorted.sort_unstable()
+    sorted.dedup()
+    if sorted.len() != headers.len() {
+        fail base.oops("a header is named twice")
+    }
+    let sorted = queries.clone()
+    sorted.sort_unstable()
+    sorted.dedup()
+    if sorted.len() != queries.len() {
+        fail base.oops("a query parameter is named twice")
+    }
+    if basic && headers.contains("authorization") {
+        fail base.oops("basic auth is the authorization header: name one or the other")
+    }
+
+}
+
+/// Whether `host` is this machine's own loopback, by name or address.
+pub fn is_loopback(host: str) -> bool {
+    (host is "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// A URL a row names, checked: https on a host name (no port), or with
+/// `loopback`, a local fleet's fake at `http://127.0.0.1:<port>` (the
+/// cell refuses one but on a fleet whose egress may reach local addresses).
+/// No user, no fragment. Answers its host.
+pub fn row_url(u: str, loopback: bool) -> str fails { base.Oops } {
+    if u.len() > URL_MAX_BYTES {
+        fail base.oops("a URL is at most $URL_MAX_BYTES bytes")
+    }
+    let parsed = base.url(u) catch { e => fail base.oops("${base.quoted(u)} is not a URL: $e") }
+    if !(parsed.userinfo is "" | ":") || parsed.fragment.is_some() {
+        fail base.oops("${base.quoted(u)} names a user or a fragment")
+    }
+    let host = parsed.host.clone()
+    let ok = (parsed.scheme == "https" && valid_host(host) && parsed.port.is_none())
+        || (parsed.scheme == "http" && loopback && is_loopback(host) && parsed.port.is_some())
+    if !ok {
+        fail base.oops("${base.quoted(u)} is not https on a host name${if loopback { " (nor a local fleet's http://127.0.0.1:<port>)" } else { "" }}")
+    }
+    host
+}
+
+/// Whether `id` is a model's id as a provider names one: 1 to
+/// `MODEL_ID_MAX_BYTES` of letters, digits and `.`, `_`, `-`, `:`, `/`, `@`.
+pub fn valid_model_id(id: str) -> bool {
+    ((id.len()) >= 1 && (id.len()) <= MODEL_ID_MAX_BYTES) && base.bytes(id).all({ b => std.text.is_ascii_alnum(b) || (b is '.' | '_' | '-' | ':' | '/' | '@') })
+}
+
+priv fn check_oauth(o: KeyOAuth) fails { base.Oops } {
+    let _ = row_url(o.authorize, true) catch { e => fail base.oops("authorize: $e") }
+    let _ = row_url(o.exchange, true) catch { e => fail base.oops("exchange: $e") }
+    let _ = row_url(o.manage, false) catch { e => fail base.oops("manage: $e") }
+}
+
+priv fn check_models(m: Models, hosts: [str]) fails { base.Oops } {
+    let host = row_url(m.base_url, false) catch { e => fail base.oops("base_url: $e") }
+    if !seq.has(hosts, host) {
+        fail base.oops("base_url's host $host is none of its hosts, so its key would never be added")
+    }
+    if m.base_url.ends_with("/") || m.base_url.contains("?") {
+        fail base.oops("base_url is named without a query or a trailing /: a guest adds /chat/completions")
+    }
+    if m.offer.is_empty() || m.offer.len() > MODELS_OFFERED_MAX {
+        fail base.oops("it offers 1 to $MODELS_OFFERED_MAX models, not ${m.offer.len()}")
+    }
+    let ids: Vec<str> = []
+    for o in m.offer {
+        if !valid_model_id(o.id) {
+            fail base.oops("${base.quoted(o.id)} is not a model's id")
+        }
+        if !((o.name.len()) >= 1 && (o.name.len()) <= MODEL_NAME_MAX_BYTES) || !base.bytes(o.name).all({ b => (b >= 0x20 && b <= 0x7e) }) {
+            fail base.oops("${o.id}'s name is 1 to $MODEL_NAME_MAX_BYTES printable characters")
+        }
+        if ids.contains(o.id) {
+            fail base.oops("${o.id} is offered twice")
+        }
+        ids.push(o.id.clone())
+    }
+
+}
+
+/// A note people read under a provider's name: 1 to `NOTE_MAX_CHARS`
+/// characters, not blank, and no control character (so one line; settings
+/// shows it as text, never as markup).
+priv fn check_note(note: str) fails { base.Oops } {
+    let chars = std.text.char_count(note)
+    if !(chars >= 1 && chars <= NOTE_MAX_CHARS) || base.trim(note).is_empty() {
+        fail base.oops("1 to $NOTE_MAX_CHARS characters, not blank (it has $chars)")
+    }
+    if base.any_char(note, base.is_control) {
+        fail base.oops("one line of plain text: no line break or other control character")
+    }
+
+}
+
+/// A name people read in settings (a provider's title, a scope's name): 1
+/// to `TITLE_MAX_CHARS` characters, not blank, one line.
+priv fn check_title(what: str, said: str) fails { base.Oops } {
+    let chars = std.text.char_count(said)
+    if !(chars >= 1 && chars <= TITLE_MAX_CHARS) || base.trim(said).is_empty() || base.any_char(said, base.is_control) {
+        fail base.oops("$what is one line of 1 to $TITLE_MAX_CHARS characters, not blank")
+    }
+
+}
+
+/// A deployment's providers, checked: each is offered as its row says.
+@derive(Default, Eq)
+pub struct Catalog {
+    priv providers: Vec<Provider>,
+}
+
+/// The catalog `json` names: a list of rows.
+pub fn Catalog.parse(json: str) -> Catalog fails { CatalogError } {
+    Catalog.parse_parts([json.clone()])?
+}
+
+/// The catalog its `parts` (`part_var`'s, in order) name together: each
+/// a list of rows, their rows one catalog's, checked as one.
+pub fn Catalog.parse_parts(parts: Vec<str>) -> Catalog fails { CatalogError } {
+    let rows: Vec<Provider> = []
+    for json in parts {
+        let part: Vec<Provider> = shape.decode(json) catch { e => fail CatalogError.Shape(js.says(e)) }
+        rows.append_cloned(part)
+    }
+    Catalog.of(rows)?
+}
+
+/// The rows as a deployment names them (`as_configured`), in order, as
+/// the fewest JSON lists of at most `max_bytes` each that hold them,
+/// every row whole in one: the values of `part_var(1)`, `part_var(2)`,
+/// … (`parse_parts` reads them back). None for an empty catalog. A row
+/// longer alone than `max_bytes` is refused, naming it.
+pub fn Catalog.parts(me: Catalog, max_bytes: u64) -> Vec<str> fails { CatalogError } {
+    let parts: Vec<str> = []
+    let part = ""
+    for p in me.as_configured() {
+        let row = shape.text(p)
+        // `[row]` alone, or `,row]` after the part's rows
+        if row.len() + 2 > max_bytes {
+            fail CatalogError.TooLong { provider: p.name.clone(), bytes: row.len() + 2, max: max_bytes }
+        }
+        if !part.is_empty() && part.len() + 1 + row.len() + 1 > max_bytes {
+            part.push("]")
+            parts.push(std.mem.take(mut part))
+        }
+        part.push(if part.is_empty() { "[" } else { "," })
+        part.push(row)
+    }
+    if !part.is_empty() {
+        part.push("]")
+        parts.push(part)
+    }
+    assert parts.all({ p => p.len() <= max_bytes }) // each part fits
+    parts
+}
+
+priv fn first_bad_host(hosts: [str]) -> Option<str> {
+    seq.find(hosts, { h => !valid_host(h) })
+}
+
+/// The row `p`, checked, its name and variables none of `names` or `envs`
+/// (which take them), with what an operator key says nothing of filled in.
+priv fn row_of(move p: Provider, mut names: Vec<str>, mut envs: Vec<str>) -> Provider fails { CatalogError } {
+    if !valid_name(p.name) {
+        fail CatalogError.Name(p.name.clone())
+    }
+    if names.contains(p.name) {
+        fail CatalogError.Duplicate(p.name.clone())
+    }
+    names.push(p.name.clone())
+    let provider = p.name.clone()
+    if p.hosts.is_empty() || p.hosts.len() > HOSTS_MAX {
+        fail CatalogError.Hosts { provider, why: "1 to $HOSTS_MAX, not ${p.hosts.len()}" }
+    }
+    if first_bad_host(p.hosts) is .Some(h) {
+        fail CatalogError.Hosts { provider, why: "${base.quoted(h)} is not a lower-case host name" }
+    }
+    p.hosts.sort_unstable()
+    p.hosts.dedup()
+    check_placements(p) catch { e => fail CatalogError.Placement { provider, why: e.says } }
+    if p.env.is_empty() || p.env.len() > ENV_MAX {
+        fail CatalogError.Env { provider, why: "1 to $ENV_MAX names, not ${p.env.len()}" }
+    }
+    for e in p.env {
+        if !env_name_ok(e) {
+            fail CatalogError.Env { provider, why: "${base.quoted(e)} is not one a guest may be given (upper case; none an image relies on, nor FRAGMENT_…)" }
+        }
+        if envs.contains(e) {
+            fail CatalogError.DuplicateEnv(e.clone())
+        }
+        envs.push(e.clone())
+    }
+    match (p.kind, p.price) {
+        (.Operator, .Some(price)) => {
+            if !((price.micros) >= 1 && (price.micros) <= fragment.core.price.limits.PRICE_MAX) || !((price.per) >= 1 && (price.per) <= fragment.core.price.limits.QUANTITY_MAX) {
+                fail CatalogError.Price { provider, why: "at least one micro-dollar per at least one call, within the price book's bounds" }
+            }
+        }
+        (_, .Some(_)) => fail CatalogError.Price { provider, why: "a ${p.kind.name()} has no price: only an operator key is metered" },
+        (_, .None) => {}
+    }
+    match (p.kind, p.charges.is_empty()) {
+        (.Operator, true) => p.charges = default_charges(p.name),
+        (.Operator, false) => {
+            if p.charges.len() > CHARGES_MAX {
+                fail CatalogError.Charges { provider, why: "at most $CHARGES_MAX, not ${p.charges.len()}" }
+            }
+            for c in p.charges {
+                check_charge(c) catch { e => fail CatalogError.Charges { provider, why: e.says } }
+            }
+        }
+        (_, false) => fail CatalogError.Charges { provider, why: "a ${p.kind.name()} has no charges: only an operator key is metered" },
+        (_, true) => {}
+    }
+    match (p.kind, p.calls_an_hour) {
+        (.Operator, .None) => {
+            for (n, max) in DEFAULT_CALLS_AN_HOUR {
+                if n == p.name { p.calls_an_hour = .Some(max) }
+            }
+        }
+        (.Operator, .Some(max)) if (max >= 1 && max <= CALLS_AN_HOUR_MAX) => {}
+        (_, .Some(_)) => fail CatalogError.Charges { provider, why: "calls_an_hour is 1 to $CALLS_AN_HOUR_MAX, on an operator key alone" },
+        (_, .None) => {}
+    }
+    if p.oauth is .Some(o) {
+        if p.kind != fragment.proto.computer.ProviderKind.Own {
+            fail CatalogError.OAuth { provider, why: "a ${p.kind.name()} is not signed in to: only an own key is" }
+        }
+        check_oauth(o) catch { e => fail CatalogError.OAuth { provider, why: e.says } }
+    }
+    if p.connection_oauth is .Some(o) {
+        if p.kind != fragment.proto.computer.ProviderKind.Connection {
+            fail CatalogError.OAuth { provider, why: "connection_oauth belongs only to a connection" }
+        }
+        fragment.core.connection_signin.check(o) catch { e => fail CatalogError.OAuth { provider, why: e.says } }
+    }
+    if p.models is .Some(m) {
+        if p.kind != fragment.proto.computer.ProviderKind.Own {
+            fail CatalogError.Models { provider, why: "a ${p.kind.name()} offers no models: only an own key does, its owner's credit paying" }
+        }
+        check_models(m, p.hosts) catch { e => fail CatalogError.Models { provider, why: e.says } }
+    }
+    if p.note is .Some(n) {
+        check_note(n) catch { e => fail CatalogError.Note { provider, why: e.says } }
+    }
+    if p.title is .Some(t) {
+        check_title("its title", t) catch { e => fail CatalogError.Names { provider, why: e.says } }
+    }
+    if !p.scope_names.is_empty() && p.kind != fragment.proto.computer.ProviderKind.Connection {
+        fail CatalogError.Names { provider, why: "a ${p.kind.name()} has no scopes to name: only a connection does" }
+    }
+    if p.scope_names.len() > SCOPE_NAMES_MAX {
+        fail CatalogError.Names { provider, why: "at most $SCOPE_NAMES_MAX scope names, not ${p.scope_names.len()}" }
+    }
+    for (scope, said) in p.scope_names.entries_view() {
+        if scope.is_empty() || scope.len() > 256 || !base.bytes(scope).all({ b => (b >= 0x21 && b <= 0x7e) }) {
+            fail CatalogError.Names { provider, why: "${base.quoted(scope)} is no OAuth scope" }
+        }
+        check_title("$scope's name", said) catch { e => fail CatalogError.Names { provider, why: e.says } }
+    }
+    if p.accounts_max is .Some(n) {
+        if !(n >= 1 && n <= ACCOUNTS_MAX) {
+            fail CatalogError.Accounts { provider, why: "1 to $ACCOUNTS_MAX (Pipes' limit), not $n" }
+        }
+        if p.kind != fragment.proto.computer.ProviderKind.Connection || p.connection_oauth.is_none() {
+            fail CatalogError.Accounts { provider, why: "only a connection with connection_oauth connects several accounts: they are imported by its callback" }
+        }
+    }
+    if p.client_auth != ClientAuth.Post && (p.kind != fragment.proto.computer.ProviderKind.Connection || p.connection_oauth.is_none()) {
+        fail CatalogError.ClientAuth { provider, why: "only a connection with connection_oauth has an OAuth client to authenticate" }
+    }
+    if !p.deny.is_empty() && p.kind != fragment.proto.computer.ProviderKind.Operator {
+        fail CatalogError.Deny { provider, why: "a ${p.kind.name()} is its person's own: only an operator key, which every agent shares, denies calls" }
+    }
+    if p.deny.len() > DENY_MAX {
+        fail CatalogError.Deny { provider, why: "at most $DENY_MAX calls, not ${p.deny.len()}" }
+    }
+    if p.account_host is .Some(a) {
+        if p.kind != fragment.proto.computer.ProviderKind.Connection {
+            fail CatalogError.AccountHost { provider, why: "a ${p.kind.name()} has no accounts: only a connection does" }
+        }
+        check_account_host(a) catch { e => fail CatalogError.AccountHost { provider, why: e.says } }
+        // a named host under the suffix would take any account's
+        // token, whatever its metadata names: never
+        if p.hosts.find({ h => a.covers(h) }) is .Some(h) {
+            fail CatalogError.AccountHost { provider, why: "$h is under ${a.under}: an account's own host there is its metadata's to name, never the row's" }
+        }
+        // a reconnect of one of several updates it, which can't
+        // carry metadata (`keys::pipes_import` replaces the one)
+        if p.several() {
+            fail CatalogError.AccountHost { provider, why: "an account host's connection connects one account" }
+        }
+    }
+    p
+}
+
+/// `rows`, checked, each operator key with its price (its own, or the
+/// price book's default for its name).
+pub fn Catalog.of(move rows: Vec<Provider>) -> Catalog fails { CatalogError } {
+    if rows.len() > PROVIDERS_MAX {
+        fail CatalogError.TooMany(rows.len())
+    }
+    let names: Vec<str> = []
+    let envs: Vec<str> = []
+    let checked: Vec<Provider> = Vec.with_capacity(rows.len())
+    for p in move rows {
+        checked.push(row_of(move p, mut names, mut envs)?)
+    }
+    let catalog = Catalog { providers: checked }
+    catalog.priced_once()?
+    catalog
+}
+
+/// Each name the book prices for this catalog has one price, and the
+/// book holds them all with its own keys beside them
+/// (`price::PRICES_MAX`, less `price::KEYS_RESERVED`): a charge's unit at
+/// another price than a name already priced (a part's, another
+/// charge's) is refused, never priced as whichever came first.
+priv fn Catalog.priced_once(me: Catalog) fails { CatalogError } {
+    let seen: Vec<(str, i64, u64)> = []
+    for (provider, key, micros, per, old) in me.named_prices() {
+        match seen.find({ was => was.0 == key }) {
+            .Some((_, m, p)) => {
+                // an older release's estimate a call yields to the row's own price a call
+                if !same_rate(m, p, micros, per) && !(old && key == provider) {
+                    fail CatalogError.Charges { provider: provider.clone(), why: "$key is priced twice, at two prices" }
+                }
+            }
+            .None => seen.push((key.clone(), micros, per)),
+        }
+    }
+    if seen.len() + fragment.core.price.defaults.KEYS_RESERVED > fragment.core.price.limits.PRICES_MAX {
+        fail CatalogError.TooMany(seen.len())
+    }
+}
+
+/// One rate, however written: 5,000,000 per 1,000 is 5,000 per 1.
+priv fn same_rate(micros: i64, per: u64, other: i64, other_per: u64) -> bool {
+    let (a, b) = (std.bigint.BigInt.from_i64(micros), std.bigint.BigInt.from_i64(other))
+    a.mul(std.bigint.BigInt.from_u64(other_per)) == b.mul(std.bigint.BigInt.from_u64(per))
+}
+
+/// The rows as a deployment names them (its Worker's, in `parts`):
+/// each default left out (a row's charges and calls an hour, as the
+/// book's for its name), so the variable stays the size of its config
+/// and the cell's parse fills them in again.
+pub fn Catalog.as_configured(me: Catalog) -> Vec<Provider> {
+    let rows = me.providers.clone()
+    for p in mut rows {
+        if p.kind == fragment.proto.computer.ProviderKind.Operator && p.charges == default_charges(p.name) {
+            p.charges.clear()
+        }
+    }
+    rows
+}
+
+/// This catalog and a person's Vault's secrets beside it, each a row
+/// of its own (`vault::row`), for one request's swap: their names are
+/// none of the catalog's (`vault::name_ok`).
+pub fn Catalog.with(me: Catalog, move vault: Vec<Provider>) -> Catalog {
+    assert vault.all({ v => v.kind == fragment.proto.computer.ProviderKind.Own && me.named(v.name, false).is_none() }) // a vault's secret is an own key, named apart from the catalog's keys
+    Catalog { providers: seq.joined(me.providers, vault) }
+}
+
+pub fn Catalog.providers(me: Catalog) -> [Provider] from { me } {
+    me.providers
+}
+
+pub fn Catalog.get(me: Catalog, name: str) -> Option<Provider> {
+    me.providers.find({ p => p.name == name })
+}
+
+/// The row a placeholder naming `name` is for: a connection's (`fcx_`,
+/// `connection`) or a key's (`fck_`). A person's Vault secret, a key,
+/// may share a connection's name (`vault::name_ok`; a connection the
+/// deployment offers after its person named a secret so), and each
+/// placeholder still names one row.
+pub fn Catalog.named(me: Catalog, name: str, connection: bool) -> Option<Provider> {
+    me.providers.find({ p => p.name == name && (p.kind == fragment.proto.computer.ProviderKind.Connection) == connection })
+}
+
+pub fn Catalog.is_empty(me: Catalog) -> bool {
+    me.providers.is_empty()
+}
+
+/// Every host any provider names, each once.
+pub fn Catalog.hosts(me: Catalog) -> Vec<str> {
+    let hosts: Vec<str> = seq.flat_map(me.providers, { p => p.hosts.clone() })
+    hosts.sort_unstable()
+    hosts.dedup()
+    hosts
+}
+
+/// What the swap intercepts, each once: every named host, and each
+/// account host's glob (`*.under`).
+pub fn Catalog.intercepts(me: Catalog) -> Vec<str> {
+    let caught: Vec<str> = seq.flat_map(me.providers, { p => p.where_taken() })
+    caught.sort_unstable()
+    caught.dedup()
+    caught
+}
+
+/// Every environment variable any provider names: what a guest may be
+/// given (so an image can pass them all through, whichever it holds).
+pub fn Catalog.env_names(me: Catalog) -> Vec<str> {
+    let names: Vec<str> = seq.flat_map(me.providers, { p => p.env.clone() })
+    names.sort_unstable()
+    names
+}
+
+/// The providers whose models an agent may run now, in the catalog's
+/// order (docs/computers.md, "An agent's own model"): each an own key
+/// whose row offers models, which its owner set (`set`) and the agent
+/// is not narrowed from (`narrowed`, its `connections`: `None` is every
+/// one). Its guest's view gives it each as a credential with a
+/// `modelBase`; its `agent.json`'s `model` runs only on one of these,
+/// and otherwise it runs on its tier.
+pub fn Catalog.model_providers(me: Catalog, set: [str], narrowed: Option<[str]>) -> Vec<str> {
+    me.providers
+        .filter({ p => p.kind == fragment.proto.computer.ProviderKind.Own && p.models.is_some() && seq.has(set, p.name) && fragment.core.grants.allows(narrowed, p.name) })
+        .map({ p => p.name.clone() })
+}
+
+/// The names whose units a quote's item must say (`ledger::quote`):
+/// each operator row's charges that read their vendor's number.
+pub fn Catalog.counted(me: Catalog) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in me.providers {
+        if p.kind != fragment.proto.computer.ProviderKind.Operator { continue }
+        for c in p.charges {
+            if c.header.is_some() || c.json.is_some() { out.push(c.priced_as(p.name)) }
+        }
+    }
+    out
+}
+
+/// The operator keys' prices, as the price book takes them: each row's
+/// own a call, each of its charges' a unit (`Charge::priced_as`), and,
+/// for an older release's queued rows, the names it priced
+/// (`price::LEGACY_KEYS`). A name is priced once, as the first of these
+/// names it.
+pub fn Catalog.key_prices(me: Catalog) -> Vec<fragment.core.price.book.KeyPrice> {
+    let prices: Vec<fragment.core.price.book.KeyPrice> = []
+    for (_, key, micros, per, _) in me.named_prices() {
+        if !prices.any({ k => k.key == key }) {
+            prices.push(fragment.core.price.book.KeyPrice { key: key.clone(), micros, per })
+        }
+    }
+    prices
+}
+
+/// Every name the book prices for each operator row, by its row's
+/// name, in `key_prices`' order, a name once or more: its own price a
+/// call, its charges', and an older release's names of it (`true`:
+/// those fill a name nothing else prices, at no price of their own).
+priv fn Catalog.named_prices(me: Catalog) -> Vec<(str, str, i64, u64, bool)> {
+    let named: Vec<(str, str, i64, u64, bool)> = []
+    for p in me.providers {
+        if p.kind != fragment.proto.computer.ProviderKind.Operator { continue }
+        if p.price is .Some(price) {
+            named.push((p.name.clone(), p.name.clone(), price.micros, price.per, false))
+        }
+        for c in p.charges {
+            named.push((p.name.clone(), c.priced_as(p.name), c.price.micros, c.price.per, false))
+        }
+        for (name, micros, per) in fragment.core.price.defaults.LEGACY_KEYS {
+            if name == p.name || name.starts_with("${p.name}:") {
+                named.push((p.name.clone(), name.clone(), micros, per, true))
+            }
+        }
+    }
+    named
+}
+

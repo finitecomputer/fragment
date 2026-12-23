@@ -1,0 +1,46 @@
+/// A node whose Worker does not build: its entry imports a file that is
+/// not there, as an import of a file the node's copy of cell/ lacked did
+/// (runs 41655792118 and 41655789661). wrangler dev says its build failed
+/// and waits for a file to change, neither ready nor gone; the start fails
+/// on its words, with esbuild's error, instead of waiting out
+/// `READY_TIMEOUT`.
+///
+/// It boots wrangler dev on the pinned Node, so it runs by name
+/// (`fragment.devstack.asked`).
+namespace fragment.devstack.build_failed
+
+@tag("tools")
+test "a node whose worker does not build fails its start with the build error" {
+    provide { task.Host } {
+        fragment.devstack.asked()
+        fragment.devstack.staged({ stack => unbuilt(stack) })
+    }
+}
+
+priv fn unbuilt(stack: fragment.devstack.Stack) -> Result<(), base.Oops> needs { task.All } {
+    let tools = os.sure((try fragment.devstack.Tools.locate()), "the pinned Node and wrangler")
+    let project = paths.join(fragment.devstack.repo_root(), "target/build-failed/${fragment.devstack.random_hex(4)}")
+    os.sure((try files.create_dir_all(project)), "its project")
+    os.sure((try files.write_text(paths.join(project, "worker.js"), "import { said } from \"./missing.mjs\";\nexport default { fetch() { return new Response(said); } };\n")), "its code")
+    os.sure((try files.write_text(fragment.devstack.local_config(project), r#"{ "name": "build-failed", "main": "worker.js", "compatibility_date": "2026-01-01" }"#)), "its config")
+    fragment.devstack.programs.idle.write(project)
+    let opts = fragment.devstack.NodeOptions { project: project.clone(), listener: os.sure((try fragment.devstack.hold_port(0)), "a port"), log_dir: project.clone(), own_group: true }
+    let t0 = os.Instant.now()
+    let begun = try fragment.devstack.Node.start(stack, tools, opts)
+    let took = t0.elapsed()
+    opts.free()
+    let said = match move begun {
+        .Ok((node, _)) => {
+            node.free(stack)
+            "a Worker that imports a missing file started"
+        }
+        .Err(e) => "$e",
+    }
+    os.line("the start failed in ${took / 1_000_000}ms")
+    // the start fails on the build's failure, not a wait run out
+    fragment.devstack.holds(said.starts_with("wrangler dev's build failed"), said)
+    // with esbuild's error
+    fragment.devstack.holds(said.contains("Could not resolve \"./missing.mjs\""), said)
+    let _ = try files.remove_dir_all(project)
+    .Ok(())
+}

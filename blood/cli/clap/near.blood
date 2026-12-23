@@ -1,0 +1,66 @@
+/// `strsim::jaro` and clap's `did_you_mean` on it.
+namespace clap
+
+/// How alike two names are, from 0 to 1.
+pub fn jaro(a: str, b: str) -> f64 {
+    let (a, b) = (seq.chars(a), seq.chars(b))
+    if a.is_empty() && b.is_empty() {
+        return 1.0
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0
+    }
+    let half = std.num.max(a.len(), b.len()) / 2
+    let range = half.saturating_sub(1)
+    let (a_flags, b_flags) = (Vec.filled(a.len(), false), Vec.filled(b.len(), false))
+    let matches = 0u64
+    for i in 0..a.len() {
+        let from = i.saturating_sub(range)
+        let to = std.num.min(b.len(), i + range + 1)
+        let j = from
+        while j < to {
+            if a[i] == b[j] && !b_flags[j] {
+                a_flags[i] = true
+                b_flags[j] = true
+                matches += 1
+                break
+            }
+            j += 1
+        }
+    }
+    if matches == 0 {
+        return 0.0
+    }
+    let (moved, at) = (0u64, 0u64)
+    for i in 0..a.len() {
+        if a_flags[i] {
+            while !b_flags[at] {
+                at += 1
+            }
+            if a[i] != b[at] {
+                moved += 1
+            }
+            at += 1
+        }
+    }
+    let m = matches.to_f64()
+    let turned = (moved / 2).to_f64()
+    (m / a.len().to_f64() + m / b.len().to_f64() + (m - turned) / m) / 3.0
+}
+
+/// The names close to `v`, the closest last.
+pub fn near(v: str, names: [str]) -> Vec<str> {
+    let found: Vec<(f64, str)> = []
+    for n in names {
+        let sure = jaro(v, n)
+        if sure > 0.7 {
+            // `binary_search_by` that never finds: before the first surer one
+            let at = 0u64
+            while at < found.len() && !(found[at].0 > sure) {
+                at += 1
+            }
+            base.sure(try found.insert(at, (sure, n.clone())), "a place within the list")
+        }
+    }
+    found.map({ f => f.1.clone() })
+}

@@ -1,0 +1,82 @@
+/// `{:?}` of what a lane prints when a check fails: `e2e.debug(x)`. A text
+/// alone is `base.quoted(s)`, a span `e2e.took(ns)`.
+namespace e2e
+
+pub trait Debug {
+    fn debug(x: Self) -> str
+}
+
+pub fn debug<T: Debug>(x: T) -> str { Debug.debug(x) }
+
+impl Debug for str { fn debug(x: str) -> str { base.quoted(x) } }
+impl Debug for bool { fn debug(x: bool) -> str { "$x" } }
+impl Debug for u8 { fn debug(x: u8) -> str { "$x" } }
+impl Debug for u16 { fn debug(x: u16) -> str { "$x" } }
+impl Debug for u32 { fn debug(x: u32) -> str { "$x" } }
+impl Debug for u64 { fn debug(x: u64) -> str { "$x" } }
+impl Debug for i32 { fn debug(x: i32) -> str { "$x" } }
+impl Debug for i64 { fn debug(x: i64) -> str { "$x" } }
+/// Rust's `{:?}` of `1.0` is `1.0`, its `{}` is `1`.
+impl Debug for f64 {
+    fn debug(x: f64) -> str {
+        let said = "$x"
+        if said.contains(".") || said.contains("e") || said.contains("n") || said.contains("N") { said } else { "$said.0" }
+    }
+}
+/// As JSON, where Rust's would name each value's kind (`String("a")`).
+impl Debug for std.json.Value { fn debug(x: std.json.Value) -> str { std.json.encode(x) } }
+impl Debug for base.Oops { fn debug(x: base.Oops) -> str { "$x" } }
+impl Debug for os.Error { fn debug(x: os.Error) -> str { "$x" } }
+impl Debug for fragment.e2e.api.Reply { fn debug(x: fragment.e2e.api.Reply) -> str { "$x" } }
+impl Debug for () { fn debug(_x: ()) -> str { "()" } }
+
+impl<T: Debug> Debug for Option<T> {
+    fn debug(x: Option<T>) -> str {
+        match x {
+            .Some(v) => "Some(${Debug.debug(v)})",
+            .None => "None",
+        }
+    }
+}
+
+impl<T: Debug, E: Debug> Debug for Result<T, E> {
+    fn debug(x: Result<T, E>) -> str {
+        match x {
+            .Ok(v) => "Ok(${Debug.debug(v)})",
+            .Err(e) => "Err(${Debug.debug(e)})",
+        }
+    }
+}
+
+impl<T: Debug> Debug for Vec<T> {
+    fn debug(x: Vec<T>) -> str { "[${std.text.join([Debug.debug(v) for v in x], ", ")}]" }
+}
+
+impl<A: Debug, B: Debug> Debug for (A, B) {
+    fn debug(x: (A, B)) -> str {
+        let (a, b) = x
+        "(${Debug.debug(a)}, ${Debug.debug(b)})"
+    }
+}
+
+impl<A: Debug, B: Debug, C: Debug> Debug for (A, B, C) {
+    fn debug(x: (A, B, C)) -> str {
+        let (a, b, c) = x
+        "(${Debug.debug(a)}, ${Debug.debug(b)}, ${Debug.debug(c)})"
+    }
+}
+
+impl<A: Debug, B: Debug, C: Debug, D: Debug> Debug for (A, B, C, D) {
+    fn debug(x: (A, B, C, D)) -> str {
+        let (a, b, c, d) = x
+        "(${Debug.debug(a)}, ${Debug.debug(b)}, ${Debug.debug(c)}, ${Debug.debug(d)})"
+    }
+}
+
+impl<K: Debug, V: Debug> Debug for sorted.Map<K, V> {
+    fn debug(x: sorted.Map<K, V>) -> str {
+        let said: Vec<str> = []
+        for held in x.entries_view() { said.push("${debug(held.0)}: ${debug(held.1)}") }
+        "{${std.text.join(said, ", ")}}"
+    }
+}

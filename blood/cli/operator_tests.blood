@@ -1,0 +1,33 @@
+namespace fragment.cli.operator
+
+/// Goal: an operator key file holds a key, is made once and never
+/// overwritten, and a file that holds anything else is refused.
+/// Method: make one, make it again, read a bad one.
+test "an operator key is made once" {
+    provide { fcli.Host } {
+        let dir = paths.join(os.temp_dir(), "fragment-operator-${fcli.random_hex(16)}")
+        files.create_dir_all(dir)?
+        let path = paths.join(dir, "operator.key")
+        let npub = make_key(path, { p, s => try write(p, s) })?
+        assert npub.starts_with("npub1") // {npub}
+        assert read_key(path)?.npub() == npub
+        assert (try make_key(path, { p, s => try write(p, s) })).is_err() // never overwritten
+        assert read_key(path)?.npub() == npub // the first key stays
+        let bad = paths.join(dir, "bad.key")
+        files.write(bad, "not a key")?
+        assert (try read_key(bad)).is_err()
+        assert (try read_key(paths.join(dir, "missing.key"))).is_err()
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+test "the key file is the flag then the environment" {
+    assert key_file(.Some("/k/flag"), .Some("/k/env")) == .Some("/k/flag")
+    assert key_file(.None, .Some("/k/env")) == .Some("/k/env")
+    assert key_file(.None, .Some("  ")) == .None
+    assert key_file(.None, .None) == .None
+}
+
+priv fn write(p: str, s: str) needs { fcli.All } fails { fcli.Error } {
+    files.write_text(p, "$s\n") catch { e => fail fcli.own(e) }
+}

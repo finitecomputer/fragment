@@ -1,0 +1,127 @@
+namespace fragment.xtask
+
+/// `cargo xtask dev`'s flags: each alone and together; an unknown one,
+/// `--models` without its config, and `--models` without `--real-agent`
+/// are refused before anything builds.
+test "dev takes its flags and refuses others" {
+    let none = dev_args([])?
+    assert !none.clean && !none.real_agent && none.models.is_none()
+    assert none.shareable == fragment.core.permit.Shareable.AsSet // shared as each owner sets it, unless asked
+    let all = dev_args(["--real-agent", "--clean", "--models", "preview.jsonc"])?
+    assert all.clean && all.real_agent && all.models == .Some("preview.jsonc")
+    assert dev_args(["--sharing", "members"])?.shareable == fragment.core.permit.Shareable.MembersOnly
+    let refused: [[str]; 6] = [["--hermes"], ["--real-agent", "--models"], ["--models", "preview.jsonc"], ["--sharing"], ["--sharing", "public"], ["--sharing", ""]]
+    for bad in refused {
+        assert (try dev_args(bad)).is_err() // {bad:?}
+    }
+}
+
+/// A plain dev stack's models are the cell's defaults, and it
+/// transcribes on the fake's Whisper, named by its own config.
+test "a plain dev stack transcribes on the fake" {
+    let text = dev_models()?
+    let m = fragment.core.models.Models.parse(.Some(text), fragment.core.price.book.PriceBook.defaults(), true)?
+    let t = base.must(m.transcription.clone(), "a slot")
+    assert (t.upstream.model(), t.price) == (fragment.fakes.workers_ai.TRANSCRIBE_MODEL, fragment.core.transcribe.Price.Neurons { milli_a_minute: 46_630 })
+    assert fragment.core.models.Models { transcription: .None, ..m.clone() } == fragment.core.models.Models.defaults() // the cell's defaults otherwise
+}
+
+/// Dev's connection is one a deployment's catalog takes as it is.
+test "dev providers is a valid catalog" {
+    let access = js.obj([
+        ("read", js.obj([("scopes", js.list([js.text("mail.read"), js.text("openid")]))])),
+        ("write", js.obj([("scopes", js.list([js.text("mail.read"), js.text("mail.send"), js.text("openid")]))])),
+    ])
+    let oauth = js.obj([
+        ("authorize", js.text("http://127.0.0.1:8794/test-oauth/authorize")),
+        ("exchange", js.text("http://127.0.0.1:8794/test-oauth/token")),
+        ("client_id", js.text("mock-connection-client")),
+        ("access", access.clone()),
+        ("revoke", js.text("http://127.0.0.1:8794/test-oauth/revoke")),
+    ])
+    let rows: Vec<fragment.core.catalog.Provider> = sh.json(dev_providers(.Some(oauth.clone()), false))?
+    let catalog = fragment.core.catalog.Catalog.of(rows)?
+    assert (catalog.get(DEV_CONNECTION) is .Some(p) && p.connection_oauth.is_some())
+    // its scopes are named as a real row's are, but for its sign-in's
+    // (openid), so settings shows its chips locally (FIN-509)
+    let named: Vec<str> = if catalog.get(DEV_CONNECTION) is .Some(p) { p.scope_names.keys() } else { [] }
+    let shown = seq.keep(fragment.fakes.workos.CONNECTION_WRITE_SCOPES, { s => s != "openid" })
+    assert named.len() == shown.len() // {named:?}
+    assert shown.all({ s => seq.has(named, s) }) // {named:?}
+    for (name, micros, _) in DEV_OPERATOR_KEYS {
+        assert (catalog.get(name) is .Some(p) && p.kind == fragment.proto.computer.ProviderKind.Operator && (p.price is .Some(pr) && pr.micros == micros)) // {name}
+    }
+    assert (catalog.get(DEV_OWN_KEY) is .Some(p) && p.kind == fragment.proto.computer.ProviderKind.Own)
+    // with a real WorkOS environment: its keys, and no connection
+    let rows: Vec<fragment.core.catalog.Provider> = sh.json(dev_providers(.None, false))?
+    let catalog = fragment.core.catalog.Catalog.of(rows)?
+    assert catalog.get(DEV_CONNECTION).is_none() && catalog.providers().len() == DEV_OPERATOR_KEYS.len() + 1
+    // with optional local Firecrawl key: includes the real Firecrawl operator row and its default credit charges
+    let rows: Vec<fragment.core.catalog.Provider> = sh.json(dev_providers(.None, true))?
+    let catalog = fragment.core.catalog.Catalog.of(rows)?
+    assert (catalog.get("firecrawl") is .Some(p) && p.kind == fragment.proto.computer.ProviderKind.Operator && !p.charges.is_empty() && p.hosts == ["api.firecrawl.dev"])
+}
+
+/// Git's markers, the diff3 base's included, are caught at a line's
+/// start; text that only mentions one, or a longer rule, is not.
+test "conflict markers are caught at a line start" {
+    for line in ["<<<<<<< HEAD", "||||||| parent of e8dd007 (e2e: …)", "=======", ">>>>>>> e8dd007 (e2e: …)"] {
+        assert conflict_marker(line) // {line}
+    }
+    for line in ["  <<<<<<< indented", "a ======= b", "========", "the `<<<<<<< ` marker", ">>>>>>>"] {
+        assert !conflict_marker(line) // {line}
+    }
+}
+
+/// A file of this checkout.
+priv fn committed(path: str) -> str needs { task.All } {
+    base.sure((try sh.read_text(paths.join(fragment.devstack.repo_root(), path))), "a file of the repo's")
+}
+
+/// The repo's own skill, release workflow, and copies agree; a renamed
+/// asset, a stale copy, or a skill without its frontmatter does not.
+test "the install fetches what the release builds" {
+    provide { task.Host } {
+        let (skill, workflow) = (committed("cli/SKILL.md"), committed(".github/workflows/release.yml"))
+        let copies = seq.map(INSTALL_COPIES, { pair => (pair.0.clone(), pair.1.clone(), committed(pair.0)) })
+        assert (try skill_installs_release(skill, workflow, copies)).is_ok()
+        assert (try skill_installs_release(skill, workflow.replace("asset: Darwin-arm64", "asset: Darwin-aarch64"), copies)).is_err()
+        assert (try skill_installs_release(skill, workflow, [("README.md", PINNED_CLI, committed("README.md").replace("uname -m", "arch"))])).is_err()
+        // a copy that fetches from elsewhere than its own, or a skill that names one platform
+        assert (try skill_installs_release(skill, workflow, [("README.md", "https://preview.example/cli/", committed("README.md"))])).is_err()
+        assert (try skill_installs_release(skill, workflow, [("cell/shell/settings.js", PINNED_CLI, committed("cell/shell/settings.js"))])).is_err()
+        assert (try skill_installs_release(skill.replace("{{platform}}/cli/", "https://finite.chat/cli/"), workflow, copies)).is_err()
+        assert (try skill_installs_release(sh.replace_first(skill, "name: fragment", "title: fragment"), workflow, copies)).is_err()
+        assert (try skill_installs_release(skill, workflow.replace("pattern: fragment-*", "pattern: '*'"), copies)).is_err()
+    }
+}
+
+/// No committed file follows GitHub's latest release: each install
+/// names the exact version it fetches. Fails on a tree that still has one.
+test "nothing follows the latest release" {
+    provide { task.Host } {
+        base.sure(try no_latest_release(fragment.devstack.repo_root()), "no committed file names it")
+    }
+}
+
+/// Goal: `--build-only` takes a run's selection, which picks the
+/// images it builds ahead (so a build for `--no-build --only
+/// simplex-door` builds the door's too), and nothing else it would
+/// ignore. Valid: none (CI's), `--only`, `--except` or `--shard` with
+/// its value. Invalid: a flag with no value, two of them (the suite
+/// refuses that run), any other argument.
+test "a build alone takes a runs selection alone" {
+    let valid: [[str]; 4] = [[], ["--only", "simplex-door"], ["--except", "computers"], ["--shard", "1/5"]]
+    for args in valid {
+        assert selection_only(args) // {valid:?}
+    }
+    let invalid: [[str]; 6] = [["--only"], ["--rehearse"], ["--only", "auth", "--rehearse"], ["--only", "simplex-door", "--except", "computers"], ["simplex-door"], ["--hosted", "x"]]
+    for args in invalid {
+        assert !selection_only(args) // {invalid:?}
+    }
+}
+
+test "a failed command never shows its environment" {
+    let cmd = proc.Command.new("wrangler").args(["dev", "--port", "8790"]).env("FRAGMENT_KEYS_HOST_SECRET", "not-a-real-secret")
+    assert shown(cmd) == "wrangler dev --port 8790"
+}

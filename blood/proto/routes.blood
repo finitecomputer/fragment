@@ -1,0 +1,901 @@
+/// The wire's routes, each once: what a client calls, what it sends and
+/// what it is answered (docs/wire, which `cargo xtask wire` writes from
+/// this table and the types it names). The host's alone (feature
+/// `schema`): the cell's own routing is its `match`es, and the e2e holds
+/// the two to each other.
+///
+/// A route's `operation` is `group.method`: its stable name in the
+/// OpenAPI document (`operationId`) and the reference. Renaming one is
+/// a change every generated client sees, so it is never renamed.
+/// docs/api.md keeps what each route means, who may call it and its
+/// limits; the shapes are the types here.
+namespace fragment.proto.routes
+
+@derive(Copy, Eq)
+pub enum Method {
+    Get,
+    Post,
+    Put,
+    Delete,
+}
+
+pub fn Method.as_str(move me: Method) -> str {
+    match me {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+    }
+}
+
+/// A credential a route takes, as the OpenAPI document's security
+/// schemes name them.
+@derive(Copy, Eq)
+pub enum Auth {
+    /// A NIP-98 signature (`Authorization: Nostr <event>`): the CLI, the
+    /// iOS app, an agent's computer.
+    Nip98,
+    /// The shell's session cookie, from the platform's own page
+    /// (docs/api.md, Sign-in).
+    Session,
+    /// A fragment's own page's session cookie (its origin's sign-in).
+    Site,
+    /// The session cookie of a fragment's page framed by another page
+    /// (docs/api.md, Frame sessions).
+    Frame,
+    /// Its share link's token (`?view=`).
+    Link,
+    /// A one-use ticket a person's place's key asked for (`?ticket=`,
+    /// docs/api.md, Places), from that place's page alone.
+    Ticket,
+    /// None: whoever the fragment's visibility lets in (an anonymous
+    /// visitor of a public fragment).
+    Anyone,
+}
+
+/// A type a route takes or answers, by its Rust path in `fragment_proto`.
+/// The Rust carried its schema's generator and its round trip here
+/// (schemars); Blood has neither, so `docs/wire` is still written by the
+/// Rust.
+pub struct Ty {
+    pub name: str,
+}
+
+pub fn ty(name: str) -> Ty {
+    Ty { name: name.clone() }
+}
+
+@derive(Copy, Eq)
+pub enum ParamAt {
+    Path,
+    Query,
+}
+
+/// A path or query parameter.
+pub struct Param {
+    pub name: str,
+    pub at: ParamAt,
+    pub required: bool,
+    pub schema: Ty,
+    pub doc: str,
+}
+
+/// What a route takes as its body.
+pub enum Body {
+    /// JSON of this type.
+    Json(Ty),
+    /// Bytes of this media type, streamed (`x-fragment-takes`): the signed
+    /// URL names their SHA-256 (NIP-98's streamed payload).
+    Bytes { media: str },
+}
+
+/// What a route answers.
+pub enum Answer {
+    /// 200, JSON of this type.
+    Json(Ty),
+    /// A WebSocket (101): the frames a client sends on it, if any, and the
+    /// frames it receives.
+    Socket { sends: Option<Ty>, receives: Ty },
+    /// 200, bytes of this media type; a request with a `Range` of them is
+    /// answered 206, that range alone (`x-fragment-bytes`).
+    Bytes { media: str },
+}
+
+pub struct Route {
+    /// `group.method`, never renamed (the module's doc).
+    pub operation: str,
+    pub method: Method,
+    /// OpenAPI's template: `{name}` is a fragment's name in full.
+    pub path: str,
+    /// What it does, in a line.
+    pub summary: str,
+    pub auth: Vec<Auth>,
+    pub params: Vec<Param>,
+    /// Its body, if it takes one.
+    pub request: Option<Body>,
+    pub answer: Answer,
+    /// The refusals it answers with (`ErrorBody`), beside `ANY_ROUTE`'s.
+    pub errors: Vec<fragment.proto.ErrorCode>,
+}
+
+/// What any route may answer (docs/api.md, the contract's preamble).
+pub const ANY_ROUTE: [fragment.proto.ErrorCode; 2] = [fragment.proto.ErrorCode.Deploying, fragment.proto.ErrorCode.SchemaRefused]
+
+/// Each group's tag: its name and what its routes are about.
+pub const TAGS: [(str, str); 10] = [
+    ("fragments", "A signer's list of the fragments they hold a role on, and their own view of each."),
+    ("notices", "What the platform tells a person, each in its own words, with what they may do about it."),
+    ("search", "A signer's search over their own list."),
+    ("members", "Who is in a fragment."),
+    ("schedules", "A fragment's scheduled records, with optional pre-fire guards and manual triggers."),
+    ("channels", "A fragment's channels: its records, read, posted and drafted."),
+    ("live", "A fragment's live socket: records as they are appended, presence, drafts and queries."),
+    ("migrations", "The move of finite.computer's agents (docs/migrations.md): the mover's roster, mailbox and reports, a person's answers to the offer to bring an old agent over, and a new agent's stage. Removable, with the move."),
+    ("vault", "A person's secrets, which their agents use without holding: set and listed by the person alone, a value never answered."),
+    ("places", "A person's other places (their private home): its key paired with them, signed by that key."),
+]
+
+// Each route's credentials are what its dispatch takes (cell/src/lib.rs):
+// every `/api/…` route's `signer` or `signer_for` (a signature, or else
+// the shell's session from the platform's own page: `caller`), and a
+// fragment's page's routes (`/f/{name}/…`) `site_credential` (a
+// signature, its origin's session or frame cookie) beside its share link
+// and the anonymous visitor its visibility lets in (`serve`).
+priv const SIGNED: Vec<Auth> = [Auth.Nip98, Auth.Session]
+// The move's (`/api/migrations/…`): a key's signature alone, the mover's
+// (its npub the deployment's `migrations.mover`) or a new agent's; but a
+// person's answers to its offer (`/api/migrations/offers/…`), signed.
+priv const SIGNATURE: Vec<Auth> = [Auth.Nip98]
+// A private home's key for its owner's other place: their shell's session
+// alone, never a signature (an agent's, which acts for its owner capped,
+// never reads a key that acts as them whole).
+priv const SESSION: Vec<Auth> = [Auth.Session]
+// The live list's: signed, or a place's ticket.
+priv const WATCHER: Vec<Auth> = [Auth.Nip98, Auth.Session, Auth.Ticket]
+priv const VISITOR: Vec<Auth> = [Auth.Nip98, Auth.Site, Auth.Frame, Auth.Link, Auth.Anyone]
+
+priv const NAME: Param = Param { name: "name", at: ParamAt.Path, required: true, schema: ty("str"), doc: "The fragment's name, in full." }
+priv const OLD: Param = Param { name: "old", at: ParamAt.Path, required: true, schema: ty("str"), doc: "The old agent's id (Core's project id)." }
+priv const STAGE: Param = Param { name: "stage", at: ParamAt.Path, required: true, schema: ty("str"), doc: "The stage's id, `<old>.<phase>.<attempt>`, as its command and its routine name it." }
+priv const PART: Param = Param { name: "n", at: ParamAt.Path, required: true, schema: ty("u32"), doc: "The part's number, 1 to `PARTS_MAX`." }
+priv const SECRET: Param = Param { name: "secret", at: ParamAt.Path, required: true, schema: ty("str"), doc: "The secret's name: 1 to 32 of a-z, 0-9 and -." }
+priv const ASK: Param = Param { name: "ask", at: ParamAt.Path, required: true, schema: ty("str"), doc: "The ask's id: 32 lower-case hex." }
+priv const CHANNEL: Param = Param { name: "channel", at: ParamAt.Path, required: true, schema: ty("str"), doc: "The channel's name." }
+priv const APP: Param = Param { name: "app", at: ParamAt.Path, required: true, schema: ty("str"), doc: "The app's fragment name, in full." }
+
+pub const ROUTES: [Route; 58] = [
+    Route {
+        operation: "fragments.list",
+        method: Method.Get,
+        path: "/api/fragments",
+        summary: "The signer's fragments, a row each.",
+        auth: SIGNED,
+        params: [Param {
+            name: "for",
+            at: ParamAt.Query,
+            required: false,
+            schema: ty("str"),
+            doc: "An agent's: the identity it acts for. The rows are the fragments that identity holds a role on where the agent or its owner is a member, each with the role the agent acts with there, `owned` on that identity's own, and no `listed`.",
+        }],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.FragmentList")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.RegistryUnavailable],
+    },
+    Route {
+        operation: "fragments.watch",
+        method: Method.Get,
+        path: "/api/fragments/watch",
+        summary: "A socket that says when the signer's list, or what they are told, changes.",
+        auth: WATCHER,
+        params: [Param {
+            name: "ticket",
+            at: ParamAt.Query,
+            required: false,
+            schema: ty("str"),
+            doc: "A person's place's: the one-use ticket its key asked for (`fragments.watchTicket`), in place of a signature, from that place's page alone (its `Origin`).",
+        }],
+        request: .None,
+        answer: Answer.Socket { sends: .None, receives: ty("ListWatchFrame") },
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.RateLimited],
+    },
+    Route {
+        operation: "fragments.watchTicket",
+        method: Method.Post,
+        path: "/api/fragments/watch/ticket",
+        summary: "A one-use ticket, for a minute, that opens the signer's live list from their place's page: signed by that place's key.",
+        auth: SIGNATURE,
+        params: [],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.WatchTicket")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.RegistryUnavailable],
+    },
+    Route {
+        operation: "places.pair",
+        method: Method.Post,
+        path: "/api/places/pair",
+        summary: "A place's key joins its person, with the ticket this deployment sent the place's page: signed by that key.",
+        auth: SIGNATURE,
+        params: [],
+        request: .Some(Body.Json(ty("fragment.proto.PairPlace"))),
+        answer: Answer.Json(ty("fragment.proto.PlacePaired")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Conflict, fragment.proto.ErrorCode.RegistryUnavailable],
+    },
+    Route {
+        operation: "places.key",
+        method: Method.Get,
+        path: "/api/places/key",
+        summary: "At a private home, to its owner alone: the platform it is theirs at, and the key it keeps for them there (made the first time), sealed.",
+        auth: SESSION,
+        params: [],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.PlaceKey")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.RegistryUnavailable],
+    },
+    Route {
+        operation: "places.keyPair",
+        method: Method.Post,
+        path: "/api/places/key",
+        summary: "At a private home, to its owner alone: the home redeems the ticket its platform sent its page, signed by its key, and keeps that the key is paired.",
+        auth: SESSION,
+        params: [],
+        request: .Some(Body.Json(ty("fragment.proto.PairPlace"))),
+        answer: Answer.Json(ty("fragment.proto.PlaceKey")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Conflict, fragment.proto.ErrorCode.UpstreamFailed, fragment.proto.ErrorCode.RegistryUnavailable],
+    },
+    Route {
+        operation: "places.sign",
+        method: Method.Post,
+        path: "/api/places/sign",
+        summary: "At a private home, to its owner alone: one call of their shell's to the home's platform, signed by the home's paired key, which never leaves it.",
+        auth: SESSION,
+        params: [],
+        request: .Some(Body.Json(ty("fragment.proto.PlaceSign"))),
+        answer: Answer.Json(ty("fragment.proto.PlaceSigned")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Conflict, fragment.proto.ErrorCode.RegistryUnavailable],
+    },
+    Route {
+        operation: "places.keyForget",
+        method: Method.Delete,
+        path: "/api/places/key",
+        summary: "At a private home, to its owner alone: forgets its key for its platform, as one the platform revoked, and answers the next, not yet paired.",
+        auth: SESSION,
+        params: [],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.PlaceKey")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.RegistryUnavailable],
+    },
+    Route {
+        operation: "notices.list",
+        method: Method.Get,
+        path: "/api/notices",
+        summary: "What the signer is told now, the most pressing first: each owner's notices, in the server's words, with their actions.",
+        auth: SIGNED,
+        params: [
+            Param {
+                name: "field",
+                at: ParamAt.Query,
+                required: false,
+                schema: ty("str"),
+                doc: "`1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.",
+            },
+        ],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.notice.NoticeList")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden],
+    },
+    Route {
+        operation: "notices.read",
+        method: Method.Post,
+        path: "/api/notices/read",
+        summary: "Mark one or more notice IDs as read for the signed-in person.",
+        auth: SIGNED,
+        params: [],
+        request: .Some(Body.Json(ty("fragment.proto.notice.MarkNoticesRead"))),
+        answer: Answer.Json(ty("Done")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest],
+    },
+    Route {
+        operation: "notices.dismiss",
+        method: Method.Post,
+        path: "/api/notices/dismiss",
+        summary: "Dismiss a dismissible notice for the signed-in person.",
+        auth: SIGNED,
+        params: [],
+        request: .Some(Body.Json(ty("fragment.proto.notice.DismissNotice"))),
+        answer: Answer.Json(ty("Done")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest],
+    },
+    Route {
+        operation: "fragments.archive",
+        method: Method.Put,
+        path: "/api/fragments/{name}/archived",
+        summary: "Archive or unarchive a fragment in the signer's own list.",
+        auth: SIGNED,
+        params: [NAME],
+        request: .Some(Body.Json(ty("fragment.proto.SetArchived"))),
+        answer: Answer.Json(ty("fragment.proto.Archived")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "fragments.dock",
+        method: Method.Put,
+        path: "/api/fragments/{name}/dock",
+        summary: "Put a fragment on the signer's dock, or take it off.",
+        auth: SIGNED,
+        params: [NAME],
+        request: .Some(Body.Json(ty("fragment.proto.SetDock"))),
+        answer: Answer.Json(ty("fragment.proto.Docked")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "fragments.pin",
+        method: Method.Put,
+        path: "/api/fragments/{name}/pinned",
+        summary: "Pin or unpin a fragment in the signer's sidebar.",
+        auth: SIGNED,
+        params: [NAME],
+        request: .Some(Body.Json(ty("fragment.proto.SetPinned"))),
+        answer: Answer.Json(ty("fragment.proto.Pinned")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "fragments.microphone",
+        method: Method.Put,
+        path: "/api/fragments/{name}/microphone",
+        summary: "Let a fragment's page use the signer's microphone, or take it back (on a release chat: every such chat).",
+        auth: SIGNED,
+        params: [NAME],
+        request: .Some(Body.Json(ty("fragment.proto.SetMicrophone"))),
+        answer: Answer.Json(ty("fragment.proto.Microphone")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "fragments.seen",
+        method: Method.Put,
+        path: "/api/fragments/{name}/seen",
+        summary: "The signer has seen a fragment's messages: its row counts none unread.",
+        auth: SIGNED,
+        params: [NAME],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.Seen")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "search.find",
+        method: Method.Get,
+        path: "/api/search",
+        summary: "Search the signer's own list: titles and names, then messages.",
+        auth: SIGNED,
+        params: [Param {
+            name: "q",
+            at: ParamAt.Query,
+            required: true,
+            schema: ty("str"),
+            doc: "What to look for, once: words, each in a match as a word or a word's start.",
+        }],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.SearchAnswer")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest],
+    },
+    Route {
+        operation: "fragments.status",
+        method: Method.Get,
+        path: "/api/f/{name}/status",
+        summary: "A fragment's status, as the caller's role sees it.",
+        auth: SIGNED,
+        params: [NAME],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.FragmentStatus")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "fragments.grants",
+        method: Method.Get,
+        path: "/api/f/{name}/grants",
+        summary: "The cross-fragment operation calls (`job.invoke`) granted to this fragment.",
+        auth: SIGNED,
+        params: [NAME],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.CallGrantList")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "fragments.grant",
+        method: Method.Put,
+        path: "/api/f/{name}/grants",
+        summary: "Grant this fragment permission to invoke one operation on another fragment as its owner; owner in person only, while this fragment is theirs alone.",
+        auth: SIGNED,
+        params: [NAME],
+        request: .Some(Body.Json(ty("fragment.proto.PutCallGrant"))),
+        answer: Answer.Json(ty("fragment.proto.CallGrant")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.BudgetUsedUp],
+    },
+    Route {
+        operation: "fragments.ungrant",
+        method: Method.Delete,
+        path: "/api/f/{name}/grants/{target}/{op}",
+        summary: "Revoke a cross-fragment operation grant; owner in person only.",
+        auth: SIGNED,
+        params: [
+            NAME,
+            Param { name: "target", at: ParamAt.Path, required: true, schema: ty("str"), doc: "The target fragment's name, in full." },
+            Param { name: "op", at: ParamAt.Path, required: true, schema: ty("str"), doc: "The target operation's name." },
+        ],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.CallGrantRemoved")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "schedules.list",
+        method: Method.Get,
+        path: "/api/f/{name}/schedules",
+        summary: "A fragment's scheduled records whose channels the caller may read, oldest first.",
+        auth: SIGNED,
+        params: [NAME],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.ScheduleList")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "schedules.add",
+        method: Method.Post,
+        path: "/api/f/{name}/schedules",
+        summary: "Add a scheduled record (with an optional generic pre-fire `when` query guard) on a postable channel.",
+        auth: SIGNED,
+        params: [NAME],
+        request: .Some(Body.Json(ty("fragment.proto.AddSchedule"))),
+        answer: Answer.Json(ty("fragment.proto.ScheduleAdded")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.TooLarge, fragment.proto.ErrorCode.BudgetUsedUp],
+    },
+    Route {
+        operation: "schedules.remove",
+        method: Method.Delete,
+        path: "/api/f/{name}/schedules/{id}",
+        summary: "Remove a scheduled record.",
+        auth: SIGNED,
+        params: [
+            NAME,
+            Param { name: "id", at: ParamAt.Path, required: true, schema: ty("i64"), doc: "The schedule's numeric id." },
+        ],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.ScheduleRemoved")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "schedules.fire",
+        method: Method.Post,
+        path: "/api/f/{name}/schedules/{id}/fire",
+        summary: "Trigger a scheduled record immediately, evaluating any `when` guard (or bypassing its field check when `force` is true while still enforcing target access).",
+        auth: SIGNED,
+        params: [
+            NAME,
+            Param { name: "id", at: ParamAt.Path, required: true, schema: ty("i64"), doc: "The schedule's numeric id." },
+        ],
+        request: .Some(Body.Json(ty("fragment.proto.FireSchedule"))),
+        answer: Answer.Json(ty("fragment.proto.ScheduleFired")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.BudgetUsedUp],
+    },
+    Route {
+        operation: "members.list",
+        method: Method.Get,
+        path: "/api/f/{name}/members",
+        summary: "A fragment's members, the first added first.",
+        auth: SIGNED,
+        params: [NAME],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.MemberList")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "members.lend",
+        method: Method.Put,
+        path: "/api/f/{name}/members/{agent}/lend",
+        summary: "What of theirs an agent member's owner lends it here for someone else's ask (the share sheet's lend card); its owner's alone, in person.",
+        auth: SIGNED,
+        params: [NAME, Param { name: "agent", at: ParamAt.Path, required: true, schema: ty("str"), doc: "The agent member's npub." }],
+        request: .Some(Body.Json(ty("fragment.proto.Lend"))),
+        answer: Answer.Json(ty("fragment.proto.Lend")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "channels.read",
+        method: Method.Get,
+        path: "/api/f/{name}/channels/{channel}",
+        summary: "A page of a channel's records, always ascending.",
+        auth: SIGNED,
+        params: [
+            NAME,
+            CHANNEL,
+            Param { name: "after", at: ParamAt.Query, required: false, schema: ty("i64"), doc: "Read forward from past this seq (0 when neither cursor is named)." },
+            Param { name: "before", at: ParamAt.Query, required: false, schema: ty("i64"), doc: "Read the records just below this seq." },
+            Param { name: "limit", at: ParamAt.Query, required: false, schema: ty("u64"), doc: "At most `CHANNEL_PAGE`." },
+        ],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.ChannelPage")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "channels.newest",
+        method: Method.Get,
+        path: "/api/f/{name}/channels/{channel}/newest",
+        summary: "Each poster's newest record of each kind the channel keeps the newest of, the newest first.",
+        auth: SIGNED,
+        params: [NAME, CHANNEL],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.ChannelNewest")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "channels.post",
+        method: Method.Post,
+        path: "/api/f/{name}/channels/{channel}",
+        summary: "Append a `message` record as the poster.",
+        auth: SIGNED,
+        params: [NAME, CHANNEL],
+        request: .Some(Body.Json(ty("fragment.proto.PostRecord"))),
+        answer: Answer.Json(ty("fragment.proto.Posted")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.ConflictingBody, fragment.proto.ErrorCode.TooLarge, fragment.proto.ErrorCode.BudgetUsedUp],
+    },
+    Route {
+        operation: "channels.held",
+        method: Method.Post,
+        path: "/api/f/{name}/channels/{channel}/held",
+        summary: "Which of the asker's own post ids the channel holds, at most `HELD_IDS_MAX` an ask; never another poster's.",
+        auth: SIGNED,
+        params: [NAME, CHANNEL],
+        request: .Some(Body.Json(ty("fragment.proto.PostsHeldAsk"))),
+        answer: Answer.Json(ty("fragment.proto.PostsHeld")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.TooLarge],
+    },
+    Route {
+        operation: "channels.draft",
+        method: Method.Put,
+        path: "/api/f/{name}/channels/{channel}/draft",
+        summary: "Show a record as it is written to the channel's live readers; never stored.",
+        auth: SIGNED,
+        params: [NAME, CHANNEL],
+        request: .Some(Body.Json(ty("fragment.proto.PutDraft"))),
+        answer: Answer.Json(ty("Done")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.TooLarge, fragment.proto.ErrorCode.RateLimited],
+    },
+    Route {
+        operation: "live.open",
+        method: Method.Get,
+        path: "/f/{name}/__live",
+        summary: "A fragment's live socket: subscribe to channels, share presence, run queries.",
+        auth: VISITOR,
+        params: [NAME],
+        request: .None,
+        answer: Answer.Socket { sends: .Some(ty("fragment.proto.live.LiveIn")), receives: ty("fragment.proto.live.LiveOut") },
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "migrations.roster",
+        method: Method.Put,
+        path: "/api/migrations/mover/roster",
+        summary: "The mover's roster, whole: every live old agent and its owner. Rows not yet asked that it leaves out are withdrawn.",
+        auth: SIGNATURE,
+        params: [],
+        request: .Some(Body.Json(ty("fragment.proto.migrations.Roster"))),
+        answer: Answer.Json(ty("fragment.proto.migrations.RosterTaken")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.TooLarge, fragment.proto.ErrorCode.RegistryUnavailable],
+    },
+    Route {
+        operation: "migrations.mailbox",
+        method: Method.Get,
+        path: "/api/migrations/mover/mailbox",
+        summary: "What the mover is told to do, oldest first: each command stays until a report on it is taken.",
+        auth: SIGNATURE,
+        params: [],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.migrations.Mailbox")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden],
+    },
+    Route {
+        operation: "migrations.report",
+        method: Method.Post,
+        path: "/api/migrations/mover/agents/{old}/report",
+        summary: "What happened on an old agent's current command: a stale command's report is 409 and changes nothing.",
+        auth: SIGNATURE,
+        params: [OLD],
+        request: .Some(Body.Json(ty("fragment.proto.migrations.Report"))),
+        answer: Answer.Json(ty("fragment.proto.migrations.Reported")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.Conflict],
+    },
+    Route {
+        operation: "migrations.secrets",
+        method: Method.Post,
+        path: "/api/migrations/mover/agents/{old}/secrets",
+        summary: "The old agent's secrets, read once it is stopped, each into its person's Vault within the call: only for its current stop_and_stage's kinds. The same command again puts nothing.",
+        auth: SIGNATURE,
+        params: [OLD],
+        request: .Some(Body.Json(ty("fragment.proto.migrations.Handoff"))),
+        answer: Answer.Json(ty("fragment.proto.migrations.HandedOff")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.Conflict, fragment.proto.ErrorCode.TooLarge],
+    },
+    Route {
+        operation: "migrations.part",
+        method: Method.Put,
+        path: "/api/migrations/mover/stages/{stage}/parts/{n}",
+        summary: "One part of the stage's zip, streamed unread into the platform's bucket: only for the stage of the old agent's current stop_and_stage, while it stages.",
+        auth: SIGNATURE,
+        params: [
+            STAGE,
+            PART,
+            Param { name: "sha256", at: ParamAt.Query, required: true, schema: ty("str"), doc: "The part's SHA-256 (hex), as the mover computed it: kept with the part for its resume." },
+        ],
+        request: .Some(Body.Bytes { media: "application/octet-stream" }),
+        answer: Answer.Json(ty("fragment.proto.migrations.StagePart")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Conflict, fragment.proto.ErrorCode.TooLarge],
+    },
+    Route {
+        operation: "migrations.parts",
+        method: Method.Get,
+        path: "/api/migrations/mover/stages/{stage}/parts",
+        summary: "The stage's parts taken so far, to resume an upload: their numbers, sizes, hashes and etags, never their bytes.",
+        auth: SIGNATURE,
+        params: [STAGE],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.migrations.StageParts")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.Conflict],
+    },
+    Route {
+        operation: "migrations.complete",
+        method: Method.Post,
+        path: "/api/migrations/mover/stages/{stage}/complete",
+        summary: "The stage's zip made whole from its parts, then its manifest written, last.",
+        auth: SIGNATURE,
+        params: [STAGE],
+        request: .Some(Body.Json(ty("fragment.proto.migrations.StageComplete"))),
+        answer: Answer.Json(ty("fragment.proto.migrations.StageCompleted")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Conflict],
+    },
+    Route {
+        operation: "migrations.open",
+        method: Method.Post,
+        path: "/api/migrations/stages/{stage}/open",
+        summary: "The new agent bound to the move opens its stage: its manifest.",
+        auth: SIGNATURE,
+        params: [STAGE],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.migrations.StageOpened")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.Conflict],
+    },
+    Route {
+        operation: "migrations.zip",
+        method: Method.Get,
+        path: "/api/migrations/stages/{stage}/zip",
+        summary: "The stage's zip, for the new agent bound to the move while it imports, by ranges (`Range: bytes=…`).",
+        auth: SIGNATURE,
+        params: [STAGE],
+        request: .None,
+        answer: Answer.Bytes { media: "application/zip" },
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.Conflict],
+    },
+    Route {
+        operation: "migrations.copy",
+        method: Method.Post,
+        path: "/api/migrations/stages/{stage}/copy",
+        summary: "One range of the stage's zip (a file's bytes, or a part of them) copied into a fragment's blobs on the platform, never through the agent's computer, for the new agent bound to the move while it imports. The agent, or its owner (`for`), must edit the fragment.",
+        auth: SIGNATURE,
+        params: [
+            STAGE,
+            Param { name: "into", at: ParamAt.Query, required: true, schema: ty("str"), doc: "The fragment whose blobs it goes into." },
+            Param { name: "offset", at: ParamAt.Query, required: true, schema: ty("u64"), doc: "Where in the zip the range starts." },
+            Param { name: "bytes", at: ParamAt.Query, required: true, schema: ty("u64"), doc: "Its length: 1 to the caller's upload limit." },
+        ],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.migrations.StageCopied")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.Conflict, fragment.proto.ErrorCode.TooLarge],
+    },
+    Route {
+        operation: "migrations.done",
+        method: Method.Post,
+        path: "/api/migrations/stages/{stage}/done",
+        summary: "The new agent says its import ended, well or not: its stage's reads end, and the old agent is retired once it went well. A phase 1 stage is deleted; a phase 2 stage is kept until it expires.",
+        auth: SIGNATURE,
+        params: [STAGE],
+        request: .Some(Body.Json(ty("fragment.proto.migrations.StageDone"))),
+        answer: Answer.Json(ty("fragment.proto.migrations.MoveAt")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.Conflict],
+    },
+    Route {
+        operation: "migrations.offers",
+        method: Method.Get,
+        path: "/api/migrations/offers",
+        summary: "The signer's old finite.computer agents, each where its move is, in the server's words.",
+        auth: SIGNED,
+        params: [],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.migrations.Offers")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.RegistryUnavailable],
+    },
+    Route {
+        operation: "migrations.visit",
+        method: Method.Post,
+        path: "/api/migrations/offers",
+        summary: "The signer opens the move: bound to their old agents by the WorkOS user they sign in as, and given its comp once (a month's seat and its credit). Then their old agents, as GET answers them.",
+        auth: SIGNED,
+        params: [],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.migrations.Offers")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.Conflict, fragment.proto.ErrorCode.RegistryUnavailable],
+    },
+    Route {
+        operation: "migrations.later",
+        method: Method.Post,
+        path: "/api/migrations/offers/{old}/later",
+        summary: "The person's Not now: their old agent's offer is asked again after a day.",
+        auth: SIGNED,
+        params: [OLD],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.migrations.MoveAt")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.Conflict],
+    },
+    Route {
+        operation: "migrations.never",
+        method: Method.Post,
+        path: "/api/migrations/offers/{old}/never",
+        summary: "The person's Never: their old agent's offer is asked no more, until they ask again.",
+        auth: SIGNED,
+        params: [OLD],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.migrations.MoveAt")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.Conflict],
+    },
+    Route {
+        operation: "migrations.again",
+        method: Method.Post,
+        path: "/api/migrations/offers/{old}/ask-again",
+        summary: "The person's Ask again, after a Never: their old agent's offer is asked again now.",
+        auth: SIGNED,
+        params: [OLD],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.migrations.MoveAt")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.Conflict],
+    },
+    Route {
+        operation: "migrations.yes",
+        method: Method.Post,
+        path: "/api/migrations/offers/{old}/yes",
+        summary: "The person's Yes, bound to an agent of their own, a new one or one they have that no other move took: the old agent is stopped and its stage made, which that agent imports.",
+        auth: SIGNED,
+        params: [OLD],
+        request: .Some(Body.Json(ty("fragment.proto.migrations.OfferYes"))),
+        answer: Answer.Json(ty("fragment.proto.migrations.MoveAt")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.Conflict, fragment.proto.ErrorCode.RegistryUnavailable],
+    },
+    Route {
+        operation: "vault.list",
+        method: Method.Get,
+        path: "/api/vault",
+        summary: "The signer's secrets, by name, each with its hosts, place and agents: never a value.",
+        auth: SIGNED,
+        params: [],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.vault.SecretList")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden],
+    },
+    Route {
+        operation: "vault.put",
+        method: Method.Put,
+        path: "/api/vault/{secret}",
+        summary: "Sets a secret, whole: its value (sealed, never answered), the hosts it may go to, where it goes on a request, and the agents that may use it.",
+        auth: SIGNED,
+        params: [SECRET],
+        request: .Some(Body.Json(ty("fragment.proto.vault.PutSecret"))),
+        answer: Answer.Json(ty("fragment.proto.vault.Secret")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Conflict],
+    },
+    Route {
+        operation: "vault.lend",
+        method: Method.Put,
+        path: "/api/vault/{secret}/apps/{app}",
+        summary: "Lends a secret to an app of the signer's under the name its code fills, and changes nothing else of it: its value, hosts, place, agents and other apps stay as they are.",
+        auth: SIGNED,
+        params: [SECRET, APP],
+        request: .Some(Body.Json(ty("fragment.proto.vault.LendSecret"))),
+        answer: Answer.Json(ty("fragment.proto.vault.Secret")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.Conflict],
+    },
+    Route {
+        operation: "vault.remove",
+        method: Method.Delete,
+        path: "/api/vault/{secret}",
+        summary: "Removes a secret: its agents' next use of it is refused.",
+        auth: SIGNED,
+        params: [
+            SECRET,
+            Param {
+                name: "held",
+                at: ParamAt.Query,
+                required: false,
+                schema: ty("str"),
+                doc: "The secret as its remover last read it (`Secret::revision`): one that changed since is refused (409) and nothing is removed. None, it is removed whatever is held.",
+            },
+        ],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.vault.SecretRemoved")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.Conflict],
+    },
+    Route {
+        operation: "vault.ask",
+        method: Method.Post,
+        path: "/api/vault/asks",
+        summary: "An agent asks its person for a new secret: a card on their notices, with a masked field, that waits ten minutes.",
+        auth: SIGNED,
+        params: [],
+        request: .Some(Body.Json(ty("fragment.proto.vault.AskSecret"))),
+        answer: Answer.Json(ty("fragment.proto.vault.SecretAsk")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.Conflict, fragment.proto.ErrorCode.RateLimited],
+    },
+    Route {
+        operation: "vault.asked",
+        method: Method.Get,
+        path: "/api/vault/asks/{ask}",
+        summary: "How the signing agent's own ask stands: waiting, saved, declined or expired.",
+        auth: SIGNED,
+        params: [ASK],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.vault.SecretAsk")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound],
+    },
+    Route {
+        operation: "vault.answer",
+        method: Method.Post,
+        path: "/api/vault/asks/{ask}",
+        summary: "The person's answer to an ask, from the platform's own page: what they pasted, sealed in their Vault as a new secret for the agent toward the hosts asked; never one that replaces a secret they keep.",
+        auth: SIGNED,
+        params: [ASK],
+        request: .Some(Body.Json(ty("fragment.proto.vault.AnswerAsk"))),
+        answer: Answer.Json(ty("fragment.proto.vault.SecretAsk")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.InvalidRequest, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.Conflict],
+    },
+    Route {
+        operation: "vault.decline",
+        method: Method.Post,
+        path: "/api/vault/asks/{ask}/decline",
+        summary: "The person's Decline of an ask; again, it answers as the ask stands.",
+        auth: SIGNED,
+        params: [ASK],
+        request: .None,
+        answer: Answer.Json(ty("fragment.proto.vault.SecretAsk")),
+        errors: [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound],
+    },
+]
+
+// Shapes the cell writes as text rather than through a type (a frame
+// it sends as a constant, an ack built with `json!`), described here
+// for the schema alone, so the cell's Wasm stays as it is. One moves
+// beside the others in lib.rs once the cell writes it through the type
+// (measure the Wasm then).
+
+/// `{ok: true}`: the call did what it asked, and there is nothing more to
+/// say (a draft shown, say).
+@derive(Copy, Eq, std.Json, shape.Serde)
+pub struct Done {
+    pub ok: bool,
+}
+
+/// A frame of `GET /api/fragments/watch`, the socket that follows a
+/// signer's list. Frames name nothing: on `changed` the page reads its
+/// list, and what it is told (`GET /api/notices`), again with its own
+/// credential. The cell writes these as constant text
+/// (cell/src/principal.rs).
+///
+/// Open (`x-fragment-open`, docs/wire): a reader ignores a frame it does
+/// not know (the shell's list, the iOS app).
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(tag: "type", rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case", tag: "type")
+pub enum ListWatchFrame {
+    /// First, as the socket opens.
+    Hello,
+    /// Their list changed: a row added, gone, or changed.
+    Changed,
+    /// The invites waiting on their emails changed. Sent no more since
+    /// FIN-458 (an invite is a notice: `changed`); kept for the readers
+    /// that know it.
+    Invited,
+}
+

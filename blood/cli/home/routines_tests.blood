@@ -1,0 +1,98 @@
+namespace fragment.cli.home.routines
+
+/// 2026-11-09T12:00:00Z.
+priv const NOW: i64 = 1_794_225_600
+
+test "hermes cron in utc by day name" {
+    // UTC already, but its weekdays are Hermes' numbers: by name
+    assert to_utc("0 9 * * 1-5", 0) == .Some("0 9 * * mon-fri")
+    assert to_utc("30 8 * * 0", 0) == .Some("30 8 * * sun")
+    assert to_utc("30 8 * * 7", 0) == .Some("30 8 * * sun") // 7 is Sunday too
+    // New York in November is UTC-5: 9:00 → 14:00
+    assert to_utc("0 9 * * *", -300) == .Some("0 14 * * *")
+    // 21:00 in New York is 02:00 UTC the next day: the days move
+    assert to_utc("0 21 * * 1-5", -300) == .Some("0 2 * * tue-sat")
+    // Tokyo, UTC+9: 08:00 Monday is 23:00 Sunday
+    assert to_utc("0 8 * * mon", 540) == .Some("0 23 * * sun")
+    // a day of the month can't move across a date simply
+    assert to_utc("0 1 15 * *", 540) == .None
+    // India, UTC+5:30: a minute moves with it
+    assert to_utc("15 * * * *", 330) == .Some("45 * * * *")
+    // every hour of Tokyo's Mondays is Sunday 15:00 to Monday 14:00 UTC
+    assert to_utc("0 * * * mon", 540) == .None
+    assert to_utc("0 * 1 * *", -300) == .None
+    assert to_utc("0 * * * mon", 0) == .Some("0 * * * mon") // in UTC, as it was
+    assert to_utc("*/15 * * * *", 330) == .None
+    assert to_utc("0 9,13 * * *", 120) == .Some("0 7,11 * * *")
+    assert to_utc("0 */2 * * *", 60) == .None // a step of hours
+    for utc in ["0 9 * * mon-fri", "30 8 * * sun", "0 2 * * tue-sat", "0 23 * * sun", "45 * * * *", "0 7,11 * * *", "0 0 * * mon,wed", "0 9 * * sun,sat"] {
+        assert (try fragment.core.cron.Cron.parse(utc)).is_ok() // the platform reads {utc}
+    }
+    assert day_names(sorted.Set.of([1i64, 3])) == "mon,wed"
+    assert day_names(sorted.Set.of([0i64, 6])) == "sun,sat"
+    assert days_of("5-7") == .Some(sorted.Set.of([5i64, 6, 0])) // Friday to Sunday
+    assert days_of("*/2") == .None
+}
+
+test "each job its suggestion" {
+    let jobs = jobs_of(js.obj([
+        ("jobs", js.list([js.obj([
+            ("id", js.text("a")),
+            ("name", js.text("Morning")),
+            ("prompt", js.text("Brief me. Use fsite to post it.")),
+            ("schedule", js.obj([("kind", js.text("cron")), ("expr", js.text("0 8 * * 1-5"))])),
+        ]), js.obj([("id", js.text("b")), ("schedule", js.obj([("kind", js.text("interval")), ("minutes", js.of(5i64))]))]), js.obj([("id", js.text("c")), ("schedule", js.obj([("kind", js.text("interval")), ("minutes", js.of(30i64))]))]), js.obj([
+            ("id", js.text("d")),
+            ("enabled", js.yes(false)),
+            ("schedule", js.obj([("kind", js.text("cron")), ("expr", js.text("0 8 * * *"))])),
+        ]), js.obj([
+            ("id", js.text("e")),
+            ("no_agent", js.yes(true)),
+            ("script", js.text("check.sh")),
+            ("schedule", js.obj([("kind", js.text("cron")), ("expr", js.text("0 8 * * *"))])),
+        ]), js.obj([
+            ("id", js.text("f")),
+            ("schedule", js.obj([("kind", js.text("once")), ("run_at", js.text("2027-01-01T09:00:00"))])),
+        ]), js.obj([
+            ("id", js.text("g")),
+            ("schedule", js.obj([("kind", js.text("once")), ("run_at", js.text("2025-01-01T09:00:00Z"))])),
+        ]), js.obj([("id", js.text("h")), ("schedule", js.obj([("kind", js.text("cron")), ("expr", js.text("*/5 * * * *"))]))]), js.obj([("id", js.text("i")), ("schedule", js.obj([("kind", js.text("weird"))]))]), js.obj([
+            ("id", js.text("j")),
+            ("prompt", js.of(std.text.repeat("x", TEXT_MAX_BYTES + 1))),
+            ("schedule", js.obj([("kind", js.text("interval")), ("minutes", js.of(1440i64))])),
+        ])])),
+    ]))
+    let r = routines(jobs, .Some("America/New_York"), NOW, ["fsite"])
+    let got: Vec<(Option<str>, Suggestion, Option<str>)> = seq.map(r.jobs, { j => (j.id.clone(), j.suggestion, j.schedule_utc.clone()) })
+    assert got == [
+        (.Some("a"), Suggestion.Routine, .Some("0 13 * * mon-fri")),
+        (.Some("b"), Suggestion.TooFrequent, .None),
+        (.Some("c"), Suggestion.Routine, .Some("*/30 * * * *")),
+        (.Some("d"), Suggestion.Paused, .None),
+        (.Some("e"), Suggestion.NoAgent, .None),
+        (.Some("f"), Suggestion.OnceFuture, .None),
+        (.Some("g"), Suggestion.OncePast, .None),
+        (.Some("h"), Suggestion.TooFrequent, .None),
+        (.Some("i"), Suggestion.ConvertByHand, .None),
+        (.Some("j"), Suggestion.Routine, .Some("0 0 * * *")),
+    ]
+    assert (r.zone.clone(), r.dst, r.routines) == ("America/New_York", .Some(true), 3)
+    assert r.jobs[0].attention.len() == 1 // its prompt names the old platform
+    assert r.jobs[9].text_too_long && !r.jobs[0].text_too_long
+    assert (r.jobs[0].said is .Some(s) && s.contains("13:00 UTC")) // {:?}
+    assert routines(jobs, .Some("Mars/Olympus"), NOW, []).jobs[0].suggestion == Suggestion.ConvertByHand // an unknown zone
+    assert routines(jobs, .None, NOW, []).dst == .Some(false) // UTC by default
+    // a list keyed by id reads the same
+    assert js.at(jobs_of(js.obj([("x", js.obj([("schedule", js.obj([("kind", js.text("interval")), ("minutes", js.of(60i64))]))]))]))[0], "id") == js.of("x")
+}
+
+test "past the most an agent keeps" {
+    let jobs: Vec<std.json.Value> = []
+    for i in 0u64..fragment.proto.limits.RECORD_SCHEDULES_MAX + 3 {
+        jobs.push(js.obj([("id", js.text("$i")), ("schedule", js.obj([("kind", js.text("interval")), ("minutes", js.of(60i64))]))]))
+    }
+    let r = routines(jobs, .None, NOW, [])
+    assert r.routines == fragment.proto.limits.RECORD_SCHEDULES_MAX
+    assert r.jobs.filter({ j => j.suggestion == Suggestion.TooMany }).len() == 3
+    assert r.jobs[fragment.proto.limits.RECORD_SCHEDULES_MAX].suggestion == Suggestion.TooMany // the first listed are kept
+}

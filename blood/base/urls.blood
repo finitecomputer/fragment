@@ -1,0 +1,26 @@
+/// A url's query as pairs, read and added to: the `url` crate's
+/// `query_pairs` and `query_pairs_mut`.
+namespace forms
+
+/// `u.query_pairs()`: every pair of its query, in order.
+pub fn of_url(u: std.url.Url) -> Vec<(str, str)> {
+    match u.query {
+        .Some(q) => pairs(std.bytes.of_str(q)),
+        .None => [],
+    }
+}
+
+/// `u` with these pairs after the ones its query holds:
+/// `u.query_pairs_mut().append_pair(…)`. Its text (`href`).
+pub fn Form.onto(f: Form, u: std.url.Url) -> str {
+    let href = u.href()
+    let tail = match u.fragment { .Some(at) => "#$at", .None => "" }
+    let out = href[..href.len() - tail.len()].clone()
+    match u.query {
+        .None => out.push("?"),
+        .Some(q) => if !q.is_empty() && !f.text.is_empty() { out.push("&") },
+    }
+    out.push(f.text)
+    out.push(tail)
+    out
+}

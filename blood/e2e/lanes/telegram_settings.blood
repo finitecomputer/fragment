@@ -1,0 +1,698 @@
+/// The Telegram connector from Settings (FIN-393; Paul, 2026-11-07: the
+/// setup flow in Settings, "just try not to break telegram … for anyone who
+/// has it set up. at least make it easy to reconnect by going to
+/// settings"), from the computers lane (`telegram_checks`: its stub agent,
+/// Telegram's fake), in Chrome, each step's screenshot at 1280 and 390 wide
+/// in its scratch (`telegram-settings/`), for a person to see:
+/// - `after_a_release`: a connector set up as its page did before its setup
+///   moved (its owner's secrets, `connect`, `pair`, `confirm`, its door
+///   bound), its fragment then at an older release, is the current
+///   release's at its next request and relays, and answers, as before;
+///   Settings shows it its agent's (Open, Set up); its Set up opens its
+///   setup page in the dialog, connected and paired; a token pasted again
+///   there reconnects it, its pairing and its webhook's secret kept; Open
+///   is its chat, just a chat; and where the frame can't sign in (a browser
+///   that keeps no third-party cookie, as Safari 18.5–26.1), the dialog
+///   opens that setup page in a tab.
+/// - `says_so` (FIN-1294, B2), after it: its bot's token revoked, its
+///   agent's reply refused ends its run, which succeeds saying so, never
+///   held, and keeps it as its door's trouble; its triggers paused anyway
+///   (as an outage's held runs pause them), Settings says both under its
+///   agent's name, with Resume, light and dark; Resume resumes it; a
+///   connect with its token again mends its trouble, and it relays again.
+/// - `from_settings`: an agent with no Telegram chat, Set up makes one,
+///   bound as its door, and its setup in the dialog, step by step: the bot
+///   its owner's Vault holds for it (moved from finite.computer, FIN-463
+///   F11) offered and lent to it, the Vault keeping it (FIN-615, PR 12),
+///   connected, the pairing's link and code shown at once, its code (sent
+///   from a phone) answered, then No, then its link answered, the account
+///   that answered it confirmed, done; its row then Open; its owner's
+///   message from Telegram reaches the agent.
+/// - `none_offered_on_a_box`: on a self-hosted stack, Settings shows no
+///   messenger the deployment doesn't allow or can't run (FIN-1289).
+/// - `set_up_offered`: the chat lane's Claude Code agent, its row and its
+///   Set up alone (`chat::claude_install`): a door is any runtime's, and a
+///   relayed record is its owner's message before the bridge picks the
+///   agent's runtime (images/bridge/src/engine.rs `record`), so the rest of
+///   `from_settings` runs once, for the stub agent (FIN-452).
+///
+/// The setup page's calls are its own but for where Telegram is: the fake's
+/// address in place of api.telegram.org (its secrets' host, `connect`'s
+/// `api`), set in its frame's `fetch` before Connect (`to_fake`).
+namespace fragment.e2e.lanes.telegram_settings
+
+/// Its owner's Telegram account, as the fake's updates name it.
+priv const PAUL: i64 = 424_242
+/// The setup page's frame, as its URL names it.
+priv const SETUP: str = "setup.html"
+priv const WAIT: u64 = os.secs(30)
+/// The setup page's token step, and its offer of a bot its owner's Vault holds.
+priv const TOKEN_LINE: str = "Make a bot with @BotFather, then paste its token."
+priv const VAULT_LINE: str = "Your bot is ready to connect."
+
+/// Who and what the checks are of.
+pub struct Connector {
+    pub owner: fragment.nip98.Keys,
+    pub owner_id: str,
+    pub agent: str,
+    pub identity: str,
+    pub token: str,
+    pub wake: u64,
+}
+
+/// Telegram's delivery of `update` to `name`'s inbox, its webhook's secret in its header.
+priv fn deliver(api: fragment.e2e.api.Api, name: str, move update: std.json.Value, secret: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let url = "${api.base}/api/f/$name/inbox"
+    api.call(fragment.e2e.api.Call { method: "POST", url, body: .Some(std.bytes.of_str("${std.json.encode(update)}")), content_type: .Some("application/json"), extra: [("x-telegram-bot-api-secret-token", "$secret")], ..fragment.e2e.api.Call.default() })?
+}
+
+/// The run a delivery started, once it ends.
+priv fn ran(api: fragment.e2e.api.Api, c: Connector, name: str, r: fragment.e2e.api.Reply) -> std.json.Value needs { e2e.All } {
+    fragment.e2e.lanes.jobs.settle(api, c.owner, name, (js.nth(js.at(r.body, "runs"), 0).as_i64() ?? 0), ["succeeded", "held"], c.wake)
+}
+
+/// A message from its owner's account through `name`'s inbox: published
+/// there as theirs to the agent, through its door, and the agent's reply,
+/// with its words, sent back to Telegram.
+priv fn relays(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, c: Connector, tg: fragment.fakes.telegram.Telegram, name: str, update: i64, text: str, secret: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let run = ran(api, c, name, deliver(api, name, fragment.fakes.telegram.Telegram.message(update, PAUL, "Paul", text), secret)?)
+    let record = (fragment.e2e.lanes.jobs.records(api, c.owner, name, "chat").find({ r => js.at(js.at(r, "body"), "text") == js.of(text) }) ?? std.json.Value.Null)
+    let sent = s.eventually(c.wake, { => tg.sent().any({ m => js.at(m, "chat_id") == js.of(PAUL) && (js.at(m, "text").as_str() is .Some(t) && t.contains(text)) }) })
+    let answered = fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, c.owner, name, "chat"), c.identity).any({ r => (js.at(js.at(r, "body"), "text").as_str() is .Some(t) && t.contains(text)) })
+    let ok = js.at(js.at(run, "output"), "relayed") == js.yes(true) && js.at(js.at(record, "body"), "relayed") == js.obj([("via", js.text("telegram")), ("for", js.of(c.owner_id)), ("agent", js.of(c.agent))]) && sent && answered
+    js.obj([
+        ("ok", js.of(ok)),
+        ("run", js.of(run)),
+        ("record", js.of(record)),
+        ("sent", js.of(sent)),
+        ("answered", js.of(answered)),
+    ])
+}
+
+/// The connector's state, as its owner's call reads it.
+priv fn state(api: fragment.e2e.api.Api, c: Connector, name: str) -> std.json.Value needs { e2e.All } {
+    ((try api.op(c.owner, name, "state", "state", js.obj([]))).map({ move r => js.at(r.body, "result").clone() }).ok() ?? std.json.Value.Null)
+}
+
+/// `expr` in the setup page's frame, its own world (Null while it is not there).
+priv fn framed(mut b: fragment.e2e.browser.Browser, expr: str) -> std.json.Value needs { e2e.All } {
+    (b.eval_in_isolated_frame(SETUP, expr) ?? std.json.Value.Null)
+}
+
+/// What the setup page says now: its line and its buttons.
+priv const SAID: str = "({ line: document.querySelector('#setup > p')?.textContent ?? null, buttons: [...document.querySelectorAll('#setup button, #setup .setup-row a')].map((x) => x.textContent), tags: document.querySelectorAll('#setup .setup-tag').length })"
+
+/// The setup page in its frame says `line`, its tags above it.
+priv fn until_line(s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, line: str) -> bool needs { e2e.All } {
+    s.eventually(WAIT, { =>
+        let said = framed(mut b, SAID)
+        js.at(said, "line") == js.of(line) && js.at(said, "tags") == js.of(2i64)
+    })
+}
+
+/// Its button (or link) `text` pressed, in its frame.
+priv fn press(mut b: fragment.e2e.browser.Browser, text: str) -> bool needs { e2e.All } {
+    framed(mut b, "(() => { const x = [...document.querySelectorAll('#setup button')].find((x) => x.textContent === ${base.quoted(text)}); if (!x) return false; x.click(); return true; })()") == js.yes(true)
+}
+
+/// The setup page's `fetch`, in its frame's own world, sending to Telegram's
+/// fake (`url`) where it would send to api.telegram.org.
+priv fn to_fake(mut b: fragment.e2e.browser.Browser, url: str) -> bool needs { e2e.All } {
+    let patch = "(() => {\n          if (window.__toFake) return true;\n          const send = window.fetch.bind(window);\n          const body = (init, f) => { const b = JSON.parse(init.body); f(b); return { ...init, body: JSON.stringify(b) }; };\n          window.fetch = (u, init) => {\n            const at = String(u);\n            if (init?.body && /\\/__secrets\\//.test(at)) init = body(init, (b) => { b.hosts = [\"127.0.0.1\"]; });\n            if (init?.body && /\\/__op\\/connect$/.test(at)) init = body(init, (b) => { b.input.api = ${base.quoted(url)}; });\n            return send(u, init);\n          };\n          window.__toFake = true;\n          return true;\n        })()"
+    ((try b.eval_in_isolated_frame(SETUP, patch)) is .Ok(v) && js.of(v) == js.yes(true))
+}
+
+/// The bot's token pasted and Connect pressed, in its frame.
+priv fn paste(mut b: fragment.e2e.browser.Browser, token: str) -> bool needs { e2e.All } {
+    framed(mut b, "(() => { const i = document.querySelector('#setup input[type=password]'); if (!i) return false; i.value = ${base.quoted(token)}; i.dispatchEvent(new Event('input')); return true; })()") == js.yes(true) && press(mut b, "Connect")
+}
+
+priv fn shoot_center(focus: Option<str>, page: fragment.e2e.browser.Page, mut b: fragment.e2e.browser.Browser) needs { e2e.All } {
+    if focus is .Some(sel) {
+        let _ = (try b.eval(page, "(document.querySelector(${base.quoted(sel)})?.scrollIntoView({ block: 'center' }), true)"))
+    }
+}
+
+/// The page as it is, at 1280 wide and at a phone's 390 (`NN-<name>.png`),
+/// `focus` (a selector) in view at each.
+pub fn shoot(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, dir: str, name: str, focus: Option<str>) needs { e2e.All } fails { base.Oops } {
+    shoot_center(focus, page, mut b)
+    e2e.sleep(os.ms(400))
+    let _ = (try b.screenshot(page, paths.join(dir, "1280-$name.png")))
+    b.viewport(page, 390, 844, true)?
+    e2e.sleep(os.ms(500))
+    shoot_center(focus, page, mut b)
+    e2e.sleep(os.ms(300))
+    let _ = (try b.screenshot(page, paths.join(dir, "390-$name.png")))
+    b.viewport(page, 1280, 900, false)?
+    e2e.sleep(os.ms(300))
+    shoot_center(focus, page, mut b)
+
+}
+
+/// Settings' Telegram row of `agent`: whether its section and nav link
+/// show, its tags and its buttons; null while it is not drawn.
+priv fn row(agent: str) -> str {
+    "(() => { const s = document.getElementById('settings-telegram'); const go = s?.querySelector('[data-telegram-for=${base.quoted(agent)}]'); const line = go?.closest('.settings-line'); if (!s || s.hidden || !line || line.hidden) return null; return { buttons: [...line.querySelectorAll('button')].map((x) => x.textContent), open: line.querySelector('[data-telegram-open]')?.dataset.telegramOpen ?? null, tags: [...s.querySelectorAll('.connector-tag')].map((t) => t.textContent), nav: !document.querySelector('.settings-nav-link[data-section=\"settings-telegram\"]')?.hidden }; })()"
+}
+
+/// The shell's Settings, signed in as the connector's owner, its Telegram
+/// section in view once `agent`'s row is `want` (its buttons).
+priv fn settings(s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, api: fragment.e2e.api.Api, agent: str, want: [str]) -> (fragment.e2e.browser.Page, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let page = b.open("${api.base}/settings")?
+    b.viewport(page, 1280, 900, false)?
+    let seen = std.json.Value.Null
+    s.eventually(WAIT, { =>
+        seen = (b.eval(page, row(agent)) ?? std.json.Value.Null)
+        js.at(seen, "buttons") == js.all(want)
+    })
+    let _ = (try b.eval(page, "(document.getElementById('settings-telegram')?.scrollIntoView({ block: 'center' }), true)"))
+    (page, seen)
+}
+
+/// Its Set up pressed: the dialog open, its frame its setup page.
+priv fn set_up(s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, agent: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    b.eval(page, "(document.querySelector('#settings-telegram [data-telegram-for=${base.quoted(agent)}]')?.click(), true)")?
+    let seen = std.json.Value.Null
+    s.eventually(WAIT, { =>
+        seen = ((b
+            .eval(page, "(() => { const d = document.querySelector('dialog.connector-setup[open]'); return d && { title: d.querySelector('h2')?.textContent, agent: d.querySelector('.connector-setup-agent')?.textContent, fragment: d.querySelector('iframe')?.dataset.fragment ?? null, done: [...d.querySelectorAll('.rename-actions button')].map((x) => x.textContent) }; })()")) ?? std.json.Value.Null)
+        !seen.is_null()
+    })
+    seen
+}
+
+/// The checks of a connector set up as its page did before its setup moved
+/// to Settings (`name`, bound as `c.agent`'s door, `hook` its webhook's
+/// secret): see the module's.
+pub fn after_a_release(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, c: Connector, tg: fragment.fakes.telegram.Telegram, name: str, hook: str) needs { e2e.All } fails { base.Oops } {
+    // the platform deployed a release since: its next request installs it
+    let stale = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("blessed-stale"))])))?
+    if !(stale.status == 200 && js.at(stale.body, "stale") == js.yes(true)) { fail base.oops("at an older release: $stale") }
+    let relayed = relays(s, api, c, tg, name, 50, "after a release", hook)?
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(c.owner))?
+    let site = "fragment_site=${fragment.e2e.lanes.signin.site_cookie(api, session, name)?}"
+    let setup = api.page(name, SETUP, .Some(site))?
+    let release = (fragment.templates.blessed.release("telegram") ?? "")
+    let bound = api.signed(c.owner, "GET", "/api/f/$name/door", .None)?
+    s.ok(
+        "a Telegram connector set up as its page did before (its secrets, connect, pair, confirm, its door bound), a release later, serves that release's setup page, and its owner's message from Telegram reaches its agent through its door, the reply going back",
+        js.at(relayed, "ok") == js.yes(true) && setup.status == 200 && setup.header("etag").starts_with("\"b-$release") && js.at(bound.body, "bound") == js.obj([("door", js.text("telegram")), ("agent", js.of(c.agent))]),
+        js.obj([
+            ("relayed", js.of(relayed)),
+            ("setup", js.of(setup.status)),
+            ("etag", js.of(setup.header("etag"))),
+            ("release", js.of(release)),
+            ("bound", js.of(bound.body)),
+        ]),
+    )
+
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for Settings' Telegram (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let shots = s.dir("telegram-settings")?
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let (page, seen) = settings(s, mut b, api, c.agent, ["Open", "Set up"])?
+    s.ok(
+        "Settings shows it its agent's Telegram, a word each for what it is, with Open and Set up",
+        js.of(seen) == js.obj([
+            ("buttons", js.list([js.text("Open"), js.text("Set up")])),
+            ("open", js.of(name)),
+            ("tags", js.list([js.text("Experimental"), js.text("Less secure")])),
+            ("nav", js.yes(true)),
+        ]),
+        seen,
+    )
+    shoot(mut b, page, shots, "a1-settings-connected", .Some("#settings-telegram"))?
+    let dialog = set_up(s, mut b, page, c.agent)?
+    let connected = "Connected as @${fragment.fakes.telegram.BOT_USERNAME}, paired with Paul."
+    let shown = until_line(s, mut b, connected)
+    let said = framed(mut b, SAID)
+    s.ok(
+        "its Set up opens its setup page in Settings' dialog, titled, its agent named: connected and paired, with New token and Unpair",
+        js.at(dialog, "title") == js.text("Telegram") && js.at(dialog, "fragment") == js.of(name) && js.at(dialog, "done") == js.list([js.text("Done")]) && (js.at(dialog, "agent").as_str() is .Some(a) && !a.is_empty()) && shown && js.at(said, "buttons") == js.list([js.text("New token"), js.text("Unpair")]),
+        js.obj([("dialog", js.of(dialog)), ("said", js.of(said))]),
+    )
+    shoot(mut b, page, shots, "a2-dialog-connected", .None)?
+
+    // reconnecting: the token pasted again (the bot stopped, say)
+    let before = state(api, c, name)
+    let asks = press(mut b, "New token") && until_line(s, mut b, TOKEN_LINE)
+    shoot(mut b, page, shots, "a3-reconnect-token", .None)?
+    let pasted = to_fake(mut b, tg.url) && paste(mut b, c.token)
+    let back = until_line(s, mut b, connected)
+    let after = state(api, c, name)
+    let inbox = "${api.base}/api/f/$name/inbox"
+    s.ok(
+        "a token pasted there again reconnects it: Telegram's answer comes, its account stays paired, and its webhook is set again with the same secret",
+        asks && pasted && back && (js.array(js.at(after, "answered")) is .Some(a) && a.len() == js.array(js.at(before, "answered")).map_or(0, { move x => x.len() }) + 1 && (seq.last(a).and_then({ move v => v.as_str() }) is .Some(x) && x.len() == 32)) && js.at(js.at(after, "paired"), "name") == js.text("Paul") && tg.webhook() == .Some((inbox.clone(), "$hook")),
+        js.obj([("before", js.of(before)), ("after", js.of(after)), ("webhook", js.maybe_two(tg.webhook()))]),
+    )
+    shoot(mut b, page, shots, "a4-reconnected", .None)?
+    let relayed = relays(s, api, c, tg, name, 51, "after reconnecting", hook)?
+    s.ok("reconnected, its owner's message from Telegram still reaches its agent, and the reply goes back", js.at(relayed, "ok") == js.yes(true), relayed)
+
+    // Done, and Open: its chat, just a chat
+    b.eval(page, "([...document.querySelectorAll('dialog.connector-setup .rename-actions button')].find((x) => x.textContent === 'Done')?.click(), true)")?
+    let closed = b.until(page, "!document.querySelector('dialog.connector-setup')", WAIT)
+    b.eval(page, "(document.querySelector('#settings-telegram [data-telegram-open=${base.quoted(name)}]')?.click(), true)")?
+    let site_url = api.site_url(name, "")
+    let chat = std.json.Value.Null
+    s.eventually(WAIT, { =>
+        chat = (b
+            .eval_in_isolated_frame(site_url, "({ ready: document.getElementById('say')?.dataset.ready === '1', setup: !!document.querySelector('.telegram, .setup, .setup-tag, input[type=password]') })") ?? std.json.Value.Null)
+        js.at(chat, "ready") == js.yes(true)
+    })
+    let at = b.eval(page, "location.pathname")?
+    s.ok("Done closes it; Open is its chat, just a chat, no setup in it", closed && js.of(chat) == js.obj([("ready", js.yes(true)), ("setup", js.yes(false))]) && at != js.text("/settings"), js.obj([("chat", js.of(chat)), ("at", js.of(at))]))
+    shoot(mut b, page, shots, "a5-chat", .None)?
+    b.close(page)?
+
+    // where its frame can't sign in (Safari 18.5–26.1 keeps no cookie from
+    // it, partitioned or not), its page is refused and says so to the shell
+    // (auth.rs `refused`: frames.rs proves a browser that drops it gets
+    // that): the dialog says it can't sign in there, and opens that same
+    // setup page in a tab
+    let (page, _) = settings(s, mut b, api, c.agent, ["Open", "Set up"])?
+    set_up(s, mut b, page, c.agent)?
+    let shown = until_line(s, mut b, connected)
+    let refused = (b.eval_in_isolated_frame(SETUP, "(parent.postMessage({ fragment: 'signin-blocked', name: ${base.quoted(name)}, why: 'refused' }, ${base.quoted(api.base)}), true)") ?? std.json.Value.Null)
+    let note = "(() => { const n = document.querySelector('dialog.connector-setup .frame-note'); const a = n?.querySelector('a.allow'); return n && a ? { text: n.innerText.split('\\n')[0], href: a.getAttribute('href'), target: a.target, frame: getComputedStyle(document.querySelector('dialog.connector-setup iframe')).display } : null; })()"
+    let said = std.json.Value.Null
+    s.eventually(WAIT, { =>
+        said = (b.eval(page, note) ?? std.json.Value.Null)
+        !said.is_null()
+    })
+    s.ok(
+        "where its frame can't sign in (its page refused, as Safari 18.5–26.1 leaves it), the dialog says so in its place, and opens its setup page in a tab",
+        shown && refused == js.yes(true) && js.of(said) == js.obj([
+            ("text", js.text("Telegram can't sign in here")),
+            ("href", js.of("/auth/fragment?name=$name&return=%2Fsetup.html")),
+            ("target", js.text("_blank")),
+            ("frame", js.text("none")),
+        ]),
+        js.obj([("refused", js.of(refused)), ("said", js.of(said))]),
+    )
+    shoot(mut b, page, shots, "a6-dialog-cannot-sign-in", .None)?
+    b.close(page)?
+    says_so(mut s, api, c, tg, name, hook, mut b, shots)?
+}
+
+/// What Settings says under `agent`'s Telegram row: its door's health.
+priv fn health(agent: str) -> str {
+    "(() => { const line = document.querySelector('#settings-telegram [data-telegram-for=${base.quoted(agent)}]')?.closest('.settings-line'); return line ? [...line.querySelectorAll('.connector-health')].map((x) => x.textContent) : null; })()"
+}
+
+priv const REFUSED: str = "Telegram refused your bot's token: set it up again."
+
+priv const PAUSED: str = "Paused: nothing is relayed until you resume it."
+
+priv fn says_so_token(api: fragment.e2e.api.Api, c: Connector, name: str, value: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(c.owner, "PUT", "/api/f/$name/secrets/TELEGRAM_BOT_TOKEN", .Some(js.obj([("value", js.of(value)), ("hosts", js.list([js.text("127.0.0.1")]))])))?
+}
+
+priv fn says_so_mirrors(api: fragment.e2e.api.Api, c: Connector, name: str) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(c.owner, "GET", "/api/f/$name/runs?op=mirror&limit=50", .None)).map({ move r => r.body.clone() }).ok() ?? std.json.Value.Null)
+}
+
+priv fn says_so_held(runs: std.json.Value) -> u64 {
+    (js.at(js.at(runs, "counts"), "held").as_u64() ?? 0)
+}
+
+/// A door that stops working says so: see the module's.
+priv fn says_so(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, c: Connector, tg: fragment.fakes.telegram.Telegram, name: str, hook: str, mut b: fragment.e2e.browser.Browser, shots: str) needs { e2e.All } fails { base.Oops } {
+    let listed = says_so_mirrors(api, c, name)
+    let (before, since) = (says_so_held(listed), (js.at(js.nth(js.at(listed, "runs"), 0), "id").as_i64() ?? 0))
+    // BotFather's new token, say: the fake refuses any but its bot's (401)
+    if !(says_so_token(api, c, name, "7001000:revoked-in-botfather")?.status == 200) { fail base.oops("its token replaced") }
+    let text = "after its token was revoked"
+    let run = ran(api, c, name, deliver(api, name, fragment.fakes.telegram.Telegram.message(190, PAUL, "Paul", text), hook)?)
+    let refused = std.json.Value.Null
+    s.eventually(c.wake, { =>
+        refused = fragment.e2e.lanes.jobs.first_after(api, c.owner, name, "mirror", since, { r => js.at(js.at(r, "output"), "refused") == js.of(REFUSED) })
+        !refused.is_null()
+    })
+    let after = says_so_mirrors(api, c, name)
+    let trouble = js.at(state(api, c, name), "refused").clone()
+    s.ok(
+        "its bot's token revoked, its agent's reply that Telegram refuses (401) ends its run, which succeeds saying so, never held (five held would pause its triggers), and keeps it as its door's trouble",
+        js.at(js.at(run, "output"), "relayed") == js.yes(true) && js.at(refused, "status") == js.text("succeeded") && js.at(refused, "output") == js.obj([("sent", js.of(0i64)), ("why", js.text("refused")), ("refused", js.of(REFUSED))]) && says_so_held(after) == before && js.of(trouble) == js.text(REFUSED),
+        js.obj([
+            ("intake", js.of(run)),
+            ("mirror", js.of(refused)),
+            ("held", js.list([js.of(before), js.of(says_so_held(after))])),
+            ("refused", js.of(trouble)),
+        ]),
+    )
+
+    // its triggers paused anyway, as five held runs of an outage pause them
+    let paused = api.signed(c.owner, "POST", "/api/f/$name/pause", .Some(js.obj([("op", js.text("intake")), ("paused", js.yes(true))])))?
+    if !(paused.status == 200) { fail base.oops("intake paused: $paused") }
+    let (page, seen) = settings(s, mut b, api, c.agent, ["Resume", "Open", "Set up"])?
+    let said = b.eval(page, health(c.agent))?
+    s.ok(
+        "Settings says its door's trouble and its pause under its agent's name, in plain words, with Resume",
+        js.at(seen, "buttons") == js.list([js.text("Resume"), js.text("Open"), js.text("Set up")]) && js.of(said) == js.list([js.of(REFUSED), js.of(PAUSED)]),
+        js.obj([("row", js.of(seen)), ("said", js.of(said))]),
+    )
+    shoot(mut b, page, shots, "a7-door-says-so", .Some("#settings-telegram"))?
+    b.color_scheme(page, "dark")?
+    e2e.sleep(os.ms(500))
+    shoot(mut b, page, shots, "a8-door-says-so-dark", .Some("#settings-telegram"))?
+    b.color_scheme(page, "light")?
+
+    // Resume: its triggers start runs again, its trouble still said
+    b.eval(page, "(document.querySelector('#settings-telegram [data-telegram-resume=${base.quoted(name)}]')?.click(), true)")?
+    let now = std.json.Value.Null
+    let resumed = s.eventually(WAIT, { =>
+        now = js.obj([
+            ("row", js.of(js.at((b.eval(page, row(c.agent)) ?? std.json.Value.Null), "buttons"))),
+            ("said", js.of((b.eval(page, health(c.agent)) ?? std.json.Value.Null))),
+        ])
+        js.of(now) == js.obj([("row", js.list([js.text("Open"), js.text("Set up")])), ("said", js.list([js.of(REFUSED)]))])
+    })
+    let triggers = api.signed(c.owner, "GET", "/api/f/$name/triggers", .None)?
+    s.ok("its Resume resumes it: nothing of its paused, its trouble still said", resumed && js.at(triggers.body, "paused") == js.list([]), js.obj([("now", js.of(now)), ("paused", js.of(js.at(triggers.body, "paused")))]))
+    shoot(mut b, page, shots, "a9-resumed", .Some("#settings-telegram"))?
+    b.close(page)?
+
+    // its token again, and a connect: its trouble mended, relaying again
+    if !(says_so_token(api, c, name, c.token)?.status == 200) { fail base.oops("its token put back") }
+    let r = api.op(c.owner, name, "connect", "connect-after-revoke", js.obj([("platform", js.of(api.base)), ("api", js.of(tg.url))]))?
+    let mended = s.eventually(c.wake, { => js.at(state(api, c, name), "refused").is_null() })
+    let (page, seen) = settings(s, mut b, api, c.agent, ["Open", "Set up"])?
+    let said = b.eval(page, health(c.agent))?
+    b.close(page)?
+    let relayed = relays(s, api, c, tg, name, 191, "after its token was put right", hook)?
+    s.ok(
+        "a connect with its token again mends its door's trouble: Settings says nothing more of it, and its owner's message from Telegram reaches its agent, the reply going back",
+        r.status == 200 && mended && js.at(seen, "buttons") == js.list([js.text("Open"), js.text("Set up")]) && js.of(said) == js.list([]) && js.at(relayed, "ok") == js.yes(true),
+        js.obj([("connect", js.of(r.body)), ("row", js.of(seen)), ("said", js.of(said)), ("relayed", js.of(relayed))]),
+    )
+
+}
+
+// no Telegram chat of its at all (the lane's earlier one deleted), so
+// the sidebar shows what Set up makes, and only that
+priv fn first_set_up_telegrams(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) -> u64 needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/fragments", .None)).ok().and_then({ move r => js.array(js.at(r.body, "fragments")).map({ move l => l.filter({ f => js.at(f, "title") == js.text("Telegram") }).len() }) }) ?? u64.MAX)
+}
+
+/// An agent of `owner`'s with no Telegram chat, in Settings signed in as
+/// them: its row is Set up alone, and its Set up makes one Telegram chat,
+/// bound as its door, and opens its setup page in the dialog, asking for the
+/// bot's token. `who` names the agent in the first check; `shots`, where
+/// each step's screenshots go (none: none taken). Answers the page and the
+/// chat Set up made.
+priv fn first_set_up(mut s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, agent: str, who: str, shots: Option<str>, asks: str) -> (fragment.e2e.browser.Page, str) needs { e2e.All } fails { base.Oops } {
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(owner))?
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let (page, seen) = settings(s, mut b, api, agent, ["Set up"])?
+    let none = first_set_up_telegrams(api, owner)
+    s.ok("$who with no Telegram chat has Set up alone in Settings", js.at(seen, "buttons") == js.list([js.text("Set up")]) && js.at(seen, "open").is_null() && none == 0, js.obj([("row", js.of(seen)), ("telegram_chats", js.of(none))]))
+    if shots is .Some(shots) {
+        shoot(mut b, page, shots, "b1-settings-new", .Some("#settings-telegram"))?
+    }
+
+    // Set up: a connector made, bound as its door, its setup in the dialog
+    let dialog = set_up(s, mut b, page, agent)?
+    let name = "${(js.at(dialog, "fragment").as_str() ?? "")}"
+    let asks = until_line(s, mut b, asks)
+    let bound = api.signed(owner, "GET", "/api/f/$name/door", .None)?
+    let listed = (js.array(js.at(api.signed(owner, "GET", "/api/fragments", .None)?.body, "fragments")).and_then({ move l => l.find({ f => js.at(f, "name") == js.of(name) }) }) ?? std.json.Value.Null)
+    let one = first_set_up_telegrams(api, owner)
+    s.ok(
+        "its Set up makes one Telegram chat, bound as its agent's door, and opens its setup page in the dialog, asking for the bot",
+        !name.is_empty() && asks && js.at(bound.body, "bound") == js.obj([("door", js.text("telegram")), ("agent", js.of(agent))]) && js.at(listed, "title") == js.text("Telegram") && js.at(listed, "kind") == js.text("chat") && one == 1,
+        js.obj([
+            ("dialog", js.of(dialog)),
+            ("bound", js.of(bound.body)),
+            ("listed", js.of(listed)),
+            ("telegram_chats", js.of(one)),
+        ]),
+    )
+    if shots is .Some(shots) {
+        shoot(mut b, page, shots, "b2-token", .None)?
+    }
+    (page, name)
+}
+
+/// A Claude Code agent's Telegram, from Settings (FIN-393; Paul, 2026-11-07:
+/// "Telegram row for claude yes"): its row is shown (agent-runtimes.js
+/// `doors`), Set up alone, and its Set up works (`first_set_up`). The rest
+/// of the setup, and its owner's message from Telegram reaching the agent,
+/// is the same for every runtime: `from_settings`, for the stub agent.
+pub fn set_up_offered(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, agent: str) needs { e2e.All } fails { base.Oops } {
+    if s.on_celld() {
+        // Settings offers what the deployment allows and runs (FIN-1289),
+        // which on a self-hosted stack is no Telegram (`none_offered_on_a_box`)
+        s.skip("a Claude Code agent's Telegram set up from Settings (its chat made, bound as its door, its setup page asking for the bot)", "a self-hosted stack does not allow Telegram, whose webhook needs inbound internet: Settings doesn't offer it, and its door is refused (docs/self-host.md)")
+        return
+    }
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for Settings' Telegram (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let (page, _) = first_set_up(mut s, mut b, api, owner, agent, "a Claude Code agent", .None, TOKEN_LINE)?
+    b.close(page)?
+
+}
+
+/// On a self-hosted stack (celld), Settings offers only the messengers the
+/// deployment allows and runs (FIN-1289). A box that names none in its
+/// config allows SimpleX (and Slack with a public inbox, which this stack
+/// has not), and a box runs no doors, so SimpleX can't run either: its
+/// owner's own view names no messenger, and Settings draws no SimpleX,
+/// Telegram or Slack section for their agent, nor a nav link or Set up,
+/// though the agent's runtime takes doors. A run that runs doors (with the
+/// simplex-door section) offers SimpleX, and Telegram and Slack still not.
+/// Its screenshot goes in `telegram-settings/`.
+pub fn none_offered_on_a_box(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, agent: str) needs { e2e.All } fails { base.Oops } {
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for Settings' messengers (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let shots = s.dir("telegram-settings")?
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(owner))?
+    let me = fragment.e2e.lanes.shell.shell(api, session, "GET", "/api/identities/me", .None, [])?
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let page = b.open("${api.base}/settings")?
+    b.viewport(page, 1280, 900, false)?
+    // Settings drawn whole: its messengers' sections there (drawn once their
+    // doors are read), and the agent's card in Agents (its computer read)
+    let card = std.json.encode(".agent-setting[data-agent=${std.json.encode(agent)}]")
+    let drawn = b.until(page, "['settings-simplex', 'settings-telegram', 'settings-slack'].every((id) => document.getElementById(id)) && !!document.querySelector($card)", WAIT)
+    e2e.sleep(os.ms(1500))
+    let seen = b.eval(
+        page,
+        "Object.fromEntries(['simplex', 'telegram', 'slack'].map((m) => { const s = document.getElementById(`settings-$${m}`); const nav = document.querySelector(`.settings-nav-link[data-section=\"settings-$${m}\"]`); return [m, { shown: !!s && !s.hidden, nav: !!nav && !nav.hidden, setUp: !!s?.querySelector(`[data-$${m}-for]`) }]; }))",
+    )?
+    let none = js.obj([("shown", js.yes(false)), ("nav", js.yes(false)), ("setUp", js.yes(false))])
+    let doors = s.runs_doors()
+    let (offered, simplex) = if doors { (js.list([js.text("simplex")]), js.obj([("shown", js.yes(true)), ("nav", js.yes(true)), ("setUp", js.yes(true))])) } else { (js.list([]), none.clone()) }
+    s.ok(
+        if doors {
+            "a self-hosted stack's Settings offers only the messengers it allows and runs (FIN-1289): its owner's view names SimpleX alone (no Telegram or Slack in its policy), and Settings shows SimpleX's Set up for their agent, and no Telegram or Slack section or nav link"
+        } else {
+            "a self-hosted stack's Settings offers no messenger it can't run (FIN-1289): its owner's view names none (no Telegram or Slack in its policy, and no doors to run SimpleX), and Settings shows no SimpleX, Telegram or Slack section, nav link or Set up for their agent"
+        },
+        me.status == 200 && js.at(me.body, "messengers") == js.of(offered) && drawn && js.of(seen) == js.obj([("simplex", js.of(simplex)), ("telegram", js.of(none)), ("slack", js.of(none))]),
+        js.obj([
+            ("messengers", js.of(me.body.get_view("messengers"))),
+            ("doors", js.of(doors)),
+            ("drawn", js.of(drawn)),
+            ("seen", js.of(seen)),
+        ]),
+    )
+    shoot(mut b, page, shots, "c1-box-settings", .None)?
+    b.color_scheme(page, "dark")?
+    shoot(mut b, page, shots, "c1-box-settings-dark", .None)?
+    b.color_scheme(page, "light")?
+    b.close(page)?
+
+}
+
+// its bot moved to its owner's Vault from finite.computer (FIN-463 F11),
+// bound to this agent toward api.telegram.org; and another agent's,
+// which is not this agent's to offer
+priv fn from_settings_vault(api: fragment.e2e.api.Api, c: Connector, name: str, agent: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(c.owner, "PUT", "/api/vault/$name", .Some(js.obj([
+    ("value", js.of(c.token)),
+    ("hosts", js.list([js.text("api.telegram.org")])),
+    ("agents", js.list([js.of(agent)])),
+])))?
+}
+
+priv fn from_settings_vault_now(api: fragment.e2e.api.Api, c: Connector) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(c.owner, "GET", "/api/vault", .None)).map({ move r => js.at(r.body, "secrets").clone() }).ok() ?? std.json.Value.Null)
+}
+
+priv fn from_settings_names_of(v: std.json.Value) -> Vec<str> {
+    (js.array(v).map({ move l => seq.filter_map(l, { v => js.at(v, "name").as_str().map({ move x => "$x" }) }) }) ?? std.Default.default())
+}
+
+priv fn from_settings_lent_to(v: std.json.Value) -> std.json.Value {
+    (js.array(v).and_then({ move l => l.find({ s => js.at(s, "name") == js.text("telegram-moved") }) }).map({ move s => js.at(s, "apps").clone() }) ?? std.json.Value.Null)
+}
+
+priv fn from_settings_link_of(mut b: fragment.e2e.browser.Browser) -> str needs { e2e.All } {
+    "${((framed(mut b, "document.querySelector('#setup .setup-row a')?.href ?? ''")).as_str() ?? "")}"
+}
+
+/// The checks of an agent with no Telegram chat, set up from Settings: see
+/// the module's. Its screenshots go in `dir`, in the run's scratch.
+pub fn from_settings(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, c: Connector, tg: fragment.fakes.telegram.Telegram, dir: str) needs { e2e.All } fails { base.Oops } {
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for Settings' Telegram (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let shots = paths.join(s.scratch, dir)
+    files.create_dir_all(shots) catch { e => fail base.oops("$e") }
+    let (moved, others) = (from_settings_vault(api, c, "telegram-moved", c.agent)?, from_settings_vault(api, c, "telegram-other", "other--x7k2")?)
+    if !(moved.status == 200 && others.status == 200) { fail base.oops("its owner's Vault holds a bot: $moved $others") }
+    let (page, name) = first_set_up(mut s, mut b, api, c.owner, c.agent, "an agent", .Some(shots.clone()), VAULT_LINE)?
+    let src = b.eval(page, "document.querySelector('dialog.connector-setup iframe')?.src ?? ''")?
+    let said = framed(mut b, SAID)
+    s.ok(
+        "with a bot in its owner's Vault for this agent, its setup offers that bot first (that one, not another agent's), or another",
+        js.at(said, "buttons") == js.list([js.text("Use it"), js.text("Use another bot")]) && (src.as_str() is .Some(u) && u.contains("vault%3Dtelegram-moved")),
+        js.obj([("said", js.of(said)), ("src", js.of(src))]),
+    )
+    b.color_scheme(page, "dark")?
+    shoot(mut b, page, shots, "b2-vault-dark", .None)?
+    b.color_scheme(page, "light")?
+
+    // Use it, its lend's answer lost: Settings lent it (the page may not
+    // write a Vault: docs/secrets.md), and its answer reaches the page as a
+    // failure. The token stays in the Vault, bound to this chat as its
+    // TELEGRAM_BOT_TOKEN, the chat holds no token of its own, and the page
+    // knows only that it failed
+    let lose = r#"(() => { const lose = (e) => { if (e.data?.fragment !== "vault-lend" || !e.data.ok) return; e.stopImmediatePropagation(); removeEventListener("message", lose, true); dispatchEvent(new MessageEvent("message", { data: { ...e.data, ok: false, error: "Failed to fetch" }, origin: e.origin, source: e.source })); }; addEventListener("message", lose, true); return true; })()"#
+    let lost = to_fake(mut b, tg.url) && framed(mut b, lose) == js.yes(true) && press(mut b, "Use it")
+    let failed = until_line(s, mut b, "Failed to fetch")
+    let bound = js.list([js.obj([("app", js.of(name)), ("key", js.text("TELEGRAM_BOT_TOKEN"))])])
+    let held = from_settings_vault_now(api, c)
+    let kept = api.signed(c.owner, "GET", "/api/f/$name/secrets", .None)?
+    s.ok(
+        "a Use it whose lend's answer is lost says it failed, and still offers that bot: the token stays in the Vault, lent to this chat as its TELEGRAM_BOT_TOKEN, none of the chat's own, not connected",
+        lost && failed
+            && js.at(framed(mut b, SAID), "buttons") == js.list([js.text("Use it"), js.text("Use another bot")])
+            && from_settings_names_of(held) == ["telegram-moved", "telegram-other"]
+            && from_settings_lent_to(held) == bound
+            && !kept.text.contains("TELEGRAM_BOT_TOKEN")
+            && js.at(state(api, c, name), "bot").is_null()
+            && js.at(state(api, c, name), "held") == js.yes(true),
+        js.obj([
+            ("said", js.of(framed(mut b, SAID))),
+            ("vault", js.of(held)),
+            ("secrets", js.of(kept.body)),
+            ("state", js.of(state(api, c, name))),
+        ]),
+    )
+    // Settings lent it toward the Vault's own host (api.telegram.org),
+    // which no fetch of the page's goes through, so `to_fake` cannot point
+    // it at the fake Telegram as it does the page's own secrets: its owner
+    // sets it again here with no value, toward the fake's host and for this
+    // chat alone (an agent's computer would catch the fake's address)
+    let pointed = api.signed(c.owner, "PUT", "/api/vault/telegram-moved", .Some(js.obj([("hosts", js.list([js.text("127.0.0.1")])), ("agents", js.list([])), ("apps", js.of(bound))])))?
+    if !(pointed.status == 200) { fail base.oops("the lent token pointed at the fake Telegram: $pointed") }
+    // closed and opened again: Settings names no Vault secret now, and the
+    // chat's own word offers that bot; Use it goes on from the token kept
+    b.eval(page, "([...document.querySelectorAll('dialog.connector-setup .rename-actions button')].find((x) => x.textContent === 'Done')?.click(), true)")?
+    b.until(page, "!document.querySelector('dialog.connector-setup')", WAIT)
+    set_up(s, mut b, page, c.agent)?
+    let again = until_line(s, mut b, VAULT_LINE)
+    let src = b.eval(page, "document.querySelector('dialog.connector-setup iframe')?.src ?? ''")?
+    shoot(mut b, page, shots, "b2-vault-again", .None)?
+    s.ok("opened again, it offers that bot from the chat's own word (no Vault secret named)", again && (src.as_str() is .Some(u) && !u.contains("vault")), src)
+    let used = to_fake(mut b, tg.url) && press(mut b, "Use it")
+    let connected = until_line(s, mut b, "Connected as @${fragment.fakes.telegram.BOT_USERNAME}.")
+    let said = framed(mut b, SAID)
+    let inbox = "${api.base}/api/f/$name/inbox"
+    let webhook = tg.webhook()
+    let secret = if webhook is .Some((url, secret)) && url == inbox { secret.clone() } else { "" }
+    let left = from_settings_vault_now(api, c)
+    let kept = api.signed(c.owner, "GET", "/api/f/$name/secrets", .None)?
+    s.ok(
+        "Use it then connects the bot lent to this chat (in the Vault still, none of the chat's own): its webhook is this chat's inbox, with a secret of the page's making",
+        used && connected && js.at(said, "buttons") == js.list([js.text("Pair your Telegram"), js.text("New token")]) && secret.len() == 64 && from_settings_names_of(left) == ["telegram-moved", "telegram-other"] && from_settings_lent_to(left) == bound && !kept.text.contains("TELEGRAM_BOT_TOKEN") && kept.text.contains("TELEGRAM_WEBHOOK_SECRET"),
+        js.obj([("said", js.of(said)), ("webhook", js.maybe_two(webhook)), ("vault", js.of(left)), ("secrets", js.of(kept.body))]),
+    )
+    shoot(mut b, page, shots, "b3-connected", .None)?
+
+    // pairing (FIN-1286): both ways to answer it at once, its link for a
+    // phone and its code for a computer
+    let pairing_line = "Open @${fragment.fakes.telegram.BOT_USERNAME} in Telegram, or send it this code:"
+    let linked = press(mut b, "Pair your Telegram") && until_line(s, mut b, pairing_line)
+    let link = from_settings_link_of(mut b)
+    let shown = "${((framed(mut b, "document.querySelector('#setup .setup-row .setup-code')?.textContent ?? ''")).as_str() ?? "")}"
+    let code = "${(js.at(js.at(state(api, c, name), "pairing"), "code").as_str() ?? "")}"
+    s.ok(
+        "Pair shows both ways to answer it: its link, which opens the bot in Telegram, and its six-digit code, in two groups of three",
+        linked && link.starts_with("https://t.me/${fragment.fakes.telegram.BOT_USERNAME}?start=") && code.len() == 6 && shown == "${(e2e.reach_text(code, 0, .Some(3)) ?? "")} ${(e2e.reach_text(code, 3, .None) ?? "")}",
+        js.obj([("link", js.of(link)), ("shown", js.of(shown)), ("said", js.of(framed(mut b, SAID)))]),
+    )
+    shoot(mut b, page, shots, "b4-pair-link", .None)?
+    b.color_scheme(page, "dark")?
+    shoot(mut b, page, shots, "b4-pair-link-dark", .None)?
+    b.color_scheme(page, "light")?
+
+    // on a computer, its Telegram on its owner's phone: a mistyped code is
+    // told so there, then its code, typed as the page shows it, is answered
+    // here with the same question; No leaves nothing paired
+    let wrong = if code == "000000" { "111111" } else { "000000" }
+    let missed = ran(api, c, name, deliver(api, name, fragment.fakes.telegram.Telegram.message(57, PAUL, "Paul", wrong), secret)?)
+    let told_wrong = tg.sent().any({ m => js.at(m, "chat_id") == js.of(PAUL) && js.at(m, "text") == js.text("That code didn't match. Check it on the page where you started, and send it again.") })
+    let coded = ran(api, c, name, deliver(api, name, fragment.fakes.telegram.Telegram.message(58, PAUL, "Paul", shown), secret)?)
+    let asked = until_line(s, mut b, "Is Paul your Telegram?")
+    s.ok(
+        "a mistyped code is told so in Telegram; the account that sends its code is shown there for its owner to confirm",
+        js.at(js.at(missed, "output"), "why") == js.text("wrong") && told_wrong && js.at(js.at(coded, "output"), "proposed") == js.yes(true) && asked && js.at(framed(mut b, SAID), "buttons") == js.list([js.text("Yes, it's me"), js.text("No")]),
+        js.obj([("missed", js.of(missed)), ("coded", js.of(coded)), ("sent", js.of(tg.sent()))]),
+    )
+    shoot(mut b, page, shots, "b5-code-confirm", .None)?
+    let refused = press(mut b, "No") && until_line(s, mut b, "Connected as @${fragment.fakes.telegram.BOT_USERNAME}.")
+    let after = state(api, c, name)
+    s.ok(
+        "No leaves nothing paired, and Pair your Telegram is offered again",
+        refused && js.at(after, "paired").is_null() && js.at(after, "pairing").is_null() && js.at(framed(mut b, SAID), "buttons") == js.list([js.text("Pair your Telegram"), js.text("New token")]),
+        js.obj([("state", js.of(after)), ("said", js.of(framed(mut b, SAID)))]),
+    )
+
+    // on a phone: its link, answered with Start, confirmed
+    let linked = press(mut b, "Pair your Telegram") && until_line(s, mut b, pairing_line)
+    let link = from_settings_link_of(mut b)
+    s.ok("Pair again makes a new link", linked && link.starts_with("https://t.me/${fragment.fakes.telegram.BOT_USERNAME}?start="), link)
+    let nonce = "${base.last_part(link, "start=")}"
+    let answered = ran(api, c, name, deliver(api, name, fragment.fakes.telegram.Telegram.message(60, PAUL, "Paul", "/start $nonce"), secret)?)
+    let asked = until_line(s, mut b, "Is Paul your Telegram?")
+    s.ok("the account that answers its link is shown there for its owner to confirm", js.at(js.at(answered, "output"), "proposed") == js.yes(true) && asked && js.at(framed(mut b, SAID), "buttons") == js.list([js.text("Yes, it's me"), js.text("No")]), answered)
+    shoot(mut b, page, shots, "b5-confirm", .None)?
+    let done = press(mut b, "Yes, it's me") && until_line(s, mut b, "Connected as @${fragment.fakes.telegram.BOT_USERNAME}, paired with Paul.")
+    s.ok("confirmed, it says the bot and the account, with New token and Unpair", done && js.at(framed(mut b, SAID), "buttons") == js.list([js.text("New token"), js.text("Unpair")]) && js.at(js.at(state(api, c, name), "paired"), "name") == js.text("Paul"), framed(mut b, SAID))
+    shoot(mut b, page, shots, "b6-done", .None)?
+    // and in dark, as the shell is
+    b.color_scheme(page, "dark")?
+    shoot(mut b, page, shots, "b6-done-dark", .None)?
+    b.color_scheme(page, "light")?
+
+    // Done: its row Open and Set up; and its owner's word from Telegram reaches the agent
+    b.eval(page, "([...document.querySelectorAll('dialog.connector-setup .rename-actions button')].find((x) => x.textContent === 'Done')?.click(), true)")?
+    let seen = std.json.Value.Null
+    let opens = s.eventually(WAIT, { =>
+        seen = (b.eval(page, row(c.agent)) ?? std.json.Value.Null)
+        js.at(seen, "buttons") == js.list([js.text("Open"), js.text("Set up")]) && js.at(seen, "open") == js.of(name)
+    })
+    let closed = b.until(page, "!document.querySelector('dialog.connector-setup')", WAIT)
+    s.ok("Done closes it, and its agent's row is Open and Set up", opens && closed, seen)
+    shoot(mut b, page, shots, "b7-settings-done", .Some("#settings-telegram"))?
+    let relayed = relays(s, api, c, tg, name, 61, "set up from settings", secret)?
+    s.ok("its owner's message from Telegram reaches its agent through the chat Settings made, and the reply goes back", js.at(relayed, "ok") == js.yes(true), relayed)
+    b.close(page)?
+
+}

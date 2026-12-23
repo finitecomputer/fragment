@@ -1,0 +1,552 @@
+/// Version-stamped JSON scorecards, strict matched-case comparison, and provenance guards.
+namespace fragment.bench_memory.report
+
+@derive(std.Json)
+pub struct GitVersion {
+    pub git_commit: str,
+    pub git_branch: str,
+    pub git_dirty: bool,
+}
+
+/// What `git` says to `args` in `dir`, trimmed; none if it fails.
+priv fn git(dir: str, args: [str]) -> Option<str> needs { os.All } {
+    let o = (try proc.Command.new("git").current_dir(dir).args(args).output()).ok()?
+    if o.status.success() { .Some(base.trim(std.text.from_utf8_lossy(o.stdout))) } else { .None }
+}
+
+pub fn GitVersion.detect(dir: str) -> GitVersion needs { os.All } {
+    let git_commit = git(dir, ["rev-parse", "HEAD"]) ?? "unknown"
+    let git_branch = git(dir, ["rev-parse", "--abbrev-ref", "HEAD"]) ?? "unknown"
+    let git_dirty = !(git(dir, ["status", "--porcelain"]) ?? "").is_empty()
+    GitVersion { git_commit, git_branch, git_dirty }
+}
+
+@derive(std.Json, Eq)
+pub struct GraderInfo {
+    pub mode: str,
+    /// SHA-256 fingerprint of the compiled grader implementation (`grade.rs` + `fixture.rs`),
+    /// preventing `--resume` or `compare` from silently mixing grades across grader revisions.
+    @std.Json(omit_empty: true)
+    pub impl_fingerprint: Option<str>,
+    @std.Json(omit_empty: true)
+    pub judge_url: Option<str>,
+    @std.Json(omit_empty: true)
+    pub judge_model: Option<str>,
+}
+
+/// Header stamped as line 1 of `<out>.jsonl` so `--resume` verifies full provenance strictly.
+@derive(std.Json)
+pub struct StreamHeader {
+    pub kind: str,
+    /// Unique identity generated once per brand-new evaluation run and persisted before any
+    /// case dispatches, so independent runs against the same seed produce distinct turn
+    /// dispatch IDs while `--resume` reuses the exact persisted identity.
+    @std.Json(omit_empty: true)
+    pub run_id: Option<str>,
+    pub seed_id: str,
+    pub world_hash: str,
+    pub cases_hash: str,
+    pub grader: GraderInfo,
+    pub order_seed: Option<u64>,
+    pub trials: u64,
+    pub selected_cases: Vec<str>,
+}
+
+/// Marker line appended to `<out>.jsonl` when run-level Brain pin drift is detected
+/// (e.g. before the first turn or after the final turn) so `--resume` never clears `world_drifted`.
+@derive(std.Json)
+pub struct DriftMarker {
+    pub kind: str,
+    pub world_drifted: bool,
+}
+
+/// Pre-dispatch intent appended to `<out>.jsonl` BEFORE posting a chat or routine turn
+/// to the server, so `--resume` after an interruption reconciles the exact already-sent
+/// request (same target chat, channel, and stable `msg_id`) instead of re-submitting a
+/// duplicate turn with a new timestamped message ID.
+pub struct DispatchIntent {
+    pub kind: str,
+    pub id: str,
+    pub trial: u64,
+    pub target_chat: str,
+    pub target_fragment: str,
+    pub target_channel: str,
+    pub msg_id: str,
+    pub trigger: str,
+    pub dispatched_text: str,
+    pub target_cursor_start: i64,
+    pub work_cursor_start: i64,
+    pub chat_cursor_start: i64,
+    pub ledger_before: Option<(i64, i64)>,
+    pub pre_turn_pins: sorted.Map<str, str>,
+    pub pre_turn_writes: sorted.Map<str, u64>,
+    pub pre_turn_commit_pins: sorted.Map<str, str>,
+    pub pre_pin_mismatch: bool,
+    pub retried_after_later_mutation: bool,
+}
+
+impl std.Json for DispatchIntent {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("kind", x.kind)
+        o.field("id", x.id)
+        o.field("trial", x.trial)
+        o.field("target_chat", x.target_chat)
+        o.field("target_fragment", x.target_fragment)
+        o.field("target_channel", x.target_channel)
+        o.field("msg_id", x.msg_id)
+        o.field("trigger", x.trigger)
+        o.field("dispatched_text", x.dispatched_text)
+        o.field("target_cursor_start", x.target_cursor_start)
+        o.field("work_cursor_start", x.work_cursor_start)
+        o.field("chat_cursor_start", x.chat_cursor_start)
+        o.field_if(x.ledger_before.is_some(), "ledger_before", js.maybe_two(x.ledger_before))
+        o.field_if(!x.pre_turn_pins.is_empty(), "pre_turn_pins", x.pre_turn_pins)
+        o.field_if(!x.pre_turn_writes.is_empty(), "pre_turn_writes", x.pre_turn_writes)
+        o.field_if(!x.pre_turn_commit_pins.is_empty(), "pre_turn_commit_pins", x.pre_turn_commit_pins)
+        o.field("pre_pin_mismatch", x.pre_pin_mismatch)
+        o.field("retried_after_later_mutation", x.retried_after_later_mutation)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        DispatchIntent.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = DispatchIntent {
+            kind: f.need("kind")?,
+            id: f.need("id")?,
+            trial: f.need("trial")?,
+            target_chat: f.need("target_chat")?,
+            target_fragment: f.need("target_fragment")?,
+            target_channel: f.need("target_channel")?,
+            msg_id: f.need("msg_id")?,
+            trigger: f.need("trigger")?,
+            dispatched_text: f.need("dispatched_text")?,
+            target_cursor_start: f.need("target_cursor_start")?,
+            work_cursor_start: f.need("work_cursor_start")?,
+            chat_cursor_start: f.need("chat_cursor_start")?,
+            ledger_before: js.read_maybe_two(f.or("ledger_before", std.json.Value.Null)?)?,
+            pre_turn_pins: f.or("pre_turn_pins", std.Default.default())?,
+            pre_turn_writes: f.or("pre_turn_writes", std.Default.default())?,
+            pre_turn_commit_pins: f.or("pre_turn_commit_pins", std.Default.default())?,
+            pre_pin_mismatch: f.or("pre_pin_mismatch", std.Default.default())?,
+            retried_after_later_mutation: f.or("retried_after_later_mutation", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("DispatchIntent")
+    }
+}
+
+/// Concise per-step tool invocation metadata captured from `turn.step` records
+/// so trace analysis can distinguish `fragment search` / `fragment write` / `fragment sync`
+/// from raw `grep` or off-platform web calls.
+@derive(std.Json)
+pub struct ToolTraceEntry {
+    pub tool: str,
+    @std.Json(omit_empty: true)
+    pub category: Option<str>,
+    @std.Json(omit_empty: true)
+    pub ok: Option<bool>,
+    @std.Json(omit_empty: true)
+    pub args_preview: Option<str>,
+}
+
+pub struct CaseRunResult {
+    pub id: str,
+    pub trial: u64,
+    pub bucket: str,
+    pub tracks: Vec<str>,
+    pub chat: str,
+    pub trigger: str,
+    pub prompt: str,
+    pub answer: str,
+    pub visible_reply_count: u64,
+    /// `scored` (normal turn), `infra_error`, `timeout`, `blocked` (sequence predecessor failed), or `not_applicable`.
+    pub status: str,
+    pub grade: fragment.bench_memory.grade.GradeResult,
+    pub tool_steps: u64,
+    pub tools: Vec<str>,
+    pub tool_trace: Vec<ToolTraceEntry>,
+    pub state_checks: Vec<fragment.bench_memory.fixture.StateCheckOutcome>,
+    pub wall_latency_ms: u64,
+    pub turn_latency_ms: Option<u64>,
+    pub cost_micros: Option<i64>,
+    pub agent_cost_micros: Option<i64>,
+    pub outcome: str,
+    pub infra_error: Option<str>,
+    /// True if accessible Brain `main` pins did not match expected pins
+    /// immediately before or after this case turn (preserved across `--resume`).
+    pub world_drifted_at_turn: bool,
+    /// Exact text dispatched to the agent (`routine_text` for routine triggers, `prompt` for chat)
+    /// so offline `regrade` detects edits to dispatched instructions, not only descriptive prompts.
+    pub dispatched_text: Option<str>,
+    /// SHA-256 hash of `case.pre_turn_commits` when non-empty, verified by offline `regrade`.
+    pub pre_turn_commits_hash: Option<str>,
+    /// Pre-turn accessible Brain pins captured immediately before dispatching this turn (kept when
+    /// `state_check_pending` is true so `--resume` can re-observe state without re-running the turn).
+    pub pre_turn_pins: sorted.Map<str, str>,
+    /// Pre-turn Brain `index_status.writes` counters captured before dispatching this turn (kept
+    /// when `state_check_pending` is true so resumed `wait_brain_indexed` checks stay fresh).
+    pub pre_turn_writes: sorted.Map<str, u64>,
+    /// Post-turn accessible Brain pins observed immediately after this turn finished (kept when
+    /// `state_check_pending` is true so `--resume` refuses to re-observe if later mutations moved HEAD).
+    pub observed_post_turn_pins: sorted.Map<str, str>,
+    /// True when the agent turn finished cleanly but remote state observation errored transiently
+    /// (allowing `--resume` to re-run `evaluate_state_checks` on the saved answer + `pre_turn_pins`).
+    pub state_check_pending: bool,
+    /// True when a non-scored row (e.g. a `state_check_pending` row invalidated by later mutations
+    /// or missing post-turn HEAD pin evidence) is permanently resolved and MUST NOT be re-dispatched
+    /// on subsequent `--resume` invocations.
+    pub terminal: bool,
+    /// Original row status preserved when offline `regrade` gates a dependent step to `blocked`,
+    /// so a later regrade restoring the prerequisite only re-scores rows that were originally `scored`
+    /// (never turning a `timeout` or `infra_error` row into a false PASS!).
+    pub pre_block_status: Option<str>,
+    /// Original `grade.reasons` preserved alongside `pre_block_status` so unblocking a non-scored
+    /// row (`timeout`/`infra_error`) restores its original failure reasons verbatim.
+    pub pre_block_reasons: Option<Vec<str>>,
+    /// True when this sidecar record is a re-grade or pending-state-check resolution update rather
+    /// than a new physical turn dispatch (so sidecar reload does NOT replay historical pins or add
+    /// duplicate dispatch entries).
+    pub is_regrade_update: bool,
+    /// True when this attempt physically dispatched a turn to the agent (scored, timeout, or turn error).
+    pub dispatched: bool,
+    /// Authorized post-turn Brain `main` pin updates (from `pre_turn_commits` and `allowed_writes`)
+    /// so `--resume` replays expected pins accurately without flagging false drift.
+    pub post_turn_pins: sorted.Map<str, str>,
+}
+
+impl std.Json for CaseRunResult {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("trial", x.trial)
+        o.field("bucket", x.bucket)
+        o.field("tracks", x.tracks)
+        o.field("chat", x.chat)
+        o.field("trigger", x.trigger)
+        o.field("prompt", x.prompt)
+        o.field("answer", x.answer)
+        o.field("visible_reply_count", x.visible_reply_count)
+        o.field("status", x.status)
+        o.field("grade", x.grade)
+        o.field("tool_steps", x.tool_steps)
+        o.field("tools", x.tools)
+        o.field_if(!x.tool_trace.is_empty(), "tool_trace", x.tool_trace)
+        o.field_if(!x.state_checks.is_empty(), "state_checks", x.state_checks)
+        o.field("wall_latency_ms", x.wall_latency_ms)
+        o.field_if(x.turn_latency_ms.is_some(), "turn_latency_ms", x.turn_latency_ms)
+        o.field_if(x.cost_micros.is_some(), "cost_micros", x.cost_micros)
+        o.field_if(x.agent_cost_micros.is_some(), "agent_cost_micros", x.agent_cost_micros)
+        o.field("outcome", x.outcome)
+        o.field_if(x.infra_error.is_some(), "infra_error", x.infra_error)
+        o.field("world_drifted_at_turn", x.world_drifted_at_turn)
+        o.field_if(x.dispatched_text.is_some(), "dispatched_text", x.dispatched_text)
+        o.field_if(x.pre_turn_commits_hash.is_some(), "pre_turn_commits_hash", x.pre_turn_commits_hash)
+        o.field_if(!x.pre_turn_pins.is_empty(), "pre_turn_pins", x.pre_turn_pins)
+        o.field_if(!x.pre_turn_writes.is_empty(), "pre_turn_writes", x.pre_turn_writes)
+        o.field_if(!x.observed_post_turn_pins.is_empty(), "observed_post_turn_pins", x.observed_post_turn_pins)
+        o.field_if(x.state_check_pending, "state_check_pending", x.state_check_pending)
+        o.field_if(x.terminal, "terminal", x.terminal)
+        o.field_if(x.pre_block_status.is_some(), "pre_block_status", x.pre_block_status)
+        o.field_if(x.pre_block_reasons.is_some(), "pre_block_reasons", x.pre_block_reasons)
+        o.field_if(x.is_regrade_update, "is_regrade_update", x.is_regrade_update)
+        o.field_if(x.dispatched, "dispatched", x.dispatched)
+        o.field_if(!x.post_turn_pins.is_empty(), "post_turn_pins", x.post_turn_pins)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        CaseRunResult.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = CaseRunResult {
+            id: f.need("id")?,
+            trial: f.need("trial")?,
+            bucket: f.need("bucket")?,
+            tracks: f.need("tracks")?,
+            chat: f.need("chat")?,
+            trigger: f.need("trigger")?,
+            prompt: f.need("prompt")?,
+            answer: f.need("answer")?,
+            visible_reply_count: f.or("visible_reply_count", std.Default.default())?,
+            status: f.need("status")?,
+            grade: f.need("grade")?,
+            tool_steps: f.need("tool_steps")?,
+            tools: f.need("tools")?,
+            tool_trace: f.or("tool_trace", std.Default.default())?,
+            state_checks: f.or("state_checks", std.Default.default())?,
+            wall_latency_ms: f.need("wall_latency_ms")?,
+            turn_latency_ms: f.or("turn_latency_ms", .None)?,
+            cost_micros: f.or("cost_micros", .None)?,
+            agent_cost_micros: f.or("agent_cost_micros", .None)?,
+            outcome: f.need("outcome")?,
+            infra_error: f.or("infra_error", .None)?,
+            world_drifted_at_turn: f.or("world_drifted_at_turn", std.Default.default())?,
+            dispatched_text: f.or("dispatched_text", std.Default.default())?,
+            pre_turn_commits_hash: f.or("pre_turn_commits_hash", std.Default.default())?,
+            pre_turn_pins: f.or("pre_turn_pins", std.Default.default())?,
+            pre_turn_writes: f.or("pre_turn_writes", std.Default.default())?,
+            observed_post_turn_pins: f.or("observed_post_turn_pins", std.Default.default())?,
+            state_check_pending: f.or("state_check_pending", std.Default.default())?,
+            terminal: f.or("terminal", std.Default.default())?,
+            pre_block_status: f.or("pre_block_status", std.Default.default())?,
+            pre_block_reasons: f.or("pre_block_reasons", std.Default.default())?,
+            is_regrade_update: f.or("is_regrade_update", std.Default.default())?,
+            dispatched: f.or("dispatched", std.Default.default())?,
+            post_turn_pins: f.or("post_turn_pins", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("CaseRunResult")
+    }
+}
+
+@derive(std.Json, Default)
+pub struct GroupSummary {
+    pub total: u64,
+    pub applicable: u64,
+    pub scored: u64,
+    @std.Json(default: true)
+    pub provisional_scored: u64,
+    pub infra_errors: u64,
+    pub timeouts: u64,
+    @std.Json(default: true)
+    pub blocked: u64,
+    pub not_applicable: u64,
+    pub passed: u64,
+    /// End-to-end pass rate (`passed / applicable`) — counts timeouts & infra errors as failures so regressions never hide!
+    pub end_to_end_pass_rate: f64,
+    /// Scored-only pass rate (`passed / scored`).
+    pub scored_pass_rate: f64,
+    pub avg_tool_steps: f64,
+    pub p50_latency_ms: u64,
+    pub p95_latency_ms: u64,
+    pub total_cost_micros: Option<i64>,
+}
+
+@derive(std.Json)
+pub struct EvalReport {
+    pub schema_version: u32,
+    pub timestamp_utc: str,
+    pub seed_id: str,
+    pub harness_version: GitVersion,
+    pub stack_version: GitVersion,
+    pub fixture_name: str,
+    pub as_of_date: str,
+    pub world_hash: str,
+    pub cases_hash: str,
+    pub scale: u8,
+    pub noise_seed: u64,
+    @std.Json(omit_empty: true)
+    pub ablate: Option<str>,
+    pub principal_mode: str,
+    pub target_url: str,
+    pub computer_image: str,
+    @std.Json(default: true)
+    pub computer_models: sorted.Map<str, str>,
+    pub configured_runtime: str,
+    pub configured_tier: str,
+    pub model_label: str,
+    pub seed_mode: str,
+    pub grader: GraderInfo,
+    pub trials: u64,
+    pub order_seed: Option<u64>,
+    /// Observed chronological dispatch order (`"<case_id>#t<trial>"`) across initial run and any
+    /// `--resume` retries. Empty on legacy pre-v3 reports (which serialized `cases` sorted by key).
+    @std.Json(omit_empty: true)
+    pub execution_order: Vec<str>,
+    pub partial: bool,
+    pub world_drifted: bool,
+    pub tool_histogram: sorted.Map<str, u64>,
+    pub overall: GroupSummary,
+    pub by_bucket: sorted.Map<str, GroupSummary>,
+    pub by_ticket: sorted.Map<str, GroupSummary>,
+    pub cases: Vec<CaseRunResult>,
+}
+
+pub fn EvalReport.summarize(cases: [CaseRunResult]) -> (GroupSummary, sorted.Map<str, GroupSummary>, sorted.Map<str, GroupSummary>, sorted.Map<str, u64>) {
+    let overall = summarize_refs(cases)
+
+    let bucket_map: sorted.Map<str, Vec<CaseRunResult>> = sorted.Map.new()
+    let ticket_map: sorted.Map<str, Vec<CaseRunResult>> = sorted.Map.new()
+    let tool_hist: sorted.Map<str, u64> = sorted.Map.new()
+    for c in cases {
+        bucket_map.edit(c.bucket.clone(), [], { mut v => v.push(c.clone()) })
+        for t in c.tracks {
+            ticket_map.edit(t.clone(), [], { mut v => v.push(c.clone()) })
+        }
+        for tool in c.tools {
+            tool_hist.edit(tool.clone(), 0, { mut n => n += 1 })
+        }
+    }
+
+    let by_bucket = summed(bucket_map)
+    let by_ticket = summed(ticket_map)
+    (overall, by_bucket, by_ticket, tool_hist)
+}
+
+/// `println!`: its words and a new line, or no more of this program.
+pub fn say(line: str) needs { os.All } {
+    base.sure(try std.sys.Stdio.write_out("$line\n"), "failed printing to stdout")
+}
+
+/// `print!`.
+pub fn say_part(text: str) needs { os.All } {
+    base.sure(try std.sys.Stdio.write_out(text), "failed printing to stdout")
+}
+
+/// `eprintln!`.
+pub fn say_err(line: str) needs { os.All } {
+    base.sure(try std.sys.Stdio.write_err_bytes(std.bytes.of_str("$line\n")), "failed printing to stderr")
+}
+
+/// `text`, with blanks behind it to `width` characters (`{:<N}`).
+pub fn left(text: str, width: u64) -> str {
+    let n = seq.chars(text).len()
+    "$text${std.text.repeat(" ", std.num.max(width, n) - n)}"
+}
+
+/// `text`, with blanks before it to `width` characters (`{:>N}`).
+priv fn right(text: str, width: u64) -> str {
+    let n = seq.chars(text).len()
+    "${std.text.repeat(" ", std.num.max(width, n) - n)}$text"
+}
+
+pub fn EvalReport.print_summary(me: EvalReport) needs { os.All } {
+    say("\n=== Fragment Memory Eval Scorecard (v3) ===")
+    say("Stack    : ${short_sha(me.stack_version.git_commit)} (${me.stack_version.git_branch}${if me.stack_version.git_dirty { ", dirty" } else { "" }}) | Harness: ${short_sha(me.harness_version.git_commit)}")
+    say("World    : ${me.fixture_name} (scale=${me.scale}, seed=${me.noise_seed}, as_of=${me.as_of_date}, principals=${me.principal_mode}, ablate=${base.quoted_some(me.ablate)}) | world=${short_sha(me.world_hash)} cases=${short_sha(me.cases_hash)}")
+    say("Runtime  : configured=${me.configured_runtime} (tier=${me.configured_tier}, image=${me.computer_image}) | Model label: ${me.model_label} | Seed: ${me.seed_mode} | Grader: ${me.grader.mode}")
+    if me.world_drifted {
+        say("WARNING  : Brain main pins drifted during this run!")
+    }
+    if me.partial {
+        say("NOTE     : Partial run (--only or --bucket filter active).")
+    }
+    if me.overall.provisional_scored > 0 {
+        say("NOTE     : ${me.overall.provisional_scored}/${me.overall.scored} scored cases are PROVISIONAL (judge_recommended=true graded without LLM judge; pass --judge-url for rubric grading).")
+    }
+    let cost_str = match me.overall.total_cost_micros {
+        .Some(c) => "$$${base.decimals(c.to_f64() / 1_000_000.0, 4)}",
+        .None => "n/a",
+    }
+    say("\nOVERALL  : ${me.overall.passed}/${me.overall.applicable} end-to-end (${base.decimals(me.overall.end_to_end_pass_rate * 100.0, 1)}%) | ${me.overall.passed}/${me.overall.scored} scored (${base.decimals(me.overall.scored_pass_rate * 100.0, 1)}%) | timeouts=${me.overall.timeouts} infra_err=${me.overall.infra_errors} blocked=${me.overall.blocked} n/a=${me.overall.not_applicable} | avg steps=${base.decimals(me.overall.avg_tool_steps, 2)} | p50=${base.decimals(me.overall.p50_latency_ms.to_f64() / 1000.0, 1)}s | cost=$cost_str")
+
+    say("\nBy Bucket:")
+    for (bucket, s) in me.by_bucket.entries_view() {
+        say("  ${left(bucket, 12)} ${right("${s.passed}", 2)}/${left("${s.applicable}", 2)} e2e (${right(base.decimals(s.end_to_end_pass_rate * 100.0, 1), 5)}%) | scored ${right("${s.passed}", 2)}/${left("${s.scored}", 2)} | steps ${right(base.decimals(s.avg_tool_steps, 2), 4)} | p50 ${right(base.decimals(s.p50_latency_ms.to_f64() / 1000.0, 1), 5)}s | err/to ${s.infra_errors}/${s.timeouts}")
+    }
+
+    say("\nBy Tracked Ticket:")
+    for (ticket, s) in me.by_ticket.entries_view() {
+        say("  ${left(ticket, 12)} ${right("${s.passed}", 2)}/${left("${s.applicable}", 2)} e2e (${right(base.decimals(s.end_to_end_pass_rate * 100.0, 1), 5)}%) | steps ${right(base.decimals(s.avg_tool_steps, 2), 4)} | p50 ${right(base.decimals(s.p50_latency_ms.to_f64() / 1000.0, 1), 5)}s")
+    }
+}
+
+/// Each group's cases summed up.
+priv fn summed(groups: sorted.Map<str, Vec<CaseRunResult>>) -> sorted.Map<str, GroupSummary> {
+    let out: sorted.Map<str, GroupSummary> = sorted.Map.new()
+    for (k, v) in groups.entries_view() { let _ = out.insert(k.clone(), summarize_refs(v)) }
+    out
+}
+
+priv fn short_sha(s: str) -> str {
+    s[..std.num.min(s.len(), 10)].clone()
+}
+
+priv fn summarize_refs(cases: [CaseRunResult]) -> GroupSummary {
+    if cases.is_empty() {
+        return std.Default.default()
+    }
+    let total = cases.len()
+    let scored_cases: Vec<CaseRunResult> = []
+    let infra_errors = 0u64
+    let timeouts = 0u64
+    let blocked = 0u64
+    let not_applicable = 0u64
+
+    for c in cases {
+        match c.status {
+            "scored" => scored_cases.push(c.clone()),
+            "timeout" => timeouts += 1,
+            "blocked" => blocked += 1,
+            "not_applicable" => not_applicable += 1,
+            _ => infra_errors += 1,
+        }
+    }
+
+    // `blocked` rows remain in `applicable` (only harness-excluded `not_applicable` is subtracted)
+    // so failing an episode prerequisite cannot shrink the denominator and inflate end-to-end pass rate.
+    let applicable = total - not_applicable
+    let scored = scored_cases.len()
+    let provisional_scored = scored_cases.filter({ c => c.grade.provisional }).len()
+    let passed = scored_cases.filter({ c => c.grade.passed }).len()
+    let end_to_end_pass_rate = if applicable > 0 { passed.to_f64() / applicable.to_f64() } else { 0.0 }
+    let scored_pass_rate = if scored > 0 { passed.to_f64() / scored.to_f64() } else { 0.0 }
+    let avg_tool_steps = if scored > 0 {
+        sum_steps(scored_cases) / scored.to_f64()
+    } else {
+        0.0
+    }
+    let latencies: Vec<u64> = scored_cases.map({ c => c.turn_latency_ms ?? c.wall_latency_ms })
+    latencies.sort()
+    let p50_latency_ms = percentile(latencies, 50)
+    let p95_latency_ms = percentile(latencies, 95)
+
+    let costs: Vec<i64> = seq.filter_map(cases, { c => c.cost_micros })
+    let total_cost_micros: Option<i64> = .None
+    for cost in costs { total_cost_micros = .Some((total_cost_micros ?? 0) + cost) }
+
+    GroupSummary {
+        total,
+        applicable,
+        scored,
+        provisional_scored,
+        infra_errors,
+        timeouts,
+        blocked,
+        not_applicable,
+        passed,
+        end_to_end_pass_rate,
+        scored_pass_rate,
+        avg_tool_steps,
+        p50_latency_ms,
+        p95_latency_ms,
+        total_cost_micros,
+    }
+}
+
+priv fn sum_steps(cases: [CaseRunResult]) -> f64 {
+    let sum = 0.0f64
+    for c in cases { sum += c.tool_steps.to_f64() }
+    sum
+}
+
+priv fn percentile(ordered: [u64], pct: u64) -> u64 {
+    if ordered.is_empty() {
+        return 0
+    }
+    let idx = ((ordered.len() - 1) * pct) / 100
+    ordered[idx]
+}
+
+pub struct CompareMetrics {
+    pub matched_pairs: u64,
+    pub only_base_pairs: Vec<str>,
+    pub only_cand_pairs: Vec<str>,
+    pub mixed_grader_pairs: Vec<str>,
+    pub base_e2e: GroupSummary,
+    pub cand_e2e: GroupSummary,
+    pub joint_pairs: u64,
+    pub base_joint: GroupSummary,
+    pub cand_joint: GroupSummary,
+    pub improved: Vec<str>,
+    pub regressed: Vec<str>,
+    pub status_changed: Vec<str>,
+    pub warnings: Vec<str>,
+}

@@ -1,0 +1,222 @@
+/// `fragment mcp` as an MCP client runs it: the binary, speaking MCP over
+/// its stdio, signed with this machine's key, and inside a computer as its
+/// agent (no key: the computer's egress signs). The protocol's every case
+/// is tested in-process (src/mcp.rs); the e2e's cli section runs it against
+/// a node.
+namespace fragment.cli.tests.mcp
+
+priv const NAME: str = "todo--k3x9"
+
+/// A request as the host saw it: its `for`, its agent header, and its
+/// signature's scheme.
+priv struct Asked {
+    method: str,
+    path: str,
+    acting_for: Option<str>,
+    agent: Option<str>,
+    scheme: Option<str>,
+}
+
+priv fn Asked.note(seen: std.sync.Mutex<Vec<Asked>>, r: fragment.fakes.http.Request) {
+    let scheme = r.header("authorization").map({ move a => (base.split_once(a, " ") ?? (a.clone(), "")).0 })
+    let acting_for = seq.find_map(r.pairs, { pair => if pair.0 == "for" { .Some(pair.1.clone()) } else { .None } })
+    seen.with({ mut s => s.push(Asked { method: r.method.clone(), path: r.path.clone(), acting_for: acting_for.clone(), agent: r.header("x-fragment-agent"), scheme: scheme.clone() }) })
+}
+
+/// A host with one fragment: a query and a mutation, each described, and
+/// a query its app refuses.
+priv fn answers(r: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let status = js.obj([
+        ("name", js.of(NAME)),
+        ("npub", js.text("n")),
+        ("owner", js.text("id:paul")),
+        ("role", js.text("editor")),
+        ("visibility", js.text("members")),
+        ("repo", js.text("r")),
+        ("pins", js.obj([("main", js.text("a")), ("live", js.text("a"))])),
+        ("counts", js.obj([("files", js.of(1i64)), ("events", js.of(0i64)), ("members", js.of(2i64))])),
+        ("code", js.obj([
+            ("sha", js.text("a")),
+            ("id", js.text("app:x")),
+            ("error", .Null),
+            ("operations", js.obj([
+                ("list", js.obj([("kind", js.text("query")), ("role", js.text("viewer")), ("description", js.text("Every todo."))])),
+                ("fail", js.obj([("kind", js.text("query")), ("role", js.text("viewer")), ("description", js.text("Always refused."))])),
+                ("add", js.obj([("kind", js.text("mutation")), ("role", js.text("editor")), ("description", js.text("Add a todo."))])),
+            ])),
+        ])),
+        ("viewToken", .Null),
+        ("inboxToken", .Null),
+        ("urls", js.obj([("canonical", js.text("https://todo--k3x9.x/")), ("platform", js.text("https://x"))])),
+    ])
+    match (r.method, (try r.path.strip_prefix("/api/f/$NAME/")).ok()) {
+        ("GET", .Some("status")) => fragment.fakes.http.Response.json(200, status),
+        ("POST", .Some("ops/list")) => fragment.fakes.http.Response.json(200, js.obj([("result", js.obj([("todos", js.list([]))])), ("replayed", js.yes(false))])),
+        ("POST", .Some("ops/fail")) => fragment.fakes.http.Response.json(422, js.obj([("error", js.text("app_failed")), ("message", js.text("the app threw: no"))])),
+        _ => fragment.fakes.http.Response.json(404, js.obj([("error", js.text("not_found")), ("message", js.text("nothing here"))])),
+    }
+}
+
+/// `f` with the address of that host; then what the host saw.
+@inline priv fn hosted(f: |str| -> ()) -> Vec<Asked> needs { fcli.All } {
+    let seen: std.sync.Mutex<Vec<Asked>> = std.sync.Mutex.new([])
+    defer { let _ = seen.into_inner() }
+    let server = base.sure((try fragment.fakes.http.Server.start(0)), "start the fake host")
+    defer { server.free() }
+    scope {
+        let served = fork {
+            server.serves({ r => {
+                Asked.note(seen, r)
+                answers(r)
+            } })
+        }
+        defer { server.stop(); std.tasks.Task.join_ok(move served) }
+        f(server.url)
+    }
+    seen.with({ mut s => s.clone() })
+}
+
+/// A HOME of its own: with `key`, a config holding that secret, where the
+/// CLI looks for it on this platform.
+priv fn home(tag: str, key: Option<str>) -> str needs { fcli.All } {
+    let home = paths.join(os.temp_dir(), "fragment-mcp-$tag-${os.pid()}")
+    let _ = (try files.remove_dir_all(home))
+    let config = fragment.cli.config_at(home)
+    base.sure((try files.create_dir_all(base.must(paths.parent(config), "a parent"))), "make the home")
+    if key is .Some(key) {
+        base.sure((try files.write_text(config, std.json.encode(js.obj([("secret_key", js.text(key))])))), "write the config")
+    }
+    home
+}
+
+/// A run's variables: that home's, and `more`; even asked for --json
+/// envelopes, stdout is the protocol's alone.
+priv fn vars(home: str, more: [(str, str)]) -> Vec<(str, Option<str>)> {
+    let vars = seq.keep(fragment.cli.at_home(home), { one => one.0 != "FRAGMENT_OUTPUT" && more.all({ m => m.0 != one.0 }) })
+    vars.push(("FRAGMENT_OUTPUT", .Some("json")))
+    for one in more {
+        vars.push((one.0.clone(), .Some(one.1.clone())))
+    }
+    vars
+}
+
+/// Runs a session: each message a line on its stdin, then stdin closed;
+/// its answers, each stdout line a JSON-RPC message.
+priv fn session(line: [str], vars: [(str, Option<str>)], messages: [std.json.Value]) -> Vec<std.json.Value> needs { fcli.All } {
+    let stdin = ""
+    for message in messages {
+        stdin.push(std.json.encode(message))
+        stdin.push("\n")
+    }
+    let out = fragment.cli.ran(line, vars, stdin)
+    assert out.status == 0 // it ends when the client closes its stdin
+    let said: Vec<std.json.Value> = []
+    for l in out.stdout.lines() {
+        said.push(js.parse(l) catch { e => base.broken("stdout carries only JSON-RPC: ${base.quoted(l)}: ${js.says(e)}") })
+    }
+    said
+}
+
+priv fn call(id: i64, name: str) -> std.json.Value {
+    js.obj([
+        ("jsonrpc", js.text("2.0")),
+        ("id", js.of(id)),
+        ("method", js.text("tools/call")),
+        ("params", js.obj([("name", js.text(name)), ("arguments", js.obj([]))])),
+    ])
+}
+
+priv fn messages() -> Vec<std.json.Value> {
+    [
+        js.obj([
+            ("jsonrpc", js.text("2.0")),
+            ("id", js.of(1i64)),
+            ("method", js.text("initialize")),
+            ("params", js.obj([
+                ("protocolVersion", js.text("2025-06-18")),
+                ("capabilities", js.obj([])),
+                ("clientInfo", js.obj([("name", js.text("t")), ("version", js.text("1"))])),
+            ])),
+        ]),
+        js.obj([("jsonrpc", js.text("2.0")), ("method", js.text("notifications/initialized"))]),
+        js.obj([("jsonrpc", js.text("2.0")), ("id", js.of(2i64)), ("method", js.text("tools/list"))]),
+        call(3, "list"),
+        call(4, "fail"),
+        call(5, "add"),
+    ]
+}
+
+/// Goal: a person's MCP client runs `fragment mcp <fragment>`, and it
+/// serves the fragment's described queries, each call signed with this
+/// machine's key. Method: the binary over its stdio, a whole session:
+/// initialize, tools/list, a call that answers, one the app refuses (the
+/// tool's error, with the platform's code), and a write without --write
+/// (refused, never sent).
+test "a person serves a fragments tools over stdio" {
+    provide { fcli.Host } {
+        let home = home("key", .Some(std.text.repeat("07", 32)))
+        let seen = hosted({ url =>
+            let answers = session(["mcp", NAME, "--host", url.clone()], vars(home, []), messages())
+            assert seq.map(answers, { a => js.at(a, "id").as_i64() ?? 0 }) == [1, 2, 3, 4, 5]
+            assert js.word(js.at(answers[0], "result"), "protocolVersion") == "2025-06-18"
+            assert tools(answers[1]) == ["fail", "list", "fragment-search", "fragment-quote"] // read-only: the described queries, a reader's search, and a quote
+            assert js.at(js.at(answers[2], "result"), "structuredContent") == js.obj([("todos", js.list([]))])
+            assert (js.at(js.at(answers[3], "result"), "isError"), refused(answers[3])) == (js.yes(true), "app_failed")
+            assert js.word(js.at(answers[4], "error"), "message").contains("--write")
+        })
+        let _ = try files.remove_dir_all(home)
+        assert seen.all({ r => r.scheme == .Some("Nostr") && r.agent.is_none() }) // each request signed with the key
+        assert seq.filter_map(seen, { r => if r.method == "POST" { .Some(r.path.clone()) } else { .None } }) == ["/api/f/$NAME/ops/list", "/api/f/$NAME/ops/fail"] // the write never left
+    }
+}
+
+/// The names of the tools `answer` lists.
+priv fn tools(answer: std.json.Value) -> Vec<str> {
+    seq.map(js.items(js.at(js.at(answer, "result"), "tools")), { t => js.word(t, "name") })
+}
+
+/// The code of the tool's error `answer` is.
+priv fn refused(answer: std.json.Value) -> str {
+    js.word(js.at(js.at(js.at(answer, "result"), "structuredContent"), "error"), "code")
+}
+
+/// Goal: an agent on a computer serves a fragment's tools to its runtime
+/// with no key: `FRAGMENT_AS_AGENT` and `FRAGMENT_FOR` and the computer's
+/// `FRAGMENT_API`, as our images set them, and --write serves its
+/// mutation. Method: the binary over its stdio; every request the host
+/// saw names the agent, acts for its owner, and carries no signature.
+test "an agent serves a fragments tools over stdio" {
+    provide { fcli.Host } {
+        let home = home("agent", .None)
+        let seen = hosted({ url =>
+            let agent = vars(home, [("FRAGMENT_AS_AGENT", "hands--a2b3"), ("FRAGMENT_FOR", "npub1paul"), ("FRAGMENT_API", url.clone())])
+            let answers = session(["mcp", NAME, "--write"], agent, messages())
+            assert tools(answers[1]) == ["add", "fail", "list", "fragment-search", "fragment-quote"] // --write: the described mutation too
+            assert refused(answers[4]) == "not_found" // the write was sent, and the host's refusal is the tool's error
+        })
+        let _ = try files.remove_dir_all(home)
+        assert seq.keep(seen, { r => r.method == "POST" }).len() == 3 // list, fail, add
+        for r in seen {
+            assert (r.agent.clone(), r.scheme.clone()) == (.Some("hands--a2b3"), .None) // it names the agent and carries no signature
+            assert r.acting_for == .Some("npub1paul") // it acts for the owner
+        }
+    }
+}
+
+/// A server that cannot start says why on stderr and leaves stdout, the
+/// protocol's, empty: a person with no key, and an agent without its
+/// computer's API.
+test "a server that cannot start says why on stderr" {
+    provide { fcli.Host } {
+        let home = home("refused", .None)
+        let out = fragment.cli.ran(["mcp", NAME], vars(home, []), "")
+        assert out.status == 1
+        assert out.stdout.is_empty()
+        assert out.stderr.contains("fragment login")
+        let out = fragment.cli.ran(["mcp", NAME], vars(home, [("FRAGMENT_AS_AGENT", "hands--a2b3")]), "")
+        let _ = try files.remove_dir_all(home)
+        assert out.status == 2
+        assert out.stdout.is_empty()
+        assert out.stderr.contains("FRAGMENT_API")
+    }
+}

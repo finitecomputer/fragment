@@ -1,0 +1,11 @@
+namespace fragment.core.price.limits
+
+/// What the Rust asserts as it compiles: a charge's exact numerator fits
+/// 128 bits with room (`NUMERATOR_MAX < i128::MAX / 2`).
+test "a charges exact numerator fits 128 bits with room" {
+    let half = std.bigint.BigInt.from_u64(1u64 << 63)
+    assert numerator_max() < half.mul(half).sub(std.bigint.BigInt.one())
+    // 4 × 10^15 × 10^12, times the fee's 2 × 10^4 and the margin's 11 × 10^4
+    let digits = std.bigint.BigInt.from_u64(1_000_000_000_000_000).mul(std.bigint.BigInt.from_u64(1_000_000_000_000))
+    assert numerator_max() == digits.mul(std.bigint.BigInt.from_u64(4 * 20_000 * 110_000))
+}

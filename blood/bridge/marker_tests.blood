@@ -1,0 +1,127 @@
+namespace fragment.bridge.marker
+
+/// A scratch directory of the test's own, made empty.
+priv fn scratch(name: str) -> str needs { bridge.All } {
+    let dir = paths.join(os.temp_dir(), "bridge-marker-$name-${os.pid()}")
+    let _ = (try files.remove_dir_all(dir))
+    base.sure((try files.create_dir_all(dir)), "it is there")
+    dir
+}
+
+/// Its mtime set to `at_ms` on this clock: as written (or touched) then.
+priv fn dated(marker: str, at_ms: u64) needs { bridge.All } {
+    let at = os.ms(at_ms).to_i64()
+    base.sure((try files.set_modified(marker, at)), "it is there")
+}
+
+/// `text` written at `at_ms`.
+priv fn written(marker: str, text: str, at_ms: u64) needs { bridge.All } {
+    base.sure((try files.write(marker, text)), "it is there")
+    dated(marker, at_ms)
+}
+
+/// Rust's `type Reader = fn(&Path, u64) -> bool` over the two.
+priv fn reads(name: str, marker: str, now_ms: u64) -> bool needs { bridge.All } {
+    if name == "hold" { held_at(marker, now_ms) } else { save_marked(marker, now_ms) }
+}
+
+/// Goal (FIN-1176): `hold` and `saving` are each believed the lifetime
+/// they carry from their last write, and never after. Valid: a
+/// lifetime, as the platform writes it (one line). Invalid: no file, a
+/// directory, no time, a lifetime past its bound, a file past its
+/// bytes, bytes no text. Replay: touched again (a move keeps its hold
+/// so), it holds that long from the touch; a newer lifetime written
+/// over it counts from its write. Restart: a marker the platform never
+/// removed (its one try failed, or a snapshot kept it), read by a bridge
+/// that starts after its end, is over.
+test "a marker is believed its lifetime" {
+    provide { bridge.Host } {
+        let dir = scratch("lifetime")
+        let at: u64 = 1_765_000_000_000
+        let lasts: u64 = 20 * 60_000
+        for name in ["hold", "saving"] {
+            let marker = paths.join(dir, name)
+            assert !reads(name, marker, at) // {name}: none
+            written(marker, "$lasts\n", at)
+            assert reads(name, marker, at) // {name}: as written
+            assert reads(name, marker, at + lasts - 1) // {name}: to its end
+            assert !reads(name, marker, at + lasts) // {name}: at its end, over
+            assert !reads(name, marker, at + 3 * lasts) // {name}: a bridge started after it
+            dated(marker, at + 3 * lasts)
+            assert reads(name, marker, at + 4 * lasts - 1) && !reads(name, marker, at + 4 * lasts) // {name}: touched, its lifetime from the touch
+            written(marker, "${2 * lasts}\n", at)
+            assert reads(name, marker, at + lasts) // {name}: a newer lifetime, written over it
+            written(marker, "${fragment.bridge.limits.MARKER_AHEAD_MAX_MS}", at)
+            assert reads(name, marker, at) // {name}: its bound, without a newline
+            for bad in ["soon", "-1", "1.5e6", "\n", "$lasts $lasts", "${std.text.repeat("0", fragment.bridge.limits.MARKER_MAX_BYTES)}$lasts", "${fragment.bridge.limits.MARKER_AHEAD_MAX_MS + 1}"] {
+                written(marker, bad, at)
+                assert !reads(name, marker, at) // {name}: {bad:?}
+            }
+            files.write(marker, [0xff, 0xfe])?
+            assert !reads(name, marker, fragment.bridge.log.now_ms()) // {name}: no text
+            files.remove_file(marker)?
+            files.create_dir(marker)?
+            assert !reads(name, marker, at) // {name}: a directory
+            files.remove_dir(marker)?
+        }
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// Goal (the finding of #1801's `a_saving_marker_ahead_of_the_clock_
+/// expires_too`): a marker dated ahead of this clock (the guest's clock
+/// set back after its write) is not believed for long. Dated an hour
+/// ahead, its end is past its bound and no hold's, of either marker;
+/// dated minutes ahead, it is believed to its end, no further. A
+/// `saving` with no lifetime dated an hour ahead is not believed
+/// either: before, it was fresh for that hour and its bound more.
+test "a marker ahead of the clock expires too" {
+    provide { bridge.Host } {
+        let dir = scratch("ahead")
+        let now = fragment.bridge.log.now_ms()
+        let lasts: u64 = 20 * 60_000
+        for name in ["hold", "saving"] {
+            let marker = paths.join(dir, name)
+            written(marker, "$lasts\n", now + 60 * 60_000)
+            assert !held_at(marker, now) && !save_marked(marker, now) // {name}: dated an hour ahead
+            written(marker, "$lasts\n", now + 5 * 60_000)
+            assert held_at(marker, now) && save_marked(marker, now) // {name}: dated minutes ahead
+            assert !held_at(marker, now + 25 * 60_000) && !save_marked(marker, now + 25 * 60_000) // {name}: to its end, no further
+        }
+        let saving = paths.join(dir, "saving")
+        written(saving, "", now + 60 * 60_000)
+        assert !save_marked(saving, now) // no lifetime, dated an hour ahead
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// Goal (the debt ledger): a marker with no lifetime, from a platform
+/// before it was written, is read as every marker was: `hold` while it
+/// exists, whatever its date, and `saving` for that platform's bound
+/// from its mtime. Replay (Codex on FIN-1176): that platform, rolled
+/// back to, touches a marker this one wrote and never removed, past its
+/// end: it holds its lifetime from the touch, so that platform's next
+/// save is held, not hot-copied.
+test "a marker with no lifetime is read as before" {
+    provide { bridge.Host } {
+        let dir = scratch("unended")
+        let now = fragment.bridge.log.now_ms()
+        let (hold, saving) = (paths.join(dir, "hold"), paths.join(dir, "saving"))
+        for marker in [hold.clone(), saving.clone()] {
+            files.write(marker, [])?
+        }
+        assert held_at(hold, now) && save_marked(saving, now) // touched now
+        let old = now - fragment.bridge.limits.SAVING_MARKER_MAX_AGE_MS - 1_000
+        dated(hold, old)
+        dated(saving, old)
+        assert held_at(hold, now) && held_at(hold, std.u64.MAX) // a hold while it exists
+        assert !save_marked(saving, now) // a save past its bound from its mtime
+        for marker in [hold.clone(), saving.clone()] {
+            written(marker, "60000\n", now - 60 * 60_000)
+            assert !held_at(marker, now) && !save_marked(marker, now) // a lifetime long past
+            dated(marker, now)
+            assert held_at(marker, now + 59_999) && save_marked(marker, now + 59_999) // touched by that platform, held again
+        }
+        files.remove_dir_all(dir)?
+    }
+}

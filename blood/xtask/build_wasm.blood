@@ -1,0 +1,243 @@
+/// The Wasm a build of the cell writes: its budget, and what it may not name.
+namespace fragment.xtask.build
+
+/// A Worker this crate builds (cell/src/lib.rs, "Two Workers, one crate"),
+/// and the most its Wasm may be.
+pub struct Wasm {
+    /// Its Wasm, from the repo's root.
+    priv file: str,
+    priv max_bytes: u64,
+    /// That limit's name, here.
+    priv limit: str,
+    /// Why a build over it is refused.
+    priv why: str,
+}
+
+const CELL: Wasm = Wasm {
+    file: "cell/build/index_bg.wasm",
+    max_bytes: CELL_WASM_MAX_BYTES,
+    limit: "CELL_WASM_MAX_BYTES",
+    why: "every isolate copies the Wasm's data into its memory. A file the cell serves belongs in its Static Assets (crates/templates, cell/src/assets.rs), not in an include_bytes!; anything else that grows it this far is a choice to make, and this number with it",
+}
+const ADMIN: Wasm = Wasm {
+    file: "cell/build/admin/index_bg.wasm",
+    max_bytes: ADMIN_WASM_MAX_BYTES,
+    limit: "ADMIN_WASM_MAX_BYTES",
+    why: "the admin Worker's Wasm is what its routes reach of the crate: one that reaches an object's own code, not only its calls, carries that object into it",
+}
+const SEARCH_INDEX: Wasm = Wasm {
+    file: "cell/build/search-index/index_bg.wasm",
+    max_bytes: SEARCH_INDEX_WASM_MAX_BYTES,
+    limit: "SEARCH_INDEX_WASM_MAX_BYTES",
+    why: "every isolate's start compiles SearchIndex's module, and one that hosts an index instantiates it beside the cell's: it holds the object and what the object reaches, and reads its deployment through `config::Release`, not the cell's `Config`",
+}
+const COMPUTER: Wasm = Wasm {
+    file: "cell/build/computer/index_bg.wasm",
+    max_bytes: COMPUTER_WASM_MAX_BYTES,
+    limit: "COMPUTER_WASM_MAX_BYTES",
+    why: "every isolate's start compiles the Computer's module, and one that hosts a computer instantiates it beside the cell's: it holds the object and what the object reaches (not its egress, the cell's), and reads its deployment through `config::Computer`, not the cell's `Config`",
+}
+const REGISTRY: Wasm = Wasm {
+    file: "cell/build/registry/index_bg.wasm",
+    max_bytes: REGISTRY_WASM_MAX_BYTES,
+    limit: "REGISTRY_WASM_MAX_BYTES",
+    why: "every isolate's start compiles the Registry's module, and the one that hosts the fleet's Registry instantiates it beside the cell's: it holds the object and what the object reaches, and reads its deployment through `config::Registry`, not the cell's `Config`",
+}
+const FINITE_AGENT: Wasm = Wasm {
+    file: "cell/build/finite-agent/index_bg.wasm",
+    max_bytes: FINITE_AGENT_WASM_MAX_BYTES,
+    limit: "FINITE_AGENT_WASM_MAX_BYTES",
+    why: "every isolate's start compiles FiniteAgent's module, and one that hosts an agent on the platform instantiates it beside the cell's: it holds the platform's runtime and what its object reaches (not its egress, the cell's), and reads its deployment through `config::Release`, not the cell's `Config`",
+}
+const CLEANER: Wasm = Wasm {
+    file: "cell/build/cleaner/index_bg.wasm",
+    max_bytes: CLEANER_WASM_MAX_BYTES,
+    limit: "CLEANER_WASM_MAX_BYTES",
+    why: "the cleaner Worker reaches the bucket and FPAC's format alone: one past this reaches more of the crate than its pass needs",
+}
+
+/// The Wasm worker-build wrote into `dir`, less its names (`without_names`),
+/// written back, checked for this machine's paths, and its size within its
+/// budget (the release's alone: dev's is held to none), as `over` says.
+fn wasm_built(dir: str, local: LocalPaths, profile: Profile, over: OverBudget, w: Wasm) -> str needs { task.All } fails { base.Oops } {
+    let wasm = paths.join(dir, fragment.devstack.built.WASM)
+    let built = sh.read(wasm) catch { e => fail base.within(e, "$wasm after worker-build") }
+    let stripped = without_names(built) catch { e => fail base.within(e, "$wasm after worker-build") }
+    sh.write(wasm, stripped) catch { e => fail base.within(e, "write $wasm") }
+    local.named_in(stripped, w.file)?
+    match profile {
+        .Release => within_budget(w, stripped.len(), over)?,
+        .Dev => "${stripped.len()} bytes of Wasm (${megabytes(stripped.len())} MB), dev's: no budget holds it (the release's is ${w.max_bytes} bytes)",
+    }
+}
+
+/// This machine's paths a build would write into the cell's Wasm (a
+/// panic's location names its file): the repo, cargo's home (the
+/// registry's sources and git checkouts), and the toolchain's sysroot.
+struct LocalPaths {
+    priv repo: str,
+    priv cargo_home: str,
+    priv sysroot: str,
+}
+
+/// The paths the cell's build in `cell` reads from: its toolchain is
+/// the one `rustc` names there (`RUSTC`, else rustup's choice).
+fn LocalPaths.here(cell: str) -> LocalPaths needs { task.All } fails { base.Oops } {
+    let cargo_home = match os.env("CARGO_HOME") {
+        .Some(home) => home.clone(),
+        .None => paths.join(os.env("HOME") ?? fail base.oops("neither CARGO_HOME nor HOME is set"), ".cargo"),
+    }
+    let rustc = os.env("RUSTC") ?? "rustc"
+    let out = sh.output(proc.Command.new(rustc).args(["--print", "sysroot"]).current_dir(cell)) catch { e => fail base.within(e, "rustc --print sysroot") }
+    if !out.status.success() { fail base.oops("rustc --print sysroot: ${sh.text(out.stderr)}") }
+    let sysroot = base.trim(base.utf8(out.stdout) catch { e => fail base.within(e, "rustc's sysroot is not UTF-8") }).clone()
+    let repo = paths.parent(cell) ?? fail base.oops("cell/ is in the repo")
+    LocalPaths { repo: repo.clone(), cargo_home, sysroot }
+}
+
+/// The flags that keep these paths out of the Wasm: a panic's location
+/// reads relative to the repo (`crates/core/src/…`; the cell's own,
+/// which cargo names relative to cell/, `src/…`, as `cell/src/…`), a
+/// dependency's under `/cargo` (`/cargo/registry/src/…`, `/cargo/git/checkouts/…`)
+/// and the toolchain's under `/rustc/sysroot`, so the Wasm's size, and
+/// its headroom under `CELL_WASM_MAX_BYTES`, are the same wherever the
+/// repo is checked out, on any machine. Only what the object holds is
+/// remapped (`--remap-path-scope=object`): the compiler's messages keep
+/// the paths an editor opens. rustc takes the last prefix that matches,
+/// so the repo's comes first, and a cargo home inside it is still
+/// cargo's. What still moves with the checkout is a few bytes: cargo
+/// hashes a path dependency outside cell/'s workspace (crates/*) by its
+/// absolute path, which reorders a few of the Wasm's imports.
+fn LocalPaths.remapped(me: LocalPaths) -> Vec<str> {
+    [
+        "--remap-path-prefix=${me.repo}=",
+        "--remap-path-prefix=src=cell/src",
+        "--remap-path-prefix=${me.cargo_home}=/cargo",
+        "--remap-path-prefix=${me.sysroot}=/rustc/sysroot",
+        "--remap-path-scope=object",
+    ]
+}
+
+/// Refuses a Wasm that names a source under any of these paths: one the
+/// flags missed (a new kind of dependency, a crate that bakes in its own
+/// directory) fails the build here, before its size moves with the
+/// checkout's. A path that already reads as its remap (a cargo home at
+/// `/cargo`, a Docker image's) is what the flags write, not a leak.
+fn LocalPaths.named_in(me: LocalPaths, wasm: [u8], file: str) fails { base.Oops } {
+    let named: Vec<str> = ["${me.repo}/crates/", "${me.repo}/cell/"]
+    if me.cargo_home != "/cargo" {
+        named.push("${me.cargo_home}/registry/")
+        named.push("${me.cargo_home}/git/")
+    }
+    if me.sysroot != "/rustc/sysroot" {
+        named.push("${me.sysroot}/lib/")
+    }
+    for path in named {
+        if holds(wasm, std.bytes.of_str(path)) {
+            fail base.oops("$file names $path…: its build remaps that path (xtask/src/build.rs, LocalPaths::remapped), and something wrote it in unmapped")
+        }
+    }
+}
+
+/// Whether `part` is somewhere in `whole`.
+priv fn holds(whole: [u8], part: [u8]) -> bool {
+    if part.len == 0 { return true }
+    if whole.len < part.len { return false }
+    let first = part[0]
+    for at in 0..whole.len - part.len + 1 {
+        if whole[at] == first && whole[at..at + part.len] == part { return true }
+    }
+    false
+}
+
+/// `CARGO_ENCODED_RUSTFLAGS` for the cell's build: the flags the
+/// environment gives (`given`: its `CARGO_ENCODED_RUSTFLAGS`, else its
+/// `RUSTFLAGS`, as cargo reads them), then `ours`. Set, it is all cargo
+/// reads: no config file's `rustflags` (the repo has none).
+fn encoded_rustflags(given: (Option<str>, Option<str>), ours: [str]) -> str {
+    let flags: Vec<str> = match given {
+        (.Some(encoded), _) => encoded.split("\x1f").filter({ f => !f.is_empty() }),
+        (.None, .Some(plain)) => base.words(plain),
+        (.None, .None) => [],
+    }
+    for f in ours {
+        assert !f.contains("\x1f") // a flag holds no separator
+        flags.push(f.clone())
+    }
+    std.text.join(flags, "\x1f")
+}
+
+/// A Wasm module's custom section of function names (the Wasm spec's
+/// `name` section).
+priv const NAMES: [u8; 4] = b"name"
+
+/// `wasm` less its `name` section: the function names worker-build keeps
+/// (its wasm-opt runs with `--debuginfo`, which no setting turns off), 15%
+/// of the cell's Wasm, about 970 KB counted against `CELL_WASM_MAX_BYTES`
+/// and copied into every isolate. They name a stack's frames and nothing
+/// else; without them a frame reads `wasm-function[<index>]`. A panic's
+/// message, its file, line and column, is the Wasm's data, and stays. Every
+/// other section is copied as it was (no section refers to another's offset).
+fn without_names(wasm: [u8]) -> Vec<u8> fails { base.Oops } {
+    let header = b"\0asm\x01\0\0\0"
+    if wasm.len < header.len || wasm[..header.len] != header { fail base.oops("not a Wasm module (version 1)") }
+    let out: Vec<u8> = []
+    out.push_bytes(header)
+    let at = header.len
+    // bounded: each turn moves past one section, and a section is at least two bytes
+    while at < wasm.len {
+        let start = at
+        let id = wasm[at]
+        let (size, body) = leb_u32(wasm, at + 1)?
+        let end = body + size.to_u64()
+        if end > wasm.len { fail base.oops("a section runs past the module's end") }
+        if !(id == 0 && names_functions(wasm, body)?) {
+            out.push_bytes(wasm[start..end])
+        }
+        at = end
+    }
+    out
+}
+
+/// Whether the custom section whose body starts at `at` is the names'.
+priv fn names_functions(wasm: [u8], at: u64) -> bool fails { base.Oops } {
+    let (len, name_at) = leb_u32(wasm, at)?
+    let end = name_at + len.to_u64()
+    end <= wasm.len && wasm[name_at..end] == NAMES
+}
+
+/// A LEB128 u32 at `at`, and where it ends.
+priv fn leb_u32(wasm: [u8], at: u64) -> (u32, u64) fails { base.Oops } {
+    let value = 0u64
+    for i in 0u64..5 {
+        if at + i >= wasm.len { fail base.oops("a number runs past the module's end") }
+        let byte = wasm[at + i]
+        // Rust's `checked_shl` drops what a u32 has no room for
+        value |= ((byte & 0x7f).to_u64() << (7 * i)) & 0xffff_ffff
+        if byte & 0x80 == 0 {
+            return (value.to_u32(), at + i + 1)
+        }
+    }
+    fail base.oops("a number over five bytes")
+}
+
+/// The checked size and exact headroom within `w`'s budget. Over it, the
+/// exact overage and why: the build refused (`OverBudget::Refuse`), or
+/// (`Warn`) that refusal printed as a warning annotation, at once and on a
+/// line of its own, and the size and overage, for the build's line.
+fn within_budget(w: Wasm, size: u64, over: OverBudget) -> str needs { os.All } fails { base.Oops } {
+    let Wasm { file, max_bytes: max, limit, why } = w
+    if size > max {
+        let excess = size - max
+        let refusal = "$file is $size bytes, over its budget of $max bytes (excess bytes: $excess; xtask/src/build.rs, $limit): $why"
+        match over {
+            .Refuse => fail base.oops(refusal),
+            .Warn => {
+                os.line(warning_annotation(refusal))
+                return "$size bytes of Wasm (${megabytes(size)} MB; OVER its budget of $max bytes by $excess bytes: warned, not refused, $WASM_BUDGET_VAR=warn)"
+            }
+        }
+    }
+    let remaining = max - size
+    "$size bytes of Wasm (${megabytes(size)} MB; budget $max bytes; remaining bytes: $remaining)"
+}

@@ -1,0 +1,356 @@
+/// `fake-codex`: Codex's app server wire (`codex app-server`), recorded from
+/// the real `codex` and replayed, for the bridge's tests of its `codex`
+/// runtime (tests/codex.rs), and the stub image's Codex.
+///
+/// It reads what to do from `fake-codex.json` beside its own executable
+/// (each test copies it into a directory of its own):
+///
+/// - `{"mode": "record", "real": <codex>, "home": <CODEX_HOME>, "out":
+///   <dir>}`: runs the real `codex app-server` in `home`, a Codex home with
+///   its person's login and nothing else of theirs (`isolated`), reading
+///   no instructions above its working folder (a test's folder sits in
+///   this repository, whose own `AGENTS.md` is no agent's), passes
+///   every line both ways unchanged, and writes them in the order they came
+///   to `<dir>/<n>.jsonl`, as `{"args"}`, then `{"in"}` and `{"out"}` lines,
+///   then `{"exit"}`, scrubbed of the machine and the account (`scrub`;
+///   lines of the account, its plan, its servers and its hooks are passed
+///   on and never written). It refuses a thread on any model but
+///   `RECORD_MODEL`.
+/// - `{"mode": "replay", "script": <dir>}`: plays `<dir>/<n>.jsonl`, the
+///   next one no process played yet: each `in` waits for the next line of
+///   its input, which must be of the same kind (`kind`; else it exits 3,
+///   saying what it expected); each `out` is written; `sleep_ms` (a
+///   composed script's) pauses; `exit` exits.
+/// - `{"mode": "echo"}`: answers each turn `echo: <its words>`, keeping its
+///   threads in `$CODEX_HOME/fake-threads/` (so a later process resumes
+///   one, and one gone is refused as the real one refuses it); with
+///   `"resume_refused": <why>`, it refuses every resume so.
+///
+/// Each line it is given is appended to `heard.jsonl` beside it; each
+/// process first appends its arguments there (`{"args": [...]}`).
+///
+/// An app server whose first request is `account/login/start` is a
+/// ChatGPT sign-in in a browser, in any mode, as the real one's (codex
+/// 0.177.3, `codex-rs/login/src/server.rs`): its login listens on this
+/// computer (`127.0.0.1`, a port of its own), and its address (`authUrl`)
+/// goes back there (`redirect_uri`) with its `state`, `SIGN_IN_STATE`. Its
+/// login takes `/auth/callback?code=SIGN_IN_CODE&state=SIGN_IN_STATE`,
+/// writing `$CODEX_HOME/auth.json`, and sends the browser on to its own
+/// page (302, `/success?id_token=…`), where its sign-in completes. Another
+/// state it refuses (400, "State mismatch") and waits on; another code
+/// fails the sign-in (200, its error page, and its completion says so), as
+/// a code OpenAI refused. `codex login status` is signed in unless its
+/// config says `"signed_out": true` and no sign-in completed.
+namespace fragment.bridge.tests.support.fake_codex
+
+/// The model a recording may run (the cheapest: Paul, 2026-12-15).
+priv const RECORD_MODEL: str = "gpt-6-luna"
+
+/// The code its sign-in takes, and its sign-in's state.
+pub const SIGN_IN_CODE: str = "FAKE-1234"
+pub const SIGN_IN_STATE: str = "fake-state"
+
+pub fn main() needs { std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    provide { bridge.Host } {
+        runs(args)
+    }
+}
+
+priv fn runs(args: [str]) needs { bridge.All } {
+    if args == ["--version"] {
+        os.line("codex-cli 0.177.3")
+        return
+    }
+    let cfg = fragment.bridge.tests.support.fakes.config("fake-codex.json")
+    let home = os.env("CODEX_HOME") ?? ".codex"
+    if fragment.bridge.tests.support.fakes.nth(args, 0) == "login" {
+        if fragment.bridge.tests.support.fakes.nth(args, 1) != "status" {
+            base.broken<()>("fake-codex: only `login status`")
+        }
+        let signed_in = !js.is_true(cfg, "signed_out") || files.is_file(paths.join(home, "auth.json"))
+        os.line(if signed_in { "Logged in using ChatGPT" } else { "Not logged in" })
+        os.exit<()>(if signed_in { 0 } else { 1 })
+    }
+    fragment.bridge.tests.support.fakes.heard(js.raw_of(js.obj([("args", js.of(args.to_vec()))])))
+    if fragment.bridge.tests.support.fakes.nth(args, 0) != "app-server" {
+        base.broken<()>("fake-codex: ${base.quoted(std.text.join(args.to_vec(), " "))}")
+    }
+    // what it was told before its first request of its own: a sign-in's or a session's
+    let input = fragment.bridge.tests.support.fakes.Input.new()
+    // bounded by its input: a handshake is two lines
+    loop {
+        let .Some(line) = input.read() else { return }
+        let v = (try js.parse(line)).ok() ?? std.json.Value.Null
+        input.buffered.push(line)
+        match js.word(v, "method") {
+            "initialize" | "initialized" => {}
+            "account/login/start" => {
+                login(home, input)
+                return
+            }
+            _ => break,
+        }
+    }
+    match js.word(cfg, "mode") {
+        "record" => record(cfg, args, input),
+        "replay" => fragment.bridge.tests.support.fakes.replay("fake-codex", js.word(cfg, "script"), mut input),
+        "echo" => echo(cfg, home, mut input),
+        other => base.broken<()>("fake-codex: no mode ${base.quoted(other)}"),
+    }
+}
+
+/// What a real one's `initialize` is answered with.
+priv fn who_it_is(id: std.json.Value) -> std.json.Value {
+    js.obj([("id", id.clone()), ("result", js.obj([("userAgent", js.text("fake-codex/0.177.3")), ("platformFamily", js.text("unix")), ("platformOs", js.text("linux"))]))])
+}
+
+/// A sign-in's app server: its address, and its login listening for its
+/// person's browser to come back.
+priv fn login(home: str, input: fragment.bridge.tests.support.fakes.Input) needs { bridge.All } {
+    let logins = task.Jobs.new<net.Listener>()
+    scope {
+        let work = fork { logins.run({ move server => callbacks(move server, home) }) }
+        let input = input.clone()
+        // bounded by its input
+        while input.next() is .Some(line) {
+            let v = (try js.parse(line)).ok() ?? std.json.Value.Null
+            match js.word(v, "method") {
+                "initialize" => fragment.bridge.tests.support.fakes.say(who_it_is(js.at(v, "id"))),
+                "account/login/start" => {
+                    if js.word(js.at(v, "params"), "type") != "chatgpt" {
+                        base.broken<()>("fake-codex: a sign-in in a browser")
+                    }
+                    let server = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "its login's port")
+                    let port = base.sure((try server.port()), "its port")
+                    let url = "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_fake&redirect_uri=http%3A%2F%2F127.0.0.1%3A$port%2Fauth%2Fcallback&scope=openid%20profile%20email&code_challenge=fake&code_challenge_method=S256&state=$SIGN_IN_STATE&originator=codex_cli_rs"
+                    fragment.bridge.tests.support.fakes.say(js.obj([("id", js.at(v, "id")), ("result", js.obj([("type", js.text("chatgpt")), ("loginId", js.text("fake-login")), ("authUrl", js.text(url))]))]))
+                    logins.go(move server)
+                }
+                _ => {}
+            }
+        }
+        // its input closed: its login goes with it
+        os.exit<()>(0)
+        std.tasks.Task.join_ok(move work)
+    }
+    logins.free_with({ move server => server.close() })
+}
+
+/// How its sign-in ended, as it says it.
+priv fn completed(error: std.json.Value) needs { bridge.All } {
+    fragment.bridge.tests.support.fakes.say(js.obj([("method", js.text("account/login/completed")), ("params", js.obj([("loginId", js.text("fake-login")), ("success", js.yes(error is .Null)), ("error", error.clone())]))]))
+}
+
+/// Its login: each request of a browser's answered, until its own page
+/// (or a code refused) ends it.
+priv fn callbacks(move server: net.Listener, home: str) needs { bridge.All } {
+    let port = (try server.port()).ok() ?? 0
+    // bounded by its sign-in: it ends at its own page, or a code refused
+    loop {
+        match move server.accept() {
+            .None => break,
+            .Some(.Err(_)) => {}
+            .Some(.Ok(conn)) => {
+                let done = called_back(conn, port, home)
+                conn.close()
+                if done { break }
+            }
+        }
+    }
+    server.close()
+}
+
+/// One request answered: whether its sign-in ended there.
+priv fn called_back(conn: net.Stream, port: u16, home: str) -> bool needs { bridge.All } {
+    let target = target_of(conn)
+    let (path, query) = base.split_once(target, "?") ?? (target.clone(), "")
+    match path {
+        "/auth/callback" => {
+            if param(query, "state") != .Some(SIGN_IN_STATE) {
+                answer(conn, "400 Bad Request", "", "State mismatch")
+                return false
+            }
+            if param(query, "code") == .Some(SIGN_IN_CODE) {
+                base.sure((try files.create_dir_all(home)), "its home")
+                base.sure((try files.write(paths.join(home, "auth.json"), b"{}")), "its login")
+                answer(conn, "302 Found", "Location: http://127.0.0.1:$port/success?id_token=fake.id.token&needs_setup=false\r\n", "")
+                return false
+            }
+            answer(conn, "200 OK", "", "Token exchange failed")
+            completed(js.text("Token exchange failed"))
+            true
+        }
+        "/success" => {
+            answer(conn, "200 OK", "", "Signed in to Codex")
+            completed(.Null)
+            true
+        }
+        _ => {
+            answer(conn, "404 Not Found", "", "Not Found")
+            false
+        }
+    }
+}
+
+/// What a request asks for, the rest of it read, so its answer is never cut
+/// short.
+priv fn target_of(conn: net.Stream) -> str needs { bridge.All } {
+    let head: Vec<u8> = []
+    // bounded by a request's head
+    while !std.text.from_utf8_lossy(head).contains("\r\n\r\n") && head.len() < 65_536 {
+        let buf = [0u8; 4096]
+        let n = (try conn.read(mut buf)).ok() ?? 0
+        if n == 0 { break }
+        head.append_cloned(buf[..n].to_vec())
+    }
+    fragment.bridge.tests.support.fakes.nth(base.words(std.text.from_utf8_lossy(head)), 1)
+}
+
+priv fn param(query: str, name: str) -> Option<str> {
+    seq.find_map(query.split("&"), { kv => if kv.starts_with("$name=") { Option.Some(base.cut_start(kv, "$name=")) } else { Option<str>.None } })
+}
+
+priv fn answer(conn: net.Stream, status: str, headers: str, body: str) needs { bridge.All } {
+    let _ = try conn.write_all(std.bytes.of_str("HTTP/1.1 $status\r\n${headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"))
+}
+
+/// A scripted Codex (the stub image's: images/stub/Dockerfile): each turn
+/// answered `echo: <its words>` on Codex's own wire, its threads kept in
+/// `home` as files (so a later process resumes one), an interrupt answered.
+priv fn echo(cfg: std.json.Value, home: str, mut input: fragment.bridge.tests.support.fakes.Input) needs { bridge.All } {
+    let threads = paths.join(home, "fake-threads")
+    let n = 0u64
+    // bounded by its input: one line per pass
+    while input.next() is .Some(line) {
+        let v = (try js.parse(line)).ok() ?? std.json.Value.Null
+        let id = js.at(v, "id")
+        let params = js.at(v, "params")
+        n += 1
+        match js.word(v, "method") {
+            "initialize" => fragment.bridge.tests.support.fakes.say(who_it_is(id)),
+            "thread/start" => {
+                let thread = "${base.fmt(os.pid(), "x")}-${os.now_ns()}-$n"
+                base.sure((try files.create_dir_all(threads)), "its threads")
+                base.sure((try files.write(paths.join(threads, thread), b"")), "its thread")
+                fragment.bridge.tests.support.fakes.say(js.obj([("id", id), ("result", js.obj([("thread", js.obj([("id", js.text(thread))]))]))]))
+            }
+            "thread/resume" => {
+                let thread = js.word(params, "threadId")
+                if js.at(cfg, "resume_refused") is .Str { value: why } {
+                    refuses(id, why)
+                } else if !thread.is_empty() && files.is_file(paths.join(threads, thread)) {
+                    fragment.bridge.tests.support.fakes.say(js.obj([("id", id), ("result", js.obj([("thread", js.obj([("id", js.text(thread))]))]))]))
+                } else {
+                    refuses(id, "no rollout found for thread id $thread")
+                }
+            }
+            "turn/start" => {
+                let (thread, turn) = (js.at(params, "threadId"), "turn-$n")
+                let text = "echo: ${js.word(js.nth(js.at(params, "input"), 0), "text")}"
+                let running = js.obj([("id", js.text(turn)), ("status", js.text("inProgress")), ("items", js.list([]))])
+                fragment.bridge.tests.support.fakes.say(js.obj([("id", id), ("result", js.obj([("turn", running.clone())]))]))
+                tells("turn/started", [("threadId", thread.clone()), ("turn", running)])
+                let about: Vec<(str, std.json.Value)> = [("threadId", thread.clone()), ("turnId", js.text(turn))]
+                tells("item/started", seq.joined(about, [("item", js.obj([("type", js.text("agentMessage")), ("id", js.text("msg-$n")), ("text", js.text(""))]))]))
+                tells("item/agentMessage/delta", seq.joined(about, [("itemId", js.text("msg-$n")), ("delta", js.text(text))]))
+                tells("item/completed", seq.joined(about, [("item", js.obj([("type", js.text("agentMessage")), ("id", js.text("msg-$n")), ("text", js.text(text)), ("phase", js.text("final_answer"))]))]))
+                tells("turn/completed", [("threadId", thread), ("turn", js.obj([("id", js.text(turn)), ("status", js.text("completed")), ("items", js.list([])), ("error", .Null)]))])
+            }
+            "" => {}
+            _ => if !(id is .Null) { fragment.bridge.tests.support.fakes.say(js.obj([("id", id), ("result", js.obj([]))])) },
+        }
+    }
+}
+
+priv fn refuses(id: std.json.Value, why: str) needs { bridge.All } {
+    fragment.bridge.tests.support.fakes.say(js.obj([("id", id.clone()), ("error", js.obj([("code", js.of(-32600i64)), ("message", js.text(why))]))]))
+}
+
+priv fn tells(method: str, params: [(str, std.json.Value)]) needs { bridge.All } {
+    fragment.bridge.tests.support.fakes.say(js.obj([("method", js.text(method)), ("params", js.obj(params.to_vec()))]))
+}
+
+/// Lines of the account, its plan, its servers, hooks and settings: passed
+/// on, never written (a recording is public).
+pub fn unwritten(v: std.json.Value) -> bool {
+    let m = js.word(v, "method")
+    let begins: [str; 5] = ["account/", "mcpServer/", "hook/", "remoteControl/", "app/"]
+    let whole: [str; 7] = ["skills/changed", "thread/tokenUsage/updated", "thread/settings/updated", "warning", "configWarning", "deprecationNotice", "guardianWarning"]
+    begins.any({ b => m.starts_with(b) }) || seq.has(whole, m) || js.word(js.at(js.at(v, "params"), "item"), "type") == "hookPrompt"
+}
+
+/// Why a line is not to be recorded, when it is not.
+pub fn refused(v: std.json.Value, line: str) -> Option<str> {
+    let method = js.word(v, "method")
+    if (method == "thread/start" || method == "thread/resume") && js.word(js.at(v, "params"), "model") != RECORD_MODEL {
+        return .Some("fake-codex records only threads on $RECORD_MODEL: $line")
+    }
+    .None
+}
+
+/// Whether a recording's Codex home holds nothing its person wrote but
+/// their login: no instructions, settings, servers or hooks of theirs
+/// reach a recording, which is public. (What Codex makes there itself is
+/// no one's: its state, its skills' folder, and the folders it trusts in
+/// its `config.toml`.)
+priv fn isolated(home: str) -> bool needs { bridge.All } {
+    let config = (try files.read_to_string(paths.join(home, "config.toml"))).ok() ?? ""
+    for l in config.lines() {
+        let l = base.trim(l)
+        if !(l.is_empty() || (l.starts_with("[projects.") && l.ends_with("]")) || l.starts_with("trust_level = ")) {
+            return false
+        }
+    }
+    for f in ["AGENTS.md", "AGENTS.override.md", "hooks.json"] {
+        if files.exists(paths.join(home, f)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn record(cfg: std.json.Value, args: [str], move input: fragment.bridge.tests.support.fakes.Input) needs { bridge.All } {
+    let home = js.word(cfg, "home")
+    if !isolated(home) {
+        os.warn("fake-codex records only in a Codex home with nothing but a login: $home")
+        os.exit<()>(3)
+    }
+    let (_, path) = fragment.bridge.tests.support.fakes.next_file(js.word(cfg, "out"), "recorded")
+    // its instructions are its working folder's alone, as on a computer:
+    // none from the repository a test's folder sits in
+    let cmd = proc.Command.new(js.word(cfg, "real")).args(["-c", "project_root_markers=[]"]).args(args).env("CODEX_HOME", home)
+    fragment.bridge.tests.support.fakes.records(.Codex, cmd, path, args, input)
+}
+
+/// A recorded line, without the machine or the account it was recorded
+/// on: its client's and the server's own descriptions, a thread's file and
+/// instructions' paths, a turn's items (each said on its own line before),
+/// its working directory (where its tools ran) the image's,
+/// `/data/work/<agent>`, its home `~`, and its user's name, as a word,
+/// `user`.
+pub fn scrub(v: std.json.Value) -> std.json.Value needs { bridge.All } {
+    let v = v.clone()
+    for at in ["result", "params"] {
+        let o = js.at(v, at)
+        if !(o is .Object { .. }) { continue }
+        for k in ["userAgent", "codexHome", "instructionSources", "runtimeWorkspaceRoots"] {
+            let _ = js.drop(mut o, k)
+        }
+        let t = js.at(o, "thread")
+        if t is .Object { .. } {
+            for k in ["path", "environments", "gitInfo", "originator"] {
+                let _ = js.drop(mut t, k)
+            }
+            js.put(mut o, "thread", t)
+        }
+        let t = js.at(o, "turn")
+        if t is .Object { .. } {
+            js.put(mut t, "items", js.list([]))
+            js.put(mut o, "turn", t)
+        }
+        js.put(mut v, at, o)
+    }
+    let home = os.env("HOME") ?? ""
+    (try js.parse(fragment.bridge.tests.support.fakes.unnamed(js.raw_of(v), [home.clone()], home))).ok() ?? v
+}

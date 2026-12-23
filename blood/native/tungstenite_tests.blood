@@ -1,0 +1,372 @@
+/// What tungstenite 0.29.0 itself made of these bytes, recorded by a Rust
+/// program: frames as they came, with a limit of 64 bytes to a message and
+/// 48 to a frame, then the end; and both sides' handshakes.
+namespace wsock
+
+priv const KEY: str = "dGhlIHNhbXBsZSBub25jZQ=="
+
+priv fn unhex(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(text)
+    let digit = 0u8
+    for i in 0..b.len() {
+        let d = if b[i] >= 97 { b[i] - 87 } else { b[i] - 48 }
+        if i % 2 == 0 {
+            digit = d
+        } else {
+            out.push(digit * 16 + d)
+        }
+    }
+    out
+}
+
+priv fn hexed(b: [u8]) -> str {
+    let out = ""
+    for c in b {
+        out.push(base.fmt(c.to_u64(), "02x"))
+    }
+    out
+}
+
+/// All that comes on `s` until its end.
+priv fn all_of(s: net.Stream) -> Vec<u8> needs { task.All } {
+    let out: Vec<u8> = []
+    let buf = Vec.zeroed_u8(65_536)
+    loop {
+        let n = s.read(mut buf[0..65_536]) ?? 0
+        if n == 0 {
+            return out
+        }
+        out.push_bytes(buf[0..n])
+    }
+}
+
+/// Small frames of a client with their masks taken off.
+priv fn bare(b: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at = 0u64
+    while at + 6 <= b.len() {
+        let n = (b[at + 1] & 0x7F).to_u64()
+        out.push(b[at])
+        out.push(n.to_u8())
+        out.push_bytes(masked(b[at + 6..at + 6 + n], [b[at + 2], b[at + 3], b[at + 4], b[at + 5]]))
+        at += 6 + n
+    }
+    out
+}
+
+priv fn event(m: Message) -> str {
+    match m {
+        .Text { text } => "text $text",
+        .Binary { bytes } => "binary ${hexed(bytes)}",
+        .Ping { bytes } => "ping ${hexed(bytes)}",
+        .Pong { bytes } => "pong ${hexed(bytes)}",
+        .Close { code, reason } => if code is .Some(c) { "close $c $reason" } else { "close" },
+    }
+}
+
+/// What a socket reads of `bytes`, and what it sends back.
+priv fn read_as(server: bool, bytes: Vec<u8>) -> (str, str) needs { task.All } fails { os.Error } {
+    let (near, far) = net.pair()?
+    let ws = over(move near, server, Limits { message_bytes: 64, frame_bytes: 48 }, [])
+    let _ = try far.write_all(bytes)
+    let _ = try far.shutdown_write()
+    let events = ""
+    loop {
+        match ws.recv() {
+            .Some(.Ok(m)) => {
+                events.push(event(m))
+                events.push("|")
+            }
+            .Some(.Err(e)) => {
+                events.push("error $e")
+                break
+            }
+            .None => {
+                events.push("end")
+                break
+            }
+        }
+    }
+    ws.free()
+    let sent = all_of(far)
+    far.close()
+    (events, hexed(if server { sent } else { bare(sent) }))
+}
+
+test "frames are read, refused and answered as tungstenite does" {
+    provide { task.Host } {
+        let n = 0u64
+        for (server, bytes, events, sent) in frames_read() {
+            let (got, back) = read_as(server, unhex(bytes))?
+            assert "$server $bytes $got => $back" == "$server $bytes $events => $sent"
+            n += 1
+        }
+        assert n == 134
+    }
+}
+
+priv fn given(hs: Vec<(str, str)>) -> http.Headers {
+    let h = http.headers()
+    h.add("sec-websocket-key", KEY)
+    for (name, value) in hs {
+        h.add(name, value)
+    }
+    h
+}
+
+/// What a client says to a server that says `answer`, and what it makes of
+/// that.
+priv fn asked(url: str, hs: Vec<(str, str)>, answer: str) -> (str, str) needs { task.All } fails { os.Error } {
+    let (near, far) = net.pair()?
+    let _ = try far.write_all(std.bytes.of_str(answer))
+    let _ = try far.shutdown_write()
+    let says = match move (try connect_over(move near, url, given(hs), Limits {}, clock.after(os.secs(5)))) {
+        .Ok(ws) => {
+            let n = ws.headers.all.len()
+            ws.free()
+            "open $n"
+        }
+        .Err(.Refused { status, body }) => "HTTP error: $status ${http.reason(status)} ${std.text.from_utf8_lossy(body)}",
+        .Err(e) => "$e",
+    }
+    let sent = std.text.from_utf8_lossy(all_of(far))
+    far.close()
+    (sent, says)
+}
+
+test "a client's handshake is tungstenite's" {
+    provide { task.Host } {
+        for (url, hs, sent, says) in client_asked() {
+            let (got, came) = asked(url, hs, GOOD)?
+            assert "$url $got $came" == "$url $sent $says"
+        }
+        for (hs, answer, says) in client_heard() {
+            let (_, came) = asked("ws://h.x:81/a/b?c=d", hs, answer)?
+            assert "$answer $came" == "$answer $says"
+        }
+    }
+}
+
+/// What a server answers to `ask`, and what it makes of it.
+priv fn served(ask: str) -> (str, str) needs { task.All } fails { os.Error } {
+    let (near, far) = net.pair()?
+    let _ = try far.write_all(std.bytes.of_str(ask))
+    let _ = try far.shutdown_write()
+    let says = match move (try accept_over(move near, Limits {}, clock.after(os.secs(5)))) {
+        .Ok(ws) => {
+            ws.free()
+            "open"
+        }
+        .Err(e) => "$e",
+    }
+    let sent = std.text.from_utf8_lossy(all_of(far))
+    far.close()
+    (sent, says)
+}
+
+test "a server's handshake is tungstenite's" {
+    provide { task.Host } {
+        for (ask, sent, says) in server_asked() {
+            let (got, came) = served(ask)?
+            assert "$ask $got $came" == "$ask $sent $says"
+        }
+    }
+}
+
+priv const GOOD: str = "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+
+/// Whether a server reads them, the bytes, what came of them, and what was
+/// sent back (a client's with no mask).
+priv fn frames_read() -> Vec<(bool, str, str, str)> {
+    [
+        (false, "810568656c6c6f", "text hello|error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (true, "81851122334479475f287e", "text hello|error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (false, "8100", "text |error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (true, "818011223344", "text |error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (false, "8203000102", "binary 000102|error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (true, "828311223344112331", "binary 000102|error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (false, "890201028a0103010748656c6c6f2c208006576f726c64218203010203", "ping 0102|pong 03|text Hello, World!|binary 010203|error WebSocket protocol error: Connection reset without closing handshake", "8a020102"),
+        (true, "89821122334410208a81112233441201871122334459475f287e0e13808611223344464d41287503828311223344102030", "ping 0102|pong 03|text Hello, World!|binary 010203|error WebSocket protocol error: Connection reset without closing handshake", "8a020102"),
+        (false, "010161890178000162800163810164", "ping 78|text abc|text d|error WebSocket protocol error: Connection reset without closing handshake", "8a0178"),
+        (true, "0181112233447089811122334469008111223344738081112233447281811122334475", "ping 78|text abc|text d|error WebSocket protocol error: Connection reset without closing handshake", "8a0178"),
+        (false, "8800", "close|end", "8800"),
+        (true, "888011223344", "close|end", "8800"),
+        (false, "880503e862796581056166746572", "close 1000 bye|error WebSocket protocol error: Remote sent after having closed", "880503e8627965"),
+        (true, "88851122334412ca513d748185112233447044472163", "close 1000 bye|end", "880503e8627965"),
+        (false, "880103", "error WebSocket protocol error: Invalid close sequence", ""),
+        (true, "88811122334412", "error WebSocket protocol error: Invalid close sequence", ""),
+        (false, "880303e8ff", "error UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 0", ""),
+        (true, "88831122334412cacc", "error UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 0", ""),
+        (true, "888311223344112241", "close 1002 Protocol violation|end", "881403ea50726f746f636f6c2076696f6c6174696f6e"),
+        (true, "88831122334412c541", "close 1002 Protocol violation|end", "881403ea50726f746f636f6c2076696f6c6174696f6e"),
+        (true, "88831122334412cb41", "close 1001 r|end", "880303e972"),
+        (true, "88831122334412c841", "close 1002 r|end", "880303ea72"),
+        (true, "88831122334412c941", "close 1003 r|end", "880303eb72"),
+        (true, "88831122334412ce41", "close 1002 Protocol violation|end", "881403ea50726f746f636f6c2076696f6c6174696f6e"),
+        (true, "88831122334412cf41", "close 1002 Protocol violation|end", "881403ea50726f746f636f6c2076696f6c6174696f6e"),
+        (true, "88831122334412cc41", "close 1002 Protocol violation|end", "881403ea50726f746f636f6c2076696f6c6174696f6e"),
+        (true, "88831122334412cd41", "close 1007 r|end", "880303ef72"),
+        (true, "88831122334412d041", "close 1010 r|end", "880303f272"),
+        (true, "88831122334412d141", "close 1011 r|end", "880303f372"),
+        (true, "88831122334412d641", "close 1012 r|end", "880303f472"),
+        (true, "88831122334412d741", "close 1013 r|end", "880303f572"),
+        (true, "88831122334412d441", "close 1002 Protocol violation|end", "881403ea50726f746f636f6c2076696f6c6174696f6e"),
+        (true, "88831122334412d541", "close 1002 Protocol violation|end", "881403ea50726f746f636f6c2076696f6c6174696f6e"),
+        (true, "88831122334412da41", "close 1002 Protocol violation|end", "881403ea50726f746f636f6c2076696f6c6174696f6e"),
+        (true, "8883112233441a9541", "close 1002 Protocol violation|end", "881403ea50726f746f636f6c2076696f6c6174696f6e"),
+        (true, "8883112233441a9a41", "close 3000 r|end", "88030bb872"),
+        (true, "8883112233441ebd41", "close 3999 r|end", "88030f9f72"),
+        (true, "8883112233441e8241", "close 4000 r|end", "88030fa072"),
+        (true, "88831122334402a541", "close 4999 r|end", "8803138772"),
+        (true, "88831122334402aa41", "close 1002 Protocol violation|end", "881403ea50726f746f636f6c2076696f6c6174696f6e"),
+        (true, "888311223344eedd41", "close 1002 Protocol violation|end", "881403ea50726f746f636f6c2076696f6c6174696f6e"),
+        (false, "880203e98800", "close 1001 |error WebSocket protocol error: Remote sent after having closed", "880203e9"),
+        (true, "88821122334412cb888011223344", "close 1001 |end", "880203e9"),
+        (false, "8901618901628800", "ping 61|ping 62|close|end", "8a01618a01628800"),
+        (true, "8981112233447089811122334473888011223344", "ping 61|ping 62|close|end", "8a01618a01628800"),
+        (false, "c10178", "error WebSocket protocol error: Reserved bits are non-zero", ""),
+        (true, "c1811122334469", "error WebSocket protocol error: Reserved bits are non-zero", ""),
+        (false, "a10178", "error WebSocket protocol error: Reserved bits are non-zero", ""),
+        (true, "a1811122334469", "error WebSocket protocol error: Reserved bits are non-zero", ""),
+        (false, "910178", "error WebSocket protocol error: Reserved bits are non-zero", ""),
+        (true, "91811122334469", "error WebSocket protocol error: Reserved bits are non-zero", ""),
+        (false, "830178", "error WebSocket protocol error: Encountered invalid opcode: 3", ""),
+        (true, "83811122334469", "error WebSocket protocol error: Encountered invalid opcode: 3", ""),
+        (false, "870178", "error WebSocket protocol error: Encountered invalid opcode: 7", ""),
+        (true, "87811122334469", "error WebSocket protocol error: Encountered invalid opcode: 7", ""),
+        (false, "8b0178", "error WebSocket protocol error: Encountered invalid opcode: 11", ""),
+        (true, "8b811122334469", "error WebSocket protocol error: Encountered invalid opcode: 11", ""),
+        (false, "8f0178", "error WebSocket protocol error: Encountered invalid opcode: 15", ""),
+        (true, "8f811122334469", "error WebSocket protocol error: Encountered invalid opcode: 15", ""),
+        (false, "090178", "error WebSocket protocol error: Fragmented control frame", ""),
+        (true, "09811122334469", "error WebSocket protocol error: Fragmented control frame", ""),
+        (false, "0800", "error WebSocket protocol error: Fragmented control frame", ""),
+        (true, "088011223344", "error WebSocket protocol error: Fragmented control frame", ""),
+        (false, "897d7878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878", "error Space limit exceeded: Message too long: 125 > 48", ""),
+        (true, "89fd11223344695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c69", "error Space limit exceeded: Message too long: 125 > 48", ""),
+        (false, "897e007e787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878", "error Space limit exceeded: Message too long: 126 > 48", ""),
+        (true, "89fe007e11223344695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a", "error Space limit exceeded: Message too long: 126 > 48", ""),
+        (false, "892878787878787878787878787878787878787878787878787878787878787878787878787878787878", "ping 78787878787878787878787878787878787878787878787878787878787878787878787878787878|error WebSocket protocol error: Connection reset without closing handshake", "8a2878787878787878787878787878787878787878787878787878787878787878787878787878787878"),
+        (true, "89a811223344695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c", "ping 78787878787878787878787878787878787878787878787878787878787878787878787878787878|error WebSocket protocol error: Connection reset without closing handshake", "8a2878787878787878787878787878787878787878787878787878787878787878787878787878787878"),
+        (false, "800178", "error WebSocket protocol error: Continue frame but nothing to continue", ""),
+        (true, "80811122334469", "error WebSocket protocol error: Continue frame but nothing to continue", ""),
+        (false, "000178", "error WebSocket protocol error: Continue frame but nothing to continue", ""),
+        (true, "00811122334469", "error WebSocket protocol error: Continue frame but nothing to continue", ""),
+        (false, "010178810179", "error WebSocket protocol error: While waiting for more fragments received: TEXT", ""),
+        (true, "0181112233446981811122334468", "error WebSocket protocol error: While waiting for more fragments received: TEXT", ""),
+        (false, "020178820179", "error WebSocket protocol error: While waiting for more fragments received: BINARY", ""),
+        (true, "0281112233446982811122334468", "error WebSocket protocol error: While waiting for more fragments received: BINARY", ""),
+        (false, "010178020179", "error WebSocket protocol error: While waiting for more fragments received: BINARY", ""),
+        (true, "0181112233446902811122334468", "error WebSocket protocol error: While waiting for more fragments received: BINARY", ""),
+        (false, "8130797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979", "text yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy|error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (true, "81b011223344685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d", "text yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy|error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (false, "813179797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979797979", "error Space limit exceeded: Message too long: 49 > 48", ""),
+        (true, "81b111223344685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d685b4a3d68", "error Space limit exceeded: Message too long: 49 > 48", ""),
+        (false, "827f0000000000011170", "error Space limit exceeded: Message too long: 70000 > 48", ""),
+        (true, "82ff000000000001117011223344", "error Space limit exceeded: Message too long: 70000 > 48", ""),
+        (false, "827f0000010000000000", "error Space limit exceeded: Message too long: 1099511627776 > 48", ""),
+        (true, "82ff000001000000000011223344", "error Space limit exceeded: Message too long: 1099511627776 > 48", ""),
+        (false, "02287878787878787878787878787878787878787878787878787878787878787878787878787878787800187878787878787878787878787878787878787878787878788000", "binary 78787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878|error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (true, "02a811223344695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c009811223344695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c808011223344", "binary 78787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878|error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (false, "0228787878787878787878787878787878787878787878787878787878787878787878787878787878780018787878787878787878787878787878787878787878787878800179", "error Space limit exceeded: Message too long: 65 > 64", ""),
+        (true, "02a811223344695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c009811223344695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c80811122334468", "error Space limit exceeded: Message too long: 65 > 64", ""),
+        (false, "012878787878787878787878787878787878787878787878787878787878787878787878787878787878801978787878787878787878787878787878787878787878787878", "error Space limit exceeded: Message too long: 65 > 64", ""),
+        (true, "01a811223344695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c809911223344695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c695a4b3c69", "error Space limit exceeded: Message too long: 65 > 64", ""),
+        (false, "8101ff", "error UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 0", ""),
+        (true, "818111223344ee", "error UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 0", ""),
+        (false, "81046162e282", "error UTF-8 encoding error: incomplete utf-8 byte sequence from index 2", ""),
+        (true, "8184112233447040d1c6", "error UTF-8 encoding error: incomplete utf-8 byte sequence from index 2", ""),
+        (false, "81056162e228a1", "error UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 2", ""),
+        (true, "8185112233447040d16cb0", "error UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 2", ""),
+        (false, "810461eda080", "error UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 1", ""),
+        (true, "81841122334470cf93c4", "error UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 1", ""),
+        (false, "8108f09f9880f4908080", "error UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 4", ""),
+        (true, "818811223344e1bdabc4e5b2b3c4", "error UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 4", ""),
+        (false, "8102c0af", "error UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 0", ""),
+        (true, "818211223344d18d", "error UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 0", ""),
+        (false, "8104f0808080", "error UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 0", ""),
+        (true, "818411223344e1a2b3c4", "error UTF-8 encoding error: invalid utf-8 sequence of 1 bytes from index 0", ""),
+        (false, "0102e2828002ac21", "text €!|error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (true, "018211223344f3a0808211223344bd03", "text €!|error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (false, "0101e20001820001ac8000", "text €|error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (true, "018111223344f300811122334493008111223344bd808011223344", "text €|error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (false, "010261ff800178", "error UTF-8 encoding error: �", ""),
+        (true, "01821122334470dd80811122334469", "error UTF-8 encoding error: �", ""),
+        (false, "0102e2828000", "error UTF-8 encoding error: incomplete string: Incomplete { buffer: [226, 130, 0, 0], buffer_len: 2 }", ""),
+        (true, "018211223344f3a0808011223344", "error UTF-8 encoding error: incomplete string: Incomplete { buffer: [226, 130, 0, 0], buffer_len: 2 }", ""),
+        (false, "0102e282800128", "error UTF-8 encoding error: �", ""),
+        (true, "018211223344f3a080811122334439", "error UTF-8 encoding error: �", ""),
+        (false, "01026f6b0002f09f80039880ff", "error UTF-8 encoding error: �", ""),
+        (true, "0182112233447e49008211223344e1bd80831122334489a2cc", "error UTF-8 encoding error: �", ""),
+        (true, "810462617265", "error WebSocket protocol error: Received an unmasked frame from client", ""),
+        (false, "8186112233447c43402f7446", "error WebSocket protocol error: Received a masked frame from server", ""),
+        (true, "8182112233447e49810462617265", "text ok|error WebSocket protocol error: Received an unmasked frame from client", ""),
+        (false, "", "error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (false, "81", "error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (false, "8107", "error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (false, "8107637574", "error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (false, "8107637574206f66", "error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (false, "82287a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a8107637574206f6666", "binary 7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a|text cut off|error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (true, "", "error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (true, "81", "error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (true, "8187", "error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (true, "8187112233", "error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (true, "818711223344725747647e44", "error WebSocket protocol error: Connection reset without closing handshake", ""),
+        (true, "82a8112233446b58493e6b58493e6b58493e6b58493e6b58493e6b58493e6b58493e6b58493e6b58493e6b58493e818711223344725747647e4455", "binary 7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a|text cut off|error WebSocket protocol error: Connection reset without closing handshake", ""),
+    ]
+}
+
+priv fn client_asked() -> Vec<(str, Vec<(str, str)>, str, str)> {
+    [
+        ("ws://h.x:81/a/b?c=d", [], "GET /a/b?c=d HTTP/1.1\r\nHost: h.x:81\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "open 3"),
+        ("ws://h.x", [], "GET / HTTP/1.1\r\nHost: h.x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "open 3"),
+        ("wss://h.x/q", [], "GET /q HTTP/1.1\r\nHost: h.x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "open 3"),
+        ("http://h.x/", [], "", "URL error: URL scheme not supported"),
+        ("nope", [], "", "URL error: URL scheme not supported"),
+        ("ws://h.x:81/a/b?c=d", [("x-a", "1"), ("authorization", "Bearer t"), ("origin", "http://o"), ("x-b", "2"), ("x-c", "3"), ("cookie", "c")], "GET /a/b?c=d HTTP/1.1\r\nHost: h.x:81\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\ncookie: c\r\nx-c: 3\r\nx-b: 2\r\nOrigin: http://o\r\nauthorization: Bearer t\r\nx-a: 1\r\n\r\n", "open 3"),
+        ("ws://h.x:81/a/b?c=d", [("host", "other"), ("x-a", "1")], "GET /a/b?c=d HTTP/1.1\r\nHost: other\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nx-a: 1\r\n\r\n", "open 3"),
+    ]
+}
+
+priv fn client_heard() -> Vec<(Vec<(str, str)>, str, str)> {
+    [
+        ([], "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", "open 3"),
+        ([], "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nsec-websocket-protocol: a\r\n\r\n", "WebSocket protocol error: SubProtocol error: Server sent a subprotocol but none was requested"),
+        ([("sec-websocket-protocol", "a, b")], "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", "WebSocket protocol error: SubProtocol error: Server sent no subprotocol"),
+        ([("sec-websocket-protocol", "a, b")], "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nsec-websocket-protocol: b\r\n\r\n", "open 4"),
+        ([("sec-websocket-protocol", "a, b")], "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nsec-websocket-protocol: c\r\n\r\n", "WebSocket protocol error: SubProtocol error: Server sent an invalid subprotocol"),
+        ([], "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: s4pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", "WebSocket protocol error: Key mismatch in \"Sec-WebSocket-Accept\" header"),
+        ([], "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nx: y\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", "WebSocket protocol error: No \"Upgrade: websocket\" header"),
+        ([], "HTTP/1.1 101 Switching Protocols\r\nx: y\r\nupgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", "WebSocket protocol error: No \"Connection: upgrade\" header"),
+        ([], "HTTP/1.1 101 Switching Protocols\r\nconnection: keep-alive, Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", "WebSocket protocol error: No \"Connection: upgrade\" header"),
+        ([], "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: WebSocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", "open 3"),
+        ([], "HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\n\r\nno", "HTTP error: 401 Unauthorized no"),
+        ([], "HTTP/1.1 200 OK\r\n\r\n", "HTTP error: 200 OK "),
+        ([], "HTTP/1.1 302 F\r\nlocation: /x\r\n\r\n", "HTTP error: 302 Found "),
+        ([], "HTTP/1.0 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", "WebSocket protocol error: HTTP version must be 1.1 or higher"),
+        ([], "", "WebSocket protocol error: Handshake not finished"),
+        ([], "HTTP/1.1 101 Sw", "WebSocket protocol error: Handshake not finished"),
+        ([], "SSH-2.0\r\n\r\n", "WebSocket protocol error: httparse error: invalid HTTP version"),
+        ([], "HTTP/1.1 abc\r\n\r\n", "WebSocket protocol error: httparse error: invalid response status"),
+        ([], "HTTP/1.1 200 OK\r\nbad\r\n\r\n", "WebSocket protocol error: httparse error: invalid header name"),
+    ]
+}
+
+priv fn server_asked() -> Vec<(str, str, str)> {
+    [
+        ("GET /x HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", "open"),
+        ("POST /x HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "", "WebSocket protocol error: Unsupported HTTP method used - only GET is allowed"),
+        ("GET /x HTTP/1.0\r\nHost: h\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "", "WebSocket protocol error: HTTP version must be 1.1 or higher"),
+        ("GET /x HTTP/1.1\r\nHost: h\r\nX: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "", "WebSocket protocol error: No \"Connection: upgrade\" header"),
+        ("GET /x HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, Upgrade\r\nX: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "", "WebSocket protocol error: No \"Upgrade: websocket\" header"),
+        ("GET /x HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 12\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "", "WebSocket protocol error: No \"Sec-WebSocket-Version: 13\" header"),
+        ("GET /x HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nX: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "", "WebSocket protocol error: No \"Sec-WebSocket-Version: 13\" header"),
+        ("GET /x HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nX: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "", "WebSocket protocol error: No \"Sec-WebSocket-Key\" header"),
+        ("GET /x HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\nmore", "", "WebSocket protocol error: Junk after client request"),
+        ("G@T /x HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "", "WebSocket protocol error: httparse error: invalid token"),
+        ("GET /x HTTP/1.1\r\nHost: h\r\nConnection: ke", "", "WebSocket protocol error: Handshake not finished"),
+        ("", "", "WebSocket protocol error: Handshake not finished"),
+        ("GET /x HTTP/1.1\r\nHost: h\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", "open"),
+    ]
+}

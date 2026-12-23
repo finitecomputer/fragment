@@ -1,0 +1,121 @@
+namespace fragment.cli.sync.conflicts
+
+test "conflict both changed saves remote copy" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("shared.txt", b"base".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("conflict")
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            // remote side changes it
+            let other = fragment.cli.sync.tests.tmpdir("conflict-other")
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", other, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            files.write(paths.join(other, "shared.txt"), b"theirs")?
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", other, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Push))?
+            // local side changes it too
+            files.write(paths.join(dir, "shared.txt"), b"ours")?
+            let report = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert report.conflicts.len() == 1
+            assert report.exit_code() == 3
+            assert files.read(paths.join(dir, "shared.txt"))? == b"ours" // local keeps ours
+            // the copy name splits stem/ext like the old engine: shared.conflict-<ts>-<w>.txt
+            let copy = seq.keep(files.read_dir(dir)?, { e => e.name.starts_with("shared.conflict-") })
+            assert copy.len() == 1 // remote copy saved beside it
+            let copy_bytes = files.read(copy[0].path)?
+            assert copy_bytes == b"theirs"
+            assert mock.file_at("t--k3x9", "main", "shared.txt") == .Some(b"theirs".to_vec()) // remote untouched by our conflict
+            let _ = try files.remove_dir_all(dir)
+            let _ = try files.remove_dir_all(other)
+        })
+    }
+}
+
+/// Goal: a conflict on `a` is recorded even when one on `a.md` was
+/// recorded first. Method: record them in that order within one pass
+/// (the pull walks a HashMap, so in a real pass the order is chance);
+/// matching report text found "a.md (remote copy: …)" starting with "a"
+/// and skipped `a` silently, on every pass.
+test "conflicts are tracked by path not report text" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a", b"theirs a".to_vec()), ("a.md", b"theirs a.md".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("conflict-paths")
+            files.write(paths.join(dir, "a"), b"ours a")?
+            files.write(paths.join(dir, "a.md"), b"ours a.md")?
+            let storage = fragment.cli.codestorage.CodeStorage.connect(c, "t--k3x9", fragment.cli.codestorage.Wants.Write)?
+            let listing = fragment.cli.sync.listing.list_main(storage)?
+            let local = fragment.cli.sync.scan.scan_local(dir, .None, fragment.cli.sync.scan.Reader.Audit)?.files
+            let state = fragment.cli.sync.journal.SyncState { schema_version: 3, name: "t--k3x9", host: .None, repo: .None, files: sorted.Map.new() }
+            let report = fragment.cli.sync.report.Report.default()
+            let recorded: Set<fragment.proto.RepoPath> = Set.new()
+            for path in ["a.md", "a", "a.md", "a"] {
+                let ctx = ConflictCtx { storage: storage.clone(), blobs: fragment.cli.blobs.Blobs.new(c, "t--k3x9"), dir: dir.clone(), writer_id: "deadbeef" }
+                record_conflicts(ctx, local, listing, mut state, mut report, mut recorded, [fragment.cli.sync.tests.rp(path)])?
+            }
+            assert report.conflicts.len() == 2 // each path once: {:?}
+            assert report.conflicts[0].starts_with("a.md (remote copy: a.conflict-") // {:?}
+            assert report.conflicts[1].starts_with("a (remote copy: a.conflict-") // {:?}
+            let copies = fragment.cli.sync.tests.conflict_copies(dir)
+            assert copies.contains("theirs a") && copies.contains("theirs a.md") // both remote copies saved
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+test "pull records both a and a md conflicts" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a", b"base a".to_vec()), ("a.md", b"base a.md".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("pull-conflict-paths")
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            let _ = mock.external_commit("t--k3x9", "main", [("a", .Some(b"theirs a".to_vec())), ("a.md", .Some(b"theirs a.md".to_vec()))], "theirs")
+            // a different size, so the scan re-hashes whatever the mtime says
+            files.write(paths.join(dir, "a"), b"ours, a")?
+            files.write(paths.join(dir, "a.md"), b"ours, a.md")?
+            let report = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            let named: Vec<str> = seq.map(report.conflicts, { c => c.split(" ")[0].clone() })
+            named.sort()
+            assert named == ["a", "a.md"] // {:?}
+            assert files.read(paths.join(dir, "a"))? == b"ours, a"
+            assert files.read(paths.join(dir, "a.md"))? == b"ours, a.md"
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+priv fn text_at(dir: str, name: str) -> str needs { fcli.All } {
+    base.sure(try files.read_to_string(paths.join(dir, name)), "it is there")
+}
+
+/// Goal: a conflict copy never replaces a file, an earlier copy of the
+/// same second included: each takes the next free name. Invalid: past
+/// `COPIES_A_SECOND` of one second, or through a symlinked folder, none
+/// is saved, and nothing is written. Method: `save_copy` at one fixed
+/// second, over a copy someone is editing.
+test "a conflict copy never replaces a file" {
+    provide { fcli.Host } {
+        let dir = fragment.cli.sync.tests.tmpdir("copy-names")
+        files.write_text(paths.join(dir, "a.conflict-7-deadbeef.md"), "my merge, half done")?
+        assert save_copy(dir, fragment.cli.sync.tests.rp("a.md"), "deadbeef", 7, b"v2")? == .Ok(fragment.cli.sync.tests.rp("a.conflict-7-2-deadbeef.md"))
+        assert save_copy(dir, fragment.cli.sync.tests.rp("a.md"), "deadbeef", 7, b"v3")? == .Ok(fragment.cli.sync.tests.rp("a.conflict-7-3-deadbeef.md"))
+        assert (text_at(dir, "a.conflict-7-deadbeef.md"), text_at(dir, "a.conflict-7-2-deadbeef.md"), text_at(dir, "a.conflict-7-3-deadbeef.md")) == ("my merge, half done", "v2", "v3")
+        assert save_copy(dir, fragment.cli.sync.tests.rp("n/b"), "deadbeef", 7, b"x")? == .Ok(fragment.cli.sync.tests.rp("n/b.conflict-7-deadbeef")) // its folder is made
+
+        for n in 4..=COPIES_A_SECOND {
+            files.write_text(paths.join(dir, "a.conflict-7-$n-deadbeef.md"), "taken")?
+        }
+        let before = files.read_dir(dir)?.len()
+        let full = base.refusal(save_copy(dir, fragment.cli.sync.tests.rp("a.md"), "deadbeef", 7, b"v4")?)
+        assert full.contains("this second") && files.read_dir(dir)?.len() == before // {full}
+        {
+            let outside = fragment.cli.sync.tests.tmpdir("copy-names-outside")
+            files.symlink(outside, paths.join(dir, "cfg"))?
+            let linked = base.refusal(save_copy(dir, fragment.cli.sync.tests.rp("cfg/c.md"), "deadbeef", 7, b"x")?)
+            assert linked.contains("is a symlink") && files.read_dir(outside)?.len() == 0 // {linked}
+            let _ = try files.remove_dir_all(outside)
+        }
+        let _ = try files.remove_dir_all(dir)
+    }
+}

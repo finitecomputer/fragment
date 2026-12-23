@@ -1,0 +1,832 @@
+/// A private agent (docs/api.md, "A private agent"; FIN-622, milestone
+/// 1): the deployment lists the suite's operator's private home
+/// (`FRAGMENT_PRIVATE_HOMES`), whose door here is the real passkey door
+/// (crates/identity-door), trusting the key the admin asks it with
+/// (`PRIVATE_HOME_KEY`). The home's own page is a stand-in on the door's
+/// origin (a home's shell is a cell of its own, which this run doesn't
+/// start): it lets the pages `framed_by` names frame it, as a home's
+/// shell does once its `FRAGMENT_EMBEDDED_BY` names the platform, and
+/// every other path is the door's. Valid: the operator's own view names
+/// their home and anyone else's nothing; the shell's page may frame it;
+/// asked, the door is asked for the operator's own email, never the
+/// request's, and its invite is where they go; Settings offers it, and the
+/// sidebar's row shows the home's page in a frame, at 1280 and at 390
+/// (pressed in the sidebar a narrow shell slides out), once the home lets
+/// the platform frame it (a home that doesn't shows nothing there: the
+/// browser blocks it). When the page reads its person again and no home
+/// lists them (another tab switched accounts), the row, the home's window
+/// and its frame go. Replay: asked again, another invite (each ask signed
+/// afresh, so the door's replay check refuses none of ours). Invalid:
+/// anyone else is refused, the door never asked. Each answered ask is in
+/// the operators' log. Local alone: a hosted run's deployment lists no
+/// home of the suite's.
+namespace fragment.e2e.lanes.private_agent
+
+/// The door's own secret (its state's seal, its verifiers and nonces).
+priv const DOOR_SECRET: [u8; 58] = b"the e2e private home's door's own secret, 32 bytes or more"
+priv const WAIT: u64 = os.secs(20)
+
+/// What the home's own page says, in a frame that shows it.
+priv const HOME_SAYS: str = "a private home"
+/// Where a home's pairing's ticket comes back (`fragment_core::places`).
+priv const PAIRED: str = fragment.core.places.PAIRED_PATH
+/// The home of the person `wiped_tickets` wipes: an origin alone, as no
+/// call of that check reaches it.
+priv const WIPED_DOOR: str = "http://127.0.0.1:9"
+
+/// The operator's private home, for the run: its origin (the stand-in
+/// page's, the door's), where the door keeps its state, the key it trusts
+/// to ask it for invites, and whom its page lets frame it.
+pub struct PrivateHome {
+    pub url: str,
+    pub state: str,
+    pub inviter: fragment.nip98.Keys,
+    /// The key of a second person the node lists a home for, at
+    /// `WIPED_DOOR`: one this lane wipes (`wiped_tickets`), never the
+    /// operator, whom other lanes need.
+    pub wiped: fragment.nip98.Keys,
+    /// The page's `frame-ancestors`: `'none'`, a shell's own, until the
+    /// lane names the node's origin.
+    pub framed_by: std.sync.Shared<std.sync.Mutex<str>>,
+    /// Another person's home, a real cell (`home_cell`), its port held
+    /// from the run's start so the node lists it from its first boot.
+    pub cell: fragment.e2e.lanes.home_places.HomeSeat,
+    priv front: fragment.fakes.http.Server,
+    priv door: fragment.identity_door.serve.Door,
+    /// Where the door listens, and what the page's server asks it with.
+    priv door_at: str,
+    priv client: http.Client,
+}
+
+/// A door on a port of its own under `scratch`, trusting a new key.
+pub fn PrivateHome.start(scratch: str) -> PrivateHome needs { e2e.All } fails { base.Oops } {
+    let port = fragment.devstack.free_port()?
+    let door_at = "http://127.0.0.1:$port"
+    let front = fragment.fakes.http.Server.start(0) catch { e => fail base.oops("$e") }
+    errdefer front.free()
+    let url = "http://localhost:${front.port}"
+    let state = paths.join(scratch, "private-home-door")
+    files.create_dir_all(state) catch { e => fail base.oops("$e") }
+    files.set_mode(state, 0o700) catch { e => fail base.oops("$e") }
+    let inviter = e2e.key()
+    let passkeys = fragment.identity_door.passkeys.PasskeysConfig {
+        rp_id: "localhost",
+        origin: base.url(url)?,
+        rp_name: "A private home",
+        state_dir: state.clone(),
+        inviter: .Some(inviter.pubkey_hex()),
+        // this lane frames the home's own page, never the door's sign-in
+        // (the embed lane's)
+        embedded_by: .None,
+    }
+    // the home's door signs people in to the home's own cell, its one
+    // client: this run starts no such cell, so its callback goes unused
+    let one = fragment.identity_door.config.Client.with_secret(fragment.e2e.DOOR_CLIENT, fragment.e2e.DOOR_KEY, ["$url/auth/callback"]) catch { e => fail base.oops("$e") }
+    let config = fragment.identity_door.config.Config.with_passkeys(std.sys.SocketAddr.localhost(port), url, DOOR_SECRET.to_vec(), move passkeys, [move one]) catch { e => fail base.oops("$e") }
+    let door = fragment.identity_door.serve.Door.start(move config) catch { e => fail base.oops("$e") }
+    errdefer door.free()
+    let cell = fragment.e2e.lanes.home_places.HomeSeat.new()?
+    PrivateHome {
+        url,
+        state,
+        inviter: move inviter,
+        wiped: e2e.key(),
+        framed_by: std.sync.Shared.new_mutex<str>("'none'"),
+        cell: move cell,
+        front: move front,
+        door: move door,
+        door_at,
+        client: http.Client.new(http.Options { call_ns: .Some(WAIT), redirects: 0 }),
+    }
+}
+
+/// Answers for the home's page and its door, until `stop`.
+pub fn PrivateHome.serves(me: PrivateHome) needs { e2e.All } {
+    scope {
+        let door = fork { me.door.serves() }
+        me.front.serves({ r => me.answers(r) })
+        std.tasks.Task.join_ok(move door)
+    }
+}
+
+priv fn PrivateHome.answers(me: PrivateHome, r: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { e2e.All } {
+    // where its pairing's ticket comes back (docs/api.md, Places):
+    // a home's shell redeems it; this lane redeems it itself
+    if r.method == "GET" && r.path == PAIRED {
+        let page = "<!doctype html><title>A private home</title><p id=\"paired\">pairing</p>"
+        return fragment.fakes.http.Response.bytes(200, "text/html; charset=utf-8", std.bytes.of_str(page))
+    }
+    if r.method == "GET" && r.path == "/" {
+        let ancestors: str = me.framed_by.with_mutex({ mut by => by.clone() })
+        let page = "<!doctype html><title>A private home</title><p id=\"home\">$HOME_SAYS</p>"
+        return fragment.fakes.http.Response.bytes(200, "text/html; charset=utf-8", std.bytes.of_str(page)).with_header("content-security-policy", "frame-ancestors $ancestors")
+    }
+    to_door(me.client, me.door_at, r)
+}
+
+pub fn PrivateHome.stop(me: PrivateHome) needs { e2e.All } {
+    me.front.stop()
+    me.door.stop()
+}
+
+pub fn PrivateHome.free(move me: PrivateHome) needs { e2e.All } {
+    let PrivateHome { framed_by, cell, front, door, client, .. } = move me
+    framed_by.release_mutex_with({ move by => let _ = by })
+    cell.free()
+    front.free()
+    door.free()
+    client.free()
+}
+
+priv fn vars_npub(k: fragment.nip98.Keys) -> str {
+    fragment.core.npub.encode(k.pubkey_hex())
+}
+
+/// The node's `FRAGMENT_PRIVATE_HOMES` and key: this home, `operator`'s,
+/// the home of the person `wiped_tickets` wipes, and the home cell's,
+/// its owner's.
+pub fn PrivateHome.vars(me: PrivateHome, operator: fragment.nip98.Keys) -> fragment.devstack.PrivateHomesVars {
+    let homes = js.list([
+        js.obj([("npub", js.of(vars_npub(operator))), ("door", js.of(me.url))]),
+        js.obj([("npub", js.of(vars_npub(me.wiped))), ("door", js.of(WIPED_DOOR))]),
+        js.obj([("npub", js.of(vars_npub(me.cell.owner))), ("door", js.of(me.cell.url))]),
+    ])
+    fragment.devstack.PrivateHomesVars { homes: std.json.encode(homes), key: me.inviter.secret_hex() }
+}
+
+/// `r`, sent on to the door at `door_at` as it came (its method, path,
+/// query, body and the headers the door reads), and the door's answer.
+priv fn to_door(client: http.Client, door_at: str, r: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { e2e.All } {
+    let ask = http.ask(r.method, "$door_at${r.target}").with(r.body)
+    for h in ["authorization", "content-type", "cookie", "origin", "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site"] {
+        if r.header(h) is .Some(v) {
+            ask = ask.header(h, v)
+        }
+    }
+    let .Ok(answer) = try client.whole(ask, fragment.e2e.store.ANSWER_MAX) else {
+        return fragment.fakes.http.Response.bytes(502, "text/plain", std.bytes.of_str("the home's door did not answer"))
+    }
+    let headers: Vec<(str, str)> = answer.headers.all.filter({ pair => let (k, _) = pair; !(k is "content-length" | "transfer-encoding" | "connection") })
+    fragment.fakes.http.Response { headers, ..fragment.fakes.http.Response.bytes(answer.status, "", answer.body) }
+}
+
+/// `page` at `w`×`h`, once the page has had the resize: a viewport's
+/// change returns before the page sees it, and the shell lays its sidebars
+/// out again on one. Whether it came.
+pub fn resize(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, w: u32, h: u32, mobile: bool) -> bool needs { e2e.All } fails { base.Oops } {
+    b.eval(page, "window.__resized = false, window.__hearsResize ||= (addEventListener('resize', () => { window.__resized = true }), true), true")?
+    b.viewport(page, w, h, mobile)?
+    b.until(page, "window.__resized && innerWidth === $w", WAIT)
+}
+
+/// The emails the door keeping its state in `state` holds an invite for,
+/// as its state file says.
+priv fn invited_at(state: str) -> Vec<str> needs { e2e.All } {
+    let file: std.json.Value = (try files.read(paths.join(state, "accounts.json"))).ok().and_then({ move b => (try js.parse_bytes(b)).ok() }) ?? std.json.Value.Null
+    seq.filter_map(js.items(js.at(file, "invites")), { i => js.at(i, "email").as_str() })
+}
+
+pub fn private_agent(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("private-agent", [fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Deployment, fragment.e2e.needs.Need.Chrome, fragment.e2e.needs.Need.Fakes]) {
+        return
+    }
+    let .Some(home) = s.private_home else {
+        s.ok("the run's node lists the operator's private home", false, "no home started")
+        return
+    }
+    let (door, state, wiped, framed_by) = (home.url.clone(), home.state.clone(), home.wiped.clone(), home.framed_by.share())
+    defer framed_by.release_mutex_with({ move by => let _ = by })
+    let email = "operator@e2e.test"
+    let session = api.sign_in(email)?
+    let _ = (try api.approve(session, s.operator))
+    let operator = s.operator.clone()
+    let stranger = api.person()?
+
+    // whose home is where: the operator's own view, and the shell's page
+    let me = api.signed(operator, "GET", "/api/identities/me", .None)?
+    let theirs = api.signed(stranger, "GET", "/api/identities/me", .None)?
+    s.ok(
+        "the operator's own view names their private home, by its origin; anyone else's names none",
+        me.status == 200 && js.at(me.body, "privateHome") == js.obj([("origin", js.of(door))]) && theirs.status == 200 && theirs.body.get_view("privateHome").is_none(),
+        js.list([js.of(me.body.get_view("privateHome")), js.of(theirs.body.get_view("privateHome"))]),
+    )
+    let shell = api.external("${api.base}/")?
+    let csp = shell.header("content-security-policy")
+    s.ok("the shell's page may frame the private homes the deployment lists (frame-src)", csp.split(";").any({ d => d.trim().starts_with("frame-src") && d.split_whitespace().any({ w => w == door }) }), csp)
+
+    // the ask: the operator's own email, never anyone else's
+    let refused = api.signed(stranger, "POST", "/api/admin/private-agent", .None)?
+    s.ok("anyone else is refused (403), the home's door never asked", refused.status == 403 && invited_at(state).is_empty(), refused)
+    let asked = api.signed(operator, "POST", "/api/admin/private-agent", .Some(js.obj([("email", js.text("someone-else@e2e.test"))])))?
+    let url = "${(js.at(asked.body, "url").as_str() ?? "")}"
+    s.ok(
+        "asked, the door's invite for the operator's own email (never the request's) is where they go",
+        asked.status == 200 && js.at(asked.body, "invited") == js.yes(true) && url.starts_with("$door/invite/") && invited_at(state) == [email.clone()],
+        js.list([js.of(asked.body), js.of(invited_at(state))]),
+    )
+    let again = api.signed(operator, "POST", "/api/admin/private-agent", .None)?
+    s.ok(
+        "asked again, another invite: each ask is signed afresh, so the door's replay check refuses none",
+        again.status == 200 && js.at(again.body, "invited") == js.yes(true) && js.at(again.body, "url") != js.at(asked.body, "url") && invited_at(state) == [email.clone()],
+        again,
+    )
+    let log = api.signed(operator, "GET", "/api/admin/log", .None)?
+    let noted = js.items(js.at(log.body, "entries")).filter({ e => js.at(e, "action") == js.text("private-agent") && js.at(e, "target") == js.at(me.body, "id") }).len()
+    s.ok("each answered ask is in the operators' log, naming the operator", noted == 2, "$noted entries")
+
+    shell_offers(mut s, api, operator, session, door, framed_by)?
+    places(mut s, api, operator, session, door)?
+    wiped_tickets(mut s, api, wiped)?
+}
+
+priv fn wiped_tickets_npub(k: fragment.nip98.Keys) -> str {
+    fragment.core.npub.encode(k.pubkey_hex())
+}
+
+/// A wipe ends its person's place tickets, as it ends their keys and
+/// sessions (registry wipe.rs `end_access`): a pairing ticket they were
+/// sent before it began is refused after (401), so no key is added to the
+/// identity being wiped, and no mail tells them of one. Valid: their
+/// ticket, before. Invalid: the same ticket, once the wipe began.
+priv fn wiped_tickets(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, wiped: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let .Some(wiper) = s.wiper.clone() else {
+        return
+    }
+    let email = "places-wiped-${fragment.e2e.api.now_s()}@e2e.test"
+    let session = api.sign_in(email)?
+    let approved = api.approve(session, wiped)?
+    let me = api.signed(wiped, "GET", "/api/identities/me", .None)?
+    let id = "${(js.at(me.body, "id").as_str() ?? "")}"
+    let home = e2e.key()
+    let state = "a-wiped-places-state-0123456789"
+    let url = "${api.base}/places/pair?for=${fragment.e2e.api.url_enc(WIPED_DOOR)}&key=${wiped_tickets_npub(home)}&state=$state"
+    let sent = api.call(fragment.e2e.api.Call { method: "GET", url, cookie: .Some("fragment_session=$session"), ..fragment.e2e.api.Call.default() })?
+    let ticket = ((try sent
+        .header("location").strip_prefix("$WIPED_DOOR$PAIRED#ticket=")).ok()
+        .and_then({ move rest => base.split_once(rest, "&state=") })
+        .map({ move pair => let (t, _) = pair; "$t" }) ?? std.Default.default())
+    if !(approved.status == 200 && js.at(me.body, "privateHome") == js.obj([("origin", js.of(WIPED_DOOR))]) && fragment.core.places.ticket_ok(ticket)) { fail base.oops("the person to wipe has their home, and a pairing's ticket for it: ${approved.status} ${std.json.encode(me.body)} ${sent.header("location")}") }
+    let wipe = api.signed(wiper, "POST", "/api/people/$id/wipe", .Some(js.obj([("confirm", js.of(id))])))?
+    let redeemed = api.signed(home, "POST", "/api/places/pair", .Some(js.obj([("ticket", js.of(ticket))])))?
+    // a key added is mailed at once (the places lane's check waits for it)
+    e2e.sleep(os.secs(2))
+    let tail = "${wiped_tickets_npub(home)[wiped_tickets_npub(home).len() - 8..]}"
+    let mailed = s.mail()?.sent_to(email).filter({ m => m.subject.contains(tail) }).len()
+    s.ok(
+        "a wipe ends its person's pairing tickets: one sent before it began is refused after (401), no key is added to the identity being wiped, and no mail says one was",
+        wipe.status == 200 && redeemed.status == 401 && mailed == 0,
+        js.list([js.of(wipe.status), js.of(redeemed.status), js.of(redeemed.body), js.of(mailed)]),
+    )
+
+}
+
+// whole in the viewport
+priv fn shell_offers_whole(el: str) -> str {
+    "(() => { const r = ($el)?.getBoundingClientRect(); return !!r && r.width > 0 && r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; })()"
+}
+
+// whole in the viewport, and what is drawn at its middle (not under a pane)
+priv fn shell_offers_on_top(el: str) -> str {
+    "(() => { const e = $el; const r = e?.getBoundingClientRect(); if (!r || !(r.width > 0 && r.left >= 0 && r.right <= innerWidth)) return false; const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return !!at && e.contains(at); })()"
+}
+
+priv fn shell_offers_says(page: fragment.e2e.browser.Page, door: str, mut b: fragment.e2e.browser.Browser) -> str needs { e2e.All } {
+    ((try b.eval_in_frame(page, "$door/", "document.getElementById('home')?.textContent ?? ''")).ok().and_then({ move v => v.as_str().map({ move x => "$x" }) }) ?? std.Default.default())
+}
+
+/// The operator's shell: Settings' New agent offers New private agent in
+/// its dialog (alone while they have no agent, beside another's name once
+/// they have one), and the sidebar's row frames their home, at 1280 and
+/// 390, for as long as the page's person is theirs; anyone else's offers
+/// neither.
+priv fn shell_offers(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, session: str, door: str, framed_by: std.sync.Shared<std.sync.Mutex<str>>) needs { e2e.All } fails { base.Oops } {
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the operator's shell (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let shots = s.dir("private-agent")?
+    let new_agent = "[...document.querySelectorAll('#settings-page button')].find(x => x.textContent.trim() === 'New agent' && x.getClientRects().length)"
+    let offer = "document.querySelector('#new-agent[open] .agent-add-private-open')"
+    let named = "document.querySelector('#new-agent[open] .agent-add-name')"
+    let row = "document.getElementById('private-link')"
+    let open_dialog = "(document.getElementById('new-agent')?.open || ($new_agent)?.click(), true)"
+    let dialog_says = "document.getElementById('new-agent')?.innerText ?? ''"
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let page = b.open("${api.base}/settings")?
+    b.viewport(page, 1280, 800, false)?
+    // no agent yet: New agent's dialog offers the private one alone
+    let listed = b.until(page, "location.pathname === '/settings' && !!$new_agent && !$row.hidden", WAIT)
+    b.eval(page, open_dialog)?
+    let alone = b.until(page, "!!$offer && $offer.checkVisibility() && document.activeElement === $offer && !document.querySelector('#new-agent .agent-add-name')?.checkVisibility()", WAIT)
+    let _ = (try b.screenshot(page, paths.join(shots, "dialog-alone-1280.png")))
+    s.ok("with no agent yet, Settings' New agent offers New private agent alone in its dialog (no name asked), and the sidebar a row for their home", listed && alone, b.eval(page, dialog_says)?)
+    b.eval(page, "document.getElementById('new-agent')?.close(), true")?
+    // with one: another's name, and the private one beside it
+    let agent = s.named(api, operator, "pa-agent")?
+    let made = api.signed(operator, "POST", "/api/fragments", .Some(js.obj([("name", js.of(agent)), ("template", js.text("agent")), ("title", js.text("Wren"))])))?
+    if !(made.status == 200) { fail base.oops("the operator's agent: $made") }
+    // on their roster with no computer: an operator's agent on the platform
+    let hosted = api.signed(operator, "PUT", "/api/platform/agents/$agent", .None)?
+    if !(hosted.status == 200) { fail base.oops("the operator's agent on the platform: $hosted") }
+    b.reload(page)?
+    b.until(page, "location.pathname === '/settings' && !!$new_agent && (document.getElementById('settings-page')?.innerText ?? '').includes('Wren')", WAIT)
+    b.eval(page, open_dialog)?
+    let both = b.until(page, "!!$named && $named.checkVisibility() && !!$offer && $offer.checkVisibility() && ${shell_offers_whole(offer)}", WAIT)
+    let _ = (try b.screenshot(page, paths.join(shots, "dialog-1280.png")))
+    resize(mut b, page, 390, 844, true)?
+    b.eval(page, open_dialog)?
+    let fits = b.until(page, "!!$named && ${shell_offers_whole(named)} && ${shell_offers_whole(offer)}", WAIT)
+    let _ = (try b.screenshot(page, paths.join(shots, "dialog-390.png")))
+    s.ok("with an agent, New agent's dialog asks another's name and offers New private agent beside it, whole at 1280 and at 390", both && fits, b.eval(page, dialog_says)?)
+    b.eval(page, "document.getElementById('new-agent')?.close(), true")?
+
+    // the sidebar's row frames the home, its passkeys let in; a home that
+    // lets no page frame it (a shell's own answer) shows nothing there
+    resize(mut b, page, 1280, 800, false)?
+    b.until(page, shell_offers_on_top(row), WAIT)
+    b.click(page, "#private-link")?
+    let framed = "[...document.querySelectorAll('iframe')].find(f => f.src === ${base.quoted("$door/")})"
+    let open = b.until(page, "!!$framed && $framed.checkVisibility()", WAIT)
+    let allow = b.eval(page, "$framed?.allow ?? ''")?
+    let refusing = clock.now()
+    let seen_refusing = ""
+    while e2e.since(refusing) < os.secs(5) && seen_refusing.is_empty() {
+        seen_refusing = shell_offers_says(page, door, mut b)
+        e2e.sleep(os.ms(250))
+    }
+    s.ok(
+        "its row opens the home's origin in a frame, its passkeys let in; while the home lets no page frame it, the frame shows nothing of it (the browser blocks it)",
+        open && (allow.as_str() is .Some(a) && a.contains("publickey-credentials-get $door")) && seen_refusing.is_empty(),
+        js.obj([("allow", js.of(allow)), ("the frame said, in 5 s", js.of(seen_refusing))]),
+    )
+    let node = base.origin(base.url(api.base)?)
+    framed_by.with_mutex({ mut by => by = node.clone() })
+    b.eval(page, "$framed.src = $framed.src, true")?
+    let shown = clock.now()
+    let seen = ""
+    while e2e.since(shown) < WAIT && seen != HOME_SAYS {
+        seen = shell_offers_says(page, door, mut b)
+        e2e.sleep(os.ms(250))
+    }
+    let _ = (try b.screenshot(page, paths.join(shots, "framed-1280.png")))
+    s.ok(
+        "once the home lets the platform frame it (frame-ancestors naming this page's origin, as a home's FRAGMENT_EMBEDDED_BY makes it say), the frame shows the home's own page beside the sidebar's row",
+        seen == HOME_SAYS && b.eval(page, "!$row.hidden && $row.checkVisibility()")? == js.yes(true),
+        js.obj([("frame-ancestors", js.of(node)), ("the frame says", js.of(seen))]),
+    )
+
+    // at 390, the row in the sidebar a narrow shell slides out: opened once
+    // the page has had the resize (the shell closes its sidebar on one)
+    resize(mut b, page, 390, 844, true)?
+    b.eval(page, "document.getElementById('toggle-left')?.click(), true")?
+    b.until(page, shell_offers_on_top(row), WAIT)
+    let _ = (try b.screenshot(page, paths.join(shots, "row-390.png")))
+    // and still so once shot
+    let row_fits = b.until(page, shell_offers_on_top(row), WAIT)
+    s.ok("at 390 the row is whole in the sidebar a narrow shell slides out, on top of what is under it", row_fits, b.eval(page, "JSON.stringify($row.getBoundingClientRect())")?)
+    // pressed there, the sidebar goes and the home's window is what shows
+    b.click(page, "#private-link")?
+    let whole = b.until(page, shell_offers_on_top(framed), WAIT)
+    let says_390 = shell_offers_says(page, door, mut b)
+    // shot once the sidebar has finished leaving (no finite motion left)
+    b.until(page, "document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)", WAIT)
+    let _ = (try b.screenshot(page, paths.join(shots, "framed-390.png")))
+    let still = b.until(page, shell_offers_on_top(framed), WAIT)
+    s.ok(
+        "at 390, pressed in the sidebar, the sidebar goes and the home's own page is what shows, whole, in its window",
+        whole && still && says_390 == HOME_SAYS,
+        js.obj([
+            ("the frame says", js.of(says_390)),
+            ("the frame", js.of(b.eval(page, "JSON.stringify($framed?.getBoundingClientRect())")?)),
+        ]),
+    )
+
+    // the person behind this page changes (another tab signed in as someone
+    // else), then this page's own view of them is read again, as a new
+    // picture makes it: the row follows that view, and the home's window
+    // and its frame go with it, so the person before's home is never shown
+    resize(mut b, page, 1280, 800, false)?
+    let home_left = "[!$row.hidden, !!document.querySelector('#stack .pane[data-key^=\"private:\"]'), [...document.querySelectorAll('iframe')].some(f => (f.src || '').startsWith(${e2e.debug(door)}))]"
+    let before = b.eval(page, home_left)?
+    // whether the home's frame is still in the page as the row hides: gone
+    // with it, not once its window has finished closing
+    b.eval(page, "window.__frameAtHide = null, new MutationObserver(() => { if ($row.hidden && window.__frameAtHide === null) window.__frameAtHide = [...document.querySelectorAll('iframe')].some(f => (f.src || '').startsWith(${e2e.debug(door)})); }).observe($row, { attributes: true, attributeFilter: ['hidden'] }), true")?
+    let other = api.sign_in("private-agent-stranger-${fragment.e2e.api.now_s()}@e2e.test")?
+    b.set_cookie("${api.base}/", "fragment_session", other)?
+    let picture = paths.join(shots, "picture.png")
+    let orange = fragment.e2e.lanes.faces.orange()?
+    files.write(picture, orange) catch { e => fail base.oops("$e") }
+    b.choose_files(page, ".profile-picture input[type=file]", [picture])?
+    let gone = b.until(page, "(([row, pane, frame]) => !row && !pane && !frame)($home_left)", WAIT)
+    let at_hide = b.eval(page, "window.__frameAtHide")?
+    s.ok(
+        "when this page reads its person again and it is someone no home lists (another tab switched accounts), the row, the home's window and its frame all go, the frame as the row hides",
+        js.of(before) == js.list([js.yes(true), js.yes(true), js.yes(true)]) && gone && js.of(at_hide) == js.yes(false),
+        js.obj([
+            ("row, window, frame before", js.of(before)),
+            ("after", js.of(b.eval(page, home_left)?)),
+            ("frame there as the row hid", js.of(at_hide)),
+        ]),
+    )
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    b.reload(page)?
+    b.until(page, "location.pathname === '/settings' && !$row.hidden", WAIT)
+
+    // pressed, the browser goes to the home's door, the invite's page
+    b.viewport(page, 1280, 800, false)?
+    b.eval(page, "history.pushState(null, '', '/settings'); dispatchEvent(new PopStateEvent('popstate')); true")?
+    b.until(page, "!!$new_agent", WAIT)
+    b.eval(page, open_dialog)?
+    b.until(page, "!!$offer && $offer.checkVisibility()", WAIT)
+    b.eval(page, "($offer).click(), true")?
+    let went = b.until(page, "location.href.startsWith(${base.quoted("$door/invite/")}) && document.querySelector('main')?.dataset.ready === '1'", WAIT)
+    let _ = (try b.screenshot(page, paths.join(shots, "invite-1280.png")))
+    s.ok("pressed, the browser goes to the operator's own invite at their home's door", went, b.eval(page, "location.href")?)
+    b.close(page)?
+
+    // anyone else: neither
+    b.set_cookie("${api.base}/", "fragment_session", other)?
+    let theirs = b.open("${api.base}/settings")?
+    b.viewport(theirs, 1280, 800, false)?
+    let drawn = b.until(theirs, "location.pathname === '/settings' && (document.getElementById('settings-page')?.innerText ?? '').includes('Agents')", WAIT)
+    let offered = b.eval(theirs, "!!$new_agent || !$row.hidden")?
+    let _ = (try b.screenshot(theirs, paths.join(shots, "none-1280.png")))
+    s.ok("anyone else's shell offers no private agent (with no agent and no home, no New agent at all), and no row for a home", drawn && offered == js.yes(false), b.eval(theirs, "document.getElementById('settings-page')?.innerText ?? ''")?)
+
+}
+
+priv fn places_npub(k: fragment.nip98.Keys) -> str {
+    fragment.core.npub.encode(k.pubkey_hex())
+}
+
+priv fn places_pair_url(api: fragment.e2e.api.Api, origin: str, key: str, state: str) -> str needs { e2e.All } {
+    "${api.base}/places/pair?for=${fragment.e2e.api.url_enc(origin)}&key=$key&state=$state"
+}
+
+priv fn places_pair_page(api: fragment.e2e.api.Api, url: str, cookie: Option<str>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "GET", url: url.clone(), cookie: cookie.clone(), ..fragment.e2e.api.Call.default() })?
+}
+
+priv fn places_ticket_of(door: str, location: str, state: str) -> Option<str> needs { e2e.All } {
+    let rest = (try location.strip_prefix("$door$PAIRED#ticket=")).ok()?
+    let (ticket, back) = base.split_once(rest, "&state=")?
+    (if (back == state) { .Some("$ticket") } else { .None })
+}
+
+priv fn places_me(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(operator, "GET", "/api/identities/me", .None)?
+    r.body
+}
+
+priv fn places_mails(email: str, s: fragment.e2e.Suite, tail: str) -> Vec<fragment.fakes.mail.Sent> needs { e2e.All } fails { base.Oops } {
+    s.mail()?.sent_to(email).filter({ m => m.subject.contains(tail) })
+}
+
+// CORS: a listed place's page reads a signed call's answer, never a cookie's
+priv fn places_asked(api: fragment.e2e.api.Api, origin: str, method: str, keys: Option<fragment.nip98.Keys>, cookie: Option<str>, preflight: bool) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let extra: Vec<(str, str)> = [("origin", "$origin")]
+    if preflight {
+        extra.push(("access-control-request-method", "GET"))
+        extra.push(("access-control-request-headers", "authorization"))
+    }
+    api.call(fragment.e2e.api.Call { method: method.clone(), url: "${api.base}/api/identities/me", keys: keys.clone(), cookie: cookie.clone(), extra, ..fragment.e2e.api.Call.default() })?
+}
+
+priv fn places_mint(api: fragment.e2e.api.Api, k: fragment.nip98.Keys) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(k, "POST", "/api/fragments/watch/ticket", .None)?
+}
+
+priv fn places_socket(api: fragment.e2e.api.Api, watch: str, ticket: str, origin: str) -> fragment.e2e.lanes.shell.Watching needs { e2e.All } {
+    fragment.e2e.lanes.shell.watching(try fragment.e2e.lanes.shell.connected(api, "$watch?ticket=$ticket", .None, .None, .Some(origin.clone())))
+}
+
+priv fn places_session_for(api: fragment.e2e.api.Api, page: str, k: fragment.nip98.Keys, embedder: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(k, "POST", "/api/f/$page/session", .Some(js.obj([("embedder", js.of(embedder))])))?
+}
+
+priv fn places_hello_of(api: fragment.e2e.api.Api, page: str, frame: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let live = fragment.e2e.api.Socket.on_host(api, page, "__live", .None, .Some(frame.clone()), .Some(api.site_origin(page)))?
+    defer live.free()
+    live.until("hello", 5)?
+}
+
+priv fn places_hello(api: fragment.e2e.api.Api, page: str, frame: str) -> std.json.Value needs { e2e.All } {
+    places_hello_of(api, page, frame) catch { e => js.obj([("error", js.of("$e"))]) }
+}
+
+priv fn places_live(view: std.json.Value) -> u64 {
+    js.items(js.at(view, "keys")).filter({ k => js.at(k, "revokedAt").is_null() }).len()
+}
+
+/// A person's places (docs/api.md, "Places"; FIN-1266): the operator's
+/// home pairs a key of its own with no page between, then acts here with
+/// it across origins. Valid: signed in, `/places/pair` sends a one-use
+/// ticket straight to the home's own page (in a real browser too), which
+/// the home redeems signed by its key; their view names the place and its
+/// key, and Settings shows it, at 1280 and 390. A listed place's page
+/// reads a signed call's answer (CORS), never a cookie's; its key opens
+/// their live list by a one-use ticket from its page, and a fragment's
+/// page in a frame of its page, shown there alone. Invalid: a place not
+/// theirs (another origin, or anyone else's home), a ticket spent, another
+/// key's, a key that is no place's, another page's ticket. Replay: each
+/// ticket once. Reverse: Disconnect (revoking the key) ends its ticket,
+/// its socket's next ticket, its frame sessions, and the place pairs a new
+/// key after.
+priv fn places(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, session: str, door: str) needs { e2e.All } fails { base.Oops } {
+    let cookie = "fragment_session=$session"
+    let evil = "http://evil.localhost:9"
+    let state = "a-places-state-0123456789"
+
+    // before: their view names the place, unpaired; signed out, they sign in first
+    let before = places_me(api, operator)?
+    s.ok("their own view names their place by its origin, with no key while unpaired", js.at(before, "places") == js.list([js.obj([("origin", js.of(door))])]), js.at(before, "places"))
+    let home = e2e.key()
+    let out = places_pair_page(api, places_pair_url(api, door, places_npub(home), state), .None)?
+    s.ok(
+        "signed out, pairing sends them to sign in first, back to the same pairing after",
+        out.status == 302 && out.header("location").contains("/auth/login?return=${fragment.e2e.api.url_enc("/places/pair?")}"),
+        out.header("location"),
+    )
+
+    // refused, nothing sent: not theirs, or not a state
+    let wrong = places_pair_page(api, places_pair_url(api, evil, places_npub(home), state), .Some(cookie.clone()))?
+    let stranger = api.sign_in("places-stranger-${fragment.e2e.api.now_s()}@e2e.test")?
+    let theirs = places_pair_page(api, places_pair_url(api, door, places_npub(home), state), .Some("fragment_session=$stranger"))?
+    let unstated = places_pair_page(api, places_pair_url(api, door, places_npub(home), "short"), .Some(cookie.clone()))?
+    s.ok(
+        "a place that is not theirs is told so (403) and sent nothing: another origin, or the operator's home asked by someone else; a state that is none is 400",
+        wrong.status == 403 && wrong.header("location").is_empty() && theirs.status == 403 && theirs.header("location").is_empty() && unstated.status == 400,
+        "${wrong.status} / ${theirs.status} / ${unstated.status}",
+    )
+
+    // valid: a ticket to the home's own page alone, then redeemed by its key
+    let sent = places_pair_page(api, places_pair_url(api, door, places_npub(home), state), .Some(cookie.clone()))?
+    let ticket = (places_ticket_of(door, sent.header("location"), state) ?? std.Default.default())
+    s.ok(
+        "signed in, pairing sends a one-use ticket straight to the home's own page (no page between), in the URL's fragment, with its state, framed by no page and naming no referrer",
+        sent.status == 302 && fragment.core.places.ticket_ok(ticket) && sent.header("referrer-policy") == "no-referrer" && sent.header("content-security-policy") == "frame-ancestors 'none'",
+        "${sent.status} → ${sent.header("location")}",
+    )
+    let other = e2e.key()
+    let by_other = api.signed(other, "POST", "/api/places/pair", .Some(js.obj([("ticket", js.of(ticket))])))?
+    let fresh = (places_ticket_of(door, places_pair_page(api, places_pair_url(api, door, places_npub(home), state), .Some(cookie.clone()))?.header("location"), state) ?? std.Default.default())
+    let paired = api.signed(home, "POST", "/api/places/pair", .Some(js.obj([("ticket", js.of(fresh))])))?
+    let after = places_me(api, operator)?
+    let listed = js.items(js.at(after, "keys")).any({ k => js.at(k, "npub") == js.of(places_npub(home)) && js.at(k, "place") == js.of(door) })
+    s.ok(
+        "another key's redemption is refused (401) and spends the ticket; the home's key redeems a fresh one: the key is theirs as that place's, and their view names it",
+        by_other.status == 401 && paired.status == 200 && js.at(paired.body, "origin") == js.of(door) && js.at(paired.body, "identity") == js.at(after, "id") && js.at(after, "places") == js.list([js.obj([("origin", js.of(door)), ("key", js.of(places_npub(home)))])]) && listed,
+        js.list([js.of(by_other.status), js.of(paired.body), js.of(js.at(after, "places"))]),
+    )
+    // every key added to a person is mailed to them: a place's says whose it is
+    let email = "${(js.at(after, "email").as_str() ?? "")}"
+    let tail = "${places_npub(home)[places_npub(home).len() - 8..]}"
+    let mailed = s.eventually(WAIT, { => places_mails(email, s, tail)?.any({ m => m.text.contains("your private home's at $door") }) })
+    s.ok("the key added is mailed to its person, naming their home and where Disconnect is", mailed, js.of(places_mails(email, s, tail)?.map({ m => m.text.clone() })))
+    let spent = api.signed(home, "POST", "/api/places/pair", .Some(js.obj([("ticket", js.of(ticket))])))?
+    let replayed = api.signed(home, "POST", "/api/places/pair", .Some(js.obj([("ticket", js.of(fresh))])))?
+    s.ok("a ticket is spent once: the one another key spent, and the one redeemed, are refused after (401)", spent.status == 401 && replayed.status == 401, "$spent / $replayed")
+
+    let pre = places_asked(api, door, "OPTIONS", .None, .None, true)?
+    let pre_evil = places_asked(api, evil, "OPTIONS", .None, .None, true)?
+    let signed = places_asked(api, door, "GET", .Some(home.clone()), .None, false)?
+    let signed_evil = places_asked(api, evil, "GET", .Some(home.clone()), .None, false)?
+    let by_cookie = places_asked(api, door, "GET", .None, .Some(cookie.clone()), false)?
+    s.ok(
+        "the home's page is answered a preflight (204, what it may send) and a signed call's answer it may read, never with credentials; another origin, and a cookie's answer, name no origin",
+        pre.status == 204
+            && pre.header("access-control-allow-origin") == door
+            && pre.header("access-control-allow-headers").contains("authorization")
+            && signed.status == 200
+            && signed.header("access-control-allow-origin") == door
+            && signed.header("access-control-allow-credentials").is_empty()
+            && pre_evil.header("access-control-allow-origin").is_empty()
+            && signed_evil.header("access-control-allow-origin").is_empty()
+            && by_cookie.header("access-control-allow-origin").is_empty(),
+        js.list([js.of(pre.status), js.of(pre.header("access-control-allow-origin")), js.of(signed.header("access-control-allow-origin")), js.of(pre_evil.status), js.of(signed_evil.header("access-control-allow-origin")), js.of(by_cookie.header("access-control-allow-origin"))]),
+    )
+
+    // the live list, by a one-use ticket from the home's page
+    let watch = "${api.base}/api/fragments/watch"
+    let unpaired = places_mint(api, operator)?
+    let minted = places_mint(api, home)?
+    let t = "${(js.at(minted.body, "ticket").as_str() ?? "")}"
+    let live = places_socket(api, watch, t, door)
+    defer live.free()
+    let made = api.create(operator, s.name("placewatch"))?
+    let changed = fragment.e2e.lanes.shell.told(mut live)
+    let again = places_socket(api, watch, t, door)
+    defer again.free()
+    let elsewhere = places_socket(api, watch, (js.at(places_mint(api, home)?.body, "ticket").as_str() ?? ""), evil)
+    defer elsewhere.free()
+    let from_shell = places_socket(api, watch, (js.at(places_mint(api, home)?.body, "ticket").as_str() ?? ""), api.base)
+    defer from_shell.free()
+    s.ok(
+        "a key that is no place's gets no ticket (403); the home's key's ticket opens their live list from its page, told of a change; the ticket spent, or from another page (any other origin, the platform's own), opens nothing (401)",
+        unpaired.status == 403
+            && minted.status == 200
+            && made.status == 200
+            && js.of(changed) == js.obj([("type", js.text("changed"))])
+            && (again.err() is .Some(e) && e.contains("401"))
+            && (elsewhere.err() is .Some(e) && e.contains("401"))
+            && (from_shell.err() is .Some(e) && e.contains("401")),
+        js.list([js.of(unpaired.status), js.of(minted.body), js.of(changed), js.of(again.err()), js.of(elsewhere.err()), js.of(from_shell.err())]),
+    )
+
+    // a fragment's page in a frame of the home's page, shown there alone
+    let page = fragment.e2e.lanes.isolation.made(api, operator, s.name("placeframe"), "blank", js.list([js.obj([("path", js.text("site/index.html")), ("text", js.text("<p>inside a place's frame</p>"))])]), "members")?
+    let minted = places_session_for(api, page, home, door)?
+    let redeemed = fragment.e2e.lanes.isolation.as_browser(api, "GET", "${(js.at(minted.body, "url").as_str() ?? "")}", "iframe", "cross-site", "")?
+    let frame_cookie = (redeemed.cookies().find({ c => c.starts_with("fragment_frame=") }) ?? std.Default.default())
+    let framed = fragment.e2e.lanes.isolation.as_browser(api, "GET", api.site_url(page, ""), "iframe", "cross-site", frame_cookie)?
+    let (not_listed, no_place, platform) = (places_session_for(api, page, home, evil)?, places_session_for(api, page, operator, door)?, places_session_for(api, page, home, api.base)?)
+    s.ok(
+        "the home's key opens a members-only page in a frame of the home's page, shown there and in its own frames alone (frame-ancestors 'self' and the home); a page not listed, the platform's, or a key that is no place's mints nothing (403)",
+        minted.status == 200
+            && js.at(minted.body, "consentRequired") == js.yes(false)
+            && redeemed.status == 302
+            && framed.status == 200
+            && framed.text.contains("inside a place's frame")
+            && framed.header("content-security-policy") == "frame-ancestors 'self' $door"
+            && not_listed.status == 403
+            && no_place.status == 403
+            && platform.status == 403,
+        js.list([js.of(minted.body), js.of(redeemed.status), js.of(framed.status), js.of(framed.header("content-security-policy")), js.of(not_listed.status), js.of(no_place.status), js.of(platform.status)]),
+    )
+    // its page's socket names the page it speaks to (the hello's
+    // `platform`): the home's, signed in by the home's frame session; the
+    // platform's, signed in by the platform's own frame (`/auth/frame`).
+    // Where outside senders reach its inbox stays the deployment's
+    // (`inbox`: its public inbox, else the platform's), never the home's.
+    let by_platform = fragment.e2e.lanes.isolation.as_browser(api, "GET", "${api.base}/auth/frame?name=$page&return=%2F", "iframe", "same-origin", cookie)?.header("location")
+    let by_platform = fragment.e2e.lanes.isolation.as_browser(api, "GET", by_platform.clone(), "iframe", "cross-site", "")?
+    let platform_cookie = (by_platform.cookies().find({ c => c.starts_with("fragment_frame=") }) ?? std.Default.default())
+    let (in_home, in_platform) = (places_hello(api, page, frame_cookie), places_hello(api, page, platform_cookie))
+    let senders_reach = "${(js.at(in_platform, "inbox").as_str() ?? api.base)}"
+    s.ok(
+        "its page's live socket, signed in by the home's frame session, names the home's page as the one it speaks to (the hello's platform) and the deployment's as where outside senders reach it (inbox); signed in by the platform's own frame, the platform's",
+        js.at(in_home, "platform") == js.of(door)
+            && js.at(in_home, "inbox") == js.of(senders_reach)
+            && js.at(in_home, "role") == js.text("owner")
+            && js.at(in_platform, "platform") == js.of(api.base)
+            && js.at(in_platform, "role") == js.text("owner"),
+        js.list([js.of(in_home), js.of(in_platform)]),
+    )
+
+    // Settings shows it, and Disconnect revokes its key (the reverse)
+    let waiting = "${(js.at(places_mint(api, home)?.body, "ticket").as_str() ?? "")}"
+    settings_place(mut s, api, session, door, home)?
+    let once = places_mails(email, s, tail)?.len()
+    s.ok("paired again with the key it holds (the browser's pairing above), nothing is added, and nothing mailed again", once == 1, "$once mails")
+    let gone = places_me(api, operator)?
+    let late = places_socket(api, watch, waiting, door)
+    defer late.free()
+    let (next, late_session) = (places_mint(api, home)?, places_session_for(api, page, home, door)?)
+    let old_frame = fragment.e2e.lanes.isolation.as_browser(api, "GET", api.site_url(page, ""), "iframe", "cross-site", frame_cookie)?
+    let again = places_pair_page(api, places_pair_url(api, door, places_npub(home), state), .Some(cookie.clone()))?
+    let renewed = e2e.key()
+    let fresh = (places_ticket_of(door, places_pair_page(api, places_pair_url(api, door, places_npub(renewed), state), .Some(cookie.clone()))?.header("location"), state) ?? std.Default.default())
+    let repaired = api.signed(renewed, "POST", "/api/places/pair", .Some(js.obj([("ticket", js.of(fresh))])))?
+    s.ok(
+        "disconnected, the place has no key, and its old one opens nothing: a ticket it minted before (401), a new one (401), a frame session (401), its frame's page (signed out); it never pairs again (409), and a new key of the place's pairs at once",
+        js.at(gone, "places") == js.list([js.obj([("origin", js.of(door))])])
+            && (late.err() is .Some(e) && e.contains("401"))
+            && next.status == 401
+            && late_session.status == 401
+            && !old_frame.text.contains("inside a place's frame")
+            && again.status == 409
+            && repaired.status == 200
+            && js.at(places_me(api, operator)?, "places") == js.list([js.obj([("origin", js.of(door)), ("key", js.of(places_npub(renewed)))])]),
+        js.list([js.of(js.at(gone, "places")), js.of(late.err()), js.of(next.status), js.of(late_session.status), js.of(old_frame.status), js.of(again.status), js.of(repaired.status)]),
+    )
+    // a place acts with one key: pairing another revokes the one before
+    let newest = e2e.key()
+    let fresh = (places_ticket_of(door, places_pair_page(api, places_pair_url(api, door, places_npub(newest), state), .Some(cookie))?.header("location"), state) ?? std.Default.default())
+    let swapped = api.signed(newest, "POST", "/api/places/pair", .Some(js.obj([("ticket", js.of(fresh))])))?
+    let view = places_me(api, operator)?
+    let revoked = js.items(js.at(view, "keys")).any({ k => js.at(k, "npub") == js.of(places_npub(renewed)) && !js.at(k, "revokedAt").is_null() })
+    s.ok(
+        "a place acts with one key: pairing a new one revokes the one before",
+        swapped.status == 200 && js.at(view, "places") == js.list([js.obj([("origin", js.of(door)), ("key", js.of(places_npub(newest)))])]) && revoked && places_mint(api, renewed)?.status == 401,
+        js.list([js.of(swapped.status), js.of(js.at(view, "places"))]),
+    )
+    // at the live bound, a key the pairing would add is refused on the
+    // pairing's page, saying why, and nothing is sent to the place
+    // (registry object.rs `key_room`); their keys revoked after, so later
+    // sections find room
+    let path = "/api/identities/me/keys"
+    let filled: Vec<fragment.nip98.Keys> = []
+    for _ in places_live(places_me(api, operator)?)..fragment.proto.limits.KEYS_PER_IDENTITY_MAX {
+        let k = e2e.key()
+        api.signed(operator, "POST", path, .Some(js.obj([("proof", js.of(api.proof(k, "POST", path, operator)))])))?
+        filled.push(k)
+    }
+    let full = places_pair_page(api, places_pair_url(api, door, places_npub(e2e.key()), state), .Some("fragment_session=$session"))?
+    let cleared = 0u64
+    for k in filled {
+        if api.signed(operator, "DELETE", "$path/${places_npub(k)}", .None)?.status == 200 { cleared += 1 }
+    }
+    s.ok(
+        "at the live bound, pairing a new key is refused on its page (400), saying why and how to make room, and nothing is sent to the place",
+        full.status == 400 && full.text.contains("holds ${fragment.proto.limits.KEYS_PER_IDENTITY_MAX} keys") && full.header("location").is_empty() && cleared == filled.len(),
+        "${full.status} / ${filled.len()} filled, $cleared revoked after",
+    )
+    // past the kept bound, a revoked key let go of (`key_room`) takes its
+    // pairing tickets with it: one asked while it was theirs never adds
+    // it back (Codex's re-check)
+    let cookie = "fragment_session=$session"
+    let held = e2e.key()
+    let first = (places_ticket_of(door, places_pair_page(api, places_pair_url(api, door, places_npub(held), state), .Some(cookie.clone()))?.header("location"), state) ?? std.Default.default())
+    let paired = api.signed(held, "POST", "/api/places/pair", .Some(js.obj([("ticket", js.of(first))])))?
+    let waiting = (places_ticket_of(door, places_pair_page(api, places_pair_url(api, door, places_npub(held), state), .Some(cookie))?.header("location"), state) ?? std.Default.default())
+    let revoked = api.signed(operator, "DELETE", "$path/${places_npub(held)}", .None)?
+    s.ok(
+        "(a home paired with a key, a second pairing asked for it, then its key revoked)",
+        paired.status == 200 && fragment.core.places.ticket_ok(waiting) && revoked.status == 200,
+        "$paired / $revoked",
+    )
+    e2e.sleep(os.ms(20))
+    // churned until it is let go of: past the kept bound, as many as are
+    // revoked no later than it
+    let view = places_me(api, operator)?
+    let keys = (js.items(js.at(view, "keys")))
+    let at = (keys.find({ k => js.at(k, "npub") == js.of(places_npub(held)) }).and_then({ move k => js.at(k, "revokedAt").as_i64() }) ?? i64.MAX)
+    let older = (keys.filter({ k => (js.at(k, "revokedAt").as_i64() is .Some(r) && r <= at) })).len()
+    let churn = fragment.proto.limits.KEYS_KEPT_PER_IDENTITY_MAX.saturating_sub(keys.len()) + older
+    let refused = 0
+    for _ in 0..churn {
+        let k = e2e.key()
+        let a = api.signed(operator, "POST", path, .Some(js.obj([("proof", js.of(api.proof(k, "POST", path, operator)))])))?
+        let r = api.signed(operator, "DELETE", "$path/${places_npub(k)}", .None)?
+        refused += if a.status != 200 || r.status != 200 { 1u64 } else { 0u64 }
+    }
+    let gone = !js.items(js.at(places_me(api, operator)?, "keys")).any({ k => js.at(k, "npub") == js.of(places_npub(held)) })
+    let spent = api.signed(held, "POST", "/api/places/pair", .Some(js.obj([("ticket", js.of(waiting))])))?
+    let after = places_me(api, operator)?
+    let back = js.items(js.at(after, "keys")).any({ k => js.at(k, "npub") == js.of(places_npub(held)) })
+    s.ok(
+        "a key let go of past the kept bound takes its pairing tickets with it: one asked before its revoke is refused (401), and the key stays gone",
+        refused == 0 && gone && spent.status == 401 && !back,
+        "$churn churned, $refused refused; let go of: $gone; $spent",
+    )
+
+}
+
+priv fn settings_place_says(row: str, host: str, what: str) -> str {
+    "($row)?.innerText.includes(${base.quoted("$host · $what")})"
+}
+
+/// The pairing in a real browser (the place's key again: paired already,
+/// nothing added), then Settings' row for the place, Connected, at 1280
+/// and 390, and its Disconnect, which revokes the key.
+priv fn settings_place(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, session: str, door: str, home: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the place's Settings row (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let shots = s.dir("places")?
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    // a browser that opens the pairing lands at the home's own page, its ticket in the URL's fragment
+    let state = "a-browsers-state-0123456789"
+    let key = fragment.core.npub.encode(home.pubkey_hex())
+    let tab = b.open("${api.base}/places/pair?for=${fragment.e2e.api.url_enc(door)}&key=$key&state=$state")?
+    let landed = b.until(tab, "location.href.startsWith(${base.quoted("$door$PAIRED#ticket=")}) && location.hash.endsWith('&state=$state') && !!document.getElementById('paired')", WAIT)
+    let hash = b.eval(tab, "location.hash")?
+    let ticket = (hash.as_str().and_then({ move h => (try h.strip_prefix("#ticket=")).ok() }).and_then({ move h => base.split_once(h, "&") }).map({ move pair => let (t, _) = pair; "$t" }) ?? std.Default.default())
+    let redeemed = api.signed(home, "POST", "/api/places/pair", .Some(js.obj([("ticket", js.of(ticket))])))?
+    s.ok(
+        "in a browser, the pairing goes straight to the home's own page with its ticket (no page between, nothing to press), which its key redeems: paired already, nothing added",
+        landed && redeemed.status == 200,
+        js.list([js.of(b.eval(tab, "location.href")?), js.of(redeemed.body)]),
+    )
+    b.close(tab)?
+
+    let row = "[...document.querySelectorAll('#settings-page .settings-line')].find(l => l.querySelector('.settings-key')?.textContent === 'Private home')"
+    let host = (base.split_once(door, "://").map({ move pair => let (_, h) = pair; h }) ?? door)
+    let button = "($row)?.querySelector('button')"
+    let page = b.open("${api.base}/settings")?
+    b.viewport(page, 1280, 800, false)?
+    let connected = b.until(page, "${settings_place_says(row, host, "Connected")} && !!$button", WAIT)
+    b.eval(page, "($row)?.scrollIntoView({ block: 'center' }), true")?
+    let _ = (try b.screenshot(page, paths.join(shots, "connected-1280.png")))
+    resize(mut b, page, 390, 844, true)?
+    b.eval(page, "($row)?.scrollIntoView({ block: 'center' }), true")?
+    let whole = "(() => { const r = $button?.getBoundingClientRect(); return !!r && r.width > 0 && r.left >= 0 && r.right <= innerWidth; })()"
+    let fits = b.until(page, whole, WAIT)
+    let _ = (try b.screenshot(page, paths.join(shots, "connected-390.png")))
+    s.ok("paired, Settings' Account shows the home Connected with its Disconnect, whole at 1280 and at 390", connected && fits, b.eval(page, "($row)?.innerText ?? ''")?)
+
+    // Disconnect, asked first, revokes the key: the row says it connects when opened
+    b.eval(page, "window.confirm = () => true, $button?.click(), true")?
+    let off = b.until(page, "${settings_place_says(row, host, "connects when you open it")} && !$button", WAIT)
+    b.eval(page, "($row)?.scrollIntoView({ block: 'center' }), true")?
+    let _ = (try b.screenshot(page, paths.join(shots, "disconnected-390.png")))
+    resize(mut b, page, 1280, 800, false)?
+    b.eval(page, "($row)?.scrollIntoView({ block: 'center' }), true")?
+    let _ = (try b.screenshot(page, paths.join(shots, "disconnected-1280.png")))
+    s.ok("Disconnect revokes the home's key: the row says the home connects when it is opened again, and offers nothing to press", off, b.eval(page, "($row)?.innerText ?? ''")?)
+    b.close(page)?
+
+}

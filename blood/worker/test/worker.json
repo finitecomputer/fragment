@@ -1,0 +1,7 @@
+{
+  "worker": "app",
+  "events": ["fetch", "queue"],
+  "objects": { "Room": "Room" },
+  "calls": { "Greeter.greet": "now", "Greeter.later": "wait" },
+  "stack": 65536
+}

@@ -1,0 +1,77 @@
+/// Datagrams: `tokio::net::UdpSocket` and std's.
+namespace net
+
+pub struct Udp {
+    fd: std.os.Fd,
+}
+
+/// `UdpSocket::bind(addr)`: `net.udp(std.sys.SocketAddr.unspecified(0))`
+/// for one that only asks.
+pub fn udp(addr: std.sys.SocketAddr) -> Udp needs { task.All } fails { os.Error } {
+    let made = if addr.is_v6() { try std.os.socket_of_v6(std.os.SOCK_DGRAM) } else { try std.os.socket_of(std.os.SOCK_DGRAM) }
+    let raw = match made {
+        .Ok(raw) => raw,
+        .Err(std.os.Errno { code }) => fail os.of(code),
+    }
+    let fd = std.os.from_raw(raw)
+    let set = try {
+        let _ = std.os.Libc.fcntl(raw, std.os.F_SETFD, std.os.FD_CLOEXEC)?
+        std.os.set_nonblocking(fd)?
+        std.os.bind(fd, addr)?
+    }
+    match set {
+        .Ok(_) => Udp { fd },
+        .Err(std.os.Errno { code }) => {
+            std.os.close_quiet(move fd)
+            fail os.of(code)
+        }
+    }
+}
+
+/// `local_addr()?.port()`.
+pub fn Udp.port(u: Udp) -> u16 needs { task.All } fails { os.Error } {
+    std.os.port_of(u.fd) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// `send_to(bytes, addr)`: all of it or an error; a full queue is one.
+pub fn Udp.send_to(u: Udp, bytes: [u8], to: std.sys.SocketAddr) needs { task.All } fails { os.Error } {
+    let _ = std.os.send_to(u.fd, to, bytes) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// `recv_from(&mut buf)` in a `select`: how much of `buf`, and from whom.
+/// One longer than `buf` is cut.
+pub fn Udp.poll_recv(u: Udp, mut w: task.Wait, mut buf: [u8]) -> Option<Result<(u64, std.sys.SocketAddr), os.Error>> needs { task.All } {
+    match (try std.os.recv_from_slice(u.fd, mut buf)) {
+        .Ok(got) => .Some(.Ok((got.len, got.addr))),
+        .Err(std.os.Errno { code }) => {
+            let e = os.of(code)
+            if e.kind is .WouldBlock {
+                w.readable(u.fd.borrow().raw_fd())
+                .None
+            } else {
+                .Some(.Err(e))
+            }
+        }
+    }
+}
+
+/// `recv_from(&mut buf).await`, until `until` at most (`TimedOut`).
+pub fn Udp.recv_from(u: Udp, mut buf: [u8], until: u64) -> (u64, std.sys.SocketAddr) needs { task.All } fails { os.Error } {
+    loop {
+        match (try std.os.recv_from_slice(u.fd, mut buf)) {
+            .Ok(got) => return (got.len, got.addr),
+            .Err(std.os.Errno { code }) => {
+                let e = os.of(code)
+                if !(e.kind is .WouldBlock) {
+                    fail e
+                }
+            }
+        }
+        ready(u.fd.borrow().raw_fd(), false, until)?
+    }
+}
+
+pub fn Udp.close(move u: Udp) needs { task.All } {
+    let Udp { fd } = move u
+    std.os.close_quiet(move fd)
+}

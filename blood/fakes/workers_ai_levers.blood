@@ -1,0 +1,133 @@
+/// What a test sets of the Workers AI fake, and reads back.
+namespace fragment.fakes.workers_ai
+
+/// Embeddings' answers wait, from now until `release_embeddings`: a
+/// caller's call is recorded (`calls`) and goes unanswered meanwhile.
+pub fn WorkersAi.hold_embeddings(me: WorkersAi) {
+    let _ = me.held.set(true)
+}
+
+pub fn WorkersAi.release_embeddings(me: WorkersAi) {
+    let _ = me.held.set(false)
+}
+
+/// Drops any replies, usages, breaks, paces and delays set and not yet used.
+pub fn WorkersAi.clear_script(me: WorkersAi) {
+    me.state.with({ mut s =>
+        s.said.clear()
+        s.usage.clear()
+        s.decisions.clear()
+        s.breaks.clear()
+        s.paces.clear()
+        s.delays.clear()
+    })
+}
+
+/// The texts the next calls answer, in order (a model's JSON, say).
+pub fn WorkersAi.say_next(me: WorkersAi, texts: [str]) {
+    me.state.with({ mut s => for t in texts { s.said.push(.Text("$t")) } })
+}
+
+/// The replies the next calls answer, in order: text, tool calls, or both.
+pub fn WorkersAi.reply_next(me: WorkersAi, replies: [Reply]) {
+    me.state.with({ mut s => for r in replies { s.said.push(r.clone()) } })
+}
+
+/// How the next streamed answers are written, in order (`Pace`).
+pub fn WorkersAi.pace_next(me: WorkersAi, paces: [Pace]) {
+    me.state.with({ mut s => for p in paces { s.paces.push(p) } })
+}
+
+/// Paced answers hold after their first event, from now until
+/// `release_streams`: a stream begun and not yet ended.
+pub fn WorkersAi.hold_streams(me: WorkersAi) {
+    let _ = me.streams_held.set(true)
+}
+
+pub fn WorkersAi.release_streams(me: WorkersAi) {
+    let _ = me.streams_held.set(false)
+}
+
+/// Paced answers whose reader dropped the connection while it was held
+/// open past their `[DONE]`.
+pub fn WorkersAi.hung_up(me: WorkersAi) -> u64 {
+    me.state.with({ mut s => s.hung_up })
+}
+
+/// What the next answers report they used, in order.
+pub fn WorkersAi.set_usage(me: WorkersAi, used: [Used]) {
+    me.state.with({ mut s => for u in used { s.usage.push(u) } })
+}
+
+/// Supply the decision model's raw response, rather than claiming the
+/// deterministic fake can classify real input.
+pub fn WorkersAi.decide_next(me: WorkersAi, answers: [std.json.Value]) {
+    me.state.with({ mut s => for a in answers { s.decisions.push(a.clone()) } })
+}
+
+/// The next streamed answer ends before its usage (a dropped stream).
+pub fn WorkersAi.break_next(me: WorkersAi) {
+    me.state.with({ mut s => s.breaks.push(true) })
+}
+
+/// Holds the next answers back this long (ms), in order.
+pub fn WorkersAi.delay_next(me: WorkersAi, ms: [u64]) {
+    me.state.with({ mut s => for n in ms { s.delays.push(n) } })
+}
+
+/// The next calls answer these statuses, in order (after any passed
+/// through by `pass_next`).
+pub fn WorkersAi.fail_next(me: WorkersAi, statuses: [u16]) {
+    me.state.with({ mut s => for n in statuses { s.failures.push(.Some(n)) } })
+}
+
+/// The next transcriptions on the OpenAI-compatible face answer a 307
+/// to `location`, as an API moved elsewhere would; a call that follows
+/// one to `REDIRECTED_PATH` here is kept as a call to `REDIRECTED`.
+pub fn WorkersAi.redirect_next(me: WorkersAi, location: str) {
+    me.state.with({ mut s => s.redirects.push("$location") })
+}
+
+/// The next `n` calls answer as they would, before any failure queued after.
+pub fn WorkersAi.pass_next(me: WorkersAi, n: u64) {
+    me.state.with({ mut s => for _ in 0..n { s.failures.push(.None) } })
+}
+
+/// These models are down: every call to one answers Workers AI's 502
+/// "could not route request to AI model" until it is brought up again
+/// (`down(&[])`).
+pub fn WorkersAi.down(me: WorkersAi, models: [str]) {
+    me.state.with({ mut s => s.down = seq.map(models, { m => "$m" }) })
+}
+
+/// The key the OpenAI-compatible face lets in (as Finite Private's
+/// limiter lets in a key finite.computer issued): every call with
+/// another, or none, is its 401.
+pub fn WorkersAi.accept_key(me: WorkersAi, key: str) {
+    me.state.with({ mut s => s.key = .Some("$key") })
+}
+
+/// The key the OpenAI-compatible face lets in for `model` alone, as
+/// another API (Tinfoil's) lets in its own: every call to it with
+/// another key, the one `accept_key` let in among them, is its 401.
+pub fn WorkersAi.accept_key_for(me: WorkersAi, model: str, key: str) {
+    me.state.with({ mut s =>
+        s.model_keys = seq.keep(s.model_keys, { held => held.0 != model })
+        s.model_keys.push(("$model", "$key"))
+    })
+}
+
+/// Calls answer from their transcript (`transcript_reply`), in pieces
+/// (`true`), or echo their last message.
+pub fn WorkersAi.transcripts(me: WorkersAi, on: bool) {
+    me.state.with({ mut s => s.transcripts = on })
+}
+
+pub fn WorkersAi.calls(me: WorkersAi) -> Vec<AiCall> {
+    me.state.with({ mut s => s.calls.clone() })
+}
+
+/// The calls' inputs, in order (what a chat completion's body carried, less its model).
+pub fn WorkersAi.chats(me: WorkersAi) -> Vec<std.json.Value> {
+    me.state.with({ mut s => seq.map(s.calls, { c => c.body.clone() }) })
+}

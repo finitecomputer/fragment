@@ -1,0 +1,207 @@
+/// What the box sets for its node's celld: its memory, its egress, its
+/// handlers' budget, and that its computers outlive it.
+namespace fragment.box.stack
+
+/// What the box sets for its node's celld: its egress (`egress_settings`),
+/// its handlers' budget (`HANDLER_BUDGET_S`), that its computers outlive
+/// the node's process (`KEEP_VAR`), and the memory it may use
+/// (`MEMORY_VAR`): its share of the machine (`Split`), or all of it while
+/// the split is unsound, never what the box's own environment holds (none
+/// only when the machine's memory can't be read).
+pub fn celld_settings(config: fragment.box.config.Config, node_mib: Option<u64>) -> Vec<(str, str)> fails { base.Oops } {
+    let settings = egress_settings(config)?
+    settings.push((HANDLER_BUDGET_VAR.clone(), "$HANDLER_BUDGET_S"))
+    settings.push((KEEP_VAR.clone(), "1"))
+    if node_mib is .Some(mib) {
+        settings.push((MEMORY_VAR.clone(), "$mib"))
+    }
+    settings
+}
+
+/// celld's setting for the memory its node may use, in MiB: it draws its
+/// pressure lines in it (it sheds cells at 80%, and its own RSS's hard
+/// line is 95%), never in the whole machine, whose rest is the computers'
+/// and the system's. Without it, celld takes the whole machine as its own.
+pub const MEMORY_VAR: str = "CELLD_MEMORY_MB"
+
+/// What the box keeps for the rest of itself, beside its node and its
+/// computers: the system, OpenBao, the door, the code store and the engine.
+pub const SYSTEM_MIB: u64 = 2048
+
+/// The least memory the box's node may have (celld: every chat, page and
+/// app). With less, it sheds cells while it is still small.
+pub const NODE_MIN_MIB: u64 = 2048
+
+/// Where the machine says how much memory it has (`MemTotal`).
+pub const MEMINFO: str = "/proc/meminfo"
+
+/// The machine's memory, as the box splits it (FIN-1237): the computers'
+/// budget (the engine's `memory_mib_max`, which the engine admits each
+/// computer by, refusing one past it), the system's (`SYSTEM_MIB`), and
+/// the node's share, the rest, which celld draws its lines in
+/// (`MEMORY_VAR`). The node never counts the computers: their room is the
+/// engine's call, and busy computers never close the box to chats.
+/// The budget is this machine's own engine's (`ENGINE_CONFIG`), never the
+/// sum a placer's health answers for every Mac it runs computers on: a
+/// computer on a Mac you added takes none of this machine's memory.
+@derive(Copy, Eq)
+pub struct Split {
+    pub machine_mib: u64,
+    pub computers_mib: u64,
+    pub node_mib: u64,
+}
+
+/// `machine_mib` split with `computers_mib` for the computers, or why
+/// that leaves the node too little.
+pub fn Split.of(machine_mib: u64, computers_mib: u64) -> Split fails { base.Oops } {
+    let node_mib = machine_mib.saturating_sub(computers_mib).saturating_sub(SYSTEM_MIB)
+    let most = machine_mib.saturating_sub(SYSTEM_MIB + NODE_MIN_MIB)
+    if !(most > 0) { fail base.oops("this machine has $machine_mib MiB of memory: a box needs more than ${SYSTEM_MIB + NODE_MIN_MIB} MiB ($SYSTEM_MIB MiB for the system, $NODE_MIN_MIB MiB for chats and pages) before any computer") }
+    if !(node_mib >= NODE_MIN_MIB) { fail base.oops("the engine's memory_mib_max ($computers_mib MiB for computers) leaves chats and pages $node_mib MiB of this machine's $machine_mib MiB, with $SYSTEM_MIB MiB kept for the system. They need at least $NODE_MIN_MIB MiB, or the box refuses them while its computers are busy. Set \"memory_mib_max\" to at most $most in $ENGINE_CONFIG (install.md Step 4) and restart the engine") }
+    Split { machine_mib, computers_mib, node_mib }
+}
+
+/// The split in words, as `check` and a start say it.
+pub fn Split.line(me: Split) -> str {
+    "memory ${me.machine_mib} MiB: computers ${me.computers_mib} MiB (this Mac's engine's memory_mib_max), chats and pages ${me.node_mib} MiB, the system $SYSTEM_MIB MiB"
+}
+
+/// The machine's memory, MiB (`meminfo`'s `MemTotal`).
+pub fn machine_mib(meminfo: str) -> u64 needs { os.All } fails { base.Oops } {
+    let read = files.read_to_string(meminfo) catch { e => fail base.within(e, "read $meminfo") }
+    // the first line of that name, as its kB
+    let total = seq.find(std.text.lines(read), { l => l.starts_with("MemTotal:") }) ?? fail base.oops("$meminfo names no MemTotal in kB")
+    let amount = base.trim(total["MemTotal:".len()..])
+    if !amount.ends_with("kB") { fail base.oops("$meminfo names no MemTotal in kB") }
+    let kib = nums.read_u64(base.trim(base.cut_end(amount, "kB"))) ?? fail base.oops("$meminfo names no MemTotal in kB")
+    kib / 1024
+}
+
+/// The machine's memory (`machine_mib`) and its own engine's budget for
+/// computers (its config's `memory_mib_max`), split (`Split::of`).
+pub fn memory_split(engine_config: str, meminfo: str) -> Split needs { os.All } fails { base.Oops } {
+    let machine = machine_mib(meminfo)?
+    let bytes = files.read(engine_config) catch { e => fail base.within(e, "read $engine_config") }
+    let engine = js.parse_bytes(bytes) catch { e => fail base.oops("$engine_config is not JSON: ${js.says(e)}") }
+    let computers = js.read<u64>(js.at(engine, "memory_mib_max")) catch { _ => fail base.oops("$engine_config names no \"memory_mib_max\": how much memory its computers may take isn't known, so the box can't keep the rest for chats and pages. Set it (install.md Step 4) and restart the engine") }
+    Split.of(machine, computers)?
+}
+
+/// celld's setting that keeps a node's containers across its processes
+/// (FIN-1077): a start keeps what the last process left and each agent's
+/// computer object takes its own back as it next runs, a stop or a crash
+/// leaves them running, and one no object claims within 45 minutes is
+/// destroyed. So a restart of Fragment, planned or not, loses no work a
+/// computer has not saved yet; without it, celld destroys every computer
+/// at each start and stop, as dev's node does.
+pub const KEEP_VAR: str = "CELLD_KEEP_CONTAINERS"
+
+/// celld's bound on one JavaScript handler, in seconds: past it, celld
+/// cuts the handler. Its default is 300.
+pub const HANDLER_BUDGET_VAR: str = "CELLD_HANDLER_BUDGET_S"
+
+/// What the box gives each handler: a minute past the longest any of the
+/// cell's runs, which celld's 300 s cut mid-way.
+/// - Each of a computer's drives fits one Durable Object alarm's wall
+///   (`ALARM_WALL_MS`, Cloudflare's 15 minutes): a start from a save
+///   (`START_DEADLINE_MS`), or a sleep's hold, save and stop.
+/// - A request runs one such drive, as an alarm does: each start its
+///   events leave due (a fallback past a save that would not restore) is
+///   made by an alarm of its own, never in the request that woke it (the
+///   cell's `drive_after`).
+///
+/// Cut short, such a start fails at its deadline though its restore
+/// worked. The minute leaves the cell to end its own drive first, as on
+/// Cloudflare, and covers a request's short drives beside it (a record's
+/// `Posted` before its wake). celld's queue leases grow with it (its
+/// `lease_duration_ms`), and a lease ends only when it expires: a message
+/// in flight as celld stops comes back after this.
+pub const HANDLER_BUDGET_S: u64 = (fragment.core.computer.limits.ALARM_WALL_MS.to_u64() + 60_000) / 1_000
+
+// a start, and a save, fit one alarm's wall
+priv const HOLDS_1: () = { assert fragment.core.computer.limits.START_DEADLINE_MS <= fragment.core.computer.limits.ALARM_WALL_MS && fragment.core.computer.limits.SAVE_DEADLINE_MS <= fragment.core.computer.limits.ALARM_WALL_MS }
+
+// a request's drive fits one handler
+priv const HOLDS_2: () = { assert HANDLER_BUDGET_S * 1_000 > fragment.core.computer.limits.ALARM_WALL_MS.to_u64() }
+
+/// celld's setting for public-only egress, and the one naming the local
+/// services beside it.
+pub const PUBLIC_ONLY_VAR: str = "CELLD_EGRESS_PUBLIC_ONLY"
+
+pub const SERVICES_VAR: str = "CELLD_EGRESS_SERVICES"
+
+/// The most services celld takes (its egress.rs `SERVICES_MAX`).
+pub const SERVICES_MAX: u64 = 32
+
+/// The node's egress: public addresses only (celld refuses loopback,
+/// private and its own addresses, after a name resolves), and beside them
+/// the box's own services the cell calls, each by its host and port: the
+/// door (a sign-in's exchange), the code store, the platform and each
+/// model server. On a box those names resolve to the box itself, so an
+/// app's job reaches them as any person on the network does, and nothing
+/// else of the box: not OpenBao, not celld's operator API.
+pub fn egress_settings(config: fragment.box.config.Config) -> Vec<(str, str)> fails { base.Oops } {
+    let urls = [config.door_url.clone(), config.codestore.url.clone(), config.platform_url.clone()].to_vec()
+    let models = js.parse(config.models) catch { e => fail base.oops("the rendered models: ${js.says(e)}") }
+    base_urls(models, mut urls)
+    let services: Vec<str> = []
+    for raw in urls {
+        let url = base.url(raw) catch { e => fail base.within(e, "${base.quoted(raw)} is no URL") }
+        if url.host.is_empty() { fail base.oops("$raw names no host") }
+        let port = base.port(url) ?? fail base.oops("$raw names no port")
+        let service = "${url.host}:$port"
+        if !seq.has(services, service) {
+            services.push(service)
+        }
+    }
+    services.sort()
+    if services.len() > SERVICES_MAX { fail base.oops("the box opens ${services.len()} services to its node, past celld's $SERVICES_MAX: fewer model servers") }
+    [(PUBLIC_ONLY_VAR.clone(), "1"), (SERVICES_VAR.clone(), std.text.join(services, ","))]
+}
+
+/// The model servers a rendered `models` calls: each slot's `base_url`,
+/// and the embeddings' and transcription's. Read where the cell reads
+/// them, never from a slot's `body` (request data a server may take, which
+/// can hold anything).
+priv fn base_urls(models: std.json.Value, mut out: Vec<str>) {
+    let rows = js.members(js.at(models, "slots")).map({ pair => pair.1.clone() })
+    rows.push(js.at(models, fragment.core.embed.EMBEDDINGS))
+    rows.push(js.at(models, fragment.core.transcribe.TRANSCRIPTION))
+    for row in rows {
+        if js.at(row, "base_url").as_str() is .Some(url) { out.push(url) }
+    }
+}
+
+/// Whether `celld` takes `settings` (its settings are checked before it
+/// does anything, `--version` included), and knows each setting the box
+/// relies on, refusing a celld from before one, saying so:
+/// - the services setting: such a celld would ignore it, and its
+///   public-only egress would then refuse the door and the code store, so
+///   every sign-in would fail. A box never runs with its egress open;
+/// - the setting that keeps the computers (`KEEP_VAR`): such a celld would
+///   destroy every agent's computer at each start and stop of Fragment,
+///   with what it had not saved yet.
+pub fn takes_box_settings(celld: str, settings: [(str, str)]) needs { os.All } fails { base.Oops } {
+    let taken = version_under(celld, settings)?
+    if !taken.status.success() { fail base.oops("$celld refuses the box's settings: ${base.trim(std.text.from_utf8_lossy(taken.stderr))}") }
+    let services = version_under(celld, [(PUBLIC_ONLY_VAR.clone(), "1"), (SERVICES_VAR.clone(), "not-a-service")])?
+    if !refused_for(services, SERVICES_VAR) { fail base.oops("$celld predates $SERVICES_VAR: its public-only egress would refuse the box's own door and code store. Use a release whose celld opens them") }
+    let keeps = version_under(celld, [(KEEP_VAR.clone(), "not-a-flag")])?
+    if !refused_for(keeps, KEEP_VAR) { fail base.oops("$celld predates $KEEP_VAR: it would destroy every agent's computer at each start and stop of Fragment, with what it had not saved. Use a release whose celld keeps them") }
+    let memory = version_under(celld, [(MEMORY_VAR.clone(), "not-a-size")])?
+    if !refused_for(memory, MEMORY_VAR) { fail base.oops("$celld predates $MEMORY_VAR: it would count the computers' memory as its own, and refuse every chat and page while they are busy (FIN-1237). Use a release whose celld takes it") }
+}
+
+/// `celld --version` with these settings and none of the box's others.
+priv fn version_under(celld: str, settings: [(str, str)]) -> proc.Output needs { os.All } fails { base.Oops } {
+    let cmd = proc.Command.new(celld).arg("--version").env_remove(PUBLIC_ONLY_VAR).env_remove(SERVICES_VAR).env_remove(KEEP_VAR).env_remove(MEMORY_VAR)
+    for (k, v) in settings {
+        cmd = cmd.env(k, v)
+    }
+    cmd.output() catch { e => fail base.within(e, "run $celld --version") }
+}
+
+/// Whether celld refused to run, naming `setting`.
+priv fn refused_for(out: proc.Output, setting: str) -> bool {
+    !out.status.success() && std.text.from_utf8_lossy(out.stderr).contains(setting)
+}

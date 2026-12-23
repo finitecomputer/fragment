@@ -1,0 +1,38 @@
+namespace fragment.cli.apps
+
+test "names are useful and renaming keeps the rest of the manifest" {
+    assert default_title("meal-planner--k3x9") == "Meal planner"
+    assert checked_title("  My app  ")? == "My app"
+    for title in ["", "  ", std.text.repeat("a", 121)] { assert (try checked_title(title)).is_err(); }
+    let manifest = js.obj([
+        ("meta", js.obj([("title", js.text("Blank")), ("description", js.text("Keep me")), ("custom", js.of(7u64))])),
+        ("operations", js.obj([("list", js.obj([]))])),
+        ("future", js.yes(true)),
+    ])
+    set_title(mut manifest, "Meal planner")?
+    assert js.same(manifest, js.obj([
+        ("meta", js.obj([("title", js.text("Meal planner")), ("description", js.text("Keep me")), ("custom", js.of(7u64))])),
+        ("operations", js.obj([("list", js.obj([]))])),
+        ("future", js.yes(true)),
+    ]))
+    let (list, number) = (js.list([]), js.obj([("meta", js.of(4u64))]))
+    assert (try set_title(mut list, "Name")).is_err()
+    assert (try set_title(mut number, "Name")).is_err()
+}
+
+test "scaffolding names the app and never overwrites an existing name" {
+    provide { fcli.Host } {
+        let dir = paths.join(os.temp_dir(), "fragment-naming-test-${os.pid()}")
+        let _ = (try files.remove_dir_all(dir))
+        fragment.cli.scaffold(dir, "blank")?
+        let path = paths.join(dir, "fragment.json")
+        let manifest = js.parse_bytes(files.read(path)?)?
+        assert js.at(js.at(manifest, "meta"), "title").as_str() != .Some("Blank")
+        set_title(mut manifest, "My chosen title")?
+        files.write(path, js.bytes_of(manifest))?
+        fragment.cli.scaffold(dir, "blank")?
+        let again = js.parse_bytes(files.read(path)?)?
+        assert js.at(js.at(again, "meta"), "title").as_str() == .Some("My chosen title")
+        files.remove_dir_all(dir)?
+    }
+}

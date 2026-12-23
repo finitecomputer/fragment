@@ -1,0 +1,17 @@
+namespace fragment.core.tools.agent
+
+priv fn digest(text: str) -> str { fragment.core.blob.sha256_hex(std.bytes.of_str(text)) }
+
+/// Blood's own: the SHA-256 of what a model reads, as the Rust writes it
+/// (crates/core/src/tools.rs and tools/agent.rs, printed by them on
+/// 2026-12-23): a definition that reads otherwise by one byte is another.
+test "the words a model reads are the Rusts to the byte" {
+    assert digest(js.list(offered(true)).encode()) == "5a2bb0a18339e2be9a2c558877dac39ec83c587371eb982a19a49d55f258f751"
+    assert digest(js.list(offered(false)).encode()) == "31d2b5ef8e76dec0b0e32c4e27e16f5a03feb02c2d74ad793b062d9449a03ef4"
+    assert digest(instructions(true)) == "7a4bf9baf6fea31b1b94e1fe29725c8cce1b8a66d2d2f22899d6c078d4391b55"
+    assert digest(instructions(false)) == "b8d25ed85cfc64a4a168df3f86a7697ebb9aff269212aaab6dc2034b2c76800c"
+    assert digest(messages_tool().encode()) == "45c19dd9eff7433c16b463f83c8475e583a43570272424b6b332779b18be3bd3"
+    assert digest(fragment.core.tools.search(fragment.core.tools.SearchIn.Served).encode()) == "cd25bd8fcb817a26be3e3c735d460a78c32e21154c4558d5116790e464dd2e19"
+    assert digest(fragment.core.tools.search(fragment.core.tools.SearchIn.Named).encode()) == "e7f15ce03b5fec85a6c3cd3fbe4483d76754bad328a281652d5f2fb03092a329"
+    assert digest(fragment.core.tools.quote().encode()) == "95f7c19c5cc4260476550c7f4d848077e10d9a198479678a0858aac07699bef8"
+}

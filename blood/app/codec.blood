@@ -1,0 +1,208 @@
+/// The walking behind `app.Shape`: what every derived type calls instead of
+/// carrying it. None of it is generic but the last few, which are only a
+/// call each.
+namespace app
+
+/// Where a member is not.
+priv const NOWHERE: u64 = 18_446_744_073_709_551_615
+
+priv const QUOTE: u8 = 34
+priv const COMMA: u8 = 44
+priv const COLON: u8 = 58
+
+/// What is at `at` instead of what is wanted.
+@inline(never)
+priv fn bad(bytes: [u8], at: u64, expected: str) -> std.json.Bad {
+    let from = at
+    std.json.Bad { at, expected: expected.clone(), found: std.json.lex(bytes, mut from) }
+}
+
+/// Moves past `open`, the start of a list or an object.
+@inline(never)
+pub fn app.codec.enter(bytes: [u8], mut at: u64, depth: u64, open: u8, what: str) fails { std.json.Bad } {
+    let from = std.json.skip_ws(bytes, at)
+    if from >= bytes.len || bytes[from] != open { fail bad(bytes, from, what) }
+    if depth >= std.json.MAX_DEPTH { fail std.json.Bad { at: from, expected: "at most ${std.json.MAX_DEPTH} levels", found: .Open } }
+    at = from + 1
+}
+
+/// Whether another item follows, moving to it; past `close` where none does.
+@inline(never)
+pub fn app.codec.another(bytes: [u8], mut at: u64, first: bool, close: u8) -> bool fails { std.json.Bad } {
+    let from = std.json.skip_ws(bytes, at)
+    if from < bytes.len && bytes[from] == close {
+        at = from + 1
+        return false
+    }
+    if first {
+        at = from
+        return true
+    }
+    if from >= bytes.len || bytes[from] != COMMA { fail bad(bytes, from, "`,` or the end") }
+    at = std.json.skip_ws(bytes, from + 1)
+    true
+}
+
+/// A key and its colon.
+@inline(never)
+pub fn app.codec.key(bytes: [u8], mut at: u64) -> str fails { std.json.Bad } {
+    let key = read_text(bytes, mut at)?
+    let from = std.json.skip_ws(bytes, at)
+    if from >= bytes.len || bytes[from] != COLON { fail bad(bytes, from, "`:`") }
+    at = std.json.skip_ws(bytes, from + 1)
+    key
+}
+
+@inline(never)
+pub fn app.codec.is_null(bytes: [u8], mut at: u64) -> bool {
+    let from = std.json.skip_ws(bytes, at)
+    if from >= bytes.len || !is_at(bytes, from, std.bytes.of_str("null")) { return false }
+    at = from + 4
+    true
+}
+
+/// Why JSON was not read: `js.says`' words, less those that only a reader
+/// written by hand has.
+@inline(never)
+fn unread(e: std.json.Bad) -> base.Oops {
+    let field = e.field ?? ""
+    let named = if field == "" { "" } else { "`$field`" }
+    if e.expected == "a unique field" { return base.oops("duplicate field $named") }
+    let kind = match e.found {
+        .Missing => return base.oops(if named == "" { e.expected } else { "missing field $named" }),
+        .End => "the JSON ends early:",
+        .Other | .Close | .CloseList | .Comma | .Colon => "not JSON:",
+        .Open => "invalid type: map,",
+        .OpenList => "invalid type: sequence,",
+        .Str => "invalid type: string,",
+        .Number => "invalid type: number,",
+        .True | .False => "invalid type: boolean,",
+        .Null => "invalid type: null,",
+    }
+    base.oops("$kind expected ${e.expected}${if named == "" { "" } else { " at " }}$named")
+}
+
+/// Nothing but space after the value.
+@inline(never)
+pub fn app.codec.ended(bytes: [u8], at: u64) fails { std.json.Bad } {
+    let from = std.json.skip_ws(bytes, at)
+    if from < bytes.len { fail bad(bytes, from, "the end") }
+}
+
+/// The `i`th of `names`, which are written `a,b,c`.
+@inline(never)
+priv fn nth_name(names: str, i: u64) -> str {
+    let (all, from) = (std.bytes.of_str(names), 0u64)
+    for _ in 0..i { from = word_end(all, from) + 1 }
+    names[from..word_end(all, from)].clone()
+}
+
+/// Where the name that starts at `from` ends.
+priv fn word_end(names: [u8], from: u64) -> u64 {
+    let to = from
+    while to < names.len && names[to] != COMMA { to += 1 }
+    to
+}
+
+/// Whether `key` is at `at`, byte by byte: a name is short, and a compare
+/// of whole vectors is 5 KB of module.
+priv fn is_at(bytes: [u8], at: u64, key: [u8]) -> bool {
+    if bytes.len - at < key.len { return false }
+    for i in 0..key.len { if bytes[at + i] != key[i] { return false } }
+    true
+}
+
+/// Which of `names` (`a,b,c`) `key` is.
+priv fn index_of(names: [u8], key: [u8]) -> Option<u64> {
+    let (i, from) = (0u64, 0u64)
+    while from <= names.len {
+        let to = word_end(names, from)
+        if to - from == key.len && is_at(names, from, key) { return .Some(i) }
+        i += 1
+        from = to + 1
+    }
+    .None
+}
+
+pub struct app.codec.Starts { priv starts: Vec<u64> }
+
+/// Where each of an object's members starts, for `names` in their order,
+/// moving past the object. A member of another name is passed over; one
+/// there twice is refused.
+@inline(never)
+pub fn app.codec.members(bytes: [u8], mut at: u64, depth: u64, names: str, count: u64) -> app.codec.Starts fails { std.json.Bad } {
+    let starts: Vec<u64> = std.Vec.filled(count, NOWHERE)
+    app.codec.enter(bytes, mut at, depth, 123, "an object")?
+    let first = true
+    while app.codec.another(bytes, mut at, first, 125)? {
+        first = false
+        let from = at
+        let key = app.codec.key(bytes, mut at)?
+        if count > 0 && index_of(std.bytes.of_str(names), std.bytes.of_str(key)) is .Some(i) {
+            if starts[i] != NOWHERE { fail std.json.Bad { at: from, field: .Some(key), expected: "a unique field", found: .Str } }
+            starts[i] = at
+        }
+        std.json.skip_value_at(bytes, mut at, depth + 1)?
+    }
+    app.codec.Starts { starts }
+}
+
+@inline(never)
+priv fn within(e: std.json.Bad, names: str, i: u64) -> std.json.Bad {
+    if e.field is .Some(_) { return e.clone_of() }
+    std.json.Bad { at: e.at, field: .Some(nth_name(names, i)), expected: e.expected.clone(), found: e.found }
+}
+
+priv fn std.json.Bad.clone_of(e: std.json.Bad) -> std.json.Bad {
+    std.json.Bad { at: e.at, field: match e.field { .Some(f) => .Some(f.clone()), .None => .None }, expected: e.expected.clone(), found: e.found }
+}
+
+/// The `i`th member, or what it is when it is not there.
+@inline(never)
+pub fn app.codec.member<T: Shape>(bytes: [u8], all: app.codec.Starts, i: u64, depth: u64, names: str) -> T fails { std.json.Bad } {
+    let at = all.starts[i]
+    try { if at == NOWHERE { Shape.absent<T>()? } else { Shape.read<T>(bytes, mut at, depth + 1)? } } catch { e => fail within(e, names, i) }
+}
+
+/// A struct that is not there.
+pub fn app.codec.gone<T>() -> T fails { std.json.Bad } { fail missing("an object") }
+
+@inline(never)
+pub fn app.codec.open(mut out: str) { out.push("{") }
+
+@inline(never)
+pub fn app.codec.close(mut out: str) { out.push("}") }
+
+/// The comma before a member, but before the first.
+@inline(never)
+pub fn app.codec.next(mut out: str) {
+    let said = std.bytes.of_str(out)
+    let first = said.len() > 0 && said[said.len() - 1] == 123
+    if !first { out.push(",") }
+}
+
+@inline(never)
+priv fn named(name: str, mut out: str) {
+    app.codec.next(mut out)
+    out.push(name)
+}
+
+/// A member, `name` being its key as it is written: `"key":`.
+@inline(never)
+pub fn app.codec.say<T: Shape>(x: T, name: str, mut out: str) {
+    named(name, mut out)
+    x.say(mut out)
+}
+
+/// A member that is left out where it is not there.
+@inline(never)
+pub fn app.codec.say_some<T: Shape>(x: Option<T>, name: str, mut out: str) {
+    if x is .Some(v) { app.codec.say(v, name, mut out) }
+}
+
+/// Another type's members, among these.
+@inline(never)
+pub fn app.codec.say_flat<T: Shape>(x: T, mut out: str) {
+    let whole = json(x)
+    if whole.len() > 2 { named(whole[1..whole.len() - 1], mut out) }
+}

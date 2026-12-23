@@ -1,0 +1,298 @@
+/// Each object round-trips, and every malformed one is refused as a value:
+/// cut short, wrong magic or version, past a limit, out of order,
+/// inconsistent, or failing its checksum.
+namespace fpac_format.tests
+
+priv fn extent(seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(fpac_format.limits.EXTENT_BYTES.to_u64())
+    for i in 0..fpac_format.limits.EXTENT_BYTES.to_u64() {
+        out.push((i & 255).to_u8().wrapping_mul(31) ^ seed)
+    }
+    out
+}
+
+priv fn seg() -> (Vec<u8>, Vec<Vec<u8>>) {
+    let a = extent(1)
+    let b = extent(2)
+    let images = [fpac_format.Image { extent: 3, bytes: .Some(a.clone()) }, fpac_format.Image { extent: 9, bytes: .None }, fpac_format.Image { extent: 10, bytes: .Some(b.clone()) }]
+    let base = fpac_format.Link { epoch: 4, seq: 7, sum: [5; 32] }
+    (fpac_format.encode_segment(fpac_format.SegId { epoch: 5, seq: 1 }, base, 2, true, images), [a, b])
+}
+
+// Goal: a segment's header decodes to what was encoded, its extents'
+// images sit where the header says, and each image's sum64 matches.
+// Method: encode three extents (one of them zeroed) and read them back.
+test "segment round trip" {
+    let (obj, bytes) = seg()
+    let h = fpac_format.decode_segment_header(obj)?
+    assert h.id == fpac_format.SegId { epoch: 5, seq: 1 }
+    assert h.base.seq == 7
+    assert h.last_of_cut
+    assert h.cut == 2
+    assert h.entries.len() == 3
+    assert h.entries[1].len == 0 && h.entries[1].extent == 9
+    for i in [0u64, 1] {
+        let (e, b) = (h.entries[2 * i], bytes[i].clone())
+        let image = obj[e.offset.to_u64()..(e.offset + e.len).to_u64()]
+        assert image == b[..]
+        assert fpac_format.sum64(image) == e.sum
+    }
+    assert obj.len() == h.header_len() + 2 * fpac_format.limits.EXTENT_BYTES.to_u64()
+    // the header alone decodes: a replay fetches only that much
+    assert fpac_format.decode_segment_header(obj[..h.header_len()])? == h
+}
+
+// Goal: every way a segment's header can be wrong is refused, never
+// panics. Method: cut it short at every length; flip each header byte.
+test "segment refusals" {
+    let (obj, _) = seg()
+    let h = fpac_format.decode_segment_header(obj)?
+    for n in 0..h.header_len() {
+        assert (try fpac_format.decode_segment_header(obj[..n])).is_err() // cut at {n}
+    }
+    for i in 0..h.header_len() {
+        let bad = obj.clone()
+        bad[i] ^= 0x40
+        assert (try fpac_format.decode_segment_header(bad)).is_err() // flipped byte {i}
+    }
+}
+
+// Goal: a page round-trips, and its refusals hold. Method: two entries
+// (one zero), then cut short, out of order, and a wrong sum.
+test "page round trip and refusals" {
+    let l = fpac_format.Loc { seg: fpac_format.SegId { epoch: 2, seq: 3 }, offset: 4096, len: fpac_format.limits.EXTENT_BYTES, sum: 77 }
+    let z = fpac_format.Loc { seg: fpac_format.SegId { epoch: 0, seq: 0 }, offset: 0, len: 0, sum: 0 }
+    let b = fpac_format.encode_page(5, [(1, l), (9, z)])
+    assert fpac_format.decode_page(b)? == (5, [(1, l), (9, z)])
+    for n in 0..b.len() {
+        assert (try fpac_format.decode_page(b[..n])).is_err()
+    }
+    let extra = b.clone()
+    extra.push(0)
+    assert (try fpac_format.decode_page(extra)).is_err() // bytes past the page
+    for i in 0..b.len() {
+        let bad = b.clone()
+        bad[i] ^= 1
+        assert (try fpac_format.decode_page(bad)).is_err() // flipped byte {i}
+    }
+}
+
+priv fn checkpoint() -> fpac_format.Checkpoint {
+    fpac_format.Checkpoint {
+        epoch: 6,
+        seq: 12,
+        end: fpac_format.Link { epoch: 6, seq: 12, sum: [1; 32] },
+        volume_bytes: 20 << 30,
+        pack: .Some(fpac_format.PackRef { epoch: 6, seq: 12, header_sum: [2; 32] }),
+        crash_pack: .Some(fpac_format.PackRef { epoch: 6, seq: 13, header_sum: [7; 32] }),
+        pages: [fpac_format.PageRef { page: 0, epoch: 5, seq: 3, sum: [3; 32] }, fpac_format.PageRef { page: 7, epoch: 6, seq: 12, sum: [4; 32] }],
+        boot_pages: [7],
+        segments: [(fpac_format.SegId { epoch: 5, seq: 1 }, [5; 32]), (fpac_format.SegId { epoch: 6, seq: 2 }, [6; 32])],
+    }
+}
+
+// Goal: a checkpoint round-trips, with and without a pack, and every
+// malformed one is refused. Method: encode, decode; cut and flip.
+test "checkpoint round trip and refusals" {
+    let c = checkpoint()
+    let b = fpac_format.encode_checkpoint(c)
+    assert fpac_format.decode_checkpoint(b)? == c
+    let no_pack = c.clone()
+    no_pack.pack = .None
+    assert fpac_format.decode_checkpoint(fpac_format.encode_checkpoint(no_pack))? == no_pack
+    for n in 0..b.len() {
+        assert (try fpac_format.decode_checkpoint(b[..n])).is_err()
+    }
+    for i in 0..b.len() {
+        let bad = b.clone()
+        bad[i] ^= 0x10
+        assert (try fpac_format.decode_checkpoint(bad)).is_err() // flipped byte {i}
+    }
+}
+
+/// The header's own seal made again over bytes changed under it, so a
+/// layout check (not the seal) is what refuses them.
+priv fn resealed(move b: Vec<u8>, header_len: u64) -> Vec<u8> {
+    let s = fpac_format.sha256(b[..header_len - 32])
+    std.slice.copy_bytes(mut b[header_len - 32..header_len], s)
+    b
+}
+
+// Goal: an object has one spelling: a reserved field that is not zero,
+// or an absent pack's fields that are not, is refused even under a seal
+// that matches. Method: a segment, a page, a checkpoint and a pack, each
+// with one such field set and sealed again.
+test "reserved fields are zero" {
+    let a = extent(1)
+    let seg = fpac_format.encode_segment(fpac_format.SegId { epoch: 1, seq: 1 }, fpac_format.GENESIS, 1, true, [fpac_format.Image { extent: 3, bytes: .Some(a.clone()) }])
+    let hl = fpac_format.segment_header_len(1)
+    let b = seg.clone()
+    b[92] = 1
+    assert (try fpac_format.decode_segment_header(resealed(b, hl))) == .Err(fpac_format.FormatError.Layout("a segment's reserved field"))
+    let l = fpac_format.Loc { seg: fpac_format.SegId { epoch: 1, seq: 1 }, offset: hl.to_u32(), len: fpac_format.limits.EXTENT_BYTES, sum: fpac_format.sum64(a) }
+    let page = fpac_format.encode_page(0, [(3, l)])
+    let b = page.clone()
+    b[48] = 1
+    let n = b.len()
+    assert (try fpac_format.decode_page(resealed(b, n))) == .Err(fpac_format.FormatError.Layout("a page's reserved field"))
+    let c = fpac_format.Checkpoint { epoch: 1, seq: 1, end: fpac_format.GENESIS, volume_bytes: 1 << 30, pack: .None, crash_pack: .None, pages: [], boot_pages: [], segments: [] }
+    let b = fpac_format.encode_checkpoint(c)
+    b[8 + 4 + 4 + 16 + 48 + 8] = 1
+    let n = b.len()
+    assert (try fpac_format.decode_checkpoint(resealed(b, n))) == .Err(fpac_format.FormatError.Layout("a checkpoint's pack"))
+    let pack = fpac_format.encode_pack([(3, l, a.clone())])
+    let b = pack.clone()
+    b[20] = 1
+    assert (try fpac_format.decode_pack_header(resealed(b, fpac_format.pack_header_len(1)))) == .Err(fpac_format.FormatError.Layout("a pack's reserved fields"))
+}
+
+// Goal: a pack's header round-trips and names each extent's place.
+// Method: two extents; then the refusals.
+test "pack round trip" {
+    let (a, b) = (extent(7), extent(8))
+    let la = fpac_format.Loc { seg: fpac_format.SegId { epoch: 3, seq: 9 }, offset: 4096, len: fpac_format.limits.EXTENT_BYTES, sum: fpac_format.sum64(a) }
+    let lb = fpac_format.Loc { seg: fpac_format.SegId { epoch: 2, seq: 1 }, offset: 4096 + fpac_format.limits.EXTENT_BYTES, len: fpac_format.limits.EXTENT_BYTES, sum: fpac_format.sum64(b) }
+    let obj = fpac_format.encode_pack([(40, la, a.clone()), (2, lb, b.clone())])
+    let h = fpac_format.decode_pack_header(obj)?
+    assert h.entries == [(40, la), (2, lb)]
+    assert obj[h.len()..h.len() + fpac_format.limits.EXTENT_BYTES.to_u64()] == a[..]
+    for n in 0..h.len() {
+        assert (try fpac_format.decode_pack_header(obj[..n])).is_err()
+    }
+}
+
+// Goal: a cleaner deletes only what no kept checkpoint names, from lives
+// before the oldest kept one, and only once old enough; it never touches
+// names that are not FPAC's. Method: a kept checkpoint of life 6 naming
+// a segment and a page of life 5; objects of lives 4, 5 and 6, old and
+// young.
+test "deletes are planned from kept checkpoints only" {
+    let c = checkpoint()
+    c.end = fpac_format.Link { epoch: 5, seq: 9, sum: [0; 32] }
+    c.crash_pack = .Some(fpac_format.PackRef { epoch: 5, seq: 4, header_sum: [1; 32] })
+    let day = 86_400_000u64
+    let objects: Vec<(str, u64)> = [
+        ("e5/p4", day),     // the kept checkpoint's crash pack: kept
+        ("e5/p3", day),     // an older pack, named by none: deleted
+        ("e5/s10", day),    // after the kept checkpoint's end (5/9): a replay reads it
+        ("e5/s1", day),     // named: kept
+        ("e5/s2", day),     // not named, before the oldest life: deleted
+        ("e5/m3-0", day),   // named page: kept
+        ("e5/m3-1", day),   // not named: deleted
+        ("e4/c1", day),     // an older checkpoint: deleted
+        ("e4/s9", 1000),    // too young: kept
+        ("e6/s99", day),    // the head's life: kept
+        ("e6/c12", day),    // the checkpoint itself: kept
+        ("other/x", day),   // not ours: kept
+    ]
+    let plan = fpac_format.plan_deletes([c], 6, objects, 3_600_000)
+    plan.sort()
+    assert plan == ["e4/c1", "e5/m3-1", "e5/p3", "e5/s2"]
+}
+
+/// The image `e` names in the segment `obj`, opened.
+priv fn open(s: fpac_format.seal.Sealer, id: fpac_format.SegId, e: fpac_format.Entry, obj: [u8]) -> Vec<u8> fails { fpac_format.FormatError } {
+    let out = Vec.zeroed_u8(fpac_format.limits.EXTENT_BYTES.to_u64())
+    let at = e.offset.to_u64()
+    s.open_extent(fpac_format.seal.Place.Image { seg: id, extent: e.extent, offset: e.offset }, obj[at..at + fpac_format.seal.SEALED_EXTENT_BYTES.to_u64()], e.sum, mut out)?
+    out
+}
+
+/// Whether `part` is anywhere in `whole`.
+priv fn holds(whole: [u8], part: [u8]) -> bool {
+    let at = 0
+    while at + part.len() <= whole.len() {
+        if whole[at] == part[0] && whole[at..at + part.len()] == part {
+            return true
+        }
+        at += 1
+    }
+    false
+}
+
+// Goal: a sealed segment's header and images open where they were
+// sealed, and nowhere else: any byte changed, another key, another
+// segment's name, or two images swapped is refused. Method: a segment of
+// two images and a zero; each refusal in turn.
+test "sealed segments open only where sealed" {
+    let s = fpac_format.seal.Sealer.new([9u8; 32], "disk-a")
+    let (a, b) = (extent(1), extent(2))
+    let id = fpac_format.SegId { epoch: 4, seq: 7 }
+    let images = [fpac_format.Image { extent: 3, bytes: .Some(a.clone()) }, fpac_format.Image { extent: 9, bytes: .None }, fpac_format.Image { extent: 10, bytes: .Some(b.clone()) }]
+    let obj = fpac_format.encode_segment_sealed(s, id, fpac_format.GENESIS, 2, true, images)
+    let h = fpac_format.decode_segment_header_sealed(s, id, obj)?
+    assert h.entries.len() == 3
+    let hl = fpac_format.sealed_segment_header_len(3)
+    assert h.entries[0].offset.to_u64() == hl
+    assert h.entries[2].offset.to_u64() == hl + fpac_format.seal.SEALED_EXTENT_BYTES.to_u64()
+    assert open(s, id, h.entries[0], obj)? == a
+    assert open(s, id, h.entries[2], obj)? == b
+    // the images hold no plain bytes
+    assert !holds(obj, a[..64])
+    for i in [0u64, 12, 20, hl - 1, hl, hl + 100, obj.len() - 1] {
+        let bad = obj.clone()
+        bad[i] ^= 1
+        let refused = if i < hl { (try fpac_format.decode_segment_header_sealed(s, id, bad)).is_err() } else { (try open(s, id, h.entries[if i < hl + fpac_format.seal.SEALED_EXTENT_BYTES.to_u64() { 0 } else { 2 }], bad)).is_err() }
+        assert refused // byte {i} changed
+    }
+    assert (try fpac_format.decode_segment_header_sealed(fpac_format.seal.Sealer.new([8u8; 32], "disk-a"), id, obj)).err() == .Some(fpac_format.FormatError.Sealed)
+    assert (try fpac_format.decode_segment_header_sealed(fpac_format.seal.Sealer.new([9u8; 32], "disk-b"), id, obj)).err() == .Some(fpac_format.FormatError.Sealed)
+    assert (try fpac_format.decode_segment_header_sealed(s, fpac_format.SegId { epoch: 4, seq: 8 }, obj)).err() == .Some(fpac_format.FormatError.Sealed)
+    // an image moved to the other's place does not open there
+    let (e0, e2) = (h.entries[0], h.entries[2])
+    let moved = fpac_format.Entry { offset: e2.offset, ..e0 }
+    let swapped = obj.clone()
+    let n = fpac_format.seal.SEALED_EXTENT_BYTES.to_u64()
+    std.slice.copy_bytes(mut swapped[e2.offset.to_u64()..e2.offset.to_u64() + n], obj[e0.offset.to_u64()..e0.offset.to_u64() + n])
+    assert (try open(s, id, moved, swapped)).is_err() // an image is bound to its offset
+    assert (try open(s, id, fpac_format.Entry { extent: 11, ..e0 }, obj)).is_err() // and to its extent
+}
+
+// Goal: a sealed pack opens extent by extent at its places, and a sealed
+// page or checkpoint opens only under its own name. Method: a pack of two
+// extents; a page sealed and opened under two names.
+test "sealed packs and objects open only where sealed" {
+    let s = fpac_format.seal.Sealer.new([5u8; 32], "disk-a")
+    let (a, b) = (extent(3), extent(4))
+    let la = fpac_format.Loc { seg: fpac_format.SegId { epoch: 1, seq: 2 }, offset: 4096, len: fpac_format.limits.EXTENT_BYTES, sum: 77 }
+    let lb = fpac_format.Loc { seg: fpac_format.SegId { epoch: 1, seq: 3 }, offset: 4096, len: fpac_format.limits.EXTENT_BYTES, sum: 78 }
+    let (obj, sum) = fpac_format.encode_pack_sealed(s, "e1/p1", [(5, la, a.clone()), (6, lb, b.clone())])
+    let (h, sum2) = fpac_format.decode_pack_header_sealed(s, "e1/p1", obj)?
+    assert (h.entries, sum2) == ([(5, la), (6, lb)], sum)
+    assert (try fpac_format.decode_pack_header_sealed(s, "e1/p2", obj)).is_err()
+    let at = fpac_format.sealed_pack_header_len(2) + fpac_format.seal.SEALED_EXTENT_BYTES.to_u64()
+    let out = Vec.zeroed_u8(fpac_format.limits.EXTENT_BYTES.to_u64())
+    let sealed = obj[at..at + fpac_format.seal.SEALED_EXTENT_BYTES.to_u64()]
+    let tag = [0u8; 16]
+    std.slice.copy_bytes(mut tag, sealed[fpac_format.limits.EXTENT_BYTES.to_u64()..])
+    s.open_extent(fpac_format.seal.Place.Packed { pack: "e1/p1", index: 1, extent: 6 }, sealed, fpac_format.seal.Sealer.sum_of(tag), mut out)?
+    assert out == b
+    assert (try s.open_extent(fpac_format.seal.Place.Packed { pack: "e1/p1", index: 0, extent: 6 }, sealed, fpac_format.seal.Sealer.sum_of(tag), mut out)).is_err()
+    let page = fpac_format.encode_page(0, [(3, la)])
+    let sealed = s.seal_object("e1/m1-0", page)
+    assert s.open_object("e1/m1-0", sealed)? == page
+    assert (try s.open_object("e1/m1-1", sealed)) == .Err(fpac_format.FormatError.Sealed)
+    assert !holds(sealed, b"FPACMAP1") // a sealed page shows nothing plain
+}
+
+// Goal: a sealed disk's checkpoint is readable without the key (what it
+// names is the platform's cleaner's) and authenticated by it: a byte
+// changed, another name or another key is refused. Method: a checkpoint
+// authenticated, read back each way.
+test "an authenticated checkpoint reads without the key and verifies with it" {
+    let s = fpac_format.seal.Sealer.new([7u8; 32], "disk-a")
+    let c = fpac_format.Checkpoint { epoch: 3, seq: 2, end: fpac_format.GENESIS, volume_bytes: 1 << 30, pack: .None, crash_pack: .None, pages: [fpac_format.PageRef { page: 1, epoch: 3, seq: 2, sum: [9; 32] }], boot_pages: [], segments: [(fpac_format.SegId { epoch: 3, seq: 1 }, [8; 32])] }
+    let plain = fpac_format.encode_checkpoint(c)
+    let auth = s.authenticate_object("e3/c2", plain)
+    assert fpac_format.decode_checkpoint_unverified(auth)? == c // readable without the key
+    assert fpac_format.decode_checkpoint_unverified(plain)? == c // a plain disk's too
+    assert s.verify_object("e3/c2", auth)? == plain
+    assert (try s.verify_object("e3/c3", auth)) == .Err(fpac_format.FormatError.Sealed) // another name
+    assert (try fpac_format.seal.Sealer.new([8u8; 32], "disk-a").verify_object("e3/c2", auth)) == .Err(fpac_format.FormatError.Sealed) // another key
+    for i in [0u64, 8, 40, auth.len() - 1] {
+        let bad = auth.clone()
+        bad[i] ^= 1
+        assert (try s.verify_object("e3/c2", bad)).is_err() // byte {i} changed
+    }
+}
+

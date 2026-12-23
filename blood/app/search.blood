@@ -1,0 +1,25 @@
+/// The fragment's own search index (docs/api.md, "A fragment's search"), as
+/// the fragment itself, its owner paying. What is sent and answered is
+/// docs/api.md's, as the app's own types.
+namespace app
+
+/// What the last failure of the platform's was, beyond its words.
+@derive(Shape)
+pub struct Fault {
+    pub name: Option<str>,
+    pub code: Option<str>,
+    pub status: Option<i64>,
+    pub cleared: Option<bool>,
+    pub fence: Option<i64>,
+    pub retry_after_ms: Option<f64>,
+}
+
+/// The last failure of this call's; read it before anything else is asked.
+pub fn fault() -> Fault needs { Host } fails { base.Oops } {
+    read_of<Fault>(Host.fault())?
+}
+
+/// Asks the index `what`: `upsert`, `delete`, `query` or `status`.
+pub fn search<I: Shape, O: Shape>(what: str, input: I) -> O needs { Host } fails { base.Oops } {
+    asked_of<O>("app.search.$what", "[${json(input)}]")?
+}

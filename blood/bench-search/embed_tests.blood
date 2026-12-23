@@ -1,0 +1,45 @@
+namespace fragment.bench_search.embed
+
+test "only this machine embeds" {
+    for local in [
+        "http://127.0.0.1:18091/v1/embeddings",
+        "http://localhost:8080/v1/embeddings",
+        "http://[::1]:8080/v1/embeddings",
+        "HTTP://LOCALHOST:8080/v1/embeddings",
+        "http://127.1:8080/v1/embeddings",
+    ] {
+        assert (try Embedder.http(local, "m", "")).is_ok() // {local}
+    }
+    for remote in [
+        "https://api.example.com/v1/embeddings",
+        "http://10.0.0.5:8080/v1/embeddings",
+        "http://127.0.0.1.evil.example/v1",
+        "http://localhost.evil.example/v1",
+        // User-info: the authority's host is the part after '@'.
+        "http://127.0.0.1:80@remote.example/v1/embeddings",
+        "http://127.0.0.1@remote.example/v1/embeddings",
+        "http://[::1]:80@remote.example/v1/embeddings",
+        "http://localhost:x@remote.example/v1/embeddings",
+        // User-info on a local host is refused too: nothing to authenticate.
+        "http://user:pass@127.0.0.1:8080/v1/embeddings",
+        "http://remote.example#@127.0.0.1/v1/embeddings",
+        "http://remote.example?@127.0.0.1/v1/embeddings",
+        "file:///v1/embeddings",
+        "127.0.0.1:8080/v1/embeddings",
+    ] {
+        assert (try Embedder.http(remote, "m", "")).is_err() // {remote}
+    }
+}
+
+/// The request goes to the address the check passed, not to a second
+/// reading of the same string.
+test "the checked address is the one called" {
+    let .Ok(.Http { url: at, .. }) = try Embedder.http("http://127.1:18091/v1/embeddings", "m", "") else { fail base.oops("panic") }
+    assert at.href() == "http://127.0.0.1:18091/v1/embeddings"
+}
+
+test "hashed vectors are unit and stable" {
+    let a = hashed("release rollback plan", 64)
+    assert a == hashed("release rollback plan", 64)
+    assert (squares(a) - 1.0).abs() < 1e-5
+}

@@ -1,0 +1,377 @@
+/// Operations in the app facet, with code from the live commit; then a
+/// public fragment that anonymous visitors write to; then the effects a
+/// mutation leaves, refused, delayed, and forged, across a restart.
+namespace fragment.e2e.lanes.app
+
+priv const TODO_APP: [u8; 1162] = EMBED_TODO_MJS
+priv const TODO_JSON: [u8; 268] = EMBED_TODO_JSON
+priv const GUESTBOOK_APP: [u8; 929] = EMBED_GUESTBOOK_MJS
+priv const GUESTBOOK_JSON: [u8; 328] = EMBED_GUESTBOOK_JSON
+priv const EFFECTS_APP: [u8; 3293] = EMBED_EFFECTS_MJS
+priv const EFFECTS_JSON: [u8; 941] = EMBED_EFFECTS_JSON
+
+/// Commits an app and deploys it.
+pub fn ship(s: fragment.e2e.Suite, c: std.json.Value, app: [u8], manifest: [u8]) -> str needs { e2e.All } fails { base.Oops } {
+    s.commit(c, [("app.mjs", .Some(app.to_vec())), ("fragment.json", .Some(manifest.to_vec()))])?
+    s.deploy(c)?
+}
+
+priv fn count(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> i64 needs { e2e.All } {
+    ((try api.op(keys, name, "count", "q", js.obj([]))).ok().and_then({ move r => js.at(js.at(r.body, "result"), "n").as_i64() }) ?? -1)
+}
+
+// how many times the fragment's activation built its worker code for
+// the loader (a test hook): only when the loader holds no worker by id
+priv fn ops_builds(api: fragment.e2e.api.Api, name: str) -> Option<u64> needs { e2e.All } {
+    (try api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("code-builds"))])))).ok().and_then({ move r => js.at(r.body, "builds").as_u64() })
+}
+
+pub fn ops(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("ops", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let owner = api.person()?
+    let editor = api.person()?
+    let other = api.person()?
+    let name = s.named(api, owner, "ops")?
+    let c = s.create(api, owner, name)?
+    api.share(name, editor.pubkey_hex(), "editor")?
+    let live = ship(s, c, TODO_APP, TODO_JSON)?
+    let r = api.status(owner, name)?
+    let own = (js.at(js.at(r.body, "code"), "id").as_str() is .Some(id) && id.starts_with("app:"))
+    s.ok("deploying installs the app from live, its own code", js.at(js.at(r.body, "code"), "sha") == js.of(live) && own && js.at(js.at(r.body, "code"), "error").is_null(), r)
+
+    let r = api.op(owner, name, "add_todo", "a1", js.obj([("text", js.text("one"))]))?
+    s.ok("a mutation runs", r.status == 200 && js.at(r.body, "replayed") == js.yes(false) && js.at(js.at(r.body, "result"), "id") == js.of(1i64), r)
+    s.ok("the first call built the app's worker code, once", ops_builds(api, name) == .Some(1), "${e2e.debug(ops_builds(api, name))}")
+    let r = api.op(owner, name, "add_todo", "a1", js.obj([("text", js.text("one"))]))?
+    s.ok("a replay returns the stored result", r.status == 200 && js.at(r.body, "replayed") == js.yes(true) && js.at(js.at(r.body, "result"), "id") == js.of(1i64), r)
+    s.ok("a replay does not write again", count(api, owner, name) == 1, "count")
+    let r = api.op(owner, name, "add_todo", "a1", js.obj([("text", js.text("two"))]))?
+    s.ok("a conflicting body is 409", r.status == 409 && r.error() == "conflicting_body", r)
+    let r = api.op(editor, name, "add_todo", "a1", js.obj([("text", js.text("two"))]))?
+    s.ok("another caller's same id is their own operation", r.status == 200 && js.at(r.body, "replayed") == js.yes(false), r)
+    let r = api.op(owner, name, "add_todo", "bad id", js.obj([("text", js.text("x"))]))?
+    s.ok("an invalid operation id is 400", r.status == 400, r)
+    let r = api.op(owner, name, "nope", "n1", js.obj([]))?
+    s.ok("an undeclared operation is 404", r.status == 404 && r.error() == "unknown_operation", r)
+    let r = api.op(owner, name, "add_todo", "e1", js.obj([("text", js.text(""))]))?
+    s.ok("an author refusal is 422", r.status == 422 && r.error() == "app_failed", r)
+    let r = api.op(owner, name, "add_todo", "e1", js.obj([("text", js.text("now valid"))]))?
+    s.ok("a refused id stays unused", r.status == 200 && js.at(r.body, "replayed") == js.yes(false), r)
+    let before = count(api, owner, name)
+    let r = api.op(owner, name, "add_then_throw", "t1", js.obj([("text", js.text("rolled back"))]))?
+    s.ok("a throw after a write is 422", r.status == 422, r)
+    s.ok("a throw rolls its write back", count(api, owner, name) == before, before)
+    let r = api.op(owner, name, "add_async", "as1", js.obj([("text", js.text("async"))]))?
+    s.ok("an async mutation is refused", r.status == 422 && r.message().contains("mutations are synchronous"), r)
+    s.ok("an async mutation's write rolls back", count(api, owner, name) == before, before)
+    // an input is bounded in bytes of JSON: `{"text":"…"}` is 11 around its text
+    let edge = fragment.proto.limits.INPUT_MAX_BYTES - "${std.json.encode(js.obj([("text", js.text(""))]))}".len()
+    let at = api.op(owner, name, "count", "edge", js.obj([("text", js.of(std.text.repeat("x", edge)))]))?
+    let r = api.op(owner, name, "count", "big", js.obj([("text", js.of(std.text.repeat("x", edge + 1)))]))?
+    s.ok("an input of exactly the limit runs, and a byte over it is 413", at.status == 200 && r.code() == .Some(fragment.proto.ErrorCode.TooLarge), "$at $r")
+    // serde_json's own key (fragment_proto::RESERVED_KEY) in an input, as the
+    // least key of an object, so first once sorted: sent as text, after
+    // another key, as any client may (a `Value` sent here would be written
+    // with it first, which the cell's parser refuses on its own)
+    let text = "{\"id\":\"reserved\",\"input\":{\"text\":\"kept\",\"x\":{\"b\":1,\"${fragment.proto.RESERVED_KEY}\":2}}}"
+    let call = fragment.e2e.api.Call { method: "POST", url: "${api.base}/api/f/$name/ops/add_todo", body: .Some(std.bytes.of_str(text)), content_type: .Some("application/json"), keys: .Some(owner.clone()), ..fragment.e2e.api.Call.default() }
+    let r = api.call(call)?
+    s.ok(
+        "an input naming serde_json's own key is 400, and the app writes nothing",
+        r.status == 400 && r.code() == .Some(fragment.proto.ErrorCode.InvalidRequest) && count(api, owner, name) == before,
+        r,
+    )
+    let r = api.op(owner, name, "list", "q1", js.obj([]))?
+    s.ok("a query answers", r.status == 200 && js.array(js.at(js.at(r.body, "result"), "todos")).map_or(0u64, { move a => a.len() }) == 3, r)
+    let r = api.op(other, name, "list", "q2", js.obj([]))?
+    s.ok("a stranger calling an operation is 403", r.status == 403, r)
+    s.ok("the calls since ran in the running app: nothing was built again", ops_builds(api, name) == .Some(1), "${e2e.debug(ops_builds(api, name))}")
+
+    // a bad manifest on a later deploy keeps the good code running
+    s.commit(c, [("fragment.json", .Some(b"{\"operations\":{\"x\":{\"kind\":\"task\"}}}"))])?
+    let bad = s.deploy(c)?
+    let r = api.status(owner, name)?
+    s.ok(
+        "a deploy with an invalid fragment.json keeps the last good code",
+        js.at(js.at(r.body, "code"), "sha") == js.of(live) && (js.at(js.at(r.body, "code"), "error").as_str() is .Some(e) && e.contains(bad[..12])),
+        r,
+    )
+    s.ok("and it still answers", count(api, owner, name) == before, "count")
+    let live2 = ship(s, c, TODO_APP, TODO_JSON)?
+    let r = api.status(owner, name)?
+    s.ok("the next good deploy installs and clears the error", js.at(js.at(r.body, "code"), "sha") == js.of(live2) && js.at(js.at(r.body, "code"), "error").is_null(), r)
+    s.ok("redeploying keeps the app's data", count(api, owner, name) == before, "count")
+    s.ok("the same code redeployed starts again without a build: the loader holds it by id", ops_builds(api, name) == .Some(1), "${e2e.debug(ops_builds(api, name))}")
+    // a deploy during a code.storage outage installs once reads come back
+    let v3 = std.text.from_utf8_lossy(TODO_APP).replace("return { n: ", "return { v: 3, n: ")
+    if s.store_levers() {
+        s.fake()?.fail_file_reads(true)
+        let during = ship(s, c, std.bytes.of_str(v3), TODO_JSON)?
+        let r = api.status(owner, name)?
+        s.ok("during an outage the last good code stays", js.at(js.at(r.body, "code"), "sha") == js.of(live2), r)
+        s.fake()?.fail_file_reads(false)
+        api.signed(owner, "POST", "/api/f/$name/refresh", .Some(js.obj([])))?
+        let r = api.status(owner, name)?
+        s.ok("after the outage the next refresh installs it", js.at(js.at(r.body, "code"), "sha") == js.of(during), r)
+    } else {
+        for label in ["during an outage the last good code stays", "after the outage the next refresh installs it"] {
+            s.skip_lever(label, "file-read outage")
+        }
+        ship(s, c, std.bytes.of_str(v3), TODO_JSON)?
+    }
+    let r = api.op(owner, name, "count", "v3", js.obj([]))?
+    s.ok("the new code runs, built once for it", js.at(js.at(r.body, "result"), "v") == js.of(3i64) && js.at(js.at(r.body, "result"), "n") == js.of(before) && ops_builds(api, name) == .Some(2), "$r ${e2e.debug(ops_builds(api, name))}")
+    s.commit(c, [("app.mjs", .None)])?
+    s.deploy(c)?
+    let r = api.op(owner, name, "list", "q3", js.obj([]))?
+    s.ok("a live commit without app.mjs has no operations", r.status == 404 && r.error() == "no_code", r)
+    // a name deleted with app data and made again starts from an empty app
+    let r = api.signed(owner, "DELETE", "/api/f/$name", .None)?
+    s.ok("a fragment with app data is deleted", r.status == 200, r)
+    let again = s.create(api, owner, name)?
+    ship(s, again, TODO_APP, TODO_JSON)?
+    let r = api.op(owner, name, "add_todo", "again", js.obj([("text", js.text("again"))]))?
+    s.ok("made again under the same name, its app writes, starting from nothing", r.status == 200 && count(api, owner, name) == 1, r)
+    let (cleaned, last) = s.ended_cleaned(api, name)
+    s.ok("the ended life's app database is deleted after, the new life's untouched", cleaned && count(api, owner, name) == 1, last)
+
+}
+
+pub fn public(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("public", []) {
+        return
+    }
+    let owner = api.person()?
+    let name = s.named(api, owner, "guestbook")?
+    let c = s.create(api, owner, name)?
+    api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("public"))])))?
+    ship(s, c, GUESTBOOK_APP, GUESTBOOK_JSON)?
+
+    let r = api.browser_op(name, "sign", "s1", js.obj([("text", js.text("hello"))]), .None)?
+    let cookie = (r.cookies().find({ c => c.starts_with("fragment_anon=") }) ?? std.Default.default())
+    s.ok("an anonymous visitor signs a public fragment", r.status == 200 && js.at(js.at(r.body, "result"), "id") == js.of(1i64), r)
+    s.ok("the visitor gets an anonymous principal cookie", cookie.len() == "fragment_anon=".len() + 64, r.header("set-cookie"))
+    s.ok("the cookie is HttpOnly and SameSite=Lax on the fragment's origin", r.header("set-cookie").contains("HttpOnly; SameSite=Lax") && r.header("set-cookie").contains("Path=/;"), r.header("set-cookie"))
+    let r = api.browser_op(name, "sign", "s1", js.obj([("text", js.text("hello"))]), .Some(cookie.clone()))?
+    s.ok("the same visitor's retry replays", r.status == 200 && js.at(r.body, "replayed") == js.yes(true), r)
+    let r = api.browser_op(name, "sign", "s1", js.obj([("text", js.text("hello"))]), .None)?
+    s.ok("another visitor's same id is theirs, not a replay", r.status == 200 && js.at(r.body, "replayed") == js.yes(false) && js.at(js.at(r.body, "result"), "id") == js.of(2i64), r)
+    let r = api.browser_op(name, "entries", "q", js.obj([]), .None)?
+    s.ok("anyone reads a public query", r.status == 200 && js.array(js.at(js.at(r.body, "result"), "entries")).map_or(0u64, { move a => a.len() }) == 2, r)
+    let r = api.browser_op(name, "peek", "q", js.obj([]), .Some(cookie.clone()))?
+    s.ok("a viewer query is 401 for a visitor", r.status == 401, r)
+    let r = api.browser_op(name, "clear", "c1", js.obj([]), .Some(cookie.clone()))?
+    s.ok("an editor mutation is 401 for a visitor", r.status == 401, r)
+    let r = api.call(fragment.e2e.api.Call {
+        method: "POST",
+        url: api.site_url(name, "__op/sign"),
+        body: .Some(b"{\"id\":\"f1\",\"input\":{\"text\":\"form\"}}".clone()),
+        content_type: .Some("application/x-www-form-urlencoded"),
+        ..std.Default.default()
+    })?
+    s.ok("a call that is not JSON is refused (no cross-site forms)", r.status == 400, r)
+    let r = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "__op/sign"), ..std.Default.default() })?
+    s.ok("GET on an operation is refused", r.status == 400, r)
+
+    // Goal: the public floor lets a visitor exactly PUBLIC_CALLS_PER_MIN calls
+    // a clock minute, then answers 429. Method: a fresh visitor calls until
+    // refused, one call past the limit at most. A burst that crosses a
+    // minute's boundary counts across two budgets and proves nothing exact,
+    // so it runs once more with another visitor (a burst takes seconds).
+    let limit = fragment.proto.limits.PUBLIC_CALLS_PER_MIN.to_u64()
+    let burst: Option<(u64, Option<fragment.e2e.api.Reply>)> = .None
+    for attempt in 0..2 {
+        let minute = fragment.e2e.api.now_s() / 60
+        let visitor: Option<str> = .None
+        let allowed = 0u64
+        let refusal: Option<fragment.e2e.api.Reply> = .None
+        for i in 0..=limit {
+            let r = api.browser_op(name, "entries", "r$attempt-$i", js.obj([]), visitor)?
+            if visitor.is_none() {
+                visitor = r.cookies().find({ c => c.starts_with("fragment_anon=") })
+            }
+            if r.status != 200 {
+                refusal = .Some(r)
+                break
+            }
+            allowed += 1
+        }
+        if fragment.e2e.api.now_s() / 60 == minute {
+            burst = .Some((allowed, refusal))
+            break
+        }
+    }
+    let exact = (burst is .Some((allowed, refusal)) &&
+        allowed == limit && (refusal is .Some(r) && r.status == 429 && r.code() == .Some(fragment.proto.ErrorCode.RateLimited)))
+    let detail = match burst {
+        .None => "both bursts crossed a minute's boundary",
+        .Some((allowed, refusal)) => "$allowed allowed within one minute, then ${refusal.map_or("no refusal", { move r => "$r" })}",
+    }
+    s.ok("a visitor gets exactly $limit public calls in a minute, then 429", exact, detail)
+    let r = api.browser_op(name, "entries", "fresh", js.obj([]), .None)?
+    s.ok("another visitor still gets through", r.status == 200, r)
+    let r = api.op(owner, name, "clear", "c1", js.obj([]))?
+    s.ok("members are not limited by the public floor", r.status == 200, r)
+
+    // a link fragment's visitors hold the link; a members fragment's hold nothing
+    let link = s.named(api, owner, "guestbook-link")?
+    let lc = s.create(api, owner, link)?
+    ship(s, lc, GUESTBOOK_APP, GUESTBOOK_JSON)?
+    let r = api.browser_op(link, "sign", "l1", js.obj([("text", js.text("x"))]), .None)?
+    s.ok("without the link, a link fragment is 401", r.status == 401, r)
+    let view = "fragview=${(js.at(lc, "viewToken").as_str() ?? "")}"
+    let r = api.browser_op(link, "peek", "l2", js.obj([]), .Some(view.clone()))?
+    s.ok("the link holder is a viewer", r.status == 200, r)
+    let r = api.browser_op(link, "clear", "l3", js.obj([]), .Some(view.clone()))?
+    s.ok("but not an editor", r.status == 401, r)
+    api.signed(owner, "PUT", "/api/f/$link/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    let r = api.browser_op(link, "peek", "l4", js.obj([]), .Some(view.clone()))?
+    s.ok("on a members fragment the link counts for nothing", r.status == 401, r)
+
+}
+
+priv fn effects_call(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, op: str, id: str, input: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.op(owner, name, op, id, input.clone())?
+}
+
+priv fn effects_notes(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> i64 needs { e2e.All } {
+    count(api, owner, name)
+}
+
+priv fn effects_channel(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, ch: str) -> Vec<std.json.Value> needs { e2e.All } {
+    (((try api.signed(owner, "GET", "/api/f/$name/channels/$ch", .None))
+        .map({ move r => (js.items(js.at(r.body, "records"))) })).ok() ?? std.Default.default())
+}
+
+priv fn effects_slugs(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, slug: str) -> u64 needs { e2e.All } {
+    effects_channel(api, owner, name, "feed").filter({ r => js.at(js.at(r, "body"), "slug") == js.of(slug) }).len()
+}
+
+priv fn effects_applied(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, id: str) -> u64 needs { e2e.All } {
+    effects_channel(api, owner, name, "ops").filter({ r => js.at(js.at(r, "body"), "id") == js.of(id) }).len()
+}
+
+priv fn effects_note(repo: str, s: fragment.e2e.Suite, slug: str) -> Option<Vec<u8>> needs { e2e.All } fails { base.Oops } {
+    s.file_at(repo, "main", "notes/$slug.md")?
+}
+
+priv fn effects_ledgered(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, id: str) -> Option<i64> needs { e2e.All } {
+    (try effects_call(api, owner, name, "ledgered", "q", js.obj([("id", js.of(id))]))).ok().and_then({ move r => js.at(js.at(r.body, "result"), "n").as_i64() })
+}
+
+/// Effects the platform refuses (in the app, and after the commit), a
+/// commit that keeps failing, and a ledger row the app writes itself: the
+/// app answers through all of it, and after a restart of the node.
+pub fn effects(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("effects", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Node]) {
+        return
+    }
+    let owner = api.person()?
+    let name = s.named(api, owner, "effects")?
+    let c = s.create(api, owner, name)?
+    ship(s, c, EFFECTS_APP, EFFECTS_JSON)?
+    let repo = "${(js.at(c, "repo").as_str() ?? "")}"
+
+    let r = effects_call(api, owner, name, "note", "n1", js.obj([("slug", js.text("one")), ("text", js.text("one"))]))?
+    s.ok("a note lands", r.status == 200 && effects_note(repo, s, "one")? == .Some(b"one") && effects_slugs(api, owner, name, "one") == 1, r)
+    // who wrote each record, as the platform stamps it (FIN-615): an
+    // effect of its author's own code is code's, though its caller is named
+    let owner_id = api.identity(owner)?
+    let (feed, ops) = (effects_channel(api, owner, name, "feed"), effects_channel(api, owner, name, "ops"))
+    let one = feed.find({ r => js.at(js.at(r, "body"), "slug") == js.text("one") })
+    s.ok("its record says app code wrote it, under its caller's name", (one is .Some(r) && js.at(r, "author") == js.text("code") && js.at(r, "principal") == js.of(owner_id)), js.of(feed))
+    let applied_n1 = ops.find({ r => js.at(js.at(r, "body"), "id") == js.text("n1") })
+    s.ok("and its `ops` record says the platform did", (applied_n1 is .Some(r) && js.at(r, "author") == js.text("platform")), js.of(ops))
+
+    // a query's result is bounded like a mutation's: a string of n
+    // characters is n + 2 bytes of JSON
+    let max = fragment.proto.limits.RESULT_MAX_BYTES
+    let r = effects_call(api, owner, name, "big", "b1", js.obj([("n", js.of(max - 2))]))?
+    s.ok("a query result of exactly the limit is answered whole", r.status == 200 && js.at(r.body, "result").as_str().map({ move x => x.len() }) == .Some(max - 2), r.status)
+    let r = effects_call(api, owner, name, "big", "b2", js.obj([("n", js.of(max - 1))]))?
+    s.ok("a query result one byte over the limit is refused", r.status == 422 && r.message().contains("a result is at most $max bytes"), r)
+
+    // refused in the app, while the mutation can still roll back
+    let r = effects_call(api, owner, name, "pointer", "p1", js.obj([]))?
+    s.ok("a mutation that writes pointer-shaped text is refused before it commits", r.status == 422 && r.message().contains("an app does not write blob pointers"), r)
+    let r = effects_call(api, owner, name, "wide", "w1", js.obj([]))?
+    s.ok("a path within 300 characters but over 300 bytes is refused before it commits", r.status == 422 && r.message().contains("at most 300 bytes"), r)
+    let r = effects_call(api, owner, name, "half", "h1", js.obj([]))?
+    s.ok("a record holding half a character is refused before it commits", r.status == 422 && r.message().contains("lone surrogate"), r)
+    s.ok("none of them wrote anything", effects_notes(api, owner, name) == 1, effects_notes(api, owner, name))
+
+    // refused by the supervisor, after a commit that got past the in-app check
+    let r = effects_call(api, owner, name, "sneaky", "s1", js.obj([]))?
+    s.ok(
+        "a pointer past a broken in-app check is refused after the commit",
+        r.status == 422 && r.message().contains("refused its effects") && r.message().contains("blob pointers"),
+        r,
+    )
+    s.ok("the pointer never reaches main", s.file_at(repo, "main", "big.bin")?.is_none(), "")
+    let r = api.signed(owner, "GET", "/api/f/$name/events", .None)?
+    s.ok(
+        "the refusal is in events, and the mutation counts as applied",
+        (js.array(js.at(r.body, "events")) is .Some(a) && a.any({ e => js.at(e, "kind") == js.text("effects.refused") && js.at(js.at(e, "data"), "id") == js.text("s1") })) && effects_applied(api, owner, name, "s1") == 1,
+        r,
+    )
+    s.ok("the next query answers (the mutation's own write stands)", effects_notes(api, owner, name) == 2, effects_notes(api, owner, name))
+    let r = effects_call(api, owner, name, "note", "n2", js.obj([("slug", js.text("two")), ("text", js.text("two"))]))?
+    s.ok("the next mutation applies", r.status == 200 && effects_note(repo, s, "two")? == .Some(b"two"), r)
+
+    // a ledger row the app writes itself, naming its caller
+    let r = effects_call(api, owner, name, "forge", "f1", js.obj([]))?
+    s.ok("(the app writes a ledger row of its own)", r.status == 200, r)
+
+    // a passing failure: every try of one commit loses to another writer
+    if s.store_levers() {
+        s.fake()?.sabotage_commit_packs(5)
+        let r = effects_call(api, owner, name, "note", "n3", js.obj([("slug", js.text("three")), ("text", js.text("three"))]))?
+        s.ok("a commit that keeps failing answers a passing failure", r.status == 502 && r.error() == "upstream_failed", r)
+        s.ok("an unrelated call answers meanwhile", effects_notes(api, owner, name) == 4, effects_notes(api, owner, name))
+        // The file is on main as soon as the commit lands; the `ops` record
+        // follows once the cell has moved its pin.
+        let landed = s.eventually(os.secs(45), { => effects_note(repo, s, "three")?.is_some() && effects_applied(api, owner, name, "n3") > 0 })
+        s.ok("the alarm applies it on a later try", landed && effects_note(repo, s, "three")? == .Some(b"three"), "")
+    } else {
+        for label in ["a commit that keeps failing answers a passing failure", "an unrelated call answers meanwhile", "the alarm applies it on a later try"] {
+            s.skip_lever(label, "sabotaged commit packs")
+        }
+        let r = effects_call(api, owner, name, "note", "n3", js.obj([("slug", js.text("three")), ("text", js.text("three"))]))?
+        s.ok("(nothing sabotages it: the note lands at once)", r.status == 200 && effects_note(repo, s, "three")? == .Some(b"three"), r)
+    }
+    s.ok("its record is published once, and it is applied once", effects_slugs(api, owner, name, "three") == 1 && effects_applied(api, owner, name, "n3") == 1, js.of(effects_channel(api, owner, name, "feed")))
+    let packs = s.mark_global(repo)?
+    let r = effects_call(api, owner, name, "note", "n3", js.obj([("slug", js.text("three")), ("text", js.text("three"))]))?
+    s.ok("its replay applies nothing again", r.status == 200 && js.at(r.body, "replayed") == js.yes(true) && s.commits_since(repo, packs)? == 0 && effects_slugs(api, owner, name, "three") == 1, r)
+
+    // a restart: the next activation settles what was pending, and only that
+    s.stop()?
+    s.start(false)?
+    s.ok("after a restart the app answers", effects_notes(api, owner, name) == 4, effects_notes(api, owner, name))
+    let r = effects_call(api, owner, name, "note", "n4", js.obj([("slug", js.text("four")), ("text", js.text("four"))]))?
+    s.ok("and applies mutations", r.status == 200 && effects_note(repo, s, "four")? == .Some(b"four"), r)
+    let forged = effects_channel(api, owner, name, "feed").filter({ r => js.at(r, "kind") == js.text("forged") }).len()
+    s.ok("the app's own ledger row is never applied", forged == 0 && effects_applied(api, owner, name, "forged-1") == 0, js.of(effects_channel(api, owner, name, "feed")))
+
+    // an ephemeral mutation (fragment.json): its writes, no ledger row, no effects
+    let page = fragment.e2e.api.Socket.open(api, (js.at(c, "name").as_str() ?? ""), "__live", .Some(owner.clone()), .None)?
+    defer page.free()
+    page.until("hello", 5)?
+    let before = effects_notes(api, owner, name)
+    let first = effects_call(api, owner, name, "latest", "l1", js.obj([("slug", js.text("latest"))]))?
+    let changed = (page.until("changed", 5) ?? std.json.Value.Null)
+    let again = [effects_call(api, owner, name, "latest", "l1", js.obj([("slug", js.text("latest"))]))?, effects_call(api, owner, name, "latest", "l1", js.obj([("slug", js.text("other"))]))?]
+    s.ok(
+        "an ephemeral mutation writes and leaves no ledger row: the same id runs again (with any input), never a replay",
+        seq.joined([first.clone()], again).all({ r => r.status == 200 && js.at(r.body, "replayed") == js.yes(false) }) && effects_notes(api, owner, name) == before + 3 && effects_ledgered(api, owner, name, "l1") == .Some(0),
+        "$first ${again[0]} ${again[1]}",
+    )
+    s.ok("while a mutation that is not keeps its row", effects_ledgered(api, owner, name, "n4") == .Some(1), "${e2e.debug(effects_ledgered(api, owner, name, "n4"))}")
+    s.ok("it writes no ops record, and its change still reaches live pages", effects_applied(api, owner, name, "l1") == 0 && js.at(changed, "op") == js.text("latest"), changed)
+    let r = effects_call(api, owner, name, "loud", "l2", js.obj([]))?
+    s.ok("an ephemeral mutation that publishes is refused, and rolled back (422)", r.status == 422 && r.message().contains("ephemeral") && effects_notes(api, owner, name) == before + 3, r)
+    page.close()
+
+}

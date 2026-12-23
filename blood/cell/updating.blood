@@ -1,0 +1,75 @@
+/// A deploy refusal opened as a document: a quiet page that asks again.
+/// JSON clients keep the original refusal, including its message.
+namespace fragment.cell.updating
+
+/// Explicit fetch metadata wins over Accept: a fetch asking for HTML is
+/// still a fetch. Older clients must explicitly prefer HTML to JSON.
+pub fn navigation(req: worker.Request) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let mode = req.headers().get("sec-fetch-mode") catch { e => fail e.cell() }
+    let dest = req.headers().get("sec-fetch-dest") catch { e => fail e.cell() }
+    if mode == .Some("navigate") || (dest is .Some("document" | "iframe" | "frame")) {
+        return true
+    }
+    if mode.is_some() || dest.is_some() {
+        return false
+    }
+    let accept = ((req.headers().get("accept") catch { e => fail e.cell() }) ?? std.Default.default())
+    let json = quality(accept, "application/json") ?? quality(accept, "application/*") ?? quality(accept, "*/*") ?? 0.0
+    quality(accept, "text/html") is .Some(html) && html > json
+}
+
+/// How much an `Accept` wants `media`, by its highest `q`; none where it
+/// does not name it.
+priv fn quality(accept: str, media: str) -> Option<f32> {
+    let most: Option<f32> = .None
+    for part in accept.split(",") {
+        let params = part.split(";")
+        if !std.text.eq_ignore_ascii_case(params[0].trim(), media) {
+            continue
+        }
+        let q = seq.find_map(params[1..], { p => weight(p) }) ?? 1.0
+        let q = if q >= 0.0 && q <= 1.0 { q } else { 0.0 }
+        most = .Some(match most { .Some(before) => before.max(q), .None => q })
+    }
+    most
+}
+
+/// The number a parameter gives as `q`, 0 for one that is no number; none
+/// for any other parameter.
+priv fn weight(param: str) -> Option<f32> {
+    let (key, value) = base.split_once(param.trim(), "=")?
+    if !std.text.eq_ignore_ascii_case(key, "q") {
+        return .None
+    }
+    .Some((try std.num.parse_f32(value.trim())).ok() ?? 0.0)
+}
+
+pub fn answer(move resp: worker.Response, env: worker.Env, platform: bool) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if resp.status_code() != 503 || !((resp.headers().get("content-type") catch { e => fail e.cell() }) is .Some(t) && t.starts_with("application/json")) {
+        return resp
+    }
+    let copy = resp.cloned() catch { e => fail e.cell() }
+    let body = try fragment.cell.read_json<fragment.proto.ErrorBody>(copy)
+    if !(body is .Ok(b) && b.error == fragment.proto.ErrorCode.Deploying) {
+        return resp
+    }
+    let file = base.must(fragment.templates.shell("updating.html"), "the updating page is in the release")
+    let bytes = fragment.cell.assets.read(env, file)?
+    let html = base.sure(try std.text.from_utf8(bytes), "the updating page is UTF-8")
+    let sheet = if platform { fragment.cell.shell.versioned("sheet.css") } else { fragment.cell.shell.fragment_sheet() }
+    let h = resp.headers().copied()
+    h.delete("content-length") catch { e => fail e.cell() }
+    h.delete("content-encoding") catch { e => fail e.cell() }
+    h.delete("etag") catch { e => fail e.cell() }
+    h.set("content-type", "text/html; charset=utf-8") catch { e => fail e.cell() }
+    h.set("cache-control", "no-store") catch { e => fail e.cell() }
+    h.set("retry-after", "3") catch { e => fail e.cell() }
+    // No script or inline style; meta refresh works under this policy.
+    // The shell frames the platform's /auth/frame and /share pages too.
+    // This notice carries no private data; any original policy stays and
+    // still restricts framing independently of this appended policy.
+    let shown = fragment.cell.config.Config.from_env(env).shown()
+    let ancestors = if platform { shown.at_home() } else { "'self' ${shown.elsewhere()}" }
+    h.append("content-security-policy", "default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors $ancestors") catch { e => fail e.cell() }
+    (worker.Response.from_html(html.replace("{{sheet}}", sheet)) catch { e => fail e.cell() }).with_status(503).with_headers(h)
+}

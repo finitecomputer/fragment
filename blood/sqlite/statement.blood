@@ -1,0 +1,293 @@
+/// One prepared statement, its rows and their values.
+namespace rusqlite
+
+/// A prepared statement; `finalize` it before its connection closes.
+///
+///     let s = db.prepare("SELECT body FROM m WHERE at > ?1")?
+///     defer s.finalize()
+///     s.query([sql.of(since)])?
+///     while s.next()? is .Some(r) { … }
+pub struct Statement {
+    priv held: u64,
+    priv of: Connection,
+    names: Vec<str>,
+}
+
+/// `Connection::prepare`: one statement; more in the text is refused.
+pub fn Connection.prepare(c: Connection, sql: str) -> Statement needs { Raw } fails { Error } {
+    let s = c.prepared(sql)?
+    let tail = s.tail()
+    if tail != 0 {
+        let more = c.prepare(sql[tail..sql.len()]) catch { e => {
+            s.finalize()
+            fail e
+        } }
+        let another = !more.is_empty()
+        more.finalize()
+        if another {
+            s.finalize()
+            fail Error.of("Multiple statements provided")
+        }
+    }
+    s
+}
+
+/// The first statement of `sql`.
+fn Connection.prepared(c: Connection, sql: str) -> Statement needs { Raw } fails { Error } {
+    let held = Raw.prepare(c.held, std.bytes.of_str(sql))
+    if held == 0 {
+        let code = Raw.code(c.held)
+        let e = c.refusal(if code == OK { MISUSE } else { code })
+        let at = Raw.offset(c.held)
+        // rusqlite names the place for the errors that have no code of
+        // their own (SQLITE_ERROR)
+        fail if at >= 0 && e.code() is .Unknown { Error.said(code, "${e.says} in $sql at offset $at") } else { e }
+    }
+    let names: Vec<str> = []
+    for i in 0..std.num.max(Raw.columns(held), 0) {
+        names.push(text_from({ mut buf => Raw.name(held, i, mut buf) }))
+    }
+    Statement { held, of: Connection { held: c.held }, names }
+}
+
+/// Where the text after it begins, or 0.
+fn Statement.tail(s: Statement) -> u64 needs { Raw } { Raw.tail(s.held).to_u64() }
+
+/// Whether its text was a comment, or nothing.
+fn Statement.is_empty(s: Statement) -> bool needs { Raw } { Raw.empty(s.held) != 0 }
+
+pub fn Statement.finalize(s: Statement) needs { Raw } {
+    let _ = Raw.finalize(s.held)
+}
+
+pub fn Statement.column_names(s: Statement) -> Vec<str> { s.names.clone() }
+
+/// Runs it: the rows it changed.
+pub fn Statement.execute(s: Statement, binds: [Value]) -> u64 needs { Raw } fails { Error } {
+    s.query(binds)?
+    let went = try s.step()
+    let ended = try s.of.checked(Raw.reset(s.held))
+    if went? {
+        fail Error.of("Execute returned results - did you mean to call query?")
+    }
+    ended?
+    s.of.changes()
+}
+
+/// Begins it anew with these values; `next` answers its rows.
+pub fn Statement.query(s: Statement, binds: [Value]) needs { Raw } fails { Error } {
+    let _ = Raw.reset(s.held)
+    let needed = Raw.params(s.held)
+    if needed < 0 {
+        fail Error.said(MISUSE, errstr(MISUSE))
+    }
+    if needed.to_u64() != binds.len {
+        fail Error.of("Wrong number of parameters passed to query. Got ${binds.len}, needed $needed")
+    }
+    for i in 0..binds.len {
+        let at = (i + 1).to_i32()
+        s.of.checked(match binds[i] {
+            .Null => Raw.bind_null(s.held, at),
+            .Integer(n) => Raw.bind_int(s.held, at, n),
+            .Real(x) => Raw.bind_real(s.held, at, x),
+            .Text(t) => Raw.bind_text(s.held, at, std.bytes.of_str(t)),
+            .Blob(b) => Raw.bind_blob(s.held, at, b),
+        })?
+    }
+}
+
+/// Its next row; after the last, none.
+pub fn Statement.next(s: Statement) -> Option<Row> needs { Raw } fails { Error } {
+    if !s.step()? {
+        let _ = Raw.reset(s.held)
+        return .None
+    }
+    .Some(s.read()?)
+}
+
+/// Every row it answers with these values.
+pub fn Statement.rows(s: Statement, binds: [Value]) -> Vec<Row> needs { Raw } fails { Error } {
+    s.query(binds)?
+    let all: Vec<Row> = []
+    while s.next()? is .Some(r) {
+        all.push(r)
+    }
+    all
+}
+
+/// `get_status(StatementStatus::VmStep)`, over all its runs.
+pub fn Statement.vm_steps(s: Statement) -> u64 needs { Raw } { std.num.max(Raw.status(s.held, 4), 0).to_u64() }
+
+/// Whether it is at a row.
+fn Statement.step(s: Statement) -> bool needs { Raw } fails { Error } {
+    let rc = Raw.step(s.held)
+    if rc != ROW && rc != DONE {
+        let e = s.of.refusal(rc)
+        let _ = Raw.reset(s.held)
+        fail e
+    }
+    rc == ROW
+}
+
+priv fn Statement.read(s: Statement) -> Row needs { Raw } fails { Error } {
+    let buf = Vec.filled<u8>(1024, 0)
+    let size = Raw.row(s.held, mut buf[0..buf.len()])
+    while size > buf.len().to_i64() {
+        buf = Vec.filled<u8>(size.to_u64(), 0)
+        size = Raw.row(s.held, mut buf[0..buf.len()])
+    }
+    if size < 0 {
+        fail Error.said(MISUSE, errstr(MISUSE))
+    }
+    let row = Row { names: s.names.clone(), values: [], ill: [] }
+    let at = 0u64
+    while at < size.to_u64() {
+        let word = std.bytes.load_u64_le(buf[0..buf.len()], at + 1)
+        let signed = std.bytes.load_i64_le(buf[0..buf.len()], at + 1)
+        let kind = buf[at]
+        at += 9
+        row.values.push(match kind {
+            1 => .Integer(signed),
+            2 => .Real(std.f64.from_bits(word)),
+            3 => {
+                let bytes = buf[at..at + word]
+                let text = base.utf8(bytes) catch { e => {
+                    row.ill.push((row.values.len(), e.says))
+                    std.text.from_utf8_lossy(bytes)
+                } }
+                .Text(text)
+            }
+            4 => {
+                let bytes: Vec<u8> = []
+                bytes.push_bytes(buf[at..at + word])
+                .Blob(bytes)
+            }
+            _ => .Null,
+        })
+        if kind == 3 || kind == 4 {
+            at += word
+        }
+    }
+    row
+}
+
+/// A value a statement binds or answers.
+@derive(Eq)
+pub enum Value {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(str),
+    Blob(Vec<u8>),
+}
+
+/// Its type's name, as rusqlite's errors have it.
+priv fn Value.kind(v: Value) -> str {
+    match v {
+        .Null => "Null",
+        .Integer(_) => "Integer",
+        .Real(_) => "Real",
+        .Text(_) => "Text",
+        .Blob(_) => "Blob",
+    }
+}
+
+/// A row: its columns' names, and a value each. A text that is not UTF-8
+/// has U+FFFD here where it is bad (`String::from_utf8_lossy`); `get`
+/// refuses it, as the crate's does.
+pub struct Row {
+    pub names: Vec<str>,
+    pub values: Vec<Value>,
+    /// The columns whose text is not UTF-8, and why.
+    priv ill: Vec<(u64, str)>,
+}
+
+/// A column as `T` (`row.get::<_, T>(i)?`): `i64`, `f64`, `bool`, `str`,
+/// `Vec<u8>`, `Value`, or an `Option` of one, whose none is NULL.
+///
+///     let n: Option<i64> = r.get(0)?
+pub fn Row.get<T: FromSql>(r: Row, i: u64) -> T fails { Error } {
+    if i >= r.values.len() {
+        fail Error.of("Invalid column index: $i")
+    }
+    for (at, why) in r.ill {
+        if at == i {
+            fail Error.of("$why at index $i")
+        }
+    }
+    let v = r.values[i]
+    T.from_sql(v) ?? fail Error.of("Invalid column type ${v.kind()} at index: $i, name: ${r.names[i]}")
+}
+
+/// What a column may be read as; none when it is of another type.
+pub trait FromSql {
+    fn from_sql(v: Value) -> Option<Self>
+}
+
+impl FromSql for Value {
+    fn from_sql(v: Value) -> Option<Value> { .Some(v.clone()) }
+}
+
+impl FromSql for i64 {
+    fn from_sql(v: Value) -> Option<i64> { if v is .Integer(n) { .Some(n) } else { .None } }
+}
+
+impl FromSql for f64 {
+    fn from_sql(v: Value) -> Option<f64> {
+        match v {
+            .Real(x) => .Some(x),
+            .Integer(n) => .Some(n.to_f64()),
+            _ => .None,
+        }
+    }
+}
+
+impl FromSql for bool {
+    fn from_sql(v: Value) -> Option<bool> { if v is .Integer(n) { .Some(n != 0) } else { .None } }
+}
+
+impl FromSql for str {
+    fn from_sql(v: Value) -> Option<str> { if v is .Text(s) { .Some(s.clone()) } else { .None } }
+}
+
+impl FromSql for Vec<u8> {
+    fn from_sql(v: Value) -> Option<Vec<u8>> { if v is .Blob(b) { .Some(b.clone()) } else { .None } }
+}
+
+impl<T: FromSql> FromSql for Option<T> {
+    fn from_sql(v: Value) -> Option<Option<T>> {
+        if v is .Null {
+            return .Some(.None)
+        }
+        match T.from_sql(v) {
+            .Some(x) => .Some(.Some(x)),
+            .None => .None,
+        }
+    }
+}
+
+/// A column's integer, or its text; anything else there stops the test
+/// (`row.get(i).unwrap()`). The `_or` forms read NULL as none.
+pub fn Row.int(r: Row, i: u64) -> i64 {
+    base.must(r.int_or(i), "a row's integer")
+}
+
+pub fn Row.int_or(r: Row, i: u64) -> Option<i64> {
+    match r.values[i] {
+        .Null => .None,
+        .Integer(n) => .Some(n),
+        .Real(_) | .Text(_) | .Blob(_) => base.broken("column $i is not an integer"),
+    }
+}
+
+pub fn Row.text(r: Row, i: u64) -> str {
+    base.must(r.text_or(i), "a row's text")
+}
+
+pub fn Row.text_or(r: Row, i: u64) -> Option<str> {
+    match r.values[i] {
+        .Null => .None,
+        .Text(s) => .Some(s.clone()),
+        .Integer(_) | .Real(_) | .Blob(_) => base.broken("column $i is not text"),
+    }
+}

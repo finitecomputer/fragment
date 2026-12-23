@@ -1,0 +1,709 @@
+/// Authorization-code connections: only the browser-bound callback exchanges
+/// a code, then hands the tokens to Pipes. No provider refresh logic lives here.
+/// This small URL/form codec uses existing url/serde/PKCE primitives because
+/// the cell uses Workers Fetch, not a native OAuth client's HTTP transport.
+namespace fragment.core.connection_signin
+
+pub const SCOPES_MAX: u64 = 32
+pub const SCOPE_MAX_BYTES: u64 = 256
+pub const TOKEN_MAX_BYTES: u64 = 8192
+pub const PENDING_PER_SESSION_MAX: u64 = 8
+/// One synchronous SQLite statement: a mismatched callback consumes nothing;
+/// the winner consumes the transaction before the caller awaits any vendor.
+pub const TAKE_PENDING: str = "DELETE FROM connection_signins WHERE state = ? AND session = ? AND provider = ? AND expires_at > ? RETURNING issuer, subject, config, sealed, expires_at, intent, account, access"
+/// A disconnect's end of every attempt at its account still pending, each
+/// session's: (issuer, subject, provider). No index has the subject: it
+/// reads at most the fleet's pending sign-ins (`signins_pending_max`).
+pub const FENCE_PENDING: str = "DELETE FROM connection_signins WHERE issuer = ? AND subject = ? AND provider = ?"
+/// A disconnect's lasting fence of its account (issuer, subject, provider,
+/// when): kept until a connect of the person's is known to have imported
+/// again (`UNFENCE`), so an import whose outcome was unknown that lands at
+/// Pipes after the disconnect is never taken for a connection.
+pub const FENCE: str = "INSERT INTO connection_fences (issuer, subject, provider, fenced_at) VALUES (?, ?, ?, ?) ON CONFLICT (issuer, subject, provider) DO UPDATE SET fenced_at = excluded.fenced_at"
+/// A connect of the account known to have imported (Pipes answered it
+/// 200 or 201): its fence goes. Nothing else lifts one.
+pub const UNFENCE: str = "DELETE FROM connection_fences WHERE issuer = ? AND subject = ? AND provider = ?"
+/// The providers a person's account is fenced at: (issuer, subject).
+pub const FENCED: str = "SELECT provider FROM connection_fences WHERE issuer = ? AND subject = ?"
+/// Where a person connects several accounts at a provider, a disconnect
+/// of one of them fences that account alone (issuer, subject, provider,
+/// identifier, when), by its identifier (`connection_accounts::lasting`:
+/// one that names none is not fenced so), so an import of it whose outcome was
+/// unknown that lands after is not taken for a connection, and their other
+/// accounts there stay connected. A connect of that identifier known to
+/// have imported lifts it (`UNFENCE_ACCOUNT`), as does a wipe.
+pub const FENCE_ACCOUNT: str = "INSERT INTO connection_account_fences (issuer, subject, provider, identifier, fenced_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider, identifier) DO UPDATE SET fenced_at = excluded.fenced_at"
+/// The most fences of one person's accounts at a provider kept: the
+/// newest (`TRIM_ACCOUNT_FENCES`), far more accounts than Pipes connects.
+pub const ACCOUNT_FENCES_MAX: u64 = 64
+/// Keeps a person's newest `ACCOUNT_FENCES_MAX` account fences at a
+/// provider: (issuer, subject, provider).
+pub const TRIM_ACCOUNT_FENCES: str = "DELETE FROM connection_account_fences WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND identifier NOT IN (SELECT identifier FROM connection_account_fences WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 ORDER BY fenced_at DESC LIMIT 64)"
+/// A connect of an account known to have imported: that identifier's fence
+/// goes (issuer, subject, provider, identifier).
+pub const UNFENCE_ACCOUNT: str = "DELETE FROM connection_account_fences WHERE issuer = ? AND subject = ? AND provider = ? AND identifier = ?"
+/// The accounts a person stands fenced at: (issuer, subject) → (provider,
+/// identifier).
+pub const FENCED_ACCOUNTS: str = "SELECT provider, identifier FROM connection_account_fences WHERE issuer = ? AND subject = ?"
+/// A disconnect of one of several accounts, recorded by the account's
+/// Pipes id before anything goes (issuer, subject, provider, account,
+/// when), whatever its fence (`connection_accounts::lasting`): asked again
+/// once Pipes deleted the account, it is known for the person's own
+/// (`DISCONNECTED`), and finishes. Kept, the newest `DISCONNECTS_MAX`, so
+/// it may be asked as often as wanted.
+pub const DISCONNECTING: str = "INSERT INTO connection_disconnects (issuer, subject, provider, account, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET at = excluded.at"
+/// The most disconnects of a person's accounts at a provider kept.
+pub const DISCONNECTS_MAX: u64 = 64
+/// Keeps a person's newest `DISCONNECTS_MAX` disconnects at a provider:
+/// (issuer, subject, provider).
+pub const TRIM_DISCONNECTS: str = "DELETE FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account NOT IN (SELECT account FROM connection_disconnects WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 ORDER BY at DESC LIMIT 64)"
+/// Whether a person disconnected an account at a provider: (issuer,
+/// subject, provider, account).
+pub const DISCONNECTED: str = "SELECT COUNT(*) AS n FROM connection_disconnects WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?"
+/// Owner-chosen nickname for one of their connected accounts at a provider:
+/// (issuer, subject, provider, account, nickname, updated_at).
+pub const SET_ACCOUNT_NICKNAME: str = "INSERT INTO connection_account_nicknames (issuer, subject, provider, account, nickname, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider, account) DO UPDATE SET nickname = excluded.nickname, updated_at = excluded.updated_at"
+/// Keeps at most 64 newest nicknames per (issuer, subject, provider).
+pub const TRIM_ACCOUNT_NICKNAMES: str = "DELETE FROM connection_account_nicknames WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 AND account NOT IN (SELECT account FROM connection_account_nicknames WHERE issuer = ?1 AND subject = ?2 AND provider = ?3 ORDER BY updated_at DESC LIMIT 64)"
+/// Removes one account's nickname: (issuer, subject, provider, account).
+pub const DELETE_ACCOUNT_NICKNAME: str = "DELETE FROM connection_account_nicknames WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?"
+/// Removes all nicknames at a provider (whole-provider disconnect): (issuer, subject, provider).
+pub const DELETE_PROVIDER_NICKNAMES: str = "DELETE FROM connection_account_nicknames WHERE issuer = ? AND subject = ? AND provider = ?"
+/// Reads a user's account nicknames: (issuer, subject) → (provider, account, nickname).
+pub const ACCOUNT_NICKNAMES: str = "SELECT provider, account, nickname FROM connection_account_nicknames WHERE issuer = ? AND subject = ?"
+/// Owner-chosen default account for a multi-account provider:
+/// (issuer, subject, provider, account, updated_at).
+pub const SET_ACCOUNT_DEFAULT: str = "INSERT INTO connection_account_defaults (issuer, subject, provider, account, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (issuer, subject, provider) DO UPDATE SET account = excluded.account, updated_at = excluded.updated_at"
+/// Clears a provider's default when it matches a disconnected/cleared account:
+/// (issuer, subject, provider, account).
+pub const DELETE_ACCOUNT_DEFAULT: str = "DELETE FROM connection_account_defaults WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?"
+/// Clears a provider's default whole: (issuer, subject, provider).
+pub const DELETE_PROVIDER_DEFAULT: str = "DELETE FROM connection_account_defaults WHERE issuer = ? AND subject = ? AND provider = ?"
+/// Reads a user's chosen default accounts: (issuer, subject) → (provider, account).
+pub const ACCOUNT_DEFAULTS: str = "SELECT provider, account FROM connection_account_defaults WHERE issuer = ? AND subject = ?"
+/// An import sent to Pipes (FIN-588), written in the turn it is sent,
+/// before it goes: (issuer, subject, until) → its id. `until` is
+/// `IMPORT_HELD_MS` from now, past which it may no longer land. Pipes'
+/// known answer deletes it (`IMPORT_KNOWN`); an unknown one keeps it at
+/// least `UNCERTAIN_HOLD_MS` from then (`IMPORT_UNKNOWN`). A restart of the
+/// Registry, which forgets what `Finishing` held, keeps it too: a wipe
+/// waits while one of the person's is kept (`IMPORTS_HELD`).
+pub const IMPORT_SENT: str = "INSERT INTO connection_imports (issuer, subject, until) VALUES (?, ?, ?) RETURNING id"
+/// An import Pipes answered with a known outcome (it imported, or was
+/// refused): it lands no later. (id)
+pub const IMPORT_KNOWN: str = "DELETE FROM connection_imports WHERE id = ?"
+/// An import answered with no known outcome (a timeout, a 5xx, an error):
+/// kept until `UNCERTAIN_HOLD_MS` from its end, or its `until`, the later.
+/// (until, id)
+pub const IMPORT_UNKNOWN: str = "UPDATE connection_imports SET until = MAX(until, ?) WHERE id = ?"
+/// The imports that may no longer land, gone (now): each import sent
+/// first ends these, so the table holds only the last `IMPORT_HELD_MS`'.
+pub const IMPORTS_PAST: str = "DELETE FROM connection_imports WHERE until <= ?"
+/// How many imports of a WorkOS user's may still land at Pipes: (issuer,
+/// subject, now).
+pub const IMPORTS_HELD: str = "SELECT COUNT(*) AS n FROM connection_imports WHERE issuer = ? AND subject = ? AND until > ?"
+/// How many imports of any of a person's WorkOS users may still land at
+/// Pipes: (identity, now).
+pub const IDENTITY_IMPORTS_HELD: str = "SELECT COUNT(*) AS n FROM connection_imports WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?) AND until > ?"
+/// How long an import sent may land at Pipes, should no answer say: the
+/// longest it is under way (`DECIDE_WAIT_MS`, more than its at most three
+/// calls to Pipes, each within the vendor's 30 s), then the while one
+/// whose outcome is unknown may still land (`UNCERTAIN_HOLD_MS`).
+pub const IMPORT_HELD_MS: i64 = fragment.core.connection_accounts.DECIDE_WAIT_MS + fragment.core.connection_accounts.UNCERTAIN_HOLD_MS
+priv const RESERVED: [str; 10] = ["client_id", "redirect_uri", "response_type", "scope", "state", "code_challenge", "code_challenge_method", "code", "code_verifier", "client_secret"]
+
+priv fn token(s: str, max: u64) -> bool {
+    ((s.len()) >= 1 && (s.len()) <= max) && base.bytes(s).all({ b => (b >= 0x21 && b <= 0x7e) })
+}
+
+/// Whether `t` is a token a grant may hold (`tokens_of`'s rule):
+/// printable, no space, at most `TOKEN_MAX_BYTES`.
+pub fn token_ok(t: str) -> bool {
+    token(t, TOKEN_MAX_BYTES)
+}
+
+/// A grant's `scope` as its provider joined it (`joined`, a space or a
+/// comma), held to what a grant may hold and spelled as its row spells
+/// them (`named`: `scopes_named`); none, an unbounded list.
+pub fn granted_scopes(scope: str, joined: str, named: [str]) -> Option<Vec<str>> {
+    if scope.len() > SCOPES_MAX * (SCOPE_MAX_BYTES + 1) {
+        return .None
+    }
+    let split = if joined.is_empty() { " " } else { joined }
+    bounded(scope.split(split).filter({ s => !s.is_empty() }).map({ s: str => s.clone() })).map({ move s => spelled_as_asked(s, named) })
+}
+
+pub fn check(o: fragment.core.catalog.ConnectionOAuth) fails { base.Oops } {
+    fragment.core.catalog.row_url(o.authorize, true)?
+    fragment.core.catalog.row_url(o.exchange, true)?
+    let a = base.sure((try std.url.parse(o.authorize)), "checked")
+    let e = base.sure((try std.url.parse(o.exchange)), "checked")
+    let asked = forms.of_url(a)
+    if asked.any({ pair => seq.has(RESERVED, pair.0) }) || e.query.is_some() {
+        fail base.oops("OAuth endpoints must not supply protocol parameters; exchange has no query")
+    }
+    // a provider's own spelling: scopes in `scope` or a `*_scope` of its
+    // own, never the authorize URL's, joined by a space or a comma that no
+    // scope holds (one that did would ask for two)
+    if o.format is .Some(f) {
+        let own = f.scope_param == "scope" || ((try f.scope_param.strip_suffix("_scope")).ok() is .Some(p) && ((p.len()) >= 1 && (p.len()) <= 24) && base.bytes(p).all({ b => std.text.is_ascii_lower(b) }))
+        if !own || asked.any({ pair => pair.0 == f.scope_param }) {
+            fail base.oops("${base.quoted(f.scope_param)} is no parameter to ask for scopes in: `scope`, or ^[a-z]{1,24}_scope$, and not the authorize URL's own")
+        }
+        if !seq.has([" ", ","], f.scopes_joined) {
+            fail base.oops("scopes are joined by a space or a comma")
+        }
+        if f.scopes_joined == "," && o.access.grants().any({ g => g.scopes.any({ s => s.contains(",") }) }) {
+            fail base.oops("a scope joined by commas holds none")
+        }
+        if (f.grant_at is .Some(g) && !answer_field(g, 64)) || (f.token_type is .Some(t) && !answer_field(t, 32)) {
+            fail base.oops("a grant's field and its token type are each ^[a-z_]+$ (64 and 32 at most)")
+        }
+    }
+    if o.revoke is .Some(r) {
+        fragment.core.catalog.row_url(r, true)?
+        if base.sure((try std.url.parse(r)), "checked").query.is_some() {
+            fail base.oops("the revocation endpoint has no query: the token is its form's")
+        }
+    }
+    if o.install is .Some(i) {
+        fragment.core.catalog.row_url(i, true)?
+        if forms.of_url(base.sure((try std.url.parse(i)), "checked")).any({ pair => pair.0 == "client_id" }) {
+            fail base.oops("the install page names no client_id: it is the deployment's, added to its query")
+        }
+    }
+    let any = o.access.read.is_some() || o.access.write.is_some()
+    if !token(o.client_id, 256) || !any || (o.access.read is .Some(g) && !askable(g)) || (o.access.write is .Some(g) && !askable(g)) {
+        fail base.oops("a connection needs a client id, at least one access (read, write, or both), and 1–32 bounded OAuth scopes for each")
+    }
+    if o.access.read is .Some(read) && o.access.write is .Some(write) {
+        if !write.scopes.any({ s => !identity(s) && !read.scopes.contains(s) }) {
+            fail base.oops("its write access asks for a scope its read access does not: that scope is how a grant of read and write is told from one of read only (a provider offering one access names it alone)")
+        }
+    }
+}
+
+/// A name in a provider's answer: ^[a-z_]+$, at most `max`.
+priv fn answer_field(s: str, max: u64) -> bool {
+    ((s.len()) >= 1 && (s.len()) <= max) && base.bytes(s).all({ b => std.text.is_ascii_lower(b) || b == '_' })
+}
+
+/// Whether an access asks for 1 to `SCOPES_MAX` bounded scopes.
+priv fn askable(g: fragment.core.catalog.Grant) -> bool {
+    ((g.scopes.len()) >= 1 && (g.scopes.len()) <= SCOPES_MAX) && g.scopes.all({ s => token(s, SCOPE_MAX_BYTES) && !s.contains("\"") && !s.contains("\\") })
+}
+
+/// What a grant of `granted` lets its agents do: read only while every
+/// scope it holds, but signing in, is one read only asks for; else read
+/// and write. A scope its row does not name now (one an earlier row asked
+/// for, or one the provider added) is never taken for reading. So it is
+/// what the person picked as they connected, unless they left every write
+/// scope unticked, or a reconnect as read only kept an earlier grant's (a
+/// provider that keeps what was granted before: Google's
+/// `include_granted_scopes`): it is said as the grant holds it. None where
+/// the row names write alone (its provider has no read-only scope): there
+/// is no access to tell, only its provider user's permissions.
+pub fn access_of(o: fragment.core.catalog.ConnectionOAuth, granted: [str]) -> Option<fragment.proto.computer.ConnectionAccess> {
+    let .Some(read) = o.access.read else { return .None }
+    .Some(match granted.all({ s => identity(s) || read.scopes.contains(s) }) {
+        true => fragment.proto.computer.ConnectionAccess.Read,
+        false => fragment.proto.computer.ConnectionAccess.Write,
+    })
+}
+
+/// The provider's page a person is sent to, asking for what `grant` (the
+/// access they picked, `Access::of`) asks, as its row says the provider
+/// spells scopes (`format`; RFC 6749's `scope`, a space, else).
+pub fn authorize_url(o: fragment.core.catalog.ConnectionOAuth, grant: fragment.core.catalog.Grant, callback: str, challenge: str, state: str) -> str {
+    let u = base.sure((try std.url.parse(o.authorize)), "catalog checked")
+    let (param, joined) = match o.format {
+        .Some(f) => (f.scope_param.clone(), f.scopes_joined.clone()),
+        .None => ("scope", " "),
+    }
+    forms.new().pair("client_id", o.client_id).pair("redirect_uri", callback)
+        .pair("response_type", "code").pair(param, std.text.join(grant.scopes, joined))
+        .pair("state", state).pair("code_challenge", challenge).pair("code_challenge_method", "S256")
+        .onto(u)
+}
+
+/// The provider's page where an admin installs the client's app in their
+/// account (its row's `install`), before anyone there connects: its
+/// query with the client's id. None where the row names none.
+pub fn install_url(o: fragment.core.catalog.ConnectionOAuth) -> Option<str> {
+    let .Some(page) = o.install else { return .None }
+    let u = base.sure((try std.url.parse(page)), "catalog checked")
+    .Some(forms.new().pair("client_id", o.client_id).onto(u))
+}
+
+/// What an attempt under way keeps of its row's authorization, hashed
+/// (the cell's `begin_connection`), so a callback after the row changed
+/// under it finishes nothing: its `connection_oauth` as JSON, but for its
+/// install page, which neither the authorization nor the exchange reads.
+/// A row's install page, named or changed by a deploy, leaves an attempt
+/// begun before it to finish, and a row that names none hashes as it did
+/// before the field was.
+pub fn fingerprint(o: fragment.core.catalog.ConnectionOAuth) -> str {
+    shape.text(fragment.core.catalog.ConnectionOAuth { install: .None, ..o.clone() })
+}
+
+/// A provider sees this same URI at authorization and exchange. When a
+/// preview uses a shared callback the provider gets a routing ticket as
+/// state. The browser cookie and the pending row keep the original state.
+pub struct Callback {
+    pub uri: str,
+    pub shared: bool,
+}
+
+pub fn Callback.new(platform: str, provider: str, shared: Option<str>) -> Callback {
+    match shared {
+        .Some(uri) => Callback { uri: "$uri", shared: true },
+        .None => Callback { uri: "$platform/api/connections/$provider/callback", shared: false },
+    }
+}
+
+/// Keep existing direct attempts readable. A switch to or from a
+/// shared URI while the browser is away invalidates the attempt.
+pub fn Callback.fingerprint(me: Callback, o: fragment.core.catalog.ConnectionOAuth) -> str {
+    let row = fragment.core.connection_signin.fingerprint(o)
+    if me.shared { "${me.uri}\n$row" } else { row }
+}
+
+pub fn exchange_form(o: fragment.core.catalog.ConnectionOAuth, callback: str, code: str, verifier: str, secret: str) -> str {
+    forms.new().pair("grant_type", "authorization_code")
+        .pair("client_id", o.client_id).pair("client_secret", secret).pair("redirect_uri", callback)
+        .pair("code", code).pair("code_verifier", verifier).finish()
+}
+
+/// A code exchange as its row's client authenticates (`ClientAuth`): its
+/// `Authorization` header, and its form. In the body, no header and
+/// `exchange_form`'s; with HTTP Basic, the header
+/// (`client_authorization`) and a form that names neither its id nor its
+/// secret: a request authenticates one way (RFC 6749 §2.3.1).
+pub fn exchange(o: fragment.core.catalog.ConnectionOAuth, auth: fragment.core.catalog.ClientAuth, callback: str, code: str, verifier: str, secret: str) -> (Option<str>, str) {
+    match auth {
+        .Post => (.None, exchange_form(o, callback, code, verifier, secret)),
+        .Basic => {
+            let form = forms.new().pair("grant_type", "authorization_code")
+                .pair("redirect_uri", callback).pair("code", code).pair("code_verifier", verifier).finish()
+            (client_authorization(auth, o.client_id, secret), form)
+        }
+    }
+}
+
+/// The `Authorization` header a connection's client authenticates with,
+/// at its code exchange and at a revocation, where its row says HTTP Basic
+/// (`ClientAuth::Basic`): its id and secret, each form-encoded, joined by
+/// a colon and said in base64 (RFC 6749 §2.3.1 and its Appendix B; an id
+/// or a secret of letters, digits and `-._` is left as it is, which every
+/// such provider's are). None where its row puts them in the body.
+pub fn client_authorization(auth: fragment.core.catalog.ClientAuth, client_id: str, secret: str) -> Option<str> {
+    if auth != fragment.core.catalog.ClientAuth.Basic { return .None }
+    .Some("Basic ${base64.encode(base.bytes("${forms.escape(client_id)}:${forms.escape(secret)}"))}")
+}
+
+/// A revocation's form (RFC 7009 §2.1; Google documents `token` alone).
+pub fn revoke_form(token: str) -> str {
+    forms.new().pair("token", token).finish()
+}
+
+/// The scopes that only sign a person in, or keep them signed in: OpenID
+/// Connect's `openid`, `email`, `profile` and `offline_access` (a refresh
+/// token: OpenID Connect Core 11, which Microsoft and Atlassian ask for by
+/// that name), Google's long names for `email` and `profile`, and Slack's
+/// `identify`, which it adds beside any user scope and names in a renewal's
+/// answer (docs.slack.dev, reference/scopes/identify, read 2026-11-29). A
+/// provider grants them beside whatever else the person allows (Google's
+/// granular consent offers no box for them; Microsoft may leave
+/// `offline_access` out of its answer's `scope`), so a grant of these alone
+/// lets an agent do nothing (`tokens_of` refuses it), none is ever missing, and
+/// none tells an access.
+pub const IDENTITY_SCOPES: [str; 7] = ["openid", "email", "profile", "offline_access", "identify", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile"]
+
+priv fn identity(scope: str) -> bool {
+    seq.has(IDENTITY_SCOPES, scope)
+}
+
+/// A grant's scopes, held as a grant may hold them: 1 to `SCOPES_MAX`
+/// bounded tokens.
+priv fn bounded(move scopes: Vec<str>) -> Option<Vec<str>> {
+    (if (((scopes.len()) >= 1 && (scopes.len()) <= SCOPES_MAX) && scopes.all({ s => token(s, SCOPE_MAX_BYTES) })) { .Some(scopes) } else { .None })
+}
+
+/// Tokens are deliberately not Debug. Errors contain no vendor response.
+/// A refresh token is required: never import a short-lived grant.
+pub struct Tokens {
+    priv access: str,
+    priv refresh: str,
+    /// The access token's lifetime in seconds; None where the token
+    /// endpoint named none (`expires_at`).
+    pub expires_in: Option<u32>,
+    priv scopes: Vec<str>,
+    /// What Pipes keeps of the grant's answer, on an import that makes an
+    /// account (`import_metadata`, `kept`).
+    priv metadata: Option<std.json.Value>,
+}
+
+/// Why a token endpoint's answer is not imported.
+@derive(Copy, Eq)
+pub enum Refused {
+    /// No bounded bearer grant with a refresh token.
+    Invalid,
+    /// A grant of nothing the row asks for beyond signing in: the person
+    /// left every other box unticked.
+    NoScopes,
+}
+
+/// Every scope a row names, of either access: what a grant's answer is
+/// read against (`spelled_as_asked`), whichever access was asked for.
+pub fn scopes_named(o: fragment.core.catalog.ConnectionOAuth) -> Vec<str> {
+    let named: Vec<str> = []
+    for g in o.access.grants() {
+        for s in g.scopes {
+            if !named.contains(s) {
+                named.push(s.clone())
+            }
+        }
+    }
+    named
+}
+
+/// A token endpoint's answer as RFC 6749 §5.1 spells a grant (what
+/// `tokens_of` reads), as its row says its provider answers one
+/// (`format`): the field that holds it, its token type, and its scopes'
+/// joiner. A provider of its own format names what it granted: never RFC
+/// 6749's default of what was asked. None: no such grant (Slack's
+/// `ok: false`, its bot's token alone, or one naming no scope), so
+/// nothing is imported.
+pub fn answered(o: fragment.core.catalog.ConnectionOAuth, answer: std.json.Value) -> Option<std.json.Value> {
+    let .Some(f) = o.format else { return .Some(answer.clone()) }
+    let grant = match f.grant_at {
+        .None => answer.clone(),
+        .Some(at) => {
+            let g = js.at(answer, at)
+            if !g.is_object() { return .None }
+            g
+        }
+    }
+    let scope = "${grant.get_view("scope")?.as_str()?}"
+    if f.token_type is .Some(t) {
+        if !(js.at(grant, "token_type").as_str() is .Some(g) && std.text.eq_ignore_ascii_case(g, t)) {
+            return .None
+        }
+        js.put(mut grant, "token_type", js.text("Bearer"))
+    }
+    if f.scopes_joined == "," {
+        js.put(mut grant, "scope", shape.of(scope.replace(",", " ")))
+    }
+    .Some(grant)
+}
+
+/// A token endpoint's answer as the grant to import, or why it is none.
+/// Its scopes are spelled as `named` (the row's every scope,
+/// `scopes_named`) spells them, where the provider answered them another
+/// way.
+pub fn tokens_of(answer: std.json.Value, requested: [str], named: [str]) -> Tokens fails { Refused } {
+    let access = (js.at(answer, "access_token").as_str().filter({ s => token(s, TOKEN_MAX_BYTES) }) ?? fail Refused.Invalid)
+    let refresh = (js.at(answer, "refresh_token").as_str().filter({ s => token(s, TOKEN_MAX_BYTES) }) ?? fail Refused.Invalid)
+    if !std.text.eq_ignore_ascii_case((js.at(answer, "token_type").as_str() ?? fail Refused.Invalid), "bearer") { fail Refused.Invalid }
+    // RFC 6749 §5.1 only recommends `expires_in` (Salesforce never names
+    // it); named, it must be a lifetime
+    let expires_in: Option<u32> = match answer.get_view("expires_in") {
+        .None => .None,
+        .Some(s) => .Some((s.as_u64().filter({ s => (s >= 1 && s <= 86_400) }) ?? fail Refused.Invalid).to_u32()),
+    }
+    // RFC 6749: omitted scope means the requested scope. A partial grant is
+    // kept: the person may untick what they will not allow (Google's
+    // granular consent), and Pipes holds exactly what the provider granted.
+    let scopes = match answer.get_view("scope") {
+        .None => requested.to_vec(),
+        .Some(s) => {
+            let s = (s.as_str().filter({ s => s.len() <= SCOPES_MAX * (SCOPE_MAX_BYTES + 1) }) ?? fail Refused.Invalid)
+            spelled_as_asked((bounded(s.split(" ")) ?? fail Refused.Invalid), named)
+        }
+    }
+    if requested.any({ s => !identity(s) }) && !scopes.any({ s => !identity(s) && seq.has(requested, s) }) {
+        fail Refused.NoScopes
+    }
+    Tokens { access, refresh, expires_in, scopes, metadata: .None }
+}
+
+/// A grant's scopes, each spelled as its row names it (`named`: the row's
+/// every scope) where the provider answered it another way (Microsoft may
+/// answer `https://graph.microsoft.com/Mail.Read` as `Mail.Read`, or lower
+/// case): as named exactly, else the one scope named so without regard to
+/// case, else the one scope named as a URL whose last segment it is. Two
+/// such, or none, and it stays as answered: never guessed. One answered twice
+/// so is kept once. Whatever reads the grant after (its import, `missing`,
+/// `access_of`) reads the row's own spelling.
+priv fn spelled_as_asked(move granted: Vec<str>, named: [str]) -> Vec<str> {
+    let spelled: Vec<str> = []
+    for g in move granted {
+        // each step decides when it finds one or more: one is the name, more
+        // is a tie, kept as answered; the next step looks only where none
+        let by_case: Vec<str> = seq.keep(named, { r => std.text.eq_ignore_ascii_case(r, g) })
+        let by_last: Vec<str> = seq.keep(named, { r => r.contains("://") && std.text.eq_ignore_ascii_case(base.last_part(r, "/"), g) })
+        let s = if seq.has(named, g) {
+            g
+        } else if !by_case.is_empty() {
+            if by_case.len() == 1 { by_case[0].clone() } else { g }
+        } else if by_last.len() == 1 {
+            by_last[0].clone()
+        } else {
+            g
+        }
+        if !spelled.contains(s) {
+            spelled.push(s)
+        }
+    }
+    spelled
+}
+
+/// What a connection's row asks for that its grant lacks, in the row's
+/// order: each requested scope not granted, never a sign-in one. Settings
+/// names them, and offers a reconnect to add them.
+pub fn missing(requested: [str], granted: [str]) -> Vec<str> {
+    seq.keep(requested, { s => !identity(s) && !seq.has(granted, s) })
+}
+
+/// The scopes a connected account holds, as Pipes says of it (its
+/// `scopes`, which the import set: `Tokens::import_body`), held to what a
+/// grant may hold. None: it names none, or an unbounded list, so nothing
+/// is said to be missing.
+pub fn pipes_scopes(account: std.json.Value) -> Option<Vec<str>> {
+    bounded(seq.whole(js.array(js.at(account, "scopes"))?.map({ s => s.as_str() }))?)
+}
+
+/// These tokens, with what Pipes is to keep of their answer
+/// (`import_metadata`) when an import makes their account.
+pub fn Tokens.keeping(move me: Tokens, move metadata: Option<std.json.Value>) -> Tokens {
+    Tokens { metadata, ..me }
+}
+
+/// What Pipes is to keep of their answer, on an import that makes an
+/// account (WorkOS takes `metadata` on create alone).
+pub fn Tokens.metadata(me: Tokens) -> Option<std.json.Value> {
+    me.metadata.clone()
+}
+
+/// When the access token expires, for Pipes (`import_body`), given the
+/// time now: its lifetime from now, or, where the token endpoint named
+/// none, now, so Pipes refreshes it before its first use.
+pub fn Tokens.expires_at(me: Tokens, now_ms: i64) -> str {
+    fragment.core.export.rfc3339(now_ms + (me.expires_in ?? 0).to_i64() * 1000)
+}
+
+/// These tokens as a Vault keeps them (a self-hosted box's custody:
+/// `held_connections`), landed as `import`, labeled `label`, the
+/// provider's account `identifier`.
+pub fn Tokens.held(me: Tokens, import: fragment.core.connection_accounts.Import, label: Option<str>, identifier: Option<str>) -> fragment.core.held_connections.HeldImport {
+    fragment.core.held_connections.HeldImport {
+        import: fragment.core.held_connections.ImportOf.from_import(import),
+        grant: fragment.core.held_connections.Grant { access: me.access.clone(), refresh: me.refresh.clone() },
+        expires_in: me.expires_in,
+        scopes: me.scopes.clone(),
+        label: label.clone(),
+        identifier: identifier.clone(),
+        metadata: me.metadata.clone(),
+    }
+}
+
+/// WorkOS's documented connected-account import/update body. `account`
+/// is its label (`account_label`); `null` clears an earlier account's
+/// on an update.
+pub fn Tokens.import_body(me: Tokens, expires_at: str, account: Option<str>) -> std.json.Value {
+    js.obj([
+        ("access_token", shape.of(me.access)),
+        ("refresh_token", shape.of(me.refresh)),
+        ("expires_at", shape.of(expires_at)),
+        ("scopes", shape.of(me.scopes)),
+        ("state", js.text("connected")),
+        ("account_display_name", shape.of(account)),
+    ])
+}
+
+/// Whose connection an attempt is: a WorkOS user's (`issuer`, `subject`)
+/// account at `provider`, as its pending row names it.
+@derive(Eq)
+pub struct Account {
+    pub issuer: str,
+    pub subject: str,
+    pub provider: str,
+}
+
+/// The callbacks past their pending row (`TAKE_PENDING` spent it) and not
+/// yet answered, which a disconnect fences (`fence`) as it ends the rows
+/// still pending (`FENCE_PENDING`), so that no attempt begun before it
+/// connects the account after it. One still exchanging its code is
+/// cancelled: `may_import` says no, and it imports nothing (the grant its
+/// exchange made is not revoked: the provider's revocation ends its whole
+/// grant to the client, a newer connect's with it, and this one's tokens
+/// are kept nowhere). One importing refuses the fence instead, since what
+/// it sent Pipes cannot be called back, and a delete after it could as
+/// well remove a newer connect's. An import that answered with no known
+/// outcome is no longer under way, and the lasting fence (`FENCE`) holds
+/// against it should it land later.
+/// A wipe (`fence_all`) also waits that import out, by its row
+/// (`IMPORT_SENT`), so a wipe lists the person's accounts only once it
+/// landed or never will (FIN-588).
+/// The Registry keeps it in memory, not a table: each finish runs inside
+/// the Registry and ends with it, so the one a restart starts has none
+/// under way; an import it sent before is kept by its row. It holds one
+/// entry per finish under way, each gone at its answer (an exchange and an
+/// import, each within its vendor's timeout).
+@derive(Default)
+pub struct Finishing {
+    priv next: u64,
+    priv under_way: Vec<Finish>,
+}
+
+priv struct Finish {
+    priv id: u64,
+    priv account: Account,
+    priv step: Step,
+}
+
+@derive(Copy, Eq)
+priv enum Step {
+    Exchanging,
+    /// A fence came while it exchanged: it imports nothing.
+    Cancelled,
+    Importing,
+}
+
+/// A fence refused: a callback is importing into the account now, which
+/// the person's next disconnect, once it answers, fences.
+@derive(Eq)
+pub struct Importing {}
+
+/// A callback that just spent its pending row, under way: its id, for
+/// `may_import` and `end`.
+pub fn Finishing.begin(mut me: Finishing, account: Account) -> u64 {
+    me.next += 1
+    me.under_way.push(Finish { id: me.next, account: account.clone(), step: Step.Exchanging })
+    me.next
+}
+
+/// Whether callback `id` may import now: no fence came since it began.
+/// From a yes it is importing, and each fence of its account is
+/// refused until it `end`s.
+pub fn Finishing.may_import(mut me: Finishing, id: u64) -> bool {
+    let i = base.must(me.under_way.find_index({ f => f.id == id }), "a callback asks while it is under way")
+    assert me.under_way[i].step != Step.Importing // a callback imports once
+    let may = me.under_way[i].step == Step.Exchanging
+    if may {
+        me.under_way[i].step = Step.Importing
+    }
+    may
+}
+
+/// Callback `id` answered, whatever it answered.
+pub fn Finishing.end(mut me: Finishing, id: u64) {
+    let before = me.under_way.len()
+    me.under_way.retain({ f => f.id != id })
+    assert me.under_way.len() + 1 == before // a callback ends once
+}
+
+/// A disconnect of `account`: each of its callbacks still exchanging
+/// is cancelled (how many), unless one is importing, which refuses the
+/// fence and changes nothing. Another account's are left as they are.
+pub fn Finishing.fence(mut me: Finishing, account: Account) -> u64 fails { Importing } {
+    if me.under_way.any({ f => f.account == account && f.step == Step.Importing }) {
+        fail Importing {}
+    }
+    let cancelled = 0u64
+    for i in 0..me.under_way.len() {
+        if me.under_way[i].account == account && me.under_way[i].step == Step.Exchanging {
+            me.under_way[i].step = Step.Cancelled
+            cancelled += 1
+        }
+    }
+    cancelled
+}
+
+/// A wipe's fence (FIN-588; `wipe_connections`) of each of a person's
+/// `accounts` at once, all or none: refused, nothing cancelled, while
+/// any of them imports, or `held` imports of their WorkOS user's may
+/// still land at Pipes (`IMPORTS_HELD`: sent, and not known to have
+/// answered, before a restart too); else each callback exchanging at
+/// any of them cancelled (how many). Once it answers, no callback begun
+/// before it lands at Pipes after the wipe lists their accounts there
+/// (a new one needs a live session, which the wipe's begin ended).
+pub fn Finishing.fence_all(mut me: Finishing, accounts: [Account], held: u64) -> u64 fails { Importing } {
+    if held > 0 || me.under_way.any({ f => f.step == Step.Importing && seq.has(accounts, f.account) }) {
+        fail Importing {}
+    }
+    let cancelled = 0u64
+    for a in accounts {
+        cancelled += base.sure((try me.fence(a)), "none of them imports")
+    }
+    cancelled
+}
+
+/// An account label, at most (an email address's longest).
+pub const ACCOUNT_LABEL_MAX_BYTES: u64 = 254
+
+/// Whether `label` is one a person may be shown as their account's: no
+/// control character, nor one that reorders the text around it (a bidi
+/// override or isolate, which could show another address than it is).
+pub fn label_ok(label: str) -> bool {
+    for c in label.chars() {
+        if base.is_control(c) || reorders(c) { return false }
+    }
+    ((label.len()) >= 1 && (label.len()) <= ACCOUNT_LABEL_MAX_BYTES)
+}
+
+/// Whether `c` reorders the text around it.
+priv fn reorders(c: std.text.Char) -> bool {
+    c == 0x200E || c == 0x200F || c >= 0x202A && c <= 0x202E || c >= 0x2066 && c <= 0x2069
+}
+
+/// The account a grant is for, as its person knows it: the email of the
+/// OpenID Connect ID token the token endpoint answered beside the grant
+/// (when the connection asks for `openid` and its provider's email scope,
+/// Google's `https://www.googleapis.com/auth/userinfo.email`). Its
+/// signature is not checked: it came straight from the provider's token
+/// endpoint over TLS (OpenID Connect Core 3.1.3.7, step 6), it must name
+/// this client as its audience, and the label is only ever shown to its
+/// person, never trusted for access. None: no ID token, or no verified
+/// email in it.
+pub fn account_label(answer: std.json.Value, client_id: str) -> Option<str> {
+    let claims = id_claims(answer, client_id)?
+    // some providers send the boolean as a string
+    if js.at(claims, "email_verified") == js.yes(false) || js.at(claims, "email_verified") == js.text("false") {
+        return .None
+    }
+    js.at(claims, "email").as_str().filter({ e => label_ok(e) })
+}
+
+/// The provider account a grant is for, as the provider tells its
+/// accounts apart: the `sub` of the same ID token (`account_label`'s, for
+/// this client), the account's for good (an email may change). Where a
+/// person connects several accounts it is the Pipes account's
+/// `account_identifier`, so a grant of one already connected reauthorizes
+/// it (`connection_accounts::import_of`). None: no ID token, or no `sub`.
+pub fn account_identifier(answer: std.json.Value, client_id: str) -> Option<str> {
+    js.at(id_claims(answer, client_id)?, "sub").as_str().filter({ s => fragment.core.connection_accounts.identifier_ok(s) })
+}
+
+/// What Pipes keeps of a grant's answer for a connection's account host
+/// (WorkOS' import `metadata`): the field its row names (Salesforce's
+/// `instance_url`), when it names a host under the row's suffix
+/// (`AccountHost::of_metadata`). None: it names none such, and the account
+/// gets its host from Pipes' next refresh, if any.
+pub fn import_metadata(answer: std.json.Value, a: fragment.core.catalog.AccountHost) -> Option<std.json.Value> {
+    let _ = a.of_metadata(answer)?
+    .Some(js.obj([(a.metadata.clone(), js.at(answer, a.metadata))]))
+}
+
+/// The claims of the ID token beside a grant, when it names this client
+/// as its audience (OpenID Connect Core 3.1.3.7, step 6: straight from
+/// the token endpoint over TLS, so its signature is not checked).
+priv fn id_claims(answer: std.json.Value, client_id: str) -> Option<std.json.Value> {
+    let id_token = js.at(answer, "id_token").as_str().filter({ t => t.len() <= TOKEN_MAX_BYTES })?
+    let payload = id_token.split(".").get_cloned(1)?
+    let claims = (try js.parse_bytes((try base64.decode_url(base.trim_end(payload, "="))).ok()?)).ok()?
+    let aud = js.at(claims, "aud")
+    let ours = aud == js.text(client_id) || js.items(aud).any({ x => x == js.text(client_id) })
+    (if ours { .Some(claims) } else { .None })
+}
+

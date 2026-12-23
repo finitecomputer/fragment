@@ -1,0 +1,219 @@
+/// The sections, in the order they run.
+namespace fragment.e2e.lanes
+
+/// The suite split for CI (`--shard k/n`): each shard runs on a runner of
+/// its own, with its own build and node, the sections it lists in the
+/// lanes' order. Every section is in exactly one shard (a test below), so
+/// the shards together run what one whole run does. `hermes` and
+/// `computer-dns` run only by name, and `agent-smoke`, `agent-ask`, `agent-app`, `agent-restart` and `checkout` only
+/// on a preview, so their shard reports each as the whole run does: one
+/// skip.
+///
+/// Balanced by each section's median time in the seven master pushes of
+/// 2026-11-22 and 23 that ran every shard (d1e171ee1 to 9094a72c5): 50
+/// minutes in all. `computers` (997 s) is a shard alone and the run's
+/// longest, so no split runs faster than it. The sections that make or
+/// wipe a computer, or use this machine's Docker (their needs and uses:
+/// needs.rs, `Suite::section_using`), are the second and third shards'
+/// alone: `shell-ui` (554 s) and three more (639 s), then `chat` and the
+/// rest (453 s with sections that make none). The last two hold only
+/// sections that make no computer (453 s each), so their nodes run no
+/// container and build no image. Before, the first shard held `computers`
+/// and 48 s more, and the others 414 to 554 s.
+/// Shard 4 holds `triggers` and the sections from the cron
+/// fragment's deploy (after `effects`) up to it, so its first cron minute
+/// passes while they run, as in a whole run.
+pub fn shards() -> Vec<Vec<str>> { [
+    ["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench", "computer-dns"],
+    ["shell-ui", "export", "computer-room", "computer-damage", "agent-own", "computer-awake", "faces", "disks", "box-connections", "box-engine-cut"],
+    [
+        "chat", "billing-page", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",
+        "agent-sharing", "templates", "admin-page", "move-comp", "shell", "deploy", "blobs", "create", "codestore", "sessions", "native", "reach", "auth", "secrets-page",
+        "home",
+    ],
+    [
+        "facet-cap", "capability-cost", "simplex-door", "simplex-move", "facet-restart", "app-lockdown", "site", "watch", "icons", "schemas", "channels", "live", "routes",
+        "cli", "browser", "jobs", "triggers", "finite-private", "brain", "personal-history", "search", "frames", "isolation", "members", "effects", "door", "passkeys", "embed", "private-agent",
+        "home-places",
+        "trials",
+        "chat-history", "transcribe", "notes", "public", "files", "ops", "delegation", "secrets", "doc-for", "lockdown", "trial-seats",
+    ],
+    [
+        "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
+        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
+        "public-inbox", "platform-agents", "box-prices", "members-only", "mcp-connect",
+    ],
+] }
+
+/// Whether shard `k` (from 1) of the table runs the section `name`.
+pub fn shard_runs(k: u32, name: str) -> bool {
+    let all = shards()
+    assert k >= 1 && k.to_u64() <= all.len() // a shard parsed is one of the table's
+    seq.has(all[k.to_u64() - 1], name)
+}
+
+/// Runs every lane, each with an API of its own, in this order. A lane that
+/// returns an error is one FAIL, and the lanes after it still run: a red run
+/// reports every failure at once.
+///
+/// Rust's also caught a lane's panic. What panics in a lane there fails here
+/// (`e2e.must`, `e2e.sure`, `e2e.hold`), reported in the same words; a trap
+/// ends this program, and supervise.blood reports it and starts the next,
+/// which passes the sections already settled.
+pub fn run(mut s: fragment.e2e.Suite) needs { e2e.All } {
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.control.auth(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.control.create(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.codestore.codestore(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.chat_seed.chat_seed(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.control.lockdown(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.keys.keys(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.members.members(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.idor.idor(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.public_inbox.public_inbox(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.identities.identities(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.signin.signin(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.mcp_connect.mcp_connect(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.door.door(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.passkeys.passkeys(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.embed.embed(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.private_agent.private_agent(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.home_places.home_places(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.native.native(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.connections.connections(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.vault.vault(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.levers.levers(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.members.secrets(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.members.secrets_page(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.members.reach(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.delegation.delegation(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.plane.files(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.plane.deploy(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.templates.templates(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.phone.add_to_phone(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.share.share(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.faces.faces(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.agent_sharing.agent_sharing(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.isolation.isolation(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.frames.frames(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.app.ops(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.app.public(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.app.effects(mut s, api) })
+    // after the last node restart before the triggers section: the cron
+    // fragment's first minute passes while the sections between run (not
+    // a section: its outcome waits for triggers, which reports it)
+    run_one(mut s, { mut s, move api =>
+        s.cron = .Some((try fragment.e2e.lanes.jobs.cron(s, api)).map_err({ move e => "$e" }))
+        .Ok(())
+    })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.limits.facet_cap(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.limits.capability_cost(mut s, api) })
+    // by name: its stack builds the door's image
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.simplex_door.door(mut s, api) })
+    // by name, the real platform alone (a Hermes image with this release's bridge)
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.simplex_move.simplex_move(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.limits.facet_restart(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.limits.lockdown(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.site.site(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.site.watch(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.icons.icons(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.author.schemas(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.author.channels(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.author.live(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.author.routes(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.author.cli(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.author.browser(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.jobs.jobs(mut s, api) })
+    run_one(mut s, { mut s, move api =>
+        let cron = s.cron.take()
+        try fragment.e2e.lanes.jobs.triggers(mut s, api, cron)
+    })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.appfiles.appfiles(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.blobs.blobs(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.sessions.sessions(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.sessions.sessions_ui(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.schedules.schedules_ui(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.home.home(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.offload.offload(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.notes.notes(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.brain.brain(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.brain.brain_release(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.doc.doc(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.doc_for.doc_for(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.slides.slides(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.board.board(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.deliver.push(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.deliver.ai(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.ledger.ledger_lane(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.ledger.transcribe_lane(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.box_prices.box_prices(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.members_only.members_only(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.finite_private.finite_private(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.orgs.orgs(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.seat_history.seat_history(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.billing.billing(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.governance.governance(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.billing.billing_page(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.trials.trials(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.trials.trial_seats(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.admin.admin(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.admin.admin_page(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.platform_agents.platform_agents(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.shell.shell_platform(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.computers.computers(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.computers.computer_room(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.computers.computer_damage(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.agent_own.agent_own(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.awake.awake(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.disks.disks(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.box_connections.box_connections(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.box_engine_cut.box_engine_cut(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.export.export(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.personal_history.personal_history(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.search.search(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.search_across.search_across(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.search_bench.search_bench(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.import_release.import_release(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.chat.chat(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.chat.chat_history(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.shell.shell_ui(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.wipe.wipe(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.hermes.hermes(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.agent_smoke.agent_smoke(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.agent_ask.agent_ask(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.agent_app.agent_app(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.agent_restart.agent_restart(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.pipe_live.pipe_live(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.checkout.checkout(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.sync.folder_sync(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.migrations.migrations(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.moves.moves(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.moves.move_import(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.moves.move_big(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.moves.move_ui(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.moves.move_comp(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.restart.restart(mut s, api) })
+    run_one(mut s, { mut s, move api => try fragment.e2e.lanes.dns.dns(mut s, api) })
+}
+
+/// Runs one lane, and prints how long its section took (what a rebalance
+/// of `SHARDS` reads). The lane keeps its `api` (`move`): one only lent
+/// beside `mut s` could be kept in `s`, so the compiler refuses it.
+pub fn run_one(mut s: fragment.e2e.Suite, lane: |mut fragment.e2e.Suite, move fragment.e2e.api.Api| -> Result<(), base.Oops>) needs { e2e.All } {
+    let api = s.api()
+    let before = s.ran.len()
+    let t0 = clock.now()
+    let stopped: Option<str> = match lane(mut s, move api) {
+        .Ok(_) => .None,
+        .Err(e) => .Some("$e"),
+    }
+    // every lane asks for its section before anything else
+    assert s.ran.len() <= before + 1 // a lane runs one section
+    if stopped is .Some(why) {
+        if s.ran.len() != before + 1 { base.broken<()>("a lane stops early only once its section runs: $why") }
+        s.stopped_early(why)
+    }
+    if s.ran.len() == before + 1 {
+        os.line("      (${s.ran[before]} in ${e2e.took_to(e2e.since(t0), 1)})")
+        fragment.e2e.supervise.note(s.journal, ["done"])
+    }
+}

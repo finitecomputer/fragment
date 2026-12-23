@@ -1,0 +1,408 @@
+/// Where a job's `fetch` may go. Jobs are author code on a shared fleet,
+/// so the platform refuses addresses on the fleet's own networks (loopback,
+/// private, link-local, Fly's `.internal` and `.flycast` names) unless the
+/// fleet allows local egress (dev and e2e, which call local fakes), or its
+/// operator lists the host (`Allow`: a self-hosted org's intranet). The
+/// check is on the URL: a public name that resolves to a private address
+/// is the fleet's outbound firewall's to stop (on a self-hosted node,
+/// celld's `CELLD_EGRESS_PUBLIC_ONLY`, which takes the same list:
+/// `Allow::celld`).
+namespace fragment.core.egress
+
+priv fn private_v4(ip: std.sys.Ipv4Addr) -> bool {
+    let octets = ip.octets()
+    let (a, b) = (octets[0], octets[1])
+    a == 127 // loopback
+        || a == 10 || (a == 172 && (b >= 16 && b < 32)) || (a == 192 && b == 168) // private
+        || (a == 169 && b == 254) // link-local
+        || (a >= 224 && a < 240) // multicast
+        || octets.all({ o => o == 255 }) // broadcast
+        || a == 0
+        || (a == 100 && (b >= 64 && b < 128)) // carrier-grade NAT
+}
+
+priv fn private_v6(ip: std.sys.Ipv6Addr) -> bool {
+    if mapped_v4(ip) is .Some(v4) {
+        return private_v4(v4)
+    }
+    let octets = ip.octets()
+    let first = octets[0].to_u32() << 8 | octets[1].to_u32()
+    (octets[..15].all({ o => o == 0 }) && octets[15] <= 1) // loopback, unspecified
+        || octets[0] == 0xff // multicast
+        || (first & 0xfe00) == 0xfc00 // unique local (Fly's 6PN is fdaa::/16)
+        || (first & 0xffc0) == 0xfe80 // link-local
+}
+
+/// The IPv4 address `::ffff:a.b.c.d` maps.
+priv fn mapped_v4(ip: std.sys.Ipv6Addr) -> Option<std.sys.Ipv4Addr> {
+    let o = ip.octets()
+    if o[..10].all({ b => b == 0 }) && o[10] == 0xff && o[11] == 0xff { .Some(last_v4(o)) } else { .None }
+}
+
+priv fn last_v4(o: [u8; 16]) -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]])
+}
+
+priv fn is_ip(s: str) -> bool {
+    (try std.sys.IpAddr.parse(s)).is_ok()
+}
+
+priv const LOCAL_SUFFIXES: [str; 5] = ["localhost", "internal", "local", "flycast", "localdomain"]
+
+/// Whether a URL's host is on the fleet's own networks, or names none.
+pub fn local(url: std.url.Url) -> bool {
+    match base.host(url) {
+        .None => true,
+        .Some(.Ipv4(ip)) => private_v4(ip),
+        .Some(.Ipv6(ip)) => private_v6(ip),
+        .Some(.Domain(d)) => {
+            let d = std.text.ascii_lower_str(base.trim_end(d, "."))
+            // a bare name (no dot) resolves inside whatever network the node is on
+            !d.contains(".") || LOCAL_SUFFIXES.any({ s => d == s || d.ends_with(".$s") }) || is_ip(d)
+        }
+    }
+}
+
+/// The URL a job may fetch, or why not: a public one, or a local one the
+/// fleet allows (dev and e2e) or its operator lists (`allow`).
+pub fn check(raw: str, allow_local: bool, allow: Allow) -> std.url.Url fails { base.Oops } {
+    let url = base.url(raw) catch { e => fail base.oops("not a URL: $e") }
+    if !(url.scheme is "https" | "http") {
+        fail base.oops("${url.scheme}: only http and https")
+    }
+    if !url.userinfo.is_empty() {
+        fail base.oops("credentials in the URL are refused; send them in a header")
+    }
+    if url.host.is_empty() {
+        fail base.oops("the URL has no host")
+    }
+    if local(url) && !allow_local && !allow.permits(url) {
+        fail base.oops("${url.host} is on a private network; jobs reach public addresses only")
+    }
+    url
+}
+
+/// The most entries an operator's egress allowlist (`egress_allow`) holds.
+pub const ALLOW_MAX: u64 = 64
+/// The longest entry: a DNS name's most (253 bytes) and a glob's `*.`.
+pub const ALLOW_ENTRY_MAX_BYTES: u64 = 255
+
+/// One entry of the allowlist, as it matches a URL's host.
+@derive(Eq)
+priv enum Entry {
+    /// A host name, exactly (`wiki.corp.example`, `intranet`).
+    Name(str),
+    /// `*.<name>`: one label under the name, and not the name itself.
+    Under(str),
+    /// An address, or a network (`10.20.0.0/16`), its host bits cleared.
+    Net(std.sys.IpAddr, u8),
+}
+
+/// What an allowlist may never open, whatever it lists.
+@derive(Copy, Eq)
+pub enum Never {
+    Loopback,
+    LinkLocal,
+    Unspecified,
+    Multicast,
+    Broadcast,
+    /// `localhost` and the names under it.
+    Localhost,
+    /// The platform's own host, or its fragments' suffix: a call there
+    /// would come back through the front door as no one.
+    Platform,
+}
+
+priv fn Never.what(move me: Never) -> str {
+    match me {
+        .Loopback => "loopback",
+        .LinkLocal => "link-local (the cloud's metadata service among them)",
+        .Unspecified => "unspecified",
+        .Multicast => "multicast",
+        .Broadcast => "broadcast",
+        .Localhost => "localhost",
+        .Platform => "the platform's own",
+    }
+}
+
+/// Why an allowlist is refused (at the deploy, and at the cell's start).
+@derive(Eq)
+pub enum AllowError {
+    /// More than `ALLOW_MAX` entries.
+    TooMany(u64),
+    /// An entry longer than `ALLOW_ENTRY_MAX_BYTES`.
+    TooLong(str),
+    /// An entry that is no host name, `*.` glob, address or network.
+    NotAnEntry(str),
+    /// An entry that names, or a network that holds, what is never opened.
+    Never(str, Never),
+}
+
+impl Show for AllowError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .TooMany(n) => out.push("$n entries, more than $ALLOW_MAX"),
+            .TooLong(e) => out.push("${base.quoted(base.first_chars(e, 32))}... is longer than $ALLOW_ENTRY_MAX_BYTES bytes"),
+            .NotAnEntry(e) => out.push("${base.quoted(e)} is no host name, `*.` glob, IP address or network (a.b.c.d/n)"),
+            .Never(e, why) => out.push("${base.quoted(e)} is or holds a ${why.what()} address, which egress never reaches"),
+        }
+    }
+}
+
+/// An operator's egress allowlist (`FRAGMENT_EGRESS_ALLOW`): the local
+/// hosts a job's fetch, a push endpoint and a subscription may reach
+/// beside the public internet. Empty, the default, it opens nothing.
+/// Whatever it lists, it never opens a `Never` address or name: those
+/// are refused when it is read, and a glob or network that covers one
+/// (`*.corp.example` over the platform's `fragment.corp.example`) leaves
+/// it out.
+@derive(Default, Eq)
+pub struct Allow {
+    priv entries: Vec<Entry>,
+    /// The platform's host and the fragments' suffix, which no entry opens.
+    priv platform: Vec<str>,
+}
+
+/// A host name as it is compared: lower case, without a trailing dot.
+priv fn name_of(host: str) -> str {
+    std.text.ascii_lower_str(base.trim_end(host, "."))
+}
+
+/// Whether `name` is one label under `under`.
+priv fn one_under(name: str, under: str) -> bool {
+    if !name.ends_with(".$under") {
+        return false
+    }
+    let label = name[..name.len() - under.len() - 1]
+    !label.is_empty() && !label.contains(".")
+}
+
+/// Whether `name` is `under` or a name below it.
+priv fn at_or_under(name: str, under: str) -> bool {
+    name == under || name.ends_with(".$under")
+}
+
+/// A host name a URL keeps as a name: labels of letters, digits, `-` and
+/// `_`, the last not all digits (`10.1` is an address to a URL).
+priv fn valid_name(name: str) -> bool {
+    !name.is_empty()
+        && !base.bytes(base.last_part(name, ".")).all({ b => std.text.is_ascii_digit(b) })
+        && name.len() <= 253
+        && name.split(".").all({ l => ((l.len()) >= 1 && (l.len()) <= 63) && base.bytes(l).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' || b == '_' }) && !l.starts_with("-") && !l.ends_with("-") })
+}
+
+/// An IPv6 address that reaches an IPv4 one (mapped, `::ffff:a.b.c.d`,
+/// or NAT64's `64:ff9b::a.b.c.d`), as that address.
+priv fn as_v4(ip: std.sys.Ipv6Addr) -> Option<std.sys.Ipv4Addr> {
+    if mapped_v4(ip) is .Some(v4) {
+        return .Some(v4)
+    }
+    let o = ip.octets()
+    let nat64 = o[0] == 0 && o[1] == 0x64 && o[2] == 0xff && o[3] == 0x9b && o[4..12].all({ b => b == 0 })
+    if nat64 { .Some(last_v4(o)) } else { .None }
+}
+
+/// An address's bits: its bytes, and how many bits they are.
+priv fn bits(ip: std.sys.IpAddr) -> (Vec<u8>, u8) {
+    match ip {
+        .V4(v4) => (seq.map(v4.octets(), { b => b }), 32),
+        .V6(v6) => (seq.map(v6.octets(), { b => b }), 128),
+    }
+}
+
+/// The network `ip/prefix`, its host bits cleared.
+priv fn masked(ip: std.sys.IpAddr, prefix: u8) -> std.sys.IpAddr {
+    let (b, _) = bits(ip)
+    for i in 0..b.len() {
+        // how many of this byte's bits the network keeps
+        let kept = std.num.min(prefix.to_u64().saturating_sub(8 * i), 8)
+        b[i] = b[i] & ((0xFF00u32 >> kept.to_u32()) & 0xFF).to_u8()
+    }
+    match ip {
+        .V4(_) => std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([b[0], b[1], b[2], b[3]])),
+        .V6(_) => std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]])),
+    }
+}
+
+/// Whether two networks of one family share an address.
+priv fn overlap(pair0: (std.sys.IpAddr, u8), pair1: (std.sys.IpAddr, u8)) -> bool {
+    let (a, a_len) = pair0
+    let (b, b_len) = pair1
+    let shorter = std.num.min(a_len, b_len)
+    masked(a, shorter) == masked(b, shorter)
+}
+
+/// The networks no entry may hold, each with why.
+priv const NEVER_NETS: [(std.sys.IpAddr, u8, Never); 11] = [
+    (std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 0])), 8, Never.Loopback),
+    (std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([169, 254, 0, 0])), 16, Never.LinkLocal),
+    (std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([0, 0, 0, 0])), 8, Never.Unspecified),
+    (std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([224, 0, 0, 0])), 4, Never.Multicast),
+    (std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_octets([255, 255, 255, 255])), 32, Never.Broadcast),
+    // `::`, `::1` and the IPv4-compatible `::a.b.c.d`
+    (std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])), 96, Never.Loopback),
+    (std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])), 10, Never.LinkLocal),
+    (std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets([0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])), 8, Never.Multicast),
+    // IPv4 behind IPv6 (mapped, NAT64): listed as IPv4, a network wider
+    // than its /96 would hold IPv4's loopback
+    (std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0])), 96, Never.Loopback),
+    (std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets([0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])), 96, Never.Loopback),
+    (std.sys.IpAddr.V6(std.sys.Ipv6Addr.from_octets([0, 0x64, 0xff, 0x9b, 0, 0x1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])), 48, Never.Loopback),
+]
+
+/// Why a network holds what is never opened, if it does.
+priv fn never_net(ip: std.sys.IpAddr, prefix: u8) -> Option<Never> {
+    seq.find_map(NEVER_NETS, { net => if overlap((ip, prefix), (net.0, net.1)) { .Some(net.2) } else { .None } })
+}
+
+/// An address, IPv4 behind IPv6 as the IPv4 it reaches.
+priv fn plain(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    match ip {
+        .V6(v6) => match as_v4(v6) {
+            .Some(v4) => std.sys.IpAddr.V4(v4),
+            .None => ip,
+        },
+        .V4(_) => ip,
+    }
+}
+
+/// An entry's IPv4 behind IPv6, as the IPv4 address or network it is.
+priv fn behind_v6(move entry: Entry) -> Entry {
+    if entry is .Net(.V6(v6), prefix) && prefix >= 96 {
+        if as_v4(v6) is .Some(v4) {
+            return Entry.Net(std.sys.IpAddr.V4(v4), prefix - 96)
+        }
+    }
+    entry
+}
+
+/// No allowlist: today's rule, public addresses only.
+pub const Allow.NONE: Allow = Allow { entries: [], platform: [] }
+
+/// The allowlist `list` names (host names, one-level `*.` globs, IP
+/// addresses and networks), for a deployment whose platform is at
+/// `platform_host` and whose fragments are under `fragment_suffix`.
+pub fn Allow.parse(list: [str], platform_host: str, fragment_suffix: str) -> Allow fails { AllowError } {
+    if list.len() > ALLOW_MAX {
+        fail AllowError.TooMany(list.len())
+    }
+    let platform: Vec<str> = [name_of(platform_host), name_of(fragment_suffix)]
+    let entries: Vec<Entry> = Vec.with_capacity(list.len())
+    for said in list {
+        let raw = base.trimmed(said)
+        if raw.len() > ALLOW_ENTRY_MAX_BYTES {
+            fail AllowError.TooLong(raw.clone())
+        }
+        let entry = if base.split_once(raw, "/") is .Some((ip, prefix)) {
+            let ip = std.sys.IpAddr.parse(ip) catch { _ => fail AllowError.NotAnEntry(raw.clone()) }
+            let width = ints.u8_radix(prefix, 10) catch { _ => fail AllowError.NotAnEntry(raw.clone()) }
+            if width > bits(ip).1 || prefix.starts_with("+") {
+                fail AllowError.NotAnEntry(raw.clone())
+            }
+            Entry.Net(ip, width)
+        } else if (try std.sys.IpAddr.parse(base.trim_end(base.trim_start(raw, "["), "]"))) is .Ok(ip) {
+            Entry.Net(ip, bits(ip).1)
+        } else if raw.starts_with("*.") {
+            Entry.Under(name_of(raw[2..]))
+        } else {
+            Entry.Name(name_of(raw))
+        }
+        let entry = behind_v6(move entry)
+        match entry {
+            .Net(ip, prefix) => {
+                if never_net(ip, prefix) is .Some(why) {
+                    fail AllowError.Never(raw.clone(), why)
+                }
+            }
+            .Name(n) | .Under(n) => {
+                if !valid_name(n) || is_ip(n) {
+                    fail AllowError.NotAnEntry(raw.clone())
+                }
+                if at_or_under(n, "localhost") {
+                    fail AllowError.Never(raw.clone(), Never.Localhost)
+                }
+                if platform.any({ p => at_or_under(n, p) }) {
+                    fail AllowError.Never(raw.clone(), Never.Platform)
+                }
+            }
+        }
+        entries.push(match entry {
+            .Net(ip, prefix) => Entry.Net(masked(ip, prefix), prefix),
+            .Name(n) => Entry.Name(n.clone()),
+            .Under(n) => Entry.Under(n.clone()),
+        })
+    }
+    Allow { entries, platform }
+}
+
+pub fn Allow.is_empty(me: Allow) -> bool {
+    me.entries.is_empty()
+}
+
+/// Whether the list opens `url`'s host: one it names, and never one of
+/// the `Never` set.
+pub fn Allow.permits(me: Allow, url: std.url.Url) -> bool {
+    if me.entries.is_empty() {
+        return false
+    }
+    let ip = match base.host(url) {
+        .None => return false,
+        .Some(.Ipv4(v4)) => std.sys.IpAddr.V4(v4),
+        .Some(.Ipv6(v6)) => plain(std.sys.IpAddr.V6(v6)),
+        .Some(.Domain(d)) => {
+            let d = name_of(d)
+            if is_ip(d) || at_or_under(d, "localhost") || me.platform.any({ p => at_or_under(d, p) }) {
+                return false
+            }
+            return me.entries.any({ e => match e {
+                .Name(n) => n == d,
+                .Under(n) => one_under(d, n),
+                .Net(_, _) => false,
+            }
+            })
+        }
+    }
+    let width = bits(ip).1
+    never_net(ip, width).is_none() && me.entries.any({ e => (e is .Net(n, len) && overlap((n, len), (ip, width))) })
+}
+
+/// The list a Worker variable (`FRAGMENT_EGRESS_ALLOW`) holds, as `var`
+/// wrote it: absent, empty or blank, none (`var` of an empty list is
+/// `""`); else its comma-separated entries, each read by `parse`, so an
+/// empty one among them (`a,,b`, a trailing comma) is refused.
+pub fn Allow.from_var(raw: Option<str>, platform_host: str, fragment_suffix: str) -> Allow fails { AllowError } {
+    let list = match raw {
+        .Some(r) => base.trimmed(r),
+        .None => "",
+    }
+    if list.is_empty() {
+        return Allow.NONE
+    }
+    Allow.parse(list.split(","), platform_host, fragment_suffix)?
+}
+
+/// The list as a Worker variable (`FRAGMENT_EGRESS_ALLOW`), comma
+/// separated, as `from_var` reads it back.
+pub fn Allow.var(list: [str]) -> str {
+    std.text.join(seq.map(list, { e => base.trimmed(e) }), ",")
+}
+
+/// The list as a self-hosted node's `CELLD_EGRESS_ALLOW`: each entry
+/// it opens, then the names it never opens, each with a `!` (the
+/// platform's host and the fragments' suffix, each with every name
+/// under it), so the node's resolver leaves them out of a glob as the
+/// cell does. Empty when the list is: a node's public-only rule as
+/// before.
+pub fn Allow.celld(me: Allow) -> str {
+    if me.entries.is_empty() {
+        return ""
+    }
+    let open = me.entries.map({ e => match e {
+        .Name(n) => n.clone(),
+        .Under(n) => "*.$n",
+        .Net(ip, len) => "$ip/$len",
+    }
+    })
+    std.text.join(seq.joined(open, me.platform.map({ p => "!$p" })), ",")
+}
+

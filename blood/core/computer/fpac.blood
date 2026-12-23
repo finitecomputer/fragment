@@ -1,0 +1,407 @@
+/// A computer's disk (docs/computers.md, "A disk"): `/data` as an FPAC
+/// volume, a lazy disk whose blocks live in R2 as write-once objects
+/// under `disks/<computer>/`, served to the guest's daemon by the cell's
+/// `fpac` egress route (FPAC's contract, docs/contract.md in
+/// finitecomputer/fpac at v0.1.3). The platform's part, here as pure rules:
+///
+/// - **The epoch** is the computer's start generation: minted at each
+///   start, larger than every earlier one, so a container from an older
+///   start can write only under its old epoch.
+/// - **The head** names the checkpoint a disk opens from. The Computer DO
+///   keeps it as typed columns and moves it only by `decide`, the same
+///   rules as FPAC's own (`fpac_store::head::decide` at v0.1.3, which its
+///   conformance suite holds every route to; the cases below are its).
+/// - **Object names** are `e<epoch>/<rest>`; the route reads and writes
+///   nothing else, and writes only under the running life's epoch.
+namespace fragment.core.computer.fpac
+
+/// A disk's volume, as FPAC sees it: the computer's 20 GB (decision 18's
+/// disk, docs/computers.md "An image's share of the disk"), a whole number
+/// of FPAC's 64 KiB extents.
+pub const DISK_VOLUME_BYTES: u64 = 20_000 << 20
+
+/// An object's largest body: a pack's (96 MiB), under the intercept's
+/// 100 MiB request body limit. FPAC's `OBJECT_BYTES_MAX`.
+pub const OBJECT_BYTES_MAX: u64 = 96 << 20
+
+/// An object's name, at most: `e` + 20 digits + `/` + a kind and a number,
+/// with room. FPAC's `NAME_BYTES_MAX`.
+pub const NAME_BYTES_MAX: u64 = 96
+
+/// A head's line, at most: two 16-digit numbers, a sequence, 64 hex digits
+/// and ` clean`, with room. A longer post is refused unread.
+pub const HEAD_LINE_MAX_BYTES: u64 = 200
+
+/// A head's numbers, at most: 2^53 - 1, so every reader (the DO's SQLite,
+/// a JavaScript number) holds them exactly. FPAC's `HEAD_NUMBER_MAX`.
+pub const HEAD_NUMBER_MAX: u64 = (1 << 53) - 1
+
+/// The checkpoint a head names.
+@derive(Copy, Eq, shape.Serde)
+pub struct CheckpointRef {
+    pub epoch: u64,
+    pub seq: u64,
+    /// Its object's SHA-256.
+    pub sum: [u8; 32],
+}
+
+/// As serde writes it: the sum a list of 32 numbers.
+impl std.Json for CheckpointRef {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("epoch", x.epoch)
+        o.field("seq", x.seq)
+        let sum: Vec<u64> = []
+        for b in x.sum { sum.push(b.to_u64()) }
+        o.field("sum", sum)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        CheckpointRef.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let read: Vec<u8> = f.need("sum")?
+        let sum = [0u8; 32]
+        if read.len() != sum.len() {
+            fail js.refused(at, "sum is 32 bytes")
+        }
+        for i in 0..32 { sum[i] = read[i] }
+        CheckpointRef { epoch: f.need("epoch")?, seq: f.need("seq")?, sum }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("CheckpointRef")
+    }
+}
+
+/// A disk's head: the life that posted it, the checkpoint it opens from
+/// (none before its first), and whether that life slept cleanly (its
+/// checkpoint covers everything it shipped, so the next open replays
+/// nothing).
+@derive(Copy, Eq, std.Json, shape.Serde)
+pub struct Head {
+    pub epoch: u64,
+    pub checkpoint: Option<CheckpointRef>,
+    pub clean: bool,
+}
+
+/// Its one spelling: `<epoch> <checkpoint epoch> <checkpoint seq>
+/// <sha256 hex>`, or `<epoch> - - -` before a first checkpoint, and
+/// ` clean` after it for a clean sleep.
+pub fn Head.encode(me: Head) -> str {
+    let line = match me.checkpoint {
+        .Some(c) => "${me.epoch} ${c.epoch} ${c.seq} ${std.enc.hex_str(c.sum)}",
+        .None => "${me.epoch} - - -",
+    }
+    if me.clean {
+        "$line clean"
+    } else {
+        line
+    }
+}
+
+/// A head from its line: only the form `encode` writes (no sign, no
+/// leading zero, lowercase hex, numbers within `HEAD_NUMBER_MAX`), so
+/// a head has one spelling; anything else is None.
+pub fn Head.decode(line: str) -> Option<Head> {
+    if line.len() > HEAD_LINE_MAX_BYTES {
+        return .None
+    }
+    let parts: Vec<str> = line.split(" ")
+    let clean = match parts.len() {
+        4 => false,
+        5 if parts[4] == "clean" => true,
+        _ => return .None,
+    }
+    let (epoch, ck_epoch, ck_seq, sum) = (parts[0].clone(), parts[1].clone(), parts[2].clone(), parts[3].clone())
+    let epoch = head_number(epoch)?
+    let checkpoint: Option<CheckpointRef> = if ck_epoch == "-" && ck_seq == "-" && sum == "-" {
+        .None
+    } else {
+        if sum.len() != 64 || base.bytes(sum).any({ c => std.text.is_ascii_upper(c) }) {
+            return .None
+        }
+        let s = [0u8; 32]
+        let read = std.enc.hex_decode_vec(sum) catch { _ => return .None }
+        for i in 0..32 { s[i] = read[i] }
+        .Some(CheckpointRef { epoch: head_number(ck_epoch)?, seq: head_number(ck_seq)?, sum: s })
+    }
+    let head = Head { epoch, checkpoint, clean }
+    if head.encode() == line {
+        .Some(head)
+    } else {
+        .None
+    }
+}
+
+/// A head's number: decimal, at least 1, at most `HEAD_NUMBER_MAX`, with
+/// no sign or leading zero.
+priv fn head_number(s: str) -> Option<u64> {
+    let digits = !s.is_empty() && base.bytes(s).all({ c => std.text.is_ascii_digit(c) }) && !s.starts_with("0")
+    if digits {
+        nums.read_u64(s).filter({ n => n <= HEAD_NUMBER_MAX })
+    } else {
+        .None
+    }
+}
+
+/// What a disk's boot found of the head it was handed and could not mount
+/// (its `POST /unusable`).
+@derive(Copy, Eq, Default)
+pub enum Unopened {
+    /// FPAC's own word: the head will not open (what it names gone or
+    /// corrupt).
+    @std.Default(default)
+    Unusable,
+    /// The device blank: its head a claim, nothing of it replayed or mapped
+    /// (nothing of it ever shipped, so nothing was kept).
+    Blank,
+    /// The device opened, what shipped replayed, but its filesystem would
+    /// not mount: a format cut short (FPAC ships from before `mke2fs`).
+    Unmountable,
+}
+
+/// As the platform's lines and levers say it.
+pub fn Unopened.name(move me: Unopened) -> str {
+    match me {
+        .Unusable => "unusable",
+        .Blank => "blank",
+        .Unmountable => "unmountable",
+    }
+}
+
+/// Where a disk's start goes past a head its guest found would not open
+/// (`head`, the one it was handed, and `back`, the one before it). A disk
+/// none of whose lives came up (`came_up`: its guest ran, after a new
+/// disk's format had shipped) holds nothing of anyone's, so whatever its
+/// boot found, a new disk again; so too a blank device none of whose heads
+/// names a checkpoint. A filesystem that would not mount on a disk that
+/// came up is tried again as it is (a mount's error may pass), never rolled
+/// back (Codex on #1552). Else the one before it; else nowhere, a failed
+/// start, whatever it kept left as it is for an operator.
+@derive(Copy, Eq)
+pub enum Fallback {
+    To(Head),
+    Fresh,
+    Nowhere,
+}
+
+priv fn checkpointless(h: Option<Head>) -> bool {
+    !(h is .Some(h) && !(h.checkpoint.is_none()))
+}
+
+pub fn fallback(head: Option<Head>, back: Option<Head>, found: Unopened, came_up: bool) -> Fallback {
+    let fresh = !came_up || (found == Unopened.Blank && checkpointless(head) && checkpointless(back))
+    match (head, back) {
+        (.Some(_), _) if fresh => Fallback.Fresh,
+        _ if found == Unopened.Unmountable => Fallback.Nowhere,
+        (_, .Some(b)) => Fallback.To(b),
+        _ => Fallback.Nowhere,
+    }
+}
+
+/// The longest a disk's sleep keeps its container for its final flush,
+/// whatever the deployment's unsaved bound says: its guest's wait
+/// (`guest_flush_ms`) and the runtime's idle stop moved for it fit past it
+/// within Cloudflare's own cap on an idle timeout (six hours).
+pub const FLUSH_KEPT_MAX_MS: i64 = 5 * 3_600_000
+/// Cloudflare's cap on a container's idle timeout (`setInactivityTimeout`).
+pub const IDLE_TIMEOUT_MAX_MS: i64 = 6 * 3_600_000
+// the guest's wait fits the runtime's idle cap
+priv const HOLDS_1: () = { assert FLUSH_KEPT_MAX_MS + 2 * fragment.core.computer.limits.STOP_LOOK_MS + fragment.core.computer.limits.DISK_EXIT_WAIT_MS <= IDLE_TIMEOUT_MAX_MS }
+
+/// How long a disk's sleep keeps its container for its final flush, from
+/// its first signal (FIN-783): until that flush lands, within the unsaved
+/// bound its start was given (`unsaved_max_ms`, the time a sleep that
+/// cannot save stays awake and tries again), never under its exit wait
+/// (`DISK_EXIT_WAIT_MS`, a flush's own time) nor past `FLUSH_KEPT_MAX_MS`.
+/// Past it, the container goes and that life ends unsaved, saying so.
+pub fn flush_kept_ms(unsaved_max_ms: i64) -> i64 {
+    std.num.clamp(unsaved_max_ms, fragment.core.computer.limits.DISK_EXIT_WAIT_MS, FLUSH_KEPT_MAX_MS)
+}
+
+/// What a disk's stop keeps its container for now, from its first signal:
+/// `kept_ms` (`flush_kept_ms`) while its life's final flush has not
+/// landed; once it has (`flushed`: that life's head posted clean, which
+/// FPAC marks only after its last flush shipped everything), nothing is
+/// left to ship, so no longer than its exit wait (FIN-1194: a guest that
+/// stayed up past its flush held its stop to the unsaved bound).
+pub fn flush_keeps_ms(kept_ms: i64, flushed: bool) -> i64 {
+    if flushed {
+        std.num.min(kept_ms, fragment.core.computer.limits.DISK_EXIT_WAIT_MS)
+    } else {
+        kept_ms
+    }
+}
+
+/// How long a stop waits for its guest's exit now: its exit wait, never
+/// past what it keeps (`kept_ms` from `since_ms`); 0 once that passed.
+pub fn flush_wait_ms(since_ms: i64, now_ms: i64, kept_ms: i64) -> i64 {
+    std.num.clamp(since_ms.saturating_add(kept_ms).saturating_sub(now_ms), 0, fragment.core.computer.limits.DISK_EXIT_WAIT_MS)
+}
+
+/// How long a disk's guest waits for its final flush, at most
+/// (`FRAGMENT_DISK_FLUSH_MS`): past what the platform keeps (`kept_ms`)
+/// by a look at it and its destroy, so the platform's destroy, never the
+/// guest, ends a flush that cannot land; the runtime's idle stop is moved
+/// as far at its signal.
+pub fn guest_flush_ms(kept_ms: i64) -> i64 {
+    assert (kept_ms >= fragment.core.computer.limits.DISK_EXIT_WAIT_MS && kept_ms <= FLUSH_KEPT_MAX_MS) // a kept bound is `flush_kept_ms`'s
+    kept_ms + 2 * fragment.core.computer.limits.STOP_LOOK_MS + fragment.core.computer.limits.DISK_EXIT_WAIT_MS
+}
+
+/// Whether a guest's read of its view is its running life's, and so heard
+/// and, on a disk, keeps it as come up: on a disk, only a read that names
+/// the life that runs (its start's generation, its route's); one in flight
+/// from a start that ended names that start (Codex on #1552). Off a disk,
+/// every read (its route names no life).
+pub fn read_is_running_lifes(on_disk: bool, read: Option<u64>, running: Option<u64>) -> bool {
+    !on_disk || (read.is_some() && read == running)
+}
+
+/// How long after a wiped computer's container was gone its disk's objects
+/// are listed once more before the wipe is done: past any put its route
+/// took before then (R2 lands a put whose body it had within its own
+/// request, seconds in practice; it promises no bound), so one that landed
+/// after an earlier list, or whose own delete failed, is deleted too
+/// (Codex on #1552).
+pub const WIPE_SETTLE_MS: i64 = 120_000
+
+/// How long from `now_ms` until a list may be a wipe's last of its disk,
+/// its container gone at `gone_ms` (`WIPE_SETTLE_MS`): 0 once it may. The
+/// wipe's call waits that out within its own time (cell/src/wipe.rs), so
+/// an operator's wipe goes on as its disk settles.
+pub fn wipe_settle_left(gone_ms: i64, now_ms: i64) -> i64 {
+    std.num.max(gone_ms.saturating_add(WIPE_SETTLE_MS).saturating_sub(now_ms), 0)
+}
+
+/// The platform's answer to a head a life posts.
+@derive(Eq)
+pub enum Decision {
+    Take,
+    /// The same head again: an earlier post whose answer was lost.
+    Same,
+    Refuse(str),
+}
+
+/// The life that may post its disk's head now: the one running, or, while
+/// none runs, the platform's own compaction (`compacting`, the epoch its
+/// Durable Object minted for it) so long as no start came since (its
+/// `generation` still that epoch: a wake's start is later, and wins).
+pub fn poster(running: Option<u64>, generation: u64, compacting: Option<u64>) -> Option<u64> {
+    base.either(running, compacting.filter({ c => c == generation }))
+}
+
+/// Whether the platform takes `proposed` over `current`, from the life
+/// `running` (the start generation it minted). Only the running life may
+/// move the head; within a life the checkpoint only moves forward, and the
+/// same checkpoint may gain the clean mark of a sleep but never lose it; a
+/// new life may name any checkpoint (it opened from the old head, and is
+/// the only writer).
+pub fn decide(current: Option<Head>, running: u64, proposed: Head) -> Decision {
+    if proposed.epoch != running {
+        return Decision.Refuse("only the running life posts a head")
+    }
+    if (proposed.checkpoint is .Some(c) && c.epoch > proposed.epoch) {
+        return Decision.Refuse("a checkpoint from a later life")
+    }
+    let .Some(cur) = current else { return Decision.Take }
+    if cur == proposed {
+        return Decision.Same
+    }
+    if cur.epoch > proposed.epoch {
+        return Decision.Refuse("an earlier life's head")
+    }
+    if cur.epoch < proposed.epoch {
+        return Decision.Take
+    }
+    // the same life: a later checkpoint of its own, only
+    match (cur.checkpoint, proposed.checkpoint) {
+        // a life that shipped nothing sleeps cleanly
+        (.None, .None) if proposed.clean => Decision.Take,
+        (_, .None) => Decision.Refuse("a life's head loses its checkpoint"),
+        (.None, .Some(p)) => {
+            if p.epoch == proposed.epoch {
+                Decision.Take
+            } else {
+                Decision.Refuse("a life's head goes back to another life's checkpoint")
+            }
+        }
+        (.Some(c), .Some(p)) => {
+            if p.epoch != proposed.epoch && p != c {
+                Decision.Refuse("a life's head goes back to another life's checkpoint")
+            } else if p == c {
+                // the same checkpoint: only the clean mark changed
+                if proposed.clean {
+                    Decision.Take
+                } else {
+                    Decision.Refuse("a clean head loses its mark")
+                }
+            } else if p.epoch == c.epoch && p.seq == c.seq {
+                Decision.Refuse("the same checkpoint with another body")
+            } else if p.epoch == c.epoch && p.seq < c.seq {
+                Decision.Refuse("a checkpoint older than the head's")
+            } else {
+                Decision.Take
+            }
+        }
+    }
+}
+
+/// An object's name, checked: `e<epoch>/<rest>`, the epoch a number with
+/// no leading zero, at least 1 and at most 20 digits, the rest a lowercase
+/// letter then lowercase letters, digits, `.` and `-`, at most
+/// `NAME_BYTES_MAX` in all. Answers its epoch.
+pub fn object_epoch(name: str) -> Option<u64> {
+    if name.len() > NAME_BYTES_MAX {
+        return .None
+    }
+    let (e, rest) = base.split_once((try name.strip_prefix("e")).ok()?, "/")?
+    let digits = !e.is_empty() && e.len() <= 20 && base.bytes(e).all({ c => std.text.is_ascii_digit(c) }) && !e.starts_with("0")
+    let r = base.bytes(rest)
+    let rest_ok = !r.is_empty() && std.text.is_ascii_lower(r[0]) && r.all({ c => std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '.' || c == '-' })
+    if digits && rest_ok {
+        nums.read_u64(e)
+    } else {
+        .None
+    }
+}
+
+/// A volume's unit: what the daemon counts its extents in (FPAC's
+/// `EXTENT_BYTES`).
+pub const EXTENT_BYTES: u64 = 64 << 10
+// a disk's volume is whole extents
+priv const HOLDS_2: () = { assert (DISK_VOLUME_BYTES % EXTENT_BYTES == 0) }
+
+/// What a disk's daemon says of itself (`fpac status`, its
+/// `/run/fpac/status.json` at v0.1.3), as a sleep reads it: the bytes it
+/// has not shipped (written and not cut, or cut and not landed), the
+/// extents a read fetched, and the fetches it made again (a checksum
+/// that did not match, or the remote unavailable).
+@derive(Copy, Eq)
+pub struct Status {
+    pub unshipped_bytes: u64,
+    pub misses: u64,
+    pub refetches: u64,
+    /// Its life's checkpoints so far (none from a release without them).
+    pub checkpoints: Option<u64>,
+}
+
+/// None: an answer that is not its status (unread, or another
+/// release's).
+pub fn Status.read(answer: str) -> Option<Status> {
+    let v: std.json.Value = (try js.parse(base.trimmed(answer))).ok()?
+    .Some(Status { unshipped_bytes: (try js.at(v, "unshipped_extents").as_u64()?.checked_mul(EXTENT_BYTES)).ok()?, misses: js.at(v, "misses").as_u64()?, refetches: js.at(v, "fetch_retries").as_u64()?, checkpoints: js.at(v, "checkpoints").as_u64() })
+}
+
+/// Where a computer's disk lives in the bucket: `disks/<its id's hex>/`,
+/// every object of every life under it (a wipe deletes it whole).
+pub fn disk_prefix(computer: str) -> Option<str> {
+    let hex = (try computer.strip_prefix("computer:")).ok()?
+    if hex.len() == 24 && base.bytes(hex).all({ c => std.text.is_ascii_hexdigit(c) && !std.text.is_ascii_upper(c) }) {
+        .Some("disks/$hex/")
+    } else {
+        .None
+    }
+}
+

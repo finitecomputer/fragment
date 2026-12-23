@@ -1,0 +1,35 @@
+/// What a connection's key is called, and which registrations are taken:
+/// pure of the storage (the Rust had no unit test of them).
+namespace fragment.cell.registry.object.oauth
+
+test "slice 4: a connection's key names its client and its host" {
+    assert label("Claude", "https://claude.ai/api/mcp/auth_callback") == "Claude (claude.ai)"
+    assert label("Local", "http://127.0.0.1:1234/cb") == "Local (127.0.0.1)"
+    // as Rust's host_str, an IPv6 address in its brackets
+    assert label("Six", "http://[::1]:1234/cb") == "Six ([::1])"
+    assert label("App", "cursor://anysphere.cursor/cb") == "App (anysphere.cursor)"
+    assert label("None", "com.example:/cb") == "None ()"
+    assert label("Bad", "no address") == "Bad ()"
+}
+
+priv fn registering(name: str, move redirect_uris: Vec<str>) -> fragment.cell.registry.calls.OAuthRegister {
+    fragment.cell.registry.calls.OAuthRegister { name: name.clone(), redirect_uris, from: "" }
+}
+
+priv const AT: str = "https://claude.ai/cb"
+
+test "slice 4: a registration names itself, and where it sends its person" {
+    assert registration_ok(registering("Claude", [AT]))
+    assert !registration_ok(registering("", [AT]))
+    assert !registration_ok(registering("a\nb", [AT]))
+    assert !registration_ok(registering("a\u{85}b", [AT]))
+    // its most is of characters, not bytes
+    assert registration_ok(registering("é".repeat(fragment.core.oauth.CLIENT_NAME_MAX_CHARS), [AT]))
+    assert !registration_ok(registering("é".repeat(fragment.core.oauth.CLIENT_NAME_MAX_CHARS + 1), [AT]))
+    assert !registration_ok(registering("Claude", []))
+    let most: Vec<str> = seq.range(0, fragment.core.oauth.REDIRECT_URIS_MAX).map({ i => "https://claude.ai/$i" })
+    assert registration_ok(registering("Claude", most))
+    let over: Vec<str> = seq.range(0, fragment.core.oauth.REDIRECT_URIS_MAX + 1).map({ i => "https://claude.ai/$i" })
+    assert !registration_ok(registering("Claude", over))
+    assert !registration_ok(registering("Claude", [AT, "javascript:alert(1)"]))
+}

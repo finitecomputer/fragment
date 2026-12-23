@@ -1,0 +1,157 @@
+/// A request's head, read as the crate `httparse` (1.10.1) reads one: the
+/// same heads taken, and the same refused as soon as a byte says so.
+namespace fragment.devstack.public_inbox
+
+/// A request's line and headers.
+struct Asked {
+    method: str,
+    path: str,
+    /// HTTP/1.`minor`.
+    minor: u8,
+    headers: Vec<(str, Vec<u8>)>,
+    /// The bytes it took, up to its body.
+    len: u64,
+}
+
+/// Why a head is not read.
+@derive(Copy, Eq, Show)
+enum Unread {
+    /// It may be a head once more has come.
+    Partial,
+    /// More headers than it is read with.
+    TooManyHeaders,
+    /// No HTTP/1 request's.
+    Other,
+}
+
+/// The head `buf` starts with, of `most` headers at most.
+fn Asked.read(buf: [u8], most: u64) -> Asked fails { Unread } {
+    let at = 0u64
+    // empty lines before it are passed over
+    while peek(buf, at)? == '\r' || buf[at] == '\n' {
+        newline(buf, mut at)?
+    }
+    let method = token(buf, mut at, ' ')?
+    let path = target(buf, mut at)?
+    let minor = version(buf, mut at)?
+    newline(buf, mut at)?
+    let headers: Vec<(str, Vec<u8>)> = []
+    // a newline here means the head is over
+    while !(peek(buf, at)? == '\r' || buf[at] == '\n') {
+        let name = token(buf, mut at, ':')?
+        let value = value(buf, mut at)?
+        if headers.len() == most {
+            fail Unread.TooManyHeaders
+        }
+        headers.push((name, value))
+    }
+    newline(buf, mut at)?
+    Asked { method, path, minor, headers, len: at }
+}
+
+/// The values of the headers of this name, whatever their case.
+fn Asked.named(me: Asked, name: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for (n, v) in me.headers {
+        if std.text.eq_ignore_ascii_case(n, name) {
+            out.push(v.clone())
+        }
+    }
+    out
+}
+
+priv fn peek(buf: [u8], at: u64) -> u8 fails { Unread } {
+    if at >= buf.len() {
+        fail Unread.Partial
+    }
+    buf[at]
+}
+
+priv fn next(buf: [u8], mut at: u64) -> u8 fails { Unread } {
+    let b = peek(buf, at)?
+    at += 1
+    b
+}
+
+/// CRLF, or a line feed alone.
+priv fn newline(buf: [u8], mut at: u64) fails { Unread } {
+    let b = next(buf, mut at)?
+    if b == '\r' {
+        if next(buf, mut at)? != '\n' {
+            fail Unread.Other
+        }
+    } else if b != '\n' {
+        fail Unread.Other
+    }
+}
+
+/// A token of one character or more, and the `end` it stops at.
+priv fn token(buf: [u8], mut at: u64, end: u8) -> str fails { Unread } {
+    let from = at
+    loop {
+        let b = next(buf, mut at)?
+        if b == end && at > from + 1 {
+            return std.text.from_utf8_lossy(buf[from..at - 1])
+        }
+        if !token_char(b) {
+            fail Unread.Other
+        }
+    }
+}
+
+priv fn token_char(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+}
+
+/// The request's target, and the space after it.
+priv fn target(buf: [u8], mut at: u64) -> str fails { Unread } {
+    let from = at
+    loop {
+        let b = next(buf, mut at)?
+        if b == ' ' && at > from + 1 {
+            return base.utf8(buf[from..at - 1]) catch { _ => fail Unread.Other }
+        }
+        if b <= 32 || b == 127 {
+            fail Unread.Other
+        }
+    }
+}
+
+/// `HTTP/1.0` or `HTTP/1.1`: its last digit.
+priv fn version(buf: [u8], mut at: u64) -> u8 fails { Unread } {
+    let word = b"HTTP/1."
+    let from = at
+    let there = std.num.min(buf.len() - at, 8)
+    if there < 8 {
+        // what is there says already whether it may become one
+        if buf[from..from + there] != word[0..there] {
+            fail Unread.Other
+        }
+        fail Unread.Partial
+    }
+    let last = buf[from + 7]
+    if buf[from..from + 7] != word[0..7] || !(last == '0' || last == '1') {
+        fail Unread.Other
+    }
+    at += 8
+    last - '0'
+}
+
+/// A header's value, the blanks around it left out, and its line's end.
+priv fn value(buf: [u8], mut at: u64) -> Vec<u8> fails { Unread } {
+    while peek(buf, at)? == ' ' || buf[at] == '\t' {
+        at += 1
+    }
+    let from = at
+    while peek(buf, at)? == '\t' || (buf[at] >= 32 && buf[at] != 127) {
+        at += 1
+    }
+    let end = at
+    newline(buf, mut at)?
+    while end > from && (buf[end - 1] == ' ' || buf[end - 1] == '\t') {
+        end -= 1
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(buf[from..end])
+    out
+}

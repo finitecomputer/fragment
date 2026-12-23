@@ -1,0 +1,288 @@
+/// The build of the cell written in Blood, which the Rust has no like of:
+/// what `cell_as` does for the Rust cell, for its seven packages here, each
+/// a Worker module as `worker/build.py` makes one. The folder it fills has
+/// the Rust build's own shape (`index.js` and `index_bg.wasm` of the cell,
+/// the other six in `admin`, `search-index`, `computer`, `registry`,
+/// `finite-agent` and `cleaner`, the Static Assets in `assets`, and the mark
+/// and its list), so it may stand where `cell/build` does: cell/entry.mjs
+/// imports what is there by those names. By default it is `blood/out/cell`,
+/// never `cell/build`, which is the Rust's.
+namespace fragment.xtask.build
+
+/// Where the Blood tree is, from the repo's root.
+priv const BLOOD_DIR: str = "blood"
+/// A build's folder when none is named, from the Blood tree.
+priv const BLOOD_OUT: str = "out/cell"
+/// The binaryen whose wasm-opt a release goes through: the one worker-build
+/// 0.8.5 fetches for the Rust cell, found where it keeps it.
+priv const WASM_OPT_VERSION: str = "130"
+/// Names a wasm-opt to take instead.
+priv const WASM_OPT_VAR: str = "WASM_OPT"
+
+/// One of the Worker modules: its package's folder and its manifest, from
+/// the Blood tree; its folder in the build's; what the build's line calls it;
+/// and the Rust one's budget, which holds it too.
+struct BloodPart {
+    package: str,
+    manifest: str,
+    dir: str,
+    said: str,
+    wasm: Wasm,
+}
+
+priv fn part_of(package: str, dir: str, said: str, move wasm: Wasm) -> BloodPart {
+    BloodPart { package: package.clone(), manifest: "$package/worker.json", dir: dir.clone(), said: said.clone(), wasm }
+}
+
+/// The cell first: worker-build's own order (`cell_as`).
+fn blood_parts() -> Vec<BloodPart> {
+    let all = [part_of("cell_main", "", "the cell", CELL.clone())]
+    for (build, feature, wasm, said) in others() {
+        all.push(part_of("cell_$feature", base.sure((try build.strip_prefix("build/")), "each is in build/"), said, wasm.clone()))
+    }
+    all
+}
+
+/// `cargo xtask build --blood`'s own arguments.
+@derive(Eq)
+struct BloodArgs {
+    profile: Profile,
+    out: Option<str>,
+    /// One Worker module alone: its package's folder and its manifest.
+    one: Option<(str, str)>,
+}
+
+fn blood_args(args: [str]) -> BloodArgs fails { base.Oops } {
+    let asked = BloodArgs { profile: Profile.Release, out: .None, one: .None }
+    let named: Vec<str> = []
+    let i = 0u64
+    while i < args.len {
+        let arg = args[i]
+        i += 1
+        if arg == "--dev" {
+            asked.profile = Profile.Dev
+        } else if arg == "--out" {
+            if i >= args.len || args[i].is_empty() || args[i].starts_with("--") { fail base.oops("--out needs a folder") }
+            asked.out = .Some(args[i].clone())
+            i += 1
+        } else if arg.starts_with("--") {
+            fail base.oops("build --blood takes --dev, --out <dir> and one <package> <worker.json>, not ${base.quoted(arg)}")
+        } else {
+            named.push(arg.clone())
+        }
+    }
+    asked.one = match named.len() {
+        0 => .None,
+        2 => .Some((named[0].clone(), named[1].clone())),
+        _ => fail base.oops("build --blood takes a package and its worker.json, or neither, not ${sh.quoted_all(named)}"),
+    }
+    asked
+}
+
+/// `cargo xtask build --blood [--dev] [--out <dir>] [<package> <worker.json>]`.
+pub fn blood_cmd(args: [str]) needs { task.All } fails { base.Oops } {
+    let BloodArgs { profile, out, one } = blood_args(args)?
+    let blood = paths.join(fragment.devstack.repo_root(), BLOOD_DIR)
+    match one {
+        .None => {
+            let _ = blood_cell(profile, blood, out ?? paths.join(blood, BLOOD_OUT))?
+        }
+        .Some((package, manifest)) => {
+            let name = paths.file_name(package) ?? fail base.oops("${base.quoted(package)} is no package's folder")
+            let _ = blood_module(profile, package, manifest, out ?? paths.join(paths.join(blood, "out"), name))?
+        }
+    }
+}
+
+/// The cell written in Blood, for wasm32, into `out`, and the release's files
+/// beside it in `out/assets`: `cell_mark`, for Blood.
+pub fn blood_cell(profile: Profile, blood: str, out: str) -> fragment.devstack.built.Mark needs { task.All } fails { base.Oops } {
+    let t0 = os.Instant.now()
+    let made_from = checkout_commit()
+    // before the lock: the packages the modules are built from hold them
+    release_files_written(blood)?
+    let how = Blooded.of(profile)?
+    let building = fragment.devstack.built.building(out, profile.name()) catch { e => fail base.oops("$e") }
+    let said = match (try blood_made(how, blood, out)) {
+        .Ok(said) => said.clone(),
+        .Err(e) => {
+            building.free()
+            fail e.clone()
+        }
+    }
+    // a commit's build only if its tree held that commit throughout
+    let made_from = if checkout_commit() == made_from { made_from } else { Option<str>.None }
+    let mark = building.finish(made_from) catch { e => fail base.oops("$e") }
+    os.line("built the cell from Blood (${profile.name()}) for wasm32 in ${sh.took(t0.elapsed())}: $said, in its Static Assets; from ${made_from ?? "no commit (the tree has changes)"}")
+    mark
+}
+
+/// Every module, then the files.
+priv fn blood_made(how: Blooded, blood: str, out: str) -> str needs { task.All } fails { base.Oops } {
+    let said = ""
+    for part in blood_parts() {
+        let dir = if part.dir.is_empty() { out } else { paths.join(out, part.dir) }
+        let size = how.build(paths.join(blood, part.package), paths.join(blood, part.manifest), dir, part.wasm)?
+        said = if said.is_empty() { size } else { "$said; ${part.said}: $size" }
+    }
+    let (count, bytes) = fragment.templates_assets.write_assets(paths.join(out, "assets")) catch { e => fail base.within(e, "writing the release's files into $out/assets") }
+    "$said; and $count files of the release, ${megabytes(bytes)} MB"
+}
+
+/// One Worker module of Blood alone, into `out`, marked as a whole build is:
+/// a cell's module by its own budget, any other package by the cell's.
+pub fn blood_module(profile: Profile, package: str, manifest: str, out: str) -> fragment.devstack.built.Mark needs { task.All } fails { base.Oops } {
+    let t0 = os.Instant.now()
+    let made_from = checkout_commit()
+    let how = Blooded.of(profile)?
+    let name = paths.file_name(package) ?? fail base.oops("${base.quoted(package)} is no package's folder")
+    let wasm = CELL.clone()
+    for part in blood_parts() {
+        if part.package == name { wasm = part.wasm.clone() }
+    }
+    let building = fragment.devstack.built.building(out, profile.name()) catch { e => fail base.oops("$e") }
+    let said = match (try how.build(package, manifest, out, wasm)) {
+        .Ok(said) => said.clone(),
+        .Err(e) => {
+            building.free()
+            fail e.clone()
+        }
+    }
+    let made_from = if checkout_commit() == made_from { made_from } else { Option<str>.None }
+    let mark = building.finish(made_from) catch { e => fail base.oops("$e") }
+    os.line("built $name from Blood (${profile.name()}) for wasm32 in ${sh.took(t0.elapsed())}: $said; from ${made_from ?? "no commit (the tree has changes)"}")
+    mark
+}
+
+/// How a build makes its modules.
+struct Blooded {
+    priv profile: Profile,
+    priv over: OverBudget,
+    /// What `worker/build.py` is told besides the package.
+    priv flags: Vec<str>,
+}
+
+/// Release: `blood build`'s own optimized code through wasm-opt, which also
+/// checks each use of a stack against its end. Dev: neither, and the module
+/// names its functions, so a trap's stack says where it was. (`blood build
+/// --dev` is no form for a Worker: it makes a module no engine takes.)
+fn Blooded.of(profile: Profile) -> Blooded needs { task.All } fails { base.Oops } {
+    let over = OverBudget.from_env()?
+    let flags: Vec<str> = match profile {
+        .Release => ["--wasm-opt=${wasm_opt()?}"],
+        .Dev => ["--names"],
+    }
+    Blooded { profile, over, flags }
+}
+
+/// The module `worker/build.py` makes of `package` in `out`, checked for
+/// this machine's paths, and its size within `w`'s budget (a release's
+/// alone).
+fn Blooded.build(me: Blooded, package: str, manifest: str, out: str, w: Wasm) -> str needs { task.All } fails { base.Oops } {
+    let repo = fragment.devstack.repo_root()
+    let program = paths.join(repo, "$BLOOD_DIR/worker/build.py")
+    fragment.xtask.run(proc.Command.new("python3").args([program, package.clone(), manifest.clone(), out.clone()]).args(me.flags))?
+    let at = paths.join(out, fragment.devstack.built.WASM)
+    let wasm = sh.read(at) catch { e => fail base.within(e, "$at after worker/build.py") }
+    if (try blood_paths(repo)) is .Ok(named) {
+        no_local_path(wasm, named, at)?
+    }
+    let w = Wasm { file: at, max_bytes: w.max_bytes, limit: w.limit.clone(), why: w.why.clone() }
+    match me.profile {
+        .Release => within_budget(w, wasm.len(), me.over)?,
+        .Dev => "${wasm.len()} bytes of Wasm (${megabytes(wasm.len())} MB), dev's, its functions named: no budget holds it (the release's is ${w.max_bytes} bytes)",
+    }
+}
+
+/// The folders whose names a module would carry if a source's path went into
+/// it: this checkout, and the home the compiler and its library are under.
+priv fn blood_paths(repo: str) -> Vec<str> needs { task.All } fails { base.Oops } {
+    let home = os.env("HOME") ?? fail base.oops("HOME is not set")
+    ["$repo/", "$home/.blood/"]
+}
+
+/// Refuses a Wasm that names one of `named` (`LocalPaths.named_in`, for
+/// Blood, whose compiler writes no path today).
+fn no_local_path(wasm: [u8], named: [str], file: str) fails { base.Oops } {
+    for path in named {
+        if holds(wasm, std.bytes.of_str(path)) {
+            fail base.oops("$file names $path…: a Wasm holds no path of the machine that built it")
+        }
+    }
+}
+
+/// The wasm-opt a release goes through: `WASM_OPT`'s, else the one
+/// worker-build keeps for this machine. Another version is refused, as its
+/// output is another build's.
+priv fn wasm_opt() -> str needs { task.All } fails { base.Oops } {
+    let bin = os.env(WASM_OPT_VAR) ?? kept_wasm_opt()?
+    let out = sh.output(proc.Command.new(bin).arg("--version")) catch { e => fail base.within(e, "no wasm-opt at $bin ($WASM_OPT_VAR names one; worker-build $WORKER_BUILD_VERSION fetches it for the Rust cell)") }
+    let version = base.trim(sh.text(out.stdout)).clone()
+    if !out.status.success() || !is_wasm_opt(version) {
+        fail base.oops("$bin is ${base.quoted(version)}: a release of the Blood cell takes wasm-opt version $WASM_OPT_VERSION")
+    }
+    bin
+}
+
+/// Whether `wasm-opt --version`'s answer is the pinned one's.
+fn is_wasm_opt(said: str) -> bool {
+    let words = base.words(said)
+    words.len() >= 3 && words[0] == "wasm-opt" && words[1] == "version" && words[2] == WASM_OPT_VERSION
+}
+
+/// Where worker-build keeps its wasm-opt (its `Cache` and `binary` of
+/// 0.8.5): the user's cache folder, by processor and system.
+priv fn kept_wasm_opt() -> str needs { task.All } fails { base.Oops } {
+    let home = os.env("HOME") ?? fail base.oops("HOME is not set: $WASM_OPT_VAR names a wasm-opt")
+    let (cache, system_) = if std.os.linux() {
+        (os.env("XDG_CACHE_HOME") ?? paths.join(home, ".cache"), "linux")
+    } else {
+        (paths.join(home, "Library/Caches"), "macos")
+    }
+    let arch = match system.arch() {
+        "aarch64" => if system_ == "linux" { "aarch64" } else { "arm64" },
+        other => other,
+    }
+    paths.join(cache, "worker-build/wasm-opt-$arch-$system_-$WASM_OPT_VERSION/bin/wasm-opt")
+}
+
+/// The release's files as they are now, in the packages the cell and this
+/// program are built with: templates_build, which the Rust runs as
+/// crates/templates' build script. This program holds the files it was built
+/// with, and writes those into `assets`: when they have moved since, it
+/// stops here, and the next run, built from them, holds the new ones.
+priv fn release_files_written(blood: str) needs { task.All } fails { base.Oops } {
+    // the pages are bundled with package.json's esbuild, in node_modules: put
+    // there when it isn't (templates_build holds the one there to its pin)
+    if !files.exists(paths.join(fragment.devstack.repo_root(), "node_modules/esbuild")) {
+        let _ = fragment.devstack.Tools.locate()?
+    }
+    fragment.xtask.run(proc.Command.new("blood").args(["run", "templates_build", "--", ".."]).current_dir(blood))?
+    let at = paths.join(blood, "templates/index.blood")
+    let index = sh.read_text(at)?
+    if !holds_these_files(index) {
+        fail base.oops("a file the release serves has changed since this program was built (templates_build wrote $at anew): build it again, from those, and run it again")
+    }
+}
+
+/// Whether `index`, templates_build's, is of the very files this program
+/// holds: each of them, at its path, and no other.
+fn holds_these_files(index: str) -> bool {
+    let ours = "File { path: "
+    let count = 0u64
+    for f in indexed_files() {
+        if !index.contains("$ours${base.quoted(f.path)}, sha256: ${base.quoted(f.sha256)}, size: ${f.size} }") { return false }
+        count += 1
+    }
+    index.split(ours).len() == count + 1
+}
+
+/// Every `File` the index names, one after another.
+priv fn indexed_files() -> Vec<fragment.templates.File> {
+    let all: Vec<fragment.templates.File> = []
+    for t in fragment.templates.ALL { all.append_cloned(t.files) }
+    all.append_cloned(fragment.templates.BROWSER.to_vec())
+    all.append_cloned(fragment.templates.SHELL.to_vec())
+    all.append_cloned([fragment.templates.SKILL_MD, fragment.templates.GUIDE_MD, fragment.templates.EXPORT_README, fragment.templates.TOOLS_INDEX])
+    all
+}

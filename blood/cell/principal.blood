@@ -1,0 +1,1057 @@
+/// The `Principal` cell: one Durable Object per identity (an npub), holding
+/// the index of the fragments it belongs to (what `GET /api/fragments`
+/// lists). The fragments are the authority; each delivers its changes here
+/// from an outbox, versioned so a late delivery never undoes a newer one.
+/// A fragment's row in its owner's list also carries its sharing (who may
+/// open it, its members and guests, the invites waiting), sent with each
+/// change to them (the access view, share.rs, asks a fragment for who
+/// they are only when they count someone else), and
+/// every row its agents (a chat's lead first), sent with each change to
+/// them; a chat's row shows its newest message from this person's search
+/// (below). So the platform's page reads this one cell and wakes no
+/// fragment. Which keys an identity holds is the registry's (registry.rs).
+///
+/// Six things here are the person's own, not a fragment's:
+///
+/// - **Archived**, **on their dock** and **pinned**, flags on their row
+///   (`PUT /api/fragments/{name}/archived`, `…/dock`, `…/pinned`): their
+///   view of the fragment, which no fragment's change touches. Each goes
+///   when they leave the fragment, or it is made again (not archived, on
+///   the dock, not pinned).
+/// - **The microphone** (`PUT /api/fragments/{name}/microphone`): their yes
+///   to its page using it, asked once by the shell (FIN-615, PR 11), on its
+///   row, gone as a pin goes; for a chat of the release's chat template
+///   (its face says so), their one yes for every such chat (`person_own`).
+///   A row's list says which is lent (`microphone`), derived, never kept.
+/// - **Seen** (`PUT /api/fragments/{name}/seen`): the place in a chat's
+///   search entries (below) up to which they have seen its messages, so
+///   its row counts the rest as `unread` (at most
+///   `limits::LISTED_UNREAD_MAX`). A chat they never marked counts every
+///   entry it holds. Kept beside the row, never on it (a table of its own,
+///   which an older list gains as it starts: docs/technical-debt-ledger.md,
+///   "Objects made before versioned schemas"), and gone when they leave the
+///   fragment, or it is made again; leaving a release chat instead puts it
+///   at the last message they received there, so a rejoin counts only what
+///   follows. An entry names no author, so a message of their own sent from
+///   elsewhere counts too.
+/// - **Search** (docs/cloudflare-v1.md, decision 9 and lesson 12): the text
+///   of the messages delivered to them, which each fragment sends
+///   from an outbox of its own (search.rs), in FTS5. An entry is keyed by its
+///   fragment and its place in that fragment's log (`n`), so a delivery sent
+///   twice, or late, adds nothing twice. Entries are fenced by the row: a
+///   delivery is taken only while the row names a role, at the incarnation
+///   it was sent from, and only the messages of the channels the row names
+///   as searched. Leaving keeps only messages received on the release
+///   chat's current grant or an earlier one. A new incarnation drops them
+///   all. Only the current grant contributes to preview and unread. At most
+///   `SEARCH_ENTRIES_PER_FRAGMENT_MAX` a fragment and `SEARCH_ENTRIES_MAX` in
+///   all are kept, the oldest going first. A chat's newest entry is its
+///   row's `preview` (and `previewAt`, when it was said); a chat with none here (no message every member may
+///   read, or its entries gone past the total) shows none.
+/// - **Watching** (`GET /api/fragments/watch`; Paul on p5, 2026-10-05: an
+///   app his agent made did not show in his sidebar until he reloaded):
+///   the person's open shells, and any CLI, hold a socket here, hibernated
+///   (the router decided whose list it is). Each change this list applies
+///   (a row's, newer than the one it holds: a fragment made, shared with
+///   them, changed, left or deleted; their archiving or their dock; or a chat's message
+///   new here, its preview) is told to every
+///   one as `{type: "changed"}`, naming nothing: each page reads the list
+///   again with its own credential, so a socket that outlives its session
+///   learns only that something changed. A socket closed or lost misses
+///   nothing a page needs: it reads the list again as it reconnects. At
+///   most `LIST_WATCHERS_MAX` at once; nothing is read from them.
+///
+///   Each owner of what they are told (FIN-458, `GET /api/notices`) tells
+///   the same sockets when its notices change (`calls::Changed`),
+///   so a page reads them again with the list: their computer, and the
+///   registry for the invites waiting on their emails (one made, renewed,
+///   answered or taken back). One frame for all, naming nothing.
+/// - **Their export** (docs/api.md, Export; export.rs): everything that is
+///   theirs as one archive in R2, built here on this cell's alarm, which is
+///   its only use, its place kept in its tables (`exports`, `export_tail`,
+///   `export_parts`, `export_blobs`) between slices.
+///
+/// **Wiped** (docs/api.md, Operators): a wipe of its person (or of the
+/// person who owns its agent) closes its sockets and empties it in one
+/// step, leaving one row that says so (`wiped`). From then it takes
+/// nothing and lists nothing: a change still on its way from a fragment's
+/// outbox is taken (so the outbox forgets it) and kept nowhere, so nothing
+/// of a wiped person's list comes back. An identity is never made again.
+///
+/// **Its calls** are `calls`' types, each a POST of its body to its route,
+/// and a page's socket (`watch`). Only platform code calls a list: the
+/// router hands it no request of a client's.
+namespace fragment.cell.principal
+
+/// The rows one `WipeView` page lists.
+pub const WIPE_VIEW_PAGE: i64 = 200
+
+/// A page's socket's route (`watch`): the one call that is no request and answer.
+pub const WATCH: str = "/watch"
+/// The tag of the sockets that watch this list.
+pub const WATCH_TAG: str = "watch"
+/// A watching socket's first frame, as it opens.
+pub const HELLO: str = r#"{"type":"hello"}"#
+/// What a watching socket is told of a change: no more.
+pub const CHANGED: str = r#"{"type":"changed"}"#
+
+/// The columns `List` and a search read of a row, its listed records
+/// (`listed`), a chat's newest search
+/// entry (`said`, and when: `said_at`), read by its place in its fragment's log, and its entries
+/// after the place its person last saw (`unread`), counted up to the one
+/// bound number (`limits::LISTED_UNREAD_MAX`, `listed_binds`). Its
+/// readers order it, and a search narrows it to the rows it names.
+/// Each is a seek, however much a chat's retained words hold: the current
+/// grant's entries come after every older grant's in the log (`n`), so a
+/// chat's newest entry is its preview or it has none, and leaving moves
+/// `seen` past what was received (`index`, `take_departure`), so a count
+/// after a rejoin starts past the retained ones.
+pub const LISTED: str = "SELECT fragment AS name, role, sharing, face, archived, dock, pinned,
+  CASE WHEN json_extract(face, '$.chatRelease') THEN COALESCE((SELECT value FROM person_own WHERE name = 'microphone-chats'), 0) ELSE microphone END AS microphone,
+  (SELECT records FROM listed l WHERE l.fragment = m.fragment) AS listed,
+  CASE WHEN json_extract(face, '$.kind') = 'chat'
+    THEN (SELECT text FROM search_entries e WHERE e.fragment = m.fragment AND e.n = (SELECT MAX(n) FROM search_entries x WHERE x.fragment = m.fragment)
+      AND (e.chat_grant IS NULL OR e.chat_grant = m.chat_grant)) END AS said,
+  CASE WHEN json_extract(face, '$.kind') = 'chat'
+    THEN (SELECT at FROM search_entries e WHERE e.fragment = m.fragment AND e.n = (SELECT MAX(n) FROM search_entries x WHERE x.fragment = m.fragment)
+      AND (e.chat_grant IS NULL OR e.chat_grant = m.chat_grant)) END AS said_at,
+  CASE WHEN json_extract(face, '$.kind') = 'chat'
+    THEN (SELECT COUNT(*) FROM (SELECT 1 FROM search_entries e WHERE e.fragment = m.fragment
+      AND (e.chat_grant IS NULL OR e.chat_grant = m.chat_grant)
+      AND e.n > COALESCE((SELECT n FROM seen s WHERE s.fragment = m.fragment), 0) LIMIT ?)) ELSE 0 END AS unread
+  FROM memberships m WHERE role IS NOT NULL"
+
+// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
+pub struct PrincipalCell {
+    pub state: worker.State,
+    /// The state as the runtime handed it (a synchronous transaction's).
+    pub raw: worker.JsValue,
+    pub env: worker.Env,
+    /// Its person was wiped (`wiped`'s row, read as it starts): it takes
+    /// nothing more.
+    pub wiped: worker.RefCell<bool>,
+    /// The fleet has test levers (`FRAGMENT_TEST_SECRET`): `ListLever` and
+    /// `ExportLever` answer.
+    pub test_hooks: bool,
+    /// Its schema as it started (schema.rs): ready, or refused.
+    pub schema: fragment.cell.schema.Schema,
+}
+
+/// A `memberships` row as `List` reads it.
+@derive(std.Json, shape.Serde)
+pub struct Listed {
+    pub name: str,
+    pub role: fragment.proto.Role,
+    pub sharing: Option<str>,
+    pub face: Option<str>,
+    pub archived: i64,
+    pub microphone: i64,
+    pub dock: i64,
+    pub pinned: i64,
+    pub listed: Option<str>,
+    pub said: Option<str>,
+    pub said_at: Option<i64>,
+    pub unread: i64,
+}
+
+/// Its column on a row.
+pub fn fragment.cell.principal.calls.Own.column(move me: fragment.cell.principal.calls.Own) -> str {
+    match me {
+        .Archived => "archived",
+        .Dock => "dock",
+        .Pinned => "pinned",
+        .Microphone => "microphone",
+    }
+}
+
+/// A search's hit: a matching entry's place, and its snippet.
+@derive(std.Json, shape.Serde)
+pub struct Hit {
+    pub id: i64,
+    pub fragment: str,
+    pub retained: i64,
+    pub channel: str,
+    pub seq: i64,
+    pub at: i64,
+    pub snippet: Option<str>,
+    pub same_fragment: i64,
+}
+
+pub fn PrincipalCell.new(state: worker.State, env: worker.Env) -> PrincipalCell needs { worker.Host } {
+    let raw = state.raw()
+    let sql = state.storage().sql()
+    let schema = fragment.cell.schema.Schema.start(raw, sql.clone(), fragment.core.migrate.PRINCIPAL, "${state.id()}")
+    let wiped = schema.wiped(sql)
+    let test_hooks = fragment.cell.config.Config.from_env(env).test_hooks
+    PrincipalCell { state, raw, env, wiped: worker.RefCell.new(wiped), test_hooks, schema }
+}
+
+pub fn PrincipalCell.fetch(me: PrincipalCell, req: worker.Request) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    if fragment.cell.routed.refused(req, fragment.cell.config.Config.from_env(me.env).deploy_id)? is .Some(refused) {
+        return refused
+    }
+    if fragment.cell.routed.probed(req, me.schema)? is .Some(probed) {
+        return probed
+    }
+    match (try me.route(req)) {
+        .Ok(r) => r,
+        .Err(e) => e.response()?,
+    }
+}
+
+// its person's export, built a slice at a time (export.rs)
+pub fn PrincipalCell.alarm(me: PrincipalCell) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    if me.schema.refused_alarm(me.state, .None)? {
+        return worker.Response.ok("ok")?
+    }
+    me.export_alarm()
+    worker.Response.ok("ok")?
+}
+
+// A watching socket says nothing the list reads.
+pub fn PrincipalCell.websocket_message(me: PrincipalCell, _ws: worker.WebSocket, _message: worker.WebSocketIncomingMessage) needs { worker.Host } fails { base.Oops } {
+
+}
+
+pub fn PrincipalCell.websocket_close(me: PrincipalCell, ws: worker.WebSocket, code: u64, move reason: str, _clean: bool) needs { worker.Host } fails { base.Oops } {
+    let code = if code == 1005 || code == 1006 { 1000 } else { code.to_u16() }
+    let _ = try ws.close(.Some(code), .Some(reason))
+
+}
+
+pub fn PrincipalCell.websocket_error(me: PrincipalCell, _ws: worker.WebSocket, _error: base.Oops) needs { worker.Host } fails { base.Oops } {
+
+}
+
+pub fn PrincipalCell.sql(me: PrincipalCell) -> worker.SqlStorage needs { worker.Host } {
+    me.state.storage().sql()
+}
+
+pub fn PrincipalCell.rows(me: PrincipalCell, q: str, move binds: Vec<worker.SqlStorageValue>) -> Vec<std.json.Value> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cursor = me.sql().exec(q, binds) catch { e => fail e.cell() }
+    cursor.to_array<std.json.Value>() catch { e => fail e.cell() }
+}
+
+pub fn PrincipalCell.typed<T: shape.Serde>(me: PrincipalCell, q: str, move binds: Vec<worker.SqlStorageValue>) -> Vec<T> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cursor = me.sql().exec(q, binds) catch { e => fail e.cell() }
+    cursor.to_array<T>() catch { e => fail e.cell() }
+}
+
+pub fn PrincipalCell.count(me: PrincipalCell, q: str, move binds: Vec<worker.SqlStorageValue>) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows(q, binds)?
+    let n = (rows.get_view(0).and_then({ move r => js.at(r, "n").as_i64() }) ?? fail fragment.cell.error.CellError.host("a count answered no number: $q"))
+    assert n >= 0 // a count is never negative
+    n
+}
+
+pub fn PrincipalCell.route(me: PrincipalCell, req: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let path = req.path()
+    if path == WATCH {
+        if me.wiped.get() {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "this list's person was wiped: it has no socket")
+        }
+        me.schema.ready()?
+        return me.watch(req)?
+    }
+    let body = req.bytes() catch { e => fail e.cell() }
+    if me.test_hooks && (path == fragment.cell.principal.calls.ListLever.PATH || path == fragment.cell.principal.calls.ExportLever.PATH) {
+        return me.levers(path, body)?
+    }
+    // a wipe ends a list that refuses its schema too, and a wiped
+    // list answers as one, refused or not (schema.rs)
+    match path {
+        at if at == fragment.cell.principal.calls.WipeView.PATH => return fragment.cell.routed.reply(me.wipe_view(fragment.cell.routed.decode<fragment.cell.principal.calls.WipeView>(fragment.cell.principal.calls.WipeView.PATH, body)?)?)?,
+        at if at == fragment.cell.principal.calls.WipeEnd.PATH => return fragment.cell.routed.reply(me.wipe_end()?)?,
+        // its export's objects first: the step that ends it awaits nothing
+        at if at == fragment.cell.principal.calls.WipeExports.PATH => return fragment.cell.routed.reply(me.wipe_exports(fragment.cell.routed.decode<fragment.cell.principal.calls.WipeExports>(fragment.cell.principal.calls.WipeExports.PATH, body)?)?)?,
+        _ => {}
+    }
+    if me.wiped.get() {
+        return me.wiped_answer(path)?
+    }
+    me.schema.ready()?
+    match path {
+        at if at == fragment.cell.principal.calls.IndexChange.PATH => {
+            let applied = me.index(fragment.cell.routed.decode<fragment.cell.principal.calls.IndexChange>(fragment.cell.principal.calls.IndexChange.PATH, body)?)?
+            if applied {
+                me.tell()
+            }
+            fragment.cell.routed.reply(fragment.cell.error.Nothing {})?
+        }
+        at if at == fragment.cell.principal.calls.List.PATH => {
+            let list: fragment.cell.principal.calls.List = fragment.cell.routed.decode<fragment.cell.principal.calls.List>(fragment.cell.principal.calls.List.PATH, body)?
+            let rows: Vec<Listed> = me.typed("$LISTED ORDER BY fragment", listed_binds())?
+            let cfg = fragment.cell.config.Config.from_env(me.env)
+            let fragments = rows.map({ r => listed(cfg.shareable, r)? })
+            let kind = if list.agent { fragment.proto.IdentityKind.Agent } else { fragment.proto.IdentityKind.Person }
+            fragment.cell.routed.reply(fragment.proto.FragmentList { fragments, limits: .Some(cfg.uploads_for(kind)) })?
+        }
+        at if at == fragment.cell.principal.calls.SetOwn.PATH => {
+            me.set_own(fragment.cell.routed.decode<fragment.cell.principal.calls.SetOwn>(fragment.cell.principal.calls.SetOwn.PATH, body)?)?
+            me.tell()
+            fragment.cell.routed.reply(fragment.cell.error.Nothing {})?
+        }
+        at if at == fragment.cell.principal.calls.MarkSeen.PATH => {
+            let (seen, moved) = me.mark_seen(fragment.cell.routed.decode<fragment.cell.principal.calls.MarkSeen>(fragment.cell.principal.calls.MarkSeen.PATH, body)?)?
+            if moved {
+                me.tell()
+            }
+            fragment.cell.routed.reply(seen)?
+        }
+        at if at == fragment.cell.principal.calls.SearchBatch.PATH => fragment.cell.routed.reply(me.take_entries(fragment.cell.routed.decode<fragment.cell.principal.calls.SearchBatch>(fragment.cell.principal.calls.SearchBatch.PATH, body)?)?)?,
+        at if at == fragment.cell.principal.calls.Search.PATH => fragment.cell.routed.reply(me.search(fragment.cell.routed.decode<fragment.cell.principal.calls.Search>(fragment.cell.principal.calls.Search.PATH, body)?)?)?,
+        at if at == fragment.cell.principal.calls.PrivateMessages.PATH => fragment.cell.routed.reply(me.private_messages(fragment.cell.routed.decode<fragment.cell.principal.calls.PrivateMessages>(fragment.cell.principal.calls.PrivateMessages.PATH, body)?)?)?,
+        // their export (export.rs): the router's, for the signer
+        at if at == fragment.cell.principal.calls.ExportStart.PATH => fragment.cell.routed.reply(me.start_export(fragment.cell.routed.decode<fragment.cell.principal.calls.ExportStart>(fragment.cell.principal.calls.ExportStart.PATH, body)?.person)?)?,
+        at if at == fragment.cell.principal.calls.ExportNow.PATH => fragment.cell.routed.reply(me.export_now()?)?,
+        at if at == fragment.cell.principal.calls.ExportDownload.PATH => me.download(fragment.cell.routed.decode<fragment.cell.principal.calls.ExportDownload>(fragment.cell.principal.calls.ExportDownload.PATH, body)?)?,
+        // something of theirs the list does not hold changed: their pages read again
+        at if at == fragment.cell.principal.calls.Changed.PATH => {
+            fragment.cell.routed.decode<fragment.cell.principal.calls.Changed>(fragment.cell.principal.calls.Changed.PATH, body)?
+            me.tell()
+            fragment.cell.routed.reply(fragment.cell.error.Nothing {})?
+        }
+        at if at == fragment.cell.principal.calls.NoticeAcks.PATH => {
+            fragment.cell.routed.decode<fragment.cell.principal.calls.NoticeAcks>(fragment.cell.principal.calls.NoticeAcks.PATH, body)?
+            fragment.cell.routed.reply(me.notice_acks()?)?
+        }
+        at if at == fragment.cell.principal.calls.MarkNoticesReadCall.PATH => {
+            let changed = me.mark_notices_read(fragment.cell.routed.decode<fragment.cell.principal.calls.MarkNoticesReadCall>(fragment.cell.principal.calls.MarkNoticesReadCall.PATH, body)?)?
+            if changed {
+                me.tell()
+            }
+            fragment.cell.routed.reply(fragment.cell.error.Nothing {})?
+        }
+        at if at == fragment.cell.principal.calls.DismissNoticeCall.PATH => {
+            let changed = me.dismiss_notice(fragment.cell.routed.decode<fragment.cell.principal.calls.DismissNoticeCall>(fragment.cell.principal.calls.DismissNoticeCall.PATH, body)?)?
+            if changed {
+                me.tell()
+            }
+            fragment.cell.routed.reply(fragment.cell.error.Nothing {})?
+        }
+        at if at == fragment.cell.principal.calls.ForgetNoticeAcksCall.PATH => {
+            me.forget_notice_acks(fragment.cell.routed.decode<fragment.cell.principal.calls.ForgetNoticeAcksCall>(fragment.cell.principal.calls.ForgetNoticeAcksCall.PATH, body)?)?
+            fragment.cell.routed.reply(fragment.cell.error.Nothing {})?
+        }
+        p => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $p"),
+    }
+}
+
+/// The levers (`ListLever`, `ExportLever`), on fleets with them only.
+/// Its schema's view answers on a list that refuses it.
+pub fn PrincipalCell.levers(me: PrincipalCell, path: str, body: [u8]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert me.test_hooks // a list's levers answer on fleets with them only
+    if path == fragment.cell.principal.calls.ListLever.PATH {
+        let lever = fragment.cell.routed.decode<fragment.cell.principal.calls.ListLever>(fragment.cell.principal.calls.ListLever.PATH, body)?
+        if lever.op == "schema" {
+            return fragment.cell.routed.reply(fragment.cell.schema.view(me.sql(), fragment.core.migrate.PRINCIPAL)?)?
+        }
+        if !me.wiped.get() {
+            me.schema.ready()?
+        }
+        return fragment.cell.routed.reply(me.test_lever(lever.op)?)?
+    }
+    if !me.wiped.get() {
+        me.schema.ready()?
+    }
+    fragment.cell.routed.reply(me.export_lever(fragment.cell.routed.decode<fragment.cell.principal.calls.ExportLever>(fragment.cell.principal.calls.ExportLever.PATH, body)?)?)?
+}
+
+/// `test_lever`'s: the columns its rows have.
+priv fn columns(sql: worker.SqlStorage) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cursor = sql.exec("PRAGMA table_info(memberships)", []) catch { e => fail e.cell() }
+    let cols: Vec<std.json.Value> = cursor.to_array<std.json.Value>() catch { e => fail e.cell() }
+    seq.filter_map(cols, { c => js.at(c, "name").as_str().map({ move x => x }) })
+}
+
+/// A list lever (`POST /api/test/list {identity, op}`) but its
+/// schema's view: `before-searched` makes it a list from before schema
+/// versions and before its rows named the channels searched (#186),
+/// whose table never gained the column (the lists on p5, 2026-10-08:
+/// every newer change to one is refused, 500), as this start goes on;
+/// the next refuses it, a reset required (schema.rs). Answers its columns.
+pub fn PrincipalCell.test_lever(me: PrincipalCell, op: str) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let sql = me.sql()
+    match op {
+        "before-searched" => {
+            if columns(sql)?.any({ c => c == "searched" }) {
+                sql.exec("DROP TABLE IF EXISTS _schema; ALTER TABLE memberships DROP COLUMN searched", []) catch { e => fail e.cell() }
+            }
+            let now = columns(sql)?
+            assert !now.any({ c => c == "searched" }) // the list is one from before the column
+            js.obj([("columns", shape.of(now))])
+        }
+        other => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no list lever $other"),
+    }
+}
+
+/// What a wiped list answers: a change taken and kept nowhere, an empty
+/// list, a search that finds nothing, and no archiving, dock or seen.
+pub fn PrincipalCell.wiped_answer(me: PrincipalCell, path: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert me.wiped.get() // only a wiped list answers so
+    match path {
+        at if at == fragment.cell.principal.calls.IndexChange.PATH => fragment.cell.routed.reply(fragment.cell.error.Nothing {})?,
+        at if at == fragment.cell.principal.calls.List.PATH => fragment.cell.routed.reply(fragment.proto.FragmentList { fragments: [], limits: .None })?,
+        at if at == fragment.cell.principal.calls.SearchBatch.PATH => fragment.cell.routed.reply(fragment.cell.principal.calls.SearchApplied { member: false, applied: 0 })?,
+        at if at == fragment.cell.principal.calls.Search.PATH => fragment.cell.routed.reply(fragment.proto.SearchAnswer { fragments: [], messages: [] })?,
+        at if at == fragment.cell.principal.calls.PrivateMessages.PATH => fragment.cell.routed.reply(Vec<std.json.Value>.new())?,
+        at if at == fragment.cell.principal.calls.NoticeAcks.PATH => fragment.cell.routed.reply(Vec<fragment.core.notice.NoticeAck>.new())?,
+        p => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $p: this list's person was wiped"),
+    }
+}
+
+/// A wipe's read (wipe.rs): its rows a page at a time.
+pub fn PrincipalCell.wipe_view(me: PrincipalCell, view: fragment.cell.principal.calls.WipeView) -> fragment.cell.principal.calls.WipePage needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows: Vec<fragment.cell.principal.calls.WipeRow> = me.typed(
+        "SELECT fragment, role FROM memberships WHERE fragment > ? ORDER BY fragment LIMIT ?",
+        [(view.after ?? std.Default.default()).bound(), .Integer(WIPE_VIEW_PAGE + 1)],
+    )?
+    let more = rows.len().to_i64() > WIPE_VIEW_PAGE
+    let rows: Vec<fragment.cell.principal.calls.WipeRow> = seq.first_of(rows, WIPE_VIEW_PAGE.to_u64())
+    fragment.cell.principal.calls.WipePage { rows, more }
+}
+
+/// A wipe's end (wipe.rs): its sockets closed and every table dropped
+/// and made again empty, with the row that says it was wiped, in one
+/// step (no await).
+pub fn PrincipalCell.wipe_end(me: PrincipalCell) -> fragment.cell.principal.calls.WipeEnded needs { worker.Host } fails { fragment.cell.error.CellError } {
+    for ws in me.state.get_websockets() {
+        let _ = try ws.close(.Some(4003), .Some("this person was wiped"))
+    }
+    let rows = me.count("SELECT COUNT(*) AS n FROM memberships", [])?
+    // one step, no await: emptied and marked, or neither
+    let sql = me.sql()
+    fragment.cell.schema.remake(sql.clone(), fragment.core.migrate.PRINCIPAL)?
+    if !me.wiped.get() {
+        sql.exec("INSERT INTO wiped (at) VALUES (?)", [.Integer(fragment.cell.js.now_ms())]) catch { e => fail e.cell() }
+    }
+    me.wiped.set(true)
+    assert me.count("SELECT COUNT(*) AS n FROM memberships", [])? == 0 // a wiped list holds no row
+    assert me.count("SELECT COUNT(*) AS n FROM wiped", [])? == 1 // a wiped list says so once
+    fragment.cell.principal.calls.WipeEnded { rows: rows.to_u64() }
+}
+
+/// A socket that watches this list (the router decided whose it is):
+/// hibernated, told of each change (`tell`), at most
+/// `LIST_WATCHERS_MAX` at once.
+pub fn PrincipalCell.watch(me: PrincipalCell, req: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !((req.headers().get("upgrade") catch { e => fail e.cell() }) is .Some(u) && std.text.eq_ignore_ascii_case(u, "websocket")) {
+        fail fragment.cell.error.CellError.invalid("a list is watched over a WebSocket; send Upgrade: websocket")
+    }
+    let open = me.state.get_websockets_with_tag(WATCH_TAG).len()
+    if open >= fragment.proto.limits.LIST_WATCHERS_MAX {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "$open pages watch this list, the most it tells; close one")
+    }
+    let pair = worker.WebSocketPair.new() catch { e => fail e.cell() }
+    me.state.accept_websocket_with_tags(pair.server, [WATCH_TAG]) catch { e => fail e.cell() }
+    pair.server.send_with_str(HELLO) catch { e => fail e.cell() }
+    worker.Response.from_websocket(pair.client) catch { e => fail e.cell() }
+}
+
+/// Tells every watching socket that the list changed. One that fails
+/// (closing as it is told) is its page's to reconnect, which reads the
+/// list again then.
+pub fn PrincipalCell.tell(me: PrincipalCell) needs { worker.Host } {
+    let watching = me.state.get_websockets_with_tag(WATCH_TAG)
+    assert watching.len() <= fragment.proto.limits.LIST_WATCHERS_MAX // a list holds at most its watchers
+    for ws in watching {
+        let _ = try ws.send_with_str(CHANGED)
+    }
+}
+
+pub fn PrincipalCell.notice_acks(me: PrincipalCell) -> Vec<fragment.core.notice.NoticeAck> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.typed("SELECT id, read_at, dismissed_at FROM notice_acks", [])?
+}
+
+pub fn PrincipalCell.prune_notice_acks(me: PrincipalCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // Bound dismissed and read-only rows independently so historical
+    // dismissals can never starve newly read notices.
+    let max = worker.SqlStorageValue.Integer(fragment.core.notice.NOTICE_ACKS_MAX.to_i64())
+    me.rows(
+        "DELETE FROM notice_acks
+         WHERE dismissed_at IS NOT NULL
+           AND id NOT IN (
+             SELECT id FROM notice_acks
+             WHERE dismissed_at IS NOT NULL
+             ORDER BY dismissed_at DESC, id DESC
+             LIMIT ?
+           )",
+        [max.clone()],
+    )?
+    let _ = me.rows(
+        "DELETE FROM notice_acks
+         WHERE dismissed_at IS NULL
+           AND id NOT IN (
+             SELECT id FROM notice_acks
+             WHERE dismissed_at IS NULL
+             ORDER BY COALESCE(read_at, 0) DESC, id DESC
+             LIMIT ?
+           )",
+        [max],
+    )?
+
+}
+
+pub fn PrincipalCell.forget_notice_acks(me: PrincipalCell, call: fragment.cell.principal.calls.ForgetNoticeAcksCall) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let max = fragment.core.notice.NOTICE_ACKS_MAX * 2
+    if call.stale.len() > max {
+        fail fragment.cell.error.CellError.invalid("at most $max stale notice acks to forget at once")
+    }
+    for ack in call.stale {
+        if fragment.core.notice.valid_notice_id(ack.id) {
+            // Guard with both `dismissed_at IS NULL` and observed `read_at`
+            // so a concurrent dismissal or newer mark-read can never be erased.
+            me.rows(
+                "DELETE FROM notice_acks WHERE id = ? AND dismissed_at IS NULL AND read_at = ?",
+                [ack.id.bound(), .Integer(ack.read_at)],
+            )?
+        }
+    }
+
+}
+
+pub fn PrincipalCell.mark_notices_read(me: PrincipalCell, call: fragment.cell.principal.calls.MarkNoticesReadCall) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if call.ids.len() > fragment.core.notice.NOTICE_READ_BATCH_MAX {
+        fail fragment.cell.error.CellError.invalid("at most ${fragment.core.notice.NOTICE_READ_BATCH_MAX} notice ids at once")
+    }
+    for id in call.ids {
+        if !fragment.core.notice.valid_notice_id(id) {
+            fail fragment.cell.error.CellError.invalid("invalid notice id ${base.quoted(id)}")
+        }
+    }
+    if call.ids.is_empty() {
+        return false
+    }
+    let now = fragment.cell.js.now_ms()
+    let any = false
+    for id in call.ids {
+        let rows = me.rows(
+            "INSERT INTO notice_acks (id, read_at, dismissed_at) VALUES (?, ?, NULL)
+             ON CONFLICT (id) DO UPDATE SET read_at = excluded.read_at
+             WHERE notice_acks.read_at IS NULL OR notice_acks.read_at < excluded.read_at
+             RETURNING id",
+            [id.bound(), .Integer(now)],
+        )?
+        if !rows.is_empty() {
+            any = true
+        }
+    }
+    if any {
+        me.prune_notice_acks()?
+    }
+    any
+}
+
+pub fn PrincipalCell.dismiss_notice(me: PrincipalCell, call: fragment.cell.principal.calls.DismissNoticeCall) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.notice.valid_notice_id(call.id) {
+        fail fragment.cell.error.CellError.invalid("invalid notice id ${base.quoted(call.id)}")
+    }
+    let now = fragment.cell.js.now_ms()
+    // a dismissal moves on: one notice back as news under its old id
+    // (the hour's spending, FIN-1245) is put away by the newer, which a
+    // first one's time would not (`notice::finalize`, `FreshSince`)
+    let rows = me.rows(
+        "INSERT INTO notice_acks (id, read_at, dismissed_at) VALUES (?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET
+           read_at = MAX(COALESCE(notice_acks.read_at, excluded.read_at), excluded.read_at),
+           dismissed_at = excluded.dismissed_at
+         WHERE notice_acks.dismissed_at IS NULL OR notice_acks.dismissed_at < excluded.dismissed_at RETURNING id",
+        [call.id.bound(), .Integer(now), .Integer(now)],
+    )?
+    if !rows.is_empty() {
+        me.prune_notice_acks()?
+        return true
+    }
+    false
+}
+
+/// Applies a fragment's change to its row, when it is newer than the
+/// row's. A change that removes the person, or comes from a new
+/// incarnation, resets personal settings. Only received release chat
+/// messages survive a removal. No entries survive a new incarnation.
+pub fn PrincipalCell.index(me: PrincipalCell, c: fragment.cell.principal.calls.IndexChange) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if (c.searched is .Some(s) && (s.len() > fragment.proto.limits.CHANNELS_MAX || !s.all({ ch => fragment.proto.valid_channel_name(ch) }))) {
+        fail fragment.cell.error.CellError.invalid("${c.fragment}'s searched channels are more than a fragment declares, or not channels' names")
+    }
+    if (c.face is .Some(f) && (f.agents.len() > fragment.proto.limits.LISTED_AGENTS_MAX || !f.agents.all({ a => fragment.core.npub.is_identity(a) }))) {
+        fail fragment.cell.error.CellError.invalid("${c.fragment}'s agents are more than a row names, or not identities")
+    }
+    if c.listed.len() > fragment.proto.limits.LISTED_POSTERS_MAX || !c.listed.all(fragment.core.listed.valid) {
+        fail fragment.cell.error.CellError.invalid("${c.fragment}'s listed records are more than a row carries, or not ones a fragment sends")
+    }
+    // only a row a role names carries what its fragment's people do
+    if c.role.is_none() && !c.listed.is_empty() {
+        fail fragment.cell.error.CellError.invalid("${c.fragment}'s change removes this person and carries listed records")
+    }
+    if c.departure is .Some(page) {
+        if page.grant <= 0 || (c.chat_grant is .Some(g) && g <= page.grant) || page.entries.any({ e => e.channel != "chat" }) {
+            fail fragment.cell.error.CellError.invalid("invalid closed chat grant")
+        }
+        PrincipalCell.validate_entries(c.fragment, page.entries)?
+    }
+    let stored = me.rows("SELECT incarnation, version, chat_grant FROM memberships WHERE fragment = ?", [c.fragment.bound()])?
+    let (newer, reborn) = match stored.get_view(0) {
+        .None => (true, false),
+        .Some(r) => {
+            let (inc, ver) = ((js.at(r, "incarnation").as_i64() ?? 0), (js.at(r, "version").as_i64() ?? 0))
+            (c.incarnation > inc || (c.incarnation == inc && c.version > ver), c.incarnation != inc)
+        }
+    }
+    if !newer {
+        // Multiple pages (or a lost acknowledgment) reuse the same
+        // change. A superseded row must never put old words back.
+        if (stored.get_view(0) is .Some(r) && js.at(r, "incarnation").as_i64() == .Some(c.incarnation) && js.at(r, "version").as_i64() == .Some(c.version)) {
+            return me.take_departure(c)?
+        }
+        return false
+    }
+    let role = c.role.map_or(worker.SqlStorageValue.Null, { move r => r.as_str().bound() })
+    let sharing = match c.sharing {
+        .Some(s) => shape.text(s).bound(),
+        .None => worker.SqlStorageValue.Null,
+    }
+    let face = match c.face {
+        .Some(f) => shape.text(f).bound(),
+        .None => worker.SqlStorageValue.Null,
+    }
+    let searched = match c.searched {
+        .Some(s) => shape.text(s).bound(),
+        .None => worker.SqlStorageValue.Null,
+    }
+    // The index outbox can coalesce a leave and a rejoin into one change.
+    let previous = stored.get_view(0).and_then({ move r => js.at(r, "chat_grant").as_i64() })
+    let rejoined = previous.is_some() && c.chat_grant.is_some() && previous != c.chat_grant
+    let gone = c.role.is_none() || reborn || rejoined
+    // the face is the change's, as every column but the person's own
+    // (archiving, the dock, pins) is: a fragment sends its face on every row
+    // a role names once it has one (it is never taken back within a
+    // life), so a change without one is a life that has none yet, never
+    // the face of one before it; no change touches the person's own
+    // but the one that ends what they were about
+    me.rows(
+        "INSERT INTO memberships (fragment, role, incarnation, version, sharing, face, archived, dock, searched, chat_grant) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?)
+         ON CONFLICT (fragment) DO UPDATE SET role = excluded.role, incarnation = excluded.incarnation, version = excluded.version,
+           sharing = excluded.sharing, face = excluded.face, searched = excluded.searched, chat_grant = excluded.chat_grant,
+           archived = CASE WHEN ? THEN 0 ELSE memberships.archived END,
+           dock = CASE WHEN ? THEN 1 ELSE memberships.dock END,
+           pinned = CASE WHEN ? THEN 0 ELSE memberships.pinned END,
+           microphone = CASE WHEN ? THEN 0 ELSE memberships.microphone END",
+        [
+            c.fragment.bound(),
+            role,
+            .Integer(c.incarnation),
+            .Integer(c.version),
+            sharing,
+            face,
+            searched.clone(),
+            c.chat_grant.bound(),
+            .Integer(if gone { 1 } else { 0 }),
+            .Integer(if gone { 1 } else { 0 }),
+            .Integer(if gone { 1 } else { 0 }),
+            .Integer(if gone { 1 } else { 0 }),
+        ],
+    )?
+    // what its people are doing is the change's whole, as its face is:
+    // a row without any shows none
+    match c.listed.is_empty() {
+        true => me.rows("DELETE FROM listed WHERE fragment = ?", [c.fragment.bound()])?,
+        false => {
+            let records = shape.text(c.listed)
+            me.rows(
+                "INSERT INTO listed (fragment, records) VALUES (?, ?) ON CONFLICT (fragment) DO UPDATE SET records = excluded.records",
+                [c.fragment.bound(), records.bound()],
+            )?
+        }
+    }
+    if gone {
+        let keep_received = !reborn && (c.left || rejoined)
+        me.rows("DELETE FROM search_entries WHERE fragment = ? AND (chat_grant IS NULL OR ? = 0)", [c.fragment.bound(), .Integer(if keep_received { 1 } else { 0 })])?
+        me.rows("DELETE FROM seen WHERE fragment = ?", [c.fragment.bound()])?
+        // What they received stays out of a later count: the place
+        // starts past it, so an unread count never scans it (LISTED).
+        if keep_received {
+            me.rows(
+                "INSERT INTO seen (fragment, n) SELECT fragment, MAX(n) FROM search_entries WHERE fragment = ? GROUP BY fragment",
+                [c.fragment.bound()],
+            )?
+        }
+    }
+    if c.searched.is_some() {
+        me.rows(
+            "DELETE FROM search_entries WHERE fragment = ? AND channel NOT IN (SELECT value FROM json_each(?))",
+            [c.fragment.bound(), searched],
+        )?
+    }
+    me.take_departure(c)?
+    true
+}
+
+/// The authenticated index change carries the final chat page even if
+/// a subsequent join replaced the removal in the fragment's outbox.
+/// It never changes standing or counts toward the new grant's unread.
+pub fn PrincipalCell.take_departure(me: PrincipalCell, c: fragment.cell.principal.calls.IndexChange) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(page) = c.departure else { return false }
+    if !c.left && !(c.searched is .Some(channels) && channels.any({ ch => ch == "chat" })) {
+        return false
+    }
+    let applied = me.store_entries(c.fragment, .Some(page.grant), page.entries)?
+    // An older grant's words were all said before the current grant
+    // began, so moving the place past them hides nothing unread.
+    if seq.most(page.entries.map({ e => e.n })) is .Some(last) {
+        assert last >= 1 // a departure's entries have places in the log
+        me.rows(
+            "INSERT INTO seen (fragment, n) VALUES (?, ?) ON CONFLICT (fragment) DO UPDATE SET n = MAX(seen.n, excluded.n)",
+            [c.fragment.bound(), .Integer(last)],
+        )?
+    }
+    applied > 0
+}
+
+/// The person archives a fragment of theirs, or brings it back; takes
+/// it off their dock, or puts it back; pins it, or unpins it: only a row
+/// that names a role
+/// (404 for any other, as for a fragment they cannot see). The same
+/// again answers the same.
+pub fn PrincipalCell.set_own(me: PrincipalCell, pair1: fragment.cell.principal.calls.SetOwn) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let fragment.cell.principal.calls.SetOwn { fragment: frag, own, on } = pair1
+    if !fragment.proto.valid_fragment_name(frag) {
+        fail fragment.cell.error.CellError.invalid("${base.quoted(frag)} is not a fragment's name (<label>--<suffix>)")
+    }
+    let column = own.column()
+    // a release chat's microphone is their one yes for every such chat
+    if own is .Microphone {
+        let rows = me.rows("SELECT json_extract(face, '$.chatRelease') AS chat FROM memberships WHERE fragment = ? AND role IS NOT NULL", [frag.bound()])?
+        let .Some(row) = rows.get_view(0) else {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no fragment $frag of yours")
+        }
+        if js.at(row, "chat").as_i64() == .Some(1) {
+            me.rows(
+                "INSERT INTO person_own (name, value) VALUES ('microphone-chats', ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value",
+                [.Integer((if on { 1 } else { 0 }))],
+            )?
+            return
+        }
+    }
+    let changed = me.rows(
+        "UPDATE memberships SET $column = ? WHERE fragment = ? AND role IS NOT NULL RETURNING $column",
+        [.Integer((if on { 1 } else { 0 })), frag.bound()],
+    )?
+    let .Some(row) = changed.get_view(0) else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no fragment $frag of yours")
+    }
+    assert changed.len() == 1 // a fragment is one row
+    assert js.at(row, column).as_i64() == .Some((if on { 1i64 } else { 0i64 })) // the row says what was set
+
+}
+
+/// The person has seen a fragment's messages up to its newest entry
+/// here: only a row that names a role (404 for any other, as for a
+/// fragment they cannot see). The place never goes back, so the same
+/// again changes nothing. Answers what the row counts now (none), and
+/// whether the place moved (only then are their pages told).
+pub fn PrincipalCell.mark_seen(me: PrincipalCell, s: fragment.cell.principal.calls.MarkSeen) -> (fragment.proto.Seen, bool) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.proto.valid_fragment_name(s.fragment) {
+        fail fragment.cell.error.CellError.invalid("${base.quoted(s.fragment)} is not a fragment's name (<label>--<suffix>)")
+    }
+    let held = me.count("SELECT COUNT(*) AS n FROM memberships WHERE fragment = ? AND role IS NOT NULL", [s.fragment.bound()])?
+    if held == 0 {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no fragment ${s.fragment} of yours")
+    }
+    let newest = me.count("SELECT COALESCE(MAX(n), 0) AS n FROM search_entries WHERE fragment = ?", [s.fragment.bound()])?
+    let was = me.rows("SELECT n FROM seen WHERE fragment = ?", [s.fragment.bound()])?.get_view(0).and_then({ move r => js.at(r, "n").as_i64() })
+    let moved = !(was is .Some(n) && !(newest > n))
+    if moved {
+        me.rows(
+            "INSERT INTO seen (fragment, n) VALUES (?, ?) ON CONFLICT (fragment) DO UPDATE SET n = MAX(seen.n, excluded.n)",
+            [s.fragment.bound(), .Integer(newest)],
+        )?
+    }
+    let unread = me.count(
+        "SELECT COUNT(*) AS n FROM search_entries WHERE fragment = ? AND n > (SELECT n FROM seen WHERE fragment = ?)",
+        [s.fragment.bound(), s.fragment.bound()],
+    )?
+    assert unread == 0 // a fragment marked seen counts nothing unread
+    (fragment.proto.Seen { name: s.fragment.clone(), unread: 0 }, moved)
+}
+
+/// A fragment's messages, taken while this person holds a role on it
+/// at the incarnation they come from, and only those of the channels
+/// the row names as searched (a late batch's of a channel tightened
+/// since are not); each entry once. A row that names none yet (one
+/// from before rows did) takes nothing yet. Then the fragment's
+/// entries past its limit, and everyone's past the total, go, the
+/// oldest first. A chat's new message is its row's preview: the
+/// list's watchers are told.
+pub fn PrincipalCell.take_entries(me: PrincipalCell, move b: fragment.cell.principal.calls.SearchBatch) -> fragment.cell.principal.calls.SearchApplied needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.proto.valid_fragment_name(b.fragment) {
+        fail fragment.cell.error.CellError.invalid("${base.quoted(b.fragment)} is not a fragment's name")
+    }
+    PrincipalCell.validate_entries(b.fragment, b.entries)?
+    let fenced = me.rows(
+        "SELECT searched, chat_grant, json_extract(face, '$.kind') = 'chat' AS chat FROM memberships WHERE fragment = ? AND role IS NOT NULL AND incarnation = ? AND searched IS NOT NULL",
+        [b.fragment.bound(), .Integer(b.incarnation)],
+    )?
+    let .Some(row) = fenced.get_view(0).filter({ r => js.at(r, "chat_grant").as_i64() == b.chat_grant }) else {
+        return fragment.cell.principal.calls.SearchApplied { member: false, applied: 0 }
+    }
+    let searched = base.must(js.at(row, "searched").as_str(), "a fenced row names its searched channels")
+    let searched: Vec<str> = fragment.cell.json_text<Vec<str>>(searched) catch { e => fail fragment.cell.error.CellError.host("${b.fragment}'s stored searched channels: $e") }
+    b.entries.retain({ e => searched.contains(e.channel) })
+    let applied = me.store_entries(b.fragment, b.chat_grant, b.entries)?
+    if js.at(row, "chat").as_i64() == .Some(1) && applied > 0 {
+        me.tell()
+    }
+    fragment.cell.principal.calls.SearchApplied { member: true, applied }
+}
+
+pub fn PrincipalCell.validate_entries(frag: str, entries: [fragment.cell.principal.calls.SearchEntry]) fails { fragment.cell.error.CellError } {
+    if entries.len() > fragment.proto.limits.SEARCH_BATCH_MAX {
+        fail fragment.cell.error.CellError.invalid("a delivery carries at most ${fragment.proto.limits.SEARCH_BATCH_MAX} entries")
+    }
+    for e in entries {
+        let valid = e.n >= 1 && e.seq >= 1 && e.at >= 0 && fragment.proto.valid_channel_name(e.channel) && e.text.len() <= fragment.proto.limits.SEARCH_TEXT_MAX_BYTES
+            && !(e.subject is .Some(s) && !(e.channel == "chat" && fragment.core.npub.is_identity(s)))
+        if !valid {
+            fail fragment.cell.error.CellError.invalid("entry ${e.n} of $frag is not one a fragment sends")
+        }
+    }
+
+}
+
+/// A live send and a departure can race. Both use the original log
+/// position as the idempotency key and the same retention limits.
+pub fn PrincipalCell.store_entries(me: PrincipalCell, frag: str, grant: Option<i64>, entries: [fragment.cell.principal.calls.SearchEntry]) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let applied = 0u64
+    for e in entries {
+        let added = me.rows(
+            "INSERT INTO search_entries (fragment, n, channel, seq, at, text, chat_grant, subject) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (fragment, n) DO NOTHING RETURNING id",
+            [
+                frag.bound(),
+                .Integer(e.n),
+                e.channel.bound(),
+                .Integer(e.seq),
+                .Integer(e.at),
+                e.text.bound(),
+                grant.filter({ _ => e.channel == "chat" }).bound(),
+                e.subject.bound(),
+            ],
+        )?
+        applied += added.len()
+    }
+    assert applied <= entries.len() // each entry is taken at most once
+    // the fragment's newest; then everyone's newest
+    me.rows(
+        "DELETE FROM search_entries WHERE fragment = ? AND n <= (SELECT n FROM search_entries WHERE fragment = ? ORDER BY n DESC LIMIT 1 OFFSET ?)",
+        [frag.bound(), frag.bound(), .Integer(fragment.proto.limits.SEARCH_ENTRIES_PER_FRAGMENT_MAX)],
+    )?
+    let over = me.count("SELECT COUNT(*) AS n FROM search_entries", [])? - fragment.proto.limits.SEARCH_ENTRIES_MAX
+    if over > 0 {
+        // kept to the total after every delivery, so one is over by at most its own
+        assert over <= fragment.proto.limits.SEARCH_BATCH_MAX.to_i64() // the total is kept after each delivery
+        me.rows("DELETE FROM search_entries WHERE id IN (SELECT id FROM search_entries ORDER BY at, id LIMIT ?)", [.Integer(over)])?
+    }
+    applied
+}
+
+/// `GET /api/search?q=`: the fragments whose title or label hold every
+/// word, then the newest messages that do. Received chat messages can
+/// match after leaving, but only a current role can return a list row.
+pub fn PrincipalCell.search(me: PrincipalCell, search: fragment.cell.principal.calls.Search) -> fragment.proto.SearchAnswer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let query = fragment.core.search.Query.parse(search.q) catch { e => fail fragment.cell.error.CellError.invalid("$e") }
+    let .Some(fts) = query.fts() else {
+        return fragment.proto.SearchAnswer { fragments: [], messages: [] }
+    }
+    let fragments = me.search_names(query)?
+    let messages = (me.search_messages(fts, .None)?
+        .map({ hit => fragment.proto.MessageHit { snippet: "${(fragment.core.search.snippet((hit.snippet ?? std.Default.default())))}", fragment: hit.fragment.clone(), retained: hit.retained != 0, channel: hit.channel.clone(), seq: hit.seq, at: hit.at } }))
+    fragment.proto.SearchAnswer { fragments, messages }
+}
+
+/// The same matches as search, plus one indexed lookup per match in
+/// a single batch. No await between them: the page and its context
+/// see the same membership and retained rows.
+pub fn PrincipalCell.private_messages(me: PrincipalCell, request: fragment.cell.principal.calls.PrivateMessages) -> Vec<std.json.Value> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let query = fragment.core.search.Query.parse(request.q) catch { e => fail fragment.cell.error.CellError.invalid("$e") }
+    let .Some(fts) = query.fts() else { return [] }
+    let hits = me.search_messages(fts, .Some(request.clone()))?
+    let quotes = (hits.map({ hit =>
+        let quote = js.obj([("at", shape.of(hit.at)), ("text", shape.of(fragment.core.search.snippet((hit.snippet ?? std.Default.default()))))])
+        if hit.same_fragment != 0 {
+            js.put(mut quote, "sameFragment", js.yes(true))
+        }
+        quote
+    }))
+    if request.context && !hits.is_empty() {
+        let ids = hits.map({ hit => hit.id })
+        let following: Vec<Following> = me.typed(fragment.core.search.CHAT_FOLLOWING, [
+            shape.text(ids).bound(),
+            request.chat.bound(), .Integer(request.seq),
+        ])?
+        assert following.len() <= hits.len() // one successor per match
+        for row in following {
+            js.put(mut quotes[row.position], "then", js.obj([("at", shape.of(row.at)), ("text", shape.of(fragment.core.search.snippet(row.text)))]))
+        }
+    }
+    quotes
+}
+
+pub fn PrincipalCell.search_names(me: PrincipalCell, query: fragment.core.search.Query) -> Vec<fragment.proto.ListedFragment> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // each row's name and face alone (its title read as a list reads
+    // it: `listed`), then the whole rows of the first few they match
+    let rows: Vec<Named> = me.typed("SELECT fragment AS name, face FROM memberships WHERE role IS NOT NULL ORDER BY fragment", [])?
+    let named: Vec<str> = seq.first_of(
+        rows.filter({ r => query.names(r.name, r.face.clone().and_then({ move f => (try fragment.cell.json_text<fragment.cell.principal.calls.Face>(f)).ok() }).and_then({ move f => f.title })) }),
+        fragment.proto.limits.SEARCH_FRAGMENTS_MAX,
+    ).map({ r => r.name.clone() })
+    let fragments = match named.is_empty() {
+        true => [],
+        false => {
+            let binds = listed_binds()
+            binds.push(shape.text(named).bound())
+            let rows: Vec<Listed> = me.typed("$LISTED AND fragment IN (SELECT value FROM json_each(?)) ORDER BY fragment", binds)?
+            let shareable = fragment.cell.config.Config.from_env(me.env).shareable
+            rows.map({ r => listed(shareable, r)? })
+        }
+    }
+    assert fragments.len() <= fragment.proto.limits.SEARCH_FRAGMENTS_MAX // a search answers a bounded page
+    fragments
+}
+
+pub fn PrincipalCell.search_messages(me: PrincipalCell, fts: str, chat_turn: Option<fragment.cell.principal.calls.PrivateMessages>) -> Vec<Hit> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // Filter before LIMIT so a question and newer non-chat messages
+    // cannot crowd the actual answers out of the page.
+    let (chat, seq, subject) = chat_turn.clone().map_or(("", 0i64, Option<str>.None), { move r => (r.chat, r.seq, r.subject) })
+    // the newest hits' places, then the snippets of those alone, in one
+    // statement (each hit's rowid comes from a column, an INTEGER: a
+    // bound number reaches SQLite as a REAL, which FTS5 takes as no
+    // rowid bound at all)
+    let hits: Vec<Hit> = me.typed(
+        fragment.core.search.MESSAGE_HITS,
+        [fts.bound(), chat.bound(), .Integer(seq), .Integer(fragment.proto.limits.SEARCH_MESSAGES_MAX.to_i64()),
+            subject.bound()],
+    )?
+    assert hits.len() <= fragment.proto.limits.SEARCH_MESSAGES_MAX // a search answers a bounded page
+    hits.filter({ hit => fragment.proto.valid_fragment_name(hit.fragment) })
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Following { pub position: u64, pub at: i64, pub text: str }
+
+@derive(std.Json, shape.Serde)
+pub struct Named {
+    pub name: str,
+    pub face: Option<str>,
+}
+
+/// `people`'s pages told their notices changed (`Changed`), after the
+/// answer (`wait_until`), never on its path: best effort, a page not told
+/// reads them next time. One future type for every owner that tells so
+/// (the ledger, the registry), so the cell's Wasm carries one.
+pub fn tell_later(after: fragment.cell.later.Background, env: worker.Env, move people: Vec<str>, event: str) needs { worker.Host } {
+    after.later(.Told { env, people, event: event.clone() })
+}
+
+/// `tell_later`'s work.
+pub fn tell(env: worker.Env, people: [str], event: str) needs { worker.Host } {
+    for person in people {
+        if (try ask(env, person, fragment.cell.principal.calls.Changed {})) is .Err(e) {
+            worker.console_error(shape.text(js.obj([("event", shape.of(event)), ("person", shape.of(person)), ("failed", shape.of(e.code))])))
+        }
+    }
+}
+
+/// Asks `identity`'s list `call`: its answer, read as the call's type, or
+/// its refusal as it named it.
+pub fn ask<A: shape.Serde, C: fragment.cell.routed.Call<A> + shape.Serde>(env: worker.Env, identity: str, call: C) -> A needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let path = fragment.cell.routed.Call.path(call)
+    let bytes = answered(env, identity, path, body(path, call))?
+    shape.decode_bytes(bytes) catch { e => fail fragment.cell.error.CellError.host("$identity's list's answer to $path: ${js.says(e)}") }
+}
+
+/// `ask`, its answer passed on as the list made it, unread: its status,
+/// headers and body (the router's, for a person's own requests). Not an
+/// `async fn`: one future type (`sent`'s) serves every call.
+pub fn pass<A, C: fragment.cell.routed.Call<A> + shape.Serde>(env: worker.Env, identity: str, call: C) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    sent(env, identity, fragment.cell.routed.Call.path(call), body(fragment.cell.routed.Call.path(call), call))?
+}
+
+priv fn body<C: shape.Serde>(path: str, call: C) -> str {
+    // a call of another object's (a fragment's `/call/…`, a computer's
+    // `/computer/…`) is refused
+    assert !fragment.cell.routed.routed_under(path, "/call/") && !fragment.cell.routed.routed_under(path, "/computer/") // a list's calls are its own routes
+    shape.text(call)
+}
+
+/// `ask`'s round trip, one copy for every call: its 200's bytes, or its refusal.
+pub fn answered(env: worker.Env, identity: str, path: str, body: str) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let resp = sent(env, identity, path, body)?
+    let status = resp.status_code()
+    let bytes = resp.bytes() catch { e => fail e.cell() }
+    if status == 200 {
+        return bytes
+    }
+    fail fragment.cell.routed.refusal(bytes, { => "$identity's list answered $status to $path" })
+}
+
+/// Every call to a list: its body posted to its route, asked once (a
+/// caller retries on its own: an outbox, a page, an operator's wipe).
+pub fn sent(env: worker.Env, identity: str, path: str, body: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Post)
+    init.with_body(.Some(worker.JsValue.from_str(body)))
+    let req = worker.Request.new_with_init("https://principal.internal$path", init) catch { e => fail e.cell() }
+    fragment.cell.routed.send(env, "PRINCIPAL", identity, req)?
+}
+
+/// A socket that watches `identity`'s list (`GET /api/fragments/watch`):
+/// a fresh request, the client's handshake and nothing else of theirs, and
+/// its answer, the socket.
+pub fn watch(env: worker.Env, identity: str, handshake: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let headers = worker.Headers.new()
+    headers.set("upgrade", "websocket") catch { e => fail e.cell() }
+    headers.set("connection", "Upgrade") catch { e => fail e.cell() }
+    for k in fragment.cell.WEBSOCKET_HEADERS {
+        if (handshake.headers().get(k) catch { e => fail e.cell() }) is .Some(v) {
+            headers.set(k, v) catch { e => fail e.cell() }
+        }
+    }
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Get)
+    init.with_headers(headers)
+    let req = worker.Request.new_with_init("https://principal.internal$WATCH", init) catch { e => fail e.cell() }
+    fragment.cell.routed.send(env, "PRINCIPAL", identity, req)?
+}
+
+/// `LISTED`'s one bound number: the most unread a row counts.
+pub fn listed_binds() -> Vec<worker.SqlStorageValue> {
+    [worker.SqlStorageValue.Integer(fragment.proto.limits.LISTED_UNREAD_MAX.to_i64())]
+}
+
+/// A row as a list shows it, its sharing's visibility as the deployment
+/// serves it (`shareable`: a private home's is members only, whatever its
+/// owner set, which the row keeps).
+pub fn listed(shareable: fragment.core.permit.Shareable, r: Listed) -> fragment.proto.ListedFragment fails { fragment.cell.error.CellError } {
+    let sharing = match r.sharing.clone().map({ move x => try fragment.cell.json_text<fragment.proto.Sharing>(x) }) {
+        .Some(.Ok(s)) => Option<fragment.proto.Sharing>.Some(fragment.proto.Sharing { visibility: shareable.served(s.visibility), ..s }),
+        .Some(.Err(e)) => fail fragment.cell.error.CellError.host("${r.name}'s stored sharing: $e"),
+        .None => Option<fragment.proto.Sharing>.None,
+    }
+    let face = r.face.clone().and_then({ move f => (try fragment.cell.json_text<fragment.cell.principal.calls.Face>(f)).ok() })
+    let (kind, title, picture, agent_role, agents, chat_release) = match face {
+        .Some(f) => (f.kind, f.title.clone(), f.picture.clone(), f.role.clone(), f.agents.clone(), f.chat_release),
+        .None => (fragment.proto.FragmentKind.App, Option<str>.None, Option<str>.None, Option<str>.None, Vec<str>.new(), false),
+    }
+    let preview = r.said.clone().map({ move s => fragment.core.search.preview(s) }).filter({ p => !p.is_empty() })
+    let preview_at = if preview.is_some() { r.said_at } else { Option<i64>.None }
+    let unread = (try ints.u32(r.unread)).ok().filter({ n => n <= fragment.proto.limits.LISTED_UNREAD_MAX })
+    let unread = (unread ?? fail fragment.cell.error.CellError.host("${r.name}'s unread count ${r.unread} is outside its bound"))
+    let listed: Vec<fragment.proto.ListedRecord> = match r.listed.clone().map({ move x => try fragment.cell.json_text<Vec<fragment.proto.ListedRecord>>(x) }) {
+        .Some(.Ok(records)) => records,
+        .Some(.Err(e)) => fail fragment.cell.error.CellError.host("${r.name}'s stored listed records: $e"),
+        .None => [],
+    }
+    assert listed.len() <= fragment.proto.limits.LISTED_POSTERS_MAX // a row carries what it took, a bounded number
+    // the label, read off the one test as the row is read (FIN-615 PR 18)
+    let only_you = r.role == fragment.proto.Role.Owner && sharing.map_or(false, { move x => fragment.proto.Sharing.only_you(x) })
+    fragment.proto.ListedFragment { name: r.name.clone(), role: r.role, kind, title, picture, agent_role, agents, preview, preview_at, unread, sharing, archived: r.archived != 0, dock: r.dock != 0, pinned: r.pinned != 0, microphone: r.microphone != 0, chat_release, only_you, owned: false, listed }
+}

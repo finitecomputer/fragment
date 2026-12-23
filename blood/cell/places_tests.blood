@@ -1,0 +1,32 @@
+/// What a home reads of its platform's answers: pure of the host (the Rust
+/// had no unit test of it).
+namespace fragment.cell.places
+
+priv fn the_home() -> fragment.core.places.HomeOf {
+    fragment.core.places.HomeOf { platform: "https://finite.chat", fragments: "https://{name}.finite.chat", email: "ada@example.com" }
+}
+
+test "slice 4: a frame goes to its fragment's own origin alone" {
+    assert signin_of(the_home(), "notes--k8ew", "https://notes--k8ew.finite.chat/__signin?token=abc")
+    assert !signin_of(the_home(), "notes--k8ew", "https://notes--k8ew.finite.chat.example/__signin?token=abc")
+    assert !signin_of(the_home(), "notes--k8ew", "https://other--k8ew.finite.chat/__signin?token=abc")
+    assert !signin_of(the_home(), "notes--k8ew", "http://notes--k8ew.finite.chat/__signin?token=abc")
+    assert !signin_of(the_home(), "notes--k8ew", "https://notes--k8ew.finite.chat/__signin?to=abc")
+}
+
+test "slice 4: a platform's refusal, said by the home" {
+    let said = std.bytes.of_str(r#"{"error":"conflict","message":"that key is revoked"}"#)
+    let conflict = refused_there(409, said)
+    assert conflict.code == fragment.proto.ErrorCode.Conflict && conflict.message() == "that key is revoked"
+    let four = refused_there(404, said)
+    assert four.code == fragment.proto.ErrorCode.InvalidRequest && four.message() == "that key is revoked"
+    assert refused_there(400, said).code == fragment.proto.ErrorCode.InvalidRequest
+    assert refused_there(499, said).code == fragment.proto.ErrorCode.InvalidRequest
+    let five = refused_there(500, said)
+    assert five.code == fragment.proto.ErrorCode.UpstreamFailed && five.message() == "your platform answered your home 500: try again"
+    let none = refused_there(409, std.bytes.of_str("<html>"))
+    assert none.code == fragment.proto.ErrorCode.UpstreamFailed && none.message() == "your platform answered your home 409: try again"
+    // at most 200 characters of it, whole ones
+    let long = refused_there(409, std.bytes.of_str(r#"{"message":"@"}"#.replace("@", "é".repeat(300))))
+    assert long.message() == "é".repeat(200)
+}

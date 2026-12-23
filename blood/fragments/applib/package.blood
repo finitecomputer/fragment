@@ -1,0 +1,13 @@
+/// What every connector's code shares (templates/*/applib): a reply in
+/// parts, a question in a door's words, what a door hears of its agent's
+/// turns, a refusal no retry mends, an agent's menu, an edited message.
+///
+/// Each file is one of the JavaScript's, by its name. `test/` is an app of
+/// these alone, which the repo's own tests of them run on.
+Package {
+    name: "fragment.applib",
+    deps: [
+        Dep { name: "fragment.base", source: .Path { path: "../../base" } },
+        Dep { name: "fragment.app", source: .Path { path: "../../app" }, allow_ffi: true },
+    ],
+}

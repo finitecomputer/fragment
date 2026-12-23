@@ -1,0 +1,280 @@
+/// What everything in the CLI that touches the machine needs, what a `main`
+/// or a test provides for it, and the error its commands fail with.
+namespace fcli
+
+/// The machine, tasks, SQLite, and what the process keeps (its Rust statics).
+pub bundle All = { task.All, watch.Raw, Kept, rusqlite.Raw, Raw }
+
+pub layer Host = { task.Host, watch.Raw, Kept.Live, rusqlite.Raw, Raw }
+
+/// What no package has a name for (c/machine.c).
+pub shareable extern service Raw {
+    fn quiet(fd: i32, mut was: [u8]) -> i32 = "cli_quiet";
+    fn loud(fd: i32, was: [u8]) -> i32 = "cli_loud";
+    fn interrupt() -> i32 = "cli_interrupt";
+    fn program(mut out: [u8]) -> u64 = "cli_program";
+    fn vars(mut out: [u8]) -> u64 = "cli_vars";
+}
+
+/// `std::env::consts::OS`.
+pub fn system() -> str {
+    match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "",
+    }
+}
+
+/// Whether this is a Mac (`cfg!(target_os = "macos")`).
+pub fn macos() -> bool {
+    std.os.target() is .MacOs
+}
+
+/// Seconds since 1970.
+pub fn now_s() -> i64 needs { fcli.All } {
+    (os.now_ms() / 1000).to_i64()
+}
+
+/// `{:?}` of an `Option<&str>`.
+pub fn debug(s: Option<str>) -> str {
+    match s {
+        .Some(s) => "Some(${base.quoted(s)})",
+        .None => "None",
+    }
+}
+
+/// Rust's statics, and the HTTP clients, which Rust kept in `api::Client`
+/// and `CodeStorage` (here a client is linear, and those two stay plain
+/// data that is copied and dropped). One value, made with the program's
+/// services: a test has its own. Read it with `fcli.look`.
+pub struct State {
+    /// The command line, the program's name off it: `std::env::args()`.
+    pub line: std.sync.Mutex<Vec<str>>,
+    /// The variables set in place of the process's (`fcli.set_env`).
+    pub env: std.sync.Mutex<Vec<(str, Option<str>)>>,
+    /// notice.rs `SAID`.
+    pub said: std.sync.Atomic<bool>,
+    /// sync/journal.rs `WRITES` (its tests').
+    pub writes: std.sync.Atomic<u64>,
+    /// `api::Client::names`: the full names bare labels resolved to, by
+    /// host, signer and label.
+    pub names: std.sync.Mutex<Map<str, str>>,
+    /// The HTTP client every request to the platform goes through.
+    pub web: http.Client,
+    /// The one every request to code.storage does.
+    pub storage: http.Client,
+    /// The tests' `N`s: `unique`.
+    pub count: std.sync.Atomic<u64>,
+}
+
+pub shareable service Kept {
+    fn state() -> std.sync.Shared<State>
+}
+
+pub layer Kept.Live: Kept needs { task.All } {
+    let s: std.sync.Shared<State> = State.new()
+    defer State.free(move s)
+    fn state() -> std.sync.Shared<State> { s.share() }
+}
+
+pub fn State.new() -> std.sync.Shared<State> needs { task.All } {
+    std.sync.Shared.new(State {
+        line: std.sync.Mutex.new([]),
+        env: std.sync.Mutex.new([]),
+        said: std.sync.Atomic.new(false),
+        writes: std.sync.Atomic.new(0u64),
+        names: std.sync.Mutex.new(Map.new()),
+        // every request sets its own total timeout (`api.timeout_for`)
+        // named, so a person adding this machine's key sees what asked
+        // (`/cli`'s confirm page and its mail: the begin's agent)
+        web: http.Client.new(http.Options { connect_ns: .Some(fragment.cli.api.CONNECT_TIMEOUT), user_agent: .Some(fragment.cli.api.user_agent()) }),
+        storage: http.Client.new(http.Options { connect_ns: .Some(fragment.cli.api.CONNECT_TIMEOUT) }),
+        count: std.sync.Atomic.new(0u64),
+    })
+}
+
+priv fn State.free(move s: std.sync.Shared<State>) needs { task.All } {
+    s.release_with({ move x =>
+        let State { line, env, said: _, writes: _, names, web, storage, count: _ } = move x
+        let _ = line.into_inner()
+        let _ = env.into_inner()
+        let _ = names.into_inner()
+        web.free()
+        storage.free()
+    })
+}
+
+/// The process's state, for one look.
+@inline pub fn look<R: ?Discard>(f: |State| -> R) -> R needs { Kept, task.All } {
+    let s = Kept.state()
+    let r = s.with({ x => f(x) })
+    State.free(move s)
+    r
+}
+
+/// The client of requests to the platform; `free()` it.
+pub fn web() -> http.Client needs { fcli.All } {
+    fcli.look({ s => s.web.share() })
+}
+
+/// The client of requests to code.storage; `free()` it.
+pub fn storage() -> http.Client needs { fcli.All } {
+    fcli.look({ s => s.storage.share() })
+}
+
+/// The id of an operation call or a post that failed (the error's
+/// context): a retry with it replays it, so the failure always names it.
+@derive(Eq)
+pub struct CallId {
+    pub id: str,
+    /// The command that sent it: `call` or `post`.
+    pub command: str,
+}
+
+pub fn fcli.CallId.call(id: str) -> CallId {
+    CallId { id: "$id", command: "call" }
+}
+
+pub fn fcli.CallId.post(id: str) -> CallId {
+    CallId { id: "$id", command: "post" }
+}
+
+impl Show for CallId {
+    fn show(me: CallId, mut out: str) {
+        let what = if me.command == "post" { "post" } else { "operation" }
+        out.push("$what id ${me.id}")
+    }
+}
+
+/// `anyhow::Error` as the CLI uses it: what was being done, outermost
+/// first, and what the callers look for with `downcast_ref`: its code, the
+/// call it was, and whether a request got no answer (`reqwest::Error`).
+///
+/// It shows its outermost words alone, as `{e}` does; `e.whole()` is
+/// `{e:#}`, all of them.
+pub struct Error {
+    /// From the outermost context to the cause; never empty.
+    pub chain: Vec<str>,
+    pub coded: Option<fragment.cli.api.CodedError>,
+    pub call: Option<CallId>,
+    pub unanswered: bool,
+    /// Not a failure: the program is done, with this status (Rust's
+    /// `std::process::exit` in the middle of a command). It goes up as one,
+    /// so what is open on the way is closed.
+    pub ended: Option<i32>,
+}
+
+/// The program's end, from wherever it is.
+pub fn ended(status: i32) -> Error {
+    Error { chain: ["ended with $status"], coded: .None, call: .None, unanswered: false, ended: .Some(status) }
+}
+
+impl Show for Error {
+    fn show(e: Error, mut out: str) {
+        out.push(e.chain[0])
+    }
+}
+
+/// `{e:#}`: every context, and the cause last.
+pub fn Error.whole(e: Error) -> str {
+    std.text.join(e.chain, ": ")
+}
+
+/// `e.context(doing)`.
+pub fn Error.context(move e: Error, doing: str) -> Error {
+    let Error { chain, coded, call, unanswered, ended } = move e
+    let all: Vec<str> = [doing.clone()]
+    for c in move chain {
+        all.push(move c)
+    }
+    Error { chain: move all, coded: move coded, call: move call, unanswered, ended }
+}
+
+/// `e.context(call)`: the call this was, which names itself in the words
+/// too.
+pub fn Error.calling(move e: Error, call: CallId) -> Error {
+    let out = (move e).context("$call")
+    out.call = .Some(call.clone())
+    out
+}
+
+/// `anyhow!(says)`.
+pub fn oops(says: str) -> Error {
+    Error { chain: [says.clone()], coded: .None, call: .None, unanswered: false, ended: .None }
+}
+
+/// `anyhow::Error::new(CodedError { code, msg })`.
+pub fn coded(code: fragment.cli.api.Code, msg: str) -> Error {
+    Error { chain: [msg.clone()], coded: .Some(fragment.cli.api.CodedError { code, msg: msg.clone() }), call: .None, unanswered: false, ended: .None }
+}
+
+/// What can be a command's error: Rust's `std::error::Error`.
+pub trait Fault {
+    fn fault(e: Self) -> fcli.Error;
+}
+
+impl Fault for fcli.Error { fn fault(e: fcli.Error) -> fcli.Error { e.clone() } }
+impl Fault for fragment.cli.api.CodedError { fn fault(e: fragment.cli.api.CodedError) -> fcli.Error { coded(e.code, e.msg) } }
+impl Fault for http.Error {
+    fn fault(e: http.Error) -> fcli.Error {
+        let chain: Vec<str> = [e.says.clone()]
+        if !e.cause.is_empty() {
+            chain.push(e.cause.clone())
+        }
+        Error { chain, coded: .None, call: .None, unanswered: true, ended: .None }
+    }
+}
+impl Fault for base.Oops { fn fault(e: base.Oops) -> fcli.Error { oops(e.says) } }
+impl Fault for os.Error { fn fault(e: os.Error) -> fcli.Error { oops(e.says) } }
+impl Fault for std.json.Bad { fn fault(e: std.json.Bad) -> fcli.Error { oops(js.says(e)) } }
+impl Fault for fragment.formats.zip.Error { fn fault(e: fragment.formats.zip.Error) -> fcli.Error { oops(e.says) } }
+impl Fault for fragment.proto.NotRepoPath { fn fault(e: fragment.proto.NotRepoPath) -> fcli.Error { oops("$e") } }
+impl Fault for std.Overflow { fn fault(_e: std.Overflow) -> fcli.Error { oops("out of range integral type conversion attempted") } }
+impl Fault for std.Malformed { fn fault(_e: std.Malformed) -> fcli.Error { oops("malformed") } }
+impl Fault for fragment.cli.codestorage.CsError { fn fault(e: fragment.cli.codestorage.CsError) -> fcli.Error { oops("$e") } }
+impl Fault for fragment.cli.sync.SyncError { fn fault(e: fragment.cli.sync.SyncError) -> fcli.Error { oops("$e") } }
+
+/// The error a `?` made of another: `f() catch { e => fail fcli.own(e) }`.
+pub fn own<E: Fault>(e: E) -> Error {
+    E.fault(e)
+}
+
+/// `.context(doing)` on another's error.
+pub fn within<E: Fault>(e: E, doing: str) -> Error {
+    E.fault(e).context(doing)
+}
+
+/// `rand::random::<uN>()`.
+pub fn random_u64() -> u64 needs { fcli.All } {
+    let b: Vec<u8> = std.sys.Random.bytes(8) catch { _ => base.broken("no randomness") }
+    nums.from_be(b)
+}
+
+/// `format!("{:032x}", rand::random::<u128>())`, and the narrower ones.
+pub fn random_hex(digits: u64) -> str needs { fcli.All } {
+    let b: Vec<u8> = std.sys.Random.bytes(digits / 2) catch { _ => base.broken("no randomness") }
+    std.enc.hex_str(b)
+}
+
+/// `std::thread::sleep(d)`.
+pub fn sleep(ns: u64) needs { fcli.All } {
+    let _ = task.sleep(ns)
+}
+
+/// `serde_json::to_string_pretty`.
+pub fn pretty<T: std.Json>(x: T) -> str {
+    std.text.from_utf8_lossy(js.pretty_bytes(x))
+}
+
+/// A number no other call in this process has had, for a test's own
+/// folder: its tests' states differ, so the clock is in it too.
+pub fn unique() -> u64 needs { fcli.All } {
+    let n = fcli.look({ s => s.count.fetch_add(1, .AcqRel) })
+    std.sys.Clock.now() * 16 + n % 16
+}
+
+/// `std::process::exit`, from anywhere.
+pub fn exit<T: ?Discard>(status: i32) -> T needs { fcli.All } {
+    os.exit(status.to_u8())
+}

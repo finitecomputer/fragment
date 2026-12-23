@@ -1,0 +1,15 @@
+/// Against serde_json 1.0.157 with `preserve_order`.
+namespace js
+
+test "an object keeps its keys' order, each there once" {
+    assert parse_kept("{\"b\":1,\"a\":{\"z\":2.50,\"y\":1E2},\"b\":[3]}")?.encode() == "{\"b\":[3],\"a\":{\"z\":2.5,\"y\":100.0}}"
+    let v = kept([("b", of(1u64)), ("a", of(2u64)), ("c", of(3u64)), ("d", of(4u64))])
+    place(mut v, "a", text("x"))
+    place(mut v, "e", yes(true))
+    assert v.encode() == "{\"b\":1,\"a\":\"x\",\"c\":3,\"d\":4,\"e\":true}"
+    // the last one takes the place of the one taken out
+    assert swap_out(mut v, "b") is .Some(one) && one == of(1u64)
+    assert v.encode() == "{\"e\":true,\"a\":\"x\",\"c\":3,\"d\":4}"
+    assert swap_out(mut v, "d").is_some() && swap_out(mut v, "d").is_none()
+    assert v.encode() == "{\"e\":true,\"a\":\"x\",\"c\":3}"
+}

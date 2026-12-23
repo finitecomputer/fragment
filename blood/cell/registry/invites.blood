@@ -1,0 +1,130 @@
+/// Invites by email (docs/cloudflare-v1.md, decisions 48 and 63). A
+/// fragment shares with an email: the invite waits on it in the fragment
+/// (members.rs), and here, kept against the email, which the platform
+/// mails a link to its own page: the fragment's sign-in there
+/// (`/auth/fragment`), which asks its person to accept it before it opens
+/// the fragment (FIN-502). Nobody joins someone else's fragment
+/// without their own yes (Paul, 2026-10-22: an invite "shouldn't auto add
+/// to their app list"), as nobody joins an org without theirs (offers.rs).
+/// Whoever signs in with the email, verified, sees it (`GET /api/invites`:
+/// the fragment's title as it was sent, its role, who shared it) and
+/// accepts it, which makes them a member there, or declines it, which
+/// takes it from the fragment (the fragment's `InviteAnswer`). Signing in
+/// never makes a share, nor meets one. The mails a person has sent are
+/// capped by the day.
+namespace fragment.cell.registry.invites
+
+/// `POST /invites/waiting`: the invites waiting on the emails the asker (a
+/// person, or their agent acting `for` them: `invitee_by`) signs in with.
+@derive(std.Json, shape.Serde)
+pub struct InvitesFor {
+    pub by: fragment.cell.registry.calls.By,
+    pub acting_for: Option<str>,
+}
+
+pub const InvitesFor.PATH: str = "/invites/waiting"
+impl fragment.cell.registry.calls.Call<std.json.Value> for InvitesFor {
+    fn path(_c: Self) -> str { InvitesFor.PATH }
+    fn checked(_c: Self, move answer: std.json.Value) -> std.json.Value fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /invites/at-site`: the person a session on fragment `fragment`'s
+/// origin names (`token`, its cookie's), when an invite to that fragment
+/// waits on their emails (`waiting_to`); none when none does, the session
+/// is not live, or it is no person's. What that origin's refusal of them
+/// shows first instead (auth.rs `refused_by_fragment`, FIN-1092): one
+/// call, reading their own invite to this fragment alone, so its answer
+/// tells no one of anyone else's.
+@derive(std.Json, shape.Serde)
+pub struct InviteAtSite {
+    pub token: str,
+    pub fragment: str,
+}
+
+pub const InviteAtSite.PATH: str = "/invites/at-site"
+impl fragment.cell.registry.calls.Call<Option<fragment.proto.Identity>> for InviteAtSite {
+    fn path(_c: Self) -> str { InviteAtSite.PATH }
+    fn checked(_c: Self, move answer: Option<fragment.proto.Identity>) -> Option<fragment.proto.Identity> fails { fragment.cell.error.CellError } {
+        match move answer {
+            .Some(identity) => .Some(fragment.cell.registry.calls.identity_checked(identity)?),
+            .None => .None,
+        }
+    }
+}
+
+/// `POST /invites/notices`: what the registry tells the person `person`
+/// (FIN-458, `GET /api/notices`; the router resolved them): each invite
+/// waiting on an email of theirs, in words (`fragment_core::registry::said`).
+@derive(std.Json, shape.Serde)
+pub struct NoticesOf {
+    pub person: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub changelog: Option<str>,
+}
+
+/// Internal answer of `Registry::notices_of`: notices whose audience is already
+/// resolved (plus `unseated_announcements` when `mine.seat` is `None`, filtered
+/// in `notices::route` against the person's actual ledger standing to match `/api/seat`).
+@derive(std.Json, shape.Serde)
+pub struct RegistryNotices {
+    pub notices: fragment.proto.notice.NoticeList,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub unseated_announcements: Vec<fragment.proto.notice.Announcement>,
+}
+
+pub const NoticesOf.PATH: str = "/invites/notices"
+impl fragment.cell.registry.calls.Call<RegistryNotices> for NoticesOf {
+    fn path(_c: Self) -> str { NoticesOf.PATH }
+    fn checked(_c: Self, move answer: RegistryNotices) -> RegistryNotices fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /invites/answer`: the asker's yes (`yes`) or no to `fragment`'s
+/// invite waiting on an email of theirs. Answers the role they hold there
+/// after a yes, and the life the fragment claimed it in (its npub, which a
+/// member's mint after it names: calls.rs `Mint::life`); none after a no;
+/// 404 when none waits (taken back,
+/// answered, run out). One call for both: the cell's Wasm carries one
+/// round trip, not two.
+@derive(std.Json, shape.Serde)
+pub struct AnswerInvite {
+    pub by: fragment.cell.registry.calls.By,
+    pub acting_for: Option<str>,
+    pub fragment: str,
+    pub yes: bool,
+}
+
+/// `AnswerInvite`'s answer.
+@derive(std.Json, shape.Serde)
+pub struct InviteAnswered {
+    pub role: Option<fragment.proto.Role>,
+    pub life: Option<str>,
+}
+
+pub const AnswerInvite.PATH: str = "/invites/answer"
+impl fragment.cell.registry.calls.Call<InviteAnswered> for AnswerInvite {
+    fn path(_c: Self) -> str { AnswerInvite.PATH }
+    fn checked(_c: Self, move answer: InviteAnswered) -> InviteAnswered fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /invites/forget`: `fragment`'s owner took back its invite waiting
+/// on `email` (members.rs `revoke_invite`), or, `email` none, the fragment
+/// ended (ended.rs): forgotten here, and the pages of whoever holds each
+/// email told.
+@derive(std.Json, shape.Serde)
+pub struct ForgetInvite {
+    pub email: Option<str>,
+    pub fragment: str,
+    /// The ended life (its npub), whose requests for access go with it
+    /// (registry/asks.rs `asks_met`); none, the requests stay.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub life: Option<str>,
+}
+
+pub const ForgetInvite.PATH: str = "/invites/forget"
+impl fragment.cell.registry.calls.Call<fragment.cell.error.Nothing> for ForgetInvite {
+    fn path(_c: Self) -> str { ForgetInvite.PATH }
+    fn checked(_c: Self, move answer: fragment.cell.error.Nothing) -> fragment.cell.error.Nothing fails { fragment.cell.error.CellError } { answer }
+}

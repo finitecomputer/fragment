@@ -1,0 +1,25 @@
+namespace fragment.bridge.runtime.relay.menu
+
+/// The manifest of Hermes v0.21.6 (`build_relay_command_manifest`), by
+/// name: every command it offers is either on the menu or left out
+/// (the module's table), never both, and nothing else is on it.
+priv const MANIFEST: [str; 28] = [
+    "new", "reset", "model", "reasoning", "personality", "retry", "undo", "status", "sethome", "stop", "steer", "compress", "title", "resume", "usage", "help", "insights", "reload-mcp", "reload-skills", "voice", "update", "restart", "approve", "deny", "thread", "queue", "bg", "btw",
+]
+priv const LEFT_OUT: [str; 15] = ["update", "restart", "sethome", "reload-mcp", "reload-skills", "personality", "title", "resume", "reset", "help", "approve", "deny", "thread", "bg", "voice"]
+
+test "the menu is the manifest less what is left out" {
+    for m in MENU {
+        assert seq.has(MANIFEST, m.name) // {} is Hermes' own
+        assert !seq.has(LEFT_OUT, m.name) // {} is left out
+        assert fragment.bridge.records.valid_command(m.name) && !m.description.is_empty()
+    }
+    for name in MANIFEST {
+        assert MENU.any({ m => m.name == name }) != seq.has(LEFT_OUT, name) // {name} is on the menu or left out
+    }
+    for never in ["update", "restart", "sethome", "voice"] {
+        assert !MENU.any({ m => m.name == never }) // {never} never reaches Hermes
+    }
+    let names = sorted.Set.of(seq.map(MENU, { m => "${m.name}" }))
+    assert names.len() == MENU.len() // each once
+}

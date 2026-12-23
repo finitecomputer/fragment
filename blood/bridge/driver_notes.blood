@@ -1,0 +1,498 @@
+//! The journal read back: a turn's note, a late card answer (driver.rs).
+namespace fragment.bridge.driver
+
+// ---- the journal read back: a turn's note (note.rs), a late card answer (cards.rs) ----
+
+/// Records of `fragment`'s `channel` with a seq below `before`, oldest
+/// first: read back a page (`NOTE_PAGE_RECORDS`) at a time, each whole and
+/// within `budget` (history.rs), until `enough` says the records read
+/// answer, the channel's first record is read, or `NOTE_SCAN_RECORDS_MAX`
+/// are. With whether they reach back to its start.
+fn read_back(api: fragment.bridge.api.Api, agent: str, frag: str, channel: str, before: u64, enough: ([fragment.bridge.records.Record]) -> bool, mut budget: fragment.bridge.history.Budget) -> (Vec<fragment.bridge.records.Record>, bool) needs { bridge.All } fails { fragment.bridge.history.Unavailable } {
+    read_pages(api, agent, frag, channel, before, (fragment.bridge.limits.NOTE_PAGE_RECORDS, fragment.bridge.limits.NOTE_SCAN_RECORDS_MAX), enough, mut budget)?
+}
+
+/// `read_back`, a page of `scan.0` records at a time, at most `scan.1`.
+fn read_pages(api: fragment.bridge.api.Api, agent: str, frag: str, channel: str, before: u64, scan: (u32, u64), enough: ([fragment.bridge.records.Record]) -> bool, mut budget: fragment.bridge.history.Budget) -> (Vec<fragment.bridge.records.Record>, bool) needs { bridge.All } fails { fragment.bridge.history.Unavailable } {
+    let (page_records, most) = scan
+    assert page_records >= 1 && page_records <= fragment.bridge.limits.NOTE_PAGE_RECORDS && page_records.to_u64() <= most // a scan reads whole pages
+    let got: Vec<fragment.bridge.records.Record> = []
+    // the newest seq not read yet
+    let upto = before.saturating_sub(1)
+    // bounded by `most`: each pass reads a page further back
+    loop {
+        if upto == 0 {
+            return (got, true)
+        }
+        if enough(got) || got.len() >= most {
+            return (got, false)
+        }
+        let after = upto.saturating_sub(page_records.to_u64())
+        let room = budget.request()?
+        let (page, size) = api.history_records(agent, frag, channel, after, page_records, room) catch { e => fail fragment.bridge.history.Unavailable.from_api_error(e) }
+        budget.bytes(size)?
+        budget.page(page.records, channel, after, upto)?
+        got = seq.joined(seq.keep(page.records, { r => r.seq <= upto }), got)
+        upto = after
+    }
+}
+
+/// The seq of the last record of a channel, as the chat's channels say; none
+/// such is 0.
+priv fn tail_of(api: fragment.bridge.api.Api, agent: str, frag: str, channel: str) -> u64 needs { bridge.All } fails { fragment.bridge.history.Unavailable } {
+    let all = api.channels(agent, frag) catch { e => fail fragment.bridge.history.Unavailable.from_api_error(e) }
+    match seq.find(all, { c => c.name == channel }) {
+        .Some(c) => c.seq,
+        .None => 0,
+    }
+}
+
+/// Whether `turn`'s start, posted by `me`, is among these.
+priv fn starts(rs: [fragment.bridge.records.Record], me: str, turn: str) -> bool {
+    start_of(rs, me, js.of(turn)).is_some()
+}
+
+/// Where the start `me` posted of `turn` is.
+priv fn start_of(rs: [fragment.bridge.records.Record], me: str, turn: std.json.Value) -> Option<u64> {
+    rs.find_index({ s => s.principal == me && js.word(s.body, "kind") == "turn.start" && js.at(s.body, "turn") == turn })
+}
+
+/// The first of these that reads.
+priv fn unread(turn: str, more: Option<str>, why: str) needs { bridge.All } {
+    let said: Vec<(str, std.json.Value)> = [("turn", js.of(turn))]
+    if more is .Some(k) {
+        said.push((k.clone(), js.yes(true)))
+    }
+    said.push(("error", js.of(why)))
+    fragment.bridge.log.event("note.unread", js.obj(said))
+}
+
+/// Whether `r` asks the card `prompt` (of the turn the answer's `card`
+/// names, when it does).
+priv fn asks_card(r: fragment.bridge.records.Record, me: str, prompt: str, turn: Option<str>) -> bool {
+    r.principal == me && js.word(r.body, "kind") == "turn.prompt" && js.at(r.body, "prompt") == js.of(prompt) && (turn is .None || js.at(r.body, "turn") == js.of(turn ?? ""))
+}
+
+/// The card of these whose turn's start is among them too.
+priv fn asked_card(rs: [fragment.bridge.records.Record], me: str, prompt: str, turn: Option<str>) -> Option<fragment.bridge.records.Record> {
+    for r in rs {
+        if asks_card(r, me, prompt, turn) && start_of(rs, me, js.at(r.body, "turn")).is_some() {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+/// The journal a late card answer is checked against (cards.rs), at most
+/// one `Budget`: `work` back from its tail to the card's turn's start;
+/// `chat` back from the answer to before the card (and to the turn's
+/// cause, when it is this chat's); and that cause, read alone when it is
+/// further back or elsewhere (context: none when it does not read). A card
+/// further back than a read goes is `Budget`, final; a call that failed
+/// is `Read`, read again by the follower.
+fn card_history(api: fragment.bridge.api.Api, agent: fragment.bridge.runtime.Agent, frag: str, record: fragment.bridge.records.Record) -> fragment.bridge.history.Journal needs { bridge.All } fails { fragment.bridge.history.Unavailable } {
+    let .PromptResponse { prompt, card, .. } = fragment.bridge.records.said(record.body) else { return base.broken("feed reads a card's answer alone") }
+    let of_turn: Option<str> = if card is .Some(c) { .Some(c.turn.clone()) } else { .None }
+    let me = agent.identity
+    let budget: fragment.bridge.history.Budget = std.Default.default()
+    let _ = budget.request()?
+    let tail = tail_of(api, agent.fragment, frag, fragment.bridge.records.WORK)?
+    let (work, from_start) = read_back(api, agent.fragment, frag, fragment.bridge.records.WORK, tail.saturating_add(1), { rs => asked_card(rs, me, prompt, of_turn).is_some() }, mut budget)?
+    let .Some(asked) = asked_card(work, me, prompt, of_turn) else {
+        fail if from_start { fragment.bridge.history.Unavailable.Missing } else { fragment.bridge.history.Unavailable.Budget }
+    }
+    let start = work[base.must(start_of(work, me, js.at(asked.body, "turn")), "found")]
+    let cause = (try js.read<fragment.bridge.records.Cause>(js.at(start.body, "cause").clone())).ok()
+    let in_chat: Option<u64> = if cause is .Some(c) && c.fragment == frag && c.channel == fragment.bridge.records.CHAT { .Some(c.seq) } else { .None }
+    let (chat, from_start) = read_back(api, agent.fragment, frag, fragment.bridge.records.CHAT, record.seq.saturating_add(1), { rs => !rs.is_empty() && rs[0].at < asked.at && rs[0].seq <= (in_chat ?? std.u64.MAX) }, mut budget)?
+    if !from_start && (chat.is_empty() || chat[0].at >= asked.at) {
+        fail fragment.bridge.history.Unavailable.Budget
+    }
+    let said: Option<fragment.bridge.records.Record> = .None
+    if cause is .Some(c) {
+        said = seq.find(chat, { r => in_chat == .Some(r.seq) })
+        if said.is_none() {
+            match (try one_record(api, agent.fragment, c, mut budget)) {
+                .Ok(one) => said = one,
+                .Err(e) => fragment.bridge.log.event("card.cause_unread", js.obj([
+                    ("agent", js.of(agent.fragment)),
+                    ("fragment", js.of(frag)),
+                    ("seq", js.of(record.seq)),
+                    ("why", js.of(e.why())),
+                ])),
+            }
+        }
+    }
+    fragment.bridge.history.Journal { work, chat, cause: said }
+}
+
+/// The record a cause names, read alone.
+priv fn one_record(api: fragment.bridge.api.Api, agent: str, c: fragment.bridge.records.Cause, mut budget: fragment.bridge.history.Budget) -> Option<fragment.bridge.records.Record> needs { bridge.All } fails { fragment.bridge.history.Unavailable } {
+    let room = budget.request()?
+    let (page, _) = api.history_records(agent, c.fragment, c.channel, c.seq.saturating_sub(1), 1, room) catch { e => fail fragment.bridge.history.Unavailable.from_api_error(e) }
+    seq.find(page.records, { r => r.seq == c.seq })
+}
+
+/// The note a turn carries (note.rs): at the agent's first turn in a chat
+/// continued from its owner's Session Archive, what was said there
+/// (`history_note`, at most `HISTORY_NOTE_MAX_BYTES`); what a restart cut
+/// of the agent's turn before it in the chat (`cut_note`); and, when its
+/// runtime's memory of the chat is behind, the chat (`forgotten_note`, at
+/// most `HISTORY_NOTE_MAX_BYTES`), each from the chat's journal. Behind: a
+/// turn of the agent's there ran after `seen`, what its runtime was last
+/// handed there (crate::seen; `None`: it keeps no memory), as `before`
+/// reads it. A runtime behind ran turns there, so it is not told a
+/// history, which is a first turn's alone. `None` when there is none, or
+/// the journal did not answer: a turn is never held back for its note. A
+/// late card answer's turn carries its card's turn as its note already
+/// (`TurnStart::note`), in the cut note's place: that turn is the one a
+/// restart cut, most often, and is told once. With it, whether its runtime
+/// is current once it has the turn (`Some`), and whether only by being told
+/// the chat (`true`: then only taking the turn makes it so). `None` when
+/// whether it was behind did not read, or the journal read does not reach
+/// far enough to say, or what it missed did not read: its marker stays, and
+/// the next turn is asked again.
+fn note_for(api: fragment.bridge.api.Api, ts: fragment.bridge.runtime.TurnStart, seen: Option<Option<str>>) -> (Option<str>, Option<bool>) needs { bridge.All } {
+    // a turn in a room (`TurnStart::room`) is told its room alone (`place`):
+    // never the chat's history or recap, nor another turn's cut, which may
+    // be another room's talk; only, continuing its own cut turn, that turn.
+    // Its marker (the chat's own conversation's) stays as it is: a room's
+    // turn says nothing of what that conversation holds
+    if ts.room.is_some() {
+        let cut: Option<str> = match ts.continues {
+            .Some(_) => cut_note(api, ts, .None),
+            .None => .None,
+        }
+        return (cut, .None)
+    }
+    let (before, history) = all { before(api, ts, seen), history_note(api, ts) }
+    let said_before: Option<fragment.bridge.note.Before> = .None
+    let behind: Option<bool> = .None
+    if before is .Some(read) {
+        said_before = .Some(read.0.clone())
+        behind = read.1
+    }
+    if behind == .Some(true) {
+        fragment.bridge.log.event("note.behind", js.obj([("turn", js.of(ts.turn)), ("fragment", js.of(ts.fragment)), ("seen", js.of(seen))]))
+    }
+    let (cut, forgot) = all { cut_unless_told(api, ts, said_before), forgotten_when(api, ts, behind == .Some(true)) }
+    assert history.is_none() || behind != .Some(true) // a history or a recap, never both
+    // current once it has the turn: by being told the chat, or as it was
+    let due: Option<bool> = if behind.is_none() { .None } else if forgot is .Some(told) { .Some(told.is_some()) } else { .None }
+    let parts: Vec<str> = []
+    for p in [history, cut, forgot ?? .None] {
+        if p is .Some(p) {
+            parts.push(p.clone())
+        }
+    }
+    let note = std.text.join(parts, "\n\n")
+    assert note.len() <= fragment.bridge.limits.HISTORY_NOTE_MAX_BYTES + fragment.bridge.limits.NOTE_MAX_BYTES + 2 // a turn's notes are bounded
+    (if note.is_empty() { .None } else { .Some(note) }, due)
+}
+
+/// `cut_note`, unless the turn has a note already (a card's turn).
+priv fn cut_unless_told(api: fragment.bridge.api.Api, ts: fragment.bridge.runtime.TurnStart, before: Option<fragment.bridge.note.Before>) -> Option<str> needs { bridge.All } {
+    if ts.note.is_some() { .None } else { cut_note(api, ts, before) }
+}
+
+/// `forgotten_note`, when its runtime is `behind`; else nothing to tell.
+priv fn forgotten_when(api: fragment.bridge.api.Api, ts: fragment.bridge.runtime.TurnStart, behind: bool) -> Option<Option<str>> needs { bridge.All } {
+    if behind { forgotten_note(api, ts) } else { .Some(.None) }
+}
+
+/// What a chat continued from its owner's Session Archive was (note.rs,
+/// `history`), at the agent's first turn there: no turn of its own started
+/// in the chat before this one's claim (its `work` read back to the
+/// channel's start), and the chat's first records hold its owner's
+/// `history`. `None` otherwise, or when the chat did not answer.
+fn history_note(api: fragment.bridge.api.Api, ts: fragment.bridge.runtime.TurnStart) -> Option<str> needs { bridge.All } {
+    let claim = ts.claim_seq?
+    let (agent, chat, me) = (ts.agent.fragment.clone(), ts.fragment.clone(), ts.agent.identity.clone())
+    let budget: fragment.bridge.history.Budget = std.Default.default()
+    match (try read_back(api, agent, chat, fragment.bridge.records.WORK, claim, { rs => started_any(rs, me) }, mut budget)) {
+        .Ok(read) => if started_any(read.0, me) || !read.1 {
+            return .None
+        },
+        .Err(e) => {
+            unread(ts.turn, .Some("history"), e.why())
+            return .None
+        }
+    }
+    let first = match (try api.records(agent, chat, fragment.bridge.records.CHAT, 0, fragment.bridge.limits.HISTORY_SCAN_RECORDS)) {
+        .Ok(page) => page,
+        .Err(e) => {
+            unread(ts.turn, .Some("history"), fragment.bridge.history.Unavailable.from_api_error(e).why())
+            return .None
+        }
+    }
+    let text = seq.find_map(first.records, { r => fragment.bridge.note.history(r, ts.agent.owner) })?
+    fragment.bridge.log.event("note", js.obj([("turn", js.of(ts.turn)), ("history", js.yes(true)), ("bytes", js.of(text.len()))]))
+    .Some(text)
+}
+
+/// Whether any turn of `me`'s starts here.
+priv fn started_any(rs: [fragment.bridge.records.Record], me: str) -> bool {
+    rs.any({ r => r.principal == me && js.word(r.body, "kind") == "turn.start" })
+}
+
+/// The chat, told to a runtime whose memory of it is behind (`note_for`;
+/// note.rs, `exchanges` and `recap`): its messages before the turn's own
+/// (for a turn no message of this chat started, those said by its claim),
+/// since the agent joined (its `members` row) and its owner's newest `/new`
+/// it ran, read back from `chat` until the note is full; `work` back from
+/// the claim to their turns' starts, for their tools and that `/new`; and
+/// the names of whoever else said them (`__people`, within the note's own
+/// time; unread, they are `Someone`). One `Budget`, each read complete or
+/// none. `Some(None)` when there is nothing to tell; `None` when the chat
+/// did not answer.
+fn forgotten_note(api: fragment.bridge.api.Api, ts: fragment.bridge.runtime.TurnStart) -> Option<Option<str>> needs { bridge.All } {
+    match (try forgotten(api, ts)) {
+        .Ok(told) => told,
+        .Err(e) => {
+            unread(ts.turn, .Some("forgotten"), e.why())
+            .None
+        }
+    }
+}
+
+/// The records of a page, or why not.
+priv fn claimed_at(api: fragment.bridge.api.Api, agent: str, chat: str, claim: u64) -> Result<fragment.bridge.api.Page, fragment.bridge.api.ApiError> needs { bridge.All } {
+    try api.records(agent, chat, fragment.bridge.records.WORK, claim.saturating_sub(1), 1)
+}
+
+priv fn members_of(api: fragment.bridge.api.Api, agent: str, chat: str) -> Result<Vec<fragment.bridge.api.Member>, fragment.bridge.api.ApiError> needs { bridge.All } {
+    try api.members(agent, chat)
+}
+
+/// `work` back from `claim` to before `oldest`, and to the start of each
+/// turn of `replied`.
+priv fn work_back(api: fragment.bridge.api.Api, agent: str, chat: str, me: str, claim: u64, oldest: i64, replied: [str], left: fragment.bridge.history.Budget) -> Result<(Vec<fragment.bridge.records.Record>, bool), fragment.bridge.history.Unavailable> needs { bridge.All } {
+    let budget = left.clone()
+    try read_back(api, agent, chat, fragment.bridge.records.WORK, claim, { rs => !rs.is_empty() && rs[0].at < oldest && all_started(rs, me, replied) }, mut budget)
+}
+
+priv fn all_started(rs: [fragment.bridge.records.Record], me: str, turns: [str]) -> bool {
+    turns.all({ t => starts(rs, me, t) })
+}
+
+/// Whether the recap of these is full, or nothing before them is told.
+priv fn recap_full(rs: [fragment.bridge.records.Record], me: str, owner: str, since: i64, until: i64) -> bool {
+    let (said, begins) = fragment.bridge.note.exchanges(rs, me, owner, since, until)
+    begins || fragment.bridge.note.recap_bytes(said) >= fragment.bridge.limits.HISTORY_NOTE_MAX_BYTES
+}
+
+/// The names of those others, within `by`: none when they do not read.
+priv fn names_of(api: fragment.bridge.api.Api, turn: str, agent: str, chat: str, others: [str], began: u64) -> sorted.Map<str, str> needs { bridge.All } {
+    if others.is_empty() {
+        return sorted.Map.new()
+    }
+    // within the note's own time, the recap's spare kept
+    let by = std.num.min(began + os.ms(fragment.bridge.limits.NOTE_READ_MS_MAX - fragment.bridge.limits.RECAP_SPARE_MS), clock.now() + os.ms(fragment.bridge.limits.NAMES_READ_MS_MAX))
+    let why = match try { with_timeout(std.time.nanos(by.saturating_sub(clock.now()))) { try api.people(agent, chat, others) } } {
+        .Ok(.Ok(names)) => return names,
+        .Ok(.Err(e)) => "$e",
+        .Err(_) => "the names answered too slowly",
+    }
+    fragment.bridge.log.event("note.names_unread", js.obj([("turn", js.of(turn)), ("why", js.of(why))]))
+    sorted.Map.new()
+}
+
+/// `forgotten_note`, or why the chat did not answer.
+priv fn forgotten(api: fragment.bridge.api.Api, ts: fragment.bridge.runtime.TurnStart) -> Option<Option<str>> needs { bridge.All } fails { fragment.bridge.history.Unavailable } {
+    let claim = ts.claim_seq?
+    let (agent, chat, me, owner) = (ts.agent.fragment.clone(), ts.fragment.clone(), ts.agent.identity.clone(), ts.agent.owner.clone())
+    let began = clock.now()
+    // the turn's claim names what started it; the agent's row, when it joined
+    let (claimed, members) = all { claimed_at(api, agent, chat, claim), members_of(api, agent, chat) }
+    let page = match claimed {
+        .Ok(page) => page,
+        .Err(e) => fail fragment.bridge.history.Unavailable.from_api_error(e),
+    }
+    let members = match members {
+        .Ok(ms) => ms,
+        .Err(e) => fail fragment.bridge.history.Unavailable.from_api_error(e),
+    }
+    let claimed = seq.find(page.records, { r => r.seq == claim && r.principal == me && js.word(r.body, "kind") == "turn.start" && js.at(r.body, "turn") == js.of(ts.turn) })
+    let row = seq.find(members, { m => m.principal == me })
+    let (.Some(claimed), .Some(row)) = (claimed, row) else {
+        fragment.bridge.log.event("note.unread", js.obj([
+            ("turn", js.of(ts.turn)),
+            ("forgotten", js.yes(true)),
+            ("why", js.text("its claim, or its agent's membership, is not where the turn says")),
+        ]))
+        return .None
+    }
+    let since = row.added_at
+    let cause = (try js.read<fragment.bridge.records.Cause>(js.at(claimed.body, "cause").clone())).ok()
+    let in_chat: Option<u64> = if cause is .Some(c) && c.fragment == chat && c.channel == fragment.bridge.records.CHAT { .Some(c.seq) } else { .None }
+    let until = if in_chat.is_some() { std.i64.MAX } else { claimed.at }
+    let budget: fragment.bridge.history.Budget = std.Default.default()
+    let before = 0u64
+    if in_chat is .Some(at) {
+        before = at
+    } else {
+        let _ = budget.request()?
+        before = tail_of(api, agent, chat, fragment.bridge.records.CHAT)?.saturating_add(1)
+    }
+    // small pages: a page of the chat's longest records is one answer still
+    let (read, from_start) = read_pages(api, agent, chat, fragment.bridge.records.CHAT, before, (fragment.bridge.limits.RECAP_PAGE_RECORDS, fragment.bridge.limits.RECAP_SCAN_RECORDS), { rs => recap_full(rs, me, owner, since, until) }, mut budget)?
+    let (said, begins) = fragment.bridge.note.exchanges(read, me, owner, since, until)
+    if said.is_empty() {
+        fragment.bridge.log.event("note.none", js.obj([("turn", js.of(ts.turn)), ("forgotten", js.yes(true)), ("why", js.text("nothing said here before it to tell"))]))
+        return .Some(.None)
+    }
+    let oldest = said[0].at
+    // their turns' starts and steps: `work` back from the claim to before
+    // the oldest of them, and to the start of each turn a reply names
+    let own = seq.keep(said, { r => fragment.bridge.note.own_words(r.principal, r.body, me, owner) })
+    let replied = seq.filter_map(own, { r => js.at(r.body, "turn").as_str().map({ move t => t.clone() }) })
+    // and whoever else said them, by name, beside it: a name not read in
+    // time is `Someone`, and the note goes on
+    let others = sorted.Set.of(seq.keep(seq.map(said, { r => r.principal.clone() }), { p => p != me && p != owner })).list()
+    let (work, names) = all { work_back(api, agent, chat, me, claim, oldest, replied, budget), names_of(api, ts.turn, agent, chat, others, began) }
+    let work = match work {
+        .Ok(read) => read.0,
+        .Err(e) => fail e,
+    }
+    // a `/new` it ran began its runtime's conversation again (one naming no
+    // agent was the lead's then): nothing before it is told, nor what it
+    // said of the `/new` itself (a new conversation is behind nothing)
+    if fragment.bridge.note.restarted(read, work, me, owner, chat) is .Some(at) {
+        let new = fragment.bridge.records.turn_id(agent, chat, fragment.bridge.records.CHAT, at)
+        said = seq.keep(said, { r => r.seq > at && js.at(r.body, "turn") != js.of(new) })
+        begins = true
+    }
+    let .Some(text) = fragment.bridge.note.recap(said, work, me, owner, names, chat, begins || from_start) else {
+        fragment.bridge.log.event("note.none", js.obj([
+            ("turn", js.of(ts.turn)),
+            ("forgotten", js.yes(true)),
+            ("why", js.text("nothing said here since its /new to tell")),
+        ]))
+        return .Some(.None)
+    }
+    fragment.bridge.log.event("note", js.obj([
+        ("turn", js.of(ts.turn)),
+        ("forgotten", js.yes(true)),
+        ("messages", js.of(said.len())),
+        ("bytes", js.of(text.len())),
+    ]))
+    .Some(.Some(text))
+}
+
+/// What the journal says of the agent's turns before this one in its chat
+/// (`work` read back from the turn's claim): its turn before (note.rs
+/// `previous`), and whether its runtime, last handed `seen` there
+/// (crate::seen; `None`: it keeps no memory), missed one that ran (note.rs
+/// `behind`; `None` when the read does not reach far enough to say, as the
+/// turn before may not: `Unread`). `None` when the journal did not answer.
+fn before(api: fragment.bridge.api.Api, ts: fragment.bridge.runtime.TurnStart, seen: Option<Option<str>>) -> Option<(fragment.bridge.note.Before, Option<bool>)> needs { bridge.All } {
+    let claim = ts.claim_seq?
+    let (agent, chat, me) = (ts.agent.fragment.clone(), ts.fragment.clone(), ts.agent.identity.clone())
+    let budget: fragment.bridge.history.Budget = std.Default.default()
+    let (work, from_start) = match (try read_back(api, agent, chat, fragment.bridge.records.WORK, claim, { rs => says_before(rs, me, seen) }, mut budget)) {
+        .Ok(read) => read,
+        .Err(e) => {
+            unread(ts.turn, .None, e.why())
+            return .None
+        }
+    }
+    let before = fragment.bridge.note.previous(work, me, from_start)
+    if before == fragment.bridge.note.Before.Unread {
+        fragment.bridge.log.event("note.unread", js.obj([
+            ("turn", js.of(ts.turn)),
+            ("why", js.text("the agent's turn before is further back than a note reads")),
+            ("read", js.of(work.len())),
+        ]))
+    }
+    let behind: Option<bool> = match seen {
+        .Some(s) => fragment.bridge.note.behind(work, me, s, from_start),
+        .None => .Some(false),
+    }
+    .Some((before, behind))
+}
+
+/// Whether these say the turn before, and whether its runtime is behind.
+priv fn says_before(rs: [fragment.bridge.records.Record], me: str, seen: Option<Option<str>>) -> bool {
+    if fragment.bridge.note.previous(rs, me, false) == fragment.bridge.note.Before.Unread {
+        return false
+    }
+    match seen {
+        .Some(s) => fragment.bridge.note.behind(rs, me, s, false).is_some(),
+        .None => true,
+    }
+}
+
+/// The note of a cut turn (note.rs), from its chat's journal alone: the
+/// agent's turn before it there (`before`; a continuation's, the turn it
+/// continues, read back to it); when a restart cut that turn, the record it
+/// answered and what it had replied (`chat` back from its tail to that
+/// turn's cause, or its start). `None` when nothing was cut, or the journal
+/// did not answer.
+fn cut_note(api: fragment.bridge.api.Api, ts: fragment.bridge.runtime.TurnStart, before: Option<fragment.bridge.note.Before>) -> Option<str> needs { bridge.All } {
+    let claim = ts.claim_seq?
+    let (agent, chat, me) = (ts.agent.fragment.clone(), ts.fragment.clone(), ts.agent.identity.clone())
+    // a cut turn's continuation is told of that turn, whatever ran between
+    // (engine.rs, `continue_turn`); any other turn, of the agent's turn
+    // before it when that one was cut
+    let cut = match ts.continues {
+        .Some(continues) => {
+            let budget: fragment.bridge.history.Budget = std.Default.default()
+            let (work, _) = match (try read_back(api, agent, chat, fragment.bridge.records.WORK, claim, { rs => starts(rs, me, continues) }, mut budget)) {
+                .Ok(read) => read,
+                .Err(e) => {
+                    unread(ts.turn, .None, e.why())
+                    return .None
+                }
+            }
+            let .Some(c) = fragment.bridge.note.turn(work, me, continues) else {
+                fragment.bridge.log.event("note.unread", js.obj([
+                    ("turn", js.of(ts.turn)),
+                    ("why", js.text("the cut turn it continues is further back than a note reads")),
+                    ("read", js.of(work.len())),
+                ]))
+                return .None
+            }
+            c
+        }
+        .None => match before ?? .Unread {
+            .Cut(c) => c.clone(),
+            .Kept | .Unread => return .None,
+        },
+    }
+    // the cut turn's replies, from the chat's tail back to its cause (or,
+    // for a routine, to its start: a reply comes after its turn's claim);
+    // what it asked and said are the note's detail, so one that does not
+    // read leaves the note without it
+    let in_chat = cut.cause.fragment == chat && cut.cause.channel == fragment.bridge.records.CHAT
+    let said: Vec<fragment.bridge.records.Record> = match (try replies_back(api, agent, chat, cut, in_chat)) {
+        .Ok(rs) => rs,
+        .Err(e) => {
+            unread(ts.turn, .None, e.why())
+            []
+        }
+    }
+    let cause = seq.find(said, { r => in_chat && r.seq == cut.cause.seq })
+    if cause.is_none() {
+        match (try api.records(agent, cut.cause.fragment, cut.cause.channel, cut.cause.seq.saturating_sub(1), 1)) {
+            .Ok(p) => cause = seq.find(p.records, { r => r.seq == cut.cause.seq }),
+            .Err(e) => unread(ts.turn, .None, fragment.bridge.history.Unavailable.from_api_error(e).why()),
+        }
+    }
+    let asked: Option<str> = if cause is .Some(c) { fragment.bridge.note.asked(c) } else { .None }
+    let text = fragment.bridge.note.text(cut, asked, fragment.bridge.note.replies(said, me, cut.turn))
+    fragment.bridge.log.event("note", js.obj([
+        ("turn", js.of(ts.turn)),
+        ("cut", js.of(cut.turn)),
+        ("steps", js.of(cut.steps_total)),
+        ("bytes", js.of(text.len())),
+    ]))
+    .Some(text)
+}
+
+/// The chat back from its tail to where the cut turn's replies begin.
+priv fn replies_back(api: fragment.bridge.api.Api, agent: str, chat: str, cut: fragment.bridge.note.Cut, in_chat: bool) -> Vec<fragment.bridge.records.Record> needs { bridge.All } fails { fragment.bridge.history.Unavailable } {
+    let tail = tail_of(api, agent, chat, fragment.bridge.records.CHAT)?
+    let budget: fragment.bridge.history.Budget = std.Default.default()
+    let (rs, _) = read_back(api, agent, chat, fragment.bridge.records.CHAT, tail + 1, { rs => !rs.is_empty() && (rs[0].at < cut.started_at || (in_chat && rs[0].seq <= cut.cause.seq)) }, mut budget)?
+    rs
+}

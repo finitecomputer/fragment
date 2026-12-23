@@ -1,0 +1,169 @@
+/// The runner's own server, as its door meets it.
+namespace fragment.simplex_door
+
+/// The runner's own server, its loop the test's: what reaches it is
+/// answered by `answers` (a reply's text kept in `taken`).
+struct Served {
+    listener: net.Listener,
+    url: str,
+    to: chan.Queue<Msg>,
+    stop: chan.Watch<bool>,
+    looping: chan.Watch<bool>,
+    taken: chan.Queue<str>,
+    client: http.Client,
+}
+
+priv fn served(looping: bool) -> Served needs { bridge.All } {
+    let listener = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a socket")
+    let port = base.sure((try listener.port()), "its port")
+    Served {
+        listener: move listener,
+        url: "http://127.0.0.1:$port",
+        to: chan.Queue.new<Msg>(4),
+        stop: chan.Watch.new(false),
+        looping: chan.Watch.new(looping),
+        taken: chan.Queue.new<str>(8),
+        client: http.Client.new(http.Options {}),
+    }
+}
+
+priv fn Served.free(move me: Served) needs { bridge.All } {
+    let Served { listener, url: _, to, stop, looping, taken, client } = move me
+    listener.close()
+    Msg.let_go(move to)
+    stop.free()
+    looping.free()
+    taken.free()
+    client.free()
+}
+
+priv fn Served.runs(me: Served) needs { bridge.All } {
+    http.serve(me.listener, me.stop, http.Limits {}, { mut call => handle(me.to, me.looping, mut call) })
+}
+
+/// Its loop, till its asks end: each answered `body`, 200.
+priv fn Served.loops(me: Served, body: str) needs { bridge.All } {
+    loop {
+        match move me.to.recv() {
+            .None => return,
+            .Some(m) => me.answers(move m, body),
+        }
+    }
+}
+
+priv fn Served.answers(me: Served, move m: Msg, body: str) needs { bridge.All } {
+    match move m {
+        .Asked { asked, answer: tx } => {
+            if asked is .Reply { text, .. } {
+                let _ = me.taken.send(text.clone())
+            }
+            let _ = tx.send(answer(200, body))
+        }
+        m => Msg.drop(move m),
+    }
+}
+
+/// One ask of it; what it answered.
+priv fn Served.asked(me: Served, ask: http.Ask) -> http.Whole needs { bridge.All } {
+    base.sure((try me.client.whole(ask, 1 << 20)), "an answer")
+}
+
+/// Whether `r` is named by its bytes' SHA-256.
+priv fn named(r: http.Whole) -> bool {
+    fragment.simplex_door.door.whole(r.body, r.headers.get(fragment.simplex_door.door.SHA_HEADER))
+}
+
+/// `act` while it is served and its loop runs, each ask answered `body`.
+priv fn with_loop<T: std.Portable>(s: Served, body: str, act: || -> T) -> T needs { bridge.All } {
+    scope {
+        let serving = fork { s.runs() }
+        let looping = fork { s.loops(body) }
+        let got = act()
+        let _ = s.stop.set(true)
+        s.to.close()
+        std.tasks.Task.join_ok(move serving)
+        std.tasks.Task.join_ok(move looping)
+        got
+    }
+}
+
+/// `act` while it is served and nothing reads its asks yet.
+priv fn before_loop<T: std.Portable>(s: Served, act: || -> T) -> T needs { bridge.All } {
+    let got = scope {
+        let serving = fork { s.runs() }
+        let got = act()
+        let _ = s.stop.set(true)
+        std.tasks.Task.join_ok(move serving)
+        got
+    }
+    let _ = s.stop.set(false)
+    got
+}
+
+/// Goal: a reply its door sends is taken only as its door hashed it:
+/// one damaged on its way (FIN-775), or naming no SHA-256, is refused
+/// (422) before anything reaches the runner, so its door asks again;
+/// one whole is taken. Method: the runner's own server, one reply
+/// sent with one byte flipped after its hashing, then whole.
+test "a reply damaged on its way is refused before anything" {
+    provide { bridge.Host } {
+        let s = served(true)
+        let whole = "{\"key\":\"k1\",\"text\":\"hello\"}"
+        let sha = fragment.simplex_door.files.sha256_hex(std.bytes.of_str(whole))
+        // whatever reaches the runner is answered as taken, and kept
+        let (damaged, unnamed, sent) = with_loop(s, "{}", { => (
+            s.asked(a_reply(s, "{\"key\":\"k1\",\"text\":\"hellp\"}", .Some(sha.clone()))).status,
+            s.asked(a_reply(s, whole, .None)).status,
+            s.asked(a_reply(s, whole, .Some(sha.clone()))).status,
+        ) })
+        assert damaged == 422 && unnamed == 422 && sent == 200
+        assert s.taken.recv_within(os.ms(20)) == .Some("hello")
+        assert s.taken.len() == 0 // only the whole reply reaches the runner
+        s.free()
+    }
+}
+
+/// `body` sent as its door sends a reply, named by `sha`.
+priv fn a_reply(s: Served, body: str, sha: Option<str>) -> http.Ask {
+    let a = http.ask("POST", "${s.url}/reply").header(fragment.simplex_door.door.MARK_HEADER, "3").with(std.bytes.of_str(body))
+    if sha is .Some(sha) {
+        a = a.header(fragment.simplex_door.door.SHA_HEADER, sha)
+    }
+    a
+}
+
+/// Goal: every answer its door reads names its SHA-256, as its runner
+/// made it, whatever the answer (a refusal, a state, a reply's), so its
+/// door uses none that came damaged (Codex's round on 45fc87eee: a
+/// state's invitation one character off would still parse). Method: the
+/// runner's own server, a refusal before its loop runs, then a state.
+test "every answer names its sha256" {
+    provide { bridge.Host } {
+        let s = served(false)
+        let (early, late) = with_loop(s, "{\"phase\":\"inviting\",\"link\":\"simplex:/invitation#abc\"}", { => {
+            let early = s.asked(http.ask("GET", "${s.url}/state"))
+            let _ = s.looping.set(true)
+            (early, s.asked(http.ask("GET", "${s.url}/state")))
+        } })
+        assert early.status == 503 && named(early) // a refusal, named
+        assert late.status == 200 && named(late) // a state, named
+        s.free()
+    }
+}
+
+/// Goal: its door's calls are answered at once while its save restores
+/// (asked again, as a copy damaged on its way is) and its core starts:
+/// 503, never left waiting (its door's state read hung 60 s on one in
+/// the e2e), then taken once its loop runs. Method: the runner's own
+/// server, its loop not yet running, then running.
+test "its doors calls are answered at once before it runs" {
+    provide { bridge.Host } {
+        let s = served(false)
+        let early = before_loop(s, { => s.asked(http.ask("GET", "${s.url}/state").timeout(os.secs(2))).status })
+        assert early == 503
+        let _ = s.looping.set(true)
+        let taken = with_loop(s, "{}", { => s.asked(http.ask("GET", "${s.url}/state")).status })
+        assert taken == 200 // taken once its loop runs
+        s.free()
+    }
+}

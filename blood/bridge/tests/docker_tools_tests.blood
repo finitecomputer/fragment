@@ -1,0 +1,558 @@
+/// The Docker tests (`docker_tests` says what they are): its tools, catalogs and skills.
+namespace fragment.bridge.tests.docker
+
+/// Goal: offered operator placeholders select Hermes' real backends;
+/// removing them restores its defaults. Two FAL scopes submit interleaved,
+/// then their result workers run outside either scope, retaining each key
+/// (Hermes' own direct client, one per profile and key since v0.23); a
+/// call with no scoped key signs with its own profile's `.env` placeholder.
+/// Only the vendor HTTP transport is faked, never the SDK or profile writer.
+@tag("docker")
+test "tool profiles select offered operator keys" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, _chat, c) = hermes_running(ground, model)
+            let absent = juniper_config(c)
+            for selection in ["web:", "image_gen:", "tts:", "cloud_provider:"] {
+                assert !absent.contains(selection) // no offered provider: {absent}
+            }
+            let credentials = seq.map([
+                ("firecrawl", "FIRECRAWL_API_KEY"), ("fal", "FAL_KEY"),
+                ("elevenlabs", "ELEVENLABS_API_KEY"), ("browser-use", "BROWSER_USE_API_KEY"),
+                ("perplexity", "PERPLEXITY_API_KEY"), ("xai", "XAI_API_KEY"),
+            ], { pair => js.obj([
+                ("provider", js.of(pair.0)),
+                ("kind", js.text("operator")),
+                ("env", js.list([js.of(pair.1)])),
+                ("placeholder", js.of("fck_${pair.0}_${std.text.repeat("a", 32)}")),
+                ("hosts", js.list([js.text("api.test")])),
+            ])
+            })
+            given_credentials(fake, [], credentials)
+            let t = clock.now()
+            while !juniper_config(c).contains("  cloud_provider: \"local\"") {
+                holds(c, clock.now() - t < os.secs(30), "profile did not refresh: ${juniper_config(c)}")
+                let _ = task.sleep(os.ms(250))
+            }
+            let checked = hermes_python(c, ["HERMES_HOME=/data/hermes/profiles/juniper--k3x9"], r#"
+import json, sys
+from hermes_cli.config import load_config
+from agent.secret_scope import set_secret_scope, reset_secret_scope
+from tools.tool_backend_helpers import read_selection
+from tools import image_generation_tool as images
+from pm.extras import available
+cfg = load_config()
+assert cfg['web']['backend'] == cfg['web']['search_backend'] == cfg['web']['extract_backend'] == 'firecrawl'
+assert cfg['image_gen']['provider'] == 'fal' and cfg['image_gen']['model'] == 'fal-ai/flux-2/klein/9b'
+assert cfg['tts']['provider'] == 'elevenlabs'
+assert cfg['browser']['cloud_provider'] == 'local' and cfg['browser']['executable_path'] == '/opt/fragment/bin/chromium'
+assert all(available(e) for e in ('edge-tts', 'firecrawl', 'fal', 'tts-premium'))
+import fal_client, httpx
+real = fal_client.SyncClient
+seen, clients = [], []
+def transport(request):
+    seen.append(request.headers['Authorization'])
+    if request.method == 'POST':
+        body = {'request_id': 'test', 'status_url': 'https://queue.fal.run/status',
+                'response_url': 'https://queue.fal.run/result', 'cancel_url': 'https://queue.fal.run/cancel'}
+    elif request.url.path == '/status':
+        body = {'status': 'COMPLETED', 'logs': None, 'metrics': {}}
+    else:
+        body = {'images': []}
+    return httpx.Response(200, json=body)
+def client(**kwargs):
+    c = real(**kwargs)
+    c.__dict__['_client'] = httpx.Client(transport=httpx.MockTransport(transport), headers={'Authorization': c._auth.header_value})
+    clients.append(c)
+    return c
+fal_client.SyncClient = client
+handles = []
+for letter in ('a', 'b'):
+    token = set_secret_scope({'FAL_KEY': 'fck_fal_' + letter * 32})
+    try:
+        assert read_selection('image_gen') == 'fal'
+        handles.append(images._submit_fal_request(cfg['image_gen']['model'], {'prompt': 'test'}))
+    finally:
+        reset_secret_scope(token)
+assert seen == ['Key fck_fal_' + 'a' * 32, 'Key fck_fal_' + 'b' * 32]
+for handle in handles:
+    assert handle.get() == {'images': []}
+assert seen[2:] == ['Key fck_fal_' + 'a' * 32] * 2 + ['Key fck_fal_' + 'b' * 32] * 2
+assert len(clients) == 2, 'one client per key, never one per call'
+token = set_secret_scope({})
+try:
+    images._submit_fal_request(cfg['image_gen']['model'], {'prompt': 'test'})
+finally:
+    reset_secret_scope(token)
+assert seen[6:] == ['Key fck_fal_' + 'a' * 32], 'no scoped key: its own profile\'s placeholder, from its .env'
+assert len(seen) == 7
+print(json.dumps({'selections': True, 'extras': True, 'scoped_fal': True}))
+"#)
+            assert checked == js.obj([("selections", js.yes(true)), ("extras", js.yes(true)), ("scoped_fal", js.yes(true))])
+            given_credentials(fake, [], [])
+            let t = clock.now()
+            while juniper_config(c) != absent {
+                holds(c, clock.now() - t < os.secs(30), "revoked selections remain: ${juniper_config(c)}")
+                let _ = task.sleep(os.ms(250))
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+// ---- Hermes' catalog refresh under the hold (2026-10-07:
+// `held_nothing_under_data_changes` failed once, in a parallel run, when the
+// refresh landed inside its hold) ----
+
+/// What the gateway's `_model_catalog_refresh_watcher` (Hermes'
+/// gateway/run_watchers.py) runs at each tick, 30 s after it starts and
+/// every 20 minutes: `refresh_catalogs`, which first refreshes the manifest
+/// (`get_catalog(force_refresh=True)`), then OpenRouter's and Nous' lists.
+const REFRESH: str = "import json\nfrom hermes_cli import model_catalog as m\nenabled = m._load_catalog_config()['enabled']\nrefreshed = m.refresh_catalogs()\nprint(json.dumps({'enabled': enabled, 'refreshed': refreshed, 'catalog': m.get_catalog(force_refresh=True)}))"
+
+/// Goal: Hermes' model-catalog refresh, which wrote four caches in its home
+/// whenever its timer landed inside a hold (2026-10-07), writes nothing in
+/// our image, held or not: `model_catalog.enabled: false` in the managed
+/// overlay (docs/computers.md, "What changes under the hold"); and a
+/// wake from a save whose catalog caches are torn answers as any other, so
+/// a torn cache never breaks Hermes on wake.
+/// Method: Hermes held; the watcher's own refresh forced inside the hold,
+/// as the gateway runs it, with the image's overlay: it reads the catalog
+/// off, fetches and writes nothing, and nothing the save keeps changes but
+/// what Hermes' timers rewrite whole (`kept_hot`). Then the same manifest
+/// refresh with the catalog on (a managed overlay of this test's, the
+/// manifest a local file, so no network): the write the failure saw, a
+/// cache file the save keeps, rewritten under the hold. Then each of the
+/// four torn as an older save could carry them (invalid UTF-8 cut short,
+/// JSON cut short, empty, not JSON, and a temp file caught mid-write), the
+/// save taken, the computer stopped and woken from it as the platform does
+/// (`RESTORE_PENDING`, its check, the gate), and a message answered.
+@tag("docker")
+test "a catalog refresh forced under the hold writes nothing" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (x, c) = Expiry.start(ground, model)
+            let chat = x.chat
+            // held once Hermes' start-up writes are done: its kanban dispatcher
+            // makes its board's database some seconds after the gateway starts, and
+            // until its first page is written (a WAL database's file starts empty)
+            // it is no database the hold copies, so its `-wal` and `-shm` would
+            // change inside the hold, named by nothing (seen under load, 2026-10-08)
+            let t = clock.now()
+            // bounded: two minutes
+            while c.exec_out(["head", "-c", "15", "/data/hermes/kanban.db"]) != "SQLite format 3" {
+                assert (clock.now() - t) < os.secs(120) // Hermes never wrote its kanban board's database
+                let _ = task.sleep(os.ms(500))
+            }
+            os.warn("catalog: Hermes' kanban board written ${(clock.now() - t) / os.ms(1)} ms after its first reply")
+            let left_out = holding(c)
+            let before = files_of(c, left_out)
+            let forced = hermes_python(c, [], REFRESH)
+            let after = files_of(c, left_out)
+            let changed_off = changed(before, after)
+            os.warn("catalog: forced under the hold, off: ${std.json.encode(forced)}; changed: ${base.quoted_all(changed_off)}")
+            assert js.at(forced, "enabled") == js.yes(false) // Hermes reads its catalog off, from the image's overlay: {forced}
+            assert js.at(forced, "refreshed") == js.yes(false) // the refresh fetched nothing: {forced}
+            assert js.at(forced, "catalog") == js.obj([]) // and has no catalog: {forced}
+            assert unexplained(changed_off).is_empty() // nothing the save keeps changed but what Hermes' timers rewrite whole: {:?}
+            for cache in CATALOG_CACHES {
+                assert !c.exec(["test", "-e", "/data/hermes/cache/$cache"]) // no {cache}
+            }
+
+            // what the failure saw: the catalog on, its manifest a local file
+            let manifest = js.obj([
+                ("version", js.of(1i64)),
+                ("providers", js.obj([
+                    ("openrouter", js.obj([("models", js.list([js.obj([("id", js.text("fragment/test")), ("description", js.text("a test's"))])]))])),
+                ])),
+            ])
+            let overlay = "model_catalog:\n  enabled: true\n  url: \"file:///tmp/catalog-on/model-catalog.json\"\n"
+            let setup = "mkdir -p /tmp/catalog-on && printf '%s' \"$1\" > /tmp/catalog-on/config.yaml && printf '%s' \"$2\" > /tmp/catalog-on/model-catalog.json && chmod -R a+rX /tmp/catalog-on"
+            assert c.exec(["sh", "-c", setup.clone(), "sh", overlay.clone(), std.json.encode(manifest)]) // the test's overlay
+            let before = files_of(c, left_out)
+            let on = hermes_python(c, ["HERMES_MANAGED_DIR=/tmp/catalog-on"], "import json\nfrom hermes_cli import model_catalog as m\nprint(json.dumps({'enabled': m._load_catalog_config()['enabled'], 'catalog': m.get_catalog(force_refresh=True)}))")
+            let after = files_of(c, left_out)
+            let changed_on = changed(before, after)
+            os.warn("catalog: forced under the hold, on: ${std.json.encode(on)}; changed: ${base.quoted_all(changed_on)}")
+            assert js.at(on, "enabled") == js.yes(true) // {on}
+            assert js.at(on, "catalog") == manifest // the manifest fetched: {on}
+            assert unexplained(changed_on) == ["/data/hermes/cache/model_catalog.json"] // on, the refresh rewrites a cache the save keeps, under the hold
+            whole(c, changed_on)
+
+            // the four torn, as an older save could carry them; then a sleep and a wake
+            let tear = "cd /data/hermes/cache && printf '{\"version\": 1, \"providers\": {\"openrouter\": {\"mo\\377\\376' > model_catalog.json && printf '{\"fetched_at\": 17' > openrouter_curated_catalog.json && : > nous_recommended_cache.json && printf 'not json' > reasoning_caps.json && printf '{\"version\": 1, \"prov' > .model_catalog_torn.tmp"
+            let (code, said) = c.exec_code(["/command/s6-setuidgid", "hermes", "sh", "-c", tear.clone()])
+            assert code == 0 // the caches torn: {said}
+            let torn = c.exec_out(["sh", "-c", "cd /data/hermes/cache && sha256sum model_catalog.json openrouter_curated_catalog.json nous_recommended_cache.json reasoning_caps.json .model_catalog_torn.tmp"])
+            let dir = fresh_dir("catalog-torn")
+            let save = paths.join(dir, "asleep.tar")
+            let _ = save_data(c, left_out, save)
+            let (took, _) = c.sigterm()
+            os.warn("catalog: held, saved with torn caches, stopped (${took / os.ms(1)} ms to exit)")
+            c.drop()
+            x.fake.until(30_000, "its sockets closed", { w => w.follows() == 0 })
+            let next = x.say("good morning")
+            let c = x.container(model, [("RESTORE_PENDING", "1")])
+            c.restore(save)
+            let (code, said) = c.exec_code(["/usr/local/bin/computer-check"])
+            assert code == 0 // the save checks: {said}
+            assert c.exec_out(["sh", "-c", "cd /data/hermes/cache && sha256sum model_catalog.json openrouter_curated_catalog.json nous_recommended_cache.json reasoning_caps.json .model_catalog_torn.tmp"]) == torn // the wake has the torn caches
+            assert c.exec(["touch", "/run/computer/restored"])
+            within(x.fake, chat, c, 240_000, "the message after the wake answered", { w => x.reply(w, next).is_some() })
+            let woke = hermes_python(c, [], REFRESH)
+            assert js.at(woke, "catalog") == js.obj([]) // woken, its catalog is still off, the torn caches unread: {woke}
+            assert x.replied(x.fake.seen(), next).contains("good morning")
+            c.drop()
+            x.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+// ---- nothing installed at run time (Paul, 2026-10-07) ----
+
+/// Goal: Hermes installs nothing at run time. Its lazy installs are off, as
+/// Hermes itself reads them, both in the gateway's own scope and in an
+/// agent's profile (upstream's image turns them on, into its home's
+/// `installs`). Its `text_to_speech` is still offered, Edge's SDK being in
+/// the image (Hermes' image leaves it to a first-use install). A feature
+/// asked for at run time (local Whisper, as a voice note's local fallback
+/// would) is refused. And nothing an install leaves is under `/data`.
+/// Method: Hermes' own PM (`lazy_installs_allowed`, `extras.available`,
+/// `ensure_import`, as its tools call it) and `check_tts_requirements`, run
+/// as its gateway runs them, in each scope; then `/data` searched.
+@tag("docker")
+test "nothing is installed at run time" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, _, c) = hermes_running(ground, model)
+            let probe: str = "import json, os\nos.chdir('/opt/hermes')\nfrom pm import lazy_installs_allowed, ensure_import\nfrom pm.extras import available\nfrom tools.tts_tool import check_tts_requirements\ntry:\n    ensure_import('stt-whisper')\n    forced = 'installed'\nexcept Exception as e:\n    forced = str(e)\nprint(json.dumps({'allow': lazy_installs_allowed(), 'edge': available('edge-tts'), 'whisper': available('stt-whisper'), 'speaks': check_tts_requirements(), 'forced': forced}))"
+            for home in ["/data/hermes", "/data/hermes/profiles/juniper--k3x9"] {
+                let seen = hermes_python(c, ["HERMES_HOME=$home"], probe)
+                os.warn("lazy: $home: ${std.json.encode(seen)}")
+                assert js.at(seen, "allow") == js.yes(false) // lazy installs are off in {home}: {seen}
+                assert js.at(seen, "edge") == js.yes(true) // Edge's SDK is in the image: {seen}
+                assert js.at(seen, "speaks") == js.yes(true) // text_to_speech is offered in {home}: {seen}
+                assert js.at(seen, "whisper") == js.yes(false) // local Whisper is not: {seen}
+                assert js.word(seen, "forced").contains("lazy installs are disabled") // an install asked for at run time is refused in {home}: {seen}
+            }
+            // no package, generation or installer cache of an install under /data
+            let left = c.exec_out(["sh", "-c", "find /data -maxdepth 7 \\( -path '*/lazy-packages/*' -o -path '*/installs/*/site-packages' -o -path '*/.cache/uv' -o -iname 'edge_tts*' -o -iname '*faster_whisper*' \\) | head -5"])
+            assert base.trimmed(left) == "" // no install left anything under /data
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+// ---- a voice memo (decision 9: a voice memo is one the agent transcribes
+// itself, through the platform's model route) ----
+
+/// Goal (decision 9; Paul, 2026-10-07): a voice note a person attaches in
+/// the chat reaches Hermes, which transcribes it through the model route's
+/// `whisper` (OpenAI's transcription shape, its agent named by its key,
+/// `agent:<name>`, since Hermes' STT client sends no header of ours; no
+/// language forced, so Whisper detects it), and answers once, having heard
+/// it: no transcript echoed as a message of its own, and no local Whisper
+/// installed for it. Method: a memo (a WAV that says its words, as the
+/// scripted model reads them) put in the chat's blobs and said as an
+/// attachment; the scripted model's calls, the turn's reply, and `/data`.
+@tag("docker")
+test "a voice memo is transcribed through the route" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let words = "please remember the blue door"
+            let audio = fragment.bridge.tests.support.model.memo(words)
+            let sha = put_blob(fake, chat, "audio/wav", audio)
+            let calls_before = model.calls().len()
+            let said = fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([
+                ("attachments", js.list([js.obj([
+                    ("sha256", js.of(sha)),
+                    ("size", js.of(audio.len())),
+                    ("type", js.text("audio/wav")),
+                    ("name", js.text("memo.wav")),
+                ])])),
+            ]))
+            let t = turn_of("juniper--k3x9", chat, said)
+            fake.until(180_000, "the memo's turn to end", { w => ended_turn(w, chat, t) })
+            let calls = model.calls()[calls_before..].to_vec()
+            let heard = seq.keep(calls, { c => c.path.ends_with("/audio/transcriptions") })
+            os.warn("memo: transcriptions ${base.quoted_all(seq.map(heard, { c => "${std.json.encode(c.body)} ${c.authorization ?? "none"}" }))}")
+            assert heard.len() == 1 // one transcription through the route: {:?}
+            let h = heard[0]
+            assert h.authorization == .Some("Bearer agent:juniper--k3x9") // its key names its agent
+            assert js.word(h.body, "model") == "whisper" && js.at(h.body, "language") == .Null && js.at(h.body, "audio_bytes") == js.of(audio.len()) // the route's whisper, the memo whole, no language forced
+            let asked = calls.any({ c => c.path.ends_with("/chat/completions") && std.json.encode(js.at(c.body, "messages")).contains(words) })
+            assert asked // the turn's model call carries what the memo said: {:#?}
+            // what the turn's model is told (Austin, 2026-11-17: his agent
+            // transcribed memos again itself): its system prompt says a memo arrives
+            // transcribed (hermes::VOICE), and its message is the shape VOICE
+            // describes, the words quoted just above Hermes' audio note, then the
+            // bridge's note naming the same recording. A Hermes that moves the
+            // quote makes VOICE false, and fails here.
+            let memo_call = base.must(seq.first(handed(model, "juniper--k3x9", words)), "the memo's turn's model call")
+            let system = told_first(memo_call)
+            assert system.contains("A voice memo arrives already transcribed: the quoted words just above the note that the user sent audio") // its system prompt says a memo is already transcribed (hermes::VOICE): {}
+            let user = content_text(last_of_users(memo_call))
+            let after = match base.split_once(user, "\"$words\"\n[User sent audio: ") {
+                .Some((_, after)) => after,
+                .None => "",
+            }
+            assert after.contains("sent a file: 'memo.wav' (audio/wav). It is on your computer at: /tmp/bridge-media/") // its message quotes the words just above Hermes' audio note, then the bridge's note: {user}
+            let replies = replies_of(fake.seen(), chat, t)
+            os.warn("memo: replies ${listed(replies)}")
+            assert replies.len() == 1 // one reply, no transcript echoed as a message of its own: {replies:?}
+            assert !js.word(replies[0], "text").contains("🎙") // {replies:?}
+            assert base.trimmed(c.exec_out(["sh", "-c", "find /data -iname '*faster_whisper*' -o -iname 'ctranslate2*' | head -3"])) == "" // no local Whisper installed for it
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (Austin, 2026-11-17: `VOICE` would reach only new chats, as every
+/// hint before it did): a chat open before an image whose relay hint
+/// changed gets the new hint at its next turn after the computer starts on
+/// it, its conversation kept; a plain restart asks nothing again. Method:
+/// a turn, then the session's stored system prompt made an older image's
+/// (no VOICE) and the boot's stamp that image's hint, a restart, the next
+/// turn's model call; then a second restart, and the boot's events.
+@tag("docker")
+test "an open chat gets a changed hint after a restart" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let before = say(fake, chat, "juniper", "remember the green gate")
+            fake.until(180_000, "the turn before the restart", { w => ended_turn(w, chat, before) })
+            // the older image's: its stored prompts without VOICE, its stamp its hint
+            // (Hermes keeps a session's prompt in `system_prompts`, by its SHA-256,
+            // which the session's `system_prompt_hash` names)
+            let older: str = r#"import hashlib, re, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+old = lambda s: re.sub(r"\n\nA voice memo arrives already transcribed:.*?type it\.", "", s, flags=re.S)
+stored = "SELECT s.id, COALESCE(sp.prompt, s.system_prompt) FROM sessions s LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash WHERE COALESCE(sp.prompt, s.system_prompt) LIKE '%A voice memo arrives already transcribed%'"
+rows = db.execute(stored).fetchall()
+for i, p in rows:
+    o = old(p)
+    h = hashlib.sha256(o.encode("utf-8")).hexdigest()
+    db.execute("INSERT OR IGNORE INTO system_prompts (hash, prompt) VALUES (?, ?)", (h, o))
+    db.execute("UPDATE sessions SET system_prompt_hash = ?, system_prompt = CASE WHEN system_prompt IS NULL THEN NULL ELSE ? END WHERE id = ?", (h, o, i))
+db.commit()
+print(len(rows), len(db.execute(stored).fetchall()))
+was = open(sys.argv[2]).read().strip()
+assert len(was) == 64 and int(was, 16) >= 0, "the stamp is today's inputs' digest: " + was
+open(sys.argv[2], "w").write("0" * 64)
+print(len(was))
+"#
+            let older = c.exec_out(["/command/s6-setuidgid", "hermes", "/opt/hermes/.venv/bin/python", "-c", older.clone(), "/data/hermes/profiles/juniper--k3x9/state.db", "/data/hermes/.fragment_prompt_inputs"])
+            let counts = seq.filter_map(base.words(older), { n => nums.read_u64(n) })
+            assert counts.len() == 3 && counts[1] == 0 && counts[0] > 0 && counts[2] > 0 // the chat's stored prompt and the stamp made the older image's: {older}
+            c.restart()
+            let after = say(fake, chat, "juniper", "what gate was it")
+            fake.until(180_000, "the turn after the restart", { w => ended_turn(w, chat, after) })
+            let call = base.must(seq.first(handed(model, "juniper--k3x9", "what gate was it")), "the turn's model call")
+            let messages = js.items(js.at(call.body, "messages"))
+            let system = told_first(call)
+            assert system.contains("A voice memo arrives already transcribed") // the open chat's prompt rebuilt with today's hint: {}
+            assert messages.any({ m => js.word(m, "role") == "user" && content_text(m).contains("remember the green gate") }) // its conversation kept: {messages:#?}
+            // a restart on the same hint asks nothing: one refresh in both starts
+            c.restart()
+            let again = say(fake, chat, "juniper", "and again")
+            fake.until(180_000, "the turn after the second restart", { w => ended_turn(w, chat, again) })
+            assert refreshed(c, "boot") == 1 // one refresh, at the first start on the changed hint: {}
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// The system prompt of `call`, or nothing.
+priv fn told_first(call: fragment.bridge.tests.support.model.Call) -> str {
+    let first = js.nth(js.at(call.body, "messages"), 0)
+    if js.word(first, "role") == "system" { content_text(first) } else { "" }
+}
+
+/// How many times the prompts were refreshed for `why`.
+priv fn refreshed(c: Container, why: str) -> u64 needs { bridge.All } {
+    seq.keep(read_lines(c.logs()), { e => js.word(e, "event") == "prompts.refreshed" && js.word(e, "why") == why }).len()
+}
+
+/// Whether the boot said `what` of its stamp since `from`.
+priv fn boot_said(c: Container, from: u64, what: str) -> bool needs { bridge.All } {
+    events_since(c.logs(), from).any({ e => js.word(e, "event") == what && js.word(e, "why") == "boot" })
+}
+
+/// Whether a managed skill's file is in place.
+priv fn skill_in(c: Container, path: str) -> bool needs { bridge.All } {
+    c.exec(["test", "-f", "/data/hermes/managed-skills/$path"])
+}
+
+/// Goal: a boot's prompt refresh that outlives its wait runs on beside the
+/// gateway and the hold's answer, which may copy a database before the
+/// refresh's request lands in it: it leaves the stamp unwritten, so the
+/// next start asks again, rather than stamp inputs a save may not hold.
+/// Method: a wait of 1 ms (`HERMES_BOOT_REFRESH_MS`), a turn (so there are
+/// databases to ask), the stamp removed, a restart; the boot's word on
+/// its stamp.
+@tag("docker")
+test "a boot refresh that outlives its wait leaves its stamp" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [("HERMES_BOOT_REFRESH_MS", "1")])
+            let said = says(fake, chat, "hello")
+            let turn = turn_of("juniper--k3x9", chat, said)
+            fake.until(180_000, "the first turn's end", { w => ended_turn(w, chat, turn) })
+            let stamp = "/data/hermes/.fragment_prompt_inputs"
+            assert c.exec(["rm", "-f", stamp.clone()]) // the stamp removed: the next start's inputs read as changed
+            let from = fragment.bridge.log.now_ms()
+            c.restart()
+            // the boot's own word on its stamp (a skills round may stamp too: its own)
+            let t = clock.now()
+            // bounded: the boot's refresh ends within a minute of the restart
+            while !(boot_said(c, from, "prompts.stamp_deferred") || boot_said(c, from, "prompts.stamped")) {
+                holds(c, clock.now() - t < os.secs(60), "the boot's refresh never ended")
+                let _ = task.sleep(os.ms(250))
+            }
+            assert boot_said(c, from, "prompts.stamp_deferred") && !boot_said(c, from, "prompts.stamped") // a refresh past its wait leaves the stamp: {words}
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (Austin, 2026-11-17: a skill's change, as a hint's, would reach
+/// only new chats): a managed skill added to its owner's set while a chat
+/// is open is in that chat's prompt at its next turn, no restart, its
+/// conversation kept; the turn before it had none. Method: an owner's
+/// skills fragment with one skill, installed every 2 s; a turn; a second
+/// skill added to the fragment; its install, then the refresh it asks for
+/// (`prompts.refreshed`, why `skills`); the next turn's model call.
+@tag("docker")
+test "an open chat lists a managed skill added while it runs" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let garden: str = "---\nname: garden-log\ndescription: Keep the garden's daily log of what was sown and watered.\n---\n# Garden log\n"
+            let seeds: str = "---\nname: seed-swap\ndescription: Trade spare seeds with the neighbours' garden club each spring.\n---\n# Seed swap\n"
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let skills = fake.skills("skills", [("skills/notes/garden-log/SKILL.md", garden)])
+            let chat = fake.chat("talk", ["juniper"])
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [("HERMES_BOOT_SKILLS_MS", "2000")])
+            fake.until(120_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+            let t = clock.now()
+            while !skill_in(c, "notes/garden-log/SKILL.md") {
+                holds(c, clock.now() - t < os.secs(60), "the first skill never installed")
+                let _ = task.sleep(os.ms(250))
+            }
+            let before = say(fake, chat, "juniper", "remember the green gate")
+            fake.until(180_000, "the turn before the new skill", { w => ended_turn(w, chat, before) })
+            let first = told_first(base.must(seq.first(handed(model, "juniper--k3x9", "remember the green gate")), "the turn's model call"))
+            assert first.contains("garden-log") && !first.contains("seed-swap") // the chat's prompt lists the set it began with: {}
+            // the owner's set gains a skill while the chat is open (the first
+            // install's own refresh, if the gateway had a database by then, is
+            // counted before it)
+            let asked_before = refreshed(c, "skills")
+            put_quietly(fake, skills, "skills/notes/seed-swap/SKILL.md", std.bytes.of_str(seeds))
+            let t = clock.now()
+            while !(skill_in(c, "notes/seed-swap/SKILL.md") && refreshed(c, "skills") > asked_before) {
+                holds(c, clock.now() - t < os.secs(60), "the new skill's install never asked a refresh")
+                let _ = task.sleep(os.ms(250))
+            }
+            let after = say(fake, chat, "juniper", "what gate was it")
+            fake.until(180_000, "the turn after the new skill", { w => ended_turn(w, chat, after) })
+            let call = base.must(seq.first(handed(model, "juniper--k3x9", "what gate was it")), "the turn's model call")
+            let messages = js.items(js.at(call.body, "messages"))
+            let system = told_first(call)
+            assert system.contains("seed-swap") // the open chat's prompt lists the new skill: {}
+            assert messages.any({ m => js.word(m, "role") == "user" && content_text(m).contains("remember the green gate") }) // its conversation kept: {messages:#?}
+            // and an install that changes nothing asks nothing more
+            let _ = task.sleep(os.secs(6))
+            assert refreshed(c, "skills") == asked_before + 1 // one refresh for the one change: {}
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+// ---- teammates asking each other (route A: images/hermes/plugins/fragment-ask) ----

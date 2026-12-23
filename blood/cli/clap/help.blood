@@ -1,0 +1,273 @@
+/// A command's help and its usage, as clap writes them: `HelpTemplate` and
+/// `Usage`, without the settings no command here uses. Text carries clap's
+/// colors (`plain` takes them off).
+namespace clap
+
+/// clap's default styles: its headings, what is typed as it stands, and what
+/// is right or wrong in an error.
+fn heading(s: str) -> str { "\u{1b}[1m\u{1b}[4m$s\u{1b}[0m" }
+fn literal(s: str) -> str { "\u{1b}[1m$s\u{1b}[0m" }
+fn wrong(s: str) -> str { "\u{1b}[33m$s\u{1b}[0m" }
+fn right(s: str) -> str { "\u{1b}[32m$s\u{1b}[0m" }
+
+/// `text` without its colors.
+pub fn plain(text: str) -> str {
+    let out = ""
+    let inside = false
+    for c in text.chars() {
+        if inside {
+            inside = c != 'm'
+        } else if c == '\u{1b}' {
+            inside = true
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+/// Help is written for a terminal this wide, whatever it is: clap measures
+/// none without its `wrap_help`, and wraps nothing.
+priv const WIDTH: u64 = 100
+
+/// `--long <NAME>`, or a positional's `<NAME>`: `required` says how its
+/// value is bracketed, and is its own setting where not given.
+fn Arg.styled(a: Arg, required: Option<bool>) -> str {
+    let name = match (a.long, a.short) {
+        (.Some(l), _) => literal("--$l"),
+        (_, .Some(s)) => literal("-$s"),
+        _ => "",
+    }
+    "$name${a.suffix(required ?? a.required)}"
+}
+
+/// `Arg`'s `Display`: how errors name it.
+pub fn Arg.shown(a: Arg) -> str {
+    plain(a.styled(.None))
+}
+
+/// `name_no_brackets`.
+fn Arg.bare_name(a: Arg) -> str {
+    if a.names.len() == 1 { a.names[0].clone() } else { std.text.join(a.names.map({ n => "<$n>" }), " ") }
+}
+
+fn Arg.suffix(a: Arg, required: bool) -> str {
+    if !a.takes_value() {
+        return ""
+    }
+    let names = if a.names.len() == 1 { seq.repeat(a.names[0], std.num.max(a.fewest, 1)) } else { a.names.clone() }
+    let shown = seq.map(seq.numbered(names), { p => {
+        let optional = if a.positional() { !required || a.fewest <= p.0 } else { a.fewest != 0 && a.fewest <= p.0 }
+        if optional { "[${p.1}]" } else { "<${p.1}>" }
+    } })
+    let value = std.text.join(shown, " ")
+    if names.len() < a.most || (a.positional() && a.action is .Append) {
+        value.push("...")
+    }
+    if a.positional() {
+        value
+    } else if a.fewest == 0 {
+        " [$value]"
+    } else {
+        " $value"
+    }
+}
+
+/// Its help, or its usage error's text, whole: `long` is `--help`'s.
+pub fn Command.help(c: Command, long: bool) -> str {
+    let long = long && c.has_long_help()
+    let out = ""
+    let about = if long { c.long_about ?? c.about } else { c.about }
+    if !about.is_empty() {
+        out.push("$about\n\n")
+    }
+    out.push("${heading("Usage:")} ${c.usage([], c.required_ids())}")
+    if !c.subs.is_empty() {
+        out.push("\n\n${heading("Commands:")}\n${subs_help(c)}")
+    }
+    let positionals = seq.keep(c.args, { a => a.positional() })
+    if !positionals.is_empty() {
+        out.push("\n\n${heading("Arguments:")}\n${args_help(positionals, long)}")
+    }
+    let options = seq.keep(c.args, { a => !a.positional() })
+    if !options.is_empty() {
+        options.sort_by_key({ a => (a.order, a.sort_key()) })
+        out.push("\n\n${heading("Options:")}\n${args_help(options, long)}")
+    }
+    out.push("\n")
+    out
+}
+
+/// Of two options with one place, the one shown first.
+fn Arg.sort_key(a: Arg) -> str {
+    if a.short is .Some(s) { "${std.text.ascii_lower_str(s)}${if std.text.ascii_lower_str(s) == s { "0" } else { "1" }}" } else { a.long.clone() ?? "{${a.id}" }
+}
+
+/// Whether help goes on the line below its name, in a list whose longest
+/// name is `longest`: where it would not fit beside it, and names are long.
+fn below(longest: u64, help: u64) -> bool {
+    let taken = longest + 4
+    WIDTH >= taken && taken > 40 && help > WIDTH - taken
+}
+
+fn spaces(n: u64) -> str {
+    " ".repeat(n)
+}
+
+/// Its name's, in a list: an option's is counted with room for `-x, `.
+fn Arg.width(a: Arg) -> u64 {
+    a.shown().len() + (if a.long.is_some() { 4u64 } else { 0u64 })
+}
+
+fn args_help(args: [Arg], long: bool) -> str {
+    let longest = seq.most(seq.map(args, { a => std.num.max(a.width(), 2) })) ?? 2
+    let next_line = long || args.any({ a => below(longest, a.help.len() + a.notes(false).len()) })
+    let shown = seq.map(args, { a => {
+        let out = "  "
+        if a.short is .Some(s) {
+            out.push(literal("-$s"))
+            out.push(if a.long.is_some() { ", " } else { "" })
+        } else if a.long.is_some() {
+            out.push("    ")
+        }
+        if a.long is .Some(l) {
+            out.push(literal("--$l"))
+        }
+        out.push(a.suffix(a.required))
+        if !next_line {
+            out.push(spaces(longest + 2 - a.width()))
+        }
+        let indent = if next_line { 10 } else { longest + 4 }
+        if next_line {
+            out.push("\n${spaces(10)}")
+        }
+        let help = if long { a.long_help ?? a.help } else { a.help }
+        let notes = a.notes(long)
+        out.push(help.replace("\n", "\n${spaces(indent)}"))
+        if !notes.is_empty() {
+            if !help.is_empty() {
+                out.push(if long { "\n\n${spaces(indent)}" } else { " " })
+            }
+            out.push(notes.replace("\n", "\n${spaces(indent)}"))
+        }
+        out
+    } })
+    std.text.join(shown, if long { "\n\n" } else { "\n" })
+}
+
+/// `[default: …]` and `[possible values: …]`.
+fn Arg.notes(a: Arg, long: bool) -> str {
+    let out: Vec<str> = []
+    if a.default is .Some(d) && a.takes_value() {
+        out.push("[default: ${escaped(d)}]")
+    }
+    if a.kind is .OneOf(of) {
+        out.push("[possible values: ${std.text.join(of.map({ v => escaped(v) }), ", ")}]")
+    }
+    std.text.join(out, if long { "\n" } else { " " })
+}
+
+/// `Escape`: quoted where it is empty or holds a space.
+fn escaped(s: str) -> str {
+    if s.is_empty() || std.bytes.of_str(s).any({ b => b == ' ' || b == '\t' || b == '\n' }) { base.quoted(s) } else { s.clone() }
+}
+
+fn subs_help(c: Command) -> str {
+    let longest = c.subs.map({ s => s.name.len() }).fold(2u64, { m, n => std.num.max(m, n) })
+    let next_line = c.subs.any({ s => below(longest, s.about.len()) })
+    std.text.join(seq.map(c.subs, { s => {
+        if next_line { "  ${literal(s.name)}\n${spaces(10)}${s.about}" } else { "  ${literal(s.name)}${spaces(longest + 2 - s.name.len())}${s.about}" }
+    } }), "\n")
+}
+
+/// The ids of the arguments that must be there whatever else is.
+fn Command.required_ids(c: Command) -> Vec<str> {
+    seq.filter_map(c.args, { a => if a.required { .Some(a.id.clone()) } else { .None } })
+}
+
+/// What an argument requires, and what that requires in turn.
+fn Command.unrolled(c: Command, id: str) -> Vec<str> {
+    let (seen, left, out): (Vec<str>, Vec<str>, Vec<str>) = ([], [id.clone()], [])
+    while left.try_pop() is .Some(next) {
+        if seq.has(seen, next) {
+            continue
+        }
+        seen.push(next.clone())
+        if c.find(next) is .Some(a) {
+            for r in a.demands {
+                if c.find(r) is .Some(x) && !x.demands.is_empty() {
+                    left.push(r.clone())
+                }
+                out.push(r.clone())
+            }
+        }
+    }
+    out
+}
+
+/// `required` and all they require, each before what asked for it.
+fn Command.unrolled_all(c: Command, required: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in required {
+        for x in c.unrolled(r) {
+            out.push(x.clone())
+        }
+        out.push(r.clone())
+    }
+    out
+}
+
+/// Its usage's line, after `Usage: `: every way to call it, or of an error
+/// (`used` not empty) what was given and what must be.
+fn Command.usage(c: Command, used: [str], required: [str]) -> str {
+    let out = "${literal(c.called)} "
+    // `--help` and `--version` alone are no `[OPTIONS]`
+    if used.is_empty() && c.args.any({ a => !a.positional() && !a.required && !(a.action is .Help) && !(a.action is .Version) }) {
+        out.push("[OPTIONS] ")
+    }
+    let wanted = c.unrolled_all(required)
+    for u in used {
+        wanted.push(u.clone())
+    }
+    let (options, positionals) = c.parted(wanted, { _ => false })
+    for o in options {
+        out.push("$o ")
+    }
+    for a in c.args {
+        if a.positional() {
+            out.push("${a.styled(.Some(seq.has(positionals, a.index)))} ")
+        }
+    }
+    if !c.subs.is_empty() {
+        if c.sub_required {
+            out.push("<COMMAND>")
+        } else if used.is_empty() {
+            out.push("[COMMAND]")
+        }
+    }
+    base.trimmed_end(out)
+}
+
+/// `ids` as a usage names them: its options, each once, and the places of
+/// its positionals.
+fn Command.parted(c: Command, ids: [str], given: (str) -> bool) -> (Vec<str>, Vec<u64>) {
+    let (options, positionals): (Vec<str>, Vec<u64>) = ([], [])
+    for id in ids {
+        if given(id) {
+            continue
+        }
+        if c.find(id) is .Some(a) {
+            if a.positional() {
+                if !seq.has(positionals, a.index) {
+                    positionals.push(a.index)
+                }
+            } else {
+                let shown = a.styled(.Some(true))
+                if !seq.has(options, shown) {
+                    options.push(shown)
+                }
+            }
+        }
+    }
+    (options, positionals)
+}

@@ -1,0 +1,237 @@
+/// The CLI's commands, as clap's derive made them of the Rust's enums: a
+/// table for each (`fn create() -> clap.Command`: its flags, and the help
+/// people read), and the enums the rest of the CLI matches on. A field's help
+/// lives in its table alone.
+namespace commands
+
+pub struct Cli {
+    pub host: Option<str>,
+    pub json: bool,
+    pub verbose: bool,
+    pub cmd: Cmd,
+}
+
+/// What the line said, once `clap` has read it.
+pub fn Cli.read(m: clap.Matches) -> Cli {
+    Cli {
+        host: m.everywhere("host").and_then({ move g => if g.values.is_empty() { Option<str>.None } else { .Some(g.values[0].clone()) } }),
+        json: m.everywhere("json").is_some(),
+        verbose: m.everywhere("verbose").is_some(),
+        cmd: Cmd.read(m.must_under()),
+    }
+}
+
+pub enum Cmd {
+    Login { force: bool, no_wait: bool, no_browser: bool },
+    Whoami,
+    Keys { sub: Option<KeysCmd> },
+    Host { url: Option<str> },
+    Create { name: str, visibility: Option<str>, template: Option<str>, title: Option<str>, show_tokens: bool },
+    List,
+    Access,
+    Status { name: str },
+    Events { name: str, since: u64, tail: Option<u64> },
+    Manifest { name: str },
+    Rename { name: str, title: str },
+    Icon { sub: IconCmd },
+    Preview { name: str },
+    Address { name: str, label: Option<str> },
+    Sync { name: str, dir: str, watch: bool, mode: Option<str>, prune: bool, live: bool, apply_mass_delete: bool },
+    Verify { name: str, dir: str, page: Option<str>, from: Option<str> },
+    Checkouts { dir: str },
+    Rm { name: str, yes: bool },
+    Archive { name: str },
+    Unarchive { name: str },
+    Deploy { name: str, dir: Option<str>, note: Option<str> },
+    Drafts { name: str },
+    Rollback { name: str, to: Option<str> },
+    Init { name: str, template: Option<str>, title: Option<str> },
+    Runs { name: str, run: Option<u64>, status: Option<str>, limit: u64 },
+    Triggers { name: str },
+    Operator { sub: OperatorCmd },
+    Export { out: Option<str> },
+    Ledger { sub: Option<LedgerCmd> },
+    Quote { items: Vec<str> },
+    Cap { name: str, usd: str },
+    Pause { name: str, op: str },
+    Unpause { name: str, op: str },
+    Replay { name: str, run: u64 },
+    Rotate { name: str, inbox: bool, view: bool },
+    Secret { sub: SecretCmd },
+    Grant { sub: GrantCmd },
+    Gardener { sub: GardenerCmd },
+    Vault { sub: VaultCmd },
+    Members { sub: MembersCmd },
+    Invite { sub: InviteCmd },
+    Invites { sub: Option<InvitesCmd> },
+    Connection { sub: ConnectionCmd },
+    Call { name: str, op: str, input: str, id: Option<str> },
+    Blob { sub: BlobCmd },
+    Offload { path: str, into: Option<str>, back: bool },
+    Search { query: str, fragments: Vec<str>, all: bool, limit: Option<u64>, mode: Option<str>, fields: Vec<str>, after: Option<str>, before: Option<str> },
+    Mcp { name: Option<str>, write: bool },
+    Post { name: str, channel: str, body: str, id: Option<str> },
+    Ask { agent: str, text: str, chat: Option<str>, wait: Option<u64>, return_to: Option<str>, id: Option<str> },
+    Channel { name: str, channel: Option<str>, after: i64, follow: bool },
+    Visibility { name: str, value: Option<str> },
+    Agent { agent: Option<str>, name: Option<str>, picture: Option<str>, no_picture: bool },
+    Schedule { sub: ScheduleCmd },
+    Comment { sub: CommentCmd },
+    Awake { reason: Option<str>, time: Option<str>, end: bool },
+    Home { sub: HomeCmd },
+    Session { sub: SessionCmd },
+    Read { name: str, path: str },
+    Write { name: str, paths: Vec<str>, from: Option<str>, text: Option<str>, dir: Option<str>, message: Option<str> },
+    Inbox { name: str, payload: str, source: str },
+    Open { name: str },
+    Guide,
+    Skill,
+    New { dir: Option<str>, template: Option<str>, list: bool },
+}
+
+/// The command named, with what it was given.
+pub fn Cmd.read(of: (str, clap.Matches)) -> Cmd {
+    let (name, m) = of
+    match name {
+        "login" => .Login { force: m.flag("force"), no_wait: m.flag("no_wait"), no_browser: m.flag("no_browser") },
+        "whoami" => .Whoami,
+        "keys" => .Keys { sub: m.under().map({ move s => KeysCmd.read(s) }) },
+        "host" => .Host { url: m.maybe("url") },
+        "create" => .Create { name: m.text("name"), visibility: m.maybe("visibility"), template: m.maybe("template"), title: m.maybe("title"), show_tokens: m.flag("show_tokens") },
+        "list" => .List,
+        "access" => .Access,
+        "status" => .Status { name: m.text("name") },
+        "events" => .Events { name: m.text("name"), since: m.u64("since"), tail: m.maybe_u64("tail") },
+        "manifest" => .Manifest { name: m.text("name") },
+        "rename" => .Rename { name: m.text("name"), title: m.text("title") },
+        "icon" => .Icon { sub: IconCmd.read(m.must_under()) },
+        "preview" => .Preview { name: m.text("name") },
+        "address" => .Address { name: m.text("name"), label: m.maybe("label") },
+        "sync" => .Sync { name: m.text("name"), dir: m.text("dir"), watch: m.flag("watch"), mode: m.maybe("mode"), prune: m.flag("prune"), live: m.flag("live"), apply_mass_delete: m.flag("apply_mass_delete") },
+        "verify" => .Verify { name: m.text("name"), dir: m.text("dir"), page: m.maybe("page"), from: m.maybe("from") },
+        "checkouts" => .Checkouts { dir: m.text("dir") },
+        "rm" => .Rm { name: m.text("name"), yes: m.flag("yes") },
+        "archive" => .Archive { name: m.text("name") },
+        "unarchive" => .Unarchive { name: m.text("name") },
+        "deploy" => .Deploy { name: m.text("name"), dir: m.maybe("dir"), note: m.maybe("note") },
+        "drafts" => .Drafts { name: m.text("name") },
+        "rollback" => .Rollback { name: m.text("name"), to: m.maybe("to") },
+        "init" => .Init { name: m.text("name"), template: m.maybe("template"), title: m.maybe("title") },
+        "runs" => .Runs { name: m.text("name"), run: m.maybe_u64("run"), status: m.maybe("status"), limit: m.u64("limit") },
+        "triggers" => .Triggers { name: m.text("name") },
+        "operator" => .Operator { sub: OperatorCmd.read(m.must_under()) },
+        "export" => .Export { out: m.maybe("out") },
+        "ledger" => .Ledger { sub: m.under().map({ move s => LedgerCmd.read(s) }) },
+        "quote" => .Quote { items: m.all("items") },
+        "cap" => .Cap { name: m.text("name"), usd: m.text("usd") },
+        "pause" => .Pause { name: m.text("name"), op: m.text("op") },
+        "unpause" => .Unpause { name: m.text("name"), op: m.text("op") },
+        "replay" => .Replay { name: m.text("name"), run: m.u64("run") },
+        "rotate" => .Rotate { name: m.text("name"), inbox: m.flag("inbox"), view: m.flag("view") },
+        "secret" => .Secret { sub: SecretCmd.read(m.must_under()) },
+        "grant" => .Grant { sub: GrantCmd.read(m.must_under()) },
+        "gardener" => .Gardener { sub: GardenerCmd.read(m.must_under()) },
+        "vault" => .Vault { sub: VaultCmd.read(m.must_under()) },
+        "members" => .Members { sub: MembersCmd.read(m.must_under()) },
+        "invite" => .Invite { sub: InviteCmd.read(m.must_under()) },
+        "invites" => .Invites { sub: m.under().map({ move s => InvitesCmd.read(s) }) },
+        "connection" => .Connection { sub: ConnectionCmd.read(m.must_under()) },
+        "call" => .Call { name: m.text("name"), op: m.text("op"), input: m.text("input"), id: m.maybe("id") },
+        "blob" => .Blob { sub: BlobCmd.read(m.must_under()) },
+        "offload" => .Offload { path: m.text("path"), into: m.maybe("into"), back: m.flag("back") },
+        "search" => .Search { query: m.text("query"), fragments: m.all("fragments"), all: m.flag("all"), limit: m.maybe_u64("limit"), mode: m.maybe("mode"), fields: m.all("fields"), after: m.maybe("after"), before: m.maybe("before") },
+        "mcp" => .Mcp { name: m.maybe("name"), write: m.flag("write") },
+        "post" => .Post { name: m.text("name"), channel: m.text("channel"), body: m.text("body"), id: m.maybe("id") },
+        "ask" => .Ask { agent: m.text("agent"), text: m.text("text"), chat: m.maybe("chat"), wait: m.maybe_u64("wait"), return_to: m.maybe("return_to"), id: m.maybe("id") },
+        "channel" => .Channel { name: m.text("name"), channel: m.maybe("channel"), after: m.i64("after"), follow: m.flag("follow") },
+        "visibility" => .Visibility { name: m.text("name"), value: m.maybe("value") },
+        "agent" => .Agent { agent: m.maybe("agent"), name: m.maybe("name"), picture: m.maybe("picture"), no_picture: m.flag("no_picture") },
+        "schedule" => .Schedule { sub: ScheduleCmd.read(m.must_under()) },
+        "comment" => .Comment { sub: CommentCmd.read(m.must_under()) },
+        "awake" => .Awake { reason: m.maybe("reason"), time: m.maybe("time"), end: m.flag("end") },
+        "home" => .Home { sub: HomeCmd.read(m.must_under()) },
+        "session" => .Session { sub: SessionCmd.read(m.must_under()) },
+        "read" => .Read { name: m.text("name"), path: m.text("path") },
+        "write" => .Write { name: m.text("name"), paths: m.all("paths"), from: m.maybe("from"), text: m.maybe("text"), dir: m.maybe("dir"), message: m.maybe("message") },
+        "inbox" => .Inbox { name: m.text("name"), payload: m.text("payload"), source: m.text("source") },
+        "open" => .Open { name: m.text("name") },
+        "guide" => .Guide,
+        "skill" => .Skill,
+        "new" => .New { dir: m.maybe("dir"), template: m.maybe("template"), list: m.flag("list") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+/// Every command there is.
+pub fn all() -> clap.Command {
+    clap.command("fragment", "make and run fragments: a folder in git, an app of operations and jobs, channels, members; on Cloudflare")
+        .versioned(fragment.cli.VERSION)
+        .arg(clap.value("host", "HOST", "Host base URL (else FRAGMENT_HOST, else the config's, which `fragment login` saves, else https://finite.chat)").everywhere())
+        .arg(clap.flag("json", "Machine-readable output: one-line {\"ok\":true/false} envelope on stdout (also via FRAGMENT_OUTPUT=json)").everywhere())
+        .arg(clap.flag("verbose", "Log every signed request to stderr (stdout stays clean)").letter("v").everywhere())
+        .sub(login())
+        .sub(whoami())
+        .sub(keys())
+        .sub(host())
+        .sub(create())
+        .sub(list())
+        .sub(access())
+        .sub(status())
+        .sub(events())
+        .sub(manifest())
+        .sub(rename())
+        .sub(icon())
+        .sub(preview())
+        .sub(address())
+        .sub(sync())
+        .sub(verify())
+        .sub(checkouts())
+        .sub(rm())
+        .sub(archive())
+        .sub(unarchive())
+        .sub(deploy())
+        .sub(drafts())
+        .sub(rollback())
+        .sub(init())
+        .sub(runs())
+        .sub(triggers())
+        .sub(operator())
+        .sub(export())
+        .sub(ledger())
+        .sub(quote())
+        .sub(cap())
+        .sub(pause())
+        .sub(unpause())
+        .sub(replay())
+        .sub(rotate())
+        .sub(secret())
+        .sub(grant())
+        .sub(gardener())
+        .sub(vault())
+        .sub(members())
+        .sub(invite())
+        .sub(invites())
+        .sub(connection())
+        .sub(call())
+        .sub(blob())
+        .sub(offload())
+        .sub(search())
+        .sub(mcp())
+        .sub(post())
+        .sub(ask())
+        .sub(channel())
+        .sub(visibility())
+        .sub(agent())
+        .sub(schedule())
+        .sub(comment())
+        .sub(awake())
+        .sub(home())
+        .sub(session())
+        .sub(read())
+        .sub(write())
+        .sub(inbox())
+        .sub(open())
+        .sub(guide())
+        .sub(skill())
+        .sub(new_folder())
+}

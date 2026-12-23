@@ -1,0 +1,37 @@
+namespace fragment.core.npub
+
+test "round trip" {
+    // NIP-19's example key
+    let hex = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    let npub = "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+    assert encode(hex) == npub
+    assert parse(npub) == .Some(hex.clone())
+    assert parse(std.text.upper(hex)) == .Some(hex.clone())
+    assert parse("npub1xyz") == .None
+    assert parse("nsec180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwstu7nhp") == .None
+    assert display("anon:0123456789abcdef0123456789abcdef") == "anon:0123456789abcdef0123456789abcdef"
+}
+
+test "identities" {
+    let hex = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    let npub = "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+    assert identity_of(hex) == npub
+    assert is_identity(npub)
+    assert display(npub) == npub
+    // only the form `encode` writes: not hex, not upper case, not another hrp
+    assert !is_identity(hex)
+    assert !is_identity(std.text.upper(npub))
+    assert !is_identity("npub1xyz")
+    assert !is_identity("nsec180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwstu7nhp")
+    assert !is_identity("anon:abababababababababababababababab")
+    assert !is_identity("id:abababababababababababababababab")
+}
+
+test "lists" {
+    let hex = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    let npub = "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+    assert (try parse_list(" $npub,\n${std.text.upper(hex)} ")) == .Ok(["$hex", "$hex"])
+    assert (try parse_list("")) == .Ok([])
+    assert base.refusal((try parse_list("$npub, paul"))).says.contains("\"paul\"")
+    assert (try parse_list("id:0123456789abcdef0123456789abcdef")).is_err()
+}

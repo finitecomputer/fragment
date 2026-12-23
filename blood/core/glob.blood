@@ -1,0 +1,132 @@
+/// Path patterns for file triggers: `*` matches within one path segment,
+/// `**` across segments, `?` one character; a pattern ending in `/`
+/// matches everything under that folder.
+///
+/// The supervisor matches every changed path against every file trigger
+/// with no CPU limit of its own, and paths can come from an app's own
+/// writes, so matching runs the pattern as a set of states over the path:
+/// one pass, at most (pattern bytes + 1) states per path byte, never a
+/// backtracking search.
+namespace fragment.core.glob
+
+/// One state of a pattern, read left to right.
+@derive(Copy, Eq)
+priv enum Token {
+    Byte(u8),
+    /// `?`: one byte that is not `/`.
+    One,
+    /// `*`: any run of bytes within a segment.
+    Star,
+    /// `**`: any run of bytes.
+    Deep,
+    /// Reads nothing: either the next state, or skips the next two. `**/`
+    /// is this before `**` and `/`: nothing, or any run that ends in `/`.
+    Maybe,
+}
+
+priv fn tokens(p: [u8]) -> Vec<Token> {
+    let out = Vec.with_capacity(p.len() + p.len() / 3)
+    let i = 0
+    while i < p.len() {
+        // past its end, a byte no arm looks for
+        let after = if i + 1 < p.len() { p[i + 1] } else { 0u8 }
+        let third = if i + 2 < p.len() { p[i + 2] } else { 0u8 }
+        match (p[i], after, third) {
+            ('*', '*', '/') => {
+                out.push(Token.Maybe)
+                out.push(Token.Deep)
+                out.push(Token.Byte('/'))
+                i += 3
+            }
+            ('*', '*', _) => {
+                out.push(Token.Deep)
+                i += 2
+            }
+            ('*', _, _) => {
+                out.push(Token.Star)
+                i += 1
+            }
+            ('?', _, _) => {
+                out.push(Token.One)
+                i += 1
+            }
+            (c, _, _) => {
+                out.push(Token.Byte(c))
+                i += 1
+            }
+        }
+    }
+    assert out.len() <= p.len() // every state but a `Maybe` reads a pattern byte of its own
+    out
+}
+
+/// Adds the states reachable without reading a byte: a star may match
+/// nothing, and a `Maybe` may skip its run. These moves only go forward,
+/// so one pass in order is closed.
+priv fn close(t: [Token], mut active: [bool]) {
+    for j in 0..t.len() {
+        if !active[j] {
+            continue
+        }
+        match t[j] {
+            .Star | .Deep => active[j + 1] = true,
+            .Maybe => {
+                assert t[j + 1] == Token.Deep && t[j + 2] == Token.Byte('/') // a `Maybe` guards `**/`
+                active[j + 1] = true
+                active[j + 3] = true
+            }
+            .Byte(_) | .One => {}
+        }
+    }
+}
+
+priv fn matches(p: [u8], s: [u8]) -> bool {
+    let t = tokens(p)
+    let n = t.len()
+    // active[j]: the first j tokens match the bytes read so far.
+    let active = seq.repeat(false, n + 1)
+    let next = seq.repeat(false, n + 1)
+    active[0] = true
+    close(t, mut active)
+    // Bounded by the path: each byte is read once.
+    for c in s {
+        for j in 0..=n {
+            next[j] = false
+        }
+        for j in 0..n {
+            if !active[j] {
+                continue
+            }
+            match t[j] {
+                .Byte(b) if b == c => next[j + 1] = true,
+                .Byte(_) => {}
+                .One if c != '/' => next[j + 1] = true,
+                .One => {}
+                .Star if c != '/' => next[j] = true,
+                .Star => {}
+                .Deep => next[j] = true,
+                .Maybe => {}
+            }
+        }
+        std.mem.swap(mut active, mut next)
+        close(t, mut active)
+        if !active.any({ a => a }) {
+            return false
+        }
+    }
+    active[n]
+}
+
+/// Whether `path` (a repo path, no leading `/`) matches `pattern`.
+pub fn matches_path(pattern: str, path: str) -> bool {
+    match (try pattern.strip_suffix("/")).ok() {
+        .Some(folder) => path.len() > folder.len() + 1 && path.starts_with(folder) && base.bytes(path)[folder.len()] == '/',
+        .None => matches(base.bytes(pattern), base.bytes(path)),
+    }
+}
+
+/// A pattern's shape: non-empty, relative, bounded.
+pub fn valid(pattern: str) -> bool {
+    !pattern.is_empty() && pattern.len() <= 200 && !pattern.starts_with("/") && !pattern.contains("//") && pattern.split("**").len() <= 4 + 1
+}
+

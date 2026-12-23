@@ -1,0 +1,1051 @@
+namespace fragment.core.migrations
+
+// Each transition: valid (it moves), invalid (refused, nothing
+// changes), replay (the same input again changes nothing) and restart
+// (a move stored and read back, as a restarted object reads it, goes
+// on the same).
+
+priv const T0: i64 = 1_800_000_000_000
+priv const AGENT: str = "npub1agent"
+priv const WHY: str = "a staff test account"
+
+/// Stored and read back: a restarted object's move, from its columns
+/// as SQLite answers them.
+priv fn restarted(m: Move) -> Move {
+    let row = sorted.Map.new<str, std.json.Value>()
+    for (c, v) in seq.zip(COLUMNS, m.values()) {
+        let v = match v {
+            .Null => std.json.Value.Null,
+            .Int(n) => shape.of(n),
+            .Text(t) => shape.of(t),
+        }
+        let _ = row.insert(c.clone(), v)
+    }
+    let back = base.sure((try Move.read(shape.of(row))), "a move reads back")
+    assert back == m // a move reads back as it was
+    back
+}
+
+priv fn to(move o: Result<Option<Step>, Refused>) -> Move {
+    base.must(base.sure(o, "taken"), "a change").to
+}
+
+/// Taken, and nothing changed.
+priv fn same(o: Result<Option<Step>, Refused>) -> bool {
+    o is .Ok(.None)
+}
+
+priv fn open_move() -> Move {
+    Move.listed("prj_1", "user_1", true, T0)
+}
+
+/// A report on `m`'s current command, with the fields its event needs.
+priv fn report_on(m: Move, seq: u64, event: str) -> fragment.proto.migrations.Report {
+    let r = fragment.proto.migrations.Report.of(base.must(m.command_id(), "it is there"), seq, event)
+    match event {
+        "progress" => {
+            r.bytes = .Some(5)
+            r.files = .Some(1)
+        }
+        "staged" => {
+            r.manifest_sha256 = .Some(std.text.repeat("ab", 32))
+            r.bytes = .Some(10)
+            r.files = .Some(2)
+        }
+        "failed" => {
+            r.step = .Some("stream")
+            r.why = .Some("x")
+        }
+        "retired" => { r.receipt = .Some("snap") }
+        _ => {}
+    }
+    r
+}
+
+/// Asked, then stopped: staging.
+priv fn staging() -> Move {
+    let asked = to((try yes(open_move(), AGENT, T0)))
+    to((try report(asked, report_on(asked, 1, "stopped"), T0 + 1)))
+}
+
+priv fn staged_event() -> str {
+    "staged"
+}
+
+priv fn importing() -> Move {
+    let s = staging()
+    to((try report(s, report_on(s, 2, staged_event()), T0 + 10)))
+}
+
+priv fn ok() -> fragment.proto.migrations.StageDone {
+    fragment.proto.migrations.StageDone { ok: true, report_sha256: .None, why: .None }
+}
+
+/// Goal: the routine's words are the ones the computer's bridge reads
+/// its stage from (images/bridge/src/simplex/stage.rs tests the same
+/// sentence), so its SimpleX identity is set aside before the stage ends.
+test "the routine names its stage as the bridge reads it" {
+    assert routine_text("u_0a-9Z.p1.2") == "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage u_0a-9Z.p1.2."
+    let repair = repair_routine_text("u_0a-9Z.p1.2")
+    assert repair.starts_with("${routine_text("u_0a-9Z.p1.2")} ")
+    assert repair.contains("import-agent-home") && repair.contains("fragment session import") && repair.contains("Asked again after your upgrade finished")
+}
+
+test "a roster row is listed or open and binds once" {
+    let listed = Move.listed("prj_1", "user_1", false, T0)
+    assert listed.state == fragment.proto.migrations.MoveState.Listed
+    assert listed.deadline() == .None
+    let bound = base.must(bind(listed, T0 + 1), "it is there")
+    assert bound.to.state == fragment.proto.migrations.MoveState.Open
+    // replay: bound already
+    assert bind(bound.to, T0 + 2) == .None
+    assert bind(restarted(bound.to), T0 + 2) == .None
+    // invalid: only a listed row binds
+    assert bind(staging(), T0 + 2) == .None
+}
+
+test "not now comes back a day later" {
+    let m = open_move()
+    let later_m = to((try later(m, T0 + 5)))
+    assert (later_m.state, later_m.deadline()) == (fragment.proto.migrations.MoveState.Later, .Some(T0 + 5 + LATER_MS))
+    assert same((try later(later_m, T0 + 6))) // replay
+    assert tick(later_m, T0 + 5 + LATER_MS - 1) == .None // not yet
+    let back = base.must(tick(restarted(later_m), T0 + 5 + LATER_MS), "it is there")
+    assert back.to.state == fragment.proto.migrations.MoveState.Open
+    assert base.refusal((try later(staging(), T0))) == Refused.NotNow(fragment.proto.migrations.MoveState.Staging) // invalid
+    // a long sleep: one pass catches it up
+    assert base.must(tick(later_m, T0 + 30 * DAY_MS), "it is there").to.state == fragment.proto.migrations.MoveState.Open
+}
+
+test "never until asked again" {
+    let m = open_move()
+    let n = to((try never(m, T0)))
+    assert (n.state, n.deadline()) == (fragment.proto.migrations.MoveState.Never, .None)
+    assert same((try never(n, T0))) // replay
+    assert to((try never(to((try later(m, T0))), T0))).state == fragment.proto.migrations.MoveState.Never // from later too
+    let again = to((try ask_again(restarted(n), T0 + 1)))
+    assert again.state == fragment.proto.migrations.MoveState.Open
+    assert same((try ask_again(again, T0 + 2))) // replay
+    assert base.refusal((try ask_again(Move.listed("o", "u", false, T0), T0))) == Refused.NotNow(fragment.proto.migrations.MoveState.Listed) // invalid
+    assert base.refusal((try never(importing(), T0))) == Refused.NotNow(fragment.proto.migrations.MoveState.Importing) // invalid
+}
+
+test "yes asks the mover to stop and stage" {
+    let a = to((try yes(open_move(), AGENT, T0)))
+    assert (a.state, a.attempt, a.phase, a.agent.clone()) == (fragment.proto.migrations.MoveState.Asked, 1, fragment.proto.migrations.Phase.P1, .Some(AGENT))
+    assert a.command == .Some(Act.StopAndStage)
+    let c = base.must(a.command(), "it is there")
+    assert (c.kind.clone(), c.phase, c.stage, c.mark) == (fragment.proto.migrations.CommandKind.StopAndStage, .Some(fragment.proto.migrations.Phase.P1), .Some("prj_1.p1.1"), .None)
+    assert a.command_id() == .Some("prj_1:1:stop_and_stage")
+    assert a.deadline() == .Some(T0 + STOP_MS)
+    assert same((try yes(a, AGENT, T0 + 1))) // replay by the same agent
+    assert base.refusal((try yes(restarted(a), "npub1other", T0 + 1))) == Refused.NotNow(fragment.proto.migrations.MoveState.Asked) // another agent
+    assert base.refusal((try yes(Move.listed("o", "u", false, T0), AGENT, T0))) == Refused.NotNow(fragment.proto.migrations.MoveState.Listed) // unbound
+    assert to((try yes(to((try never(open_move(), T0))), AGENT, T0))).state == fragment.proto.migrations.MoveState.Asked // from never too
+}
+
+/// Goal: an agent the person had already may take in an old agent, one
+/// move, ever (Paul 11-19). Valid: no other move bound to it. Invalid:
+/// another bound to it, whatever its state, a kept stage's import too.
+/// Replay: this move's own Yes again changes nothing.
+test "a yes into an agent another move is bound to is refused" {
+    let a = to((try yes_into(open_move(), AGENT, false, T0)))
+    assert (a.state, a.agent.clone()) == (fragment.proto.migrations.MoveState.Asked, .Some(AGENT))
+    assert same((try yes_into(a, AGENT, false, T0 + 1))) // replay
+    assert base.refusal((try yes_into(open_move(), AGENT, true, T0))) == Refused.Taken
+    let archived = Move { state: fragment.proto.migrations.MoveState.Archived, phase: fragment.proto.migrations.Phase.P2, attempt: 1, staged_ms: .Some(T0), ..open_move() }
+    assert base.refusal((try yes_into(archived, AGENT, true, T0))) == Refused.Taken // a kept stage's import too
+    assert to((try yes_into(archived, AGENT, false, T0))).state == fragment.proto.migrations.MoveState.Importing
+}
+
+test "the mover down holds the move" {
+    let a = to((try yes(open_move(), AGENT, T0)))
+    assert tick(a, T0 + STOP_MS - 1) == .None
+    let h = base.must(tick(restarted(a), T0 + STOP_MS), "it is there").to
+    assert (h.state, h.reason, h.held_from, h.command) == (fragment.proto.migrations.MoveState.Held, .Some(fragment.proto.migrations.HeldReason.MoverDown), .Some(fragment.proto.migrations.MoveState.Asked), .None)
+    assert h.deadline() == .None // held waits for staff
+}
+
+test "stopped starts staging and progress keeps it alive" {
+    let a = to((try yes(open_move(), AGENT, T0)))
+    let s = to((try report(a, report_on(a, 1, "stopped"), T0 + 1)))
+    assert (s.state, s.seq, s.progress_ms) == (fragment.proto.migrations.MoveState.Staging, 1, .Some(T0 + 1))
+    assert s.deadline() == .Some(T0 + 1 + STALL_MS)
+    // replay: the same seq, or an older one, changes nothing
+    assert same((try report(s, report_on(s, 1, "stopped"), T0 + 2)))
+    let p = to((try report(restarted(s), report_on(s, 2, "progress"), T0 + 20 * MINUTE_MS)))
+    assert p.deadline() == .Some(T0 + 20 * MINUTE_MS + STALL_MS)
+    // progress from asked: stopped first, implied
+    assert to((try report(a, report_on(a, 1, "progress"), T0 + 1))).state == fragment.proto.migrations.MoveState.Staging
+    // invalid: another command's id is stale (409), an event that does
+    // not fit its command is 400; neither changes it
+    let stale = fragment.proto.migrations.Report.of("prj_1:0:stop_and_stage", 9, "stopped")
+    assert base.refusal((try report(s, stale, T0))) == Refused.Stale
+    assert ((try report(s, report_on(s, 9, "retired"), T0)) is .Err(.Unfit(_)))
+    assert base.refusal((try report(open_move(), stale, T0))) == Refused.Stale // no command at all
+}
+
+test "a stalled stage is tried again then held" {
+    let s = staging()
+    // stalled: attempt 2, the first's prefix swept
+    let again = base.must(tick(s, base.must(s.deadline(), "it is there")), "it is there")
+    assert (again.to.state, again.to.attempt) == (fragment.proto.migrations.MoveState.Asked, 2)
+    assert again.effects == [Effect.Sweep { prefix: "p1/prj_1/1/" }]
+    assert again.to.command_id() == .Some("prj_1:2:stop_and_stage")
+    // the stale attempt's report is refused now
+    assert base.refusal((try report(again.to, report_on(s, 5, staged_event()), T0))) == Refused.Stale
+    // a whole staging is bounded too, however it progresses
+    let long = staging()
+    long.progress_ms = .Some(long.since_ms + STAGE_MS - 1)
+    assert long.deadline() == .Some(long.since_ms + STAGE_MS)
+    // failed: the same as a stall; the third time, held
+    let m = staging()
+    for attempt in 1..=fragment.proto.migrations.ATTEMPTS_MAX {
+        assert m.attempt == attempt
+        let st = to((try report(m, report_on(m, 9, "failed"), T0)))
+        if attempt < fragment.proto.migrations.ATTEMPTS_MAX {
+            assert st.state == fragment.proto.migrations.MoveState.Asked
+            m = to((try report(st, report_on(st, 1, "stopped"), T0)))
+        } else {
+            assert (st.state, st.reason, st.held_from) == (fragment.proto.migrations.MoveState.Held, .Some(fragment.proto.migrations.HeldReason.StageFailed), .Some(fragment.proto.migrations.MoveState.Staging))
+        }
+    }
+}
+
+test "staged starts the import with its routine" {
+    let s = staging()
+    let st = base.must((report(s, report_on(s, 2, staged_event()), T0 + 10)?), "it is there")
+    let i = st.to
+    assert (i.state, i.command, i.staged_ms, i.routines) == (fragment.proto.migrations.MoveState.Importing, .None, .Some(T0 + 10), 1)
+    assert st.effects == [Effect.Routine { agent: AGENT, stage: "prj_1.p1.1" }]
+    assert i.deadline() == .Some(T0 + 10 + OPEN_MS)
+    // replay: the command is gone, so a report on it is stale
+    assert base.refusal((try report(i, report_on(s, 3, staged_event()), T0))) == Refused.Stale
+}
+
+test "an unopened stage gets its routine once more then held" {
+    let i = importing()
+    let again = base.must(tick(restarted(i), T0 + 10 + OPEN_MS), "it is there")
+    assert again.effects == [Effect.Routine { agent: AGENT, stage: "prj_1.p1.1" }]
+    assert (again.to.routines, again.to.state) == (2, fragment.proto.migrations.MoveState.Importing)
+    let at = base.must(again.to.deadline(), "it is there")
+    let held = base.must(tick(again.to, at), "it is there").to
+    assert (held.state, held.reason) == (fragment.proto.migrations.MoveState.Held, .Some(fragment.proto.migrations.HeldReason.NotOpened))
+    assert held.staged_ms == .Some(T0 + 10) // its stage kept for staff
+    assert held.deadline() == .Some(T0 + 10 + KEEP_MS) // until its keep
+}
+
+test "only the bound agent reads its current stage while importing" {
+    let i = importing()
+    assert (try readable(i, AGENT, "prj_1.p1.1")).is_ok()
+    assert base.refusal((try readable(i, "npub1other", "prj_1.p1.1"))) == Refused.NotYours
+    assert base.refusal((try readable(i, AGENT, "prj_1.p1.2"))) == Refused.NoStage
+    assert base.refusal((try readable(staging(), AGENT, "prj_1.p1.1"))) == Refused.NotNow(fragment.proto.migrations.MoveState.Staging)
+    let o = to((try open(i, AGENT, "prj_1.p1.1")))
+    assert o.opened
+    assert same((try open(o, AGENT, "prj_1.p1.1"))) // replay
+    assert (o.deadline(), o.quiet_at()) == (.Some(T0 + 10 + DONE_MS), .Some(T0 + 10 + QUIET_MS)) // opened: done within a day of its stage, read within the hour of its routine
+    let held = base.must(tick(restarted(o), T0 + 10 + DONE_MS), "it is there").to
+    assert held.reason == .Some(fragment.proto.migrations.HeldReason.ImportTimedOut)
+}
+
+/// When `m` is next looked at: quiet, or its deadline.
+priv fn next(m: Move) -> i64 {
+    match (m.quiet_at(), m.deadline()) {
+        (.Some(a), .Some(b)) => std.num.min(a, b),
+        (a, b) => base.must(if a.is_some() { a } else { b }, "it is there"),
+    }
+}
+
+/// Goal (FIN-868): an opened import that goes quiet (its agent replied
+/// before its copy ended, or the copy stopped) is asked again with no
+/// one's nudge: its routine once more, under a new key, an hour after
+/// the stage was last read, each hour it stays quiet, within its day;
+/// then held as before. Its reads put that off, marked a minute apart
+/// at most. Restart: stored and read back, the same. Invalid: another
+/// agent's read marks nothing.
+test "a quiet import gets its routine again" {
+    let stage = "prj_1.p1.1"
+    let o = to((try open(importing(), AGENT, stage)))
+    assert o.quiet_at() == .Some(T0 + 10 + QUIET_MS) // unread: an hour from its routine
+    // its copy reads as it goes: a minute apart at most, each a write
+    let first = to((try heard(o, AGENT, stage, T0 + 20)))
+    assert same((try heard(first, AGENT, stage, T0 + 20 + HEARD_EVERY_MS - 1))) // within the minute: nothing to write
+    assert base.refusal((try heard(o, "npub1other", stage, T0 + 30 * MINUTE_MS))) == Refused.NotYours
+    let read = to((try heard(restarted(first), AGENT, stage, T0 + 30 * MINUTE_MS)))
+    assert read.quiet_at() == .Some(T0 + 30 * MINUTE_MS + QUIET_MS) // an hour from its last read
+    assert read.deadline() == .Some(T0 + 10 + DONE_MS) // its deadline the release before's: a rollback reads it as it did
+    assert tick(read, T0 + 20 + QUIET_MS) == .None // not quiet an hour yet
+    // quiet an hour: its routine again
+    let at = T0 + 30 * MINUTE_MS + QUIET_MS
+    let again = base.must(tick(restarted(read), at), "it is there")
+    assert again.effects == [Effect.Routine { agent: AGENT, stage: stage.clone() }]
+    assert (again.to.state, again.to.routines, again.to.routine_ms) == (fragment.proto.migrations.MoveState.Importing, 2, .Some(at))
+    assert again.to.routine_key() != read.routine_key() // a key of its own: the agent's fragment appends it
+    assert (again.to.quiet_at(), again.to.deadline()) == (.Some(at + QUIET_MS), read.deadline()) // quiet again an hour on; its deadline as it was
+    // still quiet: once each hour, within its day
+    let m = again.to
+    while tick(m, next(m)) is .Some(s) {
+        if s.to.state != fragment.proto.migrations.MoveState.Importing {
+            assert (s.to.state, s.to.reason, s.to.held_from) == (fragment.proto.migrations.MoveState.Held, .Some(fragment.proto.migrations.HeldReason.ImportTimedOut), .Some(fragment.proto.migrations.MoveState.Importing))
+            assert m.deadline() == .Some(T0 + 10 + DONE_MS) // held at its day's end
+            break
+        }
+        assert s.to.routine_ms.map({ move r => r - base.must(m.routine_ms, "it is there") }) == .Some(QUIET_MS) // an hour apart
+        m = restarted(s.to)
+    }
+    assert m.routines == 24 // at most a routine an hour of its day
+    // a done ends it: nothing is asked again
+    let d = to((try done(read, AGENT, stage, ok(), at - 1)))
+    assert (d.quiet_at(), tick(d, at)) == (.None, .None)
+}
+
+/// Goal (FIN-868): the cell finds quiet imports, and arms its alarm, by
+/// `QUIET_AT_SQL` over `QUIET_WHERE`, so it must say what `quiet_at`
+/// says of every row, or a row would be due that `tick` never moves
+/// (an alarm at once, over and over). Method: moves in each shape, as
+/// the object stores them, in its schema; the SQL against each.
+test "the quiet sql says what quiet at says" {
+    provide { rusqlite.Raw } {
+        let db = fragment.core.migrate.host.Lite.new()
+        defer db.close()
+        let _ = db.transaction({ db => try db.migrate(fragment.core.migrate.MIGRATIONS, 1) })?
+        let stage = "prj_1.p1.1"
+        let opened = to((try open(importing(), AGENT, stage)))
+        let read = to((try heard(opened, AGENT, stage, T0 + 30 * MINUTE_MS)))
+        let again = base.must(tick(read, T0 + 30 * MINUTE_MS + QUIET_MS), "it is there").to
+        let older = Move { progress_ms: .Some(T0 + 1), ..opened.clone() }
+        let shapes: Vec<(str, Move)> = [("unopened", importing()), ("opened", opened.clone()), ("read", read), ("again", again), ("older", older), ("done", to((try done(opened, AGENT, stage, ok(), T0 + 40)))), ("staging", staging())]
+        for (n, (name, m)) in seq.numbered(shapes) {
+            let cols = std.text.join(COLUMNS.to_vec(), ", ")
+            let vals: Vec<str> = m.values().map({ c => match c {
+                .Null => "NULL",
+                .Int(i) => "$i",
+                .Text(t) => "'$t'",
+            } })
+            base.sure((try db.exec("INSERT INTO moves ($cols, offer) VALUES (${std.text.join(vals, ", ")}, '{}'); UPDATE moves SET old = '$name' WHERE old = 'prj_1';")), "$name $n")
+        }
+        let sql = "SELECT old, CASE WHEN $QUIET_WHERE THEN ${std.text.replace(QUIET_AT_SQL, "?", "$QUIET_MS")} END AS quiet FROM moves"
+        let got: Vec<(str, Option<i64>)> = db.rows(sql)?.map({ r => (js.at(r, "old").as_str() ?? "", js.at(r, "quiet").as_i64()) })
+        for (name, m) in shapes {
+            let row = base.must(seq.find(got, { pair => pair.0 == name }), "$name stored")
+            assert row.1 == m.quiet_at() // {name}: the SQL says what quiet_at says
+        }
+        assert got.filter({ pair => pair.1.is_some() }).len() == 4 // the opened imports alone: {got:?}
+    }
+}
+
+/// Goal (FIN-463, after the first real move): `done` is harmless. A
+/// good import keeps its stage to its keep and leaves the old agent
+/// stopped, its retirement waiting for staff's word: the mailbox holds
+/// nothing for it and no deadline holds it, while its person reads it
+/// as done.
+test "done ok keeps the stage and waits for staffs retire" {
+    let i = to((try open(importing(), AGENT, "prj_1.p1.1")))
+    let d = base.must((done(i, AGENT, "prj_1.p1.1", ok(), T0 + 100)?), "it is there")
+    assert d.effects == [] // its stage is kept
+    assert (d.to.state, d.to.command, d.to.staged_ms) == (fragment.proto.migrations.MoveState.Retiring, .None, .Some(T0 + 10))
+    assert d.to.command() == .None // nothing in the mailbox: the old agent stays stopped
+    assert d.to.deadline() == .Some(T0 + 10 + KEEP_MS) // no retirement's day: only its stage's keep
+    assert said(d.to, "Juniper") == "Upgraded."
+    assert base.refusal((try readable(d.to, AGENT, "prj_1.p1.1"))) == Refused.NotNow(fragment.proto.migrations.MoveState.Retiring) // its routes refuse at once
+    assert same((try done(restarted(d.to), AGENT, "prj_1.p1.1", ok(), T0 + 101))) // replay
+    let bad = fragment.proto.migrations.StageDone { ok: false, report_sha256: .None, why: .Some("x") }
+    assert base.refusal((try done(d.to, AGENT, "prj_1.p1.1", bad, T0))) == Refused.NotNow(fragment.proto.migrations.MoveState.Retiring) // the other answer after
+    assert base.refusal((try done(i, "npub1other", "prj_1.p1.1", ok(), T0))) == Refused.NotYours
+    // no clock retires it, or holds it: past a retirement's day, nothing
+    assert tick(d.to, T0 + 100 + RETIRE_MS) == .None
+    // its keep passes: its stage goes, and it still waits for staff
+    let swept = base.must(tick(restarted(d.to), T0 + 10 + KEEP_MS), "it is there")
+    assert swept.effects == [Effect.Sweep { prefix: "p1/prj_1/1/" }]
+    assert (swept.to.state, swept.to.command, swept.to.deadline()) == (fragment.proto.migrations.MoveState.Retiring, .None, .None)
+    // staff's retire: now the mover retires it, within a day, its stage kept
+    let r = base.must(retire(restarted(d.to), T0 + 200)?, "a change")
+    assert r.effects == [] // its stage is kept to its keep
+    assert (r.to.state, r.to.command, r.to.staged_ms) == (fragment.proto.migrations.MoveState.Retiring, .Some(Act.Retire(fragment.proto.migrations.Mark.Migrated)), .Some(T0 + 10))
+    assert r.to.command_id() == .Some("prj_1:1:retire_migrated")
+    assert r.to.deadline() == .Some(T0 + 200 + RETIRE_MS) // a day for its word, from staff's retire
+    assert base.refusal((try retire(r.to, T0 + 201))) == Refused.NotNow(fragment.proto.migrations.MoveState.Retiring) // asked once
+    assert same((try done(r.to, AGENT, "prj_1.p1.1", ok(), T0 + 201))) // replay after
+    // retired: moved, its stage still kept to its keep
+    let m = to((try report(r.to, report_on(r.to, 1, "retired"), T0 + 300)))
+    assert (m.state, m.command, m.deadline()) == (fragment.proto.migrations.MoveState.Moved, .None, .Some(T0 + 10 + KEEP_MS))
+    assert base.refusal((try report(m, report_on(r.to, 2, "retired"), T0))) == Refused.Stale // done with
+    assert base.must(tick(m, T0 + 10 + KEEP_MS), "it is there").effects == [Effect.Sweep { prefix: "p1/prj_1/1/" }]
+}
+
+/// Until staff retire it, a good import can still be undone or tried
+/// again: the old agent restarted (offered again), or a new attempt
+/// staged into the same new agent. Once its retirement is asked, not.
+test "after done ok staff restart the old agent or retry" {
+    let d = to((try done(importing(), AGENT, "prj_1.p1.1", ok(), T0 + 100)))
+    let back = base.must((restart_old(restarted(d), T0 + 101)?), "it is there")
+    assert (back.to.state, back.to.agent.clone(), back.to.command) == (fragment.proto.migrations.MoveState.Open, .None, .Some(Act.Restart))
+    assert back.effects == [Effect.Sweep { prefix: "p1/prj_1/1/" }]
+    let again = base.must((retry(restarted(d), T0 + 102)?), "it is there")
+    assert (again.to.state, again.to.attempt, again.to.agent.clone(), again.to.command) == (fragment.proto.migrations.MoveState.Asked, 2, .Some(AGENT), .Some(Act.StopAndStage))
+    assert again.effects == [Effect.Sweep { prefix: "p1/prj_1/1/" }] // the superseded attempt's stage
+    // the second attempt imports into the same agent, and waits again
+    let s = to((try report(again.to, report_on(again.to, 1, "stopped"), T0 + 103)))
+    let i2 = to((try report(s, report_on(s, 2, staged_event()), T0 + 104)))
+    let d2 = to((try done(i2, AGENT, "prj_1.p1.2", ok(), T0 + 105)))
+    assert (d2.state, d2.command, d2.staged_ms) == (fragment.proto.migrations.MoveState.Retiring, .None, .Some(T0 + 104))
+    // once staff asked for its retirement, neither
+    let r = to((try retire(d, T0 + 106)))
+    assert base.refusal((try restart_old(r, T0 + 107))) == Refused.NotNow(fragment.proto.migrations.MoveState.Retiring) // never once retirement began
+    assert base.refusal((try retry(r, T0 + 107))) == Refused.NotNow(fragment.proto.migrations.MoveState.Retiring)
+    // and a withdrawal waits for the old agent to be restarted first
+    assert base.refusal((try withdraw(d, WHY, T0 + 107))) == Refused.NotNow(fragment.proto.migrations.MoveState.Retiring)
+}
+
+test "a failed import is held and its stage kept" {
+    let i = importing()
+    let bad = fragment.proto.migrations.StageDone { ok: false, report_sha256: .None, why: .Some("x") }
+    let d = base.must((done(i, AGENT, "prj_1.p1.1", bad, T0)?), "it is there")
+    assert (d.to.state, d.to.reason, d.to.staged_ms) == (fragment.proto.migrations.MoveState.Held, .Some(fragment.proto.migrations.HeldReason.ImportFailed), .Some(T0 + 10))
+    assert (d.effects, d.to.deadline()) == ([], .Some(T0 + 10 + KEEP_MS)) // kept to its keep
+    assert same((try done(restarted(d.to), AGENT, "prj_1.p1.1", bad, T0))) // replay
+    assert base.refusal((try done(d.to, AGENT, "prj_1.p1.1", ok(), T0))) == Refused.NotNow(fragment.proto.migrations.MoveState.Held)
+    // staff's retire keeps it too; a retry supersedes it
+    assert base.must(retire(d.to, T0 + 1)?, "a change").effects == []
+    assert base.must(retry(d.to, T0 + 1)?, "a change").effects == [Effect.Sweep { prefix: "p1/prj_1/1/" }]
+}
+
+test "a failed retirement is asked again until its deadline" {
+    let r = to((try retire(to((try done(importing(), AGENT, "prj_1.p1.1", ok(), T0))), T0)))
+    // failed: still retiring, its command still the mover's, its deadline unmoved
+    let f = to((try report(r, report_on(r, 1, "failed"), T0 + 5)))
+    assert (f.state, f.command_id(), f.deadline()) == (fragment.proto.migrations.MoveState.Retiring, .Some("prj_1:1:retire_migrated"), r.deadline())
+    assert same((try report(f, report_on(r, 1, "failed"), T0))) // replay
+    // the next try goes through: moved
+    let m = to((try report(restarted(f), report_on(r, 2, "retired"), T0 + 6)))
+    assert m.state == fragment.proto.migrations.MoveState.Moved
+    // never through, its day passes: held, and staff retry it as the same command
+    let h = base.must(tick(f, T0 + RETIRE_MS), "it is there").to
+    assert (h.state, h.reason) == (fragment.proto.migrations.MoveState.Held, .Some(fragment.proto.migrations.HeldReason.RetireTimedOut))
+    let again = to((try retry(h, T0 + 1)))
+    assert (again.state, again.command_id()) == (fragment.proto.migrations.MoveState.Retiring, .Some("prj_1:1:retire_migrated"))
+    // phase 2's retirement the same, held at its own deadline
+    let a = base.must(cutoff(Move.listed("o", "u", false, T0), T0, T0), "it is there").to
+    let s = to((try report(a, report_on(a, 1, staged_event()), T0 + 1)))
+    let f = to((try report(s, report_on(s, 1, "failed"), T0 + 2)))
+    assert (f.state, f.command) == (fragment.proto.migrations.MoveState.Archiving, .Some(Act.Retire(fragment.proto.migrations.Mark.Archived)))
+    assert base.must(tick(f, T0 + 1 + RETIRE_MS), "it is there").to.reason == .Some(fragment.proto.migrations.HeldReason.ArchiveFailed)
+}
+
+test "a stage is kept fourteen days done or not" {
+    let held = base.must(tick(importing(), T0 + 10 + OPEN_MS).and_then({ move s => tick(s.to, base.must(s.to.deadline(), "it is there")) }), "it is there").to
+    let keep = T0 + 10 + KEEP_MS
+    assert tick(held, keep - 1) == .None
+    let swept = base.must(tick(restarted(held), keep), "it is there")
+    assert swept.effects == [Effect.Sweep { prefix: "p1/prj_1/1/" }]
+    assert (swept.to.state, swept.to.staged_ms, swept.to.deadline()) == (fragment.proto.migrations.MoveState.Held, .None, .None)
+}
+
+test "staff retry restart retire and withdraw" {
+    let held = base.must(tick(to((try yes(open_move(), AGENT, T0))), T0 + STOP_MS), "it is there").to
+    // retry: a new attempt
+    let r = to((try retry(held, T0 + 1)))
+    assert (r.state, r.attempt) == (fragment.proto.migrations.MoveState.Asked, 2)
+    assert base.refusal((try retry(r, T0))) == Refused.NotNow(fragment.proto.migrations.MoveState.Asked) // only a held move
+    // restart-old: offered again, the old agent restarted, unbound
+    let back = base.must(restart_old(r, T0 + 2)?, "a change")
+    assert (back.to.state, back.to.agent.clone(), back.to.command) == (fragment.proto.migrations.MoveState.Open, .None, .Some(Act.Restart))
+    assert back.to.command_id() == .Some("prj_1:2:restart")
+    let restarted_ = to((try report(back.to, report_on(back.to, 1, "restarted"), T0 + 3)))
+    assert (restarted_.state, restarted_.command) == (fragment.proto.migrations.MoveState.Open, .None)
+    // a Yes after: attempt 3, never mixed with the others
+    assert to((try yes(restarted_, AGENT, T0 + 4))).attempt == 3
+    assert base.refusal((try restart_old(open_move(), T0))) == Refused.NotNow(fragment.proto.migrations.MoveState.Open)
+    let retiring = to((try retire(to((try done(importing(), AGENT, "prj_1.p1.1", ok(), T0))), T0)))
+    assert base.refusal((try restart_old(retiring, T0))) == Refused.NotNow(fragment.proto.migrations.MoveState.Retiring) // never once retirement began
+    // retire: a held move finished by hand
+    let ret = to((try retire(restarted(held), T0 + 5)))
+    assert (ret.state, ret.command) == (fragment.proto.migrations.MoveState.Retiring, .Some(Act.Retire(fragment.proto.migrations.Mark.Migrated)))
+    assert base.refusal((try retire(open_move(), T0))) == Refused.NotNow(fragment.proto.migrations.MoveState.Open)
+    // withdraw: out, and a roster leaves it out
+    let w = to((try withdraw(held, WHY, T0 + 6)))
+    assert (w.state, w.by_staff, w.command) == (fragment.proto.migrations.MoveState.Withdrawn, true, .None)
+    assert same((try withdraw(w, WHY, T0))) // replay
+    assert relisted(restarted(w), "user_1", true, T0) == .None
+    assert base.refusal((try withdraw(staging(), WHY, T0))) == Refused.NotNow(fragment.proto.migrations.MoveState.Staging) // in flight: restart it first
+}
+
+/// Goal: staff's retry never starts a second import into an agent
+/// (fragment#1393's review). The sequence: A imported into the agent and
+/// waits for staff's retire; B bound to the same agent (a row an older
+/// release wrote, or one restart-old freed) and importing; then staff
+/// retry A. Invalid: that retry (phase 1, staged again), and a held
+/// phase 2 import's retry into its kept stage: 409, A as it was.
+/// Valid: the same retries with the agent free; a retry that only
+/// retires; an archive staged again, which no Yes bound to an agent.
+test "a retry never imports into an agent another move is bound to" {
+    let a = to((try done(to((try open(importing(), AGENT, "prj_1.p1.1"))), AGENT, "prj_1.p1.1", ok(), T0 + 100)))
+    assert a.awaits_retire()
+    let b = to((try yes(Move.listed("prj_2", "user_1", true, T0), AGENT, T0 + 200)))
+    let b = to((try report(b, report_on(b, 1, "stopped"), T0 + 201)))
+    let b = to((try report(b, report_on(b, 2, staged_event()), T0 + 202)))
+    assert (b.state, b.agent.clone()) == (fragment.proto.migrations.MoveState.Importing, .Some(AGENT))
+    assert base.refusal((try retry_into(restarted(a), true, T0 + 300))) == Refused.RetryTaken // A staged again beside B
+    let again = to((try retry_into(a, false, T0 + 300)))
+    assert (again.state, again.attempt, again.agent.clone()) == (fragment.proto.migrations.MoveState.Asked, 2, .Some(AGENT)) // the agent free
+    // a retirement held for staff retires again, whatever its agent took in since
+    let held = base.must(tick(to((try retire(a, T0 + 400))), T0 + 400 + RETIRE_MS), "it is there").to
+    assert (held.state, held.held_from) == (fragment.proto.migrations.MoveState.Held, .Some(fragment.proto.migrations.MoveState.Retiring))
+    assert to((try retry_into(held, true, T0 + 500))).state == fragment.proto.migrations.MoveState.Retiring
+    // phase 2: an archive staged again (no agent); a held late import's kept stage
+    let cut = T0
+    let p2 = base.must(cutoff(Move.listed("o", "u", true, T0), cut, cut), "it is there").to
+    let stalled = Move { state: fragment.proto.migrations.MoveState.Held, held_from: .Some(fragment.proto.migrations.MoveState.Archiving), reason: .Some(fragment.proto.migrations.HeldReason.StageFailed), ..p2.clone() }
+    assert to((try retry_into(stalled, true, cut + 1))).state == fragment.proto.migrations.MoveState.Archiving // an archive, bound to no agent, staged again
+    let s = to((try report(p2, report_on(p2, 1, "stopped"), cut + 1)))
+    let st = to((try report(s, report_on(s, 2, staged_event()), cut + 2)))
+    let ar = to((try report(st, report_on(st, 1, "retired"), cut + 3)))
+    let failed = fragment.proto.migrations.StageDone { ok: false, report_sha256: .None, why: .Some("x") }
+    let f = to((try done(to((try yes(ar, AGENT, cut + 10))), AGENT, "o.p2.1", failed, cut + 11)))
+    assert base.refusal((try retry_into(f, true, cut + 12))) == Refused.RetryTaken // its kept stage, beside B
+    assert to((try retry_into(f, false, cut + 12))).state == fragment.proto.migrations.MoveState.Importing
+}
+
+test "a roster withdraws the unasked and lists them again" {
+    let m = open_move()
+    let w = base.must(withdrawn(m, T0), "it is there").to
+    assert (w.state, w.by_staff) == (fragment.proto.migrations.MoveState.Withdrawn, false)
+    assert withdrawn(w, T0) == .None // replay
+    assert withdrawn(staging(), T0) == .None // in flight: untouched
+    assert base.must(relisted(restarted(w), "user_1", true, T0), "it is there").to.state == fragment.proto.migrations.MoveState.Open
+    assert base.must(relisted(w, "user_1", false, T0), "it is there").to.state == fragment.proto.migrations.MoveState.Listed
+    assert relisted(m, "user_1", true, T0) == .None // only a withdrawn one
+    // a restart pending stays through it, so the old agent still restarts
+    let pending = open_move()
+    pending.command = .Some(Act.Restart)
+    assert base.must(withdrawn(pending, T0), "it is there").to.command == .Some(Act.Restart)
+}
+
+/// The will-not-move list: staff withdraw an old agent no roster has
+/// listed yet; a roster that lists it then fills in its person and
+/// leaves it withdrawn, offered to no one, the cutoff passing it by.
+test "staff withdraw ahead of the roster and it stays out" {
+    let w = to((try withdraw(Move.unlisted("prj_9", T0), WHY, T0)))
+    assert (w.state, w.by_staff, w.why.clone()) == (fragment.proto.migrations.MoveState.Withdrawn, true, .Some(WHY))
+    assert (w.dropped, w.rostered()) == (true, false)
+    assert w.command() == .None // the mover is told nothing
+    let w = restarted(w)
+    // a roster lists it: its person filled in, still withdrawn
+    let listed = base.must(relisted(w, "user_9", true, T0 + 1), "it is there").to
+    assert (listed.state, listed.by_staff, listed.workos_id.clone()) == (fragment.proto.migrations.MoveState.Withdrawn, true, "user_9")
+    assert (listed.dropped, listed.why.clone()) == (false, .Some(WHY))
+    assert relisted(listed, "user_9", true, T0 + 2) == .None // replay
+    assert bind(listed, T0 + 2) == .None // never offered
+    // the person's answers and the cutoff pass it by
+    assert base.refusal((try later(listed, T0))) == Refused.NotNow(fragment.proto.migrations.MoveState.Withdrawn)
+    assert base.refusal((try never(listed, T0))) == Refused.NotNow(fragment.proto.migrations.MoveState.Withdrawn)
+    assert base.refusal((try ask_again(listed, T0))) == Refused.NotNow(fragment.proto.migrations.MoveState.Withdrawn)
+    assert base.refusal((try yes(listed, AGENT, T0))) == Refused.NotNow(fragment.proto.migrations.MoveState.Withdrawn)
+    assert cutoff(listed, T0, T0 + 3) == .None // never archived
+    // a roster that drops it, and one that lists it again: withdrawn throughout
+    let dropped = base.must(withdrawn(restarted(listed), T0 + 4), "it is there").to
+    assert (dropped.state, dropped.by_staff, dropped.dropped) == (fragment.proto.migrations.MoveState.Withdrawn, true, true)
+    assert withdrawn(dropped, T0 + 5) == .None // replay
+    let back = base.must(relisted(dropped, "user_9", false, T0 + 6), "it is there").to
+    assert (back.state, back.by_staff, back.dropped, back.workos_id) == (fragment.proto.migrations.MoveState.Withdrawn, true, false, "user_9")
+    // a roster never changes whose it is once it named them
+    assert base.must(relisted(dropped, "user_other", false, T0 + 6), "it is there").to.workos_id == "user_9"
+}
+
+/// `include` takes back staff's withdrawal alone: offered again (open
+/// for a person here, else listed); a row withdrawn ahead of any roster
+/// forgotten; one a roster dropped left withdrawn, the roster's.
+test "include takes back staffs withdrawal alone" {
+    // ahead of any roster: forgotten
+    let ahead = to((try withdraw(Move.unlisted("prj_9", T0), WHY, T0)))
+    let gone = base.must((include(restarted(ahead), false, T0 + 1)?), "it is there")
+    assert gone.effects == [Effect.Forget]
+    // listed, open, said Never, its old agent given back: open for a person here, else listed
+    let never_m = to((try never(open_move(), T0)))
+    let restarting = base.must((restart_old(staging(), T0)?), "it is there").to
+    let given_back = to((try report(restarting, report_on(restarting, 1, "restarted"), T0)))
+    for from in [Move.listed("prj_1", "user_1", false, T0), open_move(), never_m, given_back] {
+        let w = to((try withdraw(from, WHY, T0 + 1)))
+        for (bound, state) in [(true, fragment.proto.migrations.MoveState.Open), (false, fragment.proto.migrations.MoveState.Listed)] {
+            let back = to((try include(restarted(w), bound, T0 + 2)))
+            assert (back.state, back.by_staff, back.why.clone(), back.since_ms) == (state, false, .None, T0 + 2) // from {:?}
+            assert same((try include(back, bound, T0 + 3))) // replay
+        }
+    }
+    // a roster dropped it, before staff's withdrawal or after: withdrawn still, the roster's
+    let roster_first = to((try withdraw(base.must(withdrawn(open_move(), T0), "it is there").to, WHY, T0 + 1)))
+    let staff_first = base.must(withdrawn(to((try withdraw(open_move(), WHY, T0))), T0 + 1), "it is there").to
+    for w in [roster_first, staff_first] {
+        let back = to((try include(restarted(w), true, T0 + 2)))
+        assert (back.state, back.by_staff, back.why.clone()) == (fragment.proto.migrations.MoveState.Withdrawn, false, .None)
+        assert same((try include(back, true, T0 + 3))) // the roster's withdrawal is not staff's to take back
+        // and a roster that lists it offers it again
+        assert base.must(relisted(back, "user_1", true, T0 + 4), "it is there").to.state == fragment.proto.migrations.MoveState.Open
+    }
+    // nothing to take back: in flight, or never withdrawn
+    assert same((try include(staging(), true, T0)))
+    assert same((try include(open_move(), true, T0)))
+}
+
+test "a withdrawal says why in bounds" {
+    let m = open_move()
+    for bad in ["", "   ", std.text.repeat("x", fragment.proto.migrations.WHY_MAX_BYTES + 1)] {
+        assert base.refusal((try withdraw(m, bad, T0))) == Refused.Why // {bad:?}
+    }
+    let longest = std.text.repeat("y", fragment.proto.migrations.WHY_MAX_BYTES)
+    assert to((try withdraw(m, longest, T0))).why == .Some(longest)
+    let w = to((try withdraw(m, "  trimmed  ", T0)))
+    assert w.why == .Some("trimmed")
+    // the same why again changes nothing; a new one replaces it
+    assert same((try withdraw(w, "trimmed", T0 + 1))) // replay
+    let again = to((try withdraw(w, "another reason", T0 + 2)))
+    assert (again.why.clone(), again.since_ms) == (.Some("another reason"), T0)
+    assert base.refusal((try withdraw(staging(), "", T0))) == Refused.Why // a why is checked first
+}
+
+/// A restart pending (staff gave the old agent back) survives staff's
+/// withdrawal: the old agent still starts again.
+test "staffs withdrawal keeps a restart pending" {
+    let back = base.must((restart_old(staging(), T0 + 2)?), "it is there").to
+    let w = to((try withdraw(back, WHY, T0 + 3)))
+    assert (w.state, w.command) == (fragment.proto.migrations.MoveState.Withdrawn, .Some(Act.Restart))
+    assert w.command_id() == .Some("prj_1:1:restart")
+}
+
+test "phase two archives the unasked then expires them" {
+    let cut = T0 + 1000
+    let m = Move.listed("prj_1", "user_1", false, T0)
+    assert cutoff(m, cut, cut - 1) == .None // not yet
+    assert cutoff(staging(), cut, cut) == .None // asked: untouched
+    let a = base.must(cutoff(m, cut, cut), "it is there").to
+    assert (a.state, a.phase, a.attempt, a.expires_ms) == (fragment.proto.migrations.MoveState.Archiving, fragment.proto.migrations.Phase.P2, 1, .Some(cut + ARCHIVE_KEEP_MS))
+    assert a.command().and_then({ move c => c.stage.clone() }) == .Some("prj_1.p2.1")
+    assert a.deadline() == .Some(cut + STOP_MS)
+    // stopped, staged: retired next, as archived
+    let s = to((try report(a, report_on(a, 1, "stopped"), cut + 1)))
+    let st = to((try report(restarted(s), report_on(s, 2, staged_event()), cut + 2)))
+    assert (st.state, st.command, st.staged_ms) == (fragment.proto.migrations.MoveState.Archiving, .Some(Act.Retire(fragment.proto.migrations.Mark.Archived)), .Some(cut + 2))
+    assert st.command_id() == .Some("prj_1:1:retire_archived")
+    let ar = to((try report(st, report_on(st, 1, "retired"), cut + 3)))
+    assert (ar.state, ar.deadline()) == (fragment.proto.migrations.MoveState.Archived, .Some(cut + ARCHIVE_KEEP_MS)) // kept 90 days, not 14
+    // its 90 days: expired, swept
+    let e = base.must(tick(restarted(ar), cut + ARCHIVE_KEEP_MS), "it is there")
+    assert e.to.state == fragment.proto.migrations.MoveState.Expired
+    assert e.effects == [Effect.Sweep { prefix: "p2/prj_1/1/" }]
+    assert base.refusal((try yes(e.to, AGENT, cut))) == Refused.NotNow(fragment.proto.migrations.MoveState.Expired)
+    // a late Yes before then imports the kept stage; staff then retire it as migrated
+    let late = base.must(yes(ar, AGENT, cut + 10)?, "a change")
+    assert late.effects == [Effect.Routine { agent: AGENT, stage: "prj_1.p2.1" }]
+    let d = base.must(done(late.to, AGENT, "prj_1.p2.1", ok(), cut + 11)?, "a change")
+    assert (d.to.state, d.to.command) == (fragment.proto.migrations.MoveState.Retiring, .None) // staff's word first
+    assert d.effects == [] // kept to its expiry
+    assert to((try retire(d.to, cut + 12))).command == .Some(Act.Retire(fragment.proto.migrations.Mark.Migrated))
+}
+
+/// Phase 2's two retirements are two commands: as archived at the
+/// cutoff, then as migrated after a late import. A mover that keys its
+/// work by the id does both, the second not answered from the first's
+/// receipt.
+test "a late import retires under a command of its own" {
+    let cut = T0
+    let a = base.must(cutoff(Move.listed("o", "u", true, T0), cut, cut), "it is there").to
+    let s = to((try report(a, report_on(a, 1, "stopped"), cut + 1)))
+    let st = to((try report(restarted(s), report_on(s, 2, staged_event()), cut + 2)))
+    let archived = base.must(st.command_id(), "it is there")
+    let ar = to((try report(st, report_on(st, 1, "retired"), cut + 3)))
+    let late = to((try yes(ar, AGENT, cut + 10)))
+    let d = to((try retire(to((try done(late, AGENT, "o.p2.1", ok(), cut + 11))), cut + 11)))
+    let migrated = base.must(d.command_id(), "it is there")
+    assert archived != migrated // two retirements, two commands
+    // the archive's receipt again is stale: it changes nothing
+    assert base.refusal((try report(d, fragment.proto.migrations.Report { command: archived, ..report_on(d, 1, "retired") }, cut + 12))) == Refused.Stale
+}
+
+/// A phase 2 stage is the only copy left (its old agent is retired), so
+/// it is kept until its expiry whatever its import does: a failed
+/// import keeps it for staff's retry; held past its expiry, it goes,
+/// and a retry is refused. Its person is told nothing is lost only
+/// while it is kept.
+test "a failed late import keeps its stage until it expires" {
+    let cut = T0
+    let a = base.must(cutoff(Move.listed("o", "u", true, T0), cut, cut), "it is there").to
+    let s = to((try report(a, report_on(a, 1, "stopped"), cut + 1)))
+    let st = to((try report(restarted(s), report_on(s, 2, staged_event()), cut + 2)))
+    let ar = to((try report(st, report_on(st, 1, "retired"), cut + 3)))
+    let late = to((try yes(ar, AGENT, cut + 10)))
+    let failed = fragment.proto.migrations.StageDone { ok: false, report_sha256: .None, why: .Some("x") }
+    let f = base.must((done(late, AGENT, "o.p2.1", failed, cut + 11)?), "it is there")
+    assert (f.to.state, f.to.reason) == (fragment.proto.migrations.MoveState.Held, .Some(fragment.proto.migrations.HeldReason.ImportFailed))
+    assert (f.effects, f.to.deadline()) == ([], .Some(cut + ARCHIVE_KEEP_MS)) // kept, to its expiry
+    assert said(f.to, "Ada") == "Paused, with nothing lost: someone from Finite will look at it and be in touch." // its stage kept
+    let again = to((try retry(f.to, cut + 12)))
+    assert (again.state, again.stage()) == (fragment.proto.migrations.MoveState.Importing, .Some("o.p2.1"))
+    let gone = base.must(tick(f.to, cut + ARCHIVE_KEEP_MS), "it is there")
+    assert gone.effects == [Effect.Sweep { prefix: "p2/o/1/" }]
+    assert (gone.to.state, gone.to.deadline()) == (fragment.proto.migrations.MoveState.Held, .None)
+    assert ((try retry(gone.to, cut + ARCHIVE_KEEP_MS + 1)) is .Err(.Unfit(_))) // nothing left to import
+    assert said(gone.to, "Ada") == "Paused: someone from Finite will look at it and be in touch." // its stage gone: no promise
+}
+
+/// Past the cutoff, the alarm wakes for it only while there is room to
+/// archive: with every slot taken, an archiving move's own deadline
+/// wakes it, not the past cutoff again at once.
+/// A phase 2 stage goes at its expiry alone, however its move ends: a
+/// good import, or staff's retire or withdrawal after a failed one.
+test "a phase two stage is kept to its expiry however its move ends" {
+    let cut = T0
+    let expiry = cut + ARCHIVE_KEEP_MS
+    let a = base.must(cutoff(Move.listed("o", "u", true, T0), cut, cut), "it is there").to
+    let s = to((try report(a, report_on(a, 1, "stopped"), cut + 1)))
+    let st = to((try report(restarted(s), report_on(s, 2, staged_event()), cut + 2)))
+    let ar = to((try report(st, report_on(st, 1, "retired"), cut + 3)))
+    let late = to((try yes(ar, AGENT, cut + 10)))
+    // done well, then retired as migrated on staff's word: its stage kept
+    let d = base.must((done(late, AGENT, "o.p2.1", ok(), cut + 11)?), "it is there")
+    assert (d.effects, d.to.staged_ms) == ([], .Some(cut + 2)) // kept after a good import
+    assert d.to.deadline() == .Some(expiry) // waiting for staff: only its expiry
+    let r = to((try retire(d.to, cut + 12)))
+    let m = to((try report(r, report_on(r, 1, "retired"), cut + 12)))
+    assert (m.state, m.deadline()) == (fragment.proto.migrations.MoveState.Moved, .Some(expiry)) // moved, its stage kept to its expiry
+    assert tick(m, expiry - 1) == .None
+    let gone = base.must(tick(m, expiry), "it is there")
+    assert gone.effects == [Effect.Sweep { prefix: "p2/o/1/" }]
+    assert (gone.to.state, gone.to.deadline()) == (fragment.proto.migrations.MoveState.Moved, .None)
+    // a failed import held: staff's retire or withdrawal keeps it too
+    let failed = fragment.proto.migrations.StageDone { ok: false, report_sha256: .None, why: .Some("x") }
+    let held = to((try done(late, AGENT, "o.p2.1", failed, cut + 11)))
+    let retired = base.must(retire(held, cut + 12)?, "a change")
+    assert (retired.effects, retired.to.staged_ms) == ([], .Some(cut + 2)) // kept after staff's retire
+    let withdrawn = base.must(withdraw(held, WHY, cut + 12)?, "a change")
+    assert (withdrawn.effects, withdrawn.to.deadline()) == ([], .Some(expiry)) // kept after staff's withdrawal
+    assert base.must(tick(withdrawn.to, expiry), "it is there").effects == [Effect.Sweep { prefix: "p2/o/1/" }]
+    // and staff's include leaves it so: its old agent is retired, its
+    // stage the only copy (an offer's Yes would stage it afresh)
+    assert base.refusal((try include(restarted(withdrawn.to), true, cut + 13))) == Refused.Begun
+}
+
+/// A move withdrawn after its person said Yes (held), or once the cutoff
+/// took it, is not offered again by `include`: its old agent may be
+/// stopped or retired, and a Yes would stage it afresh.
+test "include refuses a move whose old agent was stopped" {
+    let held = base.must(tick(to((try yes(open_move(), AGENT, T0))), T0 + STOP_MS), "it is there").to
+    let w = to((try withdraw(held, WHY, T0 + 1)))
+    assert base.refusal((try include(restarted(w), true, T0 + 2))) == Refused.Begun
+    let cut = T0 + 10
+    let archiving = base.must(cutoff(open_move(), cut, cut), "it is there").to
+    // never stopped, attempt after attempt: held, archive_failed
+    let held_archive = archiving
+    while held_archive.state != fragment.proto.migrations.MoveState.Held {
+        held_archive = base.must(tick(held_archive, base.must(held_archive.deadline(), "it is there")), "it is there").to
+    }
+    let at = held_archive.since_ms
+    let w = to((try withdraw(held_archive, WHY, at + 1)))
+    assert base.refusal((try include(w, false, at + 2))) == Refused.Begun
+}
+
+/// Each routine a stage's imports send has a key of its own: the once
+/// more, and a retry's after it was held, never repeat an earlier key
+/// (the agent's fragment appends a key once, so a repeat never reached
+/// it). Each try of one delivery reads the same key.
+test "a retried import sends its routines under fresh keys" {
+    let cut = T0
+    let a = base.must(cutoff(Move.listed("o", "u", true, T0), cut, cut), "it is there").to
+    let s = to((try report(a, report_on(a, 1, "stopped"), cut + 1)))
+    let st = to((try report(restarted(s), report_on(s, 2, staged_event()), cut + 2)))
+    let ar = to((try report(st, report_on(st, 1, "retired"), cut + 3)))
+    let first = to((try yes(ar, AGENT, cut + 10)))
+    let once_more = base.must(tick(first, base.must(first.deadline(), "it is there")), "it is there").to
+    let held = base.must(tick(once_more, base.must(once_more.deadline(), "it is there")), "it is there").to
+    assert held.reason == .Some(fragment.proto.migrations.HeldReason.NotOpened)
+    let retried = base.must((retry(held, held.since_ms + 1)?), "it is there")
+    assert retried.effects == [Effect.Routine { agent: AGENT, stage: "o.p2.1" }]
+    let again = base.must(tick(retried.to, base.must(retried.to.deadline(), "it is there")), "it is there").to
+    let keys = seq.map([first, once_more, retried.to.clone(), again], { m => base.must(m.routine_key(), "it is there") })
+    assert keys.len() == 4 // {keys:?}
+    assert restarted(retried.to).routine_key() == retried.to.routine_key() // one delivery, one key
+}
+
+test "past the cutoff with no room the alarm waits for a deadline" {
+    let (cut, now) = (T0, T0 + 5)
+    assert next_wake(.Some(cut + 99), .Some(cut + 10), 1, 0, cut) == .Some(cut + 10) // before it: the cutoff
+    assert next_wake(.None, .Some(cut), 3, ARCHIVING_MAX - 1, now) == .Some(cut) // past it, with room: at once
+    assert next_wake(.Some(now + 60_000), .Some(cut), 3, ARCHIVING_MAX, now) == .Some(now + 60_000) // no room: the next deadline
+    assert next_wake(.None, .Some(cut), 3, ARCHIVING_MAX, now) == .None // no room, no deadline: nothing
+    assert next_wake(.None, .Some(cut + 10), 0, 0, cut) == .None // nothing unasked: no cutoff
+}
+
+/// An archive staged, whose retirement's word never came, is held; staff's
+/// retry asks for the retirement again, its stage kept (the mover may
+/// have retired the old agent and lost its receipt: the stage is the
+/// only copy then), not a new stage of an old agent that may be gone.
+test "a held archive retirement is retried with its stage kept" {
+    let cut = T0
+    let a = base.must(cutoff(Move.listed("o", "u", true, T0), cut, cut), "it is there").to
+    let s = to((try report(a, report_on(a, 1, "stopped"), cut + 1)))
+    let st = to((try report(restarted(s), report_on(s, 2, staged_event()), cut + 2)))
+    let held = base.must(tick(st, base.must(st.deadline(), "it is there")), "it is there").to
+    assert (held.state, held.reason, held.staged_ms) == (fragment.proto.migrations.MoveState.Held, .Some(fragment.proto.migrations.HeldReason.ArchiveFailed), .Some(cut + 2))
+    let r = base.must((retry(held, cut + 10)?), "it is there")
+    assert r.effects == [] // its stage is kept
+    assert (r.to.state, r.to.attempt, r.to.command, r.to.staged_ms) == (fragment.proto.migrations.MoveState.Archiving, 1, .Some(Act.Retire(fragment.proto.migrations.Mark.Archived)), .Some(cut + 2))
+    assert r.to.deadline() == .Some(cut + 10 + RETIRE_MS) // a day for its word, from the retry
+    // the mover's receipt, again or late, archives it
+    let ar = to((try report(r.to, report_on(r.to, 1, "retired"), cut + 11)))
+    assert ar.state == fragment.proto.migrations.MoveState.Archived
+}
+
+test "a failing archive is tried again then held" {
+    let cut = T0
+    let a = base.must(cutoff(Move.listed("o", "u", true, T0), cut, cut), "it is there").to
+    let again = base.must(tick(a, base.must(a.deadline(), "it is there")), "it is there")
+    assert (again.to.state, again.to.attempt, again.to.phase) == (fragment.proto.migrations.MoveState.Archiving, 2, fragment.proto.migrations.Phase.P2)
+    let m = again.to
+    m.attempt = fragment.proto.migrations.ATTEMPTS_MAX
+    let held = base.must(tick(m, base.must(m.deadline(), "it is there")), "it is there").to
+    assert (held.state, held.reason) == (fragment.proto.migrations.MoveState.Held, .Some(fragment.proto.migrations.HeldReason.ArchiveFailed))
+    let retried = to((try retry(held, cut + 1)))
+    assert (retried.state, retried.phase, retried.attempt) == (fragment.proto.migrations.MoveState.Archiving, fragment.proto.migrations.Phase.P2, fragment.proto.migrations.ATTEMPTS_MAX + 1)
+}
+
+test "a move from an older row reads with its defaults" {
+    let row = js.obj([
+        ("old", js.text("o")),
+        ("workos_id", js.text("u")),
+        ("state", js.text("open")),
+        ("phase", js.text("p1")),
+        ("attempt", shape.of(0i64)),
+        ("since_ms", shape.of(5i64)),
+    ])
+    assert Move.read(row)? == Move.listed("o", "u", true, 5)
+    for bad in [js.obj([("workos_id", js.text("u")), ("state", js.text("open")), ("phase", js.text("p1")), ("since_ms", shape.of(5i64))]), js.obj([
+        ("old", js.text("o")),
+        ("workos_id", js.text("u")),
+        ("state", js.text("lost")),
+        ("phase", js.text("p1")),
+        ("since_ms", shape.of(5i64)),
+    ]), js.obj([
+        ("old", js.text("o")),
+        ("workos_id", js.text("u")),
+        ("state", js.text("open")),
+        ("phase", js.text("p1")),
+        ("since_ms", shape.of(5i64)),
+        ("command", js.text("explode")),
+    ])] {
+        assert (try Move.read(bad)).is_err() // {bad}
+    }
+}
+
+/// A move's command, as the mailbox answers it, for each act; and a
+/// report lacking a field its event needs is refused, changing nothing.
+test "commands are flat and reports need their fields" {
+    let m = to((try yes(open_move(), AGENT, T0)))
+    let c = base.must(m.command(), "it is there")
+    assert (c.id.clone(), c.kind.clone(), c.stage, c.mark) == ("prj_1:1:stop_and_stage", fragment.proto.migrations.CommandKind.StopAndStage, .Some("prj_1.p1.1"), .None)
+    m.command = .Some(Act.Retire(fragment.proto.migrations.Mark.Archived))
+    let c = base.must(restarted(m).command(), "it is there")
+    assert (c.id.clone(), c.kind.clone(), c.phase) == ("prj_1:1:retire_archived", fragment.proto.migrations.CommandKind.Retire, .None)
+    assert (c.stage, c.mark) == (.None, .Some(fragment.proto.migrations.Mark.Archived))
+    m.command = .Some(Act.Restart)
+    assert restarted(m).command().map({ move c => (c.kind, c.mark) }) == .Some((fragment.proto.migrations.CommandKind.Restart, .None))
+    m.command = .None
+    assert m.command() == .None
+    // a staged report needs its manifest's hash, bytes and files
+    let s = staging()
+    let r = report_on(s, 2, "staged")
+    r.manifest_sha256 = .None
+    assert ((try report(s, r, T0)) is .Err(.Unfit(_)))
+    let r = report_on(s, 2, "progress")
+    r.files = .None
+    assert ((try report(s, r, T0)) is .Err(.Unfit(_)))
+    let r = report_on(s, 2, "failed")
+    r.why = .None
+    assert ((try report(s, r, T0)) is .Err(.Unfit(_)))
+}
+
+/// The mover uploads only the stage it was told to, while it stages.
+test "the mover uploads only its commanded stage while it stages" {
+    let asked = to((try yes(open_move(), AGENT, T0)))
+    assert base.refusal((try uploadable(asked, "prj_1.p1.1"))) == Refused.NotNow(fragment.proto.migrations.MoveState.Asked) // not stopped yet
+    let s = staging()
+    assert (try uploadable(s, "prj_1.p1.1")).is_ok()
+    assert (try uploadable(restarted(s), "prj_1.p1.1")).is_ok() // restart
+    for other in ["prj_1.p1.2", "prj_2.p1.1", "prj_1.p2.1", ""] {
+        assert base.refusal((try uploadable(s, other))) == Refused.NotYours // {other}
+    }
+    let i = importing()
+    assert base.refusal((try uploadable(i, "prj_1.p1.1"))) == Refused.NotYours // staged: its command is done
+    assert base.refusal((try uploadable(open_move(), "prj_1.p1.1"))) == Refused.NotYours // no command at all
+    // phase 2: once stopped
+    let a = base.must(cutoff(Move.listed("o", "u", false, T0), T0, T0), "it is there").to
+    assert base.refusal((try uploadable(a, "o.p2.1"))) == Refused.NotNow(fragment.proto.migrations.MoveState.Archiving)
+    let st = to((try report(a, report_on(a, 1, "stopped"), T0 + 1)))
+    assert (try uploadable(st, "o.p2.1")).is_ok()
+}
+
+/// Goal: an open move asks its person in the server's words, alone over
+/// everything (must-answer), as their agent's upgrade, with its three
+/// answers: Upgrade opens the page, Not now and Never post to the
+/// person's own routes; its picture is read through the platform, and a
+/// nameless agent is still asked. It promises no free month: the move's
+/// seat has no end (Paul, 2026-11-19).
+test "an offer asks in words with its answers" {
+    let n = offer("prj_1", " Ada ", true, "https://chat.test/move")
+    assert (n.id.clone(), n.kind.clone(), n.level, n.must_answer) == ("move:prj_1", "move_offer", fragment.proto.notice.NoticeLevel.Info, true)
+    assert (n.title.clone(), n.text.clone()) == ("Ada's upgrade is ready", .Some("Its memories, chats, and supported files and skills come with it, to a more secure home with a fresh key."))
+    let words = std.text.lower(("${n.title} ${n.text ?? ""}"))
+    assert !words.contains("month") && !words.contains("free") // no free month: {words}
+    let acts: Vec<(str, Option<str>, Option<str>)> = n.actions.map({ a => (a.label.clone(), a.open.clone(), a.post.clone()) })
+    assert acts == [("Upgrade Ada", .Some("https://chat.test/move"), .None), ("Not now", .None, .Some("/api/migrations/offers/prj_1/later")), ("Never", .None, .Some("/api/migrations/offers/prj_1/never"))]
+    assert n.actions.all({ a => a.body.is_none() }) // each posts {{}}
+    assert n.image == .Some("/api/migrations/offers/prj_1/picture")
+    let bare = offer("prj_2", "  ", false, "https://chat.test/move")
+    assert (bare.title.clone(), bare.actions[0].label.clone(), bare.image.clone()) == ("Your agent's upgrade is ready", "Upgrade your agent", .None)
+}
+
+/// Goal: `/move` says where each move is in plain words, from its state
+/// alone, as an upgrade: ready, pausing, packing up, upgrading,
+/// upgraded, or paused for staff (nothing lost only while its stage is
+/// kept: held before one was made, it says no more than paused).
+test "where a move is in words" {
+    let open = open_move()
+    assert said(open, "Ada") == "Ada's upgrade is ready."
+    assert said(open, " ") == "Your agent's upgrade is ready."
+    assert said(to((try never(open, T0))), "Ada") == "You said never."
+    let asked = to((try yes(open, AGENT, T0)))
+    assert said(asked, "Ada") == "Pausing Ada for its upgrade…"
+    assert said(staging(), "Ada") == "Packing up Ada…"
+    assert said(importing(), " ") == "Upgrading your agent…"
+    let held = base.must(tick(asked, T0 + STOP_MS), "it is there").to
+    assert (held.state, said(held, "Ada")) == (fragment.proto.migrations.MoveState.Held, "Paused: someone from Finite will look at it and be in touch.") // no stage yet
+    assert said(restarted(held), "Ada") == said(held, "Ada") // restart
+}
+
+priv fn item(kind: fragment.proto.migrations.SecretKind, value: str) -> fragment.proto.migrations.HandoffItem {
+    fragment.proto.migrations.HandoffItem { kind, value: value.clone() }
+}
+
+/// Goal: a person's Yes asks for every kind of secret for their Vault
+/// (F11), whatever the roster's `has` says (FIN-498: the mover's fleet
+/// can't know it), and takes any of them, only for that command, while
+/// it stops or stages, each into an entry bound to the new agent
+/// toward its kind's hosts.
+test "a yes hands off the old agents secrets" {
+    let asked = to((try yes(open_move(), AGENT, T0)))
+    // valid: every kind asked; all of them, or some (the rest not read), on its command, while asked or staging
+    assert asked.secrets() == fragment.proto.migrations.SecretKind.ALL.to_vec()
+    assert base.must(asked.command(), "it is there").secrets == fragment.proto.migrations.SecretKind.ALL.to_vec() // as the mailbox answers it
+    let cmd = base.must(asked.command_id(), "it is there")
+    assert (try handoff(asked, cmd, fragment.proto.migrations.SecretKind.ALL)).is_ok()
+    let s = staging()
+    assert s.secrets() == fragment.proto.migrations.SecretKind.ALL.to_vec() // staging
+    for kind in fragment.proto.migrations.SecretKind.ALL {
+        assert (try handoff(restarted(s), base.must(s.command_id(), "it is there"), [kind])).is_ok() // staging, restarted: {kind:?} alone
+    }
+    // invalid: another command, a move past staging
+    assert base.refusal((try handoff(s, "prj_1:2:stop_and_stage", [fragment.proto.migrations.SecretKind.NostrNsec]))) == Refused.Stale
+    let i = importing()
+    assert base.refusal((try handoff(i, cmd, [fragment.proto.migrations.SecretKind.NostrNsec]))) == Refused.Stale // staged: its command is done
+    // none without a Yes: phase 2's stop_and_stage, an unasked move, staff's restart
+    let p2 = base.must(cutoff(Move.listed("o", "u", false, T0), T0, T0), "it is there").to
+    assert p2.secrets() == []
+    assert base.must(p2.command(), "it is there").secrets == [] // as the mailbox answers it
+    assert base.refusal((try handoff(p2, base.must(p2.command_id(), "it is there"), [fragment.proto.migrations.SecretKind.NostrNsec]))) == Refused.Unfit("a hand-off names only the secrets its command asks for")
+    assert open_move().secrets() == []
+    // its bounds: each kind once, 1 to 3, a value 1 to 4096 bytes
+    assert handoff_kinds(fragment.proto.migrations.Handoff { command: cmd.clone(), items: [item(fragment.proto.migrations.SecretKind.NostrNsec, "x"), item(fragment.proto.migrations.SecretKind.TelegramBotToken, "y")] })? == [fragment.proto.migrations.SecretKind.NostrNsec, fragment.proto.migrations.SecretKind.TelegramBotToken]
+    assert (try handoff_kinds(fragment.proto.migrations.Handoff { command: cmd.clone(), items: [] })).is_err()
+    assert (try handoff_kinds(fragment.proto.migrations.Handoff { command: cmd.clone(), items: [item(fragment.proto.migrations.SecretKind.NostrNsec, "x"), item(fragment.proto.migrations.SecretKind.NostrNsec, "y")] })).is_err()
+    assert (try handoff_kinds(fragment.proto.migrations.Handoff { command: cmd.clone(), items: [item(fragment.proto.migrations.SecretKind.OpenrouterKey, "")] })).is_err()
+    assert (try handoff_kinds(fragment.proto.migrations.Handoff { command: cmd.clone(), items: [item(fragment.proto.migrations.SecretKind.OpenrouterKey, std.text.repeat("k", fragment.proto.migrations.HANDOFF_VALUE_MAX_BYTES + 1))] })).is_err()
+    assert (try handoff_kinds(fragment.proto.migrations.Handoff { command: std.text.repeat("c", fragment.proto.migrations.TEXT_MAX_BYTES + 1), items: [item(fragment.proto.migrations.SecretKind.NostrNsec, "x")] })).is_err()
+    assert (try handoff_kinds(fragment.proto.migrations.Handoff { command: "$cmd\nnostr_nsec", items: [item(fragment.proto.migrations.SecretKind.NostrNsec, "x")] })).is_err() // one line
+}
+
+test "each kind is a vault entry of the new agent" {
+    let (name, put) = base.must(vault_secret(fragment.proto.migrations.SecretKind.TelegramBotToken, "kestrel--x7k2", "123:abc"), "it is there")
+    assert (name, put.hosts, put.agents, base.must(put.value, "it is there")) == ("telegram-kestrel--x7k2", ["api.telegram.org"], ["kestrel--x7k2"], "123:abc")
+    let (name, put) = base.must(vault_secret(fragment.proto.migrations.SecretKind.OpenrouterKey, "kestrel--x7k2", "sk-or-1"), "it is there")
+    assert (name, put.hosts) == ("openrouter-kestrel--x7k2", ["openrouter.ai"])
+    // NIP-19's example key: kept as hex, to sign with toward finite.site
+    // (its sites' API and git remotes), bound to the new agent alone
+    let nsec = "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5"
+    let hex = "67dea2ed018072d675f5415ecfaed7d2597555e202d85b3d65ea4e58d2d92ffa"
+    let (name, put) = base.must(vault_secret(fragment.proto.migrations.SecretKind.NostrNsec, "kestrel--x7k2", nsec), "it is there")
+    assert (name, base.must(put.value.clone(), "it is there"), put.place.sign.clone()) == ("nostr-kestrel--x7k2", hex.clone(), .Some("nip98"))
+    assert put.hosts == ["finite.site"] && put.agents == ["kestrel--x7k2"]
+    assert base.must(vault_secret(fragment.proto.migrations.SecretKind.NostrNsec, "kestrel--x7k2", hex), "it is there").1.value == .Some(hex) // hex too
+    assert vault_secret(fragment.proto.migrations.SecretKind.NostrNsec, "kestrel--x7k2", "nsec1nope") == .None // not a key
+    // a long label is cut short to fit a name, beside its whole name's
+    // hash: two agents whose cut labels meet still have names of their own
+    let (alpha, beta) = ("abcdefghijklmnop-alpha--x7k2", "abcdefghijklmnop-beta--x7k2")
+    for kind in fragment.proto.migrations.SecretKind.ALL {
+        let value = if kind == fragment.proto.migrations.SecretKind.NostrNsec { nsec } else { "tok-123" }
+        let (a, b) = (base.must(vault_secret(kind, alpha, value), "it is there").0, base.must(vault_secret(kind, beta, value), "it is there").0)
+        assert a != b && a.len() <= 32 && b.len() <= 32 // {a} {b}
+    }
+    // every entry passes the Vault's rules
+    let long = "${std.text.repeat("a", 20)}-b--x7k2"
+    let catalog = fragment.core.catalog.Catalog.default()
+    for kind in fragment.proto.migrations.SecretKind.ALL {
+        let value = if kind == fragment.proto.migrations.SecretKind.NostrNsec { nsec } else { "tok-123" }
+        for into in ["kestrel--x7k2", long.clone()] {
+            let (name, put) = base.must(vault_secret(kind, into, value), "it is there")
+            assert name.len() <= 32 && name.ends_with("--x7k2") // {name}
+            let checked = base.sure((try fragment.core.vault.check(name, put, .None, catalog, false)), name)
+            if kind == fragment.proto.migrations.SecretKind.NostrNsec {
+                // it signs toward finite.site: not parked, so its agent's view lists it
+                assert (checked.hosts, checked.placing) == (["finite.site"], fragment.core.vault.Placing.Nip98) // {name}
+            }
+        }
+    }
+}
+
+/// A column's value, as SQL writes it.
+priv fn literal(c: Col) -> str {
+    match c {
+        .Null => "NULL",
+        .Int(n) => "$n",
+        .Text(t) => "'${std.text.replace(t, "'", "''")}'",
+    }
+}
+
+/// Goal: a good import waiting for staff (`retiring`, no command)
+/// never reaches the release before #1263, which reads that row but
+/// not its meaning: its staff ops refuse it, and once its stage's
+/// keep passes it holds it `retire_timed_out`, whose `retry` retires
+/// the old agent. Its object holds step 7, which that release refuses
+/// before it reads a row, at every call and alarm (`schema_refused`),
+/// whether the stage was kept or swept; nothing changes, and rolled
+/// forward, staff's retry imports again. Method: a waiting move, before
+/// and after its keep, written as the cell writes it on this code's
+/// object; started by the code of six steps; then by this code again.
+test "a move waiting for staff is refused by the release before" {
+    provide { rusqlite.Raw } {
+        let before = fragment.core.migrate.stepped(fragment.core.migrate.MIGRATIONS.steps[..6], fragment.core.migrate.MIGRATIONS)
+        let newest = fragment.core.migrate.MIGRATIONS.steps.len().to_u32()
+        let waiting = to((try done(importing(), AGENT, "prj_1.p1.1", ok(), T0 + 100)))
+        assert (waiting.state, waiting.command, waiting.deadline()) == (fragment.proto.migrations.MoveState.Retiring, .None, .Some(T0 + 10 + KEEP_MS))
+        let swept = base.must(tick(waiting, T0 + 10 + KEEP_MS), "it is there").to
+        assert (swept.state, swept.command, swept.deadline()) == (fragment.proto.migrations.MoveState.Retiring, .None, .None) // its stage gone, no deadline left
+        for m in [waiting, swept] {
+            let db = fragment.core.migrate.host.Lite.new()
+            defer db.close()
+            assert db.transaction({ db => try db.migrate(fragment.core.migrate.MIGRATIONS, T0) })? == fragment.core.migrate.Ran.Made { version: newest }
+            let values: Vec<str> = m.values().map({ c => literal(c) })
+            db.exec("INSERT INTO moves (${std.text.join(COLUMNS.to_vec(), ", ")}, offer) VALUES (${std.text.join(values, ", ")}, '')")?
+            let refused = db.transaction({ db => try db.migrate(before, T0 + 200) })
+            assert base.refusal(refused) == fragment.core.migrate.SchemaError.Newer { class: "Migrations", held: newest, known: 6 } // the release before refuses the object
+            assert db.held(fragment.core.migrate.MIGRATIONS)?.len().to_u32() == newest // unchanged
+            // rolled forward: this code takes it, the move as it was
+            assert db.transaction({ db => try db.migrate(fragment.core.migrate.MIGRATIONS, T0 + 300) })? == fragment.core.migrate.Ran.Current { version: newest }
+            let rows = db.rows("SELECT * FROM moves")?
+            let back = Move.read(rows[0])?
+            assert back == m // nothing changed
+            // and staff's retry imports again, never retires
+            let again = to((try retry(back, T0 + 400)))
+            assert (again.state, again.phase, again.attempt) == (fragment.proto.migrations.MoveState.Asked, fragment.proto.migrations.Phase.P1, m.attempt + 1)
+            assert !(again.command is .Some(.Retire(_))) // {:?}
+        }
+    }
+}

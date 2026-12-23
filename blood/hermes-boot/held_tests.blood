@@ -1,0 +1,167 @@
+namespace fragment.hermes_boot.held
+
+/// The patterns as the platform's save reads them (gitignore, relative to
+/// `/data`, a `?` a space): whether `path` (under `/data`, a file) is
+/// left out.
+priv fn left_out_by(patterns: [str], path: str) -> bool {
+    matcher(patterns).matched_path_or_any_parents(paths.join("/data", (path.strip_prefix("/") ?? path)), false).is_ignore()
+}
+
+priv fn matcher(patterns: [str]) -> fragment.formats.gitignore.Gitignore {
+    let g = fragment.formats.gitignore.GitignoreBuilder.new("/data")
+    for p in patterns {
+        base.sure((try g.add_line(p)), "a gitignore line")
+    }
+    g.build()
+}
+
+/// Goal (Codex on #1010: a pattern under a whole home left out a
+/// person's project folder named `Cache`): the caches a save leaves out
+/// are only known caches in exact places, and the throwaway browser
+/// profiles only Chromium's and Hermes' own. When in doubt a save keeps it.
+/// Valid (each kind of cache, in each home and browser profile, goes)
+/// and invalid (a person's own `Cache` or `Code Cache` anywhere, an
+/// app's state under `.config`, a token in `.cache`, a browser's cookies
+/// and databases, the work's own folders stay), matched as gitignore does.
+test "a save leaves out known caches and nothing of a persons" {
+    let patterns = left_out_whole()
+    for gone in [
+        // throwaway browser profiles (THROWAWAY), as a teammate's computer had them
+        "hermes/.config/chromium-headless/scoped_dirAb3xYz/Default/declarative_performance_observer.db",
+        "hermes/.config/chromium-headless/scoped_dirAb3xYz/GPUPersistentCache/GPUCache/H4SH/cache.db-wal",
+        "hermes/.cache/chromium-headless/scoped_dirQ1w2E3/Cache/Cache_Data/index",
+        "hermes/profiles/maple--k3x9/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab/Default/heavy_ad_intervention_opt_out.db",
+        "hermes/cache/browser/chromium/1b2c3d4e5f6a7b8c-7-123456-nba9876543210/Local State",
+        "hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab/Default/x.db",
+        "work/juniper--k3x9/home/.config/chromium-headless/scoped_dirZz9/Default/x",
+        "work/juniper--k3x9/home/.cache/chromium-headless/scoped_dirZz9/x",
+        "work/juniper--k3x9/browser-profile/GPUPersistentCache/GPUCache/H/cache.db",
+        "hermes/.cache/pip/http/a",
+        "hermes/.cache/huggingface/hub/models--x/blob",
+        "hermes/.npm/_cacache/content-v2/x",
+        "hermes/.config/chromium/Default/Cache/Cache_Data/data_0",
+        "hermes/.config/chromium/Profile 1/Code Cache/js/x",
+        "hermes/.config/chromium/GrShaderCache/data_1",
+        "hermes/.config/google-chrome/Default/Service Worker/CacheStorage/x",
+        "work/juniper--k3x9/home/.cache/uv/archive/x",
+        "work/juniper--k3x9/browser-profile/Default/Cache/Cache_Data/x",
+        "work/juniper--k3x9/browser-profile/Default/GPUCache/x",
+        "work/juniper--k3x9/browser-profile/component_crx_cache/x",
+        "work/juniper--k3x9/home/.config/chromium/Default/Code Cache/wasm/x",
+    ] {
+        assert left_out_by(patterns, gone) // a cache: {gone}
+    }
+    for kept in [
+        "hermes/projects/demo/Cache/report.csv",
+        "hermes/projects/demo/Code Cache/notes.md",
+        "hermes/Cache/x",
+        "hermes/.config/someapp/Cache/state.json",
+        "hermes/.config/someapp/Default/Cache/state.json",
+        "hermes/.config/chromium/Default/Cookies",
+        "hermes/.config/chromium/Default/Service Worker/Database/x",
+        "hermes/.config/chromium/Default/Extensions/x/Cache/y",
+        "hermes/.cache/huggingface/token",
+        "hermes/state.db",
+        "work/juniper--k3x9/project/Cache/mine.txt",
+        "work/juniper--k3x9/project/Code Cache/mine.txt",
+        "work/juniper--k3x9/project/node_modules/pkg/index.js",
+        "work/juniper--k3x9/home/.config/someapp/Cache/state.json",
+        "work/juniper--k3x9/home/projects/Cache/x",
+        "work/juniper--k3x9/browser-profile/Default/Cookies",
+        "work/juniper--k3x9/tmp/scratch.bin",
+        // a browser profile a person names, and Hermes' records beside its throwaway profiles
+        "hermes/.config/chromium-headless/Default/Cookies",
+        "hermes/.config/chromium-headless/mine/Default/Cookies",
+        "hermes/projects/scoped_dir1/notes.db",
+        "hermes/profiles/maple--k3x9/cache/browser/chromium-records/x.json",
+        "hermes-retired/maple--k3x9-1765000000000/state.db",
+        "hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium-records/x.json",
+        "hermes/profiles/maple--k3x9/bot-desktop/browser-profile/Default/Cookies",
+        "work/juniper--k3x9/project/.config/chromium-headless/scoped_dir1/x",
+    ] {
+        assert !left_out_by(patterns, kept) // a person's, or state, kept: {kept}
+    }
+}
+
+priv fn dir(name: str) -> str needs { bridge.All } fails { os.Error } {
+    let d = paths.join(os.temp_dir(), "held-$name-${os.pid()}")
+    let _ = try files.remove_dir_all(d)
+    files.create_dir_all(d)?
+    d
+}
+
+priv fn copied(p: str) -> Copied {
+    Copied { file: "0.sqlite", path: "$p", bytes: 1, uid: 0, gid: 0, mode: 0x180 }
+}
+
+/// Goal (2026-11-03: saves grew past a computer's disk): a hold's answer
+/// names its copies, then the caches a save leaves out, then Claude
+/// Code's versions but the one it runs; never the one it runs, nor any
+/// when its link names none that is there; within the platform's
+/// patterns (letters it takes, at most 256 bytes, at most
+/// `ANSWER_LINES_MAX` lines, the copies' always whole).
+test "an answer leaves out caches and old claude versions" {
+    provide { bridge.Host } {
+        let root = dir("caches")?
+        let versions = paths.join(root, CLAUDE_VERSIONS)
+        for v in ["2.0.30", "2.0.31", "2.0.29"] {
+            files.create_dir_all(paths.join(versions, v))?
+        }
+        files.create_dir_all(paths.parent(paths.join(root, CLAUDE_BIN)).get()?)?
+        files.symlink(paths.join(versions, "2.0.31"), paths.join(root, CLAUDE_BIN))?
+        assert old_claude_versions(root) == ["/$CLAUDE_VERSIONS/2.0.29", "/$CLAUDE_VERSIONS/2.0.30"]
+        let copies = [copied("${paths.join(root, "hermes/state.db")}")]
+        let said = answer_with_caches(root, copies)
+        let lines: Vec<str> = said.lines()
+        assert lines[0..4] == ["/hermes/state.db", "/hermes/state.db-wal", "/hermes/state.db-shm", "/hermes/state.db-journal"]
+        let caches_all = caches()
+        assert caches_all.len() == HOMES.len() * HOME_CACHES.len() + BROWSERS.len() * BROWSER_CACHES.len()
+        let whole = left_out_whole()
+        assert whole.all({ c => !c.contains("**") }) // no pattern reaches any depth
+        assert whole[0..THROWAWAY.len()] == THROWAWAY // the throwaway profiles first, then the caches
+        assert lines[4..4 + whole.len()] == whole
+        assert lines[4 + whole.len()..lines.len()] == ["/$CLAUDE_VERSIONS/2.0.29", "/$CLAUDE_VERSIONS/2.0.30"]
+        assert !said.contains("2.0.31") // never the version it runs
+        for l in lines {
+            assert l.len() <= 256 && l.starts_with("/") && std.bytes.of_str(l).all({ b => std.text.is_ascii_alnum(b) || seq.has(b"._-/*?[]", b) }) // a pattern the platform takes: {l}
+        }
+        // a link to a version that is not there: none left out
+        files.remove_file(paths.join(root, CLAUDE_BIN))?
+        files.symlink(paths.join(versions, "9.9.9"), paths.join(root, CLAUDE_BIN))?
+        assert old_claude_versions(root).is_empty()
+        // no install at all: none
+        assert old_claude_versions(dir("no-claude")?).is_empty()
+        // the copies' lines fill the answer: no cache line past the bound
+        let many: Vec<Copied> = []
+        for i in 0..ANSWER_LINES_MAX / 4 {
+            many.push(copied(paths.join(root, "hermes/p$i/state.db")))
+        }
+        let full = answer_with_caches(root, many)
+        assert full.lines().len() == ANSWER_LINES_MAX
+        assert !full.contains(".cache") // the copies first, whole
+    }
+}
+
+/// The answer names exactly what was copied, anchored under the data
+/// root; a database it cannot name is never copied.
+test "the answer names exactly what was copied" {
+    provide { bridge.Host } {
+        let data = "/data"
+        assert answer(data, [copied("/data/hermes/state.db"), copied("/data/hermes/profiles/juniper--k3x9/state.db")]) == "/hermes/state.db\n/hermes/state.db-wal\n/hermes/state.db-shm\n/hermes/state.db-journal\n/hermes/profiles/juniper--k3x9/state.db\n/hermes/profiles/juniper--k3x9/state.db-wal\n/hermes/profiles/juniper--k3x9/state.db-shm\n/hermes/profiles/juniper--k3x9/state.db-journal\n"
+        for bad in ["/data/a b.db", "/data/a*.db", "/data/[x].db", "/elsewhere/a.db", "/data/é.db"] {
+            assert !nameable(data, bad) // {bad}
+        }
+        assert !nameable(data, paths.join(data, std.text.repeat("x", LINE_MAX_BYTES)))
+        assert nameable(data, "/data/hermes/kanban.db")
+    }
+}
+
+/// What the `ignore` crate (0.4.35) answers for these patterns and
+/// directories, each run through it; a file is never one's.
+test "the matcher reads a pattern as the ignore crate does" {
+    for (pattern, name, want) in [("/a/Code?Cache/", "a/CodeéCache", false), ("/a/Code?Cache/", "a/Code Cache", true), ("/a/*?/", "a/é", true), ("/a/*??/", "a/é", true), ("/a/*-*-*-n*/", "a/x-1-2-nq", true), ("/a/*-*-*-n*/", "a/x-1-n", false), ("/a/s*/", "a/s", true), ("/a/s*/", "a/S1", false), ("/a/*/", "a/.x", true), ("/a/*/", "a/b/c", false), ("/a/*/", "a", false)] {
+        let g = matcher([pattern.clone()])
+        assert g.matched(paths.join("/data", name), true).is_ignore() == want // $pattern $name
+        assert !g.matched(paths.join("/data", name), false).is_ignore()
+    }
+}

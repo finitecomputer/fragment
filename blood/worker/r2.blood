@@ -1,0 +1,403 @@
+/// R2: a bucket of objects.
+namespace worker
+
+@derive(Copy)
+pub struct Bucket { js: JsValue }
+
+pub fn Bucket.raw(b: Bucket) -> JsValue { b.js }
+
+/// What is put: text, bytes, a stream of known length, or nothing.
+pub enum Data {
+    ReadableStream(ReadableStream),
+    Text(str),
+    Bytes(Vec<u8>),
+    Empty,
+}
+
+priv fn Data.js(d: Data) -> JsValue needs { Host } {
+    match d {
+        .ReadableStream(s) => s.raw(),
+        .Text(text) => JsValue.from_str(text),
+        .Bytes(b) => JsValue.from_bytes(b),
+        .Empty => JsValue.NULL,
+    }
+}
+
+pub struct HttpMetadata {
+    pub content_type: Option<str>,
+    pub content_language: Option<str>,
+    pub content_disposition: Option<str>,
+    pub content_encoding: Option<str>,
+    pub cache_control: Option<str>,
+    pub cache_expiry: Option<Date>,
+}
+
+/// None of them, to set the ones that count: `HttpMetadata { content_type:
+/// .Some(kind), ..HttpMetadata.none() }`.
+pub fn HttpMetadata.none() -> HttpMetadata {
+    HttpMetadata { content_type: .None, content_language: .None, content_disposition: .None, content_encoding: .None, cache_control: .None, cache_expiry: .None }
+}
+
+priv fn HttpMetadata.js(m: HttpMetadata) -> JsValue needs { Host } {
+    let o = JsValue.object()
+    if m.content_type is .Some(v) { put(o, "contentType", JsValue.from_str(v)) }
+    if m.content_language is .Some(v) { put(o, "contentLanguage", JsValue.from_str(v)) }
+    if m.content_disposition is .Some(v) { put(o, "contentDisposition", JsValue.from_str(v)) }
+    if m.content_encoding is .Some(v) { put(o, "contentEncoding", JsValue.from_str(v)) }
+    if m.cache_control is .Some(v) { put(o, "cacheControl", JsValue.from_str(v)) }
+    if m.cache_expiry is .Some(at) { put(o, "cacheExpiry", at.js()) }
+    o
+}
+
+/// An object, or only what is said of it (`head`, `list`).
+@derive(Copy)
+pub struct Object { js: JsValue }
+
+/// `none`, where the runtime answered null: no such object, or its
+/// condition did not hold.
+priv fn Object.found(js: JsValue) -> Option<Object> needs { Host } {
+    if js.is_nothing() { return .None }
+    .Some(Object { js })
+}
+
+pub fn Object.raw(o: Object) -> JsValue { o.js }
+
+priv fn Object.text(o: Object, field: str) -> str needs { Host } {
+    let text: Option<str> = maybe_text(Host.text_at(o.js.id, base.bytes(field))) catch { e => broken("R2Object.$field: $e") }
+    text ?? broken("an R2 object without its $field")
+}
+
+pub fn Object.key(o: Object) -> str needs { Host } { o.text("key") }
+pub fn Object.version(o: Object) -> str needs { Host } { o.text("version") }
+pub fn Object.etag(o: Object) -> str needs { Host } { o.text("etag") }
+pub fn Object.http_etag(o: Object) -> str needs { Host } { o.text("httpEtag") }
+
+/// The whole object's size, of a range read too.
+pub fn Object.size(o: Object) -> u64 needs { Host } {
+    (o.js.field("size").as_f64() ?? broken("an R2 object without its size")).to_u64()
+}
+
+pub fn Object.uploaded(o: Object) -> Date needs { Host } {
+    let at = o.js.field("uploaded").call("getTime", []) catch { e => broken("R2Object.uploaded: ${e.said()}") }
+    Date { ms: at.as_f64() ?? 0.0 }
+}
+
+pub fn Object.http_metadata(o: Object) -> HttpMetadata needs { Host } {
+    let m = o.js.field("httpMetadata")
+    let expiry = m.field("cacheExpiry")
+    let at: Option<Date> = if expiry.is_nothing() { .None } else {
+        let ms = expiry.call("getTime", []) catch { e => broken("cacheExpiry: ${e.said()}") }
+        .Some(Date { ms: ms.as_f64() ?? 0.0 })
+    }
+    HttpMetadata {
+        content_type: m.field("contentType").as_string(),
+        content_language: m.field("contentLanguage").as_string(),
+        content_disposition: m.field("contentDisposition").as_string(),
+        content_encoding: m.field("contentEncoding").as_string(),
+        cache_control: m.field("cacheControl").as_string(),
+        cache_expiry: at,
+    }
+}
+
+/// The digests it was put with; `md5` R2 makes itself.
+pub struct R2Checksums {
+    pub md5: Option<Vec<u8>>,
+    pub sha1: Option<Vec<u8>>,
+    pub sha256: Option<Vec<u8>>,
+    pub sha384: Option<Vec<u8>>,
+    pub sha512: Option<Vec<u8>>,
+}
+
+pub fn Object.checksum(o: Object) -> R2Checksums needs { Host } {
+    let c = o.js.field("checksums")
+    R2Checksums {
+        md5: c.field("md5").as_bytes(),
+        sha1: c.field("sha1").as_bytes(),
+        sha256: c.field("sha256").as_bytes(),
+        sha384: c.field("sha384").as_bytes(),
+        sha512: c.field("sha512").as_bytes(),
+    }
+}
+
+/// What a `get` holds, read once.
+@derive(Copy)
+pub struct ObjectBody { js: JsValue }
+
+/// None for one that has no body here: a `head`'s, a `list`'s, or a `get`'s
+/// whose condition did not hold.
+pub fn Object.body(o: Object) -> Option<ObjectBody> needs { Host } {
+    if o.js.field("body").is_nothing() { return .None }
+    .Some(ObjectBody { js: o.js })
+}
+
+pub fn ObjectBody.stream(b: ObjectBody) -> ByteStream needs { Host } fails { base.Oops } {
+    ByteStream.from(b.readable()?)?
+}
+
+/// Its body as the stream it is, to hand on.
+pub fn ObjectBody.readable(b: ObjectBody) -> ReadableStream needs { Host } fails { base.Oops } {
+    if b.js.field("bodyUsed").same(JsValue.TRUE) { fail base.oops(BODY_USED) }
+    ReadableStream.at(b.js.field("body"))
+}
+
+pub fn ObjectBody.response_body(b: ObjectBody) -> ResponseBody needs { Host } fails { base.Oops } {
+    .Stream(b.readable()?)
+}
+
+pub fn ObjectBody.bytes(b: ObjectBody) -> Vec<u8> needs { Host } fails { base.Oops } {
+    let len = Host.resumed(Host.body_wait(b.js.id, 0))
+    if len == FAILED { fail thrown() }
+    taken(len)
+}
+
+pub fn ObjectBody.text(b: ObjectBody) -> str needs { Host } fails { base.Oops } {
+    std.text.from_utf8(b.bytes()?) catch { _ => fail base.oops("invalid utf-8 sequence") }
+}
+
+/// Which bytes of an object.
+@derive(Copy, Eq)
+pub enum Range {
+    OffsetWithLength { offset: u64, length: u64 },
+    OffsetToEnd { offset: u64 },
+    Prefix { length: u64 },
+    Suffix { suffix: u64 },
+}
+
+priv fn Range.js(r: Range) -> JsValue needs { Host } {
+    let o = JsValue.object()
+    match r {
+        .OffsetWithLength { offset, length } => { put(o, "offset", exact(offset)); put(o, "length", exact(length)) }
+        .OffsetToEnd { offset } => put(o, "offset", exact(offset)),
+        .Prefix { length } => put(o, "length", exact(length)),
+        .Suffix { suffix } => put(o, "suffix", exact(suffix)),
+    }
+    o
+}
+
+priv fn exact(n: u64) -> JsValue needs { Host } {
+    assert n <= 9_007_199_254_740_991 // Integer precision loss when converting to JavaScript number
+    JsValue.from_f64(n.to_f64())
+}
+
+pub struct Conditional {
+    pub etag_matches: Option<str>,
+    pub etag_does_not_match: Option<str>,
+    pub uploaded_before: Option<Date>,
+    pub uploaded_after: Option<Date>,
+}
+
+priv fn Conditional.js(c: Conditional) -> JsValue needs { Host } {
+    let o = JsValue.object()
+    if c.etag_matches is .Some(v) { put(o, "etagMatches", JsValue.from_str(v)) }
+    if c.etag_does_not_match is .Some(v) { put(o, "etagDoesNotMatch", JsValue.from_str(v)) }
+    if c.uploaded_before is .Some(at) { put(o, "uploadedBefore", at.js()) }
+    if c.uploaded_after is .Some(at) { put(o, "uploadedAfter", at.js()) }
+    o
+}
+
+// What the builders do: a call's arguments, then `execute`.
+
+/// `bucket.get(key).range(…).execute()?`
+@derive(Copy)
+pub struct GetOptionsBuilder { bucket: JsValue, key: JsValue, options: JsValue }
+
+pub fn Bucket.get(b: Bucket, key: str) -> GetOptionsBuilder needs { Host } {
+    GetOptionsBuilder { bucket: b.js, key: JsValue.from_str(key), options: JsValue.object() }
+}
+
+pub fn GetOptionsBuilder.range(g: GetOptionsBuilder, range: Range) -> GetOptionsBuilder needs { Host } {
+    put(g.options, "range", range.js())
+    g
+}
+
+pub fn GetOptionsBuilder.only_if(g: GetOptionsBuilder, only_if: Conditional) -> GetOptionsBuilder needs { Host } {
+    put(g.options, "onlyIf", only_if.js())
+    g
+}
+
+pub fn GetOptionsBuilder.execute(g: GetOptionsBuilder) -> Option<Object> needs { Host } fails { base.Oops } {
+    Object.found(g.bucket.call_wait("get", [g.key, g.options]) catch { e => fail e.oops() })
+}
+
+pub fn Bucket.head(b: Bucket, key: str) -> Option<Object> needs { Host } fails { base.Oops } {
+    Object.found(b.js.call_wait("head", [JsValue.from_str(key)]) catch { e => fail e.oops() })
+}
+
+/// `bucket.put(key, .Bytes(b)).sha256(digest).execute()?`
+@derive(Copy)
+pub struct PutOptionsBuilder { bucket: JsValue, key: JsValue, value: JsValue, options: JsValue }
+
+pub fn Bucket.put(b: Bucket, key: str, value: Data) -> PutOptionsBuilder needs { Host } {
+    PutOptionsBuilder { bucket: b.js, key: JsValue.from_str(key), value: value.js(), options: JsValue.object() }
+}
+
+pub fn PutOptionsBuilder.http_metadata(p: PutOptionsBuilder, metadata: HttpMetadata) -> PutOptionsBuilder needs { Host } {
+    put(p.options, "httpMetadata", metadata.js())
+    p
+}
+
+pub fn PutOptionsBuilder.custom_metadata(p: PutOptionsBuilder, metadata: [(str, str)]) -> PutOptionsBuilder needs { Host } {
+    put(p.options, "customMetadata", said_of(metadata))
+    p
+}
+
+/// R2 refuses a body whose digest is another; one digest a put.
+pub fn PutOptionsBuilder.sha256(p: PutOptionsBuilder, digest: [u8]) -> PutOptionsBuilder needs { Host } {
+    put(p.options, "sha256", JsValue.from_bytes(digest))
+    p
+}
+
+pub fn PutOptionsBuilder.md5(p: PutOptionsBuilder, digest: [u8]) -> PutOptionsBuilder needs { Host } {
+    put(p.options, "md5", JsValue.from_bytes(digest))
+    p
+}
+
+pub fn PutOptionsBuilder.only_if(p: PutOptionsBuilder, only_if: Conditional) -> PutOptionsBuilder needs { Host } {
+    put(p.options, "onlyIf", only_if.js())
+    p
+}
+
+/// None where its condition did not hold.
+pub fn PutOptionsBuilder.execute(p: PutOptionsBuilder) -> Option<Object> needs { Host } fails { base.Oops } {
+    Object.found(p.bucket.call_wait("put", [p.key, p.value, p.options]) catch { e => fail e.oops() })
+}
+
+priv fn said_of(metadata: [(str, str)]) -> JsValue needs { Host } {
+    let o = JsValue.object()
+    for pair in metadata { put(o, pair.0, JsValue.from_str(pair.1)) }
+    o
+}
+
+pub fn Bucket.delete(b: Bucket, key: str) needs { Host } fails { base.Oops } {
+    b.js.tell_wait("delete", [JsValue.from_str(key)])?
+}
+
+/// At most 1,000 keys, as R2 takes them.
+pub fn Bucket.delete_multiple(b: Bucket, keys: [str]) needs { Host } fails { base.Oops } {
+    let list = JsValue.array([])
+    for key in keys { list.push(JsValue.from_str(key)) }
+    b.js.tell_wait("delete", [list])?
+}
+
+/// `bucket.list().prefix(p).limit(100).execute()?`
+@derive(Copy)
+pub struct ListOptionsBuilder { bucket: JsValue, options: JsValue }
+
+pub fn Bucket.list(b: Bucket) -> ListOptionsBuilder needs { Host } {
+    ListOptionsBuilder { bucket: b.js, options: JsValue.object() }
+}
+
+pub fn ListOptionsBuilder.limit(l: ListOptionsBuilder, limit: u32) -> ListOptionsBuilder needs { Host } {
+    put(l.options, "limit", JsValue.from_f64(limit.to_f64()))
+    l
+}
+
+pub fn ListOptionsBuilder.prefix(l: ListOptionsBuilder, prefix: str) -> ListOptionsBuilder needs { Host } {
+    put(l.options, "prefix", JsValue.from_str(prefix))
+    l
+}
+
+pub fn ListOptionsBuilder.cursor(l: ListOptionsBuilder, cursor: str) -> ListOptionsBuilder needs { Host } {
+    put(l.options, "cursor", JsValue.from_str(cursor))
+    l
+}
+
+pub fn ListOptionsBuilder.start_after(l: ListOptionsBuilder, key: str) -> ListOptionsBuilder needs { Host } {
+    put(l.options, "startAfter", JsValue.from_str(key))
+    l
+}
+
+pub fn ListOptionsBuilder.delimiter(l: ListOptionsBuilder, delimiter: str) -> ListOptionsBuilder needs { Host } {
+    put(l.options, "delimiter", JsValue.from_str(delimiter))
+    l
+}
+
+/// Also answers each object's metadata: `httpMetadata`, `customMetadata`.
+pub fn ListOptionsBuilder.include(l: ListOptionsBuilder, include: [str]) -> ListOptionsBuilder needs { Host } {
+    let list = JsValue.array([])
+    for one in include { list.push(JsValue.from_str(one)) }
+    put(l.options, "include", list)
+    l
+}
+
+pub fn ListOptionsBuilder.execute(l: ListOptionsBuilder) -> Objects needs { Host } fails { base.Oops } {
+    Objects { js: l.bucket.call_wait("list", [l.options]) catch { e => fail e.oops() } }
+}
+
+/// A page of a bucket's objects.
+@derive(Copy)
+pub struct Objects { js: JsValue }
+
+pub fn Objects.objects(o: Objects) -> Vec<Object> needs { Host } {
+    let items = o.js.field("objects").items() catch { e => broken("R2Objects.objects: ${e.said()}") }
+    items.map({ js => Object { js } })
+}
+
+pub fn Objects.truncated(o: Objects) -> bool needs { Host } { o.js.field("truncated").same(JsValue.TRUE) }
+pub fn Objects.cursor(o: Objects) -> Option<str> needs { Host } { o.js.field("cursor").as_string() }
+
+pub fn Objects.delimited_prefixes(o: Objects) -> Vec<str> needs { Host } {
+    o.js.field("delimitedPrefixes").read<Vec<str>>() catch { e => broken("delimitedPrefixes: $e") }
+}
+
+/// `bucket.create_multipart_upload(key).http_metadata(m).execute()?`
+@derive(Copy)
+pub struct CreateMultipartUploadOptionsBuilder { bucket: JsValue, key: JsValue, options: JsValue }
+
+pub fn Bucket.create_multipart_upload(b: Bucket, key: str) -> CreateMultipartUploadOptionsBuilder needs { Host } {
+    CreateMultipartUploadOptionsBuilder { bucket: b.js, key: JsValue.from_str(key), options: JsValue.object() }
+}
+
+pub fn CreateMultipartUploadOptionsBuilder.http_metadata(c: CreateMultipartUploadOptionsBuilder, metadata: HttpMetadata) -> CreateMultipartUploadOptionsBuilder needs { Host } {
+    put(c.options, "httpMetadata", metadata.js())
+    c
+}
+
+pub fn CreateMultipartUploadOptionsBuilder.custom_metadata(c: CreateMultipartUploadOptionsBuilder, metadata: [(str, str)]) -> CreateMultipartUploadOptionsBuilder needs { Host } {
+    put(c.options, "customMetadata", said_of(metadata))
+    c
+}
+
+pub fn CreateMultipartUploadOptionsBuilder.execute(c: CreateMultipartUploadOptionsBuilder) -> MultipartUpload needs { Host } fails { base.Oops } {
+    MultipartUpload { js: c.bucket.call_wait("createMultipartUpload", [c.key, c.options]) catch { e => fail e.oops() } }
+}
+
+/// An upload that began before; R2 says only later whether it is one.
+pub fn Bucket.resume_multipart_upload(b: Bucket, key: str, upload_id: str) -> MultipartUpload needs { Host } fails { base.Oops } {
+    MultipartUpload { js: b.js.call("resumeMultipartUpload", [JsValue.from_str(key), JsValue.from_str(upload_id)]) catch { e => fail e.oops() } }
+}
+
+@derive(Copy)
+pub struct MultipartUpload { js: JsValue }
+
+/// A part that is there: its number (from 1) and its etag.
+pub struct UploadedPart { part_number: u16, etag: str }
+
+pub fn UploadedPart.new(part_number: u16, move etag: str) -> UploadedPart { UploadedPart { part_number, etag } }
+pub fn UploadedPart.part_number(p: UploadedPart) -> u16 { p.part_number }
+pub fn UploadedPart.etag(p: UploadedPart) -> str { p.etag.clone() }
+
+pub fn MultipartUpload.upload_id(u: MultipartUpload) -> str needs { Host } {
+    u.js.field("uploadId").as_string() ?? broken("an upload without its id")
+}
+
+pub fn MultipartUpload.upload_part(u: MultipartUpload, part_number: u16, value: Data) -> UploadedPart needs { Host } fails { base.Oops } {
+    let part = u.js.call_wait("uploadPart", [JsValue.from_f64(part_number.to_f64()), value.js()]) catch { e => fail e.oops() }
+    UploadedPart { part_number, etag: part.field("etag").as_string() ?? "" }
+}
+
+pub fn MultipartUpload.abort(u: MultipartUpload) needs { Host } fails { base.Oops } {
+    u.js.tell_wait("abort", [])?
+}
+
+/// The object of these parts, in this order.
+pub fn MultipartUpload.complete(u: MultipartUpload, parts: [UploadedPart]) -> Object needs { Host } fails { base.Oops } {
+    let list = JsValue.array([])
+    for part in parts {
+        let o = JsValue.object()
+        put(o, "partNumber", JsValue.from_f64(part.part_number.to_f64()))
+        put(o, "etag", JsValue.from_str(part.etag))
+        list.push(o)
+    }
+    Object { js: u.js.call_wait("complete", [list]) catch { e => fail e.oops() } }
+}

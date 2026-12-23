@@ -1,0 +1,193 @@
+/// The files a link carries either way: what each goes as, its copy while it
+/// is sent, and what is said of one that does not go.
+namespace fragment.bridge.simplex.run
+
+/// A file of a reply's, copied where its link's core sends it from (a
+/// folder of its own in the link's `OUT_DIR`), and what it goes as.
+@derive(Eq)
+pub struct Outgoing {
+    pub path: str,
+    pub kind: fragment.bridge.simplex.wire.Kind,
+}
+
+/// A send under way (`Saved::sending`): its copy's folder in `OUT_DIR`, and
+/// what it went as (what its note says, if it fails).
+@derive(Eq, std.Json)
+pub struct Sending {
+    pub folder: str,
+    pub kind: fragment.bridge.simplex.wire.Kind,
+}
+
+/// What a file goes to SimpleX as: a voice message when it is audio whose
+/// length reads (`audio::secs`: MP3 or MPEG-4, as its apps play them), an
+/// image when it is one of SimpleX's own image types, else a file.
+pub fn file_kind(media_type: str, bytes: [u8]) -> fragment.bridge.simplex.wire.Kind {
+    let t = std.text.ascii_lower_str(base.trim(first_part(media_type, ";")))
+    if fragment.bridge.simplex.audio.secs(t, bytes) is .Some(secs) {
+        return fragment.bridge.simplex.wire.Kind.Voice { secs }
+    }
+    match t {
+        "image/jpeg" | "image/png" | "image/gif" => fragment.bridge.simplex.wire.Kind.Image,
+        _ => fragment.bridge.simplex.wire.Kind.File,
+    }
+}
+
+/// `s.split(sep).next()`.
+fn first_part(s: str, sep: str) -> str {
+    match base.split_once(s, sep) {
+        .Some((first, _)) => first,
+        .None => s.clone(),
+    }
+}
+
+/// What a file is, in a note's words, by its type alone (one never read).
+pub fn words_of(media_type: str) -> str {
+    match first_part(media_type, "/") {
+        "audio" => "a voice message",
+        "image" => "an image",
+        _ => "a file",
+    }
+}
+
+/// A file's name as its receiver sees it: its own, of letters, digits,
+/// spaces and `-_.()`, at most 100 bytes, never hidden; else `file`.
+pub fn file_name(name: str) -> str {
+    let kept = base.keep_chars(name, { c => std.text.is_alphanumeric(c) || c == ' ' || c == '-' || c == '_' || c == '.' || c == '(' || c == ')' })
+    let kept = base.trim(fragment.bridge.simplex.wire.cut(base.trim_start(base.trim(kept), "."), 100))
+    if kept.is_empty() {
+        "file"
+    } else {
+        kept
+    }
+}
+
+/// A reply's files, each copied into a folder of its own in `out` (a
+/// link's `OUT_DIR`) under its own name made safe (`file_name`), with what
+/// it goes as (`file_kind`); and, in a note's words, those that cannot go
+/// (empty, past `FILE_BYTES_MAX`, unread, or not written), which stay in
+/// the chat alone. At most a reply's files (`limits::ATTACHMENTS_MAX`).
+pub fn outgoing(out: str, given: [fragment.bridge.runtime.LocalFile]) -> (Vec<Outgoing>, Vec<str>) needs { bridge.All } {
+    // a folder's name is this life's start and a count: never another's,
+    // whatever replies run at once (the sweep lets go another life's)
+    let started = fragment.bridge.log.now_ms()
+    let life = bridge.look({ s => s.life.with({ mut l => base.get_or_insert(mut l, started) }) })
+    let sent: Vec<Outgoing> = []
+    let kept: Vec<str> = []
+    for f in seq.first_of(given, fragment.bridge.limits.ATTACHMENTS_MAX) {
+        let fits = match (try files.metadata(f.path)) {
+            .Ok(m) => m.len > 0 && m.len <= FILE_BYTES_MAX,
+            .Err(_) => false,
+        }
+        let read: Option<Vec<u8>> = if fits { (try files.read(f.path)).ok() } else { .None }
+        let bytes = read ?? []
+        if bytes.is_empty() || bytes.len() > FILE_BYTES_MAX {
+            fragment.bridge.log.event("simplex.file_kept", js.obj([
+                ("name", js.text(fragment.bridge.simplex.wire.cut(f.name, 100).clone())),
+                ("why", js.text("empty, unread, or past the bound")),
+            ]))
+            kept.push(words_of(f.media_type))
+            continue
+        }
+        let kind = file_kind(f.media_type, bytes)
+        let folder = paths.join(out, "$life-${bridge.look({ s => s.copies.fetch_add(1, .Relaxed) })}")
+        let path = paths.join(folder, file_name(f.name))
+        match (try write_copy(folder, path, bytes)) {
+            .Ok(_) => sent.push(Outgoing { path, kind }),
+            .Err(e) => {
+                let name = fragment.bridge.simplex.wire.cut(f.name, 100).clone()
+                fragment.bridge.log.event("simplex.file_kept", js.obj([("name", js.text(name)), ("why", js.text("$e"))]))
+                let _ = try files.remove_dir_all(folder)
+                kept.push(kind.words())
+            }
+        }
+    }
+    (sent, kept)
+}
+
+fn write_copy(folder: str, path: str, bytes: [u8]) needs { bridge.All } fails { os.Error } {
+    files.create_dir_all(folder)?
+    files.write(path, bytes)?
+}
+
+/// A send's copy let go, by its folder in the link `dir`'s `OUT_DIR`: one
+/// name, never a path out of it (a `link.json` that says otherwise is no
+/// one's to follow).
+pub fn remove_copy(dir: str, folder: str) needs { bridge.All } {
+    if !folder.is_empty() && folder != "." && folder != ".." && !folder.contains("/") && !folder.contains("\\") && !folder.contains("\0") {
+        let _ = try files.remove_dir_all(paths.join(paths.join(dir, OUT_DIR), folder))
+    }
+}
+
+/// A file's copy let go: its folder in `OUT_DIR`, whole.
+fn let_go(path: str) needs { bridge.All } {
+    let folder = paths.parent(path) ?? return
+    let out = paths.parent(folder) ?? return
+    if paths.ends_with(out, OUT_DIR) {
+        let _ = try files.remove_dir_all(folder)
+    }
+}
+
+/// What the owner's app is told of a file of a reply's that stays in the
+/// chat alone.
+pub fn kept_note(words: str) -> str {
+    "(I sent $words, in our chat.)"
+}
+
+/// What it is told of one whose upload failed, or was given up on.
+pub fn unsent_note(words: str) -> str {
+    let first = base.first_chars(words, 1)
+    "(${std.text.upper(first)}${words[first.len()..]} I sent didn't arrive here: it's in our chat.)"
+}
+
+/// A reply's text, and a note of each of its files that stays in the chat.
+pub fn noted(text: str, kept: [str]) -> str {
+    let all: Vec<str> = []
+    let said = base.trim_right(text)
+    if !said.is_empty() {
+        all.push(said)
+    }
+    for w in kept {
+        all.push(kept_note(w))
+    }
+    std.text.join(all, "\n\n")
+}
+
+/// What a file a message carries is: by its name's extension when it is
+/// one of these, else by the message's kind.
+pub fn media_type(kind: str, name: str) -> str {
+    let ext = match base.rsplit_once(name, ".") {
+        .Some((_, e)) => std.text.ascii_lower_str(e),
+        .None => "",
+    }
+    match ext {
+        "m4a" => "audio/mp4",
+        "mp3" => "audio/mpeg",
+        "ogg" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "mp4" => "video/mp4",
+        "pdf" => "application/pdf",
+        "txt" | "md" => "text/plain",
+        _ => match kind {
+            // SimpleX's apps record a voice message as MPEG-4 AAC, a photo as a JPEG
+            "voice" => "audio/mp4",
+            "image" => "image/jpeg",
+            "video" => "video/mp4",
+            _ => "application/octet-stream",
+        },
+    }
+}
+
+/// What the agent's chat says of a file that could not be carried.
+pub fn file_note(kind: str, why: str) -> str {
+    let what = match kind {
+        "voice" => "a voice message",
+        "image" => "a photo",
+        "video" => "a video",
+        _ => "a file",
+    }
+    "(I sent $what over SimpleX that $why.)"
+}

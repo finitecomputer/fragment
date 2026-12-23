@@ -1,0 +1,16 @@
+namespace js
+
+priv fn v(t: str) -> std.json.Value {
+    base.sure(try js.parse(t), "it is JSON")
+}
+
+test "same is serde_json's equality of values" {
+    for (a, b) in [("1", "1"), ("0.0", "-0.0"), ("1e2", "100.0"), ("[0.0,{\"a\":1,\"b\":[null]}]", "[-0.0,{\"b\":[null],\"a\":1}]"), ("\"x\"", "\"x\""), ("{}", "{}"), ("[]", "[]")] {
+        assert js.same(v(a), v(b)) // {a} {b}
+        assert js.same(v(b), v(a)) // {b} {a}
+    }
+    for (a, b) in [("1", "1.0"), ("1", "2"), ("0", "-0.0"), ("1.5", "1.25"), ("[1]", "[1,1]"), ("[]", "{}"), ("{}", "[]"), ("{\"a\":1}", "{\"a\":2}"), ("{\"a\":1}", "{\"b\":1}"), ("{\"a\":1}", "{\"a\":1,\"b\":1}"), ("null", "false"), ("\"1\"", "1"), ("1", "\"1\"")] {
+        assert !js.same(v(a), v(b)) // {a} {b}
+        assert !js.same(v(b), v(a)) // {b} {a}
+    }
+}

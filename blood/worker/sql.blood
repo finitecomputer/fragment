@@ -1,0 +1,141 @@
+/// SQLite, an object's own database: `ctx.storage.sql`.
+namespace worker
+
+@derive(Copy)
+pub struct SqlStorage { js: JsValue }
+
+/// What a query binds, and what a raw row holds.
+pub enum SqlStorageValue {
+    Null,
+    Boolean(bool),
+    Integer(i64),
+    Float(f64),
+    String(str),
+    Blob(Vec<u8>),
+}
+
+/// The whole numbers JavaScript holds exactly.
+priv const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991
+
+/// `Integer`, refused where JavaScript would round it.
+pub fn SqlStorageValue.try_from_i64(n: i64) -> SqlStorageValue fails { base.Oops } {
+    if n < -MAX_SAFE_INTEGER || n > MAX_SAFE_INTEGER { fail base.oops("Value outside JavaScript safe integer range") }
+    .Integer(n)
+}
+
+/// The value, or `Null` for none (Rust's `From<Option<T>>`).
+pub fn SqlStorageValue.text_or_null(s: Option<str>) -> SqlStorageValue {
+    match s { .Some(text) => .String(text.clone()), .None => .Null }
+}
+
+pub fn SqlStorageValue.int_or_null(n: Option<i64>) -> SqlStorageValue {
+    match n { .Some(n) => .Integer(n), .None => .Null }
+}
+
+// How values cross, both ways: a tag, then what it holds, little-endian.
+// `js/storage.mjs` has the same numbers.
+priv const TAG_NULL: u8 = 0
+priv const TAG_FALSE: u8 = 1
+priv const TAG_TRUE: u8 = 2
+priv const TAG_INTEGER: u8 = 3
+priv const TAG_FLOAT: u8 = 4
+priv const TAG_TEXT: u8 = 5
+priv const TAG_BLOB: u8 = 6
+
+fn SqlStorageValue.pack(v: SqlStorageValue, mut out: Vec<u8>) {
+    match v {
+        .Null => out.push(TAG_NULL),
+        .Boolean(yes) => out.push(if yes { TAG_TRUE } else { TAG_FALSE }),
+        // as JavaScript's number, which rounds past 2^53, as workers-rs does
+        .Integer(n) => { out.push(TAG_INTEGER); out.push_u64_le(std.f64.to_bits(n.to_f64())) }
+        .Float(x) => { out.push(TAG_FLOAT); out.push_u64_le(std.f64.to_bits(x)) }
+        .String(s) => { out.push(TAG_TEXT); out.push_u32_le(s.len().to_u32()); out.append_copy(std.bytes.of_str(s)) }
+        .Blob(b) => { out.push(TAG_BLOB); out.push_u32_le(b.len().to_u32()); out.append_copy(b) }
+    }
+}
+
+/// The value at `at`; `at` moves past it.
+fn SqlStorageValue.unpack(bytes: [u8], mut at: u64) -> SqlStorageValue needs { Host } {
+    let tag = bytes[at]
+    at = at + 1
+    if tag == TAG_NULL { return .Null }
+    if tag == TAG_FALSE { return .Boolean(false) }
+    if tag == TAG_TRUE { return .Boolean(true) }
+    if tag == TAG_INTEGER || tag == TAG_FLOAT {
+        assert at + 8 <= bytes.len()
+        let x = std.f64.from_bits(std.bytes.load_u64_le(bytes, at))
+        at = at + 8
+        return if tag == TAG_INTEGER { .Integer(x.to_i64()) } else { .Float(x) }
+    }
+    assert tag == TAG_TEXT || tag == TAG_BLOB
+    assert at + 4 <= bytes.len()
+    let len = std.bytes.load_u32_le(bytes, at).to_u64()
+    let from = at + 4
+    assert from + len <= bytes.len()
+    at = from + len
+    let held: Vec<u8> = []
+    held.push_bytes(bytes[from..from + len])
+    if tag == TAG_BLOB { return .Blob(held) }
+    .String(std.text.from_utf8(held) catch { _ => broken("the host's text is not UTF-8") })
+}
+
+/// Runs the statements; the last one's rows are the cursor's. Each `?` is
+/// one of `binds`, in order.
+pub fn SqlStorage.exec(sql: SqlStorage, query: str, binds: [SqlStorageValue]) -> SqlCursor needs { Host } fails { base.Oops } {
+    let packed: Vec<u8> = []
+    for b in binds { b.pack(mut packed) }
+    SqlCursor { js: given(Host.sql_exec(sql.js.id, base.bytes(query), packed))? }
+}
+
+/// The database's size in bytes.
+pub fn SqlStorage.database_size(sql: SqlStorage) -> u64 needs { Host } {
+    (sql.js.field("databaseSize").as_f64() ?? 0.0).to_u64()
+}
+
+pub fn SqlStorage.raw(sql: SqlStorage) -> JsValue { sql.js }
+pub fn SqlStorage.at(js: JsValue) -> SqlStorage { SqlStorage { js } }
+
+/// A query's rows, each read once.
+@derive(Copy)
+pub struct SqlCursor { js: JsValue }
+
+/// The rows left, each read by its columns' names. A blob reads as a list
+/// of numbers (`Vec<u8>`), as it does through workers-rs.
+pub fn SqlCursor.to_array<T: shape.Serde>(c: SqlCursor) -> Vec<T> needs { Host } fails { base.Oops } {
+    let text = maybe_text(Host.sql_rows(c.js.id))? ?? "[]"
+    shape.decode<Vec<T>>(text) catch { e => fail base.oops("${js.says(e)}") }
+}
+
+/// The one row there is: none, or a second, is a failure.
+pub fn SqlCursor.one<T: shape.Serde>(c: SqlCursor) -> T needs { Host } fails { base.Oops } {
+    let row = c.js.call("one", []) catch { e => fail e.oops() }
+    row.read<T>()?
+}
+
+/// The rows left, each its columns' values in order.
+pub fn SqlCursor.raw(c: SqlCursor) -> Vec<Vec<SqlStorageValue>> needs { Host } fails { base.Oops } {
+    let bytes = maybe_bytes(Host.sql_raw(c.js.id))? ?? []
+    let rows: Vec<Vec<SqlStorageValue>> = []
+    let at = 0u64
+    while at < bytes.len() {
+        assert at + 4 <= bytes.len()
+        let columns = std.bytes.load_u32_le(bytes, at)
+        at = at + 4
+        let row: Vec<SqlStorageValue> = []
+        for _ in 0..columns { row.push(SqlStorageValue.unpack(bytes, mut at)) }
+        rows.push(row)
+    }
+    rows
+}
+
+pub fn SqlCursor.column_names(c: SqlCursor) -> Vec<str> needs { Host } {
+    c.js.field("columnNames").read<Vec<str>>() catch { e => broken("columnNames: $e") }
+}
+
+pub fn SqlCursor.rows_read(c: SqlCursor) -> u64 needs { Host } {
+    (c.js.field("rowsRead").as_f64() ?? 0.0).to_u64()
+}
+
+pub fn SqlCursor.rows_written(c: SqlCursor) -> u64 needs { Host } {
+    (c.js.field("rowsWritten").as_f64() ?? 0.0).to_u64()
+}

@@ -1,0 +1,219 @@
+/// The Registry's object (registry/object.rs): its part of admin.rs, moved
+/// as it was, so the object can build into a Wasm module of its own
+/// (FIN-983, decision 72).
+namespace fragment.cell.registry.object.admin
+
+/// A person as the operators' pages show them, and the WHERE that follows.
+priv const PERSON_SELECT: str = "SELECT i.id, i.created_at,
+  (SELECT email FROM subjects WHERE identity = i.id ORDER BY signed_in_at DESC LIMIT 1) AS email,
+  (SELECT MAX(signed_in_at) FROM subjects WHERE identity = i.id) AS last_sign_in,
+  m.id AS member, m.org, o.name AS org_name, o.status, m.seat, m.comped, m.admin, m.sleeps
+  FROM identities i LEFT JOIN org_members m ON m.person = i.id LEFT JOIN orgs o ON o.id = m.org"
+
+priv const fragment.cell.registry.admin.Read.ALL: [fragment.cell.registry.admin.Read; 11] = [fragment.cell.registry.admin.Read.People, fragment.cell.registry.admin.Read.PeopleLike, fragment.cell.registry.admin.Read.Person, fragment.cell.registry.admin.Read.Newest, fragment.cell.registry.admin.Read.FirstAgents, fragment.cell.registry.admin.Read.Signups, fragment.cell.registry.admin.Read.Orgs, fragment.cell.registry.admin.Read.Billing, fragment.cell.registry.admin.Read.Failing, fragment.cell.registry.admin.Read.Owners, fragment.cell.registry.admin.Read.Log]
+
+/// The read a call names.
+priv fn fragment.cell.registry.admin.Read.named(name: str) -> Option<fragment.cell.registry.admin.Read> {
+    seq.find(fragment.cell.registry.admin.Read.ALL, { r => r.name() == name })
+}
+
+/// Its statement: each `?` a value its asker binds, then, for a page,
+/// its size.
+priv fn fragment.cell.registry.admin.Read.sql(move me: fragment.cell.registry.admin.Read) -> str {
+    match me {
+        .People => "${PERSON_SELECT} WHERE i.kind = 'person' AND i.id > ? ORDER BY i.id LIMIT ?",
+        .PeopleLike => "${PERSON_SELECT} WHERE i.kind = 'person' AND i.id > ? AND i.id IN (SELECT identity FROM subjects WHERE email LIKE ? ESCAPE '\\') ORDER BY i.id LIMIT ?",
+        .Person => "${PERSON_SELECT} WHERE i.kind = 'person' AND i.id = ?",
+        .Newest => "${PERSON_SELECT} WHERE i.kind = 'person' ORDER BY i.created_at DESC, i.id LIMIT ?",
+        .FirstAgents => {
+            "SELECT owner, MIN(created_at) AS at FROM identities WHERE kind = 'agent' AND owner IN
+           (SELECT id FROM identities WHERE kind = 'person' ORDER BY created_at DESC, id LIMIT ?) GROUP BY owner"
+        }
+        .Signups => {
+            "SELECT (SELECT COUNT(*) FROM identities WHERE kind = 'person' AND created_at >= ?) AS hour,
+                    (SELECT COUNT(*) FROM identities WHERE kind = 'person' AND created_at >= ?) AS today,
+                    (SELECT COUNT(*) FROM identities WHERE kind = 'person' AND created_at >= ?) AS week,
+                    (SELECT COUNT(*) FROM identities WHERE kind = 'person') AS total,
+                    (SELECT COUNT(DISTINCT identity) FROM subjects WHERE signed_in_at >= ?) AS day_in,
+                    (SELECT COUNT(DISTINCT identity) FROM subjects WHERE signed_in_at >= ?) AS week_in"
+        }
+        .Orgs => {
+            "SELECT o.id, o.name, o.created_at, o.status, o.customer, o.subscription, o.period_end, o.cancel_at_end,
+           (SELECT COUNT(*) FROM org_members WHERE org = o.id AND admin = 1 AND person IS NOT NULL) AS admins,
+           (SELECT COUNT(*) FROM org_members WHERE org = o.id AND seat IS NOT NULL AND comped = 0) AS paid_seats,
+           (SELECT COUNT(*) FROM org_members WHERE org = o.id AND seat IS NOT NULL AND comped = 1) AS comped_seats,
+           (SELECT COUNT(*) FROM org_members WHERE org = o.id AND person IS NULL) AS pending
+         FROM orgs o WHERE o.id > ? ORDER BY o.id LIMIT ?"
+        }
+        .Billing => {
+            "SELECT (SELECT COUNT(*) FROM orgs WHERE status IN ('trialing', 'active', 'past_due')) AS paying,
+                    (SELECT COUNT(*) FROM orgs WHERE subscription IS NOT NULL AND status NOT IN ('trialing', 'active', 'past_due')) AS lapsed,
+                    (SELECT COUNT(*) FROM org_members WHERE seat IS NOT NULL AND comped = 0) AS seats_paid,
+                    (SELECT COUNT(*) FROM org_members WHERE seat IS NOT NULL AND comped = 1) AS seats_comped,
+                    (SELECT COUNT(*) FROM plan_syncs) AS plans,
+                    (SELECT COUNT(*) FROM quantity_syncs) AS quantities,
+                    (SELECT MAX(event_at) FROM orgs) AS last_event,
+                    (SELECT MIN(synced_at) FROM orgs WHERE subscription IS NOT NULL) AS oldest"
+        }
+        .Failing => {
+            "SELECT 'plan' AS queue, person AS target, tries, due FROM plan_syncs WHERE tries > 0
+             UNION ALL SELECT 'quantity' AS queue, org AS target, tries, due FROM quantity_syncs WHERE tries > 0
+             UNION ALL SELECT 'cancel' AS queue, subscription AS target, tries, due FROM stripe_cancels WHERE tries > 0
+             ORDER BY tries DESC LIMIT 50"
+        }
+        // each person, and each agent with a fragment (whose own computer
+        // is its owner's), with the person's email
+        .Owners => {
+            "SELECT i.id, COALESCE(i.owner, i.id) AS person, (SELECT email FROM subjects WHERE identity = COALESCE(i.owner, i.id) ORDER BY signed_in_at DESC LIMIT 1) AS email FROM identities i WHERE i.kind = 'person' OR (i.kind = 'agent' AND i.owner IS NOT NULL AND EXISTS (SELECT 1 FROM agent_fragments a WHERE a.identity = i.id))"
+        }
+        .Log => "SELECT n, at, operator, action, target, detail FROM admin_log WHERE n < ? ORDER BY n DESC LIMIT ?",
+    }
+}
+
+/// A page's size, bound last: the registry's bound, never its asker's.
+priv fn fragment.cell.registry.admin.Read.page(move me: fragment.cell.registry.admin.Read) -> Option<u32> {
+    match me {
+        .People | .PeopleLike | .Orgs | .Log => .Some(fragment.cell.registry.admin.ADMIN_PAGE),
+        .Newest | .FirstAgents => .Some(fragment.core.glance.NEW_PEOPLE_MAX),
+        .Person | .Signups | .Billing | .Failing | .Owners => .None,
+    }
+}
+
+/// The log's entries kept (the oldest go).
+priv const ADMIN_LOG_MAX: i64 = 10_000
+
+/// A log entry's detail, at most.
+pub const DETAIL_MAX_BYTES: u64 = 1_000
+
+/// The reads one `Rows` names, at most: the glance names the most, four.
+priv const READS_MAX: u64 = 4
+
+/// A value a read binds: text, an integer or null.
+priv fn bound(v: std.json.Value) -> worker.SqlStorageValue fails { fragment.cell.error.CellError } {
+    match v {
+        .Str { value: s } => worker.SqlStorageValue.String(s.clone()),
+        .Number { .. } => worker.SqlStorageValue.Integer((v.as_i64() ?? fail fragment.cell.error.CellError.invalid("a read binds integers, not fractions"))),
+        .Null => worker.SqlStorageValue.Null,
+        _ => fail fragment.cell.error.CellError.invalid("a read binds text, an integer or null"),
+    }
+}
+
+/// A statement's rows as the storage's own objects, in one array: what
+/// `SqlStorage.exec(…)?.collect::<Array>()` is in Rust. Its values are
+/// `bound`'s: text, integers and nulls.
+priv fn own_rows(sql: worker.SqlStorage, q: str, binds: [worker.SqlStorageValue]) -> worker.JsValue needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let args: Vec<worker.JsValue> = [worker.JsValue.from_str(q)]
+    for b in binds {
+        args.push(match b {
+            .String(s) => worker.JsValue.from_str(s),
+            .Integer(n) => worker.JsValue.from_f64(n.to_f64()),
+            .Null => worker.JsValue.NULL,
+            _ => fail fragment.cell.error.CellError.invalid("a read binds text, an integer or null"),
+        })
+    }
+    let cursor = sql.raw().call("exec", args) catch { e => fail e.oops().cell() }
+    cursor.call("toArray", []) catch { e => fail e.oops().cell() }
+}
+
+/// A line in the operators' log, in the act's own turn; the oldest
+/// past `ADMIN_LOG_MAX` go.
+pub fn fragment.cell.registry.object.RegistryCell.log_admin(me: fragment.cell.registry.object.RegistryCell, operator: str, action: str, target: str, detail: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let detail: str = base.first_chars(detail, DETAIL_MAX_BYTES)
+    let n = (me
+        .row<N>(
+            "INSERT INTO admin_log (at, operator, action, target, detail) VALUES (?, ?, ?, ?, ?) RETURNING n",
+            [.Integer(fragment.cell.js.now_ms()), operator.bound(), action.bound(), target.bound(), detail.bound()],
+        )? ?? fail fragment.cell.error.CellError.host("an admin log's insert answered no row"))
+        .n
+    me.exec("DELETE FROM admin_log WHERE n <= ?", [.Integer(n - ADMIN_LOG_MAX)])?
+}
+
+/// Each read's rows (`Rows`), in one turn, as one JSON array: the rows
+/// are the storage's own objects, written as JSON as they came, so the
+/// registry decodes none of them.
+priv fn fragment.cell.registry.object.RegistryCell.rows_of(me: fragment.cell.registry.object.RegistryCell, bytes: [u8]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let b = js.parse_bytes(bytes) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+    let reads = (js.array(js.at(b, "reads")) ?? fail fragment.cell.error.CellError.invalid("a call names its reads"))
+    if reads.len() > READS_MAX {
+        fail fragment.cell.error.CellError.invalid("a call names at most $READS_MAX reads")
+    }
+    let all = worker.JsValue.array([])
+    for asked in reads {
+        let read = (js.at(asked, "read").as_str().and_then({ move x => fragment.cell.registry.admin.Read.named(x) }) ?? fail fragment.cell.error.CellError.invalid("a read is one of the registry's"))
+        let binds = (js.array(js.at(asked, "binds")) ?? fail fragment.cell.error.CellError.invalid("a read names its values"))
+        all.push(me.read(read, binds)?)
+    }
+    fragment.cell.json_response.json_passed(std.bytes.of_str(fragment.cell.js.json_of(all)?))?
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.read(me: fragment.cell.registry.object.RegistryCell, read: fragment.cell.registry.admin.Read, binds: [std.json.Value]) -> worker.JsValue needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if read == fragment.cell.registry.admin.Read.Owners {
+        return me.owners(binds)?
+    }
+    let sql = read.sql()
+    let values = seq.map(binds, { x => bound(x)? })
+    // its asker's values, then a page's size: every `?` bound once
+    let named = std.bytes.of_str(sql).filter({ b => b == '?' }).len() - (if read.page().is_some() { 1 } else { 0 })
+    if values.len() != named {
+        fail fragment.cell.error.CellError.invalid("this read binds $named values, not ${values.len()}")
+    }
+    if read.page() is .Some(n) { values.push(worker.SqlStorageValue.Integer(n.to_i64())) }
+    fragment.cell.registry.object.seat_log.refuse(sql)?
+    let rows = own_rows(me.state.storage().sql(), sql, values)?
+    if read == fragment.cell.registry.admin.Read.Orgs {
+        // bounded: a page of ADMIN_PAGE orgs, a mark's one read each
+        for row in rows.items() catch { e => fail e.oops().cell() } {
+            if me.invoiced(fragment.cell.js.text_property(row, "id")?)? is .Some(mark) {
+                fragment.cell.js.set_property(row, "invoiced", fragment.cell.js.to_js(mark))?
+            }
+        }
+    }
+    rows
+}
+
+/// Whose each computer named is: a person's computer's id is its
+/// owner's hash (`default_computer_of`), an agent's own its agent's, so
+/// each person and agent is hashed (a few thousand: microseconds each)
+/// when any computer is named. Each row found names its `computer`, and
+/// the `person` it is theirs.
+priv fn fragment.cell.registry.object.RegistryCell.owners(me: fragment.cell.registry.object.RegistryCell, computers: [std.json.Value]) -> worker.JsValue needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if computers.len() > fragment.core.glance.TROUBLE_MAX {
+        fail fragment.cell.error.CellError.invalid("a read names at most ${fragment.core.glance.TROUBLE_MAX} computers")
+    }
+    let computers = seq.map(computers, { c => (c.as_str() ?? fail fragment.cell.error.CellError.invalid("a computer is named by its id")).clone() })
+    let found = worker.JsValue.array([])
+    if computers.is_empty() {
+        return found
+    }
+    let sql = fragment.cell.registry.admin.Read.Owners.sql()
+    fragment.cell.registry.object.seat_log.refuse(sql)?
+    let rows = own_rows(me.state.storage().sql(), sql, [])?
+    for row in rows.items() catch { e => fail e.oops().cell() } {
+        let computer = fragment.core.computer.which.default_computer_of(fragment.cell.js.text_property(row, "id")?)
+        if computers.contains(computer) {
+            fragment.cell.js.set_property(row, "computer", worker.JsValue.from_str(computer))?
+            found.push(row)
+        }
+    }
+    found
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.admin_route(me: fragment.cell.registry.object.RegistryCell, path: str, bytes: [u8]) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    .Some(match path {
+        at if at == fragment.cell.registry.admin.Rows.PATH => me.rows_of(bytes)?,
+        at if at == fragment.cell.registry.admin.Note.PATH => {
+            let b = fragment.cell.registry.object.body<fragment.cell.registry.admin.Note>(bytes)?
+            match (b.request, fragment.core.ledger.org.Payer.parse(b.target)) {
+                (.Some(request), .Some(.Org(org))) => me.org_noted(org, request, b)?,
+                _ => me.log_admin(b.by, b.action, b.target, b.detail)?,
+            }
+            fragment.cell.registry.object.reply(fragment.cell.error.Nothing {})?
+        }
+        _ => return .None,
+    })
+}
+
+@derive(std.Json, shape.Serde)
+priv struct N {
+    priv n: i64,
+}

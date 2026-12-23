@@ -1,0 +1,1214 @@
+/// Sharing, on the platform's origin (docs/api.md, Sharing): the share
+/// sheet, and the access view's answer. The sheet is the platform's page,
+/// signed in by its session cookie, and acts through the fragment's own
+/// handlers (members.rs) as the signed-in person: the fragment decides who
+/// may do what (only its owner changes anything; a member may see who is
+/// in, and leave; anyone else gets a 403 page).
+///
+///   GET  /share/<name>         the sheet: who is in (emails and pictures) and their roles;
+///                              for the owner, adding people by email, the invites waiting,
+///                              roles, removing, who may open it, and its share link (copy, a new one);
+///                              for a member, leaving
+///   POST /share/<name>         one change (`action`), then back to the sheet
+///   GET  /api/access           the fragments a person owns, and who may open each (`access`)
+///
+/// Every choice is a button (no `<select>`: a closed one changes as an
+/// arrow key passes over it, on Linux and Windows, and the sheet sent each
+/// change at once), and what takes access away (removing someone, a new
+/// share link, leaving) asks a second click.
+///
+/// An email is mailed a link to the platform's page, where whoever signs
+/// in as it accepts the invite, or declines it (decision 63: the shell's
+/// sidebar, through `/api/invites`, below): nobody is made a member by an
+/// invite without their yes. On a deployment that sends no mail (a
+/// self-hosted box) the invite waits unmailed, and the sheet says so.
+///
+///   GET  /api/invites                    the invites waiting on a person's emails
+///   POST /api/invites/<name>/accept      their yes: a member now
+///   POST /api/invites/<name>/decline     their no: it waits no more
+///   POST /api/access-requests/<name>/dismiss   an owner's no to a request for access (FIN-502)
+///
+/// A fragment's page (its author's code, or an agent's) is cross-site from
+/// the platform on fragment.club, but one site
+/// with it on a fleet whose platform shares the fragments' domain, where
+/// the platform's session rides along on its fetches, forms, and frames.
+/// Either way the sheet cannot be driven by one:
+///
+/// - it cannot read it: it sends no CORS headers, and it refuses every
+///   frame (`auth::unframed`) but the platform's own page's
+///   (`frame-ancestors 'self'`: no fragment is on its origin);
+/// - it cannot post to it: every POST's Origin must be the platform's
+///   (`auth::same_origin`) and carry a form token bound to the session
+///   (`fragment_core::form`), which only the page itself holds;
+/// - it cannot script a window it opened on it: it answers
+///   `Cross-Origin-Opener-Policy: same-origin` (`auth::unopened`), so the
+///   window is severed from its opener;
+/// - it cannot hand it a grant: the sheet reads nothing from its URL, so
+///   no link prefills what a click would approve;
+/// - the click that opened it cannot confirm it: its buttons arm
+///   `form::DELAY_MS` after the page shows, and a form sent sooner is
+///   refused.
+namespace fragment.cell.share
+
+/// A form of a few short fields (the longest: an email).
+priv const FORM_MAX_BYTES: u64 = 4 * 1024
+priv const DAY_MS: i64 = 24 * 3600 * 1000
+
+/// Agent fragments one naming asks for their faces, at most (`name_agents`:
+/// a page's `__people` names at most 64 identities; a chat's agents are
+/// fewer): past it, an agent shows by its label.
+pub const FACES_MAX: u64 = 64
+
+/// Arms the page's buttons `DELAY_MS` after it shows (again each time it
+/// is shown), copies a link, asks a second click of a button that takes
+/// access away (`data-confirm`; an icon's asks in its card's note), keeps
+/// one role menu open at a time (a click elsewhere or Escape closes it;
+/// one with no room below opens upward), shows the change it sent as
+/// sending (its button `aria-busy`, a switch's form) and sends no other
+/// button's until the sheet comes back (or ten seconds pass: a send the
+/// browser stopped), and closes the sheet (its X; framed,
+/// Escape too). Framed, it tells the page around it, the platform's own,
+/// its height as it changes and when it is done, and takes its light or
+/// dark (the shell's theme messages; `FRAMED` took it as it loaded).
+priv const SCRIPT: str = r#"<script>(() => {
+  const acting = () => document.querySelectorAll("[data-arm]");
+  let timer = 0;
+  const arm = () => {
+    clearTimeout(timer);
+    for (const b of acting()) b.disabled = true;
+    timer = setTimeout(() => { for (const b of acting()) b.disabled = false; }, DELAY_MS);
+  };
+  arm();
+  // the sheet's changes as they are sent: a button's shows it is on its
+  // way, and another button's waits for the sheet it comes back to; a
+  // switch's card sends all its switches, so the last one sent wins. A
+  // send the browser stopped leaves this page as it was: after a while
+  // the next one goes (and at once on the page kept in the browser's
+  // history, shown again)
+  const busy = new Set();
+  let sent = null, lapse = 0;
+  const free = () => { for (const b of busy) b.removeAttribute("aria-busy"); busy.clear(); sent = null; };
+  document.addEventListener("submit", (e) => {
+    if (e.defaultPrevented || !document.documentElement.classList.contains("share")) return;
+    if (e.submitter && sent) return e.preventDefault();
+    const by = e.submitter ?? e.target;
+    if (e.submitter) sent = by;
+    by.setAttribute("aria-busy", "true");
+    busy.add(by);
+    clearTimeout(lapse);
+    lapse = setTimeout(free, 10000);
+  });
+  addEventListener("pageshow", (e) => {
+    if (e.persisted) free();
+    arm();
+  });
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") arm(); });
+  // a button's words are its [data-label], so its icon stays
+  const label = (b) => b.querySelector("[data-label]") ?? b;
+  for (const b of document.querySelectorAll("button[data-copy]")) b.onclick = () => {
+    const link = b.dataset.copy, words = label(b), was = words.textContent;
+    (navigator.clipboard ? navigator.clipboard.writeText(link) : Promise.reject()).then(() => {
+      words.textContent = "Copied";
+      setTimeout(() => { words.textContent = was; }, 1500);
+    }, () => prompt("Copy this link:", link));
+  };
+  // what takes access away asks once more: the first click says so, the
+  // second sends it (within a few seconds)
+  for (const b of document.querySelectorAll("button[data-confirm]")) {
+    // an icon has no words to swap: its [data-note] says so in the card's note
+    const icon = b.classList.contains("icon-button");
+    const note = icon ? b.closest(".link-card")?.querySelector("[data-link-note]") : null;
+    const noted = note?.textContent;
+    const was = b.textContent;
+    let undo = 0;
+    b.addEventListener("click", (e) => {
+      if (b.dataset.sure) return;
+      e.preventDefault();
+      b.dataset.sure = "1";
+      if (note) note.textContent = b.dataset.note;
+      else b.textContent = b.dataset.confirm;
+      clearTimeout(undo);
+      undo = setTimeout(() => {
+        delete b.dataset.sure;
+        if (note) note.textContent = noted;
+        else b.textContent = was;
+      }, 4000);
+    });
+  }
+  // one menu open at a time, and a click elsewhere closes it
+  const menus = [...document.querySelectorAll("details.menu")];
+  const shut = (except) => { for (const m of menus) if (m !== except) m.open = false; };
+  for (const m of menus) {
+    m.addEventListener("toggle", () => { if (m.open) shut(m); });
+    // the frame is only as tall as the sheet: a menu with no room below
+    // opens upward, its side chosen as it opens, before it is drawn (so
+    // it never shows below first)
+    m.querySelector("summary").addEventListener("click", (e) => {
+      if (m.open) return;
+      e.preventDefault();
+      m.classList.remove("up");
+      m.open = true;
+      const box = m.getBoundingClientRect(), tall = m.querySelector(".menu-panel").getBoundingClientRect().height + 4;
+      const below = innerHeight - box.bottom;
+      m.classList.toggle("up", tall > below && box.top > below);
+    });
+  }
+  document.addEventListener("click", (e) => { if (!e.target.closest("details.menu")) shut(); });
+  // a switch sends its card at once
+  for (const s of document.querySelectorAll("input[data-send]")) s.addEventListener("change", () => s.form.requestSubmit());
+  // the invite's role menu says what is chosen, and closes on a choice
+  for (const m of document.querySelectorAll("[data-invite-role]")) m.addEventListener("change", (e) => {
+    m.querySelector("[data-label]").textContent = e.target.closest("label").textContent;
+    m.open = false;
+  });
+  // in the platform's dialog (only its pages may frame this one), the X or
+  // Escape closes the dialog; in a window of its own, the X closes the
+  // window, or it goes to the shell's Apps page, where sharing is
+  const framed = parent !== window;
+  const tell = (share) => parent.postMessage({ share, height: document.body.offsetHeight }, location.origin);
+  if (framed) {
+    tell("shown");
+    // the shell's light or dark, as it changes (shell.js `theme`)
+    addEventListener("message", (e) => {
+      if (e.source !== parent || e.origin !== location.origin || e.data?.fragment !== "theme") return;
+      if (e.data.mode === "light" || e.data.mode === "dark") document.documentElement.dataset.theme = e.data.mode;
+    });
+    new ResizeObserver(() => tell("resized")).observe(document.body);
+    addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      // Escape closes an open menu first
+      if (menus.some((m) => m.open)) return shut();
+      tell("done");
+    });
+  }
+  for (const b of document.querySelectorAll("button[data-done]")) b.onclick = () => {
+    if (framed) return tell("done");
+    close();
+    if (!window.closed) location.href = "/apps";
+  };
+})();</script>"#
+
+priv fn script() -> str {
+    SCRIPT.replace("DELAY_MS", "${fragment.core.form.DELAY_MS}")
+}
+
+/// A sharing page's CSP: its stylesheets, fonts, images and script file
+/// from the platform, its own small scripts inline, and who may frame it
+/// (`ancestors`).
+priv fn policy(forms_here: bool, ancestors: str) -> str {
+    let forms = if forms_here { " form-action 'self';" } else { "" }
+    "default-src 'none'; img-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; script-src 'self' 'unsafe-inline';$forms base-uri 'none'; frame-ancestors $ancestors"
+}
+
+/// One of sharing's pages: the platform's look, its protections, and
+/// armed buttons. `forms_here`: its forms post only to this origin (the
+/// join page's redirects on to the fragment's, which `form-action` would
+/// refuse).
+pub fn sheet_page(status: u16, title: str, body: str, forms_here: bool) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    page(status, platform_html(title, body), forms_here)?
+}
+
+/// A sharing page's answer: `html`, armed, with sharing's protections.
+priv fn page(status: u16, move html: str, forms_here: bool) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    html.push(script())
+    let h = worker.Headers.new()
+    h.set("content-type", "text/html; charset=utf-8") catch { e => fail e.cell() }
+    h.set("cache-control", "no-store") catch { e => fail e.cell() }
+    fragment.cell.auth.unframed(h) catch { e => fail e.cell() }
+    fragment.cell.auth.unopened(h) catch { e => fail e.cell() }
+    h.set("content-security-policy", policy(forms_here, "'none'")) catch { e => fail e.cell() }
+    // the join page's URL holds its token: no other origin hears it
+    h.set("referrer-policy", "same-origin") catch { e => fail e.cell() }
+    (worker.Response.ok(html) catch { e => fail e.cell() }).with_status(status).with_headers(h)
+}
+
+/// A page's skeleton: its `<html>`'s attributes, its title, what goes
+/// before its card (`head`: its stylesheets, and on the platform's pages
+/// the logo), and its card's body under its heading. The pages' look is in
+/// files (cell/shell/sheet.css, platform-pages.css); this frame is filled
+/// per request, escaped as it goes, so it stays a string here rather than
+/// a file read from the assets on every page.
+priv fn skeleton(attrs: str, title: str, head: str, body: str) -> str {
+    "<!doctype html><html lang=\"en\"$attrs><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>${fragment.cell.auth.esc(title)}</title>\n$head<main><h1>${fragment.cell.auth.esc(title)}</h1>$body</main>"
+}
+
+/// A plain notice in the base look, its stylesheet `sheet` from the
+/// page's own origin: `shell::versioned("sheet.css")` on the platform's,
+/// `shell::fragment_sheet()` on a fragment's, which so loads nothing from
+/// the platform's (auth.rs `html`). Callers keep their own framing,
+/// navigation and script policies (a CSP of theirs allows `style-src
+/// 'self'`).
+pub fn sheet_html(sheet: str, title: str, body: str) -> str {
+    skeleton("", title, "<link rel=\"stylesheet\" href=\"$sheet\">", body)
+}
+
+/// Framed (the shell's dialog), a page is drawn as the dialog's from its
+/// first frame (platform-pages.css `.framed`: no landscape, logo or glass),
+/// before its stylesheet is read: the landscape is never fetched. The
+/// sheet (`.share`) takes the shell's light or dark from the shell's root
+/// (theme.js: its `data-theme`, the platform's own page, so this
+/// origin's), as the shell's frames do from its messages; the other
+/// pages keep the system's (platform-pages.css).
+priv const FRAMED: str = "<script>if(parent!==window){const r=document.documentElement;r.classList.add(\"framed\");if(r.classList.contains(\"share\"))try{const t=parent.document.documentElement.dataset.theme;if(t===\"light\"||t===\"dark\")r.dataset.theme=t}catch{}}</script>"
+
+/// A page on the platform's origin, in the onboarding's look: the base
+/// sheet and platform-pages.css over it, in the platform's type
+/// (fonts.css), and the pointer-following rim's
+/// script (platform-pages.js, a module: it waits for the page, and nothing
+/// waits for it), each linked by its version and kept by the browser
+/// (shell.rs `versioned`); the logo only where it shows (lazy: a framed
+/// page hides it).
+pub fn platform_html(title: str, body: str) -> str {
+    let head = "$FRAMED<link rel=\"stylesheet\" href=\"${fragment.cell.shell.versioned("sheet.css")}\"><link rel=\"stylesheet\" href=\"${fragment.cell.shell.versioned("fonts.css")}\"><link rel=\"stylesheet\" href=\"${fragment.cell.shell.versioned("platform-pages.css")}\"><script type=\"module\" src=\"${fragment.cell.shell.versioned("platform-pages.js")}\"></script><div class=\"platform-brand\"><img src=\"/__shell/finite-logo.svg\" alt=\"Finite\" width=\"44\" height=\"46\" loading=\"lazy\"></div>"
+    skeleton(" class=\"platform-page\"", title, head, body)
+}
+
+/// `str::replacen(from, to, 1)`: the first `from` in `text` made `to`.
+priv fn replaced_once(text: str, from: str, to: str) -> str {
+    match base.split_once(text, from) {
+        .Some(cut) => "${cut.0}$to${cut.1}",
+        .None => text.clone(),
+    }
+}
+
+/// The share sheet itself: a sharing page only the platform's own pages
+/// may frame (the shell shows it in a dialog: cell/shell/shell.js
+/// `share`). `'self'` is the platform's origin alone; every fragment is on
+/// another (docs/api.md, Sign-in).
+priv fn sheet_framable(status: u16, title: str, body: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // `share`: the sheet's own compact look, in the shell's palette
+    // (platform-pages.css `:root.share`, `main.share`)
+    let html = replaced_once(replaced_once(platform_html(title, body), " class=\"platform-page\"", " class=\"platform-page share\""), "<main>", "<main class=\"share\">")
+    let resp = page(status, html, true)?
+    let h = resp.headers_mut()
+    // and its owner's suggestions read the shell's API (share-people.js)
+    h.set("content-security-policy", "${policy(true, "'self'")}; connect-src 'self'") catch { e => fail e.cell() }
+    h.set("x-frame-options", "SAMEORIGIN") catch { e => fail e.cell() }
+    resp
+}
+
+/// A page that only says something (a refusal, a stale link): `html`,
+/// escaped by the caller.
+priv fn notice(status: u16, title: str, html: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    sheet_page(status, title, "<p>$html</p>", true)?
+}
+
+priv fn purpose(what: str, name: str) -> str {
+    "$what:$name"
+}
+
+pub fn label(name: str) -> str {
+    fragment.proto.split_fragment_name(name).map_or(name.clone(), { move pair => let (label, _) = pair; label })
+}
+
+/// A role as a sentence says it: "a viewer", "an editor".
+priv fn role_phrase(role: fragment.proto.Role) -> str {
+    match role {
+        .Editor => "an editor",
+        .Owner => "its owner",
+        _ => "a viewer",
+    }
+}
+
+/// The route's fragment, or a 404 page.
+priv fn fragment_named(name: str) -> Option<str> {
+    base.then(fragment.proto.valid_fragment_name(name), { => "$name" })
+}
+
+/// Sharing's routes on the platform origin (the router sends only these).
+pub fn route(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, segments: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let method = req.method()
+    let (what, name) = match routes.of(segments) {
+        .At(what, .At(name, .End)) if what is "share" => (what.clone(), name.clone()),
+        _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route ${url.path}"),
+    }
+    let .Some(name) = fragment_named(name) else { return notice(404, "No such fragment", "This link names no fragment.")? }
+    match (method, what) {
+        (.Get, "share") => sheet(req, env, cfg, url, name)?,
+        (.Post, "share") => share_post(req, env, cfg, url, name)?,
+        (m, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $m ${url.path}"),
+    }
+}
+
+/// A fragment's handler at `inner`, asked as the signed-in person: its
+/// answer, read from its bytes once as `T` (`IgnoredAny`: only whether it
+/// answered), or its refusal as it made it.
+pub fn ask<T: shape.Serde>(env: worker.Env, url: std.url.Url, name: str, who: fragment.cell.routed.Signed, method: worker.Method, inner: str, body: Option<str>) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let bytes = answered(env, url, name, who, method, inner, body)?
+    shape.decode_bytes(bytes) catch { e => fail fragment.cell.error.CellError.host("$inner's answer: ${js.says(e)}") }
+}
+
+/// A request's body, as JSON.
+priv fn body<J: shape.Serde>(value: J) -> Option<str> {
+    .Some(shape.text(value))
+}
+
+/// `ask`'s round trip, one copy for every answer's type: its 200's bytes,
+/// or its refusal.
+priv fn answered(env: worker.Env, url: std.url.Url, name: str, who: fragment.cell.routed.Signed, method: worker.Method, inner: str, body: Option<str>) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // the page's own query string is nothing the fragment reads
+    let at = base.with_query(url, .None)
+    let routed = fragment.cell.routed.Routed { name: "$name", url: at, signed: .Some(who.clone()), credential: .None }
+    let resp = routed.ask(env, method, inner, body, .None)?
+    let status = resp.status_code()
+    let bytes = resp.bytes() catch { e => fail e.cell() }
+    if status == 200 {
+        return bytes
+    }
+    fail fragment.cell.routed.refusal(bytes, { => "$inner answered $status" })
+}
+
+/// What the sheet reads of a fragment's `GET /api/status`.
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+priv struct SheetStatus {
+    priv visibility: fragment.proto.Visibility,
+    priv kind: fragment.proto.FragmentKind,
+    priv title: Option<str>,
+    priv view_token: Option<str>,
+    priv reach: Option<bool>,
+    priv link_shut: Option<fragment.proto.LinkShut>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv members_only_here: bool,
+}
+
+/// Emails and pictures for identities, asked of the registry
+/// `PROFILES_MAX` at a time. One it cannot answer shows as its id. Their
+/// emails are shown: the sheet and the access view are of a fragment's
+/// people, shown to its members (docs/cloudflare-v1.md, decision 48), and
+/// an agent member's owner, who reads what it reads. A person's own agents
+/// are not named (decision 63: "I invite Skyler and his agents, not Skyler
+/// and his agent Agent123"): they reach what the person does, unnamed.
+pub fn profiles(env: worker.Env, move ids: Vec<str>) -> sorted.Map<str, fragment.cell.registry.calls.Profile> needs { worker.Host } {
+    ids.sort_unstable()
+    ids.dedup()
+    let asked = seq.chunks(ids, fragment.cell.registry.PROFILES_MAX).map({ chunk => fragment.cell.registry.calls.Profiles { ids: chunk.clone(), emails_of: chunk.clone() } })
+    let all: sorted.Map<str, fragment.cell.registry.calls.Profile> = sorted.Map.new()
+    for answer in worker.join_all(asked, { call => try fragment.cell.ask_registry<fragment.cell.registry.calls.ProfilesAnswer, fragment.cell.registry.calls.Profiles>(env, call) }) {
+        match answer {
+            .Ok(a) => {
+                for (id, p) in a.profiles.pairs() {
+                    let _ = all.insert(id.clone(), p.clone())
+                }
+            }
+            .Err(e) => worker.console_error("sharing's profiles: ${fragment.cell.error.named(e.code)}"),
+        }
+    }
+    name_agents(env, mut all)
+    all
+}
+
+/// Names each agent among `profiles` by its agent fragment's face (its
+/// title, and its picture's address on the platform), the one source every
+/// page and the platform show an agent by (docs/api.md, "An agent's name
+/// and picture"): at most `FACES_MAX` fragments asked at once. One not
+/// asked, or whose fragment does not answer, keeps its label.
+pub fn name_agents(env: worker.Env, mut profiles: sorted.Map<str, fragment.cell.registry.calls.Profile>) needs { worker.Host } {
+    let asked: Vec<str> = []
+    for f in seq.filter_map(profiles.values(), { p => p.fragment.clone() }) {
+        if asked.len() < FACES_MAX && !asked.contains(f) {
+            asked.push(f.clone())
+        }
+    }
+    let faces = worker.join_all(asked, { f => try fragment.cell.fragment.call<fragment.cell.fragment.calls.Named, fragment.cell.fragment.calls.FaceOf>(env, f, fragment.cell.fragment.calls.FaceOf {}) })
+    let named: sorted.Map<str, fragment.cell.fragment.calls.Named> = sorted.Map.new()
+    for i in 0..asked.len() {
+        if faces[i] is .Ok(face) {
+            let _ = named.insert(asked[i].clone(), face.clone())
+        }
+    }
+    let held = profiles.entries_mut()
+    for i in 0..held.len() {
+        if held[i].1.kind == fragment.proto.IdentityKind.Agent && held[i].1.fragment.is_some() {
+            let face = held[i].1.fragment.clone().and_then({ move f => named.get(f) })
+            held[i].1.title = face.clone().and_then({ move n => n.title })
+            held[i].1.picture = face.and_then({ move n => n.picture })
+        }
+    }
+}
+
+/// Whether `m` is an agent in with its person, a member who is not the
+/// owner (decision 64; members.rs `entity_of`): never an entry of its own,
+/// nor named; its person is the one entry. The owner's agents are each in
+/// as the owner chose them, and shown as theirs.
+pub fn with_their_person(m: fragment.proto.Member, members: [fragment.proto.Member]) -> bool {
+    m.kind == .Some(fragment.proto.IdentityKind.Agent) && (m.owner is .Some(o) && members.any({ p => p.principal == o && p.role != fragment.proto.Role.Owner }))
+}
+
+/// The ids a member list needs named: its members, and its agent
+/// members' owners.
+priv fn named_ids(members: [fragment.proto.Member]) -> Vec<str> {
+    seq.flat_map(members, { m => seq.joined([m.principal.clone()], seq.some(m.owner.clone())) })
+}
+
+/// Someone as a sheet names them in a sentence: their email, an agent's
+/// title or label, or their npub.
+priv fn name_of(id: str, p: Option<fragment.cell.registry.calls.Profile>) -> str {
+    if p is .Some(p) {
+        if p.kind == fragment.proto.IdentityKind.Agent {
+            if p.title is .Some(t) { return t.clone() }
+            if p.name is .Some(n) { return n.clone() }
+        }
+        if p.email is .Some(e) { return e.clone() }
+    }
+    fragment.core.npub.display(id)
+}
+
+/// Someone as a page shows them: a picture (or an initial), their email
+/// or an agent's name, and under it what they are to the fragment: an
+/// agent's owner, or a person's own agents, who reach what they do.
+priv fn person(m: fragment.proto.Member, sheet: Sheet) -> str {
+    let p = sheet.profiles.get(m.principal)
+    let is_agent = p is .Some(p) && p.kind == fragment.proto.IdentityKind.Agent
+    let email = p.clone().and_then({ move p => p.email })
+    let (name, initial) = if is_agent {
+        (fragment.cell.auth.esc(name_of(m.principal, p)), "✦")
+    } else if email is .Some(e) {
+        (fragment.cell.auth.esc(e), std.text.upper(if e.is_empty() { "?" } else { seq.text(seq.first_of(seq.chars(e), 1)) }))
+    } else {
+        ("<code>${fragment.cell.auth.esc(fragment.core.npub.display(m.principal))}</code>", "?")
+    }
+    let picture = match p.clone().and_then({ move p => p.picture }) {
+        .Some(src) => "<img class=\"av\" src=\"${fragment.cell.auth.esc(src)}\" alt=\"\">",
+        .None => "<span class=\"av\" aria-hidden=\"true\">${fragment.cell.auth.esc(initial)}</span>",
+    }
+    let you = if m.principal == sheet.me { " <span class=\"role\">(you)</span>" } else { "" }
+    let agent = is_agent || m.kind == .Some(fragment.proto.IdentityKind.Agent)
+    let under: Vec<str> = []
+    if sheet.chat_agent == .Some(m.principal.clone()) {
+        under.push("This chat's own agent")
+    }
+    if agent {
+        under.push(match m.owner {
+            .Some(o) if fragment.core.permit.owner_is(sheet.me, o) => "Your agent",
+            .Some(o) => "${fragment.cell.auth.esc(name_of(o, sheet.profiles.get(o)))}'s agent: they read what it reads",
+            .None => "An agent",
+        })
+    }
+    if sheet.with_agents.contains(m.principal) {
+        under.push("With their agents")
+    }
+    let under = if under.is_empty() { "" } else { "<small>${std.text.join(under, " · ")}</small>" }
+    "$picture<span class=\"who\">$name$you$under</span>"
+}
+
+/// What the sheet shows, read as the signed-in person.
+priv struct Sheet {
+    priv me: str,
+    /// The person's own role (`None`: they read through an agent of theirs).
+    priv role: Option<fragment.proto.Role>,
+    /// Its members, less the agents in with their person.
+    priv members: Vec<fragment.proto.Member>,
+    /// The people whose agents are in with them.
+    priv with_agents: Vec<str>,
+    /// The invites waiting: the owner's only.
+    priv invites: Vec<fragment.proto.Invite>,
+    priv visibility: fragment.proto.Visibility,
+    /// The person's own agents in it, each with what they lend it here
+    /// for someone else's ask (the lend card; members.rs `set_lend`).
+    priv lends: Vec<(str, fragment.proto.Lend)>,
+    /// Its title, else its label.
+    priv title: str,
+    /// A chat's own agent, its lead (the first agent in it): it stays an
+    /// editor and is not removed (members.rs `chat_agent`).
+    priv chat_agent: Option<str>,
+    /// The share link: the owner's only.
+    priv link: Option<str>,
+    /// Its address, which opens it for the people in it.
+    priv canonical: str,
+    /// It holds a key or a door (reach.rs): the sheet says once that the
+    /// people added can use its keys.
+    priv reach: bool,
+    /// Why its link and public stay shut, as the fragment says (its status's
+    /// `linkShut`, reach.rs `link_shut`): the sheet shows them unavailable,
+    /// saying why, and its Copy link is its address, never the share link.
+    /// An agent's own (`Alone`) also adds no one.
+    priv shut: Option<fragment.proto.LinkShut>,
+    /// Nothing here is shared beyond its members (a private home's: its
+    /// status's `membersOnlyHere`): the sheet offers no link and no public,
+    /// and says so.
+    priv members_only_here: bool,
+    priv profiles: sorted.Map<str, fragment.cell.registry.calls.Profile>,
+    /// The page's form token.
+    priv form: str,
+}
+
+priv fn Sheet.owner(me: Sheet) -> bool {
+    me.role == .Some(fragment.proto.Role.Owner)
+}
+
+/// The member who signs in as `email`, if one is in.
+priv fn Sheet.member_by_email(me: Sheet, email: str) -> Option<fragment.proto.Member> {
+    seq.find(me.members, { m => me.profiles.get(m.principal).and_then({ move p => p.email }) == .Some(email.clone()) })
+}
+
+/// What happened, shown above the sheet.
+priv enum Flash {
+    /// An invite waits on the email for its person's yes, and they were
+    /// mailed unless the deployment sends no mail (`again`: it waited
+    /// already, and was renewed).
+    Invited { who: str, role: fragment.proto.Role, again: bool, mailed: bool },
+    /// They are in already, at `role`: the list changes roles.
+    Already { who: str, role: fragment.proto.Role },
+    /// A change the sheet shows no other way.
+    Done(str),
+    Refused(str),
+}
+
+/// `load`'s: the invites waiting, for its owner alone.
+priv fn waiting(env: worker.Env, url: std.url.Url, name: str, who: fragment.cell.routed.Signed, role: Option<fragment.proto.Role>) -> Vec<fragment.proto.Invite> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match role {
+        .Some(.Owner) => ask<fragment.proto.InviteList>(env, url, name, who, worker.Method.Get, "/api/invites", .None)?.invites,
+        _ => [],
+    }
+}
+
+priv fn load(env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, name: str, who: fragment.cell.routed.Signed, session: str) -> Sheet needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (members, status) =
+        worker.join({ => try ask<fragment.proto.MemberList>(env, url, name, who, worker.Method.Get, "/api/members", .None) }, { => try ask<SheetStatus>(env, url, name, who, worker.Method.Get, "/api/status", .None) })
+    let (members, status) = (members?, status?)
+    let role = seq.find(members.members, { m => m.principal == who.identity.id }).map({ move m => m.role })
+    let (visibility, kind) = (status.visibility, status.kind)
+    let title = (status.title.filter({ t => !t.is_empty() }) ?? "${label(name)}")
+    let chat_agent = match kind {
+        .Chat => seq.find(members.members, { m => m.kind == .Some(fragment.proto.IdentityKind.Agent) }).map({ move m => m.principal }),
+        _ => Option<str>.None,
+    }
+    let canonical = cfg.canonical(url, name)
+    let link = match (role, status.view_token) {
+        (.Some(.Owner), .Some(token)) => Option<str>.Some("$canonical?view=$token"),
+        _ => Option<str>.None,
+    }
+    // an agent in with its person is no entry of its own (decision 64):
+    // its person is the one, "with their agents", never named
+    let all = members.members
+    let with_agents: Vec<str> = seq.filter_map(all.filter({ m => with_their_person(m, all) }), { m => m.owner.clone() })
+    let members: Vec<fragment.proto.Member> = all.filter({ m => !with_their_person(m, all) })
+    // the list says a lend to its owner alone, of their own agents; one
+    // matters in a chat, the one place an agent hears (no agent hears an
+    // app's records)
+    let lends: Vec<(str, fragment.proto.Lend)> = []
+    for m in all {
+        if kind == fragment.proto.FragmentKind.Chat && m.owner is .Some(o) && fragment.core.permit.owner_is(who.identity.id, o) && m.lend is .Some(lend) {
+            lends.push((m.principal.clone(), lend.clone()))
+        }
+    }
+    let named = seq.joined(named_ids(members), lends.map({ pair => pair.0.clone() }))
+    // an agent by its title and picture, as the shell shows it, read
+    // beside the owner's invites (the sheet waits on both, not one by one)
+    let (invites, profiles) = worker.join({ => try waiting(env, url, name, who, role) }, { => profiles(env, named.clone()) })
+    let invites = invites?
+    Sheet {
+        me: who.identity.id.clone(),
+        role,
+        members,
+        with_agents,
+        invites,
+        visibility,
+        lends,
+        title,
+        chat_agent,
+        link,
+        canonical,
+        reach: status.reach == .Some(true),
+        shut: status.link_shut,
+        members_only_here: status.members_only_here,
+        profiles,
+        form: fragment.core.form.issue(session, purpose("share", name), fragment.cell.js.now_ms()),
+    }
+}
+
+priv fn hidden(name: str, value: str) -> str {
+    "<input type=\"hidden\" name=\"${fragment.cell.auth.esc(name)}\" value=\"${fragment.cell.auth.esc(value)}\">"
+}
+
+/// A form of one action, with the page's token: sent by a button of its
+/// own (each armed after a moment).
+priv fn action_form(sheet: Sheet, action: str, inner: str, class: str) -> str {
+    "<form method=\"post\" class=\"$class\">${hidden("form", sheet.form)}${hidden("action", action)}$inner</form>"
+}
+
+priv fn role_name(role: fragment.proto.Role) -> str {
+    match role {
+        .Owner => "Owner",
+        .Editor => "Editor",
+        .Viewer => "Viewer",
+        .Public => "Anyone",
+    }
+}
+
+/// One of the sheet's icons: a 24-unit stroked path (platform-pages.css
+/// `main.share .i`, `.tick`).
+priv fn svg(class: str, d: str) -> str {
+    "<svg class=\"$class\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"$d\"/></svg>"
+}
+
+priv const CLOSE: str = "M6 6l12 12 M18 6L6 18"
+priv const COPY: str = "M11 9h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2z M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"
+priv const CHEVRON: str = "M6 9l6 6 6-6"
+priv const TICK: str = "M5 12.5l4.5 4.5L19 7.5"
+priv const MAIL: str = "M4 6h16v12H4z M4 7l8 6 8-6"
+priv const RENEW: str = "M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8 M21 3v5h-5"
+
+/// Who can open it, as the access switch says it: its icon, its name, and
+/// what that means.
+priv fn general(v: fragment.proto.Visibility) -> (str, str, str) {
+    match v {
+        .Members => (
+            "M7 11h10a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-6a2 2 0 0 1 2-2z M8 11V7a4 4 0 0 1 8 0v4",
+            "Restricted",
+            "Only the people here can open this link.",
+        ),
+        .Link => (
+            "M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1 M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1",
+            "With link",
+            "Anyone with this unique link can view it.",
+        ),
+        .Public => ("M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18z M3 12h18 M12 3a14 14 0 0 1 0 18 M12 3a14 14 0 0 0 0 18", "Public", "Anyone can view it."),
+    }
+}
+
+/// Someone on the owner's list as their menu names them: a member, by
+/// their id (`member`), or an invite waiting, by its email (`email`).
+priv enum Listed {
+    Member(fragment.proto.Member),
+    Invite(fragment.proto.Invite),
+}
+
+/// `role_menu`'s: one role to choose, the one `held` now as chosen.
+priv fn role_item(held: fragment.proto.Role, r: fragment.proto.Role) -> str {
+    match held == r {
+        true => "<button type=\"button\" role=\"menuitemradio\" aria-checked=\"true\">${role_name(r)}${svg("tick on", TICK)}</button>",
+        false => "<button role=\"menuitemradio\" aria-checked=\"false\" name=\"role\" value=\"${r.as_str()}\" data-arm disabled>${role_name(r)}${svg("tick", TICK)}</button>",
+    }
+}
+
+/// The owner's menu for someone on the list: their role (the one they
+/// hold ticked, the other a change) and what takes them off it, which asks
+/// a second click. A member's role changes in place (`role`); an invite's
+/// is the invite sent again at the other role (`invite`: inviting an email
+/// again renews it, mailed anew, so the mail they hold says what they
+/// would get), and Revoke takes it back (`uninvite`). Its summary's name
+/// says the role held, as its items do (`menuitemradio`), for a screen
+/// reader. A `<details>`, never a `<select>`: an arrow key over a closed
+/// one sends nothing.
+priv fn role_menu(sheet: Sheet, listed: Listed, who: str) -> str {
+    let (held, key, change, off) = match listed {
+        .Member(m) => (m.role, hidden("member", m.principal), "role", ("remove", "Remove", "Remove?", "Remove ${fragment.cell.auth.esc(who)}")),
+        .Invite(i) => (i.role, hidden("email", i.email), "invite", ("uninvite", "Revoke", "Revoke?", "Revoke the invite to ${fragment.cell.auth.esc(who)}")),
+    }
+    let role = action_form(sheet, change, "$key${role_item(held, fragment.proto.Role.Viewer)}${role_item(held, fragment.proto.Role.Editor)}", "")
+    let (action, words, sure, label) = off
+    let off = action_form(sheet, action, "$key<button role=\"menuitem\" class=\"danger\" data-confirm=\"$sure\" aria-label=\"$label\" data-arm disabled>$words</button>", "")
+    "<details class=\"menu\"><summary aria-label=\"${fragment.cell.auth.esc(who)}'s role: ${role_name(held)}\">${role_name(held)}${svg("i", CHEVRON)}</summary><div class=\"menu-panel\" role=\"menu\">$role<hr>$off</div></details>"
+}
+
+/// Why a fragment with reach has no share link and is not public
+/// (reach.rs): the access switch's note, and a refused change's flash.
+priv const REACH_LINE: str = "Apps that can reach your accounts can't be shared by link or made public for now."
+
+/// Why the sheet offers no link and no public where nothing is shared
+/// beyond its members (a private home's): the access line's note, and a
+/// refused change's flash.
+priv const HOME_LINE: str = "Only the people here can open it. Nothing here is shared by link or made public."
+
+/// What its owner is told once, under the invite form, of a fragment with
+/// reach (Paul, 2026-11-11: "allow it and say so once").
+priv const KEYS_LINE: str = "People you add can use this app's keys."
+
+/// An address as the link's field shows it: no scheme, and no lone `/`.
+priv fn shown_url(url: str) -> str {
+    let bare = base.split_once(url, "://").map_or(url.clone(), { move pair => let (_, rest) = pair; rest })
+    ((try bare.strip_suffix("/")).ok() ?? bare)
+}
+
+/// `render`'s: one of the switch's choices, as it stands (`locked`: shut
+/// for the fragment's own reason, `why`).
+priv fn option(sheet: Sheet, why: str, v: fragment.proto.Visibility) -> str {
+    let (path, named, _) = general(v)
+    let face = "${svg("i", path)}$named"
+    let locked = sheet.shut.is_some() && v != fragment.proto.Visibility.Members
+    match (sheet.visibility == v, locked) {
+        (true, _) => "<button type=\"button\" value=\"${v.as_str()}\" aria-pressed=\"true\">$face</button>",
+        (false, true) => "<button type=\"button\" value=\"${v.as_str()}\" aria-pressed=\"false\" aria-disabled=\"true\" title=\"$why\" disabled>$face</button>",
+        (false, false) => "<button name=\"visibility\" value=\"${v.as_str()}\" aria-pressed=\"false\" data-arm disabled>$face</button>",
+    }
+}
+
+/// `render`'s: a role to invite as.
+priv fn radio(value: str, name: str, checked: bool) -> str {
+    "<label class=\"menu-radio\"><input type=\"radio\" name=\"role\" value=\"$value\"${if checked { " checked" } else { "" }}><span>$name</span>${svg("tick", TICK)}</label>"
+}
+
+/// `render`'s: a switch that sends its card.
+priv fn switched(field: str, on: bool, words: str, like: str) -> str {
+    "<label class=\"switch\"><span>$words<small>$like</small></span><input type=\"checkbox\" name=\"$field\" value=\"on\"${if on { " checked" } else { "" }} data-send data-arm disabled></label>"
+}
+
+priv fn render(sheet: Sheet, flash: Option<Flash>) -> str needs { worker.Host } {
+    let out = "<button type=\"button\" class=\"close\" aria-label=\"Close\" data-done>${svg("i", CLOSE)}</button>"
+    match flash {
+        .Some(.Invited { who, role, again: false, mailed: true }) => out.push("<div class=\"flash\"><p>Invited <b>${fragment.cell.auth.esc(who)}</b> as ${role_phrase(role)}: we mailed them a link.</p></div>"),
+        .Some(.Invited { who, role, again: true, mailed: true }) => out.push("<div class=\"flash\"><p>Invited <b>${fragment.cell.auth.esc(who)}</b> again, as ${role_phrase(role)}: we mailed them a new link.</p></div>"),
+        .Some(.Invited { who, role, again, mailed: false }) => out.push("<div class=\"flash\"><p>Invited <b>${fragment.cell.auth.esc(who)}</b>${if again { " again," } else { "" }} as ${role_phrase(role)}. This site sends no email, so tell them: they'll see the invite when they sign in.</p></div>"),
+        .Some(.Already { who, role: .Owner }) => out.push("<div class=\"flash\"><p><b>${fragment.cell.auth.esc(who)}</b> is you: you own it.</p></div>"),
+        .Some(.Already { who, role }) => out.push("<div class=\"flash\"><p><b>${fragment.cell.auth.esc(who)}</b> is in already, as ${role_phrase(role)}.</p></div>"),
+        .Some(.Done(what)) => out.push("<div class=\"flash\"><p>$what</p></div>"),
+        .Some(.Refused(why)) => out.push("<div class=\"flash error\"><p>${fragment.cell.auth.esc(why)}</p></div>"),
+        .None => {}
+    }
+
+    // the link: who can open it (its owner's switch, else what it is), what
+    // that means, then its address and Copy
+    out.push("<section><h2>Link</h2><div class=\"link-card\">")
+    let (path, named, means) = general(sheet.visibility)
+    // its link and public, shut for the fragment's own reason (reach.rs
+    // `link_shut`), show unavailable, saying why; an agent's own is its
+    // owner's alone: no switch, but one to close a link from before the rule
+    let alone = sheet.shut == .Some(fragment.proto.LinkShut.Alone)
+    let alone_now = alone && sheet.visibility == fragment.proto.Visibility.Members
+    let why = if alone { fragment.cell.alone.AGENT } else { REACH_LINE }
+    // where nothing is shared beyond its members, there is no switch: no
+    // link and no public to offer (reach.rs `beyond_members`)
+    if sheet.owner() && !alone_now && !sheet.members_only_here {
+        let options = base.concat([option(sheet, why, fragment.proto.Visibility.Members), option(sheet, why, fragment.proto.Visibility.Link), option(sheet, why, fragment.proto.Visibility.Public)])
+        out.push(action_form(sheet, "visibility", "<div class=\"access\" role=\"group\" aria-label=\"Who can open it\">$options</div>", ""))
+    } else {
+        out.push("<div class=\"access-now\">${svg("i", path)}<span>$named</span></div>")
+    }
+    let note = if sheet.members_only_here {
+        HOME_LINE
+    } else if alone_now || (sheet.owner() && sheet.shut == .Some(fragment.proto.LinkShut.Reach)) {
+        why
+    } else {
+        means
+    }
+    out.push("<p class=\"hint\" data-link-note>$note</p>")
+    // the share link: its owner's, while it is what opens it. With reach,
+    // Copy link never gives it, though one from before the rule still
+    // opens it: the sheet gives it to no one more (reach.rs); New link, in
+    // its field, still ends it
+    let shared = sheet.link.clone().filter({ _ => sheet.visibility == fragment.proto.Visibility.Link })
+    let copied = (shared.clone().filter({ _ => sheet.shut.is_none() }) ?? sheet.canonical.clone())
+    let rotate = match sheet.owner() && shared.is_some() && !alone {
+        true => action_form(
+            sheet,
+            "rotate",
+            "<button class=\"icon-button\" aria-label=\"New link\" title=\"New link\" data-confirm=\"Make a new one?\" data-note=\"A new link turns off this one. Click again to confirm.\" data-arm disabled>${svg("i", RENEW)}</button>",
+            "",
+        ),
+        false => "",
+    }
+    out.push("<div class=\"link-row\"><div class=\"field\"><span class=\"url\">${fragment.cell.auth.esc(shown_url(copied))}</span>$rotate</div><button type=\"button\" class=\"copy\" data-copy=\"${fragment.cell.auth.esc(copied)}\">${svg("i", COPY)}<span data-label>Copy link</span></button></div></div></section>")
+
+    // the people: the owner's invite form, then everyone in and invited
+    out.push("<section><h2>People with access</h2>")
+    if sheet.owner() && !alone {
+        // who is on it already, by email, whom share-people.js never offers
+        let here = seq.joined(seq.filter_map(sheet.members, { m => sheet.profiles.get(m.principal).and_then({ move p => p.email }) }), sheet.invites.map({ i => i.email.clone() }))
+        out.push(action_form(
+            sheet,
+            "invite",
+            "<div class=\"field\"><input name=\"email\" type=\"email\" required maxlength=\"320\" placeholder=\"Add people by email\" autocomplete=\"off\" aria-label=\"email\" data-me=\"${fragment.cell.auth.esc(sheet.me)}\" data-here=\"${fragment.cell.auth.esc(std.text.join(here, " "))}\"><details class=\"menu\" data-invite-role><summary><span data-label>Viewer</span>${svg("i", CHEVRON)}</summary><div class=\"menu-panel\" role=\"group\" aria-label=\"their role\">${radio("viewer", "Viewer", true)}${radio("editor", "Editor", false)}</div></details></div><button data-arm disabled>Invite</button>",
+            "add",
+        ))
+        // the people they share with, offered as they type (share-people.js)
+        out.push("<script type=\"module\" src=\"${fragment.cell.shell.versioned("share-people.js")}\"></script>")
+        if sheet.reach {
+            out.push("<p class=\"hint keys\">$KEYS_LINE</p>")
+        }
+    }
+    out.push("<ul class=\"people\">")
+    for m in sheet.members {
+        out.push("<li>")
+        out.push(person(m, sheet))
+        if sheet.owner() && m.role != fragment.proto.Role.Owner && sheet.chat_agent != .Some(m.principal.clone()) {
+            out.push(role_menu(sheet, Listed.Member(m.clone()), name_of(m.principal, sheet.profiles.get(m.principal))))
+        } else {
+            out.push("<span class=\"role\">${role_name(m.role)}</span>")
+        }
+        out.push("</li>")
+    }
+    let now = fragment.cell.js.now_ms()
+    for i in sheet.invites {
+        let days_left = (i.expires_at - now) / DAY_MS
+        let until = match days_left {
+            d if d >= 2 => "$d days left",
+            1 => "a day left",
+            _ => "less than a day left",
+        }
+        // its role is a menu, as a member's (FIN-1269: no Revoke and
+        // invite again to change it)
+        out.push("<li><span class=\"av\" aria-hidden=\"true\">${svg("i", MAIL)}</span><span class=\"who\">${fragment.cell.auth.esc(i.email)}<small>Invited · $until</small></span>${role_menu(sheet, Listed.Invite(i.clone()), i.email)}</li>")
+    }
+    out.push("</ul></section>")
+    // anyone else's: who changes it, and a member's own leaving (its
+    // owner cannot)
+    if !sheet.owner() {
+        out.push("<p class=\"hint\">Only its owner changes who has access.</p>")
+    }
+    // the person's own agents here: what of theirs each uses when someone
+    // else asks it (Paul, 2026-11-24: spend "on"; accounts off)
+    for (agent, lend) in sheet.lends {
+        let named = name_of(agent, sheet.profiles.get(agent))
+        let inner = "${hidden("agent", agent)}<p class=\"hint\">${fragment.cell.auth.esc(fragment.core.permit.asked_here(named))}</p>${switched("spend", lend.spend, "Spend my credit on paid tools", "Images, video, search")}${switched("accounts", lend.accounts, "Use my accounts and keys", "Gmail, Calendar, Drive, my Vault")}"
+        out.push("<section><h2>${fragment.cell.auth.esc(named)} for others</h2>${action_form(sheet, "lend", inner, "lend")}</section>")
+    }
+    if (sheet.role is .Some(r) && r != fragment.proto.Role.Owner) {
+        out.push("<footer>${action_form(sheet, "leave", "<button class=\"quiet\" data-confirm=\"Leave it?\" data-arm disabled>Leave</button>", "leave")}</footer>")
+    }
+    out
+}
+
+/// The platform session a request to one of sharing's pages carries, as
+/// the registry is asked for it.
+priv fn carried(req: worker.Request, url: std.url.Url) -> Option<fragment.cell.registry.calls.Session> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.auth.cookie_of(req, fragment.cell.auth.SESSION_COOKIE, fragment.cell.auth.secure(url), "/")?.map({ move token => fragment.cell.registry.calls.Session { token, fragment: .None, frame: false } })
+}
+
+priv fn sheet(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, name: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let platform = cfg.platform()
+    let .Some(session) = carried(req, url)? else { return fragment.cell.auth.to_login(platform, "/share/$name")? }
+    let token = session.token.clone()
+    let live = match (try fragment.cell.ask_registry<fragment.cell.registry.calls.LiveSession, fragment.cell.registry.calls.Session>(env, session)) {
+        .Err(e) if e.code == fragment.proto.ErrorCode.Unauthenticated => return fragment.cell.auth.to_login(platform, "/share/$name")?,
+        live => live?,
+    }
+    let who = fragment.cell.routed.Signed.new(live.identity, .None)
+    shown(env, cfg, url, name, who, token, .None, 200)?
+}
+
+/// The sheet as it is now, with `flash` above it; a person it is not
+/// shown to gets a refusal page.
+priv fn shown(env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, name: str, who: fragment.cell.routed.Signed, session: str, flash: Option<Flash>, status: u16) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match (try load(env, cfg, url, name, who, session)) {
+        .Ok(sheet) => drawn(sheet, flash, status)?,
+        .Err(e) => refused(e, name)?,
+    }
+}
+
+/// The sheet `sheet` holds, titled for what its reader may do there.
+priv fn drawn(sheet: Sheet, flash: Option<Flash>, status: u16) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let title = match sheet.owner() {
+        true => "Share “${sheet.title}”",
+        false => "Who has access to “${sheet.title}”",
+    }
+    sheet_framable(status, title, render(sheet, flash))?
+}
+
+/// A sheet that did not load: a refusal page for someone it is not shown
+/// to, or a fragment gone.
+priv fn refused(move e: fragment.cell.error.CellError, name: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match e.code {
+        .Forbidden | .Unauthenticated => {
+            notice(403, "Not yours to share", "You are not in ${fragment.cell.auth.esc(label(name))}, so it is not yours to share.")?
+        }
+        .NotFound => notice(404, "No such fragment", "There is no ${fragment.cell.auth.esc(name)}.")?,
+        _ => fail e,
+    }
+}
+
+priv fn form_fields(bytes: [u8]) -> sorted.Map<str, str> {
+    sorted.Map.of(forms.pairs(bytes))
+}
+
+/// A POST's person, once its Origin and form token hold: the token is
+/// checked against the session cookie before the registry is asked who it
+/// names.
+pub fn poster(req: worker.Request, env: worker.Env, url: std.url.Url, platform: str, purpose: str) -> Result<(str, fragment.cell.registry.calls.LiveSession, sorted.Map<str, str>), worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.auth.same_origin(req, platform)?
+    let bytes = fragment.cell.read_body(req, FORM_MAX_BYTES)?
+    let fields = form_fields(bytes)
+    let .Some(session) = carried(req, url)? else {
+        return .Err(notice(401, "Sign in first", "This page's session ended. Sign in, then open it again.")?)
+    }
+    if (try fragment.core.form.check(session.token, purpose, fields.get_view("form").map_or("", { move x => x.clone() }), fragment.cell.js.now_ms())) is .Err(refused) {
+        return .Err(notice(403, "Not sent", refused.message())?)
+    }
+    match (try fragment.cell.ask_registry<fragment.cell.registry.calls.LiveSession, fragment.cell.registry.calls.Session>(env, session)) {
+        .Ok(live) => .Ok((session.token.clone(), live.clone(), fields)),
+        .Err(e) if e.code == fragment.proto.ErrorCode.Unauthenticated => .Err(notice(401, "Sign in first", "This page's session ended. Sign in, then open it again.")?),
+        .Err(e) => fail e,
+    }
+}
+
+/// `share_post`'s: a field of the form, trimmed ("" for one not sent).
+priv fn field(fields: sorted.Map<str, str>, k: str) -> str {
+    fields.get(k).map_or("", { move v => base.trim(v) })
+}
+
+/// `share_post`'s: the member the form names.
+priv fn member_named(fields: sorted.Map<str, str>) -> str fails { fragment.cell.error.CellError } {
+    let m = field(fields, "member")
+    if !fragment.core.npub.is_identity(m) {
+        fail fragment.cell.error.CellError.invalid("${base.quoted(m)} is not a member")
+    }
+    m
+}
+
+/// `share_post`'s: the role the form names, one a person is given.
+priv fn role_given(fields: sorted.Map<str, str>) -> fragment.proto.Role fails { fragment.cell.error.CellError } {
+    match fragment.proto.Role.parse(field(fields, "role")) {
+        .Some(.Viewer) => .Viewer,
+        .Some(.Editor) => .Editor,
+        _ => fail fragment.cell.error.CellError.invalid("a role is viewer or editor"),
+    }
+}
+
+priv fn share_post(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, name: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let platform = cfg.platform()
+    let (session, live, fields) = match poster(req, env, url, platform, purpose("share", name))? {
+        .Ok(posted) => posted,
+        .Err(page) => return page,
+    }
+    let who = fragment.cell.routed.Signed.new(live.identity, .None)
+    let done: Result<std.json.Value, fragment.cell.error.CellError> = match field(fields, "action") {
+        "invite" => match (try invite(env, cfg, url, name, who, session, field(fields, "email"), try role_given(fields))) {
+            .Ok(page) => return page,
+            .Err(e) => .Err(e),
+        },
+        "role" => match (try member_named(fields), try role_given(fields)) {
+            (.Ok(m), .Ok(r)) => try ask<std.json.Value>(env, url, name, who, worker.Method.Put, "/api/members/$m", body(fragment.proto.SetRole { role: r })),
+            (.Err(e), _) => .Err(e.clone()),
+            (_, .Err(e)) => .Err(e.clone()),
+        },
+        "remove" => match (try member_named(fields)) {
+            .Ok(m) => try ask<std.json.Value>(env, url, name, who, worker.Method.Delete, "/api/members/$m", .None),
+            .Err(e) => .Err(e),
+        },
+        "lend" => match field(fields, "agent") {
+            a if fragment.core.npub.is_identity(a) => try ask<std.json.Value>(env, url, name, who, worker.Method.Put, "/api/members/$a/lend", body(fragment.proto.Lend { spend: field(fields, "spend") == "on", accounts: field(fields, "accounts") == "on" })),
+            a => .Err(fragment.cell.error.CellError.invalid("${base.quoted(a)} is no agent of yours here")),
+        },
+        "uninvite" => match field(fields, "email") {
+            email if fragment.core.mail.valid_address(email) => try ask<std.json.Value>(env, url, name, who, worker.Method.Delete, "/api/invites/${fragment.cell.auth.enc(email)}", .None),
+            _ => .Err(fragment.cell.error.CellError.invalid("name an invite by its email")),
+        },
+        "visibility" => match fragment.proto.Visibility.parse(field(fields, "visibility")) {
+            .Some(v) => try ask<std.json.Value>(env, url, name, who, worker.Method.Put, "/api/visibility", body(fragment.proto.SetVisibility { visibility: v })),
+            .None => .Err(fragment.cell.error.CellError.invalid("choose who can open it")),
+        },
+        // the share link only: the inbox's token is an integration's,
+        // rotated with the CLI
+        "rotate" => match (try ask<std.json.Value>(env, url, name, who, worker.Method.Post, "/api/rotate", .Some(r#"{"scopes":["view"]}"#))) {
+            .Ok(_) => return shown(env, cfg, url, name, who, session, .Some(Flash.Done("A new share link: the old one no longer opens it.")), 200)?,
+            .Err(e) => .Err(e),
+        },
+        // a member's own, as `fragment members leave`: then the sheet is
+        // not theirs to see
+        "leave" => {
+            let title = (try ask<Titled>(env, url, name, who, worker.Method.Get, "/api/status", .None)).ok().and_then({ move s => s.title })
+            match (try ask<std.json.Value>(env, url, name, who, worker.Method.Delete, "/api/members/me", .None)) {
+                .Ok(_) => return left((title ?? label(name)))?,
+                .Err(e) => .Err(e),
+            }
+        }
+        _ => .Err(fragment.cell.error.CellError.invalid("no such change")),
+    }
+    match done {
+        .Ok(_) => fragment.cell.auth.redirect("/share/$name", [])?.with_status(303),
+        .Err(e) if (e.code is .InvalidRequest | .NotFound | .AlreadyExists | .Forbidden | .RateLimited) => {
+            let status = e.code.status()
+            // sharing refused while it has reach says so in the sheet's words
+            let why = match e.reason() {
+                .Some(.PrivateWhileReaching) => "$REACH_LINE",
+                .Some(.MembersOnlyHere) => "$HOME_LINE",
+                _ => e.message(),
+            }
+            shown(env, cfg, url, name, who, session, .Some(Flash.Refused(why)), status)?
+        }
+        .Err(e) => fail e,
+    }
+}
+
+/// What leaving reads of `GET /api/status`.
+@derive(std.Json, shape.Serde)
+priv struct Titled {
+    priv title: Option<str>,
+}
+
+/// What a member who left sees: it is not theirs to see any more.
+priv fn left(title: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    sheet_framable(
+        200,
+        "You left “$title”",
+        "<p>It is no longer shared with you. Its owner can share it with you again.</p><footer><button type=\"button\" data-done>Done</button></footer>",
+    )?
+}
+
+/// Shares it with whoever signs in as `email` (decisions 48 and 63): the
+/// invite waiting on it, mailed to them, theirs once they accept it.
+/// Someone in already is not added again: a role changes in the list, so
+/// an Add at the default role never lowers one.
+priv fn invite(env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, name: str, who: fragment.cell.routed.Signed, session: str, email: str, move role: Result<fragment.proto.Role, fragment.cell.error.CellError>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let role = role?
+    let email = std.text.ascii_lower_str(base.trim(email))
+    if !fragment.core.mail.valid_address(email) {
+        fail fragment.cell.error.CellError.invalid("${base.quoted(email)} is not an email")
+    }
+    let before = match (try load(env, cfg, url, name, who, session)) {
+        .Ok(sheet) => sheet,
+        .Err(e) => return refused(e, name)?,
+    }
+    // (anyone but its owner is refused by the fragment, below)
+    if before.member_by_email(email).filter({ _ => before.owner() }) is .Some(m) {
+        return drawn(before, .Some(Flash.Already { who: email, role: m.role }), 200)?
+    }
+    let again = before.invites.any({ i => i.email == email })
+    let flash = match ask<fragment.proto.Shared>(env, url, name, who, worker.Method.Post, "/api/invites", body(fragment.proto.CreateInvite { email: "$email", role }))? {
+        .Invited(i) => Flash.Invited { who: email, role: i.role, again, mailed: cfg.mail_from.is_some() },
+        .Member(_) => fail fragment.cell.error.CellError.host("an invite made a member at once: invites wait for a yes (decision 63)"),
+    }
+    shown(env, cfg, url, name, who, session, .Some(flash), 200)?
+}
+
+/// `/api/invites…`: a person's own answers to the invites waiting on the
+/// emails they sign in with (decision 63; registry/invites.rs). `GET`
+/// them; `POST <fragment>/accept`, their yes, which makes them a member
+/// there; `POST <fragment>/decline`, their no. Each takes no body (or
+/// `{}`). Their agent answers them for them, acting `for` them (the
+/// registry decides: invites.rs `invitee_by`).
+pub fn invites(req: worker.Request, env: worker.Env, url: std.url.Url, rest: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let bytes = fragment.cell.read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+    // the registry takes `for` here (its owner's agent answers for them),
+    // and no mandate yet: one is refused, never dropped
+    if (req.headers().get(fragment.core.mandate.HEADER) catch { e => fail e.cell() }).is_some() {
+        fail fragment.cell.error.CellError.invalid("invites take `for=<the agent's owner>`, not a mandate")
+    }
+    let (by, acting_for) = (fragment.cell.orgs.signed_by(env, req, url, bytes)?, fragment.cell.acting_for(url)?)
+    let empty = bytes.is_empty() || ((try shape.decode_bytes<sorted.Map<str, std.json.Value>>(bytes)) is .Ok(m) && m.is_empty())
+    match (req.method(), routes.of(rest)) {
+        (.Get, .End) => fragment.cell.json_response.json_answer(js.sorted(fragment.cell.ask_registry<std.json.Value, fragment.cell.registry.invites.InvitesFor>(env, fragment.cell.registry.invites.InvitesFor { by, acting_for })?))?,
+        (.Post, .At(_, .At("accept" | "decline", .End))) if !empty => fail fragment.cell.error.CellError.invalid("this takes no body (or {})"),
+        (.Post, .At(frag, .At(verb, .End))) if (verb is "accept" | "decline") => {
+            let (frag, yes) = (fragment.cell.named_fragment(frag)?, verb == "accept")
+            match (fragment.cell.ask_registry<fragment.cell.registry.invites.InviteAnswered, fragment.cell.registry.invites.AnswerInvite>(env, fragment.cell.registry.invites.AnswerInvite { by, acting_for, fragment: frag.clone(), yes })?.role, yes) {
+                // its page, which the person's client opens (FIN-458)
+                (.Some(role), true) => fragment.cell.json_response.json_answer(fragment.proto.InviteAccepted { open: .Some(fragment.cell.config.Config.from_env(env).canonical(url, frag)), fragment: frag, role })?,
+                (.None, false) => fragment.cell.json_response.json_answer(js.obj([("ok", js.yes(true)), ("declined", shape.of(frag))]))?,
+                _ => fail fragment.cell.error.CellError.host("the registry's answer to an invite's yes or no named no role, or one after a no"),
+            }
+        }
+        (m, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $m ${url.path}"),
+    }
+}
+
+/// `POST /api/access-requests/<fragment>/dismiss` (`{requester}`, their
+/// identity): a fragment's owner dismisses a request for access to it (its
+/// notice's Dismiss: registry/asks.rs, FIN-502). Their agent dismisses for
+/// them, acting `for` them, as it answers their invites. None waiting from
+/// them: 404 (`reason: gone`).
+pub fn dismiss_request(req: worker.Request, env: worker.Env, url: std.url.Url, rest: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let bytes = fragment.cell.read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+    let (by, acting_for) = (fragment.cell.orgs.signed_by(env, req, url, bytes)?, fragment.cell.acting_for(url)?)
+    match (req.method(), routes.of(rest)) {
+        (.Post, .At(frag, .At("dismiss", .End))) => {
+            let asked: Dismissed = shape.decode_bytes<Dismissed>(bytes) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            if !fragment.core.npub.is_identity(asked.requester) {
+                fail fragment.cell.error.CellError.invalid("requester is the identity (npub) that asked")
+            }
+            let frag = fragment.cell.named_fragment(frag)?
+            fragment.cell.ask_registry<fragment.cell.error.Nothing, fragment.cell.registry.asks.DismissAsk>(env, fragment.cell.registry.asks.DismissAsk { by, acting_for, fragment: frag, requester: asked.requester.clone() })?
+            fragment.cell.json_response.json_answer(js.obj([("ok", js.yes(true)), ("dismissed", shape.of(asked.requester))]))?
+        }
+        (m, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $m ${url.path}"),
+    }
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+priv struct Dismissed {
+    priv requester: str,
+}
+
+/// `access`'s: a row shared with someone else, or one from before rows
+/// said how they are shared.
+priv fn with_others(f: fragment.proto.ListedFragment) -> bool {
+    f.sharing.clone().map_or(true, { move s => s.with_others() })
+}
+
+/// `GET /api/access`: the fragments `who` owns, in their list's order,
+/// each with who may open it (docs/api.md, Sharing). A fragment someone
+/// else may be in or invited to (`Sharing::with_others`) is asked for its
+/// members and invites as `who`, its first `ACCESS_ASKED_MAX` at most,
+/// `ACCESS_ASKED_AT_ONCE` at a time; the rest have their list's counts
+/// alone, which no fragment is woken for. Members are named by email (an
+/// agent by its label, its title and its owner's email), at most
+/// `ACCESS_PROFILES_MAX` identities.
+pub fn access(env: worker.Env, url: std.url.Url, who: fragment.cell.routed.Signed) -> fragment.proto.Access needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if who.identity.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "the access view is a person's: an agent reads each fragment's members")
+    }
+    let owned: Vec<fragment.proto.ListedFragment> = fragment.cell.principal.ask<fragment.proto.FragmentList, fragment.cell.principal.calls.List>(env, who.identity.id, fragment.cell.principal.calls.List.default())?.fragments.filter({ f => f.role == fragment.proto.Role.Owner })
+    let asked: Vec<str> = seq.first_of(owned.filter({ f => with_others(f) }), fragment.proto.limits.ACCESS_ASKED_MAX).map({ f => f.name.clone() })
+    assert asked.len() <= fragment.proto.limits.ACCESS_ASKED_MAX // the access view asks a bounded number of fragments
+    let found: sorted.Map<str, (Vec<fragment.proto.Member>, Vec<fragment.proto.Invite>)> = sorted.Map.new()
+    let unnamed: sorted.Map<str, Vec<str>> = sorted.Map.new()
+    for round in seq.chunks(asked, fragment.proto.limits.ACCESS_ASKED_AT_ONCE) {
+        let answers = worker.join_all(round, { name =>
+            let (members, invites) = worker.join({ => try ask<fragment.proto.MemberList>(env, url, name, who, worker.Method.Get, "/api/members", .None) }, { => try ask<fragment.proto.InviteList>(env, url, name, who, worker.Method.Get, "/api/invites", .None) })
+            let read: Result<(Vec<fragment.proto.Member>, Vec<fragment.proto.Invite>), fragment.cell.error.CellError> = match (members, invites) {
+                (.Ok(m), .Ok(i)) => .Ok((m.members.clone(), i.invites.clone())),
+                (.Err(e), _) => .Err(e.clone()),
+                (_, .Err(e)) => .Err(e.clone()),
+            }
+            (name.clone(), read)
+        })
+        for (name, read) in answers {
+            match read {
+                // an agent in with its person is no entry of its own, nor
+                // named among its agents (decision 64)
+                .Ok((all, invites)) => {
+                    let (entity, members) = seq.parted(all, { m => with_their_person(m, all) })
+                    let _ = unnamed.insert(name.clone(), entity.map({ m => m.principal.clone() }))
+                    let _ = found.insert(name.clone(), (members, invites.clone()))
+                }
+                // deleted since its row was read, or not answering now:
+                // its row keeps its counts
+                .Err(e) => worker.console_error("the access view did not read $name (${fragment.cell.error.named(e.code)})"),
+            }
+        }
+    }
+    // the people named, the first fragments' first, at most ACCESS_PROFILES_MAX
+    let ids: Vec<str> = []
+    for name in asked {
+        for id in found.get(name).map_or(Vec<str>.new(), { move pair => named_ids(seq.first_of(pair.0, fragment.proto.limits.ACCESS_MEMBERS_MAX + 1)) }) {
+            if !ids.contains(id) && ids.len() < fragment.proto.limits.ACCESS_PROFILES_MAX {
+                ids.push(id.clone())
+            }
+        }
+    }
+    let named = profiles(env, ids)
+    let fragments = owned.map({ f =>
+        let (members, more, invites) = match found.remove(f.name) {
+            .Some((members, invites)) => {
+                let others: Vec<fragment.proto.Member> = members.filter({ m => m.principal != who.identity.id })
+                let more = others.len().saturating_sub(fragment.proto.limits.ACCESS_MEMBERS_MAX)
+                let listed = seq.first_of(others, fragment.proto.limits.ACCESS_MEMBERS_MAX).map({ m => fragment.proto.AccessMember {
+                    principal: m.principal.clone(),
+                    role: m.role,
+                    kind: m.kind,
+                    email: named.get(m.principal).and_then({ move p => p.email }),
+                    name: named.get(m.principal).and_then({ move p => p.name }),
+                    title: named.get(m.principal).and_then({ move p => p.title }),
+                    owner: m.owner.clone(),
+                    owner_email: m.owner.clone().and_then({ move id => named.get(id).and_then({ move p => p.email }) }),
+                    // a person's own agents are never named (decision 63)
+                    agents: [],
+                } })
+                (Option<Vec<fragment.proto.AccessMember>>.Some(listed), more, invites)
+            }
+            .None => (Option<Vec<fragment.proto.AccessMember>>.None, 0u64, Vec<fragment.proto.Invite>.new()),
+        }
+        // a guest's agent named nowhere, its members read or not (decision 64)
+        let agents = match unnamed.get_view(f.name) {
+            .Some(away) => fragment.core.permit.access_agents(f.agents.clone(), .Some(away[..]), with_others(f)),
+            .None => fragment.core.permit.access_agents(f.agents.clone(), .None, with_others(f)),
+        }
+        fragment.proto.AccessRow { name: f.name.clone(), kind: f.kind, title: f.title.clone(), sharing: f.sharing.clone(), agents, members, more, invites }
+    })
+    fragment.proto.Access { fragments }
+}

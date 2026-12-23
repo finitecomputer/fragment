@@ -1,0 +1,2272 @@
+/// The finite.computer move (docs/migrations.md), driven through its
+/// routes with the fake mover (no page yet): the roster, binding a person
+/// by their WorkOS id, their answers (the levers', until their routes
+/// land), the mover's mailbox and reports, each deadline by the object's
+/// clock lever, held moves and staff's acts on them, and phase 2. Valid,
+/// invalid, replay and restart for each.
+namespace fragment.e2e.lanes.moves
+
+priv const HOUR_MS: i64 = 60 * 60 * 1000
+priv const DAY_MS: i64 = 24 * HOUR_MS
+/// The offer's words under its title, as the server says them
+/// (`fragment_core::migrations::offer`).
+priv const OFFER_TEXT: str = "Its memories, chats, and supported files and skills come with it, to a more secure home with a fresh key."
+/// Whether a person's words promise a free month, which the move no
+/// longer gives: its seat has no end (Paul, 2026-11-19).
+priv fn promises_a_month(words: str) -> bool {
+    let w = std.text.lower(words)
+    w.contains("month") || w.contains("free")
+}
+
+priv fn agent(old: str) -> fragment.proto.migrations.RosterAgent {
+    fragment.proto.migrations.RosterAgent {
+        old: old.clone(),
+        name: "Old $old",
+        picture_url: .None,
+        last_active_ms: .Some(1_800_000_000_000),
+        sizes: fragment.proto.migrations.Sizes { cache: 1, history: 2, work: 3, staged: 5, total: 6 },
+        brains: [],
+        sites: [],
+        // none, as the mover's fleet says of every old agent (FIN-498)
+        has: fragment.proto.migrations.Has { telegram: false, openrouter: false, nostr: false },
+    }
+}
+
+/// `fragment operator <args> --key-file <key> --json`: its `data`.
+priv fn op_cli(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, home: str, key: str, args: [str]) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    s.cli_json(api, home, seq.joined(seq.joined(["operator"], args), ["--key-file", key.clone(), "--json"]))?
+}
+
+priv fn person(workos_id: str, olds: [str]) -> fragment.proto.migrations.RosterPerson {
+    fragment.proto.migrations.RosterPerson { workos_id: workos_id.clone(), email: "$workos_id@old.test", agents: seq.map(olds, { o => agent(o) }) }
+}
+
+priv const WHY: str = "a staff test agent"
+
+priv fn moves_old(run: str, n: str) -> str {
+    "$run-$n"
+}
+
+priv fn moves_lever(api: fragment.e2e.api.Api, body: std.json.Value) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.unsigned("POST", "/api/test/migrations", .Some(body.clone()))?
+    if !(r.status == 200) { fail base.oops("the migrations lever ${std.json.encode(body)}: $r") }
+    r.body
+}
+
+priv fn moves_admin(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, method: str, path: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(operator, method, "/api/admin/migrations$path", .None)?
+}
+
+priv fn moves_act(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, o: str, op: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(operator, "POST", "/api/admin/migrations/$o", .Some(js.obj([("op", js.of(op))])))?
+}
+
+priv fn moves_withdraw(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, o: str, why: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(operator, "POST", "/api/admin/migrations/$o", .Some(js.obj([("op", js.text("withdraw")), ("why", js.of(why))])))?
+}
+
+// a move as staff read it: the operators' list, page by page
+priv fn moves_moved(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, o: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let after = ""
+    loop {
+        let r = moves_admin(api, operator, "GET", "?after=$after")?
+        if !(r.status == 200) { fail base.oops("the moves: $r") }
+        if js.array(js.at(r.body, "moves")).and_then({ move ms => ms.find({ m => js.at(m, "old") == js.of(o) }) }) is .Some(m) {
+            return m.clone()
+        }
+        match js.at(r.body, "next").as_str() {
+            .Some(next) => after = "$next",
+            .None => fail base.oops("no move $o"),
+        }
+    }
+}
+
+priv fn moves_state(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, o: str) -> str needs { e2e.All } {
+    (((try moves_moved(api, operator, o)).map({ move m => "${(js.at(m, "state").as_str() ?? "")}" })).ok() ?? std.Default.default())
+}
+
+priv fn moves_later_by(offset: std.sync.Atomic<i64>, api: fragment.e2e.api.Api, ms: i64) needs { e2e.All } fails { base.Oops } {
+    offset.store(offset.load(.Relaxed) + ms, .Relaxed)
+    let _ = moves_lever(api, js.obj([("op", js.text("clock")), ("offsetMs", js.of(offset.load(.Relaxed)))]))?
+}
+
+priv fn moves_roster(run: str, snapshot: str, people: Vec<fragment.proto.migrations.RosterPerson>) -> fragment.proto.migrations.Roster {
+    fragment.proto.migrations.Roster { snapshot: "$run-$snapshot", observed_ms: 1_800_000_000_000, people: people.clone() }
+}
+
+// ---- the roster lists; a person who opens the move is bound then
+priv fn moves_visit(api: fragment.e2e.api.Api, who: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/migrations", .Some(js.obj([("op", js.text("visit")), ("who", js.of(who))])))?
+}
+
+// ---- Not now, a day later; Never, then Ask again
+priv fn moves_answer(api: fragment.e2e.api.Api, o: str, a: str, agent: Option<str>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/migrations", .Some(js.obj([("op", js.text("answer")), ("old", js.of(o)), ("answer", js.of(a)), ("agent", js.of(agent))])))?
+}
+
+// ---- the hand-off of its secrets (F11): the mover's alone, for its
+// command; a value is never echoed (move-import puts them)
+priv fn moves_hand(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, o: str, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "POST", "/api/migrations/mover/agents/$o/secrets", .Some(body.clone()))?
+}
+
+priv fn moves_objects(api: fragment.e2e.api.Api, prefix: str) -> Vec<str> needs { e2e.All } {
+    ((try moves_lever(api, js.obj([("op", js.text("objects")), ("prefix", js.of(prefix))]))).ok().and_then({ move v => (try js.read<Vec<str>>(js.at(v, "keys"))).ok() }) ?? std.Default.default())
+}
+
+// what the alarm deletes, it deletes after the call that queued it
+priv fn moves_deleted(api: fragment.e2e.api.Api, s: fragment.e2e.Suite, prefix: str) -> bool needs { e2e.All } {
+    s.eventually(os.secs(20), { => moves_objects(api, prefix).is_empty() })
+}
+
+priv fn moves_at(stage: str, what: str) -> str {
+    "/api/migrations/stages/$stage/$what"
+}
+
+priv fn moves_cli(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, home: str, key: str, args: [str]) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    op_cli(s, api, home, key, args)?
+}
+
+priv fn moves_olds(v: Result<std.json.Value, base.Oops>) -> Vec<str> needs { e2e.All } {
+    match v {
+        .Ok(v) => seq.filter_map(js.items(js.at(v, "moves")), { m => js.at(m, "old").as_str() }),
+        .Err(_) => [],
+    }
+}
+
+priv fn moves_at_2(late_stage: str, what: str) -> str {
+    "/api/migrations/stages/$late_stage/$what"
+}
+
+pub fn moves(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("move", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Deployment, fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Move]) {
+        return
+    }
+    let mover = fragment.fakes.mover.Mover.new(api.base, s.mover.clone())
+    defer mover.free()
+    let run = s.name("mv")
+    let (a1, a2, b1, c1, d1) = (moves_old(run, "a1"), moves_old(run, "a2"), moves_old(run, "b1"), moves_old(run, "c1"), moves_old(run, "d1"))
+    let op_session = api.sign_in("operator@e2e.test")?
+    let _ = (try api.approve(op_session, s.operator))
+    let operator = s.operator.clone()
+    // staff's CLI, with the operator key's file
+    let file = paths.join(s.dir("move-operator")?, "operator.key")
+    files.write_text(file, "${operator.secret_hex()}\n") catch { e => fail base.oops("$e") }
+    {
+        files.set_mode(file, 0o600) catch { e => fail base.oops("$e") }
+    }
+    let (home, key) = (s.dir("move-cli")?, "${file.clone()}")
+    // the object's clock, moved forward; then its supervisor's pass
+    let offset = std.sync.Atomic.new(0i64)
+
+    // ---- who may call: the mover's key alone; the operators alone
+    let stranger = api.person()?
+    let r = api.signed(stranger, "PUT", "/api/migrations/mover/roster", .Some(js.of(moves_roster(run, "s0", []))))?
+    let unsigned = api.unsigned("GET", "/api/migrations/mover/mailbox", .None)?
+    let r2 = api.signed(stranger, "GET", "/api/admin/migrations", .None)?
+    s.ok("a key that is not the mover's is refused (403), unsigned is 401, and someone who is no operator lists nothing (403)", r.status == 403 && unsigned.status == 401 && r2.status == 403, "$r $unsigned $r2")
+
+    let alice = api.person()?
+    let alice_id = s.workos()?.user(fragment.e2e.api.Api.email_of(alice)).id
+    let dave_email = "$run-dave@e2e.test"
+    let dave_id = s.workos()?.user(dave_email).id
+    let first = moves_roster(run, "s1", [person(alice_id, [a1.clone(), a2.clone()]), person(dave_id, [d1.clone()]), person("$run-nobody", [b1.clone()])])
+    let r = mover.push(first)?
+    let listed = [a1.clone(), a2.clone(), d1.clone(), b1.clone()].all({ o => moves_state(api, operator, o) == "listed" })
+    let opened = moves_visit(api, fragment.e2e.api.Api.email_of(alice))?
+    s.ok(
+        "the mover's roster lists every old agent; the person who opens the move is bound then, both their old agents offered",
+        r.status == 200 && js.at(r.body, "bound") == js.of(0i64) && js.at(r.body, "withdrawn") == js.of(0i64) && js.at(r.body, "replay") == js.yes(false) && listed && opened.status == 200 && js.at(opened.body, "bound") == js.of(2i64) && moves_state(api, operator, a1) == "open" && moves_state(api, operator, a2) == "open" && moves_state(api, operator, d1) == "listed",
+        "${r.status} ${std.json.encode(r.body)} $opened",
+    )
+    let again = mover.push(first)?
+    s.ok("the same snapshot again changes nothing (replay)", again.status == 200 && js.at(again.body, "replay") == js.yes(true) && js.at(again.body, "bound") == js.of(0i64), "${again.status} ${std.json.encode(again.body)}")
+    let twice = moves_roster(run, "bad", [person(alice_id, [a1.clone()]), person("$run-x", [a1.clone()])])
+    let bad_id = moves_roster(run, "bad2", [person(alice_id, ["not/an id"])])
+    let (r1, r2) = (mover.push(twice)?, mover.push(bad_id)?)
+    s.ok("a roster naming an old agent twice, or an id that is not one, is refused (400), changing nothing", r1.status == 400 && r2.status == 400 && moves_state(api, operator, a1) == "open", "${std.json.encode(r1.body)} ${std.json.encode(r2.body)}")
+    // dave signs in later, and opens the move; a roster after names his new agent
+    let unknown = moves_visit(api, dave_email)?
+    api.sign_in(dave_email)?
+    let (late, again) = (moves_visit(api, dave_email)?, moves_visit(api, dave_email)?)
+    let d2 = moves_old(run, "d2")
+    let r = mover.push(moves_roster(run, "s2", [person(alice_id, [a1.clone(), a2.clone()]), person(dave_id, [d1.clone(), d2.clone()]), person("$run-nobody", [b1.clone()])]))?
+    s.ok(
+        "someone not signed in here opens nothing; a person who signs in later is bound when they open the move (again: nothing more), and a roster after offers their new old agent at once",
+        unknown.status != 200 && js.at(late.body, "bound") == js.of(1i64) && js.at(again.body, "bound") == js.of(0i64) && moves_state(api, operator, d1) == "open" && js.at(r.body, "bound") == js.of(1i64) && moves_state(api, operator, d2) == "open",
+        "$unknown $late ${r.status} ${std.json.encode(r.body)}",
+    )
+    let mb = mover.commands()?
+    s.ok("nothing is asked yet: the mailbox holds no command of theirs", mb.all({ c => !c.old.starts_with(run) }), js.of(mb))
+
+    let r = moves_answer(api, a2, "later", .None)?
+    let replay = moves_answer(api, a2, "later", .None)?
+    moves_later_by(offset, api, DAY_MS - HOUR_MS)?
+    let waiting = moves_state(api, operator, a2)
+    moves_later_by(offset, api, HOUR_MS)?
+    s.ok("\"Not now\" waits a day, then offers it again", r.status == 200 && replay.status == 200 && waiting == "later" && moves_state(api, operator, a2) == "open", "${e2e.said(r.body)} $waiting")
+    let n = moves_answer(api, a2, "never", .None)?
+    let back = moves_answer(api, a2, "ask_again", .None)?
+    let listed = moves_answer(api, b1, "later", .None)?
+    s.ok("\"Never\" holds until \"Ask again\"; a move whose person is not known here takes no answer (409)", js.at(n.body, "state") == js.text("never") && js.at(back.body, "state") == js.text("open") && listed.status == 409, "${e2e.said(n.body)} ${e2e.said(back.body)} $listed")
+
+    // ---- Yes: the mover is told to stop and stage it
+    let (_, alice_agent) = api.own_agent(alice)?
+    let (strangers_agent_keys, strangers_agent) = api.own_agent(stranger)?
+    let theirs = moves_answer(api, a1, "yes", .Some(strangers_agent))?
+    let yes = moves_answer(api, a1, "yes", .Some(alice_agent.clone()))?
+    let yes_again = moves_answer(api, a1, "yes", .Some(alice_agent.clone()))?
+    let cmd = mover.commands()?.find({ c => c.old == a1 }) ?? fail base.oops("a1's command")
+    s.ok(
+        "Yes with another person's agent is refused (403); with their own, the mover's mailbox holds stop_and_stage of the stage <old>.p1.1, asking for every kind of secret whatever the roster's has says, and Yes again changes nothing",
+        theirs.status == 403
+            && js.at(yes.body, "state") == js.text("asked")
+            && yes_again.status == 200
+            && js.of(cmd) == js.obj([
+                ("id", js.of("$a1:1:stop_and_stage")),
+                ("old", js.of(a1)),
+                ("attempt", js.of(1i64)),
+                ("kind", js.text("stop_and_stage")),
+                ("phase", js.text("p1")),
+                ("stage", js.of("$a1.p1.1")),
+                ("secrets", js.list([js.text("telegram_bot_token"), js.text("openrouter_key"), js.text("nostr_nsec")])),
+            ]),
+        "$theirs ${e2e.said(js.of(cmd))}",
+    )
+    // an agent takes in one move, ever (Paul 11-19): a2's Yes into the
+    // agent a1 is bound to is refused, a2 left as it was
+    let taken = moves_answer(api, a2, "yes", .Some(alice_agent.clone()))?
+    s.ok(
+        "a Yes into an agent another of the person's moves is bound to is refused (409, in the server's words), changing nothing",
+        taken.status == 409 && "$taken".contains("that agent took in another upgrade already") && moves_state(api, operator, a2) == "open" && moves_state(api, operator, a1) == "asked",
+        taken,
+    )
+
+    let mover_keys = s.mover.clone()
+    let nsec = js.obj([
+        ("kind", js.text("nostr_nsec")),
+        ("value", js.text("nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5")),
+    ])
+    let stranger_hand = moves_hand(api, stranger, a1, js.obj([("command", js.of(cmd.id)), ("items", js.list([js.of(nsec)]))]))?
+    let twice = moves_hand(api, mover_keys, a1, js.obj([
+        ("command", js.of(cmd.id)),
+        ("items", js.list([js.of(nsec), js.obj([("kind", js.text("nostr_nsec")), ("value", js.text("handoff-sentinel"))])])),
+    ]))?
+    let unread = moves_hand(api, mover_keys, a1, js.obj([
+        ("command", js.of(cmd.id)),
+        ("items", js.list([js.obj([("kind", js.text("nostr_nsec")), ("value", js.of(987_654_321_012i64))])])),
+    ]))?
+    let stale = moves_hand(api, mover_keys, a1, js.obj([("command", js.of("$a1:9:stop_and_stage")), ("items", js.list([js.of(nsec)]))]))?
+    let none = moves_hand(api, mover_keys, d1, js.obj([("command", js.of("$d1:1:stop_and_stage")), ("items", js.list([js.of(nsec)]))]))?
+    let quiet = [twice.clone(), unread.clone()].all({ r => !r.text.contains("handoff-sentinel") && !r.text.contains("987654321012") })
+    s.ok(
+        "a hand-off is the mover's alone (403); a kind twice, or a body that does not read is refused (400) in words that never quote a value; another command, or an old agent with none, is 409",
+        stranger_hand.status == 403 && twice.status == 400 && unread.status == 400 && quiet && stale.status == 409 && none.status == 409,
+        "${stranger_hand.status} $twice $unread ${stale.status} ${none.status}",
+    )
+
+    // ---- the mover down: held, then staff try again
+    mover.script(fragment.fakes.mover.Script.Down)
+    mover.run_once()?
+    moves_later_by(offset, api, HOUR_MS)?
+    let m = moves_moved(api, operator, a1)?
+    s.ok("a mover that never says it stopped the old agent holds the move (mover_down) within the hour", js.at(m, "state") == js.text("held") && js.at(m, "reason") == js.text("mover_down"), m)
+    let list = moves_admin(api, operator, "GET", "")?
+    let row = (js.array(js.at(list.body, "moves")).and_then({ move ms => ms.find({ m => js.at(m, "old") == js.of(a1) }) }) ?? std.json.Value.Null)
+    s.ok("staff see it held, with its reason and no command, and no name or email", list.status == 200 && js.at(row, "state") == js.text("held") && js.at(row, "reason") == js.text("mover_down") && js.at(row, "command").is_null() && !list.text.contains("@old.test") && !list.text.contains("Old "), row)
+    let r = (try op_cli(s, api, home, key, ["retry", a1.clone()]))
+    let stale = mover.report_as(a1, cmd.id, 9, fragment.fakes.mover.event("stopped"))?
+    s.ok(
+        "staff's retry (`fragment operator retry`) is a new attempt (2), and a report on attempt 1's command is stale (409), changing nothing",
+        (r is .Ok(v) && js.at(v, "state") == js.text("asked") && js.at(v, "attempt") == js.of(2i64)) && stale.status == 409 && moves_state(api, operator, a1) == "asked",
+        "${e2e.debug(r)} ${e2e.said(stale.body)}",
+    )
+
+    // ---- staging: stopped, progress, a part, then a stall, then staged
+    mover.script(fragment.fakes.mover.Script.Stalls)
+    let ran = mover.run_once()?
+    let two = "$a1.p1.2"
+    let taken = mover.parts(two)?
+    s.ok(
+        "the mover's part is taken while it stages: its number, size, hash and etag listed for a resume, never its bytes",
+        taken.status == 200 && (js.array(js.at(taken.body, "parts")) is .Some(p) && p.len() == 1 && js.at(p[0], "n") == js.of(1i64) && js.at(p[0], "bytes") == js.of(65_536i64) && (js.at(p[0], "sha256").as_str() is .Some(h) && h.len() == 64) && js.at(p[0], "etag").is_str() && (js.object(p[0]) is .Some(o) && o.len() == 4)),
+        taken.body,
+    )
+    // what it was not told to upload, or a hash its signature does not cover: refused, nothing taken
+    let piece = fragment.fakes.mover.fixture_zip(1024)
+    let (other_attempt, other_agent, other_phase) = (mover.put_part("$a1.p1.3", 1, piece)?, mover.put_part("$d1.p1.1", 1, piece)?, mover.put_part("$a1.p2.2", 1, piece)?)
+    let lying = mover.put_part_claiming(two, 2, piece, std.text.repeat("0", 64))?
+    let after_lie = mover.parts(two)?
+    let bare = api.unsigned("GET", "/api/migrations/mover/stages/$two/parts", .None)?
+    let theirs = api.signed(stranger, "GET", "/api/migrations/mover/stages/$two/parts", .None)?
+    s.ok(
+        "the mover may not upload a stage it was not told to (another attempt's, another old agent's, another phase's: 403), nor a part whose signature is not over the hash its URL names (401, nothing taken); no one else lists its parts (401, 403)",
+        other_attempt.status == 403 && other_agent.status == 403 && other_phase.status == 403 && lying.status == 401 && js.array(js.at(after_lie.body, "parts")).map({ move x => x.len() }) == .Some(1) && bare.status == 401 && theirs.status == 403,
+        "${other_attempt.status} ${other_agent.status} ${other_phase.status} ${lying.status} ${e2e.said(lying.body)}",
+    )
+    let short = mover.manifest(mover.commands()?.find({ c => c.old == a1 }) ?? fail base.oops("a1's command"))?
+    short.zip_bytes += 1
+    let early = mover.complete(two, short)?
+    s.ok("a complete whose parts are not its manifest's zip is refused (400), nothing written", early.status == 400 && moves_objects(api, "p1/$a1/2/").is_empty(), "${early.status} ${e2e.said(early.body)}")
+    let cmd2 = mover.commands()?.find({ c => c.old == a1 }) ?? fail base.oops("a1's command")
+    let replay = mover.report_as(a1, cmd2.id, 1, fragment.fakes.mover.event("stopped"))?
+    s.ok(
+        "stopped and progress move it to staging; a report's seq taken already is answered taken: false, changing nothing",
+        ran.any({ w => w.command.old == a1 && w.answers.all({ x => x.status == 200 }) }) && moves_state(api, operator, a1) == "staging" && replay.status == 200 && js.at(replay.body, "taken") == js.yes(false),
+        "${replay.status} ${e2e.said(replay.body)}",
+    )
+    moves_later_by(offset, api, 31 * 60 * 1000)?
+    let m = moves_moved(api, operator, a1)?
+    s.ok("a stage with no word for 30 minutes is tried again as a new attempt (3), the stalled one's prefix queued for deletion", js.at(m, "state") == js.text("asked") && js.at(m, "attempt") == js.of(3i64), m)
+    mover.script(fragment.fakes.mover.Script.Done)
+    // not stopped yet: its stage is not the mover's to upload
+    let three = "$a1.p1.3"
+    let unstopped = mover.put_part(three, 1, piece)?
+    s.ok("before the mover says it stopped the old agent, its stage takes no part (409)", unstopped.status == 409, "${unstopped.status} ${e2e.said(unstopped.body)}")
+    // staged without its stage complete: refused, nothing moves
+    let cmd3 = mover.commands()?.find({ c => c.old == a1 }) ?? fail base.oops("a1's command")
+    mover.report(cmd3, fragment.fakes.mover.event("stopped"))?
+    let wrong = mover.report(cmd3, fragment.fakes.mover.staged(std.text.repeat("00", 32)))?
+    s.ok("staged before its stage is complete is refused (409) and the move waits", wrong.status == 409 && moves_state(api, operator, a1) == "staging", "${wrong.status} ${e2e.said(wrong.body)}")
+    // a zip of two parts, the first sent before (a resume): the second alone is sent
+    let zip = fragment.fakes.mover.fixture_zip(5 * 1024 * 1024 + 65_536)
+    mover.zip(zip.clone(), 5 * 1024 * 1024)
+    let first = mover.put_part(three, 1, zip[..5 * 1024 * 1024])?
+    let sha = mover.stage(cmd3)?
+    let again = mover.complete(three, mover.manifest(cmd3)?)?
+    let held = mover.parts(three)?
+    s.ok(
+        "a zip of two parts, resumed after the first: made whole, its manifest written last, the same complete again answering the same",
+        first.status == 200 && js.array(js.at(held.body, "parts")).map({ move x => x.len() }) == .Some(2) && again.status == 200 && js.at(again.body, "manifest_sha256") == js.of(sha) && js.at(again.body, "zip_bytes") == js.of(zip.len()) && moves_objects(api, "p1/$a1/3/") == ["p1/$a1/3/manifest.json", "p1/$a1/3/stage.zip"],
+        "${e2e.said(again.body)} ${e2e.said(held.body)}",
+    )
+    mover.report(cmd3, fragment.fakes.mover.staged(sha))?
+    mover.zip(fragment.fakes.mover.fixture_zip(65_536), 65_536)
+    let after = moves_moved(api, operator, a1)?
+    s.ok(
+        "staged: importing attempt 3 into the agent bound at Yes, its command done (its routine is the alarm's: F7)",
+        js.at(after, "state") == js.text("importing") && js.at(after, "attempt") == js.of(3i64) && js.at(after, "command").is_null() && js.at(after, "agent") == js.of(alice_agent),
+        after,
+    )
+
+    // ---- an import never opened: its routine once more, then held
+    moves_later_by(offset, api, 2 * HOUR_MS)?
+    let once_more = moves_state(api, operator, a1) == "importing"
+    moves_later_by(offset, api, 2 * HOUR_MS)?
+    let m = moves_moved(api, operator, a1)?
+    s.ok("a stage not opened within two hours gets its routine once more (still importing), then the move is held (not_opened)", once_more && js.at(m, "state") == js.text("held") && js.at(m, "reason") == js.text("not_opened"), m)
+
+    // ---- staff restart the old agent: offered again, the mover told to restart it
+    let staged_three = moves_objects(api, "p1/$a1/3/")
+    let r = (try op_cli(s, api, home, key, ["restart-old", a1.clone()]))
+    let restart = mover.commands()?.find({ c => c.old == a1 })
+    mover.run_once()?
+    let m = moves_moved(api, operator, a1)?
+    s.ok(
+        "restart-old (`fragment operator restart-old`) offers it again, unbound, and the mover restarts the old agent: its command answered, then gone",
+        (r is .Ok(v) && js.at(v, "state") == js.text("open")) && (restart is .Some(c) && c.id == "$a1:3:restart") && js.at(m, "command").is_null() && js.at(m, "agent").is_null(),
+        m,
+    )
+
+    let gave_up = moves_deleted(api, s, "p1/$a1/3/")
+    s.ok("the stage it gave up on is deleted from the bucket by the alarm", staged_three.len() == 2 && gave_up, "${e2e.debug(staged_three)}")
+
+    // ---- a stage that fails at the last attempt is held; staff retire it
+    let yes = moves_answer(api, a1, "yes", .Some(alice_agent.clone()))?
+    let attempt = js.at(yes.body, "attempt").clone()
+    mover.script(fragment.fakes.mover.Script.Fails)
+    mover.run_once()?
+    let m = moves_moved(api, operator, a1)?
+    s.ok("Yes again is attempt 4; a failed stage past the attempts is held (stage_failed)", attempt == js.of(4i64) && js.at(m, "state") == js.text("held") && js.at(m, "reason") == js.text("stage_failed"), m)
+    let r = (try op_cli(s, api, home, key, ["retire", a1.clone()]))
+    mover.script(fragment.fakes.mover.Script.Done)
+    mover.run_once()?
+    let bad = moves_withdraw(api, operator, a1, WHY)?
+    let again = (try op_cli(s, api, home, key, ["retire", a1.clone()]))
+    s.ok(
+        "staff retire it (`fragment operator retire`): the mover retires the old agent and the move is done (moved); a done move is not withdrawn (409), nor retired again (the CLI fails)",
+        (r is .Ok(v) && js.at(v, "state") == js.text("retiring")) && moves_state(api, operator, a1) == "moved" && bad.status == 409 && again.is_err(),
+        "${e2e.debug(r)} $bad ${e2e.debug(again)}",
+    )
+
+    // ---- the one person's bound agent reads its own stage, while it
+    // imports; no one else, ever
+    let e1 = moves_old(run, "e1")
+    mover.push(moves_roster(run, "s2b", [person(alice_id, [a1.clone(), a2.clone(), e1.clone()]), person(dave_id, [d1.clone(), d2.clone()]), person("$run-nobody", [b1.clone()])]))?
+    // an agent takes in one move, ever: alice's first took in a1 (moved)
+    let into_again = moves_answer(api, e1, "yes", .Some(alice_agent.clone()))?
+    let (e1_keys, e1_agent) = api.own_agent(alice)?
+    let yes_e1 = moves_answer(api, e1, "yes", .Some(e1_agent))?
+    s.ok(
+        "an agent that took in a move takes in no other, even once that move is done (409, e1 left as it was); another agent of theirs is taken",
+        into_again.status == 409 && "$into_again".contains("that agent took in another upgrade already") && yes_e1.status == 200 && js.at(yes_e1.body, "state") == js.text("asked"),
+        "$into_again $yes_e1",
+    )
+    let stage = "$e1.p1.1"
+    let before = (api.signed(e1_keys, "POST", moves_at(stage, "open"), .None)?, api.signed(e1_keys, "GET", moves_at(stage, "zip"), .None)?)
+    s.ok("its bound agent reads nothing before the move imports (409)", before.0.status == 409 && before.1.status == 409, "${before.0} ${before.1}")
+    mover.run_once()?
+    let (alice_other_keys, _) = api.own_agent(alice)?
+    let mover_reads = (mover.call("GET", moves_at(stage, "zip"), .None)?.status, mover.call("POST", moves_at(stage, "open"), .None)?.status)
+    let refused = [
+        ("a stranger", api.signed(stranger, "GET", moves_at(stage, "zip"), .None)?.status),
+        ("another person's agent", api.signed(strangers_agent_keys, "GET", moves_at(stage, "zip"), .None)?.status),
+        ("the same person's other agent", api.signed(alice_other_keys, "GET", moves_at(stage, "zip"), .None)?.status),
+        ("its person, as themselves", api.signed(alice, "GET", moves_at(stage, "zip"), .None)?.status),
+        ("an operator", api.signed(operator, "GET", moves_at(stage, "zip"), .None)?.status),
+        ("another person's agent opening it", api.signed(strangers_agent_keys, "POST", moves_at(stage, "open"), .None)?.status),
+    ]
+    s.ok(
+        "while it imports, its stage is refused to a stranger, another person's agent, the same person's other agent, its person, and an operator (403), and to the mover (401: no route reads it a stage)",
+        refused.all({ pair => let (_, status) = pair; status == 403 }) && mover_reads.0 == 401 && mover_reads.1 == 401,
+        "${e2e.debug(refused.to_vec())} ${e2e.debug(mover_reads)}",
+    )
+    let row = moves_moved(api, operator, e1)?
+    let fields = ["old", "workos_id", "person", "agent", "state", "reason", "phase", "attempt", "command", "since_ms", "deadline_ms", "staged_ms", "why"]
+    s.ok("staff's list says its state and when, never a stage's bytes or manifest", js.at(row, "state") == js.text("importing") && (js.object(row) is .Some(o) && o.keys().all({ k => seq.has(fields, k) })), row)
+    let other = api.signed(e1_keys, "POST", "/api/migrations/stages/$e1.p1.9/open", .None)?
+    let opened = api.signed(e1_keys, "POST", moves_at(stage, "open"), .None)?
+    let m = js.at(opened.body, "manifest")
+    s.ok(
+        "its bound agent opens it: the manifest as completed; another attempt's stage is none (404)",
+        other.status == 404 && opened.status == 200 && js.at(opened.body, "stage") == js.of(stage) && js.at(m, "format") == js.of(fragment.proto.migrations.STAGE_FORMAT) && js.at(m, "old") == js.of(e1) && js.at(m, "attempt") == js.of(1i64) && js.at(m, "zip_bytes") == js.of(65_536i64) && js.at(js.nth(js.at(m, "left"), 0), "why") == js.text("secret"),
+        opened.body,
+    )
+    let whole = api.signed(e1_keys, "GET", moves_at(stage, "zip"), .None)?
+    let range = api.call(fragment.e2e.api.Call { method: "GET", url: "${api.base}${moves_at(stage, "zip")}", keys: .Some(e1_keys.clone()), extra: [("range", "bytes=100-199")], ..std.Default.default() })?
+    let zip = mover.zip_bytes()
+    s.ok(
+        "it reads the zip whole (200), and by a range (206, that range alone, content-range of the whole)",
+        whole.status == 200 && whole.bytes == zip && range.status == 206 && range.bytes == zip[100..200] && range.header("content-range") == "bytes 100-199/65536" && range.header("accept-ranges") == "bytes",
+        "${whole.status} ${range.status} ${range.header("content-range")}",
+    )
+    let bad = api.signed(e1_keys, "POST", moves_at(stage, "done"), .Some(js.obj([("ok", js.text("yes"))])))?
+    let done = api.signed(e1_keys, "POST", moves_at(stage, "done"), .Some(js.obj([("ok", js.yes(true)), ("report_sha256", js.of(std.text.repeat("cd", 32)))])))?
+    let again = api.signed(e1_keys, "POST", moves_at(stage, "done"), .Some(js.obj([("ok", js.yes(true))])))?
+    let after = (api.signed(e1_keys, "GET", moves_at(stage, "zip"), .None)?, api.signed(e1_keys, "POST", moves_at(stage, "open"), .None)?)
+    s.ok(
+        "done well: retiring; the same done again changes nothing; its stage is refused to its own agent at once (409); a done that is not one is 400",
+        bad.status == 400 && done.status == 200 && js.at(done.body, "state") == js.text("retiring") && again.status == 200 && js.at(again.body, "state") == js.text("retiring") && after.0.status == 409 && after.1.status == 409,
+        "$bad ${e2e.said(done.body)} ${after.0} ${after.1}",
+    )
+    // done is harmless: nothing for the mover, the old agent stays stopped
+    // and its stage kept, until staff's word
+    let asked = mover.commands()?.any({ c => c.old == e1 })
+    mover.run_once()?
+    let row = moves_moved(api, operator, e1)?
+    let kept = moves_objects(api, "p1/$e1/1/")
+    s.ok(
+        "a good import waits for staff: retiring with no command, nothing in the mailbox, no deadline but its stage's keep, and its stage kept in the bucket",
+        !asked && js.at(row, "state") == js.text("retiring") && js.at(row, "command").is_null() && js.at(row, "deadline_ms") == js.of(js.at(row, "staged_ms").as_i64().map({ move at => at + 14 * DAY_MS }) ?? 0i64) && kept.len() == 2,
+        "${e2e.said(row)} ${e2e.debug(kept)}",
+    )
+    let r = moves_act(api, operator, e1, "retire")?
+    let retire = mover.commands()?.find({ c => c.old == e1 }).map({ move c => js.of(c) })
+    mover.run_once()?
+    s.ok(
+        "on staff's retire the old agent is retired as migrated (moved), its stage still kept to its keep",
+        r.status == 200 && js.at(r.body, "state") == js.text("retiring") && (retire is .Some(c) && js.at(c, "kind") == js.text("retire") && js.at(c, "as") == js.text("migrated")) && moves_state(api, operator, e1) == "moved" && moves_objects(api, "p1/$e1/1/").len() == 2,
+        "$r ${e2e.debug(retire)} ${moves_state(api, operator, e1)}",
+    )
+
+    // ---- a roster withdraws the unasked; staff's withdrawal holds
+    let r = mover.push(moves_roster(run, "s3", [person(alice_id, [a1.clone(), a2.clone()]), person(dave_id, [d1.clone(), d2.clone()])]))?
+    let gone = moves_state(api, operator, b1)
+    let r2 = mover.push(moves_roster(run, "s4", [person(alice_id, [a1.clone(), a2.clone()]), person(dave_id, [d1.clone(), d2.clone()]), person("$run-nobody", [b1.clone()])]))?
+    let back = moves_state(api, operator, b1)
+    let w = moves_withdraw(api, operator, b1, WHY)?
+    mover.push(moves_roster(run, "s5", [person(alice_id, [a1.clone(), a2.clone()]), person(dave_id, [d1.clone(), d2.clone()]), person("$run-nobody", [b1.clone()])]))?
+    s.ok(
+        "a roster without an unasked move withdraws it, the next that lists it offers it again, and staff's withdrawal stays whatever a roster says; a moved one is untouched",
+        js.at(r.body, "withdrawn") == js.of(1i64) && gone == "withdrawn" && r2.status == 200 && back == "listed" && js.at(w.body, "state") == js.text("withdrawn") && moves_state(api, operator, b1) == "withdrawn" && moves_state(api, operator, a1) == "moved",
+        "${e2e.said(r.body)} ${e2e.said(r2.body)} $gone $back",
+    )
+
+    // ---- the will-not-move list: staff withdraw an old agent ahead of the
+    // roster, saying why; `include` takes a withdrawal back
+    let (w1, w2) = (moves_old(run, "w1"), moves_old(run, "w2"))
+    let nobody = "$run-nobody"
+    let (empty, long) = (moves_withdraw(api, operator, w1, " ")?, moves_withdraw(api, operator, w1, std.text.repeat("x", fragment.proto.migrations.WHY_MAX_BYTES + 1))?)
+    let ahead = moves_withdraw(api, operator, w1, WHY)?
+    let again = moves_withdraw(api, operator, w1, WHY)?
+    s.ok(
+        "staff withdraw an old agent no roster has listed yet, saying why (none, or too long: 400); the same again changes nothing",
+        empty.status == 400 && long.status == 400 && ahead.status == 200 && js.at(ahead.body, "state") == js.text("withdrawn") && js.at(ahead.body, "why") == js.of(WHY) && js.at(ahead.body, "workos_id") == js.text("") && again.status == 200 && again.body == ahead.body,
+        "$empty $long $ahead $again",
+    )
+    let r = mover.push(moves_roster(run, "s5b", [person(alice_id, [a1.clone(), a2.clone(), w1.clone()]), person(dave_id, [d1.clone(), d2.clone()]), person(nobody, [b1.clone()])]))?
+    let f = moves_moved(api, operator, w1)?
+    let notices = api.signed(alice, "GET", "/api/notices", .None)?
+    let offers = api.signed(alice, "GET", "/api/migrations/offers", .None)?
+    let told = mover.commands()?.any({ c => c.old == w1 })
+    s.ok(
+        "a roster that lists it names whose it is and leaves it withdrawn, with its why: its person is not asked, and the mover told nothing",
+        r.status == 200 && js.at(f, "state") == js.text("withdrawn") && js.at(f, "workos_id") == js.of(alice_id) && js.at(f, "why") == js.of(WHY) && notices.status == 200 && !notices.text.contains("move:$w1") && offers.status == 200 && !offers.text.contains(w1) && !told,
+        "${e2e.said(r.body)} ${e2e.said(f)} $notices $offers $told",
+    )
+    let list = moves_admin(api, operator, "GET", "")?
+    let listed: Vec<str> = seq.filter_map(js.items(js.at(list.body, "moves")).filter({ m => js.at(m, "why").is_str() }), { m => js.at(m, "old").as_str().map({ move x => "$x" }) })
+    s.ok("the operators' list gives staff's why with each move they withdrew, and none with any other", list.status == 200 && listed.contains(b1) && listed.contains(w1) && !listed.contains(a2), js.of(listed))
+    // include: b1, listed by the roster, its person not here: listed again
+    let inc = moves_act(api, operator, b1, "include")?
+    let inc_again = moves_act(api, operator, b1, "include")?
+    // w1, dropped by the roster: left withdrawn, the roster's, until a
+    // roster lists it, which offers it to its person (bound: open)
+    mover.push(moves_roster(run, "s5c", [person(alice_id, [a1.clone(), a2.clone()]), person(dave_id, [d1.clone(), d2.clone()]), person(nobody, [b1.clone()])]))?
+    let dropped = moves_act(api, operator, w1, "include")?
+    mover.push(moves_roster(run, "s5d", [person(alice_id, [a1.clone(), a2.clone(), w1.clone()]), person(dave_id, [d1.clone(), d2.clone()]), person(nobody, [b1.clone()])]))?
+    let f_back = moves_state(api, operator, w1)
+    // w2, withdrawn ahead of any roster: forgotten
+    let g = moves_withdraw(api, operator, w2, WHY)?
+    let forgot = moves_act(api, operator, w2, "include")?
+    let forgot_again = moves_act(api, operator, w2, "include")?
+    s.ok(
+        "include takes staff's withdrawal back: listed again (again: nothing more); one the roster dropped stays withdrawn until a roster lists it (then offered); one withdrawn ahead of any roster is forgotten (then 404)",
+        inc.status == 200 && js.at(inc.body, "state") == js.text("listed") && js.at(inc.body, "why").is_null() && inc_again.body == inc.body
+            && dropped.status == 200 && js.at(dropped.body, "state") == js.text("withdrawn") && js.at(dropped.body, "why").is_null() && f_back == "open"
+            && g.status == 200 && forgot.status == 200 && forgot.body.is_null() && (try moves_moved(api, operator, w2)).is_err() && forgot_again.status == 404,
+        "$inc $dropped $f_back $forgot $forgot_again",
+    )
+    // the same from the CLI, with the operator key's file
+    let w3 = moves_old(run, "w3")
+    let out = try moves_cli(s, api, home, key, ["withdraw", w3.clone(), "--why", WHY])
+    let list = try moves_cli(s, api, home, key, ["moves", "--withdrawn"])
+    let back = try moves_cli(s, api, home, key, ["include", w3.clone()])
+    let after = try moves_cli(s, api, home, key, ["moves", "--withdrawn"])
+    s.ok(
+        "`fragment operator withdraw`, `moves --withdrawn` and `include` with the operator key's file: an old id no roster listed is withdrawn with its why, on the list, then forgotten",
+        (out is .Ok(v) && js.at(v, "state") == js.text("withdrawn") && js.at(v, "why") == js.of(WHY)) && moves_olds(list).contains(w3) && (back is .Ok(v) && v.is_null()) && !moves_olds(after).contains(w3) && moves_olds(after).all({ o => o != a2 }),
+        "${e2e.debug(out)} ${e2e.debug(list)} ${e2e.debug(back)}",
+    )
+    // w1 out again, for the cutoff below
+    moves_withdraw(api, operator, w1, WHY)?
+
+    // ---- phase 2: past the cutoff, the unasked are staged and retired
+    // unasked (archived); a late Yes imports the kept stage; 90 days on, expired
+    // carol is on the old platform alone: she signs up only after the cutoff
+    let carol = e2e.key()
+    let c_id = s.workos()?.user(fragment.e2e.api.Api.email_of(carol)).id
+    mover.push(moves_roster(run, "s6", [person(alice_id, [a1.clone(), a2.clone(), w1.clone()]), person(dave_id, [d1.clone(), d2.clone()]), person(c_id, [c1.clone()])]))?
+    // dave is wiped before the cutoff, his move still bound to him (a wipe
+    // is an operator key's that no person holds)
+    let wiped: Option<fragment.e2e.api.Reply> = match s.runs("move", [fragment.e2e.needs.Need.Operator])? {
+        true => {
+            let dave = "${(js.at(moves_moved(api, operator, d1)?, "person").as_str() ?? fail base.oops("dave's move names him"))}"
+            let wiper = s.wiper.clone() ?? fail base.oops("Need::Operator lends an operator key")
+            .Some(fragment.e2e.lanes.billing.wipe_until_done(api, wiper, dave)?.0)
+        }
+        false => .None,
+    }
+    let cutoff = fragment.e2e.MIGRATIONS_CUTOFF_MS
+    let now = js.at(moves_lever(api, js.obj([("op", js.text("clock")), ("offsetMs", js.of(offset.load(.Relaxed)))]))?, "now").as_i64() ?? fail base.oops("the object's now")
+    moves_later_by(offset, api, cutoff - now + 1)?
+    let p2 = (mover.commands()?.filter({ c => seq.has([a2.clone(), c1.clone(), d1.clone()], c.old) }).map({ c => (c.old.clone(), js.of(c)) }))
+    let f_cut = mover.commands()?.any({ c => c.old == w1 })
+    s.ok(
+        "at the cutoff every unasked move is archiving: stop_and_stage of its stage <old>.p2.<attempt>, handing off no secret (no one said Yes); staff's withdrawn, the roster listing it, is passed by",
+        p2.len() == 3 && p2.all({ pair => let (o, c) = pair; js.at(c, "kind") == js.text("stop_and_stage") && js.at(c, "phase") == js.text("p2") && (js.at(c, "stage").as_str() is .Some(p) && p.starts_with("$o.p2.")) && js.at(c, "secrets").is_null() }) && !f_cut && moves_state(api, operator, w1) == "withdrawn",
+        "${e2e.debug(p2)} $f_cut ${moves_state(api, operator, w1)}",
+    )
+    // each archive carries its owner's SimpleX chat
+    mover.simplex(true)
+    mover.run_once()?
+    mover.simplex(false)
+    s.ok(
+        "an archive that carries a SimpleX chat lands for someone wiped since the move bound them: they hold no seat to keep on, so its complete goes on",
+        !(wiped is .Some(w) && !(w.status == 200 && js.at(w.body, "state") == js.text("wiped"))) && js.at(moves_moved(api, operator, d1)?, "staged_ms").as_i64().is_some() && moves_objects(api, "p2/$d1/").len() == 2,
+        "${(wiped.map({ move w => "$w" }) ?? "")} ${e2e.said(moves_moved(api, operator, d1)?)} ${e2e.debug(moves_objects(api, "p2/$d1/"))}",
+    )
+    let retire = mover.commands()?.find({ c => c.old == c1 }).map({ move c => js.of(c) })
+    mover.run_once()?
+    s.ok("staged, then retired as archived: archived", (retire is .Some(c) && js.at(c, "kind") == js.text("retire") && js.at(c, "as") == js.text("archived") && c.get_view("stage").is_none()) && moves_state(api, operator, c1) == "archived" && moves_state(api, operator, a2) == "archived", "${e2e.debug(retire)}")
+    // archived agents are marked moved on the old platform, so the roster
+    // names them no more; carol signs up late, and opens the move
+    let before = js.at(moves_moved(api, operator, c1)?, "person").clone()
+    let r = mover.push(moves_roster(run, "s7", []))?
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(carol))?
+    api.approve(session, carol)?
+    let opened = moves_visit(api, fragment.e2e.api.Api.email_of(carol))?
+    let after = moves_moved(api, operator, c1)?
+    s.ok(
+        "a person whose archived agent the roster no longer names, signing up late, is bound when they open the move; the archive stays archived",
+        before.is_null() && r.status == 200 && opened.status == 200 && js.at(after, "person").is_str() && js.at(after, "state") == js.text("archived"),
+        "${e2e.said(before)} $opened ${e2e.said(after)}",
+    )
+    let (carol_agent_keys, carol_agent) = api.own_agent(carol)?
+    // archived, the stage is no one's to read until its person says Yes
+    let unread = api.signed(carol_agent_keys, "GET", "/api/migrations/stages/$c1.p2.${e2e.said(js.at(moves_moved(api, operator, c1)?, "attempt"))}/zip", .None)?
+    s.ok("an archived stage is read by no one, its person's own agent included, until their Yes binds it (403)", unread.status == 403, unread)
+    let (_, a2_agent) = api.own_agent(alice)?
+    for (o, who, agent) in [(c1.clone(), "a late sign-up", carol_agent), (a2.clone(), "someone who never answered", a2_agent)] {
+        let late = moves_answer(api, o, "yes", .Some(agent.clone()))?
+        let late_move = moves_moved(api, operator, o)?
+        s.ok(
+            "$who's late Yes imports the kept phase 2 stage: importing, its phase 2 stage, into the agent they name",
+            js.at(late.body, "state") == js.text("importing") && js.at(late_move, "state") == js.text("importing") && js.at(late_move, "phase") == js.text("p2") && js.at(late_move, "agent") == js.of(agent),
+            late_move,
+        )
+    }
+    // the late sign-up's import, to its end: on staff's word, the old agent
+    // retired as migrated, marked again from archived (what finite.computer
+    // redirects by)
+    let late_stage = "$c1.p2.${e2e.said(js.at(moves_moved(api, operator, c1)?, "attempt"))}"
+    let opened = api.signed(carol_agent_keys, "POST", moves_at_2(late_stage, "open"), .None)?
+    let zip = api.signed(carol_agent_keys, "GET", moves_at_2(late_stage, "zip"), .None)?
+    let done = api.signed(carol_agent_keys, "POST", moves_at_2(late_stage, "done"), .Some(js.obj([("ok", js.yes(true))])))?
+    let asked = mover.commands()?.any({ c => c.old == c1 })
+    let r = moves_act(api, operator, c1, "retire")?
+    let retire = mover.commands()?.find({ c => c.old == c1 }).map({ move c => js.of(c) })
+    mover.run_once()?
+    let late_kept = moves_objects(api, "p2/$c1/")
+    s.ok(
+        "the late sign-up reads the kept stage and says it is done; on staff's retire, the old agent is retired as migrated, the move done (moved), its stage kept to its expiry",
+        opened.status == 200 && js.at(js.at(opened.body, "manifest"), "phase") == js.text("p2") && zip.status == 200 && zip.bytes == mover.zip_bytes() && js.at(done.body, "state") == js.text("retiring") && !asked && r.status == 200 && (retire is .Some(c) && js.at(c, "kind") == js.text("retire") && js.at(c, "as") == js.text("migrated")) && moves_state(api, operator, c1) == "moved" && late_kept.len() == 2,
+        "${opened.status} ${e2e.said(done.body)} $asked ${e2e.debug(retire)} ${moves_state(api, operator, c1)} ${e2e.debug(late_kept)}",
+    )
+    let kept = moves_objects(api, "p2/$d1/")
+    moves_later_by(offset, api, 90 * DAY_MS)?
+    let e = moves_moved(api, operator, d1)?
+    let gone = moves_deleted(api, s, "p2/$d1/") && moves_deleted(api, s, "p2/$c1/")
+    s.ok(
+        "90 days past the cutoff an unclaimed archive expires, and every kept phase 2 stage is deleted from the bucket, the imported one's too",
+        kept.len() == 2 && js.at(e, "state") == js.text("expired") && moves_state(api, operator, c1) == "moved" && gone,
+        "${e2e.debug(kept)} ${e2e.said(js.at(e, "state"))}",
+    )
+    moves_lever(api, js.obj([("op", js.text("clock")), ("offsetMs", js.of(0i64))]))?
+    offset.store(0, .Relaxed)
+    offer(mut s, api, mover, run, { ms => (try moves_later_by(offset, api, ms)) }, { o => moves_state(api, operator, o) })?
+}
+
+priv fn offer_offers(api: fragment.e2e.api.Api, who: fragment.nip98.Keys) -> Vec<std.json.Value> needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(who, "GET", "/api/notices", .None)?
+    if !(r.status == 200) { fail base.oops("notices: $r") }
+    (js.items(js.at(r.body, "notices"))).filter({ n => js.at(n, "kind") == js.text("move_offer") })
+}
+
+priv fn offer_ids(n: [std.json.Value]) -> Vec<str> {
+    seq.map(n, { n => js.at(n, "id").as_str() ?? "" })
+}
+
+// another's answers: none of theirs
+priv fn offer_at(o: str, verb: str) -> str {
+    "/api/migrations/offers/$o/$verb"
+}
+
+/// F4: the offer, told as a notice that must be answered (`GET
+/// /api/notices`), its person bound by their first read, and their own
+/// answers through their routes: valid, invalid (another's, an agent's),
+/// replay, and the watch told of each change, the alarm's too.
+priv fn offer(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, mover: fragment.fakes.mover.Mover, run: str, later_by: |i64| -> Result<(), base.Oops>, state: |str| -> str) needs { e2e.All } fails { base.Oops } {
+    let erin = api.person()?
+    let erin_id = s.workos()?.user(fragment.e2e.api.Api.email_of(erin)).id
+    let (f1, f2) = ("$run-f1", "$run-f2")
+    let pictured = agent(f1)
+    pictured.picture_url = .Some("${api.base}/__shell/agent.png")
+    let roster = fragment.proto.migrations.Roster { snapshot: "$run-s8", observed_ms: 1_800_000_000_000, people: [fragment.proto.migrations.RosterPerson { workos_id: erin_id, email: "$run-erin@old.test", agents: [pictured, agent(f2)] }] }
+    if !(mover.push(roster)?.status == 200) { fail base.oops("erin's roster") }
+    let unbound = (state(f1), state(f2))
+    let first = offer_offers(api, erin)?
+    let o = (first.get_view(0) ?? std.json.Value.Null)
+    let labels: Vec<str> = (js.array(js.at(o, "actions")).map({ move a => seq.filter_map(a, { x => js.at(x, "label").as_str() }) }) ?? std.Default.default())
+    s.ok(
+        "a person's first notices read binds them by their WorkOS user: each old agent of theirs is offered, oldest first, a notice that must be answered in the server's words, as its upgrade: Upgrade opening /move, Not now and Never their own routes",
+        unbound == ("listed", "listed")
+            && offer_ids(first) == ["move:$f1", "move:$f2"]
+            && state(f1) == "open"
+            && js.at(o, "mustAnswer") == js.yes(true)
+            && js.at(o, "title") == js.text("Old $f1's upgrade is ready")
+            && js.at(o, "text") == js.of(OFFER_TEXT)
+            && labels == ["Upgrade Old $f1", "Not now", "Never"]
+            && (js.at(js.nth(js.at(o, "actions"), 0), "open").as_str() is .Some(u) && u.ends_with("/move"))
+            && js.at(js.nth(js.at(o, "actions"), 1), "post") == js.text("/api/migrations/offers/$f1/later")
+            && js.at(o, "image") == js.text("/api/migrations/offers/$f1/picture")
+            && first[1].get_view("image").is_none(),
+        js.list([js.list([js.of(unbound.0), js.of(unbound.1)]), js.of(first)]),
+    )
+
+    // its picture, read for them alone
+    let pic = api.signed(erin, "GET", "/api/migrations/offers/$f1/picture", .None)?
+    let shell_png = api.unsigned("GET", "/__shell/agent.png", .None)?
+    let stranger = api.person()?
+    let (none, theirs) = (api.signed(erin, "GET", "/api/migrations/offers/$f2/picture", .None)?, api.signed(stranger, "GET", "/api/migrations/offers/$f1/picture", .None)?)
+    s.ok(
+        "its picture is read for its person (the roster's, as an image), kept by no cache (its URL is the same for whoever signs in next); one with none, or another person's, is none (404)",
+        pic.status == 200 && pic.header("content-type") == "image/png" && pic.header("cache-control") == "no-store" && !pic.bytes.is_empty() && pic.bytes == shell_png.bytes && none.status == 404 && theirs.status == 404,
+        "${pic.status} ${pic.header("content-type")} ${base.quoted(pic.header("cache-control"))} ${none.status} ${theirs.status}",
+    )
+
+    let (_, stranger_agent) = api.own_agent(stranger)?
+    let (erin_agent_keys, erin_agent) = api.own_agent(erin)?
+    let refused = (
+        api.signed(stranger, "POST", offer_at(f2, "later"), .None)?.status,
+        api.signed(erin_agent_keys, "POST", offer_at(f2, "later"), .None)?.status,
+        api.unsigned("POST", offer_at(f2, "later"), .None)?.status,
+        api.signed(erin, "POST", offer_at(f2, "maybe"), .None)?.status,
+    )
+    s.ok(
+        "an offer is its person's alone to answer: another person's answer is none (404), an agent's is refused (403), no one's is 401, and an answer that is none is no route (404); nothing changes",
+        refused == (404, 403, 401, 404) && state(f2) == "open" && offer_offers(api, stranger)?.is_empty(),
+        e2e.debug(refused),
+    )
+
+    // Not now: gone, told, back a day later (the alarm's change told too)
+    let url = "${api.base}/api/fragments/watch"
+    let tab = fragment.e2e.lanes.shell.watching(try fragment.e2e.lanes.shell.connected(api, url, .Some(erin.clone()), .None, .None))
+    defer tab.free()
+    let later = api.signed(erin, "POST", offer_at(f2, "later"), .None)?
+    let told_later = fragment.e2e.lanes.shell.told(mut tab)
+    let replay = api.signed(erin, "POST", offer_at(f2, "later"), .None)?
+    let waiting = offer_ids(offer_offers(api, erin)?)
+    later_by(DAY_MS)?
+    let told_back = fragment.e2e.lanes.shell.told(mut tab)
+    let back = offer_ids(offer_offers(api, erin)?)
+    s.ok(
+        "Not now: the offer goes, the person's pages are told, the same again changes nothing; a day later it is asked again, and they are told",
+        later.status == 200 && js.of(later.body) == js.obj([("state", js.text("later"))]) && js.of(told_later) == js.obj([("type", js.text("changed"))]) && replay.status == 200 && js.at(replay.body, "state") == js.text("later")
+            && waiting == ["move:$f1"] && js.of(told_back) == js.obj([("type", js.text("changed"))]) && back.contains("move:$f2"),
+        js.list([js.of(later.body), js.of(told_later), js.of(waiting), js.of(told_back), js.of(back)]),
+    )
+
+    // a roster after names a new old agent of theirs: offered at once, and told
+    let f3 = "$run-f3"
+    let more = roster.clone()
+    more.snapshot = "$run-s9"
+    more.people[0].agents.push(agent(f3))
+    let pushed = mover.push(more)?
+    let told_new = fragment.e2e.lanes.shell.told(mut tab)
+    let with_new = offer_ids(offer_offers(api, erin)?)
+    s.ok(
+        "a roster after, naming a new old agent of a person bound already, offers it at once, and their pages are told",
+        pushed.status == 200 && js.at(pushed.body, "bound") == js.of(1i64) && js.of(told_new) == js.obj([("type", js.text("changed"))]) && with_new.contains("move:$f3"),
+        js.list([js.of(pushed.body), js.of(told_new), js.of(with_new)]),
+    )
+
+    // Never, then Ask again
+    let never = api.signed(erin, "POST", offer_at(f2, "never"), .None)?
+    let gone = offer_ids(offer_offers(api, erin)?)
+    let again = api.signed(erin, "POST", offer_at(f2, "ask-again"), .None)?
+    let asked_again = offer_ids(offer_offers(api, erin)?)
+    let open_again = api.signed(erin, "POST", offer_at(f2, "ask-again"), .None)?
+    let too_late = api.signed(erin, "POST", offer_at(f1, "ask-again"), .None)?
+    s.ok(
+        "Never: asked no more, until Ask again, which offers it at once; Ask again of an offer open already changes nothing",
+        js.at(never.body, "state") == js.text("never") && gone == ["move:$f1", "move:$f3"] && js.at(again.body, "state") == js.text("open") && asked_again.contains("move:$f2") && open_again.status == 200 && too_late.status == 200,
+        js.list([js.of(never.body), js.of(gone), js.of(again.body), js.of(asked_again)]),
+    )
+
+    // Yes: an agent of the person's own
+    let theirs = api.signed(erin, "POST", offer_at(f1, "yes"), .Some(js.obj([("agent", js.of(stranger_agent))])))?
+    let bad = api.signed(erin, "POST", offer_at(f1, "yes"), .Some(js.obj([("agent", js.of(7i64))])))?
+    let yes = api.signed(erin, "POST", offer_at(f1, "yes"), .Some(js.obj([("agent", js.of(erin_agent))])))?
+    let yes_again = api.signed(erin, "POST", offer_at(f1, "yes"), .Some(js.obj([("agent", js.of(erin_agent))])))?
+    let left = offer_ids(offer_offers(api, erin)?)
+    let cmd = mover.commands()?.find({ c => c.old == f1 })
+    let later_now = api.signed(erin, "POST", offer_at(f1, "later"), .None)?
+    s.ok(
+        "Yes with another person's agent is refused (403), a body that is none (400); with their own, the old agent is told to stop and its offer goes; Yes again changes nothing, and Not now after it is refused in the server's words (409)",
+        theirs.status == 403 && bad.status == 400 && js.at(yes.body, "state") == js.text("asked") && yes_again.status == 200 && left == ["move:$f3", "move:$f2"] && (cmd is .Some(c) && c.stage == .Some("$f1.p1.1")) && later_now.status == 409 && !later_now.message().is_empty(),
+        js.list([js.of(theirs.status), js.of(bad.status), js.of(yes.body), js.of(left), js.of(later_now.body)]),
+    )
+    tab.close()
+    // the object's clock back as it was, for the sections after
+    later_by(-DAY_MS)?
+
+}
+
+priv const WAKE: u64 = os.secs(90)
+
+priv const NSEC: str = "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5"
+
+priv fn move_import_seat(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/seat", .None)).map({ move r => js.at(r.body, "seat").clone() }).ok() ?? std.json.Value.Null)
+}
+
+priv fn move_import_offered(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, old: str) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/migrations/offers", .None)).ok().and_then({ move r => js.array(js.at(r.body, "offers")).and_then({ move l => l.find({ o => js.at(o, "old") == js.of(old) }) }) }) ?? std.json.Value.Null)
+}
+
+priv fn move_import_item(kind: fragment.proto.migrations.SecretKind, value: str) -> fragment.proto.migrations.HandoffItem {
+    fragment.proto.migrations.HandoffItem { kind, value: value.clone() }
+}
+
+priv fn move_import_vault(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "GET", "/api/vault", .None)?.body
+}
+
+priv fn move_import_entry(v: std.json.Value, name: str) -> std.json.Value {
+    (js.array(js.at(v, "secrets")).and_then({ move l => l.find({ e => js.at(e, "name") == js.of(name) }) }) ?? std.json.Value.Null)
+}
+
+priv fn move_import_name_of(agent_name: str, kind: fragment.proto.migrations.SecretKind) -> str {
+    (fragment.core.migrations.vault_secret(kind, agent_name, NSEC).map({ move pair => let (n, _) = pair; n }) ?? std.Default.default())
+}
+
+priv fn move_import_routines(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, agent_name: str, stage: str) -> Vec<std.json.Value> needs { e2e.All } {
+    (fragment.e2e.lanes.jobs.records(api, owner, agent_name, "tasks").filter({ r => js.at(js.at(r, "body"), "kind") == js.text("routine") && (js.at(js.at(r, "body"), "text").as_str() is .Some(t) && t.contains(stage)) }))
+}
+
+priv fn move_import_routine(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, agent_name: str, stage: str) -> Option<std.json.Value> needs { e2e.All } {
+    seq.first(move_import_routines(api, owner, agent_name, stage))
+}
+
+// the agent reads its stage through its computer's egress, signed as itself
+priv fn move_import_say(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat_name: str, n: u32, text: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "POST", "/api/f/$chat_name/channels/chat", .Some(js.obj([("id", js.of("mv$n")), ("body", js.obj([("text", js.of(text))]))])))?
+}
+
+priv fn move_import_fetched(agent_name: str, chat_name: str, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, identity: str, s: fragment.e2e.Suite, n: u32, text: str) -> str needs { e2e.All } fails { base.Oops } {
+    let r = move_import_say(api, owner, chat_name, n, text)?
+    let turn = fragment.e2e.lanes.computers.turn_of(agent_name, chat_name, "chat", (js.at(js.at(r.body, "record"), "seq").as_i64() ?? 0))
+    s.eventually(WAKE, { => move_import_reply(api, owner, chat_name, identity, turn).is_some() })
+    (move_import_reply(api, owner, chat_name, identity, turn).and_then({ move r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) }) ?? std.Default.default())
+}
+
+priv fn move_import_reply(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat_name: str, identity: str, turn: str) -> Option<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "chat"), identity).find({ r => js.at(js.at(r, "body"), "turn") == js.of(turn) })
+}
+
+// then nothing reads it for an hour (its agent replied before its copy
+// ended, or the copy stopped): its routine again, with no one's nudge;
+// the object's clock put back after
+priv fn move_import_clock(api: fragment.e2e.api.Api, offset: i64) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/migrations", .Some(js.obj([("op", js.text("clock")), ("offsetMs", js.of(offset))])))?
+}
+
+priv fn move_import_act(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, old: str, op: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(operator, "POST", "/api/admin/migrations/$old", .Some(js.obj([("op", js.of(op))])))?
+}
+
+priv fn move_import_routine_for(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, agent_name: str, st: str) -> Option<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.jobs.records(api, owner, agent_name, "tasks")
+        .find({ r => js.at(js.at(r, "body"), "kind") == js.text("routine") && (js.at(js.at(r, "body"), "text").as_str() is .Some(t) && t.contains(st)) })
+}
+
+/// The move into a real agent on a computer (the stub image): its routine
+/// lands on the agent fragment's own `tasks`, naming its stage, and the
+/// agent reads its stage through its computer's egress, signed as itself,
+/// then says it is done. What the importer then does with the bytes is
+/// the importer's (F8, F9).
+pub fn move_import(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("move-import", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Deployment, fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Computers, fragment.e2e.needs.Need.Move]) {
+        return
+    }
+    let mover = fragment.fakes.mover.Mover.new(api.base, s.mover.clone())
+    defer mover.free()
+    let old = "${s.name("mi")}-o1"
+    let owner = api.person()?
+    let workos_id = s.workos()?.user(fragment.e2e.api.Api.email_of(owner)).id
+    // a computer, its agent fragment, and a chat the agent is in (as the computers lane makes them)
+    let r = api.signed(owner, "POST", "/api/computers", .Some(js.obj([])))?
+    let id = "${(js.at(r.body, "computer").as_str() ?? "")}"
+    let agent_name = s.named(api, owner, "kestrel")?
+    let agent = s.create(api, owner, agent_name)?
+    s.commit(agent, [("fragment.json", .Some(fragment.e2e.lanes.computers.AGENT_JSON.to_vec()))])?
+    s.deploy(agent)?
+    fragment.e2e.lanes.computers.members_only(api, owner, agent_name)?
+    let r = api.signed(owner, "PUT", "/api/computers/$id/agents/$agent_name", .Some(js.obj([])))?
+    let identity = "${(js.at(js.nth(js.at(r.body, "agents"), 0), "identity").as_str() ?? "")}"
+    if !(r.status == 200 && !identity.is_empty()) { fail base.oops("the agent assigned: $r") }
+    let chat_name = s.named(api, owner, "chat")?
+    let chat = s.create(api, owner, chat_name)?
+    s.commit(chat, [("fragment.json", .Some(fragment.e2e.lanes.computers.CHAT_JSON.to_vec()))])?
+    s.deploy(chat)?
+    let r = api.signed(owner, "PUT", "/api/f/$chat_name/members/$identity", .Some(js.obj([("role", js.text("editor"))])))?
+    if !(r.status == 200) { fail base.oops("the agent joins its chat: $r") }
+    let woke = s.eventually(WAKE, { => fragment.e2e.lanes.computers.phase(api, owner, id) == "awake" })
+    if !(woke) { fail base.oops("the computer wakes: ${fragment.e2e.lanes.computers.phase(api, owner, id)}") }
+
+    // the move: Yes with this agent, staged
+    // an old agent with all three secrets, though its roster says none: Yes hands each to its owner's Vault
+    let people: Vec<fragment.proto.migrations.RosterPerson> = [person(workos_id, [old.clone()])]
+    let r = mover.push(fragment.proto.migrations.Roster { snapshot: "$old-s1", observed_ms: 1_800_000_000_000, people })?
+    if !(r.status == 200) { fail base.oops("the roster: ${r.status} ${e2e.said(r.body)}") }
+    let visit = api.unsigned("POST", "/api/test/migrations", .Some(js.obj([("op", js.text("visit")), ("who", js.of(fragment.e2e.api.Api.email_of(owner)))])))?
+    if !(visit.status == 200 && js.at(visit.body, "bound") == js.of(1i64)) { fail base.oops("its owner opens the move, and is bound: $visit") }
+    let comped = move_import_seat(api, owner)
+    // its Yes names a chat of its owner's the agent is not in (FIN-702):
+    // kept with the move until its routine, which finds it holds no import
+    let apart = s.named(api, owner, "apart")?
+    let made = s.create(api, owner, apart)?
+    s.commit(made, [("fragment.json", .Some(fragment.e2e.lanes.computers.CHAT_JSON.to_vec()))])?
+    let yes = api.unsigned("POST", "/api/test/migrations", .Some(js.obj([
+        ("op", js.text("answer")),
+        ("old", js.of(old)),
+        ("answer", js.text("yes")),
+        ("agent", js.of(identity)),
+        ("chat", js.of(apart)),
+    ])))?
+    if !(yes.status == 200) { fail base.oops("Yes: $yes") }
+    let kept = move_import_offered(api, owner, old)
+    s.ok("its Yes's chat is kept with the move (the offer's chat)", js.at(kept, "chat") == js.of(apart), kept)
+    let tag = "${e2e.key().pubkey_hex()[..16]}"
+    let (token, key) = ("123456:tg-sentinel-$tag", "sk-or-v1-sentinel-$tag")
+    let all: Vec<fragment.proto.migrations.HandoffItem> = [move_import_item(fragment.proto.migrations.SecretKind.TelegramBotToken, token), move_import_item(fragment.proto.migrations.SecretKind.OpenrouterKey, key), move_import_item(fragment.proto.migrations.SecretKind.NostrNsec, NSEC)]
+    let cmd = mover.commands()?.find({ c => c.old == old }) ?? fail base.oops("its stop_and_stage")
+    let stopped = mover.report(cmd, fragment.fakes.mover.event("stopped"))?
+    if !(stopped.status == 200) { fail base.oops("stopped: ${stopped.status} ${e2e.said(stopped.body)}") }
+    let (tg_name, or_name, ns_name) = (move_import_name_of(agent_name, fragment.proto.migrations.SecretKind.TelegramBotToken), move_import_name_of(agent_name, fragment.proto.migrations.SecretKind.OpenrouterKey), move_import_name_of(agent_name, fragment.proto.migrations.SecretKind.NostrNsec))
+    let mine = js.list([js.of(agent_name)])
+
+    // a hand-off cut short after its first secret: that one is in the Vault
+    let first = mover.hand_off(old, cmd.id, [move_import_item(fragment.proto.migrations.SecretKind.TelegramBotToken, token)])?
+    let v = move_import_vault(api, owner)?
+    let tg = move_import_entry(v, tg_name)
+    s.ok(
+        "Yes hands the old agent's Telegram token to its person's Vault once it is stopped: toward api.telegram.org, bound to the new agent alone, its value listed nowhere",
+        cmd.secrets == fragment.proto.migrations.SecretKind.ALL && first.status == 200 && js.of(first.body) == js.obj([("handed", js.list([js.text("telegram_bot_token")]))]) && js.at(tg, "hosts") == js.list([js.text("api.telegram.org")]) && js.at(tg, "agents") == js.of(mine) && !e2e.said(v).contains(token),
+        "${first.status} ${e2e.said(first.body)} | ${e2e.said(v)}",
+    )
+    // its person removes it, and keeps a secret of another agent's under the
+    // name OpenRouter's would take; then the mover tries the whole hand-off again
+    let removed = api.signed(owner, "DELETE", "/api/vault/$tg_name", .None)?
+    let theirs = api.signed(owner, "PUT", "/api/vault/$or_name", .Some(js.obj([
+        ("value", js.text("their-own-key")),
+        ("hosts", js.list([js.text("example.com")])),
+        ("agents", js.list([js.text("other--x7k2")])),
+    ])))?
+    if !(removed.status == 200 && theirs.status == 200) { fail base.oops("the owner's own edits: $removed $theirs") }
+    let again = mover.hand_off(old, cmd.id, all.clone())?
+    let v = move_import_vault(api, owner)?
+    let (ns, or) = (move_import_entry(v, ns_name), move_import_entry(v, or_name))
+    s.ok(
+        "tried again whole, it puts what it had not (the Nostr key, to sign with toward finite.site), never puts back the token its person removed, and never takes the name of another agent's secret (OpenRouter's left out, theirs untouched)",
+        again.status == 200
+            && js.of(again.body) == js.obj([("handed", js.list([js.text("telegram_bot_token"), js.text("nostr_nsec")]))])
+            && move_import_entry(v, tg_name).is_null()
+            && js.at(ns, "hosts") == js.list([js.of(fragment.core.migrations.NOSTR_KEY_HOST)]) && js.at(ns, "place") == js.obj([("sign", js.text("nip98"))]) && js.at(ns, "agents") == js.of(mine)
+            && js.at(or, "agents") == js.list([js.text("other--x7k2")]) && js.at(or, "hosts") == js.list([js.text("example.com")])
+            && ![token.clone(), key.clone(), NSEC].any({ x => e2e.said(v).contains(x) }),
+        "${again.status} ${e2e.said(again.body)} | ${e2e.said(v)}",
+    )
+    let replay = mover.hand_off(old, cmd.id, all.clone())?
+    let after = move_import_vault(api, owner)?
+    s.ok("the same hand-off again answers the same and changes nothing", replay.status == 200 && replay.body == again.body && after == v, "${replay.status} ${e2e.said(replay.body)}")
+    // its stage carries its owner's SimpleX chat
+    mover.simplex(true)
+    mover.run_once()?
+    mover.simplex(false)
+    let on = s.eventually(fragment.e2e.lanes.billing.PUSHED, { => js.at(move_import_seat(api, owner), "kind") == js.text("seat_always_on") })
+    s.ok(
+        "its stage carries its SimpleX chat: its owner's comped `seat`, which sleeps, is made always-on as it completes, which SimpleX needs",
+        js.at(comped, "kind") == js.text("seat") && js.at(comped, "comped") == js.yes(true) && on && js.at(move_import_seat(api, owner), "comped") == js.yes(true),
+        js.list([js.of(comped), js.of(move_import_seat(api, owner))]),
+    )
+    let late = mover.hand_off(old, cmd.id, all)?
+    s.ok("once its stage is staged, its command is done: a hand-off is stale (409)", late.status == 409, "${late.status} ${e2e.said(late.body)}")
+    let logged = fragment.e2e.lanes.vault.logs(s)
+    s.ok("no value handed off is in any node's log", ![token.clone(), key.clone(), NSEC].any({ v => logged.contains(v) }), "a value was logged")
+    let stage = "$old.p1.1"
+    let agent_npub = "${(js.at(agent, "npub").as_str() ?? "")}"
+    let landed = s.eventually(os.secs(30), { => move_import_routine(api, owner, agent_name, stage).is_some() })
+    let r = (move_import_routine(api, owner, agent_name, stage) ?? std.json.Value.Null)
+    let since = move_import_offered(api, owner, old)
+    s.ok(
+        "staged: the import's routine lands on the agent's own tasks, as the agent fragment itself, naming its stage and the skill, and no chat: the one its Yes named holds no import (the agent is not in it), so it runs at home, and the move names none since",
+        landed && js.at(r, "principal") == js.of(agent_npub) && js.at(js.at(r, "body"), "chat").is_null() && (js.at(js.at(r, "body"), "text").as_str() is .Some(t) && t.contains("import-agent-home")) && js.at(since, "chat").is_null(),
+        js.obj([("routine", js.of(r)), ("offer", js.of(since))]),
+    )
+
+    let stage_at = "http://api.fragment.internal/api/migrations/stages/$stage"
+    let opened = move_import_fetched(agent_name, chat_name, api, owner, identity, s, 1, "fetch $stage_at/open with $agent_name in x-fragment-agent posting {}")?
+    let zip = move_import_fetched(agent_name, chat_name, api, owner, identity, s, 2, "fetch $stage_at/zip with $agent_name in x-fragment-agent")?
+    s.ok("the agent opens its stage and reads its zip through its own egress (NIP-98 as itself)", opened.starts_with("fetched 200:") && opened.contains(fragment.proto.migrations.STAGE_FORMAT) && zip.starts_with("fetched 200:"), "$opened | ${seq.text(seq.first_of(seq.chars(zip), 40))}")
+    // FIN-868: its read is its import's word, so its egress holds its
+    // computer awake while it runs (a copy left running after its turn
+    // ended is held so; the turn's own close holds it here too, so the log
+    // line is what shows the read's hold)
+    let held = "{\"computer\":\"$id\",\"import\":\"held\"}"
+    let logged = s.eventually(os.secs(20), { => fragment.e2e.lanes.vault.logs(s).contains(held) })
+    s.ok("its read of its stage holds its computer awake while it runs, through its own egress", logged && !fragment.e2e.lanes.vault.logs(s).contains(r#""import":"hold failed""#), held)
+    let quiet = move_import_clock(api, HOUR_MS)?
+    let again = s.eventually(os.secs(30), { => move_import_routines(api, owner, agent_name, stage).len() == 2 })
+    let both = move_import_routines(api, owner, agent_name, stage)
+    let back = move_import_clock(api, 0)?
+    s.ok(
+        "an import whose stage nothing reads for an hour gets its routine again, under a key of its own, still importing",
+        quiet.status == 200 && back.status == 200 && again && both.all({ r => js.at(r, "principal") == js.of(agent_npub) && js.at(js.at(r, "body"), "text") == js.at(js.at(both[0], "body"), "text") }) && js.at(both[0], "seq") != js.at(both[1], "seq"),
+        js.obj([("routines", js.of(both))]),
+    )
+
+    // the old agent's Nostr key, handed off, signs its sites' calls at finite.site (the agent brings them over itself)
+    let site = fragment.core.migrations.NOSTR_KEY_HOST
+    let tag = fragment.core.swap.TagKey.derive(s.host_secret).tag(id, agent_name, ns_name)
+    let signer = fragment.core.swap.Placeholder.new(fragment.proto.computer.ProviderKind.Own, ns_name, tag).text()
+    let given = move_import_fetched(agent_name, chat_name, api, owner, identity, s, 5, "credentials")?
+    let before = s.upstream()?.seen().len()
+    let listed = move_import_fetched(agent_name, chat_name, api, owner, identity, s, 6, "fetch https://$site/api/v1/sites with $signer")?
+    let seen = (e2e.reach(s.upstream()?.seen(), before, .None).and_then({ move l => seq.last(l) }) ?? std.json.Value.Null)
+    let now = e2e.seconds(e2e.wall()).to_i64()
+    let given_ = fragment.core.npub.secret_hex(NSEC) ?? fail base.oops("NIP-19's example key")
+    let old_key = fragment.nip98.Keys.from_secret_hex(given_) ?? fail base.oops("a key")
+    let header = "${(js.at(js.at(seen, "auth"), "authorization").as_str() ?? "")}"
+    let by = try fragment.nip98.verify(.Some(header.clone()), "GET", "https://$site/api/v1/sites", b"", now, 120)
+    s.ok(
+        "the new agent's view lists the handed-off Nostr key as its own placeholder, and its egress catches finite.site: a call there reaches it signed (NIP-98) by the old agent's key, never the key",
+        given.contains(signer) && listed.starts_with("fetched 200") && js.at(seen, "host") == js.of(site) && by == .Ok(old_key.pubkey_hex()) && !listed.contains(old_key.secret_hex()) && !header.contains(old_key.secret_hex()),
+        js.obj([
+            ("given", js.of(given)),
+            ("said", js.of(listed)),
+            ("seen", js.of(seen)),
+            ("signer", js.of(match by { .Ok(key) => "Ok(${e2e.debug(key)})", .Err(e) => "Err($e)" })),
+        ]),
+    )
+    // a git remote's own basic auth, as finite.site mints it, carries no placeholder: the Vault signs nothing over it
+    let minted = "fs-minted-$tag"
+    let before = s.upstream()?.seen().len()
+    let cloned = move_import_fetched(agent_name, chat_name, api, owner, identity, s, 7, "fetch https://$site/a/b.git/info/refs?service=git-upload-pack with $minted as basic git")?
+    let seen = (e2e.reach(s.upstream()?.seen(), before, .None).and_then({ move l => seq.last(l) }) ?? std.json.Value.Null)
+    let basic = "Basic ${base64.encode("git:$minted")}"
+    s.ok(
+        "a request to finite.site that carries no placeholder (a git clone's minted basic auth) goes on untouched: its own Authorization, no signature",
+        cloned.starts_with("fetched 200") && js.at(seen, "host") == js.of(site) && js.at(js.at(seen, "auth"), "authorization") == js.of(basic) && js.at(seen, "target") == js.text("/a/b.git/info/refs?service=git-upload-pack"),
+        js.obj([("said", js.of(cloned)), ("seen", js.of(seen))]),
+    )
+    let done = move_import_fetched(agent_name, chat_name, api, owner, identity, s, 3, "fetch $stage_at/done with $agent_name in x-fragment-agent posting {\"ok\":true}")?
+    let after = move_import_fetched(agent_name, chat_name, api, owner, identity, s, 4, "fetch $stage_at/zip with $agent_name in x-fragment-agent")?
+    s.ok("it says it is done: the move waits for staff's retire, and its stage's routes refuse at once", done.starts_with("fetched 200:") && done.contains("retiring") && after.starts_with("fetched 409:"), "$done | $after")
+    mover.run_once()?
+
+    // FIN-1136: staff's retry of a finished upgrade (retiring, no command)
+    // sends the repair routine text telling the agent to re-read
+    // import-agent-home and run fragment session import first, and keeps
+    // doing so if that repair fails and is retried again; after done ok and
+    // restart-old + a fresh Yes, the routine returns to the normal text.
+    let op_session = api.sign_in("operator@e2e.test")?
+    let _ = (try api.approve(op_session, s.operator))
+    let operator = s.operator.clone()
+
+    // 1. retry from retiring -> repair routine
+    let r2 = move_import_act(api, operator, old, "retry")?
+    if !(r2.status == 200 && js.at(r2.body, "attempt") == js.of(2i64)) { fail base.oops("retry from retiring: $r2") }
+    mover.run_once()?
+    let stage2 = "$old.p1.2"
+    let landed2 = s.eventually(os.secs(30), { => move_import_routine_for(api, owner, agent_name, stage2).is_some() })
+    let text2 = (move_import_routine_for(api, owner, agent_name, stage2).and_then({ move r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) }) ?? std.Default.default())
+    s.ok(
+        "staff retry of a finished upgrade sends the repair routine telling the agent to re-read import-agent-home and run fragment session import",
+        landed2 && text2 == fragment.core.migrations.repair_routine_text(stage2),
+        js.obj([("landed", js.of(landed2)), ("text", js.of(text2))]),
+    )
+
+    // 2. repair fails (held) -> staff retry again -> still repair routine
+    let base2 = "http://api.fragment.internal/api/migrations/stages/$stage2"
+    let fail2 = move_import_fetched(agent_name, chat_name, api, owner, identity, s, 8, "fetch $base2/done with $agent_name in x-fragment-agent posting {\"ok\":false,\"why\":\"chat files: not counted\"}")?
+    if !(fail2.starts_with("fetched 200:") && fail2.contains("held")) { fail base.oops("repair fail -> held: $fail2") }
+    let r3 = move_import_act(api, operator, old, "retry")?
+    if !(r3.status == 200 && js.at(r3.body, "attempt") == js.of(3i64)) { fail base.oops("retry held repair: $r3") }
+    mover.run_once()?
+    let stage3 = "$old.p1.3"
+    let landed3 = s.eventually(os.secs(30), { => move_import_routine_for(api, owner, agent_name, stage3).is_some() })
+    let text3 = (move_import_routine_for(api, owner, agent_name, stage3).and_then({ move r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) }) ?? std.Default.default())
+    s.ok(
+        "retrying a held repair still sends the repair routine text",
+        landed3 && text3 == fragment.core.migrations.repair_routine_text(stage3),
+        js.obj([("landed", js.of(landed3)), ("text", js.of(text3))]),
+    )
+
+    // 3. repair succeeds (retiring), then restart-old + fresh Yes -> normal routine text again
+    let base3 = "http://api.fragment.internal/api/migrations/stages/$stage3"
+    let ok3 = move_import_fetched(agent_name, chat_name, api, owner, identity, s, 9, "fetch $base3/done with $agent_name in x-fragment-agent posting {\"ok\":true}")?
+    if !(ok3.starts_with("fetched 200:") && ok3.contains("retiring")) { fail base.oops("repair ok -> retiring: $ok3") }
+    let restarted = move_import_act(api, operator, old, "restart-old")?
+    if !(restarted.status == 200 && js.at(restarted.body, "state") == js.text("open")) { fail base.oops("restart-old: $restarted") }
+    mover.run_once()?
+    let yes4 = api.unsigned("POST", "/api/test/migrations", .Some(js.obj([("op", js.text("answer")), ("old", js.of(old)), ("answer", js.text("yes")), ("agent", js.of(identity))])))?
+    if !(yes4.status == 200 && js.at(yes4.body, "attempt") == js.of(4i64)) { fail base.oops("fresh yes after restart-old: $yes4") }
+    mover.run_once()?
+    let stage4 = "$old.p1.4"
+    let landed4 = s.eventually(os.secs(30), { => move_import_routine_for(api, owner, agent_name, stage4).is_some() })
+    let text4 = (move_import_routine_for(api, owner, agent_name, stage4).and_then({ move r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) }) ?? std.Default.default())
+    s.ok(
+        "after restart-old and a fresh Yes, the routine returns to the normal import text",
+        landed4 && text4 == fragment.core.migrations.routine_text(stage4),
+        js.obj([("landed", js.of(landed4)), ("text", js.of(text4))]),
+    )
+
+}
+
+/// The offer in the shell (F4), in Chrome: a person on the roster signs in
+/// to a page that asks them first, over everything (a guest's welcome too),
+/// the old agent's name, picture and words, Yes the main answer opening
+/// `/move` here; Not now answered there, the page is theirs. Its pictures,
+/// at 1280 and 390 px, light and dark.
+pub fn move_ui(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("move-ui", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Deployment, fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Chrome, fragment.e2e.needs.Need.LocalDocker, fragment.e2e.needs.Need.Computers, fragment.e2e.needs.Need.Move]) {
+        return
+    }
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the move's page (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let shots = s.dir("move-ui")?
+    let wait = os.secs(30)
+    let mover = fragment.fakes.mover.Mover.new(api.base, s.mover.clone())
+    defer mover.free()
+    let run = s.name("mu")
+    let email = "$run-juniper@e2e.test"
+    let session = api.sign_in(email)?
+    let workos_id = s.workos()?.user(email).id
+    let old = "$run-a"
+    // a guest, as someone from finite.computer arrives (this fleet's default
+    // plan is a seat, whose shell would make a first agent of its own)
+    let id = "${(js.at(fragment.e2e.lanes.signin.who(api, session)?, "id").as_str() ?? fail base.oops("their identity"))}"
+    let made_guest = api.signed(s.operator, "POST", "/api/ledger/$id/plan", .Some(js.obj([("id", js.of("$old-guest")), ("plan", js.text("guest"))])))?
+    if !(made_guest.status == 200) { fail base.oops("a guest: $made_guest") }
+    let a = agent(old)
+    a.name = "Juniper"
+    a.picture_url = .Some("${api.base}/__shell/agent.png")
+    let roster = fragment.proto.migrations.Roster { snapshot: "$run-ui", observed_ms: 1_800_000_000_000, people: [fragment.proto.migrations.RosterPerson { workos_id, email: "$run@old.test", agents: [a] }] }
+    if !(mover.push(roster)?.status == 200) { fail base.oops("the roster") }
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let id = "move:$old"
+    let shown = "document.getElementById('must-answer').dataset.id === ${std.json.encode(id)}"
+    for (width, height, phone) in [(1280u32, 800u32, false), (390u32, 844u32, true)] {
+        for scheme in ["light", "dark"] {
+            let page = b.open("${api.base}/")?
+            b.viewport(page, width, height, phone)?
+            b.color_scheme(page, scheme)?
+            let asked = b.until(page, shown, wait) && b.until(page, "document.querySelector('#must-answer img')?.naturalWidth > 0", wait)
+            e2e.sleep(os.ms(300))
+            let _ = (try b.screenshot(page, paths.join(shots, "offer-$width-$scheme.png")))
+            if width == 1280 && scheme == "light" {
+                let seen = b.eval(page, fragment.e2e.lanes.shell.MUST_ANSWER_SEEN)?
+                let yes = b.eval(page, "(() => { const a = document.querySelector('#must-answer a'); return { text: a?.textContent, href: a?.getAttribute('href'), target: a?.target ?? '', main: a?.classList.contains('primary') }; })()")?
+                s.ok(
+                    "a person on the roster is asked as their page opens, over everything: the old agent's name, picture and words, its upgrade (no free month), Upgrade Juniper the main answer opening /move here, then Not now and Never",
+                    asked && js.at(seen, "covers") == js.yes(true) && (js.at(seen, "words").as_str() is .Some(w) && w.contains("Juniper's upgrade is ready") && w.contains(OFFER_TEXT) && w.contains("Not now") && w.contains("Never") && !promises_a_month(w))
+                        && js.at(yes, "text") == js.text("Upgrade Juniper") && (js.at(yes, "href").as_str() is .Some(h) && h.ends_with("/move")) && js.at(yes, "target") == js.text("") && js.at(yes, "main") == js.yes(true),
+                    js.list([js.of(seen), js.of(yes)]),
+                )
+            }
+            if width == 390 && scheme == "dark" {
+                b.eval(page, "([...document.querySelectorAll('#must-answer button')].find((x) => x.textContent === 'Not now').click(), true)")?
+                let gone = b.until(page, "!document.getElementById('must-answer').open", wait)
+                s.ok("Not now: the offer goes, and the page is theirs", gone, b.eval(page, fragment.e2e.lanes.shell.MUST_ANSWER_SEEN)?)
+            }
+            b.close(page)?
+        }
+    }
+    move_page_ui(mut s, api, mut b, mover, session, old, shots)?
+    move_into_theirs(mut s, api, mut b, mover, roster.people, shots)?
+    os.line("      (screenshots: ${shots})")
+
+}
+
+priv fn move_comp_visit(api: fragment.e2e.api.Api, who: fragment.nip98.Keys) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/migrations", .Some(js.obj([("op", js.text("visit")), ("who", js.of(fragment.e2e.api.Api.email_of(who)))])))?
+}
+
+priv fn move_comp_ledger(api: fragment.e2e.api.Api, k: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(k, "GET", "/api/ledger", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+priv fn move_comp_purchased(api: fragment.e2e.api.Api, k: fragment.nip98.Keys) -> i64 needs { e2e.All } {
+    (js.at(move_comp_ledger(api, k), "purchasedMicros").as_i64() ?? -1)
+}
+
+priv fn move_comp_seat(api: fragment.e2e.api.Api, k: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(k, "GET", "/api/seat", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+// when each comped seat of theirs ends by itself (null: never), which no route shows
+priv fn move_comp_ends(api: fragment.e2e.api.Api, k: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } {
+    ((try api.unsigned("POST", "/api/test/registry", .Some(js.obj([("compEnds", js.of(fragment.e2e.api.Api.email_of(k)))])))).map({ move r => js.at(r.body, "ends").clone() }).ok() ?? std.json.Value.Null)
+}
+
+/// F5, the move's comp: a person on the roster who opens the move is given
+/// a comped seat with no end, once, ever: opened again, after the node
+/// restarts, nothing more. No credit is granted: the seat brings its
+/// month's included credit. One who holds a seat already keeps theirs.
+/// Staff end a move's comp as any comp (`DELETE /api/admin/seats/{id}`,
+/// `fragment operator uncomp`); an operator's comp with an end (`untilMs`)
+/// ends by itself then.
+pub fn move_comp(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("move-comp", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Deployment, fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Move]) {
+        return
+    }
+    let mover = fragment.fakes.mover.Mover.new(api.base, s.mover.clone())
+    defer mover.free()
+    let run = s.name("mc")
+    let gina = api.person()?
+    // a guest, as someone from finite.computer arrives (this fleet's default plan is a seat)
+    let made_guest = api.signed(s.operator, "POST", "/api/ledger/${api.identity(gina)?}/plan", .Some(js.obj([("id", js.of("$run-guest")), ("plan", js.text("guest"))])))?
+    if !(made_guest.status == 200) { fail base.oops("gina a guest: $made_guest") }
+    let hank = api.person()?
+    let comped = api.signed(s.operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(hank))), ("kind", js.text("seat_always_on"))])))?
+    if !(comped.status == 200) { fail base.oops("hank's own seat: $comped") }
+    let people = seq.map([(gina.clone(), "g1"), (hank.clone(), "h1")], { pair => let (k, o) = pair; fragment.proto.migrations.RosterPerson { workos_id: s.workos()?.user(fragment.e2e.api.Api.email_of(k)).id, email: "$run-$o@old.test", agents: [agent("$run-$o")] } })
+    if !(mover.push(fragment.proto.migrations.Roster { snapshot: "$run-s1", observed_ms: 1_800_000_000_000, people: people.clone() })?.status == 200) { fail base.oops("the roster") }
+    let before = (move_comp_purchased(api, gina), js.at(move_comp_seat(api, gina), "guest").clone())
+    let first = move_comp_visit(api, gina)?
+    let given = s.eventually(fragment.e2e.lanes.billing.PUSHED, { => js.at(move_comp_seat(api, gina), "guest") == js.yes(false) && js.at(move_comp_ledger(api, gina), "includedGrantedMicros") == js.of(50_000_000i64) })
+    let mine = move_comp_seat(api, gina)
+    s.ok(
+        "a guest on the roster who opens the move is given its comp: a comped `seat` with no end, its own month's credit ($50 included) and no credit granted",
+        before == (0, js.yes(true)) && first.status == 200 && js.at(first.body, "comp") == js.yes(true) && first.body.get_view("untilMs").is_none() && given
+            && js.at(js.at(mine, "seat"), "kind") == js.text("seat") && js.at(js.at(mine, "seat"), "comped") == js.yes(true) && js.of(move_comp_ends(api, gina)) == js.list([.Null]) && move_comp_purchased(api, gina) == 0,
+        js.list([js.list([js.of(before.0), js.of(before.1)]), js.of(first.body), js.of(mine), js.of(move_comp_ends(api, gina)), js.of(move_comp_ledger(api, gina))]),
+    )
+    let again = move_comp_visit(api, gina)?
+    s.ok("opened again: nothing more (no comp due)", again.status == 200 && js.at(again.body, "comp") == js.yes(false) && move_comp_purchased(api, gina) == 0 && js.of(move_comp_ends(api, gina)) == js.list([.Null]), again.body)
+    let hanks = move_comp_visit(api, hank)?
+    let kept = move_comp_seat(api, hank)
+    s.ok(
+        "one who holds a seat already keeps theirs, as it was (its kind, no end), and is given nothing more",
+        hanks.status == 200 && js.at(hanks.body, "comp") == js.yes(true) && js.at(js.at(kept, "seat"), "kind") == js.text("seat_always_on") && js.at(js.at(kept, "seat"), "comped") == js.yes(true) && js.of(move_comp_ends(api, hank)) == js.list([.Null])
+            && move_comp_purchased(api, hank) == 0 && js.at(move_comp_visit(api, hank)?.body, "comp") == js.yes(false),
+        js.list([js.of(hanks.body), js.of(kept), js.of(move_comp_ends(api, hank))]),
+    )
+    // restarted: what was given is remembered
+    s.stop()?
+    let api = s.start(false)?
+    let after = (move_comp_visit(api, gina)?, move_comp_visit(api, hank)?)
+    s.ok(
+        "the node restarted: opened again, nothing more is given, to either, and the move's seat still has no end",
+        after.0.status == 200 && js.at(after.0.body, "comp") == js.yes(false) && js.at(after.1.body, "comp") == js.yes(false) && move_comp_purchased(api, gina) == 0 && move_comp_purchased(api, hank) == 0
+            && js.at(js.at(move_comp_seat(api, gina), "seat"), "comped") == js.yes(true) && js.of(move_comp_ends(api, gina)) == js.list([.Null]),
+        js.list([js.of(after.0.body), js.of(after.1.body), js.of(move_comp_ends(api, gina))]),
+    )
+    // a visit cut off at its seat: the next gives it, with no end
+    let joy = api.person()?
+    let joy_people = [fragment.proto.migrations.RosterPerson { workos_id: s.workos()?.user(fragment.e2e.api.Api.email_of(joy)).id, email: "$run-j1@old.test", agents: [agent("$run-j1")] }]
+    if !(mover.push(fragment.proto.migrations.Roster { snapshot: "$run-s2", observed_ms: 1_800_000_000_000, people: seq.joined(people, joy_people) })?.status == 200) { fail base.oops("the roster") }
+    let down = api.unsigned("POST", "/api/test/registry", .Some(js.obj([("downFor", js.obj([("path", js.text("/orgs/comp")), ("times", js.of(1i64))]))])))?
+    if !(down.status == 200) { fail base.oops("the registry's next comp refused: $down") }
+    let cut = move_comp_visit(api, joy)?
+    let retried = move_comp_visit(api, joy)?
+    let joys = move_comp_seat(api, joy)
+    s.ok(
+        "a visit cut off at its seat is tried again by the next, which gives it with no end; after it, nothing more",
+        cut.status != 200 && retried.status == 200 && js.at(retried.body, "comp") == js.yes(true) && js.at(js.at(joys, "seat"), "comped") == js.yes(true) && js.of(move_comp_ends(api, joy)) == js.list([.Null])
+            && move_comp_purchased(api, joy) == 0 && js.at(move_comp_visit(api, joy)?.body, "comp") == js.yes(false),
+        js.list([js.of(cut.status), js.of(retried.body), js.of(joys), js.of(move_comp_ends(api, joy))]),
+    )
+    // staff end a move's comp as any other (`fragment operator uncomp`)
+    let joy_seat = "${(js.at(js.at(joys, "seat"), "id").as_str() ?? "")}"
+    let uncomped = api.signed(s.operator, "DELETE", "/api/admin/seats/$joy_seat", .None)?
+    let ended = s.eventually(fragment.e2e.lanes.billing.PUSHED, { => js.at(move_comp_seat(api, joy), "seat").is_null() })
+    s.ok("staff end a move's comp at once, as any comp", uncomped.status == 200 && ended && js.of(move_comp_ends(api, joy)) == js.list([]) && js.at(move_comp_visit(api, joy)?.body, "comp") == js.yes(false), js.list([js.of(uncomped.body), js.of(move_comp_seat(api, joy))]))
+    // an operator's comp with an end ends then, by itself (the registry's alarm)
+    let ivy = api.person()?
+    let soon = e2e.millis(e2e.wall()).to_i64() + 3_000
+    let r = api.signed(s.operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(ivy))), ("kind", js.text("seat")), ("untilMs", js.of(soon))])))?
+    let held = js.of(move_comp_ends(api, ivy)) == js.list([js.of(soon)]) && js.at(js.at(move_comp_seat(api, ivy), "seat"), "kind") == js.text("seat")
+    let ended = s.eventually(os.secs(30), { => js.at(move_comp_seat(api, ivy), "seat").is_null() })
+    s.ok("an operator's comp with an end holds until then, and then ends by itself", r.status == 200 && held && ended, move_comp_seat(api, ivy))
+    // invited to an org first (paid by invoice: its admin's offers are
+    // comps), then Upgrade before accepting: the move's comp is their own
+    // seat, the org's offer still waits, and accepting it moves them in
+    let admin = api.person()?
+    let made = api.signed(s.operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(admin))), ("kind", js.text("seat_always_on"))])))?
+    let org = "${(js.at(js.at(made.body, "org"), "id").as_str() ?? "")}"
+    let marked = api.signed(s.operator, "PUT", "/api/admin/orgs/$org/invoiced", .Some(js.obj([("id", js.of("$run-invoiced")), ("invoiced", js.yes(true)), ("seats", js.of(5i64))])))?
+    if !(made.status == 200 && marked.status == 200) { fail base.oops("an org paid by invoice: $made $marked") }
+    let kim = api.person()?
+    let made_guest = api.signed(s.operator, "POST", "/api/ledger/${api.identity(kim)?}/plan", .Some(js.obj([("id", js.of("$run-kim-guest")), ("plan", js.text("guest"))])))?
+    if !(made_guest.status == 200) { fail base.oops("kim a guest: $made_guest") }
+    let kim_people = [fragment.proto.migrations.RosterPerson { workos_id: s.workos()?.user(fragment.e2e.api.Api.email_of(kim)).id, email: "$run-k1@old.test", agents: [agent("$run-k1")] }]
+    if !(mover.push(fragment.proto.migrations.Roster { snapshot: "$run-s3", observed_ms: 1_800_000_000_000, people: seq.joined(seq.joined(people, joy_people), kim_people) })?.status == 200) { fail base.oops("the roster") }
+    let offered = api.signed(admin, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(kim)))])))?
+    let offer = "${(js.at(js.at(offered.body, "seat"), "id").as_str() ?? "")}"
+    let first = move_comp_visit(api, kim)?
+    let own = s.eventually(fragment.e2e.lanes.billing.PUSHED, { => js.at(move_comp_seat(api, kim), "guest") == js.yes(false) && js.at(move_comp_ledger(api, kim), "plan") == js.text("seat") })
+    let mine = move_comp_seat(api, kim)
+    s.ok(
+        "invited to an org first, then Upgrade before accepting: the move's comp is given, a `seat` in an org of their own (not a guest), and the org's offer still waits",
+        offered.status == 200 && js.at(js.at(offered.body, "seat"), "comped") == js.yes(true) && first.status == 200 && js.at(first.body, "comp") == js.yes(true) && own
+            && js.at(js.at(mine, "seat"), "kind") == js.text("seat") && js.at(js.at(mine, "seat"), "comped") == js.yes(true) && js.at(js.at(mine, "org"), "id").is_str() && js.at(js.at(mine, "org"), "id") != js.of(org)
+            && (js.array(js.at(mine, "offered")) is .Some(o) && o.any({ o => js.at(o, "id") == js.of(offer) })) && js.at(move_comp_visit(api, kim)?.body, "comp") == js.yes(false),
+        js.obj([
+            ("offered", js.of(offered.body)),
+            ("visit", js.list([js.of(first.status), js.of(first.body)])),
+            ("seat", js.of(mine)),
+            ("ledger", js.of(move_comp_ledger(api, kim))),
+        ]),
+    )
+    let yes = fragment.e2e.lanes.billing.answer(api, kim, offer, "accept")?
+    let moved = s.eventually(fragment.e2e.lanes.billing.PUSHED, { => js.at(move_comp_ledger(api, kim), "plan") == js.text("seat_always_on") && js.at(move_comp_ledger(api, kim), "seat") == js.text("active") })
+    let after = move_comp_seat(api, kim)
+    s.ok(
+        "...then they accept the org's offer: in the org, always-on and comped, their own org left; opened again, nothing more is given",
+        yes.status == 200 && moved && js.at(js.at(js.at(after, "seat"), "org"), "id") == js.of(org) && js.at(js.at(after, "seat"), "kind") == js.text("seat_always_on") && js.at(js.at(after, "seat"), "comped") == js.yes(true)
+            && js.at(after, "offered") == js.list([]) && move_comp_purchased(api, kim) == 0 && js.at(move_comp_visit(api, kim)?.body, "comp") == js.yes(false),
+        js.obj([
+            ("accepted", js.list([js.of(yes.status), js.of(yes.body)])),
+            ("seat", js.of(after)),
+            ("ledger", js.of(move_comp_ledger(api, kim))),
+        ]),
+    )
+
+}
+
+priv fn move_page_ui_held(c: std.json.Value) -> bool {
+    js.at(c, "drawn") == js.text("none") && js.at(c, "off") == js.obj([("checked", js.yes(false)), ("focused", js.yes(true)), ("ring", js.yes(true)), ("bring", js.yes(false))]) && js.at(c, "on") == js.obj([("checked", js.yes(true)), ("focused", js.yes(true)), ("ring", js.yes(true)), ("bring", js.yes(true))]) && js.at(c, "fill") != js.at(c, "empty")
+}
+
+// the routines on the person's one agent's `tasks` (its hello is one),
+// and the names of their agents and chats
+priv fn move_page_ui_mine(api: fragment.e2e.api.Api, session: str) -> (Vec<std.json.Value>, Vec<str>, Vec<str>) needs { e2e.All } fails { base.Oops } {
+    let list = fragment.e2e.lanes.shell.shell(api, session, "GET", "/api/fragments", .None, [])?
+    let (agents, chats) = (move_page_ui_named(list, "agent"), move_page_ui_named(list, "chat"))
+    let routines: Vec<std.json.Value> = match agents.len() {
+        1 => {
+            let agent = agents[0]
+            let read = fragment.e2e.lanes.shell.shell(api, session, "GET", "/api/f/$agent/channels/tasks", .None, [])?
+            let records = js.array(js.at(read.body, "records")).filter({ _ => read.status == 200 }) ?? fail base.oops("its tasks: $read")
+            records.filter({ r => js.at(js.at(r, "body"), "kind") == js.text("routine") })
+        }
+        _ => [],
+    }
+    (routines, agents, chats)
+}
+
+priv fn move_page_ui_named(list: fragment.e2e.api.Reply, kind: str) -> Vec<str> {
+    seq.filter_map(js.items(js.at(list.body, "fragments")).filter({ f => js.at(f, "kind") == js.of(kind) }), { f => js.at(f, "name").as_str().map({ move x => "$x" }) })
+}
+
+priv fn move_page_ui_under_way(r: std.json.Value) -> bool {
+    (js.at(js.at(r, "body"), "text").as_str() is .Some(t) && t.contains("your upgrade is under way"))
+}
+
+/// F6, the move's page, in Chrome: the offer's Yes opens `/move` in place,
+/// the cover standing aside there; the one question (which, by what
+/// name); Bring over makes the guest's comp, then a new agent (its chat not
+/// opened), then posts its Yes; then the move as the server says it goes:
+/// stopping, then (the fake mover staging it) its import begun, which takes
+/// the person to the new agent's own chat (FIN-463: the agent tells its
+/// move there, and asks there). The page opened again then says it is
+/// being brought over, a tap from that chat. Pictures at 1280 and 390 px,
+/// light and dark.
+priv fn move_page_ui(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, mut b: fragment.e2e.browser.Browser, mover: fragment.fakes.mover.Mover, session: str, old: str, shots: str) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(30)
+    let agent_wait = os.secs(180)
+    // answered Not now above: Never, then Ask again, through their own routes, offers it again now
+    for verb in ["never", "ask-again"] {
+        let r = fragment.e2e.lanes.shell.shell(api, session, "POST", "/api/migrations/offers/$old/$verb", .Some(js.obj([])), [])?
+        if !(r.status == 200) { fail base.oops("$verb: $r") }
+    }
+    let row = "document.querySelector('#move-page .move-row[data-old=${std.json.encode(old)}]')"
+    let said = "($row?.querySelector('p')?.textContent ?? '')"
+    let page = b.open("${api.base}/")?
+    b.viewport(page, 1280, 800, false)?
+    b.color_scheme(page, "light")?
+    if !(b.until(page, "document.getElementById('must-answer').open && !!document.querySelector('#must-answer a')", wait)) { fail base.oops("the offer, over the page") }
+    b.eval(page, "(document.querySelector('#must-answer a').click(), true)")?
+    let opened = b.until(page, "location.pathname === '/move' && !!$row && !document.getElementById('must-answer').open", wait)
+    let seen = b.eval(page, "(() => { const r = $row; return { words: r?.innerText, page: document.getElementById('move-page')?.innerText, picked: r?.querySelector('input[type=checkbox]')?.checked, bring: !!document.querySelector('#move-page button.primary'), cover: document.getElementById('must-answer').open, asked: !!document.querySelector('#move-page .move-into') }; })()")?
+    s.ok(
+        "Upgrade Juniper opens /move here: the old agent, its words, and whether to upgrade it (chosen), no free month; the offer's cover stands aside on the page that answers it; with no agent here, nothing more is asked",
+        opened && (js.at(seen, "words").as_str() is .Some(w) && w.contains("Juniper's upgrade is ready.")) && (js.at(seen, "page").as_str() is .Some(w) && !w.is_empty() && !promises_a_month(w)) && js.at(seen, "picked") == js.yes(true) && js.at(seen, "bring") == js.yes(true) && js.at(seen, "cover") == js.yes(false) && js.at(seen, "asked") == js.yes(false),
+        seen,
+    )
+    let _ = (try b.screenshot(page, paths.join(shots, "move-1280-light.png")))
+    let picked: Vec<std.json.Value> = [check_by_keys(mut b, page, shots, 1280, "light")?]
+    for (width, height, phone, scheme) in [(1280u32, 800u32, false, "dark"), (390u32, 844u32, true, "light"), (390u32, 844u32, true, "dark")] {
+        let p = b.open("${api.base}/move")?
+        b.viewport(p, width, height, phone)?
+        b.color_scheme(p, scheme)?
+        let _ = b.until(p, "!!$row?.querySelector('img')?.naturalWidth", wait)
+        e2e.sleep(os.ms(300))
+        let _ = (try b.screenshot(p, paths.join(shots, "move-$width-$scheme.png")))
+        picked.push(check_by_keys(mut b, p, shots, width, scheme)?)
+        b.close(p)?
+    }
+    s.ok(
+        "at 1280 and 390 px, light and dark, the box is the platform's check, not the browser's: reached by Tab, Space unchecks it and checks it again, its focus ring kept, Upgrade following each",
+        picked.len() == 4 && picked.all({ c => move_page_ui_held(c) }),
+        js.of(picked),
+    )
+
+
+    // Upgrade, its Yes never landing (the page's own call for it refused,
+    // so the server never hears it; FIN-817): its new agent is made, in its
+    // chat, and nothing tells its person their upgrade is under way
+    b.eval(page, "(() => { let n = 1; const f = window.fetch; window.fetch = (u, o) => (String(u).endsWith('/yes') && n-- > 0 ? Promise.reject(new TypeError('Failed to fetch')) : f(u, o)); return true; })()")?
+    b.eval(page, "(document.querySelector('#move-page button.primary').click(), true)")?
+    let making = b.until(page, "/^Preparing Juniper's upgrade/.test($said)", agent_wait)
+    let _ = (try b.screenshot(page, paths.join(shots, "move-making-1280-light.png")))
+    let refused = b.until(page, "!!document.querySelector('#move-page .form-error') && !document.querySelector('#move-page button.primary').disabled && $row?.dataset.state === 'open'", agent_wait)
+    let (routines, agents, chats) = move_page_ui_mine(api, session)?
+    s.ok(
+        "Upgrade whose Yes never lands: its new agent is made, in its one chat, the page says so, to try again; the move still open, and its chat says nothing of an upgrade under way (no hello)",
+        refused && agents.len() == 1 && chats.len() == 1 && routines.is_empty(),
+        js.obj([
+            ("agents", js.of(agents)),
+            ("chats", js.of(chats)),
+            ("routines", js.of(routines)),
+            ("error", js.of(b.eval(page, "document.querySelector('#move-page .form-error')?.textContent")?)),
+        ]),
+    )
+
+    // Upgrade again: the same agent, its Yes, then its hello (asked after
+    // the Yes, never waited for by the page: it may land after the row says
+    // asked)
+    b.eval(page, "(document.querySelector('#move-page button.primary').click(), true)")?
+    let asked = b.until(page, "$row?.dataset.state === 'asked'", agent_wait)
+    let routines: Vec<std.json.Value> = []
+    let again: Vec<str> = []
+    s.eventually(wait, { =>
+        let .Ok((r, a, _)) = try move_page_ui_mine(api, session) else { return false }
+        routines = r
+        again = a
+        !routines.is_empty()
+    })
+    s.ok(
+        "Upgrade again goes on with that agent, never a second: its Yes lands, and only then its hello, the move's, said once",
+        asked && again == agents && routines.len() == 1 && routines.all({ r => move_page_ui_under_way(r) }),
+        js.obj([("agents", js.of(again)), ("routines", js.of(routines))]),
+    )
+    // FIN-702: its Yes named the chat its import is to run in, its new
+    // agent's one chat, which the move keeps and its row opens
+    let offers = fragment.e2e.lanes.shell.shell(api, session, "GET", "/api/migrations/offers", .None, [])?
+    let offered = (js.array(js.at(offers.body, "offers")).and_then({ move l => l.find({ o => js.at(o, "old") == js.of(old) }) }) ?? std.json.Value.Null)
+    s.ok(
+        "its Yes named its new agent's own chat, as Add made it, for its import to run in: the move keeps it (the offer's chat)",
+        chats.len() == 1 && js.at(offered, "chat") == js.of(chats[0]),
+        js.obj([("offer", js.of(offered)), ("chats", js.of(chats))]),
+    )
+    let moves = api.signed(s.operator, "GET", "/api/admin/migrations", .None)?
+    let m = (js.array(js.at(moves.body, "moves")).and_then({ move ms => ms.find({ m => js.at(m, "old") == js.of(old) }) }) ?? std.json.Value.Null)
+    let ledger = fragment.e2e.lanes.shell.shell(api, session, "GET", "/api/ledger", .None, [])?
+    let seat = fragment.e2e.lanes.shell.shell(api, session, "GET", "/api/seat", .None, [])?
+    let still = b.eval(page, "location.pathname")?
+    let list = fragment.e2e.lanes.shell.shell(api, session, "GET", "/api/fragments", .None, [])?
+    let kinds: Vec<str> = (js.array(js.at(list.body, "fragments")).map({ move l => seq.filter_map(l, { f => js.at(f, "kind").as_str().map({ move x => "$x" }) }) }) ?? std.Default.default())
+    let one_each = kinds.filter({ k => k == "agent" }).len() == 1 && kinds.filter({ k => k == "chat" }).len() == 1
+    let its_chat = "${(js.array(js.at(list.body, "fragments")).and_then({ move l => l.find({ f => js.at(f, "kind") == js.text("chat") }) }).and_then({ move f => js.at(f, "name").as_str() }) ?? std.Default.default())}"
+    let shown_chat = "(location.pathname === '/' && document.getElementById('move-page').hidden && new URLSearchParams((document.querySelector('#frames iframe:not([hidden])')?.dataset.src ?? '?').split('?')[1]).get('name') === ${std.json.encode(its_chat)})"
+    let _ = (try b.screenshot(page, paths.join(shots, "move-asked-1280-light.png")))
+    s.ok(
+        "Upgrade: the guest is given the comp (a comped seat, no credit granted), one new agent is made, with its one chat, not opened (the page stays), and its Yes starts the move: pausing it, in the server's words",
+        making && asked && still == js.text("/move") && one_each && (b.eval(page, said)?.as_str() is .Some(w) && w == "Pausing Juniper for its upgrade…") && js.at(m, "state") == js.text("asked") && js.at(m, "agent").is_str()
+            && js.at(ledger.body, "purchasedMicros") == js.of(0i64) && js.at(js.at(seat.body, "seat"), "comped") == js.yes(true),
+        js.obj([
+            ("move", js.of(m)),
+            ("ledger", js.of(js.at(ledger.body, "purchasedMicros"))),
+            ("seat", js.of(js.at(seat.body, "seat"))),
+            ("path", js.of(still)),
+            ("kinds", js.of(kinds)),
+        ]),
+    )
+    // the mover stops it and stages it: the page follows, read again, and
+    // once its import begins the person is in the new agent's own chat
+    mover.run_once()?
+    let arrived = b.until(page, shown_chat, os.secs(60))
+    e2e.sleep(os.ms(300))
+    let _ = (try b.screenshot(page, paths.join(shots, "move-arrived-1280-light.png")))
+    s.ok(
+        "its import begun while the page shows, the person is taken to the new agent's own chat, where it says how the move goes and asks what it needs",
+        arrived,
+        js.obj([("path", js.of(b.eval(page, "location.pathname")?)), ("chat", js.of(its_chat))]),
+    )
+    b.close(page)?
+    let open_chat = "[...($row?.querySelectorAll('button') ?? [])].map((b) => b.textContent)"
+    for (width, height, phone, scheme) in [(1280u32, 800u32, false, "light"), (1280u32, 800u32, false, "dark"), (390u32, 844u32, true, "light"), (390u32, 844u32, true, "dark")] {
+        let p = b.open("${api.base}/move")?
+        b.viewport(p, width, height, phone)?
+        b.color_scheme(p, scheme)?
+        let importing = b.until(p, "$said === 'Upgrading Juniper…' && $open_chat.includes('Open chat')", wait)
+        e2e.sleep(os.ms(300))
+        let _ = (try b.screenshot(p, paths.join(shots, "move-importing-$width-$scheme.png")))
+        if (width, scheme.clone()) == (1280, "light") {
+            s.ok(
+                "come back to the page as it imports: it stays, says it is being upgraded, and its row opens the new agent's chat",
+                importing && b.eval(p, "location.pathname")? == js.text("/move"),
+                js.obj([("said", js.of(b.eval(p, said)?)), ("buttons", js.of(b.eval(p, open_chat)?))]),
+            )
+            // FIN-463: where its SimpleX chat is kept, said once, calmly
+            let simplex = b.eval(p, "[...document.querySelectorAll('#move-page .move-simplex')].map((p) => p.textContent)")?
+            s.ok("as it imports, one line says its SimpleX chat, if it had one, is kept in Settings", js.of(simplex) == js.list([js.text("If you chatted with it on SimpleX, keep that chat in Settings.")]), simplex)
+        }
+        b.eval(p, "([...$row.querySelectorAll('button')].find((b) => b.textContent === 'Open chat').click(), true)")?
+        let tapped = b.until(p, shown_chat, wait)
+        e2e.sleep(os.ms(500))
+        let _ = (try b.screenshot(p, paths.join(shots, "move-chat-$width-$scheme.png")))
+        if (width, scheme.clone()) == (1280, "light") {
+            s.ok("its Open chat is the new agent's own chat", tapped, b.eval(p, "location.pathname")?)
+        }
+        b.close(p)?
+    }
+
+}
+
+priv const SAID: str = "You already have an agent here. Make a new one for this upgrade, or use Pip?"
+
+priv fn move_into_theirs_call(api: fragment.e2e.api.Api, session: str, method: str, path: str, body: Option<std.json.Value>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.lanes.shell.shell(api, session, method, path, body, [])?
+}
+
+// what Pip is, as its person reads it: each file of its self, its name, and their agents and chats
+priv fn move_into_theirs_pip_is(own: [(str, str)], pip: str, api: fragment.e2e.api.Api, session: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let told = sorted.Map.new()
+    for (path, _) in own {
+        told.insert(path.clone(), js.of(move_into_theirs_call(api, session, "GET", "/api/f/$pip/file?path=${fragment.e2e.api.url_enc(path)}", .None)?.text))
+    }
+    let list = (js.items(js.at(move_into_theirs_call(api, session, "GET", "/api/fragments", .None)?.body, "fragments")))
+    told.insert("title", (list.find({ f => js.at(f, "name") == js.of(pip) }).map({ move f => js.at(f, "title").clone() }) ?? std.json.Value.Null))
+    let kinds: Vec<str> = seq.filter_map(list, { f => js.at(f, "kind").as_str() })
+    kinds.sort_unstable()
+    told.insert("kinds", js.of(kinds))
+    js.obj(told.pairs())
+}
+
+priv fn move_into_theirs_radio(wren: str, value: str) -> str {
+    "#move-page .move-row[data-old=\"$wren\"] input[type=radio][value=\"$value\"]"
+}
+
+priv fn move_into_theirs_state(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, o: str) -> std.json.Value needs { e2e.All } {
+    let after = ""
+    while (try api.signed(operator, "GET", "/api/admin/migrations?after=$after", .None)) is .Ok(r) {
+        if js.array(js.at(r.body, "moves")).and_then({ move ms => ms.find({ m => js.at(m, "old") == js.of(o) }) }) is .Some(m) {
+            return m.clone()
+        }
+        match js.at(r.body, "next").as_str() {
+            .Some(next) => after = "$next",
+            .None => break,
+        }
+    }
+    std.json.Value.Null
+}
+
+// Pip chosen: its Yes alone, nothing made, nothing of it changed. Its
+// person had archived Pip's chat (FIN-702): the Yes names it for the
+// import, and it is in their list again once the Yes lands
+// whether their list has `name` archived (a row says `archived` only
+// when it is)
+priv fn move_into_theirs_archived(api: fragment.e2e.api.Api, session: str, name: str) -> bool needs { e2e.All } {
+    let list = ((try move_into_theirs_call(api, session, "GET", "/api/fragments", .None)).map({ move r => js.at(r.body, "fragments").clone() }).ok() ?? std.json.Value.Null)
+    (js.array(list).and_then({ move l => l.find({ f => js.at(f, "name") == js.of(name) }) }) is .Some(f) && js.at(f, "archived") == js.yes(true))
+}
+
+priv fn move_into_theirs_routine(pip: str, stage: str, api: fragment.e2e.api.Api, session: str) -> Option<std.json.Value> needs { e2e.All } {
+    ((try move_into_theirs_call(api, session, "GET", "/api/f/$pip/channels/tasks", .None)).ok().and_then({ move r => js.array(js.at(r.body, "records")) }) ?? std.Default.default()).find({ r => js.at(js.at(r, "body"), "kind") == js.text("routine") && (js.at(js.at(r, "body"), "text").as_str() is .Some(t) && t.contains(stage)) })
+}
+
+/// Paul 11-19: someone who moved by hand has an agent here already, and
+/// Upgrade made them a second. On `/move` they are asked, for each old
+/// agent, a new one or theirs, nothing chosen for them (pictures at 1280
+/// and 390 px, light and dark). A Yes that never landed: a reload asks
+/// again, and no agent is made. Theirs chosen, its Yes alone binds it:
+/// nothing made, nothing of its self changed; while it may still import,
+/// it is no one else's choice, and the server refuses it; once the move
+/// imports, the routine is on its own tasks and the person in its own chat.
+priv fn move_into_theirs(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, mut b: fragment.e2e.browser.Browser, mover: fragment.fakes.mover.Mover, before: [fragment.proto.migrations.RosterPerson], shots: str) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(30)
+    let run = s.name("mt")
+    let email = "$run-rook@e2e.test"
+    let session = api.sign_in(email)?
+    let workos_id = s.workos()?.user(email).id
+    // their agent, Pip, as the shell's Add makes one: its fragment and its
+    // self, on a computer, with its own chat
+    let made = move_into_theirs_call(api, session, "POST", "/api/fragments", .Some(js.obj([("label", js.text("pip")), ("template", js.text("agent")), ("title", js.text("Pip"))])))?
+    let pip = "${(js.at(made.body, "name").as_str() ?? fail base.oops("Pip's fragment"))}"
+    let pip_npub = "${(js.at(made.body, "npub").as_str() ?? "")}"
+    let own: [(str, str); 4] = [
+        ("SOUL.md", "You are Rook's assistant. Keep answers short.\n"),
+        ("memories/MEMORY.md", "Rook takes tea at four.\n"),
+        ("skills/home/brew/SKILL.md", "---\nname: brew\ndescription: How Rook likes tea.\n---\n\nSteep it four minutes.\n"),
+        ("agent.json", "{\n  \"tier\": \"cheap\"\n}\n"),
+    ]
+    let w = move_into_theirs_call(api, session, "POST", "/api/f/$pip/files", .Some(js.obj([
+        ("key", js.text("pip-self")),
+        ("message", js.text("its self")),
+        ("files", js.of(seq.map(own, { pair => let (p, t) = pair; js.obj([("path", js.of(p)), ("text", js.of(t))]) }))),
+    ])))?
+    if !(w.status == 200) { fail base.oops("Pip's self: $w") }
+    let computer = "${(js.at(move_into_theirs_call(api, session, "POST", "/api/computers", .Some(js.obj([])))?.body, "computer").as_str() ?? fail base.oops("their computer"))}"
+    let placed = move_into_theirs_call(api, session, "PUT", "/api/computers/$computer/agents/$pip", .Some(js.obj([])))?
+    let identity = "${(js.array(js.at(placed.body, "agents")).and_then({ move l => l.find({ a => js.at(a, "fragment") == js.of(pip) }) }).and_then({ move a => js.at(a, "identity").as_str() }) ?? fail base.oops("Pip on its computer"))}"
+    if !(move_into_theirs_call(api, session, "POST", "/api/f/$pip/deploy", .Some(js.obj([])))?.status == 200) { fail base.oops("Pip deployed") }
+    let chat = "${(js.at(move_into_theirs_call(api, session, "POST", "/api/fragments", .Some(js.obj([("label", js.text("pip-chat")), ("template", js.text("chat")), ("title", js.text("Chat"))])))?.body, "name").as_str() ?? fail base.oops("Pip's chat"))}"
+    if !(move_into_theirs_call(api, session, "PUT", "/api/f/$chat/members/$identity", .Some(js.obj([("role", js.text("editor"))])))?.status == 200) { fail base.oops("Pip in its chat") }
+    let was = move_into_theirs_pip_is(own, pip, api, session)?
+    let whole = own.all({ pair => let (p, t) = pair; js.at(was, p) == js.of(t) }) && js.at(was, "title") == js.text("Pip") && js.at(was, "kinds") == js.list([js.text("agent"), js.text("chat")])
+    if !(whole) { fail base.oops("Pip as made: ${e2e.said(was)}") }
+
+    // their old agent, Wren, on the roster beside the first person's
+    let wren = "$run-b"
+    let a = agent(wren)
+    a.name = "Wren"
+    a.picture_url = .Some("${api.base}/__shell/agent.png")
+    let people = seq.joined(before, [fragment.proto.migrations.RosterPerson { workos_id: workos_id.clone(), email: "$run@old.test", agents: [a.clone()] }])
+    if !(mover.push(fragment.proto.migrations.Roster { snapshot: "$run-into", observed_ms: 1_800_000_000_000, people: people.clone() })?.status == 200) { fail base.oops("the roster") }
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let row = "document.querySelector('#move-page .move-row[data-old=${std.json.encode(wren)}]')"
+    let asked = "(() => { const q = $row?.querySelector('.move-into'); return q ? { said: q.querySelector('p').textContent, answers: [...q.querySelectorAll('label')].map((l) => [l.textContent, l.querySelector('input').checked]), shown: !q.hidden, role: q.getAttribute('role'), go: !document.querySelector('#move-page button.primary').disabled } : null; })()"
+    let unanswered = js.obj([
+        ("said", js.of(SAID)),
+        ("answers", js.list([js.list([js.text("Make a new one"), js.yes(false)]), js.list([js.text("Use Pip"), js.yes(false)])])),
+        ("shown", js.yes(true)),
+        ("role", js.text("radiogroup")),
+        ("go", js.yes(false)),
+    ])
+    for (width, height, phone, scheme) in [(1280u32, 800u32, false, "light"), (1280u32, 800u32, false, "dark"), (390u32, 844u32, true, "light"), (390u32, 844u32, true, "dark")] {
+        let p = b.open("${api.base}/move")?
+        b.viewport(p, width, height, phone)?
+        b.color_scheme(p, scheme)?
+        let drawn = b.until(p, "!!$row?.querySelector('.move-into') && !!$row?.querySelector('img')?.naturalWidth", wait)
+        e2e.sleep(os.ms(300))
+        let _ = (try b.screenshot(p, paths.join(shots, "into-$width-$scheme.png")))
+        let q = b.eval(p, asked)?
+        b.click(p, move_into_theirs_radio(wren, pip))?
+        e2e.sleep(os.ms(200))
+        let _ = (try b.screenshot(p, paths.join(shots, "into-pip-$width-$scheme.png")))
+        let chose = b.eval(p, asked)?
+        if (width, scheme.clone()) == (1280, "light") {
+            s.ok(
+                "someone with an agent here is asked on /move, an old agent at a time: a new one, or Pip by its name; nothing chosen for them, Upgrade waiting for the answer; Pip chosen, Upgrade offered",
+                drawn && q == unanswered && js.at(chose, "answers") == js.list([js.list([js.text("Make a new one"), js.yes(false)]), js.list([js.text("Use Pip"), js.yes(true)])]) && js.at(chose, "go") == js.yes(true),
+                js.list([js.of(q), js.of(chose)]),
+            )
+        }
+        b.close(p)?
+    }
+
+    // a Yes that never lands (the page's own call for it refused, so the
+    // server never hears it): nothing made; a reload asks again
+    let page = b.open("${api.base}/move")?
+    b.viewport(page, 1280, 800, false)?
+    b.color_scheme(page, "light")?
+    if !(b.until(page, "!!$row?.querySelector('.move-into')", wait)) { fail base.oops("the question") }
+    b.eval(page, "(() => { let n = 1; const f = window.fetch; window.fetch = (u, o) => (String(u).endsWith('/yes') && n-- > 0 ? Promise.reject(new TypeError('Failed to fetch')) : f(u, o)); return true; })()")?
+    b.click(page, move_into_theirs_radio(wren, pip))?
+    b.click(page, "#move-page button.primary")?
+    let failed = b.until(page, "!!document.querySelector('#move-page .form-error') && !document.querySelector('#move-page button.primary').disabled && $row?.dataset.state === 'open'", os.secs(60))
+    let kept = b.eval(page, asked)?
+    let after_fail = move_into_theirs_pip_is(own, pip, api, session)?
+    // a move as staff read it, page by page
+    let operator = s.operator.clone()
+    b.reload(page)?
+    let again = b.until(page, "!!$row?.querySelector('.move-into')", wait) && b.eval(page, asked)? == js.of(unanswered)
+    s.ok(
+        "a Yes into Pip that never landed: the page says so, Pip still chosen, to try again; nothing made, the move still open; a reload asks again, nothing chosen",
+        failed && js.at(kept, "answers") == js.list([js.list([js.text("Make a new one"), js.yes(false)]), js.list([js.text("Use Pip"), js.yes(true)])]) && after_fail == was && js.at(move_into_theirs_state(api, operator, wren), "state") == js.text("open") && again,
+        js.obj([("kept", js.of(kept)), ("pip", js.of(after_fail)), ("move", js.of(move_into_theirs_state(api, operator, wren)))]),
+    )
+
+    if !(move_into_theirs_call(api, session, "PUT", "/api/fragments/$chat/archived", .Some(js.obj([("archived", js.yes(true))])))?.status == 200) { fail base.oops("Pip's chat archived") }
+    let hidden = move_into_theirs_archived(api, session, chat)
+    // the page read again, its list holding the chat archived
+    b.reload(page)?
+    if !(b.until(page, "!!$row?.querySelector('.move-into')", wait)) { fail base.oops("the question again") }
+    b.click(page, move_into_theirs_radio(wren, pip))?
+    b.click(page, "#move-page button.primary")?
+    let bound = b.until(page, "$row?.dataset.state === 'asked'", os.secs(60))
+    let _ = (try b.screenshot(page, paths.join(shots, "into-asked-1280-light.png")))
+    let m = move_into_theirs_state(api, operator, wren)
+    let now = move_into_theirs_pip_is(own, pip, api, session)?
+    let gone = b.eval(page, "!$row?.querySelector('.move-into') && !document.querySelector('#move-page button.primary')")?
+    let shown_again = s.eventually(wait, { => !move_into_theirs_archived(api, session, chat) })
+    let offers = move_into_theirs_call(api, session, "GET", "/api/migrations/offers", .None)?
+    let offered = (js.array(js.at(offers.body, "offers")).and_then({ move l => l.find({ o => js.at(o, "old") == js.of(wren) }) }) ?? std.json.Value.Null)
+    s.ok(
+        "Pip chosen, Upgrade: Wren's move is bound to Pip (asked), no agent or chat made, Pip's SOUL, memories, skill, agent.json and name as they were; nothing left to ask; its Yes named Pip's own chat, archived, which is in their list again",
+        hidden && bound && js.at(m, "agent") == js.of(identity) && js.at(m, "state") == js.text("asked") && now == was && gone == js.yes(true) && js.at(offered, "chat") == js.of(chat) && shown_again,
+        js.obj([("move", js.of(m)), ("pip", js.of(now)), ("offer", js.of(offered)), ("archived", js.of(move_into_theirs_archived(api, session, chat)))]),
+    )
+
+    // Pip took in Wren: it is no one else's, ever; another old agent of
+    // theirs is not asked about it, and its Yes into Pip is refused
+    let finch = "$run-c"
+    let people = seq.joined(before, [fragment.proto.migrations.RosterPerson { workos_id, email: "$run@old.test", agents: [a, agent(finch)] }])
+    if !(mover.push(fragment.proto.migrations.Roster { snapshot: "$run-into2", observed_ms: 1_800_000_000_000, people })?.status == 200) { fail base.oops("the roster again") }
+    let finch_row = "document.querySelector('#move-page .move-row[data-old=${std.json.encode(finch)}]')"
+    let shown = b.until(page, "!!$finch_row", wait)
+    let refused = move_into_theirs_call(api, session, "POST", "/api/migrations/offers/$finch/yes", .Some(js.obj([("agent", js.of(identity))])))?
+    let finch_asked = b.eval(page, "!!$finch_row?.querySelector('.move-into')")?
+    s.ok(
+        "Pip took in Wren, so it is no one else's: their other old agent is asked nothing about it, and a Yes into Pip for it is refused (409), changing nothing",
+        shown && finch_asked == js.yes(false) && refused.status == 409 && "$refused".contains("that agent took in another upgrade already") && js.at(move_into_theirs_state(api, operator, finch), "state") == js.text("open"),
+        js.obj([("refused", js.of("$refused")), ("finch", js.of(move_into_theirs_state(api, operator, finch)))]),
+    )
+    // Finch put off (Not now), so its offer covers none of the chats below
+    if !(move_into_theirs_call(api, session, "POST", "/api/migrations/offers/$finch/later", .Some(js.obj([])))?.status == 200) { fail base.oops("Finch put off") }
+
+    // the mover stages Wren: its import's routine on Pip's own tasks, and
+    // the person, on the page, taken to Pip's own chat
+    mover.run_once()?
+    let shown_chat = "(location.pathname === '/' && document.getElementById('move-page').hidden && new URLSearchParams((document.querySelector('#frames iframe:not([hidden])')?.dataset.src ?? '?').split('?')[1]).get('name') === ${std.json.encode(chat)})"
+    let arrived = b.until(page, shown_chat, os.secs(60))
+    e2e.sleep(os.ms(300))
+    let _ = (try b.screenshot(page, paths.join(shots, "into-arrived-1280-light.png")))
+    let stage = "$wren.p1.1"
+    let landed = s.eventually(os.secs(30), { => move_into_theirs_routine(pip, stage, api, session).is_some() })
+    let r = (move_into_theirs_routine(pip, stage, api, session) ?? std.json.Value.Null)
+    let end = move_into_theirs_pip_is(own, pip, api, session)?
+    s.ok(
+        "staged: Wren's import begins in Pip, its routine on Pip's own tasks as Pip, naming its stage and the skill, and the chat its Yes named; the person is taken to that chat; Pip's self still as it was, and still no other agent",
+        arrived && landed && js.at(r, "principal") == js.of(pip_npub) && (js.at(js.at(r, "body"), "text").as_str() is .Some(t) && t.contains("import-agent-home")) && js.at(js.at(r, "body"), "chat") == js.of(chat) && end == was && js.at(move_into_theirs_state(api, operator, wren), "state") == js.text("importing"),
+        js.obj([("routine", js.of(r)), ("pip", js.of(end)), ("move", js.of(move_into_theirs_state(api, operator, wren)))]),
+    )
+    b.close(page)?
+
+    // /move again, at 1280 and 390 px: Wren's row opens the chat its Yes
+    // named, as it imports (FIN-702)
+    let opened: Vec<std.json.Value> = []
+    for (width, height, phone) in [(1280u32, 800u32, false), (390u32, 844u32, true)] {
+        let p = b.open("${api.base}/move")?
+        b.viewport(p, width, height, phone)?
+        b.color_scheme(p, "light")?
+        let button = "[...($row?.querySelectorAll('button') ?? [])].find((x) => x.textContent === 'Open chat')"
+        let drawn = b.until(p, "!!$button", wait)
+        e2e.sleep(os.ms(300))
+        let _ = (try b.screenshot(p, paths.join(shots, "into-open-chat-$width-light.png")))
+        b.eval(p, "($button.click(), true)")?
+        let there = b.until(p, shown_chat, wait)
+        e2e.sleep(os.ms(300))
+        let _ = (try b.screenshot(p, paths.join(shots, "into-opened-$width-light.png")))
+        opened.push(js.obj([("width", js.of(width)), ("drawn", js.of(drawn)), ("there", js.of(there))]))
+        b.close(p)?
+    }
+    s.ok(
+        "at 1280 and 390 px, Wren's row on /move has Open chat, which opens the chat its import runs in, as its Yes named it",
+        opened.all({ o => js.at(o, "drawn") == js.yes(true) && js.at(o, "there") == js.yes(true) }),
+        js.of(opened),
+    )
+
+}
+
+priv const STATE: str = "(() => { const c = document.querySelector('#move-page input.check'); return { checked: c.checked, focused: document.activeElement === c, ring: c.matches(':focus-visible'), bring: !document.querySelector('#move-page button.primary').disabled }; })()"
+
+/// The move page's check, by keys alone: Tab to it, Space to uncheck it (a
+/// picture, its focus ring on), Space to check it again (a picture). What
+/// each left: checked, focused, its ring, Bring over enabled; and how it is
+/// drawn (`appearance`), its fill on and off.
+priv fn check_by_keys(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, shots: str, width: u32, scheme: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let at = js.of("$width $scheme")
+    for _ in 0..40 {
+        if b.eval(page, "document.activeElement?.matches('#move-page input.check') === true")? == js.yes(true) {
+            break
+        }
+        b.press(page, "Tab", false)?
+    }
+    b.press(page, " ", false)?
+    e2e.sleep(os.ms(200))
+    let off = b.eval(page, STATE)?
+    let empty = b.eval(page, "getComputedStyle(document.querySelector('#move-page input.check')).backgroundColor")?
+    let _ = (try b.screenshot(page, paths.join(shots, "move-unchecked-focus-$width-$scheme.png")))
+    b.press(page, " ", false)?
+    e2e.sleep(os.ms(200))
+    let on = b.eval(page, STATE)?
+    let fill = b.eval(page, "getComputedStyle(document.querySelector('#move-page input.check')).backgroundColor")?
+    let _ = (try b.screenshot(page, paths.join(shots, "move-checked-focus-$width-$scheme.png")))
+    let drawn = b.eval(page, "getComputedStyle(document.querySelector('#move-page input.check')).appearance")?
+    js.obj([
+        ("at", js.of(at)),
+        ("drawn", js.of(drawn)),
+        ("off", js.of(off)),
+        ("on", js.of(on)),
+        ("empty", js.of(empty)),
+        ("fill", js.of(fill)),
+    ])
+}
+
+/// The room a move-big computer has: less than its stage, more than what
+/// its import keeps on the disk.
+priv const BIG_ROOM: u64 = 24 * 1024 * 1024
+/// A git worktree's `.git` file in the old home: a path git refuses, so
+/// storage does (FIN-863).
+priv const WORKTREE_GIT: str = "workspace/candidate-1/.git"
+
+priv const MIB: u64 = 1024 * 1024
+
+// the old home: the fixture, and work larger than the computer's room
+priv fn move_big_pattern(n: u64, seed: u32) -> Vec<u8> {
+    // i.wrapping_mul(2_654_435_761), ^ seed, .rotate_right(11), its low byte: of
+    // 32 bits, so in 64 the product's high half is dropped, and the byte
+    // rotated down is bits 11 to 18
+    let made: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        let mixed = ((i * 2_654_435_761) & 0xffff_ffff) ^ seed.to_u64()
+        made.push(((mixed >> 11) & 0xff).to_u8())
+    }
+    made
+}
+
+priv fn move_big_run(api: fragment.e2e.api.Api, home: str, s: fragment.e2e.Suite, args: [str]) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.cli_data(args, s.cli_in_room(api, home, BIG_ROOM, args)?)?
+}
+
+priv fn move_big_file(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, p: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "GET", "/api/f/$name/file?path=${fragment.e2e.api.url_enc(p)}", .None)?
+}
+
+priv fn move_big_store(source: str, layout: str, name: str, storage: str, notes_arg: str, api: fragment.e2e.api.Api, home: str, s: fragment.e2e.Suite) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    move_big_run(api, home, s, ["home", "files", source.clone(), "--layout", layout.clone(), "--into", name.clone(), "--store", storage.clone(), "--notes", notes_arg.clone(), "--json"])?
+}
+
+priv fn move_big_note_of(notes: str, p: str) -> str {
+    paths.join(notes, "$p.offloaded.md")
+}
+
+priv fn move_big_record(note: str) -> Option<std.json.Value> needs { e2e.All } {
+    let text = (try files.read_to_string(note)).ok()?
+    let start = (try text.rfind("\n```json\n")).ok()? + "\n```json\n".len()
+    let end = (try text.find_from("\n```\n", start)).ok()?
+    (try js.parse(text[start..end])).ok()
+}
+
+// a file's own note, where it was, found by its record (a name too
+// long for `<name>.offloaded.md` has one named short)
+priv fn move_big_note_for(notes: str, p: str) -> Option<str> needs { e2e.All } {
+    let from = "/$p"
+    let dir = paths.join(notes, base.rsplit_once(p, "/").map_or("", { move pair => let (d, _) = pair; d }))
+    (try files.read_dir(dir)).ok()?.map({ e => e.path.clone() }).find({ n => n.ends_with(".offloaded.md") && (move_big_record(n) is .Some(r) && (js.at(r, "from").as_str() is .Some(f) && f.ends_with(from))) })
+}
+
+// where a note says its first file is in storage: its record's `at`, and
+// the file's path from it (or the name it is kept by, FIN-863)
+priv fn move_big_kept_at(notes: str, p: str) -> Option<str> needs { e2e.All } {
+    let r = move_big_record(move_big_note_for(notes, p)?)?
+    let f = js.nth(js.at(r, "files"), 0)
+    .Some("${js.at(r, "at").as_str()?}/${base.either(js.at(f, "stored").as_str(), js.at(f, "path").as_str())?}")
+}
+
+// count and hash every file of the stage: each in one place, whole
+// (in storage, where its note says), but those never read
+priv fn move_big_read(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, frag: str, path: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "GET", "/api/f/$frag/file?path=${fragment.e2e.api.url_enc(path)}", .None)?
+}
+
+// back, as the agent brings back what it offloads: within its room, and not past it
+priv fn move_big_back(api: fragment.e2e.api.Api, home: str, s: fragment.e2e.Suite, note: str) -> proc.Output needs { e2e.All } fails { base.Oops } {
+    s.cli_in_room(api, home, BIG_ROOM, ["offload", "--back", note.clone(), "--json"])?
+}
+
+priv fn move_big_short(deep_at: sorted.Map<str, str>, p: str, under: str, most: u64) -> bool needs { e2e.All } {
+    let name = base.rsplit_once(p, "/").map({ move pair => let (_, last) = pair; last }) ?? p
+    let at = deep_at.get_view(p) ?? ""
+    (try at.strip_prefix(under)).ok() is .Some(rest) && rest.len() <= most + 1 + name.len()
+}
+
+priv fn move_big_copy(api: fragment.e2e.api.Api, stage_at: str, k: fragment.nip98.Keys, into: str, q: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(k, "POST", "$stage_at/copy?into=$into&$q", .None)?
+}
+
+/// A file of the stage, by its path in it.
+priv fn move_big_staged(staged: [(str, Vec<u8>)], path: str) -> Option<Vec<u8>> {
+    for (f, b) in staged {
+        if f == path { return .Some(b.clone()) }
+    }
+    .None
+}
+
+/// Where a zip's first file starts (`zip.windows(4).position(…)`, else 0).
+priv fn move_big_first_file(zip: [u8]) -> u64 {
+    let at = 0u64
+    while at + 4 <= zip.len() {
+        if zip[at..at + 4] == b"PK\x03\x04" { return at }
+        at += 1
+    }
+    0
+}
+
+/// `path.is_file()`: false of nothing there.
+priv fn is_file(path: str) -> bool needs { e2e.All } {
+    (try files.metadata(path)) is .Ok(m) && m.is_file()
+}
+
+/// A move bigger than its new computer can hold (2026-11-18: an old
+/// agent's 47 GB import failed on a computer with about 10 GB free). The
+/// bound agent's CLI runs as a computer whose disk has less room than the
+/// stage (`Suite::cli_in_room`: no file may grow past it), as the agent
+/// (a key of its own, as its computer's egress signs). The old way,
+/// downloading the stage first, finds no room; the import reads the stage
+/// where the platform keeps it, and keeps on the disk only what it keeps.
+/// The reader's windows and refusals, and the files' rules, are
+/// host-tested (cli/src/home/).
+pub fn move_big(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("move-big", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Move]) {
+        return
+    }
+    let mover = fragment.fakes.mover.Mover.new(api.base, s.mover.clone())
+    defer mover.free()
+    let old = "${s.name("mb")}-o1"
+    let owner = api.person()?
+    let workos_id = s.workos()?.user(fragment.e2e.api.Api.email_of(owner)).id
+    let (agent_keys, agent) = fragment.e2e.lanes.delegation.agent_of(api, owner)?
+    let home = s.dir("move-big-agent")?
+    files.create_dir_all(paths.join(home, ".config/fragment")) catch { e => fail base.oops("$e") }
+    files.write_text(paths.join(home, ".config/fragment/config.json"), "${std.json.encode(js.obj([("secret_key", js.of(agent_keys.secret_hex()))]))}") catch { e => fail base.oops("$e") }
+
+    let zip_at = paths.join(s.dir("move-big-stage")?, "stage.zip")
+    // a file too deep for its own place in storage (FIN-755): an old
+    // export's run logs, past a repo path's 300 bytes where it was; one
+    // whose name is too long even for the short place (250 bytes); one
+    // named as a note is (FIN-757); and the old agent's own note, kept in
+    // its folder
+    let deep_dir = "workspace/finite-export-v2/run-1/stage/${std.text.join([n for n in 0..6].map({ i => "$i${std.text.repeat("d", 49)}" }), "/")}"
+    let (deep, deep_long, deep_noted) = ("$deep_dir/trace.bin", "$deep_dir/${std.text.repeat("n", 250)}", "$deep_dir/log.offloaded.md")
+    let extra = [
+        (deep.clone(), move_big_pattern(3 * MIB, 6)),
+        (deep_long.clone(), move_big_pattern(4096, 7)),
+        (deep_noted.clone(), b"# a run's log, named as a note is\n".clone()),
+        ("agent/hermes-home/old.offloaded.md", b"# Moved to storage\n\nthe old agent's own note\n".clone()),
+        ("workspace/videos/trip.mp4", move_big_pattern(40 * MIB, 1)),
+        ("workspace/photos/garden.jpg", move_big_pattern(3 * MIB, 2)),
+        ("workspace/datasets/readings.csv", move_big_pattern(6 * MIB, 3)),
+        // what the files' pick leaves: weights larger than the computer's
+        // room, a project's history (a hidden folder), a worktree's `.git`
+        // file (each at a path git refuses, FIN-863), a key file
+        ("workspace/models/llama.gguf", move_big_pattern(30 * MIB, 4)),
+        ("workspace/projects/app/.git/HEAD", b"ref: refs/heads/main\n".clone()),
+        ("workspace/projects/app/.git/objects/ab/cdef", move_big_pattern(4096, 5)),
+        (WORKTREE_GIT, b"gitdir: /home/hermes/workspace/projects/app/.git/worktrees/candidate-1\n".clone()),
+        ("workspace/projects/app/.env", b"TOKEN=not-read".clone()),
+    ]
+    let staged = fragment.fakes.old_home.stage(fragment.devstack.repo_root(), zip_at, extra)?
+    let zip = files.read(zip_at) catch { e => fail base.oops("$e") }
+    let bytes: u64 = staged.map({ pair => let (_, b) = pair; b.len() }).fold(0, { sum, x => sum + x })
+    if !(zip.len() > 2 * BIG_ROOM) { fail base.oops("the stage is larger than the computer's room") }
+    mover.home(zip.clone(), 16 * MIB, staged.len(), bytes)
+    let layout = fragment.fakes.old_home.layout(fragment.devstack.repo_root())
+
+    // Yes with this agent, and staged
+    let people: Vec<fragment.proto.migrations.RosterPerson> = [person(workos_id, [old.clone()])]
+    let r = mover.push(fragment.proto.migrations.Roster { snapshot: "$old-s1", observed_ms: 1_800_000_000_000, people })?
+    if !(r.status == 200) { fail base.oops("the roster: ${r.status} ${e2e.said(r.body)}") }
+    let visit = api.unsigned("POST", "/api/test/migrations", .Some(js.obj([("op", js.text("visit")), ("who", js.of(fragment.e2e.api.Api.email_of(owner)))])))?
+    if !(visit.status == 200) { fail base.oops("its owner opens the move: $visit") }
+    let yes = api.unsigned("POST", "/api/test/migrations", .Some(js.obj([("op", js.text("answer")), ("old", js.of(old)), ("answer", js.text("yes")), ("agent", js.of(agent))])))?
+    if !(yes.status == 200) { fail base.oops("Yes: $yes") }
+    mover.run_once()?
+    let stage = "$old.p1.1"
+    let stage_at = "/api/migrations/stages/$stage"
+    let opened = api.signed(agent_keys, "POST", "$stage_at/open", .Some(js.obj([])))?
+    if !(opened.status == 200 && js.at(js.at(opened.body, "manifest"), "zip_bytes") == js.of(zip.len())) { fail base.oops("the agent opens its stage: $opened") }
+
+    // the old way: the stage downloaded onto the computer first, which has no room for it
+    let url = "${api.base}$stage_at/zip"
+    let now = fragment.e2e.api.now_s()
+    let curl = proc.Command.new("curl").args(["-fsS", "-o"]).arg(paths.join(home, "home.zip")).args(["-H", "authorization: ${agent_keys.header("GET", url, b"", now)}", url])
+    let downloaded = fragment.e2e.with_room(move curl, BIG_ROOM).output() catch { e => fail base.oops("$e") }
+    let held = (try files.metadata(paths.join(home, "home.zip"))).map({ move m => m.len }).ok() ?? 0
+    s.ok(
+        "the old way, downloading the stage first, finds no room on a computer smaller than it: the download fails partway",
+        !downloaded.status.success() && held <= BIG_ROOM,
+        "${e2e.debug(downloaded.status.code())} $held bytes: ${std.text.from_utf8_lossy(downloaded.stderr)}",
+    )
+    let _ = try files.remove_file(paths.join(home, "home.zip"))
+
+    // the import reads it where it is
+    let source = "stage:$stage"
+    let survey = move_big_run(api, home, s, ["home", "survey", source.clone(), "--layout", layout.clone(), "--json"])?
+    s.ok(
+        "the survey reads the stage in place: its files, the cap's pick of its work, its skills",
+        js.at(js.at(survey, "source"), "kind") == js.text("stage")
+            && (js.at(js.at(survey, "source"), "files").as_u64() ?? 0) + js.array(js.at(js.at(survey, "source"), "skipped")).map_or(0u64, { move x => x.len() }) == staged.len()
+            && (js.at(js.at(js.at(survey, "files"), "brought"), "files").as_u64() is .Some(n) && n >= 3),
+        js.obj([("source", js.of(js.at(survey, "source"))), ("files", js.of(js.at(js.at(survey, "files"), "brought")))]),
+    )
+    let made = s.create(api, owner, "old-files")?
+    let name = "${(js.at(made, "name").as_str() ?? "")}"
+    let r = api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    if !(r.status == 200) { fail base.oops("its files' fragment made members-only: $r") }
+    let r = api.signed(owner, "PUT", "/api/f/$name/members/$agent", .Some(js.obj([("role", js.text("editor"))])))?
+    if !(r.status == 200) { fail base.oops("the agent edits it: $r") }
+    let brought = move_big_run(api, home, s, ["home", "files", source.clone(), "--layout", layout.clone(), "--into", name.clone(), "--json"])?
+    // every file it says it brought reads back whole where it went
+    let whole: Vec<str> = []
+    let bad: Vec<str> = []
+    for (path, want) in staged {
+        let .Some(rel) = (try path.strip_prefix("workspace/")).ok() else { continue }
+        // past a repo path in the files too: left for storage, never asked for here
+        if path.starts_with(deep_dir) {
+            continue
+        }
+        match move_big_file(api, owner, name, "files/$rel")? {
+            r if r.status == 200 && r.bytes == want => whole.push(rel),
+            r if r.status == 404 => {}
+            r => bad.push("$rel: ${r.status} (${r.bytes.len()} bytes)"),
+        }
+    }
+    s.ok(
+        "its files come from the stage into a fragment of files, each it says it brought read back whole, the video larger than the computer's room among them",
+        js.at(brought, "files").as_u64() == .Some(whole.len()) && whole.len() >= 3 && bad.is_empty() && whole.contains("videos/trip.mp4"),
+        js.obj([("brought", js.of(brought)), ("whole", js.of(whole)), ("bad", js.of(bad))]),
+    )
+    let kept = disk_used(home)
+    s.ok("what the import keeps on the computer is within its room: the stage never came onto it", kept <= BIG_ROOM, "$kept bytes")
+
+    // nothing left behind: the rest of the home kept in storage, a note where each was
+    let storage = "${(js.at(s.create(api, owner, "storage")?, "name").as_str() ?? "")}"
+    let r = api.signed(owner, "PUT", "/api/f/$storage/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    if !(r.status == 200) { fail base.oops("its storage made members-only: $r") }
+    let r = api.signed(owner, "PUT", "/api/f/$storage/members/$agent", .Some(js.obj([("role", js.text("editor"))])))?
+    if !(r.status == 200) { fail base.oops("the agent edits its storage: $r") }
+    let notes = paths.join(home, "old-agent/home")
+    let notes_arg = notes.clone()
+    let all = move_big_store(source, layout, name, storage, notes_arg, api, home, s)?
+    let stored = js.at(all, "stored")
+    let deeps = [deep.clone(), deep_long.clone(), deep_noted.clone()]
+    // at paths git refuses (FIN-863), each kept alone too
+    let refused = [WORKTREE_GIT, "workspace/projects/app/.git/HEAD", "workspace/projects/app/.git/objects/ab/cdef"]
+    let deep_at: sorted.Map<str, str> = sorted.Map.new()
+    for p in seq.joined(deeps, refused) {
+        deep_at.insert(p.clone(), move_big_kept_at(notes, p) ?? "")
+    }
+    let deep_notes: Vec<Option<str>> = seq.map(deeps, { p => move_big_note_for(notes, p) })
+    // each file a note keeps, by its path in the stage: where its record
+    // says its bytes are, under the record's `at` by its path (or the name
+    // it is kept by, FIN-863), in parts when past one, each part's length.
+    // Every caller's part is the platform's `storePartBytes` (FIN-758): the
+    // person's upload bound here, under a zone's, so the agent keeps the
+    // weights in parts. A note naming another fragment or part is off.
+    let by_note: sorted.Map<str, Vec<(str, u64)>> = sorted.Map.new()
+    let off_notes: Vec<std.json.Value> = []
+    for note in notes_under(notes) {
+        let .Some(r) = move_big_record(note) else { continue }
+        let .Some(dir) = paths.parent(note).and_then({ move d => paths.strip_prefix(d, notes) }) else { continue }
+        let (at, part) = ((js.at(r, "at").as_str() ?? ""), (js.at(r, "partBytes").as_u64() ?? 0))
+        if js.at(r, "fragment") != js.of(storage) || part != fragment.e2e.UPLOAD_MAX_BYTES {
+            off_notes.push(js.obj([
+                ("note", js.of("${note}")),
+                ("fragment", js.of(js.at(r, "fragment"))),
+                ("partBytes", js.of(js.at(r, "partBytes"))),
+            ]))
+            continue
+        }
+        for f in js.items(js.at(r, "files")) {
+            let .Some(rel) = js.at(f, "path").as_str() else { continue }
+            let .Some(size) = js.at(f, "size").as_u64() else { continue }
+            let kept = (js.at(f, "stored").as_str() ?? rel)
+            let n = if size == 0 { 1 } else { (size + part - 1) / part }
+            let parts: Vec<(str, u64)> = match n {
+                1 => [("$at/$kept", size)],
+                _ => [("$at/$kept.part-${base.fmt(i, "04")}-of-${base.fmt(n, "04")}", std.num.min((size - (i - 1) * part), part)) for i in 1..=n],
+            }
+            by_note.insert(if dir.is_empty() { "$rel" } else { "$dir/$rel" }, parts)
+        }
+    }
+    let here = 0u64
+    let there = 0u64
+    let unread = 0u64
+    let wrong: Vec<str> = []
+    let parted: Vec<str> = []
+    for (path, want) in staged {
+        let in_files: Option<fragment.e2e.api.Reply> = match (try path.strip_prefix("workspace/")).ok() {
+            .Some(rel) => .Some(move_big_read(api, owner, name, "files/$rel")?),
+            .None => .None,
+        }
+        // its parts read in order, each its length, and joined; one no
+        // note names is not kept (its own place in storage looked at too)
+        let (storage_status, in_storage): (u16, Option<Vec<u8>>) = match by_note.get_view(path) {
+            .Some(parts) => {
+                let bytes: Vec<u8> = []
+                let status = 200u16
+                for i in 0..parts.len() {
+                    let (part, len) = parts[i]
+                    let r = move_big_read(api, owner, storage, part)?
+                    if r.status != 200 || r.bytes.len() != len {
+                        status = if r.status == 200 { 0 } else { r.status }
+                        break
+                    }
+                    bytes.append_cloned(r.bytes)
+                }
+                if parts.len() > 1 {
+                    parted.push(path.clone())
+                }
+                (status, (if (status == 200) { .Some(bytes) } else { .None }))
+            }
+            .None => (move_big_read(api, owner, storage, "home/$path")?.status, .None),
+        }
+        let files_status = if in_files is .Some(r) { r.status } else { 404u16 }
+        match ((in_files is .Some(r) && r.status == 200 && r.bytes == want), (in_storage is .Some(b) && b == want)) {
+            (true, false) => { here += 1 }
+            (false, true) => { there += 1 }
+            (false, false) if path.ends_with("/.env") && files_status == 404 && storage_status == 404 => { unread += 1 }
+            _ => wrong.push("$path: files $files_status storage $storage_status"),
+        }
+    }
+    let manifest = (js.at(js.at(opened.body, "manifest"), "files").as_u64() ?? 0)
+    s.ok(
+        "nothing is left behind: every file of the stage, counted against its manifest and hashed, is in the files or kept whole in storage where its note says (the weights, past one part, in parts), but a key file, never read",
+        wrong.is_empty()
+            && off_notes.is_empty()
+            && here + there + unread == manifest
+            && unread == 1
+            && there >= 10
+            && js.at(stored, "files").as_u64() == .Some(there)
+            && js.at(all, "unread") == js.of(1i64)
+            && parted.contains("workspace/models/llama.gguf"),
+        js.obj([
+            ("here", js.of(here)),
+            ("there", js.of(there)),
+            ("unread", js.of(unread)),
+            ("manifest", js.of(manifest)),
+            ("wrong", js.of(wrong)),
+            ("off_notes", js.of(off_notes)),
+            ("parted", js.of(parted)),
+            ("stored", js.of(stored)),
+        ]),
+    )
+    // the work kept is one note (within a note's bounds), larger than the room
+    let weights = move_big_note_of(notes, "workspace")
+    let left = "${std.text.from_utf8_lossy(move_big_read(api, owner, name, "left-behind.md")?.bytes)}"
+    s.ok(
+        "a note where each kept folder or file was, laid out as the old home, and the files' list says where the rest is",
+        is_file(weights) && ((try files.read_to_string(weights)).ok() ?? "").contains("`$storage`") && is_file(move_big_note_of(notes, "agent")) && left.starts_with("# Kept in storage") && left.contains(storage),
+        js.obj([("notes", js.of(js.at(stored, "notes_written"))), ("left", js.of(seq.first_of(left.lines(), 3)))]),
+    )
+    let kept = disk_used(home)
+    s.ok("the rest of the home never came onto the computer: what it keeps there is still within its room", kept <= BIG_ROOM, "$kept bytes")
+    let agent_back = move_big_back(api, home, s, move_big_note_of(notes, "agent"))?
+    let soul = move_big_staged(staged, "agent/hermes-home/SOUL.md") ?? []
+    let too_big = move_big_back(api, home, s, weights)?
+    s.ok(
+        "a note comes back as `fragment offload` brings one back, each file checked against the old one; one larger than the computer's room does not, and its note stays",
+        agent_back.status.success() && (try files.read(paths.join(notes, "agent/hermes-home/SOUL.md"))).ok() == .Some(soul) && !files.exists(move_big_note_of(notes, "agent")) && !too_big.status.success() && is_file(weights),
+        "${std.text.from_utf8_lossy(agent_back.stdout)} | ${std.text.from_utf8_lossy(too_big.stdout)}",
+    )
+    // each back: trace.bin by its note, the others by where they were
+    let deep_backs: Vec<std.json.Value> = []
+    for (p, note) in seq.zip(deeps, deep_notes) {
+        let want = move_big_staged(staged, p)
+        let out = move_big_back(api, home, s, if p == deep { note.clone() ?? "" } else { paths.join(notes, p) })?
+        let ok = out.status.success() && want.is_some() && (try files.read(paths.join(notes, p))).ok() == want && (note is .Some(n) && !files.exists(n))
+        deep_backs.push(js.obj([
+            ("ok", js.of(ok)),
+            ("note", js.of(note)),
+            ("out", js.of(std.text.from_utf8_lossy(out.stdout))),
+            ("err", js.of(std.text.from_utf8_lossy(out.stderr))),
+        ]))
+    }
+    s.ok(
+        "a file too deep for its own place is kept whole under a short one (a shorter one for a long name, its note named short), its note where it was, and comes back there by its own name (one named as a note is too), checked against the old one",
+        move_big_short(deep_at, deep, "home/.long/", 24) && move_big_short(deep_at, deep_noted, "home/.long/", 24) && move_big_short(deep_at, deep_long, ".long/", 16) && deep_backs.all({ b => js.at(b, "ok") == js.yes(true) }),
+        js.obj([("at", js.obj(deep_at.pairs().map({ pair => let (p, at) = pair; (p.clone(), js.of(at)) }))), ("backs", js.of(deep_backs))]),
+    )
+    // each back by where it was
+    let git_backs: Vec<std.json.Value> = []
+    for p in refused {
+        let want = move_big_staged(staged, p)
+        let note = move_big_note_for(notes, p)
+        let out = move_big_back(api, home, s, paths.join(notes, p))?
+        let ok = out.status.success() && want.is_some() && (try files.read(paths.join(notes, p))).ok() == want && (note is .Some(n) && n == move_big_note_of(notes, p) && !files.exists(n))
+        git_backs.push(js.obj([
+            ("ok", js.of(ok)),
+            ("at", js.of(deep_at.get_view(p) ?? "")),
+            ("out", js.of(std.text.from_utf8_lossy(out.stdout))),
+            ("err", js.of(std.text.from_utf8_lossy(out.stderr))),
+        ]))
+    }
+    s.ok(
+        "a file at a path git refuses (a worktree's `.git` file, a project's history) is kept whole under a short place, the `.git` file by another name, its note where it was, and comes back there by its own name, checked against the old one",
+        refused.all({ p => move_big_short(deep_at, p, "home/.long/", 24) }) && (deep_at.get_view(WORKTREE_GIT) ?? "").ends_with("/~git") && git_backs.all({ b => js.at(b, "ok") == js.yes(true) }),
+        js.obj([("backs", js.of(git_backs))]),
+    )
+    let again = move_big_store(source, layout, name, storage, notes_arg, api, home, s)?
+    s.ok(
+        "again, nothing more is kept: what its notes name, and what came back, is kept already",
+        js.at(js.at(again, "stored"), "files") == js.of(0i64) && js.at(js.at(again, "stored"), "already") == js.at(stored, "files") && js.at(again, "files") == js.of(0i64),
+        js.at(again, "stored"),
+    )
+    // what its owner sees: the files, and their storage, each a page of files
+    for f in [name.clone(), storage.clone()] {
+        let deployed = s.cli_in_room(api, home, BIG_ROOM, ["deploy", f.clone()])?
+        if !(deployed.status.success()) { fail base.oops("the agent deploys $f: ${std.text.from_utf8_lossy(deployed.stderr)}") }
+    }
+    owner_sees(mut s, api, owner, [(name.clone(), "files", "files"), (storage.clone(), "storage", "home")])?
+
+    // the copy, stage to blobs on the platform: the bound agent's alone,
+    // into a fragment it (or its owner, `for`) edits, within the zip and
+    // its upload limit
+    let (at, len) = (move_big_first_file(zip), 2 * MIB)
+    let range = "offset=$at&bytes=$len"
+    let want = fragment.core.blob.sha256_hex(zip[at..at + len])
+    let mine = move_big_copy(api, stage_at, agent_keys, name, range)?
+    let held = api.signed(owner, "GET", "/api/f/$name/blobs/$want", .None)?
+    s.ok(
+        "the bound agent copies a range of its stage into a fragment it edits, on the platform: the blob of those bytes",
+        mine.status == 200 && js.at(mine.body, "sha256") == js.of(want) && js.at(mine.body, "bytes") == js.of(len) && held.status == 200 && held.bytes == zip[at..at + len],
+        "$mine | ${held.status}",
+    )
+    let owners = "${(js.at(s.create(api, owner, "owners")?, "name").as_str() ?? "")}"
+    let me = "${(js.at(api.signed(owner, "GET", "/api/identities/me", .None)?.body, "id").as_str() ?? "")}"
+    let for_owner = move_big_copy(api, stage_at, agent_keys, owners, "$range&for=$me")?
+    let as_itself = move_big_copy(api, stage_at, agent_keys, owners, range)?
+    s.ok(
+        "acting for its owner, it copies into its owner's fragment it is no member of, as its computer's egress signs; as itself, the fragment refuses it (403)",
+        for_owner.status == 200 && js.at(for_owner.body, "sha256") == js.of(want) && api.signed(owner, "GET", "/api/f/$owners/blobs/$want", .None)?.status == 200 && as_itself.status == 403,
+        "$for_owner | $as_itself",
+    )
+    let stranger = api.person()?
+    let theirs = move_big_copy(api, stage_at, stranger, name, range)?
+    let past = move_big_copy(api, stage_at, agent_keys, name, "offset=${zip.len() - len + 1}&bytes=$len")?
+    let over = move_big_copy(api, stage_at, agent_keys, name, "offset=0&bytes=${fragment.proto.limits.BLOB_MAX_BYTES + 1}")?
+    let none = move_big_copy(api, stage_at, agent_keys, name, "offset=0&bytes=0")?
+    s.ok(
+        "a copy is refused to anyone but the bound agent (403), past the zip's end (400), past its upload limit (413), and of nothing (400)",
+        theirs.status == 403 && past.status == 400 && over.status == 413 && none.status == 400,
+        "${theirs.status} ${past.status} ${over.status} ${none.status}",
+    )
+
+    let done = api.signed(agent_keys, "POST", "$stage_at/done", .Some(js.obj([("ok", js.yes(true))])))?
+    let after = move_big_copy(api, stage_at, agent_keys, name, range)?
+    s.ok("it says it is done: the move waits for staff, and its stage copies no more (409)", done.status == 200 && js.at(done.body, "state") == js.text("retiring") && after.status == 409, "$done | ${after.status}")
+
+}
+
+/// Each of `pages` (a fragment, what to call its picture, and a folder its
+/// page of files lists) as `owner` opens it from their apps, in Chrome, at
+/// 1280 and 390 px, light and dark: its picture taken once the page in its
+/// frame lists that folder (no Chrome, none).
+priv fn owner_sees(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, pages: [(str, str, str)]) needs { e2e.All } fails { base.Oops } {
+    let .Some(b) = s.browser()? else {
+        os.line("      (no Chrome: no pictures of the owner's pages)")
+        return
+    }
+    defer b.end()
+    let shots = s.dir("move-big")?
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(owner))?
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let wait = os.secs(30)
+    for (name, called, folder) in pages {
+        let row = "document.querySelector(${std.json.encode("#apps [data-key=\"app:$name\"]")})"
+        let lists = "(document.body?.innerText ?? '').split(/\\s+/).includes(${std.json.encode(folder)})"
+        let seen: Vec<(str, bool)> = []
+        for (width, height, phone) in [(1280u32, 800u32, false), (390u32, 844u32, true)] {
+            for scheme in ["light", "dark"] {
+                let page = b.open("${api.base}/")?
+                b.viewport(page, width, height, phone)?
+                b.color_scheme(page, scheme)?
+                let opened = b.until(page, "!!$row", wait) && {
+                    b.eval(page, "($row.click(), true)")?
+                    b.until(page, "!!document.querySelector('.viewer iframe')", wait)
+                }
+                let shown = opened && s.eventually(wait, { => (try b.eval_in_frame(page, name, lists)).ok() == .Some(js.yes(true)) })
+                e2e.sleep(os.ms(500))
+                let _ = (try b.screenshot(page, paths.join(shots, "$called-$width-$scheme.png")))
+                seen.push(("$width-$scheme", shown))
+                b.close(page)?
+            }
+        }
+        s.ok("its owner opens its $called from their apps: a page of its files, listing $folder/, at 1280 and 390 px, light and dark", seen.all({ pair => let (_, shown) = pair; shown }), js.list(seen.map({ pair => let (at, shown) = pair; js.list([js.of(at), js.of(shown)]) })))
+    }
+    os.line("      (screenshots: ${shots})")
+
+}
+
+/// The bytes the files under `dir` hold.
+/// The notes under `dir`, at any depth.
+priv fn notes_under(dir: str) -> Vec<str> needs { e2e.All } {
+    let .Ok(listed) = try files.read_dir(dir) else { return [] }
+    seq.flat_map(listed, { e => match e.kind {
+            .Dir => notes_under(e.path),
+            .File if e.name.ends_with(".offloaded.md") => [e.path.clone()],
+            _ => [],
+        }
+        })
+}
+
+priv fn disk_used(dir: str) -> u64 needs { e2e.All } {
+    let .Ok(listed) = try files.read_dir(dir) else { return 0 }
+    let sizes: Vec<u64> = listed.map({ e => match e.kind {
+        .Dir => disk_used(e.path),
+        .File => (try files.metadata(e.path)).map({ move m => m.len }).ok() ?? 0,
+        _ => 0,
+    }
+    })
+    sizes.fold(0, { sum, x => sum + x })
+}

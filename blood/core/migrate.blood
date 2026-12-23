@@ -1,0 +1,571 @@
+/// Versioned schemas for the platform's own Durable Objects: `Fragment`'s
+/// supervisor, `Registry`, `Principal`, `Ledger`, `Computer`,
+/// `SearchIndex` and `Vault` (an app facet's SQLite is its author's). Each class declares its steps in
+/// order, one SQL file each under `crates/core/migrations/<class>/`. An
+/// object keeps the steps it took in its `_schema` table, one row each
+/// (the step's number, name and SHA-256, whether it ran or was adopted,
+/// and when), and `migrate` brings it to its class's newest step as it
+/// starts, in one transaction (the cell's `schema.rs`): a step that fails
+/// rolls every step back, and the object's version stays as it was.
+/// Durable Objects refuse `PRAGMA user_version` (`SQLITE_AUTH` under
+/// workerd, 2026-10-19), hence the table.
+///
+/// An object refuses its code (`SchemaError`; every call answers
+/// `schema_refused`) when it holds a version newer than its code knows
+/// (a rollback to older code), a step another code declared under the same
+/// number (another branch's step migrated it), or tables from before
+/// versions that are not step 1's. Nothing is guessed and nothing is
+/// changed: a reset is the operator's call (Paul's).
+///
+/// **Objects made before versions** (all of them, until 2026-10-19) hold
+/// tables and no `_schema`. Step 1 runs on them as the schema ran at every
+/// start until then (`IF NOT EXISTS`: it makes the tables a later commit
+/// added), and the object is adopted at version 1 only when everything it
+/// then holds is step 1's, text for text (whitespace aside), or a shape
+/// `Class::variants` names with the statement that makes it step 1's.
+///
+/// **Adding a step** (a column, an index, a table, a table rebuilt):
+///
+/// 1. Write `crates/core/migrations/<class>/<NNNN>_<name>.sql`, numbered
+///    one after the last, its name lower case with `_`. Plain SQL, no
+///    `BEGIN` or `COMMIT` (the runner's transaction holds it): `ALTER
+///    TABLE t ADD COLUMN c INTEGER NOT NULL DEFAULT 0` (a `NOT NULL`
+///    column needs a default), a `CREATE TABLE` or `CREATE INDEX`, or a
+///    rebuild (create the new table, `INSERT INTO … SELECT`, drop the old,
+///    `ALTER TABLE … RENAME TO`).
+/// 2. Add a `step!` for it at the end of its class's `steps`, below.
+/// 3. Run `cargo xtask schema-lock`, which appends it to
+///    `crates/core/migrations/schema.lock`, and commit both. `cargo xtask
+///    check` fails until the lock names every step as declared.
+///
+/// For example, the two `fenced` columns of #369, which its
+/// `cell/src/columns.rs` adds if missing as objects start, are a step of
+/// the Registry's and one of the Computer's, and `columns.rs` goes. Two
+/// files of one line each, `registry/0002_identities_fenced.sql` (`ALTER
+/// TABLE identities ADD COLUMN fenced INTEGER NOT NULL DEFAULT 0;`) and
+/// `computer/0002_agents_fenced.sql` (`ALTER TABLE agents ADD COLUMN
+/// fenced INTEGER NOT NULL DEFAULT 0;`), are declared after the baselines:
+/// `Step { name: "identities_fenced", sql: EMBED_REGISTRY_0002_IDENTITIES_FENCED_SQL }` in
+/// `REGISTRY`, and `Step { name: "agents_fenced", sql: EMBED_COMPUTER_0002_AGENTS_FENCED_SQL }`
+/// in `COMPUTER`. The baselines' `CREATE TABLE`s stay as they are.
+///
+/// Never edit, renumber or remove a step once it is merged: objects hold
+/// steps by number and SHA, and refuse code whose history differs. Two
+/// branches that add the same number conflict in the lock; renumber the
+/// later one.
+namespace fragment.core.migrate
+
+/// A Durable Object class's schema.
+pub struct Class {
+    /// The class's name, as the Worker binds it.
+    pub name: str,
+    /// Its steps, oldest first: version `n` is `steps[n - 1]`.
+    pub steps: Vec<Step>,
+    /// Shapes of step 1's objects that objects made before versions may
+    /// hold, each with the statement that makes it step 1's.
+    pub variants: Vec<Variant>,
+    /// The tables a life's end keeps (`remake`): the ended lives', or the
+    /// one row a wipe leaves. Every other table is the life's. Each is
+    /// made by one of its steps: step 1's every object holds, a later
+    /// step's those that ran it.
+    pub kept: Vec<str>,
+}
+
+/// One step of a class's schema: its name (the file's, after its number)
+/// and its SQL.
+pub struct Step {
+    pub name: str,
+    pub sql: str,
+}
+
+/// An object step 1 makes, as an object made before versions holds it
+/// instead (`sql`, as SQLite keeps it), and the statement that makes it
+/// step 1's (`fix`).
+pub struct Variant {
+    pub name: str,
+    pub sql: str,
+    pub fix: str,
+    /// Why such objects exist: the commits that made them.
+    pub why: str,
+}
+
+/// The most steps a class declares: a bound on every read of `_schema`.
+pub const STEPS_MAX: u64 = 1000
+/// The most schema objects (tables, indexes, triggers) an object holds:
+/// a bound on every read of `sqlite_master`.
+pub const OBJECTS_MAX: u64 = 1000
+/// The differences a refusal names; the rest it counts.
+pub const DIFFERENCES_SHOWN_MAX: u64 = 8
+
+pub const FRAGMENT: Class = Class {
+    name: "Fragment",
+    steps: [
+        Step { name: "baseline", sql: EMBED_FRAGMENT_0001_BASELINE_SQL },
+        Step { name: "listed", sql: EMBED_FRAGMENT_0002_LISTED_SQL },
+        Step { name: "record_schedules", sql: EMBED_FRAGMENT_0003_RECORD_SCHEDULES_SQL },
+        Step { name: "search_forget", sql: EMBED_FRAGMENT_0004_SEARCH_FORGET_SQL },
+        Step { name: "ended_search", sql: EMBED_FRAGMENT_0005_ENDED_SEARCH_SQL },
+        Step { name: "installed_forward_only", sql: EMBED_FRAGMENT_0006_INSTALLED_FORWARD_ONLY_SQL },
+        Step { name: "making", sql: EMBED_FRAGMENT_0007_MAKING_SQL },
+        Step { name: "newest", sql: EMBED_FRAGMENT_0008_NEWEST_SQL },
+        Step { name: "inbox_forward_only", sql: EMBED_FRAGMENT_0009_INBOX_FORWARD_ONLY_SQL },
+        Step { name: "face_forward_only", sql: EMBED_FRAGMENT_0010_FACE_FORWARD_ONLY_SQL },
+        Step { name: "record_author", sql: EMBED_FRAGMENT_0011_RECORD_AUTHOR_SQL },
+        Step { name: "pending_code", sql: EMBED_FRAGMENT_0012_PENDING_CODE_SQL },
+        Step { name: "ended_doors", sql: EMBED_FRAGMENT_0013_ENDED_DOORS_SQL },
+        Step { name: "trigger_kinds", sql: EMBED_FRAGMENT_0014_TRIGGER_KINDS_SQL },
+        Step { name: "askers", sql: EMBED_FRAGMENT_0015_ASKERS_SQL },
+        Step { name: "carried_asks", sql: EMBED_FRAGMENT_0016_CARRIED_ASKS_SQL },
+        Step { name: "asks", sql: EMBED_FRAGMENT_0017_ASKS_SQL },
+        Step { name: "owner_ask", sql: EMBED_FRAGMENT_0018_OWNER_ASK_SQL },
+        Step { name: "call_grants", sql: EMBED_FRAGMENT_0019_CALL_GRANTS_SQL },
+        Step { name: "schedule_when", sql: EMBED_FRAGMENT_0020_SCHEDULE_WHEN_SQL },
+        Step { name: "agent_wakes_forward_only", sql: EMBED_FRAGMENT_0021_AGENT_WAKES_FORWARD_ONLY_SQL },
+        Step { name: "agent_host_forward_only", sql: EMBED_FRAGMENT_0022_AGENT_HOST_FORWARD_ONLY_SQL },
+        Step { name: "comments", sql: EMBED_FRAGMENT_0023_COMMENTS_SQL },
+        Step { name: "channel_joins", sql: EMBED_FRAGMENT_0024_CHANNEL_JOINS_SQL },
+        Step { name: "chat_departures", sql: EMBED_FRAGMENT_0025_CHAT_DEPARTURES_SQL },
+        Step { name: "chat_subject", sql: EMBED_FRAGMENT_0026_CHAT_SUBJECT_SQL },
+    ],
+    variants: [Variant {
+        name: "members",
+        sql: "CREATE TABLE members ( principal TEXT PRIMARY KEY, role TEXT NOT NULL, added_by TEXT NOT NULL, added_at INTEGER NOT NULL, kind TEXT, owner TEXT, people_only INTEGER NOT NULL DEFAULT 0)",
+        fix: "ALTER TABLE members DROP COLUMN people_only",
+        why: "people-only shares (#116, 2026-10-03) until they went (#313, 2026-10-13): unread and unwritten since, at its default",
+    }],
+    kept: ["ended", "ended_index", "ended_repos", "ended_agents", "ended_doors", "ended_errors"],
+}
+
+pub const REGISTRY: Class = Class {
+    name: "Registry",
+    steps: [
+        Step { name: "baseline", sql: EMBED_REGISTRY_0001_BASELINE_SQL },
+        Step { name: "connection_signins", sql: EMBED_REGISTRY_0002_CONNECTION_SIGNINS_SQL },
+        Step { name: "trial_hold_attempts", sql: EMBED_REGISTRY_0003_TRIAL_HOLD_ATTEMPTS_SQL },
+        Step { name: "connection_fences", sql: EMBED_REGISTRY_0004_CONNECTION_FENCES_SQL },
+        Step { name: "invites_answered", sql: EMBED_REGISTRY_0005_INVITES_ANSWERED_SQL },
+        Step { name: "connection_accounts", sql: EMBED_REGISTRY_0006_CONNECTION_ACCOUNTS_SQL },
+        Step { name: "public_addresses", sql: EMBED_REGISTRY_0007_PUBLIC_ADDRESSES_SQL },
+        Step { name: "org_content", sql: EMBED_REGISTRY_0008_ORG_CONTENT_SQL },
+        Step { name: "key_sessions", sql: EMBED_REGISTRY_0009_KEY_SESSIONS_SQL },
+        Step { name: "comp_until", sql: EMBED_REGISTRY_0010_COMP_UNTIL_SQL },
+        Step { name: "connection_signin_access", sql: EMBED_REGISTRY_0011_CONNECTION_SIGNIN_ACCESS_SQL },
+        Step { name: "move_comps_open", sql: EMBED_REGISTRY_0012_MOVE_COMPS_OPEN_SQL },
+        Step { name: "wipe_revokes", sql: EMBED_REGISTRY_0013_WIPE_REVOKES_SQL },
+        Step { name: "wipe_revokes_ended", sql: EMBED_REGISTRY_0014_WIPE_REVOKES_ENDED_SQL },
+        Step { name: "connection_imports", sql: EMBED_REGISTRY_0015_CONNECTION_IMPORTS_SQL },
+        Step { name: "site_signins_by_fragment", sql: EMBED_REGISTRY_0016_SITE_SIGNINS_BY_FRAGMENT_SQL },
+        Step { name: "site_lives", sql: EMBED_REGISTRY_0017_SITE_LIVES_SQL },
+        Step { name: "access_asks", sql: EMBED_REGISTRY_0018_ACCESS_ASKS_SQL },
+        Step { name: "connection_account_prefs", sql: EMBED_REGISTRY_0019_CONNECTION_ACCOUNT_PREFS_SQL },
+        Step { name: "site_signin_lives", sql: EMBED_REGISTRY_0020_SITE_SIGNIN_LIVES_SQL },
+        Step { name: "vault_binds", sql: EMBED_REGISTRY_0021_VAULT_BINDS_SQL },
+        Step { name: "announcements", sql: EMBED_REGISTRY_0022_ANNOUNCEMENTS_SQL },
+        Step { name: "signin_allowlist", sql: EMBED_REGISTRY_0023_SIGNIN_ALLOWLIST_SQL },
+        Step { name: "places", sql: EMBED_REGISTRY_0024_PLACES_SQL },
+        Step { name: "mcp_clients", sql: EMBED_REGISTRY_0025_MCP_CLIENTS_SQL },
+        Step { name: "place_keys", sql: EMBED_REGISTRY_0026_PLACE_KEYS_SQL },
+    ],
+    variants: [],
+    kept: [],
+}
+
+pub const PRINCIPAL: Class = Class {
+    name: "Principal",
+    steps: [Step { name: "baseline", sql: EMBED_PRINCIPAL_0001_BASELINE_SQL }, Step { name: "listed", sql: EMBED_PRINCIPAL_0002_LISTED_SQL }, Step { name: "memberships_dock", sql: EMBED_PRINCIPAL_0003_MEMBERSHIPS_DOCK_SQL }, Step { name: "memberships_pinned", sql: EMBED_PRINCIPAL_0004_MEMBERSHIPS_PINNED_SQL }, Step { name: "microphone", sql: EMBED_PRINCIPAL_0005_MICROPHONE_SQL }, Step { name: "notice_acks", sql: EMBED_PRINCIPAL_0006_NOTICE_ACKS_SQL }, Step { name: "chat_history", sql: EMBED_PRINCIPAL_0007_CHAT_HISTORY_SQL }, Step { name: "chat_subject", sql: EMBED_PRINCIPAL_0008_CHAT_SUBJECT_SQL }],
+    variants: [],
+    kept: ["wiped"],
+}
+
+pub const LEDGER: Class = Class { name: "Ledger", steps: [Step { name: "baseline", sql: EMBED_LEDGER_0001_BASELINE_SQL }, Step { name: "uses", sql: EMBED_LEDGER_0002_USES_SQL }, Step { name: "spend_slots", sql: EMBED_LEDGER_0003_SPEND_SLOTS_SQL }], variants: [], kept: ["wiped"] }
+
+pub const COMPUTER: Class = Class { name: "Computer", steps: [Step { name: "baseline", sql: EMBED_COMPUTER_0001_BASELINE_SQL }, Step { name: "agent_accounts", sql: EMBED_COMPUTER_0002_AGENT_ACCOUNTS_SQL }, Step { name: "key_hour", sql: EMBED_COMPUTER_0003_KEY_HOUR_SQL }, Step { name: "key_caps", sql: EMBED_COMPUTER_0004_KEY_CAPS_SQL }, Step { name: "grants_forward_only", sql: EMBED_COMPUTER_0005_GRANTS_FORWARD_ONLY_SQL }, Step { name: "grants_owed", sql: EMBED_COMPUTER_0006_GRANTS_OWED_SQL }, Step { name: "uses_owed", sql: EMBED_COMPUTER_0007_USES_OWED_SQL }, Step { name: "key_hour_gone", sql: EMBED_COMPUTER_0008_KEY_HOUR_GONE_SQL }, Step { name: "key_calls", sql: EMBED_COMPUTER_0009_KEY_CALLS_SQL }, Step { name: "disk", sql: EMBED_COMPUTER_0010_DISK_SQL }], variants: [], kept: ["wiped"] }
+
+/// A fragment life's search index: its end releases its storage whole
+/// (`deleteAll`), so it keeps nothing.
+pub const SEARCH_INDEX: Class = Class { name: "SearchIndex", steps: [Step { name: "baseline", sql: EMBED_SEARCHINDEX_0001_BASELINE_SQL }, Step { name: "fences", sql: EMBED_SEARCHINDEX_0002_FENCES_SQL }], variants: [], kept: [] }
+
+/// A person's Vault (FIN-466): its secrets; a wipe empties it and keeps
+/// the row that says so.
+pub const VAULT: Class = Class { name: "Vault", steps: [Step { name: "baseline", sql: EMBED_VAULT_0001_BASELINE_SQL }, Step { name: "claims", sql: EMBED_VAULT_0002_CLAIMS_SQL }, Step { name: "receipts", sql: EMBED_VAULT_0003_RECEIPTS_SQL }, Step { name: "own_keys", sql: EMBED_VAULT_0004_OWN_KEYS_SQL }, Step { name: "spaced_values_forward_only", sql: EMBED_VAULT_0005_SPACED_VALUES_FORWARD_ONLY_SQL }], variants: [], kept: ["wiped"] }
+
+/// Every platform class, as the lock lists them.
+/// The finite.computer move's one object (docs/migrations.md): removable
+/// with the move, by a `deleted_classes` tag (the debt ledger).
+pub const MIGRATIONS: Class = Class { name: "Migrations", steps: [Step { name: "baseline", sql: EMBED_MIGRATIONS_0001_BASELINE_SQL }, Step { name: "opened_manifest", sql: EMBED_MIGRATIONS_0002_OPENED_MANIFEST_SQL }, Step { name: "routine_generation", sql: EMBED_MIGRATIONS_0003_ROUTINE_GENERATION_SQL }, Step { name: "people_by_person", sql: EMBED_MIGRATIONS_0004_PEOPLE_BY_PERSON_SQL }, Step { name: "people_comped", sql: EMBED_MIGRATIONS_0005_PEOPLE_COMPED_SQL }, Step { name: "withdrawn_why", sql: EMBED_MIGRATIONS_0006_WITHDRAWN_WHY_SQL }, Step { name: "waiting_forward_only", sql: EMBED_MIGRATIONS_0007_WAITING_FORWARD_ONLY_SQL }], variants: [], kept: [] }
+
+/// An agent's runtime on the platform (cell/src/finite_agent/object.rs):
+/// its turns and memory, all derived, one object per agent life.
+pub const FINITE_AGENT: Class = Class { name: "FiniteAgent", steps: [Step { name: "baseline", sql: EMBED_FINITEAGENT_0001_BASELINE_SQL }], variants: [], kept: [] }
+
+/// Every platform class, as the lock lists them.
+pub const CLASSES: [Class; 9] = [FRAGMENT, REGISTRY, PRINCIPAL, LEDGER, COMPUTER, SEARCH_INDEX, VAULT, MIGRATIONS, FINITE_AGENT]
+
+/// What the runner needs of an object's SQLite: statements run, and rows
+/// read, each an object of its columns. The cell's is the object's
+/// `SqlStorage`; the host tests' an SQLite of their own. (A service, where
+/// the Rust had a trait: a trait's functions may not reach the machine. Who
+/// holds a database gives it: `provide { Of(db) } { migrate(class, now)? }`.)
+pub service Db {
+    /// Runs `sql`: one statement or several.
+    fn exec(sql: str) fails { base.Oops };
+    /// The rows `sql` reads.
+    fn rows(sql: str) -> Vec<std.json.Value> fails { base.Oops };
+}
+
+/// What `migrate` did.
+@derive(Eq)
+pub enum Ran {
+    /// The object holds every step already: nothing ran.
+    Current { version: u32 },
+    /// A new object: every step ran.
+    Made { version: u32 },
+    /// An object made before versions, found to hold step 1's tables (once
+    /// the variants named were fixed) and adopted at 1; the steps after it ran.
+    Adopted { fixed: Vec<str>, version: u32 },
+    /// Steps `from + 1` to `version` ran.
+    Migrated { from: u32, version: u32 },
+}
+
+/// Why an object refuses its code. Each leaves the object as it was.
+@derive(Eq)
+pub enum SchemaError {
+    /// It holds a version newer than its code knows: newer code migrated
+    /// it, and older code (a rollback) would read tables it does not know.
+    Newer { class: str, held: u32, known: u32 },
+    /// Its step `version` is another code's (another branch's step of that
+    /// number migrated it): its tables are not this code's.
+    Diverged { class: str, version: u32, held: str, declared: str },
+    /// Made before versions, it holds what step 1 does not make, or not as
+    /// step 1 makes it: it is reset, or a variant names its shape.
+    ResetRequired { class: str, differences: Vec<str> },
+    /// A step failed: everything rolled back, its version as it was.
+    StepFailed { class: str, version: u32, name: str, error: str },
+    /// Its database refused the runner's own read or write, or `_schema`
+    /// does not hold what the runner writes (corruption).
+    Store { class: str, error: str },
+}
+
+impl Show for SchemaError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Newer { class, held, known } => out.push("this $class holds schema version $held, newer than this code's $known: newer code migrated it, and older code (a rollback) is refused rather than read tables it does not know; deploy code with its steps again"),
+            .Diverged { class, version, held, declared } => out.push("this $class ran its step $version as $held, not as this code's $declared: other code (another branch's step $version) migrated it; deploy that code, or reset it (the operator's call)"),
+            .ResetRequired { class, differences } => {
+                let shown = std.num.min(differences.len(), DIFFERENCES_SHOWN_MAX)
+                let more = differences.len() - shown
+                out.push("reset required: this $class was made before schema versions, and it holds what step 1 does not make: ${std.text.join(seq.map(differences[..shown], { s => s.clone() }), "; ")}")
+                if more > 0 {
+                    out.push("; and $more more")
+                }
+                out.push(" (nothing was changed; a reset is the operator's call)")
+            }
+            .StepFailed { class, version, name, error } => {
+                out.push("this $class's step $version ($name) failed, and every step rolled back: $error")
+            }
+            .Store { class, error } => out.push("this $class's schema versions could not be read or kept: $error"),
+        }
+    }
+}
+
+/// The runner's own table: one row a step the object holds.
+pub const SCHEMA_TABLE: str = "CREATE TABLE IF NOT EXISTS _schema (
+  version INTEGER PRIMARY KEY, name TEXT NOT NULL, sha TEXT NOT NULL, how TEXT NOT NULL, at INTEGER NOT NULL)"
+/// A step the runner ran, or step 1 found and adopted.
+pub const HOW_RAN: str = "ran"
+pub const HOW_ADOPTED: str = "adopted"
+
+/// A step as an object holds it (`_schema`'s row).
+@derive(Eq)
+pub struct Held {
+    pub version: u32,
+    pub name: str,
+    pub sha: str,
+    pub how: str,
+    pub at: i64,
+}
+
+/// A step's SHA-256, its first 16 hex digits: what an object keeps of the
+/// step it took, and the lock of each step declared.
+pub fn sha(step: Step) -> str {
+    let digest = std.crypto.sha256(base.bytes(step.sql))
+    let hex = std.enc.hex_str(digest)
+    "${hex[..16]}"
+}
+
+/// Brings the object `Db` is to `class`'s newest step, as it starts. The
+/// caller holds one transaction around it, and rolls it back on any
+/// error: a step that fails, or a refusal, leaves the object as it was.
+pub fn migrate(class: Class, now_ms: i64) -> Ran needs { Db } fails { SchemaError } {
+    assert !class.steps.is_empty() && class.steps.len() <= STEPS_MAX // {} declares 1 to {STEPS_MAX} steps
+    let known = class.steps.len().to_u32()
+    Db.exec(SCHEMA_TABLE) catch { e => fail store(class, e) }
+    let taken = held(class)?
+    let version = taken.len().to_u32()
+    if version > known {
+        fail SchemaError.Newer { class: class.name.clone(), held: version, known }
+    }
+    for h in taken {
+        let step = class.steps[h.version.to_u64() - 1]
+        let declared = sha(step)
+        if h.sha != declared {
+            fail SchemaError.Diverged { class: class.name.clone(), version: h.version, held: "${h.name} (${h.sha})", declared: "${step.name} ($declared)" }
+        }
+    }
+    let ran = if version == known {
+        Ran.Current { version }
+    } else if version > 0 {
+        run(class, version + 1, now_ms)?
+        Ran.Migrated { from: version, version: known }
+    } else if objects(class)?.is_empty() {
+        run(class, 1, now_ms)?
+        Ran.Made { version: known }
+    } else {
+        let fixed = adopt(class, now_ms)?
+        run(class, 2, now_ms)?
+        Ran.Adopted { fixed, version: known }
+    }
+    let after = held(class)?
+    assert after.len().to_u32() == known // {} holds every step once migrated
+    assert seq.zip(after, class.steps).all({ pair => let (h, s) = pair; h.sha == sha(s) }) // {} holds its steps as declared
+    ran
+}
+
+/// The database's own refusal, as its class says it.
+priv fn store(class: Class, move e: base.Oops) -> SchemaError {
+    SchemaError.Store { class: class.name.clone(), error: e.says }
+}
+
+/// The steps the object holds, oldest first: numbered 1 on, one each.
+pub fn held(class: Class) -> Vec<Held> needs { Db } fails { SchemaError } {
+    let rows = Db.rows("SELECT version, name, sha, how, at FROM _schema ORDER BY version LIMIT ${STEPS_MAX + 1}") catch { e => fail store(class, e) }
+    if rows.len() > STEPS_MAX {
+        fail store(class, base.oops("_schema holds more than $STEPS_MAX rows"))
+    }
+    let out: Vec<Held> = Vec.with_capacity(rows.len())
+    for (i, row) in seq.numbered(rows) {
+        let version = js.at(row, "version").as_u64().and_then({ move v => nums.to_u32(v) })
+        let (name, sha, how, at) = (js.at(row, "name").as_str(), js.at(row, "sha").as_str(), js.at(row, "how").as_str(), js.at(row, "at").as_i64())
+        match (version, name, sha, how, at) {
+            (.Some(version), .Some(name), .Some(sha), .Some(how), .Some(at)) if version.to_u64() == i + 1 && (how == HOW_RAN || how == HOW_ADOPTED) => {
+                out.push(Held { version, name: "$name", sha: "$sha", how: "$how", at })
+            }
+            _ => fail store(class, base.oops("_schema's row ${i + 1} is not a step the runner kept: ${row.encode()}")),
+        }
+    }
+    out
+}
+
+/// Runs steps `from` to the newest and keeps each.
+pub fn run(class: Class, from: u32, now_ms: i64) needs { Db } fails { SchemaError } {
+    assert from >= 1 // steps are numbered from 1
+    // bounded: a class's steps (STEPS_MAX)
+    for (i, step) in seq.after(seq.numbered(class.steps), from.to_u64() - 1) {
+        let version = i.to_u32() + 1
+        Db.exec(step.sql) catch { e => fail SchemaError.StepFailed { class: class.name.clone(), version, name: step.name.clone(), error: e.says } }
+        keep(class, version, step, HOW_RAN, now_ms)?
+    }
+}
+
+/// Records that the object took step `version`, the next after those it holds.
+pub fn keep(class: Class, version: u32, step: Step, how: str, now_ms: i64) needs { Db } fails { SchemaError } {
+    assert base.bytes(step.name).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' }) // a step's name is [a-z0-9_]+: {}
+    let sha = sha(step)
+    Db.exec("INSERT INTO _schema (version, name, sha, how, at) VALUES ($version, '${step.name}', '$sha', '$how', $now_ms)") catch { e => fail store(class, e) }
+    let newest = Db.rows("SELECT MAX(version) AS v FROM _schema") catch { e => fail store(class, e) }
+    assert newest.get_view(0).and_then({ move r => js.at(r, "v").as_u64() }) == .Some(version.to_u64()) // {}'s versions only grow, one step at a time
+}
+
+/// Why an object made before versions is not adopted.
+priv fn unlike(class: Class, move differences: Vec<str>) -> SchemaError {
+    SchemaError.ResetRequired { class: class.name.clone(), differences }
+}
+
+/// Adopts an object made before versions at version 1: fixes the variants
+/// it holds, runs step 1 (`IF NOT EXISTS`, as every start ran it), and
+/// keeps it only when the object then holds exactly what step 1 makes.
+pub fn adopt(class: Class, now_ms: i64) -> Vec<str> needs { Db } fails { SchemaError } {
+    let step = class.steps[0]
+    let fixed: Vec<str> = []
+    let found = objects(class)?
+    for variant in class.variants {
+        let holds = found.any({ o => o.name == variant.name && normal(o.sql) == normal(variant.sql) })
+        if holds {
+            Db.exec(variant.fix) catch { e => fail unlike(class, ["${variant.name} could not be made step 1's (${variant.fix}): $e"]) }
+            fixed.push(variant.name.clone())
+        }
+    }
+    Db.exec(step.sql) catch { e => fail unlike(class, ["step 1 does not apply to it: $e"]) }
+    let differences = differences(objects(class)?, declared(step.sql))
+    if !differences.is_empty() {
+        fail unlike(class, differences)
+    }
+    keep(class, 1, step, HOW_ADOPTED, now_ms)?
+    fixed
+}
+
+/// A schema object as SQLite keeps it.
+@derive(Eq)
+pub struct Object {
+    /// `table` (a virtual table too), `index` or `trigger`.
+    pub kind: str,
+    pub name: str,
+    /// The table an index or a trigger is on (a table's own name).
+    pub table: str,
+    pub sql: str,
+}
+
+/// The schema objects the object holds that are its class's: not
+/// SQLite's (`sqlite_…`), the runtime's or the runner's (`_…`), nor a
+/// virtual table's shadow tables (which go with it). In SQLite's order.
+pub fn objects(class: Class) -> Vec<Object> needs { Db } fails { SchemaError } {
+    let rows = Db.rows("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY rowid LIMIT ${OBJECTS_MAX + 1}") catch { e => fail store(class, e) }
+    if rows.len() > OBJECTS_MAX {
+        fail store(class, base.oops("it holds more than $OBJECTS_MAX schema objects"))
+    }
+    let listed = Db.rows("PRAGMA table_list") catch { e => fail store(class, e) }
+    let shadows: Vec<str> = seq.filter_map(listed, { t => if js.at(t, "type").as_str() == .Some("shadow") { js.at(t, "name").as_str().map({ move s => s.clone() }) } else { .None } })
+    let out: Vec<Object> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let (.Some(kind), .Some(name), .Some(table), .Some(sql)) = (js.at(row, "type").as_str(), js.at(row, "name").as_str(), js.at(row, "tbl_name").as_str(), js.at(row, "sql").as_str()) else {
+            fail store(class, base.oops("sqlite_master's row is not an object: ${row.encode()}"))
+        }
+        let theirs = name.starts_with("sqlite_") || name.starts_with("_") || shadows.any({ s => s == name })
+        if !theirs {
+            out.push(Object { kind: "$kind", name: "$name", table: "$table", sql: "$sql" })
+        }
+    }
+    out
+}
+
+/// What `found` holds that `declared` does not, or not as it declares it,
+/// and what it lacks: each difference named.
+pub fn differences(found: [Object], declared: [Object]) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in found {
+        match seq.find(declared, { d => d.kind == f.kind && d.name == f.name }) {
+            .Some(d) => if normal(d.sql) != normal(f.sql) { out.push("its ${f.kind} ${f.name} is `${normal(f.sql)}`, not step 1's `${normal(d.sql)}`") },
+            .None => out.push("it holds ${f.kind} ${f.name}, which step 1 does not make"),
+        }
+    }
+    for d in declared {
+        if !found.any({ f => f.kind == d.kind && f.name == d.name }) {
+            out.push("it lacks step 1's ${d.kind} ${d.name}")
+        }
+    }
+    out
+}
+
+/// SQL as compared: each run of whitespace one space.
+pub fn normal(sql: str) -> str {
+    std.text.join(base.words(sql), " ")
+}
+
+/// The objects a step's SQL makes, as SQLite keeps their text: each
+/// statement that starts a line with `CREATE`, to the `;` that ends a
+/// line (a trigger's at its `END;`), without its `IF NOT EXISTS`. Comment
+/// lines between statements are skipped; any other statement is one line,
+/// and makes nothing (a `DROP INDEX IF EXISTS`).
+pub fn declared(sql: str) -> Vec<Object> {
+    let out: Vec<Object> = []
+    // the statement begun, while one is
+    let begun = false
+    let text = ""
+    // bounded: the step's lines
+    for line in sql.lines() {
+        let trimmed = base.trimmed(line)
+        if begun {
+            assert !trimmed.starts_with("--") // a step keeps its comments between statements: {trimmed}
+        } else if trimmed.is_empty() || trimmed.starts_with("--") {
+            continue
+        } else if trimmed.starts_with("CREATE ") {
+            begun = true
+        } else {
+            assert trimmed.ends_with(";") // a statement other than a CREATE is one line: {trimmed}
+            continue
+        }
+        text.push(line)
+        text.push("\n")
+        let ends = if base.trimmed_start(text).starts_with("CREATE TRIGGER ") { trimmed == "END;" } else { trimmed.ends_with(";") }
+        if ends {
+            out.push(object(text))
+            text = ""
+            begun = false
+        }
+    }
+    assert !begun // a step ends its last statement
+    for (i, o) in seq.numbered(out) {
+        assert !out[..i].any({ p => p.name == o.name }) // a step makes {} once
+    }
+    out
+}
+
+/// One `CREATE … IF NOT EXISTS <name> …;` as SQLite keeps it.
+pub fn object(statement: str) -> Object {
+    let whole = base.trimmed(statement)
+    let text = base.must((try whole.strip_suffix(";")).ok(), "a statement ends with ;")
+    let (head, rest) = base.must(base.split_once(text, " IF NOT EXISTS "), "a step's CREATE says IF NOT EXISTS: $text")
+    let kind = match head {
+        "CREATE TABLE" | "CREATE VIRTUAL TABLE" => "table",
+        "CREATE INDEX" | "CREATE UNIQUE INDEX" => "index",
+        "CREATE TRIGGER" => "trigger",
+        other => base.broken("a step creates tables, indexes and triggers, not: $other"),
+    }
+    let end = base.bytes(rest).find_index({ b => !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_') }) ?? rest.len()
+    let name = "${rest[..end]}"
+    assert !name.is_empty() && !name.starts_with("_") && !name.starts_with("sqlite_") // a step names its objects [a-z][a-z0-9_]*: {rest}
+    let table = match kind {
+        "table" => name.clone(),
+        _ => table_on(normal(rest)),
+    }
+    Object { kind: "$kind", sql: "$head $rest", name, table }
+}
+
+/// The table an index's or a trigger's text (after its name) says it is
+/// on: what follows its ` ON `, to a space or `(`.
+priv fn table_on(rest: str) -> str {
+    let parts = rest.split(" ON ")
+    let table = ""
+    if parts.len() > 1 {
+        for c in parts[1].chars() {
+            if c == ' ' || c == '(' {
+                break
+            }
+            table.push_char(c)
+        }
+    }
+    table
+}
+
+/// Empties an object's life, at whatever version it is: drops every table
+/// it holds but `class.kept` (the ended lives', or a wipe's mark), and
+/// makes each again as the object holds it now, with its indexes and
+/// triggers. A wipe's or a delete's, in the caller's one synchronous step.
+/// Answers the tables made again. A kept table of step 1's it must hold;
+/// one a later step makes it keeps where it holds it (an object that
+/// refuses its schema ends at its version, short of that step).
+pub fn remake(class: Class) -> Vec<str> needs { Db } fails { SchemaError } {
+    let found = objects(class)?
+    let first = declared(class.steps[0].sql)
+    for kept in class.kept.filter({ k => first.any({ o => o.kind == "table" && o.name == k }) }) {
+        if !found.any({ o => o.kind == "table" && o.name == kept }) {
+            fail store(class, base.oops("it lacks $kept, a table its life's end keeps"))
+        }
+    }
+    let life: Vec<Object> = found.filter({ o => !class.kept.contains(o.table) })
+    let tables: Vec<str> = life.filter({ o => o.kind == "table" }).map({ o => o.name.clone() })
+    for table in tables {
+        assert base.bytes(table).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' }) // a table's name is [a-z0-9_]+: {table}
+        Db.exec("DROP TABLE IF EXISTS $table") catch { e => fail store(class, e) }
+    }
+    // tables first, then what is on them, each in the order SQLite made it
+    for kind in ["table", "index", "trigger"] {
+        for o in life.filter({ o => o.kind == kind }) {
+            Db.exec(o.sql) catch { e => fail store(class, e) }
+        }
+    }
+    let after = objects(class)?
+    assert after.len() == found.len() // {}'s life is made again whole
+    tables
+}
+

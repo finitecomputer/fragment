@@ -1,0 +1,469 @@
+/// The platform's names, pinned in `/etc/hosts` (FIN-1065;
+/// docs/computers.md, "The platform's names"). On Cloudflare, a
+/// container's DNS asks the public resolvers its `resolv.conf` names first
+/// even for a name the platform intercepts, and answers that name itself
+/// only once they reply: from a location where they did not, every lookup
+/// of `model.fragment.internal` and `backups.sandbox.internal` failed
+/// (EAI_AGAIN) for most of an hour, though the platform was up. Its
+/// intercepts match the request's Host and the TLS server name at any
+/// address (measured on preview, 2026-12-04), so a guest whose hosts file
+/// names them looks nothing up.
+///
+/// The start says where (`FRAGMENT_INTERNAL_PIN`, an IPv4 address: the
+/// runtime's answer for an intercepted name), and the image's first
+/// program writes the pin at once, before anything looks a name up, with
+/// no lookup of its own (`pin_from_env`). A start that names none (a
+/// self-hosted box: its engine answers each name itself, with an address of
+/// its own) is left as it is. Then, in the background, the runtime's own
+/// answer is asked once of the resolvers (`check`): one that differs is
+/// pinned instead, and said.
+namespace fragment.bridge.hosts
+
+/// The hosts file.
+pub const HOSTS: str = "/etc/hosts"
+/// The pinned hosts file, bound over `HOSTS` where the runtime mounts that
+/// read-only (Cloudflare's, measured on preview 2026-12-04: `/etc/hosts`
+/// `ro`, its container's PID 1 holding CAP_SYS_ADMIN); later writes go to
+/// it through the bind.
+pub const BOUND: str = "/run/fragment-hosts"
+/// The resolvers' file, read by `check`.
+pub const RESOLV_CONF: str = "/etc/resolv.conf"
+/// What the pin and its check came to, `{pin, dns}`, which the bridge
+/// tells the platform on its next read of its view (`reach`): written by
+/// whichever program pins (Hermes' pre-init and its `pin-check`, the
+/// stub's PID 1).
+pub const STATE: str = "/run/fragment-hosts.json"
+/// Where the start says to pin them: an IPv4 address.
+pub const PIN_ENV: str = "FRAGMENT_INTERNAL_PIN"
+/// Every name the platform intercepts for a computer's guest: its egress
+/// routes (cell/intercepts.mjs `intercept`) and the Sandbox SDK's backups
+/// host, which each save and restore registers for itself, so it is
+/// pinned before its intercept exists.
+pub const NAMES: [str; 5] = ["api.fragment.internal", "model.fragment.internal", "fpac.fragment.internal", "codestorage.fragment.internal", "backups.sandbox.internal"]
+/// The name `check` asks about: registered before every start.
+priv const ASKED: str = "api.fragment.internal"
+/// The pin's lines, between these two.
+priv const BEGIN: str = "# fragment: the platform's names, pinned at each start (FRAGMENT_INTERNAL_PIN)"
+priv const END: str = "# fragment: end of the platform's names"
+/// A hosts file read whole is at most this large (a container's has a few
+/// lines; one past it is no one's to rewrite).
+priv const HOSTS_MAX_BYTES: u64 = 64 * 1024
+/// The resolvers `check` asks, at most: musl's MAXNS.
+priv const RESOLVERS_MAX: u64 = 3
+/// One round's wait for an answer from any of them.
+priv const ASK_MS: u64 = 2_000
+/// How often `check` asks again, all its life, unless `BRIDGE_DNS_CHECK_MS`
+/// says (the stub's lanes: seconds): public DNS can stop answering where a
+/// computer runs at any time, and its owner is told (FIN-1108).
+priv const CHECK_EVERY_MS: u64 = 5 * 60_000
+/// The least it may say: a period under it would ask public DNS needlessly.
+priv const CHECK_EVERY_MS_MIN: u64 = 1_000
+/// A DNS answer read, at most (UDP without EDNS).
+priv const ANSWER_MAX_BYTES: u64 = 512
+
+/// What a pin did.
+@derive(Eq)
+pub enum Pin {
+    /// The names are pinned to it.
+    Pinned(std.sys.Ipv4Addr),
+    /// The start named no address: nothing written, any old pin taken out.
+    Unasked,
+    /// A line of the file's own names one of them (`--add-host`, an
+    /// operator's): the file is left as it is.
+    Theirs(str),
+}
+
+/// `{:?}`.
+priv fn Pin.debug(p: Pin) -> str {
+    match p {
+        .Pinned(a) => "Pinned(${a.text()})",
+        .Unasked => "Unasked",
+        .Theirs(name) => "Theirs(${base.quoted(name)})",
+    }
+}
+
+/// `text` without its pin.
+pub fn unpinned(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let inside = false
+    for line in text.lines() {
+        let l = base.trimmed(line)
+        if l == BEGIN {
+            inside = true
+        } else if l == END && inside {
+            inside = false
+        } else if !inside {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// The first of `NAMES` a line of `text` maps (comments aside).
+pub fn named(text: str) -> Option<str> {
+    for line in text.lines() {
+        let before = base.split_once(line, "#").map_or(line.clone(), { move h => h.0 })
+        for n in seq.after(base.words(before), 1) {
+            if seq.find(NAMES, { p => std.text.eq_ignore_ascii_case(n, p) }) is .Some(p) {
+                return .Some(p)
+            }
+        }
+    }
+    .None
+}
+
+/// `text` (unpinned) with the names pinned to `addr`, after its own lines.
+pub fn pinned(text: str, addr: std.sys.Ipv4Addr) -> str {
+    let out = unpinned(text)
+    out.push(BEGIN)
+    out.push("\n")
+    out.push(addr.text())
+    for name in NAMES {
+        out.push(" ")
+        out.push(name)
+    }
+    out.push("\n")
+    out.push(END)
+    out.push("\n")
+    out
+}
+
+/// The address `value` names, or why it names none.
+pub fn address(value: str) -> std.sys.Ipv4Addr fails { base.Oops } {
+    std.sys.Ipv4Addr.parse(base.trimmed(value)) catch { _ => fail base.oops("$PIN_ENV is an IPv4 address, not ${base.quoted(value)}") }
+}
+
+/// Pins the names in the hosts file at `path` to `addr` (None: takes any
+/// old pin out), unless a line of its own names one of them. Written in
+/// place: Docker's hosts file is a bind mount, which a rename cannot
+/// replace; one mounted read-only gets a copy bound over it (`bind_over`).
+pub fn pin_at(path: str, addr: Option<std.sys.Ipv4Addr>) -> Pin needs { bridge.All } fails { os.Error } {
+    let len = files.metadata(path)?.len
+    if len > HOSTS_MAX_BYTES {
+        fail os.other("$path is $len bytes, past $HOSTS_MAX_BYTES")
+    }
+    let text = files.read_to_string(path)?
+    let own = unpinned(text)
+    if named(own) is .Some(name) {
+        return Pin.Theirs(name)
+    }
+    let (next, pin) = match addr {
+        .Some(a) => (pinned(own, a), Pin.Pinned(a)),
+        .None => (own, Pin.Unasked),
+    }
+    if next != text {
+        match (try overwrite(path, next)) {
+            .Err(e) if e.code == .Some(EROFS) => bind_over(path, next, BOUND)?,
+            .Err(e) => fail e,
+            .Ok(_) => {}
+        }
+    }
+    pin
+}
+
+/// Records `key` (`pin`, `dns`: one of `reach::PINS` or `reach::CHECKS`;
+/// `dnsSince`: ms) as `value` in `STATE`, beside the others; a write that
+/// fails is left unsaid.
+priv fn record(key: str, move value: std.json.Value) needs { bridge.All } {
+    let kept = (try files.read_to_string(STATE)).ok().and_then({ move t => (try js.parse(t)).ok() }).filter({ v => js.object(v).is_some() })
+    let v = move kept ?? js.obj([])
+    js.put(mut v, key, value)
+    let _ = try files.write_text(STATE, std.json.encode(v))
+}
+
+/// "Read-only file system": Linux's and a Mac's.
+priv const EROFS: i32 = 30
+
+/// `text` over the file at `path`, in place, then the file cut to its
+/// length: never empty while every process reads it (a truncate first
+/// left a moment with no names, when a lookup would ask DNS: Codex on
+/// FIN-1065's PR). Opening a read-only mount for writing fails with EROFS.
+priv fn overwrite(path: str, text: str) needs { bridge.All } fails { os.Error } {
+    let f = files.Open { write: true, ..files.how() }.open(path)?
+    let written = try {
+        f.write_all(std.bytes.of_str(text))?
+        f.set_len(text.len())?
+    }
+    f.close()
+    written?
+}
+
+/// `text` written to `copy` (readable by all, as a hosts file is) and
+/// bound over `path`, a file the runtime mounted read-only: every process
+/// of the container reads the copy there from then on, and a later write
+/// to `path` writes the copy.
+priv fn bind_over(path: str, text: str, copy: str) needs { bridge.All } fails { os.Error } {
+    files.write_text(copy, text)?
+    files.set_mode(copy, 0o644)?
+    system.mount(copy, path, .None, system.BIND, .None)?
+}
+
+/// The start's pin (`PIN_ENV`), written at once, said: what the image's
+/// first program does, before anything looks a name up. Its address, when
+/// pinned, for `check`.
+pub fn pin_from_env() -> Option<std.sys.Ipv4Addr> needs { bridge.All } {
+    // a start's own state: a snapshot's carries its last
+    let _ = try files.remove_file(STATE)
+    let asked: Option<std.sys.Ipv4Addr> = match os.env(PIN_ENV).filter({ v => !base.trimmed(v).is_empty() }) {
+        .None => .None,
+        .Some(v) => match (try address(v)) {
+            .Ok(a) => .Some(a),
+            .Err(why) => {
+                fragment.bridge.log.event("hosts.unpinned", js.obj([("error", js.of(why.says))]))
+                record("pin", js.text("unpinned"))
+                return .None
+            }
+        },
+    }
+    match (try pin_at(HOSTS, asked)) {
+        .Ok(.Pinned(a)) => {
+            fragment.bridge.log.event("hosts.pinned", js.obj([("address", js.of(a.text())), ("names", js.all(NAMES))]))
+            record("pin", js.text("pinned"))
+            .Some(a)
+        }
+        .Ok(.Unasked) => .None,
+        .Ok(.Theirs(name)) => {
+            fragment.bridge.log.event("hosts.theirs", js.obj([("name", js.of(name))]))
+            record("pin", js.text("theirs"))
+            .None
+        }
+        .Err(e) => {
+            fragment.bridge.log.event("hosts.unpinned", js.obj([("error", js.of("$e"))]))
+            record("pin", js.text("unpinned"))
+            .None
+        }
+    }
+}
+
+/// The resolvers `resolv.conf`'s `text` names, at most `RESOLVERS_MAX`.
+pub fn resolvers(text: str) -> Vec<std.sys.IpAddr> {
+    let named: Vec<std.sys.IpAddr> = []
+    for l in text.lines() {
+        let w = base.words(l)
+        if w.len() > 1 && w[0] == "nameserver" {
+            if (try std.sys.IpAddr.parse(w[1])) is .Ok(a) {
+                named.push(a)
+            }
+        }
+    }
+    seq.first_of(named, RESOLVERS_MAX)
+}
+
+/// A standard query, recursion desired, for `name`'s A record.
+pub fn query(id: u16, name: str) -> Vec<u8> {
+    let q: Vec<u8> = Vec.with_capacity(18 + name.len())
+    q.append_cloned(be16(id))
+    q.append_cloned([0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0])
+    for label in name.split(".") {
+        assert !label.is_empty() && label.len() < 64 // a name of ours has proper labels
+        q.push(label.len().to_u8())
+        q.append_cloned(std.bytes.of_str(label))
+    }
+    q.append_cloned([0, 0, 1, 0, 1])
+    q
+}
+
+/// `n.to_be_bytes()`.
+priv fn be16(n: u16) -> Vec<u8> {
+    [(n >> 8).to_u8(), (n & 0xff).to_u8()]
+}
+
+/// `u16::from_be_bytes`.
+priv fn from_be16(a: u8, b: u8) -> u64 {
+    a.to_u64() << 8 | b.to_u64()
+}
+
+/// The first A record for `query`'s own name in `answer`, if `answer` is
+/// its reply: a record of any other name (a CNAME's target, or anything a
+/// reply adds) is no answer for it, since its address would pin every
+/// platform name (Codex on FIN-1065's PR). Bounded by `answer`'s length;
+/// anything malformed is no answer.
+pub fn a_record(query: [u8], answer: [u8]) -> Option<std.sys.Ipv4Addr> {
+    let header = 12u64
+    let question = seq.part(query, header, query.len())?
+    if question.len() < 4 || answer.len() < header {
+        return .None
+    }
+    // the question's name, without its type and class
+    let name = question[..question.len() - 4]
+    // its id, a reply (QR), no error (RCODE 0), and its own question
+    if answer[..2] != query[..2] || answer[2] & 0x80 == 0 || answer[3] & 0x0f != 0 || seq.part(answer, header, header + question.len())? != question {
+        return .None
+    }
+    let count = from_be16(answer[6], answer[7])
+    let i = header + question.len()
+    for _ in 0..count {
+        let owned = owner(answer, i, name)?
+        i = owned.0
+        let fixed = seq.part(answer, i, i + 10)?
+        let kind = from_be16(fixed[0], fixed[1])
+        let class = from_be16(fixed[2], fixed[3])
+        let len = from_be16(fixed[8], fixed[9])
+        let data = seq.part(answer, i + 10, i + 10 + len)?
+        if owned.1 && kind == 1 && class == 1 && len == 4 {
+            return .Some(std.sys.Ipv4Addr.from_octets([data[0], data[1], data[2], data[3]]))
+        }
+        i += 10 + len
+    }
+    .None
+}
+
+/// A record's owner from `start` in `answer`: where it ends, and whether
+/// it is the question's: when it points at it (offset 12) or spells it out
+/// whole; labels then a pointer, or a pointer elsewhere, are another
+/// name's.
+priv fn owner(answer: [u8], start: u64, name: [u8]) -> Option<(u64, bool)> {
+    let i = start
+    // bounded by `answer`
+    while i < answer.len() {
+        let b = answer[i]
+        if b == 0 {
+            i += 1
+            return .Some((i, same_name(answer[start..i], name)))
+        }
+        if b & 0xc0 == 0xc0 {
+            let pointer = seq.part(answer, i, i + 2)?
+            i += 2
+            return .Some((i, i - start == 2 && pointer[0] == 0xc0 && pointer[1] == 0x0c))
+        }
+        // the reserved label types (0x40, 0x80): malformed
+        if b & 0xc0 != 0 {
+            return .None
+        }
+        i += 1 + b.to_u64()
+    }
+    .None
+}
+
+/// `a.eq_ignore_ascii_case(b)`, of bytes.
+priv fn same_name(a: [u8], b: [u8]) -> bool {
+    a.len() == b.len() && seq.range(0, a.len()).all({ i => lower(a[i]) == lower(b[i]) })
+}
+
+/// `to_ascii_lowercase()`.
+priv fn lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// One round: `ASKED`'s A record from the first of `servers` to answer,
+/// within `ASK_MS`.
+priv fn ask(servers: [std.sys.SocketAddr]) -> Option<std.sys.Ipv4Addr> needs { bridge.All } {
+    let id = (fragment.bridge.net.jitter_seed() & 0xffff).to_u16()
+    let q = query(id, ASKED)
+    let asked: Vec<Asked> = Vec.new_linear()
+    for server in servers {
+        let bind: std.sys.SocketAddr = if server.is_v6() { .V6 { ip: std.sys.Ipv6Addr.UNSPECIFIED, port: 0 } } else { std.sys.SocketAddr.unspecified(0) }
+        let sock = net.udp(bind) catch { _ => continue }
+        if (try sock.send_to(q, server)).is_err() {
+            sock.close()
+            continue
+        }
+        asked.push_linear(Asked { sock, server })
+    }
+    let answer = first_answer(asked, q)
+    for one in move asked {
+        let Asked { sock, server: _ } = move one
+        sock.close()
+    }
+    answer
+}
+
+/// One resolver asked, on a socket of its own.
+priv linear struct Asked {
+    sock: net.Udp,
+    server: std.sys.SocketAddr,
+}
+
+/// What came next to any of `asked` but the `failed`: none past `until`.
+priv fn heard(asked: [Asked], failed: sorted.Set<u64>, mut buf: [u8], until: u64) -> Option<(u64, Result<(u64, std.sys.SocketAddr), os.Error>)> needs { bridge.All } {
+    let ev = task.select({ mut w =>
+        let found: Option<Option<(u64, Result<(u64, std.sys.SocketAddr), os.Error>)>> = .None
+        for i in 0..asked.len() {
+            if found.is_none() && !failed.contains(i) {
+                if asked[i].sock.poll_recv(mut w, mut buf) is .Some(got) {
+                    found = .Some(.Some((i, got)))
+                }
+            }
+        }
+        if found.is_none() && w.at(until) {
+            found = .Some(.None)
+        }
+        found
+    })
+    ev ?? .None
+}
+
+/// The first of `asked` to answer, within `ASK_MS`; one whose socket fails
+/// is asked no more.
+priv fn first_answer(asked: [Asked], q: [u8]) -> Option<std.sys.Ipv4Addr> needs { bridge.All } {
+    let until = clock.after(os.ms(ASK_MS))
+    let failed: sorted.Set<u64> = sorted.Set.new()
+    let buf = Vec.zeroed_u8(ANSWER_MAX_BYTES)
+    while failed.len() < asked.len() {
+        let (i, got) = heard(asked, failed, mut buf, until)?
+        match got {
+            // replies to another query, or from another host, are skipped
+            .Ok((n, from)) => if from == asked[i].server {
+                if a_record(q, buf[..n]) is .Some(a) {
+                    return .Some(a)
+                }
+            },
+            .Err(_) => {
+                let _ = failed.insert(i)
+            }
+        }
+    }
+    .None
+}
+
+/// The runtime's own answer for an intercepted name, asked of the
+/// resolvers `resolv.conf` names (the hosts file would answer the pin)
+/// every `CHECK_EVERY_MS`, all its life: one that differs from the pin is
+/// pinned instead (`repinned`); no answer within a round is `failing`,
+/// from that round's time (`dnsSince`) until one answers. Each change is
+/// recorded for the bridge to tell the platform (`reach`), which tells the
+/// computer's owner: their agents' web may not work. The platform's own
+/// names go on through the pin.
+pub fn check(pin: std.sys.Ipv4Addr) needs { bridge.All } {
+    let every = std.num.max(os.env("BRIDGE_DNS_CHECK_MS").and_then({ move v => (try std.num.parse_u64(v)).ok() }) ?? CHECK_EVERY_MS, CHECK_EVERY_MS_MIN)
+    let servers: Vec<std.sys.SocketAddr> = seq.map(resolvers((try files.read_to_string(RESOLV_CONF)).ok() ?? ""), { ip => std.sys.SocketAddr.from_ip(ip, 53) })
+    if servers.is_empty() {
+        fragment.bridge.log.event("hosts.unchecked", js.obj([("address", js.of(pin.text())), ("why", js.text("resolv.conf names no resolver"))]))
+        record("dnsSince", js.of(fragment.bridge.log.now_ms()))
+        record("dns", js.text("failing"))
+        return
+    }
+    let pinned = pin
+    let settled = "ok"
+    let said: Option<str> = .None
+    // bounded by its container's life: one round each `every`
+    loop {
+        let now = match ask(servers) {
+            .Some(answer) if answer != pinned => {
+                match (try pin_at(HOSTS, .Some(answer))) {
+                    .Ok(.Pinned(_)) => fragment.bridge.log.event("hosts.repinned", js.obj([("from", js.of(pinned.text())), ("to", js.of(answer.text()))])),
+                    .Ok(other) => fragment.bridge.log.event("hosts.repinned", js.obj([("from", js.of(pinned.text())), ("to", js.of(answer.text())), ("left", js.of(other.debug()))])),
+                    .Err(e) => fragment.bridge.log.event("hosts.unpinned", js.obj([("from", js.of(pinned.text())), ("to", js.of(answer.text())), ("error", js.of("$e"))])),
+                }
+                pinned = answer
+                settled = "repinned"
+                settled.clone()
+            }
+            .Some(_) => settled.clone(),
+            .None => "failing",
+        }
+        if said != .Some(now.clone()) {
+            if now == "failing" {
+                record("dnsSince", js.of(fragment.bridge.log.now_ms()))
+            }
+            record("dns", js.of(now))
+            fragment.bridge.log.event("hosts.dns", js.obj([("address", js.of(pinned.text())), ("dns", js.of(now))]))
+            said = .Some(now.clone())
+        }
+        if !task.sleep(os.ms(every)) {
+            return
+        }
+    }
+}
+

@@ -1,0 +1,296 @@
+/// What the wire's schema says of fields left out, held to the codecs: each
+/// route's own types read samples of the shapes the schema gives them
+/// (round_trips.blood). It runs after the source reader (source.blood), so
+/// every type it reads is one whose schema was made from its own source's
+/// supported attributes, or one of `HAND_WRITTEN`. Every conclusion stands
+/// on a control that rules out another cause; a control that cannot be
+/// met refuses generation, naming the lock's field (type, branch, field).
+///
+/// Supported:
+/// - **a stated default** (`"default": …`) of an optional field, held in
+///   each condition branch that lets the field be left out;
+/// - **a forbidding** (`false` in a condition branch) at a `FORBIDDINGS`
+///   site alone, of a field read as any JSON.
+///
+/// | inference | evidence | control (`Controls`) |
+/// |-----------|----------|----------------------|
+/// | D. omitted `F` reads as its stated default `D`, in context `C` | `C` without `F` and `C` with `F = D` read the same | D1 both read (`samples_read`); D2 the same by value (`==`) as well as JSON, which hides what a codec leaves out (`by_value`; the Rust compares `Debug`'s text); D3 `C` reads `F`: a value of a kind `F`'s schema does not admit is refused there, or, `F` any JSON, two kinds read apart (`field_read`); D4 `C` is each branch that lets `F` be left out (`every_branch`); N1 none of those branches has branches of its own, else refused (`flat_conditions`) |
+/// | F. branch `B` forbids `F` | `B` with `F` set to one value of each JSON kind is refused, in each of `B`'s nested contexts | F0 the site is one of `FORBIDDINGS` (`forbidding_listed`); F1 each context of `B` reads as it is (`branch_reads`); F2 `F`'s schema admits any JSON (`field_any_json`); F3 a branch that allows `F` reads every kind of it, each apart (`allowing_reads_any`); F4 every nested context of `B`, not its first (`every_leaf`) |
+/// | H. every default and forbidding the lock records was read | the sites of the probes that passed | one no probe reaches fails `hold` (`unheld`), a route parameter's default among them |
+///
+/// A sample is the least the schema asks (its required fields, constants,
+/// a union's first branch, an `examples` value first).
+namespace fragment.xtask.wire.defaults
+
+/// The deepest a sample or a probe goes into nested shapes; deeper is an
+/// error, never a subtree counted as held. A component met again on its
+/// own path (a recursive type) is not entered twice: its defaults are
+/// held where it was first met.
+const DEPTH_MAX: u64 = 64
+
+/// The forbiddings the wire holds, each with the proto test that holds its
+/// reader to its schema: a refusal's `result`, read through a `Value` by
+/// `AnswerFrame` (`HAND_WRITTEN`), so any JSON, and refused beside a
+/// refusal by `Answer`'s own reading, whatever the value.
+pub const FORBIDDINGS: [(str, str); 1] = [("LiveOut.result.#1.result", "a result is a result or a refusal as its decoder reads it")]
+
+/// The controls each inference stands on (the module's table): all on,
+/// but in the mutation tests, which turn one off to show its fixture then
+/// passes, so each is what fails it.
+pub struct Controls {
+    pub samples_read: bool,
+    pub by_value: bool,
+    pub field_read: bool,
+    pub every_branch: bool,
+    pub flat_conditions: bool,
+    pub forbidding_listed: bool,
+    pub branch_reads: bool,
+    pub field_any_json: bool,
+    pub allowing_reads_any: bool,
+    pub every_leaf: bool,
+    /// The sites a forbidding may stand at (`FORBIDDINGS`', or a test's).
+    pub forbiddings: Vec<str>,
+}
+
+pub fn Controls.all() -> Controls {
+    Controls {
+        samples_read: true,
+        by_value: true,
+        field_read: true,
+        every_branch: true,
+        flat_conditions: true,
+        forbidding_listed: true,
+        branch_reads: true,
+        field_any_json: true,
+        allowing_reads_any: true,
+        every_leaf: true,
+        forbiddings: [FORBIDDINGS[0].0.clone()],
+    }
+}
+
+/// A value a type read, as it writes it again, and whether it is the same
+/// value as another it was read beside.
+pub struct Shown {
+    pub json: std.json.Value,
+    pub same: bool,
+}
+
+/// Reads `v` as a `T`, beside another value or none: what a route's type is
+/// to the checker.
+pub fn round_trip<T: std.Json + std.Eq>(v: std.json.Value, beside: Option<std.json.Value>) -> Result<Shown, str> {
+    let read = js.read<T>(v) catch { e => return .Err(js.says(e)) }
+    let same = match beside {
+        .None => true,
+        .Some(b) => {
+            let other = (try js.read<T>(b)).ok()
+            other is .Some(o) && read == o
+        }
+    }
+    .Ok(Shown { json: js.of(read), same })
+}
+
+/// Every route's types, and the refusal every route may answer; then that
+/// every default and forbidding `lock` records was held, so no shape a
+/// route reaches goes unread: the lock's fields that were held.
+pub fn hold(doc: std.json.Value, lock: str) -> sorted.Set<str> fails { base.Oops } {
+    let defs = js.at(js.at(doc, "components"), "schemas")
+    if !(defs is .Object { .. }) { fail base.oops("the document has components") }
+    let paths = js.at(doc, "paths")
+    if !(paths is .Object { .. }) { fail base.oops("the document has paths") }
+    let ops: Vec<(str, std.json.Value)> = []
+    for (_, item) in js.members(paths) {
+        for (_, op) in js.members(item) {
+            let id = js.at(op, "operationId").as_str() ?? fail base.oops("an operation is named")
+            ops.push((id, op.clone()))
+        }
+    }
+    let held: sorted.Set<str> = sorted.Set.new()
+    for route in fragment.proto.routes.ROUTES {
+        let op = seq.find(ops, { o => o.0 == route.operation }) ?? fail base.oops("${route.operation} is in the document")
+        // bytes: no JSON, so no default to hold
+        let each: Vec<(str, str, str)> = []
+        if route.request is .Some(.Json(t)) { each.push(("its body", t.name.clone(), "/requestBody/content/application~1json/schema")) }
+        match route.answer {
+            .Json(t) => each.push(("its answer", t.name.clone(), "/responses/200/content/application~1json/schema")),
+            .Socket { sends, receives } => {
+                if sends is .Some(t) { each.push(("the frames it takes", t.name.clone(), "/x-fragment-socket/sends")) }
+                each.push(("the frames it sends", receives.name.clone(), "/x-fragment-socket/receives"))
+            }
+            // bytes: no JSON, so no default to hold
+            .Bytes { .. } => {}
+        }
+        for (what, typed, at) in each {
+            let label = "${route.operation} $what"
+            let schema = js.pointer(op.1, at) ?? fail base.oops("$label is in the document")
+            merge(mut held, check(label, schema, defs, { v, b => named(typed, v, b) })?)
+        }
+    }
+    let refusal = js.obj([("$$ref", js.text("${fragment.xtask.wire.openapi.COMPONENTS}ErrorBody"))])
+    merge(mut held, check("a refusal", refusal, defs, { v, b => round_trip<fragment.proto.ErrorBody>(v, b) })?)
+    let missed = unheld(lock, held)
+    if !missed.is_empty() {
+        fail base.oops("defaults or forbiddings no route's sample reaches, so no codec read them (a route parameter's default among them: no type reads one) (xtask/src/wire/defaults.rs): ${std.text.join(missed, ", ")}")
+    }
+    held
+}
+
+priv fn merge(mut into: sorted.Set<str>, from: sorted.Set<str>) {
+    for x in from.items_view() { let _ = into.insert(x.clone()) }
+}
+
+/// Each of the lock's lines that starts with `start`, from there on.
+priv fn said_after(lock: str, start: str) -> Vec<str> {
+    seq.filter_map(lock.lines(), { l => (try l.strip_prefix(start)).ok() })
+}
+
+/// The fields `lock` records an optional field's default of, or a
+/// condition's forbidding of (`never`), that `held` does not name: a
+/// route parameter's default too, which no type reads (H).
+pub fn unheld(lock: str, held: sorted.Set<str>) -> Vec<str> {
+    let fields = said_after(lock, "field ")
+    let optional: sorted.Set<str> = sorted.Set.of(seq.filter_map(fields, { l => base.split_once(l, " optional ").map({ move p => p.0 }) }))
+    let missed: sorted.Set<str> = sorted.Set.new()
+    for l in said_after(lock, "bound ") {
+        if base.split_once(l, " default ") is .Some((p, _)) && optional.contains(p) && !held.contains(p) { let _ = missed.insert(p) }
+    }
+    for l in fields {
+        if (try l.strip_suffix(" optional never")).ok() is .Some(p) && !held.contains(p) { let _ = missed.insert(p) }
+    }
+    missed.list()
+}
+
+/// Whether a field is read where a sample sets it (D3).
+priv enum Reach {
+    /// Set to a value of a kind its schema does not admit: must be refused.
+    Refused { sample: std.json.Value },
+    /// Any JSON: set to one value of each kind; two must read apart.
+    Apart { samples: Vec<std.json.Value> },
+}
+
+/// What a probe concludes, and the samples of the root its evidence and
+/// its controls read.
+priv enum Claim {
+    /// The field left out reads as this default.
+    Default { default: std.json.Value, without: std.json.Value, with: std.json.Value, reach: Reach },
+    /// A condition branch forbids the field: each of its contexts as it
+    /// is, then with the field set to each kind; a branch that allows the
+    /// field, with it set to each kind.
+    Forbidden { contexts: Vec<std.json.Value>, trials: Vec<std.json.Value>, allowing: Vec<std.json.Value> },
+}
+
+/// A conclusion about one field.
+priv struct Probe {
+    priv claim: Claim,
+    /// Where the field is in the root's sample.
+    priv path: str,
+    /// The lock's name of the field (`<shape>.<field>`).
+    priv site: str,
+}
+
+/// The probe of a sample nested in a larger one: `f` puts each of its
+/// samples where it stands in the larger.
+fn lifted(me: Probe, path: str, f: |std.json.Value| -> std.json.Value) -> Probe {
+    let claim = match me.claim {
+        .Default { default, without, with, reach } => Claim.Default {
+            default: default.clone(),
+            without: f(without),
+            with: f(with),
+            reach: match reach {
+                .Refused { sample } => Reach.Refused { sample: f(sample) },
+                .Apart { samples } => Reach.Apart { samples: seq.map(samples, f) },
+            },
+        },
+        .Forbidden { contexts, trials, allowing } => Claim.Forbidden { contexts: seq.map(contexts, f), trials: seq.map(trials, f), allowing: seq.map(allowing, f) },
+    }
+    Probe { claim, path: path.clone(), site: me.site.clone() }
+}
+
+/// That each default under `schema` is what the type reads of its field
+/// left out, and each forbidding holds: the lock's fields held.
+pub fn check(label: str, schema: std.json.Value, defs: std.json.Value, read: |std.json.Value, Option<std.json.Value>| -> Result<Shown, str>) -> sorted.Set<str> fails { base.Oops } {
+    check_with(label, schema, defs, Controls.all(), read)?
+}
+
+/// `check`, with the controls given: all on, but in the mutation tests.
+pub fn check_with(label: str, schema: std.json.Value, defs: std.json.Value, controls: Controls, read: |std.json.Value, Option<std.json.Value>| -> Result<Shown, str>) -> sorted.Set<str> fails { base.Oops } {
+    let walk = Walk { depth: 0, components: [], controls: controls.clone(), defs: defs.clone() }
+    let sites: sorted.Set<str> = sorted.Set.new()
+    for p in probes(mut walk, schema, "")? {
+        // where it is: the lock's field (type, branch, field), and this file
+        let at = "the lock's ${p.site}; xtask/src/wire/defaults.rs"
+        match p.claim {
+            .Default { default, without, with, reach } => {
+                left_out(label, p.path, at, default, without, with, controls, read)?
+                if controls.field_read { reached(label, p.path, at, reach, read)? }
+            }
+            .Forbidden { contexts, trials, allowing } => forbids(label, p.path, at, contexts, trials, allowing, controls, read)?,
+        }
+        let _ = sites.insert(p.site.clone())
+    }
+    sites
+}
+
+/// That a field left out is its stated default (D1, D2).
+priv fn left_out(label: str, path: str, at: str, default: std.json.Value, out: std.json.Value, has: std.json.Value, controls: Controls, read: |std.json.Value, Option<std.json.Value>| -> Result<Shown, str>) fails { base.Oops } {
+    let (without, with) = (read(out, .Some(has.clone())), read(has, .None))
+    match (without, with) {
+        (.Ok(a), .Ok(b)) => {
+            if !js.same(a.json, b.json) || (controls.by_value && !a.same) {
+                fail base.oops("$label: `$path` left out is not its stated default ${default.encode()}, beside ${out.encode()}: it reads as ${a.json.encode()} left out and as ${b.json.encode()} with its default, and the two are not one value ($at)")
+            }
+        }
+        (.Err(e), other) => {
+            if other is .Err(_) && !controls.samples_read { return }
+            fail base.oops("$label: a sample of it with `$path` left out does not read (${out.encode()}): $e; give the type refused there an `examples` value it reads ($at)")
+        }
+        (.Ok(_), .Err(e)) => fail base.oops("$label: a sample of it with `$path` its stated default does not read (${has.encode()}): $e; give the type refused there an `examples` value it reads ($at)"),
+    }
+}
+
+/// How many of these values a type reads, each apart from the others.
+priv fn apart(samples: [std.json.Value], read: |std.json.Value, Option<std.json.Value>| -> Result<Shown, str>) -> u64 {
+    let seen: Vec<std.json.Value> = []
+    for v in samples {
+        if read(v, .None) is .Err(_) { continue }
+        let known = seen.any({ s => read(v, .Some(s.clone())) is .Ok(shown) && shown.same })
+        if !known { seen.push(v.clone()) }
+    }
+    seen.len()
+}
+
+/// That a branch forbids a field (F).
+priv fn forbids(label: str, path: str, at: str, contexts: [std.json.Value], trials: [std.json.Value], allowing: [std.json.Value], controls: Controls, read: |std.json.Value, Option<std.json.Value>| -> Result<Shown, str>) fails { base.Oops } {
+    if controls.branch_reads {
+        for c in contexts {
+            if read(c, .None) is .Err(e) {
+                fail base.oops("$label: a sample of the branch that forbids `$path` does not read (${c.encode()}): $e; give the type refused there an `examples` value it reads, or the forbidding cannot be held ($at)")
+            }
+        }
+    }
+    for t in trials {
+        if read(t, .None) is .Ok(_) {
+            fail base.oops("$label: a condition branch forbids `$path`, but its codec reads it there (${t.encode()}): leaving it out there means a value its reader fills in, which no fact holds; give each branch its own fields ($at)")
+        }
+    }
+    if !controls.allowing_reads_any { return }
+    for a in allowing {
+        if read(a, .None) is .Err(e) {
+            fail base.oops("$label: where a branch allows `$path`, it is not read as any JSON (${a.encode()}: $e), so its refusal where it is forbidden may be its type's: only a field read as any JSON may be forbidden ($at)")
+        }
+    }
+    if apart(allowing, read) < allowing.len() {
+        fail base.oops("$label: where a branch allows `$path`, two kinds of it read the same, so it is not read as any JSON: only a field read as any JSON may be forbidden ($at)")
+    }
+}
+
+/// That a sample reads the field where it sets it (D3).
+priv fn reached(label: str, path: str, at: str, reach: Reach, read: |std.json.Value, Option<std.json.Value>| -> Result<Shown, str>) fails { base.Oops } {
+    match reach {
+        .Refused { sample } => if read(sample, .None) is .Ok(_) {
+            fail base.oops("$label: `$path` is not read where its default is held: a value of a kind its schema does not admit reads (${sample.encode()}), so what it is there is no evidence; the schema and the type disagree ($at)")
+        },
+        .Apart { samples } => if apart(samples, read) < 2 {
+            fail base.oops("$label: `$path` is not shown to be read where its default is held: no two kinds of value read apart; give its schema `examples` values the type reads ($at)")
+        },
+    }
+}

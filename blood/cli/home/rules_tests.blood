@@ -1,0 +1,23 @@
+namespace fragment.cli.home.rules
+
+test "secrets by name" {
+    for name in [".env", ".env.local", "prod.env", "id_ed25519", "server.PEM", "auth.json", "client_secret_123.json", "service-account-x.json", "service_account.json", ".netrc"] {
+        assert secret_name(name) // {name}
+    }
+    for name in ["env.md", "notes.json", "id_ed25519.pub", "keys.txt", "service.json", "README.md", "environment.yaml"] {
+        assert !secret_name(name) // {name}
+    }
+}
+
+test "kinds by extension" {
+    assert Kind.of("IMG_0001.HEIC") == Kind.Photo
+    assert Kind.of("talk.mp4") == Kind.Video
+    assert Kind.of("memo.m4a") == Kind.Audio
+    assert Kind.of("plan.pdf") == Kind.Document
+    assert Kind.of("main.py") == Kind.Other
+    assert Kind.of("Makefile") == Kind.Other
+    assert Kind.of("backup.tar.gz") == Kind.Archive
+    assert Kind.of("model.gguf") == Kind.ModelWeights
+    assert Kind.of("lib.so").never() && Kind.of("setup.exe").never()
+    assert Kind.of("a.png").first() && !Kind.of("a.csv").first() && !Kind.of("a.csv").never()
+}

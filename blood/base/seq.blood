@@ -1,0 +1,290 @@
+/// The iterator steps `Vec` has no method for. Each takes and answers a
+/// whole `Vec`: the lists here are short and bounded.
+namespace seq
+
+pub fn first<T: Clone>(xs: [T]) -> Option<T> {
+    if xs.is_empty() { .None } else { .Some(xs[0].clone()) }
+}
+
+pub fn last<T: Clone>(xs: [T]) -> Option<T> {
+    if xs.is_empty() { .None } else { .Some(xs[xs.len() - 1].clone()) }
+}
+
+/// `n` clones of `x`: Rust's `vec![x; n]`.
+pub fn repeat<T: Clone>(x: T, n: u64) -> Vec<T> {
+    let out = Vec.with_capacity<T>(n)
+    for _ in 0..n {
+        out.push(x.clone())
+    }
+    out
+}
+
+pub fn zip<A: Clone, B: Clone>(a: [A], b: [B]) -> Vec<(A, B)> {
+    let out: Vec<(A, B)> = []
+    for i in 0..std.num.min(a.len(), b.len()) {
+        out.push((a[i].clone(), b[i].clone()))
+    }
+    out
+}
+
+/// Each item with its place: `enumerate`.
+pub fn numbered<T: Clone>(xs: [T]) -> Vec<(u64, T)> {
+    let out: Vec<(u64, T)> = []
+    for i in 0..xs.len() {
+        out.push((i, xs[i].clone()))
+    }
+    out
+}
+
+// `@inline` lets a `?` in a closure leave the function that calls these:
+// `seq.filter_map(xs, { x => .Some(f(x)?) })` in a function that fails.
+@inline
+pub fn filter_map<T, U>(xs: [T], f: |T| -> Option<U>) -> Vec<U> {
+    let out: Vec<U> = []
+    for x in xs {
+        if f(x) is .Some(y) {
+            out.push(y)
+        }
+    }
+    out
+}
+
+@inline
+pub fn flat_map<T, U>(xs: [T], f: |T| -> Vec<U>) -> Vec<U> {
+    let out: Vec<U> = []
+    for x in xs {
+        for y in move f(x) {
+            out.push(y)
+        }
+    }
+    out
+}
+
+/// The first answer `f` has for any of them: `find_map`.
+@inline
+pub fn find_map<T, U>(xs: [T], f: |T| -> Option<U>) -> Option<U> {
+    for x in xs {
+        if f(x) is .Some(y) {
+            return .Some(y)
+        }
+    }
+    .None
+}
+
+pub fn reversed<T: Clone>(xs: [T]) -> Vec<T> {
+    let out = Vec.with_capacity<T>(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[xs.len() - 1 - i].clone())
+    }
+    out
+}
+
+/// At most the first `n`: `take`.
+pub fn first_of<T: Clone>(xs: [T], n: u64) -> Vec<T> {
+    let out: Vec<T> = []
+    for i in 0..std.num.min(n, xs.len()) {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+/// All but the first `n`: `skip`.
+pub fn after<T: Clone>(xs: [T], n: u64) -> Vec<T> {
+    let out: Vec<T> = []
+    for i in std.num.min(n, xs.len())..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+/// Every `n` neighbours: `windows`.
+pub fn windows<T: Clone>(xs: [T], n: u64) -> Vec<Vec<T>> requires n > 0 {
+    let out: Vec<Vec<T>> = []
+    let at = 0u64
+    while at + n <= xs.len() {
+        let one: Vec<T> = []
+        for i in at..at + n {
+            one.push(xs[i].clone())
+        }
+        out.push(one)
+        at += 1
+    }
+    out
+}
+
+/// Runs of `n`, the last one shorter: `chunks`.
+pub fn chunks<T: Clone>(xs: [T], n: u64) -> Vec<Vec<T>> requires n > 0 {
+    let out: Vec<Vec<T>> = []
+    let at = 0u64
+    while at < xs.len() {
+        let one: Vec<T> = []
+        for i in at..std.num.min(at + n, xs.len()) {
+            one.push(xs[i].clone())
+        }
+        out.push(one)
+        at += n
+    }
+    out
+}
+
+/// Those that pass, then those that don't: `partition`.
+@inline
+pub fn parted<T: Clone>(xs: [T], f: |T| -> bool) -> (Vec<T>, Vec<T>) {
+    let yes: Vec<T> = []
+    let no: Vec<T> = []
+    for x in xs {
+        if f(x) { yes.push(x.clone()) } else { no.push(x.clone()) }
+    }
+    (yes, no)
+}
+
+pub fn least<T: Ord + Clone>(xs: [T]) -> Option<T> {
+    let best: Option<T> = .None
+    for x in xs {
+        if !(best is .Some(b) && b <= x) {
+            best = .Some(x.clone())
+        }
+    }
+    best
+}
+
+/// The greatest, the last of equals, as Rust's `max`.
+pub fn most<T: Ord + Clone>(xs: [T]) -> Option<T> {
+    let best: Option<T> = .None
+    for x in xs {
+        if !(best is .Some(b) && b > x) {
+            best = .Some(x.clone())
+        }
+    }
+    best
+}
+
+/// The one of the least key, the first of equals: Rust's `min_by_key`.
+pub fn least_by<T: Clone, K: Ord>(xs: [T], key: (T) -> K) -> Option<T> {
+    let best: Option<u64> = .None
+    for i in 0..xs.len() {
+        if !(best is .Some(b) && key(xs[b]) <= key(xs[i])) {
+            best = .Some(i)
+        }
+    }
+    best.map({ move b => xs[b].clone() })
+}
+
+/// Whether `x` is among them, for the arrays (`[T; N]`, `[T]`) that have
+/// no method for it; `find`, `map` and `keep` (`filter`) alike.
+pub fn has<T: Eq>(xs: [T], x: T) -> bool {
+    for y in xs {
+        if y == x {
+            return true
+        }
+    }
+    false
+}
+
+@inline
+pub fn find<T: Clone>(xs: [T], f: |T| -> bool) -> Option<T> {
+    for x in xs {
+        if f(x) {
+            return .Some(x.clone())
+        }
+    }
+    .None
+}
+
+@inline
+pub fn map<T, U>(xs: [T], f: |T| -> U) -> Vec<U> {
+    let out: Vec<U> = []
+    for x in xs {
+        out.push(f(x))
+    }
+    out
+}
+
+@inline
+pub fn keep<T: Clone>(xs: [T], f: |T| -> bool) -> Vec<T> {
+    let out: Vec<T> = []
+    for x in xs {
+        if f(x) {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+/// `xs[from..to]`, or none where that is not all inside: Rust's
+/// `get(from..to)`.
+pub fn part<T>(xs: [T], from: u64, to: u64) -> Option<[T]> {
+    if from > to || to > xs.len() { .None } else { .Some(xs[from..to]) }
+}
+
+/// `xs.iter_mut().find(f)`: the first `f` picks, held to change it in place
+/// as `x[0]`.
+pub fn hold<T>(mut xs: [T], f: (T) -> bool) -> Option<[T]> from { xs } {
+    let i = xs.find_index(f)?
+    .Some(xs[i..i + 1])
+}
+
+/// `xs.last_mut()`, held as `x[0]`.
+pub fn hold_last<T>(mut xs: [T]) -> Option<[T]> from { xs } {
+    let n = xs.len()
+    if n == 0 { return .None }
+    .Some(xs[n - 1..n])
+}
+
+/// A list as a deque, first to last: `VecDeque::from(xs)`.
+pub fn deque<T>(move xs: Vec<T>) -> std.VecDeque<T> {
+    let d = std.VecDeque.new<T>()
+    for x in move xs {
+        d.push_back(x)
+    }
+    d
+}
+
+/// Every value, or none when one is missing (`collect::<Option<Vec<_>>>()`).
+pub fn whole<T>(move xs: Vec<Option<T>>) -> Option<Vec<T>> {
+    let out: Vec<T> = []
+    for x in move xs {
+        match x {
+            .Some(y) => out.push(y),
+            .None => return .None,
+        }
+    }
+    .Some(out)
+}
+
+/// `(from..to)` as a list, for what a range has no method for.
+pub fn range(from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in from..to {
+        out.push(i)
+    }
+    out
+}
+
+/// `a.iter().chain(b).cloned().collect()`: one list after the other.
+pub fn joined<T: Clone>(a: [T], b: [T]) -> Vec<T> {
+    let out: Vec<T> = []
+    for x in a { out.push(x.clone()) }
+    for x in b { out.push(x.clone()) }
+    out
+}
+
+/// An Option as a list of one or none: its `into_iter()`.
+pub fn some<T>(move x: Option<T>) -> Vec<T> {
+    match move x {
+        .Some(v) => [v],
+        .None => [],
+    }
+}
+
+/// The characters as text (Rust's `collect::<String>()`).
+pub fn text(cs: [std.text.Char]) -> str {
+    let out = ""
+    for c in cs { std.text.push_char(mut out, c) }
+    out
+}
+
+/// The characters of a text, as a list.
+pub fn chars(s: str) -> Vec<std.text.Char> {
+    [c for c in s.chars()]
+}

@@ -1,0 +1,367 @@
+namespace fragment.simplex_door
+
+/// Goal: what a save holds beside the databases reads back as it was
+/// written (the link's own file shape inside), and an old save's
+/// missing fields read as nothing yet. Method: round trips.
+test "the kept state round trips" {
+    let kept = Kept { mark: 9, ..std.Default.default() }
+    kept.link.phase = fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" }
+    kept.link.delivered = 41
+    kept.replied.push("chat:12")
+    let bytes = js.bytes_of(kept)
+    assert js.decode_bytes<Kept>(bytes)? == kept
+    let old: Kept = js.decode<Kept>("{\"link\":{\"phase\":\"off\"}}")?
+    let none: Kept = std.Default.default()
+    assert old == none
+}
+
+/// Goal: while inviting, its state carries the QR code of its short
+/// link (else its link) whole, a square of modules; none otherwise, or
+/// past what a QR code holds. Method: the view of a scripted runner as
+/// its link's phase moves, and `qr` at its bound.
+test "an invitations state carries its qr code" {
+    provide { bridge.Host } {
+        let (r, writes) = scripted("qr", false)
+        assert js.at(read(r), "qr").is_null() // off: none
+        let short = "https://smp.example/i#short-invitation"
+        let link = "simplex:/invitation#/?v=2-7&smp=long"
+        let drawings: Vec<(Option<str>, str)> = [(.Some(short.clone()), short), (.None, link.clone())]
+        for (short, drawn) in drawings {
+            r.kept.link.phase = fragment.bridge.simplex.link.Phase.Inviting { conn: 7, link: link.clone(), short: short.clone() }
+            let v = read(r)
+            let code = base.sure((try fragment.formats.qr.encode(std.bytes.of_str(drawn), .M)), "a code")
+            assert js.at(js.at(v, "qr"), "size") == js.of(code.width) // {drawn}
+            let dark = base.must(js.at(js.at(v, "qr"), "dark").as_str(), "its modules")
+            assert dark.len() == code.width * code.width
+            assert std.bytes.of_str(dark).all({ b => b == '0' || b == '1' }) && dark.contains("1") && dark.contains("0")
+            assert dark == base.must(qr(drawn), "drawn").dark
+        }
+        r.kept.link.phase = fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" }
+        assert js.at(read(r), "qr").is_null() // linked: none
+        let full = "simplex:/invitation#/?v=2-7&smp=${std.text.repeat("x", 700)}"
+        assert qr(full).is_some() // a full invitation fits
+        assert qr(std.text.repeat("x", 5_000)).is_none() // past what a QR code holds
+        put_away(move r, move writes)
+    }
+}
+
+priv fn read(r: Runner) -> std.json.Value needs { bridge.All } {
+    base.sure((try js.decode_bytes<std.json.Value>(r.view().body)), "json")
+}
+
+/// A runner on a core of the test's own (`Core::scripted`): what it
+/// writes to the core comes out of the channel returned, and the test
+/// answers as the core would; its door is nowhere (its calls fail).
+priv fn scripted(name: str, linked: bool) -> (Runner, chan.Queue<str>) needs { bridge.All } {
+    let dir = paths.join(os.temp_dir(), "door-run-$name-${os.pid()}")
+    let _ = try files.remove_dir_all(dir)
+    base.sure((try files.create_dir_all(dir)), "a folder")
+    base.sure((try fragment.bridge.simplex.save.wal(dir)), "the databases")
+    let watch = base.sure((try fragment.simplex_door.save.Watch.open(dir)), "the databases watched")
+    let writes = chan.Queue.new<str>(64)
+    let kept: Kept = std.Default.default()
+    if linked {
+        kept.link.phase = .Linked { contact: 3, name: "paul" }
+    }
+    let door = base.sure((try fragment.simplex_door.door.Door.new("http://127.0.0.1:9", 1)), "a door")
+    // its jobs are never run: what they would do, the test hands in
+    let r = Runner.new(move door, dir, 1, kept, 0, fragment.simplex_door.core.Core.scripted(writes.share()), move watch, chan.Queue.new<Msg>(MSGS_MAX), task.Jobs.new<Job>())
+    r.up = true
+    (move r, move writes)
+}
+
+/// A scripted runner, let go of.
+priv fn put_away(move r: Runner, move writes: chan.Queue<str>) needs { bridge.All } {
+    let _ = try files.remove_dir_all(r.dir)
+    r.free()
+    writes.free()
+}
+
+/// `kept` as a save holds it, read back.
+priv fn again(kept: Kept) -> Kept {
+    base.sure((try js.decode_bytes<Kept>(js.bytes_of(kept))), "a save reads back")
+}
+
+/// Its last, which must be.
+priv fn last_one(xs: Vec<(u64, str)>) -> (u64, str) {
+    assert !xs.is_empty()
+    xs[xs.len() - 1].clone()
+}
+
+/// What the runner asked of the core since last read: each corr, and
+/// its command line.
+priv fn asked_since(writes: chan.Queue<str>) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    while writes.try_recv() is .Ok(f) {
+        let v = base.sure((try js.decode<std.json.Value>(f)), "json")
+        let corr = base.must(nums.read_u64(js.at(v, "corrId").as_str() ?? ""), "a corr")
+        out.push((corr, base.must(js.at(v, "cmd").as_str(), "a line")))
+    }
+    out
+}
+
+priv fn item(id: i64, received: bool, text: str) -> std.json.Value {
+    let (dir, content) = if received { ("directRcv", "rcvMsgContent") } else { ("directSnd", "sndMsgContent") }
+    js.obj([
+        ("chatDir", js.obj([("type", js.of(dir))])),
+        ("content", js.obj([("type", js.of(content)), ("msgContent", js.obj([("type", js.text("text")), ("text", js.of(text))]))])),
+        ("meta", js.obj([("itemId", js.of(id)), ("itemSharedMsgId", js.of("s$id")), ("itemTs", js.text("2026-11-20T00:00:00Z"))])),
+    ])
+}
+
+priv fn sent_ok(corr: u64) -> str {
+    let info = js.obj([("type", js.text("direct")), ("contact", js.obj([("contactId", js.of(3i64))]))])
+    std.json.encode(js.obj([
+        ("corrId", js.of("$corr")),
+        ("resp", js.obj([
+            ("type", js.text("newChatItems")),
+            ("chatItems", js.list([js.obj([("chatInfo", js.of(info)), ("chatItem", js.of(item(900 + corr.to_i64(), false, "x")))])])),
+        ])),
+    ]))
+}
+
+priv fn refused(corr: u64, what: str) -> str {
+    std.json.encode(js.obj([
+        ("corrId", js.of("$corr")),
+        ("resp", js.obj([
+            ("type", js.text("chatCmdError")),
+            ("chatError", js.obj([("type", js.text("errorAgent")), ("agentError", js.obj([("type", js.of(what))]))])),
+        ])),
+    ]))
+}
+
+priv fn page_of(corr: u64, ids: [i64]) -> str {
+    let items: Vec<std.json.Value> = seq.map(ids, { id => item(id, true, "m$id") })
+    std.json.encode(js.obj([
+        ("corrId", js.of("$corr")),
+        ("resp", js.obj([
+            ("type", js.text("apiChat")),
+            ("chat", js.obj([
+                ("chatInfo", js.obj([("type", js.text("direct")), ("contact", js.obj([("contactId", js.of(3i64))]))])),
+                ("chatItems", js.of(items)),
+            ])),
+        ])),
+    ]))
+}
+
+priv fn reply_ask(mut r: Runner, key: str, mark: u64) -> (u16, str) needs { bridge.All } {
+    let res = r.asked(Asked.Reply { key: key.clone(), text: "text of $key", files: [], mark })
+    (res.status, std.text.from_utf8_lossy(res.body))
+}
+
+/// Goal: a reply once taken is never lost (the review of #1430): taken
+/// while the link syncs, it waits in the runner's state, its text with
+/// it, in every save, and nothing of it in the link's outbox; it is
+/// done only once the core has taken every part; one the core refuses
+/// is sent again whole, never evicted, however many wait (the review's
+/// 33 refused sends against a 32-part outbox); past its bound a reply
+/// is refused before it is taken. Method: a scripted core, asks and
+/// answers in turn, the state read back as a save holds it.
+test "a reply taken is never lost" {
+    provide { bridge.Host } {
+        let (r, writes) = scripted("replies", true)
+        r.kept.link.syncing = true
+        for n in 0..REPLIES_MAX {
+            assert reply_ask(mut r, "k$n", n + 1) == (202, "{\"done\":false}")
+        }
+        assert reply_ask(mut r, "k-past", 100).0 == 503 // past its bound, refused before it is taken
+        assert asked_since(writes).is_empty() // nothing is sent while the link syncs
+        let saved = again(r.kept)
+        assert saved.replies.len() == REPLIES_MAX
+        assert saved.replies[0] == Reply { key: "k0", text: "text of k0", contact: 3, files: [], said: false } // a save holds each waiting reply whole, for its link's contact
+        assert saved.link.outbox.is_empty()
+
+        // in step: the oldest goes, and is done only once the core took it
+        r.kept.link.syncing = false
+        r.send_reply()
+        let sends = asked_since(writes)
+        assert sends.len() == 1 // one reply at a time: {sends:?}
+        assert reply_ask(mut r, "k0", 101) == (202, "{\"done\":false}") // asked again while it is sent
+        r.frame(sent_ok(sends[0].0))
+        assert reply_ask(mut r, "k0", 102) == (200, "{\"done\":true}")
+
+        // refused by the core: the link syncs, holds none of it, and the
+        // reply waits, whole, to go again; every one of the 31 others too
+        for _ in 0..40 {
+            r.kept.link.syncing = false
+            r.send_reply()
+            let sends = asked_since(writes)
+            assert sends.len() == 1
+            r.frame(refused(sends[0].0, "CMD"))
+            assert r.kept.link.outbox.is_empty() // the link holds no part of a reply
+            assert r.kept.replies.len() == REPLIES_MAX - 1 // a refused reply is never let go
+            assert r.kept.replies[0].key == "k1"
+        }
+        let saved = again(r.kept)
+        assert saved.replies.len() == REPLIES_MAX - 1
+        for n in 1..REPLIES_MAX {
+            assert saved.replies[n - 1].key == "k$n"
+        }
+        put_away(move r, move writes)
+    }
+}
+
+/// Goal: a reply taken for one link is never sent to another (the
+/// third review of #1430: one waiting while contact 3 synced went to
+/// contact 4 after an unlink and a new link), whichever side ended the
+/// link, through a save; asked again, it is told its link ended; and a
+/// late answer to one being sent as its link ended completes nothing of
+/// the next link's. Method: a scripted core, the link unlinked by its
+/// owner or deleted by its contact, then linked to contact 4.
+test "a reply never outlives its link" {
+    provide { bridge.Host } {
+        for by_them in [false, true] {
+            let (r, writes) = scripted("ended-$by_them", true)
+            r.kept.link.syncing = true
+            assert reply_ask(mut r, "old", 1).0 == 202
+            r.kept = again(r.kept)
+            if by_them {
+                r.frame(std.json.encode(js.obj([
+                    ("resp", js.obj([("type", js.text("contactDeletedByContact")), ("contact", js.obj([("contactId", js.of(3i64))]))])),
+                ])))
+            } else {
+                let _ = r.asked(Asked.Unlink { mark: 2 })
+            }
+            r.kept.link.phase = fragment.bridge.simplex.link.Phase.Linked { contact: 4, name: "pat" }
+            r.kept.link.syncing = false
+            r.kept.link.forced = false
+            r.send_reply()
+            let sends = asked_since(writes)
+            assert !sends.any({ x => x.1.contains("text of old") }) // never to the next contact (ended by them: {by_them}): {sends:?}
+            assert reply_ask(mut r, "old", 3) == (410, "{\"done\":false,\"ended\":true}") // asked again: its link ended
+            put_away(move r, move writes)
+        }
+        // a late answer to one being sent as its link ended
+        let (r, writes) = scripted("ended-late", true)
+        assert reply_ask(mut r, "first", 1).0 == 202
+        let first = asked_since(writes)
+        assert first.len() == 1 // sent at once, in step: {first:?}
+        let _ = r.asked(Asked.Unlink { mark: 2 })
+        r.kept.link.phase = fragment.bridge.simplex.link.Phase.Linked { contact: 4, name: "pat" }
+        assert reply_ask(mut r, "second", 3).0 == 202
+        let second: Vec<(u64, str)> = asked_since(writes).filter({ pair => let (_, c) = pair; c.contains("text of second") })
+        assert second.len() == 1 // the next link's reply, sent to it: {second:?}
+        assert second[0].1.contains("@4") // {second:?}
+        r.frame(sent_ok(first[0].0))
+        assert reply_ask(mut r, "second", 4) == (202, "{\"done\":false}") // a late answer completes nothing of the next link's
+        r.frame(sent_ok(second[0].0))
+        assert reply_ask(mut r, "second", 5) == (200, "{\"done\":true}")
+        put_away(move r, move writes)
+    }
+}
+
+/// The items `from` to `to`, both of them.
+priv fn items(from: i64, to: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for n in from..to + 1 {
+        out.push(n)
+    }
+    out
+}
+
+/// Goal: a backlog is read whole however it lies (the review of #1430:
+/// with the cursor at 0 and exactly one page waiting, the seek read past
+/// the oldest page, found nothing, and stranded it), and a seek whose
+/// anchor is gone begins again from the newest. Method: a scripted core
+/// answering each read.
+test "a backlog of one page is read" {
+    provide { bridge.Host } {
+        let (r, writes) = scripted("seek", true)
+        r.deliver(clock.now())
+        let (c, line) = last_one(asked_since(writes))
+        assert line == "/_get chat @3 count=$PAGE" // no anchor: the newest page first
+        r.frame(page_of(c, items(1, PAGE.to_i64())))
+        r.deliver(clock.now())
+        let (c, line) = last_one(asked_since(writes))
+        assert line == "/_get chat @3 before=1 count=$PAGE" // a full page past the cursor: older ones may be there
+        r.frame(page_of(c, []))
+        assert r.page.map({ i => i.item }) == items(1, PAGE.to_i64()) // none older: the last full page is the oldest
+        assert r.anchor == .Some(PAGE.to_i64())
+        put_away(move r, move writes)
+
+        // a seek's anchor gone (expired): from the newest again
+        let (r, writes) = scripted("seek-gone", true)
+        r.deliver(clock.now())
+        let (c, _) = last_one(asked_since(writes))
+        r.frame(page_of(c, items(41, 40 + PAGE.to_i64())))
+        r.deliver(clock.now())
+        let (c, line) = last_one(asked_since(writes))
+        assert line.contains("before=41") // {line}
+        r.frame(refused(c, "chatItemNotFound").replace("errorAgent", "errorStore").replace("agentError", "storeError"))
+        assert (r.anchor, r.seek, r.held.len(), r.poked) == (.None, .None, 0, true) // begins again
+        put_away(move r, move writes)
+    }
+}
+
+/// Goal: a message its computer's chat holds already is never delivered
+/// again here, though the cursor it handed over stands before it (a post
+/// refused there, later ones posted: Codex's rounds on #1541). Invalid:
+/// 42 posted there, `ahead`. Valid: 41, never posted there, and 43.
+test "what its computers chat holds is never delivered again" {
+    provide { bridge.Host } {
+        let (r, writes) = scripted("ahead", true)
+        r.kept.link.delivered = 40
+        r.kept.ahead = [(42, "s42")]
+        r.deliver(clock.now())
+        let (c, _) = last_one(asked_since(writes))
+        r.frame(page_of(c, [41, 42, 43]))
+        assert r.page.map({ i => i.item }) == [41, 43]
+        let kept = again(r.kept)
+        assert kept.ahead == r.kept.ahead // kept in its saves
+        put_away(move r, move writes)
+    }
+}
+
+/// Goal: a planned stop saves only once the core's process has ended
+/// (the review of #1430: its socket closing was taken for its end),
+/// and the mark moves no more once the core is gone (what it never
+/// answered may or may not be in its databases). Method: a stop, the
+/// socket lost, then the process's end.
+test "a stop saves once the core has ended" {
+    provide { bridge.Host } {
+        let (r, writes) = scripted("stop", true)
+        r.begin_stop("sigterm")
+        let since = clock.now()
+        r.stop("sigterm", since)
+        assert r.core_stop.is_some() // the core is asked to end
+        r.on(Msg.CoreLost)
+        r.stop("sigterm", since)
+        assert !r.saving // a socket's close is not the core's end: no save yet
+        r.mark_seen = 5
+        r.on(Msg.CoreExited("signal 15"))
+        r.settle()
+        assert r.kept.mark == 0 // the mark moves no more once the core is gone
+        r.stop("sigterm", since)
+        assert r.saving && r.last == .Some(r.seq) // its last save, once it has ended
+        put_away(move r, move writes)
+    }
+}
+
+/// Goal: a reply's body is taken only as `{key, text}` within bounds,
+/// and a text at its bound fits the body's bound however it is escaped
+/// (review of #1430: 52,891 bytes of JSON-heavy text was refused 413).
+/// Method: valid, each way to be invalid, and the worst escaping.
+test "a reply is its key and text" {
+    assert ((try reply(std.bytes.of_str("{\"key\":\"chat:12\",\"text\":\"hi\"}"))) is .Ok(r) && r.0 == "chat:12" && r.1 == "hi" && r.2.is_empty())
+    let sha = std.text.repeat("a", 64)
+    let files = "{\"key\":\"k\",\"text\":\"\",\"files\":[{\"sha256\":\"$sha\",\"name\":\"a.mp3\",\"type\":\"audio/mpeg\",\"size\":9}]}"
+    assert ((try reply(std.bytes.of_str(files))) is .Ok(r) && r.2.len() == 1) // a file alone, no words
+    let nine = "{\"key\":\"k\",\"text\":\"hi\",\"files\":[${std.text.join(seq.repeat("{\"sha256\":\"$sha\",\"name\":\"a\",\"type\":\"x/y\",\"size\":1}", REPLY_FILES_MAX + 1), ",")}]}"
+    assert (try reply(std.bytes.of_str(nine))).is_err() // past a message's files
+    assert (try reply(std.bytes.of_str("{\"key\":\"k\",\"text\":\"hi\",\"files\":[{\"sha256\":\"nope\",\"name\":\"a\",\"type\":\"x/y\",\"size\":1}]}"))).is_err() // a file named by no SHA-256
+    assert (try reply(std.bytes.of_str("{\"key\":\"k\",\"text\":\"\",\"files\":[]}"))).is_err() // nothing to say or send
+    for bad in ["{\"key\":\"\",\"text\":\"hi\"}", "{\"key\":\"a b\",\"text\":\"hi\"}", "{\"key\":\"k\",\"text\":\"  \"}", "{\"key\":\"k\"}", "{\"key\":\"k\",\"text\":\"hi\",\"to\":\"x\"}", "nope"] {
+        assert (try reply(std.bytes.of_str(bad))).is_err() // {bad}
+    }
+    let long = "{\"key\":\"k\",\"text\":\"${std.text.repeat("x", fragment.bridge.limits.REPLY_TEXT_MAX_BYTES + 1)}\"}"
+    assert (try reply(std.bytes.of_str(long))).is_err()
+    let key = "{\"key\":\"${std.text.repeat("k", KEY_MAX_BYTES + 1)}\",\"text\":\"hi\"}"
+    assert (try reply(std.bytes.of_str(key))).is_err()
+    for worst in ["\u{1}", "\"", "\\"] {
+        let text = "a${std.text.repeat(worst, fragment.bridge.limits.REPLY_TEXT_MAX_BYTES - 1)}"
+        let body = js.obj([("key", js.of(std.text.repeat("k", KEY_MAX_BYTES))), ("text", js.of(text))])
+        let body = js.bytes_of(body)
+        assert body.len() <= REPLY_BODY_MAX_BYTES // {} bytes of {worst:?}
+        assert (try reply(body)).is_ok()
+    }
+}

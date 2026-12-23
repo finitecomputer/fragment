@@ -1,0 +1,484 @@
+/// The bridge's screens, in process, against fake displays: each agent's
+/// screen is its own display, routed by the `agent` its sockets name; Take
+/// over is that agent's lease file, written as Hermes writes its own, and
+/// the screen's input gate follows the file whoever changes it. Method: a
+/// fake API with agents on one computer, a screens file (as our Hermes
+/// image writes it) naming, for each agent, a fake RFB server
+/// (support/display.rs, named `hermes:<profile>` as Hermes names its
+/// desktops), its lease and its activity file; the bridge with its screen
+/// on a loopback port; and viewers and control sockets as the screen's
+/// page opens them (support/rfb.rs).
+namespace fragment.bridge.tests.screen
+
+priv const WAIT: u64 = os.secs(10)
+
+/// One agent's desktop's files, as a profile's `bot-desktop/` has them.
+priv fn desktop(dir: str, profile: str) -> str needs { bridge.All } {
+    let d = paths.join(paths.join(dir, profile), "bot-desktop")
+    base.sure((try files.create_dir_all(d)), "it is there")
+    d
+}
+
+priv fn lease_of(dir: str, profile: str) -> fragment.bridge.lease.LeaseFile needs { bridge.All } {
+    fragment.bridge.lease.LeaseFile.new(paths.join(desktop(dir, profile), "lease.json"))
+}
+
+/// The screens file: each of `screens` (agent, profile, display target).
+priv fn write_screens(dir: str, screens: [(str, str, str)]) needs { bridge.All } {
+    let list: Vec<std.json.Value> = seq.map(screens, { pair =>
+        let (agent, profile, target) = pair
+        let d = desktop(dir, profile)
+        js.obj([
+            ("agent", js.of(agent)),
+            ("rfb", js.of(target)),
+            ("lease", js.of(paths.join(d, "lease.json"))),
+            ("activity", js.of(paths.join(d, "activity"))),
+        ])
+    })
+    base.sure((try files.write_text(paths.join(dir, "screens.tmp"), js.obj([("screens", js.list(list))]).encode())), "it is there")
+    base.sure((try files.rename(paths.join(dir, "screens.tmp"), paths.join(dir, "screens.json"))), "it is there")
+}
+
+priv fn write_ready(dir: str, agents: [str]) needs { bridge.All } {
+    base.sure((try files.write_text(paths.join(dir, "ready.tmp"), js.obj([("agents", js.all(agents))]).encode())), "it is there")
+    base.sure((try files.rename(paths.join(dir, "ready.tmp"), paths.join(dir, "agents.json"))), "it is there")
+}
+
+/// A bridge whose screen listens on a loopback port, reading `dir`'s
+/// screens and ready files; its start command notes each agent it starts.
+priv fn bridge(stage: fragment.bridge.tests.support.Stage, fake: fragment.bridge.tests.support.fake.Fake, dir: str) -> (fragment.bridge.tests.support.Running, fragment.bridge.net.Base) needs { bridge.All } {
+    // bound for the bridge's life, so no other socket takes it first
+    let listener = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "it is there")
+    let port = base.sure((try listener.port()), "it is there")
+    let page = paths.join(dir, "page")
+    base.sure((try files.create_dir_all(page)), "it is there")
+    base.sure((try files.write_text(paths.join(page, "index.html"), "<p>the screen</p>")), "it is there")
+    let cfg = fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings())
+    cfg.agents_file = .Some(paths.join(dir, "agents.json"))
+    let started = paths.join(dir, "started")
+    let screen = fragment.bridge.screen.ScreenConfig {
+        listener: move listener,
+        dir: page,
+        screens_file: .Some(paths.join(dir, "screens.json")),
+        // the agent's fragment comes last: `$0` to sh
+        start: .Some(["/bin/sh", "-c", "echo \"$$0\" >> $started"]),
+    }
+    let running = fragment.bridge.tests.support.start_screened(stage, cfg, move screen, fragment.bridge.tests.support.script())
+    (move running, base.sure((try fragment.bridge.net.Base.parse("http://127.0.0.1:$port")), "it is there"))
+}
+
+/// Opens a control socket once the screen answers (the bridge starting).
+priv fn control(at: fragment.bridge.net.Base, viewer: str, agent: str) -> fragment.bridge.tests.support.rfb.Control needs { bridge.All } {
+    let until = clock.after(WAIT)
+    // bounded by WAIT
+    loop {
+        match (try fragment.bridge.tests.support.rfb.Control.open(at, viewer, agent)) {
+            .Ok(c) => return c,
+            .Err(e) => {
+                if clock.now() >= until {
+                    base.broken<()>("$agent's control socket: $e")
+                }
+                let _ = task.sleep(os.ms(100))
+            }
+        }
+    }
+}
+
+/// What a control socket says next, within WAIT, or why not.
+priv fn next(c: fragment.bridge.tests.support.rfb.Control) -> std.json.Value needs { bridge.All } {
+    (c.next() catch { e => base.broken("a word from the control socket: $e") })
+}
+
+/// Waits until `done`, looked at every 50 ms.
+priv fn until(what: str, done: () -> bool) needs { bridge.All } {
+    fragment.bridge.tests.support.until((WAIT / 1000000), what, done)
+}
+
+/// Whose a control socket says the screen is, next.
+priv fn holder_next(c: fragment.bridge.tests.support.rfb.Control) -> std.json.Value needs { bridge.All } {
+    js.at(next(c), "holder")
+}
+
+/// Why a socket on `path` does not open; "" when it does.
+priv fn refused(at: fragment.bridge.net.Base, path: str, headers: [(str, str)]) -> str needs { bridge.All } {
+    match (try fragment.bridge.net.connect_ws(at, path, headers)) {
+        .Ok(ws) => {
+            ws.free()
+            ""
+        }
+        .Err(e) => "$e",
+    }
+}
+
+/// A viewer of `agent`'s screen, open.
+priv fn viewer(at: fragment.bridge.net.Base, id: str, agent: str, wait: u64) -> fragment.bridge.tests.support.rfb.Viewer needs { bridge.All } {
+    fragment.bridge.tests.support.rfb.Viewer.open(at, id, agent, wait) catch { e => base.broken("$agent's screen: $e") }
+}
+
+/// fred's first viewer, whose display is started for it.
+priv fn opens_fred(at: fragment.bridge.net.Base, to: chan.Queue<fragment.bridge.tests.support.rfb.Viewer>) needs { bridge.All } {
+    if to.put(viewer(at, "w", "fred--k3x9", os.secs(20))) is .Some(back) {
+        back.free()
+    }
+}
+
+/// An answer posted to the screen's port.
+priv fn post(at: fragment.bridge.net.Base, agent: str, headers: [(str, str)], body: str) -> (u16, str) needs { bridge.All } {
+    fragment.bridge.tests.support.http(at, "POST", "/answer?agent=$agent", headers, std.bytes.of_str(body))
+}
+
+priv fn says_started(started: str) -> bool needs { bridge.All } {
+    match (try files.read_to_string(started)) {
+        .Ok(s) => s.contains("fred--k3x9"),
+        .Err(_) => false,
+    }
+}
+
+priv fn for_the_computer(cards: [std.json.Value]) -> bool {
+    cards.any({ p => js.at(js.nth(js.at(p, "options"), 0), "computer") == js.yes(true) })
+}
+
+priv fn took_twelve(replies: [std.json.Value]) -> bool {
+    replies.any({ r => js.word(r, "text").ends_with("(took 12 characters)") })
+}
+
+/// Goal: each agent's screen is its own desktop. From a socket naming
+/// juniper the screen is juniper's display (its desktop's name); fred's,
+/// down, is started for its first viewer, the start naming fred alone, and
+/// is fred's. An agent the computer does not run, one the image names no
+/// screen for, and a name that is no name are refused, never another's
+/// screen. A viewer's stream touches its desktop's activity, so a watched
+/// desktop is in use.
+test "each agent has its own screen" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper", "fred", "oak"])
+            let dir = fragment.bridge.tests.support.dir("screens-own")
+            let juniper = fragment.bridge.tests.support.display.Display.start(stage, "hermes:juniper--k3x9")
+            let fred = fragment.bridge.tests.support.display.Display.down()
+            write_screens(dir, [("juniper--k3x9", "juniper--k3x9", juniper.target()), ("fred--k3x9", "fred--k3x9", fred.target())])
+            write_ready(dir, ["juniper--k3x9", "fred--k3x9", "oak--k3x9"])
+            // juniper's desktop last used an hour ago
+            let activity = paths.join(desktop(dir, "juniper--k3x9"), "activity")
+            base.sure((try files.write(activity, b"")), "it is there")
+            let hour_ago = os.now_ns() - 3600 * 1_000_000_000
+            base.sure((try files.set_modified(activity, hour_ago)), "it is there")
+            let (running, the_base) = bridge(stage, fake, dir)
+
+            let c = control(the_base, "w", "juniper--k3x9")
+            assert next(c) == js.obj([("type", js.text("control")), ("agent", js.text("juniper--k3x9")), ("holder", std.json.Value.Null)]) // a control socket names its agent
+
+            // refused: never another agent's screen
+            let nobody = refused(the_base, "/control?viewer=w&agent=nobody--k3x9", [])
+            assert nobody.contains("404") // an agent the computer does not run: {nobody}
+            let unnamed = refused(the_base, "/websockify?viewer=w&agent=oak--k3x9", [])
+            assert unnamed.contains("404") // an agent the image names no screen for: {unnamed}
+            let unnamed = refused(the_base, "/control?viewer=w&agent=oak--k3x9", [])
+            assert unnamed.contains("404") // nor its control: {unnamed}
+            for bad in ["/control?viewer=w&agent=Juniper--k3x9", "/control?viewer=w&agent=juniper", "/websockify?viewer=w", "/control?agent=juniper--k3x9", "/control?viewer=w&agent=juniper--k3x9&agent=fred--k3x9"] {
+                let why = refused(the_base, bad, [])
+                assert why.contains("400") // {bad}: {why}
+            }
+
+            let j = viewer(the_base, "w", "juniper--k3x9", WAIT)
+            assert j.name == "hermes:juniper--k3x9" // juniper's socket shows juniper's desktop
+            let touched = base.sure((try files.metadata(activity)), "it is there").modified
+            assert touched > os.now_ns() - 60 * 1_000_000_000 // a viewer's stream is a use of the desktop: {touched:?}
+
+            // fred's desktop is down: its first viewer starts it, naming fred
+            let opening = chan.Queue.new<fragment.bridge.tests.support.rfb.Viewer>(1)
+            let opens = fork { opens_fred(the_base, opening) }
+            let started = paths.join(dir, "started")
+            until("fred's desktop started", { => says_started(started) })
+            let fred = fred.start(stage, "hermes:fred--k3x9")
+            std.tasks.Task.join_ok(move opens)
+            let f = base.must(opening.recv(), "fred's screen")
+            opening.free_with({ move v => v.free() })
+            assert f.name == "hermes:fred--k3x9" // fred's socket shows fred's desktop
+            assert base.trim(base.sure((try files.read_to_string(started)), "it is there")) == "fred--k3x9" // the start named fred alone: juniper's was up
+            j.free()
+            f.free()
+            juniper.free()
+            fred.free()
+            c.free()
+            let _ = running.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: Take over is the agent's own lease (Hermes' Bot Desktop lease, so
+/// its computer_use refuses while a person holds it), and the screen's
+/// input gate follows the lease, whoever changes it. Valid: a take writes
+/// `human` and the viewer, one epoch on, and every viewer hears it; the
+/// holder's pointer reaches the desktop and a watcher's does not; Give back
+/// and the holder leaving each write `agent`. Replay: taking again changes
+/// nothing. Invalid: a watcher's give changes nothing. A change by the
+/// runtime (its `screen stop --force`) reaches every viewer, and the
+/// former holder's input stops. Another agent's lease is untouched.
+test "take over is the agents lease" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper", "fred"])
+            let dir = fragment.bridge.tests.support.dir("screens-lease")
+            let juniper = fragment.bridge.tests.support.display.Display.start(stage, "hermes:juniper--k3x9")
+            let fred = fragment.bridge.tests.support.display.Display.start(stage, "hermes:fred--k3x9")
+            write_screens(dir, [("juniper--k3x9", "juniper--k3x9", juniper.target()), ("fred--k3x9", "fred--k3x9", fred.target())])
+            write_ready(dir, ["juniper--k3x9", "fred--k3x9"])
+            let (running, the_base) = bridge(stage, fake, dir)
+            let (jl, fl) = (lease_of(dir, "juniper--k3x9"), lease_of(dir, "fred--k3x9"))
+
+            let dc = control(the_base, "d", "juniper--k3x9")
+            let wc = control(the_base, "w", "juniper--k3x9")
+            assert holder_next(dc) == std.json.Value.Null
+            assert holder_next(wc) == std.json.Value.Null
+            let d = viewer(the_base, "d", "juniper--k3x9", WAIT)
+            let w = viewer(the_base, "w", "juniper--k3x9", WAIT)
+            // a few of the screen's looks pass: none tells its viewers what they
+            // heard as their first word (the Docker rung once heard `null` again here)
+            let _ = task.sleep(os.ms(4 * fragment.bridge.screen.TICK_MS))
+
+            base.sure((try dc.say("take")), "it is said")
+            assert holder_next(dc) == js.of("d")
+            assert holder_next(wc) == js.of("d") // every viewer hears who took over
+            let taken = jl.read()
+            assert (taken.holder.clone(), taken.epoch) == (fragment.bridge.lease.Holder.Human(.Some("d")), 1) // the agent's lease names the person's viewer, one epoch on
+            let raw = base.sure((try js.parse(base.sure((try files.read_to_string(jl.path())), "it is there"))), "it is there")
+            assert (js.at(raw, "holder"), js.at(raw, "viewer_id"), js.at(raw, "epoch")) == (js.text("human"), js.text("d"), js.of(1i64)) // as Hermes reads it: {raw}
+            assert fl.read() == fragment.bridge.lease.Lease.default() // fred's lease is fred's: untouched
+
+            base.sure((try d.pointer(1, 1, 0)), "it is there")
+            base.sure((try w.pointer(2, 2, 0)), "it is there")
+            until("the holder's pointer on juniper's desktop", { => juniper.pointers().contains((1, 1)) })
+            let _ = task.sleep(os.ms(300))
+            assert juniper.pointers() == [(1, 1)] // the holder's input reaches the desktop; a watcher's does not
+            assert fred.pointers().is_empty() // nor anyone's another agent's desktop
+
+            // replay and invalid: nothing changes, nothing is written
+            base.sure((try dc.say("take")), "it is said")
+            base.sure((try wc.say("give")), "it is said")
+            let _ = task.sleep(os.ms(500))
+            assert jl.read().epoch == 1 // taken again, or given back by a watcher: no change
+            assert jl.read().holder.is("d")
+
+            // the runtime gives it back (Hermes' `screen stop --force`): heard, and obeyed
+            base.sure((try jl.change({ l => fragment.bridge.lease.give(l, .None, fragment.bridge.lease.now_s()) })), "it is there")
+            assert holder_next(dc) == std.json.Value.Null // a change by the runtime reaches the viewers
+            assert holder_next(wc) == std.json.Value.Null
+            base.sure((try d.pointer(3, 3, 0)), "it is there")
+            let _ = task.sleep(os.ms(500))
+            assert !juniper.pointers().contains((3, 3)) // a viewer the lease no longer names sends no input
+
+            // Give back, and the holder leaving
+            base.sure((try dc.say("take")), "it is said")
+            assert holder_next(dc) == js.of("d")
+            assert holder_next(wc) == js.of("d")
+            assert jl.read().epoch == 3
+            base.sure((try dc.say("give")), "it is said")
+            assert holder_next(wc) == std.json.Value.Null
+            assert (jl.read().holder, jl.read().epoch) == (fragment.bridge.lease.Holder.Agent, 4) // Give back is the agent's lease again
+            base.sure((try dc.say("take")), "it is said")
+            assert holder_next(wc) == js.of("d")
+            dc.free()
+            assert holder_next(wc) == std.json.Value.Null // the holder leaving gives it back
+            assert (jl.read().holder, jl.read().epoch) == (fragment.bridge.lease.Holder.Agent, 6)
+            assert fl.read() == fragment.bridge.lease.Lease.default() // fred's lease untouched throughout
+            d.free()
+            w.free()
+            wc.free()
+            juniper.free()
+            fred.free()
+            let _ = running.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (restart): a lease a person held when the bridge last stopped is
+/// the agent's again at the next start, before anyone opens the screen (no
+/// viewer survives a restart, and a person's lease left behind would keep
+/// the agent's tools refusing for good); the agent's own is left alone.
+/// And an agent that leaves the computer takes its screen with it: its
+/// sockets close, and it is refused after.
+test "an earlier lives lease is given back and a gone agents screen closes" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper", "fred"])
+            let dir = fragment.bridge.tests.support.dir("screens-life")
+            let juniper = fragment.bridge.tests.support.display.Display.start(stage, "hermes:juniper--k3x9")
+            let fred = fragment.bridge.tests.support.display.Display.start(stage, "hermes:fred--k3x9")
+            let screens = [("juniper--k3x9", "juniper--k3x9", juniper.target()), ("fred--k3x9", "fred--k3x9", fred.target())]
+            write_screens(dir, screens)
+            write_ready(dir, ["juniper--k3x9", "fred--k3x9"])
+            let (jl, fl) = (lease_of(dir, "juniper--k3x9"), lease_of(dir, "fred--k3x9"))
+            for _ in 0..4 {
+                base.sure((try jl.change({ l => if l.holder == fragment.bridge.lease.Holder.Agent { fragment.bridge.lease.take(l, "gone", 1.0) } else { fragment.bridge.lease.give(l, .None, 2.0) } })), "it is there")
+            }
+            base.sure((try jl.change({ l => fragment.bridge.lease.take(l, "gone", 3.0) })), "it is there")
+            assert (jl.read().holder.is("gone"), jl.read().epoch) == (true, 5)
+            base.sure((try fl.change({ l => fragment.bridge.lease.take(l, "x", 1.0) })), "it is there")
+            base.sure((try fl.change({ l => fragment.bridge.lease.give(l, .None, 2.0) })), "it is there")
+            let fred_before = fl.read()
+            let (running, the_base) = bridge(stage, fake, dir)
+            until("the earlier life's lease given back", { => jl.read().holder == fragment.bridge.lease.Holder.Agent })
+            assert jl.read().epoch == 6 // given back once, one epoch on
+            assert fl.read() == fred_before // the agent's own lease: left alone
+
+            let fc = control(the_base, "w", "fred--k3x9")
+            assert js.at(next(fc), "agent") == js.of("fred--k3x9")
+            fake.remove_agent("fred")
+            write_screens(dir, screens[..1])
+            write_ready(dir, ["juniper--k3x9"])
+            let closed = (try fc.next())
+            assert closed.is_err() // fred gone, its screen's socket closes: {closed:?}
+            fc.free()
+            let why = refused(the_base, "/control?viewer=w&agent=fred--k3x9", [])
+            assert why.contains("404") // and it is refused after: {why}
+            let jc = control(the_base, "w", "juniper--k3x9")
+            assert holder_next(jc) == std.json.Value.Null // juniper's screen stays
+            jc.free()
+            juniper.free()
+            fred.free()
+            let _ = running.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-353): an answer for the computer. The script's `code-card` card
+/// asks for a code its option `code` takes on the computer alone
+/// (`PromptOption::computer`); posted to the screen port's `/answer`, as
+/// the shell's unseen frame of `GET /answer/` posts it, it reaches the
+/// runtime and never a record: the turn says how many characters it took,
+/// the card closes answered with nothing of them, and no record anywhere
+/// holds them. Invalid: a form's post (415), another site's page's (403),
+/// an agent the bridge does not run (404). Replay: a second answer, 409,
+/// saying why in words.
+test "a cards answer for the computer reaches its runtime alone" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("screen-answer")
+            write_ready(dir, ["juniper--k3x9"])
+            write_screens(dir, [])
+            let chat = fake.chat("talk", ["juniper"])
+            let (running, the_base) = bridge(stage, fake, dir)
+            fake.until(10_000, "the bridge to follow", { w => w.follows() >= 2 })
+
+            let (status, page) = fragment.bridge.tests.support.http(the_base, "GET", "/answer/", [], b"")
+            assert status == 200 && page.contains("card-to-computer") && page.contains("computer-answered") // its page: {status}
+
+            fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([("text", js.text("code-card"))]))
+            fake.until(10_000, "its card", { w => for_the_computer(w.bodies(chat, "work", "turn.prompt")) })
+            let card = fake.with({ mut w => w.bodies(chat, "work", "turn.prompt")[0].clone() })
+            let answer = js.obj([
+                ("turn", js.at(card, "turn")),
+                ("prompt", js.at(card, "prompt")),
+                ("option", js.text("code")),
+                ("value", js.text("the-code-123")),
+            ]).encode()
+            let json_type = ("content-type", "application/json")
+            assert post(the_base, "juniper--k3x9", [("content-type", "application/x-www-form-urlencoded")], answer).0 == 415 // a form's
+            assert post(the_base, "juniper--k3x9", [json_type.clone(), ("sec-fetch-site", "cross-site")], answer).0 == 403 // another site's page's
+            assert post(the_base, "oak--k3x9", [json_type.clone()], answer).0 == 404 // an agent it does not run
+
+            let (status, said) = post(the_base, "juniper--k3x9", [json_type.clone(), ("sec-fetch-site", "same-origin")], answer)
+            assert (status, said) == (200, r#"{"ok":true}"#)
+            fake.until(10_000, "the turn's end", { w => !w.bodies(chat, "work", "turn.end").is_empty() })
+            {
+                let w = fake.seen()
+                let replies = w.bodies(chat, "chat", "reply")
+                assert took_twelve(replies) // {replies:?}
+                let closed = w.bodies(chat, "work", "turn.prompt.closed")
+                assert js.at(closed[0], "outcome") == js.text("answered") && js.at(closed[0], "option") == js.text("code") && closed[0].get_view("text").is_none() // {closed:?}
+                let anywhere = "${w.log} ${w.requests}"
+                for b in replies {
+                    anywhere.push(b.encode())
+                }
+                for b in closed {
+                    anywhere.push(b.encode())
+                }
+                assert !anywhere.contains("the-code-123") // no record holds it
+            }
+            let (status, said) = post(the_base, "juniper--k3x9", [json_type.clone()], answer)
+            // its turn has ended by now: answered once, it says so
+            assert status == 409 && said.contains("This ended before your answer came") // {status} {said}
+            let _ = running.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-682): the screen's sockets open for the platform's proxy
+/// alone. The cell forwards a viewer's handshake with a header set of its
+/// own, with no `Origin` and no Fetch Metadata; a handshake a browser sends
+/// straight to the port carries both, so it is not that caller. Valid: a
+/// socket with neither header opens and answers, as before. Invalid: one
+/// with an `Origin` (any, the port's own included) or a `sec-fetch-site`
+/// is refused, 403, on `/control` and `/websockify` alike, before its agent
+/// is looked at.
+test "the screens sockets open for the proxy alone" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("screens-proxy-alone")
+            let juniper = fragment.bridge.tests.support.display.Display.start(stage, "hermes:juniper--k3x9")
+            write_screens(dir, [("juniper--k3x9", "juniper--k3x9", juniper.target())])
+            write_ready(dir, ["juniper--k3x9"])
+            let (running, the_base) = bridge(stage, fake, dir)
+
+            let c = control(the_base, "w", "juniper--k3x9")
+            assert js.at(next(c), "agent") == js.of("juniper--k3x9") // with neither header, a control socket opens
+            let v = viewer(the_base, "v", "juniper--k3x9", WAIT)
+            assert v.name == "hermes:juniper--k3x9" // and the desktop's stream
+
+            let own = "http://127.0.0.1:${the_base.port}"
+            let browsers = [
+                ("origin", "http://example.test"),
+                ("origin", own),
+                ("origin", "null"),
+                ("sec-fetch-site", "same-origin"),
+            ]
+            for path in ["/control?viewer=x&agent=juniper--k3x9", "/websockify?viewer=x&agent=juniper--k3x9"] {
+                for (name, value) in browsers {
+                    let why = refused(the_base, path, [(name.clone(), value.clone())])
+                    assert why.contains("403") // {path} with {name}: {value}: {why}
+                }
+            }
+            let again = control(the_base, "w2", "juniper--k3x9")
+            assert js.at(next(again), "agent") == js.of("juniper--k3x9") // the proxy's socket still opens after
+            v.free()
+            c.free()
+            again.free()
+            juniper.free()
+            let _ = running.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+

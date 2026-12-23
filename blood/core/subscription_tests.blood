@@ -1,0 +1,146 @@
+namespace fragment.core.subscription
+
+priv const ROLES: [fragment.proto.Role; 4] = [fragment.proto.Role.Public, fragment.proto.Role.Viewer, fragment.proto.Role.Editor, fragment.proto.Role.Owner]
+priv const VISIBILITIES: [fragment.proto.Visibility; 3] = [fragment.proto.Visibility.Members, fragment.proto.Visibility.Link, fragment.proto.Visibility.Public]
+
+priv fn member(role: fragment.proto.Role) -> fragment.core.permit.Standing {
+    fragment.core.permit.Standing { member: .Some(role), signed: true, ..fragment.core.permit.Standing.default() }
+}
+
+/// An agent beside its person (decision 64), held at `held`.
+priv fn held_beside(role: fragment.proto.Role, held: fragment.proto.Role) -> fragment.core.permit.Standing {
+    fragment.core.permit.Standing { held: .Some(held), beside_person: true, ..member(role) }
+}
+
+/// Valid: a member whose role still reads the channel is delivered to.
+test "a member who still reads is delivered to" {
+    for v in VISIBILITIES {
+        assert delivers(v, member(fragment.proto.Role.Viewer), .Some(fragment.proto.Role.Viewer))
+        assert delivers(v, member(fragment.proto.Role.Editor), .Some(fragment.proto.Role.Viewer))
+        assert delivers(v, member(fragment.proto.Role.Owner), .Some(fragment.proto.Role.Owner))
+    }
+}
+
+/// Invalid: lowered below the channel's read role (a member downgrade),
+/// or the channel's read role raised past theirs (a deploy), or no
+/// member, or the channel gone: nothing goes.
+test "narrowed access stops delivery" {
+    let v = fragment.proto.Visibility.Members
+    assert !delivers(v, member(fragment.proto.Role.Viewer), .Some(fragment.proto.Role.Editor)) // an editor lowered to viewer on an editors' channel
+    assert !delivers(v, member(fragment.proto.Role.Editor), .Some(fragment.proto.Role.Owner)) // a channel raised to owner
+    assert !delivers(v, fragment.core.permit.Standing.default(), .Some(fragment.proto.Role.Viewer)) // no longer a member
+    for role in ROLES {
+        assert !delivers(v, member(role), .None) // {role:?} on a channel no longer declared
+    }
+}
+
+/// Invalid: no longer a member of a public fragment, whose floor reads
+/// a public channel, is still sent nothing.
+test "a public floor is not a subscription" {
+    let signed = fragment.core.permit.Standing { signed: true, ..fragment.core.permit.Standing.default() }
+    assert !delivers(fragment.proto.Visibility.Public, signed, .Some(fragment.proto.Role.Public))
+    assert !delivers(fragment.proto.Visibility.Link, fragment.core.permit.Standing { link: true, ..signed }, .Some(fragment.proto.Role.Viewer))
+}
+
+/// Invalid: an agent beside its person keeps its stored editor role,
+/// but its hold at viewer is what it reads with: an editors' channel
+/// goes to it no more, a viewers' channel still does.
+test "a held agent beside its person reads with its hold" {
+    for v in VISIBILITIES {
+        assert !delivers(v, held_beside(fragment.proto.Role.Editor, fragment.proto.Role.Viewer), .Some(fragment.proto.Role.Editor)) // {v:?}
+        assert delivers(v, held_beside(fragment.proto.Role.Editor, fragment.proto.Role.Viewer), .Some(fragment.proto.Role.Viewer)) // {v:?}
+    }
+    // a hold limits an agent beside its person, never its own
+    // memberships elsewhere (permit rule 4)
+    let alone = fragment.core.permit.Standing { held: .Some(fragment.proto.Role.Viewer), ..member(fragment.proto.Role.Editor) }
+    assert delivers(fragment.proto.Visibility.Members, alone, .Some(fragment.proto.Role.Editor))
+}
+
+/// Every pair, and every hold beside a person: delivered exactly when
+/// the lower of the role and the hold reads the channel now.
+test "delivered exactly when the effective role reads now" {
+    for role in ROLES {
+        for read in ROLES {
+            assert delivers(fragment.proto.Visibility.Members, member(role), .Some(read)) == role >= read // {role:?} on a channel {read:?} reads
+            for held in [fragment.proto.Role.Viewer, fragment.core.permit.AGENT_ROLE_MAX] {
+                let effective = std.num.min(role, held)
+                assert delivers(fragment.proto.Visibility.Members, held_beside(role, held), .Some(read)) == effective >= read // {role:?} held at {held:?} on {read:?}
+            }
+        }
+    }
+}
+
+/// An agent beside its person, at `role`, on a members' fragment's
+/// channel `read` reads.
+priv fn beside(role: fragment.proto.Role, read: fragment.proto.Role) -> Read {
+    Read { visibility: fragment.proto.Visibility.Members, standing: fragment.core.permit.Standing { beside_person: true, ..member(role) }, channel: .Some(read) }
+}
+
+/// The check, its registry answering `held` (or failing) and `meanwhile`
+/// changing what the fragment holds before it does: a delayed answer
+/// with a request run in between.
+priv fn checked(first: Option<Read>, held: Result<Option<fragment.proto.Role>, str>, meanwhile: (mut Option<Read>) -> ()) -> (Result<bool, str>, u64) {
+    let now = std.cell.Cell.new(first)
+    let (reads, asks) = (std.cell.Cell.new(0u64), std.cell.Cell.new(0u64))
+    let answer = may_read({ =>
+        reads.set(reads.get() + 1)
+        .Ok(now.get())
+    }, { =>
+        asks.set(asks.get() + 1)
+        let changed = now.get()
+        meanwhile(mut changed)
+        now.set(changed)
+        held.clone()
+    })
+    assert asks.get() <= 1 && reads.get() <= 2 // one ask, two reads, at most
+    (answer, asks.get())
+}
+
+/// Goal (FIN-656, the second review): a check of an agent beside its
+/// person decides on what the fragment holds after the registry
+/// answered its hold, never before: valid (unchanged, it reads),
+/// invalid (lowered, its person or itself no longer a member, its
+/// subscription gone, its channel raised or dropped meanwhile: no),
+/// a failed ask (an error, tried again), and one not beside its person
+/// (no ask). Method: a registry whose answer comes after a change.
+test "a check decides on what holds after the registry answered" {
+    assert checked(.Some(beside(fragment.proto.Role.Editor, fragment.proto.Role.Editor)), .Ok(.Some(fragment.proto.Role.Editor)), { mut _r => {} }) == (.Ok(true), 1) // unchanged: it reads
+    assert checked(.Some(beside(fragment.proto.Role.Editor, fragment.proto.Role.Editor)), .Ok(.Some(fragment.proto.Role.Viewer)), { mut _r => {} }) == (.Ok(false), 1) // its hold at viewer caps it
+    assert checked(.Some(beside(fragment.proto.Role.Editor, fragment.proto.Role.Editor)), .Ok(.Some(fragment.proto.Role.Editor)), { mut r => base.edit(mut r, { mut x => x.standing.member = .Some(fragment.proto.Role.Viewer) }) }) == (.Ok(false), 1) // lowered to viewer while the registry answered
+    assert checked(.Some(beside(fragment.proto.Role.Editor, fragment.proto.Role.Editor)), .Ok(.Some(fragment.proto.Role.Editor)), { mut r => r = .None }) == (.Ok(false), 1) // removed, or its subscription gone, while the registry answered
+    assert checked(.Some(beside(fragment.proto.Role.Editor, fragment.proto.Role.Editor)), .Ok(.Some(fragment.proto.Role.Editor)), { mut r => base.edit(mut r, { mut x => x.channel = .Some(fragment.proto.Role.Owner) }) }) == (.Ok(false), 1) // its channel raised while the registry answered
+    assert checked(.Some(beside(fragment.proto.Role.Editor, fragment.proto.Role.Editor)), .Ok(.Some(fragment.proto.Role.Editor)), { mut r => base.edit(mut r, { mut x => x.channel = .None }) }) == (.Ok(false), 1) // its channel dropped while the registry answered
+    assert checked(.Some(beside(fragment.proto.Role.Editor, fragment.proto.Role.Editor)), .Ok(.Some(fragment.proto.Role.Viewer)), { mut r => base.edit(mut r, { mut x => x.standing.beside_person = false }) }) == (.Ok(true), 1) // its person left meanwhile: its hold caps it no more
+    assert checked(.Some(beside(fragment.proto.Role.Editor, fragment.proto.Role.Editor)), .Err("the registry did not answer"), { mut _r => {} }) == (.Err("the registry did not answer"), 1) // a failed ask fails the check
+    let alone = Read { visibility: fragment.proto.Visibility.Members, standing: member(fragment.proto.Role.Editor), channel: .Some(fragment.proto.Role.Editor) }
+    assert checked(.Some(alone), .Err("never asked"), { mut _r => {} }) == (.Ok(true), 0) // not beside its person: no ask
+    assert checked(.None, .Err("never asked"), { mut _r => {} }) == (.Ok(false), 0) // no member: no ask
+}
+
+/// Goal (the review at `1ad00089`): the registry is asked only where a
+/// hold could change the answer, an agent beside its person on a
+/// channel its role reads above viewer; on a viewers' channel, or one
+/// its role does not read, it is not asked, so a delivery waits on no
+/// registry call (nor fails with one). Method: every role and channel
+/// pair, a registry that fails if asked.
+test "the registry is asked only where a hold could change the answer" {
+    for role in [fragment.proto.Role.Viewer, fragment.proto.Role.Editor] {
+        for read in ROLES {
+            let asked = role >= read && read > fragment.proto.Role.Viewer
+            let answer = checked(.Some(beside(role, read)), .Err("asked"), { mut _r => {} })
+            match asked {
+                true => { assert answer == (.Err("asked"), 1) }
+                false => { assert answer == (.Ok(role >= read), 0) }
+            }
+        }
+    }
+}
+
+/// The consumer sends only on the fragment's yes; a no, or a delivery
+/// it cannot ask about, is withheld; no answer is tried again.
+test "the consumer sends only on a yes" {
+    assert at_send(.Some(Asked.Yes)) == AtSend.Send
+    assert at_send(.Some(Asked.No)) == AtSend.Withhold // revoked after it was queued
+    assert at_send(.None) == AtSend.Withhold // names no subscription
+    assert at_send(.Some(Asked.Unanswered)) == AtSend.Retry
+}

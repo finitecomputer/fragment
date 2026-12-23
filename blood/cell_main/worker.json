@@ -1,0 +1,27 @@
+{
+  "worker": "cell_worker",
+  "events": [
+    "fetch",
+    "queue"
+  ],
+  "objects": {
+    "FragmentCell": "FragmentCell",
+    "PrincipalCell": "PrincipalCell",
+    "LedgerCell": "LedgerCell",
+    "VaultCell": "VaultCell",
+    "MigrationsCell": "MigrationsCell"
+  },
+  "calls": {
+    "InternalRoute.request": "now",
+    "InternalRoute.refused": "now",
+    "DoorRelay.target": "now",
+    "ComputerEgress.fpac_name_epoch": "now",
+    "ComputerEgress.fpac_object_bytes_max": "now",
+    "ComputerEgress.fpac_head_line_max": "now",
+    "ComputerEgress.handle": "wait",
+    "ComputerEgress.relay_closed": "wait",
+    "ComputerEgress.disk_head": "wait",
+    "ComputerEgress.disk_unusable": "wait",
+    "PlatformEgress.handle": "wait"
+  }
+}

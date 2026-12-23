@@ -1,0 +1,369 @@
+/// The schedule (`Cards`): the newest live shot, failures retried, an editor's asks, the page's report.
+namespace fragment.core.card.schedule
+
+/// A commit's id, as code.storage names one (a git SHA-1 or SHA-256, hex).
+pub fn valid_live(s: str) -> bool {
+    ((s.len()) >= 12 && (s.len()) <= 64) && base.bytes(s).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// How a fragment's failed tries back off: the wait after the first
+/// failure, doubling, never past the longest (the deployment's delivery
+/// retry settings, `FRAGMENT_DELIVERY_RETRY_S` and `_MAX_S`).
+@derive(Copy, Eq)
+pub struct Pace {
+    pub first_ms: i64,
+    pub max_ms: i64,
+}
+
+/// The wait after `failures` failed tries (1 or more).
+pub fn Pace.wait_ms(move me: Pace, failures: u32) -> i64 {
+    assert failures >= 1 // a wait follows a failure
+    assert me.first_ms >= 1 && me.max_ms >= me.first_ms // a pace waits a positive time, its longest no shorter than its first
+    let doubled = me.first_ms.saturating_mul(1i64 << std.num.min((failures - 1), 30).to_i64())
+    std.num.min(doubled, me.max_ms)
+}
+
+/// A fragment's card and its schedule, kept whole (cell/src/card.rs keeps
+/// it as one JSON value). Keys it does not know are ignored: the `flight`
+/// a cell before the alarm took its own shots kept is one, and so are
+/// `keep_upload` and `asked_at` to the release before them, which reads
+/// the rest, an upload as a card (`Card` and `Wanted` refuse keys they do
+/// not know: new facts go here, never there).
+@derive(Default, Eq, shape.Serde)
+pub struct Cards {
+    /// The card kept now.
+    pub card: Option<Card>,
+    /// The newest live with no card yet, and its tries so far.
+    pub wanted: Option<Wanted>,
+    /// What the page reported to the last try that ended its live's tries
+    /// having opened it.
+    pub page: Option<fragment.proto.PageReport>,
+    /// The card is an editor's upload, which shots leave (`upload`): they
+    /// still open the page, for its report. Asking for a shot again
+    /// (`again`) lets the next shot replace it.
+    @shape.Serde(default: true, omit_empty: true)
+    pub keep_upload: bool,
+    /// When a shot was last asked for again (`again`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub asked_at: Option<i64>,
+    /// The live whose content's change was shot already (`content_moved`):
+    /// one such shot a live.
+    @shape.Serde(default: true, omit_empty: true)
+    pub content_shot: Option<str>,
+}
+
+impl std.Json for Cards {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("card", x.card)
+        o.field("wanted", x.wanted)
+        o.field("page", x.page)
+        o.field_if(x.keep_upload, "keep_upload", x.keep_upload)
+        o.field_if(x.asked_at.is_some(), "asked_at", x.asked_at)
+        o.field_if(x.content_shot.is_some(), "content_shot", x.content_shot)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Cards.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Cards {
+            card: f.or("card", .None)?,
+            wanted: f.or("wanted", .None)?,
+            page: f.or("page", .None)?,
+            keep_upload: f.or("keep_upload", std.Default.default())?,
+            asked_at: f.or("asked_at", std.Default.default())?,
+            content_shot: f.or("content_shot", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Cards")
+    }
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Card {
+    /// The image's blob (its SHA-256).
+    pub blob: str,
+    pub size: u64,
+    /// The live commit it shows; empty for an upload, which shows none.
+    pub live: str,
+    /// The try that took it; 0 for an upload, which no try took.
+    pub attempt: u32,
+    pub at_ms: i64,
+}
+
+/// Whether an editor uploaded it (`Cards::upload`) rather than a shot
+/// took it.
+pub fn Card.uploaded(me: Card) -> bool {
+    me.attempt == 0
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Wanted {
+    pub live: str,
+    /// When it was wanted: it names the card's tries apart from another
+    /// time the same live is wanted.
+    pub since: i64,
+    /// Its tries so far, the one out (if any) among them: a try counts as
+    /// failed from when it begins until it lands.
+    pub failures: u32,
+    /// When it is next tried.
+    pub next_at: i64,
+}
+
+/// One try at a card: what it shows, and which try it is.
+@derive(Eq)
+pub struct Shot {
+    pub live: str,
+    pub since: i64,
+    pub attempt: u32,
+}
+
+/// Input the schedule refuses.
+@derive(Copy, Eq)
+pub enum Fault {
+    /// A live that is no commit id.
+    Live,
+    /// A shot or an upload whose blob is no SHA-256, or whose size is none
+    /// or over `BYTES_MAX`.
+    Blob,
+    /// A shot asked for again within `AGAIN_EVERY_MS` of the last ask; the
+    /// next may be asked in `wait_ms`.
+    TooSoon { wait_ms: i64 },
+}
+
+/// A shot asked for again (`Cards::again`): of which live, and its tries'
+/// `since`.
+@derive(Eq)
+pub struct Asked {
+    pub live: str,
+    pub since: i64,
+    /// A shot of that live was wanted already (a deploy's, or an ask's):
+    /// the ask is that one, and costs no other.
+    pub joined: bool,
+}
+
+/// What the schedule asks for now.
+@derive(Eq)
+pub enum Next {
+    /// Nothing to shoot now (`due_at` says when to look again).
+    Idle,
+    /// Take this shot now: it counts as a failed try until it lands.
+    Shoot(Shot),
+    /// The live's last try never landed (the object restarted under it):
+    /// the live is let go, and the card before stays.
+    GaveUp { failures: u32 },
+}
+
+/// How a try ended.
+@derive(Eq)
+pub enum Outcome {
+    /// An image, checked (`check_image`) and stored as this blob.
+    Image { blob: str, size: u64 },
+    /// No image; `retry` when another try may get one.
+    Failed { retry: bool },
+}
+
+/// What a try's landing did.
+@derive(Eq)
+pub enum Verdict {
+    /// The shot is the card now.
+    Kept,
+    /// The card is an editor's upload, which shots leave: the shot ends
+    /// its live's tries (what it heard is the page's report) and is no card.
+    LeftUpload,
+    /// The schedule moved on while the shot was out (a newer live, or the
+    /// card's own live again): dropped.
+    Stale,
+    /// The try failed; the next waits until `at`.
+    Retry { at: i64 },
+    /// The last try failed: the live gets no card, and the one before stays.
+    GaveUp { failures: u32 },
+}
+
+/// `live` moved to `live`: it is the one to shoot (newest wins), unless
+/// the card shows it already. Answers whether a shot is now wanted
+/// that was not; the same live again changes nothing.
+pub fn Cards.want(mut me: Cards, live: str, now: i64) -> bool fails { Fault } {
+    if !valid_live(live) {
+        fail Fault.Live
+    }
+    if (me.card is .Some(c) && c.live == live) {
+        // back to the live the card shows: an older one out lands stale
+        me.wanted = .None
+        return false
+    }
+    if (me.wanted is .Some(w) && w.live == live) {
+        return false
+    }
+    me.wanted = .Some(Wanted { live: "$live", since: now, failures: 0, next_at: now })
+    true
+}
+
+/// The app's files moved (main) while live stayed at `live`: the card,
+/// a shot of `live` taken before, no longer shows what the app shows
+/// (a brain's pages arriving after its first, empty shot: FIN-368). The
+/// same live is wanted again, at once, its first change after the shot
+/// alone: once a live (`content_shot`), so a busy app's later writes
+/// shoot nothing until its next deploy, and an editor's ask (`again`)
+/// stays for those. Nothing is wanted when a shot is wanted already (it
+/// shows the change), when there is no card or it shows another live
+/// (that live's own shot decides), or when an editor's upload is kept.
+/// Answers whether a shot is now wanted that was not.
+pub fn Cards.content_moved(mut me: Cards, live: str, now: i64) -> bool fails { Fault } {
+    if !valid_live(live) {
+        fail Fault.Live
+    }
+    let shows = (me.card is .Some(c) && c.live == live && !c.uploaded())
+    if !shows || me.keep_upload || me.wanted.is_some() || me.content_shot == .Some(live.clone()) {
+        return false
+    }
+    me.wanted = .Some(Wanted { live: "$live", since: now, failures: 0, next_at: now })
+    me.content_shot = .Some("$live")
+    true
+}
+
+/// When the schedule next needs a look: the wanted live's next try.
+pub fn Cards.due_at(me: Cards) -> Option<i64> {
+    if me.wanted is .Some(w) { .Some(w.next_at) } else { .None }
+}
+
+/// The live a shot would be of now, without beginning it: the cell asks
+/// whether it is shot at all (`visitor`, the owner's ledger) first.
+pub fn Cards.due(me: Cards, now: i64) -> Option<Wanted> {
+    if me.wanted is .Some(w) && w.next_at <= now { .Some(w.clone()) } else { .None }
+}
+
+/// The wanted live gets no card (`Skip`): it is let go, and the card
+/// before stays.
+pub fn Cards.skip(mut me: Cards) -> Option<Wanted> {
+    me.wanted.take()
+}
+
+/// What to do now. A shot it answers is counted as a failed try at
+/// once, and the next waits as after a failure: a try lost with its
+/// object is tried again then, and a live whose last try was lost is
+/// let go.
+pub fn Cards.next(mut me: Cards, now: i64, pace: Pace) -> Next {
+    let .Some(w) = me.due(now) else { return Next.Idle }
+    if w.failures >= fragment.core.card.limits.ATTEMPTS_MAX {
+        let failures = w.failures
+        me.wanted = .None
+        return Next.GaveUp { failures }
+    }
+    w.failures += 1
+    w.next_at = now + pace.wait_ms(w.failures)
+    me.wanted = .Some(w.clone())
+    Next.Shoot(Shot { live: w.live.clone(), since: w.since, attempt: w.failures })
+}
+
+/// Whether `shot` is the try the schedule waits on: its live is still
+/// the newest, and no later try of it began.
+pub fn Cards.current(me: Cards, shot: Shot) -> bool {
+    (me.wanted is .Some(w) && w.live == shot.live && w.since == shot.since && w.failures == shot.attempt)
+}
+
+/// A try landed. Only the current one counts (newest wins); a failure
+/// waits from now, not from when it began.
+pub fn Cards.landed(mut me: Cards, shot: Shot, outcome: Outcome, now: i64, pace: Pace) -> Verdict fails { Fault } {
+    if outcome is .Image { blob, size } {
+        if !fragment.core.blob.valid_sha(blob) || size == 0 || size > fragment.core.card.limits.BYTES_MAX {
+            fail Fault.Blob
+        }
+    }
+    if !me.current(shot) {
+        return Verdict.Stale
+    }
+    let w = base.must(me.wanted.clone(), "a current shot has its live wanted")
+    match outcome {
+        .Image { .. } if me.keep_upload => {
+            assert me.card is .Some(c) && c.uploaded() // an upload kept is the card
+            me.wanted = .None
+            Verdict.LeftUpload
+        }
+        .Image { blob, size } => {
+            me.card = .Some(Card { blob: blob.clone(), size, live: shot.live.clone(), attempt: shot.attempt, at_ms: now })
+            me.wanted = .None
+            Verdict.Kept
+        }
+        .Failed { retry } if !retry || w.failures >= fragment.core.card.limits.ATTEMPTS_MAX => {
+            let failures = w.failures
+            me.wanted = .None
+            Verdict.GaveUp { failures }
+        }
+        .Failed { .. } => {
+            let at = now + pace.wait_ms(w.failures)
+            me.wanted = .Some(Wanted { next_at: at, ..w })
+            Verdict.Retry { at }
+        }
+    }
+}
+
+/// What a try that opened the page heard, once it has landed: the
+/// page's report when the try ended its live's tries (`Kept`,
+/// `LeftUpload`, `GaveUp`); a retry's and a stale try's are dropped.
+/// Answers the report it made.
+pub fn Cards.report(mut me: Cards, verdict: Verdict, live: str, heard: fragment.core.card.heard.Heard, now: i64) -> Option<fragment.proto.PageReport> {
+    assert valid_live(live) // a shot names a commit
+    if !(verdict is .Kept | .LeftUpload | .GaveUp { .. }) {
+        return .None
+    }
+    let page = fragment.proto.PageReport { live: "$live", at: now, errors: heard.errors.clone(), dropped: heard.dropped }
+    me.page = .Some(page.clone())
+    .Some(page)
+}
+
+/// An editor asks for a shot of `live` (live as it is now) again: a
+/// card that looks wrong (shot as the page loaded, or of data since
+/// changed), or an upload they want a shot in place of. The next shot
+/// replaces the card, an upload too. A shot of `live` already wanted
+/// is the one (`joined`); else one is wanted now, from its first try,
+/// at most one ask each `AGAIN_EVERY_MS` (`TooSoon`, changing nothing).
+/// The cell asks first whether the fragment is shot at all
+/// (`visitor`, the owner's ledger).
+pub fn Cards.again(mut me: Cards, live: str, now: i64) -> Asked fails { Fault } {
+    if !valid_live(live) {
+        fail Fault.Live
+    }
+    if me.wanted is .Some(w) && w.live == live {
+        let asked = Asked { live: w.live.clone(), since: w.since, joined: true }
+        me.keep_upload = false
+        return asked
+    }
+    // an ask a clock that went back puts in the future refuses none
+    if me.asked_at is .Some(at) {
+        let wait_ms = at + fragment.core.card.limits.AGAIN_EVERY_MS - now
+        if wait_ms >= 1 && wait_ms <= fragment.core.card.limits.AGAIN_EVERY_MS {
+            fail Fault.TooSoon { wait_ms }
+        }
+    }
+    me.wanted = .Some(Wanted { live: "$live", since: now, failures: 0, next_at: now })
+    me.keep_upload = false
+    me.asked_at = .Some(now)
+    Asked { live: "$live", since: now, joined: false }
+}
+
+/// An editor's image is the card: checked (`check_image`) and stored as
+/// this blob. Shots leave it (`LeftUpload`), a deploy's and one out now
+/// alike, until a shot is asked for again (`again`) or another image is
+/// uploaded. Answers whether it changed anything: the same image again
+/// does not.
+pub fn Cards.upload(mut me: Cards, blob: str, size: u64, now: i64) -> bool fails { Fault } {
+    if !fragment.core.blob.valid_sha(blob) || size == 0 || size > fragment.core.card.limits.BYTES_MAX {
+        fail Fault.Blob
+    }
+    if me.keep_upload && (me.card is .Some(c) && c.blob == blob) {
+        return false
+    }
+    me.card = .Some(Card { blob: "$blob", size, live: "", attempt: 0, at_ms: now })
+    me.keep_upload = true
+    true
+}
+

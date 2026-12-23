@@ -1,0 +1,404 @@
+/// A brain's markdown as its search sees it (app.blood). Pure functions, no
+/// I/O.
+///
+/// A page is cut into sections, as Finite Brain's search cuts it: the text
+/// under each heading (ATX, `#` to `######`, outside fenced code), with the
+/// headings above it (its ancestry) and the page's title (frontmatter's
+/// `title`, else its first `# heading`, else its file name). Text before
+/// the first heading, with frontmatter's summary, description and tags, is
+/// a section of its own; a page with no headings is one. A section longer
+/// than SECTION_MAX_CHARS splits at a paragraph; a page keeps at most
+/// SECTIONS_MAX of them.
+///
+/// Its JavaScript (templates/brain/applib/sections.mjs) is regular
+/// expressions; each is written out here as the one walk over the text it
+/// amounts to, and named beside it.
+namespace brain
+
+// lengths in JavaScript's units (app.units), as the index's pages were cut
+const SECTION_MAX_CHARS: u64 = 8000
+pub const SECTIONS_MAX: u64 = 500
+const TITLE_MAX_CHARS: u64 = 300
+
+const TAB: u8 = 9
+const LF: u8 = 10
+const CR: u8 = 13
+const SPACE: u8 = 32
+const BANG: u8 = 33
+const HASH: u8 = 35
+const OPEN: u8 = 91
+const CLOSE: u8 = 93
+const PIPE: u8 = 124
+
+/// Where the first byte `stop` takes is, from `from` on.
+fn upto(s: str, from: u64, stop: |u8| -> bool) -> Option<u64> { std.text.find_byte_from(s, from, stop) }
+
+/// The byte at `at`, 0 past the end.
+fn at(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+
+/// A wiki's links as their words: `[[page|its words]]` its words,
+/// `[[page]]` the page's name as `stem` says it ("frost dates"). What a
+/// heading, a title and a section's text read as, wherever they are shown
+/// (FIN-367).
+pub fn link_words(text: str) -> str { bare_links(named_links(text)) }
+
+/// `/\[\[([^\]|]+)\|([^\]]+)\]\]/g` as its second part.
+fn named_links(s: str) -> str {
+    let out = ""
+    let copied = 0u64
+    let from = 0u64
+    loop {
+        let open = app.find(s, "[[", from) ?? break
+        let bar = upto(s, open + 2, { b => b == CLOSE || b == PIPE }) ?? break
+        if s.byte(bar) != PIPE { from = bar; continue }
+        let close = upto(s, bar + 1, { b => b == CLOSE }) ?? break
+        if bar == open + 2 { from = bar; continue }
+        // a link that is none: nor is one that opens later and ends here
+        if close == bar + 1 || at(s, close + 1) != CLOSE { from = close; continue }
+        out.push(s[copied..open])
+        out.push(s[bar + 1..close])
+        copied = close + 2
+        from = copied
+    }
+    out.push(s[copied..])
+    out
+}
+
+/// `/\[\[([^\]]+)\]\]/g` as the page's name.
+fn bare_links(s: str) -> str {
+    let out = ""
+    let copied = 0u64
+    let from = 0u64
+    loop {
+        let open = app.find(s, "[[", from) ?? break
+        let close = upto(s, open + 2, { b => b == CLOSE }) ?? break
+        if close == open + 2 || at(s, close + 1) != CLOSE { from = close; continue }
+        out.push(s[copied..open])
+        out.push(stem(s[open + 2..close].clone()))
+        copied = close + 2
+        from = copied
+    }
+    out.push(s[copied..])
+    out
+}
+
+/// `/!?\[([^\]]*)\]\([^)]*\)/g` as its first part: links and pictures as their words.
+fn shown_links(s: str) -> str {
+    let out = ""
+    let copied = 0u64
+    let from = 0u64
+    loop {
+        let open = upto(s, from, { b => b == OPEN }) ?? break
+        let close = upto(s, open + 1, { b => b == CLOSE }) ?? break
+        if at(s, close + 1) != 40 { from = close + 1; continue }
+        let end = upto(s, close + 2, { b => b == 41 }) ?? break
+        out.push(s[copied..if open > copied && s.byte(open - 1) == BANG { open - 1 } else { open }])
+        out.push(s[open + 1..close])
+        copied = end + 1
+        from = copied
+    }
+    out.push(s[copied..])
+    out
+}
+
+/// Markdown's inline marks, gone: what a heading or a title reads as.
+pub fn plain(text: str) -> str {
+    let out = ""
+    for c in shown_links(link_words(text)).chars() {
+        if c != 42 && c != 95 && c != 96 && c != 126 { out.push(std.text.from_scalar(c)) }
+    }
+    app.one_line(out)
+}
+
+/// `/^(["'])(.*)\1$/` as its second part, trimmed: every value here is of one line.
+fn unquote(v: str) -> str {
+    let s = app.trim(v)
+    let n = s.len()
+    if n < 2 || (s.byte(0) != 34 && s.byte(0) != 39) || s.byte(n - 1) != s.byte(0) { return s }
+    app.trim(s[1..n - 1])
+}
+
+pub struct Meta {
+    pub title: Option<str>,
+    pub summary: Option<str>,
+    pub description: Option<str>,
+    pub tags: Vec<str>,
+}
+
+/// Where the spaces and tabs from `from` on end.
+fn past_blanks(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s.byte(i) == SPACE || s.byte(i) == TAB) { i += 1 }
+    i
+}
+
+/// Where the line's end at `from` ends (`\r?\n`), if it is one.
+fn past_line(s: str, from: u64) -> Option<u64> {
+    if at(s, from) == LF { return .Some(from + 1) }
+    if at(s, from) == CR && at(s, from + 1) == LF { .Some(from + 2) } else { .None }
+}
+
+/// The page's frontmatter (a `---` block at its very top): its title,
+/// summary, description and tags, and the text after it.
+pub fn frontmatter(text: str) -> (Meta, str) {
+    let none = Meta { title: .None, summary: .None, description: .None, tags: [] }
+    if !text.starts_with("---") { return (none, text.clone()) }
+    let start = past_line(text, past_blanks(text, 3)) ?? return (none, text.clone())
+    let from = start
+    loop {
+        let nl = app.find(text, "\n", from) ?? return (none, text.clone())
+        from = nl + 1
+        if !std.text.matches_at(text, from, "---") && !std.text.matches_at(text, from, "...") { continue }
+        let end = past_blanks(text, from + 3)
+        let after = if end == text.len() { end } else { past_line(text, end) ?? continue }
+        let to = if nl > start && text.byte(nl - 1) == CR { nl - 1 } else { nl }
+        return (meta(text[start..to]), text[after..].clone())
+    }
+}
+
+/// `s.split(/\r?\n/)`.
+fn lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    loop {
+        let nl = app.find(s, "\n", from) ?? break
+        out.push(s[from..if nl > from && s.byte(nl - 1) == CR { nl - 1 } else { nl }].clone())
+        from = nl + 1
+    }
+    out.push(s[from..].clone())
+    out
+}
+
+/// What `.` does not take, but for the newline a line never holds.
+fn broken_line(s: str) -> bool { s.contains("\r") || s.contains("\u{2028}") || s.contains("\u{2029}") }
+
+/// `/^\s+-\s+(.*)$/`: a list's item.
+fn item(line: str) -> Option<str> {
+    let dash = app.trim_start(line)
+    if dash.len() == line.len() || !dash.starts_with("-") { return .None }
+    let rest = app.trim_start(dash[1..])
+    if rest.len() + 1 == dash.len() || broken_line(rest) { .None } else { .Some(rest) }
+}
+
+fn letter(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+
+/// `/^([A-Za-z_][\w-]*):\s*(.*)$/`: a key and its value.
+fn pair(line: str) -> Option<(str, str)> {
+    if line.is_empty() || !letter(line.byte(0)) { return .None }
+    let colon = upto(line, 1, { b => !letter(b) && !(b >= 48 && b <= 57) && b != 45 }) ?? return .None
+    if line.byte(colon) != 58 { return .None }
+    let value = app.trim_start(line[colon + 1..])
+    if broken_line(value) { .None } else { .Some((line[..colon].clone(), value)) }
+}
+
+fn meta(text: str) -> Meta {
+    let out = Meta { title: .None, summary: .None, description: .None, tags: [] }
+    // whether the lines now are items of the tags'
+    let listing = false
+    for line in lines(text) {
+        if listing && item(line) is .Some(tag) { out.tags.push(unquote(tag)); continue }
+        listing = false
+        let Some((key, value)) = pair(line) else { continue }
+        match key {
+            "title" => out.title = .Some(unquote(value)),
+            "summary" => out.summary = .Some(unquote(value)),
+            "description" => out.description = .Some(unquote(value)),
+            "tags" => {
+                out.tags = tags(value)
+                listing = app.trim(value).is_empty()
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `[a, b]` or `a, b`.
+fn tags(value: str) -> Vec<str> {
+    let v = app.trim(value)
+    let n = v.len()
+    let inline = n >= 2 && v.byte(0) == OPEN && v.byte(n - 1) == CLOSE
+    let out: Vec<str> = []
+    for t in (if inline { v[1..n - 1].clone() } else { v }).split(",") {
+        let tag = unquote(t)
+        if !tag.is_empty() { out.push(tag) }
+    }
+    out
+}
+
+struct Head { at: u64, level: u64, text: str }
+
+/// How many of `b` there are at `from`.
+fn run(s: str, from: u64, b: u8) -> u64 {
+    let n = 0u64
+    while at(s, from + n) == b { n += 1 }
+    n
+}
+
+/// `/^ {0,3}(`{3,}|~{3,})/`: the mark a fence is of.
+fn fence_of(line: str) -> Option<u8> {
+    let from = run(line, 0, SPACE)
+    let mark = at(line, from)
+    if from > 3 || (mark != 96 && mark != 126) || run(line, from, mark) < 3 { .None } else { .Some(mark) }
+}
+
+/// `/^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/`: a heading line's level and
+/// text, if it is one.
+fn heading(line: str, i: u64) -> Option<Head> {
+    let from = run(line, 0, SPACE)
+    let level = run(line, from, HASH)
+    if from > 3 || level == 0 || level > 6 { return .None }
+    let rest = line[from + level..]
+    let start = past_blanks(rest, 0)
+    if start == 0 { return .None }
+    let end = std.text.rskip_bytes(rest, rest.len(), { b => b == SPACE || b == TAB })
+    if end <= start || broken_line(rest[start..end]) { return .None }
+    let text = plain(unclosed(rest[start..end].clone()))
+    if text.is_empty() { .None } else { .Some(Head { at: i, level, text }) }
+}
+
+/// Without the `#`s that close it (`/(^|[ \t])#+$/`).
+fn unclosed(s: str) -> str {
+    let end = std.text.rskip_bytes(s, s.len(), { b => b == HASH })
+    if end == s.len() { return s.clone() }
+    if end == 0 { return "" }
+    let before = s.byte(end - 1)
+    if before == SPACE || before == TAB { s[..end - 1].clone() } else { s.clone() }
+}
+
+struct Place { at: u64, half: bool }
+
+/// Where the unit `n` of `s` is: the character it is in, and whether it is
+/// that character's second half. Nothing when `s` is no longer than that.
+fn unit(s: str, n: u64) -> Option<Place> {
+    let units = 0u64
+    let i = 0u64
+    while i < s.len() {
+        if units == n { return .Some(Place { at: i, half: false }) }
+        let c = std.text.decode_char(s, i)
+        let wide = if c.c > 0xFFFF { 2u64 } else { 1 }
+        if units + wide > n { return .Some(Place { at: i, half: true }) }
+        units += wide
+        i += c.len
+    }
+    .None
+}
+
+/// A body too long for one section, cut at paragraphs (or hard, when a
+/// paragraph alone is longer).
+fn split(body: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let rest = app.trim(body)
+    loop {
+        let Some(end) = unit(rest, SECTION_MAX_CHARS) else { break }
+        let half = unit(rest, SECTION_MAX_CHARS / 2) ?? break
+        let paragraph = last_paragraph(rest, half.at, end.at)
+        if paragraph is .Some(cut) {
+            parts.push(app.trim(rest[..cut]))
+            rest = app.trim(rest[cut..])
+        } else if end.half {
+            // a character cut in two is U+FFFD on both sides, as app.cut has it
+            let c = std.text.decode_char(rest, end.at)
+            parts.push(app.trim("${rest[..end.at]}\u{FFFD}"))
+            rest = app.trim("\u{FFFD}${rest[end.at + c.len..]}")
+        } else {
+            parts.push(app.trim(rest[..end.at]))
+            rest = app.trim(rest[end.at..])
+        }
+    }
+    if !rest.is_empty() { parts.push(rest) }
+    parts
+}
+
+/// The last empty line that begins from `low` to `high`.
+fn last_paragraph(s: str, low: u64, high: u64) -> Option<u64> {
+    let i = high + 1
+    while i > low {
+        i -= 1
+        if at(s, i) == LF && at(s, i + 1) == LF { return .Some(i) }
+    }
+    .None
+}
+
+/// `/\.(md|markdown)$/i`, gone.
+fn unmarked(name: str) -> str {
+    let low = std.text.ascii_lower_str(name)
+    let n = if low.ends_with(".md") { 3u64 } else if low.ends_with(".markdown") { 9 } else { 0 }
+    name[..name.len() - n].clone()
+}
+
+/// The file name a path reads as, when its page has no title.
+pub fn stem(path: str) -> str {
+    let slash = std.text.rfind(path, "/") catch { _ => path.len() }
+    let file = if slash + 1 < path.len() { path[slash + 1..].clone() } else { path.clone() }
+    let out = ""
+    let gap = false
+    for c in unmarked(file).chars() {
+        if c == 45 || c == 95 { gap = true; continue }
+        if gap { out.push(" ") }
+        gap = false
+        out.push(std.text.from_scalar(c))
+    }
+    let words = app.trim(out)
+    if words.is_empty() { path.clone() } else { words }
+}
+
+pub struct Part { pub heading: Option<str>, pub ancestry: Vec<str>, pub body: str }
+/// `heading` nothing for the text before the first.
+pub struct Page { pub title: str, pub sections: Vec<Part>, pub truncated: bool }
+
+/// The headings of a page's lines, outside fenced code.
+fn heads_of(lines: [str]) -> Vec<Head> {
+    let heads: Vec<Head> = []
+    let fence: Option<u8> = .None
+    for i in 0..lines.len() {
+        if fence_of(lines[i]) is .Some(mark) {
+            if fence is .Some(open) {
+                if open == mark { fence = .None }
+            } else {
+                fence = .Some(mark)
+            }
+            continue
+        }
+        if fence.is_none() && heading(lines[i], i) is .Some(h) { heads.push(h) }
+    }
+    heads
+}
+
+/// `path`'s markdown in sections.
+pub fn sections(path: str, text: str) -> Page {
+    let (meta, body) = frontmatter(if text.starts_with("\u{FEFF}") { text[3..].clone() } else { text.clone() })
+    let lines = lines(body)
+    let heads = heads_of(lines)
+    let out: Vec<Part> = []
+    let leads: Vec<str> = []
+    for lead in [meta.summary.clone() ?? "", meta.description.clone() ?? "", app.joined(meta.tags, ", ")] {
+        if !lead.is_empty() { leads.push(lead.clone()) }
+    }
+    leads.push(between(lines, 0, if heads.is_empty() { lines.len() } else { heads[0].at }))
+    for body in move split(app.joined(leads, "\n\n")) { out.push(Part { heading: .None, ancestry: [], body }) }
+    // the headings above, by level
+    let above: Vec<Option<str>> = [.None, .None, .None, .None, .None, .None]
+    for i in 0..heads.len() {
+        let h = heads[i]
+        for level in h.level - 1..6 { above[level] = .None }
+        let ancestry: Vec<str> = []
+        for a in above { if a is .Some(text) { ancestry.push(text.clone()) } }
+        above[h.level - 1] = .Some(h.text.clone())
+        let parts = split(between(lines, h.at + 1, if i + 1 < heads.len() { heads[i + 1].at } else { lines.len() }))
+        if parts.is_empty() { parts.push("") }
+        for body in move parts { out.push(Part { heading: .Some(h.text.clone()), ancestry: ancestry.clone(), body }) }
+    }
+    let truncated = out.len() > SECTIONS_MAX
+    out.truncate(SECTIONS_MAX)
+    Page { title: title_of(path, meta, heads), sections: out, truncated }
+}
+
+fn title_of(path: str, meta: Meta, heads: [Head]) -> str {
+    let given = plain(meta.title.clone() ?? "")
+    if !given.is_empty() { return app.cut(given, TITLE_MAX_CHARS) }
+    for h in heads { if h.level == 1 { return app.cut(h.text, TITLE_MAX_CHARS) } }
+    app.cut(stem(path), TITLE_MAX_CHARS)
+}
+
+fn between(lines: [str], from: u64, to: u64) -> str { app.joined(lines[from..to].to_vec(), "\n") }

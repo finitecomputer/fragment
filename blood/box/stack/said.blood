@@ -1,0 +1,112 @@
+/// What `check` and a start say of the box, in words.
+namespace fragment.box.stack
+
+/// What the engine's health says of the machines that run computers: one
+/// line each, when a placer fronts several (sandcastle's docs/placer.md,
+/// its `placer.engines`), and a warning for each that doesn't answer. An
+/// engine of one machine says nothing more.
+pub fn machines(health: std.json.Value) -> Vec<str> {
+    let engines = js.array(js.pointer(health, "/placer/engines") ?? .Null) ?? []
+    let gone_after = js.pointer(health, "/placer/gone_after_s") ?? .Null
+    engines.map({ e => machine(e, count(gone_after)) })
+}
+
+/// A whole number, none where it is anything else.
+priv fn count(v: std.json.Value) -> Option<u64> {
+    (try js.read<u64>(v)).ok()
+}
+
+/// Memory in GB, to the nearest, a half to the even one.
+priv fn gb(mib: u64) -> str {
+    let (down, rest) = (mib / 1024, mib % 1024)
+    let up = rest > 512 || (rest == 512 && down % 2 == 1)
+    "${if up { down + 1 } else { down }} GB"
+}
+
+/// One machine's line, and what becomes of its computers.
+priv fn machine(e: std.json.Value, gone_after: Option<u64>) -> str {
+    let id = js.at(e, "id").as_str() ?? "?"
+    let place = if js.word(e, "where") == "local" { "this Mac" } else { "over the tailnet" }
+    let n = count(js.at(e, "placed")) ?? 0
+    let placed = if n == 1 { "1 computer" } else { "$n computers" }
+    let error = js.at(e, "error").as_str()
+    let why = match error { .Some(w) => " ($w)", .None => "" }
+    let help = "see troubleshoot.md, \"A Mac you added doesn't answer\""
+    let reach = js.word(e, "reach")
+    if reach == "up" {
+        let room = match (count(js.at(e, "memory_mib_max")), count(js.at(e, "memory_mib"))) {
+            (.Some(max), .Some(used)) => "${gb(max.saturating_sub(used))} of ${gb(max)} free for computers",
+            _ => "its room for computers unknown",
+        }
+        return "machine $id ($place): up, $room, $placed placed there"
+    }
+    // never up since the placer started, and refused or unanswered
+    // (a wrong secret, a closed port): the same as unreachable
+    if (reach == "unreachable" || reach == "unknown") && error.is_some() {
+        let (wait, they) = if n == 1 { ("waits", "it starts") } else { ("wait", "they start") }
+        let then = match gone_after { .Some(s) => "; after $s s without an answer, $they on another machine at the next wake", .None => "" }
+        return "warning: machine $id ($place) doesn't answer$why. No computer starts there, and the $placed placed there $wait for it$then ($help)"
+    }
+    if reach == "gone" {
+        return "warning: machine $id ($place) hasn't answered for too long$why. The computers placed there start on another machine at their next wake ($help)"
+    }
+    "machine $id ($place): not asked yet"
+}
+
+/// What `check` says of the engine's health: each machine the placer
+/// runs computers on, or a warning when the engine has no placer in front
+/// of it (a box installed before every box ran one adds it at its next
+/// upgrade).
+priv fn engine_lines(config: fragment.box.config.Config, health: Option<std.json.Value>) -> Vec<str> {
+    let .Some(health) = health else { return [] }
+    if health.get_view("placer").is_none() {
+        return ["warning: the engine at ${config.engine} is this Mac's alone, with no placer in front of it, so no Mac you add can run computers: add the placer (install.md Step 4, The placer; operate.md, Upgrades)"]
+    }
+    machines(health)
+}
+
+/// What `check` and the ready lines say of the messengers its people may
+/// use: those its config allows (`Config::messengers`), those it leaves
+/// off, and SimpleX allowed on a release that runs no doors (`plan`'s
+/// `doors`: a release packed before `door_image`), whose cell offers none.
+priv fn messengers_said(config: fragment.box.config.Config, release: fragment.box.release.Release) -> str {
+    let all = fragment.core.connectors.Policy.default()
+    let on = seq.map(config.messengers, { m => messenger(m) })
+    let off = seq.keep(all.entries(), { c => !seq.has(config.messengers, c.id) }).map({ c => messenger(c.id) })
+    let said = "messengers: ${if on.is_empty() { "none" } else { std.text.join(on, ", ") }}"
+    if !off.is_empty() {
+        said.push("; off: ${std.text.join(off, ", ")}")
+    }
+    if release.manifest.door_image.is_none() && seq.has(config.messengers, fragment.core.door.SIMPLEX) {
+        said.push("; SimpleX: not on this release, so Settings doesn't offer it")
+    }
+    said
+}
+
+/// A messenger's name, as people know it.
+priv fn messenger(id: str) -> str {
+    match id {
+        "simplex" => "SimpleX",
+        "slack" => "Slack",
+        "telegram" => "Telegram",
+        _ => id.clone(),
+    }
+}
+
+/// What `check` says of the public inbox.
+priv fn check_line(config: fragment.box.config.Config) -> str {
+    let state = State { root: config.state_dir.clone() }
+    match config.public_inbox {
+        .Some(p) => "public inbox at ${p.url}: POST /api/f/<name>/inbox alone, through ${state.public_inbox()}",
+        .None => "public inbox off: the box takes nothing from outside its tailnet",
+    }
+}
+
+/// What `check` and the ready lines say of SimpleX doors: on the engine,
+/// on the release's image, or none, since the release names no image.
+priv fn doors_said(release: fragment.box.release.Release) -> str {
+    match release.manifest.door_image {
+        .Some(image) => "SimpleX's, on the engine, a 256 MiB VM for each person who links it, image $image",
+        .None => "none: release ${release.manifest.version} names no doors' image, so its people can't link SimpleX",
+    }
+}

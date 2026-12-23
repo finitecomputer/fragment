@@ -1,0 +1,73 @@
+namespace fragment.devstack.codestore
+
+/// A P-256 key as PKCS#8 PEM, the shape the cell reads, made for the test.
+priv fn key() -> str needs { task.All } {
+    fragment.fakes.codestorage.generate_org_key_pem()
+}
+
+/// Goal: an external store is taken only whole and well formed, as
+/// the cell would read it. Method: each part malformed in turn.
+test "an external store is checked as the cell reads it" {
+    provide { task.Host } {
+        let key = key()
+        let ok = ExternalStore.new("http://127.0.0.1:9000/", "fragment-dev", key)?
+        assert (ok.url.clone(), ok.org.clone()) == ("http://127.0.0.1:9000", "fragment-dev") // a trailing slash goes, as the cell trims it
+        for (url, org, pem) in [
+            ("127.0.0.1:9000", "fragment-dev", key.clone()),
+            ("https://", "fragment-dev", key.clone()),
+            ("http://127.0.0.1:9000", "", key.clone()),
+            ("http://127.0.0.1:9000", "an org", key.clone()),
+            ("http://127.0.0.1:9000", std.text.repeat("o", ORG_BYTES_MAX + 1), key.clone()),
+            ("http://127.0.0.1:9000", "fragment-dev", "not a key"),
+        ] {
+            assert (try ExternalStore.new(url, org, pem)).is_err() // {url} {org:?}
+        }
+    }
+}
+
+/// Goal: macrofiche is told its state, its port and its org with the
+/// org's public half, never the private key. Method: the config read back.
+test "macrofiche is given the public half alone" {
+    provide { task.Host } {
+        let opts = MacroficheOptions { dir: "/srv/mf", port: 9101, org: "fragment-e2e", key_pem: key(), log_dir: "/srv" }
+        let config = macrofiche_config(opts)
+        assert config == js.obj([
+            ("listen", js.text("127.0.0.1:9101")),
+            ("state_dir", js.text("/srv/mf/state")),
+            ("orgs", js.list([js.obj([
+                ("name", js.text("fragment-e2e")),
+                ("keys", js.list([js.obj([("pem_file", js.text("/srv/mf/fragment-e2e.pub.pem"))])])),
+            ])])),
+        ])
+        assert !std.json.encode(config).contains("PRIVATE") // {config}
+    }
+}
+
+/// Goal: macrofiche's key is the org key's public half, which verifies
+/// what the private half signs, and holds nothing private. Method: a
+/// token the cell's own signer makes, verified with the half alone.
+test "the public half verifies the cells tokens" {
+    provide { task.Host } {
+        let key = key()
+        let public = public_half(key)?
+        assert public.starts_with("-----BEGIN PUBLIC KEY-----") && !public.contains("PRIVATE") // {public}
+        let token = fragment.core.codestorage.OrgKey.from_pem(key)?.token(fragment.core.codestorage.Claims { iss: "o", sub: "s", repo: "r", scopes: ["git:read"], iat: 1, exp: 2 })
+        let (signed, sig) = base.must(base.rsplit_once(token, "."), "a signature")
+        let sig = fragment.crypto.Signature.from_slice(base64.decode_url(sig)?)?
+        let verifying = fragment.crypto.VerifyingKey.from_public_key_pem(public)?
+        assert (try verifying.verify(std.bytes.of_str(signed), sig)).is_ok() // the half verifies the cell's token
+        assert (try public_half("not a key")).is_err()
+    }
+}
+
+/// Goal: a store's kind is one of three names, and nothing else.
+test "a code store is one of three" {
+    for k in [Kind.Fake, Kind.Macrofiche, Kind.External] {
+        assert Kind.parse(k.name())? == k
+    }
+    // `--clean` never clears a store the stack doesn't own
+    assert [Kind.Fake.cleared_by_clean(), Kind.Macrofiche.cleared_by_clean(), Kind.External.cleared_by_clean()] == [true, true, false]
+    for bad in ["", "Macrofiche", "code.storage", "fake "] {
+        assert (try Kind.parse(bad)).is_err() // {bad:?}
+    }
+}

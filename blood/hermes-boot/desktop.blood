@@ -1,0 +1,559 @@
+/// Each agent's desktop (docs/computers.md, "Our images"). Hermes v0.21.5
+/// gives every profile a desktop of its own, its Bot Desktop, under
+/// `<profile>/bot-desktop/` (`tools/bot_desktop/runtime.py`): its own Xvnc
+/// (`rfb.sock`), its own browser profile, the lease of who drives it
+/// (`lease.json`), and the file whose time says when it was last used
+/// (`activity`: stamped by each `computer_use` action, each browser command
+/// on it, and by the screen while a person watches it or takes over).
+///
+/// The screen (the bridge's) shows each agent's own desktop, named in the
+/// screens file (`screens_file`). And a desktop no one uses is stopped: its
+/// Xvnc and Xfce hold about 220 MiB, a browser left open far more. The boot
+/// does that alone (Hermes' own watchers are off: hermes.rs,
+/// `managed_config`): a desktop up and unused for `IDLE_STOP_MS` has its
+/// browser closed first, as a person would close it (`close_browser`), then
+/// is stopped with Hermes' own `hermes computer-use screen stop`, which
+/// refuses while a person holds its lease. The next use starts it again
+/// (an agent's call, `bot_desktop.auto_start`; a viewer, `screen-start`),
+/// and what it kept (its browser's profile, in the agent's work) is there.
+namespace fragment.hermes_boot.desktop
+
+/// Where Hermes' browser_exec decides whether the agent's tabs come to the
+/// front (relative to Hermes' root), and the one line of it the image
+/// changes: on the agent's own Bot Desktop browser (`local_engine` is
+/// `local`), they do, as on a cloud browser. Upstream leaves every local
+/// tab in the background, so as not to switch the tab a person looks at in
+/// their own Chrome; on the Bot Desktop that hid the page the agent worked
+/// on from the person watching its screen, and a file input clicked there
+/// opened no file dialog (2026-11-17). An exact match: an upstream change
+/// fails the image's build, never skips this (docs/technical-debt-ledger.md,
+/// "The image brings the agent's browser tab to the front").
+pub const FRONT_TAB_FILE: str = "tools/browser_use_cli.py"
+priv const FRONT_TAB_FROM: str = "    from tools.browser_use_shot import ACTIVATE_NEVER, harness_command
+    cmd = harness_command(cmd, activate=env.pop(_CLOUD_BROWSER_SENTINEL, None) or ACTIVATE_NEVER)
+"
+priv const FRONT_TAB_TO: str = "    from tools.browser_use_shot import ACTIVATE_ALWAYS, ACTIVATE_NEVER, harness_command
+    # Fragment's image (images/hermes/boot/src/desktop.rs): the Bot Desktop's tab in front.
+    cmd = harness_command(cmd, activate=env.pop(_CLOUD_BROWSER_SENTINEL, None) or (ACTIVATE_ALWAYS if local_engine == \"local\" else ACTIVATE_NEVER))
+"
+
+/// Makes `FRONT_TAB_FILE` under `root` bring the Bot Desktop's tab to the
+/// front, once, and drops its stale bytecode (the base's is unchecked-hash:
+/// editing a source does not invalidate it; the image's build compiles it
+/// again).
+pub fn front_tabs(root: str) needs { bridge.All } fails { base.Oops } {
+    let path = paths.join(root, FRONT_TAB_FILE)
+    let source = files.read_to_string(path) catch { e => fail base.oops("$path: $e") }
+    if source.split(FRONT_TAB_FROM).len() != 2 || !source.contains("local_engine = env.pop(_BOT_DESKTOP_BROWSER_SENTINEL, None)") {
+        fail base.oops("$path: Hermes' tab activation changed; check the Bot Desktop's tabs come to the front")
+    }
+    files.write_text(path, source.replace(FRONT_TAB_FROM, FRONT_TAB_TO)) catch { e => fail base.oops("$path: $e") }
+    let cache = paths.join(base.must(paths.parent(path), "a source's directory"), "__pycache__")
+    if files.exists(cache) {
+        let prefix = "${base.must(paths.file_stem(path), "a Python module")}."
+        let there = files.read_dir(cache) catch { e => fail base.oops("$e") }
+        for file in there {
+            if file.name.starts_with(prefix) {
+                files.remove_file(file.path) catch { e => fail base.oops("$e") }
+            }
+        }
+    }
+}
+
+/// How long a desktop's browser is given to close before its desktop stops
+/// all the same.
+pub const CLOSE_MS_MAX: u64 = 10_000
+
+/// The browser on `profile`'s desktop, the agent's own: its browser
+/// profile (`hermes::BROWSER_PROFILE`) must resolve to exactly `own`, the
+/// agent's work's (`hermes::browser_dir`, as the boot links it), or be that
+/// path itself, unlinked (an older profile's own directory). The agents
+/// share one user, so one could point its link at another's profile; the
+/// boot, as root, never acts on that. Then Chromium's own `SingletonLock`
+/// there (`<host>-<pid>`) names it, as `proc` (`/proc`) has it: a live
+/// browser on that profile (`live_browser`). A pid the lock names that is
+/// now another process's is none.
+pub fn browser_pid(profile: str, own: str, proc: str) -> Option<u32> needs { bridge.All } {
+    let link = paths.join(profile, fragment.hermes_boot.hermes.BROWSER_PROFILE)
+    let real = files.canonicalize(link) ?? { return .None }
+    if real != own && real != link {
+        return .None
+    }
+    let lock = files.read_link(paths.join(real, SINGLETON[0])) ?? { return .None }
+    let pid = lock_pid(lock)?
+    if live_browser(proc, pid, [link, real]) { .Some(pid) } else { .None }
+}
+
+/// Chromium's singleton in a browser profile (its
+/// `chrome/browser/process_singleton_posix.cc`), each a link: the lock to
+/// `<host>-<pid>`, the browser that holds the profile; the socket and the
+/// cookie into that browser's own directory in `/tmp`. The lock first: it
+/// is what the next browser reads.
+pub const SINGLETON: [str; 3] = ["SingletonLock", "SingletonSocket", "SingletonCookie"]
+
+/// The pid a `SingletonLock` names (`<host>-<pid>`; a host may hold `-`).
+priv fn lock_pid(lock: str) -> Option<u32> {
+    let (_, pid) = base.rsplit_once(lock, "-")?
+    let n = std.num.parse_u64(pid) ?? { return .None }
+    if n > 0xffff_ffff { .None } else { .Some(n.to_u32()) }
+}
+
+/// The arguments of `pid`, as `proc` (`/proc`) has it, when it is a live
+/// browser: no zombie, and not one of its helpers (`--type=`).
+priv fn browser_args(proc: str, pid: u32) -> Option<Vec<str>> needs { bridge.All } {
+    let at = paths.join(proc, "$pid")
+    let stat = files.read_to_string(paths.join(at, "stat")) ?? { return .None }
+    let (_, rest) = base.rsplit_once(stat, ") ")?
+    if rest.starts_with("Z") {
+        return .None
+    }
+    let cmdline = files.read(paths.join(at, "cmdline")) ?? { return .None }
+    let args: Vec<str> = std.text.from_utf8_lossy(cmdline).split("\0").filter({ a => !a.is_empty() })
+    // Chromium rewrites its process title: its arguments then read as one,
+    // joined by spaces (as psutil, Hermes' reader, splits them again)
+    if args.len() == 1 {
+        args = args[0].split(" ")
+    }
+    if args.any({ a => a.starts_with("--type=") }) { .None } else { .Some(args) }
+}
+
+/// Whether `pid` is a live browser whose command line names one of `dirs`
+/// as its browser profile: as given, never by resolving a path the agent
+/// can link (what `browser_pid` finds is closed).
+priv fn live_browser(proc: str, pid: u32, dirs: [str]) -> bool needs { bridge.All } {
+    let args = browser_args(proc, pid) ?? { return false }
+    args.any({ a => (try a.strip_prefix("--user-data-dir=")) is .Ok(dir) && seq.has(dirs, dir) })
+}
+
+/// Whether `pid` is a live browser whose browser profile is the directory
+/// `dir` (its device and inode) however its command line spells it: a
+/// link, or a path relative to its own working directory. Wider than
+/// `live_browser` on purpose: what it finds is kept, never acted on.
+priv fn live_on(proc: str, pid: u32, dir: (u64, u64)) -> bool needs { bridge.All } {
+    let args = browser_args(proc, pid) ?? { return false }
+    for a in args {
+        let named = a.strip_prefix("--user-data-dir=") ?? { continue }
+        let path = if paths.is_absolute(named) { named.clone() } else { paths.join(paths.join(paths.join(proc, "$pid"), "cwd"), named) }
+        let m = files.metadata(path) ?? { continue }
+        if (m.dev, m.ino) == dir { return true }
+    }
+    false
+}
+
+/// The browser profiles a save keeps, under `/data`: each one
+/// `held::BROWSERS` names (each agent's, in its work), and each Hermes
+/// profile's own, an older profile's (`hermes::BROWSER_PROFILE` a directory
+/// of its own: main.rs, `work_dirs`).
+pub fn saved_browsers() -> Vec<str> {
+    let all: Vec<str> = seq.map(fragment.hermes_boot.held.BROWSERS, { b => b.clone() })
+    all.push("/hermes/profiles/*/${fragment.hermes_boot.hermes.BROWSER_PROFILE}/")
+    all
+}
+
+/// The most entries one `*` of `saved_browsers` is looked through for: a
+/// computer's agents, far fewer.
+priv const UNLOCK_ENTRIES_MAX: u64 = 1_000
+
+/// Removes Chromium's singleton (`SINGLETON`) from every browser profile
+/// `patterns` names under `data` (`saved_browsers` under `/data`) whose
+/// lock no live browser holds (FIN-1054): what each lock named, by its
+/// profile (relative to `data`), and each profile it could not read.
+///
+/// A save keeps a profile as it was, its lock with it: a computer saved or
+/// stopped with its browser up (a sleep within its desktop's idle bound, a
+/// stop cut short) starts with a lock naming its last life's host and pid,
+/// which kept the browser from starting in every life after it. Chromium
+/// takes a lock of another host for a browser on another computer (a
+/// dialog no one answers), Hermes' launcher for one in another
+/// environment, and one whose pid is now another Chromium's for that one.
+///
+/// Called at a start, before the gateway and the bridge: no browser of
+/// this life runs or starts then (the boot is `/init`'s main program,
+/// never restarted within a life), so none can take a profile's lock
+/// between the look and the removal. A lock still stays while its pid is a
+/// live browser on that very directory (`live_on`). Each directory is
+/// reached from `/` one name at a time, never through a link (an agent can
+/// make one: the boot, as root, never acts through it), and only links are
+/// removed, as Chromium makes them.
+pub fn unlock_saved(data: str, patterns: [str], proc: str) -> Vec<(str, Result<str, str>)> needs { bridge.All } {
+    let found: Vec<(str, Result<files.Dir, str>)> = []
+    let root = open_no_links(data) catch { e => return [(data.clone(), .Err("$e"))] }
+    for pattern in patterns {
+        let parts: Vec<str> = pattern.split("/").filter({ p => !p.is_empty() })
+        profiles_at(root, "", parts, mut found)
+    }
+    root.close()
+    found.sort_by({ a, b => std.text.cmp(a.0, b.0) })
+    let done: Vec<(str, Result<str, str>)> = []
+    let last: Option<str> = .None
+    for (rel, dir) in found {
+        // named by two patterns: looked at once
+        let again = last == .Some(rel.clone())
+        last = .Some(rel.clone())
+        match dir {
+            .Ok(d) => {
+                if !again {
+                    match (try unlock_stale(d, proc)) {
+                        .Ok(.Some(lock)) => done.push((rel.clone(), .Ok(lock))),
+                        .Ok(.None) => {}
+                        .Err(e) => done.push((rel.clone(), .Err("$e"))),
+                    }
+                }
+                d.close()
+            }
+            .Err(e) => {
+                if !again { done.push((rel.clone(), .Err(e.clone()))) }
+            }
+        }
+    }
+    done
+}
+
+/// The most entries one directory of throwaway browser profiles is looked
+/// through for in one start: a leaky computer's weeks (33 on 2026-12-08),
+/// far fewer; any past it go at the next start.
+priv const THROWAWAY_ENTRIES_MAX: u64 = 10_000
+
+/// Removes the throwaway browser profiles `patterns` (`held::THROWAWAY`)
+/// name under `data`: each pattern's last name a prefix and `*`, the names
+/// before it plain or `*` (any one). Answers, by each directory it found
+/// them in (relative to `data`), how many went, or why it could not.
+///
+/// Each is a directory a browser of a past life made for its life alone
+/// (Chromium's headless `scoped_dir*`, which only its clean exit removes;
+/// Hermes' launcher's, whose reaper keeps another PID namespace's, so every
+/// container's stayed). Called at a start, before the gateway and the
+/// bridge, as `unlock_saved` is: no browser of this life runs then. Each
+/// directory is reached from `/` one name at a time, never through a link,
+/// and only directories of their own go, each by its name in that opened
+/// directory (an agent can make links: the boot, as root, never acts
+/// through one).
+pub fn remove_throwaway(data: str, patterns: [str]) -> Vec<(str, Result<u64, str>)> needs { bridge.All } {
+    let root = open_no_links(data) catch { e => return [(data.clone(), .Err("$e"))] }
+    let done: Vec<(str, Result<u64, str>)> = []
+    for pattern in patterns {
+        let before: Vec<str> = pattern.split("/").filter({ p => !p.is_empty() })
+        let last = before.try_pop() ?? ""
+        let prefix = last.strip_suffix("*") ?? "*"
+        if globbed(prefix) || !before.all({ p => p == "*" || !globbed(p) }) {
+            done.push((pattern.clone(), .Err("not a pattern of plain names, `*`s, and a prefix and `*` last")))
+            continue
+        }
+        let dirs: Vec<(str, Result<files.Dir, str>)> = []
+        profiles_at(root, "", before, mut dirs)
+        for (rel, dir) in dirs {
+            match dir {
+                .Ok(d) => {
+                    match (try remove_entries(d, prefix)) {
+                        .Ok(0) => {}
+                        .Ok(n) => done.push((rel.clone(), .Ok(n))),
+                        .Err(e) => done.push((rel.clone(), .Err("$e"))),
+                    }
+                    d.close()
+                }
+                .Err(e) => done.push((rel.clone(), .Err(e.clone()))),
+            }
+        }
+    }
+    root.close()
+    done
+}
+
+/// Whether a pattern's name has a mark of a glob in it.
+priv fn globbed(p: str) -> bool {
+    p.contains("*") || p.contains("?") || p.contains("[")
+}
+
+/// Removes each directory of its own in `dir` (opened as itself) whose
+/// name begins with `prefix`, by its name there, never following a link
+/// (std's `remove_dir_all` neither follows one it finds nor one it is
+/// given): how many went.
+priv fn remove_entries(dir: files.Dir, prefix: str) -> u64 needs { bridge.All } fails { os.Error } {
+    // the very directory `dir` is, by its descriptor
+    let at = "/proc/self/fd/${dir.raw_fd()}"
+    let removed = 0u64
+    for entry in seq.first_of(files.read_dir(at)?, THROWAWAY_ENTRIES_MAX) {
+        // kind is the entry's own (lstat's): a link is never a directory
+        if !entry.name.starts_with(prefix) || !(entry.kind is .Dir) {
+            continue
+        }
+        match (try files.remove_dir_all(paths.join(at, entry.name))) {
+            .Ok(_) => removed += 1,
+            .Err(e) if e.kind is .NotFound => {}
+            .Err(e) => fail e,
+        }
+    }
+    removed
+}
+
+/// The directories under `at` (at `rel`) that `parts` names, `*` any one
+/// name, each opened without following a link; one missing, or not a
+/// directory of its own, is none.
+priv fn profiles_at(at: files.Dir, rel: str, parts: [str], mut out: Vec<(str, Result<files.Dir, str>)>) needs { bridge.All } {
+    if parts.is_empty() { return }
+    let rest = parts[1..parts.len()]
+    let names: Vec<str> = if parts[0] == "*" {
+        // the very directory `at` is, by its descriptor
+        match (try files.read_dir("/proc/self/fd/${at.raw_fd()}")) {
+            .Ok(entries) => seq.map(seq.first_of(entries, UNLOCK_ENTRIES_MAX), { e => e.name.clone() }),
+            .Err(e) => {
+                out.push((rel.clone(), .Err("$e")))
+                return
+            }
+        }
+    } else {
+        [parts[0].clone()]
+    }
+    for name in names {
+        let here = "$rel/$name"
+        match (try files.open_dir_at(.Some(at), name)) {
+            .Ok(dir) => {
+                if rest.is_empty() {
+                    out.push((here, .Ok(dir)))
+                } else {
+                    profiles_at(dir, here, rest, mut out)
+                    dir.close()
+                }
+            }
+            .Err(e) => {
+                let none = e.code == .Some(std.os.ENOENT) || e.code == .Some(std.os.ENOTDIR) || e.code == .Some(std.os.ELOOP)
+                if !none { out.push((here, .Err("$e"))) }
+            }
+        }
+    }
+}
+
+/// The absolute directory `path`, opened from `/` one name at a time,
+/// never through a link.
+priv fn open_no_links(path: str) -> files.Dir needs { bridge.All } fails { os.Error } {
+    if !paths.is_absolute(path) || path.split("/").any({ p => p == ".." }) {
+        fail os.other("$path: not an absolute path of names")
+    }
+    let dir = files.open_dir_at(.None, "/")?
+    for name in path.split("/") {
+        if name.is_empty() || name == "." { continue }
+        let below = try files.open_dir_at(.Some(dir), name)
+        dir.close()
+        dir = below?
+    }
+    dir
+}
+
+/// Removes the singleton in the browser profile `dir` (opened as itself)
+/// unless its lock's pid is a live browser on it (`live_on`): what the
+/// lock named, when it went.
+priv fn unlock_stale(dir: files.Dir, proc: str) -> Option<str> needs { bridge.All } fails { os.Error } {
+    let lock = link_at(dir, SINGLETON[0])? ?? { return .None }
+    let meta = dir.metadata()?
+    if lock_pid(lock) is .Some(pid) && live_on(proc, pid, (meta.dev, meta.ino)) {
+        return .None
+    }
+    for name in SINGLETON {
+        if link_at(dir, name)? is .Some(_) {
+            unlink_at(dir, name)?
+        }
+    }
+    .Some(lock)
+}
+
+/// What the link `name` in the directory `dir` points to; None when there
+/// is none, or it is not a link.
+priv fn link_at(dir: files.Dir, name: str) -> Option<str> needs { bridge.All } fails { os.Error } {
+    match (try dir.read_link(name)) {
+        .Ok(to) => .Some(to),
+        .Err(e) => {
+            if e.code != .Some(std.os.ENOENT) && e.code != .Some(std.os.EINVAL) { fail e }
+            .None
+        }
+    }
+}
+
+/// Removes the entry `name` (not a directory) from the directory `dir`; one
+/// already gone is no error.
+priv fn unlink_at(dir: files.Dir, name: str) needs { bridge.All } fails { os.Error } {
+    if (try dir.unlink(name)) is .Err(e) && e.code != .Some(std.os.ENOENT) {
+        fail e
+    }
+}
+
+/// Closes `profile`'s desktop browser, if it has one, as a person closing
+/// it would: CDP's `Browser.close` over its own DevTools socket, Chromium's
+/// normal shutdown, which writes its cookies. Hermes' stop ends the
+/// desktop's process group, or its display, under the browser, and a
+/// SIGTERM is Chromium's end-of-session exit: either way the cookies a page
+/// set in Chromium's last 30 s (it writes them that often) were lost, and a
+/// site that rotates its sign-in cookie signed the agent out. The socket
+/// is the one its `DevToolsActivePort` names, which the agent can write,
+/// so it is used only once CDP itself names this browser's process; else
+/// a SIGTERM. Waits at most `CLOSE_MS_MAX`. Whether a browser was there,
+/// and whether it had gone.
+pub fn close_browser(profile: str, own: str, table: str) -> Option<bool> needs { bridge.All } {
+    let pid = browser_pid(profile, own, table)?
+    if (try ask_to_close(own, pid)) is .Err(_) {
+        proc.signal(pid, std.os.SIGTERM)
+    }
+    let t = os.Instant.now()
+    // bounded by CLOSE_MS_MAX
+    while t.elapsed() < os.ms(CLOSE_MS_MAX) {
+        if browser_pid(profile, own, table) != .Some(pid) {
+            return .Some(true)
+        }
+        os.sleep_ms(100)
+    }
+    .Some(false)
+}
+
+/// The most a DevTools answer is read, and how many it reads for its own.
+priv const CDP_REPLY_BYTES: u64 = 64 * 1024
+priv const CDP_REPLIES_MAX: u64 = 16
+
+/// Sends `Browser.close` to the browser `pid` on the browser profile
+/// `browser`, once CDP's `SystemInfo.getProcessInfo` names `pid` as the
+/// browser behind the socket its `DevToolsActivePort` names (a port reused,
+/// or a file written to point elsewhere, closes nothing).
+priv fn ask_to_close(browser: str, pid: u32) needs { bridge.All } fails { base.Oops } {
+    let file = files.read_to_string(paths.join(browser, "DevToolsActivePort")) catch { e => fail base.oops("$e") }
+    let lines = file.lines()
+    let port = std.num.parse_u64(if lines.len() > 0 { base.trimmed(lines[0]) } else { "" }) ?? fail base.oops("no DevTools port")
+    if port == 0 || port > 0xffff { fail base.oops("no DevTools port") }
+    let path = if lines.len() > 1 { base.trimmed(lines[1]).clone() } else { "" }
+    let id = path.strip_prefix("/devtools/browser/") ?? fail base.oops("no DevTools browser path")
+    if id.is_empty() || !std.bytes.of_str(id).all({ c => std.text.is_ascii_alnum(c) || c == '-' }) { fail base.oops("no DevTools browser path") }
+    ask_devtools("http://127.0.0.1:$port", path, pid)?
+}
+
+/// `ask_to_close`'s talk with the browser: a WebSocket at `path` of `at`,
+/// `ours` asked of it, then `Browser.close`.
+priv fn ask_devtools(at: str, path: str, pid: u32) needs { bridge.All } fails { base.Oops } {
+    let ws = fragment.bridge.net.connect_ws(fragment.bridge.net.Base.parse(at)?, path, [])?
+    let asked = try close_if_ours(ws, pid)
+    ws.free()
+    asked?
+}
+
+priv fn close_if_ours(ws: wsock.Socket, pid: u32) needs { bridge.All } fails { base.Oops } {
+    ws.send(cdp(1, "SystemInfo.getProcessInfo")) catch { e => fail base.oops("$e") }
+    let until = clock.after(os.secs(2))
+    ws.deadline(until)
+    read_ours(ws, pid) catch { e =>
+        fail if clock.now() >= until { base.oops("no answer from DevTools in 2 s") } else { e }
+    }
+    ws.deadline(clock.NEVER)
+    ws.send(cdp(2, "Browser.close")) catch { e => fail base.oops("$e") }
+}
+
+priv fn cdp(id: u32, method: str) -> wsock.Message {
+    .Text { text: std.json.encode(js.obj([("id", js.of(id)), ("method", js.of(method))])) }
+}
+
+/// Reads its answers until the one to `SystemInfo.getProcessInfo`, which
+/// must name `pid`.
+priv fn read_ours(ws: wsock.Socket, pid: u32) needs { bridge.All } fails { base.Oops } {
+    // bounded: CDP_REPLIES_MAX messages
+    for _ in 0..CDP_REPLIES_MAX {
+        let text = match ws.recv() {
+            .Some(.Ok(.Text { text })) => text,
+            _ => fail base.oops("the DevTools socket closed"),
+        }
+        if text.len() > CDP_REPLY_BYTES {
+            fail base.oops("a DevTools answer too large")
+        }
+        let answer = js.parse(text) catch { e => fail base.oops(js.says(e)) }
+        if js.at(answer, "id").as_u64() == .Some(1) {
+            if ours(answer, pid) {
+                return
+            }
+            fail base.oops("the DevTools socket is another process's")
+        }
+    }
+    fail base.oops("no answer from DevTools")
+}
+
+/// Whether CDP's answer to `SystemInfo.getProcessInfo` names `pid` as its
+/// browser.
+priv fn ours(answer: std.json.Value, pid: u32) -> bool {
+    js.items(js.at(js.at(answer, "result"), "processInfo")).any({ p => js.at(p, "type").as_str() == .Some("browser") && js.at(p, "id").as_u64() == .Some(pid.to_u64()) })
+}
+
+/// Whether a person holds `profile`'s desktop (its lease, as the bridge
+/// writes it and Hermes reads it, failing closed: one that does not read is
+/// a person's). None written is the agent's.
+pub fn held_by_a_person(profile: str) -> bool needs { bridge.All } {
+    match (try files.read(paths.join(profile, LEASE))) {
+        .Ok(bytes) => !(fragment.bridge.lease.parse(bytes).holder is .Agent),
+        .Err(e) => !(e.kind is .NotFound),
+    }
+}
+
+/// A desktop up and unused this long is stopped. Hermes' own default is
+/// 30 minutes; ten keeps a computer whose agents each opened a browser once
+/// from holding gigabytes for half an hour, and a person's pause while
+/// reading never stops the desktop they watch (the screen touches it every
+/// `ACTIVITY_EVERY_MS` while they do).
+pub const IDLE_STOP_MS: u64 = 10 * 60_000
+/// Desktops are looked at this often (or a quarter of a shorter idle
+/// bound, a test's).
+pub const IDLE_EVERY_MS: u64 = 60_000
+/// Hermes' own stop is given this long (its launcher's group gets 5 s to go).
+pub const STOP_MS_MAX: u64 = 30_000
+
+// a watched desktop is touched many times within its idle bound
+priv const HOLDS_1: () = { assert IDLE_STOP_MS >= 6 * fragment.bridge.screen.ACTIVITY_EVERY_MS }
+// an idle desktop is stopped within a quarter of its bound more
+priv const HOLDS_2: () = { assert IDLE_EVERY_MS <= IDLE_STOP_MS / 4 }
+
+/// Under a profile: the files of its desktop the image names or reads.
+pub const RFB: str = "bot-desktop/rfb.sock"
+pub const LEASE: str = "bot-desktop/lease.json"
+pub const ACTIVITY: str = "bot-desktop/activity"
+/// What its launcher publishes once the desktop is up (DISPLAY and the
+/// rest), and Hermes' stop removes.
+pub const PUBLISHED: str = "bot-desktop/env"
+
+/// The idle bound a boot uses: `setting` (`HERMES_BOOT_SCREEN_IDLE_MS`, a
+/// test's) of at least 2 s, else `IDLE_STOP_MS`; and how often desktops are
+/// looked at for it.
+pub fn idle_bounds(setting: Option<str>) -> (u64, u64) {
+    let idle = match setting {
+        .Some(v) => {
+            let ms: Option<u64> = try std.num.parse_u64(base.trimmed(v))
+            if ms is .Some(ms) { std.num.max(ms, 2_000) } else { IDLE_STOP_MS }
+        }
+        .None => IDLE_STOP_MS,
+    }
+    let every = std.num.max(std.num.min(IDLE_EVERY_MS, idle / 4), 500)
+    assert every <= idle / 4 && every >= 500 // looked at a few times within the bound, never in a loop
+    (idle, every)
+}
+
+/// Whether a desktop is due its stop: up (published), and its last use
+/// (its activity's time, or its publish's when it has none, as Hermes'
+/// `idle_seconds` reads it) at least `idle_ms` before `now`. A last use
+/// after `now` (a clock set back) is no idle time.
+pub fn due(published: Option<i64>, activity: Option<i64>, now: i64, idle_ms: u64) -> bool {
+    let published = published ?? { return false }
+    let last = activity ?? published
+    now >= last && (now - last).to_u64() >= os.ms(idle_ms)
+}
+
+/// When a file under `profile` was last changed, if it is there.
+pub fn mtime(profile: str, rel: str) -> Option<i64> needs { bridge.All } {
+    let m = files.metadata(paths.join(profile, rel)) ?? { return .None }
+    .Some(m.modified)
+}
+
+/// The bridge's screens file (its `screens.rs`): each agent's own desktop,
+/// its lease and its activity, in its own profile.
+pub fn screens_file(agents: [fragment.bridge.runtime.Agent], home: str) -> str {
+    let screens: Vec<std.json.Value> = seq.map(agents, { a =>
+        let dir = fragment.bridge.runtime.relay.wire.profile_dir(home, a.fragment)
+        js.obj([
+            ("agent", js.text(a.fragment)),
+            ("rfb", js.text("unix:${paths.join(dir, RFB)}")),
+            ("lease", js.text(paths.join(dir, LEASE))),
+            ("activity", js.text(paths.join(dir, ACTIVITY))),
+        ])
+    })
+    js.raw_of(js.obj([("screens", js.list(screens))]))
+}
+

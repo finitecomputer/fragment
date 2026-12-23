@@ -1,0 +1,78 @@
+/// The Apps page race probe identifies its own requests by their stack
+/// frames: where that page's own code sits in the shell's bundle. (Rust's
+/// build.rs compiled just these positions into the e2e binary, so CI shards
+/// could run it without the private source map; Blood has no build script,
+/// so the map is read here, from the same build's folder.)
+namespace fragment.e2e
+
+/// The runs of `cell/shell/apps-page.js`, as JSON: `[[line, from, to], …]`.
+pub fn apps_page_ranges() -> str needs { e2e.All } fails { base.Oops } {
+    let ranges = bundle_ranges("cell/shell/apps-page.js")?
+    if !(!ranges.is_empty()) { fail base.oops("the shell's bundle holds apps-page.js") }
+    "${std.json.encode(js.list(seq.map(ranges, { r => js.list([js.of(r.0), js.of(r.1), js.of(r.2)]) })))}"
+}
+
+/// Where `source` (a repo path) sits in the shell's bundle, by its source
+/// map: each run of generated code it maps to that source, as its line,
+/// first column and the column past it (0-based, as a map counts them).
+priv fn bundle_ranges(source: str) -> Vec<(u32, u32, u32)> needs { e2e.All } fails { base.Oops } {
+    let path = fragment.templates.source_map("shell", fragment.templates.shell_bundle())
+    let bytes = files.read(path) catch { e => fail base.within(e, "the shell's private source map") }
+    let map: std.json.Value = js.parse_bytes(bytes) catch { e => fail base.oops("$e") }
+    let sources = js.array(js.at(map, "sources")) ?? fail base.oops("the map names $source")
+    let wanted = (sources.find_index({ s => js.of(s) == js.text(source) }) ?? fail base.oops("the map names $source")).to_i64()
+    let mappings = js.at(map, "mappings").as_str() ?? fail base.oops("its mappings")
+    let ranges: Vec<(u32, u32, u32)> = []
+    let source_at = 0i64
+    for (line, segments) in seq.numbered(mappings.split(";")) {
+        let column = 0i64
+        let open: Option<u32> = .None
+        for segment in segments.split(",") {
+            if segment.is_empty() { continue }
+            let fields = vlq(segment)?
+            column += fields[0]
+            if open is .Some(from) {
+                ranges.push((line.to_u32(), from, column.to_u32()))
+                open = .None
+            }
+            if fields.len() > 1 {
+                source_at += fields[1]
+                if source_at == wanted {
+                    open = .Some(column.to_u32())
+                }
+            }
+        }
+        if open is .Some(from) {
+            ranges.push((line.to_u32(), from, u32.MAX))
+        }
+    }
+    // runs next to each other, one
+    let joined: Vec<(u32, u32, u32)> = []
+    for r in ranges {
+        if seq.last(joined) is .Some(before) && before.0 == r.0 && before.2 == r.1 {
+            let _ = (try joined.pop())
+            joined.push((before.0, before.1, r.2))
+        } else {
+            joined.push(r)
+        }
+    }
+    joined
+}
+
+/// A segment's fields, each a base64 VLQ, relative to the last.
+priv fn vlq(segment: str) -> Vec<i64> fails { base.Oops } {
+    let digits = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+    let fields: Vec<i64> = []
+    let (value, shift) = (0i64, 0i64)
+    for c in std.bytes.of_str(segment) {
+        let d = (digits.find_index({ x => x == c }) ?? fail base.oops("a mapping's digit")).to_i64()
+        value = value + ((d & 31) << shift)
+        shift += 5
+        if d & 32 == 0 {
+            fields.push(if value & 1 == 1 { -(value >> 1) } else { value >> 1 })
+            value = 0
+            shift = 0
+        }
+    }
+    fields
+}

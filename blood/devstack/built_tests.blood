@@ -1,0 +1,165 @@
+namespace fragment.devstack.built
+
+priv fn scratch(name: str) -> str needs { os.All } fails { os.Error } {
+    let dir = paths.join(os.temp_dir(), "fragment-built-$name-${os.pid()}")
+    let _ = try files.remove_dir_all(dir)
+    files.create_dir_all(dir)?
+    dir
+}
+
+/// `text` as the build's `file`.
+priv fn wrote(dir: str, file: str, text: str) needs { os.All } fails { os.Error } {
+    files.write_text(paths.join(dir, file), text)?
+}
+
+/// Goal: a deploy and the e2e take the release's finished build alone.
+/// Valid: the release's, marked, then checked again unchanged (a replay).
+/// Invalid: no mark, dev's build, a Wasm another build wrote over, a
+/// mark that is not one. Restart: a build that starts clears the mark,
+/// so one that fails or is under way passes as none.
+test "only the release build passes" {
+    provide { os.Host } {
+        let dir = scratch("release")?
+        wrote(dir, WASM, "\0asm release")?
+        assert ((try release(dir)) is .Err(.Unmarked { .. }))
+        let _ = mark(dir, RELEASE, .Some(std.text.repeat("a", 40)))?
+        let _ = release(dir)?
+        let _ = release(dir)?
+
+        wrote(dir, WASM, "\0asm dev's, over it")?
+        let moved = base.refusal((try release(dir)))
+        assert (moved is .Changed { path, how: .Altered, .. } && path == WASM) // {moved}
+        assert "$moved".contains("cargo xtask build") // {moved}
+
+        let _ = mark(dir, "devstack", .None)?
+        assert mark_of(dir)?.profile == "devstack"
+        let dev = base.refusal((try release(dir)))
+        assert (dev is .NotRelease { profile, .. } && profile == "devstack") // {dev}
+        assert "$dev".contains("not the release's") // {dev}
+
+        clear(dir)?
+        clear(dir)?
+        assert ((try release(dir)) is .Err(.Unmarked { .. }))
+
+        let sha = std.text.repeat("a", 64)
+        for bad in [
+            "",
+            "release",
+            "release abc -",
+            "release $sha",
+            "release $sha - extra",
+            "release ${std.text.repeat("g", 64)} -",
+            "release $sha ${std.text.repeat("a", 12)}",
+            "release $sha ${std.text.repeat("g", 40)}",
+        ] {
+            wrote(dir, MARK, bad)?
+            assert ((try release(dir)) is .Err(.Malformed { .. })) // {bad:?}
+        }
+        wrote(dir, MARK, std.text.repeat("x", MARK_MAX_BYTES + 1))?
+        assert ((try release(dir)) is .Err(.TooLarge { .. }))
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// Goal: a deploy that builds nothing (CI's, of the build its e2e ran)
+/// ships its own commit's build, never another's. Valid: the release's
+/// build of this commit, named in full, as SHA-1 or SHA-256, checked
+/// again unchanged (a replay). Invalid: another commit's, a build of
+/// a tree with changes (no commit), this commit's under dev's profile,
+/// and a build of it that another overwrote (unmarked). Restart: a
+/// rebuild of the same commit passes again.
+test "a build that ships unbuilt is its own commits" {
+    provide { os.Host } {
+        let dir = scratch("commit")?
+        let (this, other, sha256) = (std.text.repeat("c", 40), std.text.repeat("d", 40), std.text.repeat("e", 64))
+        wrote(dir, WASM, "\0asm release")?
+        let _ = mark(dir, RELEASE, .Some(this.clone()))?
+        let shipped = release_from(dir, this)?
+        assert shipped == release_from(dir, this)?
+        assert shipped.made_from == .Some(this.clone())
+        assert shipped.files_sha256 == sha256_hex(files.read(paths.join(dir, FILES))?)
+        assert shipped.files == 1
+        let _ = mark(dir, RELEASE, .Some(sha256.clone()))?
+        let _ = release_from(dir, sha256)?
+
+        let _ = mark(dir, RELEASE, .Some(other.clone()))?
+        let _ = release(dir)?
+        let wrong = base.refusal((try release_from(dir, this)))
+        assert (wrong is .OtherCommit { made_from: .Some(m), wanted, .. } && m == other && wanted == this) // {wrong}
+        assert "$wrong".contains("of $other, not of $this") // {wrong}
+
+        let _ = mark(dir, RELEASE, .None)?
+        assert base.words(files.read_to_string(paths.join(dir, MARK))?)[2] == NO_COMMIT
+        let changed = base.refusal((try release_from(dir, this)))
+        assert (changed is .OtherCommit { made_from: .None, .. }) // {changed}
+        assert "$changed".contains("no commit (its tree had changes)") // {changed}
+
+        let _ = mark(dir, "devstack", .Some(this.clone()))?
+        assert ((try release_from(dir, this)) is .Err(.NotRelease { .. }))
+        clear(dir)?
+        assert ((try release_from(dir, this)) is .Err(.Unmarked { .. }))
+
+        let _ = mark(dir, RELEASE, .Some(this.clone()))?
+        let _ = release_from(dir, this)?
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// What `dir`'s build is refused with: `at` changed, as `how` says.
+priv fn refused(dir: str, how: Change, at: str) -> str needs { os.All } {
+    let e = base.refusal((try release(dir)))
+    assert (e is .Changed { path, how: h, .. } && path == at && h == how) // {at}: {e}
+    "$e"
+}
+
+/// Goal: a build passes only whole: every file it wrote (both Workers'
+/// Wasm and code, every Static Asset), each as it wrote it, and no other
+/// (Codex review of #1640: a missing content-addressed shell asset
+/// passed). Valid: the build as marked, checked again (a replay).
+/// Invalid: a file missing, one changed, one added, the list changed or
+/// gone. Restart: marked again, the build as it stands passes.
+test "a build passes only whole" {
+    provide { os.Host } {
+        let dir = scratch("whole")?
+        let this = std.text.repeat("c", 40)
+        files.create_dir_all(paths.join(dir, "assets"))?
+        files.create_dir_all(paths.join(dir, "admin"))?
+        wrote(dir, WASM, "\0asm release")?
+        wrote(dir, "index.js", "import wasm")?
+        wrote(dir, "admin/$WASM", "\0asm admin")?
+        wrote(dir, "assets/shell.3f9a2c1b4d5e.js", "shell")?
+        let _ = mark(dir, RELEASE, .Some(this.clone()))?
+        let _ = release_from(dir, this)?
+        let _ = release_from(dir, this)?
+
+        let listed = files.read_to_string(paths.join(dir, FILES))?
+        assert seq.map(std.text.lines(listed), { l => base.must(base.split_once(l, "  "), "a line's path").1 }) == ["admin/index_bg.wasm", "assets/shell.3f9a2c1b4d5e.js", "index.js", WASM]
+        assert release(dir)?.files == 4
+
+        files.remove_file(paths.join(dir, "assets/shell.3f9a2c1b4d5e.js"))?
+        assert refused(dir, .Missing, "assets/shell.3f9a2c1b4d5e.js").contains("assets/shell.3f9a2c1b4d5e.js is missing")
+        wrote(dir, "assets/shell.3f9a2c1b4d5e.js", "shell")?
+        let _ = release(dir)?
+
+        wrote(dir, "admin/$WASM", "\0asm another admin")?
+        let _ = refused(dir, .Altered, "admin/index_bg.wasm")
+        wrote(dir, "admin/$WASM", "\0asm admin")?
+        wrote(dir, "assets/extra.js", "not built")?
+        assert refused(dir, .Added, "assets/extra.js").contains("is not a file its build wrote")
+        files.remove_file(paths.join(dir, "assets/extra.js"))?
+        let _ = release(dir)?
+
+        // the list itself: one line dropped (so a file seems added), or gone
+        let dropped = std.text.join(seq.map(seq.keep(std.text.lines(listed), { l => !l.ends_with("index.js") }), { l => "$l\n" }), "")
+        wrote(dir, FILES, dropped)?
+        let _ = refused(dir, .Altered, FILES)
+        files.remove_file(paths.join(dir, FILES))?
+        let _ = refused(dir, .Missing, FILES)
+        wrote(dir, FILES, listed)?
+        let _ = release(dir)?
+
+        let _ = mark(dir, RELEASE, .Some(this.clone()))?
+        let _ = release_from(dir, this)?
+        files.remove_dir_all(dir)?
+    }
+}

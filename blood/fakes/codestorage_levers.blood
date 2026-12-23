@@ -1,0 +1,458 @@
+/// The fake code.storage's start, and its levers: what a test makes it do.
+namespace fragment.fakes.codestorage
+
+pub fn CodeStorage.start(opts: Options) -> CodeStorage needs { task.All } fails { base.Oops } {
+    let signing: Option<fragment.crypto.SigningKey> = match opts.org_key_pem {
+        .Some(pem) => .Some(fragment.crypto.SigningKey.from_pkcs8_pem(base.trim(pem.replace("\\n", "\n"))) catch { e => fail base.oops(e.says) }),
+        .None => .None,
+    }
+    let state = State {}
+    if opts.state_file is .Some(path) && files.is_file(path) {
+        let raw = files.read(path) catch { e => fail base.oops("$e") }
+        let kept = js.decode_bytes<Kept>(raw) catch { e => fail base.oops(js.says(e)) }
+        state.repos = kept.repos
+        state.deleted = kept.deleted
+        state.counter = kept.counter
+    }
+    // The url is known only once the server has a port (port 0 picks a
+    // free one), so bind first and build Inner with the port it holds.
+    let server = fragment.fakes.http.Server.start(opts.port) catch { e => fail base.oops("$e") }
+    let url = server.url.clone()
+    let inner = Inner {
+        org: opts.org.clone(),
+        signing,
+        page_size: opts.page_size,
+        state_file: opts.state_file.clone(),
+        host_routes: opts.host_routes,
+        token_ttl_s: opts.token_ttl_s,
+        url: url.clone(),
+        state: std.sync.Mutex.new(state),
+        latency_ms: std.sync.Atomic.new(0u64),
+        held_read: chan.Watch.new(Option<str>.None),
+        held_waiting: std.sync.Atomic.new(0u64),
+    }
+    CodeStorage { url, inner, server }
+}
+
+/// Answers until `stop`: fork it.
+pub fn CodeStorage.serves(me: CodeStorage) needs { task.All } {
+    me.server.serves({ req => me.handles(req) })
+}
+
+pub fn CodeStorage.stop(me: CodeStorage) {
+    me.server.stop()
+}
+
+pub fn CodeStorage.free(move me: CodeStorage) needs { task.All } {
+    let CodeStorage { inner, server, .. } = move me
+    let Inner { state, held_read, .. } = move inner
+    let _ = std.sync.Mutex.into_inner(move state)
+    held_read.free()
+    server.free()
+}
+
+/// Its answer to one request, as its server gives it.
+pub fn CodeStorage.handles(me: CodeStorage, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    me.inner.handle(req)
+}
+
+/// The commit `branch` of the repo of this url, or this name, points at.
+fn State.branch_of(me: State, repo: str, branch: str) -> Option<str> {
+    me.repos.get_view(me.url_of(repo)?)?.branches.get(branch)
+}
+
+/// A repo whose url is its name, with `files` on `main` in one commit.
+/// Seeding an existing name resets it (same identity, a new world).
+pub fn CodeStorage.seed_repo(me: CodeStorage, name: str, files: [(str, Vec<u8>)]) needs { task.All } {
+    me.inner.state.with({ mut st =>
+        let _ = st.repos.insert(name.clone(), Repo.new(name, name, "repo_$name"))
+        let changes: Vec<(str, Option<Vec<u8>>)> = seq.map(files, { file => (file.0.clone(), Option<Vec<u8>>.Some(file.1.clone())) })
+        let _ = st.commit(name, Write { branch: "main", message: "seed", author: "seed", changes: changes, from: .None })
+    })
+}
+
+/// `n` empty repos made after every existing one (a busy org, so a
+/// lookup by name must page).
+pub fn CodeStorage.seed_filler(me: CodeStorage, n: u64) needs { task.All } {
+    me.inner.state.with({ mut st => st.fill(n) })
+}
+
+/// The next repo create is made, then `fillers` repos after it (a busy
+/// org, so a lookup of it by name must page), and its answer is lost:
+/// the connection closes without a response.
+pub fn CodeStorage.lose_repo_create_answer(me: CodeStorage, fillers: u64) {
+    me.inner.state.with({ mut st => st.create_unanswered = .Some(fillers) })
+}
+
+/// The url-form identity of a repo named `name`.
+pub fn CodeStorage.repo_url(me: CodeStorage, name: str) -> Option<str> {
+    me.inner.state.with({ mut st => st.url_of(name) })
+}
+
+/// The name of the repo whose url-form identity is `url` (one deleted
+/// too).
+pub fn CodeStorage.repo_name(me: CodeStorage, url: str) -> Option<str> {
+    me.inner.state.with({ mut st => match st.repos.get_view(url) { .Some(r) => .Some(r.name.clone()), .None => st.deleted.get(url) } })
+}
+
+/// The next `n` repo deletes answer 503 (an outage the platform retries).
+pub fn CodeStorage.fail_repo_deletes(me: CodeStorage, n: u32) {
+    me.inner.state.with({ mut st => st.deletes_failing = n })
+}
+
+/// While `on`, every repo delete answers 403: a refusal no retry passes
+/// until something changes (a key given the right).
+pub fn CodeStorage.refuse_repo_deletes(me: CodeStorage, on: bool) {
+    me.inner.state.with({ mut st => st.deletes_refused = on })
+}
+
+/// Whether the repo `url` was deleted (`DELETE /api/repos/{repo}`).
+pub fn CodeStorage.repo_deleted(me: CodeStorage, url: str) -> bool {
+    me.inner.state.with({ mut st => st.deleted.contains(url) })
+}
+
+/// Whether a repo named `name` was made and then deleted.
+pub fn CodeStorage.repo_named_deleted(me: CodeStorage, name: str) -> bool {
+    let names = me.inner.state.with({ mut st => st.deleted.values() })
+    names.any({ n => n == name })
+}
+
+pub fn CodeStorage.branch(me: CodeStorage, repo: str, branch: str) -> Option<str> {
+    me.inner.state.with({ mut st => st.branch_of(repo, branch) })
+}
+
+pub fn CodeStorage.file_at(me: CodeStorage, repo: str, branch: str, path: str) -> Option<Vec<u8>> {
+    me.inner.state.with({ mut st => st.file_at(repo, branch, path) })
+}
+
+fn State.file_at(me: State, repo: str, branch: str, path: str) -> Option<Vec<u8>> {
+    let sha = me.branch_of(repo, branch)?
+    let url = me.url_of(repo)?
+    let r = me.repos.at(url)
+    let entry = match r.commits.get_view(sha) { .Some(c) => c.tree.get(path)?, .None => return .None }
+    match r.blobs.get_view(entry.blob) { .Some(b) => .Some(b.bytes.clone()), .None => .None }
+}
+
+pub fn CodeStorage.paths(me: CodeStorage, repo: str, branch: str) -> Vec<str> {
+    me.inner.state.with({ mut st =>
+        match st.branch_of(repo, branch) {
+            .Some(sha) => match st.repos.at(st.url_of(repo) ?? "").commits.get_view(sha) { .Some(c) => c.tree.keys(), .None => [] },
+            .None => [],
+        }
+    })
+}
+
+/// A commit from some other writer (no CAS), a git push with a storage
+/// token: no one is told, until the writer refreshes the fragment.
+pub fn CodeStorage.external_commit(me: CodeStorage, repo: str, branch: str, changes: [(str, Option<Vec<u8>>)], message: str) -> str needs { task.All } {
+    me.inner.state.with({ mut st =>
+        let url = base.must(st.url_of(repo), "external_commit on a known repo")
+        st.commit(url, Write { branch: branch.clone(), message: message.clone(), author: "external", changes, from: .None }).1
+    })
+}
+
+/// Points a branch at a commit (a deploy's ref move).
+pub fn CodeStorage.set_branch(me: CodeStorage, repo: str, branch: str, sha: str) needs { task.All } {
+    me.inner.state.with({ mut st =>
+        let url = base.must(st.url_of(repo), "set_branch on a known repo")
+        assert st.repos.at(url).commits.contains(sha) // set_branch to a known commit
+        let _ = st.move_branch(url, branch, sha)
+        me.inner.persist(st)
+    })
+}
+
+/// Deletes a branch (a live branch its owner removed).
+pub fn CodeStorage.delete_branch(me: CodeStorage, repo: str, branch: str) needs { task.All } {
+    me.inner.state.with({ mut st =>
+        let url = base.must(st.url_of(repo), "delete_branch on a known repo")
+        let repo = st.repos.held(url, "a known repo")
+        let _ = repo[0].1.branches.remove(branch)
+        me.inner.persist(st)
+    })
+}
+
+/// Every call waits this long before it is served, as a call to the
+/// real service travels (zero: at once, the default): nanoseconds, as
+/// `os.ms(n)` counts them.
+pub fn CodeStorage.set_latency(me: CodeStorage, latency: u64) {
+    me.inner.latency_ms.store(latency / 1_000_000, .Relaxed)
+}
+
+/// Every request answers 503 while `on`: the whole service down, as an
+/// outage leaves it (no repo made, read, or written).
+pub fn CodeStorage.fail_all(me: CodeStorage, on: bool) {
+    me.inner.state.with({ mut st => st.all_failing = on })
+}
+
+/// File reads answer 503 until this is cleared.
+pub fn CodeStorage.fail_file_reads(me: CodeStorage, failing: bool) {
+    me.inner.state.with({ mut st => st.reads_failing = failing })
+}
+
+/// Reads of `path` answer 503 until this is cleared (`None`): one
+/// file of many failing, wherever it falls in a pull.
+pub fn CodeStorage.fail_file_read(me: CodeStorage, path: Option<str>) {
+    me.inner.state.with({ mut st => st.read_failing = path.clone() })
+}
+
+/// Reads of `path` wait, unanswered, until this is cleared (`None`):
+/// a refresh held between two reads, for a test to look meanwhile.
+pub fn CodeStorage.hold_file_read(me: CodeStorage, path: Option<str>) needs { task.All } {
+    let _ = me.inner.held_read.set(path.clone())
+}
+
+/// Whether a read is waiting on `hold_file_read` now.
+pub fn CodeStorage.read_held(me: CodeStorage) -> bool {
+    me.inner.held_waiting.load(.SeqCst) > 0
+}
+
+/// The next `n` commit packs each lose to a competitor commit (409).
+pub fn CodeStorage.sabotage_commit_packs(me: CodeStorage, n: u32) {
+    me.inner.state.with({ mut st => st.sabotage = n })
+}
+
+/// Another writer's commit of `files` (path, bytes; `None` deletes) to
+/// main lands just before the next commit pack, which is then served as
+/// ever: its CAS, if it names one, sees the moved head; one naming none
+/// lands on it.
+pub fn CodeStorage.land_before_next_commit(me: CodeStorage, move files: Vec<(str, Option<Vec<u8>>)>) {
+    me.inner.state.with({ mut st => st.before_commit = .Some(files.clone()) })
+}
+
+/// `sabotage_commit_packs(n)`, each competitor's commit writing `files`
+/// (path, bytes; `None` deletes) instead of `competitor.txt`.
+pub fn CodeStorage.sabotage_commit_packs_with(me: CodeStorage, n: u32, move files: Vec<(str, Option<Vec<u8>>)>) {
+    me.inner.state.with({ mut st =>
+        st.sabotage = n
+        st.competitor = .Some(files.clone())
+    })
+}
+
+/// Every commit pack answers 503 and lands nothing while `on`: a
+/// commit outage, its repos and reads as ever.
+pub fn CodeStorage.fail_commit_packs(me: CodeStorage, on: bool) {
+    me.inner.state.with({ mut st => st.packs_failing = on })
+}
+
+/// The host routes hold the CLI's caller a viewer of `name` (true) or
+/// its editor again (false).
+pub fn CodeStorage.view_only(me: CodeStorage, name: str, viewing: bool) {
+    me.inner.state.with({ mut st =>
+        if viewing {
+            let _ = st.viewing.insert(name.clone())
+        } else {
+            let _ = st.viewing.remove(name)
+        }
+    })
+}
+
+/// `sabotage_commit_packs(n)`, from the commit pack after the next
+/// `skip`: those are served as ever (a writer's later commit loses, not
+/// its first).
+pub fn CodeStorage.sabotage_commit_packs_after(me: CodeStorage, skip: u32, n: u32) {
+    me.inner.state.with({ mut st =>
+        st.sabotage_after = skip
+        st.sabotage = n
+    })
+}
+
+/// The next `n` commit packs that land on `repo` lose their answer: the
+/// commit is applied, then the connection closes without a response (a
+/// timeout, or a link that dropped on the way back).
+pub fn CodeStorage.drop_commit_answers(me: CodeStorage, repo: str, n: u32) {
+    me.inner.state.with({ mut st =>
+        let url = base.must(st.url_of(repo), "drop_commit_answers on a known repo")
+        let _ = st.unanswered.insert(url, n)
+    })
+}
+
+/// Once the next commit's answer is dropped (`drop_commit_answers`),
+/// reads of `path` answer 503 (`fail_file_read`, cleared by it): a
+/// writer that lost its answer and cannot read back what it wrote.
+pub fn CodeStorage.fail_read_after_lost_answer(me: CodeStorage, path: str) {
+    me.inner.state.with({ mut st => st.fail_after_lost = .Some(path.clone()) })
+}
+
+pub fn CodeStorage.commit_pack_count(me: CodeStorage) -> u32 {
+    me.inner.state.with({ mut st => st.commit_packs })
+}
+
+/// Every request to `repo` (a name or url), on any route, from every
+/// caller: what code.storage was asked about it.
+pub fn CodeStorage.repo_requests(me: CodeStorage, repo: str) -> u32 {
+    me.inner.state.with({ mut st =>
+        let .Some(url) = st.url_of(repo) else { return 0 }
+        let sum: u32 = 0
+        for held in st.requests.entries_view() {
+            if held.0.1 == url { sum += held.1 }
+        }
+        sum
+    })
+}
+
+/// Requests to `repo` (a name or url) on one route, as `"<method>
+/// <route>"` (`"GET branch"`, `"GET file"`, `"GET files/metadata"`),
+/// from every caller, answered or not. A check counts by difference;
+/// `take_requests` resets these counts too.
+pub fn CodeStorage.requests(me: CodeStorage, repo: str, route: str) -> u32 {
+    me.inner.state.with({ mut st =>
+        let .Some(url) = st.url_of(repo) else { return 0 }
+        let sum: u32 = 0
+        for held in st.requests.entries_view() {
+            if held.0.1 == url && held.0.2 == route { sum += held.1 }
+        }
+        sum
+    })
+}
+
+/// Host `refresh` nudges received (with `host_routes`).
+pub fn CodeStorage.refresh_count(me: CodeStorage) -> u32 {
+    me.inner.state.with({ mut st => st.refreshes })
+}
+
+/// The upload limit the caller's list (`GET /api/fragments`, with
+/// `host_routes`) advertises from now on; None, none.
+pub fn CodeStorage.advertise_upload_max(me: CodeStorage, bytes: Option<u64>) {
+    me.inner.state.with({ mut st => st.upload_max = bytes })
+}
+
+/// Omit `storePartBytes` from advertised `limits` (an older platform).
+pub fn CodeStorage.omit_store_part_bytes(me: CodeStorage, omit: bool) {
+    me.inner.state.with({ mut st => st.omit_store_part = omit })
+}
+
+/// The host routes keep a blob store from now on: a fragment's status
+/// answers (members, an app, its threshold 1 MiB), and its blobs are
+/// kept and served (`host_blob_route`).
+pub fn CodeStorage.keep_blobs(me: CodeStorage) {
+    me.inner.state.with({ mut st => st.host_blobs = .Some(sorted.Map.new()) })
+}
+
+/// The bytes the host's blob store keeps for `name`'s `sha`.
+pub fn CodeStorage.blob(me: CodeStorage, name: str, sha: str) -> Option<Vec<u8>> {
+    me.inner.state.with({ mut st => match st.host_blobs { .Some(kept) => kept.get((name.clone(), sha.clone())), .None => .None } })
+}
+
+/// The next `n` blob uploads answer 503 and keep nothing.
+pub fn CodeStorage.fail_blob_puts(me: CodeStorage, n: u32) {
+    me.inner.state.with({ mut st => st.blob_puts_failing = n })
+}
+
+/// Blob `sha` is served with its first byte changed (true), or as kept.
+pub fn CodeStorage.corrupt_blob(me: CodeStorage, sha: str, on: bool) {
+    me.inner.state.with({ mut st =>
+        if on {
+            let _ = st.blobs_corrupt.insert(sha.clone())
+        } else {
+            let _ = st.blobs_corrupt.remove(sha)
+        }
+    })
+}
+
+/// A move's stage `stage`, its zip `zip` (with `host_routes`).
+pub fn CodeStorage.seed_stage(me: CodeStorage, stage: str, move zip: Vec<u8>) {
+    me.inner.state.with({ mut st => let _ = st.stages.insert(stage.clone(), zip.clone()) })
+}
+
+/// The ranges the stages' zips answered so far, and their bytes in all.
+pub fn CodeStorage.stage_reads(me: CodeStorage) -> (u64, u64) {
+    me.inner.state.with({ mut st => st.stage_reads })
+}
+
+/// After `worked` more copies from a stage, the next `n` answer 503
+/// and keep nothing: an import cut off partway.
+pub fn CodeStorage.fail_stage_copies(me: CodeStorage, worked: u32, n: u32) {
+    me.inner.state.with({ mut st => st.stage_copies_failing = (worked, n) })
+}
+
+/// The ranges copied from stages into fragments' blobs so far, and
+/// their bytes in all.
+pub fn CodeStorage.stage_copies(me: CodeStorage) -> (u64, u64) {
+    me.inner.state.with({ mut st => st.stage_copies })
+}
+
+/// What `name`'s status says it is: its visibility and its kind.
+pub fn CodeStorage.describe(me: CodeStorage, name: str, visibility: str, kind: str) {
+    me.inner.state.with({ mut st => let _ = st.described.insert(name.clone(), (visibility.clone(), kind.clone())) })
+}
+
+/// `name`'s listing is of a pin that has not followed main (true), as
+/// a refresh racing another writer leaves it, or of main.
+pub fn CodeStorage.listing_lags(me: CodeStorage, name: str, on: bool) {
+    me.inner.state.with({ mut st =>
+        if on {
+            let _ = st.listing_lags.insert(name.clone())
+        } else {
+            let _ = st.listing_lags.remove(name)
+        }
+    })
+}
+
+/// Turns on the search write API for fragment `name` (with
+/// `host_routes`), its index empty; it is off until then.
+pub fn CodeStorage.enable_search(me: CodeStorage, name: str) {
+    me.inner.state.with({ mut st =>
+        let _ = st.search.entry(name.clone(), fragment.fakes.search.Index {})
+    })
+}
+
+/// Each of `ahead` lands just ahead of one of the next search upserts
+/// to fragment `name`, in order: another writer's moves between a
+/// writer's reads and its write.
+pub fn CodeStorage.land_before_upserts(me: CodeStorage, name: str, move ahead: Vec<Ahead>) {
+    me.inner.state.with({ mut st => st.ahead.edit(name.clone(), [], { mut held => held.append_cloned(ahead) }) })
+}
+
+/// `f` of fragment `name`'s search index, when its search is on: to
+/// read it, or change it as a test needs (an index lost).
+pub fn CodeStorage.search_index<T>(me: CodeStorage, name: str, f: |mut fragment.fakes.search.Index| -> T from {}) -> Option<T> {
+    // `f` runs on a copy that is put back after it: a closure given here
+    // cannot be called while the lock is held.
+    let index = me.inner.state.with({ mut st => st.search.get(name) })?
+    let answer = f(mut index)
+    me.inner.state.with({ mut st => let _ = st.search.insert(name.clone(), index.clone()) })
+    .Some(answer)
+}
+
+/// The requests answered since the last take, by route (`GET branch`,
+/// `GET files/metadata`, `GET file`, `POST commit-pack`, and with
+/// `host_routes` `GET storage-token` and `POST refresh`), from callers
+/// whose token's subject starts with `subject`: "" for every caller;
+/// an editor's client is `editor:<id>`, the cell's `fragment-runtime`.
+/// Taking resets every count, the other subjects' too.
+pub fn CodeStorage.take_requests(me: CodeStorage, subject: str) -> sorted.Map<str, u32> {
+    me.inner.state.with({ mut st =>
+        let out: sorted.Map<str, u32> = sorted.Map.new()
+        for held in st.requests.entries_view() {
+            if held.0.0.starts_with(subject) {
+                out.edit(held.0.2.clone(), 0, { mut n => n += held.1 })
+            }
+        }
+        st.requests = sorted.Map.new()
+        out
+    })
+}
+
+/// Every token minted so far is refused from now on (401, as an expired
+/// or revoked one is); tokens minted later pass. Unsigned tokens only:
+/// a fake with an org key checks real expiry instead.
+pub fn CodeStorage.revoke_tokens(me: CodeStorage) {
+    assert me.inner.signing.is_none() // revoke_tokens works on the unsigned tokens of a fake without an org key
+    me.inner.state.with({ mut st => st.tokens_revoked_below = st.tokens_minted })
+}
+
+/// A token for calling the fake directly.
+pub fn CodeStorage.token(me: CodeStorage, repo: str, scopes: [str]) -> str needs { task.All } {
+    let url = me.repo_url(repo) ?? repo.clone()
+    me.inner.state.with({ mut st => me.inner.mint(mut st, url, scopes, 900) })
+}
+
+/// A fresh org key (PKCS#8 PEM, P-256), for a dev stack or a test run.
+pub fn generate_org_key_pem() -> str needs { task.All } {
+    loop {
+        let seed = std.sys.Random.bytes(32) catch { _ => base.broken("no randomness") }
+        if (try fragment.crypto.SigningKey.from_slice(seed)) is .Ok(key) {
+            return key.to_pkcs8_pem()
+        }
+    }
+}

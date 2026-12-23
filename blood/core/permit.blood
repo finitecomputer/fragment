@@ -1,0 +1,1073 @@
+/// Who may do what: the one place that decides permission (docs/api.md,
+/// Principals and access; FIN-615, "Who acts for whom: One Right Way").
+/// It is pure: no storage, no clock, no network. A caller reads what it
+/// knows of a request once (`Facts`) and asks `decide`, whose `Verdict`
+/// carries its reason; the caller only says it in its own wire's words.
+///
+/// `decide`'s rules, in the order they apply:
+///
+/// 1. **A caller's own role.** Their membership role if they have one.
+///    Otherwise the fragment's visibility gives it: a public fragment
+///    gives everyone the `public` floor, and a share link (on a `link` or
+///    `public` fragment) counts as a viewer. A `members` fragment gives
+///    non-members nothing.
+/// 2. **An agent's owner reads what the agent reads** (FIN-11): a person
+///    who owns an agent member reads the fragment as a viewer, and never
+///    acts through it (no operations, nothing a membership would let them
+///    change).
+/// 3. **An agent acts for its owner, capped** (decision R17): a request an
+///    agent signs `for=<its owner>` (no one else: `may_act_for`; its
+///    egress, while no one else's turn is open: `mandate::signs`) acts with
+///    the lower of that identity's role and a cap. The cap is the agent's
+///    own role (its membership, or the visibility floor), or, on a
+///    fragment its owner belongs to, the owner's role; never more than
+///    `editor`. The owner's part is the owner's own role capped at
+///    `editor`, not `editor` outright: an agent never reaches further than
+///    its owner could, so a key that signs `for` someone else gains nothing
+///    its owner does not hold. **Where its owner is not in**, and it is,
+///    a request it signs for its owner is its own: it acts as itself, with
+///    its own membership, under its own name (`acts_as_itself`; FIN-615,
+///    Paul, 2026-11-21: "something that should OBVIOUSLY work is if ben is
+///    talking to my agent and he asks it to do something with a fragment
+///    he's shared as an editor on"). An app is never told its owner with a
+///    role its owner does not hold. The same key reaches that much signing
+///    as itself, so this reaches no further. This is for a bare `for`
+///    alone: a request that proves who asked (a mandate) acts for that
+///    asker, its owner or anyone else, held to their own role, and an
+///    asker other than its owner reaches nothing of its owner's but the
+///    place's lend (FIN-720; `mandate::Lend`).
+/// 4. **A hold** (decision 36): an agent its owner holds below them acts
+///    with at most its hold with its owner's access, whomever it acts for,
+///    and as itself where its person is a guest (decision 64: the whole
+///    entity is secured); never in its own memberships elsewhere (its
+///    chats), where it answers and records its turns. Its other, a share
+///    marked "people only" that lent the member's agents nothing, went on
+///    2026-10-13 (Paul: "Giving a person access should imply giving their
+///    agent access. It's basically 'giving all the pubkeys under the
+///    umbrella of this email' access"): a member's agents reach what the
+///    member does, capped as above.
+/// 5. **A connector is its owner's alone to edit**: everyone else, their
+///    own agent acting for them included, is at most a viewer there. Its
+///    one exception: the agent it is an open door of, acting as itself,
+///    uploads the files its replies there carry (`Action::Upload`), which
+///    its door sends on; it is a viewer there for everything else.
+/// 6. **The repo is its members'** (`Action::Repo`): its whole history,
+///    whatever the visibility; no floor, share link or agent of theirs
+///    that is a member lends it.
+/// 7. **Short of the role**, an anonymous caller is told to sign in (401)
+///    and a signed one is refused (403).
+/// 8. **A dangerous action an agent asks for someone** (`Action::Dangerous`),
+///    unheld, asks the fragment's owner to confirm it (`Ask::Confirm`): the
+///    asker, when they own it, else the agent's own owner, when the asker
+///    is in it too. Anyone else's fragment is its owner's alone: refused,
+///    as rule 7.
+///
+/// Some control routes need more than a role (`reserved`). Sharing
+/// (members, invites, visibility, the links) is the owner's, and, since
+/// Paul's "yes, your agent can share on your behalf" (2026-10-04), their
+/// own agent's acting for them: an agent that acts for its own owner, held
+/// at nothing below them, shares a fragment its owner owns as its owner
+/// would (`agent_shares`), under the same role rules (it never makes
+/// anyone owner, itself included). For anyone else, as itself, held, or on
+/// a fragment its owner only edits or views, it shares nothing. What an
+/// agent shares is recorded as the agent's, for its owner, so its owner
+/// sees it did.
+///
+/// **A deployment may share nothing beyond its members** (`Shareable`, a
+/// private home's): `decide` is asked with the visibility it serves, never
+/// wider than it allows, and a visibility it does not allow is never set.
+///
+/// **A question is answered only by whom it asks** (`may_answer`). A
+/// record whose body names whom it `asks` is a question (a card: an agent
+/// asking its owner to confirm), and a record whose `answers` names it is
+/// its answer, taken only as that identity's own post: never an agent's
+/// for its owner, so an agent never answers its own card. The cell checks
+/// it as it takes a post (docs/api.md, "Questions and answers"); app code
+/// and the platform's own records answer nothing. Invites and offers are
+/// asked on the person's own routes (registry/invites.rs, offers.rs).
+///
+/// **One ask** (FIN-615). Where a call is not refused but needs someone's
+/// yes, it asks them on one card (`Ask`), in the chat it was asked in:
+///
+/// - **A dangerous action** (`Action::Dangerous`: deleting the fragment,
+///   setting its money cap) an agent asks for someone is its owner's to
+///   confirm, every time, never remembered (Paul, 2026-11-21: "I want my
+///   agent to be able to delete fragments, it should just pop open an
+///   approval card for that. just like it has me confirm when I do it
+///   myself in the UI"): the asker's, when they own it, else the agent's
+///   own owner's (`decide`'s rule 8). Its Confirm is the owner's own
+///   request, in person; the agent never holds the right.
+/// - **Someone else's ask needs what its place doesn't lend** (`may_use`):
+///   asked of the agent's owner, who answers Allow once (the asker's next
+///   request there), Always here (the place's lend) or No.
+///
+/// **What may be used of a person's** (`may_use`, FIN-1277). `decide`
+/// says what role a caller has on a fragment; `may_use` says whether a use
+/// of a person's things goes: what they lent, or their own reach. Its
+/// rule is the person's, so no one is surprised (Paul, 2026-12-15: "if I
+/// build an app that has a token my agent doesn't have, but my agent has
+/// access to the app, my agent can use the app"):
+///
+/// - **Their app holds what they lent it** (a Vault key bound to its life,
+///   docs/secrets.md; a call grant, `job.invoke`), for everyone its owner
+///   shares it with, through its own operations: its runs, whoever's ask
+///   started them, its triggers' too. Who may start a run is `decide`'s.
+///   Its bound: a person's app, members only (a key is reach: no link
+///   opens it, reach.rs), never a connector that runs other code now.
+/// - **Their agent holds what they granted it** (their credit for paid
+///   tools, their accounts and keys), narrowed to what they named
+///   (decision 44: its specialization, not a wall). On someone else's ask
+///   it uses of theirs only what that ask's place lends (FIN-720), and asks
+///   them on a card for the rest: their choice, made once where they lend.
+/// - **Their reach, lent to nothing** (their other apps, read as them:
+///   `job.read`), goes through it only while it is theirs alone: no one
+///   else in it, its code never written at anyone else's ask, and the run
+///   theirs in person. Acting as them is not a lend: it lends nothing to
+///   the people it is shared with, nor to code they wrote.
+///
+/// **What stays outside** (FIN-1277). `decide` gives a caller's role on a
+/// fragment, and `owner_is` says whose a thing is. These answer other
+/// questions, and stay where they are:
+///
+/// - Comparing a role `decide` gave (`role >= read`): ordering, not a
+///   second decision.
+/// - A membership (only a member subscribes; decision 48's emails): a fact
+///   `decide` reads, not a role it gives.
+/// - Who pays: One Pipe's (cell/src/pipe.rs).
+/// - Which kind of signer a route takes (a person's, an agent's): the
+///   route's shape, said at its door.
+/// - Orgs, seats, billing, operators and wipes: `org`, `governance`,
+///   `wipe` and `registry`, with `operator`, `org_admin` and `guest` here.
+/// - A fragment's shape (an agent's fragment is never shared, a chat keeps
+///   its lead agent): invariants, not who may.
+/// - Transport and credentials (Origin checks, egress allowlists, sign-in),
+///   and the facts `decide` reads (`mandate`, a life).
+namespace fragment.core.permit
+
+/// What `decide` decides over: the fragment's visibility, what the caller
+/// brings to it, and what they would do. Read once per request, by the
+/// caller, from rows it already holds.
+@derive(Copy, Eq)
+pub struct Facts {
+    pub visibility: fragment.proto.Visibility,
+    pub standing: Standing,
+    pub action: Action,
+}
+
+/// What a caller would do, and the weakest role that may.
+@derive(Copy, Eq)
+pub enum Action {
+    /// Read: a page, a file, a query, a channel's records. An agent's
+    /// owner reads what the agent reads (rule 2).
+    Read(fragment.proto.Role),
+    /// Act: a mutation, a job, a post. It takes a standing of one's own.
+    Act(fragment.proto.Role),
+    /// Its repo, through a storage token: its whole git history, not only
+    /// main's files. It is read first, as `Read`, then decided by
+    /// memberships alone (rule 6).
+    Repo(fragment.proto.Role),
+    /// Upload a blob: a file one of its records will carry (`PUT
+    /// …/blobs/<sha256>`), an editor's act; on a connector, its bound
+    /// agent's too (rule 5's exception).
+    Upload,
+    /// Something dangerous: its owner's, and an agent's asks its owner to
+    /// confirm it (rule 8).
+    Dangerous(Danger),
+}
+
+priv fn Action.needs(move me: Action) -> fragment.proto.Role {
+    match me {
+        .Read(role) | .Act(role) | .Repo(role) => role,
+        .Upload => fragment.proto.Role.Editor,
+        .Dangerous(_) => fragment.proto.Role.Owner,
+    }
+}
+
+/// What is dangerous to a fragment (docs/ledger.md for its cap).
+@derive(Copy, Eq)
+pub enum Danger {
+    /// Deleting it (`DELETE /api/f/<name>`).
+    Delete,
+    /// Setting its monthly cap (`PUT /api/f/<name>/cap`).
+    Cap,
+}
+
+/// What a caller brings to a fragment.
+@derive(Copy, Eq, Default)
+pub struct Standing {
+    /// Their own membership.
+    pub member: Option<fragment.proto.Role>,
+    /// They own an agent that is a member.
+    pub owns_member_agent: bool,
+    /// They hold the share link.
+    pub link: bool,
+    /// The request is signed (or has a session).
+    pub signed: bool,
+    /// An agent acts for the caller this standing describes (its asker):
+    /// what caps it. `None`: the caller acts as themselves.
+    pub cap: Option<Cap>,
+    /// The caller is an agent held below its owner (decision 36): the most
+    /// it acts with wherever a hold applies (rule 4).
+    pub held: Option<fragment.proto.Role>,
+    /// The caller is an agent acting as itself, and its person is a member
+    /// here who is not the owner (decision 64: the whole entity is
+    /// secured), so its hold caps its own membership too.
+    pub beside_person: bool,
+    /// The fragment is a connector: its owner's alone to edit (rule 5).
+    pub connector: bool,
+    /// The caller is the fragment's owner, a person signing as themselves.
+    pub owner_in_person: bool,
+    /// The caller is the agent this connector is an open door of, signing
+    /// as itself (rule 5's exception).
+    pub door_agent: bool,
+}
+
+/// A role decided earlier and kept, as a membership is held: a live
+/// socket's, from when it connected (it reopens when its role changes).
+/// On a `members` fragment nothing else lends it more.
+pub fn Standing.kept(role: fragment.proto.Role) -> Standing {
+    Standing { member: .Some(role), signed: true, ..Standing.default() }
+}
+
+/// What an agent acting for someone brings to a fragment (decision R17).
+@derive(Copy, Eq, Default)
+pub struct Cap {
+    /// The agent's own membership.
+    pub agent: Option<fragment.proto.Role>,
+    /// Its owner's membership.
+    pub owner: Option<fragment.proto.Role>,
+}
+
+/// `decide`'s answer.
+@derive(Copy, Eq)
+pub enum Verdict {
+    /// Allowed, with the role the caller acts with.
+    Allow(fragment.proto.Role),
+    /// Allowed once whom it names says yes.
+    Ask(Ask),
+    /// Refused, and why.
+    Refuse(Refusal),
+}
+
+/// Whom a call asks, and for what: one card, in the chat it was asked in
+/// (docs/api.md, "One ask"). The grant and device rules will add theirs.
+@derive(Copy, Eq)
+pub enum Ask {
+    /// Someone else's ask needs what its place does not lend (`may_use`):
+    /// asked of the agent's owner.
+    Lend(Lent),
+    /// A dangerous action, asked of `of` each time (rule 8).
+    Confirm { danger: Danger, of: Whom },
+}
+
+/// What of its owner's an agent's call uses on someone else's ask, as a
+/// place's lend keeps it (`fragment_proto::Lend`).
+@derive(Copy, Eq)
+pub enum Lent {
+    /// Their credit, for paid tools.
+    Spend,
+    /// Their accounts and keys.
+    Accounts,
+}
+
+/// Whom a confirm asks: the agent's asker, or its own owner.
+@derive(Copy, Eq)
+pub enum Whom {
+    Asker,
+    AgentsOwner,
+}
+
+/// An answer to an `Ask`, as its card's option names it.
+@derive(Copy, Eq)
+pub enum Answer {
+    /// The asker's next request there, all its calls, then gone.
+    Once,
+    /// Written in the place's lend: the same facts are not asked again.
+    Always,
+    No,
+    /// A confirm's: its owner did it, in person.
+    Yes,
+}
+
+/// What a card names it (`what`).
+pub fn Ask.what(move me: Ask) -> str {
+    match me {
+        .Lend(.Spend) => "spend",
+        .Lend(.Accounts) => "accounts",
+        .Confirm { danger: .Delete, .. } => "delete",
+        .Confirm { danger: .Cap, .. } => "cap",
+    }
+}
+
+/// The answers it takes: a lend's three, a confirm's two (never
+/// remembered, so no "always").
+pub fn Ask.answers(move me: Ask) -> Vec<Answer> {
+    base.must(answers_of(me.what()), "what an ask names takes answers")
+}
+
+/// The answers a card asking `what` (`Ask::what`) takes, or `None` for a
+/// `what` no ask names.
+pub fn answers_of(what: str) -> Option<Vec<Answer>> {
+    match what {
+        "spend" | "accounts" => .Some([Answer.Once, Answer.Always, Answer.No]),
+        "delete" | "cap" => .Some([Answer.Yes, Answer.No]),
+        _ => .None,
+    }
+}
+
+/// An answer to the platform's card asking `what` (docs/api.md, "One
+/// ask"): `{kind: "ask_answer", option, answers}` alone, `option` one it
+/// takes. Never words, nor a message: a bridge starts no turn on it, so an
+/// answer resumes nothing and never wakes an agent on its answerer's
+/// authority. What is wrong with any other.
+pub fn ask_answer(body: std.json.Value, what: str) -> Answer fails { base.Oops } {
+    let shape = "is {kind: \"ask_answer\", option, answers} alone"
+    if js.members(body).len() != 3 || body.get_view("answers").is_none() || js.at(body, "kind").as_str() != .Some("ask_answer") {
+        fail base.oops(shape)
+    }
+    let .Some(option) = js.at(body, "option").as_str() else { fail base.oops(shape) }
+    for a in answers_of(what) ?? [] {
+        if a.as_str() == option { return a }
+    }
+    fail base.oops("names one of its card's options")
+}
+
+/// The lent thing a card names (`what`), or `None` for a confirm's.
+pub fn Lent.of_what(what: str) -> Option<Lent> {
+    match what {
+        "spend" => .Some(Lent.Spend),
+        "accounts" => .Some(Lent.Accounts),
+        _ => .None,
+    }
+}
+
+/// Whether `lend` lends it.
+pub fn Lent.in_lend(move me: Lent, lend: fragment.proto.Lend) -> bool {
+    match me {
+        .Spend => lend.spend,
+        .Accounts => lend.accounts,
+    }
+}
+
+/// `lend` with it lent too.
+pub fn Lent.added_to(move me: Lent, lend: fragment.proto.Lend) -> fragment.proto.Lend {
+    match me {
+        .Spend => fragment.proto.Lend { spend: true, ..lend },
+        .Accounts => fragment.proto.Lend { accounts: true, ..lend },
+    }
+}
+
+pub fn Answer.as_str(move me: Answer) -> str {
+    match me {
+        .Once => "once",
+        .Always => "always",
+        .No => "no",
+        .Yes => "yes",
+    }
+}
+
+/// The answer an option names, if `ask` takes it.
+pub fn Answer.of(option: str, ask: Ask) -> Option<Answer> {
+    seq.find(ask.answers(), { a => a.as_str() == option })
+}
+
+/// Whether someone else's ask may use `needs` of its agent's owner's,
+/// where its places lend `lend` now: `None` lent, else what it asks the
+/// owner (FIN-720): `may_use`'s, for an agent.
+priv fn lend_asks(lend: fragment.proto.Lend, needs: Lent) -> Option<Ask> {
+    (if (!needs.in_lend(lend)) { .Some(Ask.Lend(needs)) } else { .None })
+}
+
+/// Why `decide` refused, as one refusal says it.
+@derive(Copy, Eq)
+pub struct Refusal {
+    /// The weakest role that may.
+    pub needs: fragment.proto.Role,
+    pub why: Why,
+    /// Anonymous and short of the role: signing in could help (401).
+    /// Otherwise the caller is signed and still short of it (403).
+    pub sign_in: bool,
+}
+
+/// What a refused caller lacks, most specific first.
+@derive(Copy, Eq)
+pub enum Why {
+    /// An agent acting for someone, short of what its cap allows (rule 3).
+    Capped,
+    /// They read it through their agent's membership, and acting needs a
+    /// standing of their own (rule 2).
+    ThroughAgent,
+    /// A `link` fragment, opened without its share link.
+    NoLink,
+    /// A `members` fragment, and they are not one.
+    MembersOnly,
+    /// Their role is below the one it needs.
+    Short,
+    /// Its repo is its members' alone, and they read it otherwise (rule 6).
+    RepoIsMembers,
+}
+
+/// How the caller is told.
+pub fn Refusal.message(move me: Refusal) -> str {
+    let needs = me.needs.as_str()
+    let why = match me.why {
+        .Capped => "this needs the $needs role: an agent acts with the lower of its asker's role and its own (or its owner's), at most editor",
+        .ThroughAgent => "you read this fragment through your agent's membership; acting here needs your own",
+        .NoLink => ("this fragment is shared by link: open it with its share link (?view=)"),
+        .MembersOnly => ("this fragment is for its members only"),
+        .Short => "this needs the $needs role",
+        .RepoIsMembers => ("a storage token reads the repo's whole history, so it is its members' alone: reading it through your agent's membership lends none"),
+    }
+    match me.sign_in {
+        true => "$why; sign in or sign the request",
+        false => why,
+    }
+}
+
+/// Whether the caller may do `facts.action`, with the role they act with
+/// or why not: the rules of the module doc, in their order.
+pub fn decide(facts: Facts) -> Verdict {
+    let Facts { visibility, standing, action } = facts
+    let needs = action.needs()
+    // rule 5's one exception: a connector's bound agent, as itself and a
+    // member there, uploads the files its replies there carry
+    let door_upload = action == Action.Upload && standing.connector && standing.door_agent && standing.cap.is_none() && standing.signed && standing.member.is_some()
+    if door_upload {
+        return Verdict.Allow(fragment.proto.Role.Editor)
+    }
+    // rule 8: an agent's dangerous ask for someone is its owner's to
+    // confirm, unheld: the asker's when they own it, else its owner's
+    // when the asker is in it too (what they cannot open, they never
+    // have an agent ask about)
+    match (action, standing.cap, standing.held) {
+        (.Dangerous(danger), .Some(cap), .None) => match (standing.member, cap.owner) {
+            (.Some(.Owner), _) => return Verdict.Ask(Ask.Confirm { danger, of: Whom.Asker }),
+            (.Some(_), .Some(.Owner)) => return Verdict.Ask(Ask.Confirm { danger, of: Whom.AgentsOwner }),
+            _ => {}
+        }
+        _ => {}
+    }
+    let purpose = match action {
+        .Read(_) | .Repo(_) => Purpose.Read,
+        .Act(_) | .Upload | .Dangerous(_) => Purpose.Act,
+    }
+    let role = match effective_role(visibility, standing, purpose) {
+        .Some(role) if role >= needs => role,
+        _ => return Verdict.Refuse(Refusal { needs, why: short(facts, purpose), sign_in: !standing.signed }),
+    }
+    let .Repo(_) = action else { return Verdict.Allow(role) }
+    // what a visibility floor, a share link or an agent of theirs that is a
+    // member gave the read above, the repo never does
+    let members = Standing { link: false, owns_member_agent: false, ..standing }
+    match effective_role(fragment.proto.Visibility.Members, members, Purpose.Read) {
+        .Some(repo) if repo >= needs => {
+            assert repo <= role // memberships alone lend no more than the read
+            Verdict.Allow(repo)
+        }
+        _ => Verdict.Refuse(Refusal { needs, why: Why.RepoIsMembers, sign_in: false }),
+    }
+}
+
+/// What a caller short of the role lacks, most specific first.
+priv fn short(facts: Facts, purpose: Purpose) -> Why {
+    let Facts { visibility, standing, action } = facts
+    if standing.cap.is_some() {
+        return Why.Capped
+    }
+    if standing.owns_member_agent && purpose == Purpose.Act {
+        return Why.ThroughAgent
+    }
+    match (action.needs(), visibility) {
+        (.Public, .Link) => Why.NoLink,
+        (.Public, .Members) => Why.MembersOnly,
+        _ => Why.Short,
+    }
+}
+
+/// Whether the caller reads or acts: an owner's view through their agent
+/// counts only for reading.
+@derive(Copy, Eq)
+priv enum Purpose {
+    Read,
+    Act,
+}
+
+/// The role a caller acts with, or `None` when they cannot see the fragment.
+/// An agent acting for them (`standing.cap`) acts with the lower of that
+/// and its cap, and of its hold: a hold limits what an agent does with its
+/// owner's access (decision 36; Paul, 2026-10-05), never its own
+/// memberships, so an agent held at viewer still answers in the chats it is
+/// a member of, recording its turns there.
+priv fn effective_role(visibility: fragment.proto.Visibility, standing: Standing, purpose: Purpose) -> Option<fragment.proto.Role> {
+    // a hold is set below its owner (registry.rs), never at the `public`
+    // floor: a held agent's floor is the floor anyone has
+    assert !(standing.held is .Some(h) && !(h > fragment.proto.Role.Public && h <= AGENT_ROLE_MAX)) // a hold is viewer or editor
+    let own = own_role(visibility, standing, purpose)
+    // `None` is below every role: nothing on either side is nothing
+    let role = match standing.cap {
+        .None => own,
+        .Some(cap) => std.num.min(own, cap_role(visibility, cap, standing.link)),
+    }
+    // rule 4: with its owner's access, and as itself where its person is a
+    // guest; never its own memberships elsewhere (its chats, its own agent
+    // fragment), where it answers and records its turns
+    let held = match (standing.cap, standing.beside_person) {
+        (.Some(_), _) | (.None, true) => standing.held,
+        (.None, false) => Option<fragment.proto.Role>.None,
+    }
+    let role = match held {
+        .Some(held) => role.map({ move r => std.num.min(r, held) }),
+        .None => role,
+    }
+    // rule 5: everyone but its owner, in person, is at most a viewer there
+    match standing.connector && !standing.owner_in_person {
+        true => role.map({ move r => std.num.min(r, fragment.proto.Role.Viewer) }),
+        false => role,
+    }
+}
+
+priv fn own_role(visibility: fragment.proto.Visibility, standing: Standing, purpose: Purpose) -> Option<fragment.proto.Role> {
+    if standing.member.is_some() {
+        return standing.member
+    }
+    let floor: Option<fragment.proto.Role> = match visibility {
+        .Members => .None,
+        .Link => (if standing.link { .Some(fragment.proto.Role.Viewer) } else { .None }),
+        .Public => .Some(if standing.link { fragment.proto.Role.Viewer } else { fragment.proto.Role.Public }),
+    }
+    if purpose == Purpose.Read && standing.owns_member_agent {
+        return std.num.max(floor, .Some(fragment.proto.Role.Viewer))
+    }
+    floor
+}
+
+/// The role a cap allows: the agent's own (its membership, or the floor
+/// anyone has) or its owner's membership, whichever is higher, and never
+/// above `AGENT_ROLE_MAX`.
+priv fn cap_role(visibility: fragment.proto.Visibility, cap: Cap, link: bool) -> Option<fragment.proto.Role> {
+    let agent = own_role(visibility, Standing { member: cap.agent, link, signed: true, ..Standing.default() }, Purpose.Act)
+    std.num.max(agent, cap.owner).map({ move r => std.num.min(r, AGENT_ROLE_MAX) })
+}
+
+/// The role an agent acting for someone holds in a fragment it lists for
+/// them, from the memberships alone (the asker's, its own, and its
+/// owner's); `None` leaves the fragment out. A call decides again, with
+/// the fragment's visibility.
+pub fn listed_role(asker: Option<fragment.proto.Role>, cap: Cap) -> Option<fragment.proto.Role> {
+    let standing = Standing { member: asker, signed: true, cap: .Some(cap), ..Standing.default() }
+    // every role is at least `public`: what it acts with at all lists it
+    match decide(Facts { visibility: fragment.proto.Visibility.Members, standing, action: Action.Act(fragment.proto.Role.Public) }) {
+        .Allow(role) => .Some(role),
+        // only what is dangerous asks, and listing is not
+        .Ask(_) | .Refuse(_) => .None,
+    }
+}
+
+/// The highest role an agent ever acts with: owning is never its. Sharing
+/// for its owner (`agent_shares`) is its owner's authority lent on the
+/// sharing routes alone, not a role it holds anywhere else.
+pub const AGENT_ROLE_MAX: fragment.proto.Role = fragment.proto.Role.Editor
+// an agent's role never reaches the role sharing needs: only the lent
+// authority shares, and only where `agent_shares` lends it
+priv const HOLDS_1: () = { assert AGENT_ROLE_MAX < fragment.proto.Role.Owner }
+
+/// What an agent's owner is told of it in a chat with other people, the
+/// one warning of sharing it (FIN-896): in the share sheet's card for it,
+/// and after the CLI's invite to a chat it is in. Whoever is in a chat can
+/// ask the agents in it, and in its owner's chat it does what they ask
+/// for its owner, as if they had asked (`mandate::told_as`). Decided
+/// 2026-10-24: only on a chat, and short; 2026-12-02: "one warning of the
+/// risks… then let it rip".
+pub fn asked_here(agent: str) -> str {
+    "Anyone here can ask $agent to do anything you can, and see what it finds."
+}
+
+/// Whether whoever a fragment's owner lets in can ask an agent of theirs:
+/// it is a chat, and one of the owner's agents is in it (a chat's own agent
+/// is its owner's). Where it is, inviting someone says so (`asked_here`);
+/// an app or a doc an agent of theirs is in never does, as no agent hears
+/// it.
+pub fn talks_to_owners_agent(kind: fragment.proto.FragmentKind, members: [fragment.proto.Member]) -> bool {
+    if kind != fragment.proto.FragmentKind.Chat {
+        return false
+    }
+    let .Some(owner) = seq.find(members, { m => m.role == fragment.proto.Role.Owner }) else { return false }
+    members.any({ m => m.kind == .Some(fragment.proto.IdentityKind.Agent) && m.owner == .Some(owner.principal.clone()) })
+}
+
+/// What a control request needs beyond a role (`reserved`).
+@derive(Copy, Eq)
+pub enum Reserved {
+    /// Sharing: adding, changing, or removing members (but not leaving),
+    /// invites, visibility, rotating links, and claiming an app address. The owner's, and their
+    /// own agent's acting for them (`agent_shares`; Paul, 2026-10-04).
+    Sharing,
+}
+
+/// What a control API request (`method`, and its path under
+/// `/api/f/<name>`) reserves, or `None` when a role alone decides it. A
+/// member leaving (`DELETE members/me`) reserves nothing, nor does what is
+/// dangerous (deleting, the cap): its fragment decides that (rule 8). The
+/// router asks this of its undecoded path; the fragment's handlers decide
+/// again on their own, so a path spelled otherwise (`%69nvites`) gains
+/// nothing.
+pub fn reserved(method: str, rest: [str]) -> Option<Reserved> {
+    if rest.is_empty() {
+        return .None
+    }
+    let sharing = match (method, rest[0], rest.len()) {
+        ("PUT", "address", 1) => true,
+        ("PUT", "members", 2) => true,
+        ("DELETE", "members", 2) => rest[1] != "me",
+        (_, "invites", _) => true,
+        ("PUT", "visibility", 1) => true,
+        ("POST", "rotate", 1) => true,
+        _ => false,
+    }
+    if sharing { .Some(Reserved.Sharing) } else { .None }
+}
+
+/// An agent on a reserved route, as who it is says: what the router knows
+/// of it from the registry, before any fragment is asked.
+@derive(Copy, Eq)
+pub struct Sharer {
+    /// It acts for its own owner (`for=<its owner>`): not as itself, and
+    /// not for anyone else.
+    pub for_owner: bool,
+    /// Its owner holds it below them (decision 36): the most it acts with.
+    pub held: Option<fragment.proto.Role>,
+}
+
+/// An agent as who it is says (`owner`, whom it names in `for`, its
+/// hold): it acts for its own owner when it names them. The router
+/// honors no other `for` (`may_act_for`).
+pub fn Sharer.of(owner: Option<str>, named: Option<str>, held: Option<fragment.proto.Role>) -> Sharer {
+    Sharer { for_owner: owner.is_some() && named == owner, held }
+}
+
+/// Why an agent's request on a reserved route carries no owner's
+/// authority (403).
+@derive(Copy, Eq)
+pub enum ShareRefusal {
+    /// It acts as itself, or for someone other than its owner.
+    NotForOwner,
+    /// Its owner holds it below them, and sharing is above every hold.
+    Held,
+    /// Its owner does not own the fragment: their own role there caps it,
+    /// and only an owner shares.
+    NotOwner,
+}
+
+pub fn ShareRefusal.message(move me: ShareRefusal) -> str {
+    match me {
+        .NotForOwner => "an agent shares only acting for its own owner (`for=<its owner>`), never as itself or for anyone else",
+        .Held => "an agent its owner holds below them shares nothing",
+        .NotOwner => "an agent shares only what its owner owns",
+    }
+}
+
+/// The half of `agent_shares` that who the agent is decides (the router
+/// asks it): whether its request on a reserved route may go on to the
+/// fragment, which decides the rest from its owner's share there.
+pub fn agent_may_ask(reserved: Reserved, sharer: Sharer) fails { ShareRefusal } {
+    match reserved {
+        .Sharing => {
+            if !sharer.for_owner {
+                fail ShareRefusal.NotForOwner
+            }
+            match sharer.held {
+                // a hold is at most `AGENT_ROLE_MAX`, below the owner's role
+                // sharing needs: a held agent shares nothing above its hold
+                .Some(held) if held < fragment.proto.Role.Owner => fail ShareRefusal.Held,
+                .Some(_) | .None => {},
+            }
+        }
+    }
+}
+
+/// Whether an agent shares a fragment with its owner's authority (Paul,
+/// 2026-10-04: "your agent can share on your behalf"), and the role it
+/// shares with: `owner`, when it acts for its own owner, its owner holds it
+/// at nothing below them, and its owner (whose membership is `owner`) owns
+/// the fragment. The role rules still apply to what it does
+/// (`refuse_set_role`, `refuse_remove`): it never makes anyone owner.
+/// Anywhere else its owner's own role caps it, as `decide` has it.
+pub fn agent_shares(sharer: Sharer, owner: Option<fragment.proto.Role>) -> fragment.proto.Role fails { ShareRefusal } {
+    agent_may_ask(Reserved.Sharing, sharer)?
+    if owner != .Some(fragment.proto.Role.Owner) {
+        fail ShareRefusal.NotOwner
+    }
+    fragment.proto.Role.Owner
+}
+
+/// Why a request may not name `for` whom it names (403).
+@derive(Copy, Eq)
+pub enum ForRefusal {
+    /// A person, or an agent with no owner: it acts as itself.
+    NotAnAgent,
+    /// An agent naming someone other than its own owner.
+    NotItsOwner,
+}
+
+pub fn ForRefusal.message(move me: ForRefusal) -> str {
+    match me {
+        .NotAnAgent => "only an agent acts for someone (`for`); a person acts as themselves",
+        .NotItsOwner => "an agent acts only for its own owner (`for=<its owner>`)",
+    }
+}
+
+/// Whom a request signed by an identity of `kind`, owned by `owner`, may
+/// name in `for`: an agent its own owner, and no one else. An app is told
+/// the named identity as `call.principal` and keys "who did it" on it
+/// (cli/GUIDE.md, "Who did it"). An agent's computer names its owner to
+/// say a call is their work; its egress honors that only while no one
+/// else's turn is open, and names them itself where a route takes `for`
+/// (`mandate::signs`). Anyone else's ask is their mandate's.
+pub fn may_act_for(kind: fragment.proto.IdentityKind, owner: Option<str>, named: str) fails { ForRefusal } {
+    match (kind, owner) {
+        (.Agent, .Some(owner)) if owner == named => {},
+        (.Agent, .Some(_)) => fail ForRefusal.NotItsOwner,
+        _ => fail ForRefusal.NotAnAgent,
+    }
+}
+
+/// Whether a request an agent signs `for` its own owner is the agent's own
+/// on a fragment (rule 3, where its owner is not in), from their two
+/// memberships there: where its owner holds none and the agent holds one,
+/// that membership is all the request brings, so it acts as itself, under
+/// its own name. Its owner's other standing there (reading through it, a
+/// share link, a visibility floor) is not the agent's to act with. An
+/// agent owning a fragment never does: owning is never an agent's
+/// (`AGENT_ROLE_MAX`), so that stays its owner's request.
+pub fn acts_as_itself(owner: Option<fragment.proto.Role>, agent: Option<fragment.proto.Role>) -> bool {
+    owner.is_none() && (agent is .Some(role) && role <= AGENT_ROLE_MAX)
+}
+
+/// Whether `who` is `owner`: the one owner test (FIN-1277), of a fragment,
+/// an agent or a computer. A principal is spelled as an identity's npub or
+/// as the 64 hex of the key it was made with (`npub`), so each is compared
+/// as `npub::display` writes it. It says whose a thing is; the role anyone
+/// acts with is `decide`'s.
+pub fn owner_is(who: str, owner: str) -> bool {
+    fragment.core.npub.display(who) == fragment.core.npub.display(owner)
+}
+
+/// The question a record answers, as its body names it (docs/api.md,
+/// "Questions and answers"): `answers`, the question's own record in the
+/// same fragment. A question is a record whose body names whom it `asks`.
+@derive(Eq)
+pub struct Answers {
+    pub channel: str,
+    pub seq: i64,
+}
+
+/// `body`'s question, if it answers one: its `answers` names a `seq`. An
+/// `answers` naming none (a quiz's own answers) is its app's own field.
+/// What is wrong with one that names a `seq` but is not `{channel, seq}`.
+pub fn answers(body: std.json.Value) -> Option<Result<Answers, base.Oops>> {
+    let named = js.at(body, "answers")
+    if named.get_view("seq").is_none() {
+        return .None
+    }
+    .Some(try question(named))
+}
+
+priv fn question(named: std.json.Value) -> Answers fails { base.Oops } {
+    let channel = js.at(named, "channel").as_str() ?? ""
+    if !fragment.proto.valid_channel_name(channel) {
+        fail base.oops("names the question's channel")
+    }
+    let seq = js.at(named, "seq").as_i64() ?? 0
+    if seq < 1 {
+        fail base.oops("names the question's seq, an integer from 1")
+    }
+    if js.members(named).len() != 2 {
+        fail base.oops("is {channel, seq} alone")
+    }
+    Answers { channel, seq }
+}
+
+/// A question is answered only by whom it asks (FIN-615): `asks` is whom
+/// the record an answer names asks (`None`: no such record, one its poster
+/// may not read, or one asking no one). An answer is an action, and its
+/// asker (`acts_for`, an agent's `for`, else the poster) and its writer
+/// are both that identity: its own post, written as itself
+/// (`Author::Person` or `Author::Agent`). Never anyone else, an agent for
+/// whom it asks (an agent never answers its own card), an agent asked a
+/// question answering it for someone, app code, the platform or a door.
+pub fn may_answer(asks: Option<str>, poster: str, author: fragment.proto.Author, acts_for: Option<str>) -> bool {
+    let asker = acts_for.clone() ?? poster.clone()
+    (author is .Person | .Agent) && owner_is(asker, poster) && (asks is .Some(asks) && owner_is(asks, poster))
+}
+
+/// Whether a request of `standing` may start a fragment's `woke` trigger
+/// (cell/src/jobs.rs `woke_chance`, FIN-372): it is signed, by someone the
+/// fragment would answer at its floor for reading (`public`), so a
+/// stranger to a members-only or link fragment starts no run its owner
+/// pays for (FIN-660). The share link never counts: the wake is offered
+/// before the site reads its link (cell/src/jobs.rs `woke_run` reads the
+/// standing without it). This is the fragment's floor, not each route's
+/// decision: a route that needs more (`status` needs a viewer) can still
+/// refuse a signed visitor to a public fragment whose request woke it.
+pub fn wakes(visibility: fragment.proto.Visibility, standing: Standing) -> bool {
+    let standing = Standing { link: false, ..standing }
+    standing.signed && (decide(Facts { visibility, standing, action: Action.Read(fragment.proto.Role.Public) }) is .Allow(_))
+}
+
+/// How far a deployment lets its fragments be shared (`FRAGMENT_SHARING`;
+/// FIN-1254, gap 6). A private home is a whole cell run for one owner and
+/// the people they invite, and it makes nothing public (Paul, 2026-12-11:
+/// "Public apps shouldn't be on the home they should be on finite.place").
+/// The one rule for it: a fragment is served with `served`'s visibility,
+/// which every decision, page and answer reads, and its owner sets only
+/// what `allows`, at its making and after.
+@derive(Copy, Eq, Default)
+pub enum Shareable {
+    /// As each owner sets it: members, link or public (unset).
+    @std.Default(default)
+    AsSet,
+    /// Nothing beyond its members (`members`): a fragment set to link or
+    /// public before is served as members only, and setting either is
+    /// refused. What its owner set is kept, not rewritten: unset again,
+    /// each is served as its owner last set it.
+    MembersOnly,
+}
+
+/// `FRAGMENT_SHARING`'s value, trimmed: unset or blank shares as each
+/// owner sets it, `members` nothing beyond members; anything else is a
+/// broken deploy.
+pub fn Shareable.parse(var: Option<str>) -> Shareable fails { base.Oops } {
+    match base.trimmed(var.clone() ?? "") {
+        "" => Shareable.AsSet,
+        "members" => Shareable.MembersOnly,
+        other => fail base.oops("FRAGMENT_SHARING is members or unset, not ${base.quoted(other)}"),
+    }
+}
+
+/// Its `FRAGMENT_SHARING` value, as a fleet writes it (`parse` reads
+/// it back): none where each owner sets it.
+pub fn Shareable.var(move me: Shareable) -> Option<str> {
+    match me {
+        .AsSet => .None,
+        .MembersOnly => .Some("members"),
+    }
+}
+
+/// The visibility a fragment its owner set to `set` is served with here.
+pub fn Shareable.served(move me: Shareable, set: fragment.proto.Visibility) -> fragment.proto.Visibility {
+    let served = match me {
+        .AsSet => set,
+        .MembersOnly => fragment.proto.Visibility.Members,
+    }
+    assert me.allows(served) // a deployment serves only what it allows
+    served
+}
+
+/// Whether its owner may set a fragment to `v` here, or make one with it.
+pub fn Shareable.allows(move me: Shareable, v: fragment.proto.Visibility) -> bool {
+    match me {
+        .AsSet => true,
+        .MembersOnly => v == fragment.proto.Visibility.Members,
+    }
+}
+
+/// Why a membership change is refused, or `None` when it is allowed. Only
+/// the owner manages members (their own agent sharing for them acts with
+/// their role: `agent_shares`); the owner's own row is never changed here
+/// (there is no owner transfer yet); `public` is a floor, not a grant.
+pub fn refuse_set_role(actor: Option<fragment.proto.Role>, target_current: Option<fragment.proto.Role>, new_role: fragment.proto.Role) -> Option<str> {
+    if actor != .Some(fragment.proto.Role.Owner) {
+        return .Some("only the owner manages members")
+    }
+    if target_current == .Some(fragment.proto.Role.Owner) {
+        return .Some("the owner's role cannot be changed")
+    }
+    match new_role {
+        .Viewer | .Editor => .None,
+        .Owner => .Some("a fragment has one owner; ownership transfer is not supported"),
+        .Public => .Some("`public` is what everyone gets on a public fragment; it cannot be granted"),
+    }
+}
+
+/// Why removing `target` is refused, or `None`. The owner removes anyone
+/// but themselves; any other member may leave.
+pub fn refuse_remove(actor: Option<fragment.proto.Role>, actor_is_target: bool, target_current: Option<fragment.proto.Role>) -> Option<str> {
+    match target_current {
+        .None => .Some("not a member"),
+        .Some(.Owner) => .Some("the owner cannot be removed"),
+        .Some(_) if actor_is_target || actor == .Some(fragment.proto.Role.Owner) => .None,
+        .Some(_) => .Some("only the owner removes other members"),
+    }
+}
+
+/// The agents an owner's access view names on one of their fragments
+/// (docs/cloudflare-v1.md, decision 64: a person's agents in with them are
+/// never named to the owner). Its members read (`entity`: the agents in
+/// with a person there), its listed agents less those; its members unread
+/// (past the view's bound, or not answering) while someone else may be in
+/// it (`others`), none, since one of theirs may be among them; with no one
+/// else in it, its listed agents, the owner's own.
+pub fn access_agents(move listed: Vec<str>, entity: Option<[str]>, others: bool) -> Vec<str> {
+    match (entity, others) {
+        (.Some(entity), _) => listed.filter({ a => !seq.has(entity, a) }),
+        (.None, true) => [],
+        (.None, false) => listed,
+    }
+}
+
+/// Whether someone is one of the deployment's operators (decision 59;
+/// `FRAGMENT_OPERATORS`, keys): an identity it lists (one of its keys is
+/// the identity's own), or anyone who has proven a key it lists. A signed
+/// request proves its own key; a platform session proves its person, and
+/// with them each live key they hold. The one operator test (FIN-615):
+/// each caller passes what it holds; how a request must be proven (a wipe
+/// takes a signed one alone) is the caller's.
+pub fn operator(listed: [str], identity: Option<str>, proven: Vec<str>) -> bool {
+    (identity is .Some(id) && listed.any({ l => fragment.core.npub.identity_of(l) == id })) || proven.any({ k => listed.any({ l => l == k }) })
+}
+
+/// Whether a person is the owner of the private home this cell is
+/// (`places::HomeOf`; FIN-1266): the one its config names by their email
+/// (`owner`), as their account here says it (`email`), letters' case
+/// aside. The home's key for its other place acts as its owner there, so
+/// it is theirs alone: no one else the home lets in reads it, mints a
+/// frame with it, or pairs it. A cell that is no home (`owner` none)
+/// has no owner. The one home-owner test.
+pub fn home_owner(owner: Option<str>, email: Option<str>) -> bool {
+    (owner is .Some(o) && email is .Some(e) && !o.is_empty() && std.text.eq_ignore_ascii_case(o, e))
+}
+
+/// Whether a person's place in an org (`of`, `admin`: their row there) is
+/// an admin's of `org`, when one is named: who offers its seats and
+/// admins' places, sees it, and pays for it (docs/billing.md). The one
+/// billing-admin test (FIN-615).
+pub fn org_admin(admin: bool, of: str, org: Option<str>) -> bool {
+    admin && !(org is .Some(o) && !(o == of))
+}
+
+/// Whether a person's ledger makes them a guest (decision 49: they make
+/// no fragment, and are offered a seat): it gives them no plan of its own
+/// (`guest`, a new person's on a deployment whose plan is guest), or their
+/// seat is canceled: it ended, or its org stopped paying, the plan it left
+/// kept (decision 53). What is theirs stays, and takes writes. A
+/// deployment's plan for everyone (dev, the e2e) is a seat to them. The
+/// one guest test (FIN-615): the ledger's, as it decides a new fragment,
+/// and the seat page's for someone who holds no seat (`GET /api/seat`).
+pub fn guest(plan: fragment.proto.ledger.Plan, seat: fragment.proto.ledger.SeatState) -> bool {
+    plan == fragment.proto.ledger.Plan.Guest || seat == fragment.proto.ledger.SeatState.Canceled
+}
+
+/// Whose hand a use of a person's things is in (`may_use`).
+@derive(Copy, Eq)
+pub enum Hand {
+    /// One of their apps, as it stands now.
+    App(App),
+    /// Their agent, for the one provider a use takes, as its fragment
+    /// answers at this use (`computer/grants`).
+    Agent(Agent),
+}
+
+/// An agent as `may_use` reads it, for one provider.
+@derive(Copy, Eq)
+pub struct Agent {
+    /// What someone else's open ask lends of its owner's there, its
+    /// place's word (runs_on.rs `lent_now`); `None`, its owner's own ask or no one's:
+    /// all they granted it.
+    pub lend: Option<fragment.proto.Lend>,
+    /// What the provider takes of theirs: their credit (an operator key)
+    /// or their accounts and keys (a connection, their own key, a Vault's).
+    pub takes: Lent,
+    /// Its owner narrowed it to providers other than this one
+    /// (`Grants::may_use`).
+    pub narrowed: bool,
+}
+
+/// An app as `may_use` reads it: its own metas, read once by its caller.
+@derive(Copy, Eq)
+pub struct App {
+    /// Its owner is a person: an org's app has no Vault, and is lent nothing.
+    pub person_owned: bool,
+    /// What opens it.
+    pub visibility: fragment.proto.Visibility,
+    /// It was a connector that runs other code now (`MetaKey::Unmade`):
+    /// what was lent it then is not the new code's to use.
+    pub unmade: bool,
+}
+
+/// What a use takes of the owner's.
+@derive(Copy, Eq)
+pub enum What {
+    /// What they lent it (an app: a Vault key bound to its life, a call
+    /// grant) or granted it (an agent: its `takes`).
+    Lent,
+    /// Their reach, lent to nothing: their other apps, read as them
+    /// (`job.read`). Asked only of it, since only it needs to know:
+    Reach {
+        /// the run is theirs in person (not their agent's, nor a trigger's);
+        in_person: bool,
+        /// and the app theirs alone: no one else in it (`Sharing::only_you`),
+        /// its code never written at anyone else's ask (`MetaKey::OthersWrote`).
+        alone: bool,
+    },
+}
+
+/// Why `may_use` refused: each its own words, the same on every path.
+@derive(Copy, Eq)
+pub enum NotUsable {
+    /// Its owner is no person.
+    NoPerson,
+    /// Its link or public opens it.
+    Linked,
+    /// It was a connector that runs other code now.
+    Unmade,
+    /// Their reach, while it is not theirs alone or the run not theirs.
+    NotAlone,
+    /// Someone else's ask, where its place does not lend this of theirs:
+    /// asked of them on a card (`owner_ask::lend_card(Ask::Lend(..))`).
+    Unlent(Lent),
+    /// Their agent, narrowed to providers other than this one.
+    Narrowed,
+}
+
+pub fn NotUsable.message(move me: NotUsable) -> str {
+    match me {
+        .NoPerson => "this app's owner is no person, so it is lent nothing",
+        .Linked => "its owner lends nothing to an app shared by link or public: make it members only first",
+        .Unmade => "this app was a connector that runs other code now, so it is lent nothing of its owner's",
+        .NotAlone => "This app can read your other apps only while it's yours alone.",
+        .Unlent(.Spend) => "its owner hasn't lent it their credit for someone else's ask here",
+        .Unlent(.Accounts) => "its owner hasn't lent it their accounts and keys for someone else's ask here",
+        .Narrowed => "its owner narrowed what it may use",
+    }
+}
+
+/// Whether `what` of a person's goes through `hand` (the module's "What
+/// may be used of a person's"). Pure: its caller reads each fact from
+/// its one home (the app's metas, the run), and asks again as it sends.
+pub fn may_use(hand: Hand, what: What) fails { NotUsable } {
+    let app = match hand {
+        .App(app) => app,
+        // their agent acts as itself: it never reads as them
+        .Agent(_) if (what is .Reach { .. }) => fail NotUsable.NotAlone,
+        .Agent(agent) => {
+            if (lend_asks((agent.lend ?? fragment.proto.Lend.OWNER), agent.takes)).is_some() {
+                fail NotUsable.Unlent(agent.takes)
+            }
+            return if agent.narrowed { fail NotUsable.Narrowed } else {  }
+        }
+    }
+    if !app.person_owned {
+        fail NotUsable.NoPerson
+    }
+    if app.unmade {
+        fail NotUsable.Unmade
+    }
+    if app.visibility != fragment.proto.Visibility.Members {
+        fail NotUsable.Linked
+    }
+    match what {
+        .Lent | .Reach { in_person: true, alone: true } => {},
+        .Reach { .. } => fail NotUsable.NotAlone,
+    }
+}
+

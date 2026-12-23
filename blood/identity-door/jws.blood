@@ -1,0 +1,239 @@
+/// An id_token's signature (a compact JWS, RFC 7515), checked by a key of
+/// the provider's JWKS (RFC 7517) with `fragment.crypto`, by ring's rules:
+/// RSASSA-PKCS1-v1_5 SHA-256 (RS256, keys of 2048 to 4096 bits) and ECDSA
+/// P-256 SHA-256 (ES256), nothing else. No signature arithmetic is the
+/// door's own.
+///
+/// The key is chosen by the token's `kid`, among the JWKS's keys of the
+/// algorithm's type; a token naming no `kid` takes the one such key, or
+/// none when there are several. A key the token carries (`jwk`, `jku`,
+/// `x5u`, `x5c`) is never read. A header with `crit` is refused (no
+/// extension is understood), and so is an access token (`typ: at+jwt`).
+namespace fragment.identity_door.jws
+
+/// The most keys of a JWKS read (a provider publishes two or three).
+pub const JWKS_KEYS_MAX: u64 = 64
+/// RSA moduli taken, in bits.
+priv const RSA_BITS_MIN: u64 = 2048
+priv const RSA_BITS_MAX: u64 = 4096
+
+/// A public key the provider publishes for signatures.
+@derive(Eq)
+priv enum Key {
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    /// An uncompressed P-256 point: 0x04, x, y.
+    P256 { point: Vec<u8> },
+}
+
+@derive(Eq)
+priv struct Jwk {
+    priv kid: Option<str>,
+    /// The algorithm it names, if any (a key for RS256 alone, say).
+    priv alg: Option<str>,
+    priv key: Key,
+}
+
+/// The provider's keys, as many as the door can use: RSA and P-256 keys
+/// for signatures; any other (`oct`, other curves, `use: enc`) is skipped.
+@derive(Default, Eq)
+pub struct Jwks {
+    priv keys: Vec<Jwk>,
+}
+
+priv fn b64(s: str) -> Option<Vec<u8>> {
+    (try base64.decode_url(s)).ok()
+}
+
+/// A member's text, if it is one.
+priv fn text(k: std.json.Value, name: str) -> Option<str> {
+    js.at(k, name).as_str()
+}
+
+/// A member's bytes, if it is base64url text.
+priv fn member(k: std.json.Value, name: str) -> Option<Vec<u8>> {
+    b64(text(k, name)?)
+}
+
+/// A JWKS document (`{"keys": [...]}`), or why it is none.
+pub fn Jwks.parse(bytes: [u8]) -> Jwks fails { base.Oops } {
+    let doc = js.parse_bytes(bytes) catch { e => fail base.oops("its JWKS is not JSON: ${js.says(e)}") }
+    let .Some(listed) = js.array(js.at(doc, "keys")) else {
+        fail base.oops("its JWKS has no keys list")
+    }
+    if listed.len() > JWKS_KEYS_MAX {
+        fail base.oops("its JWKS holds more than $JWKS_KEYS_MAX keys")
+    }
+    let keys: Vec<Jwk> = []
+    for k in listed {
+        if text(k, "use") is .Some(u) && u != "sig" {
+            continue
+        }
+        let .Some(key) = key_of(k)? else { continue }
+        keys.push(Jwk { kid: text(k, "kid"), alg: text(k, "alg"), key })
+    }
+    Jwks { keys }
+}
+
+/// One published key: none for a kind the door cannot use.
+priv fn key_of(k: std.json.Value) -> Option<Key> fails { base.Oops } {
+    let kty = text(k, "kty") ?? ""
+    if kty == "RSA" {
+        let (.Some(n), .Some(e)) = (member(k, "n"), member(k, "e")) else { fail base.oops("an RSA key of its JWKS has no n or e") }
+        return .Some(Key.Rsa { n: seq.skip_while(n, { b => b == 0 }), e })
+    }
+    if kty == "EC" && text(k, "crv") == .Some("P-256") {
+        let (.Some(x), .Some(y)) = (member(k, "x"), member(k, "y")) else { fail base.oops("a P-256 key of its JWKS has no 32-byte x and y") }
+        if x.len() != 32 || y.len() != 32 {
+            fail base.oops("a P-256 key of its JWKS has no 32-byte x and y")
+        }
+        let point: Vec<u8> = [4u8]
+        point.push_bytes(x)
+        point.push_bytes(y)
+        return .Some(Key.P256 { point })
+    }
+    .None
+}
+
+/// Whether a key of this `kid` is published.
+pub fn Jwks.holds(me: Jwks, kid: str) -> bool {
+    me.keys.any({ k => k.is_named(kid) })
+}
+
+priv fn Jwk.is_named(me: Jwk, kid: str) -> bool {
+    me.kid is .Some(k) && k == kid
+}
+
+/// Whether a token signed `alg` may be checked with it: its type, and the
+/// algorithm it names, if any.
+priv fn Jwk.fits(me: Jwk, alg: fragment.identity_door.oidc.Alg) -> bool {
+    let kind = match me.key {
+        .Rsa { .. } => alg == fragment.identity_door.oidc.Alg.Rs256,
+        .P256 { .. } => alg == fragment.identity_door.oidc.Alg.Es256,
+    }
+    let named = match me.alg {
+        .Some(a) => a == alg.name(),
+        .None => true,
+    }
+    kind && named
+}
+
+/// The key a token signed `alg` by `kid` is checked with.
+priv fn Jwks.key_for(me: Jwks, alg: fragment.identity_door.oidc.Alg, kid: Option<str>) -> Key fails { fragment.identity_door.oidc.IdTokenError } {
+    let fitting = me.keys.filter({ k => k.fits(alg) })
+    match kid {
+        .Some(kid) => {
+            let i = fitting.find_index({ k => k.is_named(kid) }) ?? fail fragment.identity_door.oidc.IdTokenError.UnknownKey(.Some(kid.clone()))
+            fitting[i].key.clone()
+        }
+        .None => {
+            if fitting.len() != 1 {
+                fail fragment.identity_door.oidc.IdTokenError.UnknownKey(.None)
+            }
+            fitting[0].key.clone()
+        }
+    }
+}
+
+/// A token's header, as much as is read.
+@derive(Eq)
+pub struct Header {
+    pub alg: fragment.identity_door.oidc.Alg,
+    pub kid: Option<str>,
+}
+
+/// The parts of a compact JWS: header, payload, signature, each base64url.
+priv fn parts(token: str) -> (str, str, str) fails { fragment.identity_door.oidc.IdTokenError } {
+    if token.len() > fragment.identity_door.oidc.ID_TOKEN_MAX_BYTES {
+        fail fragment.identity_door.oidc.IdTokenError.TooLarge
+    }
+    let it = token.split(".")
+    if it.len() != 3 || it[0].is_empty() || it[1].is_empty() {
+        fail fragment.identity_door.oidc.malformed("it is not three base64url parts")
+    }
+    (it[0].clone(), it[1].clone(), it[2].clone())
+}
+
+/// A part's JSON object, its members in order of name.
+priv fn object(part: str, what: str) -> std.json.Value fails { fragment.identity_door.oidc.IdTokenError } {
+    let bytes = b64(part) ?? fail fragment.identity_door.oidc.malformed("its $what is not base64url")
+    let read = js.parse_bytes(bytes) catch { _ => fail fragment.identity_door.oidc.malformed("its $what is not a JSON object") }
+    if !read.is_object() {
+        fail fragment.identity_door.oidc.malformed("its $what is not a JSON object")
+    }
+    read
+}
+
+/// A token's header, checked: an algorithm the rules and the provider
+/// allow (`algs`), no `crit`, not an access token.
+pub fn header_of(token: str, algs: [fragment.identity_door.oidc.Alg]) -> Header fails { fragment.identity_door.oidc.IdTokenError } {
+    let (h, _, _) = parts(token)?
+    let header = object(h, "header")?
+    let named = text(header, "alg") ?? fail fragment.identity_door.oidc.malformed("its header names no alg")
+    let alg = fragment.identity_door.oidc.Alg.parse(named).filter({ a => seq.has(algs, a) }) ?? fail fragment.identity_door.oidc.IdTokenError.Alg(fragment.identity_door.oidc.cut(named))
+    if header.get_view("crit").is_some() {
+        fail fragment.identity_door.oidc.IdTokenError.Critical
+    }
+    if text(header, "typ") is .Some(t) && (std.text.eq_ignore_ascii_case(t, "at+jwt") || std.text.eq_ignore_ascii_case(t, "application/at+jwt")) {
+        fail fragment.identity_door.oidc.malformed("it is an access token (typ at+jwt)")
+    }
+    let kid: Option<str> = .None
+    if header.get_view("kid").is_some() {
+        kid = .Some(text(header, "kid") ?? fail fragment.identity_door.oidc.malformed("its kid is not a string"))
+    }
+    Header { alg, kid }
+}
+
+/// The token's claims, once its signature verified by a key of `jwks`
+/// under its header's algorithm (`header_of`'s checks first).
+pub fn verify(token: str, jwks: Jwks, algs: [fragment.identity_door.oidc.Alg]) -> (fragment.identity_door.oidc.Alg, std.json.Value) fails { fragment.identity_door.oidc.IdTokenError } {
+    let header = header_of(token, algs)?
+    let (h, p, s) = parts(token)?
+    let signature = b64(s) ?? fail fragment.identity_door.oidc.malformed("its signature is not base64url")
+    let whole = std.bytes.of_str(token)
+    let signed = whole[..h.len() + 1 + p.len()]
+    let checked = match jwks.key_for(header.alg, header.kid)? {
+        .Rsa { n, e } => {
+            let bits = n.len() * 8
+            if !(bits >= RSA_BITS_MIN && bits <= RSA_BITS_MAX) {
+                fail fragment.identity_door.oidc.IdTokenError.Unchecked("its RSA key is $bits bits, not $RSA_BITS_MIN to $RSA_BITS_MAX")
+            }
+            (try fragment.crypto.rsa_pkcs1_sha256_verify(n, e, signed, signature)).is_ok()
+        }
+        .P256 { point } => p256_verified(point, signed, signature),
+    }
+    if !checked {
+        fail fragment.identity_door.oidc.IdTokenError.Signature
+    }
+    (header.alg, object(p, "payload")?)
+}
+
+/// An ES256 signature (its two numbers, 32 bytes each) by an uncompressed
+/// point.
+priv fn p256_verified(point: [u8], signed: [u8], signature: [u8]) -> bool {
+    let .Ok(key) = (try fragment.crypto.VerifyingKey.from_sec1_bytes(point)) else { return false }
+    let .Ok(sig) = (try fragment.crypto.Signature.from_slice(signature)) else { return false }
+    (try key.verify(signed, sig)).is_ok()
+}
+
+/// `names`' values in a JSON object, as the rules read them.
+pub fn fields_of(o: std.json.Value, names: [str]) -> Vec<fragment.identity_door.oidc.Field> {
+    seq.map(names, { n => field_of(js.at(o, n)) })
+}
+
+priv fn field_of(v: std.json.Value) -> fragment.identity_door.oidc.Field {
+    match v {
+        .Null => fragment.identity_door.oidc.Field.Absent,
+        .Str { value } => fragment.identity_door.oidc.Field.Str(value.clone()),
+        .Number { value } => fragment.identity_door.oidc.Field.Num(v.as_f64() ?? std.f64.NAN),
+        .Bool { value } => fragment.identity_door.oidc.Field.Bool(value),
+        .List { .. } => {
+            let texts = seq.filter_map(js.items(v), { x => x.as_str() })
+            if texts.len() != js.items(v).len() {
+                return fragment.identity_door.oidc.Field.Other
+            }
+            fragment.identity_door.oidc.Field.List(texts)
+        }
+        .Object { .. } => fragment.identity_door.oidc.Field.Other,
+    }
+}
+

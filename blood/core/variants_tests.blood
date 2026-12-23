@@ -1,0 +1,17 @@
+namespace fragment.core.connection_accounts
+
+/// Enums whose variants hold a value, stored and sent as serde writes them.
+test "a variant that holds a value is written as serde writes one" {
+    for (x, text) in [(Lasting.Provider, "\"provider\""), (Lasting.Account("a\"b"), "{\"account\":\"a\\\"b\"}"), (Lasting.Nothing, "\"nothing\"")] {
+        assert shape.text(x) == text
+        assert shape.decode<Lasting>(text)? == x
+    }
+    assert shape.text(Intent.Reconnect("acc_1")) == "{\"reconnect\":\"acc_1\"}"
+    assert shape.decode<Intent>("{\"reconnect\":\"acc_1\"}")? == Intent.Reconnect("acc_1")
+    assert shape.decode<Intent>("\"add\"")? == Intent.Add
+    for wrong in ["{\"reconnect\":{\"0\":\"acc_1\"}}", "\"reconnect\"", "{\"add\":1}", "\"other\"", "{}"] {
+        assert (try shape.decode<Intent>(wrong)) is .Err(_)
+    }
+    assert shape.text(fragment.core.held_connections.ImportOf.Reauthorize("x")) == "{\"reauthorize\":\"x\"}"
+    assert shape.text(fragment.core.price.book.PriceError.NoPrice) == "\"no_price\""
+}

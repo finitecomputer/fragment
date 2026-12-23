@@ -1,0 +1,722 @@
+/// The Registry's object (registry/object.rs): its part of seats.rs, moved
+/// as it was, so the object can build into a Wasm module of its own
+/// (FIN-983, decision 72).
+namespace fragment.cell.registry.object.seats
+
+/// Why a subscription's cancel is queued (`stripe_cancels.why`): each has
+/// its own after-word in `run_cancels`.
+/// No paid seat is left of its org.
+pub const WHY_NO_SEAT: str = "no paid seat is left"
+
+/// Its payer was wiped and the org goes on without them (a payer's own
+/// going is refused while it lives: offers.rs `depart`): once it lands,
+/// the org forgets their customer (`forget_payer`).
+pub const WHY_PAYER_WIPED: str = "its payer was wiped"
+
+/// Its org ended (with a wipe, or a move of its last person).
+pub const WHY_ENDED: str = "its org ended"
+
+/// A paid Checkout whose buyer could not take its seat.
+pub const WHY_STRAY: str = "a paid Checkout whose buyer could not take its seat"
+
+/// It names an org the registry has no row of: canceled after a grace,
+/// unless an org took it meanwhile (billing.rs `CancelOrphan`).
+pub const WHY_ORPHAN: str = "it names an org that is not there"
+
+@derive(std.Json, shape.Serde)
+priv struct QuantityRow {
+    priv org: str,
+    priv since: i64,
+    priv tries: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct CancelRow {
+    priv subscription: str,
+    priv org: str,
+    priv why: str,
+    priv since: i64,
+    priv tries: i64,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct OrgSub {
+    pub subscription: Option<str>,
+    pub status: Option<str>,
+    priv items: Option<str>,
+    priv customer: Option<str>,
+    priv period_end: Option<i64>,
+    priv trial_end: Option<i64>,
+    pub cancel_at_end: i64,
+}
+
+/// The org `by` admins, and their row.
+priv fn fragment.cell.registry.object.RegistryCell.admin_of(me: fragment.cell.registry.object.RegistryCell, by: fragment.cell.registry.calls.By) -> (fragment.proto.Identity, fragment.cell.registry.object.orgs.MemberRow) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.person_by(by)?
+    let m = (me.member_of(who.id)?.filter({ m => m.admins(.None) }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only an org's admins change its seats and admins").because(fragment.proto.Reason.NotAdmin))
+    (who, m)
+}
+
+/// One of `org`'s rows, by its id: another org's is none.
+priv fn fragment.cell.registry.object.RegistryCell.member_in(me: fragment.cell.registry.object.RegistryCell, org: str, id: str) -> fragment.cell.registry.object.orgs.MemberRow needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let m = me.member(id)?
+    if m.org != org {
+        fail fragment.cell.registry.object.orgs.not_found("no seat $id").because(fragment.proto.Reason.Gone)
+    }
+    m
+}
+
+/// An org's billing columns; `None`: no such org (one that ended).
+pub fn fragment.cell.registry.object.RegistryCell.org_sub(me: fragment.cell.registry.object.RegistryCell, org: str) -> Option<OrgSub> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.row<OrgSub>("SELECT subscription, status, items, customer, period_end, trial_end, cancel_at_end FROM orgs WHERE id = ?", [org.bound()])?
+}
+
+/// An org that pays, by card or by invoice: its seats and admins may
+/// change, and it offers them. One that never paid, or lapsed, buys
+/// again first; a comped org's seats are its operators'.
+priv fn fragment.cell.registry.object.RegistryCell.paying(me: fragment.cell.registry.object.RegistryCell, org: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !me.pays_now(org)? {
+        fail fragment.cell.error.CellError.invalid("your org pays for no seats now: buy one first (Checkout), then offer the rest").because(fragment.proto.Reason.OrgNotPaying)
+    }
+
+}
+
+/// Whether `org` pays now, by card (`org_pays`) or by invoice: its
+/// admins' offers are made and taken.
+pub fn fragment.cell.registry.object.RegistryCell.pays_now(me: fragment.cell.registry.object.RegistryCell, org: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.org_pays(org)? || me.invoiced(org)?.is_some()
+}
+
+/// Whether `org` takes a paid seat `how` (`fragment_core::org::seating`):
+/// a trial is for a seat of one (docs/billing.md, "Trials"; team trials
+/// are not in v1), so while it runs none is added or accepted.
+pub fn fragment.cell.registry.object.RegistryCell.seating(me: fragment.cell.registry.object.RegistryCell, org: str, how: fragment.core.org.Seating) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let sub = (me.org_sub(org)? ?? fail fragment.cell.registry.object.orgs.not_found("no org $org"))
+    let status = base.flat(base.then(sub.subscription.is_some(), { => sub.status.clone() })).and_then({ move s => fragment.core.org.Status.parse(s) })
+    match (try fragment.core.org.seating(status, how)) {
+        .Ok(()) => {},
+        .Err(.NotPaying) => fail fragment.cell.error.CellError.invalid("your org pays for no seats now: buy one first (Checkout), then offer the rest").because(fragment.proto.Reason.OrgNotPaying),
+        .Err(.TrialSeatOfOne) => {
+            let said = match how {
+                .Accept => "this org is on a trial, which is for a seat of one: its seat can be accepted once it is paid",
+                _ => "a trial is for a seat of one; add seats once it is paid",
+            }
+            fail fragment.cell.error.CellError.invalid(said).because(fragment.proto.Reason.TrialSeatOfOne)
+        }
+    }
+}
+
+/// Whether `org` pays now: a subscription in good standing.
+pub fn fragment.cell.registry.object.RegistryCell.org_pays(me: fragment.cell.registry.object.RegistryCell, org: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let sub = (me.org_sub(org)? ?? fail fragment.cell.registry.object.orgs.not_found("no org $org"))
+    sub.subscription.is_some() && sub.status.clone().and_then({ move x => fragment.core.org.Status.parse(x) }).map_or(false, { move x => x.is_good() })
+}
+
+/// The org's payer is `person`'s row's, and the asker is someone else:
+/// what is theirs (their place as admin, their seat) is not the asker's
+/// to take.
+priv fn fragment.cell.registry.object.RegistryCell.payers_own(me: fragment.cell.registry.object.RegistryCell, m: fragment.cell.registry.object.orgs.MemberRow, asker: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (m.person is .Some(p) && p != asker) && me.payer_of(m.org)? == m.person
+}
+
+/// The org's paid seats, held and offered.
+pub fn fragment.cell.registry.object.RegistryCell.paid_seats(me: fragment.cell.registry.object.RegistryCell, org: str) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.count("SELECT COUNT(*) AS n FROM org_members WHERE org = ? AND seat IS NOT NULL AND comped = 0", [org.bound()])?
+}
+
+/// Queues `org`'s counts to be pushed to Stripe, in the caller's turn:
+/// after every change to its rows, so an org left with no paid seat has
+/// its subscription canceled, and one left with no one is dropped.
+pub fn fragment.cell.registry.object.RegistryCell.queue_quantities(me: fragment.cell.registry.object.RegistryCell, org: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    me.exec(
+        "INSERT INTO quantity_syncs (org, since, due, tries) VALUES (?, ?, ?, 0)
+         ON CONFLICT (org) DO UPDATE SET since = excluded.since, due = excluded.due, tries = 0",
+        [org.bound(), now.clone(), now],
+    )?
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.email_arg(raw: str) -> str fails { fragment.cell.error.CellError } {
+    (fragment.cell.registry.object.signin.email_of(raw) ?? fail (fragment.cell.error.CellError.invalid("${base.quoted(raw)} is not an email")).because(fragment.proto.Reason.NotAnEmail))
+}
+
+/// The email's person, refused while a wipe of them runs.
+priv fn fragment.cell.registry.object.RegistryCell.person_for_offer(me: fragment.cell.registry.object.RegistryCell, email: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let person = me.person_by_email(email)?
+    if person is .Some(p) {
+        me.not_wiping_id(p)?
+    }
+    person
+}
+
+/// `org`'s member the email's person is, if they are one.
+priv fn fragment.cell.registry.object.RegistryCell.member_by_email(me: fragment.cell.registry.object.RegistryCell, org: str, person: Option<str>) -> Option<fragment.cell.registry.object.orgs.MemberRow> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match person {
+        .Some(p) => me.member_of(p)?.filter({ m => m.org == org }),
+        .None => .None,
+    }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.admins_room(me: fragment.cell.registry.object.RegistryCell, org: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // offers count: an admin's place offered is one of the ten
+    if me.count("SELECT COUNT(*) AS n FROM org_members WHERE org = ? AND admin = 1", [org.bound()])? >= fragment.core.org.ADMINS_PER_ORG_MAX {
+        fail fragment.cell.error.CellError.invalid("an org has at most ${fragment.core.org.ADMINS_PER_ORG_MAX} admins, offered ones included").because(fragment.proto.Reason.AdminsFull)
+    }
+
+}
+
+/// Whether `org` takes one more seat its admins add: by invoice, within
+/// its prepaid seats, held or offered (an operator's own comps count, and
+/// are not held to them); by card, as its subscription allows (`seating`).
+priv fn fragment.cell.registry.object.RegistryCell.seat_room(me: fragment.cell.registry.object.RegistryCell, org: str, invoiced: Option<fragment.proto.org.Invoiced>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(mark) = invoiced else { return me.seating(org, fragment.core.org.Seating.Add)? }
+    let .Some(prepaid) = mark.seats else { return }
+    if me.count("SELECT COUNT(*) AS n FROM org_members WHERE org = ? AND seat IS NOT NULL", [org.bound()])? >= prepaid {
+        fail fragment.cell.error.CellError.invalid("your org's $prepaid prepaid seats are all taken: ask Finite for more").because(fragment.proto.Reason.PrepaidSeatsTaken)
+    }
+
+}
+
+/// What `add_seat` and `add_admin` answer of `member`.
+priv fn added(member: fragment.cell.registry.object.orgs.MemberRow, org_row: fragment.cell.registry.object.orgs.OrgRow, created: bool, from: Option<str>) -> fragment.cell.registry.seats.Added fails { fragment.cell.error.CellError } {
+    fragment.cell.registry.seats.Added { member: member.wire(.None)?, org_name: org_row.name.clone(), created, from: from.clone() }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.add_seat(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.seats.AddSeat) -> fragment.cell.registry.seats.Added needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (who, admin) = me.admin_of(b.by)?
+    fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Admin, who.id)?
+    fragment.core.stripe.for_sale(b.kind) catch { e => fail e.cell() }
+    let org_row = me.stored_org(admin.org)?
+    me.paying(org_row.id)?
+    // paid by invoice: the seat is a comp, outside Stripe
+    let invoiced = me.invoiced(org_row.id)?
+    let comped = (if invoiced.is_some() { 1 } else { 0 })
+    let email = fragment.cell.registry.object.RegistryCell.email_arg(b.email)?
+    let person = me.person_for_offer(email)?
+    let from = me.email_of(who.id)?
+    // one of its members: the seat is theirs at once, in their own row
+    if me.member_by_email(org_row.id, person)? is .Some(m) {
+        return match m.seat()? {
+            .Some(k) if k == b.kind && m.comped == comped => added(m, org_row, false, from)?,
+            .Some(_) => fail fragment.cell.registry.object.conflict("$email holds a seat here already").because(fragment.proto.Reason.AlreadyOffered),
+            .None => {
+                me.seat_room(org_row.id, invoiced)?
+                me.check_seats_room(org_row.id)?
+                me.seat_exec(
+                    org_row.id,
+                    "UPDATE org_members SET seat = ?, comped = ?, until_ms = NULL WHERE id = ?",
+                    [b.kind.as_str().bound(), .Integer(comped), m.id.bound()],
+                )?
+                if m.person is .Some(p) {
+                    me.queue_sync(p)?
+                }
+                me.queue_quantities(org_row.id)?
+                added(me.member(m.id)?, org_row, true, from)?
+            }
+        }
+    }
+    // anyone else is offered it: it bills from now (decision 52), and is
+    // theirs once they accept it. Every check comes before any write, so
+    // a refusal writes nothing (no mail counted for an offer not made).
+    let offer = match me.offer_in(org_row.id, email)? {
+        .Some(o) if o.seat.is_some() => {
+            // the same offer again is answered again
+            if o.seat()? == .Some(b.kind) && o.comped == comped {
+                return added(o, org_row, false, from)?
+            }
+            fail (fragment.cell.registry.object.conflict("$email is offered a seat here already")).because(fragment.proto.Reason.AlreadyOffered)
+        }
+        .Some(o) => {
+            // an admin's place offered: the seat joins it
+            me.seat_room(org_row.id, invoiced)?
+            me.check_seats_room(org_row.id)?
+            me.offer_mail_room(org_row.id)?
+            me.seat_exec(org_row.id, "UPDATE org_members SET seat = ?, comped = ? WHERE id = ?", [b.kind.as_str().bound(), .Integer(comped), o.id.bound()])?
+            me.member(o.id)?
+        }
+        .None => {
+            me.seat_room(org_row.id, invoiced)?
+            me.check_offer_room(email)?
+            me.check_seats_room(org_row.id)?
+            me.offer_mail_room(org_row.id)?
+            me.insert_offer(org_row.id, email, false, .Some(b.kind), comped != 0, who.id)?
+        }
+    }
+    assert offer.person.is_none() // an offer is no one's until they accept it
+    me.count_offer_mail(org_row.id)?
+    me.queue_quantities(org_row.id)?
+    added(offer, org_row, true, from)?
+}
+
+/// A seat of the org `by` admins, held or offered, theirs to remove: a
+/// paid one, or, while it pays by invoice, a comp (its seats are its
+/// admins'). Answers whether it pays by invoice.
+priv fn fragment.cell.registry.object.RegistryCell.admins_seat(me: fragment.cell.registry.object.RegistryCell, by: fragment.cell.registry.calls.By, seat: str) -> (fragment.cell.registry.object.orgs.MemberRow, bool) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (_, admin) = me.admin_of(by)?
+    let m = me.member_in(admin.org, seat)?
+    let invoiced = me.invoiced(m.org)?.is_some()
+    match m.seat()? {
+        .Some(_) if m.comped == 0 || invoiced => (m, invoiced),
+        .Some(_) => fail fragment.cell.error.CellError.invalid("$seat is comped: an operator changes it"),
+        .None => fail fragment.cell.registry.object.orgs.not_found("no seat $seat").because(fragment.proto.Reason.Gone),
+    }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.remove_seat(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.seats.RemoveSeat) -> fragment.proto.org.OrgMember needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (m, invoiced) = me.admins_seat(b.by, b.seat)?
+    let who = me.person_by(b.by)?
+    fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Admin, who.id)?
+    if me.payers_own(m, who.id)? {
+        fail (fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "${m.email} pays for this org: their seat is theirs to give up")).because(fragment.proto.Reason.PayerOnly)
+    }
+    // an org paid by invoice has no live subscription (content.rs
+    // `mark_invoiced`), so no paid seat of it keeps one alive
+    if m.comped == 0 && !invoiced && me.paid_seats(m.org)? <= 1 {
+        fail (fragment.cell.error.CellError.invalid("this is the org's last paid seat: cancel its subscription in Payment and invoices (it ends with the period)")).because(fragment.proto.Reason.LastPaidSeat)
+    }
+    if m.comped != 0 {
+        worker.console_log("${shape.text(js.obj([("invoiced-seat-removed", shape.of(m.id)), ("org", shape.of(m.org))]))}")
+    }
+    if m.admin != 0 {
+        // an admin (or an admin's place offered) keeps their place
+        me.seat_exec(m.org, "UPDATE org_members SET seat = NULL, comped = 0, sleeps = 0, until_ms = NULL WHERE id = ?", [m.id.bound()])?
+    } else {
+        me.seat_exec(m.org, "DELETE FROM org_members WHERE id = ?", [m.id.bound()])?
+    }
+    if m.person is .Some(p) {
+        me.queue_sync(p)?
+    }
+    me.queue_quantities(m.org)?
+    m.wire(.None)?
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.add_admin(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.seats.AddAdmin) -> fragment.cell.registry.seats.Added needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (who, admin) = me.admin_of(b.by)?
+    fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Admin, who.id)?
+    let org_row = me.stored_org(admin.org)?
+    me.paying(org_row.id)?
+    let email = fragment.cell.registry.object.RegistryCell.email_arg(b.email)?
+    let person = me.person_for_offer(email)?
+    let from = me.email_of(who.id)?
+    // an admin already: answered as they are
+    if me.member_by_email(org_row.id, person)?.filter({ m => m.admin != 0 }) is .Some(m) {
+        return added(m, org_row, false, from)?
+    }
+    // anyone else is offered it, one of its members too (an admin's place
+    // is power over the org, and theirs only by their yes): an admin once
+    // they accept it. Every check comes before any write.
+    let offer = match me.offer_in(org_row.id, email)? {
+        .Some(o) if o.admin != 0 => return added(o, org_row, false, from)?,
+        .Some(o) => {
+            me.admins_room(org_row.id)?
+            me.offer_mail_room(org_row.id)?
+            me.seat_exec(org_row.id, "UPDATE org_members SET admin = 1 WHERE id = ?", [o.id.bound()])?
+            me.member(o.id)?
+        }
+        .None => {
+            me.check_offer_room(email)?
+            me.admins_room(org_row.id)?
+            me.offer_mail_room(org_row.id)?
+            me.insert_offer(org_row.id, email, true, .None, false, who.id)?
+        }
+    }
+    assert offer.person.is_none() // an offer is no one's until they accept it
+    me.count_offer_mail(org_row.id)?
+    added(offer, org_row, true, from)?
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.remove_admin(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.seats.RemoveAdmin) -> fragment.proto.org.OrgMember needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (who, admin) = me.admin_of(b.by)?
+    fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Admin, who.id)?
+    let m = me.member_in(admin.org, b.member)?
+    if m.admin == 0 {
+        fail (fragment.cell.registry.object.orgs.not_found("${b.member} is no admin")).because(fragment.proto.Reason.Gone)
+    }
+    // a member's admin's place goes through the one change to a place
+    // (offers.rs `depart`: who pays stays while it lives, and the last
+    // admin of others stays); who pays is no other admin's to remove
+    if m.person.is_some() {
+        if me.payers_own(m, who.id)? {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "${m.email} pays for this org: only they step down as its admin").because(fragment.proto.Reason.PayerOnly)
+        }
+        me.depart(m, fragment.core.org.Departure.StepDown)?
+        return m.wire(.None)?
+    }
+    // an admin's place offered is withdrawn (a seat offered with it stays)
+    if m.seat.is_some() {
+        me.seat_exec(m.org, "UPDATE org_members SET admin = 0 WHERE id = ?", [m.id.bound()])?
+    } else {
+        me.seat_exec(m.org, "DELETE FROM org_members WHERE id = ?", [m.id.bound()])?
+        me.queue_quantities(m.org)?
+    }
+    m.wire(.None)?
+}
+
+/// The org's subscription as the registry keeps it. A copy with no
+/// item of the seat sold (one kept from a subscription of the $100
+/// seat, no longer sold) is refused, as Stripe's own is.
+priv fn fragment.cell.registry.object.RegistryCell.snapshot_of(me: fragment.cell.registry.object.RegistryCell, sub: OrgSub) -> Option<fragment.core.stripe.Snapshot> fails { fragment.cell.error.CellError } {
+    let (.Some(id), .Some(status), .Some(items), .Some(customer)) = (sub.subscription.clone(), sub.status.clone(), sub.items.clone(), sub.customer.clone()) else {
+        return .None
+    }
+    let items = fragment.cell.registry.object.billing.items_of(items) catch { e => fail fragment.cell.error.CellError.host("orgs.items: ${js.says(e)}") }
+    let .Some((_, item, seats)) = items.find({ pair => let (k, _, _) = pair; k == fragment.proto.org.SeatKind.SOLD }) else {
+        fail fragment.cell.error.CellError.host("$id has no item of the seat sold")
+    }
+    let status = (fragment.core.org.Status.parse(status) ?? fail fragment.cell.error.CellError.host("orgs.status ${base.quoted(status)}"))
+    .Some(fragment.core.stripe.Snapshot {
+        id: id.clone(),
+        customer: customer.clone(),
+        status,
+        item,
+        seats,
+        period_end: sub.period_end,
+        trial_end: sub.trial_end,
+        cancel_at_period_end: sub.cancel_at_end != 0,
+    })
+}
+
+/// Brings `org`'s subscription to what its paid seats ask
+/// (`fragment_core::stripe::push`): its quantity, writing what Stripe
+/// answers, or, none left, its cancel queued. Then an org no one is in
+/// goes once nothing of it bills. An org already gone has nothing to push.
+priv fn fragment.cell.registry.object.RegistryCell.push_quantities(me: fragment.cell.registry.object.RegistryCell, org: str, key: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(sub) = me.org_sub(org)? else { return }
+    if me.snapshot_of(sub)? is .Some(snapshot) {
+        match fragment.core.stripe.push(snapshot, me.paid_seats(org)?) {
+            .Nothing => {}
+            .Quantity(form) => {
+                let stripe = fragment.cell.stripe.client(me.env, me.cfg.stripe)?
+                let answered: fragment.core.stripe.Subscription = stripe.post("/v1/subscriptions/${snapshot.id}", form, key)?
+                let copy: fragment.cell.registry.billing.SubscriptionCopy = fragment.cell.registry.billing.SubscriptionCopy.from_snapshot(answered.snapshot() catch { e => fail fragment.cell.error.CellError.host("$e") })
+                me.seats_changed({ => try {
+                    fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Stripe, fragment.cell.registry.object.seat_log.STRIPE)?
+                    me.apply_subscription_copy(org, copy, .None)?
+                } })?
+            }
+            .Cancel => me.queue_cancel(snapshot.id, org, WHY_NO_SEAT)?,
+        }
+    }
+    me.seats_changed({ => try {
+        fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.System, fragment.cell.registry.object.seat_log.SYSTEM)?
+        me.drop_if_empty(org)?
+    } })?
+}
+
+/// An org no one is in or offered goes once nothing of it bills (no
+/// subscription, or one ended, its cancel landed) and it has no content
+/// (content.rs `has_content`): its row, who paid, its queued push. Its
+/// Stripe customer is kept (invoices, tax, refunds); the registry's
+/// link to it goes with the row.
+pub fn fragment.cell.registry.object.RegistryCell.drop_if_empty(me: fragment.cell.registry.object.RegistryCell, org: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.count("SELECT COUNT(*) AS n FROM org_members WHERE org = ?", [org.bound()])? > 0 {
+        return
+    }
+    // its content outlives its billing (decision 69): its people, its
+    // ledger and what it owns stay the org's
+    if me.has_content(org)? {
+        return
+    }
+    let .Some(sub) = me.org_sub(org)? else { return }
+    if sub.subscription is .Some(id) {
+        let status = (sub.status.clone().and_then({ move x => fragment.core.org.Status.parse(x) }) ?? fail fragment.cell.error.CellError.host("orgs.status of $org is ${base.quoted_some(sub.status)}"))
+        let canceling = me.count("SELECT COUNT(*) AS n FROM stripe_cancels WHERE subscription = ?", [id.bound()])? > 0
+        if !status.is_ended() || canceling {
+            // its cancel is queued (`push_quantities`): it goes once that lands
+            return
+        }
+    }
+    me.seat_exec(org, "DELETE FROM orgs WHERE id = ?", [org.bound()])?
+    me.exec("DELETE FROM org_payers WHERE org = ?", [org.bound()])?
+    me.content_dropped(org)?
+    me.exec("DELETE FROM quantity_syncs WHERE org = ?", [org.bound()])?
+    worker.console_log(shape.text(js.obj([("org-ended", shape.of(org))])))
+    assert me.org_sub(org)?.is_none() // an org dropped is gone
+
+}
+
+/// One queued push of `r.org`'s counts; the queue's row goes once it
+/// lands (unless queued again meanwhile), else it is tried again later.
+pub fn fragment.cell.registry.object.RegistryCell.push_queued(me: fragment.cell.registry.object.RegistryCell, org: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(r) = me.row<QuantityRow>("SELECT org, since, tries FROM quantity_syncs WHERE org = ?", [org.bound()])? else { return true }
+    me.push_row(r)?
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.push_row(me: fragment.cell.registry.object.RegistryCell, r: QuantityRow) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let since = worker.SqlStorageValue.Integer(r.since)
+    let key = "fragment-qty-${r.org}-${r.since}-${r.tries}"
+    match (try me.push_quantities(r.org, key)) {
+        .Ok(()) => {
+            me.exec("DELETE FROM quantity_syncs WHERE org = ? AND since = ?", [r.org.bound(), since])?
+            true
+        }
+        .Err(e) => {
+            worker.console_error("${shape.text(js.obj([("quantity-sync", shape.of(r.org)), ("tries", shape.of(r.tries + 1)), ("failed", shape.of(e.code))]))}")
+            let wait = fragment.core.org.SYNC_RETRY_MS.saturating_mul(1 << std.num.clamp(r.tries, 0, 6))
+            me.exec(
+                "UPDATE quantity_syncs SET tries = tries + 1, due = ? WHERE org = ? AND since = ?",
+                [.Integer(fragment.cell.js.now_ms() + wait), r.org.bound(), since],
+            )?
+            false
+        }
+    }
+}
+
+/// The alarm's quantity pushes: a batch of the queued ones that are
+/// due. A pushed one leaves the queue unless queued again meanwhile.
+pub fn fragment.cell.registry.object.RegistryCell.quantity_alarm(me: fragment.cell.registry.object.RegistryCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let due = me.rows<QuantityRow>(
+        "SELECT org, since, tries FROM quantity_syncs WHERE due <= ? ORDER BY due LIMIT ?",
+        [.Integer(now), .Integer(fragment.core.org.SYNC_BATCH.to_i64())],
+    )?
+    // bounded: at most SYNC_BATCH pushes a run
+    for r in due {
+        me.push_row(r)?
+    }
+    me.arm_quantities()?
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.arm_quantities(me: fragment.cell.registry.object.RegistryCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let due = me.row<Due>("SELECT MIN(due) AS due FROM (SELECT due FROM quantity_syncs UNION ALL SELECT due FROM stripe_cancels)", [])?.and_then({ move r => r.due })
+    match due {
+        .Some(due) => me.arm_at(due)?,
+        .None => {},
+    }
+}
+
+/// A reconcile, or a webhook, that finds Stripe's count other than the
+/// seats' queues a push (the seats are the truth), as does a
+/// subscription that may still bill an org with no paid seat left.
+pub fn fragment.cell.registry.object.RegistryCell.queue_quantities_if_drifted(me: fragment.cell.registry.object.RegistryCell, org: str, copy: fragment.cell.registry.billing.SubscriptionCopy) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let have: u64 = copy.items.filter({ pair => let (k, _, _) = pair; k == fragment.proto.org.SeatKind.SOLD }).fold(0u64, { sum, pair => sum + pair.2 })
+    let want = me.paid_seats(org)?
+    let due = match fragment.core.org.Status.parse(copy.status) {
+        .Some(s) if want == 0 => !s.is_ended(),
+        .Some(s) => s.is_good() && have != want,
+        .None => false,
+    }
+    if due {
+        me.queue_quantities(org)?
+    }
+
+}
+
+// ------------------------------------------------------------- cancels
+
+/// Queues `subscription`'s cancel, at once, in the caller's turn (`why`:
+/// one of the `WHY_` reasons, each with its own after-word). Queued
+/// twice, the first stays.
+pub fn fragment.cell.registry.object.RegistryCell.queue_cancel(me: fragment.cell.registry.object.RegistryCell, subscription: str, org: str, why: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.queue_cancel_after(subscription, org, why, 0)?
+}
+
+/// `queue_cancel`, due `after_ms` from now (an orphan's grace).
+pub fn fragment.cell.registry.object.RegistryCell.queue_cancel_after(me: fragment.cell.registry.object.RegistryCell, subscription: str, org: str, why: str, after_ms: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert (after_ms >= 0 && after_ms <= fragment.cell.registry.object.billing.ORPHAN_GRACE_MS) // a cancel waits a grace at most
+    let now = fragment.cell.js.now_ms()
+    me.exec(
+        "INSERT INTO stripe_cancels (subscription, org, why, since, due, tries) VALUES (?, ?, ?, ?, ?, 0) ON CONFLICT (subscription) DO NOTHING",
+        [subscription.bound(), org.bound(), why.bound(), .Integer(now), .Integer(now + after_ms)],
+    )?
+}
+
+/// Cancels the subscription at `path`; one another cancel ended first is
+/// fetched again, and this cancel's refusal stands when it is not ended.
+priv fn cancel_at(stripe: fragment.cell.stripe.Stripe, path: str) -> fragment.core.stripe.Subscription needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match move (try stripe.delete<fragment.core.stripe.Subscription>(path)) {
+        .Ok(s) => s,
+        .Err(e) => {
+            if !(e.code is .InvalidRequest | .NotFound) {
+                fail e
+            }
+            let again: fragment.core.stripe.Subscription = stripe.get(path)?
+            if !fragment.core.org.Status.parse(again.status).map_or(false, { move x => x.is_ended() }) {
+                fail e
+            }
+            again
+        }
+    }
+}
+
+/// Cancels `subscription` in Stripe, at once (no proration: anything
+/// owed back is a refund by hand in Stripe's dashboard), its customer
+/// kept: fetched first, never one not this deployment's, nor one Stripe
+/// has none of (`None`: gone), and one ended already is answered as it
+/// is. A cancel that raced another is fetched again. Then the
+/// prorations its seat changes left pending on its customer are
+/// deleted, so its card is charged nothing more (Paul, 2026-10-17).
+priv fn fragment.cell.registry.object.RegistryCell.cancel_one(me: fragment.cell.registry.object.RegistryCell, stripe: fragment.cell.stripe.Stripe, subscription: str) -> Option<fragment.cell.registry.billing.SubscriptionCopy> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let path = "/v1/subscriptions/$subscription"
+    let sub: fragment.core.stripe.Subscription = match (try stripe.get<fragment.core.stripe.Subscription>(path)) {
+        .Ok(s) => s,
+        .Err(e) if e.code == fragment.proto.ErrorCode.NotFound => return .None,
+        .Err(e) => fail e,
+    }
+    if !fragment.core.stripe.ours(sub.metadata, me.cfg.stripe_deployment()) {
+        return .None
+    }
+    let canceled = if fragment.core.org.Status.parse(sub.status).map_or(false, { move x => x.is_ended() }) { sub.clone() } else { cancel_at(stripe, path)? }
+    if !fragment.core.org.Status.parse(canceled.status).map_or(false, { move x => x.is_ended() }) {
+        fail fragment.cell.error.CellError.host("Stripe answered the cancel of $subscription with ${canceled.status}")
+    }
+    fragment.cell.registry.object.RegistryCell.drop_pending(stripe, canceled.customer, subscription)?
+    .Some(fragment.cell.registry.billing.SubscriptionCopy.from_snapshot(canceled.snapshot() catch { e => fail fragment.cell.error.CellError.host("$e") }))
+}
+
+/// Deletes `customer`'s pending invoice items of `subscription` (its
+/// seat changes' prorations, waiting for an invoice that would charge
+/// them). Bounded: `PENDING_ITEMS_MAX`; more is a failure, tried again.
+priv fn fragment.cell.registry.object.RegistryCell.drop_pending(stripe: fragment.cell.stripe.Stripe, customer: str, subscription: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let seen = 0u64
+    let after: Option<str> = .None
+    // bounded: PENDING_ITEMS_MAX items, 100 a page
+    loop {
+        let from = (after.map({ move a => "&starting_after=$a" }) ?? std.Default.default())
+        let page: fragment.core.stripe.List<fragment.core.stripe.InvoiceItem> = stripe.get("/v1/invoiceitems?customer=$customer&pending=true&limit=100$from")?
+        seen += page.data.len()
+        if seen > fragment.core.stripe.PENDING_ITEMS_MAX {
+            fail fragment.cell.error.CellError.host("$customer has more than ${fragment.core.stripe.PENDING_ITEMS_MAX} pending invoice items")
+        }
+        after = seq.last(page.data).map({ move i => i.id.clone() })
+        for item in page.data.filter({ i => i.subscription() == .Some(subscription.clone()) }) {
+            let d: Deleted = stripe.delete("/v1/invoiceitems/${item.id}")?
+            if !d.deleted {
+                fail fragment.cell.error.CellError.host("Stripe kept the invoice item ${item.id}")
+            }
+        }
+        if !page.has_more || after.is_none() {
+            return
+        }
+    }
+}
+
+/// The org forgets the customer of a payer who was wiped, once their
+/// subscription's cancel landed: its billing columns and who paid go
+/// (only while that subscription is still its own), so no one left in
+/// it opens that customer's portal or buys on it. Its admins buy again
+/// on a customer of their own.
+priv fn fragment.cell.registry.object.RegistryCell.forget_payer(me: fragment.cell.registry.object.RegistryCell, org: str, subscription: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.seat_exec(
+        org,
+        "UPDATE orgs SET customer = NULL, subscription = NULL, status = NULL, items = NULL, period_end = NULL, trial_end = NULL,
+         cancel_at_end = 0, event_at = NULL, synced_at = NULL WHERE id = ? AND subscription = ?",
+        [org.bound(), subscription.bound()],
+    )?
+    me.exec("DELETE FROM org_payers WHERE org = ? AND subscription = ?", [org.bound(), subscription.bound()])?
+    assert !(me.org_sub(org)? is .Some(s) && !(s.subscription != .Some(subscription.clone()))) // a payer's subscription, forgotten, is no org's
+
+}
+
+/// What a cancel that landed changes here, in one turn (`run_cancels`).
+priv fn fragment.cell.registry.object.RegistryCell.cancel_landed(me: fragment.cell.registry.object.RegistryCell, r: CancelRow, copy: Option<fragment.cell.registry.billing.SubscriptionCopy>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.System, fragment.cell.registry.object.seat_log.SYSTEM)?
+    me.exec("DELETE FROM stripe_cancels WHERE subscription = ?", [r.subscription.bound()])?
+    // read again: its org may have changed across the cancel's awaits
+    let current = me.org_sub(r.org)?.and_then({ move s => s.subscription })
+    if copy is .Some(c) && current == .Some(c.id.clone()) {
+        me.apply_subscription_copy(r.org, c, .None)?
+    }
+    if r.why == WHY_PAYER_WIPED {
+        me.forget_payer(r.org, r.subscription)?
+    }
+    me.drop_if_empty(r.org)?
+}
+
+/// The queued cancels that are due (`org`'s whatever their due, but an
+/// orphan's, when named: a wipe's), each tried once: one that lands
+/// leaves the queue, its org told (when the subscription is its own:
+/// its paid seats lapse; a payer's who went, the org forgets their
+/// customer) and dropped if no one is in it; one that fails is tried
+/// again later. An orphan an org took meanwhile is that org's, and not
+/// canceled. Answers whether none of them is left.
+pub fn fragment.cell.registry.object.RegistryCell.run_cancels(me: fragment.cell.registry.object.RegistryCell, org: Option<str>) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    let batch = worker.SqlStorageValue.Integer(fragment.core.org.SYNC_BATCH.to_i64())
+    let due = match org {
+        .Some(o) => me.rows<CancelRow>(
+            "SELECT subscription, org, why, since, tries FROM stripe_cancels WHERE org = ? AND (why != ? OR due <= ?) ORDER BY due LIMIT ?",
+            [o.bound(), WHY_ORPHAN.bound(), now, batch],
+        )?,
+        .None => me.rows<CancelRow>("SELECT subscription, org, why, since, tries FROM stripe_cancels WHERE due <= ? ORDER BY due LIMIT ?", [now, batch])?,
+    }
+    if due.is_empty() {
+        return true
+    }
+    let stripe = fragment.cell.stripe.client(me.env, me.cfg.stripe)?
+    let left = false
+    // bounded: at most SYNC_BATCH cancels a run
+    for r in due {
+        let current = me.org_sub(r.org)?.and_then({ move s => s.subscription })
+        if r.why == WHY_ORPHAN && current == .Some(r.subscription.clone()) {
+            me.exec("DELETE FROM stripe_cancels WHERE subscription = ?", [r.subscription.bound()])?
+            continue
+        }
+        match (try me.cancel_one(stripe, r.subscription)) {
+            .Ok(copy) => {
+                worker.console_log("${shape.text(js.obj([
+                    ("stripe-cancel", shape.of(r.subscription)),
+                    ("org", shape.of(r.org)),
+                    ("why", shape.of(r.why)),
+                    ("ours", shape.of(copy.is_some())),
+                ]))}")
+                // its queue row goes in the same transaction as what the
+                // cancel changes here: one that rolls back keeps it queued
+                // (a cancel landed is answered as it is, asked again)
+                me.seats_changed({ => try me.cancel_landed(r, copy) })?
+            }
+            .Err(e) => {
+                left = true
+                worker.console_error(shape.text(js.obj([
+                    ("stripe-cancel", shape.of(r.subscription)),
+                    ("org", shape.of(r.org)),
+                    ("tries", shape.of(r.tries + 1)),
+                    ("failed", shape.of(e.code)),
+                ])))
+                let wait = fragment.core.org.SYNC_RETRY_MS.saturating_mul(1 << std.num.clamp(r.tries, 0, 6))
+                me.exec(
+                    "UPDATE stripe_cancels SET tries = tries + 1, due = ? WHERE subscription = ? AND since = ?",
+                    [.Integer(fragment.cell.js.now_ms() + wait), r.subscription.bound(), .Integer(r.since)],
+                )?
+            }
+        }
+    }
+    !left
+}
+
+/// The alarm's cancels, after its quantity pushes (one that queued a
+/// cancel has it run in the same alarm).
+pub fn fragment.cell.registry.object.RegistryCell.cancel_alarm(me: fragment.cell.registry.object.RegistryCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.run_cancels(.None)?
+    me.arm_quantities()?
+}
+
+/// The registry's routes for an org's admins, or `None`.
+pub fn fragment.cell.registry.object.RegistryCell.seats_route(me: fragment.cell.registry.object.RegistryCell, path: str, bytes: [u8]) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    .Some(match path {
+        at if at == fragment.cell.registry.seats.AddSeat.PATH => fragment.cell.registry.object.reply(me.armed_seats({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.seats.AddSeat>(bytes)) { .Ok(b) => try me.add_seat(b), .Err(e) => .Err(e) } })?)?,
+        at if at == fragment.cell.registry.seats.RemoveSeat.PATH => fragment.cell.registry.object.reply(me.armed_seats({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.seats.RemoveSeat>(bytes)) { .Ok(b) => try me.remove_seat(b), .Err(e) => .Err(e) } })?)?,
+        at if at == fragment.cell.registry.seats.AddAdmin.PATH => fragment.cell.registry.object.reply(me.armed_seats({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.seats.AddAdmin>(bytes)) { .Ok(b) => try me.add_admin(b), .Err(e) => .Err(e) } })?)?,
+        at if at == fragment.cell.registry.seats.RemoveAdmin.PATH => fragment.cell.registry.object.reply(me.armed_seats({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.seats.RemoveAdmin>(bytes)) { .Ok(b) => try me.remove_admin(b), .Err(e) => .Err(e) } })?)?,
+        _ => return .None,
+    })
+}
+
+/// A change in one turn, its seats logged, then the alarm armed for what
+/// it queued.
+pub fn fragment.cell.registry.object.RegistryCell.armed_seats<T>(me: fragment.cell.registry.object.RegistryCell, change: () -> Result<T, fragment.cell.error.CellError> from {}) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let answer = me.seats_changed(change)?
+    me.arm_syncs()?
+    me.arm_quantities()?
+    answer
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Due {
+    priv due: Option<i64>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Deleted {
+    priv deleted: bool,
+}

@@ -1,0 +1,247 @@
+/// The XFTP relay (docs/computers.md, "The XFTP relay"): raw TCP from a
+/// computer's SimpleX core to SimpleX's file servers, through the platform.
+///
+/// Cloudflare Containers reset a TLS hello on port 443 that names no server
+/// (SNI), and a SimpleX server on 443 takes its protocol only from such a
+/// hello, so a computer reaches no XFTP server directly (measured on a
+/// preview computer, 2026-10-25; docs/bridge.md, "SimpleX"). A Worker's `connect()` is raw TCP that nothing inspects: the
+/// computer's bridge hands the platform the core's bytes over a WebSocket
+/// (`GET /api/computer/relay?host=&port=`), and the platform pipes them to
+/// the server untouched. The core's TLS runs end to end, checked against the
+/// server's own certificate fingerprint, and XFTP encrypts each file's
+/// chunks besides: the platform sees the host, the port, the byte counts and
+/// the times, never what is sent.
+///
+/// No open proxy: only the exact targets the deployment's connector policy
+/// names (`connectors::Policy`; by default SimpleX's two operators' preset
+/// XFTP servers, `HOSTS`, on 443), at most `OPEN_MAX` at once per computer, each at most
+/// `BYTES_MAX` and `MS_MAX`, and at most `DAY_BYTES_MAX` a day per computer,
+/// each relay's allowance reserved against that as it opens.
+namespace fragment.core.relay
+
+/// The one port relayed: XFTP's.
+pub const PORT: u16 = 443
+
+/// The guest's route for a relay.
+pub const ROUTE: str = "/api/computer/relay"
+
+/// What tells the shim's `ComputerEgress` that the platform holds a relay's
+/// place, by its lease (with `-host`, `-port`, `-bytes`, `-ms`). Only the
+/// relay route's own answer carries it: every other answer is stripped of
+/// the family (`is_relay_header`) before the shim reads it, and the shim
+/// pipes only an answer to the relay route's own upgrade.
+pub const HEADER: str = "x-fragment-relay"
+
+/// Whether a header's name is of `HEADER`'s family (any case).
+pub fn is_relay_header(name: str) -> bool {
+    (base.part(name, 0, HEADER.len()) is .Some(p) && std.text.eq_ignore_ascii_case(p, HEADER))
+}
+
+/// The hosts relayed by default (`connectors::Policy::default`): the
+/// preset XFTP servers of SimpleX Chat and Flux, the two operators
+/// SimpleX's apps and its core (v7.0.3) offer by default. A file a phone
+/// sends is on its own servers, these unless its person chose others; one
+/// on any other server does not arrive (the bridge says so).
+pub const HOSTS: [str; 12] = [
+    "xftp1.simplex.im",
+    "xftp2.simplex.im",
+    "xftp3.simplex.im",
+    "xftp4.simplex.im",
+    "xftp5.simplex.im",
+    "xftp6.simplex.im",
+    "xftp1.simplexonflux.com",
+    "xftp2.simplexonflux.com",
+    "xftp3.simplexonflux.com",
+    "xftp4.simplexonflux.com",
+    "xftp5.simplexonflux.com",
+    "xftp6.simplexonflux.com",
+]
+
+/// Relays open at once per computer, at most: the core receives a file's
+/// chunks from a few servers at a time.
+pub const OPEN_MAX: u64 = 4
+/// Bytes one relay carries, both ways together, at most: a file is at most
+/// SimpleX's own bound here (the bridge's `simplex/run.rs`), a voice note
+/// about 1.2 MB.
+/// Toward the computer the shim cannot see a slow reader (a Worker's
+/// WebSocket shows no backlog), so this, times `OPEN_MAX`, also bounds what
+/// one computer's relays can hold in the Worker's memory.
+pub const BYTES_MAX: u64 = 32 * 1024 * 1024
+/// How long one relay stays open, at most; the core opens another as it
+/// needs one.
+pub const MS_MAX: i64 = 5 * 60 * 1000
+/// Bytes a computer's relays carry in one UTC day, at most.
+pub const DAY_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024
+/// A lease outlives its relay's own bound by this much, then lapses: a
+/// relay whose close was never heard frees its place.
+pub const LEASE_SLACK_MS: i64 = 30 * 1000
+
+/// Why a relay is refused.
+@derive(Eq)
+pub enum Refusal {
+    /// Not an exact configured target (403).
+    NotRelayed(str),
+    /// `OPEN_MAX` open already (429).
+    Busy,
+    /// `DAY_BYTES_MAX` carried today already (429).
+    Spent,
+}
+
+pub fn Refusal.message(me: Refusal) -> str {
+    match me {
+        .NotRelayed(what) => "$what is not relayed: only configured connector relay targets",
+        .Busy => "$OPEN_MAX relays are open already",
+        .Spent => "this computer's relays carried ${DAY_BYTES_MAX >> 30} GiB today already",
+    }
+}
+
+/// The relay a computer asks for: exactly one of the policy's targets
+/// (its host in any case, no suffix), as given in the ask's query.
+pub fn target(policy: fragment.core.connectors.Policy, host: str, port: str) -> (str, u16) fails { Refusal } {
+    let asked = ints.u16_radix(port, 10) catch { _ => fail not_relayed(host, port) }
+    match seq.find(policy.targets(), { t => std.text.eq_ignore_ascii_case(t.host, host) && t.port == asked }) {
+        .Some(t) => (t.host.clone(), t.port),
+        .None => fail not_relayed(host, port),
+    }
+}
+
+priv fn not_relayed(host: str, port: str) -> Refusal {
+    Refusal.NotRelayed("${cut(host)}:${cut(port)}")
+}
+
+priv fn cut(s: str) -> str {
+    base.first_chars(s, 64)
+}
+
+/// A computer's relays open now, by lease, each with until when it holds
+/// its place and the bytes it was allowed, and what they carried on its UTC
+/// day. Each lease's allowance is reserved against the day's budget as it
+/// is made (Alex's review), so relays open at once never carry past
+/// `DAY_BYTES_MAX` between them. Kept in its Durable Object's memory: a
+/// restart of the object forgets the open ones (and their reservations),
+/// which then lapse on their own bounds (`MS_MAX`).
+@derive(Default)
+pub struct Leases {
+    priv open: sorted.Map<str, Lease>,
+    priv day: u32,
+    priv bytes: u64,
+}
+
+@derive(Copy)
+priv struct Lease {
+    priv until: i64,
+    priv allowance: u64,
+}
+
+/// A lease's allowance is at least this, or none is made: a relay too
+/// short to carry a chunk of a file only fails.
+pub const ALLOWANCE_MIN: u64 = 256 * 1024
+
+/// A place for a new relay at `now_ms`, as `lease`: the bytes it may
+/// carry (`BYTES_MAX`, or what is left of the UTC day's budget past
+/// what it carried and what the open ones hold, if less), unless
+/// `OPEN_MAX` hold theirs, or less than `ALLOWANCE_MIN` is left
+/// (`spent`, as kept: its day and bytes). A lapsed lease (its close
+/// never heard) frees its place first, and counts all it was allowed.
+pub fn Leases.open(mut me: Leases, lease: str, now_ms: i64, spent: (u32, u64)) -> u64 fails { Refusal } {
+    me.restore(spent)
+    me.lapse(now_ms)
+    me.roll(now_ms)
+    let held = allowed(me.open.values())
+    let left = DAY_BYTES_MAX.saturating_sub(me.bytes).saturating_sub(held)
+    if left < ALLOWANCE_MIN {
+        fail Refusal.Spent
+    }
+    if me.open.len() >= OPEN_MAX {
+        fail Refusal.Busy
+    }
+    assert !me.open.contains(lease) // a lease is made once
+    let allowance = std.num.min(left, BYTES_MAX)
+    me.open.insert("$lease", Lease { until: now_ms + MS_MAX + LEASE_SLACK_MS, allowance })
+    allowance
+}
+
+/// What these leases were allowed, together.
+priv fn allowed(leases: [Lease]) -> u64 {
+    let sum = 0u64
+    for l in leases {
+        sum += l.allowance
+    }
+    sum
+}
+
+/// `lease`'s relay closed at `now_ms`, having carried `bytes` (at most
+/// its allowance is counted): its place and reservation freed, its bytes
+/// counted on this day. Again, or for a lease it does not hold (one
+/// forgotten in a restart, or lapsed), it counts nothing.
+pub fn Leases.close(mut me: Leases, lease: str, bytes: u64, now_ms: i64, spent: (u32, u64)) {
+    me.restore(spent)
+    me.lapse(now_ms)
+    if me.open.remove(lease) is .Some(l) {
+        me.roll(now_ms)
+        me.bytes = me.bytes.saturating_add(std.num.min(bytes, l.allowance))
+    }
+}
+
+/// The UTC day's tally to keep: its day and the bytes carried on it.
+pub fn Leases.spent(me: Leases) -> (u32, u64) {
+    (me.day, me.bytes)
+}
+
+/// Open now, at `now_ms`.
+pub fn Leases.live(me: Leases, now_ms: i64) -> u64 {
+    me.open.values().filter({ l => l.until > now_ms }).len()
+}
+
+/// Leases past their time: gone, each counting all it was allowed (what
+/// it carried was never told).
+priv fn Leases.lapse(mut me: Leases, now_ms: i64) {
+    let lapsed = allowed(me.open.values().filter({ l => l.until <= now_ms }))
+    if lapsed > 0 {
+        me.open.retain({ _, l => l.until > now_ms })
+        me.roll(now_ms)
+        me.bytes = me.bytes.saturating_add(lapsed)
+    }
+}
+
+/// A new UTC day starts its tally at nothing (the open ones' reservations
+/// are held against it).
+priv fn Leases.roll(mut me: Leases, now_ms: i64) {
+    let today = day_of(now_ms)
+    if me.day != today {
+        me.day = today
+        me.bytes = 0
+    }
+}
+
+/// The day's tally as kept, when it is newer than the one held (a
+/// restart of the object reads it back).
+priv fn Leases.restore(mut me: Leases, kept: (u32, u64)) {
+    let (day, bytes) = kept
+    if day > me.day || (day == me.day && bytes > me.bytes) {
+        me.day = day
+        me.bytes = bytes
+    }
+}
+
+/// The UTC day `ms` falls on, counted from 1970.
+pub fn day_of(ms: i64) -> u32 {
+    base.must(nums.small(std.i64.div_floor(ms, 86_400_000)), "a day after 1970")
+}
+
+/// The day's tally as `meta` keeps it: `<day> <bytes>`; none, or one that
+/// does not read, is nothing carried.
+pub fn parse_spent(text: Option<str>) -> (u32, u64) {
+    let .Some(t) = text else { return (0, 0) }
+    let .Some((d, b)) = base.split_once(t, " ") else { return (0, 0) }
+    match (nums.read_u32(d), nums.read_u64(b)) {
+        (.Some(day), .Some(bytes)) => (day, bytes),
+        _ => (0, 0),
+    }
+}
+
+pub fn format_spent(spent: (u32, u64)) -> str {
+    let (day, bytes) = spent
+    "$day $bytes"
+}
+

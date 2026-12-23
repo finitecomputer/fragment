@@ -1,0 +1,130 @@
+/// Orgs and seats (docs/billing.md; docs/cloudflare-v1.md, decisions 51 to
+/// 53), in the registry beside the people they name. An org is who pays;
+/// its members are rows of `org_members`: an admin, a seat's holder, or
+/// both, each a person who said yes (offers.rs `enroll`), or an offer to an
+/// email, no one's until whoever holds it accepts it (offers.rs). Signing
+/// in attaches nothing. A person is in at most one org (`person` is
+/// UNIQUE) and holds at most one seat. An org is made only by a Checkout
+/// paid (billing.rs) or an operator's comp (`comp_seat`).
+///
+/// The registry is the one writer of a seat holder's plan and seat. A
+/// change to a seat queues its holder in `plan_syncs` (one row a person),
+/// in the change's own turn; the registry's alarm pushes what
+/// `fragment_core::org::desired` says to their ledger (`SetPlan`, then
+/// `SetSeat` in its own order, `plan_seq`) and their computer (always-on),
+/// one push at a time, each read fresh as it goes, so a late one never
+/// undoes a newer change. A push that fails is tried again on the alarm;
+/// one queued again meanwhile (`since`) stays queued. A ledger whose seat
+/// is at a later order than ours (one an operator's `seat` command set,
+/// before it went) refuses ours as stale, naming its own: ours moves past
+/// it and the seat is told again, so no push is dropped as done unapplied.
+///
+/// Comped seats are an operator's (the router checked who asks). Paid
+/// seats, and an org's own admins changing them, come with Stripe.
+namespace fragment.cell.registry.orgs
+
+// ------------------------------------------------------------- calls
+
+/// `POST /orgs/comp`: an operator (`by`, for the record; the router checked
+/// them) comps a seat.
+@derive(std.Json, shape.Serde)
+pub struct CompSeatCall {
+    pub by: str,
+    pub comp: fragment.proto.org.CompSeat,
+}
+
+pub const CompSeatCall.PATH: str = "/orgs/comp"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.Comped> for CompSeatCall {
+    fn path(_c: Self) -> str { CompSeatCall.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.Comped) -> fragment.proto.org.Comped fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /orgs/comp/kind`: an operator changes a comped seat's kind.
+@derive(std.Json, shape.Serde)
+pub struct CompKind {
+    pub by: str,
+    pub seat: str,
+    pub kind: fragment.proto.org.SeatKind,
+}
+
+pub const CompKind.PATH: str = "/orgs/comp/kind"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.OrgMember> for CompKind {
+    fn path(_c: Self) -> str { CompKind.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.OrgMember) -> fragment.proto.org.OrgMember fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /orgs/comp/end`: an operator ends a comp. An admin keeps their
+/// place, seatless; anyone else's row goes. Answers the row as it was.
+@derive(std.Json, shape.Serde)
+pub struct EndComp {
+    pub by: str,
+    pub seat: str,
+}
+
+pub const EndComp.PATH: str = "/orgs/comp/end"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.OrgMember> for EndComp {
+    fn path(_c: Self) -> str { EndComp.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.OrgMember) -> fragment.proto.org.OrgMember fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /orgs/mine`: the asker's seat, org, and the seats offered them,
+/// and who they are (`GET /api/seat` asks their ledger too).
+@derive(std.Json, shape.Serde)
+pub struct Mine {
+    pub by: fragment.cell.registry.calls.By,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Mined {
+    pub person: str,
+    pub mine: fragment.proto.org.MySeat,
+}
+
+pub const Mine.PATH: str = "/orgs/mine"
+impl fragment.cell.registry.calls.Call<Mined> for Mine {
+    fn path(_c: Self) -> str { Mine.PATH }
+    fn checked(_c: Self, move answer: Mined) -> Mined fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /orgs/sleeps`: a seat's holder lets their always-on computer sleep, or not.
+@derive(std.Json, shape.Serde)
+pub struct Sleeps {
+    pub by: fragment.cell.registry.calls.By,
+    pub sleeps: bool,
+}
+
+pub const Sleeps.PATH: str = "/orgs/sleeps"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.MySeat> for Sleeps {
+    fn path(_c: Self) -> str { Sleeps.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.MySeat) -> fragment.proto.org.MySeat fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /orgs/view`: an org, to one of its admins (`org` none: theirs), or
+/// to an operator (`by` none: the router checked them; `org` named).
+@derive(std.Json, shape.Serde)
+pub struct OrgOf {
+    pub by: Option<fragment.cell.registry.calls.By>,
+    pub org: Option<str>,
+}
+
+pub const OrgOf.PATH: str = "/orgs/view"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.OrgView> for OrgOf {
+    fn path(_c: Self) -> str { OrgOf.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.OrgView) -> fragment.proto.org.OrgView fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /orgs/sync`: a person's plan is pushed again, if they hold a seat
+/// (their computer was just made, and learns whether it stays awake). Its
+/// maker answers its failure, so it is asked again (cell/src/orgs.rs).
+@derive(std.Json, shape.Serde)
+pub struct SyncSeat {
+    pub person: str,
+}
+
+pub const SyncSeat.PATH: str = "/orgs/sync"
+impl fragment.cell.registry.calls.Call<fragment.cell.error.Nothing> for SyncSeat {
+    fn path(_c: Self) -> str { SyncSeat.PATH }
+    fn checked(_c: Self, move answer: fragment.cell.error.Nothing) -> fragment.cell.error.Nothing fails { fragment.cell.error.CellError } { answer }
+}
+
+// ------------------------------------------------------------- rows

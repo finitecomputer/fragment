@@ -1,0 +1,253 @@
+/// What its owner sends together is one message, as Hermes' own Telegram
+/// connector gathers it (plugins/platforms/telegram/adapter.py, in the
+/// pinned Hermes image): a long paste its app splits, an album (Telegram
+/// sends each of its photos as a message of its own, the caption on one),
+/// a burst of photos, and a text sent just before a file. Each message
+/// they send is a part of the chat's open batch, kept in this chat's
+/// database (`gather`), and its file is kept as it comes (`kept`). A batch
+/// is of one kind (`kind_of`): words, a burst of photos, one album, or
+/// another file. Words join words; a file claims the words open just
+/// before it (Hermes' #33270), the batch then its kind; an edit of a
+/// message still gathering joins that message, and a message whose run
+/// was slower than the next one's joins the batch of the message Telegram
+/// sent after it, in its place. Quiet, a batch takes no other part, nor
+/// does one a lost run left. The batch goes as one
+/// message once nothing more has come for its quiet period (`quiet_of`, each
+/// part starting it again) and every part's file is kept: the part that
+/// opened it leads, its run waiting (`job.sleep`, a step that outlives the
+/// app's isolate) and taking it (`take`), so a restart loses none of it.
+/// A batch carries at most what one message does: BATCH_PARTS_MAX parts
+/// (Telegram's album is 10), BATCH_FILES_MAX files (limits::
+/// FILES_PER_MESSAGE) and BATCH_TEXT_MAX_BYTES of words (the bridge's 32
+/// KiB), so it gathers for BATCH_PARTS_MAX quiet periods at most; a part
+/// past any of them, of another kind, or a reply to another message than
+/// the batch's, opens the next batch, which goes after it (a batch taken is
+/// kept until it went, `went`). Another part's file still coming holds its
+/// batch GATHER_READY_MS after the last part at most; one later than that
+/// goes as a message of its own. The leader's own file holds it while it
+/// comes (the platform's fetch, two minutes a try at most).
+///
+/// Hermes' quiet periods (`_text_batch_delay_for`, MEDIA_GROUP_WAIT_SECONDS,
+/// HERMES_TELEGRAM_MEDIA_BATCH_DELAY_SECONDS): words that come to at most
+/// 320 characters wait 0.18 s, at most 1,024 wait 0.24 s, and longer 1.5 s;
+/// words whose last part is 4,000 characters or more (where Telegram's app
+/// splits a paste) wait 2 s; an album 1.5 s; a burst of photos 0.8 s;
+/// another file nothing, once its words before it have come.
+namespace telegram
+
+const QUIET_SHORT_CHARS: i64 = 320
+const QUIET_SHORT_MS: i64 = 180
+const QUIET_MEDIUM_CHARS: i64 = 1024
+const QUIET_MEDIUM_MS: i64 = 240
+const QUIET_WORDS_MS: i64 = 1500
+const SPLIT_CHARS: i64 = 4000
+const QUIET_SPLIT_MS: i64 = 2000
+const QUIET_ALBUM_MS: i64 = 1500
+const QUIET_PHOTOS_MS: i64 = 800
+const GATHER_READY_MS: i64 = 60_000
+// A batch waits for the one before it this long after it opened, at most
+// (that one's leader's own file, two fetches, and its minute for others');
+// one older than that, its run lost, holds no one.
+const GATHER_BEFORE_MS: i64 = 5 * 60_000
+// The leader's looks at its batch, at most (two steps each): its waits
+// grow with how long it has waited, to 10 s, so this covers
+// GATHER_BEFORE_MS and GATHER_READY_MS well within a run's JOB_STEPS_MAX.
+const GATHER_ROUNDS_MAX: i64 = 64
+const BATCH_PARTS_MAX: i64 = 10
+const BATCH_FILES_MAX: i64 = 8
+const BATCH_TEXT_MAX_BYTES: i64 = 30 * 1024
+// A batch whose leader never took it (its run held) is let go this long
+// after it opened, with its parts.
+const BATCH_KEPT_MS: i64 = 24 * 60 * 60_000
+// Parts' words are joined as paragraphs, so a part's quoted lines never
+// run on into the next one's.
+const PART_BREAK: str = "\n\n"
+
+/// A wait that grows with how long it has waited (`since`), 1 s to 10 s.
+fn grown(since: i64) -> i64 { if since < 1000 { 1000 } else if since > 10_000 { 10_000 } else { since } }
+
+/// A part's kind (above): words (an edit's too: its words alone); a photo,
+/// of a burst; an item of album `media_group_id`; another file.
+fn kind_of(m: std.json.Value, has_file: bool) -> str {
+    if !has_file { return "words" }
+    let album = applib.word(m, "media_group_id") ?? ""
+    if !album.is_empty() { return "album:${app.cut(album, 64)}" }
+    if js.at(m, "photo").is_array() { "photos" } else { "file" }
+}
+
+/// How long a batch of `kind` waits after its last part, as Hermes waits
+/// (above): `chars`, its words' characters, `last` its last part's.
+fn quiet_of(kind: str, chars: i64, last: i64) -> i64 {
+    if kind == "words" {
+        return if last >= SPLIT_CHARS { QUIET_SPLIT_MS } else if chars <= QUIET_SHORT_CHARS { QUIET_SHORT_MS } else if chars <= QUIET_MEDIUM_CHARS { QUIET_MEDIUM_MS } else { QUIET_WORDS_MS }
+    }
+    if kind == "photos" { return QUIET_PHOTOS_MS }
+    if kind.starts_with("album:") { QUIET_ALBUM_MS } else { 0 }
+}
+
+/// A number a statement answers.
+@derive(app.Shape) struct Count { n: i64 }
+
+/// The number `query` answers, if it answers a row.
+@inline(never)
+fn number(query: str, binds: [app.Bind]) -> Option<i64> needs { app.Host } fails { base.Oops } {
+    .Some((app.sql(query, binds)?.first<Count>()? ?? return .None).n)
+}
+
+/// How much longer batch `id` (of `kind`, its last part at `last`) is quiet
+/// for at `now`, as Hermes waits for what it holds (`quiet_of`): gathering
+/// (`gather`) and going (`take`) decide it alike.
+fn quiet_left(id: i64, kind: str, last: i64, now: i64) -> i64 needs { app.Host } fails { base.Oops } {
+    let words = number("SELECT COALESCE(SUM(chars), 0) AS n FROM parts WHERE batch = ? AND ready >= 0", [app.of(id)])? ?? 0
+    let final_part = number("SELECT chars AS n FROM parts WHERE batch = ? AND ready >= 0 ORDER BY update_id DESC LIMIT 1", [app.of(id)])? ?? 0
+    last + quiet_of(kind, words, final_part) - now
+}
+
+/// What a message is of its batch: its words as they go, which Telegram
+/// message it is, its words' digest, and the record it quotes.
+@derive(app.Shape)
+struct Part {
+    text: str,
+    @app.Shape(omit_empty) message: Option<std.json.Value>,
+    words: str,
+    @app.Shape(omit_empty) reply_to: Option<i64>,
+    @app.Shape(omit_empty) attachment: Option<Attached> = .None,
+}
+
+@derive(app.Shape) struct Gathering { update: i64, chat: i64, part: std.json.Value, bytes: i64, files: i64, @app.Shape(omit_empty) kind: Option<str>, @app.Shape(omit_empty) chars: Option<i64>, @app.Shape(omit_empty) edit: Option<bool> }
+@derive(app.Shape) struct Gathered { @app.Shape(omit_empty) batch: Option<i64> = .None, @app.Shape(omit_empty) lead: Option<bool> = .None, @app.Shape(omit_empty) unchanged: Option<bool> = .None }
+@derive(app.Shape) struct Batch { id: i64, opened: i64, taken: i64, kind: str, last: i64 }
+@derive(app.Shape) struct Held { n: i64, bytes: i64, files: i64 }
+@derive(app.Shape) struct Json { part: str }
+
+fn led(batch: i64, update: i64) -> Gathered needs { app.Host } fails { base.Oops } {
+    Gathered { batch: .Some(batch), lead: .Some(number("SELECT lead AS n FROM batches WHERE id = ?", [app.of(batch)])? == .Some(update)) }
+}
+
+/// The digest of what message `message` last said: a batch's, gone or not,
+/// else the record's.
+fn latest_words(chat: i64, message: Option<i64>) -> Option<str> needs { app.Host } fails { base.Oops } {
+    let row = app.sql("SELECT p.part FROM parts p JOIN batches b ON b.id = p.batch WHERE b.chat = ? AND p.message = ? ORDER BY p.update_id DESC LIMIT 1", [app.of(chat), app.of(message)])?.first<Json>()?
+    if row is .Some(latest) { return applib.word(app.value(latest.part)?, "words") }
+    let said = app.sql("SELECT seq, words FROM said WHERE chat = ? AND message = ?", [app.of(chat), app.of(message)])?.first<Quoted>()? ?? return .None
+    said.words
+}
+
+/// Whether the part fits batch `id`: at most what one message carries,
+/// and one quoted record (a reply to another is the next's).
+fn fits(id: i64, it: Gathering, reply_to: Option<i64>) -> bool needs { app.Host } fails { base.Oops } {
+    let held = app.sql("SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS bytes, COALESCE(SUM(files), 0) AS files FROM parts WHERE batch = ? AND ready >= 0", [app.of(id)])?.one<Held>()?
+    if reply_to.is_some() && number("SELECT 1 AS n FROM parts WHERE batch = ? AND ready >= 0 AND reply_to IS NOT NULL AND reply_to != ? LIMIT 1", [app.of(id), app.of(reply_to)])?.is_some() { return false }
+    held.n < BATCH_PARTS_MAX && held.files + it.files <= BATCH_FILES_MAX && held.bytes + it.bytes + PART_BREAK.len().to_i64() * held.n <= BATCH_TEXT_MAX_BYTES
+}
+
+/// The batch part `it` joins, or none: it opens one.
+fn joins(it: Gathering, kind: str, message: Option<i64>, reply_to: Option<i64>, now: i64) -> Option<i64> needs { app.Host } fails { base.Oops } {
+    // a batch a lost run left (older than GATHER_BEFORE_MS) takes no one.
+    // A part Telegram sent before one already gathered (its run slower to
+    // reach here) takes its place: it joins the batch of the part Telegram
+    // sent next after it, unless that batch was taken
+    let next = app.sql("SELECT b.id, b.opened, b.taken, b.kind, b.last FROM parts p JOIN batches b ON b.id = p.batch WHERE b.chat = ? AND p.update_id > ? ORDER BY p.update_id LIMIT 1", [app.of(it.chat), app.of(it.update)])?.first<Batch>()?
+    if next is .Some(b) { if b.taken == 0 && now - b.opened < GATHER_BEFORE_MS && fits(b.id, it, reply_to)? { return .Some(b.id) } }
+    // else the open batch: an edit joins its own message's batch;
+    // another part joins while the batch is still quiet (`quiet_left`):
+    // words join words, a burst its photos, an album its items, and a
+    // file claims the words just before it
+    let open = app.sql("SELECT id, opened, taken, kind, last FROM batches WHERE chat = ? AND joinable = 1 ORDER BY id DESC LIMIT 1", [app.of(it.chat)])?.first<Batch>()? ?? return .None
+    let mine = it.edit == .Some(true) && number("SELECT 1 AS n FROM parts WHERE batch = ? AND message = ? AND ready >= 0 LIMIT 1", [app.of(open.id), app.of(message)])?.is_some()
+    let kin = (open.kind == kind && kind != "file") || (open.kind == "words" && kind != "words")
+    if now - open.opened < GATHER_BEFORE_MS && (mine || (kin && quiet_left(open.id, open.kind, open.last, now)? > 0)) && fits(open.id, it, reply_to)? { return .Some(open.id) }
+    let _ = app.sql("UPDATE batches SET joinable = 0 WHERE id = ?", [app.of(open.id)])?
+    .None
+}
+
+/// A message of its owner's, update `update` of chat `chat`, as a part of
+/// the chat's open batch (above): its `part` ({text, message, words,
+/// reply_to?}), its `kind` (`kind_of`), its words' `chars`, and how much of
+/// a message it takes (`bytes` of words, `files`). The part that opens a
+/// batch leads it. Taken once: the same update again answers as it did.
+/// An `edit` whose words are its message's latest (a batch's, gone or
+/// not, else the record's) is nothing new (`unchanged`), decided here, at
+/// once with its gathering.
+fn gather(it: Gathering, _: app.Call) -> Gathered needs { app.Host } fails { base.Oops } {
+    let now = app.now()
+    let kind = it.kind.clone() ?? "words"
+    if number("SELECT batch AS n FROM parts WHERE update_id = ?", [app.of(it.update)])? is .Some(had) { return led(had, it.update)? }
+    for old in app.sql("SELECT id AS n FROM batches WHERE opened < ?", [app.of(now - BATCH_KEPT_MS)])?.all<Count>()? { let_go(old.n)? }
+    let (message, reply_to) = (whole(it.part, "message"), whole(it.part, "reply_to"))
+    if it.edit == .Some(true) {
+        let words = latest_words(it.chat, message)?
+        if words.is_some() && words == applib.word(it.part, "words") { return Gathered { unchanged: .Some(true) } }
+    }
+    let open = joins(it, kind, message, reply_to, now)?
+    let batch = open ?? number("INSERT INTO batches (chat, lead, opened, last, joinable, kind) VALUES (?, ?, ?, ?, 1, ?) RETURNING id AS n", [app.of(it.chat), app.of(it.update), app.of(now), app.of(now), app.of(kind)])? ?? base.broken("a row put in answers its id")
+    // words a file claimed are that file's batch
+    if open.is_some() { let _ = app.sql("UPDATE batches SET last = ?, kind = CASE WHEN kind = 'words' THEN ? ELSE kind END WHERE id = ?", [app.of(now), app.of(kind), app.of(batch)])? }
+    let chars = std.num.max(it.chars ?? 0, 0i64)
+    let ready = if it.files > 0 { 0i64 } else { 1 }
+    let _ = app.sql("INSERT INTO parts (update_id, batch, ready, bytes, files, message, reply_to, part, chars) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [app.of(it.update), app.of(batch), app.of(ready), app.of(it.bytes), app.of(it.files), app.of(message), app.of(reply_to), app.of(app.json(it.part)), app.of(chars)])?
+    led(batch, it.update)?
+}
+
+@derive(app.Shape) struct Keeping { update: i64, @app.Shape(omit_empty) attachment: Option<std.json.Value> }
+@derive(app.Shape) struct Left { left: bool }
+
+/// Part `update`'s file kept (`attachment`), or lost (none): ready to go,
+/// or left out. `left`: its batch went without it, so it goes alone.
+fn kept(it: Keeping, _: app.Call) -> Left needs { app.Host } fails { base.Oops } {
+    let row = app.sql("SELECT part FROM parts WHERE update_id = ?", [app.of(it.update)])?.first<Json>()? ?? return Left { left: true }
+    match it.attachment {
+        .Some(a) => { let _ = app.sql("UPDATE parts SET ready = 1, part = ? WHERE update_id = ?", [app.of(app.json(app.with(app.value(row.part)?, "attachment", a))), app.of(it.update)])? }
+        .None => { let _ = app.sql("UPDATE parts SET ready = -1 WHERE update_id = ?", [app.of(it.update)])? }
+    }
+    Left { left: false }
+}
+
+@derive(app.Shape) struct Taking { batch: i64, @app.Shape(omit_empty) last: Option<bool> = .None }
+@derive(app.Shape) struct Taken { @app.Shape(omit_empty) wait: Option<i64> = .None, @app.Shape(omit_empty) parts: Option<Vec<std.json.Value>> = .None }
+@derive(app.Shape) struct Whole { chat: i64, opened: i64, last: i64, joinable: i64, taken: i64, kind: str }
+
+/// How much longer batch `b` waits: for the one before it, for its own
+/// quiet, or for its parts' files; nothing once it may go.
+fn wait_of(batch: i64, b: Whole, now: i64) -> Option<i64> needs { app.Host } fails { base.Oops } {
+    // the batch before it goes first, until it went: one a run lost
+    // (older than GATHER_BEFORE_MS) holds no one
+    let before = number("SELECT 1 AS n FROM batches WHERE chat = ? AND id < ? AND opened > ? LIMIT 1", [app.of(b.chat), app.of(batch), app.of(now - GATHER_BEFORE_MS)])?.is_some()
+    if before && now - b.opened < GATHER_BEFORE_MS { return .Some(grown(now - b.opened)) }
+    let quiet = quiet_left(batch, b.kind, b.last, now)?
+    if b.joinable == 1 && quiet > 0 { return .Some(quiet) }
+    let coming = number("SELECT COUNT(*) AS n FROM parts WHERE batch = ? AND ready = 0", [app.of(batch)])? ?? 0
+    if coming > 0 && now - b.last < GATHER_READY_MS { .Some(grown(now - b.last)) } else { .None }
+}
+
+/// Batch `batch`'s parts ready to go, in the order Telegram sent them,
+/// once it may go (above), the batch kept until it went (`went`); else
+/// how long to `wait`. `last`: its leader's last look, which takes what
+/// is ready.
+fn take(it: Taking, _: app.Call) -> Taken needs { app.Host } fails { base.Oops } {
+    let b = app.sql("SELECT chat, opened, last, joinable, taken, kind FROM batches WHERE id = ?", [app.of(it.batch)])?.first<Whole>()? ?? return Taken { parts: .Some([]) }
+    if b.taken == 1 { return Taken { parts: .Some([]) } }
+    if it.last != .Some(true) {
+        let wait = wait_of(it.batch, b, app.now())?
+        if wait.is_some() { return Taken { wait } }
+    }
+    let parts: Vec<std.json.Value> = []
+    for r in app.sql("SELECT part FROM parts WHERE batch = ? AND ready = 1 ORDER BY update_id", [app.of(it.batch)])?.all<Json>()? { parts.push(app.value(r.part)?) }
+    // those taken are kept until it went (an edit is weighed against
+    // them); a file still coming goes on its own (`kept`: `left`)
+    for query in ["DELETE FROM parts WHERE batch = ? AND ready != 1", "UPDATE parts SET ready = 2 WHERE batch = ?", "UPDATE batches SET joinable = 0, taken = 1 WHERE id = ?"] { let _ = app.sql(query, [app.of(it.batch)])? }
+    Taken { parts: .Some(parts) }
+}
+
+@derive(app.Shape) struct Went { batch: i64 }
+
+fn let_go(batch: i64) needs { app.Host } fails { base.Oops } {
+    for query in ["DELETE FROM parts WHERE batch = ?", "DELETE FROM batches WHERE id = ?"] { let _ = app.sql(query, [app.of(batch)])? }
+}
+
+/// Batch `batch` went (or had nothing to go), its parts with it: the next
+/// may go.
+fn went(it: Went, _: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    let_go(it.batch)?
+    Done { ok: true }
+}

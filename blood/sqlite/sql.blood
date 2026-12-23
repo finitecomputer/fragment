@@ -1,0 +1,27 @@
+/// `rusqlite::params!`: `[sql.of(id), sql.of(name)]`.
+namespace sql
+
+/// A number, a bool, a string, or an `Option` of one (none is NULL), as it
+/// is bound.
+pub fn of<T: std.Json>(x: T) -> rusqlite.Value {
+    let v = js.of(x)
+    match v {
+        .Null => rusqlite.Value.Null,
+        .Bool { value } => rusqlite.Value.Integer(if value { 1 } else { 0 }),
+        .Number { .. } => match v.as_i64() {
+            .Some(n) => rusqlite.Value.Integer(n),
+            .None => rusqlite.Value.Real(base.must(v.as_f64(), "a number SQLite binds")),
+        },
+        .Str { value } => rusqlite.Value.Text(value.clone()),
+        .List { .. } | .Object { .. } => base.broken("SQLite binds no list or object"),
+    }
+}
+
+/// A BLOB.
+pub fn blob(b: [u8]) -> rusqlite.Value {
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(b)
+    rusqlite.Value.Blob(bytes)
+}
+
+pub fn row(move values: Vec<rusqlite.Value>) -> Vec<rusqlite.Value> { values }

@@ -1,0 +1,617 @@
+/// The deployment's keys, held in its Cloudflare Secrets Store and bound to
+/// the platform Worker by name (docs/secrets.md; the bindings' names are
+/// `fragment_core::secrets_store`'s): the host secret that seals values at
+/// rest, the code.storage org key, WorkOS's client id and API key, Stripe's,
+/// the keys of the models the route runs on OpenAI-compatible APIs (Finite
+/// Private's), the operator's keys a computer's swap sends, and the key the
+/// admin asks private homes with; and what is
+/// derived from the
+/// host secret: the key placeholders' tags are made with (`tag_keys`).
+/// This file is the one place the cell reads them (`secret`), through a
+/// per-isolate cache that holds a value at most a minute
+/// (`secrets_store::CACHE_MS_MAX`), so a value set again in the store is in
+/// use everywhere within a minute, with no deploy.
+///
+/// Only the platform Worker's env holds the bindings. An app runs in an
+/// isolate of its own from the Worker Loader, with an env the platform
+/// builds (`js::app_env`), so no author code can name one. A value sealed
+/// here names the Durable Object that sealed it (its class and id:
+/// `scope`), so it opens only there.
+namespace fragment.cell.keys
+
+/// The longest code.storage token signed, as for an editor's storage token.
+priv const JWT_TTL_MAX_S: i64 = 900
+priv const CODESTORAGE_SCOPES: [str; 4] = ["git:read", "git:write", "repo:write", "org:read"]
+/// A WorkOS call's deadline, its answer read whole, and how much of it is
+/// read (its answers are a user, a token, or a link: a few KiB).
+pub const VENDOR_TIMEOUT: std.time.Duration = std.time.seconds(30)
+priv const VENDOR_ANSWER_MAX_BYTES: u64 = 64 * 1024
+/// A glance's query to Workers Observability: its deadline (the queries run
+/// together, so the page waits about this at most), and its answer read
+/// whole (`glance::GROUPS_MAX` groups of a computer's id each: some 200 KB).
+priv const OBSERVABILITY_TIMEOUT: std.time.Duration = std.time.seconds(20)
+priv const OBSERVABILITY_ANSWER_MAX_BYTES: u64 = 1024 * 1024
+
+/// What each binding read last (`secrets_store::Cache`: a minute at most).
+pub fn CACHE() -> worker.RefCell<fragment.core.secrets_store.Cache> needs { worker.Host } {
+    worker.local("fragment.cell.keys.CACHE", { => fragment.core.secrets_store.Cache.new() })
+}
+
+/// The org key, parsed, and the PEM it was parsed from: parsed again
+/// only when the store's value changes.
+pub fn ORG_KEY() -> worker.RefCell<Option<(str, fragment.core.codestorage.OrgKey)>> needs { worker.Host } {
+    worker.local("fragment.cell.keys.ORG_KEY", { => .None })
+}
+
+/// Whether the deployment binds `binding` (a deploy binds what its config
+/// names; dev and the e2e, what devstack seeds). Anything else under that
+/// name, a Worker secret an earlier deploy left among them, is no binding.
+pub fn bound(env: worker.Env, binding: str) -> bool needs { worker.Host } {
+    (try env.secret_store(binding)).is_ok()
+}
+
+/// The secret bound as `binding`, read through the cache; `None` when
+/// nothing is bound there. A binding whose secret the store does not hold,
+/// or holds empty, is an error: the deploy checks every one exists first.
+priv fn secret(env: worker.Env, binding: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now_ms = fragment.cell.js.now_ms()
+    if CACHE().get().fresh(binding, now_ms).map({ move x => x.clone() }) is .Some(value) {
+        return .Some(value)
+    }
+    let .Ok(bound) = try env.secret_store(binding) else { return .None }
+    let read = bound.get() catch { e => fail fragment.cell.error.CellError.host("the secret bound as $binding could not be read from the store: $e") }
+    let value = (read.map({ move v => "${v.trim()}" }) ?? std.Default.default())
+    if value.is_empty() {
+        fail fragment.cell.error.CellError.host("the secret bound as $binding is missing from the store, or empty")
+    }
+    CACHE().with({ mut it => it.put(binding, value.clone(), now_ms) })
+    .Some(value)
+}
+
+/// The secret bound as `binding`, which this fleet must have.
+priv fn required(env: worker.Env, binding: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (secret(env, binding)? ?? fail fragment.cell.error.CellError.host("no secret is bound as $binding (cargo xtask deploy binds it from the config)"))
+}
+
+/// The Durable Object `class` whose state is `state`, as a sealed value
+/// names it.
+pub fn scope(class: str, state: worker.State) -> str needs { worker.Host } {
+    "$class:${state.id()}"
+}
+
+/// The host secrets, the current one first: the previous one after it
+/// while a rotation runs. None at all when no host secret is bound (which
+/// `seal` refuses).
+priv fn host_secrets(env: worker.Env) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(current) = secret(env, fragment.core.secrets_store.HOST_SECRET)? else { return [] }
+    let hosts = [current]
+    if secret(env, fragment.core.secrets_store.HOST_SECRET_PREVIOUS)? is .Some(previous) {
+        hosts.push(previous)
+    }
+    assert ((hosts.len()) >= 1 && (hosts.len()) <= 2) // the current host secret, and at most one before it
+    hosts
+}
+
+priv fn sealing(e: fragment.core.seal.SealError) -> fragment.cell.error.CellError {
+    match e {
+        .Malformed | .TooLarge(_) => fragment.cell.error.CellError.invalid("$e"),
+        .NoHostSecret | .WeakHostSecret | .UnknownKey(_) | .Corrupt => fragment.cell.error.CellError.host("$e"),
+    }
+}
+
+/// `plaintext`, sealed for `scope`.
+pub fn seal(env: worker.Env, scope: str, plaintext: [u8]) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let hosts = host_secrets(env)?
+    let hosts: Vec<str> = hosts.map({ x => x.clone() })
+    fragment.core.seal.seal(hosts, scope, plaintext, fragment.cell.js.random_12()) catch { e => fail sealing(e) }
+}
+
+pub struct Opened {
+    pub plaintext: Vec<u8>,
+    /// The value sealed again under the current host secret (it was sealed
+    /// under a previous one): store it.
+    pub resealed: Option<str>,
+}
+
+/// Opens a value sealed for `scope`.
+pub fn open(env: worker.Env, scope: str, sealed: str) -> Opened needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let hosts = host_secrets(env)?
+    let hosts: Vec<str> = hosts.map({ x => x.clone() })
+    let opened = fragment.core.seal.open(hosts, scope, sealed) catch { e => fail sealing(e) }
+    let resealed: Option<str> = if opened.stale {
+        let again = fragment.core.seal.seal(hosts, scope, opened.plaintext, fragment.cell.js.random_12()) catch { e => fail sealing(e) }
+        .Some(again)
+    } else { .None }
+    Opened { plaintext: opened.plaintext, resealed }
+}
+
+/// A new nostr key: (public key hex, its secret sealed for `scope`).
+pub fn nostr_keypair(env: worker.Env, scope: str) -> (str, str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let keys = new_nostr_keys()
+    ("${keys.pubkey_hex()}", seal(env, scope, base.bytes(keys.secret_hex()))?)
+}
+
+priv fn new_nostr_keys() -> fragment.nip98.Keys needs { worker.Host } {
+    loop {
+        // a 32-byte string outside the curve's order is astronomically rare; draw again
+        if fragment.nip98.Keys.from_secret_hex(fragment.cell.js.random_hex(32)) is .Some(k) {
+            break k
+        }
+    }
+}
+
+/// What a person's own key is sealed for: that person alone, so a sealed
+/// key moved to another person's row does not open.
+pub fn person_scope(identity: str) -> str {
+    "person:$identity"
+}
+
+/// A new person's own key (docs/cloudflare-v1.md, decisions 45 and 46):
+/// (its public key hex, its secret sealed for the person it makes).
+pub fn person_keypair(env: worker.Env) -> (str, str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let keys = new_nostr_keys()
+    let pubkey = "${keys.pubkey_hex()}"
+    let sealed = seal(env, person_scope(fragment.core.npub.identity_of(pubkey)), base.bytes(keys.secret_hex()))?
+    (pubkey, sealed)
+}
+
+/// What a connection's key (an MCP client's: registry/object/oauth.rs)
+/// is sealed for: that key alone, so a sealed secret moved to another
+/// key's row does not open.
+pub fn connection_scope(key: str) -> str {
+    "connection:$key"
+}
+
+/// A new connection's key: (its public key hex, its secret sealed for it).
+pub fn connection_keypair(env: worker.Env) -> (str, str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let keys = new_nostr_keys()
+    let pubkey = "${keys.pubkey_hex()}"
+    let sealed = seal(env, connection_scope(pubkey), base.bytes(keys.secret_hex()))?
+    (pubkey, sealed)
+}
+
+/// A code.storage JWT for the configured org: (token, expiry in ms).
+pub fn codestorage_token(env: worker.Env, org: str, repo: str, sub: str, scopes: [str], ttl_s: i64) -> (str, i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert (ttl_s >= 1 && ttl_s <= JWT_TTL_MAX_S) // a code.storage token lives 1..={JWT_TTL_MAX_S} s, not {ttl_s}
+    assert !scopes.is_empty() && scopes.all({ s => seq.has(CODESTORAGE_SCOPES, s) }) // scopes are some of {CODESTORAGE_SCOPES:?}
+    let pem = required(env, fragment.core.secrets_store.CODESTORAGE_KEY)?
+    let iat = fragment.cell.js.now_ms() / 1000
+    let claims = fragment.core.codestorage.Claims { iss: org.clone(), sub: sub.clone(), repo: repo.clone(), scopes, iat, exp: iat + ttl_s }
+    let key = match ORG_KEY().get() {
+        .Some((from, key)) if from == pem => key,
+        _ => {
+            let key = fragment.core.codestorage.OrgKey.from_pem(pem) catch { e => fail fragment.cell.error.CellError.host("${fragment.core.secrets_store.CODESTORAGE_KEY}: $e") }
+            ORG_KEY().set(.Some((pem, key.clone())))
+            key
+        },
+    }
+    let token = key.token(claims)
+    (token, (iat + ttl_s) * 1000)
+}
+
+/// The WorkOS environment this fleet signs people in with: its client id
+/// (bound as `WORKOS_CLIENT`) and its API's base (`WORKOS_API_URL`).
+pub struct WorkOs {
+    pub client_id: str,
+    pub api: str,
+}
+
+/// Who vouches for a person's subject: this environment. A person is
+/// keyed by `(issuer, subject)`, so finite.computer's login (another
+/// environment) is another issuer (docs/cloudflare-v1.md, R15).
+pub fn WorkOs.issuer(me: WorkOs) -> str {
+    "workos:${me.client_id}"
+}
+
+/// One query of the operators' glance (`fragment_core::glance::Question`)
+/// to the account's Workers Observability, with its read-only key (bound
+/// as `OBSERVABILITY_READ`): Cloudflare's answer, whatever its status (an
+/// error is in it: `glance::uniq_of`), read whole within
+/// `OBSERVABILITY_TIMEOUT` and `OBSERVABILITY_ANSWER_MAX_BYTES`.
+pub fn observability_query(env: worker.Env, o: fragment.cell.config.ObservabilityConfig, body: std.json.Value) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let key = required(env, fragment.core.secrets_store.OBSERVABILITY_READ)?
+    let headers = worker.Headers.new()
+    headers.set("content-type", "application/json") catch { e => fail e.cell() }
+    headers.set("authorization", "Bearer $key") catch { e => fail e.cell() }
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Post)
+    init.with_headers(headers)
+    init.with_body(.Some(worker.JsValue.from_str("${shape.text(body)}")))
+    let req = worker.Request.new_with_init("${o.api}/accounts/${o.account_id}/workers/observability/telemetry/query", init) catch { e => fail e.cell() }
+    let a = fragment.cell.cs.fetch_all(req, OBSERVABILITY_TIMEOUT, OBSERVABILITY_ANSWER_MAX_BYTES) catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "Workers Observability did not answer: ${e.message()}") }
+    if a.cut {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "Workers Observability answered more than $OBSERVABILITY_ANSWER_MAX_BYTES bytes")
+    }
+    shape.decode_bytes(a.body) catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "Workers Observability answered ${a.status} with no JSON: ${js.says(e)}") }
+}
+
+/// The account's restricted Stripe key (bound as `STRIPE_KEY`).
+pub fn stripe_key(env: worker.Env) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    required(env, fragment.core.secrets_store.STRIPE_KEY)?
+}
+
+/// This deployment's webhook endpoint's signing secret: bound as
+/// `STRIPE_WEBHOOK`, or, on a branch deployment, the Worker secret its
+/// deploy uploads with its own endpoint's (`FRAGMENT_STRIPE_WEBHOOK`;
+/// decision 58), as it does the test secret.
+pub fn stripe_webhook_secret(env: worker.Env) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if secret(env, fragment.core.secrets_store.STRIPE_WEBHOOK)? is .Some(s) {
+        return s
+    }
+    let branch = !fragment.cell.config.Config.from_env(env).host_label_suffix().is_empty()
+    let worker = (try env.secret("FRAGMENT_STRIPE_WEBHOOK")).ok().map({ move s => "${s.to_string().trim()}" }).filter({ s => !s.is_empty() })
+    match (branch, worker) {
+        (true, .Some(s)) => s,
+        _ => fail fragment.cell.error.CellError.host("no secret is bound as ${fragment.core.secrets_store.STRIPE_WEBHOOK} (cargo xtask deploy binds it from the config)"),
+    }
+}
+
+/// The fleet's WorkOS environment, when sign-in is configured (`cfg.workos`).
+pub fn workos<C: fragment.cell.config.Connecting>(env: worker.Env, cfg: C) -> WorkOs needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let api = cfg.workos()?.api
+    let client_id = required(env, fragment.core.secrets_store.WORKOS_CLIENT)?
+    WorkOs { client_id, api }
+}
+
+/// POSTs `body` as JSON with a bearer key: (status, JSON answer or null),
+/// read whole within `VENDOR_TIMEOUT`. Not reaching the host in time is
+/// `UpstreamFailed`; an answer over `VENDOR_ANSWER_MAX_BYTES` is null.
+priv fn post_json(url: str, method: worker.Method, bearer: Option<str>, body: Option<std.json.Value>, host: str) -> (u16, std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (status, bytes) = post(url, method, bearer, body, host)?
+    (status, (shape.decode_bytes(bytes) ?? std.json.Value.Null))
+}
+
+/// `post_json`'s request: (status, the answer's bytes, none when it was cut
+/// at `VENDOR_ANSWER_MAX_BYTES`), for a caller that reads its own type.
+priv fn post(url: str, method: worker.Method, bearer: Option<str>, body: Option<std.json.Value>, host: str) -> (u16, Vec<u8>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let headers = worker.Headers.new()
+    headers.set("content-type", "application/json") catch { e => fail e.cell() }
+    if bearer is .Some(key) {
+        headers.set("authorization", "Bearer $key") catch { e => fail e.cell() }
+    }
+    let init = worker.RequestInit.new()
+    init.with_method(method)
+    init.with_headers(headers)
+    if body is .Some(b) {
+        init.with_body(.Some(worker.JsValue.from_str("${shape.text(b)}")))
+    }
+    let req = worker.Request.new_with_init(url, init) catch { e => fail e.cell() }
+    let a = fragment.cell.cs.fetch_all(req, VENDOR_TIMEOUT, VENDOR_ANSWER_MAX_BYTES) catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "$host did not answer: ${e.message()}") }
+    (a.status, if a.cut { [] } else { a.body })
+}
+
+/// An own key's sign-in code exchanged at its provider for the person's
+/// key (`fragment_core::own_signin`): (status, the provider's answer). No
+/// secret of the deployment's goes with it.
+pub fn own_key_exchange(url: str, move body: std.json.Value, host: str) -> (u16, std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    post_json(url, worker.Method.Post, .None, .Some(body), host)?
+}
+
+/// WorkOS's code exchange with the API key added: (status, WorkOS's
+/// answer's bytes, which its caller reads as the fields it keeps: never
+/// the refresh token, as the platform keeps its own session).
+pub fn workos_authenticate(env: worker.Env, api: str, client_id: str, code: str) -> (u16, Vec<u8>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let key = required(env, fragment.core.secrets_store.WORKOS_KEY)?
+    let payload = js.obj([
+        ("client_id", shape.of(client_id)),
+        ("client_secret", shape.of(key)),
+        ("grant_type", js.text("authorization_code")),
+        ("code", shape.of(code)),
+    ])
+    post("$api/user_management/authenticate", worker.Method.Post, .None, .Some(payload), "WorkOS")?
+}
+
+/// A WorkOS Pipes access token for `user`'s account at `provider`
+/// (`POST /data-integrations/{provider}/token`): (status, WorkOS's answer,
+/// `{active, access_token: {access_token, expires_at, …}}` or `{active:
+/// false, error}`). Asked only to swap a token in, or to revoke the grant
+/// behind one at a disconnect: it may refresh one. `account` names one of
+/// several (its id, with the plural opt-in, in the body as WorkOS' SDK
+/// sends them); None is the compatibility connection's, as with one.
+pub fn pipes_token(env: worker.Env, api: str, provider: str, user: str, account: Option<str>) -> (u16, std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    pipes_vend(env, api, provider, user, account, "token")?
+}
+
+/// `user`'s credential for `provider` beside what Pipes keeps of its
+/// provider's token answers (WorkOS Pipes' vend, `POST
+/// /data-integrations/{provider}/credentials`): `{active, credential:
+/// {value, metadata, …}}`, or `{active: false, error}`. A connection with an
+/// account host asks it, to learn its account's host (`metadata`). As
+/// `pipes_token`, `account` names one of several.
+pub fn pipes_credential(env: worker.Env, api: str, provider: str, user: str, account: Option<str>) -> (u16, std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    pipes_vend(env, api, provider, user, account, "credentials")?
+}
+
+priv fn pipes_vend(env: worker.Env, api: str, provider: str, user: str, account: Option<str>, what: str) -> (u16, std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert fragment.core.catalog.valid_name(provider) // a provider is checked before WorkOS is asked
+    let key = required(env, fragment.core.secrets_store.WORKOS_KEY)?
+    let body = match account {
+        .Some(id) => {
+            assert fragment.core.connection_accounts.valid_account_id(id) // an account Pipes listed
+            js.obj([("user_id", shape.of(user)), ("connected_account_id", shape.of(id)), ("supports_multiple_connections", js.yes(true))])
+        }
+        .None => js.obj([("user_id", shape.of(user))]),
+    }
+    post_json("$api/data-integrations/$provider/$what", worker.Method.Post, .Some(key), .Some(body), "WorkOS")?
+}
+
+/// Every account `user` holds at each provider, with no token (WorkOS
+/// Pipes' plural list, `GET /user_management/users/{user}/data_providers?
+/// supports_multiple_connections=true`): its answer, which
+/// `connection_accounts::listed` reads for each provider.
+pub fn pipes_accounts(env: worker.Env, api: str, user: str) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if user.is_empty() || !base.bytes(user).all({ b => std.text.is_ascii_alnum(b) || b == '_' }) {
+        fail fragment.cell.error.CellError.host("a WorkOS user id that is no token: ${base.quoted(user)}")
+    }
+    let key = required(env, fragment.core.secrets_store.WORKOS_KEY)?
+    let (status, answer) = post_json("$api/user_management/users/$user/data_providers?supports_multiple_connections=true", worker.Method.Get, .Some(key), .None, "WorkOS")?
+    // a user WorkOS no longer knows (deleted there) holds no account: so a
+    // wipe of their person finishes (`connections::wipe`), and their
+    // connections read as none
+    if status == 404 {
+        return js.obj([("object", js.text("list")), ("data", js.list([]))])
+    }
+    if status != 200 {
+        fragment.cell.error.vendor_said("WorkOS", "list connected accounts", status, (js.at(answer, "message").as_str() ?? std.Default.default()))
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "WorkOS did not list the connected accounts ($status)")
+    }
+    answer
+}
+
+/// A connection's state, without a token (WorkOS Pipes' connected account,
+/// `GET /user_management/users/{user}/connected_accounts/{provider}`):
+/// what Pipes says of `user`'s account at `provider`, never minting or
+/// refreshing a token. 404 is no account.
+pub fn pipes_state(env: worker.Env, api: str, provider: str, user: str) -> fragment.core.connection_accounts.PipesAccount needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert fragment.core.catalog.valid_name(provider) // a provider is checked before WorkOS is asked
+    // it goes in a path: a user id is WorkOS' token (`user_01…`), nothing else
+    if user.is_empty() || !base.bytes(user).all({ b => std.text.is_ascii_alnum(b) || b == '_' }) {
+        fail fragment.cell.error.CellError.host("a WorkOS user id that is no token: ${base.quoted(user)}")
+    }
+    let key = required(env, fragment.core.secrets_store.WORKOS_KEY)?
+    let (status, answer) = post_json("$api/user_management/users/$user/connected_accounts/$provider", worker.Method.Get, .Some(key), .None, "WorkOS")?
+    match status {
+        200 => fragment.core.connection_accounts.described(answer),
+        404 => fragment.core.connection_accounts.PipesAccount.none(),
+        s => {
+            fragment.cell.error.vendor_said("WorkOS", "connected account", s, (js.at(answer, "message").as_str() ?? std.Default.default()))
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "WorkOS did not say whether $provider is connected ($s)")
+        }
+    }
+}
+
+/// Standard OAuth code exchange. Called only by the Registry after consuming
+/// the browser/session/provider-bound transaction. No redirects, retries or
+/// response-body diagnostics: these messages carry credentials. Its client
+/// authenticates as its row says (`client_auth`): its secret in the form,
+/// or in an HTTP Basic header.
+pub fn connection_exchange(env: worker.Env, cfg: fragment.cell.config.Registry, provider: str, o: fragment.core.catalog.ConnectionOAuth, callback: str, code: str, verifier: str) -> (u16, std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !o.exchange.starts_with("https://") && !cfg.egress_local { fail fragment.cell.error.CellError.host("a local OAuth endpoint is disabled on this fleet") }
+    let secret = required(env, fragment.core.secrets_store.connection_secret(provider))?
+    let auth = (cfg.providers.get(provider).map({ move p => p.client_auth }) ?? std.Default.default())
+    let (authorization, form) = fragment.core.connection_signin.exchange(o, auth, callback, code, verifier, secret)
+    confidential_request(o.exchange, worker.Method.Post, "application/x-www-form-urlencoded", authorization, form)?
+}
+
+/// A held connection's refresh (RFC 6749 §6; a self-hosted box's custody,
+/// `held_connections`): its refresh token sent to its row's token
+/// endpoint, as its client authenticates at the code's exchange. As that
+/// exchange, no redirects, retries or diagnostics: both directions carry
+/// credentials.
+pub fn connection_refresh(env: worker.Env, provider: str, o: fragment.core.catalog.ConnectionOAuth, refresh: str) -> (u16, std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cfg = fragment.cell.config.Config.from_env(env)
+    if !o.exchange.starts_with("https://") && !cfg.egress_local { fail fragment.cell.error.CellError.host("a local OAuth endpoint is disabled on this fleet") }
+    let secret = required(env, fragment.core.secrets_store.connection_secret(provider))?
+    let auth = (cfg.providers.get(provider).map({ move p => p.client_auth }) ?? std.Default.default())
+    let (authorization, form) = fragment.core.held_connections.refresh_request(o, auth, refresh, secret)
+    confidential_request(o.exchange, worker.Method.Post, "application/x-www-form-urlencoded", authorization, form)?
+}
+
+/// A request that carries a credential, with `authorization` as its
+/// header of that name (a bearer key, or a client's HTTP Basic).
+priv fn confidential_request(url: str, method: worker.Method, content_type: str, authorization: Option<str>, body: str) -> (u16, std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let headers = worker.Headers.new()
+    headers.set("content-type", content_type) catch { e => fail e.cell() }
+    // its answer is read as JSON: said so, since a token endpoint may pick
+    // its answer's format by `Accept` (Salesforce's answers JSON, XML or a
+    // form)
+    headers.set("accept", "application/json") catch { e => fail e.cell() }
+    if authorization is .Some(a) { headers.set("authorization", a) catch { e => fail e.cell() } }
+    let init = worker.RequestInit.new()
+    init.with_method(method)
+    init.with_headers(headers)
+    init.with_redirect(worker.RequestRedirect.Manual)
+    init.with_body(.Some(worker.JsValue.from_str(body)))
+    let req = worker.Request.new_with_init(url, init) catch { e => fail e.cell() }
+    let a = fragment.cell.cs.fetch_all(req, VENDOR_TIMEOUT, VENDOR_ANSWER_MAX_BYTES) catch { _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "the connection provider did not answer; connect again") }
+    (a.status, if a.cut { std.json.Value.Null } else { (shape.decode_bytes(a.body) ?? std.json.Value.Null) })
+}
+
+/// The documented Pipes import API, after Fragment has validated and spent
+/// the transaction. A known 409 of the compatibility connection permits
+/// update, with the same body: a reconnect's grant (its scopes, its label)
+/// replaces the earlier one's. Where a person connects several accounts
+/// (`several`: the import the callback chose, and the grant's identifier,
+/// `connection_accounts::import_of`), another is added (`connection_intent:
+/// "add"`), and one connected before is updated by its id
+/// (`connected_account_id` and `connection_intent=reauthorize` in the
+/// query, as WorkOS' SDK sends them); Pipes' refusals of an addition are
+/// told apart (`connection_accounts::imported`). An uncertain outcome is
+/// never retried. Refresh stays at WorkOS, using the same OAuth client.
+/// What the tokens keep of their answer (`Tokens::metadata`, a connection's
+/// account host's) goes with an import that makes an account, never an
+/// update (WorkOS takes it on create alone; Pipes keeps it from the
+/// provider's refreshes after).
+pub fn pipes_import(env: worker.Env, api: str, provider: str, user: str, tokens: fragment.core.connection_signin.Tokens, account: Option<str>, several: Option<(fragment.core.connection_accounts.Import, Option<str>)>) -> fragment.core.connection_accounts.Imported needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert fragment.core.catalog.valid_name(provider)
+    if user.is_empty() || !base.bytes(user).all({ b => std.text.is_ascii_alnum(b) || b == '_' }) { fail fragment.cell.error.CellError.host("invalid WorkOS user id") }
+    let authorization = "Bearer ${required(env, fragment.core.secrets_store.WORKOS_KEY)?}"
+    let expires_at = tokens.expires_at(fragment.cell.js.now_ms())
+    let body = tokens.import_body(expires_at, account)
+    let import = match several {
+        .Some((import, identifier)) => {
+            body = fragment.core.connection_accounts.import_body(body, import, identifier)
+            import
+        }
+        .None => fragment.core.connection_accounts.Import.Compatibility,
+    }
+    let update = "${shape.text(body)}"
+    // an account host's grant: Pipes keeps its host only as an account is
+    // made (WorkOS takes `metadata` on create alone)
+    let replace = tokens.metadata().is_some()
+    if tokens.metadata() is .Some(m) {
+        js.put(mut body, "metadata", m.clone())
+    }
+    let create = "${shape.text(body)}"
+    let url = "$api/user_management/users/$user/connected_accounts/$provider"
+    let (status, answer) = match import {
+        .Reauthorize(id) => confidential_request("$url?${fragment.core.connection_accounts.reauthorize_query(id)}", worker.Method.Put, "application/json", .Some(authorization.clone()), update)?,
+        .Compatibility | .Add => confidential_request(url, worker.Method.Post, "application/json", .Some(authorization.clone()), create)?,
+    }
+    match (import, fragment.core.connection_accounts.imported(status, answer)) {
+        // one there already, of an account host: replaced, never updated,
+        // so its token and its host are always one grant's (an update would
+        // keep the earlier grant's host, another org's, beside this token).
+        // A delete that lands and a make that fails leaves none: the person
+        // connects again
+        (.Compatibility, .Conflict) if replace => {
+            pipes_delete(env, api, provider, user, .None)?
+            match fragment.core.connection_accounts.imported(confidential_request(url, worker.Method.Post, "application/json", .Some(authorization.clone()), create)?.0, std.json.Value.Null) {
+                i if (i is .Done | .Refused | .Failed) => i,
+                _ => fragment.core.connection_accounts.Imported.Refused,
+            }
+        }
+        (.Compatibility, .Conflict) => match fragment.core.connection_accounts.imported(confidential_request(url, worker.Method.Put, "application/json", .Some(authorization.clone()), update)?.0, std.json.Value.Null) {
+            i if (i is .Done | .Refused | .Failed) => i,
+            _ => fragment.core.connection_accounts.Imported.Refused,
+        },
+        // a refusal only an addition is answered
+        (.Add, i) if (i is .Full | .Unavailable) => i,
+        (_, i) if (i is .Done | .Refused | .Failed) => i,
+        _ => fragment.core.connection_accounts.Imported.Refused,
+    }
+}
+
+/// `user`'s account at `provider` deleted at Pipes (`DELETE
+/// /user_management/users/{user}/connected_accounts/{provider}`, 204):
+/// its tokens go, and no swap gets one again. 404 is no account, which is
+/// what was asked for. The grant at the provider stays (`connection_revoke`).
+/// `account` names one of several (its id, in the query); None is the
+/// compatibility connection, as with one.
+pub fn pipes_delete(env: worker.Env, api: str, provider: str, user: str, account: Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert fragment.core.catalog.valid_name(provider) // a provider is checked before WorkOS is asked
+    if user.is_empty() || !base.bytes(user).all({ b => std.text.is_ascii_alnum(b) || b == '_' }) { fail fragment.cell.error.CellError.host("invalid WorkOS user id") }
+    let key = required(env, fragment.core.secrets_store.WORKOS_KEY)?
+    let one = match account {
+        .Some(id) => {
+            assert fragment.core.connection_accounts.valid_account_id(id) // an account Pipes listed
+            "?connected_account_id=$id&supports_multiple_connections=true"
+        }
+        .None => "",
+    }
+    let (status, answer) = post_json("$api/user_management/users/$user/connected_accounts/$provider$one", worker.Method.Delete, .Some(key), .None, "WorkOS")?
+    match status {
+        200 | 204 | 404 => {},
+        s => {
+            fragment.cell.error.vendor_said("WorkOS", "disconnect", s, (js.at(answer, "message").as_str() ?? std.Default.default()))
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "WorkOS did not disconnect $provider ($s)")
+        }
+    }
+}
+
+/// A connection's grant revoked at its provider (RFC 7009), at `revoke`,
+/// with `form` (`connection_signin::revoke_form`: an access token Pipes
+/// just minted for it, or one a fenced callback was given): whether the
+/// provider says so (200). A row whose client authenticates with HTTP
+/// Basic (`client_auth`) does so here too (RFC 7009 §2.1; Zoom's refuses
+/// a revocation that does not), which is all its secret is read for; any
+/// other sends the token alone, as before. No redirects or retries, and
+/// nothing of its answer is kept: the request carries a credential.
+pub fn connection_revoke(env: worker.Env, provider: str, revoke: str, form: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    connection_revoke_answer(env, provider, revoke, form)?.0 == 200
+}
+
+/// `connection_revoke`'s request, answered whole: (status, the provider's
+/// answer as JSON, none when it is not), for a wipe, which reads it
+/// (`fragment_core::wipe_connections::revoked`). Nothing of it is logged.
+pub fn connection_revoke_answer(env: worker.Env, provider: str, revoke: str, form: str) -> (u16, std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let client = fragment.cell.config.Config.from_env(env).providers.get(provider).filter({ p => p.client_auth == fragment.core.catalog.ClientAuth.Basic }).and_then({ move p => p.connection_oauth })
+    let authorization: Option<str> = match client {
+        .Some(o) => fragment.core.connection_signin.client_authorization(fragment.core.catalog.ClientAuth.Basic, o.client_id, required(env, fragment.core.secrets_store.connection_secret(provider))?),
+        .None => .None,
+    }
+    confidential_request(revoke, worker.Method.Post, "application/x-www-form-urlencoded", authorization, form)?
+}
+
+/// A private home's door at `door` asked, by the admin, for an invite
+/// for `email` (fragment_core::private_home; docs/api.md, "A private
+/// agent"): signed by NIP-98 with the nostr key bound as
+/// `PRIVATE_HOME_KEY` (the admin Worker's alone), whose npub every home's
+/// door trusts; each ask its own (a nonce in its body), so the door's
+/// replay check refuses none of ours. Its answer's status and body, read
+/// whole (`ANSWER_BYTES_MAX`; one longer, none), for
+/// `private_home::answered`; nothing of it is logged.
+pub fn private_home_ask(env: worker.Env, door: str, email: str) -> (u16, Vec<u8>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let key = required(env, fragment.core.secrets_store.PRIVATE_HOME_KEY)?
+    let keys = (fragment.nip98.Keys.from_secret_hex(key.trim()) ?? fail fragment.cell.error.CellError.host("${fragment.core.secrets_store.PRIVATE_HOME_KEY} is no nostr key (64 hex)"))
+    let (url, body) = (fragment.core.private_home.ask_url(door), fragment.core.private_home.ask_body(email, fragment.cell.js.random_hex(16)))
+    let headers = worker.Headers.new()
+    headers.set("content-type", "application/json") catch { e => fail e.cell() }
+    headers.set("accept", "application/json") catch { e => fail e.cell() }
+    headers.set("authorization", keys.header("POST", url, base.bytes(body), fragment.cell.js.now_ms() / 1000)) catch { e => fail e.cell() }
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Post)
+    init.with_headers(headers)
+    init.with_redirect(worker.RequestRedirect.Manual)
+    init.with_body(.Some(worker.JsValue.from_str(body)))
+    let a = fragment.cell.cs.fetch_all(worker.Request.new_with_init(url, init) catch { e => fail e.cell() }, VENDOR_TIMEOUT, fragment.core.private_home.ANSWER_BYTES_MAX) catch { _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "your private home did not answer: try again") }
+    (a.status, if a.cut { [] } else { a.body })
+}
+
+/// Whether the deployment binds the operator's key `name`
+/// (`secrets_store::operator_key`), without reading it.
+pub fn holds_operator_key(env: worker.Env, name: str) -> bool needs { worker.Host } {
+    bound(env, fragment.core.secrets_store.operator_key(name))
+}
+
+/// The operator's key `name` (`secrets_store::operator_key`), which the
+/// deployment must bind: a computer's to swap in, and the platform's for
+/// its own agents (`egress_vendor`).
+pub fn operator_key(env: worker.Env, name: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    required(env, fragment.core.secrets_store.operator_key(name))?
+}
+
+/// The key of the model the route's `slot` runs on an OpenAI-compatible
+/// API (`secrets_store::model_key`: Finite Private's, on Finite's own
+/// deployment), which the deployment binds when its config names one there.
+/// Sent only to that API, as its bearer token, and never logged.
+pub fn model_key(env: worker.Env, slot: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    required(env, fragment.core.secrets_store.model_key(slot))?
+}
+
+/// The keys placeholders' tags are made with (`swap::TagKey`), derived
+/// from the host secret: the current one's first, then the previous one's
+/// while a rotation is under way (a guest reads its placeholders again
+/// within seconds). Only the platform holds them.
+pub fn tag_keys(env: worker.Env) -> Vec<fragment.core.swap.TagKey> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    derived(env)?.map({ h => fragment.core.swap.TagKey.derive(h) })
+}
+
+/// The keys mandates are marked with (`mandate::MandateKey`), derived from
+/// the host secret as tags' are: the current one's first (the one a place
+/// marks with), then the previous one's while a rotation is under way.
+pub fn mandate_keys(env: worker.Env) -> Vec<fragment.core.mandate.MandateKey> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    derived(env)?.map({ h => fragment.core.mandate.MandateKey.derive(h) })
+}
+
+/// The host secrets a key is derived from each of, the current one's first.
+priv fn derived(env: worker.Env) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let hosts = host_secrets(env)?
+    if hosts.is_empty() {
+        fail sealing(fragment.core.seal.SealError.NoHostSecret)
+    }
+    if hosts.any({ h => h.len() < fragment.core.seal.HOST_SECRET_MIN_BYTES }) {
+        fail sealing(fragment.core.seal.SealError.WeakHostSecret)
+    }
+    hosts
+}

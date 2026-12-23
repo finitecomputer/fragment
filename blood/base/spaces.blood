@@ -1,0 +1,32 @@
+/// Rust's trims and words, which know all of Unicode's White_Space (a
+/// no-break space, U+3000, a vertical tab); `str.trim` and
+/// `split_whitespace` of std know ASCII's alone.
+namespace base
+
+/// `s.trim()`.
+pub fn trim(s: str) -> str {
+    trim_right(trim_left(s))
+}
+
+/// `s.trim_start()`.
+pub fn trim_left(s: str) -> str {
+    let from = 0u64
+    while from < s.len() {
+        let c = std.text.decode_char(s, from)
+        if !std.text.is_whitespace(c.c) { break }
+        from += c.len
+    }
+    s[from..].clone()
+}
+
+/// `s.trim_end()`.
+pub fn trim_right(s: str) -> str {
+    let to = 0u64
+    let at = 0u64
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        at += c.len
+        if !std.text.is_whitespace(c.c) { to = at }
+    }
+    s[..to].clone()
+}

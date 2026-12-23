@@ -1,0 +1,508 @@
+/// The cell's code.storage client: the calls the file plane makes, each
+/// with a deadline, each authenticated with a short-lived org JWT that
+/// names exactly the repo it touches. The node's `KEYS` signs the JWTs:
+/// the org key never reaches the cell (keys.rs).
+namespace fragment.cell.cs
+
+/// A call's deadline, its answer read whole; a streamed read's for headers.
+priv const CALL_TIMEOUT: std.time.Duration = std.time.seconds(30)
+/// The most of an answer a call reads (a file's read takes its own limit):
+/// the largest, a tree page of 1000 entries, is well under 1 MiB.
+priv const ANSWER_MAX_BYTES: u64 = 8 * 1024 * 1024
+/// Listing pages per tree read (1000 entries each).
+priv const TREE_PAGES_MAX: u64 = 500
+/// The org's repo list: 100 a page (the service's cap), 10 000 repos at most.
+priv const REPO_LIST_PAGE: u64 = 100
+priv const REPO_LIST_PAGES_MAX: u64 = 100
+priv const RUNTIME_SUB: str = "fragment-runtime"
+/// How long the cell's own tokens live, and how long before expiry a cached one is replaced.
+priv const RUNTIME_TOKEN_TTL_S: i64 = 300
+priv const RUNTIME_TOKEN_MARGIN_S: i64 = 60
+/// Tokens one isolate keeps: one per (repo, scopes) in use in the last
+/// five minutes, across every fragment the isolate serves.
+priv const RUNTIME_TOKENS_MAX: u64 = 1024
+
+/// The cell's own tokens, per isolate: its contract (source,
+/// invalidation, stale reads) is `TokenCache`'s.
+pub fn TOKENS() -> worker.RefCell<fragment.core.codestorage.TokenCache> needs { worker.Host } {
+    worker.local("fragment.cell.cs.TOKENS", { => fragment.core.codestorage.TokenCache.new(RUNTIME_TOKENS_MAX) })
+}
+
+pub struct Cs {
+    priv cfg: fragment.cell.config.CodeStorageConfig,
+    priv env: worker.Env,
+}
+
+/// A restore commit's outcome.
+priv enum Restored {
+    Commit(str),
+    /// `live` moved from the tip it was to restore (409).
+    Moved,
+    /// 412: the restore would change nothing, or `live` is at the base or
+    /// no longer holds it (it moved).
+    Refused,
+}
+
+/// A commit pack's outcome.
+pub enum Packed {
+    /// The new head.
+    Landed(str),
+    /// The branch moved from the head the pack expected (409): read the
+    /// head again and rebuild.
+    Moved,
+    /// The pack would change nothing (412): the branch holds its files
+    /// already, and code.storage makes no empty commit.
+    Unchanged,
+}
+
+pub struct FileHead {
+    pub size: u64,
+    pub blob_sha: str,
+    pub last_commit_sha: str,
+}
+
+/// code.storage's refusal: its status for whoever asked, its body for
+/// the logs alone (`error::vendor_said`).
+priv fn upstream(what: str, status: u16, body: [u8]) -> fragment.cell.error.CellError needs { worker.Host } {
+    fragment.cell.error.vendor_said("code.storage", what, status, std.text.from_utf8_lossy(body))
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "code.storage $what: $status")
+}
+
+priv fn encode_q(s: str) -> str {
+    forms.escape(s)
+}
+
+priv fn seg(repo: str) -> str {
+    forms.escape(repo).replace("+", "%20")
+}
+
+/// Why a fetch has no response: the network failed or the deadline
+/// passed, so a retry may pass. (A Worker's fetch reaches only the public
+/// internet: the address checks are `fragment_core::egress`, before it.)
+pub struct FetchFailed { pub v0: str }
+
+impl fragment.cell.error.ToCell for FetchFailed {
+    fn cell(e: Self) -> fragment.cell.error.CellError {
+        fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, e.v0)
+    }
+}
+
+/// A fetch whose headers arrive within a deadline; its body is the
+/// caller's to stream on (a file passed through) or to drop (a delivery).
+/// The loser of the race is dropped: a finished fetch clears its timer, and
+/// a timed-out fetch is aborted.
+pub fn fetch(req: worker.Request, deadline: std.time.Duration) -> worker.Response needs { worker.Host } fails { FetchFailed } {
+    let ctrl = worker.AbortController.new()
+    let signal = ctrl.signal()
+    match worker.select({ => try worker.Fetch.Request(req).send_with_signal(signal) }, { => worker.Delay.from(deadline) }) {
+        .Left(.Ok(resp)) => resp,
+        .Left(.Err(e)) => fail FetchFailed { v0: "fetch failed: $e" },
+        .Right(_) => {
+            ctrl.abort()
+            fail FetchFailed { v0: "no answer within ${base.quoted_time(deadline)}" }
+        }
+    }
+}
+
+/// An answer read whole, or as much of its body as its reader takes.
+pub struct Answer {
+    pub status: u16,
+    pub headers: worker.Headers,
+    /// What came before the chunk that crossed `max` (`read_answer`), at most `max` bytes.
+    pub body: Vec<u8>,
+    /// The body went on past `max`, and was not read past it.
+    pub cut: bool,
+}
+
+/// A fetch read whole within one deadline, headers and body together, its
+/// body read up to `max` bytes and no further. Past either the fetch is
+/// aborted: the limits bound the work, not only the answer. The cell reads
+/// every answer from a vendor or a job's upstream so (a binding's answer
+/// with `read_answer`); one it cut is its caller's to refuse, as its status
+/// says (a cut error page is still an error).
+pub fn fetch_all(req: worker.Request, deadline: std.time.Duration, max: u64) -> Answer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let ctrl = worker.AbortController.new()
+    let signal = ctrl.signal()
+    let answer = match worker.select({ => try fetched_whole(req, signal, max) }, { => worker.Delay.from(deadline) }) {
+        .Left(answer) => answer,
+        .Right(_) => Result<Answer, fragment.cell.error.CellError>.Err(fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "no whole answer within ${base.quoted_time(deadline)}")),
+    }
+    if !(answer is .Ok(a) && !a.cut) {
+        // what is still coming is read by no one
+        ctrl.abort()
+    }
+    answer?
+}
+
+/// `fetch_all`'s fetch, under its `signal`.
+priv fn fetched_whole(req: worker.Request, signal: worker.AbortSignal, max: u64) -> Answer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    read_whole(worker.Fetch.Request(req).send_with_signal(signal) catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "fetch failed: $e") }, max)?
+}
+
+/// `resp`, its body read up to `max` bytes.
+priv fn read_whole(move resp: worker.Response, max: u64) -> Answer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (body, cut) = read_answer(mut resp, max)?
+    Answer { status: resp.status_code(), headers: resp.headers().copied(), body, cut }
+}
+
+/// `fetch_all` for a platform object's answer (`send`, a `routed::send`:
+/// a SimpleX connector's call to its door): read whole within one
+/// deadline, its body up to `max` bytes. A call into an object takes no
+/// abort, so one past its deadline is only left unread.
+pub fn answer_all(send: () -> Result<worker.Response, fragment.cell.error.CellError> from {}, deadline: std.time.Duration, max: u64) -> Answer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let read = worker.select({ =>
+        match send() {
+            .Ok(resp) => try read_whole(resp, max),
+            .Err(e) => Result<Answer, fragment.cell.error.CellError>.Err(e),
+        }
+    }, { => worker.Delay.from(deadline) })
+    match read {
+        .Left(answer) => answer?,
+        .Right(_) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "no whole answer within ${base.quoted_time(deadline)}"),
+    }
+}
+
+/// An answer's body as it streams, measured as a request's is
+/// (`LimitedBody`): all of it, or what came before the chunk that crossed
+/// `max` (none, when its declared length is over), and whether it was cut
+/// there, where reading stops. An answer built in this isolate (the
+/// platform's own routes, which `/mcp` asks in-process: mcp.rs) holds its
+/// bytes already, and is measured the same way.
+pub fn read_answer(mut resp: worker.Response, max: u64) -> (Vec<u8>, bool) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let declared = base.flat((try resp.headers().get("content-length")).ok()).and_then({ move l => nums.read_u64(l) })
+    let .Ok(body) = try fragment.core.body.LimitedBody.new(max, declared) else { return ([], true) }
+    let stream = match resp.body() {
+        .Stream(_) => resp.stream() catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "reading the answer: $e") },
+        .Empty => return (body.finish(), false),
+        .Body(held) => {
+            let cut = (try body.push(held)).is_err()
+            return (body.finish(), cut)
+        }
+    }
+    // bounded: LimitedBody refuses the chunk that would cross `max`, and the read stops
+    loop {
+        let .Some(chunk) = stream.next() catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "reading the answer: $e") } else { return (body.finish(), false) }
+        if (try body.push(chunk)).is_err() {
+            return (body.finish(), true)
+        }
+    }
+}
+
+pub fn Cs.new(cfg: fragment.cell.config.CodeStorageConfig, env: worker.Env) -> Cs {
+    Cs { cfg: cfg.clone(), env }
+}
+
+priv fn Cs.runtime_token(me: Cs, repo: str, scopes: [str]) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms() / 1000
+    if TOKENS().with({ mut it => it.get(repo, scopes, now, RUNTIME_TOKEN_MARGIN_S) }) is .Some(t) {
+        return t
+    }
+    let (token, expires_ms) = fragment.cell.keys.codestorage_token(me.env, me.cfg.org, repo, RUNTIME_SUB, scopes, RUNTIME_TOKEN_TTL_S)?
+    TOKENS().with({ mut it => it.insert(repo, scopes, token.clone(), expires_ms / 1000, now) })
+    token
+}
+
+/// `body`: its content type and text.
+priv fn Cs.request(me: Cs, method: worker.Method, path: str, repo: str, scopes: [str], body: Option<(str, str)>) -> worker.Request needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let headers = worker.Headers.new()
+    let token = me.runtime_token(repo, scopes)?
+    headers.set("authorization", "Bearer $token") catch { e => fail e.cell() }
+    let init = worker.RequestInit.new()
+    init.with_method(method)
+    if body is .Some((content_type, text)) {
+        headers.set("content-type", content_type) catch { e => fail e.cell() }
+        init.with_body(.Some(worker.JsValue.from_str(text)))
+    }
+    init.with_headers(headers)
+    worker.Request.new_with_init("${me.cfg.api}$path", init) catch { e => fail e.cell() }
+}
+
+/// (status, body) of a call, read whole within its deadline; an answer
+/// cut at `ANSWER_MAX_BYTES` reads as no JSON.
+priv fn Cs.call(me: Cs, method: worker.Method, path: str, repo: str, scopes: [str], body: Option<(str, str)>) -> (u16, Vec<u8>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let req = me.request(method, path, repo, scopes, body)?
+    let a = fetch_all(req, CALL_TIMEOUT, ANSWER_MAX_BYTES)?
+    (a.status, a.body)
+}
+
+priv fn Cs.json(me: Cs, method: worker.Method, path: str, repo: str, scopes: [str], move body: Option<std.json.Value>) -> (u16, std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (status, bytes) = me.call(method, path, repo, scopes, body.map({ move b => ("application/json", shape.text(b)) }))?
+    if !(status >= 200 && status < 300) {
+        return (status, js.text(base.first_chars(std.text.from_utf8_lossy(bytes), 300)))
+    }
+    let v = js.parse_bytes(bytes) catch { e => fail upstream(path, status, base.bytes("not JSON: ${js.says(e)}")) }
+    (status, v)
+}
+
+/// Creates the fragment's repo, or finds it when it exists (a seed's
+/// try again in its life, after one whose answer was lost: a repo's
+/// name is its life's alone, `publish::repo_name`). Answers the
+/// url-form id.
+pub fn Cs.ensure_repo(me: Cs, name: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let org = me.cfg.org.clone()
+    // the service names a new repo by the token's repo claim (the body's
+    // repo_name must equal it); signing with the org's claim names the
+    // repo after the org
+    let body = js.obj([("repo_name", shape.of(name)), ("default_branch", js.text("main"))])
+    let (status, v) = me.json(worker.Method.Post, "/api/repos", name, ["repo:write"], .Some(body))?
+    let repo_id = match status {
+        200 | 201 => (fragment.core.codestorage.created_repo_id(v) ?? fail upstream("create repo", status, base.bytes(shape.text(v)))),
+        // the org lists repos a page at a time (newest first), and a
+        // name is not searchable (`q` matches the opaque url form)
+        409 => {
+            let cursor: Option<str> = .None
+            for _ in 0..REPO_LIST_PAGES_MAX {
+                let path = match cursor {
+                    .None => "/api/repos?limit=$REPO_LIST_PAGE",
+                    .Some(c) => "/api/repos?limit=$REPO_LIST_PAGE&cursor=${encode_q(c)}",
+                }
+                let (status, list) = me.json(worker.Method.Get, path, org, ["org:read"], .None)?
+                if status != 200 {
+                    fail upstream("list repos", status, base.bytes(shape.text(list)))
+                }
+                if fragment.core.codestorage.listed_repo_url(list, name) is .Some(url) {
+                    return url
+                }
+                match fragment.core.codestorage.next_repos_cursor(list) {
+                    .Some(c) => cursor = .Some(c),
+                    .None => break,
+                }
+            }
+            fail upstream("list repos", 200, b"the existing repo is not listed")
+        }
+        _ => fail upstream("create repo", status, base.bytes(shape.text(v))),
+    }
+    let (status, v) = me.json(worker.Method.Get, "/api/repo-urls/${seg(repo_id)}", repo_id, ["org:read"], .None)?
+    if status != 200 {
+        fail upstream("repo url", status, base.bytes(shape.text(v)))
+    }
+    (fragment.core.codestorage.repo_url(v) ?? fail upstream("repo url", status, b"no url in the answer"))
+}
+
+/// Deletes the repo (an ended life's, deleted or wiped: cell
+/// ended.rs): done once code.storage says it is gone, deleted by this
+/// call or before it, never there included (`core_cs::repo_deleted`),
+/// so asking again after a lost answer is no error. Otherwise why not,
+/// told apart (`fragment_core::ended::Failure`): a refusal the same
+/// call cannot pass, or a failure a later try may. The service deletes
+/// softly, then cleans up its storage on its own.
+pub fn Cs.delete_repo(me: Cs, repo: str) -> fragment.core.codestorage.RepoDeleted needs { worker.Host } fails { fragment.core.ended.Failure } {
+    let path = "/api/repos/${seg(repo)}"
+    let (status, body) = match (try me.call(worker.Method.Delete, path, repo, ["repo:write"], .None)) {
+        .Ok(answer) => answer,
+        // no answer (a timeout, the network), or no token to ask with
+        .Err(e) => fail fragment.core.ended.Failure.Transient(fragment.core.ended.kept_error("code.storage delete repo $repo: ${fragment.cell.error.named(e.code)}: ${e.message()}")),
+    }
+    match fragment.core.codestorage.repo_deleted(status, body) {
+        .Now => .Now,
+        .Already => .Already,
+        .Transient => fail fragment.core.ended.Failure.Transient(fragment.core.ended.kept_error(upstream("delete repo $repo", status, body).message())),
+        .Refused => fail fragment.core.ended.Failure.Refused(fragment.core.ended.kept_error(upstream("delete repo $repo", status, body).message())),
+    }
+}
+
+/// A branch's head, or `None` when the branch does not exist.
+pub fn Cs.branch_head(me: Cs, repo: str, branch: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let path = "/api/repos/${seg(repo)}/branch?name=${encode_q(branch)}"
+    match me.json(worker.Method.Get, path, repo, ["git:read"], .None)? {
+        (200, v) => .Some(fragment.core.codestorage.branch_head(v) ?? fail upstream("branch", 200, base.bytes(shape.text(v)))),
+        (404, _) => .None,
+        (status, v) => fail upstream("branch", status, base.bytes(shape.text(v))),
+    }
+}
+
+/// Every blob at a commit (metadata only).
+pub fn Cs.tree(me: Cs, repo: str, sha: str) -> Vec<fragment.core.codestorage.TreeEntry> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let out = []
+    let cursor: Option<str> = .None
+    for _ in 0..TREE_PAGES_MAX {
+        let path = "/api/repos/${seg(repo)}/files/metadata?ref=${encode_q(sha)}&limit=1000"
+        if cursor is .Some(c) {
+            path.push("&cursor=${encode_q(c)}")
+        }
+        let (status, v) = me.json(worker.Method.Get, path, repo, ["git:read"], .None)?
+        if status != 200 {
+            fail upstream("tree", status, base.bytes(shape.text(v)))
+        }
+        let page = fragment.core.codestorage.tree_page(v) catch { e => fail upstream("tree", status, base.bytes(e.says)) }
+        // a path the cell never writes, committed past it with a storage
+        // token: nothing indexes, serves, or triggers on it
+        // how many, never their paths: a person's files (FIN-1108)
+        if !page.refused.is_empty() {
+            worker.console_warn(shape.text(js.obj([
+                ("event", js.text("tree.refused")),
+                ("repo", shape.of(repo)),
+                ("at", shape.of(sha)),
+                ("paths", shape.of(page.refused.len())),
+            ])))
+        }
+        out.append_cloned(page.entries)
+        match page.next {
+            .Some(c) => cursor = .Some(c),
+            .None => return out,
+        }
+    }
+    fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "the tree at $sha has more than $TREE_PAGES_MAX pages")
+}
+
+pub fn Cs.file_path(repo: str, sha: str, path: str) -> str {
+    "/api/repos/${seg(repo)}/file?path=${encode_q(path)}&ref=${encode_q(sha)}"
+}
+
+/// A file's bytes, refusing anything over `max` (read no further than
+/// that); `None` when absent.
+pub fn Cs.read(me: Cs, repo: str, sha: str, path: str, max: u64) -> Option<Vec<u8>> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let req = me.request(worker.Method.Get, Cs.file_path(repo, sha, path), repo, ["git:read"], .None)?
+    let a = fetch_all(req, CALL_TIMEOUT, max)?
+    match a.status {
+        200 if a.cut => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.TooLarge, "$path is over $max bytes"),
+        200 => .Some(a.body),
+        404 => .None,
+        _ => fail upstream("read file", a.status, a.body),
+    }
+}
+
+/// A file's bytes as an upstream response to stream through.
+pub fn Cs.stream(me: Cs, repo: str, sha: str, path: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let req = me.request(worker.Method.Get, Cs.file_path(repo, sha, path), repo, ["git:read"], .None)?
+    let resp = fetch(req, CALL_TIMEOUT) catch { e => fail e.cell() }
+    match resp.status_code() {
+        200 => resp,
+        404 => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no file $path"),
+        s => fail upstream("stream file", s, b""),
+    }
+}
+
+/// A file's git blob identity; `None` when absent.
+pub fn Cs.head(me: Cs, repo: str, sha: str, path: str) -> Option<FileHead> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let req = me.request(worker.Method.Head, Cs.file_path(repo, sha, path), repo, ["git:read"], .None)?
+    let resp = fetch(req, CALL_TIMEOUT) catch { e => fail e.cell() }
+    match resp.status_code() {
+        200 => .Some(FileHead {
+            size: nums.read_u64(base.flat((try resp.headers().get("content-length")).ok()) ?? "") ?? 0,
+            blob_sha: base.flat((try resp.headers().get("x-blob-sha")).ok()) ?? "",
+            last_commit_sha: base.flat((try resp.headers().get("x-last-commit-sha")).ok()) ?? "",
+        }),
+        404 => .None,
+        s => fail upstream("stat file", s, b""),
+    }
+}
+
+/// Commits an NDJSON pack (`fragment_core::codestorage::commit_pack`).
+pub fn Cs.commit(me: Cs, repo: str, move pack: str) -> Packed needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let path = "/api/repos/${seg(repo)}/commit-pack"
+    let (status, bytes) = me.call(worker.Method.Post, path, repo, ["git:write"], .Some(("application/x-ndjson", pack)))?
+    match status {
+        409 => Packed.Moved,
+        412 => if fragment.core.codestorage.nothing_to_commit(bytes) { Packed.Unchanged } else { fail upstream("commit-pack", status, bytes) },
+        200 | 201 => {
+            let v: std.json.Value = js.parse_bytes(bytes) catch { e => fail upstream("commit-pack", status, base.bytes("not JSON: ${js.says(e)}")) }
+            Packed.Landed(fragment.core.codestorage.committed(v) ?? fail upstream("commit-pack", status, bytes))
+        }
+        _ => fail upstream("commit-pack", status, bytes),
+    }
+}
+
+/// Makes `branch` at `base_ref` (a first `live`): its sha, or `None`
+/// when the branch exists already (made meanwhile: read it again).
+pub fn Cs.create_branch(me: Cs, repo: str, base_ref: str, branch: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = js.obj([("base_ref", shape.of(base_ref)), ("target_branch", shape.of(branch)), ("target_is_ephemeral", js.yes(false))])
+    match me.json(worker.Method.Post, "/api/repos/${seg(repo)}/branches/create", repo, ["git:write"], .Some(body))? {
+        (200 | 201, v) => .Some(js.at(v, "commit_sha").as_str().filter({ s => !s.is_empty() }) ?? fail upstream("create branch", 200, base.bytes(shape.text(v)))),
+        (409, _) => .None,
+        (status, v) => fail upstream("create branch", status, base.bytes(shape.text(v))),
+    }
+}
+
+/// Makes `live` serve `main`'s tip, by the steps a merge preview of
+/// main into live calls for (`core_cs::Promotion`): a fast-forward, a
+/// restore commit of main's tip, or a restore commit of their merge
+/// base and then the merge. Each step is guarded by the `live` the
+/// preview read: the new tip, or `None` when live moved meanwhile
+/// (preview again).
+pub fn Cs.promote_live(me: Cs, repo: str, message: str, author: (str, str)) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let path = "/api/repos/${seg(repo)}/merge/preview?${fragment.core.codestorage.DEPLOY_PREVIEW_QUERY}"
+    let promotion = match me.json(worker.Method.Get, path, repo, ["git:read"], .None)? {
+        (200, v) => (fragment.core.codestorage.promotion(v) ?? fail upstream("merge preview", 200, base.bytes(shape.text(v)))),
+        (status, v) => fail upstream("merge preview", status, base.bytes(shape.text(v))),
+    }
+    match promotion {
+        .Current { live } => .Some(live),
+        .FastForward { live } => me.merge_live(repo, live, message, author)?,
+        .Restore { live, main } => match me.restore_live(repo, main, live, message, author)? {
+            .Commit(tip) => .Some(tip),
+            .Moved => .None,
+            // no change: live's files are main's already, if live is
+            // still where the preview saw it
+            .Refused => if (me.branch_head(repo, "live")? ?? "") == live { .Some(live) } else { .None },
+        },
+        .RestoreThenMerge { live, base } => {
+            let live = match me.restore_live(repo, base, live, fragment.core.codestorage.back_to_base_message(message, base), author)? {
+                .Commit(tip) => tip,
+                .Moved => return .None,
+                // no change: live's files are the base's already (the
+                // merge's guard catches a live that moved)
+                .Refused => live,
+            }
+            me.merge_live(repo, live, message, author)?
+        }
+    }
+}
+
+/// Merges `main` into `live` (a fast-forward when it can), guarded by
+/// `expected_live`: the new tip, or `None` when `live` moved first.
+priv fn Cs.merge_live(me: Cs, repo: str, expected_live: str, message: str, author: (str, str)) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = js.obj([
+        ("target_branch", js.text("live")),
+        ("source_ref", js.text("main")),
+        ("strategy", js.text("ff_prefer")),
+        ("expected_target_sha", shape.of(expected_live)),
+        ("commit_message", shape.of(message)),
+        ("author", js.obj([("name", shape.of(author.0)), ("email", shape.of(author.1))])),
+    ])
+    let path = "/api/repos/${seg(repo)}/merge"
+    let (status, bytes) = me.call(worker.Method.Post, path, repo, ["git:write"], .Some(("application/json", shape.text(body))))?
+    match status {
+        // a conflict is no moved live: retrying cannot pass
+        409 => if fragment.core.codestorage.merge_conflicted(bytes) { fail upstream("merge (main does not merge into live)", status, bytes) } else { .None },
+        200 | 201 => {
+            let v: std.json.Value = js.parse_bytes(bytes) catch { e => fail upstream("merge", status, base.bytes("not JSON: ${js.says(e)}")) }
+            .Some(js.at(js.at(v, "target"), "new_sha").as_str().filter({ s => fragment.core.codestorage.is_sha(s) }) ?? fail upstream("merge", status, bytes))
+        }
+        _ => fail upstream("merge", status, bytes),
+    }
+}
+
+/// A restore commit on `live` with the tree of `base`, an ancestor of
+/// its tip, guarded by `expected_live`.
+priv fn Cs.restore_live(me: Cs, repo: str, base: str, expected_live: str, message: str, author: (str, str)) -> Restored needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let path = "/api/repos/${seg(repo)}/restore-commit"
+    let line = fragment.core.codestorage.restore_commit("live", base, expected_live, message, author)
+    let (status, bytes) = me.call(worker.Method.Post, path, repo, ["git:write"], .Some(("application/x-ndjson", line)))?
+    match status {
+        409 => Restored.Moved,
+        412 => Restored.Refused,
+        200 | 201 => {
+            let v: std.json.Value = js.parse_bytes(bytes) catch { e => fail upstream("restore-commit", status, std.bytes.of_str("not JSON: ${js.says(e)}")) }
+            Restored.Commit(fragment.core.codestorage.committed(v) ?? fail upstream("restore-commit", status, bytes))
+        }
+        _ => fail upstream("restore-commit", status, bytes),
+    }
+}
+
+/// A token for a member's own client: this repo only, fifteen minutes,
+/// git read and write (an editor's), or git read alone (`write`
+/// false: a viewer's, or a pull's). The claims are checked after
+/// signing.
+pub fn Cs.storage_token(me: Cs, repo: str, principal: str, write: bool) -> fragment.proto.StorageToken needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let scopes: [str] = if write { ["git:read", "git:write"] } else { ["git:read"] }
+    let sub = "${if write { "editor" } else { "reader" }}:$principal"
+    let (token, expires_ms) = fragment.cell.keys.codestorage_token(me.env, me.cfg.org, repo, sub, scopes, fragment.proto.limits.STORAGE_TOKEN_TTL_S)?
+    let exp = expires_ms / 1000
+    let claims = token.split(".").get_cloned(1).and_then({ move p => (try base64.decode_url(p)).ok() })
+    let claims: std.json.Value = claims.and_then({ move c => (try js.parse_bytes(c)).ok() }) ?? .Null
+    if js.at(claims, "repo") != shape.of(repo) || js.at(claims, "scopes") != shape.of(scopes.to_vec()) || (js.at(claims, "exp").as_i64() ?? 0) - (js.at(claims, "iat").as_i64() ?? 0) > fragment.proto.limits.STORAGE_TOKEN_TTL_S {
+        fail fragment.cell.error.CellError.host("a minted storage token failed its claim check")
+    }
+    fragment.proto.StorageToken { token, repo: "$repo", api: me.cfg.api.clone(), expires_at: exp * 1000, write }
+}

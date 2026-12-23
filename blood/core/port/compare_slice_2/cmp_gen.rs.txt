@@ -1,0 +1,848 @@
+//! Scratch: random cases of slice 2, printed for the Blood port to compare.
+use serde_json::{json, Map, Value};
+use std::io::Write;
+
+use crate::models::*;
+use crate::price::PriceBook;
+use crate::steps::Step;
+
+pub struct R(u64);
+impl R {
+    pub fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+    pub fn one<'a, T>(&mut self, xs: &'a [T]) -> &'a T {
+        &xs[self.below(xs.len())]
+    }
+}
+
+fn odd(r: &mut R) -> Value {
+    let pool = [
+        json!(null), json!(true), json!(false), json!(0), json!(1), json!(-1), json!(2), json!(7), json!(1.0), json!(0.5), json!(1.5), json!(-0.5), json!(1e3), json!(0.006), json!(60.0), json!(1e21), json!(u64::MAX), json!(i64::MIN), json!(4294967296u64), json!(4294967295u64), json!(9007199254740993u64), json!(100000), json!(1000), json!(1000.5), json!(0.1234567),
+        json!(""), json!(" "), json!("x"), json!("low"), json!("high"), json!("cheap"), json!("medium"), json!("vision"), json!("fallback"), json!("json"), json!("text"), json!("60"), json!("héllo, 世界 😀"), json!("a\u{7}b\n\"q\"\\"), json!("https://a.example/v1"), json!("https://a.example/v1/"), json!("http://127.0.0.1:8080/v1"), json!("ab".repeat(32)), json!("@cf/baai/bge-m3"),
+        json!([]), json!({}), json!([1, 2]), json!([""]), json!({ "a": 1 }), json!(["a", "b"]), json!([null]),
+    ];
+    r.one(&pool).clone()
+}
+
+const KEYS: &[&str] = &["model", "price", "private", "images", "label", "body", "fallback", "extra", "type", "name", "provider", "max_tokens", "reasoning", "reasoning_effort", "id", "input", "output", "content", "text", "usage", "cached_tokens", "cache_write_tokens", "cache_creation_input_tokens", "description", "tool_choice", "messages", "prompt", "expect", "data", "sha256"];
+
+/// `v` with one to three places changed.
+fn mutate(r: &mut R, v: &Value) -> Value {
+    let mut v = v.clone();
+    let n = r.below(4);
+    for _ in 0..n {
+        poke(r, &mut v);
+    }
+    v
+}
+
+fn poke(r: &mut R, v: &mut Value) {
+    match v {
+        Value::Object(m) if !m.is_empty() => {
+            let k = m.keys().nth(r.below(m.len())).unwrap().clone();
+            match r.below(10) {
+                0 => {
+                    m.remove(&k);
+                }
+                1 => {
+                    let key = *r.one(KEYS);
+                    m.insert(key.into(), odd(r));
+                }
+                2 | 3 => {
+                    m.insert(k, odd(r));
+                }
+                _ => poke(r, m.get_mut(&k).unwrap()),
+            }
+        }
+        Value::Array(a) if !a.is_empty() => {
+            let i = r.below(a.len());
+            match r.below(8) {
+                0 => {
+                    a.remove(i);
+                }
+                1 => {
+                    let x = a[i].clone();
+                    a.push(x);
+                }
+                2 => a[i] = odd(r),
+                _ => poke(r, &mut a[i]),
+            }
+        }
+        _ => *v = odd(r),
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r")
+}
+
+pub struct Out {
+    f: std::io::BufWriter<std::fs::File>,
+    n: std::collections::BTreeMap<String, usize>,
+    seen: std::collections::BTreeSet<u64>,
+}
+impl Out {
+    fn case(&mut self, tag: &str, args: &[&str], out: &str) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (tag, args).hash(&mut h);
+        if !self.seen.insert(h.finish()) {
+            return;
+        }
+        let mut line = String::from(tag);
+        for a in args {
+            line.push('\t');
+            line.push_str(&esc(a));
+        }
+        line.push('\t');
+        line.push_str(&esc(out));
+        line.push('\n');
+        self.f.write_all(line.as_bytes()).unwrap();
+        *self.n.entry(tag.into()).or_default() += 1;
+    }
+}
+
+/// An error's words without where in the text serde found it.
+fn cut(e: &str) -> String {
+    let Some(i) = e.find(" at line ") else { return e.into() };
+    let rest = &e[i + 9..];
+    let end = rest.find(" column ").map(|c| c + 8).unwrap_or(0);
+    let digits = rest[end..].chars().take_while(char::is_ascii_digit).count();
+    format!("{}{}", &e[..i], &rest[end + digits..])
+}
+
+fn said<T, E: AsRef<str>>(x: Result<T, E>, ok: impl FnOnce(T) -> String) -> String {
+    match x {
+        Ok(v) => format!("O {}", ok(v)),
+        Err(e) => format!("E {}", cut(e.as_ref())),
+    }
+}
+
+fn s<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_string(v).unwrap()
+}
+
+/// A transcription's price.
+fn tprice(p: &crate::transcribe::Price) -> String {
+    match p {
+        crate::transcribe::Price::Neurons { milli_a_minute } => format!("n {milli_a_minute}"),
+        crate::transcribe::Price::Usd { micros_a_minute, micros_a_request } => format!("u {micros_a_minute} {micros_a_request}"),
+    }
+}
+
+fn nth(n: Named) -> String {
+    match n {
+        Named::Vision => "v".into(),
+        Named::Fallback => "f".into(),
+        Named::Slot(n) => format!("s{n}"),
+        Named::Route(n) => format!("r{n}"),
+    }
+}
+
+fn opt<T: serde::Serialize>(v: &Option<T>) -> String {
+    match v {
+        None => "none".into(),
+        Some(v) => s(v),
+    }
+}
+
+fn hexed(b: &[u8]) -> String {
+    hex::encode(b)
+}
+
+// ---- models
+
+fn configs() -> Vec<Value> {
+    let routing = json!({ "provider": { "zdr": true, "sort": "throughput", "require_parameters": true, "quantizations": ["fp8", "bf16"], "max_price": { "prompt": 0.15, "completion": 0.5 } } });
+    let flash = json!({ "provider": "workers_ai", "model": "@cf/deepseek-ai/deepseek-v4.1-flash-1017" });
+    let or = json!({ "provider": "openai", "base_url": "https://openrouter.ai/api/v1", "model": "z-ai/glm-5.3-flash", "body": routing });
+    let private = json!({ "provider": "openai", "base_url": "https://finite-private.finite.containers.tinfoil.dev/v1", "model": "glm-5-3-flash", "private": true });
+    let tinfoil = json!({ "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1", "model": "deepseek-v4-1-flash", "price": { "input": 0.65, "cached_input": 0.13, "output": 1.45 }, "private": true, "images": true });
+    let with = |v: &Value, k: &str, x: Value| {
+        let mut v = v.clone();
+        v[k] = x;
+        v
+    };
+    let whisper = json!({ "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo", "price": { "neurons_a_minute": 46.63 } });
+    let embed = json!({ "provider": "workers_ai", "model": "@cf/baai/bge-m3", "dimensions": 1024 });
+    vec![
+        json!({ "default": "cheap", "routes": [{ "name": "cheap", "slot": "cheap", "vision": "vision" }, { "name": "medium", "slot": "medium", "vision": "vision", "label": "Medium", "deep": "cheap" }], "slots": { "cheap": with(&flash, "fallback", json!("fallback")), "medium": with(&or, "fallback", json!("fallback")), "fallback": flash, "vision": flash } }),
+        json!({ "default": "standard", "routes": [{ "name": "standard", "slot": "std", "vision": "vision", "label": "Standard" }, { "name": "private", "slot": "priv", "vision": "seeing", "label": "Private", "deep": "seeing" }], "slots": { "std": with(&or, "fallback", json!("seeing")), "priv": with(&private, "fallback", json!("seeing")), "seeing": tinfoil, "vision": with(&flash, "images", json!(true)) }, "embeddings": embed, "transcription": whisper }),
+        json!({ "default": "one", "routes": [{ "name": "one", "slot": "one", "vision": "one" }], "slots": { "one": with(&with(&tinfoil, "reasoning", json!("high")), "max_tokens", json!(1000)) }, "transcription": { "provider": "openai", "base_url": "http://127.0.0.1:8000/v1", "model": "local-whisper", "price": { "audio_minute": 0.006, "request": 0.001 } } }),
+        json!({ "default": "one", "routes": [{ "name": "one", "slot": "one", "vision": "one" }], "slots": { "one": tinfoil }, "embeddings": { "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1", "model": "nomic-embed-text", "dimensions": 768, "version": "nomic-v1.5", "private": true, "document_prefix": "search_document: ", "query_prefix": "search_query: ", "inputs_max": 32, "price": { "input": 0.05, "output": 0 } } }),
+        json!({}),
+    ]
+}
+
+fn legacies() -> Vec<Value> {
+    let c = configs();
+    let slots = c[1]["slots"].clone();
+    let l = |mut v: Value, label: &str| {
+        v.as_object_mut().unwrap().remove("fallback");
+        v["label"] = json!(label);
+        v
+    };
+    vec![
+        json!({ "cheap": l(slots["priv"].clone(), "Private"), "medium": l(slots["std"].clone(), "Standard"), "fallback": slots["seeing"], "vision": slots["seeing"] }),
+        json!({ "cheap": slots["seeing"], "vision": slots["vision"], "embeddings": c[1]["embeddings"], "transcription": c[1]["transcription"] }),
+        json!({ "medium": slots["vision"] }),
+        json!({}),
+    ]
+}
+
+fn dump(m: &Models) -> String {
+    let slots: Vec<String> = m.slots.iter().map(|x| {
+        let own = |p: Result<Option<crate::price::TokenPrices>, String>| match p {
+            Ok(Some(p)) => s(&p),
+            Ok(None) => "none".into(),
+            Err(e) => format!("E {e}"),
+        };
+        format!("{}|{}|{}|{}|{}|{}|{}|{}|{}", x.name, s(&x.upstream), x.images, x.private, x.fallback.map_or(-1, |f| f as i64), s(&x.opts.reasoning), s(&x.opts.max_tokens), own(x.upstream.ceiling(550)), own(x.upstream.own_price(550)))
+    }).collect();
+    let routes: Vec<String> = m.routes.iter().enumerate().map(|(i, r)| {
+        let c = m.capped(Named::Route(i as u8));
+        let v = m.capped_for(Named::Vision, Some(i));
+        let f = m.capped_for(Named::Fallback, Some(i));
+        let reached: Vec<String> = m.reached(i).iter().map(|(a, b)| format!("{a}={b}")).collect();
+        format!("{}|{}|{}|{}|{}|{} {} {}|{} {}|{} {}|{}|{}", r.name, s(&r.label), r.slot, r.vision, r.deep.map_or(-1, |d| d as i64), c.model.id(), c.model.slot, c.max_tokens, v.model.id(), v.max_tokens, f.model.id(), f.max_tokens, reached.join(","), m.deep_of(i).map_or("none", |d| d.id()))
+    }).collect();
+    let keys: Vec<String> = m.cost_keys().iter().map(|k| format!("{} {} {}", k.key, k.micros, k.per)).collect();
+    let e = &m.embeddings;
+    let t = m.transcription.as_ref().map_or("none".into(), |t| format!("{} {} {}", s(&t.upstream), tprice(&t.price), t.private));
+    format!("{}\n{}\n{} {} {}\n{}\n{}\n{}\n{} {} {} {} {} {} {} {}\n{t}\n{}", slots.join("\n"), routes.join("\n"), m.default, s(&m.embeddings_refused()), s(&m.transcription_refused()), keys.join(","), s(&m.listed()), s(&m.ids_by_name()), s(&e.upstream), e.dimensions, s(&e.version), e.max_input_tokens, e.private, s(&e.document_prefix), s(&e.query_prefix), e.inputs_max, m.priced(PriceBook::defaults()).digest())
+}
+
+fn models_cases(r: &mut R, o: &mut Out) {
+    let book = PriceBook::defaults();
+    for (i, c) in configs().iter().enumerate() {
+        for n in 0..700 {
+            let v = if n == 0 { c.clone() } else { mutate(r, c) };
+            let loopback = i % 2 == 0;
+            let text = s(&v);
+            let out = said(Models::parse(Some(&text), &book, loopback), |m| dump(&m));
+            o.case("parse", &[if loopback { "1" } else { "0" }, &text], &out);
+        }
+    }
+    for c in legacies() {
+        for n in 0..300 {
+            let v = if n == 0 { c.clone() } else { mutate(r, &c) };
+            o.case("legacy", &[&s(&v)], &said(legacy(&v), |x| s(&x)));
+        }
+    }
+    let all: Vec<(String, Models)> = configs().iter().take(4).map(|c| (s(c), Models::parse(Some(&s(c)), &book, true).unwrap())).collect();
+    let body = json!({ "model": "cheap", "messages": [{ "role": "system", "content": "say \"hi\"\nthen stop" }, { "role": "user", "content": [{ "type": "text", "text": "héllo, 世界 😀" }, { "type": "image_url", "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" } }] }], "max_tokens": 16384, "max_completion_tokens": 20, "temperature": 0.7, "seed": 7, "stream": true, "stream_options": { "include_usage": false }, "reasoning_effort": "high", "provider": { "zdr": false }, "tools": [{ "type": "function", "function": { "name": "terminal", "parameters": { "type": "object" } } }] });
+    for _ in 0..1500 {
+        let v = mutate(r, &body);
+        let (text, m) = r.one(&all);
+        let route = r.below(m.routes.len());
+        let named = match r.below(4) { 0 => Named::Vision, 1 => Named::Fallback, 2 => Named::Slot(r.below(m.slots.len()) as u8), _ => Named::Route(route as u8) };
+        let which_one = nth(named);
+        let stream = r.below(2) == 0;
+        let which = all.iter().position(|(t, _)| t == text).unwrap().to_string();
+        let out = said(bound(m.capped_for(named, Some(route)), v.clone(), stream).map_err(|e| e.message()), |b| {
+            let body = match b.model.upstream { Upstream::Openai { body, .. } => body.as_ref(), _ => None };
+            let fell = m.fallback_for_input(b.model.slot, &b.input).map_or("none", |f| f.id());
+            format!("{} {} {} {}\n{}\n{}", b.max_tokens, b.model.id(), b.stream, fell, s(&b.input), openai_request(&b.input, b.model.id(), body))
+        });
+        o.case("bound", &[&which, &route.to_string(), &which_one, if stream { "1" } else { "0" }, &s(&v)], &out);
+    }
+    for (text, m) in &all {
+        for name in ["cheap", "medium", "vision", "fallback", "standard", "private", "one", "std", "", "nope", "z-ai/glm-5.3-flash", "glm-5-3-flash", "deepseek-v4-1-flash", "@cf/deepseek-ai/deepseek-v4.1-flash-1017", " cheap", "Cheap"] {
+            for route in [None, Some(0), Some(m.routes.len() - 1)] {
+                let out = said(m.named(Some(name), route).map_err(|e| e.message()), |n| format!("{} {} {}", nth(n), m.name_of(n), m.route_for(n, route).id()));
+                let step = said(m.step_route(Some(name)).map_err(|e| e.message()), |n| n.to_string());
+                o.case("named", &[text, name, &route.map_or("-".into(), |x| x.to_string())], &format!("{out}\n{step}"));
+            }
+        }
+    }
+    // usage: what a call used, and its charge
+    let usage = json!({ "prompt_tokens": 30_000, "completion_tokens": 600, "prompt_tokens_details": { "cached_tokens": 25_000, "cache_write_tokens": 1_000 }, "cache_creation_input_tokens": 500, "cost": 0.001234567, "total_tokens": 30_600 });
+    let numbers = |r: &mut R, v: &mut Value| {
+        for k in ["prompt_tokens", "completion_tokens"] {
+            if r.below(2) == 0 {
+                let top = *r.one(&[10u64, 5_000, 300_000, 5_000_000_000]);
+                v[k] = json!(r.next() % top);
+            }
+        }
+        if r.below(2) == 0 {
+            let p = v["prompt_tokens"].as_u64().unwrap_or(9);
+            v["prompt_tokens_details"] = json!({ "cached_tokens": r.next() % (p + 3), "cache_write_tokens": r.next() % (p / 2 + 1) });
+        }
+    };
+    for _ in 0..3000 {
+        let mut v = usage.clone();
+        numbers(r, &mut v);
+        let v = mutate(r, &v);
+        let (which, (_, m)) = { let i = r.below(all.len()); (i, &all[i]) };
+        let slot = r.below(m.slots.len());
+        let up = &m.slots[slot].upstream;
+        let mut priced = m.priced(PriceBook::defaults());
+        priced.keys.extend(m.cost_keys());
+        let money = |u: &Option<crate::price::Usage>| u.as_ref().map_or("none".into(), |u| match priced.price(u) { Ok(p) => format!("{} {} {} {}", s(u), p.list, p.cost, p.charge), Err(_) => format!("{} E", s(u)) });
+        let out = format!("{}\n{}", money(&usage_of(up.model(), &v)), money(&up.used(up.model(), &v)));
+        o.case("usage", &[&which.to_string(), &slot.to_string(), &s(&v)], &out);
+    }
+    // streams
+    let chunk = |delta: Value| json!({ "id": "chatcmpl-1", "object": "chat.completion.chunk", "choices": [{ "index": 0, "delta": delta, "finish_reason": null }] });
+    let call = |i: u64, id: Value, name: Value, args: &str| json!({ "tool_calls": [{ "index": i, "id": id, "type": "function", "function": { "name": name, "arguments": args } }] });
+    let lines = vec![
+        chunk(json!({ "role": "assistant", "content": "" })), chunk(json!({ "content": "Hel" })), chunk(json!({ "content": "lo, 世界 😀\n" })), chunk(json!({ "reasoning_content": "think é" })), chunk(json!({ "reasoning": "hm" })),
+        chunk(call(0, json!("c1"), json!("zoom"), "{\"a\"")), chunk(call(0, json!(null), json!(null), ":1}")), chunk(call(1, json!("c2"), json!("look"), "")), chunk(call(300, json!("c3"), json!("far"), "x")),
+        json!({ "id": "chatcmpl-1", "choices": [{ "index": 0, "delta": { "content": "x" }, "finish_reason": null }], "usage": { "prompt_tokens": 3, "completion_tokens": 1 } }),
+        json!({ "id": "chatcmpl-1", "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }], "usage": { "prompt_tokens": 30, "completion_tokens": 11, "cost": 0.00012 } }),
+        json!({ "id": "chatcmpl-1", "choices": [], "usage": { "prompt_tokens": 31, "completion_tokens": 12 } }),
+        json!({ "response": "", "usage": { "prompt_tokens": 33, "completion_tokens": 14, "prompt_tokens_details": { "cached_tokens": 2 } } }),
+        json!({ "id": "chatcmpl-1", "choices": [{ "index": 0, "delta": { "content": "end" }, "finish_reason": "tool_calls" }] }),
+    ];
+    for _ in 0..3000 {
+        let mut text = Vec::new();
+        for _ in 0..r.below(12) {
+            let nl = *r.one(&["\n\n", "\n", "\r\n", "\r\n\r\n", "\n\n", "\n\n"]);
+            match r.below(12) {
+                0 => text.extend(format!(": ping{nl}").bytes()),
+                1 => text.extend(format!("event: x{nl}").bytes()),
+                2 => text.extend(format!("data: {{bad{nl}").bytes()),
+                3 => text.extend([b'd', 0xFF, b'\n']),
+                4 if r.below(3) == 0 => text.extend(format!("data: [DONE]{nl}").bytes()),
+                5 => text.extend(format!("data:{}{nl}", s(&mutate(r, &lines[r.0 as usize % lines.len()]))).bytes()),
+                _ => text.extend(format!("data: {}{nl}", s(r.one(&lines))).bytes()),
+            }
+        }
+        if r.below(3) == 0 {
+            text.extend(b"data: [DONE]");
+            if r.below(2) == 0 {
+                text.extend(b"\n\nmore");
+            }
+        }
+        let openai = r.below(2) == 0;
+        let answering = r.below(2) == 0;
+        let mut st = if answering { Stream::answering() } else { Stream::default() };
+        st = st.on(&if openai { Upstream::Openai { base_url: "https://a.example/v1".into(), model: "m".into(), body: None, price: None } } else { Upstream::WorkersAi { model: "m".into() } });
+        let mut out = Vec::new();
+        let step = 1 + r.below(90);
+        for c in text.chunks(step) {
+            st.push(c, Some(&mut out));
+        }
+        st.finish(Some(&mut out));
+        let got = format!("{}\n{} {} {} {}\n{}\n{}", opt(&st.usage()), st.lines(), st.began(), st.done(), st.thought(), st.answer().map_or("none".into(), |a| format!("{} {}", s(&a.message()), s(&a.finish_reason))), hexed(&out));
+        o.case("stream", &[if openai { "1" } else { "0" }, if answering { "1" } else { "0" }, &step.to_string(), &hexed(&text)], &got);
+    }
+    // a job's text step
+    let steps = [
+        json!({ "model": "medium", "prompt": "hi", "reasoning_effort": "low", "max_tokens": 100 }),
+        json!({ "messages": [{ "role": "user", "content": "hi" }, { "role": "assistant", "content": "", "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "zoom", "arguments": "{}" } }] }, { "role": "tool", "tool_call_id": "c1", "content": "x" }], "tools": [{ "type": "function", "function": { "name": "zoom", "description": "d", "parameters": { "type": "object" } } }, { "type": "function", "function": { "name": "look" } }], "tool_choice": { "type": "function", "function": { "name": "zoom" } }, "draft": { "channel": "log", "turn": "turn:t_1" } }),
+        json!({ "prompt": "p", "tools": [{ "type": "function", "function": { "name": "a_b-9", "parameters": {} } }], "tool_choice": "required" }),
+    ];
+    for x in &steps {
+        for _ in 0..700 {
+            let v = mutate(r, x);
+            if let Ok(Step::AiText(t)) = Step::from_parts("ai.text", v.clone()) {
+                let out = said(text_body(&t).map_err(|e| e.message()), |b| s(&b));
+                o.case("text_body", &[&s(&v)], &format!("{out}\n{}", s(&draft_of(&t))));
+            }
+        }
+    }
+    let heads = ["", "juniper--k3x9", "agent:juniper--k3x9", "Bearer agent:juniper--k3x9", "bearer agent:juniper--k3x9", "Bearer sk-xyz", "Bearer agent:", "agent:maple--k3x9", "Bearer agent:maple--k3x9", "juniper", "Juniper--K3x9", " juniper--k3x9 ", "Bearer  agent:juniper--k3x9", "Basic agent:juniper--k3x9", "Bearer agent:juniper--k3x9 ", "a--b", "--", "Bearer", "é--k3x9"];
+    for a in heads.iter().map(Some).chain([None]) {
+        for b in heads.iter().map(Some).chain([None]) {
+            let out = said(agent_named(a.copied(), b.copied()).map_err(|e| e.message()), |n| n);
+            o.case("agent", &[a.unwrap_or(&"-"), b.unwrap_or(&"-")], &out);
+        }
+    }
+    for (_, m) in all.iter().enumerate().map(|(i, (_, m))| (i, m)) {
+        for (n, slot) in m.slots.iter().enumerate() {
+            for status in [200u16, 400, 401, 402, 403, 404, 408, 409, 413, 422, 424, 425, 429, 499, 500, 502, 503, 504, 520, 529, 530, 599] {
+                let which = all.iter().position(|(_, x)| std::ptr::eq(x, m)).unwrap();
+                o.case("falls", &[&which.to_string(), &n.to_string(), &status.to_string()], &format!("{} {}", falls_back(&slot.upstream, status), s(&key_alarm(&slot.upstream, status))));
+            }
+        }
+    }
+}
+
+// ---- embeddings and transcription
+
+fn texts(r: &mut R) -> String {
+    let bits = ["a", "word ", "é", "世界", "😀", "ﷺ", "ǆ", "\u{0344}", "가", "\n", "ﬃ", "½", "  ", "…", "㌀", "Σ", "İ", "\u{1F1E6}", "\u{200B}", "x9", "\u{FDFA}", "ａ"];
+    (0..r.below(40)).map(|_| *r.one(&bits)).collect()
+}
+
+fn embed_cases(r: &mut R, o: &mut Out) {
+    use crate::embed::*;
+    let rows = [configs()[1]["embeddings"].clone(), configs()[3]["embeddings"].clone(), json!({ "provider": "openai", "base_url": "http://127.0.0.1:8080/v1", "model": "BAAI/bge-m3", "dimensions": 3, "version": "2024-01", "max_input_tokens": 8192, "price": { "input": 0, "output": 0 } })];
+    let show = |x: &Slot| format!("{} {} {} {} {} {} {} {} {} {}", s(&x.upstream), x.dimensions, s(&x.version), x.max_input_tokens, x.private, s(&x.document_prefix), s(&x.query_prefix), x.inputs_max, s(&x.space()), s(&x.search_space()));
+    for row in &rows {
+        for n in 0..500 {
+            let v = json!({ "embeddings": if n == 0 { row.clone() } else { mutate(r, row) }, "default": "x" });
+            let mut m = v.clone();
+            let out = said(slot_of(&mut m), |x| show(&x));
+            o.case("eslot", &[&s(&v)], &format!("{out}\n{}", s(&m)));
+        }
+    }
+    for _ in 0..1500 {
+        let t = texts(r);
+        o.case("tokens", &[&t], &tokens_max(&t).to_string());
+    }
+    for h in [None, Some("1"), Some("0"), Some("37"), Some("-1"), Some("1.5"), Some(" 2 "), Some("999999"), Some("abc"), Some(""), Some("18446744073709551616"), Some("Wed, 21 Oct 2026 07:28:00 GMT")] {
+        for b in ["", r#"{"error":{"message":"Rate limit reached for tokens. Retry after 37 seconds."}}"#, "retry after 5 s", "Retry after  seconds", "Retry after 1.5 seconds", "Retry after 99999999999999999999 seconds", "Please retry after 3 seconds. Retry after 9 seconds", "RETRY AFTER 4", "Retry after 0 seconds", "try again in 6s"] {
+            o.case("retry", &[h.unwrap_or("-none-"), b], &retry_after_ms(h, b).to_string());
+        }
+    }
+    let slots: Vec<Slot> = rows.iter().map(|row| slot_of(&mut json!({ "embeddings": row })).unwrap()).collect();
+    for _ in 0..1500 {
+        let i = r.below(3);
+        let slot = &slots[i];
+        let inputs: Vec<String> = (0..r.below(5)).map(|_| texts(r)).collect();
+        let v = json!({ "input": inputs, "model": r.one(&["embeddings", "BAAI/bge-m3", "@cf/baai/bge-m3", "nomic-embed-text"]), "encoding_format": r.one(&["float", "base64"]), "dimensions": slot.dimensions });
+        let v = mutate(r, &v);
+        let out = said(bound(&v, slot).map_err(|e| e.message()), |b| format!("{} {} {} {}", if b.format == Format::Float { "f" } else { "b" }, s(&b.inputs), s(&request(slot, &b.inputs)), estimated_tokens(&b.inputs)));
+        o.case("ebound", &[&i.to_string(), &s(&v)], &out);
+    }
+    for _ in 0..1500 {
+        let slot = &slots[2];
+        let n = 1 + r.below(3);
+        let vecs: Vec<Vec<f64>> = (0..n).map(|_| (0..3).map(|_| (r.below(20001) as f64 - 10000.0) / 10000.0).collect()).collect();
+        let v = match r.below(2) {
+            0 => json!({ "data": vecs, "shape": [n, 3], "usage": { "prompt_tokens": r.below(100), "total_tokens": r.below(100) } }),
+            _ => json!({ "object": "list", "data": vecs.iter().enumerate().map(|(i, e)| json!({ "index": i, "embedding": e, "object": "embedding" })).collect::<Vec<_>>(), "usage": { "prompt_tokens": r.below(100), "total_tokens": 9 } }),
+        };
+        let v = mutate(r, &v);
+        let asked = if r.below(5) == 0 { 1 + r.below(3) } else { n };
+        for (which, slot) in [("2", slot.clone()), ("w", Slot { dimensions: 3, ..slots[0].clone() })] {
+            let inputs = vec!["ab cd".to_string(); asked];
+            let usage = usage_of(&slot, &inputs, &v);
+            let format = if r.below(2) == 0 { Format::Float } else { Format::Base64 };
+            let out = said(answer(&slot, asked, &v).map_err(|e| e.message()), |a| s(&reply(&slot, format, &a, usage.as_ref())));
+            o.case("eanswer", &[which, &asked.to_string(), if format == Format::Float { "f" } else { "b" }, &s(&v)], &format!("{out}\n{}", opt(&usage)));
+        }
+    }
+}
+
+fn transcribe_cases(r: &mut R, o: &mut Out) {
+    use crate::transcribe::*;
+    let rows = [configs()[1]["transcription"].clone(), configs()[2]["transcription"].clone(), json!({ "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1", "model": "whisper-large-v3-turbo", "price": { "request": 0.01 }, "private": true })];
+    for row in &rows {
+        for n in 0..500 {
+            let v = json!({ "transcription": if n == 0 { row.clone() } else { mutate(r, row) }, "default": "x" });
+            let mut m = v.clone();
+            let out = said(slot_of(&mut m), |x| x.map_or("none".into(), |x| format!("{} {} {} {}", s(&x.upstream), tprice(&x.price), x.private, upstream_format(&x))));
+            o.case("tslot", &[&s(&v)], &format!("{out}\n{}", s(&m)));
+        }
+        let slot = slot_of(&mut json!({ "transcription": row })).unwrap().unwrap();
+        for _ in 0..800 {
+            let secs: f64 = *r.one(&[0.0, 0.1, 1.0, 1.5, 2.04, 60.0, 61.0, 3599.99, 86400.0, 86401.0, 59.9999, 0.0004]);
+            let v = json!({ "text": texts(r), "transcription_info": { "duration": secs, "language": "en" }, "duration": secs, "language": "de", "usage": { "type": "duration", "seconds": secs.ceil() as u64 }, "segments": [{ "id": 0 }], "words": [1], "vtt": "WEBVTT" });
+            let v = mutate(r, &v);
+            let body = |f| answer(f, &v).map_or("none".into(), |(t, b)| format!("{t} {}", String::from_utf8(b).unwrap()));
+            o.case("tusage", &[&s(row), &s(&v)], &format!("{} {}\n{}\n{}\n{}", opt(&usage_of(&slot, &v)), usage_of(&slot, &v).map_or("-".into(), |u| { let mut b = PriceBook::defaults(); b.keys.push(cost_key()); b.price(&u).map_or("E".into(), |p| format!("{} {} {}", p.list, p.cost, p.charge)) }), s(&shape(&v)), body(Format::Json), body(Format::Text)));
+        }
+        for _ in 0..500 {
+            let field = |r: &mut R, name: &str, value: &[u8]| {
+                let extra = *r.one(&["", "", "; filename=\"a.mp3\"", "; filename=\"cläp.ogg\"", "; filename=\"\"", "; filename=\"a\\\"b\""]);
+                let kind = *r.one(&["", "", "Content-Type: audio/mpeg\r\n", "Content-Type: audio/ogg; codecs=opus\r\n", "content-type: x\u{e9}\r\n"]);
+                [format!("--BB\r\nContent-Disposition: form-data; name=\"{name}\"{extra}\r\n{kind}\r\n").as_bytes(), value, b"\r\n"].concat()
+            };
+            let mut body = Vec::new();
+            for _ in 0..1 + r.below(6) {
+                let (n, v): (&str, &[u8]) = *r.one(&[("model", &b"whisper-1"[..]), ("model", &b" whisper-1 "[..]), ("model", &b"whisper-1"[..]), ("model", &b"other"[..]), ("file", &b"ID3\x04\x00\xff"[..]), ("file", &b"OggS"[..]), ("file", &b""[..]), ("language", &b"de"[..]), ("language", &b" EN "[..]), ("language", &b"deu-x"[..]), ("language", &b""[..]), ("prompt", &b"Paul, fragment"[..]), ("prompt", &b"\xff"[..]), ("prompt", &b" "[..]), ("response_format", &b"json"[..]), ("response_format", &b"text"[..]), ("response_format", &b"verbose_json"[..]), ("response_format", &b"srt"[..]), ("response_format", &b""[..]), ("temperature", &b"0"[..])]);
+                body.extend(field(r, n, v));
+            }
+            body.extend(b"--BB--\r\n");
+            let out = match crate::multipart::parts(&body, "BB") {
+                Err(e) => format!("M {}", e.message()),
+                Ok(parts) => said(bound(&parts).map_err(|e| e.message()), |b| format!("{} {} {} {} {} {}\n{}\n{}", hexed(b.audio), b.filename, s(&b.content_type), s(&b.language), s(&b.prompt), if b.format == Format::Json { "j" } else { "t" }, s(&workers_ai_input(&b)), openai_form(&slot, &b, "QQ").map_or("none".into(), |f| hexed(&f)))),
+            };
+            o.case("tbound", &[&s(row), &hexed(&body)], &out);
+        }
+    }
+    for st in [None, Some(200u16), Some(400), Some(408), Some(429), Some(500), Some(502), Some(503), Some(504), Some(524), Some(599)] {
+        for ms in [0i64, 1, 4_999, 5_000, 5_001, 10_000, 14_999, 15_000, 20_000, 30_000, 60_000] {
+            o.case("again", &[&st.map_or("-".into(), |x| x.to_string()), &ms.to_string()], &again(st, ms).to_string());
+        }
+    }
+}
+
+// ---- decisions and media
+
+fn decide_cases(r: &mut R, o: &mut Out) {
+    use crate::decide::*;
+    let sha = |c: &str| c.repeat(64);
+    let request = json!({ "input": "tallow potato chips", "model": "clef-omni", "questions": {
+        "aisle": { "type": "choice", "instructions": "Where is the finished product?", "options": { "snacks": "Chips and crackers", "produce": "Fresh vegetables" } },
+        "snack": { "type": "predicate", "instructions": "Is it a snack?" },
+        "urgency": { "type": "score", "instructions": "How soon to buy?", "levels": ["Later", "Now"] } },
+        "media": [{ "sha256": sha("a"), "type": "image/png" }, { "data": "data:image/jpeg;base64,BwcH" }, { "sha256": sha("b"), "type": "audio/mpeg" }, { "data": "data:video/mp4;base64,BwcHBwc=" }] });
+    let mut plain = request.clone();
+    plain.as_object_mut().unwrap().remove("media");
+    plain["model"] = json!("clef");
+    let mut one = plain.clone();
+    one.as_object_mut().unwrap().remove("model");
+    one["questions"].as_object_mut().unwrap().remove("aisle");
+    let response = json!({ "model": "clef-flash", "answers": {
+        "aisle": { "type": "choice", "choice": "snacks", "probabilities": { "snacks": 0.9, "produce": 0.1 }, "confidence": 0.8 },
+        "snack": { "type": "noul", "noul": 0.95 },
+        "urgency": { "type": "score", "score": 0.75, "legend": { "0": "Later", "1": "Now" }, "probabilities": { "0": 0.25, "1": 0.75 }, "confidence": 0.5 } }, "usage": { "input_tokens": 300, "output_tokens": 40 } });
+    let media = [json!({ "sha256": sha("A"), "type": "image/png" }), json!({ "sha256": sha("c"), "type": "Image/WebP; q=1" }), json!({ "sha256": sha("c"), "type": "text/plain" }), json!({ "data": "data:image/png;base64,!!" }), json!({ "data": "data:image/png,x" }), json!({ "data": "data:audio/wav;base64,BwcH", "type": "audio/wav" }), json!({ "data": "BwcH", "type": "image/gif" }), json!({ "data": "BwcH" })];
+    for seed in [&request, &plain, &one] {
+        for n in 0..1500 {
+            let mut v = if n == 0 { seed.clone() } else { mutate(r, seed) };
+            if r.below(3) == 0 {
+                if let Some(a) = v.get_mut("media").and_then(Value::as_array_mut) {
+                    a.push(r.one(&media).clone());
+                }
+            }
+            for (w, asker) in [("j", Asker::Job), ("a", Asker::Agent)] {
+                let out = match bound(&v, asker) {
+                    Err(e) => format!("E {}", e.message()),
+                    Ok(c) => {
+                        let blobs: Vec<Vec<u8>> = c.blobs().iter().enumerate().map(|(i, b)| [b.as_bytes(), &[i as u8]].concat()).collect();
+                        let sizes = [r.one(&[0u64, 1, 5_000_000, 20_000_000, 100_000_000]).to_owned()].repeat(blobs.len());
+                        let names = c.blobs().join(",");
+                        let sized = said(c.sized(&sizes).map_err(|e| e.message()), |()| "ok".into());
+                        let size = sizes.first().copied().unwrap_or(0);
+                        let ans = mutate(r, &response);
+                        let input = s(&c.input(blobs));
+                        o.case("danswer", &[w, &s(&v), &size.to_string(), &s(&ans)], &format!("{}\n{}\n{sized}", said(c.answer(&ans).map_err(|e| e.message()), |a| s(&a)), opt(&c.usage(&ans))));
+                        format!("O {} {names}\n{input}", c.model.name())
+                    }
+                };
+                o.case("decide", &[w, &s(&v)], &out);
+            }
+        }
+    }
+    for t in ["image/png", "IMAGE/PNG", "image/jpg", "image/jpeg; charset=x", "image/svg+xml", "audio/mp3", "audio/mpeg", "audio/x-wav", "audio/wav", "audio/m4a", "audio/mp4", "video/mp4", "video/quicktime", "video/webm", "", ";", " image/png ", "image/gif", "image/webp", "audio/ogg", "audio/flac", "application/pdf", "image/bmp"] {
+        o.case("mtype", &[t], &media_type(t).map_or("none".into(), |(m, k)| format!("{m} {}", k.as_str())));
+    }
+}
+
+fn media_cases(r: &mut R, o: &mut Out) {
+    use crate::media::*;
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let photo = b64.decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAAYACgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFgEBAQEAAAAAAAAAAAAAAAAAAAYH/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AngEi1YAAAAAAAAAB/9k=").unwrap();
+    let mut whole = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 0x43, 0];
+    whole.extend([1u8; 64]);
+    whole.extend([0xFF, 0xC0, 0, 0x11, 8, 3, 0x20, 5, 0, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1, 0xFF, 0xC4, 0, 0x13, 0]);
+    whole.extend([0u8; 16]);
+    whole.extend([0xFF, 0xDA, 0, 0x0C, 3, 1, 0, 2, 0x11, 3, 0x11, 0, 0x3F, 0, 0x12, 0xFF, 0, 0x34, 0xFF, 0xD0, 0x56, 0xFF, 0xD9]);
+    let boxed = |kind: &[u8; 4], body: &[u8]| [&((body.len() + 8) as u32).to_be_bytes()[..], kind, body].concat();
+    let mp4 = |timescale: u32, duration: u64, version: u8, pad: usize| {
+        let mut m = vec![version, 0, 0, 0];
+        if version == 0 {
+            m.extend([0; 8]);
+            m.extend(timescale.to_be_bytes());
+            m.extend((duration as u32).to_be_bytes());
+        } else {
+            m.extend([0; 16]);
+            m.extend(timescale.to_be_bytes());
+            m.extend(duration.to_be_bytes());
+        }
+        m.extend([0; 80]);
+        [boxed(b"ftyp", b"isom\0\0\x02\0isomiso2"), boxed(b"mdat", &vec![7; pad]), boxed(b"moov", &[boxed(b"free", b"xx"), boxed(b"mvhd", &m)].concat())].concat()
+    };
+    let hurt = |r: &mut R, b: &[u8]| {
+        let mut b = b.to_vec();
+        for _ in 0..r.below(4) {
+            let i = r.below(b.len());
+            match r.below(6) {
+                0 => b.truncate(i.max(1)),
+                1 => {
+                    b.remove(i);
+                    if b.is_empty() { b.push(0) }
+                }
+                2 => b.insert(i, *r.one(&[0u8, 0xFF, 0xD8, 0xD9, 1])),
+                _ => b[i] = *r.one(&[0u8, 0xFF, 0xC0, 0xC2, 0xD9, 0xDA, 1, 2, 3, 0x10, 0x80, 8]),
+            }
+        }
+        b
+    };
+    for _ in 0..3000 {
+        let base = if r.below(3) == 0 { &photo } else { &whole };
+        let b = hurt(r, base);
+        o.case("jpeg", &[&hexed(&b)], &format!("{} {}", s(&jpeg_size(&b)), jpeg_whole(&b)));
+    }
+    for _ in 0..3000 {
+        let ts = *r.one(&[1u32, 24, 600, 1000, 90_000, u32::MAX, 0]);
+        let d = *r.one(&[0u64, 1, 5_000, 5_041, 90_000 * 15, u32::MAX as u64, u64::MAX, 1 << 40, 123_456_789]);
+        let v = *r.one(&[0u8, 1, 0, 1, 2]);
+        let pad = r.below(9);
+        let whole = mp4(ts, d, v, pad);
+        let b = if r.below(2) == 0 { whole } else { hurt(r, &whole) };
+        o.case("mp4", &[&hexed(&b)], &format!("{} {}", s(&mp4_duration_ms(&b)), said(video_of(b.clone()).map_err(|e| e.message()), |v| v.length_ms.to_string())));
+    }
+    for _ in 0..800 {
+        let ok = b64.encode(if r.below(2) == 0 { &whole } else { &photo });
+        let v = mutate(r, &json!({ "result": { "image": ok, "video": "https://x.example/a.mp4?x=1" }, "image": ok, "video": "https://x.example/b.mp4", "success": true, "state": "Completed" }));
+        let text = if r.below(20) == 0 { "{bad".to_string() } else { s(&v) };
+        let img = said(image_of(text.as_bytes()).map_err(|e| e.message()), |i| format!("{} {} {}", i.width, i.height, i.bytes.len()));
+        let vid = said(video_url(text.as_bytes()).map_err(|e| e.message()), |u| u);
+        o.case("made", &[&text], &format!("{img}\n{vid}"));
+    }
+    let book = PriceBook::defaults();
+    for _ in 0..1000 {
+        let v = json!({ "prompt": "a cat 😀", "path": "cat.jpg", "steps": r.below(11) });
+        let v = mutate(r, &v);
+        if let Ok(Step::AiImage(i)) = Step::from_parts("ai.image", v.clone()) {
+            let (w, h) = (*r.one(&[0u16, 1, 512, 513, 1024, 1280, 65535]), *r.one(&[1u16, 512, 800, 1024, 4096, 65535]));
+            o.case("image", &[&s(&v), &w.to_string(), &h.to_string()], &said(image_call(&i).map_err(|e| e.message()), |c| { let u = c.usage(w, h); let p = book.price(&u); format!("{} {} {} {} {}", s(&c.input), c.steps, tiles(w, h), s(&u), p.map_or("E".into(), |p| format!("{} {}", p.list, p.charge))) }));
+        }
+    }
+    for _ in 0..1000 {
+        let v = json!({ "prompt": "waves", "path": "v.mp4", "duration": r.below(18), "resolution": r.one(&["720p", "1080p", "480p"]), "aspect_ratio": r.one(&["16:9", "9:16", "1:1", "4:3", "21:9"]) });
+        let v = mutate(r, &v);
+        if let Ok(Step::AiVideo(i)) = Step::from_parts("ai.video", v.clone()) {
+            o.case("video", &[&s(&v)], &said(video_call(&i).map_err(|e| e.message()), |c| { let u = c.usage(); let p = book.price(&u); format!("{} {} {} {} {} {}", s(&c.input), c.seconds, c.resolution.input(), c.resolution.priced_as(), s(&u), p.map_or("E".into(), |p| format!("{} {}", p.list, p.charge))) }));
+        }
+    }
+}
+
+// ---- stripe, steps, effects
+
+fn stripe_cases(r: &mut R, o: &mut Out) {
+    use crate::stripe::*;
+    for _ in 0..400 {
+        let secret = *r.one(&["whsec_test", "", "é", "x"]);
+        let t = *r.one(&[0i64, 1, 1_000, 1_700_000_000, -5, i64::MAX]);
+        let body: Vec<u8> = (0..r.below(80)).map(|_| r.next() as u8).collect();
+        let h = sign(secret, t, &body);
+        let bad = match r.below(8) {
+            0 => h.replace("v1=", "v0="),
+            1 => format!("{h},v1=00"),
+            2 => format!("v1={},{h}", "0".repeat(64)),
+            3 => h.to_uppercase(),
+            4 => h.replace("t=", "t=x"),
+            5 => h.replace(",", " , "),
+            6 => format!("{h},t=5"),
+            _ => h.clone(),
+        };
+        let now = t.saturating_add(*r.one(&[0, 299, 300, 301, -300, -301]));
+        if (now as i128 - t as i128).abs() < i64::MAX as i128 {
+            o.case("sign", &[secret, &t.to_string(), &hexed(&body), &bad, &now.to_string()], &format!("{h}\n{}", said(verify(Some(&bad), &body, secret, now).map_err(|e| e.message()), |t| t.to_string())));
+        }
+    }
+    for _ in 0..500 {
+        let pairs: Vec<(String, String)> = (0..r.below(5)).map(|_| (format!("k[{}]", texts(r)), format!("{}&=+ %*-._~", texts(r)))).collect();
+        let f = pairs.iter().fold(Form::new(), |f, (k, v)| f.push(k.clone(), v.clone()));
+        o.case("form", &[&s(&pairs)], &f.encode());
+    }
+    let seat = offer();
+    let key = fragment_proto_key();
+    let sub = json!({ "id": "sub_1", "status": "trialing", "customer": "cus_1", "metadata": { "deployment": "prod", "org": "o1" }, "items": { "data": [{ "id": "si_a", "quantity": 3, "current_period_end": 1_800_000_000i64, "price": { "id": "price_1", "lookup_key": key } }] }, "trial_end": 1_800_000_000i64, "cancel_at_period_end": false, "cancel_at": null });
+    o.case("offer", &["-"], &s(&seat));
+    for _ in 0..1500 {
+        let mut v = sub.clone();
+        v["status"] = json!(r.one(&["trialing", "active", "past_due", "canceled", "unpaid", "incomplete", "incomplete_expired", "paused", "trialing", "bogus"]));
+        let v = mutate(r, &v);
+        let want = r.below(5) as u64;
+        let at = 1_800_000_000 + *r.one(&[-100i64, 0, 5, 86_400, 86_400 * 700, 86_400 * 731, 86_400 * 800]);
+        let cancel_at = *r.one(&[None, Some(1_800_000_000i64), Some(5)]);
+        let now = 1_800_000_000 + *r.one(&[-86_400i64, 0, 4, 6]);
+        let out = match serde_json::from_value::<Subscription>(v.clone()) {
+            Err(e) => format!("D {}", cut(&e.to_string())),
+            Ok(x) => said(x.snapshot(), |n| format!("{} {} {} {} {} {} {} {} {} {}\n{}", n.id, n.customer, format!("{:?}", n.status), n.item, n.seats, s(&n.period_end), s(&n.trial_end), n.cancel_at_period_end, s(&if want == 0 { None } else { quantity_form(&n, want).map(|f| f.encode()) }), match push(&n, want) { Push::Nothing => "nothing".to_string(), Push::Cancel => "cancel".into(), Push::Quantity(f) => f.encode() }, said(trial_end_form(&n, cancel_at, at, now).map_err(|e| e.message()), |f| s(&f.map(|f| f.encode()))))),
+        };
+        o.case("sub", &[&s(&v), &want.to_string(), &cancel_at.map_or("-".into(), |x| x.to_string()), &at.to_string(), &now.to_string()], &out);
+    }
+    for _ in 0..500 {
+        let v = mutate(r, &json!({ "id": "evt_1", "type": "invoice.paid", "created": 1_700_000_000, "livemode": false, "data": { "object": { "id": "in_1", "b": 1.50, "a": [1, 2] } } }));
+        let text = s(&v);
+        o.case("event", &[&text], &match serde_json::from_str::<Event>(&text) { Err(e) => format!("D {}", cut(&e.to_string())), Ok(e) => format!("{} {} {} {}", e.id, e.kind, e.created, e.data.object.get()) });
+        let v = mutate(r, &json!({ "id": "ii_1", "object": "invoiceitem", "parent": { "type": "subscription_details", "subscription_details": { "subscription": "sub_1", "subscription_item": "si_1" } }, "proration": true }));
+        o.case("item", &[&s(&v)], &match serde_json::from_value::<InvoiceItem>(v.clone()) { Err(e) => format!("D {}", cut(&e.to_string())), Ok(i) => format!("{} {}", i.id, s(&i.subscription())) });
+    }
+}
+
+fn fragment_proto_key() -> &'static str {
+    crate::stripe::SEAT_LOOKUP_KEY
+}
+
+fn steps_cases(r: &mut R, o: &mut Out) {
+    let kinds = vec![
+        ("call", json!({ "op": "save", "input": { "texts": [] } })),
+        ("fetch", json!({ "url": "https://example.com/", "method": "GET", "headers": { "authorization": "Bearer {{KEY}}" }, "body": "x", "keep": true, "type": "image/jpeg" })),
+        ("fetch", json!({ "url": "https://x/", "method": "POST", "headers": {}, "blob": "ab", "form": { "fields": { "chat_id": "42", "a": "é" }, "file": { "field": "document", "name": "report é \"1\".pdf", "type": "application/pdf" } } })),
+        ("publish", json!({ "channel": "feed", "kind": "digest", "body": { "n": 1 } })),
+        ("push", json!({ "who": "*", "payload": { "title": "hi" } })),
+        ("sleep", json!({ "ms": 20000 })),
+        ("files.read", json!({ "path": "log.txt" })),
+        ("files.list", json!({ "prefix": "" })),
+        ("files.stat", json!({ "path": "log.txt" })),
+        ("files.write", json!({ "path": "log.txt", "text": "a\n", "expect": null })),
+        ("files.write", json!({ "path": "log.txt", "base64": "eA==", "expect": "abc" })),
+        ("files.write_batch", json!({ "writes": [{ "path": "a.md", "text": "a\n", "expect": null }, { "path": "b.md", "text": "b\n" }] })),
+        ("files.remove", json!({ "path": "log.txt", "expect": "x" })),
+        ("ai.text", json!({ "model": "medium", "prompt": "hi", "reasoning_effort": "low", "max_tokens": 100, "tools": [{ "type": "function" }], "messages": [{ "role": "user" }], "tool_choice": "auto", "draft": { "channel": "log" } })),
+        ("ai.decide", json!({ "input": "chips", "questions": {} })),
+        ("ai.image", json!({ "prompt": "a cat", "path": "cat.jpg", "steps": 6 })),
+        ("ai.video", json!({ "prompt": "waves", "path": "v.mp4", "duration": 6, "resolution": "1080p", "aspect_ratio": "9:16" })),
+        ("members", json!({})),
+        ("people", json!({ "ids": ["id:00112233445566778899aabbccddeeff"] })),
+        ("presence", json!({})),
+        ("read", json!({ "fragment": "notes--a1b2", "op": "items", "input": {} })),
+        ("invoke", json!({ "fragment": "brain--c3d4", "op": "ingest", "input": { "items": [] }, "wait": true })),
+        ("nope", json!({})),
+    ];
+    for (kind, args) in &kinds {
+        for n in 0..160 {
+            let v = if n == 0 { args.clone() } else { mutate(r, args) };
+            let out = said(Step::from_parts(kind, v.clone()), |x| {
+                let around = match &x {
+                    Step::Fetch(f) => f.form.as_ref().map_or("none".into(), |f| said(f.around("BB"), |(a, b)| format!("{} {}", hexed(&a), hexed(&b)))),
+                    _ => "-".into(),
+                };
+                format!("{}\n{}\n{around}", s(&x), s(&crate::steps::NextStep { index: 3, step: x.clone() }))
+            });
+            o.case("step", &[kind, &s(&v)], &out);
+        }
+    }
+    let decls = json!({ "room": { "read": "viewer" }, "notes": { "read": "viewer", "post": "editor" } });
+    let declared: std::collections::BTreeMap<String, fragment_proto::ChannelDecl> = serde_json::from_value(decls.clone()).unwrap();
+    let hosted = crate::door::Hosted { door: "telegram".into(), agent: "juniper--k3x9".into(), owner: "npub1paul".into() };
+    let fx = json!([{ "channel": "room", "kind": "said", "body": { "text": "fine" } }, { "file": "a/b.txt", "text": "x" }, { "file": "b.bin", "base64": "AJ+Slg==" }, { "file": "gone.txt", "delete": true }, { "push": "*", "payload": { "title": "t" } }, { "channel": "room", "kind": "message", "body": { "text": "yes", "relayed": { "via": "telegram", "for": "npub1paul", "agent": "juniper--k3x9" } } }]);
+    for _ in 0..3000 {
+        let mut v = mutate(r, &fx);
+        if r.below(2) == 0 {
+            if let Some(a) = v.as_array_mut() {
+                if !a.is_empty() {
+                    let i = r.below(a.len());
+                    a.swap_remove(i);
+                }
+            }
+        }
+        let h = r.below(2) == 0;
+        let out = said(crate::effects::decode(&v, &declared, h.then_some(&hosted)), |es| {
+            es.iter().map(|e| match e {
+                crate::effects::Effect::Record { channel, kind, body } => format!("R {channel} {kind} {}", s(body)),
+                crate::effects::Effect::File { path, bytes } => format!("F {} {}", path.as_str(), bytes.as_ref().map_or("none".into(), |b| hexed(b))),
+                crate::effects::Effect::Push { who, payload } => format!("P {who} {}", s(payload)),
+            }).collect::<Vec<_>>().join("\n")
+        });
+        o.case("effects", &[if h { "1" } else { "0" }, &s(&v)], &out);
+    }
+}
+
+// ---- the ledger's edges: quotes, notices, uses
+
+fn ledger_cases(r: &mut R, o: &mut Out) {
+    use crate::ledger::{quote, said as told, uses};
+    use fragment_proto::ledger::{Plan, Planned};
+    let book = PriceBook::defaults();
+    let keys: Vec<String> = book.keys.iter().map(|k| k.key.clone()).collect();
+    let all: Vec<Models> = configs().iter().take(4).map(|c| Models::parse(Some(&s(c)), &book, true).unwrap()).collect();
+    let plans: Vec<Plan> = ["guest", "seat", "seat_always_on"].iter().filter_map(|p| serde_json::from_value(json!(p)).ok()).collect();
+    assert!(!plans.is_empty());
+    for _ in 0..3000 {
+        let i = r.below(all.len());
+        let mut items = vec![];
+        for _ in 0..1 + r.below(4) {
+            let calls = *r.one(&[1u64, 2, 30, 100_000, 0]);
+            let n = r.next() % *r.one(&[10, 1_000, 1_000_000, 10_000_000_000]);
+            items.push(match r.below(4) {
+                0 => json!({ "key": r.one(&keys), "units": n, "calls": calls }),
+                1 => json!({ "key": r.one(&["nope", "exa", "brave"]), "calls": calls }),
+                2 => json!({ "model": r.one(&["cheap", "medium", "vision", "standard", "one", "nope", "deepseek-v4-1-flash", "@cf/deepseek-ai/deepseek-v4.1-flash-1017", "private"]), "input": n, "cached_input": n / 3, "cache_write": n / 7, "output": n / 11, "calls": calls }),
+                _ => json!({ "usage": r.one(&[json!({ "kind": "neurons", "milli": n }), json!({ "kind": "tokens", "model": "z-ai/glm-5.3-flash", "input": n, "cached_input": 0, "cache_write": 0, "output": 7 }), json!({ "kind": "nope" }), json!({ "kind": "key", "key": "exa", "calls": 3 }), json!({ "kind": "awake", "seconds": n })]), "calls": calls }),
+            });
+        }
+        let v = if r.below(5) == 0 { mutate(r, &json!(items)) } else { json!(items) };
+        let Ok(p) = serde_json::from_value::<Vec<Planned>>(v.clone()) else { continue };
+        let plan = *r.one(&plans);
+        let priced = all[i].priced(PriceBook::defaults());
+        let out = match quote::check(&p) {
+            Err(e) => format!("E {e}"),
+            Ok(()) => {
+                let (q, total) = quote::quote(&p, &priced, &all[i], plan, &["exa".to_string()]);
+                format!("O {} {total}", s(&q))
+            }
+        };
+        o.case("quote", &[&i.to_string(), &s(&plan), &s(&v)], &out);
+    }
+    let money = [0i64, 1, -1, 999_999, 1_000_000, 1_000_001, 1_999_999, 2_000_000, 4_999_999, 5_000_000, 5_000_001, 9_999_999, 10_000_000, 12_345_678, 20_000_000, 25_000_000, 50_000_000, 100_000_000, 199_999_999, 250_000_000, -7_654_321];
+    for plan in &plans {
+        for m in money {
+            for seat in [true, false] {
+                for buy in [true, false] {
+                    for bought in [0i64, 5_000_000, 50_000_000] {
+                        o.case("low", &[&s(plan), if seat { "1" } else { "0" }, &m.to_string(), &bought.to_string(), if buy { "1" } else { "0" }], &format!("{}\n{}", s(&told::low_credit_threshold(*plan)), opt(&told::low_credit(*plan, seat, m, "2026-12", bought, buy))));
+                    }
+                }
+            }
+        }
+    }
+    for m in money {
+        for until in [None, Some(1_766_500_000_000i64), Some(0)] {
+            o.case("spending", &[&m.to_string(), &until.map_or("-".into(), |u| u.to_string())], &format!("{}\n{}", s(&told::spending_step(m)), opt(&told::spending(m, until))));
+        }
+    }
+    // uses: a run of calls against the memory tally
+    let mut mem = uses::Memory::default();
+    let mut now = 1_766_400_000_000i64;
+    let taking = |id: &str, month: &str, rows: Value| json!({ "id": id, "month": month, "rows": rows });
+    for n in 0..4000 {
+        now += *r.one(&[0i64, 1, 60_000, 300_000, 3_600_000]);
+        if r.below(400) == 0 {
+            now += 86_400_000 * 20;
+        }
+        let agent = *r.one(&["a--1111", "b--2222", "c--3333"]);
+        let provider = *r.one(&["exa", "brave", "github", "places", "Bad"]);
+        let line = match r.below(5) {
+            0 => {
+                let v = taking(r.one(&["comp:2026-01", "comp:2025-12", "k:2025-12", "z"]), r.one(&["2025-12", "2026-01", "2025-11", "2026-03"]), json!([{ "agent": agent, "provider": provider, "calls": r.below(20), "micros": r.below(5000) }, { "agent": "a--1111", "provider": "exa", "calls": 1, "micros": 0 }]));
+                let v = if r.below(3) == 0 { mutate(r, &v) } else { v };
+                let out = match serde_json::from_value::<uses::TakeUses>(v.clone()) {
+                    Err(_) => "D".to_string(),
+                    Ok(t) => match uses::take(&mut mem, &t, now) { Ok(()) => "O".into(), Err(e) => format!("E {}", s(&e)) },
+                };
+                ("take", v, out)
+            }
+            _ => {
+                let v = json!({ "agent": agent, "atMs": now - *r.one(&[0i64, 5_000, 600_000, 86_400_000 * 40, -90_000_000]), "uses": [{ "provider": provider, "micros": r.below(400_000) }, { "provider": "exa", "micros": *r.one(&[0i64, -1, 10, 3_000_000]) }] });
+                let v = if r.below(6) == 0 { mutate(r, &v) } else { v };
+                let out = match serde_json::from_value::<uses::Used>(v.clone()) {
+                    Err(_) => "D".to_string(),
+                    Ok(u) => match uses::count(&mut mem, &u, now) { Ok(c) => format!("O {c} {}", uses::spend(&mut mem, &u, now)), Err(e) => format!("E {}", s(&e)) },
+                };
+                ("count", v, out)
+            }
+        };
+        if r.below(50) == 0 {
+            uses::sweep(&mut mem, now);
+        }
+        let sweep = n % 97 == 0;
+        if sweep {
+            uses::sweep(&mut mem, now);
+        }
+        let month = uses::oldest(now);
+        let state = format!("{} {} {} {}", uses::spent_hour(&mem, now), mem.taken.values().cloned().collect::<Vec<_>>().join(","), s(&uses::spent_until(&mem, now)), s(&uses::read(&mem, month, now)));
+        // the memory's state goes on from case to case, so `n` keeps each its own
+        o.case("uses", &[&n.to_string(), line.0, &now.to_string(), if sweep { "1" } else { "0" }, &s(&line.1)], &format!("{}\n{state}", line.2));
+    }
+}
+
+#[test]
+fn zz_cases() {
+    let path = std::env::var("CMP_OUT").unwrap();
+    let mut o = Out { f: std::io::BufWriter::new(std::fs::File::create(path).unwrap()), n: Default::default(), seen: Default::default() };
+    let _: Map<String, Value> = Map::new();
+    std::fs::write(std::env::var("CMP_OUT").unwrap().replace("cases.txt", "configs.txt"), configs().iter().take(4).map(s).collect::<Vec<_>>().join("\n")).unwrap();
+    for (i, f) in [models_cases as fn(&mut R, &mut Out), embed_cases, transcribe_cases, decide_cases, media_cases, stripe_cases, steps_cases, ledger_cases].iter().enumerate() {
+        let mut r = R(std::env::var("CMP_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1000u64) + i as u64);
+        f(&mut r, &mut o);
+    }
+    o.f.flush().unwrap();
+    println!("{:?} = {}", o.n, o.n.values().sum::<usize>());
+}
+
+#[test]
+fn zz_fast() {
+    for t in ["0.46129855513572693", "0.23512984812259674", "0.9627659320831299", "0.43657082319259644", "-0.9082233309745789"] {
+        println!("FAST {t} {} {}", serde_json::from_str::<Value>(t).unwrap(), serde_json::to_value(t.parse::<f64>().unwrap()).unwrap());
+    }
+}

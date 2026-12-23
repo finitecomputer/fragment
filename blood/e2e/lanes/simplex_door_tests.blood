@@ -1,0 +1,15 @@
+namespace fragment.e2e.lanes.simplex_door
+
+/// Goal: each run its own door (the review of #1435: the lane ends with
+/// its door exhausted, so a second run on one deployment, with its
+/// storage kept, waited on a door that never starts again, and two at
+/// once shared one), and a hosted one a door the preview's lever takes.
+/// Method: two runs' labels, as a hosted suite makes them.
+test "each run has a door of its own" {
+    let (one, two) = (fragment.e2e.hosted.sweep.label("0149355cab", "door"), fragment.e2e.hosted.sweep.label("0149355cac", "door"))
+    let (a, b) = (door_name(one), door_name(two))
+    assert a != b // two runs, two doors
+    for d in [a, b] {
+        assert fragment.core.levers.is_e2e_fragment(d) // a preview's lever takes {d}
+    }
+}

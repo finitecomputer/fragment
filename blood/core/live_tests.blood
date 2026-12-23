@@ -1,0 +1,91 @@
+namespace fragment.core.live
+
+priv const MAX: u32 = fragment.proto.limits.LIVE_QUERIES_MAX
+
+test "a principal runs its budget between changes" {
+    let b = QueryBudget.default()
+    for i in 0..MAX {
+        assert (try b.admit("q$i", 0)).is_ok()
+        assert b.done("q$i")
+    }
+    assert base.refusal((try b.admit("q0", 0))) == QueryRefused.Spent // the budget is spent until the fragment changes
+    assert (try b.admit("q0", 1)).is_ok() // a change refills it
+    assert b.done("q0")
+    for _ in 1..MAX {
+        assert (try b.admit("q0", 1)).is_ok()
+        assert b.done("q0")
+    }
+    assert base.refusal((try b.admit("q0", 1))) == QueryRefused.Spent
+    assert (try b.admit("q0", 5)).is_ok() // however many changes came, one refill
+}
+
+test "one run at a time for each id and a bound on all" {
+    let b = QueryBudget.default()
+    assert (try b.admit("list", 0)).is_ok()
+    assert base.refusal((try b.admit("list", 0))) == QueryRefused.InFlight
+    assert base.refusal((try b.admit("list", 3))) == QueryRefused.InFlight // a change does not let a second run of the same id start
+    assert b.done("list")
+    assert !b.done("list") // a run finishes once
+    assert b.idle()
+    // runs that never finish, across changes: at most MAX at once
+    let b = QueryBudget.default()
+    for i in 0..MAX {
+        assert (try b.admit("q$i", i.to_u64())).is_ok()
+    }
+    assert base.refusal((try b.admit("one-more", MAX.to_u64()))) == QueryRefused.Spent // a fresh budget, but MAX running
+    assert b.done("q3")
+    assert (try b.admit("one-more", MAX.to_u64())).is_ok()
+    assert !b.idle()
+}
+
+test "a change count never goes back" {
+    let b = QueryBudget.default()
+    b.admit("q", 2)?
+    provide { std.test.TrapChild } { std.test.expect_trap_msg("QueryBudget.admit", { => let b = b.clone(); let _ = (try b.admit("r", 1)) }) } // only grows
+}
+
+/// Changes at `at` (ms), from a socket that has made none: which go through.
+priv fn admitted(at: [i64]) -> Vec<bool> {
+    let due = 0i64
+    let out: Vec<bool> = []
+    for now in at {
+        out.push(match presence_admit(due, now) {
+            .Some(next) => {
+                due = next
+                true
+            }
+            .None => false,
+        })
+    }
+    out
+}
+
+test "a burst goes through then the steady pace" {
+    let t = 1_790_000_000_000i64
+    let burst = seq.repeat(t, fragment.proto.limits.PRESENCE_BURST.to_u64() + 1)
+    let want = seq.repeat(true, fragment.proto.limits.PRESENCE_BURST.to_u64())
+    want.push(false)
+    assert admitted(burst) == want // a burst of PRESENCE_BURST, and the next one dropped
+    let then = burst.clone()
+    then.push(t + PRESENCE_EVERY_MS - 1)
+    then.push(t + PRESENCE_EVERY_MS)
+    let got = admitted(then)
+    assert got[burst.len()..] == [false, true] // one more once a gap has passed, and not before
+}
+
+test "a page at the pace is never dropped" {
+    let t = 1_790_000_000_000i64
+    let steady: Vec<i64> = seq.range(0, 1000).map({ i => t + i.to_i64() * PRESENCE_EVERY_MS })
+    assert admitted(steady).all({ a => a }) // a change every 100 ms, a thousand times
+    // the library sends at most every 150 ms; frames may arrive bunched
+    let bunched: Vec<i64> = seq.range(0, 1000).map({ i => t + i.to_i64() * 150 - if i % 7 == 0 { 140 } else { 0 } })
+    assert admitted(bunched).all({ a => a }) // a change every 150 ms, some arriving early
+}
+
+test "a flood gets the pace and no more" {
+    let t = 1_790_000_000_000i64
+    // a change every millisecond for ten seconds
+    let flood: Vec<i64> = seq.range(0, 10_000).map({ i => t + i.to_i64() })
+    let through = admitted(flood).filter({ a => a }).len().to_i64()
+    assert through == fragment.proto.limits.PRESENCE_BURST + 10 * fragment.proto.limits.PRESENCE_PER_S - 1 // a burst, then ten a second
+}

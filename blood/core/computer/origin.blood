@@ -1,0 +1,31 @@
+/// What a computer's own origin (`<24 hex>--computer.<suffix>`) keeps out
+/// of its ports' pages: a service worker. The origin is its owner's for as
+/// long as they have the computer (`default_computer_of`), and a worker
+/// registered there stays in the browser until something unregisters it,
+/// across the computer's restarts, restores and agents, and would see
+/// every later navigation on its scope (`/__ticket` among them, with the
+/// owner's ticket). The platform serves none there, so the origin has
+/// none: a port that wants one gets a refusal.
+namespace fragment.core.computer.origin
+
+/// Whether a request to a computer's origin is refused before it reaches
+/// `/__ticket` or a port: a service worker's script, which a browser asks
+/// for (to register or update it) with `Service-Worker: script`, a header
+/// no page's code may set (a forbidden request header). Its value is not
+/// read: the header's presence alone says a worker's script.
+pub fn refused(service_worker: Option<str>) -> bool {
+    service_worker.is_some()
+}
+
+/// The headers of a port's answer dropped before a browser sees it:
+/// `Service-Worker-Allowed` would let a worker's scope reach past its
+/// script's path, to `/__ticket` and the other ports. No worker registers
+/// here (`refused`); this keeps that true of a script reached some other
+/// way.
+pub const DROPPED_ANSWER_HEADERS: [str; 1] = ["service-worker-allowed"]
+
+/// Whether `name` (a header of a port's answer, in any case) is dropped.
+pub fn dropped_answer_header(name: str) -> bool {
+    DROPPED_ANSWER_HEADERS.any({ d => std.text.eq_ignore_ascii_case(d, name) })
+}
+

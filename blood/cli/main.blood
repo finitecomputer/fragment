@@ -1,0 +1,270 @@
+/// The `fragment` command (cli/src/main.rs): its entry, its answers' two
+/// forms, and which command does what.
+namespace fragment.cli
+
+pub const GUIDE: str = EMBED_GUIDE_MD
+
+pub const SKILL: str = EMBED_SKILL_MD
+
+/// The platform the CLI calls when nothing names another: production's.
+/// `fragment login --host` (or `fragment host`) saves another in the
+/// config, so a preview's or a dev stack's is typed once.
+pub const DEFAULT_HOST: str = "https://finite.chat"
+
+/// The CLI's version: a release's, which its build names
+/// (`FRAGMENT_CLI_VERSION`, .github/workflows/release.yml), else
+/// cli/Cargo.toml's.
+pub const VERSION: str = "0.15.0"
+
+/// Did the operator ask for machine output? `--json` may sit anywhere on the
+/// line (even after a token that failed to parse), so scan raw argv; the env
+/// var is the documented equivalent.
+pub fn json_env_flag() -> bool needs { fcli.All } {
+    fcli.env("FRAGMENT_OUTPUT").map_or(false, { move v => std.text.eq_ignore_ascii_case(v, "json") }) || fcli.look({ s => s.line.with({ mut l => seq.has(l, "--json") }) })
+}
+
+// ---------- machine envelope (--json) ----------
+// Success: ONE line {"ok":true,"data":…} on stdout, exit 0.
+// Failure: {"ok":false,"error":{code,message,hint,id?}} on stdout, exit 1
+// (2 for usage-class errors). Human mode prints `error: …` on stderr, and
+// what to do next.
+
+pub fn emit_ok<T: std.Json>(data: T) needs { fcli.All } {
+    os.line("{\"ok\":true,\"data\":${js.raw_of(data)}}")
+}
+
+pub fn ok_exit<T: std.Json>(data: T) needs { fcli.All } fails { fcli.Error } {
+    emit_ok(data)
+    fail fcli.ended(0)
+}
+
+/// In `--json` mode: the success envelope, and exit 0.
+pub fn json_exit<T: std.Json>(j: bool, data: T) needs { fcli.All } fails { fcli.Error } {
+    if j {
+        ok_exit(data)?
+    }
+}
+
+/// A mistake in how the command was called: `invalid_usage`, exit 2.
+pub fn usage(msg: str) -> fcli.Error {
+    fcli.coded(fragment.cli.api.Code.InvalidUsage, msg.clone())
+}
+
+/// The code of an error from anywhere in run(): a `CodedError` names its
+/// own (the host's refusals and usage mistakes are coded where they
+/// happen); a request that never got an answer is unavailable; anything
+/// else is a failure here.
+pub fn classify_err(e: fcli.Error) -> fragment.cli.api.Code {
+    if e.coded is .Some(ce) {
+        return ce.code
+    }
+    if e.unanswered {
+        return .Unavailable
+    }
+    .ServerError
+}
+
+/// The `--json` failure envelope's `error` for an error from anywhere in
+/// run(), and its code. A failed operation call carries its id, and when
+/// its outcome is unknown the hint says how to find it out.
+pub fn error_body(e: fcli.Error) -> (std.json.Value, fragment.cli.api.Code) {
+    let code = classify_err(e)
+    let hint = match e.call {
+        .Some(fcli.CallId { id, command }) if code is .OutcomeUnknown => {
+            "the $command may have run: `fragment $command` it again with --id $id, which replays it and never runs it twice"
+        }
+        _ => code.hint().clone(),
+    }
+    let err = js.obj([("code", js.text(code.as_str())), ("message", js.of(e.whole())), ("hint", js.of(hint))])
+    if e.call is .Some(call) {
+        js.put(mut err, "id", js.of(call.id))
+    }
+    (err, code)
+}
+
+pub fn main() {
+    provide { fcli.Host } {
+        fcli.exit(fragment.cli.whole(std.os.args()))
+    }
+}
+
+/// The program, less its end: the status it ends with.
+pub fn whole(line: [str]) -> i32 needs { fcli.All } {
+    fcli.look({ s => s.line.with({ mut l => l = line.to_vec() }) })
+    let json_mode = json_env_flag()
+    let result: Result<(), fcli.Error> = match (try commands.typed(called(), line)) {
+        .Ok(cli) => {
+            // an MCP server's stdout is the protocol's alone: its failure to
+            // start goes to stderr, whatever FRAGMENT_OUTPUT says
+            if cli.cmd is .Mcp { .. } {
+                json_mode = false
+            }
+            try run(cli)
+        }
+        // help and version (exit 0), and clap's own usage text for a person (exit 2)
+        .Err(stop) if !json_mode || !stop.fault => return shown(stop),
+        .Err(stop) => .Err(usage(clap.plain(stop.text))),
+    }
+    let .Err(e) = result else { return 0 }
+    if e.ended is .Some(status) {
+        return status
+    }
+    let (err, code) = error_body(e)
+    if json_mode {
+        os.line("{\"ok\":false,\"error\":${js.raw_of(err)}}")
+    } else {
+        os.warn("error: ${e.whole()}")
+        // what the host refused (or a call whose outcome is unknown), and
+        // what to do about it
+        if e.coded.is_some() && js.at(err, "hint").as_str() is .Some(hint) {
+            os.warn("hint: $hint")
+        }
+    }
+    code.exit_status()
+}
+
+/// The program's own name as it was called, its folder off.
+priv fn called() -> str needs { fcli.All } {
+    fcli.program().and_then({ move p => paths.file_name(p) }) ?? "fragment"
+}
+
+/// `clap::Error::exit`, less its end: help and the version on stdout, a
+/// refusal on stderr, in color for a terminal that takes it.
+priv fn shown(stop: clap.Stop) -> i32 needs { fcli.All } {
+    let text = if colors(if stop.fault { 2 } else { 1 }) { stop.text.clone() } else { clap.plain(stop.text) }
+    if stop.fault {
+        fcli.warn_part(text)
+        return 2
+    }
+    let _ = try fcli.print(text)
+    0
+}
+
+/// Whether what goes to `fd` may carry colors (`anstream`'s `Auto`, which
+/// `clap` prints through).
+priv fn colors(fd: i32) -> bool needs { fcli.All } {
+    if fcli.env("NO_COLOR").map_or(false, { move v => !v.is_empty() }) {
+        return false
+    }
+    let asked = fcli.env("CLICOLOR")
+    if fcli.env("CLICOLOR_FORCE").map_or(false, { move v => v != "0" }) {
+        return true
+    }
+    if asked == .Some("0") {
+        return false
+    }
+    fcli.terminal(fd) && (fcli.env("TERM").map_or(false, { move t => t != "dumb" }) || asked.is_some() || fcli.env("CI").is_some())
+}
+
+pub fn run(cli: commands.Cli) needs { fcli.All } fails { fcli.Error } {
+    let j = cli.json || json_env_flag()
+    // what needs no signed client
+    match cli.cmd {
+        .Login { force, no_wait, no_browser } => run_login(cli, j, force, no_wait, no_browser)?,
+        .Host { url } => run_host(cli, j, url)?,
+        .Guide => run_guide(cli)?,
+        .Skill => run_skill(cli)?,
+        .Connection { sub: .Accounts { provider } } => run_connection_accounts(provider)?,
+        .Connection { sub: .Call { provider, method, url, params, body, content_type, query, variables, headers, out, env, account, timeout } } => run_connection_call(provider, method, url, params, body, content_type, query, variables, headers, out, env, account, timeout)?,
+        .Operator { sub: .Key { path } } => run_operator_key(j, path)?,
+        .Operator { sub: .Wipe { person, dry_run, yes, key_file } } => run_operator_wipe(cli, j, person, dry_run, yes, key_file)?,
+        .Operator { sub: .Reach { key_file } } => run_operator_reach(cli, j, key_file)?,
+        .Operator { sub: .People { q, after, key_file } } => run_operator_people(cli, j, q, after, key_file)?,
+        .Operator { sub: .Person { npub, key_file } } => run_operator_person(cli, j, npub, key_file)?,
+        .Operator { sub: .Pin { npub, image, key_file } } => run_operator_pin(cli, j, npub, image, key_file)?,
+        .Operator { sub: .SimplexMove { npub, agent, dry_run, yes, back, key_file } } => run_operator_simplex_move(cli, j, npub, agent, dry_run, yes, back, key_file)?,
+        .Operator { sub: .StartFrom { npub, save, key_file } } => run_operator_start_from(cli, j, npub, save, key_file)?,
+        .Operator { sub: .Orgs { after, key_file } } => run_operator_orgs(cli, j, after, key_file)?,
+        .Operator { sub: .Comp { email, kind, org, key_file } } => run_operator_comp(cli, j, email, kind, org, key_file)?,
+        .Operator { sub: .Uncomp { seat, key_file } } => run_operator_uncomp(cli, j, seat, key_file)?,
+        .Operator { sub: .Trials { name, days, capacity, send, to, key_file } } => run_operator_trials(cli, j, name, days, capacity, send, to, key_file)?,
+        .Operator { sub: .Health { key_file } } => run_operator_health(cli, j, key_file)?,
+        .Operator { sub: .Wake { class, ids, key_file } } => run_operator_wake(cli, j, class, ids, key_file)?,
+        .Operator { sub: .Credit { org, usd, why, id, key_file } } => run_operator_credit(cli, j, org, usd, why, id, key_file)?,
+        .Operator { sub: .Budget { org, usd, id, key_file } } => run_operator_budget(cli, j, org, usd, id, key_file)?,
+        .Operator { sub: .Payer { org, person, id, key_file } } => run_operator_payer(cli, j, org, person, id, key_file)?,
+        .Operator { sub: .Moves { withdrawn, key_file } } => run_operator_moves(cli, j, withdrawn, key_file)?,
+        .Operator { sub: .Withdraw { old, why, key_file } } => run_operator_withdraw(cli, j, old, why, key_file)?,
+        .Operator { sub: .Retry { old, key_file } } => run_operator_retry(cli, j, old, key_file)?,
+        .Operator { sub: .RestartOld { old, key_file } } => run_operator_restart_old(cli, j, old, key_file)?,
+        .Operator { sub: .Retire { old, key_file } } => run_operator_retire(cli, j, old, key_file)?,
+        .Operator { sub: .Include { old, key_file } } => run_operator_include(cli, j, old, key_file)?,
+        .Operator { sub: .Notify { title, text, audience, level, banner, changelog, action_label, action_open, expires_days, key_file } } => run_operator_notify(cli, j, title, text, audience, level, banner, changelog, action_label, action_open, expires_days, key_file)?,
+        .Operator { sub: .Notifications { key_file } } => run_operator_notifications(cli, j, key_file)?,
+        .Operator { sub: .Unnotify { id, key_file } } => run_operator_unnotify(cli, j, id, key_file)?,
+        .Operator { sub: .Log { before, key_file } } => run_operator_log(cli, j, before, key_file)?,
+        .New { dir, template, list } => run_new(dir, template, list)?,
+        .Checkouts { dir } => run_checkouts(j, dir)?,
+        .Home { sub } if !fragment.cli.home.calls(sub) => run_home_here(j, sub)?,
+        _ => return run_signed(cli, j)?,
+    }
+}
+
+/// The commands sent as this key, or as this computer's agent.
+fn run_signed(cli: commands.Cli, j: bool) needs { fcli.All } fails { fcli.Error } {
+    let c = require_client(cli.host, cli.verbose)?
+    match cli.cmd {
+        .Whoami | .Keys { sub: .None | .Some(.List) } => run_whoami(c, j)?,
+        .Keys { sub: .Some(.Rotate) } => run_keys_rotate(cli, c, j)?,
+        .Keys { sub: .Some(.Revoke { npub }) } => run_keys_revoke(c, j, npub)?,
+        .Create { name, visibility, show_tokens, template, title } => run_create(c, j, name, visibility, show_tokens, template, title)?,
+        .List => run_list(c, j)?,
+        .Access => run_access(c, j)?,
+        .Status { name } => run_status(c, j, name)?,
+        .Events { name, since, tail } => run_events(c, j, name, since, tail)?,
+        .Manifest { name } => run_manifest(c, j, name)?,
+        .Sync { name, dir, watch, mode, prune, live, apply_mass_delete } => run_sync(c, j, name, dir, watch, mode, prune, live, apply_mass_delete)?,
+        .Rm { name, yes } => run_rm(c, j, name, yes)?,
+        .Archive { name } => run_archive(c, j, name)?,
+        .Unarchive { name } => run_unarchive(c, j, name)?,
+        .Verify { name, dir, page: .Some(path), from } => run_verify_page(c, j, name, dir, path, from)?,
+        .Verify { name, dir, .. } => run_verify(c, j, name, dir)?,
+        .Awake { reason, time, end } => run_awake(c, j, reason, time, end)?,
+        .Read { name, path } => run_read(c, j, name, path)?,
+        .Write { name, paths, from, text, dir, message } => run_write(c, j, name, paths, from, text, dir, message)?,
+        .Deploy { name, dir, note } => run_deploy(c, j, name, dir, note)?,
+        .Rollback { name, to } => run_rollback(c, j, name, to)?,
+        .Drafts { name } => run_drafts(c, j, name)?,
+        .Rename { name, title } => run_rename(c, j, name, title)?,
+        .Home { sub } => run_home(c, j, sub)?,
+        .Session { sub } => run_session(c, j, sub)?,
+        .Icon { sub } => run_icon(c, j, sub)?,
+        .Preview { name } => run_preview(c, j, name)?,
+        .Address { name, label } => run_address(c, j, name, label)?,
+        .Init { name, template, title } => run_init(c, j, name, template, title)?,
+        .Runs { name, run: .Some(id), .. } => run_one(c, j, name, id)?,
+        .Export { out } => run_export(c, j, out)?,
+        .Ledger { sub } => run_ledger(c, j, sub)?,
+        .Cap { name, usd } => run_cap(c, j, name, usd)?,
+        .Triggers { name } => run_triggers(c, j, name)?,
+        .Runs { name, run: .None, status, limit } => run_runs(c, j, name, status, limit)?,
+        .Pause { name, op } => run_pause(c, j, name, op)?,
+        .Unpause { name, op } => run_unpause(c, j, name, op)?,
+        .Replay { name, run } => run_replay(c, j, name, run)?,
+        .Rotate { name, inbox, view } => run_rotate(c, j, name, inbox, view)?,
+        .Secret { sub } => run_secret(c, j, sub)?,
+        .Grant { sub } => run_grant(c, j, sub)?,
+        .Gardener { sub } => run_gardener(c, j, sub)?,
+        .Vault { sub } => run_vault(c, j, sub)?,
+        .Inbox { name, payload, source } => run_inbox(c, j, name, payload, source)?,
+        .Open { name } => run_open(c, j, name)?,
+        .Members { sub } => run_members(c, j, sub)?,
+        .Invite { sub } => run_invite(c, j, sub)?,
+        .Invites { sub } => run_invites(c, j, sub)?,
+        .Call { name, op, input, id } => run_call(c, j, name, op, input, id)?,
+        .Quote { items } => run_quote(c, j, items)?,
+        .Search { query, fragments, all, limit, mode, fields, after, before } => run_search(c, j, query, fragments, all, limit, mode, fields, after, before)?,
+        .Blob { sub: .Put { name, file } } => run_blob_put(c, j, name, file)?,
+        .Offload { path, into, back } => run_offload(c, j, path, into, back)?,
+        .Mcp { name, write } => run_mcp(c, name, write)?,
+        .Post { name, channel, body, id } => run_post(c, j, name, channel, body, id)?,
+        .Ask { agent, text, chat, wait, return_to, id } => run_ask(c, j, agent, text, chat, wait, return_to, id)?,
+        .Channel { name, channel: .None, .. } => run_channels(c, j, name)?,
+        .Channel { name, channel: .Some(channel), after, follow } => run_channel(c, j, name, channel, after, follow)?,
+        .Agent { agent, name, picture, no_picture } => run_agent(c, j, agent, name, picture, no_picture)?,
+        .Comment { sub } => run_comment(c, j, sub)?,
+        .Schedule { sub } => run_schedule(c, j, sub)?,
+        .Visibility { name, value } => run_visibility(c, j, name, value)?,
+        _ => base.broken("a command that needs no client, handled above"),
+    }
+}

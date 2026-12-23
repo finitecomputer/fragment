@@ -1,0 +1,223 @@
+/// The Registry's object (registry/object.rs): its part of announcements.rs, moved
+/// as it was, so the object can build into a Wasm module of its own
+/// (FIN-983, decision 72).
+namespace fragment.cell.registry.object.announcements
+
+@derive(std.Json, shape.Serde)
+priv struct AnnouncementRow {
+    priv id: str,
+    priv kind: str,
+    priv audience: str,
+    priv level: str,
+    priv quiet: i64,
+    priv title: str,
+    priv text: Option<str>,
+    priv action_label: Option<str>,
+    priv action_open: Option<str>,
+    priv created_at: i64,
+    priv created_by: str,
+    priv expires_at: Option<i64>,
+    priv retracted_at: Option<i64>,
+}
+
+priv const COLUMNS: str = "id, kind, audience, level, quiet, title, text, action_label, action_open, created_at, created_by, expires_at, retracted_at"
+
+priv fn AnnouncementRow.into_proto(move me: AnnouncementRow) -> fragment.proto.notice.Announcement fails { fragment.cell.error.CellError } {
+    let audience = (fragment.proto.notice.AnnouncementAudience.parse(me.audience) ?? fail fragment.cell.error.CellError.host("announcements.audience of ${me.id} is ${base.quoted(me.audience)}"))
+    let level = match me.level {
+        "info" => fragment.proto.notice.NoticeLevel.Info,
+        "warn" => fragment.proto.notice.NoticeLevel.Warn,
+        other => fail fragment.cell.error.CellError.host("announcements.level of ${me.id} is ${base.quoted(other)}"),
+    }
+    fragment.proto.notice.Announcement {
+        id: me.id,
+        kind: me.kind,
+        audience,
+        level,
+        quiet: me.quiet != 0,
+        title: me.title,
+        text: me.text,
+        action_label: me.action_label,
+        action_open: me.action_open,
+        created_at: me.created_at,
+        created_by: me.created_by,
+        expires_at: me.expires_at,
+        retracted_at: me.retracted_at,
+    }
+}
+
+priv fn level_str(level: fragment.proto.notice.NoticeLevel) -> str {
+    match level {
+        .Info => "info",
+        .Warn => "warn",
+    }
+}
+
+priv fn opt_str(v: Option<str>) -> worker.SqlStorageValue {
+    v.bound()
+}
+
+priv fn opt_i64(v: Option<i64>) -> worker.SqlStorageValue {
+    v.bound()
+}
+
+@derive(std.Json, shape.Serde)
+priv struct CreatedRow {
+    priv created_at: i64,
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.announcement_row(me: fragment.cell.registry.object.RegistryCell, id: str) -> fragment.proto.notice.Announcement needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let row = (me
+        .row<AnnouncementRow>("SELECT $COLUMNS FROM announcements WHERE id = ?", [id.bound()])? ?? fail fragment.cell.registry.object.orgs.not_found("no announcement $id"))
+    row.into_proto()?
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.announcement_new(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.announcements.AnnouncementNew) -> fragment.proto.notice.Announcement needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let a = fragment.core.notice.validate_announcement(b.announcement) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+    let now = fragment.cell.js.now_ms()
+    let active = me.count(
+        "SELECT COUNT(*) AS n FROM announcements WHERE retracted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+        [.Integer(now)],
+    )?
+    if active >= fragment.core.notice.ANNOUNCEMENTS_LIST_MAX {
+        fail fragment.cell.error.CellError.invalid("at most ${fragment.core.notice.ANNOUNCEMENTS_LIST_MAX} active announcements at once; retract an older one first")
+    }
+    if a.expires_at is .Some(exp) {
+        if exp <= now {
+            fail fragment.cell.error.CellError.invalid("expiresAt must be in the future")
+        }
+        if exp > now.saturating_add(fragment.core.notice.ANNOUNCEMENT_EXPIRES_MAX_MS) {
+            fail fragment.cell.error.CellError.invalid("expiresAt is too far in the future")
+        }
+    }
+    let id = "ann_${std.enc.hex_str(fragment.cell.js.random_bytes(8))}"
+    let kind = if (a.action_open is .Some(u) && (u == "changelog" || u.starts_with("changelog#"))) {
+        "release"
+    } else {
+        "announcement"
+    }
+    me.exec(
+        "INSERT INTO announcements (id, kind, audience, level, quiet, title, text, action_label, action_open, created_at, created_by, expires_at, retracted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        [
+            id.bound(),
+            kind.bound(),
+            a.audience.as_str().bound(),
+            level_str(a.level).bound(),
+            .Integer((if a.quiet { 1 } else { 0 })),
+            a.title.bound(),
+            opt_str(a.text),
+            opt_str(a.action_label),
+            opt_str(a.action_open),
+            .Integer(now),
+            b.by.bound(),
+            opt_i64(a.expires_at),
+        ],
+    )?
+    // Bound historical rows without ever silently evicting live announcements:
+    // only retracted or already-expired rows past ANNOUNCEMENTS_LIST_MAX are pruned.
+    me.exec(
+        "DELETE FROM announcements
+         WHERE id != ?
+           AND (retracted_at IS NOT NULL OR (expires_at IS NOT NULL AND expires_at <= ?))
+           AND id NOT IN (
+             SELECT id FROM announcements
+             ORDER BY (retracted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)) DESC, created_at DESC, id DESC
+             LIMIT ?
+           )",
+        [
+            id.bound(),
+            .Integer(now),
+            .Integer(now),
+            .Integer(fragment.core.notice.ANNOUNCEMENTS_LIST_MAX.to_i64()),
+        ],
+    )?
+    me.log_admin(b.by, "announcement-new", id, "${a.title} (${a.audience.as_str()})")?
+    me.announcement_row(id)?
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.announcement_list(me: fragment.cell.registry.object.RegistryCell) -> fragment.proto.notice.AnnouncementList needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    // Keep every live non-expired announcement ahead of retracted/expired history
+    // so all active broadcasts are always visible and retractable in /admin.
+    let rows = me.rows<AnnouncementRow>(
+        "SELECT $COLUMNS FROM announcements
+             ORDER BY (retracted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)) DESC, created_at DESC, id DESC
+             LIMIT ?",
+        [.Integer(now), .Integer(fragment.core.notice.ANNOUNCEMENTS_LIST_MAX.to_i64())],
+    )?
+    let announcements = rows.map({ x => x.clone().into_proto()? })
+    fragment.proto.notice.AnnouncementList { announcements }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.announcement_retract(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.announcements.AnnouncementRetract) -> fragment.proto.notice.Announcement needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let existing = me.announcement_row(b.id)?
+    if existing.retracted_at.is_none() {
+        let now = fragment.cell.js.now_ms()
+        me.exec("UPDATE announcements SET retracted_at = ? WHERE id = ?", [.Integer(now), b.id.bound()])?
+        me.log_admin(b.by, "announcement-retract", b.id, existing.title)?
+    }
+    me.announcement_row(b.id)?
+}
+
+/// Active broadcast announcements eligible for `person` (`created_at >= person.created_at`,
+/// and audience matches `recipient`), converted into wire `Notice` items with
+/// absolute `action.open` URLs. A quiet one is sent to every client, which
+/// keeps it out of a banner itself (`Notice::quiet`).
+pub fn fragment.cell.registry.object.RegistryCell.announcements_for(me: fragment.cell.registry.object.RegistryCell, person: str, recipient: fragment.core.notice.AnnouncementRecipient, changelog_base: Option<str>) -> Vec<fragment.proto.notice.Notice> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(joined) = me.row<CreatedRow>("SELECT created_at FROM identities WHERE id = ?", [person.bound()])? else {
+        return []
+    }
+    let now = fragment.cell.js.now_ms()
+    let rows = match recipient.sql_role() {
+        .Some(role) => me.rows<AnnouncementRow>(
+            "SELECT $COLUMNS FROM announcements
+                 WHERE retracted_at IS NULL
+                   AND (expires_at IS NULL OR expires_at > ?)
+                   AND created_at >= ?
+                   AND audience IN ('all', ?)
+                 ORDER BY created_at DESC, id DESC",
+            [.Integer(now), .Integer(joined.created_at), role.bound()],
+        )?,
+        .None => me.rows<AnnouncementRow>(
+            "SELECT $COLUMNS FROM announcements
+                 WHERE retracted_at IS NULL
+                   AND (expires_at IS NULL OR expires_at > ?)
+                   AND created_at >= ?
+                   AND audience = 'all'
+                 ORDER BY created_at DESC, id DESC",
+            [.Integer(now), .Integer(joined.created_at)],
+        )?,
+    }
+    let platform = me.cfg.platform()
+    rows.map({ row => fragment.core.notice.announcement_to_notice(row.clone().into_proto()?, platform, changelog_base) })
+}
+
+/// Active broadcast announcements eligible by `created_at` for
+/// a person without a Registry seat (`mine.seat == None`), leaving audience
+/// matching (`seats` vs `guests`) to `notices::route` once the person's
+/// actual ledger standing is known.
+pub fn fragment.cell.registry.object.RegistryCell.announcements_unseated(me: fragment.cell.registry.object.RegistryCell, person: str) -> Vec<fragment.proto.notice.Announcement> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(joined) = me.row<CreatedRow>("SELECT created_at FROM identities WHERE id = ?", [person.bound()])? else {
+        return []
+    }
+    let now = fragment.cell.js.now_ms()
+    let rows = me.rows<AnnouncementRow>(
+        "SELECT $COLUMNS FROM announcements
+             WHERE retracted_at IS NULL
+               AND (expires_at IS NULL OR expires_at > ?)
+               AND created_at >= ?
+             ORDER BY created_at DESC, id DESC",
+        [.Integer(now), .Integer(joined.created_at)],
+    )?
+    rows.map({ x => x.clone().into_proto()? })
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.announcements_route(me: fragment.cell.registry.object.RegistryCell, path: str, bytes: [u8]) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match path {
+        at if at == fragment.cell.registry.announcements.AnnouncementNew.PATH => .Some(fragment.cell.registry.object.reply(me.announcement_new(fragment.cell.registry.object.body<fragment.cell.registry.announcements.AnnouncementNew>(bytes)?)?)?),
+        at if at == fragment.cell.registry.announcements.AnnouncementListCall.PATH => { let _ = fragment.cell.registry.object.body<fragment.cell.registry.announcements.AnnouncementListCall>(bytes)?; .Some(fragment.cell.registry.object.reply(me.announcement_list()?)?) }
+        at if at == fragment.cell.registry.announcements.AnnouncementRetract.PATH => .Some(fragment.cell.registry.object.reply(me.announcement_retract(fragment.cell.registry.object.body<fragment.cell.registry.announcements.AnnouncementRetract>(bytes)?)?)?),
+        _ => .None,
+    }
+}

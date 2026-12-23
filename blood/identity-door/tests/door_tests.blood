@@ -1,0 +1,631 @@
+/// The door end to end, over real sockets: its HTTP from a plain TCP
+/// client playing the browser and the platform, its provider the fake
+/// (crates/fakes/src/oidc.rs: strict, or shaped as tsidp). Each test says
+/// its goal and method; together they are the door's valid, invalid,
+/// replay and restart cases.
+namespace fragment.identity_door.tests.door
+
+/// The door's client at the provider.
+priv const PROVIDER_CLIENT: str = "door"
+priv const PROVIDER_SECRET: str = "provider-secret"
+/// The platform, as the door's client.
+priv const CLIENT: str = "client_cell"
+priv const SECRET: str = "sk_door_test"
+priv const CALLBACK: str = "http://fragment.example.com/auth/callback"
+priv const DOOR_SECRET: str = "the door's own secret, thirty-two bytes or more"
+
+priv struct Answer {
+    priv status: u16,
+    priv head: str,
+    priv body: str,
+}
+
+priv fn Answer.header(me: Answer, name: str) -> Option<str> {
+    for l in std.text.lines(me.head) {
+        if base.split_once(l, ":") is .Some((k, v)) && std.text.eq_ignore_ascii_case(base.trim(k), name) {
+            return .Some(base.trim(v).clone())
+        }
+    }
+    .None
+}
+
+priv fn Answer.location(me: Answer) -> str {
+    me.header("location") ?? ""
+}
+
+/// The query of this answer's Location, as pairs.
+priv fn Answer.sent(me: Answer) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    if (try base.url(me.location())) is .Ok(u) {
+        for (k, v) in forms.of_url(u) {
+            out.insert(k.clone(), v.clone())
+        }
+    }
+    out
+}
+
+/// One of them, "" for none.
+priv fn Answer.said(me: Answer, name: str) -> str {
+    me.sent().lookup(name) ?? ""
+}
+
+priv fn Answer.json(me: Answer) -> std.json.Value {
+    js.parse(me.body) catch { _ => std.json.Value.Null }
+}
+
+/// The text at `path` in its JSON, "" for none.
+priv fn Answer.text(me: Answer, path: str) -> str {
+    match js.pointer(me.json(), path) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+/// One request on a connection of its own.
+priv fn send(to: std.sys.SocketAddr, raw: str) -> Answer needs { task.All } {
+    let out: Vec<u8> = []
+    let s = base.sure((try net.connect_any([to], clock.after(os.secs(60)))), "the door is there")
+    s.deadline(clock.after(os.secs(60)))
+    base.sure((try s.write_all(std.bytes.of_str(raw))), "the door reads")
+    let buf = [0u8; 4096]
+    loop {
+        let n = base.sure((try s.read(mut buf)), "the door answers")
+        if n == 0 { break }
+        out.push_bytes(buf[..n])
+    }
+    s.close()
+    let text = base.sure((try std.text.from_utf8_slice(out)), "text")
+    let (head, body) = base.split_once(text, "\r\n\r\n") ?? (text, "")
+    let status = nums.read_u16(base.words(head)[1]) ?? 0
+    Answer { status, head: head.clone(), body: body.clone() }
+}
+
+/// A browser's GET of `url`, at `to` whatever its host says (the door's
+/// public URL is a name the test does not resolve).
+priv fn get_at(to: std.sys.SocketAddr, url: str) -> Answer needs { task.All } {
+    let u = base.sure((try base.url(url)), "a URL")
+    let target = match u.query { .None => u.path.clone(), .Some(q) => "${u.path}?$q" }
+    send(to, "GET $target HTTP/1.1\r\nhost: ${u.host}\r\n\r\n")
+}
+
+priv fn get(url: str) -> Answer needs { task.All } {
+    let u = base.sure((try base.url(url)), "a URL")
+    get_at(std.sys.SocketAddr.localhost(base.must(u.port, "the fake's port")), url)
+}
+
+priv fn now_s() -> i64 needs { task.All } {
+    os.now_ms().to_i64() / 1000
+}
+
+priv fn enc(s: str) -> str {
+    forms.escape(s)
+}
+
+priv fn authenticate(door: std.sys.SocketAddr, body: std.json.Value) -> Answer needs { task.All } {
+    let body = body.encode()
+    send(door, "POST /user_management/authenticate HTTP/1.1\r\nhost: door\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n$body")
+}
+
+/// What the platform sends for a code.
+priv fn asks(secret: str, grant: str, code: str) -> std.json.Value {
+    js.obj([
+        ("client_id", js.text(CLIENT)),
+        ("client_secret", js.text(secret)),
+        ("grant_type", js.text(grant)),
+        ("code", js.text(code)),
+    ])
+}
+
+priv fn exchange(door: std.sys.SocketAddr, code: str) -> Answer needs { task.All } {
+    authenticate(door, asks(SECRET, "authorization_code", code))
+}
+
+/// A door and its fake provider: fork `r.provider.serves()` and
+/// `r.door.serves()`, and end both with `stop`.
+priv struct Rig {
+    priv provider: fragment.fakes.oidc.Oidc,
+    priv door: fragment.identity_door.serve.Door,
+    priv vouched: Vec<str>,
+}
+
+priv fn config(provider: fragment.fakes.oidc.Oidc, listen: std.sys.SocketAddr, vouched: [str]) -> fragment.identity_door.config.Config {
+    let client = base.sure((try fragment.identity_door.config.Client.with_secret(CLIENT, SECRET, [CALLBACK])), "a client")
+    let vouched = base.sure((try fragment.identity_door.person.Vouched.new(vouched)), "domains")
+    let settings = base.sure((try fragment.identity_door.oidc.Settings.parse(fragment.identity_door.oidc.Vars { issuer: provider.url.clone(), client_id: PROVIDER_CLIENT, vouches: vouched.any(), ..std.Default.default() })), "settings")
+    let p = fragment.identity_door.config.ProviderConfig { settings, client_secret: PROVIDER_SECRET, ca_pem: .None }
+    base.sure((try fragment.identity_door.config.Config.new(listen, "http://door.example.com", std.bytes.of_str(DOOR_SECRET), p, vouched, [client])), "a config")
+}
+
+priv fn rig(vouched: [str]) -> Rig needs { task.All } {
+    let provider = base.sure((try fragment.fakes.oidc.Oidc.start(PROVIDER_CLIENT, PROVIDER_SECRET)), "the fake starts")
+    let door = base.sure((try fragment.identity_door.serve.Door.start(config(provider, std.sys.SocketAddr.localhost(0), vouched))), "the door starts")
+    Rig { provider, door, vouched: vouched.to_vec() }
+}
+
+priv fn Rig.stop(me: Rig) {
+    me.provider.stop()
+    me.door.stop()
+}
+
+priv fn Rig.free(move me: Rig) needs { task.All } {
+    let Rig { provider, door, .. } = move me
+    provider.free()
+    door.free()
+}
+
+/// A sign-in's legs: the door's redirect to the provider, the provider's
+/// back to the door, and the door's answer to that.
+priv struct Trip {
+    priv to_provider: Answer,
+    priv to_door: Answer,
+    priv back: Answer,
+}
+
+priv fn Rig.authorize(me: Rig, query: str) -> Answer needs { task.All } {
+    send(me.door.addr, "GET /user_management/authorize?$query HTTP/1.1\r\nhost: door\r\n\r\n")
+}
+
+priv fn Rig.begin(me: Rig, hint: str) -> Answer needs { task.All } {
+    me.authorize("client_id=$CLIENT&redirect_uri=${enc(CALLBACK)}&response_type=code&provider=authkit&state=s1&login_hint=${enc(hint)}")
+}
+
+/// The provider's answer to the door's redirect, followed back to the
+/// door: the whole sign-in as `hint`.
+priv fn Rig.sign_in(me: Rig, hint: str) -> Trip needs { task.All } {
+    let to_provider = me.begin(hint)
+    assert to_provider.status == 302 // {}
+    let to_door = get(to_provider.location())
+    let back = if to_door.status == 302 {
+        get_at(me.door.addr, to_door.location())
+    } else {
+        Answer { status: 0, head: "", body: "" }
+    }
+    Trip { to_provider, to_door, back }
+}
+
+/// A sign-in's code for the platform.
+priv fn Rig.code(me: Rig, hint: str) -> str needs { task.All } {
+    let t = me.sign_in(hint)
+    t.back.sent().lookup("code") ?? base.broken("no code: ${t.back.head}")
+}
+
+/// A sign-in the door refuses: its OAuth error and description, handed
+/// back to the platform's callback with its state.
+priv fn Rig.refused(me: Rig, hint: str) -> (str, str) needs { task.All } {
+    let t = me.sign_in(hint)
+    let q = t.back.sent()
+    assert t.back.location().starts_with(CALLBACK) // back to the platform: {}
+    assert !q.contains("code") // no code: {q:?}
+    assert q.lookup("state") == .Some("s1")
+    (t.back.said("error"), t.back.said("error_description"))
+}
+
+/// Goal: a person signs in through the provider with nothing of the
+/// platform's sent there: the door's own state, PKCE's S256 and a nonce
+/// go to the provider; the door's code, with the platform's state, comes
+/// back; the code, with the platform's secret, answers who they are, once;
+/// and the same provider subject is the same person again.
+/// Method: the browser's legs by hand, then the platform's exchange.
+test "a person signs in through the provider" {
+    provide { task.Host } {
+        let r = rig([])
+        scope {
+            let provides = fork { r.provider.serves() }
+            let serves = fork { r.door.serves() }
+            let t = r.sign_in("Grace@Corp.Example")
+            let at_provider = t.to_provider
+            assert at_provider.location().starts_with("${r.provider.url}/authorize?")
+            assert at_provider.said("code_challenge_method") == "S256"
+            assert at_provider.said("nonce").len() == 43 && at_provider.said("code_challenge").len() == 43
+            assert at_provider.said("redirect_uri") == "http://door.example.com/oidc/callback"
+            assert at_provider.sent().contains("state")
+            assert at_provider.said("state") != "s1" // the door's state, not the platform's
+            assert at_provider.said("login_hint") == "Grace@Corp.Example" // passed on
+            assert t.to_door.location().starts_with("http://door.example.com/oidc/callback?code=")
+            assert t.back.location().starts_with("$CALLBACK?code=") // {}
+            assert t.back.said("state") == "s1" // the platform's own state, handed back
+            let user = exchange(r.door.addr, t.back.said("code"))
+            assert user.status == 200 // {}
+            let u = js.at(user.json(), "user")
+            let sub = r.provider.user("grace@corp.example").id
+            assert user.text("/user/email") == "grace@corp.example" && js.at(u, "email_verified") == js.yes(true)
+            let id = user.text("/user/id")
+            assert id == fragment.identity_door.person.subject_of(r.provider.url, sub)
+            assert js.pointer(user.json(), "/access_token").is_none() // no session at the door, so no token
+            assert seq.last(r.provider.token_auth()) == .Some("client_secret_basic")
+            let again = exchange(r.door.addr, r.code("grace@corp.example"))
+            assert again.text("/user/id") == id // the same subject, the same person
+            let renamed = r.provider.user("grace@corp.example")
+            r.provider.set_email(renamed.id, "grace.h@corp.example")
+            let after = exchange(r.door.addr, r.code("grace@corp.example"))
+            assert after.text("/user/id") == id && after.text("/user/email") == "grace.h@corp.example" // an email changed keeps the subject
+            r.stop()
+            std.tasks.Task.join_ok(move provides)
+            std.tasks.Task.join_ok(move serves)
+        }
+        r.free()
+    }
+}
+
+/// Goal: shaped as tsidp (RS256 alone, no `email_verified`), a person
+/// signs in only by a domain the door vouches for; a GitHub login's
+/// `user@github` never; and a strict provider's unverified email, or none,
+/// signs no one in.
+/// Method: the fake shaped so, each login in turn.
+test "the email is verified or vouched for" {
+    provide { task.Host } {
+        let r = rig(["tailnet.example"])
+        scope {
+            let provides = fork { r.provider.serves() }
+            let serves = fork { r.door.serves() }
+            assert r.vouched == ["tailnet.example"]
+            r.provider.like_tsidp(true)
+            let user = exchange(r.door.addr, r.code("ada@tailnet.example"))
+            assert user.text("/user/email") == "ada@tailnet.example" // vouched for: {}
+            let (error, why) = r.refused("bob@other.example")
+            assert error == "access_denied" && why.contains("has not verified") // {why}
+            let (error, why) = r.refused("alice@github")
+            assert error == "access_denied" && why.contains("no mailbox") // {why}
+            r.provider.like_tsidp(false)
+            let jo = r.provider.user("jo@other.example")
+            r.provider.set_verified(jo.id, false)
+            let (_, why) = r.refused("jo@other.example")
+            assert why.contains("has not verified") // {why}
+            let (_, why) = r.refused("jdoe")
+            assert why.contains("gave no email") // a directory that releases none: {why}
+            r.stop()
+            std.tasks.Task.join_ok(move provides)
+            std.tasks.Task.join_ok(move serves)
+        }
+        r.free()
+    }
+}
+
+/// Goal: an id_token not to trust signs no one in, whatever is wrong with
+/// it; keys rotated at the provider are fetched again at once, and a key
+/// it lacks is not asked for again within 15 s of that.
+/// Method: each spoil the fake makes; ES256; a rotation; then two tokens
+/// by a key never published, counting the JWKS's fetches.
+test "an id token not to trust signs no one in" {
+    provide { task.Host } {
+        let r = rig([])
+        scope {
+            let provides = fork { r.provider.serves() }
+            let serves = fork { r.door.serves() }
+            let _ = r.code("grace@corp.example")
+            for spoil in [
+                fragment.fakes.oidc.Spoil.WrongAudience,
+                fragment.fakes.oidc.Spoil.WrongIssuer,
+                fragment.fakes.oidc.Spoil.Expired,
+                fragment.fakes.oidc.Spoil.WrongNonce,
+                fragment.fakes.oidc.Spoil.Replay,
+                fragment.fakes.oidc.Spoil.BadSignature,
+                fragment.fakes.oidc.Spoil.AlgNone,
+                fragment.fakes.oidc.Spoil.Hs256,
+                fragment.fakes.oidc.Spoil.ForeignKey,
+            ] {
+                r.provider.spoil_next(spoil)
+                let (error, why) = r.refused("grace@corp.example")
+                assert error == "access_denied" && why.contains("not one to trust") // {spoil:?}: {why}
+            }
+            r.provider.sign_with(fragment.fakes.oidc.Alg.Es256)
+            assert exchange(r.door.addr, r.code("grace@corp.example")).status == 200 // ES256
+            r.provider.sign_with(fragment.fakes.oidc.Alg.Rs256)
+            let fetched = r.provider.jwks_fetches()
+            r.provider.rotate_keys()
+            assert exchange(r.door.addr, r.code("grace@corp.example")).status == 200 // a rotation is picked up at its first token
+            assert r.provider.jwks_fetches() == fetched + 1
+            for _ in 0..2 {
+                r.provider.spoil_next(fragment.fakes.oidc.Spoil.UnpublishedKey)
+                let (_, why) = r.refused("grace@corp.example")
+                assert why.contains("does not hold") // {why}
+            }
+            assert r.provider.jwks_fetches() == fetched + 1 // a key never published, within 15 s of the last fetch for a missing key: no fetch again
+            r.stop()
+            std.tasks.Task.join_ok(move provides)
+            std.tasks.Task.join_ok(move serves)
+        }
+        r.free()
+    }
+}
+
+/// Goal: the provider's own refusal is handed back to the platform; a
+/// provider that cannot be reached is said so, before the browser leaves;
+/// a state the door did not seal is a page, never a redirect.
+/// Method: the fake's refusal; a door whose provider has stopped; a
+/// callback with a forged state and with none.
+test "refusals go back to the platform or stay a page" {
+    provide { task.Host } {
+        let r = rig([])
+        scope {
+            let provides = fork { r.provider.serves() }
+            let serves = fork { r.door.serves() }
+            r.provider.fail_next("access_denied")
+            let (error, why) = r.refused("grace@corp.example")
+            assert error == "access_denied" && why.contains("the sign-in provider said") // {why}
+            let t = r.sign_in("grace@corp.example")
+            let forged = t.to_door.location().replace("state=", "state=x")
+            let page = get_at(r.door.addr, forged)
+            assert page.status == 400 && page.header("location").is_none() // {}
+            // well formed, for this client and callback, sealed by another secret
+            let begun = fragment.identity_door.state.Begun { client_id: CLIENT, callback: 0, client_state: .Some("s1"), at_s: now_s(), salt: "00" }
+            let other = base.sure((try fragment.identity_door.state.StateKey.of(std.bytes.of_str("another door's secret, thirty-two bytes or more")).seal(begun)), "sealed")
+            let page = get_at(r.door.addr, "http://door.example.com/oidc/callback?code=abc&state=${enc(other)}")
+            assert page.status == 400 && page.header("location").is_none() // another door's state: {}
+            assert page.body.contains("not the door") // {}
+            let none = get_at(r.door.addr, "http://door.example.com/oidc/callback?code=abc")
+            assert none.status == 400 && none.header("location").is_none()
+            r.stop()
+            std.tasks.Task.join_ok(move provides)
+            std.tasks.Task.join_ok(move serves)
+        }
+        r.free()
+        // a door whose provider is gone (it never fetched its metadata)
+        let Rig { provider: gone, door: lone, .. } = rig([])
+        gone.free()
+        scope {
+            let serves = fork { lone.serves() }
+            let a = send(lone.addr, "GET /user_management/authorize?client_id=$CLIENT&redirect_uri=${enc(CALLBACK)}&response_type=code&state=s1 HTTP/1.1\r\nhost: door\r\n\r\n")
+            assert a.location().starts_with(CALLBACK) && a.said("error") == "temporarily_unavailable" // {}
+            lone.stop()
+            std.tasks.Task.join_ok(move serves)
+        }
+        lone.free()
+    }
+}
+
+/// Goal: nothing is good twice: the provider's callback sent again finds
+/// its code spent there; the door's code is good once, for its client's
+/// secret alone, and a wrong secret never burns it.
+/// Method: each replayed by hand.
+test "nothing is good twice" {
+    provide { task.Host } {
+        let r = rig([])
+        scope {
+            let provides = fork { r.provider.serves() }
+            let serves = fork { r.door.serves() }
+            let t = r.sign_in("grace@corp.example")
+            let code = t.back.said("code")
+            let replayed = get_at(r.door.addr, t.to_door.location())
+            assert replayed.said("error") == "access_denied" && replayed.said("error_description").contains("refused the code") // {q:?}
+            let wrong = authenticate(r.door.addr, asks("nope", "authorization_code", code))
+            assert wrong.status == 401 && wrong.text("/error") == "invalid_client"
+            let grant = authenticate(r.door.addr, asks(SECRET, "refresh_token", code))
+            assert grant.status == 400 && grant.text("/error") == "unsupported_grant_type"
+            assert exchange(r.door.addr, code).status == 200 // untouched by the refusals before
+            let replay = exchange(r.door.addr, code)
+            assert replay.status == 400 && replay.text("/error") == "invalid_grant"
+            r.stop()
+            std.tasks.Task.join_ok(move provides)
+            std.tasks.Task.join_ok(move serves)
+        }
+        r.free()
+    }
+}
+
+/// Goal: the door's state lives in the browser, so a door restarted while
+/// its person is at the provider finishes the sign-in; its codes live in
+/// its memory, so one issued before a restart is refused after it, saying
+/// so; and a restarted door signs people in as before.
+/// Method: the door dropped and started again on its port, with its
+/// secret, at each point of a sign-in.
+test "a restart keeps the trip and forgets the codes" {
+    let sign_in = "GET /user_management/authorize?client_id=$CLIENT&redirect_uri=${enc(CALLBACK)}&response_type=code&state=s1&login_hint=grace%40corp.example HTTP/1.1\r\nhost: door\r\n\r\n"
+    provide { task.Host } {
+        let Rig { provider, door, .. } = rig([])
+        let addr = door.addr
+        scope {
+            let provides = fork { provider.serves() }
+            let to_provider = scope {
+                let serves = fork { door.serves() }
+                let to_provider = send(addr, sign_in)
+                door.stop()
+                std.tasks.Task.join_ok(move serves)
+                to_provider
+            }
+            door.free()
+            let second = again(provider, addr)
+            assert second.addr.text() == addr.text()
+            let to_door = get(to_provider.location())
+            let code = scope {
+                let serves = fork { second.serves() }
+                let code = get_at(addr, to_door.location()).said("code")
+                second.stop()
+                std.tasks.Task.join_ok(move serves)
+                code
+            }
+            second.free()
+            assert !code.is_empty() // a sign-in begun before the restart finishes after it: {}
+            let third = again(provider, addr)
+            assert third.addr.text() == addr.text()
+            scope {
+                let serves = fork { third.serves() }
+                let stale = exchange(addr, code)
+                assert stale.status == 400 && stale.text("/error") == "invalid_grant"
+                assert stale.text("/error_description").contains("restarted") // said plainly: {}
+                let fresh = send(addr, sign_in)
+                let back = get_at(addr, get(fresh.location()).location())
+                assert exchange(addr, back.said("code")).status == 200
+                third.stop()
+                std.tasks.Task.join_ok(move serves)
+            }
+            third.free()
+            provider.stop()
+            std.tasks.Task.join_ok(move provides)
+        }
+        provider.free()
+    }
+}
+
+/// The door started again on its port, with its secret.
+priv fn again(provider: fragment.fakes.oidc.Oidc, addr: std.sys.SocketAddr) -> fragment.identity_door.serve.Door needs { task.All } {
+    base.sure((try fragment.identity_door.serve.Door.start(config(provider, addr, []))), "its port is free again")
+}
+
+/// Goal: an authorize naming no client of the door's, or a callback its
+/// client did not register, is a page: never a redirect. A malformed one
+/// past that goes back as OAuth's error. Nothing but sign-in is served.
+/// Method: each malformed request in turn.
+test "malformed requests are refused" {
+    provide { task.Host } {
+        let r = rig([])
+        scope {
+            let provides = fork { r.provider.serves() }
+            let serves = fork { r.door.serves() }
+            for (query, _what) in [
+                ("client_id=client_nobody&redirect_uri=${enc(CALLBACK)}&response_type=code", "unknown client"),
+                ("client_id=$CLIENT&redirect_uri=${enc("https://evil.example/auth/callback")}&response_type=code", "foreign callback"),
+                ("client_id=$CLIENT&redirect_uri=${enc("$CALLBACK/x")}&response_type=code", "a callback merely like it"),
+                ("client_id=$CLIENT&client_id=$CLIENT&redirect_uri=${enc(CALLBACK)}&response_type=code", "a parameter twice"),
+                ("client_id=$CLIENT&response_type=code", "no callback"),
+            ] {
+                let a = r.authorize(query)
+                assert a.status == 400 // {what}
+                assert a.header("location").is_none() // {what}: never a redirect
+                assert (a.header("content-security-policy") is .Some(c) && c.contains("frame-ancestors 'none'")) // {what}
+            }
+            let a = r.authorize("client_id=$CLIENT&redirect_uri=${enc(CALLBACK)}&response_type=token&state=s1")
+            assert a.said("error") == "unsupported_response_type"
+            let a = r.authorize("client_id=$CLIENT&redirect_uri=${enc(CALLBACK)}&response_type=code&state=%01")
+            assert a.said("error") == "invalid_request" && !a.sent().contains("state") // an unprintable state is not handed back
+            let a = r.authorize("client_id=$CLIENT&redirect_uri=${enc(CALLBACK)}&response_type=code&state=${std.text.repeat("%5C", 1024)}")
+            assert a.said("error") == "invalid_request" && !a.sent().contains("state") // a state too long once sealed is refused, not a panic
+            let a = send(r.door.addr, "POST /user_management/authenticate HTTP/1.1\r\nhost: door\r\ncontent-type: application/x-www-form-urlencoded\r\ncontent-length: 4\r\n\r\ncode")
+            assert a.status == 415
+            let big = std.text.repeat("x", fragment.identity_door.serve.BODY_BYTES_MAX + 1)
+            let a = send(r.door.addr, "POST /user_management/authenticate HTTP/1.1\r\nhost: door\r\ncontent-type: application/json\r\ncontent-length: ${big.len()}\r\n\r\n$big")
+            assert a.status == 413
+            assert authenticate(r.door.addr, js.obj([("code", js.text("x"))])).status == 400
+            let a = send(r.door.addr, "POST /data-integrations/google/token HTTP/1.1\r\nhost: door\r\ncontent-length: 0\r\n\r\n")
+            assert a.status == 404 // no Pipes
+            let a = send(r.door.addr, "POST /user_management/authorize HTTP/1.1\r\nhost: door\r\ncontent-length: 0\r\n\r\n")
+            assert a.status == 405
+            let a = get_at(r.door.addr, "http://door/user_management/sessions/logout?session_id=x&return_to=${enc("http://fragment.example.com/")}")
+            assert a.status == 302 && a.header("location") == .Some("http://fragment.example.com/")
+            let a = get_at(r.door.addr, "http://door/user_management/sessions/logout?return_to=${enc("https://evil.example/")}")
+            assert a.status == 400 && a.header("location").is_none()
+            r.stop()
+            std.tasks.Task.join_ok(move provides)
+            std.tasks.Task.join_ok(move serves)
+        }
+        r.free()
+    }
+}
+
+/// An inviter's ask, at a passkey door at `to`, signed by `by` (or not).
+priv fn ask(to: std.sys.SocketAddr, by: Option<fragment.nip98.Keys>, body: str, content_type: str) -> Answer needs { task.All } {
+    let auth = match by { .Some(k) => "authorization: ${signed(k, body)}\r\n", .None => "" }
+    send(to, "POST /passkeys/invites HTTP/1.1\r\nhost: localhost\r\ncontent-type: $content_type\r\n${auth}content-length: ${body.len()}\r\n\r\n$body")
+}
+
+priv fn signed(by: fragment.nip98.Keys, body: str) -> str needs { task.All } {
+    by.header("POST", "http://localhost/__door/passkeys/invites", std.bytes.of_str(body), now_s() + 1)
+}
+
+priv fn for_email(email: str) -> str {
+    js.obj([("email", js.text(email))]).encode()
+}
+
+priv fn keys(byte: str) -> fragment.nip98.Keys {
+    base.must(fragment.nip98.Keys.from_secret_hex(std.text.repeat(byte, 32)), "a key")
+}
+
+/// A passkey door at `http://localhost/__door`, and its state's directory,
+/// new.
+priv fn passkey_door(name: str, inviter: Option<fragment.nip98.Keys>, embedded_by: Option<str>) -> (fragment.identity_door.serve.Door, str) needs { task.All } {
+    let dir = paths.join(os.temp_dir(), "door-$name-${os.pid()}")
+    let _ = try files.remove_dir_all(dir)
+    let passkeys = fragment.identity_door.passkeys.PasskeysConfig {
+        rp_id: "localhost",
+        origin: base.sure((try base.url("http://localhost")), "a URL"),
+        rp_name: "Fragment",
+        state_dir: dir.clone(),
+        inviter: match inviter { .Some(k) => .Some(k.pubkey_hex().clone()), .None => .None },
+        embedded_by: embedded_by.clone(),
+    }
+    let client = base.sure((try fragment.identity_door.config.Client.with_secret(CLIENT, SECRET, ["http://localhost/auth/callback"])), "a client")
+    let config = base.sure((try fragment.identity_door.config.Config.with_passkeys(std.sys.SocketAddr.localhost(0), "http://localhost/__door", std.bytes.of_str(DOOR_SECRET), passkeys, [client])), "a config")
+    (base.sure((try fragment.identity_door.serve.Door.start(config)), "the door starts"), dir)
+}
+
+// Goal: over the door's HTTP, the inviter's ask gets a new email an invite
+// whose page opens, at the door's public URL; the same ask again, an
+// unsigned one and one by another key are 401s, nothing made; an ask
+// that is not JSON is a 415; a door with no inviter has no such route.
+test "an inviters ask makes one invite" {
+    let inviter = keys("33")
+    let stranger = keys("44")
+    provide { task.Host } {
+        let (door, dir) = passkey_door("asks-on", .Some(inviter.clone()), .None)
+        scope {
+            let serves = fork { door.serves() }
+            let body = for_email("kit@example.com")
+            let raw = "POST /passkeys/invites HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\nauthorization: ${signed(inviter, body)}\r\ncontent-length: ${body.len()}\r\n\r\n$body"
+            let made = send(door.addr, raw)
+            assert made.status == 200 // {}
+            let link = made.text("/invite")
+            assert link.starts_with("http://localhost/__door/invite/") // {link}
+            let page = get_at(door.addr, link.replace("/__door", ""))
+            assert page.status == 200
+            assert page.body.contains("kit@example.com")
+            assert send(door.addr, raw).status == 401 // the same ask twice
+            assert ask(door.addr, .None, for_email("lee@example.com"), "application/json").status == 401 // unsigned
+            assert ask(door.addr, .Some(stranger.clone()), for_email("lee@example.com"), "application/json").status == 401 // another key
+            assert ask(door.addr, .Some(inviter.clone()), "email=lee@example.com", "application/x-www-form-urlencoded").status == 415
+            let state = base.sure((try files.read_to_string(paths.join(dir, "accounts.json"))), "the door's state")
+            assert state.contains("kit@example.com") && !state.contains("lee@example.com") // one invite made
+            door.stop()
+            std.tasks.Task.join_ok(move serves)
+        }
+        door.free()
+        files.remove_dir_all(dir)?
+
+        let (door, dir) = passkey_door("asks-off", .None, .None)
+        scope {
+            let serves = fork { door.serves() }
+            assert ask(door.addr, .Some(inviter.clone()), for_email("kit@example.com"), "application/json").status == 404
+            door.stop()
+            std.tasks.Task.join_ok(move serves)
+        }
+        door.free()
+        files.remove_dir_all(dir)?
+    }
+}
+
+priv const EMBEDDER: str = "http://embedder.localhost:8080"
+
+// Goal: a home shown in another site's page (`embedded_by`) has its
+// sign-in alone in that page's frame. Each page that grants access (adding
+// a passkey, the owner's invites and removals, on `/passkeys`; recovery by
+// the backup key; an invite's page, where a passkey is added) refuses
+// every frame and shows in the home's own tab alone.
+// Method: a passkey door with an embedder; each page's frame headers.
+test "with an embedder only the sign in shows in its frame" {
+    let inviter = keys("33")
+    provide { task.Host } {
+        let (door, dir) = passkey_door("framed", .Some(inviter.clone()), .Some(EMBEDDER))
+        scope {
+            let serves = fork { door.serves() }
+            let signin = get_at(door.addr, "http://localhost/user_management/authorize?client_id=$CLIENT&redirect_uri=${enc("http://localhost/auth/callback")}&response_type=code&state=s1")
+            assert signin.status == 200 // {}
+            assert (signin.header("content-security-policy") ?? "").ends_with("frame-ancestors $EMBEDDER") // the sign-in shows in the embedder's frame
+            assert signin.header("x-frame-options").is_none()
+
+            let made = ask(door.addr, .Some(inviter.clone()), for_email("kit@example.com"), "application/json")
+            assert made.status == 200 // {}
+            let invite = made.text("/invite").replace("/__door", "")
+            // adding a passkey, and the owner's invites and removals;
+            // recovery by the backup key; an invite's page
+            for path in ["http://localhost/passkeys", "http://localhost/passkeys/recover", invite] {
+                let a = get_at(door.addr, path)
+                assert a.status == 200 // {what}: {}
+                assert (a.header("content-security-policy") ?? "").ends_with("frame-ancestors 'none'") // {what} refuses every frame
+                assert a.header("x-frame-options") == .Some("DENY")
+            }
+            door.stop()
+            std.tasks.Task.join_ok(move serves)
+        }
+        door.free()
+        files.remove_dir_all(dir)?
+    }
+}

@@ -1,0 +1,97 @@
+/// The size a computer's container starts at, from the book's name for it.
+namespace fragment.core.price.instance
+
+/// The size a computer's container starts at (`ctx.container.start`'s
+/// `instance`): one of Containers' named types, or a size of its own.
+@derive(Eq)
+pub enum InstanceSize {
+    Named(str),
+    Custom { vcpu: u32, memory_mib: u32, disk_mb: u32 },
+}
+
+/// `InstanceSize.Custom` as it is written.
+@derive(shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+priv struct CustomSize {
+    priv vcpu: u32,
+    priv memory_mib: u32,
+    priv disk_mb: u32,
+}
+
+impl shape.Serde for InstanceSize {
+    fn write_json(x: Self, mut w: shape.Writer) {
+        match x {
+            .Named(name) => w.str(name),
+            .Custom { vcpu, memory_mib, disk_mb } => CustomSize { vcpu, memory_mib, disk_mb }.write_json(mut w),
+        }
+    }
+    fn read_json(mut r: shape.Reader) -> Self {
+        let _ = r.raw()
+        r.refuse("an instance's size is never read")
+        InstanceSize.Named("")
+    }
+}
+
+/// Untagged: a name, or an object of its sizes. Only written; the Rust
+/// reads none.
+impl std.Json for InstanceSize {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Named(name) => js.write(std.json.encode(name), mut out, mut at),
+            .Custom { vcpu, memory_mib, disk_mb } => {
+                let o = js.Out.new()
+                o.field("vcpu", vcpu)
+                o.field("memoryMib", memory_mib)
+                o.field("diskMb", disk_mb)
+                o.put(mut out, mut at)
+            }
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        fail js.refused(at, "an instance's size is never read")
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        fail js.refused(at, "an instance's size is never read")
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an instance's size")
+    }
+}
+
+/// Containers' named instance types (developers.cloudflare.com/containers/platform/limits).
+priv const NAMED_INSTANCES: [str; 6] = ["lite", "basic", "standard-1", "standard-2", "standard-3", "standard-4"]
+
+/// The disk of every custom instance: Containers' most for one (its limits
+/// page, "Maximum Disk 20 GB"), whatever its memory ("Custom Container
+/// instance types no longer have a disk to memory ratio limit", changelog
+/// 2026-09-29). The image shares it (the Hermes image is 5.9 GB), and a
+/// start restores `/data` onto what is left with 256 MiB to spare (the
+/// Sandbox SDK's floor), so a computer whose `/data` filled a 12 GB disk
+/// could never start again (2026-11-03). The price still counts 12 GB
+/// (`DEFAULT_INSTANCES`; docs/technical-debt-ledger.md).
+pub const DISK_MB: u32 = 20_000
+
+/// `<n>vcpu-<m>gib` as `(n, m)`.
+priv fn custom_size(name: str) -> Option<(u32, u32)> {
+    let sizes = (try name.strip_suffix("gib")).ok()?
+    let (v, m) = base.split_once(sizes, "vcpu-")?
+    .Some(((try ints.u32_radix(v, 10)).ok()?, (try ints.u32_radix(m, 10)).ok()?))
+}
+
+/// The size an instance of the price book names: a named type as it is,
+/// or `<n>vcpu-<m>gib` (the book's own names, decision 13's `2vcpu-6gib`)
+/// as a custom size with a disk of `DISK_MB`, within Containers' bounds for
+/// one: 1 to 4 vCPU, at most 12 GiB, at least 3 GiB a vCPU.
+pub fn instance_size(name: str) -> InstanceSize fails { base.Oops } {
+    if seq.has(NAMED_INSTANCES, name) {
+        return InstanceSize.Named("$name")
+    }
+    let .Some((vcpu, gib)) = custom_size(name) else {
+        fail base.oops("an instance is one of ${std.text.join(seq.map(NAMED_INSTANCES, { s => s.clone() }), ", ")} or <n>vcpu-<m>gib, not ${base.quoted(name)}")
+    }
+    if !(vcpu >= 1 && vcpu <= 4) || gib > 12 || gib < 3 * vcpu {
+        fail base.oops("$name: a custom instance has 1 to 4 vCPU and at least 3 GiB a vCPU, at most 12 GiB")
+    }
+    InstanceSize.Custom { vcpu, memory_mib: gib * 1024, disk_mb: DISK_MB }
+}
+

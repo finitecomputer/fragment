@@ -1,0 +1,207 @@
+namespace fragment.xtask.build
+
+/// `parts`, one after another.
+priv fn whole(parts: [[u8]]) -> Vec<u8> {
+    let all: Vec<u8> = []
+    for part in parts { all.push_bytes(part) }
+    all
+}
+
+/// A section of a Wasm module: its id, its payload's size in LEB128,
+/// and the payload.
+priv fn section(id: u8, payload: [u8]) -> Vec<u8> {
+    let s: Vec<u8> = [id]
+    let n = payload.len
+    loop {
+        let byte = (n & 0x7f).to_u8()
+        n = n >> 7
+        s.push(if n == 0 { byte } else { byte | 0x80 })
+        if n == 0 { break }
+    }
+    s.push_bytes(payload)
+    s
+}
+
+/// A custom section, `name`d.
+priv fn custom(name: [u8], body: [u8]) -> Vec<u8> {
+    let payload: Vec<u8> = [name.len.to_u8()]
+    payload.push_bytes(name)
+    payload.push_bytes(body)
+    section(0, payload)
+}
+
+/// The budget is inclusive, and a one-byte difference stays visible
+/// even when the rounded MB is identical. Extreme sizes never wrap.
+test "the cell is held to its budget" {
+    provide { task.Host } {
+        assert CELL_WASM_MAX_BYTES == 8_000_000
+        for (size, expected) in [
+            (0u64, "0 bytes of Wasm (0.00 MB; budget 8000000 bytes; remaining bytes: 8000000)"),
+            (7_999_999, "7999999 bytes of Wasm (8.00 MB; budget 8000000 bytes; remaining bytes: 1)"),
+            (8_000_000, "8000000 bytes of Wasm (8.00 MB; budget 8000000 bytes; remaining bytes: 0)"),
+        ] {
+            assert within_budget(CELL, size, OverBudget.Refuse)? == expected
+        }
+        let refused = "${base.refusal((try within_budget(CELL, CELL_WASM_MAX_BYTES + 1, OverBudget.Refuse)))}"
+        assert refused.starts_with("cell/build/index_bg.wasm is 8000001 bytes, over its budget of 8000000 bytes (excess bytes: 1;") // {refused}
+        assert refused.contains("CELL_WASM_MAX_BYTES") && refused.contains("Static Assets") // {refused}
+        let refused = "${base.refusal((try within_budget(CELL, 18_446_744_073_709_551_615, OverBudget.Refuse)))}"
+        assert refused.starts_with("cell/build/index_bg.wasm is 18446744073709551615 bytes, over its budget of 8000000 bytes (excess bytes: 18446744073701551615;") // {refused}
+    }
+}
+
+/// The admin Worker is held to its own budget, far under the cell's,
+/// and its refusal names its own file and limit.
+test "the admin is held to its own budget" {
+    provide { task.Host } {
+        assert ADMIN_WASM_MAX_BYTES * 3 < CELL_WASM_MAX_BYTES // the admin is a small Worker
+        let max = ADMIN_WASM_MAX_BYTES
+        assert within_budget(ADMIN, max, OverBudget.Refuse)?.ends_with("remaining bytes: 0)")
+        let refused = "${base.refusal((try within_budget(ADMIN, max + 1, OverBudget.Refuse)))}"
+        assert refused.starts_with("cell/build/admin/index_bg.wasm is ${max + 1} bytes, over its budget of $max bytes (excess bytes: 1; xtask/src/build.rs, ADMIN_WASM_MAX_BYTES)") // {refused}
+        assert ADMIN.file.starts_with("cell/") && ADMIN.file.ends_with("${ADMIN_BUILD}/${fragment.devstack.built.WASM}") // its file is the one the build writes
+    }
+}
+
+/// SearchIndex's module is held to its own budget, under the admin's,
+/// and its refusal names its own file and limit.
+test "the search index module is held to its own budget" {
+    provide { task.Host } {
+        assert SEARCH_INDEX_WASM_MAX_BYTES < ADMIN_WASM_MAX_BYTES // an object's module is the smallest build
+        let max = SEARCH_INDEX_WASM_MAX_BYTES
+        assert within_budget(SEARCH_INDEX, max, OverBudget.Refuse)?.ends_with("remaining bytes: 0)")
+        let refused = "${base.refusal((try within_budget(SEARCH_INDEX, max + 1, OverBudget.Refuse)))}"
+        assert refused.starts_with("cell/build/search-index/index_bg.wasm is ${max + 1} bytes, over its budget of $max bytes (excess bytes: 1; xtask/src/build.rs, SEARCH_INDEX_WASM_MAX_BYTES)") // {refused}
+        assert SEARCH_INDEX.file.starts_with("cell/") && SEARCH_INDEX.file.ends_with("${SEARCH_INDEX_BUILD}/${fragment.devstack.built.WASM}") // its file is the one the build writes
+    }
+}
+
+/// The Computer's module is held to its own budget, under the cell's,
+/// and its refusal names its own file and limit.
+test "the computer module is held to its own budget" {
+    provide { task.Host } {
+        assert COMPUTER_WASM_MAX_BYTES < CELL_WASM_MAX_BYTES // an object's module is smaller than the cell
+        let max = COMPUTER_WASM_MAX_BYTES
+        assert within_budget(COMPUTER, max, OverBudget.Refuse)?.ends_with("remaining bytes: 0)")
+        let refused = "${base.refusal((try within_budget(COMPUTER, max + 1, OverBudget.Refuse)))}"
+        assert refused.starts_with("cell/build/computer/index_bg.wasm is ${max + 1} bytes, over its budget of $max bytes (excess bytes: 1; xtask/src/build.rs, COMPUTER_WASM_MAX_BYTES)") // {refused}
+        assert COMPUTER.file.starts_with("cell/") && COMPUTER.file.ends_with("${COMPUTER_BUILD}/${fragment.devstack.built.WASM}") // its file is the one the build writes
+    }
+}
+
+/// The Registry's module is held to its own budget, under the cell's,
+/// and its refusal names its own file and limit.
+test "the registry module is held to its own budget" {
+    provide { task.Host } {
+        assert REGISTRY_WASM_MAX_BYTES < CELL_WASM_MAX_BYTES // an object's module is smaller than the cell
+        let max = REGISTRY_WASM_MAX_BYTES
+        assert within_budget(REGISTRY, max, OverBudget.Refuse)?.ends_with("remaining bytes: 0)")
+        let refused = "${base.refusal((try within_budget(REGISTRY, max + 1, OverBudget.Refuse)))}"
+        assert refused.starts_with("cell/build/registry/index_bg.wasm is ${max + 1} bytes, over its budget of $max bytes (excess bytes: 1; xtask/src/build.rs, REGISTRY_WASM_MAX_BYTES)") // {refused}
+        assert REGISTRY.file.starts_with("cell/") && REGISTRY.file.ends_with("${REGISTRY_BUILD}/${fragment.devstack.built.WASM}") // its file is the one the build writes
+    }
+}
+
+/// FiniteAgent's module is held to its own budget, under the cell's,
+/// and its refusal names its own file and limit.
+test "the finite agent module is held to its own budget" {
+    provide { task.Host } {
+        assert FINITE_AGENT_WASM_MAX_BYTES < CELL_WASM_MAX_BYTES // an object's module is smaller than the cell
+        let max = FINITE_AGENT_WASM_MAX_BYTES
+        assert within_budget(FINITE_AGENT, max, OverBudget.Refuse)?.ends_with("remaining bytes: 0)")
+        let refused = "${base.refusal((try within_budget(FINITE_AGENT, max + 1, OverBudget.Refuse)))}"
+        assert refused.starts_with("cell/build/finite-agent/index_bg.wasm is ${max + 1} bytes, over its budget of $max bytes (excess bytes: 1; xtask/src/build.rs, FINITE_AGENT_WASM_MAX_BYTES)") // {refused}
+        assert FINITE_AGENT.file.starts_with("cell/") && FINITE_AGENT.file.ends_with("${FINITE_AGENT_BUILD}/${fragment.devstack.built.WASM}") // its file is the one the build writes
+    }
+}
+
+/// The cleaner Worker is held to its own budget, under the admin's: it
+/// reaches the bucket and FPAC's format alone (FIN-783).
+test "the cleaner is held to its own budget" {
+    provide { task.Host } {
+        assert CLEANER_WASM_MAX_BYTES < ADMIN_WASM_MAX_BYTES // the cleaner is smaller than the admin
+        let max = CLEANER_WASM_MAX_BYTES
+        assert within_budget(CLEANER, max, OverBudget.Refuse)?.ends_with("remaining bytes: 0)")
+        let refused = "${base.refusal((try within_budget(CLEANER, max + 1, OverBudget.Refuse)))}"
+        assert refused.starts_with("cell/build/cleaner/index_bg.wasm is ${max + 1} bytes, over its budget of $max bytes (excess bytes: 1; xtask/src/build.rs, CLEANER_WASM_MAX_BYTES)") // {refused}
+        assert CLEANER.file.starts_with("cell/") && CLEANER.file.ends_with("${CLEANER_BUILD}/${fragment.devstack.built.WASM}") // its file is the one the build writes
+    }
+}
+
+/// Goal: CI's build (`FRAGMENT_WASM_BUDGET=warn`) goes on past every
+/// budget, and says so loudly; a developer's (unset) refuses. Valid: a
+/// size within its budget reads the same either way; one over it warns,
+/// its size and overage in the build's line. Invalid: any other value
+/// of the variable, refused, so a typo never turns a refusal off.
+test "ci warns past a wasm budget where a developer is refused" {
+    provide { task.Host } {
+        assert OverBudget.from_value(.None)? == OverBudget.Refuse
+        assert OverBudget.from_value(.Some("warn"))? == OverBudget.Warn
+        for typo in ["", "Warn", "warning", "refuse", "1", "true"] {
+            let said = "${base.refusal((try OverBudget.from_value(.Some(typo.clone()))))}"
+            assert said == "FRAGMENT_WASM_BUDGET is warn or unset (refuse), not ${base.quoted(typo)}"
+        }
+        for w in [CELL, ADMIN, SEARCH_INDEX, COMPUTER, REGISTRY, CLEANER] {
+            let max = w.max_bytes
+            assert within_budget(w, max, OverBudget.Warn)? == within_budget(w, max, OverBudget.Refuse)? // {}
+            let refused = "${base.refusal((try within_budget(w, max + 1, OverBudget.Refuse)))}"
+            let warned = within_budget(w, max + 1, OverBudget.Warn)?
+            assert warned == "${max + 1} bytes of Wasm (${megabytes(max + 1)} MB; OVER its budget of $max bytes by 1 bytes: warned, not refused, FRAGMENT_WASM_BUDGET=warn)"
+            assert warning_annotation(refused) == "::warning title=Wasm over its budget::$refused" // the refusal's text, whole
+        }
+        let warned = within_budget(CELL, 18_446_744_073_709_551_615, OverBudget.Warn)?
+        assert warned.contains("by 18446744073701551615 bytes") // {warned}
+        assert warning_annotation("50% over\r\nnext") == "::warning title=Wasm over its budget::50%25 over%0D%0Anext" // one line, its escapes GitHub's
+    }
+}
+
+/// Goal: the cell's Wasm holds no path of the machine that built it.
+/// Method: the flags for a checkout's paths, in rustc's order (the last
+/// match wins), after the flags the environment gives, as cargo reads
+/// them; and a Wasm naming a path refused, one without allowed.
+test "the cell names no local path" {
+    let local = LocalPaths { repo: "/w t/fragment", cargo_home: "/home/me/.cargo", sysroot: "/home/me/.rustup/toolchains/stable" }
+    let ours = local.remapped()
+    assert ours == [
+            "--remap-path-prefix=/w t/fragment=",
+            "--remap-path-prefix=src=cell/src",
+            "--remap-path-prefix=/home/me/.cargo=/cargo",
+            "--remap-path-prefix=/home/me/.rustup/toolchains/stable=/rustc/sysroot",
+            "--remap-path-scope=object"
+        ]
+    assert encoded_rustflags((.None, .None), ours[..1]) == "--remap-path-prefix=/w t/fragment=" // a path with a space stays one flag
+    assert encoded_rustflags((.None, .Some(" -C  target-cpu=mvp ")), ours[..1]) == "-C\x1ftarget-cpu=mvp\x1f--remap-path-prefix=/w t/fragment="
+    assert encoded_rustflags((.Some("-Cdebuginfo=0"), .Some("ignored")), ours[..1]) == "-Cdebuginfo=0\x1f--remap-path-prefix=/w t/fragment=" // cargo reads the encoded flags first
+    assert encoded_rustflags((.Some(""), .None), ours[..1]) == "--remap-path-prefix=/w t/fragment="
+    assert (try local.named_in(b"\0asm panicked at crates/core/src/oidc.rs:7:5 /cargo/registry/src/x /w t/fragment", "cell/build/index_bg.wasm")).is_ok()
+    for named in [b"at /w t/fragment/crates/core/src/oidc.rs"[..], b"/w t/fragment/cell/src/lib.rs", b"/home/me/.cargo/registry/src/x", b"/home/me/.cargo/git/checkouts/x", b"/home/me/.rustup/toolchains/stable/lib/rustlib"] {
+        let refused = "${base.refusal((try local.named_in(named, "cell/build/admin/index_bg.wasm")))}"
+        assert refused.contains("LocalPaths::remapped") && refused.starts_with("cell/build/admin/index_bg.wasm names ") // {refused}
+    }
+    // a cargo home at /cargo already reads as its remap: allowed, while
+    // the repo's paths are still refused
+    let docker = LocalPaths { cargo_home: "/cargo", ..local }
+    assert (try docker.named_in(b"/cargo/registry/src/x /cargo/git/checkouts/x", "cell/build/index_bg.wasm")).is_ok()
+    assert (try docker.named_in(b"/w t/fragment/crates/core/src/oidc.rs", "cell/build/index_bg.wasm")).is_err()
+}
+
+/// Goal: the cell's Wasm drops its function names and keeps everything
+/// else, byte for byte. Method: a module of a type section, a custom
+/// section that is not `name`, the `name` section (its size over one
+/// LEB128 byte), and the code section; then modules that are not Wasm,
+/// or end inside a section, refused.
+test "the cell keeps no function names" {
+    let header = b"\0asm\x01\0\0\0"
+    let types = section(1, [1, 0x60, 0, 0])
+    let producers = custom(b"producers", b"\x00")
+    let sevens = Vec<u8>.filled(300, 7)
+    let names = custom(b"name", sevens)
+    let code = section(10, [1, 2, 0, 0x0b])
+    let module = whole([header, types, producers, names, code])
+    assert without_names(module)? == whole([header, types, producers, code])
+    let kept = whole([header, types, custom(b"names", b"x"), code])
+    assert without_names(kept)? == kept // a custom section named otherwise stays
+    assert (try without_names(b"\0asm\x02\0\0\0")).is_err()
+    assert (try without_names(module[..module.len() - 1])).is_err() // a module cut short
+    assert (try without_names(whole([header, [1, 0xff, 0xff, 0xff, 0xff, 0x7f]]))).is_err() // a size over 32 bits
+}

@@ -1,0 +1,27 @@
+/// What a command was told, for errors that name it and tests that look at
+/// it: `get_program`, `get_args`, `get_envs`, `get_current_dir`.
+namespace proc
+
+/// The program and its arguments, in order.
+pub fn Command.words_of(c: Command) -> Vec<str> {
+    let all = [c.program.clone()].to_vec()
+    for w in c.words {
+        all.push(w.clone())
+    }
+    all
+}
+
+/// `get_envs()`: what it sets, or leaves out (none), the last word on each
+/// name, in the names' order.
+pub fn Command.envs(c: Command) -> Vec<(str, Option<str>)> {
+    let all: sorted.Map<str, Option<str>> = sorted.Map.new()
+    for (name, value) in c.sets {
+        let _ = all.insert(name.clone(), value.clone())
+    }
+    all.pairs()
+}
+
+/// `get_current_dir()`.
+pub fn Command.dir_of(c: Command) -> Option<str> {
+    c.dir.clone()
+}

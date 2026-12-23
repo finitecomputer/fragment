@@ -1,0 +1,26 @@
+namespace fragment.e2e.lanes.ledger
+
+priv fn milli_of(seconds: f64) -> u64 fails { base.Oops } {
+    match charged_for_at(seconds)? {
+        .Some(.Neurons { milli }) => milli,
+        other => base.broken("$seconds s is ${std.json.encode(other)}"),
+    }
+}
+
+/// Goal: a browser's memo is charged at its length, not at any length.
+/// Valid: 2 s and its codec's padding on Whisper; on the fakes, the
+/// length the fake hears. Invalid: a minute, half its length, none, and
+/// on the fakes, Whisper's 2 s.
+test "a memo is charged at its length" {
+    for seconds in [2.0f64, 2.027, 2.048] {
+        assert charged_for(milli_of(seconds), MEMO_SECONDS)? // {seconds} s
+    }
+    for seconds in [60.0f64, 1.0, 0.0, 3.0] {
+        assert !charged_for(milli_of(seconds), MEMO_SECONDS)? // {seconds} s is not a 2 s memo's charge
+    }
+    for (browser, memo) in browser_memos() {
+        let heard = fragment.fakes.workers_ai.heard(memo).1
+        assert charged_for(milli_of(heard), (heard, heard))? // {browser} on the fake
+        assert !charged_for(milli_of(2.0), (heard, heard))? // {browser} on the fake is not Whisper's 2 s
+    }
+}

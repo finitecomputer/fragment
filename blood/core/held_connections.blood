@@ -1,0 +1,470 @@
+/// Connections whose tokens the deployment keeps and refreshes itself
+/// (FIN-883; Paul, 2026-12-01: hosted keeps WorkOS Pipes, a self-hosted box
+/// needs no WorkOS): each person's accounts kept in their own Vault, sealed
+/// there (cell/src/vault/held.rs; docs/secrets.md), and refreshed on demand
+/// as their computer's swap asks for a token. Pure: the Vault holds the
+/// records and asks the provider, and this decides.
+///
+/// One connection shape: the sign-in, the registry's fences, settings and
+/// the swap read a person's accounts as Pipes answers them
+/// (`connection_accounts::described`, `listed`; a token's `{active, …}`),
+/// so a Vault answers in those shapes too (`described_json`, `list_json`,
+/// `token_answer`), and the code above the seam (cell/src/custody.rs) is
+/// the same for either home.
+namespace fragment.core.held_connections
+
+/// Where a deployment keeps its people's connection tokens
+/// (`FRAGMENT_CONNECTION_TOKENS`).
+@derive(Copy, Default, Eq)
+pub enum Custody {
+    /// WorkOS Pipes holds and refreshes them (hosted; unset, or `pipes`).
+    @std.Default(default)
+    Pipes,
+    /// Each person's Vault holds them, and the platform refreshes them
+    /// (`vault`: a self-hosted box, which has no WorkOS).
+    Vault,
+}
+
+/// `FRAGMENT_CONNECTION_TOKENS`, read: none is Pipes, as before the
+/// setting was.
+pub fn Custody.parse(value: Option<str>) -> Custody fails { base.Oops } {
+    match base.trim(value ?? "") {
+        "" | "pipes" => Custody.Pipes,
+        "vault" => Custody.Vault,
+        other => fail base.oops("FRAGMENT_CONNECTION_TOKENS is pipes or vault, not ${base.quoted(other)}"),
+    }
+}
+
+/// A held access token is refreshed once it has this little left, so the
+/// swap never sends one that lapses on its way.
+pub const REFRESH_MARGIN_MS: i64 = 5 * 60_000
+
+/// The life a held access token is given where its provider names none
+/// (Salesforce's answers name no `expires_in`; its shortest session is 15
+/// minutes), so one in use is refreshed every 10 minutes.
+pub const UNKNOWN_LIFETIME_MS: i64 = 15 * 60_000
+
+/// The longest a swap waits for another's refresh of the same account
+/// (the vendor's 30 s, and a margin).
+pub const REFRESH_WAIT_MS: i64 = 35_000
+
+/// How long after a refresh its provider failed (not a refusal for good)
+/// no swap asks it again: a token still alive is used meanwhile, and one
+/// past its life refused at once, so a burst of swaps never queues behind
+/// one slow provider call after another.
+pub const RETRY_AFTER_MS: i64 = 30_000
+
+/// What an account's id starts with: `held_`, then hex.
+pub const ID_PREFIX: str = "held_"
+
+/// An account a Vault holds at one provider, with no token in the clear:
+/// its tokens are `sealed` (a `Grant`'s JSON, sealed for that Vault).
+/// `generation` changes with every import and refresh, so a write after a
+/// wait lands only on the record it read.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Held {
+    /// `held_` and hex: `connection_accounts::valid_account_id`.
+    pub id: str,
+    /// The one a call naming no account reaches (a person's first, as
+    /// Pipes' compatibility connection).
+    pub compatibility: bool,
+    /// The provider account it is (the ID token's `sub`).
+    pub identifier: Option<str>,
+    /// The OAuth client its grant was given to, at the token endpoint that
+    /// gave it (`client_of`, as its row named them when it landed): a row
+    /// now naming another is a grant that client never gave, so its person
+    /// connects again (`current`), and its refresh token goes nowhere.
+    pub client: str,
+    /// Its label as its person knows it (an email).
+    pub label: Option<str>,
+    /// The scopes it was granted, as its row spells them.
+    pub scopes: Vec<str>,
+    /// False once its provider refused a refresh: its person connects it
+    /// again.
+    pub authorized: bool,
+    pub created_ms: i64,
+    /// When its grant landed (an import; a refresh keeps it): a disconnect
+    /// deletes the grant it revoked alone, never one a connect landed since.
+    pub landed_ms: i64,
+    /// When its access token is refreshed by (`due`): its provider's
+    /// `expires_in`, or `UNKNOWN_LIFETIME_MS`.
+    pub expires_ms: i64,
+    /// What it keeps of its provider's answers for an account host
+    /// (`AccountHost::of_metadata`: Salesforce's `instance_url`).
+    pub metadata: Option<std.json.Value>,
+    pub sealed: str,
+    pub generation: u64,
+}
+
+/// An account's tokens, as they are sealed. Deliberately not Debug.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Grant {
+    pub access: str,
+    pub refresh: str,
+}
+
+/// An import into a Vault: what the callback chose (`connection_accounts::
+/// import_of`) and the grant, its tokens apart (`Grant`, sealed by the
+/// Vault). Deliberately not Debug: it carries the tokens.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct HeldImport {
+    pub import: ImportOf,
+    pub grant: Grant,
+    pub expires_in: Option<u32>,
+    pub scopes: Vec<str>,
+    pub label: Option<str>,
+    pub identifier: Option<str>,
+    pub metadata: Option<std.json.Value>,
+}
+
+/// `connection_accounts::Import`, on the wire between the registry and a
+/// Vault.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "snake_case")
+pub enum ImportOf {
+    Compatibility,
+    Add,
+    Reauthorize(str),
+}
+
+/// As serde writes it: a variant that holds a value is `{"name": value}`.
+impl std.Json for ImportOf {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Compatibility => js.name("compatibility", mut out, mut at),
+            .Add => js.name("add", mut out, mut at),
+            .Reauthorize(x) => js.held("reauthorize", x, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ImportOf.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = js.variant(bytes, mut at, depth)?
+        match v.name {
+            "compatibility" => {
+                v.bare()?
+                ImportOf.Compatibility
+            }
+            "add" => {
+                v.bare()?
+                ImportOf.Add
+            }
+            "reauthorize" => ImportOf.Reauthorize(v.value()?),
+            _ => fail v.unknown(),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("ImportOf")
+    }
+}
+
+pub fn ImportOf.from_import(i: fragment.core.connection_accounts.Import) -> ImportOf {
+    match i {
+        .Compatibility => ImportOf.Compatibility,
+        .Add => ImportOf.Add,
+        .Reauthorize(id) => ImportOf.Reauthorize(id.clone()),
+    }
+}
+
+/// When an access token answered at `now_ms` is refreshed by: its life
+/// (`expires_in`), or `UNKNOWN_LIFETIME_MS` where none was named.
+pub fn expires_ms(expires_in: Option<u32>, now_ms: i64) -> i64 {
+    now_ms + expires_in.map_or(UNKNOWN_LIFETIME_MS, { move s => s.to_i64() * 1000 })
+}
+
+/// Whether `held`'s access token is refreshed before it is used now.
+pub fn due(held: Held, now_ms: i64) -> bool {
+    held.expires_ms - now_ms <= REFRESH_MARGIN_MS
+}
+
+/// Whether `held`'s access token still works now, refreshed or not (a
+/// refresh that failed for a while leaves one in use until it lapses).
+pub fn alive(held: Held, now_ms: i64) -> bool {
+    held.expires_ms > now_ms
+}
+
+/// `import` landed on `list` (a person's accounts at one provider, oldest
+/// first), as Pipes lands one: the compatibility connection made or its
+/// grant replaced; another account added, unless `max` are held; one
+/// connected before reauthorized by its id, or refused when it is gone.
+/// A landed account is connected, with this grant's scopes, label,
+/// identifier (one given) and metadata, and a new generation. `id` is the
+/// id a new account takes, `sealed` the grant sealed.
+pub fn land(mut list: Vec<Held>, import: HeldImport, client: str, move sealed: str, move id: str, max: u64, now_ms: i64) -> fragment.core.connection_accounts.Imported {
+    let at: Option<u64> = match import.import {
+        .Compatibility => list.find_index({ h => h.compatibility }),
+        .Add if list.len() >= max => return fragment.core.connection_accounts.Imported.Full,
+        .Add => .None,
+        .Reauthorize(named) => match list.find_index({ h => h.id == named }) {
+            .Some(at) => .Some(at),
+            .None => return fragment.core.connection_accounts.Imported.Refused,
+        },
+    }
+    let generation = (seq.most(list.map({ h => h.generation })) ?? 0) + 1
+    let landed = Held {
+        id,
+        compatibility: import.import == ImportOf.Compatibility,
+        identifier: import.identifier.clone(),
+        client: "$client",
+        label: import.label.clone(),
+        scopes: import.scopes.clone(),
+        authorized: true,
+        created_ms: now_ms,
+        landed_ms: now_ms,
+        expires_ms: expires_ms(import.expires_in, now_ms),
+        metadata: import.metadata.clone(),
+        sealed,
+        generation,
+    }
+    match at {
+        // its id, its kind and when it was made stay; an identifier not
+        // named keeps the one it had
+        .Some(at) => {
+            let was = list[at]
+            let identifier = base.either(landed.identifier.clone(), was.identifier.clone())
+            list[at] = Held { id: was.id.clone(), compatibility: was.compatibility, created_ms: was.created_ms, identifier, ..landed }
+        }
+        .None if list.len() >= fragment.core.catalog.ACCOUNTS_MAX.to_u64() => return fragment.core.connection_accounts.Imported.Full,
+        .None => list.push(landed),
+    }
+    fragment.core.connection_accounts.Imported.Done
+}
+
+/// `list` as it stands for `client` (its row's now: `client_of`): an
+/// account another client was granted needs connecting again.
+pub fn current(move list: Vec<Held>, client: str) -> Vec<Held> {
+    for i in 0..list.len() {
+        if list[i].client != client {
+            list[i].authorized = false
+        }
+    }
+    list
+}
+
+/// The account a call names (`account`), else the compatibility
+/// connection, else (a person's only one) the one there is.
+pub fn named(list: [Held], account: Option<str>) -> Option<Held> {
+    match account {
+        .Some(id) => seq.find(list, { h => h.id == id }),
+        .None => base.either(seq.find(list, { h => h.compatibility }), if list.len() == 1 { .Some(list[0].clone()) } else { .None }),
+    }
+}
+
+/// `held` as Pipes describes a connected account (what
+/// `connection_accounts::described` reads), with no token.
+pub fn described_json(held: Held) -> std.json.Value {
+    js.obj([
+        ("object", js.text("connected_account")),
+        ("id", shape.of(held.id)),
+        ("account_identifier", shape.of(held.identifier)),
+        ("account_display_name", shape.of(held.label)),
+        ("scopes", shape.of(held.scopes)),
+        ("state", shape.of(if held.authorized { "connected" } else { "needs_reauthorization" })),
+        ("created_at", shape.of(created_at(held.created_ms))),
+    ])
+}
+
+/// When an account was made, to the millisecond, so a person's accounts
+/// sort as they were made (`connection_accounts::listed`).
+priv fn created_at(ms: i64) -> str {
+    let seconds = fragment.core.export.rfc3339(ms)
+    "${base.trim_end(seconds, "Z")}.${base.fmt(std.i64.rem_floor(ms, 1000), "03")}Z"
+}
+
+/// A person's accounts at each provider as Pipes' plural list answers them
+/// (what `connection_accounts::listed` reads).
+pub fn list_json(by_provider: [(str, Vec<Held>)]) -> std.json.Value {
+    let data = seq.map(by_provider, { pair => let (provider, list) = pair; js.obj([("slug", shape.of(provider)), ("connected_accounts", js.list(seq.map(list, { h => described_json(h) })))]) })
+    js.obj([("object", js.text("list")), ("data", js.list(data))])
+}
+
+/// A token answer as Pipes' vend answers one: `{active, access_token:
+/// {access_token, expires_at}}`; for a credential (an account host's
+/// call), `{active, credential: {value, metadata}}`.
+pub fn token_answer(access: str, held: Held, credential: bool) -> std.json.Value {
+    match credential {
+        false => js.obj([
+            ("active", js.yes(true)),
+            ("access_token", js.obj([("access_token", shape.of(access)), ("expires_at", shape.of(created_at(held.expires_ms)))])),
+        ]),
+        true => js.obj([
+            ("active", js.yes(true)),
+            ("credential", js.obj([("value", shape.of(access)), ("metadata", shape.of((held.metadata.clone() ?? js.obj([]))))])),
+        ]),
+    }
+}
+
+/// No token, and why, as Pipes' vend says it: `needs_reauthorization`, or
+/// `not_installed` (no such account).
+pub fn inactive(error: str) -> std.json.Value {
+    js.obj([("active", js.yes(false)), ("error", shape.of(error))])
+}
+
+/// A refresh's request (RFC 6749 §6), as the row's client authenticates
+/// (`ClientAuth`): its `Authorization` header, and its form.
+pub fn refresh_request(o: fragment.core.catalog.ConnectionOAuth, auth: fragment.core.catalog.ClientAuth, refresh: str, secret: str) -> (Option<str>, str) {
+    let form = forms.new().pair("grant_type", "refresh_token").pair("refresh_token", refresh)
+    if auth == fragment.core.catalog.ClientAuth.Post {
+        form = form.pair("client_id", o.client_id).pair("client_secret", secret)
+    }
+    (fragment.core.connection_signin.client_authorization(auth, o.client_id, secret), form.finish())
+}
+
+/// What a refresh answered: new tokens; the grant refused for good, so its
+/// person connects again; or a failure that may pass (said in a word,
+/// never the answer, which may hold a token).
+pub enum Refreshed {
+    Tokens(Renewed),
+    Reauthorize,
+    Failed(str),
+}
+
+/// A refresh's new tokens. Deliberately not Debug.
+pub struct Renewed {
+    pub access: str,
+    /// A new refresh token where the provider rotates them (Slack's
+    /// always): it replaces the one used, which stops working.
+    pub refresh: Option<str>,
+    pub expires_in: Option<u32>,
+    /// The scopes it names, as the row spells them; none, those held.
+    pub scopes: Option<Vec<str>>,
+    /// What an account host keeps of it, where the answer names one.
+    pub metadata: Option<std.json.Value>,
+}
+
+/// Slack's words, in a 200 `ok: false`, for a refresh token it will never
+/// take again (docs.slack.dev, oauth.v2.access and token rotation, read
+/// 2026-12-04). Not `invalid_auth`, which Slack also says of a call from an
+/// address its workspace disallows: that may pass.
+priv const SLACK_GONE: [str; 5] = ["invalid_refresh_token", "invalid_grant", "token_revoked", "token_expired", "account_inactive"]
+
+/// A refresh's answer, read (`status`, and its JSON or null): its grant
+/// where the row says the provider answers one (Slack answers a refreshed
+/// user token at the top, as RFC 6749 does, its `authed_user` at a code's
+/// exchange alone: either is read), checked as a code's grant is
+/// (`connection_signin::tokens_of`), a refresh token optional (Google and
+/// Salesforce keep theirs). `invalid_grant` (RFC 6749 §5.2), or Slack's
+/// words for one, is the grant gone.
+pub fn refreshed(o: fragment.core.catalog.ConnectionOAuth, account_host: Option<fragment.core.catalog.AccountHost>, status: u16, answer: std.json.Value) -> Refreshed {
+    let error = js.at(answer, "error").as_str() ?? ""
+    if js.at(answer, "ok") == js.yes(false) {
+        return match seq.has(SLACK_GONE, error) {
+            true => Refreshed.Reauthorize,
+            false => Refreshed.Failed("refused: ${word(error)}"),
+        }
+    }
+    if (status >= 400 && status < 500) && error == "invalid_grant" {
+        return Refreshed.Reauthorize
+    }
+    if status != 200 {
+        return Refreshed.Failed("$status ${word(error)}")
+    }
+    let format = o.format
+    let nested: Option<std.json.Value> = match format { .Some(f) => match f.grant_at { .Some(at) => .Some(js.at(answer, at)), .None => .None }, .None => .None }
+    let grant = match nested { .Some(g) if js.at(g, "access_token").as_str().is_some() => g.clone(), _ => answer.clone() }
+    let access = js.at(grant, "access_token").as_str() ?? ""
+    if !fragment.core.connection_signin.token_ok(access) { return Refreshed.Failed("no access token") }
+    let refresh: Option<str> = match js.at(grant, "refresh_token") {
+        .Null => .None,
+        r => {
+            let r = r.as_str() ?? ""
+            if !fragment.core.connection_signin.token_ok(r) { return Refreshed.Failed("a refresh token that is no token") }
+            .Some(r.clone())
+        }
+    }
+    let token_type = match format { .Some(f) => (f.token_type ?? "bearer").clone(), .None => "bearer" }
+    if !(js.at(grant, "token_type").as_str() is .Some(t) && std.text.eq_ignore_ascii_case(t, token_type)) {
+        return Refreshed.Failed("not a bearer token")
+    }
+    let expires_in: Option<u32> = match js.at(grant, "expires_in") {
+        .Null => .None,
+        s => {
+            let s = s.as_u64() ?? 0
+            if s < 1 || s > 86_400 { return Refreshed.Failed("a lifetime out of bounds") }
+            .Some(s.to_u32())
+        }
+    }
+    let joined = match format { .Some(f) => f.scopes_joined.clone(), .None => " " }
+    let named = fragment.core.connection_signin.scopes_named(o)
+    let scopes: Option<Vec<str>> = match js.at(grant, "scope").as_str() { .Some(s) => fragment.core.connection_signin.granted_scopes(s, joined, named), .None => .None }
+    // the org's host as it is now, where the answer names one under the row's suffix
+    let metadata: Option<std.json.Value> = match account_host { .Some(a) => fragment.core.connection_signin.import_metadata(grant, a), .None => .None }
+    Refreshed.Tokens(Renewed { access: access.clone(), refresh, expires_in, scopes, metadata })
+}
+
+/// The error words a log or an answer may repeat: RFC 6749 §5.2's, and
+/// Slack's for its token endpoint. Any other is said as `other`, so nothing
+/// a provider echoes in its error (a token) is ever said.
+priv const WORDS: [str; 14] = [
+    "invalid_request",
+    "invalid_client",
+    "invalid_grant",
+    "unauthorized_client",
+    "unsupported_grant_type",
+    "invalid_scope",
+    "server_error",
+    "temporarily_unavailable",
+    "invalid_client_id",
+    "bad_client_secret",
+    "invalid_grant_type",
+    "invalid_auth",
+    "ratelimited",
+    "internal_error",
+]
+
+priv fn word(error: str) -> str {
+    (seq.find(WORDS, { w => w == error }) ?? "other")
+}
+
+/// The authorization server a grant is bound to: its row's client, at its
+/// token endpoint (`Held::client`). The same client id at another server
+/// is another client.
+pub fn client_of(o: fragment.core.catalog.ConnectionOAuth) -> str {
+    "${o.client_id} ${o.exchange}"
+}
+
+/// Where a held grant's refresh token may be revoked: its row's `revoke`,
+/// only on its token server's own host and port (every row's is), so a
+/// refresh token never goes to a host its server is not.
+pub fn revoke_at(o: fragment.core.catalog.ConnectionOAuth) -> Option<str> {
+    let revoke = o.revoke.clone()?
+    let at = server(revoke)?
+    if !at.0.is_empty() && Option<(str, u16)>.Some(at) == server(o.exchange) { .Some(revoke) } else { .None }
+}
+
+/// A url's host ("" for none) and its port, its scheme's own (0 for none)
+/// where it names none.
+priv fn server(u: str) -> Option<(str, u16)> {
+    let u = (try std.url.parse(u)).ok()?
+    let known: u16 = match u.scheme { "https" | "wss" => 443, "http" | "ws" => 80, "ftp" => 21, _ => 0 }
+    .Some((u.host.clone(), u.port ?? known))
+}
+
+/// Whether a grant bound to `client` (`client_of`, as it landed) was given
+/// by the token server `o` names now, whatever its client id: a wipe
+/// revokes it there, never at another server.
+pub fn same_server(client: str, o: fragment.core.catalog.ConnectionOAuth) -> bool {
+    (base.split_once(client, " ") is .Some((_, exchange)) && exchange == o.exchange)
+}
+
+/// `held` refreshed with `renewed` at `now_ms`: its new grant `sealed`,
+/// its life, its scopes and its host where the answer names them, and a
+/// new generation.
+pub fn renew(held: Held, renewed: Renewed, move sealed: str, now_ms: i64) -> Held {
+    Held {
+        expires_ms: expires_ms(renewed.expires_in, now_ms),
+        scopes: (renewed.scopes.clone() ?? held.scopes.clone()),
+        metadata: base.either(renewed.metadata.clone(), held.metadata.clone()),
+        sealed,
+        generation: held.generation + 1,
+        ..held.clone()
+    }
+}
+

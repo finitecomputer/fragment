@@ -1,0 +1,167 @@
+/// A move's stage, read by the bridge for its SimpleX identity
+/// (simplex/stage.rs; FIN-463), against the fake platform's stage route:
+/// by HTTP ranges, as the bound agent, from zips another writer made
+/// (Python's `zipfile`, zip64 and deflated, as the mover's are).
+namespace fragment.bridge.tests.stage
+
+/// A zip of `files` (path, bytes), written by Python's `zipfile`:
+/// deflated, every entry forced to zip64's form.
+priv fn zip(dir: str, the_files: [(str, Vec<u8>)]) -> Vec<u8> needs { bridge.All } {
+    let src = paths.join(dir, "src")
+    let _ = (try files.remove_dir_all(src))
+    let names: Vec<str> = []
+    for (i, (name, bytes)) in seq.numbered(the_files) {
+        base.sure((try files.create_dir_all(src)), "its folder")
+        let at = paths.join(src, "$i")
+        base.sure((try files.write(at, bytes)), "written")
+        names.push("$at=$name")
+    }
+    let out = paths.join(dir, "stage.zip")
+    let script = "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:\n    for a in sys.argv[2:]:\n        src, name = a.split('=', 1)\n        with open(src, 'rb') as f, z.open(name, 'w', force_zip64=True) as w:\n            w.write(f.read())\n"
+    let st = base.sure((try proc.Command.new("python3").arg("-I").arg("-c").arg(script).arg(out).args(names).status()), "python3 runs")
+    if !st.success() {
+        base.broken<()>("the zip is written")
+    }
+    base.sure((try files.read(out)), "read")
+}
+
+/// `n` bytes no compressor shrinks (xorshift, from `seed`).
+priv fn noise(seed: u64, n: u64) -> Vec<u8> {
+    let x = seed | 1
+    let out: Vec<u8> = []
+    for _ in 0..n {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        out.push(x.to_u8())
+    }
+    out
+}
+
+priv fn db(seed: u64, n: u64) -> Vec<u8> {
+    let v = b"SQLite format 3\0".to_vec()
+    v.append_cloned(noise(seed, n))
+    v
+}
+
+priv fn home() -> Vec<(str, Vec<u8>)> {
+    [("agent/hermes-home/SOUL.md", b"# me".to_vec()), ("workspace/photos.bin", noise(9, 12_000_000))]
+}
+
+priv fn scratch(name: str) -> str needs { bridge.All } {
+    fragment.bridge.tests.support.dir("stage-$name")
+}
+
+/// Goal: the stage's SimpleX identity is set aside whole, by ranges, as its
+/// bound agent alone, from a zip64 of deflated files; a stage without one
+/// is no identity; one not whole, not SQLite, or not the contract's is
+/// refused; a stage not the agent's, or not importing, is gone.
+test "a stages identity is set aside whole" {
+    provide { bridge.Host } {
+        let ground = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { ground.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "127.0.0.1:0", ["juniper"])
+            let api = base.sure((try fragment.bridge.api.Api.new(fake.url())), "an api")
+            set_aside(fake, api, scratch("whole"))
+            api.free()
+            fake.free()
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        ground.free()
+    }
+}
+
+/// `agent`'s look at `stage`, set aside in `at`.
+priv fn taken(api: fragment.bridge.api.Api, agent: str, stage: str, at: str) -> Result<fragment.bridge.simplex.stage.Staged, fragment.bridge.simplex.stage.Refusal> needs { bridge.All } {
+    try fragment.bridge.simplex.stage.take_aside(api, agent, stage, at)
+}
+
+/// The platform answers `stage`, juniper's, with `z`.
+priv fn stands(fake: fragment.bridge.tests.support.fake.Fake, stage: str, z: Vec<u8>) {
+    let _ = fake.with({ mut w => w.stages.insert(stage.clone(), ("juniper--k3x9", z.clone())) })
+}
+
+priv fn bad(chat: Vec<u8>, owner: [u8], extra: Option<(str, Vec<u8>)>) -> Vec<(str, Vec<u8>)> {
+    let f = home()
+    f.push((fragment.bridge.simplex.stage.CHAT, chat.clone()))
+    f.push((fragment.bridge.simplex.stage.AGENT, db(2, 100)))
+    f.push((fragment.bridge.simplex.stage.OWNER, owner.to_vec()))
+    if extra is .Some(x) {
+        f.push(x.clone())
+    }
+    f
+}
+
+/// Where `word` first is in `bytes`.
+priv fn place_of(bytes: [u8], word: [u8]) -> Option<u64> {
+    for i in 0..=(bytes.len() - word.len()) {
+        if bytes[i..i + word.len()] == word {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn holds(yes: bool, why: str) {
+    if !yes {
+        base.broken<()>(why)
+    }
+}
+
+priv fn set_aside(fake: fragment.bridge.tests.support.fake.Fake, api: fragment.bridge.api.Api, dir: str) needs { bridge.All } {
+    let (chat, agent) = (db(1, 5_000_000), db(2, 1_200_000))
+    let files_in = home()
+    files_in.push((fragment.bridge.simplex.stage.CHAT, chat.clone()))
+    files_in.push((fragment.bridge.simplex.stage.AGENT, agent.clone()))
+    files_in.push((fragment.bridge.simplex.stage.OWNER, b"{\"contact\":3}".to_vec()))
+    let z = zip(dir, files_in)
+    stands(fake, "old1.p1.1", z)
+    let at = paths.join(dir, "juniper--k3x9")
+    base.sure((try fragment.bridge.simplex.stage.begin(at, "old1.p1.1")), "begun")
+    let got = taken(api, "juniper--k3x9", "old1.p1.1", at)
+    let it = fragment.bridge.simplex.stage.Staged { stage: "old1.p1.1", owner: 3 }
+    holds(got == .Ok(it.clone()), "it is set aside")
+    holds(base.sure((try files.read(paths.join(at, "staged/sx_chat.db"))), "kept") == chat, "whole")
+    holds(base.sure((try files.read(paths.join(at, "staged/sx_agent.db"))), "kept") == agent, "the agent's database, whole")
+    holds(fragment.bridge.simplex.stage.ready(at) == .Some(it), "it is ready")
+    let reads = fake.with({ mut w => w.stage_reads.clone() })
+    let read = 0u64
+    for (_, a, b) in reads {
+        holds(b - a < 4 * 1024 * 1024, "by ranges, each bounded")
+        read += b - a + 1
+    }
+    holds(read < z.len(), "never the whole home: $read of ${z.len()}")
+
+    // no SimpleX in it: nothing to keep
+    stands(fake, "old2.p1.1", zip(dir, home()))
+    holds(taken(api, "juniper--k3x9", "old2.p1.1", at) == .Err(.Absent), "no identity in it")
+    // another agent's stage, or one not importing: gone
+    holds(taken(api, "fred--k3x9", "old1.p1.1", at) is .Err(.Gone(_)), "another agent's")
+    holds(taken(api, "juniper--k3x9", "old9.p1.1", at) is .Err(.Gone(_)), "not importing")
+
+    // not as the contract says: refused, nothing marked ready
+    let wrong: Vec<(str, Vec<(str, Vec<u8>)>)> = [
+        ("not SQLite", bad(b"not a database at all".to_vec(), b"{\"contact\":3}", .None)),
+        ("no owner", bad(db(1, 100), b"{\"contact\":0}", .None)),
+        ("a journal", bad(db(1, 100), b"{\"contact\":3}", .Some((".finite-stage/simplex/chat.db-wal", b"w".to_vec())))),
+    ]
+    for (i, (why, them)) in seq.numbered(wrong) {
+        let stage = "bad$i.p1.1"
+        stands(fake, stage, zip(dir, them))
+        let to = paths.join(dir, "bad$i")
+        base.sure((try fragment.bridge.simplex.stage.begin(to, stage)), "begun")
+        holds(taken(api, "juniper--k3x9", stage, to) is .Err(.Invalid(_)), why)
+        holds(fragment.bridge.simplex.stage.ready(to).is_none(), "$why: nothing kept as ready")
+    }
+    // a byte changed in a database's deflated bytes: not whole
+    let broken = z.clone()
+    let at_chat = base.must(place_of(broken, std.bytes.of_str(fragment.bridge.simplex.stage.CHAT)), "its local header")
+    broken[at_chat + fragment.bridge.simplex.stage.CHAT.len() + 20 + 5_000] ^= 0x55
+    stands(fake, "broken.p1.1", broken)
+    let to = paths.join(dir, "broken")
+    base.sure((try fragment.bridge.simplex.stage.begin(to, "broken.p1.1")), "begun")
+    holds(taken(api, "juniper--k3x9", "broken.p1.1", to) is .Err(.Invalid(_)), "its CRC")
+    holds(fragment.bridge.simplex.stage.ready(to).is_none(), "nothing kept of it")
+}

@@ -1,0 +1,250 @@
+/// `cargo xtask stripe check|setup --config <file> [--branch <name>]`: a
+/// deployment's Stripe as docs/billing.md wants it (finite-mono's readiness
+/// audit, in Rust), on the account its config's `stripe.key_file` names:
+///
+/// - its prices, by lookup key, tax-exclusive, and only the two fragment
+///   sells (Paul, 2026-10-15: "the $200 plan and the $25 credit pack"):
+///   the always-on seat, $200 monthly in USD (decision 25), and the $25
+///   pack, once (decision 55). The $100 seat's is never made, nor asked
+///   for;
+/// - its own portal configuration (`stripe.portal`, never the account's
+///   default, which finite-mono's audit pins): card, invoices, billing
+///   address, cancel at the period's end, no plan switching (seats are
+///   the registry's), returning to the platform's settings;
+/// - its webhook endpoint at `<platform>/api/stripe/webhook`: enabled,
+///   exactly `fragment_core::stripe::EVENTS`, the pinned API version.
+///
+/// `check` reads and says what is wrong, changing nothing. `setup` makes
+/// what is missing, once: Products and Prices, a portal configuration (its
+/// id printed, for the config), the endpoint (its signing secret written to
+/// `--webhook-secret-file`, 0600, never printed: `cargo xtask secret set`
+/// stores it). Live mode is Paul's to run. A branch deployment's endpoint
+/// is `deploy`'s own (`branch_endpoint`, decision 58).
+namespace fragment.xtask.stripe
+
+/// A Stripe account, as xtask calls it.
+pub struct Stripe {
+    priv api: str,
+    priv key: str,
+}
+
+/// The Stripe Tax code of a seat and a pack: software as a service.
+priv const TAX_CODE: str = "txcd_10103001"
+
+pub fn Stripe.new(api: str, key: str) -> Stripe {
+    Stripe { api: base.trim_end(api, "/"), key: key.clone() }
+}
+
+priv fn Stripe.answer(me: Stripe, move req: http.Ask, what: str) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let r = sh.ask(req.bearer(me.key).header("stripe-version", fragment.core.stripe.API_VERSION).per_call(os.secs(30)), http.Options {}) catch { e => fail base.within(e, "Stripe: $what") }
+    let v = js.parse_bytes(r.body) ?? .Null
+    if r.status < 200 || r.status >= 300 {
+        fail base.oops("Stripe refused $what (${r.status} ${http.reason(r.status)}): ${js.at(js.at(v, "error"), "message").as_str() ?? "no reason given"}")
+    }
+    v
+}
+
+priv fn Stripe.get(me: Stripe, path: str) -> std.json.Value needs { task.All } fails { base.Oops } {
+    me.answer(http.ask("GET", "${me.api}$path"), path)?
+}
+
+pub fn Stripe.post(me: Stripe, path: str, form: fragment.core.stripe.Form, idempotency: str) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let req = http.ask("POST", "${me.api}$path").header("content-type", "application/x-www-form-urlencoded").header("idempotency-key", idempotency).with(std.bytes.of_str(form.encode()))
+    me.answer(move req, path)?
+}
+
+priv fn Stripe.delete(me: Stripe, path: str) -> std.json.Value needs { task.All } fails { base.Oops } {
+    me.answer(http.ask("DELETE", "${me.api}$path"), path)?
+}
+
+/// The active price a lookup key names, if any.
+pub fn Stripe.price(me: Stripe, key: str) -> Option<std.json.Value> needs { task.All } fails { base.Oops } {
+    let v = me.get("/v1/prices?lookup_keys[]=$key&active=true")?
+    js.items(js.at(v, "data")).get_cloned(0)
+}
+
+/// The endpoints at `url` (the account's first page: an account has a
+/// handful).
+priv fn Stripe.endpoints_at(me: Stripe, url: str) -> Vec<std.json.Value> needs { task.All } fails { base.Oops } {
+    let v = me.get("/v1/webhook_endpoints?limit=100")?
+    js.items(js.at(v, "data")).filter({ e => js.word(e, "url") == url })
+}
+
+/// A price fragment sells: its lookup key, its amount, and whether it
+/// recurs monthly.
+priv struct Wanted {
+    priv key: str,
+    priv cents: i64,
+    priv monthly: bool,
+    priv product: str,
+}
+
+priv fn wanted() -> Vec<Wanted> {
+    [
+        Wanted { key: fragment.core.stripe.SEAT_LOOKUP_KEY, cents: fragment.core.stripe.SEAT_CENTS, monthly: true, product: "Fragment always-on seat" },
+        Wanted { key: fragment.core.stripe.PACK_LOOKUP_KEY, cents: fragment.core.stripe.PACK_CENTS, monthly: false, product: "Fragment credit, $25" },
+    ]
+}
+
+/// The webhook endpoint's URL for a platform's origin.
+pub fn endpoint_url(platform: str) -> str {
+    "${base.trim_end(platform, "/")}/api/stripe/webhook"
+}
+
+/// What is wrong with the deployment's Stripe (none: it is as it should be).
+pub fn check(s: Stripe, platform: str, portal: Option<str>) -> Vec<str> needs { task.All } fails { base.Oops } {
+    let wrong: Vec<str> = []
+    for w in wanted() {
+        match s.price(w.key)? {
+            .None => wrong.push("no active price ${w.key} (cargo xtask stripe setup makes it)"),
+            .Some(p) => {
+                if js.at(p, "unit_amount").as_i64() != .Some(w.cents) || js.word(p, "currency") != "usd" {
+                    wrong.push("${w.key} is ${js.at(p, "unit_amount").encode()} ${js.at(p, "currency").encode()}, not ${w.cents} usd cents")
+                }
+                if w.monthly != (js.word(js.at(p, "recurring"), "interval") == "month" && js.at(js.at(p, "recurring"), "interval_count").as_i64() == .Some(1)) {
+                    wrong.push("${w.key} ${if w.monthly { "is not" } else { "should not be" }} monthly")
+                }
+                if js.word(p, "tax_behavior") != "exclusive" {
+                    wrong.push("${w.key}'s tax behavior is ${js.at(p, "tax_behavior").encode()}, not exclusive (prices before tax: decision 54)")
+                }
+            }
+        }
+    }
+    match portal {
+        .None => wrong.push("the config names no stripe.portal (cargo xtask stripe setup makes one)"),
+        .Some(id) => {
+            let c = s.get("/v1/billing_portal/configurations/$id")?
+            let f = js.at(c, "features")
+            let checks: Vec<(bool, str)> = [
+                (js.is_true(c, "active"), "is not active"),
+                (!js.is_true(c, "is_default"), "is the account's default (finite-mono's): fragment's is its own"),
+                (js.at(js.at(f, "subscription_update"), "enabled").as_bool() == .Some(false), "lets a subscription change plans (seats are the registry's)"),
+                (js.is_true(js.at(f, "subscription_cancel"), "enabled") && js.word(js.at(f, "subscription_cancel"), "mode") == "at_period_end", "does not cancel at the period's end"),
+                (js.is_true(js.at(f, "payment_method_update"), "enabled"), "does not update the card"),
+                (js.is_true(js.at(f, "invoice_history"), "enabled"), "shows no invoices"),
+                (js.is_true(js.at(f, "customer_update"), "enabled"), "does not update the billing address"),
+                (js.word(c, "default_return_url") == "${base.trim_end(platform, "/")}/settings", "does not return to the platform's settings"),
+            ]
+            for (ok, why) in checks {
+                if !ok { wrong.push("the portal configuration $id $why") }
+            }
+        }
+    }
+    let url = endpoint_url(platform)
+    let at = s.endpoints_at(url)?
+    if at.is_empty() {
+        wrong.push("no webhook endpoint at $url (cargo xtask stripe setup makes it)")
+    } else if at.len() == 1 {
+        let e = at[0].clone()
+        let events = seq.filter_map(js.items(js.at(e, "enabled_events")), { v => v.as_str() })
+        events.sort()
+        let want = fragment.core.stripe.EVENTS.to_vec()
+        want.sort()
+        if events != want {
+            wrong.push("the endpoint at $url takes ${sh.quoted_all(events)}, not exactly ${sh.quoted_all(want)}")
+        }
+        if js.word(e, "status") != "enabled" {
+            wrong.push("the endpoint at $url is ${js.at(e, "status").encode()}")
+        }
+        if js.word(e, "api_version") != fragment.core.stripe.API_VERSION {
+            wrong.push("the endpoint at $url sends API version ${js.at(e, "api_version").encode()}, not ${fragment.core.stripe.API_VERSION}")
+        }
+    } else {
+        wrong.push("${at.len()} webhook endpoints at $url: one only")
+    }
+    wrong
+}
+
+/// What `setup` made.
+pub struct Made {
+    pub prices: Vec<str>,
+    pub portal: Option<str>,
+    /// The endpoint made, and where its secret was written.
+    pub endpoint: Option<(str, str)>,
+}
+
+priv fn endpoint_form(url: str, platform: str) -> fragment.core.stripe.Form {
+    let f = fragment.core.stripe.Form.new().push("url", url).push("api_version", fragment.core.stripe.API_VERSION).push("description", "fragment's billing (docs/billing.md)").push("metadata[${fragment.core.stripe.META_DEPLOYMENT}]", platform)
+    for e in fragment.core.stripe.EVENTS {
+        f = f.push("enabled_events[]", e)
+    }
+    f
+}
+
+/// Makes what is missing (module docs). `secret_file` takes a new
+/// endpoint's signing secret; with none, an endpoint is not made.
+pub fn setup(s: Stripe, platform: str, portal: Option<str>, secret_file: Option<str>) -> Made needs { task.All } fails { base.Oops } {
+    let made = Made { prices: [], portal: .None, endpoint: .None }
+    for w in wanted() {
+        if s.price(w.key)?.is_some() {
+            continue
+        }
+        let product = s.post(
+            "/v1/products",
+            fragment.core.stripe.Form.new().push("name", w.product).push("tax_code", TAX_CODE).push("metadata[${fragment.core.stripe.META_DEPLOYMENT}]", "fragment"),
+            "fragment-product-${w.key}",
+        )?
+        let f = fragment.core.stripe.Form.new()
+            .push("product", js.at(product, "id").as_str() ?? fail base.oops("a product has an id"))
+            .push("unit_amount", "${w.cents}")
+            .push("currency", "usd")
+            .push("lookup_key", w.key)
+            .push("tax_behavior", "exclusive")
+        if w.monthly {
+            f = f.push("recurring[interval]", "month")
+        }
+        let _ = s.post("/v1/prices", f, "fragment-price-${w.key}")?
+        made.prices.push(w.key.clone())
+    }
+    if portal.is_none() {
+        let f = fragment.core.stripe.Form.new()
+            .push("default_return_url", "${base.trim_end(platform, "/")}/settings")
+            .push("features[subscription_update][enabled]", "false")
+            .push("features[subscription_cancel][enabled]", "true")
+            .push("features[subscription_cancel][mode]", "at_period_end")
+            .push("features[payment_method_update][enabled]", "true")
+            .push("features[invoice_history][enabled]", "true")
+            .push("features[customer_update][enabled]", "true")
+            .push("features[customer_update][allowed_updates][]", "address")
+            .push("features[customer_update][allowed_updates][]", "email")
+            .push("features[customer_update][allowed_updates][]", "name")
+            .push("metadata[${fragment.core.stripe.META_DEPLOYMENT}]", platform)
+        let c = s.post("/v1/billing_portal/configurations", f, "fragment-portal-${base.trim_end(platform, "/")}")?
+        made.portal = js.at(c, "id").as_str()
+    }
+    let url = endpoint_url(platform)
+    if s.endpoints_at(url)?.is_empty() {
+        if secret_file is .Some(file) {
+            let e = s.post("/v1/webhook_endpoints", endpoint_form(url, platform), "fragment-endpoint-$url")?
+            let secret = js.at(e, "secret").as_str() ?? fail base.oops("a new endpoint answers its secret")
+            write_secret(file, secret)?
+            made.endpoint = .Some((js.word(e, "id"), file.clone()))
+        }
+    }
+    made
+}
+
+/// A branch deployment's endpoint (decision 58): any at its URL removed and
+/// one made, its signing secret answered for the deploy to upload as a
+/// Worker secret. Stripe gives a secret only when it makes an endpoint, so
+/// every deploy of a branch makes its own (an event in flight to the one
+/// before is the reconcile's).
+pub fn branch_endpoint(s: Stripe, platform: str) -> str needs { task.All } fails { base.Oops } {
+    let url = endpoint_url(platform)
+    for e in s.endpoints_at(url)? {
+        let id = js.at(e, "id").as_str() ?? fail base.oops("an endpoint has an id")
+        let _ = s.delete("/v1/webhook_endpoints/$id")?
+    }
+    let attempt = fragment.devstack.random_hex(8)
+    let e = s.post("/v1/webhook_endpoints", endpoint_form(url, platform), "fragment-endpoint-$attempt")?
+    js.at(e, "secret").as_str() ?? fail base.oops("a new endpoint answers its secret")
+}
+
+priv fn write_secret(file: str, secret: str) needs { task.All } fails { base.Oops } {
+    if files.exists(file) {
+        fail base.oops("$file exists: a secret file is never overwritten")
+    }
+    sh.write_text(file, "$secret\n") catch { e => fail base.within(e, "write $file") }
+    sh.set_mode(file, 0o600)?
+}
+

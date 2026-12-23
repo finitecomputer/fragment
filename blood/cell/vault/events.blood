@@ -1,0 +1,12 @@
+/// A person's Vault: what the runtime asks it (`impl DurableObject` in Rust), and
+/// what goes on after its answers.
+namespace fragment.cell.vault
+
+/// The one place it hears its events (docs: `worker.serve`). Each event is
+/// an activation of its own, as each call of Rust's handlers is.
+pub fn VaultCell.on(me: VaultCell, move ev: worker.Event) -> worker.Answer needs { worker.Host } fails { base.Oops } {
+    match move ev {
+        .Fetch { req, env: _, ctx: _ } => .Response(me.fetch(req)?),
+        _ => fail base.oops("an event a person's Vault does not know"),
+    }
+}

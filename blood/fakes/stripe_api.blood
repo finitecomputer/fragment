@@ -1,0 +1,337 @@
+/// What the fake Stripe answers: its API, and the page a person pays on.
+namespace fragment.fakes.stripe
+
+/// The API's answer to one request (the state locked).
+fn answer(mut s: State, req: fragment.fakes.http.Request, f: sorted.Map<str, str>, base: str) -> (u16, std.json.Value) needs { task.All } {
+    let path = req.path
+    match (req.method, path) {
+        ("POST", "/v1/customers") => {
+            let id = s.next("cus")
+            let metadata = nested(f, "metadata")
+            let _ = s.customers.insert(id.clone(), metadata.clone())
+            (200, js.obj([
+                ("id", js.of(id)),
+                ("object", js.text("customer")),
+                ("email", js.of(f.get("email"))),
+                ("name", js.of(f.get("name"))),
+                ("metadata", js.of(metadata)),
+            ]))
+        }
+        ("GET", "/v1/prices") => {
+            let data: Vec<std.json.Value> = []
+            for (k, key) in req.pairs {
+                if k == "lookup_keys[]" && s.prices.contains(key) { data.push(s.price_json(key)) }
+            }
+            (200, js.obj([("object", js.text("list")), ("data", js.of(data)), ("has_more", js.yes(false))]))
+        }
+        ("POST", "/v1/checkout/sessions") => {
+            let mode = f.get("mode") ?? ""
+            // a customer named, or an email for the one its completion makes
+            // (Stripe takes one or the other, and `customer_update` only
+            // with a customer)
+            let customer = f.get("customer")
+            let customer_email = f.get("customer_email")
+            let updates = f.keys().any({ k => k.starts_with("customer_update[") })
+            match (customer, customer_email) {
+                (.Some(c), .None) if s.customers.contains(c) => {}
+                (.Some(c), .None) => return refusal(400, "No such customer: '$c'"),
+                (.Some(_), .Some(_)) => return refusal(400, "You may only specify one of these parameters: customer, customer_email."),
+                (.None, _) if updates => {
+                    return refusal(400, "customer_update can only be used with customer.")
+                }
+                (.None, _) => {}
+            }
+            let lines: Vec<(str, u64)> = seq.map(rows(f, "line_items"), { row => (row.get("price") ?? "", row.get("quantity").and_then({ move q => nums.read_u64(q) }) ?? 1) })
+            if mode == "subscription" && lines.any({ line => s.key_of_price(line.0).is_none() }) {
+                return refusal(400, "No such price")
+            }
+            let amount = f.get("line_items[0][price_data][unit_amount]").and_then({ move a => nums.read_i64(a) }) ?? 0
+            for (p, q) in lines {
+                if s.key_of_price(p) is .Some(k) { amount += (s.prices.get(k) ?? ("", 0)).1 * q.to_i64() }
+            }
+            let trial_days: Option<i64> = f.get("subscription_data[trial_period_days]").and_then({ move d => nums.read_i64(d) })
+            let session = Session {
+                id: s.next("cs"),
+                mode,
+                customer,
+                customer_email,
+                lines,
+                metadata: nested(f, "metadata"),
+                sub_metadata: nested(f, "subscription_data[metadata]"),
+                trial_days,
+                card: !(trial_days.is_some() && f.get("payment_method_collection") == .Some("if_required")),
+                client_reference_id: f.get("client_reference_id"),
+                success_url: f.get("success_url") ?? "",
+                cancel_url: f.get("cancel_url") ?? "",
+                status: "open",
+                subscription: .None,
+                amount,
+            }
+            let v = s.session_json(session, base)
+            let _ = s.sessions.insert(session.id.clone(), session)
+            (200, v)
+        }
+        // the Checkout Session that made a subscription (`?subscription=`)
+        ("GET", "/v1/checkout/sessions") => {
+            let wanted = asked_for(req, "subscription")
+            let data: Vec<std.json.Value> = seq.filter_map(s.sessions.values(), { x => if wanted.is_some() && x.subscription == wanted { Option<std.json.Value>.Some(s.session_json(x, base)) } else { .None } })
+            (200, js.obj([("object", js.text("list")), ("data", js.of(data)), ("has_more", js.yes(false))]))
+        }
+        // a customer's pending invoice items (`?customer=&pending=true`), as
+        // API versions since basil name their subscription: in their parent
+        ("GET", "/v1/invoiceitems") => {
+            let customer = asked_for(req, "customer") ?? ""
+            let data: Vec<std.json.Value> = []
+            for (id, (c, sub, amount)) in s.items.pairs() {
+                if c != customer { continue }
+                data.push(js.obj([
+                    ("id", js.of(id)),
+                    ("object", js.text("invoiceitem")),
+                    ("customer", js.of(c)),
+                    ("amount", js.of(amount)),
+                    ("proration", js.yes(true)),
+                    ("invoice", std.json.Value.Null),
+                    ("parent", js.obj([("type", js.text("subscription_details")), ("subscription_details", js.obj([("subscription", js.of(sub))]))])),
+                ]))
+            }
+            (200, js.obj([("object", js.text("list")), ("data", js.of(data)), ("has_more", js.yes(false))]))
+        }
+        ("DELETE", p) if p.starts_with("/v1/invoiceitems/") => match s.items.remove(after(p, "/v1/invoiceitems/")) {
+            .Some(_) => (200, js.obj([("id", js.of(after(p, "/v1/invoiceitems/"))), ("object", js.text("invoiceitem")), ("deleted", js.yes(true))])),
+            .None => refusal(404, "No such invoiceitem"),
+        },
+        ("GET", p) if p.starts_with("/v1/checkout/sessions/") => match s.sessions.get(after(p, "/v1/checkout/sessions/")) {
+            .Some(session) => (200, s.session_json(session, base)),
+            .None => refusal(404, "No such checkout.session"),
+        },
+        ("GET", p) if p.starts_with("/v1/subscriptions/") => match s.subs.get(after(p, "/v1/subscriptions/")) {
+            .Some(sub) => (200, s.sub_json(sub)),
+            .None => refusal(404, "No such subscription"),
+        },
+        ("POST", p) if p.starts_with("/v1/subscriptions/") => {
+            let id = after(p, "/v1/subscriptions/")
+            let .Some(sub) = s.subs.get(id) else {
+                return refusal(404, "No such subscription")
+            }
+            if sub.status == "canceled" || sub.status == "incomplete_expired" {
+                return refusal(400, "A canceled subscription can only update its cancellation_details and metadata.")
+            }
+            let prorated = f.get("proration_behavior") == .Some("create_prorations")
+            for row in rows(f, "items") {
+                let q = row.get("quantity").and_then({ move q => nums.read_u64(q) })
+                match (row.get("id"), row.get("price")) {
+                    (.Some(item), _) if row.get("deleted") == .Some("true") => sub.items.retain({ it => it.0 != item }),
+                    (.Some(item), _) => {
+                        if sub.items.find_index({ it => it.0 == item }) is .Some(i) {
+                            let was = sub.items[i].2
+                            sub.items[i].2 = q ?? was
+                            // a prorated change leaves its difference pending,
+                            // for the customer's next invoice (a seat's whole
+                            // price here: the fake prorates no days)
+                            if prorated && sub.items[i].2 != was {
+                                let unit = (s.prices.get(sub.items[i].1) ?? ("", 0)).1
+                                let amount = (sub.items[i].2.to_i64() - was.to_i64()) * unit
+                                let ii = s.next("ii")
+                                let _ = s.items.insert(ii, (sub.customer.clone(), id.clone(), amount))
+                            }
+                        }
+                    }
+                    (.None, .Some(price)) => {
+                        let .Some(key) = s.key_of_price(price) else {
+                            return refusal(400, "No such price")
+                        }
+                        let item = s.next("si")
+                        sub.items.push((item, key, (q ?? 1)))
+                    }
+                    _ => {}
+                }
+            }
+            if f.get("cancel_at_period_end") is .Some(c) {
+                sub.cancel_at_period_end = c == "true"
+            }
+            // a trial's end moved, its period with it, as Stripe's does
+            if f.get("trial_end") is .Some(at) {
+                let .Some(at) = nums.read_i64(at) else {
+                    return refusal(400, "Invalid trial_end")
+                }
+                if at <= now_s() {
+                    return refusal(400, "trial_end must be in the future")
+                }
+                sub.status = "trialing"
+                sub.trial_end = .Some(at)
+                sub.period_end = at
+            }
+            let v = s.sub_json(sub)
+            let _ = s.subs.insert(id, sub)
+            let event = s.event("customer.subscription.updated", v.clone())
+            s.pending.push(event)
+            (200, v)
+        }
+        // a cancel, at once (Stripe's `DELETE /v1/subscriptions/{id}`): its
+        // customer kept; one ended already is refused, as Stripe refuses it
+        ("DELETE", p) if p.starts_with("/v1/subscriptions/") => {
+            let id = after(p, "/v1/subscriptions/")
+            let .Some(sub) = s.subs.get(id) else {
+                return refusal(404, "No such subscription")
+            }
+            if sub.status == "canceled" || sub.status == "incomplete_expired" {
+                return refusal(400, "No such subscription: '$id' is canceled already")
+            }
+            sub.status = "canceled"
+            let v = s.sub_json(sub)
+            let _ = s.subs.insert(id, sub)
+            let event = s.event("customer.subscription.deleted", v.clone())
+            s.pending.push(event)
+            (200, v)
+        }
+        ("POST", "/v1/products") => {
+            let id = s.next("prod")
+            let v = js.obj([
+                ("id", js.of(id)),
+                ("object", js.text("product")),
+                ("name", js.of(f.get("name"))),
+                ("tax_code", js.of(f.get("tax_code"))),
+                ("metadata", js.of(nested(f, "metadata"))),
+            ])
+            let _ = s.products.insert(id, v.clone())
+            (200, v)
+        }
+        ("POST", "/v1/prices") => {
+            let key = f.get("lookup_key") ?? ""
+            if s.prices.contains(key) && f.get("transfer_lookup_key") != .Some("true") {
+                return refusal(400, "A price with lookup key $key exists")
+            }
+            let product = f.get("product") ?? ""
+            if !s.products.contains(product) {
+                return refusal(400, "No such product: '$product'")
+            }
+            let id = s.next("price")
+            let amount = (f.get("unit_amount").and_then({ move a => nums.read_i64(a) }) ?? 0)
+            let recurring = match f.get("recurring[interval]") {
+                .Some(i) => js.obj([("interval", js.of(i)), ("interval_count", js.of(1i64))]),
+                .None => std.json.Value.Null,
+            }
+            let _ = s.prices.insert(key.clone(), (id, amount))
+            let _ = s.price_extra.insert(key.clone(), js.obj([
+                ("recurring", js.of(recurring)),
+                ("tax_behavior", js.of(f.get("tax_behavior"))),
+                ("product", js.of(product)),
+                ("currency", js.of(f.get("currency"))),
+            ]))
+            (200, s.price_json(key))
+        }
+        ("GET", p) if p.starts_with("/v1/billing_portal/configurations/") => match s.portals.get(after(p, "/v1/billing_portal/configurations/")) {
+            .Some(v) => (200, v.clone()),
+            .None => refusal(404, "No such configuration"),
+        },
+        ("POST", "/v1/billing_portal/configurations") => {
+            let id = s.next("bpc")
+            let v = js.obj([
+                ("id", js.of(id)),
+                ("object", js.text("billing_portal.configuration")),
+                ("active", js.yes(true)),
+                ("is_default", js.yes(false)),
+                ("default_return_url", js.of(f.get("default_return_url"))),
+                ("features", js.obj([
+                    ("subscription_update", js.obj([("enabled", js.yes(enabled(f, "subscription_update")))])),
+                    ("subscription_cancel", js.obj([
+                        ("enabled", js.yes(enabled(f, "subscription_cancel"))),
+                        ("mode", js.of(f.get("features[subscription_cancel][mode]"))),
+                    ])),
+                    ("payment_method_update", js.obj([("enabled", js.yes(enabled(f, "payment_method_update")))])),
+                    ("invoice_history", js.obj([("enabled", js.yes(enabled(f, "invoice_history")))])),
+                    ("customer_update", js.obj([("enabled", js.yes(enabled(f, "customer_update")))])),
+                ])),
+                ("metadata", js.of(nested(f, "metadata"))),
+            ])
+            let _ = s.portals.insert(id, v.clone())
+            (200, v)
+        }
+        ("GET", "/v1/webhook_endpoints") => {
+            let data: Vec<std.json.Value> = seq.map(s.endpoints.values(), { e => js.obj(seq.keep(js.members(e), { m => m.0 != "secret" })) })
+            (200, js.obj([("object", js.text("list")), ("data", js.of(data)), ("has_more", js.yes(false))]))
+        }
+        ("POST", "/v1/webhook_endpoints") => {
+            let id = s.next("we")
+            let events: Vec<str> = seq.filter_map(forms.pairs(req.body), { p => if p.0 == "enabled_events[]" { Option<str>.Some(p.1.clone()) } else { .None } })
+            let secret = "whsec_${s.next("secret")}"
+            let v = js.obj([
+                ("id", js.of(id)),
+                ("object", js.text("webhook_endpoint")),
+                ("url", js.of(f.get("url"))),
+                ("enabled_events", js.of(events)),
+                ("api_version", js.of(f.get("api_version"))),
+                ("status", js.text("enabled")),
+                ("metadata", js.of(nested(f, "metadata"))),
+                ("secret", js.of(secret)),
+            ])
+            let _ = s.endpoints.insert(id, v.clone())
+            (200, v)
+        }
+        ("DELETE", p) if p.starts_with("/v1/webhook_endpoints/") => match s.endpoints.remove(after(p, "/v1/webhook_endpoints/")) {
+            .Some(e) => (200, js.obj([("id", js.of(js.at(e, "id"))), ("object", js.text("webhook_endpoint")), ("deleted", js.yes(true))])),
+            .None => refusal(404, "No such webhook endpoint"),
+        },
+        ("POST", "/v1/billing_portal/sessions") => {
+            let id = s.next("bps")
+            (200, js.obj([
+                ("id", js.of(id)),
+                ("object", js.text("billing_portal.session")),
+                ("url", js.of("$base/portal/$id")),
+                ("return_url", js.of(f.get("return_url"))),
+                ("configuration", js.of(f.get("configuration"))),
+            ]))
+        }
+        _ => refusal(404, "Unrecognized request URL (${req.method} $path)"),
+    }
+}
+
+/// `GET /pay/<id>`: a page with a Pay button; its POST completes the
+/// session and sends the browser to the session's success URL. Its Back
+/// link goes to the cancel URL, as Stripe's back arrow does.
+fn Stripe.pay_page(me: Stripe, req: fragment.fakes.http.Request, id: str) -> fragment.fakes.http.Response needs { task.All } {
+    if req.method == "GET" {
+        let .Some(session) = me.state.with({ mut s => s.sessions.get(id) }) else { return error(404, "invalid_request_error", "no such session") }
+        let back = session.cancel_url.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;")
+        let due = match session.trial_days {
+            .Some(d) => "nothing today, a $d-day trial",
+            .None => "$$${session.amount / 100}.${base.fmt(session.amount % 100, "02")}",
+        }
+        let card = if session.card { "test card" } else { "no card asked" }
+        let page = "<!doctype html><title>Stripe Checkout (fake)</title><form method=\"post\"><p>The Stripe fake: pay $due ($card)</p><button>Pay</button></form><p><a id=\"back\" href=\"$back\">Back</a></p>"
+        return fragment.fakes.http.Response.bytes(200, "text/html; charset=utf-8", std.bytes.of_str(page))
+    }
+    match me.state.with({ mut s => try s.paid(id, me.url) }) {
+        .Ok((events, success)) => {
+            me.deliver(events)
+            fragment.fakes.http.Response.bytes(303, "text/plain", []).with_header("location", success)
+        }
+        .Err(why) => error(400, "invalid_request_error", why.says),
+    }
+}
+
+/// The session completes: its events, and where its browser goes next.
+priv fn State.paid(mut me: State, id: str, home: str) -> (Vec<std.json.Value>, str) needs { task.All } fails { base.Oops } {
+    let events = me.complete(id, home)?
+    let success = match me.sessions.get(id) { .Some(x) => x.success_url.replace("{CHECKOUT_SESSION_ID}", id), .None => "" }
+    (events, success)
+}
+
+/// The API's own error for a request it does not take.
+priv fn refusal(status: u16, message: str) -> (u16, std.json.Value) {
+    (status, js.obj([("error", js.obj([("type", js.text("invalid_request_error")), ("message", js.text(message))]))]))
+}
+
+/// What a query names once, or its first.
+priv fn asked_for(req: fragment.fakes.http.Request, key: str) -> Option<str> {
+    seq.find(req.pairs, { p => p.0 == key }).map({ move p => p.1 })
+}
+
+/// What follows `prefix` in a path that starts with it.
+priv fn after(path: str, prefix: str) -> str {
+    path[prefix.len()..].clone()
+}
+
+priv fn enabled(f: sorted.Map<str, str>, feature: str) -> bool {
+    f.get("features[$feature][enabled]") == .Some("true")
+}

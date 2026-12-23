@@ -1,0 +1,385 @@
+/// Nobody reaches another person's data by naming it (FIN-584, the CASA
+/// lab's broken-access-control check; docs/security/access-control.md).
+///
+/// One members-only fragment, its owner, a viewer, an editor, and a
+/// stranger (a signed-in person who is none of them). The owner first
+/// makes what the routes name: a file, a blob, a subscription. Every route
+/// in `routes` is then asked as each: below the route's role the answer is
+/// 403 exactly (never the thing), and at or above it a read answers what
+/// the owner's own read answers, which is a success except where the table
+/// says the fixture has none (no card, icon, run or app code: the owner's
+/// 404 too). Writes are asked only of those they refuse, so the fragment
+/// stays the same fragment, and the owner's view of it after is the view
+/// before. Then the routes keyed by a person rather than a fragment:
+/// another's invite, subscription and own-list view, and search across.
+///
+/// What this section does not ask, and where it is asked: an operation's
+/// call and a channel post need app code and declared channels (the `ops`
+/// and `posts` sections); another person's export, ready, is the `export`
+/// section's; another's computer, one that exists, is the `computers`
+/// section's.
+///
+/// `idor` runs on the local node with levers and fakes (a member is added
+/// by the test lever, as `members` adds one; a subscription's URL is the
+/// push fake's).
+namespace fragment.e2e.lanes.idor
+
+/// The weakest member role a route needs, as the inventory names it.
+@derive(Copy, Eq, Ord)
+priv enum Needs {
+    Viewer,
+    Editor,
+    Owner,
+}
+
+/// Who asks: a member at a role, or nobody's.
+@derive(Copy, Eq)
+priv enum Asker {
+    Stranger,
+    Viewer,
+    Editor,
+}
+
+priv fn Asker.may(move me: Asker, needs: Needs) -> bool {
+    match me {
+        .Stranger => false,
+        .Viewer => needs == Needs.Viewer,
+        .Editor => needs <= Needs.Editor,
+    }
+}
+
+/// One route of a fragment: method, path below `/api/f/{name}/`, body
+/// (raw bytes for a blob), and whether the owner's read of it, on this
+/// fixture, finds nothing (`absent`: their 404 too).
+priv struct Route {
+    priv method: str,
+    priv path: str,
+    priv body: Option<std.json.Value>,
+    priv raw: Option<Vec<u8>>,
+    priv needs: Needs,
+    priv absent: bool,
+}
+
+priv fn r(method: str, path: str, body: Option<std.json.Value>, needs: Needs) -> Route {
+    Route { method: method.clone(), path: path.clone(), body: body.clone(), raw: .None, needs, absent: false }
+}
+
+/// A read the owner's fixture has nothing for: the owner's answer is 404.
+priv fn none_yet(path: str, needs: Needs) -> Route {
+    Route { absent: true, ..r("GET", path, .None, needs) }
+}
+
+/// What the owner made before anyone else asks.
+priv struct Made {
+    priv file: str,
+    priv blob: str,
+    /// Bytes another blob upload sends, and their hash.
+    priv other: (Vec<u8>, str),
+    priv victim: str,
+}
+
+priv fn sha256(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+/// The fragment routes a member's role gates (cell/src/fragment.rs `route`),
+/// each with a body that parses, so a refusal is the role's and not the
+/// body's. Subscriptions list and remove the caller's own, and are asked
+/// apart (`by_person`); the inbox takes its token, not a role.
+priv fn routes(m: Made) -> Vec<Route> {
+    [
+        r("GET", "status", .None, Needs.Viewer),
+        r("GET", "address", .None, Needs.Viewer),
+        r("GET", "manifest", .None, Needs.Viewer),
+        r("GET", "members", .None, Needs.Viewer),
+        r("GET", "storage-token?access=read", .None, Needs.Viewer),
+        r("GET", "files", .None, Needs.Viewer),
+        r("GET", "file?path=${m.file}", .None, Needs.Viewer),
+        none_yet("card", Needs.Viewer),
+        none_yet("icon", Needs.Viewer),
+        r("GET", "events", .None, Needs.Viewer),
+        r("GET", "channels", .None, Needs.Viewer),
+        r("GET", "channels/events", .None, Needs.Viewer),
+        r("GET", "channels/events/newest", .None, Needs.Viewer),
+        r("GET", "runs", .None, Needs.Viewer),
+        none_yet("runs/1", Needs.Viewer),
+        r("GET", "triggers", .None, Needs.Viewer),
+        r("GET", "schedules", .None, Needs.Viewer),
+        r("GET", "search/status", .None, Needs.Viewer),
+        r("GET", "blobs/${m.blob}", .None, Needs.Viewer),
+        r("GET", "secrets", .None, Needs.Editor),
+        r("GET", "search/sources", .None, Needs.Editor),
+        // no `access` is a token that writes too (`StorageAccess::parse`)
+        r("GET", "storage-token", .None, Needs.Editor),
+        r("PUT", "secrets/IDOR_KEY", .Some(js.text("not yours")), Needs.Editor),
+        r("DELETE", "secrets/IDOR_KEY", .None, Needs.Editor),
+        r("POST", "files", .Some(js.obj([("files", js.list([js.obj([("path", js.text("site/idor.txt")), ("text", js.text("not yours\n"))])]))])), Needs.Editor),
+        Route { raw: .Some(m.other.0.clone()), ..r("PUT", "blobs/${m.other.1}", .None, Needs.Editor) },
+        r("POST", "deploy", .Some(js.obj([])), Needs.Editor),
+        r("POST", "refresh", .Some(js.obj([])), Needs.Editor),
+        r("POST", "card", .None, Needs.Editor),
+        r("DELETE", "icon", .None, Needs.Editor),
+        r("POST", "replay", .Some(js.obj([("run", js.of(1i64))])), Needs.Editor),
+        r("POST", "pause", .Some(js.obj([("op", js.text("nothing")), ("paused", js.yes(true))])), Needs.Editor),
+        r("POST", "schedules", .Some(js.obj([("cron", js.text("0 * * * *")), ("channel", js.text("inbox")), ("record", js.obj([]))])), Needs.Editor),
+        r("PUT", "schedules/1", .Some(js.obj([("paused", js.yes(true))])), Needs.Editor),
+        r("DELETE", "schedules/1", .None, Needs.Editor),
+        r("POST", "schedules/1/fire", .Some(js.obj([("force", js.yes(true))])), Needs.Editor),
+        r("GET", "grants", .None, Needs.Viewer),
+        r("PUT", "grants", .Some(js.obj([("target", js.text("no-such--aaaa")), ("op", js.text("save"))])), Needs.Owner),
+        r("DELETE", "grants/no-such--aaaa/save", .None, Needs.Owner),
+        r("GET", "invites", .None, Needs.Owner),
+        r("GET", "door", .None, Needs.Owner),
+        none_yet("database", Needs.Owner),
+        r("PUT", "visibility", .Some(js.obj([("visibility", js.text("public"))])), Needs.Owner),
+        r("POST", "invites", .Some(js.obj([("email", js.text("idor@e2e.test")), ("role", js.text("editor"))])), Needs.Owner),
+        r("POST", "rotate", .Some(js.obj([])), Needs.Owner),
+        // membership changes: someone added, a role raised, a member removed
+        r("PUT", "members/${m.victim}", .Some(js.obj([("role", js.text("editor"))])), Needs.Owner),
+        r("DELETE", "members/${m.victim}", .None, Needs.Owner),
+        r("DELETE", "", .None, Needs.Owner),
+    ]
+}
+
+priv fn path(name: str, route: str) -> str {
+    match route {
+        "" => "/api/f/$name",
+        _ => "/api/f/$name/$route",
+    }
+}
+
+priv fn state_read(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, route: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "GET", path(name, route), .None)?
+    r.body
+}
+
+/// What the owner sees of the fragment that a refused write would change:
+/// its members, invites, visibility, files, secrets, schedules,
+/// subscriptions and pins.
+priv fn state(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let status = state_read(api, owner, name, "status")?
+    js.obj([
+        ("members", js.of(js.at(state_read(api, owner, name, "members")?, "members"))),
+        ("invites", js.of(js.at(state_read(api, owner, name, "invites")?, "invites"))),
+        ("visibility", js.of(js.at(status, "visibility"))),
+        ("pins", js.of(js.at(status, "pins"))),
+        ("viewToken", js.of(js.at(status, "viewToken"))),
+        ("files", js.of(state_read(api, owner, name, "files")?)),
+        ("secrets", js.of(state_read(api, owner, name, "secrets")?)),
+        ("schedules", js.of(state_read(api, owner, name, "schedules")?)),
+        ("subscriptions", js.of(state_read(api, owner, name, "subscriptions")?)),
+    ])
+}
+
+pub fn idor(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("idor", [fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Fakes]) {
+        return
+    }
+    let (owner, viewer, editor, stranger) = (api.person()?, api.person()?, api.person()?, api.person()?)
+    // a member whom the membership routes name: no asker is them, so no
+    // asker's request is their own leaving
+    let victim = api.person()?
+    let name = s.named(api, owner, "idor")?
+    s.create(api, owner, name)?
+    let r = api.signed(owner, "PUT", path(name, "visibility"), .Some(js.obj([("visibility", js.text("members"))])))?
+    if !(r.status == 200) { fail base.oops("members only: $r") }
+    for (who, role) in [(viewer.clone(), "viewer"), (editor.clone(), "editor"), (victim.clone(), "viewer")] {
+        let r = api.share(name, who.pubkey_hex(), role)?
+        if !(r.status == 200) { fail base.oops("a $role added: $r") }
+    }
+    let made = victims(api, owner, name, victim, "${s.push()?.url}/notify")?
+    let routes = routes(made)
+    // the owner reads each read first: what an allowed asker must get too
+    let owners = sorted.Map.new<str, u16>()
+    let unread: Vec<str> = []
+    for route in routes.filter({ r => r.method == "GET" }) {
+        let reply = api.signed(owner, "GET", path(name, route.path), .None)?
+        if reply.status != if route.absent { 404 } else { 200 } {
+            unread.push("GET ${route.path} → $reply")
+        }
+        owners.insert(route.path.clone(), reply.status)
+    }
+    s.ok("the owner reads every route the table asks (200), and finds nothing where the fixture has none (404)", unread.is_empty(), std.text.join(unread, "\n"))
+    let before = state(api, owner, name)?
+    for asker in [Asker.Stranger, Asker.Viewer, Asker.Editor] {
+        let keys = match asker {
+            .Stranger => stranger,
+            .Viewer => viewer,
+            .Editor => editor,
+        }
+        fragment_routes(mut s, api, keys, asker, name, routes, owners)?
+    }
+    let after = state(api, owner, name)?
+    s.ok("every write refused left the fragment as it was: its members, invites, visibility, share link, files, secrets, schedules, subscriptions and pins", before == after, js.obj([("before", js.of(before)), ("after", js.of(after))]))
+    share_link(mut s, api, owner, stranger)?
+    let r = api.unsigned("GET", path(name, "status"), .None)?
+    s.ok("unsigned, a members-only fragment's status is 401", r.status == 401, r)
+    by_person(mut s, api, owner, viewer, stranger, name)?
+}
+
+priv fn share_link_site(api: fragment.e2e.api.Api, name: str, file: str, query: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "__file?path=$file$query"), ..fragment.e2e.api.Call.default() })?
+}
+
+/// A share link, real and valid, on a fragment it opens (visibility
+/// `link`): on the fragment's own site it lets anyone read, signed or
+/// not; on the control API it lends nothing, to a signed stranger or to
+/// no one signed, whichever route it rides on.
+priv fn share_link(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, stranger: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "idor-link")?
+    s.create(api, owner, name)?
+    let file = "site/linked.txt"
+    let r = api.signed(owner, "POST", path(name, "files"), .Some(js.obj([("files", js.list([js.obj([("path", js.of(file)), ("text", js.text("the owner's, by link\n"))])]))])))?
+    if !(r.status == 200) { fail base.oops("the owner's file: $r") }
+    // the site serves only a live commit: deployed, as an owner would
+    let r = api.signed(owner, "POST", path(name, "deploy"), .Some(js.obj([])))?
+    if !(r.status == 200) { fail base.oops("the owner's deploy: $r") }
+    let status = api.signed(owner, "GET", path(name, "status"), .None)?
+    let view = "${(js.at(status.body, "viewToken").as_str() ?? "")}"
+    if !(status.status == 200 && js.at(status.body, "visibility") == js.text("link") && !view.is_empty()) { fail base.oops("a link fragment with its share link: $status") }
+    let (with, without) = (share_link_site(api, name, file, "&view=$view")?, share_link_site(api, name, file, "")?)
+    s.ok(
+        "on a link fragment's own site its share link lets an unsigned visitor read its file (200), and without it they read nothing",
+        with.status == 200 && with.text.contains("the owner's, by link") && without.status != 200 && !without.text.contains("the owner's, by link"),
+        "$with $without",
+    )
+    let lent: Vec<str> = []
+    for route in ["status", "members", "files", "file?path=$file"] {
+        let q = if route.contains("?") { "&" } else { "?" }
+        let signed = api.signed(stranger, "GET", path(name, "$route${q}view=$view"), .None)?
+        let unsigned = api.unsigned("GET", path(name, "$route${q}view=$view"), .None)?
+        // the owner reads the same route, so the refusals refuse something
+        let owners = api.signed(owner, "GET", path(name, "$route${q}view=$view"), .None)?
+        if signed.status != 403 || unsigned.status != 401 || owners.status != 200 {
+            lent.push("$route: signed $signed, unsigned $unsigned, owner $owners")
+        }
+    }
+    s.ok(
+        "the same valid share link on the control API lends nothing: a signed stranger is 403 and no one signed is 401, on its status, members, files and a file, which its owner reads (200)",
+        lent.is_empty(),
+        std.text.join(lent, "\n"),
+    )
+
+}
+
+/// What the owner makes for the routes to name: a file on main and a
+/// `fragment.json` (so `manifest` has one to answer), a blob,
+/// a subscription of theirs (to `hook`, the push fake), and the member a
+/// membership change names (`victim`).
+priv fn victims(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, victim: fragment.nip98.Keys, hook: str) -> Made needs { e2e.All } fails { base.Oops } {
+    let file = "site/owners.txt"
+    let files = js.obj([
+        ("files", js.list([js.obj([("path", js.of(file)), ("text", js.text("the owner's\n"))]), js.obj([("path", js.text("fragment.json")), ("text", js.text("{}\n"))])])),
+    ])
+    let r = api.signed(owner, "POST", path(name, "files"), .Some(files))?
+    if !(r.status == 200) { fail base.oops("the owner's file: $r") }
+    let bytes = b"the owner's blob".clone()
+    let blob = sha256(bytes)
+    let r = api.call(fragment.e2e.api.Call {
+        method: "PUT",
+        url: "${api.base}${path(name, "blobs/$blob")}",
+        body: .Some(bytes.to_vec()),
+        content_type: .Some("application/octet-stream"),
+        keys: .Some(owner.clone()),
+        ..fragment.e2e.api.Call.default()
+    })?
+    if !(r.status == 200) { fail base.oops("the owner's blob: $r") }
+    let r = api.signed(owner, "POST", path(name, "subscriptions"), .Some(js.obj([("channel", js.text("events")), ("url", js.of(hook))])))?
+    if !(r.status == 200) { fail base.oops("the owner's subscription: $r") }
+    let other: Vec<u8> = b"someone else's blob".to_vec()
+    let other_sha = sha256(other)
+    Made { file, blob, other: (other, other_sha), victim: "${victim.pubkey_hex()}" }
+}
+
+/// Each route as `keys` (`asker`): refused (403, exactly) below the
+/// route's role; at or above it, a read answers what the owner's answered
+/// (`owners`). Writes are asked only of those they refuse.
+priv fn fragment_routes(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, asker: Asker, name: str, routes: [Route], owners: sorted.Map<str, u16>) needs { e2e.All } fails { base.Oops } {
+    let wrong: Vec<str> = []
+    let asked: u64 = 0
+    for route in routes {
+        let allowed = asker.may(route.needs)
+        // a write is asked only of those it refuses: it would change the fragment
+        if allowed && route.method != "GET" {
+            continue
+        }
+        asked += 1
+        let reply: fragment.e2e.api.Reply = match route.raw {
+            .Some(bytes) => api.call(fragment.e2e.api.Call {
+                method: route.method.clone(),
+                url: "${api.base}${path(name, route.path)}",
+                body: .Some(bytes.clone()),
+                content_type: .Some("application/octet-stream"),
+                keys: .Some(keys.clone()),
+                ..fragment.e2e.api.Call.default()
+            })?,
+            .None => api.signed(keys, route.method, path(name, route.path), route.body)?,
+        }
+        let fine = match allowed {
+            false => reply.status == 403,
+            true => owners.get_view(route.path) == .Some(reply.status),
+        }
+        if !fine {
+            wrong.push("${route.method} ${route.path} → $reply")
+        }
+    }
+    let who = match asker {
+        .Stranger => "a stranger (signed in, no member) is refused every route of a members-only fragment (403), reads and writes",
+        .Viewer => "a viewer reads what a viewer may, as the owner does, and is refused (403) every editor's and owner's route",
+        .Editor => "an editor reads what it may, as the owner does, and is refused (403) every owner's route",
+    }
+    s.ok("$who ($asked routes)", wrong.is_empty(), std.text.join(wrong, "\n"))
+
+}
+
+priv fn by_person_listed(api: fragment.e2e.api.Api, name: str, keys: fragment.nip98.Keys) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "GET", path(name, "subscriptions"), .None)?
+}
+
+priv fn by_person_none(r: fragment.e2e.api.Reply) -> bool {
+    r.status == 200 && (js.array(js.at(r.body, "subscriptions")) is .Some(x) && x.is_empty())
+}
+
+priv fn by_person_row(name: str, r: fragment.e2e.api.Reply) -> Option<bool> {
+    js.array(js.at(r.body, "fragments")).and_then({ move a => a.find({ f => js.at(f, "name") == js.of(name) }) }).map({ move f => (js.at(f, "archived").as_bool() ?? false) })
+}
+
+/// Routes keyed by a person or by an id that is someone else's.
+priv fn by_person(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, viewer: fragment.nip98.Keys, stranger: fragment.nip98.Keys, name: str) needs { e2e.All } fails { base.Oops } {
+    // an invite to someone else's email: not the stranger's to answer
+    let r = api.signed(owner, "POST", path(name, "invites"), .Some(js.obj([("email", js.text("invited-idor@e2e.test")), ("role", js.text("viewer"))])))?
+    if !(r.status == 200) { fail base.oops("an invite: $r") }
+    let yes = api.signed(stranger, "POST", "/api/invites/$name/accept", .Some(js.obj([])))?
+    let role = api.signed(stranger, "GET", path(name, "status"), .None)?
+    s.ok("an invite to another's email is no one else's to accept (404), and makes them nothing", yes.status == 404 && role.status == 403, "$yes $role")
+    // the owner's subscription: no one else lists or removes it. The list
+    // and removal are scoped by the signer (theirs, or every one for the
+    // owner: subscriptions.rs), so anyone signed is answered, with none
+    // of the owner's
+    let theirs = api.signed(owner, "GET", path(name, "subscriptions"), .None)?
+    let id = js.array(js.at(theirs.body, "subscriptions")).and_then({ move a => a.get_view(0) }).and_then({ move s => js.at(s, "id").as_i64() })
+    if !(theirs.status == 200 && id.is_some()) { fail base.oops("the owner lists their subscription: $theirs") }
+    let id = (id ?? 0)
+    let (stranger_list, viewer_list) = (by_person_listed(api, name, stranger)?, by_person_listed(api, name, viewer)?)
+    s.ok("the owner's subscription is in no one else's list: a stranger's and a viewer's hold none", by_person_none(stranger_list) && by_person_none(viewer_list), "$stranger_list $viewer_list")
+    let gone_stranger = api.signed(stranger, "DELETE", path(name, "subscriptions/$id"), .None)?
+    let gone_viewer = api.signed(viewer, "DELETE", path(name, "subscriptions/$id"), .None)?
+    let still = api.signed(owner, "GET", path(name, "subscriptions"), .None)?
+    let kept = (js.array(js.at(still.body, "subscriptions")) is .Some(a) && a.any({ s => js.at(s, "id").as_i64() == .Some(id) }))
+    s.ok(
+        "the owner's subscription, named by its id, is no one else's to remove: a stranger and a viewer remove nothing, and it is still the owner's",
+        [gone_stranger.clone(), gone_viewer.clone()].all({ r => r.status == 200 && js.at(r.body, "removed") == js.of(0i64) }) && kept,
+        "$gone_stranger $gone_viewer $still",
+    )
+    // an own-list view names the asker's list alone
+    let before = api.signed(owner, "GET", "/api/fragments", .None)?
+    if !(by_person_row(name, before) == .Some(false)) { fail base.oops("the owner's list holds the fragment, not archived: $before") }
+    let archived = api.signed(stranger, "PUT", "/api/fragments/$name/archived", .Some(js.obj([("archived", js.yes(true))])))?
+    let after = api.signed(owner, "GET", "/api/fragments", .None)?
+    s.ok("archiving someone else's fragment changes nothing of theirs: the owner's row is still there, not archived", by_person_row(name, after) == .Some(false), "$archived $after")
+    // a search across names fragments: one not theirs is denied, its words never answered
+    let r = api.signed(stranger, "POST", "/api/search", .Some(js.obj([("q", js.text("owner")), ("in", js.list([js.of(name)])), ("mode", js.text("lexical"))])))?
+    let denied = (js.array(js.at(r.body, "fragments")).and_then({ move a => a.get_view(0) }) is .Some(f) && js.at(f, "state") == js.text("denied"))
+    s.ok("a search across someone else's fragment is denied for it, with no results", r.status == 200 && denied && (js.array(js.at(r.body, "results")) is .Some(x) && x.is_empty()), r)
+
+}

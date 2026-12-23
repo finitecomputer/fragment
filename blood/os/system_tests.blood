@@ -1,0 +1,163 @@
+namespace system_tests
+
+priv fn scratch(of: str) -> str needs { os.All } {
+    let at = paths.join(os.temp_dir(), "os-$of-${os.pid()}")
+    let _ = try files.remove_dir_all(at)
+    files.create_dir_all(at) catch { e => base.broken<()>("$at: $e") }
+    at
+}
+
+priv fn says<T: ?Discard>(got: Result<T, os.Error>) -> str {
+    match got {
+        .Ok(_) => "fine",
+        .Err(e) => "$e",
+    }
+}
+
+/// What a command prints, without the end of its line.
+priv fn told(script: str) -> str needs { os.All } fails { os.Error } {
+    std.text.from_utf8_lossy(proc.Command.new("sh").args(["-c", script.clone()]).output()?.stdout).trim().clone()
+}
+
+test "disks and users are as the system's own tools say" {
+    provide { os.Host } {
+        let room = system.space("/")?
+        // POSIX's df: 1024-byte blocks, their number, those used and left
+        let words = told("df -Pk / | tail -1")?.split_whitespace()
+        assert "${room.blocks * room.block / 1024}" == words[1]
+        assert room.available <= room.free && room.free <= room.blocks && room.available > 0
+        assert says(try system.space("/no/such")) == "No such file or directory (os error 2)"
+        assert says(try system.space("a\0b")) == "nul byte found in provided data"
+        let me = system.user(os.uid())?
+        assert me is .Some(u) && u.uid == os.uid() && u.name == told("id -un")? && "${u.gid}" == told("id -g")? && files.is_dir(u.home)
+        assert system.user(0)? is .Some(u) && u.name == "root"
+        assert system.user(3_999_999_999)? is .None
+        assert "${system.gid()}" == told("id -g")?
+        assert "${system.parent()}" == told("ps -o ppid= -p ${os.pid()}")?
+    }
+}
+
+/// Another opening of the same file, as another process has it.
+priv fn opened(at: str) -> files.File needs { os.All } fails { os.Error } {
+    files.Open { read: true, write: true, ..files.how() }.open(at)?
+}
+
+test "a lock is shared, tried and let go" {
+    provide { os.Host } {
+        let dir = scratch("locks")
+        let at = paths.join(dir, "lock")
+        files.write_text(at, "")?
+        let a = opened(at)?
+        defer a.close()
+        let b = opened(at)?
+        defer b.close()
+        assert a.try_lock()?
+        assert !b.try_lock()?
+        assert !b.try_lock_shared()?
+        a.unlock()?
+        a.lock_shared()?
+        assert b.try_lock_shared()?
+        assert !b.try_lock()?
+        b.unlock()?
+        a.unlock()?
+        assert b.try_lock()?
+        // and is gone with the file
+        b.unlock()?
+        assert held_and_closed(at, a)?
+        assert a.try_lock()?
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// Whether nobody else shares a lock that a third opening holds until it is
+/// closed.
+priv fn held_and_closed(at: str, a: files.File) -> bool needs { os.All } fails { os.Error } {
+    let c = opened(at)?
+    defer c.close()
+    c.try_lock()? && !a.try_lock_shared()?
+}
+
+/// Whether a process' own file says it lives, or what refuses it.
+priv fn watched(pid: u32) -> str needs { os.All } {
+    match move (try system.process(pid)) {
+        .Ok(p) => {
+            let says = says(try p.signal(0))
+            p.close()
+            says
+        }
+        .Err(e) => "$e",
+    }
+}
+
+test "a file's times and room" {
+    provide { os.Host } {
+        let dir = scratch("times")
+        let (at, link) = (paths.join(dir, "f"), paths.join(dir, "l"))
+        files.write_text(at, "abc")?
+        files.symlink("f", link)?
+        files.set_times(link, 1_700_000_000_500_000_000)?
+        files.set_times(at, -1_500_000_000)?
+        let stat = if std.os.target() is .Linux { "stat -c '%X %Y'" } else { "stat -f '%a %m'" }
+        assert told("cd $dir && $stat l && $stat f")? == "1700000000 1700000000\n-2 -2"
+        assert says(try files.set_times(paths.join(dir, "no"), 0)) == "No such file or directory (os error 2)"
+        let f = opened(at)?
+        defer f.close()
+        let got = says(try f.allocate(0, 1_000_000))
+        if std.os.target() is .Linux {
+            assert got == "fine"
+            assert f.metadata()?.len == 1_000_000
+        } else {
+            assert got == "Function not implemented (os error 78)"
+        }
+        files.remove_dir_all(dir)?
+    }
+}
+
+test "mounts and processes, which Linux has" {
+    provide { os.Host } {
+        let dir = scratch("mounts")
+        let (from, at) = (paths.join(dir, "from"), paths.join(dir, "at"))
+        files.create_dir(from)?
+        files.create_dir(at)?
+        files.write_text(paths.join(from, "here"), "yes")?
+        let bound = says(try system.mount(from, at, .None, system.BIND, .None))
+        let own = watched(os.pid())
+        if !(std.os.target() is .Linux) {
+            assert bound == "Function not implemented (os error 78)"
+            assert own == bound
+        } else if os.uid() != 0 {
+            assert bound == "Operation not permitted (os error 1)"
+            assert own == "fine"
+        } else {
+            assert bound == "fine"
+            assert own == "fine"
+            assert files.read_to_string(paths.join(at, "here"))? == "yes"
+            system.unmount(at)?
+            assert !files.exists(paths.join(at, "here"))
+        }
+        files.remove_dir_all(dir)?
+    }
+}
+
+test "the machine's kind" {
+    provide { os.Host } {
+        assert system.arch() == "aarch64" || system.arch() == "x86_64"
+    }
+}
+
+test "the running program's own file" {
+    provide { os.Host } {
+        let own = system.current_exe()?
+        assert paths.is_absolute(own) && files.exists(own)
+        assert files.metadata(own)?.mode & 0o111 != 0
+    }
+}
+
+test "must and sure hand on what is there" {
+    provide { os.Host } {
+        let some: Option<u32> = .Some(7)
+        assert os.must(some, "a number") == 7
+        let fine: Result<str, base.Oops> = .Ok("yes")
+        assert os.sure(move fine, "a word") == "yes"
+    }
+}

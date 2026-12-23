@@ -1,0 +1,68 @@
+/// Lanes that go wrong on purpose, to see the harness fail (e2e/tools/lane.py,
+/// `trial`): the Rust e2e's twin is trial.rs.txt. No run has them otherwise.
+namespace fragment.e2e.lanes.trial
+
+pub fn before(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("trial-before", []) { return }
+    s.ok("the node answers before anything goes wrong", api.unsigned("GET", "/healthz", .None)?.status == 200, "")
+}
+
+/// A check that is false: one FAIL, and the lane goes on.
+pub fn false_check(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("trial-false", []) { return }
+    let r = api.unsigned("GET", "/healthz", .None)?
+    s.ok("two and two are five", r.status == 500, "they are four")
+    s.ok("a check after the false one", r.status == 200, "")
+}
+
+/// A lane that raises: one FAIL, the lanes after it run.
+pub fn raises(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("trial-raises", []) { return }
+    let _ = api
+    s.ok("a check before the lane raises", true, "")
+    fail base.oops("the lane gave up")
+}
+
+/// A lane that traps (Rust's panics).
+pub fn traps(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("trial-traps", []) { return }
+    let _ = api
+    s.ok("a check before the lane panics", true, "")
+    base.broken<()>("a lane's own words")
+}
+
+/// One more, by an index past a list's end.
+pub fn past_the_end(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("trial-past-the-end", []) { return }
+    let _ = api
+    let few: Vec<u64> = [1, 2, 3]
+    s.ok("the fourth of three is none", few[s.ran.len() + 40] == 0, "")
+}
+
+/// A call no one answers ends by its own time.
+pub fn hangs(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("trial-hangs", []) { return }
+    let _ = api
+    let silent = fragment.devstack.hold_port(0)?
+    defer silent.free()
+    let r = e2e.asked(http.ask("GET", "http://127.0.0.1:${silent.port()}/"), os.secs(3))?
+    s.ok("a server that never answers answered", r.status == 200, "")
+}
+
+/// The lanes after them all find a node that answers, and its fakes.
+pub fn after(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("trial-after", []) { return }
+    let who = api.person()?
+    let r = api.signed(who, "GET", "/api/fragments", .None)?
+    s.ok("a person signs in, and the node answers them", r.status == 200, "$r")
+}
+
+/// A lane that never ends: a signal's to end (alone, by `--only`).
+pub fn forever(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section_by_name("trial-forever", [], "it never ends") { return }
+    let _ = api
+    s.ok("a check before the lane hangs", true, "")
+    while true {
+        e2e.sleep(os.secs(1))
+    }
+}

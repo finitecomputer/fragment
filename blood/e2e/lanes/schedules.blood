@@ -1,0 +1,109 @@
+/// The Schedules page (cell/shell/schedules-page.js; Paul, 2026-11-10):
+/// every scheduled job across the person's own fragments, read-only. A
+/// person of its own, so no other section's fragments are in their list.
+namespace fragment.e2e.lanes.schedules
+
+/// An agent fragment, titled, with its routines' channel (templates/agent).
+priv const AGENT_JSON: [u8; 114] = b"{ \"kind\": \"agent\", \"meta\": { \"title\": \"Maple\" }, \"channels\": { \"tasks\": { \"read\": \"editor\", \"post\": \"editor\" } } }"
+
+/// Valid: an agent's routine and an app's cron trigger are both listed,
+/// the soonest first, each named (the routine by its text, the cron by its
+/// job), with its schedule in words, its next run, and its fragment by its
+/// title; a row opens its fragment. Replay: paused, the routine says so and
+/// comes last, read again as the page opens again. Restart: a reload at
+/// `/schedules` stays there. Screenshots at 1280 and 390, light and dark.
+pub fn schedules_ui(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("schedules-ui", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Chrome]) {
+        return
+    }
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the Schedules lane (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let wait = os.secs(30)
+    let shots = s.dir("schedules-ui")?
+    let home = s.dir("schedules-ui-home")?
+    s.login(api, home)?
+    let keys = s.cli_keys(home) ?? fail base.oops("the CLI logged in")
+
+    // an agent's routine, due next new year
+    let agent = s.named(api, keys, "maple")?
+    let made = s.create(api, keys, agent)?
+    s.commit(made, [("fragment.json", .Some(AGENT_JSON.to_vec()))])?
+    s.deploy(made)?
+    let routine = js.obj([("kind", js.text("routine")), ("text", js.text("Water the plants\nand the beans")), ("chat", js.text("none"))])
+    let r = api.signed(keys, "POST", "/api/f/$agent/schedules", .Some(js.obj([("cron", js.text("0 0 1 1 *")), ("channel", js.text("tasks")), ("record", js.of(routine))])))?
+    let id = js.at(js.at(r.body, "schedule"), "id").as_i64() ?? fail base.oops("the routine scheduled: $r")
+    // an app's cron trigger, due tomorrow morning at the latest
+    let (app, _) = fragment.e2e.lanes.jobs.jobs_fragment(s, api, keys, "garden", { m =>
+        js.put(mut m, "meta", js.obj([("title", js.text("Garden log"))]))
+        js.put(mut m, "triggers", js.list([js.obj([("cron", js.text("0 9 * * *")), ("run", js.text("tick"))])]))
+    })?
+
+    let session = api.sign_in(fragment.e2e.cli_email(fragment.core.npub.encode(keys.pubkey_hex()))?)?
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let page = b.open("${api.base}/settings")?
+    b.viewport(page, 1280, 900, false)?
+    b.until(page, "!document.getElementById('layout').hidden && !!document.getElementById('schedules-link')?.offsetParent", wait)
+    let order = b.eval(page, "[...document.querySelectorAll('#history-link, #apps-link, #schedules-link, #settings')].map((e) => e.id)")?
+    s.ok("the sidebar's Schedules is below Apps and above Settings", js.of(order) == js.list([js.text("history-link"), js.text("apps-link"), js.text("schedules-link"), js.text("settings")]), order)
+    b.click(page, "#schedules-link")?
+    let rows = "[...document.querySelectorAll('.schedules-row')].map((r) => ({ name: r.querySelector('.label').textContent, said: r.querySelector('.schedules-said').textContent, fragment: r.querySelector('.schedules-fragment').textContent, next: !!r.querySelector('time')?.dateTime, paused: !!r.querySelector('.schedules-chip') }))"
+    let listed = b.until(page, "location.pathname === '/schedules' && !document.getElementById('schedules-page').hidden && document.querySelectorAll('.schedules-row').length === 2", wait)
+    let seen = b.eval(page, rows)?
+    s.ok(
+        "Schedules lists an app's cron and an agent's routine, the soonest first: each its name, its schedule in words, its next run and its fragment's title",
+        listed
+            && seen
+                == js.list([js.obj([
+                    ("name", js.text("tick")),
+                    ("said", js.text("Every day at 09:00 UTC")),
+                    ("fragment", js.text("Garden log")),
+                    ("next", js.yes(true)),
+                    ("paused", js.yes(false)),
+                ]), js.obj([
+                    ("name", js.text("Water the plants")),
+                    ("said", js.text("Every year on January 1 at 00:00 UTC")),
+                    ("fragment", js.text("Maple")),
+                    ("next", js.yes(true)),
+                    ("paused", js.yes(false)),
+                ])]),
+        seen,
+    )
+    for (scheme, name) in [("light", "desktop-1280-light.png"), ("dark", "desktop-1280-dark.png")] {
+        b.color_scheme(page, scheme)?
+        b.screenshot(page, paths.join(shots, name))?
+    }
+    b.viewport(page, 390, 844, true)?
+    let fits = b.until(page, "document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('.schedules-fragment')].every((f) => f.scrollWidth <= f.clientWidth)", wait)
+    for (scheme, name) in [("light", "phone-390-light.png"), ("dark", "phone-390-dark.png")] {
+        b.color_scheme(page, scheme)?
+        b.screenshot(page, paths.join(shots, name))?
+    }
+    s.ok("at a phone's width nothing runs off the page, and each fragment's title is whole", fits, b.eval(page, rows)?)
+    b.color_scheme(page, "light")?
+    b.viewport(page, 1280, 900, false)?
+    // the sidebar drawn again at the desktop's width before it is clicked
+    // (on a fast node the call below answers before it is)
+    b.until(page, "!!document.getElementById('settings')?.offsetParent", wait)
+
+    // paused, the routine says so and comes last, read as the page opens again
+    let r = api.signed(keys, "PUT", "/api/f/$agent/schedules/$id", .Some(js.obj([("paused", js.yes(true))])))?
+    b.click(page, "#settings")?
+    b.until(page, "location.pathname === '/settings'", wait)
+    b.click(page, "#schedules-link")?
+    let paused = b.until(page, "(() => { const r = [...document.querySelectorAll('.schedules-row')]; return r.length === 2 && r[1].querySelector('.schedules-chip')?.textContent === 'Paused' && !r[1].querySelector('time'); })()", wait)
+    s.ok("a paused routine says Paused, with no next run, and comes last", r.status == 200 && paused, b.eval(page, rows)?)
+
+    // a reload at /schedules stays there
+    b.reload(page)?
+    let stays = b.until(page, "location.pathname === '/schedules' && !document.getElementById('schedules-page').hidden && document.querySelectorAll('.schedules-row').length === 2", wait)
+    s.ok("a reload at /schedules opens Schedules again", stays, b.eval(page, "location.pathname")?)
+
+    // a row opens its fragment
+    b.click(page, ".schedules-row")?
+    let opened = b.until(page, "!!document.querySelector('#stack .pane[data-key=\"app:$app\"]')", wait)
+    s.ok("a row opens its fragment", opened, b.eval(page, "[...document.querySelectorAll('#stack .pane')].map((p) => p.dataset.key)")?)
+
+}

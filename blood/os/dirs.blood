@@ -1,0 +1,94 @@
+/// A directory held open, and what is done by a name in it (`openat` and
+/// its kin): for a path walked one name at a time, never through a link.
+namespace files
+
+/// An open directory. Not `linear`, so a list may hold some: whoever holds
+/// one closes it.
+@derive(Copy)
+pub struct Dir {
+    priv fd: i32,
+}
+
+/// The directory `name` in `at` (or `name` itself, with none), opened only
+/// when it is a directory and not a link: `O_RDONLY | O_DIRECTORY |
+/// O_NOFOLLOW | O_CLOEXEC`.
+pub fn open_dir_at(at: Option<Dir>, name: str) -> Dir needs { os.All } fails { os.Error } {
+    let from = match at {
+        .Some(d) => d.fd,
+        .None => std.os.AT_FDCWD,
+    }
+    let how = std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow() | std.os.O_CLOEXEC
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail os.of(std.os.EINVAL) }
+        Dir { fd: os.Raw.openat(from, c, how, 0u32) catch { std.os.Errno { code } => fail os.of(code) } }
+    }
+}
+
+pub fn Dir.close(d: Dir) needs { os.All } {
+    let _ = os.Raw.close(d.fd)
+}
+
+/// The descriptor's number.
+pub fn Dir.raw_fd(d: Dir) -> i32 {
+    d.fd
+}
+
+pub fn Dir.metadata(d: Dir) -> Meta needs { os.All } fails { os.Error } {
+    let st = std.sys.zero_stat()
+    let _ = os.Raw.fstat(d.fd, mut st) catch { std.os.Errno { code } => fail os.of(code) }
+    meta_of(st)
+}
+
+/// `readlinkat(dir, name)`: what the link `name` in it points to.
+pub fn Dir.read_link(d: Dir, name: str) -> str needs { os.All } fails { os.Error } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail os.of(std.os.EINVAL) }
+        os.Raw.readlinkat(d.fd, c, mut buf) catch { std.os.Errno { code } => fail os.of(code) }
+    }
+    std.text.from_utf8_lossy(buf[0..n.to_u64()])
+}
+
+/// `unlinkat(dir, name, 0)`: the entry itself, never what it leads to.
+pub fn Dir.unlink(d: Dir, name: str) needs { os.All } fails { os.Error } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail os.of(std.os.EINVAL) }
+        let _ = os.Raw.unlinkat(d.fd, c, 0) catch { std.os.Errno { code } => fail os.of(code) }
+    }
+}
+
+/// `openat(dir, name, …)` with `how`'s flags, `O_NOFOLLOW | O_CLOEXEC`
+/// beside them: a file in it, never what a link there leads to.
+pub fn Dir.open_file(d: Dir, name: str, how: Open) -> File needs { os.All } fails { os.Error } {
+    let flags = how.bits()? | std.os.o_nofollow() | std.os.O_CLOEXEC
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail os.of(std.os.EINVAL) }
+        let fd = os.Raw.openat(d.fd, c, flags, how.mode) catch { std.os.Errno { code } => fail os.of(code) }
+        File.from_fd(std.os.from_raw(fd))
+    }
+}
+
+/// `mkdirat(dir, name, mode)`, less the umask.
+pub fn Dir.create_dir_mode(d: Dir, name: str, mode: u32) needs { os.All } fails { os.Error } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail os.of(std.os.EINVAL) }
+        let _ = os.Raw.mkdirat(d.fd, c, mode) catch { std.os.Errno { code } => fail os.of(code) }
+    }
+}
+
+/// `renameat(dir, from, dir, to)`: both names in it.
+pub fn Dir.rename(d: Dir, from: str, to: str) needs { os.All } fails { os.Error } {
+    provide { std.mem.Arena } {
+        let old = std.ffi.CStr.from_str(from) catch { std.Malformed { .. } => fail os.of(std.os.EINVAL) }
+        let new = std.ffi.CStr.from_str(to) catch { std.Malformed { .. } => fail os.of(std.os.EINVAL) }
+        let _ = os.Raw.renameat(d.fd, old, d.fd, new) catch { std.os.Errno { code } => fail os.of(code) }
+    }
+}
+
+/// `fchownat(dir, name, uid, gid, AT_SYMLINK_NOFOLLOW)`: the entry itself.
+pub fn Dir.lchown(d: Dir, name: str, uid: u32, gid: u32) needs { os.All } fails { os.Error } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail os.of(std.os.EINVAL) }
+        let _ = os.Raw.fchownat(d.fd, c, uid, gid, std.os.AT_SYMLINK_NOFOLLOW) catch { std.os.Errno { code } => fail os.of(code) }
+    }
+}

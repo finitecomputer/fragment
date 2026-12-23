@@ -1,0 +1,433 @@
+/// The Docker tests (`docker_tests` says what they are): what its agents' terminals run.
+namespace fragment.bridge.tests.docker
+
+/// Goal (#627; the review of #664): a step says how its call ended, as
+/// real Hermes observed it (its `post_tool_call`; its progress text is
+/// off): done, or failed with its exit code, blocked before it ran, past
+/// its time (the terminal's own timeout, its exit code 124: since v0.23
+/// Hermes' generic tool deadline never cuts a terminal call short of the
+/// terminal's own), stopped by its owner; each with Hermes' preview of the
+/// call, never its output. Method: a command each, the timed-out one given
+/// 4 s (the call's `timeout`); a call carrying Hermes' context-compression
+/// marker is one it refuses to run. And the
+/// image's plugin keeps a turn's steps however many runs start after it,
+/// while it calls tools.
+@tag("docker")
+test "a step says how its call ended" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [])
+            within(fake, chat, c, 120_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+            // the plugin's memory of the person's turns keeps one still calling
+            // tools past many newer runs (tests/activity_turns.py)
+            let (code, said) = c.exec_code(["/command/s6-setuidgid", "hermes", "env", "HOME=/data/hermes", "HERMES_HOME=/data/hermes", "/opt/hermes/.venv/bin/python", "-c", EMBED_ACTIVITY_TURNS_PY])
+            assert code == 0 // a busy turn keeps its steps: {said}
+            let (code, said) = c.exec_code(["/command/s6-setuidgid", "hermes", "/opt/hermes/.venv/bin/python", "-c", EMBED_CHECKOUT_PY])
+            assert code == 0 // local edits reach both agents: {said}
+
+            let marked = "echo ⟪HERMES-CONTEXT-COMPRESSION: 12 of 40 chars"
+            // Hermes' preview of a command of two: its first, and how many more
+            for (asked_as, preview, status, excerpt) in [("run: echo done-$((40+2))", "echo done-$((40+2))", "completed", "Exit code: 0"), ("run: echo failed-$((40+2)); exit 7", "echo failed-$((40+2)) + 1 command", "failed", "Exit code: 7"), ("run: $marked", marked, "blocked", ""), ("run within 4s: sleep 9", "sleep 9", "failed", "Exit code: 124")] {
+                let turn = asked(fake, chat, c, asked_as, { w, turn => ended_turn(w, chat, turn) })
+                checks_step(c, preview, work_of(fake.seen(), chat, "turn.step", turn), status, excerpt)
+            }
+            // its owner's Stop while the first of two runs: that one is killed (as
+            // Hermes says it, a command that failed with 130); the second never
+            // starts, and Hermes says nothing of it (v0.21.7 says `cancelled` only
+            // of a call it abandons or skips before any starts): no step
+            let said = says(fake, chat, "both: sleep 3 | echo never-ran")
+            let turn = turn_of("juniper--k3x9", chat, said)
+            within(fake, chat, c, 60_000, "the command running", { _ => c.exec(["pgrep", "-f", "^sleep 3$"]) })
+            let _ = fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([("kind", js.text("stop")), ("turn", js.of(turn))]))
+            within(fake, chat, c, 60_000, "the stopped turn's end", { w => ended_turn(w, chat, turn) })
+            let _ = task.sleep(os.secs(1))
+            checks_step(c, "sleep 3", work_of(fake.seen(), chat, "turn.step", turn), "failed", "Exit code: 130")
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// One step, its end's, that says how its call ended.
+priv fn checks_step(c: Container, preview: str, got: [std.json.Value], status: str, excerpt: str) needs { bridge.All } {
+    os.warn("$preview: ${listed(got)}")
+    holds(c, got.len() == 1, "$preview: one step, its end's")
+    let s = got[0]
+    let told = std.json.encode(s)
+    holds(c, js.word(s, "tool") == "terminal" && js.word(s, "args") == preview && js.word(s, "status") == status && js.at(s, "ok") == js.yes(status == "completed") && js.word(s, "excerpt") == excerpt, "$preview: $told")
+    holds(c, !js.word(s, "tool_call_id").is_empty() && js.at(s, "duration_ms").as_u64().is_some(), told)
+    holds(c, !told.contains("-42"), "never its output: $told")
+}
+
+/// Builds wheels of a package each (`<name>`, its `OK` being `<name>-ok`)
+/// in `/tmp/wheels`, with the image's Python: an install's input that
+/// needs no index.
+const TEST_WHEELS: str = r#"import base64, hashlib, os, sys, zipfile
+os.makedirs('/tmp/wheels', exist_ok=True)
+for name in sys.argv[1:]:
+    info = f'{name}-1.0.dist-info'
+    files = {f'{name}/__init__.py': f'OK = "{name}-ok"\n', f'{info}/METADATA': f'Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n', f'{info}/WHEEL': 'Wheel-Version: 1.0\nGenerator: fragment-test\nRoot-Is-Purelib: true\nTag: py3-none-any\n'}
+    digest = lambda text: base64.urlsafe_b64encode(hashlib.sha256(text.encode()).digest()).rstrip(b'=').decode()
+    files[f'{info}/RECORD'] = ''.join(f'{p},sha256={digest(t)},{len(t.encode())}\n' for p, t in files.items()) + f'{info}/RECORD,,\n'
+    with zipfile.ZipFile(f'/tmp/wheels/{name}-1.0-py3-none-any.whl', 'w') as z:
+        for p, t in files.items():
+            z.writestr(p, t)
+"#
+
+/// The boot's `python.env` events so far, in order.
+fn python_envs(c: Container) -> Vec<std.json.Value> needs { bridge.All } {
+    seq.keep(read_lines(c.logs()), { e => js.word(e, "event") == "python.env" || js.word(e, "event") == "python.failed" })
+}
+
+/// Waits (bounded) until the boot has said `n` things of its Python
+/// environment; the last.
+fn python_env_said(c: Container, n: u64) -> std.json.Value needs { bridge.All } {
+    let t = clock.now()
+    loop {
+        let said = python_envs(c)
+        if said.len() >= n {
+            return said[n - 1].clone()
+        }
+        holds(c, clock.now() - t < os.secs(60), "the boot said nothing of its Python environment: ${listed(said)}")
+        let _ = task.sleep(os.ms(250))
+    }
+}
+
+/// Goal (Paul's prod agent, 2026-11-02: no `pip`, `uv` only inside Hermes'
+/// tool store, the image's Python read-only): an agent's terminal has `uv`
+/// and the computer's Python environment, so `pip install` and `uv pip
+/// install` work, and what they install is kept across a restart and a
+/// sleep (a save restored into a fresh container, as every wake and image
+/// update starts) (docs/computers.md, "Python in our Hermes image").
+/// Valid: both installs import in the terminal, beside the image's own
+/// document libraries, by `python` and `python3`. Restart and wake: they
+/// still import, the boot keeping the environment, and so after an image
+/// update whose Python is the same minor release at another path (Codex on
+/// #989), the old path kept or gone, and one bound to that old path
+/// rebound to the stable name. Invalid: one made for another Python is set aside, its packages
+/// listed for `pip install -r`, and a new one with pip made. Replay: the
+/// start after keeps that one.
+@tag("docker")
+test "the computers python keeps what its agents install" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let made = python_env_said(c, 1)
+            assert js.word(made, "event") == "python.env" // {made}
+            assert js.word(made, "plan") == "Make" // a first start makes it: {made}
+            // its Python by the name every image links it at, which uv keeps
+            let link = c.exec_out(["readlink", "/data/work/python/bin/python"])
+            let cfg = c.exec_out(["cat", "/data/work/python/pyvenv.cfg"])
+            os.warn("python env: bin/python -> ${link}pyvenv.cfg:\n$cfg")
+            assert base.trimmed(link) == "/usr/local/bin/python3"
+            assert cfg.lines().any({ l => l == "home = /usr/local/bin" }) // {cfg}
+            let wheels = c.exec_code(["/command/s6-setuidgid", "hermes", "/usr/local/bin/python3", "-c", TEST_WHEELS, "by_pip", "by_uv"])
+            assert wheels.0 == 0 // the test's wheels: {}
+
+            // what each prints is computed, never in the command: a failing
+            // command's traceback quotes its source
+            let said = tool_said(fake, chat, c, "run: cd /tmp && which python python3 pip uv && echo \"venv=$$VIRTUAL_ENV\" && pip install --no-index /tmp/wheels/by_pip-1.0-py3-none-any.whl && uv pip install --offline /tmp/wheels/by_uv-1.0-py3-none-any.whl && python -c 'import by_pip, by_uv; print(by_pip.OK, by_uv.OK)' && python -c 'import reportlab, pypdf, pdfplumber, pypdfium2, pymupdf; print(\"pdf\", 6 * 7)' && python3 -c 'import docx, pptx, openpyxl; print(\"office\", 6 * 7)'")
+            for seen in ["/data/work/python/bin/python\\n", "/data/work/python/bin/python3\\n", "/data/work/python/bin/pip", "/usr/local/bin/uv", "venv=/data/work/python\\n", "by_pip-ok by_uv-ok", "pdf 42", "office 42"] {
+                assert said.contains(seen) // {seen:?} in what the terminal said: {said}
+            }
+            let imported = "run: cd /tmp && python -c 'import by_pip, by_uv; print(by_pip.__file__, by_uv.OK)'"
+
+            // restart: the boot keeps it, and what was installed imports
+            c.restart()
+            assert js.word(python_env_said(c, 2), "plan") == "Keep"
+            let said = tool_said(fake, chat, c, imported)
+            assert said.contains("/data/work/python/lib/python3.14/site-packages/by_pip/__init__.py by_uv-ok") // after a restart: {said}
+
+            // a sleep: held, saved, stopped; a fresh container wakes from the save
+            let left_out = holding(c)
+            let dir = fresh_dir("python-env")
+            let save = paths.join(dir, "asleep.tar")
+            let _ = save_data(c, left_out, save)
+            let _ = c.sigterm()
+            c.drop()
+            fake.until(30_000, "its sockets closed", { w => w.follows() == 0 })
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [("RESTORE_PENDING", "1")])
+            c.restore(save)
+            let (code, checked) = c.exec_code(["/usr/local/bin/computer-check"])
+            assert code == 0 // the save checks: {checked}
+            assert c.exec(["touch", "/run/computer/restored"])
+            assert js.word(python_env_said(c, 1), "plan") == "Keep" // a wake keeps it
+            let said = tool_said(fake, chat, c, imported)
+            assert said.contains("by_uv-ok") // after a sleep: {said}
+
+            // an image update whose Python is the same minor release at another
+            // path (upstream's store names each release by its own): the
+            // environment runs the Python the image links, and keeps what it holds
+            let linked = c.exec_out(["readlink", "/usr/local/bin/python3"])
+            let old = base.must((try base.trimmed(linked).strip_suffix("/bin/python3")).ok(), "the image links its Python: ${base.quoted(linked)}")
+            let next = "$old-next"
+            assert c.exec(["cp", "-a", old.clone(), next.clone()]) && c.exec(["ln", "-sfn", "$next/bin/python3", "/usr/local/bin/python3"])
+            c.restart()
+            assert js.word(python_env_said(c, 2), "plan") == "Keep" // a Python of the same minor release at another path keeps it
+            let said = tool_said(fake, chat, c, "run: cd /tmp && python -c 'import sys, by_uv; print(\"base\", sys.base_prefix, by_uv.OK)'")
+            // the path's end: what the terminal says masks a run of digits in it
+            assert said.contains("-next by_uv-ok") && said.contains("base /opt/hermes/tools/python-") // it runs the newly linked Python ({next}), its packages kept: {said}
+
+            // one bound to the store's own path (as another uv may bind it), and
+            // that path gone, as an update of the same minor release leaves it:
+            // the start rebinds it to the stable name, and keeps it
+            let real = c.exec_out(["readlink", "-f", "$old/bin/python3"])
+            assert c.exec(["sh", "-c", "ln -sfn '${base.trimmed(real)}' /data/work/python/bin/python && sed -i 's|^home = .*|home = $old/bin|' /data/work/python/pyvenv.cfg"])
+            assert c.exec(["mv", old.clone(), "$old.gone"])
+            c.restart()
+            assert js.word(python_env_said(c, 3), "plan") == "Keep" // rebound, then kept
+            assert c.logs().contains("\"event\":\"python.rebound\"") // it said it rebound
+            assert base.trimmed(c.exec_out(["readlink", "/data/work/python/bin/python"])) == "/usr/local/bin/python3"
+            assert c.exec_out(["cat", "/data/work/python/pyvenv.cfg"]).lines().any({ l => l == "home = /usr/local/bin" })
+            let ran = c.exec_out(["/command/s6-setuidgid", "hermes", "/data/work/python/bin/python", "-c", "import sys, by_uv; print(sys.base_prefix, by_uv.OK)"])
+            assert base.trimmed(ran) == "$next by_uv-ok" // the old path gone, it runs the linked Python, packages kept
+            assert c.exec(["mv", "$old.gone", old.clone()])
+
+            // one made for another Python: set aside, listed, and made again
+            assert c.exec(["sed", "-i", "s/^version_info = .*/version_info = 3.13.5/", "/data/work/python/pyvenv.cfg"])
+            assert c.exec(["mv", "/data/work/python/lib/python3.14", "/data/work/python/lib/python3.13"])
+            c.restart()
+            let remade = python_env_said(c, 4)
+            assert js.word(remade, "plan") == "SetAside(Some(\"3.13\"))" && js.word(remade, "set_aside") == "/data/work/python.3.13" // {remade}
+            assert c.exec_out(["cat", "/data/work/python.3.13/requirements.txt"]) == "by_pip==1.0\nby_uv==1.0\n"
+            let said = tool_said(fake, chat, c, "run: cd /tmp && pip --version && python -c 'import by_pip' || echo by_pip-gone")
+            assert said.contains("/data/work/python/lib/python3.14/site-packages/pip") && said.contains("by_pip-gone") // a new one, with pip and without the old packages: {said}
+            c.restart()
+            assert js.word(python_env_said(c, 5), "plan") == "Keep" // the start after keeps the new one
+            assert seq.keep(c.exec_out(["ls", "/data/work"]).lines(), { l => l.starts_with("python") }) == ["python", "python.3.13"] // set aside once
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// An agent's own Playwright, Python's: a screenshot and a PDF of a page,
+/// with a plain `chromium.launch()`.
+const PLAYWRIGHT_PY: str = r#"from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+    b = p.chromium.launch()
+    page = b.new_page()
+    page.set_content("<h1>hello from python</h1>")
+    page.screenshot(path="/tmp/pw/py.png")
+    page.pdf(path="/tmp/pw/py.pdf")
+    print("python-chromium", b.version)
+    # a page's video, through the FFmpeg Playwright finds
+    context = b.new_context(record_video_dir="/tmp/pw/video")
+    context.new_page().set_content("<h1>a video</h1>")
+    context.close()
+    import pathlib
+    print("videos", sum(1 for v in pathlib.Path("/tmp/pw/video").glob("*.webm") if v.stat().st_size > 0))
+    b.close()
+"#
+
+/// The same, Node's.
+const PLAYWRIGHT_JS: str = r#"const { chromium } = require('playwright');
+chromium.launch().then(async b => {
+  const page = await b.newPage();
+  await page.setContent('<h1>hello from node</h1>');
+  await page.screenshot({ path: '/tmp/pw/js.png' });
+  await page.pdf({ path: '/tmp/pw/js.pdf' });
+  console.log('node-chromium', b.version());
+  await b.close();
+}).catch(e => { console.error(e); process.exit(1); });
+"#
+
+/// Goal (Paul, 2026-11-02): an agent's own Python and Node code run
+/// Playwright with a plain `chromium.launch()` on the system Chromium, the
+/// desktop's (Chrome for Testing fails Cloudflare's bot check where it
+/// passes), with no browser downloaded; and unzip, zip, jq and sqlite3
+/// run. Method: through the agent's terminal, a Python script (in the
+/// computer's Python environment) and a Node script each take a screenshot
+/// and print a PDF, saying their browser's version, which is the system
+/// Chromium's; each tool does its work; and no browser was downloaded.
+/// Invalid: `playwright install`, by either runtime as the agent's user,
+/// answers at once, never waiting on its lock in a directory of root's.
+@tag("docker")
+test "playwright runs the system chromium and the small tools run" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let _ = python_env_said(c, 1)
+            let system = c.exec_out(["/usr/bin/chromium", "--version"])
+            let version = base.must(base.words(system).get_cloned(1), "the system Chromium's version: ${base.quoted(system)}")
+            for (path, text) in [("/tmp/pw/pw.py", PLAYWRIGHT_PY), ("/tmp/pw/pw.js", PLAYWRIGHT_JS)] {
+                let (code, said) = c.exec_code(["/command/s6-setuidgid", "hermes", "sh", "-c", "mkdir -p /tmp/pw && printf '%s' \"$1\" > \"$2\"", "sh", text.clone(), path.clone()])
+                assert code == 0 // {path}: {said}
+            }
+            let said = tool_said(fake, chat, c, "run: cd /tmp/pw && python pw.py && node pw.js && python -c 'import sys; [print(f, open(f, \"rb\").read(5)) for f in sys.argv[1:]]' py.png py.pdf js.png js.pdf")
+            for seen in ["python-chromium $version", "node-chromium $version", "videos 1", r"py.png b'\\x89PNG\\r'", "py.pdf b'%PDF-'", r"js.png b'\\x89PNG\\r'", "js.pdf b'%PDF-'"] {
+                assert said.contains(seen) // {seen:?} in what the terminal said: {said}
+            }
+            let said = tool_said(fake, chat, c, "run: cd /tmp/pw && zip -q t.zip pw.py && unzip -l t.zip | grep -c pw.py && echo '{\"n\": 42}' | jq .n && sqlite3 :memory: 'select 6 * 7' && playwright --version")
+            let lines = seq.map(said.split("\\n"), { l => base.trimmed(l) })
+            let pin = base.must(seq.find_map(EMBED_PLAYWRIGHT_REQUIREMENTS_TXT.lines(), { l => (try l.strip_prefix("playwright==")).ok() }), "the lock pins playwright")
+            let pinned = base.words(pin)[0]
+            let release = "Version $pinned"
+            for seen in ["1", "42", release] {
+                assert lines.any({ l => l.contains(seen) }) // {seen:?} in what the terminal said: {said}
+            }
+            assert said.contains("\"exit_code\": 0") // each ran: {said}
+            // `playwright install`, as the agent's user, answers at once (Codex on
+            // #991: Playwright's own waits ten minutes on a lock in a directory of
+            // root's): Chromium, or no browser named, is installed already; another
+            // is root's
+            let said = tool_said(fake, chat, c, "run: cd /tmp && s=$(date +%s) && timeout 60 playwright install && timeout 60 playwright install chromium && timeout 60 python -m playwright install --with-deps chromium && { timeout 60 playwright install firefox; echo \"firefox=$?\"; } && echo \"took=$(( $(date +%s) - s ))\"")
+            assert times_in(said, "Playwright's Chromium is installed already") == 3 // each install of Chromium says so: {said}
+            assert said.contains("firefox=1") && said.contains("firefox can only be installed as root here (sudo playwright install firefox)") // another browser is root's: {said}
+            let took = base.must(number_after(said, "took="), "how long: $said")
+            assert took < 10 // at once, not after Playwright's lock: {took} s
+            // what it suggests (Codex on #991): `sudo playwright install chromium`
+            // fetches nothing, and a browser `sudo` installs goes where the agent's
+            // own launch looks (sudo keeps PLAYWRIGHT_BROWSERS_PATH): its dry run's
+            // place is the one the agent's Playwright resolves
+            let said = tool_said(fake, chat, c, "run: cd /tmp/pw && sudo playwright install chromium && echo \"sudo-chromium=$?\" && at=$(sudo playwright install --dry-run firefox | sed -n 's|^ *Install location: *\\(.*/firefox-[0-9]*\\)$|\\1|p') && [ -n \"$$at\" ] && mine=$(python -c 'from playwright.sync_api import sync_playwright; p = sync_playwright().start(); print(p.firefox.executable_path); p.stop()') && case \"$$mine\" in \"$$at\"/*) echo \"firefox-where-$((6 * 7))\" ;; *) echo \"sudo $$at, the agent $$mine\" ;; esac")
+            assert said.contains("sudo-chromium=0") && !said.contains("MiB") && !said.contains("downloaded to") // sudo installs no Chromium, nor its FFmpeg: {said}
+            assert !said.contains("Removing unused browser") // nor collects Hermes' tools: {said}
+            // an install location was read (empty, `"$at"/*` is `/*`, which any
+            // absolute path matches: Codex on #991)
+            assert said.contains("firefox-where-42") // a browser sudo installs is where the agent looks: {said}
+            // `uninstall`, which collects regardless, is refused in Hermes' store
+            let said = tool_said(fake, chat, c, "run: cd /tmp/pw && { sudo playwright uninstall --all; echo \"uninstall=$?\"; } && { timeout 60 playwright uninstall; echo \"mine=$?\"; }")
+            assert said.contains("uninstall=1") && said.contains("mine=1") && said.contains("would remove Hermes' own tools") // {said}
+            let store = c.exec_out(["ls", "/opt/hermes/tools"])
+            assert store.lines().any({ l => l.starts_with("ffmpeg-9") }) // Hermes' FFmpeg is kept: {store}
+            let browsers = c.exec_out(["sh", "-c", "ls /opt/hermes/tools | grep chromium"])
+            assert browsers.lines().len() == 2 // Playwright's two names for the system Chromium, no Chrome for Testing; none downloaded: {browsers}
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// The number after the first `name` in `text`.
+priv fn number_after(text: str, name: str) -> Option<u64> {
+    let (_, rest) = base.split_once(text, name)?
+    let digits = ""
+    for c in seq.chars(rest) {
+        if c < '0' || c > '9' {
+            break
+        }
+        std.text.push_char(mut digits, c)
+    }
+    nums.read_u64(digits)
+}
+
+/// Goal: a deck builds in an agent's own terminal on the Hermes image as
+/// the slides skill says (templates/skills/skills/creative/slides-finite),
+/// with the environment Hermes gives that terminal (its `HOME` and its
+/// `TMPDIR`, both its work under `/data/work`), and its build is the one the
+/// e2e serves. Method: juniper's terminal (the scripted model's `run:`), in
+/// a deck folder in its work whose `site/` is the e2e's prebuilt starter
+/// deck (crates/e2e/fixtures/slides-site): `node scripts/build.mjs --check`
+/// installs the locked toolchain (`npm ci`, through the image's npm and its
+/// 14-day release cooldown) where the skill says it is kept,
+/// `~/.local/share/open-slide/<lock hash>` (Paul: kept on purpose, so the
+/// next build needs no install), links it, builds the deck aside, and finds
+/// `site/` that build byte for byte; npm's download cache is gone, and
+/// nothing of the install is in `TMPDIR`; then a build, of another deck in
+/// the work, installs nothing and writes its page. Invalid: a fixture its
+/// inputs no longer make, a toolchain in `TMPDIR` or not where the skill
+/// says, a cache left behind, a lock the cooldown refuses, a second
+/// install. It needs npm's registry, so it runs by name only, never in the
+/// queue's Docker lane: skipped without `FRAGMENT_DOCKER_SLIDES=1`.
+@tag("docker")
+test "a slides deck builds in an agents terminal" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        if os.env("FRAGMENT_DOCKER_SLIDES").is_none() {
+            os.warn("skip: FRAGMENT_DOCKER_SLIDES=1 installs open-slide from npm's registry")
+            return
+        }
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let chat = fake.chat("slides", ["juniper"])
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [])
+            within(fake, chat, c, 180_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+            // two decks in its work, as `fragment new` puts them there, the first's
+            // site the e2e's prebuilt deck
+            let its = "/data/work/juniper--k3x9"
+            for (from, to) in [("templates/slides", "/tmp/deck-src"), ("crates/e2e/fixtures/slides-site", "/tmp/site-src")] {
+                let cp = dockered(["cp", "${paths.join(repo_dir(), from)}/.", "${c.id}:$to"])
+                assert cp.status.success() // docker cp {from}: {}
+            }
+            let setup = "cp -r /tmp/deck-src $its/deck && rm -rf $its/deck/site && cp -r /tmp/site-src $its/deck/site && cp -r /tmp/deck-src $its/second && chown -R hermes $its/deck $its/second"
+            let (code, out) = c.exec_code(["sh", "-c", setup.clone()])
+            assert code == 0 // the decks in its work: {out}
+            let checked = tool_said(fake, chat, c, "run: echo tmpdir=$$TMPDIR home=$$HOME; cd $its/deck && node scripts/build.mjs --check > check.log 2>&1; echo exit=$?")
+            let log = c.exec_out(["cat", "$its/deck/check.log"])
+            let tmpdir = said(checked, "tmpdir")
+            let home = said(checked, "home")
+            assert leads_to(c, tmpdir) == "$its/tmp" && leads_to(c, home) == "$its/home" // the terminal's own TMPDIR and HOME, as Hermes gives them: {checked}
+            assert said(checked, "exit") == "0" && log.contains("byte for byte") // the e2e's prebuilt deck is the template's build, made again in the terminal: {checked} {log}
+            assert log.contains("installing open-slide") // the first build installs: {log}
+            let kept = "$its/home/.local/share/open-slide"
+            let link = leads_to(c, "$its/deck/node_modules")
+            assert link.starts_with("$kept/") && link.ends_with("/node_modules") // the toolchain is kept where the skill says, {kept}: {link}
+            assert base.words(c.exec_out(["ls", "-A", kept.clone()])).len() == 1 // one version kept, no staging left
+            let caches = c.exec_out(["sh", "-c", "find $kept $its/tmp -name .npm-cache -o -name _cacache | head"])
+            assert base.trimmed(caches).is_empty() // npm's download cache is gone: {caches}
+            let in_tmp = nums.read_u64(base.trimmed(c.exec_out(["sh", "-c", "du -sm $its/tmp | cut -f1"]))) ?? 1_000_000_000
+            assert in_tmp < 10 // nothing of the install is in TMPDIR: {in_tmp} MB
+            let kept_mb = c.exec_out(["sh", "-c", "du -sm $kept | cut -f1"])
+            let built = tool_said(fake, chat, c, "run: cd $its/second && node scripts/build.mjs > build.log 2>&1; echo exit=$?")
+            let log = c.exec_out(["cat", "$its/second/build.log"])
+            let page = c.exec_out(["cat", "$its/second/site/index.html"])
+            assert said(built, "exit") == "0" && !log.contains("installing") && page.contains("/slides-live.js") // another deck builds with the kept toolchain, installing nothing: {built} {log}
+            os.warn("slides: kept toolchain ${base.trimmed(kept_mb)} MB, TMPDIR $in_tmp MB")
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Where the path `p` leads in `c`, once it is there.
+priv fn leads_to(c: Container, p: str) -> str needs { bridge.All } {
+    base.trimmed(c.exec_out(["realpath", "-e", p.clone()]))
+}

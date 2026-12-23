@@ -1,0 +1,449 @@
+/// `shape.Serde` beside serde: texts and what serde_json 1.0.157 and serde
+/// 1.0.229 do with the same types in Rust, `ok` and the value written again
+/// or `no` and why. The rows are of base/tools/serde (own.py makes texts,
+/// whole and broken, rows.py takes the shortest of each kind of answer);
+/// differ.py there runs both programs on as many as one likes.
+namespace shape.serde
+
+
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+struct Leaf { a_b: i64, b: Option<str>, @shape.Serde(rename: "type") kind: bool }
+
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "kebab-case")
+enum Colour { Red, DeepBlue, @shape.Serde(rename: "g") Green }
+impl std.Default for Colour { fn default() -> Colour { .DeepBlue } }
+
+@derive(Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+struct Tree {
+    name: str, leaves: Vec<Leaf>,
+    @shape.Serde(default: true, omit_empty: true) one: Option<Leaf>,
+    @shape.Serde(default: true, omit_empty: true) live: bool,
+    @shape.Serde(default: true) n: u8,
+    @shape.Serde(yes: true, omit_empty: true) dock: bool,
+    colour: Colour,
+    @shape.Serde(given: true, omit_empty: true) was: Option<Option<u32>>,
+}
+
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "snake_case")
+enum Held { Nothing, One(u32), ManyOf { x_y: str, @shape.Serde(default: true) z: Vec<u8> }, Deep(Leaf) }
+
+@derive(Eq, shape.Serde)
+@shape.Serde(tag: "kind", rename_all: "snake_case")
+enum Step { Start, GoOn { at: u32, @shape.Serde(default: true, omit_empty: true) why: Option<str> }, Whole(Leaf) }
+
+@derive(Eq, shape.Serde)
+@shape.Serde(tag: "op", deny_unknown_fields: true, rename_all: "camelCase", rename_all_fields: "camelCase")
+enum Shut { DoIt { the_id: u64, held: Held, step: Option<Step> }, Stop }
+
+@derive(Eq, shape.Serde)
+@shape.Serde(transparent: true)
+struct Id { it: str }
+
+@derive(Eq, shape.Serde)
+struct Outer { id: Id, @shape.Serde(flatten: true) step: Step, last: u16 }
+
+@derive(shape.Serde)
+struct Loose { id: u32, @shape.Serde(flatten: true) rest: sorted.Map<str, std.json.Value> }
+
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+enum On { Cron(str), Files(Vec<str>), Woke(bool) }
+
+@derive(Eq, shape.Serde)
+struct Trigger { @shape.Serde(flatten: true) on: On, run: str, @shape.Serde(default: true, omit_empty: true) kinds: Vec<Colour> }
+
+@derive(shape.Serde)
+struct Many {
+    big: u64, small: i32, short: u16, far: f64,
+    @shape.Serde(default: true, omit_empty: true) colour: Colour,
+    by: sorted.Map<str, Step>, set: sorted.Set<str>, any: std.json.Value,
+    @shape.Serde(default: true, omit_empty: true) maybe: Option<std.json.Value>,
+    @shape.Serde(given: true, omit_empty: true) kept: Option<std.json.Value>,
+    @shape.Serde(needed: true) needed: Option<bool>,
+    @shape.Serde(raw: true) raw: str,
+    list: Vec<Option<Shut>>,
+    @shape.Serde(default: true, omit_empty: true) map: sorted.Map<str, Vec<i64>>,
+    @shape.Serde(default: true, omit_empty: true) text: str,
+    @shape.Serde(default: true, omit_empty: true) zero: u64,
+}
+
+@derive(Eq, shape.Serde)
+@shape.Serde(tag: "kind", content: "args", rename_all: "snake_case")
+enum Paired { Keep, Set(str), Maybe(Option<u32>), Open { a: u8, @shape.Serde(default: true) b: bool }, Whole(Leaf) }
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "snake_case")
+enum Sort { One, Three, @shape.Serde(other: true) Other }
+@derive(Eq, shape.Serde)
+@shape.Serde(tag: "t")
+enum Sorted { A { x: u8 }, @shape.Serde(other: true) Rest }
+@derive(Eq, shape.Serde)
+struct Mixed { p: Paired, s: Option<Sort>, @shape.Serde(flatten: true) z: Sorted, @shape.Serde(skip: true) n: u8, q: Vec<Paired>, pair: (i64, bool), @shape.Serde(or: "Green") or: Colour, two: Two, @shape.Serde(unsaid: true, default: true) un: Option<u8> }
+@derive(Eq, shape.Serde)
+@shape.Serde(list: true)
+struct Two { v0: str, v1: u8 }
+/// Read from a text (`s`), its bytes (`b`) or a `Value` (`v`).
+fn both<T: shape.Serde>(how: str, text: str) -> str {
+    try {
+        let x = match how {
+            "s" => shape.decode<T>(text)?,
+            "b" => shape.decode_bytes<T>(std.bytes.of_str(text))?,
+            _ => shape.read<T>(js.parse(text)?)?,
+        }
+        "ok ${shape.text(x)}"
+    } catch { e => "no ${js.says(e)}" }
+}
+
+test "Colour, as serde reads it" {
+    for (how, text, says) in [
+        ("b", "\"g\"", "ok \"g\""),
+        ("b", "\"", "no EOF while parsing a string at line 1 column 1"),
+        ("b", "", "no EOF while parsing a value at line 1 column 0"),
+        ("b", "{", "no EOF while parsing an object at line 1 column 1"),
+        ("s", "7", "no expected value at line 1 column 1"),
+        ("s", "\"\\x\"", "no invalid escape at line 1 column 3"),
+        ("s", "{\\", "no key must be a string at line 1 column 2"),
+        ("b", "\"\\ud800\"", "no unexpected end of hex escape at line 1 column 8"),
+        ("b", "\"\"", "no unknown variant ``, expected one of `red`, `deep-blue`, `g` at line 1 column 2"),
+        ("v", "\"g\"", "ok \"g\""),
+        ("v", "true", "no invalid type: boolean `true`, expected string or map"),
+        ("v", "-0", "no invalid type: floating point `-0.0`, expected string or map"),
+        ("v", "0", "no invalid type: integer `0`, expected string or map"),
+        ("v", "null", "no invalid type: null, expected string or map"),
+        ("v", "[]", "no invalid type: sequence, expected string or map"),
+        ("v", "{}", "no invalid value: map, expected map with a single key"),
+    ] {
+        assert both<Colour>(how, text) == says
+    }
+}
+
+test "Held, as serde reads it" {
+    for (how, text, says) in [
+        ("b", "\"nothing\"", "ok \"nothing\""),
+        ("s", "\"\\ot", "no invalid escape at line 1 column 3"),
+        ("b", "{\"many_of\":{\"x_y\":\"0\",\"z\":0.1}}", "no invalid type: floating point `0.1`, expected a sequence at line 1 column 29"),
+        ("b", "{\"deep\":5}", "no invalid type: integer `5`, expected struct Leaf at line 1 column 9"),
+        ("s", "{\"many_of\":{\"x_y\":\"0\",\"z\":null}}", "no invalid type: null, expected a sequence at line 1 column 30"),
+        ("s", "{\"nothing\":[", "no invalid type: sequence, expected unit at line 1 column 11"),
+        ("s", "{\"nothing\":\"\\\"q\\\\\",\"not", "no invalid type: string \"\\\"q\\\\\", expected unit at line 1 column 18"),
+        ("s", "{\"many_of\":{\"one\":\"sent\",}}", "no trailing comma at line 1 column 26"),
+        ("b", "{\"one\":5}", "ok {\"one\":5}"),
+        ("v", "{\"deep\":{\"aB\":9,\"type\":-0.0}}", "no invalid type: floating point `-0.0`, expected a boolean"),
+        ("v", "{\"many_of\":{\"x_y\":\"0\",\"z\":7}}", "no invalid type: integer `7`, expected a sequence"),
+        ("v", "{\"nothing\":{}}", "no invalid type: map, expected unit"),
+        ("v", "{\"many_of\":{\"x_y\":[]}}", "no invalid type: sequence, expected a string"),
+        ("v", "{\"deep\":{\"aB\":9223372036854775808,\"type\":true}}", "no invalid value: integer `9223372036854775808`, expected i64"),
+        ("v", "{\"one\":1}", "ok {\"one\":1}"),
+    ] {
+        assert both<Held>(how, text) == says
+    }
+}
+
+test "Leaf, as serde reads it" {
+    for (how, text, says) in [
+        ("b", "[", "no EOF while parsing a list at line 1 column 1"),
+        ("b", "[7\\u,", "no expected `,` or `]` at line 1 column 3"),
+        ("b", "[9,true]", "no invalid type: boolean `true`, expected a string at line 1 column 7"),
+        ("s", "[1.5", "no invalid type: floating point `1.5`, expected i64 at line 1 column 4"),
+        ("s", "{\"type\":{}}", "no invalid type: map, expected a boolean at line 1 column 8"),
+        ("b", "null", "no invalid type: null, expected struct Leaf at line 1 column 4"),
+        ("s", "\"\"", "no invalid type: string \"\", expected struct Leaf at line 1 column 2"),
+        ("b", "{a", "no key must be a string at line 1 column 2"),
+        ("b", "  \"se\\ud83dnt\"-", "no unexpected end of hex escape at line 1 column 12"),
+        ("s", "{   \"aB\"\t:\r\n -5,\n\"b\":\t\"2026-]01-01\"\n ,\n\"type\"\r\n :false}", "ok {\"aB\":-5,\"b\":\"2026-]01-01\",\"type\":false}"),
+        ("v", "[true,9,true]", "no invalid type: boolean `true`, expected i64"),
+        ("v", "-0", "no invalid type: floating point `-0.0`, expected struct Leaf"),
+        ("v", "[0,{\"\":1.5}]", "no invalid type: map, expected a string"),
+        ("v", "{\"aB\":0,\"type\":[]}", "no invalid type: sequence, expected a boolean"),
+        ("v", "\"\"", "no invalid type: string \"\", expected struct Leaf"),
+        ("v", "[0,\"\\\"q\\\\\",true]", "ok {\"aB\":0,\"b\":\"\\\"q\\\\\",\"type\":true}"),
+    ] {
+        assert both<Leaf>(how, text) == says
+    }
+}
+
+test "Loose, as serde reads it" {
+    for (how, text, says) in [
+        ("s", "{\"\\\"q\\\\\":[", "no EOF while parsing a list at line 1 column 10"),
+        ("b", "true", "no invalid type: boolean `true`, expected struct Loose at line 1 column 4"),
+        ("b", "\"\"", "no invalid type: string \"\", expected struct Loose at line 1 column 2"),
+        ("b", "\"\\ud800\"", "no unexpected end of hex escape at line 1 column 8"),
+        ("b", "{\"id\":6,\"op\":[65536,\"x\"]}", "ok {\"id\":6,\"op\":[65536,\"x\"]}"),
+        ("b", "{\"id\":6,\"é\":1,\"é\":[18446744073709551615,[{},-2147483649,false]]}", "ok {\"id\":6,\"é\":[18446744073709551615,[{},-2147483649,false]]}"),
+        ("s", "{\"id\":6,\"zz\":[[4294967296,{}],7]}", "ok {\"id\":6,\"zz\":[[4294967296,{}],7]}"),
+        ("b", "{\"id\":6,\"name\":[{\"a/b\":1e-7}]}", "ok {\"id\":6,\"name\":[{\"a/b\":1e-7}]}"),
+        ("s", "{\"id\":6,\"typ,e\":0.1,\"type\":0.1}", "ok {\"id\":6,\"typ,e\":0.1,\"type\":0.1}"),
+        ("v", "{\"id\":true}", "no invalid type: boolean `true`, expected u32"),
+        ("v", "{\"id\":\"\"}", "no invalid type: string \"\", expected u32"),
+        ("v", "{\"id\":6,\"name\":[{\"sent\":[{}]},{\"2026-01-01\":[],\"zz\":{\"é\":1e-7}}],\"kind\":[-0.0,7,\"red\"]}", "ok {\"id\":6,\"kind\":[-0.0,7,\"red\"],\"name\":[{\"sent\":[{}]},{\"2026-01-01\":[],\"zz\":{\"é\":1e-7}}]}"),
+        ("v", "{\"id\":6,\"\":[-1,{\"a\":-9223372036854775809,\"\":[],\"name\":{}}]}", "ok {\"id\":6,\"\":[-1,{\"\":[],\"a\":-9.223372036854776e+18,\"name\":{}}]}"),
+        ("v", "{\"id\":6,\"\":[]}", "ok {\"id\":6,\"\":[]}"),
+        ("v", "{\"id\":6,\"ty[pe\":2147483648}", "ok {\"id\":6,\"ty[pe\":2147483648}"),
+    ] {
+        assert both<Loose>(how, text) == says
+    }
+}
+
+test "Many, as serde reads it" {
+    for (how, text, says) in [
+        ("s", "[\n\r", "no EOF while parsing a list at line 2 column 1"),
+        ("b", "{", "no EOF while parsing an object at line 1 column 1"),
+        ("b", "n}}", "no expected ident at line 1 column 2"),
+        ("b", "[]", "no invalid length 0, expected struct Many with 16 elements at line 1 column 2"),
+        ("s", "[0,1.5]", "no invalid type: floating point `1.5`, expected i32 at line 1 column 6"),
+        ("s", "{\"big\":5,\"small\":-5,\"short\":9,\"far\":1e-9,\"by\":{},\"set\":[255", "no invalid type: integer `255`, expected a string at line 1 column 59"),
+        ("s", "{\"big\":5,\"map\":{\"sent\":{},\"x\\ny\":{\"id\":[],\"type\":{\"\\ud83d\\ude0", "no invalid type: map, expected a sequence at line 1 column 23"),
+        ("b", "[{}", "no invalid type: map, expected u64 at line 1 column 1"),
+        ("b", "{\"big\":5,\"small\":-5,\"short\":null,\"far\":1e300,", "no invalid type: null, expected u16 at line 1 column 32"),
+        ("b", "{\"big\":5,\"small\":[],\"short\":9,\"far\":1e-9,\"by\":{},\"set\":[\"", "no invalid type: sequence, expected i32 at line 1 column 17"),
+        ("b", "{  \r\n \"big\"\n:\n5, \"small\":  \"\"\r\n , \"short\" :\t9,\n\"far\":  2\t,\"by\"  :\t{ ", "no invalid type: string \"\", expected i32 at line 4 column 15"),
+        ("s", "[4294967296,2147483648,65535]", "no invalid value: integer `2147483648`, expected i32 at line 1 column 22"),
+        ("s", "{}", "no missing field `big` at line 1 column 2"),
+        ("s", "\t[\r\n \n5  ,\n-5,  9  ,0.30000000000000004,\n{\t\"\\\"q\\\\\"\t:\r\n {\"kind", "no unknown variant `\"q\\`, expected one of `red`, `deep-blue`, `g` at line 5 column 9"),
+        ("v", "1e3", "no invalid type: floating point `1000.0`, expected struct Many"),
+        ("v", "[{},{}]", "no invalid type: map, expected u64"),
+    ] {
+        assert both<Many>(how, text) == says
+    }
+}
+
+test "Mixed, as serde reads it" {
+    for (how, text, says) in [
+        ("b", "{\n\n\"p\"\r\n :  [  ", "no EOF while parsing a list at line 4 column 7"),
+        ("b", "{\"\\up\":{\"kind\":\"keep\",\"args\":null},\"s\":\"else", "no invalid escape at line 1 column 8"),
+        ("s", "{\"p\":{\"kind\":\"open\",\"args\":{\"a\":false,\"b\":tr", "no invalid type: boolean `false`, expected u8 at line 1 column 37"),
+        ("s", "{\"p\":{\"args\":1.0,\"kind\":\"whole\"},\"t\":\"B\",\"q\":[{\"kind\"e\"open\",\"args\":{\"a\":7}},{\"kind\"", "no invalid type: floating point `1.0`, expected struct Leaf at line 1 column 32"),
+        ("s", "{\"p\":{\"kind\":\"maybe\"},\"s\":\"one\",\"t\":\"A\",\"x\":3,\"q\":[],\"pair\":-1,\"", "no invalid type: integer `-1`, expected a tuple of size 2 at line 1 column 62"),
+        ("b", "{\"p\":{\"kind\":\"set\",\"args\":{}},\"s\"e", "no invalid type: map, expected a string at line 1 column 26"),
+        ("b", "{\"p\":{\"kind\":\"keep\"},\"s\":\"else\",\"t\":\"B\",\"q\":[],\"pair\":null,\"or\":\"red\",\"two\":[\"sent\",1]}", "no invalid type: null, expected a tuple of size 2 at line 1 column 58"),
+        ("b", "{\"p\":{\"kind\":\"set\",\"args\":[-1e400,{\"n", "no invalid type: sequence, expected a string at line 1 column 26"),
+        ("b", "\"\"  ", "no invalid type: string \"\", expected struct Mixed at line 1 column 2"),
+        ("b", "-1e400", "no number out of range at line 1 column 6"),
+        ("v", "\r\n {\r\n \"s\" :  false}\n", "no invalid type: boolean `false`, expected string or map"),
+        ("v", "{\"p\":{\"kind\":\"keep\"},\"t\":1e3,\"q\":[],\"pair\":[5,true],\"two\":[\"😀\",1]}", "no invalid type: floating point `1000.0`, expected variant identifier"),
+        ("v", "{\"p\":{\"kind\":\"maybe\",\"args\":4},\"t\":\"Rest\",\"q\":[],\"pair\":[5,{}],\"two\":null}", "no invalid type: map, expected a boolean"),
+        ("v", "{\"p\":{\"kind\":\"maybe\"},\"s\":\"one\",\"t\":\"Rest\",\"q\":[],\"pair\":[[[],1e-7],true],\"two\":[\"é\",1]}", "no invalid type: sequence, expected i64"),
+    ] {
+        assert both<Mixed>(how, text) == says
+    }
+}
+
+test "Outer, as serde reads it" {
+    for (how, text, says) in [
+        ("b", "{\"2026-01-01\":{\"type\":[", "no EOF while parsing a list at line 1 column 23"),
+        ("b", "nan", "no expected ident at line 1 column 2"),
+        ("b", "{\"id\":\"\",\"kind\":\"whole\",\"aB\":-5,\"type\":1e-7,\"last\":6}", "no invalid type: floating point `1e-7`, expected a boolean at line 1 column 53"),
+        ("b", "{\"id\":6\n", "no invalid type: integer `6`, expected a string at line 1 column 7"),
+        ("s", "{\"id\":\"a\",\"kind\":{},\"last\":6}", "no invalid type: map, expected variant identifier at line 1 column 29"),
+        ("b", "{\"id\":\"0\",\"kind\":\"whole\",\"aB\":9,\"type\":[],\"last\":6}", "no invalid type: sequence, expected a boolean at line 1 column 51"),
+        ("b", "{\"id\":\"sent\",\"kind\":\"whole\",\"aB\":\"\\u00e9\",\"type\":false,\"last\":6}n", "no invalid type: string \"é\", expected i64 at line 1 column 64"),
+        ("b", "{\"id\":\"\",\"kind\":\"start\",\"last\":-1", "no invalid value: integer `-1`, expected u16 at line 1 column 33"),
+        ("b", "{\"id\":\"😀\",}\"kind\":[1e3,[]],\"aB\":0", "no trailing comma at line 1 column 14"),
+        ("s", "{\"id\":\"nu{ll\",\"kind\":\"go_on\",\"at\":2147483648,\"last\":6}", "ok {\"id\":\"nu{ll\",\"kind\":\"go_on\",\"at\":2147483648,\"last\":6}"),
+        ("v", "{\"id\":\"0\",\"kind\":\"whole\",\"aB\":1.5,\"type\":true,\"last\":6}", "no invalid type: floating point `1.5`, expected i64"),
+        ("v", "{\"id\":\"a/b\",\"kind\":-1,\"last\":6}", "no invalid type: integer `-1`, expected variant identifier"),
+        ("v", "{\"id\":null,\"knd\":{},\"last\":6}", "no invalid type: null, expected a string"),
+        ("v", "{\"id\":\"a/b\",\"kind\":\"whole\",\"aB\":[],\"type\":null,\"last\":6}", "no invalid type: sequence, expected i64"),
+        ("v", "{\"id\":\"0\",\"kind\":\"whole\",\"aB\":18446744073709551615,\"type\":false,\"last\":6}", "no invalid value: integer `18446744073709551615`, expected i64"),
+    ] {
+        assert both<Outer>(how, text) == says
+    }
+}
+
+test "Paired, as serde reads it" {
+    for (how, text, says) in [
+        ("b", "[", "no EOF while parsing a list at line 1 column 1"),
+        ("s", "n0", "no expected ident at line 1 column 2"),
+        ("b", "{\"args\":{\"aB\":false,\"type\":false},\"kind\":\"whole\"}", "no invalid type: boolean `false`, expected i64 at line 1 column 49"),
+        ("s", "{\"args\":1.5,\"kind\":\"whole\"}", "no invalid type: floating point `1.5`, expected struct Leaf at line 1 column 27"),
+        ("s", "{\"kind\":\"set\",\"args\":{\"t", "no invalid type: map, expected a string at line 1 column 21"),
+        ("b", "{\"args\":null,\"kind\":\"whole\"}", "no invalid type: null, expected struct Leaf at line 1 column 28"),
+        ("s", "\"\"", "no invalid type: string \"\", expected adjacently tagged enum Paired at line 1 column 2"),
+        ("s", "{\n\"kind\":\r\n \"set\"\n,\r\n \"args\"  :\t\"ud83d\\ude00\"\r\n ,\"args\"  :\r\n -9223372036854775809}\t", "no lone leading surrogate in hex escape at line 5 column 23"),
+        ("b", "{\"kind\":\"set\",\"args\":\"a/b]\"}", "ok {\"kind\":\"set\",\"args\":\"a/b]\"}"),
+        ("v", "{\"kind\":\"set\",\"args\":true}", "no invalid type: boolean `true`, expected a string"),
+        ("v", "{\"kind\":\"set\",\"args\":1.5}", "no invalid type: floating point `1.5`, expected a string"),
+        ("v", "{\"kind\":\"set\",\"args\":7}", "no invalid type: integer `7`, expected a string"),
+        ("v", "{\"kind\":\"open\",\"args\":{\"a\":{}}}", "no invalid type: map, expected u8"),
+        ("v", "{\"kind\":\"open\",\"args\":{\"a\":null}}", "no invalid type: null, expected u8"),
+        ("v", "\",\"", "no invalid type: string \",\", expected adjacently tagged enum Paired"),
+        ("v", "[\"set\",\"0\"]", "ok {\"kind\":\"set\",\"args\":\"0\"}"),
+    ] {
+        assert both<Paired>(how, text) == says
+    }
+}
+
+test "Shut, as serde reads it" {
+    for (how, text, says) in [
+        ("b", "[", "no EOF while parsing a list at line 1 column 1"),
+        ("b", "{\"op\":\"doIt\",\"theId\":8,\"held\":{\"deep\":[]}}", "no invalid length 0, expected struct Leaf with 3 elements"),
+        ("s", "[true]", "no invalid type: boolean `true`, expected variant identifier at line 1 column 5"),
+        ("b", "[\"doIt\",1e3,2147483648]", "no invalid type: floating point `1000.0`, expected u64"),
+        ("b", "{\"op\":\"doIt\",\"theId\":8,\"held\":{\"many_of\":65536}}:", "no invalid type: integer `65536`, expected struct variant"),
+        ("b", "{\"op\":\"doIt\",\"theId\":2147483648,\"held\":{\"deep\":[null,{},\"a\"]}}", "no invalid type: null, expected i64"),
+        ("s", "[\"doIt\",8,[1e3]]\\ud83d", "no invalid type: sequence, expected string or map"),
+        ("s", "\"\\\"q\\\\\"", "no invalid type: string \"\\\"q\\\\\", expected internally tagged enum Shut at line 1 column 7"),
+        ("b", "{\"op\":\"doIt\",\"éheId\":7}", "no unknown field `éheId`, expected one of `theId`, `held`, `step`"),
+        ("v", "{\"op\":\"doIt\",\"theId\":8,\"held\":false}", "no invalid type: boolean `false`, expected string or map"),
+        ("v", "[-0]", "no invalid type: floating point `-0.0`, expected variant identifier"),
+        ("v", "{\"op\":\"doIt\",\"theId\":8,\"held\":{\"deep\":{\"aB\":-5,\"type\":{}}},\"step\":{\"kind\":\"start\"}}", "no invalid type: map, expected a boolean"),
+        ("v", "{\"op\":\"doIt\",\"theId\":8,\"held\":{\"many_of\":null}}", "no invalid type: null, expected struct variant"),
+        ("v", "{\"op\":\"doIt\",\"theId\":8,\"held\":{\"deep\":{\"aB\":\"a\",\"type\":true}}}", "no invalid type: string \"a\", expected i64"),
+        ("v", "[]", "no missing field `op`"),
+    ] {
+        assert both<Shut>(how, text) == says
+    }
+}
+
+test "Sort, as serde reads it" {
+    for (how, text, says) in [
+        ("b", "\"\"", "ok \"other\""),
+        ("b", "", "no EOF while parsing a value at line 1 column 0"),
+        ("s", "{\"\",\"", "no expected `:` at line 1 column 4"),
+        ("b", "1", "no expected value at line 1 column 1"),
+        ("b", "{\"\":false", "no invalid type: boolean `false`, expected unit at line 1 column 9"),
+        ("b", "{\"0\":0", "no invalid type: integer `0`, expected unit at line 1 column 6"),
+        ("b", "{\"\":[]}", "no invalid type: sequence, expected unit at line 1 column 4"),
+        ("b", "{\".u00e9\":\"\\\"q\\\\\"}", "no invalid type: string \"\\\"q\\\\\", expected unit at line 1 column 17"),
+        ("s", "{\"0\":-1e400}", "no number out of range at line 1 column 11"),
+        ("b", "\"\\ud800\"", "no unexpected end of hex escape at line 1 column 8"),
+        ("v", "true", "no invalid type: boolean `true`, expected string or map"),
+        ("v", "-0", "no invalid type: floating point `-0.0`, expected string or map"),
+        ("v", "7", "no invalid type: integer `7`, expected string or map"),
+        ("v", "{\"op\":{}}", "no invalid type: map, expected unit"),
+        ("v", "[]", "no invalid type: sequence, expected string or map"),
+        ("v", "{\"x\\ny\":\"a\\/b\"}", "no invalid type: string \"a/b\", expected unit"),
+    ] {
+        assert both<Sort>(how, text) == says
+    }
+}
+
+test "Step, as serde reads it" {
+    for (how, text, says) in [
+        ("b", "[", "no EOF while parsing a list at line 1 column 1"),
+        ("b", "t{", "no expected ident at line 1 column 2"),
+        ("b", "{\"kind\":\"go_on\",\"at\":true}", "no invalid type: boolean `true`, expected u32"),
+        ("s", "[1e3]", "no invalid type: floating point `1000.0`, expected variant identifier at line 1 column 4"),
+        ("b", "[\"whole\",{},false]", "no invalid type: map, expected i64"),
+        ("b", "[null,", "no invalid type: null, expected variant identifier at line 1 column 5"),
+        ("b", "[\"whole\",\"\",0,false]", "no invalid type: string \"\", expected i64"),
+        ("b", "{\"kind\":\"go_on\",\"at\":-1}", "no invalid value: integer `-1`, expected u32"),
+        ("b", "[\"st]t\"]", "no unknown variant `st]t`, expected one of `start`, `go_on`, `whole` at line 1 column 7"),
+        ("v", "[\"whole\",-5,true]", "no invalid type: boolean `true`, expected a string"),
+        ("v", "[\"whole\",1.0,null,false]", "no invalid type: floating point `1.0`, expected i64"),
+        ("v", "[-1]", "no invalid type: integer `-1`, expected variant identifier"),
+        ("v", "{\"kind\":\"whole\",\"aB\":null,\"type\":true}", "no invalid type: null, expected i64"),
+        ("v", "{\"kind\":\"go_on\",\"at\":[]}", "no invalid type: sequence, expected u32"),
+        ("v", "{\"kind\"\n:\t\"go_on\",\"at\"\n:-1} ", "no invalid value: integer `-1`, expected u32"),
+    ] {
+        assert both<Step>(how, text) == says
+    }
+}
+
+test "Tree, as serde reads it" {
+    for (how, text, says) in [
+        ("s", "[", "no EOF while parsing a list at line 1 column 1"),
+        ("b", "e3", "no expected value at line 1 column 1"),
+        ("s", "true", "no invalid type: boolean `true`, expected struct Tree at line 1 column 4"),
+        ("s", "{\"name\":\"sent\",\"leaves\":[],\"n\":-0.0}", "no invalid type: floating point `-0.0`, expected u8 at line 1 column 35"),
+        ("b", "\n[\r{ ] ,", "no invalid type: map, expected a string at line 2 column 2"),
+        ("b", "null", "no invalid type: null, expected struct Tree at line 1 column 4"),
+        ("s", "{\"name\":\"\u{2028}\",\"leaves\":[],\"one\":[\"\\ud83d\\ude00\"],\"colour\":\"deep- lue\"}", "no invalid type: string \"😀\", expected i64 at line 1 column 47"),
+        ("b", "{}", "no missing field `name` at line 1 column 2"),
+        ("s", "{\"name\":\"\",\"leaves\":[],\"colour\":\"g\"}", "ok {\"name\":\"\",\"leaves\":[],\"n\":0,\"colour\":\"g\"}"),
+        ("v", "\n[\t\"0\"\t,[\n]\t,true,\"g\" ]  ", "no invalid type: boolean `true`, expected struct Leaf"),
+        ("v", "-0", "no invalid type: floating point `-0.0`, expected struct Tree"),
+        ("v", "{\"name\":\"é\",\"leaves\":{},\"n\":4,\"colour\":\"g\",\"was\":null}", "no invalid type: map, expected a sequence"),
+        ("v", "{\"name\":\"null\",\"leaves\":[],\"dock\":[1E+2],\"colour\":\"g\"}", "no invalid type: sequence, expected a boolean"),
+        ("v", "{\"name\":9223372036854775807,\"leaves\":[\"0\"],\"dock\":true,\"colour\":\"red\"}", "no invalid type: string \"0\", expected struct Leaf"),
+        ("v", "{\t\"name\"\r\n :\n\"\"\t,\n\"leaves\":[\r\n ] ,\r\n \"colour\":\"r ed\"  }\t", "no unknown variant `r ed`, expected one of `red`, `deep-blue`, `g`"),
+    ] {
+        assert both<Tree>(how, text) == says
+    }
+}
+
+test "Trigger, as serde reads it" {
+    for (how, text, says) in [
+        ("b", "{\"cron\":[", "no EOF while parsing a list at line 1 column 9"),
+        ("b", "e", "no expected value at line 1 column 1"),
+        ("s", "-0", "no invalid type: floating point `-0.0`, expected struct Trigger at line 1 column 2"),
+        ("b", "{\"woke\":null,\"run\":\"a\"}", "no invalid type: null, expected a boolean at line 1 column 23"),
+        ("b", "{\"kinds\":\"0\"}", "no invalid type: string \"0\", expected a sequence at line 1 column 12"),
+        ("b", "1e400", "no number out of range at line 1 column 5"),
+        ("s", "{\r\n \n\"cron\":\t\"s:ent\" ,\"run\"\n:\r\n \"a/b\"\r\n ,\"cron\"  :\"sent\"\r\n }  ", "ok {\"cron\":\"s:ent\",\"run\":\"a/b\"}"),
+        ("b", "{\"woke\":true,\"run\":\"2026-01-}01\",\"kinds\":[\"g\"]}", "ok {\"woke\":true,\"run\":\"2026-01-}01\",\"kinds\":[\"g\"]}"),
+        ("s", "{\"files\":[\"a\",\"a\"],\"run\":\"a\"}", "ok {\"files\":[\"a\",\"a\"],\"run\":\"a\"}"),
+        ("v", "true", "no invalid type: boolean `true`, expected struct Trigger"),
+        ("v", "{\"run\":7}", "no invalid type: integer `7`, expected a string"),
+        ("v", "{\"cron\":\"\",\"run\":null}", "no invalid type: null, expected a string"),
+        ("v", "{\"kinds\":\"\"}", "no invalid type: string \"\", expected a sequence"),
+        ("v", "{\"cron\":\"é\",\"run\":\"0\"}", "ok {\"cron\":\"é\",\"run\":\"0\"}"),
+        ("v", "{\"woke\":true,\"run\":\"\"}", "ok {\"woke\":true,\"run\":\"\"}"),
+        ("v", "{\"run\":\"a\",\"files\":[\"\u{2028}\",\"0\"]}", "ok {\"files\":[\"\u{2028}\",\"0\"],\"run\":\"a\"}"),
+    ] {
+        assert both<Trigger>(how, text) == says
+    }
+}
+
+test "Value, as serde reads it" {
+    for (how, text, says) in [
+        ("b", "\"\\\"q\\\\\"", "ok \"\\\"q\\\\\""),
+        ("b", "[  -0.0\t,\t[-0.0,[-0 ]\n,\r\n -9223372036854775809  ] ]\r\n ", "ok [-0.0,[-0.0,[-0.0],-9.223372036854776e+18]]"),
+        ("b", "[1.5,{\"x\\ny\":{}},[{},18446744073709551615]]", "ok [1.5,{\"x\\ny\":{}},[{},18446744073709551615]]"),
+        ("b", "[\r\n [   1e3  ,\n{\t\r\n \"id\"\r\n :\t1 }]  ,\n{\t\n\"\"  :  4294967295,\"name\":false  } ,1  ]\r\n ", "ok [[1000.0,{\"id\":1}],{\"\":4294967295,\"name\":false},1]"),
+        ("b", "[[],{\"a/b\":{\"a\":1.5},\"name\":1.5,\"a/b\":{\"name\":255,\"zz\":[]}}]", "ok [[],{\"a/b\":{\"name\":255,\"zz\":[]},\"name\":1.5}]"),
+        ("b", "[{\"a\":[[],[]],\"\":{\"x\\ny\":0.1},\"\":-0.0}]", "ok [{\"\":-0.0,\"a\":[[],[]]}]"),
+        ("b", "\t[  {},\"\" ,\r\n 18446744073709551616 ]\r\n ", "ok [{},\"\",1.8446744073709552e+19]"),
+        ("s", "\n{\n\"\u{2028}\"\t:\n[\t] ,\"\\\"q\\\\\": \n {\r\n }  ,\"a/b\" :\r\n [  \t1,4294967296\r\n ]\t}\r\n ", "ok {\"\\\"q\\\\\":{},\"a/b\":[1,4294967296],\"\u{2028}\":[]}"),
+        ("s", " {\n\"\\\"q\\\\\":65536 ,\"\"\t: [0, 0]\r\n ,\r\n \"name\":\t0\n}", "ok {\"\":[0,0],\"\\\"q\\\\\":65536,\"name\":0}"),
+        ("s", "{\"null\":{\"sent\":[1.0,\"red\"]},\"sent\":-9223372036854775809}", "ok {\"null\":{\"sent\":[1.0,\"red\"]},\"sent\":-9.223372036854776e+18}"),
+        ("v", "\r\n [\t65536, [  \n1e-7\r\n , 256\n,\r\n [9007199254740993  ] ] ,\r\n -2147483649]", "ok [65536,[1e-7,256,[9007199254740993]],-2147483649]"),
+        ("v", "[[4294967295],-0.0,[{\"id\":\"a\\/b\"},9007199254740993,1E+2]]", "ok [[4294967295],-0.0,[{\"id\":\"a/b\"},9007199254740993,100.0]]"),
+        ("v", "[{\"id\":25},1]", "ok [{\"id\":25},1]"),
+        ("v", "{\"name\":[2147483648,2147483648,2147483648]}", "ok {\"name\":[2147483648,2147483648,2147483648]}"),
+        ("v", "{\"\":{},\"0\":[1.0],\"0\":[1.0]}", "ok {\"\":{},\"0\":[1.0]}"),
+    ] {
+        assert both<std.json.Value>(how, text) == says
+    }
+}
+
+test "serde_json's own key, as serde reads it" {
+    let key = "$$serde_json::private::RawValue"
+    for (how, text, says) in [
+        ("s", "{\"@\":\"[1.50,{\\\"b\\\":1,\\\"a\\\":2}]\"}", "ok [1.5,{\"a\":2,\"b\":1}]"),
+        ("s", "[{\"\\u0024serde_json::private::RawValue\":\"7\"}]", "ok [7]"),
+        ("v", "{\"@\":\"7\"}", "ok 7"),
+        ("s", "{\"!\":0,\"@\":1}", "ok {\"!\":0,\"@\":1}"),
+        ("s", "{\"@\":1}", "no invalid type: integer `1`, expected raw value at line 1 column 35"),
+        ("s", "{\"@\":\"7\",\"a\":1}", "no trailing comma at line 1 column 38"),
+        ("s", "{\"@\":\" 7\"}", "no RawValue has leading or trailing whitespace at line 1 column 38"),
+        ("s", "{\"@\":\"\"}", "no EOF while parsing a value at line 1 column 0"),
+        ("s", "{\"@\":\"{\\\"@\\\":1}\"}", "no unsupported nesting of RawValue at line 1 column 2"),
+        ("s", "{\"@\":\"1e999\"}", "no number out of range at line 1 column 5"),
+    ] {
+        assert both<std.json.Value>(how, text.replace("@", key)) == says.replace("@", key)
+    }
+    // JSON that is kept as it came
+    assert both<js.Raw>("s", "[1,\n {\"$key\":1}]") == "no unsupported nesting of RawValue at line 2 column 3"
+    assert both<js.Raw>("s", "{\"a\":1,\"$key\":1}") == "ok {\"a\":1,\"$key\":1}"
+    // what was written here is itself
+    let named = js.obj([(key, js.text("7"))])
+    assert js.of(named) == named
+    assert shape.of(named) == named
+}
+
+/// serde_json counts anew in each text; a call's stack is made for 127.
+test "a text in a text counts with it" {
+    let key = "$$serde_json::private::RawValue"
+    let (open, shut) = ("", "")
+    for _ in 0u64..64 {
+        open.push("[")
+        shut.push("]")
+    }
+    let held = "{\"$key\":\"$open$shut\"}"
+    assert both<std.json.Value>("s", held) == "ok $open$shut"
+    assert both<std.json.Value>("s", "$open$held$shut") == "no recursion limit exceeded at line 1 column 63"
+}

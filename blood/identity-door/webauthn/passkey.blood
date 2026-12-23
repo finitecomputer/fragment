@@ -1,0 +1,172 @@
+/// A passkey as the door keeps it: byte for byte the JSON the Rust door
+/// writes (`webauthn_rs::prelude::Passkey`), so either reads the other's
+/// accounts.
+namespace fragment.identity_door.webauthn
+
+pub struct Passkey {
+    priv id: Vec<u8>,
+    priv key: CoseKey,
+    priv counter: u32,
+    priv transports: Option<Vec<str>>,
+    priv user_verified: bool,
+    priv backup_eligible: bool,
+    priv backup_state: bool,
+    /// What the door asked of its user when it was made: `required`.
+    priv policy: str,
+    /// What was known of its extensions and of its maker then. Nothing reads
+    /// them again: kept as the JSON they are.
+    priv extensions: str,
+    priv attestation: str,
+    priv format: str,
+}
+
+/// The passkey's id, which no two of the door's have the same.
+pub fn Passkey.cred_id(me: Passkey) -> Vec<u8> {
+    me.id.clone()
+}
+
+/// How often it was used, as it last said; 0 for one that does not count.
+pub fn Passkey.counter(me: Passkey) -> u32 {
+    me.counter
+}
+
+/// Passkeys are the same by their id alone.
+impl Eq for Passkey {
+    fn eq(a: Self, b: Self) -> bool {
+        a.id == b.id
+    }
+}
+
+/// What a sign-in proved, and what it says of the passkey now.
+@derive(Eq)
+pub struct AuthenticationResult {
+    pub cred_id: Vec<u8>,
+    pub needs_update: bool,
+    pub user_verified: bool,
+    pub backup_eligible: bool,
+    pub backup_state: bool,
+    pub counter: u32,
+}
+
+/// Takes what a sign-in said of this passkey: whether it changed anything,
+/// or none when the sign-in was another's. A counter is only ever raised,
+/// and a passkey once eligible for backup stays so.
+pub fn Passkey.update_credential(mut me: Passkey, res: AuthenticationResult) -> Option<bool> {
+    if res.cred_id != me.id {
+        return .None
+    }
+    let changed = false
+    if res.counter > me.counter {
+        me.counter = res.counter
+        changed = true
+    }
+    if res.backup_state != me.backup_state {
+        me.backup_state = res.backup_state
+        changed = true
+    }
+    if res.backup_eligible && !me.backup_eligible {
+        me.backup_eligible = true
+        changed = true
+    }
+    .Some(changed)
+}
+
+/// Where a passkey may be reached: a name nobody knows is `unknown`.
+priv const TRANSPORTS: [str; 6] = ["usb", "nfc", "ble", "internal", "hybrid", "test"]
+
+priv fn known_transports(said: Option<Vec<str>>) -> Option<Vec<str>> {
+    match said {
+        .Some(names) => .Some(seq.map(names, { n => if seq.has(TRANSPORTS, n) { n.clone() } else { "unknown" } })),
+        .None => .None,
+    }
+}
+
+impl std.Json for Passkey {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.raw("cred", bare_credential(x))
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Passkey.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let c: KeptCredential = f.need("cred")?
+        c.passkey
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a passkey")
+    }
+}
+
+/// The JSON a passkey wraps, and a sign-in's state holds.
+priv fn bare_credential(p: Passkey) -> str {
+    let c = js.Out.new()
+    c.field("cred_id", b64_of(p.id))
+    c.field("cred", p.key)
+    c.field("counter", p.counter)
+    c.field("transports", p.transports)
+    c.field("user_verified", p.user_verified)
+    c.field("backup_eligible", p.backup_eligible)
+    c.field("backup_state", p.backup_state)
+    c.field("registration_policy", p.policy)
+    c.raw("extensions", p.extensions)
+    c.raw("attestation", p.attestation)
+    c.field("attestation_format", p.format)
+    c.text()
+}
+
+/// It, read back.
+priv struct KeptCredential { priv passkey: Passkey }
+
+impl std.Json for KeptCredential {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.write(bare_credential(x.passkey), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        KeptCredential.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = js.fields(bytes, mut at, depth)?
+        let id: B64 = f.need("cred_id")?
+        let policy: str = f.need("registration_policy")?
+        if !seq.has(["required", "preferred", "discouraged"], policy) {
+            fail js.refused(start, "unknown variant `$policy`")
+        }
+        let format: str = f.need("attestation_format")?
+        if !seq.has(FORMATS, format) {
+            fail js.refused(start, "unknown variant `$format`")
+        }
+        KeptCredential { passkey: Passkey {
+            id: id.bytes,
+            key: f.need("cred")?,
+            counter: f.need("counter")?,
+            transports: known_transports(f.need("transports")?),
+            user_verified: f.need("user_verified")?,
+            backup_eligible: f.need("backup_eligible")?,
+            backup_state: f.need("backup_state")?,
+            policy,
+            extensions: kept(mut f, "extensions", start)?,
+            attestation: kept(mut f, "attestation", start)?,
+            format,
+        } }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a credential")
+    }
+}
+
+/// The formats an attestation may be in (WebAuthn, 8), as what is kept
+/// names them.
+priv const FORMATS: [str; 7] = ["packed", "tpm", "android-key", "android-safetynet", "fido-u2f", "apple", "none"]
+
+/// An object's text, kept as it is.
+priv fn kept(mut f: js.In, key: str, start: u64) -> str fails { std.json.Bad } {
+    let text = f.once(key)? ?? fail js.missing("missing field `$key`")
+    if !text.starts_with("{") {
+        fail js.refused(start, "`$key` is no object")
+    }
+    text
+}

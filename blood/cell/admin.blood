@@ -1,0 +1,309 @@
+/// The operators' admin Worker (docs/api.md, Operators; decision 59): the
+/// first Worker split from the cell by who uses it (FIN-475). Only the
+/// deployment's operators call it, and nothing in the system reads from
+/// it, so it costs no fragment's isolate anything: this crate built with
+/// the `admin` feature (lib.rs, "Two Workers, one crate"), deployed as its
+/// own Worker from the same run and release (cell/wrangler.admin.jsonc;
+/// xtask/src/deploy.rs). It reaches the cell's objects through bindings to
+/// the cell's script, stamped with its release as any caller's are
+/// (`routed::send`), so in a deploy's seconds an object of the other
+/// release refuses it (`deploying`), as it would any caller.
+///
+/// The cell hands it the routes it answers (`forward`), as they came:
+/// the body streamed, unread, and who asks unchecked, since the admin
+/// checks that itself, as every route of its own did in the cell.
+namespace fragment.cell.admin
+
+/// The cell's binding to the admin Worker (cell/wrangler.jsonc `services`).
+pub const BINDING: str = "ADMIN"
+
+/// The cell's side: a request of the admin's (lib.rs, `platform_answer`),
+/// handed to its Worker untouched. Its answer comes back to the cell's
+/// router, which marks it as every answer of the platform's host
+/// (`platform_origin`).
+pub fn forward(req: worker.Request, env: worker.Env) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Ok(worker) = try env.service(BINDING) else {
+        fail fragment.cell.error.CellError.host("this deployment binds no admin Worker ($BINDING): the operators' routes are its")
+    }
+    worker.fetch_request(req) catch { e => fail e.cell() }
+}
+
+/// The admin Worker's routes (its `fetch`, lib.rs): what the cell hands it
+/// and nothing more, so anything else is the 404 a missing route is.
+/// `GET /healthz/admin` is a deploy's probe of it (docs/api.md, Health):
+/// what each object class answers its release (`routed::objects`, the
+/// cell's probe asked from here), so a deploy learns it reaches each of
+/// the cell's classes at its own release. `GET /admin` is the operators'
+/// page (shell.rs `admin_page`). Every `/api/admin/…` route is an
+/// operator's, checked before the route is read (`orgs::operator`, which
+/// the cell's own operators' routes, a wipe's and a ledger command's,
+/// hold callers to as well): comps, orgs, people, trial codes and their
+/// mail, billing's health, the glance, the move's staff acts, a wake, and
+/// the log of what operators did (docs/api.md, Operators).
+pub fn route(req: worker.Request, env: worker.Env) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cfg = fragment.cell.config.Config.from_env(env)
+    let came = (req.url() catch { e => fail e.cell() }).text
+    let proto = req.headers().get("x-forwarded-proto") catch { e => fail e.cell() }
+    let arrived = fragment.nip98.arrived_url(came, proto) catch { _ => fail base.oops("failed to parse Url from $came").cell() }
+    let url = base.url(arrived) catch { e => fail e.cell() }
+    let path = "${url.path}"
+    let segments: Vec<str> = base.cut_start(path, "/").split("/")
+    match (req.method(), routes.of(segments)) {
+        (.Get, .At("healthz", .At("admin", .End))) => return fragment.cell.routed.objects(env, cfg)?,
+        (.Get, .At("admin", .End)) => return fragment.cell.shell.admin_page(req, env, cfg, url)?,
+        _ => {}
+    }
+    let .At("api", .At("admin", rest_segs)) = routes.of(segments) else { fail fragment.cell.no_route(path) }
+    let rest = rest_segs.list()
+    let bytes = fragment.cell.read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+    let by = fragment.cell.orgs.operator(env, cfg, req, url, bytes)?
+    let url = url
+    match (req.method(), routes.of(rest)) {
+        (.Get, .At("health", .End)) => fragment.cell.json_response.json_answer(fragment.cell.admin.reads.health(env)?)?,
+        (.Post, .At("private-agent", .End)) => fragment.cell.json_response.json_answer(private_agent(env, cfg, req, url, bytes, by)?)?,
+        (.Get, .At("glance", .End)) => fragment.cell.json_response.json_answer(fragment.cell.glance.glance(env, cfg, url)?)?,
+        (.Post, .At("seats", .End)) => {
+            let comp: fragment.proto.org.CompSeat = fragment.cell.orgs.body(bytes)?
+            let comped = fragment.cell.ask_registry<fragment.proto.org.Comped, fragment.cell.registry.orgs.CompSeatCall>(env, fragment.cell.registry.orgs.CompSeatCall { by, comp })?
+            if comped.created && cfg.mail_from.is_some() {
+                comped.mailed = mail_comp(env, cfg, comped)
+            }
+            fragment.cell.json_response.json_answer(comped)?
+        }
+        (.Patch, .At("seats", .At(seat, .End))) => {
+            let set: fragment.proto.org.SetSeatKind = fragment.cell.orgs.body(bytes)?
+            fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.OrgMember, fragment.cell.registry.orgs.CompKind>(env, fragment.cell.registry.orgs.CompKind { by, seat: "$seat", kind: set.kind })?)?
+        }
+        (.Delete, .At("seats", .At(seat, .End))) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.OrgMember, fragment.cell.registry.orgs.EndComp>(env, fragment.cell.registry.orgs.EndComp { by, seat: "$seat" })?)?,
+        (.Get, .At("orgs", .End)) => fragment.cell.json_response.json_answer(fragment.cell.admin.reads.orgs(env, fragment.cell.orgs.param(url, "after"))?)?,
+        (.Get, .At("orgs", .At(org, .End))) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.OrgView, fragment.cell.registry.orgs.OrgOf>(env, fragment.cell.registry.orgs.OrgOf { by: .None, org: .Some("$org") })?)?,
+        (.Get, .At("people", .End)) => fragment.cell.json_response.json_answer(fragment.cell.admin.reads.people(env, fragment.cell.orgs.param(url, "q"), fragment.cell.orgs.param(url, "after"))?)?,
+        (.Get, .At("people", .At(person, .End))) => fragment.cell.json_response.json_answer(person_page(env, person)?)?,
+        // FIN-352's census: reach open by link or public, counted (reach.rs)
+        (.Get, .At("people", .At(person, .At("reach", .End)))) => fragment.cell.json_response.json_answer(fragment.cell.reach.census(env, person)?)?,
+        (.Put, .At("people", .At(person, .At("computer", .At("image", .End))))) => fragment.cell.json_response.json_answer(pin(env, by, person, bytes)?)?,
+        (.Post, .At("people", .At(person, .At("computer", .At("start-from", .End))))) => fragment.cell.json_response.json_answer(start_from(env, by, person, bytes)?)?,
+        (.Post, .At("people", .At(person, .At("simplex-move", .End)))) => fragment.cell.json_response.json_answer(fragment.cell.simplex_move.simplex_move(env, cfg, url, by, person, bytes)?)?,
+        // the finite.computer move's moves, and staff's acts on one
+        (m, .At("migrations", rest_segs)) => { let rest = rest_segs.list(); fragment.cell.migrations.admin(env, cfg, by, m, rest, url, bytes)? },
+        (.Post, .At("objects", .At(class, .At("wake", .End)))) => fragment.cell.json_response.json_answer(fragment.cell.routed.wake(env, class, fragment.cell.orgs.body(bytes)?)?)?,
+        (.Get, .At("log", .End)) => {
+            let before = match fragment.cell.orgs.param(url, "before") {
+                .Some(b) => Option.Some((nums.read_u64(b) ?? fail fragment.cell.error.CellError.invalid("`before` is an entry's number"))),
+                .None => Option<u64>.None,
+            }
+            fragment.cell.json_response.json_answer(fragment.cell.admin.reads.log(env, before)?)?
+        }
+        (.Post, .At("trials", .End)) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.TrialCode, fragment.cell.registry.trials.TrialNew>(env, fragment.cell.registry.trials.TrialNew { by, code: fragment.cell.orgs.body(bytes)? })?)?,
+        (.Get, .At("trials", .End)) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.cell.registry.trials.TrialCodes, fragment.cell.registry.trials.TrialList>(env, fragment.cell.registry.trials.TrialList {})?)?,
+        (.Get, .At("notifications", .End)) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.notice.AnnouncementList, fragment.cell.registry.announcements.AnnouncementListCall>(env, fragment.cell.registry.announcements.AnnouncementListCall {})?)?,
+        (.Post, .At("notifications", .End)) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.notice.Announcement, fragment.cell.registry.announcements.AnnouncementNew>(env, fragment.cell.registry.announcements.AnnouncementNew { by, announcement: fragment.cell.orgs.body(bytes)? })?)?,
+        (.Delete, .At("notifications", .At(id, .End))) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.notice.Announcement, fragment.cell.registry.announcements.AnnouncementRetract>(env, fragment.cell.registry.announcements.AnnouncementRetract { by, id: "$id" })?)?,
+        (.Get, .At("allowlist", .End)) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.AllowlistView, fragment.cell.registry.allowlist.AllowlistListCall>(env, fragment.cell.registry.allowlist.AllowlistListCall {})?)?,
+        (.Post, .At("allowlist", .End)) => {
+            let add: fragment.proto.org.AllowlistAdd = fragment.cell.orgs.body(bytes)?
+            fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.AllowlistEntry, fragment.cell.registry.allowlist.AllowlistAddCall>(env, fragment.cell.registry.allowlist.AllowlistAddCall { by, email: add.email, note: add.note })?)?
+        }
+        (.Delete, .At("allowlist", .End)) => {
+            let email = (fragment.cell.orgs.param(url, "email") ?? fail fragment.cell.error.CellError.invalid("`email` query parameter is required"))
+            fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.AllowlistRemoved, fragment.cell.registry.allowlist.AllowlistRemoveCall>(env, fragment.cell.registry.allowlist.AllowlistRemoveCall { by, email })?)?
+        }
+        (.Get, .At("trials", .At(id, .End))) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.TrialCode, fragment.cell.registry.trials.TrialGet>(env, fragment.cell.registry.trials.TrialGet { id: "$id" })?)?,
+        (.Patch, .At("trials", .At(id, .End))) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.TrialCode, fragment.cell.registry.trials.TrialChange>(env, fragment.cell.registry.trials.TrialChange { by, id: "$id", change: fragment.cell.orgs.body(bytes)? })?)?,
+        (.Post, .At("trials", .At(id, .At("send", .End)))) => {
+            let send: Send = fragment.cell.orgs.body(bytes)?
+            let code = fragment.cell.ask_registry<fragment.proto.org.TrialCode, fragment.cell.registry.trials.TrialGet>(env, fragment.cell.registry.trials.TrialGet { id: "$id" })?
+            if !code.active || (code.expires_at is .Some(at) && at <= fragment.cell.js.now_ms()) {
+                fail fragment.cell.error.CellError.invalid("this trial code has ended: turn it on, or make another")
+            }
+            // a code of the $100 seat, made before it stopped being sold, is refused
+            fragment.core.stripe.for_sale(code.kind) catch { e => fail e.cell() }
+            let text = "You are invited to try ${fragment.core.mail.PRODUCT}: ${code.days} days of a seat with an always-on computer, free. A card is taken first, and charged once the trial ends unless you cancel.\n\nSign in with this email address, then start your trial: ${cfg.platform()}/welcome?trial=${code.code}\n\nYour code: ${code.code}\n"
+            let mail = fragment.core.mail.Mail { to: std.text.ascii_lower_str(base.trim(send.email)), subject: "Try ${fragment.core.mail.PRODUCT}", text }
+            fragment.cell.mail.send(env, cfg.mailing(), mail)?
+            fragment.cell.ask_registry<fragment.cell.error.Nothing, fragment.cell.registry.admin.Note>(env, fragment.cell.registry.admin.Note { by, action: "trial-send", target: code.id.clone(), detail: "to ${mail.to}", request: .None })?
+            fragment.cell.json_response.json_answer(js.obj([("sent", js.yes(true)), ("to", shape.of(mail.to))]))?
+        }
+        // the recovery of an org with no content admin (a sole admin's
+        // wipe; decision 69): its governance log and the operators' name it,
+        // in the one change
+        (.Post, .At("orgs", .At(org, .At("content-admin-offers", .End)))) => {
+            let b: fragment.proto.org.NewContentAdmin = fragment.cell.orgs.body(bytes)?
+            fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.ContentOffer, fragment.cell.registry.content.OfferAdmin>(env, fragment.cell.registry.content.OfferAdmin { by: .None, operator: .Some(by), org: "$org", email: b.email, request: b.id })?)?
+        }
+        (.Get, .At("orgs", .At(org, .At("content", .End)))) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.OrgContent, fragment.cell.registry.content.ContentOf>(env, fragment.cell.registry.content.ContentOf { by: .None, org: "$org", before: fragment.cell.orgs.before(url)? })?)?,
+        // an org's own credit, as an operator who credits it reads it
+        (.Get, .At("orgs", .At(org, .At("ledger", .End)))) => {
+            fragment.cell.ask_registry<fragment.proto.org.OrgView, fragment.cell.registry.orgs.OrgOf>(env, fragment.cell.registry.orgs.OrgOf { by: .None, org: .Some("$org") })?
+            let ledger = fragment.core.ledger.org.Payer.Org("$org").name()
+            fragment.cell.json_response.json_answer(fragment.cell.ledger.ask<fragment.proto.ledger.OrgLedgerStatus, fragment.cell.ledger.OrgStatus>(env, ledger, fragment.cell.ledger.OrgStatus {}) catch { e => fail e.cell() })?
+        }
+        // the person an org's credit is invoiced to, named by an operator
+        // (orgs pay out of band: Paul, 2026-10-30), in its governance log
+        (.Post, .At("orgs", .At(org, .At("payer", .End)))) => {
+            let b: fragment.proto.org.NamePayer = fragment.cell.orgs.body(bytes)?
+            fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.PayerNamed, fragment.cell.registry.content.NominatePayer>(env, fragment.cell.registry.content.NominatePayer { operator: by, org: "$org", person: b.person, request: b.id })?)?
+        }
+        // an org paid by invoice, outside Stripe (docs/billing.md, "An org
+        // paid by invoice"), its mark set or cleared, in its governance log
+        (.Put, .At("orgs", .At(org, .At("invoiced", .End)))) => {
+            let set: fragment.proto.org.SetInvoiced = fragment.cell.orgs.body(bytes)?
+            fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.OrgView, fragment.cell.registry.content.MarkInvoiced>(env, fragment.cell.registry.content.MarkInvoiced { operator: by, org: "$org", set })?)?
+        }
+        // when an org's running trial ends, moved on its Stripe subscription
+        // (FIN-898; docs/billing.md, "Trials"), in the operators' log
+        (.Put, .At("orgs", .At(org, .At("trial", .End)))) => {
+            let set: fragment.proto.org.SetTrialEnd = fragment.cell.orgs.body(bytes)?
+            fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.OrgView, fragment.cell.registry.billing.TrialEnd>(env, fragment.cell.registry.billing.TrialEnd { operator: by, org: "$org", set })?)?
+        }
+        (m, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $m /api/admin/${std.text.join(rest, "/")}"),
+    }
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Send {
+    pub email: str,
+}
+
+/// `POST /api/admin/private-agent` (docs/api.md, "A private agent"): the
+/// operator's own new account at their private home (`orgs::private_home`:
+/// the one the deployment lists for them), by a one-time invite its door
+/// makes when asked (signed with the key every home's door trusts:
+/// keys.rs `private_home_ask`); for an email that has an account there,
+/// the home to sign in at, so this deployment never gets into an account
+/// at a home. The email is the operator's own, verified at their sign-in
+/// here, never the request's (it reads no body). Noted in the operators'
+/// log.
+pub fn private_agent(env: worker.Env, cfg: fragment.cell.config.Config, req: worker.Request, url: std.url.Url, bytes: [u8], move by: str) -> fragment.proto.PrivateAgent needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let view = fragment.cell.ask_registry<fragment.proto.IdentityView, fragment.cell.registry.calls.View>(env, fragment.cell.registry.calls.View { identity: .None, by: fragment.cell.orgs.signed_by(env, req, url, bytes)? })?
+    let home = (fragment.cell.orgs.private_home(cfg, view) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "this deployment lists no private home of yours"))
+    let email = (view.email ?? fail fragment.cell.error.CellError.invalid("a private agent is a signed-in person's, by their email: you signed in with none"))
+    let (status, answer) = fragment.cell.keys.private_home_ask(env, home.door, email)?
+    let agent = fragment.core.private_home.answered(home.door, status, answer) catch { why => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, why.says) }
+    let detail = if agent.invited { "invited to a new account at their private home" } else { "has an account at their private home: to sign in" }
+    fragment.cell.ask_registry<fragment.cell.error.Nothing, fragment.cell.registry.admin.Note>(env, fragment.cell.registry.admin.Note { by, action: "private-agent", target: view.id, detail: detail.clone(), request: .None })?
+    agent
+}
+
+/// A person's page for operators: as the list shows them, their ledger,
+/// their computer, and the whole references of the image it runs and of
+/// the one its next start runs (both `null` without a computer), and each
+/// of their agents' own computers (`agentComputers`).
+pub fn person_page(env: worker.Env, person: str) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.npub.is_identity(person) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no person $person")
+    }
+    let row = fragment.cell.admin.reads.person(env, person)?
+    let ledger = fragment.cell.ledger.ask<fragment.proto.ledger.LedgerStatus, fragment.cell.ledger.Status>(env, person, fragment.cell.ledger.Status {}) catch { e => fail fragment.cell.error.CellError.new(e.code, e.message) }
+    let id = fragment.core.computer.which.default_computer_of(person)
+    let (computer, references) = match move (try fragment.cell.computer.call_as<std.json.Value, fragment.proto.computer.ComputerView, fragment.cell.computer.calls.View>(env, id, fragment.cell.computer.calls.View {})) {
+        .Ok(v) => {
+            let computer = for_operators(v.clone())
+            let references = fragment.cell.computer.call<fragment.cell.computer.calls.ImageReferences, fragment.cell.computer.calls.References>(env, id, fragment.cell.computer.calls.References {})?
+            (computer, Option.Some(references))
+        }
+        .Err(e) if e.code == fragment.proto.ErrorCode.NotFound => (std.json.Value.Null, Option<fragment.cell.computer.calls.ImageReferences>.None),
+        .Err(e) => fail e,
+    }
+    // each of their agents' own computers, named by its agent, whose npub
+    // the computer routes below take in place of theirs (its id is derived
+    // from it as theirs is from them): none for an agent on their own
+    let agents = fragment.cell.ask_registry<fragment.cell.registry.calls.Agents, fragment.cell.registry.calls.AgentsOf>(env, fragment.cell.registry.calls.AgentsOf { person: "$person" })?.agents
+    let own: Vec<std.json.Value> = []
+    // bounded: their agents are
+    for agent in seq.keep(agents, { a => !js.items(js.at(computer, "agents")).any({ x => js.at(x, "identity").as_str() == .Some(a.clone()) }) }) {
+        match move (try fragment.cell.computer.call_as<std.json.Value, fragment.proto.computer.ComputerView, fragment.cell.computer.calls.View>(env, fragment.core.computer.which.default_computer_of(agent), fragment.cell.computer.calls.View {})) {
+            .Ok(v) => own.push(js.obj([("agent", shape.of(agent)), ("computer", shape.of(for_operators(v)))])),
+            .Err(e) => {
+                if e.code != fragment.proto.ErrorCode.NotFound {
+                    fail e
+                }
+            }
+        }
+    }
+    js.obj([
+        ("person", shape.of(row)),
+        ("ledger", shape.of(ledger)),
+        ("computer", shape.of(computer)),
+        ("references", shape.of(references)),
+        ("agentComputers", shape.of(own)),
+    ])
+}
+
+/// An operator pins a person's computer to another of the deployment's
+/// images (docs/computers.md, "Preview and production"), or back to its
+/// default. As its owner's pin is, its next start runs it, and awake on
+/// another, its owner is told an update is ready. Logged as `pin`.
+pub fn pin(env: worker.Env, by: str, person: str, bytes: [u8]) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.npub.is_identity(person) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no person $person")
+    }
+    let image = fragment.cell.computer.image_named(bytes)?
+    let id = fragment.core.computer.which.default_computer_of(person)
+    let view = fragment.cell.computer.call_as<std.json.Value, fragment.proto.computer.ComputerView, fragment.cell.computer.calls.Pin>(env, id, fragment.cell.computer.calls.Pin { image: image.clone() }) catch { e => fail match e.code {
+        .NotFound => fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "$person has no computer yet"),
+        _ => e,
+    } }
+    fragment.cell.ask_registry<fragment.cell.error.Nothing, fragment.cell.registry.admin.Note>(env, fragment.cell.registry.admin.Note { by: "$by", action: "pin", target: "$person", detail: image, request: .None })?
+    for_operators(view)
+}
+
+/// An operator starts a person's computer from one of the saves it keeps
+/// (docs/computers.md, "Saves and what a wake restores"), while it runs no
+/// container: its next start restores that save, and the newer are set
+/// aside, kept and exportable but never restored by a start. One that
+/// won't wake is asleep after it, so its next wake starts it. Logged as
+/// `start-from`, with the saves then set aside.
+pub fn start_from(env: worker.Env, by: str, person: str, bytes: [u8]) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.npub.is_identity(person) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no person $person")
+    }
+    let save = fragment.cell.computer.save_named(bytes)?
+    let id = fragment.core.computer.which.default_computer_of(person)
+    let view = fragment.cell.computer.call_as<std.json.Value, fragment.proto.computer.ComputerView, fragment.cell.computer.calls.StartFrom>(env, id, fragment.cell.computer.calls.StartFrom { save }) catch { e => fail match e.code {
+        .NotFound => fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "$person has no computer yet"),
+        _ => e,
+    } }
+    let aside: Vec<str> = seq.filter_map(js.items(js.at(view, "saves")), { s => base.flat(base.then(js.at(s, "setAside").as_i64().is_some(), { => js.at(s, "number").as_u64() })).map({ move n => "$n" }) })
+    let detail = match aside.is_empty() {
+        true => "save $save",
+        false => "save $save; set aside ${std.text.join(aside, ", ")}",
+    }
+    fragment.cell.ask_registry<fragment.cell.error.Nothing, fragment.cell.registry.admin.Note>(env, fragment.cell.registry.admin.Note { by: "$by", action: "start-from", target: "$person", detail, request: .None })?
+    for_operators(view)
+}
+
+/// A person's computer's view as its operators read it: its owner's, but
+/// never what takes its disk (`sizes`: the paths of a person's files, its
+/// owner's alone; Codex on #1426). Its size and room stay (`disk`).
+pub fn for_operators(move view: std.json.Value) -> std.json.Value {
+    // the view was read as a value: its keys in order, as serde_json's are
+    let view = js.sorted(view)
+    let _had = js.drop(mut view, "sizes")
+    view
+}
+
+/// A new comp's mail to its email: where to sign in to use it, or to
+/// accept it (an email no one signs in with yet is offered it). The seat
+/// is made whatever this answers; a mail that fails is logged and said.
+pub fn mail_comp(env: worker.Env, cfg: fragment.cell.config.Config, comped: fragment.proto.org.Comped) -> bool needs { worker.Host } {
+    let kind = match comped.seat.seat {
+        .Some(.SeatAlwaysOn) => "a seat with an always-on computer",
+        _ => "a seat",
+    }
+    let held = match comped.seat.person {
+        .Some(_) => "It is yours now",
+        .None => "Sign in with this email address to accept it",
+    }
+    let text = "You have $kind on ${fragment.core.mail.PRODUCT}, in ${comped.org.name}.\n\n$held: ${cfg.platform()}/\n"
+    let mail = fragment.core.mail.Mail { to: comped.seat.email.clone(), subject: "You have a seat on ${fragment.core.mail.PRODUCT}", text }
+    match (try fragment.cell.mail.send(env, cfg.mailing(), mail)) {
+        .Ok(_) => true,
+        .Err(e) => {
+            worker.console_error(shape.text(js.obj([("comp-mail", shape.of(comped.seat.id)), ("failed", shape.of(e.code))])))
+            false
+        }
+    }
+}

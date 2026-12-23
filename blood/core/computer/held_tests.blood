@@ -1,0 +1,97 @@
+namespace fragment.core.computer.held
+
+/// Goal (2026-11-03: saves grew past a computer's disk, caches in its
+/// agents' homes among them): the work's own save leaves out what the
+/// held guest named under `/work/`, relative to the work; nothing else
+/// it named, and never a pattern that could reach all of it.
+test "the work leaves out what its guest named in it" {
+    let named: Vec<str> = seq.map(["/hermes/state.db", "/work/*/home/.cache/pip/", "/work/*/browser-profile/**/Code?Cache/", "/work/", "/work/**/x", "/workshop/a", "/hermes/.cache/uv/"], { s => "$s" })
+    assert work_left_out(named) == ["/*/home/.cache/pip/", "/*/browser-profile/**/Code?Cache/"]
+    assert work_left_out([]).is_empty()
+}
+
+priv fn sh(run: str, work: str, script: str) needs { os.All } fails { os.Error } {
+    let script = script.replace("/run/computer", run).replace("/data/work", work)
+    assert proc.Command.new("sh").arg("-c").arg(script).status()?.success() // {script}
+}
+
+priv fn dated(run: str, hour_ago: i64, m: str) needs { os.All } fails { os.Error } {
+    files.set_modified(paths.join(run, m), hour_ago)?
+}
+
+priv fn fresh(run: str, m: str) -> bool needs { os.All } fails { os.Error } {
+    (os.now_ns() - files.metadata(paths.join(run, m))?.modified) < 60 * 1_000_000_000
+}
+
+priv fn lifetimes(run: str) -> Vec<str> needs { os.All } fails { os.Error } {
+    [files.read_to_string(paths.join(run, "hold"))?, files.read_to_string(paths.join(run, "saving"))?]
+}
+
+/// Goal (FIN-1176): the hold's touch, run by `sh` with its paths moved
+/// under a scratch root, clears the last answer and leaves `hold` and
+/// `saving` each holding its lifetime alone, one decimal line (what the
+/// bridge reads, from the file's mtime: images/bridge marker.rs).
+/// Replay: a newer hold's touch replaces each whole, never appends to
+/// it, and writes it now. A hold kept up (`HOLD_KEEP`) touches each
+/// again, its lifetime as it was; one gone it leaves gone.
+test "a hold marks its lifetime" {
+    provide { os.Host } {
+        let root = paths.join(os.temp_dir(), "hold-mark-${os.pid()}")
+        let _ = (try files.remove_dir_all(root))
+        let (run, work) = (paths.join(root, "run"), paths.join(root, "work"))
+        files.create_dir_all(run)?
+        let hour_ago = os.now_ns() - 3_600 * 1_000_000_000
+        files.write_text(paths.join(run, "held"), "an answer to the hold before")?
+        files.write_text(paths.join(run, "unheld"), "its word")?
+        let lasts = "${fragment.core.computer.limits.MARKED_MS}\n"
+        sh(run, work, hold_mark())?
+        assert lifetimes(run)? == [lasts.clone(), lasts.clone()]
+        assert files.is_dir(work)
+        assert !files.exists(paths.join(run, "held")) && !files.exists(paths.join(run, "unheld")) // only an answer to this hold counts
+        for m in ["hold", "saving"] {
+            files.write_text(paths.join(run, m), "an older and longer marker\n")?
+            dated(run, hour_ago, m)?
+        }
+        sh(run, work, hold_mark())?
+        assert lifetimes(run)? == [lasts.clone(), lasts.clone()] && fresh(run, "hold")? && fresh(run, "saving")? // a newer hold's, alone, written now
+        dated(run, hour_ago, "hold")?
+        dated(run, hour_ago, "saving")?
+        sh(run, work, HOLD_KEEP)?
+        assert lifetimes(run)? == [lasts.clone(), lasts] && fresh(run, "hold")? && fresh(run, "saving")? // kept up: touched, as it was
+        files.remove_file(paths.join(run, "hold"))?
+        sh(run, work, HOLD_KEEP)?
+        assert !files.exists(paths.join(run, "hold")) && fresh(run, "saving")? // a hold let go stays gone
+        files.remove_dir_all(root)?
+    }
+}
+
+/// Valid and invalid answers to the hold: the patterns a guest names
+/// (an empty answer names none), and every answer the platform refuses,
+/// which saves the guest whole.
+test "a guest names what its save leaves out" {
+    assert left_out("")?.is_empty()
+    assert (try left_out("*.db\n*.db-wal\n\n  *.db-shm\n*.db-journal\n")) == .Ok(["*.db", "*.db-wal", "*.db-shm", "*.db-journal"])
+    assert (try left_out("/work/\nprofiles/*/cache/[ab]?.tmp")) == .Ok(["/work/", "profiles/*/cache/[ab]?.tmp"])
+    let too_long = std.text.repeat("x", LEFT_OUT_PATTERN_MAX_BYTES + 1)
+    let too_many = std.text.repeat("a\n", LEFT_OUT_MAX + 1)
+    let too_big = std.text.repeat("a\n", HELD_ANSWER_MAX_BYTES)
+    for bad in ["!keep.db", "a b", "$(rm -rf /)", "*.db;rm", "é", too_long, too_many, too_big] {
+        assert (try left_out(bad)).is_err() // {bad:?}
+    }
+}
+
+/// A guest's word on a hold it has not answered, as logged: none for
+/// nothing said, its text trimmed, its control characters spaces, and
+/// never past its bound, cut before the character that crosses it (of
+/// each width).
+test "a guest says why it has not answered within a bound" {
+    assert unheld("") == .None
+    assert unheld(" \n\t") == .None
+    assert unheld("copy refused: copying /data/a.db: file is not a database\n") == .Some(("copy refused: copying /data/a.db: file is not a database"))
+    assert unheld("a\u{1b}[31mb\nc") == .Some("a [31mb\nc")
+    for c in ["é", "€", "𝄞"] {
+        let long = "${std.text.repeat("x", UNHELD_MAX_BYTES - 1)}$c${std.text.repeat("y", 100)}"
+        assert unheld(long) == .Some(std.text.repeat("x", UNHELD_MAX_BYTES - 1)) // {c:?}
+    }
+    assert unheld(std.text.repeat("x", UNHELD_MAX_BYTES + 1)) == .Some(std.text.repeat("x", UNHELD_MAX_BYTES)) // at its bound, whole
+}

@@ -1,0 +1,373 @@
+/// What the connector keeps, and the operations that read and change it:
+/// its bot, a pairing, whom it is paired with, its agent's menu, and which
+/// record each Telegram message is.
+namespace telegram
+
+const PAIRING_MS: i64 = 10 * 60_000
+// A pairing's code is typed on a phone, so it is short enough to guess: a
+// pairing takes at most MISSES_MAX wrong codes, from anyone, then ends,
+// and its owner pairs again. "Yes, it's me", under the account's name, is
+// still what pairs.
+const CODE_DIGITS: u64 = 6
+const MISSES_MAX: i64 = 5
+// Updates remembered, so a delivery Telegram sends again is taken once;
+// turns, so a reply answers the message its turn does.
+const SEEN_MAX: i64 = 2000
+const TURNS_MAX: i64 = 1000
+// How long a run setting its webhook again holds it (`subscribing`), so two
+// runs at once (an update's and its reply's) set it once: past Telegram's
+// two calls, each tried as the platform retries it, a run cut short meanwhile
+// gives it up.
+const SUBSCRIBING_MS: i64 = 10 * 60_000
+// Telegram messages whose chat record is remembered (`said`), the newest
+// kept, so a reply to one of them, or an edit of one, names its record.
+const SAID_MAX: i64 = 2000
+// Connect attempts whose answer is kept, the latest last, so a page sees its
+// own however many answered between its polls.
+const ANSWERED_MAX: u64 = 16
+
+fn start() needs { app.Host } fails { base.Oops } {
+    for table in [
+        kv.TABLE,
+        "CREATE TABLE IF NOT EXISTS seen (update_id INTEGER PRIMARY KEY)",
+        "CREATE TABLE IF NOT EXISTS said (chat INTEGER NOT NULL, message INTEGER NOT NULL, seq INTEGER NOT NULL, words TEXT, PRIMARY KEY (chat, message))",
+        // what its owner sends together, until it goes as one message
+        // (`gather`); a batch's id is never another's after it went
+        // `taken`: its parts taken, the batch kept until it went (`went`);
+        // `kind`: `kind_of`'s, its words' until a file claims them
+        "CREATE TABLE IF NOT EXISTS batches (id INTEGER PRIMARY KEY AUTOINCREMENT, chat INTEGER NOT NULL, lead INTEGER NOT NULL, opened INTEGER NOT NULL, last INTEGER NOT NULL, joinable INTEGER NOT NULL, taken INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT 'words')",
+        // `ready`: 0 its file still coming, 1 ready to go, -1 its file lost,
+        // 2 taken (kept until its batch went);
+        // `message`, `reply_to`: its part's Telegram message, and the record it quotes;
+        // `chars`: its words' characters (`quiet_of`)
+        "CREATE TABLE IF NOT EXISTS parts (update_id INTEGER PRIMARY KEY, batch INTEGER NOT NULL, ready INTEGER NOT NULL, bytes INTEGER NOT NULL, files INTEGER NOT NULL, message INTEGER, reply_to INTEGER, part TEXT NOT NULL, chars INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS turns (turn TEXT PRIMARY KEY, chat INTEGER NOT NULL, message INTEGER NOT NULL, at INTEGER NOT NULL)",
+        // the questions sent with buttons: what each button answers, where it
+        // was sent, and whether it was tapped or closed since
+        "CREATE TABLE IF NOT EXISTS cards (n INTEGER PRIMARY KEY AUTOINCREMENT, agent TEXT NOT NULL, turn TEXT NOT NULL, prompt TEXT NOT NULL, options TEXT NOT NULL, expires INTEGER, chat INTEGER, message INTEGER, tapped TEXT, closed TEXT, UNIQUE (agent, turn, prompt))",
+    ] { let _ = app.sql(table, [])? }
+}
+
+@derive(app.Shape) struct Nothing {}
+@derive(app.Shape) struct Done { ok: bool }
+@derive(app.Shape) struct Bot { @app.Shape(omit_empty) id: Option<std.json.Value>, username: str }
+@derive(app.Shape) struct Candidate { user: i64, chat: i64, name: str }
+// its code none for a pairing a release before made (its link alone)
+@derive(app.Shape) struct Pairing { nonce: str, @app.Shape(omit_empty) code: Option<str>, expires: i64, link: str, candidate: Option<Candidate>, @app.Shape(omit_empty) misses: Option<i64> }
+@derive(app.Shape) struct Paired { user: i64, chat: i64, name: str, @app.Shape(omit_empty) bot: Option<std.json.Value> }
+
+@derive(app.Shape) struct BotShown { username: str }
+@derive(app.Shape) struct Named { name: str }
+@derive(app.Shape) struct Asker { user: i64, name: str }
+@derive(app.Shape) struct PairingShown { link: str, code: Option<str>, expires: i64, candidate: Option<Asker> }
+@derive(app.Shape) struct State { bot: Option<BotShown>, error: std.json.Value, paired: Option<Named>, pairing: Option<PairingShown>, answered: Vec<str>, held: bool, refused: std.json.Value }
+
+fn bot_shown() -> Option<BotShown> needs { app.Host } fails { base.Oops } {
+    let bot = kv.read<Bot>("bot")? ?? return .None
+    .Some(BotShown { username: bot.username })
+}
+
+fn state(_: std.json.Value, _: app.Call) -> State needs { app.Host } fails { base.Oops } {
+    let shown: Option<PairingShown> = .None
+    if kv.read<Pairing>("pairing")? is .Some(p) {
+        let candidate: Option<Asker> = .None
+        if p.candidate is .Some(c) { candidate = .Some(Asker { user: c.user, name: c.name.clone() }) }
+        if app.now() <= p.expires { shown = .Some(PairingShown { link: p.link.clone(), code: p.code.clone(), expires: p.expires, candidate }) }
+    }
+    let theirs: Option<Named> = .None
+    if kv.read<Paired>("paired")? is .Some(p) { theirs = .Some(Named { name: p.name.clone() }) }
+    State {
+        bot: bot_shown()?,
+        error: kv.get("error")?,
+        paired: theirs,
+        pairing: shown,
+        // `answered`: the attempts `connect` answered lately (each a page's own
+        // word), so a page that asked sees its own answer come, the same bot's
+        // token again included, whatever other connects answered meanwhile
+        answered: kv.read<Vec<str>>("answered")? ?? [],
+        // `held`: its owner took the bot their Vault held for this chat
+        // (`hold`), and it has not connected since
+        held: kv.get("held")? is .Bool { value: true },
+        // `refused`: its door's trouble, a refusal of Telegram's no retry mends
+        refused: kv.get("refused")?,
+    }
+}
+
+@derive(app.Shape) struct Trouble { error: str, at: Option<str> }
+
+/// Its door's trouble (applib/refusals.blood), in its owner's words, and
+/// the chat that refused it (`at`; none for its token), until that chat
+/// reaches it again or its owner connects or pairs again.
+fn refused(it: Trouble, _: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    kv.put("refused", app.cut(it.error, 300))?
+    match it.at { .Some(at) => kv.put("refused_at", app.cut(at, 64))?, .None => kv.forget("refused_at")? }
+    Done { ok: true }
+}
+
+/// What mends its trouble met in a chat: that chat reaching it again
+/// (`at`), or a pairing (any); a token refused, met in none, only a
+/// connect mends (the next refusal says any other again).
+fn mend(at: Option<i64>) needs { app.Host } fails { base.Oops } {
+    let met = kv.read<str>("refused_at")? ?? return
+    if at is .Some(chat) { if met != "$chat" { return } }
+    kv.forget("refused")?
+    kv.forget("refused_at")?
+}
+
+@derive(app.Shape) struct Known { bot: Option<std.json.Value>, api: Option<str>, error: Option<str>, attempt: Option<str>, updates: Option<std.json.Value> }
+
+fn in_person(call: app.Call, does: str) fails { base.Oops } {
+    if !(call.agent ?? "").is_empty() { fail base.oops("its owner $does, in person") }
+}
+
+fn known(it: Known, call: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    in_person(call, "connects it")?
+    if it.attempt is .Some(attempt) {
+        let all = kv.read<Vec<str>>("answered")? ?? []
+        all.push(app.cut(attempt, 64))
+        kv.put("answered", all[all.len().saturating_sub(ANSWERED_MAX)..].to_vec())?
+    }
+    let error = it.error.clone() ?? ""
+    if !error.is_empty() {
+        kv.put("error", app.cut(error, 300))?
+        return Done { ok: false }
+    }
+    kv.forget("error")?
+    let bot = it.bot.clone() ?? fail app.type_error("Cannot read properties of undefined (reading 'id')")
+    let id = app.held(bot, "id")
+    // another bot: the account paired with the one before is no one here,
+    // and its update and message ids are another bot's
+    if !app.same(app.held(kv.get("bot")?, "id"), id) {
+        for k in ["paired", "pairing"] { kv.forget(k)? }
+        for t in ["seen", "said", "turns"] { let _ = app.sql("DELETE FROM $t", [])? }
+    }
+    kv.put("bot", Bot { id, username: app.cut(app.string(bot, "username"), 64) })?
+    // its last connect's own: a call without one is refused by the table
+    kv.put_text("api", match it.api { .Some(a) => .Some(app.json(a)), .None => .None })?
+    for k in ["held", "refused", "refused_at"] { kv.forget(k)? }
+    // what its webhook takes now, as `connect` set it
+    let said = it.updates.clone() ?? std.json.Value.Null
+    if said.is_array() {
+        let names: Vec<str> = []
+        for u in js.items(said) { if u is .Str { value } { names.push(value.clone()) } }
+        kv.put("updates", seq.first_of(names, 16))?
+    } else { kv.forget("updates")? }
+    kv.forget("elsewhere")?
+    Done { ok: true }
+}
+
+@derive(app.Shape) struct Claimed { claimed: bool }
+
+/// A run of `subscribe` holding its webhook to set it again, while no
+/// other run holds it (or one cut short has held it SUBSCRIBING_MS).
+fn subscribing(_: std.json.Value, _: app.Call) -> Claimed needs { app.Host } fails { base.Oops } {
+    if kv.read<i64>("subscribing")? is .Some(at) { if app.now() < at + SUBSCRIBING_MS { return Claimed { claimed: false } } }
+    kv.put("subscribing", app.now())?
+    Claimed { claimed: true }
+}
+
+@derive(app.Shape) struct Subscribed { outcome: str }
+
+/// Its webhook set again by `subscribe` (`taken`: it takes UPDATES now),
+/// found elsewhere than its inbox (so this list is not asked again until
+/// its owner connects it), or not answered (asked again next run); let go.
+fn subscribed(it: Subscribed, _: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    if it.outcome == "taken" { kv.put("updates", updates())? }
+    if it.outcome == "elsewhere" { kv.put("elsewhere", app.joined(UPDATES, ","))? }
+    kv.forget("subscribing")?
+    Done { ok: true }
+}
+
+/// Its owner takes the bot their Vault holds for this chat (setup.js),
+/// said before the token moves here: a page that lost the move's answer,
+/// or one opened again, offers that bot again until it connects.
+fn hold(_: std.json.Value, call: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    in_person(call, "sets it up")?
+    kv.put("held", true)?
+    Done { ok: true }
+}
+
+@derive(app.Shape) struct Link { link: str, code: str, expires: i64 }
+
+/// CODE_DIGITS random digits; the modulo's bias (2^32 is no multiple of
+/// 10^6) is under one part in four thousand, nothing a guess can use.
+fn new_code() -> str needs { app.Host } {
+    let b = app.random(4)
+    let n = (b[0].to_u64() | (b[1].to_u64() << 8) | (b[2].to_u64() << 16) | (b[3].to_u64() << 24)) % 1_000_000
+    // its leading noughts, by a digit before them
+    let padded = "${1_000_000 + n}"
+    padded[1..].clone()
+}
+
+fn pair(_: std.json.Value, call: app.Call) -> Link needs { app.Host } fails { base.Oops } {
+    in_person(call, "pairs it")?
+    let bot = bot_shown()? ?? fail base.oops("connect the bot first")
+    let nonce = app.hex(app.random(16))
+    let code = new_code()
+    let expires = app.now() + PAIRING_MS
+    let link = "https://t.me/${app.component(bot.username)}?start=$nonce"
+    kv.put("pairing", Pairing { nonce, code: .Some(code.clone()), expires, link: link.clone(), candidate: .None, misses: .Some(0) })?
+    Link { link, code, expires }
+}
+
+@derive(app.Shape) struct Proposal { @app.Shape(omit_empty) nonce: Option<str> = .None, @app.Shape(omit_empty) code: Option<str> = .None, user: i64, chat: i64, name: str }
+@derive(app.Shape) struct Proposed { proposed: bool, @app.Shape(omit_empty) conflict: Option<bool> = .None, @app.Shape(omit_empty) why: Option<str> = .None }
+
+fn unproposed(why: str) -> Proposed { Proposed { proposed: false, why: .Some(why.clone()) } }
+
+/// The inbox's run, with how an account answered the pairing: the nonce
+/// its link's `/start` carried, or the code it sent. The account that
+/// answers, while it holds, is proposed, never bound. Its inbox's records
+/// are its members' to read, so a member who saw either could call this
+/// with an account of its own choosing: the owner's own answer always
+/// comes too, so two accounts answering one pairing propose no one, and
+/// its owner pairs again. A code can be guessed, so each wrong one counts,
+/// from anyone, and the MISSES_MAX-th ends the pairing; a link that is
+/// not this pairing's is an earlier one's, no guess. `why` none was
+/// proposed: `expired` (no pairing holds: past its ten minutes,
+/// confirmed, let go or ended), `wrong` (not its code), `ended` (the
+/// wrong code that ended it).
+fn propose(it: Proposal, _: app.Call) -> Proposed needs { app.Host } fails { base.Oops } {
+    let p = kv.read<Pairing>("pairing")? ?? return unproposed("expired")
+    if app.now() > p.expires { return unproposed("expired") }
+    if it.nonce is .Some(nonce) {
+        if nonce != p.nonce { return unproposed("expired") }
+    } else if p.code.is_none() || it.code != p.code {
+        let misses = (p.misses ?? 0) + 1
+        if misses >= MISSES_MAX {
+            kv.forget("pairing")?
+            return unproposed("ended")
+        }
+        p.misses = .Some(misses)
+        kv.put("pairing", p)?
+        return unproposed("wrong")
+    }
+    if p.candidate is .Some(c) {
+        if c.user == it.user && c.chat == it.chat { return Proposed { proposed: true } }
+        kv.forget("pairing")?
+        return Proposed { proposed: false, conflict: .Some(true) }
+    }
+    p.candidate = .Some(Candidate { user: it.user, chat: it.chat, name: app.cut(it.name, 64) })
+    kv.put("pairing", p)?
+    Proposed { proposed: true }
+}
+
+@derive(app.Shape) struct User { user: i64 }
+@derive(app.Shape) struct Confirmed { paired: Named }
+
+fn confirm(it: User, call: app.Call) -> Confirmed needs { app.Host } fails { base.Oops } {
+    in_person(call, "confirms it")?
+    let none = base.oops("no account is waiting to be confirmed: pair again")
+    let p = kv.read<Pairing>("pairing")? ?? fail none
+    let c = p.candidate.clone() ?? fail none
+    if c.user != it.user || app.now() > p.expires { fail none }
+    kv.put("paired", Paired { user: c.user, chat: c.chat, name: c.name.clone(), bot: app.held(kv.get("bot")?, "id") })?
+    kv.forget("pairing")?
+    mend(.None)?
+    Confirmed { paired: Named { name: c.name } }
+}
+
+fn unpair(_: std.json.Value, call: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    in_person(call, "unpairs it")?
+    kv.forget("paired")?
+    kv.forget("pairing")?
+    Done { ok: true }
+}
+
+@derive(app.Shape) struct Update { update: i64, @app.Shape(omit_empty) chat: Option<std.json.Value> }
+@derive(app.Shape) struct Fresh { fresh: bool, bot: std.json.Value }
+
+/// An update taken once: Telegram sends one again until it hears a 2xx;
+/// one new, from `chat`, is that chat reaching this door again (`mend`).
+/// With the bot connected as it is taken, whose chat its message's id is
+/// in: a step's answer, so a run restarted after another bot connected
+/// still reads the one it took it with.
+fn seen(it: Update, _: app.Call) -> Fresh needs { app.Host } fails { base.Oops } {
+    let fresh = app.sql("INSERT INTO seen (update_id) VALUES (?) ON CONFLICT DO NOTHING RETURNING update_id", [app.of(it.update)])?.len()? == 1
+    let _ = app.sql("DELETE FROM seen WHERE update_id NOT IN (SELECT update_id FROM seen ORDER BY update_id DESC LIMIT ?)", [app.of(SEEN_MAX)])?
+    let chat = (it.chat ?? std.json.Value.Null).as_i64()
+    if fresh && chat.is_some() { mend(chat)? }
+    Fresh { fresh, bot: js.at(kv.get("bot")?, "id") }
+}
+
+@derive(app.Shape) struct Relayed { id: i64, @app.Shape(omit_empty) words: Option<str> = .None }
+@derive(app.Shape) struct Said { chat: i64, messages: Vec<Relayed>, seq: i64 }
+
+/// Telegram messages of chat `chat` that are chat record `seq`: its
+/// owner's message relayed (with the digest of what it said, `words`), or
+/// the messages an agent's reply went in. The newest SAID_MAX are kept,
+/// by message id (Telegram counts a chat's messages up); an edit's record
+/// takes its message's place.
+fn said(it: Said, _: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    for m in it.messages {
+        let _ = app.sql("INSERT INTO said (chat, message, seq, words) VALUES (?, ?, ?, ?) ON CONFLICT (chat, message) DO UPDATE SET seq = excluded.seq, words = excluded.words", [app.of(it.chat), app.of(m.id), app.of(it.seq), app.of(m.words)])?
+    }
+    let _ = app.sql("DELETE FROM said WHERE rowid NOT IN (SELECT rowid FROM said ORDER BY message DESC LIMIT ?)", [app.of(SAID_MAX)])?
+    Done { ok: true }
+}
+
+@derive(app.Shape) struct Quote { chat: i64, message: i64 }
+@derive(app.Shape) struct Quoted { seq: Option<i64>, words: Option<str> }
+
+/// The chat record Telegram message `message` is, or none, and the digest
+/// of what it said: one this connector relayed or sent, while it is kept.
+fn quoted(it: Quote, _: app.Call) -> Quoted needs { app.Host } fails { base.Oops } {
+    app.sql("SELECT seq, words FROM said WHERE chat = ? AND message = ?", [app.of(it.chat), app.of(it.message)])?.first<Quoted>()? ?? Quoted { seq: .None, words: .None }
+}
+
+@derive(app.Shape) struct Took { turn: str, chat: i64, message: i64, bot: std.json.Value }
+
+/// The Telegram message a turn answers, from the chat it came from, kept
+/// as `intake` publishes it (the turn's id is its record's), the latest
+/// TURNS_MAX. Only the bot connected now's: a message id is its chat with
+/// that bot's, and another connecting meanwhile cleared the rest (`known`).
+fn took(it: Took, _: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    if !app.same(.Some(it.bot.clone()), app.held(kv.get("bot")?, "id")) { return Done { ok: false } }
+    let _ = app.sql("INSERT INTO turns (turn, chat, message, at) VALUES (?, ?, ?, ?) ON CONFLICT (turn) DO NOTHING", [app.of(it.turn), app.of(it.chat), app.of(it.message), app.of(app.now())])?
+    let _ = app.sql("DELETE FROM turns WHERE turn NOT IN (SELECT turn FROM turns ORDER BY at DESC, turn LIMIT ?)", [app.of(TURNS_MAX)])?
+    Done { ok: true }
+}
+
+@derive(app.Shape) struct Turn { turn: str }
+/// A Telegram message, and its chat: `{chat, message}`, else nulls.
+@derive(app.Shape) struct Place { chat: Option<i64>, message: Option<i64> }
+
+/// The message turn `turn`'s reply answers, if it came from Telegram.
+fn answers(it: Turn, _: app.Call) -> Place needs { app.Host } fails { base.Oops } {
+    app.sql("SELECT chat, message FROM turns WHERE turn = ?", [app.of(it.turn)])?.first<Place>()? ?? Place { chat: .None, message: .None }
+}
+
+/// The account paired.
+@derive(app.Shape) struct Theirs { user: i64, chat: i64 }
+@derive(app.Shape) struct Menu { agent: str, commands: Vec<applib.Command>, relays: Vec<str>, seq: i64 }
+@derive(app.Shape) struct Route { api: str, paired: Option<Theirs>, bot: Option<BotShown>, menu: Option<Menu>, buttons: bool, resubscribe: bool }
+
+/// Where its runs talk to Telegram, and with whom: its bot, the account
+/// paired, its agent's menu as it posted it here, and whether its webhook
+/// takes taps on buttons (`buttons`: set by this release's `connect`).
+fn route(_: std.json.Value, _: app.Call) -> Route needs { app.Host } fails { base.Oops } {
+    let theirs: Option<Theirs> = .None
+    if kv.read<Paired>("paired")? is .Some(p) { theirs = .Some(Theirs { user: p.user, chat: p.chat }) }
+    let bot = bot_shown()?
+    let taken = kv.read<Vec<str>>("updates")? ?? []
+    let current = taken.len() == UPDATES.len
+    for u in UPDATES { if !seq.has(taken, u) { current = false } }
+    // set with another list than this release's, and not found elsewhere
+    // for this one: `subscribe` sets it again
+    let resubscribe = bot.is_some() && !current && kv.read<str>("elsewhere")? != .Some(app.joined(UPDATES, ","))
+    Route { api: kv.read<str>("api")? ?? TELEGRAM, paired: theirs, bot, menu: kv.read<Menu>("menu")?, buttons: seq.has(taken, "callback_query"), resubscribe }
+}
+
+@derive(app.Shape) struct Posted { agent: str, commands: std.json.Value, @app.Shape(omit_empty) relays: Option<std.json.Value>, @app.Shape(omit_empty) seq: Option<std.json.Value> }
+@derive(app.Shape) struct Kept { kept: bool }
+
+/// Its agent's menu, as `menu_synced` read it from its `commands` record
+/// `seq` on `work`: one posted before the menu kept (its run came late)
+/// is not kept, so a runtime's old commands never come back.
+fn menu(it: Posted, _: app.Call) -> Kept needs { app.Host } fails { base.Oops } {
+    let at = (it.seq ?? std.json.Value.Null).as_i64() ?? fail base.oops("a menu names its agent, its commands and its seq")
+    if kv.read<Menu>("menu")? is .Some(was) { if was.seq > at { return Kept { kept: false } } }
+    let body = app.object_of([("kind", js.text("commands")), ("agent", js.text(it.agent)), ("commands", it.commands.clone()), ("relays", it.relays.clone() ?? std.json.Value.Null)])
+    kv.put("menu", Menu { agent: it.agent.clone(), commands: applib.menu_of(body, it.agent) ?? [], relays: applib.relays_of(body), seq: at })?
+    Kept { kept: true }
+}

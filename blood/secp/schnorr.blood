@@ -1,0 +1,91 @@
+/// BIP-340: x-only keys, signatures of a 32-byte message, verification.
+/// UNAUDITED: see package.blood. Making a key and signing neither branch on
+/// a secret nor look one up in a table, but to refuse a scalar out of range.
+/// The arm64 code Blood 0.0.19 makes of it was read for branches and keeps
+/// to that; no other target's was, Wasm's among them.
+namespace fragment.secp
+
+/// BIP-340's lift_x: the curve's point with this x and an even y.
+priv fn lift(bytes: [u8]) -> Option<Affine> requires bytes.len == 32 {
+    let x = from_be(bytes)
+    if !fe_is_reduced(x) { return .None }
+    let y = fe_full(fe_sqrt(fe_add(fe_mul(fe_sq(x), x), [7, 0, 0, 0]))?)
+    .Some(Affine { x, y: if y[0] & 1 == 1 { fe_neg(y) } else { y } })
+}
+
+/// SHA-256(SHA-256(tag) || SHA-256(tag) || parts).
+priv fn tagged(tag: str, a: [u8], b: [u8], c: [u8]) -> [u8; 32] {
+    let name = std.crypto.sha256(tag)
+    let h = std.crypto.Sha256.new()
+    h.update(name)
+    h.update(name)
+    h.update(a)
+    h.update(b)
+    h.update(c)
+    h.finish()
+}
+
+priv fn scalar_of(digest: [u8; 32]) -> [u64; 4] { n_once(from_be(digest), 0) }
+
+/// A signing key: a scalar whose public point has an even y, and that
+/// point's x.
+pub struct SigningKey { priv d: [u64; 4], priv secret: [u8; 32], priv public: [u8; 32] }
+
+/// The key of a 32-byte secret; none for zero or a value past the order.
+pub fn SigningKey.from_bytes(secret: [u8]) -> Option<SigningKey> {
+    if secret.len() != 32 { return .None }
+    let d = from_be(secret)
+    if n_in_range(d) == 0 { return .None }
+    let at = times_g(d)
+    let even = pick(at.y[0] & 1, n_neg(d), d)
+    .Some(SigningKey { d: even, secret: to_be(even), public: to_be(at.x) })
+}
+
+/// The secret of its public key's even y, as k256's schnorr key keeps it:
+/// for half of all keys the negative of the one that was given.
+pub fn SigningKey.to_bytes(k: SigningKey) -> [u8; 32] { k.secret }
+
+/// Its x-only public key.
+pub fn SigningKey.public(k: SigningKey) -> [u8; 32] { k.public }
+
+/// The BIP-340 signature of message with aux as its auxiliary randomness.
+pub fn SigningKey.sign(k: SigningKey, message: [u8], aux: [u8; 32]) -> [u8; 64] {
+    let mask = tagged("BIP0340/aux", aux, b"", b"")
+    let masked = to_be(k.d)
+    for i in 0..32u64 { masked[i] = masked[i] ^ mask[i] }
+    let nonce = scalar_of(tagged("BIP0340/nonce", masked, k.public, message))
+    // a hash that is a multiple of the order: not found in practice
+    assert n_in_range(nonce) == 1
+    let at = times_g(nonce)
+    let r = to_be(at.x)
+    let kn = pick(at.y[0] & 1, n_neg(nonce), nonce)
+    let e = scalar_of(tagged("BIP0340/challenge", r, k.public, message))
+    let s = to_be(n_add(kn, n_mul(e, k.d)))
+    let out: [u8; 64] = [0; 64]
+    for i in 0..32u64 {
+        out[i] = r[i]
+        out[32 + i] = s[i]
+    }
+    out
+}
+
+/// Whether bytes name a public key: the x of a point on the curve.
+pub fn is_public_key(bytes: [u8]) -> bool {
+    if bytes.len() != 32 { return false }
+    lift(bytes) is .Some(_)
+}
+
+/// Whether signature is public's BIP-340 signature of message. Any size
+/// or value that names no key or signature is false, never a trap.
+pub fn verify(public: [u8], message: [u8], signature: [u8]) -> bool {
+    if public.len() != 32 || signature.len() != 64 { return false }
+    let .Some(q) = lift(public) else { return false }
+    let r = from_be(signature[0..32])
+    let s = from_be(signature[32..64])
+    if !fe_is_reduced(r) || less_n(s).1 == 0 { return false }
+    let e = scalar_of(tagged("BIP0340/challenge", signature[0..32], public, message))
+    let sum = times_two(s, n_neg(e), q)
+    if at_infinity(sum) { return false }
+    let at = affine(sum)
+    at.y[0] & 1 == 0 && at.x == r
+}

@@ -1,0 +1,161 @@
+/// "typing…", shown while its agent works on what its owner sent: whose
+/// turn runs here, and the message it is owed for. What is kept of it
+/// (`typing`, `turns`) is read as it is: an older release's has other keys,
+/// which stay.
+namespace telegram
+
+/// Telegram shows a chat action for 5 s at most, or until the bot's next
+/// message, so `typing` says it again this often while the agent works.
+const TYPING_EVERY_MS: i64 = 4000
+/// Its hard cap: about five minutes of "typing", three steps a round (a
+/// look, the action, a sleep) within a job's JOB_STEPS_MAX of 256, from the
+/// message however often a turn's start shows it again. A turn that ends
+/// with no answer here (an error, a card, silence) stops it.
+const TYPING_ROUNDS_MAX: i64 = 60
+const TYPING_MS_MAX: i64 = TYPING_ROUNDS_MAX * TYPING_EVERY_MS
+
+/// Whether a turn's record at `seq` on `work` is older than the newest one
+/// heard (`k`, the turns kept): its run came late, as a menu's may, so it
+/// changes nothing.
+fn late(k: std.json.Value, seq: Option<i64>) -> bool {
+    let heard = whole(k, "seq") ?? return false
+    (seq ?? return false) <= heard
+}
+
+/// Where the message `typing` shows its agent at work on stands
+/// (`phase`): `waiting` for it to start on anything, `working`, or `idle`
+/// (it answered, or its work here ended). A row an older release kept says
+/// `answered` instead.
+fn phase_of(t: std.json.Value) -> str {
+    applib.word(t, "phase") ?? if app.truthy(js.at(t, "answered")) { "idle" } else { "working" }
+}
+
+/// Keeps `t` with this phase.
+fn phase(t: std.json.Value, says: str) needs { app.Host } fails { base.Oops } { kv.put("typing", app.with(t, "phase", js.text(says)))? }
+
+/// The turn of its agent's running here, if one is.
+fn running() -> str needs { app.Host } fails { base.Oops } { applib.word(kv.get("turns")?, "running") ?? "" }
+
+fn paired_chat() -> Option<i64> needs { app.Host } fails { base.Oops } { whole(kv.get("paired")?, "chat") }
+
+@derive(app.Shape) struct Chat { @app.Shape(omit_empty) chat: Option<i64> }
+@derive(app.Shape) struct Id { id: i64 }
+@derive(app.Shape) struct Typing { id: i64, chat: Option<i64>, at: i64, phase: str }
+
+/// A relayed message the agent owes an answer, from chat `chat`: `typing`
+/// shows it working while this one is the latest owed (a newer message
+/// takes over), from now: at work at once if a turn of its agent's runs
+/// here (it waits its turn, or that turn takes it: an answer in words),
+/// else waiting on it.
+fn owe(it: Chat, _: app.Call) -> Id needs { app.Host } fails { base.Oops } {
+    let id = (whole(kv.get("typing")?, "id") ?? 0) + 1
+    kv.put("typing", Typing { id, chat: it.chat, at: app.now(), phase: if running()?.is_empty() { "waiting" } else { "working" } })?
+    Id { id }
+}
+
+@derive(app.Shape) struct Owing { @app.Shape(omit_empty) id: Option<i64>, @app.Shape(omit_empty) chat: Option<i64> }
+@derive(app.Shape) struct Owed { typing: bool, @app.Shape(omit_empty) why: Option<str>, waiting: bool }
+
+/// Whether `typing` run `id` shows its message worked on, to the account
+/// it came from (`chat`: none unpaired since, nor another paired), and
+/// whether its agent is still to start on anything since it came.
+fn owed(it: Owing, _: app.Call) -> Owed needs { app.Host } fails { base.Oops } {
+    let t = kv.get("typing")?
+    if whole(t, "id") != it.id { return Owed { typing: false, why: .Some("answered"), waiting: false } }
+    let phase = phase_of(t)
+    let waiting = phase == "waiting"
+    if it.chat.is_some() && paired_chat()? != it.chat { return Owed { typing: false, why: .Some("unpaired"), waiting } }
+    if phase == "idle" { return Owed { typing: false, why: .Some("answered"), waiting } }
+    if whole(t, "at") is .Some(at) { if app.now() - at >= TYPING_MS_MAX { return Owed { typing: false, why: .Some("cap"), waiting } } }
+    Owed { typing: true, why: .None, waiting }
+}
+
+@derive(app.Shape) struct InTurn { @app.Shape(omit_empty) turn: Option<str> }
+
+/// Its agent said something to them, in turn `turn`: a reply, or a
+/// question it waits on. One of a turn before the one running now (its
+/// run came late) stops nothing.
+fn answered(it: InTurn, _: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    let t = kv.get("typing")?
+    let now = running()?
+    let older = !now.is_empty() && it.turn.is_some() && it.turn != .Some(now)
+    if !t.is_null() && !older { phase(t, "idle")? }
+    Done { ok: true }
+}
+
+@derive(app.Shape) struct Heard { turn: str, @app.Shape(omit_empty) seq: Option<std.json.Value> }
+@derive(app.Shape) struct Running { running: Option<str>, seq: Option<i64> }
+@derive(app.Shape) struct Shown { @app.Shape(omit_empty) chat: Option<i64>, @app.Shape(omit_empty) id: Option<i64> }
+@derive(app.Shape) struct Again { again: Option<Shown> }
+
+/// A turn of its agent's started here (its record `seq` on `work`): it
+/// works (on the message owed, or on the turn before it, or a cut one's
+/// continuation), and typing that stopped as the turn before ended shows
+/// again, to the account its message came from, within its cap: a new
+/// run (`again`: its input), under a new id, so none before it still
+/// shows. A start older than what was heard since (its run came late)
+/// changes nothing.
+fn started(it: Heard, _: app.Call) -> Again needs { app.Host } fails { base.Oops } {
+    let seq = (it.seq ?? std.json.Value.Null).as_i64()
+    if late(kv.get("turns")?, seq) { return Again { again: .None } }
+    kv.put("turns", Running { running: .Some(it.turn.clone()), seq })?
+    let t = kv.get("typing")?
+    if t.is_null() { return Again { again: .None } }
+    let chat = whole(t, "chat")
+    let recent = match whole(t, "at") { .Some(at) => app.now() - at < TYPING_MS_MAX, .None => false }
+    if phase_of(t) != "idle" || !recent || chat.is_none() || paired_chat()? != chat {
+        phase(t, "working")?
+        return Again { again: .None }
+    }
+    let id = (whole(t, "id") ?? 0) + 1
+    phase(app.with(t, "id", app.number(id)), "working")?
+    Again { again: .Some(Shown { chat, id: .Some(id) }) }
+}
+
+/// A turn of its agent's ended here (its record `seq` on `work`): its work
+/// here ends (a chat's turns run one at a time), unless what was heard
+/// since is newer (its run came late).
+fn ended(it: Heard, _: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    let seq = (it.seq ?? std.json.Value.Null).as_i64()
+    if late(kv.get("turns")?, seq) { return Done { ok: true } }
+    kv.put("turns", Running { running: .None, seq })?
+    let t = kv.get("typing")?
+    if !t.is_null() { phase(t, "idle")? }
+    Done { ok: true }
+}
+
+@derive(app.Shape) struct Rounds { rounds: i64, why: str }
+@derive(app.Shape) struct Action { @app.Shape(omit_empty) chat_id: Option<i64>, action: str }
+
+/// "typing…" in chat `chat` while the agent works on message `id`, still
+/// paired: a look, the action, a sleep, a round; bounded by
+/// TYPING_ROUNDS_MAX, and by Telegram refusing it (a shut door fetches
+/// nothing). A look then the action, so an answer sent leaves at most one
+/// action already on its way. Past its rounds, a message its agent never
+/// started on (asleep and not woken: out of credit, say) is said so, as
+/// the chat's page says it, where Finite says why; one whose turn runs
+/// long just stops showing. Started by `intake`, and again by a turn's
+/// start once it stopped (`started`).
+fn typing(it: Shown, job: app.Job) -> Rounds needs { app.Host } fails { base.Oops } {
+    if job.via != "job" { return Rounds { rounds: 0, why: "only intake starts it" } }
+    let api = route_of(job)?.api
+    for rounds in 0..TYPING_ROUNDS_MAX {
+        let now = owed_now(job, it)?
+        if !now.typing {
+            let why = now.why ?? ""
+            if why == "cap" && now.waiting { not_picked_up(job, api, it) }
+            return Rounds { rounds, why }
+        }
+        let action = app.json(Action { chat_id: it.chat, action: "typing" })
+        let said = (try telegram(job, api, "sendChatAction", .Body(action))).ok() ?? return Rounds { rounds, why: "not sent" }
+        if !said.ok { return Rounds { rounds, why: "not sent" } }
+        job.sleep(TYPING_EVERY_MS)?
+    }
+    let now = owed_now(job, it)?
+    if now.waiting && (now.typing || now.why == .Some("cap")) { not_picked_up(job, api, it) }
+    Rounds { rounds: TYPING_ROUNDS_MAX, why: "cap" }
+}
+
+fn owed_now(job: app.Job, it: Shown) -> Owed needs { app.Host } fails { base.Oops } { job.call<Owing, Owed>("owed", Owing { id: it.id, chat: it.chat })? }
+
+fn not_picked_up(job: app.Job, api: str, it: Shown) needs { app.Host } { if it.chat is .Some(chat) { tell(job, api, chat, applib.NOT_PICKED_UP) } }

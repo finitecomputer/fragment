@@ -1,0 +1,211 @@
+namespace fragment.xtask.eval_sinks
+
+priv fn file(path: str, text: str) -> File {
+    File { path: "$path", lang: base.must(lang(path), "it holds code"), text: "$text" }
+}
+
+priv fn found(path: str, text: str) -> Vec<(u64, str)> {
+    hits(file(path, text)).map({ h => (h.line, h.name.clone()) })
+}
+
+test "swift comments and data do not evaluate a page" {
+    assert found("ios/Sources/Web.swift", "// web.evaluateJavaScript(source)\nlet label = \"evaluateJavaScript\"\nweb.load(request)\n").is_empty()
+    // text, however quoted: a raw string's `\(` is no interpolation, and
+    // an interpolation's own strings are text
+    for text in [
+        "let a = #\"\\(web.evaluateJavaScript(source))\"#\n",
+        "let b = \"\\(label(\"evaluateJavaScript(x)\"))\"\n",
+        "let c = \"\"\"\n  web.callAsyncJavaScript(source)\n  \"\"\"\n",
+        "let d = ##\"say \"#\\#(web.evaluateJavaScript(x))\"# then\"##\n",
+        "/* outer /* web.evaluateJavaScript(x) */ still a comment */\n",
+    ] {
+        assert found("ios/Sources/Web.swift", text).is_empty() // {text}
+    }
+}
+
+/// Goal: a planted use in each category fails the check, named by its
+/// file, line and name, in each language it can be written in. Method:
+/// each beside clean code, alone and in a check of both.
+test "a planted eval fails the check naming its line" {
+    let clean = file("cell/clean.mjs", "export const ok = 1;\n")
+    let planted: [(str, str, u64, str); 45] = [
+        ("ios/Sources/Web.swift", "// Native page scripts are not evaluated.\nweb.evaluateJavaScript(source)\n", 2, "evaluateJavaScript"),
+        ("ios/Sources/Async.swift", "try await web.callAsyncJavaScript(source, arguments: [:], in: nil, contentWorld: .page)\n", 1, "callAsyncJavaScript"),
+        // inside an interpolation, a string's code is code
+        ("ios/Sources/Said.swift", "let said = \"result: \\(try await web.evaluateJavaScript(source))\"\n", 1, "evaluateJavaScript"),
+        ("ios/Sources/Raw.swift", "let said = #\"a \"quote\" \\#(try await web.callAsyncJavaScript(source, arguments: [:], in: nil, contentWorld: .page))\"#\n", 1, "callAsyncJavaScript"),
+        ("ios/Sources/Lines.swift", "let said = \"\"\"\n  page:\n  \\(try await web.evaluateJavaScript(source))\n  \"\"\"\n", 3, "evaluateJavaScript"),
+        ("ios/Sources/Nested.swift", "let said = \"\\(f(\"\\(web.evaluateJavaScript(js))\"))\"\n", 1, "evaluateJavaScript"),
+        ("ios/Sources/After.swift", "let said = \"\\(g(\")\"))\"; web.callAsyncJavaScript(js)\n", 1, "callAsyncJavaScript"),
+        // DevTools, as a method on the wire and as a client's call
+        ("cell/src/card.rs", "async fn f() {\n    cdp.call(\"Runtime.evaluate\", json!({ \"expression\": js }), deadline).await?;\n}\n", 2, "Runtime.evaluate"),
+        ("crates/core/src/a.rs", "const M: &str = \"Runtime.callFunctionOn\";\n", 1, "callFunctionOn"),
+        ("cell/src/b.rs", "let m = format!(\"{domain}.callFunctionOn\");\n", 1, "callFunctionOn"),
+        ("cell/c.mjs", "await send(\"Runtime.compileScript\", { expression });\n", 1, "compileScript"),
+        ("images/hermes/d.py", "ws.send(json.dumps({\"method\": \"Page.addScriptToEvaluateOnNewDocument\"}))\n", 1, "addScriptToEvaluateOnNewDocument"),
+        ("images/bridge/src/e.rs", "let _ = \"Debugger.enable\";\n", 1, "Debugger."),
+        ("cell/f.mjs", "await client.Debugger.evaluateOnCallFrame({ expression });\n", 1, "Debugger."),
+        ("images/hermes/Dockerfile", "FROM x\nRUN python3 -c 'send(\"Runtime.evaluate\")'\n", 2, "Runtime.evaluate"),
+        // a page driver's
+        ("cell/g.mjs", "const title = await page.evaluate(() => document.title);\n", 1, ".evaluate("),
+        ("cell/src/h.rs", "let v = tab.evaluate(\"1 + 1\", false)?;\n", 1, ".evaluate("),
+        ("images/hermes/i.py", "page.evaluate(\"document.title\")\n", 1, ".evaluate("),
+        ("templates/j.js", "await page\n  .evaluateOnNewDocument(f);\n", 2, ".evaluateOnNewDocument("),
+        ("templates/k.js", "await context.addInitScript({ content });\n", 1, ".addInitScript("),
+        ("templates/l.js", "const t = await page.$$eval(\"h1\", (h) => h.textContent);\n", 1, ".$$eval("),
+        ("templates/m.js", "await page.$$$$eval (\"a\", f);\n", 1, ".$$$$eval("),
+        ("templates/n.js", "await page.evaluateHandle(() => window);\n", 1, ".evaluateHandle("),
+        // JavaScript's own
+        ("cell/o.mjs", "ok();\neval(text);\n", 2, "eval"),
+        ("cell/p.mjs", "eval (text);\n", 1, "eval"),
+        ("cell/q.mjs", "(0, eval)(text);\n", 1, "eval"),
+        ("cell/r.mjs", "globalThis.eval(text);\n", 1, "eval"),
+        ("cell/s.mjs", "globalThis[\"eval\"](text);\n", 1, "eval"),
+        ("cell/t.mjs", "const run = new Function(\"return 1\");\n", 1, "Function("),
+        ("cell/u.mjs", "const self_ = Function(\"return this\")();\n", 1, "Function("),
+        ("cell/v.mjs", "const run = new Function\n  (\"a\", body);\n", 1, "Function("),
+        ("cell/w.mjs", "setTimeout(\"tick()\", 10);\n", 1, "setTimeout"),
+        ("cell/x.mjs", "window.setInterval(\n  `tick()`, 10);\n", 1, "setInterval"),
+        ("cell/y.mjs", "await import(name);\n", 1, "import("),
+        ("cell/z.mjs", "await import(\"./\" + name);\n", 1, "import("),
+        ("cell/aa.mjs", "await import(`./$${name}.js`);\n", 1, "import("),
+        ("cell/ab.mjs", "await import(\"data:text/javascript,export default 1\");\n", 1, "import("),
+        ("cell/ac.mjs", "await import(URL.createObjectURL(new Blob([code])));\n", 1, "import("),
+        ("cell/ad.mjs", "const s = `$${eval(text)}`;\n", 1, "eval"),
+        // a page's inline script, at its line in the page
+        ("templates/x/site/index.html", "<!doctype html>\n<p>eval(x) is a word here</p>\n<script type=\"module\">\n  const a = 1;\n  eval(a);\n</script>\n", 5, "eval"),
+        // the JavaScript a Rust string carries, and js_sys's evaluators
+        ("cell/src/ae.rs", "const SCRIPT: &str = r#\"<script>\n  setTimeout(\"go()\", 1);\n</script>\"#;\n", 2, "setTimeout"),
+        ("cell/src/af.rs", "let page = format!(\"<p>{x}</p>\\\n    <script>eval(\\\"{y}\\\")</script>\");\n", 2, "eval"),
+        ("cell/src/ag.rs", "let v = js_sys::eval(&source)?;\n", 1, "eval"),
+        ("cell/src/ah.rs", "let f = js_sys::Function::new_no_args(&body);\n", 1, "js_sys::Function"),
+        // An arbitrary Rust string need not be valid JS. Acorn's strict
+        // parser rejects this; its loose parser discards the eval.
+        ("cell/src/ai.rs", "let fragment = r#\"/\neval(source);\"#;\n", 2, "eval"),
+    ]
+    check([clean.clone()], [])?
+    let names: sorted.Set<str> = sorted.Set.of(seq.map(planted, { x => x.3.clone() }))
+    assert names == sorted.Set.of(seq.map(REFUSED, { pair => pair.0.clone() })) // each refused name is planted, and each found is one REFUSED says why of
+    for (path, text, line, name) in planted {
+        assert found(path, text) == [(line, name.clone())] // {path}
+        let err = "${base.refusal((try check([file("cell/clean.mjs", clean.text), file(path, text)], [])))}"
+        assert err.contains("$path:$line: $name (") // {err}
+        assert !err.contains("cell/clean.mjs") // only the planted file is named: {err}
+    }
+}
+
+/// Goal: what only looks like a refused use passes: identifiers that
+/// contain one, comments that say the rule, the DevTools the cards use,
+/// strings that are data, and a literal module. Method: one file per
+/// language, each read as its language reads it.
+test "look alikes pass" {
+    let clean = [
+        (
+            "cell/src/card.rs",
+            "//! never Runtime.evaluate, Runtime.callFunctionOn or Debugger.enable\n/// the card refuses `page.evaluate(` and eval(\n/* a block /* nested: Runtime.evaluate */ still a comment: eval( */\nfn evaluate_rule<'a>(x: &'a str) -> &'a str { x }\nfn f() {\n\x20   let runtime_evaluate = 1;\n\x20   let q = '\"'; let r = \"Runtime.exceptionThrown\";\n\x20   for domain in [\"Page\", \"Runtime\", \"Log\"] { cdp.call(&format!(\"{domain}.enable\"), json!({})); }\n\x20   cdp.call(\"Page.navigate\", json!({ \"url\": u })); cdp.call(\"Page.captureScreenshot\", json!({}));\n\x20   let f: js_sys::Function = Reflect::get(obj, &method.into())?.into();\n\x20   let e = \"retrieval and medieval\"; let g = r#type; let h = \"https://a//b\";\n\x20   let i = MyDebugger.x; let j = self.evaluated(); let k = rule.evaluate_all(x);\n}\n",
+        ),
+        (
+            "cell/shell/clean.js",
+            "// never eval(text) or new Function(body), nor setTimeout(\"code\")\n/* nor import(name), nor Runtime.evaluate */\nimport { a } from \"./a.mjs\";\nimport \"./side.mjs\";\nconst m = await import(\"./lazy.mjs\");\nconst n = await import('./lazy.mjs', { with: { type: \"json\" } });\nconst u = import.meta.url;\nretrieval(1); isFunction(x); evaluate_(y); const evaluator = 1;\nsetTimeout(() => tick(), 10); setInterval(tick, 1000);\nconst f = function (x) { return x; };\nif (x instanceof Function) Function.prototype.call.call(f);\nconst s = \"eval(x) is only text\"; const t = 'new Function(\"a\")';\nconst re = /\"eval\\(/g; const half = a / b / c; const url = \"https://x\"; // eval(\nconst tpl = `eval($${a}) is text, $${\"Function(\" + b}`;\nx.import(name); obj.$$evaluate(1); page.evaluated(); sum.evaluateLater;\n",
+        ),
+        ("templates/a/site/index.html", "<!doctype html>\n<!-- eval(x) -->\n<p>Runtime.evaluate</p>\n<script src=\"./app.js\"></script>\n<script>\n  // eval(x)\n  const a = 1;\n</script>\n"),
+        ("images/hermes/clean.py", "# never Runtime.evaluate, page.evaluate( or eval(\nimport os\nprint(\"evaluate later\")\nx = \"#\" + 'no # comment'\n\"\"\"Docs: Debugger. ends a sentence.\"\"\"\n"),
+    ]
+    for (path, text) in clean {
+        assert found(path, text) == [] // {path}
+    }
+}
+
+/// Goal: the walk reads what ships and nothing else, places every
+/// tracked directory, and refuses a stale entry or an unplaced one.
+/// Method: listed paths of each kind, then the lists checked against a
+/// tracked set with each entry, one missing, and one more directory.
+test "the walk reads runtime code and places every directory" {
+    let paths = [
+        "cell/src/card.rs",
+        "cell/shell/shell.js",
+        "cell/shell/vendor/split-grid.js",
+        "cell/shell/style.css",
+        "templates/todo/site/index.html",
+        "images/hermes/Dockerfile",
+        "images/hermes/preload.py",
+        "ios/Sources/FragmentWebSheet.swift",
+        "ios/Tests/DeviceIdentityTests.swift",
+        "ios/UITests/FragmentUITests.swift",
+        "images/bridge/tests/docker.rs",
+        "cli/tests/mcp.rs",
+        "crates/core/src/lib.rs",
+        "crates/e2e/src/browser.rs",
+        "xtask/src/main.rs",
+        "docs/MODEL.md",
+        "README.md",
+    ]
+    let selected = select(paths)?
+    let read = selected
+    assert read == [
+            ("cell/src/card.rs", Lang.Rust),
+            ("cell/shell/shell.js", Lang.JavaScript),
+            ("templates/todo/site/index.html", Lang.Html),
+            ("images/hermes/Dockerfile", Lang.Hash),
+            ("images/hermes/preload.py", Lang.Hash),
+            ("ios/Sources/FragmentWebSheet.swift", Lang.Swift),
+            ("crates/core/src/lib.rs", Lang.Rust),
+        ]
+    assert (try select(["cell/src/lib.rs"])).is_err() // a walk without the cards is broken
+
+    let every = seq.joined(seq.joined(RUNTIME, NOT_RUNTIME).map({ pair => "${pair.0}x" }), ["Cargo.toml"])
+    placed(sorted.Set.of(every.clone()))?
+    assert (try placed(sorted.Set.of(every.filter({ p => !p.starts_with("crates/nip98/") })))).is_err() // a RUNTIME entry with nothing tracked is stale
+    assert (try placed(sorted.Set.of(every.filter({ p => !p.starts_with(".cargo/") })))).is_err() // a NOT_RUNTIME entry with nothing tracked is stale
+    for new in ["crates/new/src/lib.rs", "agent/index.mjs"] {
+        let err = "${base.refusal((try placed(sorted.Set.of(seq.joined(every, ["$new"])))))}"
+        assert err.contains(new) // {err}
+    }
+}
+
+/// Goal: an exception exempts its file's name and nothing else, and a
+/// stale one fails.
+test "an exception is exact and never stale" {
+    let planted = file("cell/src/card.rs", "let _ = \"Runtime.evaluate\";\n")
+    check([planted.clone()], [("cell/src/card.rs", "Runtime.evaluate", "a reason")])?
+    assert (try check([planted.clone()], [("cell/src/card.rs", "callFunctionOn", "another name")])).is_err() // another name's entry exempts nothing
+    assert (try check([planted.clone()], [("cell/src/other.rs", "Runtime.evaluate", "elsewhere")])).is_err() // another file's entry exempts nothing
+    let err = "${base.refusal((try check([file("cell/src/card.rs", "fn f() {}\n")], [("cell/src/card.rs", "Runtime.evaluate", "a reason")])))}"
+    assert err.contains("ALLOWED names Runtime.evaluate in cell/src/card.rs") // {err}
+}
+
+/// Goal: the repo's runtime code runs no string as script, and the walk
+/// reaches the cards, the Worker's entry, the shell, the templates, the
+/// images' bridge, boot, screens and Python, and the CLI; while the e2e's
+/// harness, which the walk leaves out, would be refused (the rules find
+/// its real uses).
+test "the repo runs no string as script" {
+    provide { task.Host } {
+        let root = fragment.devstack.repo_root()
+        let files = sources(root)?
+        for path in [
+            CARDS,
+            "crates/core/src/card/heard.rs",
+            "cell/entry.mjs",
+            "cell/shell/shell.js",
+            "cell/src/share.rs",
+            "templates/todo/app.mjs",
+            "templates/todo/site/index.html",
+            "images/bridge/src/main.rs",
+            "images/hermes/boot/src/main.rs",
+            "images/hermes/screen/index.html",
+            "images/hermes/preload.py",
+            "images/hermes/Dockerfile",
+            "cli/src/main.rs",
+        ] {
+            assert files.any({ f => f.path == path }) // {path} is read
+        }
+        assert files.all({ f => !f.path.starts_with("crates/e2e/") && !f.path.contains("/tests/") && !fragment.xtask.js_syntax.vendored(f.path) })
+        check(files, ALLOWED)?
+
+        let harness = "crates/e2e/src/browser.rs"
+        let text = sh.read_text(paths.join(root, harness))?
+        let harness = hits(File { path: harness.clone(), lang: Lang.Rust, text })
+        assert harness.any({ h => h.name == "Runtime.evaluate" }) // the e2e's own Runtime.evaluate is found: {harness:?}
+    }
+}

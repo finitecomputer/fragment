@@ -1,0 +1,106 @@
+/// The store's gates to the physical world (docs/design.md, Testing):
+/// the remote and the cache file. The clock is a number the caller passes
+/// in. Everything behind them is pure, and the simulator shims both.
+namespace fpac_store
+
+/// The remote, as the contract has it (docs/contract.md).
+pub trait RemoteGate {
+    /// `buf.len()` bytes of `name` from `offset`: the bytes read (fewer
+    /// only at the object's end), or None when it is absent.
+    fn get_range(mut me: Self, name: str, offset: u64, mut buf: [u8]) -> Option<u64> fails { fpac_remote.RemoteError }
+    /// All of `name`, checked against the checksum stored with it.
+    fn get(mut me: Self, name: str, sink: ([u8]) -> ()) -> Option<u64> fails { fpac_remote.RemoteError }
+    /// Put-if-absent.
+    fn put(mut me: Self, name: str, body: [u8]) -> fpac_remote.Put fails { fpac_remote.RemoteError }
+    /// The open's next reads, named at once: a gate that can fetch in
+    /// parallel may, and answer the calls that follow from what it
+    /// fetched (each with the same checks as a call of its own). Every
+    /// round trip an open waits for is about 100 ms on R2 (docs/spike.md,
+    /// P5), so the open asks for its pages, its first segment headers and
+    /// its pack's head in one round. A gate that can't ignores it.
+    fn prefetch(mut me: Self, _asks: [Ask]) {}
+}
+
+/// One read an open will make.
+@derive(Eq, Hash)
+pub enum Ask {
+    /// All of an object (`get`).
+    Whole(str),
+    /// `len` bytes from `offset` (`get_range`).
+    Range { name: str, offset: u64, len: u64 },
+}
+
+impl<S: fpac_remote.http.Stream> RemoteGate for fpac_remote.Remote<S> {
+    fn get_range(mut me: fpac_remote.Remote<S>, name: str, offset: u64, mut buf: [u8]) -> Option<u64> fails { fpac_remote.RemoteError } {
+        fpac_remote.Remote.get_range(mut me, name, offset, mut buf)?
+    }
+    fn get(mut me: fpac_remote.Remote<S>, name: str, sink: ([u8]) -> ()) -> Option<u64> fails { fpac_remote.RemoteError } {
+        fpac_remote.Remote.get(mut me, name, { b => sink(b) })?
+    }
+    fn put(mut me: fpac_remote.Remote<S>, name: str, body: [u8]) -> fpac_remote.Put fails { fpac_remote.RemoteError } {
+        fpac_remote.Remote.put(mut me, name, body)?
+    }
+    fn prefetch(mut me: fpac_remote.Remote<S>, _asks: [Ask]) {}
+}
+
+/// What the cache file says when it fails (the Rust's `std::io::Error`).
+@derive(Eq)
+pub struct CacheError {
+    pub says: str,
+    /// Its disk is full (`ErrorKind::StorageFull`).
+    pub storage_full: bool,
+}
+
+impl Show for CacheError {
+    fn show(e: CacheError, mut out: str) { out.push(e.says) }
+}
+
+/// The cache file on the container's own disk: one extent's bytes at a
+/// time, by its number. Its contents die with the container.
+pub trait CacheGate {
+    fn read(mut me: Self, extent: u64, mut buf: [u8]) fails { CacheError }
+    fn write(mut me: Self, extent: u64, bytes: [u8]) fails { CacheError }
+    /// The extent reads as zeros from now on.
+    fn punch(mut me: Self, extent: u64) fails { CacheError }
+    /// Keeps the extent's bytes as they are now, apart, for the cut
+    /// segment `seq` that named them: a write is about to change them
+    /// before that segment is built (copy on write).
+    fn shadow_save(mut me: Self, extent: u64, seq: u64) fails { CacheError }
+    /// The bytes `shadow_save` kept, into `buf`; the copy is then freed.
+    fn shadow_take(mut me: Self, extent: u64, seq: u64, mut buf: [u8]) fails { CacheError }
+}
+
+/// A cache in memory: tests and the simulator.
+pub struct MemCache {
+    pub extents: sorted.Map<u64, Vec<u8>>,
+    pub shadows: sorted.Map<(u64, u64), Vec<u8>>,
+}
+
+pub fn MemCache.default() -> MemCache {
+    MemCache { extents: sorted.Map.new(), shadows: sorted.Map.new() }
+}
+
+impl CacheGate for MemCache {
+    fn read(mut me: MemCache, extent: u64, mut buf: [u8]) fails { CacheError } {
+        match me.extents.get_view(extent) {
+            .Some(b) => {
+                let _ = std.slice.copy_bytes(mut buf, b.view_of())
+            }
+            .None => buf.fill(0),
+        }
+    }
+    fn write(mut me: MemCache, extent: u64, bytes: [u8]) fails { CacheError } {
+        let _ = me.extents.insert(extent, std.slice.to_vec(bytes))
+    }
+    fn punch(mut me: MemCache, extent: u64) fails { CacheError } {
+        let _ = me.extents.remove(extent)
+    }
+    fn shadow_save(mut me: MemCache, extent: u64, seq: u64) fails { CacheError } {
+        let now = me.extents.get(extent) ?? Vec.zeroed_u8(fpac_format.limits.EXTENT_BYTES.to_u64())
+        assert me.shadows.insert((extent, seq), now).is_none() // one copy per extent and segment
+    }
+    fn shadow_take(mut me: MemCache, extent: u64, seq: u64, mut buf: [u8]) fails { CacheError } {
+        let b = me.shadows.remove((extent, seq)) ?? fail CacheError { says: "no such shadow", storage_full: false }
+        let _ = std.slice.copy_bytes(mut buf, b.view_of())
+    }
+}

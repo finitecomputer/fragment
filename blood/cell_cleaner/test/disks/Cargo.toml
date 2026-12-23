@@ -1,0 +1,17 @@
+# Makes the disks the cleaner is compared on, with FPAC's own store at the
+# commit crates/core pins: cargo run --release -- OUT (its target dir out of
+# the checkout: CARGO_TARGET_DIR). A workspace of its own, in nobody's.
+[package]
+name = "cleaner-disks"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+fragment-core = { path = "../../../../crates/core" }
+fpac-store = { git = "https://github.com/finitecomputer/fpac", rev = "61c454c529a4963183401384f757150b7c7b5486" }
+fpac-remote = { git = "https://github.com/finitecomputer/fpac", rev = "61c454c529a4963183401384f757150b7c7b5486" }
+sha2 = "0.10"
+serde_json = "1"

@@ -1,0 +1,367 @@
+/// `fragment-box run`: what starts, in what order, and what ends it.
+namespace fragment.box.stack
+
+/// How long a start waits for the engine to answer its health. The
+/// engine's unit starts before Fragment's (install.md Step 11, `After=`),
+/// but it answers only once it is ready: on a fresh box, or after a
+/// reboot, Fragment's first start can come first, finding no socket yet,
+/// one this user may not open yet, or an earlier run's, refusing.
+pub const ENGINE_WAIT: u64 = 60 * 1_000_000_000
+
+/// `answers` asked until it answers, for `bound` at most, saying so when
+/// it has to wait (with what it said first) and once it answered. Past the
+/// bound, what it says last.
+priv fn until_answers(bound: u64, answers: || -> Result<(), base.Oops>) needs { task.All } fails { base.Oops } {
+    let t0 = os.Instant.now()
+    let waited = false
+    let bound_s = bound / 1_000_000_000
+    // bounded: `bound`, a look every 500 ms
+    loop {
+        match answers() {
+            .Ok(_) => {
+                if waited { os.line("fragment-box: the engine answered after ${base.short_time(t0.elapsed())}") }
+                return
+            }
+            .Err(e) => {
+                if t0.elapsed() >= bound { fail base.within(e, "the engine did not answer within $bound_s s") }
+                if !waited {
+                    os.line("fragment-box: waiting up to $bound_s s for the engine to answer: $e")
+                    waited = true
+                }
+                os.sleep_ms(std.num.min(500, bound / 1_000_000))
+            }
+        }
+    }
+}
+
+/// The runtime and its engine: the release's celld and esbuild, the
+/// config's sandcastle engine, which must answer now, and the node's
+/// settings (`celld_settings`, with its share of memory, `node_mib`),
+/// which the release's celld must take.
+pub fn celld_tools(config: fragment.box.config.Config, release: fragment.box.release.Release, node_mib: Option<u64>) -> fragment.devstack.celld.CelldTools needs { task.All } fails { base.Oops } {
+    let engine = fragment.devstack.celld.Engine.Krun(config.engine.clone())
+    engine.check()?
+    let celld = release.bin("celld")
+    let settings = celld_settings(config, node_mib)?
+    takes_box_settings(celld, settings)?
+    fragment.devstack.celld.CelldTools { celld, esbuild: release.bin("esbuild"), engine, settings }
+}
+
+/// Runs the box until a stop is asked for (systemd's SIGINT to the unit's
+/// group, or SIGTERM), and then ends clean. Its node or OpenBao ending by
+/// itself, whatever its status (a crash, or a node that fenced itself),
+/// from the node's start on, is an error, so the unit running it starts it
+/// again.
+pub fn run(config: fragment.box.config.Config, release: fragment.box.release.Release) needs { task.All } fails { base.Oops } {
+    let state = State { root: config.state_dir.clone() }
+    state.prepare(release)?
+    // held until the run ends: before anything starts or cleans up
+    let running = state.hold_run()?
+    let ended = try run_held(config, release, state)
+    running.close()
+    ended?
+}
+
+/// `run`, its state this run's alone.
+priv fn run_held(config: fragment.box.config.Config, release: fragment.box.release.Release, state: State) needs { task.All } fails { base.Oops } {
+    let engine = fragment.devstack.celld.Engine.Krun(config.engine.clone())
+    until_answers(ENGINE_WAIT, { => try engine.check() })?
+    // a split that overfills the machine is `check`'s to refuse: a start
+    // says so and goes on, its node drawing its lines in the whole machine
+    // as before, rather than leave the box down after an upgrade. Either
+    // way the box tells celld its share, so a `MEMORY_VAR` the box's own
+    // environment holds never reaches it; only a machine whose memory it
+    // can't read leaves celld to find its own, as celld does
+    let split: Option<Split> = match (try memory_split(ENGINE_CONFIG, MEMINFO)) {
+        .Ok(split) => .Some(split),
+        .Err(e) => {
+            os.line("fragment-box: warning: $e. Until then chats and pages take their lines from the whole machine, and may be refused while computers are busy")
+            .None
+        }
+    }
+    let node_mib: Option<u64> = match split {
+        .Some(split) => .Some(split.node_mib),
+        .None => whole_machine(),
+    }
+    let tools = celld_tools(config, release, node_mib)?
+    for slot in config.workers_ai_slots {
+        os.line("fragment-box: models.$slot is left on Workers AI, which no box has: each call to it fails")
+    }
+    let box_of = Box { config: config.clone(), release: release.clone(), state: state.clone(), split, tools }
+    let stack = fragment.devstack.Stack.new()
+    let ended = scope {
+        let work = fork { stack.run() }
+        let ended = try box_of.on_stack(stack)
+        stack.close()
+        std.tasks.Task.join_ok(move work)
+        ended
+    }
+    stack.free()
+    ended?
+}
+
+/// The machine's whole memory, for a node whose share the split does not
+/// say; none, said, where it can't be read.
+priv fn whole_machine() -> Option<u64> needs { os.All } {
+    match (try machine_mib(MEMINFO)) {
+        .Ok(mib) => .Some(mib),
+        .Err(e) => {
+            os.line("fragment-box: warning: $e: its node finds its memory itself")
+            .None
+        }
+    }
+}
+
+/// One run: what it runs from, and how it split the machine.
+priv struct Box {
+    config: fragment.box.config.Config,
+    release: fragment.box.release.Release,
+    state: State,
+    split: Option<Split>,
+    tools: fragment.devstack.celld.CelldTools,
+}
+
+/// The run from its signals on.
+priv fn Box.on_stack(me: Box, stack: fragment.devstack.Stack) needs { task.All } fails { base.Oops } {
+    // From here on a stop (systemd's SIGINT to the unit's group) reaches the
+    // node, which stops itself, while this process outlives it to say how
+    // the run ended. Any other termination kills what this process started.
+    // Before anything starts, so nothing is left unwatched. Nothing on the
+    // engine is removed here: the node keeps the agents' computers
+    // (`KEEP_VAR`) for its next start, where each agent's takes its own
+    // back, and a box builds no image (`computer_image`), so its node never
+    // starts celld's image builder.
+    let interrupt = fragment.devstack.signals.outlive_interrupt(stack)?
+    let termination = fragment.devstack.signals.on_termination(stack)?
+    let ended = scope {
+        let hears = fork { termination.run(stack, { signal => stopped_by(signal) }) }
+        let ended = try me.planned(stack, mut interrupt)
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move hears)
+        ended
+    }
+    termination.free()
+    ended?
+}
+
+/// What a termination signal does, once what the process started is killed.
+priv fn stopped_by(signal: i32) -> Result<(), base.Oops> needs { os.All } {
+    let said = try fragment.devstack.signals.print("fragment-box: signal $signal: stopped the node; its computers stay on the engine for its next start")
+    if said is .Ok(_) {
+        // a stop asked for (an operator's SIGTERM), as the unit's SIGINT is
+        os.exit<()>(0)
+    }
+    said
+}
+
+/// The run from its deployment's plan on, its door up beside it.
+priv fn Box.planned(me: Box, stack: fragment.devstack.Stack, mut interrupt: fragment.devstack.signals.Interrupt) needs { task.All } fails { base.Oops } {
+    let Plan { fleet, door } = plan(me.config, me.release, me.state)?
+    match move (try fragment.identity_door.serve.Door.start(move door)) {
+        .Err(e) => me.cut_short(stack, base.oops("the identity door: $e"), mut interrupt)?,
+        .Ok(door) => {
+            let ended = scope {
+                let serving = fork { door.serves() }
+                let ended = try me.served(stack, move fleet, mut interrupt)
+                door.stop()
+                std.tasks.Task.join_ok(move serving)
+                ended
+            }
+            door.free()
+            ended?
+        }
+    }
+}
+
+/// The start, judged once: a stop asked for during it (systemd's SIGINT,
+/// or a SIGTERM, whose own task ends the process) is no failure, whatever
+/// it cut short; anything else that ended it is. Once started, until its
+/// end.
+priv fn Box.served(me: Box, stack: fragment.devstack.Stack, move fleet: fragment.devstack.Fleet, mut interrupt: fragment.devstack.signals.Interrupt) needs { task.All } fails { base.Oops } {
+    match move (try me.start(stack, move fleet, mut interrupt)) {
+        .Ok(started) => me.watched(stack, move started, mut interrupt)?,
+        .Err(e) => me.cut_short(stack, e, mut interrupt)?,
+    }
+}
+
+/// A start that ended before its node was ready: fine when a stop was
+/// asked for, else `e`.
+priv fn Box.cut_short(_me: Box, stack: fragment.devstack.Stack, e: base.Oops, mut interrupt: fragment.devstack.signals.Interrupt) needs { task.All } fails { base.Oops } {
+    fragment.devstack.signals.wait_if_terminating(stack)
+    os.line("fragment-box: stopped before its node was ready; its computers stay on the engine for its next start")
+    if interrupt.settle()? {
+        os.line("fragment-box: stopped during its start, as asked")
+        return
+    }
+    fail e.clone()
+}
+
+/// A started box until a stop is asked for, or its node or OpenBao ends.
+priv fn Box.watched(me: Box, stack: fragment.devstack.Stack, move started: Started, mut interrupt: fragment.devstack.signals.Interrupt) needs { task.All } fails { base.Oops } {
+    let Started { node, took, bao, bao_took, renewer } = move started
+    // the public inbox, when its operator turned it on, once the node holds
+    // the platform's port (so no delivery reaches anything else there), and
+    // after a start that refused nothing it serves (a second run fails on
+    // the node's ports first). Until then a sender's delivery finds no
+    // socket and Funnel answers it 502, which the sender sends again. One
+    // that won't start leaves the box serving its tailnet, and says why
+    let inbox = match move (try public_inbox(stack, me.config, me.state)) {
+        .Ok(inbox) => move inbox,
+        .Err(e) => {
+            os.line("fragment-box: the public inbox did not start, so outside senders' deliveries are refused: $e")
+            Vec.new_linear<fragment.devstack.public_inbox.PublicInbox>()
+        }
+    }
+    let socket: Option<str> = if inbox.len() == 1 { .Some(inbox[0].socket()) } else { .None }
+    for line in me.ready_lines(node.base, node.log, took, bao_took, socket) {
+        os.line(line)
+    }
+    // until a stop is asked for, or the node or OpenBao ends by itself,
+    // which fails the run, whatever its status (devstack's watch.blood)
+    let end = try fragment.devstack.watch.until_end(stack, move node, bao[..], mut interrupt)
+    if end is .Ok(end) {
+        os.line("fragment-box: ${end.line()}; its computers left running stay on the engine for its next start")
+    }
+    Vec.drain_with(move bao, { move b => b.free() })
+    Vec.drain_with(move inbox, { move i => i.free() })
+    renewer.free()
+    end?.result()?
+}
+
+/// What a box that is ready says of itself.
+priv fn Box.ready_lines(me: Box, front: str, log: str, took: u64, bao_took: u64, socket: Option<str>) -> Vec<str> needs { task.All } {
+    let (config, release, m) = (me.config.clone(), me.release.clone(), me.release.manifest.clone())
+    let image = match (try computer_image(release, config)) { .Ok(v) => js.word(v, "image"), .Err(_) => "" }
+    let said: Vec<str> = [
+        "fragment-box ${m.version}: ready in ${base.short_time(took)} at ${config.platform_url} (its front door: $front)",
+        "  release:   ${release.dir} (${m.commit}, schema ${m.schema}, ${m.celld})",
+        "  sign-in:   the identity door at ${config.door_url} (127.0.0.1:${config.ports.door}), signing people in at ${config.provider.issuer}",
+        "  fragments: <name>.${config.fragments}",
+        "  computers: on the engine at ${config.engine}, image $image",
+        "  doors:     ${doors_said(release)}",
+    ]
+    if (try me.tools.engine.health()) is .Ok(.Some(health)) {
+        for line in machines(health) { said.push("             $line") }
+    }
+    let egress = match seq.find(me.tools.settings, { s => s.0 == SERVICES_VAR }) { .Some((_, v)) => v, .None => "" }
+    said.push("  secrets:   OpenBao at 127.0.0.1:${config.ports.openbao} (ready in ${base.short_time(bao_took)})")
+    said.push("  egress:    public addresses only, and the box's own $egress")
+    said.push("  handlers:  up to $HANDLER_BUDGET_S s each (one alarm's wall, and a minute)")
+    if me.split is .Some(split) { said.push("  ${split.line()}") }
+    said.push("  code:      ${config.codestore.url} (org ${config.codestore.org})")
+    said.push("  state:     ${me.state.root}")
+    said.push(match (config.public_inbox, socket) {
+        (.Some(p), .Some(at)) => "  inbox:     public at ${p.url}: POST /api/f/<name>/inbox alone, through $at",
+        (.Some(p), .None) => "  inbox:     public at ${p.url} did not start (above): outside senders are refused",
+        (.None, _) => "  inbox:     tailnet only (no public_inbox)",
+    })
+    said.push("  ${messengers_said(config, release)}")
+    said.push("  node log:  $log")
+    said
+}
+
+/// The public inbox's proxy (`fragment_devstack::public_inbox`) on the
+/// state directory's socket, in front of the node's front door, when the
+/// config turns it on.
+pub fn public_inbox(stack: fragment.devstack.Stack, config: fragment.box.config.Config, state: State) -> Vec<fragment.devstack.public_inbox.PublicInbox> needs { task.All } fails { base.Oops } {
+    let none = Vec.new_linear<fragment.devstack.public_inbox.PublicInbox>()
+    if config.public_inbox.is_none() { return move none }
+    let opts = fragment.devstack.public_inbox.Options {
+        socket: state.public_inbox(),
+        upstream_port: config.ports.platform,
+        platform_url: config.platform_url.clone(),
+        limits: fragment.devstack.public_inbox.Limits.BOX,
+    }
+    match move (try fragment.devstack.public_inbox.PublicInbox.start(stack, opts)) {
+        .Ok(inbox) => none.push(move inbox),
+        .Err(e) => {
+            Vec.drain_with(move none, { move i => i.free() })
+            fail base.within(e, "the public inbox")
+        }
+    }
+    move none
+}
+
+/// What a started box runs: its node, ready, and beside it OpenBao, the
+/// door and the renewal of the node's token.
+priv struct Started {
+    node: fragment.devstack.Node,
+    took: u64,
+    /// One.
+    bao: Vec<fragment.devstack.openbao.OpenBao>,
+    bao_took: u64,
+    renewer: fragment.devstack.openbao.Renewer,
+}
+
+/// Starts the door, OpenBao and the node, until the node is ready. A stop
+/// asked for before OpenBao or the node begins, which could not reach it,
+/// ends the start before it does; one after reaches it, and ends the start
+/// as it exits. OpenBao is watched from the node's start on: its end before
+/// the node is ready fails the start at once, not at the start's bound (a
+/// day).
+priv fn Box.start(me: Box, stack: fragment.devstack.Stack, move fleet: fragment.devstack.Fleet, mut interrupt: fragment.devstack.signals.Interrupt) -> Started needs { task.All } fails { base.Oops } {
+    not_asked(mut interrupt)?
+    let opts = fragment.devstack.openbao.Options { dir: me.state.openbao(), port: me.config.ports.openbao, audit: false }
+    let (bao, bao_took) = fragment.devstack.openbao.OpenBao.start(stack, me.release.bin("openbao"), opts) catch { e => fail base.oops("OpenBao: $e") }
+    match move (try me.start_node(stack, move fleet, bao, mut interrupt)) {
+        .Ok((node, took, renewer)) => {
+            let one = Vec.new_linear<fragment.devstack.openbao.OpenBao>()
+            one.push(move bao)
+            Started { node: move node, took, bao: move one, bao_took, renewer: move renewer }
+        }
+        .Err(e) => {
+            bao.free()
+            fail e
+        }
+    }
+}
+
+/// The node, on the release's cell, its secrets in `bao`, whose token is
+/// renewed from here on.
+priv fn Box.start_node(me: Box, stack: fragment.devstack.Stack, move fleet: fragment.devstack.Fleet, bao: fragment.devstack.openbao.OpenBao, mut interrupt: fragment.devstack.signals.Interrupt) -> (fragment.devstack.Node, u64, fragment.devstack.openbao.Renewer) needs { task.All } fails { base.Oops } {
+    fleet.secrets = .OpenBao(bao.target())
+    write_project(me.release, me.state.node())?
+    fleet.configure(.None, me.state.node())?
+    let renewer = fragment.devstack.openbao.Renewer.start(stack, bao.target(), fragment.devstack.openbao.RENEW_EVERY)
+    match move (try me.node_beside(stack, bao, mut interrupt)) {
+        .Ok((node, took)) => (move node, took, move renewer),
+        .Err(e) => {
+            renewer.free()
+            fail e
+        }
+    }
+}
+
+/// The node, ready, `bao` running until it was.
+priv fn Box.node_beside(me: Box, stack: fragment.devstack.Stack, bao: fragment.devstack.openbao.OpenBao, mut interrupt: fragment.devstack.signals.Interrupt) -> (fragment.devstack.Node, u64) needs { task.All } fails { base.Oops } {
+    let opts = fragment.devstack.NodeOptions { project: me.state.node(), listener: fragment.devstack.hold_port(me.config.ports.platform)?, log_dir: me.state.logs(), own_group: false }
+    if (try not_asked(mut interrupt)) is .Err(e) {
+        opts.free()
+        fail e
+    }
+    os.line("fragment-box ${me.release.manifest.version}: starting its node (a first start pulls the agents' image, a few GB)")
+    let exit: std.sync.Mutex<Option<proc.Status>> = std.sync.Mutex.new(Option<proc.Status>.None)
+    let started = try fragment.devstack.celld.start_within(stack, me.tools, opts, READY_WITHIN, { => still_runs(bao, exit) })
+    opts.free()
+    let exited = std.sync.Mutex.into_inner(move exit)
+    match move started {
+        .Ok(x) => move x,
+        .Err(e) => {
+            let status = exited ?? fail e
+            let log = bao.layout().log()
+            fail base.oops("OpenBao exited by itself ($status) before the node was ready, so the node was stopped: the run fails, so its supervisor starts it again. The end of its log, $log:\n${fragment.devstack.watch.tail(log)}")
+        }
+    }
+}
+
+/// Whether `bao` runs; its exit, noted in `exit`, ends the node's start.
+priv fn still_runs(bao: fragment.devstack.openbao.OpenBao, exit: std.sync.Mutex<Option<proc.Status>>) -> Result<(), base.Oops> needs { task.All } {
+    let .Some(status) = bao.exited() else { return .Ok(()) }
+    exit.with({ mut at => at = .Some(status) })
+    .Err(base.oops("OpenBao exited ($status) before the node was ready"))
+}
+
+/// Refused once a stop was asked for.
+priv fn not_asked(mut interrupt: fragment.devstack.signals.Interrupt) needs { os.All } fails { base.Oops } {
+    if interrupt.heard() { fail base.oops("a stop was asked for") }
+}

@@ -1,0 +1,119 @@
+/// What an agent on the platform hears in a chat (docs/chat-records.md,
+/// "`chat`"): the record a wake names starts a turn of its, or nothing.
+/// The rule is the bridge's (images/bridge/src/engine.rs, `addressed`),
+/// less what the platform's runtime does not do yet: another agent's words
+/// (a hand-off), a door's and the platform's own records start nothing.
+namespace fragment.core.heard
+
+/// The agent that may answer, as its chat's members name it: its identity
+/// (an npub), its name and its agent fragment's label, either of which a
+/// mention names it by.
+pub struct Me {
+    pub identity: str,
+    pub name: str,
+    pub label: str,
+}
+
+/// One of the chat's members: an npub, whether it is an agent, and when it
+/// was added.
+pub struct Member {
+    pub principal: str,
+    pub agent: bool,
+    pub added_at: i64,
+}
+
+/// A record of the chat, as the platform keeps it: its principal (an npub,
+/// `anon:…` or `platform`), who wrote it (`author`, absent on an older
+/// record), when, and its body.
+pub struct Said {
+    pub principal: str,
+    pub author: Option<str>,
+    pub at: i64,
+    pub body: std.json.Value,
+}
+
+/// A message the agent answers: its words, who asked (the record's
+/// principal), and whether app code wrote it, so that no one asked.
+@derive(Eq)
+pub struct Message {
+    pub text: str,
+    pub asker: str,
+    pub code: bool,
+}
+
+/// The message `said` is for `me`, among `members`, or none. A person's
+/// message, or app code's, posted since `me` joined is answered when its
+/// `to` names `me`; with no `to`, when it mentions `me`, else when `me` is
+/// the lead (the first agent added).
+pub fn heard(me: Me, members: [Member], said: Said) -> Option<Message> {
+    if said.principal.starts_with(fragment.core.npub.ANON_PREFIX) || (said.author is .Some("door" | "platform" | "agent")) {
+        return .None
+    }
+    let mine = seq.find(members, { m => m.principal == me.identity })?
+    let from_agent = said.principal == me.identity || members.any({ m => m.agent && m.principal == said.principal })
+    if from_agent || said.at < mine.added_at {
+        return .None
+    }
+    let o = said.body
+    let (words, to): (str, Vec<std.json.Value>) = if o.is_str() {
+        (o.as_str()?, [])
+    } else {
+        if js.object(o).is_none() || (o.get_view("kind").is_some() && js.at(o, "kind") != js.text("message")) || o.get_view("heard").is_some() {
+            return .None
+        }
+        (js.at(o, "text").as_str()?, js.items(js.at(o, "to")))
+    }
+    let text = base.trimmed(words)
+    if text.is_empty() {
+        return .None
+    }
+    let answers = match to.is_empty() {
+        false => to.any({ t => t.as_str() == .Some(me.identity.clone()) }),
+        true => mentions(text).any({ w => std.text.eq_ignore_ascii_case(w, me.name) || std.text.eq_ignore_ascii_case(w, me.label) }) || lead(members) == .Some(me.identity.clone()),
+    }
+    (if answers { .Some(Message { text: "$text", asker: "${said.principal}", code: said.author == .Some("code") }) } else { .None })
+}
+
+/// The chat's lead: its first agent added (by `added_at`, then principal).
+priv fn lead(members: [Member]) -> Option<str> {
+    let agents: Vec<(i64, str)> = seq.keep(members, { m => m.agent }).map({ m => (m.added_at, m.principal.clone()) })
+    seq.least(agents).map({ move a => a.1 })
+}
+
+/// The words a text `@mentions`, lower case: `[A-Za-z0-9_-]+` after an
+/// `@` that no word character comes before (as the bridge's
+/// `records::mentions` reads them).
+pub fn mentions(text: str) -> Vec<str> {
+    let bytes = base.bytes(text)
+    let out: Vec<str> = []
+    let i = 0u64
+    // bounded by the text's length: each pass moves `i` forward
+    while i < bytes.len() {
+        if bytes[i] == '@' && !(i > 0 && word(bytes[i - 1])) {
+            let start = i + 1
+            let end = start + seq.take_while(bytes[start..], { b => word(b) || b == '-' }).len()
+            if end > start {
+                out.push(std.text.ascii_lower_str(text[start..end].clone()))
+            }
+            i = std.num.max(end, i + 1)
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn word(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+/// Whether a turn in a chat may draw on all of its agent's memory: only
+/// where no one but the agent's owner may read it (`visibility` `members`,
+/// the chat theirs) and its members are only them and the agent. Another's
+/// agent reads for its owner, and the owner's other agents for whoever
+/// asks them; anywhere else a turn draws on that chat's memory alone.
+/// Npubs, as the chat lists them.
+pub fn owner_alone(me: str, owner: str, chat_owner: str, visibility: str, members: [str]) -> bool {
+    visibility == "members" && chat_owner == owner && members.all({ m => m == owner || m == me })
+}
+

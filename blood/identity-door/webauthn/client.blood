@@ -1,0 +1,51 @@
+/// What a browser says it asked an authenticator for: `clientDataJSON`
+/// (WebAuthn, 5.8.1).
+namespace fragment.identity_door.webauthn
+
+pub struct Client {
+    /// `webauthn.create` or `webauthn.get`.
+    pub kind: str,
+    pub challenge: Vec<u8>,
+    pub origin: std.url.Url,
+    pub cross_origin: Option<bool>,
+}
+
+/// Nothing uses it (browsers have dropped it), but one out of shape is
+/// refused.
+@derive(std.Json)
+priv struct TokenBinding {
+    priv status: str,
+    @std.Json(default: true)
+    priv id: Option<str>,
+}
+
+/// Reads it: JSON through and through, the members known given once, and
+/// any other let be.
+pub fn Client.read(bytes: [u8]) -> Client fails { Error } {
+    client_data(bytes) catch { _ => fail Error.ParseJson }
+}
+
+priv fn client_data(bytes: [u8]) -> Client fails { std.json.Bad } {
+    let _ = js.parse_bytes(bytes)?
+    let at = 0u64
+    let f = js.fields(bytes, mut at, 0)?
+    let kind: str = f.need("type")?
+    let challenge: B64 = f.need("challenge")?
+    let origin: str = f.need("origin")?
+    let cross_origin: Option<bool> = f.need("crossOrigin")?
+    let _binding: Option<TokenBinding> = f.need("tokenBinding")?
+    let origin = base.url(origin) catch { e => fail js.refused(0, e.says) }
+    Client { kind, challenge: challenge.bytes, origin, cross_origin }
+}
+
+/// Whether what a browser names is the origin the door has: scheme, host
+/// and port. One that has none of its own (an app's `android:…`) is only
+/// ever itself.
+priv fn same_origin(said: std.url.Url, ours: std.url.Url) -> bool {
+    if said.href() == ours.href() {
+        return true
+    }
+    let (.Some(a), .Some(b)) = (base.port(said), base.port(ours)) else { return false }
+    let (.Some(at), .Some(home)) = (base.host(said), base.host(ours)) else { return false }
+    said.scheme == ours.scheme && a == b && at == home
+}

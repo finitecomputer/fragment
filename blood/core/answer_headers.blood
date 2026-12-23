@@ -1,0 +1,129 @@
+/// The security headers every answer of the cell carries, by the host it
+/// answers on (docs/security/http-headers.md, for the CASA assessment):
+/// HSTS on every host reached over HTTPS, and a `frame-ancestors` floor
+/// on the platform's answers, on its own host and on every fragment's
+/// (`floor`); a fragment app's own answers are left to the app. Pure: the
+/// cell sets them (cell/src/lib.rs `fetch` and `route`'s `framing_floor`).
+///
+/// The floor goes only on an answer that names no `frame-ancestors` of
+/// its own, and into that answer's own policy (`with_frame_floor`): a
+/// page that says who may frame it (the shell's pages, sign-in's, the
+/// updating notice, a frame's answer: `frames::ancestors`, a page any
+/// page may frame) keeps its policy as it came, and no answer gets a
+/// second policy beside its own.
+namespace fragment.core.answer_headers
+
+/// `Strict-Transport-Security`: a year, the value the HSTS preload list
+/// asks as its minimum and scanners expect. Without `includeSubDomains`:
+/// the platform's domain has names the cell does not answer (a
+/// preview's, `www`'s, mail's), and HSTS that covered them would bind
+/// them to HTTPS from here, which only their own answers may decide.
+/// Each fragment's host is answered here and so carries its own. No
+/// `preload`: the list requires `includeSubDomains`.
+pub const HSTS: str = "max-age=31536000"
+
+/// The HSTS value for an answer that arrived on `scheme`: only over
+/// HTTPS, since a browser ignores the header on plain HTTP and a local
+/// fleet (`http://127.0.0.1:8790`) must stay reachable as it is.
+pub fn hsts(scheme: str) -> Option<str> {
+    (if std.text.eq_ignore_ascii_case(scheme, "https") { .Some(HSTS) } else { .None })
+}
+
+/// The platform's host: only its own pages may frame its answers (the
+/// shell frames `/share` and `/auth/frame` there), wherever they show
+/// (`Shown`). `X-Frame-Options` says the same to a browser without CSP,
+/// where it can: it cannot name an embedder.
+pub fn platform_frame_ancestors(shown: fragment.core.frames.Shown) -> str {
+    "frame-ancestors ${shown.at_home()}"
+}
+pub const PLATFORM_FRAME_OPTIONS: str = "SAMEORIGIN"
+
+/// The platform's answers on a fragment's host: the fragment's own pages
+/// and the platform's (the shell shows every fragment in a frame), the
+/// policy a stranger's answer to a frame already gets (`frames::ancestors`),
+/// so a browser without Fetch Metadata, or a scan, sees it too. No `X-Frame-Options`:
+/// it cannot name a second origin, and `SAMEORIGIN` would break the shell.
+pub fn fragment_frame_ancestors(shown: fragment.core.frames.Shown) -> str {
+    "frame-ancestors ${fragment.core.frames.ancestors(fragment.core.frames.Framed.Stranger, shown)}"
+}
+
+/// Who made an answer, by its host and, on a fragment's, by its maker:
+/// the floor is chosen for each (`floor`).
+@derive(Copy, Eq)
+pub enum Answered {
+    /// The platform's host, or any host that is no fragment's or computer's.
+    Platform,
+    /// A fragment's host (its own, a claimed address), the platform's own
+    /// answer there: a sign-in hop, a refusal, an error.
+    FragmentPlatform,
+    /// A fragment's host, its app's own answer: a page, a file.
+    FragmentApp,
+    /// A computer's host (`computer::framed_by` frames its every answer).
+    Computer,
+}
+
+/// The `frame-ancestors` floor an answer gets when it names none, and the
+/// `X-Frame-Options` beside it. `None` for an app's own answer: who may
+/// frame a published page is its app's to say, so a publisher's page may
+/// embed it wherever it could before this floor; a frame's
+/// navigation, with Fetch Metadata, still gets the cell's own policy
+/// beside the app's (`bound`). `None` for a computer's, framed already.
+pub fn floor(answered: Answered, shown: fragment.core.frames.Shown) -> Option<(str, Option<str>)> {
+    match answered {
+        .Platform => .Some((platform_frame_ancestors(shown), (if (!shown.embedded()) { .Some(PLATFORM_FRAME_OPTIONS) } else { .None }))),
+        .FragmentPlatform => .Some((fragment_frame_ancestors(shown), .None)),
+        .FragmentApp | .Computer => .None,
+    }
+}
+
+/// The `Content-Security-Policy` value an answer leaves with, given the
+/// one it carries (`existing`: its policies joined by commas, as a
+/// browser and `Headers` join them) and its host's `frame-ancestors`
+/// floor. `None` when one of its policies already names
+/// `frame-ancestors`: who may frame it is that answer's own decision (a
+/// page meant to be framed by any page says `*`; a frame's answer says
+/// `frames::ancestors`), kept as it came. Otherwise the floor goes into
+/// its last policy, so the answer still carries one header and as many
+/// policies as it had, never a second policy beside its own; with no
+/// policy at all, the floor alone.
+pub fn with_frame_floor(existing: Option<str>, floor: str) -> Option<str> {
+    assert directive_name(floor) == .Some("frame-ancestors") && !floor.contains(";") && !floor.contains(",") // a floor is one frame-ancestors directive: {floor:?}
+    let existing = (existing ?? "")
+    if names_directive(existing, "frame-ancestors") {
+        return .None
+    }
+    let own = unended(existing)
+    .Some(match own.is_empty() {
+        true => "$floor",
+        false => "$own; $floor",
+    })
+}
+
+/// Whether some policy in a `Content-Security-Policy` header value names
+/// the directive `name` at all.
+priv fn names_directive(header: str, name: str) -> bool {
+    header.split(",").any({ policy => first_directive(policy, name).is_some() })
+}
+
+/// A policy's first directive called `name` (directive names are ASCII
+/// case-insensitive), the one a browser enforces.
+priv fn first_directive(policy: str, name: str) -> Option<str> {
+    policy.split(";").find({ d => (directive_name(d) is .Some(n) && std.text.eq_ignore_ascii_case(n, name)) })
+}
+
+/// A directive's first word.
+priv fn directive_name(directive: str) -> Option<str> {
+    let words = base.words(directive)
+    if words.is_empty() { .None } else { .Some(words[0].clone()) }
+}
+
+/// A policy without the separators and ASCII whitespace it ends in.
+priv fn unended(policy: str) -> str {
+    let bytes = base.bytes(policy)
+    let end = bytes.len()
+    while end > 0 && seq.has(b" \t\n\x0c\r;,", bytes[end - 1]) {
+        end -= 1
+    }
+    policy[..end].clone()
+}
+

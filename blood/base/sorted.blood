@@ -1,0 +1,350 @@
+/// Rust's `BTreeMap` and `BTreeSet` as the ported code uses them, with
+/// JSON (std's own have none, and an impl for them may only live in std).
+/// Entries are a sorted `Vec`: the maps here are small and bounded, so an
+/// insert's move is cheaper than a tree's walk.
+namespace sorted
+
+@derive(Eq)
+pub struct Map<K, V> {
+    priv entries: Vec<(K, V)>,
+}
+
+impl<K, V> std.Default for Map<K, V> {
+    fn default() -> Self {
+        Map { entries: [] }
+    }
+}
+
+pub fn Map.new<K, V>() -> Map<K, V> {
+    Map { entries: [] }
+}
+
+/// These pairs, a key's last value winning.
+pub fn Map.of<K: Ord, V>(move pairs: Vec<(K, V)>) -> Map<K, V> {
+    let m: Map<K, V> = Map.new<K, V>()
+    for (k, v) in move pairs {
+        let _ = m.insert(k, v)
+    }
+    m
+}
+
+priv fn put_at<T>(mut xs: Vec<T>, i: u64, move x: T) {
+    xs.insert(i, x) catch { NotFound => base.broken("place answers a place in it") }
+}
+
+/// Where `k` is, or would go.
+priv fn Map.place<K: Ord, V>(m: Map<K, V>, k: K) -> (u64, bool) {
+    let lo = 0u64
+    let hi = m.entries.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.entries[mid].0 < k { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, lo < m.entries.len() && !(k < m.entries[lo].0))
+}
+
+/// Puts `v` at `k`; what was there.
+pub fn Map.insert<K: Ord, V>(mut m: Map<K, V>, move k: K, move v: V) -> Option<V> {
+    let (i, there) = m.place(k)
+    if there {
+        let old = m.entries.try_remove(i)
+        put_at(mut m.entries, i, (k, v))
+        return match old {
+            .Some(e) => .Some(e.1),
+            .None => .None,
+        }
+    }
+    put_at(mut m.entries, i, (k, v))
+    .None
+}
+
+pub fn Map.get_view<K: Ord, V>(m: Map<K, V>, k: K) -> Option<view V> from { m } {
+    let (i, there) = m.place(k)
+    if there { .Some(m.entries[i].1) } else { .None }
+}
+
+pub fn Map.get<K: Ord, V: Clone>(m: Map<K, V>, k: K) -> Option<V> {
+    let (i, there) = m.place(k)
+    if there { .Some(m.entries[i].1.clone()) } else { .None }
+}
+
+/// `m[&k]`: what is there, looked at in place; the program stops when
+/// nothing is.
+pub fn Map.at<K: Ord, V>(m: Map<K, V>, k: K) -> view V from { m } {
+    let (i, there) = m.place(k)
+    assert there // the map holds the key it is indexed by
+    m.entries[i].1
+}
+
+pub fn Map.contains<K: Ord, V>(m: Map<K, V>, k: K) -> bool {
+    m.place(k).1
+}
+
+pub fn Map.remove<K: Ord, V>(mut m: Map<K, V>, k: K) -> Option<V> {
+    let (i, there) = m.place(k)
+    if !there {
+        return .None
+    }
+    match m.entries.try_remove(i) {
+        .Some(e) => .Some(e.1),
+        .None => .None,
+    }
+}
+
+/// Edits the value at `k`, put there as `first` when there is none:
+/// `*m.entry(k).or_insert(first) += …`.
+pub fn Map.edit<K: Ord, V>(mut m: Map<K, V>, move k: K, move first: V, f: (mut V) -> ()) {
+    let (i, there) = m.place(k)
+    if !there {
+        put_at(mut m.entries, i, (k, first))
+    }
+    f(mut m.entries[i].1)
+}
+
+/// The entry at `k`, held to change it in place: `let e = m.get_mut(k)?`,
+/// then `e[0].1.n += 1`. One entry, so `[0]` is it and `.1` its value; its
+/// key is not to be changed.
+pub fn Map.get_mut<K: Ord, V>(mut m: Map<K, V>, k: K) -> Option<[(K, V)]> from { m } {
+    let (i, there) = m.place(k)
+    if !there {
+        return .None
+    }
+    .Some(m.entries.slice_mut(i, i + 1))
+}
+
+/// `m.get_mut(k).expect(why)`.
+pub fn Map.held<K: Ord, V>(mut m: Map<K, V>, k: K, why: str) -> [(K, V)] from { m } {
+    let (i, there) = m.place(k)
+    if !there {
+        base.broken<()>(why)
+    }
+    m.entries.slice_mut(i, i + 1)
+}
+
+/// `m.entry(k).or_insert(first)`, held as `get_mut` holds it.
+pub fn Map.entry<K: Ord, V>(mut m: Map<K, V>, move k: K, move first: V) -> [(K, V)] from { m, k, first } {
+    let (i, there) = m.place(k)
+    if !there {
+        put_at(mut m.entries, i, (k, first))
+    }
+    m.entries.slice_mut(i, i + 1)
+}
+
+/// Every entry, to change its value: `let es = m.entries_mut()`,
+/// `for e in mut es { e.1.n += 1 }`.
+pub fn Map.entries_mut<K, V>(mut m: Map<K, V>) -> [(K, V)] from { m } {
+    let n = m.entries.len()
+    m.entries.slice_mut(0, n)
+}
+
+pub fn Map.len<K, V>(m: Map<K, V>) -> u64 {
+    m.entries.len()
+}
+
+pub fn Map.is_empty<K, V>(m: Map<K, V>) -> bool {
+    m.entries.is_empty()
+}
+
+pub fn Map.clear<K, V>(mut m: Map<K, V>) {
+    m.entries.clear()
+}
+
+/// Every entry, in order: `for (k, v) in m.entries_view()`.
+pub fn Map.entries_view<K, V>(m: Map<K, V>) -> [(K, V)] from { m } {
+    m.entries.view_of()
+}
+
+pub fn Map.pairs<K: Clone, V: Clone>(m: Map<K, V>) -> Vec<(K, V)> {
+    m.entries.clone()
+}
+
+pub fn Map.keys<K: Clone, V>(m: Map<K, V>) -> Vec<K> {
+    let out: Vec<K> = []
+    for e in m.entries {
+        out.push(e.0.clone())
+    }
+    out
+}
+
+pub fn Map.values<K, V: Clone>(m: Map<K, V>) -> Vec<V> {
+    let out: Vec<V> = []
+    for e in m.entries {
+        out.push(e.1.clone())
+    }
+    out
+}
+
+pub fn Map.retain<K, V>(mut m: Map<K, V>, keep: (K, V) -> bool) {
+    m.entries.retain({ e => keep(e.0, e.1) })
+}
+
+pub fn Map.first<K: Clone, V: Clone>(m: Map<K, V>) -> Option<(K, V)> {
+    if m.is_empty() { .None } else { .Some(m.entries[0].clone()) }
+}
+
+pub fn Map.last<K: Clone, V: Clone>(m: Map<K, V>) -> Option<(K, V)> {
+    if m.is_empty() { .None } else { .Some(m.entries[m.len() - 1].clone()) }
+}
+
+/// The entries of `from` up to, not with, `to`: `range(from..to)`.
+pub fn Map.between<K: Ord + Clone, V: Clone>(m: Map<K, V>, from: K, to: K) -> Vec<(K, V)> {
+    let out: Vec<(K, V)> = []
+    let i = m.place(from).0
+    while i < m.len() && m.entries[i].0 < to {
+        out.push(m.entries[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// A key as its JSON object spells it.
+pub trait Key {
+    fn spell(k: Self) -> str;
+    fn read(s: str) -> Option<Self>;
+}
+
+impl Key for str {
+    fn spell(k: Self) -> str {
+        k.clone()
+    }
+    fn read(s: str) -> Option<Self> {
+        .Some(s.clone())
+    }
+}
+
+/// A number keys an object as its decimal text, as serde_json writes one.
+impl Key for i64 {
+    fn spell(k: Self) -> str {
+        "$k"
+    }
+    fn read(s: str) -> Option<Self> {
+        nums.read_i64(s)
+    }
+}
+
+impl Key for u64 {
+    fn spell(k: Self) -> str {
+        "$k"
+    }
+    fn read(s: str) -> Option<Self> {
+        nums.read_u64(s)
+    }
+}
+
+impl<K: Key + Ord, V: std.Json> std.Json for Map<K, V> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        for e in x.entries {
+            o.field(e.0.spell(), e.1)
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let m: Map<K, V> = Map.new<K, V>()
+        for (name, v) in move js.fields(bytes, mut at, depth)?.each<V>()? {
+            let spelled: Option<K> = Key.read(name)
+            let k = spelled ?? fail std.json.Bad { at: start, field: .Some(name.clone()), expected: "a key", found: .Str }
+            let _ = m.insert(k, v)
+        }
+        m
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a map")
+    }
+}
+
+/// `BTreeSet`.
+@derive(Eq)
+pub struct Set<T> {
+    priv items: Vec<T>,
+}
+
+impl<T> std.Default for Set<T> {
+    fn default() -> Self {
+        Set { items: [] }
+    }
+}
+
+pub fn Set.new<T>() -> Set<T> {
+    Set { items: [] }
+}
+
+pub fn Set.of<T: Ord>(move items: Vec<T>) -> Set<T> {
+    let s: Set<T> = Set.new<T>()
+    for x in move items {
+        let _ = s.insert(x)
+    }
+    s
+}
+
+priv fn Set.place<T: Ord>(s: Set<T>, x: T) -> (u64, bool) {
+    let lo = 0u64
+    let hi = s.items.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.items[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, lo < s.items.len() && !(x < s.items[lo]))
+}
+
+/// Whether it was new.
+pub fn Set.insert<T: Ord>(mut s: Set<T>, move x: T) -> bool {
+    let (i, there) = s.place(x)
+    if !there {
+        put_at(mut s.items, i, x)
+    }
+    !there
+}
+
+pub fn Set.remove<T: Ord>(mut s: Set<T>, x: T) -> bool {
+    let (i, there) = s.place(x)
+    if there {
+        let _ = s.items.try_remove(i)
+    }
+    there
+}
+
+pub fn Set.contains<T: Ord>(s: Set<T>, x: T) -> bool {
+    s.place(x).1
+}
+
+pub fn Set.len<T>(s: Set<T>) -> u64 {
+    s.items.len()
+}
+
+pub fn Set.is_empty<T>(s: Set<T>) -> bool {
+    s.items.is_empty()
+}
+
+pub fn Set.items_view<T>(s: Set<T>) -> [T] from { s } {
+    s.items.view_of()
+}
+
+/// `retain`.
+pub fn Set.retain<T: Clone>(mut s: Set<T>, keep: (T) -> bool) {
+    s.items = seq.keep(s.items, keep)
+}
+
+pub fn Set.list<T: Clone>(s: Set<T>) -> Vec<T> {
+    s.items.clone()
+}
+
+impl<T: Ord + std.Json> std.Json for Set<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        x.items.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let items: Vec<T> = std.Json.from_json_at(bytes, mut at, depth)?
+        Set.of(items)
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a list")
+    }
+}

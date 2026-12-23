@@ -1,0 +1,68 @@
+namespace fragment.xtask.dev_agent
+
+priv fn file_refused(text: str, key: Option<str>, says: str) {
+    let e = "${base.refusal((try models_file_of(text, key)))}"
+    assert e.contains(says) // {text}: {e}
+}
+
+priv fn config_refused(text: str, key: Option<str>, says: str) {
+    let e = "${base.refusal((try models_of(text, key)))}"
+    assert e.contains(says) // {text}: {e}
+}
+
+/// Goal: a self-hosted stack's models file runs its slots on this
+/// machine's server, priced by the slot, with its one key; a public
+/// server's plain http, and a slot priced by nothing, are refused.
+test "a models file runs on this machines server" {
+    let local = r#"{ // a model server on this box
+          "cheap": { "provider": "openai", "base_url": "http://127.0.0.1:18087/v1", "key": "local-key", "model": "local-27b", "price": { "input": 0, "output": 0 } },
+          "medium": { "provider": "openai", "base_url": "http://127.0.0.1:18087/v1", "key": "local-key", "model": "local-27b", "price": { "input": 0, "output": 0 } } }"#
+    let (cell, slots, key) = models_file_of(local, .Some("k\n"))?
+    assert (slots, key) == (["cheap", "medium"], "k") // read trimmed
+    assert cell.contains("127.0.0.1:18087") && !cell.contains("local-key") // {cell}
+
+    file_refused(local, .None, MODEL_KEY_FILE_ENV)
+    file_refused(local.replace("http://127.0.0.1:18087", "http://192.168.50.7:18087"), .Some("k"), "base_url")
+    file_refused(local.replace(r#", "price": { "input": 0, "output": 0 }"#, ""), .Some("k"), "price book")
+    file_refused(r#"{ "cheap": { "provider": "workers_ai", "model": "@cf/deepseek-ai/deepseek-v4.1-flash-1017" } }"#, .Some("k"), "Workers AI")
+}
+
+/// Goal: `--real-agent` runs real models as a deploy would, and only
+/// with their key. Method: example.jsonc's models (OpenRouter's), the
+/// preview's shape (comments and all), and each refusal: no models,
+/// Workers AI alone, two keys, no key, a deploy's own refusal.
+test "real agent models are a deployments with their one key" {
+    provide { task.Host } {
+        let example = sh.read_text(paths.join(fragment.devstack.repo_root(), EXAMPLE_CONFIG))?
+        let (cell, slots, key) = models_of(example, .Some("sk-or-test\n"))?
+        assert slots == ["cheap", "medium"]
+        assert key == "sk-or-test" // read trimmed
+        assert !cell.contains("fragment-openrouter-key") // the cell's models name no key: {cell}
+        assert cell.contains("workers_ai") // its Workers AI slots stay (on the fake): {cell}
+
+        let preview = r#"{ "zone": "finite.build", // the preview's, less the rest
+          "models": {
+            "cheap":  { "provider": "openai", "base_url": "https://openrouter.ai/api/v1", "key": "fragment-openrouter-key", "model": "deepseek/deepseek-v4.1-flash",
+                        "body": { "provider": { "zdr": true, "max_price": { "prompt": 0.15, "completion": 0.75 } } } },
+            "medium": { "provider": "openai", "base_url": "https://openrouter.ai/api/v1", "key": "fragment-openrouter-key", "model": "deepseek/deepseek-v4.1-flash",
+                        "body": { "provider": { "zdr": true, "max_price": { "prompt": 0.15, "completion": 0.75 } } } },
+            "fallback": { "provider": "workers_ai", "model": "@cf/deepseek-ai/deepseek-v4.1-flash-1017" } } }"#
+    assert models_of(preview, .Some("k"))?.1 == ["cheap", "medium"]
+
+
+    config_refused(r#"{ "zone": "x" }"#, .Some("k"), "names no models")
+    config_refused(r#"{ "models": { "cheap": { "provider": "workers_ai", "model": "@cf/deepseek-ai/deepseek-v4.1-flash-1017" } } }"#, .Some("k"), "Workers AI")
+    config_refused(
+        r#"{ "models": { "cheap": { "provider": "openai", "base_url": "https://openrouter.ai/api/v1", "key": "k1", "model": "z-ai/glm-5.3-flash",
+                                        "body": { "provider": { "max_price": { "prompt": 0.15, "completion": 0.5 } } } },
+                             "medium": { "provider": "openai", "base_url": "https://openrouter.ai/api/v1", "key": "k2", "model": "deepseek/deepseek-v4.1-flash",
+                                         "body": { "provider": { "max_price": { "prompt": 0.15, "completion": 0.75 } } } } } }"#,
+        .Some("k"),
+        "one model key",
+    )
+    config_refused(preview, .None, KEY_FILE_ENV)
+    config_refused(preview, .Some("  \n"), KEY_FILE_ENV)
+    config_refused(r#"{ "models": { "cheap": { "provider": "openai", "base_url": "https://a.example/v1", "model": "z-ai/glm-5.3-flash" } } }"#, .Some("k"), "names its key")
+    config_refused("{ not json", .Some("k"), "JSON")
+    }
+}

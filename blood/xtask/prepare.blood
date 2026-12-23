@@ -1,0 +1,182 @@
+/// A computer image prepared on Cloudflare's network before anything a
+/// deploy changes: `deploy` waits for each image the config pins to be
+/// ready to run, and refuses, having changed nothing, when one is not;
+/// and the Image workflow's push and copy wait for the image they made, so
+/// a promotion's deploy finds it ready (image.rs).
+///
+/// Why ours, beside wrangler's own: wrangler prepares each named image as
+/// `wrangler deploy` starts (`waitForImagePreparation` in 4.145.0: the
+/// Containers API's `POST /image-preparations`, asked every 2 s), and gives
+/// up after 15 minutes. On 2026-10-24 production's copy of round 11's image
+/// (made by skopeo at 19:15) was still pending at 20:07, so its promotion
+/// failed after 15 minutes, and its re-run, which found it ready, deployed
+/// 50 minutes later; round 10's had taken 2 min 18 s, and round 11's own on
+/// the preview's account 2 min 19 s. Asked here first, a deploy waits as
+/// long as `DEPLOY_LIMIT` before its build, its DNS, its bucket and its
+/// queues, saying how long it has waited, and wrangler's own ask then
+/// answers at once. An image a deploy builds from the tree is pushed by
+/// wrangler, which prepares it before it uploads the Worker: it is not
+/// asked here.
+namespace fragment.xtask.prepare
+
+/// How long a deploy waits for its images, all of them: past it, it
+/// refuses, having changed nothing. Shorter than its CI job's limit
+/// (ci.yml, `deploy`'s 45 minutes) by the build, the deploy and its checks.
+pub const DEPLOY_LIMIT: u64 = os.secs(20 * 60)
+/// How long a push or a copy waits for the image it made: within the
+/// Image workflow's 60 minutes, beside a push's build (image.yml).
+pub const IMAGE_LIMIT: u64 = os.secs(40 * 60)
+/// The pause between two asks about an image still pending.
+priv const POLL: u64 = os.secs(5)
+/// How often a wait says how long it has waited.
+priv const SAY_EVERY: u64 = os.secs(60)
+/// The most images one wait asks about: a config names its default, and
+/// at most a few more (an upgrade's starting image).
+pub const IMAGES_MAX: u64 = 16
+
+/// What Cloudflare answers about an image's preparation.
+@derive(Eq)
+pub enum Preparation {
+    /// Ready to run: a start pulls it without waiting for it.
+    Ready,
+    /// Still being prepared: ask again.
+    Pending,
+    /// It cannot be prepared (it is no image of the account's registry,
+    /// or Cloudflare failed it): asking again will not change that.
+    Failed(str),
+}
+
+/// One ask that got no answer about the image: worth asking again
+/// (`Transient`: the API did not answer, or answered 429 or 5xx), or not
+/// (`Refused`: the token may not ask, or the API refused the request).
+@derive(Eq)
+pub enum AskError {
+    Transient(str),
+    Refused(str),
+}
+
+/// Asks Cloudflare about one image's preparation, starting it when none
+/// has started. (Rust's trait: a service here, as its answers come over the
+/// network and a trait's may not.)
+pub service Preparer {
+    fn ask(image: str) -> Preparation fails { AskError }
+}
+
+/// The time a wait reads, in nanoseconds, and how it pauses.
+pub service Clock {
+    fn now() -> u64
+    fn sleep(pause: u64)
+}
+
+/// The wall clock.
+pub layer Wall: Clock needs { task.All } {
+    let start: os.Instant = os.Instant.now()
+    fn now() -> u64 { start.elapsed() }
+    fn sleep(pause: u64) { os.sleep_ms(pause / 1_000_000) }
+}
+
+/// The Containers API's `POST /accounts/{account}/containers/
+/// image-preparations`, asked as wrangler asks it.
+pub layer Asked(api: fragment.xtask.cloudflare.Api): Preparer needs { task.All } {
+    fn ask(image: str) -> Preparation fails { AskError } {
+        let (status, body) = api.call("POST", "/containers/image-preparations", .Some(js.obj([("image", js.text(image))]))) catch { e => fail AskError.Transient("$e") }
+        answered(status, body)?
+    }
+}
+
+/// An answer of `POST /image-preparations` (its status and JSON), read:
+/// its `result.status` (`ready`, `pending`, `error` with a `reason`) on a
+/// success; a 400 is an image the account cannot prepare (not in its
+/// registry: `{"error":"image does not exist in this account"}`); 401 and
+/// 403 a token that may not ask; 429 and 5xx (or no JSON) worth asking again.
+pub fn answered(status: u16, body: std.json.Value) -> Preparation fails { AskError } {
+    let errors = fragment.xtask.cloudflare.errors(status, body)
+    if status >= 200 && status <= 299 && js.is_true(body, "success") {
+        let result = js.at(body, "result")
+        return match js.at(result, "status").as_str() {
+            .Some("ready") => Preparation.Ready,
+            .Some("pending") => Preparation.Pending,
+            .Some("error") => Preparation.Failed(js.at(result, "reason").as_str() ?? "Cloudflare failed its preparation"),
+            .Some(other) => fail AskError.Refused("Cloudflare answered a preparation status this deploy does not know: Some(${base.quoted(other)})"),
+            .None => fail AskError.Refused("Cloudflare answered a preparation status this deploy does not know: None"),
+        }
+    }
+    match status {
+        400 | 404 | 422 => Preparation.Failed(errors),
+        401 | 403 => fail AskError.Refused("the token may not ask (it needs Containers on the account): $errors"),
+        _ => fail AskError.Transient(errors),
+    }
+}
+
+/// Waits until every image in `images` is ready on Cloudflare's network,
+/// for `limit` at most (all of them), asking about each in turn every
+/// `POLL` while it is pending, and saying every `SAY_EVERY` how long it
+/// has waited. Refused, naming the image and why, when one cannot be
+/// prepared, the token may not ask, or the limit passes: its caller has
+/// changed nothing yet, and says so.
+pub fn until_ready(images: [str], limit: u64) needs { Preparer, Clock, task.All } fails { base.Oops } {
+    assert images.len <= IMAGES_MAX // at most {IMAGES_MAX} images
+    assert limit > 0 // a wait has a limit
+    let start = Clock.now()
+    // one deadline for the whole wait, its asks' own time included: no ask
+    // starts at it, no answer that comes back past it is taken, and no
+    // pause runs over it
+    let deadline = start + limit
+    let done: Vec<str> = []
+    for image in images {
+        if done.any({ d => d == image }) {
+            continue
+        }
+        until_one(image, start, deadline, limit)?
+        done.push(image.clone())
+    }
+}
+
+/// `until_ready`'s wait for one image, its deadline the whole wait's.
+priv fn until_one(image: str, start: u64, deadline: u64, limit: u64) needs { Preparer, Clock, task.All } fails { base.Oops } {
+    let said = Clock.now()
+    // why the API answered nothing about it, or `None`: pending
+    let unanswered: Option<str> = .None
+    // bounded: each pass pauses, and the deadline ends the loop
+    loop {
+        if Clock.now() >= deadline {
+            let waited = minutes(Clock.now() - start)
+            match unanswered {
+                .Some(why) => fail base.oops("image: Cloudflare's API answered nothing about $image for $waited (the limit), the last ask: $why"),
+                .None => fail base.oops("image: $image is still being prepared on Cloudflare's network after $waited (the limit)"),
+            }
+        }
+        let answer = try Preparer.ask(image)
+        match answer {
+            .Ok(.Failed(why)) => fail base.oops("image: Cloudflare cannot prepare $image: $why"),
+            .Err(.Refused(why)) => fail base.oops("image: could not ask Cloudflare about $image: $why"),
+            _ => {}
+        }
+        if Clock.now() > deadline {
+            fail base.oops("image: Cloudflare answered about $image only after ${minutes(Clock.now() - start)} (the limit): not taken")
+        }
+        match answer {
+            .Ok(.Ready) => {
+                os.line("image: $image is ready on Cloudflare's network (asked for ${minutes(Clock.now() - start)})")
+                return
+            }
+            .Err(.Transient(why)) => { unanswered = .Some(why.clone()) }
+            _ => { unanswered = .None }
+        }
+        let waited = Clock.now() - start
+        if Clock.now() - said >= SAY_EVERY {
+            said = Clock.now()
+            match unanswered {
+                .Some(why) => os.line("image: $image: Cloudflare's API did not answer ($why); asking again (waited ${minutes(waited)} of ${minutes(limit)})"),
+                .None => os.line("image: $image is being prepared on Cloudflare's network (waited ${minutes(waited)} of ${minutes(limit)})"),
+            }
+        }
+        Clock.sleep(std.num.min(POLL, deadline - Clock.now()))
+    }
+}
+
+/// A wait's length as people read it: `2m05s`, `40s`.
+priv fn minutes(d: u64) -> str {
+    let s = d / 1_000_000_000
+    if s < 60 { "${s}s" } else { "${s / 60}m${base.fmt(s % 60, "02")}s" }
+}

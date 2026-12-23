@@ -1,0 +1,58 @@
+/// The commands the relay runtime takes from an agent's owner (a chat's
+/// `{kind: "command"}` record, docs/chat-records.md), and how the bridge
+/// carries each (`How`). Read from Hermes v0.21.6's own command manifest
+/// (`gateway/relay/command_manifest.py`, the set its connectors register:
+/// 28 commands), its names and descriptions; a description says what this
+/// platform does where that differs. The rest of the manifest is left out,
+/// so the bridge never says them to Hermes as commands:
+///
+/// | Left out | Why |
+/// |---|---|
+/// | `update`, `restart` | they change the install, or restart the gateway every agent of the computer runs on |
+/// | `sethome` | a home channel is the gateway's configuration (the image sets none) |
+/// | `reload-mcp`, `reload-skills` | the install's MCP servers and skills, which the image keeps (its boot syncs the skills) |
+/// | `personality` | it writes the profile's `config.yaml`, which the image owns: an agent's character is its `SOUL.md` |
+/// | `title` | a session title is no chat's name (the shell names chats) |
+/// | `resume` | it loads another session into this chat: one chat, one session |
+/// | `reset` | the same as `new` |
+/// | `help` | it lists every command of Hermes', most of them left out here: the page's picker is the help |
+/// | `approve`, `deny` | a card answers an approval, and its record says how it closed |
+/// | `thread` | threads are off (the descriptor's `supports_threads`) |
+/// | `bg` | a background session the bridge cannot see, stop, or keep its computer awake for |
+/// | `voice` | `/voice on` requires `message_type: "voice"` (never set on Relay) and `/voice tts` runs outside the agent profile's config/secret scope under multiplexed profiles (FIN-1244; proper voice mode tracked in FIN-196) |
+///
+/// `queue` is the bridge's own queue (its text a message, which waits its
+/// turn), never Hermes': a turn Hermes queued itself would run where the
+/// bridge cannot see it. `stop` is the bridge's Stop (`interrupt_inbound`),
+/// never `/stop` said to Hermes. `model` and `reasoning` change this chat's
+/// session alone: `--global` (and `reasoning`'s `show` and `hide`, which
+/// write the gateway's display settings for every agent) are refused.
+namespace fragment.bridge.runtime.relay.menu
+
+/// Why a `--global` is refused.
+priv const GLOBAL: str = "a command here changes this chat's session alone; an agent's settings are its own (settings, its agent.json)"
+/// Why `reasoning`'s `show` and `hide` are refused.
+priv const DISPLAY: str = "showing reasoning is the gateway's setting for every agent on the computer; change this chat's effort alone"
+
+pub const MENU: [fragment.bridge.runtime.MenuItem; 13] = [
+    fragment.bridge.runtime.MenuItem { name: "new", description: "Start a new conversation in this chat (stops what it is doing)", args: .None, how: fragment.bridge.runtime.How.Restart, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "stop", description: "Stop the running Hermes agent (and what waits for it here)", args: .None, how: fragment.bridge.runtime.How.Stop, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "steer", description: "Inject a message after the next tool call (no interrupt)", args: .Some("What to tell the agent"), how: fragment.bridge.runtime.How.Steer, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "queue", description: "Queue a prompt for the next turn (doesn't interrupt)", args: .Some("The prompt to queue"), how: fragment.bridge.runtime.How.Message, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "btw", description: "Ask a side question about the current conversation", args: .Some("The question to answer"), how: fragment.bridge.runtime.How.Aside, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "retry", description: "Retry your last message", args: .None, how: fragment.bridge.runtime.How.Turn, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "undo", description: "Remove the last exchange", args: .None, how: fragment.bridge.runtime.How.Turn, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "compress", description: "Compress conversation context", args: .None, how: fragment.bridge.runtime.How.Turn, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "model", description: "Show or change the model", args: .Some("Model name. Leave empty to see current."), how: fragment.bridge.runtime.How.Turn, refuse: [("--global", GLOBAL)] },
+    fragment.bridge.runtime.MenuItem {
+        name: "reasoning",
+        description: "Show or change reasoning effort",
+        args: .Some("Level, or reset. Leave empty to see current."),
+        how: fragment.bridge.runtime.How.Turn,
+        refuse: [("--global", GLOBAL), ("show", DISPLAY), ("hide", DISPLAY)],
+    },
+    fragment.bridge.runtime.MenuItem { name: "usage", description: "Show token usage for this session", args: .None, how: fragment.bridge.runtime.How.Turn, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "status", description: "Show Hermes session status", args: .None, how: fragment.bridge.runtime.How.Turn, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "insights", description: "Show usage insights and analytics", args: .None, how: fragment.bridge.runtime.How.Turn, refuse: [] },
+]
+

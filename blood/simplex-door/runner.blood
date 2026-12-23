@@ -1,0 +1,479 @@
+/// The runner: what its loop holds, and its rules on each message.
+namespace fragment.simplex_door
+
+pub enum Msg {
+    Frame(str),
+    /// The core's process ended.
+    CoreExited(str),
+    /// Its bot API closed (the process may live on).
+    CoreLost,
+    Asked { asked: Asked, answer: chan.Answer<http.Response> },
+    Delivered { item: i64, mark: u64 },
+    DeliveryFailed,
+    /// The file of message `item`, given to its door, or not.
+    Given { item: i64, result: Result<fragment.simplex_door.door.File, fragment.simplex_door.files.NotGiven> },
+    /// Reply `key`'s files, read from its door.
+    Fetched { key: str, result: Result<Vec<fragment.simplex_door.files.Fetched>, str> },
+    SaveEnded { seq: u64, mark: u64, result: Result<fragment.simplex_door.door.Saved, str> },
+    Stop(str),
+}
+
+pub enum Asked {
+    State,
+    Link { mark: u64 },
+    Unlink { mark: u64 },
+    Reply { key: str, text: str, files: Vec<fragment.simplex_door.door.File>, mark: u64 },
+}
+
+pub struct Runner {
+    pub door: fragment.simplex_door.door.Door,
+    pub dir: str,
+    pub generation: u64,
+    pub kept: Kept,
+    /// The newest mark seen (an ask's, a delivery's answer, or the door's
+    /// newest at the start): `kept.mark` once the link is quiet.
+    pub mark_seen: u64,
+    pub core: fragment.simplex_door.core.Core,
+    pub corr: u64,
+    pub pending: sorted.Map<u64, fragment.bridge.simplex.wire.Cmd>,
+    /// The oldest reply being sent: its sends the core has not answered,
+    /// and whether one was refused (then it is sent again, whole, once the
+    /// link is in step).
+    pub sending: Option<(sorted.Set<u64>, bool)>,
+    /// The file of the message at the front of `page`, on its way.
+    pub receipt: Option<fragment.simplex_door.files.Receipt>,
+    /// The files of the oldest reply, once its text is sent: being read
+    /// from its door, then asked of the core (each send's corr, and its
+    /// copy), the reply done once each is answered.
+    pub outgoing: Option<Outgoing>,
+    /// Copies made this life (a copy's folder is `<generation>-<n>`).
+    pub copies: u64,
+    /// When each of `Kept::sending` was asked (this life's clock, ms).
+    pub sends: sorted.Map<i64, u64>,
+    /// `Input::Started` applied: asks are taken.
+    pub up: bool,
+    pub stopping: Option<(str, u64)>,
+    /// When a planned stop asked the core to end, whether it was killed,
+    /// and whether it has ended.
+    pub core_stop: Option<u64>,
+    pub killed: bool,
+    pub core_gone: bool,
+    /// The seq of the save a planned stop began: its answer ends the runner.
+    pub last: Option<u64>,
+    /// The deliverable messages of the last read on from the cursor, oldest
+    /// first (at most `PAGE`).
+    pub page: Vec<fragment.bridge.simplex.link.Inbound>,
+    /// That read (its corr), while the core has not answered it: on from
+    /// `anchor` (an item this life read, which the core held then), or,
+    /// with none (a new link, or the anchor expired), a seek back from the
+    /// newest page, `seek` the oldest item it has passed, to the cursor.
+    pub reading: Option<u64>,
+    pub anchor: Option<i64>,
+    pub seek: Option<i64>,
+    /// A seek's last full page, all past the cursor: the oldest, should the
+    /// page before it be empty.
+    pub held: Vec<fragment.bridge.simplex.wire.Item>,
+    /// A message forwarded since the last read began, or there may be more
+    /// past the last read: read on.
+    pub poked: bool,
+    pub full: bool,
+    pub delivering: bool,
+    pub delivery_wait: fragment.bridge.net.Backoff,
+    pub delivery_at: Option<u64>,
+    pub resync_at: Option<u64>,
+    pub recheck_at: Option<u64>,
+    pub due: fragment.simplex_door.save.Due,
+    pub watch: fragment.simplex_door.save.Watch,
+    pub versions: [i64; 2],
+    /// Frames the core said unasked since the databases were last read.
+    pub events: u64,
+    pub saving: bool,
+    pub seq: u64,
+    pub saves: u64,
+    pub forced_syncs: u32,
+    pub notices: Vec<str>,
+    /// When this life began, in ns (signed: a test's is moved back).
+    pub born: i64,
+    pub to: chan.Queue<Msg>,
+    pub jobs: task.Jobs<Job>,
+}
+
+/// The files of the reply being sent, once its text is.
+pub struct Outgoing {
+    pub key: str,
+    /// Asked again after a door that did not answer.
+    pub at: Option<u64>,
+    /// Read, and asked of the core: each send's corr, its copy, what it
+    /// goes as, and the file it is. None while they are read.
+    pub asked: Option<sorted.Map<u64, (str, fragment.bridge.simplex.wire.Kind, fragment.simplex_door.door.File)>>,
+}
+
+/// A start's runner: `kept` restored, `mark_seen` its door's newest.
+pub fn Runner.new(move door: fragment.simplex_door.door.Door, dir: str, generation: u64, move kept: Kept, mark_seen: u64, move core: fragment.simplex_door.core.Core, move watch: fragment.simplex_door.save.Watch, move to: chan.Queue<Msg>, move jobs: task.Jobs<Job>) -> Runner needs { bridge.All } {
+    // the cursor is the item its door took last, which the core holds
+    // unless it expired (a read on from it then seeks)
+    let delivered = kept.link.delivered
+    let anchor: Option<i64> = if delivered > 0 { .Some(delivered) } else { .None }
+    // the link never holds a reply's parts but the runner's own, which
+    // its state holds whole (`Kept::replies`): sent again from there
+    kept.link.outbox.clear()
+    // each upload an earlier life had under way, waited for from now
+    let sends: sorted.Map<i64, u64> = sorted.Map.of(seq.map(kept.sending.keys(), { id => (id, 0u64) }))
+    let versions = watch.versions()
+    Runner {
+        door: move door,
+        dir: dir.clone(),
+        generation,
+        kept,
+        mark_seen,
+        core: move core,
+        corr: 0,
+        pending: sorted.Map.new(),
+        sending: .None,
+        receipt: .None,
+        outgoing: .None,
+        copies: 0,
+        sends,
+        up: false,
+        stopping: .None,
+        core_stop: .None,
+        killed: false,
+        core_gone: false,
+        last: .None,
+        page: [],
+        reading: .None,
+        anchor,
+        seek: .None,
+        held: [],
+        // each start reads on from its cursor once: what an earlier life took
+        poked: true,
+        full: false,
+        delivering: false,
+        delivery_wait: std.Default.default(),
+        delivery_at: .None,
+        resync_at: .None,
+        recheck_at: .None,
+        due: std.Default.default(),
+        versions,
+        watch: move watch,
+        events: 0,
+        saving: false,
+        seq: 0,
+        saves: 0,
+        forced_syncs: 0,
+        notices: [],
+        born: clock.now().to_i64(),
+        to: move to,
+        jobs: move jobs,
+    }
+}
+
+/// Lets go of what it holds: a job it gave and none did is let go too.
+pub fn Runner.free(move me: Runner) needs { bridge.All } {
+    let Runner { door, core, watch, to, jobs, .. } = move me
+    door.free()
+    core.free()
+    watch.free()
+    Msg.let_go(move to)
+    jobs.free_with({ move j => Job.drop(move j) })
+}
+
+pub fn Runner.now(me: Runner) -> u64 needs { bridge.All } {
+    ((clock.now().to_i64() - me.born) / 1_000_000).to_u64()
+}
+
+pub fn Runner.on(mut me: Runner, move m: Msg) needs { bridge.All } {
+    match move m {
+        .Frame(text) => me.frame(text),
+        .CoreExited(why) => {
+            fragment.bridge.log.event("door.core_exited", js.obj([("why", js.text(why)), ("stopping", js.of(me.stopping.is_some()))]))
+            if me.stopping.is_none() {
+                os.exit<()>(1)
+            }
+            // what it never answered may or may not be in its databases:
+            // the mark moves no more (`settle`), and a reply being sent
+            // stays the runner's, sent again at the next start
+            me.core_gone = true
+            me.pending.clear()
+            me.sending = .None
+            me.reading = .None
+        }
+        // its process may live on, unheard: outside a stop the runner
+        // ends (the core with it); in one, its end is still waited for
+        .CoreLost => {
+            fragment.bridge.log.event("door.core_lost", js.obj([("stopping", js.of(me.stopping.is_some()))]))
+            if me.stopping.is_none() {
+                os.exit<()>(1)
+            }
+        }
+        .Asked { asked, answer } => {
+            let _ = answer.send(me.asked(asked))
+        }
+        .Delivered { item, mark } => me.delivered(item, mark),
+        .DeliveryFailed => {
+            me.delivering = false
+            me.delivery_at = .Some(clock.after(os.ms(me.delivery_wait.next_ms())))
+        }
+        .Given { item, result } => me.given(item, result),
+        .Fetched { key, result } => me.fetched(key, result),
+        .SaveEnded { seq, mark, result } => me.save_ended(seq, mark, result),
+        .Stop(why) => me.begin_stop(why),
+    }
+}
+
+/// `Msg.Delivered`.
+priv fn Runner.delivered(mut me: Runner, item: i64, mark: u64) needs { bridge.All } {
+    let done = base.sure((try me.page.remove(0)), "a delivery is the oldest read")
+    assert done.item == item // deliveries end in order
+    // its file delivered (or its note): its copy here let go
+    let r = std.mem.replace(mut me.receipt, .None)
+    if r is .Some(r) && r.item == item {
+        if r.state.path() is .Some(path) {
+            let _ = try files.remove_file(path)
+        }
+    }
+    if std.mem.replace(mut me.kept.given, .None).is_some() {
+        me.due.changed(me.now())
+    }
+    me.delivering = false
+    me.delivery_wait.reset()
+    me.mark_seen = std.num.max(me.mark_seen, mark)
+    me.apply(fragment.bridge.simplex.link.Input.Delivered(item))
+    assert me.kept.link.contact().is_none() || me.kept.link.delivered >= item // the cursor moves to what was delivered
+    me.settle()
+}
+
+pub fn Runner.begin_stop(mut me: Runner, why: str) needs { bridge.All } {
+    if me.stopping.is_none() {
+        fragment.bridge.log.event("door.stopping", js.obj([("why", js.text(why))]))
+        me.stopping = .Some((why.clone(), clock.now()))
+    }
+}
+
+/// A command to the core, answered by its `corrId`. A send its writer
+/// has no room for is the link's to hold (as one the core refused).
+pub fn Runner.ask(mut me: Runner, cmd: fragment.bridge.simplex.wire.Cmd) needs { bridge.All } {
+    me.corr += 1
+    if cmd is .Sync { force: true, .. } {
+        me.forced_syncs += 1
+    }
+    if me.core.writer.try_send(cmd.frame(me.corr)).is_ok() {
+        let _ = me.pending.insert(me.corr, cmd.clone())
+        return
+    }
+    fragment.bridge.log.event("door.unsent", js.obj([("corr", js.of(me.corr))]))
+    match cmd {
+        .React { item, on, .. } => {
+            let _ = me.kept.link.apply(fragment.bridge.simplex.link.Input.NotReacted { item, on })
+        }
+        .Send { .. } => {
+            me.apply(fragment.bridge.simplex.link.Input.Failed { cmd: cmd.clone(), what: "the core's writer was full" })
+            me.refused_send()
+        }
+        _ => {}
+    }
+}
+
+/// The link's rules on `input`, and what they ask. A message forwarded
+/// is read on from the cursor (`read`): the forward itself only says
+/// there is one.
+pub fn Runner.apply(mut me: Runner, input: fragment.bridge.simplex.link.Input) needs { bridge.All } {
+    let before = me.kept.clone()
+    let actions = me.kept.link.apply(input)
+    for a in actions {
+        match a {
+            .Ask(cmd) => me.ask(cmd),
+            .Forward(_) => me.poked = true,
+            .Tell(n) => me.told(n),
+            .Save => me.due.changed(me.now()),
+        }
+    }
+    me.end_replies()
+    if me.kept != before {
+        me.due.changed(me.now())
+    }
+}
+
+/// The replies of a link that has ended (unlinked, its contact gone, or
+/// bound to another since) end with it: never sent, to it or to the
+/// next, each key told so if asked again; one being sent is let go of,
+/// so a late answer to it completes nothing of the next link's.
+pub fn Runner.end_replies(mut me: Runner) needs { bridge.All } {
+    let contact = me.kept.link.contact()
+    // uploads for a contact the link no longer holds: forgotten, their
+    // copies let go (a late end of one tells no one)
+    for (id, u) in me.kept.sending.pairs() {
+        if contact != .Some(u.contact) {
+            let _ = me.sends.remove(id)
+            let _ = me.kept.sending.remove(id)
+            fragment.bridge.simplex.run.remove_copy(me.dir, u.folder)
+        }
+    }
+    if me.kept.replies.all({ r => contact == .Some(r.contact) }) {
+        return
+    }
+    if contact != .Some(me.kept.replies[0].contact) {
+        me.sending = .None
+        me.drop_outgoing()
+    }
+    let kept: Vec<Reply> = []
+    for r in std.mem.replace(mut me.kept.replies, []) {
+        if contact == .Some(r.contact) {
+            kept.push(r.clone())
+            continue
+        }
+        fragment.bridge.log.event("door.reply_ended", js.obj([("key", js.text(r.key)), ("contact", js.of(r.contact))]))
+        newest(mut me.kept.ended, r.key, REPLIED_KEPT)
+    }
+    me.kept.replies = kept
+}
+
+/// `x` kept as the newest of `kept` at most.
+priv fn newest(mut xs: Vec<str>, x: str, kept: u64) {
+    if xs.len() == kept {
+        let _ = try xs.remove(0)
+    }
+    xs.push(x.clone())
+}
+
+pub fn Runner.told(mut me: Runner, n: fragment.bridge.simplex.link.Notice) needs { bridge.All } {
+    let said = notice_said(n)
+    fragment.bridge.log.event("door.told", js.obj([("notice", js.text(said))]))
+    newest(mut me.notices, said, NOTICES_KEPT)
+    match n {
+        // deaf to its contact until it subscribes again: a planned restart
+        .Taken => me.begin_stop("taken"),
+        .Stalled => me.recheck_at = .Some(clock.after(os.ms(fragment.bridge.simplex.run.RECHECK_MS))),
+        _ => {}
+    }
+}
+
+/// The mark moves once the link is quiet (Marks).
+pub fn Runner.settle(mut me: Runner) needs { bridge.All } {
+    // a reply waiting acts later than its mark: none may wait
+    let quiet = me.up && !me.core_gone && me.pending.is_empty() && me.kept.replies.is_empty() && me.kept.link.outbox.is_empty() && !me.kept.link.syncing && !me.kept.link.forced
+    if quiet && me.mark_seen > me.kept.mark {
+        me.kept.mark = me.mark_seen
+        me.due.changed(me.now())
+    }
+}
+
+pub fn Runner.frame(mut me: Runner, text: str) needs { bridge.All } {
+    let frame = fragment.bridge.simplex.wire.parse(text) catch { e => {
+        fragment.bridge.log.event("door.frame_unread", js.obj([("error", js.text(fragment.bridge.simplex.wire.cut("$e", 200).clone()))]))
+        return
+    } }
+    let corr = frame.corr
+    let asked: Option<fragment.bridge.simplex.wire.Cmd> = .None
+    if corr is .Some(c) {
+        asked = me.pending.remove(c)
+    }
+    // the runner's own read, never the link's (its catch-up reads too)
+    if corr.is_some() && corr == me.reading {
+        me.reading = .None
+        if frame.resp is .Page(items) && asked is .Some(cmd) {
+            me.read(cmd, items)
+        } else {
+            me.unread(asked, frame.resp)
+        }
+        return me.settle()
+    }
+    if asked is .Some(.React { item, on, .. }) {
+        me.apply(fragment.bridge.simplex.link.Input.Reacted { item, on })
+    }
+    if corr is .Some(c) && asked is .Some(.SendFile { .. }) {
+        me.file_sent(c, frame.resp)
+    }
+    me.file_event(frame.resp)
+    match asked {
+        .Some(cmd) => {
+            if cmd is .Conns { again } && frame.resp is .Conns(conns) {
+                me.apply(fragment.bridge.simplex.link.Input.Conns { conns, since: me.core.spawned_ms, again })
+            } else if frame.resp is .Error { what } {
+                fragment.bridge.log.event("door.refused", js.obj([("what", js.text(fragment.bridge.simplex.wire.cut(what, 200).clone()))]))
+                me.apply(fragment.bridge.simplex.link.Input.Failed { cmd: cmd.clone(), what: what.clone() })
+                if cmd is .Send { .. } {
+                    me.refused_send()
+                }
+            } else {
+                me.apply(fragment.bridge.simplex.link.Input.Said(frame.resp))
+            }
+        }
+        .None => {
+            me.events += 1
+            me.apply(fragment.bridge.simplex.link.Input.Said(frame.resp))
+        }
+    }
+    // the reply being sent, its last part answered: done, or (one was
+    // refused) sent again whole once the link is in step
+    if corr is .Some(c) {
+        me.part_answered(c)
+    }
+    me.settle()
+}
+
+/// The answer `c` to a part of the reply being sent, when it is one.
+priv fn Runner.part_answered(mut me: Runner, c: u64) needs { bridge.All } {
+    let (corrs, refused) = std.mem.replace(mut me.sending, .None) ?? return
+    if !corrs.remove(c) || !corrs.is_empty() {
+        me.sending = .Some((corrs, refused))
+        return
+    }
+    if refused {
+        return
+    }
+    // its text said: its files next, or it is done
+    assert !me.kept.replies.is_empty() // a reply being sent is the oldest
+    me.kept.replies[0].said = true
+    if me.kept.replies[0].files.is_empty() {
+        me.reply_done()
+    }
+    me.due.changed(me.now())
+}
+
+/// The oldest reply sent whole, its text and its files: its key done.
+pub fn Runner.reply_done(mut me: Runner) needs { bridge.All } {
+    let done = base.sure((try me.kept.replies.remove(0)), "a reply done is the oldest")
+    me.outgoing = .None
+    newest(mut me.kept.replied, done.key, REPLIED_KEPT)
+    me.due.changed(me.now())
+}
+
+/// A send the core refused, or its writer had no room for: the link
+/// held the part and syncs, but the reply is the runner's (its state
+/// holds it whole), so the link holds none of it, and it is sent again.
+pub fn Runner.refused_send(mut me: Runner) {
+    me.kept.link.outbox.clear()
+    base.edit(mut me.sending, { mut s => s.1 = true })
+}
+
+/// The oldest reply waiting, to the link, once it is in step and the
+/// core's writer has room for every part: one at a time, in order.
+pub fn Runner.send_reply(mut me: Runner) needs { bridge.All } {
+    if me.sending.is_some() || me.core_gone || me.kept.link.syncing || me.kept.link.forced || me.kept.link.contact().is_none() || me.kept.replies.is_empty() {
+        return
+    }
+    let r = me.kept.replies[0].clone()
+    if r.said || base.trim(r.text).is_empty() {
+        return me.send_files(r)
+    }
+    let parts = fragment.bridge.simplex.wire.parts(r.text).len()
+    if parts > fragment.simplex_door.core.WRITER_MAX - std.num.min(me.core.writer.len(), fragment.simplex_door.core.WRITER_MAX) {
+        return
+    }
+    let first = me.corr + 1
+    me.apply(fragment.bridge.simplex.link.Input.Reply(r.text))
+    let corrs: sorted.Set<u64> = sorted.Set.new()
+    for c in first..me.corr + 1 {
+        if me.pending.contains(c) {
+            let _ = corrs.insert(c)
+        }
+    }
+    // every part asked of the core, or the reply is sent again
+    let refused = corrs.len() != parts
+    if corrs.is_empty() {
+        me.refused_send()
+    } else {
+        me.sending = .Some((corrs, refused))
+    }
+}

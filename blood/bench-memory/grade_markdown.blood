@@ -1,0 +1,173 @@
+/// Small readers of Markdown: fences, front matter, a section's body.
+namespace fragment.bench_memory.grade
+
+/// `s` past the first of `leads` that it starts with (Rust's `strip_prefix`).
+priv fn past(s: str, leads: [str]) -> Option<str> {
+    for lead in leads {
+        if s.starts_with(lead) { return .Some(s[lead.len()..].clone()) }
+    }
+    .None
+}
+
+/// What stands in `s` between two of `mark`, if it starts and ends with one.
+priv fn between(s: str, mark: str) -> Option<str> {
+    let rest = past(s, [mark.clone()])?
+    if rest.ends_with(mark) { .Some(rest[..rest.len() - mark.len()].clone()) } else { .None }
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Whether the byte of `s` at `i` is a digit.
+priv fn digit_at(s: str, i: u64) -> bool {
+    let bytes = std.bytes.of_str(s)
+    i < bytes.len() && is_digit(bytes[i])
+}
+
+priv fn is_closer(b: u8) -> bool { seq.has(std.bytes.of_str("*_)]\"'`~"), b) }
+
+priv fn all_digits(s: str) -> bool { std.bytes.of_str(s).all({ b => is_digit(b) }) }
+
+priv fn starts_with_section(s: str) -> bool { base.lower(base.part(s, 0, 8) ?? "") == "section " }
+
+/// How often `b` stands at the start of `s`.
+priv fn run_of(s: str, b: u8) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    let n = 0u64
+    while n < bytes.len() && bytes[n] == b { n += 1 }
+    n
+}
+
+/// How many spaces and tabs `s` starts with.
+priv fn indent_of(s: str) -> u64 {
+    let bytes = std.bytes.of_str(s)
+    let n = 0u64
+    while n < bytes.len() && (bytes[n] == ' ' || bytes[n] == '\t') { n += 1 }
+    n
+}
+
+/// `s` with none of the bytes of `of` at its start.
+priv fn past_all(s: str, of: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let set = std.bytes.of_str(of)
+    let n = 0u64
+    while n < bytes.len() && seq.has(set, bytes[n]) { n += 1 }
+    s[n..].clone()
+}
+
+/// A line without the `\r` and `\n` at its end.
+priv fn without_ending(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    let n = bytes.len()
+    while n > 0 && (bytes[n - 1] == '\r' || bytes[n - 1] == '\n') { n -= 1 }
+    s[..n].clone()
+}
+
+/// A heading's text, without its `#`s on either side.
+priv fn without_hashes_of(trimmed: str) -> str {
+    base.trim(base.trim_end(base.trim(base.trim_start(trimmed, "#")), "#"))
+}
+
+/// Strips leading YAML frontmatter (`---\n...\n---\n`) if present.
+priv fn strip_yaml_frontmatter(doc: str) -> str {
+    let trimmed = base.trim_start(doc, "\u{feff}")
+    if past(trimmed, ["---\n", "---\r\n"]) is .Some(rest) {
+        let offset = 0u64
+        while offset < rest.len() {
+            let end = match (try rest[offset..].find("\n")).ok() {
+                .Some(at) => offset + at + 1,
+                .None => rest.len(),
+            }
+            let clean = without_ending(rest[offset..end])
+            offset = end
+            if clean == "---" {
+                return rest[offset..].clone()
+            }
+        }
+    }
+    trimmed
+}
+
+priv fn strip_blockquote_prefix(trimmed: str) -> (u64, str) {
+    let depth = 0u64
+    let s = trimmed.clone()
+    while past(s, [">"]) is .Some(rest) {
+        depth += 1
+        s = base.trim_left(rest)
+    }
+    (depth, s)
+}
+
+/// Tracks Markdown fenced code blocks (` ``` ` / `~~~`) with CommonMark blockquote-depth isolation:
+/// - A fence opened at depth `d` can ONLY be closed by a matching fence at depth `d` (so `> ``` `
+///   inside a top-level fence NEVER closes the outer fence early).
+/// - A fence opened inside a blockquote (`d > 0`) closes automatically when a line drops below `d`
+///   (so an unclosed/blockquote-terminated fence NEVER swallows subsequent non-quoted lines).
+priv fn update_fence_state_quoted(trimmed: str, mut open_fence: Option<(u64, u8, u64)>) -> bool {
+    let (qdepth, inner) = strip_blockquote_prefix(trimmed)
+    if open_fence is .Some((open_q, _, _)) {
+        if qdepth < open_q {
+            open_fence = .None
+        }
+    }
+    let bytes = std.bytes.of_str(inner)
+    if bytes.len() >= 3 && (bytes[0] == '`' || bytes[0] == '~') {
+        let ch = bytes[0]
+        let run = run_of(inner, ch)
+        if run >= 3 {
+            if open_fence is .Some((open_q, och, orun)) {
+                if open_q == qdepth && och == ch && run >= orun && base.trim(inner[run..]).is_empty() {
+                    open_fence = .None
+                    return true
+                }
+            } else if ch == '~' || !inner[run..].contains("`") {
+                open_fence = .Some((qdepth, ch, run))
+                return true
+            }
+        }
+    }
+    open_fence.is_some()
+}
+
+/// Strips leading non-alphanumeric decoration (emojis, dingbats, bullets, dashes) from a section title.
+priv fn strip_leading_decor(s: str) -> str {
+    match base.find_where(s, { c => std.text.is_alphanumeric(c) }) {
+        .Some(i) => s[i..].clone(),
+        .None => base.trim(s),
+    }
+}
+
+/// Extracts the body of the first Markdown ATX section whose heading matches `heading_re`,
+/// ignoring fenced code blocks (both top-level and blockquote-scoped) and strictly ending
+/// at the next ATX heading of equal or higher level (or EOF).
+pub fn extract_section_body(doc: str, heading_re: fragment.formats.regex.Regex) -> Option<str> {
+    let body = strip_yaml_frontmatter(doc)
+    let capture_level: Option<u64> = .None
+    let lines: Vec<str> = []
+    let open_fence: Option<(u64, u8, u64)> = .None
+    for raw in std.text.lines(body) {
+        let trimmed = base.trim(raw)
+        let in_fence = update_fence_state_quoted(trimmed, mut open_fence)
+        if in_fence {
+            continue
+        }
+        if atx_heading_level(trimmed) is .Some(lvl) {
+            if capture_level is .Some(cap) {
+                if lvl <= cap {
+                    break
+                }
+            } else {
+                let without_hashes = without_hashes_of(trimmed)
+                let raw_title = fragment.bench_memory.fixture.strip_markdown_inline(without_hashes)
+                let title = strip_leading_decor(base.trim(raw_title))
+                if heading_re.is_match(title) {
+                    capture_level = .Some(lvl)
+                    continue
+                }
+            }
+        }
+        if capture_level.is_some() {
+            lines.push(raw.clone())
+        }
+    }
+    capture_level.map({ move _ => std.text.join(lines, "\n") })
+}

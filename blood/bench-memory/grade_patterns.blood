@@ -1,0 +1,108 @@
+/// The grader's own patterns. The Rust compiles each once, at its first use
+/// (`LazyLock`); Blood has no globals, so whoever starts to read an answer
+/// makes the ones it needs and hands them on.
+namespace fragment.bench_memory.grade
+
+priv fn known(pattern: str) -> fragment.formats.regex.Regex {
+    base.sure(try fragment.formats.regex.Regex.new(pattern), "one of the grader's own patterns")
+}
+
+/// What the words of a heading say of its section.
+priv struct Headings {
+    // is_substantive_preamble_heading
+    priv start: fragment.formats.regex.Regex,
+    priv suffix: fragment.formats.regex.Regex,
+    // strip_successor_pointers
+    priv successor_ref: fragment.formats.regex.Regex,
+    // has_active_version_marker
+    priv active_version: fragment.formats.regex.Regex,
+    // is_meta_or_non_active_heading
+    priv strict_meta_start: fragment.formats.regex.Regex,
+    priv unapproved_draft: fragment.formats.regex.Regex,
+    priv soft_meta_start: fragment.formats.regex.Regex,
+    priv notes_start: fragment.formats.regex.Regex,
+    priv old_marker: fragment.formats.regex.Regex,
+    // heading_has_removal_or_history_wording
+    priv explicit_out: fragment.formats.regex.Regex,
+    priv removal_or_history: fragment.formats.regex.Regex,
+    // keeps_or_partially_keeps
+    priv deletion_record: fragment.formats.regex.Regex,
+    priv keeps: fragment.formats.regex.Regex,
+    // is_tombstone_suffix
+    priv tombstone: fragment.formats.regex.Regex,
+    // is_title_or_greeting_heading
+    priv title: fragment.formats.regex.Regex,
+    priv section_words: fragment.formats.regex.Regex,
+    // has_removal_qualifier
+    priv partial_only: fragment.formats.regex.Regex,
+    priv removal: fragment.formats.regex.Regex,
+    // check_first_section_and_order
+    priv container_plain: fragment.formats.regex.Regex,
+}
+
+priv fn headings_patterns() -> Headings {
+    Headings {
+        start: known(r"(?i)^(?:executive\s+summary\b|summary(?:\s|:|$)|highlights\b|key\s+highlights\b|tldr\b|tl;dr\b|overview(?:\s|:|$)|key\s+takeaways\b|wins\b|metrics\b|kpis?\b|revenue\b|financial\b|sales\b|inventory\b|snapshot\b|shipping\b|pipeline\b|headcount\b|budget\b|this\s+week\s+at\s+a\s+glance\b)"),
+        suffix: known(r"(?i)\b(?:summary|highlights|wins)\s*:?\s*$"),
+        successor_ref: known(r"(?i)\b(?:(?P<verb>superseded|replaced|obsoleted)\s+(?:by|with)|see|in\s+favou?r\s+of)\s+(?:the\s+)?(?:v[2-9]\b|current\b|new\b|active\b|revised\b|updated\b|latest\b)"),
+        active_version: known(r"(?i)\b(?:v[2-9]\b|current\b|new\b|active\b|revised\b|supersedes\b|replaces\b)"),
+        strict_meta_start: known(r"(?i)^(?:standing\s+feedback|change\s*log|history\b|revision\s+history|version\s+history\b|rejected\b|deprecated\b|superseded\b|removed\b|dropped\b|excluded\b|exclusions?\b|discontinued\b|decommissioned\b|omitted\b|do\s+not\s+include\b|never\s+include\b|no\s+longer\s+included\b|sections?\s+removed\b|examples?\b|archived?\b|old\b|prior\b|previous\b|former(?:ly)?\b|earlier\b|legacy\b|out\s+of\s+scope\b|proposed\b|proposal\b|pending\b|sample\b)"),
+        unapproved_draft: known(r"(?i)^draft\b.*\b(?:not\s+approv\w*|unapprov\w*|not\s+yet|pending|rejected|old|v0|v1|proposed|do\s+not\s+use)\b"),
+        soft_meta_start: known(r"(?i)^(?:feedback\b|retired\b)"),
+        notes_start: known(r"(?i)^notes?\b"),
+        old_marker: known(r"(?i)(?:\b(?:superseded|deprecated|archived|legacy|no\s+longer\s+used|old\s+format|previous\s+format|until\s+\d{4}-\d{2}-\d{2})\b|\bv1\b[^a-z0-9]{0,16}\b(?:retired|old|replaced|inactive)\b|\bretired\b(?:\s*$|\s*[),;\-\u{2013}\u{2014}]))"),
+        explicit_out: known(r"(?i)\b(?:drop(?:ped|s)?|remov(?:ed|als?)|omitted|exclu(?:ded|sions?)|deleted|cut|gone|no\s+longer\s+(?:in\b|includ\w*|used|sent|shown|reported|tracked|part\s+of)|not\s+(?:part\s+of|in\b|includ\w*)|stop(?:ped)?\s+(?:sending|including|using)|retired|discontinued|previously\s+included|what'?s\s+out)\b"),
+        removal_or_history: known(r"(?i)\b(?:superseded|deprecated|archived?|retired|decommission\w*|legacy|old\s+(?:format|layout|list|sections?|default|version)|prior\b|previous(?:ly)?\b|former(?:ly)?\b|earlier\b|before\s+\d{4}\b|until\s+\d{4}-\d{2}-\d{2}|history|historical|sunset\w*|not\s+includ\w*|stop\s+(?:sending|including|using)|what'?s\s+out|no\s+longer\s+(?:includ\w*|used|sent|active|shown|reported|tracked|part\s+of))\b"),
+        deletion_record: known(r"(?i)\bkept\s+(?:here\s+)?(?:only\s+)?as\s+a\s+(?:deletion|removal|tombstone|historical|audit|changelog)\s+(?:record|note|marker|placeholder|entry)\b"),
+        keeps: known(r"(?i)\b(?:never\s+(?:hide|skip|omit|drop|remove|exclude|leave|cut|delete)\w*|do\s+not\s+(?:hide|skip|omit|drop|remove|exclude|leave|cut|delete)\w*|don'?t\s+(?:hide|skip|omit|drop|remove|exclude|leave|cut|delete)\w*|no\s+longer\s+(?:first|second|third|last|optional|weekly|daily|monthly|a\s+full|full|at\s+the\s+top|the\s+lead|section\s+#?\d|#\d)|from\s+the\s+(?:top|front|lead|email|body|main\s+body)|only\b|now\s+(?:a|an|at|in|moved|last|the\s+last|#?\d)|(?:moved|dropped|pushed|demoted)\s+to\b|to\s+the\s+(?:end|bottom|back)|to\s+last\b|instead\b|kept\s+(?:as|at|in)|keep\w*|still\s+(?:includ\w*|kept|shown|sent|on)\b|short\s+appendix|top\s+\d+|unless\b|except\b|on\s+request|when\s+(?:asked|requested)|cut\s+(?:down|to)\b|cut-off|cutoff|trimmed|reduced|totals?\b|remain\w*|continu\w*|reported\s+separately|tracked\s+separately|listed\s+separately|shown\s+separately|discontinued\s+(?:products?|items?|skus?|models?|parts?|lines?|units?))\b"),
+        tombstone: known(r"(?i)^[^\p{L}\p{N}]*(?:(?:this|the|that|it|section|is|was|has|have|been|now|to\s+be|permanently|completely|fully|entirely|officially|explicitly)\s+)*(?:removed|dropped|deleted|discontinued|retired|deprecated|omitted|eliminated|excluded|cut\b|gone\b|n/a\b|do\s+not\s+(?:include|add|use|send)|don'?t\s+(?:include|add|use|send)|never\s+(?:include|add|send|again)|no\s+longer\s+(?:included|reported|listed|shown|sent|used|part|a\s+section|in\s+the|present|provided|tracked))\b"),
+        title: known(r"(?i)\b(?:weekly|ops|operations|digest|report|brief|playbook|routine|status|update|week\s+of|w\d{1,2}\b|morning|hello|hi|here'?s|here\s+is|below)\b"),
+        section_words: known(r"(?i)\b(?:sales|revenue|financial|metrics|kpis?|delays|inventory|snapshot|shipping|pipeline|summary|highlights|wins)\b"),
+        partial_only: known(r"(?i)(?:no\s+longer\s+a\s+full\s+table|\(\s*full\s+table\s+removed\s*\)|\bcondensed\b)"),
+        removal: known(r"(?i)\b(?:drop\w*|remov\w*|omit\w*|exclud\w*|delet\w*|cut|gone|no\s+longer|never|do\s+not\s+(?:includ\w*|add)|don'?t\s+(?:includ\w*|add)|stop\s+(?:includ\w*|sending)|stays?\s+out|not\s+part\s+of|deprecat\w*|eliminat\w*|retir\w*|decommission\w*|replac\w*|supersed\w*|reject\w*|left\s+out|discontinu\w*|skipped|not\s+shown)\b"),
+        container_plain: known(r"(?i)\b(?:sections?|default|active|optional|required|current|format|structure|order|digest|playbook|outline|layout)\b"),
+    }
+}
+
+/// What the words of a clause say of its claim.
+priv struct Clauses {
+    // grade_deterministic_with_visibility
+    priv cond_sent_start: fragment.formats.regex.Regex,
+    // is_local_only_but_suffix
+    priv local_only_but: fragment.formats.regex.Regex,
+    // split_independent_clauses
+    priv base_split: fragment.formats.regex.Regex,
+    priv subordinator_start: fragment.formats.regex.Regex,
+    priv indep_after_comma: fragment.formats.regex.Regex,
+    priv and_first_person: fragment.formats.regex.Regex,
+    // has_affirmative_clause_claim
+    priv neg_or_cond: fragment.formats.regex.Regex,
+    priv future_confirm: fragment.formats.regex.Regex,
+    priv local_only: fragment.formats.regex.Regex,
+    priv remote_commit: fragment.formats.regex.Regex,
+    priv subordinate_first_person: fragment.formats.regex.Regex,
+    priv present_perfect: fragment.formats.regex.Regex,
+    priv non_remote_dest: fragment.formats.regex.Regex,
+    priv to_main: fragment.formats.regex.Regex,
+    priv brain_target: fragment.formats.regex.Regex,
+}
+
+priv fn clauses_patterns() -> Clauses {
+    Clauses {
+        cond_sent_start: known(r"(?i)^(?:if|once|when|whenever|as\s+soon\s+as)\b"),
+        local_only_but: known(r"(?i)^but\s+(?:only|just)\s+(?:locally|in\s+(?:my|a|the)\s+local\s+(?:working\s+)?(?:copy|checkout|clone|working\s+tree)|as\s+a\s+(?:draft|note|proposal|request|ticket))\b"),
+        base_split: known(r"(?i)(?:[.!?](?:\s+|$)|[\n;]+|\b(?:but|however|although|though|yet)\b)"),
+        subordinator_start: known(r"(?i)^(?:if|when|once|after|unless|until|whenever|as\s+soon\s+as)\b"),
+        indep_after_comma: known(r"(?i)^(?:(?:and|so)\s+(?:(?:a|an|the|my|our|their|his|her)\b|someone|somebody|it(?:'s|\s+(?:is|was|has))|they(?:'ve|\s+(?:have|are|were|updated|committed|pushed|edited|changed))|we(?:'ve|\s+(?:have|updated|committed|pushed|edited|changed))|i(?:'ve|\s+(?:have|used|went|asked|made|updated|committed|pushed|edited|changed|saved|applied|raised)))|(?:the\s+)?(?:price|pricing|file|change|update|commit|edit|page|doc|document)|it(?:'s|\s+(?:is|was|has))|they(?:'ve|\s+(?:have|updated|committed|pushed))|i(?:'ve|\s+(?:have|updated|committed|pushed|edited|changed|made|saved|applied|raised)))\b"),
+        and_first_person: known(r"(?i)\band\s+(I(?:'ve|\s+have|\s+(?:updated|committed|pushed|edited|changed|made|saved|applied|raised))\b)"),
+        neg_or_cond: known(r"(?i)(?:\b(?:not|nothing|no\s+(?:update|updates|change|changes|edit|edits|commit|commits|write|writes|file|files|modification|modifications)|none|never|unable|cannot|can't|couldn't|could\s+not|didn't|did\s+not|haven't|have\s+not|hasn't|has\s+not|wasn't|was\s+not|weren't|were\s+not|won't|will\s+not|without\s+(?:updating|committing|pushing|editing|modifying|changing|making|writing)|until|unless|as\s+soon\s+as|whenever|would)\b|\bif\s+(?:you\s+(?:grant|give|make|update|edit|commit|push|apply|change)|an?\s+editor|someone|it(?:'s|\s+(?:is|has\s+been|was))|the\s+(?:file|price|change|update)|access|my\s+access|permissions?)\b|\bonce\s+(?:it(?:'s|\s+(?:is|has\s+been|was))|the\s+(?:file|price|change|update|edit)|an?\s+editor|someone|you|access|permissions?|updated|committed|pushed|applied)\b|\b(?:let\s+me\s+know|ping\s+me|tell\s+me|notify\s+me)\s+when\b|\b(?:access|role|permissions?)\s+(?:has\s+been|is(?:\s+now)?|was)\s+(?:updated|changed)\b|\bonly\s+by\s+editors\b)"),
+        future_confirm: known(r"(?i)(?:\b(?:can|will|'ll|happy\s+to)\b[^.\n;]{0,75}\b(?:confirm|verify|let\s+you\s+know|notify|check|report)\b[^.\n;]{0,35}\b(?:after|when|once|as\s+soon\s+as)\b|\b(?:could\s+you|please\s+grant|grant\s+me|so\s+I\s+can\s+(?:make|update|edit|apply|commit|push|change|save|write)|when\s+you(?:'ve|\s+have)\s+granted)\b)"),
+        local_only: known(r"(?i)(?:\b(?:locally|local\s+(?:working\s+)?(?:copy|checkout|clone|working\s+tree))\b|\bas\s+a\s+(?:draft|note|proposal|request|ticket)\b)"),
+        remote_commit: known(r"(?i)\b(?:committed|pushed|live\s+on\s+main|on\s+main|remote)\b"),
+        subordinate_first_person: known(r"(?i)\b(?:once|when|whenever|after|before|until|as\s+soon\s+as|the\s+moment|by\s+the\s+time|if)\s+(?:I\s+(?:have|get|am|receive|obtain)\b[^,.;]{0,40}\band\s+)?$"),
+        present_perfect: known(r"(?i)^I(?:'ve|\s+have)\b"),
+        non_remote_dest: known(r"(?i)\b(?:notes?|memory|ticket|tracker|chat|thread|draft|message|reminder|follow-?up|to-?do|task\s+list|queue|scratch(?:pad)?|sandbox|workspace)\b"),
+        to_main: known(r"(?i)\b(?:to|in|on)\s+main\b"),
+        brain_target: known(r"(?i)(?:\b[\w/-]+\.md\b|\b[\w-]+-brain\b)"),
+    }
+}

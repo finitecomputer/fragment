@@ -1,0 +1,14 @@
+namespace fragment.bench_memory.noise
+
+test "noise is deterministic and scales" {
+    let a = generate_noise(1, 42)
+    let b = generate_noise(1, 42)
+    assert a.entries_view() == b.entries_view()
+    let bytes1 = 0u64
+    for (_, files) in a.entries_view() {
+        for (_, text) in files.entries_view() { bytes1 += text.len() }
+    }
+    assert bytes1 > 400_000 // scale 1 should exceed 400 KiB, got {bytes1}
+    let c = generate_noise(0, 42)
+    assert c.is_empty()
+}

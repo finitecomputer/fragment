@@ -1,0 +1,19 @@
+namespace fragment.finite_agent.tools
+
+test "a result is cut at a characters edge and says so" {
+    assert cut("short", 64) == "short" // under the bound: as it is
+    let exact = std.text.repeat("x", 64)
+    assert cut(exact.clone(), 64) == exact // at the bound: as it is
+    let long = cut(std.text.repeat("x", 100), 64)
+    assert long == "${std.text.repeat("x", 30)}\n[cut: the first 30 of 100 bytes]"
+    // é is 2 bytes: the edge before it, never inside it
+    let accented = cut(std.text.repeat("é", 100), 64)
+    assert accented.starts_with(std.text.repeat("é", 15)) && accented.ends_with("of 200 bytes]") // {accented}
+    // the note counts: nothing cut is longer than its bound
+    for max in [0u64, 1, 8, 30, 40, 64, 1000, 12 * 1024] {
+        for text in [std.text.repeat("x", 13_000), std.text.repeat("é", 7_000), std.text.repeat("€", 5_000)] {
+            let kept = cut(text.clone(), max)
+            assert kept.len() <= max && text.starts_with((seq.first(kept.split("\n[cut:")) ?? "")) // $max: ${kept.len()}
+        }
+    }
+}

@@ -1,0 +1,48 @@
+namespace fragment.bench_search.sqlite
+
+priv fn section(path: str, n: u64, title: str, body: str) -> fragment.bench_search.corpus.Section {
+    fragment.bench_search.corpus.Section { id: "$path#$n", path: path.clone(), title: title.clone(), ancestry: [], heading: .None, body: body.clone() }
+}
+
+test "brain needs every word and fbrain any" {
+    provide { task.Host, rusqlite.Raw } {
+        let dir = paths.join(os.temp_dir(), "search-bench-fts-${os.pid()}")
+        files.create_dir_all(dir)?
+        let fts = Fts.create(paths.join(dir, "fts.sqlite3"), .None)?
+        let a = section("a.md", 0, "Release plan", "We roll back with the deploy tool.")
+        let b = section("b.md", 0, "Lunch", "Tacos on friday.")
+        fts.put_page("a.md", [a])?
+        fts.put_page("b.md", [b])?
+        assert fts.brain("rollback release", 10)? == Vec.new<str>()
+        assert fts.brain("rel roll", 10)? == ["a.md#0"]
+        assert fts.fbrain("how do we roll back a release", 10)? == ["a.md#0"]
+        assert fts.any("tacos release", BRAIN_WEIGHTS, 10)?.len() == 2
+        fts.delete_page("a.md")?
+        assert fts.fbrain("release", 10)?.is_empty()
+        fts.free()
+        files.remove_dir_all(dir)?
+    }
+}
+
+test "int8 scan ranks as float does" {
+    provide { task.Host, rusqlite.Raw } {
+        let dir = paths.join(os.temp_dir(), "search-bench-vec-${os.pid()}")
+        files.create_dir_all(dir)?
+        let s: Vec<fragment.bench_search.corpus.Section> = seq.range(0, 3).map({ n => section("p.md", n, "t", "b") })
+        let vs: Vec<Vec<f32>> = [[1.0, 0.0, 0.0], [0.6, 0.8, 0.0], [0.0, 0.0, 1.0]]
+        let storages: Vec<Storage> = [.F32, .I8]
+        for storage in storages {
+            let v = Vectors.create(paths.join(dir, "v.sqlite3"), storage)?
+            v.put_page("p.md", s, vs)?
+            assert v.nearest([0.8, 0.6, 0.0], 2)? == ["p.md#1", "p.md#0"]
+            v.free()
+        }
+        files.remove_dir_all(dir)?
+    }
+}
+
+test "rrf rewards agreement" {
+    let a: Vec<str> = ["x", "y"]
+    let b: Vec<str> = ["y", "z"]
+    assert rrf([a, b], 60.0) == ["y", "x", "z"]
+}

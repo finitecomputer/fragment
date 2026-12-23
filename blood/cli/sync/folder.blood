@@ -1,0 +1,89 @@
+/// Where a pass writes in the folder: never through a link; and a pulled file's landing.
+namespace fragment.cli.sync.folder
+
+/// Whether nothing at all is at `at`, not even a link or a pipe: the one
+/// test of absence, for a pull's write and a push's deletion. A folder on
+/// the way that is a file means nothing is there either.
+pub fn vacant(at: str) -> bool needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    match (try files.symlink_metadata(at)) {
+        .Ok(_) => false,
+        .Err(e) if (e.kind is .NotFound || e.kind is .NotADirectory) => true,
+        .Err(e) => fail fragment.cli.sync.SyncError.Io("$at: $e"),
+    }
+}
+
+/// Where a repo path is in the folder, for a write or a delete, or `None`
+/// when a folder on its way is a symlink. `RepoPath::under` keeps the path
+/// under `dir` as a string; a symlinked folder (`cfg` linked to
+/// `~/.config`) would carry a write outside all the same. The scan never
+/// follows one, so sync never writes or deletes through one either. `dir`
+/// itself may be a link: it is the person's to choose.
+pub fn place(dir: str, path: fragment.proto.RepoPath) -> Option<str> needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    let segments = path.as_str().split("/")
+    let at = dir.clone()
+    // the folders on the way, every segment but the file's own: a repo
+    // path's few (at most PATH_MAX_BYTES / 2)
+    for seg in segments[..segments.len() - 1] {
+        at = paths.join(at, seg)
+        match (try files.symlink_metadata(at)) {
+            .Ok(md) if md.is_symlink() => return .None,
+            .Ok(_) => {}
+            // the rest of the way is made fresh, as folders
+            .Err(e) if e.kind is .NotFound => break,
+            .Err(e) => fail fragment.cli.sync.SyncError.Io("$at: $e"),
+        }
+    }
+    let target = path.under(dir)
+    assert paths.starts_with(target, at) // the way checked leads to the target
+    .Some(target)
+}
+
+/// What sync says of a path it would write or delete through a symlink.
+pub fn through_link(path: fragment.proto.RepoPath) -> str {
+    "$path: a folder on its way in this folder is a symlink, and sync writes and deletes nothing through one"
+}
+
+/// Fetches one file at `rev` (the listing's commit) into the folder: its
+/// journal row, or `None` when a folder on its way is a symlink. Files are
+/// fetched READS_AT_ONCE at a time; a blob's bytes (up to `BLOB_MAX_BYTES`)
+/// BLOB_TRANSFERS_AT_ONCE at a time, through `blob_gate`.
+pub fn pull_file(storage: fragment.cli.codestorage.CodeStorage, blobs: fragment.cli.blobs.Blobs, blob_gate: fragment.cli.sync.at_once.Gate, dir: str, rev: str, entry: fragment.core.codestorage.TreeEntry) -> Option<fragment.cli.sync.journal.FileState> needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    let path = entry.path
+    // the one join of a listing's path onto the folder, checked before
+    // anything is fetched for it
+    let target = place(dir, path)? ?? return .None
+    let git = storage.read_file(path.as_str(), rev) catch { e => fail fragment.cli.sync.SyncError.Cs(e) }
+    let (sha, md) = land(
+        blob_gate,
+        git,
+        { move git => try resolved(blobs, path, git) },
+        { bytes => try written(target, bytes) },
+    )?
+    .Some(fragment.cli.sync.journal.FileState { sha256: sha, size: md.len, mtime_ns: std.num.max(md.modified, 0), commit: entry.last_commit_sha.clone() })
+}
+
+priv fn resolved(blobs: fragment.cli.blobs.Blobs, path: fragment.proto.RepoPath, move git: Vec<u8>) -> Vec<u8> needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    blobs.resolve(git) catch { e => fail fragment.cli.sync.SyncError.blob(path.as_str(), e) }
+}
+
+priv fn written(target: str, bytes: [u8]) -> files.Meta needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    fragment.cli.sync.journal.atomic_write(target, bytes) catch { e => fail fragment.cli.sync.SyncError.Io("$e") }
+    files.metadata(target) catch { e => fail fragment.cli.sync.SyncError.Io("$e") }
+}
+
+/// A file's bytes from what git holds (`resolve`), their hash, and what
+/// `write` made of them. A pointer's bytes (a blob, up to
+/// `BLOB_MAX_BYTES`) are fetched and written with a place at `gate`, held
+/// until they are written and dropped: however many files a pull fetches at
+/// once, the gate's few blobs are in memory. A plain file takes no place.
+priv fn land<T>(gate: fragment.cli.sync.at_once.Gate, move git: Vec<u8>, resolve: |move Vec<u8>| -> Result<Vec<u8>, fragment.cli.sync.SyncError>, write: |[u8]| -> Result<T, fragment.cli.sync.SyncError>) -> (str, T) needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    let blob = fragment.core.blob.parse(git).is_some()
+    if blob {
+        gate.enter()
+    }
+    defer { if blob { gate.leave() } }
+    let bytes = resolve(move git)?
+    let sha = fragment.core.blob.sha256_hex(bytes)
+    let wrote = write(bytes)?
+    (sha, wrote)
+}

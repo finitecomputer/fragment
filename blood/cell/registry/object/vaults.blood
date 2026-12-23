@@ -1,0 +1,58 @@
+/// Every person's Vault asked, once, to bind its grants from before lives
+/// were kept (vault.rs `bind_all`; docs/technical-debt-ledger.md, "Vault
+/// grants from before lives were kept"): a batch of people a run of the
+/// registry's alarm, in the order of their npubs, on from the last person
+/// asked (`vault_binds`, Registry step 21). A Vault that cannot answer is
+/// asked first on a later run, and the people after it wait for it. The
+/// row goes once every person was asked: the sweep is done.
+namespace fragment.cell.registry.object.vaults
+
+/// The most people asked a run: their Vaults are asked side by side.
+priv const VAULTS_AT_ONCE: i64 = 16
+/// How soon the next run comes while people are left, after one that
+/// asked every person it read.
+priv const VAULTS_AGAIN_MS: i64 = 1_000
+/// And after one whose Vault could not answer.
+priv const VAULTS_LATER_MS: i64 = 60_000
+
+@derive(std.Json, shape.Serde)
+priv struct AfterRow {
+    priv after: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct PersonRow {
+    priv id: str,
+}
+
+/// A run of the sweep: the next batch of people after the last asked,
+/// each Vault asked side by side, and the sweep's place moved on to
+/// the last person before the first that could not answer.
+pub fn fragment.cell.registry.object.RegistryCell.vaults_alarm(me: fragment.cell.registry.object.RegistryCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(at) = me.row<AfterRow>("SELECT after FROM vault_binds WHERE one = 1", [])? else { return }
+    let people = me.rows<PersonRow>(
+        "SELECT id FROM identities WHERE kind = 'person' AND id > ? ORDER BY id LIMIT ?",
+        [at.after.bound(), .Integer(VAULTS_AT_ONCE)],
+    )?
+    assert people.len().to_i64() <= VAULTS_AT_ONCE // a run asks a batch of people at most
+    let answers = worker.join_all(people, { p => try fragment.cell.vault.bind_all(me.env, p.id) })
+    let asked = seq.take_while(answers, { a => a.is_ok() }).len()
+    let failed = answers.filter({ a => a.is_err() }).len()
+    let bound = 0u64
+    for a in answers {
+        if a is .Ok(n) { bound = bound + n }
+    }
+    let done = failed == 0 && (people.len().to_i64()) < VAULTS_AT_ONCE
+    if done {
+        me.exec("DELETE FROM vault_binds WHERE one = 1", [])?
+    } else if asked > 0 {
+        me.exec("UPDATE vault_binds SET after = ? WHERE one = 1", [people[asked - 1].id.bound()])?
+    }
+    worker.console_log(shape.text(js.obj([
+        ("vault-binds", js.obj([("asked", shape.of(asked)), ("bound", shape.of(bound)), ("failed", shape.of(failed)), ("done", shape.of(done))])),
+    ])))
+    if !done {
+        me.arm_at(fragment.cell.js.now_ms() + if failed == 0 { VAULTS_AGAIN_MS } else { VAULTS_LATER_MS })?
+    }
+
+}

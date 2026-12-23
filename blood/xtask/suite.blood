@@ -1,0 +1,152 @@
+/// `cargo xtask build` and `cargo xtask e2e`: what they build, and in what order.
+namespace fragment.xtask
+
+/// cell/ for wasm32, the release's (build.rs).
+pub fn build() needs { task.All } fails { base.Oops } {
+    fragment.xtask.build.cell()?
+}
+
+/// `cargo xtask build [--dev]`, or the cell written in Blood
+/// (`--blood`, first: build_blood.blood).
+pub fn build_cmd(args: [str]) needs { task.All } fails { base.Oops } {
+    if args.is_empty() {
+        fragment.xtask.build.cell()?
+    } else if args[0] == "--blood" {
+        fragment.xtask.build.blood_cmd(args[1..])?
+    } else if args == ["--dev"] {
+        fragment.xtask.build.cell_as(.Dev)?
+    } else {
+        fail base.oops("build takes --dev alone, not ${sh.quoted_all(args)}")
+    }
+}
+
+pub fn e2e(args: [str]) needs { task.All } fails { base.Oops } {
+    // the hosted lane: a branch deployment, read from its config; it needs
+    // the CLI and the suite, and no Worker built here (a dry run, the suite alone)
+    if args.any({ a => a == "--hosted" }) {
+        let suite_args = fragment.xtask.deploy.hosted_e2e_args(args)?
+        if seq.has(suite_args, "--dry-run") { build_suite()? } else { build_native()? }
+        run(proc.Command.new(paths.join(fragment.devstack.repo_root(), E2E_BIN)).args(suite_args))?
+        return
+    }
+    // CI's split (ci.yml): `--build-only` builds once, in a job of its own
+    // (and the cache is saved after it, so a red run still saves); each
+    // shard's runner, given what it built, builds the images its node runs
+    // ahead (`--images-only`, from the Actions cache), then `--no-build`
+    // runs the shard. Given the run's selection (`selection_only`), the
+    // first two build the images that run's node builds; given none, a
+    // whole run's
+    let steps = seq.keep(args, { a => seq.has(STEPS, a) })
+    if steps.len() > 1 {
+        fail base.oops("${std.text.join(STEPS.to_vec(), ", ")} are steps of one run, one at a time")
+    }
+    let step = if steps.is_empty() { "" } else { steps[0].clone() }
+    let suite_args = seq.keep(args, { a => !seq.has(STEPS, a) })
+    if (step == "--build-only" || step == "--images-only") && !selection_only(suite_args) {
+        fail base.oops("$step takes a run's selection alone (--only, --except, --shard and their values), the images its node builds")
+    }
+    if step == "--images-only" {
+        build_images(suite_args)?
+        return
+    }
+    // the pinned Node and node_modules, before the build; the suite finds
+    // them in place
+    let _ = fragment.devstack.Tools.locate()?
+    if step != "--no-build" {
+        build_e2e(suite_args)?
+    }
+    if step == "--build-only" {
+        return
+    }
+    run(proc.Command.new(paths.join(fragment.devstack.repo_root(), E2E_BIN)).args(suite_args))?
+}
+
+/// The suite alone, for this machine.
+pub fn build_suite() needs { task.All } fails { base.Oops } {
+    let manifest = paths.join(fragment.devstack.repo_root(), "Cargo.toml")
+    run(fragment.devstack.outside_cargo("cargo").args(["build", "--quiet", "--release", "--manifest-path"]).arg(manifest).args(["-p", "fragment-e2e"]))?
+}
+
+/// The steps CI splits a run in.
+priv const STEPS: [str; 3] = ["--build-only", "--images-only", "--no-build"]
+
+/// The suite, as `build_e2e` leaves it.
+pub const E2E_BIN: str = "target/release/fragment-e2e"
+/// Whether `args` are a run's selection alone: nothing, or one of `--only`,
+/// `--except` or `--shard` with its value (the suite refuses two; its
+/// values are the suite's to check, as the run starts).
+pub fn selection_only(args: [str]) -> bool {
+    args.is_empty() || (args.len() == 2 && seq.has(["--only", "--except", "--shard"], args[0]))
+}
+
+/// What the e2e runs: the cell, the CLI (the e2e drives it too) and the
+/// suite beside it, and the images the node's boot builds, built ahead
+/// beside the cell so its build finds every layer cached: those of the
+/// container classes the run's node runs, as the suite plans them for the
+/// run's `selection` (`--containers`: a run whose sections use no computer
+/// builds none).
+pub fn build_e2e(selection: [str]) needs { task.All } fails { base.Oops } {
+    let t0 = os.Instant.now()
+    // the suite first, which plans the images, then the CLI beside them
+    // (the two cargo builds share one target, so one at a time)
+    let (cell, rest) = scope {
+        let cell = fork { try fragment.xtask.build.cell() }
+        let rest = try suite_and_images(selection)
+        (std.tasks.Task.join_ok(move cell), rest)
+    }
+    os.line("built the cell, the CLI, the suite and the images in ${sh.took(t0.elapsed())}")
+    cell?
+    rest?
+}
+
+/// `build_e2e` but the cell: the suite, then the CLI and the images side by
+/// side.
+priv fn suite_and_images(selection: [str]) needs { task.All } fails { base.Oops } {
+    build_suite()?
+    let (cli, images) = scope {
+        let images = fork { try build_images(selection) }
+        let cli = try build_cli()
+        (cli, std.tasks.Task.join_ok(move images))
+    }
+    cli?
+    images?
+}
+
+/// The images the run's node builds as it boots, built ahead: those of the
+/// container classes it runs, as the suite (built) plans them for the
+/// run's `selection`. None for a run on celld (FRAGMENT_E2E_RUNTIME=celld),
+/// which makes no computers here (docs/self-host.md, seam 2).
+pub fn build_images(selection: [str]) needs { task.All } fails { base.Oops } {
+    if os.env("FRAGMENT_E2E_RUNTIME") == .Some("celld") {
+        return
+    }
+    fragment.xtask.build.images(node_classes(selection)?)?
+}
+
+/// The container classes the run's node runs (`selection`: its `--only`,
+/// `--except` or `--shard`), as the suite plans them (`--containers`).
+pub fn node_classes(selection: [str]) -> Vec<str> needs { task.All } fails { base.Oops } {
+    let suite = paths.join(fragment.devstack.repo_root(), E2E_BIN)
+    let out = sh.output(proc.Command.new(suite).args(selection).arg("--containers")) catch { e => fail base.within(e, "run $suite") }
+    if !out.status.success() { fail base.oops("$suite --containers: ${sh.text(out.stdout)}${sh.text(out.stderr)}") }
+    let said = std.text.from_utf8(out.stdout) catch { _ => fail base.oops("$suite --containers answers no UTF-8") }
+    let classes: Vec<str> = seq.map(said.lines(), { x => x.clone() })
+    os.line("the run's node runs ${if classes.is_empty() { "no container" } else { std.text.join(classes, " and ") }}")
+    classes
+}
+
+/// The CLI and the suite, for this machine.
+pub fn build_native() needs { task.All } fails { base.Oops } {
+    let t0 = os.Instant.now()
+    build_cli()?
+    build_suite()?
+    os.line("built the CLI and the suite in ${sh.took(t0.elapsed())}")
+}
+
+/// The CLI, for this machine (the e2e drives it).
+pub fn build_cli() needs { task.All } fails { base.Oops } {
+    let t0 = os.Instant.now()
+    let manifest = paths.join(fragment.devstack.repo_root(), "Cargo.toml")
+    run(fragment.devstack.outside_cargo("cargo").args(["build", "--quiet", "--release", "--manifest-path"]).arg(manifest).args(["-p", "fragment-cli"]))?
+    os.line("built the CLI in ${sh.took(t0.elapsed())}")
+}

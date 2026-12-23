@@ -1,0 +1,453 @@
+/// The `Computer` cell: one Durable Object per computer (docs/computers.md).
+/// It is the only thing that talks to its container: it starts and stops
+/// it, saves and restores its `/data`, arms its egress intercepts, proxies
+/// its ports, and wakes it. What it does next is decided by its lifecycle,
+/// a pure state machine (`fragment_core::computer`); this file performs its
+/// actions through the container calls entry.mjs's `ContainerHost` makes
+/// (`ctx.computerHost`), and feeds back what happened. It knows nothing of
+/// what the image runs.
+///
+/// - **Its owner** (`/api/computers…`, the router: `route`) makes it, wakes
+///   it, puts it to sleep, restarts it, assigns agent fragments to it, and
+///   mints the one-time tickets that sign a browser in to its ports. Its
+///   view tells them what they should know of it (`notices`: it won't
+///   start, its saves are failing and when that stops it, a start went
+///   back to an older save, an update is ready), and when that changes the
+///   computer tells their open pages (`principal::calls::Changed`), so the
+///   shell shows it while there is still time.
+/// - **Its origin** (`<24 hex>--computer.<suffix>`: `serve_host`) serves
+///   its ports to its owner, cross-site from the platform, so a page the
+///   guest serves can act as no one; in a tab of its own, or in a frame of
+///   the platform's page (the shell's), the only page that may frame it.
+/// - **Its guest** reaches the platform only through the intercepts
+///   (`ComputerEgress`): the API as its agents (each request signed by the
+///   agent fragment it names, which checks it runs here), its own view,
+///   and the keepalive socket that holds it awake. Its own view lists, per
+///   agent, the credentials the agent may use, each a placeholder that
+///   names the agent (`swap::TagKey`). A request to a provider's host has
+///   its placeholders swapped for the credentials (`egress_swap`,
+///   decisions 22 and 37), which this cell resolves: for the agent the tag
+///   names, among those that run here now, as its fragment says at each
+///   request what it may use (any of its owner's providers, unless they
+///   narrowed them: decision 44; `fragment_core::grants`, which this
+///   computer keeps no copy of); a connection's token
+///   from WorkOS Pipes, asked for each request; an operator
+///   key, metered; an own key its owner gave, sealed here. Each call a
+///   provider answered is counted by agent and month in its owner's
+///   ledger (`fragment_core::ledger::uses`), sent after the answer. The
+///   months it counted itself before (its step 7) it owes that ledger,
+///   handed over as its owner reads its view (`uses_later`).
+/// - **Its agents' new fragments**: the fragment an agent of its was added
+///   to tells the agent's own fragment, which posts `joined` on its `tasks`
+///   and names this computer, and then wakes it (`Wake::Joined`; runs_on.rs).
+/// - **A wipe of its owner** (docs/api.md, Operators: `computer/wipe`)
+///   marks it wiped before anything else, destroys its container, deletes
+///   every save from R2 (each record, then whatever else is under its saves'
+///   prefix) and empties its record, the snapshot's id with it (Cloudflare
+///   deletes no snapshot: forgotten, it is never restored, and expires in
+///   30 days). From the mark on it starts, saves and writes nothing, and
+///   answers as a computer never made: an event already under way (a save,
+///   a start) fails at its next write.
+namespace fragment.cell.computer
+
+/// The marker an internal route's caller carries (routed.rs `marker`): the
+/// router never passes it.
+pub const INTERNAL_HEADER: str = "x-fragment-computer-internal"
+/// What an egress or a port request asks the cell (set by Rust inside the
+/// Worker only: the router drops every client `x-fragment-*`).
+pub const KIND_HEADER: str = "x-fragment-computer"
+/// A SimpleX move record's set refused as another `go` moved it on: the
+/// one failure the operators' move never goes back from (simplex_move.rs).
+pub const MOVED_ON: str = "another `go` moved it on"
+pub const PORT_HEADER: str = "x-fragment-computer-port"
+pub const SESSION_HEADER: str = "x-fragment-computer-session"
+pub const SIGNER_HEADER: str = "x-fragment-computer-signer"
+/// The header the guest names the agent it acts as with (docs/computers.md).
+pub const AGENT_HEADER: str = "x-fragment-agent"
+/// The cookies that sign a browser in to a computer's origin: a top-level
+/// visit's (SameSite=Lax), and a frame's in the platform's page (the
+/// shell's tab onto a port: SameSite=None, partitioned). Each is
+/// `__Host-` over https (`auth::set_cookie`): a fragment's page may set a
+/// cookie for the whole suffix, never one of those.
+pub const SESSION_COOKIE: str = "fragment_computer"
+pub const FRAME_COOKIE: str = "fragment_computer_frame"
+
+/// Asks computer `id` `call` (calls.rs): its answer, read as the call's
+/// type, or its refusal as it named it (`routed::call`).
+pub fn call<A: shape.Serde, C: fragment.cell.routed.Call<A> + shape.Serde>(env: worker.Env, id: str, call: C) -> A needs { worker.Host } fails { fragment.cell.error.CellError } {
+    computer_call(fragment.cell.routed.Call.path(call))
+    fragment.cell.routed.call(env, "COMPUTER", id, call)?
+}
+
+/// A computer's calls are its `/computer/…` routes: a call of another
+/// object's does not build against its askers.
+priv fn computer_call(path: str) {
+    assert fragment.cell.routed.routed_under(path, "/computer/") // a computer's calls are its own routes
+}
+
+/// `call`, its answer unread: for a caller that needs only that it was
+/// done (a wake, an unassign), so no decoder of a computer's view comes
+/// into the cell for it.
+pub fn tell<A, C: fragment.cell.routed.Call<A> + shape.Serde>(env: worker.Env, id: str, call: C) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _answered = bytes(env, id, call)?
+}
+
+/// Tells `computer` what its guest reads changed where it is not kept
+/// (`calls::ViewChanged`): `from` says where, in its line. Logged, never
+/// failed: a computer not made has no guest, and a guest that missed it
+/// reads its view at its next start or socket opening.
+pub fn view_changed(env: worker.Env, computer: str, from: str) needs { worker.Host } {
+    told_changed(env, computer, from, false)
+}
+
+/// `view_changed`, its owner's connections changed where they are kept (a
+/// sign-in): the states `computer` kept of them are forgotten, so its
+/// guest's next read takes them from there, never a copy older than it.
+pub fn connections_changed(env: worker.Env, computer: str) needs { worker.Host } {
+    told_changed(env, computer, "connections", true)
+}
+
+pub fn told_changed(env: worker.Env, computer: str, from: str, connections: bool) needs { worker.Host } {
+    match (try tell(env, computer, fragment.cell.computer.calls.ViewChanged { connections })) {
+        .Ok(()) => {}
+        .Err(e) if e.code == fragment.proto.ErrorCode.NotFound => {}
+        .Err(e) => worker.console_log("${shape.text(js.obj([("view-changed", shape.of(from)), ("computer", shape.of(computer)), ("error", shape.of(e.code))]))}"),
+    }
+}
+
+/// `call`'s answer as its bytes, unread (`routed::call_bytes`): a view
+/// passed on to its guest as the computer wrote it, a lever's answer passed
+/// on to its test.
+pub fn bytes<A, C: fragment.cell.routed.Call<A> + shape.Serde>(env: worker.Env, id: str, call: C) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    computer_call(fragment.cell.routed.Call.path(call))
+    fragment.cell.routed.call_bytes(env, "COMPUTER", id, call)?
+}
+
+/// `call`, its answer passed on as the computer made it (`routed::pass`):
+/// a save's bytes, read by its export.
+pub fn pass<A, C: fragment.cell.routed.Call<A> + shape.Serde>(env: worker.Env, id: str, call: C) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    computer_call(fragment.cell.routed.Call.path(call))
+    fragment.cell.routed.pass(env, "COMPUTER", id, call)?
+}
+
+/// `call`, its answer read as `A` (`routed::call_as`): a few fields of a
+/// computer's view, or a whole answer kept as it came.
+pub fn call_as<Few: shape.Serde, A, C: fragment.cell.routed.Call<A> + shape.Serde>(env: worker.Env, id: str, call: C) -> Few needs { worker.Host } fails { fragment.cell.error.CellError } {
+    computer_call(fragment.cell.routed.Call.path(call))
+    fragment.cell.routed.call_as(env, "COMPUTER", id, call)?
+}
+
+/// The own-key sign-in `nonce` names, begun on `computer` (its person's)
+/// before the move, back from `provider`: taken from it (once, and gone
+/// whatever comes of it), its verifier. Only a person's sign-in their Vault
+/// holds none of is asked here (vault.rs `signed_in`).
+pub fn signed_in(env: worker.Env, computer: str, provider: str, nonce: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    call<fragment.cell.computer.calls.Verifier, fragment.cell.computer.calls.SignedIn>(env, computer, fragment.cell.computer.calls.SignedIn { provider: "$provider", nonce: "$nonce" })?.verifier
+}
+
+/// `{save}` from a body: a save's number.
+pub fn save_named(body: [u8]) -> u64 fails { fragment.cell.error.CellError } {
+    { let b = fragment.cell.json_body<fragment.cell.computer.calls.StartFrom>(body)?; b.save }
+}
+
+/// `{image}` from a body.
+pub fn image_named(body: [u8]) -> str fails { fragment.cell.error.CellError } {
+    let v = js.parse_bytes(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+    (js.at(v, "image").as_str().filter({ i => fragment.core.price.usage.printable(i, 64) }).map({ move x => x.clone() }) ?? fail fragment.cell.error.CellError.invalid("name an image"))
+}
+
+/// `/api/computers…` (the router has resolved the signer `who`): found
+/// and forwarded. The list asks each of the person's computers (`theirs`);
+/// a making names the agent fragment whose own computer it is, which says
+/// whose it is and what its agent will be (its key), or none, for the
+/// person's own.
+pub fn route(env: worker.Env, who: str, kind: fragment.proto.IdentityKind, method: worker.Method, rest: [str], body: [u8]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "computers are people's: an agent runs on its owner's")
+    }
+    match (method, routes.of(rest)) {
+        (.Get, .End) => listed(env, who)?,
+        (.Post, .End) => {
+            let asked: fragment.proto.computer.MakeComputer = if body.all({ c => std.text.is_ascii_space(c) }) { fragment.proto.computer.MakeComputer.default() } else { fragment.cell.json_body(body)? }
+            let .Some(frag) = asked.agent else { return forward(env, who, method, fragment.core.computer.which.default_computer_of(who), rest, [])? }
+            if !fragment.proto.valid_fragment_name(frag) {
+                fail fragment.cell.error.CellError.invalid("agent: an agent fragment of yours, by its name")
+            }
+            // its fragment says it is theirs, and the key its agent will be:
+            // the computer's id is that key's, never a body's word
+            let own: OwnComputer = fragment.cell.routed.ask_object(env, "FRAGMENT", frag, "computer/own", js.obj([("owner", shape.of(who))]))?
+            let id = fragment.core.computer.which.default_computer_of(own.identity)
+            send_api(env, who, worker.Method.Post, id, "https://computer.internal/api/computers?agent=${own.identity}", [])?
+        }
+        (_, .End) => forward(env, who, method, fragment.core.computer.which.default_computer_of(who), rest, body)?,
+        (_, .At(id, _)) => forward(env, who, method, id, rest, body)?,
+    }
+}
+
+/// An agent fragment's answer to its own computer's making: the key its
+/// agent is named by.
+@derive(std.Json, shape.Serde)
+pub struct OwnComputer {
+    pub identity: str,
+}
+
+/// The person's computers, the order their list shows them: their own
+/// (when made), then each of their agents' own that runs on no computer of
+/// theirs, in their agents' order (the registry's: the first made first).
+/// Stored nowhere (docs/computers.md, "What a computer is"): read from the
+/// registry and their own computer at once. An agent's own computer not
+/// made yet answers none where asked.
+pub fn theirs(env: worker.Env, who: str) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let own = fragment.core.computer.which.default_computer_of(who)
+    let (agents, on_own) = worker.join({ => try fragment.cell.ask_registry<fragment.cell.registry.calls.Agents, fragment.cell.registry.calls.AgentsOf>(env, fragment.cell.registry.calls.AgentsOf { person: "$who" }) }, { => try call<fragment.cell.computer.calls.Running, fragment.cell.computer.calls.AgentsRun>(env, own, fragment.cell.computer.calls.AgentsRun { owner: "$who" }) })
+    let on_own = match on_own {
+        .Ok(r) => Option.Some(r.agents.clone()),
+        .Err(e) if e.code == fragment.proto.ErrorCode.NotFound => Option<Vec<str>>.None,
+        .Err(e) => fail e,
+    }
+    let agents = agents?.agents
+    assert agents.len() <= fragment.proto.limits.AGENTS_PER_OWNER_MAX // a person's agents are bounded
+    let elsewhere: Vec<str> = agents.filter({ a => !(on_own is .Some(on) && on.contains(a)) })
+    let ids = fragment.core.computer.which.computers_of(who, elsewhere)
+    if on_own.is_none() {
+        let _ = ids.try_remove(0)
+    }
+    ids
+}
+
+/// Each of `who`'s computers' answer to a read of `path(id)` (`theirs`, in
+/// their order): their own is asked at once, beside the reads of which
+/// computers are theirs, so a person whose agents all run on it waits no
+/// longer than one read; each agent's own after those.
+pub fn each_read(env: worker.Env, who: str, path: (str) -> str from {}) -> Vec<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let own = fragment.core.computer.which.default_computer_of(who)
+    let (ids, first) = worker.join({ => try theirs(env, who) }, { => try send_api(env, who, worker.Method.Get, own, path(own), []) })
+    let ids = ids?
+    let rest = worker.join_all(ids.filter({ id => id != own }), { id => try send_api(env, who, worker.Method.Get, id, path(id), []) })
+    let out = Vec.with_capacity(ids.len())
+    if ids.get_view(0) == .Some(own) {
+        out.push(first?)
+    }
+    for answer in move rest {
+        out.push(answer?)
+    }
+    out
+}
+
+/// `GET /api/computers`: each of the person's computers' own view as its
+/// owner reads it (`GET /api/computers/{id}`), passed on as it answered
+/// (`fragment_core::computer::views_joined`), with where they get help.
+/// One not made is left out; a refusal (a deploy under way) is the list's
+/// answer, as it came.
+pub fn listed(env: worker.Env, who: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let asked = each_read(env, who, { id => "https://computer.internal/api/computers/$id" })?
+    let views = Vec.with_capacity(asked.len())
+    for resp in move asked {
+        match resp.status_code() {
+            200 => views.push(resp.bytes() catch { e => fail e.cell() }),
+            404 => {}
+            _ => return resp,
+        }
+    }
+    let joined = fragment.core.computer.which.views_joined(views, fragment.cell.config.support_url(env))
+    let resp = worker.Response.from_bytes(joined) catch { e => fail e.cell() }
+    resp.with_header("content-type", "application/json") catch { e => fail e.cell() }
+}
+
+/// `GET /api/notices`, the computers' part (`notices::route`): each of the
+/// person's computers' notices in its own words, in their order; or a
+/// refusal (a deploy under way), as it came. One not made, or ended (an
+/// agent's own while its delete wipes it), tells nothing, as the list
+/// leaves it out (`listed`).
+pub fn notices_for(env: worker.Env, who: str) -> Result<Vec<Vec<u8>>, worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let asked = each_read(env, who, { _ => "https://computer.internal/api/notices" })?
+    let lists = Vec.with_capacity(asked.len())
+    for resp in move asked {
+        match resp.status_code() {
+            200 => lists.push(resp.bytes() catch { e => fail e.cell() }),
+            404 => {}
+            _ => return .Err(resp),
+        }
+    }
+    .Ok(lists)
+}
+
+/// Tells each of `person`'s computers what its guest reads changed where it
+/// is not kept (`view_changed`), all at once. Logged, never failed; a
+/// failed read of which computers they are tells their own alone.
+pub fn each_view_changed(env: worker.Env, person: str, from: str) needs { worker.Host } {
+    let ids = match (try theirs(env, person)) {
+        .Ok(ids) => ids,
+        .Err(e) => {
+            worker.console_log("${shape.text(js.obj([("view-changed", shape.of(from)), ("person", shape.of(person)), ("computers-unread", shape.of(e.code))]))}")
+            [fragment.core.computer.which.default_computer_of(person)].to_vec()
+        }
+    }
+    let _ = worker.join_all(ids, { id => view_changed(env, id, from) })
+}
+
+/// `connections_changed`, for each of `person`'s computers.
+pub fn each_connections_changed(env: worker.Env, person: str) needs { worker.Host } {
+    let ids = match (try theirs(env, person)) {
+        .Ok(ids) => ids,
+        .Err(e) => {
+            worker.console_log("${shape.text(js.obj([("view-changed", js.text("connections")), ("person", shape.of(person)), ("computers-unread", shape.of(e.code))]))}")
+            [fragment.core.computer.which.default_computer_of(person)].to_vec()
+        }
+    }
+    let _ = worker.join_all(ids, { id => connections_changed(env, id) })
+}
+
+/// Hands `/api/computers/{rest}` to computer `id`, as `/api/f/{name}/…` is
+/// handed to its fragment: the computer checks who is asking
+/// (`ComputerCell::api`). Asked again while it refuses this release (it
+/// did nothing), as any call into it is.
+pub fn forward(env: worker.Env, who: str, method: worker.Method, id: str, rest: [str], body: [u8]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.proto.computer.valid_computer_id(id) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no such computer")
+    }
+    let url = "https://computer.internal/${std.text.join(seq.joined(["api", "computers"], rest), "/")}"
+    send_api(env, who, method, id, url, body)?
+}
+
+/// `url` asked of computer `id` as `who` (its `api`), with `body`.
+pub fn send_api(env: worker.Env, who: str, method: worker.Method, id: str, move url: str, body: [u8]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.routed.send_again(env, "COMPUTER", id, { => try api_request(who, method, url, body) })?
+}
+
+/// `send_api`'s request, made for each ask.
+priv fn api_request(who: str, method: worker.Method, url: str, body: [u8]) -> worker.Request needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let headers = worker.Headers.new()
+    headers.set(KIND_HEADER, "api") catch { e => fail e.cell() }
+    headers.set(SIGNER_HEADER, who) catch { e => fail e.cell() }
+    let init = worker.RequestInit.new()
+    init.with_method(method)
+    init.with_headers(headers)
+    if !body.is_empty() {
+        init.with_body(.Some(worker.JsValue.from_bytes(body)))
+    }
+    worker.Request.new_with_init(url, init) catch { e => fail e.cell() }
+}
+
+/// A request to a computer's own origin: `/__ticket` signs a browser in
+/// (a ticket its owner minted becomes this origin's session cookie), and
+/// `/p/<port>/…` is that port, for its owner. Its answers may be framed by
+/// the platform's page alone (the shell's tab onto a port: decisions 11
+/// and 41), never by a fragment's, which is one site with this origin.
+pub fn serve_host(req: worker.Request, env: worker.Env, url: std.url.Url, id: str, signer: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let shown = fragment.cell.config.Config.from_env(env).shown()
+    let reference = fragment.cell.error.reference_of(req) catch { e => fail e.cell() }
+    let answered = match (try host_answer(req, env, url, id, signer)) {
+        // the computer object's own refusal (its sessions' storage, its
+        // port's runtime), said as the edge says one; the image's answer
+        // carries no mark and passes as it is (`error::PLATFORM_REFUSAL`)
+        .Ok(resp) => fragment.cell.error.public_answer(resp, reference) catch { e => fail e.cell() },
+        .Err(e) => e.public_response(reference) catch { e => fail e.cell() },
+    }
+    framed_by(answered, shown)?
+}
+
+/// `resp` with `frame-ancestors <platform>` added (wherever the
+/// platform's pages show: `Shown`; an image's own policy
+/// stays: a second one only narrows it), and without the headers that
+/// would widen a service worker's scope here
+/// (`fragment_core::computer::origin`). A socket's upgrade shows nothing,
+/// and keeps the answer it had.
+pub fn framed_by(move resp: worker.Response, shown: fragment.core.frames.Shown) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if resp.status_code() == 101 {
+        return resp
+    }
+    let h = resp.headers().copied()
+    for k in fragment.core.computer.origin.DROPPED_ANSWER_HEADERS {
+        h.delete(k) catch { e => fail e.cell() }
+    }
+    h.append("content-security-policy", "frame-ancestors ${shown.elsewhere()}") catch { e => fail e.cell() }
+    resp.with_headers(h)
+}
+
+/// Which of a browser's cookies name its session on a computer's origin,
+/// from the Fetch Metadata it sends, as on a fragment's (`crate::fetched`):
+/// every fragment's page is one site with this origin, so a SameSite=Lax
+/// cookie rides along on its images, fetches and frames, and the frame
+/// cookie, partitioned under the platform's page, on those of any page
+/// framed there. The session counts only on this origin's own page's
+/// requests, a top-level navigation (the site cookie), and a frame's
+/// navigation (the frame cookie, its answer shown only in the platform's
+/// page: `framed_by`); a socket only from this origin's own page.
+pub fn session_of(req: worker.Request, url: std.url.Url) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let fetched = fragment.cell.fetched(req)?
+    let socket = ((req.headers().get("upgrade") catch { e => fail e.cell() }) is .Some(u) && std.text.eq_ignore_ascii_case(u, "websocket"))
+    // a socket has no CORS: one from any other page is refused before its cookies are read
+    if socket && ((req.headers().get("origin") catch { e => fail e.cell() }) is .Some(o) && o != url.origin()) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a computer's socket opens from its own page")
+    }
+    let secure = url.scheme == "https"
+    let site = if fetched.site { fragment.cell.auth.cookie_of(req, SESSION_COOKIE, secure, "/")? } else { Option<str>.None }
+    let frame = if fetched.frame { fragment.cell.auth.cookie_of(req, FRAME_COOKIE, secure, "/")? } else { Option<str>.None }
+    if fetched.framed { base.either(frame, site) } else { base.either(site, frame) }
+}
+
+pub fn host_answer(req: worker.Request, env: worker.Env, url: std.url.Url, id: str, signer: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // A computer's origin is its owner's for good, and a service worker
+    // registered there would outlive the computer's restarts, restores and
+    // agents, seeing every later navigation on its scope (`/__ticket`'s
+    // among them). The platform serves none here, so none registers: a
+    // worker's script is asked for with `Service-Worker: script` (no
+    // page's code sets it), as on a fragment's origin (serve.rs).
+    if fragment.core.computer.origin.refused((req.headers().get("service-worker") catch { e => fail e.cell() })) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no service worker is served on a computer's origin")
+    }
+    let path = "${url.path}"
+    let secure = url.scheme == "https"
+    if path == "/__ticket" {
+        let ticket = (forms.of_url(url).find({ pair => let (n, _) = pair; n == "t" }).map({ move pair => let (_, v) = pair; v.clone() }) ?? fail fragment.cell.error.CellError.invalid("this link names no ticket"))
+        // `/p/<port>` and a path on it, as the ticket's minting checked it
+        let next = (forms.of_url(url).find({ pair => let (n, _) = pair; n == "next" }).map({ move pair => let (_, v) = pair; v.clone() }).filter({ n => ((try n.strip_prefix("/p/")).ok().and_then({ move r => base.split_once(r, "/") }) is .Some((port, rest)) && nums.read_u16(port).is_some() && fragment.proto.computer.valid_port_path("/$rest")) }) ?? "/p/6080/")
+        let fragment.cell.computer.calls.Redeemed { session, max_age_s, .. } = call<fragment.cell.computer.calls.Redeemed, fragment.cell.computer.calls.Redeem>(env, id, fragment.cell.computer.calls.Redeem { ticket })?
+        // In a frame (the platform's tab onto the port), the session is the
+        // frame's: a partitioned cookie for the page around it, which a
+        // browser that blocks third-party cookies keeps (CHIPS). The site
+        // cookie is SameSite=Lax, which a cross-site frame never sends.
+        let cookie = match fragment.cell.fetched(req)?.framed {
+            true => fragment.cell.auth.frame_cookie(FRAME_COOKIE, session, "/", max_age_s, secure),
+            false => fragment.cell.auth.set_cookie(SESSION_COOKIE, session, "/", max_age_s, secure),
+        }
+        let headers = worker.Headers.new()
+        headers.set("location", next) catch { e => fail e.cell() }
+        headers.set("set-cookie", cookie) catch { e => fail e.cell() }
+        headers.set("cache-control", "no-store") catch { e => fail e.cell() }
+        return (worker.Response.empty() catch { e => fail e.cell() }).with_status(303).with_headers(headers)
+    }
+    let .Some(rest) = (try path.strip_prefix("/p/")).ok() else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "a computer serves its ports at /p/<port>/")
+    }
+    let (port, tail) = (base.split_once(rest, "/") ?? (rest, ""))
+    let port: u16 = ints.u16_radix(port, 10) catch { _ => fail fragment.cell.error.CellError.invalid("a port is a number") }
+    let session = session_of(req, url)?
+    let headers = worker.Headers.new()
+    for k in ["accept", "content-type", "range", "if-none-match", "upgrade", "sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions"] {
+        if (req.headers().get(k) catch { e => fail e.cell() }) is .Some(v) {
+            headers.set(k, v) catch { e => fail e.cell() }
+        }
+    }
+    if headers.has("upgrade") catch { e => fail e.cell() } {
+        headers.set("connection", "Upgrade") catch { e => fail e.cell() }
+    }
+    headers.set(KIND_HEADER, "port") catch { e => fail e.cell() }
+    headers.set(PORT_HEADER, "$port") catch { e => fail e.cell() }
+    if session is .Some(s) {
+        headers.set(SESSION_HEADER, s) catch { e => fail e.cell() }
+    }
+    if signer is .Some(s) {
+        headers.set(SIGNER_HEADER, s) catch { e => fail e.cell() }
+    }
+    let query = match url.query { .Some(q) => "?$q", .None => "" }
+    let init = worker.RequestInit.new()
+    init.with_method(req.method())
+    init.with_headers(headers)
+    if !(req.method() is .Get | .Head) {
+        init.with_body(req.body().map({ move x => x.raw() }))
+    }
+    let inner = worker.Request.new_with_init("http://container/$tail$query", init) catch { e => fail e.cell() }
+    fragment.cell.routed.send(env, "COMPUTER", id, inner)?
+}

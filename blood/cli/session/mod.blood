@@ -1,0 +1,849 @@
+/// `fragment session import`: an agent's past conversations into the
+/// person's session archive (templates/sessions/README.md), a fragment of
+/// theirs of kind `sessions`, made at their first import. Its format, its
+/// limits and its merge are `fragment_core::session`'s; the stores it
+/// reads are this module's (`chats`: the old Finite's export; `hermes`:
+/// Hermes' own `state.db`). It writes as
+/// the archive's owner or as their agent acting for them (`FRAGMENT_FOR`),
+/// which is an editor of what its owner owns: one commit a batch of
+/// conversations, then one for the indexes, each on the head it read (a
+/// commit that lost that race is made again on the new one).
+///
+/// **Bounded as it reads.** Each conversation is filed as it is read, and
+/// its file spooled to a folder of the import's own (`Spool`), so an import
+/// holds entries in memory, never every conversation's bytes; one that
+/// passes an archive's limits stops there, refused, before an archive is
+/// made or anything written.
+namespace fragment.cli.session
+
+/// Conversations one commit carries, and the bytes of theirs it carries in
+/// git (a file of 1 MiB or more goes as a blob, its pointer in the commit).
+pub const BATCH_FILES: u64 = 256
+pub const BATCH_BYTES: u64 = 16 * 1024 * 1024
+/// Tries of one commit that lost its head to another writer, or whose
+/// answer was lost.
+pub const COMMIT_TRIES: u32 = 5
+/// Conversations' files read at once when no index entry describes them.
+pub const READERS: u64 = 8
+/// An id said in a refusal, at most (it is refused for being odd: escaped).
+pub const SAID_ID_MAX_CHARS: u64 = 80
+
+/// What an import did.
+@derive(std.Json)
+pub struct Imported {
+    /// The archive, in full, and whether this import made it.
+    pub archive: str,
+    pub made: bool,
+    pub added: u64,
+    pub updated: u64,
+    /// Held as they were: the same, or a copy as new held already.
+    pub unchanged: u64,
+    /// Conversations not imported, each with why (the rest were).
+    pub refused: Vec<RefusedOne>,
+    /// What could not be read at all, each in a sentence.
+    pub problems: Vec<str>,
+    /// What the archive holds now, by kind (the known kinds always; any
+    /// other a newer CLI filed, by its name).
+    pub holds: sorted.Map<str, u64>,
+    /// What it did to the archive's search (search.rs).
+    pub search: fragment.cli.session.search.Searched,
+    /// Conversations it read that the archive didn't hold, or held as last
+    /// said earlier (its folders of files aside): what was said since the
+    /// archive's copies. None means the source said nothing new since.
+    pub said_since: u64,
+    /// Conversations it read whose copy the archive keeps instead (newer,
+    /// or as new and better, with other bytes): this import's copy, and the
+    /// files only it held, set aside.
+    pub set_aside: u64,
+    /// Where the files of the home's chats went (files.rs), read from a
+    /// home: each of the chat client's files kept beside the chat that
+    /// names it or in the folder, or said and left; counted, so the import
+    /// is checked against the old disk.
+    @std.Json(omit_empty: true)
+    pub files: Option<fragment.cli.session.files.Counted>,
+}
+
+@derive(std.Json)
+pub struct RefusedOne {
+    /// Its id, escaped and cut (`said_id`).
+    pub id: str,
+    pub why: str,
+}
+
+/// An id as a refusal says it: control characters escaped, at most
+/// `SAID_ID_MAX_CHARS`, so an id refused for being odd prints as text.
+pub fn said_id(id: str) -> str {
+    let out = fragment.cli.home.source.escaped(base.first_chars(id, SAID_ID_MAX_CHARS))
+    if id.char_count() > SAID_ID_MAX_CHARS {
+        out.push("…")
+    }
+    out
+}
+
+pub fn usage(msg: str) -> fcli.Error {
+    fcli.coded(fragment.cli.api.Code.InvalidUsage, msg)
+}
+
+pub fn too_much(e: fragment.core.session.TooMuch) -> fcli.Error {
+    fcli.coded(fragment.cli.api.Code.TooLarge, "$e")
+}
+
+/// The conversations an import read, filed: each one's file spooled to a
+/// folder of the import's own, its entry kept, within an archive's limits
+/// as they are read (`add`). The folder goes with it: its owner calls
+/// `free` once, on every way out (`impl Drop for Spool`).
+pub linear struct Spool {
+    pub dir: str,
+    pub entries: sorted.Map<str, fragment.core.session.Entry>,
+    pub bytes: u64,
+    pub kinds: sorted.Set<fragment.core.session.Kind>,
+    pub refused: Vec<RefusedOne>,
+    /// The files messages held, by their archive path (`media_path`), each
+    /// once, spooled beside the conversations, and their bytes (`add_media`).
+    pub media: sorted.Map<str, str>,
+    pub media_bytes: u64,
+    /// The files each conversation kept names, by key: what goes up with
+    /// it, when it is written.
+    pub attached: sorted.Map<str, sorted.Set<str>>,
+}
+
+/// The bytes of files an import spools, at most: the files of
+/// conversations it keeps count toward the archive (`session::within`);
+/// this bounds the rest it reads on the way (a refused conversation's, a
+/// copy set aside for a newer one's).
+pub const SPOOL_MEDIA_MAX_BYTES: u64 = 2 * fragment.core.session.ARCHIVE_MAX_BYTES
+
+pub fn Spool.new(kinds: sorted.Set<fragment.core.session.Kind>) -> Spool needs { fcli.All } fails { fcli.Error } {
+    clear_stale_spools(os.temp_dir())
+    let dir = paths.join(os.temp_dir(), "$SPOOL_PREFIX${os.pid()}-${fcli.random_hex(16)}")
+    files.create_dir_all(dir) catch { e => fail fcli.within(e, "making $dir") }
+    files.create_dir_all(paths.join(dir, "media")) catch { e => fail fcli.within(e, "making $dir") }
+    Spool {
+        dir,
+        entries: sorted.Map.new<str, fragment.core.session.Entry>(),
+        bytes: 0,
+        kinds: kinds.clone(),
+        refused: [],
+        media: sorted.Map.new<str, str>(),
+        media_bytes: 0,
+        attached: sorted.Map.new<str, sorted.Set<str>>(),
+    }
+}
+
+/// Whether an import keeps conversations of `kind` (`--kind`).
+pub fn Spool.wants(me: Spool, kind: fragment.core.session.Kind) -> bool {
+    me.kinds.is_empty() || me.kinds.contains(kind)
+}
+
+/// A file a message held, its bytes checked against `a` (its hash and
+/// size): spooled once; `false` when they are not what it names (the
+/// message keeps it as a name alone). It counts toward the archive with
+/// the conversation that keeps it (`add`), and goes up only with one
+/// written (`write`).
+pub fn Spool.add_media(mut me: Spool, a: fragment.core.session.Attachment, bytes: [u8]) -> bool needs { fcli.All } fails { fcli.Error } {
+    if bytes.len() != a.size || fragment.core.blob.sha256_hex(bytes) != a.sha256 {
+        return false
+    }
+    let path = fragment.core.session.media_path(a.sha256, a.name)
+    if me.media.contains(path) {
+        return true
+    }
+    if me.media_bytes + a.size > SPOOL_MEDIA_MAX_BYTES {
+        fail fcli.coded(fragment.cli.api.Code.TooLarge, "the files its messages hold pass ${SPOOL_MEDIA_MAX_BYTES >> 30} GiB")
+    }
+    let at = paths.join(paths.join(me.dir, "media"), a.sha256)
+    files.write(at, bytes) catch { e => fail fcli.within(e, "spooling $path") }
+    me.media_bytes += a.size
+    let _ = me.media.insert(path, at)
+    true
+}
+
+pub fn Spool.path(me: Spool, key: str) -> str {
+    paths.join(me.dir, "$key.json")
+}
+
+/// One conversation read: filed and spooled (if of the kinds asked; one
+/// the format refuses is said, and the rest go on), the newer of two
+/// copies of one kept. An import past an archive's limits stops here.
+/// Whether it was filed (not a kind asked for, refused, or an older
+/// copy: not).
+pub fn Spool.add(mut me: Spool, move s: fragment.core.session.Session) -> bool needs { fcli.All } fails { fcli.Error } {
+    if !me.wants(s.kind) {
+        return false
+    }
+    let id = s.id.clone()
+    let s = (move s).normalized()
+    let named = sorted.Set.of(seq.flat_map(s.messages, { m => seq.map(m.attachments, { a => a.path.clone() }) }))
+    let filed = try s.filed()
+    if filed is .Err(why) {
+        me.refused.push(RefusedOne { id: said_id(id), why: "$why" })
+        return false
+    }
+    let (entry, bytes) = base.sure(move filed, "it is filed")
+    // a conversation counts its files' bytes too (`Entry::media`)
+    let replaced = 0u64
+    if me.entries.get(entry.key) is .Some(held) {
+        if !entry.newer(held) {
+            return false
+        }
+        replaced = held.bytes + held.media
+    }
+    let count = me.entries.len() + (if me.entries.contains(entry.key) { 0u64 } else { 1u64 })
+    let total = me.bytes - replaced + entry.bytes + entry.media
+    fragment.core.session.within(count, total) catch { e => fail too_much(e) }
+    files.write(me.path(entry.key), bytes) catch { e => fail fcli.within(e, "spooling ${entry.key}") }
+    me.bytes = total
+    let _ = me.attached.insert(entry.key.clone(), named)
+    let _ = me.entries.insert(entry.key.clone(), entry)
+    true
+}
+
+/// `impl Drop for Spool`.
+pub fn Spool.free(move me: Spool) needs { fcli.All } {
+    let Spool { dir, entries: _, bytes: _, kinds: _, refused: _, media: _, media_bytes: _, attached: _ } = move me
+    let _ = (try files.remove_dir_all(dir))
+}
+
+pub const SPOOL_PREFIX: str = "fragment-session-import-"
+/// How long a spool is left before another import clears it: one an
+/// import stopped short of dropping (killed, or interrupted). No import
+/// runs this long.
+pub const SPOOL_STALE: u64 = os.secs(24 * 60 * 60)
+
+/// Clears the spools under `tmp` imports left past `SPOOL_STALE`, as well
+/// as it can: a spool it cannot clear is left for the next.
+pub fn clear_stale_spools(tmp: str) needs { fcli.All } {
+    let read = (try files.read_dir(tmp))
+    let .Ok(dir) = read else { return }
+    for e in dir {
+        if e.name.starts_with(SPOOL_PREFIX) && stale(e.path) {
+            let _ = (try files.remove_dir_all(e.path))
+        }
+    }
+}
+
+/// Whether the folder at `path` last changed longer than `SPOOL_STALE` ago.
+priv fn stale(path: str) -> bool needs { fcli.All } {
+    let read = (try files.symlink_metadata(path))
+    let .Ok(m) = read else { return false }
+    let now = clock.wall_ms() * 1_000_000
+    m.is_dir() && now >= m.modified && (now - m.modified).to_u64() > SPOOL_STALE
+}
+
+/// `fragment session import`.
+pub fn run(c: fragment.cli.api.Client, sub: commands.SessionCmd) -> Imported needs { fcli.All } fails { fcli.Error } {
+    let .Import { path, kinds: asked, layout } = sub
+    let kinds = sorted.Set.new<fragment.core.session.Kind>()
+    for k in asked {
+        let _ = kinds.insert((fragment.core.session.Kind.known(k) ?? fail usage("--kind is chat, cron, subagent or files, not ${base.quoted(k)}")))
+    }
+    if c.agent() is .Some(mode) {
+        if mode.acting_for.is_none() {
+            fail usage("a session archive is a person's: ${mode.agent} imports into its owner's, acting for them (FRAGMENT_FOR)")
+        }
+    }
+    if fragment.cli.home.source.stage_of(path).is_none() && !files.exists(path) {
+        fail usage("$path is no file or folder")
+    }
+    let list: fragment.proto.FragmentList = c.call_as(c.get("/api/fragments")?)?
+    let upload_max = upload_max(list, c.agent().is_some())
+    // on a platform computer (as its agent), its own Hermes home's
+    // databases are its chats here already; a person's own Hermes is theirs
+    let own: Option<str> = if c.agent().is_some() { fcli.env("HERMES_HOME").filter({ h => !h.is_empty() }) } else { .None }
+    // a home's chat files never cost a person their chats: an import that
+    // passes the archive's limits with them is made again keeping none
+    // (each then said, not kept), as an import before them was
+    let first = try import(c, path, layout, kinds, upload_max, own, fragment.cli.session.files.KEPT_MAX_BYTES)
+    let done = match move first {
+        .Ok(done) => move done,
+        .Err(e) => {
+            if !too_large(e) {
+                fail e
+            }
+            os.warn("warning: with its chats' files the archive would pass its limits (${e.whole()}): imported again, keeping none of them")
+            import(c, path, layout, kinds, upload_max, own, 0)?
+        }
+    }
+    let Done { spool, problems, files: kept, archive, made, written } = move done
+    defer { spool.free() }
+    let holds = sorted.Map.of(seq.map(fragment.core.session.Kind.KNOWN, { k => ("$k", 0u64) }))
+    for (_, e) in written.entries.entries_view() {
+        let kind = "${e.kind}"
+        let _ = holds.insert(kind.clone(), (holds.get(kind) ?? 0) + 1)
+    }
+    let search = fragment.cli.session.search.sync(c, archive, spool)
+    Imported { archive, made, added: written.added, updated: written.updated, unchanged: written.unchanged, refused: spool.refused.clone(), problems, holds, search, said_since: written.said_since, set_aside: written.set_aside, files: kept }
+}
+
+/// One import of what `path` names, keeping at most `kept_max` bytes of a
+/// home's chat files; its spool is the caller's to let go.
+priv fn import(c: fragment.cli.api.Client, path: str, layout: Option<str>, kinds: sorted.Set<fragment.core.session.Kind>, upload_max: u64, own: Option<str>, kept_max: u64) -> Done needs { fcli.All } fails { fcli.Error } {
+    // the list as it is now: an archive the first try made is found
+    let list: fragment.proto.FragmentList = c.call_as(c.get("/api/fragments")?)?
+    let spool = Spool.new(kinds.clone())?
+    let landed = try import_into(c, path, layout, list, mut spool, upload_max, own, kept_max)
+    match move landed {
+        .Ok(l) => {
+            let Landed { problems, files: kept, archive, made, written } = move l
+            Done { spool: move spool, problems, files: kept, archive, made, written }
+        }
+        .Err(e) => {
+            spool.free()
+            fail e
+        }
+    }
+}
+
+priv struct Landed {
+    priv problems: Vec<str>,
+    priv files: Option<fragment.cli.session.files.Counted>,
+    priv archive: str,
+    priv made: bool,
+    priv written: Written,
+}
+
+priv fn import_into(c: fragment.cli.api.Client, path: str, layout: Option<str>, list: fragment.proto.FragmentList, mut spool: Spool, upload_max: u64, own: Option<str>, kept_max: u64) -> Landed needs { fcli.All } fails { fcli.Error } {
+    let (problems, kept) = read(source(.Some(c.clone()), path, layout)?, mut spool, upload_max, own, kept_max)?
+    let (archive, made) = archive(c, list)?
+    let written = write(c, archive, spool)?
+    Landed { problems, files: kept, archive, made, written }
+}
+
+/// An import read and written: what `run` says of it.
+pub linear struct Done {
+    pub spool: Spool,
+    pub problems: Vec<str>,
+    pub files: Option<fragment.cli.session.files.Counted>,
+    pub archive: str,
+    pub made: bool,
+    pub written: Written,
+}
+
+/// Whether an import stopped at a limit (`Code::TooLarge`).
+pub fn too_large(e: fcli.Error) -> bool {
+    e.coded is .Some(c) && c.code == fragment.cli.api.Code.TooLarge
+}
+
+/// What `source` names, read into `spool`; what could not be read at all,
+/// each in a sentence; and, from a home, where its chats' files went,
+/// keeping at most `kept_max` bytes of them. `own`: this platform
+/// computer's Hermes home, whose databases are refused.
+pub fn read(move source: Source, mut spool: Spool, upload_max: u64, own: Option<str>, kept_max: u64) -> (Vec<str>, Option<fragment.cli.session.files.Counted>) needs { fcli.All } fails { fcli.Error } {
+    match move source {
+        .Export(root) => (fragment.cli.session.chats.read(root, mut spool, upload_max)?, .None),
+        .Hermes(db) => {
+            // a conversation it cannot read whole is refused, in the spool
+            let none = fragment.cli.session.files.HomeFiles.none()
+            defer { none.free() }
+            fragment.cli.session.hermes.read(db, mut spool, own, mut none)?
+            ([], .None)
+        }
+        .Home(home, db) => {
+            let kept = fragment.cli.session.files.HomeFiles.new(move home, db, upload_max, kept_max)
+            defer { kept.free() }
+            // a zip's database is copied out with what SQLite reads beside
+            // it, into the import's own folder, and goes with it
+            let scratch = fragment.cli.home.source.Scratch.in_dir(spool.dir)?
+            defer { scratch.free() }
+            let local = kept.src.local(db, scratch)?
+            for beside in ["-wal", "-shm"] {
+                if kept.src.get("$db$beside").is_some() {
+                    let _ = kept.src.local("$db$beside", scratch)?
+                }
+            }
+            if own is .Some(home) {
+                fragment.cli.session.hermes.refuse_shared(local, home)?
+            }
+            fragment.cli.session.hermes.read(local, mut spool, own, mut kept)?
+            ([], .Some(kept.counted.clone()))
+        }
+    }
+}
+
+/// One file's bytes this import may send, at most: what the platform's
+/// list says this signer's messages carry (`limits`: a person's, the
+/// deployment's bound; an agent's, acting for its owner, a blob's). An
+/// older platform names none: a person's then passed its zone (the
+/// default), an agent's, from its computer, a blob's.
+pub fn upload_max(list: fragment.proto.FragmentList, agent: bool) -> u64 {
+    match list.limits {
+        .Some(l) => l.upload_max_bytes,
+        .None => if agent { fragment.proto.limits.BLOB_MAX_BYTES } else { fragment.proto.limits.UPLOAD_MAX_BYTES_DEFAULT },
+    }
+}
+
+/// One part's bytes for `fragment home files --store`, the same for every
+/// caller (agent and person alike) so a run resumed by someone else writes
+/// the exact same part paths (FIN-758): the platform's `store_part_bytes`
+/// (the deployment's person upload limit, capped at
+/// `UPLOAD_MAX_BYTES_DEFAULT`).
+///
+/// Refuses before anything is written when the platform omits
+/// `store_part_bytes` (an older cell where a below-default person limit is
+/// invisible to an agent), reports `0`, or reports a size past this caller's
+/// own `upload_max`.
+pub fn store_part_bytes(list: fragment.proto.FragmentList, agent: bool) -> u64 fails { fcli.Error } {
+    let caller_max = upload_max(list, agent)
+    let shared = 0u64
+    if list.limits is .Some(l) && l.store_part_bytes is .Some(n) {
+        shared = n
+    }
+    if shared == 0 {
+        fail fcli.coded(fragment.cli.api.Code.Unavailable, "this platform does not report a shared storePartBytes limit in GET /api/fragments; nothing was written. Upgrade the platform before running `fragment home files --store` so resuming as another caller cannot leave orphan parts")
+    }
+    if shared > caller_max {
+        fail fcli.coded(fragment.cli.api.Code.Unavailable, "this platform reports storePartBytes ($shared) larger than your upload limit ($caller_max); nothing was written. Check the deployment's upload limits before running `fragment home files --store`")
+    }
+    shared
+}
+
+/// Where a path a person names reads from.
+pub linear enum Source {
+    Export(str),
+    Hermes(str),
+    /// An agent's home (`fragment home`: a zip of one, or a folder read
+    /// through a layout), and its Hermes database's path in it.
+    Home(fragment.cli.home.source.Source, str),
+}
+
+/// An agent's home (a zip, a move's stage, or any path named with a
+/// layout), read as its layout says; else the old Finite's export (its
+/// `chats/`, or the folder holding it), else Hermes' database (a file, or
+/// a Hermes home holding `state.db`).
+pub fn source(c: Option<fragment.cli.api.Client>, path: str, layout: Option<str>) -> Source needs { fcli.All } fails { fcli.Error } {
+    let stage = fragment.cli.home.source.stage_of(path).is_some()
+    if layout.is_some() || stage || fragment.cli.home.source.is_zip(path) {
+        let layout = fragment.cli.home.layout.Layout.named((layout ?? "hermes"))?
+        // one rule for every source: what may hold a secret is skipped unread
+        let home = fragment.cli.home.open_from(c, path, layout)?
+        let db = layout.in_home("state.db")
+        if home.get(db).is_none() {
+            home.free()
+            fail usage("$path holds no $db: name the home's layout (--layout), or its Hermes home")
+        }
+        return Source.Home(move home, db)
+    }
+    if fragment.cli.session.chats.root_of(path) is .Some(root) {
+        return Source.Export(root)
+    }
+    if files.is_file(path) {
+        return Source.Hermes(path.clone())
+    }
+    let db = paths.join(path, "state.db")
+    if files.is_file(db) {
+        return Source.Hermes(db)
+    }
+    fail usage("$path holds no export's chats/ (its index.json) and no state.db: name the old Finite's export, Hermes' state.db, or a Hermes home")
+}
+
+/// The person's archive: theirs already (the first by name, should two
+/// imports at once have made one each), or made now. Asked only once what
+/// was read is within an archive's limits (`Spool::add`), so a refused
+/// import makes none.
+pub fn archive(c: fragment.cli.api.Client, list: fragment.proto.FragmentList) -> (str, bool) needs { fcli.All } fails { fcli.Error } {
+    let theirs = seq.keep(list.fragments, { f => f.kind == fragment.proto.FragmentKind.Sessions && (f.role == fragment.proto.Role.Owner || f.owned) })
+    if seq.least(seq.map(theirs, { f => f.name.clone() })) is .Some(name) {
+        return (name.clone(), false)
+    }
+    let body = fragment.proto.CreateFragment {
+        name: "",
+        label: .Some("${fragment.core.session.LABEL}"),
+        visibility: .None,
+        template: .Some("${fragment.core.session.TEMPLATE}"),
+        title: .Some("${fragment.core.session.TITLE}"),
+        agent: .None,
+    }
+    let made: fragment.proto.Created = c.call_as(c.post_json("/api/fragments", body)?)?
+    (made.name, true)
+}
+
+/// The archive at one head of main: the entries of its indexes that
+/// describe its files as they are, and each file `sessions/` holds, by key.
+pub struct Held {
+    pub head: Option<str>,
+    /// Each entry whose file was last changed in the commit it names.
+    pub indexed: sorted.Map<str, fragment.core.session.Entry>,
+    /// The commit each file of `sessions/` was last changed in, by key.
+    pub stored: sorted.Map<str, str>,
+    /// The files `media/` holds, by path, and each index file's bytes, by
+    /// kind (a kind this CLI does not know too: a newer one's, FIN-296).
+    pub media: sorted.Set<str>,
+    pub indexes: sorted.Map<fragment.core.session.Kind, Vec<u8>>,
+}
+
+pub fn Held.keys(me: Held) -> sorted.Set<str> {
+    sorted.Set.of(me.stored.keys())
+}
+
+pub fn held(storage: fragment.cli.codestorage.CodeStorage, blobs: fragment.cli.blobs.Blobs) -> Held needs { fcli.All } fails { fcli.Error } {
+    let head = storage.branch_head(fragment.cli.codestorage.MAIN) catch { e => fail fcli.own(e) }
+    let indexed = sorted.Map.new<str, fragment.core.session.Entry>()
+    let stored = sorted.Map.new<str, str>()
+    let media = sorted.Set.new<str>()
+    let indexes = sorted.Map.new<fragment.core.session.Kind, Vec<u8>>()
+    let .Some(rev) = head.clone() else { return Held { head, indexed, stored, media, indexes } }
+    let listed = storage.list_files(rev) catch { e => fail fcli.own(e) }
+    let found: Vec<(str, fragment.core.session.Kind)> = []
+    for e in listed.entries {
+        let path = "${e.path}"
+        if fragment.core.session.key_of_path(path) is .Some(key) {
+            let _ = stored.insert(key.clone(), e.last_commit_sha.clone())
+        }
+        if path.starts_with("media/") {
+            let _ = media.insert(path.clone())
+        }
+        if fragment.core.session.kind_of_index_path(path) is .Some(kind) {
+            found.push((path, kind.clone()))
+        }
+    }
+    for (path, kind) in found {
+        let read = storage.read_file(path, rev) catch { e => fail fcli.own(e) }
+        let bytes = blobs.resolve(read)?
+        // an entry is trusted only while it names its file's last commit;
+        // an index that is not one (an agent edited it) is trusted for none
+        let index = (try js.decode_bytes<fragment.core.session.Index>(bytes))
+        if index is .Ok(i) {
+            for e in i.sessions {
+                if e.kind == kind && e.describes(stored.get(e.key)) {
+                    let _ = indexed.insert(e.key.clone(), e.clone())
+                }
+            }
+        }
+        let _ = indexes.insert(kind.clone(), bytes)
+    }
+    Held { head, indexed, stored, media, indexes }
+}
+
+/// The entry of each conversation whose file in `sessions/` no index entry
+/// describes (none does, or one names another commit: an import cut off
+/// before its indexes, another writer, a race), read from its file,
+/// `READERS` at once, naming the commit it was read at.
+pub fn found(c: fragment.cli.api.Client, name: str, storage: fragment.cli.codestorage.CodeStorage, h: Held) -> Vec<fragment.core.session.Entry> needs { fcli.All } fails { fcli.Error } {
+    let rev = if h.head is .Some(rev) { rev.clone() } else { "${fragment.cli.codestorage.MAIN}" }
+    let unread = seq.keep(h.stored.entries_view(), { pair => !h.indexed.contains(pair.0) })
+    let per = std.num.max(nums.div_ceil(unread.len(), READERS), 1)
+    let parts = fragment.cli.sync.at_once.at_once(seq.chunks(unread, per), READERS, { keys => try described(c, name, storage, rev, keys) })
+    let out: Vec<fragment.core.session.Entry> = []
+    for part in parts {
+        // one never read: a part before it failed, and is the answer
+        let .Some(read) = part else { continue }
+        match read {
+            .Ok(entries) => {
+                for e in entries {
+                    out.push(e.clone())
+                }
+            }
+            .Err(e) => fail e.clone(),
+        }
+    }
+    out
+}
+
+/// The entries of the conversations `keys` names, each with the commit its
+/// file was last changed in, read from their files at `rev`.
+priv fn described(c: fragment.cli.api.Client, name: str, storage: fragment.cli.codestorage.CodeStorage, rev: str, keys: [(str, str)]) -> Vec<fragment.core.session.Entry> needs { fcli.All } fails { fcli.Error } {
+    let blobs = fragment.cli.blobs.Blobs.new(c, name)
+    let entries: Vec<fragment.core.session.Entry> = []
+    for (key, commit) in keys {
+        let path = fragment.core.session.session_path(key)
+        let read = storage.read_file(path, rev) catch { e => fail fcli.own(e) }
+        let bytes = blobs.resolve(read)?
+        match (try entry_of(bytes)) {
+            // described as stored, which another CLI's may have written
+            // otherwise, so that it is found described next time
+            .Ok(e) => {
+                if e.key == key {
+                    entries.push(fragment.core.session.Entry { sha256: fragment.core.blob.sha256_hex(bytes), bytes: bytes.len(), commit: .Some(commit.clone()), ..e.clone() })
+                } else {
+                    os.warn("warning: $path holds conversation ${said_id(e.key)}, filed under another key: left out of the indexes")
+                }
+            }
+            .Err(e) => os.warn("warning: $path is no conversation (${e.says}): left out of the indexes"),
+        }
+    }
+    entries
+}
+
+/// The entry of the conversation a file holds, or why it holds none.
+priv fn entry_of(bytes: [u8]) -> fragment.core.session.Entry fails { base.Oops } {
+    let s = js.decode_bytes<fragment.core.session.Session>(bytes) catch { e => fail base.oops(js.says(e)) }
+    let normal = (move s).normalized()
+    let (entry, _) = normal.filed() catch { e => fail base.oops("$e") }
+    entry
+}
+
+/// An import written: its counts, and every entry the archive holds after.
+pub struct Written {
+    pub added: u64,
+    pub updated: u64,
+    pub unchanged: u64,
+    pub said_since: u64,
+    pub set_aside: u64,
+    pub entries: sorted.Map<str, fragment.core.session.Entry>,
+}
+
+pub fn write(c: fragment.cli.api.Client, name: str, spool: Spool) -> Written needs { fcli.All } fails { fcli.Error } {
+    let storage = fragment.cli.codestorage.CodeStorage.connect(c, name, fragment.cli.codestorage.Wants.Write) catch { e => fail fcli.own(e) }
+    let blobs = fragment.cli.blobs.Blobs.new(c, name)
+    let author = fragment.cli.codestorage.Author.writer(c.writer_id())
+    let h = held(storage, blobs)?
+    let incoming: Vec<(fragment.core.session.Entry, str)> = seq.map(spool.entries.entries_view(), { pair => (pair.1.clone(), spool.path(pair.0)) })
+    let unindexed = found(c, name, storage, h)?
+    // against the archive's copies, as the merge reads them: what was said
+    // since them, and what of this import's it keeps its own copy of instead
+    let (said_since, set_aside) = (0u64, 0u64)
+    let stored = h.keys()
+    let prior = sorted.Map.new<str, fragment.core.session.Entry>()
+    for (k, e) in h.indexed.entries_view() {
+        if stored.contains(k) {
+            let _ = prior.insert(k.clone(), e.clone())
+        }
+    }
+    for e in unindexed {
+        if stored.contains(e.key) {
+            let _ = prior.insert(e.key.clone(), e.clone())
+        }
+    }
+    for (e, _) in incoming {
+        let talks = e.kind != fragment.core.session.Kind.Files
+        match prior.get(e.key) {
+            .None => {
+                if talks {
+                    said_since += 1
+                }
+            }
+            .Some(held) => {
+                if talks && e.said_later(held) {
+                    said_since += 1
+                } else if held.sha256 != e.sha256 && !e.newer(held) {
+                    set_aside += 1
+                }
+            }
+        }
+    }
+    let merge = fragment.core.session.merge(h.indexed, stored, unindexed, incoming) catch { e => fail too_much(e) }
+    let (added, updated, unchanged) = (merge.added, merge.updated, merge.unchanged)
+    let head = h.head.clone()
+
+    // the files the conversations hold that the archive lacks, then the
+    // conversations, a batch a commit: a file is there before what names it
+    // (of the conversations written alone: a copy set aside, or refused,
+    // sends none)
+    let named = sorted.Set.new<str>()
+    for (k, _) in merge.writes.entries_view() {
+        if spool.attached.get(k) is .Some(theirs) {
+            for p in theirs.items_view() {
+                let _ = named.insert(p.clone())
+            }
+        }
+    }
+    let going: Vec<(str, str)> = []
+    for p in named.items_view() {
+        if !h.media.contains(p) {
+            if spool.media.get(p) is .Some(at) {
+                going.push((p.clone(), at.clone()))
+            }
+        }
+    }
+    let carried = going.len()
+    // every file an archive holds counts toward its person's export: one
+    // that would pass it is refused whole, before anything is written
+    let holding = merge.entries.len() + h.media.len() + carried + fragment.core.session.Kind.KNOWN.len() + 1
+    if holding > fragment.core.session.FILES_MAX {
+        fail fcli.coded(fragment.cli.api.Code.TooLarge, "the archive would hold $holding files, past the ${fragment.core.session.FILES_MAX} a person's export takes")
+    }
+    for (key, at) in merge.writes.entries_view() {
+        going.push((fragment.core.session.session_path(key), at.clone()))
+    }
+    let total = going.len()
+    let batch: Vec<fragment.cli.codestorage.Change> = []
+    let keys: Vec<str> = []
+    let (batch_bytes, sent) = (0u64, 0u64)
+    let landed: Vec<(Vec<str>, Option<str>)> = []
+    for (i, (repo_path, path)) in seq.numbered(going) {
+        let read = files.read(path) catch { e => fail fcli.within(e, "reading back $path") }
+        let stored = blobs.store(read)?
+        batch_bytes += stored.len()
+        if fragment.core.session.key_of_path(repo_path) is .Some(key) {
+            keys.push(key.clone())
+        }
+        batch.push(fragment.cli.codestorage.Change.Upsert { path: fragment.proto.RepoPath.parse(repo_path) catch { e => fail fcli.oops("$e") }, bytes: stored })
+        if batch.len() >= BATCH_FILES || batch_bytes >= BATCH_BYTES || i + 1 == total {
+            sent += batch.len()
+            let (next, tip) = commit(storage, author, head, "session import: $sent of $total files", batch)?
+            head = next
+            landed.push((keys, tip))
+            keys = []
+            batch = []
+            batch_bytes = 0
+        }
+    }
+    // each conversation written names the commit it landed in (none when
+    // its commit's answer was lost: the next import reads it again)
+    for (keys, tip) in landed {
+        for key in keys {
+            let e = base.must(merge.entries.get(key), "a write is an entry")
+            e.commit = tip.clone()
+            let _ = merge.entries.insert(key.clone(), e)
+        }
+    }
+    // the indexes whose bytes change, made from main as it is once this
+    // import has written (another writer may have come between its
+    // commits) and again whenever their commit is beaten: each entry kept
+    // while it names its file's last commit, the rest read, so they never
+    // describe a file another copy
+    let entries = merge.entries.clone()
+    let indexes = h.indexes.clone()
+    let at = h.head.clone()
+    let wrote = total > 0
+    let now = wrote
+    for attempt in 1..=COMMIT_TRIES {
+        if now {
+            let main = held(storage, blobs)?
+            for (k, e) in entries.entries_view() {
+                if e.describes(main.stored.get(k)) {
+                    let _ = main.indexed.insert(k.clone(), e.clone())
+                }
+            }
+            let read = found(c, name, storage, main)?
+            for e in read {
+                let _ = main.indexed.insert(e.key.clone(), e.clone())
+            }
+            entries = main.indexed.clone()
+            indexes = main.indexes.clone()
+            at = main.head.clone()
+        }
+        let kinds = sorted.Set.of(indexes.keys())
+        for (_, e) in entries.entries_view() {
+            let _ = kinds.insert(e.kind.clone())
+        }
+        let changes: Vec<fragment.cli.codestorage.Change> = []
+        for kind in kinds.items_view() {
+            let file = fragment.core.session.Index.of(kind, entries).file()
+            if indexes.get(kind) != .Some(file.clone()) {
+                changes.push(fragment.cli.codestorage.Change.Upsert { path: fragment.proto.RepoPath.parse(fragment.core.session.index_path(kind)) catch { e => fail fcli.oops("$e") }, bytes: blobs.store(file)? })
+            }
+        }
+        if changes.is_empty() {
+            break
+        }
+        if (try storage.commit(at, "session import: the indexes", author, changes)) is .Err(e) && !(e is .Precondition(_)) {
+            if attempt == COMMIT_TRIES || !(e is .CasRejected { .. } | .OutcomeUnknown(_)) {
+                fail fcli.within(e, "writing the archive's indexes")
+            }
+            now = true
+        } else {
+            wrote = true
+            break
+        }
+    }
+    if wrote {
+        fragment.cli.sync.pass.refresh_pins(c, name, fragment.cli.codestorage.MAIN)
+    }
+    Written { added, updated, unchanged, said_since, set_aside, entries }
+}
+
+/// One commit of `changes` on `head`: on another head when another writer
+/// moved main meanwhile (the conversations are upserts: any head takes
+/// them), and once more when its answer was lost. Main's new head, and the
+/// commit made when it is known to be this one's.
+pub fn commit(storage: fragment.cli.codestorage.CodeStorage, author: fragment.cli.codestorage.Author, on: Option<str>, message: str, changes: [fragment.cli.codestorage.Change]) -> (Option<str>, Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let head = on.clone()
+    for attempt in 1..=COMMIT_TRIES {
+        match (try storage.commit(head, message, author, changes)) {
+            .Ok(tip) => return (.Some(tip.clone()), .Some(tip.clone())),
+            .Err(e) => {
+                let main = fragment.cli.codestorage.MAIN
+                // main holds them already (a try whose answer was lost landed)
+                if e is .Precondition(_) {
+                    let now = storage.branch_head(main) catch { e => fail fcli.own(e) }
+                    return (now, .None)
+                }
+                if attempt == COMMIT_TRIES || !(e is .CasRejected { .. } | .OutcomeUnknown(_)) {
+                    fail fcli.within(e, "writing the archive's conversations")
+                }
+                head = storage.branch_head(main) catch { e => fail fcli.own(e) }
+            }
+        }
+    }
+    base.broken("the last try returns")
+}
+
+/// An import as a person reads it.
+pub fn print(r: Imported) needs { fcli.All } {
+    let made = if r.made { " (made now)" } else { "" }
+    os.line("Session Archive ${r.archive}$made: ${r.added} added, ${r.updated} updated, ${r.unchanged} already there")
+    for one in r.refused {
+        os.line("  not imported: ${one.id} (${one.why})")
+    }
+    for p in r.problems {
+        os.line("  could not read: $p")
+    }
+    if r.set_aside > 0 {
+        os.line("  ${r.set_aside} kept as the archive holds them already (a newer copy): this import's copies set aside.")
+    }
+    let holds = 0u64
+    // kinds a newer CLI filed, kept as they are: named, not counted as these
+    let others: Vec<str> = []
+    for (k, n) in r.holds.entries_view() {
+        holds += n
+        if fragment.core.session.Kind.known(k).is_none() && n > 0 {
+            others.push("$n $k")
+        }
+    }
+    let others = if others.is_empty() { "" } else { ", and ${std.text.join(others, ", ")} (kept as a newer CLI filed them)" }
+    let folders = (r.holds.get("files") ?? 0)
+    let folders = if folders > 0 { ", ${noun(folders, "folder of files", "folders of files")}" } else { "" }
+    os.line("It holds ${noun(holds, "conversation", "conversations")}: ${noun(r.holds.at("chat"), "chat", "chats")}, ${noun(r.holds.at("cron"), "scheduled run", "scheduled runs")}, ${noun(r.holds.at("subagent"), "side task", "side tasks")}$folders$others.")
+    if r.files is .Some(f) {
+        if f.store + f.own_copies + f.not_moved > 0 {
+            os.line("Files from its chats: ${f.kept} of the old chat files kept (${f.beside_chats} beside their chats, ${f.in_folder} in \"${fragment.cli.session.files.FOLDER_TITLE}\"), ${f.left} too large or empty to keep (they stay with the old home's files), ${f.not_imported} in conversations not imported; ${f.own_copies} of the agent's own files kept beside the chats that sent them; ${f.not_moved} named that didn't come over.")
+        }
+        if f.unread > 0 {
+            os.line("  ${f.unread} of the old chat files left unread: their names say they may hold a password or key.")
+        }
+    }
+    match r.search {
+        .Skipped { why } => os.line("Search: skipped ($why); the next import puts it right."),
+        .Written { written, unchanged, unresolved, left_out, refused, refused_count } => {
+            os.line("Search: $written written, $unchanged up to date.")
+            if unresolved > 0 {
+                os.line("  $unresolved kept changing under another import; the next import puts them right.")
+            }
+            for one in refused {
+                os.line("  not searchable: ${one.id} (${one.why})")
+            }
+            if refused_count > refused.len() {
+                os.line("  and ${refused_count - refused.len()} more not searchable.")
+            }
+            if left_out > 0 {
+                os.line("  $left_out sections past search's limits left out.")
+            }
+        }
+    }
+}
+
+priv fn noun(n: u64, one: str, many: str) -> str {
+    "$n ${if n == 1 { one } else { many }}"
+}
+
+/// A fresh folder in the system's temporary place, a test's own: removed,
+/// with all it holds, when its guard drops, so a test run leaves none
+/// behind (each `cargo xtask check` once left about twenty, and 22.7 GB of
+/// them had filled a shared box's /tmp by 2026-11-02).
+pub linear struct TempDir { pub path: str }
+
+pub fn TempDir.free(move me: TempDir) needs { fcli.All } {
+    let TempDir { path } = move me
+    let _ = (try files.remove_dir_all(path))
+}
+
+/// A fresh folder for a test, gone when the guard it answers drops: keep
+/// the guard while the folder is used (`let dir = tempdir();`, never
+/// `tempdir().join(…)`).
+pub fn tempdir() -> TempDir needs { fcli.All } {
+    let d = paths.join(os.temp_dir(), "fragment-session-${os.pid()}-${fcli.random_u64()}")
+    base.sure((try files.create_dir_all(d)), "it is there")
+    TempDir { path: d }
+}
+

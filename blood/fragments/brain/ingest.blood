@@ -1,0 +1,271 @@
+/// Batched ingest job (up to 16 normalized source items per call): validates
+/// every item strictly, deduplicates against SQLite and git, writes all new
+/// raw snapshots in one atomic commit with `expect: null` (never overwriting
+/// existing raw/ files), records captures + latest-snapshot pointers, and
+/// ensures superseded snapshots leave the search index.
+namespace brain
+
+// Brain Ingest v1 bounds (docs/brain-ingest.md).
+const INGEST_BATCH_MAX: u64 = 16
+const INGEST_WRITE_MAX_BYTES: u64 = 256 * 1024
+const INGEST_ITEM_MAX_BYTES: u64 = 240 * 1024
+const INGEST_PATH_MAX_BYTES: u64 = 300
+const INGEST_RETRIES_MAX: i64 = 3
+
+/// What came of an item.
+@derive(app.Shape) struct Told {
+    index: u64,
+    source: str,
+    @app.Shape(rename: "externalId") external_id: str,
+    wiki: str,
+    /// created, skipped_duplicate or rejected
+    status: str,
+    @app.Shape(omit_empty: true) reason: Option<str>,
+    @app.Shape(omit_empty: true) path: Option<str>,
+    @app.Shape(omit_empty: true, rename: "contentHash") content_hash: Option<str>,
+    // null is an answer here: a duplicate whose commit is not known, a first snapshot
+    @app.Shape(omit_empty: true) commit: Option<std.json.Value>,
+    @app.Shape(omit_empty: true) superseded: Option<std.json.Value>,
+}
+@derive(app.Shape) struct Ingested { commit: Option<str>, created: i64, skipped_duplicate: i64, rejected: i64, items: Vec<Told> }
+
+/// What an item's identity is hashed from.
+@derive(app.Shape) struct Canonical { title: str, url: Option<str>, @app.Shape(rename: "occurredAt") occurred_at: Option<str>, markdown: str }
+@derive(app.Shape) struct Named { source: str, @app.Shape(rename: "externalId") external_id: str, @app.Shape(rename: "contentHash") content_hash: str }
+
+/// An item that may be captured, its place in the batch, and its file once it has one.
+struct Valid { index: u64, it: Item, content_hash: str, path: str, text: str }
+
+fn or_null(x: Option<str>) -> Option<std.json.Value> { .Some(match x { .Some(s) => js.text(s), .None => std.json.Value.Null }) }
+
+fn Valid.told(v: Valid, status: str) -> Told {
+    Told { index: v.index, source: v.it.source.clone(), external_id: v.it.external_id.clone(), wiki: v.it.wiki.clone(), status: status.clone(), reason: .None, path: .None, content_hash: .None, commit: .None, superseded: .None }
+}
+fn Valid.rejected(v: Valid, why: str) -> Told { Told { reason: .Some(why.clone()), ..v.told("rejected") } }
+fn Valid.duplicate(v: Valid, path: str, commit: Option<str>) -> Told {
+    Told { path: .Some(path.clone()), content_hash: .Some(v.content_hash.clone()), commit: or_null(commit), ..v.told("skipped_duplicate") }
+}
+fn Valid.created(v: Valid, commit: str) -> Told {
+    Told { path: .Some(v.path.clone()), content_hash: .Some(v.content_hash.clone()), commit: or_null(.Some(commit.clone())), superseded: or_null(.None), ..v.told("created") }
+}
+fn Valid.capture(v: Valid, commit: str) -> Capture {
+    Capture {
+        wiki: v.it.wiki.clone(), source: v.it.source.clone(), external_id: v.it.external_id.clone(), content_hash: v.content_hash.clone(), path: v.path.clone(),
+        title: v.it.title.clone(), url: v.it.url.clone(), occurred_at: v.it.occurred_at.clone(), origin: v.it.origin.clone(), commit: commit.clone(),
+    }
+}
+
+/// A batch under way: what is told of each item so far, and what is left to do.
+struct Batching {
+    told: Vec<Option<Told>>,
+    /// Which item of the batch this one is the same capture as.
+    same_as: Vec<Option<u64>>,
+    write: Vec<Valid>,
+    record: Vec<Capture>,
+    commit: Option<str>,
+}
+
+fn Batching.tell(mut b: Batching, told: Told) { b.told[told.index] = .Some(told.clone()) }
+
+const OTHER_CONTENT: str = "target path already exists with different content"
+
+fn ingest(input: std.json.Value, job: app.Job) -> Ingested needs { app.Host } fails { base.Oops } {
+    let raw = js.items(js.at(input, "items"))
+    if raw.is_empty() || raw.len() > INGEST_BATCH_MAX { fail base.oops("ingest accepts 1 to $INGEST_BATCH_MAX items") }
+    let wikis: Set<str> = Set.new()
+    let paths: Set<str> = Set.new()
+    for f in job.list_files()? {
+        let _ = paths.insert(f.path.clone())
+        let wiki = wiki_of(f.path)
+        if !wiki.is_empty() && !hidden(f.path) && !reserved(wiki) { let _ = wikis.insert(wiki) }
+    }
+    let b = Batching { told: std.Vec.filled(raw.len(), .None), same_as: std.Vec.filled(raw.len(), .None), write: [], record: [], commit: .None }
+    let valid = validated(raw, wikis, mut b)
+    if valid.is_empty() { return answered(b) }
+    let asks: Vec<Ask> = []
+    for v in valid { asks.push(Ask { index: v.index.to_i64(), wiki: v.it.wiki.clone(), source: v.it.source.clone(), external_id: v.it.external_id.clone(), content_hash: v.content_hash.clone() }) }
+    let planned: Planned = job.call("ingest_plan", Plan { run: if job.run >= 1 { .Some(job.run.to_i64()) } else { .None }, items: asks })?
+    place(move valid, planned, paths, job, mut b)?
+    for chunk in chunks(b.write) { commit(move chunk.clone(), job, mut b)? }
+    if !b.record.is_empty() { write_down(planned.captured_at, job, mut b)? }
+    settle_same(mut b)
+    answered(b)
+}
+
+/// The items that may be captured, the others told why not.
+fn validated(raw: [std.json.Value], wikis: Set<str>, mut b: Batching) -> Vec<Valid> {
+    let valid: Vec<Valid> = []
+    for i in 0..raw.len() {
+        let item = try checked(raw[i], wikis)
+        match item {
+            .Ok(it) => {
+                let canonical = app.json(Canonical { title: it.title.clone(), url: it.url.clone(), occurred_at: it.occurred_at.clone(), markdown: it.markdown.clone() })
+                valid.push(Valid { index: i, it: it.clone(), content_hash: app.sha256(canonical), path: "", text: "" })
+            }
+            .Err(e) => b.tell(Told {
+                index: i, source: text_at(raw[i], "source"), external_id: text_at(raw[i], "externalId"), wiki: text_at(raw[i], "wiki"),
+                status: "rejected", reason: .Some(e.says.clone()), path: .None, content_hash: .None, commit: .None, superseded: .None,
+            }),
+        }
+    }
+    valid
+}
+
+struct Prior { path: str, index: u64 }
+
+/// Gives each item its file, or finds it captured already: by the ledger,
+/// by an item before it in the batch, or by the file at main.
+fn place(move valid: Vec<Valid>, planned: Planned, at_main: Set<str>, job: app.Job, mut b: Batching) needs { app.Host } fails { base.Oops } {
+    let seen: Map<str, Prior> = Map.new()
+    let taken: Set<str> = Set.new()
+    for v in valid {
+        if (planned.existing.lookup("${v.index}") ?? .None) is .Some(before) {
+            b.tell(v.duplicate(before.path, .Some(before.commit)))
+            continue
+        }
+        let key = "${v.it.wiki}\0${v.it.source}\0${v.it.external_id}\0${v.content_hash}"
+        if seen.lookup(key) is .Some(prior) {
+            b.tell(v.duplicate(prior.path, .None))
+            b.same_as[v.index] = .Some(prior.index)
+            continue
+        }
+        let path = path_of(v, planned.captured_date)
+        if path.len() > INGEST_PATH_MAX_BYTES { b.tell(v.rejected("derived path exceeds $INGEST_PATH_MAX_BYTES bytes")); continue }
+        let text = rendered(v.it, planned.captured_date, v.content_hash)
+        if text.len() > INGEST_ITEM_MAX_BYTES { b.tell(v.rejected("rendered capture (${text.len()} bytes) exceeds $INGEST_ITEM_MAX_BYTES bytes")); continue }
+        let placed = Valid { index: v.index, it: v.it.clone(), content_hash: v.content_hash.clone(), path: path.clone(), text }
+        if at_main.contains(path) && found(placed, job, mut b)? is .Some(same) {
+            if same { seen.insert(key, Prior { path, index: v.index }) }
+            continue
+        }
+        if taken.contains(path) { b.tell(v.rejected("target path collided with another item in the same batch")); continue }
+        let _ = taken.insert(path.clone())
+        seen.insert(key, Prior { path, index: v.index })
+        b.write.push(placed)
+    }
+}
+
+/// Include (source, externalId, contentHash) in the filename hash so
+/// distinct entities whose slugs collapse identically (e.g. foo_bar vs
+/// foo-bar) never collide even with identical content.
+fn path_of(v: Valid, captured_date: str) -> str {
+    let hash = app.sha256(app.json(Named { source: v.it.source.clone(), external_id: v.it.external_id.clone(), content_hash: v.content_hash.clone() }))
+    "${v.it.wiki}/raw/${v.it.source}/${v.it.occurred_date.clone() ?? captured_date.clone()}-${slug_of(v.it.external_id)}-${hash[..12]}.md"
+}
+
+/// The file at main where this capture goes: whether it is the capture
+/// itself (committed by a run that ended before it was recorded), or
+/// nothing where there is no file.
+fn found(v: Valid, job: app.Job, mut b: Batching) -> Option<bool> needs { app.Host } fails { base.Oops } {
+    let text = job.read_file(v.path)? ?? return .None
+    if !is_capture(text, v.it.source, v.it.external_id, v.content_hash) {
+        b.tell(v.rejected(OTHER_CONTENT))
+        return .Some(false)
+    }
+    recovered(v, job.stat_file(v.path)?, mut b)
+    .Some(true)
+}
+
+fn recovered(v: Valid, at: Option<app.Stat>, mut b: Batching) {
+    let commit: Option<str> = match at { .Some(st) => st.commit.clone(), .None => .None }
+    let known = commit.clone() ?? ""
+    b.record.push(v.capture(if known.is_empty() { "existing" } else { known }))
+    b.tell(v.duplicate(v.path, commit))
+}
+
+/// Group writes into chunks <= INGEST_WRITE_MAX_BYTES (1 chunk for normal batches).
+fn chunks(all: [Valid]) -> Vec<Vec<Valid>> {
+    let out: Vec<Vec<Valid>> = []
+    let current: Vec<Valid> = []
+    let bytes = 0u64
+    for v in all {
+        if !current.is_empty() && bytes + v.text.len() > INGEST_WRITE_MAX_BYTES {
+            out.push(current)
+            current = []
+            bytes = 0
+        }
+        bytes += v.text.len()
+        current.push(v.clone())
+    }
+    if !current.is_empty() { out.push(current) }
+    out
+}
+
+/// One commit; where another run's commit took a path first, without it.
+fn commit(move chunk: Vec<Valid>, job: app.Job, mut b: Batching) needs { app.Host } fails { base.Oops } {
+    let left = chunk
+    let attempt = 0i64
+    while attempt <= INGEST_RETRIES_MAX && !left.is_empty() {
+        let writes: Vec<app.Write> = []
+        for v in left { writes.push(app.Write { path: v.path.clone(), text: v.text.clone(), expect: .Absent }) }
+        let wrote = try job.write_files(writes)
+        match wrote {
+            .Ok(wrote) => {
+                let sha = text_at(wrote, "commit")
+                b.commit = .Some(sha.clone())
+                for v in left {
+                    b.record.push(v.capture(sha))
+                    b.tell(v.created(sha))
+                }
+                return
+            }
+            .Err(e) => {
+                if !e.says.starts_with("conflict:") || attempt == INGEST_RETRIES_MAX { fail e }
+                left = unwritten(left, job, mut b)?
+            }
+        }
+        attempt += 1
+    }
+}
+
+/// Those of a refused commit whose files are not there; the others are told.
+fn unwritten(chunk: [Valid], job: app.Job, mut b: Batching) -> Vec<Valid> needs { app.Host } fails { base.Oops } {
+    let out: Vec<Valid> = []
+    for v in chunk {
+        let at = job.stat_file(v.path)?
+        if at.is_none() { out.push(v.clone()); continue }
+        let text = job.read_file(v.path)? ?? ""
+        if is_capture(text, v.it.source, v.it.external_id, v.content_hash) { recovered(v, at, mut b) } else { b.tell(v.rejected(OTHER_CONTENT)) }
+    }
+    out
+}
+
+@derive(app.Shape) struct Paths { paths: Vec<str> }
+
+fn write_down(captured_at: i64, job: app.Job, mut b: Batching) needs { app.Host } fails { base.Oops } {
+    let recorded: Recorded = job.call("ingest_record", Record { captured_at, items: b.record.clone() })?
+    for i in 0..b.told.len() {
+        let told = b.told[i].clone() ?? continue
+        if told.status != "created" { continue }
+        if recorded.superseded.lookup(told.path.clone() ?? "") is .Some(older) { b.tell(Told { superseded: or_null(older), ..told }) }
+    }
+    // Ensure superseded older snapshots are removed from the search index
+    // even if the git commit's `changed` trigger finished before `ingest_record`.
+    if !recorded.superseded_paths.is_empty() { job.tell("changed", Paths { paths: recorded.superseded_paths.clone() })? }
+}
+
+/// Back-fill commit SHA (or rejection) for in-batch duplicates.
+fn settle_same(mut b: Batching) {
+    for i in 0..b.told.len() {
+        let of = b.same_as[i] ?? continue
+        let told = b.told[i].clone() ?? continue
+        let first = b.told[of].clone() ?? continue
+        if first.status == "rejected" {
+            b.tell(Told { status: "rejected", reason: first.reason, path: .None, content_hash: .None, commit: .None, ..told })
+        } else {
+            b.tell(Told { commit: first.commit, ..told })
+        }
+    }
+}
+
+fn of(items: [Told], status: str) -> i64 {
+    let n = 0i64
+    for t in items { if t.status == status { n += 1 } }
+    n
+}
+
+fn answered(b: Batching) -> Ingested {
+    let items: Vec<Told> = []
+    for t in b.told { items.push(t.clone() ?? base.broken("every item is told of")) }
+    Ingested { commit: b.commit.clone(), created: of(items, "created"), skipped_duplicate: of(items, "skipped_duplicate"), rejected: of(items, "rejected"), items }
+}

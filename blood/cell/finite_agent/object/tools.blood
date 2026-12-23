@@ -1,0 +1,129 @@
+/// Its agent's tools: the platform's (fragment_core::tools::agent),
+/// read-only, each a call of the platform's API through its egress as its
+/// agent, its owner's work (`Ask::path_for`): whose it may be is the
+/// egress's to decide (runs_on.rs `asked`, `mandate::signs`), never the
+/// tool's. And those its owner's skills declare
+/// (fragment_core::tools::declared, read by its host: the egress's `tools`
+/// route), each a vendor's call through the egress's `vendor` route, with
+/// the operator's key for its host, charged to its owner as they lend it
+/// (computer/egress.rs `egress_vendor`).
+namespace fragment.cell.finite_agent.object.tools
+
+/// The most of a file it reads: the engine shows its model far less
+/// (`ToolLimits::result_bytes`), and no route bounds a file's bytes.
+priv const FILE_READ_MAX_BYTES: u64 = 64 * 1024
+
+/// The most of a vendor's answer it reads, for the one part its model
+/// reads (`Declared::answer`); a JSON answer cut there is read as text.
+priv const VENDOR_READ_MAX_BYTES: u64 = 1024 * 1024
+
+/// The platform's tools and its owner's skills', through its agent's
+/// egress, for its owner (an npub).
+pub struct FragmentTools {
+    pub egress: fragment.cell.finite_agent.object.Egress,
+    pub owner: str,
+    /// Set by the runtime, never taken from a tool argument.
+    pub private_turn: Option<std.json.Value>,
+    pub result_bytes: u64,
+    pub used: worker.RefCell<fragment.core.tools.agent.TurnTools>,
+    /// The tools its owner's skills declare, as this turn read them.
+    pub declared: worker.RefCell<Vec<fragment.core.tools.declared.Declared>>,
+}
+
+priv fn FragmentTools.messages(me: FragmentTools, q: str) -> str needs { worker.Host } fails { base.Oops } {
+    let request = me.private_turn.clone() ?? fail base.oops("personal messages require a private turn")
+    js.place(mut request, "q", shape.of(q))
+    js.place(mut request, "context", js.yes(true))
+    let resp = me.egress.send("messages", worker.Method.Post, "http://messages.fragment.internal/", .Some(request), .None) catch { e => fail base.oops(e.message()) }
+    let status = resp.status_code()
+    let text = resp.text() catch { e => fail base.oops("$e") }
+    fragment.cell.finite_agent.object.answered(worker.Method.Post, "messages", status, text) catch { e => fail base.oops(e.message()) }
+}
+
+/// `ask`'s answer, as text; one refused or failed is why, in words.
+priv fn FragmentTools.text(me: FragmentTools, ask: fragment.core.tools.agent.Ask) -> str needs { worker.Host } fails { base.Oops } {
+    let method = match ask.method {
+        "POST" => worker.Method.Post,
+        _ => worker.Method.Get,
+    }
+    me.egress.text(method, ask.path_for(me.owner), ask.body) catch { e => fail base.oops(e.message()) }
+}
+
+/// The tools its owner's skills declare, as its host reads them for
+/// it, whoever asked: none when they have no skills fragment. One that
+/// can't be read, or offered, is said in the log, never in the turn's
+/// way.
+priv fn FragmentTools.declared(me: FragmentTools) -> Vec<fragment.core.tools.declared.Declared> needs { worker.Host } {
+    let (offered, not): (Vec<fragment.core.tools.declared.Declared>, Vec<str>) = match (try me.egress.declared()) {
+        .Ok(index) => fragment.core.tools.declared.offered(index),
+        .Err(e) => ([], [e.message().clone()]),
+    }
+    if !not.is_empty() {
+        worker.console_error(shape.text(js.kept([("event", js.text("finite.declared_tools")), ("agent", shape.of(me.egress.agent)), ("not", shape.of(not))])))
+    }
+    offered
+}
+
+/// `d` called with the model's `args`, through the `vendor` route: what
+/// its answer says where it points, or why not.
+priv fn FragmentTools.vendor(me: FragmentTools, d: fragment.core.tools.declared.Declared, args: sorted.Map<str, std.json.Value>) -> str needs { worker.Host } fails { base.Oops } {
+    let (url, body) = fragment.core.tools.declared.request(d, args.clone())?
+    let method = if d.method == "POST" { worker.Method.Post } else { worker.Method.Get }
+    let text = me.egress.vendor(method, url, body, VENDOR_READ_MAX_BYTES) catch { e => fail base.oops(e.message()) }
+    fragment.core.tools.declared.answered(d, text)
+}
+
+/// A tool's spec as a model is offered it (MCP's shape).
+priv fn spec_of(move t: std.json.Value) -> fragment.finite_agent.tools.ToolSpec fails { base.Oops } {
+    let input_schema = js.at(t, "inputSchema")
+    let (.Some(name), .Some(description), true) = (js.at(t, "name").as_str(), js.at(t, "description").as_str(), input_schema is .Object { .. }) else {
+        fail base.oops("a tool has a name, a description and an object's input schema: ${t.encode()}")
+    }
+    fragment.finite_agent.tools.ToolSpec { name, description, input_schema }
+}
+
+/// The tools as the engine asks for them.
+pub layer Offered(me: FragmentTools): fragment.finite_agent.tools.ToolProvider needs { worker.Host } {
+    fn tools() -> Vec<fragment.finite_agent.tools.ToolSpec> fails { base.Oops } {
+        let declared = me.declared()
+        let specs: Vec<fragment.finite_agent.tools.ToolSpec> = []
+        for t in move fragment.core.tools.agent.offered(false) { specs.push(spec_of(t)?) }
+        if me.private_turn.is_some() { specs.push(spec_of(fragment.core.tools.agent.messages_tool())?) }
+        for d in declared { specs.push(spec_of(fragment.core.tools.declared.spec(d))?) }
+        me.declared.set(declared)
+        specs
+    }
+
+    fn call(name: str, arguments: std.json.Value) -> Result<str, str> {
+        .Ok(me.called(name, arguments) catch { e => return .Err(e.says) })
+    }
+}
+
+priv fn FragmentTools.called(me: FragmentTools, name: str, arguments: std.json.Value) -> str needs { worker.Host } fails { base.Oops } {
+    let arguments = js.object(arguments) ?? sorted.Map.new<str, std.json.Value>()
+    let vendors = me.declared.get().find({ d => d.name == name })
+    // Reserve the turn before any await, even for parallel tool calls.
+    me.used.set(me.used.get().calling(name, vendors.is_some())?)
+    if name == fragment.core.tools.agent.MESSAGES {
+        let q = fragment.core.tools.agent.message_query(me.private_turn.is_some(), arguments)?
+        let result = me.messages(q)?
+        let quotes = fragment.cell.json_text<Vec<std.json.Value>>(result)?
+        return fragment.core.tools.agent.message_evidence(quotes, me.result_bytes)
+    }
+    if vendors is .Some(d) {
+        return me.vendor(d, arguments)?
+    }
+    // read-only: the platform's agent calls queries alone
+    let call = fragment.core.tools.agent.Call.read(name, arguments, false)?
+    let first = call.ask()
+    if call is .Read { path: .Some(_), .. } {
+        return me.egress.text_within(first.path_for(me.owner), FILE_READ_MAX_BYTES) catch { e => fail base.oops(e.message()) }
+    }
+    let text = me.text(first)?
+    // each call is its own: a query asked again reads again
+    let last = match call.then(base.bytes(text), "fa:${fragment.cell.js.random_hex(12)}")? {
+        .Some(then) => me.text(then)?,
+        .None => text,
+    }
+    call.said(base.bytes(last))?
+}

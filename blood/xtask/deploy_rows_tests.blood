@@ -1,0 +1,303 @@
+/// A deployment's catalog and its models, as its config names them: the
+/// tree's two example configs, every connection's row, and what a
+/// Worker's variables hold of them.
+namespace fragment.xtask.deploy
+
+/// The example and the hosted e2e's configs parse and check, each with
+/// the platform's catalog: Google, the four operator keys at their
+/// list prices, each key's store secret named, and the person's own
+/// OpenRouter, signed in to, with models; and every name they give
+/// a secret is the one dev and the e2e bind locally
+/// (`store::Bound::conventional`), so the three never drift apart.
+test "the example and e2e configs parse" {
+    provide { task.Host } {
+        let offered: Vec<Vec<str>> = []
+        for file in ["deploy/example.jsonc", "deploy/e2e.jsonc"] {
+            let path = paths.join(fragment.devstack.repo_root(), file)
+            let d = load(path)?
+            assert (try names(d, .Some("dev"))).is_ok() // {file}
+            assert d.computers.clone().map({ move c => c.default_image }) == .Some("hermes") // {file}
+            let (catalog, keys) = catalog_of(d)?
+            // no list of rows here: what the two files offer is held alike
+            // below, and each operator key is read from its row
+            let rows: Vec<str> = []
+            let operators: Vec<str> = []
+            for p in catalog.providers() {
+                rows.push(p.name.clone())
+                if p.kind != fragment.proto.computer.ProviderKind.Operator { continue }
+                operators.push(p.name.clone())
+                assert p.price.is_none() && p.charges == fragment.core.catalog.default_charges(p.name) // {file}: each key charged as the book says
+            }
+            offered.push(rows)
+            assert base.must(catalog.get("google"), "Google is offered").kind == fragment.proto.computer.ProviderKind.Connection // {file}: Google, a connection
+            let own = base.must(catalog.get("openrouter"), "OpenRouter is offered")
+            assert own.oauth.is_some() // {file}: OpenRouter is signed in to, and offers its models
+            assert base.must(own.models, "it offers models").offer.len() == 6
+            assert keys.map({ k => k.0.clone() }) == operators // {file}: each operator key's store secret, and no other's
+            let book = fragment.core.price.book.PriceBook { keys: catalog.key_prices(), ..fragment.core.price.book.PriceBook.defaults() }
+            assert (try book.validate()).is_ok() // {file}: a book the ledger takes
+            // the example's tiers through OpenRouter (decision 61); a preview's on Workers AI
+            let slots: Vec<str> = if file == "deploy/example.jsonc" { ["cheap", "medium"] } else { [] }
+            let conventional = fragment.devstack.store.Bound.conventional(true, false, operators, slots)
+            assert bound(d)? == conventional // {file}: the names dev and the e2e bind
+        }
+        assert offered[0] == offered[1] // the example and the hosted e2e offer the same providers, in one order
+    }
+}
+
+/// The managed set's skills: each connection's folders, by its name (a
+/// connection may have several: two services of one account).
+priv fn connection_skills(root: str) -> sorted.Map<str, Vec<str>> needs { task.All } fails { base.Oops } {
+    let skills = sorted.Map.new<str, Vec<str>>()
+    let dirs: Vec<str> = [paths.join(root, "templates/skills/skills")]
+    while dirs.try_pop() is .Some(dir) {
+        for entry in sh.read_dir(dir)? {
+            if files.is_dir(entry.path) {
+                dirs.push(entry.path.clone())
+            } else if entry.name == "SKILL.md" {
+                if fragment.templates.blessed.skill_connection(sh.read_text(entry.path)?) is .Some(connection) {
+                    let folders: Vec<str> = skills.get(connection) ?? Vec<str>.new()
+                    folders.push(dir.clone())
+                    skills.insert(connection.clone(), folders)
+                }
+            }
+        }
+    }
+    skills
+}
+
+/// Every connection's row, by its file, in order.
+priv fn row_files(root: str) -> Vec<str> needs { task.All } fails { base.Oops } {
+    let found: Vec<str> = []
+    for entry in sh.read_dir(paths.join(root, fragment.devstack.rows.DIR))? {
+        if entry.name.ends_with(".jsonc") { found.push(entry.path.clone()) }
+    }
+    found.sort()
+    found
+}
+
+/// A row's name: its file's.
+priv fn row_named(file: str) -> str {
+    base.must(paths.file_stem(file), "a row's file is named for it")
+}
+
+/// The example, with `reference` its only row named `name`, loaded.
+priv fn deployed_with(example: std.json.Value, out: str, name: str, reference: std.json.Value) -> Deployment needs { task.All } fails { base.Oops } {
+    let config = example.clone()
+    let providers = js.items(js.at(config, "providers")).filter({ p => js.word(p, "row") != name }).map({ p => p.clone() })
+    providers.push(reference.clone())
+    js.put(mut config, "providers", js.list(providers))
+    let file = paths.join(out, "$name.jsonc")
+    sh.write(file, std.json.encode(config))?
+    load(file)?
+}
+
+/// Every connection's row, by shape and never by name (FIN-509): each
+/// file of deploy/providers is one row, named as its file, which a
+/// deployment names (`{"row": …}`, `devstack::rows`) and so never
+/// copies. It holds none of a deployment's facts. Named with them (its
+/// client's id, and its secret's store name, which is bound) it loads
+/// and connects through the browser; named alone it loads without that
+/// connect. It says what people call it, and names for people every
+/// scope it asks for but signing in, and no other. A skill of the
+/// managed set is for it, and what that skill tells an agent of its
+/// access (`references/*-access.json`) is the row's own. So a
+/// connection is added as one row file and one skill folder, and no
+/// list is edited. And each skill's connection has a row.
+test "each connection row loads names its scopes and has a skill" {
+    provide { task.Host } {
+        let root = fragment.devstack.repo_root()
+        let example = example("deploy/example.jsonc")?
+        let skills = connection_skills(root)?
+        let out = paths.join(root, "target/xtask-tests/connection-rows")
+        sh.create_dir_all(out)?
+        let found = row_files(root)?
+        assert !found.is_empty() // deploy/providers holds the connections' rows
+        let rows: Vec<str> = []
+        for said in found {
+            let name = row_named(said)
+            let written = read_json(said)?
+            assert js.at(written, "key").is_null() && js.at(js.at(written, "connection_oauth"), "client_id").is_null() // {said}: a row holds no deployment's facts: its secret's store name and its client's id are given where a deployment names it
+            // as a deployment names it: the example's providers, and this row
+            let alone = deployed_with(example, out, name, js.obj([("row", js.of(name))]))?
+            assert base.must(catalog_of(alone)?.0.get(name), "named alone, it is offered").connection_oauth.is_none() // {said}: named alone, it is offered without its browser-bound connect
+            let secret = "fragment-$name-oauth-secret"
+            let d = deployed_with(example, out, name, js.obj([("row", js.of(name)), ("key", js.of(secret)), ("client_id", js.of("$name-client"))]))?
+            let p = base.must(catalog_of(d)?.0.get(name), "it is offered")
+            let o = base.must(p.connection_oauth.clone(), "a connection, connected through the browser")
+            if o.access.read.is_some() && o.access.write.is_some() {
+                if base.split_once(o.authorize, "?") is .Some((_, q)) {
+                    assert !q.split("&").any({ pair => pair == "include_granted_scopes=true" }) // {said}: a row offering read only and read and write must not set include_granted_scopes=true (FIN-1236)
+                }
+            }
+            assert p.kind == fragment.proto.computer.ProviderKind.Connection && p.title.is_some() // {said}: a connection, with what people call it (title)
+            assert bound(d)?.cell().any({ b => b.1 == secret }) // {said}: its client secret is bound from the store
+            let asked: Vec<str> = []
+            for g in o.access.grants() { asked.append_cloned(g.scopes) }
+            for scope in asked {
+                assert seq.has(fragment.core.connection_signin.IDENTITY_SCOPES, scope) || p.scope_names.contains(scope) // {said}: scope_names names {scope} for people
+            }
+            for named in p.scope_names.keys() {
+                assert seq.has(asked, named) // {said}: scope_names names {named}, which no access asks for
+            }
+            let folders = base.must(skills.get(name), "a skill of the managed set is for it (its SKILL.md's metadata: fragment: connection: its name)")
+            for folder in folders {
+                let references = paths.join(folder, "references")
+                if !files.is_dir(references) { continue }
+                for told in sh.read_dir(references)? {
+                    if !told.name.ends_with("-access.json") { continue }
+                    assert read_json(told.path)? == js.at(js.at(written, "connection_oauth"), "access") // {}: the access {said} asks for
+                }
+            }
+            rows.push(name)
+        }
+        for connection in skills.keys() {
+            assert seq.has(rows, connection) // {} is for {connection}, which has no row ({}/{connection}.jsonc)
+        }
+    }
+}
+
+/// A config naming every connection's row, each with its deployment's
+/// facts, beside the example's keys; and those rows' names.
+priv fn every_connection_row() -> (std.json.Value, Vec<str>) needs { task.All } fails { base.Oops } {
+    let root = fragment.devstack.repo_root()
+    let config = example("deploy/example.jsonc")?
+    let rows = row_files(root)?.map({ p => row_named(p) })
+    assert rows.len() >= 9 // every connection: {rows:?}
+    let providers = js.items(js.at(config, "providers")).filter({ p => js.at(p, "row").is_null() }).map({ p => p.clone() })
+    for name in rows {
+        providers.push(js.obj([("row", js.of(name)), ("key", js.of("fragment-$name-oauth-secret")), ("client_id", js.of("$name-client"))]))
+    }
+    js.put(mut config, "providers", js.list(providers))
+    (config, rows)
+}
+
+/// monday.com's authorization page, asking for `scopes`.
+priv fn mondays(scopes: str) -> str {
+    "https://auth.monday.com/oauth2/authorize?force_install_if_needed=true&client_id=monday-com-client&redirect_uri=https%3A%2F%2Ffinite.example%2Fapi%2Fconnections%2Fmonday-com%2Fcallback&response_type=code&scope=$scopes&state=state&code_challenge=challenge&code_challenge_method=S256"
+}
+
+/// Goal: monday.com's connect, from its row as a deployment names it.
+/// Its install page, with the client's id, is a step of its own: an
+/// app in no marketplace is installed in an account from there alone,
+/// by an admin, and comes back to nothing. Its authorization is any
+/// row's, its own query (`force_install_if_needed`) first.
+test "monday coms connect offers its install page beside its authorization" {
+    provide { task.Host } {
+        let (config, _) = every_connection_row()?
+        let d = load(config_file("monday-com-connect", config)?)?
+        let (catalog, _) = catalog_of(d)?
+        let o = base.must(base.must(catalog.get("monday-com"), "monday.com is offered").connection_oauth.clone(), "it connects in the browser")
+        assert fragment.core.connection_signin.install_url(o) == .Some("https://auth.monday.com/oauth2/authorize?response_type=install&client_id=monday-com-client")
+        let callback = "https://finite.example/api/connections/monday-com/callback"
+        let (read, write) = (base.must(o.access.read.clone(), "it reads"), base.must(o.access.write.clone(), "it writes"))
+        assert fragment.core.connection_signin.authorize_url(o, read, callback, "challenge", "state") == mondays("me%3Aread+boards%3Aread+updates%3Aread+users%3Aread")
+        assert fragment.core.connection_signin.authorize_url(o, write, callback, "challenge", "state") == mondays("me%3Aread+boards%3Aread+boards%3Awrite+updates%3Aread+updates%3Awrite+users%3Aread")
+        let others: Vec<str> = []
+        for p in catalog.providers() {
+            if p.connection_oauth is .Some(o) && o.install.is_some() { others.push(p.name.clone()) }
+        }
+        assert others == ["monday-com"] // no other row has an install page
+    }
+}
+
+/// Goal: a deployment naming every connection's row, each with its
+/// deployment's facts, beside the example's keys, deploys: within a
+/// computer's egress room (fragment_core::computer::egress), each of its
+/// Worker's variables within what Cloudflare takes (it refused
+/// preview's catalog, code 10054, once it named Linear's beside
+/// Google's), and the catalog read back from them as the cell reads it
+/// (cell/src/config.rs `providers`) the deployment's whole.
+test "every connection row deploys within a workers variable" {
+    provide { task.Host, rusqlite.Raw } {
+        let (config, rows) = every_connection_row()?
+        let root = fragment.devstack.repo_root()
+        let d = load(config_file("every-connection-row", config)?)?
+        let cell = cell_of(d, names(d, .Some("preview"))?)?
+        let vars = js.at(cell, "vars")
+        for (name, value) in js.members(vars) {
+            let bytes = match value.as_str() {
+                .Some(text) => text.len(),
+                .None => std.json.encode(value).len(),
+            }
+            assert bytes <= fragment.devstack.models.WORKER_VAR_MAX_BYTES // {name} is {bytes} bytes, past a Workers variable's {WORKER_VAR_MAX_BYTES}
+        }
+        let parts: Vec<str> = []
+        for n in 1..=fragment.core.catalog.PROVIDERS_MAX {
+            match js.at(vars, fragment.core.catalog.part_var(n)).as_str() {
+                .Some(part) => parts.push(part.clone()),
+                .None => break,
+            }
+        }
+        assert parts.len() > 1 // more than one variable holds: {} part(s)
+        let (catalog, _) = catalog_of(d)?
+        for r in rows {
+            assert base.must(catalog.get(r), "every row is offered").connection_oauth.is_some() // every connection, connected through the browser
+        }
+        assert fragment.core.catalog.Catalog.parse_parts(parts)? == catalog // the cell reads the catalog whole, in order
+    }
+}
+
+/// Goal: a config one of whose Worker variables Cloudflare would refuse
+/// is refused by the check every load runs (`secret list --config` too,
+/// so before it merges), naming the variable; one just within loads.
+test "a variable cloudflare would refuse is refused at load" {
+    provide { task.Host } {
+        let config = example("deploy/example.jsonc")?
+        let npub = "npub1${std.text.repeat("q", 58)}"
+        // 80 of 63 characters and 79 commas: 5,119 bytes
+        js.set(mut config, ["operators"], js.list(Vec.filled<std.json.Value>(80, js.of(npub))))
+        let refused = said(try load(config_file("variable-too-long", config)?))
+        assert refused.contains("the Worker variable FRAGMENT_OPERATORS is 5119 bytes, past the 5000") // {refused}
+        // 78: 4,991 bytes
+        js.set(mut config, ["operators"], js.list(Vec.filled<std.json.Value>(78, js.of(npub))))
+        assert (try load(config_file("variable-within", config)?)).is_ok()
+    }
+}
+
+test "allowed emails normalizes and rejects bad addresses" {
+    provide { task.Host } {
+        let config = example("deploy/example.jsonc")?
+        let d = load(config_file("allowlist-empty", config)?)?
+        assert js.at(config_vars(d)?, "FRAGMENT_ALLOWED_EMAILS").is_null()
+
+        js.set(mut config, ["allowed_emails"], js.list([js.text(" Bob@Example.COM "), js.text("alice@example.com"), js.text("bob@example.com")]))
+        let d = load(config_file("allowlist-ok", config)?)?
+        let vars = config_vars(d)?
+        assert js.word(vars, "FRAGMENT_ALLOWED_EMAILS") == "alice@example.com,bob@example.com"
+
+        js.set(mut config, ["allowed_emails"], js.list([js.text("alice@example.com"), js.text("not-an-email")]))
+        let err = said(try load(config_file("allowlist-bad", config)?))
+        assert err.contains("allowed_emails") // {err}
+    }
+}
+
+/// The example `text`, its google row's commented note made `note`, loaded.
+priv fn with_note(dir: str, text: str, commented: str, note: str) -> Deployment needs { task.All } fails { base.Oops } {
+    let file = paths.join(dir, "deploy.jsonc")
+    let (before, after) = base.must(base.split_once(text, commented), "the example has the note's line")
+    sh.write(file, "$before\"note\": ${base.quoted(note)},$after")?
+    load(file)?
+}
+
+/// A provider's note: the example's (its google row's, commented out)
+/// loads once uncommented and is kept as written; one over its 280
+/// characters is refused at load, naming its row.
+test "a provider note loads and an over long one is refused" {
+    provide { task.Host } {
+        let text = sh.read_text(paths.join(fragment.devstack.repo_root(), "deploy/example.jsonc"))?
+        let commented = base.must(seq.find(std.text.lines(text), { l => base.trim_left(l).starts_with("// \"note\":") }), "the example's note is commented out")
+        let field: std.json.Value = sh.json("{${base.trim_end(base.trim_start(base.trim_left(commented), "// "), ",")}}")?
+        let note = js.word(field, "note")
+        let dir = paths.join(fragment.devstack.repo_root(), "target/xtask-tests/provider-note")
+        sh.create_dir_all(dir)?
+        let (catalog, _) = catalog_of(with_note(dir, text, commented, note)?)?
+        assert base.must(catalog.get("google"), "Google is offered").note == .Some(note)
+        for p in catalog.providers() {
+            assert p.name == "google" || p.note.is_none() // the other rows have none
+        }
+        let over = std.text.repeat("a", fragment.core.catalog.NOTE_MAX_CHARS + 1)
+        let refused = said(try with_note(dir, text, commented, over))
+        assert refused.contains("providers: google's note: 1 to 280 characters") // {refused}
+    }
+}

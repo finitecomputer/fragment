@@ -1,0 +1,189 @@
+namespace fragment.cli.sync.verify
+
+/// One mirror pass of the fragment `name` over `dir`, which must end clean.
+priv fn syncs(c: fragment.cli.api.Client, name: str, dir: str) needs { fcli.All } {
+    base.sure(try files.create_dir_all(dir), "the folder")
+    let report = base.sure(try fragment.cli.sync.pass.sync_once(c, name, dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror)), "the pass")
+    assert report.exit_code() == 0
+}
+
+test "recovery finds an old checkout before and after syncing another" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let root = fragment.cli.sync.tests.tmpdir("recover")
+            let first = paths.join(root, "old brain")
+            let other = paths.join(root, "nested/other")
+            let c = fragment.cli.sync.tests.client_for(mock)
+            mock.seed_repo("old--k3x9", [("wiki/page.md", b"15%".to_vec())])
+            mock.seed_repo("other--k3x9", [("other.md", b"other".to_vec())])
+            syncs(c, "old--k3x9", first)
+            assert changed_checkouts(root).changed.is_empty()
+            let modified = files.metadata(paths.join(first, "wiki/page.md"))?.modified
+            files.write_text(paths.join(first, "wiki/page.md"), "22%")?
+            files.set_modified(paths.join(first, "wiki/page.md"), modified)?
+            let broken = paths.join(root, "broken/.fragment")
+            files.create_dir_all(broken)?
+            files.write_text(paths.join(broken, "state.json"), "{")?
+            let report = changed_checkouts(root)
+            assert report.changed == [first.clone()]
+            assert report.skipped.len() == 1
+            assert report.skipped[0].contains("broken")
+            files.remove_dir_all(broken)?
+            syncs(c, "other--k3x9", other)
+            assert changed_checkouts(root).changed == [first.clone()]
+            assert verify(c, "old--k3x9", first)?.exit_code() == 3 // recovery never publishes
+            files.write_text(paths.join(first, "wiki/page.md"), "22% approved")?
+            syncs(c, "old--k3x9", first)
+            assert changed_checkouts(root).changed.is_empty()
+            files.remove_dir_all(root)?
+        })
+    }
+}
+
+/// What `verify_page` says of `file` as the page `path`, from a host whose
+/// main answers `main` and whose search answers `index`: its pages, each with
+/// the `after` it is the answer to (none: whatever is asked).
+priv fn proves(path: str, file: str, main: fragment.fakes.http.Response, index: [(Option<str>, std.json.Value)]) -> PageState needs { fcli.All } fails { fcli.Error } {
+    let host = base.sure(try fragment.fakes.http.Server.start(0), "start the host")
+    defer { host.free() }
+    let said = scope {
+        let served = fork { host.serves({ r => answers(r, path, main, index) }) }
+        defer { host.stop(); std.tasks.Task.join_ok(move served) }
+        try verify_page(fragment.cli.api.Client.new(host.url, fragment.cli.auth.fixed(7)), "book--k3x9", path, file)
+    }
+    said?
+}
+
+priv fn answers(r: fragment.fakes.http.Request, path: str, main: fragment.fakes.http.Response, index: [(Option<str>, std.json.Value)]) -> fragment.fakes.http.Response {
+    assert r.method == "GET"
+    if r.path.ends_with("/file") {
+        assert r.query.get_view("path") == .Some(path)
+        return main.clone()
+    }
+    assert r.path.ends_with("/search/sources")
+    let after = base.sure(try r.query.get("after"), "a cursor")
+    for (asked, page) in index {
+        if asked.is_none() || asked == .Some(after.clone()) {
+            return fragment.fakes.http.Response.json(200, page)
+        }
+    }
+    base.broken("a cursor the search was not to be asked with")
+}
+
+/// Search's answer: `(source, revision, chunks)` each, and the next cursor.
+priv fn sources(rows: [(str, str, u64)], next: Option<str>) -> std.json.Value {
+    js.obj([
+        ("sources", js.list(seq.map(rows, { row => js.obj([("source", js.text(row.0)), ("revision", js.text(row.1)), ("chunks", js.of(row.2))]) }))),
+        ("next", js.of(next)),
+    ])
+}
+
+priv fn revision(bytes: [u8]) -> str {
+    "brain-index-2:${fragment.core.blob.sha256_hex(bytes)}"
+}
+
+priv fn check(file: str, main: str, indexed: str, chunks: u64) -> PageState needs { fcli.All } fails { fcli.Error } {
+    let revision = revision(std.bytes.of_str(indexed))
+    proves("wiki/a b.md", file, fragment.fakes.http.Response.bytes(200, "text/plain", std.bytes.of_str(main)), [
+        (.Some("wiki/a b.m"), sources([], .Some("wiki/a b.ma"))),
+        (.Some("wiki/a b.ma"), sources([("wiki/a b.md", revision.clone(), chunks), ("wiki/other.md", revision.clone(), 1)], .None)),
+    ])?
+}
+
+test "proof needs the same page on main and in search" {
+    provide { fcli.Host } {
+        let dir = fragment.cli.sync.tests.tmpdir("proof")
+        let file = paths.join(dir, "page.md")
+        files.write_text(file, "22%")?
+        assert check(file, "15%", "22%", 1)? == PageState.Different
+        assert check(file, "22%", "15%", 1)? == PageState.Saved
+        assert check(file, "22%", "22%", 0)? == PageState.Saved
+        assert check(file, "22%", "22%", 1)? == PageState.Indexed
+        files.remove_dir_all(dir)?
+    }
+}
+
+priv fn run(path: str, file: str, main: fragment.fakes.http.Response, indexed: bool) -> PageState needs { fcli.All } fails { fcli.Error } {
+    let bytes: Vec<u8> = base.sure(try files.read(file), "the local page")
+    let rev = revision(bytes)
+    proves(path, file, main, [(.None, if indexed { sources([(path.clone(), rev.clone(), 1)], .None) } else { sources([], .None) })])?
+}
+
+/// A host's refusal, as its JSON says it.
+priv fn refused(status: u16, error: str, message: str) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(status, js.obj([("error", js.text(error)), ("message", js.text(message))]))
+}
+
+test "proof requires path on main and distinguishes failures" {
+    provide { fcli.Host } {
+        let dir = fragment.cli.sync.tests.tmpdir("proof-main")
+        let index_file = paths.join(dir, "index.md")
+        let new_file = paths.join(dir, "new.md")
+        files.write_text(index_file, "# Template front page\n")?
+        files.write_text(new_file, "# New local page\n")?
+
+        // 1. Release-only template front page (absent from main): must report Different even if bytes match.
+        let template_body = b"# Template front page\n"
+        let release_fallback = fragment.fakes.http.Response.bytes(200, "text/markdown", template_body.to_vec()).with_header("x-fragment-ref", "release:0123456789abcdef01234567")
+        assert run("index.md", index_file, release_fallback, false)? == PageState.Different
+        assert run("index.md", index_file, release_fallback, true)? == PageState.Different
+
+        // 2. Committed override on main with the exact same bytes as the template: Saved / Indexed.
+        let committed_override = fragment.fakes.http.Response.bytes(200, "text/markdown", template_body.to_vec()).with_header("x-fragment-ref", "0123456789abcdef0123456789abcdef01234567")
+        assert run("index.md", index_file, committed_override, false)? == PageState.Saved
+        assert run("index.md", index_file, committed_override, true)? == PageState.Indexed
+
+        // 3. New local page absent from main (`no file <path> at main` or `no main pin yet`): Different (exit 3), not error.
+        assert run("wiki/new.md", new_file, refused(404, "not_found", "no file wiki/new.md at main"), false)? == PageState.Different
+        assert run("wiki/new.md", new_file, refused(404, "not_found", "no main pin yet"), false)? == PageState.Different
+
+        // 4. Permission, missing-fragment, non-platform 404, and transport failures stay errors (not Different).
+        let err = base.refusal(try run("wiki/new.md", new_file, refused(403, "forbidden", "not a member"), false))
+        assert err.coded.map({ move e => e.code }) == .Some(fragment.cli.api.Code.Forbidden)
+
+        let err = base.refusal(try run("wiki/new.md", new_file, refused(404, "not_found", fragment.proto.NOT_CREATED), false))
+        assert err.coded.map({ move e => e.code }) == .Some(fragment.cli.api.Code.NotFound)
+
+        let proxy_404 = fragment.fakes.http.Response.bytes(404, "text/html", b"<html>404</html>".to_vec())
+        let err = base.refusal(try run("wiki/new.md", new_file, proxy_404, false))
+        assert err.coded.map({ move e => e.code }) == .Some(fragment.cli.api.Code.NotFound)
+
+        // Transport failure against a closed loopback port.
+        let dead = net.listen(std.sys.SocketAddr.localhost(0))?
+        let port = try dead.port()
+        dead.close()
+        let dead_port = base.sure(port, "a listener has a port")
+        let dead_client = fragment.cli.api.Client.new("http://127.0.0.1:$dead_port", fragment.cli.auth.fixed(7))
+        let err = base.refusal(try verify_page(dead_client, "book--k3x9", "wiki/new.md", new_file))
+        assert err.coded.map({ move e => e.code }) == .Some(fragment.cli.api.Code.Unavailable)
+
+        files.remove_dir_all(dir)?
+    }
+}
+
+test "verify catches drift" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.txt", b"same".to_vec()), ("b.txt", b"will-drift".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("verify")
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            let clean = verify(c, "t--k3x9", dir)?
+            assert clean.conflicts.is_empty() // {:?}
+            assert clean.exit_code() == 0 // a folder in sync exits 0
+            // same size, different content — the exact lie the audit exists for
+            files.write(paths.join(dir, "b.txt"), b"went-drft")?
+            let report = verify(c, "t--k3x9", dir)?
+            assert report.conflicts.any({ c => c.starts_with("b.txt") }) // {:?}
+            assert report.conflicts.all({ c => !c.starts_with("a.txt") })
+            assert report.exit_code() == 3 // drift exits as a conflict does
+            // the audit reads a folder sync refuses (Codex on #1445): a browser
+            // profile made in it is drift to report, not a reason to stop
+            files.create_dir_all(paths.join(dir, "chrome/Default"))?
+            files.write(paths.join(dir, "chrome/Default/Cookies"), b"x")?
+            let report = verify(c, "t--k3x9", dir)?
+            assert report.conflicts.any({ c => c == "chrome/Default/Cookies: not in the repo" }) // {:?}
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}

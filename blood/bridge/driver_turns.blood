@@ -1,0 +1,458 @@
+//! What a turn is given and what its runtime took (driver.rs, "the runtime's commands").
+namespace fragment.bridge.driver
+
+// ---- the runtime's commands ----
+
+/// The turns this life holds, from their claim (`claimed`) until the
+/// engine runs them no more (`ended`): one let go while it was made ready
+/// (its agent gone from its chat, whose place closed its ask, so its calls
+/// would be held to nothing) never reaches its runtime (`hand`), one
+/// lock deciding each.
+struct Held { open: std.sync.Mutex<sorted.Set<str>> }
+
+fn Held.new() -> Held {
+    Held { open: std.sync.Mutex.new(sorted.Set.new<str>()) }
+}
+
+fn Held.free(move me: Held) {
+    let Held { open } = move me
+    let _ = std.sync.Mutex.into_inner(move open)
+}
+
+fn Held.claimed(me: Held, turn: str) {
+    let _ = me.open.with({ mut open => open.insert(turn.clone()) })
+}
+
+/// Those held now (bounded: the turns open).
+fn Held.turns(me: Held) -> Vec<str> {
+    me.open.with({ mut open => open.list() })
+}
+
+/// Those of them the engine runs no more, let go (it alone adds any).
+fn Held.ended(me: Held, gone: [str]) {
+    me.open.with({ mut open => {
+        for t in gone {
+            let _ = open.remove(t)
+        }
+    } })
+}
+
+/// What came of handing a turn over.
+@derive(Copy, Eq)
+enum Handed { Sent, LetGo, Full, Closed }
+
+/// `c`, the start of `turn`, to its runtime while `turn` is held: under the
+/// lock `ended` takes, so it is not let go between the look and the send.
+/// Nothing is sent once it is not, nor while its runtime has no room.
+fn Held.hand(me: Held, turn: str, to: chan.Queue<fragment.bridge.runtime.Command>, c: fragment.bridge.runtime.Command) -> Handed {
+    me.open.with({ mut open => if open.contains(turn) { sent_now(to, c) } else { Handed.LetGo } })
+}
+
+priv fn sent_now(to: chan.Queue<fragment.bridge.runtime.Command>, c: fragment.bridge.runtime.Command) -> Handed {
+    match to.try_send(c.clone()) {
+        .Ok(_) => Handed.Sent,
+        .Err(.Full { .. }) => Handed.Full,
+        .Err(.Closed { .. }) => Handed.Closed,
+    }
+}
+
+/// How long a lane waits to look again at a runtime with no room.
+priv const ROOM_WAIT_MS: u64 = 5
+
+/// Each running turn's files, in use until the engine ends it (scratch.rs).
+struct TurnFiles { of: std.sync.Mutex<sorted.Map<str, Vec<fragment.bridge.runtime.Kept>>> }
+
+fn TurnFiles.new() -> TurnFiles {
+    TurnFiles { of: std.sync.Mutex.new(sorted.Map.new<str, Vec<fragment.bridge.runtime.Kept>>()) }
+}
+
+fn TurnFiles.free(move me: TurnFiles) needs { bridge.All } {
+    let TurnFiles { of } = move me
+    for (_, pins) in std.sync.Mutex.into_inner(move of).pairs() {
+        for p in pins {
+            unpin(p)
+        }
+    }
+}
+
+/// These are its too.
+fn TurnFiles.keep(me: TurnFiles, turn: str, files: [fragment.bridge.runtime.LocalFile]) {
+    me.pinned(turn, seq.map(files, { f => f.pin.clone() }))
+}
+
+/// These pins are its to let go.
+fn TurnFiles.pinned(me: TurnFiles, turn: str, pins: Vec<fragment.bridge.runtime.Kept>) {
+    me.of.with({ mut of => of.edit(turn.clone(), [], { mut had => had.append_cloned(pins) }) })
+}
+
+fn TurnFiles.turns(me: TurnFiles) -> Vec<str> {
+    me.of.with({ mut of => of.keys() })
+}
+
+/// The files of these turns let go.
+fn TurnFiles.let_go(me: TurnFiles, over: [str]) needs { bridge.All } {
+    for t in over {
+        for p in me.of.with({ mut of => of.remove(t) }) ?? [] {
+            unpin(p)
+        }
+    }
+}
+
+/// A file let go: its scratch may take it for the next.
+fn unpin(pin: fragment.bridge.runtime.Kept) needs { bridge.All } {
+    if pin.v0 is .Some(used) {
+        let used = used.clone()
+        used.drop()
+    }
+}
+
+/// Those files kept in use a second time, for as long as a post has them
+/// (Rust's clone of each `pin`).
+fn pins_of(files: [fragment.bridge.runtime.LocalFile]) -> fragment.bridge.scratch.InUse needs { bridge.All } {
+    fragment.bridge.scratch.InUse.new(seq.map(seq.keep(files, { f => f.pin.v0.is_some() }), { f => f.path.clone() }))
+}
+
+/// Commands to the runtime in order; a turn's attachments are downloaded,
+/// and its note read from its chat's journal, before it is handed (so a Stop
+/// never overtakes its Start), as an answer's are before it is. A turn
+/// whose runtime is current once it has it is due its marker (`Marks`).
+struct RuntimeLane {
+    serves: str,
+    tx: chan.Queue<fragment.bridge.runtime.Command>,
+    /// Its runtime's own.
+    to_runtime: chan.Queue<fragment.bridge.runtime.Command>,
+    memory: Option<fragment.bridge.runtime.Memory>,
+}
+
+fn RuntimeLane.new(serves: str, memory: Option<fragment.bridge.runtime.Memory>) -> RuntimeLane {
+    RuntimeLane { serves: serves.clone(), tx: chan.Queue.new<fragment.bridge.runtime.Command>(0), to_runtime: chan.Queue.new<fragment.bridge.runtime.Command>(256), memory: memory.clone() }
+}
+
+fn RuntimeLane.free(move me: RuntimeLane) {
+    let RuntimeLane { tx, to_runtime, .. } = move me
+    tx.free()
+    to_runtime.free()
+}
+
+fn RuntimeLane.push(me: RuntimeLane, c: fragment.bridge.runtime.Command) needs { bridge.All } {
+    // The engine bounds its open turns, and so the commands in flight.
+    let _ = me.tx.send(c.clone())
+}
+
+/// One runtime's lane: a turn's commands all go to one runtime, so they
+/// keep the engine's order, and a runtime slow to read its commands
+/// holds no other's.
+fn Cx.runtime_lane(me: Cx, lane: RuntimeLane) needs { bridge.All } {
+    // bounded by the engine: ends when it drops its sender
+    while lane.tx.recv() is .Some(c) {
+        match me.made_ready(lane, c) {
+            // room for it first, then at once to its runtime while its
+            // engine still holds it: nothing waits between the two
+            .Start(ts) => if !me.starts_turn(lane, ts) {
+                return
+            },
+            c => if !lane.to_runtime.send(c.clone()) {
+                return
+            },
+        }
+    }
+}
+
+/// The start of a turn handed over, or let go: false once nothing more can be.
+priv fn Cx.starts_turn(me: Cx, lane: RuntimeLane, ts: fragment.bridge.runtime.TurnStart) -> bool needs { bridge.All } {
+    let c = fragment.bridge.runtime.Command.Start(ts.clone())
+    // bounded by its runtime, which takes its commands or ends
+    loop {
+        match me.open.hand(ts.turn, lane.to_runtime, c) {
+            .Sent => return true,
+            .Closed => return false,
+            .Full => if !task.sleep(os.ms(ROOM_WAIT_MS)) {
+                return false
+            },
+            .LetGo => {
+                // let go while it was made ready (its agent gone from
+                // its chat, whose place closed its ask): it never runs
+                // (FIN-720). Its end is stale to the engine, which let it go.
+                fragment.bridge.log.event("turn.discarded", js.obj([("turn", js.of(ts.turn)), ("why", js.text("let go before it reached its runtime"))]))
+                let end = fragment.bridge.runtime.Event.End { turn: ts.turn.clone(), outcome: fragment.bridge.records.Outcome.Stopped }
+                let _ = me.inbox.send(.Input(.Runtime { runtime: lane.serves.clone(), event: end }))
+                return true
+            }
+        }
+    }
+}
+
+/// An answer's files, downloaded as a turn's are: its words, naming each
+/// with where it is (`with_files`), and the files.
+priv fn Cx.answered_with(me: Cx, turn: str, words: str, a: fragment.bridge.runtime.Attached) -> (str, Vec<fragment.bridge.runtime.LocalFile>) needs { bridge.All } {
+    let files = download(me.api, a.agent, a.fragment, a.refs, me.scratch)
+    me.turn_files.keep(turn, files)
+    (fragment.bridge.runtime.with_files(words, a.by_name, a.refs.len(), files), files)
+}
+
+/// The command with what its runtime needs beside it.
+priv fn Cx.made_ready(me: Cx, lane: RuntimeLane, c: fragment.bridge.runtime.Command) -> fragment.bridge.runtime.Command needs { bridge.All } {
+    match c {
+        .Tell { turn, seq: n, by, by_name, text, attached: .Some(a), voice, .. } => {
+            let (text, files) = me.answered_with(turn, text, a)
+            .Tell { turn: turn.clone(), seq: n, by: by.clone(), by_name: by_name.clone(), text, attached: .None, files, voice }
+        }
+        .Answer { turn, prompt, option, seq: n, by, words, attached: .Some(a), voice, .. } => {
+            let (words, files) = me.answered_with(turn, words ?? "", a)
+            .Answer { turn: turn.clone(), prompt: prompt.clone(), option: option.clone(), seq: n, by: by.clone(), words: .Some(words), attached: .None, files, voice }
+        }
+        .Start(ts) => .Start(me.turn_ready(lane, ts)),
+        _ => c.clone(),
+    }
+}
+
+/// `note_for`, within its time.
+priv fn note_in_time(api: fragment.bridge.api.Api, ts: fragment.bridge.runtime.TurnStart, seen: Option<Option<str>>) -> (Option<str>, Option<bool>) needs { bridge.All } {
+    match try { with_timeout(std.time.nanos(os.ms(fragment.bridge.limits.NOTE_READ_MS_MAX))) { note_for(api, ts, seen) } } {
+        .Ok(read) => read,
+        .Err(_) => {
+            fragment.bridge.log.event("note.unread", js.obj([("turn", js.of(ts.turn)), ("why", js.text("the journal answered too slowly"))]))
+            (.None, .None)
+        }
+    }
+}
+
+/// `quote_of`, within a note's time.
+priv fn quote_in_time(api: fragment.bridge.api.Api, ts: fragment.bridge.runtime.TurnStart) -> Option<fragment.bridge.runtime.Quote> needs { bridge.All } {
+    let n = ts.reply_to?
+    match try { with_timeout(std.time.nanos(os.ms(fragment.bridge.limits.NOTE_READ_MS_MAX))) { quote_of(api, ts, n) } } {
+        .Ok(read) => read,
+        .Err(_) => {
+            fragment.bridge.log.event("quote.unread", js.obj([("turn", js.of(ts.turn)), ("seq", js.of(n)), ("why", js.text("the chat answered too slowly"))]))
+            .None
+        }
+    }
+}
+
+/// A turn with its files, its note and the message it quotes.
+priv fn Cx.turn_ready(me: Cx, lane: RuntimeLane, was: fragment.bridge.runtime.TurnStart) -> fragment.bridge.runtime.TurnStart needs { bridge.All } {
+    let ts = was.clone()
+    // what its runtime last took here: its marker, or one a
+    // hold keeps from its memory still (`Marks::seen`)
+    let memory: Option<str> = if lane.memory is .Some(m) { .Some(m.at(ts.agent.fragment)) } else { .None }
+    let seen: Option<Option<str>> = if memory is .Some(m) { .Some(me.marks.seen(m, ts.fragment)) } else { .None }
+    let (files, (note, due), quote) = all {
+        download(me.api, was.agent.fragment, was.attachments_in ?? was.fragment, was.attachments, me.scratch),
+        note_in_time(me.api, was, seen),
+        quote_in_time(me.api, was)
+    }
+    // due before its runtime hears of it, which may say at once
+    if memory is .Some(m) && due is .Some(told) {
+        me.marks.due(ts.turn, m, ts.fragment, told)
+    }
+    me.turn_files.keep(ts.turn, files)
+    ts.files = files
+    // its disk first (filling: make room), its age (a late
+    // message's), then a late card answer's turn's own note
+    // (engine.rs `hand`), then its room (where, and what was
+    // said there just before), then the journal's
+    let notes: Vec<str> = []
+    for n in [was.disk.clone(), was.age.clone(), was.note.clone(), was.place.clone(), note] {
+        if n is .Some(n) {
+            notes.push(n.clone())
+        }
+    }
+    ts.disk = .None
+    ts.age = .None
+    ts.place = .None
+    ts.note = if notes.is_empty() { .None } else { .Some(std.text.join(notes, "\n\n")) }
+    // (its own, a card's turn, in the cut note's place; a
+    // room's in a history's or a recap's: `note_for`)
+    assert (ts.note ?? "").len() <= fragment.bridge.limits.TURN_NOTES_MAX_BYTES // a turn's notes are bounded
+    ts.quote = quote
+    ts
+}
+
+/// The markers of each runtime's memory (crate::seen), each moved to a
+/// turn once its runtime has it (`Event::Taken`: never before, so the
+/// runtime's memory holds it first), and never under a hold: a save never
+/// holds a marker newer than the runtime's own copies, which the hold took
+/// first (docs/computers.md, "The hold"). A turn is due its marker only
+/// when what its runtime missed was told (`note_for`). One that its runtime
+/// ended without taking (stopped while it signed in, refused) moves it too,
+/// when that memory was current before it: the turn never reached it. One
+/// that was to tell it the chat does not: it never heard it. A write that
+/// fails tells the turn after the chat again, never less.
+struct Marks {
+    due: std.sync.Mutex<MarksDue>,
+    /// One write of the markers at a time, so an older never lands last.
+    writing: chan.Lock<()>,
+    held: chan.Watch<bool>,
+    /// Where the hold's watch was as this was made (`after_holds`).
+    from: u64,
+}
+
+// A runtime's memory, and a chat in it.
+// type MemoryChat = (PathBuf, String);
+
+/// By turn, where each due one's marker is, and whether it tells the chat;
+/// and the markers to write, each with the marker its memory held as its
+/// turn was taken (`seen`: a memory lost since is not hidden).
+@derive(Default)
+struct MarksDue {
+    due: sorted.Map<str, ((str, str), bool)>,
+    ready: sorted.Map<(str, str), (str, Option<str>)>,
+}
+
+fn Marks.new(held: chan.Watch<bool>) -> Marks {
+    Marks { due: std.sync.Mutex.new(MarksDue.default()), writing: chan.Lock.new(()), held: held.share(), from: held.version() }
+}
+
+fn Marks.free(move me: Marks) {
+    let Marks { due, writing, held, .. } = move me
+    let _ = std.sync.Mutex.into_inner(move due)
+    writing.free_with({ move x => { let () = x } })
+    held.free()
+}
+
+/// One turn of an agent runs in a chat at a time: one due there before
+/// is over, its runtime's word on it lost (a turn the engine let go of).
+fn Marks.due(me: Marks, turn: str, memory: str, chat: str, told: bool) {
+    let at = (memory.clone(), chat.clone())
+    me.due.with({ mut d => {
+        for t in d.due.keys() {
+            if d.due.at(t).0 == at {
+                let _ = d.due.remove(t)
+            }
+        }
+        let _ = d.due.insert(turn.clone(), (at.clone(), told))
+    } })
+}
+
+/// Its runtime took the turn (`taken`), or ended it, taken or never.
+fn Marks.taken(me: Marks, turn: str, taken: bool) needs { bridge.All } {
+    let .Some((at, told)) = me.due.with({ mut d => d.due.remove(turn) }) else { return }
+    if taken || !told {
+        let on_disk = fragment.bridge.seen.read(at.0, at.1)
+        me.due.with({ mut d => {
+            // one still waiting there was taken over the same marker
+            let before = if d.ready.get(at) is .Some(was) { was.1.clone() } else { on_disk.clone() }
+            let _ = d.ready.insert(at.clone(), (turn.clone(), before))
+        } })
+    }
+    me.write()
+}
+
+/// What the runtime last took in `chat` in this life: a marker a hold
+/// keeps from its memory still, or one being written (a save after each
+/// turn holds it often, and the turn after must not be told the chat
+/// for it), while its memory holds the marker it held then; else the
+/// marker in its memory.
+fn Marks.seen(me: Marks, memory: str, chat: str) -> Option<str> needs { bridge.All } {
+    let at = (memory.clone(), chat.clone())
+    let waiting = me.due.with({ mut d => d.ready.get(at) })
+    let on_disk = fragment.bridge.seen.read(memory, chat)
+    if waiting is .Some(was) && was.1 == on_disk { .Some(was.0.clone()) } else { on_disk }
+}
+
+/// Each waiting marker into its memory, unless held; each stays waiting
+/// (`seen`) until it is written, or its write failed. One whose memory
+/// no longer holds the marker it held then (lost meanwhile) is not
+/// written: that memory never had the turn.
+fn Marks.write(me: Marks) needs { bridge.All } {
+    if me.held.get() {
+        return
+    }
+    let one = me.writing.lent()
+    for (at, (turn, before)) in me.due.with({ mut d => d.ready.pairs() }) {
+        let (memory, chat) = at
+        if fragment.bridge.seen.read(memory, chat) != before {
+            fragment.bridge.log.event("seen.unwritten", js.obj([("turn", js.of(turn)), ("fragment", js.of(chat)), ("why", js.text("its memory changed while it waited"))]))
+        } else if (try fragment.bridge.seen.write(memory, chat, turn)) is .Err(e) {
+            fragment.bridge.log.event("seen.unwritten", js.obj([("turn", js.of(turn)), ("fragment", js.of(chat)), ("error", js.of("$e"))]))
+        }
+        me.due.with({ mut d => {
+            if d.ready.get(at) is .Some(now) && now.0 == turn {
+                let _ = d.ready.remove(at)
+            }
+        } })
+    }
+    me.writing.back(one)
+}
+
+/// Writes what waited on each hold once it is gone, for the bridge's
+/// life.
+fn Marks.after_holds(me: Marks) needs { bridge.All } {
+    let seen = me.from
+    // bounded by the bridge: ends when the hold's watch does
+    while me.held.changed(mut seen) {
+        me.write()
+    }
+}
+
+/// The message a turn's message quotes (`reply_to`, a seq on the chat's
+/// `chat`), read as the agent: its text (a command as typed; a file with no
+/// words, its names), cut to `QUOTE_TEXT_MAX_BYTES`, and whether it is the
+/// agent's own. `None` when it is not there, is no message, or the chat did
+/// not answer: a turn is never held back for its quote.
+fn quote_of(api: fragment.bridge.api.Api, ts: fragment.bridge.runtime.TurnStart, at: u64) -> Option<fragment.bridge.runtime.Quote> needs { bridge.All } {
+    let page = match (try api.records(ts.agent.fragment, ts.fragment, fragment.bridge.records.CHAT, at.saturating_sub(1), 1)) {
+        .Ok(page) => page,
+        .Err(e) => {
+            fragment.bridge.log.event("quote.unread", js.obj([("turn", js.of(ts.turn)), ("seq", js.of(at)), ("error", js.of("$e"))]))
+            return .None
+        }
+    }
+    let r = seq.find(page.records, { r => r.seq == at })?
+    let text = match fragment.bridge.records.said(r.body) {
+        .Message(m) => if base.trim(m.text).is_empty() { std.text.join(seq.map(m.attachments, { a => a.name.clone() }), ", ") } else { m.text },
+        .Command(c) => if c.args.is_empty() { "/${c.name}" } else { "/${c.name} ${c.args}" },
+        _ => "",
+    }
+    if base.trim(text).is_empty() {
+        fragment.bridge.log.event("quote.none", js.obj([("turn", js.of(ts.turn)), ("seq", js.of(at)), ("why", js.text("it quotes no message"))]))
+        return .None
+    }
+    // a room's words are told only in it, and the chat's only outside any
+    // room: what the record itself says, so nothing else need be read
+    if room_of(r, ts.agent) != ts.room {
+        fragment.bridge.log.event("quote.none", js.obj([("turn", js.of(ts.turn)), ("seq", js.of(at)), ("why", js.text("it quotes another room's words"))]))
+        return .None
+    }
+    let id = fragment.bridge.records.turn_id(ts.agent.fragment, ts.fragment, fragment.bridge.records.CHAT, at)
+    .Some(fragment.bridge.runtime.Quote { id, text: fragment.bridge.records.cut_bytes(text, fragment.bridge.limits.QUOTE_TEXT_MAX_BYTES), own: own_words(r.principal, r.body, ts.agent) })
+}
+
+/// The room of the agent's door a `chat` record was said in, as the record
+/// itself says (docs/chat-records.md, "A message heard in a room"): the
+/// agent's own reply names its turn's (`room`), and a record the platform
+/// stamped a door's names its `room`. Any other record is the chat's own,
+/// in no room, whatever it claims.
+fn room_of(r: fragment.bridge.records.Record, agent: fragment.bridge.runtime.Agent) -> Option<str> {
+    if r.by(agent.identity) {
+        let id = js.at(r.body, "room").as_str()?
+        return if fragment.bridge.records.valid_token(id, 64) { .Some(id.clone()) } else { .None }
+    }
+    match fragment.bridge.records.said(r.body) {
+        .Message(m) => if r.by_door() && m.room is .Some(room) { .Some(room.id.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Whether a record `principal` posted is `agent`'s own words (a quote of
+/// it is `reply_to.is_own`): what it posted, but for a message it relays
+/// from its owner (docs/chat-records.md, "A relayed message"), which are
+/// its owner's.
+fn own_words(principal: str, body: std.json.Value, agent: fragment.bridge.runtime.Agent) -> bool {
+    fragment.bridge.note.own_words(principal, body, agent.identity, agent.owner)
+}
+
+/// A message's attachments, from the chat's blobs to scratch files, each
+/// streamed (transfer.rs), and each pinned while any copy of it lives (so
+/// one downloaded never goes for the next); one that does not download is
+/// left out, and the runtime is told how many (`with_files`).
+fn download(api: fragment.bridge.api.Api, agent: str, frag: str, refs: [fragment.bridge.records.AttachmentRef], scratch: fragment.bridge.scratch.Scratch) -> Vec<fragment.bridge.runtime.LocalFile> needs { bridge.All } {
+    let out: Vec<fragment.bridge.runtime.LocalFile> = []
+    for r in seq.first_of(refs, fragment.bridge.limits.ATTACHMENTS_MAX) {
+        match (try fragment.bridge.transfer.download(api, agent, frag, r, scratch)) {
+            .Ok(got) => out.push(fragment.bridge.runtime.LocalFile { path: got.0, media_type: r.media_type.clone(), name: r.name.clone(), size: r.size, pin: fragment.bridge.runtime.Kept { v0: .Some(got.1) } }),
+            .Err(e) => fragment.bridge.log.event("attachment.unread", js.obj([("sha256", js.of(r.sha256)), ("size", js.of(r.size)), ("error", js.of("$e"))])),
+        }
+    }
+    out
+}

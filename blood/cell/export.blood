@@ -1,0 +1,2159 @@
+/// A person's export of everything that is theirs (docs/api.md, Export;
+/// the archive's layout, limits and tar are `fragment_core::export`'s).
+///
+///   POST /api/export                 start one (again while it builds: the same one)
+///   GET  /api/export                 its view
+///   GET  /api/export/{id}/download   its archive, to its person alone
+///
+/// **Who.** Only the person, signed in as themselves: their session, or a
+/// key of their own. An agent is refused, whomever it acts for, and so is
+/// anything that is not a person (an operator's key no one holds names no
+/// identity). There is no operator's export. An export and its archive are
+/// kept in the person's own list (`Principal`), so a request of anyone
+/// else's finds none (404).
+///
+/// **What it reads, and how.** As its person, through the routes their
+/// own requests take: each fragment's (`/api/f/{name}/…`, handed to the
+/// fragment as the router hands a signed request: the fragment decides the
+/// role, and meters the request to its owner), their computer's (its
+/// owner's view, and its save through its own Durable Object, which checks
+/// its owner), and their list. It reads nothing around them, so a part
+/// sealed at rest later is read as its owner reads it.
+///
+/// **Where it runs.** In the person's list, on its alarm, a slice of
+/// `SLICE_MS` at a time, its place kept in the list's storage between
+/// slices: the job (`exports.job`), the archive's bytes not uploaded yet
+/// (`export_tail`, under a part), the parts uploaded (`export_parts`). A
+/// crash, a deploy or a restart loses at most the slice it cut, which runs
+/// again. The archive is an R2 multipart upload
+/// (`exports/<npub>/<id>/archive.tar`), written front to back in parts of
+/// `PART_BYTES`. An entry whose size is known only at its end (a channel's
+/// records, a table's rows, a transcript) is held to `PIECE_BYTES`, then
+/// put aside in pieces (`…/spool/<n>`) and copied in once its size is
+/// known; a stored source (a computer's save, a blob) is copied a piece
+/// at a time. So a build holds at most a part, a piece and a read at once.
+namespace fragment.cell.export
+
+/// A request to start or read one carries no body.
+priv const BODY_MAX_BYTES: u64 = 1024
+
+// ---- the router's routes ----
+
+/// `/api/export…`.
+pub fn route(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, rest: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match (req.method(), routes.of(rest)) {
+        (.Post, .End) => {
+            let body = fragment.cell.read_body(req, BODY_MAX_BYTES)?
+            let who = person(fragment.cell.signer(env, req, url, body)?)?
+            if !body.is_empty() && body.any({ b => !std.text.is_ascii_space(b) }) && (try js.parse_bytes(body)).ok() != .Some(js.obj([])) {
+                fail fragment.cell.error.CellError.invalid("POST /api/export takes no body")
+            }
+            fragment.cell.principal.pass(env, who.identity.id, fragment.cell.principal.calls.ExportStart { person: who.identity.id.clone() })?
+        }
+        (.Get, .End) => {
+            let who = person(fragment.cell.signer(env, req, url, [])?)?
+            fragment.cell.principal.pass(env, who.identity.id, fragment.cell.principal.calls.ExportNow {})?
+        }
+        (.Get | .Head, .At(id, .At("download", .End))) => {
+            let who = downloader(env, cfg, req, url)?
+            if !fragment.proto.export.valid_export_id(id) {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no such export")
+            }
+            let ask = fragment.cell.principal.calls.ExportDownload { id: "$id", head: req.method() == worker.Method.Head, range: req.headers().get("range") catch { e => fail e.cell() } }
+            fragment.cell.principal.pass(env, who.identity.id, ask)?
+        }
+        (m, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $m ${url.path}"),
+    }
+}
+
+/// Only a person exports, as themselves: an agent is refused whomever it
+/// acts for (a `for` never reaches here: `signer` refuses it).
+priv fn person(who: fragment.cell.routed.Signed) -> fragment.cell.routed.Signed fails { fragment.cell.error.CellError } {
+    match who.identity.kind {
+        .Person => who.clone(),
+        .Agent => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "an export is its person's own: an agent can't start, read or download one"),
+    }
+}
+
+/// Who downloads: a signed request of the person's (the CLI), the shell's
+/// own fetch, or the person's click on the platform's own page: a
+/// navigation the platform's page started (`Sec-Fetch-Site: same-origin`,
+/// `Sec-Fetch-Mode: navigate`), with their platform session. No other page
+/// downloads it with their cookie, a fragment's (one site with the
+/// platform) included.
+priv fn downloader(env: worker.Env, cfg: fragment.cell.config.Config, req: worker.Request, url: std.url.Url) -> fragment.cell.routed.Signed needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if (req.headers().get("authorization") catch { e => fail e.cell() }).is_some() || (req.headers().get(fragment.cell.SHELL_HEADER) catch { e => fail e.cell() }).is_some() {
+        return person(fragment.cell.signer(env, req, url, [])?)?
+    }
+    let own_page = cfg.is_platform_host((base.some_text(url.host) ?? "")) && ((req.headers().get("sec-fetch-site") catch { e => fail e.cell() }) ?? "") == "same-origin" && ((req.headers().get("sec-fetch-mode") catch { e => fail e.cell() }) ?? "") == "navigate"
+    let token = if own_page { fragment.cell.auth.platform_session_token(req, url)? } else { Option<str>.None }
+    let token = (token ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "sign in: an export downloads from Settings, or signed (`fragment export`)"))
+    let live = fragment.cell.ask_registry<fragment.cell.registry.calls.LiveSession, fragment.cell.registry.calls.Session>(env, fragment.cell.registry.calls.Session { token, fragment: .None, frame: false })?
+    person(fragment.cell.routed.Signed.new(live.identity, .None))?
+}
+
+// ---- the fragment's side: its app's database, for its owner ----
+
+/// `GET /api/f/{name}/database` (its owner, never an agent): the app's
+/// database, as its platform code reads it in the facet (`__dump`,
+/// platform.mjs). With no `table`, its schema: each table's, index's,
+/// view's and trigger's statement, and the tables whose rows it holds
+/// (a virtual table's, not its shadow tables'). With one, a page of its
+/// rows from `offset`: at most `TABLE_PAGE` rows and about
+/// `TABLE_PAGE_MAX_BYTES` of their JSON, `next` the offset after them
+/// (`null` at the end). Without app code there is no database (404
+/// `no_code`). The platform's own table, its operation ledger, is left
+/// out.
+pub fn fragment.cell.fragment.FragmentCell.database(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, table: Option<str>, offset: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Owner)?
+    let facet = me.facet()?
+    let schema: Dumped = dumped(facet.call("__dump", [std.json.Value.Null, shape.of(0i64), shape.of(0i64), shape.of(0i64)])?)?
+    let entries = (schema.schema ?? fail app_dump("its schema"))
+    let tables: Vec<str> = seq.filter_map(entries.filter({ e => js.at(e, "type").as_str() == .Some("table") }), { e => js.at(e, "name").as_str() })
+    let .Some(table) = table else {
+        return fragment.cell.json_response.json_response(js.obj([("schema", shape.of(entries)), ("tables", shape.of(tables))]))?
+    }
+    if !tables.contains(table) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "the app's database has no table ${base.quoted(table)}")
+    }
+    let offset = nums.read_u64(offset ?? "0") ?? fail fragment.cell.error.CellError.invalid("offset is a row count")
+    let page: Dumped = dumped(facet.call("__dump", [shape.of(table), shape.of(offset), shape.of(fragment.core.export.limits.TABLE_PAGE), shape.of(fragment.core.export.limits.TABLE_PAGE_MAX_BYTES)])?)?
+    let rows = (page.rows ?? fail app_dump("a page of rows"))
+    // the app's realm answered it: held to what its platform code answers
+    let bytes = rows.fold(0u64, { sum, r => sum + r.text.len() })
+    if rows.len() > fragment.core.export.limits.TABLE_PAGE || (rows.len() > 1 && bytes > 2 * fragment.core.export.limits.TABLE_PAGE_MAX_BYTES) {
+        fail app_dump("a page past its bounds")
+    }
+    let next = base.then(page.more, { => offset + rows.len() })
+    fragment.cell.json_response.json_response(js.obj([("table", shape.of(table)), ("offset", shape.of(offset)), ("rows", shape.of(rows)), ("next", shape.of(next))]))?
+}
+
+/// What `__dump` answers: the schema, or a page of rows.
+@derive(std.Json, shape.Serde)
+priv struct Dumped {
+    /// Each statement: `{type, name, table, sql}`.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv schema: Option<Vec<std.json.Value>>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv rows: Option<Vec<js.Raw>>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv more: bool,
+}
+
+priv fn dumped(v: std.json.Value) -> Dumped fails { fragment.cell.error.CellError } {
+    let text = (v.as_str() ?? fail app_dump("not JSON text"))
+    let e = fragment.cell.json_text<Envelope>(text) catch { e => fail app_dump("$e") }
+    e.result
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Envelope {
+    priv result: Dumped,
+}
+
+priv fn app_dump(why: str) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.AppFailed, "the app facet's __dump answered what its platform code never does: $why")
+}
+
+// ---- the person's list: the export itself ----
+
+/// Why a slice stopped short of its work: a failure that ends the export
+/// (a limit, a source gone), or one that may pass (tried again later).
+priv enum Stop {
+    Fail(fragment.proto.export.ExportError),
+    Retry(str),
+}
+
+priv fn r#fail(code: fragment.proto.export.ExportFailure, move message: str) -> Stop {
+    Stop.Fail(fragment.proto.export.ExportError { code, message })
+}
+
+/// A failure of the platform's: tried again when it may pass (a 5xx, a
+/// 429, an outage), else it ends the export, saying so.
+pub fn Stop.from_cell_error(e: fragment.cell.error.CellError) -> Stop {
+    if e.code.status() >= 500 || e.code == fragment.proto.ErrorCode.RateLimited {
+        Stop.Retry(e.message().clone())
+    } else {
+        r#fail(fragment.proto.export.ExportFailure.Unavailable, "${fragment.cell.error.named(e.code)}: ${e.message()}")
+    }
+}
+
+pub fn Stop.from_oops(e: base.Oops) -> Stop {
+    Stop.Retry("$e")
+}
+
+// `Step<T>` is a function that `fails { Stop }`.
+
+/// An export's row, as its routes read it.
+@derive(std.Json, shape.Serde)
+priv struct Row {
+    priv id: str,
+    priv person: str,
+    priv state: str,
+    priv started_at: i64,
+    priv ready_at: Option<i64>,
+    priv expires_at: Option<i64>,
+    priv size: Option<i64>,
+    priv error: Option<str>,
+    priv job: Option<str>,
+    priv upload: Option<str>,
+    priv requests: i64,
+    priv downloads: i64,
+    priv gone_at: Option<i64>,
+
+}
+
+priv const ROW: str = "SELECT id, person, state, started_at, ready_at, expires_at, size, error, job, upload, requests, downloads, gone_at FROM exports"
+
+/// Where an export's objects are: its archive, and the pieces put aside.
+priv fn prefix(person: str, id: str) -> str {
+    "exports/$person/$id/"
+}
+
+priv fn archive_key(person: str, id: str) -> str {
+    "${prefix(person, id)}archive.tar"
+}
+
+priv fn spool_key(person: str, id: str, n: u32) -> str {
+    "${prefix(person, id)}spool/$n"
+}
+
+/// A build's place: what is planned, where its next bytes come from, and
+/// what it has written. Kept between slices as JSON (`exports.job`).
+@derive(std.Json, shape.Serde)
+pub struct Job {
+    pub person: str,
+    pub made_at: i64,
+    pub plan: Option<Plan>,
+    pub at: At,
+    /// Bytes to copy into the archive before `at` goes on.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub pending: Vec<Copy>,
+    /// The entry being written whose size is known only at its end.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub open: Option<Open>,
+    /// Parts uploaded (`export_parts`), and the archive's bytes so far.
+    pub parts: u32,
+    pub written: u64,
+    pub entries: u32,
+    /// Pieces put aside, numbered from 0.
+    pub spooled: u32,
+    pub done: u32,
+    pub total: u32,
+    /// R2 operations it made (metered as requests).
+    pub requests: u64,
+    pub attempt: u32,
+    pub wait_until: i64,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub frag: Option<Frag>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub comp: Option<Comp>,
+    /// When the current computer's export first looked for its disk's save
+    /// and found it on its way (`limits::COMPUTER_WAIT_MAX_MS` from then).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub computer_waited_from: Option<i64>,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Plan {
+    pub email: Option<str>,
+    pub agents: Vec<str>,
+    pub fragments: Vec<Item>,
+    pub shared: Vec<fragment.core.export.Shared>,
+    pub computers: Vec<str>,
+}
+
+/// A fragment the archive holds, as the list that names it says.
+@derive(std.Json, shape.Serde)
+pub struct Item {
+    pub name: str,
+    pub kind: fragment.proto.FragmentKind,
+    pub title: Option<str>,
+    pub owner: str,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum At {
+    Plan,
+    Owners { next: u64 },
+    Readme,
+    Manifest,
+    Fragment { i: u64, step: FragStep },
+    Computer { i: u64, step: CompStep },
+    End,
+    Complete,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum FragStep {
+    Facts,
+    Files { after: Option<str> },
+    Schema,
+    Tables { table: u64, offset: u64 },
+    Channels { channel: u64, after: i64 },
+    Transcript { chat: i64, work: i64 },
+    Blobs { after: str },
+    Meta,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum CompStep {
+    Facts,
+    Records { record: u64 },
+    Meta,
+}
+
+/// Bytes of a source to copy in, `done` of `size` so far, then `pad` zeros.
+@derive(std.Json, shape.Serde)
+pub struct Copy {
+    pub from: Source,
+    pub size: u64,
+    pub done: u64,
+    pub pad: u32,
+    /// They count toward the fragment's limit.
+    pub fragment: bool,
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum Source {
+    Spool { n: u32 },
+    Blob { fragment: str, sha: str },
+    Save { computer: str, record: str },
+}
+
+/// An entry of unknown size: the pieces of it put aside (number, size).
+@derive(shape.Serde)
+pub struct Open {
+    pub path: str,
+    pub pieces: Vec<(u32, u64)>,
+    pub fragment: bool,
+}
+
+/// By hand for its pairs.
+impl std.Json for Open {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("path", x.path)
+        o.field("pieces", js.twos(x.pieces))
+        o.field("fragment", x.fragment)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Open.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        Open { path: f.need("path")?, pieces: js.read_twos(f.need<std.json.Value>("pieces")?)?, fragment: f.need("fragment")? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an open entry")
+    }
+}
+
+/// The fragment being exported: what its meta will say, who its people
+/// are, what it has, and its part of the archive so far.
+@derive(shape.Serde)
+pub struct Frag {
+    /// Its `meta.json`, a `core::FragmentMeta` once its facts are read, kept
+    /// as JSON: the job is read back each slice, and a typed reading of the
+    /// meta costs the cell's Wasm more than its budget leaves.
+    pub meta: std.json.Value,
+    pub names: sorted.Map<str, str>,
+    /// Unfiltered membership (`principal -> agent owner`) for transcript
+    /// attribution; `meta["members"]` omits person members' own agents
+    /// (decision 64). Empty in jobs stored before this field existed.
+    @shape.Serde(default: true)
+    pub members: sorted.Map<str, Option<str>>,
+    /// Its channels, and the newest record of each as its facts were read.
+    pub channels: Vec<(str, i64)>,
+    pub tables: Option<Vec<str>>,
+    pub schema: Option<str>,
+    pub bytes: u64,
+    /// Records or rows the open entry holds.
+    pub counted: u64,
+    pub blobs: u64,
+}
+
+/// By hand for its channels, which are pairs.
+impl std.Json for Frag {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("meta", x.meta)
+        o.field("names", x.names)
+        o.field("members", x.members)
+        o.field("channels", js.twos(x.channels))
+        o.field("tables", x.tables)
+        o.field("schema", x.schema)
+        o.field("bytes", x.bytes)
+        o.field("counted", x.counted)
+        o.field("blobs", x.blobs)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Frag.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        Frag {
+            meta: f.value("meta")?,
+            names: f.need("names")?,
+            members: f.or("members", sorted.Map.new<str, Option<str>>())?,
+            channels: js.read_twos(f.need<std.json.Value>("channels")?)?,
+            tables: f.need("tables")?,
+            schema: f.need("schema")?,
+            bytes: f.need("bytes")?,
+            counted: f.need("counted")?,
+            blobs: f.need("blobs")?,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a fragment's facts")
+    }
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Comp {
+    pub id: str,
+    pub view: std.json.Value,
+    pub save: Option<fragment.core.export.SaveExported>,
+    /// The newest save set aside, beside it (`core::set_aside_path`). None
+    /// in a job stored before it was kept.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub set_aside: Option<fragment.core.export.SaveExported>,
+    pub skipped: Vec<fragment.core.export.Skipped>,
+}
+
+priv fn Job.new(person: str, now: i64) -> Job {
+    Job {
+        person: "$person",
+        made_at: now,
+        plan: .None,
+        at: At.Plan,
+        pending: [],
+        open: .None,
+        parts: 0,
+        written: 0,
+        entries: 0,
+        spooled: 0,
+        done: 0,
+        total: 1,
+        requests: 0,
+        attempt: 0,
+        wait_until: 0,
+        frag: .None,
+        comp: .None,
+        computer_waited_from: .None,
+    }
+}
+
+priv fn Job.plan(me: Job) -> view Plan from { me } {
+    match me.plan {
+        .Some(plan) => plan,
+        .None => base.broken("a build past its plan has one"),
+    }
+}
+
+priv fn Job.frag(me: Job) -> view Frag from { me } {
+    match me.frag {
+        .Some(frag) => frag,
+        .None => base.broken("a fragment's step has its facts"),
+    }
+}
+
+/// Changes the fragment's facts where they are (`frag(&mut self)`).
+priv fn Job.with_frag(mut me: Job, f: (mut Frag) -> ()) {
+    let frag = base.must(me.frag.take(), "a fragment's step has its facts")
+    f(mut frag)
+    me.frag = .Some(frag)
+}
+
+/// A row's job, if it holds one that reads.
+priv fn kept_job(r: Row) -> Option<Job> {
+    match r.job {
+        .Some(j) => (try fragment.cell.json_text<Job>(j)).ok(),
+        .None => .None,
+    }
+}
+
+/// Where the build goes after the fragment `i`, or the computer `c`.
+priv fn Job.after_fragment(me: Job, i: u64) -> At {
+    if i + 1 < me.plan().fragments.len() {
+        At.Fragment { i: i + 1, step: FragStep.Facts }
+    } else if !me.plan().computers.is_empty() {
+        At.Computer { i: 0, step: CompStep.Facts }
+    } else {
+        At.End
+    }
+}
+
+/// One slice's working state: the job, and what is held in memory.
+pub struct Run {
+    pub id: str,
+    pub key: str,
+    pub job: Job,
+    pub tail: fragment.core.export.Tail,
+    /// The open entry's bytes not put aside yet.
+    pub piece: Vec<u8>,
+    /// Parts this slice uploaded (number, etag).
+    pub new_parts: Vec<(u32, str)>,
+    /// The upload's id once made.
+    pub upload: Option<str>,
+    /// The fragment's files as this slice listed them (a shared handle:
+    /// Rust's `Rc`).
+    pub files: Option<(u64, worker.RefCell<Vec<std.json.Value>>)>,
+    /// The most of an open entry held before it is put aside
+    /// (`PIECE_BYTES`; smaller on a test fleet's lever, so a small export
+    /// puts its entries aside in many pieces, as a large one does).
+    pub piece_bytes: u64,
+    /// The most the archive holds (`ARCHIVE_MAX_BYTES`), and one
+    /// fragment's part of it (`FRAGMENT_MAX_BYTES`); smaller on a test
+    /// fleet's levers, so a small export meets them, or passes the limits
+    /// of before.
+    pub archive_max: u64,
+    pub fragment_max: u64,
+}
+
+/// How a slice ended.
+priv enum Sliced {
+    /// Its time (or its pace) is up: its place is kept, and the next slice goes on.
+    Paused,
+    /// The archive's last bytes are written.
+    Finished,
+}
+
+priv fn fragment.cell.principal.PrincipalCell.rows_of<T: shape.Serde>(me: fragment.cell.principal.PrincipalCell, q: str, move binds: Vec<worker.SqlStorageValue>) -> Vec<T> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cursor = me.sql().exec(q, binds) catch { e => fail e.cell() }
+    cursor.to_array<T>() catch { e => fail e.cell() }
+}
+
+priv fn fragment.cell.principal.PrincipalCell.run_sql(me: fragment.cell.principal.PrincipalCell, q: str, move binds: Vec<worker.SqlStorageValue>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.sql().exec(q, binds) catch { e => fail e.cell() }
+
+}
+
+/// `ExportNow`: the newest export, if any.
+pub fn fragment.cell.principal.PrincipalCell.export_now(me: fragment.cell.principal.PrincipalCell) -> fragment.proto.export.ExportStatus needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.proto.export.ExportStatus { export: me.newest()?.map({ move r => view(r)? }) }
+}
+
+priv fn fragment.cell.principal.PrincipalCell.newest(me: fragment.cell.principal.PrincipalCell) -> Option<Row> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    seq.first(me.rows_of<Row>("$ROW ORDER BY started_at DESC, id DESC LIMIT 1", [])?)
+}
+
+priv fn fragment.cell.principal.PrincipalCell.row(me: fragment.cell.principal.PrincipalCell, id: str) -> Option<Row> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    seq.first(me.rows_of<Row>("$ROW WHERE id = ?", [id.bound()])?)
+}
+
+/// A press of "Export everything": the one building (a replay), a
+/// refusal past the day's count (429), or a new one, which replaces
+/// the last (its archive is deleted).
+pub fn fragment.cell.principal.PrincipalCell.start_export(me: fragment.cell.principal.PrincipalCell, person: str) -> fragment.proto.export.ExportView needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert fragment.core.npub.is_identity(person) // the router names its person
+    let now = fragment.cell.js.now_ms()
+    let begun: Vec<fragment.core.export.Begun> = me.rows_of<Row>(ROW, [])?.map({ b => fragment.core.export.Begun { building: b.state == "building", id: b.id.clone(), started_at: b.started_at } })
+    let id = match fragment.core.export.start(begun, now) {
+        .Replay(id) => id,
+        .Refused { next_at } => {
+            fail fragment.cell.error.CellError.new(
+                fragment.proto.ErrorCode.RateLimited,
+                "you started ${fragment.core.export.limits.PER_DAY} exports in the last 24 hours, the most a day allows; the next may start at ${fragment.core.export.readable(next_at)}",
+            )
+        }
+        .New => {
+            let id = fragment.cell.js.random_hex(8)
+            let job = shape.text(Job.new(person, now))
+            // the one before ends: its archive is deleted on the alarm
+            me.run_sql("UPDATE exports SET state = 'expired' WHERE state = 'ready'", [])?
+            me.run_sql(
+                "INSERT INTO exports (id, person, state, started_at, job) VALUES (?, ?, 'building', ?, ?)",
+                [id.bound(), person.bound(), .Integer(now), job.bound()],
+            )?
+            worker.console_log("${shape.text(js.obj([("export", shape.of(id)), ("started", shape.of(person))]))}")
+            me.state.storage().set_alarm(worker.ScheduledTime.new(worker.Date.at(now))) catch { e => fail e.cell() }
+            id
+        }
+    }
+    let row = (me.row(id)? ?? fail fragment.cell.error.CellError.host("an export just started or found has its row"))
+    view(row)?
+}
+
+/// The archive, to its person (this list's), while it is ready; a
+/// download counts as a request, metered with its storage.
+pub fn fragment.cell.principal.PrincipalCell.download(me: fragment.cell.principal.PrincipalCell, pair1: fragment.cell.principal.calls.ExportDownload) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let fragment.cell.principal.calls.ExportDownload { id, head, range } = pair1
+    let row = me.row(id)?.filter({ r => r.state == "ready" && (r.expires_at is .Some(at) && at > fragment.cell.js.now_ms()) })
+    let .Some(row) = row else { fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no such export, or it is not ready") }
+    let key = archive_key(row.person, row.id)
+    let name = "fragment-export-${fragment.core.export.rfc3339(row.started_at)[..10]}.tar"
+    let h = worker.Headers.new()
+    h.set("content-type", "application/x-tar") catch { e => fail e.cell() }
+    h.set("content-disposition", "attachment; filename=\"$name\"") catch { e => fail e.cell() }
+    h.set("cache-control", "private, no-store") catch { e => fail e.cell() }
+    h.set("x-content-type-options", "nosniff") catch { e => fail e.cell() }
+    h.set("accept-ranges", "bytes") catch { e => fail e.cell() }
+    me.run_sql("UPDATE exports SET downloads = downloads + 1 WHERE id = ?", [id.bound()])?
+    if head {
+        h.set("content-length", "${(row.size ?? 0)}") catch { e => fail e.cell() }
+        return (worker.Response.empty() catch { e => fail e.cell() }).with_headers(h)
+    }
+    let b = (fragment.cell.js.blob_get(me.env, fragment.cell.js.BLOBS, key, range)? ?? fail fragment.cell.error.CellError.host("export $id's archive is missing"))
+    let status = match b.range {
+        .Some((offset, length)) => {
+            h.set("content-range", "bytes $offset-${offset + std.num.max(length, 1) - 1}/${b.size}") catch { e => fail e.cell() }
+            h.set("content-length", "$length") catch { e => fail e.cell() }
+            206
+        }
+        .None => {
+            h.set("content-length", "${b.size}") catch { e => fail e.cell() }
+            200
+        }
+    }
+    (worker.Response.from_body(worker.ResponseBody.Stream(b.body)) catch { e => fail e.cell() }).with_status(status).with_headers(h)
+}
+
+/// The test fleets' levers (`/api/test/export`): `pace {steps | null}`
+/// lets the person's build take at most `steps` more steps, then wait
+/// (a second at a time) until it is let go (`null`): a build stopped
+/// part way, as a crash or a restart finds one. `piece {steps: bytes |
+/// null}` holds an open entry `bytes` at a time before putting it aside
+/// (1 KiB to `PIECE_BYTES`; `null`, `PIECE_BYTES`), so a small export
+/// puts its entries aside in many pieces, as a large one does. `cap
+/// {steps: bytes | null}` makes the archive's limit `bytes` (`null`,
+/// `ARCHIVE_MAX_BYTES`), so a small export meets it. `scale {steps: k |
+/// null}` divides the archive's and a fragment's limits by `k`, so a
+/// small export stands for one as much larger (`null`, 1).
+pub fn fragment.cell.principal.PrincipalCell.export_lever(me: fragment.cell.principal.PrincipalCell, l: fragment.cell.principal.calls.ExportLever) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert me.test_hooks // a list's levers answer on fleets with them only
+    let name = match l.op {
+        "pace" => "pace",
+        "piece" => {
+            if l.steps is .Some(n) && !(n >= 1024 && n <= fragment.core.export.limits.PIECE_BYTES.to_u32()) {
+                fail fragment.cell.error.CellError.invalid("a piece is 1024 to ${fragment.core.export.limits.PIECE_BYTES} bytes")
+            }
+            "piece"
+        }
+        "cap" => "cap",
+        "scale" => "scale",
+        other => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no export lever $other: pace, piece, cap, or scale"),
+    }
+    match l.steps {
+        .Some(n) => me.run_sql("INSERT INTO export_levers (name, value) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET value = excluded.value", [name.bound(), .Integer(n.to_i64())])?,
+        .None => me.run_sql("DELETE FROM export_levers WHERE name = ?", [name.bound()])?,
+    }
+    js.obj([(name, shape.of(l.steps))])
+}
+
+/// A test lever's value, when it is set (never on a fleet without levers).
+priv fn fragment.cell.principal.PrincipalCell.lever(me: fragment.cell.principal.PrincipalCell, name: str) -> Option<u32> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !me.test_hooks {
+        return .None
+    }
+    let rows = me.rows_of<std.json.Value>("SELECT value FROM export_levers WHERE name = ?", [name.bound()])?
+    rows.get_view(0).and_then({ move p => js.at(p, "value").as_i64() }).map({ move v => std.num.clamp(v, 0, u32.MAX.to_i64()).to_u32() })
+}
+
+priv fn fragment.cell.principal.PrincipalCell.pace(me: fragment.cell.principal.PrincipalCell) -> Option<u32> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.lever("pace")?
+}
+
+priv fn fragment.cell.principal.PrincipalCell.set_pace(me: fragment.cell.principal.PrincipalCell, left: Option<u32>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match left {
+        .Some(n) => me.run_sql("UPDATE export_levers SET value = ? WHERE name = 'pace'", [.Integer(n.to_i64())])?,
+        .None => {},
+    }
+}
+
+/// A wipe of its person (wipe.rs, `lists`): every export ends, its
+/// upload aborted, and everything under the person's exports' prefix
+/// deleted, before the list empties (and again on each wipe call after,
+/// for anything a slice cut short wrote late).
+pub fn fragment.cell.principal.PrincipalCell.wipe_exports(me: fragment.cell.principal.PrincipalCell, ask: fragment.cell.principal.calls.WipeExports) -> fragment.cell.principal.calls.ExportsWiped needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.npub.is_identity(ask.person) {
+        fail fragment.cell.error.CellError.invalid("a wipe of exports names its person")
+    }
+    let rows: Vec<Row> = if me.wiped.get() { [] } else { me.rows_of(ROW, [])? }
+    for r in rows.filter({ r => r.person == ask.person }) {
+        if r.upload is .Some(upload) {
+            fragment.cell.js.upload_abort(me.env, fragment.cell.js.BLOBS, archive_key(r.person, r.id), upload)?
+        }
+    }
+    let (_, more) = fragment.cell.js.blob_delete_under(me.env, fragment.cell.js.BLOBS, "exports/${ask.person}/", 10)?
+    if !more && !me.wiped.get() {
+        me.run_sql("UPDATE exports SET state = 'expired', job = NULL, upload = NULL, gone_at = COALESCE(gone_at, ?), metered = 1", [.Integer(fragment.cell.js.now_ms())])?
+    }
+    fragment.cell.principal.calls.ExportsWiped { more }
+}
+
+/// The alarm: ready archives past their days expire, ended exports'
+/// objects go, their usage is metered, and the one building takes a
+/// slice; then the alarm is set for whichever is due next. A failure
+/// is logged and its part tried again at the next alarm.
+pub fn fragment.cell.principal.PrincipalCell.export_alarm(me: fragment.cell.principal.PrincipalCell) needs { worker.Host } {
+    if me.wiped.get() {
+        return
+    }
+    let now = fragment.cell.js.now_ms()
+    if (try me.run_sql("UPDATE exports SET state = 'expired' WHERE state = 'ready' AND expires_at <= ?", [.Integer(now)])) is .Err(e) {
+        worker.console_error(shape.text(js.obj([("export", js.text("expire")), ("error", shape.of(e.code))])))
+    }
+    if (try me.clean(now)) is .Err(e) {
+        worker.console_error(shape.text(js.obj([("export", js.text("clean")), ("error", shape.of(e.code))])))
+    }
+    match (try me.newest()) {
+        .Ok(.Some(r)) if r.state == "building" => {
+            if (try me.slice(r)) is .Err(e) {
+                worker.console_error(shape.text(js.obj([("export", shape.of(r.id)), ("slice", js.text("failed to keep its place")), ("error", shape.of(e.code))])))
+            }
+        }
+        .Ok(_) => {}
+        .Err(e) => worker.console_error(shape.text(js.obj([("export", js.text("read")), ("error", shape.of(e.code))]))),
+    }
+    if (try me.arm_export()) is .Err(e) {
+        worker.console_error(shape.text(js.obj([("export", js.text("alarm")), ("error", shape.of(e.code))])))
+    }
+}
+
+/// Sets the alarm for what is due next, read from the rows as they are
+/// now, with nothing awaited between the reading and the setting (so a
+/// press that came during the slice is not set aside): the build's next
+/// slice (at once; its retry's wait; a second while a test paces it), a
+/// ready archive's expiry, or another try at an ended one's cleanup.
+priv fn fragment.cell.principal.PrincipalCell.arm_export(me: fragment.cell.principal.PrincipalCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let due: Vec<i64> = []
+    for r in me.rows_of<Row>(ROW, [])? {
+        match r.state {
+            "building" => {
+                let wait = kept_job(r).map_or(0, { move j => j.wait_until })
+                let paced = me.pace()? == .Some(0)
+                due.push(std.num.max(wait, if paced { now + 1000 } else { now }))
+            }
+            "ready" => due.push((r.expires_at ?? now)),
+            _ if r.gone_at.is_none() => due.push(now + 30_000),
+            _ => {}
+        }
+    }
+    let unmetered: Vec<std.json.Value> = me.rows_of("SELECT id FROM exports WHERE gone_at IS NOT NULL AND metered = 0", [])?
+    if !unmetered.is_empty() {
+        due.push(now + 30_000)
+    }
+    match seq.least(due) {
+        .Some(at) => me.state.storage().set_alarm(worker.ScheduledTime.new(worker.Date.at(std.num.max(at, now)))) catch { e => fail e.cell() },
+        .None => me.state.storage().delete_alarm() catch { e => fail e.cell() },
+    }
+
+}
+
+/// Ended exports (failed, or expired) lose their objects (ten pages of
+/// them an alarm), then are metered; rows past the newest `KEPT_ROWS`
+/// that are done go. What is left is tried at the next alarm.
+priv fn fragment.cell.principal.PrincipalCell.clean(me: fragment.cell.principal.PrincipalCell, now: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let ended: Vec<Row> = me.rows_of("$ROW WHERE state IN ('failed', 'expired') AND (gone_at IS NULL OR metered = 0)", [])?
+    for r in ended {
+        if r.gone_at.is_none() {
+            if r.upload is .Some(upload) {
+                fragment.cell.js.upload_abort(me.env, fragment.cell.js.BLOBS, archive_key(r.person, r.id), upload)?
+            }
+            let (_, more) = fragment.cell.js.blob_delete_under(me.env, fragment.cell.js.BLOBS, prefix(r.person, r.id), 10)?
+            if more {
+                continue
+            }
+            me.run_sql("UPDATE exports SET gone_at = ?, upload = NULL WHERE id = ?", [.Integer(now), r.id.bound()])?
+        }
+        if me.meter(r, (r.gone_at ?? now)) {
+            me.run_sql("UPDATE exports SET metered = 1 WHERE id = ?", [r.id.bound()])?
+        }
+    }
+    me.run_sql(
+        "DELETE FROM exports WHERE gone_at IS NOT NULL AND metered = 1 AND id NOT IN (SELECT id FROM exports ORDER BY started_at DESC LIMIT ?)",
+        [.Integer(fragment.core.export.limits.KEPT_ROWS.to_i64())],
+    )?
+}
+
+/// `size` bytes kept for `ms`, in byte-hours, rounded up: Rust's
+/// `(size as u128 * ms as u128).div_ceil(3_600_000)`, the hours of whole
+/// 3.6 MB apart so that no product passes 64 bits.
+priv fn byte_hours_of(size: u64, ms: u64) -> u64 {
+    let (whole, rest) = (size / 3_600_000, size % 3_600_000)
+    whole * ms + (rest * ms + 3_599_999) / 3_600_000
+}
+
+/// Its usage, once, to its person's ledger (decision 24): its archive's
+/// storage while it was kept (byte-hours) and its requests (its R2
+/// operations and its downloads). Answers whether the ledger took it
+/// (a guest's refuses it: billed nothing).
+priv fn fragment.cell.principal.PrincipalCell.meter(me: fragment.cell.principal.PrincipalCell, r: Row, gone_at: i64) -> bool needs { worker.Host } {
+    let hours_ms = r.ready_at.map_or(0, { move ready => std.num.max((gone_at - ready), 0) })
+    let byte_hours = byte_hours_of(std.num.max((r.size ?? 0), 0).to_u64(), hours_ms.to_u64())
+    let rows: Vec<fragment.core.ledger.MeterRow> = [fragment.core.ledger.MeterRow {
+        reference: "export:${r.id}:requests",
+        usage: fragment.core.price.usage.Usage.Requests { count: std.num.max((r.requests + r.downloads), 1).to_u64() },
+        fragment: .None,
+        agent: .None,
+        computer: .None,
+        at_ms: gone_at,
+    }]
+    if byte_hours > 0 {
+        rows.push(fragment.core.ledger.MeterRow { reference: "export:${r.id}:storage", usage: fragment.core.price.usage.Usage.Storage { class: fragment.core.price.usage.StorageClass.R2, byte_hours }, fragment: .None, agent: .None, computer: .None, at_ms: gone_at })
+    }
+    let meter = fragment.core.ledger.Meter { batch: "export:${r.id}", rows }
+    match (try fragment.cell.ledger.ask<fragment.core.ledger.Metered, fragment.core.ledger.Meter>(me.env, r.person, meter)) {
+        .Ok(m) => {
+            for refused in m.refused {
+                worker.console_error(shape.text(js.obj([("export", shape.of(r.id)), ("meter", js.text("refused")), ("why", shape.of(refused.why))])))
+            }
+            true
+        }
+        .Err(e) if e.refused.is_some() => {
+            worker.console_log(shape.text(js.obj([("export", shape.of(r.id)), ("meter", js.text("refused")), ("error", shape.of(e.code))])))
+            true
+        }
+        .Err(e) => {
+            worker.console_error(shape.text(js.obj([("export", shape.of(r.id)), ("meter", js.text("failed")), ("error", shape.of(e.code))])))
+            false
+        }
+    }
+}
+
+/// One slice of the export building: from its place, until its time is
+/// up, then its place kept (`arm_export` sets when the next is due).
+priv fn fragment.cell.principal.PrincipalCell.slice(me: fragment.cell.principal.PrincipalCell, r: Row) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let job: Job = fragment.cell.json_text<Job>((r.job ?? "null")) catch { e => fail fragment.cell.error.CellError.host("export ${r.id}'s job: $e") }
+    if job.wait_until > now || me.pace()? == .Some(0) {
+        return
+    }
+    if now - r.started_at > fragment.core.export.limits.BUILD_MAX_MS {
+        return me.end_failed(r, fragment.proto.export.ExportError { code: fragment.proto.export.ExportFailure.TimedOut, message: "it did not finish within ${fragment.core.export.limits.BUILD_MAX_MS / 3_600_000} hours" })?
+    }
+    // a finish cut short after its upload completed: the archive is there
+    let there = fragment.cell.js.blob_head(me.env, archive_key(r.person, r.id))?
+    if r.upload is .Some(_) && there is .Some(size) {
+        worker.console_log(shape.text(js.obj([("export", shape.of(r.id)), ("finished", js.text("before")), ("size", shape.of(size))])))
+        return me.ready(r, job, size)?
+    }
+    let kept: Vec<u8> = []
+    let tail = me.sql().exec("SELECT bytes FROM export_tail WHERE export = ? ORDER BY n", [r.id.bound()]) catch { e => fail e.cell() }
+    let rows = tail.raw() catch { e => fail e.cell() }
+    for row in rows {
+        match row.get_view(0) {
+            .Some(.Blob(b)) => kept.append_copy(b),
+            _ => fail fragment.cell.error.CellError.host("export ${r.id}'s tail holds ${held_said(row)}"),
+        }
+    }
+    let piece_bytes = me.lever("piece")?.map_or(fragment.core.export.limits.PIECE_BYTES, { move n => n.to_u64() })
+    let scale = me.lever("scale")?.map_or(1u64, { move k => std.num.max(k, 1).to_u64() })
+    let archive_max = me.lever("cap")?.map_or(fragment.core.export.limits.ARCHIVE_MAX_BYTES / scale, { move n => n.to_u64() })
+    let fragment_max = fragment.core.export.limits.FRAGMENT_MAX_BYTES / scale
+    let run = Run { id: r.id.clone(), key: archive_key(r.person, r.id), tail: fragment.core.export.Tail.new(fragment.core.export.limits.PART_BYTES, kept), job, piece: [], new_parts: [], upload: r.upload.clone(), files: .None, piece_bytes, archive_max, fragment_max }
+    let pace = me.pace()?
+    let sliced: Result<Sliced, Stop> = try me.steps(mut run, now + fragment.core.export.limits.SLICE_MS, mut pace)
+    let outcome: Result<(), Stop> = match sliced {
+        .Ok(.Finished) => try me.finish(r, mut run),
+        .Ok(.Paused) => try me.keep_place(mut run),
+        .Err(stop) => .Err(stop.clone()),
+    }
+    me.set_pace(pace)?
+    match outcome {
+        .Ok(()) => {},
+        .Err(.Fail(e)) => me.end_failed(r, e)?,
+        .Err(.Retry(why)) => {
+            // the slice is lost: its place is the last one kept
+            let kept: Job = fragment.cell.json_text<Job>((r.job ?? "null")) catch { e => fail fragment.cell.error.CellError.host("$e") }
+            kept.attempt += 1
+            worker.console_error(shape.text(js.obj([("export", shape.of(r.id)), ("retry", shape.of(kept.attempt))])))
+            if kept.attempt >= fragment.core.export.limits.ATTEMPTS_MAX {
+                return me.end_failed(r, fragment.proto.export.ExportError { code: fragment.proto.export.ExportFailure.Unavailable, message: "a part kept failing (${kept.attempt} tries): $why" })?
+            }
+            kept.wait_until = fragment.cell.js.now_ms() + fragment.core.export.retry_ms(kept.attempt)
+            let text = shape.text(kept)
+            me.run_sql("UPDATE exports SET job = ? WHERE id = ?", [text.bound(), r.id.bound()])?
+        }
+    }
+}
+
+/// What a row of the tail holds that is no bytes, as `{:?}` says it.
+priv fn held_said(row: Vec<worker.SqlStorageValue>) -> str {
+    match row.get_view(0) {
+        .None => "None",
+        .Some(.Null) => "Some(Null)",
+        .Some(.Boolean(b)) => "Some(Boolean($b))",
+        .Some(.Integer(n)) => "Some(Integer($n))",
+        .Some(.Float(f)) => "Some(Float($f))",
+        .Some(.String(t)) => "Some(String(${base.quoted(t)}))",
+        .Some(.Blob(b)) => "Some(Blob(${b.len()} bytes))",
+    }
+}
+
+/// The export stopped, saying why: nothing of it is kept (the alarm
+/// aborts its upload and deletes what it put aside).
+priv fn fragment.cell.principal.PrincipalCell.end_failed(me: fragment.cell.principal.PrincipalCell, r: Row, e: fragment.proto.export.ExportError) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    worker.console_log("${shape.text(js.obj([("export", shape.of(r.id)), ("failed", shape.of(e.code))]))}")
+    let error = shape.text(e)
+    let requests = kept_job(r).map_or(0, { move j => j.requests })
+    me.run_sql("UPDATE exports SET state = 'failed', error = ?, job = NULL, requests = ? WHERE id = ?", [error.bound(), .Integer(requests.to_i64()), r.id.bound()])?
+    me.run_sql("DELETE FROM export_tail WHERE export = ?", [r.id.bound()])?
+    me.run_sql("DELETE FROM export_parts WHERE export = ?", [r.id.bound()])?
+    me.run_sql("DELETE FROM export_blobs WHERE export = ?", [r.id.bound()])?
+}
+
+/// Keeps the slice's place: the open entry's bytes put aside, then, in
+/// one transaction, the job, the tail, and the parts uploaded.
+priv fn fragment.cell.principal.PrincipalCell.keep_place(me: fragment.cell.principal.PrincipalCell, mut run: Run) needs { worker.Host } fails { Stop } {
+    // a wipe emptied the list under the slice: it writes nothing back
+    if me.wiped.get() {
+        fail r#fail(fragment.proto.export.ExportFailure.Unavailable, "its person was wiped")
+    }
+    if run.job.open.is_some() {
+        me.spool(mut run)?
+    }
+    let id = run.id.clone()
+    let job = shape.text(run.job)
+    let tail = run.tail.bytes().to_vec()
+    let parts = std.mem.take(mut run.new_parts)
+    let (sql, written, requests) = (me.sql(), run.job.written, run.job.requests)
+    // the blobs of the fragments done: kept with the place, so a slice
+    // lost after a fragment's end finds them again
+    let current = match run.job.at {
+        .Fragment { i, .. } => (run.job.plan().fragments.get_view(i).map({ move f => f.name.clone() }) ?? ""),
+        _ => "",
+    }
+    fragment.cell.js.transaction_sync(me.raw, { => try place_kept(sql, id, job, tail, parts, written, requests, current) }) catch { e => fail Stop.from_cell_error(e) }
+}
+
+/// `keep_place`'s, in its transaction.
+priv fn place_kept(sql: worker.SqlStorage, id: str, job: str, tail: [u8], parts: [(u32, str)], written: u64, requests: u64, current: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = sql.exec("UPDATE exports SET job = ?, size = ?, requests = ? WHERE id = ?", [job.bound(), .Integer(written.to_i64()), .Integer(requests.to_i64()), id.bound()]) catch { e => fail e.cell() }
+    let _ = sql.exec("DELETE FROM export_blobs WHERE export = ? AND fragment <> ?", [id.bound(), current.bound()]) catch { e => fail e.cell() }
+    let _ = sql.exec("DELETE FROM export_tail WHERE export = ?", [id.bound()]) catch { e => fail e.cell() }
+    let n = 0i64
+    for chunk in seq.chunks(tail, 1024 * 1024) {
+        let _ = sql.exec("INSERT INTO export_tail (export, n, bytes) VALUES (?, ?, ?)", [id.bound(), .Integer(n), .Blob(chunk.clone())]) catch { e => fail e.cell() }
+        n += 1
+    }
+    for (n, etag) in parts {
+        let _ = sql.exec("INSERT INTO export_parts (export, part, etag) VALUES (?, ?, ?) ON CONFLICT (export, part) DO UPDATE SET etag = excluded.etag", [id.bound(), .Integer(n.to_i64()), etag.bound()]) catch { e => fail e.cell() }
+    }
+}
+
+/// The archive is whole: its last part, the upload completed (or found
+/// completed, a finish cut short before), the export ready, what it put
+/// aside deleted, and its person mailed a link to Settings.
+priv fn fragment.cell.principal.PrincipalCell.finish(me: fragment.cell.principal.PrincipalCell, r: Row, mut run: Run) needs { worker.Host } fails { Stop } {
+    if me.wiped.get() {
+        fail r#fail(fragment.proto.export.ExportFailure.Unavailable, "its person was wiped")
+    }
+    let last = std.mem.take(mut run.tail).into_bytes()
+    if !last.is_empty() || run.job.parts == 0 {
+        me.upload_part(mut run, move last)?
+    }
+    let kept = me.rows_of<std.json.Value>("SELECT part, etag FROM export_parts WHERE export = ?", [run.id.bound()]) catch { e => fail Stop.from_cell_error(e) }
+    let named: sorted.Map<u32, str> = sorted.Map.new()
+    for p in kept {
+        if js.at(p, "part").as_u64() is .Some(n) && js.at(p, "etag").as_str() is .Some(etag) {
+            let _ = named.insert(n.to_u32(), etag)
+        }
+    }
+    for (n, etag) in run.new_parts {
+        let _ = named.insert(n, etag.clone())
+    }
+    let parts: Vec<(u16, str)> = []
+    for (n, etag) in named.pairs() {
+        if n <= run.job.parts {
+            parts.push((n.to_u16(), etag.clone()))
+        }
+    }
+    if parts.len().to_u32() != run.job.parts {
+        fail r#fail(fragment.proto.export.ExportFailure.Unavailable, "${parts.len()} of its ${run.job.parts} parts are named")
+    }
+    let upload = (run.upload.clone() ?? fail Stop.Retry("the archive's upload has no id"))
+    let size = match (try fragment.cell.js.upload_complete(me.env, fragment.cell.js.BLOBS, run.key, upload, parts)) {
+        .Ok(size) => size,
+        // completed by a finish cut short: the archive is there
+        .Err(e) => match fragment.cell.js.blob_head(me.env, run.key) catch { e => fail Stop.from_cell_error(e) } {
+            .Some(size) => size,
+            .None => fail Stop.Retry(e.message().clone()),
+        },
+    }
+    if size != run.job.written {
+        fail r#fail(fragment.proto.export.ExportFailure.Unavailable, "the archive stored is $size bytes, not the ${run.job.written} written")
+    }
+    worker.console_log(shape.text(js.obj([("export", shape.of(run.id)), ("entries", shape.of(run.job.entries)), ("parts", shape.of(run.job.parts))])))
+    me.ready(r, run.job, size) catch { e => fail Stop.from_cell_error(e) }
+}
+
+/// The export is ready: kept for `KEPT_MS`, what it put aside deleted,
+/// and its person mailed a link to Settings (never to the archive).
+priv fn fragment.cell.principal.PrincipalCell.ready(me: fragment.cell.principal.PrincipalCell, r: Row, job: Job, size: u64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let expires = now + fragment.core.export.limits.KEPT_MS
+    let requests = job.requests + 1
+    let id = r.id.clone()
+    let sql = me.sql()
+    fragment.cell.js.transaction_sync(me.raw, { => try made_ready(sql, id, now, expires, size, requests) })?
+    worker.console_log(shape.text(js.obj([("export", shape.of(r.id)), ("ready", shape.of(size))])))
+    if (try fragment.cell.js.blob_delete_under(me.env, fragment.cell.js.BLOBS, "${prefix(r.person, r.id)}spool/", 10)) is .Err(e) {
+        worker.console_error(shape.text(js.obj([("export", shape.of(r.id)), ("spool", js.text("left, for its expiry")), ("error", shape.of(e.code))])))
+    }
+    if job.plan is .Some(plan) && plan.email is .Some(to) {
+        let cfg = fragment.cell.config.Config.from_env(me.env)
+        let mail = fragment.core.mail.Mail {
+            to: to.clone(),
+            subject: "Your ${fragment.core.mail.PRODUCT} export is ready",
+            text: "Your export of everything that is yours is ready: ${bytes_text(size)} in one file.\n\nDownload it from Settings, under Your data:\n${cfg.platform()}/settings\n\nIt is kept until ${fragment.core.export.readable(expires)}, then deleted.\n",
+        }
+        if (try fragment.cell.mail.send(me.env, cfg.mailing(), mail)) is .Err(e) {
+            worker.console_error(shape.text(js.obj([("export", shape.of(r.id)), ("mail", js.text("not sent")), ("error", shape.of(e.code))])))
+        }
+    }
+
+}
+
+/// `ready`'s, in its transaction.
+priv fn made_ready(sql: worker.SqlStorage, id: str, now: i64, expires: i64, size: u64, requests: u64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = sql.exec(
+        "UPDATE exports SET state = 'ready', ready_at = ?, expires_at = ?, size = ?, job = NULL, upload = NULL, requests = ? WHERE id = ?",
+        [.Integer(now), .Integer(expires), .Integer(size.to_i64()), .Integer(requests.to_i64()), id.bound()],
+    ) catch { e => fail e.cell() }
+    for table in ["export_tail", "export_parts", "export_blobs"] {
+        let _ = sql.exec("DELETE FROM $table WHERE export = ?", [id.bound()]) catch { e => fail e.cell() }
+    }
+}
+
+/// The build's steps, from its place, until its time (or its pace) is up.
+priv fn fragment.cell.principal.PrincipalCell.steps(me: fragment.cell.principal.PrincipalCell, mut run: Run, deadline: i64, mut pace: Option<u32>) -> Sliced needs { worker.Host } fails { Stop } {
+    // bounded: each step does a bounded piece of work, and the slice's time ends it
+    loop {
+        if fragment.cell.js.now_ms() > deadline || pace == .Some(0) {
+            return Sliced.Paused
+        }
+        if pace is .Some(p) {
+            pace = .Some(p - 1)
+        }
+        if !run.job.pending.is_empty() {
+            me.copy_piece(mut run)?
+            continue
+        }
+        let at = run.job.at.clone()
+        match at {
+            .Plan => me.plan(mut run)?,
+            .Owners { next } => me.owners(mut run, next, deadline)?,
+            .Readme => {
+                let readme = fragment.cell.assets.read(me.env, fragment.templates.EXPORT_README) catch { e => fail Stop.from_cell_error(e) }
+                me.entry(mut run, fragment.core.export.readme_path(), readme, false)?
+                run.job.at = At.Manifest
+            }
+            .Manifest => {
+                let m = me.manifest(run.job, run.id)
+                me.entry(mut run, fragment.core.export.manifest_path(), fragment.core.export.json_file(m), false)?
+                run.job.done += 1
+                run.job.at = match (run.job.plan().fragments.is_empty(), run.job.plan().computers.is_empty()) {
+                    (false, _) => At.Fragment { i: 0, step: FragStep.Facts },
+                    (true, false) => At.Computer { i: 0, step: CompStep.Facts },
+                    (true, true) => At.End,
+                }
+            }
+            .Fragment { i, step } => me.fragment_step(mut run, i, step, deadline)?,
+            .Computer { i, step } => {
+                me.computer_step(mut run, i, step)?
+                // its computer's save is on its way: the next slice looks again
+                if run.job.wait_until > fragment.cell.js.now_ms() {
+                    return Sliced.Paused
+                }
+            }
+            .End => {
+                me.put(mut run, fragment.core.export.END, false)?
+                run.job.at = At.Complete
+            }
+            .Complete => return Sliced.Finished,
+        }
+    }
+}
+
+// ---- writing the archive ----
+
+/// Bytes onto the archive: whole parts upload as they fill. Past the
+/// archive's limit, or the fragment's (`fragment`), it fails.
+priv fn fragment.cell.principal.PrincipalCell.put(me: fragment.cell.principal.PrincipalCell, mut run: Run, bytes: [u8], frag: bool) needs { worker.Host } fails { Stop } {
+    let n = bytes.len()
+    if run.job.written + n > run.archive_max {
+        fail r#fail(fragment.proto.export.ExportFailure.TooLarge, "the archive would pass ${bytes_text(run.archive_max)}, the most an export holds")
+    }
+    if frag {
+        run.job.with_frag({ mut f => f.bytes += n })
+        if run.job.frag().bytes > run.fragment_max {
+            let name = js.at(run.job.frag().meta, "name").as_str() ?? ""
+            fail r#fail(fragment.proto.export.ExportFailure.TooLarge, "$name would pass ${bytes_text(run.fragment_max)}, the most one fragment's part of an export holds")
+        }
+    }
+    run.job.written += n
+    for part in move run.tail.push(bytes) {
+        me.upload_part(mut run, move part)?
+    }
+}
+
+/// The next part. The upload is made at the first, its id kept at once
+/// (so a slice cut short leaves none no one can abort).
+priv fn fragment.cell.principal.PrincipalCell.upload_part(me: fragment.cell.principal.PrincipalCell, mut run: Run, move part: Vec<u8>) needs { worker.Host } fails { Stop } {
+    let upload = match run.upload {
+        .Some(u) => u.clone(),
+        .None => {
+            let u = fragment.cell.js.upload_start(me.env, fragment.cell.js.BLOBS, run.key, "application/x-tar") catch { e => fail Stop.from_cell_error(e) }
+            me.run_sql("UPDATE exports SET upload = ? WHERE id = ?", [u.bound(), run.id.bound()]) catch { e => fail Stop.from_cell_error(e) }
+            run.upload = .Some(u.clone())
+            u
+        }
+    }
+    run.job.parts += 1
+    if run.job.parts.to_u64() > fragment.core.export.limits.R2_PARTS_MAX {
+        fail r#fail(fragment.proto.export.ExportFailure.TooLarge, "the archive would pass R2's ${fragment.core.export.limits.R2_PARTS_MAX} parts")
+    }
+    let etag = fragment.cell.js.upload_part(me.env, fragment.cell.js.BLOBS, run.key, upload, run.job.parts.to_u16(), worker.Data.Bytes(part)) catch { e => fail Stop.from_cell_error(e) }
+    run.new_parts.push((run.job.parts, etag))
+    run.job.requests += 1
+}
+
+priv fn fragment.cell.principal.PrincipalCell.header(me: fragment.cell.principal.PrincipalCell, mut run: Run, path: str, size: u64, frag: bool) needs { worker.Host } fails { Stop } {
+    run.job.entries += 1
+    if run.job.entries > fragment.core.export.limits.ENTRIES_MAX {
+        fail r#fail(fragment.proto.export.ExportFailure.TooMany, "the archive would pass ${fragment.core.export.limits.ENTRIES_MAX} entries")
+    }
+    let h = fragment.core.export.header(path, size, (run.job.made_at / 1000).to_u64())
+    me.put(mut run, h, frag)?
+}
+
+/// An entry whose bytes are at hand.
+priv fn fragment.cell.principal.PrincipalCell.entry(me: fragment.cell.principal.PrincipalCell, mut run: Run, path: str, bytes: [u8], frag: bool) needs { worker.Host } fails { Stop } {
+    me.header(mut run, path, bytes.len(), frag)?
+    me.put(mut run, bytes, frag)?
+    me.put(mut run, Vec.zeroed_u8(fragment.core.export.padding(bytes.len())), frag)?
+}
+
+/// An entry of a stored source: its header now, its bytes copied next.
+priv fn fragment.cell.principal.PrincipalCell.stored(me: fragment.cell.principal.PrincipalCell, mut run: Run, path: str, move from: Source, size: u64, frag: bool) needs { worker.Host } fails { Stop } {
+    me.header(mut run, path, size, frag)?
+    match size {
+        0 => {}
+        _ => run.job.pending.push(Copy { from, size, done: 0, pad: fragment.core.export.padding(size).to_u32(), fragment: frag }),
+    }
+}
+
+/// Opens an entry whose size is known only at its end.
+priv fn fragment.cell.principal.PrincipalCell.open(me: fragment.cell.principal.PrincipalCell, mut run: Run, move path: str, frag: bool) {
+    assert run.job.open.is_none() && run.piece.is_empty() // one entry is open at a time
+    run.job.open = .Some(Open { path, pieces: [], fragment: frag })
+}
+
+/// Bytes of the open entry: held to a piece, then put aside.
+priv fn fragment.cell.principal.PrincipalCell.more(me: fragment.cell.principal.PrincipalCell, mut run: Run, bytes: [u8]) needs { worker.Host } fails { Stop } {
+    run.piece.append_copy(bytes.to_vec())
+    let (of_fragment, aside) = match run.job.open {
+        .Some(open) => (open.fragment, open.pieces.fold(0u64, { sum, piece => sum + piece.1 })),
+        .None => base.broken<(bool, u64)>("bytes go to an open entry"),
+    }
+    let held = aside + run.piece.len()
+    if run.job.written + held > run.archive_max {
+        fail r#fail(fragment.proto.export.ExportFailure.TooLarge, "the archive would pass ${bytes_text(run.archive_max)}, the most an export holds")
+    }
+    if of_fragment && (run.job.frag is .Some(f) && f.bytes + held > run.fragment_max) {
+        let name = js.at(run.job.frag().meta, "name").as_str() ?? ""
+        fail r#fail(fragment.proto.export.ExportFailure.TooLarge, "$name would pass ${bytes_text(run.fragment_max)}, the most one fragment's part of an export holds")
+    }
+    if run.piece.len() >= run.piece_bytes {
+        me.spool(mut run)?
+    }
+}
+
+/// Puts the open entry's piece aside in R2.
+priv fn fragment.cell.principal.PrincipalCell.spool(me: fragment.cell.principal.PrincipalCell, mut run: Run) needs { worker.Host } fails { Stop } {
+    if run.piece.is_empty() {
+        return
+    }
+    let n = run.job.spooled
+    let piece = std.mem.take(mut run.piece)
+    let size = piece.len()
+    fragment.cell.js.blob_put_bytes(me.env, fragment.cell.js.BLOBS, spool_key(run.job.person, run.id, n), piece) catch { e => fail Stop.from_cell_error(e) }
+    run.job.spooled += 1
+    run.job.requests += 1
+    assert run.job.open.is_some() // a piece is an open entry's
+    base.edit(mut run.job.open, { mut open => open.pieces.push((n, size)) })
+}
+
+/// Closes the open entry: written at once when it is one piece, else
+/// its header now and its pieces copied in next.
+priv fn fragment.cell.principal.PrincipalCell.close(me: fragment.cell.principal.PrincipalCell, mut run: Run) -> u64 needs { worker.Host } fails { Stop } {
+    if (run.job.open is .Some(o) && o.pieces.is_empty()) {
+        let open = base.must(run.job.open.take(), "an open entry")
+        let piece = std.mem.take(mut run.piece)
+        me.entry(mut run, open.path, piece, open.fragment)?
+        return piece.len()
+    }
+    me.spool(mut run)?
+    let open = base.must(run.job.open.take(), "an open entry")
+    let total = open.pieces.fold(0u64, { sum, piece => sum + piece.1 })
+    me.header(mut run, open.path, total, open.fragment)?
+    let last = open.pieces.len() - 1
+    for i in 0..open.pieces.len() {
+        let (n, size) = open.pieces[i]
+        let pad = if i == last { fragment.core.export.padding(total).to_u32() } else { 0 }
+        run.job.pending.push(Copy { from: Source.Spool { n }, size, done: 0, pad, fragment: open.fragment })
+    }
+    total
+}
+
+/// One piece of the first source to copy in.
+priv fn fragment.cell.principal.PrincipalCell.copy_piece(me: fragment.cell.principal.PrincipalCell, mut run: Run) needs { worker.Host } fails { Stop } {
+    assert !run.job.pending.is_empty() // a copy pending
+    let c = run.job.pending[0].clone()
+    let length = std.num.min((c.size - c.done), fragment.core.export.limits.PIECE_BYTES)
+    assert length > 0 // a copy pending has bytes left
+    let bytes = match c.from {
+        .Spool { n } => {
+            run.job.requests += 1
+            (fragment.cell.js.blob_range(me.env, spool_key(run.job.person, run.id, n), c.done, length) catch { e => fail Stop.from_cell_error(e) } ?? fail Stop.Retry("piece $n put aside is missing"))
+        }
+        .Blob { fragment: name, sha } => {
+            let range = "bytes=${c.done}-${c.done + length - 1}"
+            let resp = me.as_person(run.job.person, name, worker.Method.Get, "blobs/$sha", "", .Some(range.clone())) catch { e => fail Stop.from_cell_error(e) }
+            let ranged = resp.headers().get("content-range") catch { e => fail Stop.from_oops(e) }
+            let whole = ranged.and_then({ move r => nums.read_u64(seq.last(r.split("/")) ?? "") })
+            match resp.status_code() {
+                206 if whole == .Some(c.size) => resp.bytes() catch { e => fail Stop.from_oops(e) },
+                200 if c.done == 0 && length == c.size => resp.bytes() catch { e => fail Stop.from_oops(e) },
+                404 => fail r#fail(fragment.proto.export.ExportFailure.SourceChanged, "$name's blob $sha went away as it was copied"),
+                s if s >= 500 || s == 429 => fail Stop.Retry("$name's blob $sha answered $s"),
+                s => fail r#fail(fragment.proto.export.ExportFailure.SourceChanged, "$name's blob $sha answered $s for its bytes $range"),
+            }
+        }
+        .Save { computer, record } => {
+            let read = fragment.cell.computer.calls.ExportRead { owner: run.job.person.clone(), record: record.clone(), offset: c.done, length }
+            let resp = fragment.cell.computer.pass<worker.Response, fragment.cell.computer.calls.ExportRead>(me.env, computer, read) catch { e => fail Stop.from_cell_error(e) }
+            match resp.status_code() {
+                200 => resp.bytes() catch { e => fail Stop.from_oops(e) },
+                404 => fail r#fail(fragment.proto.export.ExportFailure.SourceChanged, "its computer's save went away as it was copied (${resp.text() ?? ""}): export again"),
+                s => fail Stop.Retry("its computer's save answered $s"),
+            }
+        }
+    }
+    if bytes.len() != length {
+        fail Stop.Retry("a read of $length bytes answered ${bytes.len()}")
+    }
+    me.put(mut run, bytes, c.fragment)?
+    run.job.pending[0].done += length
+    if run.job.pending[0].done == run.job.pending[0].size {
+        let pad = run.job.pending[0].pad.to_u64()
+        let _ = run.job.pending.try_remove(0)
+        me.put(mut run, Vec.zeroed_u8(pad), c.fragment)?
+    }
+}
+
+// ---- reading as the person ----
+
+/// A fragment's route (`/api/f/{name}/{path}{query}`), asked as the
+/// person, as the router hands a request they signed: the fragment
+/// decides what they may read.
+priv fn fragment.cell.principal.PrincipalCell.as_person(me: fragment.cell.principal.PrincipalCell, person: str, name: str, method: worker.Method, path: str, query: str, range: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cfg = fragment.cell.config.Config.from_env(me.env)
+    let identity = fragment.proto.Identity { id: "$person", kind: fragment.proto.IdentityKind.Person, owner: .None, held: .None }
+    let (inner, url) = match (try path.strip_prefix("serve/")).ok() {
+        // a site route, on the fragment's own origin
+        .Some(site) => {
+            let platform = base.url(cfg.platform()) catch { e => fail fragment.cell.error.CellError.host("$e") }
+            ("/serve/$site", "${cfg.canonical(platform, name)}$site$query")
+        }
+        .None => ("/api/$path", "${cfg.platform()}/api/f/$name/$path$query"),
+    }
+    let url = base.url(url) catch { e => fail fragment.cell.error.CellError.host("$url: $e") }
+    let routed = fragment.cell.routed.Routed { name: "$name", url, signed: .Some(fragment.cell.routed.Signed.new(identity, .None)), credential: .None }
+    routed.ask(me.env, method, inner, .None, range)?
+}
+
+/// A fragment's route as the person: its answer's bytes, or its refusal
+/// (a 4xx: the step decides); a failure that may pass is the slice's.
+/// (Untyped, so the cell's Wasm holds one reader, not one a type.)
+priv fn fragment.cell.principal.PrincipalCell.read_bytes(me: fragment.cell.principal.PrincipalCell, person: str, name: str, path: str, query: str) -> Result<Vec<u8>, fragment.cell.error.CellError> needs { worker.Host } fails { Stop } {
+    let resp = me.as_person(person, name, worker.Method.Get, path, query, .None) catch { e => fail Stop.from_cell_error(e) }
+    let status = resp.status_code()
+    let bytes = resp.bytes() catch { e => fail Stop.from_oops(e) }
+    if status == 200 {
+        return .Ok(bytes)
+    }
+    let e = fragment.cell.routed.refusal(bytes, { => "$name's $path answered $status" })
+    if status >= 500 || status == 429 {
+        fail Stop.Retry(e.message())
+    }
+    .Err(e)
+}
+
+/// `read_bytes`, its answer JSON.
+priv fn fragment.cell.principal.PrincipalCell.read_json(me: fragment.cell.principal.PrincipalCell, person: str, name: str, path: str, query: str) -> Result<std.json.Value, fragment.cell.error.CellError> needs { worker.Host } fails { Stop } {
+    match me.read_bytes(person, name, path, query)? {
+        .Ok(bytes) => .Ok(js.parse_bytes(bytes) catch { e => fail Stop.Retry("$name's $path: ${js.says(e)}") }),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+// ---- the plan ----
+
+/// Whose it is and what it holds: the person and their agents (the
+/// registry, which refuses a person a wipe of whom runs), the fragments
+/// on their list and their agents' lists, and their computers.
+priv fn fragment.cell.principal.PrincipalCell.plan(me: fragment.cell.principal.PrincipalCell, mut run: Run) needs { worker.Host } fails { Stop } {
+    let person = run.job.person.clone()
+    let theirs = match (try fragment.cell.ask_registry<fragment.proto.IdentityView, fragment.cell.registry.calls.View>(me.env, fragment.cell.registry.calls.View { identity: .None, by: fragment.cell.registry.calls.By.Identity(person.clone()) })) {
+        .Ok(theirs) => theirs.clone(),
+        .Err(e) => {
+            if e.code.status() < 500 {
+                fail r#fail(fragment.proto.export.ExportFailure.Unavailable, "its person cannot be read: ${e.message()}")
+            }
+            fail Stop.from_cell_error(e)
+        }
+    }
+    let fragments: Vec<Item> = []
+    let shared: Vec<fragment.core.export.Shared> = []
+    let own = me.own_list() catch { e => fail Stop.from_cell_error(e) }
+    let lists: Vec<(str, fragment.proto.FragmentList)> = [(person.clone(), own)]
+    for agent in theirs.agents {
+        let list = fragment.cell.principal.ask<fragment.proto.FragmentList, fragment.cell.principal.calls.List>(me.env, agent, fragment.cell.principal.calls.List.default()) catch { e => fail Stop.from_cell_error(e) }
+        lists.push((agent.clone(), list))
+    }
+    for (whose, list) in lists {
+        for f in list.fragments {
+            if f.role == fragment.proto.Role.Owner && !fragments.any({ x => x.name == f.name }) {
+                fragments.push(Item { name: f.name.clone(), kind: f.kind, title: f.title.clone(), owner: whose.clone() })
+            }
+        }
+    }
+    for (whose, list) in lists {
+        for f in list.fragments.filter({ f => f.role != fragment.proto.Role.Owner }) {
+            if !fragments.any({ x => x.name == f.name }) && !shared.any({ s => s.name == f.name && s.member == whose }) {
+                shared.push(fragment.core.export.Shared { name: f.name.clone(), kind: f.kind, title: f.title.clone(), owner: .None, role: f.role, member: whose.clone() })
+            }
+        }
+    }
+    if fragments.len() > fragment.core.export.limits.FRAGMENTS_MAX {
+        fail r#fail(fragment.proto.export.ExportFailure.TooMany, "${fragments.len()} fragments are theirs; an export holds at most ${fragment.core.export.limits.FRAGMENTS_MAX}")
+    }
+    if shared.len() > fragment.core.export.limits.SHARED_MAX {
+        fail r#fail(fragment.proto.export.ExportFailure.TooMany, "${shared.len()} fragments are shared with them; an export names at most ${fragment.core.export.limits.SHARED_MAX}")
+    }
+    // their own and each of their agents' own (`computer::theirs`):
+    // those made and theirs
+    let computers: Vec<str> = []
+    // bounded: their agents are
+    let all = fragment.cell.computer.theirs(me.env, person) catch { e => fail Stop.from_cell_error(e) }
+    for computer in all {
+        match (try fragment.cell.computer.call_as<fragment.cell.computer.calls.ViewOwner, fragment.proto.computer.ComputerView, fragment.cell.computer.calls.View>(me.env, computer, fragment.cell.computer.calls.View {})) {
+            .Ok(v) if fragment.core.permit.owner_is(person, v.owner) => computers.push(computer.clone()),
+            .Ok(_) => {}
+            .Err(e) if e.code == fragment.proto.ErrorCode.NotFound => {}
+            .Err(e) => fail Stop.from_cell_error(e),
+        }
+    }
+    run.job.total = 1 + fragments.len().to_u32() + computers.len().to_u32()
+    run.job.at = if shared.is_empty() { At.Readme } else { At.Owners { next: 0 } }
+    run.job.plan = .Some(Plan { email: theirs.email.clone(), agents: theirs.agents.clone(), fragments, shared, computers })
+}
+
+/// This list's own rows (the person's), as `GET /api/fragments` lists them.
+priv fn fragment.cell.principal.PrincipalCell.own_list(me: fragment.cell.principal.PrincipalCell) -> fragment.proto.FragmentList needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows: Vec<std.json.Value> = me.rows_of("SELECT fragment, role, face FROM memberships WHERE role IS NOT NULL ORDER BY fragment", [])?
+    let fragments: Vec<fragment.proto.ListedFragment> = seq.filter_map(rows, { r => listed_row(r) })
+    fragment.proto.FragmentList { fragments, limits: .None }
+}
+
+/// `own_list`'s: a row of the person's list, as it is listed.
+priv fn listed_row(r: std.json.Value) -> Option<fragment.proto.ListedFragment> {
+    let face = match js.at(r, "face").as_str() {
+        .Some(f) => (try js.parse(f)).ok() ?? std.json.Value.Null,
+        .None => std.json.Value.Null,
+    }
+    let .Some(name) = js.at(r, "fragment").as_str() else { return .None }
+    let .Some(role) = js.at(r, "role").as_str() else { return .None }
+    let .Some(role) = fragment.proto.Role.parse(role) else { return .None }
+    .Some(fragment.proto.ListedFragment {
+        name,
+        role,
+        kind: fragment.cell.members.face_kind(face),
+        title: js.at(face, "title").as_str(),
+        picture: js.at(face, "picture").as_str(),
+        agent_role: js.at(face, "role").as_str(),
+        agents: [],
+        preview: .None,
+        preview_at: .None,
+        unread: 0,
+        sharing: .None,
+        archived: false,
+        dock: true,
+        pinned: false,
+        microphone: false,
+        chat_release: false,
+        only_you: false,
+        owned: false,
+        listed: [],
+    })
+}
+
+/// Each shared fragment's owner, from its status as the person reads it.
+priv fn fragment.cell.principal.PrincipalCell.owners(me: fragment.cell.principal.PrincipalCell, mut run: Run, next: u64, deadline: i64) needs { worker.Host } fails { Stop } {
+    let person = run.job.person.clone()
+    let count = run.job.plan().shared.len()
+    let i = next
+    while i < count && fragment.cell.js.now_ms() <= deadline {
+        let name = run.job.plan().shared[i].name.clone()
+        let owner: Option<str> = match me.read_json(person, name, "status", "")? {
+            .Ok(s) => js.at(s, "owner").as_str(),
+            .Err(_) => .None,
+        }
+        assert run.job.plan.is_some() // planned
+        base.edit(mut run.job.plan, { mut plan => plan.shared[i].owner = owner.clone() })
+        i += 1
+    }
+    run.job.at = if i >= count { At.Readme } else { At.Owners { next: i } }
+}
+
+priv fn fragment.cell.principal.PrincipalCell.manifest(me: fragment.cell.principal.PrincipalCell, job: Job, id: str) -> fragment.core.export.Manifest needs { worker.Host } {
+    let cfg = fragment.cell.config.Config.from_env(me.env)
+    let plan = job.plan()
+    fragment.core.export.Manifest {
+        format: fragment.core.export.FORMAT.clone(),
+        version: fragment.core.export.VERSION,
+        deployment: fragment.core.export.Deployment { id: cfg.deploy_id.clone(), platform: cfg.platform() },
+        made_at: job.made_at,
+        made: fragment.core.export.rfc3339(job.made_at),
+        export: "$id",
+        person: fragment.core.export.Person { npub: job.person.clone(), email: plan.email.clone() },
+        agents: plan.agents.clone(),
+        fragments: plan.fragments.map({ f => fragment.core.export.Listed { name: f.name.clone(), kind: f.kind, title: f.title.clone(), owner: f.owner.clone(), path: fragment.core.export.within(fragment.core.export.fragment_dir(f.name), fragment.core.export.ROOT) } }),
+        computers: plan.computers.map({ c => fragment.core.export.ComputerListed { id: c.clone(), path: fragment.core.export.within(fragment.core.export.computer_dir(c), fragment.core.export.ROOT) } }),
+        shared_with_me: plan.shared.clone(),
+    }
+}
+
+// ---- a fragment ----
+
+priv fn fragment.cell.principal.PrincipalCell.fragment_step(me: fragment.cell.principal.PrincipalCell, mut run: Run, i: u64, step: FragStep, deadline: i64) needs { worker.Host } fails { Stop } {
+    let item = run.job.plan().fragments[i].clone()
+    let person = run.job.person.clone()
+    let name = item.name.clone()
+    match step {
+        .Facts => {
+            let facts = me.facts(person, item)?
+            run.job.frag = .Some(facts)
+            let gone = js.at(run.job.frag().meta, "npub").is_null()
+            run.job.at = At.Fragment { i, step: if gone { FragStep.Meta } else { FragStep.Files { after: .None } } }
+        }
+        .Files { after } => {
+            if !(run.files is .Some((at, _)) && at == i) {
+                let listing = match me.read_json(person, name, "files", "")? {
+                    .Ok(l) => l.clone(),
+                    .Err(e) => {
+                        skip(mut run, "files", e)
+                        run.job.at = At.Fragment { i, step: FragStep.Schema }
+                        return
+                    }
+                }
+                let files = match js.array(js.at(listing, "files")) {
+                    .Some(files) => files.clone(),
+                    .None => fail Stop.Retry("$name's files listed no files"),
+                }
+                let own: Vec<std.json.Value> = files.filter({ f => js.at(f, "release").as_bool() != .Some(true) })
+                if own.len() > fragment.core.export.limits.FILES_MAX {
+                    fail r#fail(fragment.proto.export.ExportFailure.TooMany, "$name holds ${own.len()} files; an export takes at most ${fragment.core.export.limits.FILES_MAX} a fragment")
+                }
+                run.job.with_frag({ mut f => js.set(mut f.meta, ["files", "ref"], shape.of(js.at(listing, "ref").as_str())) })
+                run.files = .Some((i, worker.RefCell.new(own)))
+            }
+            let files = match run.files {
+                .Some((_, files)) => files.clone(),
+                .None => worker.RefCell<Vec<std.json.Value>>.new([]),
+            }
+            let start = after
+            for k in 0..files.with({ mut it => it.len() }) {
+                let f = files.with({ mut it => it[k].clone() })
+                let path = js.at(f, "path").as_str() ?? ""
+                if start is .Some(a) && !(path > a) {
+                    continue
+                }
+                let after = Option<str>.Some(path.clone())
+                if !fragment.proto.valid_repo_path(path) {
+                    let why = fragment.cell.error.CellError.invalid("${base.quoted(path)} is no path a file is written at")
+                    skip(mut run, "files/$path", why)
+                    continue
+                }
+                let size = (js.at(f, "size").as_u64() ?? 0)
+                if js.at(f, "blob").as_bool() == .Some(true) {
+                    let sha = js.at(f, "sha256").as_str() ?? ""
+                    if !fragment.core.blob.valid_sha(sha) {
+                        fail Stop.Retry("$name's listing names $path a blob without its hash")
+                    }
+                    count_file(mut run, size)
+                    me.stored(mut run, fragment.core.export.file_path(name, path), Source.Blob { fragment: name.clone(), sha }, size, true)?
+                    run.job.at = At.Fragment { i, step: FragStep.Files { after } }
+                    return
+                }
+                let q = "?path=${forms.escape(path)}"
+                let resp = me.as_person(person, name, worker.Method.Get, "file", q, .None) catch { e => fail Stop.from_cell_error(e) }
+                match resp.status_code() {
+                    200 => {}
+                    404 => continue,
+                    s if s >= 500 || s == 429 => fail Stop.Retry("$name's $path answered $s"),
+                    s => {
+                        skip(mut run, "files/$path", fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "answered $s"))
+                        continue
+                    }
+                }
+                let bytes = resp.bytes() catch { e => fail Stop.from_oops(e) }
+                if bytes.len() >= fragment.core.blob.BLOB_MIN_BYTES {
+                    // main moved under the listing: list it again
+                    run.files = .None
+                    fail Stop.Retry("$name's $path became a blob as it was read")
+                }
+                count_file(mut run, bytes.len())
+                me.entry(mut run, fragment.core.export.file_path(name, path), bytes, true)?
+                if fragment.cell.js.now_ms() > deadline {
+                    run.job.at = At.Fragment { i, step: FragStep.Files { after } }
+                    return
+                }
+            }
+            run.job.at = At.Fragment { i, step: FragStep.Schema }
+        }
+        .Schema => {
+            if run.job.frag().schema.clone().filter({ s => !s.is_empty() }) is .Some(schema) {
+                me.entry(mut run, fragment.core.export.schema_path(name), base.bytes(schema), true)?
+            }
+            if run.job.frag().tables.is_some() && js.at(run.job.frag().meta, "database").is_null() {
+                run.job.with_frag({ mut f => js.put(mut f.meta, "database", js.list([])) })
+            }
+            let next = if run.job.frag().tables.is_some() { FragStep.Tables { table: 0, offset: 0 } } else { FragStep.Channels { channel: 0, after: 0 } }
+            run.job.at = At.Fragment { i, step: next }
+        }
+        .Tables { table, offset } => {
+            let tables: Vec<str> = run.job.frag().tables.clone() ?? []
+            let .Some(t) = tables.get_view(table) else {
+                run.job.at = At.Fragment { i, step: FragStep.Channels { channel: 0, after: 0 } }
+                return
+            }
+            if run.job.open.is_none() {
+                me.open(mut run, fragment.core.export.table_path(name, t), true)
+                run.job.with_frag({ mut f => f.counted = 0 })
+            }
+            let q = "?table=${forms.escape(t)}&offset=$offset"
+            let page = match me.read_bytes(person, name, "database", q)? {
+                .Ok(bytes) => shape.decode_bytes<FragmentStepPage>(bytes) catch { e => fail Stop.Retry("$name's $t rows: ${js.says(e)}") },
+                .Err(e) => {
+                    skip(mut run, "database/$t", e)
+                    FragmentStepPage { rows: [], next: .None }
+                }
+            }
+            let text: Vec<u8> = Vec.with_capacity(page.rows.fold(0u64, { sum, r => sum + r.text.len() + 1 }))
+            for r in page.rows {
+                text.append_copy(std.bytes.of_str(r.text))
+                text.push('\n')
+            }
+            run.job.with_frag({ mut f => f.counted += page.rows.len() })
+            me.more(mut run, text)?
+            match page.next {
+                .Some(n) if n > offset => run.job.at = At.Fragment { i, step: FragStep.Tables { table, offset: n } },
+                _ => {
+                    me.close(mut run)?
+                    let counted = run.job.frag().counted
+                    note(mut run, "database", fragment.core.export.Counted { name: t.to_owned(), count: counted, file: fragment.core.export.within(fragment.core.export.table_path(name, t), fragment.core.export.fragment_dir(name)) })
+                    run.job.at = At.Fragment { i, step: FragStep.Tables { table: table + 1, offset: 0 } }
+                }
+            }
+        }
+        .Channels { channel, after } => {
+            let channels = run.job.frag().channels.clone()
+            if channel >= channels.len() {
+                let chat = item.kind == fragment.proto.FragmentKind.Chat && channels.any({ pair => let (c, _) = pair; c == "chat" })
+                run.job.at = At.Fragment { i, step: if chat { FragStep.Transcript { chat: 0, work: 0 } } else { FragStep.Blobs { after: "" } } }
+                return
+            }
+            let (c, newest) = channels[channel].clone()
+            if run.job.open.is_none() {
+                me.open(mut run, fragment.core.export.channel_path(name, c), true)
+                run.job.with_frag({ mut f => f.counted = 0 })
+            }
+            let (page, more) = if after < newest { me.page(mut run, person, name, c, after)? } else { (Vec<Record>.new(), false) }
+            let text: Vec<u8> = []
+            let last = after
+            for r in page.filter({ r => r.seq <= newest }) {
+                text.append_copy(shape.bytes(r))
+                text.push('\n')
+                last = r.seq
+                me.attached(mut run, name, r.body)?
+                run.job.with_frag({ mut f => f.counted += 1 })
+            }
+            me.more(mut run, text)?
+            if !more || last >= newest {
+                me.close(mut run)?
+                let counted = run.job.frag().counted
+                note(mut run, "channels", fragment.core.export.Counted { name: c.clone(), count: counted, file: fragment.core.export.within(fragment.core.export.channel_path(name, c), fragment.core.export.fragment_dir(name)) })
+                run.job.at = At.Fragment { i, step: FragStep.Channels { channel: channel + 1, after: 0 } }
+            } else {
+                run.job.at = At.Fragment { i, step: FragStep.Channels { channel, after: last } }
+            }
+        }
+        .Transcript { chat, work } => {
+            let (chat_max, work_max) = (newest_of("chat", run.job.frag()), newest_of("work", run.job.frag()))
+            if run.job.open.is_none() {
+                me.open(mut run, fragment.core.export.transcript_path(name), true)
+                let head = fragment.core.export.transcript_head(name, item.title, run.job.made_at)
+                me.more(mut run, base.bytes(head))?
+            }
+            let (chats, chat_more) = if chat < chat_max { me.page(mut run, person, name, "chat", chat)? } else { (Vec<Record>.new(), false) }
+            let (works, work_more) = if work < work_max { me.page(mut run, person, name, "work", work)? } else { (Vec<Record>.new(), false) }
+            let chat_end = !chat_more || (seq.last(chats) is .Some(r) && r.seq >= chat_max)
+            let work_end = !work_more || (seq.last(works) is .Some(r) && r.seq >= work_max)
+            let (a, b) = (parsed("chat", chats, chat_max), parsed("work", works, work_max))
+            let members: sorted.Map<str, Option<str>> = if !run.job.frag().members.is_empty() {
+                run.job.frag().members.clone()
+            } else {
+                members_of(js.at(run.job.frag().meta, "members"))
+            }
+            let names = fragment.core.export.Names { display: run.job.frag().names.clone(), members }
+            let (ai, bi, out) = (0u64, 0u64, "")
+            let (chat_at, work_at) = (chat, work)
+            // A record goes in only once nothing unread of the other
+            // channel can come before it: past the end of one page whose
+            // channel holds more, the next step reads on from both
+            // cursors. Bounded: each round takes one record of the pages.
+            loop {
+                let said = match (a.get_view(ai), b.get_view(bi)) {
+                    (.Some(x), .Some(y)) if x.order() <= y.order() => x.clone(),
+                    (.Some(_), .Some(y)) => y.clone(),
+                    (.Some(x), .None) if work_end => x.clone(),
+                    (.None, .Some(y)) if chat_end => y.clone(),
+                    _ => break,
+                }
+                out.push(fragment.core.export.transcript_part(said, names) ?? "")
+                if said.channel == "chat" {
+                    chat_at = said.seq
+                    ai += 1
+                } else {
+                    work_at = said.seq
+                    bi += 1
+                }
+            }
+            me.more(mut run, base.bytes(out))?
+            if chat_end && work_end && ai == a.len() && bi == b.len() {
+                me.close(mut run)?
+                run.job.with_frag({ mut f => js.put(mut f.meta, "transcript", shape.of(fragment.core.export.within(fragment.core.export.transcript_path(name), fragment.core.export.fragment_dir(name)))) })
+                run.job.at = At.Fragment { i, step: FragStep.Blobs { after: "" } }
+            } else {
+                run.job.at = At.Fragment { i, step: FragStep.Transcript { chat: chat_at, work: work_at } }
+            }
+        }
+        .Blobs { after } => {
+            let next = me.rows_of<std.json.Value>("SELECT sha FROM export_blobs WHERE export = ? AND fragment = ? AND sha > ? ORDER BY sha LIMIT 1", [run.id.bound(), name.bound(), after.bound()]) catch { e => fail Stop.from_cell_error(e) }
+            let .Some(sha) = next.get_view(0).and_then({ move r => js.at(r, "sha").as_str() }) else {
+                run.job.at = At.Fragment { i, step: FragStep.Meta }
+                return
+            }
+            let resp = me.as_person(person, name, worker.Method.Head, "blobs/$sha", "", .None) catch { e => fail Stop.from_cell_error(e) }
+            let length = resp.headers().get("content-length") catch { e => fail Stop.from_oops(e) }
+            let size = length.and_then({ move l => nums.read_u64(l) })
+            match (resp.status_code(), size) {
+                (200, .Some(size)) => {
+                    note(mut run, "blobs", fragment.core.export.BlobCounted { sha256: sha.clone(), size })
+                    me.stored(mut run, fragment.core.export.blob_path(name, sha), Source.Blob { fragment: name.clone(), sha: sha.clone() }, size, true)?
+                }
+                (s, _) if s >= 500 || s == 429 => fail Stop.Retry("$name's blob $sha answered $s"),
+                (s, _) => skip(mut run, "blobs/$sha", fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "a record attaches it, and it answered $s (gone since)")),
+            }
+            run.job.at = At.Fragment { i, step: FragStep.Blobs { after: sha } }
+        }
+        .Meta => {
+            let meta = run.job.frag().meta.clone()
+            me.entry(mut run, fragment.core.export.meta_path(name), fragment.core.export.json_file(meta), true)?
+            run.job.done += 1
+            run.job.frag = .None
+            run.files = .None
+            run.job.at = run.job.after_fragment(i)
+        }
+    }
+}
+
+/// What a fragment is, as its owner reads it (status, members, invites,
+/// secrets' names, channels, its app's schema), and its people's names
+/// for its transcript. A fragment gone since the plan is named so.
+priv fn fragment.cell.principal.PrincipalCell.facts(me: fragment.cell.principal.PrincipalCell, person: str, item: Item) -> Frag needs { worker.Host } fails { Stop } {
+    let name = item.name
+    let meta = fragment.core.export.FragmentMeta {
+        name: "$name",
+        kind: item.kind,
+        title: item.title.clone(),
+        template: .None,
+        npub: .None,
+        owner: .Some(item.owner.clone()),
+        visibility: .None,
+        share_link: false,
+        inbox_token: false,
+        pins: .None,
+        code: .None,
+        code_error: .None,
+        members: [],
+        invites: [],
+        secrets: [],
+        schedules: [],
+        files: fragment.core.export.FilesCounted.default(),
+        database: .None,
+        channels: [],
+        blobs: [],
+        transcript: .None,
+        skipped: [],
+    }
+    let frag = Frag { meta: std.json.Value.Null, names: sorted.Map.new(), members: sorted.Map.new(), channels: [], tables: .None, schema: .None, bytes: 0, counted: 0, blobs: 0 }
+    let status = match me.read_json(person, name, "status", "")? {
+        .Ok(s) => s.clone(),
+        .Err(e) => {
+            meta.skipped.push(fragment.core.export.Skipped { part: "the fragment", why: "${e.message()}: it is gone, or no longer theirs, since the export began" })
+            frag.meta = shape.of(meta)
+            return frag
+        }
+    }
+    let visibility = js.at(status, "visibility").as_str().and_then({ move v => fragment.proto.Visibility.parse(v) })
+    meta.npub = js.at(status, "npub").as_str()
+    meta.owner = js.at(status, "owner").as_str()
+    meta.visibility = visibility
+    meta.share_link = js.at(status, "viewToken").as_str().is_some() && visibility != .Some(fragment.proto.Visibility.Members)
+    meta.inbox_token = js.at(status, "inboxToken").as_str().is_some()
+    meta.pins = .Some(fragment.proto.Pins { main: js.at(js.at(status, "pins"), "main").as_str(), live: js.at(js.at(status, "pins"), "live").as_str() })
+    meta.code = js.at(js.at(status, "code"), "id").as_str()
+    meta.code_error = js.at(js.at(status, "code"), "error").as_str()
+    meta.template = match meta.code {
+        .Some(id) => match (try id.strip_prefix("blessed:")).ok() {
+            .Some(t) => seq.first(t.split("@")),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if meta.npub.is_none() {
+        fail Stop.Retry("$name's status names no npub")
+    }
+    let members: Vec<std.json.Value> = match me.read_json(person, name, "members", "")? {
+        .Ok(m) => js.items(js.at(m, "members")),
+        .Err(e) => {
+            skip_meta(mut meta, "members", e)
+            []
+        }
+    }
+    // full membership for transcript attribution (before filtering out
+    // person members' own agents from meta.json per decision 64)
+    frag.members = members_of(js.list(members.clone()))
+    // an agent in with its person is no entry of its own (decision 64)
+    let people: Vec<str> = seq.filter_map(members.filter({ m => js.at(m, "kind").as_str() != .Some("agent") && js.at(m, "role").as_str() != .Some("owner") }), { m => js.at(m, "principal").as_str() })
+    let members: Vec<std.json.Value> = members.filter({ m => !(js.at(m, "kind").as_str() == .Some("agent") && (js.at(m, "owner").as_str() is .Some(o) && people.contains(o))) })
+    // who they are, as its owner's share sheet and access view show them
+    // (share.rs `profiles`): a person by their email, never their
+    // agents (decision 64: in with them, unnamed); an agent member by its
+    // name (its label) and its title, and its owner's email. A fragment
+    // its person reads only through an agent of theirs names no one.
+    let owned = (meta.owner is .Some(o) && fragment.core.permit.owner_is(person, o))
+    let ids: Vec<str> = []
+    for m in members {
+        if js.at(m, "principal").as_str() is .Some(id) {
+            ids.push(id)
+        }
+        if js.at(m, "owner").as_str() is .Some(id) {
+            ids.push(id)
+        }
+    }
+    let named: sorted.Map<str, fragment.cell.registry.calls.Profile> = if owned { fragment.cell.share.profiles(me.env, ids) } else { sorted.Map.new() }
+    for had in members {
+        let m = had.clone()
+        let principal = js.at(m, "principal").as_str() ?? ""
+        let p = named.get(principal)
+        let mail = email_of(named, .Some(principal.clone()))
+        let (shown, title) = (p.clone().and_then({ move p => p.name }), p.and_then({ move p => p.title }))
+        let known: Option<str> = match (mail, title, shown) {
+            (.Some(n), _, _) => .Some(n.clone()),
+            (_, .Some(n), _) => .Some(n.clone()),
+            (_, _, n) => n.clone(),
+        }
+        if known is .Some(n) {
+            let _ = frag.names.insert(principal.clone(), n.clone())
+        }
+        js.put(mut m, "email", shape.of(mail))
+        js.put(mut m, "name", shape.of(shown))
+        // (a person member's own agents are never named: decision 63)
+        if js.at(m, "kind").as_str() == .Some("agent") {
+            js.put(mut m, "title", shape.of(title))
+            js.put(mut m, "ownerEmail", shape.of(email_of(named, js.at(m, "owner").as_str())))
+        }
+        meta.members.push(m)
+    }
+    match me.read_json(person, name, "invites", "")? {
+        .Ok(l) => meta.invites = js.items(js.at(l, "invites")),
+        .Err(e) => skip_meta(mut meta, "invites", e),
+    }
+    match me.read_json(person, name, "secrets", "")? {
+        .Ok(n) => meta.secrets = seq.filter_map(js.items(js.at(n, "secrets")), { s => js.at(s, "name").as_str() }),
+        .Err(e) => skip_meta(mut meta, "secrets", e),
+    }
+    match me.read_json(person, name, "schedules", "")? {
+        .Ok(l) => meta.schedules = js.items(js.at(l, "schedules")),
+        .Err(e) => skip_meta(mut meta, "schedules", e),
+    }
+    match me.read_json(person, name, "channels", "")? {
+        .Ok(c) => {
+            let listed = js.items(js.at(c, "channels"))
+            for c in listed {
+                if js.at(c, "name").as_str() is .Some(n) && fragment.proto.valid_channel_name(n) {
+                    frag.channels.push((n, js.at(c, "seq").as_i64() ?? 0))
+                }
+            }
+        }
+        .Err(e) => skip_meta(mut meta, "channels", e),
+    }
+    match me.read_json(person, name, "database", "")? {
+        .Ok(s) => {
+            let tables: Vec<str> = seq.filter_map(js.items(js.at(s, "tables")), { t => t.as_str() })
+            if tables.len() > fragment.core.export.limits.TABLES_MAX {
+                fail r#fail(fragment.proto.export.ExportFailure.TooMany, "$name's app has ${tables.len()} tables; an export takes at most ${fragment.core.export.limits.TABLES_MAX}")
+            }
+            let sql = ""
+            for stmt in seq.filter_map(js.items(js.at(s, "schema")), { e => js.at(e, "sql").as_str() }) {
+                sql.push(base.cut_end(stmt, ";"))
+                sql.push(";\n")
+            }
+            frag.schema = .Some(sql)
+            frag.tables = .Some(tables)
+        }
+        .Err(e) if e.code == fragment.proto.ErrorCode.NoCode => {}
+        .Err(e) => skip_meta(mut meta, "database", e),
+    }
+    frag.meta = shape.of(meta)
+    frag
+}
+
+/// The newest record of channel `c`, as the fragment's facts were read.
+priv fn newest_of(c: str, f: Frag) -> i64 {
+    for (name, newest) in f.channels {
+        if name == c {
+            return newest
+        }
+    }
+    0
+}
+
+/// A page's records up to `max`, their bodies read, for the transcript.
+priv fn parsed(channel: str, rs: [Record], max: i64) -> Vec<fragment.core.export.Said> {
+    let out: Vec<fragment.core.export.Said> = []
+    for r in rs {
+        if r.seq <= max {
+            let body = (try js.parse(r.body)).ok() ?? std.json.Value.Null
+            out.push(fragment.core.export.Said { channel: channel.clone(), seq: r.seq, at: r.at, principal: r.principal.clone(), author: r.author.clone(), body })
+        }
+    }
+    out
+}
+
+/// Members as a fragment lists them, each with its owner when it is an
+/// agent.
+priv fn members_of(list: std.json.Value) -> sorted.Map<str, Option<str>> {
+    let members: sorted.Map<str, Option<str>> = sorted.Map.new()
+    for m in js.items(list) {
+        if js.at(m, "principal").as_str() is .Some(p) {
+            let owner = if js.at(m, "kind").as_str() == .Some("agent") { js.at(m, "owner").as_str() } else { Option<str>.None }
+            let _ = members.insert(p, owner)
+        }
+    }
+    members
+}
+
+/// The email of `id`, if its profile has one.
+priv fn email_of(named: sorted.Map<str, fragment.cell.registry.calls.Profile>, id: Option<str>) -> Option<str> {
+    match id {
+        .Some(id) => named.get(id).and_then({ move p => p.email }),
+        .None => .None,
+    }
+}
+
+/// A page of a channel's records after `after`, as the person reads it.
+priv fn fragment.cell.principal.PrincipalCell.page(me: fragment.cell.principal.PrincipalCell, mut run: Run, person: str, name: str, channel: str, after: i64) -> (Vec<Record>, bool) needs { worker.Host } fails { Stop } {
+    match me.read_bytes(person, name, "channels/$channel", "?after=$after&limit=${fragment.core.export.limits.CHANNEL_PAGE}")? {
+        .Ok(bytes) => {
+            let p = shape.decode_bytes<PagePage>(bytes) catch { e => fail Stop.Retry("$name's $channel records: ${js.says(e)}") }
+            let more = (p.more ?? p.records.len() >= fragment.core.export.limits.CHANNEL_PAGE)
+            (p.records, more)
+        }
+        .Err(e) => {
+            skip(mut run, "channels/$channel", e)
+            (Vec<Record>.new(), false)
+        }
+    }
+}
+
+/// The blobs a record's body attaches (`attachments[].sha256`), kept to
+/// export after the fragment's channels.
+priv fn fragment.cell.principal.PrincipalCell.attached(me: fragment.cell.principal.PrincipalCell, mut run: Run, name: str, body: str) needs { worker.Host } fails { Stop } {
+    let .Some(b) = (try fragment.cell.json_text<Body>(body)).ok() else { return }
+    for sha in seq.filter_map(b.attachments, { a => js.at(a, "sha256").as_str() }).filter({ s => fragment.core.blob.valid_sha(s) }) {
+        let added = me.rows_of<std.json.Value>("INSERT INTO export_blobs (export, fragment, sha) VALUES (?, ?, ?) ON CONFLICT DO NOTHING RETURNING sha", [run.id.bound(), name.bound(), sha.bound()]) catch { e => fail Stop.from_cell_error(e) }
+        if !added.is_empty() {
+            run.job.with_frag({ mut f => f.blobs += 1 })
+            if run.job.frag().blobs > fragment.core.export.limits.BLOBS_MAX {
+                fail r#fail(fragment.proto.export.ExportFailure.TooMany, "$name's records attach more than ${fragment.core.export.limits.BLOBS_MAX} files; an export takes at most that many a fragment")
+            }
+        }
+    }
+}
+
+// ---- a computer ----
+
+priv fn fragment.cell.principal.PrincipalCell.computer_step(me: fragment.cell.principal.PrincipalCell, mut run: Run, i: u64, step: CompStep) needs { worker.Host } fails { Stop } {
+    let id = run.job.plan().computers[i].clone()
+    let person = run.job.person.clone()
+    match step {
+        .Facts => {
+            // kept whole in its run, as it came
+            let view = js.sorted(fragment.cell.computer.call_as<std.json.Value, fragment.proto.computer.ComputerView, fragment.cell.computer.calls.View>(me.env, id, fragment.cell.computer.calls.View {}) catch { e => fail Stop.from_cell_error(e) })
+            let skipped: Vec<fragment.core.export.Skipped> = []
+            // either may be missing: a save set aside is exported though
+            // none it may restore is usable (Codex on the no-room PR)
+            // a disk's save, taken awake for this export: looked for again
+            // after a wait, until its bound from the first look (a cold
+            // wake that look runs counts), the last look waking nothing
+            let waited_from = base.get_or_insert(mut run.job.computer_waited_from, fragment.cell.js.now_ms())
+            let open = fragment.cell.js.now_ms() - waited_from < fragment.core.export.limits.COMPUTER_WAIT_MAX_MS
+            let v = js.sorted(fragment.cell.computer.call<std.json.Value, fragment.cell.computer.calls.Export>(me.env, id, fragment.cell.computer.calls.Export { owner: person.clone(), since: .Some(run.job.made_at), wake: open }) catch { e => fail Stop.from_cell_error(e) })
+            match fragment.core.export.computer_look(js.at(v, "pending").as_bool() == .Some(true), fragment.cell.js.now_ms() - waited_from, open) {
+                .Again => {
+                    run.job.wait_until = fragment.cell.js.now_ms() + fragment.core.export.limits.COMPUTER_WAIT_MS
+                    return
+                }
+                // that look asked it a save: the ask goes, waking nothing
+                .GiveUp { drop: true } => {
+                    let _ = fragment.cell.computer.call<std.json.Value, fragment.cell.computer.calls.Export>(me.env, id, fragment.cell.computer.calls.Export { owner: person.clone(), since: .Some(run.job.made_at), wake: false }) catch { e => fail Stop.from_cell_error(e) }
+                }
+                .GiveUp { drop: false } | .Done => {}
+            }
+            run.job.computer_waited_from = .None
+            if js.at(v, "pending").as_bool() == .Some(true) {
+                skipped.push(fragment.core.export.Skipped { part: "save", why: "its disk's save did not come within ${fragment.core.export.limits.COMPUTER_WAIT_MAX_MS / 60_000} minutes" })
+            } else if js.at(v, "unsaved").as_str() is .Some(why) {
+                skipped.push(fragment.core.export.Skipped { part: "save", why: "$why" })
+            }
+            let save = base.then(js.at(v, "save").is_object(), { => exported(id, js.at(v, "save"), false) })
+            let set_aside = base.then(js.at(v, "setAside").is_object(), { => exported(id, js.at(v, "setAside"), true) })
+            if save.is_none() && set_aside.is_none() && skipped.is_empty() {
+                skipped.push(fragment.core.export.Skipped { part: "save", why: "it was never saved" })
+            }
+            run.job.comp = .Some(Comp { id: id.clone(), view, save, set_aside, skipped })
+            run.job.at = At.Computer { i, step: CompStep.Records { record: 0 } }
+        }
+        .Records { record } => {
+            // its save's records, then the one set aside's, by one count
+            let rec = record_at(run.job.comp, record)
+            let .Some((rec, aside)) = rec else {
+                run.job.at = At.Computer { i, step: CompStep.Meta }
+                return
+            }
+            let (dir, size, rid) = (js.at(rec, "dir").as_str() ?? "/data", js.at(rec, "size").as_u64() ?? 0, js.at(rec, "id").as_str() ?? "")
+            me.stored(mut run, file_in(aside, id, dir), Source.Save { computer: id.clone(), record: rid }, size, false)?
+            run.job.at = At.Computer { i, step: CompStep.Records { record: record + 1 } }
+        }
+        .Meta => {
+            let comp = base.must(run.job.comp.take(), "a computer's facts before its meta")
+            let meta = fragment.core.export.ComputerMeta { view: comp.view, save: comp.save, set_aside: comp.set_aside, skipped: comp.skipped }
+            me.entry(mut run, fragment.core.export.computer_meta_path(id), fragment.core.export.json_file(meta), false)?
+            run.job.done += 1
+            run.job.at = if i + 1 < run.job.plan().computers.len() { At.Computer { i: i + 1, step: CompStep.Facts } } else { At.End }
+        }
+    }
+}
+
+/// Where a save's record goes: the save's own, or one set aside.
+priv fn file_in(aside: bool, id: str, dir: str) -> str {
+    if aside { fragment.core.export.set_aside_path(id, dir) } else { fragment.core.export.save_path(id, dir) }
+}
+
+/// A save as the computer answers it, each record's file named by its
+/// path (its own, or one set `aside`).
+priv fn exported(id: str, s: std.json.Value, aside: bool) -> fragment.core.export.SaveExported {
+    let records: Vec<std.json.Value> = []
+    for had in js.items(js.at(s, "records")) {
+        let r = had.clone()
+        let dir = js.at(r, "dir").as_str() ?? "/data"
+        js.put(mut r, "file", shape.of(fragment.core.export.within(file_in(aside, id, dir), fragment.core.export.computer_dir(id))))
+        records.push(r)
+    }
+    fragment.core.export.SaveExported {
+        number: js.at(s, "number").as_u64() ?? 0,
+        id: js.at(s, "id").as_str() ?? "",
+        at: js.at(s, "at").as_i64() ?? 0,
+        generation: js.at(s, "generation").as_u64() ?? 0,
+        held: js.at(s, "held").as_bool() == .Some(true),
+        records,
+    }
+}
+
+/// The record `n` of a computer's save, then of the one set aside, by one
+/// count, and whether it is the latter's.
+priv fn record_at(comp: Option<Comp>, n: u64) -> Option<(std.json.Value, bool)> {
+    let .Some(comp) = comp else { return .None }
+    let before = match comp.save {
+        .Some(save) => {
+            if n < save.records.len() {
+                return .Some((save.records[n].clone(), false))
+            }
+            save.records.len()
+        }
+        .None => 0,
+    }
+    match comp.set_aside {
+        .Some(aside) if n - before < aside.records.len() => .Some((aside.records[n - before].clone(), true)),
+        _ => .None,
+    }
+}
+
+@derive(std.Json, shape.Serde)
+pub struct FragmentStepPage {
+    pub rows: Vec<js.Raw>,
+    pub next: Option<u64>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct PagePage {
+    priv records: Vec<Record>,
+    // a page cut by its bytes says so (`ChannelPage::more`)
+    priv more: Option<bool>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Body {
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv attachments: Vec<std.json.Value>,
+}
+
+/// A channel's record as the export reads it, its body as it was stored;
+/// a line of its `.jsonl`, in this order.
+@derive(shape.Serde)
+pub struct Record {
+    pub seq: i64,
+    pub at: i64,
+    pub principal: str,
+    /// Read, and not written.
+    @shape.Serde(default: true, unsaid: true)
+    pub author: Option<str>,
+    pub kind: str,
+    /// JSON, its text as it came.
+    @shape.Serde(raw: true)
+    pub body: str,
+}
+
+impl std.Json for Record {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("seq", x.seq)
+        o.field("at", x.at)
+        o.field("principal", x.principal)
+        o.field("kind", x.kind)
+        o.raw("body", x.body)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Record.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        Record {
+            seq: f.need("seq")?,
+            at: f.need("at")?,
+            principal: f.need("principal")?,
+            author: f.need("author")?,
+            kind: f.need("kind")?,
+            body: f.once("body")? ?? fail js.missing("body"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a record")
+    }
+}
+
+priv fn count_file(mut run: Run, size: u64) {
+    run.job.with_frag({ mut frag => js.within(mut frag.meta, "files", { mut f =>
+        js.put(mut f, "count", shape.of((js.at(f, "count").as_u64() ?? 0) + 1))
+        js.put(mut f, "bytes", shape.of((js.at(f, "bytes").as_u64() ?? 0) + size))
+    }) })
+}
+
+/// Onto one of the lists of the current fragment's meta.
+priv fn note<J: shape.Serde>(mut run: Run, list: str, entry: J) {
+    let item = shape.of(entry)
+    run.job.with_frag({ mut frag => js.within(mut frag.meta, list, { mut entries =>
+        if !js.push(mut entries, item.clone()) {
+            base.broken<()>("a fragment's meta holds $list as a list")
+        }
+    }) })
+}
+
+/// A part of the current fragment its person may not read, or that is
+/// not there, named in its meta.
+priv fn skip(mut run: Run, part: str, why: fragment.cell.error.CellError) {
+    note(mut run, "skipped", fragment.core.export.Skipped { part: "$part", why: "${fragment.cell.error.named(why.code)}: ${why.message()}" })
+}
+
+priv fn skip_meta(mut meta: fragment.core.export.FragmentMeta, part: str, why: fragment.cell.error.CellError) {
+    meta.skipped.push(fragment.core.export.Skipped { part: "$part", why: "${fragment.cell.error.named(why.code)}: ${why.message()}" })
+}
+
+/// An export's view, from its row (and, while it builds, its job).
+priv fn view(r: Row) -> fragment.proto.export.ExportView fails { fragment.cell.error.CellError } {
+    let state = match r.state {
+        "building" => fragment.proto.export.ExportState.Building,
+        "ready" => fragment.proto.export.ExportState.Ready,
+        "failed" => fragment.proto.export.ExportState.Failed,
+        "expired" => fragment.proto.export.ExportState.Expired,
+        other => fail fragment.cell.error.CellError.host("export ${r.id} is ${base.quoted(other)}"),
+    }
+    let job = kept_job(r)
+    let progress = match (job, state) {
+        (.Some(j), _) => fragment.proto.export.ExportProgress { done: j.done, total: j.total, bytes: j.written },
+        (.None, .Ready) => fragment.proto.export.ExportProgress { done: 1, total: 1, bytes: (r.size ?? 0).to_u64() },
+        (.None, _) => fragment.proto.export.ExportProgress.default(),
+    }
+    let error = r.error.clone().map({ move x => fragment.cell.json_text<fragment.proto.export.ExportError>(x) catch { e => fail fragment.cell.error.CellError.host("export ${r.id}'s error: $e") } })
+    let ready = state == fragment.proto.export.ExportState.Ready
+    fragment.proto.export.ExportView {
+        id: r.id.clone(),
+        state,
+        started_at: r.started_at,
+        progress,
+        size: if ready { r.size.map({ move s => s.to_u64() }) } else { .None },
+        ready_at: r.ready_at,
+        expires_at: r.expires_at,
+        error,
+        download: base.then(ready, { => fragment.proto.export.download_path(r.id) }),
+    }
+}
+
+/// Bytes as a person reads them: `3.2 MB`.
+priv fn bytes_text(n: u64) -> str {
+    match n {
+        n if n >= 1_000_000_000 => "${base.fixed(n.to_f64() / 1e9, 1)} GB",
+        n if n >= 1_000_000 => "${base.fixed(n.to_f64() / 1e6, 1)} MB",
+        n if n >= 1_000 => "${base.fixed(n.to_f64() / 1e3, 1)} KB",
+        n => "$n bytes",
+    }
+}

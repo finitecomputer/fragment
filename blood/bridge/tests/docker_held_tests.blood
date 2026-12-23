@@ -1,0 +1,357 @@
+/// The Docker tests (`docker_tests` says what they are): nothing of `/data` changes under the hold, and a save opens.
+namespace fragment.bridge.tests.docker
+
+/// A turn whose tool writes a SQLite database of its own for about six
+/// seconds (a commit every few ms), while Hermes writes its own.
+const WRITING: str = "run: python3 -c \"import sqlite3,time;c=sqlite3.connect('tool.db');c.execute('pragma journal_mode=wal');c.execute('create table if not exists t(x)');[(c.execute('insert into t values(randomblob(8000))'),c.commit(),time.sleep(0.01)) for _ in range(500)];print('wrote')\""
+
+/// Whether `WRITING`'s tool is running in `c` (a process whose command line
+/// names its `randomblob`).
+fn writing(c: Container) -> bool needs { bridge.All } {
+    c.exec(["pgrep", "-f", "randomblob"])
+}
+
+/// Whether a reported file is one of Hermes' own databases (its home's
+/// `*.db`), or another SQLite file.
+fn hermes_db(file: std.json.Value) -> bool {
+    let p = js.word(file, "path")
+    p.starts_with("/data/hermes/") && p.ends_with(".db")
+}
+
+/// Goal : a save taken under the hold while turns write opens:
+/// every one of Hermes' databases in it passes `quick_check`, whatever was
+/// writing as it was taken. Method: saves taken many times during turns
+/// whose tool writes a database of its own (and Hermes its own), half under
+/// the hold (the databases copied by SQLite's online backup, their live
+/// files left out) and half hot (no hold: `/data` as it is, the platform's
+/// save before the hold), each restored into a fresh container, checked by
+/// the image's own check as the platform runs it, then every SQLite file
+/// found checked. Asserts the held saves are whole; reports the hot ones'
+/// tear rate, and any other SQLite file's (a measure, not an assertion).
+@tag("docker")
+test "a save taken while it writes opens" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let rounds: u32 = 12
+            let (fake, chat, c) = hermes_running(ground, model)
+            let dir = paths.join(fragment.bridge.tests.support.target_tmp(), "saves")
+            let _ = (try files.remove_dir_all(dir))
+            base.sure((try files.create_dir_all(dir)), "made")
+            let saves: Vec<(bool, str)> = []
+            for round in 0..rounds {
+                let said = says(fake, chat, WRITING)
+                let t = turn_of("juniper--k3x9", chat, said)
+                // A script run from `-c`, which Hermes flags ("script execution via
+                // -e/-c flag"), runs unasked: no card.
+                let asked = clock.now()
+                // bounded: a minute
+                while !writing(c) {
+                    assert card_of(fake.seen(), chat, t).is_none() // round {round}: no card asks its owner
+                    if clock.now() - asked >= os.secs(60) {
+                        lost(c, "round $round: its tool never wrote; the container said:\n${c.logs()}")
+                    }
+                    let _ = task.sleep(os.ms(250))
+                }
+                // the tool writing for about six seconds: the save is taken in its midst
+                let _ = task.sleep(os.ms(1_500))
+                let held = round % 2 == 0
+                let t0 = clock.now()
+                let left_out: Vec<str> = if held { held_of(c) } else { [] }
+                let answered_ms = (clock.now() - t0) / os.ms(1)
+                let path = paths.join(dir, "save-$round.tar")
+                let bytes = save_data(c, left_out, path)
+                let saved_ms = (clock.now() - t0) / os.ms(1)
+                if held {
+                    unhold(c)
+                }
+                os.warn("save $round: ${if held { "held" } else { "hot" }} $bytes bytes, answered in $answered_ms ms, saved in $saved_ms ms")
+                saves.push((held, path))
+                fake.until(120_000, "the writing turn's end", { w => ended_turn(w, chat, t) })
+            }
+            // the seam: the tool wrote in its agent's work directory, not in Hermes' home
+            assert c.exec(["test", "-f", "/data/work/juniper--k3x9/tool.db"]) // the tool's database is the agent's work: {}
+            let held_torn = 0u64
+            let held_dbs = 0u64
+            let hot_torn = 0u64
+            let hot_dbs = 0u64
+            let other_torn = 0u64
+            let others = 0u64
+            for (held, path) in saves {
+                let t = clock.now()
+                let (code, said, found) = restore_and_check(hermes_tag(), path)
+                let torn = seq.keep(found, { f => js.at(f, "ok") != js.yes(true) })
+                os.warn("$path: check $code in ${(clock.now() - t) / os.ms(1)} ms (${base.trimmed(said)}); ${found.len()} SQLite files, torn: ${listed(torn)}")
+                let ours = seq.keep(found, { f => hermes_db(f) }).len()
+                let ours_torn = seq.keep(torn, { f => hermes_db(f) }).len()
+                assert ours > 0 // a save holds Hermes' databases: {files:?}
+                if held {
+                    assert code == 0 // the image's check of a held save passes: {said}
+                    held_dbs += ours
+                    held_torn += ours_torn
+                } else {
+                    hot_dbs += ours
+                    hot_torn += ours_torn
+                }
+                others += found.len() - ours
+                other_torn += torn.len() - ours_torn
+            }
+            os.warn("tear rate: Hermes' databases held $held_torn/$held_dbs, hot $hot_torn/$hot_dbs; other SQLite files $other_torn/$others")
+            assert held_torn == 0 // a held save's databases are whole
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// What the hold's answer leaves out, or the test's end without one.
+fn held_of(c: Container) -> Vec<str> needs { bridge.All } {
+    let answer = hold(c)
+    if answer.is_none() {
+        lost(c, "no answer to the hold; the container said:\n${c.logs()}")
+    }
+    answer ?? []
+}
+
+/// The files under `/data`, each path with its size and time, but those
+/// `leave` names (the hold's answer: anchored paths, `/` being `/data`).
+/// (Rust: `files`, a name of the machine's here.)
+fn files_of(c: Container, leave: [str]) -> sorted.Map<str, str> needs { bridge.All } {
+    let listed = c.exec_out(["sh", "-c", "find /data -type f -printf '%s %T@ %p\\n'"])
+    let all: sorted.Map<str, str> = sorted.Map.new()
+    for line in listed.lines() {
+        let .Some((size, rest)) = base.split_once(line, " ") else { continue }
+        let .Some((time, path)) = base.split_once(rest, " ") else { continue }
+        if !(path.starts_with("/data") && seq.has(leave, base.cut_start(path, "/data"))) {
+            let _ = all.insert(path, "$size $time")
+        }
+    }
+    all
+}
+
+/// The paths added, removed or changed from `before` to `after`.
+fn changed(before: sorted.Map<str, str>, after: sorted.Map<str, str>) -> Vec<str> {
+    let paths: sorted.Set<str> = sorted.Set.new()
+    for (p, was) in before.entries_view() {
+        if after.get(p) != .Some(was.clone()) {
+            let _ = paths.insert(p.clone())
+        }
+    }
+    for (p, _) in after.entries_view() {
+        if !before.contains(p) {
+            let _ = paths.insert(p.clone())
+        }
+    }
+    paths.list()
+}
+
+/// What Hermes' gateway writes on its own timers, which the hold cannot
+/// quiet (its gateway is not paused: P2), and which the save keeps as it
+/// reads it (docs/computers.md, "What changes under the hold"): each
+/// file replaced whole (a temp file beside it, fsynced, renamed over it, so
+/// a save has the old or the new, never a mix), appended (a log), an empty
+/// lock, or a copy only a broken config would read; and those temp files as
+/// they are written. Read from Hermes v0.21.5, measured idle:
+/// - its home's loop heartbeat (`state/gateway.heartbeat`, every 30 s), its
+///   runtime status (`gateway_state.json`, every 60 s) and its channel
+///   directory (`channel_directory.json`, every 5 minutes);
+/// - in its home and each profile's, its cron ticker's stamps and lock
+///   (`cron/ticker_*`, `cron/.tick.lock`, every 60 s, though its cron tool is
+///   off), its logs, and its last-known-good copy of the profile's config
+///   (`backups/config/config.yaml.good.<time>`): made once, in place, by the
+///   first read of a `config.yaml` whose bytes its newest copy lacks (on a
+///   first start, the gateway's catalog watcher's tick 30 s after it starts,
+///   which reads the config with the catalog off), and read only when that
+///   `config.yaml` will not parse, which the boot's never fail to do (each
+///   written whole at every start).
+fn kept_hot(path: str) -> bool {
+    if !path.starts_with("/data/hermes/") {
+        return false
+    }
+    let rel = base.cut_start(path, "/data/hermes/")
+    let home = !rel.starts_with("profiles/")
+    let rel = if home { rel } else { (base.split_once(base.cut_start(rel, "profiles/"), "/") ?? ("", "")).1 }
+    let (dir, name) = base.rsplit_once(rel, "/") ?? ("", rel.clone())
+    let temp = name.starts_with(".") && name.ends_with(".tmp")
+    let home_only = home && (seq.has(["state/gateway.heartbeat", "gateway_state.json", "channel_directory.json"], rel.clone()) || (temp && (dir == "" || dir == "state")))
+    let each_home = seq.has(["cron/ticker_heartbeat", "cron/ticker_last_success", "cron/ticker_last_error", "cron/.tick.lock"], rel.clone())
+        || (temp && dir == "cron")
+        || (dir == "logs" && name.contains(".log"))
+        || (dir == "backups/config" && name.starts_with("config.yaml.good."))
+    home_only || each_home
+}
+
+/// What changed under `/data` while held that `kept_hot` does not explain.
+fn unexplained(changed: [str]) -> Vec<str> {
+    seq.keep(changed, { p => !kept_hot(p) })
+}
+
+/// Each of `paths` Hermes replaces whole, a state or a stamp, read now:
+/// whole, it parses as JSON; a stamp is its epoch, a number, and the
+/// cron ticker's heartbeat its writer's pid after it (`<epoch> <pid>`, since
+/// Hermes v0.21.6).
+fn whole(c: Container, paths: [str]) needs { bridge.All } {
+    for p in paths {
+        let stamps = ["/gateway.heartbeat", "/ticker_heartbeat", "/ticker_last_success", "/ticker_last_error"]
+        if !p.ends_with(".json") && !stamps.any({ s => p.ends_with(s) }) {
+            continue
+        }
+        let (code, text) = c.exec_code(["cat", p.clone()])
+        if code != 0 {
+            continue
+        }
+        let (epoch, pid) = base.split_once(text, " ") ?? ("", "")
+        let stamp = p.ends_with("/ticker_heartbeat") && (try std.num.parse_f64(epoch)).is_ok() && nums.read_u32(base.trimmed(pid)).is_some()
+        if !stamp && (try js.parse(text)).is_err() {
+            lost(c, "$p is whole: ${base.quoted(text)}")
+        }
+    }
+}
+
+/// The listing without a database's journals and what Hermes' timers keep.
+priv fn settled(all: sorted.Map<str, str>) -> sorted.Map<str, str> {
+    let out: sorted.Map<str, str> = sorted.Map.new()
+    for (p, v) in all.entries_view() {
+        if ![".db-wal", ".db-shm", ".db-journal"].any({ s => p.ends_with(s) }) && !kept_hot(p) {
+            let _ = out.insert(p.clone(), v.clone())
+        }
+    }
+    out
+}
+
+/// The caches Hermes' model-catalog refresh writes into the gateway's home.
+const CATALOG_CACHES: [str; 4] = ["model_catalog.json", "openrouter_curated_catalog.json", "nous_recommended_cache.json", "reasoning_caps.json"]
+
+/// A hold kept this long, and until Hermes' heartbeat (every 30 s) and its
+/// cron ticker (every 60 s, as its status is) have both run inside it, sees
+/// each of Hermes' own idle timers but its 5-minute one, and the image's own
+/// repo sync (every 60 s) were the hold not to quiet it: every run sees the
+/// same. Past `HELD_MAX_MS` without them, the test fails.
+const HELD_MS: u64 = 65_000
+
+const HELD_MAX_MS: u64 = 150_000
+
+/// Two of Hermes' timers, each seen rewritten inside the hold.
+const TIMERS: [str; 2] = ["/data/hermes/state/gateway.heartbeat", "/data/hermes/cron/ticker_heartbeat"]
+
+/// Goal: once the guest says `held`, no file its save keeps changes
+/// but what Hermes' gateway rewrites on its own timers, each whole
+/// (`kept_hot`): the bridge claims nothing, the sync, the skills and the
+/// agents' reads start no round, and the copy is done before the answer.
+/// Hermes' gateway is not paused (P2: it cannot be asked), so the hold comes
+/// between turns; what Hermes writes on its own while idle in a database
+/// (its kanban dispatcher opens its board's on a timer, making its `-wal`
+/// and `-shm`) is in the files its answer names, which the save leaves out
+/// (their copies kept). Its model-catalog refresh, which on 2026-10-07
+/// rewrote four caches inside this test's hold (then 5 s, landing in it
+/// only in a slow run), is off, and Node's compile cache is out of `/data`.
+/// Method: an idle Hermes held, a listing of the files under `/data` (each
+/// path, size and time) but those the answer names, then another at least
+/// `HELD_MS` later, once Hermes' heartbeat and cron ticker have both run:
+/// past every one of those timers, so every run sees them inside the hold,
+/// whenever it began. Then a message said while it is held is not
+/// claimed until the hold goes (its bridge records it, unclaimed: its state
+/// file is rewritten, whole).
+@tag("docker")
+test "held nothing under data changes" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            // between turns: once Hermes' start-up writes are done (its lazy
+            // packages; its kanban dispatcher makes its board's database some
+            // seconds after the gateway starts), two windows of three seconds with
+            // no file changed but a database's journal and what Hermes' timers keep
+
+            let quiet = clock.now()
+            // bounded: two minutes
+            while !c.exec(["test", "-f", "/data/hermes/kanban.db"]) {
+                assert (clock.now() - quiet) < os.secs(120) // Hermes never made its kanban board's database
+                let _ = task.sleep(os.secs(1))
+            }
+            let last = settled(files_of(c, []))
+            let still = 0u64
+            for _ in 0..40 {
+                let _ = task.sleep(os.secs(3))
+                let now = settled(files_of(c, []))
+                still = if now == last { still + 1 } else { 0 }
+                if still >= 2 {
+                    break
+                }
+                last = now
+            }
+            os.warn("hermes: /data quiet ${(clock.now() - quiet) / os.ms(1)} ms after its first reply")
+            let left_out = held_of(c)
+            // the databases it copied, and the caches a save leaves out: folders,
+            // never a file of a person's (held.rs, `caches`)
+            let databases = seq.keep(left_out, { l => l.contains(".db") })
+            let caches = seq.keep(left_out, { l => !l.contains(".db") })
+            assert seq.has(databases, "/hermes/profiles/juniper--k3x9/state.db") && databases.all({ l => l.starts_with("/hermes/") }) // it names exactly the databases it copied: {left_out:?}
+            assert seq.has(caches, "/hermes/.cache/pip/") && caches.all({ l => l.ends_with("/") }) // the rest it names are cache folders: {caches:?}
+            assert c.exec(["test", "-f", "/data/held-copies/manifest.json"]) // its copies are made before it answers
+            let before = files_of(c, left_out)
+            let held = clock.now()
+            // bounded by HELD_MAX_MS
+            let seen = loop {
+                let _ = task.sleep(os.secs(5))
+                let seen = changed(before, files_of(c, left_out))
+                let fired = TIMERS[..].all({ t => seq.has(seen, t) })
+                if fired && (clock.now() - held) >= os.ms(HELD_MS) {
+                    break seen
+                }
+                if clock.now() - held >= os.ms(HELD_MAX_MS) {
+                    lost(c, "Hermes' timers ran inside the hold (${base.quoted_all(TIMERS[..])}): ${base.quoted_all(seen)}")
+                }
+            }
+            os.warn("hermes: changed in ${(clock.now() - held) / os.ms(1)} ms held: ${base.quoted_all(seen)}")
+            if !unexplained(seen).is_empty() {
+                lost(c, "a file the save keeps changed while held, not one Hermes' timers rewrite whole: ${base.quoted_all(unexplained(seen))} (all changed: ${base.quoted_all(seen)})")
+            }
+            whole(c, seen)
+            // its catalogs, refreshed 30 s after the gateway started had they been
+            // on, are not; Node's compile cache (its `npx --version` probes ran with
+            // the first turn) is under /tmp
+            for cache in CATALOG_CACHES {
+                assert !c.exec(["test", "-e", "/data/hermes/cache/$cache"]) // no catalog refresh wrote {cache}
+            }
+            assert base.trimmed(c.exec_out(["find", "/data", "-name", "node-compile-cache"])) == "" // Node's compile cache is not under /data
+            assert !base.trimmed(c.exec_out(["find", "/tmp/node-compile-cache", "-type", "f"])).is_empty() // it is under /tmp, where npm's start put it
+            // a message as it is held: recorded, never claimed while held
+            let said = says(fake, chat, "said while held")
+            let t = turn_of("juniper--k3x9", chat, said)
+            let _ = task.sleep(os.secs(5))
+            assert work_of(fake.seen(), chat, "turn.start", t).is_empty()
+            unhold(c)
+            fake.until(120_000, "the message answered once the hold goes", { w => ended_turn(w, chat, t) })
+            // the boot sees the hold go on its own poll (every 100 ms), apart from
+            // the bridge's: waited for, bounded, not a fixed time
+            let gone = clock.now()
+            while c.exec(["test", "-e", "/data/held-copies"]) {
+                assert (clock.now() - gone) < os.secs(10) // the copies go with the hold
+                let _ = task.sleep(os.ms(100))
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}

@@ -1,0 +1,5 @@
+/// What the native programs take from tokio, hyper, reqwest, tungstenite
+/// and rusqlite's neighbours, over Blood's std and `fragment.os`.
+/// `needs { task.All }` in a function, `provide { task.Host }` in a root.
+Package { name: "fragment.native", deps: [Dep { name: "tls", source: .Path { path: "../tls" } }, Dep { name: "time", source: .Path { path: "../time" } }, Dep { name: "fragment.base", source: .Path { path: "../base" } }, Dep { name: "fragment.os", source: .Path { path: "../os" }, allow_ffi: true }], ffi: Ffi { symbols: ["native_watch_*"],
+    macos: Link { c_sources: ["c/watch.c"], frameworks: ["CoreServices"] }, linux: Link { c_sources: ["c/watch.c"] } } }

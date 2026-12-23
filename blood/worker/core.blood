@@ -1,0 +1,83 @@
+/// What every other file here leans on: a program's own broken promise, the
+/// host's answers, and what it threw.
+namespace worker
+
+/// Stops the program over a broken promise of its own (Rust's `panic!`),
+/// said on the console first: a Wasm trap alone says only `unreachable`.
+/// The instance is not used again (README.md, "A trap").
+pub fn broken<T>(why: str) -> T needs { Host } {
+    Host.broken(base.bytes(why))
+    base.broken(why)
+}
+
+/// The host answered a length: what it holds, copied out.
+fn taken(len: i32) -> Vec<u8> needs { Host } {
+    assert len >= 0
+    let out: Vec<u8> = std.Vec.filled(len.to_u64(), 0u8)
+    Host.taken(mut out)
+    out
+}
+
+/// `taken` as text: the host made it with a `TextEncoder`, so it is UTF-8.
+fn taken_text(len: i32) -> str needs { Host } {
+    std.text.from_utf8(taken(len)) catch { _ => broken("the host's text is not UTF-8") }
+}
+
+/// What the last call threw, as this package's errors are: its words.
+fn thrown() -> base.Oops needs { Host } {
+    base.oops(JsValue { id: Host.js_thrown() }.said())
+}
+
+/// A handle the host gave, or what it threw.
+fn given(id: u32) -> JsValue needs { Host } fails { base.Oops } {
+    if id == 0 { fail thrown() }
+    JsValue { id }
+}
+
+/// A call that answers nothing.
+fn done(code: i32) needs { Host } fails { base.Oops } {
+    if code == FAILED { fail thrown() }
+}
+
+/// `on.method(a, b)`, of texts, that answers nothing.
+@inline(never)
+fn tell(on: JsValue, method: str, a: str, b: str) needs { Host } fails { base.Oops } {
+    if Host.tell(on.id, base.bytes(method), base.bytes(a), base.bytes(b)) == FAILED { fail thrown() }
+}
+
+/// A call that answers text, or that there is none.
+fn maybe_text(len: i32) -> Option<str> needs { Host } fails { base.Oops } {
+    if len == FAILED { fail thrown() }
+    if len == NONE { return .None }
+    .Some(taken_text(len))
+}
+
+/// A call that answers bytes, or that there are none.
+fn maybe_bytes(len: i32) -> Option<Vec<u8>> needs { Host } fails { base.Oops } {
+    if len == FAILED { fail thrown() }
+    if len == NONE { return .None }
+    .Some(taken(len))
+}
+
+/// What `Error` is in workers-rs, where the cell makes one or takes one by
+/// name (a WebSocket's, a handler's). Every call here fails with
+/// `base.Oops`, its words as workers-rs prints them.
+pub enum Error {
+    RustError(str),
+    JsError(str),
+    Json(str, u16),
+}
+
+impl Show for Error {
+    fn show(e: Error, mut out: str) {
+        match e {
+            .RustError(says) => out.push(says),
+            .JsError(says) => out.push(says),
+            .Json(says, status) => out.push("$says (status: $status)"),
+        }
+    }
+}
+
+pub fn Error.oops(e: Error) -> base.Oops {
+    base.oops(std.text.show(e))
+}

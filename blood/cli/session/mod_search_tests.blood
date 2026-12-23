@@ -1,0 +1,297 @@
+/// `session`'s tests of an archive's search after an import.
+namespace fragment.cli.session
+
+/// Search put right by an import of these, their spool gone after it.
+priv fn synced(c: fragment.cli.api.Client, move sessions: Vec<fragment.core.session.Session>) -> fragment.cli.session.search.Searched needs { fcli.All } {
+    let spool = spooled(sessions)
+    defer { spool.free() }
+    let s = fragment.cli.session.search.sync(c, NAME, spool)
+    s
+}
+
+/// How often a conversation was written to search since this was last asked.
+priv fn upserts(mock: fragment.fakes.codestorage.CodeStorage) -> u32 {
+    mock.take_requests("").get("POST upsert") ?? 0
+}
+
+/// What search holds at `source`.
+priv fn searched(mock: fragment.fakes.codestorage.CodeStorage, source: str) -> Option<fragment.fakes.search.Held> {
+    mock.search_index(NAME, { mut ix => ix.sources.get(source) }) ?? .None
+}
+
+/// The revision search holds `source` at.
+priv fn revision(mock: fragment.fakes.codestorage.CodeStorage, source: str) -> Option<str> {
+    match searched(mock, source) { .Some(h) => .Some(h.revision.clone()), .None => .None }
+}
+
+/// A source search holds, of nothing but its revision.
+priv fn held_at(revision: str) -> fragment.fakes.search.Held {
+    fragment.fakes.search.Held { revision: revision.clone(), title: .None, at: .None, fields: sorted.Map.new<str, str>(), sections: [] }
+}
+
+/// Goal: an import leaves its archive's search holding each of its
+/// conversations as it is, and nothing else of the archive's: valid,
+/// replay, update, an index lost (repaired from the archive's own
+/// files), a conversation gone, and a host without search (skipped, the
+/// import standing). Method: the search fake behind the host's routes.
+test "an import puts its archives search right" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        let _ = wrote(c, [chat("a", "2026-10-01T09:00:00Z", ["hello", "hi"])])?
+        let skipped = synced(c, [])
+        assert (skipped is .Skipped { why } && why.contains("no search")) // {skipped:?}
+
+        mock.enable_search(NAME)
+        let spool = spooled([chat("a", "2026-10-01T09:00:00Z", ["hello", "hi"]), session("r", fragment.core.session.Kind.Cron, "2026-10-02T06:00:00Z", ["digest"])])
+        defer { spool.free() }
+        let _ = write(c, NAME, spool)?
+        let _ = upserts(mock)
+        let s = fragment.cli.session.search.sync(c, NAME, spool)
+        assert (s is .Written { written: 2, unchanged: 0, unresolved: 0, .. }) // {s:?}
+        let a = base.must(searched(mock, "sessions/hermes-a.json"), "search holds it")
+        assert a.revision == sha(file_of(chat("a", "2026-10-01T09:00:00Z", ["hello", "hi"])))
+        assert a.sections[0].text == "Person: hello\nAgent: hi"
+        assert a.fields.get("kind") == .Some("chat")
+        assert upserts(mock) == 2
+
+        let _ = write(c, NAME, spool)?
+        let again = synced(c, [])
+        assert (again is .Written { written: 0, unchanged: 2, .. }) // {again:?}
+        assert upserts(mock) == 0 // a replay writes nothing
+
+        let later = spooled([chat("a", "2026-10-03T09:00:00Z", ["hello", "hi", "and peas?"])])
+        defer { later.free() }
+        let _ = write(c, NAME, later)?
+        assert (fragment.cli.session.search.sync(c, NAME, later) is .Written { written: 1, unchanged: 1, .. })
+        assert base.must(searched(mock, "sessions/hermes-a.json"), "search holds it").sections.len() == 2
+
+        let _ = mock.search_index(NAME, { mut ix => ix.sources.clear() })
+        let _ = mock.external_commit(NAME, "main", [(fragment.core.session.session_path("hermes-r"), .None)], "a conversation removed")
+        let _ = wrote(c, [])?
+        let other = held_at("1")
+        let _ = mock.search_index(NAME, { mut ix =>
+            let _ = ix.sources.insert("sessions/hermes-gone.json", other.clone())
+            let _ = ix.sources.insert("notes/x.md", other.clone())
+        })
+        let repaired = synced(c, [])
+        assert (repaired is .Written { written: 1, unchanged: 0, .. }) // {repaired:?}
+        assert searched(mock, "sessions/hermes-a.json").is_some() // read again from the archive
+        assert searched(mock, "sessions/hermes-gone.json").is_some() && searched(mock, "notes/x.md").is_some() // nothing deleted: the platform forgets a source when its file goes
+    }) }
+}
+
+/// `n` chats alike but for their ids: `named` and a number, `width` wide.
+priv fn many(named: str, n: u64, width: u64) -> Vec<fragment.core.session.Session> {
+    let out: Vec<fragment.core.session.Session> = []
+    for i in 0..n {
+        out.push(chat("$named${base.padded("$i", width)}", "2026-10-01T09:00:00Z", ["hello", "hi"]))
+    }
+    out
+}
+
+/// Goal (preview's embeddings rate limit): search's 429 with
+/// `retry_after_ms` is waited out, every writer holding to one time,
+/// and the import carries on: each conversation written, none refused,
+/// a refused write sent again. Method: the fake refuses the first two
+/// writes, 80 ms each.
+test "an import waits out searchs rate limit and carries on" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        mock.enable_search(NAME)
+        let spool = spooled(many("r", 3, 1))
+        defer { spool.free() }
+        let _ = write(c, NAME, spool)?
+        let _ = mock.search_index(NAME, { mut ix => ix.rate_limited = [80, 80] })
+        let _ = mock.take_requests("")
+        let began = clock.now()
+        let s = fragment.cli.session.search.sync(c, NAME, spool)
+        let sent = upserts(mock)
+        assert (s is .Written { written: 3, refused_count: 0, unresolved: 0, .. }) // {s:?}
+        assert sent == 5 // each write refused for the limit is sent again, once
+        assert clock.now() - began >= os.ms(80) // the wait is waited: {:?}
+        assert mock.search_index(NAME, { mut ix => ix.sources.len() }) == .Some(3)
+    }) }
+}
+
+/// Goal: a write refused for the rate limit `RATE_WAITS_MAX` times in a
+/// row is counted refused, saying why, and the import stands. Method:
+/// one conversation, the fake refusing every write, 1 ms each.
+test "a write rate limited past its waits is counted refused" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        mock.enable_search(NAME)
+        let spool = spooled([chat("r", "2026-10-01T09:00:00Z", ["hello"])])
+        defer { spool.free() }
+        let _ = write(c, NAME, spool)?
+        let _ = mock.search_index(NAME, { mut ix => ix.rate_limited = Vec.filled(fragment.cli.session.search.RATE_WAITS_MAX + 1, 1u64) })
+        let _ = mock.take_requests("")
+        let s = fragment.cli.session.search.sync(c, NAME, spool)
+        let sent = upserts(mock)
+        assert (s is .Written { written: 0, refused_count: 1, refused, .. } && refused[0].why.contains("rate limited")) // {s:?}
+        assert sent == fragment.cli.session.search.RATE_WAITS_MAX + 1 // waited out RATE_WAITS_MAX times, then refused
+    }) }
+}
+
+/// A search that is full (507) is sent no more: the import's writes
+/// stop there, and each conversation not written is counted refused.
+test "an import stops writing once search is full" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        mock.enable_search(NAME)
+        let spool = spooled(many("c", 40, 2))
+        defer { spool.free() }
+        let _ = write(c, NAME, spool)?
+        let _ = mock.search_index(NAME, { mut ix => ix.chunks_max = .Some(1) })
+        let _ = mock.take_requests("")
+        let s = fragment.cli.session.search.sync(c, NAME, spool)
+        let sent = upserts(mock)
+        assert (s is .Written { written: 1, refused_count: 39, refused, .. } && refused[0].why.contains("at most 1")) // {s:?}
+        assert sent < 40 // writes stop once search is full: {sent} of 40 sent
+    }) }
+}
+
+/// Goal: an import that pauses between its writes and its search, while
+/// another writes after it and puts search right, undoes nothing of the
+/// other's search: no older copy written back over a newer one, no
+/// conversation the other added removed. Method: import A writes `a`
+/// and pauses; B writes a newer `a` and a new `b`, then its search; A's
+/// search then.
+test "an import overtaken undoes nothing of a later ones search" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        mock.enable_search(NAME)
+        let first = chat("a", "2026-10-01T09:00:00Z", ["hello"])
+        let newer = chat("a", "2026-10-03T09:00:00Z", ["hello", "and peas?"])
+        let added = chat("b", "2026-10-03T10:00:00Z", ["beans"])
+        let a_spool = spooled([first.clone()])
+        defer { a_spool.free() }
+        let _ = write(c, NAME, a_spool)?
+        let b_spool = spooled([newer.clone(), added.clone()])
+        defer { b_spool.free() }
+        let _ = write(c, NAME, b_spool)?
+        let _ = fragment.cli.session.search.sync(c, NAME, b_spool)
+        let resumed = fragment.cli.session.search.sync(c, NAME, a_spool)
+        assert revision(mock, "sessions/hermes-a.json") == .Some(sha(file_of(newer))) // no older copy written back: {resumed:?}
+        assert revision(mock, "sessions/hermes-b.json") == .Some(sha(file_of(added))) // no conversation the other added removed: {resumed:?}
+    }) }
+}
+
+/// Goal: a conversation another import wrote to search between this
+/// one's reading search and writing it is left as the other wrote it:
+/// this one's write names the revision it read (`replaces`), and is
+/// refused, overtaken (`sync` reads anew then). Method: search read holding `a`'s
+/// first copy; another import's newer copy written to the archive and
+/// search since; this import's write of the first copy then.
+test "a write overtaken leaves the others as it wrote it" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        mock.enable_search(NAME)
+        let first = chat("a", "2026-10-01T09:00:00Z", ["hello"])
+        let newer = chat("a", "2026-10-03T09:00:00Z", ["hello", "and peas?"])
+        let spool = spooled([first.clone()])
+        defer { spool.free() }
+        let _ = write(c, NAME, spool)?
+        let _ = fragment.cli.session.search.sync(c, NAME, spool)
+        let read = sha(file_of(first))
+        let other = spooled([newer.clone()])
+        defer { other.free() }
+        let _ = write(c, NAME, other)?
+        let _ = fragment.cli.session.search.sync(c, NAME, other)
+        let storage = fragment.cli.codestorage.CodeStorage.connect(c, NAME, fragment.cli.codestorage.Wants.Write)?
+        let head = base.must(storage.branch_head(fragment.cli.codestorage.MAIN)?, "main has a head")
+        let entry = base.must(spool.entries.get("hermes-a"), "it is spooled")
+        let wrote = fragment.cli.session.search.write_one(c, NAME, spool, storage, fragment.cli.blobs.Blobs.new(c, NAME), head, "hermes-a", entry, read)?
+        assert wrote == fragment.cli.session.search.Wrote.Overtaken
+        let now = revision(mock, "sessions/hermes-a.json")
+        assert now == .Some(sha(file_of(newer))) // the other's write stands
+    }) }
+}
+
+/// Goal (#774's review): whichever of two imports' writes to search
+/// lands first, search ends holding the archive's copy, the newer: for
+/// a conversation search held no copy of, and for one it held an older
+/// copy of. Method: import A holds `a`'s older copy, B its newer, which
+/// B commits after A read the archive. Older first: B's search, A's
+/// write of the older copy landing just ahead of B's write (B
+/// overtaken, then reading anew). Newer first: A's search, B's commit
+/// and write landing just ahead of A's write (A overtaken, then finding
+/// search as the archive is).
+test "search ends as the archive whichever imports write lands first" {
+    provide { fcli.Host } {
+        for held_before in [false, true] {
+            for older_first in [true, false] {
+                fragment.cli.mockcs.with({ mock =>
+                    let c = archived_host(mock)
+                    assert lands_first(mock, c, held_before, older_first) == ""
+                })
+            }
+        }
+    }
+}
+
+/// One of the four cases: nothing when search ends as the archive, else
+/// what it ended as.
+priv fn lands_first(mock: fragment.fakes.codestorage.CodeStorage, c: fragment.cli.api.Client, held_before: bool, older_first: bool) -> str needs { fcli.All } {
+    let path = fragment.core.session.session_path("hermes-a")
+    let first = chat("a", "2026-10-01T09:00:00Z", ["hello"])
+    let older = chat("a", "2026-10-02T09:00:00Z", ["hello", "beans?"])
+    let newer = chat("a", "2026-10-03T09:00:00Z", ["hello", "beans?", "and peas?"])
+    let case = "search held a copy before: $held_before; the older write first: $older_first"
+    mock.enable_search(NAME)
+    if held_before {
+        let spool = spooled([first])
+        defer { spool.free() }
+        let _ = base.sure(try write(c, NAME, spool), case)
+        let _ = fragment.cli.session.search.sync(c, NAME, spool)
+    }
+    let a_spool = spooled([older.clone()])
+    defer { a_spool.free() }
+    let _ = base.sure(try write(c, NAME, a_spool), case)
+    let s = if older_first {
+        let b_spool = spooled([newer.clone()])
+        defer { b_spool.free() }
+        let _ = base.sure(try write(c, NAME, b_spool), case)
+        mock.land_before_upserts(NAME, [fragment.fakes.codestorage.Ahead { commit: [], source: .Some((path.clone(), held_at(sha(file_of(older))))) }])
+        let s = fragment.cli.session.search.sync(c, NAME, b_spool)
+        s
+    } else {
+        mock.land_before_upserts(NAME, [fragment.fakes.codestorage.Ahead {
+            commit: [(path.clone(), .Some(file_of(newer)))],
+            source: .Some((path.clone(), held_at(sha(file_of(newer))))),
+        }])
+        let s = fragment.cli.session.search.sync(c, NAME, a_spool)
+        s
+    }
+    let now = revision(mock, path)
+    if now != .Some(sha(file_of(newer))) || !(s is .Written { unresolved: 0, .. }) {
+        return "$case: ${js.raw_of(s)}, at $now"
+    }
+    ""
+}
+
+/// Goal: an import whose write is overtaken at every pass stops after
+/// `PASSES_MAX` of them and says so, its other work standing. Method:
+/// another writer's write of the conversation lands just ahead of each
+/// of this one's.
+test "a write overtaken every pass stops and is said unresolved" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        mock.enable_search(NAME)
+        let spool = spooled([chat("a", "2026-10-01T09:00:00Z", ["hello"])])
+        defer { spool.free() }
+        let _ = write(c, NAME, spool)?
+        let ahead: Vec<fragment.fakes.codestorage.Ahead> = []
+        for n in 0..fragment.cli.session.search.PASSES_MAX + 1 {
+            ahead.push(fragment.fakes.codestorage.Ahead {
+                commit: [],
+                source: .Some((fragment.core.session.session_path("hermes-a"), held_at("other-$n"))),
+            })
+        }
+        mock.land_before_upserts(NAME, ahead)
+        let _ = mock.take_requests("")
+        let s = fragment.cli.session.search.sync(c, NAME, spool)
+        let sent = upserts(mock)
+        assert (s is .Written { written: 0, unresolved: 1, refused_count: 0, .. }) // {s:?}
+        assert sent == fragment.cli.session.search.PASSES_MAX // one write a pass, and no pass more
+    }) }
+}

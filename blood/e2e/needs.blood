@@ -1,0 +1,201 @@
+/// What a section needs to run (`Suite::section`), so a run's set is
+/// chosen by where it runs, never by a hand-kept list. A local run has
+/// everything; one on celld everything but the move, and its computers only
+/// on a krun engine; a hosted one (a branch deployment on real vendors) has the levers its
+/// test secret opens, Chrome when it is installed, and the computers,
+/// doors and models its deployment offers, and nothing that stands in for a vendor
+/// or controls the node.
+namespace fragment.e2e.needs
+
+/// One thing a section needs.
+@derive(Copy, Eq, Ord)
+pub enum Need {
+    /// A vendor fake it writes or scripts: code.storage's git,
+    /// the scripted model, WorkOS beyond sign-in (Pipes' accounts), the
+    /// push service, the swap's upstream, a local server a job fetches.
+    Fakes,
+    /// The node itself: crashed, restarted, or started with settings of its
+    /// own (another shape, test-sized limits, a path-mode fleet), or its
+    /// local address and clock.
+    Node,
+    /// The whole deployment: a lever on the registry (held down, slowed,
+    /// its sign-ins filled), its operator's key, or its own secrets. On a
+    /// shared preview these reach everyone.
+    Deployment,
+    /// `/api/test/*` levers on the section's own fragments, people and
+    /// ledgers: a preview has them when deployed with a test secret.
+    Levers,
+    /// Docker on this machine.
+    LocalDocker,
+    /// Headless Chrome on this machine.
+    Chrome,
+    /// Computers: the stub image locally, the deployment's own (Hermes) hosted.
+    Computers,
+    /// SimpleX doors (cell/door.mjs): their image built for a local stack
+    /// that names their lane (`Fleet::doors`), the deployment's own hosted.
+    Doors,
+    /// Real models through the deployment's gateway: hosted, each call is
+    /// paid, from the run's budget (`--max-paid-calls`).
+    Models,
+    /// The platform on a site of its own, cross-site from the fragments (as
+    /// fragment.club is from fragment.boats, and the local node's
+    /// 127.0.0.1 from `*.fragment.localhost`). A branch preview puts both
+    /// in one zone: one site.
+    TwoSites,
+    /// A real agent: the deployment's own image (our Hermes) answered by a
+    /// real model, as a person's agent runs. Only a preview has one: a
+    /// local run's computers answer through the scripted model (the stub,
+    /// or the hermes section's Hermes), and so do a rehearsal's.
+    RealAgent,
+    /// An operator key of the deployment's that no person holds (its
+    /// config's `operators` lists it; the run's `--operator-key-file` holds
+    /// it): a wipe's (docs/api.md, Operators). A local run makes one; a
+    /// hosted run has one when it is given its file.
+    Operator,
+    /// The finite.computer move, configured (a fleet's `migrations`): off
+    /// on a self-hosted deployment, which has nothing to move from.
+    Move,
+    /// Computers on disks (docs/computers.md, "A disk"): a container given
+    /// FUSE and a loop device, which krun's microVMs give and workerd's
+    /// Docker does not (no `/dev/fuse`); hosted, a deployment whose new
+    /// computers go on disks (its config's `computers.disks`).
+    Disks,
+}
+
+pub const Need.ALL: [Need; 14] = [
+    Need.Fakes,
+    Need.Node,
+    Need.Deployment,
+    Need.Levers,
+    Need.LocalDocker,
+    Need.Chrome,
+    Need.Computers,
+    Need.Doors,
+    Need.Models,
+    Need.TwoSites,
+    Need.RealAgent,
+    Need.Operator,
+    Need.Move,
+    Need.Disks,
+]
+
+/// Whether a section of `planned` that would run needs or uses this.
+pub fn Need.used_by(move me: Need, planned: [fragment.e2e.Planned]) -> bool {
+    planned.any({ p => p.skip.is_none() && (p.needs.contains(me) || p.uses.contains(me)) })
+}
+
+pub fn Need.name(move me: Need) -> str {
+    match me {
+        .Fakes => "fakes",
+        .Node => "node",
+        .Deployment => "deployment",
+        .Levers => "levers",
+        .LocalDocker => "local-docker",
+        .Chrome => "chrome",
+        .Computers => "computers",
+        .Doors => "doors",
+        .Models => "models",
+        .TwoSites => "two-sites",
+        .RealAgent => "real-agent",
+        .Operator => "operator",
+        .Move => "move",
+        .Disks => "disks",
+    }
+}
+
+/// What a hosted run's deployment and machine offer.
+@derive(Copy, Eq)
+pub struct Offers {
+    /// The run carries the deployment's test secret.
+    pub levers: bool,
+    /// The deployment makes computers (its config's `computers`).
+    pub computers: bool,
+    /// Its new computers go on disks (its config's `computers.disks`).
+    pub disks: bool,
+    /// The deployment runs SimpleX doors (its config's `doors`).
+    pub doors: bool,
+    /// The deployment calls models (its config's `ai_gateway`), and the run
+    /// may lend paid calls.
+    pub models: bool,
+    /// Chrome is installed here.
+    pub chrome: bool,
+    /// Its computers are real agents (a preview's own image on a real
+    /// model, with paid calls to lend), not a rehearsal's scripted ones.
+    pub real_agent: bool,
+    /// The run holds an operator key the deployment lists and no person
+    /// holds (`--operator-key-file`).
+    pub operator: bool,
+}
+
+/// Where a run runs.
+@derive(Copy, Eq)
+pub enum Rung {
+    /// Under `wrangler dev`, with the fakes: everything.
+    Local,
+    /// Under `celld dev`, with the fakes (`FRAGMENT_E2E_RUNTIME=celld`;
+    /// docs/self-host.md, seam 1): everything but the move, and the
+    /// runtime's own containers only when its node runs computers, on this
+    /// machine's krun engine (`CELLD_CONTAINER_ENGINE=krun:<socket>`; seam
+    /// 2), where the node builds their images too, with BuildKit in a
+    /// microVM of that engine: such a run asks Docker nothing.
+    Celld { computers: bool },
+    /// A branch deployment on real vendors.
+    Hosted(Offers),
+}
+
+priv const NO_DISKS_HERE: str = "it needs computers on disks, whose container has FUSE and a loop device: krun's microVMs give them (FRAGMENT_E2E_RUNTIME=celld, CELLD_CONTAINER_ENGINE=krun:<socket>), workerd's Docker does not (no /dev/fuse)"
+
+priv const NO_REAL_AGENT: str = "it needs a real agent (our Hermes image on a real model), which only a preview has: a local run's computers answer through the scripted model"
+
+/// Why `need` is missing on `rung`, or `None` when it is there.
+pub fn missing(need: Need, rung: Rung) -> Option<str> {
+    let offers = match rung {
+        .Local => {
+            return match need {
+                .RealAgent => .Some(NO_REAL_AGENT),
+                .Disks => .Some(NO_DISKS_HERE),
+                _ => .None,
+            }
+        }
+        .Celld { computers } => {
+            return match need {
+                .RealAgent => .Some(NO_REAL_AGENT),
+                .LocalDocker | .Computers | .Doors | .Disks if !computers => .Some("it needs the runtime's own containers, and this celld node runs none: a computer needs egress intercepts and snapshots, which only the krun engine has (CELLD_CONTAINER_ENGINE=krun:<socket>; docs/self-host.md, seam 2)"),
+                .Move => .Some("it needs the finite.computer move, which is off on a self-hosted deployment: nothing to move from (docs/self-host.md)"),
+                _ => .None,
+            }
+        }
+        .Hosted(offers) => offers,
+    }
+    match need {
+        .Fakes => .Some("it needs the vendor fakes (a scripted model, code.storage's git, WorkOS' accounts, the push service, a local upstream), which only a local run has"),
+        .Node => .Some("it needs the node itself (a crash, a restart, settings of its own, its local address or clock), which only a local run has"),
+        .Deployment => .Some("it needs the whole deployment (a lever on its registry, its operator's key, its secrets), which a shared preview never lends a run"),
+        .LocalDocker => .Some("it needs Docker on this machine (the stub image's scripted runtime), which a hosted run does not use"),
+        .TwoSites => .Some("it needs the platform cross-site from the fragments, and a branch preview puts both in one zone"),
+        .Levers if !offers.levers => .Some("it needs the deployment's test levers, and the run has no test secret"),
+        .Chrome if !offers.chrome => .Some("it needs Chrome, and none is installed here"),
+        .Computers if !offers.computers => .Some("it needs computers, and the deployment makes none (no `computers` in its config)"),
+        .Disks if !offers.disks => .Some("it needs computers on disks, and the deployment's new computers are not (its config's `computers.disks` does not name its default image)"),
+        .Doors if !offers.doors => .Some("it needs SimpleX doors, and the deployment runs none (no `doors` in its config)"),
+        .Models if !offers.models => .Some("it needs models, and the deployment calls none (no `ai_gateway` in its config), or the run lends no paid calls"),
+        .RealAgent if !offers.real_agent => {
+            .Some("it needs a real agent (the deployment's own image on a real model), and this run has none: a rehearsal's computers answer through the scripted model, or the deployment makes no computers or calls no models")
+        }
+        .Operator if !offers.operator => {
+            .Some("it needs an operator key the deployment lists and no person holds (`--operator-key-file <file>`, its npub in the config's `operators`), and the run has none")
+        }
+        .Levers | .Chrome | .Computers | .Disks | .Doors | .Models | .RealAgent | .Operator | .Move => .None,
+    }
+}
+
+/// The first of `needs` missing on `rung`, with why (`None`: the section
+/// runs). A hosted run without the levers runs nothing: its people sign in
+/// through them.
+pub fn unmet(needs: [Need], rung: Rung) -> Option<(Need, str)> {
+    if rung is .Hosted(Offers { levers: false, .. }) {
+        return .Some((Need.Levers, "the run has no test secret, and a hosted run's people sign in through the levers"))
+    }
+    seq.find_map(needs, { need => missing(need, rung).map({ move why => (need, why) }) })
+}
+

@@ -1,0 +1,57 @@
+namespace fragment.bridge.seen
+
+/// Goal: a marker reads back what was written, per chat; none is
+/// `None`; a name that is no chat's, or a file that is no turn's id, is
+/// none too; the runtime's memory's own directory is made when missing.
+/// What the runtime's user may leave there is never followed: a link
+/// as the marker, its temporary file, its directory or the memory's; a
+/// pipe is never waited on.
+test "a marker names the turn last handed" {
+    provide { bridge.Host } {
+        let root = paths.join(os.temp_dir(), "seen-${os.pid()}")
+        let _ = (try files.remove_dir_all(root))
+        files.create_dir_all(root)?
+        let memory = paths.join(root, "projects/-data-work-juniper--k3x9")
+        assert read(memory, "talk--k3x9") == .None // none yet
+        write(memory, "talk--k3x9", "aa11")?
+        write(memory, "talk--k3x9", "bb22")?
+        write(memory, "other--k3x9", "cc33")?
+        assert (read(memory, "talk--k3x9"), read(memory, "other--k3x9")) == (.Some("bb22"), .Some("cc33"))
+        assert (try write(memory, "../up", "dd44")).is_err() && read(memory, "../up").is_none() // a chat's name only
+        assert (try write(memory, "talk--k3x9", "a b")).is_err() // a turn's id only
+        files.write_text(paths.join(paths.join(memory, DIR), "odd--k3x9"), "not a turn\n")?
+        assert read(memory, "odd--k3x9") == .None
+        let outside = paths.join(root, "outside")
+        files.write_text(outside, "aa11")?
+        files.symlink(outside, paths.join(paths.join(memory, DIR), "linked--k3x9"))?
+        assert read(memory, "linked--k3x9") == .None // a link to a turn's id is no marker
+        files.symlink(outside, paths.join(paths.join(memory, DIR), ".linked--k3x9.tmp"))?
+        write(memory, "linked--k3x9", "ee55")?
+        assert (files.read_to_string(outside)?, read(memory, "linked--k3x9")) == ("aa11", .Some("ee55")) // written as a file of its own
+        assert (base.sure((try proc.Command.new("mkfifo").arg(paths.join(paths.join(memory, DIR), "piped--k3x9")).status()), "it is there")).success()
+        assert read(memory, "piped--k3x9") == .None // a pipe: never waited on
+        // a link as the marker's directory, or as the memory itself
+        let elsewhere = paths.join(root, "elsewhere")
+        files.create_dir(elsewhere)?
+        files.write_text(paths.join(elsewhere, "talk--k3x9"), "ff66")?
+        let swapped = paths.join(root, "swapped")
+        files.create_dir(swapped)?
+        files.symlink(elsewhere, paths.join(swapped, DIR))?
+        assert read(swapped, "talk--k3x9") == .None // a linked directory is not read through
+        assert (try write(swapped, "talk--k3x9", "aa77")).is_err() // nor written through
+        let linked = paths.join(root, "linked-memory")
+        files.symlink(swapped, linked)?
+        assert (try write(linked, "talk--k3x9", "aa88")).is_err() && read(linked, "talk--k3x9").is_none() // a memory that is a link is never used
+        assert files.read_to_string(paths.join(elsewhere, "talk--k3x9"))? == "ff66" // nothing outside was touched
+        // Alex's bot on #1358: a memory that is a link to one with a real
+        // marker's directory is never written through either
+        let real = paths.join(root, "real-memory")
+        files.create_dir_all(paths.join(real, DIR))?
+        files.write_text(paths.join(paths.join(real, DIR), "talk--k3x9"), "ff66")?
+        let to_real = paths.join(root, "to-real-memory")
+        files.symlink(real, to_real)?
+        assert (try write(to_real, "talk--k3x9", "aa99")).is_err() && read(to_real, "talk--k3x9").is_none()
+        assert files.read_to_string(paths.join(paths.join(real, DIR), "talk--k3x9"))? == "ff66" // nothing through it was touched
+        files.remove_dir_all(root)?
+    }
+}

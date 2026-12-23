@@ -1,0 +1,90 @@
+namespace fragment.e2e.needs
+
+priv const EVERYTHING: Offers = Offers { levers: true, computers: true, disks: true, doors: true, models: true, chrome: true, real_agent: true, operator: true }
+priv const NOTHING: Offers = Offers { levers: false, computers: false, disks: false, doors: false, models: false, chrome: false, real_agent: false, operator: false }
+
+/// A local run has everything but a real agent and disks: every other
+/// need is met, as before.
+test "a local run has everything but a real agent" {
+    let local: Vec<Need> = seq.keep(Need.ALL, { n => !(n is .RealAgent | .Disks) })
+    assert unmet(local, Rung.Local) == .None
+    for need in local {
+        assert missing(need, Rung.Local) == .None // {need:?}
+    }
+    // nor disks: workerd's Docker gives a container no FUSE
+    assert (missing(Need.Disks, Rung.Local) is .Some(why) && why.contains("/dev/fuse") && why.contains("krun"))
+}
+
+/// A celld node without an engine runs no containers of its own: no
+/// computers there. Everything else a local run has, it has, but the
+/// move; on the krun engine its computers too.
+test "celld has everything but the move and computers on krun" {
+    let bare = Rung.Celld { computers: false }
+    let krun = Rung.Celld { computers: true }
+    for need in Need.ALL {
+        let without = (need is .LocalDocker | .Computers | .Doors | .Disks | .RealAgent | .Move)
+        assert missing(need, bare).is_some() == without // {need:?}
+        let without = (need is .RealAgent | .Move)
+        assert missing(need, krun).is_some() == without // {need:?} on krun
+    }
+    let (need, why) = base.must(unmet([Need.Levers, Need.Computers], bare), "there is one")
+    assert need == Need.Computers
+    assert why.contains("seam 2") && why.contains("krun") // {why}
+    assert unmet([Need.Levers, Need.Computers, Need.LocalDocker, Need.Chrome], krun) == .None
+    assert unmet([Need.Fakes, Need.Node, Need.Deployment, Need.Chrome, Need.TwoSites, Need.Operator], bare) == .None
+}
+
+/// A real agent (our Hermes on a real model) is a preview's alone: a
+/// local run and a rehearsal answer through the scripted model.
+test "a real agent is a previews alone" {
+    let (need, why) = base.must(unmet([Need.Computers, Need.RealAgent], Rung.Local), "there is one")
+    assert need == Need.RealAgent
+    assert why.contains("scripted model") // {why}
+    let rehearsal = Offers { real_agent: false, ..EVERYTHING }
+    assert unmet([Need.Levers, Need.Computers, Need.Models, Need.RealAgent], Rung.Hosted(rehearsal)).map({ move pair => let (n, _) = pair; n }) == .Some(Need.RealAgent)
+    assert unmet([Need.Levers, Need.Computers, Need.Models, Need.RealAgent], Rung.Hosted(EVERYTHING)) == .None
+}
+
+/// A hosted run never has what stands in for a vendor or controls the
+/// node, the deployment, or local Docker, whatever its deployment offers.
+test "a hosted run never has the fakes the node or the deployment" {
+    for need in [Need.Fakes, Need.Node, Need.Deployment, Need.LocalDocker, Need.TwoSites] {
+        assert missing(need, Rung.Hosted(EVERYTHING)).is_some() // {need:?}
+        assert unmet([Need.Levers, need], Rung.Hosted(EVERYTHING)).map({ move pair => let (n, _) = pair; n }) == .Some(need)
+    }
+}
+
+/// Levers, Chrome, computers, doors, models and a real agent are there when offered.
+test "a hosted run has what its deployment offers" {
+    for need in [Need.Levers, Need.Chrome, Need.Computers, Need.Disks, Need.Doors, Need.Models, Need.RealAgent, Need.Operator] {
+        assert missing(need, Rung.Hosted(EVERYTHING)) == .None // {need:?}
+        assert missing(need, Rung.Hosted(NOTHING)).is_some() // {need:?}
+    }
+    let computers_only = Offers { levers: true, computers: true, ..NOTHING }
+    assert unmet([Need.Computers], Rung.Hosted(computers_only)) == .None
+    assert unmet([Need.Computers, Need.Models], Rung.Hosted(computers_only)).map({ move pair => let (n, _) = pair; n }) == .Some(Need.Models)
+    // a door's lane runs where the deployment names doors, computers or not
+    let (need, why) = base.must(unmet([Need.Levers, Need.Doors], Rung.Hosted(computers_only)), "there is one")
+    assert need == Need.Doors
+    assert why.contains("`doors`") // {why}
+    assert unmet([Need.Levers, Need.Doors], Rung.Hosted(Offers { levers: true, doors: true, ..NOTHING })) == .None
+    // a section that needs nothing runs anywhere people can sign in
+    assert unmet([], Rung.Hosted(Offers { levers: true, ..NOTHING })) == .None
+}
+
+/// Without the test secret no one signs in on a preview: nothing runs,
+/// whatever it declares.
+test "a hosted run without levers runs nothing" {
+    let no_secret = Offers { levers: false, ..EVERYTHING }
+    assert unmet([], Rung.Hosted(no_secret)).map({ move pair => let (n, _) = pair; n }) == .Some(Need.Levers)
+    assert unmet([Need.Computers], Rung.Hosted(no_secret)).map({ move pair => let (n, _) = pair; n }) == .Some(Need.Levers)
+    assert unmet([], Rung.Local) == .None
+}
+
+/// The first need missing is the one said, in the order declared.
+test "the first unmet need is said" {
+    let (need, why) = base.must(unmet([Need.Levers, Need.Fakes, Need.Node], Rung.Hosted(EVERYTHING)), "there is one")
+    assert need == Need.Fakes
+    assert why.contains("fakes") // {why}
+    assert seq.map(Need.ALL, { n => n.name() }).len() == Need.ALL.len() // names are distinct
+}

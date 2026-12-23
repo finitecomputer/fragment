@@ -1,0 +1,690 @@
+//! The bridge's engine at work: one input at a time, its state stored
+//! before its effects (driver.rs, `run`'s second half), and the reads of the
+//! computer it works from.
+namespace fragment.bridge.driver
+
+/// What the engine's own task holds, and no other.
+struct It {
+    engine: fragment.bridge.engine.Engine,
+    store: fragment.bridge.store.Store,
+    /// With a ready file, only those the image made ready (ready.rs).
+    ready: Option<fragment.bridge.ready.Ready>,
+    /// what each agent linked to SimpleX works on in its SimpleX chat, as its
+    /// link was told last: told again whenever it changes, so its owner's app
+    /// shows it working (simplex/link.rs, `Link::react`)
+    shown: sorted.Map<str, sorted.Set<u64>>,
+    /// The posts of answers for the computer that wait to be told whether
+    /// theirs was taken, by the number the engine answers with.
+    taken: Vec<(u64, chan.Answer<Result<bool, str>>)>,
+    next_answer: u64,
+    read_due: bool,
+    /// What its passes said to the lanes since it last rested: theirs once
+    /// nothing more is ready for it (`rests`).
+    later: Vec<(str, Job)>,
+}
+
+fn It.free(move me: It) needs { bridge.All } {
+    let It { store, taken, .. } = move me
+    store.free()
+    taken.drain_with({ move pair => { let (_, post) = move pair; post.free() } })
+}
+
+/// The bridge past its gate, until `stop`, or it fails.
+fn Cx.lives(me: Cx, move runtimes: fragment.bridge.runtime.Runtimes, page: Page) needs { bridge.All } fails { BridgeError } {
+    match move (try fragment.bridge.store.Store.open(me.cfg.state_dir, me.gate.share())) {
+        .Err(e) => {
+            runtimes.free()
+            fail e
+        }
+        .Ok(opened) => {
+            let (store, state) = move opened
+            match (try engine_of(me.cfg, move state, runtimes)) {
+                .Err(e) => {
+                    runtimes.free()
+                    store.free()
+                    fail e
+                }
+                .Ok(made) => {
+                    let (engine, life) = made
+                    let ready = me.cfg.agents_file.clone().map({ move f => fragment.bridge.ready.Ready.new(f) })
+                    let it = It { engine, store: move store, ready, shown: sorted.Map.new(), taken: Vec.new_linear<(u64, chan.Answer<Result<bool, str>>)>(), next_answer: 0, read_due: false, later: [] }
+                    let r = try it.runs(me, move runtimes, page, life)
+                    it.free()
+                    if r is .Err(e) { fail e.clone() }
+                }
+            }
+        }
+    }
+}
+
+/// The engine over `state`, told each runtime's commands, and its life.
+priv fn engine_of(cfg: Config, move state: fragment.bridge.engine.State, runtimes: fragment.bridge.runtime.Runtimes) -> (fragment.bridge.engine.Engine, str) needs { bridge.All } fails { BridgeError } {
+    let life = new_life()?
+    let engine = fragment.bridge.engine.Engine.new(move state, cfg.settings, life) catch { c => fail BridgeError.Corrupt(c.v0) }
+    for pair in runtimes.v0.view_linear() {
+        engine = engine.with_runtime(pair.0, pair.1.menu())
+        if pair.1.hears() {
+            engine = engine.hearing(pair.0)
+        }
+    }
+    (engine, life)
+}
+
+/// Each runtime starts at once (Hermes dials it while the bridge reads
+/// the platform), and its events go to the inbox, named by it. The
+/// bridge lives as long as every one of them: one that ends ends it.
+priv fn Cx.starts(me: Cx, move runtimes: fragment.bridge.runtime.Runtimes) -> Vec<std.json.Value> needs { bridge.All } {
+    let runs: Vec<std.json.Value> = []
+    let all = runtimes.into_inner()
+    // the last first, then each from the end: in their own order
+    let from_last = Vec.new_linear<(str, fragment.bridge.runtime.Runtime)>()
+    while !all.is_empty_linear() {
+        match move all.try_pop() {
+            .Some(pair) => from_last.push_linear(move pair),
+            .None => {}
+        }
+    }
+    all.drain_with({ move pair => { let (_, r) = move pair; r.free() } })
+    let n = 0u64
+    while !from_last.is_empty_linear() {
+        match move from_last.try_pop() {
+            .Some(pair) => {
+                let (serves, runtime) = move pair
+                let name = runtime.name()
+                runs.push(js.obj([("serves", js.of(serves)), ("runtime", js.of(name))]))
+                let commands = me.runtimes[n].to_runtime.share()
+                let events = chan.Queue.new<fragment.bridge.runtime.Event>(1024)
+                let io = fragment.bridge.runtime.RuntimeIo { commands: commands.share(), events: events.share(), shutdown: me.stop.share(), held: me.held.share(), unquiet: me.runtimes_unquiet.share() }
+                me.jobs.go(.Hears { serves, events: events.share() })
+                me.jobs.go(.Runs { name, runtime: move runtime, io: move io, commands: move commands, events: move events })
+                n += 1
+            }
+            .None => {}
+        }
+    }
+    from_last.drain_with({ move pair => { let (_, r) = move pair; r.free() } })
+    runs
+}
+
+/// What the first read of the computer came to.
+priv enum First { Read { c: Option<fragment.bridge.api.Computer> }, Ended }
+
+priv fn first_read(cx: Cx) -> First needs { bridge.All } {
+    .Read { c: ask_until(cx.api, cx.cfg.simplex.is_some(), cx.names, cx.stop) }
+}
+
+priv fn first_end(cx: Cx) -> First needs { bridge.All } {
+    let _ = cx.ended.wait_for({ e => e.is_some() })
+    .Ended
+}
+
+priv fn It.runs(mut me: It, cx: Cx, move runtimes: fragment.bridge.runtime.Runtimes, page: Page, life: str) needs { bridge.All } fails { BridgeError } {
+    let runs = cx.starts(move runtimes)
+    cx.jobs.go(.MarksAfterHolds)
+
+    // The agents, before any record: a turn is handed to an agent it names.
+    // With a ready file, only those the image made ready (ready.rs).
+    let _ = me.refreshed()
+    let first = race {
+        first_read(cx)
+        first_end(cx)
+    }
+    let computer = match first {
+        .Read { c } => c ?? return,
+        .Ended => return cx.runtime_result()?,
+    }
+    let listed = computer.agents.len()
+    computer.agents = me.gated(computer.agents)
+    let _ = page.agents.set(.Some(named(computer.agents)))
+    if cx.simplex is .Some(h) {
+        h.computer(computer, computer.agents.clone())
+    }
+    fragment.bridge.log.event("bridge.start", js.obj([
+        ("computer", js.of(computer.computer)),
+        ("agents", js.of(computer.agents.len())),
+        ("listed", js.of(listed)),
+        ("gated", js.yes(me.ready.is_some())),
+        ("runtimes", js.list(runs)),
+        ("boot", js.of(me.engine.state().boot + 1)),
+        ("life", js.of(life)),
+    ]))
+
+    for n in 0..cx.runtimes.len_linear() {
+        cx.jobs.go(.RuntimeLane { n })
+    }
+    cx.jobs.go(.Keepalive)
+    cx.jobs.go(.LaneClock)
+    cx.jobs.go(.PoolWatch)
+    cx.jobs.go(.Load)
+    // what follows the agents' chats: one task, told by one channel (`Router`)
+    cx.jobs.go(.Router)
+
+    me.steps(cx, .Agents(computer.agents.clone()))?
+    // its disk as its first view says it: filling, its agents are told at
+    // their first turns (Codex on #1425)
+    me.steps(cx, .Disk(computer.disk))?
+    me.steps(cx, .Unready(me.unready(computer.agents)))?
+    // the agents whose SimpleX link is bound, and their chats, as their files
+    // say, before any record: a relayed record a cut life posted and never
+    // ran is honored, and what is said in their chat goes to the phone
+    if cx.cfg.simplex is .Some(sc) {
+        let linked = fragment.bridge.simplex.run.linked_on_disk(sc.dir, computer.agents)
+        cx.relaying.update({ mut now => {
+            for (a, chat) in linked {
+                let known = now.get(a) ?? .None
+                if known.is_none() {
+                    let _ = now.insert(a.clone(), chat.clone())
+                }
+            }
+        } })
+        me.relays(cx)?
+    }
+    let s = me.engine.recover(fragment.bridge.log.now_ms())
+    me.act(cx, s)?
+    // the agents' chats, read once the notices socket opens (or fails first)
+    cx.tell(.Agents(computer.agents.clone()))
+    // what the platform says of the computer's view: read again as it changes
+    cx.jobs.go(.Notices)
+    me.loops(cx, page)?
+}
+
+/// Why the engine's task woke.
+priv enum Woken { Stop, Answers { ask: fragment.bridge.answer.Ask }, Inbox { m: Option<Msg> }, Held, Relaying { on: bool }, Tick, View, Ended }
+
+/// Where its task has looked to on each watch, and its next tick.
+priv struct Looks { held: u64, relaying: u64, tick: clock.Ticker }
+
+/// The first that is ready, in this order.
+priv fn woken(cx: Cx, page: Page, mut at: Looks, mut w: task.Wait) -> Option<Woken> needs { bridge.All } {
+    if cx.stop.is(true, w) {
+        return .Some(.Stop)
+    }
+    if page.answers is .Some(answers) {
+        match move answers.poll(w) {
+            .Some(got) => match move got {
+                .Some(ask) => return .Some(.Answers { ask: move ask }),
+                .None => {}
+            },
+            .None => {}
+        }
+    }
+    if cx.inbox.poll(w) is .Some(m) {
+        return .Some(.Inbox { m: m.clone() })
+    }
+    if cx.held.poll(mut at.held, w) is .Some(true) {
+        return .Some(.Held)
+    }
+    if cx.relaying.poll(mut at.relaying, w) is .Some(on) {
+        return .Some(.Relaying { on })
+    }
+    if at.tick.poll(mut w) {
+        return .Some(.Tick)
+    }
+    if cx.view_told.poll(w) {
+        return .Some(.View)
+    }
+    let seen = 0u64
+    if cx.ended.poll(mut seen, w) is .Some(true) {
+        return .Some(.Ended)
+    }
+    .None
+}
+
+/// One input per pass, for the bridge's life, ended by `stop`.
+priv fn It.loops(mut me: It, cx: Cx, page: Page) needs { bridge.All } fails { BridgeError } {
+    // the hold as the runtimes see it: as it comes, the state's log is
+    // written into its snapshot, which its answer waits for
+    let at = Looks { held: 0, relaying: 0, tick: clock.Ticker.new(os.ms(1000)).delayed() }
+    loop {
+        // none: this task is cancelled, as a crash ends it: nothing more is
+        // written, nor said
+        if me.later.len() >= LATER_MAX {
+            rests(cx, mut me.later)
+        }
+        let got = task.select<Woken>({ mut w =>
+            match move woken(cx, page, mut at, mut w) {
+                .Some(what) => .Some(move what),
+                .None => {
+                    // nothing else is ready: it rests
+                    rests(cx, mut me.later)
+                    .None
+                }
+            }
+        })
+        match move got {
+            .None => return,
+            .Some(what) => match (try me.turns(cx, page, move what)) {
+                .Ok(over) => if over {
+                    rests(cx, mut me.later)
+                    fragment.bridge.log.event("bridge.stop", js.obj([("ok", js.yes(true))]))
+                    return
+                },
+                .Err(e) => {
+                    fragment.bridge.log.event("bridge.stop", js.obj([("ok", js.yes(false))]))
+                    fail e
+                }
+            },
+        }
+    }
+}
+
+/// How much its passes may say before the lanes get it, however much more is
+/// ready (tokio makes a task that never waits yield after as many).
+priv const LATER_MAX: u64 = 128
+
+/// The engine's task has nothing more to take: the lanes get what it said,
+/// in order. Rust's lanes are tasks its engine's wakes, which run once it
+/// waits: what it says next of a turn (its end, right behind its last
+/// words) is in their queue by then. Here a lane is a thread, awake at once.
+priv fn rests(cx: Cx, mut later: Vec<(str, Job)>) needs { bridge.All } {
+    for (frag, job) in std.mem.take(mut later) {
+        cx.push(frag, job)
+    }
+}
+
+/// What woke it, done: whether the bridge is over.
+priv fn It.turns(mut me: It, cx: Cx, page: Page, move what: Woken) -> bool needs { bridge.All } fails { BridgeError } {
+    match move what {
+        .Stop => return true,
+        .Answers { ask } => {
+            // an answer for the computer: its value the runtime's alone
+            let fragment.bridge.answer.Ask { agent, turn, prompt, option, words, taken } = move ask
+            me.next_answer += 1
+            me.taken.push_linear((me.next_answer, move taken))
+            me.steps(cx, .ComputerAnswer { agent, turn, prompt, option, words, reply: me.next_answer })?
+        }
+        .Inbox { m } => match m {
+            .None => return true,
+            .Some(.Input(input)) => me.steps(cx, input)?,
+            .Some(.Computer(c)) => me.computer(cx, page, c)?,
+        },
+        .Held => me.store.settle()?,
+        .Relaying { on } => {
+            if !on {
+                return true
+            }
+            me.relays(cx)?
+        }
+        .Tick => {
+            me.steps(cx, .Tick)?
+            // held, its log written into its snapshot (a backstop: it
+            // is, as the hold comes)
+            me.store.settle()?
+            // The computer's view is read when the platform says it
+            // changed (`view_told`), when the guest has its reach to say
+            // (`reach::due`), and when a ready file changed: an agent the
+            // image just made ready is followed within a tick.
+            let ready_changed = me.refreshed()
+            if ready_changed || fragment.bridge.reach.due() {
+                me.read_due = true
+            }
+            me.begin_read(cx)
+        }
+        .View => {
+            me.read_due = true
+            me.begin_read(cx)
+        }
+        .Ended => {
+            cx.runtime_result()?
+            return true
+        }
+    }
+    false
+}
+
+/// A view of the computer, as read again.
+priv fn It.computer(mut me: It, cx: Cx, page: Page, c: fragment.bridge.api.Computer) needs { bridge.All } fails { BridgeError } {
+    let agents = me.gated(c.agents)
+    // its disk, filling or not (read before the view goes to SimpleX)
+    let disk = c.disk
+    if cx.simplex is .Some(h) {
+        h.computer(c, agents.clone())
+    }
+    let now = Option.Some(named(agents))
+    let _ = page.agents.update_if({ mut was => {
+        let same = was == now
+        if !same {
+            was = now.clone()
+        }
+        !same
+    } })
+    // the roster first, then who of it is not ready: a turn
+    // starts on the runtime its agent names now
+    me.steps(cx, .Agents(agents.clone()))?
+    // its agents are told of a disk filling at their next turns
+    me.steps(cx, .Disk(disk))?
+    let s = me.engine.step(.Unready(me.unready(agents)), fragment.bridge.log.now_ms())
+    // one that left this computer (or is not ready) is followed no more
+    cx.tell(.Agents(agents))
+    me.act(cx, s)?
+}
+
+/// The agents whose links are bound now, as SimpleX says.
+priv fn It.relays(mut me: It, cx: Cx) needs { bridge.All } fails { BridgeError } {
+    let linked = cx.relaying.get()
+    cx.shared.mirrored(linked)
+    me.steps(cx, .Relaying(linked))?
+}
+
+/// The ready file read again if it changed: whether its agents did.
+priv fn It.refreshed(mut me: It) -> bool needs { bridge.All } {
+    match std.mem.take(mut me.ready) {
+        .Some(r) => {
+            let ready = r
+            let changed = ready.refresh()
+            me.ready = .Some(ready)
+            changed
+        }
+        .None => false,
+    }
+}
+
+priv fn It.gated(me: It, agents: Vec<fragment.bridge.runtime.Agent>) -> Vec<fragment.bridge.runtime.Agent> {
+    match me.ready {
+        .Some(r) => fragment.bridge.ready.gate(agents.clone(), r.agents()),
+        .None => agents.clone(),
+    }
+}
+
+/// those of them not ready for the runtime they name now: their turns wait
+priv fn It.unready(me: It, agents: [fragment.bridge.runtime.Agent]) -> sorted.Set<str> {
+    match me.ready {
+        .Some(r) => fragment.bridge.ready.unready(agents, r.agents()),
+        .None => sorted.Set.new(),
+    }
+}
+
+/// Whether the engine runs `turn` no more.
+priv fn It.over(me: It, turn: str) -> bool {
+    match me.engine.state().turns.get_view(turn) {
+        .Some(t) => t.phase == fragment.bridge.engine.Phase.Ended,
+        .None => true,
+    }
+}
+
+/// One input stepped, and acted on.
+priv fn It.steps(mut me: It, cx: Cx, input: fragment.bridge.engine.Input) needs { bridge.All } fails { BridgeError } {
+    let s = me.engine.step(input.clone(), fragment.bridge.log.now_ms())
+    let r = try me.act(cx, s)
+    // the files a runtime gave come pinned (scratch.rs): a turn's until the
+    // engine ends it, one said with no turn until its post has its own pin
+    if input is .Runtime { event, .. } {
+        match event {
+            .Attachment { turn, file, .. } => if me.over(turn) { unpin(file.pin) } else { cx.turn_files.pinned(turn, [file.pin.clone()]) },
+            .Say { files, .. } => {
+                for f in files {
+                    unpin(f.pin)
+                }
+            }
+            _ => {}
+        }
+    }
+    if r is .Err(e) { fail e.clone() }
+}
+
+/// What a step came to: stored, then its effects.
+priv fn It.act(mut me: It, cx: Cx, step: fragment.bridge.engine.Step) needs { bridge.All } fails { BridgeError } {
+    if step.dirty {
+        if cx.simplex is .Some(h) {
+            for a in me.engine.agents() {
+                let working = me.engine.working(a.fragment)
+                if me.shown.get(a.fragment) != .Some(working.clone()) {
+                    // not taken (the manager busy): said again at the next step
+                    if h.working(a.fragment, working.clone()) {
+                        let _ = me.shown.insert(a.fragment.clone(), working)
+                    } else {
+                        let _ = me.shown.remove(a.fragment)
+                    }
+                }
+            }
+        }
+        cx.open.ended(seq.keep(cx.open.turns(), { t => me.over(t) }))
+        me.store.write(me.engine.state())?
+        cx.shared.stepped(me.engine)
+    }
+    for e in step.effects {
+        me.effect(cx, e)
+    }
+    if step.dirty {
+        // a turn over lets its files go (bounded: the turns open), its posts'
+        // own pins taken above
+        cx.turn_files.let_go(seq.keep(cx.turn_files.turns(), { t => me.over(t) }))
+    }
+}
+
+priv fn It.effect(mut me: It, cx: Cx, e: fragment.bridge.engine.Effect) needs { bridge.All } {
+    match e {
+        .Post { agent, fragment: frag, channel, id, body, files } => {
+            // what an agent says in its owner's SimpleX chat goes to
+            // their phone too, once posted, whatever started its turn
+            let mirrored = cx.simplex.is_some() && me.engine.mirror(agent) == .Some(frag.clone())
+            let relay: Option<str> = if mirrored { for_simplex(channel, body, files.len()) } else { .None }
+            // an asked turn's files go with its answer too (#721)
+            let answers = !files.is_empty() && me.asked(js.at(body, "turn").as_str() ?? "")
+            me.later.push((frag.clone(), .Post { agent: agent.clone(), channel: channel.clone(), id: id.clone(), body: body.clone(), files: files.clone(), relay, answers, pins: pins_of(files) }))
+        }
+        .Claim { agent, fragment: frag, turn, id, body } => {
+            // held from its claim, in the step that makes it: let go
+            // only as the engine lets it go (`Held::ended`)
+            cx.open.claimed(turn)
+            me.later.push((frag.clone(), .Claim { agent: agent.clone(), turn: turn.clone(), id: id.clone(), body: body.clone() }))
+        }
+        .Fence { agent, fragment: frag, turn, prompt, id, body } => me.later.push((frag.clone(), .Fence { agent: agent.clone(), turn: turn.clone(), prompt: prompt.clone(), id: id.clone(), body: body.clone() })),
+        .Owed { agent, fragment: frag, channel, turn, id, body } => {
+            let asked = match me.engine.state().turns.get_view(turn) {
+                .Some(t) => t.fragment.clone(),
+                .None => frag.clone(),
+            }
+            // an answer goes from its question's chat's lane, after
+            // the turn's replies, with their files (#721)
+            if channel == fragment.bridge.records.TASKS && asked != frag {
+                me.later.push((asked.clone(), .Answer { agent: agent.clone(), to: frag.clone(), turn: turn.clone(), id: id.clone(), body: body.clone() }))
+            } else {
+                me.later.push((frag.clone(), .Owed { agent: agent.clone(), channel: channel.clone(), turn: turn.clone(), id: id.clone(), body: body.clone() }))
+            }
+        }
+        .Draft { agent, fragment: frag, turn, text } => me.later.push((frag.clone(), .Draft { agent: agent.clone(), turn: turn.clone(), text: text.clone() })),
+        .ComputerAnswered { reply, taken } => me.answered(reply, taken),
+        .Runtime { runtime, command } => cx.runtimes[cx.lane_of(runtime)].push(command),
+        .Keepalive(on) => {
+            fragment.bridge.log.event("keepalive", js.obj([("hold", js.yes(on))]))
+            let _ = cx.keep.set(on)
+        }
+        .ReadCut { agent, identity, fragment: frag, turn } => cx.errand(.ReadCut { agent: agent.clone(), identity: identity.clone(), frag: frag.clone(), turn: turn.clone() }),
+        .Joined { agent, fragment: frag } => cx.tell(.Joined { agent: agent.clone(), frag: frag.clone() }),
+    }
+}
+
+/// Whether `turn` answers an ask.
+priv fn It.asked(me: It, turn: str) -> bool {
+    me.engine.state().turns.get_view(turn) is .Some(t) && t.ret.is_some()
+}
+
+/// The post of answer `reply` told whether it was taken.
+priv fn It.answered(mut me: It, reply: u64, taken: Result<bool, str>) {
+    for i in 0..me.taken.len_linear() {
+        if me.taken[i].0 == reply {
+            match move (try me.taken.swap_remove(i)) {
+                .Ok(pair) => {
+                    let (_, post) = move pair
+                    let _ = post.send(taken.clone())
+                }
+                .Err(_) => {}
+            }
+            return
+        }
+    }
+}
+
+/// Which lane is of the runtime agents name `serves`.
+priv fn Cx.lane_of(me: Cx, serves: str) -> u64 {
+    for n in 0..me.runtimes.len_linear() {
+        if me.runtimes[n].serves == serves {
+            return n
+        }
+    }
+    base.broken("the engine names only the runtimes it was given")
+}
+
+/// The first runtime to end, as the bridge's own end.
+priv fn Cx.runtime_result(me: Cx) needs { bridge.All } fails { BridgeError } {
+    // (one that panics ends the whole process here, and says so itself)
+    if me.ended.get() is .Some(e) && e.how is .Err(why) {
+        fail BridgeError.Runtime("$why")
+    }
+}
+
+/// One read of the computer begun, when one is due and none runs.
+priv fn It.begin_read(mut me: It, cx: Cx) needs { bridge.All } {
+    if me.read_due && cx.one_read.begin() {
+        me.read_due = false
+        cx.jobs.go(.Reread)
+    }
+}
+
+/// Reads `GET /api/computer` in a task of its own (a slow platform never
+/// holds the engine), into the inbox, `reading` held until its view is in
+/// the inbox. A read short of something is asked again on a backoff,
+/// since nothing else asks it again until the view changes once more:
+/// one that fails, an agent's `agent.json` that did not read (each view
+/// read goes to the inbox meanwhile, its agents read so far), and a view
+/// the platform served short of its credentials (`partial`).
+fn Cx.reread(me: Cx) needs { bridge.All } {
+    let backoff: fragment.bridge.net.Backoff = std.Default.default()
+    // bounded by the platform's answer, or `stop`
+    loop {
+        if ask_once(me.api, me.cfg.simplex.is_some()) is .Some(read) {
+            let c = read.clone()
+            let (agents, unread) = with_runtimes(me.api, c.agents, me.names, true)
+            c.agents = agents
+            let whole = unread == 0 && !c.partial
+            let _ = me.inbox.send(.Computer(c))
+            if whole {
+                break
+            }
+        }
+        if !backoff.wait(me.stop) {
+            break
+        }
+    }
+}
+
+/// The computer's reads (`reread`), one at a time: a read can take seconds
+/// (each agent's `agent.json` read again), so with reads seconds apart (the
+/// stub's view read every few seconds) two overlapped, and the older, its
+/// roster from before an agent was assigned, could land last and drop that
+/// agent's turn. A read begins only once the one before it is in the inbox.
+struct OneRead { v0: std.sync.Atomic<bool> }
+
+fn OneRead.new() -> OneRead {
+    OneRead { v0: std.sync.Atomic.new(false) }
+}
+
+/// A read begun, or not, while one is under way: its end (`over`), however
+/// it ends, lets the next begin.
+fn OneRead.begin(me: OneRead) -> bool {
+    me.v0.compare_exchange(false, true, .AcqRel, .Acquire).1
+}
+
+/// The read under way ended (the Rust's guard, dropped).
+fn OneRead.over(me: OneRead) {
+    me.v0.store(false, .Release)
+}
+
+// Each agent's runtime as its `agent.json` named it last (`None`: it names
+// none), and what it asked of Claude Code, by agent fragment: at most the
+// agents the computer lists.
+// pub type RuntimeNames = Arc<Mutex<HashMap<String, (Option<String>, crate::runtime::ClaudeSettings)>>>;
+
+/// The computer's agents, each with the runtime its `agent.json` names
+/// (`runtime::named`; no file names none): every agent's file read again
+/// when `again`, else only one never read. The bridge reads them as it
+/// reads the computer (at start, as the platform says its view or an
+/// agent's file changed, and as the ready file changes), and a Hermes
+/// image's boot as it reads its agents, which runs a Hermes profile only
+/// for an agent of Hermes'. One whose file does not read keeps what it
+/// named last, and one never read is left out, as an agent not ready is,
+/// so no turn of it goes to a runtime it does not name; either is counted
+/// in the second value, for its reader to read again.
+pub fn with_runtimes(api: fragment.bridge.api.Api, was_agents: Vec<fragment.bridge.runtime.Agent>, names: std.sync.Mutex<sorted.Map<str, (Option<str>, fragment.bridge.runtime.ClaudeSettings)>>, again: bool) -> (Vec<fragment.bridge.runtime.Agent>, u64) needs { bridge.All } {
+    // one reader at a time: the start's, then each `reread` (`OneRead`)
+    let named = names.with({ mut n => n.clone() })
+    let known: Vec<str> = if again { [] } else { named.keys() }
+    let read: Vec<(str, Result<Vec<u8>, fragment.bridge.api.ApiError>)> = []
+    scope {
+        let reads = Vec.new_linear<std.tasks.Task<(str, Result<Vec<u8>, fragment.bridge.api.ApiError>), std.tasks.NoError>>()
+        for n in 0..was_agents.len() {
+            if !seq.has(known, was_agents[n].fragment) {
+                reads.push_linear(fork { agent_json(api, was_agents[n].fragment) })
+            }
+        }
+        reads.drain_with({ move t => read.push(std.tasks.Task.join_ok(move t)) })
+    }
+    let unread = 0u64
+    for (agent, r) in read {
+        let now: (Option<str>, fragment.bridge.runtime.ClaudeSettings) = (.None, std.Default.default())
+        match r {
+            .Ok(b) => now = (fragment.bridge.runtime.named(.Some(b[..])), fragment.bridge.runtime.ClaudeSettings.of(.Some(b[..]))),
+            .Err(e) => if e.status() != .Some(404) {
+                fragment.bridge.log.event("runtime.unread", js.obj([("agent", js.of(agent)), ("error", js.of("$e"))]))
+                unread += 1
+                continue
+            },
+        }
+        let was = named.get(agent)
+        if !(was is .Some(w) && w.0 == now.0) {
+            fragment.bridge.log.event("agent.runtime", js.obj([("agent", js.of(agent)), ("runtime", js.of(now.0 ?? fragment.bridge.runtime.DEFAULT))]))
+        }
+        if !(was is .Some(w) && w.1 == now.1) {
+            fragment.bridge.log.event("agent.claude", js.obj([("agent", js.of(agent)), ("model", js.of(now.1.model)), ("effort", js.of(now.1.effort))]))
+        }
+        let _ = named.insert(agent.clone(), now)
+    }
+    let listed = seq.map(was_agents, { a => a.fragment.clone() })
+    named.retain({ agent, _ => seq.has(listed, agent) })
+    let agents: Vec<fragment.bridge.runtime.Agent> = []
+    for a in was_agents {
+        if named.get(a.fragment) is .Some(its) {
+            agents.push(fragment.bridge.runtime.Agent { runtime: its.0.clone(), claude: its.1.clone(), ..a.clone() })
+        }
+    }
+    names.with({ mut n => { n = named.clone() } })
+    (agents, unread)
+}
+
+/// An agent's `agent.json`, by its fragment.
+priv fn agent_json(api: fragment.bridge.api.Api, agent: str) -> (str, Result<Vec<u8>, fragment.bridge.api.ApiError>) needs { bridge.All } {
+    let read = try api.file(agent, agent, "agent.json", fragment.bridge.api.AGENT_JSON_MAX_BYTES)
+    (agent.clone(), read)
+}
+
+fn ask_once(api: fragment.bridge.api.Api, simplex: bool) -> Option<fragment.bridge.api.Computer> needs { bridge.All } {
+    match (try api.computer(simplex)) {
+        .Ok(c) => .Some(c),
+        .Err(e) => {
+            fragment.bridge.log.event("computer.unread", js.obj([("error", js.of("$e"))]))
+            .None
+        }
+    }
+}
+
+/// `GET /api/computer`, and each agent's runtime, until all answer: at
+/// start no agent is left out for a runtime not read (its turns the state
+/// holds would be let go as if it had left).
+fn ask_until(api: fragment.bridge.api.Api, simplex: bool, names: std.sync.Mutex<sorted.Map<str, (Option<str>, fragment.bridge.runtime.ClaudeSettings)>>, stop: chan.Watch<bool>) -> Option<fragment.bridge.api.Computer> needs { bridge.All } {
+    let backoff: fragment.bridge.net.Backoff = std.Default.default()
+    // bounded by the platform's answer, or `stop`
+    loop {
+        if ask_once(api, simplex) is .Some(read) {
+            let c = read.clone()
+            let (agents, unread) = with_runtimes(api, c.agents, names, true)
+            c.agents = agents
+            if unread == 0 {
+                return .Some(c)
+            }
+        }
+        if !backoff.wait(stop) {
+            return .None
+        }
+    }
+}

@@ -1,0 +1,176 @@
+/// What the Rust crate answers (bech32 0.9.1): BIP-173's and BIP-350's valid
+/// and invalid strings, NIP-19's example key, and a few more.
+namespace fragment.bech32
+
+priv struct Said { text: str, says: str }
+
+/// An answer in one line: the part, the groups in hex, the variant and the
+/// bytes; or `!` and the error's words.
+priv fn answer(text: str) -> str {
+    match (try decode(text)) {
+        .Ok(got) => {
+            let (hrp, data, variant) = move got
+            let bytes = match (try from_base32(data)) {
+                .Ok(b) => std.enc.hex_str(b),
+                .Err(e) => "!${e.says()}",
+            }
+            let name = match variant { .Bech32 => "Bech32", .Bech32m => "Bech32m" }
+            "$hrp ${std.enc.hex_str(data)} $name $bytes"
+        }
+        .Err(e) => "!${e.says()}",
+    }
+}
+
+priv fn cases() -> Vec<Said> {
+    [
+        Said { text: "A12UEL5L", says: "a  Bech32 " },
+        Said { text: "a12uel5l", says: "a  Bech32 " },
+        Said { text: "an83characterlonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1tt5tgs", says: "an83characterlonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio  Bech32 " },
+        Said { text: "abcdef1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxw", says: "abcdef 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f Bech32 00443214c74254b635cf84653a56d7c675be77df" },
+        Said { text: "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqc8247j", says: "1 00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 Bech32 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" },
+        Said { text: "split1checkupstagehandshakeupstreamerranterredcaperred2y9e3w", says: "split 18171918161c01100b1d0819171d130d10171d16191c01100b03191d1b1903031d130b190303190d181d01190303190d Bech32 c5f38b70305f519bf66d85fb6cf03058f3dde463ecd7918f2dc743918f2d" },
+        Said { text: "?1ezyfcl", says: "?  Bech32 " },
+        Said { text: "A1LQFN3A", says: "a  Bech32m " },
+        Said { text: "a1lqfn3a", says: "a  Bech32m " },
+        Said { text: "an83characterlonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber11sg7hg6", says: "an83characterlonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber1  Bech32m " },
+        Said { text: "abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx", says: "abcdef 1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100 Bech32m ffbbcdeb38bdab49ca307b9ac5a928398a418820" },
+        Said { text: "11llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllludsr8", says: "1 1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f Bech32m !invalid padding" },
+        Said { text: "split1checkupstagehandshakeupstreamerranterredcaperredlc445v", says: "split 18171918161c01100b1d0819171d130d10171d16191c01100b03191d1b1903031d130b190303190d181d01190303190d Bech32m c5f38b70305f519bf66d85fb6cf03058f3dde463ecd7918f2dc743918f2d" },
+        Said { text: "?1v759aa", says: "?  Bech32m " },
+        Said { text: " 1nwldj5", says: "!invalid character (code= )" },
+        Said { text: "1axkwrx", says: "!invalid character (code=)" },
+        Said { text: "1eym55h", says: "!invalid character (code=Â)" },
+        Said { text: "an84characterslonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1569pvx", says: "!invalid length" },
+        Said { text: "pzry9x0s0muk", says: "!missing human-readable separator, \"1\"" },
+        Said { text: "1pzry9x0s0muk", says: "!invalid length" },
+        Said { text: "x1b4n0q5v", says: "!invalid character (code=b)" },
+        Said { text: "li1dgmt3", says: "!invalid length" },
+        Said { text: "de1lg7wtÿ", says: "!invalid character (code=ÿ)" },
+        Said { text: "A1G7SGD8", says: "!invalid checksum" },
+        Said { text: "10a06t8", says: "!invalid length" },
+        Said { text: "1qzzfhee", says: "!invalid length" },
+        Said { text: " 1xj0phk", says: "!invalid character (code= )" },
+        Said { text: "1g6xzxy", says: "!invalid character (code=)" },
+        Said { text: "1vctc34", says: "!invalid character (code=Â)" },
+        Said { text: "an84characterslonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber11d6pts4", says: "!invalid length" },
+        Said { text: "qyrz8wqd2c9m", says: "!missing human-readable separator, \"1\"" },
+        Said { text: "1qyrz8wqd2c9m", says: "!invalid length" },
+        Said { text: "y1b0jsk6g", says: "!invalid character (code=b)" },
+        Said { text: "lt1igcx5c0", says: "!invalid character (code=i)" },
+        Said { text: "in1muywd", says: "!invalid length" },
+        Said { text: "mm1crxm3i", says: "!invalid character (code=i)" },
+        Said { text: "au1s5cgom", says: "!invalid character (code=o)" },
+        Said { text: "M1VUXWEZ", says: "!invalid checksum" },
+        Said { text: "16plkw9", says: "!invalid length" },
+        Said { text: "1p2gdwpf", says: "!invalid length" },
+        Said { text: "abcdef1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxW", says: "!mixed-case strings not allowed" },
+        Said { text: "ABCDEF1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxw", says: "!mixed-case strings not allowed" },
+        Said { text: "", says: "!missing human-readable separator, \"1\"" },
+        Said { text: "1", says: "!invalid length" },
+        Said { text: "a1", says: "!invalid length" },
+        Said { text: "npub1xyz", says: "!invalid length" },
+        Said { text: "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6", says: "npub 070f180c0c0f1e0b120d030308011d0f121e121e0b1b13041f0a04031a04031e1f0712151011190c091a1c1a150b171a08160e10 Bech32 3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d" },
+        Said { text: "NPUB180CVV07TJDRRGPA0J7J7TMNYL2YR6YR7L8J4S3EVF6U64TH6GKWSYJH6W6", says: "npub 070f180c0c0f1e0b120d030308011d0f121e121e0b1b13041f0a04031a04031e1f0712151011190c091a1c1a150b171a08160e10 Bech32 3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d" },
+        Said { text: "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w7", says: "!invalid checksum" },
+        Said { text: "2é1qqqqqq", says: "!invalid character (code=Ã)" },
+        Said { text: "npub1é", says: "!invalid character (code=é)" },
+    ]
+}
+
+test "every string is answered as the Rust crate answers it" {
+    for c in cases() { assert answer(c.text) == c.says }
+}
+
+/// `npub` and n bytes (i * 37 + n * 11 mod 256), Bech32 for an even n and
+/// Bech32m for an odd one, as the Rust crate writes them.
+priv fn written() -> Vec<str> {
+    [
+        "npub106246s",
+        "npub1pv79fp42",
+        "npub1zcasvnwcp6",
+        "npub1y9rxkkfdzm0",
+        "npub193ghdxcr2gz7d",
+        "npub1xawgrfkt3ec35w",
+        "npub1gfncevwklvnrh4d8",
+        "npub1f4ef008pqc4squ3mgt",
+        "npub1tp7693lvzym9krmer3u",
+        "npub1vwy2m5hhr3qkdzc3m0tg0",
+        "npub1d6fm3hgzyax8r94mpkl98f",
+        "npub10x0v86qdxfthegwxavyeg9nl",
+        "npub1sj5uaucc843g0tx37cds4jas9k",
+        "npub1376dnl3rfpke9d7uqynyk6mhe43",
+        "npub1n2l7gzfw2dufmsh8psc4v7cud6pu8",
+        "npub15h9w79pet6p63n0jzu7xrp4t2wzrje",
+        "npub1kr2l586ydx8t8k8ayfrkeydkmvx8sdcm",
+        "npub1h0sq22j0wjvmaccg94f808xpuc9sw656n2",
+        "npub1cm43qd2607jvnmsn8pwc9f7v7ytrk4q6ty9",
+        "npub168mpksr932haf7g7gd5gmvkhlss5v6c4p9nyu",
+        "npub1msqjvjmsjkad7ppffeee300zquk9za5merwu6e",
+        "npub1uuxrz4nm5rz75re5t9l28j8dzgm4eqdxevlqy7lm",
+        "npub17gtnccvx40g02x3lvjy6a5lcr4px0r936mas2fcsht",
+        "npub1l53ywmy3kmdsqf22d72tnhsr9pxh99auuyrzkd77xmc",
+        "npub1pqk4yauuc8nqkvz4020uf6gwxdv8mgk8asgnvkcp08elu",
+        "npub1zvu9mq48enc3vwmqsk4vlaqe8e3c3twj7uwyze5t037vxf",
+        "npub1repk3rdj6l7zz3ntjz6a4leyf9hf8wxaqgn5cuvkhvpqj3qj",
+        "npub199888x9augrjc5tkn0qw2z3023ueaslgp5e9wl9pcm4s7hc690",
+        "npub1x3vhag7ga5frwhyp5m9lq9f6t7z2nnhnrq7k9pav68mpkj9spfg",
+        "npub18ajgntknlqw5yeuvk8t0kgz9d28mfk07ydyxmy4hmsqjvjc5ywgv7",
+        "npub1ffhefww7qv5y6u5hhnssv26swkdtleqf9efh38wzuuxrz4nmwar7n6",
+        "npub124afl38fpce4sldzclkpzdjmszju4mc5890g82xd7gtnccvx4vj5qy8h",
+        "npub1vzz64nl5rylx8z9d6tm3cstx3wcdt7slg35cav7cl53ywmy3kmdsye8ugx",
+        "npub1dwgttkhly3ykayacm5pzwnr3j6a7qpf2fa6fn0hrpqk4yauuc8nqkecxrm3",
+        "npub1w6dupeg29a28n8kraqxny4mu58rwkyp4tfl6fj0wzvu9mq48enc3vwcswhu9c",
+        "npub1sxnvhuq48f0cf2ww7vvr6c584nglvx6qvk92l48erepk3rdj6l7zz3ntwfa9v3",
+        "npub13jcad7eqg44gldxelc35smvjklwqzfjtwz2m4hcy99888x9augrjc5tknvt9kdn0",
+        "npub1j77wzp3t2p6e40lypyh9x7yactnscv2k0wsvt6s0x3vhag7ga5frwhyp5m9sq97n79",
+        "npub15tr7cyfktwq2tjh0zsu4aqagehepw0rps64apag68ajgntknlqw5yeuvk8t0kzgh7fx",
+        "npub14hf0w8zpv69mp406razxnr4nmr7jy3mvjxmdkqp9ffhefww7qv5y6u5hhnssv2ck06gky",
+        "npub1hrwsyf6vwxtthcq99f8hfxd7uvyz65nhnnq7vzes24afl38fpce4sldzclkpzdjmy3rja2",
+    ]
+}
+
+test "every length is written as the Rust crate writes it, and read back" {
+    let n: u64 = 0
+    for want in written() {
+        let bytes: Vec<u8> = []
+        for i in 0..n { bytes.push(((i * 37 + n * 11) & 0xff).to_u8()) }
+        let variant = if n % 2 == 0 { Variant.Bech32 } else { Variant.Bech32m }
+        assert encode("npub", to_base32(bytes), variant)? == want
+        let (hrp, data, read) = decode(want)?
+        assert hrp == "npub" && read == variant && from_base32(data)? == bytes
+        n += 1
+    }
+    assert n == 41
+}
+
+/// The words of what encode refuses, or what it writes.
+priv fn encoded(hrp: str) -> str {
+    match (try encode(hrp, to_base32([1u8]), .Bech32)) {
+        .Ok(s) => s,
+        .Err(e) => "!${e.says()}",
+    }
+}
+
+test "a human-readable part is checked, and written in lowercase" {
+    assert encoded("") == "!invalid length"
+    assert encoded("Ab") == "!mixed-case strings not allowed"
+    assert encoded("a b") == "!invalid character (code= )"
+    assert encoded("é") == "!invalid character (code=Ã)"
+    let x = ""
+    let upper = ""
+    for _ in 0..83u64 { x.push("x"); upper.push("X") }
+    assert encoded(upper) == "${x}1qyejh37v"
+    assert encoded("${x}x") == "!invalid length"
+}
+
+test "groups that are no whole bytes, or no groups, are refused" {
+    assert from_base32([31, 28])? == [255]
+    assert from_base32([])?.is_empty()
+    assert (try from_base32([1])).err() == .Some(Error.InvalidPadding)
+    assert (try from_base32([0])).err() == .Some(Error.InvalidPadding)
+    assert (try from_base32([1, 1])).err() == .Some(Error.InvalidPadding)
+    assert (try from_base32([31, 29])).err() == .Some(Error.InvalidPadding)
+    assert (try from_base32([0, 0, 0])).err() == .Some(Error.InvalidPadding)
+    assert (try from_base32([32])).err() == .Some(Error.InvalidData { value: 32 })
+    assert (try encode("a", [32], .Bech32)).err() == .Some(Error.InvalidData { value: 32 })
+}

@@ -1,0 +1,92 @@
+/// What a push would send, and the mass-deletion guard.
+namespace fragment.cli.sync.plan
+
+/// What one push pass wants to do, computed purely from (local, remote,
+/// state) so CAS retries can rebuild it against a fresh listing.
+pub struct PushPlan {
+    pub upserts: Vec<fragment.proto.RepoPath>,
+    pub deletes: Vec<fragment.proto.RepoPath>, // paths to delete remotely (deleted locally)
+    pub conflicts: Vec<fragment.proto.RepoPath>,
+}
+
+pub fn push_plan(local: sorted.Map<fragment.proto.RepoPath, fragment.cli.sync.scan.LocalFile>, remote: Map<fragment.proto.RepoPath, fragment.core.codestorage.TreeEntry>, state: fragment.cli.sync.journal.SyncState) -> PushPlan {
+    let plan = PushPlan { upserts: [], deletes: [], conflicts: [] }
+    let paths = seq.joined(local.keys(), remote.keys())
+    paths.sort()
+    paths.dedup()
+    for path in paths {
+        let l = local.get_view(path)
+        let r = remote.get_view(path)
+        let s = state.files.get_view(path)
+        match (l, r, s) {
+            (.Some(lf), .Some(rf), .Some(st)) => {
+                let local_changed = st.sha256 != lf.sha256
+                let remote_changed = st.commit != rf.last_commit_sha
+                if local_changed && remote_changed {
+                    plan.conflicts.push(path.clone())
+                } else if local_changed {
+                    plan.upserts.push(path.clone())
+                }
+                // local unchanged: remote-side changes are the pull
+                // phase's business, never a push
+            }
+            (.Some(_), .Some(_), .None) => {
+                // stateless bootstrap: equal size is NOT identity — the
+                // bootstrap pass in sync_once adopts verified-equal files
+                // into the journal, so anything still journal-absent here
+                // is content-different (or the pass could not run) and
+                // local wins; the prior remote content survives in git
+                // history
+                plan.upserts.push(path.clone())
+            }
+            (.Some(lf), .None, .Some(st)) => {
+                if st.sha256 != lf.sha256 {
+                    plan.upserts.push(path.clone()) // content beats deletion
+                }
+                // else: deleted remotely, local untouched -> pull phase
+                // propagates the deletion (guarded)
+            }
+            (.Some(_), .None, .None) => plan.upserts.push(path.clone()), // new file
+            (.None, .Some(rf), .Some(st)) => {
+                // deleted locally, remotely untouched since we saw it -> delete remotely
+                if st.commit == rf.last_commit_sha {
+                    plan.deletes.push(path.clone())
+                }
+                // else remote moved on: leave it; pull re-materializes
+            }
+            (.None, .Some(_), .None) => {}, // remote-only: pull fetches
+            (.None, .None, _) => {}, // stale state row; pull phase cleans
+        }
+    }
+    plan
+}
+
+/// The mass-deletion guard's floor: a pass may always delete this many
+/// files. It is 3, not 10: with a floor of 10, deleting 8 of a 10-file
+/// fragment (a whole world change, found live) sailed through because
+/// 8 ≤ 10 while being 80% of the folder. Small folders deserve the
+/// percent protection most.
+pub const MASS_DELETE_FLOOR: u64 = 3
+/// Past the floor, the share of the known files (percent) a pass may delete.
+pub const MASS_DELETE_PERCENT: u64 = 30
+
+/// Mass-deletion guard (ported): a pass that would delete more than
+/// max(MASS_DELETE_FLOOR, MASS_DELETE_PERCENT%) of the known files, or ALL
+/// of them (the unmounted-disk / replaced-folder case the old
+/// root-identity check covered), is refused until --apply-mass-delete.
+/// Counts both directions — deletions pushed remotely and deletions
+/// applied locally.
+pub fn mass_delete_trips(push_deletes: u64, local_deletes: u64, known: u64, apply: bool) -> Option<u64> {
+    if apply {
+        return .None
+    }
+    let pending = push_deletes + local_deletes
+    let known = std.num.max(known, 1)
+    let over_share = pending > MASS_DELETE_FLOOR && pending * 100 > known * MASS_DELETE_PERCENT
+    if over_share || (pending == known && pending > 0) {
+        .Some(pending)
+    } else {
+        .None
+    }
+}
+

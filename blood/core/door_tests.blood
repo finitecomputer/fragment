@@ -1,0 +1,249 @@
+namespace fragment.core.door
+
+pub fn ticket() -> Ticket {
+    Ticket { door: SIMPLEX.clone(), act: Act.Link, agent: "juniper--k3x9", computer: "computer:00aa", nonce: std.text.repeat("0f", 16), exp: 1_790_000_600_000, sig: "" }
+}
+
+/// Goal: a handover's refusal lets go of the moved mark only when it
+/// proves nothing changed. Valid: the first ask's busy. Invalid: one
+/// saying moved; any refusal of a retried ticket, a damaged one's 403
+/// included (Codex's round on 744c41078).
+test "a handover refusal unmarks only a first ask" {
+    assert handover_refusal_unmarks("busy", false)
+    assert !handover_refusal_unmarks("moved", false)
+    assert !handover_refusal_unmarks("forbidden", true)
+    assert !handover_refusal_unmarks("busy", true)
+}
+
+/// Goal: a way back passes over a connector only when the platform
+/// says it was never made, or was deleted. Valid: the typed
+/// `not_found` with its own message. Invalid: a 404 untyped or typed
+/// otherwise (a route's, an ended address's), the same message under
+/// another status or code, and any other refusal.
+test "only the typed answer says never made" {
+    assert never_made(404, "not_found", fragment.proto.NOT_CREATED)
+    assert !never_made(404, "", fragment.proto.NOT_CREATED)
+    assert !never_made(404, "", "Not Found")
+    assert !never_made(404, "not_found", "no route GET /api/runs")
+    assert !never_made(404, "not_found", "the app at this address has ended")
+    assert !never_made(404, "not_found", "no such fragment here")
+    assert !never_made(500, "not_found", fragment.proto.NOT_CREATED)
+    assert !never_made(404, "forbidden", fragment.proto.NOT_CREATED)
+    assert !never_made(403, "forbidden", "only its owner, in person, binds a connector")
+    assert !never_made(500, "host_failed", "a created fragment has no owner")
+}
+
+/// Goal: a SimpleX connector's jobs reach their own door alone, and no
+/// other fragment's fetch of the door's host leaves the platform.
+/// Valid: the connector's, to the door's host. Invalid: any other
+/// fragment's (another connector, an app, none blessed), in any
+/// spelling of the host; the connector's with a port, credentials or
+/// cleartext. Every other URL is the egress check's.
+/// Goal: a connector's door is its life's (the review of #1450: a name
+/// deleted and made again by someone else, keyed by the name alone,
+/// took over the earlier owner's door, its SimpleX link and its
+/// messages). Valid: one life, one door, whose fragment it names back.
+/// Invalid: another life's, the same name; a name or key that is none.
+test "a connectors door is its lifes" {
+    let (one, two) = (fragment.core.npub.encode(std.text.repeat("3b", 32)), fragment.core.npub.encode(std.text.repeat("5c", 32)))
+    let a = base.must(door_id("juniper-sx--k3x9", one), "it is there")
+    assert a == base.must(door_id("juniper-sx--k3x9", one), "it is there") // one life, one door
+    assert a != base.must(door_id("juniper-sx--k3x9", two), "it is there") // a name made again: another door
+    assert a.starts_with("juniper-sx--k3x9--") && a.len() <= 63 + 2 + DOOR_LIFE_HEX && std.bytes.of_str(a).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' }) // {a}: a door's name (cell/door-rules.mjs nameOk)
+    assert door_of(a) == .Some("juniper-sx--k3x9")
+    assert door_of("juniper-sx--k3x9") == .Some("juniper-sx--k3x9") // the lever's door, named as a fragment is
+    for bad in ["juniper-sx--k3x9--0123456789AB", "juniper-sx--k3x9--0123", "juniper--0123456789ab", "../x", ""] {
+        assert door_of(bad) == .None // {bad}
+    }
+    assert door_id("not a name", one) == .None
+    assert door_id("juniper-sx--k3x9", "npub1nope") == .None
+}
+
+test "only a simplex connector reaches its door" {
+    let asked = door_route("https://door.fragment.internal/reply", .Some("simplex"))?
+    assert asked.map({ move u => u.path }) == .Some("/reply")
+    for raw in ["https://door.fragment.internal/reply", "https://DOOR.fragment.internal/x", "https://door.fragment.internal./x", "http://door.fragment.internal:8080/x"] {
+        let others: [Option<str>; 3] = [.Some("telegram"), .Some("chat"), .None]
+        for blessed in others {
+            assert (try door_route(raw, blessed)).is_err() // {raw} from {blessed:?}
+        }
+    }
+    for raw in ["http://door.fragment.internal/x", "https://door.fragment.internal:444/x", "https://a:b@door.fragment.internal/x", "https://door.fragment.internal./x"] {
+        assert (try door_route(raw, .Some("simplex"))).is_err() // {raw}
+    }
+    for raw in ["https://api.telegram.org/bot", "https://fragment.internal/x", "https://door.fragment.internal.example.com/x", "not a url"] {
+        assert (try door_route(raw, .Some("simplex"))) == .Ok(.None) // {raw}: the egress check's
+    }
+}
+
+/// Goal (security candidate 10): a relayed record lands only in a
+/// fragment its agent's owner owns. Valid: theirs, however each side
+/// holds the owner (npub or hex). Invalid: a stranger's (a name its
+/// owner deleted, made again by someone else), by either form; no
+/// owner at all.
+test "a relayed record lands only in its owners fragment" {
+    let owner = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+    let owner_npub = fragment.core.npub.display(owner)
+    assert owner_npub.starts_with("npub1")
+    for (its, agent) in [(owner.clone(), owner_npub.clone()), (owner_npub.clone(), owner.clone()), (owner_npub.clone(), owner_npub.clone()), (owner.clone(), owner.clone())] {
+        assert lands_in_owners(its, agent) // its owner's own: {fragment} {agent}
+    }
+    let stranger = std.text.repeat("cd", 32)
+    let stranger_npub = fragment.core.npub.display(stranger)
+    for theirs in [stranger, stranger_npub] {
+        assert !lands_in_owners(theirs, owner_npub) // a stranger's fragment by its name: {fragment}
+        assert !lands_in_owners(theirs, owner) // {fragment}
+    }
+    assert !lands_in_owners("", "") // no owner is no one's
+    assert !lands_in_owners(owner, "") // an agent with no owner relays no one
+}
+
+/// The relayed record of images/bridge/src/simplex/door.rs's vector.
+priv fn record() -> std.json.Value {
+    js.obj([
+        ("text", js.text("hi from my phone")),
+        ("to", js.list([js.text("npub1juniper")])),
+        ("relayed", js.obj([
+            ("via", js.text("simplex")),
+            ("for", js.text("npub1paul")),
+            ("agent", js.text("juniper--k3x9")),
+            ("at", shape.of(1_790_000_000_000i64)),
+        ])),
+    ])
+}
+
+/// Goal: a ticket's digest and a relayed record's are these exact
+/// values (the bridge's tests hold the same), and a signature of one is
+/// the agent's key's or its door's alone.
+test "the digests are the bridges" {
+    assert std.enc.hex_str(ticket().digest()) == TICKET_DIGEST
+    assert std.enc.hex_str(record_digest(SIMPLEX, "juniper-chat--a1b2", "chat", "sx:0123456789abcdef0123456789abcdef", record())) == RECORD_DIGEST
+    let agent = base.must(fragment.nip98.Keys.from_secret_hex(std.text.repeat("07", 32)), "it is there")
+    let sig = agent.sign_digest(ticket().digest())
+    assert sig == TICKET_SIG // BIP-340 with no auxiliary randomness: the same each time
+    assert fragment.nip98.verify_digest(agent.pubkey_hex(), ticket().digest(), sig)
+    let other = ticket()
+    other.act = Act.Unlink
+    assert !fragment.nip98.verify_digest(agent.pubkey_hex(), other.digest(), sig) // a link's ticket is no unlink's
+    other.act = Act.Adopt
+    assert std.enc.hex_str(other.digest()) == ADOPT_DIGEST // an adoption's, the bridge's too
+    assert !fragment.nip98.verify_digest(agent.pubkey_hex(), other.digest(), sig) // nor an adoption's
+    assert Act.Link.opens() && Act.Adopt.opens() && Act.Back.opens() && !Act.Unlink.opens() && !Act.Handover.opens()
+}
+
+/// Goal (the review of #1541): a connector's label for an agent of any
+/// label fits the deployment's room, as Settings' does: short, whole;
+/// at the limit, cut, never ending in a dash, room left for `-<n>`.
+test "a connector label fits its room" {
+    let room = fragment.proto.label_room("--k3x9")
+    assert connector_label("juniper", SIMPLEX, room) == "juniper-simplex"
+    // its cut lands just past a dash
+    let keep = room - "-simplex-9999".len()
+    let long = "${std.text.repeat("a", keep - 1)}-${std.text.repeat("b", room - keep)}"
+    assert long.len() == room
+    for agent in [long.clone(), std.text.repeat("c", room)] {
+        let label = connector_label(agent, SIMPLEX, room)
+        assert label.len() + "-9999".len() <= room && fragment.proto.valid_label(label) // {label}
+    }
+    assert connector_label(long, SIMPLEX, room) == "${std.text.repeat("a", keep - 1)}-simplex" // cut at a dash, the dash let go
+}
+
+/// images/bridge/src/simplex/door.rs holds the same.
+pub const ADOPT_DIGEST: str = "d4e45efd715720407801163b884480a90be37f9c66a9ac103edba3bf28391e9f"
+
+pub const TICKET_DIGEST: str = "fc329f82d4dd4f6c73aaf32e55e0863b13a5de24b9b64ad7e3f2897e985d11e7"
+pub const RECORD_DIGEST: str = "6f579428588821dc78f7f0ed9ea310980bafd4857b900ce164c03e732ccb48f4"
+pub const TICKET_SIG: str = "979566bc3f8beebe92cd33addd30ba2852132ce15b7b57088ac95075433a192795e10ede4bcdc1ef45605ba0967481c4390f1027b223b5f8c1e131c8cee4f57b"
+
+priv fn d(body: std.json.Value) -> [u8; 32] {
+    record_digest(SIMPLEX, "juniper-chat--a1b2", "chat", "sx:1", body)
+}
+
+/// Goal: a record's digest is of what it says and where, whatever
+/// order its keys came in, and never of its own signature.
+test "a records digest is of what it says" {
+    let first = d(record())
+    let reordered: std.json.Value = shape.decode(r#"{"relayed":{"at":1790000000000,"agent":"juniper--k3x9","for":"npub1paul","via":"simplex"},"to":["npub1juniper"],"text":"hi from my phone"}"#)?
+    assert d(reordered) == first // key order is no part of it
+    let signed = record()
+    js.set(mut signed, ["relayed", "sig"], shape.of(std.text.repeat("ab", 64)))
+    assert d(signed) == first // its signature is no part of it
+    for change in [js.obj([("text", js.text("hi from my phone!"))]), js.obj([("to", js.list([]))]), js.obj([("attachments", js.list([]))])] {
+        let b = record()
+        for (k, v) in js.members(change) {
+            js.put(mut b, k, v.clone())
+        }
+        assert d(b) != first // {change}
+    }
+    let later = record()
+    js.set(mut later, ["relayed", "at"], shape.of(1_790_000_000_001i64))
+    assert d(later) != first // when it was signed is
+    assert record_digest(SIMPLEX, "juniper-chat--a1b2", "chat", "sx:2", record()) != first // its post id is
+    assert record_digest(SIMPLEX, "other-chat--a1b2", "chat", "sx:1", record()) != first // its fragment is
+    let text = ""
+    canonical(js.obj([("b", js.list([shape.of(1i64), js.text("x\n")])), ("a", js.obj([("d", .Null), ("c", js.yes(true))]))]), mut text)
+    assert text == r#"{"a":{"c":true,"d":null},"b":[1,"x\n"]}"#
+}
+
+/// Goal: `relayed` is read strictly: each field there and of its shape.
+test "relayed reads strictly" {
+    assert relayed(js.obj([("text", js.text("x"))])) == .None
+    let b = record()
+    js.set(mut b, ["relayed", "sig"], shape.of(std.text.repeat("ab", 64)))
+    assert relayed(b) == .Some(.Ok(Relayed { via: SIMPLEX.clone(), for_: "npub1paul", agent: "juniper--k3x9", at: 1_790_000_000_000, sig: std.text.repeat("ab", 64) }))
+    assert relays(b) && !relays(js.obj([("text", js.text("x"))]))
+    for (k, v) in [("via", js.text("../simplex")), ("via", js.text("SimpleX")), ("for", js.text("")), ("agent", js.text("../x")), ("at", shape.of(-1i64)), ("at", js.text("soon")), ("sig", shape.of(std.text.repeat("AB", 64))), ("sig", js.text("ab"))] {
+        let bad = b.clone()
+        js.set(mut bad, ["relayed", k.clone()], v.clone())
+        assert (relayed(bad) is .Some(.Err(_))) // {k}: {v}
+    }
+    assert (relayed(js.obj([("relayed", js.text("simplex"))])) is .Some(.Err(_)))
+    let unsigned = b.clone()
+    let relayed_part = js.at(unsigned, "relayed").clone()
+    js.drop(mut relayed_part, "sig")
+    js.put(mut unsigned, "relayed", relayed_part)
+    assert (relayed(unsigned) is .Some(.Err(_))) // an unsigned one is no door's
+}
+
+/// Goal: a ticket's fields hold no line break and are of their shapes.
+test "tickets are well formed" {
+    assert ticket().well_formed()
+    let bad = [
+        Ticket { door: "../simplex", ..ticket() },
+        Ticket { agent: "juniper\n--k3x9", ..ticket() },
+        Ticket { computer: "computer:00AA", ..ticket() },
+        Ticket { computer: "laptop", ..ticket() },
+        Ticket { nonce: std.text.repeat("0f", 15), ..ticket() },
+        Ticket { exp: 0, ..ticket() },
+        Ticket { sig: "ab", ..ticket() },
+    ]
+    for t in bad {
+        assert !t.well_formed() // {t:?}
+    }
+    let read: Ticket = shape.read(js.obj([
+        ("door", js.text("simplex")),
+        ("act", js.text("unlink")),
+        ("agent", js.text("juniper--k3x9")),
+        ("computer", js.text("computer:00aa")),
+        ("nonce", shape.of(std.text.repeat("0f", 16))),
+        ("exp", shape.of(5i64)),
+    ]))?
+    assert (read.act, read.sig) == (Act.Unlink, "")
+    let read: Ticket = shape.read(js.obj([
+        ("door", js.text("simplex")),
+        ("act", js.text("adopt")),
+        ("agent", js.text("juniper--k3x9")),
+        ("computer", js.text("computer:00aa")),
+        ("nonce", shape.of(std.text.repeat("0f", 16))),
+        ("exp", shape.of(5i64)),
+    ]))?
+    assert read.act == Act.Adopt
+    assert (try shape.read<Ticket>(js.obj([
+        ("door", js.text("simplex")),
+        ("act", js.text("keep")),
+        ("agent", js.text("juniper--k3x9")),
+        ("computer", js.text("computer:00aa")),
+        ("nonce", shape.of(std.text.repeat("0f", 16))),
+        ("exp", shape.of(5i64)),
+    ]))).is_err() // no other act
+}

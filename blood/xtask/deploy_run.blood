@@ -1,0 +1,741 @@
+/// A deploy's run (deploy.blood): its arguments, the build it ships, its
+/// steps in their order, and a teardown.
+namespace fragment.xtask.deploy
+
+/// A deploy's or a teardown's arguments.
+pub struct Args {
+    pub config: str,
+    pub branch: Option<str>,
+    /// A deploy's `--pinned-only` (`pinned_only`).
+    pub pinned_only: bool,
+    /// CI's preview-only, input-resolved images, by name (image.rs,
+    /// `IMAGES`), each at most once; never applied to production.
+    pub preview_images: Vec<(str, str)>,
+    /// `--no-build` (`Shipped::Built`): CI's deploy ships the build its
+    /// e2e ran, as it was made, and builds nothing.
+    pub no_build: bool,
+}
+
+pub fn args(rest: [str]) -> Args fails { base.Oops } {
+    let config: Option<str> = .None
+    let branch: Option<str> = .None
+    let pinned_only = false
+    let no_build = false
+    let preview_images: Vec<(str, str)> = []
+    let it = sh.words(rest)
+    while it.next() is .Some(a) {
+        match a {
+            "--config" => config = .Some(it.next() ?? fail base.oops(USAGE)),
+            "--branch" => branch = .Some(it.next() ?? fail base.oops(USAGE)),
+            "--pinned-only" => pinned_only = true,
+            "--no-build" => no_build = true,
+            "--preview-image" => {
+                let given = it.next() ?? fail base.oops(USAGE)
+                let (name, digest) = base.split_once(given, "=") ?? fail base.oops(USAGE)
+                if fragment.xtask.image.by_name(name).is_none() { fail base.oops("--preview-image ${base.quoted(name)}: preview follows ${std.text.join(fragment.xtask.image.images().map({ i => i.name.clone() }), ", ")}") }
+                if preview_images.any({ pair => pair.0 == name }) { fail base.oops("--preview-image ${base.quoted(name)} is named twice") }
+                preview_images.push((name.clone(), digest.clone()))
+            }
+            _ => fail base.oops(USAGE),
+        }
+    }
+    if !(preview_images.is_empty() || (branch == .Some("preview") && pinned_only)) { fail base.oops("--preview-image requires --branch preview --pinned-only; production uses its config's pins") }
+    Args { config: config ?? fail base.oops(USAGE), branch, pinned_only, preview_images, no_build }
+}
+
+/// The cell a deploy uploads, from `cell/build`: the release's it builds
+/// first, or (`--no-build`) the one built already, of this very commit.
+pub enum Shipped {
+    Builds,
+    /// Only the managed preview child can build this. Even another valid
+    /// devstack build in the same checkout must not substitute its files.
+    PreviewDev(fragment.devstack.built.Mark),
+    /// CI's: the release's build its e2e ran (ci.yml, `e2e-build`'s
+    /// artifact), shipped as it was made. A build of another commit, or of
+    /// a tree with changes, is refused (built.rs, `release_from`): its
+    /// bytes would deploy under this commit's release.
+    Built { commit: str },
+}
+
+/// What the deploy of the checkout at `root` ships, built already
+/// (`--no-build`) and checked before anything is read or made, so
+/// another commit's build stops it at once.
+pub fn Shipped.of(no_build: bool, root: str, build: str) -> Shipped needs { task.All } fails { base.Oops } {
+    if !no_build {
+        return Shipped.Builds
+    }
+    let commit = fragment.xtask.build.checkout_commit_at(root) ?? fail base.oops("--no-build ships a commit's build, and this checkout is none's (its tree has changes, or it is no git checkout): commit them, or deploy without --no-build")
+    let shipped = Shipped.Built { commit }
+    let mark = shipped.check(root, build)?
+    os.line("deploy: ships $build as it was built, from ${mark.made_from ?? ""}, and builds nothing: its ${mark.files} files, each as ${fragment.devstack.built.FILES} lists it (SHA-256 ${mark.files_sha256})")
+    shipped
+}
+
+/// That `build` holds what this deploy uploads: the release's finished
+/// build, every file as it wrote it; built already, this commit's, and
+/// the checkout at `root` still that commit and nothing else (one
+/// switched meanwhile would render another commit's config around it).
+pub fn Shipped.check(me: Shipped, root: str, build: str) -> fragment.devstack.built.Mark needs { task.All } fails { base.Oops } {
+    match me {
+        .Builds => fragment.devstack.built.release(build) catch { e => fail base.oops("$e") },
+        .PreviewDev(expected) => {
+            let mark = fragment.devstack.built.mark_of(build) catch { e => fail base.oops("$e") }
+            if !(mark.profile == fragment.xtask.build.Profile.Dev.name() && mark == expected) { fail base.oops("branch preview build changed before upload") }
+            mark
+        }
+        .Built { commit } => {
+            let now = fragment.xtask.build.checkout_commit_at(root)
+            if now != .Some(commit.clone()) { fail base.oops("deploy: the checkout was $commit, whose build this deploy ships, and is now ${now ?? "none's (its tree has changes)"}: it changed under the deploy, which stops here, before the Worker is deployed; deploy again from one commit") }
+            fragment.devstack.built.release_from(build, commit) catch { e => fail base.oops("$e") }
+        }
+    }
+}
+
+/// The release this deploy deploys as: the commit of the build it
+/// ships, checked again now, never HEAD read anew; or, building, the
+/// checkout's.
+pub fn Shipped.release(me: Shipped, root: str, build: str) -> Release needs { task.All } fails { base.Oops } {
+    match me {
+        .Builds | .PreviewDev(_) => release_at(root)?,
+        .Built { commit } => {
+            let _ = me.check(root, build)?
+            release_of(short_commit(root, commit)?, false)?
+        }
+    }
+}
+
+/// Override, in memory, the preview's pin of image `name` with master's
+/// (its preview repository at `digest`), where the config pins it
+/// (image.rs, `Runs`): `hermes` as the computers' default; the door as the
+/// doors' image, when the config runs doors (one that names none runs
+/// none, and deploys as it would without). Any other image its config
+/// names (an upgrade check's starting image: `--upgrade-from`,
+/// docs/computers.md "Preview and production") stays at the digest the
+/// config pins it to. Other config (including production's file) is
+/// neither rewritten nor published. The resulting pins pass the normal
+/// preflight and rollout.
+pub fn preview_image(mut d: Deployment, name: str, digest: str) needs { os.All } fails { base.Oops } {
+    let image = fragment.xtask.image.by_name(name) ?? fail base.oops("preview follows no image ${base.quoted(name)}")
+    let reference = "$REGISTRY/${d.account_id}/${image.preview}@$digest"
+    if !pinned_ok(reference, d.account_id) { fail base.oops("preview image must be sha256:<64 lowercase hex digits>") }
+    let named = reference.clone()
+    let pinned = Image.Pinned(Pinned { image: reference })
+    match image.runs {
+        .Computers => {
+            let computers = d.computers.clone() ?? fail base.oops("preview config has no computers")
+            computers.default_image = name.clone()
+            let _ = computers.images.insert(name.clone(), pinned)
+            d.computers = .Some(computers)
+        }
+        .Doors => {
+            if d.doors.is_none() {
+                os.line("preview runs no doors (its config names none): master's door image $named is not deployed")
+                return
+            }
+            d.doors = .Some(Doors { image: pinned })
+        }
+    }
+    os.line("preview follows master's image: $named ($name)")
+}
+
+/// `--pinned-only`, CI's deploy (.github/workflows/ci.yml): every computer
+/// image the config names is kept at its digest, so the deploy builds none.
+/// Image building and preparation are separate from deploying the Worker:
+/// preview resolves its input-keyed image first, production uses its
+/// manually promoted pin. Neither deploy rebuilds an image merely because
+/// the Worker changed. An image built from the
+/// tree is refused, by name, before anything is read, built or made.
+pub fn pinned_only(d: Deployment) fails { base.Oops } {
+    let built: Vec<str> = []
+    if d.computers is .Some(c) {
+        for (name, image) in c.images.entries_view() {
+            if image is .Built(_) { built.push(name.clone()) }
+        }
+    }
+    if d.doors is .Some(doors) && doors.image is .Built(_) { built.push("the SimpleX door's") }
+    if !built.is_empty() {
+        fail base.oops("--pinned-only builds no image, and this config builds ${std.text.join(built, ", ")} from the tree: pin each at a digest this account's registry holds ($REGISTRY/${d.account_id}/<repository>@sha256:<64 hex>; docs/computers.md, \"Preview and production\"), or deploy it without --pinned-only where Docker runs")
+    }
+}
+
+/// wrangler on the pinned Node (`devstack::Tools::wrangler`), for `account`.
+pub fn wrangler(tools: fragment.devstack.Tools, account: str) -> proc.Command needs { os.All } fails { base.Oops } {
+    tools.wrangler()?.env("CLOUDFLARE_ACCOUNT_ID", account).current_dir(fragment.devstack.repo_root())
+}
+
+/// Runs wrangler; an answer that says the thing exists already is success
+/// (making the bucket and queues is idempotent).
+pub fn ensure(cmd: proc.Command, what: str) needs { task.All } fails { base.Oops } {
+    let out = sh.output(cmd.clone().stdin(proc.Stdio.Null)) catch { e => fail base.within(e, "run wrangler for $what") }
+    let text = "${sh.text(out.stdout)}${sh.text(out.stderr)}"
+    if out.status.success() || text.contains("already exists") || text.contains("already taken") {
+        return
+    }
+    fail base.oops("$what: ${base.trim(text)}")
+}
+
+/// The waits before asking finite.chat again for the CLI release it
+/// names, after a failed ask (`cli_release::shipped`, 15 s each at most).
+pub const CLI_LOOKUP_AGAIN_AFTER_S: [u64; 2] = [5, 20]
+
+/// The release a deploy makes: its id and when it was made.
+pub struct Release {
+    /// The published CLI release it names (`FRAGMENT_CLI_VERSION`): the one
+    /// CI verified for these inputs, else the one finite.chat names as it
+    /// deploys (`cli_release::shipped`), else none.
+    pub cli_version: Option<str>,
+    /// `FRAGMENT_DEPLOY_ID`: its commit, which is also its release, the one
+    /// id every call between its Worker and its objects carries
+    /// (fragment_core::release). A tree with changes not committed is
+    /// marked with the deploy's second as well, so two such deploys of one
+    /// commit are two releases, never one whose calls the other admits.
+    pub id: str,
+    /// `FRAGMENT_DEPLOYED_AT`: the deploy's second, which every such call
+    /// carries too, so an object of the release before, refusing it,
+    /// restarts onto this one (fragment_core::release `restarts`). A later
+    /// deploy is a later second, a rollback's included.
+    pub deployed_at: u64,
+}
+
+/// The release of the checkout at `root`, from its commit and the clock.
+pub fn release_at(root: str) -> Release needs { task.All } fails { base.Oops } {
+    let sha = short_commit(root, "HEAD")?
+    let dirty = sh.output(proc.Command.new("git").args(["status", "--porcelain"]).current_dir(root))?
+    release_of(sha, !dirty.stdout.is_empty())?
+}
+
+/// `rev`'s commit as a release names it: `git rev-parse --short=12`.
+pub fn short_commit(root: str, rev: str) -> str needs { task.All } fails { base.Oops } {
+    let out = sh.output(proc.Command.new("git").args(["rev-parse", "--short=12", rev.clone()]).current_dir(root))?
+    if !out.status.success() { fail base.oops("git rev-parse $rev") }
+    base.trim(sh.text(out.stdout)).clone()
+}
+
+/// A release of commit `sha` (whether its tree has changes too), now.
+pub fn release_of(sha: str, dirty: bool) -> Release needs { task.All } fails { base.Oops } {
+    let at_s = os.now_ms() / 1000
+    let id = deploy_id(sha, dirty, at_s)
+    if !fragment.core.release.valid(id) { fail base.oops("the deploy's id ${base.quoted(id)} is a release's (fragment_core::release::valid)") }
+    if fragment.core.release.deployed("$at_s") != .Some(at_s) { fail base.oops("the deploy's second $at_s is a deploy time (fragment_core::release::deployed)") }
+    let cli_version = os.env("FRAGMENT_RELEASED_CLI_VERSION").filter({ v => !v.is_empty() })
+    if cli_version is .Some(v) && fragment.core.release.cli_version(v).is_none() { fail base.oops("FRAGMENT_RELEASED_CLI_VERSION must be major.minor.patch") }
+    Release { id, deployed_at: at_s, cli_version }
+}
+
+/// A deploy's id from its commit, whether its tree has changes not
+/// committed, and when it is made (seconds): `<sha>`, or `<sha>-dirty-<s>`.
+pub fn deploy_id(sha: str, dirty: bool, at_s: u64) -> str {
+    if dirty {
+        "$sha-dirty-$at_s"
+    } else {
+        "$sha"
+    }
+}
+
+/// A file only its owner reads, removed when dropped.
+pub linear struct SecretFile { pub path: str }
+
+pub fn SecretFile.write(path: str, value: std.json.Value) -> SecretFile needs { task.All } fails { base.Oops } {
+    let _ = try sh.remove_file(path)
+    let f = files.Open { write: true, create_new: true, mode: 0o600, ..files.how() }.open(path) catch { e => fail base.oops("$e") }
+    let file = SecretFile { path: path.clone() }
+    let done = try f.write_all(std.bytes.of_str("${std.json.encode(value)}"))
+    f.close()
+    if done is .Err(e) {
+        file.free()
+        fail base.oops("$e")
+    }
+    file
+}
+
+/// Removed, whatever came of the run it was for.
+pub fn SecretFile.free(move me: SecretFile) needs { task.All } {
+    let SecretFile { path } = move me
+    let _ = try sh.remove_file(path)
+}
+
+priv const STRIPE_USAGE: str = "usage: cargo xtask stripe check|setup --config <file> [--branch <name>] [--webhook-secret-file <path>]"
+
+/// `cargo xtask stripe check|setup --config <file> [--branch <name>]
+/// [--webhook-secret-file <path>]` (xtask/src/stripe.rs).
+pub fn stripe(rest: [str]) needs { task.All } fails { base.Oops } {
+    let it = sh.words(rest)
+    let verb = it.next() ?? fail base.oops(STRIPE_USAGE)
+    let config: Option<str> = .None
+    let branch: Option<str> = .None
+    let secret_file: Option<str> = .None
+    while it.next() is .Some(a) {
+        match a {
+            "--config" => config = .Some(it.next() ?? fail base.oops(STRIPE_USAGE)),
+            "--branch" => branch = .Some(it.next() ?? fail base.oops(STRIPE_USAGE)),
+            "--webhook-secret-file" => secret_file = .Some(it.next() ?? fail base.oops(STRIPE_USAGE)),
+            _ => fail base.oops(STRIPE_USAGE),
+        }
+    }
+    let d = load(config ?? fail base.oops(STRIPE_USAGE))?
+    let n = names(d, branch)?
+    let st = d.stripe.clone() ?? fail base.oops("the config has no `stripe`: this deployment sells no seats")
+    let key_file = st.key_file.clone() ?? fail base.oops("stripe.key_file names the account's restricted key's file, for xtask's own calls")
+    let s = fragment.xtask.stripe.Stripe.new(st.api ?? "https://api.stripe.com", read_secret(key_file)?)
+    let platform = "https://${n.platform_host}"
+    match verb {
+        "check" => {
+            let wrong = fragment.xtask.stripe.check(s, platform, st.portal)?
+            if wrong.is_empty() {
+                os.line("stripe: $platform's prices, portal and webhook endpoint are as docs/billing.md wants them")
+                return
+            }
+            for w in wrong {
+                os.line("  $w")
+            }
+            fail base.oops("stripe: ${wrong.len()} thing(s) to fix")
+        }
+        "setup" => {
+            let made = fragment.xtask.stripe.setup(s, platform, st.portal, secret_file)?
+            for p in made.prices {
+                os.line("made the price $p")
+            }
+            if made.portal is .Some(p) {
+                os.line("made the portal configuration $p: name it in the config's stripe.portal")
+            }
+            if made.endpoint is .Some((id, file)) {
+                os.line("made the webhook endpoint $id at ${fragment.xtask.stripe.endpoint_url(platform)}: its signing secret is in $file (0600); store it: cargo xtask secret set ${st.webhook_secret} --config <this config> --from-file $file")
+            } else if secret_file.is_none() && branch.is_none() {
+                os.line("no endpoint made: name --webhook-secret-file <path> for its signing secret")
+            }
+        }
+        _ => fail base.oops(STRIPE_USAGE),
+    }
+}
+
+pub fn deploy(rest: [str]) needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    deploy_with(args(rest)?, .None)?
+}
+
+pub fn deploy_with(args: Args, preview: Option<fragment.xtask.deploy.preview.Publish>) needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let s = settled(args, preview)?
+    provision(s)?
+    // the release's build, finished, as wrangler reads it: never one a
+    // `cargo xtask dev` rebuilt meanwhile, and none rebuilds it until every
+    // try has read it (devstack's built.rs)
+    let reading = fragment.devstack.built.reading(s.build) catch { e => fail base.oops("$e") }
+    let uploaded = try upload(s)
+    reading.free()
+    let platform = uploaded?
+    let answered = admin_answers(platform, s.release.id)
+    if answered is .Err(why) { fail behind(s, why) }
+    say_deployed(s)
+}
+
+priv fn admin_answers(platform: Cloudflare, release: str) -> Result<(), str> needs { task.All } {
+    provide { fragment.xtask.prepare.Wall } { fragment.xtask.rollout.admin_verified({ => try platform.probe_admin() }, release) }
+}
+
+/// The admin Worker's failure, once the cell is live.
+priv fn behind(s: Settled, why: str) -> base.Oops {
+    base.oops("deploy: the cell is deployed and every object class answers ${s.release.id}, but the admin Worker ${s.n.admin} is not: $why. Only the operators' routes are down until a deploy finishes it: deploy again")
+}
+
+priv fn settled(args: Args, preview: Option<fragment.xtask.deploy.preview.Publish>) -> Settled needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let Args { config, branch, pinned_only: pinned, preview_images, no_build } = args
+    let root = fragment.devstack.repo_root()
+    let build = paths.join(fragment.devstack.cell_dir(), "build")
+    let shipped = Shipped.of(no_build, root, build)?
+    let d = load(config)?
+    // the schema this deploy names is core's (`schema_id`), and the cell it
+    // ships is the Rust's: one schema, or a rollback would be let through to
+    // code the objects refuse
+    fragment.xtask.schema_lock.core_carries(root)?
+    if preview is .Some(request) {
+        let managed = branch.clone().filter({ b => fragment.xtask.deploy.preview.managed_branch(b) }) ?? fail base.oops("expected a managed preview branch")
+        if !(pinned && preview_images.is_empty() && d.test_secret_file.is_some()) { fail base.oops("expected a pinned branch preview with test levers") }
+        d = fragment.xtask.deploy.preview.branch_settings(d, managed)?
+        let _ = request.check(root)?
+    }
+    for (name, digest) in preview_images {
+        preview_image(mut d, name, digest)?
+    }
+    if pinned {
+        pinned_only(d)?
+    }
+    let n = names(d, branch)?
+    let _ = egress_allow(d, n)?
+    // the two local files are read before anything is built or made
+    let dns_token: Option<str> = match d.dns_token_file { .Some(file) => .Some(read_secret(file)?), .None => .None }
+    let test_secret: Option<str> = match test_secret_file(d, branch)? { .Some(file) => .Some(read_test_secret(file)?), .None => .None }
+    if d.default_plan is .Some(p) && !(p == "guest" || p == "seat" || p == "seat_always_on") {
+        fail base.oops("default_plan is guest, seat or seat_always_on, not ${base.quoted(p)}")
+    }
+    if d.ai_gateway == .Some("default") { fail base.oops("ai_gateway names the deployment's own gateway: `default` makes one that logs") }
+    let bound = bound_for(d, branch)?
+    let tools = fragment.devstack.Tools.locate()?
+    // Cloudflare's API beside wrangler, with its token: the images, the
+    // Worker's deployments (rollout.rs)
+    let api = fragment.xtask.cloudflare.Api.from_env(d.account_id)?
+    // and every store secret the Worker is bound to is there (read-only)
+    let store = preflight(tools, d, config, bound)?
+    os.line("secrets: the ${named_secrets(bound).len()} the config names are in the account's Secrets Store ${store.name} (${store.id})")
+    images_ready(d, api)?
+    shipped = built_now(shipped, preview)?
+    // before the config is rendered and anything remote changes
+    let release = shipped.release(root, build)?
+    if preview is .Some(request) {
+        release.id = request.check(root)?
+    }
+    if release.cli_version.is_none() {
+        release.cli_version = cli_named()
+    }
+    let dir = paths.join(root, "target/deploy/${n.cell}")
+    sh.create_dir_all(dir)?
+    let cell = worker_config(d, n, store.id, release, root)?
+    sh.write_text(paths.join(dir, "cell.json"), sh.pretty(cell))?
+    let admin = admin_config(d, cell, n, store.id, root)?
+    sh.write_text(paths.join(dir, "admin.json"), sh.pretty(admin))?
+    let admin_made = script_exists(api, n.admin)?
+    let cleaner = cleaner_config(cell, n, root)?
+    if preview.is_some() {
+        // No public route. A managed preview verifies this binding via the
+        // Worker settings API alongside the cell and admin health probes.
+        js.put(mut cleaner, "vars", js.obj([("FRAGMENT_DEPLOY_ID", js.text(release.id))]))
+    }
+    sh.write_text(paths.join(dir, "cleaner.json"), sh.pretty(cleaner))?
+    let platform_url = "https://${n.platform_host}"
+    Settled { d, n, branch: branch.clone(), preview: preview.clone(), root, build, shipped, release, tools, api, dns_token, test_secret, dir, cell, admin, admin_made, platform_url }
+}
+
+/// Every image it pins ready on Cloudflare's network, before anything
+/// is built or changed: wrangler waits 15 minutes and no longer
+/// (prepare.rs).
+priv fn images_ready(d: Deployment, api: fragment.xtask.cloudflare.Api) needs { task.All } fails { base.Oops } {
+    let pinned = pinned_images(d)
+    if pinned.is_empty() { return }
+    provide { fragment.xtask.prepare.Wall, fragment.xtask.prepare.Asked(api) } {
+        fragment.xtask.prepare.until_ready(pinned, fragment.xtask.prepare.DEPLOY_LIMIT) catch { e => fail base.within(e, "deploy: refused before anything was built or changed; deploy again once the image is ready") }
+    }
+}
+
+/// What this deploy ships, built here unless it ships a build already made.
+priv fn built_now(shipped: Shipped, preview: Option<fragment.xtask.deploy.preview.Publish>) -> Shipped needs { task.All } fails { base.Oops } {
+    if !(shipped is .Builds) { return shipped.clone() }
+    if preview is .Some(p) && p.profile == fragment.xtask.build.Profile.Dev {
+        return Shipped.PreviewDev(fragment.xtask.build.cell_mark(fragment.xtask.build.Profile.Dev)?)
+    }
+    fragment.xtask.build.cell()?
+    shipped.clone()
+}
+
+/// CI released no CLI for these inputs: the one finite.chat ships now,
+/// so this deployment's `/cli/` install still fetches an exact published
+/// release (a production deploy whose release failed keeps the one
+/// before). Asked again after a failure, as none named holds until the
+/// next deploy: then that install answers 404, which the run says.
+priv fn cli_named() -> Option<str> needs { task.All } {
+    let named = try fragment.xtask.cli_release.shipped()
+    for wait_s in CLI_LOOKUP_AGAIN_AFTER_S {
+        if named is .Ok(_) { break }
+        os.sleep_ms(wait_s * 1000)
+        named = try fragment.xtask.cli_release.shipped()
+    }
+    match named {
+        .Ok(v) => {
+            os.line("deploy: CLI $v, the release finite.chat names (CI released none for these inputs)")
+            .Some(v)
+        }
+        .Err(e) => {
+            os.line("::warning title=No CLI release named::this deployment names no CLI release, so its /cli/ install answers 404 until the next deploy: $e")
+            .None
+        }
+    }
+}
+
+/// The DNS records, the bucket, the move's stage and the queues, made
+/// where they are missing.
+priv fn provision(s: Settled) needs { task.All } fails { base.Oops } {
+    let (d, n) = (s.d.clone(), s.n.clone())
+    os.line("deploying ${n.cell} (${s.release.id}) to ${s.platform_url}")
+    match s.dns_token {
+        .Some(token) => fragment.xtask.dns.ensure(token, d.account_id, n.dns)?,
+        .None => os.line("dns: no dns_token_file, so these must be proxied by hand: ${std.text.join(n.dns.map({ w => w.name.clone() }), ", ")}"),
+    }
+    ensure(wrangler(s.tools, d.account_id)?.args(["r2", "bucket", "create", n.bucket.clone()]), "the bucket")?
+    if d.migrations.is_some() {
+        // the move's stages, and the rules that expire them should its own
+        // deletion miss one (set whole each deploy: idempotent)
+        ensure(wrangler(s.tools, d.account_id)?.args(["r2", "bucket", "create", n.stage.clone()]), "the move's stage bucket")?
+        let rules = paths.join(s.dir, "stage-lifecycle.json")
+        sh.write_text(rules, "${std.json.encode(stage_lifecycle())}")?
+        ensure(wrangler(s.tools, d.account_id)?.args(["r2", "bucket", "lifecycle", "set", n.stage.clone(), "--file", rules, "--force"]), "the move's stage bucket's lifecycle rules")?
+        stage_is_private(s.api, n.stage)?
+    }
+    for q in [n.dead, n.deliveries, n.ledger] {
+        ensure(wrangler(s.tools, d.account_id)?.args(["queues", "create", q.clone()]), "a queue")?
+    }
+}
+
+/// The Workers uploaded from the build it holds the lock of: the cleaner,
+/// the cell (finished, verified, or the release before back), the admin.
+priv fn upload(s: Settled) -> Cloudflare needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let (d, n) = (s.d.clone(), s.n.clone())
+    let _ = s.shipped.check(s.root, s.build)?
+    if s.preview is .Some(request) {
+        if request.check(s.root)? != s.release.id { fail base.oops("branch preview changed before upload") }
+    }
+    // the disks' cleaner Worker first, whole, before anything the release
+    // before can't undo (a branch's Stripe endpoint made anew, below): it
+    // binds the bucket alone, and the cell binds it. An older cell calls it
+    // as a newer, the same pass (cleaner.rs `Clean`)
+    deploy_whole(s.tools, d.account_id, paths.join(s.dir, "cleaner.json"), n.cleaner) catch { e => fail base.oops("deploy: the cleaner Worker: $e; the cell binds it, so the cell was not deployed: nothing of it changed") }
+    let cell_config = paths.join(s.dir, "cell.json")
+    let deploy_cell = wrangler(s.tools, d.account_id)?.args(["deploy", "-c", cell_config])
+    let webhook = own_webhook(s)?
+    let worker_secrets = secrets_left(s, webhook)
+    let deployed = if js.members(worker_secrets).is_empty() {
+        try deploy_the_cell(s, deploy_cell, webhook)
+    } else {
+        let file = SecretFile.write(paths.join(s.dir, "cell-secrets.json"), worker_secrets)?
+        defer file.free()
+        try deploy_the_cell(s, deploy_cell.arg("--secrets-file").arg(file.path), webhook)
+    }
+    let platform = deployed?
+    deploy_the_admin(s, admin_worker_secrets(worker_secrets))?
+    platform
+}
+
+/// A branch's own Stripe webhook endpoint, made anew (decision 58): its
+/// secret is a Worker secret, as the test secret is.
+priv fn own_webhook(s: Settled) -> Option<str> needs { task.All } fails { base.Oops } {
+    if !makes_endpoint(s.d, s.branch) { return .None }
+    let st = s.d.stripe.clone()?
+    let key = read_secret(base.must(st.key_file.clone(), "makes_endpoint checked it"))?
+    let api = fragment.xtask.stripe.Stripe.new(st.api ?? "https://api.stripe.com", key)
+    let secret = fragment.xtask.stripe.branch_endpoint(api, s.platform_url)?
+    os.line("stripe: made ${fragment.xtask.stripe.endpoint_url(s.platform_url)}'s own webhook endpoint (its secret a Worker secret)")
+    .Some(secret)
+}
+
+/// A preview's levers (cell/src/levers.rs) and its Stripe endpoint's
+/// secret, a branch's alone (checked above), are the Worker secrets left.
+priv fn secrets_left(s: Settled, webhook: Option<str>) -> std.json.Value {
+    let left = js.obj([])
+    if s.test_secret is .Some(secret) {
+        assert s.n.label_suffix.is_some() // only a branch deployment takes a test secret
+        js.put(mut left, "FRAGMENT_TEST_SECRET", js.text(secret))
+    }
+    if webhook is .Some(secret) {
+        assert s.n.label_suffix.is_some() // only a branch deployment makes its endpoint
+        js.put(mut left, "FRAGMENT_STRIPE_WEBHOOK", js.text(secret))
+    }
+    left
+}
+
+/// `wrangler deploy` on: finished, verified at every object class, or
+/// the release before back (rollout.rs).
+priv fn deploy_the_cell(s: Settled, deploy: proc.Command, webhook: Option<str>) -> Cloudflare needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let (d, n) = (s.d.clone(), s.n.clone())
+    if !s.admin_made {
+        let bare = paths.join(s.dir, "admin-bare.json")
+        sh.write_text(bare, sh.pretty(admin_bare(s.admin)))?
+        os.line("deploy: no admin Worker ${n.admin} yet: making it with no object binding first, so the cell may bind it")
+        deploy_whole(s.tools, d.account_id, bare, n.admin) catch { e => fail base.oops("deploy: the admin Worker could not be made: $e; the cell binds it, so the cell was not deployed: nothing of it changed") }
+    }
+    let platform = Cloudflare {
+        api: s.api.clone(),
+        tools: s.tools.clone(),
+        script: n.cell.clone(),
+        config: paths.join(s.dir, "cell.json"),
+        deploy: deploy.clone(),
+        platform: s.platform_url.clone(),
+    }
+    // a branch's Stripe endpoint made anew deleted the one before, whose
+    // signing secret the release before holds: no rollback restores it
+    let rollback: Result<(), str> = match webhook {
+        .Some(_) => .Err("this deploy made ${fragment.xtask.stripe.endpoint_url(s.platform_url)}'s Stripe webhook endpoint anew and deleted the one before, whose signing secret the release before holds: rolled back, every webhook would fail its signature"),
+        .None => .Ok(()),
+    }
+    let outcome = provide { Real(platform), fragment.xtask.prepare.Wall } { fragment.xtask.rollout.run(s.release.id, schema_id(s.cell)?, rollback)? }
+    outcome.result()?
+    platform
+}
+
+/// The admin Worker, from the same build and release, once every object
+/// class answers the cell's: not atomic with the cell's, which is
+/// (docs/technical-debt-ledger.md, "The admin Worker deploys after the
+/// cell"). It failing fails the job, and leaves only the operators'
+/// routes down (refused as `deploying`) until the next deploy.
+priv fn deploy_the_admin(s: Settled, secrets: std.json.Value) needs { task.All } fails { base.Oops } {
+    let deploy_admin = wrangler(s.tools, s.d.account_id)?.args(["deploy", "-c", paths.join(s.dir, "admin.json")])
+    let (status, _) = if js.members(secrets).is_empty() {
+        run_teed(deploy_admin) catch { e => fail base.within(e, "could not start wrangler deploy for the admin Worker") }
+    } else {
+        let file = SecretFile.write(paths.join(s.dir, "admin-secrets.json"), secrets)?
+        defer file.free()
+        run_teed(deploy_admin.arg("--secrets-file").arg(file.path)) catch { e => fail base.within(e, "could not start wrangler deploy for the admin Worker") }
+    }
+    if !status.success() { fail behind(s, "wrangler deploy $status") }
+}
+
+priv fn say_deployed(s: Settled) needs { os.All } {
+    let (n, url) = (s.n.clone(), s.platform_url.clone())
+    os.line("deployed ${s.release.id}, every object class answering it:")
+    os.line("  the platform  $url/  (sign-in redirect: $url/auth/callback)")
+    if s.test_secret.is_some() {
+        os.line("  test levers   on (test_secret_file): cargo xtask e2e --hosted --config <this config> --branch ${s.branch ?? ""}")
+    }
+    os.line("  fragments     https://<name>${n.label_suffix ?? ""}.${n.suffix}/")
+    os.line("  objects       curl -s $url/healthz/objects")
+    os.line("  admin         $url/admin  (its Worker ${n.admin}: curl -s $url/healthz/admin)")
+    os.line("  cleaner       its Worker ${n.cleaner}, the disks' (no route)")
+}
+
+priv const HOSTED_USAGE: str = "usage: cargo xtask e2e --hosted --config <file> --branch <name> [--only <section>[,...] | --except <section>[,...]] [--dry-run | --sweep [<run>] | --sweep-all] [--max-paid-calls <n>] [--operator-key-file <file>] [--upgrade-from <image>]"
+
+/// `cargo xtask e2e --hosted --config <file> --branch <b> [--only … |
+/// --except …] [--dry-run | --sweep [<run>] | --sweep-all] [--max-paid-calls
+/// <n>] [--upgrade-from <image>]`: the suite's
+/// own arguments for that branch deployment, from its config: the zone, the
+/// test secret's file (named, never read here), and what the deployment
+/// offers (computers, models). A deployment of its own is refused: the
+/// hosted lane runs on a preview. `--upgrade-from` names one of the
+/// config's images other than its default, the one an upgrade starts from
+/// (docs/computers.md, "Preview and production").
+pub fn hosted_e2e_args(rest: [str]) -> Vec<str> needs { task.All } fails { base.Oops } {
+    let config: Option<str> = .None
+    let branch: Option<str> = .None
+    let passed: Vec<str> = []
+    let operator_key_file: Option<str> = .None
+    let upgrade_from: Option<str> = .None
+    let i = 0u64
+    // bounded: each pass takes one argument at least
+    while i < rest.len {
+        let a = rest[i]
+        let value: Option<str> = if i + 1 < rest.len { .Some(rest[i + 1].clone()) } else { .None }
+        i += 1
+        match a {
+            "--hosted" => continue,
+            "--dry-run" | "--sweep-all" => {
+                passed.push(a.clone())
+                continue
+            }
+            // the run it names, when the next argument is not another flag
+            // (the suite checks it is one)
+            "--sweep" => {
+                passed.push(a.clone())
+                if value is .Some(run) && !run.starts_with("--") {
+                    passed.push(run.clone())
+                    i += 1
+                }
+                continue
+            }
+            "--config" => config = .Some(value ?? fail base.oops(HOSTED_USAGE)),
+            "--branch" => branch = .Some(value ?? fail base.oops(HOSTED_USAGE)),
+            // an operator key's file (`fragment operator key` makes one): the
+            // runner reads it by path; the deployment lists its npub
+            "--operator-key-file" => operator_key_file = .Some(value ?? fail base.oops(HOSTED_USAGE)),
+            "--upgrade-from" => upgrade_from = .Some(value ?? fail base.oops(HOSTED_USAGE)),
+            "--only" | "--except" | "--max-paid-calls" => {
+                passed.push(a.clone())
+                passed.push(value ?? fail base.oops(HOSTED_USAGE))
+            }
+            _ => fail base.oops(HOSTED_USAGE),
+        }
+        i += 1
+    }
+    let config = config ?? fail base.oops(HOSTED_USAGE)
+    let branch = branch ?? fail base.oops(HOSTED_USAGE)
+    hosted_args(load(config)?, branch, passed, operator_key_file, upgrade_from)?
+}
+
+priv fn hosted_args(d: Deployment, branch: str, passed: [str], operator_key_file: Option<str>, upgrade_from: Option<str>) -> Vec<str> needs { os.All } fails { base.Oops } {
+    // a deployment of its own takes no --branch: production never runs it
+    let n = names(d, .Some(branch.clone())) catch { e => fail base.within(e, "the hosted lane runs on a branch deployment (a preview)") }
+    // a branch's suffix is its zone
+    let args: Vec<str> = ["--hosted", "--zone", n.suffix.clone(), "--branch", branch.clone()]
+    if test_secret_file(d, .Some(branch.clone()))? is .Some(file) {
+        args.append_cloned(["--secret-file", expand(file)])
+    }
+    // the run reads the key, and checks it is one of these
+    if operator_key_file is .Some(file) {
+        if d.operators.is_empty() { fail base.oops("--operator-key-file names a key the deployment's operators list: its config's operators are empty") }
+        args.append_cloned(["--operator-key-file", expand(file), "--operators", std.text.join(d.operators, ",")])
+    }
+    // its new computers on disks: the default image's are (`disks`)
+    let disks = d.computers is .Some(c) && c.disks.contains(c.default_image)
+    let offers: Vec<str> = seq.filter_map([(d.computers.is_some(), "computers"), (disks, "disks"), (d.doors.is_some(), "doors"), (d.ai_gateway.is_some(), "models")], { pair => if pair.0 { Option<str>.Some(pair.1.clone()) } else { .None } })
+    if !offers.is_empty() {
+        args.append_cloned(["--offers", std.text.join(offers, ",")])
+    }
+    // an upgrade's starting image: one of the config's that new computers
+    // do not start on, or there is nothing to upgrade from
+    if upgrade_from is .Some(image) {
+        let c = d.computers ?? fail base.oops("--upgrade-from names one of the deployment's computer images: its config has no `computers`")
+        if !c.images.contains(image) { fail base.oops("--upgrade-from ${base.quoted(image)} is not one of the config's images (${std.text.join(c.images.keys(), ", ")})") }
+        if image == c.default_image { fail base.oops("--upgrade-from ${base.quoted(image)} is the default image, which an upgrade goes to: name the image it starts from") }
+        args.append_cloned(["--upgrade-from", image.clone()])
+    }
+    args.append_cloned(passed.to_vec())
+    args
+}
+
+/// Removes a branch deployment: its Worker (its Durable Objects and
+/// data with them), its Workflow and its queues. Its bucket is emptied by
+/// the deployment's own blob grace and left: R2 refuses to delete a bucket
+/// with objects in it. Irreversible: ask before running it.
+pub fn teardown(rest: [str]) needs { task.All } fails { base.Oops } {
+    let Args { config, branch, pinned_only, preview_images, no_build } = args(rest)?
+    if pinned_only || no_build { fail base.oops("--pinned-only and --no-build are a deploy's: a teardown builds nothing") }
+    if !preview_images.is_empty() { fail base.oops("--preview-image is a deploy's") }
+    let d = load(config)?
+    if branch.is_none() { fail base.oops("teardown removes a branch deployment: name its --branch") }
+    let n = names(d, branch)?
+    let tools = fragment.devstack.Tools.locate()?
+    // the admin Worker first: it binds the cell's classes, and Cloudflare
+    // deletes no class another Worker binds (one deployed before the split
+    // has none)
+    if script_exists(fragment.xtask.cloudflare.Api.from_env(d.account_id)?, n.admin)? {
+        ensure(wrangler(tools, d.account_id)?.args(["delete", "--name", n.admin.clone(), "--force"]), "the admin Worker")?
+    }
+    // Cloudflare deletes neither first: not a Worker that still consumes a
+    // queue (10064), nor a queue a Worker still binds. So its consumers go,
+    // then the Worker, then its queues.
+    for q in [n.deliveries.clone(), n.dead.clone(), n.ledger.clone()] {
+        ensure(wrangler(tools, d.account_id)?.args(["queues", "consumer", "remove", q.clone(), n.cell.clone()]), "a queue's consumer")?
+    }
+    ensure(wrangler(tools, d.account_id)?.args(["delete", "--name", n.cell.clone(), "--force"]), "the Worker")?
+    // the cleaner once the cell that binds it is gone (one deployed before it has none)
+    if script_exists(fragment.xtask.cloudflare.Api.from_env(d.account_id)?, n.cleaner)? {
+        ensure(wrangler(tools, d.account_id)?.args(["delete", "--name", n.cleaner.clone(), "--force"]), "the cleaner Worker")?
+    }
+    ensure(wrangler(tools, d.account_id)?.args(["workflows", "delete", n.jobs.clone()]), "the Workflow")?
+    for q in [n.deliveries.clone(), n.dead.clone(), n.ledger.clone()] {
+        ensure(wrangler(tools, d.account_id)?.args(["queues", "delete", q.clone()]), "a queue")?
+    }
+    os.line("removed ${n.admin}, ${n.cell} and ${n.cleaner}; its bucket ${n.bucket} stays (empty it, then `wrangler r2 bucket delete ${n.bucket}`)")
+    if d.migrations.is_some() {
+        os.line("its move's stage bucket ${n.stage} stays too (its lifecycle rules empty it)")
+    }
+}
+
+priv const USAGE: str = "usage: cargo xtask deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] [--preview-image <image>=<sha256:…>]… | teardown --config <file> --branch <name>"
+
+/// What a deploy has settled by the time it changes anything remote: its
+/// own files are written, and every read of the account has answered.
+priv struct Settled {
+    d: Deployment,
+    n: Names,
+    branch: Option<str>,
+    preview: Option<fragment.xtask.deploy.preview.Publish>,
+    root: str,
+    build: str,
+    shipped: Shipped,
+    release: Release,
+    tools: fragment.devstack.Tools,
+    api: fragment.xtask.cloudflare.Api,
+    dns_token: Option<str>,
+    test_secret: Option<str>,
+    /// Where the rendered configs are, and the secrets' files a moment.
+    dir: str,
+    cell: std.json.Value,
+    admin: std.json.Value,
+    admin_made: bool,
+    platform_url: str,
+}

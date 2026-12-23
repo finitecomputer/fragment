@@ -1,0 +1,625 @@
+/// The bridge's state on disk (`/data/bridge`): a snapshot, and a log of
+/// what each step changed since it.
+///
+/// - `state.json`, the snapshot: the whole state, in the format every
+///   bridge before the log wrote and read, written beside and renamed over.
+/// - `state.log`, the log: one line per step that changed the state, each
+///   only what changed (a cursor, a turn, a count), appended and synced
+///   before the step's effects. Its first line names the snapshot it
+///   follows (its bytes' SHA-256), so a log that follows another one (an
+///   older bridge wrote the snapshot since, or a save copied the two at
+///   different moments) is read as none.
+///
+/// So a step writes what it changed, one sync, not the whole state (up to
+/// `STATE_FILE_MAX_BYTES`) and two (F14 of FIN-453's audit). The snapshot
+/// is written whole again with a fresh log (a compaction) as the bridge
+/// starts, once the log would pass its room (`room`), and after a hold.
+/// While the platform holds the computer, the first write is whole with an
+/// empty log, and the hold's answer waits for it (`Gate`); each after
+/// writes the snapshot alone, as before the log, the empty log naming an
+/// earlier snapshot read as none. So a save holds the state whole in
+/// `state.json`, which is what an older bridge, rolled back to, reads, and
+/// no step of a log it copies is read over a later snapshot.
+///
+/// An append-only log beside a snapshot, rather than SQLite, because of the
+/// hold's rule (docs/computers.md, "What changes under the hold": each file
+/// replaced whole or appended, so a save's copy is whole), which a log meets
+/// as it is and a database rewriting its pages in place would meet only by
+/// a copy under every hold; and the snapshot stays the file an older bridge
+/// reads.
+///
+/// What a crash leaves: the state as of the last step whose write returned,
+/// or the one being written. Mid-append, the log's last line is torn (no
+/// newline, or a checksum that fails), and the log is read up to its first
+/// line that is not whole. Mid-compaction, either the old snapshot and its
+/// log, or the new snapshot (holding all of the log) with the old log,
+/// which follows another snapshot and is read as none. Any pair a save's
+/// copy holds reads as a state the bridge wrote at some step, which is
+/// all a cache needs (docs/computers.md, "Durability").
+namespace fragment.bridge.store
+
+/// The snapshot's name in the state's directory.
+pub const SNAPSHOT: str = "state.json"
+/// The log's.
+pub const LOG: str = "state.log"
+/// The log's format, named in its first line: a log of another is read as
+/// none.
+priv const LOG_FORMAT: u64 = 1
+
+/// What the hold's answer and the store share (driver.rs, `answer_holds`).
+/// Each side stores its own flag before it loads the other's (both
+/// `SeqCst`), so at least one sees the other: either the answer sees the
+/// log hold a change and waits, or the write sees the hold and writes the
+/// state whole.
+pub struct Gate {
+    /// The platform holds the computer: every write is whole.
+    pub holding: std.sync.Shared<std.sync.Atomic<bool>>,
+    /// The log holds a change its snapshot does not: the hold is not
+    /// answered until a whole write (`Store::settle`) clears it. A write
+    /// that sees the hold first never sets it.
+    pub logged: std.sync.Shared<std.sync.Atomic<bool>>,
+    /// Told as a whole write clears `logged`: the answer is looked at again
+    /// then, not a poll later.
+    pub settled: chan.Bell,
+}
+
+/// A gate not held, its log said to hold what `logged` says.
+pub fn Gate.new(logged: bool) -> Gate {
+    Gate { holding: std.sync.Shared.new(std.sync.Atomic.new(false)), logged: std.sync.Shared.new(std.sync.Atomic.new(logged)), settled: chan.Bell.new() }
+}
+
+/// Another handle on the same gate (Rust's `Arc::clone`).
+pub fn Gate.share(me: Gate) -> Gate {
+    Gate { holding: me.holding.share(), logged: me.logged.share(), settled: me.settled.share() }
+}
+
+pub fn Gate.free(move me: Gate) {
+    let Gate { holding, logged, settled } = move me
+    holding.release()
+    logged.release()
+    settled.free()
+}
+
+pub fn Gate.holds(me: Gate) -> bool {
+    me.holding.with({ b => b.load(std.sync.Ordering.SeqCst) })
+}
+
+pub fn Gate.set_holding(me: Gate, on: bool) {
+    me.holding.with({ b => b.store(on, std.sync.Ordering.SeqCst) })
+}
+
+pub fn Gate.has_logged(me: Gate) -> bool {
+    me.logged.with({ b => b.load(std.sync.Ordering.SeqCst) })
+}
+
+pub fn Gate.set_logged(me: Gate, on: bool) {
+    me.logged.with({ b => b.store(on, std.sync.Ordering.SeqCst) })
+}
+
+/// What one step changed: each of the state's fields only as it changed,
+/// and of its maps only the entries that changed (`None`: removed).
+@derive(Default)
+priv struct Change {
+    priv version: Option<u32>,
+    priv boot: Option<u64>,
+    priv cursors: sorted.Map<str, Option<u64>>,
+    priv turns: sorted.Map<str, Option<fragment.bridge.engine.Turn>>,
+    priv admitted: Option<u64>,
+    priv said: Option<u64>,
+    priv agent_turns: sorted.Map<str, Option<Vec<i64>>>,
+    priv children: Option<Vec<fragment.bridge.engine.Helper>>,
+}
+
+impl std.Json for Change {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field_if(x.version.is_some(), "version", x.version)
+        o.field_if(x.boot.is_some(), "boot", x.boot)
+        o.field_if(!x.cursors.is_empty(), "cursors", x.cursors)
+        o.field_if(!x.turns.is_empty(), "turns", x.turns)
+        o.field_if(x.admitted.is_some(), "admitted", x.admitted)
+        o.field_if(x.said.is_some(), "said", x.said)
+        o.field_if(!x.agent_turns.is_empty(), "agent_turns", x.agent_turns)
+        o.field_if(x.children.is_some(), "children", x.children)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Change.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Change {
+            version: f.or("version", std.Default.default())?,
+            boot: f.or("boot", std.Default.default())?,
+            cursors: f.or("cursors", std.Default.default())?,
+            turns: f.or("turns", std.Default.default())?,
+            admitted: f.or("admitted", std.Default.default())?,
+            said: f.or("said", std.Default.default())?,
+            agent_turns: f.or("agent_turns", std.Default.default())?,
+            children: f.or("children", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Change")
+    }
+}
+
+priv fn Change.is_empty(me: Change) -> bool {
+    let Change { version, boot, cursors, turns, admitted, said, agent_turns, children } = me
+    version.is_none() && boot.is_none() && cursors.is_empty() && turns.is_empty() && admitted.is_none() && said.is_none() && agent_turns.is_empty() && children.is_none()
+}
+
+/// What changed from `was` to `now`. Every field of the state is named (no
+/// `..`): one added to it fails to compile here until its change is.
+priv fn changed(was: fragment.bridge.engine.State, now: fragment.bridge.engine.State) -> Change {
+    let fragment.bridge.engine.State { version, boot, cursors, turns, admitted, said, agent_turns, children } = now
+    Change {
+        version: (if (version != was.version) { .Some(version) } else { .None }),
+        boot: (if (boot != was.boot) { .Some(boot) } else { .None }),
+        cursors: entries(was.cursors, cursors),
+        turns: entries(was.turns, turns),
+        admitted: (if (admitted != was.admitted) { .Some(admitted) } else { .None }),
+        said: (if (said != was.said) { .Some(said) } else { .None }),
+        agent_turns: entries(was.agent_turns, agent_turns),
+        children: (if (children != was.children) { .Some(children.clone()) } else { .None }),
+    }
+}
+
+/// The entries of `now` that are not `was`'s, and `was`'s that `now` lacks.
+priv fn entries<V: Clone + Eq>(was: sorted.Map<str, V>, now: sorted.Map<str, V>) -> sorted.Map<str, Option<V>> {
+    let out: sorted.Map<str, Option<V>> = sorted.Map.new()
+    for (k, v) in now.pairs() {
+        if was.get(k) != .Some(v.clone()) {
+            let _ = out.insert(k.clone(), .Some(v.clone()))
+        }
+    }
+    for k in was.keys() {
+        if !now.contains(k) {
+            let _ = out.insert(k.clone(), .None)
+        }
+    }
+    out
+}
+
+/// `change` made to `state`.
+priv fn apply(mut state: fragment.bridge.engine.State, change: Change) {
+    let Change { version, boot, cursors, turns, admitted, said, agent_turns, children } = change
+    if version is .Some(v) {
+        state.version = v
+    }
+    if boot is .Some(b) {
+        state.boot = b
+    }
+    put(mut state.cursors, cursors)
+    put(mut state.turns, turns)
+    if admitted is .Some(a) {
+        state.admitted = a
+    }
+    if said is .Some(s) {
+        state.said = s
+    }
+    put(mut state.agent_turns, agent_turns)
+    if children is .Some(c) {
+        state.children = c.clone()
+    }
+}
+
+priv fn put<V: Clone>(mut map: sorted.Map<str, V>, entries: sorted.Map<str, Option<V>>) {
+    for (k, v) in entries.pairs() {
+        match v {
+            .Some(v) => { let _ = map.insert(k.clone(), v.clone()) }
+            .None => { let _ = map.remove(k) }
+        }
+    }
+}
+
+/// A log line: its JSON's CRC-32 (8 lowercase hex), a space, the JSON
+/// (serde_json's compact form holds no newline), a newline.
+priv fn frame(json: [u8]) -> Vec<u8> {
+    assert !seq.has(json, '\n') // compact JSON is one line
+    let line = std.bytes.of_str("${std.text.to_hex(nums.be32(std.hash.crc32(json)))} ")
+    line.append_cloned(json.to_vec())
+    line.push('\n')
+    line
+}
+
+/// Where the JSON of each whole line of `bytes` is, in order, up to the
+/// first that is not whole (no newline, or its checksum fails: a crash cut
+/// its append), and whether one was not.
+priv fn lines(bytes: [u8]) -> (Vec<(u64, u64)>, bool) {
+    let whole: Vec<(u64, u64)> = []
+    let at = 0u64
+    // bounded by `bytes`: each pass takes a line off it
+    while at < bytes.len() {
+        let .Some(end) = bytes[at..].find_index({ b => b == '\n' }) else { return (whole, true) }
+        let line = bytes[at..at + end]
+        if !is_whole(line) {
+            return (whole, true)
+        }
+        whole.push((at + 9, at + end))
+        at += end + 1
+    }
+    (whole, false)
+}
+
+/// Whether a line is `frame`'s, less its newline: its checksum in 8
+/// lowercase hex, a space, and the JSON it is of.
+priv fn is_whole(line: [u8]) -> bool {
+    if line.len() < 9 || line[8] != ' ' || !line[..8].all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }) {
+        return false
+    }
+    line[..8] == std.bytes.of_str(std.text.to_hex(nums.be32(std.hash.crc32(line[9..]))))
+}
+
+/// The SHA-256 of a snapshot's bytes, which its log's first line names.
+priv fn snapshot_id(bytes: [u8]) -> str {
+    fragment.bridge.records.hex(std.crypto.sha256(bytes))
+}
+
+/// The log's first line: its format, and the snapshot it follows.
+priv fn header(snapshot: [u8]) -> Vec<u8> {
+    frame(std.bytes.of_str("${std.json.encode(js.obj([("log", js.of(LOG_FORMAT)), ("snapshot", js.of(snapshot_id(snapshot)))]))}"))
+}
+
+/// `path`'s bytes, or none; past `max` bytes, `Err(len)` read no further.
+priv fn read_at_most(path: str, max: u64) -> Option<Result<Vec<u8>, u64>> needs { bridge.All } fails { os.Error } {
+    let file = match (try files.open(path)) {
+        .Ok(f) => f,
+        .Err(e) => {
+            if e.kind == os.Kind.NotFound {
+                return .None
+            }
+            fail e
+        }
+    }
+    let read = try file.read_most(max + 1)
+    file.close()
+    let bytes = read?
+    if bytes.len() > max { .Some(.Err(bytes.len())) } else { .Some(.Ok(bytes)) }
+}
+
+pub fn state_path(dir: str) -> str {
+    paths.join(dir, SNAPSHOT)
+}
+
+/// The state as last written: the snapshot, and each step its log holds
+/// after it; or a fresh one. A state of another format (an older or newer
+/// bridge's) is set aside for a fresh one: the state is a cache of the
+/// journal (one life per turn), so starting from none reads the chats again
+/// and runs nothing twice. A snapshot that does not read, or a state that
+/// contradicts itself, is refused. A log that follows another snapshot,
+/// or of another format, is read as none, and one cut by a crash up to its
+/// first line that is not whole: each is a state the bridge wrote.
+pub fn load(dir: str) -> fragment.bridge.engine.State needs { bridge.All } fails { fragment.bridge.driver.BridgeError } {
+    let path = state_path(dir)
+    let bytes = match (try read_at_most(path, fragment.bridge.limits.STATE_FILE_MAX_BYTES)) {
+        .Ok(.Some(.Ok(bytes))) => bytes,
+        .Ok(.Some(.Err(len))) => fail corrupt(path, "$len bytes or more, past the bound"),
+        // no snapshot: no log follows it
+        .Ok(.None) => return fragment.bridge.engine.State.default(),
+        .Err(e) => fail fragment.bridge.driver.BridgeError.Disk("$path: $e"),
+    }
+    let value: std.json.Value = js.parse_bytes(bytes) catch { e => fail corrupt(path, "$e") }
+    let .Some(version) = value.get_view("version").and_then({ move v => v.as_u64() }) else { fail corrupt(path, "no version") }
+    if !ours(version) {
+        fragment.bridge.log.event("state.set_aside", js.obj([
+            ("path", js.of("${path}")),
+            ("version", js.of(version)),
+            ("why", js.text("another bridge's format: the journal says which turns ran")),
+        ]))
+        return fragment.bridge.engine.State.default()
+    }
+    let state: fragment.bridge.engine.State = js.read(value) catch { e => fail corrupt(path, "$e") }
+    let steps = replay(dir, bytes, mut state)?
+    if !ours(state.version.to_u64()) {
+        fragment.bridge.log.event("state.set_aside", js.obj([
+            ("path", js.of("${paths.join(dir, LOG)}")),
+            ("version", js.of(state.version)),
+            ("why", js.text("another bridge's format: the journal says which turns ran")),
+        ]))
+        return fragment.bridge.engine.State.default()
+    }
+    fragment.bridge.engine.check(state) catch { c => fail corrupt(path, c.v0) }
+    fragment.bridge.log.event("state.read", js.obj([("snapshotBytes", js.of(bytes.len())), ("steps", js.of(steps))]))
+    state
+}
+
+priv fn corrupt(path: str, why: str) -> fragment.bridge.driver.BridgeError {
+    fragment.bridge.driver.BridgeError.Corrupt("$path: $why")
+}
+
+priv fn ours(version: u64) -> bool {
+    fragment.bridge.engine.STATE_VERSIONS.any({ v => v.to_u64() == version })
+}
+
+/// Each step the log in `dir` holds after the snapshot `snapshot`, made to
+/// `state`: how many.
+priv fn replay(dir: str, snapshot: [u8], mut state: fragment.bridge.engine.State) -> u64 needs { bridge.All } fails { fragment.bridge.driver.BridgeError } {
+    let path = paths.join(dir, LOG)
+    let bytes = match (try read_at_most(path, fragment.bridge.limits.STATE_FILE_MAX_BYTES)) {
+        .Ok(.Some(.Ok(bytes))) => bytes,
+        .Ok(.Some(.Err(_))) => {
+            aside(path, "past its bound: not one this bridge writes")
+            return 0
+        }
+        .Ok(.None) => return 0,
+        .Err(e) => fail fragment.bridge.driver.BridgeError.Disk("$path: $e"),
+    }
+    let (whole, torn) = lines(bytes)
+    if whole.is_empty() {
+        aside(path, "no whole first line")
+        return 0
+    }
+    let (from, to) = whole[0]
+    let head: std.json.Value = js.parse_bytes(bytes[from..to]) catch { _ => std.json.Value.Null }
+    if js.at(head, "log") != js.of(LOG_FORMAT) {
+        aside(path, "another bridge's format")
+        return 0
+    }
+    if js.at(head, "snapshot") != js.of(snapshot_id(snapshot)) {
+        aside(path, "it follows another snapshot, which holds what it does or is newer")
+        return 0
+    }
+    let n = 0u64
+    for (from, to) in whole[1..] {
+        match (try js.decode_bytes<Change>(bytes[from..to])) {
+            .Ok(change) => apply(mut state, change),
+            .Err(e) => {
+                fragment.bridge.log.event("state.log_cut", js.obj([("path", js.of("${path}")), ("steps", js.of(n)), ("why", js.text(js.says(e)))]))
+                return n
+            }
+        }
+        n += 1
+    }
+    if torn {
+        fragment.bridge.log.event("state.log_cut", js.obj([
+            ("path", js.of("${path}")),
+            ("steps", js.of(n)),
+            ("why", js.text("its last line is torn: a crash cut its write")),
+        ]))
+    }
+    n
+}
+
+priv fn aside(path: str, why: str) needs { bridge.All } {
+    fragment.bridge.log.event("state.log_set_aside", js.obj([("path", js.text(path)), ("why", js.text(why))]))
+}
+
+/// The state on disk, open: what was written last, and the log at its end.
+pub struct Store {
+    priv dir: str,
+    /// The state as written (snapshot and log): what a step's change is
+    /// from.
+    priv last: fragment.bridge.engine.State,
+    /// The log, open at its end, while it follows the snapshot; none before
+    /// the first compaction, after a write that failed, and once a held
+    /// write replaced the snapshot alone (the next write is whole).
+    priv log: Option<files.File>,
+    priv log_bytes: u64,
+    priv snapshot_bytes: u64,
+    /// The log on disk may hold steps after its first line: set before an
+    /// append is tried, cleared only once an empty log is in place.
+    priv log_steps: bool,
+    priv gate: Gate,
+    /// A test's crash: the disk actions left before one fails, the files
+    /// as they were.
+    priv fuel: Option<u32>,
+}
+
+/// The state in `dir` (`load`), written whole again: a fresh snapshot
+/// and an empty log, which drops a torn line and a log of another
+/// snapshot.
+/// `gate` is the store's from here, let go with it (`close`).
+pub fn Store.open(dir: str, move gate: Gate) -> (Store, fragment.bridge.engine.State) needs { bridge.All } fails { fragment.bridge.driver.BridgeError } {
+    let state = match (try load(dir)) {
+        .Ok(state) => state,
+        .Err(e) => {
+            gate.free()
+            fail e
+        }
+    }
+    let store = Store {
+        dir: dir.clone(),
+        last: state.clone(),
+        log: .None,
+        log_bytes: 0,
+        snapshot_bytes: 0,
+        log_steps: true,
+        gate: move gate,
+        fuel: .None,
+    }
+    match (try store.compact(state)) {
+        .Ok(_) => (store, state),
+        .Err(e) => {
+            store.free()
+            fail e
+        }
+    }
+}
+
+/// Lets the log and the gate's handle go (Rust drops them).
+pub fn Store.free(move me: Store) needs { bridge.All } {
+    let Store { log, gate, .. } = move me
+    match move log {
+        .Some(f) => f.close(),
+        .None => {}
+    }
+    gate.free()
+}
+
+/// The log let go: the next write is whole.
+priv fn Store.shut_log(mut me: Store) needs { bridge.All } {
+    match std.mem.replace(mut me.log, .None) {
+        .Some(f) => f.close(),
+        .None => {}
+    }
+}
+
+/// Writes `now` before its step's effects: what changed since the last
+/// write, appended to the log and synced; or, held, the snapshot alone
+/// (`write_held`); or the state whole (`compact`) once the log would
+/// pass its room, after a hold, or after a write that failed. Nothing
+/// changed, nothing written.
+pub fn Store.write(mut me: Store, now: fragment.bridge.engine.State) needs { bridge.All } fails { fragment.bridge.driver.BridgeError } {
+    let change = changed(me.last, now)
+    if change.is_empty() {
+        return
+    }
+    // held already: written whole, and the log never said to hold it,
+    // so a busy turn never keeps the hold's answer back (`Gate`)
+    if me.gate.holds() {
+        me.write_held(now)?
+        return
+    }
+    // said before the hold is looked at again: one that came as this
+    // step began is seen here, or sees this (`Gate`)
+    me.gate.set_logged(true)
+    if me.gate.holds() {
+        me.write_held(now)?
+        return
+    }
+    let line = frame(js.bytes_of(change))
+    if me.log.is_none() || me.log_bytes + line.len() > room(me.snapshot_bytes) {
+        me.compact(now)?
+        return
+    }
+    me.log_steps = true
+    if (try me.append(line)) is .Err(e) {
+        // a torn line may end the log: nothing more goes after it
+        me.shut_log()
+        fail fragment.bridge.driver.BridgeError.Disk("${paths.join(me.dir, LOG)}: $e")
+    }
+    me.log_bytes += line.len()
+    apply(mut me.last, change)
+    assert me.last == now // the log's change is the step's
+
+}
+
+/// While the platform holds the computer, the log is written into the
+/// snapshot (once), so its save holds the state whole in `state.json`
+/// (`Gate`).
+pub fn Store.settle(mut me: Store) needs { bridge.All } fails { fragment.bridge.driver.BridgeError } {
+    if me.gate.holds() && me.gate.has_logged() {
+        fragment.bridge.log.event("state.settled", js.obj([("logBytes", js.of(me.log_bytes))]))
+        let last = me.last.clone()
+        me.write_held(last)?
+        return
+    }
+
+}
+
+/// One action on disk; a test's crash fails it, and every one after.
+priv fn Store.act(mut me: Store) fails { os.Error } {
+    if me.fuel is .Some(fuel) {
+        if fuel == 0 {
+            fail os.other("a test's crash")
+        }
+        me.fuel = .Some(fuel - 1)
+    }
+
+}
+
+priv fn Store.append(mut me: Store, line: [u8]) needs { bridge.All } fails { os.Error } {
+    me.act()?
+    match me.log {
+        .Some(f) => f.write_all(line)?,
+        .None => base.broken<()>("a log is open to append to"),
+    }
+    me.act()?
+    match me.log {
+        .Some(f) => f.sync_all()?,
+        .None => base.broken<()>("a log is open to append to"),
+    }
+}
+
+/// Held: the first write while the log holds steps is whole with an
+/// empty log (`compact`), before the hold is answered (`Gate`), so no
+/// step of the log is on disk for a save to copy and read over a later
+/// snapshot. Each one after writes `state` as the snapshot alone, as
+/// before the log (one file and its directory synced), the empty log
+/// left as it is; the first write after the hold writes it again.
+priv fn Store.write_held(mut me: Store, state: fragment.bridge.engine.State) needs { bridge.All } fails { fragment.bridge.driver.BridgeError } {
+    if me.log_steps {
+        me.compact(state)?
+        return
+    }
+    let bytes = js.bytes_of(state)
+    assert bytes.len() <= fragment.bridge.limits.STATE_FILE_MAX_BYTES // the engine bounds its state: {} bytes
+    me.shut_log()
+    let snapshot = me.write_whole(SNAPSHOT, bytes) catch { e => fail fragment.bridge.driver.BridgeError.Disk("${me.dir}: $e") }
+    snapshot.close()
+    me.last = state.clone()
+    me.snapshot_bytes = bytes.len()
+    me.gate.set_logged(false)
+    me.gate.settled.ring()
+
+}
+
+/// Writes `state` whole: the snapshot (written beside, synced, renamed
+/// over, its directory synced), then an empty log that follows it (the
+/// same way). A crash between leaves the new snapshot with the old log:
+/// one that follows another snapshot, read as none; or, the state's
+/// bytes unchanged since the log began, one whose steps lead to the
+/// state before this step, as written.
+fn Store.compact(mut me: Store, state: fragment.bridge.engine.State) needs { bridge.All } fails { fragment.bridge.driver.BridgeError } {
+    me.shut_log()
+    let bytes = js.bytes_of(state)
+    assert bytes.len() <= fragment.bridge.limits.STATE_FILE_MAX_BYTES // the engine bounds its state: {} bytes
+    let head = header(bytes)
+    let snapshot = me.write_whole(SNAPSHOT, bytes) catch { e => fail fragment.bridge.driver.BridgeError.Disk("${me.dir}: $e") }
+    snapshot.close()
+    let log = me.write_whole(LOG, head) catch { e => fail fragment.bridge.driver.BridgeError.Disk("${me.dir}: $e") }
+    me.last = state.clone()
+    me.snapshot_bytes = bytes.len()
+    match std.mem.replace(mut me.log, .Some(move log)) {
+        .Some(old) => old.close(),
+        .None => {}
+    }
+    me.log_bytes = head.len()
+    me.log_steps = false
+    me.gate.set_logged(false)
+    me.gate.settled.ring()
+
+}
+
+/// `bytes` as the file `name`, whole: open, at its end.
+priv fn Store.write_whole(mut me: Store, name: str, bytes: [u8]) -> files.File needs { bridge.All } fails { os.Error } {
+    let path = paths.join(me.dir, name)
+    let tmp = paths.join(me.dir, "$name.tmp")
+    me.act()?
+    files.create_dir_all(me.dir)?
+    let f = files.create(tmp)?
+    match (try me.fill(f, bytes, tmp, path)) {
+        .Ok(_) => f,
+        .Err(e) => {
+            f.close()
+            fail e
+        }
+    }
+}
+
+/// `f`, new at `tmp`, given `bytes`, synced and put in `path`'s place.
+priv fn Store.fill(mut me: Store, f: files.File, bytes: [u8], tmp: str, path: str) needs { bridge.All } fails { os.Error } {
+    f.write_all(bytes)?
+    f.sync_all()?
+    me.act()?
+    files.rename(tmp, path)?
+    me.act()?
+    let dir = files.open(me.dir)?
+    defer dir.close()
+    dir.sync_all()?
+}
+
+/// How many bytes the log may hold (its first line's included) before the
+/// state is written whole: the snapshot's size, at least
+/// `STATE_LOG_FLOOR_BYTES`, so compactions write at most about twice the
+/// bytes the steps changed; and no more than the state's bound leaves the
+/// snapshot, since a step's change is at least what it adds to the state
+/// (the state's size is at most the snapshot's and the log's): a state
+/// past its bound is found at the step that passed it, as when it was
+/// written whole at each.
+pub fn room(snapshot_bytes: u64) -> u64 {
+    std.num.min(std.num.max(snapshot_bytes, fragment.bridge.limits.STATE_LOG_FLOOR_BYTES), fragment.bridge.limits.STATE_FILE_MAX_BYTES.saturating_sub(snapshot_bytes))
+}
+

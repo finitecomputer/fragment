@@ -1,0 +1,4 @@
+/// What every ported crate leans on where Rust had a macro or a crate:
+/// errors in words, "this is there" with its reason, and serde_json's
+/// sorted objects.
+Package { name: "fragment.base", caps: [], deps: [] }

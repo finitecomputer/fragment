@@ -1,0 +1,156 @@
+/// Real member grants and retained personal chat search delivery on a private chat.
+namespace fragment.e2e.lanes.personal_history
+
+priv fn personal_history_post(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, channel: str, who: str, id: str, text: str) needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "POST", channel, .Some(js.obj([("id", js.of(id)), ("body", js.obj([("text", js.of(text)), ("principal", js.of(who))]))])))?
+    if !(r.status == 200) { fail base.oops("$r") }
+}
+
+priv fn personal_history_read(api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, channel: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(reader, "GET", "$channel?after=0", .None)?
+}
+
+priv fn personal_history_hits(api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, word: str) -> Vec<std.json.Value> needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(reader, "GET", "/api/search?q=$word", .None)?
+    if !(r.status == 200) { fail base.oops("$r") }
+    (js.array(js.at(r.body, "messages")) ?? fail base.oops("search hits")).clone()
+}
+
+pub fn personal_history(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("personal-history", [fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Chrome]) {
+        return
+    }
+    let (owner, reader) = (api.person()?, api.person()?)
+    let author = api.identity(owner)?
+    let who = api.identity(reader)?
+    let chat = s.named(api, owner, "personal-history")?
+    let made = api.create_with(owner, js.obj([("name", js.of(chat)), ("template", js.text("chat"))]))?
+    if !(made.status == 200 && js.at(made.body, "visibility") == js.text("members")) { fail base.oops("$made") }
+
+    let joined = "/api/f/$chat/channels?joined=chat"
+    let channel = "/api/f/$chat/channels/chat"
+
+    personal_history_post(api, owner, channel, who, "before", "beforejoining")?
+    let creator = api.signed(owner, "GET", joined, .None)?
+    s.ok(
+        "the creator starts at zero even when the app installs after creation",
+        creator.status == 200 && js.at(js.at(creator.body, "join"), "principal") == js.of(author) && js.at(js.at(creator.body, "join"), "after") == js.of(0i64),
+        creator.body,
+    )
+
+    if !(api.share(chat, who, "viewer")?.status == 200) { fail base.oops("Condition failed: `api.share(&chat, &who, \"viewer\")?.status == 200`") }
+    let joined_first = api.signed(reader, "GET", joined, .None)?
+    s.ok(
+        "a member's join grant begins after posts made before they joined",
+        joined_first.status == 200 && js.at(js.at(joined_first.body, "join"), "principal") == js.of(who) && js.at(js.at(joined_first.body, "join"), "after") == js.of(1i64),
+        joined_first.body,
+    )
+
+    // Leave more than one page unsent. Removal must revoke channel reads
+    // immediately while the alarm finishes the departing version's pending
+    // pages once and excludes posts made after removal.
+    let wait = os.secs(30)
+    let deferred = s.eventually(wait, { =>
+        ((try api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(chat)), ("op", js.text("defer-search"))])))) is .Ok(r) && r.status == 200 && js.at(r.body, "deferred") == js.yes(true))
+    })
+    if !(deferred) { fail base.oops("could not defer delivery on idle cursors") }
+
+    personal_history_post(api, owner, channel, who, "owedfirst", "departurestart")?
+    for i in 1..fragment.proto.limits.SEARCH_BATCH_MAX {
+        personal_history_post(api, owner, channel, who, "pending$i", "pending")?
+    }
+    personal_history_post(api, owner, channel, who, "owedlast", "departureend")?
+    if !(personal_history_hits(api, reader, "departurestart")?.is_empty()) { fail base.oops("expected a pending batch") }
+
+    let removed = api.signed(owner, "DELETE", "/api/f/$chat/members/$who", .None)?
+    if !(removed.status == 200) { fail base.oops("$removed") }
+    personal_history_post(api, owner, channel, who, "too-late", "afterremoval")?
+    let denied = personal_history_read(api, reader, channel)?
+    let caught_up = s.eventually(wait, { => ((try personal_history_hits(api, reader, "departureend")) is .Ok(h) && h.len() == 1 && js.at(h[0], "retained") == js.yes(true)) })
+    let first = personal_history_hits(api, reader, "departurestart")?
+    s.ok(
+        "removal finishes both pending pages once and excludes subsequent posts",
+        (denied.status is 403 | 404)
+            && caught_up
+            && first.len() == 1
+            && js.at(first[0], "retained") == js.yes(true)
+            && personal_history_hits(api, reader, "beforejoining")?.is_empty()
+            && personal_history_hits(api, reader, "afterremoval")?.is_empty(),
+        denied,
+    )
+    retained_ui(mut s, api, reader)?
+}
+
+priv fn retained_ui_fill(selector: str, q: str) -> str {
+    "(() => { const i = document.querySelector(${e2e.debug(selector)}); if (!i) return false; i.value = ${e2e.debug(q)}; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()"
+}
+
+// a retained row's words, and anything in it or around it that opens
+priv fn retained_ui_row_of(selector: str) -> str {
+    "((r) => r && { label: r.querySelector('.label')?.textContent ?? null, snippet: r.querySelector('.search-snippet')?.textContent ?? null, opens: !!r.closest('button, a') || !!r.querySelector('button, a') || typeof r.onclick === 'function', named: r.closest('[data-fragment]')?.dataset.fragment ?? null })(document.querySelector(${e2e.debug(selector)}))"
+}
+
+priv fn retained_ui_shoot(page: fragment.e2e.browser.Page, wait: u64, shots: str, mut b: fragment.e2e.browser.Browser, name: str, refill: str, ready: str) needs { e2e.All } fails { base.Oops } {
+    for (width, height, mobile) in [(1280u32, 800u32, false), (390u32, 844u32, true)] {
+        b.viewport(page, width, height, mobile)?
+        // the launcher fits its input on input alone: type again, and
+        // shoot only once that search has answered
+        b.eval(page, refill)?
+        b.until(page, "!!document.querySelector(${e2e.debug(ready)})", wait)
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?
+            e2e.sleep(os.ms(400))
+            let _ = (try b.screenshot(page, paths.join(shots, "$name-$width-$scheme.png")))
+        }
+    }
+    b.color_scheme(page, "light")?
+    b.viewport(page, 1280, 800, false)?
+}
+
+priv fn retained_ui_shown(row: std.json.Value) -> bool {
+    js.at(row, "label") == js.text("Past chat") && (js.at(row, "snippet").as_str() is .Some(t) && t.contains("departureend")) && js.at(row, "opens") == js.yes(false) && js.at(row, "named").is_null()
+}
+
+/// Goal: what the removed reader sees of words they received, in the
+/// shell. Method: the reader's own session in Chrome, with no chats left;
+/// the launcher and History, searched for a received word, each show a
+/// past chat's snippet with nothing to open and no source named; shots at
+/// 1280 and 390 px, light and dark (kept with FRAGMENT_E2E_KEEP=1).
+priv fn retained_ui(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, reader: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the retained history's shell checks (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let wait = os.secs(30)
+    let shots = s.dir("personal-history")?
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(reader))?
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let page = b.open("${api.base}/settings")?
+    b.viewport(page, 1280, 800, false)?
+    let started = b.until(page, "!document.getElementById('layout').hidden && !!document.getElementById('history-link')?.offsetParent", wait)
+    if !(started) { fail base.oops("the reader's shell started") }
+
+    // the launcher, opened from the sidebar
+    b.eval(page, "(document.getElementById('sidebar-new-chat')?.click(), true)")?
+    let open = b.until(page, "document.getElementById('search-dialog').open", wait)
+    let typed = retained_ui_fill("#workspace-search", "departureend")
+    b.eval(page, typed)?
+    let found = open && b.until(page, "!!document.querySelector('#search-results .search-retained .search-snippet')", wait)
+    let launcher = b.eval(page, retained_ui_row_of("#search-results .search-retained"))?
+    s.ok("the launcher shows a left chat's received words as a past chat's snippet, with nothing to open", found && retained_ui_shown(launcher), launcher)
+    retained_ui_shoot(page, wait, shots, mut b, "launcher-retained", typed, "#search-results .search-retained .search-snippet")?
+    b.eval(page, "(document.getElementById('search-dialog')?.dispatchEvent(new Event('cancel')), true)")?
+    b.until(page, "!document.getElementById('search-dialog')?.open", wait)
+
+    // History, searched by the same word
+    b.click(page, "#history-link")?
+    b.until(page, "!!document.querySelector('.history-search input')?.offsetParent", wait)
+    let typed = retained_ui_fill(".history-search input", "departureend")
+    b.eval(page, typed)?
+    let listed = b.until(page, "!!document.querySelector('.history-row[data-kind=\"retained\"] .search-snippet')", wait)
+    let history = b.eval(page, retained_ui_row_of(".history-row[data-kind=\"retained\"]"))?
+    s.ok("History lists the same words as a past chat, with nothing to open", listed && retained_ui_shown(history), history)
+    retained_ui_shoot(page, wait, shots, mut b, "history-retained", typed, ".history-row[data-kind=\"retained\"] .search-snippet")?
+
+}

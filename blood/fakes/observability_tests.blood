@@ -1,0 +1,66 @@
+namespace fragment.fakes.observability
+
+priv const T: i64 = 1_793_800_000_000
+
+/// A Worker's line: its own keys, and the runtime's `$workers.scriptName`.
+priv fn of(script: str, move line: std.json.Value) -> std.json.Value {
+    js.put(mut line, "$$workers.scriptName", js.of(script))
+    line
+}
+
+priv fn ours(line: std.json.Value) -> std.json.Value {
+    of("fragment", line.clone())
+}
+
+/// Another deployment's in the same account (a branch's): never counted.
+priv fn theirs(line: std.json.Value) -> std.json.Value {
+    of("fragment-rh", line.clone())
+}
+
+priv fn lines() -> Vec<(i64, std.json.Value)> {
+    [
+        (T - 60_000, ours(js.obj([("computer", js.text("computer:a")), ("phase", js.obj([("phase", js.text("awake"))]))]))),
+        (T - 30_000, ours(js.obj([("computer", js.text("computer:a")), ("phase", js.obj([("phase", js.text("awake"))]))]))),
+        (T - 3_600_000, ours(js.obj([("computer", js.text("computer:b")), ("phase", js.obj([("phase", js.text("awake"))]))]))),
+        (T - 1_000, ours(js.obj([("computer", js.text("computer:c")), ("phase", js.obj([("phase", js.text("failed"))]))]))),
+        (T - 1_000, ours(js.obj([
+            ("computer", js.text("computer:d")),
+            ("disk", js.obj([("total", js.of(20i64)), ("free", js.of(1_000_000_000i64)), ("room", js.of(1_000_000_000i64))])),
+        ]))),
+        (T - 1_000, theirs(js.obj([("computer", js.text("computer:e")), ("phase", js.obj([("phase", js.text("awake"))]))]))),
+        (T - 1_000, theirs(js.obj([("computer", js.text("computer:a")), ("phase", js.obj([("phase", js.text("failed"))]))]))),
+        (T - 1_000, theirs(js.obj([
+            ("computer", js.text("computer:a")),
+            ("event", js.obj([("event", js.text("save_failed")), ("why", js.text("theirs"))])),
+        ]))),
+        (T - 9_000, ours(js.obj([
+            ("computer", js.text("computer:c")),
+            ("event", js.obj([("event", js.text("save_failed")), ("why", js.text("its container is not running"))])),
+        ]))),
+        (T - 4_000, ours(js.obj([
+            ("computer", js.text("computer:c")),
+            ("event", js.obj([("event", js.text("save_failed")), ("why", js.text("backup '/data': No space left on device (os error 28)"))])),
+        ]))),
+    ]
+}
+
+priv fn ask(day: i64, q: fragment.core.glance.Question) -> std.json.Value {
+    base.sure(try answer(lines(), q.body("fragment", T, day)), "an answer")
+}
+
+/// Goal: the glance's own queries answer as the real one would: each
+/// question's body (fragment_core::glance) over planted lines, another
+/// deployment's in the same account never counted (its computers are
+/// hashes of the same people's).
+test "the glances queries answer over their lines" {
+    let day = T - 5 * 3_600_000
+    assert (try fragment.core.glance.uniq_of(ask(day, fragment.core.glance.Question.AwakeNow))) == .Ok(1) // a, twice; b an hour ago
+    assert (try fragment.core.glance.uniq_of(ask(day, fragment.core.glance.Question.AwakeToday))) == .Ok(2)
+    assert (try fragment.core.glance.by_computer_of(ask(day, fragment.core.glance.Question.AwakeWeek))) == .Ok([("computer:a", 2), ("computer:b", 1)])
+    assert (try fragment.core.glance.by_computer_of(ask(day, fragment.core.glance.Question.WontWake))) == .Ok([("computer:c", 1)])
+    assert (try fragment.core.glance.by_computer_of(ask(day, fragment.core.glance.Question.DiskFilling))) == .Ok([("computer:d", 1)])
+    assert (try fragment.core.glance.by_computer_of(ask(day, fragment.core.glance.Question.SavesFailing))) == .Ok([("computer:c", 2)]) // the other deployment's failed save is none of ours
+    let whys = ask(day, fragment.core.glance.Question.SaveWhys)
+    assert (try fragment.core.glance.whys_of(whys)) == .Ok([("computer:c", T - 4_000, "backup '/data': No space left on device (os error 28)")]) // its newest, of ours alone
+    assert (js.at(js.at(js.at(whys, "result"), "events"), "count").as_u64(), js.at(js.nth(js.at(js.at(js.at(whys, "result"), "events"), "events"), 0), "timestamp").as_i64()) == (.Some(2), .Some(T - 4_000)) // the lines themselves, newest first
+}

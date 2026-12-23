@@ -1,0 +1,235 @@
+/// Its agents' awake holds (FIN-1198; docs/computers.md, "Awake holds"):
+/// an agent's ask, from a turn, that keeps the start that runs awake until
+/// a time, for a job its turns leave running (a build, a crawl). The
+/// Computer DO alone keeps them, beside its lifecycle, and its owner is told
+/// of each (`ComputerNotice::Awake`, with Stop). Each ends at its time, at
+/// its agent's end or its owner's Stop, or with its start: a hold names the
+/// start that asked, and means nothing to another.
+namespace fragment.core.computer.lifecycle.awake_hold
+
+/// One agent's awake hold: its agent (its fragment's name), why (its own
+/// words, which its owner reads), the start that asked, when it was first
+/// asked, its end (ms), and whether its agent was reminded of that end
+/// (`AWAKE_REMIND_MS`; none in a hold stored before reminders: one is due).
+@derive(Eq, shape.Serde)
+pub struct AwakeHold {
+    pub agent: str,
+    pub reason: str,
+    pub generation: u64,
+    pub since_ms: i64,
+    pub until_ms: i64,
+    @shape.Serde(default: true, omit_empty: true)
+    pub reminded: bool,
+}
+
+impl std.Json for AwakeHold {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("agent", x.agent)
+        o.field("reason", x.reason)
+        o.field("generation", x.generation)
+        o.field("since_ms", x.since_ms)
+        o.field("until_ms", x.until_ms)
+        o.field_if(x.reminded, "reminded", x.reminded)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AwakeHold.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = AwakeHold {
+            agent: f.need("agent")?,
+            reason: f.need("reason")?,
+            generation: f.need("generation")?,
+            since_ms: f.need("since_ms")?,
+            until_ms: f.need("until_ms")?,
+            reminded: f.or("reminded", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("AwakeHold")
+    }
+}
+
+/// Its reminder's key (`Action::Remind`): its start and its end, so a
+/// later end asked is reminded of again, and a replay posts nothing new.
+pub fn AwakeHold.reminder_key(me: AwakeHold) -> str {
+    "awake:${me.since_ms}:${me.until_ms}"
+}
+
+/// What an agent is told `AWAKE_REMIND_MS` before its hold's end: a turn of
+/// its own, in its owner's home, which may say nothing. The platform's
+/// words alone: the routine is asked as its owner, and the hold's reason is
+/// its agent's, which a turn of another's may have put there (their words,
+/// never its owner's ask).
+pub fn awake_reminder() -> str {
+    "Your computer stays awake for ${fragment.core.computer.limits.AWAKE_REMIND_MS / 60_000} more minutes, then it can sleep: the awake hold you asked for (`fragment awake`) ends then. If the job you asked it for is still running and needs longer, run `fragment awake \"<why>\" --for <time>` now. If it is done, run `fragment awake --end`. Tell your person only what they need to know; say nothing otherwise."
+}
+
+/// Why an ask to hold a computer awake for `for_ms`, saying `reason`, is
+/// refused before its computer looks (a 400): its reason one line of at
+/// most `AWAKE_REASON_MAX_CHARS` characters, words and no control
+/// character; its time from `AWAKE_FOR_MIN_MS` to `AWAKE_FOR_MAX_MS`.
+pub fn awake_ask_refused(reason: str, for_ms: i64) -> Option<str> {
+    if base.trim(reason).is_empty() {
+        return .Some("say why it stays awake: a reason its owner reads")
+    }
+    if std.text.char_count(reason) > fragment.core.computer.limits.AWAKE_REASON_MAX_CHARS || base.any_char(reason, { c => base.is_control(c) }) {
+        return .Some("a reason is one line of at most ${fragment.core.computer.limits.AWAKE_REASON_MAX_CHARS} characters")
+    }
+    if !(for_ms >= fragment.core.computer.limits.AWAKE_FOR_MIN_MS && for_ms <= fragment.core.computer.limits.AWAKE_FOR_MAX_MS) {
+        return .Some("a computer is kept awake for ${fragment.core.computer.limits.AWAKE_FOR_MIN_MS / 60_000} minute to ${fragment.core.computer.limits.AWAKE_FOR_MAX_MS / 3_600_000} hours at a time")
+    }
+    .None
+}
+
+/// The awake holds of the start that runs, while it is awake (none
+/// while it starts, sleeps or is asleep), each until its end.
+pub fn fragment.core.computer.lifecycle.Lifecycle.awake_holds(me: fragment.core.computer.lifecycle.Lifecycle) -> Vec<AwakeHold> {
+    let running = match me.phase {
+        .Awake { generation, .. } => Option.Some(generation),
+        _ => Option<u64>.None,
+    }
+    me.awake.filter({ h => Option.Some(h.generation) == running })
+}
+
+/// The end of its latest awake hold, while it is awake.
+pub fn fragment.core.computer.lifecycle.Lifecycle.awake_until_ms(me: fragment.core.computer.lifecycle.Lifecycle) -> Option<i64> {
+    seq.most(me.awake_holds().map({ h => h.until_ms }))
+}
+
+/// Whether an awake hold keeps it awake at `now`.
+pub fn fragment.core.computer.lifecycle.Lifecycle.held_awake(me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64) -> bool {
+    (me.awake_until_ms() is .Some(until) && now_ms < until)
+}
+
+/// When its first awake hold began, while it is awake: its job's time
+/// is saved as a turn's is, every `SAVE_EVERY_MS`.
+pub fn fragment.core.computer.lifecycle.Lifecycle.awake_since_ms(me: fragment.core.computer.lifecycle.Lifecycle) -> Option<i64> {
+    seq.least(me.awake_holds().map({ h => h.since_ms }))
+}
+
+/// The earliest end of its awake holds, while it is awake: its alarm
+/// comes then, so a hold that ends goes from its owner's notices then,
+/// whatever else keeps it awake.
+pub fn fragment.core.computer.lifecycle.Lifecycle.awake_ends_ms(me: fragment.core.computer.lifecycle.Lifecycle) -> Option<i64> {
+    seq.least(me.awake_holds().map({ h => h.until_ms }))
+}
+
+/// When its first reminder of a hold's end is due, while it is awake.
+pub fn fragment.core.computer.lifecycle.Lifecycle.awake_reminder_ms(me: fragment.core.computer.lifecycle.Lifecycle) -> Option<i64> {
+    seq.least(me.awake_holds().filter({ h => !h.reminded }).map({ h => h.until_ms - fragment.core.computer.limits.AWAKE_REMIND_MS }))
+}
+
+/// Each hold whose reminder is due at `now`, reminded: a routine of its
+/// own (`Action::Remind`), once, its key its hold's and its end's.
+pub fn fragment.core.computer.lifecycle.Lifecycle.awake_reminds(mut me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    if !(me.phase is .Awake { .. }) {
+        return
+    }
+    for h in mut me.awake {
+        if !h.reminded && now_ms >= h.until_ms - fragment.core.computer.limits.AWAKE_REMIND_MS {
+            h.reminded = true
+            step.actions.push(fragment.core.computer.lifecycle.event.Action.Remind { agent: h.agent.clone(), key: h.reminder_key(), text: awake_reminder() })
+        }
+    }
+}
+
+/// Whether a reminder (`Action::Remind`) is of a hold held still at
+/// `now`, as its DO posts it: one its owner stopped, its agent ended or
+/// asked a later end of meanwhile (heard while an action before it was
+/// under way), or past its end, is not, and is posted never.
+pub fn fragment.core.computer.lifecycle.Lifecycle.awake_reminds_of(me: fragment.core.computer.lifecycle.Lifecycle, agent: str, key: str, now_ms: i64) -> bool {
+    me.awake_holds().any({ h => h.agent == agent && h.reminder_key() == key && now_ms < h.until_ms })
+}
+
+/// Whether an end is so near that the turn that asks needs no reminder.
+priv fn ends_near(until_ms: i64, now_ms: i64) -> bool {
+    until_ms - now_ms <= fragment.core.computer.limits.AWAKE_REMIND_MS
+}
+
+/// Whether `h` is the hold an end names: its agent's, and the one its
+/// notice told of (`since`) where it says.
+priv fn ends(h: AwakeHold, agent: str, since: Option<i64>) -> bool {
+    h.agent == agent && !(since is .Some(s) && s != h.since_ms)
+}
+
+/// An awake hold asked or ended (`Event::AwakeAsked`, `AwakeEnded`).
+pub fn fragment.core.computer.lifecycle.Lifecycle.awake_event(mut me: fragment.core.computer.lifecycle.Lifecycle, event: fragment.core.computer.lifecycle.event.Event, now_ms: i64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    match event {
+        .AwakeAsked { agent, reason, for_ms } => {
+            assert awake_ask_refused(reason, for_ms).is_none() // an awake ask is checked before it is told
+            let .Awake { generation, .. } = me.phase else {
+                step.refused = .Some(("your computer is not awake: ask again from a turn"))
+                return
+            }
+            // its agents at work: a turn queued or running, or its
+            // runtime's own work, holds its keepalive. A job left running
+            // after its turn asks nothing more of its own
+            if me.keepalives == 0 {
+                step.refused = .Some(("a computer is kept awake only from a turn: ask while you are at work"))
+                return
+            }
+            // an always-on computer stays awake anyway: nothing kept
+            if me.always_on {
+                return
+            }
+            // a hold of another start's, or one whose time passed, is
+            // none: an ask after it is a hold of its own
+            me.awake_kept(now_ms)
+            let until_ms = now_ms + for_ms
+            let full = me.awake.len() >= fragment.core.computer.limits.AWAKE_HOLDS_MAX
+            // the turn that asks knows its end (`ends_near`): reminded once
+            // it is near
+            match me.awake.find_index({ h => h.agent == agent }) {
+                // asked again: its end moves later, never earlier, and a
+                // later end is reminded of again
+                .Some(i) => {
+                    let ends_ms = std.num.max(me.awake[i].until_ms, until_ms)
+                    me.awake[i].until_ms = ends_ms
+                    me.awake[i].reason = reason.clone()
+                    me.awake[i].reminded = ends_near(ends_ms, now_ms)
+                }
+                .None if full => step.refused = .Some("a computer keeps at most ${fragment.core.computer.limits.AWAKE_HOLDS_MAX} awake holds"),
+                .None => me.awake.push(AwakeHold { agent: agent.clone(), reason: reason.clone(), generation, since_ms: now_ms, until_ms, reminded: ends_near(until_ms, now_ms) }),
+            }
+        }
+        .AwakeEnded { agent, since } => {
+            let held = me.awake_holds().any({ h => ends(h, agent, since) })
+            me.awake.retain({ h => !ends(h, agent, since) })
+            if held {
+                me.awake_settles(now_ms)
+            }
+        }
+        _ => base.broken("awake_event takes an awake hold's events"),
+    }
+}
+
+/// Its awake holds as they stand after an event at `now`: each of the
+/// start that runs, awake, until its end. One of another start, or one
+/// whose time passed, is gone; one whose time passed awake ended its
+/// job's hold (`awake_settles`).
+pub fn fragment.core.computer.lifecycle.Lifecycle.awake_kept(mut me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64) {
+    let ended = me.awake_holds().any({ h => now_ms >= h.until_ms })
+    let running = match me.phase {
+        .Awake { generation, .. } => Option.Some(generation),
+        _ => Option<u64>.None,
+    }
+    me.awake.retain({ h => Option.Some(h.generation) == running && now_ms < h.until_ms })
+    if ended {
+        me.awake_settles(now_ms)
+    }
+    assert me.awake.len() <= fragment.core.computer.limits.AWAKE_HOLDS_MAX // a start keeps at most AWAKE_HOLDS_MAX awake holds
+}
+
+/// An awake hold ended, awake: what its job wrote is saved once it
+/// settles, as a turn's end is (`SAVE_SETTLE_MS`), unless a keepalive is
+/// open (its close saves). A save under way may have copied its files
+/// before the job's last writes: this one follows it, as a turn's does.
+priv fn fragment.core.computer.lifecycle.Lifecycle.awake_settles(mut me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64) {
+    if (me.phase is .Awake { .. }) && me.keepalives == 0 {
+        me.save_due_ms = .Some(now_ms + fragment.core.computer.limits.SAVE_SETTLE_MS)
+    }
+}

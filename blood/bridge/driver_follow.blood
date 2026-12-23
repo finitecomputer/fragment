@@ -1,0 +1,549 @@
+//! Following: what tells the agents' chats have news, and what reads them (driver.rs, "following").
+namespace fragment.bridge.driver
+
+// ---- following: told which chat has news ----
+
+// A channel an agent follows: its agent's fragment, the fragment, and the
+// channel (a chat's `chat`, or the agent's own `tasks`).
+// type FollowKey = (String, String, String);
+
+/// Whether `agent` follows `channel` of `fragment`: another fragment's
+/// `chat`, or its own `tasks`.
+fn followed(agent: fragment.bridge.runtime.Agent, frag: str, channel: str) -> bool {
+    if channel == fragment.bridge.records.CHAT {
+        frag != agent.fragment
+    } else {
+        channel == fragment.bridge.records.TASKS && frag == agent.fragment
+    }
+}
+
+/// What the notices' socket's task woke for.
+priv enum Noticed { Stop, Older, Ping, Heard { m: Option<Result<wsock.Message, wsock.Error>> } }
+
+/// Holds `GET /api/computer/notices` for the bridge's life: the router is
+/// told each `posted`, and to sweep each time it opens (a notice may have
+/// been missed while it was not) and at its first failure (a start's
+/// chats are not left waiting for it); `view` each `computer` (its view
+/// changed: the platform's socket opens saying so too). It pings every
+/// `every`, as the keepalive does, and is opened again after twice that
+/// with nothing heard. A platform that refuses it (one before it: a
+/// rolled-back cell) has every chat and its view read every
+/// `NOTICES_REFUSED_SWEEP_MS` instead, and one whose socket says nothing
+/// of its view has its view read so (docs/technical-debt-ledger.md).
+fn Cx.notices(me: Cx) needs { bridge.All } {
+    let every = me.cfg.keepalive_ping
+    assert every != 0 // the notices socket pings at an interval
+    let backoff: fragment.bridge.net.Backoff = std.Default.default()
+    let swept = false
+    // bounded by the bridge's life: one connection per pass
+    loop {
+        if me.stop.get() {
+            return
+        }
+        match move (try me.api.notices()) {
+            .Ok(ws) => {
+                fragment.bridge.log.event("notices.open", js.obj([]))
+                swept = true
+                let why: Option<str> = if me.router.send(.Sweep) { me.notes(ws, mut backoff, every) } else { .None }
+                ws.free()
+                let .Some(why) = why else { return }
+                fragment.bridge.log.event("notices.lost", js.obj([("why", js.of(why))]))
+                if !backoff.wait(me.stop) {
+                    return
+                }
+            }
+            .Err(.Refused { status, .. }) => {
+                fragment.bridge.log.event("notices.refused", js.obj([("status", js.of(status))]))
+                swept = true
+                me.view_told.ring()
+                if !me.router.send(.Sweep) {
+                    return
+                }
+                let until = clock.after(os.ms(fragment.bridge.limits.NOTICES_REFUSED_SWEEP_MS))
+                let slept = task.select({ mut w => if w.at(until) { .Some(true) } else if me.stop.is(true, w) { .Some(false) } else { .None } })
+                if slept != .Some(true) {
+                    return
+                }
+            }
+            .Err(.Failed(e)) => {
+                fragment.bridge.log.event("notices.failed", js.obj([("error", js.of(e))]))
+                if !swept {
+                    swept = true
+                    if !me.router.send(.Sweep) {
+                        return
+                    }
+                }
+                if !backoff.wait(me.stop) {
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// One such socket, until it is lost: why, or none once the bridge stops.
+priv fn Cx.notes(me: Cx, ws: wsock.Socket, mut backoff: fragment.bridge.net.Backoff, every: u64) -> Option<str> needs { bridge.All } {
+    let opened = clock.now()
+    let heard_one = false
+    let ping = clock.Ticker.at(clock.after(every), every)
+    let heard = clock.now()
+    // The platform's socket opens saying the view changed, and says it
+    // at each change: the view is read at that. One that says nothing of
+    // it within a ping's interval is a cell before such notices (a
+    // rollback), and its view is read then and at each sweep's beat.
+    let says_view = false
+    let older = clock.Ticker.at(clock.after(every), os.ms(fragment.bridge.limits.NOTICES_REFUSED_SWEEP_MS))
+    // bounded by the socket, its silence, or `stop`
+    loop {
+        let what = task.select({ mut w =>
+            if me.stop.is(true, w) {
+                .Some(Noticed.Stop)
+            } else if !says_view && older.poll(mut w) {
+                .Some(Noticed.Older)
+            } else if ping.poll(mut w) {
+                .Some(Noticed.Ping)
+            } else if ws.poll(mut w) is .Some(m) {
+                .Some(Noticed.Heard { m: m.clone() })
+            } else {
+                .None
+            }
+        }) ?? .Stop
+        match what {
+            .Stop => {
+                let _ = try ws.close(.None, "")
+                return .None
+            }
+            .Older => me.view_told.ring(),
+            .Ping => {
+                // dropped, not closed: its far side may hear nothing
+                if clock.now().saturating_sub(heard) > 2 * every {
+                    return .Some("quiet")
+                }
+                if (try ws.send(.Text { text: PING })).is_err() {
+                    return .Some("lost")
+                }
+            }
+            .Heard { m: .Some(.Ok(.Text { text })) } => {
+                heard = clock.now()
+                backoff.reset()
+                let .Ok(v) = try std.json.decode<std.json.Value>(text) else { continue }
+                if js.word(v, "type") == "computer" {
+                    says_view = true
+                    me.view_told.ring()
+                    continue
+                }
+                if js.word(v, "type") != "posted" {
+                    continue
+                }
+                let (.Some(identity), .Some(frag), .Some(channel)) = (js.at(v, "agent").as_str(), js.at(v, "fragment").as_str(), js.at(v, "channel").as_str()) else { continue }
+                // how soon its first notice came: at once, a wake's
+                // the platform held while it was not open
+                if !heard_one {
+                    heard_one = true
+                    fragment.bridge.log.event("notices.first", js.obj([("ms", js.of(clock.now().saturating_sub(opened) / 1_000_000))]))
+                }
+                if !me.router.send(.Notice { identity: identity.clone(), frag: frag.clone(), channel: channel.clone() }) {
+                    return .None
+                }
+            }
+            .Heard { m: .Some(.Ok(.Close { .. })) } | .Heard { m: .Some(.Err(_)) } | .Heard { m: .None } => return .Some("lost"),
+            .Heard { m: .Some(.Ok(_)) } => heard = clock.now(),
+        }
+    }
+}
+
+/// A chat's members and names, read again after `VIEW_TTL_MS`, or for its
+/// door when a record needs one (`feed`).
+struct ViewCache {
+    view: fragment.bridge.engine.ChatView,
+    since: i64,
+    read_at: Option<u64>,
+    /// Made stale by a join (`Reader::look_again`): until read again, a
+    /// failed read of it ends the read, which starts again from the cursor,
+    /// so no record is fed with the members from before.
+    told: bool,
+}
+
+fn ViewCache.new() -> ViewCache {
+    ViewCache { view: fragment.bridge.engine.ChatView.default(), since: 0, read_at: .None, told: false }
+}
+
+/// Read within its life (a join of an agent of this computer to the
+/// chat makes it stale: `Reader::look_again`).
+fn ViewCache.fresh(me: ViewCache) -> bool needs { bridge.All } {
+    me.read_at is .Some(t) && clock.now().saturating_sub(t) < os.ms(fragment.bridge.limits.VIEW_TTL_MS)
+}
+
+/// Reads the chat's agents (in the order they were added), its writers'
+/// names, and when this agent joined: records from before are history.
+fn ViewCache.read(mut me: ViewCache, api: fragment.bridge.api.Api, agent: fragment.bridge.runtime.Agent, frag: str, writer: Option<str>) needs { bridge.All } fails { fragment.bridge.api.ApiError } {
+    let members = api.members(agent.fragment, frag)?
+    members.sort_by_key({ m => (m.added_at, m.principal.clone()) })
+    me.view.agents = seq.map(seq.keep(members, { m => m.kind == "agent" }), { m => m.principal.clone() })
+    me.view.people = seq.map(seq.keep(members, { m => m.kind != "agent" }), { m => m.principal.clone() })
+    let own = seq.find(members, { m => m.principal == agent.identity })
+    me.since = if own is .Some(m) { m.added_at } else { 0 }
+    // the door this chat is of this agent's, as its own row says (the
+    // connector's binding, while open: docs/api.md, "An agent's doors")
+    me.view.door = if own is .Some(m) && m.door is .Some(d) && fragment.bridge.records.door_ok(d) { .Some(d.clone()) } else { .None }
+    // Who to name, at most `PEOPLE_MAX` (one `__people`): the writer whose
+    // record asked first, then its people, then its other agents (an
+    // agent's message, a hand-off, is told by its name: its title, as
+    // `__people` says it now).
+    let ids: Vec<str> = []
+    if writer is .Some(w) && fragment.bridge.records.is_identity(w) && w != agent.identity {
+        ids.push(w.clone())
+    }
+    // the agent itself too: an answer names the agent that gave it
+    // (engine.rs, `owe_answer`) from whichever agent's view it holds
+    let known = seq.keep(members, { m => fragment.bridge.records.is_identity(m.principal) })
+    let (agents, people) = seq.parted(known, { m => m.kind == "agent" })
+    for m in seq.joined(people, agents) {
+        if ids.len() >= fragment.bridge.api.PEOPLE_MAX {
+            break
+        }
+        if !ids.contains(m.principal) {
+            ids.push(m.principal.clone())
+        }
+    }
+    match (try api.people(agent.fragment, frag, ids)) {
+        .Ok(names) => me.view.names = names,
+        .Err(e) => fragment.bridge.log.event("people.unread", js.obj([("fragment", js.of(frag)), ("error", js.of("$e"))])),
+    }
+    // A writer asked of and not named is "someone" until the next read,
+    // not a reason to read again at each of its records. One past the
+    // bound was not asked: left unnamed, its first record reads the view
+    // again, with it first.
+    for id in ids {
+        if !me.view.names.contains(id) {
+            let _ = me.view.names.insert(id.clone(), "someone")
+        }
+    }
+    me.read_at = .Some(clock.now())
+    me.told = false
+}
+
+/// Why a read stopped short.
+enum Ended {
+    /// The agent is no longer in the fragment.
+    Gone,
+    /// The bridge is stopping.
+    Stopped,
+    /// A read failed: read again after a wait, from the engine's cursor.
+    Again(str),
+}
+
+fn ended_by(e: fragment.bridge.api.ApiError) -> Ended {
+    if e.gone() {
+        Ended.Gone
+    } else {
+        Ended.Again("$e")
+    }
+}
+
+/// What one read of a channel came to.
+enum Read {
+    /// Read to its end; `more`: past `CATCHUP_PAGES_MAX` pages, read again
+    /// at once.
+    Done { more: bool },
+    /// Not a channel the agent follows (no chat it may post in): nothing is
+    /// read, and the router forgets it until its next listing.
+    Passed,
+    Ended(Ended),
+}
+
+/// One channel one agent follows, as its reader holds it between reads.
+struct Reader {
+    view: ViewCache,
+    /// Seen as followed, its wake subscription made (`Reader::look`): once
+    /// a reader's life, and again when told to look again.
+    seen: bool,
+    /// The last record fed this reader's life: the engine's cursor lags
+    /// what its inbox holds, so a read starts past both. Forgotten when a
+    /// read ends short, which starts the next from the cursor.
+    last: Option<u64>,
+    /// Where it has heard `Known::again` to: past it, it looks again.
+    told: u64,
+}
+
+/// `told`: where it has heard `again` to.
+fn Reader.new(told: u64) -> Reader {
+    Reader { view: ViewCache.new(), seen: false, last: .None, told }
+}
+
+/// One first look at a channel an agent follows (`look`), or one read of it,
+/// from the engine's cursor, and the router told what it came to: what the
+/// Rust's `read_chat` does between two of its waits. The waits themselves
+/// (for a poke, a permit, a backoff) are the router's, which holds no
+/// thread for them (`Router`).
+fn Cx.reads_once(me: Cx, key: (str, str, str), agent: fragment.bridge.runtime.Agent, was: Reader, again: chan.Watch<u64>, look: bool, life: u64) needs { bridge.All } {
+    let (frag, channel) = (key.1.clone(), key.2.clone())
+    let reader = was.clone()
+    let read: Option<Read> = if look { reader.look(me, agent, frag, channel) } else { .Some(reader.read(me, agent, frag, channel, again)) }
+    if read is .Some(.Ended(.Gone)) {
+        fragment.bridge.log.event("follow.gone", js.obj([("agent", js.of(agent.fragment)), ("fragment", js.of(frag)), ("channel", js.of(channel))]))
+        let _ = me.inbox.send(.Input(.Gone { agent: agent.fragment.clone(), fragment: frag.clone() }))
+    }
+    let _ = me.router.send(.Came { key: key.clone(), life, look, reader, read })
+}
+
+/// Whether it was told to look again since it last looked: its view is
+/// stale from then (read again before its next record, and a failed
+/// read of it is read again, never passed over), and its channel looked
+/// at again before its next read.
+fn Reader.look_again(mut me: Reader, again: chan.Watch<u64>) -> bool {
+    if !again.has_changed(me.told) {
+        return false
+    }
+    me.told = again.version()
+    me.view.read_at = .None
+    me.view.told = true
+    me.seen = false
+    true
+}
+
+/// A first look at its channel: a chat the agent may post in (its own
+/// `tasks` always is followed), its wake subscription made from now on.
+/// None: followed, to be read.
+fn Reader.look(mut me: Reader, cx: Cx, agent: fragment.bridge.runtime.Agent, frag: str, channel: str) -> Option<Read> needs { bridge.All } {
+    if channel != fragment.bridge.records.TASKS {
+        match (try cx.api.channels(agent.fragment, frag)) {
+            .Ok(c) => if !c.any({ c => c.name == fragment.bridge.records.CHAT && c.post.is_some() }) {
+                return .Some(.Passed)
+            },
+            .Err(e) => {
+                if e.gone() {
+                    return .Some(.Ended(.Gone))
+                }
+                if e.retryable() {
+                    return .Some(.Ended(.Again("$e")))
+                }
+                fragment.bridge.log.event("follow.unread", js.obj([("agent", js.of(agent.fragment)), ("fragment", js.of(frag)), ("error", js.of("$e"))]))
+                return .Some(.Passed)
+            }
+        }
+    }
+    if (try ensure_wake(cx.api, agent, frag, channel)) is .Err(e) {
+        return .Some(.Ended(ended_by(e)))
+    }
+    me.seen = true
+    .None
+}
+
+fn Reader.read(mut me: Reader, cx: Cx, agent: fragment.bridge.runtime.Agent, frag: str, channel: str, again: chan.Watch<u64>) -> Read needs { bridge.All } {
+    let tasks = channel == fragment.bridge.records.TASKS
+    if !tasks && !me.view.fresh() {
+        if (try me.view.read(cx.api, agent, frag, .None)) is .Err(e) {
+            return .Ended(ended_by(e))
+        }
+    }
+    let last = std.num.max((me.last ?? 0), cx.shared.cursor(agent.fragment, frag, channel))
+    for _ in 0..fragment.bridge.limits.CATCHUP_PAGES_MAX {
+        let page = match (try cx.api.records(agent.fragment, frag, channel, last, fragment.bridge.limits.CATCHUP_PAGE_RECORDS)) {
+            .Ok(p) => p,
+            .Err(e) => return .Ended(ended_by(e)),
+        }
+        // cut short by its bytes, or full (a platform before `more`)
+        let more = page.more || page.records.len() >= fragment.bridge.limits.CATCHUP_PAGE_RECORDS.to_u64()
+        for r in page.records {
+            last = std.num.max(last, r.seq)
+            me.last = .Some(last)
+            // a join seen before each record, as views were before
+            let _ = me.look_again(again)
+            if cx.feed(agent, frag, r, mut me.view, tasks) is .Some(ended) {
+                return .Ended(ended)
+            }
+        }
+        if !more {
+            return .Done { more: false }
+        }
+    }
+    .Done { more: true }
+}
+
+/// One record into the engine, with the chat's view (fresh enough, and
+/// knowing its writer). A routine that names no chat is given the chat its
+/// agent's home names now (`home_of`; docs/api.md, "An agent's home"); one
+/// whose home could not be read, or names a SimpleX chat not made yet,
+/// ends the follow, which reads it again after a wait from the engine's
+/// cursor, so no fire is lost to a failed read or a chat being made
+/// (until it is past the hour a missed routine is skipped after). What
+/// ends the follow, if anything: `Stopped` when the engine is gone.
+fn Cx.feed(me: Cx, agent: fragment.bridge.runtime.Agent, frag: str, record: fragment.bridge.records.Record, mut view: ViewCache, tasks: bool) -> Option<Ended> needs { bridge.All } {
+    // The move's routine (FIN-463), the platform's on the agent's own
+    // `tasks`, as the agent: its stage's SimpleX files are set aside (or
+    // given up on) before the routine reaches the engine, so the import it
+    // starts, and the `done` that ends the stage, come after by
+    // construction (docs/migrations.md, "SimpleX in a stage"). Bounded
+    // (`SET_ASIDE_WAIT_MS`); a replay of it waits for nothing. App code asks
+    // nothing on `tasks` (the engine passes it by): nothing is set aside,
+    // and no home is read, for one it wrote.
+    let code_task = tasks && record.by_code()
+    if tasks && !code_task && frag == agent.fragment && record.principal == agent.identity && me.simplex is .Some(h) {
+        let routine = js.word(record.body, "kind") == "routine"
+        if routine && js.at(record.body, "text").as_str() is .Some(text) && fragment.bridge.simplex.stage.of_routine(text) is .Some(stage) {
+            h.set_aside_first(agent.fragment, stage)
+        }
+    }
+    let input_view: Option<fragment.bridge.engine.ChatView> = .None
+    let since = 0i64
+    if tasks {
+        // A routine that fired while the computer was gone longer than this
+        // is skipped, as cron skips a missed run; an answer never is (its
+        // claim keeps it to one run however late it is read).
+        if !(fragment.bridge.records.task(record.body) is .Answer { .. }) {
+            since = base.sure((try ints.i64(fragment.bridge.log.now_ms().saturating_sub(fragment.bridge.limits.TASKS_BACKLOG_MS))), "ms fit")
+        }
+    } else {
+        // a writer the view has no name for (a person or another agent past
+        // the last read's bound, or new): read again, with it first
+        let unknown = fragment.bridge.records.is_identity(record.principal) && record.principal != agent.identity && !view.view.names.contains(record.principal)
+        // its owner's words carried by another key, or someone's its door
+        // heard in a room: whether this chat is a door of the agent's, as
+        // its row says now (the engine takes them as its owner's, or as
+        // their speaker's, only through that door: `whose`), read again
+        // whenever its view names none, so a door bound since it was read
+        // (an unlink and a link again, its agent a member throughout, which
+        // no join announces) is seen at its first record. One read a
+        // record, beside the turn the record starts either way. That read
+        // failing in a way asking again may pass ends the follow, which
+        // reads the record again from the cursor, so an owner's message is
+        // never taken for its carrier's for a blip.
+        let owners = fragment.bridge.records.relayed(record.body) is .Some(r) && r.for_ == agent.owner && r.agent == agent.fragment
+        let relays = record.at >= view.since && record.principal != agent.identity && (owners || fragment.bridge.records.heard(record.body).is_some())
+        let door = relays && view.view.door.is_none()
+        if !view.fresh() || unknown || door {
+            match (try view.read(me.api, agent, frag, .Some(record.principal.clone()))) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    if door && e.retryable() {
+                        return .Some(.Again("its members did not read for its door (seq ${record.seq}): $e"))
+                    }
+                    if view.told && e.retryable() {
+                        return .Some(.Again("its members did not read after a join (seq ${record.seq}): $e"))
+                    }
+                    fragment.bridge.log.event("view.unread", js.obj([("fragment", js.of(frag)), ("error", js.of("$e"))]))
+                }
+            }
+        }
+        input_view = .Some(view.view.clone())
+        since = view.since
+    }
+    let fed = record.clone()
+    if tasks && !code_task && record.at >= since && fragment.bridge.records.homeless(record.body) {
+        let simplex = me.shared.mirror(agent.fragment)
+        let now = base.sure((try ints.i64(fragment.bridge.log.now_ms())), "ms fit")
+        let waited = now.saturating_sub(record.at) >= base.sure((try ints.i64(fragment.bridge.limits.HOME_CHAT_WAIT_MS)), "ms fit")
+        match (try home_of(me.api, agent, simplex, waited)) {
+            .Ok(.In(chat)) => {
+                fragment.bridge.log.event("routine.home", js.obj([("agent", js.of(agent.fragment)), ("seq", js.of(record.seq)), ("chat", js.of(chat))]))
+                fed.body = fragment.bridge.records.homed(record.body.clone(), chat)
+            }
+            // no chat with its owner at all: passed over, said so
+            .Ok(.Nowhere) => fragment.bridge.log.event("routine.homeless", js.obj([("agent", js.of(agent.fragment)), ("seq", js.of(record.seq))])),
+            // its SimpleX chat named and not made yet: read again from the cursor, as a failed read is
+            .Ok(.Unmade) => return .Some(.Again("its SimpleX chat is not made yet")),
+            .Err(e) => return .Some(.Again("its home was not read: $e")),
+        }
+    }
+    // an owner's answer to a card of the agent's (posted as them, or
+    // relayed through its door: `ChatView::owners`) that no running turn
+    // of this life holds is a late one, read against the journal first
+    // (cards.rs): a read that failed (a deploy's 503, a timeout) ends the
+    // follow, which reads it again from the cursor after a wait, so a card
+    // is never closed for a blip. (A turn that ends between this look and
+    // the engine's is a race of a few ms; its answer is passed over.)
+    let owners = input_view is .Some(v) && v.owners(agent, fed)
+    let late = !tasks && fed.at >= since && fed.seq > me.shared.cursor(agent.fragment, frag, fed.channel) && owners && me.unheld_card(agent, frag, fed)
+    let input = if late {
+        let read = try { with_timeout(std.time.nanos(os.ms(fragment.bridge.limits.CARD_READ_MS_MAX))) { try card_history(me.api, agent, frag, fed) } }
+        let history: Result<fragment.bridge.history.Journal, fragment.bridge.history.Unavailable> = match read {
+            .Ok(h) => h,
+            .Err(_) => .Err(.Read),
+        }
+        if history is .Err(.Read) {
+            return .Some(.Again("a late card answer's journal did not read (seq ${fed.seq})"))
+        }
+        fragment.bridge.engine.Input.CardRecord { agent: agent.fragment.clone(), fragment: frag.clone(), record: fed, view: input_view, since, history }
+    } else {
+        fragment.bridge.engine.Input.Record { agent: agent.fragment.clone(), fragment: frag.clone(), record: fed, view: input_view, since }
+    }
+    if me.inbox.send(.Input(input)) { .None } else { .Some(.Stopped) }
+}
+
+/// Whether it answers a card of the agent's that no running turn holds.
+priv fn Cx.unheld_card(me: Cx, agent: fragment.bridge.runtime.Agent, frag: str, record: fragment.bridge.records.Record) -> bool {
+    match fragment.bridge.records.said(record.body) {
+        .PromptResponse { prompt, card, .. } => {
+            let its = match card {
+                .Some(c) => c.agent == agent.identity,
+                .None => true,
+            }
+            its && !me.shared.holds(agent.fragment, frag, prompt)
+        }
+        _ => false,
+    }
+}
+
+/// The chat an agent's home names now (`api::home_chat`): its `agent.json`,
+/// its home SimpleX, the chat bound as its SimpleX door (`simplex_door`),
+/// else its SimpleX chat while linked (the one its computer's link
+/// mirrors: `simplex`), its owner's list and its own, read as a routine
+/// that names no chat fires (at most every 15 minutes a schedule);
+/// `waited`: the routine fired `limits::HOME_CHAT_WAIT_MS` ago or more. A
+/// read that fails fails it, so the routine is read again, never sent
+/// elsewhere; but for a door's look that failed while its computer's link
+/// stands, which leaves the routine to that link's chat.
+fn home_of(api: fragment.bridge.api.Api, agent: fragment.bridge.runtime.Agent, simplex: Option<str>, waited: bool) -> fragment.bridge.api.HomeChat needs { bridge.All } fails { fragment.bridge.api.ApiError } {
+    let home = api.home(agent.fragment)?
+    let owners = api.fragments_for(agent.fragment, agent.owner)?
+    let mine = api.fragments(agent.fragment)?
+    let linked = simplex is .Some(c) && mine.any({ m => m.name == c })
+    let door: Option<str> = match home {
+        .Simplex => match (try simplex_door(api, agent, fragment.bridge.api.door_candidates(agent.fragment, owners, mine))) {
+            .Ok(door) => door,
+            .Err(e) => if linked { .None } else { fail e },
+        },
+        .Chat => .None,
+    }
+    fragment.bridge.api.home_chat(agent.fragment, home, simplex, door, owners, mine, waited)
+}
+
+/// The chat bound as `agent`'s SimpleX door among `candidates`, as its own
+/// row of each one's members says (`door`: docs/api.md, "An agent's
+/// doors"), read in order until one does: the connector's binding, the one
+/// place it is kept. A read that fails is passed over for the next; only
+/// with no door found does it fail the home, so the routine is read again
+/// rather than sent to another chat.
+fn simplex_door(api: fragment.bridge.api.Api, agent: fragment.bridge.runtime.Agent, candidates: [str]) -> Option<str> needs { bridge.All } fails { fragment.bridge.api.ApiError } {
+    assert candidates.len() <= fragment.bridge.limits.HOME_DOORS_MAX // a home reads a bounded few chats' members
+    let failed: Option<fragment.bridge.api.ApiError> = .None
+    for chat in candidates {
+        match (try api.members(agent.fragment, chat)) {
+            .Ok(members) => if members.any({ m => m.principal == agent.identity && m.door == .Some(fragment.bridge.simplex.door.DOOR) }) {
+                return .Some(chat.clone())
+            },
+            .Err(e) => if failed.is_none() {
+                failed = .Some(e)
+            },
+        }
+    }
+    if failed is .Some(e) { fail e }
+    .None
+}
+
+/// The agent's wake subscription on the channel: made unless it has one.
+fn ensure_wake(api: fragment.bridge.api.Api, agent: fragment.bridge.runtime.Agent, frag: str, channel: str) needs { bridge.All } fails { fragment.bridge.api.ApiError } {
+    let subs = api.subscriptions(agent.fragment, frag)?
+    let have = subs.any({ s => s.channel == channel && s.wake && (s.principal ?? agent.identity) == agent.identity })
+    if have {
+        return
+    }
+    let s = api.subscribe_wake(agent.fragment, frag, channel)?
+    fragment.bridge.log.event("subscribed", js.obj([
+        ("agent", js.of(agent.fragment)),
+        ("fragment", js.of(frag)),
+        ("channel", js.of(channel)),
+        ("id", js.of(s.id)),
+    ]))
+}

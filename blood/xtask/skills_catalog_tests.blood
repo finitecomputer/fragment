@@ -1,0 +1,57 @@
+namespace fragment.xtask.skills_catalog
+
+priv fn write(dir: str, rel: str, text: str) needs { task.All } {
+    let p = paths.join(dir, rel)
+    base.sure(try sh.create_dir_all(base.must(paths.parent(p), "a file is in a folder")), "its folder")
+    base.sure(try sh.write_text(p, text), "written")
+}
+
+test "the pin names its version" {
+    provide { task.Host } {
+        let (reference, version) = pin("FROM x\nARG HERMES=nousresearch/hermes-agent:rc.13-v0.23.2-desktop@sha256:87f2\n")?
+        assert (reference, version) == ("nousresearch/hermes-agent:rc.13-v0.23.2-desktop@sha256:87f2", "v0.23.2")
+        assert (try pin("FROM x\n")).is_err()
+        let real = sh.read_text(paths.join(fragment.devstack.repo_root(), "images/hermes/Dockerfile"))?
+        assert (try pin(real)).is_ok() // the Dockerfile's own pin reads
+    }
+}
+
+/// Valid: a skill's name, description (each quoting) and license, and
+/// its labels by id. Invalid: no frontmatter, no description, a block
+/// scalar.
+test "a skills entry is its frontmatters" {
+    let s = skill("productivity/telephony", "---\nname: telephony\ndescription: \"Calls: \\\"and\\\" texts.\"\nlicense: MIT\nmetadata:\n  hermes:\n    tags: [x]\n---\n# body\ndescription: no\n")?
+    assert s == Skill { id: "productivity/telephony", name: "telephony", description: "Calls: \"and\" texts.", license: "MIT", labels: ["spends", "contacts"] }
+    let s = skill("creative/sketch", "---\ndescription: 'It''s a sketch.'\n---\n")?
+    assert (s.name, s.description, s.labels.len()) == ("sketch", "It's a sketch.", 0)
+    assert (try skill("a/b", "# no frontmatter\n")).is_err()
+    assert (try skill("a/b", "---\nname: b\n---\n")).is_err() // no description
+    assert (try skill("a/b", "---\ndescription: >\n  folded\n---\n")).is_err() // a block scalar
+}
+
+/// A tree's skills at any depth, sorted by id, rendered one a line; a
+/// label naming a skill the tree lacks fails.
+test "a tree is read at any depth and rendered a skill a line" {
+    provide { task.Host } {
+        let dir = paths.join(os.temp_dir(), "xtask-skills-catalog-${os.pid()}")
+        let _ = try sh.remove_dir_all(dir)
+        write(dir, "DESCRIPTION.md", "# Optional skills\n")
+        write(dir, "mlops/training/unsloth/SKILL.md", "---\nname: unsloth\ndescription: Fast fine-tuning.\n---\n")
+        write(dir, "creative/excalidraw/SKILL.md", "---\nname: excalidraw\ndescription: Diagrams.\nlicense: MIT\n---\n")
+        write(dir, "creative/excalidraw/references/x.md", "not a skill\n")
+        assert "${base.refusal((try read_tree(dir)))}".contains("a label names") // labels name skills the tree has
+        for (id, _) in LABELS {
+            write(dir, "$id/SKILL.md", "---\ndescription: Labelled.\n---\n")
+        }
+        let skills = read_tree(dir)?
+        assert skills.len() == 2 + LABELS.len()
+        assert skills.filter({ s => s.id.starts_with("creative/") || s.id.starts_with("mlops/training") }).map({ s => s.id.clone() }) == ["creative/excalidraw", "mlops/training/unsloth"]
+        let image = "nousresearch/hermes-agent:rc.13-v0.23.2-desktop@sha256:87f2"
+        let text = render("v0.23.2", image, skills)
+        let read: std.json.Value = sh.json(text)?
+        assert (js.word(read, "hermes"), js.word(read, "image")) == ("v0.23.2", image)
+        assert js.items(js.at(read, "skills")).len() == skills.len()
+        assert text.contains("\n    {\"id\":\"creative/excalidraw\",\"name\":\"excalidraw\",\"description\":\"Diagrams.\",\"license\":\"MIT\"},\n") // {text}
+        sh.remove_dir_all(dir)?
+    }
+}

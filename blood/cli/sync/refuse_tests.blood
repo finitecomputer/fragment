@@ -1,0 +1,184 @@
+namespace fragment.cli.sync.refuse
+
+/// Whether a pass's read of `dir` refuses it for a browser profile: its
+/// scan decides from its own walk what `refuse_dir` decides from its.
+priv fn pass_refuses(dir: str) -> bool needs { fcli.All } {
+    (try fragment.cli.sync.scan.read_local(dir, "t--k3x9")) is .Err(.Refused(.BrowserProfile { .. }))
+}
+
+/// The incident's folders: an agent's work folder holding its home and
+/// its browser profile, under `/data/work`.
+priv fn computer(tag: str) -> (str, str, str) needs { fcli.All } {
+    let root = base.sure(try files.canonicalize(fragment.cli.sync.tests.tmpdir(tag)), "it is there")
+    let work = paths.join(root, "data/work/juniper--k3x9")
+    let home = paths.join(work, "home")
+    base.sure(try files.create_dir_all(paths.join(home, "brains/health/wikis")), "it is there")
+    base.sure(try files.write(paths.join(home, "brains/health/wikis/sleep.md"), b"# Sleep"), "it is there")
+    (root, work, home)
+}
+
+test "refuse dir refuses root and tmp" {
+    provide { fcli.Host } {
+        let (_, _, home) = computer("refuse-sys")
+        assert ((try refuse_dir("/", .Some(home.clone()))) is .Err(.System(_)))
+        assert ((try refuse_dir("/tmp", .Some(home.clone()))) is .Err(.System(_)))
+        assert ((try refuse_dir("/", .None)) is .Err(.System(_)))
+    }
+}
+
+test "refuse dir refuses home and every folder above it" {
+    provide { fcli.Host } {
+        let (root, work, home) = computer("refuse-home")
+        for dir in [home.clone(), work.clone(), paths.join(root, "data/work"), paths.join(root, "data"), root.clone()] {
+            let refused = try refuse_dir(dir, .Some(home.clone()))
+            assert (refused is .Err(.Home { .. })) // {}: {refused:?}
+        }
+        // `.` from inside it is the same folder
+        let rel = paths.join(paths.join(home, "brains/.."), "..")
+        assert ((try refuse_dir(rel, .Some(home.clone()))) is .Err(.Home { .. }))
+        let shown = "${base.refusal((try refuse_dir(work, .Some(home.clone()))))}"
+        assert shown.contains("home folder") && shown.ends_with("Point --dir at the folder you mean, by its full path") // {shown}
+    }
+}
+
+test "refuse dir resolves a linked home" {
+    provide { fcli.Host } {
+        // Hermes: HOME is the profile's `home`, a link to the work folder's
+        let (root, work, home) = computer("refuse-link")
+        let profile = paths.join(root, "data/hermes/profiles/juniper--k3x9")
+        files.create_dir_all(profile)?
+        files.symlink(home, paths.join(profile, "home"))?
+        let linked = paths.join(profile, "home")
+        assert ((try refuse_dir(work, .Some(linked.clone()))) is .Err(.Home { .. }))
+        assert ((try refuse_dir(profile, .Some(linked.clone()))) is .Err(.Home { .. }))
+        assert (try refuse_dir(paths.join(linked, "brains/health"), .Some(linked.clone()))).is_ok()
+    }
+}
+
+test "refuse dir refuses a browser profile two levels down" {
+    provide { fcli.Host } {
+        let all = files.canonicalize(fragment.cli.sync.tests.tmpdir("refuse-browser"))?
+        let elsewhere = paths.join(all, "home-elsewhere")
+        let cases: Vec<(str, Vec<str>)> = [
+            ("cookies-below", ["browser-profile/Default/Cookies"]),
+            ("cookies-here", ["Default/Cookies"]),
+            ("state-here", ["Local State"]),
+            ("state-below", ["chrome-profile/Local State"]),
+            ("chromium-temp", ["org.chromium.Chromium.a1b2c3/SingletonLock"]),
+        ]
+        for (tag, there) in cases {
+            let dir = paths.join(all, tag)
+            for f in there {
+                files.create_dir_all(base.must(paths.parent(paths.join(dir, f)), "a folder"))?
+                files.write(paths.join(dir, f), b"x")?
+            }
+            let refused = try refuse_dir(dir, .Some(elsewhere.clone()))
+            assert (refused is .Err(.BrowserProfile { .. })) // {tag}: {refused:?}
+            assert pass_refuses(dir) // {tag}: a pass refuses it too
+        }
+        let below = paths.join(all, "temp-below")
+        files.create_dir_all(paths.join(below, "work/org.chromium.Chromium.zz"))?
+        assert ((try refuse_dir(below, .Some(elsewhere.clone()))) is .Err(.BrowserProfile { .. }))
+        assert pass_refuses(below) // an empty profile folder, in a pass too
+        // a folder is judged as it resolves (Codex on #1445): `.` from inside
+        // a profile's `Default` or its temp folder (here `sub/..`) names neither
+        for inside in ["cookies-here/Default", "chromium-temp/org.chromium.Chromium.a1b2c3"] {
+            files.create_dir_all(paths.join(paths.join(all, inside), "sub"))?
+            let dotted = paths.join(paths.join(all, inside), "sub/..")
+            assert ((try refuse_dir(dotted, .Some(elsewhere.clone()))) is .Err(.BrowserProfile { .. })) // {inside}
+            assert pass_refuses(dotted) // {inside}: a pass refuses it too
+        }
+        let shown = "${base.refusal((try refuse_dir(paths.join(all, "cookies-below"), .Some(elsewhere.clone()))))}"
+        assert shown.contains("browser profile") && shown.contains("browser-profile") // {shown}
+    }
+}
+
+test "refuse dir passes a brain a site and a new folder" {
+    provide { fcli.Host } {
+        let (root, _, home) = computer("refuse-pass")
+        assert (try refuse_dir(paths.join(home, "brains/health"), .Some(home.clone()))).is_ok()
+        let site = paths.join(root, "apps/garden")
+        files.create_dir_all(paths.join(site, "site/assets"))?
+        files.write(paths.join(site, "fragment.json"), b"{}")?
+        files.write(paths.join(site, "site/index.html"), b"hi")?
+        // a profile three levels down, or in a folder sync never sends
+        files.create_dir_all(paths.join(site, "site/assets/deep/Default"))?
+        files.write(paths.join(site, "site/assets/deep/Default/Cookies"), b"x")?
+        files.create_dir_all(paths.join(site, ".cache/Default"))?
+        files.write(paths.join(site, ".cache/Default/Cookies"), b"x")?
+        assert (try refuse_dir(site, .Some(home.clone()))).is_ok()
+        assert (try refuse_dir(site, .None)).is_ok()
+        assert (try fragment.cli.sync.scan.read_local(site, "t--k3x9")).is_ok() // a pass passes it too
+        // a link named like a profile's temp folder is the folder it leads to
+        let link = paths.join(root, "org.chromium.Chromium.link")
+        files.symlink(site, link)?
+        assert (try refuse_dir(link, .Some(home.clone()))).is_ok()
+        assert (try fragment.cli.sync.scan.read_local(link, "t--k3x9")).is_ok() // a pass passes it too
+        assert (try refuse_dir(paths.join(root, "not-yet"), .Some(home.clone()))).is_ok()
+        // a profile the folder's .gitignore keeps out, as the scan does
+        let repo = fragment.cli.sync.tests.git_folder("refuse-ignored", "browser-profile/")
+        files.write(paths.join(repo, "index.html"), b"hi")?
+        files.create_dir_all(paths.join(repo, "browser-profile/Default"))?
+        files.write(paths.join(repo, "browser-profile/Default/Cookies"), b"x")?
+        files.write(paths.join(repo, "browser-profile/Local State"), b"x")?
+        assert (try refuse_dir(repo, .Some(home.clone()))).is_ok()
+        assert (try fragment.cli.sync.scan.read_local(repo, "t--k3x9")).is_ok()
+        // or keeps only the profile's files out
+        let repo = fragment.cli.sync.tests.git_folder("refuse-ignored-files", "browser-profile/Default/*\nbrowser-profile/Local State")
+        files.create_dir_all(paths.join(repo, "browser-profile/Default"))?
+        files.write(paths.join(repo, "browser-profile/Default/Cookies"), b"x")?
+        files.write(paths.join(repo, "browser-profile/Local State"), b"x")?
+        files.write(paths.join(repo, "browser-profile/notes.md"), b"x")?
+        assert (try refuse_dir(repo, .Some(home.clone()))).is_ok()
+        assert (try fragment.cli.sync.scan.read_local(repo, "t--k3x9")).is_ok()
+    }
+}
+
+/// Goal (Codex on #1445): a pass ends its walk at a browser profile, so
+/// nothing in it is read: a file there no one may read still gives the
+/// refusal, which stops a watch, not an error it retries forever.
+/// Method: a profile's temp folder holding a file with no permissions.
+test "a pass reads nothing past a profile" {
+    provide { fcli.Host } {
+        let dir = fragment.cli.sync.tests.tmpdir("refuse-unread")
+        files.write(paths.join(dir, "note.md"), b"n")?
+        let locked = paths.join(dir, "org.chromium.Chromium.zz/locked")
+        files.create_dir_all(base.must(paths.parent(locked), "a folder"))?
+        files.write(locked, b"x")?
+        files.set_mode(locked, 0o000)?
+        assert (try files.read(locked)).is_err() // the file can't be read (a test not run as root)
+        assert pass_refuses(dir) // {:?}
+        files.set_mode(locked, 0o600)?
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Goal (FIN-401): `fragment sync` decides its refusal from the files
+/// it sends, so a browser profile that comes into the folder while a
+/// pass reads it (`PROFILE_CHANGES`) is refused, and nothing is sent.
+/// Method: a folder whose profile `.gitignore` keeps out syncs once;
+/// the next pass is held at its journal while the folder changes
+/// (`while_a_pass_reads`). A guard that walked the folder before the
+/// scan sent the profile every time.
+test "a sync refuses a profile that comes while it reads" {
+    provide { fcli.Host } {
+        for (tag, change) in fragment.cli.sync.tests.PROFILE_CHANGES {
+            fragment.cli.mockcs.with({ mock =>
+                mock.seed_repo("t--k3x9", [])
+                let c = fragment.cli.sync.tests.client_for(mock)
+                let dir = fragment.cli.sync.tests.git_folder("comes-$tag", "browser/")
+                files.create_dir_all(paths.join(dir, "browser/Default"))?
+                files.write(paths.join(dir, "browser/Default/Cookies"), b"x")?
+                files.write(paths.join(dir, "note.md"), b"n")?
+                assert fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?.pushed == ["note.md"] // {tag}: an ignored profile is not sent
+                let packs = mock.commit_pack_count()
+                let held = fragment.cli.sync.tests.while_a_pass_reads(dir, change, { => try fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror)) })
+                assert held is .Err(.Refused(.BrowserProfile { .. })) // {tag}: {held:?}
+                assert mock.commit_pack_count() == packs // {tag}: a refused pass sends nothing
+                assert mock.file_at("t--k3x9", "main", "chrome/Default/Cookies") == .None // {tag}
+                assert mock.file_at("t--k3x9", "main", "browser/Default/Cookies") == .None // {tag}
+                let _ = try files.remove_dir_all(dir)
+            })
+        }
+    }
+}

@@ -1,0 +1,491 @@
+/// The model route's embeddings (docs/api.md, Models): OpenAI's `POST
+/// /v1/embeddings` shape, run on the deployment's `embeddings` slot
+/// (`Slot`, its config's `models.embeddings`): a Workers AI model through
+/// the deployment's AI Gateway, or a model on an OpenAI-compatible API (a
+/// self-hosted deployment's own, on its own machines). Pure: the cell
+/// reads the body, makes the call and meters it (cell/src/models.rs).
+///
+/// A slot names its vectors' space (`Space`): its model, its dimensions and
+/// the version the deployment pins it at. Vectors of two spaces are never
+/// compared: every answer names its space, and a vector of any other
+/// length than the slot's is refused (`answer`), never passed on. Each is
+/// unit length, so a dot product is a cosine whichever API made it.
+///
+/// A slot reads at most `max_input_tokens` of an input (its model's
+/// window; the slot unnamed declares 512): an input that might be past it
+/// is refused, never cut, so its caller splits a long text (the search
+/// capability embeds a section's chunks). Its tokens are bounded without
+/// its model's tokenizer (`tokens_max`), a bound that holds for every
+/// tokenizer an embeddings model runs, not an average. A deployment whose tiers are private embeds
+/// only on a slot marked private (Paul's rule: Finite Private never falls
+/// back to a model that is not; `Models::embeddings_refused`).
+///
+/// A call is charged after its answer, at its input tokens, at its model's
+/// row in the price book (BGE-M3's on Workers AI; a self-hosted slot names
+/// its own `price`, as any OpenAI-compatible slot does). An API that
+/// reports its tokens is charged them; Workers AI's embedding models report
+/// none, so theirs are estimated from the input (`estimated_tokens`).
+namespace fragment.core.embed
+
+/// The route's name for embeddings (no tier, as `whisper` is none), and its
+/// slot's key in a deployment's `models`.
+pub const EMBEDDINGS: str = "embeddings"
+/// The slot unnamed: BGE-M3 on Workers AI ($0.012 a million input tokens,
+/// developers.cloudflare.com/workers-ai/platform/pricing, read 2026-10-30),
+/// 1,024 dimensions. The search benchmark's model (bench/search): the same
+/// weights run on a self-hosted deployment's own machines.
+pub const MODEL_DEFAULT: str = "@cf/baai/bge-m3"
+pub const DIMENSIONS_DEFAULT: u32 = 1024
+/// A slot's dimensions, at most.
+pub const DIMENSIONS_MAX: u32 = 4096
+/// The tokens of an input a slot reads unless it names its own
+/// (`max_input_tokens`): BGE-M3's on Workers AI (AI Search's model table,
+/// read 2026-10-30), the fewest of the models it might run.
+pub const MAX_INPUT_TOKENS_DEFAULT: u32 = 512
+/// A slot's `max_input_tokens`, at most, and at least: a window holds a
+/// title and any character (`CHAR_TOKENS_MAX`) beside some words.
+pub const MAX_INPUT_TOKENS_MAX: u32 = 32_768
+pub const MAX_INPUT_TOKENS_MIN: u32 = 128
+/// A slot's `version`, at most: a tag the deployment pins, not prose.
+pub const VERSION_MAX_BYTES: u64 = 32
+/// A slot's document or query prefix, at most, in tokens (`tokens_max`,
+/// its model's own not counted): a task instruction its model reads before
+/// the text (nomic-embed-text's `search_document: `), out of a window of
+/// at least `MAX_INPUT_TOKENS_MIN`.
+pub const PREFIX_TOKENS_MAX: u64 = 32
+/// Inputs one call embeds, at most (Workers AI's text embedding models take
+/// a batch of 100).
+pub const INPUTS_MAX: u64 = 100
+/// A call's body, at most: `INPUTS_MAX` inputs of 10 KiB each, about a
+/// search upsert's batch. An input is at most `MAX_INPUT_TOKENS_MAX` bytes
+/// (`tokens_max` counts a byte a token or more).
+pub const BODY_MAX_BYTES: u64 = 1024 * 1024
+/// Tokens a window holds beside its text's own: a model's two special
+/// tokens (BGE-M3's `<s>` and `</s>`, BERT's `[CLS]` and `[SEP]`) and the
+/// word marker SentencePiece puts before the first word.
+pub const OVERHEAD_TOKENS: u32 = 3
+/// The most tokens one character is read as (`char_tokens_max`): U+FDFA,
+/// whose NFKD is eighteen Arabic letters and spaces, 33 bytes.
+pub const CHAR_TOKENS_MAX: u32 = 33
+/// Bytes a token is estimated at, to charge a call whose API reports no
+/// tokens: an estimate (BGE-M3 reads about four bytes of English prose a
+/// token, fewer of numbers or punctuation), never a bound.
+pub const ESTIMATE_BYTES_A_TOKEN: u64 = 3
+
+/// Where a deployment's embeddings run, and the space their vectors are in.
+@derive(Eq)
+pub struct Slot {
+    pub upstream: fragment.core.models.Upstream,
+    pub dimensions: u32,
+    pub version: Option<str>,
+    /// The tokens of an input its model reads.
+    pub max_input_tokens: u32,
+    /// Its model is private: confidential inference that keeps nothing
+    /// (a slot's `"private": true`, as a chat slot's; never Workers AI's).
+    pub private: bool,
+    /// What a fragment's search puts before each chunk it embeds, and
+    /// before each question (a model that asks for task instructions:
+    /// nomic-embed-text's `search_document: ` and `search_query: `). The
+    /// embeddings route embeds an agent's input as given.
+    pub document_prefix: Option<str>,
+    pub query_prefix: Option<str>,
+    /// The inputs its model takes in one call, at most (`inputs_max`;
+    /// `INPUTS_MAX` unnamed): Tinfoil's nomic-embed-text takes 32 and
+    /// refuses 33 (413, 2026-11-01), so a search embeds a write's chunks in
+    /// batches of this many, and the embeddings route refuses more.
+    pub inputs_max: u64,
+}
+
+/// The vector space a slot's answers are in: compare only vectors of one.
+@derive(Eq, std.Json, shape.Serde)
+pub struct Space {
+    pub model: str,
+    pub dimensions: u32,
+    pub version: Option<str>,
+}
+
+impl std.Default for Slot {
+    fn default() -> Slot {
+        Slot {
+            upstream: fragment.core.models.Upstream.WorkersAi { model: MODEL_DEFAULT.clone() },
+            dimensions: DIMENSIONS_DEFAULT,
+            version: .None,
+            max_input_tokens: MAX_INPUT_TOKENS_DEFAULT,
+            private: false,
+            document_prefix: .None,
+            query_prefix: .None,
+            inputs_max: INPUTS_MAX,
+        }
+    }
+}
+
+pub fn Slot.space(me: Slot) -> Space {
+    Space { model: me.upstream.model(), dimensions: me.dimensions, version: me.version.clone() }
+}
+
+/// The space a fragment's search index holds vectors of: the slot's,
+/// and the prefixes its chunks and questions were embedded with, so a
+/// change of either is a new space (the index written again).
+pub fn Slot.search_space(me: Slot) -> fragment.proto.search.Space {
+    fragment.proto.search.Space {
+        model: "${me.upstream.model()}",
+        dimensions: me.dimensions,
+        version: me.version.clone(),
+        document_prefix: me.document_prefix.clone(),
+        query_prefix: me.query_prefix.clone(),
+    }
+}
+
+/// A question as its search embeds it: after `query_prefix`.
+pub fn Slot.question(me: Slot, q: str) -> str {
+    "${(me.query_prefix ?? "")}$q"
+}
+
+/// How long a writer waits after its embeddings model's rate limit (429)
+/// before it writes again, when the model says nothing (`retry_after_ms`).
+pub const RETRY_AFTER_DEFAULT_MS: u64 = 60_000
+/// The longest and shortest wait a refusal names: a model's own outside
+/// them is held to them.
+pub const RETRY_AFTER_MAX_MS: u64 = 10 * 60_000
+pub const RETRY_AFTER_MIN_MS: u64 = 1_000
+
+/// The wait a model's 429 asks for, in ms: its `Retry-After` header (in
+/// seconds), else the "Retry after N seconds" its body says (Tinfoil's),
+/// else `RETRY_AFTER_DEFAULT_MS`; held between `RETRY_AFTER_MIN_MS` and
+/// `RETRY_AFTER_MAX_MS`. One rule, so every writer waits alike.
+pub fn retry_after_ms(header: Option<str>, body: str) -> u64 {
+    let named = match header { .Some(h) => seconds(h), .None => Option<f64>.None }
+    let said = match named { .Some(s) => Option<f64>.Some(s), .None => seconds_said(body) }
+    let ms = match said { .Some(s) => (s * 1000.0).ceil().to_u64(), .None => RETRY_AFTER_DEFAULT_MS }
+    std.num.min(std.num.max(ms, RETRY_AFTER_MIN_MS), RETRY_AFTER_MAX_MS)
+}
+
+priv fn seconds(s: str) -> Option<f64> {
+    (try std.num.parse_f64(base.trim(s))).ok().filter({ n => n.is_finite() && n >= 0.0 })
+}
+
+/// The seconds a body's "Retry after N seconds" says.
+priv fn seconds_said(body: str) -> Option<f64> {
+    let (_, after) = base.split_once(std.text.ascii_lower_str(body), "retry after ")?
+    let end = base.bytes(after).find_index({ b => !(std.text.is_ascii_digit(b) || b == '.') }) ?? after.len()
+    seconds(after[..end])
+}
+
+/// The most tokens `c` is read as, by any tokenizer an embeddings model
+/// runs: the UTF-8 bytes of the longest of `c`, its canonical decomposition
+/// (NFD) and its compatibility decomposition (NFKD).
+///
+/// Why: a tokenizer first normalizes its text (not at all, NFC or NFD,
+/// NFKC or NFKD), then reads it in tokens of at least a character
+/// (SentencePiece, WordPiece) or a byte (byte-level BPE, SentencePiece's
+/// byte fallback), and a character is a byte or more. Composing never
+/// lengthens UTF-8 (every canonical pair checked), so no normalization
+/// makes `c` more bytes than this. Checked against BGE-M3's own tokenizer
+/// for every code point, in runs, spaced and after a letter (never over,
+/// equal at worst); its NFKC turns "ﷺ", 3 bytes, into 18 characters.
+pub fn char_tokens_max(c: std.text.Char) -> u32 {
+    if c < 0x80 {
+        return 1
+    }
+    fragment.formats.unicode.longest_form(c).to_u32()
+}
+
+/// The most tokens `text` is read as, a model's own included: its
+/// characters' `char_tokens_max` and `OVERHEAD_TOKENS`. At least its bytes.
+pub fn tokens_max(text: str) -> u64 {
+    let sum = OVERHEAD_TOKENS.to_u64()
+    for c in text.chars() {
+        sum += char_tokens_max(c).to_u64()
+    }
+    sum
+}
+
+/// A deployment's `models.embeddings`, taken off `models` (the default when
+/// unnamed): an `Upstream` with its `dimensions` (required: the space is
+/// the deployment's to say, never guessed), an optional `version`, its
+/// window (`max_input_tokens`, `MAX_INPUT_TOKENS_DEFAULT` unnamed) and
+/// whether it is private.
+/// Where it runs is checked as every slot's is (`Models::parse`).
+pub fn slot_of(mut models: std.json.Value) -> Slot fails { base.Oops } {
+    let .Some(row) = taken(mut models, EMBEDDINGS) else { return std.Default.default() }
+    let o = (js.object(row) ?? fail base.oops("models.embeddings: a slot is where a model runs, an object"))
+    let dimensions = (o.remove("dimensions").and_then({ move v => ranged(v, 1, DIMENSIONS_MAX.to_u64()) }) ?? fail base.oops("models.embeddings: dimensions is the length of its model's vectors, 1 to $DIMENSIONS_MAX")).to_u32()
+    let version = match o.remove("version") {
+        .None => Option<str>.None,
+        .Some(v) => Option<str>.Some(v.as_str().filter({ s => fragment.core.price.usage.printable(s, VERSION_MAX_BYTES) }).map({ move s => s.clone() }) ?? fail base.oops("models.embeddings: version is the tag its model is pinned at (1 to $VERSION_MAX_BYTES printable characters), not ${v.encode()}")),
+    }
+    let max_input_tokens = match o.remove("max_input_tokens") {
+        .None => MAX_INPUT_TOKENS_DEFAULT,
+        .Some(v) => (ranged(v, MAX_INPUT_TOKENS_MIN.to_u64(), MAX_INPUT_TOKENS_MAX.to_u64()) ?? fail base.oops("models.embeddings: max_input_tokens is the tokens of an input its model reads, $MAX_INPUT_TOKENS_MIN to $MAX_INPUT_TOKENS_MAX, not ${v.encode()}")).to_u32(),
+    }
+    let document_prefix = prefix(mut o, "document_prefix")?
+    let query_prefix = prefix(mut o, "query_prefix")?
+    let inputs_max = match o.remove("inputs_max") {
+        .None => INPUTS_MAX,
+        .Some(v) => ranged(v, 1, INPUTS_MAX) ?? fail base.oops("models.embeddings: inputs_max is the inputs its model takes in one call, 1 to $INPUTS_MAX, not ${v.encode()}"),
+    }
+    let private = match o.remove("private") {
+        .None => false,
+        .Some(v) => v.as_bool() ?? fail base.oops("models.embeddings: private is true (its model is private: confidential inference that keeps nothing) or false, not ${v.encode()}"),
+    }
+    for key in ["images", "fallback", "label", "vision", "reasoning", "max_tokens", "deep"] {
+        if o.contains(key) {
+            fail base.oops("models.embeddings: $key is a chat slot's, not an embeddings slot's")
+        }
+    }
+    // through the one decoder an `Upstream` has (`SliceRead`), as the chat
+    // slots' (models.rs, `extras_of`): read once, as an isolate starts
+    let upstream: fragment.core.models.Upstream = shape.decode(shape.text(o)) catch { e => fail base.oops("models.embeddings: ${js.says(e)}") }
+    if upstream is .Openai { body: .Some(_), .. } {
+        fail base.oops("models.embeddings: body is a chat slot's (an API's own fields for its chat completions)")
+    }
+    Slot { upstream, dimensions, version, max_input_tokens, private, document_prefix, query_prefix, inputs_max }
+}
+
+/// `models`' slot named `key`, taken off it.
+pub fn taken(mut models: std.json.Value, key: str) -> Option<std.json.Value> {
+    let row = (try models.get(key)).ok()?
+    let _ = js.drop(mut models, key)
+    .Some(row)
+}
+
+/// A whole number of `low` to `high`.
+priv fn ranged(v: std.json.Value, low: u64, high: u64) -> Option<u64> {
+    v.as_u64().filter({ n => (n >= low && n <= high) })
+}
+
+/// A slot's document or query prefix, taken off it.
+priv fn prefix(mut o: sorted.Map<str, std.json.Value>, key: str) -> Option<str> fails { base.Oops } {
+    let .Some(v) = o.remove(key) else { return .None }
+    let said = v.as_str().filter({ p => !p.is_empty() && !base.any_char(p, base.is_control) && tokens_max(p) - OVERHEAD_TOKENS.to_u64() <= PREFIX_TOKENS_MAX })
+    .Some(said.map({ move p => p.clone() }) ?? fail base.oops("models.embeddings: $key is the text its model reads before each input (1 to $PREFIX_TOKENS_MAX tokens, no control characters), not ${v.encode()}"))
+}
+
+/// How the client reads its vectors: OpenAI's `encoding_format`.
+@derive(Copy, Eq)
+pub enum Format {
+    /// JSON numbers.
+    Float,
+    /// Each vector's little-endian float32 bytes, base64 (OpenAI's SDKs ask
+    /// for it unless told otherwise).
+    Base64,
+}
+
+/// A call, checked: its inputs and how it is answered.
+@derive(Eq)
+pub struct Bounded {
+    pub inputs: Vec<str>,
+    pub format: Format,
+}
+
+/// Why a call is refused before anything is sent.
+@derive(Eq)
+pub enum Refusal {
+    Input,
+    Empty,
+    TooMany { inputs: u64, max: u64 },
+    TooLong { index: u64, window: u32, tokens: u64 },
+    Model(str),
+    Dimensions(u64),
+    Format(str),
+}
+
+pub fn Refusal.message(me: Refusal) -> str {
+    match me {
+        .Input => "input is a string or an array of strings (token arrays are not taken)",
+        .Empty => "an input is some text: an empty one has no embedding",
+        .TooMany { inputs, max } => "a call embeds 1 to $max inputs on this deployment's embeddings slot, not $inputs",
+        .TooLong { index, window, tokens } => "input $index may be $tokens tokens, past the embeddings slot's $window: split it, as nothing is cut",
+        .Model(m) => "model is $EMBEDDINGS or the embeddings slot's own model, not ${base.quoted(m)}",
+        .Dimensions(d) => "dimensions is the slot's own when named: this deployment's vectors are not cut to $d",
+        .Format(f) => "encoding_format is float or base64, not ${base.quoted(f)}",
+    }
+}
+
+/// `body` (OpenAI's embeddings request), checked against `slot`: `input`
+/// one string or 1 to `INPUTS_MAX` of them, each some text of at most the
+/// slot's `max_input_tokens` (`tokens_max`);
+/// `model`, when named, `embeddings` or the slot's model; `dimensions`,
+/// when named, the slot's; `encoding_format` float (unnamed) or base64.
+/// Nothing else of the client's is read, and nothing of it is sent on.
+pub fn bound(body: std.json.Value, slot: Slot) -> Bounded fails { Refusal } {
+    let input = js.at(body, "input")
+    let inputs: Vec<str> = match input {
+        .Str { value: s } => [s.clone()],
+        .List { .. } => seq.whole(js.items(input).map({ v => text_of(v) })) ?? fail Refusal.Input,
+        _ => fail Refusal.Input,
+    }
+    if inputs.is_empty() || inputs.len() > slot.inputs_max {
+        fail Refusal.TooMany { inputs: inputs.len(), max: slot.inputs_max }
+    }
+    let window = slot.max_input_tokens
+    for index in 0..inputs.len() {
+        let tokens = tokens_max(inputs[index])
+        if tokens > window.to_u64() {
+            fail Refusal.TooLong { index, window, tokens }
+        }
+    }
+    if inputs.any({ t => base.trim(t).is_empty() }) {
+        fail Refusal.Empty
+    }
+    let model = js.at(body, "model")
+    if !model.is_null() && !(model == js.text(EMBEDDINGS) || model == js.text(slot.upstream.model())) {
+        fail Refusal.Model(said(model))
+    }
+    let dimensions = js.at(body, "dimensions")
+    if !dimensions.is_null() && dimensions.as_u64() != .Some(slot.dimensions.to_u64()) {
+        fail Refusal.Dimensions((dimensions.as_u64() ?? 0))
+    }
+    let encoding = js.at(body, "encoding_format")
+    let format = if encoding.is_null() || encoding == js.text("float") {
+        Format.Float
+    } else if encoding == js.text("base64") {
+        Format.Base64
+    } else {
+        fail Refusal.Format(said(encoding))
+    }
+    Bounded { inputs, format }
+}
+
+priv fn text_of(v: std.json.Value) -> Option<str> {
+    v.as_str().map({ move s => s.clone() })
+}
+
+/// A field as a refusal names it: its text, else its JSON.
+priv fn said(v: std.json.Value) -> str {
+    text_of(v) ?? v.encode()
+}
+
+/// What the slot's API is sent: Workers AI's text embedding input
+/// (`{text: [...]}`, the BGE family's), or OpenAI's (`{model, input,
+/// encoding_format: float}`), the inputs alone.
+pub fn request(slot: Slot, inputs: [str]) -> std.json.Value {
+    match slot.upstream {
+        .WorkersAi { .. } => js.obj([("text", shape.all(inputs))]),
+        .Openai { model, .. } => js.obj([("model", shape.of(model)), ("input", shape.all(inputs)), ("encoding_format", js.text("float"))]),
+    }
+}
+
+/// Why an answer is not passed on: it was paid for, so it is charged.
+@derive(Eq)
+pub enum Fault {
+    Shape,
+    Count { asked: u64, answered: u64 },
+    Dimensions { slot: u32, answered: u64 },
+    Value,
+}
+
+pub fn Fault.message(me: Fault) -> str {
+    match me {
+        .Shape => "the model's answer carried no vectors",
+        .Count { asked, answered } => "the model answered $answered vectors for $asked inputs",
+        .Dimensions { slot, answered } => "the model answered a vector of $answered dimensions, not the slot's $slot: a vector of another space is never passed on",
+        .Value => "the model's answer carried a value that is no finite number, or a zero vector",
+    }
+}
+
+/// The answer's vectors, in the inputs' order, each checked to be the
+/// slot's length and finite, and made unit length: Workers AI's `{shape,
+/// data}`, or OpenAI's `{data: [{index, embedding}]}`.
+pub fn answer(slot: Slot, asked: u64, response: std.json.Value) -> Vec<Vec<f32>> fails { Fault } {
+    let items = (js.array(js.at(response, "data")) ?? fail Fault.Shape)
+    let rows: Vec<std.json.Value> = match slot.upstream {
+        .WorkersAi { .. } => items,
+        .Openai { .. } => in_order(items) ?? fail Fault.Shape,
+    }
+    if rows.len() != asked {
+        fail Fault.Count { asked, answered: rows.len() }
+    }
+    let out: Vec<Vec<f32>> = []
+    for row in rows {
+        let row = (js.array(row) ?? fail Fault.Shape)
+        if row.len() != slot.dimensions.to_u64() {
+            fail Fault.Dimensions { slot: slot.dimensions, answered: row.len() }
+        }
+        let v = (seq.whole(row.map({ x => x.as_f64().map({ move x => x.to_f32() }).filter({ x => x.is_finite() }) })) ?? fail Fault.Value)
+        out.push(unit(v) ?? fail Fault.Value)
+    }
+    out
+}
+
+/// OpenAI's `{index, embedding}` items, each index once, in their order.
+priv fn in_order(items: [std.json.Value]) -> Option<Vec<std.json.Value>> {
+    let rows: Vec<Option<std.json.Value>> = seq.repeat(Option<std.json.Value>.None, items.len())
+    for item in items {
+        let i = js.at(item, "index").as_u64().filter({ i => i < items.len() })?
+        if rows[i].is_some() {
+            return .None
+        }
+        rows[i] = .Some(js.at(item, "embedding"))
+    }
+    seq.whole(rows)
+}
+
+priv fn unit(v: [f32]) -> Option<Vec<f32>> {
+    let sum = 0.0f64
+    for x in v {
+        sum += x.to_f64() * x.to_f64()
+    }
+    let norm = sum.sqrt()
+    if norm == 0.0 || !norm.is_finite() {
+        return .None
+    }
+    .Some(seq.map(v, { x => (x.to_f64() / norm).to_f32() }))
+}
+
+/// Tokens estimated from the inputs (`ESTIMATE_BYTES_A_TOKEN`), to charge a
+/// call whose API reports none: a price, not the window (`tokens_max`).
+pub fn estimated_tokens(inputs: [str]) -> u64 {
+    let sum = 0u64
+    for t in inputs {
+        sum += nums.div_ceil(t.len(), ESTIMATE_BYTES_A_TOKEN)
+    }
+    sum
+}
+
+/// The call's usage: the input tokens its API reported (OpenAI's
+/// `usage.prompt_tokens`), else estimated (`estimated_tokens`), at the slot's
+/// model.
+pub fn usage_of(slot: Slot, inputs: [str], response: std.json.Value) -> Option<fragment.core.price.usage.Usage> {
+    let tokens = (js.at(js.at(response, "usage"), "prompt_tokens").as_u64().filter({ n => n > 0 }) ?? estimated_tokens(inputs))
+    let usage = fragment.core.price.usage.Usage.Tokens { model: slot.upstream.model(), input: tokens, cached_input: 0, cache_write: 0, output: 0 }
+    if (try usage.validate()).is_ok() { .Some(usage) } else { .None }
+}
+
+/// The client's answer, OpenAI's shape and the slot's space: `{object:
+/// "list", data: [{object: "embedding", index, embedding}], model, usage,
+/// space}`.
+pub fn reply(slot: Slot, format: Format, vectors: [Vec<f32>], usage: Option<fragment.core.price.usage.Usage>) -> std.json.Value {
+    let tokens = match usage {
+        .Some(.Tokens { input, .. }) => input,
+        _ => 0,
+    }
+    let data: Vec<std.json.Value> = []
+    for index in 0..vectors.len() {
+        let embedding = match format {
+            // as serde_json writes an f32: the f64 it is
+            .Float => shape.all(seq.map(vectors[index], { x => x.to_f64() })),
+            .Base64 => js.text(base64.encode(little_endian(vectors[index]))),
+        }
+        data.push(js.obj([("object", js.text("embedding")), ("index", shape.of(index)), ("embedding", embedding)]))
+    }
+    js.obj([
+        ("object", js.text("list")),
+        ("data", js.list(data)),
+        ("model", js.text(slot.upstream.model())),
+        ("usage", js.obj([("prompt_tokens", shape.of(tokens)), ("total_tokens", shape.of(tokens))])),
+        ("space", shape.of(slot.space())),
+    ])
+}
+
+priv fn little_endian(v: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in v {
+        let bits = x.to_bits()
+        for shift in [0u32, 8, 16, 24] {
+            out.push(((bits >> shift) & 0xff).to_u8())
+        }
+    }
+    out
+}
+

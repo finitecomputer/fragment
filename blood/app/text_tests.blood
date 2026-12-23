@@ -1,0 +1,35 @@
+namespace app
+
+test "text is trimmed and counted as JavaScript does" {
+    assert trim("\u{FEFF} \u{A0}a b\u{2028}\n") == "a b"
+    assert trim("\u{85}a\u{85}") == "\u{85}a\u{85}"
+    assert trim(" \t ") == ""
+    assert one_line("  a \n\n b\u{3000}c ") == "a b c"
+    assert one_line(" \n ") == ""
+    assert units("a😀é") == 4 && points("a😀é") == 3
+    assert cut("a😀é", 3) == "a😀" && cut("a😀é", 2) == "a\u{FFFD}" && cut("a😀é", 9) == "a😀é" && cut("ab", 0) == ""
+    assert first_points("a😀é", 2) == "a😀" && first_points("ab", 5) == "ab"
+}
+
+test "a capital is JavaScript's, for every character of the first plane" {
+    assert upper_first("ada") == "Ada" && upper_first("ßa") == "SSa" && upper_first("") == "" && upper_first("😀a") == "😀a"
+    // Node 22: the sha256 of every one's toUpperCase(), one after the other,
+    // but seven that got a capital after its Unicode, 16
+    let later: [u32; 7] = [0x277, 0x27C, 0xA7CF, 0xA7D3, 0xA7D5, 0xAB4B, 0xAB4C]
+    let all = ""
+    for c in 0u32..0x10000 {
+        if (c >= 0xD800 && c < 0xE000) || seq.has(later, c) { continue }
+        all.push(upper_char(c))
+    }
+    assert std.text.to_hex(std.slice.to_vec(std.crypto.sha256(std.bytes.of_str(all)))) == "94c4d2efa61a267ffa783598b3e5f54f04c9b4ea2b4227a15ba7c1b6c06f6d03"
+}
+
+test "text's JSON is JSON.stringify's, for every character of the first plane" {
+    // Node 22: the sha256 of every one's JSON.stringify, one after the other
+    let all = ""
+    for c in 0u32..0x11000 {
+        if c >= 0xD800 && c < 0xE000 { continue }
+        all.push(std.json.encode(std.text.from_scalar(c)))
+    }
+    assert std.text.to_hex(std.slice.to_vec(std.crypto.sha256(std.bytes.of_str(all)))) == "bafe49eb55461cf061365f4ec60d4330c10a4e166faa3575d9321c6e0a2b5acf"
+}

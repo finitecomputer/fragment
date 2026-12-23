@@ -1,0 +1,395 @@
+/// The levers stand.blood's own list leaves out, under a letter for their
+/// fake (`c.fail_all`): between them and the fakes' tests every lever is run
+/// somewhere, and beside the Rust's. (Made from a table; the Rust half is in
+/// port/rust/src/main.rs.)
+namespace fragment.devstack.programs.stand
+
+priv fn gate(s: str) -> fragment.fakes.workos.Gate {
+    match s {
+        "exchange" => .Exchange,
+        "import" => .Import,
+        code => .ExchangeOf(code.clone()),
+    }
+}
+
+priv fn spoil(s: str) -> fragment.fakes.oidc.Spoil {
+    match s {
+        "WrongAudience" => .WrongAudience,
+        "WrongIssuer" => .WrongIssuer,
+        "Expired" => .Expired,
+        "WrongNonce" => .WrongNonce,
+        "Replay" => .Replay,
+        "BadSignature" => .BadSignature,
+        "AlgNone" => .AlgNone,
+        "Hs256" => .Hs256,
+        "UnpublishedKey" => .UnpublishedKey,
+        "ForeignKey" => .ForeignKey,
+        _ => base.broken<fragment.fakes.oidc.Spoil>("a spoil"),
+    }
+}
+
+/// A lever's files: `[[path, text or null], …]`.
+fn Said.files(me: Said, i: u64) -> Vec<(str, Option<Vec<u8>>)> {
+    seq.map(js.items(me.at(i)), { f => (js.nth(f, 0).as_str() ?? "", if js.nth(f, 1).as_str() is .Some(t) { Option.Some(bytes(t)) } else { Option<Vec<u8>>.None }) })
+}
+
+fn shapes(v: Said) -> Option<std.json.Value> {
+    if v.x(0) != "k.shapes" {
+        return .None
+    }
+    .Some(js.list([
+        fragment.fakes.slack.Slack.event(v.at(1)),
+        fragment.fakes.slack.Slack.dm("U1", "hé", "1.2"),
+        fragment.fakes.slack.Slack.mention("C1", "U1", "hé", "1.2"),
+        fragment.fakes.slack.Slack.url_check("c"),
+    ]))
+}
+
+fn code_storage(v: Said, c: fragment.fakes.codestorage.CodeStorage) -> Option<std.json.Value> needs { task.All } {
+    .Some(match v.x(0) {
+        "c.fail_repo_deletes" => {
+            c.fail_repo_deletes(v.n(1).to_u32())
+            ok()
+        }
+        "c.refuse_repo_deletes" => {
+            c.refuse_repo_deletes(v.n(1) == 1)
+            ok()
+        }
+        "c.repo_named_deleted" => js.of(c.repo_named_deleted(v.x(1))),
+        "c.file_at" => match c.file_at(v.x(1), v.x(2), v.x(3)) { .Some(b) => js.text(std.text.from_utf8_lossy(b)), .None => std.json.Value.Null },
+        "c.paths" => js.of(c.paths(v.x(1), v.x(2))),
+        "c.set_branch" => {
+            c.set_branch(v.x(1), v.x(2), v.x(3))
+            ok()
+        }
+        "c.delete_branch" => {
+            c.delete_branch(v.x(1), v.x(2))
+            ok()
+        }
+        "c.fail_all" => {
+            c.fail_all(v.n(1) == 1)
+            ok()
+        }
+        "c.fail_file_reads" => {
+            c.fail_file_reads(v.n(1) == 1)
+            ok()
+        }
+        "c.fail_file_read" => {
+            c.fail_file_read(v.at(1).as_str())
+            ok()
+        }
+        "c.sabotage_commit_packs" => {
+            c.sabotage_commit_packs(v.n(1).to_u32())
+            ok()
+        }
+        "c.sabotage_commit_packs_after" => {
+            c.sabotage_commit_packs_after(v.n(1).to_u32(), v.n(2).to_u32())
+            ok()
+        }
+        "c.sabotage_commit_packs_with" => {
+            c.sabotage_commit_packs_with(v.n(1).to_u32(), v.files(2))
+            ok()
+        }
+        "c.land_before_next_commit" => {
+            c.land_before_next_commit(v.files(1))
+            ok()
+        }
+        "c.fail_commit_packs" => {
+            c.fail_commit_packs(v.n(1) == 1)
+            ok()
+        }
+        "c.view_only" => {
+            c.view_only(v.x(1), v.n(2) == 1)
+            ok()
+        }
+        "c.drop_commit_answers" => {
+            c.drop_commit_answers(v.x(1), v.n(2).to_u32())
+            ok()
+        }
+        "c.fail_read_after_lost_answer" => {
+            c.fail_read_after_lost_answer(v.x(1))
+            ok()
+        }
+        "c.commit_pack_count" => js.of(c.commit_pack_count()),
+        "c.repo_requests" => js.of(c.repo_requests(v.x(1))),
+        "c.requests" => js.of(c.requests(v.x(1), v.x(2))),
+        "c.refresh_count" => js.of(c.refresh_count()),
+        "c.advertise_upload_max" => {
+            c.advertise_upload_max((if v.at(1).as_i64() is .Some(n) { Option.Some(n.to_u64()) } else { Option<u64>.None }))
+            ok()
+        }
+        "c.omit_store_part_bytes" => {
+            c.omit_store_part_bytes(v.n(1) == 1)
+            ok()
+        }
+        "c.blob" => match c.blob(v.x(1), v.x(2)) { .Some(b) => js.text(std.text.from_utf8_lossy(b)), .None => std.json.Value.Null },
+        "c.fail_blob_puts" => {
+            c.fail_blob_puts(v.n(1).to_u32())
+            ok()
+        }
+        "c.corrupt_blob" => {
+            c.corrupt_blob(v.x(1), v.n(2) == 1)
+            ok()
+        }
+        "c.stage_reads" => {
+            let (x, y) = c.stage_reads()
+            js.list([js.of(x), js.of(y)])
+        }
+        "c.fail_stage_copies" => {
+            c.fail_stage_copies(v.n(1).to_u32(), v.n(2).to_u32())
+            ok()
+        }
+        "c.stage_copies" => {
+            let (x, y) = c.stage_copies()
+            js.list([js.of(x), js.of(y)])
+        }
+        "c.listing_lags" => {
+            c.listing_lags(v.x(1), v.n(2) == 1)
+            ok()
+        }
+        "c.search_index" => c.search_index(v.x(1), { mut i => js.list([js.of(i.written), js.of(i.unchanged), js.of(i.sources.keys())]) }) ?? std.json.Value.Null,
+        "c.search_levers" => {
+            let max = if v.at(2).as_i64() is .Some(n) { Option.Some(n.to_u64()) } else { Option<u64>.None }
+            let wait = v.at(3).as_i64()
+            let done = c.search_index(v.x(1), { mut i =>
+                i.chunks_max = max
+                if wait is .Some(ms) {
+                    i.rate_limited.push(ms.to_u64())
+                }
+            })
+            let _ = done
+            std.json.Value.Null
+        }
+        _ => return .None,
+    })
+}
+
+fn stripe(v: Said, s: fragment.fakes.stripe.Stripe) -> Option<std.json.Value> needs { task.All } {
+    .Some(match v.x(0) {
+        "s.hold_events" => {
+            s.hold_events(v.n(1) == 1)
+            ok()
+        }
+        "s.release_events" => {
+            s.release_events(v.n(1) == 1)
+            ok()
+        }
+        "s.customers" => js.of(s.customers()),
+        "s.pending_items" => js.of(s.pending_items(v.x(1))),
+        "s.drop_held" => {
+            s.drop_held(v.x(1))
+            ok()
+        }
+        "s.subscription_json" => s.subscription_json(v.x(1)) ?? std.json.Value.Null,
+        "s.endpoints" => js.list(s.endpoints()),
+        "s.fail" => {
+            s.fail(v.x(1), v.x(2), v.n(3) == 1)
+            ok()
+        }
+        "s.refuse" => {
+            s.refuse(v.x(1), v.x(2), (if v.at(3).as_i64() is .Some(n) { Option.Some(n.to_u16()) } else { Option<u16>.None }))
+            ok()
+        }
+        "s.subscription" => match s.subscription(v.x(1)) {
+            .Some(u) => js.list([
+                js.text(u.id),
+                js.text(u.customer),
+                js.text(u.status),
+                js.list(seq.map(u.items, { it => js.list([js.text(it.0), js.text(it.1), js.of(it.2)]) })),
+                js.of(u.metadata),
+                js.of(u.trial_end),
+                js.of(u.period_end),
+                js.of(u.cancel_at_period_end),
+            ]),
+            .None => std.json.Value.Null,
+        }
+        "s.requests" => js.list(seq.map(s.requests(), { r => js.list([js.text(r.method), js.text(r.path), js.of(r.form)]) })),
+        "s.deliver_raw" => match (try s.deliver_raw(std.bytes.of_str(v.x(1)), v.at(2).as_str())) {
+            .Ok(status) => js.text("$status"),
+            .Err(e) => js.text("$e"),
+        }
+        "s.delay" => {
+            s.delay(v.x(1), v.x(2), if v.at(3).as_i64() is .Some(ms) { Option.Some(ms.to_u64() * 1_000_000) } else { Option<u64>.None })
+            ok()
+        }
+        _ => return .None,
+    })
+}
+
+fn workos(v: Said, w: fragment.fakes.workos.WorkOs) -> Option<std.json.Value> needs { task.All } {
+    .Some(match v.x(0) {
+        "w.omit_next_id_token" => {
+            w.omit_next_id_token()
+            ok()
+        }
+        "w.refresh_tokens_of" => js.of(w.refresh_tokens_of(v.x(1))),
+        "w.defer_next_import" => {
+            w.defer_next_import()
+            ok()
+        }
+        "w.land_deferred_import" => js.of(w.land_deferred_import()),
+        "w.fail_next_revoke" => {
+            w.fail_next_revoke()
+            ok()
+        }
+        "w.deleted" => js.list(seq.map(w.deleted(), { p => js.list([js.text(p.0), js.text(p.1)]) })),
+        "w.fail_next_delete" => {
+            w.fail_next_delete()
+            ok()
+        }
+        "w.fail_list_after" => {
+            w.fail_list_after(v.n(1).to_u64())
+            ok()
+        }
+        "w.authorize_account" => {
+            w.authorize_account(v.x(1), v.x(2), v.x(3), v.n(4) == 1)
+            ok()
+        }
+        "w.connection_counts" => {
+            let (x, y, z) = w.connection_counts()
+            js.list([js.of(x), js.of(y), js.of(z)])
+        }
+        "w.imported_accounts" => js.list(seq.map(w.imported_accounts(), { p => js.list([js.text(p.0), js.text(p.1), js.text(p.2)]) })),
+        "w.fail_next_import" => {
+            w.fail_next_import()
+            ok()
+        }
+        "w.import_attempts" => js.of(w.import_attempts()),
+        "w.set_verified" => {
+            w.set_verified(v.x(1), v.n(2) == 1)
+            ok()
+        }
+        "w.label" => {
+            w.label(v.x(1), v.x(2), v.x(3))
+            ok()
+        }
+        "w.scopes" => js.of(w.scopes(v.x(1), v.x(2))),
+        "w.states_read" => js.of(w.states_read()),
+        "w.tokens" => js.of(w.tokens(v.x(1))),
+        "w.hold" => js.text(w.hold(v.x(1), v.n(2))),
+        "w.held" => js.of(w.held()),
+        "w.pause" => {
+            w.pause(gate(v.x(1)))
+            ok()
+        }
+        "w.paused" => js.of(w.paused(gate(v.x(1)))),
+        "w.resume" => {
+            w.resume(gate(v.x(1)))
+            ok()
+        }
+        _ => return .None,
+    })
+}
+
+fn workers_ai(v: Said, a: fragment.fakes.workers_ai.WorkersAi) -> Option<std.json.Value> needs { task.All } {
+    .Some(match v.x(0) {
+        "a.clear_script" => {
+            a.clear_script()
+            ok()
+        }
+        "a.redirect_next" => {
+            a.redirect_next(v.x(1))
+            ok()
+        }
+        "a.pass_next" => {
+            a.pass_next(v.n(1).to_u64())
+            ok()
+        }
+        "a.accept_key_for" => {
+            a.accept_key_for(v.x(1), v.x(2))
+            ok()
+        }
+        "a.tools" => {
+            a.reply_next([.Tools([(v.x(1), v.at(2))])])
+            ok()
+        }
+        "a.narrated" => {
+            a.reply_next([.Narrated(v.x(3), [(v.x(1), v.at(2)), ("second", js.obj([]))])])
+            ok()
+        }
+        "a.set_usage" => {
+            a.set_usage([fragment.fakes.workers_ai.Used { prompt: v.n(1).to_u64(), cached: v.n(2).to_u64(), completion: v.n(3).to_u64() }])
+            ok()
+        }
+        "a.delay_next" => {
+            a.delay_next([v.n(1).to_u64()])
+            ok()
+        }
+        "a.image_size" => {
+            let (x, y) = fragment.fakes.workers_ai.image_size(v.x(1))
+            js.list([js.of(x), js.of(y)])
+        }
+        "a.icon_subject" => js.of(fragment.fakes.workers_ai.icon_subject(v.at(1))),
+        "a.embedding" => js.of(fragment.fakes.workers_ai.embedding(v.x(1), v.n(2).to_u64())),
+        _ => return .None,
+    })
+}
+
+fn oidc(v: Said, d: fragment.fakes.oidc.Oidc) -> Option<std.json.Value> needs { task.All } {
+    .Some(match v.x(0) {
+        "d.set_verified" => {
+            d.set_verified(v.x(1), v.n(2) == 1)
+            ok()
+        }
+        "d.like_tsidp" => {
+            d.like_tsidp(v.n(1) == 1)
+            ok()
+        }
+        "d.rotate_keys" => {
+            d.rotate_keys()
+            ok()
+        }
+        "d.jwks_fetches" => js.of(d.jwks_fetches()),
+        "d.token_auth" => js.of(d.token_auth()),
+        "d.prompts" => js.of(d.prompts()),
+        "d.spoil_next" => {
+            d.spoil_next(spoil(v.x(1)))
+            ok()
+        }
+        "d.sign_with" => {
+            d.sign_with(if v.x(1) == "es" { fragment.fakes.oidc.Alg.Es256 } else { .Rs256 })
+            ok()
+        }
+        _ => return .None,
+    })
+}
+
+fn telegram(v: Said, t: fragment.fakes.telegram.Telegram) -> Option<std.json.Value> needs { task.All } {
+    .Some(match v.x(0) {
+        "t.as_before" => {
+            t.as_before(v.at(1))
+            ok()
+        }
+        "t.file_asks" => js.of(t.file_asks(v.x(1))),
+        "t.downloads" => js.of(t.downloads(v.x(1))),
+        _ => return .None,
+    })
+}
+
+fn openrouter(v: Said, o: fragment.fakes.openrouter.OpenRouter) -> Option<std.json.Value> needs { task.All } {
+    .Some(match v.x(0) {
+        "o.decline_next" => {
+            o.decline_next()
+            ok()
+        }
+        "o.authorizations" => js.list(seq.map(o.authorizations(), { m =>
+            let all: sorted.Map<str, str> = sorted.Map.new()
+            for k in m.keys() {
+                let _ = all.insert(k.clone(), m.get(k) ?? "")
+            }
+            js.of(all)
+        })),
+        "o.exchanges" => js.list(seq.map(o.exchanges(), { e => js.list([e.0.clone(), js.of(e.1)]) })),
+        _ => return .None,
+    })
+}
+
+fn observability(v: Said, b: fragment.fakes.observability.Observability) -> Option<std.json.Value> needs { task.All } {
+    .Some(match v.x(0) {
+        "b.fail_next_events" => {
+            b.fail_next_events(v.n(1).to_u16(), v.x(2))
+            ok()
+        }
+        _ => return .None,
+    })
+}

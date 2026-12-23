@@ -1,0 +1,37 @@
+namespace fragment.simplex_door.files
+
+/// Goal: what the core opens on 443 by name goes through its door, the
+/// rest straight out; and no more than `RELAYS_MAX` at once. Method: a
+/// relay over a door that is nowhere (its opens fail after their place
+/// is taken), and its places taken by hand.
+test "only 443 by name is relayed and at most four at once" {
+    provide { bridge.Host } {
+        let relay = Relay.new(base.sure((try fragment.simplex_door.door.Door.new("http://127.0.0.1:9", 1)), "a door"))
+        assert relay.carried("XFTP3.simplex.im", 443) == .Some("xftp3.simplex.im")
+        assert relay.carried("smp4.simplex.im", 5223) == .None // SMP goes straight out
+        for _ in 0..RELAYS_MAX {
+            assert relay.open.try_acquire()
+        }
+        let refused = refusal(relay, "xftp3.simplex.im")
+        assert refused.contains("open already")
+        for _ in 0..RELAYS_MAX {
+            relay.done()
+        }
+        let unreachable = refusal(relay, "xftp3.simplex.im")
+        assert !unreachable.contains("open already") // a place freed is taken again
+        let _ = refusal(relay, "bad host") // a name of letters, digits, dots and dashes alone
+        assert relay.open.available() == RELAYS_MAX // and each place is free again
+        relay.free()
+    }
+}
+
+/// Why it opened no relay to `host`.
+priv fn refusal(relay: Relay, host: str) -> str needs { bridge.All } {
+    match move (try relay.opened(host, 443)) {
+        .Ok(ws) => {
+            ws.free()
+            base.broken("a relay to nowhere opened")
+        }
+        .Err(e) => "$e",
+    }
+}

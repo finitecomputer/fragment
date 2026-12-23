@@ -1,0 +1,170 @@
+/// Adapted from Blood's own `tls` package (pkg/tls/p256.blood, ecdsa.blood and
+/// mont.blood at 0.0.19), MIT, Copyright (c) 2026 Anomaly: the notice is in
+/// LICENSE-blood.txt beside this file. UNAUDITED: see package.blood.
+///
+/// ECDSA verification, on public inputs alone and in a time that depends on them: Shamir's trick
+/// with 6-bit wNAF on `G` (`P256_GEN_ODD`, 16 precomputed odd affine points, 1,024 bytes) and
+/// 5-bit wNAF on `Q` (8 odd points). Never call anything here with a secret.
+namespace fragment.crypto
+
+/// Variable-time width-`w` NAF (`w in {5, 6}`) of a 256-bit public scalar. Returns length `<= 257`.
+priv fn p256_wnaf(k_in: [u64; 4], w: u64, mut out: [i8; 257]) -> u64 {
+    let k0 = k_in[0]; let k1 = k_in[1]; let k2 = k_in[2]; let k3 = k_in[3]; let k4: u64 = 0
+    let mask: u64 = (1u64 << w) - 1u64
+    let half: u64 = 1u64 << (w - 1)
+    let modu: u64 = 1u64 << w
+    let i: u64 = 0
+    while (k0 | k1 | k2 | k3 | k4) != 0u64 {
+        if (k0 & 1u64) != 0u64 {
+            let d: u64 = k0 & mask
+            if d >= half {
+                let add: u64 = modu - d
+                let (n0, c) = mont_adc2(k0, add, 0u64)
+                let (n1, c) = mont_adc2(k1, 0u64, c)
+                let (n2, c) = mont_adc2(k2, 0u64, c)
+                let (n3, c) = mont_adc2(k3, 0u64, c)
+                k0 = n0; k1 = n1; k2 = n2; k3 = n3; k4 = k4.wrapping_add(c)
+                out[i] = (0i64 - add.to_i64()).to_i8()
+            } else {
+                k0 = k0.wrapping_sub(d)
+                out[i] = d.to_i8()
+            }
+        } else {
+            out[i] = 0i8
+        }
+        k0 = (k0 >> 1) | (k1 << 63); k1 = (k1 >> 1) | (k2 << 63)
+        k2 = (k2 >> 1) | (k3 << 63); k3 = (k3 >> 1) | (k4 << 63); k4 = k4 >> 1
+        i += 1
+    }
+    i
+}
+
+/// Variable-time binary extended GCD returning `s^-1 * 2^256 mod n` for public `1 <= s < n`.
+/// Do not call with secret scalars (used only by [[p256_verify]]).
+@overflow(wrap)
+priv fn p256_n_inv_vt(s: [u64; 4]) -> [u64; 4] {
+    let u0 = s[0]; let u1 = s[1]; let u2 = s[2]; let u3 = s[3]
+    let ge_n: bool = if u3 != P256_N3 { u3 > P256_N3 } else if u2 != P256_N2 { u2 > P256_N2 } else if u1 != P256_N1 { u1 > P256_N1 } else { u0 >= P256_N0 }
+    if (u0 | u1 | u2 | u3) == 0u64 || ge_n { return [0u64; 4] }
+    let v0 = P256_N0; let v1 = P256_N1; let v2 = P256_N2; let v3 = P256_N3
+    let x0 = P256_N_ONE[0]; let x1 = P256_N_ONE[1]; let x2 = P256_N_ONE[2]; let x3 = P256_N_ONE[3]
+    let y0: u64 = 0u64; let y1: u64 = 0u64; let y2: u64 = 0u64; let y3: u64 = 0u64
+    while ((u0 ^ 1u64) | u1 | u2 | u3) != 0u64 && ((v0 ^ 1u64) | v1 | v2 | v3) != 0u64 {
+        while (u0 & 1u64) == 0u64 {
+            u0 = (u0 >> 1) | (u1 << 63); u1 = (u1 >> 1) | (u2 << 63); u2 = (u2 >> 1) | (u3 << 63); u3 = u3 >> 1
+            let xc: u64 = if (x0 & 1u64) != 0u64 {
+                let (a0, c) = mont_adc2(x0, P256_N0, 0u64)
+                let (a1, c) = mont_adc2(x1, P256_N1, c)
+                let (a2, c) = mont_adc2(x2, P256_N2, c)
+                let (a3, c) = mont_adc2(x3, P256_N3, c)
+                x0 = a0; x1 = a1; x2 = a2; x3 = a3; c
+            } else { 0u64 }
+            x0 = (x0 >> 1) | (x1 << 63); x1 = (x1 >> 1) | (x2 << 63); x2 = (x2 >> 1) | (x3 << 63); x3 = (x3 >> 1) | (xc << 63)
+        }
+        while (v0 & 1u64) == 0u64 {
+            v0 = (v0 >> 1) | (v1 << 63); v1 = (v1 >> 1) | (v2 << 63); v2 = (v2 >> 1) | (v3 << 63); v3 = v3 >> 1
+            let yc: u64 = if (y0 & 1u64) != 0u64 {
+                let (a0, c) = mont_adc2(y0, P256_N0, 0u64)
+                let (a1, c) = mont_adc2(y1, P256_N1, c)
+                let (a2, c) = mont_adc2(y2, P256_N2, c)
+                let (a3, c) = mont_adc2(y3, P256_N3, c)
+                y0 = a0; y1 = a1; y2 = a2; y3 = a3; c
+            } else { 0u64 }
+            y0 = (y0 >> 1) | (y1 << 63); y1 = (y1 >> 1) | (y2 << 63); y2 = (y2 >> 1) | (y3 << 63); y3 = (y3 >> 1) | (yc << 63)
+        }
+        let ge: bool = if u3 != v3 { u3 > v3 } else if u2 != v2 { u2 > v2 } else if u1 != v1 { u1 > v1 } else { u0 >= v0 }
+        if ge {
+            let (d0, b) = mont_sbb2(u0, v0, 0u64); let (d1, b) = mont_sbb2(u1, v1, b)
+            let (d2, b) = mont_sbb2(u2, v2, b); let (d3, _) = mont_sbb2(u3, v3, b)
+            u0 = d0; u1 = d1; u2 = d2; u3 = d3
+            let (r0, bw) = mont_sbb2(x0, y0, 0u64); let (r1, bw) = mont_sbb2(x1, y1, bw)
+            let (r2, bw) = mont_sbb2(x2, y2, bw); let (r3, bw) = mont_sbb2(x3, y3, bw)
+            if bw != 0u64 {
+                let (r0, c) = mont_adc2(r0, P256_N0, 0u64); let (r1, c) = mont_adc2(r1, P256_N1, c)
+                let (r2, c) = mont_adc2(r2, P256_N2, c); let (r3, _) = mont_adc2(r3, P256_N3, c)
+                x0 = r0; x1 = r1; x2 = r2; x3 = r3
+            } else {
+                x0 = r0; x1 = r1; x2 = r2; x3 = r3
+            }
+        } else {
+            let (d0, b) = mont_sbb2(v0, u0, 0u64); let (d1, b) = mont_sbb2(v1, u1, b)
+            let (d2, b) = mont_sbb2(v2, u2, b); let (d3, _) = mont_sbb2(v3, u3, b)
+            v0 = d0; v1 = d1; v2 = d2; v3 = d3
+            let (r0, bw) = mont_sbb2(y0, x0, 0u64); let (r1, bw) = mont_sbb2(y1, x1, bw)
+            let (r2, bw) = mont_sbb2(y2, x2, bw); let (r3, bw) = mont_sbb2(y3, x3, bw)
+            if bw != 0u64 {
+                let (r0, c) = mont_adc2(r0, P256_N0, 0u64); let (r1, c) = mont_adc2(r1, P256_N1, c)
+                let (r2, c) = mont_adc2(r2, P256_N2, c); let (r3, _) = mont_adc2(r3, P256_N3, c)
+                y0 = r0; y1 = r1; y2 = r2; y3 = r3
+            } else {
+                y0 = r0; y1 = r1; y2 = r2; y3 = r3
+            }
+        }
+    }
+    if ((u0 ^ 1u64) | u1 | u2 | u3) == 0u64 { [x0, x1, x2, x3] } else { [y0, y1, y2, y3] }
+}
+
+/// Variable-time ECDSA P-256 verification on validated public inputs: `e < n`, `1 <= r, s < n`,
+/// and `q` a nonzero on-curve point in Montgomery form.
+/// Uses Shamir's trick with 6-bit wNAF on `G` and 5-bit wNAF on `Q`, checking
+/// `X == r * Z^2 (mod p)` (plus `r + n` when `< p`) projectively without a final field inversion.
+priv fn p256_verify(e: [u64; 4], r: [u64; 4], s: [u64; 4], q: P256Aff) -> bool {
+    let w: [u64; 4] = p256_n_inv_vt(s)
+    let u1 = p256_n_mul(e, w)
+    let u2 = p256_n_mul(r, w)
+
+    let naf1: [i8; 257] = [0i8; 257]
+    let naf2: [i8; 257] = [0i8; 257]
+    let n1 = p256_wnaf(u1, 6, mut naf1)
+    let n2 = p256_wnaf(u2, 5, mut naf2)
+    let top: u64 = if n1 > n2 { n1 } else { n2 }
+    if top == 0u64 { return false }
+
+    let qx: [[u64; 4]; 8] = [[0; 4]; 8]
+    let qy: [[u64; 4]; 8] = [[0; 4]; 8]
+    let qz: [[u64; 4]; 8] = [P256_ONE; 8]
+    let qz2: [[u64; 4]; 8] = [P256_ONE; 8]
+    let qz3: [[u64; 4]; 8] = [P256_ONE; 8]
+    let q1 = P256Pt { x: q.x, y: q.y, z: P256_ONE }
+    let q2 = p256_pt_inf(); let tmp = p256_pt_inf()
+    p256_pt_dbl(q1, mut q2)
+    let q2z2 = p256_fe_sq(q2.z); let q2z3 = p256_fe_mul(q2.z, q2z2)
+    for i: u64 in 0..8 {
+        qx[i] = q1.x; qy[i] = q1.y; qz[i] = q1.z
+        if i > 0 { let z2 = p256_fe_sq(q1.z); qz2[i] = z2; qz3[i] = p256_fe_mul(q1.z, z2) }
+        if i < 7 { p256_pt_add_z23_vt(q1, q2, q2z2, q2z3, mut tmp); p256_pt_copy_into(tmp, mut q1) }
+    }
+
+    let acc = p256_pt_inf()
+    let pt = p256_pt_inf()
+    for step: u64 in 0..top {
+        let i: u64 = top - 1 - step
+        if step > 0 { p256_pt_dbl(acc, mut tmp); p256_pt_copy_into(tmp, mut acc) }
+        let d1: i64 = naf1[i].to_i64()
+        if d1 != 0 {
+            let g = P256_GEN_ODD[(if d1 > 0 { d1 } else { 0i64 - d1 }).to_u64() >> 1]
+            let ga = if d1 > 0 { g } else { P256Aff { x: g.x, y: p256_fe_neg(g.y) } }
+            p256_pt_madd_vt(acc, ga, mut tmp); p256_pt_copy_into(tmp, mut acc)
+        }
+        let d2: i64 = naf2[i].to_i64()
+        if d2 != 0 {
+            let idx: u64 = (if d2 > 0 { d2 } else { 0i64 - d2 }).to_u64() >> 1
+            pt.x = qx[idx]; pt.y = if d2 > 0 { qy[idx] } else { p256_fe_neg(qy[idx]) }; pt.z = qz[idx]
+            p256_pt_add_z23_vt(acc, pt, qz2[idx], qz3[idx], mut tmp); p256_pt_copy_into(tmp, mut acc)
+        }
+    }
+    if (acc.z[0] | acc.z[1] | acc.z[2] | acc.z[3]) == 0u64 { return false }
+
+    // Compare `X / Z^2 == r (mod p)` via `X_raw == r * Z_raw^2 (mod p)`: `zz = Z_raw^2 * R`.
+    let zz = p256_fe_sq(acc.z)
+    let x_raw = p256_fe_mul_one(acc.x)
+    if p256_fe_eq4(x_raw, p256_fe_mul(r, zz)) { return true }
+    let (a0, c) = mont_adc2(r[0], P256_N0, 0u64); let (a1, c) = mont_adc2(r[1], P256_N1, c)
+    let (a2, c) = mont_adc2(r[2], P256_N2, c); let (a3, c) = mont_adc2(r[3], P256_N3, c)
+    if c == 0u64 {
+        let (_, b) = mont_sbb2(a0, P256_P0, 0u64); let (_, b) = mont_sbb2(a1, P256_P1, b)
+        let (_, b) = mont_sbb2(a2, P256_P2, b); let (_, b) = mont_sbb2(a3, P256_P3, b)
+        if b == 1u64 { return p256_fe_eq4(x_raw, p256_fe_mul([a0, a1, a2, a3], zz)) }
+    }
+    false
+}

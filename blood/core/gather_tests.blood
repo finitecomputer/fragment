@@ -1,0 +1,26 @@
+namespace fragment.core.gather
+
+/// Goal: what `gathered()` makes is what `collect()` makes. Method:
+/// pairs with a repeated key (the last value kept), out of order, into
+/// a map, a JSON object and a set.
+test "gathered is collected" {
+    let made = gathered<str, i32>(pairs())
+    assert made == sorted.Map.of(pairs())
+    assert made.get("b") == .Some(3) // the last value of a repeated key
+    let object = gathered<str, std.json.Value>(pairs().map({ pair => (pair.0.clone(), shape.of(pair.1)) }))
+    assert shape.of(object) == js.obj(pairs().map({ pair => (pair.0.clone(), shape.of(pair.1)) }))
+    let set = gathered_set<str>(pairs().map({ pair => pair.0.clone() }))
+    assert set.list() == ["a", "b", "c"]
+    let first = try_gathered<str, i32, base.Oops>(tried())
+    assert (first is .Err(e) && e.says == "c is zero") // the first error
+    let three = try_gathered<str, i32, base.Oops>(seq.first_of(tried(), 3))
+    assert (three is .Ok(m) && m == sorted.Map.of(seq.first_of(pairs(), 3))) // or the whole collection
+}
+
+priv fn pairs() -> Vec<(str, i32)> {
+    [("b", 2), ("a", 1), ("b", 3), ("c", 0)]
+}
+
+priv fn tried() -> Vec<Result<(str, i32), base.Oops>> {
+    pairs().map({ pair => if pair.1 == 0 { .Err(base.oops("${pair.0} is zero")) } else { .Ok((pair.0.clone(), pair.1)) } })
+}

@@ -1,0 +1,178 @@
+/// An awake computer through its engine's restart, on a self-hosted box
+/// (the `box-engine-cut` section). A box's celld holds each running
+/// computer's `wait` on its container engine: on a box with more Macs, the
+/// placer's socket (sandcastle's docs/placer.md). The placer's restart cuts
+/// those connections, and its socket is refused for the seconds it takes to
+/// come back, while the computers' VMs run on.
+///
+/// Goal: a computer awake, its container ready (its start answered, its
+/// wait held), as its engine's socket is cut (the command
+/// `FRAGMENT_E2E_ENGINE_CUT` names, which returns once the socket serves
+/// again: the placer's restart, or a proxy's cut standing in for one) runs
+/// on: the same container, started at the same time, the same start of
+/// its computer, awake and never told it won't wake, its wait held again
+/// (celld's `container_wait_broke`, then `container_wait_resumed`, each of
+/// its own object) and held still. A cut that found no wait on the wire
+/// (its start answered, its intercepts still being sent) is made again. It
+/// then sleeps and wakes on a new start. Before, celld read the cut as its run's end, its
+/// object started it again, and the engine refused (409, already running).
+/// The section skips with no command: only a node on celld, in front of an
+/// engine that command restarts, has the seam.
+namespace fragment.e2e.lanes.box_engine_cut
+
+priv const SECTION: str = "box-engine-cut"
+
+/// The command that cuts the node's engine socket and returns once it
+/// serves again, run by `sh -c`.
+priv const CUT: str = "FRAGMENT_E2E_ENGINE_CUT"
+
+/// A stub's start, a sleep's save and stop: each well within this.
+priv const WAKE: u64 = os.secs(120)
+/// How long after a cut its wait may take to be held again: the engine is
+/// asked each second whether its container still runs.
+priv const RESUMED: u64 = os.secs(60)
+/// How long after that the computer is watched for a start that should not
+/// come: a run read as ended is started again within seconds.
+priv const SETTLED: u64 = os.secs(15)
+/// How long its wait is then watched for breaking again (held again each
+/// second if it did), and its view asked for.
+priv const STILL: u64 = os.secs(5)
+/// How long after a cut the node may take to say its wait broke, or the
+/// computer to show its run ended.
+priv const BROKE: u64 = os.secs(10)
+/// Cuts at most: one that found no wait on the wire (its start answered
+/// but its intercepts still being sent) is made again.
+priv const CUTS_MAX: u64 = 3
+
+priv const CHECKS: [str; 2] = [
+    "an awake computer's engine socket cut (the placer restarted) and back: the same container runs, started when it was, its wait held again and still, its computer awake on the same start, never told it won't wake",
+    "it then sleeps, and wakes again on a new start",
+]
+
+/// How many of the node's log lines say `event` of object `scope`.
+priv fn events(s: fragment.e2e.Suite, scope: str, event: str) -> u64 needs { e2e.All } {
+    fragment.e2e.lanes.vault.logs(s).lines().filter({ l => l.contains(event) && l.contains(scope) }).len()
+}
+
+/// The objects the node's logs name, each a scope (`Computer:` and its 64
+/// hex digits), and its container's name there.
+priv fn named_scopes(s: fragment.e2e.Suite) -> Vec<(str, str)> needs { e2e.All } {
+    let logs = fragment.e2e.lanes.vault.logs(s)
+    // each place `Computer:` stands
+    let named: Vec<u64> = []
+    let from = 0u64
+    while (try logs[from..].find("Computer:")).ok() is .Some(i) {
+        named.push(from + i)
+        from = from + i + "Computer:".len()
+    }
+    let scopes: Vec<str> = seq.filter_map(named, { at => e2e.reach_text(logs, at, .Some(at + "Computer:".len() + 64)) })
+        .filter({ scope => std.bytes.of_str(scope["Computer:".len()..]).all({ b => std.text.is_ascii_hexdigit(b) }) })
+        .map({ x => "$x" })
+    scopes.sort()
+    scopes.dedup()
+    seq.filter_map(scopes, { scope => .Some(((try s.engine_container_name(scope)).ok()?, scope.clone())) })
+}
+
+priv fn box_engine_cut_view(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, id: str) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/computers/$id", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+priv fn box_engine_cut_count(mine: Vec<str>, s: fragment.e2e.Suite, event: str) -> Vec<u64> needs { e2e.All } {
+    [events(s, scope, event) for scope in mine]
+}
+
+priv fn box_engine_cut_grew(now: [u64], then: [u64]) -> bool {
+    seq.zip(now, then).all({ pair => let (n, t) = pair; n > t })
+}
+
+pub fn box_engine_cut(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section(SECTION, [fragment.e2e.needs.Need.Computers]) {
+        return
+    }
+    let .Some(cut) = os.env(CUT).filter({ c => !base.trim(c).is_empty() }) else {
+        for check in CHECKS {
+            s.skip(check, "${CUT} names no command that cuts the node's engine socket")
+        }
+        return
+    }
+    let owner = api.person()?
+    let made = api.signed(owner, "POST", "/api/computers", .Some(js.obj([])))?
+    let id = "${(js.at(made.body, "computer").as_str() ?? "")}"
+    if !(made.status == 200) { fail base.oops("a computer: $made") }
+    let earlier: Vec<std.json.Value> = s.engine_containers()?.map({ c => js.at(c, "name").clone() })
+    let _ = (try api.patient(WAKE).signed(owner, "POST", "/api/computers/$id/wake", .Some(js.obj([]))))
+    // its container: the one its wake started (and any other started
+    // meanwhile), each ready as its engine says (`running`: its start's
+    // `?wait=ready` answered), so the cut finds a wait, not a start
+    let before = std.json.Value.Null
+    let ours: Vec<std.json.Value> = []
+    let ready = s.eventually(WAKE, { =>
+        before = box_engine_cut_view(api, owner, id)
+        ours = (s.engine_containers() ?? std.Default.default()).filter({ c => !earlier.contains(js.at(c, "name")) })
+        js.at(before, "phase") == js.text("awake") && !ours.is_empty() && ours.all({ c => js.at(c, "state") == js.text("running") })
+    })
+    if !(ready) { fail base.oops("its computer awake and its container ready before the cut: ${std.json.encode(before)} ${e2e.debug(ours)}") }
+    let life = js.at(before, "generation").clone()
+    // each of those containers' object, by its name: whose waits the node
+    // logs (`container_wait_broke`, `container_wait_resumed`)
+    let named = named_scopes(s)
+    let mine: Vec<str> = seq.filter_map(ours, { c => named.find({ pair => let (name, _) = pair; js.at(c, "name") == js.of(name) }).map({ move pair => let (_, scope) = pair; scope.clone() }) })
+    if !(mine.len() == ours.len()) { fail base.oops("each container's object in the node's logs: ${e2e.debug(ours)} ${e2e.debug(mine)}") }
+    let (broke_before, held) = (box_engine_cut_count(mine, s, "container_wait_broke"), box_engine_cut_count(mine, s, "container_wait_resumed"))
+
+    // cut, and again while no wait was on the wire to cut: nothing broke,
+    // and the computer runs on the same start (an old celld ends its run)
+    let cuts: u64 = 0
+    loop {
+        cuts += 1
+        let ran = proc.Command.new("sh").arg("-c").arg(cut).status() catch { e => fail base.oops("$e") }
+        if !(ran.success()) { fail base.oops("$CUT ($cut): $ran") }
+        let felt = s.eventually(BROKE, { =>
+            let v = box_engine_cut_view(api, owner, id)
+            box_engine_cut_grew(box_engine_cut_count(mine, s, "container_wait_broke"), broke_before) || (js.at(v, "phase").is_str() && (js.at(v, "generation") != js.of(life) || js.at(v, "phase") != js.text("awake")))
+        })
+        if felt || cuts == CUTS_MAX {
+            break
+        }
+    }
+    s.eventually(RESUMED, { => box_engine_cut_grew(box_engine_cut_count(mine, s, "container_wait_resumed"), held) })
+    // watched on: a run read as ended is started again within seconds, and
+    // a wait that keeps breaking is held again each second
+    e2e.sleep(SETTLED)
+    let settled = box_engine_cut_count(mine, s, "container_wait_resumed")
+    e2e.sleep(STILL)
+    let resumed = box_engine_cut_count(mine, s, "container_wait_resumed")
+    let after = std.json.Value.Null
+    s.eventually(STILL, { =>
+        after = box_engine_cut_view(api, owner, id)
+        js.at(after, "phase").is_str()
+    })
+    let now = (s.engine_containers() ?? std.Default.default())
+    let same = ours.all({ c => now.any({ n => js.at(n, "name") == js.at(c, "name") && js.at(n, "state") == js.text("running") && js.at(n, "startedAtMs").is_number() && js.at(n, "startedAtMs") == js.at(c, "startedAtMs") }) })
+    s.ok(
+        CHECKS[0],
+        same && box_engine_cut_grew(box_engine_cut_count(mine, s, "container_wait_broke"), broke_before) && box_engine_cut_grew(resumed, held) && resumed == settled && js.at(after, "phase") == js.text("awake") && js.at(after, "generation") == js.of(life) && fragment.e2e.lanes.computers.notice(after, "wont_wake").is_null(),
+        js.obj([
+            ("before", js.of(before)),
+            ("after", js.of(after)),
+            ("containers", js.obj([("before", js.of(ours)), ("after", js.of(now))])),
+            ("cuts", js.of(cuts)),
+            ("broke", js.obj([("before", js.of(broke_before)), ("after", js.of(box_engine_cut_count(mine, s, "container_wait_broke")))])),
+            ("resumed", js.obj([("before", js.of(held)), ("settled", js.of(settled)), ("after", js.of(resumed))])),
+        ]),
+    )
+
+    let (slept, last) = fragment.e2e.lanes.computers.put_to_sleep(s, api, owner, id)
+    let woke = api.patient(WAKE).signed(owner, "POST", "/api/computers/$id/wake", .Some(js.obj([])))?
+    let again = std.json.Value.Null
+    let up = s.eventually(WAKE, { =>
+        again = box_engine_cut_view(api, owner, id)
+        js.at(again, "phase") == js.text("awake") || js.at(again, "phase") == js.text("wont_wake")
+    })
+    s.ok(
+        CHECKS[1],
+        slept && woke.status == 200 && up && js.at(again, "phase") == js.text("awake") && (e2e.both(js.at(again, "generation").as_u64(), life.as_u64()) is .Some((now, then)) && now > then) && fragment.e2e.lanes.computers.phase(api, owner, id) == "awake",
+        js.obj([("slept", js.of(last)), ("woke", js.of(woke.body)), ("view", js.of(again))]),
+    )
+
+}

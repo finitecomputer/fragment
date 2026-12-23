@@ -1,0 +1,289 @@
+/// What serde_json says of a text that is no JSON, and where: the words of
+/// its 1.0.157 (`error.rs`), read by the steps of its own reader (`de.rs`,
+/// `read.rs`), so a person who mistypes `--body` is told what the Rust told
+/// them: "expected value at line 1 column 1".
+namespace js.fault
+
+/// How many lists and objects may stand in each other (serde_json's
+/// `remaining_depth`): the last is refused.
+priv const DEPTH_MAX: u64 = 128
+
+/// Why the reader stopped, and at which byte.
+priv struct Stop {
+    priv says: str,
+    priv at: u64,
+}
+
+/// serde_json's words for why these bytes are no JSON value; `None` when
+/// they are one.
+pub fn why(b: [u8]) -> Option<str> {
+    let stop = (try whole(b)).err()?
+    let line = 1u64
+    let from = 0u64
+    for i in 0..stop.at {
+        if b[i] == '\n' {
+            line += 1
+            from = i + 1
+        }
+    }
+    .Some("${stop.says} at line $line column ${stop.at - from}")
+}
+
+/// `Deserializer::error`: at the bytes taken so far.
+priv fn at_last(says: str, at: u64) -> Stop {
+    Stop { says: says.clone(), at }
+}
+
+/// `Deserializer::peek_error`: at the byte looked at, not yet taken.
+priv fn at_next(says: str, b: [u8], at: u64) -> Stop {
+    Stop { says: says.clone(), at: if at < b.len() { at + 1 } else { b.len() } }
+}
+
+priv fn whole(b: [u8]) fails { Stop } {
+    let at = 0u64
+    value(b, mut at, DEPTH_MAX)?
+    if ahead(b, mut at).is_some() {
+        fail at_next("trailing characters", b, at)
+    }
+}
+
+/// The next byte that is no blank, not taken.
+priv fn ahead(b: [u8], mut at: u64) -> Option<u8> {
+    while at < b.len() && (b[at] == ' ' || b[at] == '\n' || b[at] == '\t' || b[at] == '\r') {
+        at += 1
+    }
+    if at < b.len() { .Some(b[at]) } else { .None }
+}
+
+priv fn digit(b: [u8], at: u64) -> bool {
+    at < b.len() && std.text.is_ascii_digit(b[at])
+}
+
+priv fn value(b: [u8], mut at: u64, left: u64) fails { Stop } {
+    let c = ahead(b, mut at) ?? fail at_next("EOF while parsing a value", b, at)
+    match c {
+        'n' => word_of(b, mut at, "null")?,
+        't' => word_of(b, mut at, "true")?,
+        'f' => word_of(b, mut at, "false")?,
+        '"' => {
+            at += 1
+            string(b, mut at)?
+        }
+        '[' | '{' => {
+            if left == 1 {
+                fail at_next("recursion limit exceeded", b, at)
+            }
+            at += 1
+            if c == '[' { list(b, mut at, left - 1)? } else { object(b, mut at, left - 1)? }
+        }
+        _ => {
+            if c != '-' && !std.text.is_ascii_digit(c) {
+                fail at_next("expected value", b, at)
+            }
+            number(b, mut at)?
+        }
+    }
+}
+
+priv fn word_of(b: [u8], mut at: u64, word: str) fails { Stop } {
+    at += 1
+    let left = std.bytes.of_str(word)
+    for i in 1..left.len() {
+        if at == b.len() {
+            fail at_last("EOF while parsing a value", at)
+        }
+        at += 1
+        if b[at - 1] != left[i] {
+            fail at_last("expected ident", at)
+        }
+    }
+}
+
+/// The digit a number must have here, taken.
+priv fn a_digit(b: [u8], mut at: u64) fails { Stop } {
+    if at == b.len() {
+        fail at_last("EOF while parsing a value", at)
+    }
+    at += 1
+    if !digit(b, at - 1) {
+        fail at_last("invalid number", at)
+    }
+}
+
+priv fn number(b: [u8], mut at: u64) fails { Stop } {
+    let from = at
+    if b[at] == '-' {
+        at += 1
+    }
+    a_digit(b, mut at)?
+    if b[at - 1] == '0' && digit(b, at) {
+        fail at_next("invalid number", b, at) // one leading 0 at most
+    }
+    while digit(b, at) { at += 1 }
+    if at < b.len() && b[at] == '.' {
+        at += 1
+        if at == b.len() {
+            fail at_next("EOF while parsing a value", b, at)
+        }
+        if !digit(b, at) {
+            fail at_next("invalid number", b, at)
+        }
+        while digit(b, at) { at += 1 }
+    }
+    if at < b.len() && (b[at] == 'e' || b[at] == 'E') {
+        at += 1
+        if at < b.len() && (b[at] == '+' || b[at] == '-') {
+            at += 1
+        }
+        a_digit(b, mut at)?
+        // an exponent past an i32 is refused at the digit that takes it there
+        let power = (b[at - 1] - '0').to_u64()
+        while digit(b, at) {
+            power = power * 10 + (b[at] - '0').to_u64()
+            at += 1
+            if power > 2147483647 {
+                in_range(b[from..at], at)?
+                power = 2147483647
+            }
+        }
+    }
+    in_range(b[from..at], at)?
+}
+
+priv fn in_range(number: [u8], at: u64) fails { Stop } {
+    let text = std.text.from_utf8_slice(number) ?? "0" // digits: UTF-8
+    if js.settled(text).is_none() {
+        fail at_last("number out of range", at)
+    }
+}
+
+/// A string, its opening quote taken.
+priv fn string(b: [u8], mut at: u64) fails { Stop } {
+    let from = at
+    loop {
+        if at == b.len() {
+            fail at_last("EOF while parsing a string", at)
+        }
+        let c = b[at]
+        at += 1
+        if c == '"' {
+            // at its first bad byte (an escape after it puts serde_json's a little off that; not here)
+            if base.utf8_bad(b[from..at - 1]) is .Some((bad, _)) {
+                fail at_last("invalid unicode code point", from + bad + 1)
+            }
+            return
+        }
+        if c == '\\' {
+            escape(b, mut at)?
+        } else if c < 0x20 {
+            fail at_last("control character (\\u0000-\\u001F) found while parsing a string", at)
+        }
+    }
+}
+
+priv fn escape(b: [u8], mut at: u64) fails { Stop } {
+    if at == b.len() {
+        fail at_last("EOF while parsing a string", at)
+    }
+    at += 1
+    match b[at - 1] {
+        '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {}
+        'u' => {
+            let n = four_hex(b, mut at)?
+            if n >= 0xDC00 && n <= 0xDFFF {
+                fail at_last("lone leading surrogate in hex escape", at)
+            }
+            if n >= 0xD800 && n <= 0xDBFF {
+                // the second half of a pair must follow
+                let pair: [u8; 2] = ['\\', 'u']
+                for want in pair {
+                    if at == b.len() {
+                        fail at_last("EOF while parsing a string", at)
+                    }
+                    at += 1
+                    if b[at - 1] != want {
+                        fail at_last("unexpected end of hex escape", at)
+                    }
+                }
+                let second = four_hex(b, mut at)?
+                if second < 0xDC00 || second > 0xDFFF {
+                    fail at_last("lone leading surrogate in hex escape", at)
+                }
+            }
+        }
+        _ => fail at_last("invalid escape", at),
+    }
+}
+
+priv fn four_hex(b: [u8], mut at: u64) -> u32 fails { Stop } {
+    if at + 4 > b.len() {
+        at = b.len()
+        fail at_last("EOF while parsing a string", at)
+    }
+    let n = 0u32
+    at += 4
+    for i in at - 4..at {
+        let c = b[i]
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail at_last("invalid escape", at) }
+        n = n * 16 + d.to_u32()
+    }
+    n
+}
+
+priv fn list(b: [u8], mut at: u64, left: u64) fails { Stop } {
+    let first = true
+    loop {
+        let c = ahead(b, mut at) ?? fail at_next("EOF while parsing a list", b, at)
+        if c == ']' {
+            at += 1
+            return
+        }
+        if !first {
+            if c != ',' {
+                fail at_next("expected `,` or `]`", b, at)
+            }
+            at += 1
+            match ahead(b, mut at) {
+                .Some(']') => fail at_next("trailing comma", b, at),
+                .Some(_) => {}
+                .None => fail at_next("EOF while parsing a value", b, at),
+            }
+        }
+        first = false
+        value(b, mut at, left)?
+    }
+}
+
+priv fn object(b: [u8], mut at: u64, left: u64) fails { Stop } {
+    let first = true
+    loop {
+        let c = ahead(b, mut at) ?? fail at_next("EOF while parsing an object", b, at)
+        if c == '}' {
+            at += 1
+            return
+        }
+        if !first {
+            if c != ',' {
+                fail at_next("expected `,` or `}`", b, at)
+            }
+            at += 1
+            match ahead(b, mut at) {
+                .Some('}') => fail at_next("trailing comma", b, at),
+                .Some(_) => {}
+                .None => fail at_next("EOF while parsing a value", b, at),
+            }
+        }
+        first = false
+        if b[at] != '"' {
+            fail at_next("key must be a string", b, at)
+        }
+        at += 1
+        string(b, mut at)?
+        match ahead(b, mut at) {
+            .Some(':') => at += 1,
+            .Some(_) => fail at_next("expected `:`", b, at),
+            .None => fail at_next("EOF while parsing an object", b, at),
+        }
+        value(b, mut at, left)?
+    }
+}

@@ -1,0 +1,64 @@
+/// Main as one pass reads it: its head, and the files at that head.
+namespace fragment.cli.sync.listing
+
+/// main as one pass reads it: its head, and the files at that head (read
+/// at the head's commit, not at `main`, so the two always agree).
+pub struct Listing {
+    pub head: Option<str>,
+    pub files: Map<fragment.proto.RepoPath, fragment.core.codestorage.TreeEntry>,
+    /// the paths at the head that are not repo paths: never pulled
+    pub refused: Vec<fragment.proto.NotRepoPath>,
+}
+
+/// The ref a pass reads files at: the listing's own commit, so a read
+/// sees the bytes the listing describes even if main moved since.
+pub fn Listing.rev(me: Listing) -> str {
+    match me.head {
+        .Some(head) => head.clone(),
+        .None => fragment.cli.codestorage.MAIN.clone(),
+    }
+}
+
+/// main once our commit `tip` landed on this listing's head. The
+/// commit named this head as its expected parent, so our changes are
+/// the only difference, and listing main again would only read back
+/// what we just wrote.
+pub fn Listing.landed(move me: Listing, move tip: str, changes: [fragment.cli.codestorage.Change]) -> Listing {
+    for change in changes {
+        match change {
+            .Upsert { path, bytes } => {
+                let entry = fragment.core.codestorage.TreeEntry { path: path.clone(), size: bytes.len(), mode: FILE_MODE.clone(), last_commit_sha: tip.clone() }
+                let _ = me.files.insert(path.clone(), entry)
+            }
+            .Delete { path } => {
+                let _ = me.files.remove(path)
+            }
+        }
+    }
+    for (_, f) in me.files.entries() {
+        assert !f.last_commit_sha.is_empty() // every entry names its commit
+    }
+    let Listing { files, refused, .. } = move me
+    Listing { head: .Some(tip), files, refused }
+}
+
+/// The git mode of every file sync commits (the commit pack's default).
+priv const FILE_MODE: str = "100644"
+
+pub fn list_main(storage: fragment.cli.codestorage.CodeStorage) -> Listing needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    list_branch(storage, fragment.cli.codestorage.MAIN)?
+}
+
+pub fn list_branch(storage: fragment.cli.codestorage.CodeStorage, branch: str) -> Listing needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    let head = (storage.branch_head(branch) catch { e => fail fragment.cli.sync.SyncError.Cs(e) }) ?? {
+        return Listing { head: .None, files: Map.new(), refused: [] } // empty repo: everything local is new
+    }
+    let fragment.cli.codestorage.Listed { entries, refused } = storage.list_files(head) catch { e => fail fragment.cli.sync.SyncError.Cs(e) }
+    let files: Map<fragment.proto.RepoPath, fragment.core.codestorage.TreeEntry> = Map.new()
+    for f in move entries {
+        if fragment.cli.sync.scan.syncable(f.path.as_str()) {
+            let _ = files.insert(f.path.clone(), f)
+        }
+    }
+    Listing { head: .Some(head), files, refused }
+}

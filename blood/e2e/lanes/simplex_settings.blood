@@ -1,0 +1,387 @@
+/// SimpleX from Settings (FIN-393; Paul, 2026-11-07: "Go on doing simplex
+/// like telegram"), from the computers lane (its stub agent, its `door`
+/// commands), in Chrome, each step's screenshot at 1280 and 390 wide, light
+/// and dark, in its scratch (`simplex-settings/`), for a person to see:
+/// - a SimpleX link made before this release (its owner's ticket, redeemed
+///   on its computer with a door key, its SimpleX chat as its computer
+///   makes one) still relays its owner's words to the agent;
+/// - Settings shows the agent's row with Open (its SimpleX chat) and Set
+///   up; Set up opens its computer's link page in the connector dialog, as
+///   Telegram's setup is: linked, then Unlink, made sure of in its own
+///   line, whose ticket closes the door at once; then Link again, its code
+///   to scan, redeemed with a new door key, and linked: the way to
+///   reconnect; Done, and Open is its SimpleX chat;
+/// - its owner's SimpleX chat with their old agent, staged by its move
+///   (FIN-463), is offered first: Keep my SimpleX chat, or a new chat;
+///   while the computer sleeps, why it waits; kept, by an adoption's ticket
+///   the platform signs through Settings, redeemed on the computer with a
+///   door key, and its owner's words relay;
+/// - a new SimpleX link is a door (FIN-947): its door closed and its
+///   SimpleX chat gone, on that always-on computer that does SimpleX, its
+///   row is its connector's Set up alone, and on a computer let sleep too;
+/// - on a stack that runs no doors, Settings offers no SimpleX (FIN-1289):
+///   no connector's Set up, and a connector bound before is Off on this
+///   platform, with Open, its chat kept, and Remove, the shell's delete of
+///   it; a link its computer keeps is its computer's as before.
+///
+/// The page is the stub's own (images/bridge `simplex/page.html`), as is
+/// every ticket (the platform's, asked through Settings). The stub runs no
+/// SimpleX core, so its answers to the page's `state`, `link` and `unlink`
+/// are this module's in the frame (`STAND_IN`), as the bridge's would be
+/// (images/bridge `simplex::run::View`); the bridge's own are proved
+/// against real SimpleX servers (images/bridge tests/docker.rs). Each
+/// ticket the page posts is kept there, and redeemed on the computer with
+/// the stub's `door link`, as the bridge redeems one.
+namespace fragment.e2e.lanes.simplex_settings
+
+priv const WAIT: u64 = os.secs(30)
+/// The link page's frame, as its URL names it.
+priv const AT: str = "simplex/?agent="
+/// The invitation the stand-in shows, and its QR code as the bridge draws
+/// it (`simplex::http::qr_svg` of this link).
+priv const LINK: str = "https://smp.lab.test/i#e2e-simplex-settings-invitation"
+priv const QR: str = EMBED_SIMPLEX_INVITATION_SVG
+/// Whom the person's SimpleX app is, as the stand-in's linked view says.
+priv const PERSON: str = "Paul"
+
+/// Who and what the checks are of: the computers lane's agent, `chat` the
+/// chat its `door` commands are said in.
+pub struct Agent {
+    pub owner: fragment.nip98.Keys,
+    pub computer: str,
+    pub agent: str,
+    pub chat: str,
+    pub identity: str,
+    pub wake: u64,
+}
+
+/// The computer's answers to the page, in its frame's own world: `state`
+/// as `__sx.view` says, `link` and `unlink` kept with their tickets
+/// (`data-sx-tickets`) and answered as the bridge moves (an invitation
+/// shown; off), its code's image the bridge's drawing.
+priv fn stand_in(agent: str) -> str {
+    "(() => {\n          if (window.__sx) return;\n          const qr = \"data:image/svg+xml,\" + encodeURIComponent(${std.json.encode(js.of(QR))});\n          const sx = window.__sx = { view: null, tickets: [] };\n          sx.set = (phase, more = {}) => { sx.view = { agent: ${std.json.encode(js.of(agent))}, phase, alwaysOn: true, running: true, ...more }; };\n          const answer = (v) => new Response(JSON.stringify(v), { status: 200, headers: { \"content-type\": \"application/json\" } });\n          const real = window.fetch.bind(window);\n          window.fetch = async (u, init = {}) => {\n            const what = new URL(String(u), location.href).pathname.split(\"/simplex/\")[1];\n            if (what === \"state\") return answer(sx.view);\n            if (what === \"link\" || what === \"unlink\" || what === \"adopt\") {\n              sx.tickets.push({ act: what, ticket: JSON.parse(init.body) });\n              document.documentElement.dataset.sxTickets = JSON.stringify(sx.tickets);\n              if (what === \"link\") sx.set(\"inviting\", { link: ${std.json.encode(js.of(LINK))}, short: ${std.json.encode(js.of(LINK))} });\n              else if (what === \"adopt\") sx.set(\"linked\", { name: ${std.json.encode(js.of(PERSON))} });\n              else sx.set(\"off\");\n              return answer(sx.view);\n            }\n            return real(u, init);\n          };\n          const drawn = () => { for (const i of document.querySelectorAll(\"img.qr\")) if (!i.src.startsWith(\"data:\")) i.src = qr; };\n          new MutationObserver(drawn).observe(document.body, { childList: true, subtree: true });\n        })();"
+}
+
+/// `code` run in the frame's page's own world (a script of its own: an
+/// evaluation's world shares its DOM, not its globals).
+priv fn in_page(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, code: str) -> bool needs { e2e.All } {
+    let expr = "(() => { const s = document.createElement('script'); s.textContent = ${std.json.encode(js.of(code))}; document.documentElement.append(s); s.remove(); return true; })()"
+    ((try b.eval_in_frame(page, AT, expr)) is .Ok(v) && js.of(v) == js.yes(true))
+}
+
+/// The computer's answer now `phase` (and `more`), and the page's read of it.
+priv fn answers(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, phase: str, move more: std.json.Value) -> bool needs { e2e.All } {
+    in_page(mut b, page, "window.__sx.set(${std.json.encode(js.of(phase))}, ${std.json.encode(more)}); refresh();")
+}
+
+/// What the page says now: its line, its buttons and links, its tags, its
+/// code's image drawn.
+priv const SAID: str = "(() => { const m = document.getElementById('main'); return { line: m?.querySelector(':scope > p')?.textContent ?? null, buttons: [...(m?.querySelectorAll('button, a.button') ?? [])].map((x) => x.textContent), tags: m?.querySelectorAll('.tag').length ?? 0, qr: (() => { const i = m?.querySelector('img.qr'); return !!i && i.complete && i.naturalWidth > 0; })(), box: m?.querySelector('.choice input')?.checked ?? null, tickets: JSON.parse(document.documentElement.dataset.sxTickets ?? '[]') }; })()"
+
+priv fn now(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page) -> std.json.Value needs { e2e.All } {
+    (b.eval_in_frame(page, AT, SAID) ?? std.json.Value.Null)
+}
+
+/// The page says `line`, its tags above it.
+priv fn until_line(s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, line: str) -> bool needs { e2e.All } {
+    s.eventually(WAIT, { =>
+        let said = now(mut b, page)
+        js.at(said, "line") == js.of(line) && js.at(said, "tags") == js.of(2i64)
+    })
+}
+
+/// Its button `text` pressed.
+priv fn press(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, text: str) -> bool needs { e2e.All } {
+    ((try b.eval_in_frame(page, AT, "(() => { const x = [...document.querySelectorAll('#main button')].find((x) => x.textContent === ${std.json.encode(js.of(text))}); if (!x || x.disabled) return false; x.click(); return true; })()")) is .Ok(v) && js.of(v) == js.yes(true))
+}
+
+/// Settings' SimpleX row of `agent`: its buttons, its Open's chat, the
+/// section's tags and line; null while it is not drawn.
+priv fn row(agent: str) -> str {
+    "(() => { const s = document.getElementById('settings-simplex'); const go = s?.querySelector('[data-simplex-for=${std.json.encode(js.of(agent))}]'); const line = go?.closest('.settings-line'); if (!s || s.hidden || !line) return null; return { buttons: [...line.querySelectorAll('button')].map((x) => x.textContent), open: line.querySelector('[data-simplex-open]')?.dataset.simplexOpen ?? null, tags: [...s.querySelectorAll('.connector-tag')].map((t) => t.textContent), said: s.querySelector(':scope > p')?.textContent ?? null }; })()"
+}
+
+/// Each shot light, then dark (the shell's dark, which it tells the frame).
+priv fn shoot_both(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, dir: str, name: str, focus: Option<str>) needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.lanes.telegram_settings.shoot(mut b, page, dir, name, focus)?
+    b.color_scheme(page, "dark")?
+    fragment.e2e.lanes.telegram_settings.shoot(mut b, page, dir, "$name-dark", focus)?
+    b.color_scheme(page, "light")?
+
+}
+
+priv fn checks_ticket(api: fragment.e2e.api.Api, c: Agent, door: str, act: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(c.owner, "POST", door, .Some(js.obj([("door", js.text("simplex")), ("act", js.of(act))])))?
+}
+
+priv fn checks_echoed(api: fragment.e2e.api.Api, c: Agent, text: str) -> bool needs { e2e.All } {
+    fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, c.owner, c.chat, "chat"), c.identity).any({ r => (js.at(js.at(r, "body"), "text").as_str() is .Some(t) && t.starts_with("echo: ") && t.ends_with("] $text")) })
+}
+
+// its owner's words through the door (the stub's `door say`, as the
+// bridge relays the person's SimpleX message), answered by the agent
+priv fn checks_relays(fetched: |fragment.e2e.Suite, u32, str| -> Result<str, base.Oops>, c: Agent, api: fragment.e2e.api.Api, s: fragment.e2e.Suite, n: u32, text: str) -> (str, bool) needs { e2e.All } fails { base.Oops } {
+    let said = fetched(s, n, "door say $text")?
+    let answered = said.starts_with("door said ") && s.eventually(c.wake, { => checks_echoed(api, c, text) })
+    (said, answered)
+}
+
+// FIN-947: a new SimpleX link is a door, whatever its computer's Sleep
+// setting. Its link's row its computer's again (the shell's view says
+// its computer does SimpleX and stays on); then its door closed and its
+// SimpleX chat gone, so no link made on its computer: its row is its
+// connector's Set up alone, and stays so; let sleep, the same
+priv fn checks_rows(a: str) -> str {
+    "(() => { const go = document.querySelector('#settings-simplex:not([hidden]) [data-simplex-for=${std.json.encode(js.of(a))}]'); const l = go?.closest('.settings-line'); return go && l && { computer: 'simplexComputer' in go.dataset, buttons: [...l.querySelectorAll('button')].map((x) => x.textContent) }; })()"
+}
+
+/// The checks (see the module's); the agent's replies in `c.chat` they add.
+pub fn checks(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, c: Agent, fetched: |fragment.e2e.Suite, u32, str| -> Result<str, base.Oops>) -> u64 needs { e2e.All } fails { base.Oops } {
+    let replies: u64 = 0
+    let door = "/api/computers/${c.computer}/agents/${c.agent}/door"
+
+    // a link made before this release, as its page made it then: its
+    // owner's ticket, redeemed on the computer with a door key; and its
+    // SimpleX chat, as the bridge makes one as it links
+    let t = checks_ticket(api, c, door, "link")?
+    if !(t.status == 200) { fail base.oops("its owner's link ticket: $t") }
+    let linked = fetched(s, 460, "door link ${std.json.encode(t.body)}")?
+    replies += 1
+    if !(linked == "door linked") { fail base.oops("its link, made as before: $linked") }
+    let label = base.rsplit_once(c.agent, "--").map_or(c.agent.clone(), { move pair => let (l, _) = pair; l })
+    let made = api.create_with(c.owner, js.obj([("label", js.of("$label-simplex")), ("template", js.text("chat")), ("title", js.text("SimpleX"))]))?
+    if !(made.status == 200) { fail base.oops("its SimpleX chat: $made") }
+    s.owned(made.body, c.owner)?
+    let sx = "${(js.at(made.body, "name").as_str() ?? "")}"
+    let joined = api.signed(c.owner, "PUT", "/api/f/$sx/members/${c.identity}", .Some(js.obj([("role", js.text("editor"))])))?
+    if !(joined.status == 200) { fail base.oops("its agent in its SimpleX chat: $joined") }
+    // its computer's image does SimpleX, and stays on (the levers, as its
+    // bridge and its seat would say)
+    for op in ["simplex", "always-on"] {
+        let r = fragment.e2e.lanes.computers.lever_with(api, c.computer, js.obj([("op", js.of(op)), ("on", js.yes(true))]))?
+        if !(r.status == 200) { fail base.oops("the $op lever: $r") }
+    }
+    let (said, answered) = checks_relays(fetched, c, api, s, 461, "linked before the release")?
+    replies += if answered { 2 } else { 1 }
+    s.ok("a SimpleX link made before this release (its owner's ticket, redeemed on its computer with a door key) still relays its owner's words, which its agent answers", answered, said)
+
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for Settings' SimpleX (set CHROME_BIN)", false, "no Chrome found")
+        return replies
+    }
+    defer b.end()
+    let shots = s.dir("simplex-settings")?
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(c.owner))?
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let page = b.open("${api.base}/settings")?
+    b.viewport(page, 1280, 900, false)?
+    let seen = std.json.Value.Null
+    s.eventually(WAIT, { =>
+        seen = (b.eval(page, row(c.agent)) ?? std.json.Value.Null)
+        js.at(seen, "buttons") == js.list([js.text("Open"), js.text("Set up")])
+    })
+    s.ok(
+        "Settings shows the agent's SimpleX, a word each for what it is, with Open (its SimpleX chat) and Set up",
+        js.of(seen) == js.obj([
+            ("buttons", js.list([js.text("Open"), js.text("Set up")])),
+            ("open", js.of(sx)),
+            ("tags", js.list([js.text("Experimental"), js.text("Secure")])),
+            ("said", js.text("Message your agents from SimpleX Chat.")),
+        ]),
+        seen,
+    )
+    shoot_both(mut b, page, shots, "a1-settings", .Some("#settings-simplex"))?
+
+    // Set up: its computer's link page in the dialog
+    b.eval(page, "(document.querySelector('#settings-simplex [data-simplex-for=${std.json.encode(js.of(c.agent))}]')?.click(), true)")?
+    let dialog = std.json.Value.Null
+    s.eventually(WAIT, { =>
+        dialog = ((b
+            .eval(page, "(() => { const d = document.querySelector('dialog.connector-setup[open]'); const f = d?.querySelector('iframe'); return d && f && { title: d.querySelector('h2')?.textContent, agent: d.querySelector('.connector-setup-agent')?.textContent, simplex: f.dataset.simplex ?? null, tall: f.classList.contains('tall'), done: [...d.querySelectorAll('.rename-actions button')].map((x) => x.textContent) }; })()")) ?? std.json.Value.Null)
+        !dialog.is_null()
+    })
+    let name = "${(js.at(dialog, "agent").as_str() ?? "")}"
+    // the stub's own answer first: it runs no SimpleX core
+    let stub = until_line(s, mut b, page, "SimpleX isn't on this computer.")
+    let stood = in_page(mut b, page, stand_in(c.agent)) && answers(mut b, page, "linked", js.obj([("name", js.of(PERSON))]))
+    let shown = until_line(s, mut b, page, "Linked to $PERSON.")
+    let shown_now = now(mut b, page)
+    s.ok(
+        "its Set up opens its computer's link page in Settings' dialog, titled, its agent named: the stub's own word that it runs no SimpleX, then, as a computer running SimpleX answers, linked, whom to, with Unlink",
+        js.at(dialog, "title") == js.text("SimpleX") && js.at(dialog, "simplex") == js.of(c.agent) && js.at(dialog, "tall") == js.yes(true) && js.at(dialog, "done") == js.list([js.text("Done")]) && !name.is_empty() && stub && stood && shown && js.at(shown_now, "buttons") == js.list([js.text("Unlink")]),
+        js.obj([("dialog", js.of(dialog)), ("said", js.of(shown_now))]),
+    )
+    shoot_both(mut b, page, shots, "a2-dialog-linked", .None)?
+
+    // reconnecting: Unlink, made sure of in its own line, then Link again
+    let sure = press(mut b, page, "Unlink") && until_line(s, mut b, page, "Unlink $name? Your SimpleX app will show the chat as deleted.")
+    let asked = now(mut b, page)
+    shoot_both(mut b, page, shots, "a3-unlink-sure", .None)?
+    let unlinked = press(mut b, page, "Unlink") && until_line(s, mut b, page, "Link $name to SimpleX Chat on your phone.")
+    let off = now(mut b, page)
+    let given = js.nth(js.at(off, "tickets"), 0)
+    let closed = fetched(s, 462, "door say after the unlink")?
+    replies += 1
+    s.ok(
+        "Unlink asks again in its own line (Unlink, Keep it); then its unlink ticket, the platform's through Settings, is posted to its computer and closes its door at once, and it offers Link SimpleX",
+        sure && js.at(asked, "buttons") == js.list([js.text("Unlink"), js.text("Keep it")]) && unlinked && js.at(given, "act") == js.text("unlink") && js.at(js.at(given, "ticket"), "act") == js.text("unlink") && js.at(js.at(given, "ticket"), "agent") == js.of(c.agent) && js.at(js.at(given, "ticket"), "computer") == js.of(c.computer) && closed.starts_with("door refused: 403") && js.at(off, "buttons") == js.list([js.text("Link SimpleX")]) && js.at(off, "box") == js.yes(true),
+        js.obj([("asked", js.of(asked)), ("off", js.of(off)), ("closed", js.of(closed))]),
+    )
+    shoot_both(mut b, page, shots, "a4-link", .None)?
+
+    // FIN-463: a chat with their old agent staged by its move, offered
+    // first; while the computer sleeps, why it waits; kept by its owner
+    let asleep = answers(mut b, page, "off", js.obj([("staged", js.yes(true)), ("alwaysOn", js.yes(false))])) && until_line(s, mut b, page, "Your SimpleX chat came over from finite.computer. You can keep it once your computer stays on.")
+    let asleep_now = now(mut b, page)
+    shoot_both(mut b, page, shots, "a4a-keep-asleep", .None)?
+    let offered = answers(mut b, page, "off", js.obj([("staged", js.yes(true))])) && until_line(s, mut b, page, "Your SimpleX chat came over from finite.computer.")
+    let offer = now(mut b, page)
+    shoot_both(mut b, page, shots, "a4b-keep-offered", .None)?
+    let kept = press(mut b, page, "Keep my SimpleX chat") && until_line(s, mut b, page, "Linked to $PERSON.")
+    let after = now(mut b, page)
+    let adopt = (js.array(js.at(after, "tickets")).and_then({ move t => seq.last(t) }) ?? std.json.Value.Null)
+    let redeemed = fetched(s, 470, "door link ${std.json.encode(js.at(adopt, "ticket"))}")?
+    replies += 1
+    let (said_kept, answered) = checks_relays(fetched, c, api, s, 471, "kept from my old agent")?
+    replies += if answered { 2 } else { 1 }
+    shoot_both(mut b, page, shots, "a4c-kept", .None)?
+    s.ok(
+        "a SimpleX chat staged by its move is offered first (Keep my SimpleX chat, Start a new chat), said to wait while its computer sleeps; Keep posts an adoption's ticket, the platform's through Settings, redeemed on its computer with a door key, and its owner's words relay",
+        asleep && js.at(asleep_now, "buttons") == js.list([]) && offered && js.at(offer, "buttons") == js.list([js.text("Keep my SimpleX chat"), js.text("Start a new chat")]) && kept && js.at(adopt, "act") == js.text("adopt") && js.at(js.at(adopt, "ticket"), "act") == js.text("adopt") && js.at(js.at(adopt, "ticket"), "agent") == js.of(c.agent) && redeemed == "door linked" && answered,
+        js.obj([
+            ("asleep", js.of(asleep_now)),
+            ("offer", js.of(offer)),
+            ("after", js.of(after)),
+            ("redeemed", js.of(redeemed)),
+            ("said", js.of(said_kept)),
+        ]),
+    )
+    // Start a new chat instead: the link page's own way, after an unlink
+    let back = press(mut b, page, "Unlink") && press(mut b, page, "Unlink") && until_line(s, mut b, page, "Link $name to SimpleX Chat on your phone.")
+    let instead = answers(mut b, page, "off", js.obj([("staged", js.yes(true))])) && until_line(s, mut b, page, "Your SimpleX chat came over from finite.computer.") && press(mut b, page, "Start a new chat") && until_line(s, mut b, page, "Link $name to SimpleX Chat on your phone.")
+    s.ok("Start a new chat sets the old one aside and offers Link SimpleX", back && instead && js.at(now(mut b, page), "buttons") == js.list([js.text("Link SimpleX")]), now(mut b, page))
+    // (its reminders left where they are: shell.rs proves the box's home)
+    b.eval_in_frame(page, AT, "(() => { const i = document.querySelector('#main .choice input'); i.checked = false; i.dispatchEvent(new Event('change')); return true; })()")?
+    let inviting = press(mut b, page, "Link SimpleX") && until_line(s, mut b, page, "Scan this in SimpleX Chat on your phone.") && s.eventually(WAIT, { => js.at(now(mut b, page), "qr") == js.yes(true) })
+    let invite = now(mut b, page)
+    let link = (js.array(js.at(invite, "tickets")).and_then({ move t => seq.last(t) }) ?? std.json.Value.Null)
+    shoot_both(mut b, page, shots, "a5-scan", .None)?
+    let redeemed = fetched(s, 463, "door link ${std.json.encode(js.at(link, "ticket"))}")?
+    replies += 1
+    let opened = answers(mut b, page, "linked", js.obj([("name", js.of(PERSON))])) && until_line(s, mut b, page, "Linked to $PERSON.")
+    shoot_both(mut b, page, shots, "a6-linked-again", .None)?
+    let (said_again, answered) = checks_relays(fetched, c, api, s, 464, "linked again from settings")?
+    replies += if answered { 2 } else { 1 }
+    s.ok(
+        "Link SimpleX posts its link ticket, the platform's through Settings, and shows its code to scan, Open in SimpleX and Copy link; redeemed on its computer with a new door key and answered by the person's app, it says linked, and its owner's words relay again",
+        inviting && js.at(invite, "buttons") == js.list([js.text("Open in SimpleX"), js.text("Copy link"), js.text("Cancel")]) && js.at(link, "act") == js.text("link") && js.at(js.at(link, "ticket"), "agent") == js.of(c.agent) && redeemed == "door linked" && opened && answered,
+        js.obj([("invite", js.of(invite)), ("redeemed", js.of(redeemed)), ("said", js.of(said_again))]),
+    )
+
+    // Done, and Open: its SimpleX chat
+    b.eval(page, "([...document.querySelectorAll('dialog.connector-setup .rename-actions button')].find((x) => x.textContent === 'Done')?.click(), true)")?
+    let done = b.until(page, "!document.querySelector('dialog.connector-setup')", WAIT)
+    b.eval(page, "(document.querySelector('#settings-simplex [data-simplex-open=${std.json.encode(js.of(sx))}]')?.click(), true)")?
+    let at = b.until(page, "location.pathname !== '/settings' && !!document.querySelector('iframe[data-fragment=${std.json.encode(js.of(sx))}]')", WAIT)
+    s.ok("Done closes it, and Open is its SimpleX chat", done && at, b.eval(page, "location.pathname")?)
+
+    // its SimpleX moved into a connector of its own (the operators' move,
+    // D4): bound as the agent's door, Settings' row is that connector's,
+    // never its computer's, though its computer still does SimpleX
+    let moved = api.create_with(c.owner, js.obj([("label", js.of("$label-simplex")), ("template", js.text("simplex"))]))?
+    if !(moved.status == 200) { fail base.oops("a SimpleX connector: $moved") }
+    s.owned(moved.body, c.owner)?
+    let connector = "${(js.at(moved.body, "name").as_str() ?? "")}"
+    let bound = api.signed(c.owner, "POST", "/api/f/$connector/door", .Some(js.obj([("act", js.text("link")), ("agent", js.of(c.agent))])))?
+    if !(bound.status == 200) { fail base.oops("bound as its door: $bound") }
+    b.eval(page, "(location.assign(${base.quoted("${api.base}/settings")}), true)")?
+    // its row's, Set up's or, on a stack that runs no doors, where Settings
+    // offers no SimpleX (FIN-1289), its Off on this platform's
+    let line = "(() => { const go = document.querySelector('#settings-simplex [data-simplex-for=${std.json.encode(js.of(c.agent))}], #settings-simplex [data-simplex-off=${std.json.encode(js.of(c.agent))}]'); const l = go?.closest('.settings-line'); return go && l && { computer: 'simplexComputer' in go.dataset, open: l.querySelector('[data-simplex-open]')?.dataset.simplexOpen ?? null, buttons: [...l.querySelectorAll('button')].map((x) => x.textContent), off: l.querySelector('.settings-off')?.textContent ?? null, said: document.querySelector('#settings-simplex > p')?.textContent ?? null }; })()"
+    let seen = std.json.Value.Null
+    s.eventually(WAIT, { =>
+        seen = (b.eval(page, line) ?? std.json.Value.Null)
+        js.at(seen, "open") == js.of(connector)
+    })
+    let doors = s.runs_doors()
+    let (buttons, off) = if doors { (js.list([js.text("Open"), js.text("Set up")]), std.json.Value.Null) } else { (js.list([js.text("Open"), js.text("Remove")]), js.text("Off on this platform")) }
+    s.ok(
+        if doors {
+            "its SimpleX moved into a connector bound as its door, Settings' row is that connector's (Open, its chat, and Set up), not its computer's"
+        } else {
+            "its SimpleX moved into a connector bound as its door, on a stack that runs no doors: Settings' row is that connector's, Off on this platform, with Open (its chat, kept) and Remove, no Set up, never its computer's (FIN-1289)"
+        },
+        js.at(seen, "computer") == js.yes(false) && js.at(seen, "open") == js.of(connector) && js.at(seen, "buttons") == js.of(buttons) && js.at(seen, "off") == js.of(off) && (doors || js.at(seen, "said") == js.text("SimpleX is off on this platform. Your chats are kept, and work again if it's turned back on.")),
+        seen,
+    )
+    shoot_both(mut b, page, shots, "a7-moved-row", .Some("#settings-simplex"))?
+    if doors {
+        let gone = api.signed(c.owner, "DELETE", "/api/f/$connector", .None)?
+        if !(gone.status == 200) { fail base.oops("that connector deleted: $gone") }
+    } else {
+        // off, its way out is the platform's own (#1932's review): Remove,
+        // the shell's delete, asked once more in its dialog, which needs no
+        // egress; its pairing and its door go with it (ended.rs)
+        b.eval(page, "(document.querySelector('#settings-simplex [data-simplex-remove=${std.json.encode(js.of(connector))}]')?.click(), true)")?
+        let asked = b.until(page, "document.getElementById('delete-chat-dialog').open && document.getElementById('delete-chat-dialog').dataset.fragment === ${std.json.encode(js.of(connector))}", WAIT)
+        shoot_both(mut b, page, shots, "a7b-remove-asked", .None)?
+        b.click(page, "#delete-chat-go")?
+        let removed = b.until(page, "!document.getElementById('delete-chat-dialog').open && !document.querySelector('#settings-simplex [data-simplex-remove=${std.json.encode(js.of(connector))}]')", WAIT)
+        let door = api.signed(c.owner, "GET", "/api/f/$connector/door", .None)?
+        s.ok(
+            "off, its row's Remove asks the shell's delete of that connector; confirmed, it is deleted, binding and all, and its row goes (FIN-1289)",
+            asked && removed && door.status == 404,
+            js.obj([("asked", js.of(asked)), ("removed", js.of(removed)), ("door", js.of(door.status))]),
+        )
+    }
+
+    let line = checks_rows(c.agent)
+    let computer_row = js.obj([("computer", js.yes(true)), ("buttons", js.list([js.text("Open"), js.text("Set up")]))])
+    // with no doors to run one, Settings offers no connector's Set up: none
+    let door_row = if doors { js.obj([("computer", js.yes(false)), ("buttons", js.list([js.text("Set up")]))]) } else { std.json.Value.Null }
+    let was = std.json.Value.Null
+    s.eventually(WAIT, { =>
+        was = (b.eval(page, line) ?? std.json.Value.Null)
+        was == computer_row
+    })
+    let r = checks_ticket(api, c, door, "unlink")?
+    if !(r.status == 200) { fail base.oops("its door closed: $r") }
+    let gone = api.signed(c.owner, "DELETE", "/api/f/$sx", .None)?
+    if !((gone.status is 200 | 204)) { fail base.oops("its SimpleX chat deleted: $gone") }
+    let seen = std.json.Value.Null
+    s.eventually(WAIT, { =>
+        seen = (b.eval(page, line) ?? std.json.Value.Null)
+        seen == door_row
+    })
+    e2e.sleep(os.ms(1500))
+    let still = b.eval(page, line)?
+    s.ok(
+        if doors {
+            "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is offered its connector's Set up alone, never its computer's link page"
+        } else {
+            "a new SimpleX link is a door: on an always-on computer whose image does SimpleX, an agent with no link made there is never offered its computer's link page, and on a stack that runs no doors, no connector's Set up either: no row"
+        },
+        was == computer_row && seen == door_row && still == door_row,
+        js.obj([("was", js.of(was)), ("seen", js.of(seen)), ("still", js.of(still))]),
+    )
+    shoot_both(mut b, page, shots, "a8-always-on-new-link", .Some("#settings-simplex"))?
+    let r = fragment.e2e.lanes.computers.lever_with(api, c.computer, js.obj([("op", js.text("always-on")), ("on", js.yes(false))]))?
+    if !(r.status == 200) { fail base.oops("the always-on lever: $r") }
+    b.eval(page, "(location.assign(${base.quoted("${api.base}/settings")}), true)")?
+    let asleep = std.json.Value.Null
+    s.eventually(WAIT, { =>
+        asleep = (b.eval(page, line) ?? std.json.Value.Null)
+        asleep == door_row
+    })
+    s.ok(if doors { "and on a computer let sleep, its connector's Set up alone too" } else { "and on a computer let sleep, no row too" }, asleep == door_row, asleep)
+    shoot_both(mut b, page, shots, "a9-sleeping-new-link", .Some("#settings-simplex"))?
+    b.close(page)?
+
+    // as the lane goes on: its door closed, no SimpleX chat, no SimpleX, its computer let sleep
+    for op in ["simplex", "always-on"] {
+        let r = fragment.e2e.lanes.computers.lever_with(api, c.computer, js.obj([("op", js.of(op)), ("on", js.yes(false))]))?
+        if !(r.status == 200) { fail base.oops("the $op lever: $r") }
+    }
+    replies
+}

@@ -1,0 +1,83 @@
+/// The talk with a desktop's browser, against one of the test's.
+namespace fragment.hermes_boot.desktop
+
+/// A DevTools socket that says it is the browser `pid`'s, after an event of
+/// its own; `closed` is rung by a `Browser.close`.
+priv struct Browser {
+    priv listener: net.Listener,
+    priv stop: chan.Watch<bool>,
+    priv pid: u32,
+    priv closed: chan.Queue<str>,
+}
+
+priv fn Browser.runs(me: Browser) needs { bridge.All } {
+    http.serve(me.listener, me.stop, http.Limits {}, { mut call => me.talks(mut call) })
+}
+
+priv fn Browser.talks(me: Browser, mut call: http.Call) -> http.Response needs { bridge.All } {
+    let path = call.request.path()
+    match move wsock.accept(mut call, http.headers(), wsock.Limits {}) {
+        .Some(ws) => {
+            while ws.recv() is .Some(.Ok(.Text { text })) {
+                let asked = base.sure((try js.parse(text)), "a command")
+                if js.word(asked, "method") == "SystemInfo.getProcessInfo" {
+                    let _ = try ws.send(.Text { text: "{\"method\":\"Target.targetCreated\",\"params\":{}}" })
+                    let _ = try ws.send(.Text { text: "{\"id\":1,\"result\":{\"processInfo\":[{\"type\":\"GPU\",\"id\":7},{\"type\":\"browser\",\"id\":${me.pid}}]}}" })
+                } else {
+                    let _ = me.closed.send("$path $text")
+                }
+            }
+            ws.free()
+            http.sent()
+        }
+        .None => http.respond(426, "text/plain", std.bytes.of_str("upgrade")),
+    }
+}
+
+/// `ask_to_close` of `pid` by the profile at `dir`, while the browser is
+/// there; what the browser was told.
+priv fn asked(me: Browser, dir: str, pid: u32) -> (str, Option<str>) needs { bridge.All } {
+    let _ = me.stop.set(false)
+    scope {
+        let there = fork { me.runs() }
+        let said = match (try ask_to_close(dir, pid)) {
+            .Ok(_) => "asked",
+            .Err(e) => e.says,
+        }
+        let told = me.closed.recv_within(os.ms(if said == "asked" { 2_000 } else { 50 }))
+        let _ = me.stop.set(true)
+        std.tasks.Task.join_ok(move there)
+        (said, told)
+    }
+}
+
+/// Ours, not the Rust's: a browser is asked to close over the socket its
+/// `DevToolsActivePort` names once that socket names its process; another
+/// process's, a port that names none and a path that is no browser's close
+/// nothing.
+test "a browser is asked to close once its socket names it" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "hermes-boot-devtools-${os.pid()}")
+        base.sure((try files.create_dir_all(dir)), "its folder")
+        let listener = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a socket")
+        let port = base.sure((try listener.port()), "its port")
+        let me = Browser { listener: move listener, stop: chan.Watch.new(false), pid: 4242, closed: chan.Queue.new<str>(4) }
+        let file = paths.join(dir, "DevToolsActivePort")
+        base.sure((try files.write_text(file, "$port\n/devtools/browser/ab-12\n")), "its file")
+        let (said, told) = asked(me, dir, 4242)
+        assert said == "asked"
+        assert told == .Some("/devtools/browser/ab-12 {\"id\":2,\"method\":\"Browser.close\"}")
+        let (said, told) = asked(me, dir, 4243)
+        assert said == "the DevTools socket is another process's" && told == .None
+        for (text, why) in [("$port\n/devtools/page/ab-12\n", "no DevTools browser path"), ("0\n/devtools/browser/ab-12\n", "no DevTools port"), ("", "no DevTools port")] {
+            base.sure((try files.write_text(file, text)), "its file")
+            let (said, told) = asked(me, dir, 4242)
+            assert said == why && told == .None
+        }
+        let Browser { listener, stop, pid: _, closed } = move me
+        listener.close()
+        stop.free()
+        closed.free()
+        let _ = try files.remove_dir_all(dir)
+    }
+}

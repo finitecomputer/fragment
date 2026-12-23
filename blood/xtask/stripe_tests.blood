@@ -1,0 +1,84 @@
+namespace fragment.xtask.stripe
+
+priv const KEY: str = "sk_test_xtask"
+priv const PLATFORM: str = "https://p5.finite.place"
+
+test "setup makes what check wants and check then finds nothing wrong" {
+    provide { task.Host } {
+        let fake = fragment.fakes.stripe.Stripe.start_with(0, KEY, false)?
+        scope {
+            let served = fork { fake.serves() }
+            let s = Stripe.new(fake.url, KEY)
+            let before = base.sure(try check(s, PLATFORM, .None), "a check")
+            assert before.any({ w => w.contains("no active price fragment_seat_always_on_month") }) // {before:?}
+            assert before.any({ w => w.contains("no active price fragment_credit_pack") }) // {before:?}
+            assert !before.any({ w => w.contains("fragment_seat_month") }) // the $100 seat is not asked for: {before:?}
+            assert before.any({ w => w.contains("no webhook endpoint") }) // {before:?}
+            let dir = paths.join(os.temp_dir(), "xtask-stripe-${fragment.devstack.random_hex(4)}")
+            base.sure(try sh.create_dir_all(dir), "a folder")
+            let file = paths.join(dir, "webhook-secret")
+            let made = base.sure(try setup(s, PLATFORM, .None, .Some(file.clone())), "a setup")
+            assert made.prices == ["fragment_seat_always_on_month", "fragment_credit_pack"] // the $200 seat's and the pack's, and no other
+            assert base.sure(try s.price("fragment_seat_month"), "a price").is_none() // the $100 seat's price is never made
+            let products = seq.filter_map(fake.requests().filter({ r => r.path == "/v1/products" }), { r => r.form.get("name") })
+            assert products == ["Fragment always-on seat", "Fragment credit, $$25"]
+            let portal = base.must(made.portal.clone(), "a portal is made")
+            let secret = base.sure(try sh.read_text(file), "the secret's file")
+            assert secret.starts_with("whsec_") // the secret is in its file
+            let after = base.sure(try check(s, PLATFORM, .Some(portal.clone())), "a check")
+            assert after.is_empty() // {after:?}
+            // again: nothing made twice, and a secret file is never overwritten
+            let again = base.sure(try setup(s, PLATFORM, .Some(portal), .Some(file.clone())), "a setup")
+            assert again.prices.is_empty() && again.portal.is_none() && again.endpoint.is_none() // {again:?}
+            base.sure(try sh.remove_dir_all(dir), "the folder goes")
+            fake.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        fake.free()
+    }
+}
+
+test "check names a portal that is not fragments and two endpoints" {
+    provide { task.Host } {
+        let fake = fragment.fakes.stripe.Stripe.start(0, KEY)?
+        scope {
+            let served = fork { fake.serves() }
+            let s = Stripe.new(fake.url, KEY)
+            let url = endpoint_url(PLATFORM)
+            for _ in 0..2 {
+                let _ = base.sure(try s.post("/v1/webhook_endpoints", fragment.core.stripe.Form.new().push("url", url).push("enabled_events[]", "*"), fragment.devstack.random_hex(4)), "an endpoint")
+            }
+            let loose = base.sure(try s.post("/v1/billing_portal/configurations", fragment.core.stripe.Form.new().push("features[subscription_update][enabled]", "true"), "p"), "a portal")
+            let wrong = base.sure(try check(s, PLATFORM, js.at(loose, "id").as_str()), "a check")
+            assert wrong.any({ w => w.contains("2 webhook endpoints") }) // {wrong:?}
+            assert wrong.any({ w => w.contains("lets a subscription change plans") }) // {wrong:?}
+            assert wrong.any({ w => w.contains("does not return to the platform's settings") }) // {wrong:?}
+            fake.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        fake.free()
+    }
+}
+
+test "a branch endpoint is made anew each deploy" {
+    provide { task.Host } {
+        let fake = fragment.fakes.stripe.Stripe.start(0, KEY)?
+        scope {
+            let served = fork { fake.serves() }
+            let s = Stripe.new(fake.url, KEY)
+            let first = base.sure(try branch_endpoint(s, PLATFORM), "an endpoint")
+            let second = base.sure(try branch_endpoint(s, PLATFORM), "an endpoint")
+            assert first != second // a new endpoint, a new secret
+            let at = fake.endpoints().filter({ e => js.word(e, "url") == endpoint_url(PLATFORM) })
+            assert at.len() == 1 // the one before is removed
+            let events = seq.filter_map(js.items(js.at(at[0], "enabled_events")), { v => v.as_str() })
+            events.sort()
+            let want = fragment.core.stripe.EVENTS.to_vec()
+            want.sort()
+            assert events == want
+            fake.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        fake.free()
+    }
+}

@@ -1,0 +1,10 @@
+namespace js
+
+test "JSON is read from bytes as serde_json reads it" {
+    assert parse_bytes(std.bytes.of_str("{\"b\":1e2,\"a\":[]}"))?.encode() == "{\"a\":[],\"b\":100.0}"
+    let list: Vec<u64> = decode_bytes(std.bytes.of_str("[1,2]"))?
+    assert list == [1, 2]
+    let cut: [u8] = [0x22, 0xC3, 0x22] // half a character
+    assert says(base.refusal((try parse_bytes(cut)))) == "invalid unicode code point at line 1 column 2"
+    assert (try parse_bytes(std.bytes.of_str("{"))).is_err()
+}

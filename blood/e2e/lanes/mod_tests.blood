@@ -1,0 +1,69 @@
+namespace fragment.e2e.lanes
+
+// The shard table against the lanes themselves: every section a lane
+// asks for (a dry run's plan, which asks each lane without a node) is
+// in exactly one shard, and each shard runs exactly its own.
+
+/// Every section the lanes ask for, in their order.
+pub fn sections() -> Vec<str> needs { e2e.All } fails { base.Oops } {
+    let args = fragment.e2e.hosted.parse(["--hosted", "--zone", "finite.place", "--branch", "p5", "--dry-run"])?
+    let (plan, unknown) = fragment.e2e.hosted.plan(.None, [], base.must(args.hosted, "a hosted dry run"))
+    assert unknown.is_empty()
+    seq.map(plan, { p => p.section.clone() })
+}
+
+/// The shards that run the section `name`, from 1.
+priv fn holders(name: str) -> Vec<u32> {
+    let found: Vec<u32> = []
+    for k in 1u32..=shards().len().to_u32() {
+        if shard_runs(k, name) { found.push(k) }
+    }
+    found
+}
+
+test "every section is in exactly one shard" {
+    provide { e2e.Host } {
+        let sections = sections()?
+        assert sections.len() >= 45 // the plan asks every lane: {} sections
+        for name in sections {
+            let holders = seq.keep(shards(), { shard => seq.has(shard, name) })
+            assert holders.len() == 1 // {name} is in shards {holders:?}: each section is in exactly one
+        }
+        for shard in shards() {
+            assert !shard.is_empty() // shard {} runs something
+            for name in shard {
+                assert sections.any({ s => s == name }) // shard {} names {name}, which no lane asks for
+            }
+        }
+        let listed = 0u64
+        for shard in shards() { listed += shard.len() }
+        assert listed == sections.len() // the table names each section once
+    }
+}
+
+/// `shard_runs`, which a sharded run's selection asks, follows the
+/// table: shard k runs its own sections and no other's.
+test "a shard runs its own sections alone" {
+    provide { e2e.Host } {
+        for name in sections()? {
+            let runs = holders(name)
+            assert runs.len() == 1 // {name} runs in shards {runs:?}
+        }
+        assert holders("nonesuch").is_empty()
+    }
+}
+
+/// The cron fragment is deployed (after `effects`) in the shard that
+/// runs `triggers`, and every section from there to `triggers` is in
+/// that shard: its first minute passes while they run, as in a whole run.
+test "the triggers shard holds the sections from the cron deploy" {
+    provide { e2e.Host } {
+        let sections = sections()?
+        let from = base.must(sections.find_index({ s => s == "effects" }), "effects is a section") + 1
+        let to = base.must(sections.find_index({ s => s == "triggers" }), "triggers is a section")
+        let shard = base.must(seq.first(holders("triggers")), "a shard runs triggers")
+        for name in sections[from..=to] {
+            assert shard_runs(shard, name) // {name} runs between the cron deploy and triggers, so in shard {shard}
+        }
+    }
+}

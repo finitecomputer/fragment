@@ -1,0 +1,343 @@
+namespace fragment.core.ledger.uses
+
+priv const DAY_MS: i64 = 24 * 3_600_000
+/// 2026-11-15, mid-month.
+priv const NOW: i64 = 20_772 * fragment.core.ledger.DAY_MS
+
+priv fn used(agent: str, at_ms: i64, uses: [(str, i64)]) -> Used {
+    Used { agent: agent.clone(), at_ms, uses: seq.map(uses, { pair => let (p, m) = pair; Use { provider: (p).clone(), micros: m } }) }
+}
+
+priv fn row(agent: str, provider: str, calls: u64, micros: i64) -> UseRow {
+    UseRow { agent: agent.clone(), provider: provider.clone(), calls, micros }
+}
+
+priv fn of(t: Memory, month: fragment.core.ledger.Month) -> Vec<(str, str, u64, i64)> {
+    t.month(month).map({ u => (u.provider.clone(), u.agent.clone(), u.calls, u.micros) })
+}
+
+priv fn line(provider: str, agent: str, calls: u64, micros: i64) -> (str, str, u64, i64) {
+    (provider.clone(), agent.clone(), calls, micros)
+}
+
+/// Goal: a swap's calls count in their month, one each, at their price;
+/// what is refused counts nothing. Method: two swaps and four refusals.
+test "a swap counts each call once in its month" {
+    let t = Memory.default()
+    let month = fragment.core.ledger.Month.of(NOW)
+    assert (try t.count(used("lead--a1", NOW, [("github", 0), ("perplexity", 7_500)]), NOW)) == .Ok(0)
+    assert (try t.count(used("lead--a1", NOW - fragment.core.ledger.DAY_MS, [("perplexity", 7_500)]), NOW)) == .Ok(0)
+    assert of(t, month) == [line("github", "lead--a1", 1, 0), line("perplexity", "lead--a1", 2, 15_000)]
+    let before = t.clone()
+    for (u, why) in [
+        (used("lead--a1", NOW, []), fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Rows)),
+        (used("lead--a1", NOW, seq.repeat(("a", 0i64), USES_MAX + 1)), fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Rows)),
+        (used("lead--a1", NOW, [("perplexity", -1)]), fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Id)),
+        (used("", NOW, [("perplexity", 0)]), fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Id)),
+        (used("lead--a1", NOW + fragment.core.ledger.CLOCK_SKEW_MS + 1, [("perplexity", 0)]), fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Time)),
+        (used("lead--a1", NOW - 400 * fragment.core.ledger.DAY_MS, [("perplexity", 0)]), fragment.core.ledger.Refused.Stale),
+    ] {
+        assert base.refusal((try t.count(u, NOW))) == why // {u:?}
+    }
+    assert t == before // a refusal counts nothing
+}
+
+/// FIN-616: the hour's spend on shared keys, which replaced the hourly
+/// key pause with a notice. Goal: a swap's charges count in their
+/// five-minute slot, an hour's slots are summed and older ones
+/// forgotten, a call's time past now counts now, and a count says
+/// whether the hour passed a step of its notice ($5, then each
+/// doubling), once a step. Method: swaps across an hour and past it.
+test "an hours spend is counted and its steps said once" {
+    let t = Memory.default()
+    let step = 5_000_000
+    assert !t.spend(used("lead--a1", NOW, [("elevenlabs", step - 1), ("github", 0)]), NOW) // under $5: nothing to tell
+    assert t.spent_hour(NOW) == step - 1
+    assert t.spend(used("lead--a1", NOW, [("xai", 1)]), NOW) // at $5: told
+    assert !t.spend(used("lead--b2", NOW, [("xai", 4_000_000)]), NOW) // $9: the same step, told no more
+    assert t.spend(used("lead--b2", NOW, [("xai", 1_000_000)]), NOW) // $10: the next step, told
+    assert !t.spend(used("lead--b2", NOW, [("github", 0)]), NOW) // nothing spent, nothing told
+    // a call an hour old still counts: the window is a whole hour of slots before now's
+    assert t.spent_hour(NOW + 3_600_000) == 10_000_000 // an hour on, the hour's charges still in it
+    assert t.spent_until(NOW) == .Some((std.i64.div_floor(NOW, SPEND_SLOT_MS) + SPEND_SLOTS + 1) * SPEND_SLOT_MS) // told until the hour's spend falls below its step
+    // the hour passes: its slots go, and the hour starts again
+    let later = NOW + SPEND_SLOT_MS * (SPEND_SLOTS + 1)
+    assert !t.spend(used("lead--a1", later, [("xai", 1)]), later)
+    assert t.spent_hour(later) == 1 // an hour on, only its own
+    assert t.spend.len() == 1 // the older slots forgotten
+    // a call stamped past now counts in now's slot
+    t.spend(used("lead--a1", later + fragment.core.ledger.CLOCK_SKEW_MS, [("xai", 2)]), later)
+    assert t.spent_hour(later) == 3
+}
+
+/// FIN-616, the review's: a spending notice ends when the hour's spend
+/// falls below its step, not when its newest charge ages out: $6 an
+/// hour ago and a cent since end the $5 notice as the $6 ages out.
+/// Method: two slots, the older past the step alone.
+test "a spending notice ends as the spend falls below its step" {
+    let t = Memory.default()
+    let (early, late) = (NOW, NOW + 59 * 60_000)
+    t.spend(used("lead--a1", early, [("xai", 6_000_000)]), early)
+    t.spend(used("lead--a1", late, [("xai", 10_000)]), late)
+    let ends = (std.i64.div_floor(early, SPEND_SLOT_MS) + SPEND_SLOTS + 1) * SPEND_SLOT_MS
+    assert t.spent_until(late) == .Some(ends) // as the $6 ages out, not the cent
+    assert t.spent_hour(ends) == 10_000 // and then the cent alone is left
+    assert t.spent_until(ends) == .None // below the step: no notice
+    // $12, past the $10 step: told until under $5, not under $10
+    t.spend(used("lead--a1", late, [("xai", 5_990_000)]), late)
+    let late_ends = (std.i64.div_floor(late, SPEND_SLOT_MS) + SPEND_SLOTS + 1) * SPEND_SLOT_MS
+    assert t.spent_until(late) == .Some(late_ends) // a step down keeps the notice
+}
+
+/// Goal: thirteen months are kept, and a month full of pairs takes no
+/// new one while each it holds counts on. Method: a count a year on,
+/// and a month filled to `ROWS_MAX`.
+test "months and pairs are bounded" {
+    let t = Memory.default()
+    t.count(used("lead--a1", NOW, [("github", 0)]), NOW)?
+    let later = NOW + 365 * fragment.core.ledger.DAY_MS
+    t.count(used("lead--a1", later, [("github", 0)]), later)?
+    assert Memory.rows(t, fragment.core.ledger.Month.of(NOW)) == 1 // twelve months on, it is kept
+    let later = NOW + 400 * fragment.core.ledger.DAY_MS
+    t.count(used("lead--a1", later, [("github", 0)]), later)?
+    assert Memory.rows(t, fragment.core.ledger.Month.of(NOW)) == 0 // thirteen months on, it is forgotten
+    let month = fragment.core.ledger.Month.of(NOW)
+    let t = Memory.default()
+    for i in 0..ROWS_MAX {
+        t.add(month, "a--$i", "github", 1, 0)
+    }
+    assert (try t.count(used("new--b2", NOW, [("github", 0)]), NOW)) == .Ok(1) // a new pair is not kept
+    assert (try t.count(used("a--0", NOW, [("github", 0)]), NOW)) == .Ok(0) // a pair held counts on
+    assert (Memory.rows(t, month), t.rows.get((month, "a--0", "github"))) == (ROWS_MAX, .Some((2, 0)))
+}
+
+/// Goal: a computer's month from before the move is taken once, whole,
+/// added to what the ledger counted since: sent again (its answer lost,
+/// a restart) it adds nothing; another body under its id is refused,
+/// changing nothing. Method: one hand-over, replayed, then conflicting.
+test "a hand over is taken once" {
+    let t = Memory.default()
+    let month = fragment.core.ledger.Month.of(NOW)
+    t.count(used("lead--a1", NOW, [("perplexity", 7_500)]), NOW)?
+    let owed = TakeUses { id: "c-1:682", month, rows: [row("lead--a1", "perplexity", 3, 22_500), row("gone--z9", "github", 2, 0)] }
+    assert (try t.take(owed, NOW)).is_ok()
+    let once = [line("github", "gone--z9", 2, 0), line("perplexity", "lead--a1", 4, 30_000)]
+    assert of(t, month) == once // added to what was counted since
+    // replay, and a restart: the same store, the same body
+    let kept = t.clone()
+    assert (try t.take(owed, NOW)).is_ok()
+    let again = kept.clone()
+    assert (try again.take(owed, NOW + fragment.core.ledger.DAY_MS)).is_ok()
+    assert of(t, month) == once // taken again, nothing twice
+    let other = TakeUses { rows: [row("lead--a1", "perplexity", 9, 0)], ..owed.clone() }
+    assert base.refusal((try t.take(other, NOW))) == fragment.core.ledger.Refused.ConflictingBody
+    assert t == kept // another body changes nothing
+    // another computer's month adds
+    let theirs = TakeUses { id: "c-2:682", ..owed }
+    assert (try t.take(theirs, NOW)).is_ok()
+    assert of(t, month) == [line("github", "gone--z9", 4, 0), line("perplexity", "lead--a1", 7, 52_500)]
+}
+
+/// Goal: a hand-over is refused whole when malformed, and a month past
+/// what is kept is taken and kept nowhere, so its computer forgets it.
+test "a hand over is checked" {
+    let t = Memory.default()
+    let month = fragment.core.ledger.Month.of(NOW)
+    let ok = TakeUses { id: "c-1:682", month, rows: [row("lead--a1", "github", 1, 0)] }
+    for (o, why) in [
+        (TakeUses { id: "", ..ok.clone() }, fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Id)),
+        (TakeUses { rows: [], ..ok.clone() }, fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Rows)),
+        (TakeUses { rows: seq.repeat(row("lead--a1", "github", 1, 0), OWED_ROWS_MAX + 1), ..ok.clone() }, fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Rows)),
+        (TakeUses { rows: [row("lead--a1", "github", 0, 0)], ..ok.clone() }, fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Id)),
+        (TakeUses { rows: [row("lead--a1", "github", 1, -1)], ..ok.clone() }, fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Id)),
+    ] {
+        assert base.refusal((try t.take(o, NOW))) == why // {o:?}
+    }
+    assert t == Memory.default() // nothing taken
+    let old = TakeUses { id: "c-1:600", month: fragment.core.ledger.Month { v0: month.v0 - MONTHS_KEPT }, ..ok }
+    assert (try t.take(old, NOW)).is_ok()
+    assert (t.rows.len(), t.taken.len()) == (0, 1) // taken, kept nowhere
+}
+
+/// Goal: a month's total is no single call: a computer's month whose
+/// charge for one agent at one provider is past what one call may cost
+/// (`CHARGE_MAX`) is taken whole, never refused, which its computer
+/// would forget (Codex review of #1343). Method: a month at twice it.
+test "a months total past one calls most is taken" {
+    let t = Memory.default()
+    let month = fragment.core.ledger.Month.of(NOW)
+    let big = TakeUses { id: "c-1:682", month, rows: [row("lead--a1", "elevenlabs", 30_000, 2 * fragment.core.price.limits.CHARGE_MAX), row("lead--a1", "github", 2, 0)] }
+    assert (try t.take(big, NOW)).is_ok()
+    assert of(t, month) == [line("elevenlabs", "lead--a1", 30_000, 2 * fragment.core.price.limits.CHARGE_MAX), line("github", "lead--a1", 2, 0)]
+}
+
+/// Goal: what is past the months kept is read as nothing and forgotten,
+/// even for a person whose agents count nothing since: a read writes
+/// nothing, so it leaves it out; a hand-over forgets it as a count does
+/// (Codex review of #1343). Method: a month counted, read thirteen
+/// months on; then a hand-over.
+test "a month past those kept is read as none" {
+    let t = Memory.default()
+    let month = fragment.core.ledger.Month.of(NOW)
+    t.count(used("lead--a1", NOW, [("github", 0)]), NOW)?
+    let later = NOW + 400 * fragment.core.ledger.DAY_MS
+    assert t.read(month, NOW).uses.len() == 1 // kept while in the window
+    assert t.read(month, later).uses == [] // past it, none, with no count since
+    let owed = TakeUses { id: "c-1:695", month: fragment.core.ledger.Month.of(later), rows: [row("lead--a1", "github", 1, 0)] }
+    assert (try t.take(owed, later)).is_ok()
+    assert Memory.rows(t, month) == 0 // a hand-over forgets it
+}
+
+/// Goal: a ledger whose agents count nothing more still forgets the
+/// months past those kept, at its sweep (Codex review of #1343, round
+/// 2). Method: a month counted, swept twelve and then thirteen months on.
+test "the sweep forgets months past those kept" {
+    let t = Memory.default()
+    let month = fragment.core.ledger.Month.of(NOW)
+    t.count(used("lead--a1", NOW, [("github", 0)]), NOW)?
+    t.sweep(NOW + 365 * fragment.core.ledger.DAY_MS)
+    assert Memory.rows(t, month) == 1 // twelve months on, kept
+    t.sweep(NOW + 400 * fragment.core.ledger.DAY_MS)
+    assert Memory.rows(t, month) == 0 // thirteen months on, forgotten
+}
+
+/// A step-6 computer holding `rows` (month, provider, agent, calls,
+/// micros) in its `uses`, as a release before the move wrote them.
+priv fn at_step_6(rows: [(u32, str, str, u64, i64)]) -> fragment.core.migrate.host.Lite needs { rusqlite.Raw } {
+    let db = fragment.core.migrate.host.Lite.new()
+    let six = fragment.core.migrate.stepped(fragment.core.migrate.COMPUTER.steps[..6], fragment.core.migrate.COMPUTER)
+    assert (db.transaction({ db => try db.migrate(six, 0) })) == .Ok(fragment.core.migrate.Ran.Made { version: 6 })
+    for (month, provider, agent, calls, micros) in rows {
+        db.harness("INSERT INTO uses (month, provider, agent, calls, micros) VALUES ($month, '$provider', '$agent', $calls, $micros)")
+    }
+    db
+}
+
+/// What a computer owes, month by month, read as the cell reads it.
+priv fn owed_of(db: fragment.core.migrate.host.Lite) -> Vec<(fragment.core.ledger.Month, Vec<UseRow>)> needs { rusqlite.Raw } {
+    let rows = db.rows("SELECT key, value FROM meta WHERE key LIKE 'uses_owed:%' ORDER BY key") ?? base.broken("meta reads")
+    rows
+        .map({ r =>
+            let month = base.must(js.at(r, "key").as_str().and_then({ move k => (try k.strip_prefix("uses_owed:")).ok() }).and_then({ move m => (try std.num.parse_u32(m)).ok() }), "a month's index")
+            // as the ledger reads a hand-over's rows, which the computer sends as kept
+            (fragment.core.ledger.Month { v0: month }, (shape.decode<Vec<UseRow>>(base.must(js.at(r, "value").as_str(), "text")) ?? base.broken("step 7's rows read as `TakeUses.rows`")))
+        })
+}
+
+/// Every month's rows in one list, each with its month's index.
+priv fn flat_rows(owed: [(fragment.core.ledger.Month, Vec<UseRow>)]) -> Vec<((u32, str, str), (u64, i64))> {
+    let flat: Vec<((u32, str, str), (u64, i64))> = []
+    for (m, rows) in owed {
+        for r in rows {
+            flat.push(((m.v0, r.provider.clone(), r.agent.clone()), (r.calls, r.micros)))
+        }
+    }
+    flat
+}
+
+/// Goal: step 7 drops the computer's `uses` and loses none of its rows:
+/// each month is owed, and the ledger that takes them holds exactly what
+/// the computer held, added to what it counted since the move, once
+/// however often a month is sent again (its answer lost, a restart).
+/// Started again, the step changes nothing; the code of the step before
+/// refuses it (rollback). Method: a step-6 computer holding two agents'
+/// rows over three months, migrated by this code, then by the step
+/// before; its months handed to a ledger, each twice.
+test "step 7 owes every row and the ledger takes each once" {
+    provide { rusqlite.Raw } {
+        let newest = fragment.core.migrate.COMPUTER.steps.len().to_u32()
+        assert fragment.core.migrate.COMPUTER.steps[6].name == "uses_owed" // the drop's step is step 7
+        let (this, last, before) = (fragment.core.ledger.Month.of(NOW).v0, fragment.core.ledger.Month.of(NOW).v0 - 1, fragment.core.ledger.Month.of(NOW).v0 - 12)
+        let held = [
+            (this, "github", "lead--a1", 3u64, 0i64),
+            (this, "perplexity", "lead--a1", 2, 15_000),
+            (this, "perplexity", "gone--z9", 1, 7_500),
+            (last, "elevenlabs", "lead--a1", 4, 90_000),
+            (before, "github", "lead--a1", 9, 0),
+        ]
+        let db = at_step_6(held)
+        assert (db.transaction({ db => try db.migrate(fragment.core.migrate.COMPUTER, 100) })) == .Ok(fragment.core.migrate.Ran.Migrated { from: 6, version: newest })
+        assert db.count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'uses'") == 0 // the table is gone
+        let owed = owed_of(db)
+        let months: Vec<fragment.core.ledger.Month> = owed.map({ pair => let (m, _) = pair; m })
+        assert months == [fragment.core.ledger.Month { v0: before }, fragment.core.ledger.Month { v0: last }, fragment.core.ledger.Month { v0: this }] // each month owed
+        let flat: Vec<((u32, str, str), (u64, i64))> = flat_rows(owed)
+        flat.sort()
+        let expect: Vec<((u32, str, str), (u64, i64))> = seq.map(held, { pair => let (m, p, a, c, x) = pair; ((m, "$p", "$a"), (c, x)) })
+        expect.sort()
+        assert flat == expect // every row owed, as it was held
+        // replay and restart of the step
+        assert (db.transaction({ db => try db.migrate(fragment.core.migrate.COMPUTER, 200) })) == .Ok(fragment.core.migrate.Ran.Current { version: newest })
+        assert owed_of(db) == owed // started again, it owes the same
+        // rollback
+        let six = fragment.core.migrate.stepped(fragment.core.migrate.COMPUTER.steps[..6], fragment.core.migrate.COMPUTER)
+        assert base.refusal((db.transaction({ db => try db.migrate(six, 300) }))) == fragment.core.migrate.SchemaError.Newer { class: "Computer", held: newest, known: 6 } // the release before refuses it
+        // the ledger counted a call since the move; each month taken twice
+        let t = Memory.default()
+        t.count(used("lead--a1", NOW, [("perplexity", 7_500)]), NOW)?
+        for _ in 0..2 {
+            for (month, rows) in owed {
+                assert (try t.take(TakeUses { id: "c-1:${month.v0}", month: month, rows: rows.clone() }, NOW)).is_ok()
+            }
+        }
+        assert of(t, fragment.core.ledger.Month { v0: this }) == [line("github", "lead--a1", 3, 0), line("perplexity", "gone--z9", 1, 7_500), line("perplexity", "lead--a1", 3, 22_500)] // this month: the computer's rows and the call since, once
+        assert of(t, fragment.core.ledger.Month { v0: last }) == [line("elevenlabs", "lead--a1", 4, 90_000)]
+        assert of(t, fragment.core.ledger.Month { v0: before }) == [line("github", "lead--a1", 9, 0)] // the oldest month kept
+        // a wipe makes its life again, as step 7 left it
+        db.transaction({ db => try db.remake(fragment.core.migrate.COMPUTER) })?
+        assert (db.count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'uses'"), db.count("SELECT COUNT(*) FROM meta")) == (0, 0)
+    }
+}
+
+/// Goal: a computer that held no uses owes none and keeps no row.
+test "nothing held owes nothing" {
+    provide { rusqlite.Raw } {
+        let db = at_step_6([])
+        assert (db.transaction({ db => try db.migrate(fragment.core.migrate.COMPUTER, 100) })) == .Ok(fragment.core.migrate.Ran.Migrated { from: 6, version: fragment.core.migrate.COMPUTER.steps.len().to_u32() })
+        assert db.count("SELECT COUNT(*) FROM meta") == 0
+    }
+}
+
+/// Goal: a ledger from before the move gains its uses table, empty, and
+/// the code before refuses it. Method: a step-1 ledger, migrated.
+test "ledger step 2 makes the tally" {
+    provide { rusqlite.Raw } {
+        let db = fragment.core.migrate.host.Lite.new()
+        defer db.close()
+        let one = fragment.core.migrate.stepped(fragment.core.migrate.LEDGER.steps[..1], fragment.core.migrate.LEDGER)
+        assert (db.transaction({ db => try db.migrate(one, 0) })) == .Ok(fragment.core.migrate.Ran.Made { version: 1 })
+        let newest = fragment.core.migrate.LEDGER.steps.len().to_u32()
+        assert (db.transaction({ db => try db.migrate(fragment.core.migrate.LEDGER, 100) })) == .Ok(fragment.core.migrate.Ran.Migrated { from: 1, version: newest })
+        assert db.columns("uses") == ["month", "agent", "provider", "calls", "micros"]
+        assert base.refusal((db.transaction({ db => try db.migrate(one, 200) }))) == fragment.core.migrate.SchemaError.Newer { class: "Ledger", held: newest, known: 1 }
+    }
+}
+
+/// FIN-616: a ledger gains the hour's spend (step 3), empty; a computer
+/// drops its key hour and its caps (step 8), the rows in them gone;
+/// each step again changes nothing, and the release before refuses it.
+/// Method: a step-2 ledger and a step-7 computer holding a key hour.
+test "the hour moves from the computer to the ledger" {
+    provide { rusqlite.Raw } {
+        let ledger = fragment.core.migrate.host.Lite.new()
+        defer ledger.close()
+        let two = fragment.core.migrate.stepped(fragment.core.migrate.LEDGER.steps[..2], fragment.core.migrate.LEDGER)
+        assert (ledger.transaction({ db => try db.migrate(two, 0) })) == .Ok(fragment.core.migrate.Ran.Made { version: 2 })
+        assert (ledger.transaction({ db => try db.migrate(fragment.core.migrate.LEDGER, 100) })) == .Ok(fragment.core.migrate.Ran.Migrated { from: 2, version: 3 })
+        assert ledger.columns("spend_slots") == ["slot", "micros"]
+        assert (ledger.transaction({ db => try db.migrate(fragment.core.migrate.LEDGER, 200) })) == .Ok(fragment.core.migrate.Ran.Current { version: 3 })
+        assert base.refusal((ledger.transaction({ db => try db.migrate(two, 300) }))) == fragment.core.migrate.SchemaError.Newer { class: "Ledger", held: 3, known: 2 }
+        let computer = fragment.core.migrate.host.Lite.new()
+        defer computer.close()
+        let seven = fragment.core.migrate.stepped(fragment.core.migrate.COMPUTER.steps[..7], fragment.core.migrate.COMPUTER)
+        assert (computer.transaction({ db => try db.migrate(seven, 0) })) == .Ok(fragment.core.migrate.Ran.Made { version: 7 })
+        computer.harness("INSERT INTO key_hour (provider, slot, micros) VALUES ('elevenlabs', 1, 5000000)")
+        computer.harness("INSERT INTO key_caps (provider, micros) VALUES ('elevenlabs', 20000000)")
+        let newest = fragment.core.migrate.COMPUTER.steps.len().to_u32()
+        assert (computer.transaction({ db => try db.migrate(fragment.core.migrate.COMPUTER, 100) })) == .Ok(fragment.core.migrate.Ran.Migrated { from: 7, version: newest })
+        assert computer.count("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('key_hour', 'key_caps')") == 0 // both gone
+        assert computer.columns("key_calls") == ["provider", "hour", "used"] // step 9: each key's calls this hour
+        assert (computer.transaction({ db => try db.migrate(fragment.core.migrate.COMPUTER, 200) })) == .Ok(fragment.core.migrate.Ran.Current { version: newest })
+        assert base.refusal((computer.transaction({ db => try db.migrate(seven, 300) }))) == fragment.core.migrate.SchemaError.Newer { class: "Computer", held: newest, known: 7 }
+    }
+}

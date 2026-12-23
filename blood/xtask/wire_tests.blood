@@ -1,0 +1,218 @@
+/// The wire's files: made from Blood's proto the same as the Rust's,
+/// written again unchanged, read back whole, and held to master's.
+namespace fragment.xtask.wire
+
+priv fn root() -> str needs { task.All } {
+    fragment.devstack.repo_root()
+}
+
+priv fn made() -> Generated needs { task.All } {
+    base.sure(try generate(root()), "the wire's files")
+}
+
+priv fn source() -> fragment.xtask.wire.source.Source needs { task.All } {
+    let files = base.sure(try proto_files(root()), "proto's files")
+    base.sure(try fragment.xtask.wire.source.read(files), "proto's source")
+}
+
+/// The document, made from proto's source.
+priv fn document() -> std.json.Value needs { task.All } {
+    base.sure(try fragment.xtask.wire.openapi.document(source()), "the document").doc
+}
+
+priv fn scratch(name: str) -> str needs { task.All } {
+    let dir = paths.join(os.temp_dir(), "fragment-wire-$name-${fragment.devstack.random_hex(6)}")
+    base.sure(try sh.create_dir_all(dir), "a scratch folder")
+    dir
+}
+
+/// How the files stand against `held`, in the words of the refusal if they
+/// are refused.
+priv fn stands(generated: Generated, root: str, held: Option<Base>, ci: bool) -> str needs { task.All } {
+    let read = OnDisk.read(root)
+    verdict(generated, read, held, ci) catch { e => return e.says }
+    ""
+}
+
+/// Blood's proto makes the four files the tree holds, which the Rust's
+/// made, byte for byte: the document, its reference, the lock and the
+/// shell's types.
+test "blood's proto makes the files the rust's does" {
+    provide { task.Host } {
+        let generated = made()
+        for (path, text, was) in each(generated, OnDisk.read(root())) {
+            assert was == .Some(text.clone()) // {path}
+        }
+    }
+}
+
+/// Bytes a route takes or answers are raw bytes in the OpenAPI document:
+/// an empty media type object, no schema, for a part's upload and for the
+/// 200 and 206 of a zip alike. A `type: string` there would tell a reader
+/// to decode text, which a zip's bytes are not.
+test "bytes are raw in the document" {
+    provide { task.Host } {
+        let doc = document()
+        let seen = 0u64
+        for (_, ops) in js.members(js.at(doc, "paths")) {
+            for (_, op) in js.members(ops) {
+                let bodies: Vec<std.json.Value> = []
+                if js.at(op, "x-fragment-takes").as_str() is .Some(media) {
+                    bodies.push(js.at(js.at(js.at(op, "requestBody"), "content"), media))
+                }
+                if js.at(op, "x-fragment-bytes").as_str() is .Some(media) {
+                    for s in ["200", "206"] { bodies.push(js.at(js.at(js.at(js.at(op, "responses"), s), "content"), media)) }
+                }
+                for body in bodies {
+                    assert body == js.obj([]) // {method} {path}: raw bytes, no text schema
+                    seen += 1
+                }
+            }
+        }
+        assert seen == 3 // the part's upload, and the zip's 200 and 206
+    }
+}
+
+test "the files are what proto makes written again unchanged and read back whole" {
+    provide { task.Host } {
+        let generated = made()
+        // replay: the same proto makes the same text
+        let again = made()
+        assert generated.openapi == again.openapi && generated.lock == again.lock && generated.reference == again.reference && generated.typescript == again.typescript
+        let root = scratch("files")
+        assert base.sure(try write_files(root, generated), "written").len() == 5
+        assert base.sure(try write_files(root, generated), "written").is_empty() // a second write writes nothing
+        // restart: what was written reads back as what proto makes, master's or not
+        let base_held = Base { lock: generated.lock.clone(), retired: RETIRED_HEADER.clone(), at: "master" }
+        assert stands(generated, root, .Some(base_held.clone()), true) == ""
+        assert stands(generated, root, .None, false) == ""
+        assert stands(generated, root, .None, true).contains("FRAGMENT_SCHEMA_BASE")
+        // a hand's edit, or a file gone, is refused
+        let lock = paths.join(root, LOCK_PATH)
+        base.sure(try sh.write_text(lock, generated.lock.replace("ListedFragment.title", "ListedFragment.titled")), "written")
+        let refused = stands(generated, root, .Some(base_held.clone()), true)
+        assert refused.contains(LOCK_PATH) && refused.contains("cargo xtask wire") // {refused}
+        base.sure(try sh.remove_file(lock), "removed")
+        assert stands(generated, root, .Some(base_held), true).contains("missing")
+        base.sure(try sh.remove_dir_all(root), "removed")
+    }
+}
+
+test "master holds the lock and its retirements" {
+    provide { task.Host } {
+        let generated = made()
+        let root = scratch("master")
+        let _ = base.sure(try write_files(root, generated), "written")
+        // master held a field this tree renamed: refused, naming it
+        let title = "field ListedFragment.title optional string|null"
+        assert generated.lock.contains("\n$title\n")
+        let renamed = generated.lock.replace(title, "field ListedFragment.titled optional string|null").replace("bound ListedFragment.title default null\n", "")
+        let held = Base { lock: renamed, retired: RETIRED_HEADER.clone(), at: "master" }
+        let refused = stands(generated, root, .Some(held.clone()), true)
+        assert refused.contains("field ListedFragment.titled optional string|null") && refused.contains("removed or renamed") // {refused}
+        // retired on purpose, it passes
+        let line = "retire 2026-11-06 field ListedFragment.titled optional string|null # a test's"
+        let retirements = paths.join(root, RETIRED_PATH)
+        base.sure(try sh.write_text(retirements, "$RETIRED_HEADER$line\n"), "written")
+        assert stands(generated, root, .Some(held), true) == ""
+        // master's retirements stay, as they were
+        let master = Base { lock: generated.lock.clone(), retired: "$RETIRED_HEADER$line\n", at: "master" }
+        base.sure(try sh.write_text(retirements, RETIRED_HEADER), "written")
+        assert stands(generated, root, .Some(master), true).contains("appended")
+        base.sure(try sh.remove_dir_all(root), "removed")
+    }
+}
+
+/// Every fact of a route the document names, every `$ref` resolves, each
+/// operation is named once, and its only extensions are `x-fragment-*`.
+test "the document is whole" {
+    provide { task.Host } {
+        let generated = made()
+        let lock = generated.lock.lines()
+        for fact in [
+            "route fragments.list GET /api/fragments",
+            "route fragments.list response FragmentList",
+            "route live.open sends LiveIn",
+            "route live.open receives LiveOut",
+            "field ListedFragment.title optional string|null",
+            "field FragmentStatus.viewToken required string|null",
+            "type LiveOut out union(type) open",
+            "type ErrorCode out enum open",
+            "type Reason out enum open",
+            "type PostRecord in object closed",
+            "type Role out enum",
+            "extends LiveOut.record ChannelRecord",
+        ] {
+            assert seq.has(lock, fact) // the lock holds {fact}
+        }
+        let doc = base.sure(try js.parse(generated.openapi), "a document")
+        let schemas = js.at(js.at(doc, "components"), "schemas")
+        let ids: sorted.Set<str> = sorted.Set.new()
+        for (_, item) in js.members(js.at(doc, "paths")) {
+            for (_, op) in js.members(item) {
+                assert ids.insert(js.word(op, "operationId")) // {} twice
+            }
+        }
+        assert ids.len() == fragment.proto.routes.ROUTES.len()
+        walk(doc, schemas)
+    }
+}
+
+priv fn walk(v: std.json.Value, schemas: std.json.Value) {
+    match v {
+        .Object { .. } => {
+            for (k, v) in js.members(v) {
+                if k.starts_with("x-") {
+                    assert k.starts_with("x-fragment-") // {k}: only x-fragment-* extensions
+                }
+                if k == "$$ref" {
+                    let of = v.as_str() ?? ""
+                    assert of.starts_with(fragment.xtask.wire.openapi.COMPONENTS) // a ref names a component
+                    assert js.at(schemas, base.cut_start(of, fragment.xtask.wire.openapi.COMPONENTS)) is .Object { .. } // {name} resolves
+                }
+                walk(v, schemas)
+            }
+        }
+        .List { .. } => { for item in js.items(v) { walk(item, schemas) } }
+        _ => {}
+    }
+}
+
+/// The wire's own types are read from blood/proto's source: each by its own
+/// namespace's name (`live.Query`, not `search.Query`), the fallbacks of
+/// its enums the lock's facts, and nothing a route does not reach.
+test "the wires types are read from their source" {
+    provide { task.Host } {
+        let made = base.sure(try fragment.xtask.wire.openapi.document(source()), "the document")
+        let tests = base.sure(try proto_tests(root()), "proto's tests")
+        let facts = base.sure(try fragment.xtask.wire.source.guard(made.out, made.inn, tests), "the wire's types")
+        assert facts == ["other Author other", "other FragmentKind other"] // the wire's input fallbacks: a record's author (FIN-615) and a fragment's kind
+        let reached = seq.joined(made.out.reached(), made.inn.reached())
+        for t in ["fragment.proto.live.Answer", "fragment.proto.live.Subscribe", "fragment.proto.live.Query", "fragment.proto.Reason", "fragment.proto.ErrorBody", "fragment.proto.routes.ListWatchFrame"] {
+            assert seq.has(reached, t) // {t} reached: {reached:?}
+        }
+        for t in ["fragment.proto.routes.Answer", "fragment.proto.search.Query", "fragment.proto.live.Cursor"] {
+            assert !seq.has(reached, t) // {t} is no wire type: {reached:?}
+        }
+        // a listed codec whose test is gone is refused
+        let refused = base.refusal(try fragment.xtask.wire.source.guard(made.out, made.inn, sorted.Set.new())).says
+        assert refused.contains("its test, `refusal reasons serialize and are add only`, is none of proto's") // {refused}
+    }
+}
+
+/// The wire's own defaults hold, and every optional field's default the
+/// lock records is reached from a route, so none goes unread.
+test "the wires defaults hold every one" {
+    provide { task.Host } {
+        let doc = document()
+        let lock = base.sure(try fragment.xtask.wire.lock.project(doc), "a lock")
+        let held = base.sure(try fragment.xtask.wire.defaults.hold(doc, lock), "held")
+        for field in ["ListedFragment.dock", "ListedFragment.unread", "OpDecl.ephemeral", "PageError.source", "ErrorBody.reason", "LiveIn.presence.data", "LiveOut.draft.thinking"] {
+            assert held.contains(field) // {field} held: {held:?}
+        }
+        // one no sample reaches is named, as a parameter's default is: no type reads it
+        let lock = "field X.f optional boolean\nbound X.f default true\nfield a.get.query.q optional string\nbound a.get.query.q default \"x\"\n"
+        assert fragment.xtask.wire.defaults.unheld(lock, sorted.Set.new()) == ["X.f", "a.get.query.q"]
+        assert fragment.xtask.wire.defaults.unheld(lock, sorted.Set.of(["X.f"])) == ["a.get.query.q"]
+    }
+}

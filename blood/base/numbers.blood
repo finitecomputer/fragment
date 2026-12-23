@@ -1,0 +1,81 @@
+/// A number's text as serde_json's `Value` keeps it: a whole number within
+/// `u64` or `i64` as it is, any other as the double it reads (its own fast
+/// way, a bit off the nearest one now and then) and writes back.
+namespace js
+
+/// None: past a double's range, which serde_json refuses.
+pub fn settled(text: str) -> Option<str> {
+    let b = std.bytes.of_str(text)
+    let minus = b.len() > 0 && b[0] == '-'
+    let from = if minus { 1u64 } else { 0u64 }
+    if b[from..b.len()].all({ c => std.text.is_ascii_digit(c) }) {
+        match (try std.num.parse_u64(text[from..text.len()])).ok() {
+            .Some(n) if !minus || n > 0 && n <= 9_223_372_036_854_775_808 => return .Some(text.clone()),
+            _ => {}
+        }
+    }
+    let p = parts(b, from)?
+    let x = double(p.0, p.1)?
+    .Some(std.json.encode(if minus { -x } else { x }))
+}
+
+/// A number's digits, as many as a `u64` holds, and its power of ten.
+fn parts(b: [u8], from: u64) -> Option<(u64, i64)> {
+    let digits = 0u64
+    let power = 0i64
+    let i = from
+    let full = false
+    while i < b.len() && std.text.is_ascii_digit(b[i]) {
+        full = full || !fits(digits, b[i])
+        if full { power += 1 } else { digits = digits * 10 + (b[i] - '0').to_u64() }
+        i += 1
+    }
+    if i < b.len() && b[i] == '.' {
+        i += 1
+        full = false
+        while i < b.len() && std.text.is_ascii_digit(b[i]) {
+            full = full || !fits(digits, b[i])
+            if !full {
+                digits = digits * 10 + (b[i] - '0').to_u64()
+                power -= 1
+            }
+            i += 1
+        }
+    }
+    if i >= b.len() {
+        return .Some((digits, power))
+    }
+    let down = b[i + 1] == '-'
+    let raised = 0i64
+    for c in b[i + 1..b.len()] {
+        if std.text.is_ascii_digit(c) {
+            raised = raised * 10 + (c - '0').to_i64()
+        }
+        if raised > 2_147_483_647 {
+            return if digits > 0 && !down { .None } else { .Some((0, 0)) }
+        }
+    }
+    .Some((digits, power + (if down { -raised } else { raised })))
+}
+
+fn fits(digits: u64, next: u8) -> bool {
+    digits < 1_844_674_407_370_955_161 || digits == 1_844_674_407_370_955_161 && next <= '5'
+}
+
+fn double(digits: u64, power: i64) -> Option<f64> {
+    let x = digits.to_f64()
+    let left = power
+    while left < -308 && x != 0.0 {
+        x = x / 1e308
+        left += 308
+    }
+    if x == 0.0 {
+        return .Some(x)
+    }
+    if left > 308 {
+        return .None
+    }
+    let ten = base.sure(try std.num.parse_f64("1e${if left < 0 { -left } else { left }}"), "a power of ten is a double")
+    x = if left < 0 { x / ten } else { x * ten }
+    if std.f64.is_infinite(x) { .None } else { .Some(x) }
+}

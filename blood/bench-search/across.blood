@@ -1,0 +1,455 @@
+/// The quality gate for a question across fragments (FIN-238, decision 5):
+/// the corpus cut by its top-level folder (a wiki: one brain each, as a
+/// parent brain's children are), each searched as a fragment's own index
+/// searches (`fragment_core::search_index`, over chunks cut by
+/// `fragment_core::searchable::chunked`, as cell/src/search_index.rs runs
+/// them), merged by the route's own code (`fragment_core::across::merge`),
+/// and scored against one index over the whole corpus built for the test,
+/// and against Finite Brain's hybrid.
+namespace fragment.bench_search.across
+
+/// What a brain sends of a page (templates/brain/app.mjs `source`): the
+/// headings above a section, and the bytes of each field.
+priv const CONTEXT_MAX: u64 = 8
+priv const TITLE_MAX_BYTES: u64 = 512
+priv const HEADING_MAX_BYTES: u64 = 512
+priv const CONTEXT_ITEM_MAX_BYTES: u64 = 256
+priv const FIELD_MAX_BYTES: u64 = 64
+
+/// At most `max` bytes of `text`, cut at a whole character (app.mjs `clip`).
+priv fn clip(text: str, max: u64) -> str {
+    text[..text.floor_char_boundary(std.num.min(text.len(), max))].clone()
+}
+
+/// Text as the index takes it: no control characters but newlines and
+/// tabs (app.mjs `clean`).
+priv fn clean(text: str) -> str {
+    base.keep_chars(text.replace("\r\n", "\n").replace("\r", "\n"), { c =>
+        let u: u32 = c
+        !(u <= 8 || u >= 0x0b && u <= 0x1f || u == 0x7f)
+    })
+}
+
+/// The wiki a page is in, as the brain names it (app.mjs `wikiOf`): its
+/// top-level folder, or none at the root.
+priv fn wiki_field(path: str) -> str {
+    match base.split_once(path, "/") { .Some(cut) => clip(clean(cut.0), FIELD_MAX_BYTES), .None => "" }
+}
+
+/// The fragment a page is in when the corpus is cut by wiki: its top-level
+/// folder, or `.` for a page at the root.
+pub fn wiki_of(path: str) -> str {
+    match base.split_once(path, "/") { .Some(cut) => cut.0.clone(), .None => "." }
+}
+
+/// A page as the brain writes it to its index (app.mjs `source`, held to
+/// it by the parity fixtures): its path the source, its title clipped, its
+/// wiki a field, and each section whose text is something once its wiki
+/// links read as their words and it is cleaned, with the headings above it
+/// as context, each clipped.
+pub fn upsert(marks: fragment.bench_search.corpus.Marks, page: fragment.bench_search.corpus.Page, sections: [fragment.bench_search.corpus.Section]) -> (fragment.proto.search.Upsert, Vec<str>) {
+    let title = if sections.is_empty() { fragment.bench_search.corpus.stem(marks, page.path) } else { sections[0].title.clone() }
+    let out: Vec<fragment.proto.search.Section> = []
+    let ids: Vec<str> = []
+    for i in 0..sections.len {
+        let text = clean(fragment.bench_search.corpus.link_words(marks, sections[i].body))
+        if base.trim(text).is_empty() {
+            continue
+        }
+        let above = sections[i].ancestry.clone()
+        let context: Vec<str> = seq.after(above, above.len() - std.num.min(above.len(), CONTEXT_MAX)).map({ a => clip(clean(a), CONTEXT_ITEM_MAX_BYTES) })
+        let heading: Option<str> = if sections[i].heading is .Some(h) && !h.is_empty() { .Some(clip(clean(h), HEADING_MAX_BYTES)) } else { .None }
+        out.push(fragment.proto.search.Section { id: "s$i", text, heading, context, at: .None, location: .None })
+        ids.push(sections[i].id.clone())
+    }
+    let wiki = wiki_field(page.path)
+    let fields: sorted.Map<str, str> = if wiki.is_empty() { sorted.Map.new() } else { sorted.Map.of([("wiki", wiki)]) }
+    let up = fragment.proto.search.Upsert { source: page.path.clone(), revision: "r", replaces: .None, title: .Some(clip(clean(title), TITLE_MAX_BYTES)), at: .None, fields, sections: out, fence: .None }
+    (up, ids)
+}
+
+/// One page's chunks: what each embeds (`input`), its words, and its
+/// section (the bench's section id).
+pub struct Cut {
+    pub title: str,
+    pub chunks: Vec<(str, fragment.core.searchable.Chunk, Option<str>, str)>,
+}
+
+/// Every page's chunks, as a slot of `window` tokens and `prefix` cuts them.
+pub fn cut(marks: fragment.bench_search.corpus.Marks, pages: [(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)], window: u32, prefix: Option<str>) -> Vec<Cut> {
+    seq.map(pages, { pair =>
+        let (up, ids) = upsert(marks, pair.0, pair.1)
+        let chunks: Vec<(str, fragment.core.searchable.Chunk, Option<str>, str)> = []
+        for c in fragment.core.searchable.chunked(up, window, prefix) {
+            chunks.push((ids[c.section].clone(), c.clone(), up.sections[c.section].heading.clone(), std.text.join(up.sections[c.section].context, "\n")))
+        }
+        Cut { title: up.title.clone() ?? "", chunks }
+    })
+}
+
+/// A fragment's index as the cell keeps it: its chunks' words in FTS5 (the
+/// same table, tokenizer and field weights), their vectors held as signs
+/// and int8. `free` it: it keeps a database open.
+pub struct Index {
+    priv conn: rusqlite.Connection,
+    /// Each chunk (its rowid, from 1) its section's id.
+    priv section_of: Vec<str>,
+    priv codes: Vec<u8>,
+    priv q: Vec<Vec<i8>>,
+    /// Each chunk's float vector, unit length: only the bench's diagnosis
+    /// reads it (`Variant::exact`), the cell keeps signs and int8.
+    priv units: Vec<Vec<f32>>,
+    priv width: u64,
+    /// Its searches, prepared once (the Rust asks `prepare_cached` for each
+    /// at every use): one word's chunks, one word in one chunk, and the best
+    /// chunks of an expression.
+    priv of_word: rusqlite.Statement,
+    priv in_chunk: rusqlite.Statement,
+    priv ranked: rusqlite.Statement,
+}
+
+/// What SQLite refused, in its words.
+priv fn said(e: rusqlite.Error) -> base.Oops { base.oops(e.says) }
+
+/// What the bench's diagnosis changes in a search: an exact float meaning
+/// leg (none of the cell's signs and int8), and each leg's depth.
+@derive(Copy)
+pub struct Variant {
+    pub exact: bool,
+    pub depth: u64,
+}
+
+impl std.Default for Variant {
+    fn default() -> Variant {
+        Variant { exact: false, depth: fragment.core.search_index.DEPTH }
+    }
+}
+
+/// One section an index answered: its place in its own answer, by words
+/// and by meaning (as a fragment's `/search/asked` answer names them).
+pub struct Hit {
+    pub section: str,
+    pub lexical: Option<u64>,
+    /// Its best chunk's BM25 by words: comparable across fragments only
+    /// when scored with pooled statistics (`Pooled`).
+    pub score: Option<f64>,
+    pub cosine: Option<f64>,
+    /// The chunk its words matched best, when they matched.
+    pub chunk: Option<i64>,
+}
+
+/// Word statistics pooled across the fragments a question asks (what each
+/// child's `fts5vocab` would give the route): their chunks in all, and in
+/// how many each of the question's words occurs.
+pub struct Pooled {
+    priv chunks: f64,
+    priv with: Map<str, f64>,
+}
+
+pub fn Pooled.of(fragments: [Index], q: str) -> Pooled needs { rusqlite.Raw } fails { base.Oops } {
+    let with: Map<str, f64> = Map.new()
+    let chunks = 0.0
+    for f in fragments {
+        for w in fragment.core.search_index.words_of(q) {
+            let was = with.lookup(w) ?? 0.0
+            with.insert(w.clone(), was + f.holding(w)?.to_f64())
+        }
+        chunks += f.chunks().to_f64()
+    }
+    Pooled { chunks, with }
+}
+
+/// The index of `which` of `cuts`.
+pub fn Index.build(path: str, cuts: [Cut], which: [u64], vector_of: Map<str, Vec<f32>>, dims: u64) -> Index needs { os.All, rusqlite.Raw } fails { base.Oops } {
+    let _ = try files.remove_file(path)
+    let conn = rusqlite.Connection.open(path) catch { e => fail said(e) }
+    let made = try Index.over(conn, cuts, which, vector_of, dims)
+    if made is .Err(_) { let _ = try conn.close() }
+    made?
+}
+
+/// The index, in a database just opened.
+priv fn Index.over(conn: rusqlite.Connection, cuts: [Cut], which: [u64], vector_of: Map<str, Vec<f32>>, dims: u64) -> Index needs { rusqlite.Raw } fails { base.Oops } {
+    conn.execute_batch(
+        "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;
+             CREATE VIRTUAL TABLE chunk_words USING fts5(title, heading, context, body, content = '', contentless_delete = 1, tokenize = 'unicode61 remove_diacritics 2');",
+    ) catch { e => fail said(e) }
+    let of_word = conn.prepare("SELECT rowid, -bm25(chunk_words, 4.0, 3.0, 2.0, 1.0) FROM chunk_words WHERE chunk_words MATCH ?") catch { e => fail said(e) }
+    let in_chunk = conn.prepare("SELECT -bm25(chunk_words, 4.0, 3.0, 2.0, 1.0) FROM chunk_words WHERE chunk_words MATCH ? AND rowid = ?") catch { e => fail said(e) }
+    let ranked = conn.prepare("SELECT rowid, -bm25(chunk_words, 4.0, 3.0, 2.0, 1.0) AS score FROM chunk_words WHERE chunk_words MATCH ? ORDER BY score DESC, rowid LIMIT ?") catch { e => fail said(e) }
+    let ix = Index { conn: conn.clone(), section_of: [], codes: [], q: [], units: [], width: fragment.core.search_index.code_bytes(dims), of_word, in_chunk, ranked }
+    conn.execute_batch("BEGIN DEFERRED") catch { e => fail said(e) }
+    let ins = conn.prepare("INSERT INTO chunk_words (rowid, title, heading, context, body) VALUES (?, ?, ?, ?, ?)") catch { e => fail said(e) }
+    defer ins.finalize()
+    for at in which {
+        for (section, chunk, heading, context) in cuts[at].chunks {
+            let v = vector_of.get_view(chunk.hash) ?? fail base.oops("a chunk was not embedded")
+            let held = fragment.core.search_index.hold(v[..]) ?? fail base.oops("a chunk's vector has no direction")
+            ix.section_of.push(section.clone())
+            let rowid = ix.section_of.len()
+            ins.execute([sql.of(rowid), sql.of(cuts[at].title), sql.of(heading.clone()), sql.of(context), sql.of(chunk.text)]) catch { e => fail said(e) }
+            ix.codes.push_bytes(held.code)
+            ix.q.push(held.q)
+            ix.units.push(base.must(fragment.core.search_index.unit(v[..]), "a held vector has a direction"))
+        }
+    }
+    conn.execute_batch("COMMIT") catch { e => fail said(e) }
+    ix
+}
+
+pub fn Index.free(move me: Index) needs { rusqlite.Raw } {
+    me.of_word.finalize()
+    me.in_chunk.finalize()
+    me.ranked.finalize()
+    let _ = try me.conn.close()
+}
+
+pub fn Index.chunks(me: Index) -> u64 {
+    me.section_of.len()
+}
+
+/// `name`'s place among `names`, put there if it is new.
+priv fn key_of(mut keys: Map<str, i64>, mut names: Vec<str>, name: str) -> i64 {
+    if keys.lookup(name) is .Some(at) { return at }
+    names.push(name.clone())
+    let at = names.len().to_i64() - 1
+    keys.insert(name.clone(), at)
+    at
+}
+
+/// The section of chunk `rowid`, as the index's own `section` id: its
+/// place among the sections, which is what `fuse` groups by.
+priv fn Index.section_key(me: Index, mut keys: Map<str, i64>, mut names: Vec<str>, rowid: i64) -> i64 {
+    key_of(mut keys, mut names, me.section_of[rowid.to_u64() - 1])
+}
+
+/// Each chunk `s` answers with its score.
+priv fn scores(s: rusqlite.Statement, binds: [rusqlite.Value]) -> Vec<(i64, f64)> needs { rusqlite.Raw } fails { rusqlite.Error } {
+    let out: Vec<(i64, f64)> = []
+    s.query(binds)?
+    while s.next()? is .Some(r) { out.push((r.get<i64>(0)?, r.get<f64>(1)?)) }
+    out
+}
+
+/// The words leg with pooled statistics: each word's BM25 here (FTS5's,
+/// with this index's IDF and lengths) rescaled to the pooled IDF, summed
+/// over the question's words. With this index's own statistics it is
+/// the OR query's BM25 exactly (FTS5 sums its phrases' scores).
+priv fn Index.lexical_pooled(me: Index, q: str, pooled: Pooled) -> Vec<(i64, f64)> needs { rusqlite.Raw } fails { base.Oops } {
+    let score: Map<i64, f64> = Map.new()
+    let n_all = me.chunks().to_f64()
+    for w in fragment.core.search_index.words_of(q) {
+        let rows = scores(me.of_word, [sql.of(fragment.core.search_index.phrase(w))]) catch { e => fail said(e) }
+        let here = fragment.core.across.idf(n_all, rows.len().to_f64())
+        let all = fragment.core.across.idf(pooled.chunks, pooled.with.lookup(w) ?? 0.0)
+        for (chunk, s) in rows {
+            let was = score.lookup(chunk) ?? 0.0
+            score.insert(chunk, was + s * all / here)
+        }
+    }
+    let out: Vec<(i64, f64)> = []
+    score.for_each({ chunk, s => out.push((chunk, s)) })
+    out.sort_by({ a, b => nums.total_cmp(b.1, a.1).then(a.0.cmp(b.0)) })
+    out.truncate(fragment.core.search_index.DEPTH)
+    out
+}
+
+/// How many of its chunks hold `word` (FTS5's count, as its BM25
+/// weighs the word; cell/src/search_index.rs `word_stats`).
+priv fn Index.holding(me: Index, word: str) -> u64 needs { rusqlite.Raw } fails { base.Oops } {
+    let row = me.conn.query_row("SELECT count(*) FROM chunk_words WHERE chunk_words MATCH ?", [sql.of(fragment.core.search_index.phrase(word))]) catch { e => fail said(e) }
+    let n = row.get<i64>(0) catch { e => fail said(e) }
+    nums.to_u64(n) ?? fail base.oops("out of range integral type conversion attempted")
+}
+
+/// Each of `words` in `chunk`: its BM25 there alone (FTS5's, with this
+/// index's IDF and lengths; 0 when the chunk lacks it), as
+/// cell/src/search_index.rs `word_scores` answers it.
+priv fn Index.word_scores(me: Index, chunk: i64, words: [str]) -> Vec<f64> needs { rusqlite.Raw } {
+    let out: Vec<f64> = []
+    for w in words {
+        let row = try me.in_chunk.rows([sql.of(fragment.core.search_index.phrase(w)), sql.of(chunk)])
+        out.push(match row {
+            .Ok(found) => if found.is_empty() { 0.0 } else { found[0].get<f64>(0) ?? 0.0 },
+            .Err(_) => 0.0,
+        })
+    }
+    out
+}
+
+/// Its answer to `/search/asked` (cell/src/searchable.rs), as the route
+/// reads it: its best `limit` hits by its own statistics, each found by
+/// words with each word's BM25 in its best chunk, and what it knows of
+/// the question's words.
+pub fn Index.asked(me: Index, q: str, question: [f32], limit: u64, space: fragment.proto.search.Space) -> std.json.Value needs { rusqlite.Raw } fails { base.Oops } {
+    let words = fragment.core.search_index.words_of(q)
+    let results: Vec<std.json.Value> = []
+    let hits = me.search(q, question, limit)?
+    for i in 0..hits.len() {
+        let hit = js.obj([("rank", js.of(i + 1)), ("section", js.text(hits[i].section))])
+        if hits[i].lexical is .Some(rank) && hits[i].score is .Some(bm25) && hits[i].chunk is .Some(chunk) {
+            js.put(mut hit, "lexical", js.obj([("rank", js.of(rank)), ("bm25", js.of(bm25))]))
+            js.put(mut hit, "words", js.of(me.word_scores(chunk, words)))
+        }
+        if hits[i].cosine is .Some(cosine) {
+            js.put(mut hit, "semantic", js.obj([("cosine", js.of(cosine))]))
+        }
+        results.push(hit)
+    }
+    let with: Vec<u64> = []
+    for w in words { with.push(me.holding(w)?) }
+    js.obj([
+        ("results", js.list(results)),
+        ("semantic", js.text("on")),
+        ("indexed", js.yes(true)),
+        ("space", js.of(space)),
+        ("scheme", js.text(fragment.proto.search.SCHEME)),
+        ("words", js.obj([("words", js.of(words)), ("chunks", js.of(me.chunks())), ("with", js.of(with))])),
+    ])
+}
+
+/// The question, answered as cell/src/search_index.rs's `search` does,
+/// its best `limit` sections.
+pub fn Index.search(me: Index, q: str, question: [f32], limit: u64) -> Vec<Hit> needs { rusqlite.Raw } fails { base.Oops } {
+    me.search_with(q, question, limit, .None)?
+}
+
+/// `search`, its words leg scored with `pooled` statistics when given.
+pub fn Index.search_with(me: Index, q: str, question: [f32], limit: u64, pooled: Option<Pooled>) -> Vec<Hit> needs { rusqlite.Raw } fails { base.Oops } {
+    me.search_variant(q, question, limit, pooled, Variant.default(), .None)?
+}
+
+/// `search`, changed in one way for the bench's diagnosis (C): an exact
+/// float meaning leg, legs of another depth, or another words leg's
+/// sections (`words`, best first).
+pub fn Index.search_variant(me: Index, q: str, question: [f32], limit: u64, pooled: Option<Pooled>, variant: Variant, words: Option<Vec<str>>) -> Vec<Hit> needs { rusqlite.Raw } fails { base.Oops } {
+    let keys: Map<str, i64> = Map.new()
+    let names: Vec<str> = []
+    // the words leg: the best DEPTH chunks by BM25 over their fields (title 4, heading 3, context 2, body 1)
+    let lexical: Vec<fragment.core.search_index.Found> = []
+    if words is .Some(sections) {
+        // another engine's words leg, its sections in its order (each its own placeholder chunk)
+        for n in 0..std.num.min(sections.len(), variant.depth) {
+            let section = key_of(mut keys, mut names, sections[n])
+            lexical.push(fragment.core.search_index.Found { section, chunk: -n.to_i64() - 1, score: -n.to_f64() })
+        }
+    } else if pooled is .Some(pooled) {
+        for (chunk, score) in me.lexical_pooled(q, pooled)? {
+            lexical.push(fragment.core.search_index.Found { section: me.section_key(mut keys, mut names, chunk), chunk, score })
+        }
+    } else if fragment.core.search_index.match_of(q) is .Some(words) {
+        let rows = scores(me.ranked, [sql.of(words), sql.of(variant.depth)]) catch { e => fail said(e) }
+        for (chunk, score) in rows {
+            lexical.push(fragment.core.search_index.Found { section: me.section_key(mut keys, mut names, chunk), chunk, score })
+        }
+    }
+    // the meaning leg: every sign code against the question, the best `candidates` reranked by int8
+    let semantic: Vec<fragment.core.search_index.Found> = []
+    if fragment.core.search_index.unit(question) is .Some(unit) {
+        let scored: Vec<(i64, f32)> = []
+        if variant.exact {
+            for i in 0..me.units.len() { scored.push((i.to_i64() + 1, dot(me.units[i], unit))) }
+            for (chunk, cosine) in fragment.core.search_index.best(scored, variant.depth) {
+                semantic.push(fragment.core.search_index.Found { section: me.section_key(mut keys, mut names, chunk), chunk, score: cosine.to_f64() })
+            }
+        } else {
+            let held = base.must(fragment.core.search_index.hold(unit), "a unit vector is held")
+            let table = fragment.core.search_index.Table.of(unit)
+            for i in 0..me.codes.len() / me.width { scored.push((i.to_i64() + 1, table.score(me.codes[i * me.width..(i + 1) * me.width]))) }
+            let first = fragment.core.search_index.best(scored, fragment.core.search_index.candidates(me.chunks()))
+            let reranked: Vec<(i64, f32)> = first.map({ pair => (pair.0, fragment.core.search_index.dot(held.q, me.q[pair.0.to_u64() - 1]).to_f32()) })
+            for (chunk, dot) in fragment.core.search_index.best(reranked, variant.depth) {
+                semantic.push(fragment.core.search_index.Found { section: me.section_key(mut keys, mut names, chunk), chunk, score: fragment.core.search_index.cosine(dot.to_i32()) })
+            }
+        }
+    }
+    fragment.core.search_index.fuse(lexical, semantic, limit).map({ f =>
+        Hit {
+            section: names[f.section.to_u64()].clone(),
+            lexical: f.lexical.map({ move p => p.rank }),
+            score: f.lexical.map({ move p => p.score }),
+            cosine: f.semantic.map({ move p => p.score }),
+            chunk: f.lexical.map({ move _p => f.chunk }),
+        }
+    })
+}
+
+/// `a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>()`.
+pub fn dot(a: [f32], b: [f32]) -> f32 {
+    // `iter().sum()` of floats starts at -0.0.
+    let sum = -0.0f32
+    for i in 0..std.num.min(a.len, b.len) { sum += a[i] * b[i] }
+    sum
+}
+
+/// The question across `fragments`, as the route merges their answers:
+/// each asked for `asked_limit(k)`, the best `k` of all.
+pub fn federated(fragments: [Index], q: str, question: [f32], k: u64) -> Vec<str> needs { rusqlite.Raw } fails { base.Oops } {
+    let asked = fragment.core.across.asked_limit(k)
+    let answers: Vec<Vec<Hit>> = []
+    for f in fragments { answers.push(f.search(q, question, asked)?) }
+    let legs: Vec<Vec<fragment.core.across.Legs>> = []
+    for hits in answers {
+        legs.push(seq.range(0, hits.len()).map({ i => fragment.core.across.Legs { rank: i + 1, lexical: hits[i].lexical, cosine: hits[i].cosine } }))
+    }
+    fragment.core.across.merge(legs, k).map({ p => answers[p.fragment][p.hit].section.clone() })
+}
+
+/// A prototype of the route's merge with pooled word statistics (FIN-238,
+/// the bench's B): each fragment's words leg scored with `Pooled`, so BM25
+/// compares across fragments and the words list sorts by score, as the
+/// meaning list sorts by cosine; then reciprocal rank fusion, as
+/// `across::merge`. The route's merge is unchanged; this measures whether
+/// changing it would pay.
+pub fn federated_pooled(fragments: [Index], q: str, question: [f32], k: u64) -> Vec<str> needs { rusqlite.Raw } fails { base.Oops } {
+    let pooled: Option<Pooled> = .Some(Pooled.of(fragments, q)?)
+    let asked = fragment.core.across.asked_limit(k)
+    let answers: Vec<Vec<Hit>> = []
+    for f in fragments { answers.push(f.search_with(q, question, asked, pooled)?) }
+    merge_by_score(answers, k)
+}
+
+/// B in one round (FIN-238, the bench's B′), as the route runs it since
+/// #954: each fragment answers its usual best `asked_limit(k)` by its own
+/// statistics, with its chunk count, how many of its chunks hold each of
+/// the question's words, and each hit's words as its best chunk holds them
+/// (`Index::asked`); the route reads each answer (`across::reached`),
+/// ranks the hits found by words with the pooled IDF
+/// (`across::pool_words`), and merges (`across::merge`). No second round,
+/// so no hit a fragment did not return.
+pub fn federated_rescored(fragments: [Index], q: str, question: [f32], k: u64) -> Vec<str> needs { rusqlite.Raw } fails { base.Oops } {
+    let space = fragment.proto.search.Space { model: "bench", dimensions: question.len.to_u32(), version: .None, document_prefix: .None, query_prefix: .None }
+    let asked = fragment.core.across.asked_limit(k)
+    let replies: Vec<fragment.core.across.Reply> = []
+    for f in fragments { replies.push(fragment.core.across.reached(200, js.bytes_of(f.asked(q, question, asked, space)?), .Some(space.clone()))) }
+    let legs: Vec<Vec<fragment.core.across.Legs>> = []
+    for r in replies {
+        legs.push(seq.range(0, r.hits.len()).map({ i => fragment.core.across.legs(r.hits[i], i, r.cosines) }))
+    }
+    fragment.core.across.pool_words(fragment.core.search_index.words_of(q), replies, mut legs)
+    fragment.core.across.merge(legs, k).map({ p => js.word(replies[p.fragment].hits[p.hit], "section") })
+}
+
+/// The answers merged with their words scores comparable: the words list
+/// by score, the meaning list by cosine, then reciprocal rank fusion.
+priv fn merge_by_score(answers: [Vec<Hit>], k: u64) -> Vec<str> {
+    // each hit's fragment, its place there, its words' score and its cosine
+    let all: Vec<(u64, u64, Option<f64>, Option<f64>)> = []
+    for f in 0..answers.len {
+        for i in 0..answers[f].len() { all.push((f, i, answers[f][i].score, answers[f][i].cosine)) }
+    }
+    let cosine: Vec<f64> = all.map({ h => h.3 ?? -std.f64.INFINITY })
+    let lexical: Vec<u64> = seq.range(0, all.len()).filter({ i => all[i].2.is_some() })
+    lexical.sort_by({ a, b => nums.total_cmp(all[b].2 ?? 0.0, all[a].2 ?? 0.0).then(nums.total_cmp(cosine[b], cosine[a])).then(all[a].0.cmp(all[b].0)).then(all[a].1.cmp(all[b].1)) })
+    let semantic: Vec<u64> = seq.range(0, all.len()).filter({ i => all[i].3.is_some() })
+    semantic.sort_by({ a, b => nums.total_cmp(cosine[b], cosine[a]).then(all[a].0.cmp(all[b].0)).then(all[a].1.cmp(all[b].1)) })
+    let score: Vec<f64> = seq.repeat(0.0, all.len())
+    for list in [lexical, semantic] {
+        for n in 0..list.len() {
+            score[list[n]] += 1.0 / (fragment.core.across.RRF_K + (n + 1).to_f64())
+        }
+    }
+    let order = seq.range(0, all.len())
+    order.sort_by({ a, b => nums.total_cmp(score[b], score[a]).then(all[a].0.cmp(all[b].0)).then(all[a].1.cmp(all[b].1)) })
+    seq.first_of(order, k).map({ i => answers[all[i].0][all[i].1].section.clone() })
+}

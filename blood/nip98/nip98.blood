@@ -1,0 +1,305 @@
+/// NIP-98 HTTP auth: a kind-27235 Nostr event in `Authorization: Nostr
+/// <base64>`, binding the method, the URL, and the body's SHA-256 to a
+/// BIP-340 signature. `verify_request` runs in the routers (wasm32); `Keys`
+/// signs.
+namespace fragment.nip98
+
+pub const KIND: u64 = 27235
+
+/// Why a request's auth was refused. Each maps to 401 at the edge.
+@derive(Eq)
+pub enum AuthError {
+    MissingHeader
+    Malformed { what: str }
+    WrongKind
+    BadPubkey
+    Stale { skew_s: i64 }
+    UrlMismatch
+    MethodMismatch
+    PayloadMismatch
+    IdMismatch
+    BadSignature
+    /// A key proof that names someone other than the request's signer.
+    NotForSigner
+}
+
+/// What a person is told.
+pub fn AuthError.message(e: AuthError) -> str {
+    match e {
+        .MissingHeader => "missing `Authorization: Nostr` header"
+        .Malformed(what) => "malformed auth event: $what"
+        .WrongKind => "auth event is not kind $KIND"
+        .BadPubkey => "auth event pubkey is not a 64-hex secp256k1 key"
+        .Stale(skew_s) => "auth event created_at is $skew_s s from now"
+        .UrlMismatch => "auth event `u` tag does not match the request URL"
+        .MethodMismatch => "auth event `method` tag does not match"
+        .PayloadMismatch => "auth event `payload` tag does not match the body"
+        .IdMismatch => "auth event id does not match its content"
+        .BadSignature => "auth event signature does not verify"
+        .NotForSigner => "the key proof's `p` tag does not name this request's signer"
+    }
+}
+
+impl Show for AuthError {
+    fn show(e: AuthError, mut out: str) { out.push(e.message()) }
+}
+
+/// A Nostr event as NIP-01 defines it, decoded once from the header: every
+/// field is required and typed, and a tag is an array of strings. The
+/// signers serialize this same struct.
+@derive(std.Json)
+priv struct Event {
+    id: str
+    pubkey: str
+    created_at: i64
+    kind: u64
+    tags: Vec<Vec<str>>
+    content: str
+    sig: str
+}
+
+/// The value of the first tag named `name`. The tags are bounded by the
+/// header they came in, whose size the platform limits.
+priv fn tag_of(e: Event, name: str) -> Option<str> {
+    for t in e.tags {
+        if t.len() >= 2 && t[0] == name { return .Some(t[1].clone()) }
+    }
+    .None
+}
+
+/// NIP-01's id: the SHA-256 of `[0, pubkey, created_at, kind, tags, content]`.
+priv fn event_id(pubkey: str, created_at: i64, kind: u64, tags: Vec<Vec<str>>, content: str) -> [u8; 32] {
+    let preimage = "[0,${std.json.encode(pubkey)},$created_at,$kind,${std.json.encode(tags)},${std.json.encode(content)}]"
+    std.crypto.sha256(preimage)
+}
+
+priv fn is_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64u64 {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// Hex (either case) as exactly `n` bytes.
+priv fn unhex(s: str, n: u64) -> Option<Vec<u8>> {
+    if s.len() != 2 * n { return .None }
+    (try std.enc.hex_decode_vec(s)).ok()
+}
+
+/// Whether a signed `u` tag names the URL a request arrived on: the same
+/// origin, path, and query (a trailing `?` is no query).
+priv fn same_resource(signed: std.url.Url, arrived: std.url.Url) -> bool {
+    signed.origin() == arrived.origin() && signed.path == arrived.path && (signed.query ?? "") == (arrived.query ?? "")
+}
+
+/// The URL a request arrived on, as its client named it and signed it. A
+/// proxy that ends TLS in front of celld (Fly's) forwards plain HTTP and
+/// says so in `x-forwarded-proto`; the client signed the https URL, and
+/// links and cookies name it too.
+pub fn arrived_url(url: str, forwarded_proto: Option<str>) -> str fails { std.Malformed } {
+    let href = std.url.parse(url)?.href()
+    if href.starts_with("http://") && (forwarded_proto ?? "") == "https" {
+        return std.url.parse("https://${href[7..]}")?.href()
+    }
+    href
+}
+
+/// What a request's `payload` tag is held to.
+pub enum Payload {
+    /// The SHA-256 (hex) of the body the router read, whole, and whether it
+    /// holds none: a tag names that hash, and no tag means no body.
+    Read { sha256_hex: str, empty: bool }
+    /// A body the router streams through without reading (a blob upload),
+    /// whose SHA-256 (hex) the signed URL names; the receiver checks the
+    /// bytes against it as they arrive. The signature binds the URL and the
+    /// URL binds the bytes, so a tag adds nothing: it may name that hash
+    /// (as a signer that hashed the body does), or be absent, or name the
+    /// hash of nothing (the router holds no body).
+    Streamed { sha256_hex: str }
+}
+
+/// The payload of a body read whole.
+pub fn Payload.of(body: [u8]) -> Payload { .Read { sha256_hex: sha_hex(body), empty: body.is_empty() } }
+
+priv fn sha_hex(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+
+priv fn decode(header: Option<str>) -> Event fails { AuthError } {
+    let .Some(text) = header else { fail .MissingHeader }
+    if !text.starts_with("Nostr ") { fail .MissingHeader }
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(text[6..].trim()), .Standard) catch {
+        std.Malformed { .. } => fail .Malformed("not base64")
+    }
+    // two readings, so the refusal says which: not JSON at all, or no event
+    let _ = std.json.Value.parse_bytes(raw) catch { std.json.Bad { .. } => fail .Malformed("not JSON") }
+    std.json.decode_bytes<Event>(raw) catch {
+        std.json.Bad { .. } => fail .Malformed("not a NIP-01 event (id, pubkey, created_at, kind, tags, content, sig)")
+    }
+}
+
+priv fn magnitude(n: i64) -> u64 { if n >= 0 { n.to_u64() } else { 0u64.wrapping_sub(n.to_u64()) } }
+
+/// |a - b| without the wrap that made a far-off time look fresh.
+priv fn apart(a: i64, b: i64) -> u64 {
+    if a >= b { a.to_u64().wrapping_sub(b.to_u64()) } else { b.to_u64().wrapping_sub(a.to_u64()) }
+}
+
+priv fn saturating_sub(a: i64, b: i64) -> i64 {
+    a.checked_sub(b) catch { _ => if a < 0 { std.i64.MIN } else { std.i64.MAX } }
+}
+
+/// Checks a decoded event against the request, in the order a refusal is
+/// named: kind, key, clock, URL, method, body, id, signature.
+priv fn check(event: Event, method: str, url: std.url.Url, payload: Payload, now_s: i64, window_s: i64) fails { AuthError } {
+    assert window_s >= 0
+    if event.kind != KIND { fail .WrongKind }
+    if !is_hex64(event.pubkey) { fail .BadPubkey }
+    if apart(event.created_at, now_s) > magnitude(window_s) {
+        fail .Stale(saturating_sub(event.created_at, now_s))
+    }
+    let .Some(u) = tag_of(event, "u") else { fail .UrlMismatch }
+    let signed_url = std.url.parse(u) catch { std.Malformed { .. } => fail .UrlMismatch }
+    if !same_resource(signed_url, url) { fail .UrlMismatch }
+    // NIP-98 names the method in upper case
+    let .Some(m) = tag_of(event, "method") else { fail .MethodMismatch }
+    if m != std.text.ascii_upper_str(m) || m != std.text.ascii_upper_str(method) { fail .MethodMismatch }
+    // A payload tag binds the body the router read, so an empty body is
+    // held to it too: a signature over a body, replayed without one, is
+    // refused. No payload tag means no body.
+    let tag = tag_of(event, "payload")
+    let payload_signed = match payload {
+        .Read { sha256_hex, empty } => match tag {
+            .Some(t) => t == sha256_hex
+            .None => empty
+        }
+        .Streamed(sha256_hex) => match tag {
+            .Some(t) => t == sha256_hex || t == sha_hex(b"")
+            .None => true
+        }
+    }
+    if !payload_signed { fail .PayloadMismatch }
+    signed(event)?
+}
+
+/// Whether the event's id is its content's and its key signed that id.
+priv fn signed(event: Event) fails { AuthError } {
+    let id = event_id(event.pubkey, event.created_at, event.kind, event.tags, event.content)
+    if event.id != std.enc.hex_str(id) { fail .IdMismatch }
+    let .Some(sig) = unhex(event.sig, 64) else { fail .BadSignature }
+    let .Some(key) = unhex(event.pubkey, 32) else { fail .BadPubkey }
+    if !fragment.secp.is_public_key(key) { fail .BadPubkey }
+    if !fragment.secp.verify(key, id, sig) { fail .BadSignature }
+}
+
+/// Whether `sig_hex` (128 hex) is `pubkey_hex`'s (64 hex) BIP-340
+/// signature of `digest`: a digest the caller made, tagged for its one use
+/// (an agent's door: fragment.core.door), never a request's (NIP-98's
+/// events are digests of `[0, …]`, which no tagged digest is).
+pub fn verify_digest(pubkey_hex: str, digest: [u8; 32], sig_hex: str) -> bool {
+    let .Some(sig) = unhex(sig_hex, 64) else { return false }
+    let .Some(key) = unhex(pubkey_hex, 32) else { return false }
+    fragment.secp.verify(key, digest, sig)
+}
+
+/// Verifies a NIP-98 header for `method url` with its `payload`: the body
+/// the router read (empty when it holds none: then the event must carry no
+/// payload tag, or the hash of nothing), or one it streams through, at
+/// `now_s` (seconds since the epoch). `url` is the URL the request arrived
+/// on (`arrived_url`); one that does not parse names no request, so it is a
+/// mismatch. Returns the signer's public key, hex.
+pub fn verify_request(header: Option<str>, method: str, url: str, payload: Payload, now_s: i64, window_s: i64) -> str fails { AuthError } {
+    let at = std.url.parse(url) catch { std.Malformed { .. } => fail .UrlMismatch }
+    let event = decode(header)?
+    check(event, method, at, payload, now_s, window_s)?
+    assert is_hex64(event.pubkey)
+    event.pubkey.clone()
+}
+
+/// `verify_request` for a body read whole.
+pub fn verify(header: Option<str>, method: str, url: str, body: [u8], now_s: i64, window_s: i64) -> str fails { AuthError } {
+    verify_request(header, method, url, Payload.of(body), now_s, window_s)?
+}
+
+/// Verifies a key proof: a NIP-98 event by a new key for the same request
+/// (`method url`), naming the request's signer in a `p` tag. The request is
+/// signed by a key the registry knows; the proof in its body shows that
+/// whoever sent it also holds the new key, and meant it for this signer
+/// (a proof lifted from another request names someone else). Returns the
+/// new key, hex.
+pub fn verify_proof(proof: str, method: str, url: str, signer_hex: str, now_s: i64, window_s: i64) -> str fails { AuthError } {
+    let at = std.url.parse(url) catch { std.Malformed { .. } => fail .UrlMismatch }
+    let event = decode(.Some(proof.clone()))?
+    check(event, method, at, Payload.of(b""), now_s, window_s)?
+    let .Some(p) = tag_of(event, "p") else { fail .NotForSigner }
+    if p != signer_hex { fail .NotForSigner }
+    event.pubkey.clone()
+}
+
+/// A signing identity.
+pub struct Keys { priv key: fragment.secp.SigningKey, priv pubkey: str }
+
+pub fn Keys.from_secret_hex(secret_hex: str) -> Option<Keys> {
+    let .Some(bytes) = unhex(secret_hex, 32) else { return .None }
+    let .Some(key) = fragment.secp.SigningKey.from_bytes(bytes) else { return .None }
+    let pubkey = std.enc.hex_str(key.public())
+    .Some(Keys { key, pubkey })
+}
+
+/// A new key from the platform's randomness.
+pub fn Keys.generate() -> Keys needs { std.sys.Random } fails { std.os.Errno } {
+    loop {
+        let secret = std.sys.Random.bytes(32)?
+        // all but one in 2^128 secrets are keys
+        if Keys.from_secret_hex(std.enc.hex_str(secret)) is .Some(k) { return k }
+    }
+}
+
+pub fn Keys.pubkey_hex(k: Keys) -> str { k.pubkey.clone() }
+
+pub fn Keys.secret_hex(k: Keys) -> str { std.enc.hex_str(k.key.to_bytes()) }
+
+/// The `Authorization` header value for `method url` with `body`.
+pub fn Keys.header(k: Keys, method: str, url: str, body: [u8], created_at: i64) -> str {
+    let payload: Option<str> = if body.is_empty() { .None } else { .Some(sha_hex(body)) }
+    k.header_for_payload(method, url, payload, created_at)
+}
+
+/// `header` for a body the signer holds only the SHA-256 (hex) of, or
+/// for none (`.None`: no payload tag).
+pub fn Keys.header_for_payload(k: Keys, method: str, url: str, payload_sha_hex: Option<str>, created_at: i64) -> str {
+    let tags: Vec<Vec<str>> = [["u", url.clone()], ["method", std.text.ascii_upper_str(method)]]
+    if payload_sha_hex is .Some(p) { tags.push(["payload", p.clone()]) }
+    event_by(k, move tags, created_at)
+}
+
+/// A key proof (`verify_proof`): this key agrees to join whoever signs
+/// `method url` with `signer_hex`.
+pub fn Keys.proof(k: Keys, method: str, url: str, signer_hex: str, created_at: i64) -> str {
+    event_by(k, [["u", url.clone()], ["method", std.text.ascii_upper_str(method)], ["p", signer_hex.clone()]], created_at)
+}
+
+/// Its BIP-340 signature of `digest` (128 hex), for `verify_digest`:
+/// with no auxiliary randomness, as its events are (BIP-340's nonce is
+/// the key's and the message's either way).
+pub fn Keys.sign_digest(k: Keys, digest: [u8; 32]) -> str {
+    let none: [u8; 32] = [0; 32]
+    std.enc.hex_str(k.key.sign(digest, none))
+}
+
+priv fn encode(event: Event) -> str {
+    "Nostr ${std.enc.base64_str(std.bytes.of_str(std.json.encode(event)), .Standard)}"
+}
+
+priv fn event_by(k: Keys, move tags: Vec<Vec<str>>, created_at: i64) -> str {
+    let id = event_id(k.pubkey, created_at, KIND, tags, "")
+    encode(Event {
+        id: std.enc.hex_str(id),
+        pubkey: k.pubkey.clone(),
+        created_at,
+        kind: KIND,
+        tags,
+        content: "",
+        sig: k.sign_digest(id),
+    })
+}

@@ -1,0 +1,150 @@
+/// The platform's search write API (docs/api.md, "A fragment's search"),
+/// for a writer's tests with no cell: one index a fragment, keyed by
+/// source, each upsert replacing every section its source had, the same
+/// (source, revision) again writing nothing, and its sources listed in
+/// order, a page at a time. An upsert is checked as the cell checks it
+/// (`fragment_proto::search::Upsert`, `fragment_core::searchable::check`),
+/// so a writer that passes here passes there; it embeds nothing and ranks
+/// nothing (no read route). The e2e's search section runs a writer against
+/// the real service.
+///
+/// Routes, under `/api/f/{name}/search/` (the code.storage fake's host
+/// routes, answered for a fragment once a test turns its search on): `POST
+/// upsert` (`{source, revision, written, chunks}`), `POST delete {source}`,
+/// `GET sources?after=&limit=` (`{sources: [{source, revision, at,
+/// chunks}], next}`, `next` the last source given while more follow, else
+/// null), `GET status`.
+namespace fragment.fakes.search
+
+/// A source as the index holds it.
+@derive(Eq)
+pub struct Held {
+    pub revision: str,
+    pub title: Option<str>,
+    pub at: Option<str>,
+    pub fields: sorted.Map<str, str>,
+    pub sections: Vec<fragment.proto.search.Section>,
+}
+
+/// One fragment's index.
+pub struct Index {
+    pub sources: sorted.Map<str, Held> = sorted.Map.new(),
+    /// Upserts that wrote (a new revision), and that changed nothing.
+    pub written: u32 = 0,
+    pub unchanged: u32 = 0,
+    /// Chunks it holds at most (each section one here), as the cell's
+    /// index caps them: a write past it is refused, 507 `storage_full`.
+    pub chunks_max: Option<u64> = .None,
+    /// Upserts still to refuse for the embeddings' rate limit, each the
+    /// wait it names (429 `rate_limited`, `retry_after_ms`, and its
+    /// `Retry-After`), in order: a refused write writes nothing.
+    pub rate_limited: Vec<u64> = [],
+}
+
+priv fn refused(status: u16, message: str) -> fragment.fakes.http.Response {
+    // the cell's refusal (fragment_proto::ErrorBody)
+    let code = if status == 413 { "too_large" } else { "invalid_request" }
+    fragment.fakes.http.Response.json(status, js.obj([("error", js.text(code)), ("message", js.text(message))]))
+}
+
+/// The next wait to refuse with, taken off the list.
+priv fn next(mut waits: Vec<u64>) -> Option<u64> {
+    (try waits.remove(0)).ok()
+}
+
+/// An upsert's body, checked as the cell checks it: its source, the
+/// revision it replaces (`replaces`), and what it holds.
+priv fn upsert_of(body: [u8]) -> (str, Option<str>, Held) fails { base.Oops } {
+    let up = js.decode_bytes<fragment.proto.search.Upsert>(body) catch { e => fail base.oops("the body is no upsert: ${js.says(e)}") }
+    fragment.core.searchable.check(up)?
+    (up.source, up.replaces, Held { revision: up.revision, title: up.title, at: up.at, fields: up.fields, sections: up.sections })
+}
+
+/// One request to `op` (what follows `/search/`).
+pub fn Index.handle(mut me: Index, op: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    match (req.method, op) {
+        ("POST", "upsert") => {
+            if next(mut me.rate_limited) is .Some(ms) {
+                let body = js.obj([
+                    ("error", js.text("rate_limited")),
+                    ("message", js.text("the embeddings model refused (429): rate limited")),
+                    ("retry_after_ms", js.of(ms)),
+                ])
+                return fragment.fakes.http.Response.json(429, body).with_header("retry-after", "${nums.div_ceil(ms, 1000)}")
+            }
+            if req.body.len() > fragment.proto.search.UPSERT_MAX_BYTES {
+                return refused(413, "an upsert is at most ${fragment.proto.search.UPSERT_MAX_BYTES} bytes")
+            }
+            let (source, replaces, held) = match (try upsert_of(req.body)) {
+                .Ok(u) => u,
+                .Err(why) => return refused(400, why.says),
+            }
+            // as the service: the same revision again writes nothing; else
+            // one naming another revision than the source's is refused
+            let current: Option<str> = match me.sources.get_view(source) { .Some(h) => .Some(h.revision.clone()), .None => .None }
+            if current != .Some(held.revision.clone()) {
+                if replaces is .Some(r) {
+                    if (r.is_empty() && current.is_some()) || (!r.is_empty() && current != .Some(r.clone())) {
+                        return fragment.fakes.http.Response.json(409, js.obj([
+                            ("error", js.text("conflict")),
+                            ("message", js.text("the source's revision is not the one this replaces")),
+                            ("current", js.of(current)),
+                        ]))
+                    }
+                }
+            }
+            let changed = current != .Some(held.revision.clone())
+            let sections = held.sections.len()
+            let holds = sections
+            for h in me.sources.pairs() {
+                if h.0 != source { holds += h.1.sections.len() }
+            }
+            if me.chunks_max.filter({ max => changed && holds > max }) is .Some(max) {
+                let message = "this fragment's index holds $holds chunks, at most $max: split its sources across fragments"
+                return fragment.fakes.http.Response.json(507, js.obj([("error", js.text("storage_full")), ("message", js.of(message))]))
+            }
+            if changed {
+                me.written += 1
+                let _ = me.sources.insert(source.clone(), held)
+            } else {
+                me.unchanged += 1
+            }
+            fragment.fakes.http.Response.json(200, js.obj([
+                ("source", js.of(source)),
+                ("revision", js.text(base.must(me.sources.get(source), "it is held").revision)),
+                ("written", js.of(changed)),
+                ("chunks", js.of(sections)),
+            ]))
+        }
+        ("POST", "delete") => {
+            let v = js.parse_bytes(req.body) ?? std.json.Value.Null
+            let .Some(source) = js.at(v, "source").as_str() else { return refused(400, "source is required") }
+            let deleted = me.sources.remove(source).is_some()
+            fragment.fakes.http.Response.json(200, js.obj([("source", js.of(source)), ("deleted", js.of(deleted))]))
+        }
+        ("GET", "sources") => {
+            let limit = match req.query.lookup("limit").map({ move l => nums.read_u64(l) }) {
+                .None => fragment.proto.search.SOURCES_PAGE_MAX,
+                .Some(.Some(l)) if (l >= 1 && l <= fragment.proto.search.SOURCES_PAGE_MAX) => l,
+                .Some(_) => return refused(400, "limit is 1 to ${fragment.proto.search.SOURCES_PAGE_MAX}"),
+            }
+            let after = req.query.lookup("after").filter({ a => !a.is_empty() })
+            let rest = me.sources.pairs().filter({ held => match after { .Some(a) => held.0 > a, .None => true } })
+            let page: Vec<std.json.Value> = seq.map(seq.first_of(rest, limit), { held => js.obj([
+                ("source", js.text(held.0)),
+                ("revision", js.text(held.1.revision)),
+                ("at", js.of(held.1.at)),
+                ("chunks", js.of(held.1.sections.len())),
+            ]) })
+            let next: Option<std.json.Value> = if rest.len() > page.len() { seq.last(page).map({ move p => js.at(p, "source") }) } else { .None }
+            fragment.fakes.http.Response.json(200, js.obj([("sources", js.list(page)), ("next", next ?? std.json.Value.Null)]))
+        }
+        ("GET", "status") => {
+            let sections = 0u64
+            for h in me.sources.values() { sections += h.sections.len() }
+            fragment.fakes.http.Response.json(200, js.obj([("sources", js.of(me.sources.len())), ("sections", js.of(sections))]))
+        }
+        _ => refused(404, "no search route ${req.method} $op"),
+    }
+}
+

@@ -1,0 +1,49 @@
+namespace fragment.simplex_door.save
+
+/// Goal: while busy, saves are at least `GAP_MS_MIN` apart (the spike's
+/// third fix). Method: a change every 100 ms for a minute; then one
+/// change alone is saved `DEBOUNCE_MS` after it.
+test "a burst is saved once a gap" {
+    let due: Due = std.Default.default()
+    let saves: Vec<u64> = []
+    for n in 0..600u64 {
+        let now = n * 100
+        due.changed(now)
+        if due.take(now) {
+            saves.push(now)
+        }
+    }
+    for i in 1..saves.len() {
+        assert saves[i] - saves[i - 1] >= GAP_MS_MIN
+    }
+    assert saves.len() <= 60_000 / GAP_MS_MIN + 1
+    let due: Due = std.Default.default()
+    due.changed(5_000)
+    assert !due.take(5_000 + DEBOUNCE_MS - 1)
+    assert due.take(5_000 + DEBOUNCE_MS)
+    assert !due.take(5_000 + DEBOUNCE_MS + 1) // nothing more is due
+}
+
+/// Goal: the core's idle statistics alone wait `SLOW_MS` (the spike's
+/// fourth fix: a save every 10 s idle was most of `lite`'s CPU), and
+/// a change that matters meanwhile is saved at once with them. Method:
+/// the statistics every 10 s for 20 minutes; then the same with a
+/// message's change halfway.
+test "idle statistics wait ten minutes" {
+    let due: Due = std.Default.default()
+    let saves: Vec<u64> = []
+    for n in 0..130u64 {
+        let now = n * 10_000
+        due.idle_stats(now)
+        if due.take(now) {
+            saves.push(now)
+        }
+    }
+    // the first change seen after a save waits its `SLOW_MS`
+    assert saves == [SLOW_MS, 10_000 + 2 * SLOW_MS] // only every `SLOW_MS`
+    let due: Due = std.Default.default()
+    due.idle_stats(0)
+    due.changed(30_000)
+    assert due.take(30_000 + DEBOUNCE_MS) // a message's change is saved at once
+    assert !due.take(30_000 + DEBOUNCE_MS + SLOW_MS - 1) // and the statistics with it
+}

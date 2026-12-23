@@ -1,0 +1,169 @@
+/// Just enough of a registry's API (the OCI distribution spec) to read a
+/// pinned image's id: each document fetched by its digest, its bytes
+/// hashed and compared with it before anything is read from them, so a
+/// registry, a proxy or a cache can't answer for another image.
+namespace fragment.xtask.box_pack.registry
+
+/// A document at most: an index or a manifest is a few KB.
+priv const DOCUMENT_BYTES_MAX: u64 = 4 << 20
+/// A token's answer at most.
+priv const TOKEN_BYTES_MAX: u64 = 64 << 10
+/// What an index's entry may be to be taken, as sandcastle takes it
+/// (its rootfs manifest.rs `MANIFEST_TYPES`, `select`): the first
+/// image manifest of the platform, others (an attestation) passed by.
+priv const MANIFEST_TYPES: [str; 2] = ["application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"]
+/// How many hosts one document may be asked of, the registry's its first.
+priv const HOPS_MAX: u64 = 5
+
+/// Whether `url` may be asked: https, or plain http on loopback alone
+/// (a test's registry). A token, a document or a redirect never goes
+/// out in the clear.
+priv fn safe(url: std.url.Url) -> bool {
+    url.scheme == "https" || (url.scheme == "http" && url.host is "127.0.0.1" | "localhost" | "[::1]")
+}
+
+priv fn safe_text(url: str) -> bool {
+    match (try std.url.parse(url)) { .Ok(u) => safe(u), .Err(_) => false }
+}
+
+priv const ACCEPT: str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+
+/// `<registry>/<repository>@sha256:<64 hex>`.
+pub struct Pinned {
+    pub registry: str,
+    pub repository: str,
+    pub digest: str,
+}
+
+pub fn Pinned.parse(reference: str) -> Pinned fails { base.Oops } {
+    let split = reference.rsplit_once("@sha256:") catch { _ => fail base.oops("$reference is not pinned by its digest") }
+    let digest = "sha256:${split.after}"
+    if !fragment.box.release.valid_image_id(digest) { fail base.oops("$reference: its digest is no sha256 of 64 hex digits") }
+    let name = split.before.split_once("/") catch { _ => fail base.oops("$reference names no registry") }
+    let (registry, repository) = (name.before, name.after)
+    // as Docker reads a name: its first part is a registry's when it has a dot or a port
+    if !(registry.contains(".") || registry.contains(":")) { fail base.oops("$reference names no registry host (`<host>/<repository>@sha256:…`)") }
+    let plain = std.bytes.of_str(repository).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '.' || b == '_' || b == '-' || b == '/' })
+    if repository.is_empty() || !plain { fail base.oops("$reference: ${base.quoted(repository)} is no repository name") }
+    Pinned { registry, repository, digest }
+}
+
+/// The id (its config's digest) of `pinned`'s image for
+/// `linux/<arch>`, read from the registry at `base`: the index its
+/// digest names, that platform's manifest in it, and the manifest's
+/// config. A single image's manifest is taken when its config says
+/// that platform.
+pub fn image_id(pinned: Pinned, at: str, arch: str) -> str needs { task.All } fails { base.Oops } {
+    let bare = at.clone()
+    while (try bare.strip_suffix("/")) is .Ok(rest) { bare = rest }
+    let client = Client { base: bare, repository: pinned.repository.clone(), token: .None }
+    if !safe_text(client.base) { fail base.oops("$at: a registry is asked over https") }
+    let top = client.document("manifests", pinned.digest)?
+    let manifest = if js.array(js.at(top, "manifests")) is .Some(listed) {
+        let entry = seq.find(listed, { m => seq.has(MANIFEST_TYPES, js.word(m, "mediaType")) && js.word(js.at(m, "platform"), "os") == "linux" && js.word(js.at(m, "platform"), "architecture") == arch })
+        let entry = entry ?? fail base.oops("its index lists no linux/$arch image")
+        let digest = js.at(entry, "digest").as_str() ?? fail base.oops("its index's linux/$arch entry names no digest")
+        client.document("manifests", digest)?
+    } else {
+        let config = js.at(js.at(top, "config"), "digest").as_str() ?? fail base.oops("its manifest names no config")
+        let c = client.document("blobs", config)?
+        if !(js.word(c, "os") == "linux" && js.word(c, "architecture") == arch) { fail base.oops("it is one image, for ${js.at(c, "os").encode()}/${js.at(c, "architecture").encode()}, not linux/$arch") }
+        top
+    }
+    let id = js.at(js.at(manifest, "config"), "digest").as_str() ?? fail base.oops("its manifest names no config")
+    if !fragment.box.release.valid_image_id(id) { fail base.oops("its config's digest ${base.quoted(id)} is no sha256 of 64 hex digits") }
+    id
+}
+
+priv struct Client {
+    base: str,
+    repository: str,
+    token: Option<str>,
+}
+
+/// The JSON document `kind` (`manifests`, `blobs`) at `digest`,
+/// its bytes that digest's; an anonymous token fetched when the
+/// registry asks for one (its `WWW-Authenticate`).
+priv fn Client.document(mut me: Client, kind: str, digest: str) -> std.json.Value needs { task.All } fails { base.Oops } {
+    if !fragment.box.release.valid_image_id(digest) { fail base.oops("${base.quoted(digest)} is no sha256 digest") }
+    let url = "${me.base}/v2/${me.repository}/$kind/$digest"
+    let res = me.get(url)?
+    if res.status == 401 && me.token.is_none() {
+        me.token = .Some(anonymous_token(res.headers.get("www-authenticate") ?? "")?)
+        res = me.get(url)?
+    }
+    if !success(res) { fail base.oops("GET $url: ${res.status} ${http.reason(res.status)}") }
+    let got = "sha256:${fragment.core.blob.sha256_hex(res.body)}"
+    if got != digest { fail base.oops("$url answered bytes whose digest is $got, not $digest") }
+    sh.parse_bytes(res.body) catch { e => fail base.within(e, "$url is no JSON") }
+}
+
+priv fn success(res: http.Whole) -> bool {
+    res.status >= 200 && res.status < 300
+}
+
+priv fn Client.get(me: Client, url: str) -> http.Whole needs { task.All } fails { base.Oops } {
+    fetched(url, .Some(ACCEPT), me.token, DOCUMENT_BYTES_MAX) catch { e => fail if e.why is .TooLarge { base.oops("$url: past $DOCUMENT_BYTES_MAX bytes") } else { base.within(base.oops("$e"), "GET $url") } }
+}
+
+/// `url`'s answer, `max` bytes of it at most, from where it redirects to
+/// while that is `safe` and `HOPS_MAX` are not reached: past either, the
+/// redirect is the answer. A token goes to the host it is for alone.
+priv fn fetched(url: str, accept: Option<str>, token: Option<str>, max: u64) -> http.Whole needs { task.All } fails { http.Error } {
+    let at = url.clone()
+    let token = token.clone()
+    let hops = 1u64
+    loop {
+        let ask = http.ask("GET", at).per_call(os.secs(60))
+        if accept is .Some(types) { ask = ask.header("accept", types) }
+        if token is .Some(t) { ask = ask.bearer(t) }
+        let client = http.Client.new(http.Options { redirects: 0 })
+        let got = try client.whole(ask, max)
+        client.free()
+        let res = got?
+        let next = onward(at, res) ?? return res
+        if hops >= HOPS_MAX || !safe(next) { return res }
+        if !same_host(at, next) { token = .None }
+        at = next.text.clone()
+        hops += 1
+    }
+}
+
+priv fn onward(at: str, res: http.Whole) -> Option<std.url.Url> {
+    if !(res.status is 301 | 302 | 303 | 307 | 308) { return .None }
+    let to = res.headers.get("location")?
+    let here = (try std.url.parse(at)).ok()?
+    (try here.resolve(to)).ok()
+}
+
+priv fn same_host(at: str, next: std.url.Url) -> bool {
+    match (try std.url.parse(at)) { .Ok(u) => u.host == next.host && base.port(u) == base.port(next), .Err(_) => false }
+}
+
+/// `name="…"` in a challenge.
+priv fn field(params: str, name: str) -> Option<str> {
+    seq.find_map(params.split(","), { p => {
+        let rest = (try p.trim().strip_prefix("$name=\"")).ok()?
+        (try rest.strip_suffix("\"")).ok()
+    } })
+}
+
+/// `Bearer realm="…",service="…",scope="…"`: the realm asked, with
+/// its service and scope, for a token no credentials need.
+priv fn anonymous_token(challenge: str) -> str needs { task.All } fails { base.Oops } {
+    let params = challenge.strip_prefix("Bearer ") catch { _ => fail base.oops("the registry asks for ${base.quoted(challenge)}, not a bearer token: is the image public?") }
+    let realm = field(params, "realm") ?? fail base.oops("its challenge names no realm")
+    if !safe_text(realm) { fail base.oops("the registry's token is asked of $realm, not over https") }
+    let url = realm.clone()
+    for name in ["service", "scope"] {
+        if field(params, name) is .Some(v) {
+            url.push(if url.contains("?") { "&" } else { "?" })
+            url.push("$name=")
+            std.url.encode_form(mut url, v)
+        }
+    }
+    let res = fetched(url, .None, .None, TOKEN_BYTES_MAX) catch { e => fail if e.why is .TooLarge { base.oops("the registry's token: past $TOKEN_BYTES_MAX bytes") } else { base.within(base.oops("$e"), "GET $realm") } }
+    if !success(res) { fail base.oops("the registry's token ($realm): ${res.status} ${http.reason(res.status)}: is the image public?") }
+    let v = sh.parse_bytes(res.body) catch { e => fail base.within(e, "the registry's token") }
+    js.at(v, "token").as_str() ?? js.at(v, "access_token").as_str() ?? fail base.oops("the registry answered no token")
+}

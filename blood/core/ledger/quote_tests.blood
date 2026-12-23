@@ -1,0 +1,246 @@
+namespace fragment.core.ledger.quote
+
+/// One operator key's row, as `book` and `counted` write each.
+priv fn row(name: str) -> std.json.Value {
+    js.obj([
+        ("name", shape.of(name)),
+        ("kind", js.text("operator")),
+        ("hosts", js.list([shape.of("api.$name.test")])),
+        ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+        ("env", js.list([shape.of("${std.text.upper(name).replace("-", "_")}_KEY")])),
+    ])
+}
+
+/// The default book with operator keys and every unit of theirs, as a
+/// deployment offering them prices them (`Catalog::key_prices`).
+priv fn book() -> fragment.core.price.book.PriceBook {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let catalog = fragment.core.catalog.Catalog.parse(shape.of(seq.map(["elevenlabs", "perplexity", "fal", "xai", "google-places", "firecrawl"], row)).encode()) ?? base.broken("the operator keys parse")
+    book.keys = catalog.key_prices()
+    book
+}
+
+/// The names whose units a key's item says, as that deployment counts them.
+priv fn counted() -> Vec<str> {
+    let catalog = fragment.core.catalog.Catalog.parse(shape.of(seq.map(["elevenlabs", "perplexity", "fal", "xai", "google-places", "firecrawl"], row)).encode()) ?? base.broken("the operator keys parse")
+    catalog.counted()
+}
+
+priv fn key(name: str, units: Option<u64>, calls: Option<u64>) -> fragment.proto.ledger.Planned {
+    fragment.proto.ledger.Planned.Key(fragment.proto.ledger.PlannedKey { key: name.clone(), units, calls })
+}
+
+priv fn model(name: str, input: u64, cached_input: u64, output: u64, calls: Option<u64>) -> fragment.proto.ledger.Planned {
+    fragment.proto.ledger.Planned.Model(fragment.proto.ledger.PlannedModel { model: name.clone(), input, cached_input, cache_write: 0, output, calls })
+}
+
+priv fn usage(move v: std.json.Value, calls: Option<u64>) -> fragment.proto.ledger.Planned {
+    fragment.proto.ledger.Planned.Usage(fragment.proto.ledger.PlannedUsage { usage: v, calls })
+}
+
+/// A usage whose kind is an object, not its name, is no usage: quoted
+/// as invalid, charged nothing (FIN-453 M7, review: it was priced).
+test "a usage named by an object is quoted invalid" {
+    let every = [
+        js.obj([
+            ("kind", js.text("tokens")),
+            ("model", js.text("@cf/zai-org/glm-5.3-flash")),
+            ("input", shape.of(1i64)),
+            ("cached_input", shape.of(0i64)),
+            ("cache_write", shape.of(0i64)),
+            ("output", shape.of(1i64)),
+        ]),
+        js.obj([("kind", js.text("neurons")), ("milli", shape.of(1i64))]),
+        js.obj([
+            ("kind", js.text("awake")),
+            ("instance", shape.of(fragment.core.price.defaults.INSTANCE)),
+            ("ms", shape.of(60_000i64)),
+        ]),
+        js.obj([("kind", js.text("storage")), ("class", js.text("r2")), ("byte_hours", shape.of(1i64))]),
+        js.obj([("kind", js.text("requests")), ("count", shape.of(1_000_000i64))]),
+        js.obj([("kind", js.text("dynamic_workers")), ("count", shape.of(1i64))]),
+        js.obj([("kind", js.text("browser")), ("ms", shape.of(1i64))]),
+        js.obj([("kind", js.text("images")), ("count", shape.of(1i64))]),
+        js.obj([("kind", js.text("key")), ("key", js.text("perplexity")), ("units", shape.of(1i64))]),
+    ]
+    for named in every {
+        let (quoted, _) = quote([usage(named.clone(), .None)], book(), fragment.core.models.Models.defaults(), fragment.proto.ledger.Plan.Seat, counted())
+        assert quoted[0].unknown == .None // {named}: {quoted:?}
+        let object = named.clone()
+        js.put(mut object, "kind", js.obj([(base.must(js.at(named, "kind").as_str(), "its kind").clone(), std.json.Value.Null)]))
+        let (quoted, total) = quote([usage(object.clone(), .None)], book(), fragment.core.models.Models.defaults(), fragment.proto.ledger.Plan.Seat, counted())
+        assert (quoted[0].unknown, total) == (.Some(fragment.proto.ledger.Unquoted.Invalid), 0) // {object}: {quoted:?}
+    }
+}
+
+/// A seat's ledger (or another plan's), whose rows the tests meter.
+priv struct Payer {
+    priv ledger: fragment.core.ledger.Ledger,
+    priv store: fragment.core.ledger.Memory,
+    priv book: fragment.core.price.book.PriceBook,
+    priv n: u32,
+}
+
+priv fn Payer.on(plan: fragment.proto.ledger.Plan) -> Payer {
+    let p = Payer { ledger: fragment.core.ledger.Ledger.new(fragment.core.ledger.sim.T0), store: fragment.core.ledger.Memory.default(), book: book(), n: 0 }
+    p.store.apply(mut p.ledger, fragment.core.ledger.sim.Op.Plan(fragment.proto.ledger.SetPlan { id: "plan:1", plan }), fragment.core.ledger.sim.T0, mut p.book) ?? base.broken("the plan is set")
+    p
+}
+
+/// What the ledger charges for `calls` rows of `usage`, each a
+/// call's own batch, as the swap and the model route send them.
+priv fn Payer.charged(mut me: Payer, usage: fragment.core.price.usage.Usage, calls: u64) -> i64 {
+    let before = me.store.status(me.ledger, fragment.core.ledger.sim.T0, me.book).balance_micros
+    for _ in 0..calls {
+        me.n += 1
+        let reference = "key:c:${me.n}"
+        let row = fragment.core.ledger.MeterRow { reference: reference.clone(), usage: usage.clone(), fragment: .None, agent: .None, computer: .None, at_ms: fragment.core.ledger.sim.T0 }
+        let answer = try me.store.apply(mut me.ledger, fragment.core.ledger.sim.Op.Meter(fragment.core.ledger.Meter { batch: reference, rows: [row] }), fragment.core.ledger.sim.T0, mut me.book)
+        let .Ok(.Metered(m)) = answer else { return base.broken("a batch answers Metered") }
+        assert (m.rows_new, m.refused.len()) == (1, 0) // {usage:?} is charged
+    }
+    before - me.store.status(me.ledger, fragment.core.ledger.sim.T0, me.book).balance_micros
+}
+
+/// Goal: each kind of item is quoted exactly what the ledger charges
+/// for its calls: a key's, a part's by its units, a model's tokens by a
+/// route's name and by an id, and any other usage. Method: quote each,
+/// then meter the same rows on a seat's ledger, a call a batch, and
+/// compare its balance's fall with the quote, item by item and whole.
+test "each item is quoted what the ledger charges for it" {
+    let models = fragment.core.models.Models.defaults()
+    let cheap = "${models.route(models.named(.Some("cheap"), .None)?).id()}"
+    let items = [
+        // 300 clips of about 200 characters, and an audiobook's 60,000 in one
+        key("elevenlabs:character", .Some(200), .Some(300)),
+        key("elevenlabs:character", .Some(60_000), .None),
+        // music, a call a minute, and a search, a call
+        key("elevenlabs:music", .Some(1), .Some(3)),
+        key("perplexity:call", .Some(1), .Some(7)),
+        // a Klein megapixel, an X search through Grok at its ticks,
+        // Firecrawl's credits, and an older release's name (a Places photo)
+        key("fal:flux-2-klein-9b", .Some(1), .Some(40)),
+        key("xai:tick", .Some(1_234_567_000), .Some(5)),
+        key("firecrawl:credit", .Some(5), .Some(20)),
+        key("google-places:photo", .Some(1), .Some(10)),
+        // 40 turns on the cheap tier, by its name and by its id
+        model("cheap", 2_000, 300, 500, .Some(40)),
+        model(cheap, 2_000, 300, 500, .Some(40)),
+        // a decision's model, which no chat slot runs, by the book's id
+        model(fragment.core.decide.Model.ClefFlash.id(), 1_000, 0, 0, .Some(2)),
+        // an hour awake, and a day of a GB in R2
+        usage(js.obj([
+            ("kind", js.text("awake")),
+            ("instance", shape.of(fragment.core.price.defaults.INSTANCE)),
+            ("ms", shape.of(3_600_000i64)),
+        ]), .None),
+        usage(js.obj([("kind", js.text("storage")), ("class", js.text("r2")), ("byte_hours", shape.of(24_000_000_000i64))]), .Some(5)),
+    ]
+    let payer = Payer.on(fragment.proto.ledger.Plan.Seat)
+    let (quoted, total) = quote(items, payer.book.clone(), models, fragment.proto.ledger.Plan.Seat, counted())
+    let rows = [
+        (fragment.core.price.usage.Usage.Key { key: "elevenlabs:character", units: 200 }, 300u64),
+        (fragment.core.price.usage.Usage.Key { key: "elevenlabs:character", units: 60_000 }, 1),
+        (fragment.core.price.usage.Usage.Key { key: "elevenlabs:music", units: 1 }, 3),
+        (fragment.core.price.usage.Usage.Key { key: "perplexity:call", units: 1 }, 7),
+        (fragment.core.price.usage.Usage.Key { key: "fal:flux-2-klein-9b", units: 1 }, 40),
+        (fragment.core.price.usage.Usage.Key { key: "xai:tick", units: 1_234_567_000 }, 5),
+        (fragment.core.price.usage.Usage.Key { key: "firecrawl:credit", units: 5 }, 20),
+        (fragment.core.price.usage.Usage.Key { key: "google-places:photo", units: 1 }, 10),
+        (fragment.core.price.usage.Usage.Tokens { model: cheap.clone(), input: 2_000, cached_input: 300, cache_write: 0, output: 500 }, 40),
+        (fragment.core.price.usage.Usage.Tokens { model: cheap.clone(), input: 2_000, cached_input: 300, cache_write: 0, output: 500 }, 40),
+        (fragment.core.price.usage.Usage.Tokens { model: fragment.core.decide.Model.ClefFlash.id().clone(), input: 1_000, cached_input: 0, cache_write: 0, output: 0 }, 2),
+        (fragment.core.price.usage.Usage.Awake { instance: fragment.core.price.defaults.INSTANCE.clone(), ms: 3_600_000 }, 1),
+        (fragment.core.price.usage.Usage.Storage { class: fragment.core.price.usage.StorageClass.R2, byte_hours: 24_000_000_000 }, 5),
+    ]
+    let charged_all = 0i64
+    assert quoted.len() == rows.len() && rows.len() == items.len()
+    for i in 0..rows.len() {
+        let (q, (row, calls)) = (quoted[i].clone(), rows[i].clone())
+        let charged = payer.charged(row, calls)
+        assert q.charge_micros == .Some(charged) // {item:?} is quoted what the ledger charged
+        assert (q.calls, q.unknown) == (calls, .None) // {item:?}
+        assert charged > 0 // {item:?} costs something
+        charged_all += charged
+    }
+    assert total == charged_all // the total is what the whole job was charged
+    // the names each was priced as: a route's name resolved to its model's id
+    let names = seq.map(quoted, { q => q.priced_as.clone() ?? "" })
+    assert names == ["elevenlabs:character", "elevenlabs:character", "elevenlabs:music", "perplexity:call", "fal:flux-2-klein-9b", "xai:tick", "firecrawl:credit", "google-places:photo", cheap.clone(), cheap.clone(), fragment.core.decide.Model.ClefFlash.id(), fragment.core.price.defaults.INSTANCE, "storage"]
+    // FIN-443's example: 60,000 characters at $0.08 per 1,000 with the 50% margin
+    assert quoted[1].charge_micros == .Some(7_200_000)
+    assert quoted[0].charge_micros == quoted[1].charge_micros // 300 clips of 200 characters cost what 60,000 do
+    // a Klein megapixel at $0.006, and a Grok call that cost $0.1234567, each with the margin
+    assert (quoted[4].each_micros, quoted[5].each_micros) == (.Some(9_000), .Some(185_186))
+}
+
+/// Goal: awake time is quoted as a ledger charges a row that names no
+/// computer: at its price on every seat. A quote names no computer, and
+/// a $200 seat covers its person's own computer alone (decision 25), so
+/// a planned job on any other is not quoted free. Method: the same hour
+/// on both seats.
+test "awake time is quoted at its price on every seat" {
+    let hour = [usage(js.obj([
+        ("kind", js.text("awake")),
+        ("instance", shape.of(fragment.core.price.defaults.INSTANCE)),
+        ("ms", shape.of(3_600_000i64)),
+    ]), .None)]
+    let models = fragment.core.models.Models.defaults()
+    for (plan, each) in [(fragment.proto.ledger.Plan.Seat, 64_224i64 * 3 / 2), (fragment.proto.ledger.Plan.SeatAlwaysOn, 64_224 * 3 / 2)] {
+        let payer = Payer.on(plan)
+        let (quoted, total) = quote(hour, payer.book.clone(), models, plan, counted())
+        let charged = payer.charged(fragment.core.price.usage.Usage.Awake { instance: fragment.core.price.defaults.INSTANCE.clone(), ms: 3_600_000 }, 1)
+        assert (quoted[0].each_micros, total, charged) == (.Some(each), each, each) // {plan:?}
+    }
+}
+
+/// Goal: what the book does not price is said so, never guessed, and
+/// counts nothing in the total. Method: a key the deployment does not
+/// offer, a part without its units, a model no slot runs and the book
+/// has not, the refused `high` tier, usages that are none, and a row
+/// past any one's charge, beside one priced item.
+test "an unknown item is said so and counts nothing" {
+    let models = fragment.core.models.Models.defaults()
+    let items = [
+        key("perplexity", .None, .None),
+        key("nope", .None, .Some(4)),
+        key("elevenlabs:character", .None, .Some(4)),
+        key("fal:flux-2-klein-9b", .None, .None),
+        key("firecrawl:credit", .None, .None),
+        model("gpt-nope", 10, 0, 10, .None),
+        model("high", 10, 0, 10, .None),
+        usage(js.obj([("kind", js.text("awake")), ("instance", js.text("16vcpu-64gib")), ("ms", shape.of(1i64))]), .None),
+        usage(js.obj([("kind", js.text("spending")), ("micros", shape.of(5i64))]), .None),
+        usage(js.obj([("kind", js.text("key")), ("key", js.text("two words")), ("units", shape.of(1i64))]), .None),
+        usage(js.obj([("kind", js.text("requests")), ("count", shape.of(fragment.core.price.limits.QUANTITY_MAX + 1))]), .None),
+        key("elevenlabs:character", .Some(fragment.core.price.limits.QUANTITY_MAX), .None),
+    ]
+    let (quoted, total) = quote(items, book(), models, fragment.proto.ledger.Plan.Seat, counted())
+    let why = seq.map(quoted, { q => q.unknown })
+    assert why == [.None, .Some(fragment.proto.ledger.Unquoted.NoPrice), .Some(fragment.proto.ledger.Unquoted.NoUnits), .Some(fragment.proto.ledger.Unquoted.NoUnits), .Some(fragment.proto.ledger.Unquoted.NoUnits), .Some(fragment.proto.ledger.Unquoted.NoPrice), .Some(fragment.proto.ledger.Unquoted.NoPrice), .Some(fragment.proto.ledger.Unquoted.NoPrice), .Some(fragment.proto.ledger.Unquoted.Invalid), .Some(fragment.proto.ledger.Unquoted.Invalid), .Some(fragment.proto.ledger.Unquoted.Invalid), .Some(fragment.proto.ledger.Unquoted.TooLarge)]
+    assert quoted[1..].all({ q => q.charge_micros.is_none() && q.each_micros.is_none() }) // {quoted:?}
+    assert quoted[0].charge_micros == .Some(total) // only the priced item counts
+    assert (quoted[1].calls, quoted[2].priced_as.clone()) == (4, .Some("elevenlabs:character")) // it says what was asked
+    // a deployment that offers no ElevenLabs prices none of it: its unit unknown too
+    let (bare, _) = quote([key("elevenlabs:character", .Some(200), .None)], fragment.core.price.book.PriceBook.defaults(), models, fragment.proto.ledger.Plan.Seat, counted())
+    assert bare[0].unknown == .Some(fragment.proto.ledger.Unquoted.NoPrice)
+}
+
+/// Invalid: too many items, or calls out of bounds, are refused whole;
+/// none and the bounds themselves pass.
+test "a quotes bounds" {
+    assert (try check([])).is_ok() // a quote of nothing reads the ledger alone
+    let one = key("perplexity", .None, .Some(fragment.proto.ledger.QUOTE_CALLS_MAX))
+    assert (try check(seq.repeat(one.clone(), fragment.proto.ledger.QUOTE_ITEMS_MAX))).is_ok()
+    assert base.refusal((try check(seq.repeat(one, fragment.proto.ledger.QUOTE_ITEMS_MAX + 1)))) == QuoteFault.TooMany
+    for calls in [0u64, fragment.proto.ledger.QUOTE_CALLS_MAX + 1] {
+        assert base.refusal((try check([key("perplexity", .None, .Some(calls))]))) == QuoteFault.Calls // {calls}
+        assert base.refusal((try check([model("cheap", 1, 0, 1, .Some(calls))]))) == QuoteFault.Calls
+        assert base.refusal((try check([usage(js.obj([("kind", js.text("requests")), ("count", shape.of(1i64))]), .Some(calls))]))) == QuoteFault.Calls
+    }
+    // the largest quote's total fits: every item its most calls of the dearest row
+    let dearest = fragment.core.price.book.PriceBook { keys: [fragment.core.price.book.KeyPrice { key: "dear", micros: fragment.core.price.limits.CHARGE_MAX * 2 / 3, per: 1 }], ..fragment.core.price.book.PriceBook.defaults() }
+    let (quoted, total) = quote(seq.repeat(key("dear", .None, .Some(fragment.proto.ledger.QUOTE_CALLS_MAX)), fragment.proto.ledger.QUOTE_ITEMS_MAX), dearest, fragment.core.models.Models.defaults(), fragment.proto.ledger.Plan.Seat, [])
+    assert quoted.all({ q => q.unknown.is_none() }) // {:?}
+    assert total == fragment.proto.ledger.QUOTE_ITEMS_MAX.to_i64() * fragment.proto.ledger.QUOTE_CALLS_MAX.to_i64() * base.must(quoted[0].each_micros, "priced")
+}

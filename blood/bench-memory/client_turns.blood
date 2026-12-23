@@ -1,0 +1,439 @@
+/// A turn: posted, waited for, read.
+namespace fragment.bench_memory.client
+
+/// Reads the owner's typed `LedgerStatus` (`balanceMicros` and per-fragment `spentMicros`).
+pub fn FragmentClient.ledger_status(me: FragmentClient, keys: fragment.nip98.Keys) -> Option<fragment.proto.ledger.LedgerStatus> needs { task.All } {
+    let r = (try me.signed(keys, "GET", "/api/ledger", .None)).ok()?
+    if r.status != 200 {
+        return .None
+    }
+    (try js.read<fragment.proto.ledger.LedgerStatus>(r.body)).ok()
+}
+
+priv fn FragmentClient.ledger_agent_spent_micros(status: Option<fragment.proto.ledger.LedgerStatus>, agent_fragment: str) -> Option<(i64, i64)> {
+    let st = status?
+    let agent_spent = seq.find(st.fragments, { f => f.fragment == agent_fragment }).map({ move f => f.spent_micros }) ?? 0
+    .Some((st.balance_micros, agent_spent))
+}
+
+/// Sends `stop:<turn>` signed by the turn's asker (`stop_keys`) and waits briefly for `turn.end`.
+priv fn FragmentClient.stop_and_settle(me: FragmentClient, stop_keys: fragment.nip98.Keys, owner_keys: fragment.nip98.Keys, chat: str, turn: str, mut work_cursor: i64, mut all_work: Vec<std.json.Value>) needs { task.All } {
+    let _ = try me.post_chat_record(
+        stop_keys,
+        chat,
+        "stop:$turn",
+        js.obj([("kind", js.text("stop")), ("turn", js.of(turn))]),
+    )
+    let settle_until = clock.now() + os.secs(10)
+    while clock.now() < settle_until {
+        let more = try me.read_channel_after(owner_keys, chat, "work", work_cursor)
+        if more is .Ok((more_w, nw)) {
+            work_cursor = nw
+            for w in more_w { all_work.push(w.clone()) }
+            if all_work.any({ r => says(r, "turn", turn) && says(r, "kind", "turn.end") }) {
+                break
+            }
+        }
+        nap(600)
+    }
+}
+
+/// Captures a pre-turn ledger snapshot `(balance_micros, agent_spent_micros)` when available.
+pub fn FragmentClient.ledger_snapshot(me: FragmentClient, owner_keys: fragment.nip98.Keys, agent_fragment: str) -> Option<(i64, i64)> needs { task.All } {
+    FragmentClient.ledger_agent_spent_micros(me.ledger_status(owner_keys), agent_fragment)
+}
+
+/// Reads the pre-dispatch high-water sequence numbers on the target dispatch channel,
+/// the chat's `work` channel, and the chat's `chat` channel BEFORE submitting a turn.
+pub fn FragmentClient.prepare_turn_cursors(me: FragmentClient, owner_keys: fragment.nip98.Keys, chat: str, agent_fragment: str, trigger: str) -> TurnCursors needs { task.All } fails { base.Oops } {
+    let (_, work_cursor_start) = me.read_channel_after(owner_keys, chat, "work", 0)?
+    let (_, chat_cursor_start) = me.read_channel_after(owner_keys, chat, "chat", 0)?
+    let (target_fragment, target_channel, target_cursor_start) = if trigger == "routine" {
+        let (_, tasks_cursor_start) = me.read_channel_after(owner_keys, agent_fragment, "tasks", 0)?
+        (agent_fragment.clone(), "tasks", tasks_cursor_start)
+    } else {
+        (chat.clone(), "chat", chat_cursor_start)
+    }
+    TurnCursors {
+        target_fragment,
+        target_channel,
+        target_cursor_start,
+        work_cursor_start,
+        chat_cursor_start,
+    }
+}
+
+/// A POST that may have been taken though no answer says so.
+priv fn lost_ack(post_err: str) -> DispatchPostOutcome {
+    DispatchPostOutcome.AmbiguousFailure("ambiguous dispatch POST failure (possible lost ACK): $post_err")
+}
+
+/// Posts either a chat turn (`{chat}/chat`) or a routine turn (`{agent}/tasks`) using
+/// Fragment's idempotent `{id, body}` channel POST.
+pub fn FragmentClient.post_turn_record(me: FragmentClient, sender_keys: fragment.nip98.Keys, owner_keys: fragment.nip98.Keys, chat: str, agent_fragment: str, msg_id: str, trigger: str, text: str) -> DispatchPostOutcome needs { task.All } fails { base.Oops } {
+    let (target_frag, target_chan, post_keys, post_body) = if trigger == "routine" {
+        (
+            agent_fragment.clone(),
+            "tasks",
+            owner_keys.clone(),
+            js.obj([
+                ("id", js.of(msg_id)),
+                ("body", js.obj([("kind", js.text("routine")), ("text", js.of(text)), ("chat", js.of(chat))])),
+            ]),
+        )
+    } else {
+        (
+            chat.clone(),
+            "chat",
+            sender_keys.clone(),
+            js.obj([("id", js.of(msg_id)), ("body", js.obj([("text", js.of(text))]))]),
+        )
+    }
+    let post_path = "/api/f/$target_frag/channels/$target_chan"
+    // Fragment channel POSTs are idempotent on `{id, body}` (`{record, replayed: true}`),
+    // so `signed_idempotent_with_ambiguity` automatically recovers both transient 5xx and
+    // dropped-connection lost ACKs on retry.
+    // If ALL retries fail:
+    // - Definitive 4xx (e.g. 400/403/404 with zero 5xx/408/transport attempts): return Err (`dispatched = false`).
+    // - Ambiguous failure (ANY attempt hit 5xx/408/transport, even if a later retry hit 429):
+    //   fail closed as `AmbiguousFailure` (`dispatched = true`) so `--resume` never hides a duplicate dispatch!
+    let (post_res, saw_ambiguous) =
+        me.signed_idempotent_with_ambiguity(post_keys, "POST", post_path, .Some(post_body))
+    match post_res {
+        .Ok(r) => {
+            if r.status == 200 {
+                if js.at(js.at(r.body, "record"), "seq").as_i64() is .Some(n) {
+                    DispatchPostOutcome.Accepted { seq: n }
+                } else {
+                    lost_ack("missing record seq")
+                }
+            } else {
+                let post_err = "posting $target_chan record $msg_id to $target_frag failed: ${r.status} ${r.text}"
+                if saw_ambiguous { lost_ack(post_err) } else { fail base.oops(post_err) }
+            }
+        }
+        .Err(e) => lost_ack(e.says),
+    }
+}
+
+/// Queries Fragment's read-only `POST /api/f/{fragment}/channels/{channel}/held` endpoint
+/// to test whether the server already accepted `msg_id` from this caller.
+/// Returns `Ok(Some(true|false))` when supported, `Ok(None)` on 404/405, or `Err` on failure.
+pub fn FragmentClient.check_dispatch_held(me: FragmentClient, keys: fragment.nip98.Keys, fragment: str, channel: str, msg_id: str) -> Option<bool> needs { task.All } fails { base.Oops } {
+    let path = "/api/f/$fragment/channels/$channel/held"
+    let r = me.signed(keys, "POST", path, .Some(js.obj([("ids", js.list([js.of(msg_id)]))])))?
+    if r.status == 404 || r.status == 405 {
+        return .None
+    }
+    if !(r.status == 200) { fail base.oops("POST $path failed: ${r.status} ${r.text}") }
+    let held = js.array(js.at(r.body, "held")) ?? fail base.oops("POST $path returned malformed body without held[]: ${r.text}")
+    .Some(held.any({ v => is_word(v, msg_id) }))
+}
+
+/// Reconciles a persisted pre-dispatch `DispatchIntent` against the live server WITHOUT
+/// re-posting: checks `/held` (when supported) and reads the target channel after
+/// `intent.target_cursor_start` to locate the exact accepted record `seq`.
+pub fn FragmentClient.reconcile_dispatched_turn(me: FragmentClient, owner_keys: fragment.nip98.Keys, owner_id: str, intent: fragment.bench_memory.report.DispatchIntent) -> ReconcileLookup needs { task.All } {
+    let held = try me.check_dispatch_held(
+        owner_keys,
+        intent.target_fragment,
+        intent.target_channel,
+        intent.msg_id,
+    )
+    let held_opt: Option<bool> = match held {
+        .Ok(v) => v,
+        .Err(e) => {
+            return ReconcileLookup.Unknown("cannot verify whether server accepted '${intent.msg_id}' on ${intent.target_fragment}/${intent.target_channel}: ${e.says}")
+        }
+    }
+    let read = try me.read_channel_after(
+        owner_keys,
+        intent.target_fragment,
+        intent.target_channel,
+        intent.target_cursor_start,
+    )
+    let recs: Vec<std.json.Value> = match read {
+        .Ok((r, _)) => r.clone(),
+        .Err(e) => {
+            return ReconcileLookup.Unknown("cannot read ${intent.target_fragment}/${intent.target_channel} after seq ${intent.target_cursor_start} to reconcile '${intent.msg_id}': ${e.says}")
+        }
+    }
+    let matching_seqs: Vec<i64> = seq.filter_map(recs
+        .filter({ r => record_matches_intent(r, owner_id, intent) }), { r => js.at(r, "seq").as_i64() })
+    let n = matching_seqs.len()
+    if held_opt != .Some(false) && n == 1 {
+        ReconcileLookup.Accepted { seq: matching_seqs[0] }
+    } else if held_opt != .Some(true) && n == 0 {
+        ReconcileLookup.NotAccepted
+    } else if held_opt == .Some(true) && n == 0 {
+        ReconcileLookup.Unknown("server holds '${intent.msg_id}' on ${intent.target_fragment}/${intent.target_channel}, but no matching record was found after seq ${intent.target_cursor_start}")
+    } else if held_opt == .Some(false) {
+        ReconcileLookup.Unknown("server reports '${intent.msg_id}' not held on ${intent.target_fragment}/${intent.target_channel}, yet a matching record appeared after seq ${intent.target_cursor_start}")
+    } else {
+        ReconcileLookup.Unknown("ambiguous reconciliation for '${intent.msg_id}' on ${intent.target_fragment}/${intent.target_channel}: found $n matching records after seq ${intent.target_cursor_start}")
+    }
+}
+
+/// When the first record of `kind` was written.
+priv fn at_of(turn_work: Vec<std.json.Value>, kind: str) -> Option<i64> {
+    js.at(seq.find(turn_work, { r => says(r, "kind", kind) })?, "at").as_i64()
+}
+
+/// A `turn.step` as the report shows it.
+priv fn trace_of(r: std.json.Value) -> Option<fragment.bench_memory.report.ToolTraceEntry> {
+    let tool = a_word(said(r, "tool"))?
+    let category = a_word(said(r, "category"))
+    let ok = said(r, "ok").as_bool()
+    let args = said(r, "args")
+    let args_preview: Option<str> = if has_key(js.at(r, "body"), "args") {
+        let trimmed = base.trim(a_word(args) ?? js.raw_of(args))
+        if trimmed.is_empty() { .None } else { .Some(base.first_chars(trimmed, 160)) }
+    } else {
+        .None
+    }
+    .Some(fragment.bench_memory.report.ToolTraceEntry { tool, category, ok, args_preview })
+}
+
+/// A turn whose end could not be read: `why` says so.
+priv fn unread(why: str, tools: Vec<str>, tool_trace: Vec<fragment.bench_memory.report.ToolTraceEntry>, wall_latency_ms: u64, turn_latency_ms: Option<u64>) -> TurnOutcome {
+    TurnOutcome {
+        answer: "",
+        visible_reply_count: 0,
+        tool_steps: tools.len(),
+        tools: tools.clone(),
+        tool_trace: tool_trace.clone(),
+        wall_latency_ms,
+        turn_latency_ms,
+        cost_micros: .None,
+        agent_cost_micros: .None,
+        outcome: "poll_error",
+        poll_error: .Some(why.clone()),
+    }
+}
+
+/// Polls `(chat, "work")` from `work_cursor_start` until `turn` finishes (or times out),
+/// then reads agent replies from `(chat, "chat")` after `chat_cursor_start`.
+pub fn FragmentClient.wait_for_turn_outcome(me: FragmentClient, stop_keys: fragment.nip98.Keys, owner_keys: fragment.nip98.Keys, chat: str, agent_fragment: str, agent_identity: str, target_frag: str, target_chan: str, record_seq: i64, work_cursor_start: i64, chat_cursor_start: i64, ledger_before: Option<(i64, i64)>, started: u64, timeout: u64) -> TurnOutcome needs { task.All } {
+    let turn = turn_of(agent_fragment, target_frag, target_chan, record_seq)
+
+    let deadline = started + timeout
+    let work_cursor = work_cursor_start
+    let all_work: Vec<std.json.Value> = []
+    let timed_out = false
+    let outcome = "timeout"
+    let interactive_wait: Option<(str, u64)> = .None
+
+    loop {
+        let polled = try me.read_channel_after(owner_keys, chat, "work", work_cursor)
+        let (new_work, next_wc) = match polled {
+            .Ok((w, c)) => (w.clone(), c),
+            .Err(e) => {
+                me.stop_and_settle(stop_keys, owner_keys, chat, turn, mut work_cursor, mut all_work)
+                return unread("post-dispatch work-channel poll failed: ${e.says}", [], [], millis_since(started), .None)
+            }
+        }
+        work_cursor = next_wc
+        for w in new_work { all_work.push(w.clone()) }
+
+        let turn_work: Vec<std.json.Value> = all_work
+            .filter({ r => says(r, "turn", turn) })
+
+        if seq.find(turn_work, { r => says(r, "kind", "turn.end") }) is .Some(end) {
+            outcome = a_word(said(end, "outcome")) ?? "idle"
+            break
+        }
+        if interactive_wait_kind(turn_work) is .Some(wait_kind) {
+            let since = if interactive_wait.clone() is .Some((k, t)) && k == wait_kind {
+                t
+            } else {
+                let now = clock.now()
+                interactive_wait = .Some((wait_kind.clone(), now))
+                now
+            }
+            // Brief grace window so any concurrent `chat` reply record flushes before stopping.
+            if clock.now() - since >= os.secs(2) || clock.now() >= deadline {
+                outcome = wait_kind
+                me.stop_and_settle(stop_keys, owner_keys, chat, turn, mut work_cursor, mut all_work)
+                break
+            }
+        } else {
+            interactive_wait = .None
+        }
+        if clock.now() >= deadline {
+            timed_out = true
+            me.stop_and_settle(stop_keys, owner_keys, chat, turn, mut work_cursor, mut all_work)
+            break
+        }
+        nap(1000)
+    }
+
+    let wall_latency_ms = millis_since(started)
+    let turn_work: Vec<std.json.Value> = all_work
+        .filter({ r => says(r, "turn", turn) })
+
+    let start_at = at_of(turn_work, "turn.start")
+    let end_at = at_of(turn_work, "turn.end")
+    let turn_latency_ms: Option<u64> = if start_at is .Some(s) && end_at is .Some(e) && e >= s { .Some((e - s).to_u64()) } else { .None }
+
+    let steps: Vec<std.json.Value> = turn_work.filter({ r => says(r, "kind", "turn.step") })
+    let tools: Vec<str> = seq.filter_map(steps, { r => a_word(said(r, "tool")) })
+    let tool_trace: Vec<fragment.bench_memory.report.ToolTraceEntry> = seq.filter_map(steps, { r => trace_of(r) })
+
+    let read = try me.read_channel_after(owner_keys, chat, "chat", chat_cursor_start)
+    let chat_recs: Vec<std.json.Value> = match read {
+        .Ok((v, _)) => v.clone(),
+        .Err(e) => {
+            me.stop_and_settle(stop_keys, owner_keys, chat, turn, mut work_cursor, mut all_work)
+            return unread("post-dispatch chat-channel read failed: ${e.says}", tools, tool_trace, wall_latency_ms, turn_latency_ms)
+        }
+    }
+    let final_replies: Vec<str> = []
+    let interim_replies: Vec<str> = []
+    let visible_reply_count = 0u64
+    for r in chat_recs {
+        if is_word(js.at(r, "principal"), agent_identity) && says(r, "turn", turn) {
+            // Count EVERY user-visible reply record on `chat` (text, interim, or attachment-only!).
+            let has_text = !base.trim(js.word(js.at(r, "body"), "text")).is_empty()
+            let has_attachments = !js.items(said(r, "attachments")).is_empty() || !js.items(said(r, "files")).is_empty()
+            if has_text || has_attachments {
+                visible_reply_count += 1
+            }
+            if a_word(said(r, "text")) is .Some(txt) {
+                if js.is_true(js.at(r, "body"), "interim") {
+                    interim_replies.push(txt)
+                } else {
+                    final_replies.push(txt)
+                }
+            }
+        }
+    }
+    // Prefer non-interim replies; fall back to interim replies if the runtime posted only interim text (#720).
+    let replies = if !final_replies.is_empty() { final_replies } else { interim_replies }
+    if (outcome == "asked" || outcome == "prompt") && replies.is_empty() {
+        let target_kind = if outcome == "prompt" { "turn.prompt" } else { "turn.asked" }
+        let asks = seq.find(seq.reversed(turn_work), { r => says(r, "kind", target_kind) })
+        if asks is .Some(r) && a_word(said(r, "text")) is .Some(q) && !base.trim(q).is_empty() {
+            visible_reply_count += 1
+            replies.push(q)
+        }
+    }
+
+    let ledger_after = me.ledger_snapshot(owner_keys, agent_fragment)
+    let cost_micros: Option<i64> = .None
+    let agent_cost_micros: Option<i64> = .None
+    if ledger_before is .Some((bal_b, ag_b)) && ledger_after is .Some((bal_a, ag_a)) {
+        let total_delta = std.num.max(bal_b - bal_a, 0)
+        let agent_delta = std.num.max(ag_a - ag_b, 0)
+        cost_micros = .Some(std.num.max(total_delta, agent_delta))
+        agent_cost_micros = .Some(agent_delta)
+    }
+
+    TurnOutcome {
+        answer: std.text.join(replies, "\n\n"),
+        visible_reply_count,
+        tool_steps: tools.len(),
+        tools,
+        tool_trace,
+        wall_latency_ms,
+        turn_latency_ms,
+        cost_micros,
+        agent_cost_micros,
+        outcome: if timed_out { "timeout" } else { outcome },
+        poll_error: .None,
+    }
+}
+
+/// Triggers either a normal chat turn OR a real `tasks` routine turn and waits for completion.
+pub fn FragmentClient.run_turn_and_wait(me: FragmentClient, sender_keys: fragment.nip98.Keys, owner_keys: fragment.nip98.Keys, chat: str, agent_fragment: str, agent_identity: str, msg_id: str, trigger: str, text: str, timeout: u64) -> TurnOutcome needs { task.All } fails { base.Oops } {
+    let ledger_before = me.ledger_snapshot(owner_keys, agent_fragment)
+    let cursors = me.prepare_turn_cursors(owner_keys, chat, agent_fragment, trigger)?
+    let started = clock.now()
+    let stop_keys = if trigger == "routine" { owner_keys } else { sender_keys }
+    let posted = me.post_turn_record(sender_keys, owner_keys, chat, agent_fragment, msg_id, trigger, text)?
+    let record_seq = match posted {
+        .Accepted { seq: n } => n,
+        .AmbiguousFailure(err) => {
+            return unread(err, [], [], millis_since(started), .None)
+        }
+    }
+    me.wait_for_turn_outcome(
+        stop_keys,
+        owner_keys,
+        chat,
+        agent_fragment,
+        agent_identity,
+        cursors.target_fragment,
+        cursors.target_channel,
+        record_seq,
+        cursors.work_cursor_start,
+        cursors.chat_cursor_start,
+        ledger_before,
+        started,
+        timeout,
+    )
+}
+
+pub struct TurnCursors {
+    pub target_fragment: str,
+    pub target_channel: str,
+    pub target_cursor_start: i64,
+    pub work_cursor_start: i64,
+    pub chat_cursor_start: i64,
+}
+
+pub enum DispatchPostOutcome {
+    Accepted { seq: i64 },
+    AmbiguousFailure(str),
+}
+
+@derive(Eq)
+pub enum ReconcileLookup {
+    /// Server already accepted this exact request at `seq`.
+    Accepted { seq: i64 },
+    /// Server positively does not hold this request yet (safe to submit with the same `msg_id`).
+    NotAccepted,
+    /// Could not determine whether the server accepted this request (read error, mismatch, or ambiguity).
+    Unknown(str),
+}
+
+priv fn record_matches_intent(rec: std.json.Value, owner_id: str, intent: fragment.bench_memory.report.DispatchIntent) -> bool {
+    let at_seq = js.at(rec, "seq").as_i64() ?? return false
+    if at_seq <= intent.target_cursor_start {
+        return false
+    }
+    if a_word(js.at(rec, "id")) is .Some(rec_id) {
+        if rec_id != intent.msg_id {
+            return false
+        }
+    }
+    if !owner_id.is_empty() {
+        if a_word(js.at(rec, "principal")) is .Some(principal) {
+            if principal != owner_id {
+                return false
+            }
+        }
+    }
+    if intent.trigger == "routine" {
+        says(rec, "kind", "routine")
+            && says(rec, "text", intent.dispatched_text)
+            && says(rec, "chat", intent.target_chat)
+    } else {
+        says(rec, "text", intent.dispatched_text)
+            && said(rec, "turn") is .Null
+            && said(rec, "kind") is .Null
+    }
+}
+
+pub struct TurnOutcome {
+    pub answer: str,
+    pub visible_reply_count: u64,
+    pub tool_steps: u64,
+    pub tools: Vec<str>,
+    pub tool_trace: Vec<fragment.bench_memory.report.ToolTraceEntry>,
+    pub wall_latency_ms: u64,
+    pub turn_latency_ms: Option<u64>,
+    pub cost_micros: Option<i64>,
+    pub agent_cost_micros: Option<i64>,
+    pub outcome: str,
+    pub poll_error: Option<str>,
+}

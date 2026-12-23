@@ -1,0 +1,9 @@
+/// The disks' cleaner Worker: another `fetch`, and no object. Rust's
+/// `--features cleaner`, into cell/build/cleaner (cell/wrangler.cleaner.jsonc).
+namespace cell_cleaner
+
+/// The Worker: it holds no state of its own.
+@export("cleaner_worker")
+pub fn cleaner_worker() needs { worker.Host } {
+    worker.serve((), { _me, move ev => try fragment.cell.cleaner_on(ev) })
+}

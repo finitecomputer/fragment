@@ -1,0 +1,371 @@
+/// Brains and the session archive: their files, and their indexes.
+namespace fragment.bench_memory.client
+
+pub fn FragmentClient.main_pin(me: FragmentClient, keys: fragment.nip98.Keys, fragment: str) -> str needs { task.All } fails { base.Oops } {
+    let st = me.signed(keys, "GET", "/api/f/$fragment/status", .None)?
+    if !(st.status == 200) { fail base.oops("GET /api/f/$fragment/status failed: ${st.status} ${st.text}") }
+    let sha = js.word(js.at(st.body, "pins"), "main")
+    if sha.is_empty() { fail base.oops("$fragment status missing non-empty pins.main") }
+    sha
+}
+
+pub fn FragmentClient.create_brain(me: FragmentClient, keys: fragment.nip98.Keys, label: str, title: str) -> str needs { task.All } fails { base.Oops } {
+    let r = me.signed(
+        keys,
+        "POST",
+        "/api/fragments",
+        .Some(js.obj([
+            ("label", js.of(label)),
+            ("template", js.text("brain")),
+            ("title", js.of(title)),
+            ("visibility", js.text("members")),
+        ])),
+    )?
+    if !(r.status == 200) { fail base.oops("creating brain $label failed: ${r.status} ${r.text}") }
+    word_or(js.at(r.body, "name"), "missing brain name")?
+}
+
+pub fn FragmentClient.create_sessions_fragment(me: FragmentClient, keys: fragment.nip98.Keys) -> str needs { task.All } fails { base.Oops } {
+    let r = me.signed(
+        keys,
+        "POST",
+        "/api/fragments",
+        .Some(js.obj([
+            ("label", js.of(fragment.core.session.LABEL)),
+            ("template", js.of(fragment.core.session.TEMPLATE)),
+            ("title", js.of(fragment.core.session.TITLE)),
+            ("visibility", js.text("members")),
+        ])),
+    )?
+    if !(r.status == 200) { fail base.oops("creating sessions archive failed: ${r.status} ${r.text}") }
+    word_or(js.at(r.body, "name"), "missing sessions fragment name")?
+}
+
+/// Reads a UTF-8 file from a fragment's `main` HEAD via `GET /api/f/{fragment}/file?path=...`.
+/// Returns `Ok(None)` on 404.
+pub fn FragmentClient.read_brain_file(me: FragmentClient, keys: fragment.nip98.Keys, fragment: str, path: str) -> Option<str> needs { task.All } fails { base.Oops } {
+    let encoded = forms.escape(path)
+    let r = me.signed(keys, "GET", "/api/f/$fragment/file?path=$encoded", .None)?
+    if r.status == 404 {
+        return .None
+    }
+    if !(r.status == 200) { fail base.oops("GET /api/f/$fragment/file?path=$path failed: ${r.status} ${r.text}") }
+    .Some(r.text)
+}
+
+/// Seeds a genuine `session-archive/1` Fragment (`template: "sessions"`) and upserts every
+/// session into its search index via `POST /api/f/{name}/search/upsert`.
+pub fn FragmentClient.seed_sessions_archive(me: FragmentClient, owner_keys: fragment.nip98.Keys, agent_identity: str, seed_id: str, sessions: [fragment.core.session.Session]) -> str needs { task.All } fails { base.Oops } {
+    let frag = me.create_sessions_fragment(owner_keys)?
+    me.add_own_agent(owner_keys, frag, agent_identity, "editor")?
+
+    let ops: Vec<fragment.bench_memory.fixture.FileOp> = []
+    let entries_by_key: sorted.Map<str, fragment.core.session.Entry> = sorted.Map.new()
+    let kinds: sorted.Set<fragment.core.session.Kind> = sorted.Set.new()
+    let upserts: Vec<(str, fragment.proto.search.Upsert)> = []
+
+    for s in sessions {
+        let norm = s.clone().normalized()
+        let (entry, bytes) = norm.filed() catch { e => fail base.oops("session ${s.id} failed filed(): $e") }
+        let path = fragment.core.session.session_path(entry.key)
+        let sha = fragment.core.blob.sha256_hex(bytes)
+        let indexed = fragment.core.session_search.upsert_of(path, sha, norm)
+        if !(indexed.left == 0) { fail base.oops("session ${entry.key} truncated ${indexed.left} turns during search indexing (upsert_of.left != 0)") }
+        indexed.upsert.replaces = .Some("")
+        fragment.core.searchable.check(indexed.upsert) catch { e => fail base.oops("session ${entry.key} failed searchable::check: ${e.says}") }
+        ops.push(fragment.bench_memory.fixture.FileOp.Put {
+            path: path.clone(),
+            text: files.text(bytes) catch { e => fail base.within(e.says, "session JSON must be UTF-8") },
+        })
+        let _ = kinds.insert(entry.kind.clone())
+        let _ = entries_by_key.insert(entry.key.clone(), entry)
+        upserts.push((path, indexed.upsert))
+    }
+
+    let (_, file_commits) = me.commit_ops_with_file_commits(
+        owner_keys,
+        frag,
+        "$seed_id-sessions-data",
+        "seed session archive conversations",
+        ops,
+    )?
+
+    for (key, held) in entries_by_key.pairs() {
+        let path = fragment.core.session.session_path(key)
+        let sha = file_commits.get(path) ?? fail base.oops("missing commit SHA for seeded session file '$path'")
+        let entry = held.clone()
+        entry.commit = .Some(sha)
+        let _ = entries_by_key.insert(key.clone(), entry)
+    }
+
+    let idx_ops: Vec<fragment.bench_memory.fixture.FileOp> = []
+    for kind in kinds.list() {
+        let idx_path = fragment.core.session.index_path(kind)
+        let idx_bytes = fragment.core.session.Index.of(kind, entries_by_key).file()
+        let idx_text = files.text(idx_bytes) catch { e => fail base.within(e.says, "session index JSON must be UTF-8") }
+        idx_ops.push(fragment.bench_memory.fixture.FileOp.Put { path: idx_path, text: idx_text })
+    }
+    if !idx_ops.is_empty() {
+        let _ = me.commit_ops(
+            owner_keys,
+            frag,
+            "$seed_id-sessions-idx",
+            "seed session archive indexes",
+            idx_ops,
+        )?
+    }
+
+    // Index every session into Fragment's search index via `/api/f/{name}/search/upsert`.
+    for (path, upsert) in upserts {
+        let body = js.of(upsert)
+        let attempts = 0u64
+        loop {
+            attempts += 1
+            let r = me.signed(owner_keys, "POST", "/api/f/$frag/search/upsert", .Some(body.clone()))?
+            if r.status == 200 {
+                break
+            }
+            if r.status == 409 {
+                let current = a_word(js.at(r.body, "current"))
+                if current is .Some(c) && c == upsert.revision {
+                    break
+                }
+                fail base.oops("indexing Session Archive source $path on $frag hit 409 conflict (expected rev ${upsert.revision}, server current ${base.quoted_some(current)}): ${r.text}")
+            }
+            if r.status == 429 && attempts < 6 {
+                let wait_ms = std.num.min(js.at(r.body, "retry_after_ms").as_u64() ?? 1000, 10_000)
+                nap(wait_ms)
+                continue
+            }
+            fail base.oops("indexing Session Archive source $path on $frag failed: ${r.status} ${r.text}")
+        }
+    }
+    fragment.bench_memory.report.say("  Session Archive -> $frag (${sessions.len()} conversations committed & indexed via /search/upsert)")
+    frag
+}
+
+/// Commits file puts/deletes strictly within Fragment's `FILE_WRITES_MAX` (16),
+/// `API_FILES_WRITE_MAX_BYTES` (1 MiB decoded), and `BODY_MAX_BYTES` (2 MiB JSON) limits,
+/// sending the exact serialized request payloads built and measured by `chunk_file_ops_requests`.
+pub fn FragmentClient.commit_ops(me: FragmentClient, keys: fragment.nip98.Keys, fragment: str, key_prefix: str, message: str, ops: [fragment.bench_memory.fixture.FileOp]) -> str needs { task.All } fails { base.Oops } {
+    let (last_commit, _) = me.commit_ops_with_file_commits(keys, fragment, key_prefix, message, ops)?
+    last_commit
+}
+
+/// Like `commit_ops`, also returning a map from each committed file path to the exact commit
+/// SHA of the batch that wrote it (required by `session::Entry::describes`).
+pub fn FragmentClient.commit_ops_with_file_commits(me: FragmentClient, keys: fragment.nip98.Keys, frag: str, key_prefix: str, message: str, ops: [fragment.bench_memory.fixture.FileOp]) -> (str, sorted.Map<str, str>) needs { task.All } fails { base.Oops } {
+    let bodies = fragment.bench_memory.fixture.chunk_file_ops_requests(ops, key_prefix, message)?
+    if bodies.is_empty() { fail base.oops("commit_ops called with empty op list for $frag") }
+    let last_commit = ""
+    let by_path: sorted.Map<str, str> = sorted.Map.new()
+    for idx in 0..bodies.len() {
+        let body = bodies[idx]
+        let r = me.signed(keys, "POST", "/api/f/$frag/files", .Some(body.clone()))?
+        if !(r.status == 200) { fail base.oops("writing batch $idx to $frag failed: ${r.status} ${r.text}") }
+        let sha = js.word(r.body, "commit")
+        if sha.is_empty() { fail base.oops("POST /api/f/$frag/files returned empty commit SHA") }
+        for f in js.items(js.at(body, "files")) {
+            if a_word(js.at(f, "path")) is .Some(p) {
+                let _ = by_path.insert(p, sha.clone())
+            }
+        }
+        last_commit = sha
+    }
+    (last_commit, by_path)
+}
+
+/// Adds the owner's own agent directly (`PUT /api/f/{fragment}/members/{principal}`).
+/// NOTE: Fragment permits `PUT members` ONLY for an owner's own agents (`cell/src/members.rs:855`).
+pub fn FragmentClient.add_own_agent(me: FragmentClient, keys: fragment.nip98.Keys, fragment: str, agent_npub: str, role: str) needs { task.All } fails { base.Oops } {
+    let r = me.signed(
+        keys,
+        "PUT",
+        "/api/f/$fragment/members/$agent_npub",
+        .Some(js.obj([("role", js.of(role))])),
+    )?
+    if !(r.status == 200) { fail base.oops("adding agent $agent_npub to $fragment failed: ${r.status} ${r.text}") }
+
+}
+
+/// Invites another human principal by email (`POST /api/f/{fragment}/invites`) and accepts
+/// with the teammate's own NIP-98 key (`POST /api/invites/{fragment}/accept`).
+pub fn FragmentClient.invite_and_accept(me: FragmentClient, owner_keys: fragment.nip98.Keys, fragment: str, teammate_keys: fragment.nip98.Keys, teammate_email: str, role: str) needs { task.All } fails { base.Oops } {
+    let inv = me.signed(
+        owner_keys,
+        "POST",
+        "/api/f/$fragment/invites",
+        .Some(js.obj([("email", js.of(teammate_email)), ("role", js.of(role))])),
+    )?
+    if !(inv.status == 200) { fail base.oops("inviting $teammate_email to $fragment failed: ${inv.status} ${inv.text}") }
+    let acc = me.signed(
+        teammate_keys,
+        "POST",
+        "/api/invites/$fragment/accept",
+        .Some(js.obj([])),
+    )?
+    if !(acc.status == 200) { fail base.oops("accepting invite to $fragment for $teammate_email failed: ${acc.status} ${acc.text}") }
+
+}
+
+/// Reads a Brain's current `index_status.result.writes` counter (verifying valid typed status JSON).
+/// Returns `Err` on HTTP failure or malformed status JSON (including missing `writes`) so a failed
+/// pre-write observation can NEVER silently disable the indexing freshness requirement.
+pub fn FragmentClient.read_brain_index_writes(me: FragmentClient, keys: fragment.nip98.Keys, brain: str) -> u64 needs { task.All } fails { base.Oops } {
+    let r = me.signed(
+        keys,
+        "POST",
+        "/api/f/$brain/ops/index_status",
+        .Some(js.obj([("id", js.of("idx-snap-${now_ms()}")), ("input", js.obj([]))])),
+    )?
+    if !(r.status == 200) { fail base.oops("POST /api/f/$brain/ops/index_status failed: ${r.status} ${r.text}") }
+    let res = js.at(r.body, "result")
+    if !(js.at(res, "busy").as_bool().is_some()
+            && js.at(res, "pending").as_u64().is_some()
+            && js.at(res, "pages").as_u64().is_some()) { fail base.oops("POST /api/f/$brain/ops/index_status returned malformed result (missing busy/pending/pages): ${r.text}") }
+    js.at(res, "writes").as_u64() ?? fail base.oops("POST /api/f/$brain/ops/index_status returned malformed result (missing writes counter): ${r.text}")
+}
+
+/// Reads all indexed `(source -> revision)` entries from `GET /api/f/{brain}/search/sources`
+/// (paginating `after` until exhausted, per `docs/api.md`).
+pub fn FragmentClient.read_search_source_revisions(me: FragmentClient, keys: fragment.nip98.Keys, brain: str) -> sorted.Map<str, str> needs { task.All } fails { base.Oops } {
+    let out: sorted.Map<str, str> = sorted.Map.new()
+    let after: Option<str> = .None
+    for _ in 0..100 {
+        let path = match after {
+            .Some(a) => {
+                let enc = forms.escape(a)
+                "/api/f/$brain/search/sources?after=$enc&limit=500"
+            }
+            .None => "/api/f/$brain/search/sources?limit=500",
+        }
+        let r = me.signed(keys, "GET", path, .None)?
+        if !(r.status == 200) { fail base.oops("GET $path failed: ${r.status} ${r.text}") }
+        let sources = js.array(js.at(r.body, "sources")) ?? fail base.oops("GET $path missing 'sources' array: ${r.text}")
+        for entry in sources {
+            if a_word(js.at(entry, "source")) is .Some(src) && a_word(js.at(entry, "revision")) is .Some(rev) {
+                let _ = out.insert(src, rev)
+            }
+        }
+        let next = js.word(r.body, "next")
+        if next.is_empty() || after is .Some(a) && a == next {
+            break
+        }
+        after = .Some(next)
+    }
+    out
+}
+
+/// Waits for a Brain's search index to finish indexing ALL expected pages AND verifies
+/// every `(query, expected_path)` probe returns a hit on that exact path!
+pub fn FragmentClient.wait_brain_indexed(me: FragmentClient, keys: fragment.nip98.Keys, brain: str, expected_pages: u64, probes: [(str, str)], timeout: u64) -> u64 needs { task.All } fails { base.Oops } {
+    let rich: Vec<(str, str, Option<str>)> = seq.map(probes, { pair =>
+        let (q, p) = pair
+        (q.clone(), p.clone(), .None)
+    })
+    me.wait_brain_indexed_with_revisions(keys, brain, expected_pages, rich, [], .None, timeout)?
+}
+
+/// Whether the search result `h` is `expected_path`'s and shows `q` (and `snippet_re`).
+priv fn is_hit(h: std.json.Value, q: str, expected_path: str, snippet_re: Option<fragment.formats.regex.Regex>) -> bool {
+    if !is_word(js.at(h, "path"), expected_path) {
+        return false
+    }
+    let heading = a_word(js.at(h, "heading"))
+    let snippet = a_word(js.at(h, "snippet"))
+    let combined = if snippet is .Some(sn) {
+        if heading is .Some(hd) && !hd.is_empty() { "$hd\n$sn" } else { sn }
+    } else if heading is .Some(hd) {
+        hd
+    } else {
+        return false
+    }
+    if !fragment.bench_memory.fixture.probe_matches_snippet(combined, q) {
+        return false
+    }
+    if snippet_re is .Some(re) { re.is_match(fragment.bench_memory.fixture.strip_markdown_inline(combined)) } else { true }
+}
+
+/// Waits for a Brain's `/ops/index_status` to report valid typed idle fields
+/// (`busy == false`, `pending == 0`, `pages >= expected_pages`), optional `writes > min_writes_after`,
+/// optional per-source indexed revision hashes via `GET /api/f/{brain}/search/sources`,
+/// AND verifies every `(query, expected_path, optional_snippet_regex)` probe via `/ops/search`.
+pub fn FragmentClient.wait_brain_indexed_with_revisions(me: FragmentClient, keys: fragment.nip98.Keys, brain: str, expected_pages: u64, probes: [(str, str, Option<str>)], expected_source_revisions: [(str, str)], min_writes_after: Option<u64>, timeout: u64) -> u64 needs { task.All } fails { base.Oops } {
+    let compiled: Vec<(str, str, Option<fragment.formats.regex.Regex>)> = []
+    for (q, p, sr) in probes {
+        let re: Option<fragment.formats.regex.Regex> = match sr {
+            .Some(pat) => .Some(fragment.formats.regex.Regex.new(pat) catch { e => fail base.within(e.says, "invalid index probe snippet_regex ${base.quoted(pat)}") }),
+            .None => .None,
+        }
+        compiled.push((q.clone(), p.clone(), re))
+    }
+    let deadline = clock.now() + timeout
+    let attempt = 0u64
+    let last_pages = 0u64
+    let last_writes: Option<u64> = .None
+    let saw_valid_status = false
+    loop {
+        attempt += 1
+        let r = me.signed(
+            keys,
+            "POST",
+            "/api/f/$brain/ops/index_status",
+            .Some(js.obj([("id", js.of("idx-$attempt")), ("input", js.obj([]))])),
+        )?
+        if r.status == 200 {
+            let res = js.at(r.body, "result")
+            if js.at(res, "busy").as_bool() is .Some(busy) && js.at(res, "pending").as_u64() is .Some(pending) && js.at(res, "pages").as_u64() is .Some(pages) {
+                saw_valid_status = true
+                last_pages = pages
+                let writes = js.at(res, "writes").as_u64()
+                last_writes = writes
+                let index_format = js.word(res, "format")
+                let writes_ok = match min_writes_after {
+                    .Some(prev) => writes is .Some(curr) && curr > prev,
+                    .None => true,
+                }
+                if !busy && pending == 0 && pages >= expected_pages && writes_ok {
+                    let all_matched = true
+                    if !expected_source_revisions.is_empty() {
+                        let revs = me.read_search_source_revisions(keys, brain)?
+                        for (src, sha) in expected_source_revisions {
+                            let rev_ok = revs.get(src) is .Some(rev) && if !index_format.is_empty() {
+                                rev == "$index_format:$sha"
+                            } else {
+                                rev == sha || rev.ends_with(":$sha")
+                            }
+                            if !rev_ok {
+                                all_matched = false
+                                break
+                            }
+                        }
+                    }
+                    if all_matched {
+                        for p_idx in 0..compiled.len() {
+                            let (q, expected_path, snippet_re) = compiled[p_idx]
+                            let sr = me.signed(
+                                keys,
+                                "POST",
+                                "/api/f/$brain/ops/search",
+                                .Some(js.obj([("id", js.of("probe-$attempt-$p_idx")), ("input", js.obj([("q", js.of(q)), ("limit", js.of(50i64))]))])),
+                            )?
+                            let matched = sr.status == 200
+                                && some_of(js.at(sr.body, "result"), "results", { h => is_hit(h, q, expected_path, snippet_re) })
+                            if !matched {
+                                all_matched = false
+                                break
+                            }
+                        }
+                    }
+                    if all_matched {
+                        return pages
+                    }
+                }
+            }
+        }
+        if clock.now() >= deadline {
+            fail base.oops("Brain $brain did not finish indexing within ${timeout / 1_000_000_000}s (valid_status=$saw_valid_status, expected >= $expected_pages pages, last_pages=$last_pages, min_writes_after=${an_u64(min_writes_after)}, last_writes=${an_u64(last_writes)}, expected_sources=${pairs_shown(expected_source_revisions)}, probes=${probes_shown(probes)})")
+        }
+        nap(800)
+    }
+}

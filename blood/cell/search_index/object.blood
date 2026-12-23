@@ -1,0 +1,891 @@
+/// The search index's object (search_index.rs), built into SearchIndex's
+/// own Wasm module alone (feature `search_index`).
+namespace fragment.cell.search_index.object
+
+/// Sign codes an isolate holds across its indexes, at most: several
+/// objects share an isolate's 128 MB (50k chunks of 1024 dimensions are
+/// 6.4 MB).
+priv const RESIDENT_MAX_BYTES: u64 = 32 << 20
+/// How long after a source's removal the alarm folds the words index.
+priv const FOLD_AFTER_MS: i64 = 60 * 60 * 1000
+/// Bound parameters per statement: DO SQLite's limit is 100.
+priv const BINDS_MAX: u64 = 99
+/// Whether this Wasm was built with SIMD (Rust's `simd128`): Blood's
+/// target has no other build, and `dot` is `i16x8.extmul` and
+/// `i32x4.extadd_pairwise` in it.
+priv const SIMD_BUILT: bool = true
+/// Test fleets: how long a held write waits at most (`index/test`).
+priv const HELD_MAX_MS: u64 = 60_000
+
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+priv struct Known {
+    priv space: Option<fragment.proto.search.Space>,
+    priv hashes: Vec<str>,
+}
+
+/// A search's answer: its hits, whether the meaning leg ran, and what it
+/// knows of the question's words, if asked and its words leg ran.
+@derive(std.Json, shape.Serde)
+priv struct Answer {
+    priv results: Vec<fragment.proto.search.Hit>,
+    priv semantic: bool,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    priv words: Option<fragment.proto.search.WordStats>,
+}
+
+/// An index's sign codes, as the meaning leg reads them: each chunk's id,
+/// and its code (`width` bytes) at the same place.
+pub struct Codes {
+    priv ids: Vec<i64>,
+    priv codes: Vec<u8>,
+    priv width: u64,
+}
+
+priv fn Codes.bytes(me: Codes) -> u64 {
+    me.ids.len() * 8 + me.codes.len()
+}
+
+/// Each chunk's score against the question, those of `allowed` alone where
+/// a filter named them; and how many chunks it was asked over.
+pub fn Codes.scored(me: Codes, table: fragment.core.search_index.Table, allowed: Option<sorted.Set<i64>>) -> (u64, Vec<(i64, f32)>) {
+    let out: Vec<(i64, f32)> = []
+    for i in 0..me.ids.len() {
+        let id = me.ids[i]
+        if allowed is .Some(some) && !some.contains(id) {
+            continue
+        }
+        out.push((id, table.score(me.codes[i * me.width..(i + 1) * me.width])))
+    }
+    let over = match allowed {
+        .Some(some) => some.len(),
+        .None => me.ids.len(),
+    }
+    (over, out)
+}
+
+/// The codes this isolate holds, by object, least recently used first
+/// out past `RESIDENT_MAX_BYTES`.
+pub struct Resident {
+    priv by: sorted.Map<str, Used>,
+    priv bytes: u64,
+    priv tick: u64,
+}
+
+/// An object's codes, and the tick they were last used at.
+priv struct Used {
+    priv codes: Codes,
+    priv tick: u64,
+}
+
+pub fn Resident.new() -> Resident {
+    Resident { by: sorted.Map.new(), bytes: 0, tick: 0 }
+}
+
+/// `key`'s codes, scored where they lie (Rust hands out an `Rc` of them),
+/// if this isolate holds them at `width`.
+pub fn Resident.scored(mut me: Resident, key: str, width: u64, table: fragment.core.search_index.Table, allowed: Option<sorted.Set<i64>>) -> Option<(u64, Vec<(i64, f32)>)> {
+    me.tick += 1
+    let tick = me.tick
+    let .Some(spot) = me.by.get_mut(key) else { return .None }
+    spot[0].1.tick = tick
+    if spot[0].1.codes.width != width {
+        return .None
+    }
+    .Some(spot[0].1.codes.scored(table, allowed))
+}
+
+pub fn Resident.put(mut me: Resident, key: str, move codes: Codes) {
+    me.forget(key)
+    let size = codes.bytes()
+    if size > RESIDENT_MAX_BYTES {
+        return // read again at each question
+    }
+    // bounded: each pass takes one entry out
+    while me.bytes + size > RESIDENT_MAX_BYTES {
+        me.forget(me.oldest())
+    }
+    me.tick += 1
+    me.bytes += size
+    let _ = me.by.insert(key.clone(), Used { codes, tick: me.tick })
+}
+
+/// The object whose codes were used longest ago.
+priv fn Resident.oldest(me: Resident) -> str {
+    let all = me.by.entries_view()
+    assert all.len() > 0 // held bytes are some object's
+    let at = 0u64
+    for i in 1..all.len() {
+        if all[i].1.tick < all[at].1.tick {
+            at = i
+        }
+    }
+    all[at].0.clone()
+}
+
+pub fn Resident.forget(mut me: Resident, key: str) {
+    if me.by.remove(key) is .Some(gone) {
+        me.bytes -= gone.codes.bytes()
+    }
+}
+
+priv fn RESIDENT() -> worker.RefCell<Resident> needs { worker.Host } {
+    worker.local("fragment.cell.search_index.object.RESIDENT", { => Resident.new() })
+}
+
+// exported by SearchIndex's own module alone (lib.rs, "One Worker, several
+// Wasm modules")
+pub struct SearchIndexCell {
+    priv state: worker.State,
+    priv raw: worker.JsValue,
+    /// What it reads of its deployment (config.rs, `Release`).
+    priv release: fragment.cell.config.Release,
+    /// Its schema as it started (schema.rs): ready, or refused.
+    priv schema: fragment.cell.schema.Schema,
+    /// Test fleets: writes wait before they are written while this holds
+    /// (`index/test`), each counted in `held`: a write sent before its
+    /// life's end that lands after it.
+    priv holding: worker.RefCell<bool>,
+    priv held: worker.RefCell<u32>,
+}
+
+pub fn SearchIndexCell.new(state: worker.State, env: worker.Env) -> SearchIndexCell needs { worker.Host } {
+    let raw = state.raw()
+    let schema = fragment.cell.schema.Schema.start(raw, state.storage().sql(), fragment.core.migrate.SEARCH_INDEX, "${state.id()}")
+    let release = fragment.cell.config.Release.from_env(env)
+    SearchIndexCell { state, raw, release, schema, holding: worker.RefCell.new(false), held: worker.RefCell.new(0u32) }
+}
+
+pub fn SearchIndexCell.fetch(me: SearchIndexCell, req: worker.Request) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    if fragment.cell.routed.refused(req, me.release.deploy_id)? is .Some(refused) {
+        return refused
+    }
+    if fragment.cell.routed.probed(req, me.schema)? is .Some(probed) {
+        return probed
+    }
+    match (try me.route(req)) {
+        .Ok(answer) => answer,
+        .Err(e) => e.response()?,
+    }
+}
+
+pub fn SearchIndexCell.alarm(me: SearchIndexCell) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    if me.schema.refused_alarm(me.state, .None)? {
+        return worker.Response.ok("")?
+    }
+    // the words of chunks removed since leave its segments
+    let parts = me.parts()
+    if (try parts.folded()) is .Err(e) {
+        worker.console_error(shape.text(js.obj([("event", js.text("search.fold-failed")), ("error", shape.of(e.code))])))
+        let at = fragment.cell.js.now_ms() + FOLD_AFTER_MS
+        me.state.storage().set_alarm(worker.ScheduledTime.new(worker.Date.at(at)))?
+    }
+    worker.Response.ok("")?
+}
+
+priv fn SearchIndexCell.sql(me: SearchIndexCell) -> worker.SqlStorage needs { worker.Host } {
+    me.state.storage().sql()
+}
+
+priv fn SearchIndexCell.key(me: SearchIndexCell) -> str needs { worker.Host } {
+    "${me.state.id()}"
+}
+
+priv fn SearchIndexCell.route(me: SearchIndexCell, req: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.schema.ready()?
+    let path = req.path()
+    if !path.starts_with("/index/") {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $path")
+    }
+    let op = path["/index/".len()..path.len()].clone()
+    // each op reads its own type from the call's bytes, once
+    let body = req.bytes() catch { e => fail e.cell() }
+    match op {
+        "upsert" => {
+            let w = read<fragment.cell.search_index.Write>(op, body)?
+            if me.release.test_hooks && me.holding.get() {
+                me.held.set(me.held.get() + 1)
+                let waited: u64 = 0
+                while me.holding.get() && waited < HELD_MAX_MS {
+                    worker.Delay.from(std.time.millis(20))
+                    waited += 20
+                }
+            }
+            let max = me.chunks_max()?
+            let rows = me.parts()
+            let wrote = fragment.cell.js.transaction_sync(me.raw, { => try rows.upsert(w, max) })?
+            // a refusal may follow a clear (another space's), which wrote
+            let untouched = match wrote {
+                .Ended | .Fenced { .. } => true,
+                .Written { written, cleared, .. } => !written && !cleared,
+                _ => false,
+            }
+            if !untouched {
+                me.after_write()?
+            }
+            answer(wrote)?
+        }
+        "delete" => {
+            let body = read<std.json.Value>(op, body)?
+            let source = js.at(body, "source").as_str() ?? fail fragment.cell.error.CellError.invalid("index/delete names its source")
+            let fence = js.at(body, "fence").as_u64()
+            let rows = me.parts()
+            // the fence's check, the removal and its tombstone, one transaction
+            let removed = fragment.cell.js.transaction_sync(me.raw, { => try rows.remove_fenced(source, fence) })?
+            match removed {
+                .Err(stored) => answer(js.obj([("deleted", js.yes(false)), ("fenced", shape.of(stored))]))?,
+                .Ok(n) => {
+                    if n > 0 {
+                        me.after_write()?
+                    }
+                    answer(js.obj([("deleted", shape.of(n > 0))]))?
+                }
+            }
+        }
+        "known" => {
+            let k = read<Known>(op, body)?
+            answer(js.obj([("known", shape.of(me.parts().known(k)?))]))?
+        }
+        "sources" => {
+            let p = read<fragment.cell.search_index.Page>(op, body)?
+            answer(me.parts().sources(p)?)?
+        }
+        "status" => answer(me.parts().status(me.chunks_max()?)?)?,
+        "search" => {
+            let a = read<fragment.cell.search_index.Ask>(op, body)?
+            answer(me.parts().search(a)?)?
+        }
+        "end" => answer(me.end()?)?,
+        "test" if me.release.test_hooks => {
+            let body = read<std.json.Value>(op, body)?
+            if js.at(body, "hold").as_bool() is .Some(hold) {
+                me.holding.set(hold)
+            }
+            let most = js.at(body, "chunks_max")
+            if !most.is_null() {
+                let n = most.as_u64() ?? 0
+                if n < 1 || n > fragment.cell.search_index.CHUNKS_MAX {
+                    fail fragment.cell.error.CellError.invalid("chunks_max is 1 to ${fragment.cell.search_index.CHUNKS_MAX}")
+                }
+                me.parts().set_meta("test_chunks_max", "$n")?
+            }
+            let status = me.parts().status(me.chunks_max()?)?
+            js.put(mut status, "held", shape.of(me.held.get()))
+            // the build's SIMD, and its dot product checked against the
+            // scalar one in this very Wasm
+            js.put(mut status, "simd", js.obj([
+                ("built", shape.of(SIMD_BUILT)),
+                ("agrees", shape.of(fragment.core.search_index.dot_agrees())),
+            ]))
+            answer(status)?
+        }
+        _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $path"),
+    }
+}
+
+/// The chunks it holds at most: `CHUNKS_MAX`, or on a test fleet one
+/// its lever lowered (`index/test`), so a run reaches the cap.
+priv fn SearchIndexCell.chunks_max(me: SearchIndexCell) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !me.release.test_hooks {
+        return fragment.cell.search_index.CHUNKS_MAX
+    }
+    me.parts().meta("test_chunks_max")?.and_then({ move m => nums.read_u64(m) }) ?? fragment.cell.search_index.CHUNKS_MAX
+}
+
+/// Its rows, as a transaction's closure holds them (`'static`).
+priv fn SearchIndexCell.parts(me: SearchIndexCell) -> Parts needs { worker.Host } {
+    Parts { sql: me.sql(), key: me.key() }
+}
+
+/// A write's codes read again; a removal's words folded later.
+priv fn SearchIndexCell.after_write(me: SearchIndexCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    RESIDENT().with({ mut it => it.forget(me.key()) })
+    if me.parts().meta("removed")?.is_none() {
+        return
+    }
+    let rings = me.state.storage().get_alarm() catch { e => fail e.cell() }
+    if rings.is_none() {
+        let at = fragment.cell.js.now_ms() + FOLD_AFTER_MS
+        me.state.storage().set_alarm(worker.ScheduledTime.new(worker.Date.at(at))) catch { e => fail e.cell() }
+    }
+}
+
+/// The life ended: its storage released whole, then marked ended (in
+/// the steps its schema makes again), so nothing writes it after.
+priv fn SearchIndexCell.end(me: SearchIndexCell) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.state.storage().delete_all() catch { e => fail e.cell() }
+    me.state.storage().delete_alarm() catch { e => fail e.cell() }
+    RESIDENT().with({ mut it => it.forget(me.key()) })
+    me.schema.made_again(me.raw, me.sql(), fragment.core.migrate.SEARCH_INDEX, me.key())?
+    me.parts().set_meta("ended", "${fragment.cell.js.now_ms()}")?
+    js.obj([("ended", js.yes(true))])
+}
+
+priv fn read<T: shape.Serde>(op: str, body: [u8]) -> T fails { fragment.cell.error.CellError } {
+    shape.decode_bytes<T>(body) catch { e => fail fragment.cell.error.CellError.invalid("index/$op: ${js.says(e)}") }
+}
+
+priv fn answer<J: shape.Serde>(a: J) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    worker.Response.from_json(a) catch { e => fail e.cell() }
+}
+
+/// An index's rows: the synchronous half, which a transaction holds.
+priv struct Parts {
+    priv sql: worker.SqlStorage,
+    priv key: str,
+}
+
+priv fn int(n: u64) -> worker.SqlStorageValue {
+    worker.SqlStorageValue.Integer(base.sure((try ints.i64(n)), "a count fits i64"))
+}
+
+priv fn text(s: str) -> worker.SqlStorageValue {
+    worker.SqlStorageValue.String(s.clone())
+}
+
+priv fn opt(s: Option<str>) -> worker.SqlStorageValue {
+    s.bound()
+}
+
+/// A chunk's BM25, as SQLite answered it.
+priv fn bm25(v: worker.SqlStorageValue) -> f64 fails { fragment.cell.error.CellError } {
+    match v {
+        .Float(f) => f,
+        .Integer(i) => i.to_f64(),
+        _ => fail fragment.cell.error.CellError.host("a chunk's BM25 is a number"),
+    }
+}
+
+/// Rows as JSON objects: one reader for every query (each row type
+/// read otherwise is code of its own, and the cell's Wasm is budgeted).
+priv fn Parts.rows(me: Parts, q: str, move binds: Vec<worker.SqlStorageValue>) -> Vec<std.json.Value> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cursor = me.sql.exec(q, binds) catch { e => fail e.cell() }
+    // each a `serde_json::Value`, whose keys are sorted
+    let rows: Vec<std.json.Value> = cursor.to_array() catch { e => fail e.cell() }
+    rows.map({ r => js.sorted(r) })
+}
+
+/// Rows as their columns' values, in order (a blob its bytes).
+priv fn Parts.raw(me: Parts, q: str, move binds: Vec<worker.SqlStorageValue>) -> Vec<Vec<worker.SqlStorageValue>> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cursor = me.sql.exec(q, binds) catch { e => fail e.cell() }
+    cursor.raw() catch { e => fail e.cell() }
+}
+
+/// Each row's first column, an integer.
+priv fn Parts.ids(me: Parts, q: str, move binds: Vec<worker.SqlStorageValue>) -> Vec<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let out: Vec<i64> = []
+    for row in me.raw(q, binds)? {
+        if row.len() > 0 && row[0] is .Integer(id) {
+            out.push(id)
+        }
+    }
+    out
+}
+
+priv fn Parts.exec(me: Parts, q: str, move binds: Vec<worker.SqlStorageValue>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.sql.exec(q, binds) catch { e => fail e.cell() }
+}
+
+/// The words of chunks removed since leave its segments (`alarm`).
+priv fn Parts.folded(me: Parts) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec("INSERT INTO chunk_words (chunk_words) VALUES ('optimize')", [])?
+    me.exec("DELETE FROM meta WHERE key = 'removed'", [])?
+}
+
+priv fn Parts.meta(me: Parts, key: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT value FROM meta WHERE key = ?", [text(key)])?
+    seq.first(rows).and_then({ move r => js.at(r, "value").as_str() })
+}
+
+priv fn Parts.set_meta(me: Parts, key: str, value: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [text(key), text(value)])?
+}
+
+priv fn Parts.count(me: Parts, q: str) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows(q, [])?
+    seq.first(rows).and_then({ move r => js.at(r, "n").as_u64() }) ?? fail fragment.cell.error.CellError.host("a count answered no number: $q")
+}
+
+/// The space its vectors are in; none while it holds none.
+priv fn Parts.space(me: Parts) -> Option<fragment.proto.search.Space> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(s) = me.meta("space")? else { return .None }
+    if s.is_empty() {
+        return .None
+    }
+    .Some(fragment.cell.json_text<fragment.proto.search.Space>(s) catch { e => fail fragment.cell.error.CellError.host("an index's space reads: ${e.says}") })
+}
+
+priv fn Parts.chunks(me: Parts) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.meta("chunks")?.and_then({ move c => nums.read_u64(c) }) ?? 0
+}
+
+/// Everything it holds, gone (another space's vectors).
+priv fn Parts.clear(me: Parts) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    for t in ["sources", "sections", "chunks", "vectors"] {
+        me.exec("DELETE FROM $t", [])?
+    }
+    me.exec("INSERT INTO chunk_words (chunk_words) VALUES ('delete-all')", [])?
+    me.set_meta("chunks", "0")?
+    me.set_meta("removed", "${fragment.cell.js.now_ms()}")?
+}
+
+/// `source`'s fence, if a writer sent one.
+priv fn Parts.fence(me: Parts, source: str) -> Option<u64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT fence FROM fences WHERE source = ?", [text(source)])?
+    seq.first(rows).and_then({ move r => js.at(r, "fence").as_u64() })
+}
+
+/// `fence`, taken for `source`: its stored fence moves up to it.
+priv fn Parts.keep_fence(me: Parts, source: str, fence: Option<u64>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(f) = fence else { return }
+    let f = base.sure((try ints.i64(f)), "a fence is at most FENCE_MAX")
+    me.exec(
+        "INSERT INTO fences (source, fence) VALUES (?, ?) ON CONFLICT (source) DO UPDATE SET fence = MAX(fence, excluded.fence)",
+        [text(source), .Integer(f)],
+    )?
+}
+
+/// `remove`, if `fence` is the source's or above (else `Err` its
+/// stored fence), keeping the fence even when there was nothing to
+/// remove: a tombstone, so a stale write cannot bring it back.
+priv fn Parts.remove_fenced(me: Parts, source: str, fence: Option<u64>) -> Result<u64, u64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if fence is .Some(f) {
+        if f > fragment.core.search_index.FENCE_MAX {
+            fail fragment.cell.error.CellError.invalid("a fence is 0 to ${fragment.core.search_index.FENCE_MAX}")
+        }
+        let stored = me.fence(source)?
+        if !fragment.core.search_index.admits(stored, f) {
+            return .Err(base.must(stored, "only a stored fence refuses"))
+        }
+    }
+    let n = me.remove(source)?
+    me.keep_fence(source, fence)?
+    .Ok(n)
+}
+
+/// `source`'s sections, chunks, words and vectors gone, its own row
+/// with them: the chunks it held.
+priv fn Parts.remove(me: Parts, source: str) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let ids = me.ids("SELECT c.id FROM chunks c JOIN sections s ON s.id = c.section WHERE s.source = ?", [text(source)])?
+    let had = me.rows("SELECT chunks FROM sources WHERE source = ?", [text(source)])?
+    if had.is_empty() {
+        return 0
+    }
+    for id in ids {
+        me.exec("DELETE FROM chunk_words WHERE rowid = ?", [.Integer(id)])?
+    }
+    me.exec("DELETE FROM vectors WHERE chunk IN (SELECT c.id FROM chunks c JOIN sections s ON s.id = c.section WHERE s.source = ?)", [text(source)])?
+    me.exec("DELETE FROM chunks WHERE section IN (SELECT id FROM sections WHERE source = ?)", [text(source)])?
+    me.exec("DELETE FROM sections WHERE source = ?", [text(source)])?
+    me.exec("DELETE FROM sources WHERE source = ?", [text(source)])?
+    let n = ids.len()
+    me.set_meta("chunks", "${me.chunks()?.saturating_sub(n)}")?
+    if n > 0 {
+        me.set_meta("removed", "${fragment.cell.js.now_ms()}")?
+    }
+    // its own row counts too: a source of no chunks was held
+    std.num.max(n, 1)
+}
+
+/// The held vectors of `hashes`, by hash, that this index has.
+priv fn Parts.held(me: Parts, hashes: [str]) -> sorted.Map<str, Vec<u8>> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let out: sorted.Map<str, Vec<u8>> = sorted.Map.new()
+    for part in seq.chunks(hashes, BINDS_MAX) {
+        let q = "SELECT c.hash, v.code, v.q FROM chunks c JOIN vectors v ON v.chunk = c.id WHERE c.hash IN (${marks(part.len())}) GROUP BY c.hash"
+        for row in me.raw(q, part.map({ h => text(h) }))? {
+            if row.len() == 3 && row[0] is .String(h) && row[1] is .Blob(code) && row[2] is .Blob(q) {
+                let _ = out.insert(h.clone(), seq.joined(code, q))
+            }
+        }
+    }
+    out
+}
+
+/// `n` question marks, as a statement's list of binds.
+priv fn marks(n: u64) -> str {
+    std.text.join(seq.repeat("?", n), ", ")
+}
+
+priv fn Parts.upsert(me: Parts, w: fragment.cell.search_index.Write, max: u64) -> fragment.cell.search_index.Wrote needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.meta("ended")?.is_some() {
+        return fragment.cell.search_index.Wrote.Ended
+    }
+    // a fence below the source's is refused before anything, a clear included
+    if w.fence is .Some(f) {
+        let stored = me.fence(w.source)?
+        if !fragment.core.search_index.admits(stored, f) {
+            return fragment.cell.search_index.Wrote.Fenced { fence: base.must(stored, "only a stored fence refuses") }
+        }
+    }
+    let cleared = false
+    if me.space()? != w.space {
+        if me.count("SELECT COUNT(*) AS n FROM sources")? > 0 {
+            me.clear()?
+            cleared = true
+        }
+        let space = w.space.clone().map({ move s => shape.text(s) }) ?? ""
+        me.set_meta("space", space)?
+    }
+    let current = seq.first(me.rows("SELECT revision, chunks FROM sources WHERE source = ?", [text(w.source)])?) ?? std.json.Value.Null
+    let current_revision: Option<str> = js.at(current, "revision").as_str()
+    if current_revision == .Some(w.revision.clone()) {
+        // taken, so its fence moves: a newer writer's same revision fences out an older's
+        me.keep_fence(w.source, w.fence)?
+        return fragment.cell.search_index.Wrote.Written { written: false, chunks: 0, cleared }
+    }
+    if w.replaces is .Some(r) {
+        let matches = if r.is_empty() { current_revision.is_none() } else { current_revision == .Some(r.clone()) }
+        if !matches {
+            return fragment.cell.search_index.Wrote.Conflict { current: current_revision, cleared }
+        }
+    }
+    let new: u64 = 0
+    for s in w.sections {
+        new += s.chunks.len()
+    }
+    let old = js.at(current, "chunks").as_u64() ?? 0
+    let held = me.chunks()?
+    if !fragment.core.search_index.fits(held, old, new, max) {
+        return fragment.cell.search_index.Wrote.Full { chunks: held, max, cleared }
+    }
+    let total = held.saturating_sub(old) + new
+    // each vector, held: its own, or this index's of its hash (read
+    // before the source's old chunks go, which may hold it)
+    let code_len: u64 = 0
+    let vectors: sorted.Map<str, Vec<u8>> = sorted.Map.new()
+    if w.space is .Some(space) {
+        let dims = space.dimensions.to_u64()
+        code_len = fragment.core.search_index.code_bytes(dims)
+        let width = code_len + dims
+        let missing: sorted.Set<str> = sorted.Set.new()
+        for s in w.sections {
+            for c in s.chunks {
+                if c.vector is .Some(b64) {
+                    let bytes = base64.decode(b64) catch { e => fail fragment.cell.error.CellError.invalid("a held vector is base64: $e") }
+                    if bytes.len() != width {
+                        fail fragment.cell.error.CellError.invalid("a held vector is $width bytes in this space, not ${bytes.len()}")
+                    }
+                    let _ = vectors.insert(c.hash.clone(), bytes)
+                } else if !vectors.contains(c.hash) {
+                    let _ = missing.insert(c.hash.clone())
+                }
+            }
+        }
+        let found: sorted.Map<str, Vec<u8>> = if cleared { sorted.Map.new() } else { me.held(missing.list())? }
+        for h in missing.list() {
+            if !found.contains(h) && !vectors.contains(h) {
+                return fragment.cell.search_index.Wrote.MissingVectors { cleared }
+            }
+        }
+        for (h, v) in found.pairs() {
+            let _ = vectors.insert(h.clone(), v.clone())
+        }
+    }
+    let _ = me.remove(w.source)?
+    let fields = shape.text(w.fields)
+    me.exec(
+        "INSERT INTO sources (source, revision, title, at, fields, chunks) VALUES (?, ?, ?, ?, ?, ?)",
+        [text(w.source), text(w.revision), text(w.title), opt(w.at), text(fields), int(new)],
+    )?
+    for s in w.sections {
+        let context = shape.text(s.context)
+        let location = s.location.clone().map({ move l => shape.text(l) })
+        let at = if s.at.is_some() { s.at.clone() } else { w.at.clone() }
+        let made = me.rows(
+            "INSERT INTO sections (source, section, heading, context, at, location) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+            [text(w.source), text(s.id), opt(s.heading), text(context), opt(at), opt(location)],
+        )?
+        let section = seq.first(made).and_then({ move r => js.at(r, "id").as_i64() }) ?? fail fragment.cell.error.CellError.host("a section's insert answered no id")
+        for c in s.chunks {
+            let made = me.rows("INSERT INTO chunks (section, hash, body) VALUES (?, ?, ?) RETURNING id", [.Integer(section), text(c.hash), text(c.body)])?
+            let chunk = seq.first(made).and_then({ move r => js.at(r, "id").as_i64() }) ?? fail fragment.cell.error.CellError.host("a chunk's insert answered no id")
+            me.exec(
+                "INSERT INTO chunk_words (rowid, title, heading, context, body) VALUES (?, ?, ?, ?, ?)",
+                [.Integer(chunk), text(w.title), opt(s.heading), text(std.text.join(s.context, "\n")), text(c.body)],
+            )?
+            if vectors.get(c.hash) is .Some(v) {
+                me.exec("INSERT INTO vectors (chunk, code, q) VALUES (?, ?, ?)", [.Integer(chunk), .Blob(v[0..code_len].to_vec()), .Blob(v[code_len..v.len()].to_vec())])?
+            }
+        }
+    }
+    me.set_meta("chunks", "$total")?
+    me.keep_fence(w.source, w.fence)?
+    fragment.cell.search_index.Wrote.Written { written: true, chunks: new, cleared }
+}
+
+/// Which of `hashes` it holds a vector of, in `space`.
+priv fn Parts.known(me: Parts, k: Known) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if k.space.is_none() || me.space()? != k.space {
+        return []
+    }
+    // a sorted map's: in order already
+    me.held(k.hashes)?.keys()
+}
+
+priv fn Parts.sources(me: Parts, p: fragment.cell.search_index.Page) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !((p.limit) >= 1 && (p.limit) <= fragment.proto.search.SOURCES_PAGE_MAX) {
+        fail fragment.cell.error.CellError.invalid("limit is 1 to ${fragment.proto.search.SOURCES_PAGE_MAX}")
+    }
+    let rows = me.rows("SELECT source, revision, at, chunks FROM sources WHERE source > ? ORDER BY source LIMIT ?", [text(p.after), int(p.limit + 1)])?
+    let more = rows.len() > p.limit
+    let page: Vec<std.json.Value> = []
+    let last: Option<str> = .None
+    for row in seq.first_of(rows, p.limit) {
+        let s = row.clone()
+        if js.at(s, "at").is_null() {
+            let _ = js.drop(mut s, "at")
+        }
+        last = js.at(s, "source").as_str()
+        page.push(s)
+    }
+    let next: Option<str> = if more { last } else { .None }
+    js.obj([("sources", js.list(page)), ("next", shape.of(next))])
+}
+
+priv fn Parts.status(me: Parts, max: u64) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let sources = me.count("SELECT COUNT(*) AS n FROM sources")?
+    let chunks = me.chunks()?
+    js.obj([
+        ("exists", shape.of(sources > 0)),
+        ("ended", shape.of(me.meta("ended")?.is_some())),
+        ("sources", shape.of(sources)),
+        ("chunks", shape.of(chunks)),
+        ("bytes", shape.of(me.sql.database_size())),
+        ("space", shape.of(me.space()?)),
+        ("chunks_split", shape.of(fragment.cell.search_index.CHUNKS_SPLIT)),
+        ("chunks_max", shape.of(max)),
+    ])
+}
+
+/// The filter a question's fields and times add to a search of
+/// `sections s` and `sources src`, and its binds.
+priv fn Parts.filtered(a: fragment.cell.search_index.Ask) -> (str, Vec<worker.SqlStorageValue>) {
+    let sql = ""
+    let binds: Vec<worker.SqlStorageValue> = []
+    for (k, v) in a.fields.pairs() {
+        // a field's name is a-z, 0-9 and _ (searchable::check_fields)
+        sql.push(" AND json_extract(src.fields, ?) = ?")
+        binds.push(text("$.$k"))
+        binds.push(text(v))
+    }
+    if a.after is .Some(t) {
+        sql.push(" AND s.at >= ?")
+        binds.push(text(t))
+    }
+    if a.before is .Some(t) {
+        sql.push(" AND s.at < ?")
+        binds.push(text(t))
+    }
+    (sql, binds)
+}
+
+/// The words leg: the best `DEPTH` chunks by BM25 over their fields
+/// (title 4, heading 3, context 2, body 1).
+priv fn Parts.lexical(me: Parts, a: fragment.cell.search_index.Ask, words: str) -> Vec<fragment.core.search_index.Found> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (filter, asked) = Parts.filtered(a)
+    let binds: Vec<worker.SqlStorageValue> = [text(words)]
+    for b in asked {
+        binds.push(b.clone())
+    }
+    binds.push(int(fragment.core.search_index.DEPTH))
+    let q = "SELECT chunk_words.rowid AS chunk, c.section AS section, -bm25(chunk_words, 4.0, 3.0, 2.0, 1.0) AS score
+         FROM chunk_words JOIN chunks c ON c.id = chunk_words.rowid JOIN sections s ON s.id = c.section JOIN sources src ON src.source = s.source
+         WHERE chunk_words MATCH ?$filter ORDER BY score DESC, chunk LIMIT ?"
+    let found: Vec<fragment.core.search_index.Found> = []
+    for row in me.raw(q, binds)? {
+        if row.len() == 3 && row[0] is .Integer(chunk) && row[1] is .Integer(section) {
+            found.push(fragment.core.search_index.Found { section, chunk, score: bm25(row[2])? })
+        }
+    }
+    found
+}
+
+/// Its sign codes, scored against the question: held, or read and held.
+priv fn Parts.scored(me: Parts, width: u64, table: fragment.core.search_index.Table, allowed: Option<sorted.Set<i64>>) -> (u64, Vec<(i64, f32)>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if RESIDENT().with({ mut it => it.scored(me.key, width, table, allowed) }) is .Some(scored) {
+        return scored
+    }
+    let codes = Codes { ids: [], codes: [], width }
+    for row in me.raw("SELECT chunk, code FROM vectors ORDER BY chunk", [])? {
+        if row.len() == 2 && row[0] is .Integer(id) && row[1] is .Blob(code) && code.len() == width {
+            codes.ids.push(id)
+            codes.codes.push_bytes(code)
+        } else {
+            fail fragment.cell.error.CellError.host("a vector's code is not $width bytes")
+        }
+    }
+    let scored = codes.scored(table, allowed)
+    // out of its place and back, with no wait between: a closure may not
+    // move the codes in
+    let it = RESIDENT().replace(Resident.new())
+    it.put(me.key, codes)
+    RESIDENT().set(it)
+    scored
+}
+
+/// The meaning leg: every chunk's sign code against the question, the
+/// best `candidates` reranked by int8, the best `DEPTH` of those.
+priv fn Parts.semantic(me: Parts, a: fragment.cell.search_index.Ask, question: [f32], dims: u64) -> Vec<fragment.core.search_index.Found> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(unit) = fragment.core.search_index.unit(question) else { return [] }
+    let held = base.must(fragment.core.search_index.hold(unit), "a unit vector is held")
+    let (filter, binds) = Parts.filtered(a)
+    let allowed: Option<sorted.Set<i64>> = if filter.is_empty() {
+        .None
+    } else {
+        let q = "SELECT c.id FROM chunks c JOIN sections s ON s.id = c.section JOIN sources src ON src.source = s.source WHERE 1$filter"
+        .Some(sorted.Set.of(me.ids(q, binds)?))
+    }
+    let table = fragment.core.search_index.Table.of(unit)
+    let (over, scored) = me.scored(fragment.core.search_index.code_bytes(dims), table, allowed)?
+    let first = fragment.core.search_index.best(scored, fragment.core.search_index.candidates(over))
+    let reranked: Vec<(i64, f32)> = []
+    let sections: sorted.Map<i64, i64> = sorted.Map.new()
+    for part in seq.chunks(first, BINDS_MAX) {
+        let q = "SELECT v.chunk, c.section, v.q FROM vectors v JOIN chunks c ON c.id = v.chunk WHERE v.chunk IN (${marks(part.len())})"
+        for row in me.raw(q, part.map({ one => worker.SqlStorageValue.Integer(one.0) }))? {
+            if row.len() == 3 && row[0] is .Integer(chunk) && row[1] is .Integer(section) && row[2] is .Blob(bytes) && bytes.len() == dims {
+                let q: Vec<i8> = bytes.map({ b => b.to_i8() })
+                reranked.push((chunk, fragment.core.search_index.dot(held.q, q).to_f32()))
+                let _ = sections.insert(chunk, section)
+            }
+        }
+    }
+    let found: Vec<fragment.core.search_index.Found> = []
+    for (chunk, dot) in fragment.core.search_index.best(reranked, fragment.core.search_index.DEPTH) {
+        found.push(fragment.core.search_index.Found { section: sections.get(chunk) ?? base.broken("a chunk reranked has its section"), chunk, score: fragment.core.search_index.cosine(dot.to_i32()) })
+    }
+    found
+}
+
+priv fn Parts.search(me: Parts, a: fragment.cell.search_index.Ask) -> Answer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if a.limit < 1 || a.limit > fragment.proto.search.RESULTS_MAX {
+        fail fragment.cell.error.CellError.invalid("limit is 1 to ${fragment.proto.search.RESULTS_MAX}")
+    }
+    let words: Vec<str> = if a.mode == fragment.proto.search.Mode.Semantic { [] } else { fragment.core.search_index.words_of(a.q) }
+    let lexical: Vec<fragment.core.search_index.Found> = if words.is_empty() { [] } else { me.lexical(a, fragment.core.search_index.any_of(words))? }
+    // the meaning leg runs on a question of this index's space
+    let semantic: Option<Vec<fragment.core.search_index.Found>> = .None
+    if a.mode != fragment.proto.search.Mode.Lexical && a.vector is .Some(b64) && a.space is .Some(space) {
+        if me.space()? == .Some(space.clone()) {
+            let question = fragment.core.search_index.vector_of(b64, space.dimensions) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+            semantic = .Some(me.semantic(a, question, space.dimensions.to_u64())?)
+        }
+    }
+    let ran = semantic.is_some()
+    let fused = fragment.core.search_index.fuse(lexical, semantic ?? [], a.limit)
+    let stats: Option<fragment.proto.search.WordStats> = if a.words && !words.is_empty() { .Some(me.word_stats(words)?) } else { .None }
+    let scores: Vec<(i64, Vec<f64>)> = match stats {
+        .Some(s) => me.word_scores(fused, s.words)?,
+        .None => [],
+    }
+    Answer { results: me.shown(fused, a.q, scores)?, semantic: ran, words: stats }
+}
+
+/// What it knows of `words`: its chunks, and how many hold each
+/// (FTS5's own counts, as its BM25 weighs them).
+priv fn Parts.word_stats(me: Parts, words: [str]) -> fragment.proto.search.WordStats needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let with: Vec<u64> = []
+    let asked: Vec<str> = []
+    for w in words {
+        let n = me.ids("SELECT count(*) FROM chunk_words WHERE chunk_words MATCH ?", [text(fragment.core.search_index.phrase(w))])?
+        let counted = seq.first(n) ?? -1
+        if counted < 0 {
+            fail fragment.cell.error.CellError.host("a count answered no number")
+        }
+        with.push(counted.to_u64())
+        asked.push(w.clone())
+    }
+    fragment.proto.search.WordStats { words: asked, chunks: me.chunks()?, with }
+}
+
+/// The chunk of each section the words leg found (`Fused::chunk`, its
+/// best), its score for each of `words`: FTS5's BM25 of the word alone
+/// (0: not in it), which the question's sums.
+priv fn Parts.word_scores(me: Parts, fused: [fragment.core.search_index.Fused], words: [str]) -> Vec<(i64, Vec<f64>)> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let by_words: Vec<i64> = []
+    // at most `RESULTS_MAX`: a look along is cheaper than a map's code
+    let scores: Vec<(i64, Vec<f64>)> = []
+    for f in fused {
+        if f.lexical.is_some() {
+            by_words.push(f.chunk)
+            scores.push((f.chunk, seq.repeat(0.0, words.len())))
+        }
+    }
+    for i in 0..words.len() {
+        for part in seq.chunks(by_words, BINDS_MAX - 1) {
+            let q = "SELECT rowid, -bm25(chunk_words, 4.0, 3.0, 2.0, 1.0) FROM chunk_words WHERE chunk_words MATCH ? AND rowid IN (${marks(part.len())})"
+            let binds: Vec<worker.SqlStorageValue> = [text(fragment.core.search_index.phrase(words[i]))]
+            for c in part {
+                binds.push(.Integer(c))
+            }
+            for row in me.raw(q, binds)? {
+                if row.len() == 2 && row[0] is .Integer(chunk) {
+                    let score = bm25(row[1])?
+                    // written through its place: the first of that chunk
+                    for at in 0..scores.len() {
+                        if scores[at].0 == chunk {
+                            scores[at].1[i] = score
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    scores
+}
+
+/// Each fused section as a hit, shown by its chunk, with its `words`
+/// scores if the words leg found it.
+priv fn Parts.shown(me: Parts, fused: [fragment.core.search_index.Fused], q: str, words: [(i64, Vec<f64>)]) -> Vec<fragment.proto.search.Hit> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if fused.is_empty() {
+        return []
+    }
+    let binds: Vec<worker.SqlStorageValue> = []
+    for f in fused {
+        binds.push(.Integer(f.chunk))
+    }
+    let rows = me.rows(
+        "SELECT c.id, c.body, s.section, s.source, s.heading, s.context, s.at, s.location, src.revision, src.title
+             FROM chunks c JOIN sections s ON s.id = c.section JOIN sources src ON src.source = s.source WHERE c.id IN (${marks(fused.len())})",
+        binds,
+    )?
+    let by: sorted.Map<i64, std.json.Value> = sorted.Map.new()
+    for r in rows {
+        if js.at(r, "id").as_i64() is .Some(id) {
+            let _ = by.insert(id, r.clone())
+        }
+    }
+    let hits: Vec<fragment.proto.search.Hit> = []
+    for f in fused {
+        let .Some(r) = by.get(f.chunk) else { continue }
+        let signals: Vec<str> = []
+        if f.lexical.is_some() {
+            signals.push("lexical")
+        }
+        if f.semantic.is_some() {
+            signals.push("semantic")
+        }
+        let own: Option<Vec<f64>> = if f.lexical.is_some() { seq.find(words, { one => one.0 == f.chunk }).map({ move one => one.1 }) } else { .None }
+        hits.push(fragment.proto.search.Hit {
+            rank: hits.len() + 1,
+            source: js.word(r, "source"),
+            section: js.word(r, "section"),
+            revision: js.word(r, "revision"),
+            title: js.word(r, "title"),
+            heading: js.at(r, "heading").as_str(),
+            context: (try fragment.cell.json_text<Vec<str>>(js.at(r, "context").as_str() ?? "[]")).ok() ?? [],
+            at: js.at(r, "at").as_str(),
+            location: js.at(r, "location").as_str().and_then({ move l => (try js.parse(l)).ok() }),
+            snippet: fragment.core.search_index.snippet(js.word(r, "body"), q),
+            score: f.score,
+            signals,
+            lexical: f.lexical.map({ move p => fragment.proto.search.Lexical { rank: p.rank, bm25: p.score } }),
+            semantic: f.semantic.map({ move p => fragment.proto.search.Semantic { rank: p.rank, cosine: p.score } }),
+            words: own,
+        })
+    }
+    hits
+}

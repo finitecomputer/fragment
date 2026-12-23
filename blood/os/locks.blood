@@ -1,0 +1,60 @@
+/// A file's locks (`File::lock` and its kin, and `fs2`'s: the same
+/// `flock(2)`), its room and its times.
+namespace files
+
+/// `file.lock()`: the whole file's, waited for, let go as it is closed.
+pub fn File.lock(f: File) needs { os.All } fails { os.Error } {
+    let _ = f.flocked(2)?
+}
+
+/// `file.lock_shared()`: beside others that share it.
+pub fn File.lock_shared(f: File) needs { os.All } fails { os.Error } {
+    let _ = f.flocked(1)?
+}
+
+/// `file.try_lock()`: false when another holds it (`WouldBlock`).
+pub fn File.try_lock(f: File) -> bool needs { os.All } fails { os.Error } {
+    f.flocked(2 | 4)?
+}
+
+pub fn File.try_lock_shared(f: File) -> bool needs { os.All } fails { os.Error } {
+    f.flocked(1 | 4)?
+}
+
+pub fn File.unlock(f: File) needs { os.All } fails { os.Error } {
+    let _ = f.flocked(8)?
+}
+
+priv fn File.flocked(f: File, how: i32) -> bool needs { os.All } fails { os.Error } {
+    loop {
+        match (try os.Raw.flock(f.raw_fd(), how)) {
+            .Ok(_) => return true,
+            .Err(std.os.Errno { code }) => if code == std.os.EAGAIN {
+                return false
+            } else if code != std.os.EINTR {
+                fail os.of(code)
+            }
+        }
+    }
+}
+
+/// `fallocate(fd, 0, at, len)`: that much of it has its room on the disk.
+/// Linux's alone.
+pub fn File.allocate(f: File, at: u64, len: u64) needs { os.All } fails { os.Error } {
+    let rc = os.Raw.allocate(f.raw_fd(), at, len)
+    if rc < 0 {
+        fail os.of(-rc)
+    }
+}
+
+/// `utimensat` with `AT_SYMLINK_NOFOLLOW`: the access and modification
+/// times of `path` itself, in nanoseconds since the epoch.
+pub fn set_times(path: str, ns: i64) needs { os.All } fails { os.Error } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail os.of(std.os.EINVAL) }
+        let rc = os.Raw.touch(c, ns)
+        if rc < 0 {
+            fail os.of(-rc)
+        }
+    }
+}

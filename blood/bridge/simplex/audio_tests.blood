@@ -1,0 +1,70 @@
+namespace fragment.bridge.simplex.audio
+
+/// An MPEG-4 file with nothing but a movie header of `scale` and
+/// `duration` (version `v`), after a box of another kind.
+priv fn mp4(v: u8, scale: u32, duration: u64) -> Vec<u8> {
+    let mvhd: Vec<u8> = [v, 0, 0, 0]
+    if v == 0 {
+        mvhd.append_cloned(seq.repeat(0u8, 8))
+        mvhd.append_cloned(nums.be32(scale))
+        mvhd.append_cloned(nums.be32(duration.to_u32()))
+    } else {
+        mvhd.append_cloned(seq.repeat(0u8, 16))
+        mvhd.append_cloned(nums.be32(scale))
+        mvhd.append_cloned(nums.be64(duration))
+    }
+    mvhd.append_cloned(seq.repeat(0u8, 80))
+    let moov = box_of(b"mvhd", mvhd)
+    seq.joined<u8>(box_of(b"ftyp", b"M4A isomiso2"), box_of(b"moov", moov))
+}
+
+priv fn box_of(kind: [u8], body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.append_cloned(nums.be32((body.len() + 8).to_u32()))
+    out.append_cloned(kind.to_vec())
+    out.append_cloned(body.to_vec())
+    out
+}
+
+/// Goal (valid): a voice message's length is its file's, as SimpleX's
+/// apps show it: an MP3's by its frames (after an ID3 tag, before one at
+/// its end), an MPEG-4 file's by its movie header, rounded up to whole
+/// seconds and never 0.
+test "a voice messages length is its files" {
+    for s in [1u32, 3, 30, 301] {
+        assert secs("audio/mpeg", silence_mp3(s)) == .Some(s) // {s} s of MP3
+    }
+    let tagged: Vec<u8> = b"ID3\x04\x00\x00\x00\x00\x00\x0a".to_vec()
+    tagged.append_cloned(seq.repeat(0u8, 10))
+    tagged.append_cloned(silence_mp3(4))
+    tagged.append_cloned(b"TAG")
+    tagged.append_cloned(seq.repeat(0u8, 125))
+    assert secs("audio/mpeg", tagged) == .Some(4) // its tags are no frames
+    assert secs("audio/mp4", mp4(0, 44_100, 44_100 * 7)) == .Some(7)
+    assert secs("audio/x-m4a", mp4(1, 1000, 2_500)) == .Some(3) // to the nearest
+    assert secs("audio/x-m4a", mp4(1, 1000, 2_499)) == .Some(2)
+    assert secs("audio/mp4", mp4(0, 1000, 20)) == .Some(1) // never 0
+}
+
+/// Goal (invalid): what is no voice message here is not read as one: a
+/// type other than MP3 or MPEG-4 audio, bytes that do not read, a sync
+/// word alone, a header that lies about its size, a file too long.
+test "what is no voice message is not read as one" {
+    let mp3 = silence_mp3(2)
+    for t in ["audio/ogg", "audio/wav", "image/png", "application/octet-stream", ""] {
+        assert secs(t, mp3) == .None // {t}
+    }
+    let not_mp3: Vec<Vec<u8>> = [[], [0xFF, 0xFB, 0x90, 0xC0], b"not an mp3 at all".to_vec(), seq.repeat(0xAAu8, 20_000), mp3[..300].to_vec()]
+    for bad in not_mp3 {
+        assert secs("audio/mpeg", bad) == .None // {} bytes
+    }
+    let past = seq.joined<u8>(Vec.zeroed_u8(MP3_SYNC_WITHIN + 1), mp3)
+    assert secs("audio/mpeg", past) == .None // a first frame further in than it looks
+    assert secs("audio/mpeg", silence_mp3(MP3_FRAMES_MAX / 38 + 60)) == .None // bounded: past MP3_FRAMES_MAX
+    let liar = mp4(0, 1000, 5000)
+    liar[3] = 0xFF
+    assert secs("audio/mp4", liar) == .None // a box past the end
+    assert secs("audio/mp4", mp4(0, 0, 5000)) == .None // no timescale
+    assert secs("audio/mp4", mp4(2, 1000, 5000)) == .None // a header of another version
+    assert secs("audio/mp4", mp3) == .None
+}

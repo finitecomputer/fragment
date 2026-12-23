@@ -1,0 +1,11 @@
+# The stand-in host homes.py runs both programs against: the Rust fakes'
+# code.storage (crates/fakes), told what to do a line of JSON at a time.
+[package]
+name = "homes-stand"
+version = "0.0.0"
+edition = "2021"
+[workspace]
+[dependencies]
+fragment-fakes = { path = "../../../../../crates/fakes" }
+serde_json = "1"
+anyhow = "1"

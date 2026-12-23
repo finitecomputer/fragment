@@ -1,0 +1,180 @@
+/// How long a voice message plays: SimpleX's voice content carries it
+/// (`duration`, whole seconds), and its apps show it on the message. Read
+/// from the file itself: an MP3's frames (Hermes speaks MP3: its OpenAI and
+/// Edge voices) or an MPEG-4 file's movie header (SimpleX's apps record a
+/// voice message as MPEG-4 AAC). Anything else, or a file these do not
+/// read, is no voice message: it goes as a file (run.rs, `outgoing`).
+///
+/// Ours, not a crate's: the two headers are a few dozen lines, and a
+/// decoder crate (symphonia) would carry every codec into the bridge to
+/// read one number. Pure, and bounded by the bytes given (every step moves
+/// forward by at least a header).
+namespace fragment.bridge.simplex.audio
+
+/// MP3 frames read, at most: past 30 minutes at any rate (a frame plays 24
+/// ms at the shortest, MPEG-2's at 24 kHz), past which the file is no voice
+/// message.
+priv const MP3_FRAMES_MAX: u32 = 80_000
+/// Where an MP3's first frame may start after its ID3 tag, at most: past
+/// it the bytes are no MP3 this reads.
+priv const MP3_SYNC_WITHIN: u64 = 8 * 1024
+/// MPEG-4 boxes read, at most, at the top level and inside `moov`.
+priv const MP4_BOXES_MAX: u64 = 64
+
+/// Whole seconds `bytes` play, to the nearest and at least 1 (SimpleX
+/// shows a voice message of none as 0:00), as `media_type` says what they
+/// are; `None` for a type that is no voice message here, or bytes it does
+/// not read.
+pub fn secs(media_type: str, bytes: [u8]) -> Option<u32> {
+    let ms = match media_type {
+        "audio/mpeg" | "audio/mp3" => mp3_ms(bytes)?,
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" | "audio/aac" => mp4_ms(bytes)?,
+        _ => return .None,
+    }
+    (if (ms > 0) { .Some(std.num.max((ints.u32((ms + 500) / 1000) ?? std.u32.MAX), 1)) } else { .None })
+}
+
+/// An MP3's length, in ms: its frames' samples over its rate (an MPEG-1,
+/// 2 or 2.5 Layer III stream, after any ID3v2 tag; an ID3v1 tag or other
+/// bytes after its last frame end it). Two frames in a row, or one that
+/// ends the file, before any is counted: one sync word alone is no MP3.
+priv fn mp3_ms(b: [u8]) -> Option<u64> {
+    let at = 0
+    if b.len() >= 10 && b[..3] == b"ID3" {
+        let size = 0u64
+        for x in b[6..10] {
+            if x >= 0x80 {
+                return .None
+            }
+            size = (size << 7) | x.to_u64()
+        }
+        let footer = if b[5] & 0x10 != 0 { 10 } else { 0 }
+        at = 10 + size + footer
+    }
+    let first: Option<u64> = .None
+    for i in at..std.num.max(at, std.num.min(b.len(), at + MP3_SYNC_WITHIN)) {
+        if frame(b[i..]) is .Some((len, _, _)) && (b.len() == i + len || frame(b[i + len..]).is_some()) {
+            first = .Some(i)
+            break
+        }
+    }
+    let start = first?
+    let (at, samples, frames, rate) = (start, 0u64, 0u32, 0u32)
+    // bounded: each pass moves past a frame, at most MP3_FRAMES_MAX
+    while frame(b[at..]) is .Some((len, n, r)) {
+        if rate != 0 && r != rate {
+            break
+        }
+        rate = r
+        samples += n.to_u64()
+        frames += 1
+        if frames > MP3_FRAMES_MAX {
+            return .None
+        }
+        at += len
+    }
+    (if (rate > 0) { .Some(samples * 1000 / rate.to_u64()) } else { .None })
+}
+
+/// One MP3 frame's header at the start of `b`: its length in bytes, its
+/// samples and its sample rate; `None` when it is none (or the frame runs
+/// past `b`).
+priv fn frame(b: [u8]) -> Option<(u64, u32, u32)> {
+    let h = seq.part(b, 0, 4)?
+    if h[0] != 0xFF || h[1] & 0xE0 != 0xE0 {
+        return .None
+    }
+    // 11: MPEG-1, 10: MPEG-2, 00: MPEG-2.5 (01 is reserved); Layer III (01)
+    let version = (h[1] >> 3) & 0b11
+    if version == 0b01 || (h[1] >> 1) & 0b11 != 0b01 {
+        return .None
+    }
+    let mpeg1 = version == 0b11
+    let kbps_v1: [u32; 16] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+    let kbps_v2: [u32; 16] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+    let at = (h[2] >> 4).to_u64()
+    let kbps = if mpeg1 { kbps_v1[at] } else { kbps_v2[at] }
+    let bases: [u32; 4] = [44_100, 48_000, 32_000, 0]
+    let base = bases[((h[2] >> 2) & 0b11).to_u64()]
+    if kbps == 0 || base == 0 {
+        return .None
+    }
+    let rate = match version {
+        0b11 => base,
+        0b10 => base / 2,
+        _ => base / 4,
+    }
+    let samples = if mpeg1 { 1152u32 } else { 576u32 }
+    let padding = ((h[2] >> 1) & 1).to_u64()
+    let len = (samples / 8 * kbps * 1000 / rate).to_u64() + padding
+    (if (len > 4 && len <= b.len()) { .Some((len, samples, rate)) } else { .None })
+}
+
+/// An MPEG-4 file's length, in ms: its movie header's (`moov`'s `mvhd`)
+/// duration over its timescale.
+priv fn mp4_ms(b: [u8]) -> Option<u64> {
+    let moov = boxed(b, b"moov")?
+    let mvhd = boxed(moov, b"mvhd")?
+    if mvhd.is_empty() {
+        return .None
+    }
+    let (scale, duration) = match mvhd[0] {
+        0 => (be(seq.part(mvhd, 12, 16)?), be(seq.part(mvhd, 16, 20)?)),
+        1 => (be(seq.part(mvhd, 20, 24)?), be(seq.part(mvhd, 24, 32)?)),
+        _ => return .None,
+    }
+    (if (scale > 0 && duration > 0) { .Some(duration.saturating_mul(1000) / scale) } else { .None })
+}
+
+/// The body of the first box of `kind` among `b`'s boxes.
+priv fn boxed(b: [u8], kind: [u8; 4]) -> Option<[u8]> {
+    let at = 0
+    for _ in 0..MP4_BOXES_MAX {
+        let head = seq.part(b, at, at + 8)?
+        let (size, header) = match be(head[..4]) {
+            0 => (b.len() - at, 8u64),
+            1 => (be(seq.part(b, at + 8, at + 16)?), 16u64),
+            n => (n, 8u64),
+        }
+        let end = (try at.checked_add(size)).ok()?
+        if end > b.len() || size < header {
+            return .None
+        }
+        if head[4..8] == kind {
+            return .Some(b[at + header..end])
+        }
+        at = end
+    }
+    .None
+}
+
+priv fn be(b: [u8]) -> u64 {
+    let n = 0u64
+    for x in b {
+        n = (n << 8) | x.to_u64()
+    }
+    n
+}
+
+/// `secs` seconds of silence as an MP3 (MPEG-1 Layer III, 44.1 kHz, mono,
+/// 128 kbps; each frame's side information all zero, which every decoder
+/// plays as silence): a voice reply for the tests and the scripted agent.
+pub fn silence_mp3(secs: u32) -> Vec<u8> {
+    // the whole frames within `secs`: 1,152 samples each, at 44.1 kHz
+    let frames = (secs.to_u64() * 44_100 / 1152)
+    // a frame is 144 * 128,000 / 44,100 bytes: 417, or 418 padded as an
+    // encoder pads, to keep 128 kbps
+    let out: Vec<u8> = Vec.with_capacity(frame_at(frames))
+    for i in 0..frames {
+        let len = frame_at(i + 1) - frame_at(i)
+        let padded: u8 = if len == 418 { 0b10 } else { 0 }
+        out.append_cloned([0xFFu8, 0xFB, 0x90 | padded, 0xC0])
+        out.append_cloned(seq.repeat(0u8, len - 4))
+    }
+    out
+}
+
+/// Where the frame `i` of `silence_mp3` starts.
+priv fn frame_at(i: u64) -> u64 {
+    i * 144 * 128_000 / 44_100
+}

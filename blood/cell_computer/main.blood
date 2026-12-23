@@ -1,0 +1,10 @@
+/// The Computer's own Wasm module in the cell's Worker, which cell/entry.mjs
+/// imports at its first object (its egress is the cell's: cell_main). Rust's
+/// `--features computer`, into cell/build/computer.
+namespace cell_computer
+
+@export("ComputerCell")
+pub fn computer_cell(ctx: u32, env: u32) needs { worker.Host } {
+    let me = fragment.cell.computer.object.ComputerCell.new(worker.State.given(ctx), worker.Env.given(env))
+    worker.serve(me, { me, move ev => try me.on(ev) })
+}

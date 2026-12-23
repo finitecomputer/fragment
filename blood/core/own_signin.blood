@@ -1,0 +1,172 @@
+/// An own key connected through its provider's sign-in (Paul, 2026-10-08:
+/// "I don't want the user to need to use the cli or paste an api key
+/// though, they should be able to connect them from settings ideally";
+/// docs/computers.md, "Connections and operator keys"). Pure: the cell's
+/// connections.rs and the person's Vault (cell/src/vault.rs) make the
+/// calls.
+///
+/// The shape is OpenRouter's PKCE key exchange
+/// (openrouter.ai/docs/guides/overview/auth/oauth), named by a catalog
+/// row's `oauth` (`catalog::KeyOAuth`):
+///
+/// 1. `POST /api/connections/{provider}/authorize`, from settings (the
+///    shell's session: a browser to bind): the person's Vault makes a
+///    nonce and a verifier, keeps them for `SIGNIN_TTL_MS` (at most
+///    `SIGNINS_PENDING_MAX` at once), the nonce is bound to the browser by
+///    a cookie (`roundtrip::Trip::OwnKey`), and the browser is sent to the
+///    provider's `authorize` with the callback, the verifier's S256
+///    challenge, the nonce as the state, and a key label.
+/// 2. The provider asks the person, makes a key that is theirs, and sends
+///    the browser back to `GET /api/connections/{provider}/callback?code=…
+///    &state=…`. It finishes only in the browser that began it (the
+///    state is the one its cookie holds: `roundtrip::bind`), signed in to
+///    the platform: the Vault is the signed-in person's own, never one a
+///    URL names, so a sign-in someone else began and sent to them seals
+///    nothing anywhere. A state replayed, expired or made for another
+///    provider is refused, nothing exchanged.
+/// 3. The platform exchanges the code with the verifier (`POST exchange
+///    {code, code_verifier, code_challenge_method}` → `{key}`) and the
+///    Vault seals the key as `PUT …/key` does. Nothing gives it back.
+namespace fragment.core.own_signin
+
+/// A sign-in is finished within this, or not at all (OpenRouter's codes
+/// live 10 minutes too).
+pub const SIGNIN_TTL_MS: i64 = 10 * 60_000
+/// Sign-ins one person's Vault keeps under way at once: a person starts
+/// one or two; more are refused until the oldest end or expire.
+pub const SIGNINS_PENDING_MAX: u64 = 8
+/// Random bytes in a nonce (64 hex), and in a verifier (43 characters as
+/// base64url: RFC 7636's least).
+pub const NONCE_BYTES: u64 = 32
+pub const VERIFIER_BYTES: u64 = 32
+/// The label the provider gives the key it makes (the person sees it in
+/// its list of keys).
+pub const KEY_LABEL: str = "Fragment"
+/// A code the provider sends back, at most.
+pub const CODE_MAX_BYTES: u64 = 512
+
+/// `bytes` as base64url without padding.
+pub fn b64url(bytes: [u8]) -> str {
+    base64.encode_url(bytes)
+}
+
+/// The S256 challenge of `verifier` (RFC 7636 4.2).
+pub fn challenge(verifier: str) -> str {
+    b64url(std.crypto.sha256(base.bytes(verifier)))
+}
+
+/// What a Vault keeps a sign-in under: the nonce's hash, so its storage
+/// holds nothing a callback could be forged from.
+pub fn nonce_key(nonce: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(base.bytes(nonce)))
+}
+
+/// Whether `s` is a verifier or a challenge as made here: 43 base64url
+/// characters.
+pub fn valid_token(s: str) -> bool {
+    s.len() == 43 && base.bytes(s).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' })
+}
+
+/// A nonce from `random` (the caller's randomness): the sign-in's state, a
+/// round trip's (`roundtrip::valid_state`), and nothing more. It names no
+/// computer: the callback's is the signed-in person's own.
+pub fn nonce(random: [u8; 32]) -> str {
+    let nonce = std.enc.hex_str(random)
+    assert fragment.core.roundtrip.valid_state(nonce) // a nonce is a round trip's state
+    nonce
+}
+
+// a sign-in lives as long as the cookie binding it
+priv const HOLDS_1: () = { assert SIGNIN_TTL_MS == fragment.core.roundtrip.TTL_S * 1000 }
+// a nonce is a state
+priv const HOLDS_2: () = { assert NONCE_BYTES * 2 == fragment.core.roundtrip.STATE_HEX_LEN }
+
+/// Whether `code` is one a provider may send back: 1 to `CODE_MAX_BYTES`
+/// printable characters, no space.
+pub fn valid_code(code: str) -> bool {
+    ((code.len()) >= 1 && (code.len()) <= CODE_MAX_BYTES) && base.bytes(code).all({ b => (b >= 0x21 && b <= 0x7e) })
+}
+
+/// Where the person's browser goes: the row's `authorize`, its query kept,
+/// with the callback, the challenge, its method, the state and the key's
+/// label added.
+pub fn authorize_url(o: fragment.core.catalog.KeyOAuth, callback: str, challenge: str, state: str) -> str {
+    let u = base.sure((try std.url.parse(o.authorize)), "a catalog's authorize is checked as a URL")
+    forms.new()
+        .pair("callback_url", callback)
+        .pair("code_challenge", challenge)
+        .pair("code_challenge_method", "S256")
+        .pair("state", state)
+        .pair("key_label", KEY_LABEL)
+        .onto(u)
+}
+
+/// The exchange's body.
+pub fn exchange_body(code: str, verifier: str) -> std.json.Value {
+    js.obj([("code", shape.of(code)), ("code_verifier", shape.of(verifier)), ("code_challenge_method", js.text("S256"))])
+}
+
+/// Why an exchange gave no key.
+@derive(Eq)
+pub enum ExchangeError {
+    /// The provider refused the code (a 4xx): expired, spent, or not made
+    /// with this verifier. The person signs in again.
+    Refused(u16, str),
+    /// The provider failed, or answered no key.
+    Failed(str),
+}
+
+pub fn ExchangeError.message(me: ExchangeError) -> str {
+    match me {
+        .Refused(status, why) => "the provider refused the sign-in's code ($status${if why.is_empty() { "" } else { ": $why" }}): connect again",
+        .Failed(why) => "the provider gave no key: $why",
+    }
+}
+
+/// The provider's own words in a refused exchange's answer: its `error` or
+/// `message`, or its `error`'s own.
+priv fn said(v: std.json.Value) -> str {
+    base.first_chars((seq.find_map(["error", "message"], { k => base.either(words(v, k), words(js.at(v, "error"), k)) }) ?? ""), 200)
+}
+
+priv fn words(v: std.json.Value, key: str) -> Option<str> {
+    js.at(v, key).as_str().map({ move s => s.clone() })
+}
+
+/// The key an exchange answered, checked as `PUT …/key` checks one.
+pub fn key_of(status: u16, answer: std.json.Value) -> str fails { ExchangeError } {
+
+    match status {
+        200 | 201 => {}
+        n if n >= 400 && n <= 499 => fail ExchangeError.Refused(status, said(answer)),
+        _ => fail ExchangeError.Failed("status $status"),
+    }
+    given((js.at(answer, "key").as_str() ?? "")) ?? fail ExchangeError.Failed("its answer holds no key that is a printable token")
+}
+
+/// An own key, at most (a provider's API key is far shorter).
+pub const OWN_KEY_MAX_BYTES: u64 = 4096
+
+/// Whether `key` is a key the swap may send: 1 to `OWN_KEY_MAX_BYTES`
+/// printable characters, with no space.
+pub fn key_ok(key: str) -> bool {
+    ((key.len()) >= 1 && (key.len()) <= OWN_KEY_MAX_BYTES) && base.bytes(key).all({ b => (b >= 0x21 && b <= 0x7e) })
+}
+
+/// The own key a person gave (`PUT …/key {key}`) or a provider made, as it
+/// is kept: trimmed, and a key the swap may send (`key_ok`), else none.
+pub fn given(key: str) -> Option<str> {
+    let key = base.trim(key)
+    if key_ok(key) { .Some(key) } else { .None }
+}
+
+/// The own key a person's `PUT …/key` body gives (`{"key": "…"}`), kept as
+/// `given` keeps one; or why not, said to them in words that never quote
+/// the body: a parser's would quote the key itself, sent bare (Codex, #1345).
+pub fn key_put(body: [u8]) -> str fails { base.Oops } {
+    let refused = "the body is {\"key\": \"…\"}, the key 1 to $OWN_KEY_MAX_BYTES printable characters, with no space"
+    let put = js.parse_bytes(body) catch { _ => fail base.oops(refused) }
+    let .Some(key) = js.at(put, "key").as_str() else { fail base.oops(refused) }
+    given(key) ?? fail base.oops(refused)
+}
+

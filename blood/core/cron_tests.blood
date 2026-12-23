@@ -1,0 +1,82 @@
+namespace fragment.core.cron
+
+// 2026-09-23 12:34:56 UTC, a Wednesday
+priv const NOW: i64 = 1_790_166_896_000
+
+priv fn next(expr: str, after: i64) -> i64 {
+    let cron = base.sure(try Cron.parse(expr), "it parses")
+    base.must(cron.next_after(after), "it fires")
+}
+
+test "civil dates" {
+    assert civil(0) == (1970, 1, 1)
+    assert civil(NOW / DAY_MS) == (2026, 9, 23)
+    assert civil(11_016) == (2000, 2, 29)
+}
+
+test "next fire" {
+    let minute = NOW / MINUTE_MS * MINUTE_MS
+    assert next("* * * * *", NOW) == minute + MINUTE_MS
+    assert next("* * * * *", minute) == minute + MINUTE_MS // strictly after
+    assert next("*/15 * * * *", NOW) == minute + 11 * MINUTE_MS // 12:45
+    let day = NOW / DAY_MS * DAY_MS
+    assert next("0 9 * * *", NOW) == day + DAY_MS + 9 * 3_600_000 // tomorrow 09:00
+    assert next("30 14 * * *", NOW) == day + 14 * 3_600_000 + 30 * MINUTE_MS // today 14:30
+    // Wednesday = 4; the next Monday (2) is 2026-09-28
+    assert next("0 0 * * mon", NOW) == day + 5 * DAY_MS
+    assert next("0 0 * * 2", NOW) == day + 5 * DAY_MS
+    assert next("0 0 1 jan *", NOW) / DAY_MS == civil_days(2027, 1, 1)
+    // both day fields restricted: either matches (the 1st, or a Friday = 6 on 2026-09-25)
+    assert next("0 0 1 * 6", NOW) == day + 2 * DAY_MS
+    assert next("0 0 29 2 *", NOW) / DAY_MS == civil_days(2028, 2, 29)
+}
+
+priv fn civil_days(y: i64, m: u32, d: u32) -> i64 {
+    for n in 0..40_000i64 {
+        if civil(n) == (y, m, d) {
+            return n
+        }
+    }
+    base.broken("a day of the range")
+}
+
+priv fn closest(expr: str) -> i64 {
+    base.sure(try Cron.parse(expr), "it parses").closest_minutes()
+}
+
+/// Valid: the closest two fires within a day, across midnight, and of a
+/// schedule that fires once a day. Its day fields never make it more
+/// than the truth.
+test "closest minutes" {
+
+    assert closest("* * * * *") == 1
+    assert closest("*/15 * * * *") == 15
+    assert closest("0 * * * *") == 60
+    assert closest("0,10 * * * *") == 10
+    assert closest("*/25 * * * *") == 10 // :50 to the next hour's :00
+    assert closest("0 9 * * *") == 24 * 60
+    assert closest("0 9 * * mon") == 24 * 60 // a week apart in truth: never more than that
+    assert closest("0 0,23 * * *") == 60 // 23:00 to midnight
+    assert closest("59 23 * * *") == 24 * 60
+    assert closest("30 9,17 * * mon-fri") == 8 * 60
+}
+
+/// Restart: a fire the alarm came to late (a node restarted, a deploy)
+/// is one fire, and the minutes it missed are skipped; on time, the next
+/// is its next minute; resumed, it fires from its next minute after now.
+test "a late fire skips what it missed" {
+    let hourly = Cron.parse("0 * * * *")?
+    let due = NOW / 3_600_000 * 3_600_000 + 3_600_000; // 13:00
+    assert hourly.next_fire(due, due + 5_000) == .Some(due + 3_600_000) // on time: the next hour
+    assert hourly.next_fire(due, due + 150 * MINUTE_MS) == .Some(due + 3 * 3_600_000) // two and a half hours late: 16:00, not 14:00 or 15:00
+    assert hourly.next_fire(NOW, NOW) == .Some(due) // resumed at 12:34: 13:00
+}
+
+test "refusals" {
+    for bad in ["* * * *", "* * * * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * * 13 *", "* * * * 0", "* * * * 8", "*/0 * * * *",
+        "5-1 * * * *", "* * L * *", "*,5 * * * *", "0 0 31 2 *", "x * * * *"]
+    {
+        assert (try Cron.parse(bad)).is_err() // {bad}
+    }
+    assert (try Cron.parse("0 9 * JUL MON-FRI")).is_ok() // names in any case
+}

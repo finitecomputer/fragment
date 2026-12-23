@@ -1,0 +1,18 @@
+/// The Workers runtime for Blood: what workers-rs is to the Rust cell.
+/// `README.md` says how it works and what its caller must hold to; its
+/// JavaScript half is `js/`, and `build.py` links the two.
+///
+/// Whoever depends on it writes `Dep { name: "fragment.worker", source:
+/// .Path { path: "../worker" }, allow_ffi: true }`.
+Package {
+    name: "fragment.worker",
+    caps: [],
+    deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }],
+    // In Wasm each `w_*` is an import, which build.py's linker lets be.
+    // Natively, for the tests of what never asks the host, each is there
+    // and stops the program (native.py).
+    ffi: Ffi {
+        symbols: ["w_*"],
+        macos: Link { c_sources: ["c/native.c"] }, linux: Link { c_sources: ["c/native.c"] },
+    },
+}

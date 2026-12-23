@@ -1,0 +1,322 @@
+/// A private home shares nothing beyond its members (FIN-1254, gap 6;
+/// Paul, 2026-12-11: "Public apps shouldn't be on the home they should be
+/// on finite.place"), the `members-only` section: `FRAGMENT_SHARING=members`,
+/// which a home's release sets (`fragment_core::permit::Shareable`).
+///
+/// Goal: on the plain node, an app shared by link opens for an outsider by
+/// its link, and a public one for anyone, at its own address, its public
+/// address and the platform's. Started again sharing nothing beyond its
+/// members (`Shape::MembersOnly`), each says `members` and
+/// `membersOnlyHere`, and opens for no one outside, by its link or as
+/// anyone, at any of those addresses, while its owner and its members still
+/// reach it. A new app is members only. Link and public are refused (403
+/// `members_only_here`): by the API's visibility, by a create that asks for
+/// one (which makes nothing), by the share sheet's form (which offers
+/// neither, and says why) and by the CLI (whose `open` says why), while
+/// members only is still set; a deploy whose fragment.json names `public`
+/// shares nothing. The owner's list says members of each, a row sent on
+/// the home too. Started plain again (the way back), each is served as its
+/// owner set it, since nothing was rewritten, its row in the owner's list
+/// says so (the row sent on the home kept what was set), and the app made
+/// on the home stays members only.
+namespace fragment.e2e.lanes.members_only
+
+/// What the cell says of a link or public refused here (reach.rs).
+priv const REFUSED: str = "nothing here is shared beyond its members"
+/// The refusal's reason (`Reason::MembersOnlyHere`).
+priv const REASON: str = "members_only_here"
+/// The share sheet's line where nothing is shared beyond its members.
+priv const SHEET_LINE: str = "Nothing here is shared by link or made public."
+
+/// The todo template's query (a public op), at the platform's address, by
+/// `keys`: its status. The platform's API takes signed calls alone (an
+/// unsigned one is 401 whatever the visibility), so anyone there is a
+/// signed-in stranger.
+priv fn listed(api: fragment.e2e.api.Api, name: str, keys: fragment.nip98.Keys) -> u16 needs { e2e.All } {
+    // a query's id, new each call
+    let call = e2e.look({ s => s.calls.fetch_add(1, .Relaxed) })
+    let body = js.obj([("id", js.of("members-only-$call")), ("input", js.obj([]))])
+    ((try api.signed(keys, "POST", "/api/f/$name/ops/list", .Some(body))).map({ move r => r.status }).ok() ?? 0)
+}
+
+/// Whether `url`'s page is the app itself, served (its client script):
+/// its status, and that.
+priv fn served(api: fragment.e2e.api.Api, url: str) -> (u16, bool) needs { e2e.All } {
+    match (try api.call(fragment.e2e.api.Call { method: "GET", url: "$url", ..fragment.e2e.api.Call.default() })) {
+        .Ok(r) => (r.status, r.status == 200 && r.text.contains("__fragment.js")),
+        .Err(_) => (0, false),
+    }
+}
+
+/// What someone outside `name` reaches of it: its own address as anyone
+/// and by its share link (`token`), its public address (if any) as
+/// anyone, and the platform's as a signed-in stranger (`stranger`).
+priv fn outside(api: fragment.e2e.api.Api, name: str, token: str, address: Option<str>, stranger: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } {
+    let (page, page_app) = served(api, api.site_url(name, ""))
+    let (link, link_app) = served(api, api.site_url(name, "?view=$token"))
+    let (addr, addr_app) = (address.clone().map({ move a => served(api, a) }) ?? (0, false))
+    js.obj([
+        ("page", js.list([js.of(page), js.of(page_app)])),
+        ("byLink", js.list([js.of(link), js.of(link_app)])),
+        ("address", js.list([js.of(addr), js.of(addr_app)])),
+        ("platform", js.of(listed(api, name, stranger))),
+    ])
+}
+
+/// Whether `outside`'s answer lets no one in anywhere.
+priv fn shut(o: std.json.Value) -> bool {
+    ["page", "byLink", "address"].all({ k => js.nth(js.at(o, k), 1) == js.yes(false) }) && js.at(o, "platform") != js.of(200i64)
+}
+
+/// A status's visibility, and what it says of the deployment.
+priv fn said(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } {
+    match (try api.status(owner, name)) {
+        .Ok(r) => js.obj([
+            ("status", js.of(r.status)),
+            ("visibility", js.of(js.at(r.body, "visibility"))),
+            ("membersOnlyHere", js.of(js.at(r.body, "membersOnlyHere"))),
+            ("linkShut", js.of(js.at(r.body, "linkShut"))),
+        ]),
+        .Err(e) => js.obj([("error", js.of("$e"))]),
+    }
+}
+
+/// The owner's list's row of `name`: its sharing (`Sharing`), as the list
+/// shows it.
+priv fn row(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } {
+    match (try api.signed(owner, "GET", "/api/fragments", .None)) {
+        .Ok(r) => js.array(js.at(r.body, "fragments")).and_then({ move rows => rows.find({ f => js.at(f, "name") == js.of(name) }) }).map_or(std.json.Value.Null, { move f => js.at(f, "sharing").clone() }),
+        .Err(e) => js.obj([("error", js.of("$e"))]),
+    }
+}
+
+/// Whether a CLI run with `--json` was refused with the home's words.
+priv fn cli_refused(out: proc.Output) -> bool {
+    let v: std.json.Value = (js.parse_bytes(out.stdout) ?? std.json.Value.Null)
+    !out.status.success() && js.at(v, "ok") == js.yes(false) && (js.at(js.at(v, "error"), "message").as_str() is .Some(m) && m.contains(REFUSED))
+}
+
+priv fn members_only_make(owner: fragment.nip98.Keys, api: fragment.e2e.api.Api, label: str, visibility: Option<str>) -> (str, u16) needs { e2e.All } fails { base.Oops } {
+    let name = api.qualified(owner, label)?
+    let body = js.obj([("name", js.of(name)), ("template", js.text("todo"))])
+    if visibility is .Some(v) {
+        js.put(mut body, "visibility", js.of(v))
+    }
+    let r = api.create_with(owner, body.clone())?
+    (name, r.status)
+}
+
+priv fn members_only_token(owner: fragment.nip98.Keys, api: fragment.e2e.api.Api, name: str) -> str needs { e2e.All } {
+    ((try api.status(owner, name)).ok().and_then({ move r => js.at(r.body, "viewToken").as_str().map({ move x => "$x" }) }) ?? "")
+}
+
+pub fn members_only(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("members-only", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let (owner, _) = fragment.e2e.lanes.templates.person(api)?
+    let member = api.person()?
+    let stranger = api.person()?
+    let member_id = api.identity(member)?
+    let (linked, made_linked) = members_only_make(owner, api, s.name("home-linked"), .Some("link"))?
+    let (public, made_public) = members_only_make(owner, api, s.name("home-public"), .Some("public"))?
+    if !(made_linked == 200 && made_public == 200) { fail base.oops("making the plain node's apps: $made_linked $made_public") }
+    for name in [linked.clone(), public.clone()] {
+        let r = api.share(name, member_id, "viewer")?
+        if !(r.status == 200) { fail base.oops("$member_id a viewer of $name: $r") }
+    }
+    let claimed = api.signed(owner, "PUT", "/api/f/$public/address", .Some(js.obj([("label", js.of(s.name("homepub")))])))?
+    if !(claimed.status == 200) { fail base.oops("a public address for $public: $claimed") }
+    let address = "${(js.at(js.at(claimed.body, "address"), "url").as_str() ?? fail base.oops("a claimed address answers its URL"))}"
+    let (linked_token, public_token) = (members_only_token(owner, api, linked), members_only_token(owner, api, public))
+
+    // valid, as each owner sets it: what an outsider reaches
+    let linked_plain = outside(api, linked, linked_token, .None, stranger)
+    let public_plain = outside(api, public, public_token, .Some(address.clone()), stranger)
+    s.ok(
+        "plain (FRAGMENT_SHARING unset): an app shared by link opens by its link, and a public one for anyone at its own address, its public address and the platform's",
+        js.nth(js.at(linked_plain, "byLink"), 1) == js.yes(true) && js.nth(js.at(linked_plain, "page"), 1) == js.yes(false) && js.nth(js.at(public_plain, "page"), 1) == js.yes(true) && js.nth(js.at(public_plain, "address"), 1) == js.yes(true) && js.at(public_plain, "platform") == js.of(200i64),
+        js.obj([("linked", js.of(linked_plain)), ("public", js.of(public_plain))]),
+    )
+
+    s.stop()?
+    // a start that failed leaves no node to stop, and says why itself
+    let made_on_home: Result<str, base.Oops> = match (try s.start_members_only()) {
+        .Ok(home) => {
+            let checked = (try on_the_home(mut s, home, owner, member, stranger, [linked.clone(), public.clone()], [linked_token.clone(), public_token.clone()], address))
+            s.stop()?
+            checked
+        }
+        .Err(e) => .Err(base.within(e, "starting the node sharing nothing beyond its members")),
+    }
+
+    // the way back: plain again, each is served as its owner set it
+    let api = s.start(false)?
+    let linked_back = outside(api, linked, linked_token, .None, stranger)
+    let public_back = outside(api, public, public_token, .Some(address), stranger)
+    let fresh: Option<str> = match made_on_home { .Ok(name) => .Some(name.clone()), .Err(_) => .None }
+    let fresh_said = (fresh.map({ move f => said(api, owner, f) }) ?? js.text("not made"))
+    // the public app's row was last sent on the home (its invite)
+    let rows = [row(api, owner, linked), row(api, owner, public)]
+    s.ok(
+        "started plain again, each is served as its owner set it (nothing was rewritten): the linked app opens by its link, the public one for anyone at every address; the app made on the home stays members only",
+        js.at(said(api, owner, linked), "visibility") == js.text("link")
+            && js.at(said(api, owner, public), "visibility") == js.text("public")
+            && js.nth(js.at(linked_back, "byLink"), 1) == js.yes(true)
+            && js.nth(js.at(public_back, "page"), 1) == js.yes(true)
+            && js.nth(js.at(public_back, "address"), 1) == js.yes(true)
+            && js.at(public_back, "platform") == js.of(200i64)
+            && js.at(fresh_said, "visibility") == js.text("members"),
+        js.obj([("linked", js.of(linked_back)), ("public", js.of(public_back)), ("madeOnHome", js.of(fresh_said))]),
+    )
+    s.ok(
+        "the owner's list says so too: link and public, the row sent on the home as well (it kept what its owner set)",
+        js.at(rows[0], "visibility") == js.text("link") && js.at(rows[1], "visibility") == js.text("public") && js.at(rows[1], "invites") == js.of(1i64),
+        js.all(rows),
+    )
+    let _ = made_on_home?
+}
+
+// the API's visibility: link and public refused, members still set
+priv fn on_the_home_set(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, fresh: str, v: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "PUT", "/api/f/$fresh/visibility", .Some(js.obj([("visibility", js.of(v))])))?
+}
+
+/// The checks on the node sharing nothing beyond its members; the app it
+/// made there, for the way back.
+priv fn on_the_home(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, member: fragment.nip98.Keys, stranger: fragment.nip98.Keys, apps: [str; 2], tokens: [str; 2], address: str) -> str needs { e2e.All } fails { base.Oops } {
+    let (linked, public) = (apps[0].clone(), apps[1].clone())
+    let (linked_token, public_token) = (tokens[0].clone(), tokens[1].clone())
+    // an app set to link or public before: served as members only
+    let before = [said(api, owner, linked), said(api, owner, public)]
+    s.ok(
+        "each app set to link or public before says members, and that nothing here is shared beyond its members (`membersOnlyHere`)",
+        before.all({ b => js.at(b, "visibility") == js.text("members") && js.at(b, "membersOnlyHere") == js.yes(true) && js.at(b, "linkShut").is_null() }),
+        js.all(before),
+    )
+    let linked_now = outside(api, linked, linked_token, .None, stranger)
+    let public_now = outside(api, public, public_token, .Some(address.clone()), stranger)
+    s.ok(
+        "no one outside reaches either, by its link or as anyone, at its own address, its public address or the platform's",
+        shut(linked_now) && shut(public_now),
+        js.obj([("linked", js.of(linked_now)), ("public", js.of(public_now))]),
+    )
+    let inside = [listed(api, linked, owner), listed(api, public, member)]
+    s.ok("its owner and its members still reach it", inside == [200, 200], js.all(inside))
+
+    // the owner's list: members, a row sent before and one sent here (an
+    // invite, which the row counts, sends it again)
+    let invitee = s.name("invitee")
+    let body = js.obj([("email", js.of("$invitee@home.test")), ("role", js.text("viewer"))])
+    let invited = api.signed(owner, "POST", "/api/f/$public/invites", .Some(body))?
+    let sent = s.eventually(os.secs(20), { => js.at(row(api, owner, public), "invites") == js.of(1i64) })
+    let rows = [row(api, owner, linked), row(api, owner, public)]
+    s.ok(
+        "the owner's list says members of each, the row it took before and the row sent here",
+        invited.status == 200 && sent && rows.all({ r => js.at(r, "visibility") == js.text("members") }),
+        js.obj([("invited", js.of(invited.status)), ("rows", js.all(rows))]),
+    )
+
+    // a new app: members only
+    let fresh = api.qualified(owner, s.name("home-new"))?
+    let refused_make = api.create_with(owner, js.obj([("name", js.of(fresh)), ("template", js.text("todo")), ("visibility", js.text("public"))]))?
+    let nothing = api.status(owner, fresh)?.status
+    let made = api.create_with(owner, js.obj([("name", js.of(fresh)), ("template", js.text("todo"))]))?
+    let fresh_said = said(api, owner, fresh)
+    s.ok(
+        "a create that asks for public is refused (403 members_only_here) and makes nothing; made with no visibility asked, a new app is members only",
+        refused_make.status == 403 && js.at(refused_make.body, "reason") == js.of(REASON) && refused_make.message().contains(REFUSED) && nothing == 404 && made.status == 200 && js.at(fresh_said, "visibility") == js.text("members"),
+        js.obj([
+            ("refused", js.of(refused_make.body)),
+            ("status", js.of(nothing)),
+            ("made", js.of(made.status)),
+            ("said", js.of(fresh_said)),
+        ]),
+    )
+
+    let (link, public_set, members) = (on_the_home_set(api, owner, fresh, "link")?, on_the_home_set(api, owner, fresh, "public")?, on_the_home_set(api, owner, fresh, "members")?)
+    s.ok(
+        "its visibility refuses link and public (403 members_only_here, in plain words) and still takes members only",
+        [link.clone(), public_set.clone()].all({ r => r.status == 403 && js.at(r.body, "reason") == js.of(REASON) && r.message().contains(REFUSED) }) && members.status == 200 && js.at(said(api, owner, fresh), "visibility") == js.text("members"),
+        js.obj([("link", js.of(link.body)), ("public", js.of(public_set.body)), ("members", js.of(members.status))]),
+    )
+    let already = on_the_home_set(api, owner, fresh, "link")?
+    s.ok("asked again, it is refused the same (nothing remembered)", already.status == 403 && js.at(already.body, "reason") == js.of(REASON), already)
+
+    // the share sheet: no switch, its line, and its form refused
+    let session = api.sign_in(fragment.e2e.lanes.templates.email_of(owner))?
+    let sheet = "/share/$fresh"
+    let page = fragment.e2e.lanes.signin.with_session(api, "GET", sheet, session)?
+    s.ok(
+        "the owner's share sheet offers no link and no public (no switch), and says nothing here is shared by link or made public",
+        page.status == 200 && !page.text.contains("aria-label=\"Who can open it\"") && !page.text.contains("name=\"visibility\"") && page.text.contains(SHEET_LINE) && page.text.contains("name=\"email\""),
+        js.obj([("status", js.of(page.status)), ("line", js.of(page.text.contains(SHEET_LINE)))]),
+    )
+    let form = fragment.e2e.lanes.share.armed(api, sheet, session)?
+    let posted = fragment.e2e.lanes.share.post(api, sheet, session, api.base, [("form", form), ("action", "visibility"), ("visibility", "public")])?
+    s.ok(
+        "its form, asked for public all the same, is refused (403) in the sheet's words, and nothing changes",
+        posted.status == 403 && posted.text.contains("flash error") && posted.text.contains(SHEET_LINE) && js.at(said(api, owner, fresh), "visibility") == js.text("members"),
+        js.obj([("status", js.of(posted.status))]),
+    )
+
+    // the CLI
+    cli(mut s, api)?
+    fresh
+}
+
+/// The CLI on the node sharing nothing beyond its members: its create
+/// and its visibility refused with the cell's words, `open` saying why it
+/// has no share link, and a deploy whose fragment.json names `public`
+/// sharing nothing.
+priv fn cli(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let home = s.dir("members-only-cli")?
+    s.login(api, home)?
+    let keys = s.cli_keys(home) ?? fail base.oops("the CLI logged in")
+    let refused = s.cli(api, home, ["create", s.name("cli-public"), "--template", "todo", "--visibility", "public", "--json"])?
+    s.ok("fragment create --visibility public is refused, in the cell's words", cli_refused(refused), std.text.from_utf8_lossy(refused.stdout))
+    let made = s.cli_json(api, home, ["create", s.name("cli-app"), "--template", "todo", "--json"])?
+    let name = "${(js.at(made, "name").as_str() ?? fail base.oops("a create answers its name"))}"
+    let status = s.cli_json(api, home, ["status", name.clone(), "--json"])?
+    let link = s.cli(api, home, ["visibility", name.clone(), "link", "--json"])?
+    s.ok(
+        "fragment create makes it members only, fragment status says so (`membersOnlyHere`), and fragment visibility link is refused in the cell's words",
+        js.at(status, "visibility") == js.text("members") && js.at(status, "membersOnlyHere") == js.yes(true) && cli_refused(link),
+        js.obj([("status", js.of(status)), ("link", js.of(std.text.from_utf8_lossy(link.stdout)))]),
+    )
+    let opened = s.cli_json(api, home, ["open", name.clone(), "--json"])?
+    let words = s.cli(api, home, ["open", name.clone()])?
+    let text = "${std.text.from_utf8_lossy(words.stdout)}"
+    s.ok(
+        "fragment open has no share link, and says nothing here is shared beyond its members (never to make one)",
+        js.at(opened, "shareLink").is_null() && text.contains("none: nothing here is shared beyond its members") && !text.contains("makes one work"),
+        js.obj([("json", js.of(opened)), ("text", js.of(text))]),
+    )
+    // a deploy whose fragment.json names public: fragment.json grants nothing
+    let dir = paths.join(s.dir("members-only-app")?, "app")
+    let dir_s = "${(Option.Some(dir.clone()) ?? fail base.oops("a utf-8 path"))}"
+    let scaffold = s.cli(api, home, ["new", dir_s.clone(), "--template", "todo"])?
+    if !(scaffold.status.success()) { fail base.oops("fragment new: ${std.text.from_utf8_lossy(scaffold.stderr)}") }
+    public_in_manifest(dir)?
+    let deployed = s.cli(api, home, ["deploy", name.clone(), "--dir", dir_s])?
+    let after = api.status(keys, name)?
+    s.ok(
+        "a deploy whose fragment.json names visibility public goes live and shares nothing: it is still members only",
+        deployed.status.success() && js.at(after.body, "visibility") == js.text("members") && js.at(js.at(after.body, "pins"), "live").is_str(),
+        js.obj([
+            ("deploy", js.of(std.text.from_utf8_lossy(deployed.stderr))),
+            ("visibility", js.of(js.at(after.body, "visibility"))),
+        ]),
+    )
+
+}
+
+/// Writes `"visibility": "public"` into the folder's fragment.json.
+priv fn public_in_manifest(dir: str) needs { e2e.All } fails { base.Oops } {
+    let path = paths.join(dir, "fragment.json")
+    let said = files.read_to_string(path) catch { e => fail base.oops("$e") }
+    let m: std.json.Value = js.parse(said) catch { e => fail base.oops("$e") }
+    js.put(mut m, "visibility", js.text("public"))
+    files.write_text(path, e2e.pretty(m)) catch { e => fail base.oops("$e") }
+
+}

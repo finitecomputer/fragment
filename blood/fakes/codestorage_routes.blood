@@ -1,0 +1,345 @@
+/// Its routes, but for the host's (`codestorage_host.blood`) and those
+/// that write a commit (`codestorage_writes.blood`).
+namespace fragment.fakes.codestorage
+
+fn Inner.route(me: Inner, mut st: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    let (path, m) = (req.path.clone(), req.method.clone())
+    if me.host_routes {
+        if me.host_route(mut st, req) is .Some(answer) {
+            return answer
+        }
+    }
+    if path == "/api/repos" && m == "POST" {
+        return me.create_repo(mut st, req)
+    }
+    if path == "/api/repos" && m == "GET" {
+        return me.list_repos(st, req)
+    }
+    // a repo's delete: `/api/repos/{repo}`, nothing after it
+    let scoped = (try path.strip_prefix("/api/repos/")).ok()
+    if scoped is .Some(url) && !url.contains("/") && m == "DELETE" {
+        return me.delete_repo(mut st, url, req)
+    }
+    if (try path.strip_prefix("/api/repo-urls/")) is .Ok(id) {
+        if (try me.authorize(req, "org:read", .None)) is .Err(r) {
+            return r
+        }
+        for held in st.repos.entries_view() {
+            if held.1.repo_id == id {
+                return fragment.fakes.http.Response.json(200, js.obj([("repo_id", js.text(held.1.repo_id)), ("repo_name", js.text(held.1.name)), ("url", js.text(held.1.url))]))
+            }
+        }
+        return problem(404, "repository not found")
+    }
+    let .Some((url, op)) = scoped.and_then({ move p => base.split_once(p, "/") }) else {
+        return problem(404, "no route $m $path")
+    }
+    if !st.repos.contains(url) {
+        return problem(404, "repository not found")
+    }
+    let scope = if m == "POST" { "git:write" } else { "git:read" }
+    if (try me.authorize(req, scope, .Some(url.clone()))) is .Err(r) {
+        return r
+    }
+    if unsigned_serial(req) is .Some(n) && n < st.tokens_revoked_below {
+        return problem(401, "Invalid or expired token")
+    }
+    me.repo_route(mut st, url, op, req)
+}
+
+fn Inner.repo_route(me: Inner, mut st: State, url: str, op: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    let m = req.method.clone()
+    if op == "file" && (m == "GET" || m == "HEAD") {
+        if st.reads_failing {
+            return problem(503, "file reads are unavailable (the fake's outage lever)")
+        }
+        if st.read_failing.is_some() && req.query.lookup("path") == st.read_failing {
+            return problem(503, "this file's read is unavailable (the fake's one-path lever)")
+        }
+        return file(st.repos.at(url), req)
+    }
+    match (m, op) {
+        ("GET", "branch") => {
+            let name = req.query.lookup("name") ?? "main"
+            match st.repos.at(url).branches.get(name) {
+                .Some(sha) => fragment.fakes.http.Response.json(200, js.obj([("branch", js.obj([("name", js.text(name)), ("head_sha", js.text(sha)), ("created_at", js.text(iso(0)))]))])),
+                .None => problem(404, "branch not found"),
+            }
+        }
+        ("GET", "files/metadata") => me.tree_page(st.repos.at(url), req),
+        ("GET", "commits") => commits(st.repos.at(url), req),
+        ("GET", "merge/preview") => merge_preview(st.repos.at(url), req),
+        ("POST", "commit-pack") => me.commit_pack(mut st, url, req),
+        ("POST", "branches/create") => branch_create(mut st, url, req),
+        ("POST", "merge") => merge(mut st, url, req),
+        ("POST", "restore-commit") => restore(mut st, url, req),
+        _ => problem(404, "no route $m $op"),
+    }
+}
+
+fn Inner.create_repo(me: Inner, mut st: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    // the service names a new repo by the token's repo claim; the
+    // body's optional repo_name must equal it
+    let claim = match (try me.authorize(req, "repo:write", .None)) {
+        .Ok(c) => c.clone(),
+        .Err(r) => return r,
+    }
+    let body = js.parse_bytes(req.body) ?? std.json.Value.Null
+    let named = js.at(body, "repo_name").as_str() ?? ""
+    if !named.is_empty() && !claim.is_empty() && named != claim {
+        return problem(400, "repo_name must equal the JWT repo claim")
+    }
+    let name = if claim.is_empty() { named } else { claim }
+    if name.is_empty() {
+        return problem(400, "the repository name is required")
+    }
+    if st.url_of(name).is_some() {
+        return problem(409, "repository already exists")
+    }
+    if st.deleted.values().contains(name) {
+        return deleted_repo()
+    }
+    let repo_id = "repo_${fresh_sha(mut st.counter, name)[..20]}"
+    let url = uuid_like(fresh_sha(mut st.counter, repo_id))
+    let _ = st.repos.insert(url.clone(), Repo.new(name, url, repo_id))
+    if taken(mut st.create_unanswered) is .Some(after) {
+        st.fill(after)
+        return fragment.fakes.http.Response.unanswered()
+    }
+    fragment.fakes.http.Response.json(
+        201,
+        js.obj([
+            ("repo_id", js.text(repo_id)),
+            ("repo_name", js.text(name)),
+            ("http_url", js.text("${me.url}/$url")),
+            ("message", js.text("repository created")),
+        ]),
+    )
+}
+
+/// What a page of the org's list says of a repo.
+struct Listed {
+    created_at_ms: i64,
+    repo_id: str,
+    says: std.json.Value,
+}
+
+fn Inner.list_repos(me: Inner, st: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    if (try me.authorize(req, "org:read", .None)) is .Err(r) {
+        return r
+    }
+    // the service's paging: newest first, 20 a page by default, at
+    // most 100, an opaque cursor
+    let limit = limit_of(req, 20, 100)
+    let start = match req.query.lookup("cursor") {
+        .None => 0u64,
+        .Some(c) => match (try c.strip_prefix("page-")).ok().and_then({ move n => nums.read_u64(n) }) {
+            .Some(n) => n,
+            .None => return problem(400, "invalid cursor"),
+        },
+    }
+    let all: Vec<Listed> = seq.map(st.repos.entries_view(), { held => listed(held.1) })
+    all.sort_by({ (a: Listed, b: Listed) -> std.Ordering => match b.created_at_ms.cmp(a.created_at_ms) {
+        .Equal => b.repo_id.cmp(a.repo_id),
+        other => other,
+    } })
+    let page = seq.map(seq.first_of(seq.after(all, start), limit), { r => r.says.clone() })
+    let more = start + limit < all.len()
+    let body = js.obj([("repos", js.list(page)), ("has_more", js.yes(more))])
+    if more {
+        js.put(mut body, "next_cursor", js.text("page-${start + limit}"))
+    }
+    fragment.fakes.http.Response.json(200, body)
+}
+
+fn listed(r: Repo) -> Listed {
+    let says = js.obj([
+        ("repo_id", js.text(r.repo_id)),
+        ("repo_name", js.text(r.name)),
+        ("url", js.text(r.url)),
+        ("default_branch", js.text("main")),
+        ("created_at", js.text(iso(r.created_at_ms))),
+    ])
+    Listed { created_at_ms: r.created_at_ms, repo_id: r.repo_id.clone(), says }
+}
+
+fn Inner.delete_repo(me: Inner, mut st: State, url: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    if (try me.authorize(req, "repo:write", .Some(url.clone()))) is .Err(r) {
+        return r
+    }
+    if st.deleted.contains(url) {
+        return deleted_repo()
+    }
+    if st.deletes_refused {
+        return problem(403, "repo deletes are refused (the fake's lever: a key without the right)")
+    }
+    if st.deletes_failing > 0 {
+        st.deletes_failing -= 1
+        return problem(503, "repo deletes are unavailable (the fake's outage lever)")
+    }
+    let .Some(repo) = st.repos.remove(url) else { return problem(404, "repository not found") }
+    let _ = st.deleted.insert(url.clone(), repo.name.clone())
+    let message = "Repository ${repo.name} deletion initiated. Physical storage cleanup will complete asynchronously."
+    fragment.fakes.http.Response.json(200, js.obj([("message", js.text(message)), ("repo_name", js.text(repo.name)), ("repo_id", js.text(repo.repo_id))]))
+}
+
+fn Inner.tree_page(me: Inner, repo: Repo, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let r = req.query.lookup("ref") ?? "main"
+    let .Some(sha) = repo.resolve(r) else { return problem(404, "ref not found") }
+    let limit = std.num.min(limit_of(req, 1000, 1000), std.num.max(me.page_size, 1))
+    let cursor = req.query.lookup("cursor") ?? ""
+    let files: Vec<std.json.Value> = []
+    // the first path of the page after, when there is one
+    let next = Option<str>.None
+    for entry in repo.commits.at(sha).tree.entries_view() {
+        if entry.0 < cursor { continue }
+        if files.len() == limit {
+            next = .Some(entry.0.clone())
+            break
+        }
+        files.push(js.obj([
+            ("path", js.text(entry.0)),
+            ("mode", js.text("100644")),
+            ("type", js.text("blob")),
+            ("size", js.of(entry.1.size)),
+            ("last_commit_sha", js.text(entry.1.last_commit)),
+        ]))
+    }
+    fragment.fakes.http.Response.json(200, js.obj([
+        ("files", js.list(files)),
+        ("commits", js.obj([])),
+        ("ref", js.text(r)),
+        ("has_more", js.yes(next.is_some())),
+        ("next_cursor", js.text(next ?? "")),
+    ]))
+}
+
+fn file(repo: Repo, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let path = req.query.lookup("path") ?? ""
+    let .Some(entry) = repo.entry_at(req.query.lookup("ref") ?? "main", path) else {
+        return problem(404, "file not found")
+    }
+    fragment.fakes.http.Response.bytes(200, "application/octet-stream", repo.bytes_of(entry.blob))
+        .with_header("etag", "\"${entry.blob}\"")
+        .with_header("x-blob-sha", entry.blob)
+        .with_header("x-last-commit-sha", entry.last_commit)
+}
+
+/// The file at `path` of the branch or commit `r`.
+fn Repo.entry_at(me: Repo, r: str, path: str) -> Option<Entry> {
+    let sha = me.resolve(r)?
+    me.commits.at(sha).tree.get(path)
+}
+
+/// A blob's bytes, none for one it does not hold.
+fn Repo.bytes_of(me: Repo, blob: str) -> Vec<u8> {
+    match me.blobs.get_view(blob) { .Some(b) => b.bytes.clone(), .None => [] }
+}
+
+fn commits(repo: Repo, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let limit = limit_of(req, 30, 100)
+    let .Some(cur) = repo.resolve(req.query.lookup("ref") ?? "main") else { return problem(404, "ref not found") }
+    let list: Vec<std.json.Value> = []
+    while list.len() < limit && repo.commits.contains(cur) {
+        let c = repo.commits.at(cur)
+        list.push(js.obj([
+            ("sha", js.text(cur)),
+            ("message", js.text(c.message)),
+            ("author_name", js.text(c.author)),
+            ("author_email", js.text("${c.author}@fake")),
+            ("date", js.text(iso(c.at_ms))),
+            ("parent_shas", js.of(c.parents)),
+        ]))
+        if c.parents.is_empty() { break }
+        cur = c.parents[0].clone()
+    }
+    let has_more = list.len() == limit
+    fragment.fakes.http.Response.json(200, js.obj([("commits", js.list(list)), ("has_more", js.yes(has_more))]))
+}
+
+/// What a request is counted under: its method and route (`GET branch`,
+/// `POST commit-pack`, `GET storage-token`), not its repo or query.
+fn route_key(req: fragment.fakes.http.Request) -> str {
+    let route = if (try req.path.strip_prefix("/api/repos/")) is .Ok(scoped) {
+        match base.split_once(scoped, "/") { .Some((_, op)) => op.clone(), .None => scoped.clone() }
+    } else if (try req.path.strip_prefix("/api/f/")) is .Ok(host) {
+        match base.rsplit_once(host, "/") { .Some((_, op)) => op.clone(), .None => host.clone() }
+    } else {
+        req.path.clone()
+    }
+    "${req.method} $route"
+}
+
+/// The repo url a repo route names (`/api/repos/<url>/<op>`), or "".
+fn repo_of(req: fragment.fakes.http.Request) -> str {
+    let named = (try req.path.strip_prefix("/api/repos/")).ok().and_then({ move p => base.split_once(p, "/") })
+    match named { .Some((url, _)) => url.clone(), .None => "" }
+}
+
+/// The subject (`sub`) of a request's bearer JWT, read without verifying it
+/// (counting is not authorizing); "" for none, or an unsigned token.
+fn bearer_subject(req: fragment.fakes.http.Request) -> str {
+    subject_in(req) ?? ""
+}
+
+fn subject_in(req: fragment.fakes.http.Request) -> Option<str> {
+    let (_, rest) = base.split_once(bearer(req)?, ".")?
+    let payload = (base.split_once(rest, ".") ?? (rest.clone(), "")).0
+    let bytes = (try base64.decode_url(payload)).ok()?
+    js.at((try js.parse_bytes(bytes)).ok()?, "sub").as_str()
+}
+
+/// Tokens the fake mints when it signs nothing: this prefix and a serial.
+const UNSIGNED_TOKEN: str = "fake-token-"
+
+/// An unsigned token's serial, if the request carries one.
+fn unsigned_serial(req: fragment.fakes.http.Request) -> Option<u64> {
+    nums.read_u64((try bearer(req)?.strip_prefix(UNSIGNED_TOKEN)).ok()?)
+}
+
+fn uuid_like(hex40: str) -> str {
+    "${hex40[0..8]}-${hex40[8..12]}-${hex40[12..16]}-${hex40[16..20]}-${hex40[20..32]}"
+}
+
+fn Inner.mint(me: Inner, mut st: State, repo: str, scopes: [str], ttl_s: i64) -> str needs { task.All } {
+    match me.signing {
+        .None => {
+            st.tokens_minted += 1
+            "$UNSIGNED_TOKEN${st.tokens_minted - 1}"
+        }
+        .Some(k) => {
+            let now = now_ms() / 1000
+            let key = base.sure(try fragment.core.codestorage.OrgKey.from_pem(k.to_pkcs8_pem()), "the fake's own key re-encodes")
+            key.token(fragment.core.codestorage.Claims { iss: me.org.clone(), sub: "fake", repo: repo.clone(), scopes, iat: now, exp: now + ttl_s })
+        }
+    }
+}
+
+/// A part of a token, as JSON.
+fn part_of(part: str, why: str) -> std.json.Value fails { base.Oops } {
+    let bytes = base64.decode_url(part) catch { _ => fail base.oops(why) }
+    js.parse_bytes(bytes) catch { _ => fail base.oops(why) }
+}
+
+fn verify_jwt(token: str, key: fragment.crypto.VerifyingKey, org: str) -> Jwt needs { task.All } fails { base.Oops } {
+    let parts: Vec<str> = []
+    for p in token.split(".") { parts.push(p.clone()) }
+    if parts.len() != 3 { fail base.oops("not a JWT") }
+    if js.at(part_of(parts[0], "bad JWT header")?, "alg").as_str() != .Some("ES256") {
+        fail base.oops("the JWT is not ES256")
+    }
+    let signed = base64.decode_url(parts[2]) catch { _ => fail base.oops("bad JWT signature") }
+    let sig = fragment.crypto.Signature.from_slice(signed) catch { _ => fail base.oops("bad JWT signature") }
+    key.verify(std.bytes.of_str("${parts[0]}.${parts[1]}"), sig) catch { _ => fail base.oops("the JWT signature does not verify") }
+    let claims = part_of(parts[1], "bad JWT claims")?
+    if js.at(claims, "iss").as_str() != .Some(org.clone()) {
+        fail base.oops("the JWT is for another org")
+    }
+    if (js.at(claims, "exp").as_i64() ?? 0) <= now_ms() / 1000 {
+        fail base.oops("Invalid or expired token")
+    }
+    Jwt {
+        repo: js.at(claims, "repo").as_str() ?? "",
+        scopes: seq.filter_map(js.items(js.at(claims, "scopes")), { s => s.as_str() }),
+    }
+}

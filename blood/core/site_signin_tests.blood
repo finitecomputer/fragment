@@ -1,0 +1,145 @@
+namespace fragment.core.site_signin
+
+priv const NAME: str = "notes--k3x9"
+priv const OTHER: str = "notes--m4p2"
+priv const OLD: str = "npub1old"
+priv const NEW: str = "npub1new"
+
+priv fn registry() -> rusqlite.Connection needs { rusqlite.Raw } fails { rusqlite.Error } {
+    let db = rusqlite.Connection.open_in_memory()?
+    for step in fragment.core.migrate.REGISTRY.steps {
+        db.execute_batch(step.sql)?
+    }
+    db
+}
+
+priv fn count(db: rusqlite.Connection, statement: str) -> i64 needs { rusqlite.Raw } fails { rusqlite.Error } {
+    db.query_row(statement, [])?.int(0)
+}
+
+priv fn run(db: rusqlite.Connection, statements: [str], binds: [rusqlite.Value]) -> Vec<u64> needs { rusqlite.Raw } fails { rusqlite.Error } {
+    let out: Vec<u64> = []
+    for statement in statements {
+        out.push(db.query(statement, binds)?.len())
+    }
+    out
+}
+
+/// A person's site session, frame session, unspent redemption and yes
+/// on `name`, for the life `life` (none: made before lives were kept).
+priv fn signed_in(db: rusqlite.Connection, name: str, life: Option<str>, tag: str) needs { rusqlite.Raw } fails { rusqlite.Error } {
+    let kinds: Vec<(str, Option<str>)> = [("site", .None), ("frame", .Some("https://platform.example"))]
+    for (kind, embedder) in kinds {
+        db.execute(
+            "INSERT INTO sessions (hash, identity, fragment, parent, embedder, created_at, expires_at, life) VALUES (?, 'npub1ann', ?, 'platform', ?, 2, 100, ?)",
+            [sql.of("$kind-$name-$tag"), sql.of(name), sql.of(embedder), sql.of(life)],
+        )?
+    }
+    db.execute("INSERT INTO redemptions (hash, session, fragment, return_to, expires_at, life) VALUES (?, 'platform', ?, '/', 100, ?)", [sql.of("redeem-$name-$tag"), sql.of(name), sql.of(life)])?
+    let _ = db.execute("INSERT OR REPLACE INTO consents (identity, fragment, at, life) VALUES ('npub1ann', ?, 3, ?)", [sql.of(name), sql.of(life)])?
+}
+
+priv fn lives(db: rusqlite.Connection, table: str, name: str) -> Vec<Option<str>> needs { rusqlite.Raw } fails { rusqlite.Error } {
+    seq.map(db.query("SELECT life FROM $table WHERE fragment = ?1 ORDER BY life", [sql.of(name)])?, { r => r.text_or(0) })
+}
+
+/// How many rows of `name` a table holds.
+priv fn of(db: rusqlite.Connection, table: str, name: str) -> i64 needs { rusqlite.Raw } fails { rusqlite.Error } {
+    count(db, "SELECT COUNT(*) FROM $table WHERE fragment = '$name'")?
+}
+
+/// Goal: a create keeps nothing of a name's earlier lives. Method: a
+/// registry at every step holds one person's platform session, and for
+/// two names a site session, a frame session, an unspent redemption and
+/// a yes each (one more yes from another person on the first). Valid:
+/// forgetting the first name takes each of its rows, and nothing of the
+/// other name's, nor the platform session. Replay: forgetting it again
+/// finds nothing. Each statement reads an index, never a whole table.
+test "a create keeps no session redemption or yes of the names earlier lives" {
+    provide { rusqlite.Raw } {
+        let db = registry()?
+        db.execute("INSERT INTO sessions (hash, identity, created_at, expires_at) VALUES ('platform', 'npub1ann', 1, 100)", [])?
+        signed_in(db, NAME, .Some(OLD), "a")?
+        signed_in(db, OTHER, .Some("npub1other"), "a")?
+        db.execute("INSERT INTO consents (identity, fragment, at) VALUES ('npub1bob', ?, 4)", [sql.of(NAME)])?
+        assert run(db, FORGETS, [sql.of(NAME)])? == [1, 2, 2] // its redemption, its site and frame sessions, and both people's yeses
+        for table in ["sessions", "redemptions", "consents"] {
+            assert of(db, table, NAME)? == 0 // {table} keeps nothing of the name's earlier life
+        }
+        assert (of(db, "sessions", OTHER)?, of(db, "redemptions", OTHER)?, of(db, "consents", OTHER)?) == (2, 1, 1) // another name's rows are its own
+        assert count(db, "SELECT COUNT(*) FROM sessions WHERE fragment IS NULL")? == 1 // the platform session stays
+        assert run(db, FORGETS, [sql.of(NAME)])? == [0, 0, 0] // a second forget finds nothing
+        assert_reads_indexes(db, [FORGETS[..], FORGETS_LIFE[..], FORGETS_UNBOUND[..], BINDS[..]])?
+    }
+}
+
+/// Each of `statements` reads an index, never a whole table.
+priv fn assert_reads_indexes(db: rusqlite.Connection, lists: [[str]]) needs { rusqlite.Raw } fails { rusqlite.Error } {
+    let args = [sql.of(NAME), sql.of(OLD)]
+    for list in lists { for statement in list {
+        let binds = std.num.min(std.text.count(statement, "?"), 2)
+        let plan = seq.map(db.query("EXPLAIN QUERY PLAN $statement", args[..binds])?, { r => r.text(3) })
+        assert plan.any({ p => p.contains("USING INDEX") || p.contains("USING COVERING INDEX") }) // {sql} reads an index: {plan:?}
+        assert !plan.any({ p => p.starts_with("SCAN") && p != "SCAN CONSTANT ROW" }) // {sql} reads no whole table: {plan:?}
+    } }
+}
+
+/// Goal: a delete forgets its own life's rows, and never a newer
+/// life's. Method: the name's old life signs a person in, the name is
+/// made again (its create forgot them) and signs them in again, then
+/// the old life's late delete forgets by its npub. Invalid: the old
+/// life's forget takes the new life's rows. Valid: the new life's own
+/// delete takes them. Replay: forgetting again finds nothing.
+test "a late delete forgets only its own lifes rows" {
+    provide { rusqlite.Raw } {
+        let db = registry()?
+        signed_in(db, NAME, .Some(OLD), "old")?
+        let _ = run(db, FORGETS, [sql.of(NAME)])?
+        signed_in(db, NAME, .Some(NEW), "new")?
+        assert run(db, FORGETS_LIFE, [sql.of(NAME), sql.of(OLD)])? == [0, 0, 0] // the old life's delete finds none of the new life's rows
+        for table in ["sessions", "redemptions", "consents"] {
+            assert lives(db, table, NAME)?.all({ l => l == .Some(NEW) }) // {table} keeps the new life's
+        }
+        assert run(db, FORGETS_LIFE, [sql.of(NAME), sql.of(NEW)])? == [1, 2, 1] // the new life's own delete takes them
+        assert run(db, FORGETS_LIFE, [sql.of(NAME), sql.of(NEW)])? == [0, 0, 0] // and finds nothing again
+    }
+}
+
+/// The names with a row not yet bound, one pass of them.
+priv fn unbound(db: rusqlite.Connection) -> Vec<str> needs { rusqlite.Raw } fails { rusqlite.Error } {
+    seq.map(db.query(UNBOUND, [sql.of(BIND_BATCH)])?, { r => r.text(0) })
+}
+
+/// Goal: a row from before lives were kept is its name's life's until
+/// bound, and bound once. Method: rows of two names name no life, one
+/// name's rows of a life already. Valid: `UNBOUND` names both, the
+/// binding of the first gives each of its rows the life now, and its
+/// bound row keeps its own; a name no fragment holds is forgotten.
+/// Replay: a second pass finds no name and changes nothing. Invalid:
+/// a row of another life acts for none but its own (`its_life`).
+test "rows from before lives are bound once to the life holding their name" {
+    provide { rusqlite.Raw } {
+        let db = registry()?
+        signed_in(db, NAME, .None, "before")?
+        db.execute("INSERT INTO sessions (hash, identity, fragment, parent, created_at, expires_at, life) VALUES ('since', 'npub1bob', ?, 'platform', 2, 100, ?)", [sql.of(NAME), sql.of(NEW)])?
+        signed_in(db, OTHER, .None, "gone")?
+        assert its_life(.None, NEW) // unbound, a row is the life asking's
+        assert unbound(db)? == [NAME, OTHER] // each name with an unbound row, once
+        for statement in BINDS {
+            db.execute(statement, [sql.of(NAME), sql.of(NEW)])?
+        }
+        assert run(db, FORGETS_UNBOUND, [sql.of(OTHER)])? == [1, 2, 1] // a name no fragment holds keeps none of them
+        assert unbound(db)?.is_empty() // every row names its life
+        for table in ["sessions", "redemptions", "consents"] {
+            assert lives(db, table, NAME)?.all({ l => l == .Some(NEW) }) // {table}: bound to the life holding the name
+        }
+        for statement in BINDS {
+            assert db.execute(statement, [sql.of(NAME), sql.of(OLD)])? == 0 // a second binding changes nothing
+        }
+        assert its_life(.Some(NEW), NEW) && !its_life(.Some(NEW), OLD) // a bound row acts for its life alone
+        let plan: Vec<str> = seq.map(db.query("EXPLAIN QUERY PLAN $UNBOUND", [sql.of(BIND_BATCH)])?, { r => r.text(3) })
+        for table in ["sessions", "redemptions", "consents"] {
+            assert plan.any({ p => p.contains("${table}_unbound") }) // {UNBOUND} reads {table} by its unbound rows alone: {plan:?}
+        }
+    }
+}

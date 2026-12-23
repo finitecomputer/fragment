@@ -1,0 +1,248 @@
+/// Requests: the one that came, and ones made here.
+namespace worker
+
+@derive(Copy, Eq)
+pub enum Method { Head, Get, Post, Put, Patch, Delete, Options, Connect, Trace, Report }
+
+pub fn Method.as_str(m: Method) -> str {
+    match m {
+        .Head => "HEAD",
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Report => "REPORT",
+    }
+}
+
+/// The method of this name; one workers-rs does not know reads as GET, as
+/// it does there.
+pub fn Method.from(name: str) -> Method {
+    match std.text.ascii_upper_str(name) {
+        "HEAD" => .Head,
+        "POST" => .Post,
+        "PUT" => .Put,
+        "PATCH" => .Patch,
+        "DELETE" => .Delete,
+        "OPTIONS" => .Options,
+        "CONNECT" => .Connect,
+        "TRACE" => .Trace,
+        "REPORT" => .Report,
+        _ => .Get,
+    }
+}
+
+impl Show for Method {
+    fn show(m: Method, mut out: str) { out.push(m.as_str()) }
+}
+
+/// A `Request`: a copy is the same one, its body read once.
+@derive(Copy)
+pub struct Request { js: JsValue, made_here: bool }
+
+/// One the runtime handed over: its headers cannot be changed.
+pub fn Request.at(js: JsValue) -> Request { Request { js, made_here: false } }
+
+/// The JavaScript `Request` itself.
+pub fn Request.raw(r: Request) -> JsValue { r.js }
+
+pub fn Request.new(url: str, method: Method) -> Request needs { Host } fails { base.Oops } {
+    let init = RequestInit.new()
+    init.method = method
+    Request.new_with_init(url, init)?
+}
+
+pub fn Request.new_with_init(url: str, init: RequestInit) -> Request needs { Host } fails { base.Oops } {
+    let js = JsValue.construct("Request", [JsValue.from_str(url), init.js()]) catch { e =>
+        fail base.oops(e.as_string() ?? "invalid URL or options for Request")
+    }
+    Request { js, made_here: true }
+}
+
+pub fn Request.method(r: Request) -> Method needs { Host } {
+    Method.from(r.property("method") ?? "GET")
+}
+
+priv fn Request.property(r: Request, name: str) -> Option<str> needs { Host } {
+    maybe_text(Host.text_at(r.js.id, base.bytes(name))) catch { e => broken("Request.$name: $e") }
+}
+
+/// Its URL as text.
+pub fn Request.href(r: Request) -> str needs { Host } {
+    r.property("url") ?? broken("a Request without a URL")
+}
+
+pub fn Request.url(r: Request) -> std.url.Url needs { Host } fails { base.Oops } {
+    let text = r.href()
+    std.url.parse(text) catch { _ => fail base.oops("failed to parse Url from $text") }
+}
+
+/// The path of its URL, encoded as it came.
+pub fn Request.path(r: Request) -> str needs { Host } {
+    path_of(r.href())
+}
+
+/// The path within `href`, a URL as the runtime writes it: parsed already,
+/// so nothing in it is left to encode or to walk up. Reading it needs no
+/// parser of URLs, 60 to 110 kB of a module that has no other use for one.
+@inline(never)
+fn path_of(href: str) -> str from {} {
+    let b = base.bytes(href)
+    let start = (href.find("://") ?? return "/$href") + 3
+    while start < b.len() && b[start] != '/' && b[start] != '?' && b[start] != '#' { start += 1 }
+    if start == b.len() || b[start] != '/' { return "/" }
+    let end = start
+    while end < b.len() && b[end] != '?' && b[end] != '#' { end += 1 }
+    href[start..end].clone()
+}
+
+pub fn Request.headers(r: Request) -> Headers needs { Host } {
+    Headers { js: r.js.field("headers") }
+}
+
+/// Its headers to change: not of a request the runtime handed over.
+pub fn Request.headers_mut(r: Request) -> Headers needs { Host } fails { base.Oops } {
+    if !r.made_here { fail base.oops("Cannot get a mutable reference to an immutable headers object.") }
+    r.headers()
+}
+
+/// The runtime's `cf` object, as it is.
+pub fn Request.cf(r: Request) -> Option<JsValue> needs { Host } {
+    let cf = r.js.get("cf") catch { _ => return .None }
+    if cf.is_nothing() { return .None }
+    .Some(cf)
+}
+
+/// A second request of the same body (`Request.clone()`), before either is
+/// read. Blood's own `.clone()` is a copy: the same request.
+pub fn Request.cloned(r: Request) -> Request needs { Host } fails { base.Oops } {
+    Request { js: r.js.call("clone", []) catch { e => fail e.oops() }, made_here: r.made_here }
+}
+
+/// A request like this one whose headers can be changed.
+pub fn Request.clone_mut(r: Request) -> Request needs { Host } fails { base.Oops } {
+    Request { js: JsValue.construct("Request", [r.js]) catch { e => fail e.oops() }, made_here: true }
+}
+
+/// Its abort signal.
+pub fn Request.signal(r: Request) -> AbortSignal needs { Host } fails { base.Oops } {
+    AbortSignal { js: r.js.get("signal") catch { e => fail e.oops() } }
+}
+
+/// Its body as the stream it is, unread; none when it has none.
+pub fn Request.body(r: Request) -> Option<ReadableStream> needs { Host } {
+    let body = r.js.field("body")
+    if body.is_nothing() { return .None }
+    .Some(ReadableStream { js: body })
+}
+
+pub fn Request.body_used(r: Request) -> bool needs { Host } {
+    r.js.field("bodyUsed").same(JsValue.TRUE)
+}
+
+const BODY_USED: str = "body has already been read"
+
+/// Whether something reads it, or did: what makes a second read here
+/// `BodyUsed`, as in workers-rs.
+priv fn Request.taken(r: Request) -> bool needs { Host } {
+    r.body_used() || (r.body() is .Some(b) && b.locked())
+}
+
+/// Its whole body.
+pub fn Request.bytes(r: Request) -> Vec<u8> needs { Host } fails { base.Oops } {
+    if r.taken() { fail base.oops(BODY_USED) }
+    let len = Host.resumed(Host.body_wait(r.js.id, 0))
+    if len == FAILED { fail base.oops(JsValue { id: Host.js_thrown() }.as_string() ?? "failed to read array buffer from request") }
+    taken(len)
+}
+
+/// Its whole body as UTF-8 text: a byte that is not becomes U+FFFD.
+pub fn Request.text(r: Request) -> str needs { Host } fails { base.Oops } {
+    if r.taken() { fail base.oops(BODY_USED) }
+    let len = Host.resumed(Host.body_wait(r.js.id, 1))
+    if len == FAILED { fail base.oops(JsValue { id: Host.js_thrown() }.as_string() ?? "failed to get text for body value") }
+    taken_text(len)
+}
+
+pub fn Request.json<T: shape.Serde>(r: Request) -> T needs { Host } fails { base.Oops } {
+    let text = r.text() catch { e => fail if e.says == BODY_USED { e.clone() } else { base.oops("failed to get JSON for body value") } }
+    shape.decode<T>(text) catch { e => fail base.oops("${js.says(e)}") }
+}
+
+/// Its body, piece by piece.
+pub fn Request.stream(r: Request) -> ByteStream needs { Host } fails { base.Oops } {
+    if r.taken() { fail base.oops(BODY_USED) }
+    ByteStream.from(r.body() ?? fail base.oops("no body for request"))?
+}
+
+pub fn Request.form_data(r: Request) -> FormData needs { Host } fails { base.Oops } {
+    if r.taken() { fail base.oops(BODY_USED) }
+    FormData { js: r.js.call_wait("formData", []) catch { e => fail base.oops(e.as_string() ?? "failed to get form data from request") } }
+}
+
+@derive(Copy, Eq)
+pub enum RequestRedirect { Error, Follow, Manual }
+
+/// What `new Request(url, init)` takes.
+pub struct RequestInit {
+    pub method: Method,
+    pub headers: Option<Headers>,
+    pub body: Option<JsValue>,
+    pub redirect: RequestRedirect,
+    /// The runtime's `cf` options, as JSON text.
+    pub cf: Option<str>,
+    pub signal: Option<AbortSignal>,
+}
+
+pub fn RequestInit.new() -> RequestInit {
+    RequestInit { method: .Get, headers: .None, body: .None, redirect: .Follow, cf: .None, signal: .None }
+}
+
+pub fn RequestInit.with_method(mut i: RequestInit, method: Method) { i.method = method }
+pub fn RequestInit.with_headers(mut i: RequestInit, headers: Headers) { i.headers = .Some(headers) }
+
+/// Text, bytes or a stream: `JsValue.from_str`, `from_bytes`, or a
+/// `ReadableStream`'s `raw`.
+pub fn RequestInit.with_body(mut i: RequestInit, body: Option<JsValue>) { i.body = body }
+pub fn RequestInit.with_redirect(mut i: RequestInit, redirect: RequestRedirect) { i.redirect = redirect }
+pub fn RequestInit.with_cf(mut i: RequestInit, move cf: str) { i.cf = .Some(cf) }
+
+fn RequestInit.js(i: RequestInit) -> JsValue needs { Host } {
+    let o = JsValue.object()
+    put(o, "method", JsValue.from_str(i.method.as_str()))
+    put(o, "redirect", JsValue.from_str(match i.redirect { .Error => "error", .Follow => "follow", .Manual => "manual" }))
+    if i.headers is .Some(h) { put(o, "headers", h.js) }
+    if i.body is .Some(b) { put(o, "body", b) }
+    if i.signal is .Some(s) { put(o, "signal", s.js) }
+    if i.cf is .Some(text) { put(o, "cf", JsValue.parse(text) catch { e => broken("RequestInit.cf: ${e.said()}") }) }
+    o
+}
+
+/// `o[key] = value` on an object made here.
+fn put(o: JsValue, key: str, value: JsValue) needs { Host } {
+    o.set(key, value) catch { e => broken("$key on an object made here: ${e.said()}") }
+}
+
+/// A form, `multipart/form-data` once a `Response` or a `Request` frames it.
+@derive(Copy)
+pub struct FormData { js: JsValue }
+
+pub fn FormData.new() -> FormData needs { Host } {
+    FormData { js: JsValue.construct("FormData", []) catch { e => broken("new FormData: ${e.said()}") } }
+}
+
+pub fn FormData.append(f: FormData, name: str, value: str) needs { Host } fails { base.Oops } {
+    tell(f.js, "append", name, value)?
+}
+
+/// A text field's value; none for a file, or no such field.
+pub fn FormData.get_field(f: FormData, name: str) -> Option<str> needs { Host } {
+    let v = f.js.call("get", [JsValue.from_str(name)]) catch { _ => return .None }
+    v.as_string()
+}
+
+pub fn FormData.raw(f: FormData) -> JsValue { f.js }

@@ -1,0 +1,11 @@
+namespace fragment.core.backoff
+
+/// The waits double from two seconds and stop at ten minutes; the
+/// count's nonsense values stay in bounds.
+test "waits double to ten minutes" {
+    let waits: Vec<i64> = seq.map(seq.range(1, 11 + 1), { n => outbox_retry_ms(n.to_i64()) })
+    assert waits == [2_000, 4_000, 8_000, 16_000, 32_000, 64_000, 128_000, 256_000, 512_000, 600_000, 600_000]
+    assert outbox_retry_ms(0) == 1_000
+    assert outbox_retry_ms(-3) == 1_000
+    assert outbox_retry_ms(i64.MAX) == 600_000
+}

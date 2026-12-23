@@ -1,0 +1,247 @@
+/// The defaults' checker (defaults.blood), on the fixtures the Rust's tests
+/// derive: each a type whose schema says one default, and whose codec
+/// fills in the one it is given.
+namespace fragment.xtask.wire.fixtures
+
+/// One run of the checker over a fixture: the lock's fields it held, or
+/// why it is refused.
+struct Run {
+    held: Vec<str>,
+    refused: str,
+}
+
+fn run(shape: str, controls: fragment.xtask.wire.defaults.Controls, read: |std.json.Value, Option<std.json.Value>| -> Result<fragment.xtask.wire.defaults.Shown, str>) -> Run {
+    let (doc, root) = fragment.xtask.wire.shapes.doc_of(shape, true)
+    let schemas = js.at(js.at(doc, "components"), "schemas")
+    let held = fragment.xtask.wire.defaults.check_with("t", root, schemas, controls, read) catch { e => return Run { held: [], refused: e.says } }
+    Run { held: held.list(), refused: "" }
+}
+
+priv fn all() -> fragment.xtask.wire.defaults.Controls {
+    fragment.xtask.wire.defaults.Controls.all()
+}
+
+fn flag(shape: str, key: str, filled: bool, omit: Option<bool>) -> Run {
+    run(shape, all(), { v, b => shown(v, b, { v => try read_flag(v, key, filled) }, { x => write_flag(x, key, omit) }) })
+}
+
+priv fn maybe(shape: str, filled: bool) -> Run {
+    run(shape, all(), { v, b => shown(v, b, { v => try read_maybe(v, filled) }, { x => write_maybe(x, filled) }) })
+}
+
+priv fn flat(shape: str, filled: bool) -> Run {
+    run(shape, all(), { v, b => shown(v, b, { v => try read_flat(v, filled) }, { x => write_flat(x, filled) }) })
+}
+
+priv fn rows(shape: str, tag: str, filled: bool) -> Run {
+    run(shape, all(), { v, b => shown(v, b, { v => try read_rows(v, tag, filled) }, { x => write_rows(x, tag, filled) }) })
+}
+
+priv fn docked(shape: str, filled: bool) -> Run {
+    run(shape, all(), { v, b => shown(v, b, { v => try read_docked(v, filled) }, { x => write_docked(x, filled) }) })
+}
+
+priv fn layers(shape: str, n: u64) -> Run {
+    run(shape, all(), { v, b => shown(v, b, { v => try read_layers(v, n) }, { x => write_layers(x) }) })
+}
+
+fn kinded(shape: str, controls: fragment.xtask.wire.defaults.Controls, on: [str], off: [str]) -> Run {
+    run(shape, controls, { v, b => shown(v, b, { v => try read_kinded(v, on, off) }, { x => write_kinded(x, on) }) })
+}
+
+priv fn named(shape: str, controls: fragment.xtask.wire.defaults.Controls, key: str) -> Run {
+    run(shape, controls, { v, b => shown(v, b, { v => try read_named(v, key) }, { x => write_named(x, key) }) })
+}
+
+priv fn nest(shape: str) -> Run {
+    run(shape, all(), { v, b => shown(v, b, { v => try read_nest(v) }, { x => write_nest(x) }) })
+}
+
+priv fn number(shape: str, controls: fragment.xtask.wire.defaults.Controls, read: bool, omit_under: u32) -> Run {
+    run(shape, controls, { v, b => shown(v, b, { v => try read_number(v, read) }, { x => write_number(x, omit_under) }) })
+}
+
+fn moded(shape: str, controls: fragment.xtask.wire.defaults.Controls, a: ModeAs, filled: str) -> Run {
+    run(shape, controls, { v, b => shown(v, b, { v => try read_moded(v, a, filled) }, { x => write_moded(x, filled) }) })
+}
+
+priv fn branched(controls: fragment.xtask.wire.defaults.Controls) -> Run {
+    run("control_BranchUnread", controls, { v, b => shown(v, b, { v => try read_branched(v) }, { x => write_branched(x) }) })
+}
+
+priv fn leafy(controls: fragment.xtask.wire.defaults.Controls) -> Run {
+    run("control_Leafy", controls, { v, b => shown(v, b, { v => try read_leafy(v) }, { x => write_leafy(x) }) })
+}
+
+fn shadow(shape: str, filled: bool) -> Run {
+    run(shape, all(), { v, b => shown(v, b, { v => try read_shadow(v, filled) }, { x => write_shadow(x, filled) }) })
+}
+
+fn alike(shape: str, filled: bool) -> Run {
+    run(shape, all(), { v, b => shown(v, b, { v => try read_alike(v, filled) }, { x => write_alike(x) }) })
+}
+
+/// The two ways a hidden default once passed: a nullable field whose
+/// absence is not null, and a field of a flattened union's branch. Each is
+/// refused unsaid, held to its codec said, and a change of it fails.
+test "hidden defaults are said held and locked" {
+    // the change a reader feels: Some(false) written as nothing, read as Some(true)
+    let written = write_maybe(.{ flag: .Some(false) }, false)
+    assert written == js.obj([])
+    assert base.sure(try read_maybe(written, true), "read").flag == .Some(true)
+    assert fragment.xtask.wire.shapes.broken_by("hidden_on", "hidden_off", true) == ["bound Row.flag default true"]
+    let refused = fragment.xtask.wire.shapes.refused(fragment.xtask.wire.shapes.routed("hidden_unsaid", true))
+    assert refused.contains("Row.flag") && refused.contains("leaving it out") // {refused}
+    assert maybe("hidden_on", true).held == ["Row.flag"]
+    let lie = maybe("hidden_lying", true).refused
+    assert lie.contains("`flag` left out is not its stated default null") // {lie}
+    // a flattened branch's own field
+    let written = write_flat(Flat.Docked { id: "a", dock: false, kind: "k" }, false)
+    assert base.sure(try read_flat(written, true), "read") is .Docked { dock: true, .. } // an older reader reads it docked
+    assert fragment.xtask.wire.shapes.broken_by("hidden_flat_on", "hidden_flat_off", true) == ["bound Wrap.Docked.dock default true"]
+    assert flat("hidden_flat_on", true).held == ["Wrap.Docked.dock"]
+    let lie = flat("hidden_flat_lying", true).refused
+    assert lie.contains("`Docked.dock` left out is not its stated default false") // {lie}
+}
+
+/// A stale default inside a nested struct of a flattened branch: the lock
+/// cannot see it (the schema did not change), so the codec's reading of it
+/// is what fails, naming the nested field.
+test "a nested default in a flattened branch is held" {
+    let written = write_rows(Rows { id: "x", docks: .Some([false]), other: 0 }, "t", false)
+    assert written == base.sure(try js.parse(r#"{"id":"x","t":"Row","inner":{}}"#), "JSON")
+    assert base.sure(try read_rows(written, "t", true), "read").docks == .Some([true])
+    assert fragment.xtask.wire.shapes.broken_by("nested_said", "nested_stale", true).is_empty() // the lock is the same
+    assert rows("nested_said", "t", true).held == ["Inner.dock"]
+    let stale = rows("nested_stale", "t", false).refused
+    assert stale.contains("`Row.inner.dock` left out is not its stated default true") // {stale}
+}
+
+/// Every default a type reaches is held, however it is reached: through a
+/// list in a flattened tagged branch, where one branch lets its field be
+/// left out though another requires it, ten layers down, or in a type
+/// that holds itself. A walk deeper than the checker reads is an error,
+/// never a pass.
+test "every reachable default is held" {
+    let stale = rows("listed_stale", "kind", false).refused
+    assert stale.contains("`Row.children.[].dock` left out is not its stated default true") // {stale}
+    assert rows("listed_said", "kind", true).held == ["Child.dock"]
+    let refused = fragment.xtask.wire.shapes.refused(fragment.xtask.wire.shapes.routed("either_unsaid", true))
+    assert refused.contains("Wrap.dock") && refused.contains("leaving it out") // {refused}
+    let stale = docked("either_stale", false).refused
+    assert stale.contains("`dock` left out is not its stated default true") // {stale}
+    let deep = layers("ten", 10).refused
+    assert deep.contains("dock` left out is not its stated default true") // {deep}
+    assert run("tree", all(), { v, b => shown(v, b, { v => try read_tree(v) }, { x => write_tree(x) }) }).held == ["Tree.child", "Tree.flag"]
+    let too_deep = layers("twentyfive", 25).refused
+    assert too_deep.contains("deeper than the default checker reads") // {too_deep}
+}
+
+/// The two ways a condition hid a default: a branch forbidding a field its
+/// codec reads there anyway, and a default stated once beside branches
+/// that tell instances apart by another field. The lock is the same either
+/// way; the codec's reading in each branch is what fails, or refuses.
+test "conditions hide no default" {
+    // a forbidding branch the codec does not refuse: refused, said or stale
+    let written = write_docked(Docked { id: "q", dock: false }, false)
+    assert written == js.obj([("id", js.text("q"))])
+    assert base.sure(try read_docked(written, true), "read").dock // an older reader fills it in
+    assert fragment.xtask.wire.shapes.broken_by("forbid_said", "forbid_stale", true).is_empty() // the lock is the same
+    for refused in [docked("forbid_said", true).refused, docked("forbid_stale", false).refused] {
+        assert refused.contains("Wrap.#1.dock") && refused.contains("FORBIDDINGS' sites alone") // {refused}
+    }
+    // a shared default, read in every branch
+    let written = write_kinded(Kinded { kind: "b", dock: false }, ["a"])
+    assert written == js.obj([("kind", js.text("b"))])
+    assert base.sure(try read_kinded(written, ["a", "b"], []), "read").dock
+    assert kinded("shared_said", all(), ["a", "b"], []).held == ["SharedDefault.dock"]
+    let stale = kinded("shared_stale", all(), ["a"], ["b"]).refused
+    assert stale.contains("`dock` left out is not its stated default true") && stale.contains("\"kind\":\"b\"") // {stale}
+    // `false` anywhere but a condition's forbidding of a described field
+    let doc = base.sure(try js.parse(r#"{"paths":{},"components":{"schemas":{"T":{"x-fragment-direction":"out","type":"object","properties":{"x":false}}}}}"#), "JSON")
+    let refused = fragment.xtask.wire.shapes.refused(doc)
+    assert refused.contains("T.x") && refused.contains("admits no value") // {refused}
+    // a forbidding no sample reaches is named
+    assert fragment.xtask.wire.defaults.unheld("type X out object\nfield X.#1.f optional never\n", sorted.Set.new()) == ["X.#1.f"]
+}
+
+/// With its control, a fixture is refused in these words, which say where;
+/// without it, its false claim passes, so no other control covers for it.
+priv fn holds(with: Run, without: Run, says: str) {
+    assert with.refused.contains(says) // {control} refuses it: {found}
+    assert with.refused.contains("the lock's ") || with.refused.contains("xtask/src/wire/defaults.rs") // {control} names where: {found}
+    assert without.refused == "" // {control}: without it the false claim passes
+}
+
+/// The controls, with a fixture's own forbidding sites.
+priv fn at(site: str) -> fragment.xtask.wire.defaults.Controls {
+    .{ forbiddings: [site.clone()], ..all() }
+}
+
+/// Each control is what refuses its fixture: with it, the fixture is
+/// refused; without it, the fixture's false claim passes (so no other
+/// control covers for it); and its codec shows the claim false.
+test "each control is what refuses its fixture" {
+    // D1 samples_read
+    assert !base.sure(try read_named(json(r#"{"id":"ok"}"#), "id"), "read").dock
+    holds(named("control_Unread", all(), "id"), named("control_Unread", .{ samples_read: false, ..all() }, "id"), "with `dock` left out does not read")
+    // D2 by_value (the Rust's by_debug)
+    assert base.sure(try read_number(json("{}"), true), "read").n == 7
+    holds(number("control_Hidden", all(), true, 10), number("control_Hidden", .{ by_value: false, ..all() }, true, 10), "the two are not one value")
+    // D3 field_read
+    assert base.sure(try read_number(json("{}"), false), "read").n == 0
+    holds(number("control_Ignored", all(), false, 1), number("control_Ignored", .{ field_read: false, ..all() }, false, 1), "`n` is not read where its default is held")
+    // D4 every_branch
+    assert !base.sure(try read_kinded(json(r#"{"kind":"b"}"#), ["a"], ["b"]), "read").dock
+    holds(kinded("shared_stale", all(), ["a"], ["b"]), kinded("shared_stale", .{ every_branch: false, ..all() }, ["a"], ["b"]), "`dock` left out is not its stated default true")
+    // N1 flat_conditions
+    assert !base.sure(try read_kinded(json(r#"{"kind":"c"}"#), ["a", "b"], ["c"]), "read").dock
+    holds(kinded("fixture_nested_new", all(), ["a", "b"], ["c"]), kinded("fixture_nested_new", .{ flat_conditions: false, ..all() }, ["a", "b"], ["c"]), "beside a condition branch with branches of its own")
+    // F0 forbidding_listed
+    let blue = json(r#"{"kind":"b","mode":"Blue"}"#)
+    assert base.sure(try read_moded(blue, ModeAs.Any, "Red"), "read").mode == js.text("Blue")
+    holds(moded("control_Unlisted", all(), ModeAs.Any, "Red"), moded("control_Unlisted", .{ forbidding_listed: false, ..all() }, ModeAs.Any, "Red"), "Unlisted.b.mode: a condition branch forbids it, and the wire holds a forbidding at FORBIDDINGS' sites alone")
+    // F1 branch_reads
+    assert base.sure(try read_branched(json(r#"{"id":"x","g":"ok","f":1}"#)), "read").f == js.of(1u64)
+    let c = at("BranchUnread.#1.f")
+    holds(branched(c), branched(.{ branch_reads: false, ..c.clone() }), "a sample of the branch that forbids `#1.f` does not read")
+    // F2 field_any_json
+    assert base.sure(try read_moded(blue, ModeAs.Any, "Red"), "read").kind == "b"
+    let c = at("NotAny.b.mode")
+    holds(moded("control_NotAny", c, ModeAs.Any, "Red"), moded("control_NotAny", .{ field_any_json: false, ..c.clone() }, ModeAs.Any, "Red"), "NotAny.b.mode: forbidden, though its field is not any JSON")
+    // F3 allowing_reads_any
+    assert base.sure(try read_moded(blue, ModeAs.Mode, "Red"), "read").mode == js.text("Blue")
+    let c = at("Blinkered.b.mode")
+    holds(moded("control_Blinkered", c, ModeAs.Mode, "Red"), moded("control_Blinkered", .{ allowing_reads_any: false, ..c.clone() }, ModeAs.Mode, "Red"), "where a branch allows `b.mode`, it is not read as any JSON")
+    // F4 every_leaf
+    assert base.sure(try read_leafy(json(r#"{"kind":"c","f":1}"#)), "read").f.is_some()
+    let c = at("Leafy.#1.f")
+    holds(leafy(c), leafy(.{ every_leaf: false, ..c.clone() }), "a condition branch forbids `#1.f`, but its codec reads it there")
+    // H: a default the lock records and no probe reaches fails `hold`
+    let held = maybe("hidden_on", true).held
+    let lock = "field Row.flag optional boolean\nbound Row.flag default true\nfield Gone.g optional boolean\nbound Gone.g default false\n"
+    assert fragment.xtask.wire.defaults.unheld(lock, sorted.Set.of(held)) == ["Gone.g"]
+}
+
+fn json(text: str) -> std.json.Value {
+    base.sure(try js.parse(text), "JSON")
+}
+
+/// Attempts at a false pass, each refused: a validated name inside a
+/// nested object of a branch, and inside a flattened struct, refused for
+/// want of an example, then, given one, for the stale default; a
+/// forbidding of anything but the one listed, any JSON.
+test "false passes tried are refused" {
+    for (unread, site) in [(nest("nest_unread_Nest").refused, "Inner.dock"), (named("nest_unread_Flat", all(), "name").refused, "Flat.dock")] {
+        assert unread.contains("does not read") && unread.contains("too short") && unread.contains("examples") && unread.contains(site) // {unread}
+    }
+    for stale in [nest("nest_read_Nest").refused, named("nest_read_Flat", all(), "name").refused] {
+        assert stale.contains("dock` left out is not its stated default true") // {stale}
+    }
+    // a forbidding at no listed site, though its field is any JSON and its
+    // codec refuses it there (BranchUnread's, with a name that reads), is refused
+    let unlisted = branched(all()).refused
+    assert unlisted.contains("BranchUnread.#1.f") && unlisted.contains("FORBIDDINGS") // {unlisted}
+    let unlisted = docked("forbid_said", true).refused
+    assert unlisted.contains("Wrap.#1.dock") && unlisted.contains("FORBIDDINGS") // {unlisted}
+}

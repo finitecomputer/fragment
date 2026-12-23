@@ -1,0 +1,189 @@
+/// A saved scorecard graded again.
+namespace fragment.bench_memory
+
+/// The first of `outcomes` that is `ok` and not used yet.
+priv fn unused(outcomes: [fragment.bench_memory.fixture.StateCheckOutcome], used: sorted.Set<u64>, ok: |fragment.bench_memory.fixture.StateCheckOutcome| -> bool) -> Option<u64> {
+    for i in 0..outcomes.len() {
+        if !used.contains(i) && ok(outcomes[i]) { return .Some(i) }
+    }
+    .None
+}
+
+/// Offline re-grade of a saved scorecard against a fixture's current `cases.jsonl`.
+/// Verifies input provenance (`prompt`, `chat`, `trigger`, `dispatched_text`, `pre_turn_commits`)
+/// across ALL rows (not just `scored`), validates per-trial immediate sequence prerequisites,
+/// matches current fixture `state_checks` one-to-one (accepting legacy short labels without
+/// `check_key` ONLY when `saved.cases_hash == fixture.cases_hash`), and re-applies sequence
+/// dependency gating non-destructively (preserving captured answers and `dispatched` state).
+pub fn regrade_report(saved: fragment.bench_memory.report.EvalReport, fixture: fragment.bench_memory.fixture.Fixture, judge: Option<fragment.bench_memory.grade.JudgeConfig>, force: bool) -> fragment.bench_memory.report.EvalReport needs { task.All } fails { base.Oops } {
+    let case_by_id: sorted.Map<str, fragment.bench_memory.fixture.EvalCase> = sorted.Map.of(fixture.cases.map({ c => (c.id.clone(), c.clone()) }))
+    if !force {
+        let trials_present: sorted.Set<u64> = sorted.Set.of(saved.cases.map({ r => r.trial }))
+        for trial in trials_present.list() {
+            let trial_ids: sorted.Set<str> = sorted.Set.of(saved.cases
+                .filter({ r => r.trial == trial })
+                .map({ r => r.id.clone() }))
+            validate_selected_prerequisites(fixture.cases, trial_ids)?
+        }
+    }
+    let same_cases_hash = saved.cases_hash == fixture.cases_hash
+    let new_cases: Vec<fragment.bench_memory.report.CaseRunResult> = []
+    for rec in saved.cases {
+        let updated = rec.clone()
+        let case = case_by_id.get(updated.id) ?? fail base.oops("saved report case '${updated.id}' not found in fixture '${fixture.meta.name}'")
+        if !force {
+            if updated.prompt != case.prompt {
+                fail base.oops("regrade prompt mismatch for case '${updated.id}' (saved prompt differs from current fixture); pass --force to override")
+            }
+            if updated.chat != case.chat || updated.trigger != case.trigger {
+                fail base.oops("regrade chat/trigger mismatch for case '${updated.id}' (saved chat=${updated.chat} trigger=${updated.trigger} vs fixture chat=${case.chat} trigger=${case.trigger}); pass --force to override")
+            }
+            let current_dispatched = expected_dispatched_text(case)
+            if updated.dispatched_text is .Some(saved_dispatched) {
+                if saved_dispatched != current_dispatched {
+                    fail base.oops("regrade dispatched input mismatch for case '${updated.id}' (saved dispatched text differs from current fixture); pass --force to override")
+                }
+            } else if !same_cases_hash
+                && (case.trigger == "routine" || !case.pre_turn_commits.is_empty())
+            {
+                fail base.oops("regrade refused for legacy case '${updated.id}' without dispatched_text/pre_turn_commits provenance under changed cases_hash; pass --force to override")
+            }
+            let current_pre_hash = hash_pre_turn_commits(case.pre_turn_commits)
+            if (updated.dispatched_text.is_some() || updated.pre_turn_commits_hash.is_some())
+                && updated.pre_turn_commits_hash != current_pre_hash
+            {
+                fail base.oops("regrade pre_turn_commits mismatch for case '${updated.id}' (saved pre-turn setup differs from current fixture); pass --force to override")
+            }
+        }
+        // Re-score ONLY rows that were originally `scored` (including those previously gated to
+        // `blocked` by an earlier offline regrade via `pre_block_status == Some("scored")`).
+        // Rows that were originally `timeout` or `infra_error` before being gated to `blocked`
+        // restore their original non-scored status instead of ever being scored as PASS!
+        let can_rescore = updated.status == "scored"
+            || (updated.status == "blocked" && updated.pre_block_status == .Some("scored"))
+        if updated.status == "blocked" && updated.pre_block_status.clone() is .Some(orig) && orig != "scored" {
+            updated.status = orig
+            updated.pre_block_status = .None
+            if updated.pre_block_reasons.clone() is .Some(orig_reasons) {
+                updated.grade.reasons = orig_reasons
+                updated.pre_block_reasons = .None
+            }
+        }
+        if can_rescore {
+            // Match ONLY the checks required by the CURRENT fixture one-to-one. Legacy short labels
+            // without `check_key` omit predicate parameters and are accepted ONLY when `cases_hash`
+            // is unchanged and the label is unambiguous.
+            let expected_label_counts: sorted.Map<str, u64> = sorted.Map.new()
+            for sc in case.state_checks {
+                expected_label_counts.edit(sc.label(), 0, { mut n => n += 1 })
+            }
+            let legacy_label_counts: sorted.Map<str, u64> = sorted.Map.new()
+            for o in updated.state_checks {
+                if o.check_key.is_none() {
+                    legacy_label_counts.edit(o.label.clone(), 0, { mut n => n += 1 })
+                }
+            }
+            let used_indices: sorted.Set<u64> = sorted.Set.new()
+            let active_outcomes: Vec<fragment.bench_memory.fixture.StateCheckOutcome> = []
+            let missing_keys: Vec<(str, str, str)> = []
+            for sc in case.state_checks {
+                let expected_key = sc.canonical_key()
+                let legacy_label = sc.label()
+                let exact_idx = unused(updated.state_checks, used_indices, { o =>
+                    o.check_key == .Some(expected_key.clone()) || (o.check_key.is_none() && o.label == expected_key)
+                })
+                if exact_idx is .Some(i) {
+                    let _ = used_indices.insert(i)
+                    active_outcomes.push(updated.state_checks[i].clone())
+                    continue
+                }
+                let expected_dup = (expected_label_counts.get(legacy_label) ?? 0) > 1
+                let legacy_dup = (legacy_label_counts.get(legacy_label) ?? 0) > 1
+                let legacy_idx = unused(updated.state_checks, used_indices, { o => o.check_key.is_none() && o.label == legacy_label })
+                if legacy_idx is .Some(i) {
+                    if same_cases_hash && !expected_dup && !legacy_dup {
+                        let _ = used_indices.insert(i)
+                        active_outcomes.push(updated.state_checks[i].clone())
+                    } else {
+                        missing_keys.push((
+                            expected_key,
+                            legacy_label,
+                            "ambiguous or changed-fixture legacy state-check label without canonical check_key during offline regrade",
+                        ))
+                    }
+                } else {
+                    missing_keys.push((
+                        expected_key,
+                        legacy_label,
+                        "missing recorded state-check evidence during offline regrade",
+                    ))
+                }
+            }
+            if !missing_keys.is_empty() {
+                if !force {
+                    let list: Vec<str> = missing_keys.map({ pair =>
+                        let (k, _, _) = pair
+                        k.clone()
+                    })
+                    fail base.oops("regrade refused for case '${updated.id}': missing or ambiguous recorded remote state-check evidence for [${std.text.join(list, ", ")}] (pass --force to mark missing checks failed)")
+                }
+                for (mk, lbl, detail_msg) in missing_keys {
+                    active_outcomes.push(fragment.bench_memory.fixture.StateCheckOutcome {
+                        check_key: .Some(mk.clone()),
+                        label: lbl.clone(),
+                        passed: false,
+                        detail: .Some(detail_msg.clone()),
+                    })
+                }
+            }
+            let g = fragment.bench_memory.grade.grade_case(case, updated.answer, updated.visible_reply_count, judge)?
+            apply_state_checks_to_grade(mut g, active_outcomes)
+            updated.status = "scored"
+            updated.pre_block_status = .None
+            updated.pre_block_reasons = .None
+            updated.state_checks = active_outcomes
+            updated.grade = g
+        }
+        new_cases.push(updated)
+    }
+
+    // Re-apply sequence dependency gating per trial in fixture order non-destructively (preserving
+    // `pre_block_status`, original `outcome`, captured answers, state_checks, and `dispatched` state!).
+    let trials_present: sorted.Set<u64> = sorted.Set.of(new_cases.map({ r => r.trial }))
+    let idx_by_key: sorted.Map<Key, u64> = sorted.Map.new()
+    for i in 0..new_cases.len() {
+        let _ = idx_by_key.insert(Key { id: new_cases[i].id.clone(), trial: new_cases[i].trial }, i)
+    }
+    for trial in trials_present.list() {
+        let seq_prev_passed: sorted.Map<str, bool> = sorted.Map.new()
+        for case in fixture.cases {
+            let idx = idx_by_key.get(Key { id: case.id.clone(), trial }) ?? continue
+            if case.sequence is .Some(steps_of) {
+                if case.depends_on_prev && seq_prev_passed.get(steps_of) == .Some(false) {
+                    let row = new_cases[idx].clone()
+                    if row.status != "blocked" {
+                        row.pre_block_status = .Some(row.status.clone())
+                        row.pre_block_reasons = .Some(row.grade.reasons.clone())
+                    }
+                    row.status = "blocked"
+                    row.grade = not_passed(["preceding step in sequence '$steps_of' did not pass"])
+                    new_cases[idx] = row
+                    let _ = seq_prev_passed.insert(steps_of.clone(), false)
+                } else {
+                    let _ = seq_prev_passed.insert(steps_of.clone(), new_cases[idx].status == "scored" && new_cases[idx].grade.passed)
+                }
+            }
+        }
+    }
+
+    let (overall, by_bucket, by_ticket, tool_histogram) = fragment.bench_memory.report.EvalReport.summarize(new_cases)
+    let out = saved.clone()
+    out.cases_hash = fixture.cases_hash.clone()
+    out.grader = grader_of(judge)
+    out.overall = overall
+    out.by_bucket = by_bucket
+    out.by_ticket = by_ticket
+    out.tool_histogram = tool_histogram
+    out.cases = new_cases
+    out
+}

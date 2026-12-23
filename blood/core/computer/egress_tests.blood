@@ -1,0 +1,8 @@
+namespace fragment.core.computer.egress
+
+test "a catalog fits up to what the platform a full vault and a running gain leave" {
+    assert CATALOG_HOSTS_MAX == 43
+    assert (try catalog_fits(CATALOG_HOSTS_MAX)).is_ok()
+    let refused = base.refusal((try catalog_fits(CATALOG_HOSTS_MAX + 1)))
+    assert refused.says.contains("they catch 44 hosts") && refused.says.contains("room for at most 43") // {refused}
+}

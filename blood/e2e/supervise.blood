@@ -1,0 +1,263 @@
+/// A run in two processes of this one program: the run itself, and this
+/// one, which starts it, passes signals on to it and waits for its end.
+///
+/// Rust caught a lane's panic (lanes/mod.rs, `run_one`): one FAIL, and the
+/// lanes after it ran. A trap here ends the whole program, with it the
+/// fakes the node calls and whatever would have stopped the node. So the
+/// run notes in a journal each section it is asked for and each check it
+/// makes, as it makes it. When it dies this process stops what it left,
+/// prints the one FAIL, and starts the run again: the journal's sections are
+/// settled there, its counts carried on, and the lanes after them run on a
+/// fresh node. A run that cannot go on ends in the counts so far, the names
+/// of the sections that never ran, and a failure; no death passes.
+///
+/// A child for each lane was not the way: lanes share one node, the fakes in
+/// this program's memory and what an earlier one deployed (`Suite.cron`).
+namespace fragment.e2e.supervise
+
+/// The journal's path, in the environment of the run itself.
+priv const JOURNAL: str = "FRAGMENT_E2E_JOURNAL"
+
+/// The status of a program a trap ended (its words are on its stderr).
+priv const TRAPPED: i32 = 101
+
+/// How long what a dead run left may take to be gone, killed.
+priv const REAP: u64 = 10_000_000_000
+
+/// What a run had on this machine, for whoever ends it in its place.
+pub struct Left {
+    pub scratch: str,
+    /// Its node's project ("": a hosted run has none), and whether celld's.
+    pub project: str,
+    pub celld: bool,
+    /// Its directory in RAM ("": none).
+    pub ram: str,
+    /// The last line's word for its skips (`finish`).
+    pub skips: str,
+}
+
+/// What a run has noted.
+pub struct Journal {
+    pub asked: Vec<str>,
+    /// The section that was running.
+    pub running: Option<str>,
+    pub passed: u64,
+    pub failed: Vec<str>,
+    pub skipped: Vec<str>,
+    pub left: Vec<Left>,
+    /// Its end had begun (`finish`), and was done.
+    pub ending: bool,
+    pub finished: bool,
+}
+
+/// This run's journal (none: it is not supervised, as a unit test's is not).
+pub fn journal() -> Option<str> needs { e2e.All } {
+    os.env(JOURNAL)
+}
+
+/// Adds a line, at once: a run may end after any of them. One that cannot
+/// be written ends the run, which is then no run anyone can count.
+pub fn note(to: Option<str>, words: [str]) needs { e2e.All } {
+    let .Some(path) = to else { return }
+    let line = "${std.json.encode(words.to_vec())}\n"
+    if (try added(path, line)) is .Err(e) {
+        base.broken<()>("the run's journal, $path: $e")
+    }
+}
+
+priv fn added(path: str, line: str) needs { e2e.All } fails { os.Error } {
+    let how = files.how()
+    how.append = true
+    let f = how.open(path)?
+    let wrote = try f.write_all(std.bytes.of_str(line))
+    f.close()
+    wrote?
+}
+
+pub fn read(path: str) -> Journal needs { e2e.All } fails { base.Oops } {
+    let text = files.read_to_string(path) catch { e => fail base.within(e, "the run's journal, $path") }
+    let j = Journal { asked: [], running: .None, passed: 0, failed: [], skipped: [], left: [], ending: false, finished: false }
+    for line in std.text.lines(text) {
+        // a last line cut short is a run that died writing it
+        let .Ok(said) = try js.parse(line) else { continue }
+        let words = seq.filter_map(js.array(said) ?? [], { w => w.as_str().map({ move s => s.clone() }) })
+        if words.is_empty() { continue }
+        let what = if words.len() > 1 { words[1].clone() } else { "" }
+        match words[0] {
+            "asked" => j.asked.push(what),
+            "section" => j.running = .Some(what),
+            "done" => j.running = .None,
+            "ok" => j.passed += 1,
+            "fail" => j.failed.push(what),
+            "skip" => j.skipped.push(what),
+            "left" if words.len() == 6 => j.left.push(Left { scratch: what, project: words[2].clone(), celld: words[3] == "celld", ram: words[4].clone(), skips: words[5].clone() }),
+            "ending" => j.ending = true,
+            "finished" => j.finished = true,
+            other => fail base.oops("the run's journal, $path, says ${base.quoted(other)}"),
+        }
+    }
+    j
+}
+
+/// `run`, in a process of its own: here when this process is that one, else
+/// the same program with the same `args`. `again`: a run that died in a
+/// section goes on after it (a hosted run does not: its people and the paid
+/// calls lent them were the dead run's). `missing` names the sections it had
+/// still to run, by those asked for.
+pub fn supervised(args: [str], again: bool, missing: |[str]| -> Vec<str>, run: || -> Result<(), base.Oops>) needs { e2e.All } fails { base.Oops } {
+    if journal() is .Some(path) {
+        // its parent killed outright: it ends as a signal would end it
+        // (a Mac has no such call, and there it goes on)
+        let _ = try system.end_with_parent(child.TERM)
+        run()?
+        note(.Some(path.clone()), ["finished"])
+        return
+    }
+    let path = paths.join(os.temp_dir(), "fragment-e2e-${fragment.devstack.random_hex(8)}.journal")
+    files.write_text(path, "") catch { e => fail base.within(e, "the run's journal, $path") }
+    let ended = try watched(args, path, again, missing)
+    let _ = try files.remove_file(path)
+    let code = ended?
+    if code != 0 {
+        os.exit<()>(code)
+    }
+}
+
+/// The run's process, and the next while each gets further than the last.
+/// Answers what this program ends with.
+priv fn watched(args: [str], path: str, again: bool, missing: |[str]| -> Vec<str>) -> u8 needs { e2e.All } fails { base.Oops } {
+    // what a dead run leaves is then this process' to stop, not init's
+    let adopts = (try system.adopt_orphans()).is_ok()
+    let heard = seq.keep([child.INT, child.TERM, child.HUP], { sig => !child.ignored(sig) })
+    let ear = child.signals(heard) catch { e => fail base.oops("$e") }
+    defer ear.free()
+    let settled = 0u64
+    // bounded: each round settles a section more, or is the last
+    loop {
+        let status = one(args, path, ear)?
+        let j = read(path)?
+        match status {
+            .Exited { code: 0 } if j.finished => return 0,
+            // it said why, or printed its FAILs; or a signal ended it, which it cleaned up after
+            .Exited { code } if code == 1 || code == 128 + child.INT || code == 128 + child.TERM || code == 128 + child.HUP => return code.to_u8(),
+            _ => {}
+        }
+        clean(j, adopts)
+        let label = match j.running {
+            .Some(section) => "$section stopped early",
+            .None if j.ending => "the run's end",
+            .None => match seq.last(j.asked) {
+                .Some(section) => "the run after $section",
+                .None => "the run's start",
+            },
+        }
+        os.line("FAIL  $label: ${words(status)}")
+        note(.Some(path.clone()), ["fail", label.clone()])
+        note(.Some(path.clone()), ["done"])
+        j.failed.push(label)
+        if again && adopts && !j.ending && j.asked.len() > settled {
+            settled = j.asked.len()
+            os.line("      (the run goes on after it, on a fresh node; the dead one's logs: ${(seq.last(j.left).map({ move l => l.scratch.clone() })) ?? ""})")
+            continue
+        }
+        let never = missing(j.asked)
+        os.line(if never.is_empty() { "\nthe run ended there: every section had been asked for" } else { "\nthe run ended there: ${never.len()} sections never ran: ${std.text.join(never, ", ")}" })
+        let skips = seq.last(j.left).map({ move l => l.skips.clone() }) ?? "skipped"
+        fragment.e2e.tally(j.passed, j.failed, j.skipped.len(), skips, seq.map(j.left, { l => l.scratch.clone() }), true)
+        return 1
+    }
+}
+
+/// How it died. A trap's own words are the lines above: its stderr is ours.
+priv fn words(status: proc.Status) -> str {
+    match status {
+        .Exited { code: 0 } => "the program ended before the run did",
+        .Exited { code } if code == TRAPPED => "it panicked: a trap, its place in the lines above",
+        _ => "the program died ($status)",
+    }
+}
+
+/// One process of the run, to its end; each signal this one gets is its own.
+/// It is in a group of its own, so a terminal's Ctrl-C reaches it once.
+priv fn one(args: [str], path: str, ear: child.Signals) -> proc.Status needs { e2e.All } fails { base.Oops } {
+    let exe = system.current_exe() catch { e => fail base.oops("this program's own file: $e") }
+    let kid = proc.Command.new(exe).args(args).env(JOURNAL, path).process_group(0).spawn() catch { e => fail base.within(e, "start $exe") }
+    loop {
+        let until = clock.now() + os.ms(50)
+        let came = task.select({ mut w => match ear.poll(mut w) {
+            .Some(sig) => .Some(sig),
+            .None => if w.at(until) { .Some(0i32) } else { .None },
+        } })
+        if came is .Some(sig) && sig != 0 {
+            proc.signal(kid.id(), sig)
+        }
+        if reaped(.Some(kid.id()))? is .Some(status) {
+            return status
+        }
+    }
+}
+
+/// Waits for every child that has ended, adopted ones among them, and
+/// answers how `which` did, if it was one.
+priv fn reaped(which: Option<u32>) -> Option<proc.Status> needs { e2e.All } fails { base.Oops } {
+    let its: Option<proc.Status> = .None
+    loop {
+        let .Some((pid, status)) = (proc.next_ended() catch { e => fail base.oops("wait for the run: $e") }) else { return its }
+        if which == .Some(pid) {
+            its = .Some(status)
+        }
+    }
+}
+
+/// Stops what a dead run left: its processes, this one's children since;
+/// then its containers, images and state in RAM, OpenBao's logs kept.
+priv fn clean(j: Journal, adopts: bool) needs { e2e.All } {
+    if adopts {
+        match (try fragment.devstack.tree.kill(os.pid())) {
+            .Ok(n) => os.line("      (the run's program ended; it left $n processes, now killed)"),
+            .Err(e) => os.line("      could not kill every process the run left: $e"),
+        }
+        let until = clock.now() + REAP
+        while clock.now() < until && (try reaped(.None)).is_ok() && below() {
+            e2e.sleep(os.ms(20))
+        }
+    } else {
+        os.line("      (the run's program ended; what it had started may still run: this system hands it to init)")
+    }
+    let .Some(left) = seq.last(j.left) else { return }
+    if !left.project.is_empty() {
+        match (try leftovers(left)) {
+            .Ok((containers, images)) => os.line("      (removed $containers containers and $images images of it)"),
+            .Err(e) => os.line("      could not remove its containers or images: $e"),
+        }
+    }
+    if !left.ram.is_empty() && files.is_dir(left.ram) {
+        fragment.e2e.keep_openbao_logs(left.ram, left.scratch)
+        if (try files.remove_dir_all(left.ram)) is .Err(e) {
+            os.line("      could not remove its state from RAM (the next run removes it): $e")
+        }
+    }
+}
+
+/// Whether this process still has a child.
+priv fn below() -> bool needs { e2e.All } {
+    let me = "${os.pid()}"
+    match (try proc.Command.new("ps").args(["-A", "-o", "ppid=", "-o", "comm="]).output()) {
+        .Ok(out) => std.text.lines(std.text.from_utf8_lossy(out.stdout)).any({ l => let w = base.words(l); w.len() >= 2 && w[0] == me && w[1] != "ps" }),
+        .Err(_) => false,
+    }
+}
+
+priv fn leftovers(left: Left) -> (u64, u64) needs { e2e.All } fails { base.Oops } {
+    let engine: Option<fragment.devstack.celld.Engine> = if left.celld { .Some(fragment.devstack.celld.CelldTools.locate()?.engine) } else { .None }
+    let stack = fragment.devstack.Stack.new()
+    let ended = scope {
+        let work = fork { stack.run() }
+        let ended = try fragment.e2e.remove_leftovers(stack, left.project, engine)
+        stack.close()
+        std.tasks.Task.join_ok(move work)
+        ended
+    }
+    stack.free()
+    ended?
+}

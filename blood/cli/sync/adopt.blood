@@ -1,0 +1,57 @@
+/// The bootstrap: the journal adopts what both sides already agree on.
+namespace fragment.cli.sync.adopt
+
+/// Brings the journal up to what both sides already agree on, before any
+/// plan is made from it:
+/// - a journal-absent file present on both sides with the same content is
+///   adopted (the stateless bootstrap, and a new file whose commit landed
+///   though its answer was lost). Equal size used to be "provisionally
+///   same" — but equal size is not identity, and a same-size
+///   different-content file silently never pushed (found live). So each
+///   equal-size unknown is fetched and hashed; mismatches stay
+///   journal-absent and the push plan treats them as local-wins.
+/// - a row for a path gone from both sides is dropped (a deletion that
+///   landed, whoever made it); no plan reads it, and it would count toward
+///   the mass-deletion guard's known files forever.
+pub fn adopt_identical(
+    storage: fragment.cli.codestorage.CodeStorage,
+    local: sorted.Map<fragment.proto.RepoPath, fragment.cli.sync.scan.LocalFile>,
+    listing: fragment.cli.sync.listing.Listing,
+    mut state: fragment.cli.sync.journal.SyncState,
+) needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    let unknown: Vec<(fragment.proto.RepoPath, str, fragment.cli.sync.scan.LocalFile)> = []
+    for (p, rf) in listing.files.entries() {
+        if state.files.contains(p) {
+            continue
+        }
+        if local.get(p) is .Some(lf) && (lf.size == rf.size || fragment.cli.blobs.could_point(rf.size, lf.size)) {
+            unknown.push((p.clone(), rf.last_commit_sha.clone(), lf))
+        }
+    }
+    // read as the pull reads, READS_AT_ONCE at a time: a folder a pull
+    // left part-way is all of these on its next pass. Each is compared
+    // where it is read, so a body is let go before the next read: what
+    // these hold at once is READS_AT_ONCE files, not the folder's
+    let rev = listing.rev()
+    let same = fragment.cli.sync.at_once.at_once(unknown, fragment.cli.sync.at_once.READS_AT_ONCE, { one => try reads_as(storage, rev, one) })
+    for (one, got) in seq.zip(unknown, same) {
+        match got {
+            .Some(.Ok(true)) => {
+                let (p, commit, lf) = one
+                let _ = state.files.insert(
+                    p.clone(),
+                    fragment.cli.sync.journal.FileState { sha256: lf.sha256.clone(), size: lf.size, mtime_ns: lf.mtime_ns, commit: commit.clone() },
+                )
+            }
+            .Some(.Ok(false)) | .None => {}
+            .Some(.Err(e)) => fail fragment.cli.sync.SyncError.Cs(e.clone()),
+        }
+    }
+    state.files.retain({ p, _ => local.contains(p) || listing.files.contains(p) })
+}
+
+/// Whether the fragment's file at `rev` is the bytes the folder has.
+priv fn reads_as(storage: fragment.cli.codestorage.CodeStorage, rev: str, one: (fragment.proto.RepoPath, str, fragment.cli.sync.scan.LocalFile)) -> bool needs { fcli.All } fails { fragment.cli.codestorage.CsError } {
+    let (p, _, lf) = one
+    fragment.cli.blobs.content_sha(storage.read_file(p.as_str(), rev)?) == lf.sha256
+}

@@ -1,0 +1,58 @@
+namespace fragment.core.stripe
+
+priv fn sign_case(a: Vec<str>) -> str {
+    let body = fragment.core.cmp.bytes(a[2])
+    let checked = match (try verify(.Some(a[3].clone()), body, a[0], fragment.core.cmp.int(a[4]))) { .Ok(t) => "O $t", .Err(e) => "E ${e.message()}" }
+    "${sign(a[0], fragment.core.cmp.int(a[1]), body)}\n$checked"
+}
+
+priv fn form_case(a: Vec<str>) -> str {
+    let f = Form.new()
+    for p in js.items(fragment.core.cmp.json(a[0])) {
+        f = f.push(js.nth(p, 0).as_str() ?? "", js.nth(p, 1).as_str() ?? "")
+    }
+    f.encode()
+}
+
+priv fn status_word(x: fragment.core.org.Status) -> str {
+    match x {
+        .Trialing => "Trialing",
+        .Active => "Active",
+        .PastDue => "PastDue",
+        .Canceled => "Canceled",
+        .Unpaid => "Unpaid",
+        .Incomplete => "Incomplete",
+        .IncompleteExpired => "IncompleteExpired",
+        .Paused => "Paused",
+    }
+}
+
+priv fn encoded(f: Option<Form>) -> str {
+    match f { .None => "null", .Some(f) => js.text(f.encode()).encode() }
+}
+
+priv fn sub_case(a: Vec<str>) -> str {
+    let x = js.read<Subscription>(fragment.core.cmp.json(a[0])) catch { e => return "D ${js.says(e)}" }
+    let n = x.snapshot() catch { e => return "E ${e.says}" }
+    let want = fragment.core.cmp.count(a[1])
+    let cancel_at = if a[2] == "-" { Option<i64>.None } else { Option<i64>.Some(fragment.core.cmp.int(a[2])) }
+    let q = if want == 0 { "null" } else { encoded(quantity_form(n, want)) }
+    let p = match push(n, want) { .Nothing => "nothing", .Cancel => "cancel", .Quantity(f) => f.encode() }
+    let t = match (try trial_end_form(n, cancel_at, fragment.core.cmp.int(a[3]), fragment.core.cmp.int(a[4]))) { .Ok(f) => "O ${encoded(f)}", .Err(e) => "E ${e.message()}" }
+    "O ${n.id} ${n.customer} ${status_word(n.status)} ${n.item} ${n.seats} ${fragment.core.cmp.s(n.period_end)} ${fragment.core.cmp.s(n.trial_end)} ${n.cancel_at_period_end} $q $p\n$t"
+}
+
+priv fn event_case(a: Vec<str>) -> str {
+    match (try js.decode<Event>(a[0])) { .Err(e) => "D ${js.says(e)}", .Ok(e) => "${e.id} ${e.kind} ${e.created} ${e.data.object}" }
+}
+
+priv fn item_case(a: Vec<str>) -> str {
+    match (try js.read<InvoiceItem>(fragment.core.cmp.json(a[0]))) { .Err(e) => "D ${js.says(e)}", .Ok(i) => "${i.id} ${fragment.core.cmp.s(i.subscription())}" }
+}
+
+test "cmp sign" { provide { os.Host } { assert fragment.core.cmp.differ("sign", { a => sign_case(a) })? == "" } }
+test "cmp form" { provide { os.Host } { assert fragment.core.cmp.differ("form", { a => form_case(a) })? == "" } }
+test "cmp offer" { provide { os.Host } { assert fragment.core.cmp.differ("offer", { _ => fragment.core.cmp.s(offer()) })? == "" } }
+test "cmp sub" { provide { os.Host } { assert fragment.core.cmp.differ("sub", { a => sub_case(a) })? == "" } }
+test "cmp event" { provide { os.Host } { assert fragment.core.cmp.differ("event", { a => event_case(a) })? == "" } }
+test "cmp item" { provide { os.Host } { assert fragment.core.cmp.differ("item", { a => item_case(a) })? == "" } }

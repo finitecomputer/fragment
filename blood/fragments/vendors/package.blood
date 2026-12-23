@@ -1,0 +1,13 @@
+/// The connectors' vendors for a proof: the fakes of Slack and Telegram
+/// (`blood/fakes`, of `crates/fakes`), run as a program beside the lab.
+Package {
+    name: "vendors",
+    entry: "vendors.main",
+    deps: [
+        Dep { name: "fragment.base", source: .Path { path: "../../base" } },
+        Dep { name: "fragment.os", source: .Path { path: "../../os" }, allow_ffi: true },
+        Dep { name: "fragment.native", source: .Path { path: "../../native" }, allow_ffi: true },
+        Dep { name: "fragment.fakes", source: .Path { path: "../../fakes" }, allow_ffi: true },
+    ],
+    ffi: Ffi {},
+}

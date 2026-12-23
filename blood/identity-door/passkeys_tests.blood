@@ -1,0 +1,426 @@
+/// The door's passkeys, from their emails and invites to each ceremony's
+/// flow (its ceremonies: passkeys/ceremonies_tests).
+namespace fragment.identity_door.passkeys
+
+/// A new email's invite: its token.
+priv fn made(move answer: Result<Invited, PasskeyError>, what: str) -> str {
+    match move answer {
+        .Ok(.New(t)) => t,
+        _ => base.broken(what),
+    }
+}
+
+/// What an owner's act gave: the home's people, the one removed, the one
+/// brought back.
+priv fn people(move done: Done) -> Vec<Listed> {
+    match move done { .People(listed) => listed, _ => base.broken("the home's people") }
+}
+priv fn taken_away(move done: Done) -> fragment.identity_door.person.Person {
+    match move done { .Removed(person) => person, _ => base.broken("removed") }
+}
+priv fn back_again(move done: Done) -> fragment.identity_door.person.Person {
+    match move done { .Back(person) => person, _ => base.broken("brought back") }
+}
+
+/// Whether an ask for an invite is refused as no ask of the inviter's.
+priv fn not_asked(p: Passkeys, authorization: Option<str>, url: str, body: [u8], now: i64) -> bool needs { task.All } {
+    (try p.asked_invite(authorization, url, body, now)) is .Err(.NotAsked(_))
+}
+
+/// The removal of `email`'s account, by the id a list gave it.
+priv fn seen(listed: [Listed], email: str) -> Act {
+    let at = base.must(listed.to_vec().find_index({ l => l.email == email }), "someone listed")
+    Act.Remove { account: listed[at].id }
+}
+
+// Goal: emails are mailboxes, trimmed and lower-cased, each one an
+// HTML `type=email` field takes, so every form of the door's can be
+// sent with it; anything else is refused.
+test "emails are mailboxes" {
+    provide { task.Host } {
+        assert email_ok(" Ada@Example.COM ") == .Some("ada@example.com")
+        for good in ["a.b+c@example.co.uk", "o'neil@example.com", "x_y@sub-1.example.com", "1@2.io"] {
+            assert email_ok(good) == .Some(good.clone())
+        }
+        let long_label = "a@${std.text.repeat("b", 64)}.com"
+        let too_long = "${std.text.repeat("a", 250)}@example.com"
+        for bad in ["", "ada", "ada@", "@example.com", "ada@localhost", "ada@example.", "a b@example.com", "a@b@example.com", "\"a,b\"@example.com", "a(b)@example.com", "a,b@example.com", "a@-example.com", "a@example-.com", "a@exa_mple.com", "a@[127.0.0.1]", "a@example..com", "a@.example.com", "a\\b@example.com", long_label, too_long] {
+            assert email_ok(bad) == .None
+        }
+    }
+}
+
+// Goal: an invite opens once for its email, within its life; an
+// invite's link is never kept (only its hash); an email with an account
+// gets none. Replay: a second invite for the same email replaces the
+// first. Restart: a door opened again on the state reads it.
+test "invites are one email one life" {
+    provide { task.Host } {
+        let (p, d) = door("invites")
+        let t = p.invite("bo@example.com", 3600, 1_000)?
+        assert p.invite_email(t, 1_000)? == "bo@example.com"
+        assert (try p.invite_email(t, 1_000 + 3600)).is_err() // expired at its end
+        assert (try p.invite_email(std.text.repeat("0", 64), 1_000)).is_err()
+        let state = files.read_to_string(paths.join(d, "accounts.json"))?
+        assert !state.contains(t) && state.contains(sha256_hex(t)) // the token's hash alone is kept
+        let t2 = p.invite("BO@example.com", 3600, 1_001)?
+        assert (try p.invite_email(t, 1_001)).is_err() // the newer invite replaces the older
+        let again = restarted(p)
+        assert again.invite_email(t2, 1_002)? == "bo@example.com"
+        assert (try p.invite("x@example.com", 30, 1_000)).is_err() && (try p.invite("x@example.com", INVITE_TTL_MAX_S + 1, 1_000)).is_err()
+        p.store.change({ mut st =>
+            st.accounts.push(bare_account("cy@example.com"))
+        })?
+        assert (try p.invite("cy@example.com", 3600, 1_000)) is .Err(.Refused(_)) // no invite into an existing account
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: the inviter's ask makes a new email's invite, good for an hour,
+// and gets an email with an account "sign in", nothing made; no ask
+// that is not the inviter's, fresh and first makes anything. Replay:
+// the same ask twice is answered once. Restart: a door opened again on
+// the same state, its inviter the same, refuses that ask too.
+test "the home is its first accounts" {
+    provide { task.Host } {
+        let (p, d) = door("owner")
+        let now = unix_now() + 1
+        // invites made before the home has its owner: the inviter's and the operator's
+        let (h, body) = ask(inviter(), "own@example.com", now)
+        let first = made((try p.asked_invite(.Some(h.clone()), ASK_URL, body, now)), "the owner's invite")
+        let (h, body) = ask(inviter(), "late@example.com", now)
+        let late = made((try p.asked_invite(.Some(h.clone()), ASK_URL, body, now)), "an invite asked for")
+        let operators = p.invite("op@example.com", 3600, now)?
+        let owner = Device.new()
+        joined(p, owner, first, "own@example.com", now)?
+        for (t, what) in [(late, "the inviter's"), (operators, "the operator's")] {
+            assert (try p.enroll_begin(t, now)).is_err() // {what} invite made before the home had its owner is withdrawn
+        }
+        assert p.store.read()?.invites.is_empty()
+
+        // the owner invites, each approved by its own passkey
+        let bo = owner_invite(p, owner, "own@example.com", "Bo@Example.com", now)?
+        assert p.invite_email(bo, now)? == "bo@example.com"
+        assert (try p.invite_email(bo, now + INVITE_TTL_S)).is_err() // good for its time, no more
+        let bos = Device.new()
+        joined(p, bos, bo, "bo@example.com", now)?
+        assert p.store.read()?.accounts.len() == 2 // the second account: the owner's invite, nothing withdrawn by it
+        assert (try owner_invite(p, owner, "own@example.com", "bo@example.com", now)).is_err() // no invite into an account
+
+        // no one else invites: another account, by its own passkey or the owner's email
+        let (flow, options) = p.owner_begin("bo@example.com", Act.Invite { invitee: "cy@example.com" }, now)?
+        let refused = base.refusal((try p.owner_finish(flow, bos.get(options), now)))
+        assert "$refused" == NOT_OWNER // an account not the owner's, refused once its passkey answered
+        assert (try owner_invite(p, bos, "own@example.com", "cy@example.com", now)).is_err() // the owner's email, another's passkey
+        assert (try owner_invite(p, owner, "nobody@example.com", "cy@example.com", now)).is_err() // no account
+        assert !p.store.read()?.invites.any({ i => i.email == "cy@example.com" }) // none of those made one
+
+        // an approval answers once, and only for an invite
+        let (flow, options) = p.owner_begin("own@example.com", Act.Invite { invitee: "cy@example.com" }, now)?
+        let answer = owner.get(options)
+        p.owner_finish(flow, answer, now)?
+        assert (try p.owner_finish(flow, answer, now)).is_err() // a replay
+        let (other, options) = p.replace_begin("own@example.com", now)?
+        assert (try p.owner_finish(other, owner.get(options), now)) is .Err(.Refused(_)) // another flow's approval
+        assert (try p.owner_begin("own@example.com", Act.Invite { invitee: "not an email" }, now)).is_err()
+
+        // a restart: the owner is the state's
+        let again = restarted(p)
+        assert (try owner_invite(again, owner, "own@example.com", "dee@example.com", now)).is_ok()
+        assert (try owner_invite(again, bos, "bo@example.com", "eve@example.com", now)).is_err()
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: the owner, and no one else, sees the home's people and
+// removes anyone but themselves; someone removed signs in no more, and
+// comes back only as themselves. Valid: a removal ends the account's
+// passkeys, a sign-in of theirs under way, and a code issued to them
+// before; the owner's invite brings back the same account, which its
+// person signs in to with their own passkey or backup words. Invalid:
+// a non-owner's acts; the owner's own removal; no invite (the owner's
+// link, the operator's) makes a new account under a removed email, so
+// neither the owner nor anyone else gets in as them. Replay: an older
+// list's Remove takes the same person, never another. Restart: those
+// removed are kept.
+test "the owner removes anyone but themselves" {
+    provide { task.Host } {
+        let (p, d) = door("removes")
+        let now = unix_now() + 1
+        let (owner, bo, cy) = (Device.new(), Device.new(), Device.new())
+        enroll(p, owner, "own@example.com", now)?
+        for (device, email) in [(bo.clone(), "bo@example.com"), (cy.clone(), "cy@example.com")] {
+            let t = owner_invite(p, owner, "own@example.com", email, now)?
+            joined(p, device, t, email, now)?
+        }
+        // the owner sees the home's people, themselves first; no one else does
+        let listed = people(act_of(p, owner, "own@example.com", Act.People, now)?)
+        assert seq.map(listed, { l => "${l.email} ${l.owner}" }) == ["own@example.com true", "bo@example.com false", "cy@example.com false"]
+        assert "${base.refusal((try act_of(p, bo, "bo@example.com", Act.People, now)))}" == NOT_OWNER
+
+        // someone else removes no one, and the owner is never removed
+        assert "${base.refusal((try act_of(p, bo, "bo@example.com", seen(listed, "cy@example.com"), now)))}" == NOT_OWNER
+        assert (try act_of(p, owner, "own@example.com", seen(listed, "own@example.com"), now)) is .Err(.Refused(_)) // the owner's own account
+        let nobody = Act.Remove { account: fragment.identity_door.Uuid.new_v4() }
+        assert (try act_of(p, owner, "own@example.com", nobody, now)) is .Err(.Refused(_)) // no one here
+        assert p.store.read()?.accounts.len() == 3 // none of those removed anyone
+
+        // the owner removes bo: their passkeys sign in no more; a flow of
+        // theirs begun before answers nothing, and a code issued to them
+        // before is no longer theirs to exchange (`holds`)
+        let signed = sign_in(p, bo, "bo@example.com", now)?
+        assert p.holds(signed)?
+        let (theirs, options) = p.signin_begin(begun(), "bo@example.com", now)?
+        let gone = taken_away(act_of(p, owner, "own@example.com", seen(listed, "bo@example.com"), now)?)
+        assert gone == signed // the person their sign-ins named
+        assert !p.holds(signed)? // their code, issued before, signs no one in
+        assert (try p.signin_finish(theirs, bo.get(options), now)).is_err() // a sign-in begun before
+        assert (try sign_in(p, bo, "bo@example.com", now)).is_err() // they sign in no more
+        assert (try recover(p, Device.new(), "bo@example.com", words_for("bo@example.com"), now)).is_err() // nor by their backup words
+        let after = people(act_of(p, owner, "own@example.com", Act.People, now)?)
+        assert seq.map(after, { l => l.email.clone() }) == ["own@example.com", "cy@example.com"] // the others as they were, the owner first
+        assert (try sign_in(p, cy, "cy@example.com", now)).is_ok() && (try sign_in(p, owner, "own@example.com", now)).is_ok()
+
+        // no invite makes a new account under their email: not the
+        // operator's, and the owner's brings back theirs, no link given
+        assert "${base.refusal((try p.invite("bo@example.com", 3600, now)))}" == REMOVED // the operator's
+        let back = back_again(act_of(p, owner, "own@example.com", Act.Invite { invitee: "BO@example.com" }, now + 1)?)
+        assert back == signed // the same person, not a second under their email
+        assert p.store.read()?.left.is_empty() && p.store.read()?.invites.is_empty() // back, and no invite made
+        // so only they get in as them: by their own passkey, or their own
+        // words; not by the owner's passkey, nor others' words
+        let (flow, options) = p.signin_begin(begun(), "bo@example.com", now + 1)?
+        assert (try p.signin_finish(flow, owner.get(options), now + 1)).is_err() // the owner's passkey is not theirs
+        assert (try recover(p, Device.new(), "bo@example.com", words_for("own@example.com"), now + 1)).is_err() // nor the owner's words
+        assert sign_in(p, bo, "bo@example.com", now + 1)? == signed // their own passkey: the same person
+        let phone = Device.new()
+        recover(p, phone, "bo@example.com", words_for("bo@example.com"), now + 1)?
+        assert sign_in(p, phone, "bo@example.com", now + 1)? == signed // their own words: the same person
+        // an older list's Remove takes the same person again, never another
+        let again = taken_away(act_of(p, owner, "own@example.com", seen(listed, "bo@example.com"), now + 1)?)
+        assert again == signed
+
+        // those removed are kept across a restart, and come back after one
+        let again = restarted(p)
+        let st = again.store.read()?
+        assert seq.map(st.accounts, { a => a.email.clone() }) == ["own@example.com", "cy@example.com"]
+        assert seq.map(st.left, { a => a.email.clone() }) == ["bo@example.com"] // kept across a restart
+        assert (try act_of(again, owner, "own@example.com", Act.Invite { invitee: "bo@example.com" }, now + 2)) is .Ok(.Back(_))
+        assert sign_in(again, phone, "bo@example.com", now + 2)? == signed
+        files.remove_dir_all(d)?
+    }
+}
+
+test "asked invites are the inviters alone" {
+    provide { task.Host } {
+        let (p, d) = door("asked")
+        let now = unix_now() + 1
+        let (h, body) = ask(inviter(), "Fay@Example.com", now)
+        let t = made((try p.asked_invite(.Some(h.clone()), ASK_URL, body, now)), "a new email's invite")
+        assert p.invite_email(t, now)? == "fay@example.com"
+        assert (try p.invite_email(t, now + INVITE_ASKED_TTL_S)).is_err() // an hour, no more
+        assert (try p.asked_invite(.Some(h.clone()), ASK_URL, body, now)) is .Err(.NotAsked(_)) // a replay
+        let nonced = std.bytes.of_str("{\"email\":\"fay@example.com\",\"nonce\":\"0a1b2c\"}")
+        let h = inviter().header("POST", ASK_URL, nonced, now)
+        assert (try p.asked_invite(.Some(h.clone()), ASK_URL, nonced, now)) is .Ok(.New(_)) // the same second, another nonce: another ask
+        let long = "{\"email\":\"fay@example.com\",\"nonce\":\"${std.text.repeat("a", NONCE_CHARS_MAX + 1)}\"}"
+        let h = inviter().header("POST", ASK_URL, std.bytes.of_str(long), now)
+        assert (try p.asked_invite(.Some(h.clone()), ASK_URL, std.bytes.of_str(long), now)) is .Err(.Refused(_)) // a nonce too long
+
+        // a restart: the asks answered are the state's, not the process's
+        let (h, body) = ask(inviter(), "kai@example.com", now)
+        assert (try p.asked_invite(.Some(h.clone()), ASK_URL, body, now)) is .Ok(.New(_))
+        let again = restarted(p)
+        assert (try again.asked_invite(.Some(h.clone()), ASK_URL, body, now + 5)) is .Err(.NotAsked(_)) // a replay after a restart
+
+        // the home has its owner (its first account): the owner alone invites
+        for email in ["gil@example.com", "lee@example.com"] {
+            p.store.change({ mut st =>
+                st.accounts.push(bare_account(email))
+            })?
+        }
+        let (h, body) = ask(inviter(), "gil@example.com", now)
+        assert p.asked_invite(.Some(h.clone()), ASK_URL, body, now)? == Invited.HasAccount // the owner's own email: sign in
+        let (h, body) = ask(inviter(), "lee@example.com", now)
+        let theirs = base.refusal((try p.asked_invite(.Some(h.clone()), ASK_URL, body, now)))
+        let (h, body) = ask(inviter(), "mo@example.com", now)
+        let new = base.refusal((try p.asked_invite(.Some(h.clone()), ASK_URL, body, now)))
+        assert new is .Refused(_) // a new email is the owner's to invite
+        assert "$theirs" == "$new" // another's account and no account: one answer
+        let st = p.store.read()?
+        assert !st.invites.any({ i => seq.has(["gil@example.com", "mo@example.com"], i.email) }) // no invite into an account, and none past the owner
+
+        let (h, body) = ask(stranger(), "hal@example.com", now)
+        assert not_asked(p, .Some(h.clone()), ASK_URL, body, now) // another key
+        let (h, body) = ask(inviter(), "hal@example.com", now - ASK_WINDOW_S - 1)
+        assert not_asked(p, .Some(h.clone()), ASK_URL, body, now) // stale
+        let (h, body) = ask(inviter(), "hal@example.com", now)
+        assert not_asked(p, .Some(h.clone()), "https://home.example.com/__door/passkeys/other", body, now) // another URL
+        assert not_asked(p, .Some(h.clone()), ASK_URL, std.bytes.of_str("{\"email\":\"ivy@example.com\"}"), now) // another body
+        assert not_asked(p, .None, ASK_URL, body, now) // unsigned
+        let bad = std.bytes.of_str("{\"email\":\"hal@example.com\",\"more\":1}")
+        let h2 = inviter().header("POST", ASK_URL, bad, now)
+        assert (try p.asked_invite(.Some(h2), ASK_URL, bad, now)) is .Err(.Refused(_)) // an ask is its email alone
+        assert !p.store.read()?.invites.any({ i => i.email.starts_with("hal") || i.email.starts_with("ivy") }) // none of those made one
+
+        let no_inviter = p.config.clone()
+        no_inviter.inviter = .None
+        let q = Passkeys.new(no_inviter, std.bytes.of_str(SECRET))?
+        let (h, body) = ask(inviter(), "jo@example.com", unix_now() + 1)
+        assert (try q.asked_invite(.Some(h.clone()), ASK_URL, body, unix_now() + 1)) is .Err(.NotAsked(_)) // a door with no inviter takes no asks
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: the asks remembered are bounded, and forgotten once their
+// replay could no longer pass the clock.
+test "asks remembered are bounded" {
+    provide { task.Host } {
+        let (p, d) = door("asks-bounded")
+        let now = unix_now() + 1
+        for i in 0..ASKS_MAX {
+            assert p.store.asked(base.fmt(i, "064x"), now, 2 * ASK_WINDOW_S, ASKS_MAX)? == fragment.identity_door.passkeys.store.Ask.First
+        }
+        assert p.store.asked(base.fmt(7u64, "064x"), now, 2 * ASK_WINDOW_S, ASKS_MAX)? == fragment.identity_door.passkeys.store.Ask.Again
+        assert (try p.store.asked(std.text.repeat("f", 64), now, 2 * ASK_WINDOW_S, ASKS_MAX)) is .Err(.Full(_)) // full
+        assert p.store.asked(std.text.repeat("f", 64), now + 2 * ASK_WINDOW_S + 1, 2 * ASK_WINDOW_S, ASKS_MAX)? == fragment.identity_door.passkeys.store.Ask.First // the old ones forgotten
+        assert files.metadata(paths.join(d, "asks.json"))?.mode & 0o777 == 0o600 // owner-only, as the accounts
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: a flow of one kind does not answer another's step; a
+// credential the flow never asked for makes nothing, and spends
+// nothing; a token opens only as this door sealed it, within its life.
+test "flows open only as sealed" {
+    provide { task.Host } {
+        let (p, d) = door("flows")
+        enroll(p, Device.new(), "cal@example.com", 1_000)?
+        let (signing_in, _) = p.signin_begin(begun(), "cal@example.com", 1_000)?
+        let t = p.invite("dee@example.com", 3600, 1_000)?
+        let (flow, ccr) = p.enroll_begin(t, 1_000)?
+        assert base.must(js.pointer(ccr, "/publicKey/rp/id"), "its relying party").as_str() == .Some("home.example.com")
+        assert (try p.enroll_finish(signing_in, dummy_registration(), offer(words_for("dee@example.com"), fragment.identity_door.passkeys.backup.Purpose.Enroll, signing_in), 1_000)) is .Err(.Refused(_)) // a sign-in's flow is no enrollment's
+        assert (try p.add_finish(flow, dummy_registration(), 1_000)) is .Err(.Refused(_)) // an enrollment's flow is no new passkey's
+        assert (try p.enroll_finish(flow, dummy_registration(), offer(words_for("dee@example.com"), fragment.identity_door.passkeys.backup.Purpose.Enroll, flow), 1_000)) is .Err(.Refused(_)) // a credential this enrollment never asked for
+        assert p.store.read()?.accounts.len() == 1 // nothing made
+        assert (try p.invite_email(t, 1_000)).is_ok() // and the invite is not spent
+        assert (try p.open(flow, 1_000 + FLOW_TTL_S - 1)).is_ok()
+        assert (try p.open(flow, 1_000 + FLOW_TTL_S)).is_err() // past its life
+        assert (try p.open(flow, 999)).is_err() // from the future
+        let other = Passkeys.new(p.config.clone(), std.bytes.of_str("another door's secret, thirty-two bytes or more"))?
+        assert (try other.open(flow, 1_000)).is_err() // another door's secret
+        let (body, tag) = base.must(base.split_once(flow, "."), "a sealed value")
+        let t2 = p.invite("eve@example.com", 3600, 1_000)?
+        let (flow2, _) = p.enroll_begin(t2, 1_000)?
+        let (body2, _) = base.must(base.split_once(flow2, "."), "a sealed value")
+        assert (try p.open("$body2.$tag", 1_000)).is_err() // another flow under this one's tag
+        assert (try p.open("${body}x.$tag", 1_000)).is_err()
+        assert (try p.open(std.text.repeat("a", FLOW_BYTES_MAX + 1), 1_000)).is_err()
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: a ceremony begun costs the door nothing: anyone may begin as
+// many sign-ins and approvals as they like, and no one's is refused
+// for it.
+test "flows begun are never kept" {
+    provide { task.Host } {
+        let (p, d) = door("begun")
+        let phone = Device.new()
+        enroll(p, phone, "fox@example.com", 1_000)?
+        let before = files.read(paths.join(d, "accounts.json"))?
+        for _ in 0..1_000 {
+            p.signin_begin(begun(), "fox@example.com", 1_000)?
+            p.add_begin("fox@example.com", 1_000)?
+        }
+        assert files.read(paths.join(d, "accounts.json"))? == before // nothing written for them
+        assert (try sign_in(p, phone, "fox@example.com", 1_001)).is_ok() // and the person signs in
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: a sign-in, or another passkey, is refused for an email with no
+// account.
+test "strangers get no challenge" {
+    provide { task.Host } {
+        let (p, d) = door("strangers")
+        assert (try p.signin_begin(begun(), "nobody@example.com", 0)) is .Err(.Refused(_))
+        assert (try p.add_begin("nobody@example.com", 0)) is .Err(.Refused(_))
+        assert (try p.signin_begin(begun(), "not an email", 0)) is .Err(.Refused(_))
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: an invite makes one account. Valid: its passkey signs the
+// person in. Replay: the same answer again makes nothing, nor does a
+// second enrollment begun on the same invite. Restart: the account is
+// there for a door opened again.
+test "an invite makes one account" {
+    provide { task.Host } {
+        let (p, d) = door("one-account")
+        let phone = Device.new()
+        let t = p.invite("gia@example.com", 3600, 1_000)?
+        let (flow, options) = p.enroll_begin(t, 1_000)?
+        let (other, other_options) = p.enroll_begin(t, 1_000)?
+        let made = phone.create(options)
+        let words = words_for("gia@example.com")
+        p.enroll_finish(flow, made, offer(words, fragment.identity_door.passkeys.backup.Purpose.Enroll, flow), 1_000)?
+        assert (try p.enroll_finish(flow, made, offer(words, fragment.identity_door.passkeys.backup.Purpose.Enroll, flow), 1_001)) is .Err(.Refused(_)) // a replay
+        assert (try p.enroll_finish(other, Device.new().create(other_options), offer(words, fragment.identity_door.passkeys.backup.Purpose.Enroll, other), 1_001)) is .Err(.Refused(_)) // the invite is spent
+        assert (try p.invite_email(t, 1_001)).is_err()
+        let again = restarted(p)
+        let st = again.store.read()?
+        assert st.accounts.len() == 1 && st.accounts[0].passkeys.len() == 1
+        assert sign_in(again, phone, "gia@example.com", 1_002)?.email == "gia@example.com"
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: the flows an account answered are its own to fill. Past
+// `SPENT_MAX` sign-ins within `FLOW_TTL_S`, that account's next one
+// waits, and another account's is not held back; once the oldest
+// could no longer open, it signs in again; the list stays bounded.
+test "spent flows are each accounts own" {
+    provide { task.Host } {
+        let (p, d) = door("spent")
+        let (mine, theirs) = (Device.new(), Device.new())
+        enroll(p, mine, "hal@example.com", 1_000)?
+        enroll(p, theirs, "ida@example.com", 1_000)?
+        for i in 0..fragment.identity_door.passkeys.store.SPENT_MAX.to_i64() {
+            sign_in(p, mine, "hal@example.com", 1_000 + i)?
+        }
+        let full = try sign_in(p, mine, "hal@example.com", 1_100)
+        assert full is .Err(.Refused(why)) && why.contains("try again") //
+        assert (try sign_in(p, theirs, "ida@example.com", 1_100)).is_ok() // another account's sign-in is not held back
+        assert (try sign_in(p, mine, "hal@example.com", 1_000 + FLOW_TTL_S)).is_ok() // the oldest gone, the next one signs in
+        assert base.must(p.store.read()?.by_email("hal@example.com"), "the account").spent.len() <= fragment.identity_door.passkeys.store.SPENT_MAX
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: each ceremony's flow answers once. Valid: the person's own
+// passkey signs them in. Invalid: another device's answer is refused,
+// and spends nothing. Replay: the same flow and answer again is
+// refused. Restart: a flow begun before the door restarts finishes
+// after it, and one answered before it is refused after it too.
+test "a flow answers once across restarts" {
+    provide { task.Host } {
+        let (p, d) = door("once")
+        let (phone, stranger) = (Device.new(), Device.new())
+        enroll(p, phone, "gus@example.com", 1_000)?
+        assert sign_in(p, phone, "gus@example.com", 1_001)?.email == "gus@example.com"
+
+        let (flow, options) = p.signin_begin(begun(), "gus@example.com", 1_002)?
+        assert (try p.signin_finish(flow, stranger.get(options), 1_002)) is .Err(.Refused(_)) // a device not the account's
+        let answer = phone.get(options)
+        assert (try p.signin_finish(flow, answer, 1_002)).is_ok() // the refusal spent nothing
+        assert (try p.signin_finish(flow, answer, 1_003)) is .Err(.Refused(_)) // a replay
+
+        let (before, options) = p.signin_begin(begun(), "gus@example.com", 1_004)?
+        let again = restarted(p)
+        assert (try again.signin_finish(flow, answer, 1_005)) is .Err(.Refused(_)) // a replay after a restart
+        assert (try again.signin_finish(before, phone.get(options), 1_005)).is_ok() // a flow begun before the restart finishes after it
+        files.remove_dir_all(d)?
+    }
+}

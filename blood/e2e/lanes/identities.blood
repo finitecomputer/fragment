@@ -1,0 +1,252 @@
+/// Identities (docs/api.md; docs/cloudflare-v1.md, R15): every signed
+/// request resolves to an identity in the registry, live; grants name
+/// identities, so a key replaced with a proof keeps every grant; a revoked
+/// key is refused from the next request and never comes back; an agent's
+/// owner reads what it reads and never acts through it; a registry that
+/// cannot answer is a visible 503, never an allow; and each call asks the
+/// registry once, resolving its signer in the same turn.
+namespace fragment.e2e.lanes.identities
+
+priv const CHAT_APP: [u8; 3516] = EMBED_CHAT_MJS
+priv const CHAT_JSON: [u8; 1169] = EMBED_CHAT_JSON
+priv const FORMAT_MJS: [u8; 61] = EMBED_FORMAT_MJS
+
+priv fn keys_of(v: std.json.Value) -> Vec<(str, bool)> {
+    (js.items(js.at(v, "keys")).map({ k => ("${(js.at(k, "npub").as_str() ?? "")}", js.at(k, "revokedAt").is_null()) }))
+}
+
+priv fn identities_by_key(new_npub: str, m: fragment.fakes.mail.Sent) -> bool {
+    m.text.contains("fragment keys revoke $new_npub")
+}
+
+priv fn identities_listed(r: fragment.e2e.api.Reply, name: str) -> Option<std.json.Value> {
+    js.array(js.at(r.body, "fragments")).and_then({ move a => a.find({ f => js.at(f, "name") == js.of(name) }) }).map({ move f => js.at(f, "role").clone() })
+}
+
+// Goal: a coding agent runs `fragment login` again on a machine already
+// paired: it says whose the key is and succeeds, asking for no code.
+// Method: login again, waiting and with --no-wait, counting the
+// registry's CLI codes (the levers) before and after.
+priv fn identities_codes(api: fragment.e2e.api.Api) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.unsigned("POST", "/api/test/registry", .Some(js.obj([("signins", js.text("count"))])))?
+    js.at(r.body, "cli_codes").clone()
+}
+
+pub fn identities(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("identities", [fragment.e2e.needs.Need.Deployment, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+
+    // people come from sign-in; a key joins the person who approves it
+    let stray = e2e.key()
+    let r = api.signed(stray, "GET", "/api/fragments", .None)?
+    s.ok("a key no one approved is 401, saying how to add it", r.status == 401 && r.message().contains("fragment login"), r)
+    let r = api.signed(stray, "POST", "/api/identities", .Some(js.obj([("kind", js.text("person"))])))?
+    s.ok("a key does not make a person: people sign in", r.status == 400 && r.message().contains("sign in"), r)
+    let session = api.sign_in("stray@e2e.test")?
+    let r = api.approve(session, stray)?
+    let stray_id = "${(js.at(r.body, "id").as_str() ?? "")}"
+    s.ok("approved in a signed-in browser, the key is that person's", r.status == 200 && fragment.core.npub.is_identity(stray_id), r)
+    let r = api.signed(stray, "GET", "/api/identities/me", .None)?
+    s.ok(
+        "the person is keyed by their sign-in, and the email is shown beside it",
+        r.status == 200 && js.at(r.body, "id") == js.of(stray_id) && js.at(r.body, "kind") == js.text("person") && js.at(js.nth(js.at(r.body, "subjects"), 0), "email") == js.text("stray@e2e.test"),
+        r,
+    )
+    s.ok(
+        "they are named by a key the registry made for them, theirs beside the CLI's",
+        keys_of(r.body) == [(stray_id.clone(), true), (fragment.core.npub.encode(stray.pubkey_hex()), true)],
+        r,
+    )
+    let r = api.signed(stray, "POST", "/api/identities", .Some(js.obj([("kind", js.text("robot"))])))?
+    s.ok("an unknown kind is 400", r.status == 400, r)
+
+    // a replaced key keeps every grant
+    let paul = api.person()?
+    let paul_id = api.identity(paul)?
+    let friend = api.person()?
+    let mine = s.named(api, paul, "mine")?
+    s.create(api, paul, mine)?
+    let theirs = s.named(api, friend, "theirs")?
+    s.create(api, friend, theirs)?
+    api.share(theirs, fragment.core.npub.encode(paul.pubkey_hex()), "editor")?
+    let before = api.signed(friend, "GET", "/api/f/$theirs/members", .None)?
+    s.ok("a key names the identity holding it as a member", (js.array(js.at(before.body, "members")) is .Some(m) && m.any({ m => js.at(m, "principal") == js.of(paul_id) })), before)
+
+    let new = e2e.key()
+    let add = "/api/identities/me/keys"
+    let r = api.signed(paul, "POST", add, .Some(js.obj([])))?
+    s.ok("adding a key needs a proof by it", r.status == 400, r)
+    let r = api.signed(paul, "POST", add, .Some(js.obj([("proof", js.of(api.proof(new, "POST", add, friend)))])))?
+    s.ok("a proof meant for someone else is refused", r.status == 400 && r.message().contains("proof"), r)
+    let r = api.signed(paul, "POST", add, .Some(js.obj([("proof", js.of(api.proof(new, "POST", "/api/identities/me/other", paul)))])))?
+    s.ok("a proof for another request is refused", r.status == 400, r)
+    let stale = new.proof("POST", "${api.base}$add", paul.pubkey_hex(), fragment.e2e.api.now_s() - 120)
+    let r = api.signed(paul, "POST", add, .Some(js.obj([("proof", js.of(stale))])))?
+    s.ok("a stale proof is refused", r.status == 400, r)
+    let r = api.signed(paul, "POST", add, .Some(js.obj([("proof", js.of(api.proof(paul, "POST", add, paul)))])))?
+    s.ok("a key cannot vouch for itself", r.status == 400, r)
+    let theirs_keys = "/api/identities/$paul_id/keys"
+    let r = api.signed(friend, "POST", theirs_keys, .Some(js.obj([("proof", js.of(api.proof(new, "POST", theirs_keys, friend)))])))?
+    s.ok("nobody else adds a key to a person", r.status == 403, r)
+    let r = api.signed(paul, "POST", add, .Some(js.obj([("proof", js.of(api.proof(friend, "POST", add, paul)))])))?
+    s.ok("a key someone else holds cannot be added", r.status == 409, r)
+    let (r, add_calls) = fragment.e2e.lanes.signin.calls_of(api, { => (try api.signed(paul, "POST", add, .Some(js.obj([("proof", js.of(api.proof(new, "POST", add, paul)))])))) })?
+    s.ok("with a proof by the new key, it is added", r.status == 200 && js.at(r.body, "created") == js.yes(true) && keys_of(r.body).filter({ k => k.1 }).len() == 3, r)
+    if !s.hosted() {
+        // mailed as it came: by a key they hold, named, never as a code typed
+        let (paul_npub, new_npub) = (fragment.core.npub.encode(paul.pubkey_hex()), fragment.core.npub.encode(new.pubkey_hex()))
+        let mailed = s.eventually(os.secs(10), { => s.mail()?.sent_to(fragment.e2e.api.Api.email_of(paul)).any({ m => identities_by_key(new_npub, m) }) })
+        let mail = s.mail()?.sent_to(fragment.e2e.api.Api.email_of(paul))
+        s.ok(
+            "a key added by another of theirs is mailed to the person as that: by the key that added it, not as a code typed",
+            mailed && mail.filter({ m => identities_by_key(new_npub, m) }).all({ m => m.text.contains("added by your key ending in ${paul_npub[paul_npub.len() - 8..]}") && !m.text.contains("code") }),
+            "${e2e.debug(mail)}",
+        )
+    }
+    let r = api.signed(paul, "POST", add, .Some(js.obj([("proof", js.of(api.proof(new, "POST", add, paul)))])))?
+    s.ok("adding it again changes nothing", r.status == 200 && js.at(r.body, "created") == js.yes(false), r)
+
+    let r = api.signed(new, "GET", "/api/fragments", .None)?
+    s.ok("the new key lists the same fragments, with the same roles", identities_listed(r, mine) == .Some(js.text("owner")) && identities_listed(r, theirs) == .Some(js.text("editor")), r)
+    let r = api.signed(new, "POST", "/api/f/$mine/rotate", .Some(js.obj([("scopes", js.list([js.text("view")]))])))?
+    s.ok("the new key acts as the owner", r.status == 200, r)
+    let old_hex = "${paul.pubkey_hex()}"
+    let (r, revoke_calls) = fragment.e2e.lanes.signin.calls_of(api, { => (try api.signed(new, "DELETE", "/api/identities/me/keys/${fragment.core.npub.encode(old_hex)}", .None)) })?
+    s.ok("the new key revokes the old one", r.status == 200 && keys_of(r.body).filter({ k => k.1 }).len() == 2, r)
+    let after = api.signed(friend, "GET", "/api/f/$theirs/members", .None)?
+    s.ok("no grant was rewritten: the members are the same identities", js.at(after.body, "members") == js.at(before.body, "members"), after)
+    let r = api.signed(paul, "GET", "/api/fragments", .None)?
+    s.ok("the revoked key is 401 from the next request", r.status == 401 && r.message().contains("revoked"), r)
+    let r = api.cli_begin(paul)?
+    s.ok("a revoked key cannot be added again, by anyone: it gets no code to type (409)", r.status == 409 && js.at(r.body, "code").is_null(), r)
+    let r = api.signed(new, "POST", add, .Some(js.obj([("proof", js.of(api.proof(paul, "POST", add, new)))])))?
+    s.ok("a revoked key stays revoked", r.status == 409, r)
+    let r = api.signed(new, "DELETE", "/api/identities/me/keys/$old_hex", .None)?
+    s.ok("revoking again changes nothing", r.status == 200 && js.at(r.body, "created") == js.yes(false), r)
+    let r = api.signed(friend, "DELETE", "/api/identities/$paul_id/keys/${new.pubkey_hex()}", .None)?
+    s.ok("nobody else revokes a person's key", r.status == 403, r)
+    let r = api.signed(friend, "GET", "/api/identities/$paul_id", .None)?
+    s.ok("nobody else sees a person's keys", r.status == 404, r)
+
+    // agents: registered by their owner, who reads what they read
+    let owner = api.person()?
+    let owner_id = api.identity(owner)?
+    let agent = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent"))])))?
+    s.ok("an agent registers with a proof by its key", r.status == 400, r)
+    let nobody = e2e.key()
+    let r = api.signed(nobody, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(agent, "POST", reg, nobody)))])))?
+    s.ok("a key no one registered cannot vouch for an agent", r.status == 401 && r.message().contains("fragment login"), r)
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(agent, "POST", reg, friend)))])))?
+    s.ok("a proof meant for another owner is refused", r.status == 400, r)
+    let (r, register_calls) = fragment.e2e.lanes.signin.calls_of(api, { => (try api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(agent, "POST", reg, owner)))])))) })?
+    let agent_id = "${(js.at(r.body, "id").as_str() ?? "")}"
+    s.ok("the owner registers an agent they own", r.status == 200 && js.at(r.body, "kind") == js.text("agent") && js.at(r.body, "owner") == js.of(owner_id), r)
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(agent, "POST", reg, owner)))])))?
+    s.ok("registering it again answers the same agent", r.status == 200 && js.at(r.body, "id") == js.of(agent_id) && js.at(r.body, "created") == js.yes(false), r)
+    let r = api.signed(friend, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(agent, "POST", reg, friend)))])))?
+    s.ok("nobody else can claim it", r.status == 409, r)
+    let r = api.signed(agent, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(e2e.key(), "POST", reg, agent)))])))?
+    s.ok("an agent owns no agents", r.status == 403, r)
+    let agent_keys = "/api/identities/$agent_id/keys"
+    let r = api.signed(agent, "POST", agent_keys, .Some(js.obj([("proof", js.of(api.proof(e2e.key(), "POST", agent_keys, agent)))])))?
+    s.ok("an agent does not add keys to itself", r.status == 403, r)
+    let (r, whoami_calls) = fragment.e2e.lanes.signin.calls_of(api, { => (try api.signed(owner, "GET", "/api/identities/me", .None)) })?
+    s.ok("the owner's identity lists the agent", js.at(r.body, "agents") == js.list([js.of(agent_id)]), r)
+    let (r, check_calls) = fragment.e2e.lanes.signin.calls_of(api, { => (try api.signed(agent, "GET", "/api/identities/$owner_id/keys/${fragment.core.npub.encode(owner.pubkey_hex())}", .None)) })?
+    s.ok("an agent asks whether a key is its owner's", r.status == 200 && js.at(r.body, "active") == js.yes(true), r)
+    let calls: Vec<(str, u64)> = [("whoami", whoami_calls), ("add a key", add_calls), ("revoke one", revoke_calls), ("check one", check_calls), ("register an agent", register_calls)]
+    s.ok(
+        "each identities call asks the registry once: the signer is resolved in the same turn as what it asks",
+        calls.all({ pair => let (_, n) = pair; n == 1 }),
+        "${e2e.debug(calls)}",
+    )
+    let r = api.signed(owner, "DELETE", "/api/identities/$agent_id/keys/${agent.pubkey_hex()}", .None)?
+    s.ok("an agent's last key cannot be revoked", r.status == 400, r)
+
+    let room = s.named(api, friend, "room")?
+    let c = s.create(api, friend, room)?
+    s.commit(c, [("applib/format.mjs", .Some(FORMAT_MJS.to_vec()))])?
+    fragment.e2e.lanes.app.ship(s, c, CHAT_APP, CHAT_JSON)?
+    api.signed(friend, "PUT", "/api/f/$room/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    let r = api.share(room, fragment.core.npub.encode(agent.pubkey_hex()), "editor")?
+    s.ok("adding an agent says whose it is", r.status == 200 && js.at(r.body, "kind") == js.text("agent") && js.at(r.body, "owner") == js.of(owner_id), r)
+    let r = api.op(agent, room, "say", "a1", js.obj([("text", js.text("hello from the agent"))]))?
+    s.ok("the agent acts as its membership lets it", r.status == 200, r)
+    let r = api.status(owner, room)?
+    s.ok("its owner reads the fragment, as a viewer", r.status == 200 && js.at(r.body, "role") == js.text("viewer") && js.at(r.body, "inboxToken").is_null(), r)
+    let r = api.signed(owner, "GET", "/api/f/$room/channels/room", .None)?
+    s.ok("and its channels", r.status == 200 && (js.array(js.at(r.body, "records")) is .Some(a) && a.any({ x => js.at(x, "principal") == js.of(agent_id) })), r)
+    let r = api.op(owner, room, "count", "q1", js.obj([]))?
+    s.ok("and asks its queries", r.status == 200, r)
+    let r = api.op(owner, room, "say", "o1", js.obj([("text", js.text("through my agent"))]))?
+    s.ok("but never acts through it: a mutation is 403, saying why", r.status == 403 && r.message().contains("your own"), r)
+    let r = api.signed(owner, "GET", "/api/f/$room/channels/staff", .None)?
+    s.ok("it reads as a viewer, not with the agent's role", r.status == 403, r)
+    let r = api.signed(owner, "GET", "/api/f/$room/storage-token", .None)?
+    s.ok("and gets no editor capability", r.status == 403, r)
+    let r = api.signed(owner, "PUT", "/api/f/$room/members/${fragment.core.npub.encode(owner.pubkey_hex())}", .Some(js.obj([("role", js.text("viewer"))])))?
+    s.ok("nor shares it", r.status == 403, r)
+    let r = api.status(stray, room)?
+    s.ok("someone who owns no member agent reads nothing", r.status == 403, r)
+    api.signed(friend, "DELETE", "/api/f/$room/members/$agent_id", .None)?
+    let r = api.status(owner, room)?
+    s.ok("when the agent leaves, so does its owner's view", r.status == 403, r)
+
+    // the CLI: login registers, whoami says who, rotate keeps every grant
+    let home = s.dir("identities-home")?
+    let out = s.login(api, home)?
+    let logged_as = match s.cli_keys(home) {
+        .Some(k) => fragment.e2e.cli_email(fragment.core.npub.encode(k.pubkey_hex()))?,
+        .None => "",
+    }
+    s.ok(
+        "fragment login, its code typed in a browser, adds the key to the person, and says whose account it acts as by their email",
+        out.status.success() && !logged_as.is_empty() && std.text.from_utf8_lossy(out.stdout).contains("logged in as $logged_as on "),
+        "${std.text.from_utf8_lossy(out.stdout)}${std.text.from_utf8_lossy(out.stderr)}",
+    )
+    let before = identities_codes(api)?
+    let again = s.cli(api, home, ["login", "--no-browser"])?
+    let quick = s.cli_json(api, home, ["login", "--no-wait", "--json"])?
+    let after = identities_codes(api)?
+    s.ok(
+        "fragment login again with a key already paired succeeds at once, says whose it is by email, and asks for no code",
+        again.status.success()
+            && std.text.from_utf8_lossy(again.stdout).contains("logged in as $logged_as on ")
+            && js.at(quick, "existing") == js.yes(true)
+            && js.at(quick, "email") == js.of(logged_as)
+            && js.at(quick, "pending").is_null()
+            && before.as_u64().is_some()
+            && after == before,
+        js.obj([
+            ("again", js.of(std.text.from_utf8_lossy(again.stdout))),
+            ("noWait", js.of(quick)),
+            ("codes", js.list([js.of(before), js.of(after)])),
+        ]),
+    )
+    let me = s.cli_json(api, home, ["whoami", "--json"])?
+    let cli_id = "${(js.at(js.at(me, "identity"), "id").as_str() ?? "")}"
+    let first = e2e.must(s.cli_keys(home), "the CLI logged in")?
+    let made = "${(js.at(s.cli_json(api, home, ["create", s.name("rotating"), "--json"])?, "name").as_str() ?? "")}"
+    let rotated = (try s.cli_json(api, home, ["keys", "rotate", "--json"]))
+    let second = e2e.must(s.cli_keys(home), "the CLI has a key")?
+    s.ok("fragment keys rotate switches the machine to a new key", rotated.is_ok() && second.pubkey_hex() != first.pubkey_hex(), "${e2e.debug(rotated)}")
+    let r = api.status(second, made)?
+    s.ok("which still owns what the old one made", r.status == 200 && js.at(r.body, "role") == js.text("owner") && api.identity(second)? == cli_id, r)
+    let r = api.status(first, made)?
+    s.ok("and the old key is revoked", r.status == 401, r)
+
+    // the registry down: a visible 503, never an allow
+    let r = api.unsigned("POST", "/api/test/registry", .Some(js.obj([("down", js.yes(true))])))?
+    s.ok("(the test hook takes the registry down)", r.status == 200, r)
+    let r = api.status(new, mine)?
+    s.ok("a signed request is refused with 503 while the registry cannot answer", r.status == 503 && r.error() == "registry_unavailable", r)
+    let r = api.signed(new, "GET", "/api/fragments", .None)?
+    s.ok("and so is every other", r.status == 503, r)
+    api.unsigned("POST", "/api/test/registry", .Some(js.obj([("down", js.yes(false))])))?
+    let ok = s.eventually(os.secs(5), { => ((try api.status(new, mine)) is .Ok(r) && r.status == 200) })
+    s.ok("back up, it answers again", ok, "")
+
+}

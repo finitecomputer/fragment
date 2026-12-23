@@ -1,0 +1,38 @@
+/// Signs and verifies the same requests the Rust side does.
+namespace fragment.xcheck
+
+priv fn body(i: u64) -> str { if i % 3 == 0 { "" } else { "{\"n\":$i,\"t\":\"é\\n\"}" } }
+priv fn url(i: u64) -> str { "https://x.test/a/$i?q=\"$i\u{1}\u{7f}é" }
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, fragment.nip98.AuthError, std.Malformed } {
+    let args = std.os.args()
+    if args[0] == "sign" {
+        for i in 1..201u64 {
+            let w = i.mul_wide(0xF39CC0605CEDC834)
+            let hi = i * 0 + i.wrapping_mul(0x9E3779B97F4A7C15) + 0
+            let (top, _) = hi.add_carry(w.hi, 0)
+            let secret = "${"0".repeat(32)}${hex16(top)}${hex16(w.lo)}"
+            let .Some(k) = fragment.nip98.Keys.from_secret_hex(secret) else { return }
+            std.sys.Stdio.write_out("${k.header("post", url(i), std.bytes.of_str(body(i)), 1_790_000_000 + i.to_i64())}\n")?
+        }
+        return
+    }
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    let n: u64 = 0
+    for line in input.to_str()?.lines() {
+        n += 1
+        let _ = fragment.nip98.verify(.Some(line.clone()), "POST", url(n), std.bytes.of_str(body(n)), 1_790_000_000, 600)?
+    }
+    let .Some(k) = fragment.nip98.Keys.from_secret_hex("01".repeat(32)) else { return }
+    let h = k.header("GET", "https://x/a", b"", 5)
+    let t = std.sys.Clock.now()
+    for _ in 0..500u64 { let _ = fragment.nip98.verify(.Some(h.clone()), "GET", "https://x/a", b"", 5, 60)? }
+    std.sys.Stdio.write_out("blood verified $n; ${(std.sys.Clock.now() - t) / 500} clock units each\n")?
+}
+
+priv fn hex16(v: u64) -> str {
+    let b: [u8; 8] = [0; 8]
+    for i in 0..8u64 { b[i] = (v >> (56 - 8 * i)).to_u8() }
+    std.enc.hex_str(b)
+}

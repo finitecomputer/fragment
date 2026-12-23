@@ -1,0 +1,1144 @@
+/// A scripted Hermes gateway's Relay, for the relay runtime's tests: it
+/// dials and turns as Hermes v0.21.5's gateway does (ported from the deleted
+/// `crates/fakes/src/relay_gateway.rs`, tag `celld-final`, and brought to
+/// the ops the release actually sends: `draft`, `prompt`, `send_media`):
+///
+/// - dials `<url>/relay` with its token, says `hello`, reads the descriptor,
+///   and dials again (with backoff) whenever the socket ends, unless away;
+/// - each inbound is acked, then its turn runs concurrently with other
+///   chats': first an empty bracket (`👀`, off, `✅`: the real one's for a
+///   message it took while its gateway was starting, sent here before
+///   every turn), then `👀`; its tool calls' ends on the activity socket,
+///   as the image's plugin says them (`tool`: with its progress, a send
+///   answering nothing and an edit adding a line, which are no steps); an
+///   approval (`risky`) as a `prompt` op whose
+///   `prompt_response` answer resolves it mid-turn, confirmed by an interim
+///   send, or that times out after `approval_ms` (its `approvals.timeout`)
+///   as Hermes' does: the card edited to say so, or the notice sent when the
+///   edit fails, and the turn goes on without the command; its reply as
+///   `draft` frames, then one `send` answering the
+///   message; `👀` off; `✅`. An `interrupt_inbound` mid-turn stops it: `👀`
+///   off only;
+/// - `clarify` asks as Hermes' clarify with choices does: a `prompt` of
+///   `prompt_kind: "clarify"` (`❓ Which color?`: `c0` red, `c1` blue,
+///   `other`); a choice is acked `✅ <choice>`, `other` asks `✏️ Type your
+///   answer:`, and a message in the chat while it waits is its answer (its
+///   clarify intercept); the reply ends `(chose: <it>)`. An interrupt
+///   while it waits does not end it, as Hermes' does not: the turn stops
+///   once an answer lets the clarify go;
+/// - `fail` fails as Hermes' handler does when it raises: `👀` off, `❌`
+///   with nothing said, then its notice as a send answering nothing;
+/// - `silent` is a turn whose model answered exactly `[SILENT]`: no draft
+///   (Hermes' stream consumer holds back what may still be a silence
+///   marker), and in its place v0.21.7's warning (`wire::
+///   UNEXPECTED_SILENCE`), a send answering the message, as it sends one
+///   for every Relay message; then `👀` off, `✅` (after its tool's
+///   progress, with `tool`);
+/// - `narrate` says text beside a tool call as Hermes' stream consumer
+///   does: drafts, then a send answering the message at the tool boundary,
+///   and the tool's progress after it (`late`: before it; `stalled`: before
+///   it by longer than the bridge holds a step); `long`, words past 300
+///   characters; `many`, `NARRATED_CALLS` calls each with its words;
+///   `words-picture:<url>`, words that end with that image; `twice`, two
+///   calls (`pause:<ms>`: the second's send that late); `only`, the
+///   answer beside a housekeeping call, and nothing after;
+/// - `notice` sends Hermes' inactivity warning (`⚠️ I seem to be stuck …`)
+///   before its reply, a send answering nothing, and its self-improvement
+///   review's (`💾 Self-improvement review: Memory updated`) after its `✅`,
+///   as v0.21.6 releases it once the turn is done;
+/// - `picture:<url>` ends its reply with that image as markdown
+///   (`![a cat](<url>)`), streamed with it, as a model writes an image its
+///   tool made: v0.21.6 sends no image of a streamed reply's;
+/// - `image:<url>` sends that image by its URL after the reply, as v0.21.6
+///   sends a reply's image link (its `send_image`), and the link as text
+///   (`a cat\n<url>`) when the connector does not take it;
+/// - `media` uploads a file to `/relay/media` and sends it; inbound media
+///   is downloaded with the token and its bytes counted in the reply;
+/// - a clarify's answer whose media is a file named `silence.*` is heard as
+///   nothing: the clarify keeps waiting, as Hermes keeps it when its
+///   transcription has no words;
+/// - the reply echoes what it heard: `echo: [<user_name>] <text>`;
+/// - `/steer <words>` and `/btw <question>` are commands taken beside a
+///   turn, as v0.21.6 takes them mid-run: answered at once with a send
+///   answering the command (`⏩ Steer queued …`, `💬 Side question: …`),
+///   and a side question's answer after, answering nothing (`💬 /btw:
+///   "<question>"\n\nit was main.rs`); no turn of their own;
+/// - what its model is handed for a turn (`Seen::handed`) is the message as
+///   v0.21.5 renders it in a shared chat: `[<user_name>] <text>`, after an
+///   inbound's read-only `context` when it has one (`[Recent channel
+///   messages]\n<context>\n\n[New message]\n…`); the context is reference,
+///   never what it acts on;
+/// - its session keeps each chat's message until its turn's reply (Hermes
+///   persists the message as its turn starts, the rest as it ends): a turn
+///   cut before its reply (its container gone, `dead`) leaves its message
+///   the session's last, which a gateway started on the same `/data`
+///   (`Hermes::after`) folds the chat's next message into, as v0.21.5 does
+///   with two user messages in a row (seen in the real image: the model was
+///   given `[paul] do the risky thing at bedtime\n\n[paul] good morning`),
+///   and answers both: a cut `risky` asks its approval again. Our image's
+///   boot closes such a turn before its gateway starts
+///   (`Hermes::after_boot`: hermes-boot's `close_cut_turns` writes Hermes'
+///   own failed-turn boundary after the cut message, proven against the
+///   real Hermes in tests/docker.rs), so nothing is folded.
+namespace fragment.bridge.tests.support.hermes
+
+@derive(Default)
+pub struct Seen {
+    /// Each inbound event, in order (prompt answers too).
+    pub heard: Vec<std.json.Value>,
+    /// Each message whose turn is under way: past its startup bracket, its
+    /// own `👀` answered. A test that speaks for a turn from outside (its
+    /// calls on the activity socket) waits for this, not `heard`: a step
+    /// before the bracket's `✅` makes that `✅` the turn's end.
+    pub begun: Vec<str>,
+    /// Successful dials, and close codes heard.
+    pub dials: u64,
+    pub closes: Vec<u16>,
+    pub interrupted: u64,
+    /// Every `interrupt_inbound` heard, a turn running for it or not.
+    pub interrupts_heard: u64,
+    /// Ops it sent, in order.
+    pub ops: Vec<str>,
+    /// While away it does not dial.
+    pub away: bool,
+    /// While deaf it stays on its socket and drops every inbound unheard
+    /// and unacked (a gateway that dies before it takes a turn), counted.
+    pub deaf: bool,
+    pub dropped: u64,
+    /// Its turns' wait between drafts (ms).
+    pub turn_ms: u64,
+    /// How long an approval waits for its answer (Hermes'
+    /// `approvals.timeout`), and the approvals that timed out.
+    pub approval_ms: u64,
+    pub timed_out: u64,
+    /// Gone with its container: it dials no more, and its turns stop where
+    /// they are, finishing nothing.
+    pub dead: bool,
+    /// Its session, as its `/data` keeps it: by chat, the message whose
+    /// turn has not replied yet (one cut short stays), as its model was
+    /// handed it.
+    pub session: sorted.Map<str, (str, str)>,
+    /// What its model was handed for each turn, in order: `(message id,
+    /// the turn's user message)`, a cut one's folded in when the session
+    /// held it.
+    pub handed: Vec<(str, str)>,
+    /// Cut turns the boot closed before this gateway started.
+    pub closed: u64,
+    /// The words of each `/steer` it took into a running turn.
+    pub steered: Vec<str>,
+    /// What let each clarify go that an interrupt waited behind.
+    pub clarify_answers: Vec<str>,
+}
+
+/// What a test of the Relay's runs beside itself: the stage (the fake
+/// platform and the bridge) and its scripted gateways. (In Rust each is a
+/// `tokio::spawn` of its own, which the test's runtime ends.)
+///
+///     let play = Play.new()
+///     scope {
+///         let work = fork { play.run() }
+///         …
+///         std.tasks.scope_token().cancel()
+///         std.tasks.Task.join_ok(move work)
+///     }
+///     play.free()
+pub struct Play {
+    pub stage: fragment.bridge.tests.support.Stage,
+    priv jobs: task.Jobs<Job>,
+}
+
+pub fn Play.new() -> Play {
+    Play { stage: fragment.bridge.tests.support.Stage.new(), jobs: task.Jobs.new<Job>() }
+}
+
+/// Until this task is cancelled.
+pub fn Play.run(me: Play) needs { bridge.All } {
+    scope {
+        let stage = fork { me.stage.run() }
+        me.jobs.run({ move j => did(me, move j) })
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move stage)
+    }
+}
+
+pub fn Play.free(move me: Play) needs { bridge.All } {
+    let Play { stage, jobs } = move me
+    stage.free()
+    jobs.free_with({ move j => unheard(move j) })
+}
+
+/// What a gateway does apart: its dialing, each turn, and the commands it
+/// takes beside one.
+priv enum Job {
+    Dials { seen: std.sync.Shared<std.sync.Mutex<Seen>>, addr: std.sys.SocketAddr, id: str, secret: str },
+    Turn { gw: Gateway, event: std.json.Value, chat: str, n: u64 },
+    Steer { gw: Gateway, chat: str, mid: str, words: str },
+    Btw { gw: Gateway, chat: str, mid: str, question: str },
+    /// `provider`: its file server.
+    Provider { server: net.Listener },
+}
+
+priv fn did(play: Play, move j: Job) needs { bridge.All } {
+    match move j {
+        .Provider { server } => {
+            // for as long as the test runs
+            let stop = chan.Watch.new(false)
+            http.serve(server, stop, http.Limits {}, { mut call => provided(call.request.path()) })
+            stop.free()
+            server.close()
+        }
+        .Dials { seen, addr, id, secret } => {
+            dials(play, seen, addr, id, secret)
+            seen.release_mutex()
+        }
+        .Turn { gw, event, chat, n } => {
+            turn(gw, event, n)
+            gw.mail.with_mutex({ mut m => { let _ = m.turns.remove(chat) } })
+            gw.free()
+        }
+        .Steer { gw, chat, mid, words } => {
+            let _ = gw.act(sent(chat, "⏩ Steer queued into current run — arrives after the next tool call: '$words'", .Some(mid)))
+            gw.free()
+        }
+        .Btw { gw, chat, mid, question } => {
+            let _ = gw.act(sent(chat, "💬 Side question: \"$question\"\nAnswering from a snapshot of this conversation — the current work continues.", .Some(mid)))
+            let _ = task.sleep(os.ms(50))
+            let _ = gw.act(sent(chat, "💬 /btw: \"$question\"\n\nit was main.rs", .None))
+            gw.free()
+        }
+    }
+}
+
+priv fn unheard(move j: Job) needs { bridge.All } {
+    match move j {
+        .Provider { server } => server.close(),
+        .Dials { seen, .. } => seen.release_mutex(),
+        .Turn { gw, .. } => gw.free(),
+        .Steer { gw, .. } => gw.free(),
+        .Btw { gw, .. } => gw.free(),
+    }
+}
+
+
+
+/// A provider's file server, as FAL's CDN would be (here on this host):
+/// `/cat.png` an image, `/moved.png` a redirect to it, `/page.html` a page,
+/// `/big.png` an image past the 25 MiB a chat takes. (Rust has it in
+/// tests/relay.rs, on a task of its own; it runs here among the gateways'.)
+pub fn provider(play: Play) -> std.sys.SocketAddr needs { bridge.All } {
+    let server = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "the provider's port")
+    let addr = std.sys.SocketAddr.localhost(base.sure((try server.port()), "its port"))
+    play.jobs.go(Job.Provider { server: move server })
+    addr
+}
+
+priv fn provided(path: str) -> http.Response needs { bridge.All } {
+    let png = http.response(200).header("content-type", "image/png")
+    match path {
+        "/cat.png" => png.with(cat()),
+        "/slow/cat.png" => {
+            // past the turn's end: the turn waits for it
+            let _ = task.sleep(os.ms(600))
+            png.with(cat())
+        }
+        "/slower/cat.png" => {
+            // past a tool call, the answer and the end that follow it
+            let _ = task.sleep(os.ms(1_500))
+            png.with(cat())
+        }
+        "/moved.png" => http.response(302).header("location", "/cat.png"),
+        "/page.html" => http.response(200).header("content-type", "text/html").with(b"<script>alert(1)</script>".to_vec()),
+        "/big.png" => png.with(Vec.filled<u8>(26 * 1024 * 1024, 0)),
+        _ => http.response(404).header("content-type", "text/plain").with(b"no".to_vec()),
+    }
+}
+
+/// A PNG's bytes, as a provider serves one.
+pub fn cat() -> Vec<u8> {
+    b"\x89PNG\r\n\x1a\na generated cat".to_vec()
+}
+
+pub struct Hermes {
+    priv seen: std.sync.Shared<std.sync.Mutex<Seen>>,
+}
+
+pub fn Hermes.spawn(play: Play, addr: std.sys.SocketAddr, id: str, secret: str) -> Hermes {
+    Hermes.spawn_with(play, addr, id, secret, Seen { turn_ms: 30, approval_ms: 10_000, ..Seen.default() })
+}
+
+/// The gateway of the next life of its computer, on the same `/data`:
+/// this one is gone with its container (`dead`), and the new one starts
+/// with its sessions and its settings.
+pub fn Hermes.after(me: Hermes, play: Play, addr: std.sys.SocketAddr, id: str, secret: str) -> Hermes {
+    let (turn_ms, approval_ms, session) = me.seen.with_mutex({ mut s => {
+        s.dead = true
+        (s.turn_ms, s.approval_ms, s.session.clone())
+    } })
+    Hermes.spawn_with(play, addr, id, secret, Seen { turn_ms, approval_ms, session, ..Seen.default() })
+}
+
+/// The next life as our image starts it: on the same `/data`, its boot
+/// first closes each turn a restart cut (a session whose last message
+/// has no answer gets Hermes' failed-turn boundary, so it is no longer
+/// the session's open tail), then its gateway starts.
+pub fn Hermes.after_boot(me: Hermes, play: Play, addr: std.sys.SocketAddr, id: str, secret: str) -> Hermes {
+    let (turn_ms, approval_ms, closed) = me.seen.with_mutex({ mut s => {
+        s.dead = true
+        (s.turn_ms, s.approval_ms, s.session.len())
+    } })
+    Hermes.spawn_with(play, addr, id, secret, Seen { turn_ms, approval_ms, closed, ..Seen.default() })
+}
+
+priv fn Hermes.spawn_with(play: Play, addr: std.sys.SocketAddr, id: str, secret: str, move seen: Seen) -> Hermes {
+    let seen = std.sync.Shared.new_mutex(seen)
+    play.jobs.go(Job.Dials { seen: seen.share(), addr, id: id.clone(), secret: secret.clone() })
+    Hermes { seen: move seen }
+}
+
+priv fn dials(play: Play, seen: std.sync.Shared<std.sync.Mutex<Seen>>, addr: std.sys.SocketAddr, id: str, secret: str) needs { bridge.All } {
+    let backoff = 50u64
+    // bounded by the test, which cancels it
+    loop {
+        let (dead, away) = seen.with_mutex({ mut s => (s.dead, s.away) })
+        if dead {
+            return
+        }
+        if away {
+            if !task.sleep(os.ms(20)) { return }
+            continue
+        }
+        match move (try dial(addr, id, secret)) {
+            .Ok(ws) => {
+                // A dial can land after its death: a test holds its
+                // bridge's port between lives, so a dial waits for
+                // the next life rather than being refused. Its
+                // container's sockets are gone with it: it says nothing.
+                let dead = seen.with_mutex({ mut s => {
+                    if !s.dead { s.dials += 1 }
+                    s.dead
+                } })
+                if !dead {
+                    backoff = 50
+                    serve(play, seen, ws, addr, id, secret)
+                }
+                ws.free()
+                if dead || std.tasks.scope_cancelled() {
+                    return
+                }
+            }
+            .Err(_) => {
+                if !task.sleep(os.ms(backoff)) { return }
+                backoff = std.num.min(backoff * 2, 500)
+            }
+        }
+    }
+}
+
+pub fn Hermes.with<T>(me: Hermes, f: |mut Seen| -> T) -> T {
+    me.seen.with_mutex(f)
+}
+
+pub fn Hermes.free(move me: Hermes) {
+    let Hermes { seen } = move me
+    seen.release_mutex()
+}
+
+priv fn bearer(id: str, secret: str) -> str needs { bridge.All } {
+    let exp = base.sure((try ints.i64(fragment.bridge.log.now_ms() / 1000)), "seconds fit") + 300
+    "Bearer ${fragment.bridge.runtime.relay.wire.token(id, secret, exp)}"
+}
+
+priv fn dial(addr: std.sys.SocketAddr, id: str, secret: str) -> wsock.Socket needs { bridge.All } fails { base.Oops } {
+    dial_at(addr, "/relay", id, secret)?
+}
+
+/// A socket of the relay's at `path`, its token that of `id` and `secret`.
+pub fn dial_at(addr: std.sys.SocketAddr, path: str, id: str, secret: str) -> wsock.Socket needs { bridge.All } fails { base.Oops } {
+    let at = fragment.bridge.net.Base { host: addr.ip().text(), port: addr.port(), prefix: "" }
+    fragment.bridge.net.connect_ws(at, path, [("authorization", bearer(id, secret))])?
+}
+
+/// The next text it hears; the test ends without one within 10 s.
+pub fn text_of(ws: wsock.Socket) -> str needs { bridge.All } {
+    ws.deadline(clock.after(os.secs(10)))
+    match ws.recv() {
+        .Some(.Ok(.Text { text })) => text.clone(),
+        _ => base.broken("a text on the socket"),
+    }
+}
+
+/// One frame said on the relay's activity socket, on a socket of its own,
+/// as the image's plugin says it: its answer.
+pub fn say_activity(addr: std.sys.SocketAddr, id: str, secret: str, frame: std.json.Value) -> str needs { bridge.All } {
+    let activity = base.sure((try dial_at(addr, "/relay/activity", id, secret)), "the activity socket")
+    let _ = text_of(activity)
+    base.sure((try activity.send(wsock.Message.Text { text: std.json.encode(frame) })), "said")
+    let answer = text_of(activity)
+    let _ = try activity.close(.None, "")
+    activity.free()
+    answer
+}
+
+// type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>;
+
+/// What a `narrate` turn says beside its tool call.
+pub const NARRATION: str = "Let me check that."
+
+/// What a `narrate twice` turn says beside its second tool call.
+pub const SECOND_NARRATION: str = "Now the second part."
+
+/// How many tool calls a `narrate many` turn makes, each with its words:
+/// past the replies a turn may post (`REPLIES_PER_TURN_MAX`, 64).
+pub const NARRATED_CALLS: u32 = 70
+
+/// What a `narrate long` turn says beside its tool call: a mid-turn
+/// answer, well past the 300 characters a step's words once kept.
+pub fn long_narration() -> str {
+    let more = std.text.repeat("I read every file of the app before I change any of it, so nothing I do breaks what already works. ", 12)
+    "$NARRATION ${more.trim_end()}"
+}
+/// What a `notice` turn warns before its reply (Hermes' inactivity
+/// warning), and says after its end (its self-improvement review).
+pub const STUCK: str = "⚠️ I seem to be stuck (no activity for 1 min). If nothing happens in the next 1 min I'll give up on this task."
+pub const REVIEWED: str = "💾 Self-improvement review: Memory updated"
+/// What a `fail` turn says after its `❌`.
+pub const FAILURE: str = "Sorry, I encountered an error (RuntimeError).\nno details available\nTry again or use /reset to start a fresh session."
+
+/// What a turn hears while it runs.
+priv enum Heard {
+    Interrupt,
+    Answer(str),
+    /// A message in its chat while its clarify waits: the clarify's answer
+    /// (Hermes' clarify intercept), never a turn of its own.
+    Words(str),
+}
+
+priv struct Gateway {
+    out: chan.Queue<wsock.Message>,
+    mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    seen: std.sync.Shared<std.sync.Mutex<Seen>>,
+    next: std.sync.Shared<std.sync.Atomic<u64>>,
+    addr: std.sys.SocketAddr,
+    id: str,
+    secret: str,
+}
+
+/// Who is to be told what: the answers of the ops asked, and what running
+/// turns hear. (Rust has a channel for each.)
+priv struct Mail {
+    /// Each op's answer, by its request, once it came.
+    answers: sorted.Map<str, std.json.Value>,
+    asked: sorted.Set<str>,
+    /// Running turns by chat, by their number, and what each has not read.
+    turns: sorted.Map<str, u64>,
+    heard: sorted.Map<u64, Vec<Heard>>,
+    next_turn: u64,
+    /// Chats whose turn's clarify waits for an answer.
+    clarifying: sorted.Set<str>,
+    waiting: task.Waiters,
+}
+
+/// Changes it, and wakes who waits for that.
+priv fn Gateway.tell(me: Gateway, change: |mut Mail| -> ()) {
+    let ws = me.mail.with_mutex({ mut m => {
+        change(mut m)
+        m.waiting.take()
+    } })
+    ws.wake()
+}
+
+/// Tells the chat's running turn, if any.
+priv fn Gateway.hear(me: Gateway, chat: str, h: Heard) {
+    me.tell({ mut m => {
+        if m.turns.get(chat) is .Some(n) && m.heard.get_mut(n) is .Some(q) {
+            q[0].1.push(h.clone())
+        }
+    } })
+}
+
+/// The next thing turn `n` of `chat` hears by the moment `until`: none when
+/// that has come, or another turn has taken its place.
+priv fn Gateway.heard(me: Gateway, chat: str, n: u64, until: u64) -> Option<Heard> needs { bridge.All } {
+    let got = task.select<Option<Heard>>({ mut w => {
+        let one = me.next_heard(chat, n, w)
+        if one.is_none() && w.at(until) {
+            return .Some(.None)
+        }
+        one
+    } })
+    got ?? .None
+}
+
+priv fn Gateway.next_heard(me: Gateway, chat: str, n: u64, w: task.Wait) -> Option<Option<Heard>> {
+    me.mail.with_mutex({ mut m => {
+        let next: Option<Heard> = .None
+        if m.heard.get_mut(n) is .Some(q) && q[0].1.len() > 0 {
+            next = (try q[0].1.remove(0)).ok()
+        }
+        if next.is_none() && m.turns.get(chat) == .Some(n) {
+            m.waiting.add(w)
+            Option<Option<Heard>>.None
+        } else {
+            Option.Some(next)
+        }
+    } })
+}
+
+priv fn Gateway.share(me: Gateway) -> Gateway {
+    Gateway { out: me.out.share(), mail: me.mail.share(), seen: me.seen.share(), next: me.next.share(), addr: me.addr, id: me.id.clone(), secret: me.secret.clone() }
+}
+
+priv fn Gateway.free(move me: Gateway) {
+    let Gateway { out, mail, seen, next, .. } = move me
+    out.free()
+    mail.release_with({ move m => {
+        let Mail { waiting, .. } = move std.sync.Mutex.into_inner(move m)
+        waiting.wake()
+    } })
+    seen.release_mutex()
+    next.release()
+}
+
+priv fn Gateway.send(me: Gateway, v: std.json.Value) needs { bridge.All } {
+    let _ = me.out.send(wsock.Message.Text { text: "${std.json.encode(v)}\n" })
+}
+
+/// A tool call's end, as the image's plugin says it on the activity
+/// socket (`post_tool_call`), answered before it returns.
+priv fn Gateway.observe(me: Gateway, turn: str, id: str, tool: str, args: str) needs { bridge.All } {
+    let frame = js.obj([("turn", js.of(turn)), ("tool", js.of(tool)), ("args", js.of(args)), ("excerpt", js.text("")), ("tool_call_id", js.of(id)), ("status", js.text("completed")), ("duration_ms", js.of(1u64))])
+    let answer = say_activity(me.addr, me.id, me.secret, frame)
+    if answer != "observed" {
+        base.broken<()>("the relay answers a step: $answer")
+    }
+}
+
+priv fn Gateway.act(me: Gateway, action: std.json.Value) -> std.json.Value needs { bridge.All } {
+    if me.seen.with_mutex({ mut s => s.dead }) {
+        return js.obj([("success", js.yes(false)), ("error", js.text("gone with its container"))])
+    }
+    let n = me.next.with({ next => next.fetch_add(1, .Relaxed) })
+    let request = base.fmt(n, "032x")
+    me.mail.with_mutex({ mut m => { let _ = m.asked.insert(request.clone()) } })
+    me.seen.with_mutex({ mut s => s.ops.push(js.word(action, "op")) })
+    me.send(js.obj([("type", js.text("outbound")), ("requestId", js.of(request)), ("action", action.clone())]))
+    let until = clock.after(os.secs(10))
+    let got = task.select<Option<std.json.Value>>({ mut w => {
+        if me.answer_to(request, w) is .Some(v) {
+            return .Some(.Some(v))
+        }
+        if w.at(until) { .Some(.None) } else { .None }
+    } })
+    (got ?? .None) ?? js.obj([("success", js.yes(false)), ("error", js.text("no answer"))])
+}
+
+priv fn Gateway.answer_to(me: Gateway, request: str, w: task.Wait) -> Option<std.json.Value> {
+    me.mail.with_mutex({ mut m => {
+        let one = m.answers.remove(request)
+        if one.is_none() {
+            m.waiting.add(w)
+        }
+        one
+    } })
+}
+
+priv fn serve(play: Play, seen: std.sync.Shared<std.sync.Mutex<Seen>>, ws: wsock.Socket, addr: std.sys.SocketAddr, id: str, secret: str) needs { bridge.All } {
+    let mail = Mail { answers: sorted.Map.new(), asked: sorted.Set.new(), turns: sorted.Map.new(), heard: sorted.Map.new(), next_turn: 0, clarifying: sorted.Set.new(), waiting: task.Waiters.new() }
+    let gw = Gateway { out: chan.Queue.new<wsock.Message>(0), mail: std.sync.Shared.new_mutex(move mail), seen: seen.share(), next: std.sync.Shared.new(std.sync.Atomic.new(1u64)), addr, id: id.clone(), secret: secret.clone() }
+    scope {
+        let writer = fork { writes(ws, gw.out) }
+        gw.send(js.obj([("type", js.text("hello")), ("platform", js.text("relay")), ("botId", js.text(""))]))
+        // bounded by the socket
+        while next_text(ws, seen) is .Some(text) {
+            for line in text.split("\n") {
+                if base.trim(line).is_empty() {
+                    continue
+                }
+                if (try js.parse(line)) is .Ok(f) {
+                    frame(play, gw, f)
+                }
+            }
+        }
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move writer)
+    }
+    gw.out.close()
+    gw.free()
+}
+
+priv fn writes(ws: wsock.Socket, out: chan.Queue<wsock.Message>) needs { bridge.All } {
+    while out.recv() is .Some(m) {
+        if (try ws.send(m)).is_err() {
+            break
+        }
+    }
+    let _ = try ws.close(.None, "")
+}
+
+/// The next text on its dial; none once that has ended, or while it is away
+/// or gone.
+priv fn next_text(ws: wsock.Socket, seen: std.sync.Shared<std.sync.Mutex<Seen>>) -> Option<str> needs { bridge.All } {
+    loop {
+        let look = clock.after(os.ms(20))
+        let m = task.select<Option<Result<wsock.Message, wsock.Error>>>({ mut w => {
+            let one = ws.poll(mut w)
+            if one.is_none() && w.at(look) { .Some(.Some(.Ok(wsock.Message.Pong { bytes: [] }))) } else { one }
+        } }) ?? .None
+        match m {
+            .Some(.Ok(.Text { text })) => return .Some(text.clone()),
+            .Some(.Ok(.Close { code, .. })) => {
+                seen.with_mutex({ mut s => s.closes.push(code ?? 1005) })
+                return .None
+            }
+            .Some(.Ok(_)) => if seen.with_mutex({ mut s => s.away || s.dead }) {
+                return .None
+            },
+            _ => return .None,
+        }
+    }
+}
+
+priv fn frame(play: Play, gw: Gateway, f: std.json.Value) needs { bridge.All } {
+    match js.word(f, "type") {
+        "outbound_result" => {
+            let request = js.word(f, "requestId")
+            gw.tell({ mut m => {
+                if m.asked.remove(request) {
+                    let _ = m.answers.insert(request.clone(), js.at(f, "result").clone())
+                }
+            } })
+        }
+        "interrupt_inbound" => {
+            gw.seen.with_mutex({ mut s => s.interrupts_heard += 1 })
+            gw.hear(js.word(f, "chat_id"), .Interrupt)
+        }
+        "inbound" => inbound(play, gw, f),
+        _ => {}
+    }
+}
+
+priv fn inbound(play: Play, gw: Gateway, f: std.json.Value) needs { bridge.All } {
+    let deaf = gw.seen.with_mutex({ mut s => {
+        if s.deaf { s.dropped += 1 }
+        s.deaf
+    } })
+    if deaf {
+        return
+    }
+    let event = js.at(f, "event").clone()
+    gw.seen.with_mutex({ mut s => s.heard.push(event.clone()) })
+    if js.at(f, "bufferId").as_str() is .Some(b) {
+        gw.send(js.obj([("type", js.text("inbound_ack")), ("bufferId", js.of(b))]))
+    }
+    let chat = js.word(js.at(event, "source"), "chat_id")
+    if js.at(event, "prompt_response") is .Object { .. } {
+        // a structured answer: resolved mid-turn, never chat
+        gw.hear(chat, .Answer(js.word(js.at(event, "prompt_response"), "option_id")))
+        return
+    }
+    let said = js.word(event, "text")
+    let mid = js.word(event, "message_id")
+    if (try said.strip_prefix("/steer ")) is .Ok(words) {
+        // v0.21.6's `_busy_steer_command`: into the running
+        // turn, answered at once, answering the command
+        gw.seen.with_mutex({ mut s => s.steered.push(words.clone()) })
+        play.jobs.go(Job.Steer { gw: gw.share(), chat, mid, words: words.clone() })
+        return
+    }
+    if (try said.strip_prefix("/btw ")) is .Ok(question) {
+        // v0.21.6's `_handle_btw_command`: its start answering
+        // the command, then the answer answering nothing
+        play.jobs.go(Job.Btw { gw: gw.share(), chat, mid, question: question.clone() })
+        return
+    }
+    if gw.mail.with_mutex({ mut m => m.clarifying.contains(chat) }) {
+        // a memo heard as nothing: the clarify keeps waiting
+        if js.items(js.at(event, "media")).len() > 0 && said.contains("'silence.") {
+            return
+        }
+        // its clarify intercept: the words are the clarify's answer
+        gw.hear(chat, .Words(said))
+        return
+    }
+    let n = 0u64
+    let ws = gw.mail.with_mutex({ mut m => {
+        m.next_turn += 1
+        n = m.next_turn
+        let _ = m.turns.insert(chat.clone(), n)
+        let _ = m.heard.insert(n, [])
+        m.waiting.take()
+    } })
+    ws.wake()
+    play.jobs.go(Job.Turn { gw: gw.share(), event, chat, n })
+}
+
+/// Waits `ms` for an interrupt (true when one came).
+priv fn wait(gw: Gateway, chat: str, n: u64, ms: u64) -> bool needs { bridge.All } {
+    let until = clock.after(os.ms(ms))
+    match gw.heard(chat, n, until) {
+        .Some(.Interrupt) => true,
+        .Some(_) => false,
+        // its time, or its turn's place taken
+        .None => clock.now() < until,
+    }
+}
+
+/// The ops a turn sends.
+priv fn react(chat: str, mid: str, emoji: str, remove: bool) -> std.json.Value {
+    js.obj([("op", js.text("react")), ("chat_id", js.of(chat)), ("message_id", js.of(mid)), ("emoji", js.of(emoji)), ("remove", js.of(remove))])
+}
+
+/// A send answering `reply_to`, or nothing.
+priv fn sent(chat: str, content: str, reply_to: Option<str>) -> std.json.Value {
+    js.obj([("op", js.text("send")), ("chat_id", js.of(chat)), ("content", js.of(content)), ("reply_to", js.of(reply_to)), ("metadata", js.obj([]))])
+}
+
+/// The turn's own answer.
+priv fn answered(chat: str, content: str, mid: str) -> std.json.Value {
+    js.obj([("op", js.text("send")), ("chat_id", js.of(chat)), ("content", js.of(content)), ("reply_to", js.of(mid)), ("metadata", js.obj([("reply_to_message_id", js.of(mid)), ("notify", js.yes(true))]))])
+}
+
+priv fn drafted(chat: str, id: u64, content: str, mid: str) -> std.json.Value {
+    js.obj([("op", js.text("draft")), ("chat_id", js.of(chat)), ("draft_id", js.of(id)), ("content", js.of(content)), ("final", js.yes(false)), ("metadata", js.obj([("reply_to_message_id", js.of(mid))]))])
+}
+
+/// `text`'s first word that starts with `prefix`, without it.
+priv fn word_after(text: str, prefix: str) -> Option<str> {
+    for w in base.words(text) {
+        if (try w.strip_prefix(prefix)) is .Ok(rest) {
+            return .Some(rest.clone())
+        }
+    }
+    .None
+}
+
+/// `✅` after its `👀` is off: a turn's end.
+priv fn Gateway.ends(me: Gateway, chat: str, mid: str) needs { bridge.All } {
+    let _ = me.act(react(chat, mid, "👀", true))
+    let _ = me.act(react(chat, mid, "✅", false))
+}
+
+/// An interrupted turn's: `👀` off alone, its session's message answered.
+priv fn Gateway.cut(me: Gateway, chat: str, mid: str) needs { bridge.All } {
+    me.done(chat)
+    let _ = me.act(react(chat, mid, "👀", true))
+}
+
+priv fn Gateway.done(me: Gateway, chat: str) {
+    me.seen.with_mutex({ mut s => { let _ = s.session.remove(chat) } })
+}
+
+priv fn Gateway.interrupted(me: Gateway) {
+    me.seen.with_mutex({ mut s => s.interrupted += 1 })
+}
+
+priv fn Gateway.is_dead(me: Gateway) -> bool {
+    me.seen.with_mutex({ mut s => s.dead })
+}
+
+priv fn turn(gw: Gateway, event: std.json.Value, n: u64) needs { bridge.All } {
+    let chat = js.word(js.at(event, "source"), "chat_id")
+    let mid = js.word(event, "message_id")
+    // A message Hermes takes while its gateway starts is bracketed once,
+    // with nothing inside, as its startup restore queues it, before the
+    // turn's own bracket when it runs (v0.21.5's `_handle_message` and
+    // `_drain_startup_restore_queue`; seen in the real image for the first
+    // turn of a boot only: 👀, 👀 off, ✅, then the turn 1.3 s later). Here
+    // every turn has it, so every test passes the rule that ends a turn.
+    let _ = gw.act(react(chat, mid, "👀", false))
+    let _ = gw.act(react(chat, mid, "👀", true))
+    let _ = gw.act(react(chat, mid, "✅", false))
+    let _ = task.sleep(os.ms(100))
+    let _ = gw.act(react(chat, mid, "👀", false))
+    gw.seen.with_mutex({ mut s => s.begun.push(mid.clone()) })
+    let message = base.trim_start(js.word(event, "text"), "\u{200b}")
+    if message.contains("observed boundary") {
+        boundary(gw, message, chat, mid)
+        return
+    }
+    if message.contains("fail") {
+        // v0.21.5 when its handler raises (`_process_message_background`):
+        // `❌` with nothing said, then its notice as a send answering nothing
+        // (`_notify_turn_error`)
+        let _ = gw.act(react(chat, mid, "👀", true))
+        let _ = gw.act(react(chat, mid, "❌", false))
+        let _ = gw.act(sent(chat, FAILURE, .None))
+        return
+    }
+    let user = js.at(js.at(event, "source"), "user_name").as_str() ?? "?"
+    // as v0.21.5 renders a shared chat's message: the sender, after the
+    // inbound's read-only context when it has one
+    let context: Vec<str> = seq.filter_map(js.items(js.at(event, "context")), { i => js.at(i, "text").as_str() })
+    let rendered = if context.is_empty() {
+        "[$user] $message"
+    } else {
+        "[Recent channel messages]\n${std.text.join(context, "\n")}\n\n[New message]\n[$user] $message"
+    }
+    // its session: a message whose turn was cut before its reply is still
+    // the last one, and this one is folded into it; this one stays there
+    // until its own reply. `text` is what its model acts on (the context
+    // is reference only), `rendered` what it is handed.
+    let text = gw.seen.with_mutex({ mut s => {
+        let (text, rendered) = match s.session.get(chat) {
+            .Some((cut, cut_rendered)) => ("$cut\n\n$message", "$cut_rendered\n\n$rendered"),
+            .None => (message.clone(), rendered.clone()),
+        }
+        let _ = s.session.insert(chat.clone(), (text.clone(), rendered.clone()))
+        s.handed.push((mid.clone(), rendered))
+        text
+    } })
+    let reply = "echo: [$user] $text"
+    if text.contains("narrate") {
+        narrates(gw, text, reply, chat, mid)
+        if text.contains("only") {
+            gw.ends(chat, mid)
+            return
+        }
+    }
+    if text.contains("notice") {
+        let _ = gw.act(sent(chat, STUCK, .None))
+    }
+    if text.contains("tool") {
+        // its progress, as Hermes' sender sends it (no step), then its
+        // calls' ends (`without observations`: none, as with no plugin)
+        let progress = gw.act(sent(chat, "💻 terminal: `ls`", .None))
+        let _ = gw.act(edited(chat, js.word(progress, "message_id"), "💻 terminal: `ls`\n🔍 Searching the web for x"))
+        if !text.contains("without observations") {
+            gw.observe(mid, "call-terminal", "terminal", "ls")
+            gw.observe(mid, "call-search", "web_search", "x")
+        }
+    }
+    if js.at(event, "media_urls") is .List { .. } {
+        let urls = js.items(js.at(event, "media_urls"))
+        let bytes = 0u64
+        for u in urls {
+            if u.as_str() is .Some(u) && download(gw, u) is .Some(b) {
+                bytes += b.len()
+            }
+        }
+        reply = "$reply [media: ${urls.len()} files, $bytes bytes]"
+    }
+    if text.contains("risky") {
+        let .Some(said) = approves(gw, chat, mid, n) else { return }
+        reply = "$reply ($said)"
+    }
+    if text.contains("clarify") {
+        let .Some(chose) = clarifies(gw, text, chat, mid, n) else { return }
+        reply = "$reply (chose: $chose)"
+    }
+    if gw.is_dead() {
+        // cut with its container: its message stays its session's last
+        return
+    }
+    if text.contains("silent") {
+        // its model answered exactly `[SILENT]`: v0.21.7 judges every Relay
+        // message one that needed a reply, so its warning is the reply
+        let _ = gw.act(answered(chat, fragment.bridge.runtime.relay.wire.UNEXPECTED_SILENCE, mid))
+        gw.done(chat)
+        gw.ends(chat, mid)
+        return
+    }
+    if word_after(text, "picture:") is .Some(url) {
+        // an image its tool made, as a model writes one into its answer
+        reply = "$reply\n\n![a cat]($url)"
+    }
+    let ms = gw.seen.with_mutex({ mut s => s.turn_ms })
+    let drafts = if text.contains("slow") { 20u64 } else { 2u64 }
+    for i in 1..drafts + 1 {
+        let chars = std.text.char_count(reply) * i / (drafts + 1)
+        let _ = gw.act(drafted(chat, 1, base.first_chars(reply, std.num.max(chars, 1)), mid))
+        if wait(gw, chat, n, ms) {
+            gw.interrupted()
+            gw.cut(chat, mid)
+            return
+        }
+    }
+    if gw.is_dead() {
+        return
+    }
+    let _ = gw.act(answered(chat, reply, mid))
+    gw.done(chat)
+    let outside = text.contains("outside turn")
+    if outside {
+        gw.ends(chat, mid)
+        let _ = task.sleep(os.ms(100))
+    }
+    if text.contains("send a film") {
+        // past Hermes' own 25 MiB, as a file of its own it sends may be
+        if upload(gw, fragment.bridge.tests.support.big(fragment.bridge.tests.support.BIG_BYTES)) is .Some(url) {
+            let _ = gw.act(filed(chat, "video", url, "a film", mid, .Some("film.mp4")))
+        }
+    } else if text.contains("media") {
+        if upload(gw, b"a picture of a cat") is .Some(url) {
+            let _ = gw.act(filed(chat, "image", url, "a cat", mid, .Some("cat.png")))
+        }
+    }
+    if word_after(text, "image:") is .Some(url) {
+        // a reply's image link, as v0.21.6 sends one (its send_image):
+        // passed through by URL, else the link as text (the base adapter's)
+        let took = gw.act(filed(chat, "image", url, "a cat", mid, .None))
+        if !js.is_true(took, "success") {
+            let _ = gw.act(js.obj([("op", js.text("send")), ("chat_id", js.of(chat)), ("content", js.of("a cat\n$url")), ("reply_to", js.of(mid)), ("metadata", js.obj([("reply_to_message_id", js.of(mid))]))]))
+        }
+    }
+    if !outside {
+        gw.ends(chat, mid)
+    }
+    if text.contains("notice") {
+        let _ = gw.act(sent(chat, REVIEWED, .None))
+    }
+}
+
+priv fn edited(chat: str, id: str, content: str) -> std.json.Value {
+    js.obj([("op", js.text("edit")), ("chat_id", js.of(chat)), ("message_id", js.of(id)), ("content", js.of(content)), ("metadata", js.obj([]))])
+}
+
+priv fn filed(chat: str, kind: str, url: str, content: str, mid: str, filename: Option<str>) -> std.json.Value {
+    let op = js.obj([("op", js.text("send_media")), ("chat_id", js.of(chat)), ("media_kind", js.of(kind)), ("source_url", js.of(url)), ("content", js.of(content)), ("reply_to", js.of(mid)), ("metadata", js.obj([]))])
+    if filename is .Some(name) {
+        js.put(mut op, "filename", js.of(name))
+    }
+    op
+}
+
+/// A tool call's end on the activity socket, and the words said
+/// before the call on this one, with no order between the two: a
+/// quick tool's end can come before those words, even before their
+/// first draft (as real Hermes' did). `with words`: there are such
+/// words, late. `streamed`: then the answer streams, and a memory
+/// update said beside it ends while it does. `many`: 205 calls
+/// first, then two more, each after its words, in order.
+priv fn boundary(gw: Gateway, message: str, chat: str, mid: str) needs { bridge.All } {
+    let calls = if message.contains("many") { 205u64 } else { 1u64 }
+    for n in 0..calls {
+        gw.observe(mid, "call-$n", "terminal", "true")
+    }
+    if message.contains("with words") {
+        let _ = gw.act(notified(chat, NARRATION, mid))
+    }
+    if message.contains("streamed") {
+        let _ = gw.act(drafted(chat, 7, "the final", mid))
+        gw.observe(mid, "call-memory", "memory", "add: likes tea")
+    }
+    if message.contains("many") {
+        let words = [NARRATION, SECOND_NARRATION]
+        for n in 0..words.len() {
+            let _ = gw.act(notified(chat, words[n], mid))
+            gw.observe(mid, "call-after-$n", "terminal", "true")
+        }
+    }
+    let _ = gw.act(notified(chat, "the final answer", mid))
+    gw.ends(chat, mid)
+}
+
+priv fn notified(chat: str, content: str, mid: str) -> std.json.Value {
+    js.obj([("op", js.text("send")), ("chat_id", js.of(chat)), ("content", js.of(content)), ("reply_to", js.of(mid)), ("metadata", js.obj([("notify", js.yes(true))]))])
+}
+
+/// The model's text beside a tool call, as Hermes' stream consumer
+/// delivers it: drafts, then, at the tool boundary, a send answering
+/// the turn that ends the segment; its supported observation reaches
+/// the connector after that send, or (`late`) before it, or (`stalled`)
+/// before it by longer than the bridge holds a step for its words.
+/// `long`: words well past a step's old 300 characters. `only`: the
+/// answer said beside a housekeeping call, which Hermes sends once.
+/// `many`: `NARRATED_CALLS` tool calls, each with its words.
+/// `words-picture:<url>`: the (first call's) words end with that
+/// image (a model showing what its tool made, then working on).
+/// `twice`: two calls, the second's words `SECOND_NARRATION`;
+/// `pause:<ms>`: the second's `send` that long after its observation.
+priv fn narrates(gw: Gateway, text: str, reply: str, chat: str, mid: str) needs { bridge.All } {
+    let rounds = if text.contains("many") { NARRATED_CALLS } else if text.contains("twice") { 2u32 } else { 1u32 }
+    let pause = word_after(text, "pause:").and_then({ move ms => (try ints.u64_radix(ms, 10)).ok() })
+    for round in 1..rounds + 1 {
+        let words = if text.contains("only") {
+            reply.clone()
+        } else if text.contains("long") {
+            long_narration()
+        } else if text.contains("many") {
+            "Checking part $round."
+        } else if round == 2 {
+            SECOND_NARRATION.clone()
+        } else {
+            NARRATION.clone()
+        }
+        if round == 1 && word_after(text, "words-picture:") is .Some(url) {
+            words = "$words\n\n![a cat]($url)"
+        }
+        let half = base.first_chars(words, std.text.char_count(words) / 2)
+        let _ = gw.act(drafted(chat, 7, half, mid))
+        let _ = gw.act(drafted(chat, 7, words, mid))
+        let said = answered(chat, words, mid)
+        let (tool, args) = if text.contains("only") { ("memory", "saved") } else { ("terminal", "echo $round") }
+        if text.contains("late") || text.contains("stalled") {
+            gw.observe(mid, "narrated-$round", tool, args)
+            if text.contains("stalled") {
+                let _ = task.sleep(os.ms(fragment.bridge.limits.STEP_HOLD_MS + 700))
+            }
+            if round == 2 && pause is .Some(ms) {
+                let _ = task.sleep(os.ms(ms))
+            }
+            let _ = gw.act(said)
+        } else {
+            let _ = gw.act(said)
+            gw.observe(mid, "narrated-$round", tool, args)
+        }
+    }
+}
+
+/// An approval, asked and waited for: what became of it, or none when the
+/// turn was interrupted meanwhile (its end said).
+priv fn approves(gw: Gateway, chat: str, mid: str, n: u64) -> Option<str> needs { bridge.All } {
+    let options = js.list([
+        js.obj([("id", js.text("once")), ("label", js.text("Allow Once")), ("style", js.text("primary"))]),
+        js.obj([("id", js.text("session")), ("label", js.text("Allow Session"))]),
+        js.obj([("id", js.text("deny")), ("label", js.text("Deny")), ("style", js.text("danger"))]),
+    ])
+    let prompt = "f00d.${base.fmt(gw.next.with({ next => next.fetch_add(1, .Relaxed) }), "08x")}"
+    let asked = gw.act(prompted(chat, "⚠️ **Dangerous command** `rm -rf x`", "approval", prompt, options))
+    let approval_ms = gw.seen.with_mutex({ mut s => s.approval_ms })
+    let heard = gw.heard(chat, n, clock.after(os.ms(approval_ms)))
+    match heard {
+        .None => {
+            // Hermes v0.21.5 on its approval's timeout (gateway/
+            // run_turn_runner_approval_settle.py): the card edited to say so,
+            // or the notice sent as a message of its own when the edit fails;
+            // the command is BLOCKED, and the turn goes on without it
+            gw.seen.with_mutex({ mut s => s.timed_out += 1 })
+            let notice = "⌛ Approval timed out after 1 hour — the command was NOT run."
+            let took = gw.act(edited(chat, js.word(asked, "message_id"), notice))
+            if !js.is_true(took, "success") {
+                let _ = gw.act(sent(chat, notice, .None))
+            }
+            .Some("not approved")
+        }
+        .Some(.Answer(o)) => {
+            // Hermes confirms in the chat, as an interim send (its
+            // relay adapter's `_EXEC_APPROVAL_LABELS`)
+            let ack = if o == "deny" { "❌ Denied" } else { "✅ Approved $o" }
+            let _ = gw.act(sent(chat, ack, .None))
+            .Some(if o == "deny" { "denied" } else { "approved" })
+        }
+        .Some(.Interrupt) => {
+            gw.interrupted()
+            gw.cut(chat, mid)
+            .None
+        }
+        .Some(.Words(_)) => .Some("not approved"),
+    }
+}
+
+priv fn prompted(chat: str, content: str, kind: str, prompt: str, options: std.json.Value) -> std.json.Value {
+    js.obj([("op", js.text("prompt")), ("chat_id", js.of(chat)), ("content", js.of(content)), ("prompt_kind", js.of(kind)), ("prompt_id", js.of(prompt)), ("options", options.clone()), ("reply_to", .Null), ("metadata", js.obj([]))])
+}
+
+/// Hermes' clarify with choices over Relay (`send_clarify`): a prompt
+/// of `prompt_kind: "clarify"`, its options positional and "Other";
+/// a choice is acked `✅ <choice>`, "Other" asks `✏️ Type your
+/// answer:` and takes the chat's next message as the answer. The choice, or
+/// none when the turn is over (its end said).
+priv fn clarifies(gw: Gateway, text: str, chat: str, mid: str, n: u64) -> Option<str> needs { bridge.All } {
+    let options = js.list([
+        js.obj([("id", js.text("c0")), ("label", js.text("red"))]),
+        js.obj([("id", js.text("c1")), ("label", js.text("blue"))]),
+        js.obj([("id", js.text("other")), ("label", js.text("✏️ Other (type answer)"))]),
+    ])
+    let prompt = "c1a.${base.fmt(gw.next.with({ next => next.fetch_add(1, .Relaxed) }), "08x")}"
+    gw.mail.with_mutex({ mut m => { let _ = m.clarifying.insert(chat.clone()) } })
+    let _ = gw.act(prompted(chat, "❓ Which color?", "clarify", prompt, options))
+    let chose: Option<str> = .None
+    let interrupted = false
+    // bounded: an answer, then at most its words
+    while chose.is_none() {
+        match gw.heard(chat, n, clock.NEVER) {
+            .Some(.Answer(o)) => if o == "other" {
+                let _ = gw.act(sent(chat, "✏️ Type your answer:", .None))
+            } else {
+                let label = if o == "c0" { "red" } else { "blue" }
+                let _ = gw.act(sent(chat, "✅ $label", .None))
+                chose = .Some(label.clone())
+            },
+            .Some(.Words(w)) => chose = .Some(w.clone()),
+            // Hermes' clarify waits through an interrupt (v0.21.6: its
+            // wait never reads one): the turn ends once words let it go
+            .Some(.Interrupt) => {
+                gw.interrupted()
+                interrupted = true
+            }
+            .None => {
+                gw.mail.with_mutex({ mut m => { let _ = m.clarifying.remove(chat) } })
+                gw.cut(chat, mid)
+                return .None
+            }
+        }
+    }
+    gw.mail.with_mutex({ mut m => { let _ = m.clarifying.remove(chat) } })
+    let words = chose ?? ""
+    if interrupted {
+        gw.seen.with_mutex({ mut s => s.clarify_answers.push(words.clone()) })
+        gw.cut(chat, mid)
+        return .None
+    }
+    if text.contains("then call") {
+        // `… then call`: the clarify answered, the model's next response
+        // is a tool call alone: its intent on the activity socket (as
+        // Hermes' post_api_request says it), then the tool runs until an
+        // interrupt stops it
+        let call = js.obj([("position", js.of(0u64)), ("tool_call_id", js.text("call1")), ("tool", js.text("terminal")), ("args", js.text("{}"))])
+        let answer = say_activity(gw.addr, gw.id, gw.secret, js.obj([("turn", js.of(mid)), ("response", js.text("r1")), ("call", call)]))
+        if answer != "called" {
+            base.broken<()>("the relay answers a call: $answer")
+        }
+        gw.seen.with_mutex({ mut s => s.ops.push("called") })
+        // the tool runs: an interrupt stops it
+        loop {
+            match gw.heard(chat, n, clock.NEVER) {
+                .Some(.Interrupt) => break,
+                .None => break,
+                .Some(_) => {}
+            }
+        }
+        gw.interrupted()
+        gw.cut(chat, mid)
+        return .None
+    }
+    .Some(words)
+}
+
+/// An upload to a relay's `/relay/media` as Hermes makes one, its token
+/// that of `id` and `secret`: whether it was taken.
+pub fn upload_to(addr: std.sys.SocketAddr, id: str, secret: str, bytes: [u8]) -> bool needs { bridge.All } {
+    http_to(addr, id, secret, "POST", "/relay/media", .Some("image/png"), bytes).is_some()
+}
+
+/// A file the relay hosts at `url` (`/relay/media/<id>`), fetched as Hermes
+/// fetches an inbound's media, its token that of `id` and `secret`.
+pub fn download_from(addr: std.sys.SocketAddr, id: str, secret: str, url: str) -> Option<Vec<u8>> needs { bridge.All } {
+    let (_, m) = base.split_once(url, "/relay/media/")?
+    http_to(addr, id, secret, "GET", "/relay/media/$m", .None, [])
+}
+
+priv fn http_to(addr: std.sys.SocketAddr, id: str, secret: str, method: str, path: str, content_type: Option<str>, body: [u8]) -> Option<Vec<u8>> needs { bridge.All } {
+    let ask = http.ask(method, "http://${addr.text()}$path").header("authorization", bearer(id, secret)).header("connection", "close").with(body)
+    if content_type is .Some(t) {
+        ask = ask.header("content-type", t).header("x-media-filename", "cat.png")
+    }
+    let client = http.Client.new(http.Options { connect_ns: .Some(os.secs(10)), limit_ns: .Some(os.secs(60)) })
+    let got = try client.whole(ask, 256 * 1024 * 1024)
+    client.free()
+    match got {
+        .Ok(res) => if res.status == 200 { .Some(res.body.clone()) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+priv fn upload(gw: Gateway, bytes: [u8]) -> Option<str> needs { bridge.All } {
+    let body = http_to(gw.addr, gw.id, gw.secret, "POST", "/relay/media", .Some("image/png"), bytes)?
+    let v = (try js.parse_bytes(body)).ok()?
+    .Some("http://${gw.addr.text()}/relay/media/${js.at(v, "id").as_str()?}")
+}
+
+priv fn download(gw: Gateway, url: str) -> Option<Vec<u8>> needs { bridge.All } {
+    download_from(gw.addr, gw.id, gw.secret, url)
+}
+

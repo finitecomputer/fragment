@@ -1,0 +1,430 @@
+/// The request a model is sent, in OpenAI's format (chat completions), as
+/// goose writes it for a model that is not said to see images.
+namespace oi_kit
+
+@derive(Copy, Eq, Show)
+pub enum ThinkingEffort {
+    Off,
+    Low,
+    Medium,
+    High,
+    Max,
+}
+
+/// What a call asks of its model.
+@derive(Eq, Show)
+pub struct ModelConfig {
+    pub model_name: str,
+    pub max_tokens: Option<i32>,
+    /// What the end of its name asked for.
+    pub thinking_effort: Option<ThinkingEffort>,
+}
+
+/// The model `model_name`, an effort at its end (`gpt-5.4-high`) taken off
+/// and kept beside it.
+pub fn ModelConfig.new(model_name: str) -> ModelConfig {
+    let plain = ModelConfig { model_name: model_name.clone(), max_tokens: .None, thinking_effort: .None }
+    if !is_openai_responses_model(model_name) && !supports_xai_reasoning_effort(model_name) { return plain }
+    let .Some((start, last)) = base.rsplit_once(model_name, "-") else { return plain }
+    let effort: ThinkingEffort = match last {
+        "none" => .Off,
+        "low" => .Low,
+        "medium" => .Medium,
+        "high" => .High,
+        "xhigh" => .Max,
+        _ => return plain,
+    }
+    ModelConfig { model_name: start, max_tokens: .None, thinking_effort: .Some(effort) }
+}
+
+/// One tool a request offers (`rmcp::model::Tool`).
+pub struct Tool {
+    pub name: str,
+    pub description: str,
+    /// An object, its members in their order.
+    pub input_schema: std.json.Value,
+}
+
+/// `obj.get(key)`: none when it is not an object or has no such member.
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(found) => .Some(found.to_owned()),
+        .None => .None,
+    }
+}
+
+/// One message as OpenAI's format has it.
+priv struct Written {
+    role: str,
+    content: Option<std.json.Value>,
+    /// None is no such field.
+    tool_calls: Vec<std.json.Value>,
+    tool_call_id: Option<str>,
+    reasoning_content: Option<str>,
+}
+
+priv fn Written.new(role: str) -> Written {
+    Written { role: role.clone(), content: .None, tool_calls: [], tool_call_id: .None, reasoning_content: .None }
+}
+
+priv fn Written.json(w: Written) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [("role", js.text(w.role))]
+    if w.content is .Some(content) { out.push(("content", content.clone())) }
+    if !w.tool_calls.is_empty() { out.push(("tool_calls", js.list(w.tool_calls.clone()))) }
+    if w.tool_call_id is .Some(id) { out.push(("tool_call_id", js.text(id))) }
+    if w.reasoning_content is .Some(reasoning) { out.push(("reasoning_content", js.text(reasoning))) }
+    js.kept(out)
+}
+
+priv fn merge_reasoning_text(prefix: str, suffix: str) -> str {
+    if prefix.is_empty() || suffix.starts_with(prefix) { return suffix.clone() }
+    if suffix.is_empty() || prefix.ends_with(suffix) { return prefix.clone() }
+    "$prefix$suffix"
+}
+
+priv fn tool_call(id: str, name: str, arguments: str, metadata: Option<std.json.Value>) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("id", js.text(id)),
+        ("type", js.text("function")),
+        ("function", js.kept([("name", js.text(name)), ("arguments", js.text(arguments))])),
+    ]
+    if metadata is .Some(metadata) {
+        for pair in js.members(metadata) { fields.push((pair.0.clone(), pair.1.clone())) }
+    }
+    js.kept(fields)
+}
+
+/// The conversation as the messages of a request.
+pub fn format_messages(messages: Vec<Message>) -> Vec<std.json.Value> {
+    let spec: Vec<Written> = []
+    let pending_assistant_reasoning = ""
+    // Reasoning to propagate across consecutive tool-call messages in the same turn.
+    // DeepSeek/Kimi require reasoning_content on every assistant tool-call message.
+    let tool_call_turn_reasoning = ""
+    let saw_tool_response = false
+
+    for message in messages {
+        if message.role == .User {
+            pending_assistant_reasoning = ""
+            saw_tool_response = message.is_tool_response()
+            if !saw_tool_response { tool_call_turn_reasoning = "" }
+        }
+
+        // A new assistant message after tool results creates a new turn.
+        // Prevents reasoning from the previous turn leaking into the new one.
+        if message.role == .Assistant && saw_tool_response {
+            tool_call_turn_reasoning = ""
+            saw_tool_response = false
+        }
+
+        let converted = Written.new(match message.role {
+            .User => "user",
+            .Assistant => "assistant",
+        })
+        let output: Vec<Written> = []
+        let texts: Vec<str> = []
+        let reasoning_text = ""
+
+        for content in message.content {
+            match content {
+                .Text(text) => if !text.is_empty() { texts.push(text.clone()) },
+                .Thinking { thinking, .. } => reasoning_text.push(thinking),
+                .CreditsExhausted { .. } | .Error { .. } => {}
+                .ToolRequest(request) => converted.tool_calls.push(match request.tool_call {
+                    .Ok(call) => tool_call(request.id, sanitize_function_name(call.name), call.arguments.encode(), request.metadata),
+                    // An unparseable tool call still needs a valid assistant
+                    // `tool_calls` entry. Emitting the error as a bare `role:"tool"`
+                    // message (the old behavior) leaves the paired tool response —
+                    // which carries the parse error — as an orphan `role:"tool"` with
+                    // no preceding assistant `tool_calls`, which strict
+                    // OpenAI-compatible APIs reject. Emit a placeholder call with the
+                    // same id so the history stays well-formed; the error rides on the
+                    // following tool response.
+                    .Err(_) => tool_call(request.id, "unparseable_tool_call", "{}", .None),
+                }),
+                .ToolResponse(response) => {
+                    let text = match response.tool_result {
+                        .Ok(result) => std.text.join(result.content, " "),
+                        // A tool result error is shown as output so the model can interpret the error message
+                        .Err(e) => "The tool call returned the following error:\n${e.words()}",
+                    }
+                    output.push(Written { content: .Some(js.text(text)), tool_call_id: .Some(response.id.clone()), ..Written.new("tool") })
+                }
+            }
+        }
+
+        if !texts.is_empty() {
+            converted.content = .Some(js.text(std.text.join(texts, "\n")))
+        } else if message.role == .Assistant && !converted.tool_calls.is_empty() {
+            // Some strict OpenAI-compatible providers require "content" to be present
+            // (even as null) when tool_calls are provided. See #6717.
+            converted.content = .Some(.Null)
+        }
+
+        let has_message_payload = converted.content.is_some() || !converted.tool_calls.is_empty()
+
+        if message.role == .Assistant {
+            if !has_message_payload && output.is_empty() && !reasoning_text.is_empty() {
+                pending_assistant_reasoning.push(reasoning_text)
+                continue
+            }
+
+            if !pending_assistant_reasoning.is_empty() {
+                reasoning_text = merge_reasoning_text(pending_assistant_reasoning, reasoning_text)
+                pending_assistant_reasoning = ""
+            }
+
+            if !converted.tool_calls.is_empty() && reasoning_text.is_empty() {
+                reasoning_text = tool_call_turn_reasoning.clone()
+            } else {
+                // Carry reasoning forward even through non-tool assistant messages
+                // (e.g., a visible text chunk that's is sent before a tool-call chunk
+                // in the same streaming turn). An empty reasoning_text is equivalent
+                // to clear.
+                tool_call_turn_reasoning = reasoning_text.clone()
+            }
+        }
+
+        // Include reasoning_content only when non-empty. Kimi rejects empty
+        // reasoning_content (""), so we must omit it entirely.
+        if !reasoning_text.is_empty() { converted.reasoning_content = .Some(reasoning_text) }
+
+        if has_message_payload { spec.push(converted) }
+        for written in output { spec.push(written.clone()) }
+    }
+
+    merge_split_tool_call_messages(spec).map({ w => w.json() })
+}
+
+/// The agent splits a single assistant response with N tool_calls into N
+/// interleaved `asst(TC)/tool` pairs, cloning `reasoning_content` onto each.
+/// This function merges them back into one assistant message with all tool_calls,
+/// followed by the tool results — the standard OpenAI format.
+///
+/// Only merges when `reasoning_content` is present and matches, since that is
+/// the only signal that messages were split from the same turn.
+priv fn merge_split_tool_call_messages(messages: Vec<Written>) -> Vec<Written> {
+    let merged: Vec<Written> = []
+    let i = 0u64
+    while i < messages.len() {
+        let first = messages[i].clone()
+        i += 1
+        if first.role != "assistant" || first.tool_calls.is_empty() || first.reasoning_content.is_none() {
+            merged.push(first)
+            continue
+        }
+
+        let collected: Vec<Written> = []
+        // a tool's answer, then another part of the same assistant message
+        while i + 1 < messages.len() && messages[i].role == "tool" && is_split(messages[i + 1], first.reasoning_content) {
+            collected.push(messages[i].clone())
+            for call in messages[i + 1].tool_calls { first.tool_calls.push(call.clone()) }
+            i += 2
+        }
+        merged.push(first)
+        for written in collected { merged.push(written.clone()) }
+    }
+    merged
+}
+
+priv fn is_split(next: Written, reasoning: Option<str>) -> bool {
+    let has_no_content = match next.content {
+        .None => true,
+        .Some(content) => content.is_null() || content.as_str() == .Some(""),
+    }
+    next.role == "assistant" && !next.tool_calls.is_empty() && has_no_content && next.reasoning_content == reasoning
+}
+
+priv fn format_tools(tools: Vec<Tool>) -> Vec<std.json.Value> fails { base.Oops } {
+    let tool_names: sorted.Set<str> = sorted.Set.new()
+    let result: Vec<std.json.Value> = []
+
+    for tool in tools {
+        if !tool_names.insert(tool.name.clone()) { fail base.oops("Duplicate tool name: ${tool.name}") }
+        let parameters = tool.input_schema.clone()
+        ensure_valid_json_schema(mut parameters)
+        result.push(js.kept([
+            ("type", js.text("function")),
+            ("function", js.kept([
+                ("name", js.text(tool.name)),
+                ("description", js.text(tool.description)),
+                ("parameters", parameters),
+                ("strict", js.yes(false)),
+            ])),
+        ]))
+    }
+
+    result
+}
+
+/// Ensures that the given JSON value follows the expected JSON Schema structure.
+priv fn ensure_valid_json_schema(mut schema: std.json.Value) {
+    if member(schema, "type").is_none() { js.place(mut schema, "type", js.text("object")) }
+    sanitize_schema_node(mut schema)
+}
+
+priv fn sanitize_schema_node(mut node: std.json.Value) {
+    if !node.is_object() { return }
+
+    // Moonshot's walle validator rejects `oneOf` behind a `$ref` as
+    // "infinite recursion" because its termination check only traverses
+    // `anyOf`. The two are interchangeable for tool-argument schemas, so
+    // emit the more widely supported form.
+    if member(node, "anyOf").is_none() {
+        if js.swap_out(mut node, "oneOf") is .Some(one_of) { js.place(mut node, "anyOf", one_of) }
+    }
+
+    normalize_nullable(mut node)
+
+    if js.word(node, "type") == "object" {
+        if member(node, "properties").is_none() { js.place(mut node, "properties", js.kept([])) }
+        if member(node, "required").is_none() { js.place(mut node, "required", js.list([])) }
+    }
+
+    for key in ["properties", "$$defs", "definitions"] {
+        if member(node, key) is .Some(children) {
+            if children.is_object() {
+                js.place(mut node, key, js.kept(js.members(children).map({ pair => (pair.0.clone(), sanitized(pair.1)) })))
+            }
+        }
+    }
+    for key in ["anyOf", "allOf", "prefixItems"] {
+        if member(node, key) is .Some(children) {
+            if children.is_array() { js.place(mut node, key, js.list(js.items(children).map({ child => sanitized(child) }))) }
+        }
+    }
+    for key in ["items", "additionalProperties"] {
+        if member(node, key) is .Some(child) {
+            if child.is_object() { js.place(mut node, key, sanitized(child)) }
+        }
+    }
+}
+
+priv fn sanitized(node: std.json.Value) -> std.json.Value {
+    let node = node.clone()
+    sanitize_schema_node(mut node)
+    node
+}
+
+priv fn is_null_type(v: std.json.Value) -> bool {
+    js.word(v, "type") == "null"
+}
+
+/// Normalizes nullable type representations that some providers (e.g. Vertex Gemini via Bifrost)
+/// don't support:
+/// - `"type": ["integer", "null"]` → `"type": "integer"` (drops the null variant)
+/// - `"anyOf": [T, {"type": "null"}]` → T (unwraps to the non-null schema)
+///
+/// Optional-ness is already conveyed by the field being absent from `required`.
+priv fn normalize_nullable(mut schema: std.json.Value) {
+    // Handle type: ["T", "null"] array form (schemars 1.x style for nullable primitives)
+    if member(schema, "type") is .Some(types) {
+        if types.is_array() {
+            let non_null = js.items(types).filter({ t => t.as_str() != .Some("null") })
+            if non_null.len() == 1 {
+                js.place(mut schema, "type", non_null[0].clone())
+                return
+            }
+        }
+    }
+
+    // Handle anyOf: [T, {type: "null"}] form — merge the non-null variant's fields
+    // into the current object (preserving sibling keys like "description" or "default")
+    // rather than replacing the whole schema.
+    let .Some(any_of) = js.swap_out(mut schema, "anyOf") else { return }
+    let variants = js.items(any_of)
+    if variants.len() == 2 {
+        let non_null: Option<std.json.Value> = if is_null_type(variants[0]) { .Some(variants[1].clone()) } else if is_null_type(variants[1]) { .Some(variants[0].clone()) } else { .None }
+        if non_null is .Some(replacement) {
+            if replacement.is_object() {
+                for pair in js.members(replacement) {
+                    if member(schema, pair.0).is_none() { js.place(mut schema, pair.0, pair.1.clone()) }
+                }
+                return
+            }
+        }
+    }
+    // Put it back if we couldn't simplify
+    js.place(mut schema, "anyOf", any_of)
+}
+
+/// The request itself, streamed.
+pub fn create_request(model_config: ModelConfig, system: str, messages: Vec<Message>, tools: Vec<Tool>) -> std.json.Value fails { base.Oops } {
+    let (model_name, legacy_reasoning_effort) = extract_reasoning_effort(model_config.model_name)
+    let known = canonical_model(model_name)
+    let is_reasoning_model = match known {
+        .Some(known) => known.openai && known.reasoning,
+        .None => is_openai_responses_model(model_name),
+    }
+    let supports_xai_effort = supports_xai_reasoning_effort(model_name)
+    let reasoning_effort: Option<str> = if is_reasoning_model {
+        match model_config.thinking_effort {
+            .Some(effort) => openai_reasoning_effort_for_thinking(known, effort),
+            .None => legacy_reasoning_effort,
+        }
+    } else if supports_xai_effort {
+        model_config.thinking_effort.map({ move effort => xai_reasoning_effort_for_thinking(model_name, effort) })
+    } else {
+        .None
+    }
+
+    let system_role = if is_reasoning_model { "developer" } else { "system" }
+    let messages_array: Vec<std.json.Value> = [Written { content: .Some(js.text(system)), ..Written.new(system_role) }.json()]
+    for message in format_messages(messages) { messages_array.push(message.clone()) }
+    let tools_spec = format_tools(tools)?
+
+    let payload: Vec<(str, std.json.Value)> = [("model", js.text(model_name)), ("messages", js.list(messages_array))]
+    if reasoning_effort is .Some(effort) { payload.push(("reasoning_effort", js.text(effort))) }
+    if !tools_spec.is_empty() {
+        payload.push(("tools", js.list(tools_spec)))
+        // Some OpenAI-compatible backends default to "none" when tools are sent
+        // without tool_choice, so the model never calls them. "auto" is the
+        // OpenAI default.
+        payload.push(("tool_choice", js.text("auto")))
+    }
+    // Only emit max_tokens / max_completion_tokens when the host has
+    // supplied a value. For unknown models on OpenAI-compatible endpoints
+    // omitting the field lets the server use its own max.
+    if model_config.max_tokens is .Some(max_tokens) {
+        payload.push((if is_reasoning_model { "max_completion_tokens" } else { "max_tokens" }, js.of(max_tokens)))
+    }
+    payload.push(("stream", js.yes(true)))
+    payload.push(("stream_options", js.kept([("include_usage", js.yes(true))])))
+    js.kept(payload)
+}
+
+/// Maps Goose's effort levels to values accepted by xAI Chat Completions.
+priv fn xai_reasoning_effort_for_thinking(model_name: str, effort: ThinkingEffort) -> str {
+    let name = model_name.ascii_lower_str()
+    match effort {
+        .Off => if name.starts_with("grok-4.3") { "none" } else { "low" },
+        .Low => "low",
+        .Medium => if name.starts_with("grok-3-mini") { "high" } else { "medium" },
+        .High | .Max => "high",
+    }
+}
+
+priv fn openai_reasoning_effort_for_thinking(known: Option<Known>, effort: ThinkingEffort) -> Option<str> {
+    let preferred: Vec<str> = match effort {
+        .Off => ["none", "minimal", "low"],
+        .Low => ["low", "minimal", "medium", "high", "xhigh"],
+        .Medium => ["medium", "high", "low", "xhigh"],
+        .High => ["high", "medium", "xhigh", "low"],
+        .Max => ["max", "xhigh", "high", "medium", "low"],
+    }
+    // For aliases without catalog effort options, send only widely supported
+    // levels. Catalog entries override this fallback, including `none` and `max`.
+    let efforts = match known {
+        .Some(known) => known.efforts.clone() ?? "low,medium,high",
+        .None => "low,medium,high",
+    }.split(",")
+    preferred.find({ level => efforts.any({ e => e == level }) })
+}
+
+priv const MAX_FUNCTION_NAME_LENGTH: u64 = 128
+
+pub fn sanitize_function_name(name: str) -> str {
+    base.first_chars(base.map_chars(name, { c =>
+        if (c < 0x80 && std.text.is_ascii_alnum(c.to_u8())) || c == '_' || c == '-' { c } else { std.text.Char('_') }
+    }), MAX_FUNCTION_NAME_LENGTH)
+}

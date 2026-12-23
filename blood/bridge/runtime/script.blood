@@ -1,0 +1,1596 @@
+/// The `script` runtime: a deterministic agent that answers from rules, so
+/// the platform's lanes run with no agent runtime at all (the stub image,
+/// and the proof that the platform holds nothing Hermes-specific). Each
+/// turn is a pure function of its message. A rule is said by a word of it
+/// that starts with the rule's (past an opening bracket, parenthesis or
+/// quote: `slowly`, `[SILENT]`), never by text inside a word, so what a
+/// command carries (a token, a URL) says no rule by chance (`says`):
+///
+/// - default: two drafts, then the reply `echo: [<asker>] <text>`;
+/// - `tool`: a tool call said before it runs (`turn.call`: `search`, a
+///   `web` one, the message's first 40 characters its args), its words
+///   before it (`Let me look.`), a reply of their own, then (`slow`:
+///   `CALL_PACES` paces on) its step (ok, an excerpt), then the reply;
+/// - `approve` or `risky`: a step, then a prompt (`once`, `deny`) the
+///   owner answers; the reply says `(approved)`, `(denied)`, or
+///   `(not approved)` once it expired;
+/// - `code-card`: a card whose one option, `code`, is answered on the agent's
+///   computer, never in a record (`PromptOption::computer`, as a sign-in's
+///   code is); the reply says `(took N characters)`, never what they were,
+///   or `(took nothing)` once it expired;
+/// - `choose`: a prompt of choices (`c0` Basil, `c1` Mint) and `other`, answered
+///   in words, as Hermes' clarify asks it; the reply says `(chose: <the
+///   label, or the words>)`, or `(chose: nothing)` once it expired. `other`
+///   answered with no words asks "Type your answer:" as `ask-me` does; its
+///   owner's message while it is open is `other` with its words;
+/// - `ask-me`: the reply's first part asks "What should I call it?", and the
+///   turn waits for the asker's next message (`Event::Asked`), then ends
+///   saying `(told: <their words>)` (files sent with an answer are lines of
+///   its words, each where it is: the driver's);
+/// - `slow`: twenty drafts, `pace` apart, before the reply (for Stop);
+/// - `fail`: the turn ends as an error;
+/// - `silent`: the turn ends with no reply;
+/// - `draw`: the reply carries a file (`drawing.txt`);
+/// - `speak`: the reply carries a voice reply (`speech.mp3`, `SPOKEN_SECS`
+///   of silence as an MP3, as Hermes' `text_to_speech` makes one);
+/// - `notice`: a notice before the reply (`info`, "Compressing context"),
+///   and one after the turn's end (`memory`, "Self-improvement review:
+///   Memory updated"), as Hermes sends its review once its turn is done;
+/// - `fetch <url> with <value> [in <header> | in query <param> | as
+///   basic <user>]`: the guest's own request, as any SDK sends one, with no
+///   header of ours, over `https://` (trusting the containers' CA, as an
+///   image does) or plain `http://`: `<value>` is `$<NAME>`, the agent's credential in that
+///   environment variable as `GET /api/computer` lists it now, or a literal;
+///   it goes in a header (`authorization: Bearer …` unless named), a query
+///   parameter, or basic auth's password beside `<user>`; with `posting
+///   <json>` (the rest of the message) it is a POST of that JSON (`putting`
+///   a PUT, `deleting` a DELETE), else a GET. The reply is the answer's
+///   status and its first 300 characters (the computer's swap, decisions
+///   22 and 37). `fetch … then fetch …` makes each in turn, in one turn,
+///   each answer said; `$TURN` anywhere in it is this turn's id;
+/// - `credentials`: what the agent's guest is given now (`GET
+///   /api/computer`): each credential's provider, its environment variables
+///   and its placeholder (and `models at <base>` for a provider that serves
+///   models), `; ` between;
+/// - `fill-data <path> <MiB> [text]`: a file of `<MiB>` MiB (at most 256,
+///   bytes that do not compress) at `<path>` under the data root, as a
+///   download or a build would leave one (the lanes' Storage:
+///   docs/computers.md, "Room to restore"); with `text`, numbered lines
+///   instead, which a save's compressor shrinks to almost nothing (a
+///   stand-in store that holds no big object still saves many GB of them).
+///   The reply: `filled <path> <bytes>`, or `fill refused: <why>`;
+/// - `crowd <MiB>`: the container's disk left with at most `<MiB>` MiB
+///   free, by a file outside the data, allocated and never written (no
+///   save holds it; a container snapshot may): a computer whose restored
+///   `/data` takes its disk, whose move onto a disk waits for room
+///   (FIN-1204). It replaces the one before, so more MiB than are free
+///   takes nothing back; it never leaves less than 256 MiB free. Refused
+///   on a disk bigger than a container's own (this host's, under Docker).
+///   The reply: `crowded <bytes free>`, or
+///   `crowd refused: <why>`;
+/// - `write <path> <text>`: the text in the file `<path>` under the data
+///   root (`/data`), and `read <path>`: that file's text, or `none` (what a
+///   save kept, and left out);
+/// - `think <text>`: one model call through the computer's model intercept
+///   (`$FRAGMENT_MODEL`, naming no model: the deployment's default route,
+///   as the agent): the reply is the model's answer; `think as <key>
+///   <text>` names its agent by its key alone, `Authorization: Bearer
+///   <key>`, as an OpenAI SDK does; `think on <model> <text>` names
+///   `<model>` (a model's id, or any name);
+/// - `models`: what the intercept lists (`GET /v1/models`, no agent named:
+///   as Hermes' `/model` asks it) and the deployment's routes as the
+///   computer's view lists them (`GET /api/computer`'s `models`, as this
+///   image reads them): the reply is `models: <ids, comma between>; given:
+///   <the view's, as JSON>`;
+/// - `transcribe <words> [as <key>] [header <agent>]`: a voice memo that
+///   says `<words>` (a WAV the Workers AI fake reads them from) sent through
+///   the intercept as an OpenAI SDK sends one, `POST
+///   /v1/audio/transcriptions` with `model` `whisper`, its agent named by
+///   its key (`agent:<itself>` unless `as` names another) and, with
+///   `header`, by `x-fragment-agent` too: the reply is `heard: <the text>`,
+///   or the refusal's status and its first 300 characters;
+/// - `decide <text>`: one decision through the intercept, `POST
+///   /v1/decide`, as a tool the agent built would make it, its agent named
+///   by its key (`agent:<itself>`): whether `<text>` is a snack, on
+///   clef-flash; `decide heard <words>`: whether a voice memo saying
+///   `<words>`, sent inline, is, on clef-omni. The reply is `decided:
+///   <model id> snack <probability>`, or `decide refused: <status> <its
+///   first 300 characters>`;
+/// - `schedule add <minute> <hour> <day> <month> <weekday> <text>`,
+///   `schedule list`, `schedule rm <id>`: the agent's scheduled records on
+///   its own fragment through the platform, as the agent acting for its
+///   owner (`fragment schedule` on a computer; docs/api.md, "Scheduled
+///   records"), `add` a routine in this chat: the reply is `schedule added
+///   <id>` (`schedule had <id>`: the same one was there), `schedules: <id>
+///   <cron> by <who>; …`, `schedule removed <id>`, or `schedule refused:
+///   <the refusal>`;
+/// - `door link <ticket>`, `door say <text>`, `door forge <text>`, `door
+///   other <text>`: an agent's door as SimpleX's is (fragment_core::door),
+///   for the platform's lanes: a link's or an adoption's ticket (its JSON, as the owner's
+///   Settings made it) checked as the bridge checks one, then redeemed with
+///   a door key the script makes (kept while it runs); a relayed record
+///   that key signs, posted on this chat; one with no door's signature
+///   (only the agent's own key's, as every request of its is); one signed
+///   by a key that is no door's; `door bind <fragment>`: the agent asking,
+///   for its owner, to bind that connector as its own door; `door poke
+///   <fragment> <secret|files|token|seen|propose|visibility|invite|rotate|status>
+///   [itself]`: the agent asking, for its owner (or as itself), to do an
+///   editor's or a sharer's thing there (`Api::poke`). The reply is `door
+///   linked`, `door said <seq>`, `door bound`, `door poked <what>` (and
+///   `, its share link shown` when the answer holds it), or `door
+///   refused: <why>`;
+/// - `vault-ask [--replace] <name> <host|-> <why>`: its person asked for a
+///   secret with the fragment CLI, `fragment vault ask <name> --to <host>
+///   --why <why> [--replace]` (`-`: no host), as the agent,
+///   the turn waiting on their card: the reply is `vault-asked <state>
+///   <placeholder, or none>`, or `vault-ask refused: <why>`;
+/// - `ask <agent> <words>`: another agent of its computer asked `<words>`
+///   with the fragment CLI, `fragment ask --return-to <this chat>`, as the
+///   agent acting for its owner, as our Hermes image's `fragment_ask` runs
+///   it: the question posted in the two agents' chat with their owner, and
+///   its answer back here once that agent's turn is over, as a turn of this
+///   agent's own (docs/chat-records.md, "An ask"). Its post id is the
+///   turn's, so a turn read again asks once. The reply: `asked <its name>`,
+///   or `ask refused: <why>`;
+/// - `sync <fragment> <MiB>`: a file of `<MiB>` MiB (`big.bin`, the same
+///   bytes every time) synced into `<fragment>` with the fragment CLI,
+///   `fragment sync`, as the agent acting for its owner, as its terminal
+///   would: a large file's bytes go up through the egress as a blob, its
+///   pointer to git. The reply: `synced <sha256> <bytes>`, or `sync
+///   refused: <why>`;
+/// - a message with attachments: the reply names them;
+/// - a turn told something first (`TurnStart::note`: its agent's turn before
+///   it in the chat was cut by a restart): the reply ends with
+///   `\n\n(told: <the note>)`;
+/// - `@<name>` of another agent in the reply's text hands off to it, as
+///   any reply's does (the bridge reads mentions, not this runtime);
+/// - `steer-me`: the turn drafts `waiting to be steered…` and waits (at
+///   most `STEER_WAIT`) for a `/steer` said beside it (`Command::Aside`),
+///   then its reply ends `(steered: <its words>)`, or `(steered: nothing)`;
+/// - a message quoting another (`TurnStart::quote`): the reply ends
+///   `(quoting: <its text>)`, and `(quoting itself: …)` for its own;
+/// - a command of its menu (`MENU`): the reply `ran /<name> <args>`, no
+///   drafts; one said beside a turn that is not a `/steer` into it (`/btw`)
+///   is answered as a message of its own, `aside: <the command>`.
+///
+/// A Stop ends the turn as `stopped` at its next draft.
+namespace fragment.bridge.runtime.script
+
+/// How long `speak`'s voice reply plays.
+pub const SPOKEN_SECS: u32 = 3
+
+/// The scripted agent's commands: one of each way the bridge carries one
+/// (`How`), so the platform's lanes run each with no agent runtime.
+pub const MENU: [fragment.bridge.runtime.MenuItem; 7] = [
+    fragment.bridge.runtime.MenuItem { name: "usage", description: "Say what it has done", args: .None, how: fragment.bridge.runtime.How.Turn, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "model", description: "Show or change the model", args: .Some("Model name"), how: fragment.bridge.runtime.How.Turn, refuse: [("--global", "this chat's alone")] },
+    fragment.bridge.runtime.MenuItem { name: "new", description: "Start over in this chat", args: .None, how: fragment.bridge.runtime.How.Restart, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "stop", description: "Stop what it is doing here", args: .None, how: fragment.bridge.runtime.How.Stop, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "steer", description: "Tell the running turn something", args: .Some("What to tell it"), how: fragment.bridge.runtime.How.Steer, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "queue", description: "Queue a message for its next turn", args: .Some("The message"), how: fragment.bridge.runtime.How.Message, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "btw", description: "Ask something beside what it does", args: .Some("The question"), how: fragment.bridge.runtime.How.Aside, refuse: [] },
+]
+
+/// How long a `steer-me` turn waits for its `/steer`.
+priv const STEER_WAIT: u64 = os.secs(60)
+
+pub struct ScriptConfig {
+    /// The wait between a turn's drafts.
+    pub pace: u64,
+    /// Where files it writes go (scratch).
+    pub scratch: str,
+    /// What `write` and `read` name paths under (`/data`: what a computer
+    /// keeps).
+    pub data: str,
+    /// Its memory of each agent's chats, as Hermes' profile is (`<memory>/
+    /// <agent>`: `Runtime::memory`). It remembers nothing there itself, so
+    /// its turns are told what Hermes' would be when that memory is behind.
+    /// None: it keeps none.
+    pub memory: Option<str>,
+}
+
+/// A path `write` and `read` take: relative, at most eight parts of
+/// letters, digits and `._-`, none of them `.` or `..`.
+priv fn data_path(root: str, rel: str) -> Option<str> {
+    let parts: Vec<str> = rel.split("/")
+    let ok = parts.len() <= 8 && parts.all({ p => !p.is_empty() && p != "." && p != ".." && p.len() <= 64 && std.bytes.of_str(p).all({ b => std.text.is_ascii_alnum(b) || seq.has(b"._-", b) }) })
+    if ok { .Some(paths.join(root, rel)) } else { .None }
+}
+
+/// `write <path> <text>`: the text in a file under the data root, synced
+/// before it says so (a write a computer's disk acknowledged: what its
+/// lane's crashes must never lose).
+priv fn write_data(root: str, rest: str) -> str needs { bridge.All } {
+    let (rel, text) = base.split_once(rest, " ") ?? (rest.clone(), "")
+    let .Some(path) = data_path(root, rel) else { return "write refused: ${base.quoted(rel)} is no path under the data" }
+    match (try write_synced(path, text)) {
+        .Ok(_) => "wrote $rel",
+        .Err(e) => "write failed: $e",
+    }
+}
+
+/// `text` in the file `path`, its folder made, on its disk.
+priv fn write_synced(path: str, text: str) needs { bridge.All } fails { os.Error } {
+    if paths.parent(path) is .Some(dir) {
+        files.create_dir_all(dir)?
+    }
+    let f = files.create(path)?
+    let wrote: Result<(), os.Error> = try {
+        f.write_all(std.bytes.of_str(text))?
+        f.sync_all()?
+    }
+    f.close()
+    wrote?
+}
+
+priv const AT_STOP_MAX: u64 = 16
+
+/// `at-stop <path> <text>`: `write`'s, made when its bridge stops, before
+/// its disk's final flush: a write only that flush ships (FIN-783's lane).
+priv fn at_stop(root: str, rest: str) -> str needs { bridge.All } {
+    let (rel, _) = base.split_once(rest, " ") ?? (rest.clone(), "")
+    if data_path(root, rel).is_none() {
+        return "at-stop refused: ${base.quoted(rel)} is no path under the data"
+    }
+    let kept = bridge.look({ s => s.at_stop.with({ mut kept =>
+        if kept.len() < AT_STOP_MAX { kept.push((root.clone(), rest.clone())); true } else { false }
+    }) })
+    if !kept {
+        return "at-stop refused: $AT_STOP_MAX kept already"
+    }
+    "at stop: $rel"
+}
+
+/// The writes `at-stop` kept, made now (its bridge's stop), each synced.
+pub fn write_at_stop() needs { bridge.All } {
+    let kept = bridge.look({ s => s.at_stop.with({ mut kept => std.mem.take(mut kept) }) })
+    for (root, rest) in kept {
+        let said = write_data(root, rest)
+        fragment.bridge.log.event("script.at_stop", js.obj([("said", js.of(said))]))
+    }
+}
+
+/// The most `linger-at-stop` asks: past any unsaved bound a lane runs.
+priv const LINGER_S_MAX: u64 = 3_600
+
+/// `linger-at-stop <seconds>`: its bridge stays up that long past its
+/// disk's final flush, at most `LINGER_S_MAX`, as a guest that has shipped
+/// everything and posted its clean head but does not exit (FIN-1194's
+/// lane). The stub's bridge is its container's init, so its container
+/// stays up with it, until the platform destroys it.
+priv fn linger_at_stop(rest: str) -> str needs { bridge.All } {
+    match (try ints.u64_radix(rest, 10)) {
+        .Ok(s) if (s >= 1 && s <= LINGER_S_MAX) => {
+            bridge.look({ k => k.linger_s.store(s, .SeqCst) })
+            "linger at stop: $s s"
+        }
+        _ => "say `linger-at-stop <seconds>`, 1 to $LINGER_S_MAX",
+    }
+}
+
+/// The wait `linger-at-stop` asked for, made now (its bridge's stop, past
+/// its final flush): every exit path that reaches it waits until the same
+/// end, counted from the first. Nothing when none was asked.
+pub fn linger() needs { bridge.All } {
+    let s = bridge.look({ k => k.linger_s.load(.SeqCst) })
+    if s == 0 {
+        return
+    }
+    let ends = clock.after(os.secs(s))
+    let (until, first) = bridge.look({ k => k.linger_until.with({ mut u =>
+        if u is .Some(set) { (set, false) } else { u = .Some(ends); (ends, true) }
+    }) })
+    if first {
+        fragment.bridge.log.event("script.linger_at_stop", js.obj([("s", js.of(s))]))
+    }
+    let _ = task.sleep(until.saturating_sub(clock.now()))
+}
+
+/// `fill-data <path> <MiB> [text]`: a file of that many MiB under the data
+/// root, at most `FILL_MIB_MAX`, of bytes that do not compress, or with
+/// `text` of numbered lines that do.
+priv fn fill_data(root: str, rest: str) -> str needs { bridge.All } {
+    let words = base.words(rest)
+    let .Some((rel, mib)) = named_count(words, FILL_MIB_MAX) else {
+        return "say `fill-data <path> <MiB> [text]`, at most $FILL_MIB_MAX"
+    }
+    let text = words.len() > 2
+    if text && words[2] != "text" {
+        return "fill refused: ${base.quoted(words[2])} is not `text`"
+    }
+    let .Some(path) = data_path(root, rel) else { return "fill refused: ${base.quoted(rel)} is no path under the data" }
+    let len = mib * 1024 * 1024
+    // numbered lines, each its own, which a compressor shrinks; or
+    // xorshift: the same bytes every time, which no compressor shrinks
+    let bytes = if text { lines_numbered(rel, len) } else { shuffled_bytes(len) }
+    match (try write_made(path, bytes)) {
+        .Ok(_) => "filled $rel ${bytes.len()}",
+        .Err(e) => "fill refused: $e",
+    }
+}
+
+priv const FILL_MIB_MAX: u64 = 256
+
+/// The first two of `words`: a name, and how many (1 to `max`).
+priv fn named_count(words: [str], max: u64) -> Option<(str, u64)> {
+    if words.len < 2 {
+        return .None
+    }
+    let n = (try ints.u64_radix(words[1], 10)).ok()?
+    if n >= 1 && n <= max { .Some((words[0].clone(), n)) } else { .None }
+}
+
+/// `len` bytes of an xorshift.
+priv fn shuffled_bytes(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let x = 0x2545_f491_4f6c_dd1du64
+    for _ in 0..len {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        out.push((x & 0xff).to_u8())
+    }
+    out
+}
+
+/// The first `len` bytes of `rel`'s numbered lines.
+priv fn lines_numbered(rel: str, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len + 256)
+    let n = 0u64
+    while out.len() < len {
+        out.push_bytes(std.bytes.of_str("$rel line ${base.fmt(n, "012")}\n"))
+        n += 1
+    }
+    out.truncate(len)
+    out
+}
+
+/// `bytes` in the file `path`, its folder made.
+priv fn write_made(path: str, bytes: [u8]) needs { bridge.All } fails { os.Error } {
+    if paths.parent(path) is .Some(dir) {
+        files.create_dir_all(dir)?
+    }
+    files.write(path, bytes)?
+}
+
+/// `fill-files <folder> <count>`: that many small files under a folder
+/// below the data root, a thousand a folder (`<folder>/<n / 1000>/<n>`),
+/// at most `FILL_FILES_MAX`: a disk of many files, for a test that checks
+/// nothing in a sleep grows with them.
+priv fn fill_files(root: str, rest: str) -> str needs { bridge.All } {
+    let .Some((rel, count)) = named_count(base.words(rest), FILL_FILES_MAX) else {
+        return "say `fill-files <folder> <count>`, at most $FILL_FILES_MAX"
+    }
+    let .Some(dir) = data_path(root, rel) else { return "fill refused: ${base.quoted(rel)} is no path under the data" }
+    match (try make_files(dir, count)) {
+        .Ok(_) => "filled $rel $count files",
+        .Err(e) => "fill refused: $e",
+    }
+}
+
+priv const FILL_FILES_MAX: u64 = 200_000
+
+priv fn make_files(dir: str, count: u64) needs { bridge.All } fails { os.Error } {
+    // bounded by FILL_FILES_MAX
+    for n in 0..count {
+        let folder = paths.join(dir, "${n / 1000}")
+        if n % 1000 == 0 {
+            files.create_dir_all(folder)?
+        }
+        files.write_text(paths.join(folder, "$n"), "$n\n")?
+    }
+}
+
+/// Where `crowd` allocates, outside the data: on the container's own disk.
+priv const CROWD: str = "/var/tmp/fragment-crowd"
+/// The biggest disk `crowd` takes: a container's own is 20 GB at most
+/// (Containers' most); a bigger one is its host's, never crowded.
+priv const CROWD_DISK_MAX: u64 = 32_000_000_000
+/// The least `crowd` leaves free (MiB): never a full disk (Codex on FIN-1204).
+priv const CROWD_LEFT_MIN_MIB: u64 = 256
+
+/// `crowd <MiB>`: the disk holding `at` left with at most that many MiB
+/// free by the file `at`, allocated (`fallocate`, at once, no byte
+/// written), replacing any made before; refused on a disk past `disk_max`.
+priv fn crowd(at: str, rest: str, disk_max: u64) -> str needs { bridge.All } {
+    let words = base.words(rest)
+    let said = if words.is_empty() { Option<u64>.None } else { (try ints.u64_radix(words[0], 10)).ok() }
+    let .Some(mib) = said.filter({ n => n >= CROWD_LEFT_MIN_MIB && n <= 1 << 20 }) else {
+        return "say `crowd <MiB>`, $CROWD_LEFT_MIN_MIB at least"
+    }
+    match (try crowded(at, mib, disk_max)) {
+        .Ok(free) => "crowded $free",
+        .Err(e) => "crowd refused: $e",
+    }
+}
+
+priv fn crowded(at: str, mib: u64, disk_max: u64) -> u64 needs { bridge.All } fails { base.Oops } {
+    let _ = try files.remove_file(at)
+    let dir = paths.parent(at) ?? fail base.oops("no folder")
+    let (total, free) = room(dir)?
+    if total > disk_max {
+        fail base.oops("a disk of $total bytes is no container's own")
+    }
+    let take = free.saturating_sub(mib << 20)
+    if take > 0 {
+        let f = files.create(at) catch { e => fail base.oops("$at: $e") }
+        let took = try f.allocate(0, take)
+        f.close()
+        if took is .Err(e) {
+            fail base.oops("fallocate: $e")
+        }
+    }
+    room(dir)?.1
+}
+
+/// The bytes of the disk holding `dir`, and those free (`statvfs`).
+priv fn room(dir: str) -> (u64, u64) needs { bridge.All } fails { base.Oops } {
+    let v = system.space(dir) catch { e => fail base.oops("$e") }
+    (v.blocks.saturating_mul(v.block), v.available.saturating_mul(v.block))
+}
+
+/// `read <path>`: a file's text under the data root, or `none`.
+priv fn read_data(root: str, rel: str) -> str needs { bridge.All } {
+    let .Some(path) = data_path(root, rel) else { return "read refused: ${base.quoted(rel)} is no path under the data" }
+    match (try files.read_to_string(path)) {
+        .Ok(text) => "read $rel: ${base.first_chars(text, 300)}",
+        .Err(e) => if e.kind is .NotFound { "read $rel: none" } else { "read failed: $e" },
+    }
+}
+
+pub struct Script {
+    pub config: ScriptConfig,
+}
+
+pub fn Script.name(me: Script) -> str {
+    "script"
+}
+
+pub fn Script.menu(me: Script) -> Vec<fragment.bridge.runtime.MenuItem> {
+    MENU.to_vec()
+}
+
+pub fn Script.memory(me: Script) -> Option<fragment.bridge.runtime.Memory> {
+    me.config.memory.clone().map({ move dir => fragment.bridge.runtime.Memory.In { dir } })
+}
+
+pub fn Script.run(move me: Script, move io: fragment.bridge.runtime.RuntimeIo) needs { bridge.All } fails { fragment.bridge.runtime.RuntimeError } {
+    let Script { config } = move me
+    fragment.bridge.runtime.script.run(config, move io)?
+}
+
+/// What a running scripted turn hears from the bridge.
+priv enum Heard {
+    Stop,
+    /// The option (none: expired), and the words of one answered in words.
+    Answer(Option<str>, Option<str>),
+    Told(str),
+    /// A `/steer` said beside it: its words.
+    Steered(str),
+}
+
+priv fn run(cfg: ScriptConfig, move io: fragment.bridge.runtime.RuntimeIo) needs { bridge.All } fails { fragment.bridge.runtime.RuntimeError } {
+    let _ = try files.create_dir_all(cfg.scratch)
+    let jobs = task.Jobs.new<Begun>()
+    scope {
+        let work = fork { jobs.run({ move b => begin(cfg, move b, io.events) }) }
+        let turns = Vec.new_linear<Told>()
+        take_commands(jobs, io, mut turns)
+        // the turns still going are cut with the bridge (their senders
+        // dropped): nobody reads what they would say
+        jobs.close()
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move work)
+        Vec.drain_with(move turns, { move t => t.free() })
+    }
+    jobs.free_with({ move b => b.free() })
+    io.free()
+}
+
+/// A running turn, as the bridge's commands reach it.
+priv struct Told {
+    turn: str,
+    tx: chan.Queue<Heard>,
+}
+
+priv fn Told.free(move t: Told) {
+    let Told { tx, .. } = move t
+    tx.close()
+    tx.free()
+}
+
+/// A turn to run: what `tokio::spawn` was given.
+priv struct Begun {
+    ts: fragment.bridge.runtime.TurnStart,
+    rx: chan.Queue<Heard>,
+}
+
+priv fn Begun.free(move b: Begun) {
+    let Begun { rx, .. } = move b
+    rx.close()
+    rx.free()
+}
+
+priv fn begin(cfg: ScriptConfig, move b: Begun, events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    turn(cfg, b.ts, b.rx, events)
+    b.free()
+}
+
+/// Where the turn `turn` is among them.
+priv fn seat(turns: Vec<Told>, turn: str) -> Option<u64> {
+    for i in 0..turns.len_linear() {
+        if turns[i].turn == turn {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `h` to the turn `turn`, if it runs.
+priv fn tell(turns: Vec<Told>, turn: str, move h: Heard) needs { bridge.All } {
+    if seat(turns, turn) is .Some(i) {
+        let _ = turns[i].tx.send(h)
+    }
+}
+
+/// Lets go of the turn `turns[i]`: it hears no more.
+priv fn forget(mut turns: Vec<Told>, i: u64) {
+    match move (try turns.swap_remove(i)) {
+        .Ok(t) => t.free(),
+        .Err(_) => {}
+    }
+}
+
+priv fn take_commands(jobs: task.Jobs<Begun>, io: fragment.bridge.runtime.RuntimeIo, mut turns: Vec<Told>) needs { bridge.All } {
+    // In process, it can take a turn from its start.
+    let _ = io.events.send(.Connected(true))
+    // bounded by the bridge's life: one command per pass
+    loop {
+        let c: Option<fragment.bridge.runtime.Command> = task.select({ mut w =>
+            if io.shutdown.is(true, w) || io.shutdown.is_closed() { .Some(Option<fragment.bridge.runtime.Command>.None) } else { io.commands.poll(w) }
+        }) ?? break
+        let .Some(c) = c else { return }
+        let i = 0u64
+        while i < turns.len_linear() {
+            if turns[i].tx.is_closed() { forget(mut turns, i) } else { i += 1 }
+        }
+        match move c {
+            .Start(ts) => {
+                let _ = io.events.send(.Taken { turn: ts.turn.clone() })
+                let tx = chan.Queue.new<Heard>(8)
+                let rx = tx.share()
+                if seat(turns, ts.turn) is .Some(i) {
+                    forget(mut turns, i)
+                }
+                turns.push_linear(Told { turn: ts.turn.clone(), tx: move tx })
+                jobs.go(Begun { ts, rx: move rx })
+            }
+            .Stop { turn } => tell(turns, turn, .Stop),
+            .Answer { turn, option, words, .. } => tell(turns, turn, .Answer(option, words)),
+            .Forget { turn } => {
+                if seat(turns, turn) is .Some(i) {
+                    forget(mut turns, i)
+                }
+            }
+            .Tell { turn, text, .. } => tell(turns, turn, .Told(text)),
+            .Aside { agent, fragment, turn, text, .. } => {
+                let steered = (try text.strip_prefix("/steer ")).ok().map({ move w => w.clone() })
+                let to: Option<u64> = if turn is .Some(t) { seat(turns, t) } else { .None }
+                if steered is .Some(words) && to is .Some(i) {
+                    let _ = turns[i].tx.send(.Steered(words.clone()))
+                } else {
+                    let _ = io.events.send(.Say { agent, fragment, text: "aside: $text", files: [], room: .None })
+                }
+            }
+        }
+    }
+}
+
+/// Where `fetch` puts its value.
+@derive(Eq)
+priv enum Place {
+    Header(str),
+    Query(str),
+    Basic(str),
+}
+
+// What a `fetch` sends: its method and its JSON body.
+// type Sent<'a> = (&'static str, &'a str);
+
+/// `fetch`'s words: the URL, the value (`$NAME` or a literal), where it
+/// goes, and the method and JSON body it sends, if any (all after
+/// ` posting `, ` putting ` or ` deleting `).
+priv fn fetch_words(text: str) -> (str, str, Place, Option<(str, str)>) fails { base.Oops } {
+    let (text, posted) = sent_after(text)
+    let w = base.words(text)
+    let n = w.len()
+    let place: Option<Place> = if n < 4 || w[2] != "with" {
+        .None
+    } else if n == 4 {
+        .Some(.Header("authorization"))
+    } else if n == 7 && w[4] == "in" && w[5] == "query" {
+        .Some(.Query(w[6].clone()))
+    } else if n == 7 && w[4] == "as" && w[5] == "basic" {
+        .Some(.Basic(w[6].clone()))
+    } else if n == 6 && w[4] == "in" {
+        .Some(.Header(w[5].clone()))
+    } else {
+        .None
+    }
+    let place = place ?? fail base.oops("say `fetch <url> with <$$NAME or a value> [in <header> | in query <param> | as basic <user>] [posting | putting | deleting <json>]`")
+    (w[1].clone(), w[3].clone(), place, posted)
+}
+
+/// `text` up to what it sends, and what it sends (`Sent`).
+priv fn sent_after(text: str) -> (str, Option<(str, str)>) {
+    for (word, method) in [(" posting ", "POST"), (" putting ", "PUT"), (" deleting ", "DELETE")] {
+        if base.split_once(text, word) is .Some((before, json)) {
+            return (before.clone(), .Some((method.clone(), json.clone())))
+        }
+    }
+    (text.clone(), .None)
+}
+
+/// `agent`'s credentials, as `GET /api/computer` lists them now.
+priv fn credentials_of(agent: str) -> Vec<fragment.bridge.runtime.Credential> needs { bridge.All } fails { base.Oops } {
+    let computer = view_now()?
+    let a = computer.agents.find({ a => a.fragment == agent }) ?? fail base.oops("$agent is not on this computer")
+    a.credentials.clone()
+}
+
+/// The computer's view now (`GET /api/computer`).
+priv fn view_now() -> fragment.bridge.api.Computer needs { bridge.All } fails { base.Oops } {
+    let api = platform()?
+    let view = try api.computer(false)
+    api.free()
+    match view {
+        .Ok(view) => view,
+        .Err(e) => fail base.oops("GET /api/computer: $e"),
+    }
+}
+
+/// The platform's API (`FRAGMENT_API`), for a call or two.
+priv fn platform() -> fragment.bridge.api.Api needs { bridge.All } fails { base.Oops } {
+    let at = os.env("FRAGMENT_API") ?? fail base.oops("no FRAGMENT_API")
+    fragment.bridge.api.Api.new(at)?
+}
+
+/// The placeholder in `name` for `agent` (what an image puts in that
+/// environment variable).
+priv fn credential(agent: str, name: str) -> str needs { bridge.All } fails { base.Oops } {
+    let all = credentials_of(agent)?
+    let found = all.find({ c => c.env.any({ e => e == name }) }) ?? fail base.oops("no credential of $agent's is in $$$name")
+    found.placeholder.clone()
+}
+
+/// The CA a computer's runtime signs HTTPS to an intercepted host with,
+/// which it writes as the container starts (docs/computers.md,
+/// "Environment"): a guest's SDK trusts it as our Hermes image does.
+priv const CONTAINERS_CA: str = "/etc/cloudflare/certs/cloudflare-containers-ca.crt"
+
+/// TLS as a guest's SDK speaks it: webpki's roots and the containers' CA,
+/// read at each call (it appears shortly after boot; a container's is its
+/// own).
+priv fn guest_tls() -> http.Options needs { bridge.All } fails { base.Oops } {
+    let more: Vec<str> = []
+    if (try files.read(CONTAINERS_CA)) is .Ok(pem) {
+        let pem = std.text.from_utf8_lossy(pem)
+        let roots = net.Roots.only([pem.clone()]) catch { e => fail base.oops("$CONTAINERS_CA: $e") }
+        roots.free()
+        more.push(pem)
+    }
+    http.Options { bare: true, idle_ns: 0, roots_pem: more }
+}
+
+/// A `fetch`'s URL: over TLS or not, its host, its port, its authority (the
+/// `Host` header) and its path with its query.
+priv fn fetch_url(url: str) -> FetchUrl fails { base.Oops } {
+    let (tls, rest) = if (try url.strip_prefix("https://")) is .Ok(rest) {
+        (true, rest.clone())
+    } else if (try url.strip_prefix("http://")) is .Ok(rest) {
+        (false, rest.clone())
+    } else {
+        fail base.oops("$url: fetch speaks http:// and https://")
+    }
+    let at = base.find_where(rest, { c => c == std.text.Char('/') || c == std.text.Char('?') }) ?? rest.len()
+    let (authority, path) = (rest[..at].clone(), rest[at..].clone())
+    let (host, port): (str, u16) = match base.rsplit_once(authority, ":") {
+        .Some((h, p)) => (h, ints.u16_radix(p, 10) catch { _ => fail base.oops("$url: a bad port") }),
+        .None => (authority.clone(), if tls { 443 } else { 80 }),
+    }
+    if host.is_empty() {
+        fail base.oops("$url: no host")
+    }
+    let path = if path.starts_with("/") { path } else { "/$path" }
+    FetchUrl { tls, host, port, authority, path }
+}
+
+/// What `fetch_url` reads.
+@derive(Eq)
+priv struct FetchUrl {
+    tls: bool,
+    host: str,
+    port: u16,
+    authority: str,
+    path: str,
+}
+
+/// `fetch <url> with <value> [in <header> | in query <param> | as basic
+/// <user>] [posting | putting | deleting <json>]`, as `agent`'s guest
+/// sends it (no header of ours; a GET, or the JSON sent by that method),
+/// over `https://` as a provider's SDK does, or plain `http://`: the
+/// answer's status and body.
+priv fn fetch(agent: str, text: str) -> (u16, str) needs { bridge.All } fails { base.Oops } {
+    let (url, value, place, posted) = fetch_words(text)?
+    let value = if (try value.strip_prefix("$$")) is .Ok(name) { credential(agent, name)? } else { value }
+    let (url, header, header_value): (str, str, str) = match place {
+        .Header(h) => (url, h.clone(), if h == "authorization" { "Bearer $value" } else { value }),
+        .Query(q) => ("$url${if url.contains("?") { "&" } else { "?" }}$q=$value", "accept", "*/*"),
+        .Basic(user) => (url, "authorization", "Basic ${base64.encode(std.bytes.of_str("$user:$value"))}"),
+    }
+    let FetchUrl { tls, host, port, authority, path } = fetch_url(url)?
+    let method = if posted is .Some((method, _)) { method.clone() } else { "GET" }
+    let ask = http.ask(method, "${if tls { "https" } else { "http" }}://$authority$path").header("host", authority).header(header, header_value)
+    if posted is .Some((_, json)) {
+        ask = ask.header("content-type", "application/json").with(std.bytes.of_str(json))
+    }
+    let client = http.Client.new(if tls { guest_tls()? } else { http.Options { bare: true, idle_ns: 0 } })
+    let got = try client.whole(ask.timeout(os.ms(fragment.bridge.limits.HTTP_TIMEOUT_MS)), 64 * 1024)
+    client.free()
+    match got {
+        .Ok(answer) => (answer.status, answer.text()),
+        .Err(e) => fail base.oops(match e.why {
+            .Timeout => "$url: no answer",
+            .Connect => "$host:$port: ${last_word(e)}",
+            .Tls => "TLS with $host: ${last_word(e)}",
+            _ => head_word(e),
+        }),
+    }
+}
+
+/// What `e` says of a connection that never opened, past the words of the
+/// client it was asked through.
+priv fn last_word(e: http.Error) -> str {
+    let said = base.cut_start(e.cause, "client error (Connect): ")
+    base.cut_start(base.cut_start(said, "tcp connect error: "), "dns error: ")
+}
+
+/// An error's own words, without its sources'.
+priv fn head_word(e: http.Error) -> str {
+    let all = if e.cause.is_empty() { e.says.clone() } else { e.cause.clone() }
+    match base.split_once(all, ": ") {
+        .Some((first, _)) => first,
+        .None => all,
+    }
+}
+
+/// One call over plain HTTP on a client of its own, its answer's body at
+/// most `max` bytes: `late` when it did not come in `HTTP_TIMEOUT_MS`.
+priv fn called(move ask: http.Ask, max: u64, late: str) -> http.Whole needs { bridge.All } fails { base.Oops } {
+    let client = http.Client.new(http.Options { bare: true, idle_ns: 0 })
+    let got = try client.whole(ask.timeout(os.ms(fragment.bridge.limits.HTTP_TIMEOUT_MS)), max)
+    client.free()
+    match got {
+        .Ok(answer) => answer,
+        .Err(e) => fail base.oops(if e.is_timeout() { late } else { head_word(e) }),
+    }
+}
+
+/// Where the computer's model intercept is (`FRAGMENT_MODEL`).
+priv fn intercept() -> fragment.bridge.net.Base needs { bridge.All } fails { base.Oops } {
+    let at = os.env("FRAGMENT_MODEL") ?? fail base.oops("no FRAGMENT_MODEL")
+    fragment.bridge.net.Base.parse(at)?
+}
+
+/// A refusal: an answer's status and its first 300 characters.
+priv fn refused(answer: http.Whole) -> base.Oops {
+    base.oops("${answer.status} ${base.first_chars(answer.text(), 300)}")
+}
+
+/// One model call, `said` as the user's message, on `on` (a model's id or
+/// a name; none named, the default route), as `agent`, named by its
+/// `x-fragment-agent`, or by `key` alone (`Authorization: Bearer <key>`):
+/// the answer's text.
+priv fn think(agent: str, key: Option<str>, on: Option<str>, said: str) -> str needs { bridge.All } fails { base.Oops } {
+    let at = intercept()?
+    let body = js.obj([("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text(said))])]))])
+    if on is .Some(on) {
+        js.put(mut body, "model", js.text(on))
+    }
+    let ask = http.ask("POST", at.url("/v1/chat/completions")).header("host", at.authority())
+    ask = if key is .Some(k) { ask.bearer(k) } else { ask.header("x-fragment-agent", agent) }
+    let answer = called(ask.header("content-type", "application/json").with(js.bytes_of(body)), 256 * 1024, "the model did not answer")?
+    let v = js.parse_bytes(answer.body) ?? std.json.Value.Null
+    match js.at(js.at(js.nth(js.at(v, "choices"), 0), "message"), "content").as_str() {
+        .Some(text) if answer.status == 200 => text,
+        _ => fail refused(answer),
+    }
+}
+
+/// What `schedule …` asks: `add` (its cron's five fields, then its text),
+/// `list`, or `rm <id>`.
+@derive(Eq)
+priv enum ScheduleAsk {
+    Add { cron: str, text: str },
+    List,
+    Rm(u64),
+    Unsaid,
+}
+
+priv fn schedule_words(rest: str) -> ScheduleAsk {
+    let w = base.words(rest)
+    if w.len() > 6 && w[0] == "add" {
+        .Add { cron: std.text.join(w[1..6].to_vec(), " "), text: std.text.join(w[6..].to_vec(), " ") }
+    } else if w.len() == 1 && w[0] == "list" {
+        .List
+    } else if w.len() == 2 && w[0] == "rm" {
+        match (try ints.u64_radix(w[1], 10)) {
+            .Ok(id) => .Rm(id),
+            .Err(_) => .Unsaid,
+        }
+    } else {
+        .Unsaid
+    }
+}
+
+/// `schedule add <minute> <hour> <day> <month> <weekday> <text>`,
+/// `schedule list`, `schedule rm <id>`: the agent's scheduled records on its
+/// own fragment (docs/api.md, "Scheduled records"), through the platform as
+/// the agent acting for its owner, as `fragment schedule` asks on a
+/// computer; `add` a routine in this chat (`{kind: "routine", text, chat}`
+/// on its `tasks`, as `--routine` builds it). The reply: `schedule added
+/// <id>` (`schedule had <id>`: the same one was there), `schedules: <id>
+/// <cron> by <who>; …`, `schedule removed <id>`, or `schedule refused: <the
+/// platform's refusal>`.
+priv fn schedule(agent: fragment.bridge.runtime.Agent, chat: str, rest: str) -> str needs { bridge.All } {
+    let api = match move (try platform()) {
+        .Ok(api) => move api,
+        .Err(e) => return "schedule failed: $e",
+    }
+    let asked = try scheduled(api, agent, chat, rest)
+    api.free()
+    match asked {
+        .Ok(said) => said,
+        .Err(e) => "schedule refused: $e",
+    }
+}
+
+priv fn scheduled(api: fragment.bridge.api.Api, agent: fragment.bridge.runtime.Agent, chat: str, rest: str) -> str needs { bridge.All } fails { fragment.bridge.api.ApiError } {
+    let (me, owner) = (agent.fragment.clone(), agent.owner.clone())
+    match schedule_words(rest) {
+        .Add { cron, text } => {
+            let routine = js.obj([("kind", js.text("routine")), ("text", js.text(text)), ("chat", js.text(chat))])
+            let v = api.add_schedule(me, owner, me, cron, "tasks", routine)?
+            let id = js.raw_of(js.at(js.at(v, "schedule"), "id"))
+            if js.is_true(v, "replayed") { "schedule had $id" } else { "schedule added $id" }
+        }
+        .List => {
+            let v = api.schedules(me, owner, me)?
+            let listed: Vec<str> = js.items(js.at(v, "schedules")).map({ r => "${js.raw_of(js.at(r, "id"))} ${js.word(r, "cron")} by ${js.word(r, "createdBy")}" })
+            "schedules: ${std.text.join(listed, "; ")}"
+        }
+        .Rm(id) => {
+            let v = api.remove_schedule(me, owner, me, id)?
+            "schedule removed ${js.raw_of(js.at(v, "removed"))}"
+        }
+        .Unsaid => "say `schedule add <minute> <hour> <day> <month> <weekday> <text>`, `schedule list` or `schedule rm <id>`",
+    }
+}
+
+/// The fragment CLI the stub image carries (images/stub/Dockerfile).
+priv const CLI: str = "/usr/local/bin/fragment"
+/// An ask is a few platform calls (who may be asked, their chat, made the
+/// first time, its post): at most this long.
+priv const ASK_WAIT: u64 = os.secs(60)
+
+/// `ask <agent> <words>`: the module's list.
+priv fn ask_another(agent: fragment.bridge.runtime.Agent, chat: str, turn: str, rest: str) -> str needs { bridge.All } {
+    let .Some((who, words)) = spaced(base.trim(rest)) else {
+        return "say `ask <agent> <words>`"
+    }
+    let args = ["--json", "ask", "--return-to", chat.clone(), "--id", "ask-$turn", "--", who.clone(), base.trim(words)]
+    match (try cli_said(agent, args, "ask", ASK_WAIT)) {
+        .Err(refused) => refused.says,
+        .Ok(d) => {
+            let asked = js.at(d, "asked")
+            "asked ${js.at(asked, "title").as_str() ?? js.at(asked, "name").as_str() ?? who}"
+        }
+    }
+}
+
+/// `s.split_once(char::is_whitespace)`.
+priv fn spaced(s: str) -> Option<(str, str)> {
+    let at = base.find_where(s, { c => std.text.is_whitespace(c) })?
+    let past = std.text.from_scalar(seq.chars(s[at..])[0]).len()
+    .Some((s[..at].clone(), s[at + past..].clone()))
+}
+
+/// The CLI run with `args` as `agent`, acting for its owner.
+priv fn cli_as(agent: fragment.bridge.runtime.Agent, args: [str]) -> proc.Command {
+    // (its stdin is this process', as tokio's `output` leaves it)
+    proc.Command.new(CLI).args(args).env("FRAGMENT_AS_AGENT", agent.fragment).env("FRAGMENT_FOR", agent.owner).stdin(.Inherit)
+}
+
+/// The CLI run with `args` as the agent for `wait` at most: its JSON
+/// answer's `data`, or `<what> refused: <why>`.
+priv fn cli_said(agent: fragment.bridge.runtime.Agent, args: [str], what: str, wait: u64) -> std.json.Value needs { bridge.All } fails { base.Oops } {
+    let out = match (try fragment.bridge.runtime.cli.output_within(cli_as(agent, args), wait)) {
+        .Ok(.Some(out)) => out,
+        .Ok(.None) => fail base.oops("$what refused: no answer in ${wait / os.secs(1)} s"),
+        .Err(e) => fail base.oops("$what refused: the CLI did not run ($e)"),
+    }
+    let last = seq.last(std.text.from_utf8_lossy(out.stdout).lines()) ?? ""
+    let said = js.parse(last) ?? std.json.Value.Null
+    if !js.is_true(said, "ok") {
+        let why = js.at(js.at(said, "error"), "message").as_str() ?? base.first_chars(std.text.from_utf8_lossy(out.stderr), 300)
+        fail base.oops("$what refused: $why")
+    }
+    js.at(said, "data")
+}
+
+/// A Vault ask waits on its person's card, at most ten minutes, and the
+/// CLI a minute past: this a little more.
+priv const VAULT_ASK_WAIT: u64 = os.secs(12 * 60)
+
+/// `vault-ask [--replace] <name> <host|-> <why>`: the CLI's ask, as the
+/// agent (`vault-ask-nowait`: `--no-wait`, answered with the ask's id and
+/// link; `--replace`: a secret its person keeps, asked to be replaced).
+priv fn vault_ask(agent: fragment.bridge.runtime.Agent, rest: str, no_wait: bool) -> str needs { bridge.All } {
+    let whole = base.trim(rest)
+    let (replace, rest) = if after(whole, "--replace ") is .Some(rest) { (true, base.trim(rest)) } else { (false, whole) }
+    // `splitn(3, char::is_whitespace)`
+    let .Some((name, more)) = spaced(rest) else { return VAULT_ASK_SAYS }
+    let .Some((host, why)) = spaced(more) else { return VAULT_ASK_SAYS }
+    let args: Vec<str> = ["--json", "vault", "ask", name, "--why", base.trim(why)]
+    if host != "-" {
+        args.append_cloned(["--to", host])
+    }
+    if replace {
+        args.push("--replace")
+    }
+    if no_wait {
+        args.push("--no-wait")
+    }
+    match (try cli_said(agent, args, "vault-ask", VAULT_ASK_WAIT)) {
+        .Err(refused) => refused.says,
+        .Ok(d) => if no_wait {
+            let ask = js.at(d, "ask")
+            "vault-ask-started ${js.at(ask, "id").as_str() ?? "?"} ${js.at(ask, "url").as_str() ?? "?"}"
+        } else {
+            vault_asked(d)
+        },
+    }
+}
+
+priv const VAULT_ASK_SAYS: str = "say `vault-ask [--replace] <name> <host|-> <why>`"
+
+/// `vault-wait <id>`: `fragment vault wait <id>`, as the agent.
+priv fn vault_wait(agent: fragment.bridge.runtime.Agent, id: str) -> str needs { bridge.All } {
+    let id = base.trim(id)
+    if id.is_empty() {
+        return "say `vault-wait <id>`"
+    }
+    match (try cli_said(agent, ["--json", "vault", "wait", id], "vault-wait", VAULT_ASK_WAIT)) {
+        .Err(refused) => refused.says,
+        .Ok(d) => vault_asked(d),
+    }
+}
+
+/// How an ask the CLI followed ended: its state, and the stand-in if saved.
+priv fn vault_asked(d: std.json.Value) -> str {
+    "vault-asked ${js.at(js.at(d, "ask"), "state").as_str() ?? "?"} ${js.at(d, "placeholder").as_str() ?? "none"}"
+}
+
+/// A sync of a large file is the CLI hashing it, uploading its bytes and
+/// committing its pointer: at most this long.
+priv const SYNC_WAIT: u64 = os.secs(180)
+
+/// `sync <fragment> <MiB>`: the module's list.
+priv fn sync_big(agent: fragment.bridge.runtime.Agent, turn: str, rest: str) -> str needs { bridge.All } {
+    let .Some((name, mib)) = named_count(base.words(rest), 256) else {
+        return "say `sync <fragment> <MiB>`, at most 256"
+    }
+    let key = fragment.bridge.records.hex(std.crypto.sha256(std.bytes.of_str(turn)))
+    let dir = paths.join(os.temp_dir(), "fragment-sync-${key[..16]}")
+    let bytes = spread_bytes(mib * 1024 * 1024)
+    let sha = fragment.bridge.records.hex(std.crypto.sha256(bytes))
+    let _ = try files.remove_dir_all(dir)
+    if (try write_made(paths.join(dir, "big.bin"), bytes)) is .Err(e) {
+        return "sync refused: $e"
+    }
+    let said = match (try fragment.bridge.runtime.cli.output_within(cli_as(agent, ["sync", name, "--dir", dir.clone()]), SYNC_WAIT)) {
+        .Ok(.Some(out)) => if out.status.success() { "synced $sha ${bytes.len()}" } else { "sync refused: ${base.first_chars(std.text.from_utf8_lossy(out.stderr), 300)}" },
+        .Ok(.None) => "sync refused: not done in ${SYNC_WAIT / os.secs(1)} s",
+        .Err(e) => "sync refused: the CLI did not run ($e)",
+    }
+    let _ = try files.remove_dir_all(dir)
+    said
+}
+
+/// `len` bytes, the same every time: each its place, spread.
+priv fn spread_bytes(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len {
+        let x = (i * 2_654_435_761) & 0xffff_ffff
+        // `rotate_right(13) as u8`
+        out.push((((x >> 13) | (x << 19)) & 0xff).to_u8())
+    }
+    out
+}
+
+/// `door …` (the module's list): an agent's door, as its lanes see it.
+/// `relay`: the platform's XFTP relay (`GET /api/computer/relay`), as the
+/// platform's lanes check it. `relay to <host>` opens one to `host` on
+/// 443 and says whether it was refused; `relay forged <path>` asks
+/// `<path>` of the platform as the agent, as an upgrade, and says how it
+/// was answered (its status, how many headers of the relay's it kept, its
+/// body): an answer that carried forged relay headers must come back as
+/// itself, never piped.
+priv fn relay(agent: str, rest: str) -> str needs { bridge.All } fails { base.Oops } {
+    let at = os.env("FRAGMENT_API") ?? fail base.oops("no FRAGMENT_API")
+    let (verb, said) = base.split_once(rest, " ") ?? (rest.clone(), "")
+    match verb {
+        "to" => {
+            let api = fragment.bridge.api.Api.new(at)?
+            let opened = try api.relay(base.trim(said), 443)
+            api.free()
+            match move opened {
+                .Ok(s) => {
+                    s.free()
+                    "relay opened"
+                }
+                .Err(e) => "relay refused: $e",
+            }
+        }
+        "forged" => {
+            let to = fragment.bridge.net.Base.parse(at)?
+            let ask = http.ask("GET", to.url(base.trim(said)))
+                .header("host", to.authority())
+                .header("x-fragment-agent", agent)
+                .header("upgrade", "websocket")
+                .header("connection", "Upgrade")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("sec-websocket-version", "13")
+            let client = http.Client.new(http.Options { bare: true, idle_ns: 0 })
+            let answered = try forged(client, ask.timeout(os.ms(fragment.bridge.limits.HTTP_TIMEOUT_MS)))
+            client.free()
+            match answered {
+                .Ok(said) => said,
+                .Err(e) => fail base.oops(if e.is_timeout() { "no answer" } else { head_word(e) }),
+            }
+        }
+        _ => fail base.oops("say `relay to <host>` or `relay forged <path>`"),
+    }
+}
+
+/// How `ask` was answered: its status, how many of the relay's headers it
+/// kept, and its body (none once it was upgraded).
+priv fn forged(client: http.Client, ask: http.Ask) -> str needs { bridge.All } fails { http.Error } {
+    let res = client.send(ask)?
+    let status = res.status
+    let kept = res.headers.all.count({ h => std.text.lower(h.0).starts_with("x-fragment-relay") })
+    let body: Result<Vec<u8>, http.Error> = if status == 101 { .Ok([]) } else { try res.body(4096) }
+    res.free()
+    "relay answered $status, its headers $kept: ${base.first_chars(std.text.from_utf8_lossy(body?), 80)}"
+}
+
+priv fn door(agent: fragment.bridge.runtime.Agent, chat: str, rest: str) -> str needs { bridge.All } fails { base.Oops } {
+    let api = platform()?
+    let said = try doored(api, agent, chat, rest)
+    api.free()
+    said?
+}
+
+priv fn doored(api: fragment.bridge.api.Api, agent: fragment.bridge.runtime.Agent, chat: str, rest: str) -> str needs { bridge.All } fails { base.Oops } {
+    let now = fragment.bridge.log.now_ms().to_i64()
+    let (verb, said) = base.split_once(rest, " ") ?? (rest.clone(), "")
+    if verb == "bind" {
+        let _ = api.bind_door(agent.fragment, agent.owner, base.trim(said)) catch { e => fail base.oops("$e") }
+        return "door bound"
+    }
+    if verb == "poke" {
+        let words = base.words(said)
+        if words.len() < 2 {
+            fail base.oops("say `door poke <fragment> <secret|files|token|seen|propose|visibility|invite|rotate|status> [itself]`")
+        }
+        let itself = words.len() == 3 && words[2] == "itself"
+        let answer = api.poke(agent.fragment, agent.owner, words[0], words[1], itself) catch { e => fail base.oops("$e") }
+        let link = if js.at(answer, "viewToken").as_str().is_some() { ", its share link shown" } else { "" }
+        return "door poked ${words[1]}$link"
+    }
+    if verb == "link" {
+        let ticket: fragment.bridge.simplex.door.Ticket = js.decode(base.trim(said)) catch { e => fail base.oops("not a ticket: ${js.says(e)}") }
+        let view = api.computer(false) catch { e => fail base.oops("$e") }
+        // a link's ticket, or an adoption's (FIN-463), redeemed as the bridge's are
+        let act = if ticket.act == "adopt" { "adopt" } else { "link" }
+        fragment.bridge.simplex.door.check(ticket, act, agent.fragment, view.computer, agent.key ?? "", now)?
+        let key = fragment.bridge.simplex.door.Key.generate() catch { e => fail base.oops("$e") }
+        api.door(agent.fragment, fragment.bridge.simplex.door.DOOR, ticket.nonce, key.public_hex()) catch { e => fail base.oops("$e") }
+        bridge.look({ s => s.doors.with({ mut m => let _ = m.insert(agent.fragment.clone(), key.clone()) }) })
+        return "door linked"
+    }
+    let body = fragment.bridge.records.relayed_message(said, agent, fragment.bridge.records.VIA_SIMPLEX, [])
+    let id = fragment.bridge.records.relayed_id(agent.fragment, "$verb $said $now")
+    match verb {
+        "say" => {
+            let key = bridge.look({ s => s.doors.with({ mut m => m.get(agent.fragment) }) }) ?? fail base.oops("no door linked here")
+            key.seal(mut body, chat, fragment.bridge.records.CHAT, id, now)
+        }
+        "other" => {
+            let key = fragment.bridge.simplex.door.Key.generate() catch { e => fail base.oops("$e") }
+            key.seal(mut body, chat, fragment.bridge.records.CHAT, id, now)
+        }
+        "forge" => js.set(mut body, ["relayed", "at"], js.of(now)),
+        _ => fail base.oops("say `door link <ticket>`, `door bind <fragment>`, `door say <text>`, `door forge <text>` or `door other <text>`"),
+    }
+    let posted = api.post(agent.fragment, chat, fragment.bridge.records.CHAT, id, body) catch { e => fail base.oops("$e") }
+    "door said ${posted.seq ?? 0}"
+}
+
+/// `models`: the ids the intercept lists (`GET /v1/models`, naming no
+/// agent, as Hermes' `/model` asks it), and the computer's view's.
+priv fn models() -> str needs { bridge.All } fails { base.Oops } {
+    let at = intercept()?
+    let given = js.raw_of(view_now()?.models)
+    let ask = http.ask("GET", at.url("/v1/models")).header("host", at.authority())
+    let answer = called(ask, 64 * 1024, "the intercept did not answer")?
+    let v = js.parse_bytes(answer.body) ?? std.json.Value.Null
+    let ids = seq.filter_map(js.items(js.at(v, "data")), { m => js.at(m, "id").as_str() })
+    if answer.status == 200 && js.word(v, "object") == "list" {
+        "${std.text.join(ids, ", ")}; given: $given"
+    } else {
+        fail refused(answer)
+    }
+}
+
+/// `think [as <key>] [on <model>] <text>`: the key, the model, the text.
+priv fn think_words(said: str) -> (Option<str>, Option<str>, str) {
+    let (key, said) = named_first(said, "as ")
+    let (on, said) = named_first(said, "on ")
+    (key, on, said)
+}
+
+/// `<word><name> <the rest>`: the name and the rest, or all of `said`.
+priv fn named_first(said: str, word: str) -> (Option<str>, str) {
+    if after(said, word) is .Some(rest) && base.split_once(rest, " ") is .Some((name, more)) {
+        (.Some(name.clone()), more.clone())
+    } else {
+        (.None, said.clone())
+    }
+}
+
+/// A second of silence, as a WAV, that says `words` in a chunk of its own
+/// (`said`), which the Workers AI fake reads as what was spoken
+/// (fragment_fakes::workers_ai::spoken_wav makes the same).
+pub fn memo(words: str) -> Vec<u8> {
+    let rate: u32 = 32_000
+    let said: Vec<u8> = []
+    said.push_bytes(std.bytes.of_str(words))
+    if said.len() % 2 == 1 {
+        said.push(0)
+    }
+    let w: Vec<u8> = []
+    w.push_bytes(b"RIFF")
+    push_u32(mut w, (4 + 24 + 8 + said.len() + 8).to_u32() + rate)
+    w.push_bytes(b"WAVEfmt ")
+    push_u32(mut w, 16)
+    w.push_bytes([1, 0, 1, 0])
+    push_u32(mut w, 16_000)
+    push_u32(mut w, rate)
+    w.push_bytes([2, 0, 16, 0])
+    w.push_bytes(b"said")
+    push_u32(mut w, words.len().to_u32())
+    w.push_bytes(said)
+    w.push_bytes(b"data")
+    push_u32(mut w, rate)
+    w.push_bytes(Vec.filled<u8>(rate.to_u64(), 0))
+    w
+}
+
+/// `w.extend(n.to_le_bytes())`.
+priv fn push_u32(mut w: Vec<u8>, n: u32) {
+    for i in 0u32..4 {
+        w.push(((n >> (8 * i)) & 0xff).to_u8())
+    }
+}
+
+/// `transcribe <words> [as <key>] [header <agent>]`: the words, the key
+/// (`agent:<agent>` unless named) and the header's agent, if any.
+priv fn transcribe_words(rest: str, agent: str) -> (str, str, Option<str>) {
+    let (rest, header): (str, Option<str>) = match base.split_once(rest, " header ") {
+        .Some((r, h)) => (r, .Some(base.trim(h))),
+        .None => (rest.clone(), .None),
+    }
+    match base.split_once(rest, " as ") {
+        .Some((words, key)) => (base.trim(words), base.trim(key), header),
+        .None => (base.trim(rest), "agent:$agent", header),
+    }
+}
+
+/// A voice memo transcribed through the intercept (`transcribe`): the
+/// text heard, or the refusal.
+priv fn transcribe(agent: str, rest: str) -> str needs { bridge.All } fails { base.Oops } {
+    let (words, key, header) = transcribe_words(rest, agent)
+    let at = intercept()?
+    let boundary = "fragment-memo-0f3a9c"
+    let body: Vec<u8> = []
+    for (name, value) in [("model", "whisper"), ("response_format", "json")] {
+        body.push_bytes(std.bytes.of_str("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n"))
+    }
+    body.push_bytes(std.bytes.of_str("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"memo.wav\"\r\nContent-Type: audio/wav\r\n\r\n"))
+    body.push_bytes(memo(words))
+    body.push_bytes(std.bytes.of_str("\r\n--$boundary--\r\n"))
+    let ask = http.ask("POST", at.url("/v1/audio/transcriptions"))
+        .header("host", at.authority())
+        .bearer(key)
+        .header("content-type", "multipart/form-data; boundary=$boundary")
+    if header is .Some(h) {
+        ask = ask.header("x-fragment-agent", h)
+    }
+    let answer = called(ask.with(body), 64 * 1024, "the model did not answer")?
+    let v = js.parse_bytes(answer.body) ?? std.json.Value.Null
+    match js.at(v, "text").as_str() {
+        .Some(text) if answer.status == 200 => text,
+        _ => fail refused(answer),
+    }
+}
+
+/// `decide <text>`: one decision through the intercept (`POST
+/// /v1/decide`), as a tool an agent built would make it, its agent named
+/// by its key alone (`agent:<itself>`): is `<text>` a snack, on
+/// clef-flash; `decide heard <words>`: is the voice memo saying `<words>`
+/// (`memo`, inline) a snack, on clef-omni. The answer: the model's id and
+/// the predicate's probability, or the refusal.
+priv fn decide(agent: str, rest: str) -> str needs { bridge.All } fails { base.Oops } {
+    let at = intercept()?
+    let snack = js.obj([("snack", js.obj([("type", js.text("predicate")), ("instructions", js.text("Is it a snack?"))]))])
+    let body = if after(rest, "heard ") is .Some(words) {
+        let audio = "data:audio/wav;base64,${base64.encode(memo(base.trim(words)))}"
+        js.obj([("model", js.text("clef-omni")), ("input", js.text("a voice memo")), ("questions", snack), ("media", js.list([js.obj([("data", js.text(audio))])]))])
+    } else {
+        js.obj([("input", js.text(base.trim(rest))), ("questions", snack)])
+    }
+    let ask = http.ask("POST", at.url("/v1/decide"))
+        .header("host", at.authority())
+        .bearer("agent:$agent")
+        .header("content-type", "application/json")
+        .with(js.bytes_of(body))
+    let answer = called(ask, 64 * 1024, "the model did not answer")?
+    let v = js.parse_bytes(answer.body) ?? std.json.Value.Null
+    let (model, p) = (js.at(v, "model").as_str(), js.at(js.at(js.at(v, "answers"), "snack"), "probability").as_f64())
+    if answer.status == 200 && model is .Some(model) && p is .Some(p) {
+        "$model snack ${shown(p)}"
+    } else {
+        fail refused(answer)
+    }
+}
+
+/// `p` as Rust shows an `f64`: a whole one with no point.
+priv fn shown(p: f64) -> str {
+    base.cut_end("$p", ".0")
+}
+
+/// Waits `pace`, hearing a Stop meanwhile (true).
+/// How many paces a slow tool call runs before its step (two seconds at the
+/// image's 40 ms: long enough for a page to show it running).
+priv const CALL_PACES: u32 = 50
+
+priv fn pause(pace: u64, rx: chan.Queue<Heard>) -> bool needs { bridge.All } {
+    let until = clock.after(pace)
+    task.select({ mut w =>
+        if rx.poll(w) is .Some(h) {
+            .Some(h is .None || h is .Some(.Stop))
+        } else if w.at(until) {
+            .Some(false)
+        } else {
+            .None
+        }
+    }) ?? true
+}
+
+/// Asks the asker something to answer in words, as the reply's next part,
+/// and waits for the words (none: the turn was stopped).
+priv fn ask(events: chan.Queue<fragment.bridge.runtime.Event>, rx: chan.Queue<Heard>, turn: str, question: str, mut part: u32) -> Option<str> needs { bridge.All } {
+    let _ = events.send(.Reply { turn: turn.clone(), part, text: question.clone() })
+    let _ = events.send(.Asked { turn: turn.clone() })
+    part += 1
+    loop {
+        match rx.recv() {
+            .Some(.Told(words)) => return .Some(words),
+            .Some(.Answer(_, _)) | .Some(.Steered(_)) => continue,
+            .Some(.Stop) | .None => return .None,
+        }
+    }
+}
+
+/// Whether `text` says the rule `key`: one of its words starts with it, past
+/// an opening bracket, parenthesis or quote. A storage token's JWT, carried
+/// by a `fetch`, once held "tOoL" and made that turn a tool turn (#778's CI).
+priv fn says(text: str, key: str) -> bool {
+    base.words(text).any({ w =>
+        let from = base.find_where(w, { c => !(c == std.text.Char('[') || c == std.text.Char('(') || c == std.text.Char('"') || c == std.text.Char('\'')) }) ?? w.len()
+        w[from..].starts_with(key)
+    })
+}
+
+/// `s.strip_prefix(word)`.
+priv fn after(s: str, word: str) -> Option<str> {
+    if s.starts_with(word) { .Some(s[word.len()..].clone()) } else { .None }
+}
+
+priv fn turn(cfg: ScriptConfig, ts: fragment.bridge.runtime.TurnStart, rx: chan.Queue<Heard>, events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    let (outcome, noticed) = played(cfg, ts, rx, events)
+    let _ = events.send(.End { turn: ts.turn.clone(), outcome })
+    if noticed {
+        let _ = events.send(.Notice { agent: ts.agent.fragment.clone(), fragment: ts.fragment.clone(), category: .Memory, text: "Self-improvement review: Memory updated" })
+    }
+}
+
+/// The turn up to its end: how it ends, and whether its review is told
+/// after.
+priv fn played(cfg: ScriptConfig, ts: fragment.bridge.runtime.TurnStart, rx: chan.Queue<Heard>, events: chan.Queue<fragment.bridge.runtime.Event>) -> (fragment.bridge.records.Outcome, bool) needs { bridge.All } {
+    let id = ts.turn.clone()
+    let text = std.text.lower(ts.text)
+    if ts.command {
+        // a command of its menu: what it ran, at once
+        let _ = events.send(.Reply { turn: id, part: 1, text: "ran ${ts.text}" })
+        return (.Idle, false)
+    }
+    if says(text, "fail") {
+        return (.Error("the script was asked to fail"), false)
+    }
+    if says(text, "silent") {
+        return (.Idle, false)
+    }
+    let said = base.words(text)
+    let reply = replied(cfg, ts, text)
+    let part = 1u32
+    if says(text, "tool") && !searched(cfg, ts, text, rx, events, mut part) {
+        return (.Stopped, false)
+    }
+    if says(text, "approve") || says(text, "risky") {
+        let _ = events.send(.Step { turn: id.clone(), step: fragment.bridge.records.Step { tool: "terminal", args: "rm -rf ./scratch", ok: true, excerpt: "", category: .Shell, evidence: .None } })
+        let options = [
+            fragment.bridge.records.PromptOption { id: "once", label: "Allow once", style: .Some("primary"), words: false, computer: false },
+            fragment.bridge.records.PromptOption { id: "deny", label: "Deny", style: .Some("danger"), words: false, computer: false },
+        ]
+        let _ = events.send(.Prompt { turn: id.clone(), prompt: "p-${id[..12]}", text: "Run `rm -rf ./scratch`?", options: options.to_vec(), ttl_ms: .None })
+        let answer = match rx.recv() {
+            .Some(.Answer(.Some(o), _)) => if o == "once" { "approved" } else { "denied" },
+            .Some(.Answer(.None, _)) | .Some(.Told(_)) | .Some(.Steered(_)) => "not approved",
+            .Some(.Stop) | .None => return (.Stopped, false),
+        }
+        reply = "$reply ($answer)"
+    }
+    // a word no other command says (`door poke <fragment> secret` does say
+    // `secret`)
+    if seq.has(said, "code-card") {
+        let options: Vec<fragment.bridge.records.PromptOption> = [fragment.bridge.records.PromptOption { id: "code", label: "Paste the code", style: .None, words: true, computer: true }]
+        let _ = events.send(.Prompt { turn: id.clone(), prompt: "s-${id[..12]}", text: "Paste the code your browser shows you.", options, ttl_ms: .None })
+        let took = match rx.recv() {
+            .Some(.Answer(.Some(_), .Some(words))) => "${seq.chars(words).len()} characters",
+            .Some(.Answer(_, _)) | .Some(.Told(_)) | .Some(.Steered(_)) => "nothing",
+            .Some(.Stop) | .None => return (.Stopped, false),
+        }
+        reply = "$reply (took $took)"
+    }
+    if seq.has(said, "choose") {
+        let .Some(chose) = chosen(id, rx, events, mut part) else { return (.Stopped, false) }
+        reply = "$reply (chose: $chose)"
+    }
+    if seq.has(said, "ask-me") {
+        let .Some(told) = ask(events, rx, id, "What should I call it?", mut part) else { return (.Stopped, false) }
+        reply = "$reply (told: $told)"
+    }
+    if seq.has(said, "steer-me") {
+        let _ = events.send(.Draft { turn: id.clone(), text: "waiting to be steered…" })
+        let .Some(steered) = steered(rx) else { return (.Stopped, false) }
+        reply = "$reply (steered: $steered)"
+    }
+    if ts.quote is .Some(q) {
+        reply = "$reply (quoting${if q.own { " itself" } else { "" }}: ${q.text})"
+    }
+    if !ts.files.is_empty() {
+        let names: Vec<str> = ts.files.map({ f => f.name.clone() })
+        reply = "$reply [got ${ts.files.len()}: ${std.text.join(names, ", ")}]"
+    }
+    // what it was told first (a turn after a cut one), echoed after the reply
+    if ts.note is .Some(note) {
+        reply = "$reply\n\n(told: $note)"
+    }
+    let noticed = seq.has(said, "notice")
+    if noticed {
+        let _ = events.send(.Notice { agent: ts.agent.fragment.clone(), fragment: ts.fragment.clone(), category: .Info, text: "Compressing context" })
+    }
+    let drafts = if says(text, "slow") { 20u64 } else { 2 }
+    let chars = seq.chars(reply).len()
+    for i in 1..drafts + 1 {
+        let cut = chars * i / (drafts + 1)
+        let _ = events.send(.Draft { turn: id.clone(), text: base.first_chars(reply, std.num.max(cut, 1)) })
+        if pause(cfg.pace, rx) {
+            return (.Stopped, false)
+        }
+    }
+    let _ = events.send(.Reply { turn: id.clone(), part, text: reply })
+    if says(text, "draw") {
+        carry(cfg, id, part, "drawing.txt", "text/plain", std.bytes.of_str("a drawing for ${ts.asker_name}\n"), events)
+    }
+    if seq.has(said, "speak") {
+        carry(cfg, id, part, "speech.mp3", "audio/mpeg", fragment.bridge.simplex.audio.silence_mp3(SPOKEN_SECS), events)
+    }
+    (.Idle, noticed)
+}
+
+/// A file its reply carries, if it could be written.
+priv fn carry(cfg: ScriptConfig, turn: str, part: u32, name: str, media_type: str, body: [u8], events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    let path = paths.join(cfg.scratch, "$turn-$name")
+    if (try files.write(path, body)) is .Ok(_) {
+        let file = fragment.bridge.runtime.LocalFile { path, media_type: media_type.clone(), name: name.clone(), size: body.len, pin: fragment.bridge.runtime.Kept { v0: .None } }
+        let _ = events.send(.Attachment { turn: turn.clone(), part, file })
+    }
+}
+
+/// `tool`'s call, said before it runs, its words before the call, a reply
+/// of their own, then (a slow call runs on a while) the step. False when
+/// it was stopped.
+priv fn searched(cfg: ScriptConfig, ts: fragment.bridge.runtime.TurnStart, text: str, rx: chan.Queue<Heard>, events: chan.Queue<fragment.bridge.runtime.Event>, mut part: u32) -> bool needs { bridge.All } {
+    let id = ts.turn
+    let args = base.first_chars(ts.text, 40)
+    let call = fragment.bridge.records.Call { response: "script-${id[..12]}", position: 0, tool_call_id: "call-search", tool: "search", args: args.clone(), category: .Web }
+    let _ = events.send(.Called { turn: id.clone(), call })
+    let _ = events.send(.Reply { turn: id.clone(), part, text: "Let me look." })
+    part += 1
+    if says(text, "slow") {
+        for _ in 0..CALL_PACES {
+            if pause(cfg.pace, rx) {
+                return false
+            }
+        }
+    }
+    let step = fragment.bridge.records.Step { tool: "search", args, ok: true, excerpt: "3 results", category: .Web, evidence: .None }
+    let _ = events.send(.Step { turn: id.clone(), step })
+    true
+}
+
+/// `choose`'s answer: the label, or the words; none when it was stopped.
+priv fn chosen(id: str, rx: chan.Queue<Heard>, events: chan.Queue<fragment.bridge.runtime.Event>, mut part: u32) -> Option<str> needs { bridge.All } {
+    let options: Vec<fragment.bridge.records.PromptOption> = []
+    for (id, label, words) in [("c0", "Basil", false), ("c1", "Mint", false), ("other", "Something else", true)] {
+        options.push(fragment.bridge.records.PromptOption { id: id.clone(), label: label.clone(), style: .None, words, computer: false })
+    }
+    let _ = events.send(.Prompt { turn: id.clone(), prompt: "c-${id[..12]}", text: "What should I plant?", options: options.clone(), ttl_ms: .None })
+    match rx.recv() {
+        .Some(.Answer(.Some(o), words)) => {
+            if o == "other" {
+                return if words.is_some() { words } else { ask(events, rx, id, "Type your answer:", mut part) }
+            }
+            .Some(if options.find({ x => x.id == o }) is .Some(x) { x.label.clone() } else { o })
+        }
+        .Some(.Answer(.None, _)) | .Some(.Told(_)) | .Some(.Steered(_)) => .Some("nothing"),
+        .Some(.Stop) | .None => .None,
+    }
+}
+
+/// The words of a `/steer`, or `nothing` past `STEER_WAIT`; none when it
+/// was stopped.
+priv fn steered(rx: chan.Queue<Heard>) -> Option<str> needs { bridge.All } {
+    let until = clock.after(STEER_WAIT)
+    task.select<Option<str>>({ mut w =>
+        // bounded by what waits: each pass takes one message
+        loop {
+            match rx.poll(w) {
+                .Some(.Some(.Steered(words))) => return .Some(.Some(words)),
+                .Some(.Some(.Stop)) | .Some(.None) => return .Some(.None),
+                .Some(.Some(_)) => {}
+                .None => return if w.at(until) { .Some(.Some("nothing")) } else { .None },
+            }
+        }
+    }) ?? .None
+}
+
+/// What the turn's command came to, or its words back (`echo: …`).
+priv fn replied(cfg: ScriptConfig, ts: fragment.bridge.runtime.TurnStart, text: str) -> str needs { bridge.All } {
+    let agent = ts.agent.fragment.clone()
+    let reply = "echo: [${ts.asker_name}] ${ts.text}"
+    if after(ts.text, "think ") is .Some(said) {
+        let (key, on, said) = think_words(said)
+        reply = match (try think(agent, key, on, said)) {
+            .Ok(answer) => "thought: $answer",
+            .Err(e) => "think failed: $e",
+        }
+    }
+    if base.trim(text) == "models" {
+        reply = match (try models()) {
+            .Ok(listed) => "models: $listed",
+            .Err(e) => "models failed: $e",
+        }
+    }
+    if base.trim(text) == "credentials" {
+        reply = match (try credentials_of(agent)) {
+            .Ok(all) => if all.is_empty() { "credentials: none" } else { "credentials: ${std.text.join(all.map({ c => listed(c) }), "; ")}" },
+            .Err(e) => "credentials failed: $e",
+        }
+    }
+    if after(ts.text, "write ") is .Some(rest) {
+        reply = write_data(cfg.data, base.trim(rest))
+    }
+    if after(ts.text, "at-stop ") is .Some(rest) {
+        reply = at_stop(cfg.data, base.trim(rest))
+    }
+    if after(ts.text, "linger-at-stop ") is .Some(rest) {
+        reply = linger_at_stop(base.trim(rest))
+    }
+    if after(ts.text, "fill-data ") is .Some(rest) {
+        reply = fill_data(cfg.data, base.trim(rest))
+    }
+    if after(ts.text, "fill-files ") is .Some(rest) {
+        reply = fill_files(cfg.data, base.trim(rest))
+    }
+    if after(ts.text, "crowd ") is .Some(rest) {
+        reply = crowd(CROWD, base.trim(rest), CROWD_DISK_MAX)
+    }
+    if after(ts.text, "read ") is .Some(rest) {
+        reply = read_data(cfg.data, base.trim(rest))
+    }
+    if after(ts.text, "transcribe ") is .Some(rest) {
+        reply = match (try transcribe(agent, rest)) {
+            .Ok(text) => "heard: $text",
+            .Err(e) => "transcribe refused: $e",
+        }
+    }
+    if after(ts.text, "schedule ") is .Some(rest) {
+        reply = schedule(ts.agent, ts.fragment, rest)
+    }
+    if after(ts.text, "vault-ask ") is .Some(rest) {
+        reply = vault_ask(ts.agent, rest, false)
+    }
+    if after(ts.text, "vault-ask-nowait ") is .Some(rest) {
+        reply = vault_ask(ts.agent, rest, true)
+    }
+    if after(ts.text, "vault-wait ") is .Some(rest) {
+        reply = vault_wait(ts.agent, rest)
+    }
+    if after(ts.text, "ask ") is .Some(rest) {
+        reply = ask_another(ts.agent, ts.fragment, ts.turn, rest)
+    }
+    if after(ts.text, "sync ") is .Some(rest) {
+        reply = sync_big(ts.agent, ts.turn, rest)
+    }
+    if after(ts.text, "relay ") is .Some(rest) {
+        reply = relay(agent, rest) catch { e => "relay failed: $e" }
+    }
+    if after(ts.text, "door ") is .Some(rest) {
+        reply = door(ts.agent, ts.fragment, rest) catch { e => "door refused: $e" }
+    }
+    if after(ts.text, "decide ") is .Some(rest) {
+        reply = match (try decide(agent, rest)) {
+            .Ok(answer) => "decided: $answer",
+            .Err(e) => "decide refused: $e",
+        }
+    }
+    if text.starts_with("fetch ") {
+        reply = fetched_each(agent, ts.text.replace("$$TURN", ts.turn))
+    }
+    reply
+}
+
+/// `fetch … then fetch …`: each in turn, in one turn, each said; `$TURN`
+/// is the turn's id already.
+priv fn fetched_each(agent: str, text: str) -> str needs { bridge.All } {
+    let said: Vec<str> = []
+    for one in text.split(" then fetch ") {
+        let one = if said.is_empty() { one.clone() } else { "fetch $one" }
+        said.push(match (try fetch(agent, one)) {
+            .Ok((status, body)) => "fetched $status: ${base.first_chars(body, 300)}",
+            .Err(e) => "fetch failed: $e",
+        })
+    }
+    std.text.join(said, " then ")
+}
+
+/// One credential, as `credentials` lists it.
+priv fn listed(c: fragment.bridge.runtime.Credential) -> str {
+    let at = if c.model_base is .Some(b) { " models at $b" } else { "" }
+    "${c.provider} ${std.text.join(c.env, ",")} ${c.placeholder}$at"
+}
+

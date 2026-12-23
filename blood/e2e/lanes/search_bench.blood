@@ -1,0 +1,804 @@
+/// How long a fragment's search takes (FIN-320): a harness, run by name,
+/// that measures rather than checks. Hosted, it measures a preview as a
+/// person meets it (`SEARCH_BENCH_CHUNKS=1000,10000 cargo xtask e2e
+/// --hosted --config <preview's config> --branch preview --only
+/// search-bench --max-paid-calls 400`, then `SEARCH_BENCH_CHUNKS=25000`:
+/// a run lends at most 400 paid calls, and every chunk is distinct, so
+/// embedded once); locally, on fakes, it proves the harness at small
+/// sizes.
+///
+/// A person of its own for each fragment, signed in through the levers,
+/// writes synthetic sources into it (1k, 10k and 25k chunks): deterministic
+/// text of a fixed vocabulary, one chunk a section, nothing of anyone's,
+/// at most `POOL_MAX` distinct. Another person, a viewer of each, asks
+/// every question: each pays for what they do, within what a person may. For each it times, as the client's wall clock (a Worker's
+/// clock stands still through synchronous work, so a server's own timing
+/// of a search would read zero):
+///
+/// - the first search after the fragment sat idle (`IDLE`), its objects
+///   evicted or not, as the platform chooses;
+/// - the first search after a write (the index reads its sign codes
+///   again);
+/// - warm searches, `hybrid` (the question embedded, both legs) and
+///   `lexical` (words alone), p50 and p95 of `WARM` each;
+/// - the status of its index, warm: a call through the same router,
+///   supervisor and index, which a search's time less this is the
+///   search's own.
+///
+/// `SEARCH_BENCH_FANOUT=5,20` also writes as many fragments of
+/// `FANOUT_CHUNKS` as its widest, and times one question across the first
+/// 5, then 20 (`POST /api/search {q, in}`, what `fragment search --in`
+/// asks): the meta-brain's fan-out, embedded once, merged.
+///
+/// It writes `timings.json` in its scratch directory and prints a table.
+/// Its fragments are the run's (`e2e-<run>-…`): `--sweep <run>` deletes
+/// them. Its spend is its person's, which the run reports as it ends.
+namespace fragment.e2e.lanes.search_bench
+
+priv const SECTION: str = "search-bench"
+/// Paid calls a run lends at most, and an e2e person makes at most (the
+/// preview's levers): an embedding call takes 100 chunks, and every
+/// hybrid question is one more.
+priv const RUN_PAID_CALLS: u64 = 400
+priv const PERSON_PAID_CALLS: u64 = 200
+/// Distinct sections a fragment's owner writes at most, so its writes'
+/// embeddings fit what a person may spend: a larger fragment cycles them
+/// (the same text again is its vector reused, by its hash), the same work
+/// for each search.
+priv const POOL_MAX: u64 = 5_760
+/// Inputs an embedding call takes, the fewest a deployment names
+/// (Tinfoil's nomic-embed-text, `inputs_max` 32): what an owner's writes
+/// are budgeted at.
+priv const EMBED_BATCH: u64 = 32
+/// A 429's waits, at most, before a write is given up (`write`).
+priv const THROTTLED_TRIES: u32 = 20
+/// Sections a source holds: 192 a write (6 embedding calls of 32), each of 60 words
+/// (one chunk: the chunker bounds a chunk by its bytes).
+priv const SECTIONS_PER_SOURCE: u64 = 192
+/// Warm searches of each mode, a size.
+priv const WARM: u64 = 30
+/// How long a fragment sits idle before its first search is timed.
+priv const IDLE: u64 = os.secs(4 * 60)
+/// Chunks in each fragment a fan-out asks (`SEARCH_BENCH_FANOUT`).
+priv const FANOUT_CHUNKS: u64 = 300
+/// Default chunks per active-chat fragment in repeated cold fan-out
+/// (`SEARCH_BENCH_FANOUT_COLD`).
+priv const FANOUT_COLD_CHUNKS: u64 = 500
+/// Distinct sections each cold fan-out fragment repeats (2 embedding
+/// batches of 32): lets 32 fragments — including 25k-chunk archive shards —
+/// stay inside `RUN_PAID_CALLS` while loading full index pages and codes.
+priv const FANOUT_COLD_POOL: u64 = 64
+
+/// The words its text is drawn from, by a Zipf-like weight (the first
+/// most often): ordinary English, so an embeddings model reads it as
+/// prose.
+priv const WORDS: [str; 135] = [
+    "the", "of", "and", "to", "in", "a", "is", "that", "for", "it", "as", "was", "with", "be", "by", "on", "not", "he", "this", "are", "or", "his", "from", "at", "which", "but", "have",
+    "an", "had", "they", "you", "were", "their", "one", "all", "we", "can", "her", "has", "there", "been", "if", "more", "when", "will", "would", "who", "so", "no", "garden", "harbour",
+    "lantern", "river", "market", "ferry", "winter", "ledger", "orchard", "bridge", "kitchen", "letter", "station", "meadow", "engine", "library", "copper", "granite", "festival", "tide",
+    "mountain", "village", "compass", "harvest", "signal", "cellar", "violin", "pasture", "canal", "lighthouse", "quarry", "workshop", "chapel", "tavern", "glacier", "monsoon", "carriage",
+    "parcel", "almanac", "beacon", "cartographer", "dynamo", "estuary", "foundry", "gazette", "hearth", "inkwell", "junction", "kiln", "lattice", "mariner", "nocturne", "observatory",
+    "paddock", "quill", "rampart", "saddle", "thimble", "umbrella", "vineyard", "windmill", "yarrow", "zephyr", "budget", "schedule", "invoice", "meeting", "report", "travel", "repair",
+    "recipe", "planting", "taxes", "insurance", "holiday", "birthday", "doctor", "school", "concert", "garage", "rent", "notebook", "photograph", "museum", "voyage", "lecture",
+]
+
+/// A deterministic stream of the vocabulary's words (xorshift over a
+/// seed), drawn by rank so the first words are the most frequent.
+priv struct Text { priv v0: u64 }
+
+/// The text of section `g` of a fragment drawn from `pool` distinct ones.
+priv fn section_text(seed: u64, g: u64, pool: u64) -> str {
+    let stream = Text { v0: (seed ^ ((g % pool) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1 }
+    stream.sentence(60)
+}
+
+priv fn Text.word(mut me: Text) -> str {
+    let s = me.v0
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    me.v0 = s
+    // a power-law draw: rank = n · u², most mass at the front
+    let u = (s >> 11).to_f64() / (1u64 << 53).to_f64()
+    WORDS[((u * u) * WORDS.len().to_f64()).to_u64() % WORDS.len()]
+}
+
+priv fn Text.sentence(mut me: Text, words: u64) -> str {
+    let said: Vec<str> = []
+    for _ in 0..words { said.push(me.word()) }
+    std.text.join(said, " ")
+}
+
+/// A sentence of the stream from here, the stream left where it was
+/// (for a closure that cannot move it): each call, the same.
+priv fn Text.clone_sentence(me: Text, words: u64) -> str {
+    let copy = Text { v0: me.v0 }
+    copy.sentence(words)
+}
+
+/// `{:>N.0}` of a time in milliseconds, and `{:<N.0}`.
+priv fn right_ms(x: f64, width: u64) -> str {
+    right(base.decimals(x, 0), width)
+}
+
+priv fn left_ms(x: f64, width: u64) -> str {
+    left(base.decimals(x, 0), width)
+}
+
+/// `{:>N}` and `{:<N}` of a text of plain letters.
+priv fn right(s: str, width: u64) -> str {
+    "${std.text.repeat(" ", width.saturating_sub(s.len()))}$s"
+}
+
+priv fn left(s: str, width: u64) -> str {
+    "$s${std.text.repeat(" ", width.saturating_sub(s.len()))}"
+}
+
+/// A count a lever of the environment's gives, `why` its refusal.
+priv fn count_of(said: str, why: str) -> u64 fails { base.Oops } {
+    nums.read_u64(base.trim(said)) ?? fail base.oops(why)
+}
+
+/// A list of them, a comma between.
+priv fn counts_of(said: str, why: str) -> Vec<u64> fails { base.Oops } {
+    let out: Vec<u64> = []
+    for n in said.split(",") { out.push(count_of(n, why)?) }
+    out
+}
+
+priv fn quantiles_at(ms: [f64], q: f64) -> f64 {
+    ms[((ms.len().to_f64() - 1.0) * q).round().to_u64()]
+}
+
+/// p50 and p95 of `ms`, in milliseconds.
+priv fn quantiles(mut ms: [f64]) -> (f64, f64) {
+    ms.sort_by(nums.total_cmp)
+    (quantiles_at(ms, 0.5), quantiles_at(ms, 0.95))
+}
+
+/// A call's wall time, in milliseconds, and its status.
+priv fn timed(f: || -> Result<fragment.e2e.api.Reply, base.Oops>) -> (f64, u16, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let t0 = clock.now()
+    let r = f()?
+    (e2e.seconds_f64(e2e.since(t0)) * 1000.0, r.status, r.body)
+}
+
+/// A reply's `Server-Timing`, `{part: ms}` (`{}` for none): what the
+/// cell says it waited on.
+priv fn server_timing(r: fragment.e2e.api.Reply) -> std.json.Value needs { e2e.All } {
+    let value = (r.headers.get("server-timing") ?? "")
+    let parts: Vec<(str, std.json.Value)> = []
+    for entry in value.split(", ") {
+        if base.split_once(entry, ";dur=") is .Some((part, ms)) && (try std.num.parse_f64(ms)) is .Ok(ms) {
+            parts.push((part, js.of(ms)))
+        }
+    }
+    js.obj(parts)
+}
+
+/// A step of a cold sample: its wall time, in milliseconds, and its parts.
+priv fn cold_step(f: || -> Result<fragment.e2e.api.Reply, base.Oops>) -> (f64, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let t0 = clock.now()
+    let r = f()?
+    let ms = e2e.seconds_f64(e2e.since(t0)) * 1000.0
+    if !(r.status == 200) { fail base.oops("a cold step: $r") }
+    (ms, server_timing(r))
+}
+
+/// Distinct sections the cold split's fragments repeat: what is loaded
+/// cold (every chunk's code, every page) is the fragment's size, not its
+/// text's variety, so few embedding calls make a large one.
+priv const COLD_POOL: u64 = 1_000
+/// The cold split's large fragment, and its small one.
+priv const COLD_LARGE: u64 = 25_000
+priv const COLD_SMALL: u64 = 1_000
+
+priv fn cold_owns(n: u64) -> u64 {
+    nums.div_ceil(std.num.min(n, COLD_POOL), EMBED_BATCH) + 4
+}
+
+priv fn cold_search(api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, name: str, q: str, mode: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(reader, "POST", "/api/f/$name/search", .Some(js.obj([("q", js.of(q)), ("mode", js.of(mode)), ("limit", js.of(10i64))])))?
+}
+
+priv fn cold_status(api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, name: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(reader, "GET", "/api/f/$name/search/status", .None)?
+}
+
+priv fn cold_health(api: fragment.e2e.api.Api) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("GET", "/healthz", .None)?
+}
+
+priv fn cold_part(pair: ((f64, std.json.Value), (f64, std.json.Value))) -> std.json.Value {
+    let ((first, first_parts), (warm, warm_parts)): ((f64, std.json.Value), (f64, std.json.Value)) = pair;
+    js.obj([
+        ("first_ms", js.of(first)),
+        ("warm_ms", js.of(warm)),
+        ("cold_ms", js.of(first - warm)),
+        ("first_parts", js.of(first_parts)),
+        ("warm_parts", js.of(warm_parts)),
+    ])
+}
+
+priv fn cold_median(rows: Vec<std.json.Value>, k: str, f: str) -> f64 {
+    let v: Vec<f64> = seq.filter_map(rows, { r => js.pointer(js.at(r, k), f).and_then({ move v => v.as_f64() }) })
+    v.sort_by(nums.total_cmp)
+    if v.is_empty() { f64.NAN } else { v[v.len() / 2] }
+}
+
+/// The first search after idle, split into its parts by a sequence that
+/// adds one cold part at each step, `samples` times after `idle` each:
+/// the Worker (`/healthz`, which no object answers), the fragment's
+/// objects waking (its status, then again), its words' pages (a words
+/// search, then again), then a small fragment's first search by meaning
+/// (the embedding's first call from its supervisor, codes too few to
+/// count), then the large one's (its 25k codes read into memory), each
+/// then again warm. Each part is a step's time less the same step warm;
+/// each answer's `Server-Timing` says what the cell waited on inside it.
+priv fn cold(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, samples: u64, idle: u64) needs { e2e.All } fails { base.Oops } {
+    let asks = samples * 4 + 2
+    let reader = api.person_paying(asks)?
+    let (large, _, _) = write_pooled(mut s, api, reader, cold_owns(COLD_LARGE), "bench-cold-large", COLD_LARGE, COLD_POOL)?
+    let (small, _, _) = write_pooled(mut s, api, reader, cold_owns(COLD_SMALL), "bench-cold-small", COLD_SMALL, COLD_POOL)?
+    let question = Text { v0: 0xc01d }
+    let rows: Vec<std.json.Value> = []
+    for sample in 0..samples {
+        if !(idle == 0) {
+            os.line("      cold sample ${sample + 1}: idle for ${e2e.seconds(idle)} s")
+            e2e.sleep(idle)
+        }
+        // a step's wall time, and the parts its answer says it waited on
+        let worker = (cold_step({ => try cold_health(api) })?, cold_step({ => try cold_health(api) })?)
+        let objects = (cold_step({ => try cold_status(api, reader, large) })?, cold_step({ => try cold_status(api, reader, large) })?)
+        let pages = (cold_step({ => try cold_search(api, reader, large, question.clone_sentence(3), "lexical") })?, cold_step({ => try cold_search(api, reader, large, question.clone_sentence(3), "lexical") })?)
+        let small_meaning = (cold_step({ => try cold_search(api, reader, small, question.clone_sentence(3), "semantic") })?, cold_step({ => try cold_search(api, reader, small, question.clone_sentence(3), "semantic") })?)
+        let large_meaning = (cold_step({ => try cold_search(api, reader, large, question.clone_sentence(3), "semantic") })?, cold_step({ => try cold_search(api, reader, large, question.clone_sentence(3), "semantic") })?)
+        question.word()
+        let row = js.obj([
+            ("worker", js.of(cold_part(worker))),
+            ("objects", js.of(cold_part(objects))),
+            ("words_pages", js.of(cold_part(pages))),
+            ("small_meaning", js.of(cold_part(small_meaning))),
+            ("large_meaning", js.of(cold_part(large_meaning))),
+        ])
+        os.line("      cold sample ${sample + 1}: ${std.json.encode(row)}")
+        rows.push(row)
+    }
+    os.line("      part (median of $samples)          first    warm    cold part   (ms, client wall)")
+    for (k, what) in [("worker", "the Worker (/healthz)"), ("objects", "objects wake (status)"), ("words_pages", "words' pages (lexical)"), ("small_meaning", "embed's first (1k)"), ("large_meaning", "25k codes read")] {
+        os.line("      ${left(what, 30)} ${right_ms(cold_median(rows, k, "/first_ms"), 7)} ${right_ms(cold_median(rows, k, "/warm_ms"), 7)} ${right_ms(cold_median(rows, k, "/cold_ms"), 10)}")
+    }
+    os.line("      by meaning, what the answer waited on (median of $samples, first / warm, ms: Server-Timing)")
+    for (k, what) in [("small_meaning", "1k"), ("large_meaning", "25k")] {
+        let parts: Vec<str> = seq.map(["gate", "key", "embed", "index"], { p => "$p ${base.decimals(cold_median(rows, k, "/first_parts/$p"), 0)} / ${base.decimals(cold_median(rows, k, "/warm_parts/$p"), 0)}" })
+        os.line("      ${left(what, 6)} ${std.text.join(parts, ", ")}")
+    }
+    s.ok("the first search after idle is split into its parts", rows.len() == samples, js.of(rows))
+    let out = s.dir(SECTION)?
+    files.write(paths.join(out, "cold.json"), js.pretty_bytes(js.obj([("base", js.of(api.base)), ("idle_s", js.of(e2e.seconds(idle))), ("samples", js.of(rows))]))) catch { e => fail base.oops("$e") }
+
+}
+
+priv fn fanout_cold_owns(pool: u64, n: u64) -> u64 {
+    nums.div_ceil(std.num.min(n, pool), EMBED_BATCH) + 4
+}
+
+priv fn fanout_cold_across(api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, names: [str], q: str, mode: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(reader, "POST", "/api/search", .Some(js.obj([("q", js.of(q)), ("in", js.all(names)), ("mode", js.of(mode)), ("limit", js.of(10i64))])))?
+}
+
+priv fn fanout_cold_timing_median(rows: [std.json.Value], ptr: str) -> f64 {
+    let v: Vec<f64> = seq.filter_map(rows, { r => js.pointer(r, ptr).and_then({ move v => v.as_f64() }) })
+    if v.is_empty() {
+        return f64.NAN
+    }
+    v.sort_by(nums.total_cmp)
+    v[v.len() / 2]
+}
+
+priv fn fanout_cold_check_fanout(on_fakes: bool, r: fragment.e2e.api.Reply, n: u64, mode: str, label: str) -> u64 needs { e2e.All } fails { base.Oops } {
+    if !(r.status == 200) { fail base.oops("$label: $r") }
+    let searched = js.array(js.at(r.body, "fragments")).map_or(0, { move f => f.filter({ x => js.at(x, "state") == js.text("searched") }).len() })
+    if !(searched == n) { fail base.oops("$label: searched $searched/$n fragments (${std.json.encode(js.at(r.body, "fragments"))})") }
+    if mode == "hybrid" && !on_fakes {
+        if !(js.at(r.body, "semantic") == js.text("on")) { fail base.oops("$label: expected semantic=on for hybrid, got ${std.json.encode(js.at(r.body, "semantic"))}") }
+    }
+    searched
+}
+
+priv fn fanout_cold_warm_run(names: [str], mut question: Text, n: u64, api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, on_fakes: bool, mode: str) -> (f64, f64, Vec<std.json.Value>) needs { e2e.All } fails { base.Oops } {
+    let ms: Vec<f64> = []
+    let parts: Vec<std.json.Value> = []
+    for i in 0..WARM {
+        let t0 = clock.now()
+        let r = fanout_cold_across(api, reader, names, question.sentence(3), mode)?
+        let dt = e2e.seconds_f64(e2e.since(t0)) * 1000.0
+        fanout_cold_check_fanout(on_fakes, r, n, mode, "across $n warm $mode #${i + 1}")?
+        ms.push(dt)
+        parts.push(server_timing(r))
+    }
+    let (p50, p95) = quantiles(mut ms)
+    (p50, p95, parts)
+}
+
+priv fn fanout_cold_f(r: std.json.Value, k: str) -> f64 {
+    (js.at(r, k).as_f64() ?? f64.NAN)
+}
+
+/// Repeated cold fan-out across `fanouts` fragments (`POST /api/search`,
+/// `SEARCH_BENCH_FANOUT_COLD=<samples>`): sleeps `idle` before every sample
+/// of every width so all `n` fragments start cold, pairs each cold query
+/// with an immediate warm query, then runs `WARM` hybrid and lexical queries
+/// and records client wall time plus `Server-Timing` (`embed`, `fanout`,
+/// `frag_p50`, `frag_max`).
+priv fn fanout_cold(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, samples: u64, idle: u64) needs { e2e.All } fails { base.Oops } {
+    if !(samples >= 1) { fail base.oops("SEARCH_BENCH_FANOUT_COLD must be at least 1") }
+    let fanouts: Vec<u64> = match os.env("SEARCH_BENCH_FANOUT") {
+        .Some(list) if !base.trim(list).is_empty() => counts_of(list, "SEARCH_BENCH_FANOUT lists fragment counts")?,
+        _ => [5, 20, 32],
+    }
+    let max_in = fragment.proto.search.IN_MAX
+    for n in fanouts {
+        if !((n >= 1 && n <= max_in)) { fail base.oops("SEARCH_BENCH_FANOUT width $n must be in 1..=$max_in") }
+    }
+    let widest = seq.most(fanouts) ?? fail base.oops("SEARCH_BENCH_FANOUT must be non-empty")
+    let active_chunks: u64 = match os.env("SEARCH_BENCH_FANOUT_CHUNKS") {
+        .Some(v) if !base.trim(v).is_empty() => count_of(v, "SEARCH_BENCH_FANOUT_CHUNKS is a chunk count")?,
+        _ if s.on_fakes() => 200,
+        _ => FANOUT_COLD_CHUNKS,
+    }
+    let archive_chunks: Vec<u64> = match os.env("SEARCH_BENCH_FANOUT_ARCHIVE") {
+        .Some(list) if !base.trim(list).is_empty() => counts_of(list, "SEARCH_BENCH_FANOUT_ARCHIVE lists chunk counts")?,
+        _ => [],
+    }
+    if !(archive_chunks.len() <= widest) { fail base.oops("SEARCH_BENCH_FANOUT_ARCHIVE has ${archive_chunks.len()} shards, past widest fan-out $widest") }
+    let pool: u64 = match os.env("SEARCH_BENCH_FANOUT_POOL") {
+        .Some(v) if !base.trim(v).is_empty() => count_of(v, "SEARCH_BENCH_FANOUT_POOL is a distinct-section count")?,
+        _ => FANOUT_COLD_POOL,
+    }
+    if !((pool >= 1 && pool <= POOL_MAX)) { fail base.oops("SEARCH_BENCH_FANOUT_POOL must be in 1..=$POOL_MAX") }
+    let chunk_plan: Vec<u64> = seq.range(0, widest).map({ i => (archive_chunks.get_view(i) ?? active_chunks) })
+    let asks = fanouts.len() * (samples * 2 + WARM)
+    let calls: u64 = chunk_plan.map({ n => fanout_cold_owns(pool, n) }).fold(0, { sum, x => sum + x }) + asks
+    if !(calls <= RUN_PAID_CALLS && asks <= PERSON_PAID_CALLS) { fail base.oops("fanout_cold (${e2e.debug(fanouts)} x $samples samples, pool $pool) takes ~$calls paid calls ($asks a reader's), past $RUN_PAID_CALLS/$PERSON_PAID_CALLS") }
+    let reader = api.person_paying(asks)?
+    let fanned: Vec<str> = []
+    for i in 0..chunk_plan.len() { let chunks = chunk_plan[i];
+        let label = if i < archive_chunks.len() { "bench-arch${base.fmt(i, "02")}" } else { "bench-fan${base.fmt(i, "02")}" }
+        let (name, _, _) = write_pooled(mut s, api, reader, fanout_cold_owns(pool, chunks), label, chunks, pool)?
+        fanned.push(name)
+    }
+    os.line("      $widest fragments ready (${archive_chunks.len()} archive shards, ${widest - archive_chunks.len()} active chats of $active_chunks chunks; pool $pool)")
+    let question = Text { v0: 0xfa40_c01d }
+    let on_fakes = s.on_fakes()
+    let summary: Vec<std.json.Value> = []
+    for n in fanouts {
+        let names = fanned[..n]
+        let chunks_total = 0u64
+        for one in chunk_plan[..n] { chunks_total += one }
+        let cold_rows: Vec<std.json.Value> = []
+        let cold_ms_all: Vec<f64> = []
+        for sample in 0..samples {
+            if idle != 0 {
+                os.line("      across $n cold sample ${sample + 1}/$samples: idle for ${e2e.seconds(idle)} s")
+                e2e.sleep(idle)
+            }
+            let q1 = question.sentence(3)
+            let t0 = clock.now()
+            let r1 = fanout_cold_across(api, reader, names, q1, "hybrid")?
+            let first_ms = e2e.seconds_f64(e2e.since(t0)) * 1000.0
+            let searched = fanout_cold_check_fanout(on_fakes, r1, n, "hybrid", "across $n cold sample ${sample + 1}")?
+            let first_parts = server_timing(r1)
+
+            let q2 = question.sentence(3)
+            let t1 = clock.now()
+            let r2 = fanout_cold_across(api, reader, names, q2, "hybrid")?
+            let warm_ms = e2e.seconds_f64(e2e.since(t1)) * 1000.0
+            fanout_cold_check_fanout(on_fakes, r2, n, "hybrid", "across $n warm-after-cold sample ${sample + 1}")?
+            let warm_parts = server_timing(r2)
+
+            let row = js.obj([
+                ("sample", js.of(sample + 1)),
+                ("first_ms", js.of(first_ms)),
+                ("warm_ms", js.of(warm_ms)),
+                ("cold_delta_ms", js.of(first_ms - warm_ms)),
+                ("searched", js.of(searched)),
+                ("semantic", js.of(js.at(r1.body, "semantic"))),
+                ("results", js.of(js.array(js.at(r1.body, "results")).map_or(0, { move x => x.len() }))),
+                ("first_parts", js.of(first_parts)),
+                ("warm_parts", js.of(warm_parts)),
+            ])
+            os.line("      across $n cold sample ${sample + 1}/$samples: first=${base.decimals(first_ms, 0)}ms warm=${base.decimals(warm_ms, 0)}ms parts=${e2e.said(first_parts)}")
+            cold_ms_all.push(first_ms)
+            cold_rows.push(row)
+        }
+        let (cold_p50, cold_p95) = quantiles(mut cold_ms_all)
+        let cold_max = (seq.last(cold_ms_all) ?? f64.NAN)
+        let (h50, h95, warm_h_parts) = fanout_cold_warm_run(names, mut question, n, api, reader, on_fakes, "hybrid")?
+        let (l50, l95, _) = fanout_cold_warm_run(names, mut question, n, api, reader, on_fakes, "lexical")?
+        let all_searched = cold_rows.all({ r => js.at(r, "searched").as_u64() == .Some(n) && (js.at(r, "results").as_u64() is .Some(c) && c > 0) })
+        s.ok("repeated cold fan-out across $n fragments searches all $n", all_searched, js.obj([("samples", js.of(samples)), ("cold_p50_ms", js.of(cold_p50)), ("cold_p95_ms", js.of(cold_p95))]))
+        let cold_parts_med = js.obj([
+            ("auth", js.of(fanout_cold_timing_median(cold_rows, "/first_parts/auth"))),
+            ("embed", js.of(fanout_cold_timing_median(cold_rows, "/first_parts/embed"))),
+            ("fanout", js.of(fanout_cold_timing_median(cold_rows, "/first_parts/fanout"))),
+            ("frag_p50", js.of(fanout_cold_timing_median(cold_rows, "/first_parts/frag_p50"))),
+            ("frag_max", js.of(fanout_cold_timing_median(cold_rows, "/first_parts/frag_max"))),
+            ("total", js.of(fanout_cold_timing_median(cold_rows, "/first_parts/total"))),
+        ])
+        let warm_parts_med = js.obj([
+            ("auth", js.of(fanout_cold_timing_median(warm_h_parts, "/auth"))),
+            ("embed", js.of(fanout_cold_timing_median(warm_h_parts, "/embed"))),
+            ("fanout", js.of(fanout_cold_timing_median(warm_h_parts, "/fanout"))),
+            ("frag_p50", js.of(fanout_cold_timing_median(warm_h_parts, "/frag_p50"))),
+            ("frag_max", js.of(fanout_cold_timing_median(warm_h_parts, "/frag_max"))),
+            ("total", js.of(fanout_cold_timing_median(warm_h_parts, "/total"))),
+        ])
+        summary.push(js.obj([
+            ("fragments", js.of(n)),
+            ("chunks_total", js.of(chunks_total)),
+            ("samples", js.of(samples)),
+            ("semantic", js.of(js.at(cold_rows[0], "semantic"))),
+            ("cold_p50_ms", js.of(cold_p50)),
+            ("cold_p95_ms", js.of(cold_p95)),
+            ("cold_max_ms", js.of(cold_max)),
+            ("hybrid_p50_ms", js.of(h50)),
+            ("hybrid_p95_ms", js.of(h95)),
+            ("lexical_p50_ms", js.of(l50)),
+            ("lexical_p95_ms", js.of(l95)),
+            ("cold_parts_median", js.of(cold_parts_med)),
+            ("warm_parts_median", js.of(warm_parts_med)),
+            ("cold_samples", js.of(cold_rows)),
+        ]))
+    }
+    os.line("      across  chunks  semantic  cold p50/p95/max       warm hybrid p50/p95  warm lexical p50/p95  (ms, client wall; $samples cold samples)")
+    for r in summary {
+        os.line("      ${e2e.said(js.at(r, "fragments"))}  ${e2e.said(js.at(r, "chunks_total"))}  ${right((js.at(r, "semantic").as_str() ?? "?"), 8)}  ${right_ms(fanout_cold_f(r, "cold_p50_ms"), 5)} / ${left_ms(fanout_cold_f(r, "cold_p95_ms"), 5)} / ${left_ms(fanout_cold_f(r, "cold_max_ms"), 5)}  ${right_ms(fanout_cold_f(r, "hybrid_p50_ms"), 6)} / ${left_ms(fanout_cold_f(r, "hybrid_p95_ms"), 6)}      ${right_ms(fanout_cold_f(r, "lexical_p50_ms"), 6)} / ${left_ms(fanout_cold_f(r, "lexical_p95_ms"), 6)}")
+    }
+    os.line("      Server-Timing medians (cold / warm, ms):")
+    for r in summary {
+        let parts: Vec<str> = seq.map(["embed", "fanout", "frag_p50", "frag_max"], { p => "$p ${base.decimals((js.at(js.at(r, "cold_parts_median"), p).as_f64() ?? f64.NAN), 0)}/${base.decimals((js.at(js.at(r, "warm_parts_median"), p).as_f64() ?? f64.NAN), 0)}" })
+        os.line("      across ${e2e.said(js.at(r, "fragments"))}: ${std.text.join(parts, ", ")}")
+    }
+    let out = s.dir(SECTION)?
+    files.write(
+        paths.join(out, "fanout-cold.json"),
+        js.pretty_bytes(js.obj([
+            ("base", js.of(api.base)),
+            ("idle_s", js.of(e2e.seconds(idle))),
+            ("samples", js.of(samples)),
+            ("warm", js.of(WARM)),
+            ("pool", js.of(pool)),
+            ("active_chunks", js.of(active_chunks)),
+            ("archive_chunks", js.of(archive_chunks)),
+            ("across", js.of(summary)),
+        ])),
+    ) catch { e => fail base.oops("$e") }
+    os.line("      (fanout-cold: ${paths.join(out, "fanout-cold.json")})")
+
+}
+
+/// Sentences and questions that share no word (the question's words are
+/// none of its sentence's): words alone cannot find them, meaning can.
+priv const MEANING: [(str, str); 2] = [
+    ("The kitten curled up asleep beside the warm fireplace.", "cat napping near hearth"),
+    ("The ferry to the island leaves the harbour at dawn.", "vessel sailing sunrise port"),
+]
+/// Sentences beside them, about other things.
+priv const OTHERS: [str; 2] = ["Quarterly tax returns are due to the revenue office in April.", "Our team meeting moved to Thursday afternoon in the library."]
+
+priv fn meaning_ask(api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, name: str, q: str, mode: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(reader, "POST", "/api/f/$name/search", .Some(js.obj([("q", js.of(q)), ("mode", js.of(mode)), ("limit", js.of(4i64))])))?
+}
+
+/// Whether the deployment searches by meaning (its `semantic`), shown by
+/// a match words alone cannot make: each question of `MEANING` finds its
+/// sentence first by meaning, and by its words finds it not at all.
+priv fn meaning(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, lent: u64) needs { e2e.All } fails { base.Oops } {
+    let keys = api.person_paying(lent)?
+    let created = s.create(api, keys, s.name("bench-meaning"))?
+    let name = "${(js.at(created, "name").as_str() ?? fail base.oops("its name"))}"
+    let shared = api.share(name, api.identity(reader)?, "viewer")?
+    if !(shared.status == 200) { fail base.oops("$name: the reader's share: $shared") }
+    let sentences: Vec<str> = seq.joined(seq.map(MEANING, { pair => let (t, _) = pair; t.clone() }), OTHERS)
+    let sections: Vec<std.json.Value> = seq.numbered(sentences).map({ pair => let (i, t) = pair; js.obj([("id", js.of("m$i")), ("text", js.of(t.clone()))]) })
+    let w = api.signed(keys, "POST", "/api/f/$name/search/upsert", .Some(js.obj([
+        ("source", js.text("bench/meaning")),
+        ("revision", js.text("r1")),
+        ("title", js.text("Notes")),
+        ("sections", js.of(sections)),
+    ])))?
+    if !(w.status == 200) { fail base.oops("$name: the meaning probe's write: $w") }
+    let found: Vec<std.json.Value> = []
+    for i in 0..MEANING.len() { let (_, q) = MEANING[i];
+        let (by_meaning, by_words) = (meaning_ask(api, reader, name, q, "semantic")?, meaning_ask(api, reader, name, q, "lexical")?)
+        let first = "${(js.at(js.nth(js.at(by_meaning.body, "results"), 0), "section").as_str() ?? "")}"
+        let words_find: Vec<str> = seq.filter_map(js.items(js.at(by_words.body, "results")), { h => js.at(h, "section").as_str().map({ move x => "$x" }) })
+        os.line("      meaning: ${e2e.debug(q)}: by meaning first $first (cosine ${std.json.encode(js.at(js.at(js.nth(js.at(by_meaning.body, "results"), 0), "semantic"), "cosine"))}), by words ${e2e.debug(words_find)}; semantic ${std.json.encode(js.at(by_meaning.body, "semantic"))}")
+        found.push(js.obj([
+            ("q", js.of(q)),
+            ("semantic", js.of(js.at(by_meaning.body, "semantic"))),
+            ("first", js.of(first)),
+            ("want", js.of("m$i")),
+            ("by_words", js.of(words_find)),
+        ]))
+    }
+    let on = found.all({ f => js.at(f, "semantic") == js.text("on") })
+    let matched = found.all({ f => js.at(f, "first") == js.at(f, "want") && !(js.array(js.at(f, "by_words")) is .Some(w) && w.contains(js.at(f, "want"))) })
+    if s.on_fakes() {
+        // the fake's vectors are its words hashed: meaning is a model's
+        os.line("      (on fakes, whose vectors carry words, not meaning: the match is reported, not checked)")
+        return
+    }
+    s.ok("the deployment searches by meaning: a question that shares no word with its sentence finds it first by meaning, and by its words not at all", on && matched, js.of(found))
+
+}
+
+/// A fragment of `chunks` synthetic chunks, labelled `label`, written by a
+/// person of its own lent `lent` paid calls, its reader a viewer: its
+/// name, its owner, and its row.
+priv fn write(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, lent: u64, label: str, chunks: u64) -> (str, fragment.nip98.Keys, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    write_pooled(mut s, api, reader, lent, label, chunks, std.num.min(chunks, POOL_MAX))?
+}
+
+/// `write`, its distinct sections at most `pool`.
+priv fn write_pooled(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, lent: u64, label: str, chunks: u64, pool: u64) -> (str, fragment.nip98.Keys, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let keys = api.person_paying(lent)?
+    let created = s.create(api, keys, s.name(label))?
+    let name = "${(js.at(created, "name").as_str() ?? fail base.oops("its name"))}"
+    let shared = api.share(name, api.identity(reader)?, "viewer")?
+    if !(shared.status == 200) { fail base.oops("$name: the reader's share: $shared") }
+    let t0 = clock.now()
+    let seed = 0x9e37_79b9_7f4a_7c15 ^ chunks ^ label.len()
+    let written = 0u64
+    let source = 0u64
+    let throttled = 0u64
+    while written < chunks {
+        let n = std.num.min(SECTIONS_PER_SOURCE, chunks - written)
+        let sections: Vec<std.json.Value> = seq.range(0, n).map({ i => js.obj([("id", js.of("s$i")), ("text", js.of(section_text(seed, written + i, pool)))]) })
+        // one title for all: a chunk's embedding input begins with it
+        let body = js.obj([
+            ("source", js.of("bench/${base.fmt(source, "04")}")),
+            ("revision", js.text("r1")),
+            ("title", js.text("Bench notes")),
+            ("sections", js.of(sections)),
+        ])
+        // a model's rate limit (429, "Retry after N seconds"): waited out
+        let tries = 0u32
+        let r = loop {
+            let r = api.signed(keys, "POST", "/api/f/$name/search/upsert", .Some(body.clone()))?
+            if r.status != 429 || tries == THROTTLED_TRIES {
+                break r
+            }
+            tries += 1
+            let wait = std.num.min((seq.first(seq.after(r.text.split("Retry after "), 1)).and_then({ move t => seq.first(t.split(" ")) }).and_then({ move n => nums.read_u64(n) }) ?? 30), 120)
+            throttled += wait
+            e2e.sleep(os.secs(wait))
+        }
+        if !(r.status == 200) { fail base.oops("$name: writing bench/${base.fmt(source, "04")}: $r") }
+        written += (js.at(r.body, "chunks").as_u64() ?? 0)
+        source += 1
+    }
+    let status = api.signed(keys, "GET", "/api/f/$name/search/status", .None)?
+    let wrote_s = e2e.seconds_f64(e2e.since(t0))
+    os.line("      $name: $written chunks in $source sources, written in ${base.decimals(wrote_s, 0)} s ($throttled s of it waiting out the model's rate limit)")
+    s.ok("$chunks synthetic chunks are written to one fragment's index", (js.at(status.body, "chunks").as_u64() is .Some(c) && c >= chunks), status)
+    (name, keys, js.obj([
+        ("chunks", js.of(written)),
+        ("distinct", js.of(pool)),
+        ("sources", js.of(source)),
+        ("written_s", js.of(wrote_s)),
+        ("throttled_s", js.of(throttled)),
+    ]))
+}
+
+// what each person spends, at most, before anyone spends any: an owner
+// its distinct chunks' embeddings and the one write after, the reader
+// every hybrid question
+// (and 4 more: the ledger's gate takes a spend's answer for a minute,
+// so a burst may pass its cap by a few)
+priv fn search_bench_owns(n: u64) -> u64 {
+    nums.div_ceil(std.num.min(n, POOL_MAX), EMBED_BATCH) + 4
+}
+
+priv fn search_bench_ask(api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, name: str, q: str, mode: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(reader, "POST", "/api/f/$name/search", .Some(js.obj([("q", js.of(q)), ("mode", js.of(mode)), ("limit", js.of(10i64))])))?
+}
+
+/// One such search of the stream's next question, timed.
+priv fn search_bench_timed(api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, name: str, mut question: Text, mode: str) -> (f64, u16, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let q = question.sentence(3)
+    timed({ => try search_bench_ask(api, reader, name, q, mode) })?
+}
+
+priv fn search_bench_warm(name: str, mut question: Text, api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, mode: str) -> (f64, f64, u64) needs { e2e.All } fails { base.Oops } {
+    let ms: Vec<f64> = []
+    let found = 0u64
+    for _ in 0..WARM {
+        let (t, status, body) = search_bench_timed(api, reader, name, mut question, mode)?
+        if !(status == 200) { fail base.oops("$name: a $mode search: $status ${e2e.said(body)}") }
+        found += js.array(js.at(body, "results")).map_or(0, { move x => x.len() })
+        ms.push(t)
+    }
+    let (p50, p95) = quantiles(mut ms)
+    (p50, p95, found / WARM)
+}
+
+priv fn search_bench_f(r: std.json.Value, k: str) -> f64 {
+    (js.at(r, k).as_f64() ?? f64.NAN)
+}
+
+// the fan-out: one question across the first n fragments, embedded once
+priv fn search_bench_across(api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, names: [str], q: str, mode: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(reader, "POST", "/api/search", .Some(js.obj([("q", js.of(q)), ("in", js.all(names)), ("mode", js.of(mode)), ("limit", js.of(10i64))])))?
+}
+
+priv fn search_bench_timed_across(api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, names: [str], mut question: Text, mode: str) -> (f64, u16, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let q = question.sentence(3)
+    timed({ => try search_bench_across(api, reader, names, q, mode) })?
+}
+
+priv fn search_bench_warm_2(names: [str], mut question: Text, n: u64, api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, mode: str) -> (f64, f64) needs { e2e.All } fails { base.Oops } {
+    let ms: Vec<f64> = []
+    for _ in 0..WARM {
+        let (t, status, body) = search_bench_timed_across(api, reader, names, mut question, mode)?
+        if !(status == 200) { fail base.oops("a $mode question across $n: $status ${e2e.said(body)}") }
+        ms.push(t)
+    }
+    quantiles(mut ms)
+}
+
+priv fn search_bench_f_2(r: std.json.Value, k: str) -> f64 {
+    (js.at(r, k).as_f64() ?? f64.NAN)
+}
+
+pub fn search_bench(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let why = "it writes up to 36k synthetic chunks, embeds them (up to $RUN_PAID_CALLS paid calls a run), waits ${e2e.seconds(IDLE) / 60} minutes idle, and times searches"
+    if !s.section_by_name(SECTION, [fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Models], why) {
+        return
+    }
+    // locally, on fakes: the harness proven at small sizes, nothing idle
+    let (sizes, idle): (Vec<u64>, u64) = match os.env("SEARCH_BENCH_CHUNKS") {
+        .Some(list) => (counts_of(std.text.join(seq.keep(list.split(","), { n => !base.trim(n).is_empty() }), ","), "SEARCH_BENCH_CHUNKS lists chunk counts")?, if s.on_fakes() { 0u64 } else { IDLE }),
+        .None if s.on_fakes() => ([200, 1_000], 0u64),
+        .None => ([1_000, 10_000], IDLE),
+    }
+    // `SEARCH_BENCH_IDLE_S`: another idle wait (0: none, a probe's)
+    let idle = match os.env("SEARCH_BENCH_IDLE_S") {
+        .Some(secs) => os.secs(count_of(secs, "SEARCH_BENCH_IDLE_S is seconds")?),
+        .None => idle,
+    }
+    // `SEARCH_BENCH_COLD=<samples>`: the first search after idle, split
+    // into its parts (`cold`), and nothing else
+    if os.env("SEARCH_BENCH_COLD") is .Some(samples) {
+        let samples: u64 = count_of(samples, "SEARCH_BENCH_COLD is a count of samples")?
+        return cold(mut s, api, samples, if s.on_fakes() { 0u64 } else { idle })?
+    }
+    // `SEARCH_BENCH_FANOUT_COLD=<samples>`: repeated cold fan-out across
+    // `SEARCH_BENCH_FANOUT` (default 5,20,32) with `Server-Timing`, and
+    // nothing else
+    if os.env("SEARCH_BENCH_FANOUT_COLD") is .Some(samples) {
+        let samples: u64 = count_of(samples, "SEARCH_BENCH_FANOUT_COLD is a count of samples")?
+        return fanout_cold(mut s, api, samples, if s.on_fakes() && os.env("SEARCH_BENCH_IDLE_S").is_none() { 0u64 } else { idle })?
+    }
+    let fanouts: Vec<u64> = match os.env("SEARCH_BENCH_FANOUT") {
+        .Some(list) if !base.trim(list).is_empty() => counts_of(list, "SEARCH_BENCH_FANOUT lists fragment counts")?,
+        _ if s.on_fakes() => [2, 3],
+        _ => [],
+    }
+    let widest = (seq.most(fanouts) ?? 0)
+    let asks = sizes.len() * (WARM + 2) + fanouts.len() * (WARM + 1) + MEANING.len()
+    let calls: u64 = sizes.map({ n => search_bench_owns(n) }).fold(0, { sum, x => sum + x }) + widest * search_bench_owns(FANOUT_CHUNKS) + search_bench_owns(MEANING.len()) + asks
+    if !(calls <= RUN_PAID_CALLS && asks <= PERSON_PAID_CALLS) { fail base.oops("${e2e.debug(sizes)} chunks take about $calls paid calls ($asks of them a reader's), past the $RUN_PAID_CALLS a run lends or the $PERSON_PAID_CALLS a person may: split them across runs (SEARCH_BENCH_CHUNKS)") }
+    let reader = api.person_paying(asks)?
+    meaning(mut s, api, reader, search_bench_owns(MEANING.len()))?
+    let out = s.dir(SECTION)?
+    let rows: Vec<std.json.Value> = []
+    let fragments: Vec<(u64, str)> = []
+    let owners: Vec<fragment.nip98.Keys> = []
+    // the fan-out's fragments: written first, asked after the idle wait
+    let fanned: Vec<str> = []
+    for i in 0..widest {
+        let (name, _, _) = write(mut s, api, reader, search_bench_owns(FANOUT_CHUNKS), "bench-fan${base.fmt(i, "02")}", FANOUT_CHUNKS)?
+        fanned.push(name)
+    }
+    if widest > 0 {
+        os.line("      $widest fragments of $FANOUT_CHUNKS chunks for the fan-out")
+    }
+    for chunks in sizes {
+        let (name, keys, row) = write(mut s, api, reader, search_bench_owns(chunks), "bench-${chunks / 1000}k", chunks)?
+        rows.push(row)
+        fragments.push((chunks, name))
+        owners.push(keys)
+    }
+    if idle != 0 {
+        os.line("      idle for ${e2e.seconds(idle)} s, then each fragment's first search")
+        e2e.sleep(idle)
+    }
+    let question = Text { v0: 0x5eed }
+    for i in 0..rows.len() {
+        let (chunks, name) = fragments[i]
+        let keys = owners[i]
+        let (cold_ms, cold_status, cold) = search_bench_timed(api, reader, name, mut question, "hybrid")?
+        // a write, then the first search: the codes read again
+        let w = api.signed(keys, "POST", "/api/f/$name/search/upsert", .Some(js.obj([
+            ("source", js.text("bench/after")),
+            ("revision", js.text("r1")),
+            ("sections", js.list([js.obj([("id", js.text("s0")), ("text", js.of(question.sentence(60)))])])),
+        ])))?
+        if !(w.status == 200) { fail base.oops("$name: the write before the codes' read: $w") }
+        let (reread_ms, _, _) = search_bench_timed(api, reader, name, mut question, "hybrid")?
+        let (h50, h95, h_found) = search_bench_warm(name, mut question, api, reader, "hybrid")?
+        let (l50, l95, l_found) = search_bench_warm(name, mut question, api, reader, "lexical")?
+        let bare: Vec<f64> = []
+        for _ in 0..WARM {
+            bare.push(timed({ => (try api.signed(reader, "GET", "/api/f/$name/search/status", .None)) })?.0)
+        }
+        let (b50, b95) = quantiles(mut bare)
+        // whether meaning searched too is the deployment's (a private one
+        // with no private embeddings slot embeds nothing): reported, not
+        // checked
+        s.ok(
+            "searches of the $chunks-chunk fragment answer",
+            cold_status == 200 && h_found > 0 && l_found > 0,
+            js.obj([
+                ("semantic", js.of(js.at(cold, "semantic"))),
+                ("hybrid_found", js.of(h_found)),
+                ("lexical_found", js.of(l_found)),
+            ]),
+        )
+        let fields = js.obj([
+            ("semantic", js.of(js.at(cold, "semantic"))),
+            ("first_after_idle_ms", js.of(cold_ms)),
+            ("first_after_write_ms", js.of(reread_ms)),
+            ("hybrid_p50_ms", js.of(h50)),
+            ("hybrid_p95_ms", js.of(h95)),
+            ("lexical_p50_ms", js.of(l50)),
+            ("lexical_p95_ms", js.of(l95)),
+            ("status_p50_ms", js.of(b50)),
+            ("status_p95_ms", js.of(b95)),
+        ])
+        if !rows[i].is_object() { fail base.oops("a row") }
+        if !fields.is_object() { fail base.oops("fields") }
+        for (key, x) in js.members(fields) { js.put(mut rows[i], key, x.clone()) }
+    }
+    os.line("      chunks  semantic  first-after-idle  after-write  hybrid p50/p95   lexical p50/p95   status p50/p95   (ms, client wall)")
+    for r in rows {
+        os.line("      ${e2e.said(js.at(r, "chunks"))}  ${right((js.at(r, "semantic").as_str() ?? "?"), 8)}  ${right_ms(search_bench_f(r, "first_after_idle_ms"), 16)}  ${right_ms(search_bench_f(r, "first_after_write_ms"), 11)}  ${right_ms(search_bench_f(r, "hybrid_p50_ms"), 6)} / ${left_ms(search_bench_f(r, "hybrid_p95_ms"), 6)}  ${right_ms(search_bench_f(r, "lexical_p50_ms"), 6)} / ${left_ms(search_bench_f(r, "lexical_p95_ms"), 6)}   ${right_ms(search_bench_f(r, "status_p50_ms"), 5)} / ${left_ms(search_bench_f(r, "status_p95_ms"), 5)}")
+    }
+    let fans: Vec<std.json.Value> = []
+    for n in fanouts {
+        let names = fanned[..n]
+        let (cold_ms, cold_status, cold) = search_bench_timed_across(api, reader, names, mut question, "hybrid")?
+        let searched = js.array(js.at(cold, "fragments")).map_or(0, { move f => f.filter({ x => js.at(x, "state") == js.text("searched") }).len() })
+        let (h50, h95) = search_bench_warm_2(names, mut question, n, api, reader, "hybrid")?
+        let (l50, l95) = search_bench_warm_2(names, mut question, n, api, reader, "lexical")?
+        s.ok("a question across $n fragments answers, each searched", cold_status == 200 && searched == n && (js.array(js.at(cold, "results")) is .Some(r) && !r.is_empty()), js.obj([("semantic", js.of(js.at(cold, "semantic"))), ("searched", js.of(searched))]))
+        fans.push(js.obj([
+            ("fragments", js.of(n)),
+            ("chunks_each", js.of(FANOUT_CHUNKS)),
+            ("semantic", js.of(js.at(cold, "semantic"))),
+            ("first_ms", js.of(cold_ms)),
+            ("hybrid_p50_ms", js.of(h50)),
+            ("hybrid_p95_ms", js.of(h95)),
+            ("lexical_p50_ms", js.of(l50)),
+            ("lexical_p95_ms", js.of(l95)),
+        ]))
+    }
+    if !fans.is_empty() {
+        os.line("      across  semantic  first   hybrid p50/p95   lexical p50/p95   (ms, client wall; $FANOUT_CHUNKS chunks a fragment)")
+        for r in fans {
+            os.line("      ${e2e.said(js.at(r, "fragments"))}  ${right((js.at(r, "semantic").as_str() ?? "?"), 8)}  ${right_ms(search_bench_f_2(r, "first_ms"), 5)}   ${right_ms(search_bench_f_2(r, "hybrid_p50_ms"), 6)} / ${left_ms(search_bench_f_2(r, "hybrid_p95_ms"), 6)}  ${right_ms(search_bench_f_2(r, "lexical_p50_ms"), 6)} / ${left_ms(search_bench_f_2(r, "lexical_p95_ms"), 6)}")
+        }
+    }
+    let report = js.obj([
+        ("base", js.of(api.base)),
+        ("idle_s", js.of(e2e.seconds(idle))),
+        ("warm", js.of(WARM)),
+        ("rows", js.of(rows)),
+        ("across", js.of(fans)),
+    ])
+    files.write(paths.join(out, "timings.json"), js.pretty_bytes(report)) catch { e => fail base.oops("$e") }
+    os.line("      (timings: ${paths.join(out, "timings.json")})")
+
+}

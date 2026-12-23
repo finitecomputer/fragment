@@ -1,0 +1,279 @@
+/// The examples of `notes/native.md`, one for each row of its table, so
+/// that what it says is what runs.
+namespace task
+
+/// What a program shares: Rust's `Arc<App>` of `Arc`s, borrowed.
+struct App {
+    stop: chan.Watch<bool>,
+    inbox: chan.Queue<str>,
+    heard: std.sync.Mutex<Vec<str>>,
+    seen: std.sync.Atomic<u64>,
+    jobs: Jobs<Job>,
+}
+
+/// Each place the Rust said `tokio::spawn`, with what its future captured.
+enum Job {
+    Reads { chat: str },
+    /// One that answers who asked (`oneshot`).
+    Asks { word: str, answer: chan.Answer<str> },
+}
+
+priv fn app() -> App {
+    App { stop: chan.Watch.new(false), inbox: chan.Queue.new<str>(8), heard: std.sync.Mutex.new([]), seen: std.sync.Atomic.new(0u64), jobs: Jobs.new<Job>() }
+}
+
+/// The program's end: what holds a handle is taken apart, once.
+priv fn App.free(move a: App) {
+    let App { stop, inbox, heard, jobs, .. } = move a
+    stop.free()
+    inbox.free()
+    let _ = std.sync.Mutex.into_inner(move heard)
+    jobs.free_with({ move j => drop_job(move j) })
+}
+
+priv fn drop_job(move j: Job) {
+    match move j {
+        .Reads { .. } => {}
+        .Asks { answer, .. } => answer.free(),
+    }
+}
+
+priv fn did(app: App, move j: Job) needs { All } {
+    match move j {
+        .Reads { chat } => {
+            let _ = app.inbox.send("read $chat")
+        }
+        .Asks { word, answer } => {
+            let _ = answer.send("re: $word")
+        }
+    }
+}
+
+test "Arc<App> and tokio::spawn of a task as long as its function: scope and fork" {
+    provide { Host } {
+        let app = app()
+        scope {
+            let t = fork { listens(app) }
+            let _ = app.inbox.send("one")
+            let _ = app.inbox.send("two")
+            app.inbox.close()
+            std.tasks.Task.join_ok(move t)
+        }
+        assert app.heard.with({ mut h => h.len() }) == 2
+        app.free()
+    }
+}
+
+priv fn listens(app: App) needs { All } {
+    while app.inbox.recv() is .Some(m) {
+        app.heard.with({ mut h => h.push(m.clone()) })
+    }
+}
+
+test "tokio::spawn from anywhere: Jobs, and a JoinHandle or a oneshot's answer" {
+    provide { Host } {
+        let app = app()
+        scope {
+            let work = fork { app.jobs.run({ move j => did(app, move j) }) }
+            app.jobs.go(.Reads { chat: "general" })
+            let (tx, rx) = chan.once<str>()
+            app.jobs.go(.Asks { word: "hello", answer: move tx })
+            assert rx.recv() == .Some("re: hello")
+            app.jobs.close()
+            std.tasks.Task.join_ok(move work)
+        }
+        assert app.inbox.recv_within(os.ms(1000)) == .Some("read general")
+        app.free()
+    }
+}
+
+/// What a `select!` in a loop chooses among.
+enum Ev {
+    Stop,
+    Heard { m: Option<str> },
+    Turn,
+}
+
+test "tokio::select! in a loop: select, its sources asked in order" {
+    provide { Host } {
+        let app = app()
+        let turns = 0u64
+        let last = ""
+        let _ = app.inbox.send("hi")
+        // an interval outlives its rounds, so it is made outside
+        let tick = clock.Ticker.new(os.ms(5))
+        loop {
+            let ev = select({ mut w =>
+                if app.stop.is(true, w) {
+                    .Some(Ev.Stop)
+                } else if app.inbox.poll(w) is .Some(m) {
+                    .Some(Ev.Heard { m })
+                } else if tick.poll(mut w) {
+                    .Some(Ev.Turn)
+                } else {
+                    .None
+                }
+            }) ?? break
+            match ev {
+                .Stop => break,
+                .Heard { m } => last = m ?? break,
+                .Turn => {
+                    turns += 1
+                    if turns == 3 {
+                        let _ = app.stop.set(true)
+                    }
+                }
+            }
+        }
+        assert last == "hi" && turns == 3
+        app.free()
+    }
+}
+
+test "select! of whole operations, the losers dropped: race" {
+    provide { Host } {
+        let app = app()
+        let since = clock.now()
+        let first = race {
+            slow_answer()
+            soon(app)
+        }
+        assert first == "soon"
+        assert clock.now() - since < os.ms(2000)
+        app.free()
+    }
+}
+
+priv fn slow_answer() -> str needs { All } {
+    if sleep(os.secs(5)) { "slow" } else { "cancelled" }
+}
+
+priv fn soon(app: App) -> str needs { All } {
+    let _ = sleep(os.ms(10))
+    "soon"
+}
+
+test "timeout(d, one wait): the wait's own limit" {
+    provide { Host } {
+        let app = app()
+        assert app.inbox.recv_within(os.ms(5)) == .None
+        app.free()
+    }
+}
+
+test "timeout(d, a whole operation): with_timeout" {
+    provide { Host } {
+        let done = try { with_timeout(std.time.nanos(os.ms(20))) { slow_answer() } }
+        assert done.is_err()
+        let done = try { with_timeout(std.time.nanos(os.secs(5))) { "quick" } }
+        assert done is .Ok("quick")
+    }
+}
+
+test "join!: all" {
+    provide { Host } {
+        let app = app()
+        let (a, b) = all { soon(app), 2u64 + 3 }
+        assert a == "soon" && b == 5
+        app.free()
+    }
+}
+
+test "watch: Watch, a version for what a receiver has seen" {
+    provide { Host } {
+        let state = chan.Watch.new(1u64)
+        let seen = state.version()
+        assert !state.has_changed(seen)
+        let _ = state.set(2)
+        assert state.changed(mut seen) && state.get() == 2
+        state.update({ mut n => n += 1 })
+        assert !state.update_if({ mut n => false })
+        assert state.changed(mut seen) && state.get() == 3
+        assert state.wait_for({ n => n == 3 })
+        state.close()
+        assert !state.changed(mut seen)
+        state.free()
+    }
+}
+
+test "Notify: Bell, and a Semaphore: Gate" {
+    provide { Host } {
+        let bell = chan.Bell.new()
+        bell.ring()
+        bell.ring()
+        assert bell.wait()
+        assert select({ mut w => if bell.poll(w) { .Some(true) } else if w.at(clock.after(0)) { .Some(false) } else { .None } }) == .Some(false)
+        bell.free()
+        let gate = chan.Gate.new(1)
+        assert gate.acquire() && !gate.try_acquire()
+        gate.release()
+        assert gate.try_acquire()
+        gate.free()
+    }
+}
+
+test "a cancelled future: every wait of a cancelled task ends at once" {
+    provide { Host } {
+        let app = app()
+        let since = clock.now()
+        scope {
+            let a = fork { app.inbox.recv() }
+            let b = fork { sleep(os.secs(5)) }
+            let c = fork { app.stop.wait_for({ s => s }) }
+            let _ = sleep(os.ms(20))
+            // every task of the scope: `abort()` of one is a stop of its own
+            std.tasks.scope_token().cancel()
+            assert std.tasks.Task.join_ok(move a) == .None
+            assert !std.tasks.Task.join_ok(move b)
+            assert !std.tasks.Task.join_ok(move c)
+        }
+        assert clock.now() - since < os.ms(2000)
+        app.free()
+    }
+}
+
+/// `load::watch`: what it does at each turn, whoever gives the turns.
+priv fn counts(out: chan.Queue<u64>, stop: chan.Watch<bool>, turn: |mut Wait| -> bool) needs { All } {
+    let n = 0u64
+    loop {
+        let on = select({ mut w => if stop.is(true, w) { .Some(false) } else if turn(mut w) { .Some(true) } else { .None } }) ?? false
+        if !on || !out.send(n) {
+            return
+        }
+        n += 1
+    }
+}
+
+test "start_paused: the function takes its turns, and the test gives them" {
+    provide { Host } {
+        let out = chan.Queue.new<u64>(16)
+        let stop = chan.Watch.new(false)
+        let turns = chan.Queue.new<()>(1)
+        scope {
+            let t = fork { counts(out, stop, { mut w => turns.poll(w).is_some() }) }
+            for n in 0..3 {
+                assert out.recv_within(os.ms(1)) == .None
+                assert turns.send(())
+                assert out.recv() == .Some(n)
+            }
+            let _ = stop.set(true)
+            std.tasks.Task.join_ok(move t)
+        }
+        // and as the program calls it
+        let _ = stop.set(false)
+        scope {
+            let t = fork { counts_by_clock(out, stop) }
+            assert out.recv() == .Some(0) && out.recv() == .Some(1)
+            let _ = stop.set(true)
+            std.tasks.Task.join_ok(move t)
+        }
+        turns.free()
+        stop.free()
+        out.free()
+    }
+}
+
+priv fn counts_by_clock(out: chan.Queue<u64>, stop: chan.Watch<bool>) needs { All } {
+    let every = clock.Ticker.new(os.ms(2))
+    counts(out, stop, { mut w => every.poll(mut w) })
+}

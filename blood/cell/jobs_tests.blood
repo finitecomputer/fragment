@@ -1,0 +1,57 @@
+/// What of a job is reckoned without its runtime: `blood test cell -k "jobs:"`.
+namespace fragment.cell.jobs
+
+priv fn a_run() -> RunRow {
+    run_row(js.parse(r#"{"id":7,"op":"digest","via":"channel","trigger":"mail","principal":"npub1p","asker":"npub1a","acting_for":null,"role":"editor","depth":2,"status":"held","attempt":3,"created_at":10,"finished_at":20,"error":"it broke","code":null,"cost_micros":5}"#) ?? std.json.Value.Null)
+}
+
+test "jobs: an error is kept to its first characters, never through one" {
+    assert clip("short") == "short"
+    let long = std.text.join(seq.repeat("é", ERROR_MAX_CHARS + 5), "")
+    assert seq.chars(clip(long)).len() == ERROR_MAX_CHARS
+    assert clip(long).len() == 2 * ERROR_MAX_CHARS
+}
+
+test "jobs: a run acts for whom its agent acted for, else for its asker" {
+    assert a_run().acting_for() == .Some("npub1a")
+    assert RunRow { acting_for: .Some("npub1o"), ..a_run() }.acting_for() == .Some("npub1o")
+    assert RunRow { asker: .None, ..a_run() }.acting_for() == .None
+}
+
+test "jobs: a run as its reader sees it" {
+    let given = (js.parse(r#"{"b":1,"a":2}"#)?, Option.Some(js.text("out")))
+    let shown = run_view(a_run(), .Some(5), .Some((given.0.clone(), given.1.clone())), true)
+    assert !shown.withheld && shown.error == .Some("it broke") && shown.attempt == 3
+    assert shape.text(shown.input ?? std.json.Value.Null) == r#"{"a":2,"b":1}"#
+    // one who may not read its channel: neither its input nor its error
+    let kept = run_view(a_run(), .Some(5), .Some((given.0.clone(), given.1.clone())), false)
+    assert kept.withheld && kept.error.is_none() && kept.input.is_none() && kept.output == .Some(js.text("out"))
+}
+
+test "jobs: a step's row is its value or its error" {
+    let (value, error) = (StepRow { idx: 0, kind: "op", value: .Some(r#"{"b":1,"a":[2.0,1e2]}"#), error: .None }, StepRow { idx: 1, kind: "fetch", value: .None, error: .Some("no") })
+    assert value.answer().outcome is .Value(v) && shape.text(v) == r#"{"a":[2.0,100.0],"b":1}"#
+    assert error.answer().outcome is .Error("no")
+}
+
+test "jobs: an answer names a filled secret as the job wrote it" {
+    let filled: sorted.Map<str, str> = sorted.Map.new()
+    let _ = filled.insert("KEY", "s3cr3t-value")
+    let r = Redacted { filled, hidden: [] }
+    assert r.of("at https://x.test/?k=s3cr3t-value&z") == "at https://x.test/?k={{KEY}}&z"
+    assert r.of("nothing here") == "nothing here"
+}
+
+test "jobs: an app is handed its record without whose it was" {
+    let record = fragment.proto.ChannelRecord {
+        channel: "inbox", seq: 4, at: 9, principal: "npub1a", author: .Some(fragment.proto.Author.Door), kind: "message",
+        body: r#"{"b":1,"a":2}"#, asker: .Some("npub1o"), schedule: .Some(3), mandate: .Some("fm1.x"),
+    }
+    assert shape.text(app_input(record)) == r#"{"channel":"inbox","record":{"at":9,"body":{"a":2,"b":1},"channel":"inbox","kind":"message","principal":"npub1a","seq":4}}"#
+}
+
+test "jobs: a text step's messages and tools go to the model as serde_json writes them" {
+    let call = shape.decode<fragment.cell.fragment.calls.JobEffect>(r#"{"incarnation":"i","run":1,"attempt":1,"index":0,"kind":"ai.text","args":{"tier":"standard","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"add","parameters":{"type":"object","properties":{"b":{"type":"number","maximum":1.50},"a":{}}}}}]}}"#)?
+    let step = step_of(call)?
+    assert step is .AiText(t) && shape.text(fragment.core.models.text_body(t)?) == r#"{"messages":[{"content":"hi","role":"user"}],"tools":[{"function":{"name":"add","parameters":{"properties":{"a":{},"b":{"maximum":1.5,"type":"number"}},"type":"object"}},"type":"function"}]}"#
+}

@@ -1,0 +1,9 @@
+[package]
+name = "rfakes"
+version = "0.0.0"
+edition = "2021"
+[workspace]
+[dependencies]
+fragment-fakes = { path = "../../../../crates/fakes" }
+serde_json = "1"
+anyhow = "1"

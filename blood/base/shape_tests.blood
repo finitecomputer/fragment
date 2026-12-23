@@ -1,0 +1,142 @@
+/// `shape.Serde` on types of its own: what serde_json 1.0.157 writes and says
+/// of the same types in Rust (each text here is from there).
+namespace shape
+
+@derive(Eq, Serde)
+@Serde(rename_all: "camelCase")
+struct Leaf {
+    a_b: i64,
+    b: Option<str>,
+    @Serde(rename: "type")
+    kind: bool,
+}
+
+@derive(Eq, Serde)
+@Serde(rename_all: "kebab-case")
+enum Colour { Red, DeepBlue, @Serde(rename: "g") Green }
+
+@derive(Eq, Serde)
+@Serde(deny_unknown_fields: true)
+struct Tree {
+    name: str,
+    leaves: Vec<Leaf>,
+    @Serde(omit_empty: true)
+    one: Option<Leaf>,
+    @Serde(default: true, omit_empty: true)
+    live: bool,
+    @Serde(default: true)
+    n: u8,
+    @Serde(yes: true, omit_empty: true)
+    dock: bool,
+    colour: Colour,
+    @Serde(given: true, omit_empty: true)
+    was: Option<Option<u32>>,
+}
+
+@derive(Eq, Serde)
+@Serde(rename_all: "snake_case")
+enum Held { Nothing, One(u32), ManyOf { x_y: str, @Serde(default: true) z: Vec<u8> }, Deep(Leaf) }
+
+@derive(Eq, Serde)
+@Serde(tag: "kind", rename_all: "snake_case")
+enum Step { Start, GoOn { at: u32, @Serde(omit_empty: true) why: Option<str> }, Whole(Leaf) }
+
+@derive(Eq, Serde)
+@Serde(transparent: true)
+struct Id { it: str }
+
+@derive(Eq, Serde)
+struct Outer { id: Id, @Serde(flatten: true) step: Step, last: u16 }
+
+fn told<T: Serde>(text: str) -> str {
+    try { let _ = decode<T>(text)?; "read" } catch { e => js.says(e) }
+}
+
+fn again<T: Serde>(text: str) -> str {
+    try { shape.text(decode<T>(text)?) } catch { e => js.says(e) }
+}
+
+test "names by rename_all" {
+    for (name, form, want) in [
+        ("one_two", "camelCase", "oneTwo"), ("OneTwo", "snake_case", "one_two"), ("one_two", "kebab-case", "one-two"),
+        ("OneTwo", "camelCase", "oneTwo"), ("OneTwo", "lowercase", "onetwo"), ("one_two", "PascalCase", "OneTwo"),
+        ("OneTwo", "SCREAMING_SNAKE_CASE", "ONE_TWO"), ("one", "", "one"),
+    ] {
+        assert cased(name, form) == .Some(want.clone())
+    }
+    assert cased("a", "wrong") is .None
+}
+
+test "what is read is written again" {
+    assert again<Leaf>(" { \"type\" : true, \"aB\" : -5 , \"no\\u0062ody\": [1,{}] } ") == "{\"aB\":-5,\"b\":null,\"type\":true}"
+    let tree = "{\"name\":\"a\\n\\u0001é\",\"leaves\":[{\"aB\":1,\"b\":\"x\",\"type\":false}],\"live\":true,\"n\":7,\"dock\":false,\"colour\":\"deep-blue\",\"was\":null}"
+    assert again<Tree>(tree) == tree
+    assert again<Tree>("{\"name\":\"\",\"leaves\":[],\"colour\":\"g\"}") == "{\"name\":\"\",\"leaves\":[],\"n\":0,\"colour\":\"g\"}"
+    for text in ["\"nothing\"", "{\"one\":5}", "{\"many_of\":{\"x_y\":\"a\",\"z\":[1,2]}}", "{\"deep\":{\"aB\":1,\"b\":null,\"type\":true}}"] {
+        assert again<Held>(text) == text
+    }
+    for text in ["{\"kind\":\"start\"}", "{\"kind\":\"go_on\",\"at\":1}", "{\"kind\":\"go_on\",\"at\":1,\"why\":\"\"}", "{\"kind\":\"whole\",\"aB\":1,\"b\":null,\"type\":true}"] {
+        assert again<Step>(text) == text
+    }
+    let outer = "{\"id\":\"i\",\"kind\":\"go_on\",\"at\":4,\"last\":9}"
+    assert again<Outer>(outer) == outer
+}
+
+test "what is refused is refused in serde_json's words" {
+    for (text, says) in [
+        ("{\"aB\":1}", "missing field `type` at line 1 column 8"),
+        ("[1,\"x\",true]", "read"),
+        ("[1,\"x\"]", "invalid length 2, expected struct Leaf with 3 elements at line 1 column 7"),
+        ("{\"aB\":\"1\"}", "invalid type: string \"1\", expected i64 at line 1 column 9"),
+        ("{\"aB\":1.5}", "invalid type: floating point `1.5`, expected i64 at line 1 column 9"),
+        ("{\"aB\":9223372036854775808}", "invalid value: integer `9223372036854775808`, expected i64 at line 1 column 25"),
+        ("{\"aB\":1,\n\"aB\":2}", "duplicate field `aB` at line 2 column 4"),
+        ("{\"aB\":1,\"type\":null}", "invalid type: null, expected a boolean at line 1 column 19"),
+        ("{\"aB\":1,\"type\":true} x", "trailing characters at line 1 column 22"),
+        ("{\"aB\":1,}", "trailing comma at line 1 column 9"),
+        ("5", "invalid type: integer `5`, expected struct Leaf at line 1 column 1"),
+        ("", "EOF while parsing a value at line 1 column 0"),
+    ] {
+        assert told<Leaf>(text) == says
+    }
+    assert told<Colour>("\"blue\"") == "unknown variant `blue`, expected one of `red`, `deep-blue`, `g` at line 1 column 6"
+    assert told<Colour>("5") == "expected value at line 1 column 1"
+    assert told<Tree>("{\"name\":\"\",\"x\":1}") == "unknown field `x`, expected one of `name`, `leaves`, `one`, `live`, `n`, `dock`, `colour`, `was` at line 1 column 14"
+    assert told<Step>("{\"kind\":\"no\"}") == "unknown variant `no`, expected one of `start`, `go_on`, `whole` at line 1 column 12"
+    assert told<Step>("{\"kind\":\"go_on\"}") == "missing field `at`"
+    assert told<Vec<Step>>("[{\"kind\":\"go_on\"} ]") == "missing field `at` at line 1 column 19"
+}
+
+test "as deep as serde_json reads, and no deeper" {
+    let (open, shut) = ("", "")
+    for _ in 0u64..127 {
+        open.push("[")
+        shut.push("]")
+    }
+    assert told<std.json.Value>("$open$shut") == "read"
+    assert told<std.json.Value>("[$open$shut]") == "recursion limit exceeded at line 1 column 128"
+    // what nobody asks for may be as deep as it likes
+    assert told<Leaf>("{\"aB\":1,\"type\":true,\"x\":[$open$shut]}") == "read"
+}
+
+/// It would not load if what is read held its text.
+priv fn read_of_a_part() -> Option<Vec<str>> {
+    let text = "x[\"a\",\"b\"]".clone()
+    (try decode<Vec<str>>(text[1..text.len()])).ok()
+}
+
+test "what is read holds nothing of its text" {
+    assert read_of_a_part() is .Some(all) && all == ["a", "b"]
+}
+
+test "a value is sorted and settled" {
+    assert again<std.json.Value>("{\"b\":1.50,\"a\":[1e2,-0,18446744073709551616],\"b\":2}") == "{\"a\":[100.0,-0.0,1.8446744073709552e+19],\"b\":2}"
+}
+
+test "texts" {
+    assert again<str>("\"\\ud83d\\ude00\\/\\u0041\"") == "\"😀/A\""
+    assert told<str>("\"\\ud83d\"") == "unexpected end of hex escape at line 1 column 8"
+    assert told<str>("\"\\ude00\"") == "lone leading surrogate in hex escape at line 1 column 7"
+    let bytes: Vec<u8> = ['"', 'a', 255, '"']
+    assert (try { decode_bytes<str>(bytes)? } catch { e => js.says(e) }) == "invalid unicode code point at line 1 column 3"
+}

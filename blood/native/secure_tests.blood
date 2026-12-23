@@ -1,0 +1,213 @@
+/// TLS, against a server of the tests' own. Its certificates and key were
+/// made for this file alone with openssl, and nothing else knows them.
+namespace net
+
+priv const CA: str = "-----BEGIN CERTIFICATE-----\nMIIBezCCASCgAwIBAgIUYzIEFfEfvujW3eouAvGeseGgf70wCgYIKoZIzj0EAwIw\nGzEZMBcGA1UEAwwQbmF0aXZlIHRlc3Qgcm9vdDAeFw0yNjEyMjMwNjA2NDhaFw00\nNjEyMTgwNjA2NDhaMBsxGTAXBgNVBAMMEG5hdGl2ZSB0ZXN0IHJvb3QwWTATBgcq\nhkjOPQIBBggqhkjOPQMBBwNCAATUIKPO/xwg8vuP4OGKEr4JmjUragXxewioYXGN\noIUSjhFnHWd3lh3iMDY5uFRiDsYYv4YMmXjEmYe5k8OicFqDo0IwQDAdBgNVHQ4E\nFgQUHYdCio22RPHWtlIVC/7nPR88pGEwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8B\nAf8EBAMCAgQwCgYIKoZIzj0EAwIDSQAwRgIhANnCTX3cNluqjtLd5bNuTqRiNUPo\nc+LF1d+pwe4mmymlAiEA5gDRKYlAc0IttLQrAwrcYbptd0KIQE01T5gtyIftEZg=\n-----END CERTIFICATE-----"
+/// For localhost and 127.0.0.1, by CA; then for other.test, and one that
+/// ended in 2021, all of one key.
+priv const GOOD: str = "-----BEGIN CERTIFICATE-----\nMIIBfjCCASOgAwIBAgIUA5cwNCYaLcEFFt+fq0mhSGNNzn0wCgYIKoZIzj0EAwIw\nGzEZMBcGA1UEAwwQbmF0aXZlIHRlc3Qgcm9vdDAeFw0yNjEyMjMwNjA2NDhaFw00\nNjEyMTgwNjA2NDhaMA8xDTALBgNVBAMMBGxlYWYwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQPsaX4XB/ycJY5rV44W78B8/JtamwjczHKPFi0oHxks2sLubEUaXtv\nWMXqXtql2+lSEr5vH00MvR96ZkGNYF58o1EwTzAaBgNVHREEEzARgglsb2NhbGhv\nc3SHBH8AAAEwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAww\nCgYIKwYBBQUHAwEwCgYIKoZIzj0EAwIDSQAwRgIhAMajqc0Jq9R6IEMNZMRgOxOq\nL8e5cFkzRpz6rtXupW6BAiEAkBAWHsambtNnMbUOBfWlcrFGHLrvf7mFQTmxjK4y\nAZw=\n-----END CERTIFICATE-----"
+priv const OTHER: str = "-----BEGIN CERTIFICATE-----\nMIIBeDCCAR6gAwIBAgIUA5cwNCYaLcEFFt+fq0mhSGNNzn4wCgYIKoZIzj0EAwIw\nGzEZMBcGA1UEAwwQbmF0aXZlIHRlc3Qgcm9vdDAeFw0yNjEyMjMwNjA2NDhaFw00\nNjEyMTgwNjA2NDhaMA8xDTALBgNVBAMMBGxlYWYwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQPsaX4XB/ycJY5rV44W78B8/JtamwjczHKPFi0oHxks2sLubEUaXtv\nWMXqXtql2+lSEr5vH00MvR96ZkGNYF58o0wwSjAVBgNVHREEDjAMggpvdGhlci50\nZXN0MAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsG\nAQUFBwMBMAoGCCqGSM49BAMCA0gAMEUCIQCYCOoSfgj8rSIjPZkGloyeCtnGVa+w\nO3B5LoX3FKC42AIgNb5tsAzdJ5x7FhCJNqZhYgjoAFsOYPmYE9pcBhwkv28=\n-----END CERTIFICATE-----"
+priv const EXPIRED: str = "-----BEGIN CERTIFICATE-----\nMIIBfTCCASOgAwIBAgIUA5cwNCYaLcEFFt+fq0mhSGNNzn8wCgYIKoZIzj0EAwIw\nGzEZMBcGA1UEAwwQbmF0aXZlIHRlc3Qgcm9vdDAeFw0yMDAxMDEwMDAwMDBaFw0y\nMTAxMDEwMDAwMDBaMA8xDTALBgNVBAMMBGxlYWYwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQPsaX4XB/ycJY5rV44W78B8/JtamwjczHKPFi0oHxks2sLubEUaXtv\nWMXqXtql2+lSEr5vH00MvR96ZkGNYF58o1EwTzAaBgNVHREEEzARgglsb2NhbGhv\nc3SHBH8AAAEwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAww\nCgYIKwYBBQUHAwEwCgYIKoZIzj0EAwIDSAAwRQIhAI03rfqsOlkK6Fo5IfKmOY6q\nib4nfLCIDZQGISoYSmdwAiBrHUuFN5GTEr30VafhPvLD5xotbne51ER4XMvF7m1c\nzQ==\n-----END CERTIFICATE-----"
+/// Its own issuer.
+priv const ALONE: str = "-----BEGIN CERTIFICATE-----\nMIIBaTCCARCgAwIBAgIUXhm9X0yDVPfrKVEpqGae4s/vmyQwCgYIKoZIzj0EAwIw\nEDEOMAwGA1UEAwwFYWxvbmUwHhcNMjYxMjIzMDYwNjQ4WhcNNDYxMjE4MDYwNjQ4\nWjAQMQ4wDAYDVQQDDAVhbG9uZTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABA+x\npfhcH/JwljmtXjhbvwHz8m1qbCNzMco8WLSgfGSzawu5sRRpe29Yxepe2qXb6VIS\nvm8fTQy9H3pmQY1gXnyjSDBGMB0GA1UdDgQWBBTxY+/FWEQnTp1M+y7Ah3QYPpX+\nwTAPBgNVHRMBAf8EBTADAQH/MBQGA1UdEQQNMAuCCWxvY2FsaG9zdDAKBggqhkjO\nPQQDAgNHADBEAiBhX9Wr7F6oCKflX277zYH/HJWt73It1WvLszbCvIDcMQIgc00I\nYFCTiUmy8AOyOYakbuFLoPG5AfaCC+RwRDT0z3g=\n-----END CERTIFICATE-----"
+priv const KEY: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgHxkQ0zDtuwR7R2ue\nXNSXGYEXxDj/VDyBrnvhZRxpCRyhRANCAAQPsaX4XB/ycJY5rV44W78B8/Jtamwj\nczHKPFi0oHxks2sLubEUaXtvWMXqXtql2+lSEr5vH00MvR96ZkGNYF58\n-----END PRIVATE KEY-----"
+
+/// How the tests' server goes on once it has a connection.
+@derive(Copy, Eq)
+enum Manner {
+    /// Sends back all it reads, then the end.
+    Echo,
+    /// Answers in HTTP until the other side ends.
+    Http,
+    /// Ends the socket in the middle of an answer, with no word of it.
+    Cut,
+    /// Speaks no TLS at all.
+    Plain,
+    /// Closes when it has the first record.
+    Closes,
+    /// Says nothing.
+    Silent,
+}
+
+/// The server's side of a handshake on `s`.
+priv fn Stream.secured_as(move s: Stream, chain: str) -> Stream needs { task.All } fails { os.Error } {
+    match move answered(s, chain) {
+        .Ok(secured) => {
+            s.secured.push_linear(std.sync.Mutex.new(move secured))
+            s
+        }
+        .Err(e) => {
+            s.close()
+            fail e
+        }
+    }
+}
+
+priv fn answered(s: Stream, chain: str) -> Result<Secured, os.Error> needs { task.All } {
+    let who = tls.ServerIdentity.from_pem(std.bytes.of_str(chain), std.bytes.of_str(KEY), []) catch { e => return .Err(os.other("identity: ${std.text.show(e)}")) }
+    let one = Vec.new_linear<tls.ServerIdentity>()
+    one.push_linear(move who)
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: move one, fallback: .Some(0) }) catch { e => return .Err(os.other("config: ${std.text.show(e)}")) }
+    let seed = [0u8; 32]
+    for i in 0..32 {
+        seed[i] = ((clock.now() / (i + 1)) % 256).to_u8()
+    }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let piece = Vec.zeroed_u8(16_384)
+    let first = server.handshake(seed)
+    server.close()
+    loop (hs: tls.ServerHandshake = move first) {
+        let went = try hs.step(mut rx, mut tx)
+        let _ = try s.write_raw(tx.view_of())
+        tx.clear()
+        match move went {
+            .Err(e) => return .Err(os.other(std.text.show(e))),
+            .Ok(.Established { session, .. }) => return .Ok(Secured { session: move session, rx: move rx, plain: std.bytes.Bytes.new(), tx: move tx, ended: false }),
+            .Ok(.NeedMore { hs: waiting }) => match (try s.read_raw(mut piece[0..16_384])) {
+                .Ok(n) if n > 0 => {
+                    rx.push_bytes(piece[0..n])
+                    continue(move waiting)
+                }
+                _ => {
+                    let _ = waiting.abort()
+                    return .Err(os.other("gone"))
+                }
+            }
+        }
+    }
+}
+
+/// One connection of it.
+priv fn attends(l: Listener, chain: str, manner: Manner) needs { task.All } {
+    let raw = match move l.accept() {
+        .Some(.Ok(s)) => move s,
+        .Some(.Err(_)) => return,
+        .None => return,
+    }
+    raw.deadline(clock.after(os.secs(20)))
+    let buf = Vec.zeroed_u8(65_536)
+    if manner is .Plain || manner is .Closes || manner is .Silent {
+        let _ = try raw.read(mut buf[0..65_536])
+        if manner is .Plain {
+            let _ = try raw.write_all(std.bytes.of_str("HTTP/1.1 400 Bad Request\r\n\r\n"))
+        }
+        if manner is .Silent {
+            let _ = try raw.read(mut buf[0..65_536])
+        }
+        raw.close()
+        return
+    }
+    let s = (move raw).secured_as(chain) catch { _ => return }
+    loop {
+        let n = s.read(mut buf[0..65_536]) ?? 0
+        if n == 0 {
+            break
+        }
+        if manner is .Echo {
+            if (try s.write_all(buf[0..n])).is_err() {
+                break
+            }
+            continue
+        }
+        let _ = try s.write_all(std.bytes.of_str(if manner is .Cut { "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nabc" } else { "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok" }))
+        if manner is .Cut {
+            // (`close` would say the end)
+            s.shutdown()
+            break
+        }
+    }
+    s.close()
+}
+
+/// What a client that believes `ca` hears from it, asking twice.
+priv fn heard(ca: str, chain: str, manner: Manner, host: str) -> str needs { task.All } fails { os.Error } {
+    let l = listen(std.sys.SocketAddr.localhost(0))?
+    let port = l.port() ?? 0
+    let c = http.Client.new(http.Options { roots_pem: [ca.clone()], system_roots: false })
+    let out = ""
+    scope {
+        let t = fork { attends(l, chain, manner) }
+        let asks: u64 = if manner is .Http { 2 } else { 1 }
+        for _ in 0..asks {
+            let a = http.ask("GET", "https://$host:$port/").timeout(if manner is .Silent { os.ms(300) } else { os.secs(10) })
+            let said = match (try c.whole(a, 1000)) {
+                .Ok(w) => "${w.status} ${w.text()}",
+                .Err(e) => "$e <- ${e.cause} ${std.text.show(e.why)} ${e.is_connect()}",
+            }
+            out.push("$said;")
+        }
+        c.free()
+        std.tasks.Task.join_ok(move t)
+    }
+    l.close()
+    out.replace("$port", "PORT")
+}
+
+test "an answer over TLS, twice on one connection, by name and by address" {
+    provide { task.Host } {
+        assert heard(CA, GOOD, .Http, "localhost")? == "200 ok;200 ok;"
+        assert heard(CA, GOOD, .Http, "127.0.0.1")? == "200 ok;200 ok;"
+    }
+}
+
+test "a certificate not to be believed, in rustls' words" {
+    provide { task.Host } {
+        let sending = "error sending request for url (https://localhost:PORT/) <- client error (Connect): "
+        assert heard(ALONE, GOOD, .Cut, "localhost")? == "${sending}invalid peer certificate: UnknownIssuer Why.Tls true;"
+        assert heard(CA, OTHER, .Cut, "localhost")? == "${sending}invalid peer certificate: certificate not valid for name \"localhost\" Why.Tls true;"
+        assert heard(CA, EXPIRED, .Cut, "localhost")? == "${sending}invalid peer certificate: certificate expired Why.Tls true;"
+    }
+}
+
+test "a peer that speaks no TLS, closes, cuts off or says nothing" {
+    provide { task.Host } {
+        let sending = "error sending request for url (https://localhost:PORT/) <- "
+        assert heard(CA, GOOD, .Plain, "localhost")? == "${sending}client error (Connect): received corrupt message of type InvalidContentType Why.Tls true;"
+        assert heard(CA, GOOD, .Closes, "localhost")? == "${sending}client error (Connect): tls handshake eof Why.Connect true;"
+        assert heard(CA, GOOD, .Cut, "localhost")? == "error decoding response body <- error reading a body from connection: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#unexpected-eof Why.Closed false;"
+        assert heard(CA, GOOD, .Silent, "localhost")? == "${sending}operation timed out Why.Timeout false;"
+    }
+}
+
+/// `bytes` there and back over TLS, written by one task and read by another.
+priv fn there_and_back(bytes: [u8]) -> Vec<u8> needs { task.All } fails { os.Error } {
+    let roots = Roots.only([CA])?
+    let l = listen(std.sys.SocketAddr.localhost(0)) catch { e => {
+        roots.free()
+        fail e
+    } }
+    let port = l.port() ?? 0
+    let went = scope {
+        let t = fork { attends(l, GOOD, .Echo) }
+        let went = try echoed(port, roots, bytes)
+        std.tasks.Task.join_ok(move t)
+        went
+    }
+    roots.free()
+    l.close()
+    went?
+}
+
+priv fn echoed(port: u16, roots: Roots, bytes: [u8]) -> Vec<u8> needs { task.All } fails { os.Error } {
+    let s = connect("localhost", port, clock.after(os.secs(5)))?.secure("localhost", roots)?
+    s.deadline(clock.after(os.secs(20)))
+    let back = Vec.zeroed_u8(bytes.len())
+    let sent = scope {
+        let writes = fork { (try s.write_all(bytes)).is_ok() }
+        let read = (try s.read_exact(mut back)).is_ok()
+        std.tasks.Task.join_ok(move writes) && read
+    }
+    s.close()
+    if sent { back } else { [] }
+}
+
+test "both ways at once over TLS" {
+    provide { task.Host } {
+        let bytes = Vec.zeroed_u8(3_000_000)
+        for i in 0..bytes.len() {
+            bytes[i] = (i % 253).to_u8()
+        }
+        assert there_and_back(bytes)? == bytes
+    }
+}

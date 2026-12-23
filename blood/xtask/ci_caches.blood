@@ -1,0 +1,111 @@
+/// Master's `prune` (.github/workflows/ci.yml) deletes every cache entry a
+/// pull request's ref holds: such a ref's cache is its own, which no other
+/// run reads, and every save is master's. These run
+/// that very step, read from ci.yml, against a fake `gh` whose listing
+/// holds every kind of ref, and hold it to deleting those refs' entries
+/// alone: never master's, production's, a tag's or another branch's.
+namespace fragment.xtask.ci_caches
+
+priv const STEP: str = "delete pull requests' caches"
+
+/// The `run` script of the step named `step` in `job` of the workflow
+/// `workflow` (under .github/workflows), its indentation removed.
+pub fn step_script(workflow: str, job: str, step: str) -> str needs { task.All } {
+    let text = base.sure((try sh.read_text(paths.join(paths.join(fragment.devstack.repo_root(), ".github/workflows"), workflow))), "it is there")
+    let lines: Vec<str> = text.lines()
+    let header = "  $job:"
+    let start = lines.find_index({ l => l == header }) ?? base.broken("$workflow has `$job`")
+    let at = lines.find_index({ l => base.trim(l) == "- name: $step" }) ?? base.broken("$workflow has the step $step")
+    assert at > start && !lines[start + 1..at].any({ l => l.starts_with("  ") && !l.starts_with("   ") && base.trim_right(l).ends_with(":") }) // the step is {job}'s
+    let run = base.must(seq.find(seq.range(at, lines.len()), { i => base.trim(lines[i]) == "run: |" }), "the step runs a script")
+    let body: Vec<str> = seq.take_while(lines[run + 1..], { l => base.trim(l).is_empty() || indent(l) > indent(lines[run]) })
+    let strip = base.must(seq.least(body.filter({ l => !base.trim(l).is_empty() }).map({ l => indent(l) })), "a script")
+    "${std.text.join(body.map({ l => base.part(l, strip, l.len()) ?? "" }), "\n")}\n"
+}
+
+priv fn indent(l: str) -> u64 {
+    l.len() - base.trim_left(l).len()
+}
+
+/// The step run with a fake `gh` that lists `pages` (as `gh api
+/// --paginate` prints them, one JSON document a page) or, given none,
+/// fails to list; what it said, and the deletions it asked for.
+priv fn run_step(pages: [std.json.Value]) -> (proc.Output, Vec<str>) needs { task.All } {
+    let dir = paths.join(os.temp_dir(), "ci-caches-${os.pid()}-${sh.nanos()}")
+    let bin = paths.join(dir, "bin")
+    base.sure(try sh.create_dir_all(bin), "the folder is made")
+    let listing: str = paths.join(dir, "listing.json")
+    base.sure(try sh.write_text(listing, base.concat(seq.map(pages, { p => "${p.encode()}\n" }))), "the listing is written")
+    let deleted = paths.join(dir, "deleted")
+    let gh = paths.join(bin, "gh")
+    base.sure(try sh.write_text(gh, r#"#!/usr/bin/env bash
+set -eu
+case " $* " in
+  *" -X GET "*)
+    [[ " $* " == *" --paginate "* ]] || { echo "the listing must page" >&2; exit 3; }
+    [ "$FAIL_LISTING" = 0 ] || { echo "HTTP 502" >&2; exit 1; }
+    cat "$LISTING" ;;
+  *" -X DELETE "*) echo "${@: -1}" >> "$DELETED" ;;
+  *) echo "unexpected: gh $*" >&2; exit 2 ;;
+esac
+"#), "the fake gh is written")
+    base.sure(try sh.set_mode(gh, 0o755), "it may run")
+    assert ((try sh.output(proc.Command.new("jq").arg("--version"))) is .Ok(o) && o.status.success()) // the step runs jq, which is not installed
+    let out = base.sure(try sh.output(proc.Command.new("bash")
+        .args(["-c", step_script("ci.yml", "prune", STEP)])
+        .env("PATH", "$bin:${os.env("PATH") ?? ""}")
+        .env("GITHUB_REPOSITORY", "owner/repo")
+        .env("LISTING", listing)
+        .env("DELETED", deleted)
+        .env("FAIL_LISTING", if pages.is_empty() { "1" } else { "0" })), "bash runs")
+    let asked = (sh.read_text(deleted) catch { _ => "" }).lines().map({ x => x.clone() })
+    base.sure(try sh.remove_dir_all(dir), "the folder is removed")
+    (out, asked)
+}
+
+priv fn page(refs: [(u32, str)]) -> std.json.Value {
+    js.obj([
+        ("total_count", js.of(refs.len())),
+        ("actions_caches", js.list(seq.map(refs, { pair => let (id, r) = pair; js.obj([("id", js.of(id)), ("ref", js.of(r)), ("key", js.of("key-$id")), ("size_in_bytes", js.of(1i64))]) }))),
+    ])
+}
+
+/// Valid: a pull request's merge ref, on either page, deleted by id.
+/// Kept, whatever else the listing holds: master, production, another
+/// branch (a retired merge queue's too), a tag, a pull request's head, and
+/// refs that only look like the deleted ones.
+test "prune deletes pull requests caches alone" {
+    provide { task.Host } {
+        let pages = [
+            page([(1, "refs/heads/master"), (2, "refs/pull/823/merge"), (3, "refs/heads/production"), (4, "refs/heads/gh-readonly-queue/master/pr-830-d0b6c3aa")]),
+            page([
+                (5, "refs/heads/claude/a-branch"),
+                (6, "refs/tags/v1"),
+                (7, "refs/pull/12/head"),
+                (8, "refs/pull/x/merge"),
+                (9, "refs/pull/7/merge/more"),
+                (10, "refs/heads/gh-readonly-queue-x/y"),
+                (11, "refs/heads/master/gh-readonly-queue/z"),
+                (12, "refs/pull/9/merge"),
+            ]),
+        ]
+        let (out, asked) = run_step(pages)
+        assert out.status.success() // {}
+        assert asked == ["repos/owner/repo/actions/caches/2", "repos/owner/repo/actions/caches/12"]
+        let said = sh.text(out.stdout)
+        assert said.contains("deleted: 2 refs/pull/823/merge key-2") && said.contains("deleted: 12 refs/pull/9/merge key-12") // {said}
+    }
+}
+
+/// Invalid: nothing deletable is no deletion and a green step; a listing
+/// that fails fails the step, and deletes nothing.
+test "prune deletes nothing it cannot name" {
+    provide { task.Host } {
+        let (out, asked) = run_step([page([(1, "refs/heads/master"), (2, "refs/heads/production")])])
+        assert out.status.success() // {}
+        assert asked.is_empty() // {asked:?}
+        let (out, asked) = run_step([])
+        assert !out.status.success() // a failed listing fails the step
+        assert asked.is_empty() // {asked:?}
+    }
+}

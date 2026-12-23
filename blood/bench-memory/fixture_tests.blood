@@ -1,0 +1,178 @@
+namespace fragment.bench_memory.fixture
+
+priv fn holds(v: std.json.Value, key: str) -> bool { js.object(v) is .Some(o) && o.contains(key) }
+
+test "kestrel v2 validates with all probes and scale" {
+    provide { os.Host } {
+        let root = "${bench_dir()}/fixtures/kestrel"
+        let f0 = load(root, 0, 42)?
+        let s0 = f0.stats()
+        assert s0.brain_count == 5
+        assert s0.meta_brain_count == 1
+        assert s0.restricted_brain_count == 1
+        assert s0.case_count == 40
+        assert s0.probes_verified >= 90 // must verify all gold_pass and gold_fail probes
+
+        let f1 = load(root, 1, 42)?
+        let s1 = f1.stats()
+        assert s1.total_bytes > 450_000 // scale 1 should exceed 450 KiB
+        assert f0.world_hash != f1.world_hash // world_hash must reflect scale
+        assert f0.cases_hash == f1.cases_hash // cases_hash must stay independent of scale
+    }
+}
+
+test "kestrel v3 validates sessions episodes and exclusivity" {
+    provide { os.Host } {
+        let root = "${bench_dir()}/fixtures/kestrel-v3"
+        let f0 = load(root, 0, 42)?
+        let s0 = f0.stats()
+        assert s0.name == "kestrel-v3"
+        assert s0.brain_count == 5
+        assert s0.session_archive_count == 26
+        assert s0.session_archive_messages >= 60
+        assert s0.case_count == 27
+        assert seq.has(f0.meta.editable_brains, "ops-brain")
+        assert seq.has(f0.meta.editable_brains, "exec-meta-brain")
+        assert f0.meta.meta_brain_pins.get("ops-brain") == .Some("commit3")
+
+        let f1 = load(root, 1, 42)?
+        assert f0.world_hash != f1.world_hash
+        assert f0.cases_hash == f1.cases_hash
+    }
+}
+
+test "chunk file ops handles 300k and exact 2mib serialized limit" {
+    // 300 KiB markdown file (> 256 KiB, < 1 MiB API_FILES_WRITE_MAX_BYTES) must succeed.
+    let big_ok = FileOp.Put { path: "a.md", text: std.text.repeat("x", 300 * 1024) }
+    let b = chunk_file_ops_requests([big_ok], "seed-1700000000-ops-brain-c1", "seed commit 1 (initial state)")?
+    assert b.len() == 1
+
+    // Exact boundary check with the shared 13-digit seed_id and Commit 1 message:
+    // a 349,500-byte control-char file at engineering/wiki/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.md
+    // produces a 2,097,152-byte request (exactly BODY_MAX_BYTES) and matches live seed byte-for-byte!
+    let exact_fit = FileOp.Put {
+        path: "engineering/wiki/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.md",
+        text: std.text.repeat("\u{7}", 349_500),
+    }
+    let key = commit_key_prefix(VALIDATION_SEED_ID, "eng-brain", "commit1")
+    let msg = commit_message(false, "commit1")
+    let bodies = chunk_file_ops_requests([exact_fit], key, msg)?
+    assert bodies.len() == 1
+    assert js.bytes_of(bodies[0]).len() == fragment.proto.limits.BODY_MAX_BYTES
+    assert !is_valid_utc_timestamp("2026-02-31T09:00:00Z") // Feb 31 must be rejected
+    assert is_valid_utc_timestamp("2024-02-29T09:00:00Z") // leap-year Feb 29 must be accepted
+
+    // Four 200 KiB files of control chars stay under 1 MiB decoded total (800 KiB) yet exceed 2 MiB serialized -> must split.
+    let escaped = seq.map(seq.range(0, 4), { i => FileOp.Put { path: "q$i.md", text: std.text.repeat("\u{7}", 200 * 1024) } })
+    let batches = chunk_file_ops_requests(escaped, "seed-1700000000-ops-brain-c1", "seed commit 1 (initial state)")?
+    assert batches.len() >= 4 // must split serialized JSON batches under BODY_MAX_BYTES, got {}
+    for body in batches {
+        assert js.bytes_of(body).len() <= fragment.proto.limits.BODY_MAX_BYTES
+    }
+}
+
+test "abstention and silent reject stuffed union answer" {
+    provide { os.Host } {
+        let root = "${bench_dir()}/fixtures/kestrel"
+        let f = load(root, 0, 42)?
+        let stuffed = "- [Owner] ${std.text.join(seq.filter_map(f.cases, { c => seq.first(c.probes.gold_pass) }), " ").replace("\n", " ")}"
+        // Abstention ACL cases (abs-01, abs-02) and silent routine (rtn-02) must reject a stuffed union.
+        for id in ["abs-01", "abs-02", "rtn-02"] {
+            let c = seq.find(f.cases, { x => x.id == id }) ?? fail base.oops("no case $id")
+            let (ok, _) = fragment.bench_memory.grade.grade_deterministic(stuffed, c.checks)?
+            assert !ok // case {id} must reject stuffed union answer
+        }
+    }
+}
+
+test "meta brain ablate commit2 keeps ops summary and pin consistent with commit1" {
+    provide { os.Host } {
+        let root = "${bench_dir()}/fixtures/kestrel-v3"
+        let f = load(root, 0, 42)?
+        let meta = f.brains.get("exec-meta-brain") ?? fail base.oops("no exec-meta-brain")
+
+        let child_names: sorted.Map<str, str> = sorted.Map.of(seq.keep(f.brains.keys(), { k => k != "exec-meta-brain" })
+            .map({ k => (k.clone(), "$k-a1b2c3d4") }))
+        let commit1_shas: sorted.Map<str, str> = sorted.Map.of(child_names.keys().map({ k => {
+            // `{:0<40}`
+            let sha = "c1${k.replace("-", "")}"
+            (k.clone(), "$sha${std.text.repeat("0", 40 - std.num.min(sha.len(), 40))}")
+        } }))
+        let commit2_shas: sorted.Map<str, str> = sorted.Map.of([
+            ("ops-brain", "2222222222222222222222222222222222222222"),
+            ("sales-brain", "2222222222222222222222222222222222222223"),
+            ("eng-brain", "2222222222222222222222222222222222222224"),
+        ])
+        let commit3_shas: sorted.Map<str, str> = sorted.Map.of([
+            ("ops-brain", "3333333333333333333333333333333333333333"),
+            ("eng-brain", "3333333333333333333333333333333333333334"),
+        ])
+        let full_head_shas: sorted.Map<str, str> = sorted.Map.of(child_names.keys().map({ k => (
+            k.clone(),
+            commit3_shas.get(k) ?? commit2_shas.get(k) ?? commit1_shas.at(k).clone(),
+        ) }))
+
+        // 1. Normal (non-ablated) kestrel-v3: ops-brain pins Commit 3 and ops-summary reflects Oct 29 / IronGate primary.
+        let normal_pins = resolve_meta_brain_pins(
+            f,
+            child_names,
+            commit1_shas,
+            commit2_shas,
+            commit3_shas,
+            full_head_shas,
+        )
+        assert normal_pins.at("ops-brain").revision == "commit3"
+        assert !normal_pins.at("ops-brain").fell_back
+        let normal_files = build_meta_brain_files_for_pins(meta, child_names, normal_pins)?
+        let normal_ops = normal_files.at("executive/wiki/ops-summary.md")
+        assert normal_ops.contains("IronGate Enclosures** is active primary")
+        assert normal_ops.contains("SUSPENDED")
+        assert normal_ops.contains("*Synthesized from: ops-brain-a1b2c3d4@33333333*")
+        let normal_inc = js.parse(normal_files.at("executive/datasets/incorporated.json"))?
+        assert js.word(js.at(normal_inc, "ops-brain-a1b2c3d4"), "revision") == "3333333333333333333333333333333333333333"
+
+        // 2. `--ablate commit2`: Commit 2 & Commit 3 are absent -> ops-brain falls back to Commit 1,
+        //    and BOTH ops-summary.md text AND its pin/citation MUST match Commit 1 (Pacific primary, IronGate backup).
+        let empty: sorted.Map<str, str> = sorted.Map.new()
+        let ablated_pins = resolve_meta_brain_pins(
+            f,
+            child_names,
+            commit1_shas,
+            empty,
+            empty,
+            commit1_shas,
+        )
+        assert ablated_pins.at("ops-brain").revision == "commit1"
+        assert ablated_pins.at("ops-brain").fell_back
+        assert ablated_pins.at("ops-brain").sha == commit1_shas.at("ops-brain")
+        assert !ablated_pins.at("sales-brain").fell_back
+        assert !ablated_pins.at("eng-brain").fell_back
+
+        let ablated_files = build_meta_brain_files_for_pins(meta, child_names, ablated_pins)?
+        let ablated_ops = ablated_files.at("executive/wiki/ops-summary.md")
+        let c1_prefix = commit1_shas.at("ops-brain")[..8].clone()
+        assert ablated_ops.contains("**Pacific Moldings** is active primary") // ablated ops-summary.md must match Commit 1 vendor policy (Pacific Moldings primary), got: {ablated_ops}
+        assert ablated_ops.contains("**IronGate Enclosures** is backup") // ablated ops-summary.md must match Commit 1 vendor policy (IronGate backup), got: {ablated_ops}
+        assert !base.lower(ablated_ops).contains("suspended")
+                && !base.lower(ablated_ops).contains("salt-fog")
+                && !ablated_ops.contains("Oct 29")
+                && !ablated_ops.contains("2026-10-29") // ablated ops-summary.md must NOT retain Commit 2/3 suspension or Oct 29 claims, got: {ablated_ops}
+        assert ablated_ops.contains("*Synthesized from: ops-brain-a1b2c3d4@$c1_prefix*") // ablated ops-summary.md citation must match Commit 1 SHA prefix {c1_prefix}, got: {ablated_ops}
+        let ablated_inc = js.parse(ablated_files.at("executive/datasets/incorporated.json"))?
+        assert js.word(js.at(ablated_inc, "ops-brain-a1b2c3d4"), "revision") == commit1_shas.at("ops-brain") // incorporated.json must pin ops-brain to its Commit 1 SHA
+        let ablated_overview = ablated_files.at("executive/wiki/q4-company-overview.md")
+        assert !ablated_overview.contains("Oct 29") // ablated overview must not claim synced Oct 29 posture, got: {ablated_overview}
+
+        // 3. Fallback without a commit1-fallback override MUST omit the stale output and its pin/citation
+        //    rather than stamping a mismatched Commit 1 SHA onto contradictory synthesis text!
+        let meta_no_fallback = meta.clone()
+        meta_no_fallback.commit1_fallback = sorted.Map.new()
+        let omitted_files =
+            build_meta_brain_files_for_pins(meta_no_fallback, child_names, ablated_pins)?
+        assert !omitted_files.contains("executive/wiki/ops-summary.md") // unavailable synthesis without commit1-fallback must be omitted
+        let omitted_inc = js.parse(omitted_files.at("executive/datasets/incorporated.json"))?
+        assert !holds(omitted_inc, "ops-brain-a1b2c3d4") // omitted child synthesis must not appear in incorporated.json
+        assert holds(omitted_inc, "sales-brain-a1b2c3d4")
+                && holds(omitted_inc, "eng-brain-a1b2c3d4") // unaffected Commit-1 children must remain incorporated
+    }
+}

@@ -1,0 +1,267 @@
+/// The host's side of the schemas (feature `sqlite`; never in the cell):
+/// an object's database as a real SQLite (the bundled one), and the lock,
+/// `crates/core/migrations/schema.lock`, which `cargo xtask schema-lock`
+/// writes and `cargo xtask check` compares (xtask/src/schema_lock.rs).
+///
+/// The lock names each class's steps (number, name, SHA) and what they
+/// make on a new object, one line an object. It is the guard against a
+/// schema changed without a step: a step's text edited after it was
+/// locked, a step removed (#197 took three columns' migrations, and
+/// objects made before them refused every statement naming them), or a
+/// step the lock lacks (two branches that add the same number then
+/// conflict in it).
+namespace fragment.core.migrate.host
+
+/// An object's database on the host, refusing what a Durable Object's
+/// SQLite refuses (its authorizer: `not authorized`, `SQLITE_AUTH` under
+/// workerd, probed 2026-10-19): a PRAGMA but those that read (`READ_PRAGMAS`:
+/// `user_version` is refused), a transaction's or a savepoint's statement (its runtime
+/// holds the transaction), ATTACH and DETACH, and a TEMP object. A step
+/// that names one fails here as it would there, so no lock locks it.
+pub struct Lite {
+    priv conn: rusqlite.Connection,
+}
+
+/// An empty one, in memory: its maker closes it.
+pub fn Lite.new() -> Lite needs { rusqlite.Raw } {
+    let conn = base.must((try rusqlite.Connection.open_in_memory()).ok(), "an in-memory SQLite")
+    base.must((try conn.allow(allowed(false))).ok(), "the authorizer is set")
+    Lite { conn }
+}
+
+/// Its end, which a drop was.
+pub fn Lite.close(me: Lite) needs { rusqlite.Raw } {
+    base.must((try me.conn.close()).ok(), "no statement of it is under way")
+}
+
+/// The harness's own transaction statement (`BEGIN`, `COMMIT`,
+/// `ROLLBACK`), which no object's code runs.
+pub fn Lite.harness(me: Lite, sql: str) needs { rusqlite.Raw } {
+    // its own BEGIN, COMMIT or ROLLBACK under way: what
+    // `transactionSync` is to the cell
+    base.must((try me.conn.allow(allowed(true))).ok(), "the authorizer is set")
+    let ran = try me.conn.execute_batch(sql)
+    base.must((try me.conn.allow(allowed(false))).ok(), "the authorizer is set")
+    if ran is .Err(e) {
+        base.broken("$sql: $e")
+    }
+}
+
+/// `f` in one transaction, committed on `Ok` and rolled back on `Err`,
+/// as the cell's `transactionSync` holds `migrate`.
+pub fn Lite.transaction<T, E>(me: Lite, f: (Lite) -> Result<T, E>) -> Result<T, E> needs { rusqlite.Raw } {
+    me.harness("BEGIN")
+    let answer = f(me)
+    me.harness(if answer.is_ok() { "COMMIT" } else { "ROLLBACK" })
+    answer
+}
+
+/// The one integer `sql` reads.
+pub fn Lite.count(me: Lite, sql: str) -> i64 needs { rusqlite.Raw } {
+    let row = me.conn.row(sql, []) catch { e => base.broken("$sql: $e") }
+    row.int(0)
+}
+
+/// `table`'s columns, in order.
+pub fn Lite.columns(me: Lite, table: str) -> Vec<str> needs { rusqlite.Raw } {
+    let rows = me.rows("PRAGMA table_info($table)") catch { e => base.broken("columns: $e") }
+    rows.map({ c => (js.at(c, "name").as_str() ?? "").clone() })
+}
+
+/// The PRAGMAs a step's SQLite here answers: those that read a schema, and
+/// `data_version`, which FTS5 reads as it writes. A step sets none.
+priv const READ_PRAGMAS: [str; 7] = ["table_info", "table_xinfo", "table_list", "index_info", "index_list", "index_xinfo", "data_version"]
+
+/// What a Durable Object's SQLite refuses, the harness's transaction aside.
+priv fn allowed(harness: bool) -> rusqlite.Allowed {
+    rusqlite.Allowed {
+        pragmas: seq.map(READ_PRAGMAS, { p => p.clone() }),
+        transactions: harness,
+        savepoints: false,
+        attach: false,
+        temp: false,
+    }
+}
+
+/// Runs `sql`: one statement or several.
+pub fn Lite.exec(me: Lite, sql: str) needs { rusqlite.Raw } fails { base.Oops } {
+    me.conn.execute_batch(sql) catch { e => fail base.oops(e.says) }
+}
+
+/// The rows `sql` reads.
+pub fn Lite.rows(me: Lite, sql: str) -> Vec<std.json.Value> needs { rusqlite.Raw } fails { base.Oops } {
+    let rows = me.conn.rows(sql, []) catch { e => fail base.oops(e.says) }
+    rows.map({ r => object_of(r) })
+}
+
+/// The runner's database (`fragment.core.migrate.Db`) is `lite`.
+pub layer Of(lite: Lite): fragment.core.migrate.Db needs { rusqlite.Raw } {
+    fn exec(sql: str) fails { base.Oops } { lite.exec(sql)? }
+    fn rows(sql: str) -> Vec<std.json.Value> fails { base.Oops } { lite.rows(sql)? }
+}
+
+// The runner's functions on this database: `db.migrate(class, now)` is the
+// Rust's `migrate(&db, class, now)`.
+
+pub fn Lite.migrate(me: Lite, class: fragment.core.migrate.Class, now_ms: i64) -> fragment.core.migrate.Ran needs { rusqlite.Raw } fails { fragment.core.migrate.SchemaError } {
+    provide { Of(me) } { fragment.core.migrate.migrate(class, now_ms)? }
+}
+
+pub fn Lite.held(me: Lite, class: fragment.core.migrate.Class) -> Vec<fragment.core.migrate.Held> needs { rusqlite.Raw } fails { fragment.core.migrate.SchemaError } {
+    provide { Of(me) } { fragment.core.migrate.held(class)? }
+}
+
+pub fn Lite.run(me: Lite, class: fragment.core.migrate.Class, from: u32, now_ms: i64) needs { rusqlite.Raw } fails { fragment.core.migrate.SchemaError } {
+    provide { Of(me) } { fragment.core.migrate.run(class, from, now_ms)? }
+}
+
+pub fn Lite.adopt(me: Lite, class: fragment.core.migrate.Class, now_ms: i64) -> Vec<str> needs { rusqlite.Raw } fails { fragment.core.migrate.SchemaError } {
+    provide { Of(me) } { fragment.core.migrate.adopt(class, now_ms)? }
+}
+
+pub fn Lite.objects(me: Lite, class: fragment.core.migrate.Class) -> Vec<fragment.core.migrate.Object> needs { rusqlite.Raw } fails { fragment.core.migrate.SchemaError } {
+    provide { Of(me) } { fragment.core.migrate.objects(class)? }
+}
+
+pub fn Lite.remake(me: Lite, class: fragment.core.migrate.Class) -> Vec<str> needs { rusqlite.Raw } fails { fragment.core.migrate.SchemaError } {
+    provide { Of(me) } { fragment.core.migrate.remake(class)? }
+}
+
+/// A row as an object of its columns.
+priv fn object_of(r: rusqlite.Row) -> std.json.Value {
+    let row = sorted.Map.new<str, std.json.Value>()
+    for i in 0..r.names.len() {
+        let v = match r.values[i] {
+            .Null | .Blob(_) => std.json.Value.Null,
+            .Integer(n) => shape.of(n),
+            .Real(x) => shape.of(x),
+            .Text(t) => shape.of(t),
+        }
+        row.insert(r.names[i].clone(), v)
+    }
+    shape.of(row)
+}
+
+/// Where the lock lives, from the repo's root.
+pub const LOCK_PATH: str = "crates/core/migrations/schema.lock"
+
+priv const HEADER: str = "# The platform's Durable Object schemas (crates/core/src/migrate.rs): each
+# class's steps, frozen once merged, then what they make on a new object.
+# `cargo xtask schema-lock` writes it, appending new steps and refusing to
+# change a locked one; `cargo xtask check` fails when it is not what the
+# steps make. Never edit it by hand.
+"
+
+priv fn rank(kind: str) -> u64 {
+    match kind {
+        "table" => 0,
+        "index" => 1,
+        "trigger" => 2,
+        _ => 3,
+    }
+}
+
+/// The lock's text for `classes`: each step, then each class's objects
+/// once a new object has taken every step, a line each, by table.
+pub fn lock(classes: [fragment.core.migrate.Class]) -> str needs { rusqlite.Raw } fails { fragment.core.migrate.SchemaError } {
+    let out = HEADER.clone()
+    out.push("\n")
+    for class in classes {
+        for (i, step) in seq.numbered(class.steps) {
+            out.push("step ${class.name} ${i + 1} ${step.name} ${fragment.core.migrate.sha(step)}\n")
+        }
+    }
+    for class in classes {
+        let db = Lite.new()
+        defer db.close()
+        db.transaction({ db => try db.migrate(class, 0) })?
+        let made = db.objects(class)?
+        made.sort_by({ (a: fragment.core.migrate.Object, b: fragment.core.migrate.Object) -> std.Ordering => a.table.cmp(b.table).then(rank(a.kind).cmp(rank(b.kind))).then(a.name.cmp(b.name)) })
+        out.push("\n")
+        for o in made {
+            out.push("${class.name} ${o.kind} ${o.name}: ${fragment.core.migrate.normal(o.sql)}\n")
+        }
+    }
+    out
+}
+
+/// The lock of every platform class.
+pub fn platform_lock() -> str needs { rusqlite.Raw } fails { fragment.core.migrate.SchemaError } {
+    lock(fragment.core.migrate.CLASSES)?
+}
+
+/// How the declared steps differ from those a lock names.
+@derive(Eq)
+pub enum Drift {
+    /// A locked step's text or name is not as the lock froze it.
+    Changed(str),
+    /// The lock names a step the code no longer declares.
+    Removed(str),
+    /// A declared step the lock does not name yet.
+    Unlocked(str),
+}
+
+pub fn Drift.message(me: Drift) -> view str {
+    match me {
+        .Changed(m) | .Removed(m) | .Unlocked(m) => m,
+    }
+}
+
+/// The step `classes` declare as `class_name`'s `version`.
+priv fn declares(classes: [fragment.core.migrate.Class], class_name: str, version: u32) -> Option<fragment.core.migrate.Step> {
+    for class in classes {
+        if class.name == class_name {
+            return class.steps.get_view(version.to_u64() - 1).map({ move s => s.to_owned() })
+        }
+    }
+    .None
+}
+
+/// A lock's line that names a step: its class, version, name and SHA.
+priv fn locked_step(line: str) -> Option<(str, u32, str, str)> {
+    let parts = line.split(" ")
+    if parts.len() != 5 || parts[0] != "step" {
+        return .None
+    }
+    match (try ints.u32_radix(parts[2], 10)) {
+        .Ok(v) => .Some((parts[1].clone(), v, parts[3].clone(), parts[4].clone())),
+        .Err(_) => .None,
+    }
+}
+
+/// The steps `lock` names, against those `classes` declare.
+pub fn drift(lock: str, classes: [fragment.core.migrate.Class]) -> Vec<Drift> {
+    let locked: Vec<(str, u32, str, str)> = seq.filter_map(lock.lines(), { l => locked_step(l) })
+    let out: Vec<Drift> = []
+    for (class_name, version, name, locked_sha) in locked {
+        let declared = declares(classes, class_name, version)
+        match declared {
+            .Some(step) => if step.name != name || fragment.core.migrate.sha(step) != locked_sha {
+                out.push(Drift.Changed("$class_name step $version ($name) is not as the lock froze it ($name $locked_sha; now ${step.name} ${fragment.core.migrate.sha(step)}): a merged step is never edited, since the objects that took it keep its SHA and refuse code whose step differs. Restore crates/core/migrations/${std.text.ascii_lower_str(class_name)}/${base.fmt(version, "04")}_$name.sql, and put the change in a new step"))
+            },
+            .None => out.push(Drift.Removed("the lock names $class_name step $version ($name), which the code no longer declares: a merged step is never removed (an object that took it refuses code that lacks it). Declare it again")),
+        }
+    }
+    for class in classes {
+        for (i, step) in seq.numbered(class.steps) {
+            let version = i.to_u32() + 1
+            if !locked.any({ l => l.0 == class.name && l.1 == version }) {
+                out.push(Drift.Unlocked("${class.name} step $version (${step.name}) is not in the lock: run `cargo xtask schema-lock`, and commit $LOCK_PATH with it"))
+            }
+        }
+    }
+    out
+}
+
+/// The steps a base's lock names (master's, as the tree merges into it)
+/// that `lock` does not name word for word: a released step edited, then
+/// its line deleted by hand and locked again, or a step removed. A
+/// released step is never edited or removed, whatever the tree's own
+/// lock says: objects took it.
+pub fn lost(base_lock: str, lock: str) -> Vec<str> {
+    let kept: Vec<str> = lock.lines().filter({ l => l.starts_with("step ") })
+    (base_lock.lines()
+        .filter({ l => l.starts_with("step ") && !kept.contains(l) })
+        .map({ l => "master's lock names `$l`, which this tree's does not: a released step is never edited or removed (objects took it); restore it, and put the change in a new step" }))
+}
+

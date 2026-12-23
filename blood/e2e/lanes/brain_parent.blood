@@ -1,0 +1,114 @@
+/// Scripted curator fixtures: exercise the guide using real viewer reads and
+/// editor writes. This is test code, not a curator runtime or model test.
+namespace fragment.e2e.lanes.brain_parent
+
+priv const SOURCES: str = "executive/datasets/sources.json"
+priv const INCORPORATED: str = "executive/datasets/incorporated.json"
+priv const OUTPUT: str = "executive/wiki/launch.md"
+priv const PAGE: str = "team/wiki/launch.md"
+
+priv fn read(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, path: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "GET", "/api/f/$name/file?path=${fragment.e2e.api.url_enc(path)}", .None)?
+}
+
+priv fn write(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, move files: std.json.Value) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(keys, "POST", "/api/f/$name/files", .Some(js.obj([("files", js.of(files))])))?
+    if !(r.status == 200) { fail base.oops("writing fixture: $r") }
+    js.at(r.body, "commit").clone()
+}
+
+// No in-memory watermarks: recover inputs and publication from parent files.
+priv fn refresh(api: fragment.e2e.api.Api, curator: fragment.nip98.Keys, parent: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let said = read(api, curator, parent, SOURCES)?.text
+    let sources: Vec<std.json.Value> = js.decode(said) catch { e => fail base.oops("$e") }
+    let incorporated = js.obj([])
+    let output = "---\nstatus: current\n---\n# Launch\n"
+    for source in sources {
+        let child = e2e.must(js.at(source, "fragment").as_str(), "it is there")?
+        let path = e2e.must(js.nth(js.at(source, "paths"), 0).as_str(), "it is there")?
+        let verified: Option<(std.json.Value, str)> = .None
+        for _ in 0..3 {
+            let before = api.status(curator, child)?
+            let page = read(api, curator, child, path)?
+            let after = api.status(curator, child)?
+            if before.status != 200 || page.status != 200 || after.status != 200 {
+                // Withdraw claims, not just their label. Never use a cached page.
+                return write(api, curator, parent, js.list([js.obj([
+                    ("path", js.of(OUTPUT)),
+                    ("text", js.text("---\nstatus: withdrawn\n---\n# Launch\nSource unavailable; refresh incomplete.\n")),
+                ])]))?
+            }
+            let pin = js.at(js.at(before.body, "pins"), "main")
+            if (pin.as_str() is .Some(p) && !p.is_empty()) && js.of(pin) == js.at(js.at(after.body, "pins"), "main") {
+                verified = .Some((pin.clone(), page.text))
+                break
+            }
+        }
+        let .Some((revision, text)) = verified else {
+            return write(api, curator, parent, js.list([js.obj([
+                ("path", js.of(OUTPUT)),
+                ("text", js.text("---\nstatus: stale\n---\n# Launch\nSource moved repeatedly; refresh incomplete.\n")),
+            ])]))?
+        }
+        // Synthetic sources are single facts; interpretation is deliberately fixed.
+        output.push("\n${text.trim()} Source: [$child](${base.trim_end(api.site_url(child, ""), "/")}/#/$path), main ${e2e.must(revision.as_str(), "it is there")?}.\n")
+        js.put(mut incorporated, child, js.obj([("revision", js.of(revision)), ("pages", js.list([js.of(path)])), ("outputs", js.list([js.of(OUTPUT)]))]))
+    }
+    write(api, curator, parent, js.list([js.obj([("path", js.of(OUTPUT)), ("text", js.of(output))]), js.obj([("path", js.of(INCORPORATED)), ("text", js.of(e2e.pretty(incorporated)))])]))?
+}
+
+pub fn run(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let curator = api.person()?
+    let children: Vec<str> = []
+    for (label, fact) in [("research", "November research approved."), ("delivery", "November delivery planned.")] {
+        let made = api.create_with(owner, js.obj([("label", js.of(s.name(label))), ("template", js.text("brain")), ("visibility", js.text("members"))]))?
+        if !(made.status == 200) { fail base.oops("child: $made") }
+        let name = "${(e2e.must(js.at(made.body, "name").as_str(), "it is there")?)}"
+        write(api, owner, name, js.list([js.obj([("path", js.of(PAGE)), ("text", js.of(fact))])]))?
+        if !(api.share(name, fragment.core.npub.encode(curator.pubkey_hex()), "viewer")?.status == 200) { fail base.oops("share child") }
+        children.push(name)
+    }
+    let made = api.create_with(curator, js.obj([("label", js.of(s.name("executive"))), ("template", js.text("brain")), ("visibility", js.text("members"))]))?
+    if !(made.status == 200) { fail base.oops("parent: $made") }
+    let parent = e2e.must(js.at(made.body, "name").as_str(), "it is there")?
+    let sources: Vec<std.json.Value> = children.map({ name => js.obj([("fragment", js.of(name)), ("paths", js.list([js.of(PAGE)]))]) })
+    write(api, curator, parent, js.list([js.obj([("path", js.of(SOURCES)), ("text", js.of(std.json.encode(sources)))])]))?
+    let commit = refresh(api, curator, parent)?
+    let output = read(api, curator, parent, OUTPUT)?
+    let said = read(api, curator, parent, INCORPORATED)?.text
+    let record: std.json.Value = js.parse(said) catch { e => fail base.oops("$e") }
+    let cited = true
+    for child in children {
+        let pin = js.at(js.at(api.status(curator, child)?.body, "pins"), "main").clone()
+        cited = js.at(js.at(record, child), "revision") == js.of(pin) && output.text.contains(e2e.must(pin.as_str(), "it is there")?) && output.text.contains(child) && cited
+        let search = fragment.e2e.lanes.brain.search(api, curator, child, js.obj([("q", js.text("November"))]))?
+        cited = search.status == 200 && !fragment.e2e.lanes.brain.results(search).is_empty() && cited
+    }
+    let stranger = api.person()?
+    s.ok("restricted_parent_cites_children", cited && js.at(api.status(curator, parent)?.body, "visibility") == js.text("members") && read(api, stranger, parent, OUTPUT)?.status == 403, output)
+    s.ok("refresh_does_not_duplicate", refresh(api, curator, parent)? == commit, "same parent commit on repeat refresh")
+
+    // A committed publication with a lost acknowledgement, then a missed update
+    // and deletion while the curator is down. Recover solely from fragment files.
+    write(api, owner, children[0], js.list([js.obj([("path", js.of(PAGE)), ("text", js.text("December research approved."))])]))?
+    write(api, owner, children[1], js.list([js.obj([("path", js.of(PAGE)), ("delete", js.yes(true))])]))?
+    s.stop()?
+    let api = s.start(false)?
+    refresh(api, curator, parent)?
+    let withdrawn = read(api, curator, parent, OUTPUT)?
+    write(api, owner, children[1], js.list([js.obj([("path", js.of(PAGE)), ("text", js.text("December delivery planned."))])]))?
+    let commit = refresh(api, curator, parent)?
+    let output = read(api, curator, parent, OUTPUT)?
+    s.ok("refresh_after_restart_reconciles", withdrawn.text.contains("status: withdrawn") && !withdrawn.text.contains("November") && output.text.contains("December") && !output.text.contains("November") && refresh(api, curator, parent)? == commit, output)
+
+    let revoked = api.signed(owner, "DELETE", "/api/f/${children[1]}/members/${fragment.core.npub.encode(curator.pubkey_hex())}", .None)?
+    if !(revoked.status == 200) { fail base.oops("revoke: $revoked") }
+    // A newer private fact must never appear in the parent, even with an old
+    // incorporated revision and a formerly readable synthesis still present.
+    write(api, owner, children[1], js.list([js.obj([("path", js.of(PAGE)), ("text", js.text("Classified merger."))])]))?
+    refresh(api, curator, parent)?
+    let output = read(api, curator, parent, OUTPUT)?
+    let denied = fragment.e2e.lanes.brain.search(api, curator, children[1], js.obj([("q", js.text("merger"))]))?
+    s.ok("denied_child_not_disclosed", denied.status == 403 && output.text.contains("status: withdrawn") && !output.text.contains("Classified") && !output.text.contains("December"), output)
+
+}

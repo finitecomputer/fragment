@@ -1,0 +1,207 @@
+namespace fragment.core.computer.images
+
+/// Goal: an image's version is short, the same for one image wherever
+/// it is pulled from (its digest), and another for another reference,
+/// local builds' tags included (stub and stub-next share one build's
+/// tag). Method: references as a deploy and `wrangler dev` pin them.
+test "an image has one short version" {
+    let deployed = "registry.cloudflare.com/acct/fragment-computer-hermes@sha256:9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08"
+    assert version_of(deployed) == "9f86d081884c" // its digest's first twelve, lowercase
+    assert version_of(deployed.replace("acct", "other")) == version_of(deployed) // one image, wherever it is pulled from
+    let (stub, next) = ("cloudflare-dev/computer-stub-0a1b2c3d4e5f:8c1d", "cloudflare-dev/computer-stub-next-6a7b8c9d0e1f:8c1d")
+    assert version_of(stub) != version_of(next) // two images of one build's tag are two versions
+    assert version_of(stub) == version_of(stub)
+    assert version_of("x@sha256:abc") != "abc" // a digest too short is no digest: the reference's own hash
+    for v in [version_of(deployed), version_of(stub), version_of("")] {
+        assert valid_version(v) // {v}
+    }
+    for bad in ["", "9f86d081884", "9f86d081884c0", "9F86D081884C", "9f86d081884g", " 9f86d08188c"] {
+        assert !valid_version(bad) // {bad:?}
+    }
+}
+
+priv fn does_now(c: fragment.core.computer.testing.Computer, said: Option<str>) -> bool {
+    does_simplex(said, c.life, c.saves, c.images)
+}
+
+priv fn said_now(c: fragment.core.computer.testing.Computer) -> Option<str> {
+    version_running(c.life, c.saves)
+}
+
+/// Goal: SimpleX is offered only on a computer whose image does it. An
+/// image whose bridge never said so (production's before SimpleX) is
+/// offered nothing, asleep or awake. One whose bridge said so is
+/// offered while the computer runs it, sleeps, and wakes on it again,
+/// and no longer once a deploy or a rollback moves the computer to
+/// another, until that image's own bridge says so. A word said while
+/// it starts is not taken (its next start's image may already be
+/// another: Alex's review), so a pin made during a start, then a crash
+/// before its bridge says so again, offers nothing on the pinned image.
+/// Method: one computer's history, a deploy or a pin being a look that
+/// finds another reference, each word of its bridge's taken as the DO
+/// takes it (`version_running`).
+test "simplex is offered only on an image whose bridge said so" {
+    let next = "registry/hermes@sha256:${std.text.repeat("2", 64)}"
+    let c = fragment.core.computer.testing.Computer.new()
+    assert !does_now(c, .None) // never said: nothing, before its first start
+    c.wake()
+    assert !does_now(c, .None) // awake on an image whose bridge says nothing
+    let said = said_now(c)
+    assert said == .Some(version_of(fragment.core.computer.testing.IMAGE)) // its bridge's word is of the image it runs
+    assert does_now(c, said)
+    c.sleep(.Some("b1"))
+    assert does_now(c, said) // asleep: its next start runs the same image
+    // a deploy of another image: still offered while it runs this one
+    c.wake()
+    assert c.images.looked(.Some(next.clone()))
+    assert does_now(c, said) // awake on the image that said so, another deployed
+    c.sleep(.Some("b2"))
+    assert !does_now(c, said) // asleep: its next start runs one that never said so
+    c.wake()
+    assert !does_now(c, said) // awake on the new image, until its bridge says so
+    let said = said_now(c)
+    assert said == .Some(version_of(next))
+    assert does_now(c, said)
+    // a rollback to the first image: what the new one said is not its
+    assert c.images.looked(.Some(fragment.core.computer.testing.IMAGE))
+    c.sleep(.Some("b3"))
+    assert !does_now(c, said)
+    c.wake()
+    assert !does_now(c, said) // rolled back, until its own bridge says so
+    assert !does_now(c, .Some("not a version"))
+
+    // a start on IMAGE (which does SimpleX), its owner pinning `next`
+    // (which does not) as it starts: its bridge's word then is not taken
+    c.sleep(.Some("b4"))
+    let s = c.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Owner })
+    let .Some(.Start { generation }) = (s.actions.find({ a => (a is .Start { .. }) })) else { return base.broken("${shape.text(s.actions)}") }
+    assert c.images.looked(.Some(next.clone())) // pinned while it starts
+    assert said_now(c) == .None // starting: no word is taken
+    // it comes up on the image its start planned, and says so
+    let plan = c.saves.plan(.Some(fragment.core.computer.testing.IMAGE))
+    let save = c.saves.current().map({ move r => r.id.clone() }).filter({ _ => plan != fragment.core.computer.saves.Plan.Nothing })
+    c.saves.starting(generation, plan.source())
+    let _ = base.must(c.saves.came_up(generation, plan.source(), save, .Some(fragment.core.computer.testing.IMAGE), c.now), "it came up")
+    c.apply(fragment.core.computer.lifecycle.event.Event.Ready { generation })
+    let said = said_now(c)
+    assert said == .Some(version_of(fragment.core.computer.testing.IMAGE)) // up: its word is of the image it came up on, not the pinned one
+    assert does_now(c, said)
+    // it crashes before its bridge says anything more: its next start
+    // runs the pinned image, which never says so
+    let s = c.apply(fragment.core.computer.lifecycle.event.Event.Exited { generation, no_room: false })
+    assert !does_now(c, said) // its next start runs the pinned image: nothing offered
+    match (s.actions.find({ a => (a is .Start { .. }) })) {
+        .Some(.Start { generation }) => {
+            c.come_up(generation)
+        }
+        _ => {
+            c.wake()
+        }
+    }
+    assert version_running(c.life, c.saves) == .Some(version_of(next))
+    assert !does_now(c, said) // awake on the pinned image, which never said so
+}
+
+priv fn update_told(c: fragment.core.computer.testing.Computer) -> Option<fragment.proto.computer.ComputerNotice> {
+    told_now(c).find({ n => (n is .Update { .. }) })
+}
+
+priv fn told_now(c: fragment.core.computer.testing.Computer) -> Vec<fragment.proto.computer.ComputerNotice> {
+    fragment.core.computer.notices.notices(c.life, c.saves, c.images, fragment.core.computer.lifecycle.event.Rules.default())
+}
+
+priv fn ready_told(reference: str) -> Option<fragment.proto.computer.ComputerNotice> {
+    .Some(fragment.proto.computer.ComputerNotice.Update { version: version_of(reference), room_first: false })
+}
+
+priv fn image_at(n: u8) -> str {
+    "registry/stub@sha256:${std.text.repeat("${base.fmt(n, "x")}", 64)}"
+}
+
+/// Goal (Paul, 2026-10-09: "a notification in the shell: new update,
+/// click to restart", not a restart behind their back): its owner is
+/// told an update is ready while it is awake on another version than
+/// its next start runs, never in the middle of a turn, never while it
+/// sleeps or starts (its next start takes the new one anyway), never
+/// for the version it runs. A restart takes it and says no more; "Later"
+/// puts that version off, and a version other than it is told again.
+/// Valid, invalid and replayed looks and Laters; the same across a
+/// restart of the Durable Object. Method: one computer's history, a
+/// deploy being a look that finds another reference.
+test "its owner is told an update is ready while idle" {
+    let rules = fragment.core.computer.lifecycle.event.Rules.default()
+    // deploys' references, each a digest
+    let (next, newer, newest, fifth) = (image_at(2), image_at(3), image_at(4), image_at(5))
+    let c = fragment.core.computer.testing.Computer.new()
+    assert !c.images.looked(.Some(fragment.core.computer.testing.IMAGE)) // the same image again is no news
+    c.wake()
+    assert told_now(c).is_empty() // awake on the version its next start runs
+    assert version_running(c.life, c.saves) == c.images.latest()
+    // a deploy: its next look finds another image, once
+    assert c.images.looked(.Some(next.clone())) && !c.images.looked(.Some(next.clone())) // news once, then the same
+    assert update_told(c) == ready_told(next)
+    assert version_running(c.life, c.saves) == .Some(version_of(fragment.core.computer.testing.IMAGE)) // it runs the one it started on
+    // never in the middle of its agents' work: a turn holds the keepalive
+    c.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    assert update_told(c) == .None // not during a turn
+    c.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    assert update_told(c) == ready_told(next) // told again once the turn ends
+    // a port tab open is no turn: still told
+    c.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Tab })
+    assert update_told(c) == ready_told(next)
+    c.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Tab })
+    // its sleep: not told while it sleeps or is asleep, and its wake takes it
+    c.sleep(.Some("b1"))
+    assert told_now(c).is_empty() && version_running(c.life, c.saves).is_none() // asleep: its next start takes it anyway
+    let r = c.wake()
+    assert told_now(c).is_empty() && version_running(c.life, c.saves) == .Some(version_of(next)) // woken on it: {r:?}
+
+    // a restart takes it: told no more while it sleeps, starts, or after
+    assert c.images.looked(.Some(newer.clone()))
+    assert update_told(c) == ready_told(newer)
+    let g = c.life.generation()
+    c.saves.restart_fresh()
+    assert c.apply(fragment.core.computer.lifecycle.event.Event.Restart { generation: g }).actions == [fragment.core.computer.lifecycle.event.Action.Sleep { generation: g }]
+    assert update_told(c) == .None // its restart's sleep is under way
+    let (_, held, seq) = fragment.core.computer.testing.save_asked(c.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }))
+    c.saves.saved(g, fragment.core.computer.testing.rec("b2"), 0, c.now, held)
+    c.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq })
+    let s = c.apply(fragment.core.computer.lifecycle.event.Event.Asleep { generation: g })
+    let s = c.owed(s)
+    let .Some(.Start { generation }) = (s.actions.find({ a => (a is .Start { .. }) })) else { return base.broken("${shape.text(s.actions)}") }
+    assert update_told(c) == .None // starting: the start under way runs the newest
+    c.come_up(generation)
+    assert told_now(c).is_empty() && version_running(c.life, c.saves) == .Some(version_of(newer)) // restarted on it: nothing to tell
+
+    // Later: that version is told no more; another is
+    assert c.images.looked(.Some(newest.clone()))
+    assert update_told(c) == ready_told(newest)
+    assert !c.images.later("000000000000") && !c.images.later(version_of(newer)) // only the version its next start runs is put off
+    assert update_told(c) == ready_told(newest) // a refused Later changes nothing
+    assert c.images.later(version_of(newest)) && c.images.later(version_of(newest)) // put off, and again the same
+    assert update_told(c) == .None // put off
+    c.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    c.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive })
+    assert update_told(c) == .None // a turn's end tells it no more either
+    assert c.images.looked(.Some(fifth.clone()))
+    assert update_told(c) == ready_told(fifth) // a version other than the one put off is told
+    assert c.images.looked(.Some(newest))
+    assert update_told(c) == .None // the one put off, back again: still put off
+    // the same image pulled from elsewhere is no update; no image is none
+    assert c.images.looked(.Some(newer.replace("registry/", "elsewhere/")))
+    assert update_told(c) == .None // the version it runs, from another registry
+    assert c.images.looked(.None)
+    assert update_told(c).is_none() && c.images.latest().is_none() && !c.images.later(version_of(newer)) // the deployment has no image by its name: nothing to update to, nothing to put off
+
+    // always on, it is told too (it never sleeps, so it never updates by itself)
+    assert c.images.looked(.Some(next.clone()))
+    c.apply(fragment.core.computer.lifecycle.event.Event.AlwaysOn { on: true })
+    assert update_told(c) == ready_told(next)
+    // what it knows survives a restart of its Durable Object
+    let back: Images = shape.decode(shape.text(c.images))?
+    assert back == c.images
+    assert fragment.core.computer.notices.notices(c.life, c.saves, back, rules) == told_now(c)
+    // a record stored before it looked reads as never looked: nothing told
+    let never: Images = shape.decode("{}")?
+    assert never.next().is_none() && fragment.core.computer.notices.notices(c.life, c.saves, never, rules).is_empty()
+}

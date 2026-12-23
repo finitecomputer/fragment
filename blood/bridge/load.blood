@@ -1,0 +1,112 @@
+/// Work left running on the computer, outside any turn (docs/bridge.md,
+/// "Work left running"): its own CPU time (its cgroup's) and network
+/// bytes, read every `LOAD_SLICE_MS`, whatever started the work. Each
+/// slice goes to the engine, over a floor or not (`Input::Slice`).
+namespace fragment.bridge.load
+
+/// Whether a slice `ms` long, from counters `was` to `now` (CPU µs,
+/// network bytes), was over either floor. A microsecond of CPU a
+/// millisecond is a thousandth of a core.
+pub fn over(was: (u64, u64), now: (u64, u64), ms: u64) -> bool {
+    let ms = std.num.max(ms, 1)
+    now.0.saturating_sub(was.0) / ms >= fragment.bridge.limits.LOAD_CPU_FLOOR_PERMILLE || now.1.saturating_sub(was.1).saturating_mul(1000) / ms >= fragment.bridge.limits.LOAD_NET_FLOOR_BYTES_PER_S
+}
+
+/// `usage_usec` of a cgroup v2 `cpu.stat`.
+pub fn cgroup_cpu(stat: str) -> Option<u64> {
+    seq.find_map(stat.lines(), { l => (try l.strip_prefix("usage_usec ")).ok() }).and_then({ move v => nums.read_u64(v.trim()) })
+}
+
+/// Bytes received and sent on every interface of `/proc/net/dev` but
+/// loopback (a server the agent talks to on the computer is its own).
+pub fn net_bytes(dev: str) -> Option<u64> {
+    let total = 0u64
+    for line in seq.after(dev.lines(), 2) {
+        let (name, rest) = base.split_once(line, ":")?
+        let f: Vec<u64> = seq.whole(seq.map(rest.split_whitespace(), { v => nums.read_u64(v) }))?
+        // receive: bytes and 7 more; transmit: bytes …
+        if name.trim() != "lo" {
+            total = total.saturating_add(f.get_view(0)?).saturating_add(f.get_view(8)?)
+        }
+    }
+    .Some(total)
+}
+
+/// This computer's counters: its cgroup's CPU time and its network bytes.
+pub fn counters() -> Option<(u64, u64)> needs { bridge.All } {
+    let cpu = cgroup_cpu((try files.read_to_string("/sys/fs/cgroup/cpu.stat")).ok()?)?
+    .Some((cpu, net_bytes((try files.read_to_string("/proc/net/dev")).ok()?)?))
+}
+
+/// A slice's edge: its counters, its time as the engine's clock reads it
+/// and as a monotonic one does (a guest clock set back would shrink a
+/// slice), and whether a save was marked there.
+@derive(Copy)
+priv struct Edge {
+    priv counters: (u64, u64),
+    priv at: u64,
+    priv since: u64,
+    priv marked: bool,
+}
+
+/// Looks at an edge: the marker before the counters (`read`), so a save
+/// that ends as they are read was marked at this edge, and its last work,
+/// on either side of it, says nothing.
+priv fn edge(saving: str, read: () -> Option<(u64, u64)>) -> Option<Edge> needs { bridge.All } {
+    let at = fragment.bridge.log.now_ms()
+    let marked = fragment.bridge.marker.save_marked(saving, at)
+    let counters = read()?
+    .Some(Edge { counters, at, since: clock.now(), marked })
+}
+
+/// Reads the counters (`read`: `counters`) every `every` for the bridge's
+/// life, and gives the engine each slice (`gives` puts it in its inbox, and
+/// says whether it could). A
+/// slice a platform save overlapped says nothing: else a save would hold
+/// the computer it saves, and its end save it again (FIN-1134). One did
+/// when the hold (`held`) was up at any moment of it, or the save's marker
+/// (`saving`, `save_marked`) was believed at either of its edges. Each edge
+/// reads the marker, then the counters, then the hold: the platform writes
+/// the marker with the hold and it stands until the save is over (its
+/// `/data/work` and the disk read after it, the hold let go), and the guest
+/// is held (`held` up) before a save's first work. So a save begun in a
+/// slice held it by the time its work was read, and one under way at
+/// either edge of it is marked there. With no counters to read, it says so
+/// once and gives none.
+pub fn watch(gives: (fragment.bridge.engine.Input) -> bool, every: u64, held: chan.Watch<bool>, saving: str, read: () -> Option<(u64, u64)>, stop: chan.Watch<bool>) needs { bridge.All } {
+    let ticks = clock.Ticker.at(clock.after(every), every)
+    // bounded by the bridge's life: one read per slice, ended by `stop`
+    watch_by({ => next_slice(mut ticks, stop) }, gives, held, saving, read)
+}
+
+/// The next slice's end: false once the bridge stops.
+priv fn next_slice(mut ticks: clock.Ticker, stop: chan.Watch<bool>) -> bool needs { bridge.All } {
+    task.select({ mut w => if ticks.poll(mut w) { .Some(true) } else if stop.is(true, w) { .Some(false) } else { .None } }) ?? false
+}
+
+/// `watch`, each slice ending as `turn` answers (a test's own pace), until
+/// it answers false.
+priv fn watch_by(turn: () -> bool, gives: (fragment.bridge.engine.Input) -> bool, held: chan.Watch<bool>, saving: str, read: () -> Option<(u64, u64)>) needs { bridge.All } {
+    let heard = held.version()
+    let last = edge(saving, read)
+    fragment.bridge.log.event("load.counters", js.obj([("read", js.yes(last.is_some()))]))
+    while last is .Some(was) {
+        if !turn() {
+            return
+        }
+        let .Some(now) = edge(saving, read) else { continue }
+        // held now, or at any moment since the last look (a change), looked
+        // at after the counters: a save whose work they read held it by then
+        let version = held.version()
+        let holding = version != heard || held.get()
+        heard = version
+        last = .Some(now)
+        let ms = now.since.saturating_sub(was.since) / 1_000_000
+        let saved = holding || was.marked || now.marked
+        let slice = fragment.bridge.engine.Input.Slice { from: was.at, over: if saved { .None } else { .Some(over(was.counters, now.counters, ms)) } }
+        if !gives(slice) {
+            return
+        }
+    }
+}
+

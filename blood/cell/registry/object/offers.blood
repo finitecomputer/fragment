@@ -1,0 +1,325 @@
+/// The Registry's object (registry/object.rs): its part of offers.rs, moved
+/// as it was, so the object can build into a Wasm module of its own
+/// (FIN-983, decision 72).
+namespace fragment.cell.registry.object.offers
+
+priv const DAY_MS: i64 = 24 * 3600 * 1000
+
+/// How long a merged offer's answer is kept for a replay of its accept.
+priv const ANSWERS_KEPT_MS: i64 = 7 * DAY_MS
+
+/// The yes a person's place in an org stands on: the only reasons
+/// `enroll` writes a row's person.
+pub enum Yes {
+    /// They accepted its offer (`accept`).
+    Accepted(str),
+    /// Their own Checkout, paid, made its org (billing.rs `apply_checkout`).
+    Bought(str),
+    /// An operator comped them its seat (orgs.rs `comp_seat`).
+    Comped(str),
+}
+
+priv fn Yes.person(me: Yes) -> str {
+    match me {
+        .Accepted(p) | .Bought(p) | .Comped(p) => p.clone(),
+    }
+}
+
+priv fn Yes.why(me: Yes) -> str {
+    match me {
+        .Accepted(_) => "accepted",
+        .Bought(_) => "bought",
+        .Comped(_) => "comped",
+    }
+}
+
+@derive(std.Json, shape.Serde)
+priv struct EmailRow {
+    priv email: str,
+}
+
+/// An offer of `org`'s to `email`: a seat (`seat`), an admin's place,
+/// or both; no one's until its yes (`enroll`).
+pub fn fragment.cell.registry.object.RegistryCell.insert_offer(me: fragment.cell.registry.object.RegistryCell, org: str, email: str, admin: bool, seat: Option<fragment.proto.org.SeatKind>, comped: bool, by: str) -> fragment.cell.registry.object.orgs.MemberRow needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert admin || seat.is_some() // an offer is of a seat, an admin's place, or both
+    assert !comped || seat.is_some() // only a seat is comped
+    let row = fragment.cell.registry.object.orgs.MemberRow {
+        id: fragment.cell.registry.object.orgs.fresh_id("mem-"),
+        org: "$org",
+        person: .None,
+        email: "$email",
+        admin: (if admin { 1 } else { 0 }),
+        seat: seat.map({ move k => "${k.as_str()}" }),
+        comped: (if comped { 1 } else { 0 }),
+        sleeps: 0,
+        added_at: fragment.cell.js.now_ms(),
+    }
+    me.seat_exec(
+        org,
+        "INSERT INTO org_members (id, org, person, email, admin, seat, comped, sleeps, added_at, added_by) VALUES (?, ?, NULL, ?, ?, ?, ?, 0, ?, ?)",
+        [
+            row.id.bound(),
+            org.bound(),
+            email.bound(),
+            .Integer(row.admin),
+            row.seat.bound(),
+            .Integer(row.comped),
+            .Integer(row.added_at),
+            by.bound(),
+        ],
+    )?
+    row
+}
+
+/// The one writer of a row's person: `offer`'s becomes the person `yes`
+/// names, in the caller's turn. They are in no org (the caller moved
+/// them first: `person` is UNIQUE besides), and the row waits on no one.
+pub fn fragment.cell.registry.object.RegistryCell.enroll(me: fragment.cell.registry.object.RegistryCell, offer: fragment.cell.registry.object.orgs.MemberRow, yes: Yes) -> fragment.cell.registry.object.orgs.MemberRow needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let person = yes.person()
+    assert offer.person.is_none() // an offer has no person until its yes
+    if me.member_of(person)?.is_some() {
+        fail fragment.cell.error.CellError.host("$person is enrolled in ${offer.org} while in another org")
+    }
+    me.seat_exec(offer.org, "UPDATE org_members SET person = ? WHERE id = ? AND person IS NULL", [person.bound(), offer.id.bound()])?
+    let m = me.member(offer.id)?
+    assert m.person == .Some(person.clone()) // an enrolled row is its yes's person's
+    if m.seat.is_some() {
+        me.queue_sync(person)?
+    }
+    worker.console_log("${shape.text(js.obj([("enrolled", shape.of(m.id)), ("org", shape.of(m.org)), ("why", shape.of(yes.why()))]))}")
+    m
+}
+
+/// The emails `person` signs in with (`signin::subjects_of`'s: at most 8).
+priv fn fragment.cell.registry.object.RegistryCell.emails_of(me: fragment.cell.registry.object.RegistryCell, person: str) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.rows<EmailRow>("SELECT DISTINCT email FROM subjects WHERE identity = ?", [person.bound()])?.map({ r => r.email.clone() })
+}
+
+/// The offers to the emails `person` signs in with, oldest first, each
+/// with its org and who made it. Bounded: at most 8 emails (`emails_of`),
+/// each offered by at most `OFFERS_PER_EMAIL_MAX` orgs.
+pub fn fragment.cell.registry.object.RegistryCell.offers_to(me: fragment.cell.registry.object.RegistryCell, person: str) -> Vec<fragment.proto.org.OfferedSeat> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows<Row>(
+        "SELECT ${fragment.cell.registry.object.orgs.MEMBER_COLUMNS}, (SELECT s.email FROM subjects s WHERE s.identity = m.added_by ORDER BY s.signed_in_at DESC LIMIT 1) AS \"from\"
+             FROM org_members m WHERE m.person IS NULL AND m.email IN (SELECT email FROM subjects WHERE identity = ?) ORDER BY m.added_at, m.id",
+        [person.bound()],
+    )?
+    let offered = Vec.with_capacity(rows.len())
+    for r in rows {
+        let kind = r.m.seat()?
+        if kind.is_none() && r.m.admin == 0 {
+            fail fragment.cell.error.CellError.host("the offer ${r.m.id} is of nothing")
+        }
+        offered.push(fragment.proto.org.OfferedSeat { id: r.m.id.clone(), org: me.stored_org(r.m.org)?.reference(), kind, admin: r.m.admin != 0, comped: r.m.comped != 0, from: r.from.clone(), email: r.m.email.clone() })
+    }
+    offered
+}
+
+/// The offer of `org`'s waiting on `email`, if any (an org offers an
+/// email once: `org_members_org_email`).
+pub fn fragment.cell.registry.object.RegistryCell.offer_in(me: fragment.cell.registry.object.RegistryCell, org: str, email: str) -> Option<fragment.cell.registry.object.orgs.MemberRow> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.row("SELECT ${fragment.cell.registry.object.orgs.MEMBER_COLUMNS} FROM org_members m WHERE m.org = ? AND m.email = ? AND m.person IS NULL", [org.bound(), email.bound()])?
+}
+
+/// Refuses a new offer to `email` when `OFFERS_PER_EMAIL_MAX` orgs
+/// offer it something already.
+pub fn fragment.cell.registry.object.RegistryCell.check_offer_room(me: fragment.cell.registry.object.RegistryCell, email: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.count("SELECT COUNT(*) AS n FROM org_members WHERE person IS NULL AND email = ?", [email.bound()])? >= fragment.core.org.OFFERS_PER_EMAIL_MAX {
+        fail fragment.cell.error.CellError.invalid("${fragment.core.org.OFFERS_PER_EMAIL_MAX} orgs offer $email something already: it accepts or declines one first").because(fragment.proto.Reason.TooManyOffers)
+    }
+
+}
+
+/// Refuses an offer's mail past its org's day (UTC) of them (429).
+/// Read only: the caller counts it (`count_offer_mail`) once its offer
+/// is written, so a refusal anywhere between counts nothing.
+pub fn fragment.cell.registry.object.RegistryCell.offer_mail_room(me: fragment.cell.registry.object.RegistryCell, org: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let day = fragment.cell.js.now_ms() / DAY_MS
+    let mailed = me.count("SELECT COALESCE(SUM(mailed), 0) AS n FROM offer_mails WHERE org = ? AND day = ?", [org.bound(), .Integer(day)])?
+    if mailed >= fragment.core.org.OFFER_MAILS_PER_ORG_DAILY_MAX {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "your org has mailed ${fragment.core.org.OFFER_MAILS_PER_ORG_DAILY_MAX} offers today, the most a day: offer more tomorrow").because(fragment.proto.Reason.OffersPerDay)
+    }
+
+}
+
+/// Counts an offer's mail in its org's day, after `offer_mail_room` and
+/// the offer's write. Days before yesterday are forgotten.
+pub fn fragment.cell.registry.object.RegistryCell.count_offer_mail(me: fragment.cell.registry.object.RegistryCell, org: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let day = fragment.cell.js.now_ms() / DAY_MS
+    me.exec(
+        "INSERT INTO offer_mails (org, day, mailed) VALUES (?, ?, 1) ON CONFLICT (org, day) DO UPDATE SET mailed = mailed + 1",
+        [org.bound(), .Integer(day)],
+    )?
+    me.exec("DELETE FROM offer_mails WHERE day < ?", [.Integer(day - 1)])?
+}
+
+/// A member's place in their org, as they go from it: its people (not
+/// its offers, no one's yet), and whether their card pays for it.
+pub fn fragment.cell.registry.object.RegistryCell.place_of(me: fragment.cell.registry.object.RegistryCell, m: fragment.cell.registry.object.orgs.MemberRow) -> fragment.core.org.Place needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let person = (m.person ?? fail fragment.cell.error.CellError.host("${m.id} is an offer, not a member's place"))
+    let admins = me.count("SELECT COUNT(*) AS n FROM org_members WHERE org = ? AND admin = 1 AND person IS NOT NULL", [m.org.bound()])?
+    let others = me.count("SELECT COUNT(*) AS n FROM org_members WHERE org = ? AND id != ? AND person IS NOT NULL", [m.org.bound(), m.id.bound()])?
+    let place = fragment.core.org.Place { admin: m.admin != 0, seat: m.seat.is_some(), admins, others, pays: me.pays_for(m.org, person)? }
+    assert !place.admin || place.admins >= 1 // an admin who said yes is one of its admins
+    place
+}
+
+/// The one change to a member's own place in their org: leaving,
+/// stepping down as its admin, or moving to another's offer
+/// (`fragment_core::org::departing`). Whoever pays for it stays while
+/// its subscription lives (they cancel it first, or an operator hands
+/// its billing on by hand); the last admin of other people stays.
+/// Otherwise their row goes, or keeps its seat without the admin's
+/// place, or, alone there, the whole org goes with its offers; their
+/// plan and the org's count are pushed (an org with no paid seat left
+/// has its subscription canceled; one with no one is dropped).
+pub fn fragment.cell.registry.object.RegistryCell.depart(me: fragment.cell.registry.object.RegistryCell, m: fragment.cell.registry.object.orgs.MemberRow, how: fragment.core.org.Departure) -> fragment.core.org.Change needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let person = (m.person ?? fail fragment.cell.error.CellError.host("${m.id} is an offer: an offer is withdrawn, not departed"))
+    let place = me.place_of(m)?
+    let change = fragment.core.org.departing(place, how) catch { stuck => {
+        let name = match (try me.stored_org(m.org)) {
+            .Ok(o) => o.name,
+            .Err(_) => m.org.clone(),
+        }
+        fail match stuck {
+            .Admin => fragment.cell.error.CellError.invalid(stuck.message(name)).because(fragment.proto.Reason.StepDownFirst),
+            .Pays => fragment.cell.registry.object.conflict(stuck.message(name)).because(fragment.proto.Reason.Pays),
+            .LastAdmin => fragment.cell.registry.object.conflict(stuck.message(name)).because(fragment.proto.Reason.LastAdmin),
+        }
+    } }
+    match change {
+        .EndOrg => me.seat_exec(m.org, "DELETE FROM org_members WHERE org = ?", [m.org.bound()])?,
+        .Delete => me.seat_exec(m.org, "DELETE FROM org_members WHERE id = ?", [m.id.bound()])?,
+        .Unadmin => me.seat_exec(m.org, "UPDATE org_members SET admin = 0 WHERE id = ?", [m.id.bound()])?,
+    }
+    if m.seat.is_some() && change != fragment.core.org.Change.Unadmin {
+        me.queue_sync(person)?
+    }
+    me.queue_quantities(m.org)?
+    assert change == fragment.core.org.Change.Unadmin || me.member_of(person)?.is_none() // a member who went holds no row there
+    change
+}
+
+/// An offer of `who`'s own org's (an admin's place for them, or one to
+/// another email of theirs): what it offers joins their row, and it
+/// goes, its answer kept so the same accept again answers the same.
+priv fn fragment.cell.registry.object.RegistryCell.merge(me: fragment.cell.registry.object.RegistryCell, mine: fragment.cell.registry.object.orgs.MemberRow, offer: fragment.cell.registry.object.orgs.MemberRow) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert mine.org == offer.org // a merge is within one org
+    let person = (mine.person ?? fail fragment.cell.error.CellError.host("${offer.id} merges into an offer"))
+    let (seat, comped) = match (mine.seat()?, offer.seat()?) {
+        (.Some(_), .Some(_)) => fail fragment.cell.registry.object.conflict("you hold a seat in this org already: decline this offer").because(fragment.proto.Reason.HoldsSeat),
+        (_, .Some(k)) => {
+            // its seat comes with its end, if it ends (a comp's `until_ms`)
+            me.seat_exec(mine.org, "UPDATE org_members SET until_ms = (SELECT until_ms FROM org_members WHERE id = ?) WHERE id = ?", [offer.id.bound(), mine.id.bound()])?
+            (Option.Some(k), offer.comped)
+        }
+        (held, .None) => (held, mine.comped),
+    }
+    me.seat_exec(mine.org, "DELETE FROM org_members WHERE id = ?", [offer.id.bound()])?
+    me.seat_exec(
+        mine.org,
+        "UPDATE org_members SET admin = MAX(admin, ?), seat = ?, comped = ? WHERE id = ?",
+        [.Integer(offer.admin), seat.map({ move k => "${k.as_str()}" }).bound(), .Integer(comped), mine.id.bound()],
+    )?
+    let now = fragment.cell.js.now_ms()
+    me.exec(
+        "INSERT INTO offer_answers (offer, person, at) VALUES (?, ?, ?) ON CONFLICT (offer) DO NOTHING",
+        [offer.id.bound(), person.bound(), .Integer(now)],
+    )?
+    me.exec("DELETE FROM offer_answers WHERE at < ?", [.Integer(now - ANSWERS_KEPT_MS)])?
+    me.queue_sync(person)?
+    me.queue_quantities(mine.org)?
+}
+
+/// An offer `who` may answer: one waiting on an email of theirs. Any
+/// other id is none of theirs (404, the same as one that is not).
+priv fn fragment.cell.registry.object.RegistryCell.offer_for(me: fragment.cell.registry.object.RegistryCell, who: str, id: str) -> fragment.cell.registry.object.orgs.MemberRow needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let row = me.member(id)?
+    if row.person.is_none() && me.emails_of(who)?.contains(row.email) {
+        return row
+    }
+    fail fragment.cell.registry.object.orgs.not_found("no offer $id").because(fragment.proto.Reason.Gone)
+}
+
+/// Whether `who` accepted the offer `id` already: its row is theirs, or
+/// it merged into theirs (`offer_answers`).
+priv fn fragment.cell.registry.object.RegistryCell.accepted(me: fragment.cell.registry.object.RegistryCell, who: str, id: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.org.valid_member_id(id) {
+        return false
+    }
+    let held = me.count("SELECT COUNT(*) AS n FROM org_members WHERE id = ? AND person = ?", [id.bound(), who.bound()])? > 0
+    held || me.count("SELECT COUNT(*) AS n FROM offer_answers WHERE offer = ? AND person = ?", [id.bound(), who.bound()])? > 0
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.accept(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.offers.AcceptOffer) -> fragment.proto.org.MySeat needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.person_by(b.by)?
+    fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Person, who.id)?
+    // accepted already (a replay): their seat as it is
+    if me.accepted(who.id, b.offer)? {
+        return me.my_seat(who.id)?
+    }
+    let offer = me.offer_for(who.id, b.offer)?
+    // an admin's offer stands while its org pays, by card or by invoice
+    // (an operator's comp stands alone): one that lapsed buys again
+    // before anyone joins
+    if offer.comped == 0 && !me.pays_now(offer.org)? {
+        let o = me.stored_org(offer.org)?
+        fail fragment.cell.error.CellError.invalid("${o.name} pays for nothing now: its admins buy again before anyone takes its offers").because(fragment.proto.Reason.OrgNotPaying)
+    }
+    // a paid seat accepted is granted its included credit: while its org
+    // trials (a trial is for a seat of one), it waits until it is paid,
+    // an offer made before the trial or this rule included
+    if offer.comped == 0 && offer.seat.is_some() {
+        me.seating(offer.org, fragment.core.org.Seating.Accept)?
+    }
+    match me.member_of(who.id)? {
+        .Some(mine) if mine.org == offer.org => me.merge(mine, offer)?,
+        .Some(mine) => {
+            fragment.cell.registry.object.seat_log.moved(mine.org, offer.org)?
+            me.depart(mine, fragment.core.org.Departure.Move)?
+            me.enroll(offer, Yes.Accepted(who.id.clone()))?
+        }
+        .None => {
+            me.enroll(offer, Yes.Accepted(who.id.clone()))?
+        }
+    }
+    let mine = (me.member_of(who.id)? ?? fail fragment.cell.error.CellError.host("an accepted offer leaves its person in no org"))
+    assert mine.org == offer.org // an accepted offer's org is its person's
+    me.my_seat(who.id)?
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.decline(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.offers.DeclineOffer) -> fragment.proto.org.MySeat needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.person_by(b.by)?
+    fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Person, who.id)?
+    let offer = me.offer_for(who.id, b.offer)?
+    me.seat_exec(offer.org, "DELETE FROM org_members WHERE id = ? AND person IS NULL", [offer.id.bound()])?
+    // a paid seat declined bills no more; an org left with no one ends
+    me.queue_quantities(offer.org)?
+    me.my_seat(who.id)?
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.leave(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.offers.LeaveOrg) -> fragment.proto.org.MySeat needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.person_by(b.by)?
+    fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Person, who.id)?
+    let m = (me.member_of(who.id)? ?? fail fragment.cell.error.CellError.invalid("you are in no org").because(fragment.proto.Reason.Gone))
+    me.depart(m, fragment.core.org.Departure.Leave)?
+    me.my_seat(who.id)?
+}
+
+/// The registry's routes for a person's own answer to offers, or `None`.
+pub fn fragment.cell.registry.object.RegistryCell.offers_route(me: fragment.cell.registry.object.RegistryCell, path: str, bytes: [u8]) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    .Some(match path {
+        at if at == fragment.cell.registry.offers.AcceptOffer.PATH => fragment.cell.registry.object.reply(me.armed_seats({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.offers.AcceptOffer>(bytes)) { .Ok(b) => try me.accept(b), .Err(e) => .Err(e) } })?)?,
+        at if at == fragment.cell.registry.offers.DeclineOffer.PATH => fragment.cell.registry.object.reply(me.armed_seats({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.offers.DeclineOffer>(bytes)) { .Ok(b) => try me.decline(b), .Err(e) => .Err(e) } })?)?,
+        at if at == fragment.cell.registry.offers.LeaveOrg.PATH => fragment.cell.registry.object.reply(me.armed_seats({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.offers.LeaveOrg>(bytes)) { .Ok(b) => try me.leave(b), .Err(e) => .Err(e) } })?)?,
+        _ => return .None,
+    })
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Row {
+    @std.Json(flatten: true)
+    @shape.Serde(flatten: true)
+    priv m: fragment.cell.registry.object.orgs.MemberRow,
+    priv from: Option<str>,
+}

@@ -1,0 +1,251 @@
+namespace fragment.xtask.build
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let all: Vec<u8> = []
+    all.push_bytes(std.bytes.of_str(s))
+    all
+}
+
+/// The key of a build whose environment is `name` alone, at `v`.
+priv fn set_to(name: str, v: str) -> str {
+    build_environment([(bytes_of(name), bytes_of(v))])
+}
+
+/// A dev build of `out`, begun.
+priv fn begun(out: str) -> fragment.devstack.built.Building needs { task.All } fails { base.Oops } {
+    fragment.devstack.built.building(out, DEV_PROFILE) catch { e => fail base.oops("$e") }
+}
+
+/// Whether a build begun now finds what the last left, verified; it is
+/// left unfinished.
+priv fn found_verified(out: str) -> bool needs { task.All } fails { base.Oops } {
+    let writer = begun(out)?
+    let found = writer.previous.is_some()
+    writer.free()
+    found
+}
+
+test "module identity tracks compiler and build script environment" {
+    for name in [
+        "CFLAGS_wasm32_unknown_unknown", "CC_wasm32-unknown-unknown", "TARGET_CFLAGS", "HOST_ARFLAGS",
+        "ZSTD_SYS_USE_PKG_CONFIG", "ICU4X_DATA_DIR", "CXXFLAGS", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+        "PKG_CONFIG_PATH", "C_INCLUDE_PATH", "CRATE_CC_NO_DEFAULTS", "SDKROOT", "SOURCE_DATE_EPOCH",
+    ] {
+        assert set_to(name, "one") != set_to(name, "two") // {name}
+        assert set_to(name, "") != build_environment([]) // {name}
+    }
+}
+
+test "shell edits keep only verified modules with the same rust and tools" {
+    provide { task.Host } {
+        let root = paths.join(paths.join(fragment.devstack.repo_root(), "target/xtask-tests"), fragment.devstack.random_hex(8))
+        sh.create_dir_all(paths.join(root, "cell/shell"))?
+        sh.create_dir_all(paths.join(root, "cell/src"))?
+        sh.create_dir_all(paths.join(root, "templates/chat"))?
+        assert sh.status(proc.Command.new("git").args(["init", "-q"]).current_dir(root))?.success()
+        sh.write(paths.join(root, "cell/Cargo.toml"), "[workspace]\n[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")?
+        sh.write(paths.join(root, "cell/src/lib.rs"), "")?
+        sh.write(paths.join(root, "cell/Cargo.lock"), "version = 4\n\n[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\n")?
+        sh.write(paths.join(root, "cell/dep.txt"), "one")?
+        let before = auxiliary_inputs(root, "flags", "tools")?
+        sh.write(paths.join(root, "cell/shell/shell.js"), "one")?
+        sh.write(paths.join(root, "templates/chat/site.css"), "two")?
+        assert auxiliary_inputs(root, "flags", "tools")? == before
+        assert auxiliary_inputs(root, "other", "tools")? != before
+        assert auxiliary_inputs(root, "flags", "changed tools.json")? != before
+        sh.write(paths.join(root, "cell/dep.txt"), "two")?
+        assert auxiliary_inputs(root, "flags", "tools")? != before
+        sh.write(paths.join(root, "cell/dep.txt"), "one")?
+        sh.write(paths.join(root, "cell/new.rs"), "new")?
+        assert auxiliary_inputs(root, "flags", "tools")? != before
+        sh.remove_file(paths.join(root, "cell/new.rs"))?
+        assert auxiliary_inputs(root, "flags", "tools")? == before
+
+        // The target is in a tree otherwise excluded from module identity.
+        let link = paths.join(root, "cell/linked.rs")
+        sh.symlink("shell/shell.js", link)?
+        let linked = auxiliary_inputs(root, "flags", "tools")?
+        sh.write(paths.join(root, "cell/shell/shell.js"), "changed")?
+        assert auxiliary_inputs(root, "flags", "tools")? != linked
+        sh.remove_file(paths.join(root, "cell/shell/shell.js"))?
+        assert (try auxiliary_inputs(root, "flags", "tools")).is_err()
+        sh.remove_file(link)?
+        sh.symlink(paths.join(fragment.devstack.repo_root(), "Cargo.toml"), link)?
+        assert (try auxiliary_inputs(root, "flags", "tools")).is_err()
+        sh.remove_file(link)?
+
+        let out = paths.join(root, "build")
+        let receipt = paths.join(root, "receipt")
+        let writer = begun(out)?
+        sh.write(paths.join(out, fragment.devstack.built.WASM), "verified") catch { e => {
+            writer.free()
+            fail base.oops("$e")
+        } }
+        let mark = writer.finish(.None)?
+        sh.write(receipt, "$before ${mark.files_sha256}")?
+        let writer = begun(out)?
+        let previous = writer.previous.clone()
+        let same = reuse_modules(receipt, .Some(before), previous.clone())
+        let changed = reuse_modules(receipt, .Some("changed"), previous)
+        let cleared = (try fragment.devstack.built.mark_of(out)).is_err()
+        writer.finish(.None)?
+        assert same
+        assert !changed
+        assert cleared // old mark cleared under lock
+        sh.write(paths.join(out, fragment.devstack.built.WASM), "tampered")?
+        assert !found_verified(out)?
+        assert !found_verified(out)? // interrupted build
+        let release = fragment.devstack.built.building(out, fragment.devstack.built.RELEASE)?
+        release.finish(.None)?
+        assert !found_verified(out)? // a release is never a dev cache
+        sh.remove_dir_all(root)?
+    }
+}
+
+test "only dev uses the incremental profile and skips wasm opt" {
+    assert Profile.Dev.worker_build_args() == ["--profile", "devstack", "--no-opt"]
+    assert Profile.Dev.name() == "devstack"
+    assert Profile.Release.worker_build_args() == ["--release"]
+    assert Profile.Release.name() == fragment.devstack.built.RELEASE
+}
+
+/// Goal: the Hermes image's inputs are what it runs (docs/computers.md,
+/// "Preview and production": what changes a version), so a change to the
+/// cell, the shell, a blessed template, the e2e, xtask or the docs
+/// builds the same image. Method: its CLI stage
+/// (images/hermes/Dockerfile), and the stub's, the same, against
+/// cargo's own account of the workspace. It copies, whole, the CLI and each workspace crate it
+/// builds from (its normal and build dependencies by path, and theirs);
+/// each other member's manifest alone, and stubs exactly those; the
+/// root manifest and lock; and each template but the platform's own,
+/// which the CLI builds without. Invalid: a new dependency of the CLI's,
+/// a new member or a new template fails here, naming what the stage
+/// lacks, before it fails the image's build or silently leaves it out.
+test "the cli stage copies what the cli builds from" {
+    provide { task.Host } {
+        let root = sh.canonicalize(fragment.devstack.repo_root())?
+        let cargo = os.env("CARGO") ?? "cargo"
+        let out = sh.output(proc.Command.new(cargo).args(["metadata", "--format-version", "1", "--no-deps", "--offline"]).current_dir(root))?
+        assert out.status.success() // cargo metadata: {}
+        let meta: std.json.Value = sh.json_bytes(out.stdout)?
+        // each member's directory, by name, and the members it builds from
+        let dirs = sorted.Map.new<str, str>()
+        let needs_of = sorted.Map.new<str, Vec<str>>()
+        for p in js.items(js.at(meta, "packages")) {
+            let name = js.word(p, "name")
+            let manifest = js.word(p, "manifest_path")
+            dirs.insert(name.clone(), base.must(paths.parent(manifest), "a manifest is in a folder").strip_prefix("$root/")?.clone())
+            let built: Vec<str> = []
+            // an optional one is built only by a feature that turns it on,
+            // which the CLI's do not (crates/templates' `bundle`: its
+            // manifest, copied with the members', is all cargo reads)
+            for d in js.items(js.at(p, "dependencies")) {
+                let kind = js.at(d, "kind")
+                if !kind.is_null() && js.word(d, "kind") != "build" { continue }
+                if js.at(d, "path").as_str().is_none() || js.is_true(d, "optional") { continue }
+                built.push(js.word(d, "name"))
+            }
+            needs_of.insert(name.clone(), built)
+        }
+        let closure = sorted.Set.new<str>()
+        closure.insert("fragment-cli")
+        let next: Vec<str> = ["fragment-cli"]
+        // bounded: each member enters once
+        while next.try_pop() is .Some(n) {
+            let built_from: Vec<str> = needs_of.get(n) ?? Vec<str>.new()
+            for d in built_from {
+                if closure.insert(d.clone()) { next.push(d.clone()) }
+            }
+        }
+        let whole_dirs = sorted.Set.new<str>()
+        let stubbed = sorted.Set.new<str>()
+        let every = sorted.Set.new<str>()
+        let emptied = sorted.Set.new<str>()
+        for (n, dir) in dirs.entries_view() {
+            if closure.contains(n) { whole_dirs.insert(dir.clone()) } else { stubbed.insert(dir.clone()) }
+            // both images carry the CLI. Hermes' stage builds it whole, its other
+            // members' manifests and empty sources beside it; the stub's builds
+            // its dependencies first, from every member's manifest and empty
+            // sources (the CLI's a `main`), then the CLI's crates whole
+            every.insert(dir.clone())
+            if dir != "cli" { emptied.insert(dir.clone()) }
+        }
+        assert whole_dirs.contains("cli") && whole_dirs.contains("crates/templates") && stubbed.contains("crates/e2e") // {whole:?} {stubbed:?}
+
+        let templates = sorted.Set.new<str>()
+        for entry in sh.read_dir(paths.join(root, "templates"))? {
+            if files.is_dir(entry.path) && !seq.has(fragment.templates.blessed_names.BLESSED, entry.name) {
+                templates.insert("templates/${entry.name}")
+            }
+        }
+        for (file, manifests, empties) in [("images/hermes/Dockerfile", stubbed.list(), stubbed.list()), ("images/stub/Dockerfile", every.list(), emptied.list())] {
+            let dockerfile = sh.read_text(paths.join(root, file))?
+            let stage: Vec<str> = []
+            let within = false
+            for l in std.text.lines(dockerfile) {
+                if within {
+                    if l.starts_with("FROM ") { break }
+                    stage.push(l.clone())
+                } else if l.starts_with("FROM rust:") && l.ends_with(" AS cli") { within = true }
+            }
+            assert !stage.is_empty() // {file} has its CLI stage (`FROM rust:… AS cli`)
+            let locks: u64 = 0
+            let copied_whole = sorted.Set.new<str>()
+            let copied_manifests = sorted.Set.new<str>()
+            let copied_templates = sorted.Set.new<str>()
+            for l in stage {
+                if (try l.strip_prefix("COPY ")) is .Ok(rest) {
+                    let c = base.words(rest)
+                    if c == ["Cargo.toml", "Cargo.lock", "./"] {
+                        locks += 1
+                        continue
+                    }
+                    assert c.len() == 2 && c[0] == c[1] && !c[0].starts_with("--") // each copy keeps its path: {c:?}
+                    let p = c[0]
+                    if p.starts_with("templates/") { copied_templates.insert(p.clone()) } else if !p.ends_with("/Cargo.toml") { copied_whole.insert(p.clone()) }
+                    if (try p.strip_suffix("/Cargo.toml")) is .Ok(member) { copied_manifests.insert(member.clone()) }
+                }
+            }
+            assert locks > 0 // {file}: the root manifest and lock: {copies:?}
+            assert copied_whole.list() == whole_dirs.list() // {file}'s stage copies the CLI and each crate it builds from, whole
+            assert copied_manifests.list() == manifests // {file}: and the members' manifests its stage copies alone
+            let stubs: Option<Vec<str>> = .None
+            for l in stage {
+                if stubs.is_some() { break }
+                if (try base.trim(l).strip_prefix("for m in ")) is .Ok(rest) {
+                    if base.split_once(rest, ";") is .Some((list, _)) { stubs = .Some(base.words(list)) }
+                }
+            }
+            assert sorted.Set.of(base.must(stubs, "the stage empties the members' sources")).list() == empties // {file}: and empties exactly those members' sources (`for m in …;`)
+            assert copied_templates.list() == templates.list() // {file}: and each template the CLI scaffolds: every one but the platform's own
+        }
+    }
+}
+
+test "auxiliary reuse fails closed on external path dependencies" {
+    provide { task.Host } {
+        let dir = paths.join(os.temp_dir(), fragment.devstack.random_hex(12))
+        let repo = paths.join(dir, "repo")
+        let outside = paths.join(dir, "outside")
+        sh.create_dir_all(paths.join(repo, "crates/local"))?
+        sh.create_dir_all(outside)?
+        let local_manifest = paths.join(repo, "crates/local/Cargo.toml")
+        let outside_manifest = paths.join(outside, "Cargo.toml")
+        sh.write(local_manifest, "[package]\nname=\"local\"\n")?
+        sh.write(outside_manifest, "[package]\nname=\"outside\"\n")?
+        let canonical_repo = sh.canonicalize(repo)?
+
+        let ok = js.list([js.obj([("id", js.text("local")), ("source", .Null), ("manifest_path", js.of(local_manifest))]), js.obj([
+            ("id", js.text("serde")),
+            ("source", js.text("registry+https://github.com/rust-lang/crates.io-index")),
+            ("manifest_path", js.text("/cargo/serde/Cargo.toml")),
+        ])])
+        let key = verify_resolved_packages(canonical_repo, js.items(ok))?
+        assert !key.is_empty()
+
+        let external = js.list([js.obj([("id", js.text("local")), ("source", .Null), ("manifest_path", js.of(local_manifest))]), js.obj([("id", js.text("patched")), ("source", .Null), ("manifest_path", js.of(outside_manifest))])])
+        assert (try verify_resolved_packages(canonical_repo, js.items(external))).is_err()
+
+        sh.remove_dir_all(dir)?
+    }
+}

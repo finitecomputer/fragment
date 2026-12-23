@@ -1,0 +1,16 @@
+/// Randomness where core asks the system for it (`std.sys.Random`): bytes
+/// the runtime drew just before (`crypto.getRandomValues`). A layer that
+/// drew them itself would need the host, and one of a shareable service
+/// may not.
+///
+///     provide { fragment.cell.random.Drawn(worker.random_bytes(16)) } { fragment.core.ratelimit.Rate.new(…) }
+namespace fragment.cell.random
+
+/// What it was given, for one draw of just that many: a second draw would
+/// be the first again, and more than was drawn is not made up.
+pub layer Drawn(drawn: Vec<u8>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> {
+        assert n == drawn.len()
+        drawn.clone()
+    }
+}

@@ -1,0 +1,317 @@
+namespace fragment.core.session
+
+priv fn said(role: str, at: str, text: str) -> Message {
+    Message { role: role.clone(), at: .Some(at.clone()), text: .Some(text.clone()), ..Message.default() }
+}
+
+priv fn chat(id: str, move messages: Vec<Message>) -> Session {
+    Session {
+        format: "",
+        id: id.clone(),
+        origin: "hermes",
+        reader: 10,
+        kind: Kind.Chat,
+        agent: .None,
+        title: "",
+        source: .Some("telegram"),
+        with: .Some("Ann"),
+        model: .None,
+        started_at: .Some("2026-10-01T09:00:00Z"),
+        ended_at: .None,
+        parts: [id.clone()],
+        messages,
+    }
+}
+
+priv fn filed(s: Session) -> (Entry, Vec<u8>) {
+    base.sure((try s.clone().normalized().filed()), "it is filed")
+}
+
+/// Goal: a conversation keeps what was said whole and cuts only what
+/// the format cuts, the same way every time. Method: one with a long
+/// tool output, reasoning and arguments, Hermes' structured text, and
+/// no title; normalized, and normalized again.
+test "a conversation is kept as said and cut where the format cuts" {
+    let long = std.text.repeat("x", 5_000)
+    let s = chat("20261001_090000_ab12cd", [
+        said("user", "2026-10-01T09:00:00.5+00:00", "  \n Plan the garden\nwith beans"),
+        Message { role: "assistant", at: .Some("2026-10-01T09:00:01Z"), reasoning: .Some(long.clone()), tool_calls: [ToolCall { id: .Some("c1"), name: "search", arguments: long.clone() }], ..Message.default() },
+        Message { role: "tool", tool: .Some("search"), text: .Some(long.clone()), ..Message.default() },
+        said("assistant", "2026-10-01T09:00:02Z", long),
+        said("user", "2026-10-01T09:01:00Z", "\u{0}json:[{\"type\":\"text\",\"text\":\"look\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:…\"}}]"),
+    ])
+    s.title = "  "
+    let n = s.normalized()
+    assert n.title == "Plan the garden"
+    assert n.messages[0].at == .Some("2026-10-01T09:00:00.500Z")
+    assert seq.chars(base.must(n.messages[1].reasoning.clone(), "it is there")).len() == REASONING_MAX_CHARS + seq.chars("… [3000 more characters not kept]").len()
+    assert n.messages[1].tool_calls[0].arguments.ends_with("… [4000 more characters not kept]")
+    assert base.must(n.messages[2].text.clone(), "it has text").ends_with("… [3000 more characters not kept]") // a tool's output is cut
+    assert n.messages[3].text == .Some(long) // what the agent said never is
+    assert n.messages[4].text == .Some("look\n[image]")
+    assert n.ended_at == .Some("2026-10-01T09:01:00.000Z") // its end is its last message's time
+    assert n.clone().normalized() == n // normalizing again changes nothing
+    let (e, bytes) = n.filed()?
+    assert (e.key.clone(), e.messages, e.preview.clone()) == ("hermes-20261001_090000_ab12cd", 3, "Plan the garden with beans")
+    assert shape.decode_bytes<Session>(bytes)? == n // its file reads back as itself
+    assert n.file() == bytes // and the same conversation makes the same bytes
+}
+
+/// Goal: an index entry names its conversation's agent (what a reader
+/// offers to continue it with, by name), and an entry from before it
+/// did still reads. Valid: with an agent, without one; an older index's
+/// entry with none.
+test "an entry names its conversations agent" {
+    let s = chat("20261001_090000_ab12cd", [said("user", "2026-10-01T09:00:00Z", "hello")])
+    s.agent = .Some("Juniper")
+    let (e, _) = filed(s.clone())
+    assert e.agent == .Some("Juniper")
+    let json = shape.of(e)
+    assert js.at(json, "agent") == shape.of("Juniper")
+    s.agent = .None
+    let (none, _) = filed(s)
+    assert shape.of(none).get_view("agent").is_none() // an entry with none says nothing
+    let older = json
+    js.drop(mut older, "agent")
+    assert shape.read<Entry>(older)?.agent == .None // an older index's entry reads
+}
+
+/// Goal: a cut is said once, whoever cut it. Valid: a text cut here or
+/// by the old Finite's export stays as it is. Invalid: a text that only
+/// looks cut (its head too long) is cut.
+test "a cut text is not cut again" {
+    let ours = clip(std.text.repeat("a", 30), 10)
+    assert ours == "${std.text.repeat("a", 10)}… [20 more characters not kept]"
+    assert clip(ours, 10) == ours
+    let theirs = "${std.text.repeat("b", 10)}… [7 more characters not exported]"
+    assert clip(theirs, 10) == theirs
+    let fake = "${std.text.repeat("c", 11)}… [7 more characters not kept]"
+    assert clip(fake, 10).starts_with(std.text.repeat("c", 10)) && clip(fake, 10).ends_with("more characters not kept]") && clip(fake, 10) != fake
+    assert clip("short", 10) == "short"
+    // a marker after anything but its count is no cut: a long output
+    // ending in one is cut all the same
+    let crafted = "${std.text.repeat("d", 5)}… [7${std.text.repeat("x", 10_000)} more characters not kept]"
+    assert seq.chars(clip(crafted, 10)).len() < 60 // {}
+}
+
+/// Goal: a conversation is keyed by its origin and id, one key each.
+/// Valid: an id that is a file name's is its own key; any other is its
+/// hash's, which no plain id's key can be. Invalid: no id, a control
+/// character, a long one, an origin that is no name.
+test "a conversation is keyed by its origin and id" {
+    assert key("hermes", "20261001_090000_ab12cd")? == "hermes-20261001_090000_ab12cd"
+    let hashed = key("hermes", "a/b c")?
+    assert hashed.starts_with("hermes--") && hashed.len() == "hermes--".len() + 32 // {hashed}
+    assert key("hermes", "a/b c")? != key("hermes", "a/b d")?
+    assert key("hermes", "-lead")?.starts_with("hermes--") // an id that does not start with a letter or digit is hashed
+    assert key("hermes", std.text.repeat("x", 150))?.starts_with("hermes--")
+    for bad in ["", "a\u{0}b", std.text.repeat("x", ID_MAX_BYTES + 1)] {
+        assert ((try key("hermes", bad)) is .Err(.Id(_))) // {bad:?}
+    }
+    for bad in ["", "Hermes", "her mes", "1hermes"] {
+        assert ((try key(bad, "x")) is .Err(.Id(_))) // {bad:?}
+    }
+    let k = key("hermes", "x1")?
+    assert key_of_path(session_path(k)) == .Some(k)
+    assert fragment.proto.valid_repo_path(session_path(hashed))
+    assert key_of_path("sessions/a/b.json") == .None
+    assert index_path(Kind.Cron) == "index/cron.json"
+}
+
+priv fn file_of(name: str, sha: str, size: u64) -> Attachment {
+    Attachment { name: name.clone(), media_type: "image/png", size, sha256: sha.clone(), path: "" }
+}
+
+/// Goal: a file a message held is kept by its hash, at a path its kind
+/// is served as, and counted; one that is no file an archive keeps is
+/// dropped, its message kept. Invalid: no hash, an uppercase one, too
+/// large, no name, a control character.
+test "a messages files are kept by their hash" {
+    let sha = std.text.repeat("a", 64)
+    let photo = Message { role: "user", at: .Some("2026-10-01T09:00:00Z"), attachments: [file_of("plot.PNG", sha, 10), file_of("x", "nope", 10), file_of("big.png", sha, fragment.proto.limits.BLOB_MAX_BYTES + 1), file_of("", sha, 10), file_of("a\u{7}b", sha, 10), file_of("UP", std.text.repeat("A", 64), 10)], ..Message.default() }
+    let (e, bytes) = filed(chat("p", [photo]))
+    let back: Session = shape.decode_bytes(bytes)?
+    let kept = back.messages[0].attachments
+    assert kept.len() == 1 // {kept:?}
+    assert kept[0].path == "media/$sha.png"
+    assert (e.messages, e.media) == (1, 10) // a photo with no words is said, and its bytes counted
+    // past a person's default upload is still a file an archive keeps
+    // (a deployment may take more: its import's to decide)
+    assert file_of("mural.png", sha, fragment.proto.limits.UPLOAD_MAX_BYTES_DEFAULT + 1).valid()
+    assert media_path(sha, "notes") == "media/$sha.bin"
+    assert media_path(sha, "a.tar.gz") == "media/$sha.gz"
+}
+
+/// Goal: one conversation too large for an archive is refused alone.
+test "a conversation past the limit is refused" {
+    let s = chat("big", [said("user", "2026-10-01T09:00:00Z", std.text.repeat("w", SESSION_MAX_BYTES))]).normalized()
+    assert ((try s.filed()) is .Err(.TooLarge(n)) && n > SESSION_MAX_BYTES)
+}
+
+priv fn held(entries: [Entry]) -> (sorted.Map<str, Entry>, sorted.Set<str>) {
+    (sorted.Map.of(seq.map(entries, { e => (e.key.clone(), e.clone()) })), sorted.Set.of(seq.map(entries, { e => e.key.clone() })))
+}
+
+/// Goal: an entry describes only the file last changed in the commit it
+/// names. Valid: the same commit. Invalid: another, the file gone, an
+/// entry naming none (an import whose commit's answer was lost), even
+/// for a file gone.
+test "an entry describes only the file of its commit" {
+    let (e, _) = filed(chat("a", [said("user", "2026-10-01T09:00:00Z", "a")]))
+    let (c1, c2) = (std.text.repeat("1", 40), std.text.repeat("2", 40))
+    assert !e.describes(.Some(c1.clone())) && !e.describes(.None) // naming none, it describes no file, nor a file gone
+    e.commit = .Some(c1.clone())
+    assert e.describes(.Some(c1))
+    assert !e.describes(.Some(c2)) && !e.describes(.None)
+}
+
+/// Goal: an import adds each conversation once, however often it runs
+/// (replay), and only ever replaces one with a newer copy of it. Method:
+/// an archive holding one; an import of it again (nothing), of an older
+/// copy (nothing), of a newer copy (updated), and of a new one (added);
+/// then copies as late as the one held: another of the same read
+/// (nothing, whatever it holds), and a better read (updated).
+test "an import adds nothing twice and keeps the newest" {
+    let one: Vec<Message> = [said("user", "2026-10-01T09:00:00Z", "hello")]
+    let (a, _) = filed(chat("a", one.clone()))
+    let (indexed, stored) = held([a])
+    let again = merge<Vec<u8>>(indexed, stored, [], [filed(chat("a", one.clone()))])?
+    assert (again.writes.len(), again.unchanged) == (0, 1) // the same again writes nothing
+
+    let two = one.clone()
+    two.push(said("assistant", "2026-10-02T09:00:00Z", "hi"))
+    let (newer, _) = filed(chat("a", two.clone()))
+    let (indexed2, stored2) = held([newer])
+    let older = merge<Vec<u8>>(indexed2, stored2, [], [filed(chat("a", one))])?
+    assert (older.writes.len(), older.unchanged) == (0, 1) // an older copy never replaces a newer one
+
+    let m = merge<Vec<u8>>(indexed, stored, [], [filed(chat("a", two)), filed(chat("b", [said("user", "2026-10-03T09:00:00Z", "new")]))])?
+    assert (m.added, m.updated, m.unchanged) == (1, 1, 0)
+    assert m.writes.keys() == ["hermes-a", "hermes-b"]
+    let index = Index.of(Kind.Chat, m.entries)
+    assert index.sessions.map({ e => e.key.clone() }) == ["hermes-b", "hermes-a"] // newest first
+    assert Index.of(Kind.Cron, m.entries).sessions.is_empty()
+
+    // as late: the export's copy that kept a duplicate never replaces a
+    // copy as late, and a better read of it (or a fixed one) does
+    let (late, _) = filed(chat("c", [said("user", "2026-10-03T09:00:00Z", "x")]))
+    let (indexed3, stored3) = held([late])
+    let dup = filed(chat("c", [said("user", "2026-10-03T09:00:00Z", "x"), said("user", "2026-10-03T09:00:00Z", "x")]))
+    assert (try merge<Vec<u8>>(indexed3, stored3, [], [dup])).map({ move m => m.unchanged }) == .Ok(1)
+    let better = filed(Session { reader: 20, ..chat("c", [said("user", "2026-10-03T09:00:00Z", "x!")]) })
+    assert (try merge<Vec<u8>>(indexed3, stored3, [], [better])).map({ move m => m.updated }) == .Ok(1)
+}
+
+/// Goal: after a crash (restart), the next import puts the indexes
+/// right. Method: an archive whose `sessions/` holds a file its index
+/// lacks (an import stopped before its last commit) and whose index
+/// names a file gone; an import of nothing new fixes both.
+test "an import repairs an index a crash left" {
+    let (a, _) = filed(chat("a", [said("user", "2026-10-01T09:00:00Z", "a")]))
+    let (gone, _) = filed(chat("gone", [said("user", "2026-10-01T09:00:00Z", "g")]))
+    let (orphan, _) = filed(Session { kind: Kind.Cron, ..chat("orphan", [said("user", "2026-10-02T09:00:00Z", "o")]) })
+    let (indexed, _) = held([a.clone(), gone])
+    let stored = sorted.Set.of([a.key.clone(), orphan.key.clone()].to_vec())
+    let m = merge<Vec<u8>>(indexed, stored, [orphan.clone()], [])?
+    assert m.writes.is_empty()
+    assert m.entries.keys() == [a.key.clone(), orphan.key.clone()]
+
+    // a file whose index entry names another copy (an update whose index
+    // commit never landed) is listed by its own entry
+    let (newer_a, _) = filed(chat("a", [said("user", "2026-10-05T09:00:00Z", "a, later")]))
+    let m = merge<Vec<u8>>(indexed, stored, [orphan, newer_a.clone()], [])?
+    assert m.entries.get_view(a.key) == .Some(newer_a)
+}
+
+/// Goal (FIN-296): a kind is any kind's name, kept as it was named, so
+/// an older reader reads a newer reader's kind; a name no kind may have
+/// (it names a file) is refused. Method: the known kinds, a newer one,
+/// and names no kind has, through serde and the index paths.
+test "a kind is any kinds name kept as named" {
+    for k in Kind.KNOWN {
+        let json = shape.text(k)
+        assert json == "\"${k.as_str()}\""
+        assert shape.decode<Kind>(json)? == k
+        assert k.is_known() && Kind.known(k.as_str()) == .Some(k.clone())
+    }
+    let newer: Kind = shape.decode("\"heartbeat\"")?
+    assert newer == Kind.Other("heartbeat")
+    assert !newer.is_known() && Kind.known("heartbeat").is_none() // a reader makes the kinds it knows alone
+    assert shape.text(newer) == "\"heartbeat\"" // written back as it was named
+    assert index_path(newer) == "index/heartbeat.json"
+    assert kind_of_index_path("index/heartbeat.json") == .Some(newer)
+    assert Kind.parse("chat") == .Some(Kind.Chat) // a known name is the known kind, never another
+    let long = std.text.repeat("a", KIND_MAX_BYTES + 1)
+    for bad in ["", "Heartbeat", "heart beat", "../x", "x/y", "1st", "-x", "é", long] {
+        assert Kind.parse(bad) == .None // {bad:?}
+        assert (try shape.decode<Kind>(shape.text(bad))).is_err() // {bad:?}
+    }
+    assert Kind.parse(std.text.repeat("a", KIND_MAX_BYTES)).is_some()
+    for path in ["index/a/b.json", "index/.json", "sessions/hermes-a.json", "index/Chat.json"] {
+        assert kind_of_index_path(path) == .None // {path}
+    }
+}
+
+priv fn one_import() -> Vec<(Entry, Vec<u8>)> {
+    [filed(chat("a", [said("user", "2026-10-02T09:00:00Z", "hello")]))]
+}
+
+/// Goal (FIN-296): an archive holding a conversation of a kind this
+/// reader does not know takes an import as before, keeping that
+/// conversation and leaving its index as it is; one its index lacks (a
+/// newer import stopped before its indexes) is listed in its own
+/// kind's index, as the newer reader lists it; the same import again
+/// writes nothing. Method: merge, over a `heartbeat` conversation.
+test "an archive with a newer kind takes an import and keeps it" {
+    let hb = Kind.Other("heartbeat")
+    let (beat, _) = filed(Session { kind: hb.clone(), ..chat("beat", [said("user", "2026-10-01T09:00:00Z", "ping")]) })
+    let (indexed, stored) = held([beat.clone()])
+    let m = merge<Vec<u8>>(indexed, stored, [], one_import())?
+    assert m.added == 1
+    assert m.entries.get_view(beat.key) == .Some(beat) // kept as the newer reader filed it
+    assert Index.of(hb.clone(), m.entries).sessions == [beat.clone()]
+
+    let (again_indexed, again_stored) = held(m.entries.values())
+    let replay = merge<Vec<u8>>(again_indexed, again_stored, [], one_import())?
+    assert (replay.writes.len(), replay.unchanged) == (0, 1) // the same again writes nothing
+
+    let stored = sorted.Set.of([beat.key.clone()].to_vec())
+    let repaired = merge<Vec<u8>>(sorted.Map.new<str, Entry>(), stored, [beat.clone()], [])?
+    assert repaired.entries.get_view(beat.key) == .Some(beat)
+}
+
+/// Goal: an archive past its limits (its conversations, or their
+/// bytes) is refused before anything is written, and one already full
+/// still takes newer copies of what it holds.
+test "an import past the limits is refused whole" {
+    let (basis, _) = filed(chat("x", [said("user", "2026-10-01T09:00:00Z", "x")]))
+    let indexed: sorted.Map<str, Entry> = sorted.Map.of(seq.range(0, SESSIONS_MAX).map({ i => ("hermes-$i", Entry { key: "hermes-$i", ..basis.clone() }) }))
+    let stored: sorted.Set<str> = sorted.Set.of(indexed.keys())
+    let more = try merge<Vec<u8>>(indexed, stored, [], [filed(chat("new", [said("user", "2026-10-01T09:00:00Z", "n")]))])
+    assert more.err() == .Some(TooMuch.Conversations(SESSIONS_MAX + 1))
+    let newer = filed(chat("0", [said("user", "2026-10-05T09:00:00Z", "n")]))
+    assert (try merge<Vec<u8>>(indexed, stored, [], [newer])).map({ move m => m.updated }) == .Ok(1)
+
+    let heavy = Entry { bytes: ARCHIVE_MAX_BYTES / 2, ..basis.clone() }
+    let (indexed, stored) = held([heavy])
+    let (light, bytes) = filed(chat("light", [said("user", "2026-10-01T09:00:00Z", "l")]))
+    let past = try merge<Vec<u8>>(indexed, stored, [], [(Entry { bytes: ARCHIVE_MAX_BYTES / 2 + 1, ..light }, bytes)])
+    assert past.err() == .Some(TooMuch.Bytes(ARCHIVE_MAX_BYTES + 1))
+    assert (try within(SESSIONS_MAX, ARCHIVE_MAX_BYTES)).is_ok()
+}
+
+/// Goal: times read as the export wrote them and Hermes kept them, and
+/// written one way. Invalid: no time a calendar holds.
+test "times are written one way" {
+    assert iso(1_790_000_000.25) == .Some("2026-09-21T14:13:20.250Z")
+    assert normal_iso("2026-09-21T14:13:20.25Z") == iso(1_790_000_000.25)
+    assert normal_iso("2026-09-21T16:13:20.250000+02:00") == iso(1_790_000_000.25)
+    assert normal_iso("2026-09-21T14:13:20Z") == .Some("2026-09-21T14:13:20.000Z")
+    assert normal_iso("1970-01-01T00:00:00Z") == .Some("1970-01-01T00:00:00.000Z")
+    assert normal_iso("2000-02-29T12:00:00Z") == iso(951_825_600.0)
+    for bad in ["", "yesterday", "2026-13-01T00:00:00Z", "2026-10-01T00:00:00", "2026-10-01T00:00:00.Z", "2026-10-01T00:00:00+0200"] {
+        assert normal_iso(bad) == .None // {bad:?}
+    }
+    assert iso(f64.NAN) == .None
+    assert iso(-1.0) == .None
+}

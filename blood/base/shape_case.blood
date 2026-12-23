@@ -1,0 +1,50 @@
+/// serde's `rename_all`, of names written in Blood: a member's is
+/// `snake_case`, a variant's `PascalCase` (serde_derive's `case.rs`).
+namespace shape
+
+/// `name` in `form`; none where there is no such form.
+fn cased(name: str, form: str) -> Option<str> {
+    if form == "" { return .Some(name.clone()) }
+    let words = words_of(name)
+    let (join, how) = match form {
+        "snake_case" => ("_", 0u64),
+        "kebab-case" => ("-", 0u64),
+        "SCREAMING_SNAKE_CASE" => ("_", 1u64),
+        "lowercase" => ("", 0u64),
+        "UPPERCASE" => ("", 1u64),
+        "camelCase" => ("", 2u64),
+        "PascalCase" => ("", 3u64),
+        _ => return .None,
+    }
+    // these two leave a member's `_` where it is
+    let join = if (form == "lowercase" || form == "UPPERCASE") && name.contains("_") { "_" } else { join }
+    let out = ""
+    for i in 0..words.len() {
+        if i > 0 { out.push(join) }
+        let letters = base.bytes(words[i])
+        for j in 0..letters.len() {
+            let upper = how == 1 || j == 0 && (how == 3 || how == 2 && i > 0)
+            out.push(letter(if upper { std.text.ascii_upper(letters[j]) } else { letters[j] }))
+        }
+    }
+    .Some(out)
+}
+
+/// A name's words in small letters: `_` parts them, and each capital starts
+/// one.
+fn words_of(name: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = ""
+    for c in base.bytes(name) {
+        let capital = c >= 'A' && c <= 'Z'
+        if (c == '_' || capital) && word != "" {
+            words.push(word.clone())
+            word = ""
+        }
+        if c != '_' { word.push(letter(if capital { c + 32 } else { c })) }
+    }
+    if word != "" { words.push(word) }
+    words
+}
+
+fn letter(c: u8) -> str { std.text.from_utf8_slice([c]) catch { _ => "?" } }

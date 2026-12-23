@@ -1,0 +1,277 @@
+namespace fragment.hermes_boot
+
+/// What the previous start left behind, ended before the gateway takes a
+/// turn. A container start is a fresh process tree, and the bridge has
+/// already ended every turn a restart cut short (docs/chat-records.md), so:
+///
+/// - Hermes' clean-exit receipt (`.clean_shutdown`) is written: `/data` is
+///   saved before the guest is signalled, so a restored one always reads
+///   as an unclean exit, and Hermes would resume its in-flight turns under
+///   their old message ids, folding the person's next message into them.
+///   With the receipt it discards their markers instead.
+/// - The cross-process leases Hermes keeps in its databases (a session's
+///   turn, a compression) are cleared: their holder's PID names a live
+///   process of this start (PIDs repeat in a fresh namespace: the gateway
+///   is PID 7 each time), so Hermes would wait out its five-minute TTL.
+/// - Each turn a restart cut is settled in its session as Hermes' own
+///   `/discard` settles it, with its failed-turn boundary
+///   (`hermes::SETTLE_CUT_TURNS`, docs/computers.md, Durability, P5): left
+///   alone, Hermes would pause the chat until its sender sent `/discard`,
+///   or, before its admissions, join the next message to the cut request.
+///
+/// As the `hermes` user, so the files keep their owner.
+pub fn end_previous_life(agents: [fragment.bridge.runtime.Agent], home: str) needs { bridge.All } {
+    let receipt = paths.join(home, ".clean_shutdown")
+    if (try files.write_text(receipt, "")) is .Err(e) {
+        fragment.bridge.log.event("boot.receipt_failed", js.obj([("error", js.text("$e"))]))
+    }
+    chown(receipt, hermes_ids())
+    let dbs: Vec<str> = [paths.join(home, "state.db")]
+    for a in agents {
+        dbs.push(paths.join(fragment.bridge.runtime.relay.wire.profile_dir(home, a.fragment), "state.db"))
+    }
+    dbs = seq.keep(dbs, { p => files.exists(p) })
+    if dbs.is_empty() {
+        return
+    }
+    let t = os.Instant.now()
+    let out = try proc.Command.new("/command/s6-setuidgid").args(["hermes", "/opt/hermes/.venv/bin/python", "-c", CLEAR_LEASES]).args(dbs).output()
+    match out {
+        .Ok(o) => if o.status.success() {
+            fragment.bridge.log.event("boot.leases_cleared", js.obj([("dbs", js.of(dbs.len())), ("ms", js.of(t.elapsed_ms()))]))
+        } else {
+            fragment.bridge.log.event("boot.leases_failed", js.obj([("status", js.of(o.status.code())), ("error", js.of(fragment.hermes_boot.bots.first_chars(std.text.from_utf8_lossy(o.stderr), 300)))]))
+        },
+        .Err(e) => fragment.bridge.log.event("boot.leases_failed", js.obj([("error", js.text("$e"))])),
+    }
+    // after the leases: a write Hermes guards with them
+    let t = os.Instant.now()
+    let out = try proc.Command.new("/command/s6-setuidgid").args(["hermes", "/opt/hermes/.venv/bin/python", "-c", fragment.hermes_boot.hermes.SETTLE_CUT_TURNS]).args(dbs).env("HOME", home).env("HERMES_HOME", home).current_dir("/").output()
+    let ms = t.elapsed_ms()
+    match out {
+        .Ok(o) => if o.status.success() {
+            match (try fragment.hermes_boot.hermes.cut_turns_settled(std.text.from_utf8_lossy(o.stdout))) {
+                .Ok((lost, dropped, closed)) => fragment.bridge.log.event("boot.cut_turns_settled", js.obj([("dbs", js.of(dbs.len())), ("lost", js.of(lost)), ("dropped", js.of(dropped)), ("closed", js.of(closed)), ("ms", js.of(ms))])),
+                .Err(why) => fragment.bridge.log.event("boot.cut_turns_failed", js.obj([("error", js.of(why.says)), ("ms", js.of(ms))])),
+            }
+        } else {
+            // a chat would stay paused behind its cut turn: said loudly
+            fragment.bridge.log.event("boot.cut_turns_failed", js.obj([("status", js.of(o.status.code())), ("error", js.of(last_lines(o.stderr))), ("ms", js.of(ms))]))
+        },
+        .Err(e) => fragment.bridge.log.event("boot.cut_turns_failed", js.obj([("error", js.text("$e")), ("ms", js.of(ms))])),
+    }
+}
+
+priv const CLEAR_LEASES: str = r#"import sqlite3, sys
+for p in sys.argv[1:]:
+    c = sqlite3.connect(p, timeout=5)
+    names = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    for t in ('session_turn_leases', 'compression_locks'):
+        if t in names:
+            c.execute('DELETE FROM ' + t)
+    c.commit()
+    c.close()
+"#
+
+/// The last four lines a child said, the last one first, its first 600
+/// characters.
+priv fn last_lines(stderr: [u8]) -> str {
+    let lines: Vec<str> = std.text.from_utf8_lossy(stderr).lines()
+    fragment.hermes_boot.bots.first_chars(std.text.join(seq.first_of(seq.reversed(lines), 4), " | "), 600)
+}
+
+/// When what the sessions' system prompts are built from (the relay hint
+/// and the skill files Hermes indexes: `hermes::prompt_inputs`) is not what
+/// this home last stamped (`hermes::PROMPT_STAMP`), every session in its
+/// databases (the gateway's, each profile's) is asked to rebuild its stored
+/// prompt on its next turn (`hermes::REFRESH_PROMPTS`), then the inputs are
+/// stamped. `why` says which moment asks: the boot, its skills settled,
+/// before the gateway takes a turn, or an install of the managed skills
+/// while it runs (`spawn_skills`). A failure is said and leaves the stamp,
+/// so the next one asks again; the chats keep the prompts they had; so does
+/// a hold that may have copied the databases before the request
+/// (`overlapped`, asked before the stamp is written).
+pub fn refresh_stored_prompts(home: str, why: str, overlapped: || -> bool) needs { bridge.All } {
+    let stamp = paths.join(home, fragment.hermes_boot.hermes.PROMPT_STAMP)
+    let (indexed, cut) = fragment.hermes_boot.skills.indexed([fragment.hermes_boot.skills.managed_dir(), fragment.hermes_boot.skills.PLATFORM_VIEW])
+    if cut {
+        fragment.bridge.log.event("prompts.inputs_cut", js.obj([("why", js.of(why)), ("skill_files", js.of(indexed.len())), ("per_dir_max", js.of(fragment.hermes_boot.skills.FILES_MAX))]))
+    }
+    let inputs = fragment.hermes_boot.hermes.prompt_inputs(fragment.hermes_boot.hermes.relay_hint(), indexed)
+    if !fragment.hermes_boot.hermes.inputs_changed(read_stamp(stamp), inputs) {
+        return
+    }
+    let dbs: Vec<str> = [paths.join(home, "state.db")]
+    let found: Vec<str> = (files.read_dir(paths.join(home, "profiles")) ?? []).map({ e => paths.join(e.path, "state.db") })
+    found.sort_by({ a, b => paths.order(a, b) })
+    dbs.append_cloned(found)
+    dbs = seq.keep(dbs, { p => files.is_file(p) })
+    if !dbs.is_empty() {
+        let t = os.Instant.now()
+        let out = try proc.Command.new("/command/s6-setuidgid").args(["hermes", "/opt/hermes/.venv/bin/python", "-c", fragment.hermes_boot.hermes.REFRESH_PROMPTS]).args(dbs).env("HOME", home).env("HERMES_HOME", home).current_dir("/").output()
+        let ms = t.elapsed_ms()
+        match out {
+            .Ok(o) => if o.status.success() {
+                match (try fragment.hermes_boot.hermes.prompts_refreshed(std.text.from_utf8_lossy(o.stdout))) {
+                    .Ok(asked) => fragment.bridge.log.event("prompts.refreshed", js.obj([("why", js.of(why)), ("dbs", js.of(asked)), ("skill_files", js.of(indexed.len())), ("ms", js.of(ms))])),
+                    .Err(error) => {
+                        fragment.bridge.log.event("prompts.refresh_failed", js.obj([("why", js.of(why)), ("error", js.of(error.says)), ("ms", js.of(ms))]))
+                        return
+                    }
+                }
+            } else {
+                fragment.bridge.log.event("prompts.refresh_failed", js.obj([("why", js.of(why)), ("status", js.of(o.status.code())), ("error", js.of(last_lines(o.stderr))), ("ms", js.of(ms))]))
+                return
+            },
+            .Err(e) => {
+                fragment.bridge.log.event("prompts.refresh_failed", js.obj([("why", js.of(why)), ("error", js.text("$e")), ("ms", js.of(ms))]))
+                return
+            }
+        }
+    }
+    if overlapped() {
+        fragment.bridge.log.event("prompts.stamp_deferred", js.obj([("why", js.of(why)), ("because", js.text("held"))]))
+        return
+    }
+    match (try write_stamp(stamp, inputs)) {
+        .Ok(_) => fragment.bridge.log.event("prompts.stamped", js.obj([("why", js.of(why))])),
+        .Err(e) => fragment.bridge.log.event("prompts.stamp_failed", js.obj([("why", js.of(why)), ("error", js.text("$e"))])),
+    }
+}
+
+/// The stamp (`hermes::PROMPT_STAMP`) as the last refresh left it: a
+/// regular file's first bytes alone, never a link, a fifo or a directory
+/// followed or waited on (its home is the hermes user's to write), which
+/// read as no stamp: opened without following a link or waiting on a fifo,
+/// then known a regular file by what was opened, never by its name.
+pub fn read_stamp(stamp: str) -> Option<str> needs { bridge.All } {
+    stamp_text(stamp) ?? .None
+}
+
+priv fn stamp_text(stamp: str) -> Option<str> needs { bridge.All } fails { os.Error } {
+    let f = files.Open { read: true, flags: std.os.o_nofollow() | std.os.O_NONBLOCK, ..files.how() }.open(stamp)?
+    defer f.close()
+    if !f.metadata()?.is_file() {
+        return .None
+    }
+    .Some(files.text(f.read_most(256)?)?)
+}
+
+/// The stamp written whole and never through a link: a fresh file beside
+/// it (made new: whatever stood at its name, removed first, is not
+/// followed), then renamed over it, which replaces a link rather than
+/// writing where it points. The hermes user's, as its home is.
+pub fn write_stamp(stamp: str, inputs: str) needs { bridge.All } fails { os.Error } {
+    let fresh = paths.with_extension(stamp, "new")
+    if (try files.remove_file(fresh)) is .Err(e) && !(e.kind is .NotFound) {
+        fail e
+    }
+    write_new(fresh, inputs)?
+    chown(fresh, hermes_ids())
+    files.rename(fresh, stamp)?
+}
+
+priv fn write_new(path: str, text: str) needs { bridge.All } fails { os.Error } {
+    let f = files.Open { write: true, create_new: true, ..files.how() }.open(path)?
+    defer f.close()
+    f.write_all(std.bytes.of_str(text))?
+}
+
+/// The computer's Python environment (`python.rs`), made or mended off the
+/// boot's path, which never waits for it (a first start's takes about a
+/// tenth of a second). Offline: uv makes it on the image's Python, and its
+/// pip comes from the wheel that Python bundles (ensurepip's); every start
+/// names the image's own packages in it (`python::IMAGE_PACKAGES`). As the
+/// hermes user, so what its agents install is theirs to change.
+pub fn python_env(ids: Option<(u32, u32)>) needs { bridge.All } {
+    let t = os.Instant.now()
+    let dir = fragment.hermes_boot.python.DIR
+    // its Python's version, and where that Python keeps pip's wheel
+    let said = as_hermes(t, "the image's Python", [fragment.hermes_boot.python.PYTHON, "-c", "import ensurepip, os, sys; print('%d.%d' % sys.version_info[:2]); print(os.path.join(os.path.dirname(ensurepip.__file__), '_bundled'))"]) ?? { return }
+    let lines: Vec<str> = said.lines()
+    let made: Option<str> = if lines.is_empty() { .None } else { fragment.hermes_boot.python.minor(lines[0]) }
+    if made.is_none() || lines.len() < 2 {
+        return python_failed(t, "the image's Python", "said ${base.quoted(said)}")
+    }
+    let image = made ?? ""
+    let wheels = lines[1].clone()
+    // on the stable name before it plans (a kept environment's Python is
+    // the one the image links, whatever made it)
+    match (try fragment.hermes_boot.python.rebind(dir, image)) {
+        .Ok(rebound) => if rebound {
+            for p in [paths.join(dir, "bin/python"), paths.join(dir, "pyvenv.cfg")] {
+                chown(p, ids)
+            }
+            fragment.bridge.log.event("python.rebound", js.obj([("to", js.of(fragment.hermes_boot.python.PYTHON))]))
+        },
+        .Err(e) => return python_failed(t, "rebind", "$e"),
+    }
+    let plan = fragment.hermes_boot.python.plan(dir, image)
+    let set_aside: Option<str> = .None
+    if plan is .SetAside(made) {
+        let to = fragment.hermes_boot.python.aside(dir, made) ?? { return python_failed(t, "set aside", "no name left") }
+        if (try files.rename(dir, to)) is .Err(e) {
+            return python_failed(t, "set aside", "$e")
+        }
+        // what it held, for `pip install -r` (its packages were built for another Python)
+        let list = paths.join(to, "requirements.txt")
+        if files.is_dir(to) && (try files.write_text(list, fragment.hermes_boot.python.requirements(to))).is_ok() {
+            chown(list, ids)
+        }
+        set_aside = .Some(to)
+    }
+    if plan is (.Make | .SetAside(_)) {
+        if (try files.create_dir_all(dir)) is .Err(e) {
+            return python_failed(t, "make", "$e")
+        }
+        chown(dir, ids)
+        if as_hermes(t, "make", [fragment.hermes_boot.python.UV, "venv", "--quiet", "--allow-existing", "--python", fragment.hermes_boot.python.PYTHON, fragment.hermes_boot.python.DIR]).is_none() {
+            return
+        }
+    }
+    if !(plan is .Keep) && as_hermes(t, "pip", [fragment.hermes_boot.python.UV, "pip", "install", "--quiet", "--python", "${fragment.hermes_boot.python.DIR}/bin/python", "--offline", "--no-index", "--find-links", wheels, "pip"]).is_none() {
+        return
+    }
+    // the image's own packages, named in it at every start
+    let pth = fragment.hermes_boot.python.image_pth(dir, image)
+    let line = "${fragment.hermes_boot.python.IMAGE_PACKAGES}\n"
+    if (try files.read_to_string(pth)).ok() != .Some(line.clone()) {
+        if (try files.write_text(pth, line)) is .Err(e) {
+            return python_failed(t, "image packages", "$e")
+        }
+        chown(pth, ids)
+    }
+    fragment.bridge.log.event("python.env", js.obj([("plan", js.of(plan_word(plan))), ("python", js.of(image)), ("set_aside", js.of(set_aside)), ("ms", js.of(t.elapsed_ms()))]))
+}
+
+/// What the program said on stdout, run as the hermes user; none, and said
+/// why, when it did not succeed (`what`: which step it is).
+priv fn as_hermes(t: os.Instant, what: str, args: [str]) -> Option<str> needs { bridge.All } {
+    match (try proc.Command.new("/command/s6-setuidgid").arg("hermes").args(args).env("UV_NO_CACHE", "1").env("UV_NO_CONFIG", "1").current_dir("/").output()) {
+        .Ok(o) => {
+            if o.status.success() {
+                return .Some(std.text.from_utf8_lossy(o.stdout))
+            }
+            python_failed(t, what, std.text.from_utf8_lossy(o.stderr))
+        }
+        .Err(e) => python_failed(t, what, "$e"),
+    }
+    .None
+}
+
+priv fn python_failed(t: os.Instant, what: str, why: str) needs { bridge.All } {
+    fragment.bridge.log.event("python.failed", js.obj([("what", js.of(what)), ("error", js.of(fragment.hermes_boot.bots.first_chars(why, 600))), ("ms", js.of(t.elapsed_ms()))]))
+}
+
+/// The plan as Rust's `{:?}` prints it.
+priv fn plan_word(plan: fragment.hermes_boot.python.Plan) -> str {
+    match plan {
+        .Keep => "Keep",
+        .Make => "Make",
+        .AddPip => "AddPip",
+        .SetAside(made) => match made {
+            .Some(v) => "SetAside(Some(${base.quoted(v)}))",
+            .None => "SetAside(None)",
+        },
+    }
+}

@@ -1,0 +1,194 @@
+/// Files as an app's state (slice E): reads at `main` through the app's
+/// capability, writes from mutations and jobs as the cell's own commits,
+/// compare-and-swap, a step's write the cell refuses, file triggers one hop
+/// deeper per write, and one loaded worker per fragment.
+namespace fragment.e2e.lanes.appfiles
+
+priv const FILES_APP: [u8; 3245] = EMBED_FILES_MJS
+priv const FILES_JSON: [u8; 742] = EMBED_FILES_JSON
+
+priv fn appfiles_call(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, op: str, id: str, input: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.op(owner, name, op, id, input.clone())?
+}
+
+priv fn appfiles_chain(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    (((try api.signed(owner, "GET", "/api/f/$name/runs?op=again", .None))
+        .map({ move r => (js.items(js.at(r.body, "runs"))) })).ok() ?? std.Default.default())
+}
+
+// a replay never applies its effects again, even once the keys that
+// made its commit happen once are forgotten (a test hook ages them)
+priv fn appfiles_kept(repo: str, s: fragment.e2e.Suite) -> Option<Vec<u8>> needs { e2e.All } fails { base.Oops } {
+    s.file_at(repo, "main", "notes/kept.md")?
+}
+
+// past the ledger's window (shortened by a test hook) the same id is a
+// new run, with effects of its own; within it, a replay
+priv fn appfiles_window(api: fragment.e2e.api.Api, name: str, ms: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("ledger")), ("ms", js.of(ms))])))?
+}
+
+priv fn appfiles_changes(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> u64 needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/f/$name/channels/changes", .None))
+        .map({ move r => js.array(js.at(r.body, "records")).map_or(0u64, { move a => a.filter({ x => js.at(js.at(x, "body"), "slug") == js.text("window") }).len() }) }).ok() ?? 0)
+}
+
+pub fn appfiles(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("appfiles", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let owner = api.person()?
+    let name = s.named(api, owner, "appfiles")?
+    let c = s.create(api, owner, name)?
+    fragment.e2e.lanes.app.ship(s, c, FILES_APP, FILES_JSON)?
+    let repo = "${(js.at(c, "repo").as_str() ?? "")}"
+    let long = os.secs(40)
+
+    // a mutation writes a file to main, once
+    let before = s.mark_global(repo)?
+    let r = appfiles_call(api, owner, name, "add_note", "n1", js.obj([("slug", js.text("hello")), ("text", js.text("# Hello\n"))]))?
+    s.ok("a mutation's file write answers once it is committed", r.status == 200 && js.at(js.at(r.body, "result"), "path") == js.text("notes/hello.md"), r)
+    s.ok("the file is on main", s.file_at(repo, "main", "notes/hello.md")? == .Some(b"# Hello\n"), "")
+    let r = appfiles_call(api, owner, name, "add_note", "n1", js.obj([("slug", js.text("hello")), ("text", js.text("# Hello\n"))]))?
+    s.ok("a replay commits nothing again", js.at(r.body, "replayed") == js.yes(true) && s.commits_since(repo, before)? == 1, r)
+    let r = appfiles_call(api, owner, name, "read", "q1", js.obj([("path", js.text("notes/hello.md"))]))?
+    s.ok("a query reads it at once (the pin followed the commit)", js.at(js.at(r.body, "result"), "text") == js.text("# Hello\n"), r)
+    let r = appfiles_call(api, owner, name, "read", "q2", js.obj([("path", js.text("notes/none.md"))]))?
+    s.ok("reading an absent file is null", r.status == 200 && js.at(js.at(r.body, "result"), "text").is_null(), r)
+    let r = appfiles_call(api, owner, name, "pair", "p1", js.obj([("a", js.text("A"))]))?
+    let pair = s.commits_since(repo, before)?
+    s.ok("two files in one mutation are one commit", r.status == 200 && pair == 2, "$pair commits")
+    let r = appfiles_call(api, owner, name, "bytes", "q3", js.obj([("path", js.text("pair/b.bin"))]))?
+    s.ok("binary files round-trip", js.at(js.at(r.body, "result"), "bytes") == js.list([js.of(0i64), js.of(159i64), js.of(146i64), js.of(150i64)]), r)
+    let r = appfiles_call(api, owner, name, "list", "q4", js.obj([("prefix", js.text("pair/"))]))?
+    s.ok("list reads a prefix of main's tree", js.at(r.body, "result") == js.list([js.obj([("path", js.text("pair/a.txt")), ("size", js.of(1i64))]), js.obj([("path", js.text("pair/b.bin")), ("size", js.of(4i64))])]), r)
+    let r = appfiles_call(api, owner, name, "stat", "q5", js.obj([("path", js.text("pair/a.txt"))]))?
+    s.ok("stat names the file's blob", js.at(js.at(r.body, "result"), "size") == js.of(1i64) && (js.at(js.at(r.body, "result"), "sha").as_str() is .Some(x) && x.len() == 40), r)
+    let r = appfiles_call(api, owner, name, "bad_path", "b1", js.obj([]))?
+    s.ok("a path that climbs out is refused in the mutation", r.status == 422 && r.message().contains("not a file path"), r)
+    let r = appfiles_call(api, owner, name, "drop_note", "d1", js.obj([("slug", js.text("hello"))]))?
+    s.ok("a mutation removes a file", r.status == 200 && s.file_at(repo, "main", "notes/hello.md")?.is_none(), r)
+    s.commit(c, [("edge.bin", .Some(seq.repeat(7u8, fragment.proto.limits.FILE_READ_MAX_BYTES))), ("big.bin", .Some(seq.repeat(7u8, fragment.proto.limits.FILE_READ_MAX_BYTES + 1)))])?
+    let r = appfiles_call(api, owner, name, "measure", "q6", js.obj([("path", js.text("edge.bin"))]))?
+    s.ok("a file of exactly the read limit is read into the app", js.at(js.at(r.body, "result"), "length") == js.of(fragment.proto.limits.FILE_READ_MAX_BYTES), r)
+    // the refusal names the file's own size
+    let r = appfiles_call(api, owner, name, "measure", "q7", js.obj([("path", js.text("big.bin"))]))?
+    s.ok("and a byte over it is not", r.code() == .Some(fragment.proto.ErrorCode.AppFailed) && r.message().contains("${(fragment.proto.limits.FILE_READ_MAX_BYTES + 1)}"), r)
+
+    // jobs: reads and writes as steps, compare-and-swapped
+    let r = appfiles_call(api, owner, name, "append", "a1", js.obj([("line", js.text("one"))]))?
+    let one = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], long)
+    let r = appfiles_call(api, owner, name, "append", "a2", js.obj([("line", js.text("two"))]))?
+    let two = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], long)
+    s.ok(
+        "a job reads, then writes what it read with a compare-and-swap",
+        js.at(js.at(one, "output"), "lines") == js.of(1i64) && js.at(js.at(two, "output"), "lines") == js.of(2i64) && s.file_at(repo, "main", "log.txt")? == .Some(b"one\ntwo\n"),
+        "${std.json.encode(one)} ${std.json.encode(two)}",
+    )
+    let r = appfiles_call(api, owner, name, "stale", "s1", js.obj([("expect", js.text("0000000000000000000000000000000000000000"))]))?
+    let stale = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], long)
+    s.ok(
+        "a write that names a stale blob fails its step with a conflict",
+        js.at(js.at(stale, "output"), "name") == js.text("StepError") && (js.at(js.at(stale, "output"), "conflict").as_str() is .Some(m) && m.contains("conflict: log.txt")),
+        stale,
+    )
+    let r = appfiles_call(api, owner, name, "stale", "s2", js.obj([("expect", .Null)]))?
+    let exists = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], long)
+    s.ok("a create-only write (expect null) of an existing file conflicts", (js.at(js.at(exists, "output"), "conflict").as_str() is .Some(m) && m.contains("expected absent")), exists)
+    s.ok("the conflicts wrote nothing", s.file_at(repo, "main", "log.txt")? == .Some(b"one\ntwo\n"), "")
+
+    // a step's file write refused by the cell (a pointer, past an in-app
+    // check the author's code broke) fails the step for good: the job
+    // catches it, nothing reaches main, and the app goes on
+    let r = appfiles_call(api, owner, name, "sneaky", "x1", js.obj([]))?
+    let sneaky = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], long)
+    let r = appfiles_call(api, owner, name, "read", "q8", js.obj([("path", js.text("notes/none.md"))]))?
+    s.ok(
+        "a job step's write the cell refuses fails the step for good, and nothing reaches main",
+        js.at(sneaky, "status") == js.text("succeeded")
+            && js.at(js.at(sneaky, "output"), "name") == js.text("StepError")
+            && (js.at(js.at(sneaky, "output"), "refused").as_str() is .Some(m) && m.contains("blob pointers"))
+            && s.file_at(repo, "main", "sneaky.bin")?.is_none()
+            && r.status == 200,
+        sneaky,
+    )
+
+    // a file trigger's run is one hop deeper than the write that started
+    // it, so file triggers count toward the hop budget (the triggers
+    // section's channel loop runs the budget out): a commit from outside
+    // starts a run at depth 0, whose write starts the next at 1
+    s.commit(c, [("loop/0.txt", .Some(b"0"))])?
+    let done = s.eventually(long, { =>
+        let c = appfiles_chain(api, owner, name)
+        c.len() == 2 && c.all({ r => js.at(r, "status") == js.text("succeeded") })
+    })
+    // newest first: the child, then the run whose write started it
+    let last = appfiles_chain(api, owner, name)
+    let (child, parent) = if last.len() == 2 { (last[0].clone(), last[1].clone()) } else { (std.json.Value.Null, std.json.Value.Null) }
+    let input = js.at(api.signed(owner, "GET", "/api/f/$name/runs/${std.json.encode(js.at(child, "id"))}", .None)?.body, "input").clone()
+    s.ok(
+        "a job's file write starts the trigger's next run one hop deeper",
+        done && js.at(parent, "depth") == js.of(0i64) && js.at(child, "depth") == js.of(1i64) && js.at(child, "via") == js.text("files") && js.at(input, "paths") == js.list([js.text("loop/1.txt")]),
+        js.obj([("chain", js.of(appfiles_chain(api, owner, name))), ("child input", js.of(input))]),
+    )
+
+    // one loaded worker per fragment: the same code reads its own files
+    let other = s.named(api, owner, "appfiles2")?
+    let c2 = s.create(api, owner, other)?
+    fragment.e2e.lanes.app.ship(s, c2, FILES_APP, FILES_JSON)?
+    s.commit(c, [("whoami.txt", .Some(b"first"))])?
+    s.commit(c2, [("whoami.txt", .Some(b"second"))])?
+    let a = api.op(owner, name, "whoami", "w1", js.obj([]))?
+    let b = api.op(owner, other, "whoami", "w1", js.obj([]))?
+    s.ok("two fragments running the same code each read their own files", js.at(js.at(a.body, "result"), "text") == js.text("first") && js.at(js.at(b.body, "result"), "text") == js.text("second"), "$a $b")
+
+    let r = appfiles_call(api, owner, name, "add_note", "k1", js.obj([("slug", js.text("kept")), ("text", js.text("old\n"))]))?
+    let r2 = appfiles_call(api, owner, name, "add_note", "k2", js.obj([("slug", js.text("kept")), ("text", js.text("new\n"))]))?
+    s.ok("(two writes to one note)", r.status == 200 && r2.status == 200 && appfiles_kept(repo, s)? == .Some(b"new\n"), "$r $r2")
+    let week = 7i64 * 24 * 3600 * 1000
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("age")), ("ms", js.of(week + 3_600_000))])))?
+    s.ok("(a test hook ages the write keys past their week)", r.status == 200, r)
+    let packs = s.mark_global(repo)?
+    let r = appfiles_call(api, owner, name, "add_note", "k1", js.obj([("slug", js.text("kept")), ("text", js.text("old\n"))]))?
+    s.ok(
+        "a replay after its write keys are gone commits nothing: no stale overwrite",
+        js.at(r.body, "replayed") == js.yes(true) && appfiles_kept(repo, s)? == .Some(b"new\n") && s.commits_since(repo, packs)? == 0,
+        r,
+    )
+
+    let r = appfiles_window(api, name, js.of(1500i64))?
+    s.ok("(a test hook shortens the ledger's window)", r.status == 200 && js.at(r.body, "ledgerMs") == js.of(1500i64), r)
+    let r = appfiles_call(api, owner, name, "add_note", "w1", js.obj([("slug", js.text("window")), ("text", js.text("first\n"))]))?
+    s.ok("(a note inside the window)", r.status == 200 && appfiles_changes(api, owner, name) == 1, r)
+    e2e.sleep(os.ms(2000))
+    let r = appfiles_call(api, owner, name, "add_note", "w1", js.obj([("slug", js.text("window")), ("text", js.text("second\n"))]))?
+    s.ok(
+        "past the window the same id runs again, as a new run whose effects apply",
+        r.status == 200 && js.at(r.body, "replayed") == js.yes(false) && appfiles_changes(api, owner, name) == 2 && s.file_at(repo, "main", "notes/window.md")? == .Some(b"second\n"),
+        r,
+    )
+    let r = appfiles_call(api, owner, name, "add_note", "w1", js.obj([("slug", js.text("window")), ("text", js.text("second\n"))]))?
+    s.ok("inside it the same call is a replay again", js.at(r.body, "replayed") == js.yes(true) && appfiles_changes(api, owner, name) == 2, r)
+    let r = appfiles_window(api, name, std.json.Value.Null)?
+    s.ok("(the window is a week again)", r.status == 200 && js.at(r.body, "ledgerMs") == js.of(week), r)
+
+    // the platform's own failure says a sentence and a reference, never
+    // its words: to the app's code through `Files` (which may pass it on to
+    // a visitor as `app_failed`), and past the edge however long it is
+    // (fragment_core::public_error::said)
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(other)), ("op", js.text("forget-repo"))])))?
+    s.ok("(a test hook loses a fragment's repository from its facts)", r.status == 200, r)
+    let r = api.op(owner, other, "stat", "s1", js.obj([("path", js.text("whoami.txt"))]))?
+    s.ok(
+        "a files read the platform fails reaches the app's code as a sentence and a reference, not its storage's words",
+        r.code() == .Some(fragment.proto.ErrorCode.AppFailed) && r.message().contains("(reference ") && !r.message().contains("has no repo"),
+        r,
+    )
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("host-failed")), ("bytes", js.of(70_000i64))])))?
+    s.ok(
+        "the platform's own failure over 64 KiB says a sentence and a reference, none of its diagnostic",
+        r.status == 500 && r.code() == .Some(fragment.proto.ErrorCode.HostFailed) && r.message().contains("(reference ") && !r.text.contains("D1_ERROR") && r.text.len() < 1024,
+        "${r.text.len()} bytes: ${base.first_chars(r.text, 300)}",
+    )
+
+}

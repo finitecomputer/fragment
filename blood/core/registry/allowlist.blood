@@ -1,0 +1,80 @@
+/// Optional deployment sign-in email allowlist (`FRAGMENT_ALLOWED_EMAILS`
+/// plus operator-added guest rows in the Registry).
+///
+/// When a deployment leaves `allowed_emails` empty/unset (production), anyone
+/// with a verified email may sign in. When non-empty (team branch previews),
+/// only verified emails on the configured list or added by an operator may
+/// complete sign-in.
+namespace fragment.core.registry.allowlist
+
+/// An email's maximum length in bytes (matches `cell/src/registry/object/signin.rs`).
+pub const EMAIL_MAX: u64 = 320
+
+/// Maximum entries allowed in either the deploy-config list or the Registry's
+/// operator-added `signin_allowlist` table.
+pub const ALLOWLIST_MAX: u64 = 256
+
+/// Maximum characters for an operator's optional note on a guest allowlist row.
+pub const NOTE_MAX_CHARS: u64 = 160
+
+/// Normalize and validate an email address for allowlist storage/matching:
+/// trimmed and ASCII lowercased, with a non-empty local and domain part around
+/// a single `@`, no whitespace, control characters, or commas, and at most
+/// `EMAIL_MAX` bytes.
+pub fn normalize_email(raw: str) -> Option<str> {
+    let email = std.text.ascii_lower_str(base.trimmed(raw))
+    if email.is_empty() || email.len() > EMAIL_MAX {
+        return .None
+    }
+    if base.bytes(email).any({ b => (b < 0x20 || b == 0x7F) || std.text.is_ascii_space(b) || b == ',' }) {
+        return .None
+    }
+    let at = (try email.find("@")).ok()?
+    if at == 0 || at + 1 >= email.len() || email[at + 1..].contains("@") {
+        return .None
+    }
+    .Some(email)
+}
+
+/// Normalize, validate, deduplicate, and bound a list of configured emails
+/// (used by both `xtask` deploy config loading and `FRAGMENT_ALLOWED_EMAILS`).
+pub fn normalize_list(items: [str]) -> Vec<str> fails { base.Oops } {
+    let set: sorted.Set<str> = sorted.Set.new()
+    for s in items {
+        let email = (normalize_email(s) ?? fail base.oops("invalid allowlist email ${base.quoted(s)}"))
+        set.insert(email)
+    }
+    if set.len() > ALLOWLIST_MAX {
+        fail base.oops("sign-in allowlist has ${set.len()} entries, past the $ALLOWLIST_MAX limit")
+    }
+    set.list()
+}
+
+/// Parse a comma-separated `FRAGMENT_ALLOWED_EMAILS` Worker variable.
+/// An empty/whitespace-only string returns an empty list (unrestricted).
+/// Any non-empty entry that is not a valid email returns an error so the
+/// deployment fails closed rather than silently opening sign-in.
+pub fn parse_env_list(raw: str) -> Vec<str> fails { base.Oops } {
+    if base.trimmed(raw).is_empty() {
+        return []
+    }
+    let parts: Vec<str> = raw.split(",")
+    normalize_list(parts)?
+}
+
+/// Validate an optional operator note on an allowlist entry.
+pub fn check_note(raw: Option<str>) -> Option<str> fails { base.Oops } {
+    let .Some(s) = raw else { return .None }
+    let trimmed = base.trimmed(s)
+    if trimmed.is_empty() {
+        return .None
+    }
+    if base.any_char(trimmed, { c => base.is_control(c) }) {
+        fail base.oops("note must not contain control characters")
+    }
+    if std.text.char_count(trimmed) > NOTE_MAX_CHARS {
+        fail base.oops("note is past the $NOTE_MAX_CHARS-character limit")
+    }
+    .Some(trimmed)
+}
+

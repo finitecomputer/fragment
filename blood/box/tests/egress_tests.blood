@@ -1,0 +1,52 @@
+/// The box's check that its celld takes the box's settings and knows each
+/// it relies on (`stack.takes_box_settings`), which runs a stand-in celld.
+///
+/// In Rust it is a test binary of its own, since a process a test starts
+/// holds a copy of every file the test process has open until its exec,
+/// another test's lock among them (FIN-1061). Here each test is a process
+/// of its own already.
+namespace fragment.box.tests
+
+/// A stand-in celld at `dir`: `--version` answers, and with what it knows
+/// it refuses a malformed setting as celld does.
+priv fn fake_celld(dir: str, name: str, script: str) -> str needs { task.All } {
+    let path = paths.join(dir, name)
+    wrote(path, "#!/bin/sh\n$script\n", 0o755)
+    path
+}
+
+/// What a celld that knows the services setting says to it.
+priv const KNOWS_SERVICES: str = r#"case "$CELLD_EGRESS_SERVICES" in *:*) ;; "") ;; *) echo "Error: CELLD_EGRESS_SERVICES: \"$CELLD_EGRESS_SERVICES\" is no host:port" >&2; exit 1;; esac"#
+/// What a celld that knows the setting keeping its containers says to it.
+priv const KNOWS_KEEP: str = r#"case "$CELLD_KEEP_CONTAINERS" in ""|0|1) ;; *) echo "Error: CELLD_KEEP_CONTAINERS must be 0 or 1, not \"$CELLD_KEEP_CONTAINERS\"" >&2; exit 1;; esac"#
+/// What a celld that knows the node's memory setting says to it.
+priv const KNOWS_MEMORY: str = r#"case "$CELLD_MEMORY_MB" in "") ;; *[!0-9]*) echo "Error: CELLD_MEMORY_MB has invalid value \"$CELLD_MEMORY_MB\"" >&2; exit 1;; esac"#
+
+/// Goal: a celld that knows every setting the box relies on is taken; one
+/// from before the services setting (which would run public-only and
+/// refuse the door), one from before the setting that keeps the agents'
+/// computers (which would destroy them at each restart), and one that
+/// refuses the box's settings are refused, saying why; and one from
+/// before the node's memory setting, which would count the computers'
+/// memory as its own and refuse chats while they are busy (FIN-1237). A
+/// box never runs with its egress open, nor with computers its restart
+/// destroys.
+test "a celld without the box settings is refused" {
+    provide { task.Host } {
+        let root = root("box-egress")
+        let settings = [(fragment.box.stack.PUBLIC_ONLY_VAR, "1"), (fragment.box.stack.SERVICES_VAR, "door.example.net:443"), (fragment.box.stack.KEEP_VAR, "1"), (fragment.box.stack.MEMORY_VAR, "5771")]
+        let knows = fake_celld(root, "knows", "$KNOWS_SERVICES\n$KNOWS_KEEP\n$KNOWS_MEMORY\necho \"celld 0.6.3\"")
+        fragment.box.stack.takes_box_settings(knows, settings)?
+        let old = fake_celld(root, "old", "echo \"celld 0.6.3\"")
+        assert base.refusal((try fragment.box.stack.takes_box_settings(old, settings))).says.contains("predates CELLD_EGRESS_SERVICES")
+        let no_keep = fake_celld(root, "no-keep", "$KNOWS_SERVICES\necho \"celld 0.6.3\"")
+        let e = base.refusal((try fragment.box.stack.takes_box_settings(no_keep, settings))).says
+        assert e.contains("predates CELLD_KEEP_CONTAINERS") && e.contains("destroy every agent's computer")
+        let no_memory = fake_celld(root, "no-memory", "$KNOWS_SERVICES\n$KNOWS_KEEP\necho \"celld 0.6.3\"")
+        let e = base.refusal((try fragment.box.stack.takes_box_settings(no_memory, settings))).says
+        assert e.contains("predates CELLD_MEMORY_MB") && e.contains("refuse every chat and page")
+        let refuses = fake_celld(root, "refuses", "echo \"Error: CELLD_EGRESS_PUBLIC_ONLY must be 0 or 1\" >&2; exit 1")
+        assert base.refusal((try fragment.box.stack.takes_box_settings(refuses, settings))).says.contains("refuses the box's settings")
+        files.remove_dir_all(root)?
+    }
+}

@@ -1,0 +1,386 @@
+/// The images a deploy pins or refuses to build, and the build it ships.
+namespace fragment.xtask.deploy
+
+/// Hermes built from the tree, as a config names it.
+fn hermes_from_tree() -> std.json.Value {
+    js.obj([("dockerfile", js.text("images/hermes/Dockerfile")), ("build_context", js.text("."))])
+}
+
+/// What the config `v` is refused with once its `hermes` is this one.
+priv fn refused_hermes(v: std.json.Value, hermes: std.json.Value, name: str) -> str needs { task.All } fails { base.Oops } {
+    let v = v.clone()
+    js.set(mut v, ["computers", "images", "hermes"], hermes.clone())
+    let file = config_file(name, v)?
+    said(try load(file))
+}
+
+/// What a deploy of the config `v` to preview stops at.
+priv fn deploy_with_config(v: std.json.Value, name: str, more: [str]) -> str needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let file = config_file(name, v)?
+    said(try deploy(seq.joined(["--config", file, "--branch", "preview"], more)))
+}
+
+/// `Shipped.of(true, …)`: the build a `--no-build` deploy ships.
+priv fn ships(repo: str, build: str) -> Shipped needs { task.All } fails { base.Oops } {
+    Shipped.of(true, repo, build)?
+}
+
+/// `build` made again as `cargo xtask dev` makes it, from `commit`.
+priv fn dev_built(build: str, commit: str) -> fragment.devstack.built.Mark needs { task.All } fails { base.Oops } {
+    let writer = fragment.devstack.built.building(build, fragment.xtask.build.Profile.Dev.name()) catch { e => fail base.oops("$e") }
+    writer.finish(.Some(commit.clone())) catch { e => fail base.oops("$e") }
+}
+
+/// An image kept at its digest beside one built from the tree
+/// (docs/computers.md, "Preview and production"): the pinned image is given
+/// to wrangler as it is, nothing to build, and the built one with its
+/// paths made the repo's; a pinned image that is not a digest in this
+/// account's registry is refused before anything is built, and so is an
+/// entry that is both or neither.
+test "a stable image is kept at its digest" {
+    provide { task.Host, rusqlite.Raw } {
+        let v = example("deploy/e2e.jsonc")?
+        let account = "${js.word(v, "account_id")}"
+        let digest = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        let stable = "registry.cloudflare.com/$account/fragment-preview-hermes@sha256:$digest"
+        let built = hermes_from_tree()
+        js.set(mut v, ["computers", "images"], js.obj([("hermes", js.obj([("image", js.of(stable))])), ("next", js.of(built))]))
+        let d = load(config_file("pinned-stable", v)?)?
+        let cell = cell_of(d, names(d, .Some("preview"))?)?
+        let images = js.at(js.nth(js.at(cell, "containers"), 0), "images")
+        assert js.at(images, "hermes") == js.obj([("image", js.of(stable))]) // kept as it is: nothing to build
+        assert js.at(js.at(images, "next"), "dockerfile") == js.of(paths.join(fragment.devstack.repo_root(), "images/hermes/Dockerfile"))
+        assert js.at(js.at(images, "next"), "build_context") == js.of(paths.join(fragment.devstack.repo_root(), "."))
+        assert js.at(js.at(cell, "vars"), "FRAGMENT_COMPUTER_IMAGE") == js.of("hermes") // new computers start on stable
+        assert js.at(js.at(cell, "vars"), "FRAGMENT_COMPUTER_PIN") == js.of("11.9.0.1") // its computers pin the platform's names to Cloudflare's address for them
+        assert js.at(js.at(cell, "vars"), "FRAGMENT_COMPUTER_DISKS").is_null() // no disks unless named
+        assert js.at(js.at(cell, "vars"), "FRAGMENT_DISK_CLEANER").is_null() // the cleaner plans alone unless told to delete
+        // new computers of an image named go on disks; a name not among
+        // its images is refused
+        let on = v.clone()
+        js.set(mut on, ["computers", "disks"], js.list([js.text("next")]))
+        let d_on = load(config_file("disks-on", on)?)?
+        let cell_on = cell_of(d_on, names(d_on, .Some("preview"))?)?
+        assert js.at(js.at(cell_on, "vars"), "FRAGMENT_COMPUTER_DISKS") == js.of("next")
+        // the cleaner deletes only when the config says so (Paul: plan-only until he flips it)
+        for (cleaner, asked) in [("plan", ""), ("delete", "delete")] {
+            let c = on.clone()
+            js.set(mut c, ["computers", "disk_cleaner"], js.text(cleaner))
+            let d_c = load(config_file("cleaner-$cleaner", c)?)?
+            let cell_c = cell_of(d_c, names(d_c, .Some("preview"))?)?
+            assert js.word(js.at(cell_c, "vars"), "FRAGMENT_DISK_CLEANER") == asked // {cleaner}
+        }
+        let wrong = on.clone()
+        js.set(mut wrong, ["computers", "disk_cleaner"], js.text("yes"))
+        assert (try load(config_file("cleaner-wrong", wrong)?)).is_err() // only plan or delete
+        js.set(mut on, ["computers", "disks"], js.list([js.text("stub")]))
+        assert said(try load(config_file("disks-unknown", on)?)).contains("the disk image \"stub\" is not one of its images")
+        assert pinned_images(d) == [stable.clone()] // the deploy waits for the pinned image alone: wrangler prepares the one it builds
+        assert pinned_images(deployment(.None, .None)).is_empty() // no computers, no image to wait for
+
+        for (bad, name) in [
+            ("registry.cloudflare.com/$account/fragment-preview-hermes:latest", "pinned-tag"),
+            ("registry.cloudflare.com/ffffffffffffffffffffffffffffffff/fragment-preview-hermes@sha256:$digest", "pinned-other-account"),
+            ("docker.io/$account/fragment-preview-hermes@sha256:$digest", "pinned-other-registry"),
+            ("registry.cloudflare.com/$account/fragment-preview-hermes@sha256:${digest[..12]}", "pinned-short"),
+            ("registry.cloudflare.com/$account/fragment-preview-hermes@sha256:${std.text.upper(digest)}", "pinned-upper"),
+            ("registry.cloudflare.com/$account/Hermes@sha256:$digest", "pinned-repo-case"),
+            ("registry.cloudflare.com/$account/@sha256:$digest", "pinned-no-repo"),
+        ] {
+            let why = refused_hermes(v, js.obj([("image", js.of(bad))]), name)?
+            assert why.contains("computers: the image \"hermes\" is") && why.contains("not one pinned by digest in this account's registry") // {bad}: {why}
+        }
+        let both = refused_hermes(v, js.obj([("image", js.of(stable)), ("dockerfile", js.text("images/hermes/Dockerfile")), ("build_context", js.text("."))]), "pinned-and-built")?
+        assert both.contains("parse") // both: {both}
+        assert refused_hermes(v, js.obj([]), "pinned-neither")?.contains("parse") // neither
+        assert pinned_ok("registry.cloudflare.com/$account/a/b.c_d-e@sha256:$digest", account)
+        assert !pinned_ok(stable, "") // no account
+    }
+}
+
+/// Goal: CI's deploy (`--pinned-only`) builds no image. Method: the
+/// deploy itself, on a config whose DNS token's file is not there, so
+/// that a deploy that gets past its first checks stops at reading it.
+/// Invalid: an image built from the tree beside a pinned one, refused
+/// naming it before that read (and deployed by hand without the flag);
+/// the flag on a teardown. Valid: every image at its digest, or no
+/// computers.
+test "a pinned only deploy refuses an image it would build" {
+    provide { task.Host, rusqlite.Raw } {
+        let v = example("deploy/e2e.jsonc")?
+        let account = "${js.word(v, "account_id")}"
+        let stable = js.obj([
+            ("image", js.of("registry.cloudflare.com/$account/fragment-preview-hermes@sha256:${std.text.repeat("9f", 32)}")),
+        ])
+        let built = hermes_from_tree()
+        js.set(mut v, ["dns_token_file"], js.of(paths.join(fragment.devstack.repo_root(), "target/xtask-tests/pinned-only/no-dns-token")))
+        let read_the_token = "read the secret file"
+
+        js.set(mut v, ["computers", "images"], js.obj([("hermes", js.of(stable)), ("next", js.of(built))]))
+        let refused = deploy_with_config(v, "pinned-only-built", ["--pinned-only"])?
+        assert refused.contains("--pinned-only builds no image, and this config builds next from the tree") && !refused.contains(read_the_token) // {refused}
+        assert deploy_with_config(v, "pinned-only-by-hand", [])?.contains(read_the_token) // without the flag it goes on
+
+        js.set(mut v, ["computers", "images"], js.obj([("hermes", js.of(stable)), ("next", js.of(stable))]))
+        assert deploy_with_config(v, "pinned-only-pinned", ["--pinned-only"])?.contains(read_the_token) // every image at its digest
+        js.drop(mut v, "computers")
+        assert deploy_with_config(v, "pinned-only-no-computers", ["--pinned-only"])?.contains(read_the_token) // no computers, no image
+
+        let path = config_file("pinned-only-teardown", v)?
+        for flag in ["--pinned-only", "--no-build"] {
+            let refused = said(try teardown(["--config", path.clone(), "--branch", "preview", flag.clone()]))
+            assert refused.contains("--pinned-only and --no-build are a deploy's") // {flag}: {refused}
+        }
+    }
+}
+
+/// A scratch checkout of one commit, and a build directory beside it
+/// (outside it, as `cell/build` is ignored), under target/xtask-tests:
+/// (the checkout, the build, its commit).
+fn scratch_checkout(name: str) -> (str, str, str) needs { task.All } fails { base.Oops } {
+    let dir = paths.join(paths.join(fragment.devstack.repo_root(), "target/xtask-tests"), name)
+    let _ = try sh.remove_dir_all(dir)
+    let (repo, build) = (paths.join(dir, "repo"), paths.join(dir, "build"))
+    sh.create_dir_all(repo)?
+    git_in(repo, ["init", "-q"])?
+    sh.write(paths.join(repo, "file"), "a")?
+    git_in(repo, ["add", "file"])?
+    git_in(repo, ["commit", "-q", "-m", "A"])?
+    let commit = git_in(repo, ["rev-parse", "HEAD"])?
+    (repo, build, commit)
+}
+
+fn git_in(repo: str, args: [str]) -> str needs { task.All } fails { base.Oops } {
+    let out = sh.output(proc.Command.new("git").args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]).args(args).current_dir(repo))?
+    if !out.status.success() { fail base.oops("git ${std.text.join(args.to_vec(), " ")}: ${sh.text(out.stderr)}") }
+    base.trim(sh.text(out.stdout)).clone()
+}
+
+/// A finished release build in `build`, made from `made_from`.
+fn mark_build(build: str, made_from: Option<str>) needs { task.All } fails { base.Oops } {
+    sh.create_dir_all(paths.join(build, "assets"))?
+    sh.write(paths.join(build, fragment.devstack.built.WASM), b"\0asm release")?
+    sh.write(paths.join(build, "assets/shell.3f9a2c1b4d5e.js"), "shell")?
+    let writer = fragment.devstack.built.building(build, fragment.devstack.built.RELEASE) catch { e => fail base.oops("$e") }
+    let _ = writer.finish(made_from.clone()) catch { e => fail base.oops("$e") }
+}
+
+test "only a managed dev preview can upload its exact dev build" {
+    provide { task.Host } {
+        let (repo, build, commit) = scratch_checkout("preview-dev")?
+        mark_build(build, .Some(commit.clone()))?
+        let preview = Shipped.PreviewDev(dev_built(build, commit)?)
+        let _ = preview.check(repo, build)?
+        assert (try Shipped.of(false, repo, build)?.check(repo, build)).is_err()
+        assert (try Shipped.of(true, repo, build)).is_err()
+        for flag in ["--dev", "--publish", "--profile", "--release"] {
+            assert (try args(["--config", "production.jsonc", flag.clone()])).is_err()
+        }
+        sh.write(paths.join(build, fragment.devstack.built.WASM), "changed")?
+        assert (try preview.check(repo, build)).is_err()
+        let _ = dev_built(build, commit)?
+        assert (try preview.check(repo, build)).is_err() // another finished dev build
+        mark_build(build, .Some(commit.clone()))?
+        assert (try preview.check(repo, build)).is_err() // a release replacing dev
+        let _ = Shipped.of(true, repo, build)?
+        sh.remove_dir_all(base.must(paths.parent(repo), "it is in a folder"))?
+    }
+}
+
+/// Goal: CI's deploy (`--no-build`) ships the build its e2e ran, and
+/// only when that build is of the commit it deploys: its release is
+/// that commit's, and nothing else may run under it. Valid: the
+/// release's build of this commit, checked as the deploy starts and
+/// again as wrangler reads it (a replay). Invalid: another commit's
+/// build (an artifact of another run), and a build of a tree with
+/// changes. A deploy that builds takes the release's build it made,
+/// whatever its commit, as before.
+test "a deploy that builds nothing ships its own commits build" {
+    provide { task.Host } {
+        assert args(["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--no-build"])?.no_build
+        assert !args(["--config", "preview.jsonc", "--branch", "preview", "--pinned-only"])?.no_build
+        let nowhere = "/nonexistent"
+        assert (Shipped.of(false, nowhere, nowhere)? is .Builds) // a deploy that builds checks its build once built
+
+        let (repo, build, this) = scratch_checkout("no-build")?
+        let other = std.text.repeat("d", 40)
+        mark_build(build, .Some(this.clone()))?
+        let built = Shipped.of(true, repo, build)?
+        assert built is .Built { commit } && commit == this
+        assert built.check(repo, build)? == built.check(repo, build)?
+        mark_build(build, .Some(other.clone()))?
+        let refused = said(try built.check(repo, build))
+        assert refused.contains("build of $other, not of $this") // {refused}
+        assert (try Shipped.of(true, repo, build)).is_err() // nor does one start
+        let _ = Shipped.Builds.check(repo, build)?
+        mark_build(build, .None)?
+        let refused = said(try built.check(repo, build))
+        assert refused.contains("no commit (its tree had changes)") // {refused}
+        sh.remove_dir_all(base.must(paths.parent(repo), "it is in a folder"))?
+    }
+}
+
+/// Goal: a deploy that builds nothing deploys as the commit whose build
+/// it checked, never as one HEAD names later (Codex review of #1640: a
+/// checkout switched while the deploy waits for its images would ship
+/// A's bytes as release B). Valid: the release is the checked commit's,
+/// asked again (a replay). Invalid: the checkout moved to another
+/// commit, or back at it with changes not committed: refused before the
+/// config is rendered, and as wrangler reads the build. Restart: the
+/// checkout clean at that commit again deploys as it.
+test "a deploy that builds nothing deploys as the commit it checked" {
+    provide { task.Host } {
+        let (repo, build, a) = scratch_checkout("no-build-release")?
+        mark_build(build, .Some(a.clone()))?
+        let shipped = Shipped.of(true, repo, build)?
+        assert shipped.release(repo, build)?.id == a[..12]
+        assert shipped.release(repo, build)?.id == a[..12]
+
+        let _ = git_in(repo, ["commit", "-q", "--allow-empty", "-m", "B"])?
+        let moved = try shipped.release(repo, build)
+        assert moved.is_err() // A's build deployed as {:?}
+        assert (try shipped.check(repo, build)).is_err() // nor read by wrangler
+
+        let _ = git_in(repo, ["checkout", "-q", "$a"])?
+        sh.write(paths.join(repo, "file"), "changed")?
+        assert (try shipped.release(repo, build)).is_err() // A with changes is not A
+        let _ = git_in(repo, ["checkout", "-q", "--", "file"])?
+        assert shipped.release(repo, build)?.id == a[..12]
+        sh.remove_dir_all(base.must(paths.parent(repo), "it is in a folder"))?
+    }
+}
+
+/// The computers' images of `d`, as its config names them.
+priv fn images_of(d: Deployment) -> std.json.Value {
+    js.of(base.must(d.computers.clone(), "it has computers").images)
+}
+
+/// Only a pinned preview deploy may override its images, each named
+/// once. The normal config stays unchanged on disk; `hermes`, the
+/// default, and the doors' image resolve to master's account-local
+/// digests in the Worker's effective config, and another image the
+/// config pins (an upgrade's starting one) is kept.
+test "preview follows each image and production keeps its pins" {
+    provide { task.Host, rusqlite.Raw } {
+        let digest = "sha256:${std.text.repeat("ab", 32)}"
+        let door_digest = "sha256:${std.text.repeat("ef", 32)}"
+        let (hermes, door) = ("hermes=$digest", "door=$door_digest")
+        let d = deployment(.None, .None)
+        let v = example("deploy/e2e.jsonc")?
+        let computers: Computers = js.read(js.at(v, "computers"))?
+        d.computers = .Some(computers.clone())
+        // the door pinned by hand in the config, as preview's was before master's job owned it
+        let by_hand = "$REGISTRY/${d.account_id}/fragment-preview-door@sha256:${std.text.repeat("01", 32)}"
+        d.doors = .Some(Doors { image: Image.Pinned(Pinned { image: by_hand }) })
+        let production = args(["--config", "production.jsonc", "--pinned-only"])?
+        assert production.preview_images.is_empty()
+        assert images_of(d) == js.of(computers.images)
+        for bad in [
+            ["--config", "production.jsonc", "--pinned-only", "--preview-image", hermes.clone()][..],
+            ["--config", "production.jsonc", "--branch", "production", "--pinned-only", "--preview-image", door.clone()],
+            ["--config", "preview.jsonc", "--branch", "preview", "--preview-image", hermes.clone()],
+            ["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--preview-image", digest.clone()],
+            ["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--preview-image", "stub=sha256:00"],
+            ["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--preview-image", hermes.clone(), "--preview-image", hermes.clone()],
+            ["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--preview-image"],
+            ["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--preview-image-digest", digest.clone()],
+        ] { assert (try args(bad)).is_err() }
+        let good = args(["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--preview-image", hermes.clone(), "--preview-image", door.clone()])?
+        assert good.preview_images == [("hermes", digest.clone()), ("door", door_digest.clone())]
+        for bad in ["latest", "sha256:abc", "sha256:../../other"] {
+            assert (try preview_image(mut d, "hermes", bad)).is_err()
+            assert (try preview_image(mut d, "door", bad)).is_err()
+        }
+        assert (try preview_image(mut d, "stub", digest)).is_err()
+        for (name, digest) in good.preview_images {
+            preview_image(mut d, name, digest)?
+        }
+        pinned_only(d)?
+        assert base.must(d.computers.clone(), "it has computers").default_image == "hermes"
+        let expected = "$REGISTRY/${d.account_id}/fragment-preview-computer-hermes-canary@$digest"
+        let expected_door = "$REGISTRY/${d.account_id}/fragment-preview-door@$door_digest"
+        assert js.at(images_of(d), "hermes") == js.obj([("image", js.of(expected))])
+        assert pinned_images(d) == [expected.clone(), expected_door.clone()] // each waited for before the deploy changes anything
+        let worker = cell_of(d, names(d, .Some("preview"))?)?
+        assert js.at(js.at(worker, "vars"), "FRAGMENT_COMPUTER_IMAGE") == js.of("hermes")
+        assert container_classes(worker) == ["Computer", "$DOOR_CLASS"]
+        assert js.at(js.at(js.nth(js.at(worker, "containers"), 0), "images"), "hermes") == js.obj([("image", js.of(expected))])
+        assert js.at(js.nth(js.at(worker, "containers"), 1), "images") == js.obj([("door", js.obj([("image", js.of(expected_door))]))])
+        // Replaying the same resolution leaves the effective config alone.
+        let before = pinned_images(d)
+        preview_image(mut d, "hermes", digest)?
+        preview_image(mut d, "door", door_digest)?
+        assert pinned_images(d) == before
+        // an upgrade's starting image, pinned by the config, stays as pinned
+        let production = "$REGISTRY/${d.account_id}/fragment-computer-hermes@sha256:${std.text.repeat("cd", 32)}"
+        let more = base.must(d.computers.clone(), "it has computers")
+        more.images.insert("production", Image.Pinned(Pinned { image: production.clone() }))
+        d.computers = .Some(more)
+        preview_image(mut d, "hermes", digest)?
+        assert js.at(images_of(d), "production") == js.obj([("image", js.of(production))])
+        assert js.at(images_of(d), "hermes") == js.obj([("image", js.of(expected))])
+    }
+}
+
+/// Goal: a config that runs no doors (production's, today) deploys as
+/// it did before preview followed the door. Valid: preview's two
+/// overrides on a config without doors render the Worker's config the
+/// override of `hermes` alone did, with no door's container, and wait
+/// for Hermes's image alone; a door built from the tree is still
+/// refused by `--pinned-only` until the override pins it.
+test "a config without doors deploys as before" {
+    provide { task.Host, rusqlite.Raw } {
+        let v = example("deploy/e2e.jsonc")?
+        let (digest, door_digest) = ("sha256:${std.text.repeat("ab", 32)}", "sha256:${std.text.repeat("ef", 32)}")
+        let hermes_alone = load(config_file("no-doors-hermes", v)?)?
+        preview_image(mut hermes_alone, "hermes", digest)?
+        let both = load(config_file("no-doors-both", v)?)?
+        assert both.doors.is_none() // deploy/e2e.jsonc runs no doors
+        preview_image(mut both, "hermes", digest)?
+        preview_image(mut both, "door", door_digest)?
+        assert both.doors.is_none() // the override runs no door the config does not
+        pinned_only(both)?
+        assert cell_of(both, names(both, .Some("preview"))?)? == cell_of(hermes_alone, names(hermes_alone, .Some("preview"))?)?
+        assert container_classes(cell_of(both, names(both, .Some("preview"))?)?) == ["Computer"]
+        assert pinned_images(both) == pinned_images(hermes_alone)
+        // a door the config builds from the tree: refused by CI's deploy
+        // until master's pin replaces it in memory
+        let built = v.clone()
+        js.put(mut built, "doors", door_from_tree())
+        let d = load(config_file("door-built", built)?)?
+        preview_image(mut d, "hermes", digest)?
+        let why = said(try pinned_only(d))
+        assert why.contains("builds the SimpleX door's from the tree") // {why}
+        preview_image(mut d, "door", door_digest)?
+        pinned_only(d)?
+    }
+}
+
+/// The Worker's config of p5 on `v`.
+priv fn p5_of(v: std.json.Value, name: str) -> std.json.Value needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let d = load(config_file(name, v)?)?
+    cell_of(d, names(d, .Some("p5"))?)?
+}
+
+/// The deployment's mail: its `mail_from` is the cell's
+/// `FRAGMENT_MAIL_FROM`, beside the Email Sending binding the cell's
+/// config declares; without one, the cell sends no mail.
+test "the mail comes from the config s address" {
+    provide { task.Host, rusqlite.Raw } {
+        let v = example("deploy/e2e.jsonc")?
+        js.drop(mut v, "mail_from")
+        let none = p5_of(v, "mail-none")?
+        assert js.at(js.at(none, "vars"), "FRAGMENT_MAIL_FROM").is_null()
+        js.set(mut v, ["mail_from"], js.text(" fragment <mail@finite.place> "))
+        let cell = p5_of(v, "mail-from")?
+        assert js.at(js.at(cell, "vars"), "FRAGMENT_MAIL_FROM") == js.of("fragment <mail@finite.place>")
+        assert js.at(cell, "send_email") == js.list([js.obj([("name", js.text("EMAIL"))])])
+        js.set(mut v, ["mail_from"], js.text("mail@finite.place"))
+        assert js.at(js.at(p5_of(v, "mail-bare")?, "vars"), "FRAGMENT_MAIL_FROM") == js.of("mail@finite.place")
+        for from in ["", "not an address", "Fragment <mail@finite.place", "mail@finite.place\n", "\"Fragment\" <mail@finite.place>"] {
+            js.set(mut v, ["mail_from"], js.of(from))
+            let why = said(try load(config_file("mail-invalid", v)?))
+            assert why.contains("mail_from:") // {why}
+        }
+    }
+}

@@ -1,0 +1,390 @@
+/// The connections the fake WorkOS stands for, and its levers: what a test
+/// makes it do, and what it did.
+namespace fragment.fakes.workos
+
+pub fn WorkOs.connection_oauth(me: WorkOs) -> std.json.Value {
+    let access = js.obj([
+        ("read", js.obj([("scopes", scopes_of(CONNECTION_SCOPES))])),
+        ("write", js.obj([("scopes", scopes_of(CONNECTION_WRITE_SCOPES))])),
+    ])
+    js.obj([
+        ("authorize", js.of("${me.url}/test-oauth/authorize")),
+        ("exchange", js.of("${me.url}/test-oauth/token")),
+        ("client_id", js.text("mock-connection-client")),
+        ("access", js.of(access)),
+        ("revoke", js.of("${me.url}/test-oauth/revoke")),
+    ])
+}
+
+/// The stand-in provider's connection as one whose app an admin
+/// installs in their account before anyone there connects (monday.com's,
+/// for an app in no marketplace): its install page beside it
+/// (`INSTALL_PATH`), which settings links to and no lane opens.
+pub fn WorkOs.installing_connection_oauth(me: WorkOs) -> std.json.Value {
+    let o = me.connection_oauth()
+    js.put(mut o, "install", js.text("${me.url}$INSTALL_PATH?response_type=install"))
+    o
+}
+
+/// The stand-in provider's connection through its client that
+/// authenticates with HTTP Basic (`BASIC_CLIENT`; its row names
+/// `"client_auth": "basic"` beside this): the same consent, its own
+/// token and revocation endpoints.
+pub fn WorkOs.basic_connection_oauth(me: WorkOs) -> std.json.Value {
+    let o = me.connection_oauth()
+    js.put(mut o, "client_id", js.text(BASIC_CLIENT.0))
+    js.put(mut o, "exchange", js.text("${me.url}/test-oauth/basic/token"))
+    js.put(mut o, "revoke", js.text("${me.url}/test-oauth/basic/revoke"))
+    o
+}
+
+/// The stand-in provider's connection through its Slack-shaped client
+/// (`SLACK_CLIENT`): read only, the row says where Slack asks for scopes
+/// and answers its grant (`format`), and names no revocation, as Slack's
+/// row names none.
+pub fn WorkOs.slack_connection_oauth(me: WorkOs) -> std.json.Value {
+    let o = me.connection_oauth()
+    js.put(mut o, "client_id", js.text(SLACK_CLIENT.0))
+    js.put(mut o, "exchange", js.text("${me.url}/test-oauth/slack/token"))
+    js.put(mut o, "format", js.obj([
+        ("scope_param", js.text("user_scope")),
+        ("scopes_joined", js.text(",")),
+        ("grant_at", js.text("authed_user")),
+        ("token_type", js.text("user")),
+    ]))
+    js.put(mut o, "access", js.obj([("read", js.obj([("scopes", scopes_of(CONNECTION_SCOPES))]))]))
+    js.obj(seq.keep(js.members(o), { m => m.0 != "revoke" }))
+}
+
+/// The stand-in provider's connection as a provider with no read-only
+/// scope has it (Salesforce's): read and write alone, asking for read
+/// only's scopes (`CONNECTION_SCOPES`).
+pub fn WorkOs.one_access_connection_oauth(me: WorkOs) -> std.json.Value {
+    let o = me.connection_oauth()
+    js.put(mut o, "access", js.obj([("write", js.obj([("scopes", scopes_of(CONNECTION_SCOPES))]))]))
+    o
+}
+
+/// The next code exchange answers no ID token, as a provider asked for no `openid`.
+pub fn WorkOs.omit_next_id_token(me: WorkOs) { me.state.with({ mut s => s.omit_id_token = true }) }
+
+/// What Pipes keeps of `email`'s account at `provider` (its compatibility
+/// connection, made if there is none), as a refresh of it would.
+pub fn WorkOs.keep_metadata(me: WorkOs, email: str, provider: str, metadata: std.json.Value) needs { task.All } {
+    me.changes(email, provider, { mut a => a.metadata = metadata.clone() })
+}
+
+/// What Pipes keeps of `email`'s compatibility connection at `provider`.
+pub fn WorkOs.metadata(me: WorkOs, email: str, provider: str) -> Option<std.json.Value> {
+    me.state.with({ mut s =>
+        match s.user_of(email) {
+            .Some(user) => match s.named(user.id, provider, .None) { .Some(a) => Option<std.json.Value>.Some(a.metadata), .None => .None },
+            .None => .None,
+        }
+    })
+}
+
+/// The next code exchange names no `expires_in`, as Salesforce's never does.
+pub fn WorkOs.omit_next_expires_in(me: WorkOs) { me.state.with({ mut s => s.omit_expires_in = true }) }
+
+/// How many access tokens Pipes refreshed: each asked for once its
+/// import's `expires_at` had passed.
+pub fn WorkOs.refreshes(me: WorkOs) -> u64 { me.state.with({ mut s => s.refreshes }) }
+
+/// The access tokens the stand-in provider's refresh grant minted (a
+/// deployment that refreshes its own), oldest first.
+pub fn WorkOs.refreshed(me: WorkOs) -> Vec<str> { me.state.with({ mut s => s.refreshed.clone() }) }
+
+/// How many refresh-grant requests the stand-in provider was asked,
+/// whatever it answered.
+pub fn WorkOs.refresh_asks(me: WorkOs) -> u64 { me.state.with({ mut s => s.refresh_asks }) }
+
+/// The next refresh at the stand-in provider is refused for good
+/// (`invalid_grant`; Slack's `invalid_refresh_token`), its refresh token
+/// gone, as a grant its person revoked.
+pub fn WorkOs.refuse_next_refresh(me: WorkOs) { me.state.with({ mut s => s.refuse_refresh = true }) }
+
+/// The next refresh at the stand-in provider fails (503), as a provider
+/// that does not answer: its grant stays.
+pub fn WorkOs.fail_next_refresh(me: WorkOs) { me.state.with({ mut s => s.fail_refresh = true }) }
+
+/// The refresh tokens the stand-in provider's exchanges gave its
+/// `account` that still refresh.
+pub fn WorkOs.refresh_tokens_of(me: WorkOs, account: str) -> Vec<str> {
+    me.state.with({ mut s => seq.filter_map(s.refreshable.pairs(), { held => if held.1.account == account { Option<str>.Some(held.0.clone()) } else { .None } }) })
+}
+
+/// Whether `refresh` still refreshes at the stand-in provider.
+pub fn WorkOs.refreshes_with(me: WorkOs, refresh: str) -> bool { me.state.with({ mut s => s.refreshable.contains(refresh) }) }
+
+/// The refresh token behind an access token the stand-in provider
+/// handed out, as its grant holds it now.
+pub fn WorkOs.refresh_of(me: WorkOs, access: str) -> Option<str> { me.state.with({ mut s => match s.oauth_grants.get(access) { .Some(g) => Option<str>.Some(g.0), .None => .None } }) }
+
+/// The next import is answered 504, as one whose outcome its caller
+/// cannot know, and lands only at `land_deferred_import`.
+pub fn WorkOs.defer_next_import(me: WorkOs) { me.state.with({ mut s => s.defer_import = true }) }
+
+/// The deferred import lands now, late: whether there was one.
+pub fn WorkOs.land_deferred_import(me: WorkOs) -> bool needs { task.All } {
+    me.state.with({ mut s =>
+        let deferred = s.deferred.clone()
+        s.deferred = .None
+        match deferred { .Some(import) => s.land(import).is_some(), .None => false }
+    })
+}
+
+/// `gate`'s requests wait from now until `resume`.
+pub fn WorkOs.pause(me: WorkOs, gate: Gate) {
+    me.gates.update({ mut held => hold(mut held, gate) })
+}
+
+/// How many requests wait at `gate` (since it was held).
+pub fn WorkOs.paused(me: WorkOs, gate: Gate) -> u64 {
+    match seq.find(me.gates.get(), { h => h.0 == gate }) { .Some(h) => h.1, .None => 0 }
+}
+
+/// `gate`'s requests go on, and later ones pass.
+pub fn WorkOs.resume(me: WorkOs, gate: Gate) {
+    me.gates.update({ mut held => let_go(mut held, gate) })
+}
+
+priv fn hold(mut held: Vec<(Gate, u64)>, gate: Gate) {
+    if !held.any({ h => h.0 == gate }) { held.push((gate.clone(), 0)) }
+}
+
+priv fn let_go(mut held: Vec<(Gate, u64)>, gate: Gate) {
+    held.retain({ h => h.0 != gate })
+}
+
+/// The tokens revoked at the OAuth provider, oldest first: Pipes' for
+/// an account, or one the provider gave a callback.
+pub fn WorkOs.revoked(me: WorkOs) -> Vec<str> { me.state.with({ mut s => s.revoked.clone() }) }
+/// The next revocation fails (503), as a provider that does not answer.
+pub fn WorkOs.fail_next_revoke(me: WorkOs) { me.state.with({ mut s => s.fail_revoke = true }) }
+/// The connected accounts deleted at Pipes: (user id, provider), oldest first.
+pub fn WorkOs.deleted(me: WorkOs) -> Vec<(str, str)> { me.state.with({ mut s => s.deleted.clone() }) }
+/// Whether Pipes holds an account of `email`'s at `provider`.
+pub fn WorkOs.holds(me: WorkOs, email: str, provider: str) -> bool needs { task.All } {
+    !me.accounts(email, provider).is_empty()
+}
+
+/// `email`'s accounts at `provider`, oldest first.
+pub fn WorkOs.accounts(me: WorkOs, email: str, provider: str) -> Vec<Connected> needs { task.All } {
+    me.state.with({ mut s =>
+        let user = base.sure((try s.user_for(email)), "the fake keeps its users")
+        seq.map(s.listed(user.id, provider), { a => a.read() })
+    })
+}
+
+/// The account a token Pipes minted was for (its id).
+pub fn WorkOs.token_account(me: WorkOs, token: str) -> Option<str> {
+    me.state.with({ mut s => match s.pipes_tokens.get(token) { .Some(t) => Option<str>.Some(t.2), .None => .None } })
+}
+
+/// Another account of `email`'s at `provider`, connected (a standard
+/// one, as an `add` makes it), named `identifier` and labeled `label`:
+/// its id.
+pub fn WorkOs.add_account(me: WorkOs, email: str, provider: str, identifier: str, label: str) -> str needs { task.All } {
+    me.state.with({ mut s =>
+        let user = base.sure((try s.user_for(email)), "the fake keeps its users")
+        let a = s.made(user.id, provider, false)
+        a.identifier = .Some(identifier.clone())
+        a.label = .Some(label.clone())
+        s.keep_account(user.id, provider, a)
+        a.id
+    })
+}
+
+/// While `refuse` holds, an `add` for a person with an account at the
+/// provider is 404 `multiple_connections_unavailable`, as Pipes answers
+/// until WorkOS enables additional connections.
+pub fn WorkOs.refuse_additional_accounts(me: WorkOs, refuse: bool) { me.state.with({ mut s => s.refuse_additional = refuse }) }
+
+/// A person connects at most `n` accounts at a provider (None: Pipes' 25).
+pub fn WorkOs.limit_accounts(me: WorkOs, n: Option<u64>) { me.state.with({ mut s => s.account_limit = n }) }
+
+/// The next delete of a connected account fails (503), deleting nothing,
+/// as Pipes not answering.
+pub fn WorkOs.fail_next_delete(me: WorkOs) { me.state.with({ mut s => s.fail_delete = true }) }
+
+/// The plural list fails (503) once `reads` more reads have answered.
+pub fn WorkOs.fail_list_after(me: WorkOs, reads: u64) { me.state.with({ mut s => s.fail_list_after = .Some(reads) }) }
+
+/// `email`'s account `id` at `provider` is connected (`true`), or comes
+/// to need authorizing again (`false`).
+pub fn WorkOs.authorize_account(me: WorkOs, email: str, provider: str, id: str, authorized: bool) needs { task.All } {
+    me.state.with({ mut s =>
+        let user = base.sure((try s.user_for(email)), "the fake keeps its users")
+        if s.named(user.id, provider, .Some(id.clone())) is .Some(a) {
+            let now = a.clone()
+            now.authorized = authorized
+            s.keep_account(user.id, provider, now)
+        }
+    })
+}
+
+pub fn WorkOs.connection_counts(me: WorkOs) -> (u64, u64, u64) {
+    me.state.with({ mut s => (s.oauth_exchanges, s.imports.len(), s.legacy_authorizations) })
+}
+
+/// Attribution only: no token bytes in test diagnostics.
+pub fn WorkOs.imported_accounts(me: WorkOs) -> Vec<(str, str, str)> {
+    me.state.with({ mut s => s.imports.clone() })
+}
+
+pub fn WorkOs.fail_next_import(me: WorkOs) { me.state.with({ mut s => s.fail_import = true }) }
+pub fn WorkOs.import_attempts(me: WorkOs) -> u64 { me.state.with({ mut s => s.import_attempts }) }
+
+/// Changes `email`'s compatibility connection at `provider`, made when
+/// there is none.
+priv fn WorkOs.changes(me: WorkOs, email: str, provider: str, change: |mut Account| -> ()) needs { task.All } {
+    let (user, a) = me.state.with({ mut s =>
+        let user = base.sure((try s.user_for(email)), "the fake keeps its users")
+        (user.id.clone(), s.compatibility(user.id, provider))
+    })
+    change(mut a)
+    me.state.with({ mut s => s.keep_account(user, provider, a) })
+}
+
+priv fn scopes_of(scopes: [str]) -> std.json.Value {
+    js.list(seq.map(scopes, { s => js.text(s) }))
+}
+
+/// The user an email signs in as (made the first time).
+pub fn WorkOs.user(me: WorkOs, email: str) -> User needs { task.All } {
+    me.state.with({ mut s => base.sure((try s.user_for(email)), "the fake keeps its users") })
+}
+
+/// A user's email changes; their id does not.
+pub fn WorkOs.set_email(me: WorkOs, id: str, email: str) needs { task.All } {
+    me.state.with({ mut s =>
+        for i in 0..s.users.len() {
+            if s.users[i].id == id { s.users[i].email = email.clone() }
+        }
+        base.sure((try s.keep()), "the fake keeps its users")
+    })
+}
+
+/// Its users kept in `path` from now on: those the file holds come back
+/// (with the counter, so no id is handed out again), and each made or
+/// changed after is written there. Answers how many came back.
+pub fn WorkOs.keep_users_in(me: WorkOs, path: str) -> u64 needs { task.All } fails { base.Oops } {
+    let done: Result<u64, base.Oops> = me.state.with({ mut s => try s.keeps_in(path) })
+    done?
+}
+
+priv fn State.keeps_in(mut me: State, path: str) -> u64 needs { task.All } fails { base.Oops } {
+    if files.exists(path) {
+        let raw = files.read(path) catch { e => fail base.oops("$e") }
+        let kept = js.decode_bytes<Kept>(raw) catch { e => fail base.oops(js.says(e)) }
+        me.counter = std.num.max(me.counter, kept.counter)
+        for u in kept.users {
+            if !me.knows(u.id) { me.users.push(u.clone()) }
+        }
+    }
+    me.users_file = .Some(path.clone())
+    me.keep() catch { e => fail base.oops("$e") }
+    me.users.len()
+}
+
+/// Subjects a registry already signs people in by (`(subject, email)`),
+/// each its user as it is: handed to that email alone, never made again
+/// for another (the counter goes past every one of the fake's own
+/// form). Kept, when users are (`keep_users_in`); answers how many were
+/// new to it.
+pub fn WorkOs.adopt(me: WorkOs, subjects: [(str, str)]) -> u64 needs { task.All } fails { base.Oops } {
+    let done: Result<u64, base.Oops> = me.state.with({ mut s => try s.adopts(subjects) })
+    done?
+}
+
+priv fn State.adopts(mut me: State, subjects: [(str, str)]) -> u64 needs { task.All } fails { base.Oops } {
+    let new_ones = 0u64
+    for (subject, email) in subjects {
+        if (try subject.strip_prefix("user_")) is .Ok(n) {
+            if nums.read_u64(n) is .Some(n) { me.counter = std.num.max(me.counter, n) }
+        }
+        if !me.knows(subject) {
+            me.users.push(User { id: subject.clone(), email: email.clone(), verified: true })
+            new_ones += 1
+        }
+    }
+    me.keep() catch { e => fail base.oops("$e") }
+    new_ones
+}
+
+/// Whether WorkOS has verified a user's email.
+pub fn WorkOs.set_verified(me: WorkOs, id: str, verified: bool) needs { task.All } {
+    me.state.with({ mut s =>
+        for i in 0..s.users.len() {
+            if s.users[i].id == id { s.users[i].verified = verified }
+        }
+        base.sure((try s.keep()), "the fake keeps its users")
+    })
+}
+
+/// The next authorize redirects back with this error.
+pub fn WorkOs.fail_next(me: WorkOs, error: str) {
+    me.state.with({ mut s => s.next_error = .Some(error.clone()) })
+}
+
+/// `email`'s account at `provider` is connected (`true`), or comes to
+/// need authorizing again (`false`).
+pub fn WorkOs.connect(me: WorkOs, email: str, provider: str, authorized: bool) needs { task.All } {
+    me.changes(email, provider, { mut a => a.authorized = authorized })
+}
+
+/// `email`'s account at `provider` is labeled `label` (its
+/// `account_display_name`), as a connect through the platform sets it.
+pub fn WorkOs.label(me: WorkOs, email: str, provider: str, label: str) needs { task.All } {
+    me.changes(email, provider, { mut a => a.label = .Some(label.clone()) })
+}
+
+/// `email`'s account at `provider` holds `scopes` (its `scopes`), as a
+/// connect through the platform imports what the person allowed.
+pub fn WorkOs.grant(me: WorkOs, email: str, provider: str, scopes: [str]) needs { task.All } {
+    let kept: Vec<str> = scopes.to_vec()
+    me.changes(email, provider, { mut a => a.scopes = .Some(kept.clone()) })
+}
+
+/// The scopes `email`'s account at `provider` holds, as imported
+/// (empty: none named): its compatibility connection's, else its oldest's.
+pub fn WorkOs.scopes(me: WorkOs, email: str, provider: str) -> Vec<str> needs { task.All } {
+    let accounts = me.accounts(email, provider)
+    match seq.find(accounts, { a => a.compatibility }) {
+        .Some(a) => a.scopes,
+        .None => if accounts.is_empty() { [] } else { accounts[0].scopes.clone() },
+    }
+}
+
+/// How many connected accounts' states were read.
+pub fn WorkOs.states_read(me: WorkOs) -> u64 {
+    me.state.with({ mut s => s.states_read })
+}
+
+/// The access tokens handed out for `provider`, oldest first.
+pub fn WorkOs.tokens(me: WorkOs, provider: str) -> Vec<str> {
+    me.state.with({ mut s => s.tokens.get(provider) }) ?? []
+}
+
+/// Sessions ended through the logout URL.
+pub fn WorkOs.ended(me: WorkOs) -> Vec<str> {
+    me.state.with({ mut s => s.ended.clone() })
+}
+
+/// The browser holds a session as `email` (made the first time),
+/// authenticated `age_s` ago: an authorize without `login_hint` is
+/// answered from it until its logout. Answers its id.
+pub fn WorkOs.hold(me: WorkOs, email: str, age_s: i64) -> str needs { task.All } {
+    me.state.with({ mut s =>
+        let user = base.sure((try s.user_for(email)), "the fake keeps its users")
+        let sid = s.next("session")
+        s.held = .Some((user.id, sid.clone(), now_s() - age_s))
+        sid
+    })
+}
+
+/// The id of the session the browser holds, while it does.
+pub fn WorkOs.held(me: WorkOs) -> Option<str> {
+    me.state.with({ mut s => match s.held { .Some(held) => Option<str>.Some(held.1.clone()), .None => .None } })
+}

@@ -1,0 +1,172 @@
+/// Deterministic large-org distractor generator (`--scale 0|1|2|3 --noise-seed <u64>`).
+///
+/// Generates realistic 4–12 KiB operational standups, regional customer QBRs,
+/// field maintenance reports, and near-duplicate entity chatter inside each Brain's
+/// `<wiki>/archive/` subtree so the total seeded world scales cleanly from ~40 KiB
+/// (scale 0, smoke) to ~0.7 MB (scale 1), ~1.8 MB (scale 2), or ~3.5 MB (scale 3)
+/// without bloating git or contradicting any hand-written gold signal facts.
+namespace fragment.bench_memory.noise
+
+/// Simple deterministic SplitMix64 PRNG so noise generation is 100% reproducible
+/// across platforms and Rust versions.
+priv struct Rng { at: u64 }
+
+priv fn Rng.next_u64(mut me: Rng) -> u64 {
+    me.at = me.at.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    let z = me.at
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    z ^ (z >> 31)
+}
+
+priv fn Rng.pick(mut me: Rng, slice: [str]) -> str {
+    let idx = me.next_u64() % slice.len()
+    slice[idx].clone()
+}
+
+priv fn Rng.range(mut me: Rng, lo: u64, hi_excl: u64) -> u64 {
+    lo + (me.next_u64() % std.num.max((hi_excl - lo), 1))
+}
+
+/// Generates deterministic distractor files keyed by logical Brain name.
+/// - `scale = 0`: no distractors (fast smoke / unit test world)
+/// - `scale = 1`: ~90 large archival pages (~650 KiB)
+/// - `scale = 2`: ~220 large archival pages (~1.6 MiB)
+/// - `scale = 3`: ~420 large archival pages (~3.2 MiB)
+pub fn generate_noise(scale: u8, seed: u64) -> sorted.Map<str, sorted.Map<str, str>> {
+    let out: sorted.Map<str, sorted.Map<str, str>> = sorted.Map.new()
+    if scale == 0 {
+        return out
+    }
+
+    let rng = Rng { at: seed ^ ((scale.to_u64()).wrapping_mul(0x517c_c1b7_2722_0a95)) }
+    let (eng_n, sales_n, ops_n): (u64, u64, u64) = match scale {
+        1 => (32, 32, 26),
+        2 => (80, 80, 60),
+        _ => (150, 150, 120),
+    }
+
+    let eng: sorted.Map<str, str> = sorted.Map.new()
+    for i in 0..eng_n {
+        let path = "engineering/archive/field-telemetry-log-${base.fmt(i + 1, "03")}.md"
+        let _ = eng.insert(path, build_eng_doc(mut rng, i + 1))
+    }
+    let _ = out.insert("eng-brain", eng)
+
+    let sales: sorted.Map<str, str> = sorted.Map.new()
+    for i in 0..sales_n {
+        let path = "sales/archive/regional-account-digest-${base.fmt(i + 1, "03")}.md"
+        let _ = sales.insert(path, build_sales_doc(mut rng, i + 1))
+    }
+    let _ = out.insert("sales-brain", sales)
+
+    let ops: sorted.Map<str, str> = sorted.Map.new()
+    for i in 0..ops_n {
+        let path = "ops/archive/warehouse-batch-audit-${base.fmt(i + 1, "03")}.md"
+        let _ = ops.insert(path, build_ops_doc(mut rng, i + 1))
+    }
+    let _ = out.insert("ops-brain", ops)
+
+    out
+}
+
+priv const REGIONS: [str; 8] = [
+    "Pacific Northwest Corridor",
+    "Upper Midwest Distribution",
+    "Great Basin Mining Loop",
+    "Northern Plains Wind Belt",
+    "Central Valley Microgrid",
+    "Gulf Industrial Corridor",
+    "Appalachian Substation Ring",
+    "Intermountain Hydro Basin",
+]
+
+// Deliberately near-match distractor names that never collide with gold entities!
+priv const DISTRACTOR_CUSTOMERS: [str; 12] = [
+    "Northcrest Electric Co-op",
+    "Northridge Grid Partners",
+    "Redstone Quarry Holdings",
+    "Redpine Forestry Power",
+    "Cascading Waters Municipal",
+    "Summit Ridge Aggregates",
+    "Harborlight Container Terminal",
+    "Prairie Crest Energy",
+    "Ironpeak Cold Storage",
+    "Baltic Coast Logistics",
+    "Vanguard Water Treatment",
+    "Alpine Crest Ski Lifts",
+]
+
+priv const DISTRACTOR_OWNERS: [str; 8] = [
+    "Nolan Grant",
+    "Tessa Morales",
+    "Caleb Cho",
+    "Mina Takahashi",
+    "Owen Brooks",
+    "Kendra Shaw",
+    "Gavin Price",
+    "Aisha Bello",
+]
+
+priv const DISTRACTOR_PROJECTS: [str; 6] = [
+    "Project Horizon (Dashboard UI refresh)",
+    "Project Halcyon (Antenna bracket redesign)",
+    "Project Meridian (Billing export CSV)",
+    "Project Solstice (Battery thermal sticker)",
+    "Project Vantage (Installer mobile checklist)",
+    "Project Cobalt (PCB silkscreen cleanup)",
+]
+
+priv fn build_eng_doc(mut rng: Rng, idx: u64) -> str {
+    let place = rng.pick(REGIONS)
+    let author = rng.pick(DISTRACTOR_OWNERS)
+    let proj = rng.pick(DISTRACTOR_PROJECTS)
+    let month = rng.range(1, 10)
+    let day = rng.range(1, 28)
+    let s = "---\ntitle: \"Field Telemetry & Reliability Digest #${base.fmt(idx, "03")} — ${place}\"\ndate: 2026-${base.fmt(month, "02")}-${base.fmt(day, "02")}\nauthor: $author\n---\n# Field Telemetry Digest #${base.fmt(idx, "03")} — ${place}\n\nRoutine archival capture for ${place}, compiled by $author in support of $proj.\n\n"
+    for section in 1..=8u64 {
+        let cust = rng.pick(DISTRACTOR_CUSTOMERS)
+        let nodes = rng.range(18, 220)
+        let rssi = rng.range(82, 118)
+        let drop_bp = rng.range(1, 24)
+        let lat_ms = rng.range(410, 1890)
+        let volts = rng.range(345, 368)
+        let temp_c = rng.range(4, 41)
+        s.push("## Site Segment $section: $cust\n- Monitored $nodes field sensors across feeder cluster $idx-$section with median LoRa RSSI -$rssi dBm and frame loss 0.${base.fmt(drop_bp, "02")}%.\n- Gateway packet forwarding p95 held at $lat_ms ms over primary LTE-M carrier; backup SIM standby check passed with zero manual intervention.\n- Median cell voltage measured ${volts / 100}.${base.fmt(volts % 100, "02")} V at enclosure ambient $temp_c°C; no abnormal vibration spectra or capacitor ESR drift detected.\n- Routine ClickHouse rollup queries for $cust completed within tenant memory bounds; archival Parquet chunks verified against SHA-256 manifests.\n- Follow-up note by $author: scheduled quarterly bracket torque inspection and routine antenna VSWR sweep with field crew next month.\n\n")
+    }
+    s
+}
+
+priv fn build_sales_doc(mut rng: Rng, idx: u64) -> str {
+    let cust = rng.pick(DISTRACTOR_CUSTOMERS)
+    let rep = rng.pick(DISTRACTOR_OWNERS)
+    let place = rng.pick(REGIONS)
+    let month = rng.range(1, 10)
+    let day = rng.range(1, 28)
+    let s = "---\ntitle: \"Account Activity & Pipeline Digest #${base.fmt(idx, "03")} — $cust\"\ndate: 2026-${base.fmt(month, "02")}-${base.fmt(day, "02")}\nowner: $rep\n---\n# Regional Account Digest #${base.fmt(idx, "03")} — $cust\n\nArchival commercial notes for $cust (${place}), logged by $rep.\n\n"
+    for touch in 1..=8u64 {
+        let other = rng.pick(DISTRACTOR_CUSTOMERS)
+        let sensors = rng.range(30, 310)
+        let arr_k = rng.range(24, 140)
+        let disc = rng.range(3, 9)
+        s.push("## Touchpoint $touch: Quarterly Check-in & Scoping\n- Reviewed fleet expansion sizing (~$sensors standard sensors, est. $$${arr_k}k ARR) under standard list terms with $disc% annual-prepay consideration.\n- Customer operations team asked how $other stages spare brackets across remote substations; shared generic onboarding checklist and standard SLA brochure.\n- Procurement confirmed standard Net-30 invoicing and routine certificate-of-insurance renewal; no custom engineering exceptions or non-standard SLAs requested.\n- Action logged by $rep: send updated training slide deck and confirm attendance for next regional user roundtable in ${place}.\n\n")
+    }
+    s
+}
+
+priv fn build_ops_doc(mut rng: Rng, idx: u64) -> str {
+    let place = rng.pick(REGIONS)
+    let lead = rng.pick(DISTRACTOR_OWNERS)
+    let month = rng.range(1, 10)
+    let day = rng.range(1, 28)
+    let s = "---\ntitle: \"Fulfillment & Supply Audit #${base.fmt(idx, "03")} — ${place}\"\ndate: 2026-${base.fmt(month, "02")}-${base.fmt(day, "02")}\nowner: $lead\n---\n# Fulfillment & Supply Audit #${base.fmt(idx, "03")}\n\nRoutine archival supply-chain lot record compiled by $lead covering regional kits shipped to ${place}.\n\n"
+    for lot in 1..=8u64 {
+        let cust = rng.pick(DISTRACTOR_CUSTOMERS)
+        let boxes = rng.range(6, 48)
+        let cable_glands = rng.range(40, 320)
+        let din_rails = rng.range(12, 95)
+        s.push("## Lot Check $lot: Kit Batch K-${base.fmt(idx, "03")}-$lot\n- Packed $boxes weatherized mounting kits ($cable_glands cable glands, $din_rails DIN-rail clips, desiccant packs, and tamper seals) destined for $cust.\n- Barcode manifest matched packing slip 100%; electrostatic bag integrity and torque-wrench calibration stickers verified prior to pallet wrap.\n- Standard freight carrier pickup logged cleanly within normal warehouse schedule; zero transit damage claims reported on delivery receipt.\n- Archival sign-off by $lead: retain lot traceability sheet for standard warranty audit window.\n\n")
+    }
+    s
+}
+

@@ -1,0 +1,216 @@
+///! OpenBao's state directory, and the config it starts with.
+namespace fragment.devstack.openbao
+
+/// Where everything in a state directory is.
+@derive(Eq)
+pub struct Layout {
+    pub dir: str,
+}
+
+pub fn Layout.seal_key(me: Layout) -> str {
+    paths.join(me.dir, "seal.key")
+}
+
+pub fn Layout.admin_role_id(me: Layout) -> str {
+    paths.join(me.dir, "admin.role-id")
+}
+
+pub fn Layout.admin_secret_id(me: Layout) -> str {
+    paths.join(me.dir, "admin.secret-id")
+}
+
+pub fn Layout.cell_token(me: Layout) -> str {
+    paths.join(me.dir, "cell.token")
+}
+
+pub fn Layout.data(me: Layout) -> str {
+    paths.join(me.dir, "data")
+}
+
+pub fn Layout.config(me: Layout) -> str {
+    paths.join(me.dir, "openbao.hcl")
+}
+
+pub fn Layout.log(me: Layout) -> str {
+    paths.join(me.dir, "openbao.log")
+}
+
+/// The audit log, when the stack keeps one (`Options::audit`).
+pub fn Layout.audit(me: Layout) -> str {
+    paths.join(me.dir, "audit.log")
+}
+
+/// A secret file: made with `make`'s bytes on first use (0600 from its
+/// creation), else read as it is. One others may read, or empty, is refused.
+fn secret_file(path: str, make: || -> Vec<u8>) -> Vec<u8> needs { os.All } fails { OpenBaoError } {
+    if files.exists(path) {
+        let mode = (files.metadata(path) catch { e => fail io_error("stat $path", e) }).mode & 0o777
+        if mode & 0o077 != 0 {
+            fail OpenBaoError.BadFile { path: path.clone(), detail: "mode ${base.fmt(mode, "o")}: a secret must be readable by its owner alone (chmod 600 it)" }
+        }
+        let bytes = files.read(path) catch { e => fail io_error("read $path", e) }
+        if bytes.len() == 0 {
+            fail OpenBaoError.BadFile { path: path.clone(), detail: "empty" }
+        }
+        return bytes
+    }
+    let bytes = make()
+    let f = files.Open { write: true, create_new: true, mode: 0o600, ..files.how() }.open(path) catch { e => fail io_error("create $path", e) }
+    let written = try f.write_all(bytes)
+    f.close()
+    (move written)? catch { e => fail io_error("write $path", e) }
+    bytes
+}
+
+/// `s.into_bytes()`.
+fn bytes_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(s)
+    out
+}
+
+/// Whether a path can go in OpenBao's config as a quoted string.
+fn plain_path(p: str) -> bool {
+    let plain = paths.is_absolute(p) && !p.contains("\"") && !p.contains("\\") && !p.contains("$${") && !p.contains("%{")
+    for c in p.chars() {
+        plain = plain && !base.is_control(c)
+    }
+    plain
+}
+
+/// The state directory, ready for a start: made (0700) with its seal key
+/// and the admin's credentials on first use, and each checked after. A
+/// directory whose data is there without its seal key or credentials is
+/// refused: nothing could open it, or reach it.
+pub fn prepare(dir: str) -> Layout needs { os.All } fails { OpenBaoError } {
+    let dir = absolute(dir) catch { e => fail io_error("resolve $dir", e) }
+    if !plain_path(dir) {
+        fail OpenBaoError.BadPath(dir)
+    }
+    let layout = Layout { dir: dir.clone() }
+    if files.exists(layout.data()) {
+        for f in [layout.seal_key(), layout.admin_role_id(), layout.admin_secret_id()] {
+            if !files.exists(f) {
+                fail OpenBaoError.BadFile {
+                    path: f.clone(),
+                    detail: "is gone, and ${layout.data()} holds data only it opens or reaches: remove $dir to start again (the stack seeds every secret again)",
+                }
+            }
+        }
+    }
+    files.create_dir_all(layout.data()) catch { e => fail io_error("create ${layout.data()}", e) }
+    for d in [dir, layout.data()] {
+        files.set_mode(d, 0o700) catch { e => fail io_error("chmod $d", e) }
+    }
+    let key = secret_file(layout.seal_key(), { => fragment.devstack.random(SEAL_KEY_BYTES) })?
+    if key.len() != SEAL_KEY_BYTES {
+        fail OpenBaoError.BadFile { path: layout.seal_key(), detail: "${key.len()} bytes: the static seal's key is $SEAL_KEY_BYTES raw bytes" }
+    }
+    for f in [layout.admin_role_id(), layout.admin_secret_id()] {
+        let id = secret_file(f, { => bytes_of(fragment.devstack.random_hex(32)) })?
+        if !id.all({ b => std.text.is_ascii_alnum(b) }) || id.len() > 128 {
+            fail OpenBaoError.BadFile { path: f.clone(), detail: "not an id: 1 to 128 ASCII letters and digits" }
+        }
+    }
+    layout
+}
+
+/// `std::path::absolute(p)`: from the current directory, `.` parts left out
+/// and links followed nowhere below it.
+priv fn absolute(p: str) -> str needs { os.All } fails { os.Error } {
+    if p == "" {
+        fail os.error(.InvalidInput, "cannot make an empty path absolute")
+    }
+    let whole = if paths.is_absolute(p) { p } else { paths.join(files.canonicalize(".")?, p) }
+    let at = "/"
+    for part in paths.components(whole) {
+        at = paths.join(at, part)
+    }
+    at
+}
+
+/// The static seal's key id: named from the key itself, as OpenBao asks
+/// (a new key is a new id).
+priv fn seal_key_id(layout: Layout) -> str needs { os.All } fails { OpenBaoError } {
+    let key = files.read(layout.seal_key()) catch { e => fail io_error("read ${layout.seal_key()}", e) }
+    "fragment-${fragment.devstack.node.sha256_hex(key)[..16]}"
+}
+
+/// A string as HCL quotes it.
+fn quoted(s: str) -> str {
+    assert !s.contains("$${") && !s.contains("%{") // no template sequence in {s:?}
+    let out = "\""
+    for c in s.chars() {
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '"' {
+            out.push("\\\"")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else {
+            assert !base.is_control(c) // no control character in {s:?}
+            out.push_char(c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// The cell's policy: read each secret under the mount, and nothing else.
+pub fn cell_policy() -> str {
+    "path \"$MOUNT/data/*\" { capabilities = [\"read\"] }\n"
+}
+
+/// The stack's: write and read the secrets under the mount (never delete
+/// them, never their history), and make and renew the cell's tokens.
+pub fn admin_policy() -> str {
+    "path \"$MOUNT/data/*\" { capabilities = [\"create\", \"update\", \"read\"] }\npath \"auth/token/create/$CELL_ROLE\" { capabilities = [\"update\"] }\npath \"auth/token/renew\" { capabilities = [\"update\"] }\n"
+}
+
+/// OpenBao's config for the stack: on loopback at `port`, its data and
+/// seal key in `layout`, an audit log there when `audit`, and the requests
+/// that initialise it on its first start.
+pub fn render_config(layout: Layout, port: u16, audit: bool) -> str needs { os.All } fails { OpenBaoError } {
+    let key_id = seal_key_id(layout)?
+    let c = ""
+    c.push("# Rendered at each start by fragment's dev stack (crates/devstack/src/openbao.rs).\n")
+    c.push("ui = false\ndisable_clustering = true\nlog_level = \"info\"\n")
+    c.push("api_addr = \"http://127.0.0.1:$port\"\n")
+    c.push("listener \"tcp\" {\n  address = \"127.0.0.1:$port\"\n  tls_disable = true\n}\n")
+    c.push("storage \"pebbledb\" {\n  path = ${quoted(layout.data())}\n}\n")
+    c.push("seal \"static\" {\n  current_key_id = ${quoted(key_id)}\n  current_key = ${quoted("file://${layout.seal_key()}")}\n}\n")
+    if audit {
+        c.push("audit \"file\" \"fragment\" {\n  description = \"every request, its secrets HMAC'd\"\n  options {\n    file_path = ${quoted(layout.audit())}\n  }\n}\n")
+    }
+    // the first start alone: the mount, the policies, the cell's token
+    // role, and the stack's AppRole; then OpenBao revokes the root token
+    c.push("initialize \"fragment\" {\n")
+    c.push(request("mount", "sys/mounts/$MOUNT", "{ type = \"kv\", options = { version = \"2\" }, description = \"fragment's deployment secrets\" }"))
+    c.push(request("cell-policy", "sys/policies/acl/$CELL_POLICY", "{ policy = ${quoted(cell_policy())} }"))
+    c.push(request("admin-policy", "sys/policies/acl/$ADMIN_POLICY", "{ policy = ${quoted(admin_policy())} }"))
+    c.push(request(
+        "cell-role",
+        "auth/token/roles/$CELL_ROLE",
+        "{ allowed_policies = [\"$CELL_POLICY\"], orphan = true, renewable = true, token_period = \"$CELL_TOKEN_PERIOD\", token_no_default_policy = true, token_type = \"service\" }",
+    ))
+    c.push(request("approle", "sys/auth/approle", "{ type = \"approle\" }"))
+    c.push(request(
+        "admin-role",
+        "auth/approle/role/$ADMIN_ROLE",
+        "{ token_policies = [\"$ADMIN_POLICY\"], token_no_default_policy = true, token_ttl = \"15m\", token_max_ttl = \"1h\", secret_id_ttl = \"0\", secret_id_num_uses = 0 }",
+    ))
+    c.push(request("admin-role-id", "auth/approle/role/$ADMIN_ROLE/role-id", "{ role_id = ${read_from(layout.admin_role_id())} }"))
+    c.push(request("admin-secret-id", "auth/approle/role/$ADMIN_ROLE/custom-secret-id", "{ secret_id = ${read_from(layout.admin_secret_id())} }"))
+    c.push("}\n")
+    c
+}
+
+/// A value OpenBao reads from the file at `path`.
+priv fn read_from(path: str) -> str {
+    "{ eval_type = \"string\", eval_source = \"file\", path = ${quoted(path)} }"
+}
+
+/// One request of the first start's.
+priv fn request(name: str, path: str, data: str) -> str {
+    "  request \"$name\" {\n    operation = \"update\"\n    path = ${quoted(path)}\n    data = $data\n  }\n"
+}

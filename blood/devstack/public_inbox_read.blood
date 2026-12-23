@@ -1,0 +1,327 @@
+/// What the public inbox reads of a sender, and whether it may send it
+/// (public_inbox.blood says the whole of it).
+namespace fragment.devstack.public_inbox
+
+/// A delivery the proxy forwards: its fragment, its token if the query
+/// names one, the headers it passes on, and its body.
+@derive(Eq)
+pub struct Delivery {
+    pub fragment: str,
+    pub token: Option<str>,
+    pub sender: std.sys.IpAddr,
+    pub headers: Vec<(str, Vec<u8>)>,
+    pub body: Vec<u8>,
+}
+
+/// The fragment and token a request target names, if it is
+/// `/api/f/<full name>/inbox` with no query or `t=<token>`: anything else
+/// (another path or query, a label, an encoding, a dot segment, an absolute
+/// or asterisk form) is no route.
+pub fn route(target: str) -> (str, Option<str>) fails { Refusal } {
+    let (path, query) = match base.split_once(target, "?") {
+        .Some((p, q)) => (p, Option.Some(q)),
+        .None => (target.clone(), Option<str>.None),
+    }
+    let before = "/api/f/"
+    let after = "/inbox"
+    // (`strip_prefix`, then `strip_suffix` of what is left)
+    if !path.starts_with(before) || path.len() < before.len() + after.len() || !path.ends_with(after) {
+        fail Refusal.NoRoute("not an app's inbox")
+    }
+    let name = path[before.len()..path.len() - after.len()].clone()
+    if !fragment.proto.valid_fragment_name(name) {
+        fail Refusal.NoRoute("names no fragment in full")
+    }
+    let token: Option<str> = match query {
+        .None => .None,
+        .Some(q) => {
+            let t = if q.starts_with("t=") { q[2..q.len()].clone() } else { "" }
+            if !(t.len() >= 1 && t.len() <= 128 && std.bytes.of_str(t).all({ b => std.text.is_ascii_alnum(b) })) {
+                fail Refusal.NoRoute("a query other than t=<token>")
+            }
+            .Some(t)
+        }
+    }
+    (name, token)
+}
+
+/// Whether a header is passed on: one an inbox may read (lower case, not
+/// the platform's or a browser's), and none in `DROPPED`; the content type
+/// and the inbox token's are passed on by name.
+pub fn passed(name: str) -> bool {
+    name == "content-type"
+        || name == TOKEN_HEADER
+        || (fragment.core.manifest.inbox_header_ok(name) && !seq.has(DROPPED, name) && !DROPPED_PREFIXES.any({ p => name.starts_with(p) }))
+}
+
+/// The sender a request's `X-Forwarded-For` names (tailscaled sets it to
+/// one address): exactly one such header, its last address. An IPv6
+/// sender is counted by its /64, which one host may hold whole.
+pub fn sender(values: [Vec<u8>]) -> std.sys.IpAddr fails { Refusal } {
+    if values.len() != 1 {
+        fail Refusal.Malformed("not exactly one X-Forwarded-For")
+    }
+    let text = base.utf8(values[0]) catch { _ => fail Refusal.Malformed("an X-Forwarded-For not in ASCII") }
+    let last = match base.rsplit_once(text, ",") {
+        .Some((_, last)) => base.trimmed(last),
+        .None => base.trimmed(text),
+    }
+    std.sys.IpAddr.parse(last) catch { _ => fail Refusal.Malformed("an X-Forwarded-For that names no address") }
+}
+
+priv fn share_key(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    match ip {
+        .V4(_) => ip,
+        .V6(v6) => {
+            let o = v6.octets()
+            .V6(std.sys.Ipv6Addr.from_octets([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], 0, 0, 0, 0, 0, 0, 0, 0]))
+        }
+    }
+}
+
+/// Each sender's share: a token bucket, `burst` deep, refilled at
+/// `per_second`.
+struct Senders {
+    buckets: sorted.Map<std.sys.IpAddr, Bucket>,
+}
+
+/// What a sender has left, as of when.
+@derive(Copy)
+struct Bucket {
+    tokens: f64,
+    at: u64,
+}
+
+fn Senders.new() -> Senders {
+    Senders { buckets: sorted.Map.new<std.sys.IpAddr, Bucket>() }
+}
+
+/// Whether `who` may send one more now.
+fn Senders.take(mut me: Senders, limits: Limits, who: std.sys.IpAddr, now: u64) -> bool {
+    let who = share_key(who)
+    if !me.buckets.contains(who) && me.buckets.len() >= limits.senders {
+        // bounded: `senders` entries
+        let idle: Option<(std.sys.IpAddr, u64)> = .None
+        for (k, b) in me.buckets.entries_view() {
+            if idle is .None || (idle is .Some((_, at)) && b.at < at) {
+                idle = .Some((k, b.at))
+            }
+        }
+        if idle is .Some((k, _)) {
+            let _ = me.buckets.remove(k)
+        }
+    }
+    let was = me.buckets.get(who) ?? Bucket { tokens: limits.burst, at: now }
+    let since = if now > was.at { now - was.at } else { 0 }
+    let seconds = (since / 1_000_000_000).to_f64() + (since % 1_000_000_000).to_f64() / 1_000_000_000.0
+    let full = was.tokens + seconds * limits.per_second
+    let refilled = if full < limits.burst { full } else { limits.burst }
+    let may = refilled >= 1.0
+    let _ = me.buckets.insert(who, Bucket { tokens: if may { refilled - 1.0 } else { refilled }, at: now })
+    may
+}
+
+/// Refusals since the last line said them, and when that was.
+struct Quiet {
+    said: Option<u64>,
+    refused: u64,
+}
+
+fn Quiet.new() -> Quiet {
+    Quiet { said: .None, refused: 0 }
+}
+
+/// How often refusals are said, at most.
+const REFUSALS_SAID_EVERY: u64 = 60_000_000_000
+
+/// One more refused at `now`: how many to say now (this one and those
+/// unsaid before it), or none while a line said some within the
+/// minute. The first ever is said at once.
+fn Quiet.refuse(mut me: Quiet, now: u64) -> Option<u64> {
+    me.refused += 1
+    if me.said is .Some(t) && now < t + REFUSALS_SAID_EVERY {
+        return .None
+    }
+    me.said = .Some(now)
+    let n = me.refused
+    me.refused = 0
+    .Some(n)
+}
+
+/// A request refused: counted, and said with the latest's reason once
+/// a minute at most.
+fn Common.refused_quietly(me: Common, why: str) needs { task.All } {
+    let now = clock.now()
+    let said = me.counts.with_mutex({ mut n => n.quiet.refuse(now) })
+    if said is .Some(n) {
+        says("public inbox: refused $n request(s) since the last such line, the latest $why")
+    }
+}
+
+/// One more of `who`'s open, unless it has its most open already: whose
+/// place it is, for `closes`.
+priv fn Common.opens(me: Common, who: std.sys.IpAddr) -> std.sys.IpAddr fails { Refusal } {
+    let key = share_key(who)
+    let most = me.limits.per_sender_open
+    let taken = me.counts.with_mutex({ mut n => {
+        let held = n.open.get(key) ?? 0
+        if held < most {
+            let _ = n.open.insert(key, held + 1)
+        }
+        held < most
+    } })
+    if !taken {
+        fail Refusal.OverShare
+    }
+    key
+}
+
+/// One request of a sender's let go, as it ends.
+fn Common.closes(me: Common, key: std.sys.IpAddr) {
+    me.counts.with_mutex({ mut n => {
+        let held = n.open.get(key) ?? 0
+        if held > 1 {
+            let _ = n.open.insert(key, held - 1)
+        } else {
+            let _ = n.open.remove(key)
+        }
+    } })
+}
+
+/// Reads a request from `conn`: its delivery, held open as its sender's
+/// until `closes` is told the key beside it, or why not. A sender's share is
+/// taken as soon as its head names it, before its route is read, so every
+/// request it sends counts; its place among its open ones, before its body
+/// is read.
+priv fn read_request(conn: net.Stream, common: Common) -> (Delivery, std.sys.IpAddr) needs { task.All } fails { Refusal } {
+    let buf: Vec<u8> = []
+    let chunk = Vec.zeroed_u8(4096)
+    let (head_len, told) = read_head(conn, common, mut buf, mut chunk)?
+    if head_len > HEAD_MAX {
+        fail Refusal.HeadTooLarge
+    }
+    let key = common.opens(told.sender)?
+    match (try rest_of(conn, buf, mut chunk, head_len, told)) {
+        .Ok(body) => (Delivery { fragment: told.fragment, token: told.token, sender: told.sender, headers: told.headers, body }, key),
+        .Err(r) => {
+            common.closes(key)
+            fail r
+        }
+    }
+}
+
+/// A request's head, read from `conn` into `buf` with whatever came after it
+/// in the same read: how long it is, and what it says.
+priv fn read_head(conn: net.Stream, common: Common, mut buf: Vec<u8>, mut chunk: Vec<u8>) -> (u64, Told) needs { task.All } fails { Refusal } {
+    conn.deadline(clock.after(READ_WAIT))
+    // bounded: HEAD_MAX bytes, READ_WAIT
+    loop {
+        let n = read_some(conn, mut chunk)?
+        if n == 0 {
+            fail Refusal.Malformed("closed before its head ended")
+        }
+        buf.push_bytes(chunk[0..n])
+        match (try Asked.read(buf, HEADERS_MAX)) {
+            .Ok(asked) => {
+                let told = head(asked, common)?
+                return (asked.len, told)
+            }
+            .Err(.Partial) => if buf.len() >= HEAD_MAX {
+                fail Refusal.HeadTooLarge
+            },
+            .Err(.TooManyHeaders) => fail Refusal.HeadTooLarge,
+            .Err(.Other) => fail Refusal.Malformed("not an HTTP/1.1 request"),
+        }
+    }
+}
+
+/// A request's body, after the `head_len` bytes of its head in `buf`.
+priv fn rest_of(conn: net.Stream, buf: [u8], mut chunk: Vec<u8>, head_len: u64, told: Told) -> Vec<u8> needs { task.All } fails { Refusal } {
+    if told.expect_continue && buf.len() == head_len {
+        conn.deadline(clock.after(WRITE_WAIT))
+        conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n") catch { _ => fail Refusal.Malformed("closed before its body") }
+    }
+    // the body: `length` bytes after the head, and nothing past them read
+    let body: Vec<u8> = []
+    body.push_bytes(buf[head_len..std.num.min(buf.len(), head_len + told.length)])
+    conn.deadline(clock.after(READ_WAIT))
+    // bounded: `length` (at most BODY_MAX) bytes, READ_WAIT
+    while body.len() < told.length {
+        let want = std.num.min(told.length - body.len(), chunk.len())
+        let n = read_some(conn, mut chunk[0..want])?
+        if n == 0 {
+            fail Refusal.Malformed("closed before its body ended")
+        }
+        body.push_bytes(chunk[0..n])
+    }
+    body
+}
+
+/// What a request's head says: its delivery but its body, its body's
+/// length, and whether it waits for a 100 Continue.
+priv struct Told {
+    fragment: str,
+    token: Option<str>,
+    sender: std.sys.IpAddr,
+    headers: Vec<(str, Vec<u8>)>,
+    length: u64,
+    expect_continue: bool,
+}
+
+priv fn head(req: Asked, common: Common) -> Told needs { task.All } fails { Refusal } {
+    if req.minor != 1 {
+        fail Refusal.Malformed("not HTTP/1.1")
+    }
+    let who = sender(req.named("x-forwarded-for"))?
+    let (limits, now) = (common.limits, clock.now())
+    if !common.counts.with_mutex({ mut n => n.senders.take(limits, who, now) }) {
+        fail Refusal.OverShare
+    }
+    if req.method != "POST" {
+        fail Refusal.NoRoute("a method other than POST")
+    }
+    let (fragment, token) = route(req.path)?
+    if token.is_some() && !req.named(TOKEN_HEADER).is_empty() {
+        fail Refusal.Malformed("the inbox token twice, in the query and its header")
+    }
+    if !req.named("transfer-encoding").is_empty() {
+        fail Refusal.Malformed("a Transfer-Encoding: a body of Content-Length bytes alone")
+    }
+    if !req.named("upgrade").is_empty() {
+        fail Refusal.NoRoute("an upgrade")
+    }
+    let lengths = req.named("content-length")
+    if lengths.is_empty() {
+        fail Refusal.NoLength
+    }
+    if lengths.len() > 1 || lengths[0].is_empty() || lengths[0].len() > 10 || !lengths[0].all({ c => std.text.is_ascii_digit(c) }) {
+        fail Refusal.Malformed("not exactly one Content-Length, in digits")
+    }
+    let length = nums.read_u64(std.text.from_utf8_lossy(lengths[0])) ?? fail Refusal.Malformed("a Content-Length past reading")
+    if length > BODY_MAX {
+        fail Refusal.TooLarge
+    }
+    let expects = req.named("expect")
+    if expects.len() > 1 || (expects.len() == 1 && !std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(expects[0]), "100-continue")) {
+        fail Refusal.Expectation
+    }
+    let headers: Vec<(str, Vec<u8>)> = []
+    for (name, value) in req.headers {
+        let name = std.text.ascii_lower_str(name)
+        if passed(name) {
+            if !value.all({ c => c == '\t' || (c >= 32 && c != 127) }) {
+                fail Refusal.Malformed("a header value HTTP doesn't allow")
+            }
+            headers.push((name, value.clone()))
+        }
+    }
+    Told { fragment, token, sender: who, headers, length, expect_continue: expects.len() == 1 }
+}
+
+/// Reads what `conn` has, waiting until its deadline at most.
+priv fn read_some(conn: net.Stream, mut buf: [u8]) -> u64 needs { task.All } fails { Refusal } {
+    match (try conn.read(mut buf)) {
+        .Ok(n) => n,
+        .Err(e) => if e.kind is .WouldBlock | .TimedOut { fail Refusal.Slow } else { fail Refusal.Malformed("its connection failed") },
+    }
+}

@@ -1,0 +1,94 @@
+namespace fragment.core.phone
+
+priv fn png_of(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+    base.sure((try fragment.formats.png.encode(width, height, fragment.formats.png.Color.Rgba, rgba)), "a PNG written to memory")
+}
+
+priv fn read(bytes: [u8]) -> (u32, fragment.formats.png.Color, Vec<u8>) {
+    let info = base.sure((try fragment.formats.png.read_info(bytes, 64 * 1024 * 1024)), "a PNG")
+    let f = base.sure((try info.frame(bytes, false)), "a PNG")
+    (info.width, f.color, f.data.clone())
+}
+
+priv fn at(buf: [u8], px: u32, x: u32, y: u32) -> [u8; 3] {
+    let i = ((y * px + x) * 3).to_u64()
+    [buf[i], buf[i + 1], buf[i + 2]]
+}
+
+/// Goal: a phone's icon is the size asked and opaque, its object inside
+/// the tile. Method: a solid red icon, read back at its middle and corner.
+test "an icon sits on its tile" {
+    let red = png_of(256, 256, seq.flat_map(seq.repeat(255u8, 256 * 256), { on => [on, 0, 0, on].to_vec() }))
+    for px in [APPLE_PX, MANIFEST_PX[0], MANIFEST_PX[1]] {
+        let (width, color, buf) = read(icon_png(.Some(red.clone()), "todo", px))
+        assert (width, color) == (px, fragment.formats.png.Color.Rgb) // no alpha: a phone would fill it
+        assert at(buf, px, px / 2, px / 2) == [255, 0, 0]
+        assert at(buf, px, 1, 1) == TILE
+    }
+}
+
+/// Goal: nothing shows through. Method: a wholly transparent icon is the
+/// bare tile, and bytes that are no PNG are the glyph, as none is.
+test "a transparent icon is its tile and an unreadable one the glyph" {
+    let clear = png_of(4, 4, seq.repeat(0u8, 64))
+    assert at(read(icon_png(.Some(clear), "todo", 192)).2, 192, 96, 96) == TILE
+    assert icon_png(.Some(b"not a png"), "todo", 192) == icon_png(.None, "todo", 192)
+    assert color_of("todo") != color_of("notes") // a label's own colour
+}
+
+/// Goal: only the platform's sizes are made. Method: each, and others.
+test "an icons address names a size of the platforms" {
+    for (path, want) in [("__app-icon-180.png", Option.Some(180u32)), ("__app-icon-512.png", .Some(512)), ("__app-icon-100000.png", .None), ("__app-icon-.png", .None), ("app-icon-180.png", .None)] {
+        assert icon_px(path) == want // {path}
+    }
+}
+
+/// Goal: a title is text in its page and its manifest. Method: one with
+/// markup and a quote.
+test "a title is text" {
+    let page = page("x--abcd", "A \"<b>\" app", "AAAA")
+    assert page.contains("data-title=\"A &quot;&lt;b&gt;&quot; app\"") && !page.contains("<b>")
+    assert page.contains("crossorigin=\"use-credentials\"") // a members-only fragment's manifest is asked for signed in
+    let m = manifest("A \"<b>\" app", "abc")
+    assert (js.at(m, "name").as_str(), js.at(m, "display").as_str(), js.array(js.at(m, "icons")).map({ move icons => icons.len() })) == (.Some("A \"<b>\" app"), .Some("standalone"), .Some(4u64))
+}
+
+/// The pixels of an icon, as one digest.
+priv fn pixels(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(read(bytes).2))
+}
+
+/// Not in the Rust: every pixel of the icons it makes (crates/core's
+/// `icon_png`, decoded), without an icon and with the four cutouts of
+/// icon's fixtures. The files differ, each deflated its own way.
+test "every pixel is the rusts" {
+    for (label, px, want) in [
+        ("todo", 180u32, "81b1a72f8e8e8f56042257a61ccb3b7f4cc3c52a8f40557f6a59ed79a89739b7"),
+        ("notes", 180, "19695da3b2b638e1db2178a6c92da598123075221d7388660419a85d4eb4184f"),
+        ("café", 180, "81b1a72f8e8e8f56042257a61ccb3b7f4cc3c52a8f40557f6a59ed79a89739b7"),
+        ("todo", 192, "bae52db00818f57d97868142015b26ca04074e31334bc139452a54a3971700e6"),
+        ("notes", 192, "cc21993cb650f80e27bbfdbaaada1ab7cc060eca2c691a01318319742793f1fd"),
+        ("café", 192, "bae52db00818f57d97868142015b26ca04074e31334bc139452a54a3971700e6"),
+        ("todo", 512, "a3c4b5e97cc96da325e18c871031ede89294aa42d0389540ef9a9da37ffc502a"),
+        ("notes", 512, "e8518b947651b51208bcf6c7f543bb8e23d4b30682a6083ae8376b7ebe281448"),
+        ("café", 512, "a3c4b5e97cc96da325e18c871031ede89294aa42d0389540ef9a9da37ffc502a"),
+    ] {
+        assert pixels(icon_png(.None, label, px)) == want // {label} {px}
+    }
+    for (cutout, px, want) in [
+        ("apple", 180u32, "1c410daa35d6ae0ba0b4fb30eac92cf553b321129baf927d90916cb40fe207e8"),
+        ("notepad", 180, "8d3b8d27de3829f15930a49f8b7e36e41e2b81026291e64c87854d37897cf153"),
+        ("square", 180, "9e554b89f86a44ef1d5c33d7475188f6d552505ba613a69d9fd52f27aaddf67b"),
+        ("scattered", 180, "e24b04b136b70fd9e16b3858a5c92c53300bd089e18b335e69093941561a60c3"),
+        ("apple", 192, "d9eec785380e10a4878ee4c1f7ea8e4e14bdd21fafec15ae2ff2581d56d0f9d2"),
+        ("notepad", 192, "0af99a1e48d6dfb4ad577fff4a67711a357b15d10c53d26d6cdfbec1de59f0a0"),
+        ("square", 192, "a0fb8edf0e79e9e49258ab9a5c5f841ee61822e5434154ef68cbb358d002d0b9"),
+        ("scattered", 192, "5ef91c48bd200fdb8cf4d8fdc8f054e4fa2427da4a33e906e5745b102d5ad4c9"),
+        ("apple", 512, "df06e36fcf49c358f4c387ed7f147e2ca896d3a52c955e039ce905efae58eb50"),
+        ("notepad", 512, "eaa89795d40b4b86aed35331612032388a44c09192e8f867a1a76a99b7447311"),
+        ("square", 512, "4636e13becdff1033c15322f17b05c07c9273eb4194fb512ee5a242ef70c4572"),
+        ("scattered", 512, "7c8a30d5879a5645a8b2c165fc3df4bdeb27bac9bbae06da36f733b0e340756b"),
+    ] {
+        assert pixels(icon_png(.Some(fragment.core.icon.tests.fixture(cutout)), "todo", px)) == want // {cutout} {px}
+    }
+}

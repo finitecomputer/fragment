@@ -1,0 +1,18 @@
+/// LanceDB OSS, as the search service would hold a fragment's sections: one
+/// table, BM25F over its text columns (title, headings, context, body, one
+/// virtual field with the brain's weights, as FTS5 weighs its columns: its
+/// per-column `MultiMatch` scored far worse on the benchmark's corpus), an
+/// indexed vector column by cosine, and its own hybrid query (both legs,
+/// fused by reciprocal rank, k = 60).
+///
+/// None of it is ported: LanceDB is a Rust crate (Arrow, DataFusion, Lance)
+/// with no C interface to call from here. `run` leaves its three systems, its
+/// rows of the report and its half of the freshness check out and says so;
+/// what reaches for one all the same stops.
+namespace fragment.bench_search.lance
+
+/// Where `lance::Lance::{create, put_page, delete_page, optimize, reopen,
+/// fts, nearest, hybrid}` would be.
+pub fn missing<T>(what: str) -> T {
+    base.broken("not ported: LanceDB's $what (bench/search/src/lance.rs)")
+}

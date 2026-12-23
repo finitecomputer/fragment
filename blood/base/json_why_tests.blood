@@ -1,0 +1,116 @@
+namespace js.fault
+
+/// serde_json 1.0.157's words for each, printed by the crate itself.
+test "a text that is no JSON is refused in serde_json's words" {
+    let cases: Vec<(str, str)> = [
+        ("[", "EOF while parsing a list at line 1 column 1"),
+        (" [", "EOF while parsing a list at line 1 column 2"),
+        ("[{\"b\":[[ ", "EOF while parsing a list at line 1 column 9"),
+        ("[-2.5,\n [\n ]\n ", "EOF while parsing a list at line 4 column 1"),
+        ("[1\t", "EOF while parsing a list at line 1 column 3"),
+        ("\"", "EOF while parsing a string at line 1 column 1"),
+        ("\n \"b0}", "EOF while parsing a string at line 2 column 5"),
+        ("\"k-0", "EOF while parsing a string at line 1 column 4"),
+        ("\"\\u1e40000e", "EOF while parsing a string at line 1 column 11"),
+        ("[\"s\",\n 1e3,\n {\"c", "EOF while parsing a string at line 3 column 4"),
+        ("", "EOF while parsing a value at line 1 column 0"),
+        (" \t", "EOF while parsing a value at line 1 column 2"),
+        ("[{\"c\" :\n [1E+", "EOF while parsing a value at line 2 column 5"),
+        ("{\n \"b\": ", "EOF while parsing a value at line 2 column 6"),
+        ("12345678901234567890123E", "EOF while parsing a value at line 1 column 24"),
+        ("{", "EOF while parsing an object at line 1 column 1"),
+        ("[{\n", "EOF while parsing an object at line 2 column 0"),
+        ("[{\"a\"\n ", "EOF while parsing an object at line 2 column 1"),
+        (" [{\"c\"\n : []", "EOF while parsing an object at line 2 column 5"),
+        ("[1,{ \"b\"", "EOF while parsing an object at line 1 column 8"),
+        ("\"\u{1}", "control character (\\u0000-\\u001F) found while parsing a string at line 1 column 2"),
+        ("{\"\n", "control character (\\u0000-\\u001F) found while parsing a string at line 2 column 0"),
+        ("\"a\t\\.\"nul", "control character (\\u0000-\\u001F) found while parsing a string at line 1 column 3"),
+        ("[\"\t\\u00e9\",\n ", "control character (\\u0000-\\u001F) found while parsing a string at line 1 column 3"),
+        ("\"\n\\ud83d\\ude00\"", "control character (\\u0000-\\u001F) found while parsing a string at line 2 column 0"),
+        ("[0\\", "expected `,` or `]` at line 1 column 3"),
+        ("{\"c\"\n : [0, []\\n ]}", "expected `,` or `]` at line 2 column 10"),
+        ("[[]x ", "expected `,` or `]` at line 1 column 4"),
+        ("[0u1", "expected `,` or `]` at line 1 column 3"),
+        ("[1e3,\n [[ ]0,[-0 ]]]", "expected `,` or `]` at line 2 column 6"),
+        ("{\"c\":1[", "expected `,` or `}` at line 1 column 7"),
+        ("{ \"k\":\"b\": -2.5}", "expected `,` or `}` at line 1 column 10"),
+        ("{\"c\":1a}", "expected `,` or `}` at line 1 column 7"),
+        ("{ \"b\"\n :[]nul}", "expected `,` or `}` at line 2 column 5"),
+        ("{ \"b\" :1[1E+5,\n 1eE+5]}", "expected `,` or `}` at line 1 column 9"),
+        ("{ \"\"}", "expected `:` at line 1 column 5"),
+        ("{ \" :\"s\", \"c\"\n :", "expected `:` at line 1 column 7"),
+        ("{\"b0\"\n ]}", "expected `:` at line 2 column 2"),
+        ("{\"c\"\n \u{1}: \"\\ud83d\\ude00\"", "expected `:` at line 2 column 2"),
+        ("fe", "expected ident at line 1 column 2"),
+        ("[fal\\ud83dse]", "expected ident at line 1 column 5"),
+        ("fal-se", "expected ident at line 1 column 4"),
+        ("flse0", "expected ident at line 1 column 2"),
+        ("fals\\u12e", "expected ident at line 1 column 5"),
+        ("\u{1}", "expected value at line 1 column 1"),
+        ("ea3", "expected value at line 1 column 1"),
+        ("}null \\ude00", "expected value at line 1 column 1"),
+        ("\\n[\"a\"\"0", "expected value at line 1 column 1"),
+        ("],]:", "expected value at line 1 column 1"),
+        ("\"\\0", "invalid escape at line 1 column 3"),
+        ("\"\\ud83\\ud83dd\\u", "invalid escape at line 1 column 7"),
+        ("\"\\83d[\\ude00\"", "invalid escape at line 1 column 3"),
+        ("\"s\\u+d83d\"", "invalid escape at line 1 column 8"),
+        ("[[null,[\"\\u0e9\",0] ],", "invalid escape at line 1 column 15"),
+        ("-\u{1}", "invalid number at line 1 column 2"),
+        ("1E\\+5:", "invalid number at line 1 column 3"),
+        ("1e\t", "invalid number at line 1 column 3"),
+        ("1e\\ud83d1x}\\u12", "invalid number at line 1 column 3"),
+        ("-x2.5", "invalid number at line 1 column 2"),
+        ("{\u{1}", "key must be a string at line 1 column 2"),
+        ("{ .}", "key must be a string at line 1 column 3"),
+        ("{\\ude00}", "key must be a string at line 1 column 2"),
+        ("{\"c\"\n :\"s\",\nc\"\n : []}", "key must be a string at line 3 column 1"),
+        ("{\te1,1e400", "key must be a string at line 1 column 3"),
+        ("\"\\ude00", "lone leading surrogate in hex escape at line 1 column 7"),
+        ("\"a01\\ude00", "lone leading surrogate in hex escape at line 1 column 10"),
+        ("\"\\u1d83d\\ude00\"", "lone leading surrogate in hex escape at line 1 column 14"),
+        ("\"\\\\ud83dud83d\\ude00\"", "lone leading surrogate in hex escape at line 1 column 19"),
+        ("\"\\udde00\"", "lone leading surrogate in hex escape at line 1 column 7"),
+        ("1e400", "number out of range at line 1 column 5"),
+        ("-1e4000", "number out of range at line 1 column 7"),
+        ("[1e400-", "number out of range at line 1 column 6"),
+        ("11e400e3u", "number out of range at line 1 column 6"),
+        ("1e400+null\t,\\n", "number out of range at line 1 column 5"),
+        ("0\u{1}", "trailing characters at line 1 column 2"),
+        ("null\\ud83d", "trailing characters at line 1 column 5"),
+        ("null.e],", "trailing characters at line 1 column 5"),
+        ("10}+\\u12", "trailing characters at line 1 column 3"),
+        ("{ \"b\":\"s\"}false", "trailing characters at line 1 column 11"),
+        ("[[],]", "trailing comma at line 1 column 5"),
+        ("[{ \"a\":[{},]}]", "trailing comma at line 1 column 12"),
+        ("[[null ],\"\\u00e9\",]-0]", "trailing comma at line 1 column 19"),
+        ("[[[],]\n", "trailing comma at line 1 column 6"),
+        ("[{},\n ]", "trailing comma at line 2 column 2"),
+        ("\"\\ud830\"", "unexpected end of hex escape at line 1 column 8"),
+        ("\"au\\ud83d1e400\"a\".", "unexpected end of hex escape at line 1 column 10"),
+        ("\"\\ud83d\\de\\u1200\"", "unexpected end of hex escape at line 1 column 9"),
+        ("\"\\ud830d\\ude00\"", "unexpected end of hex escape at line 1 column 8"),
+        ("[\"\\ud83d\\de00\" ]", "unexpected end of hex escape at line 1 column 10"),
+    ]
+    for (text, want) in cases {
+        assert why(std.bytes.of_str(text)) == .Some(want.clone())
+        assert js.says(base.refusal(try js.parse(text))) == want
+    }
+}
+
+test "what is JSON has no fault, and the 128th list within another is refused" {
+    let good: Vec<str> = ["1", " [1, -2.5e3, \"\\ud83d\\ude00\", {\"a\": null}] ", "{}", "\"\"", "-0"]
+    for text in good {
+        assert why(std.bytes.of_str(text)).is_none()
+    }
+    assert why(std.bytes.of_str("${std.text.repeat("[", 127)}${std.text.repeat("]", 127)}")).is_none()
+    assert why(std.bytes.of_str(std.text.repeat("[", 128))) == .Some("recursion limit exceeded at line 1 column 128")
+    assert js.parse("${std.text.repeat("[", 127)}${std.text.repeat("]", 127)}")? is .List { .. }
+    assert js.says(base.refusal(try js.parse("${std.text.repeat("[", 128)}${std.text.repeat("]", 128)}"))) == "recursion limit exceeded at line 1 column 128"
+}
+
+test "bytes that are no UTF-8 are refused at the first bad one" {
+    assert why(b"[\"a\xff\"]") == .Some("invalid unicode code point at line 1 column 4")
+    assert js.says(base.refusal(try js.parse_bytes(b"[\"a\xff\"]"))) == "invalid unicode code point at line 1 column 4"
+}

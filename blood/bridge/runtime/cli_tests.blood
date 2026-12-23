@@ -1,0 +1,40 @@
+namespace fragment.bridge.runtime.cli
+
+/// Goal: what a turn's file is the speaker's line, and a name with
+/// brackets or breaks keeps to one label.
+test "a speaker keeps to one label" {
+    assert speaker("[ann]\nbo") == "ann bo"
+    assert speaker(" ") == "someone"
+}
+
+/// Goal: its folder is ready for a CLI that reads `AGENTS.md`: one
+/// naming it, the `fragment` CLI and its soul. Replay: the same agent again writes nothing.
+test "an agents folder names it its soul and the cli" {
+    provide { bridge.Host } {
+        let dir = paths.join(os.temp_dir(), "cli-agents-md-${os.pid()}-${bridge.unique()}")
+        let _ = try files.remove_dir_all(dir)
+        let a = fragment.bridge.runtime.Agent { fragment: "rowan--k3x9", identity: "npub1rowan", name: "Rowan", owner: "npub1paul", credentials: [], key: .None, runtime: .Some("codex"), claude: std.Default.default() }
+        let cwd = paths.join(paths.join(dir, "work"), a.fragment)
+        prepare_agents_md(cwd, a, .None)?
+        let agents = files.read_to_string(paths.join(cwd, "AGENTS.md"))?
+        for said in ["You are Rowan", "`rowan--k3x9`", "`npub1paul`", "`fragment skill`", "`SOUL.md`", "`NOTES.md`", "Your owner hasn't written it yet."] {
+            assert agents.contains(said) // {said}: {agents}
+        }
+        let long_ago = 1_000_000_000i64
+        files.set_modified(paths.join(cwd, "AGENTS.md"), long_ago)?
+        prepare_agents_md(cwd, a, .None)?
+        assert files.metadata(paths.join(cwd, "AGENTS.md"))?.modified == long_ago // replay writes nothing
+        assert !files.exists(paths.join(cwd, "CLAUDE.md")) // nothing of Claude Code's
+        // its soul, carried whole: written again as it changes
+        files.write_text(paths.join(cwd, "SOUL.md"), "You grow tomatoes.\n")?
+        prepare_agents_md(cwd, a, .None)?
+        let agents = files.read_to_string(paths.join(cwd, "AGENTS.md"))?
+        assert agents.ends_with("You grow tomatoes.\n") && !agents.contains("hasn't written") // {agents}
+        // invalid: past its bound, cut, and the rest named
+        files.write_text(paths.join(cwd, "SOUL.md"), std.text.repeat("a", SOUL_MAX_BYTES + 10))?
+        prepare_agents_md(cwd, a, .None)?
+        let agents = files.read_to_string(paths.join(cwd, "AGENTS.md"))?
+        assert agents.contains("(The rest is in `SOUL.md`.)") && agents.len() < SOUL_MAX_BYTES + 2048 // {}
+        let _ = try files.remove_dir_all(dir)
+    }
+}

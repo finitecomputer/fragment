@@ -1,0 +1,80 @@
+/// CBOR at its edges, each as `serde_cbor_2` 0.13 reads it (the crate the
+/// Rust door reads passkeys with). Not tests of the Rust's: that crate's own.
+namespace fragment.identity_door.webauthn
+
+priv fn read(hex: str) -> Option<Cbor> {
+    let bytes = base.sure((try std.enc.hex_decode_vec(hex)), "hex")
+    (try cbor(bytes)).ok()
+}
+
+/// `0` inside `n` of `head` (a list of one, or a tag).
+priv fn deep(head: str, n: u64) -> Option<Cbor> {
+    read("${std.text.repeat(head, n)}00")
+}
+
+test "numbers of every width are read" {
+    for (hex, below, n) in [
+        ("00", false, 0u64), ("17", false, 23), ("1818", false, 24), ("1903e8", false, 1000),
+        ("1affffffff", false, 4_294_967_295), ("1bffffffffffffffff", false, std.u64.MAX),
+        // a number written longer than it needs is the same number
+        ("1b0000000000000001", false, 1),
+        ("20", true, 0), ("3818", true, 24), ("390100", true, 256), ("3bffffffffffffffff", true, std.u64.MAX),
+    ] {
+        assert read(hex) == .Some(Cbor.Int { below, n })
+    }
+    assert cbor_int(-7) == Cbor.Int { below: true, n: 6 }
+    assert cbor_int(-257) == Cbor.Int { below: true, n: 256 }
+    assert cbor_int(3) == Cbor.Int { below: false, n: 3 }
+}
+
+test "strings come whole or in pieces of their own kind" {
+    assert read("43010203") == .Some(Cbor.Bytes([1, 2, 3]))
+    assert read("5f42010243030405ff") == .Some(Cbor.Bytes([1, 2, 3, 4, 5]))
+    assert read("5fff") == .Some(Cbor.Bytes([]))
+    assert read("7f61616162ff") == .Some(Cbor.Text("ab"))
+    for hex in [
+        "5f6161ff",         // text inside bytes
+        "7f4161ff",         // bytes inside text
+        "5f5f4101ffff",     // pieces inside pieces
+        "5f4101",           // no end
+        "61ff",             // not UTF-8
+        "7f61c361a9ff61",   // and more after it
+    ] {
+        assert read(hex) == .None
+    }
+}
+
+test "a map keeps its last value for a key" {
+    let m = base.must(read("a3010203040105"), "a map")
+    assert m.get(cbor_int(1)) == .Some(cbor_int(5))
+    assert m.get(cbor_int(3)) == .Some(cbor_int(4))
+    assert m.get(cbor_int(9)) == .None
+    assert read("bf0102ff") == read("a10102") // an open length is the same map
+    assert read("9f0102ff") == read("820102")
+    assert read("c1d9d9f7a10102") == read("a10102") // tags are dropped
+    assert cbor_int(1).get(cbor_int(1)) == .None
+}
+
+test "what is cut short or runs on is refused" {
+    for hex in [
+        "", "18", "1903", "42", "4201", "81", "a1", "a101", "9f01", "bf01ff", "c1",
+        "0000",             // two values
+        "ff", "1f", "3f", "df", // an end, or an open length, where none may be
+        "1c", "5c", "9d", "be", // lengths that mean nothing
+        "f0", "f818", "fc",  // simple values nobody reads
+    ] {
+        assert read(hex) == .None
+    }
+    // a length no answer could hold costs nothing
+    assert read("5bffffffffffffffff") == .None
+    assert read("9bffffffffffffffff") == .None
+    assert read("bb7fffffffffffffff00") == .None
+}
+
+test "nesting is bounded" {
+    assert deep("81", 127).is_some()
+    assert deep("81", 128) == .None
+    assert deep("81", 100_000) == .None
+    assert deep("c1", 127).is_some()
+    assert deep("c1", 128) == .None
+}

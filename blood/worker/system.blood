@@ -1,0 +1,93 @@
+/// The console, the clock and randomness.
+namespace worker
+
+priv const LEVEL_DEBUG: u32 = 0
+priv const LEVEL_LOG: u32 = 1
+priv const LEVEL_WARN: u32 = 2
+priv const LEVEL_ERROR: u32 = 3
+
+pub fn console_debug(says: str) needs { Host } { Host.console(LEVEL_DEBUG, base.bytes(says)) }
+pub fn console_log(says: str) needs { Host } { Host.console(LEVEL_LOG, base.bytes(says)) }
+pub fn console_warn(says: str) needs { Host } { Host.console(LEVEL_WARN, base.bytes(says)) }
+pub fn console_error(says: str) needs { Host } { Host.console(LEVEL_ERROR, base.bytes(says)) }
+
+/// `Date.now()`, whole milliseconds since 1970. A Worker's clock stands
+/// still between two waits.
+pub fn now_ms() -> i64 needs { Host } {
+    Host.now().to_i64()
+}
+
+/// Random bytes, `crypto.getRandomValues`: none outside of an event.
+pub fn random_bytes(n: u64) -> Vec<u8> needs { Host } {
+    let out: Vec<u8> = std.Vec.filled(n, 0u8)
+    if n > 0 { Host.random(mut out) }
+    out
+}
+
+/// `new Date(ms)`, or the one a JavaScript object holds.
+@derive(Copy)
+pub struct Date { ms: f64 }
+
+pub fn Date.now() -> Date needs { Host } { Date { ms: Host.now() } }
+pub fn Date.at(ms: i64) -> Date { Date { ms: ms.to_f64() } }
+
+/// Whole milliseconds since 1970.
+pub fn Date.as_millis(d: Date) -> u64 { d.ms.to_u64() }
+
+fn Date.js(d: Date) -> JsValue needs { Host } {
+    let at = [JsValue.from_f64(d.ms)]
+    JsValue.construct("Date", at) catch { e => broken("new Date: ${e.said()}") }
+}
+
+/// `date.toISOString()`.
+pub fn Date.to_iso_string(d: Date) -> str needs { Host } {
+    let said = d.js().call("toISOString", []) catch { e => broken("toISOString: ${e.said()}") }
+    said.as_string() ?? broken("toISOString gives text")
+}
+
+/// Waits this long. In a `select` or a `within` it is the deadline.
+pub fn sleep_ms(ms: u64) needs { Host } {
+    let _ = Host.resumed(Host.sleep_wait(ms.to_f64()))
+}
+
+/// `worker::Delay`: `Delay.from(duration)` waits right there.
+pub struct Delay {}
+
+pub fn Delay.from(d: std.time.Duration) needs { Host } {
+    sleep_ms((std.num.max(d.ns, 0) / 1_000_000).to_u64())
+}
+
+/// `crypto.DigestStream`: a digest of bytes written as they come, without
+/// holding them.
+@derive(Copy)
+pub struct DigestStream { js: JsValue }
+
+pub enum DigestStreamAlgorithm { Sha1, Sha256, Sha384, Sha512, Md5 }
+
+pub fn DigestStreamAlgorithm.as_str(a: DigestStreamAlgorithm) -> str {
+    match a {
+        .Sha1 => "SHA-1",
+        .Sha256 => "SHA-256",
+        .Sha384 => "SHA-384",
+        .Sha512 => "SHA-512",
+        .Md5 => "MD5",
+    }
+}
+
+pub fn DigestStream.new(algo: DigestStreamAlgorithm) -> DigestStream needs { Host } fails { base.Oops } {
+    let class = JsValue.global("crypto").get("DigestStream") catch { e => fail e.oops() }
+    let args = JsValue.array([JsValue.from_str(algo.as_str())])
+    let made = JsValue.global("Reflect").call("construct", [class, args]) catch { e => fail e.oops() }
+    DigestStream { js: made }
+}
+
+/// The stream itself, a `WritableStream`: `pipeTo` it, or
+/// `StreamWriter.new` it.
+pub fn DigestStream.raw(d: DigestStream) -> JsValue { d.js }
+
+/// The digest, once the stream is closed: waits for that.
+pub fn DigestStream.digest(d: DigestStream) -> Vec<u8> needs { Host } fails { base.Oops } {
+    let promise = d.js.get("digest") catch { e => fail e.oops() }
+    let out = promise.settled() catch { e => fail e.oops() }
+    out.as_bytes() ?? fail base.oops("the digest is not bytes")
+}

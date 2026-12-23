@@ -1,0 +1,25 @@
+/// `{:?}` of what the fakes kept, in Rust's words (`e2e.debug(mail)`).
+namespace e2e
+
+impl Debug for fragment.fakes.mail.Sent {
+    fn debug(x: fragment.fakes.mail.Sent) -> str {
+        "Sent { to: ${base.quoted(x.to)}, from: ${debug(x.from)}, subject: ${base.quoted(x.subject)}, text: ${base.quoted(x.text)} }"
+    }
+}
+
+impl Debug for fragment.fakes.workos.Connected {
+    fn debug(x: fragment.fakes.workos.Connected) -> str {
+        "Connected { id: ${base.quoted(x.id)}, compatibility: ${x.compatibility}, authorized: ${x.authorized}, label: ${debug(x.label)}, scopes: ${debug(x.scopes)}, identifier: ${debug(x.identifier)} }"
+    }
+}
+
+impl Debug for fragment.nip98.AuthError {
+    fn debug(x: fragment.nip98.AuthError) -> str { "$x" }
+}
+
+/// A header map as `reqwest`'s: `{"name": "value", …}`.
+impl Debug for http.Headers {
+    fn debug(x: http.Headers) -> str {
+        "{${std.text.join([("${base.quoted(name)}: ${base.quoted(value)}") for (name, value) in x.all], ", ")}}"
+    }
+}

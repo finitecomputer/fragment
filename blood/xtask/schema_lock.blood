@@ -1,0 +1,154 @@
+/// The schema lock (`crates/core/migrations/schema.lock`;
+/// fragment_core::migrate::host): `cargo xtask schema-lock` writes it,
+/// and `cargo xtask check` fails when it is not what the declared steps
+/// make. The writer appends new steps and refuses to change or drop a
+/// locked one. Both hold the tree's lock to master's too, step for step
+/// (`host::lost`): a released step edited, its line deleted by hand and
+/// locked again, passes the tree's own check, and not master's. Master is
+/// `FRAGMENT_SCHEMA_BASE` (a git ref: CI's, a pull request's base or what
+/// a push to master moved it from), or else `fragment-rs/master` or
+/// `origin/master`, whichever git knows.
+namespace fragment.xtask.schema_lock
+
+/// The platform's classes, each step's SQL as its file in the tree holds it,
+/// and the files core does not carry as they are. The Rust compiles the
+/// files in, and cargo builds it afresh for each run; Blood's core holds a
+/// copy of them (core/migrate_embeds.blood), so a released step edited in its
+/// file alone, or a step the Rust alone declares, would pass here unread.
+fn declared(root: str) -> (Vec<fragment.core.migrate.Class>, Vec<str>) needs { task.All } fails { base.Oops } {
+    let stale: Vec<str> = []
+    let classes: Vec<fragment.core.migrate.Class> = []
+    for class in fragment.core.migrate.CLASSES {
+        let mine = class.clone()
+        let steps: Vec<fragment.core.migrate.Step> = []
+        let dir = "crates/core/migrations/${std.text.ascii_lower_str(class.name)}"
+        let named: Vec<str> = []
+        for (i, step) in seq.numbered(class.steps) {
+            let file = "${base.fmt(i + 1, "04")}_${step.name}.sql"
+            let path = "$dir/$file"
+            named.push(file)
+            let sql = sh.read_text(paths.join(root, path)) catch { e => fail base.within(e, "read $path") }
+            if sql != step.sql { stale.push(path) }
+            steps.push(fragment.core.migrate.Step { name: step.name.clone(), sql })
+        }
+        for e in sh.read_dir(paths.join(root, dir))? {
+            if e.name.ends_with(".sql") && !seq.has(named, e.name) { stale.push("$dir/${e.name}") }
+        }
+        mine.steps = steps
+        classes.push(mine)
+    }
+    (classes, stale)
+}
+
+/// Core carries every step's file as it is.
+fn carried(stale: Vec<str>) fails { base.Oops } {
+    if !stale.is_empty() {
+        fail base.oops("Blood's core does not carry these steps as their files hold them (edited or added since blood/core/migrate_embeds.blood was made): make it again, and declare a new one in blood/core/migrate.blood:\n  ${std.text.join(stale, "\n  ")}")
+    }
+}
+
+/// `carried` of the tree at `root`: a deploy's own check, since the schema it
+/// names (`schema_id`, which a rollback is held to) is the one core makes,
+/// and the cell it ships is built from the files.
+pub fn core_carries(root: str) needs { task.All } fails { base.Oops } {
+    let (_, stale) = declared(root)?
+    carried(stale)?
+}
+
+/// `cargo xtask schema-lock`.
+pub fn write(root: str) needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let path = paths.join(root, fragment.core.migrate.host.LOCK_PATH)
+    let locked = (sh.read_text(path) ?? "")
+    let (classes, stale) = declared(root)?
+    let drift = fragment.core.migrate.host.drift(locked, classes)
+    let refused = drift.filter({ d => !(d is .Unlocked(_)) }).map({ d => d.message().clone() })
+    if !refused.is_empty() {
+        fail base.oops("${fragment.core.migrate.host.LOCK_PATH} keeps its locked steps, so it is not written:\n  ${std.text.join(refused, "\n  ")}")
+    }
+    let lock = fragment.core.migrate.host.lock(classes) catch { e => fail unapplied(e) }
+    if master_lock(root)? is .Some((theirs, at)) {
+        let lost = fragment.core.migrate.host.lost(theirs, lock)
+        if !lost.is_empty() {
+            fail base.oops("the lock would lose $at's steps, so it is not written:\n  ${std.text.join(lost, "\n  ")}")
+        }
+    }
+    carried(stale)?
+    if lock == locked {
+        os.line("${fragment.core.migrate.host.LOCK_PATH} is current")
+        return
+    }
+    sh.write_text(path, lock) catch { e => fail base.within(e, "write $path") }
+    os.line("wrote ${fragment.core.migrate.host.LOCK_PATH}: commit it with the steps")
+}
+
+/// That the lock is what the declared steps make: `cargo xtask check`'s.
+pub fn holds(root: str) needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let path = paths.join(root, fragment.core.migrate.host.LOCK_PATH)
+    let locked = sh.read_text(path) catch { e => fail base.within(e, "read $path") }
+    let (classes, stale) = declared(root)?
+    let drift = fragment.core.migrate.host.drift(locked, classes)
+    if !drift.is_empty() {
+        let found = drift.map({ d => d.message().clone() })
+        fail base.oops("the Durable Objects' schemas changed without their steps (${fragment.core.migrate.host.LOCK_PATH}):\n  ${std.text.join(found, "\n  ")}")
+    }
+    let lock = fragment.core.migrate.host.lock(classes) catch { e => fail unapplied(e) }
+    if lock != locked {
+        fail base.oops("${fragment.core.migrate.host.LOCK_PATH} is not what the steps make (edited by hand?): run `cargo xtask schema-lock`")
+    }
+    match master_lock(root)? {
+        .Some((theirs, at)) => {
+            let lost = fragment.core.migrate.host.lost(theirs, locked)
+            if !lost.is_empty() {
+                fail base.oops("the Durable Objects' schemas lost steps $at released (${fragment.core.migrate.host.LOCK_PATH}):\n  ${std.text.join(lost, "\n  ")}")
+            }
+        }
+        .None => {
+            if os.env("CI").is_some() { fail base.oops("CI holds the schema lock to master's: name it in FRAGMENT_SCHEMA_BASE") }
+            os.line("(the schema lock is not held to master's: no fragment-rs/master or origin/master here)")
+        }
+    }
+    carried(stale)?
+}
+
+/// A step that does not apply to a new object, as the check says it.
+priv fn unapplied(e: fragment.core.migrate.SchemaError) -> base.Oops {
+    let refusal = if "$e".contains("not authorized") {
+        " (a Durable Object's SQLite refuses PRAGMAs that write, transactions and savepoints, ATTACH and TEMP objects; the host's refuses them as it does)"
+    } else {
+        ""
+    }
+    base.oops("the steps do not apply to a new object: $e$refusal")
+}
+
+/// Master's lock and the ref it was read at: none when no ref names
+/// master here (a clone without the remote; CI names one), empty when
+/// master has no lock yet.
+priv fn master_lock(root: str) -> Option<(str, str)> needs { task.All } fails { base.Oops } {
+    master_file(root, fragment.core.migrate.host.LOCK_PATH)?
+}
+
+/// A file as master holds it (`FRAGMENT_SCHEMA_BASE`, else
+/// `fragment-rs/master` or `origin/master`) and the ref it was read at:
+/// none when no ref names master here, empty when master has no such file.
+/// The wire lock (wire/) holds its files to master's the same way.
+pub fn master_file(root: str, path: str) -> Option<(str, str)> needs { task.All } fails { base.Oops } {
+    let named = os.env("FRAGMENT_SCHEMA_BASE").filter({ r => !r.is_empty() })
+    let refs: Vec<str> = match named {
+        .Some(r) => [r.clone()],
+        .None => ["fragment-rs/master", "origin/master"],
+    }
+    for r in refs {
+        if !git(root, ["rev-parse", "--verify", "--quiet", "$r^{commit}"])?.status.success() {
+            if !(named.is_none()) { fail base.oops("FRAGMENT_SCHEMA_BASE names $r, which git does not know: fetch it") }
+            continue
+        }
+        let shown = git(root, ["show", "$r:$path"])?
+        let held = if shown.status.success() { base.utf8(shown.stdout) catch { e => fail base.within(e, "master's $path is UTF-8") } } else { "" }
+        return .Some((held, r.clone()))
+    }
+    .None
+}
+
+priv fn git(root: str, args: [str]) -> proc.Output needs { task.All } fails { base.Oops } {
+    sh.output(proc.Command.new("git").arg("-C").arg(root).args(args)) catch { e => fail base.within(e, "run git") }
+}

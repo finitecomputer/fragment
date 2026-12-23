@@ -1,0 +1,238 @@
+namespace fragment.devstack.shm
+
+/// These tests' runs' names, as the e2e's are its run ids. (Rust's `RUNS`,
+/// nothing kept of a gone one, is `is_run` and `nothing`.)
+priv fn is_run(name: str) -> bool {
+    let rest = (try name.strip_prefix("run-")).ok() ?? return false
+    !rest.is_empty() && std.bytes.of_str(rest).all({ b => (b >= 'a' && b <= 'z') || b == '-' })
+}
+
+priv fn nothing(_dir: str) {}
+
+/// `RunDir.claim` for these tests' runs.
+priv fn claim(root: str, run: str) -> RunDir needs { os.All } fails { base.Oops } {
+    RunDir.claim(root, run, 0, { name => is_run(name) }, { dir => nothing(dir) })?
+}
+
+/// A fresh root for one test, `gone` as it ends.
+priv fn fresh(what: str) -> str needs { os.All } {
+    let path = paths.join(os.temp_dir(), "devstack-shm-$what-${os.pid()}")
+    let _ = try files.remove_dir_all(path)
+    path
+}
+
+priv fn gone(root: str) needs { os.All } {
+    let _ = try files.remove_dir_all(root)
+}
+
+/// `dir` shown to a sweep's `before_removing`, and whether it still held its
+/// state then.
+priv fn noted(saw: std.sync.Mutex<Vec<(str, bool)>>, dir: str) needs { os.All } {
+    let filled = files.is_file(paths.join(dir, "objects.sqlite3"))
+    saw.with({ mut all => all.push((dir.clone(), filled)) })
+}
+
+priv fn wait_for(what: str, done: || -> bool) needs { os.All } {
+    let t0 = os.Instant.now()
+    while !done() {
+        assert t0.elapsed() < os.secs(30) // {what} within 30 s
+        os.sleep_ms(20)
+    }
+}
+
+/// Goal: a run killed outright (SIGKILL: no drop, no handler) leaves
+/// no RAM behind past the next run's start, and a live run's directory
+/// is never taken. Method: a child process claims and fills a
+/// directory; another run's claim leaves it while the child lives; the
+/// child is killed; the next claim removes its directory and lock.
+test "a killed run leaves nothing" {
+    provide { os.Host } {
+        let root = fresh("killed")
+        defer { gone(root) }
+        // (the Rust's `helper_a_run_to_kill`, a test it runs again, is the
+        // child program's `run-to-kill`)
+        let child = proc.Command.new(fragment.devstack.child_program()).args(["run-to-kill", root.clone()]).start_kid(.Null, .Null, .Inherit)?
+        let killed = paths.join(root, "run-killed")
+        wait_for("the child's run is claimed and filled", { => (try files.metadata(paths.join(killed, "objects.sqlite3"))) is .Ok(m) && m.len == 1 << 20 })
+
+        let alive = claim(root, "run-while-it-lives")?
+        let kept = files.is_dir(killed)
+        alive.free()
+        assert kept // a live run's directory was removed
+
+        child.signal(std.sys.SIGKILL, false)
+        fragment.devstack.reaped(child)
+        assert files.is_dir(killed) // the killed run left its directory (as a SIGKILL does)
+
+        // The directories `before_removing` was shown, and whether each still
+        // held its state then.
+        let saw = std.sync.Mutex.new<Vec<(str, bool)>>([])
+        let next = base.sure((try RunDir.claim(root, "run-next", 0, { name => is_run(name) }, { dir => noted(saw, dir) })), "claimed")
+        let path = next.path()
+        let ran = files.is_dir(path)
+        let left = files.exists(killed)
+        let locked = files.exists(paths.join(root, "run-killed.lock"))
+        next.free()
+        let seen = std.sync.Mutex.into_inner(move saw)
+        assert !left // the next run left the killed run's directory in RAM
+        assert seen.any({ pair => pair.0 == killed && pair.1 }) // the killed run's directory went before its caller could keep anything of it
+        assert !locked // the next run left the killed run's lock
+        assert ran
+    }
+}
+
+/// Goal: a run killed outright leaves no process holding its RAM: what
+/// it started (its node, OpenBao) dies with it, so the next run's sweep
+/// frees the RAM it removes. Method: a starter process starts a sleep
+/// and is SIGKILLed; the sleep is gone within seconds.
+///
+/// (Linux alone, as the Rust's: nothing else kills a child with its parent.)
+test "a started process dies with its starter" {
+    provide { os.Host } {
+        if !(std.os.target() is .Linux) {
+            return
+        }
+        // (the Rust's `helper_a_starter_to_kill`: the child program's
+        // `starter-to-kill`)
+        let starter = fragment.devstack.Ran.start(proc.Command.new(fragment.devstack.child_program()).arg("starter-to-kill"))
+        let line = starter.line()
+        let pid = nums.read_u32(base.trimmed(base.must((try line.strip_prefix("started ")).ok(), "the starter says its child's pid"))) ?? base.broken("a pid")
+        assert fragment.devstack.runs(pid) // the started sleep runs
+        starter.signal(std.sys.SIGKILL)
+        let _ = starter.ended(os.secs(10))
+        let t0 = os.Instant.now()
+        while fragment.devstack.runs(pid) && t0.elapsed() < os.secs(10) {
+            os.sleep_ms(20)
+        }
+        if fragment.devstack.runs(pid) {
+            proc.signal(pid, std.sys.SIGKILL)
+            base.broken<()>("the process a killed starter started outlived it (pid $pid)")
+        }
+    }
+}
+
+/// Goal: a run's directory goes as the run ends, by its end's own call
+/// or its drop, and its lock with it.
+test "a run removes its directory as it ends" {
+    provide { os.Host } {
+        let root = fresh("ends")
+        defer { gone(root) }
+        let run = claim(root, "run-ends")?
+        let wrote = try files.write_text(paths.join(run.path(), "state"), "x")
+        let removed = try run.remove()
+        let there = files.exists(paths.join(root, "run-ends")) || files.exists(paths.join(root, "run-ends.lock"))
+        run.free()
+        wrote?
+        removed?
+        assert !there
+
+        let dropped = claim(root, "run-dropped")?
+        let remover = dropped.remover()
+        dropped.free()
+        assert !files.exists(paths.join(root, "run-dropped")) && !files.exists(paths.join(root, "run-dropped.lock"))
+        remover.remove()?
+    }
+}
+
+/// Goal: removing a run's directory takes a link in it (the repo's
+/// node_modules, which the e2e links there), never what it links to.
+test "removing a run leaves what it links to" {
+    provide { os.Host } {
+        let root = fresh("links")
+        defer { gone(root) }
+        let outside = fresh("links-outside")
+        defer { gone(outside) }
+        files.create_dir_all(paths.join(outside, "pkg"))?
+        files.write_text(paths.join(outside, "pkg/index.js"), "x")?
+        let run = claim(root, "run-linked")?
+        let linked = try files.symlink(outside, paths.join(run.path(), "node_modules"))
+        let removed = try run.remove()
+        let there = files.exists(paths.join(root, "run-linked"))
+        run.free()
+        linked?
+        removed?
+        assert !there
+        assert files.is_file(paths.join(outside, "pkg/index.js")) // the removal followed the link
+
+        // and so does the sweep, for a killed run's directory
+        files.create_dir(paths.join(root, "run-swept"))?
+        files.symlink(outside, paths.join(root, "run-swept/node_modules"))?
+        let next = claim(root, "run-next")?
+        next.free()
+        assert !files.exists(paths.join(root, "run-swept"))
+        assert files.is_file(paths.join(outside, "pkg/index.js")) // the sweep followed the link
+    }
+}
+
+/// Goal: a root this user does not own outright is refused before
+/// anything in it is read or removed: a link (here into a directory
+/// holding what a sweep would take), or a directory others may write.
+test "a root that is not this users own is refused" {
+    provide { os.Host } {
+        let target = fresh("untrusted-target")
+        defer { gone(target) }
+        files.create_dir_all(paths.join(target, "victim"))?
+        let link = fresh("untrusted-link")
+        files.symlink(target, link)?
+        let refused = said(link, 0)
+        assert refused.contains("not this user's private directory") // {refused:#}
+        assert files.is_dir(paths.join(target, "victim")) // a sweep through the link removed what it names
+        files.remove_file(link)?
+
+        let open = fresh("untrusted-open")
+        defer { gone(open) }
+        files.create_dir(open)?
+        files.set_mode(open, 0o777)?
+        files.create_dir(paths.join(open, "planted"))?
+        let _ = said(open, 0) // a root others may write is refused
+        assert files.is_dir(paths.join(open, "planted"))
+    }
+}
+
+/// What a claim of `run-run` in `root` is refused with.
+priv fn said(root: str, room: u64) -> str needs { os.All } {
+    match (try RunDir.claim(root, "run-run", room, { name => is_run(name) }, { dir => nothing(dir) })) {
+        .Ok(run) => {
+            run.free()
+            base.broken("a claim in $root is refused")
+        }
+        .Err(e) => "$e",
+    }
+}
+
+/// Goal: the sweep takes only a gone run's own entries. A link named as
+/// a run (and what it names), a file that is not a lock, and a name that
+/// is not a run's stay.
+test "the sweep takes only runs" {
+    provide { os.Host } {
+        let root = fresh("only-runs")
+        defer { gone(root) }
+        let outside = fresh("only-runs-outside")
+        defer { gone(outside) }
+        files.create_dir_all(paths.join(outside, "kept"))?
+        let first = claim(root, "run-first")?
+        first.free()
+        files.symlink(outside, paths.join(root, "run-link"))?
+        files.write_text(paths.join(root, "notes.txt"), "x")?
+        files.create_dir(paths.join(root, "not.a.run"))?
+        files.create_dir(paths.join(root, "saved-state"))?
+        let next = claim(root, "run-next")?
+        next.free()
+        assert files.is_symlink(paths.join(root, "run-link")) // the sweep took a link
+        assert files.is_dir(paths.join(outside, "kept")) // the sweep followed a link
+        assert files.is_file(paths.join(root, "notes.txt")) && files.is_dir(paths.join(root, "not.a.run"))
+        assert files.is_dir(paths.join(root, "saved-state")) // the sweep took a directory no run is named
+    }
+}
+
+/// Goal: a run with no room for its state in RAM does not start, and
+/// says where and how much.
+test "a run without room is refused" {
+    provide { os.Host } {
+        let root = fresh("room")
+        defer { gone(root) }
+        let refused = said(root, u64.MAX)
+        assert refused.contains(root) && refused.contains("free") // {said}
+        assert !files.exists(paths.join(root, "run-run"))
+    }
+}

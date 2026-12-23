@@ -1,0 +1,334 @@
+/// The stack on celld (docs/self-host.md, seam 1): one `celld dev` process
+/// serving the platform Worker, as `wrangler dev` does, from the config a
+/// local node runs (`crate::local_config`), and with its `.dev.vars`.
+/// celld is a self-hosted Workers runtime (github.com/finitecomputer/celld: its
+/// `selfhost` line is upstream's release and the fork's parity fixes).
+///
+/// celld presents Cloudflare's binding surface, so the cell runs on it as
+/// it runs on Cloudflare, with no code of celld's own. It binds every key of
+/// the config: the Secrets Store's secrets, read from the node's secrets
+/// backend (`secrets_file`: a file of their values, or OpenBao); and the
+/// services it does not run (Email Sending, Images, Browser Rendering,
+/// Workers AI), each with workerd's class, every call rejecting, saying the
+/// node has none. Its computers run on the container engine
+/// `CELLD_CONTAINER_ENGINE` names (`Engine`): this machine's sandcastle
+/// engine, a microVM per container with the egress intercepts and
+/// snapshots a computer needs, or none, where the `Computer` class's
+/// container is there, not running, and a start throws (docs/self-host.md,
+/// seam 2).
+///
+/// The operators' admin Worker runs beside the cell, as on Cloudflare and
+/// wrangler: `celld dev --with` co-hosts it under its own name, the cell's
+/// `ADMIN` service binding reaches it, and its object bindings reach the
+/// cell's objects by `script_name` (the fork's `durable-object-script-name-v1`,
+/// its selfhost line from finitecomputer/celld#35).
+///
+/// The node's port is its front door's (front.rs), as on wrangler: celld
+/// listens on a port of its own, which the front door learns from its
+/// `ready` line and passes each connection to.
+namespace fragment.devstack.celld
+
+/// What the celld render leaves out of a local config, and why.
+pub const DROPPED: [(str, str); 1] = [("build", "worker-build has run (cargo xtask build)")]
+
+/// The configs celld runs: the cell's (`wrangler.celld.jsonc`), its admin
+/// Worker's (`wrangler.admin.celld.jsonc`) and its cleaner's
+/// (`wrangler.cleaner.celld.jsonc`), beside the project's own (so their
+/// paths and `.dev.vars` resolve the same), each the local config a node
+/// runs (`crate::local_config`, `crate::admin_local_config`,
+/// `crate::cleaner_local_config`, secrets bound by name as on wrangler)
+/// less `DROPPED`. `Fleet::configure` writes the local configs first.
+pub fn celld_config(project: str) -> (str, [str; 2]) needs { os.All } fails { base.Oops } {
+    let cell = render(fragment.devstack.local_config(project), paths.join(project, "wrangler.celld.jsonc"))?
+    let admin = render(fragment.devstack.admin_local_config(project), paths.join(project, "wrangler.admin.celld.jsonc"))?
+    let cleaner = render(fragment.devstack.cleaner_local_config(project), paths.join(project, "wrangler.cleaner.celld.jsonc"))?
+    (cell, [admin, cleaner])
+}
+
+/// The local config at `local`, less `DROPPED`, written to `to`.
+priv fn render(local: str, to: str) -> str needs { os.All } fails { base.Oops } {
+    let text = files.read_to_string(local) catch { e => fail base.within(e, "read $local (Fleet.configure writes it)") }
+    let config = js.parse(text) catch { e => fail base.oops("parse $local: ${js.says(e)}") }
+    if js.object(config).is_none() {
+        fail base.oops("a wrangler config is an object")
+    }
+    for (key, _) in DROPPED {
+        let _ = js.drop(mut config, key)
+    }
+    files.write(to, js.pretty_bytes(config)) catch { e => fail base.oops("$e") }
+    to.clone()
+}
+
+/// The celld node's secrets file (its `CELLD_SECRETS_FILE`), beside the
+/// project's `.dev.vars`: its backend, `vars` with the secrets' values, or
+/// `openbao` with where OpenBao is and the path of the token that reads it
+/// (`crate::Secrets`). The node's configuration, never the Worker's
+/// variables.
+pub fn secrets_file(project: str) -> str {
+    paths.join(project, ".celld.secrets.json")
+}
+
+/// Writes `config` as the node's secrets file (`secrets_file`), mode 600
+/// (celld refuses one others may read), replacing the one before whole. The
+/// file it writes first (`.json.new`) holds the same secrets: it is removed
+/// when a step fails, and .gitignore covers it for a process killed between
+/// the two.
+pub fn write_secrets_file(project: str, config: std.json.Value) needs { os.All } fails { base.Oops } {
+    let path = secrets_file(project)
+    let tmp = paths.with_extension(path, "json.new")
+    let _ = try files.remove_file(tmp)
+    if (try moved_there(path, tmp, config)) is .Err(e) {
+        let _ = try files.remove_file(tmp)
+        fail e
+    }
+}
+
+priv fn moved_there(path: str, tmp: str, config: std.json.Value) needs { os.All } fails { base.Oops } {
+    let f = files.Open { create_new: true, write: true, mode: 0o600, ..files.how() }.open(tmp) catch { e => fail base.within(e, "create $tmp") }
+    let written = try f.write_all(std.bytes.of_str(std.json.encode(config)))
+    let synced = if written is .Ok(_) { try f.sync_all() } else { written }
+    f.close()
+    (move synced)? catch { e => fail base.oops("$e") }
+    files.rename(tmp, path) catch { e => fail base.within(e, "move $tmp to $path") }
+}
+
+/// The messengers a self-hosted deployment lets its people use (its box
+/// config's `messengers`; docs/self-host/operate.md): those `named`, each a
+/// connector of the cell's default policy, named once, in that policy's
+/// order. Unnamed, today's: SimpleX, and Slack with its public inbox
+/// (`public_inbox`, the one route a box opens from the internet:
+/// public_inbox.rs), its events' one way in. Slack named without one is
+/// refused, as Telegram is: its webhook would come in the same way, but it
+/// has no proof on a box yet (FIN-1071).
+pub fn messengers(named: Option<[str]>, public_inbox: bool) -> Vec<str> fails { base.Oops } {
+    let ids = seq.map(fragment.core.connectors.Policy.default().entries(), { c => c.id.clone() })
+    let .Some(named) = named else {
+        return seq.keep(ids, { id => id == fragment.core.door.SIMPLEX || public_inbox && id == "slack" })
+    }
+    for i in 0..named.len() {
+        let name = named[i]
+        if !seq.has(ids, name) {
+            fail base.oops("messengers: ${base.quoted(name)} is none of ${std.text.join(ids, ", ")}")
+        }
+        if seq.has(named[..i], name) {
+            fail base.oops("messengers: $name is named twice")
+        }
+        if name == "telegram" {
+            fail base.oops("messengers: Telegram doesn't run on a box yet: leave telegram out")
+        }
+        if name == "slack" && !public_inbox {
+            fail base.oops("messengers: slack needs public_inbox, since its events come in through it: turn the public inbox on, or leave slack out")
+        }
+    }
+    seq.keep(ids, { id => seq.has(named, id) })
+}
+
+/// A self-hosted deployment's connectors (`FRAGMENT_CONNECTORS`): the
+/// cell's default, of `messengers` (as `messengers` checks them) alone.
+pub fn connectors(messengers: [str]) -> str {
+    let all = fragment.core.connectors.Policy.default()
+    std.json.encode(seq.keep(all.entries(), { c => seq.has(messengers, c.id) }))
+}
+
+/// Where `celld dev` keeps a project's local state.
+pub fn state_dir(project: str) -> str {
+    paths.join(project, ".celld/dev")
+}
+
+/// What a celld stack runs on: celld itself (`CELLD_BIN`), the esbuild it
+/// bundles the cell's entry with (`CELLD_ESBUILD`, else the newest in
+/// worker-build's cache), and the engine its computers run on (`Engine`).
+pub struct CelldTools {
+    pub celld: str,
+    pub esbuild: str,
+    pub engine: Engine,
+    /// celld's own settings beside the ones `start` sets, each a variable
+    /// and its value: none for dev and the e2e (their fakes are on
+    /// loopback, so their egress stays open); a self-hosted box's
+    /// public-only egress and the services it opens (crates/box).
+    pub settings: Vec<(str, str)>,
+}
+
+pub fn CelldTools.locate() -> CelldTools needs { task.All } fails { base.Oops } {
+    let engine = Engine.parse(os.env(ENGINE_VAR))?
+    engine.check()?
+    let celld = os.env("CELLD_BIN") ?? fail base.oops("set CELLD_BIN to a celld built from github.com/finitecomputer/celld's selfhost line, with object bindings across scripts (finitecomputer/celld#35): cargo build --release -p celld")
+    if !files.is_file(celld) {
+        fail base.oops("no celld at $celld (CELLD_BIN)")
+    }
+    CelldTools { celld, esbuild: esbuild()?, engine, settings: [] }
+}
+
+/// The esbuild celld bundles the cell's entry with: `CELLD_ESBUILD`, else
+/// the newest in worker-build's cache. A box's release carries the one its
+/// pack found here (xtask/src/box_pack.rs).
+pub fn esbuild() -> str needs { os.All } fails { base.Oops } {
+    let esbuild = match os.env("CELLD_ESBUILD") {
+        .Some(e) => e,
+        .None => worker_build_esbuild()?,
+    }
+    if !files.is_file(esbuild) {
+        fail base.oops("no esbuild at $esbuild (CELLD_ESBUILD)")
+    }
+    esbuild
+}
+
+/// The newest esbuild in worker-build's cache (`~/.cache/worker-build`),
+/// which `cargo xtask build` fills.
+priv fn worker_build_esbuild() -> str needs { os.All } fails { base.Oops } {
+    let cache = os.env("XDG_CACHE_HOME") ?? paths.join(os.env("HOME") ?? "", ".cache")
+    let dir = paths.join(cache, "worker-build")
+    let found: Vec<str> = []
+    for e in files.read_dir(dir) catch { e => fail base.within(e, "no worker-build cache at $dir (build once with cargo xtask build, or set CELLD_ESBUILD)") } {
+        let bin = paths.join(e.path, "bin/esbuild")
+        if e.name.starts_with("esbuild-") && files.is_file(bin) {
+            found.push(bin)
+        }
+    }
+    found.sort_by({ a, b => paths.order(a, b) })
+    found.pop() catch { _ => fail base.oops("no esbuild in worker-build's cache (set CELLD_ESBUILD)") }
+}
+
+/// A facet's database at most this (`CELLD_FACET_MAX_BYTES`, the fork's):
+/// past the cell's own cap (16 MiB), so the cell's refusal is the one met.
+priv const FACET_MAX_BYTES: u64 = 20 * 1024 * 1024
+
+/// Requests one object may hold at once (`CELLD_MAX_CELL_REQUESTS`; celld's
+/// default is 64, past which it answers 503 "cell request limit reached").
+/// Cloudflare queues an object's requests with no such count, and one
+/// fragment's busiest moment is past 64: its triggered runs
+/// (`limits::TRIGGERED_RUNS_PER_HOUR`, 120), each a Workflow whose step
+/// waits on its object at once, beside its own clients.
+priv const CELL_REQUESTS_MAX: u64 = 512
+/// An object holds its triggered runs and as many clients.
+priv const HOLDS_1: () = { assert CELL_REQUESTS_MAX >= 2 * fragment.proto.limits.TRIGGERED_RUNS_PER_HOUR }
+
+/// How often a node that is not ready yet says it is still starting.
+priv const STARTING_SAID_EVERY: u64 = 60_000_000_000
+
+/// What `celld dev` says once it serves (`  ready  http://127.0.0.1:<port>`,
+/// with NO_COLOR).
+fn ready_line(port: u16) -> str {
+    "ready  http://127.0.0.1:$port"
+}
+
+/// Starts `celld dev` on `opts.project` (its fleet configured first, as for
+/// wrangler: `Fleet::configure` with `Secrets::Vars` or `Secrets::OpenBao`,
+/// which writes its secrets file), behind the node's front door, ready once
+/// it says so. It stops on SIGINT, as Ctrl-C stops it; `Node`'s stop and
+/// crash serve it as they serve wrangler's.
+pub fn start(stack: fragment.devstack.Stack, tools: CelldTools, opts: fragment.devstack.NodeOptions) -> (fragment.devstack.Node, u64) needs { task.All } fails { base.Oops } {
+    start_within(stack, tools, opts, fragment.devstack.READY_TIMEOUT, { => .Ok(()) })?
+}
+
+/// `start`, ready within `ready_within`, while `beside` holds: a
+/// self-hosted box's first start pulls its computer image (crates/box),
+/// which a slow line takes past `READY_TIMEOUT` for, and what the box runs
+/// beside its node (OpenBao) must not end unseen meanwhile. `beside` is
+/// asked at each look at the node; its error ends the start at once, the
+/// node stopped.
+pub fn start_within(stack: fragment.devstack.Stack, tools: CelldTools, opts: fragment.devstack.NodeOptions, ready_within: u64, beside: || -> Result<(), base.Oops>) -> (fragment.devstack.Node, u64) needs { task.All } fails { base.Oops } {
+    let configs = celld_config(opts.project)?
+    let secrets = secrets_file(opts.project)
+    if !files.is_file(secrets) {
+        fail base.oops("no secrets file for the celld node at $secrets (Fleet.configure writes it, with Secrets.Vars or Secrets.OpenBao)")
+    }
+    let port = opts.port()
+    // celld's own port, which only the front door dials: picked and let go
+    // just before celld binds it (`celld dev` takes no port 0)
+    let runtime = fragment.devstack.free_port()?
+    let cmd = celld_dev(tools, opts, configs, secrets, runtime)?
+    let (log, file) = fragment.devstack.boot_log(opts.log_dir, port)?
+    let out = fragment.devstack.front.Log.new(move file)
+    let heard = fragment.devstack.front.Heard.new()
+    let front = fragment.devstack.front.Front.serve(stack, opts.listener, heard, out)
+    let t0 = os.Instant.now()
+    let kid = try fragment.devstack.spawn_node(stack, tools.celld, cmd, opts.own_group, out, heard)
+    out.free()
+    match kid {
+        .Err(e) => {
+            heard.free()
+            front.free()
+            fail e
+        }
+        .Ok(kid) => {
+            let node = fragment.devstack.Node.begun(kid, opts.own_group, "celld dev", port, log, move front)
+            let ready = try gets_ready(mut node, stack, runtime, t0, ready_within, beside)
+            if ready is .Ok(_) {
+                heard.runtime_at(runtime)
+            }
+            heard.free()
+            if ready is .Err(e) {
+                node.free(stack)
+                fail e
+            }
+            (move node, t0.elapsed())
+        }
+    }
+}
+
+/// `celld dev` as a node runs it.
+priv fn celld_dev(tools: CelldTools, opts: fragment.devstack.NodeOptions, configs: (str, [str; 2]), secrets: str, runtime: u16) -> proc.Command needs { os.All } fails { base.Oops } {
+    let (config, workers) = configs
+    let esbuild_dir = paths.parent(tools.esbuild) ?? fail base.oops("esbuild's directory")
+    if esbuild_dir.contains(":") {
+        fail base.oops("path segment contains separator `:`")
+    }
+    let cmd = proc.Command.new(tools.celld).arg("dev").arg(config)
+    for worker in workers {
+        cmd = cmd.arg("--with").arg(worker)
+    }
+    let cmd = cmd.args(["--host", "127.0.0.1", "--port", "$runtime", "--logs", "--no-watch"])
+    // the fork's hardening (its docs/hardening.md): a facet's database
+    // capped past the cell's own, and loaded code locked down
+    let cmd = cmd.env("PATH", "$esbuild_dir:${os.env("PATH") ?? ""}")
+        .env("CELLD_FACET_MAX_BYTES", "$FACET_MAX_BYTES")
+        .env("CELLD_DYNAMIC_LOCKDOWN", "1")
+        .env("CELLD_MAX_CELL_REQUESTS", "$CELL_REQUESTS_MAX")
+        // the node's own settings: its secrets backend, and its computers'
+        // engine (seam 2): with none, its deploy builds no image
+        .env("CELLD_SECRETS_FILE", secrets)
+        .env(ENGINE_VAR, tools.engine.value())
+    for (k, v) in tools.settings {
+        cmd = cmd.env(k, v)
+    }
+    // its state is the run's, in RAM for the e2e (`shm`): gone with it
+    let cmd = cmd.env("NO_COLOR", "1").current_dir(opts.project).dies_with_parent()
+    // Ctrl-C stops it, as its own handler stops it, even when this process
+    // ignores Ctrl-C to outlive it (`signals.outlive_interrupt`, which a
+    // self-hosted box calls before its node starts: crates/box)
+    cmd.default_signals([child.INT])
+}
+
+/// Waits until celld says it serves, while `beside` holds.
+priv fn gets_ready(mut node: fragment.devstack.Node, stack: fragment.devstack.Stack, runtime: u16, t0: os.Instant, ready_within: u64, beside: || -> Result<(), base.Oops>) needs { task.All } fails { base.Oops } {
+    let ready = ready_line(runtime)
+    // a minute's line while it starts: a first start builds the computer
+    // images in the engine, minutes of a log that says nothing otherwise
+    let said = 0u64
+    loop {
+        let text = fragment.devstack.read_log(node.log)
+        if text.contains(ready) {
+            return
+        }
+        if t0.elapsed() >= said + STARTING_SAID_EVERY {
+            said += STARTING_SAID_EVERY
+            os.line("celld dev: still starting after ${said / STARTING_SAID_EVERY} min (a first start builds the computer images in the engine; its log: ${node.log})")
+        }
+        if node.exited() {
+            fragment.devstack.signals.wait_if_terminating(stack)
+            let status = node.reap(stack)?
+            fail base.oops("celld dev exited ($status) before it was ready:\n$text")
+        }
+        if beside() is .Err(e) {
+            fragment.devstack.signals.wait_if_terminating(stack)
+            fail e
+        }
+        if t0.elapsed() > ready_within {
+            fail base.oops("celld dev on :$runtime was not ready after ${ready_within / 1_000_000_000}s:\n$text")
+        }
+        if !task.sleep(os.ms(50)) {
+            fail base.oops("celld dev on :$runtime was not waited for: the run is ending")
+        }
+    }
+}

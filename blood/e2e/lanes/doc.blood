@@ -1,0 +1,312 @@
+/// The doc template (templates/doc): a page its readers leave notes on,
+/// paragraph by paragraph. Its notes are a mixin in `applib/notes.mjs`
+/// whose four operations are inherited methods, so this proves the
+/// platform finds an App's operations up its prototype chain. Made as an
+/// agent makes it (`fragment create --template doc`), public. Valid: a
+/// signed-in reader annotates, quoting, and replies; the thread's author
+/// resolves it, a reply reopens it, the owner resolves and deletes; an
+/// agent's path is the CLI; every change is a record on `notes`. Invalid:
+/// an anonymous visitor's note, a stranger's resolve and delete, a note on
+/// no paragraph, a reply to a note that is gone. Replay: the same id is
+/// the same note, another input under it a conflict, a delete twice
+/// removes nothing, and a deleted note's id is never another's. Restart:
+/// the notes survive the node's. In Chrome: an anonymous reader's note
+/// button asks them to sign in, the sign-in brings them back, their note
+/// reaches a second page live, and cursors are no one's until the page
+/// turns them on (`<html data-cursors>`).
+namespace fragment.e2e.lanes.doc
+
+priv const WAIT: u64 = os.secs(20)
+priv const VERBS: [str; 4] = ["notes", "annotate", "resolve", "remove_note"]
+priv const FROM_CHROME: str = "A question from Chrome: which document?"
+
+/// Every note on the page, as `keys` reads them (none when the read fails).
+priv fn notes(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    ((try api.op(keys, name, "notes", "q", js.obj([]))).ok().and_then({ move r => js.array(js.at(js.at(r.body, "result"), "notes")) }) ?? std.Default.default())
+}
+
+priv fn ids(notes: [std.json.Value]) -> Vec<i64> {
+    seq.filter_map(notes, { n => js.at(n, "id").as_i64() })
+}
+
+/// The note with `id`, if the page holds it.
+priv fn note(notes: [std.json.Value], id: i64) -> std.json.Value {
+    (seq.find(notes, { n => js.at(n, "id") == js.of(id) }) ?? std.json.Value.Null)
+}
+
+priv fn id_of(r: fragment.e2e.api.Reply) -> i64 {
+    (js.at(js.at(r.body, "result"), "id").as_i64() ?? -1)
+}
+
+/// An app's refusal: 422, saying `why`.
+priv fn refused(r: fragment.e2e.api.Reply, why: str) -> bool needs { e2e.All } {
+    r.status == 422 && r.code() == .Some(fragment.proto.ErrorCode.AppFailed) && r.message().contains(why)
+}
+
+priv fn doc_channel(owner: fragment.nip98.Keys, name: str, api: fragment.e2e.api.Api) -> Vec<std.json.Value> needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "GET", "/api/f/$name/channels/notes", .None)?
+    (js.items(js.at(r.body, "records")))
+}
+
+// an agent's path: the CLI, as the page's owner
+priv fn doc_cli(name: str, api: fragment.e2e.api.Api, home: str, s: fragment.e2e.Suite, args: [str]) -> std.json.Value needs { e2e.All } {
+    let all: Vec<str> = ["call", name.clone()]
+    for a in args { all.push(a.clone()) }
+    all.push("--json")
+    (s.cli_json(api, home, all) catch { e => js.obj([("error", js.of("$e"))]) })
+}
+
+priv fn doc_shown(text: str) -> str {
+    "getComputedStyle(document.querySelector('.notes-gutter')).display === 'block' && document.querySelector('.notes-gutter').innerText.includes(${base.quoted(text)})"
+}
+
+priv fn doc_sharing(name: str, owner: fragment.nip98.Keys, api: fragment.e2e.api.Api) -> Vec<std.json.Value> needs { e2e.All } fails { base.Oops } {
+    let probe = fragment.e2e.api.Socket.open(api, name, "__live", .Some(owner.clone()), .None)?
+    defer probe.free()
+    let hello = probe.until("hello", 5)?
+    probe.close()
+    (js.items(js.at(hello, "presence")))
+}
+
+pub fn doc(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("doc", [fragment.e2e.needs.Need.Chrome]) {
+        return
+    }
+    // the owner works from the CLI, as an agent does
+    let home = s.dir("doc-home")?
+    s.login(api, home)?
+    let owner = s.cli_keys(home) ?? fail base.oops("the CLI logged in")
+    let label = s.name("doc")
+    let made = (s.cli_json(api, home, ["create", label, "--template", "doc", "--visibility", "public", "--json"]) catch { e => js.obj([("error", js.of("$e"))]) })
+    let name = "${(js.at(made, "name").as_str() ?? "")}"
+    s.ok("the CLI makes a doc from its template, public", js.at(made, "visibility") == js.text("public") && !name.is_empty(), made)
+    if !(!name.is_empty()) { fail base.oops("no doc to test: ${e2e.said(made)}") }
+    let st = api.status(owner, name)?
+    if js.at(js.at(st.body, "code"), "sha").is_null() {
+        // the create answers once its template is live: say why it is not
+        let events = api.signed(owner, "GET", "/api/f/$name/events?tail=20", .None)?
+        fail base.oops("the doc's template did not land: ${std.json.encode(js.at(st.body, "code"))} / $events")
+    }
+    let ops = js.at(js.at(st.body, "code"), "operations")
+    let names: sorted.Set<str> = sorted.Set.of(js.object(ops).map({ move o => o.keys() }) ?? [])
+    s.ok(
+        "its code installs the notes' four operations, inherited from the mixin, each described and public",
+        js.at(js.at(st.body, "code"), "error").is_null()
+            && names == sorted.Set.of(VERBS.to_vec())
+            && VERBS.all({ v => (js.at(js.at(ops, v), "description").as_str() is .Some(d) && !d.is_empty()) && js.at(js.at(ops, v), "role") == js.text("public") }),
+        js.at(st.body, "code"),
+    )
+    let page = api.page(name, "", .None)?
+    s.ok("its page is open to anyone, with blocks that take notes", page.status == 200 && page.text.contains("data-a=\"lede\"") && page.text.contains("./notes.js"), page)
+
+    // valid: a signed-in reader (no member: a public doc's `public` role) annotates and replies
+    let reader = api.person()?
+    let reader_id = api.identity(reader)?
+    let stranger = api.person()?
+    let owner_id = api.identity(owner)?
+    let r = api.op(reader, name, "annotate", "r1", js.obj([
+        ("anchor", js.text("lede")),
+        ("quote", js.text("the way a shared document")),
+        ("text", js.text("Which document?")),
+    ]))?
+    let first = id_of(r)
+    s.ok("a signed-in reader leaves a note on a paragraph, quoting it: its first note is its thread", r.status == 200 && first > 0 && js.at(js.at(r.body, "result"), "thread") == js.of(first), r)
+    let r = api.op(reader, name, "annotate", "r2", js.obj([("reply_to", js.of(first)), ("text", js.text("Any you share."))]))?
+    let reply = id_of(r)
+    s.ok("and replies in the thread", r.status == 200 && reply > first && js.at(js.at(r.body, "result"), "thread") == js.of(first), r)
+    let all = notes(api, owner, name)
+    let (a, b) = (note(all, first), note(all, reply))
+    s.ok(
+        "the notes say where, what and whose: the paragraph, the quote, its author and their role",
+        all.len() == 2
+            && js.at(a, "anchor") == js.text("lede")
+            && js.at(a, "quote") == js.text("the way a shared document")
+            && js.at(a, "author") == js.of(reader_id)
+            && js.at(a, "agent").is_null()
+            && js.at(a, "role") == js.text("public")
+            && js.at(a, "reply_to").is_null()
+            && js.at(a, "resolved") == js.yes(false)
+            && js.at(b, "reply_to") == js.of(first)
+            && js.at(b, "anchor") == js.text("lede")
+            && js.at(b, "quote") == js.text(""),
+        js.of(all),
+    )
+    let records = doc_channel(owner, name, api)?
+    s.ok(
+        "each is a record on the notes channel",
+        records.len() == 2 && records.all({ r => js.at(r, "kind") == js.text("annotated") }) && js.at(js.at(records[1], "body"), "id") == js.of(reply) && js.at(js.at(records[1], "body"), "thread") == js.of(first),
+        js.of(records),
+    )
+
+    // replay: the same id is the same note
+    let r = api.op(reader, name, "annotate", "r1", js.obj([
+        ("anchor", js.text("lede")),
+        ("quote", js.text("the way a shared document")),
+        ("text", js.text("Which document?")),
+    ]))?
+    s.ok("a retry with the same id answers the same note, and adds none", r.status == 200 && js.at(r.body, "replayed") == js.yes(true) && id_of(r) == first && notes(api, owner, name).len() == 2, r)
+    let r = api.op(reader, name, "annotate", "r1", js.obj([("anchor", js.text("lede")), ("text", js.text("Something else"))]))?
+    s.ok("another note under that id is a conflict", r.status == 409 && r.code() == .Some(fragment.proto.ErrorCode.ConflictingBody), r)
+
+    // invalid: who and where
+    let r = api.browser_op(name, "annotate", "a1", js.obj([("anchor", js.text("lede")), ("text", js.text("anonymous"))]), .None)?
+    s.ok("an anonymous visitor's note is refused", refused(r, "Sign in"), r)
+    let r = api.browser_op(name, "notes", "q", js.obj([]), .None)?
+    s.ok("though they read the notes", r.status == 200 && ids((js.array(js.at(js.at(r.body, "result"), "notes")).map({ move x => x }) ?? std.Default.default())) == [first, reply], r)
+    let r = api.op(reader, name, "annotate", "r3", js.obj([("anchor", js.text("not an id!")), ("text", js.text("x"))]))?
+    let r2 = api.op(reader, name, "annotate", "r4", js.obj([("text", js.text("on nothing"))]))?
+    s.ok("a note on no paragraph's id is refused", refused(r, "data-a") && refused(r2, "data-a"), "$r / $r2")
+    let r = api.op(reader, name, "annotate", "r5", js.obj([("reply_to", js.of(first)), ("anchor", js.text("notes-1")), ("text", js.text("elsewhere"))]))?
+    s.ok("a reply names no other paragraph than its thread's", refused(r, "thread's paragraph"), r)
+
+    // the rules: a thread's author or the page's owner
+    let r = api.op(stranger, name, "resolve", "s1", js.obj([("id", js.of(first)), ("resolved", js.yes(true))]))?
+    let r2 = api.op(stranger, name, "remove_note", "s2", js.obj([("id", js.of(reply))]))?
+    s.ok(
+        "someone else's resolve and delete are refused, and change nothing",
+        refused(r, "Only the thread's author") && refused(r2, "Only a note's author") && ids(notes(api, owner, name)) == [first, reply] && !(js.at(note(notes(api, owner, name), first), "resolved").as_bool() ?? true),
+        "$r / $r2",
+    )
+    let r = api.op(reader, name, "resolve", "r6", js.obj([("id", js.of(reply)), ("resolved", js.yes(true))]))?
+    s.ok("the thread's author resolves it, by any of its notes", r.status == 200 && js.at(r.body, "result") == js.obj([("id", js.of(first)), ("resolved", js.yes(true))]) && js.at(note(notes(api, owner, name), first), "resolved") == js.yes(true), r)
+    let r = api.op(stranger, name, "annotate", "s3", js.obj([("reply_to", js.of(first)), ("text", js.text("Not done yet."))]))?
+    let theirs = id_of(r)
+    s.ok("anyone signed in replies, and a reply reopens a resolved thread", r.status == 200 && js.at(note(notes(api, owner, name), first), "resolved") == js.yes(false), r)
+
+    let listed = doc_cli(name, api, home, s, ["notes"])
+    s.ok("an agent reads the notes with fragment call", ids((js.array(js.at(js.at(listed, "result"), "notes")).map({ move x => x }) ?? std.Default.default())) == [first, reply, theirs], listed)
+    let answered = doc_cli(name, api, home, s, ["annotate", "--input", "${std.json.encode(js.obj([("reply_to", js.of(first)), ("text", js.text("Any document you share: a spec, a draft."))]))}", "--id", "c1"])
+    let resolved = doc_cli(name, api, home, s, ["resolve", "--input", "${std.json.encode(js.obj([("id", js.of(first)), ("resolved", js.yes(true))]))}"])
+    let all = notes(api, owner, name)
+    let by_owner = note(all, (js.at(js.at(answered, "result"), "id").as_i64() ?? -1))
+    s.ok(
+        "it answers in the thread and resolves it, as the owner",
+        js.at(by_owner, "author") == js.of(owner_id) && js.at(by_owner, "role") == js.text("owner") && js.at(resolved, "result") == js.obj([("id", js.of(first)), ("resolved", js.yes(true))]),
+        js.obj([("answered", js.of(answered)), ("resolved", js.of(resolved))]),
+    )
+    let removed = doc_cli(name, api, home, s, ["remove_note", "--input", "${std.json.encode(js.obj([("id", js.of(theirs))]))}"])
+    let again = doc_cli(name, api, home, s, ["remove_note", "--input", "${std.json.encode(js.obj([("id", js.of(theirs))]))}"])
+    s.ok(
+        "the owner deletes anyone's note, for good; deleting it again removes nothing",
+        js.at(js.at(removed, "result"), "removed") == js.of(1i64) && js.at(js.at(again, "result"), "removed") == js.of(0i64) && !ids(notes(api, owner, name)).contains(theirs),
+        js.obj([("removed", js.of(removed)), ("again", js.of(again))]),
+    )
+    // the newest note goes too (its author's own delete): SQLite would hand
+    // its id to the next note, but for AUTOINCREMENT
+    let own = (js.at(js.at(answered, "result"), "id").as_i64() ?? -1)
+    let gone = doc_cli(name, api, home, s, ["remove_note", "--input", "${std.json.encode(js.obj([("id", js.of(own))]))}"])
+    let r = api.op(reader, name, "annotate", "r7", js.obj([("reply_to", js.of(theirs)), ("text", js.text("to a note that is gone"))]))?
+    let r2 = api.op(reader, name, "annotate", "r8", js.obj([("anchor", js.text("notes-2")), ("text", js.text("Who resolves?"))]))?
+    let newest = id_of(r2)
+    s.ok(
+        "a reply to a deleted note is refused, and no new note takes a deleted one's id",
+        js.at(js.at(gone, "result"), "removed") == js.of(1i64) && refused(r, "gone") && r2.status == 200 && newest > own && ids(notes(api, owner, name)) == [first, reply, newest],
+        "${e2e.said(gone)} / $r / $r2",
+    )
+    let kinds: Vec<str> = seq.filter_map(doc_channel(owner, name, api)?, { r => js.at(r, "kind").as_str().map({ move x => "$x" }) })
+    s.ok(
+        "the channel tells each change in order",
+        kinds == ["annotated", "annotated", "resolved", "annotated", "annotated", "resolved", "removed", "removed", "annotated"],
+        js.of(kinds),
+    )
+
+    // restart: the notes are the app's own SQLite
+    let before = notes(api, owner, name)
+    let api = match s.hosted() {
+        true => {
+            s.skip("the notes survive a restart", "the hosted lane restarts no node")
+            api.clone()
+        }
+        false => {
+            s.stop()?
+            s.start(false)?
+        }
+    }
+    if !s.hosted() {
+        let after = notes(api, owner, name)
+        s.ok("the notes survive a restart, as they were", !before.is_empty() && after == before, js.obj([("before", js.of(before)), ("after", js.of(after))]))
+    }
+
+    // Chrome: a reader's page, and a second, anonymous one
+    let .Some(chrome) = s.browser()? else {
+        s.ok("Chrome is installed for the doc's page (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer chrome.end()
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(reader))?
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let url = api.site_url(name, "")
+    let a = chrome.open(url)?
+    chrome.viewport(a, 1400, 900, false)?
+    let other = chrome.another_context()?
+    let b = chrome.open_in(other, url)?
+    chrome.viewport(b, 1400, 900, false)?
+    let loaded = chrome.until(a, doc_shown("Who resolves?"), WAIT) && chrome.until(b, doc_shown("Who resolves?"), WAIT)
+    s.ok("on a wide window the notes sit in the margin, for a reader and an anonymous visitor", loaded, chrome.eval(a, "document.body.innerText.slice(0, 300)")?)
+    let resolved_shown = chrome.eval(b, "document.querySelector('[data-thread=\"$first\"]')?.classList.contains('resolved') ?? false")?
+    s.ok("a resolved thread folds to a line", resolved_shown == js.yes(true), resolved_shown)
+
+    // not signed in on the doc yet: the note button asks them to sign in, and brings them back
+    chrome.hover(a, "[data-a=\"notes-1\"]")?
+    let offered = chrome.until(a, "!document.querySelector('.notes-btn').hidden", WAIT)
+    chrome.click(a, ".notes-btn")?
+    let asked = chrome.until(a, "document.querySelector('.notes-composer a.notes-signin')?.getAttribute('href') === './__signin?return=%2F'", WAIT)
+    s.ok("a reader not signed in on the doc gets the note button, which asks them to sign in", offered && asked, chrome.eval(a, "document.querySelector('.notes-composer')?.outerHTML ?? ''")?)
+    chrome.click(a, ".notes-composer a.notes-signin")?
+    let consent = chrome.until(a, "location.pathname === '/auth/fragment' && document.body.innerText.includes('Continue to')", WAIT)
+    let armed = consent && chrome.until(a, "document.querySelector('button[data-arm]')?.disabled === false", os.secs(5))
+    if armed {
+        chrome.click(a, "button[data-arm]")?
+    }
+    let back = chrome.until(a, "location.host === new URL(${base.quoted(url)}).host && location.pathname === '/' && ${doc_shown("Who resolves?")}", WAIT)
+    s.ok("the platform asks once, then brings them back to the doc", consent && armed && back, js.obj([
+        ("consent", js.of(consent)),
+        ("armed", js.of(armed)),
+        ("back", js.of(back)),
+        ("at", js.of(chrome.eval(a, "location.href")?)),
+    ]))
+
+    // signed in: a note through the page, and the second page sees it live
+    chrome.hover(a, "[data-a=\"notes-1\"]")?
+    chrome.until(a, "!document.querySelector('.notes-btn').hidden", WAIT)
+    chrome.click(a, ".notes-btn")?
+    let writing = chrome.until(a, "!!document.querySelector('.notes-composer textarea')", WAIT)
+    chrome.click(a, ".notes-composer textarea")?
+    chrome.type_text(a, FROM_CHROME)?
+    chrome.click(a, ".notes-composer button[type=submit]")?
+    let posted = writing && chrome.until(a, "!document.querySelector('.notes-composer textarea') && ${doc_shown(FROM_CHROME)}", WAIT)
+    let theirs = (notes(api, owner, name).find({ n => js.at(n, "text") == js.of(FROM_CHROME) }) ?? std.json.Value.Null)
+    s.ok("signed in, they leave a note from the page, as themselves", posted && js.at(theirs, "anchor") == js.text("notes-1") && js.at(theirs, "author") == js.of(reader_id), theirs)
+    s.ok("a second page sees the new note live, without a reload", chrome.until(b, doc_shown(FROM_CHROME), WAIT), chrome.eval(b, "document.querySelector('.notes-gutter')?.innerText ?? ''")?)
+
+    // cursors: no one's, until the page turns them on
+    for block in ["lede", "notes-1", "notes-2", "agents-1"] {
+        chrome.hover(a, "[data-a=\"$block\"]")?
+    }
+    let none = doc_sharing(name, owner, api)?
+    let drawn = chrome.eval(a, "!!document.querySelector('.notes-cursors')")? == js.yes(true) || chrome.eval(b, "!!document.querySelector('.notes-cursors')")? == js.yes(true)
+    s.ok("cursors are off by default: the pages share no presence, and draw none", none.is_empty() && !drawn, js.of(none))
+    let html = fragment.templates_assets.bytes(fragment.templates.DOC.file("site/index.html") ?? fail base.oops("the doc's page"))
+    let html = e2e.replace_first((std.text.from_utf8(html) catch { _ => fail base.oops("the doc's page is no text") }), "<html lang=\"en\">", "<html lang=\"en\" data-cursors>")
+    if !(html.contains("data-cursors>")) { fail base.oops("the template's page opens with <html lang=\"en\">") }
+    let r = api.signed(owner, "POST", "/api/f/$name/files", .Some(js.obj([
+        ("files", js.list([js.obj([("path", js.text("site/index.html")), ("text", js.of(html))])])),
+        ("message", js.text("cursors on")),
+    ])))?
+    let r2 = api.signed(owner, "POST", "/api/f/$name/deploy", .Some(js.obj([("note", js.text("cursors on"))])))?
+    if !(r.status == 200 && r2.status == 200) { fail base.oops("turning cursors on: $r / $r2") }
+    chrome.reload(a)?
+    chrome.reload(b)?
+    let layer = "!!document.querySelector('.notes-cursors') && ${doc_shown(FROM_CHROME)}"
+    let on = chrome.until(a, layer, WAIT) && chrome.until(b, layer, WAIT)
+    // the latest of a page's pointer is sent, once its socket is open
+    chrome.hover(a, "[data-a=\"notes-2\"]")?
+    let seen = chrome.until(b, "!!document.querySelector('.notes-cursors .notes-cursor')", WAIT)
+    let shared = doc_sharing(name, owner, api)?
+    s.ok(
+        "with <html data-cursors>, a reader's cursor reaches the other page, anchored to a paragraph",
+        on && seen && shared.any({ p => js.at(p, "principal") == js.of(reader_id) && js.at(js.at(p, "data"), "a").is_str() }),
+        js.of(shared),
+    )
+
+}

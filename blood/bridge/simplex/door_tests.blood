@@ -1,0 +1,114 @@
+namespace fragment.bridge.simplex.door
+
+// crates/core/src/door.rs's vectors: the platform computes these too
+priv const TICKET_DIGEST: str = "fc329f82d4dd4f6c73aaf32e55e0863b13a5de24b9b64ad7e3f2897e985d11e7"
+priv const RECORD_DIGEST: str = "6f579428588821dc78f7f0ed9ea310980bafd4857b900ce164c03e732ccb48f4"
+priv const ADOPT_DIGEST: str = "d4e45efd715720407801163b884480a90be37f9c66a9ac103edba3bf28391e9f"
+priv const TICKET_SIG: str = "979566bc3f8beebe92cd33addd30ba2852132ce15b7b57088ac95075433a192795e10ede4bcdc1ef45605ba0967481c4390f1027b223b5f8c1e131c8cee4f57b"
+priv const NOW: i64 = 1_790_000_000_000
+
+/// The agent's key of the vectors (secret 0x07 × 32).
+priv fn agent_key() -> Key {
+    Key { v0: base.must(fragment.secp.SigningKey.from_bytes([7u8; 32]), "a key") }
+}
+
+priv fn ticket() -> Ticket {
+    Ticket { door: DOOR.clone(), act: "link", agent: "juniper--k3x9", computer: "computer:00aa", nonce: std.text.repeat("0f", 16), exp: 1_790_000_600_000, sig: TICKET_SIG.clone() }
+}
+
+/// Goal: the bridge's digests and signatures are the platform's, to the
+/// byte (the same vectors as crates/core/src/door.rs).
+test "the digests are the platforms" {
+    assert fragment.bridge.records.hex(ticket().digest()) == TICKET_DIGEST
+    let record = js.obj([
+        ("text", js.text("hi from my phone")),
+        ("to", js.list([js.text("npub1juniper")])),
+        ("relayed", js.obj([
+            ("via", js.text("simplex")),
+            ("for", js.text("npub1paul")),
+            ("agent", js.text("juniper--k3x9")),
+            ("at", js.of(NOW)),
+        ])),
+    ])
+    assert fragment.bridge.records.hex(record_digest(DOOR, "juniper-chat--a1b2", "chat", "sx:0123456789abcdef0123456789abcdef", record)) == RECORD_DIGEST
+    assert agent_key().sign(ticket().digest()) == TICKET_SIG
+}
+
+/// The ticket's own act, agent and computer, now.
+priv fn ok(t: Ticket, key: str) fails { base.Oops } {
+    check(t, "link", "juniper--k3x9", "computer:00aa", key, NOW)?
+}
+
+/// Goal (the signed link start): a ticket starts its act for its agent
+/// on its computer while it holds, signed by the agent's key; one
+/// unsigned, forged, another's, or past its time is refused.
+test "only a signed ticket starts anything" {
+    provide { bridge.Host } {
+        let key = agent_key().public_hex()
+        ok(ticket(), key)?
+        assert (try ok(Ticket { sig: "", ..ticket() }, key)).is_err() // unsigned
+        assert (try ok(Ticket { sig: std.text.repeat("ab", 64), ..ticket() }, key)).is_err() // a signature that is no one's
+        let stranger = Key.generate()?
+        assert (try ok(Ticket { sig: stranger.sign(ticket().digest()), ..ticket() }, key)).is_err() // signed by another key (the agent's tools hold none of its fragment's)
+        assert (try ok(Ticket { nonce: std.text.repeat("1f", 16), ..ticket() }, key)).is_err() // its fields changed under its signature
+        assert (try check(ticket(), "unlink", "juniper--k3x9", "computer:00aa", key, NOW)).is_err() // a link's ticket starts no unlink
+        assert (try check(ticket(), "adopt", "juniper--k3x9", "computer:00aa", key, NOW)).is_err() // nor an adoption
+        let adopt = Ticket { act: "adopt", ..ticket() }
+        let adopt = Ticket { sig: agent_key().sign(adopt.digest()), ..adopt }
+        assert fragment.bridge.records.hex(adopt.digest()) == ADOPT_DIGEST // the platform's digest of it (crates/core/src/door.rs)
+        check(adopt, "adopt", "juniper--k3x9", "computer:00aa", key, NOW)? // an adoption's, signed
+        assert (try check(adopt, "link", "juniper--k3x9", "computer:00aa", key, NOW)).is_err() // starts no link
+        assert (try check(Ticket { act: "adopt ", ..adopt.clone() }, "adopt ", "juniper--k3x9", "computer:00aa", key, NOW)).is_err() // no other act
+        assert (try check(ticket(), "link", "maple--k3x9", "computer:00aa", key, NOW)).is_err() // another agent's
+        assert (try check(ticket(), "link", "juniper--k3x9", "computer:00bb", key, NOW)).is_err() // another computer's
+        assert (try check(ticket(), "link", "juniper--k3x9", "computer:00aa", key, 1_790_000_600_001)).is_err() // past its time
+        assert (try check(ticket(), "link", "juniper--k3x9", "computer:00aa", "xyz", NOW)).is_err() // no key to check it with
+    }
+}
+
+priv fn signed_at(door: Key, sig: str, frag: str, id: str, b: std.json.Value) -> bool {
+    verify(door.public_hex(), record_digest(DOOR, frag, "chat", id, b), sig)
+}
+
+/// Goal: a sealed record verifies by its door's key over where it is
+/// posted and what it says; changed, moved, or re-signed by another key
+/// it does not.
+test "a sealed record is its doors" {
+    provide { bridge.Host } {
+        let door = Key.generate()?
+        let body = js.obj([
+            ("text", js.text("yes")),
+            ("to", js.list([js.text("npub1juniper")])),
+            ("relayed", js.obj([("via", js.text("simplex")), ("for", js.text("npub1paul")), ("agent", js.text("juniper--k3x9"))])),
+        ])
+        door.seal(mut body, "juniper-chat--a1b2", "chat", "sx:1", NOW)
+        assert js.at(js.at(body, "relayed"), "at") == js.of(NOW)
+        let sig = "${base.must(js.at(js.at(body, "relayed"), "sig").as_str(), "signed")}"
+        assert signed_at(door, sig, "juniper-chat--a1b2", "sx:1", body)
+        assert !signed_at(door, sig, "juniper-chat--a1b2", "sx:2", body) // another id
+        assert !signed_at(door, sig, "other-chat--a1b2", "sx:1", body) // another fragment
+        let changed = body.clone()
+        js.put(mut changed, "text", js.text("no"))
+        assert !signed_at(door, sig, "juniper-chat--a1b2", "sx:1", changed) // another text
+        let other = Key.generate()?
+        assert !verify(other.public_hex(), record_digest(DOOR, "juniper-chat--a1b2", "chat", "sx:1", body), sig)
+    }
+}
+
+/// Goal: the door's key is kept readable by its user alone, reads back
+/// as itself, and is gone once forgotten.
+test "the key is kept tight" {
+    provide { bridge.Host } {
+        let dir = paths.join(paths.join(os.temp_dir(), "simplex-door-${os.pid()}"), "juniper--k3x9")
+        let _ = (try files.remove_dir_all(dir))
+        assert Key.load(dir).is_none()
+        let k = Key.generate()?
+        k.store(dir)?
+        assert files.metadata(paths.join(dir, KEY_FILE))?.mode & 0o777 == 0o600
+        assert files.metadata(dir)?.mode & 0o777 == 0o700
+        assert Key.load(dir).map({ move l => l.public_hex() }) == .Some(k.public_hex())
+        Key.forget(dir)
+        assert Key.load(dir).is_none()
+        let _ = (try files.remove_dir_all(base.must(paths.parent(dir), "its root")))
+    }
+}

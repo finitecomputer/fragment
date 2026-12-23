@@ -1,0 +1,257 @@
+namespace fragment.bridge.moving
+
+priv struct Tmp { v0: str }
+
+/// Rust's `Drop`: its owner calls it at its end.
+priv fn Tmp.drop(me: Tmp) needs { bridge.All } {
+    let _ = try files.remove_dir_all(me.v0)
+}
+
+priv fn tmp(name: str) -> Tmp needs { bridge.All } {
+    let d = paths.join(os.temp_dir(), "move-$name-${os.pid()}")
+    let _ = try files.remove_dir_all(d)
+    base.sure((try files.create_dir_all(d)), "it is there")
+    Tmp { v0: d }
+}
+
+priv fn far() -> u64 needs { bridge.All } {
+    std.sys.Clock.now() + os.secs(60)
+}
+
+/// A `/data` of folders, files, a link, a database left out with its
+/// held copy, and caches left out.
+priv fn data(root: str) needs { bridge.All } {
+    for d in ["hermes", "work/agent/home/.cache/pip", "work/agent/repo", "held-copies", "empty"] {
+        base.sure((try files.create_dir_all(paths.join(root, d))), "it is there")
+    }
+    base.sure((try files.write(paths.join(root, "hermes/state.db"), b"live, hot")), "it is there")
+    base.sure((try files.write(paths.join(root, "hermes/state.db-wal"), b"live wal")), "it is there")
+    base.sure((try files.write(paths.join(root, "hermes/config.yaml"), b"model: x\n")), "it is there")
+    base.sure((try files.write(paths.join(root, "held-copies/0.sqlite"), b"the held copy")), "it is there")
+    base.sure((try files.write(paths.join(root, "work/agent/home/.cache/pip/wheel"), seq.repeat(7u8, 3000))), "it is there")
+    base.sure((try files.write(paths.join(root, "work/agent/repo/a.txt"), b"a")), "it is there")
+    base.sure((try files.write(paths.join(root, "work/agent/repo/big"), seq.repeat(1u8, 3 * CHUNK_BYTES + 5))), "it is there")
+    base.sure((try files.symlink("a.txt", paths.join(root, "work/agent/repo/link"))), "it is there")
+    base.sure((try files.set_mode(paths.join(root, "work/agent/repo/a.txt"), 0o640)), "it is there")
+}
+
+priv fn held_put(root: str) -> Put needs { bridge.All } {
+    Put { from: paths.join(root, "held-copies/0.sqlite"), to: "hermes/state.db", replaces: ["hermes/state.db-wal", "hermes/state.db-shm", "hermes/state.db-journal"], uid: os.uid(), gid: system.gid(), mode: 0o600 }
+}
+
+priv const ANSWER: str = "/hermes/state.db\n/hermes/state.db-wal\n/hermes/state.db-shm\n/hermes/state.db-journal\n/work/*/home/.cache/pip/\n"
+
+/// The disk, its manifest's file, its puts, and what the copy did.
+priv fn copied(t: Tmp) -> (str, str, Vec<Entry>, Copied) needs { bridge.All } {
+    let (src, dest) = (paths.join(t.v0, "data"), paths.join(t.v0, "disk"))
+    data(src)
+    base.sure((try files.create_dir_all(paths.join(dest, LOST_FOUND))), "it is there")
+    let out = base.sure((try left_out(src, ANSWER)), "it is there")
+    let manifest = paths.join(t.v0, "manifest")
+    let (c, puts) = base.sure((try tree_to(src, dest, out, ["held-copies"], [held_put(src)], manifest, far())), "it is there")
+    (dest, manifest, puts, c)
+}
+
+/// `copy_tree`, its manifest a file's.
+priv fn tree_to(src: str, dest: str, out: LeftOut, skip: [str], puts: [Put], manifest: str, deadline: u64) -> (Copied, Vec<Entry>) needs { bridge.All } fails { base.Oops } {
+    let to = Written.new(base.sure((try files.create(manifest)), "a manifest"))
+    let done = try copy_tree(src, dest, out, skip, puts, mut to, deadline)
+    base.sure((try to.close()), "a manifest")
+    done?
+}
+
+/// `check_tree`, its manifest a file's.
+priv fn check_of(root: str, manifest: str, puts: [Entry]) -> Checked needs { bridge.All } fails { base.Oops } {
+    let from = Lines.new(base.sure((try files.open(manifest)), "a manifest"))
+    let done = try check_tree(root, mut from, puts, far())
+    from.close()
+    done?
+}
+
+/// Goal: the disk holds `/data` as a restore would make it: what the
+/// save left out is not there, the held copy is where the restore's
+/// check puts it (its live file's sidecars gone, the staging never
+/// moved), and every other entry is there with its bytes, mode and
+/// times; the check reads it all back and passes.
+test "a copy is what a restore makes and its check passes" {
+    provide { bridge.Host } {
+        let t = tmp("copy")
+        let (dest, manifest, puts, c) = copied(t)
+        assert files.read(paths.join(dest, "hermes/state.db"))? == b"the held copy"
+        for gone in ["hermes/state.db-wal", "held-copies", "work/agent/home/.cache/pip"] {
+            assert !files.exists(paths.join(dest, gone)) // {gone} is left out
+        }
+        assert files.is_dir(paths.join(dest, "work/agent/home/.cache")) // only what the pattern names is left out
+        assert files.read(paths.join(dest, "work/agent/repo/big"))?.len() == 3 * CHUNK_BYTES + 5
+        assert files.read_link(paths.join(dest, "work/agent/repo/link"))? == "a.txt"
+        assert files.metadata(paths.join(dest, "work/agent/repo/a.txt"))?.mode & 0o7777 == 0o640
+        assert files.is_dir(paths.join(dest, "empty"))
+        assert (c.files, c.links, c.puts) == (3, 1, 1) // {c:?}
+        let checked = check_of(dest, manifest, puts)?
+        assert checked.files == 4 // every file, the held copy among them
+        t.drop()
+    }
+}
+
+/// Goal (Rule A): anything that differs from what the copy read fails
+/// the check: a byte, a file's mode, an entry more or fewer, a held
+/// copy missing, a link's target.
+test "the check fails at any difference" {
+    provide { bridge.Host } {
+        for what in ["a byte", "a mode", "a file more", "a file fewer", "a held copy gone", "a link's target", "a time"] {
+            let t = tmp("damage-${what.replace(" ", "-")}")
+            let (dest, manifest, puts, _) = copied(t)
+            let whole = check_of(dest, manifest, puts) catch { e => base.broken("$what: whole, it passes: $e") }
+            assert whole.files == 4
+            damage(what, dest)
+            let e = base.refusal((try check_of(dest, manifest, puts)))
+            assert !e.says.is_empty() // {what}
+            t.drop()
+        }
+    }
+}
+
+priv fn damage(what: str, d: str) needs { bridge.All } {
+    match what {
+        "a byte" => {
+            let b = base.sure((try files.read(paths.join(d, "work/agent/repo/big"))), "it is there")
+            b[CHUNK_BYTES + 1] = b[CHUNK_BYTES + 1] ^ 1
+            base.sure((try files.write(paths.join(d, "work/agent/repo/big"), b)), "it is there")
+        }
+        "a mode" => base.sure((try files.set_mode(paths.join(d, "hermes/config.yaml"), 0o777)), "it is there"),
+        "a file more" => base.sure((try files.write(paths.join(d, "work/extra"), b"x")), "it is there"),
+        "a file fewer" => base.sure((try files.remove_file(paths.join(d, "work/agent/repo/a.txt"))), "it is there"),
+        "a held copy gone" => base.sure((try files.remove_file(paths.join(d, "hermes/state.db"))), "it is there"),
+        "a link's target" => {
+            base.sure((try files.remove_file(paths.join(d, "work/agent/repo/link"))), "it is there")
+            base.sure((try files.symlink("big", paths.join(d, "work/agent/repo/link"))), "it is there")
+        }
+        "a time" => base.sure((try files.set_times(paths.join(d, "hermes/config.yaml"), 1_000_000_000)), "it is there"),
+        _ => base.broken<()>("no such damage: $what"),
+    }
+}
+
+/// Goal: a hold's answer the save refuses fails the move (the save
+/// kept everything then), as one past its bounds does; a good one
+/// leaves out as gitignore reads it.
+test "the hold answer is read as the save reads it" {
+    let root = "/data"
+    let out = left_out(root, ANSWER)?
+    assert out.leaves_out("/data/hermes/state.db", false)
+    assert out.leaves_out("/data/work/a/home/.cache/pip", true)
+    assert !out.leaves_out("/data/work/a/home/.cache", true)
+    assert !out.leaves_out("/data/hermes/config.yaml", false)
+    // the work's record leaves out only what is named under `/work/`,
+    // never the work itself, nor a pattern that could reach all of it
+    let wide = left_out(root, "/work/\n/work/**/x\n**/x\n/work/a/cache/\n")?
+    assert !wide.leaves_out("/data/work", true) && !wide.leaves_out("/data/work/b/x", false) // the work kept as its save keeps it
+    assert wide.leaves_out("/data/work/a/cache", true) // a pattern under /work/ applies
+    assert wide.leaves_out("/data/hermes/x", false) // a pattern of /data's own applies there
+    for bad in ["$$(rm -rf /)\n", "a b\n", "!keep\n"] {
+        assert (try left_out(root, bad)).is_err() // {bad:?}
+    }
+    assert (try left_out(root, std.text.repeat("a\n", PATTERNS_MAX + 1))).is_err()
+    assert left_out(root, "")?.is_empty()
+}
+
+/// Goal: a move's daemon's cache fits what its disk has free: FPAC's
+/// budget and headroom and some slack left, at most 2 GiB, at least
+/// 256 MiB, or none (the copy waits for a later sleep, saying how much
+/// it found and needs).
+test "a moves cache fits the room its disk has" {
+    let gib = 1u64 << 30
+    let (budget, slack) = (UNSHIPPED_BYTES, ROOM_SLACK_BYTES)
+    assert cache_for(20 * gib, budget, slack) == .Some(CACHE_MAX_BYTES) // room to spare: the most
+    assert cache_for(COPY_ROOM_BYTES, budget, slack) == .Some(CACHE_MIN_BYTES) // just enough: the least
+    assert cache_for(COPY_ROOM_BYTES - 1, budget, slack) == .None // less: none
+    assert cache_for(0, budget, slack) == .None
+    // the check after a copy admitted at its least, its manifest and
+    // state written meanwhile (under the slack), still mounts
+    assert cache_for(COPY_ROOM_BYTES - (slack / 2), budget, 0) == .Some(CACHE_MIN_BYTES + slack / 2)
+    let answer = Unmounted.waits(5, COPY_ROOM_BYTES)
+    assert js.at(answer, "move") == js.text("waits") // {waits}
+    assert js.at(answer, "room") == js.obj([("free", js.of(5i64)), ("needs", js.of(COPY_ROOM_BYTES))]) // {waits}
+}
+
+/// Goal (FIN-1204): a computer whose restored `/data` was past about 10
+/// GB moves. Under Hermes' image a container has about 17.4 GB free
+/// before `/data` (docs/computers.md, "Room to restore"); FPAC's own
+/// 4 GiB budget left a copy room for about 10 GB of it, and one cut's
+/// for about 14 GB. Past that, it is within about 3 GB of a full
+/// disk, and its owner is told so (`TOLD_FREE_BYTES`).
+test "a data past ten gb moves" {
+    let before = (4u64 << 30) + FPAC_HEADROOM_BYTES + ROOM_SLACK_BYTES + CACHE_MIN_BYTES
+    let before_data = 17_400_000_000u64
+    assert cache_for(before_data - 12_000_000_000, 4 << 30, ROOM_SLACK_BYTES).is_none() // FPAC's own budget: a 12 GB /data waited
+    assert cache_for(before_data - 12_000_000_000, UNSHIPPED_BYTES, ROOM_SLACK_BYTES).is_some() // one cut's: it moves
+    let (own, cut) = (before_data - before, before_data - COPY_ROOM_BYTES)
+    assert own >= 10_000_000_000 && own < 10_200_000_000
+    assert cut >= 14_000_000_000 && cut < 14_200_000_000
+}
+
+/// Goal (Codex on FIN-851): a `/data` that holds `lost+found` is never
+/// copied without it: the move fails, saying so.
+test "a data with lost found is refused" {
+    provide { bridge.Host } {
+        let t = tmp("lost-found")
+        let (src, dest) = (paths.join(t.v0, "data"), paths.join(t.v0, "disk"))
+        data(src)
+        files.create_dir_all(paths.join(src, LOST_FOUND))?
+        files.write(paths.join(paths.join(src, LOST_FOUND), "mine"), b"x")?
+        files.create_dir_all(dest)?
+        let none = left_out(src, "")?
+        assert base.refusal((try tree_to(src, dest, none, [], [], paths.join(t.v0, "manifest"), far()))).says.contains(LOST_FOUND)
+        t.drop()
+    }
+}
+
+/// Goal: a file gone as the copy reaches it (a tool's, deleted or moved
+/// under the hold) is passed over, nothing made for it, and counted:
+/// the copy then waits for a later sleep (`copy`); any other failure
+/// to read is the copy's failure.
+test "a file gone as the copy reaches it is passed over" {
+    provide { bridge.Host } {
+        let t = tmp("gone")
+        assert copy_file(paths.join(t.v0, "gone"), paths.join(t.v0, "to"))?.is_none()
+        assert !files.exists(paths.join(t.v0, "to")) // nothing made for it
+        files.create_dir_all(paths.join(t.v0, "a-folder"))?
+        assert (try copy_file(paths.join(t.v0, "a-folder"), paths.join(t.v0, "to2"))).is_err() // a read that fails otherwise fails the copy
+        t.drop()
+    }
+}
+
+/// Goal: a copy onto a disk that holds anything (but its format's
+/// `lost+found`) is refused, as one past its deadline is.
+test "a copy needs an empty disk and its time" {
+    provide { bridge.Host } {
+        let t = tmp("refused")
+        let (src, dest) = (paths.join(t.v0, "data"), paths.join(t.v0, "disk"))
+        data(src)
+        files.create_dir_all(dest)?
+        files.write(paths.join(dest, "old"), b"x")?
+        let none = left_out(src, "")?
+        assert base.refusal((try tree_to(src, dest, none, [], [], paths.join(t.v0, "manifest"), far()))).says.contains("not empty")
+        files.remove_file(paths.join(dest, "old"))?
+        assert base.refusal((try tree_to(src, dest, none, [], [], paths.join(t.v0, "manifest"), std.sys.Clock.now()))).says.contains("time ran out")
+        t.drop()
+    }
+}
+
+/// Goal (ours): a name that is no text is never passed over in silence, as
+/// `files.read_dir` would: the copy fails, saying so. Linux's alone: a
+/// Mac's disk takes no such name.
+test "a name that is no text fails the copy" {
+    provide { bridge.Host } {
+        if std.os.target() is .Linux {
+            let t = tmp("no-text")
+            let (src, dest) = (paths.join(t.v0, "data"), paths.join(t.v0, "disk"))
+            data(src)
+            files.create_dir_all(dest)?
+            let made = proc.Command.new("python3").args(["-c", "import os, sys; open(os.fsencode(sys.argv[1]) + b'/a\\xff', 'w').close()", src.clone()]).status()?
+            assert made.success()
+            let none = left_out(src, "")?
+            assert base.refusal((try tree_to(src, dest, none, [], [], paths.join(t.v0, "manifest"), far()))).says.contains("not UTF-8")
+            t.drop()
+        }
+    }
+}

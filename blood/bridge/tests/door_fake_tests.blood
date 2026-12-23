@@ -1,0 +1,586 @@
+/// A SimpleX door's harness (tests/door_tests): the fake door on the host in
+/// place of its Durable Object, a start of the door's container, and what is
+/// read in a save.
+namespace fragment.bridge.tests.door
+
+const DOOR_IMAGE: str = "fragment-simplex-door:test"
+
+/// How far a person's burst runs ahead of the door's delivery receipts for
+/// it. A phone's app takes them back as they come, so its queue never
+/// holds many; the lab's client, sending at the API's speed, fell 129
+/// behind, and SimpleX's server holds at most 128 messages a queue: past
+/// that it refuses the door's sends (QUOTA) until the person has read them
+/// all, and its agent's handshake after one can strand them on its
+/// five-minute retry (`a_burst_against_the_real_core`). Well under the
+/// quota, as a phone's pace is (300 messages 300 ms apart: none waiting).
+const BURST_AHEAD: u64 = 32
+
+/// The person's messages the door's core has said it received (its
+/// delivery receipts, as the person's app shows them), from the events
+/// read so far, none taken.
+fn receipted(person: fragment.bridge.tests.support.simplex.Api) -> sorted.Set<str> {
+    let seen: sorted.Set<str> = sorted.Set.new()
+    for e in person.events {
+        if fragment.bridge.tests.support.simplex.tag(e) == "chatItemsStatusesUpdated" {
+            for ci in js.items(js.at(e, "chatItems")) {
+                if fragment.bridge.tests.support.simplex.deep(ci, ["chatItem", "meta", "itemStatus", "type"]) == js.text("sndRcvd") {
+                    if fragment.bridge.tests.support.simplex.deep(ci, ["chatItem", "content", "msgContent", "text"]).as_str() is .Some(text) {
+                        let _ = seen.insert(text)
+                    }
+                }
+            }
+        }
+    }
+    seen
+}
+
+/// The person says `text`, as a phone's app would in a burst: never more
+/// than `BURST_AHEAD` messages ahead of the door's receipts, `sent` the
+/// burst so far.
+fn say_in_burst(mut person: fragment.bridge.tests.support.simplex.Api, agent: i64, text: str, sent: [str]) needs { bridge.All } {
+    let _ = fragment.bridge.tests.support.simplex.say(mut person, agent, text)
+    if sent.len() < BURST_AHEAD {
+        return
+    }
+    let want = sent[sent.len() - BURST_AHEAD].clone()
+    let t0 = clock.now()
+    // bounded: 60 s
+    while !receipted(person).contains(want) {
+        if clock.now() - t0 >= os.secs(60) {
+            fragment.bridge.tests.support.broken<()>("the door's receipt of $want, in step with the burst")
+        }
+        person.drain(os.ms(100))
+    }
+}
+
+/// One save the fake door took.
+struct Kept {
+    /// The start it was saved in, and its life within that start.
+    start: u64,
+    life: u64,
+    seq: u64,
+    mark: u64,
+    bytes: Vec<u8>,
+}
+
+@derive(Default)
+struct DoorState {
+    saves: Vec<Kept>,
+    /// The start running: another's restore is refused (409).
+    started: u64,
+    /// The newest life given, and each life's start: a save of any life
+    /// but the newest, or of a start since superseded, is refused (409).
+    life: u64,
+    lives: sorted.Map<u64, u64>,
+    /// The newest effect numbered.
+    marks: u64,
+    /// A save to restore in place of the newest (a rollback).
+    pinned: Option<u64>,
+    /// Each delivery as it came, `(id, text)`, duplicates included.
+    delivered: Vec<(str, str)>,
+    /// Each request's head (method, path, and whether it said a length).
+    heads: Vec<(str, str, bool, u64)>,
+    refused: u64,
+    /// Deliveries answered 503 meanwhile (a door that cannot take them).
+    closed: bool,
+    /// Where each life's newest save is written as it is taken (the lab's
+    /// folder: a failure's evidence).
+    keep: Option<str>,
+    /// Each delivery whole, as it came.
+    deliveries: Vec<std.json.Value>,
+    /// The files it holds, by their SHA-256 (each checked as it came), and
+    /// how many each way: given by its runner, read by it.
+    files: sorted.Map<str, Vec<u8>>,
+    given: u64,
+    read: u64,
+    /// Its XFTP relay (`GET /relay`): each host it carries on 443 and the
+    /// address it stands for; any other is 403. The bytes carried, up (from
+    /// the core) and down.
+    relay_to: sorted.Map<str, std.sys.SocketAddr>,
+    relay_up: u64,
+    relay_down: u64,
+}
+
+struct FakeDoor {
+    /// Held only to look, never to wait.
+    state: chan.Lock<DoorState>,
+    port: u16,
+    listener: net.Listener,
+    stop: chan.Watch<bool>,
+}
+
+fn FakeDoor.start() -> FakeDoor needs { bridge.All } {
+    let at = base.sure((try std.sys.SocketAddr.parse("0.0.0.0:0")), "an address")
+    let listener = base.sure((try net.listen(at)), "the fake door listens")
+    let port = base.sure((try listener.port()), "its port")
+    FakeDoor { state: chan.Lock.new<DoorState>(std.Default.default()), port, listener: move listener, stop: chan.Watch.new(false) }
+}
+
+/// Its server, until `ends`: its test forks it.
+fn FakeDoor.serves(me: FakeDoor) needs { bridge.All } {
+    http.serve(me.listener, me.stop, http.Limits {}, { mut call => me.answer(mut call) })
+}
+
+/// Its server ends (Rust's goes with its test's runtime).
+fn FakeDoor.ends(me: FakeDoor) {
+    let _ = me.stop.set(true)
+}
+
+fn FakeDoor.free(move me: FakeDoor) needs { bridge.All } {
+    let FakeDoor { state, listener, stop, .. } = move me
+    listener.close()
+    stop.free()
+    state.free_with({ move s => { let _ = s } })
+}
+
+fn FakeDoor.with<T>(me: FakeDoor, f: |mut DoorState| -> T) -> T {
+    let s = me.state.lent()
+    let r = f(mut s)
+    me.state.back(move s)
+    r
+}
+
+/// A new mark, for an ask the test makes of the runner.
+fn FakeDoor.mark(me: FakeDoor) -> u64 {
+    me.with({ mut s =>
+        s.marks += 1
+        s.marks
+    })
+}
+
+/// The deliveries' texts, each once, in the order first delivered; and
+/// that every repeat repeated its id's text.
+fn FakeDoor.texts(me: FakeDoor) -> Vec<str> {
+    let all = me.with({ mut s => s.delivered.clone() })
+    let by_id: sorted.Map<str, str> = sorted.Map.new()
+    let order: Vec<str> = []
+    for (id, text) in all {
+        match by_id.get(id) {
+            .Some(t) => if t != text {
+                base.broken<()>("a delivery again is its id's text again")
+            },
+            .None => {
+                let _ = by_id.insert(id.clone(), text.clone())
+                order.push(text.clone())
+            }
+        }
+    }
+    order
+}
+
+/// Its delivered texts, for a failure's words.
+fn FakeDoor.told(me: FakeDoor) -> str {
+    shown(me.texts())
+}
+
+fn shown(texts: [str]) -> str {
+    "[${std.text.join(seq.map(texts, { t => base.quoted(t) }), ", ")}]"
+}
+
+/// `k`'s value in the query `q`, or nothing.
+priv fn param(q: str, k: str) -> str {
+    for kv in q.split("&") {
+        if base.split_once(kv, "=") is .Some((name, value)) && name == k {
+            return value
+        }
+    }
+    ""
+}
+
+/// What one side of the relay said.
+priv enum Piped {
+    Down { n: u64 },
+    Up { m: wsock.Message },
+    End { ours: bool },
+}
+
+/// Its XFTP relay, as the cell's (entry.mjs `DoorEgress`, relay.mjs):
+/// a WebSocket piped to the host it names, if it carries it.
+fn FakeDoor.relay(me: FakeDoor, mut call: http.Call) -> http.Response needs { bridge.All } {
+    let q = call.request.query() ?? ""
+    let host = param(q, "host")
+    let to: Option<std.sys.SocketAddr> = if param(q, "port") == "443" { me.with({ mut s => s.relay_to.get(host) }) } else { .None }
+    let .Some(to) = to else { return http.response(403) }
+    let .Some(ws) = fragment.bridge.net.accept_ws(mut call) else { return http.response(400) }
+    match move (try net.connect_to(to, clock.NEVER)) {
+        .Ok(tcp) => {
+            me.pipes(ws, tcp)
+            tcp.close()
+        }
+        .Err(_) => {}
+    }
+    ws.free()
+    http.sent()
+}
+
+priv fn FakeDoor.pipes(me: FakeDoor, ws: wsock.Socket, tcp: net.Stream) needs { bridge.All } {
+    let buf = Vec.zeroed_u8(16 * 1024)
+    // bounded by either side's end
+    loop {
+        let one = task.select<Piped>({ mut w => {
+            match tcp.poll_read(mut w, mut buf) {
+                .Some(.Ok(0)) | .Some(.Err(_)) => .Some(Piped.End { ours: true }),
+                .Some(.Ok(n)) => .Some(Piped.Down { n }),
+                .None => match ws.poll(mut w) {
+                    .Some(.Some(.Ok(m))) => .Some(Piped.Up { m }),
+                    .Some(_) => .Some(Piped.End { ours: false }),
+                    .None => .None,
+                }
+            }
+        } })
+        match one {
+            .None => return,
+            .Some(.End { ours }) => {
+                if ours {
+                    let _ = (try ws.close(.None, ""))
+                }
+                return
+            }
+            .Some(.Down { n }) => {
+                me.with({ mut s => s.relay_down += n })
+                if (try ws.send(.Binary { bytes: buf[..n].to_vec() })).is_err() {
+                    return
+                }
+            }
+            .Some(.Up { m }) => match m {
+                .Binary { bytes } => {
+                    me.with({ mut s => s.relay_up += bytes.len() })
+                    if (try tcp.write_all(bytes)).is_err() {
+                        return
+                    }
+                }
+                .Close { .. } => return,
+                _ => {}
+            },
+        }
+    }
+}
+
+fn FakeDoor.answer(me: FakeDoor, mut call: http.Call) -> http.Response needs { bridge.All } {
+    if call.request.path() == "/relay" {
+        return me.relay(mut call)
+    }
+    let method = call.request.method.clone()
+    let path = call.request.path()
+    let query = call.request.query() ?? ""
+    let generation = base.must(number(call.request.header("x-door-generation")), "each call carries its generation")
+    let sized = call.request.header("content-length").is_some()
+    let mark = number(call.request.header("x-door-mark"))
+    let content_type = call.request.header("content-type")
+    let named = call.request.header("x-door-sha256")
+    let body = base.sure((try call.body(clock.NEVER)), "its body")
+    // every body its runner sends names its SHA-256, as the cell's door asks
+    if !body.is_empty() && named != .Some(sha256_hex(body)) {
+        fragment.bridge.tests.support.broken<()>("$method $path: a runner's body names its SHA-256")
+    }
+    me.with({ mut s => s.heads.push((method.clone(), path.clone(), sized, generation)) })
+    if method == "GET" && path == "/save" {
+        return me.with({ mut s => s.restored(generation) })
+    }
+    if method == "PUT" && path == "/save" {
+        return me.saved(query, generation, mark, body)
+    }
+    if method == "POST" && path == "/unreadable" {
+        return answered(200, [], [])
+    }
+    if path.starts_with("/file/") {
+        let sha = base.cut_start(path, "/file/")
+        if method == "PUT" {
+            if sha256_hex(body) != sha {
+                fragment.bridge.tests.support.broken<()>("a file given is the one it names")
+            }
+            if content_type != .Some("audio/mp4") {
+                fragment.bridge.tests.support.broken<()>("a voice message's file, typed as SimpleX's apps record one")
+            }
+            return me.with({ mut s => {
+                let _ = s.files.insert(sha.clone(), body.clone())
+                s.given += 1
+                answered(200, [], [])
+            } })
+        }
+        if method == "GET" {
+            return me.with({ mut s => match s.files.get(sha) {
+                .Some(b) => {
+                    s.read += 1
+                    answered(200, [("x-door-sha256", sha.clone())], b)
+                }
+                .None => answered(404, [], []),
+            } })
+        }
+    }
+    if method == "POST" && path == "/deliver" {
+        return me.with({ mut s => s.takes(body) })
+    }
+    answered(404, [], [])
+}
+
+priv fn number(said: Option<str>) -> Option<u64> {
+    if said is .Some(n) { nums.read_u64(n) } else { .None }
+}
+
+/// every answer named by its SHA-256, as the cell's door egress names
+/// each (a save or a file names its own)
+priv fn answered(status: u16, headers: [(str, str)], body: [u8]) -> http.Response {
+    let r = http.response(status)
+    for (k, v) in headers {
+        r = r.header(k, v)
+    }
+    if !headers.any({ pair => pair.0 == "x-door-sha256" }) {
+        r = r.header("x-door-sha256", sha256_hex(body))
+    }
+    r.with(body)
+}
+
+/// `GET /save`: the save a life of the start running restores.
+fn DoorState.restored(mut s: DoorState, generation: u64) -> http.Response {
+    if generation != s.started {
+        return answered(409, [], [])
+    }
+    s.life += 1
+    let life = s.life
+    let _ = s.lives.insert(life, s.started)
+    let at: Option<u64> = if s.pinned is .Some(i) { .Some(i) } else if s.saves.is_empty() { .None } else { .Some(s.saves.len() - 1) }
+    match at {
+        .None => answered(204, [("x-door-life", "$life")], []),
+        .Some(i) => {
+            let k = s.saves[i].clone()
+            let behind = if k.mark < s.marks { "1" } else { "0" }
+            answered(200, [("x-door-mark", "${s.marks}"), ("x-door-behind", behind), ("x-door-life", "$life"), ("x-door-save", "${k.life}-${k.seq}"), ("x-door-sha256", sha256_hex(k.bytes))], k.bytes)
+        }
+    }
+}
+
+/// `PUT /save`: one a life gives, unless a newer has begun.
+fn FakeDoor.saved(me: FakeDoor, query: str, generation: u64, mark: Option<u64>, body: Vec<u8>) -> http.Response needs { bridge.All } {
+    let seq = base.must(number(if query.starts_with("seq=") { .Some(base.cut_start(query, "seq=")) } else { .None }), "a save is numbered: $query")
+    let ours = me.with({ mut s => {
+        let ours = generation == s.life && s.lives.get(generation) == .Some(s.started)
+        if !ours {
+            s.refused += 1
+        }
+        ours
+    } })
+    if !ours {
+        return answered(409, [], [])
+    }
+    if me.with({ mut s => s.keep.clone() }) is .Some(dir) {
+        let _ = (try files.write(paths.join(dir, "save-life$generation.sxd"), body))
+    }
+    let mark = base.must(mark, "a save carries its mark")
+    me.with({ mut s => s.saves.push(Kept { start: s.started, life: generation, seq, mark, bytes: body.clone() }) })
+    answered(200, [], [])
+}
+
+/// `POST /deliver`: a message for its agent.
+fn DoorState.takes(mut s: DoorState, body: Vec<u8>) -> http.Response {
+    if s.closed {
+        return answered(503, [], [])
+    }
+    let v = base.sure((try std.json.decode_bytes<std.json.Value>(body)), "a delivery is JSON")
+    s.deliveries.push(v.clone())
+    s.delivered.push((base.must(js.at(v, "id").as_str(), "its id"), base.must(js.at(v, "text").as_str(), "its text")))
+    s.marks += 1
+    answered(200, [("x-door-mark", "${s.marks}")], [])
+}
+
+/// One start of the door's container: its generation, on the lab's
+/// network, its door the fake on the host, its API published on loopback.
+struct Start {
+    ctr: str,
+    api: str,
+    /// Where its log is kept as it goes, however the test ends.
+    keep: str,
+}
+
+/// Rust runs this when the value goes; here its test calls it.
+fn Start.drop(me: Start) needs { bridge.All } {
+    let _ = (try files.write_text(paths.join(me.keep, "${me.ctr}.log"), fragment.bridge.tests.support.simplex.logs(me.ctr)))
+    let _ = (try fragment.bridge.tests.support.simplex.docker(["rm", "-f", me.ctr.clone()]))
+}
+
+fn start(lab: fragment.bridge.tests.support.simplex.Lab, door: FakeDoor, generation: u64) -> Start needs { bridge.All } {
+    door.with({ mut s => s.started = generation })
+    let ctr = "${lab.prefix}-door-$generation"
+    let _ = (try fragment.bridge.tests.support.simplex.docker(["rm", "-f", ctr.clone()]))
+    let (its_net, api, gen) = ("${lab.prefix}-net", "DOOR_API=http://door.test:${door.port}", "DOOR_GENERATION=$generation")
+    let smp = "DOOR_SMP=${lab.server}"
+    let xftp = "DOOR_XFTP=${lab.xftp ?? ""}"
+    let args: Vec<str> = ["run", "-d", fragment.bridge.tests.support.marked(), "--platform", "linux/amd64", "--name", ctr.clone(), "--network", its_net, "--add-host", "door.test:host-gateway", "-e", api, "-e", gen, "-e", smp, "-e", "DOOR_NAME=Juniper", "-p", "127.0.0.1::8080"]
+    if lab.xftp.is_some() {
+        args.append_cloned(["-e", xftp])
+    }
+    args.push(DOOR_IMAGE.clone())
+    let _ = base.sure((try fragment.bridge.tests.support.simplex.docker(args)), "the door starts")
+    let port = base.sure((try fragment.bridge.tests.support.simplex.docker(["port", ctr.clone(), "8080/tcp"])), "its port")
+    Start { ctr, api: "http://${base.must(seq.first(port.lines()), "a port")}", keep: lab.dir.clone() }
+}
+
+fn Start.call(me: Start, method: str, path: str, mark: Option<u64>, body: Option<std.json.Value>) -> (u16, std.json.Value) needs { bridge.All } {
+    let args: Vec<str> = ["-sS", "-m", "30", "-o", "-", "-w", "\n%{http_code}", "-X", method.clone()]
+    if mark is .Some(m) {
+        args.append_cloned(["-H", "x-door-mark: $m"])
+    }
+    // a body named by its SHA-256, as its door names every one
+    if body is .Some(b) {
+        let text = std.json.encode(b)
+        args.append_cloned(["-H", "content-type: application/json", "-H", "x-door-sha256: ${sha256_hex(std.bytes.of_str(text))}", "--data-binary", text])
+    }
+    let out = base.sure((try proc.Command.new("curl").args(args).arg("${me.api}$path").output()), "curl runs")
+    fragment.bridge.tests.support.simplex.curled(std.text.from_utf8_lossy(out.stdout))
+}
+
+fn Start.state(me: Start) -> std.json.Value needs { bridge.All } {
+    let (_, v) = me.call("GET", "/state", .None, .None)
+    v
+}
+
+/// Its state, once `done` holds (within `within`).
+fn Start.until(me: Start, within: u64, done: (std.json.Value) -> bool) -> std.json.Value needs { bridge.All } {
+    let t0 = clock.now()
+    // bounded by `within`
+    loop {
+        let s = me.state()
+        if done(s) {
+            return s
+        }
+        if clock.now() - t0 >= within {
+            fragment.bridge.tests.support.broken<()>("the door is not there within ${within / os.ms(1)} ms: ${std.json.encode(s)}\n${fragment.bridge.tests.support.simplex.logs(me.ctr)}")
+        }
+        let _ = task.sleep(os.ms(200))
+    }
+}
+
+/// A reply asked, as its door asks it: taken (202, not done), then
+/// asked again under a new mark each time until it is done (200).
+fn Start.reply(me: Start, door: FakeDoor, key: str, text: str) needs { bridge.All } {
+    let t0 = clock.now()
+    // bounded: 60 s
+    loop {
+        let (code, v) = me.call("POST", "/reply", .Some(door.mark()), .Some(js.obj([("key", js.of(key)), ("text", js.of(text))])))
+        match code {
+            200 => {
+                if v != js.obj([("done", js.yes(true))]) {
+                    fragment.bridge.tests.support.broken<()>("the reply $key: ${std.json.encode(v)}")
+                }
+                return
+            }
+            202 => if v != js.obj([("done", js.yes(false))]) {
+                fragment.bridge.tests.support.broken<()>("the reply $key: ${std.json.encode(v)}")
+            },
+            503 => {}
+            _ => fragment.bridge.tests.support.broken<()>("the reply $key: $code ${std.json.encode(v)}"),
+        }
+        if clock.now() - t0 >= os.secs(60) {
+            fragment.bridge.tests.support.broken<()>("the reply $key is done")
+        }
+        let _ = task.sleep(os.ms(100))
+    }
+}
+
+fn Start.kill(me: Start, signal: str) needs { bridge.All } {
+    let _ = base.sure((try fragment.bridge.tests.support.simplex.docker(["kill", "-s", signal.clone(), me.ctr.clone()])), "signalled")
+}
+
+/// Its exit code, once it has ended.
+fn Start.exited(me: Start) -> i64 needs { bridge.All } {
+    let t0 = clock.now()
+    // bounded: 20 s
+    loop {
+        let s = base.sure((try fragment.bridge.tests.support.simplex.docker(["inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", me.ctr.clone()])), "inspected")
+        if s.starts_with("false ") {
+            return base.must(nums.read_i64(base.cut_start(s, "false ")), "an exit code")
+        }
+        if clock.now() - t0 >= os.secs(20) {
+            fragment.bridge.tests.support.broken<()>("it did not end: ${fragment.bridge.tests.support.simplex.logs(me.ctr)}")
+        }
+        os.sleep_ms(100)
+    }
+}
+
+fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+/// One file of a save, read as the runner packs it: gzip, `SXD1`, then
+/// each file's name and bytes (images/simplex-door/src/save.rs).
+fn file_of(packed: [u8], want: str) -> Vec<u8> {
+    let raw = base.sure((try fragment.formats.flate.gz_decode(packed, 1 << 40)), "a save is gzip")
+    if raw[..4] != b"SXD1" {
+        base.broken<()>("a save begins SXD1")
+    }
+    let r = std.bytes.Reader.new(raw[4..])
+    // bounded: three files
+    while r.remaining() > 0 {
+        let n = base.must(r.u16_be(), "a name's length").to_u64()
+        let name = base.sure((try std.text.from_utf8_slice(base.must(r.take(n), "a name"))), "a name")
+        let len = base.must(r.u64_be(), "its length")
+        let bytes = base.must(r.take(len), "its bytes")
+        if name == want {
+            return bytes.to_vec()
+        }
+    }
+    base.broken("a save without $want")
+}
+
+/// The runner's own state in a save (`door.json`).
+fn kept_of(packed: [u8]) -> std.json.Value {
+    base.sure((try std.json.decode_bytes<std.json.Value>(file_of(packed, "door.json"))), "the runner's state")
+}
+
+/// What the core's chat database in a save holds as received, in order.
+fn received_in(packed: [u8], scratch: str) -> Vec<str> needs { bridge.All } {
+    let path = paths.join(scratch, "save-chat.db")
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = (try files.remove_file("$path$suffix"))
+    }
+    base.sure((try files.write(path, file_of(packed, "sx_chat.db"))), "written")
+    let rows = rows_of(path, "SELECT item_text FROM chat_items WHERE item_sent = 0 ORDER BY chat_item_id")
+    seq.map(rows, { r => base.sure((try r.get<str>(0)), "a text") })
+}
+
+/// What `query` answers of the database at `path`.
+fn rows_of(path: str, query: str) -> Vec<rusqlite.Row> needs { bridge.All } {
+    let c = base.sure((try rusqlite.Connection.open(path)), "the save's database")
+    let rows = base.sure((try c.query(query, [])), "read")
+    let _ = (try c.close())
+    rows
+}
+
+/// Its senders' ids of what the core's chat database in a save holds as
+/// received, as its handover reads them (`save::received_past`).
+fn sent_ids_in(packed: [u8], scratch: str) -> Vec<str> needs { bridge.All } {
+    let dir = paths.join(scratch, "save-sent")
+    let _ = (try files.remove_dir_all(dir))
+    base.sure((try files.create_dir_all(dir)), "made")
+    let at = paths.join(dir, "sx_chat.db")
+    base.sure((try files.write(at, file_of(packed, "sx_chat.db"))), "written")
+    let contact = base.sure((try rows_of(at, "SELECT max(contact_id) FROM chat_items WHERE item_sent = 0")[0].get<i64>(0)), "a contact")
+    seq.map(base.sure((try fragment.bridge.simplex.save.received_past(dir, contact, 0, 100)), "read"), { one => one.1.clone() })
+}
+
+fn build_image() needs { bridge.All } {
+    let have = (try fragment.bridge.tests.support.simplex.docker(["image", "inspect", "--format", "{{.Id}}", DOOR_IMAGE])).is_ok()
+    if have && os.env("FRAGMENT_DOCKER_SKIP_BUILD").is_some() {
+        return
+    }
+    let root = base.must(paths.parent(fragment.bridge.tests.support.images_dir()), "the repo")
+    // the runner Blood builds, in the place of the Dockerfile's `build`
+    let runner_in = "build=${fragment.bridge.tests.support.programs("door")}"
+    // loaded into the local images whatever builder builds it (a
+    // docker-container builder keeps its result in its cache otherwise)
+    let out = base.sure((try proc.Command.new("docker").args(["build", "--load", "--platform", "linux/amd64", "-q", "--build-context", runner_in, "-f", "images/simplex-door/Dockerfile", "-t", DOOR_IMAGE, "."]).current_dir(root).output()), "docker runs")
+    if !out.status.success() {
+        fragment.bridge.tests.support.broken<()>("the door's image builds: ${std.text.from_utf8_lossy(out.stderr)}")
+    }
+}
+
+/// What the person received from the door, each once, in order.
+fn person_got(mut person: fragment.bridge.tests.support.simplex.Api, mut seen: Vec<str>, want: [str]) needs { bridge.All } {
+    let more = fragment.bridge.tests.support.simplex.received(mut person, os.secs(240), { got => want.all({ w => seq.has(seen, w) || seq.has(got, w) }) })
+    seen.append_cloned(more)
+    for w in want {
+        if seq.keep(seen, { g => g == w }).len() != 1 {
+            fragment.bridge.tests.support.broken<()>("the person has ${base.quoted(w)} once: ${shown(seen)}")
+        }
+    }
+}

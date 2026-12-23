@@ -1,0 +1,31 @@
+namespace fragment.core.names
+
+priv fn named(len: u64) -> str {
+    fragment.proto.fragment_name("a${std.text.repeat("b", len - 1)}", [1, 2, 3])
+}
+
+/// Goal: a create is refused exactly when its host label would pass 63
+/// bytes. Valid: the label whose host label is exactly 63, and any
+/// shorter. Invalid: one byte more, refused saying why (the 63, the
+/// address, and how long a label may be) and never cut. A branch's
+/// mark counts: the label that fits on production is refused on a
+/// branch.
+test "a label fits its host or is refused" {
+    // production: 63 - "--k3x9" = 57, the longest label there is
+    assert base.must(fragment.proto.host_label(named(57), ""), "it is there").len() == 63
+    assert (try host_fits(named(57), "")).is_ok()
+    assert (try host_fits(named(1), "")).is_ok()
+    // a branch: its mark takes from the label's room
+    assert base.must(fragment.proto.host_label(named(53), "--p5"), "it is there").len() == 63
+    assert (try host_fits(named(53), "--p5")).is_ok()
+    let refused = base.refusal((try host_fits(named(54), "--p5")))
+    assert refused.says.contains("at most 63 bytes") && refused.says.contains("(this one would be 64)") && refused.says.contains("at most 53 bytes") // {refused}
+    assert refused.says.contains("${named(54)}--p5,") // it names the whole address: {refused}
+    let refused = base.refusal((try host_fits(named(57), "--p5")))
+    assert refused.says.contains("(this one would be 67)") // {refused}
+    // a label of the room every deployment leaves fits every branch
+    for branch in 1..=fragment.proto.limits.BRANCH_MAX_BYTES {
+        assert (try host_fits(named(fragment.proto.limits.LABEL_ROOM_MIN_BYTES), "--${std.text.repeat("b", branch)}")).is_ok() // {branch}
+    }
+    assert (try host_fits("todo", "")).is_err() // a bare label is no fragment's name
+}

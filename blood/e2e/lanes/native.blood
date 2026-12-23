@@ -1,0 +1,108 @@
+/// A native app's key opens fragments' pages (docs/api.md, Sign-in: `POST
+/// /api/f/{name}/session`): a person's approved key, never an agent's or a
+/// stranger's, mints a one-use redemption for one fragment's top-level
+/// `__signin`, as `/auth/fragment` decides for a browser (silent on their
+/// own, asking first on anyone else's), and revoking that key ends every
+/// site session redeemed through it, and its unspent redemptions, leaving
+/// the person's other keys and browsers signed in.
+namespace fragment.e2e.lanes.native
+
+priv fn ask(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, move body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "POST", "/api/f/$name/session", .Some(body))?
+}
+
+/// The site cookie (`fragment_site=…`) a redemption URL sets, opened as a
+/// web view opens it.
+priv fn redeemed(api: fragment.e2e.api.Api, url: str) -> (fragment.e2e.api.Reply, Option<str>) needs { e2e.All } fails { base.Oops } {
+    let r = api.call(fragment.e2e.api.Call { method: "GET", url: "$url", ..fragment.e2e.api.Call.default() })?
+    let cookie = r.cookies().find({ c => c.starts_with("fragment_site=") })
+    (r, cookie)
+}
+
+/// `keys`' site cookie on `name`, a fragment of theirs or shared with them.
+pub fn key_site_cookie(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> str needs { e2e.All } fails { base.Oops } {
+    let r = ask(api, keys, name, js.obj([]))?
+    if !(r.status == 200 && js.at(r.body, "consentRequired") == js.yes(false)) { fail base.oops("a native session: $r") }
+    let (r, cookie) = redeemed(api, js.at(r.body, "url").as_str() ?? fail base.oops("a redemption URL"))?
+    (cookie ?? fail base.oops("__signin set no site cookie: $r"))
+}
+
+pub fn native(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("native", [fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let phone = api.person()?
+    // the same person's browser, and a second key of theirs
+    let browser = api.sign_in(fragment.e2e.api.Api.email_of(phone))?
+    let laptop = e2e.key()
+    api.approve(browser, laptop)?
+    let name = s.named(api, phone, "native")?
+    let made = api.create_with(phone, js.obj([("name", js.of(name)), ("template", js.text("brain")), ("visibility", js.text("members"))]))?
+    if !(made.status == 200) { fail base.oops("a members-only brain: $made") }
+
+    let r = api.unsigned("POST", "/api/f/$name/session", .Some(js.obj([])))?
+    s.ok("an unsigned ask for a fragment's web session is 401", r.status == 401, r)
+    let r = ask(api, e2e.key(), name, js.obj([]))?
+    s.ok("a key no one approved is 401", r.status == 401, r)
+    let (agent, _) = api.own_agent(phone)?
+    let r = ask(api, agent, name, js.obj([]))?
+    s.ok("an agent's key is 403: an agent has no browser to sign in", r.status == 403, r)
+    for back in ["https://outside.invalid/", "//outside.invalid/", "/\\outside", "/path\n"] {
+        let r = ask(api, phone, name, js.obj([("returnTo", js.of(back))]))?
+        s.ok("a returnTo off the fragment's origin (${e2e.debug(back)}) is 400", r.status == 400, r)
+    }
+    let r = ask(api, phone, name, js.obj([("consent", js.yes(true)), ("more", js.of(1i64))]))?
+    s.ok("a field it does not know is 400", r.status == 400, r)
+
+    // the owner's key: silent, one use, this fragment only
+    let r = ask(api, phone, name, js.obj([("returnTo", js.text("/#/index.md"))]))?
+    s.ok(
+        "an owner's approved key mints a one-use redemption at once, never stored",
+        r.status == 200 && js.at(r.body, "consentRequired") == js.yes(false) && r.header("cache-control") == "no-store" && (js.at(r.body, "url").as_str() is .Some(u) && u.contains("/__signin?token=")),
+        r,
+    )
+    let url = "${(js.at(r.body, "url").as_str() ?? fail base.oops("a redemption URL"))}"
+    let token = base.split_once(url, "?").map({ move pair => let (_, q) = pair; "$q" }) ?? fail base.oops("a redemption's query")
+    let other = s.named(api, phone, "native-other")?
+    api.create_with(phone, js.obj([("name", js.of(other)), ("template", js.text("brain")), ("visibility", js.text("members"))]))?
+    let r = api.page(other, "__signin?$token", .None)?
+    s.ok("another fragment refuses the redemption (401)", r.status == 401, r)
+    let (r, cookie) = redeemed(api, url)?
+    s.ok("and leaves it unspent: its own fragment redeems it, back where it asked", r.status == 302 && r.header("location").ends_with("/#/index.md") && cookie.is_some(), r)
+    let cookie = move cookie ?? fail base.oops("a site cookie")
+    let (r, _) = redeemed(api, url)?
+    s.ok("a redemption is spent once (401)", r.status == 401, r)
+    let anonymous = api.page(name, "__files", .None)?
+    let r = api.page(name, "__files", .Some(cookie.clone()))?
+    s.ok("its site session opens the members-only fragment's pages, which no one else sees", r.status == 200 && anonymous.status != 200, "${r.status} (anonymous ${anonymous.status})")
+    let kept = key_site_cookie(api, laptop, name)?
+
+    // a stranger's public fragment: asked first, then remembered
+    let stranger = api.person()?
+    let public = s.named(api, stranger, "native-public")?
+    api.create_with(stranger, js.obj([("name", js.of(public)), ("template", js.text("brain")), ("visibility", js.text("public"))]))?
+    let r = ask(api, phone, public, js.obj([]))?
+    s.ok("a stranger's fragment asks first, with no credential", r.status == 200 && js.at(r.body, "consentRequired") == js.yes(true) && js.at(r.body, "url").is_null(), r)
+    let r = ask(api, phone, public, js.obj([("consent", js.yes(true))]))?
+    s.ok("a yes mints its redemption", r.status == 200 && js.at(r.body, "url").is_str(), r)
+    let r = ask(api, phone, public, js.obj([]))?
+    s.ok("and the yes is remembered, as a browser's is", r.status == 200 && js.at(r.body, "consentRequired") == js.yes(false) && js.at(r.body, "url").is_str(), r)
+
+    // revoking the key ends what it signed in, and nothing else
+    let r = ask(api, phone, name, js.obj([]))?
+    let unspent = "${(js.at(r.body, "url").as_str() ?? fail base.oops("an unspent redemption"))}"
+    let r = api.signed(laptop, "DELETE", "/api/identities/me/keys/${phone.pubkey_hex()}", .None)?
+    if !(r.status == 200) { fail base.oops("revoking the phone's key: $r") }
+    let page = api.page(name, "__files", .Some(cookie))?
+    let (spent, _) = redeemed(api, unspent)?
+    let mint = ask(api, phone, name, js.obj([]))?
+    s.ok(
+        "revoking the key ends its site sessions, its unspent redemptions, and its mints (401 each)",
+        page.status == 401 && spent.status == 401 && mint.status == 401,
+        "${page.status} ${spent.status} ${mint.status}",
+    )
+    let r = api.page(name, "__files", .Some(kept))?
+    let me = api.who(browser)?
+    s.ok("and leaves the person's other key's site session and their browser signed in", r.status == 200 && js.at(me, "kind") == js.text("person"), "${r.status} ${std.json.encode(me)}")
+
+}

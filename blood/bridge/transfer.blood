@@ -1,0 +1,352 @@
+/// A file's bytes between the platform, this computer's disk and Hermes,
+/// streamed: never whole in memory, so a file may be as large as a blob
+/// (`limits::ATTACHMENT_MAX_BYTES`, 256 MiB).
+///
+/// - **A message's file** (`download`) streams from the chat's blobs to
+///   `<scratch>/<sha256>`, hashed on the way, through a `.part` renamed once
+///   its length and hash are its record's. A transfer that moves no byte
+///   for `TRANSFER_STALL_MS` is cut, never one that is merely slow; a cut
+///   one resumes where it stopped (`Range`), at most `DOWNLOAD_TRIES_MAX`
+///   requests in all. Each request goes through the egress, which signs it
+///   afresh as the agent: no URL that outlives it, nothing to leak.
+/// - **A reply's file** (`hash_file`, then `Api::put_blob_file`) is hashed
+///   from disk, then streamed up with its length declared.
+/// - **Hermes' upload** to `/relay/media` (`receive`) streams to disk.
+///
+/// Every write first reserves its room in its scratch folder, and what it
+/// wrote is in use as it is handed back (scratch.rs).
+namespace fragment.bridge.transfer
+
+/// The bytes read from a file at a time, as it is hashed or sent.
+priv const CHUNK_BYTES: u64 = 64 * 1024
+
+/// Why a message's file was not downloaded.
+pub enum Unread {
+    /// The platform refused it (not the agent's to read, gone).
+    Refused(fragment.bridge.api.ApiError),
+    /// Cut every time it was asked: `DOWNLOAD_TRIES_MAX` requests, the last
+    /// one's failure.
+    Cut { tries: u32, last: str },
+    /// Longer than its record says.
+    TooLarge,
+    /// Its bytes are not its hash.
+    NotItsHash,
+    NoRoom(fragment.bridge.scratch.NoRoom),
+    Disk(str),
+}
+
+impl Show for Unread {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Refused(e) => out.push("refused: $e"),
+            .Cut { tries, last } => out.push("cut $tries times; last: $last"),
+            .TooLarge => out.push("longer than its record says"),
+            .NotItsHash => out.push("its bytes are not its hash"),
+            .NoRoom(e) => out.push("no room: $e"),
+            .Disk(e) => out.push("the disk: $e"),
+        }
+    }
+}
+
+/// How a body being written stopped short.
+priv enum Cut {
+    /// Nothing came for `TRANSFER_STALL_MS`.
+    Stalled,
+    /// The connection failed.
+    Transport(str),
+    /// Past the bytes it may have.
+    TooLarge,
+    Disk(str),
+}
+
+impl Show for Cut {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Stalled => out.push("no byte in ${fragment.bridge.limits.TRANSFER_STALL_MS} ms"),
+            .Transport(e) => out.push("$e"),
+            .TooLarge => out.push("past its length"),
+            .Disk(e) => out.push("the disk: $e"),
+        }
+    }
+}
+
+/// A message's file, from the chat's blobs to `<scratch>/<sha256>` (one
+/// downloaded already, of its length, is used again), in use until the
+/// `InUse` handed back drops: the turn's, whose driver keeps it until the
+/// engine ends the turn.
+pub fn download(api: fragment.bridge.api.Api, agent: str, frag: str, r: fragment.bridge.records.AttachmentRef, scratch: fragment.bridge.scratch.Scratch) -> (str, fragment.bridge.scratch.InUse) needs { bridge.All } fails { Unread } {
+    if scratch.reuse(r.sha256, r.size) is .Some(had) {
+        return had
+    }
+    // a part of this download's own: two of one blob at once never write
+    // into each other. Its room is held through every retry and wait.
+    let room = scratch.reserve("${r.sha256}.${base.fmt(fragment.bridge.net.jitter_seed(), "016x")}", r.size) catch { e => fail Unread.NoRoom(e) }
+    let path = paths.join(scratch.dir(), r.sha256)
+    // in use before the rename shows it, and its room held until then:
+    // never a moment it may go
+    let used = fragment.bridge.scratch.InUse.new([path.clone()])
+    let part = room.part().clone()
+    let got: Result<(), Unread> = match (try fetch_into(api, agent, frag, r, part, stall())) {
+        .Ok(()) => match (try files.rename(part, path)) {
+            .Ok(()) => .Ok(()),
+            .Err(e) => .Err(Unread.Disk("$e")),
+        },
+        .Err(e) => .Err(e),
+    }
+    if got.is_err() {
+        let _ = try files.remove_file(part)
+        used.drop()
+    }
+    room.free()
+    got?
+    (path, used)
+}
+
+priv fn stall() -> u64 {
+    os.ms(fragment.bridge.limits.TRANSFER_STALL_MS)
+}
+
+/// Writes the blob to `part`, resuming each cut request where it stopped
+/// (a request that moves nothing for `stall` is cut).
+priv fn fetch_into(api: fragment.bridge.api.Api, agent: str, frag: str, r: fragment.bridge.records.AttachmentRef, part: str, stall: u64) needs { bridge.All } fails { Unread } {
+    let file = files.create(part) catch { e => fail disk(part, e) }
+    let got = try fetch_to(api, agent, frag, r, mut file, part, stall)
+    file.close()
+    got?
+}
+
+priv fn disk(part: str, e: os.Error) -> Unread {
+    Unread.Disk("$part: $e")
+}
+
+/// `fetch_into`, its part open.
+priv fn fetch_to(api: fragment.bridge.api.Api, agent: str, frag: str, r: fragment.bridge.records.AttachmentRef, mut file: files.File, part: str, stall: u64) needs { bridge.All } fails { Unread } {
+    let hasher = std.crypto.Sha256.new()
+    let have: u64 = 0
+    let last = ""
+    let backoff: fragment.bridge.net.Backoff = std.Default.default()
+    for attempt in 1..=fragment.bridge.limits.DOWNLOAD_TRIES_MAX {
+        if attempt > 1 {
+            let _ = task.sleep(os.ms(backoff.next_ms()))
+            fragment.bridge.log.event("attachment.resumed", js.obj([("sha256", js.of(r.sha256)), ("from", js.of(have)), ("attempt", js.of(attempt)), ("why", js.of(last))]))
+        }
+        let asked = try api.blob_from(agent, frag, r.sha256, have)
+        let res = match move asked {
+            .Ok(res) => move res,
+            .Err(e) => {
+                if !e.retryable() {
+                    fail Unread.Refused(e)
+                }
+                last = "$e"
+                continue
+            }
+        }
+        let resumed = res.status == 206 && range_start(res) == .Some(have)
+        if have > 0 && !resumed {
+            // the range was not honored: from its start again
+            if (try again(mut file)) is .Err(e) {
+                res.free()
+                fail disk(part, e)
+            }
+            hasher = std.crypto.Sha256.new()
+            have = 0
+        }
+        let before = have
+        let cut = try write_body({ mut buf => try answered(mut res, mut buf, stall) }, mut file, mut hasher, mut have, r.size)
+        res.free()
+        if have > before {
+            backoff.reset()
+        }
+        match cut {
+            .Ok(()) if have == r.size => {
+                if fragment.bridge.records.hex(hasher.finish()) != r.sha256 {
+                    fail Unread.NotItsHash
+                }
+                return
+            }
+            .Ok(()) => last = "its answer ended at byte $have of ${r.size}",
+            .Err(.TooLarge) => fail Unread.TooLarge,
+            .Err(.Disk(e)) => fail Unread.Disk(e.clone()),
+            .Err(e) => last = "$e",
+        }
+    }
+    fail Unread.Cut { tries: fragment.bridge.limits.DOWNLOAD_TRIES_MAX, last }
+}
+
+/// The first byte a `206`'s `Content-Range: bytes <first>-<last>/<size>` names.
+priv fn range_start(res: http.Answer) -> Option<u64> {
+    let v = res.headers.get("content-range")?
+    let (first, _) = base.split_once((try v.strip_prefix("bytes ")).ok()?, "-")?
+    nums.read_u64(first)
+}
+
+/// From its start again.
+priv fn again(mut file: files.File) needs { bridge.All } fails { os.Error } {
+    file.set_len(0)?
+    file.seek_to(0)?
+}
+
+/// The next bytes of a platform's answer, unless nothing comes for `stall`.
+priv fn answered(mut res: http.Answer, mut buf: [u8], stall: u64) -> u64 needs { bridge.All } fails { Cut } {
+    res.deadline(clock.after(stall))
+    res.read(mut buf) catch { e => fail cut_by(e) }
+}
+
+/// The next bytes of a request's body, unless nothing comes for `stall`.
+priv fn asked(mut call: http.Call, mut buf: [u8], stall: u64) -> u64 needs { bridge.All } fails { Cut } {
+    call.deadline(clock.after(stall))
+    call.read(mut buf) catch { e => fail cut_by(e) }
+}
+
+priv fn cut_by(e: http.Error) -> Cut {
+    if e.is_timeout() { Cut.Stalled } else { Cut.Transport("error reading a body from connection") }
+}
+
+/// A body's bytes appended to `file` (and to `hasher`), `have` counting
+/// them, at most `max` in all: until it ends, or nothing comes for `stall`.
+/// (`next` puts its next bytes in the buffer: how many, 0 at its end; it
+/// keeps the time.)
+priv fn write_body(next: |mut [u8]| -> Result<u64, Cut> from {}, mut file: files.File, mut hasher: std.crypto.Sha256, mut have: u64, max: u64) needs { bridge.All } fails { Cut } {
+    let buf = Vec.zeroed_u8(CHUNK_BYTES)
+    // bounded by `max`: each pass takes some bytes, or ends
+    loop {
+        let n = next(mut buf)?
+        if n == 0 {
+            return
+        }
+        if have.saturating_add(n) > max {
+            fail Cut.TooLarge
+        }
+        file.write_all(buf[..n]) catch { e => fail Cut.Disk("$e") }
+        hasher.update(buf[..n])
+        have += n
+    }
+}
+
+/// Why Hermes' upload was not taken.
+pub enum Unreceived {
+    TooLarge,
+    Empty,
+    Cut(str),
+    Disk(str),
+}
+
+/// A request's body (Hermes' upload to `/relay/media`) streamed through
+/// `room`'s part to `path`, at most the bytes `room` holds: its length, and
+/// the file in use.
+pub fn receive(mut call: http.Call, move room: fragment.bridge.scratch.Reservation, path: str, max: u64) -> (u64, fragment.bridge.scratch.InUse) needs { bridge.All } fails { Unreceived } {
+    receive_from({ mut buf => try asked(mut call, mut buf, stall()) }, move room, path, max)?
+}
+
+/// `receive`, of any body: `next` as `write_body` takes it.
+priv fn receive_from(next: |mut [u8]| -> Result<u64, Cut> from {}, move room: fragment.bridge.scratch.Reservation, path: str, max: u64) -> (u64, fragment.bridge.scratch.InUse) needs { bridge.All } fails { Unreceived } {
+    let part = room.part().clone()
+    // in use before the rename shows it: never a moment it may go
+    let used = fragment.bridge.scratch.InUse.new([path.clone()])
+    let got = try receive_into(next, part, path, max)
+    if got.is_err() {
+        let _ = try files.remove_file(part)
+        used.drop()
+    }
+    room.free()
+    (got?, used)
+}
+
+/// The body in `part`, then at `path`: its length.
+priv fn receive_into(next: |mut [u8]| -> Result<u64, Cut> from {}, part: str, path: str, max: u64) -> u64 needs { bridge.All } fails { Unreceived } {
+    let file = files.create(part) catch { e => fail Unreceived.Disk("$e") }
+    let have: u64 = 0
+    let hasher = std.crypto.Sha256.new()
+    let wrote = try write_body(next, mut file, mut hasher, mut have, max)
+    file.close()
+    match wrote.clone() {
+        .Ok(()) if have == 0 => fail Unreceived.Empty,
+        .Ok(()) => {
+            files.rename(part, path) catch { e => fail Unreceived.Disk("$e") }
+            have
+        }
+        .Err(.TooLarge) => fail Unreceived.TooLarge,
+        .Err(.Disk(e)) => fail Unreceived.Disk(e.clone()),
+        .Err(e) => fail Unreceived.Cut("$e"),
+    }
+}
+
+/// Why a reply's file was not hashed.
+pub enum Unhashed {
+    Empty,
+    TooLarge,
+    Disk(str),
+}
+
+impl Show for Unhashed {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Empty => out.push("empty"),
+            .TooLarge => out.push("past ${fragment.bridge.limits.ATTACHMENT_MAX_BYTES} bytes"),
+            .Disk(e) => out.push("$e"),
+        }
+    }
+}
+
+/// A file's SHA-256 and length, read from disk a chunk at a time, at most
+/// `ATTACHMENT_MAX_BYTES`.
+pub fn hash_file(path: str) -> (str, u64) needs { bridge.All } fails { Unhashed } {
+    let file = files.open(path) catch { e => fail Unhashed.Disk("$e") }
+    let got = try hashed(file)
+    file.close()
+    got?
+}
+
+priv fn hashed(file: files.File) -> (str, u64) needs { bridge.All } fails { Unhashed } {
+    let hasher = std.crypto.Sha256.new()
+    let buf = Vec.zeroed_u8(CHUNK_BYTES)
+    let size: u64 = 0
+    // bounded by ATTACHMENT_MAX_BYTES: each pass reads a chunk
+    loop {
+        let n = file.read(mut buf) catch { e => fail Unhashed.Disk("$e") }
+        if n == 0 {
+            break
+        }
+        size += n
+        if size > fragment.bridge.limits.ATTACHMENT_MAX_BYTES {
+            fail Unhashed.TooLarge
+        }
+        hasher.update(buf[..n])
+    }
+    if size == 0 {
+        fail Unhashed.Empty
+    }
+    (fragment.bridge.records.hex(hasher.finish()), size)
+}
+
+/// Why a file's bytes did not all go up.
+pub enum Unsent {
+    /// Its request failed, or stalled.
+    Asked(http.Error),
+    /// The file could not be read, or is shorter than it was.
+    Read(os.Error),
+}
+
+/// A request's body: the first `size` bytes of `file`, a chunk at a time; a
+/// file shorter than that fails the request.
+///
+/// When it is cut (`Api::put_blob_file`): `TRANSFER_STALL_MS` after the
+/// platform last took a byte, and `HTTP_TIMEOUT_MS` after it took the last
+/// one, for its answer (it hashes as it reads, so it answers at once). The
+/// client of uploads keeps that: its limit starts again with each piece.
+pub fn send_file(file: files.File, size: u64, mut up: http.Upload) needs { bridge.All } fails { Unsent } {
+    let buf = Vec.zeroed_u8(CHUNK_BYTES)
+    let left = size
+    // bounded by `size`: each pass reads a chunk
+    while left > 0 {
+        let want = std.num.min(left, CHUNK_BYTES)
+        let n = file.read(mut buf[0..want]) catch { e => fail Unsent.Read(e) }
+        if n == 0 {
+            fail Unsent.Read(os.error(os.Kind.UnexpectedEof, "the file is shorter than it was"))
+        }
+        // (false once the platform answered and takes no more: `finish`
+        // wants the whole of `size` said all the same, so it goes on)
+        let _ = up.write(buf[..n]) catch { e => fail Unsent.Asked(e) }
+        left -= n
+    }
+}

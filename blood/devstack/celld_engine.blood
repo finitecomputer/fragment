@@ -1,0 +1,338 @@
+///! The container engine a celld node's computers run on, and what a
+///! stopped or killed node left there.
+namespace fragment.devstack.celld
+
+/// The celld node's container engine, from celld's own setting
+/// `CELLD_CONTAINER_ENGINE` (docs/self-host.md, seam 2): `none`, the
+/// default, where it runs no computers; or `krun:<socket>`, this machine's
+/// sandcastle engine (its `engine.sock`), where each computer is a microVM
+/// with the egress intercepts and snapshots the cell's computers use, and
+/// `celld dev` loads into it the images it builds. celld's Docker engine has
+/// neither intercepts nor snapshots, so it is refused.
+@derive(Eq)
+pub enum Engine {
+    None,
+    Krun(str),
+}
+
+/// celld's setting that names a node's container engine.
+pub const ENGINE_VAR: str = "CELLD_CONTAINER_ENGINE"
+
+pub fn Engine.parse(value: Option<str>) -> Engine fails { base.Oops } {
+    let v = value ?? ""
+    if v == "" || v == "none" {
+        return Engine.None
+    }
+    if (try v.strip_prefix("krun:")) is .Ok(socket) && paths.is_absolute(socket) {
+        return Engine.Krun(socket.clone())
+    }
+    if v == "docker" {
+        fail base.oops("$ENGINE_VAR is none or krun:<socket>: celld's Docker engine has no egress intercepts or snapshots, which a computer needs (docs/self-host.md, seam 2)")
+    }
+    fail base.oops("$ENGINE_VAR is none or krun:<the absolute path of the engine's socket>, not ${base.quoted(v)}")
+}
+
+/// Whether the node runs computers.
+pub fn Engine.computers(me: Engine) -> bool {
+    me is .Krun(_)
+}
+
+/// The value the node is given.
+pub fn Engine.value(me: Engine) -> str {
+    match me {
+        .None => "none",
+        .Krun(socket) => "krun:$socket",
+    }
+}
+
+/// Checks that the engine answers its health (`GET /v1/health`), so a
+/// stopped engine or a socket this user may not open stops the run at
+/// once, naming it, and not at a computer's first start.
+pub fn Engine.check(me: Engine) needs { task.All } fails { base.Oops } {
+    let _ = me.health()?
+}
+
+/// The engine's health (`GET /v1/health`), as it answers it: none for
+/// a node with no engine. A placer in front of several machines'
+/// engines answers the sum, and each one's in `placer.engines`
+/// (sandcastle's docs/placer.md).
+pub fn Engine.health(me: Engine) -> Option<std.json.Value> needs { task.All } fails { base.Oops } {
+    let .Krun(socket) = me else { return Option<std.json.Value>.None }
+    let (status, body) = engine_call(socket, "GET", "/v1/health") catch { e => fail base.oops("the krun engine at $socket ($ENGINE_VAR): $e (is its service running, and is this user its client?)") }
+    if status != 200 {
+        fail base.oops("the krun engine at $socket answers its health with $status: ${std.text.from_utf8_lossy(body)}")
+    }
+    .Some(js.parse_bytes(body) catch { e => fail base.oops("the krun engine at $socket answers its health with no JSON: ${js.says(e)}") })
+}
+
+/// Destroys the containers a `celld dev` node on `project` left on the
+/// krun engine, and answers how many: a node that stops reaps its own,
+/// and one that starts again on the project reaps what it left, but a
+/// run killed outright (a signal's `kill_started`) left its node no
+/// chance to, and the engine keeps a VM until it is told. Only this
+/// project's node's containers are touched (`container_prefix`): the
+/// engine serves every stack and person on the machine. So is celld's
+/// image builder when the celld that started it is gone
+/// (`remove_orphan_builder`). Dev and the e2e's, whose computers are
+/// disposable; a box keeps its own (crates/box `run`).
+pub fn Engine.remove(me: Engine, project: str) -> u32 needs { task.All } fails { base.Oops } {
+    let .Krun(socket) = me else { return 0 }
+    let removed = 0u32
+    // bounded: the engine's containers (at most its VMs)
+    for c in me.containers_of(project)? {
+        let name = js.word(c, "name")
+        let (status, body) = engine_call(socket, "POST", "/v1/containers/$name/destroy")?
+        if status != 200 && status != 404 {
+            fail base.oops("the krun engine's destroy of $name: $status ${std.text.from_utf8_lossy(body)}")
+        }
+        removed += 1
+    }
+    removed + me.remove_orphan_builder()?
+}
+
+/// The containers a `celld dev` node on `project` runs on the krun
+/// engine, each as the engine lists it (its `name`, `image`, `labels`,
+/// `startedAtMs`): the e2e's look at a computer's container.
+pub fn Engine.containers_of(me: Engine, project: str) -> Vec<std.json.Value> needs { task.All } fails { base.Oops } {
+    let .Krun(socket) = me else { return Vec<std.json.Value>.new() }
+    let prefix = container_prefix(dev_node(project)?)
+    let (status, body) = engine_call(socket, "GET", "/v1/containers")?
+    if status != 200 {
+        fail base.oops("the krun engine's containers: $status ${std.text.from_utf8_lossy(body)}")
+    }
+    let listed = js.parse_bytes(body) catch { e => fail base.oops("the krun engine's containers are JSON: ${js.says(e)}") }
+    seq.keep(js.items(listed), { c => js.at(c, "name") is .Str(_) && js.word(c, "name").starts_with(prefix) })
+}
+
+/// Starts a container by `name`, one of the node on `project`'s, on the
+/// krun engine as celld starts one (`POST /v1/containers/<name>/start`,
+/// `launch` its body): the e2e's stand-in for one a crash of the node
+/// left running in a computer's name.
+pub fn Engine.start_named(me: Engine, project: str, name: str, launch: std.json.Value) needs { task.All } fails { base.Oops } {
+    let .Krun(socket) = me else { fail base.oops("no krun engine to start $name on") }
+    if !name.starts_with(container_prefix(dev_node(project)?)) {
+        fail base.oops("$name is no container of the node on $project")
+    }
+    let (status, body) = engine_call_with(socket, "POST", "/v1/containers/$name/start?wait=ready", js.bytes_of(launch))?
+    if status < 200 || status >= 300 {
+        fail base.oops("the krun engine's start of $name: $status ${std.text.from_utf8_lossy(body)}")
+    }
+}
+
+/// Destroys celld's image builder on the krun engine when the celld
+/// that started it is gone (`orphan_builder`), and answers how many (0
+/// or 1): a run killed while its node built images left it holding the
+/// engine's memory. It touches nothing else.
+pub fn Engine.remove_orphan_builder(me: Engine) -> u32 needs { task.All } fails { base.Oops } {
+    let .Krun(socket) = me else { return 0 }
+    // On the builder's lock: a session holding it runs, and reaps a
+    // builder left before it itself; one that starts after this waits.
+    match builder_turn(socket)? {
+        .None => 0,
+        .Some(turn) => {
+            let removed = try orphan_removed(socket)
+            turn.close()
+            removed?
+        }
+    }
+}
+
+/// `remove_orphan_builder`'s work while the builder's lock is held.
+priv fn orphan_removed(socket: str) -> u32 needs { task.All } fails { base.Oops } {
+    let (status, body) = engine_call(socket, "GET", "/v1/containers/$BUILDER")?
+    if status != 200 {
+        return 0
+    }
+    let builder = js.parse_bytes(body) catch { e => fail base.oops("the krun engine's builder is JSON: ${js.says(e)}") }
+    if !orphan_builder(builder, { pid => proc_start(pid) }) {
+        return 0
+    }
+    let (status, body) = engine_call(socket, "POST", "/v1/containers/$BUILDER/destroy")?
+    if status != 200 && status != 404 {
+        fail base.oops("the krun engine's destroy of $BUILDER: $status ${std.text.from_utf8_lossy(body)}")
+    }
+    1
+}
+
+/// celld's image builder on the krun engine (the fork's krun_build.rs):
+/// one VM by this name, its owner in the label of the same name as
+/// `<pid>-<start>`, the celld process and its start time (`/proc/<pid>/stat`
+/// field 22), so a reused pid is told apart.
+const BUILDER: str = "celld-builder"
+
+/// The lock celld's build sessions on the engine at `socket` take turns
+/// by (the fork's krun_build.rs `lock_path`, `engine_id`):
+/// `celld-builder-<uid>-<12 hex of the SHA-256 of the socket's canonical
+/// path>.lock`, in `/run/user/<uid>` when there is one, else `/tmp`.
+fn builder_lock(socket: str, uid: u32, runtime: Option<str>) -> str needs { os.All } {
+    let canonical = files.canonicalize(socket) catch { _ => socket.clone() }
+    paths.join(runtime ?? "/tmp", "celld-builder-$uid-${hex_of(canonical)[..12]}.lock")
+}
+
+/// The SHA-256 of `text`, in hex.
+priv fn hex_of(text: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+/// The builder's lock, taken when no session holds it; `None` while one
+/// does.
+priv fn builder_turn(socket: str) -> Option<files.File> needs { os.All } fails { base.Oops } {
+    let uid = (files.metadata("/proc/self") catch { e => fail base.within(e, "this process's user") }).uid
+    let runtime = "/run/user/$uid"
+    let path = builder_lock(socket, uid, if files.is_dir(runtime) { .Some(runtime) } else { Option<str>.None })
+    let file = files.Open { create: true, write: true, ..files.how() }.open(path) catch { e => fail base.within(e, "open $path") }
+    match (try file.try_lock()) {
+        .Ok(true) => .Some(move file),
+        .Ok(false) => {
+            file.close()
+            .None
+        }
+        .Err(e) => {
+            file.close()
+            fail base.within(e, "lock $path")
+        }
+    }
+}
+
+/// Whether `builder` (the engine's view of it) belongs to a celld that is
+/// gone: its owner's pid runs no more, or runs a process started at
+/// another time (`start` reads a pid's start). One with no owner is left.
+fn orphan_builder(builder: std.json.Value, start: |u32| -> Option<u64>) -> bool {
+    let owner = js.word(js.at(builder, "labels"), BUILDER)
+    let .Some((pid, at)) = base.split_once(owner, "-") else { return false }
+    let .Some(pid) = nums.read_u32(pid) else { return false }
+    let .Some(at) = nums.read_u64(at) else { return false }
+    start(pid) != .Some(at)
+}
+
+/// A running process's start time, in clock ticks since boot:
+/// `/proc/<pid>/stat`'s field 22, after its command's parenthesis. None
+/// for one that has exited, a zombie (`Z`) or dead (`X`) included: a
+/// celld a run killed and has not reaped yet still has its start there.
+fn proc_start(pid: u32) -> Option<u64> needs { os.All } {
+    let .Ok(stat) = (try files.read_to_string("/proc/$pid/stat")) else { return .None }
+    let (_, after) = base.rsplit_once(stat, ")")?
+    let fields = base.words(after)
+    if fields.len() < 20 || fields[0] == "Z" || fields[0] == "X" {
+        return .None
+    }
+    nums.read_u64(fields[19])
+}
+
+/// The name `celld dev` gives its node on `project` (the fork's dev.rs):
+/// `dev-` and the first 12 hex digits of the SHA-256 of the project's
+/// canonical path. It names the node's containers (`container_prefix`).
+fn dev_node(project: str) -> str needs { os.All } fails { base.Oops } {
+    dev_node_of(files.canonicalize(project) catch { e => fail base.within(e, "resolve $project") })
+}
+
+/// `dev_node` of a path already canonical.
+fn dev_node_of(canonical: str) -> str {
+    "dev-${hex_of(canonical)[..12]}"
+}
+
+/// The name celld's node on `project` gives object `scope`'s container
+/// (the fork's container.rs `container_name`): `container_prefix`, then
+/// the SHA-256 of the node's name and the scope, 30 characters in all.
+/// Leans on celld's naming as `container_prefix` does.
+pub fn container_name(project: str, scope: str) -> str needs { os.All } fails { base.Oops } {
+    let node = dev_node(project)?
+    base.first_chars("${container_prefix(node)}${hex_of("$node\n$scope")}", 30)
+}
+
+/// The start of the name of every container of celld's node `node` (the
+/// fork's container.rs `node_prefix`): `celld-`, the first 6 hex digits of
+/// the SHA-256 of the node's name, and `-`. Leans on celld's naming at the
+/// pinned version (docs/technical-debt-ledger.md).
+fn container_prefix(node: str) -> str {
+    "celld-${hex_of(node)[..6]}-"
+}
+
+/// An engine answer, at most: its container list is at most its VMs'.
+priv const ENGINE_ANSWER_BYTES_MAX: u64 = 1024 * 1024
+
+/// One call to the krun engine's API on its unix socket (a body-less
+/// request; a POST sends `{}`), within 30 s: its status and body.
+priv fn engine_call(socket: str, method: str, path: str) -> (u16, Vec<u8>) needs { task.All } fails { base.Oops } {
+    engine_call_with(socket, method, path, std.bytes.of_str(if method == "POST" { "{}" } else { "" }))?
+}
+
+/// One call to the krun engine's API on its unix socket with `body` (JSON),
+/// within 30 s: its status and body.
+priv fn engine_call_with(socket: str, method: str, path: str, body: [u8]) -> (u16, Vec<u8>) needs { task.All } fails { base.Oops } {
+    let c = net.connect_unix(socket) catch { e => fail base.within(e, "connect $socket") }
+    let answer = try asked(c, method, path, body)
+    c.close()
+    let answer = (move answer)? catch { e => fail base.oops("$e") }
+    let .Some(end) = head_end(answer) else { fail base.oops("the engine's answer has a head") }
+    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(answer[0..end]))
+    let words = std.text.split(head, " ")
+    let status = (if words.len() > 1 { nums.read_u16(words[1]) } else { Option<u16>.None }) ?? fail base.oops("the engine's answer has a status")
+    let rest = seq.after(answer, end + 4)
+    if head.contains("transfer-encoding: chunked") {
+        return (status, unchunk(rest)?)
+    }
+    (status, rest)
+}
+
+/// The request written, and the answer read to its end, each read and
+/// write within 30 s.
+priv fn asked(c: net.Stream, method: str, path: str, body: [u8]) -> Vec<u8> needs { task.All } fails { os.Error } {
+    c.deadline(clock.after(os.secs(30)))
+    c.write_all(std.bytes.of_str("$method $path HTTP/1.1\r\nhost: engine\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n"))?
+    c.deadline(clock.after(os.secs(30)))
+    c.write_all(body)?
+    let answer: Vec<u8> = []
+    let buf = Vec.zeroed_u8(64 * 1024)
+    while answer.len() < ENGINE_ANSWER_BYTES_MAX {
+        c.deadline(clock.after(os.secs(30)))
+        let n = c.read(mut buf)?
+        if n == 0 {
+            break
+        }
+        answer.push_bytes(buf[0..std.num.min(n, ENGINE_ANSWER_BYTES_MAX - answer.len())])
+    }
+    answer
+}
+
+/// Where an answer's head ends: at its blank line.
+priv fn head_end(answer: [u8]) -> Option<u64> {
+    let at = 0u64
+    loop {
+        let cr = std.bytes.find_byte(answer, at, answer.len(), '\r')
+        if cr + 4 > answer.len() {
+            return .None
+        }
+        if answer[cr..cr + 4] == b"\r\n\r\n" {
+            return .Some(cr)
+        }
+        at = cr + 1
+    }
+}
+
+/// A chunked body, joined; one cut short is refused.
+fn unchunk(b: [u8]) -> Vec<u8> fails { base.Oops } {
+    let out: Vec<u8> = []
+    let at = 0u64
+    // bounded by the body: each pass consumes one chunk
+    loop {
+        let line = at
+        while line + 2 <= b.len() && b[line..line + 2] != b"\r\n" {
+            line += 1
+        }
+        if line + 2 > b.len() {
+            fail base.oops("a chunk's size line")
+        }
+        let said = std.text.from_utf8_lossy(b[at..line])
+        let size = ints.u64_radix(base.trimmed(if base.split_once(said, ";") is .Some((n, _)) { n } else { said }), 16) catch { e => fail base.within(e, "a chunk's size") }
+        at = line + 2
+        if size == 0 {
+            return out
+        }
+        if b.len() - at < 2 || b.len() - at - 2 < size {
+            fail base.oops("a chunk shorter than its size")
+        }
+        out.push_bytes(b[at..at + size])
+        at += size + 2
+    }
+}

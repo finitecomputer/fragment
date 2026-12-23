@@ -1,0 +1,247 @@
+/// A viewer of an agent's screen as the screen page's noVNC is one: the
+/// RFB stream over the bridge's `websockify?viewer=&agent=` socket, and
+/// Take over over its `control?viewer=&agent=` socket (docs/computers.md,
+/// Ports). Just
+/// enough RFB 3.8 to read a whole frame (raw, 32-bit true colour) and send
+/// pointer and key events; and, as noVNC 1.7.0 does, it asks for the
+/// extended clipboard and answers the server's capabilities with its own
+/// (a ClientCutText of negative length, which the bridge's input gate once
+/// misread: no input reached the screen after Take over).
+namespace fragment.bridge.tests.support.rfb
+
+/// A frame is read within this.
+priv const FRAME_WAIT: u64 = os.secs(30)
+
+/// The extended clipboard's pseudo-encoding (0xC0A1E5CE).
+priv const EXTENDED_CLIPBOARD: i32 = -1_063_131_698
+/// Its capabilities action.
+priv const CAPS: u32 = 1 << 24
+
+pub struct Viewer {
+    priv ws: wsock.Socket,
+    priv buf: Vec<u8>,
+    pub width: u16,
+    pub height: u16,
+    pub name: str,
+    /// The server offered the extended clipboard, and this viewer answered.
+    pub clipboard_caps: bool,
+}
+
+/// Opens `agent`'s screen as viewer `id`: the RFB handshake (no auth,
+/// shared), then 32-bit true colour, raw encoding only. The bridge starts
+/// the display when it is down, so the first bytes may take a while.
+pub fn Viewer.open(at: fragment.bridge.net.Base, id: str, agent: str, wait: u64) -> Viewer needs { bridge.All } fails { base.Oops } {
+    let ws = fragment.bridge.net.connect_ws(at, "/websockify?viewer=$id&agent=$agent", [])?
+    let v = Viewer { ws: move ws, buf: [], width: 0, height: 0, name: "", clipboard_caps: false }
+    match (try v.greeted(wait)) {
+        .Ok(_) => v,
+        .Err(e) => {
+            v.free()
+            fail e
+        }
+    }
+}
+
+/// Rust's drop: its socket closes, with nothing said.
+pub fn Viewer.free(move me: Viewer) needs { bridge.All } {
+    let Viewer { ws, .. } = move me
+    ws.free()
+}
+
+priv fn Viewer.greeted(mut v: Viewer, wait: u64) needs { bridge.All } fails { base.Oops } {
+    let version = v.take(12, wait)?
+    if version[..4] != b"RFB " {
+        fail base.oops("not RFB: $version")
+    }
+    v.send(b"RFB 003.008\n".to_vec())?
+    let n = v.take(1, FRAME_WAIT)?[0].to_u64()
+    if n == 0 {
+        let len = std.bytes.load_u32_be(v.take(4, FRAME_WAIT)?, 0).to_u64()
+        fail base.oops("the server refused: ${std.text.from_utf8_lossy(v.take(len, FRAME_WAIT)?)}")
+    }
+    let types = v.take(n, FRAME_WAIT)?
+    if !types.contains(1) {
+        fail base.oops("no security type None among $types")
+    }
+    v.send([1])?
+    let result = v.take(4, FRAME_WAIT)?
+    if result[..] != b"\0\0\0\0" {
+        fail base.oops("security result $result")
+    }
+    v.send([1])? // ClientInit: shared
+    let init = v.take(24, FRAME_WAIT)?
+    v.width = std.bytes.load_u16_be(init, 0)
+    v.height = std.bytes.load_u16_be(init, 2)
+    let len = std.bytes.load_u32_be(init, 20).to_u64()
+    v.name = std.text.from_utf8_lossy(v.take(len, FRAME_WAIT)?)
+    // SetPixelFormat: 32 bpp, depth 24, little-endian, true colour, 8 bits a channel
+    v.send([0u8, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])?
+    // SetEncodings: raw, and the extended clipboard as noVNC asks for it
+    let enc: Vec<u8> = [2u8, 0, 0, 2, 0, 0, 0, 0]
+    enc.append_cloned(fragment.bridge.tests.support.be_i32(EXTENDED_CLIPBOARD))
+    v.send(enc)?
+    // its first frames, until the server's clipboard caps are answered
+    // (Xvnc sends them as it reads the encodings)
+    for _ in 0..3 {
+        if v.clipboard_caps {
+            break
+        }
+        let _ = v.frame()?
+    }
+}
+
+priv fn Viewer.send(me: Viewer, move bytes: Vec<u8>) needs { bridge.All } fails { base.Oops } {
+    me.ws.send(wsock.Message.Binary { bytes }) catch { e => fail base.oops("$e") }
+}
+
+/// The next `n` bytes of the server's stream, within `wait`.
+priv fn Viewer.take(mut me: Viewer, n: u64, wait: u64) -> Vec<u8> needs { bridge.All } fails { base.Oops } {
+    let by = clock.after(wait)
+    // bounded by the socket and `wait`
+    while me.buf.len() < n {
+        match next_by(me.ws, by) {
+            .Said { m: .Binary { bytes } } => me.buf.append_cloned(bytes),
+            .Said { m: .Close { .. } } | .Ended => fail base.oops("the screen's socket closed"),
+            .Said { .. } => {}
+            .Failed { e } => fail base.oops("$e"),
+            .Late => fail base.oops("no $n bytes from the screen within ${wait / 1_000_000_000}s"),
+        }
+    }
+    let got = me.buf[..n].to_vec()
+    me.buf.drop_front(n)
+    got
+}
+
+/// What a socket says by `by`.
+priv enum Next { Said { m: wsock.Message }, Failed { e: wsock.Error }, Ended, Late }
+
+priv fn next_by(ws: wsock.Socket, by: u64) -> Next needs { bridge.All } {
+    task.select<Next>({ mut w =>
+        match ws.poll(mut w) {
+            .Some(.Some(.Ok(m))) => .Some(Next.Said { m }),
+            .Some(.Some(.Err(e))) => .Some(Next.Failed { e }),
+            .Some(.None) => .Some(Next.Ended),
+            .None => if w.at(by) { .Some(Next.Late) } else { .None },
+        }
+    }) ?? Next.Ended
+}
+
+/// The whole screen, now: `width * height` pixels as `0x00RRGGBB`.
+pub fn Viewer.frame(mut me: Viewer) -> Vec<u32> needs { bridge.All } fails { base.Oops } {
+    let (w, h) = (me.width, me.height)
+    let req: Vec<u8> = [3u8, 0, 0, 0, 0, 0]
+    req.append_cloned(fragment.bridge.tests.support.be16(w))
+    req.append_cloned(fragment.bridge.tests.support.be16(h))
+    me.send(req)?
+    let pixels = seq.repeat(0u32, w.to_u64() * h.to_u64())
+    // bounded: one update answers the request; other messages are skipped
+    loop {
+        let t = me.take(1, FRAME_WAIT)?[0]
+        match t {
+            0 => {
+                let head = me.take(3, FRAME_WAIT)?
+                let rects = std.bytes.load_u16_be(head, 1)
+                for _ in 0..rects {
+                    let r = me.take(12, FRAME_WAIT)?
+                    let (x, y, rw, rh) = (std.bytes.load_u16_be(r, 0).to_u64(), std.bytes.load_u16_be(r, 2).to_u64(), std.bytes.load_u16_be(r, 4).to_u64(), std.bytes.load_u16_be(r, 6).to_u64())
+                    let enc = std.bytes.load_i32_be(r, 8)
+                    if enc != 0 {
+                        fail base.oops("an encoding not asked for: $enc")
+                    }
+                    let data = me.take(rw * rh * 4, FRAME_WAIT)?
+                    for row in 0..rh {
+                        for col in 0..rw {
+                            let i = (row * rw + col) * 4
+                            let px = std.bytes.load_u32_le(data, i) & 0x00ff_ffff
+                            let at = (y + row) * w.to_u64() + x + col
+                            if at < pixels.len() {
+                                pixels[at] = px
+                            }
+                        }
+                    }
+                }
+                return pixels
+            }
+            2 => {} // bell
+            3 => {
+                let head = me.take(7, FRAME_WAIT)?
+                let len = std.bytes.load_i32_be(head, 3)
+                let body = me.take(fragment.bridge.tests.support.unsigned(len), FRAME_WAIT)?
+                let flags = if body.len() >= 4 { std.bytes.load_u32_be(body, 0) } else { 0 }
+                if len < 0 && flags & CAPS != 0 && !me.clipboard_caps {
+                    // noVNC's answer (its extendedClipboardCaps): caps,
+                    // request, peek, notify and provide; text, size 0
+                    let caps: Vec<u8> = [0x1fu8, 0, 0, 1, 0, 0, 0, 0]
+                    let m: Vec<u8> = [6u8, 0, 0, 0]
+                    m.append_cloned(fragment.bridge.tests.support.be_i32(-(caps.len().to_i32())))
+                    m.append_cloned(caps)
+                    me.send(m)?
+                    me.clipboard_caps = true
+                }
+            }
+            other => fail base.oops("a server message this viewer does not read: $other"),
+        }
+    }
+}
+
+/// A pointer event: the pointer at (x, y) with `buttons` held.
+pub fn Viewer.pointer(me: Viewer, x: u16, y: u16, buttons: u8) needs { bridge.All } fails { base.Oops } {
+    let m: Vec<u8> = [5u8, buttons]
+    m.append_cloned(fragment.bridge.tests.support.be16(x))
+    m.append_cloned(fragment.bridge.tests.support.be16(y))
+    me.send(m)?
+}
+
+/// A key pressed and released (an X keysym).
+pub fn Viewer.key(me: Viewer, keysym: u32) needs { bridge.All } fails { base.Oops } {
+    for down in [1u8, 0] {
+        let m: Vec<u8> = [4u8, down, 0, 0]
+        m.append_cloned(fragment.bridge.tests.support.be32(keysym))
+        me.send(m)?
+    }
+}
+
+/// How many distinct colours a frame holds: a black or blank screen has one.
+pub fn colours(frame: [u32]) -> u64 {
+    let seen: sorted.Map<u32, bool> = sorted.Map.new()
+    let i = 0u64
+    while i < frame.len() {
+        seen.insert(frame[i], true)
+        i += 7
+    }
+    seen.len()
+}
+
+/// An agent's screen's control socket, as the page's `control?viewer=&agent=`.
+pub struct Control {
+    priv ws: wsock.Socket,
+}
+
+pub fn Control.open(at: fragment.bridge.net.Base, id: str, agent: str) -> Control needs { bridge.All } fails { base.Oops } {
+    Control { ws: fragment.bridge.net.connect_ws(at, "/control?viewer=$id&agent=$agent", [])? }
+}
+
+/// Rust's drop: its viewer leaves.
+pub fn Control.free(move me: Control) needs { bridge.All } {
+    let Control { ws } = move me
+    ws.free()
+}
+
+/// The next `{type: "control", agent, holder}` it says.
+pub fn Control.next(me: Control) -> std.json.Value needs { bridge.All } fails { base.Oops } {
+    let by = clock.after(FRAME_WAIT)
+    // bounded by the socket and `FRAME_WAIT`
+    loop {
+        match next_by(me.ws, by) {
+            .Said { m: .Text { text } } => return js.parse(text) catch { e => fail base.oops("$e") },
+            .Said { m: .Close { .. } } | .Ended => fail base.oops("the control socket closed"),
+            .Said { .. } => {}
+            .Failed { e } => fail base.oops("$e"),
+            .Late => fail base.oops("no word from the control socket"),
+        }
+    }
+}
+
+pub fn Control.say(me: Control, kind: str) needs { bridge.All } fails { base.Oops } {
+    me.ws.send(wsock.Message.Text { text: js.obj([("type", js.of(kind))]).encode() }) catch { e => fail base.oops("$e") }
+}

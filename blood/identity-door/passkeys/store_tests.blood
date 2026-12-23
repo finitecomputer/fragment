@@ -1,0 +1,167 @@
+namespace fragment.identity_door.passkeys.store
+
+priv fn dir(name: str) -> str needs { task.All } {
+    let d = paths.join(os.temp_dir(), "door-store-$name-${os.pid()}")
+    let _ = try files.remove_dir_all(d)
+    d
+}
+
+priv fn account(email: str) -> Account needs { task.All } {
+    Account { id: fragment.identity_door.Uuid.new_v4(), email: email.clone(), created_at_s: 1, passkeys: [], spent: [Spent { id: std.text.repeat("a", 64), at_s: 1 }], backup: .None }
+}
+
+/// A change that refuses.
+priv fn refuses() fails { StoreError } {
+    fail StoreError.Full("refused")
+}
+
+/// Moves the account `id` from one list to the other.
+priv fn moved(mut from: Vec<Account>, mut to: Vec<Account>, id: fragment.identity_door.Uuid) {
+    let i = base.must(from.find_index({ a => a.id == id }), "it is there")
+    to.push(base.must(from.try_remove(i), "found"))
+}
+
+// Goal: an account's backup key is kept as the door wrote it, and read
+// back whole by a door opened again; an account with none is written
+// as before, without the field (so the door before backup keys, which
+// kept the field as it found it, reads this door's accounts).
+test "a newer doors accounts are read and kept" {
+    provide { task.Host } {
+        let d = dir("newer")
+        let s = Store.open(d)?
+        s.change({ mut st =>
+            st.accounts.push(account("ada@example.com"))
+        })?
+        let before = files.read_to_string(paths.join(d, FILE))?
+        assert !before.contains("backup") // {before}
+        let backup = fragment.identity_door.passkeys.backup.Backup { public_key: std.text.repeat("ab", 32), made_at_s: 7 }
+        let newer = before.replace("\"spent\"", "\"backup\":${std.json.encode(backup)},\"spent\"")
+        files.write_text(paths.join(d, FILE), newer)?
+        let again = Store.open(d)?
+        again.change({ mut st =>
+                st.accounts.push(account("bo@example.com"))
+            })?
+        let st = again.read()?
+        assert base.must(st.by_email("ada@example.com"), "ada").backup == .Some(backup) // kept through a change
+        assert base.must(st.by_email("bo@example.com"), "bo").backup == .None
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: a change is written whole and read back the same, by another
+// store on the same directory too (the `invite` command's); a refused
+// change writes nothing. Restart: a store opened again reads it all.
+test "changes are kept whole" {
+    provide { task.Host } {
+        let d = dir("kept")
+        let s = Store.open(d)?
+        s.change({ mut st =>
+            st.accounts.push(account("ada@example.com"))
+            st.invites.push(Invite { token_sha256: std.text.repeat("b", 64), email: "bo@example.com", expires_at_s: 100, owned: true })
+        })?
+        let other = Store.open(d)?
+        let st = other.read()?
+        assert st.accounts.len() == 1
+        assert st.by_email("ADA@example.com").is_some() // an email's case is its own
+        assert st.invites.len() == 1
+        let refused = try s.change({ mut st =>
+            st.accounts.clear()
+            refuses()?
+        })
+        assert refused.is_err()
+        assert Store.open(d)?.read()?.accounts.len() == 1 // a refused change wrote nothing
+        assert files.metadata(paths.join(d, FILE))?.mode & 0o777 == 0o600
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: the bounds hold: past an account's passkeys or the invites'
+// number, a change is refused and nothing is written; a state others
+// may read, or one malformed, stops the store at its open.
+test "bounds and bad states are refused" {
+    provide { task.Host } {
+        let d = dir("bounds")
+        let s = Store.open(d)?
+        let many = try s.change({ mut st =>
+            for i in 0..INVITES_MAX + 1 {
+                st.invites.push(Invite { token_sha256: "${std.text.repeat("0", 64 - "$i".len())}$i", email: "x@example.com", expires_at_s: 100, owned: false })
+            }
+        })
+        assert many is .Err(.Full(_))
+        assert s.read()?.invites.is_empty()
+        files.write(paths.join(d, FILE), b"{\"accounts\":[],\"invites\":[],\"surprise\":1}")?
+        files.set_mode(paths.join(d, FILE), 0o600)?
+        assert (try Store.open(d)) is .Err(.Malformed { .. }) // unknown fields refused
+        files.write(paths.join(d, FILE), b"{\"accounts\":[],\"invites\":[]}")?
+        files.set_mode(paths.join(d, FILE), 0o644)?
+        assert (try Store.open(d)) is .Err(.Exposed { .. })
+        // no name is no directory, in the system's words
+        assert "${base.refusal(try Store.open(""))}" == ": No such file or directory (os error 2)"
+        files.remove_dir_all(d)?
+    }
+}
+
+// Goal: the accounts the owner removed are kept whole in a file of
+// their own, so the accounts' file stays as the door before removals
+// reads it (a rollback starts, and to it they are gone). Valid: moved
+// there and back, each read back by a store opened again. Invalid: a
+// change cut short between the two files leaves its person in both,
+// read as here, never in neither. Bound: here and removed together,
+// at most `ACCOUNTS_MAX`.
+test "those removed are kept beside the accounts" {
+    provide { task.Host } {
+        let d = dir("left")
+        let s = Store.open(d)?
+        let (ada, bo) = (account("ada@example.com"), account("bo@example.com"))
+        s.change({ mut st =>
+            st.accounts.append_cloned([ada.clone(), bo.clone()])
+        })?
+        s.change({ mut st => moved(mut st.accounts, mut st.left, bo.id) })?
+        // the door before removals: its `State`, as it parses the file
+        let before = js.decode_bytes<Before>(files.read(paths.join(d, FILE))?)?
+        assert before.accounts.len() == 1 && before.accounts[0].id == ada.id // to it, bo is gone
+        let st = Store.open(d)?.read()?
+        assert st.accounts.len() == 1 && st.left.len() == 1 && st.left[0].id == bo.id && st.left[0].spent == bo.spent // kept whole, read back
+        assert files.metadata(paths.join(d, LEFT))?.mode & 0o777 == 0o600
+
+        // brought back, cut short after its first write (the accounts'):
+        // here, not in neither
+        let removed_file = files.read(paths.join(d, LEFT))?
+        s.change({ mut st => moved(mut st.left, mut st.accounts, bo.id) })?
+        files.write(paths.join(d, LEFT), removed_file)?
+        let st = Store.open(d)?.read()?
+        assert st.by_email("bo@example.com").is_some() && st.left.is_empty() // in both: here
+        // removed again: the next change writes both files whole
+        s.change({ mut st => moved(mut st.accounts, mut st.left, bo.id) })?
+        let st = Store.open(d)?.read()?
+        assert st.accounts.len() == 1 && st.left.len() == 1
+
+        let full = try s.change({ mut st =>
+            for i in 0..ACCOUNTS_MAX - 1 {
+                st.left.push(account("p$i@example.com"))
+            }
+        })
+        assert full is .Err(.Full(_)) // here and removed together, at most ACCOUNTS_MAX
+        assert Store.open(d)?.read()?.left.len() == 1 // nothing written
+        files.remove_dir_all(d)?
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Before {
+    priv accounts: Vec<Account>,
+    priv invites: Vec<Invite>,
+}
+
+// Goal: expired invites go at a prune; open ones stay.
+test "expired invites are pruned" {
+    provide { task.Host } {
+        let st: State = std.Default.default()
+        st.invites.push(Invite { token_sha256: std.text.repeat("a", 64), email: "a@example.com", expires_at_s: 10, owned: false })
+        st.invites.push(Invite { token_sha256: std.text.repeat("b", 64), email: "b@example.com", expires_at_s: 20, owned: false })
+        st.prune(10)
+        assert st.invites.len() == 1
+        assert st.invites[0].email == "b@example.com"
+    }
+}

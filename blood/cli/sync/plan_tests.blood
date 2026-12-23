@@ -1,0 +1,33 @@
+namespace fragment.cli.sync.plan
+
+/// The guide states the guard with the code's own numbers.
+test "the guide names the guards numbers" {
+    let guide = std.text.join(seq.keep(fragment.cli.GUIDE.replace("\n", " ").split(" "), { w => !w.is_empty() }), " ")
+    let rule = "more than max($MASS_DELETE_FLOOR, $MASS_DELETE_PERCENT%) of known files, or all of them"
+    assert guide.contains(rule) // GUIDE.md should say: {rule}
+}
+
+test "mass delete guard semantics" {
+    // rule: pending > max(3, 30% of known), or ALL of them
+    assert mass_delete_trips(11, 0, 30, false).is_some()
+    assert mass_delete_trips(11, 0, 100, false).is_none() // 11% only
+    assert mass_delete_trips(9, 0, 30, false).is_none() // 30% exactly
+    // the live incident: 8 of a 10-file folder (80%) must trip — the
+    // old floor of 10 let a whole world change through (8 ≤ 10)
+    assert mass_delete_trips(0, 8, 10, false).is_some()
+    assert mass_delete_trips(8, 0, 10, false).is_some()
+    // small legitimate deletions stay quiet: 3 or fewer, or a small
+    // share of a big folder
+    assert mass_delete_trips(3, 0, 10, false).is_none()
+    assert mass_delete_trips(3, 0, 1000, false).is_none()
+    // full wipe trips regardless of count (unmounted-folder case)
+    assert mass_delete_trips(3, 0, 3, false).is_some()
+    assert mass_delete_trips(1, 0, 1, false).is_some()
+    // override
+    assert mass_delete_trips(11, 0, 30, true).is_none()
+    // pull-side deletions count toward the same guard
+    assert mass_delete_trips(0, 11, 30, false).is_some()
+    // empty state floors `known` at 1: mass deletions without state
+    // cannot happen for real, but the wipe rule still catches them
+    assert mass_delete_trips(100, 0, 1, false).is_some()
+}

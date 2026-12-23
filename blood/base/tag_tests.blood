@@ -1,0 +1,28 @@
+namespace js
+
+@derive(Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+priv enum Kind { Row, OldRow }
+
+@derive(std.Json)
+priv struct Named {
+    priv kind: Tag<Kind>,
+    priv n: Option<i64>,
+}
+
+test "a tag is a string alone, and an unknown one is named" {
+    let read = std.json.decode<Named>(r#"{"n":1, "kind": "old_row"}"#)?
+    assert read.kind.it == Kind.OldRow && read.n == .Some(1)
+    assert std.json.encode(read) == r#"{"kind":"old_row","n":1}"#
+    let cases: Vec<(str, str)> = [
+        (r#"{"kind":{"row":null}}"#, "invalid type: map, expected variant identifier at `kind`"),
+        (r#"{"kind":["row"]}"#, "invalid type: sequence, expected variant identifier at `kind`"),
+        (r#"{"kind":null}"#, "invalid type: null, expected variant identifier at `kind`"),
+        (r#"{"kind":7}"#, "invalid type: number, expected variant identifier at `kind`"),
+        (r#"{"kind":"Row"}"#, "unknown variant `Row`"),
+        (r#"{"n":1}"#, "missing field `kind`"),
+    ]
+    for (text, want) in cases {
+        assert says(base.refusal(try std.json.decode<Named>(text))) == want
+    }
+}

@@ -1,0 +1,236 @@
+/// `fragment home`: an agent's home brought here from wherever it ran
+/// (FIN-463 §6). Generic and permanent: a source (`source.rs`: a folder,
+/// or a zip of one) read through a layout (`layout.rs`: where that
+/// platform keeps what an import reads). The judgment (what of a SOUL or a
+/// memory still holds here, which skill to keep) is the managed skill
+/// `import-agent-home`'s; these commands do what needs none.
+///
+/// **An import is data.** Nothing here runs or follows anything a home
+/// holds. A file whose path says it may hold a secret is left out of the
+/// source unread, and named (`open`): the import never reads a secret.
+namespace fragment.cli.home
+
+pub fn refused(move msg: str) -> fcli.Error {
+    fcli.coded(fragment.cli.api.Code.InvalidRequest, msg)
+}
+
+pub fn usage(move msg: str) -> fcli.Error {
+    fcli.coded(fragment.cli.api.Code.InvalidUsage, msg)
+}
+
+/// A home, read through `layout`, less every file that may hold a secret
+/// (by its name, or the layout's globs): those are left out unread, and
+/// named (`Source::skipped`). A person's own zip may hold one by mistake
+/// (an `.npmrc`, a test key), and skipping it keeps it out of everything
+/// an import makes as well as refusing would, while the rest moves.
+pub fn open(path: str, layout: fragment.cli.home.layout.Layout) -> fragment.cli.home.source.Source needs { fcli.All } fails { fcli.Error } {
+    open_from(.None, path, layout)?
+}
+
+/// `open`, where `path` may name a move's stage (`stage:<the stage>`),
+/// read in place through `c` as the agent the move is bound to.
+pub fn open_from(c: Option<fragment.cli.api.Client>, path: str, layout: fragment.cli.home.layout.Layout) -> fragment.cli.home.source.Source needs { fcli.All } fails { fcli.Error } {
+    let src = read_from(c, path)?
+    let globs = (try layout.secret_globs())
+    if globs is .Err(e) {
+        src.free()
+        fail usage("the layout ${layout.name}: $e")
+    }
+    let globs = base.sure(move globs, "not a failure")
+    src.skip({ path => fragment.cli.home.rules.secret_name(paths.file_name(path) ?? path) || globs.is_match(path) })
+    src
+}
+
+/// The home at `path`, all of it.
+priv fn read_from(c: Option<fragment.cli.api.Client>, path: str) -> fragment.cli.home.source.Source needs { fcli.All } fails { fcli.Error } {
+    let .Some(stage) = fragment.cli.home.source.stage_of(path) else {
+        return fragment.cli.home.source.Source.open(path)?
+    }
+    let .Some(c) = c else {
+        fail usage("$path is read from the platform: run it where you are signed in")
+    }
+    let (_, src) = move fragment.cli.home.source.Source.stage(c, stage)?
+    src
+}
+
+@derive(std.Json)
+pub struct Extracted {
+    pub to: str,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// Each named file, and each file under each named folder, copied under
+/// `to`. What it writes never lands in what it reads: `to` and the home
+/// (its folder, or its zip) do not overlap, either way. Nothing is
+/// written through a link: each folder on a file's way under `to` is a
+/// folder of its own, and the file itself no link.
+pub fn extract(src: fragment.cli.home.source.Source, named: [str], to: str) -> Extracted needs { fcli.All } fails { fcli.Error } {
+    let picked: Vec<str> = []
+    for p in named {
+        let p = std.text.trim_matches(p, "/")
+        let before = picked.len()
+        if src.get(p) is .Some(e) {
+            picked.push(e.path.clone())
+        } else {
+            for e in src.under(p) {
+                picked.push(e.path.clone())
+            }
+        }
+        if picked.len() == before {
+            fail usage("${base.quoted(p)} is no file or folder of this home")
+        }
+    }
+    files.create_dir_all(to) catch { e => fail fcli.within(e, "making $to") }
+    let to = files.canonicalize(to) catch { e => fail fcli.within(e, "reading $to") }
+    // a stage is on the platform: nothing here is it
+    if src.stage_id().is_none() {
+        let from = "${src.origin()}"
+        let origin = files.canonicalize(from) catch { e => fail fcli.within(e, "reading $from") }
+        if paths.starts_with(to, origin) || paths.starts_with(origin, to) {
+            fail usage("--to $to and the home $origin overlap: copy into a folder apart from it")
+        }
+    }
+    let (count, bytes) = (0u64, 0u64)
+    for path in picked {
+        let target = target_under(to, path)?
+        // written beside it, then renamed over it: a file there already (a
+        // link to one of the home's own, even) is replaced, never written into
+        let beside = paths.with_file_name(target, ".${paths.file_name(target) ?? "file"}.fragment-${fcli.random_hex(16)}")
+        let copied = (try copied_over(src, path, beside, target))
+        if copied.is_err() {
+            let _ = (try files.remove_file(beside))
+        }
+        count += 1
+        bytes += (move copied)?
+    }
+    Extracted { to: "$to", files: count, bytes }
+}
+
+/// The source's file at `path` written at `beside`, a new file, then named
+/// `target`: its bytes.
+priv fn copied_over(src: fragment.cli.home.source.Source, path: str, beside: str, target: str) -> u64 needs { fcli.All } fails { fcli.Error } {
+    let n = copied_to(src, path, beside)?
+    files.rename(beside, target) catch { e => fail fcli.within(e, "writing $target") }
+    n
+}
+
+priv fn copied_to(src: fragment.cli.home.source.Source, path: str, beside: str) -> u64 needs { fcli.All } fails { fcli.Error } {
+    let r = src.begin(path)?
+    defer { r.free() }
+    let out = fcli.create_new(beside, 0o666) catch { e => fail fcli.within(e, "writing $beside") }
+    defer { out.close() }
+    let n = 0u64
+    let piece: Vec<u8> = []
+    while src.next(mut r, mut piece) catch { e => fail e.context("copying $path") } {
+        out.write_all(piece) catch { e => fail fcli.within(e, "copying $path") }
+        n += piece.len()
+    }
+    n
+}
+
+/// Where a source's file (a plain path, source.rs) goes under `to`: each
+/// folder on its way made, or a folder already (never a link to one), and
+/// the place itself no link and no folder.
+priv fn target_under(to: str, rel: str) -> str needs { fcli.All } fails { fcli.Error } {
+    if !fragment.cli.home.source.plain(rel) {
+        base.broken<()>("a source lists plain paths: ${base.quoted(rel)}")
+    }
+    let parts: Vec<str> = rel.split("/")
+    let at = to.clone()
+    for dir in parts[..parts.len() - 1] {
+        at = paths.join(at, dir)
+        match (try files.symlink_metadata(at)) {
+            .Ok(m) => if !m.is_dir() {
+                fail not_through(at)
+            },
+            .Err(e) => {
+                if e.kind != os.Kind.NotFound {
+                    fail fcli.within(e, "reading $at")
+                }
+                files.create_dir(at) catch { e => fail fcli.within(e, "making $at") }
+            }
+        }
+    }
+    at = paths.join(at, parts[parts.len() - 1])
+    if (try files.symlink_metadata(at)) is .Ok(m) && !m.is_file() {
+        fail not_through(at)
+    }
+    at
+}
+
+priv fn not_through(at: str) -> fcli.Error {
+    refused("$at is a link or not a folder: nothing is copied through it")
+}
+
+/// What a `fragment home` command answered, for main to print.
+pub enum Done {
+    Survey(fragment.cli.home.survey.Survey),
+    Extracted(Extracted),
+    Planned(fragment.cli.home.plan.Counted),
+    Brought(fragment.cli.home.files.Brought),
+}
+
+/// What it did, as its own kind says it (nothing reads one back): the text
+/// itself, since a `Value` would sort its fields.
+pub fn Done.json(me: Done) -> js.Raw {
+    js.Raw {
+        text: match me {
+            .Survey(v) => js.raw_of(v),
+            .Extracted(v) => js.raw_of(v),
+            .Planned(v) => js.raw_of(v),
+            .Brought(v) => js.raw_of(v),
+        },
+    }
+}
+
+/// Whether it calls the platform (and so needs a key to sign with):
+/// files brought, or a stage read.
+pub fn calls(me: commands.HomeCmd) -> bool {
+    let source = match me {
+        .Files { plan: false, .. } => return true,
+        .Files { source, .. } | .Survey { source, .. } | .Extract { source, .. } => source,
+    }
+    fragment.cli.home.source.stage_of(source).is_some()
+}
+
+/// `c`: the platform's client, for a command that `calls` it.
+pub fn run(sub: commands.HomeCmd, c: Option<fragment.cli.api.Client>) -> Done needs { fcli.All } fails { fcli.Error } {
+    match sub {
+        .Files { source, into, plan, layout, store, notes } => {
+            let layout = fragment.cli.home.layout.Layout.named(layout)?
+            let src = open_from(c, source, layout)?
+            defer { src.free() }
+            let kept: Option<fragment.cli.home.files.Store> = match (store, notes) {
+                (.Some(into), .Some(notes)) => .Some(fragment.cli.home.files.Store { into: into.clone(), notes: notes.clone() }),
+                _ => .None,
+            }
+            if c is .Some(c) && !plan {
+                return Done.Brought(fragment.cli.home.files.bring(c, src, layout, into, kept)?)
+            }
+            Done.Planned(fragment.cli.home.files.planned(src, layout))
+        }
+        .Survey { source, layout } => {
+            let layout = fragment.cli.home.layout.Layout.named(layout)?
+            let src = open_from(c, source, layout)?
+            defer { src.free() }
+            Done.Survey(fragment.cli.home.survey.survey(src, layout, fcli.now_s())?)
+        }
+        .Extract { source, paths, to, layout } => {
+            let layout = fragment.cli.home.layout.Layout.named(layout)?
+            let src = open_from(c, source, layout)?
+            defer { src.free() }
+            Done.Extracted(extract(src, paths, to)?)
+        }
+    }
+}
+
+pub fn print(d: Done) needs { fcli.All } {
+    match d {
+        .Survey(s) => fragment.cli.home.survey.print(s),
+        .Extracted(e) => os.line("${e.files} files (${fragment.cli.home.survey.size(e.bytes)}) copied into ${e.to}"),
+        .Planned(c) => fragment.cli.home.files.print_planned(c),
+        .Brought(b) => fragment.cli.home.files.print(b),
+    }
+}
+

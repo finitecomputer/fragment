@@ -1,0 +1,149 @@
+namespace fragment.cli.operator
+
+// The deployment's operators' commands (`fragment operator …`; docs/api.md,
+// Operators): an operator key of their own, and the wipe of a person.
+//
+// An operator key is a key the deployment's `operators` lists and no person
+// holds: it signs as an operator whether or not the registry knows it, so
+// a wipe of anyone, its holder included, never removes the key doing the
+// wiping, and a wipe cut short is run again with it.
+
+/// The environment variable naming an operator key's file, when
+/// `--key-file` does not.
+pub const KEY_FILE_ENV: str = "FRAGMENT_OPERATOR_KEY_FILE"
+/// Calls one `wipe --yes` makes at most: each goes as far as the platform's
+/// call does (`fragment_core::wipe::CALL_BUDGET_MS`), most wipes need one
+/// or two, and a cleanup its fragments' alarms finish takes a few more.
+priv const WIPE_CALLS_MAX: u32 = 60
+/// Calls in a row that may finish no step before the wipe stops, saying
+/// what it waits for: it is run again later, where it stopped.
+priv const WIPE_STALLED_MAX: u32 = 15
+// a disk's settle is waited out within the platform's calls (each its
+// whole budget then): those calls in a row outlast it (Codex on #1552)
+// a wipe's stalled calls outlast its disk's settle
+priv const HOLDS_1: () = { assert WIPE_STALLED_MAX.to_i64() * fragment.core.wipe.CALL_BUDGET_MS > 2 * fragment.core.computer.fpac.WIPE_SETTLE_MS }
+/// The pause between two calls that finished no step.
+priv const WIPE_PAUSE: u64 = os.secs(2)
+
+priv fn usage(msg: str) -> fcli.Error {
+    fcli.coded(fragment.cli.api.Code.InvalidUsage, msg.clone())
+}
+
+/// Makes an operator key: a new key's secret in a file of its own at
+/// `path` (0600, refused if it exists), never printed. Answers its npub,
+/// for the deployment's `operators`.
+pub fn make_key(path: str, write: (str, str) -> Result<(), fcli.Error>) -> str needs { fcli.All } fails { fcli.Error } {
+    if files.exists(path) {
+        fail usage("$path exists: an operator key is never overwritten (move it away first)")
+    }
+    let key = fragment.cli.auth.Identity.generate()
+    write(path, key.secret_hex())?
+    // read back: what the file holds is the key named
+    let back = read_key(path)?
+    assert back.pubkey_hex() == key.pubkey_hex() // the key file holds the key made
+    key.npub()
+}
+
+/// The operator key in `path`: its 64-hex secret, the file's only line.
+pub fn read_key(path: str) -> fragment.cli.auth.Identity needs { fcli.All } fails { fcli.Error } {
+    let text = files.read_to_string(path) catch { e => fail fcli.within(e, "reading the operator key file $path") }
+    fragment.cli.auth.Identity.from_secret_hex(base.trim(text)) ?? fail usage("$path holds no key (64 hex: a file `fragment operator key` made)")
+}
+
+/// Where the operator key is: `--key-file`, else `FRAGMENT_OPERATOR_KEY_FILE`
+/// (`None`: this machine's own key signs).
+pub fn key_file(flag: Option<str>, env: Option<str>) -> Option<str> {
+    base.either(flag.clone(), env.clone().filter({ e => !base.trim(e).is_empty() }))
+}
+
+/// `GET /api/people/{person}/wipe`: the dry run.
+pub fn dry_run(c: fragment.cli.api.Client, person: str) -> fragment.proto.wipe.WipeReport needs { fcli.All } fails { fcli.Error } {
+    c.call_as(c.get("/api/people/$person/wipe")?)?
+}
+
+/// The wipe: its dry run first (whom it names), then calls until it is
+/// done, each going on where the last stopped. Each call is idempotent
+/// (it names the identity the dry run answered), so a lost answer is
+/// asked again. `said` hears each call's report as it comes.
+pub fn wipe(c: fragment.cli.api.Client, person: str, said: (u32, fragment.proto.wipe.WipeReport) -> ()) -> (fragment.proto.wipe.WipeReport, u32) needs { fcli.All } fails { fcli.Error } {
+    let first = dry_run(c, person)?
+    let ask = fragment.proto.wipe.WipeAsk { confirm: first.identity.clone(), steps: .None }
+    let path = "/api/people/${first.identity}/wipe"
+    let stalled = 0u32
+    let last = first
+    // bounded: WIPE_CALLS_MAX calls
+    for call in 1..=WIPE_CALLS_MAX {
+        // a call answers within its budget and one unit, which may be slow
+        let within = os.ms(fragment.core.wipe.CALL_ANSWER_MS.to_u64())
+        let report: fragment.proto.wipe.WipeReport = c.call_as(c.post_json_by_id_within(path, ask, within)?)?
+        said(call, report)
+        if report.done {
+            return (report, call)
+        }
+        let moved = report.ran.any({ r => r.done }) || report.next != last.next
+        stalled = if moved { 0 } else { stalled + 1 }
+        last = report
+        if stalled >= WIPE_STALLED_MAX {
+            break
+        }
+        if !moved {
+            fcli.sleep(WIPE_PAUSE)
+        }
+    }
+    let waiting: Vec<str> = seq.filter_map(last.ran, { r => r.note.clone().map({ move n => "${r.step}: $n" }) })
+    fail fcli.own(fragment.cli.api.CodedError {
+        code: fragment.cli.api.Code.Unavailable,
+        msg: "the wipe of ${last.identity} stopped before its ${(last.next ?? "last")} step (${if waiting.is_empty() { "no step finished" } else { std.text.join(waiting, "; ") }}); run it again: it goes on where it stopped",
+    })
+}
+
+/// A report for people.
+pub fn print(r: fragment.proto.wipe.WipeReport) needs { fcli.All } {
+    let state = match r.state {
+        .Live => "not wiped",
+        .Wiping => "being wiped",
+        .Wiped => "wiped",
+    }
+    let next = if r.next is .Some(n) { ", next: $n" } else { "" }
+    os.line("${r.identity} (${(r.email ?? "no email")}): $state$next")
+    print_found(r.found)
+}
+
+priv fn print_found(f: fragment.proto.wipe.Found) needs { fcli.All } {
+    os.line("  sign-ins ${f.sign_ins}, keys ${f.keys}, sessions ${f.sessions}, pictures ${f.pictures}")
+    if !f.agents.is_empty() {
+        os.line("  agents (${f.agents.len()}): ${std.text.join(f.agents, ", ")}")
+    }
+    listed("fragments they own", f.fragments)
+    listed("memberships elsewhere", f.memberships)
+    // their own computer, then each of their agents' own
+    if f.computer is .Some(c) {
+        computer_line("computer", c)
+    }
+    for c in f.computers {
+        computer_line("an agent's computer", c)
+    }
+    os.line("  ledger: ${if f.ledger { "holds entries" } else { "empty" }}; list rows: ${f.lists}")
+    // what the `billing` step does to each org (docs/billing.md)
+    for o in f.orgs {
+        let what = match (o.ends, o.cancels) {
+            (true, true) => "ends: its subscription canceled at once",
+            (true, false) => "ends",
+            (false, true) => "goes on without them: its subscription, which they pay, canceled at once",
+            (false, false) => "goes on without them: its seats' count pushed",
+        }
+        let lapses = if o.lapses.is_empty() { "" } else { "; seats that end: ${std.text.join(o.lapses, ", ")}" }
+        os.line("  org ${o.name} (${o.org}): $what$lapses")
+    }
+}
+
+priv fn listed(what: str, l: fragment.proto.wipe.Listed) needs { fcli.All } {
+    let more = if l.more { ", …" } else { "" }
+    os.line("  $what (${l.count}): ${std.text.join(l.names, ", ")}$more")
+}
+
+priv fn computer_line(what: str, c: fragment.proto.wipe.ComputerFound) needs { fcli.All } {
+    let more = if c.more { "+" } else { "" }
+    let snapshot = if c.snapshot { ", a snapshot" } else { "" }
+    os.line("  $what ${c.computer} (${c.phase ?? "none"}): ${c.saves} saves, ${c.backups}$more objects in R2$snapshot")
+}

@@ -1,0 +1,9 @@
+/// The operators' admin Worker: another `fetch`, and no object. Rust's
+/// `--features admin`, into cell/build/admin (cell/wrangler.admin.jsonc).
+namespace cell_admin
+
+/// The Worker: it holds no state of its own.
+@export("admin_worker")
+pub fn admin_worker() needs { worker.Host } {
+    worker.serve((), { _me, move ev => try fragment.cell.admin_on(ev) })
+}

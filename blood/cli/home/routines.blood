@@ -1,0 +1,435 @@
+/// A Hermes home's scheduled jobs (`cron/jobs.json`), as the routines an
+/// import makes of them: what becomes of each (`Suggestion`), and for a
+/// routine its schedule in UTC, in the platform's cron. Routines run in
+/// UTC, so a job's time zone is worked out here (with its daylight saving,
+/// said), not by the agent. Weekdays are written by name: Hermes counts
+/// Sunday as 0 and the platform as 1 (`fragment_core::cron`), and a name
+/// is the same day in both.
+namespace fragment.cli.home.routines
+
+/// A routine's text, at most, with room in its record for the rest of its
+/// body (`{"kind":"routine","text":…}`) and JSON's escapes.
+pub const TEXT_MAX_BYTES: u64 = fragment.proto.limits.RECORD_SCHEDULE_BODY_MAX_BYTES * 7 / 8
+/// A job's prompt as the survey shows it, at most (longer: cut, and said).
+priv const PROMPT_SHOWN_MAX_CHARS: u64 = 8_000
+/// Jobs one survey reads, at most.
+priv const JOBS_MAX: u64 = 1_000
+
+priv const DAYS: [str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+priv const DAY_MIN: i64 = 24 * 60
+
+/// What becomes of one job.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Suggestion {
+    /// A routine: `fragment schedule add --routine … --cron <schedule_utc>`.
+    Routine,
+    /// Past the routines an agent keeps (`RECORD_SCHEDULES_MAX`).
+    TooMany,
+    /// More often than a routine may fire: an app's cron trigger fits it.
+    TooFrequent,
+    /// Its script's output was the whole message: an app's cron trigger.
+    NoAgent,
+    Paused,
+    /// Runs once, later: the owner is told when.
+    OnceFuture,
+    /// Ran once, already.
+    OncePast,
+    /// Its schedule can't be said in UTC simply: `why` says why.
+    ConvertByHand,
+}
+
+@derive(std.Json)
+pub struct Job {
+    pub id: Option<str>,
+    pub name: Option<str>,
+    pub suggestion: Suggestion,
+    pub why: str,
+    /// Its schedule as it was (Hermes' cron, its own zone).
+    pub schedule: Option<str>,
+    @std.Json(omit_empty: true)
+    pub schedule_utc: Option<str>,
+    /// `schedule_utc` in words.
+    @std.Json(omit_empty: true)
+    pub said: Option<str>,
+    /// Its prompt, cut at `PROMPT_SHOWN_MAX_CHARS` (`prompt_bytes` is the
+    /// whole one's), and whether it is longer than a routine's text may be.
+    pub prompt: Option<str>,
+    pub prompt_bytes: u64,
+    pub text_too_long: bool,
+    pub skills: Vec<str>,
+    /// Its script, in the Hermes home's `scripts/`.
+    @std.Json(omit_empty: true)
+    pub script: Option<str>,
+    @std.Json(omit_empty: true)
+    pub attention: Vec<fragment.cli.home.survey.Line>,
+}
+
+@derive(std.Json)
+pub struct Routines {
+    /// The zone its jobs ran in, and whether it moves its clocks (a UTC
+    /// routine then fires an hour apart across the year, in local time).
+    pub zone: str,
+    pub dst: Option<bool>,
+    pub jobs: Vec<Job>,
+    /// How many are routines, and the most an agent keeps.
+    pub routines: u64,
+    pub max: u64,
+}
+
+/// The jobs of a `jobs.json`: a list, `{"jobs": [...]}`, or `{id: job}`.
+pub fn jobs_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let named = seq.find(js.members(v), { m => m.0 == "jobs" })
+    let jobs = match named {
+        .Some((_, jobs)) => jobs.clone(),
+        .None => v.clone(),
+    }
+    let listed: Vec<std.json.Value> = []
+    if jobs is .Object { keys: _, values: _ } {
+        for (id, j) in js.members(jobs) {
+            let j = j.clone()
+            if js.members(j).any({ m => m.0 == "id" }) == false && (j is .Object { keys: _, values: _ }) {
+                js.put(mut j, "id", js.text(id))
+            }
+            listed.push(j)
+        }
+    } else {
+        listed = js.items(jobs)
+    }
+    seq.first_of(seq.keep(listed, { j => j is .Object { keys: _, values: _ } }), JOBS_MAX)
+}
+
+/// Each job's suggestion, in the order listed: the first
+/// `RECORD_SCHEDULES_MAX` routines are routines, the rest `TooMany`.
+pub fn routines(jobs: [std.json.Value], zone_name: Option<str>, now_s: i64, words: [str]) -> Routines {
+    let zone = Zone.of(zone_name, now_s)
+    let made = 0u64
+    let said: Vec<Job> = []
+    for j in jobs {
+        let job = job(j, zone, now_s, words)
+        if job.suggestion == Suggestion.Routine {
+            made += 1
+            if made > fragment.proto.limits.RECORD_SCHEDULES_MAX {
+                job.suggestion = Suggestion.TooMany
+                job.why = "an agent keeps at most ${fragment.proto.limits.RECORD_SCHEDULES_MAX} routines"
+            }
+        }
+        said.push(job)
+    }
+    Routines { zone: zone.name.clone(), dst: zone.dst, jobs: said, routines: std.num.min(made, fragment.proto.limits.RECORD_SCHEDULES_MAX), max: fragment.proto.limits.RECORD_SCHEDULES_MAX }
+}
+
+priv fn text(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => if value.is_empty() { .None } else { .Some(value.clone()) },
+        .Number { value: _ } => .Some(js.raw_of(v)),
+        _ => .None,
+    }
+}
+
+priv fn job(j: std.json.Value, zone: Zone, now_s: i64, words: [str]) -> Job {
+    let (suggestion, utc, why) = rule(j, zone, now_s)
+    let prompt = text(js.at(j, "prompt"))
+    let prompt_bytes = (prompt.clone() ?? "").len()
+    let skills: Vec<str> = seq.filter_map(js.items(js.at(j, "skills")), { v => text(v) })
+    if text(js.at(j, "skill")) is .Some(one) {
+        skills.push(one)
+    }
+    let schedule = js.at(j, "schedule")
+    let said: Option<str> = match utc {
+        .Some(utc) => .Some(fragment.core.schedule.said(utc)),
+        .None => .None,
+    }
+    let attention = match prompt {
+        .Some(p) => fragment.cli.home.survey.attention_lines("prompt", p, words),
+        .None => [],
+    }
+    let shown: Option<str> = match prompt {
+        .Some(p) => .Some(shown_of(p)),
+        .None => .None,
+    }
+    Job {
+        id: text(js.at(j, "id")),
+        name: text(js.at(j, "name")),
+        suggestion,
+        why,
+        schedule: if text(js.at(schedule, "expr")) is .Some(expr) { .Some(expr) } else { text(js.at(schedule, "display")) },
+        said,
+        schedule_utc: utc,
+        attention,
+        prompt: shown,
+        prompt_bytes,
+        text_too_long: prompt_bytes > TEXT_MAX_BYTES,
+        skills,
+        script: text(js.at(j, "script")),
+    }
+}
+
+/// A prompt, cut at `PROMPT_SHOWN_MAX_CHARS`.
+priv fn shown_of(p: str) -> str {
+    if p.len() <= PROMPT_SHOWN_MAX_CHARS {
+        return p.clone()
+    }
+    let chars = seq.chars(p)
+    if chars.len() > PROMPT_SHOWN_MAX_CHARS {
+        "${seq.text(chars[..PROMPT_SHOWN_MAX_CHARS])}… [cut]"
+    } else {
+        p.clone()
+    }
+}
+
+/// (suggestion, its UTC schedule, why) for one job.
+priv fn rule(j: std.json.Value, zone: Zone, now_s: i64) -> (Suggestion, Option<str>, str) {
+    let schedule = js.at(j, "schedule")
+    if js.at(j, "enabled") is .Bool { value: false } || js.word(j, "state") == "paused" {
+        return (Suggestion.Paused, .None, "it was paused")
+    }
+    if js.is_true(j, "no_agent") {
+        return (Suggestion.NoAgent, .None, "its script's output was the whole message, with no agent: an app's cron trigger fits it")
+    }
+    match js.word(schedule, "kind") {
+        "once" => once(js.at(schedule, "run_at"), zone, now_s),
+        "interval" => {
+            let minutes = js.at(schedule, "minutes").as_i64() ?? 0
+            if minutes < fragment.proto.limits.RECORD_SCHEDULE_EVERY_MIN_MINUTES {
+                return (Suggestion.TooFrequent, .None, "every $minutes minutes: a routine runs at most every ${fragment.proto.limits.RECORD_SCHEDULE_EVERY_MIN_MINUTES}")
+            }
+            match interval_cron(minutes) {
+                .Some(c) => (Suggestion.Routine, .Some(c), "every $minutes minutes"),
+                .None => (Suggestion.ConvertByHand, .None, "every $minutes minutes fits no cron"),
+            }
+        }
+        "cron" => cron(js.word(schedule, "expr"), zone),
+        _ => (Suggestion.ConvertByHand, .None, "an unknown kind of schedule"),
+    }
+}
+
+priv fn cron(expr: str, zone: Zone) -> (Suggestion, Option<str>, str) {
+    let .Some(offset) = zone.offset_min else {
+        return (Suggestion.ConvertByHand, .None, "its time zone, ${zone.name}, is not one this computer knows")
+    }
+    let .Some(utc) = to_utc(expr, offset) else {
+        return (Suggestion.ConvertByHand, .None, "$expr can't be said in UTC simply")
+    }
+    let read = (try fragment.core.cron.Cron.parse(utc))
+    match read {
+        .Err(e) => (Suggestion.ConvertByHand, .None, "$expr, in UTC $utc: $e"),
+        .Ok(c) => {
+            if c.closest_minutes() < fragment.proto.limits.RECORD_SCHEDULE_EVERY_MIN_MINUTES {
+                (Suggestion.TooFrequent, .None, "$expr fires more often than every ${fragment.proto.limits.RECORD_SCHEDULE_EVERY_MIN_MINUTES} minutes")
+            } else {
+                (Suggestion.Routine, .Some(utc.clone()), if offset == 0 { "already in UTC" } else { "moved from ${zone.name} to UTC" })
+            }
+        }
+    }
+}
+
+priv fn once(run_at: std.json.Value, zone: Zone, now_s: i64) -> (Suggestion, Option<str>, str) {
+    let read: Option<i64> = match run_at {
+        .Str { value } => zone.instant(value),
+        _ => .None,
+    }
+    let .Some(at) = read else {
+        return (Suggestion.ConvertByHand, .None, "its one time to run couldn't be read")
+    }
+    if at > now_s {
+        let when = clock.said(at * 1000, "%Y-%m-%dT%H:%M:%SZ") ?? ""
+        (Suggestion.OnceFuture, .None, "runs once, at $when: ask your owner nearer the time")
+    } else {
+        (Suggestion.OncePast, .None, "ran once, already")
+    }
+}
+
+/// An interval as cron, or `None` when no cron says it.
+priv fn interval_cron(minutes: i64) -> Option<str> {
+    if minutes < 60 {
+        return if 60 % minutes == 0 { .Some("*/$minutes * * * *") } else { .None }
+    }
+    match minutes {
+        60 => .Some("0 * * * *"),
+        1440 => .Some("0 0 * * *"),
+        10080 => .Some("0 0 * * mon"),
+        m => if m % 60 == 0 && 24 % (m / 60) == 0 { .Some("0 */${m / 60} * * *") } else { .None },
+    }
+}
+
+/// One end of a range of days: a name, or 0 to 7.
+priv fn day_of(p: str) -> Option<i64> {
+    for i in 0u64..DAYS.len() {
+        if DAYS[i] == p {
+            return .Some(i.to_i64())
+        }
+    }
+    let n = nums.read_i64(p)?
+    if n >= 0 && n <= 7 { .Some(n) } else { .None }
+}
+
+/// A day-of-week field in Hermes' cron (0 or 7 Sunday, names too) as
+/// days, 0 Sunday; `None` for a shape this doesn't read (a step).
+priv fn days_of(field: str) -> Option<sorted.Set<i64>> {
+    let days = sorted.Set.new<i64>()
+    for item in std.text.ascii_lower_str(field).split(",") {
+        let ends: Vec<i64> = []
+        for p in item.split("-") {
+            ends.push(day_of(p)?)
+        }
+        if ends.len() == 1 {
+            let _ = days.insert(ends[0] % 7)
+        } else if ends.len() == 2 && ends[0] <= ends[1] {
+            // `5-7` is Friday to Sunday
+            for d in ends[0]..ends[1] + 1 {
+                let _ = days.insert(d % 7)
+            }
+        } else {
+            return .None
+        }
+    }
+    .Some(days)
+}
+
+/// Days (0 Sunday) as a field by name: runs of three or more as ranges.
+priv fn day_names(days: sorted.Set<i64>) -> str {
+    let ordered = days.list()
+    let parts: Vec<str> = []
+    let start = 0u64
+    for i in 0u64..ordered.len() {
+        if i + 1 == ordered.len() || ordered[i + 1] != ordered[i] + 1 {
+            let (a, b) = (ordered[start], ordered[i])
+            if b - a >= 2 {
+                parts.push("${DAYS[a.to_u64()]}-${DAYS[b.to_u64()]}")
+            } else {
+                for d in a..b + 1 {
+                    parts.push(DAYS[d.to_u64()].clone())
+                }
+            }
+            start = i + 1
+        }
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn digits(s: str) -> bool {
+    !s.is_empty() && std.bytes.of_str(s).all({ b => std.text.is_ascii_digit(b) })
+}
+
+/// The days as a schedule's last field; `*` for every one.
+priv fn days_field(days: Option<sorted.Set<i64>>) -> str {
+    match days {
+        .Some(days) => day_names(days),
+        .None => "*",
+    }
+}
+
+/// A time in minutes, `offset` minutes east of UTC, in UTC. A minute of 19
+/// digits wraps, as it does in Rust's release build.
+@overflow(wrap) priv fn in_utc(hour: i64, minute: i64, offset: i64) -> i64 {
+    hour * 60 + minute - offset
+}
+
+/// A Hermes cron expression read in a zone `offset` minutes east of UTC,
+/// written in UTC in the platform's cron; `None` when it can't be said
+/// simply (a time that moves across a date, a step of hours).
+priv fn to_utc(expr: str, offset: i64) -> Option<str> {
+    let f = base.words(expr)
+    if f.len() != 5 {
+        return .None
+    }
+    let (minute, hour, dom, month, dow) = (f[0].clone(), f[1].clone(), f[2].clone(), f[3].clone(), f[4].clone())
+    let days: Option<sorted.Set<i64>> = if dow == "*" { .None } else { .Some(days_of(dow)?) }
+    if hour == "*" {
+        // every hour of some days: in another zone, a day's hours straddle
+        // two of UTC's, which no one cron says
+        if offset != 0 && (dom != "*" || month != "*" || dow != "*") {
+            return .None
+        }
+        let minute = if offset % 60 == 0 {
+            minute
+        } else if digits(minute) {
+            "${std.i64.rem_floor(in_utc(0, nums.read_i64(minute)?, offset), 60)}"
+        } else {
+            return .None
+        }
+        return .Some("$minute * $dom $month ${days_field(days)}")
+    }
+    let hours: Vec<i64> = []
+    for h in hour.split(",") {
+        let h = nums.read_i64(h)?
+        if h < 0 || h >= 24 {
+            return .None
+        }
+        hours.push(h)
+    }
+    if !digits(minute) && offset % 60 != 0 {
+        return .None
+    }
+    let from = if digits(minute) { nums.read_i64(minute)? } else { 0i64 }
+    let moved: Vec<i64> = []
+    for h in hours {
+        moved.push(in_utc(h, from, offset))
+    }
+    let shift = std.i64.div_floor(moved[0], DAY_MIN)
+    if moved.any({ m => std.i64.div_floor(m, DAY_MIN) != shift }) {
+        return .None
+    }
+    if shift != 0 {
+        if dom != "*" || month != "*" {
+            return .None
+        }
+        if days is .Some(d) {
+            let turned = sorted.Set.new<i64>()
+            for day in d.items_view() {
+                let _ = turned.insert(std.i64.rem_floor(day + shift, 7))
+            }
+            days = .Some(turned)
+        }
+    }
+    let new_minute = if digits(minute) { "${std.i64.rem_floor(moved[0], 60)}" } else { minute }
+    let new_hours = sorted.Set.new<i64>()
+    for m in moved {
+        let _ = new_hours.insert(std.i64.rem_floor(m, DAY_MIN) / 60)
+    }
+    .Some("$new_minute ${std.text.join(seq.map(new_hours.items_view(), { h => "$h" }), ",")} $dom $month ${days_field(days)}")
+}
+
+/// A job's time zone: its offset from UTC now, and whether it moves its
+/// clocks across the year (unknown: `None`).
+priv struct Zone {
+    priv name: str,
+    priv tz: Option<time.TimeZone>,
+    priv offset_min: Option<i64>,
+    priv dst: Option<bool>,
+}
+
+priv fn Zone.of(name: Option<str>, now_s: i64) -> Zone {
+    let said = name.clone() ?? ""
+    let name = if said.is_empty() { "UTC" } else { said.clone() }
+    let tz = zone.named(name)
+    let (offset_min, dst): (Option<i64>, Option<bool>) = match tz {
+        .Some(z) => {
+            let now = zone.offset(z, now_s)
+            let (year, _, _) = fragment.core.cron.civil(std.i64.div_floor(now_s + now, 86_400))
+            (.Some(now / 60), .Some(noon(z, year, 1) != noon(z, year, 7)))
+        }
+        .None => (.None, .None),
+    }
+    Zone { name, tz, offset_min, dst }
+}
+
+/// The zone's offset at noon of the month's first day.
+priv fn noon(z: time.TimeZone, year: i64, month: u8) -> i64 {
+    let day = std.time.date(year.to_i32(), std.time.Month(month), std.time.Day(1)) catch { _ => base.broken("a year's first days are dates") }
+    zone.offset(z, zone.instant(z, std.time.DateTime { date: day, time: std.time.TimeOfDay { hour: 12, minute: 0, second: 0, nano: 0 } }))
+}
+
+/// A time as Hermes writes one (RFC 3339, or without its offset: then
+/// in this zone), in seconds since 1970.
+priv fn Zone.instant(me: Zone, s: str) -> Option<i64> {
+    if clock.instant(s) is .Some(t) {
+        return .Some(t)
+    }
+    let civil = clock.civil(s)?
+    match me.tz {
+        .Some(z) => .Some(zone.instant(z, civil)),
+        .None => .None,
+    }
+}

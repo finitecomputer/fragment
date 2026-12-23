@@ -1,0 +1,261 @@
+/// The shell (docs/cloudflare-v1.md, decisions 6–12): the platform's one
+/// page, at `/`, `/settings`, `/apps`, `/brains`, `/history` and `/welcome`, Finite's
+/// about page, privacy policy and terms at `/about`, `/privacy` and
+/// `/terms`, and its files at `/__shell/<file>`, the release's
+/// (cell/shell/), read from its Static Assets (assets.rs). It holds no
+/// key: its script calls the API with
+/// the person's platform session (lib.rs `shell_session`) and frames their
+/// fragments, each signed in on its own origin by the platform's frame mint.
+///
+/// Its policy: scripts, styles and fonts from this origin only; frames of
+/// this origin (the share sheet, the frame mint's redirects) and of the
+/// fragments' and computers' hosts under the suffix; never framed itself.
+namespace fragment.cell.shell
+
+/// A file's version: its bytes' hash, its first 20 hex digits (a release
+/// changes them).
+priv fn version(f: fragment.templates.File) -> str {
+    f.sha256[..20]
+}
+
+/// A file's validator: its version.
+priv fn etag(f: fragment.templates.File) -> str {
+    "\"s-${version(f)}\""
+}
+
+/// How long a browser keeps a file asked for by its version: for good, as
+/// the version names its bytes.
+priv const PINNED: str = "public, max-age=31536000, immutable"
+
+/// One of the files the shell publishes, by its name: a page links only
+/// those.
+priv fn published(name: str) -> fragment.templates.File {
+    (fragment.templates.shell_published(name) ?? base.broken("the shell publishes $name")).0
+}
+
+/// `/__shell/<name>?v=<version>`: one of the shell's files as a page links
+/// it to be kept (`asset`: a browser asks for it once, not on every page;
+/// a release that changes it links another version). The platform's pages
+/// link their stylesheets and script so: the share sheet, framed by the
+/// shell each time it opens, waited a round trip on its stylesheet every
+/// time (share.rs `platform_html`).
+pub fn versioned(name: str) -> str {
+    "/__shell/$name?v=${version(published(name))}"
+}
+
+/// The pages' base stylesheet on a fragment's own origin, where the
+/// platform's notices there link it (share.rs `sheet_html`): they load
+/// nothing from the platform's origin.
+priv const FRAGMENT_SHEET: str = "__sheet.css"
+
+/// Whether a path on a fragment's origin is the base stylesheet's.
+pub fn is_fragment_sheet(rest: str) -> bool {
+    rest == FRAGMENT_SHEET
+}
+
+/// `/__sheet.css?v=<version>`, as a fragment's origin serves `sheet.css`
+/// (`fragment_sheet_asset`), linked by its version as `versioned` links.
+pub fn fragment_sheet() -> str {
+    "/$FRAGMENT_SHEET?v=${version(published("sheet.css"))}"
+}
+
+/// `GET /__sheet.css` on a fragment's origin: the shell's `sheet.css`,
+/// kept or revalidated as `asset` keeps it.
+pub fn fragment_sheet_asset(req: worker.Request, env: worker.Env) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (asset(req, env, "sheet.css")? ?? fail fragment.cell.error.CellError.host("the shell publishes sheet.css"))
+}
+
+/// Where the platform's type sits on a fragment's own origin: the shell's
+/// fonts.css and the fonts it names beside it, so a page there
+/// (cell/fragment.css, the chat's) loads its fonts from its own origin,
+/// never from another domain (xtask/src/remote_loads.rs).
+priv const FRAGMENT_FONTS: str = "__fonts/"
+
+/// The shell's file a path on a fragment's origin names under
+/// `__fonts/`: fonts.css, or a font the shell publishes
+/// (`fragment_templates::fragment_font`).
+pub fn fragment_font(rest: str) -> Option<str> {
+    (try rest.strip_prefix(FRAGMENT_FONTS)).ok().filter({ name => fragment.templates.fragment_font(name) })
+}
+
+/// `GET /__fonts/<name>` on a fragment's origin: the shell's file,
+/// kept or revalidated as `asset` keeps it, to any origin: a browser
+/// fetches a font with CORS, and a page of this origin in a sandboxed
+/// frame (a board's, `__file`'s HTML) is an opaque origin of its own,
+/// whose fonts would fail without it. The files are the release's, no
+/// one's, and a font's fetch sends no credentials to another origin.
+pub fn fragment_font_asset(req: worker.Request, env: worker.Env, name: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let resp = (asset(req, env, name)? ?? fail fragment.cell.error.CellError.host("the shell publishes $name"))
+    resp.headers_mut().set("access-control-allow-origin", "*") catch { e => fail e.cell() }
+    resp
+}
+
+/// Content-hashed built assets of blessed templates (`chat.<hash>.js`,
+/// `chat.<hash>.css` and `agent.<hash>.png`) served directly
+/// from the release's Static Assets, bypassing the Fragment and Registry DOs.
+/// Only content-hashed names (`site::hashed`) match, so a fragment's own
+/// unhashed paths are never shadowed and the answer is identical for every host.
+pub fn blessed_hashed_asset(req: worker.Request, env: worker.Env, rest: str) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if rest.is_empty() || rest.contains("/") || !fragment.core.site.hashed(rest) {
+        return .None
+    }
+    let .Some((tpl, site_path)) = seq.find(fragment.templates.BUILT, { pair => let (at, path) = pair; at != "shell" && (try path.strip_prefix("site/")).ok() == .Some(rest.clone()) })
+    else {
+        return .None
+    }
+    let .Some(f) = fragment.templates.blessed.site_file(tpl, site_path) else {
+        return .None
+    }
+    let h = worker.Headers.new()
+    h.set("content-type", fragment.core.site.mime_for_path(site_path)) catch { e => fail e.cell() }
+    h.set("x-content-type-options", "nosniff") catch { e => fail e.cell() }
+    .Some(revalidated(req, env, f, h, PINNED)?)
+}
+
+/// Whether the request's `If-None-Match` names `tag`, by the weak
+/// comparison it uses (RFC 9110 13.1.2): Cloudflare weakens the tag of an
+/// answer it compresses (`W/"s-…"`), and the browser sends it back so.
+priv fn not_modified(req: worker.Request, tag: str) -> bool needs { worker.Host } fails { base.Oops } {
+    (req.headers().get("if-none-match")? is .Some(v) && fragment.core.site.not_modified(v, tag))
+}
+
+/// One of the shell's pages, its file in the release.
+priv fn page_file(name: str) -> fragment.templates.File {
+    (fragment.templates.shell(name) ?? base.broken("the shell's $name is in the release's index"))
+}
+
+/// Where the shell may frame: this origin, and every fragment's and computer's
+/// host under the suffix (external changelogs open in a new tab).
+priv fn frame_src(cfg: fragment.cell.config.Config, url: std.url.Url) -> str {
+    let platform = cfg.platform()
+    let scheme = url.scheme
+    let port = (url.port.map({ move p => ":$p" }) ?? std.Default.default())
+    // and the private homes the deployment lists (docs/api.md, "A private
+    // agent"): the shell frames a person's own; their names are random, so
+    // the list names no one
+    let homes = base.concat(cfg.private_homes.map({ h => " ${h.origin()}" }))
+    // and, at a private home, its platform's fragments' pages, which its
+    // shell shows beside its own (`places::frame`)
+    let other = (cfg.home_of.clone().map({ move h => " ${h.fragments_source()}" }) ?? std.Default.default())
+    "'self' $platform $scheme://*.${cfg.host_suffix}$port$homes$other"
+}
+
+/// What the shell's page may call and show pictures from beside its own
+/// origin: at a private home, its platform, whose API its shell calls
+/// signed by the home's key, whose live list it opens, and whose
+/// agents' pictures it shows (`places::key`); elsewhere nothing.
+priv fn other_place(cfg: fragment.cell.config.Config) -> (str, str) {
+    match cfg.home_of {
+        .Some(h) => (" ${h.platform} ${h.socket_origin()}", " ${h.platform}"),
+        .None => ("", ""),
+    }
+}
+
+/// `GET /`, `GET /settings`, `GET /apps`, `GET /brains`, `GET /history`,
+/// `GET /welcome`, `GET /move`, and `GET /vault/ask/<id>`:
+/// the shell's page, for anyone (signed out, it asks them to sign in; the
+/// shell opens the view its path names), naming the release that answers
+/// it and when it was deployed (`fragment_templates::shell_page`): its
+/// script reloads at a safe moment once a later answer names another, and
+/// Settings ends with both (docs/api.md, The shell). A few KiB, read whole
+/// to fill it.
+pub fn page(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // its bytes are checked against their hash as they are read: UTF-8, as the release's index.html is
+    let bytes = fragment.cell.assets.read(env, page_file("index.html"))?
+    let text = std.text.from_utf8_slice(bytes) catch { _ => fail fragment.cell.error.CellError.host("the release's shell page is not UTF-8") }
+    // its fragments' origin, `{name}` in it (fragment_templates::ORIGIN_BLANK)
+    let origin = cfg.origin(url, fragment.templates.ORIGIN_NAME)
+    // a home's platform (fragment_templates::HOME_BLANK), or none
+    let home = cfg.home_of.clone().map({ move h => h.platform })
+    let filled = fragment.templates.shell_page(text, fragment.cell.levers.answered_release(cfg, req), cfg.deployed_at, origin, home)
+    let shown = cfg.shown()
+    let (calls, pictures) = other_place(cfg)
+    let h = worker.Headers.new()
+    h.set("content-type", "text/html; charset=utf-8") catch { e => fail e.cell() }
+    h.set("cache-control", "no-store") catch { e => fail e.cell() }
+    h.set("content-security-policy", "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:$pictures; connect-src 'self'$calls; frame-src ${frame_src(cfg, url)}; manifest-src 'self'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors ${shown.shell()}") catch { e => fail e.cell() }
+    // shown in no frame, or in its embedder's page alone (`Shown`), which
+    // `X-Frame-Options` cannot name
+    if !shown.embedded() {
+        h.set("x-frame-options", "DENY") catch { e => fail e.cell() }
+    }
+    // a page that opens it in a window keeps no hold on it, as on every platform page
+    h.set("cross-origin-opener-policy", "same-origin") catch { e => fail e.cell() }
+    h.set("referrer-policy", "strict-origin-when-cross-origin") catch { e => fail e.cell() }
+    (worker.Response.ok(filled) catch { e => fail e.cell() }).with_headers(h)
+}
+
+/// `GET /admin`: the operators' admin page (decision 59), to the platform
+/// session of one of the deployment's operators alone, by the rule the
+/// admin's API holds the shell's session to (orgs.rs `session_operator`).
+/// To anyone else, signed out, signed in, or with a session that ended,
+/// it is the router's 404 for a path it lacks (lib.rs `no_route`), word
+/// for word: no one else learns it is here. Its API decides again. It
+/// frames nothing and is never framed.
+pub fn admin_page(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(token) = fragment.cell.auth.platform_session_token(req, url)? else { fail fragment.cell.no_route(url.path) }
+    match (try fragment.cell.orgs.session_operator(env, cfg, token)) {
+        .Ok(.Some(_)) => {}
+        .Ok(.None) => fail fragment.cell.no_route(url.path),
+        // a session not live (401), or a person being wiped (403), is no operator's
+        .Err(e) if (e.code is .Unauthenticated | .Forbidden) => fail fragment.cell.no_route(url.path),
+        .Err(e) => fail e,
+    }
+    let h = worker.Headers.new()
+    h.set("content-type", "text/html; charset=utf-8") catch { e => fail e.cell() }
+    h.set("cache-control", "no-store") catch { e => fail e.cell() }
+    h.set("content-security-policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-src 'none'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'") catch { e => fail e.cell() }
+    h.set("x-frame-options", "DENY") catch { e => fail e.cell() }
+    h.set("cross-origin-opener-policy", "same-origin") catch { e => fail e.cell() }
+    h.set("referrer-policy", "same-origin") catch { e => fail e.cell() }
+    fragment.cell.assets.body(env, page_file("admin.html"), h)?
+}
+
+/// `GET /about`, `GET /privacy` and `GET /terms`: Finite's about page,
+/// privacy policy and terms (cell/shell/about.html, privacy.html,
+/// terms.html, with `platform-pages.css`, its fonts, and `legal.css`), for
+/// anyone, signed in or not: the pages the first run's footer and Settings
+/// link, and the deployment names to WorkOS and Stripe. Static: no script,
+/// no form, never framed. Revalidated by their hash (`no-cache`), a 304
+/// answered before any read.
+pub fn legal_page(req: worker.Request, env: worker.Env, name: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let h = worker.Headers.new()
+    h.set("content-type", "text/html; charset=utf-8") catch { e => fail e.cell() }
+    h.set("content-security-policy", "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'") catch { e => fail e.cell() }
+    h.set("x-frame-options", "DENY") catch { e => fail e.cell() }
+    h.set("cross-origin-opener-policy", "same-origin") catch { e => fail e.cell() }
+    h.set("referrer-policy", "strict-origin-when-cross-origin") catch { e => fail e.cell() }
+    revalidated(req, env, page_file(name), h, "no-cache")?
+}
+
+/// `GET /__shell/<file>`: one of the files it publishes
+/// (`fragment_templates::shell_published`), or `None`. Named by its hash
+/// (its page's build's, crates/templates/bundle.rs) or asked for by its
+/// version (`?v=`, `versioned`), it is kept for good; by its name alone, or
+/// by a version this release does not hold (a page of the last one's), it
+/// is revalidated each time.
+pub fn asset(req: worker.Request, env: worker.Env, name: str) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some((f, mime)) = fragment.templates.shell_published(name) else { return .None }
+    let h = worker.Headers.new()
+    h.set("content-type", mime) catch { e => fail e.cell() }
+    h.set("x-content-type-options", "nosniff") catch { e => fail e.cell() }
+    let pinned = fragment.core.site.hashed(name) || (forms.of_url((req.url() catch { e => fail e.cell() }))).any({ pair => let (k, v) = pair; k == "v" && v == version(f) })
+    .Some(revalidated(req, env, f, h, if pinned { PINNED } else { "no-cache" })?)
+}
+
+/// A file of the release, answered with `h` and `cache`: revalidated by
+/// its hash (a release changes it under the same name) unless `cache` keeps
+/// it, a 304 and a HEAD answered from the index, before any read.
+priv fn revalidated(req: worker.Request, env: worker.Env, f: fragment.templates.File, h: worker.Headers, cache: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let tag = etag(f)
+    h.set("cache-control", cache) catch { e => fail e.cell() }
+    h.set("etag", tag) catch { e => fail e.cell() }
+    if not_modified(req, tag) catch { e => fail e.cell() } {
+        return (worker.Response.empty() catch { e => fail e.cell() }).with_status(304).with_headers(h)
+    }
+    if req.method() == worker.Method.Head {
+        h.set("content-length", "${f.size}") catch { e => fail e.cell() }
+        return (worker.Response.empty() catch { e => fail e.cell() }).with_headers(h)
+    }
+    fragment.cell.assets.body(env, f, h)?
+}

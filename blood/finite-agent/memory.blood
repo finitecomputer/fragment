@@ -1,0 +1,712 @@
+/// Production Hybrid DO-SQLite memory for one Finite Agent:
+///
+/// 1. Immutable append-only `log` table with `scope` provenance (`private` | `shared`).
+/// 2. SQLite FTS5 (`log_fts`) + trigger-maintained incremental materialized view
+///    (`chat_index_mv`, 0 LLM cost).
+/// 3. Compact UniiChat sawtooth binary tree (`tree_nodes` + persisted `view_state`,
+///    exact rollback-push merge order `due = (T - last) / 2^l`, free nodes <= 512 B)
+///    compacted asynchronously off the hot path via `compact_step(...)`.
+/// 4. Strict `AccessScope` isolation so a shared chat can never read private chats.
+namespace fragment.finite_agent.memory
+
+pub const FREE_NODE_BYTES: u64 = 512
+
+/// Controls which logged events a turn is allowed to read.
+@derive(Eq)
+pub enum AccessScope {
+    /// Owner's private chats with this Finite Agent: full cross-chat recall.
+    OwnerAll,
+    /// A shared / multi-user chat: restricted strictly to records from `chat_id`.
+    SingleChat(str),
+}
+
+/// Summarizer used asynchronously (e.g. from the DO alarm) to build non-free
+/// tree nodes (> 512 UTF-8 bytes).
+pub service Compactor {
+    fn summarize_leaf(chat_id: str, kind: str, text: str) -> str fails { base.Oops };
+    fn merge_nodes(left_span: str, left: str, right_span: str, right: str) -> str fails { base.Oops };
+}
+
+/// Fast deterministic extractive compactor (0 API cost), used for tests and as
+/// a safe fallback if no LLM compactor is configured.
+pub layer ExtractiveCompactor(): Compactor {
+    fn summarize_leaf(chat_id: str, kind: str, text: str) -> str fails { base.Oops } {
+        let line = "[$chat_id] $kind: ${clean_one_line(text)}"
+        clip_utf8(line, FREE_NODE_BYTES)
+    }
+
+    fn merge_nodes(left_span: str, left: str, right_span: str, right: str) -> str fails { base.Oops } {
+        let half = (FREE_NODE_BYTES - 5) / 2
+        let l = clip_utf8(clean_one_line(left), half)
+        let r = clip_utf8(clean_one_line(right), half)
+        clip_utf8("$l | $r", FREE_NODE_BYTES)
+    }
+}
+
+pub fn clean_one_line(s: str) -> str {
+    std.text.join(base.words(s), " ")
+}
+
+pub fn clip_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = max_bytes.saturating_sub(3)
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1
+    }
+    "${s[..cut]}..."
+}
+
+@derive(Copy, Eq)
+pub struct ViewEntry {
+    pub level: u32,
+    pub idx: i64,
+}
+
+pub fn ViewEntry.span(move me: ViewEntry) -> i64 {
+    1i64 << me.level.to_i64()
+}
+
+pub fn ViewEntry.first_id(move me: ViewEntry) -> i64 {
+    me.idx * me.span()
+}
+
+pub fn ViewEntry.last_id(move me: ViewEntry) -> i64 {
+    (me.idx + 1) * me.span() - 1
+}
+
+pub fn ViewEntry.label(move me: ViewEntry) -> str {
+    "${me.first_id()}+${me.span()}"
+}
+
+/// Exact UniiChat rollback-push merge selector:
+/// for adjacent aligned sibling pairs `(l, 2k)` and `(l, 2k+1)`,
+/// `due = (T - pair_last) / 2^l`, breaking ties by oldest (`first_id`).
+pub fn pick_most_due_pair(view: [ViewEntry], total_messages: i64) -> Option<u64> {
+    let best: Option<(u64, f64, i64)> = .None
+    for pos in 0..view.len().saturating_sub(1) {
+        let a = view[pos]
+        let b = view[pos + 1]
+        if a.level == b.level && (a.idx % 2 == 0) && b.idx == a.idx + 1 {
+            let pair_last = b.last_id()
+            let scale = (1u64 << a.level).to_f64()
+            let due = (total_messages.to_f64() - pair_last.to_f64()) / scale
+            let first = a.first_id()
+            let better = match best {
+                .None => true,
+                .Some((_, best_due, best_first)) => {
+                    (due - best_due) > 1e-12
+                        || ((due - best_due).abs() <= 1e-12 && first < best_first)
+                }
+            }
+            if better {
+                best = .Some((pos, due, first))
+            }
+        }
+    }
+    best.map({ move pair => pair.0 })
+}
+
+@derive(std.Json)
+pub struct HybridConfig {
+    /// Sawtooth floor (UTF-8 bytes) to compact down to once `high_bytes` is exceeded.
+    pub low_bytes: u64,
+    /// Sawtooth ceiling (UTF-8 bytes) before a batch merge runs.
+    pub high_bytes: u64,
+    /// Max recent messages shown inline when a turn runs in `SingleChat` scope.
+    pub shared_recent_limit: u64,
+}
+
+impl std.Default for HybridConfig {
+    fn default() -> HybridConfig {
+        // Calibrated in Spike 1: ~7-12 KB keeps KV prefix cache at 90-97% while
+        // answering most cross-chat queries in 0 tool calls (~0.5-1.5 s).
+        HybridConfig {
+            low_bytes: 6_000,
+            high_bytes: 12_000,
+            shared_recent_limit: 16,
+        }
+    }
+}
+
+@derive(Default, std.Json)
+pub struct CompactProgress {
+    pub llm_calls: u64,
+    pub free_nodes: u64,
+    pub merged_pairs: u64,
+    pub has_more: bool,
+}
+
+/// The first value of the first row.
+priv fn first(rows: Vec<Vec<fragment.finite_agent.sql.Val>>, why: str) -> fragment.finite_agent.sql.Val fails { base.Oops } {
+    if rows.is_empty() || rows[0].is_empty() { fail base.oops(why) }
+    rows[0][0].clone()
+}
+
+/// A value as a number, or 0.
+priv fn int_of(v: fragment.finite_agent.sql.Val) -> i64 {
+    (try v.int()).ok() ?? 0
+}
+
+/// A value as text, or "".
+priv fn text_of(v: fragment.finite_agent.sql.Val) -> str {
+    (try v.text()).ok() ?? ""
+}
+
+/// Unified Hybrid memory engine backed by any synchronous `Sql` implementation,
+/// the one its caller provides.
+pub struct MemoryEngine {
+    config: HybridConfig,
+}
+
+pub fn MemoryEngine.new(move config: HybridConfig) -> MemoryEngine {
+    MemoryEngine { config }
+}
+
+pub fn MemoryEngine.message_count(me: MemoryEngine) -> i64 needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    let rows = fragment.finite_agent.sql.Sql.query("SELECT COUNT(*) FROM log", [])?
+    first(rows, "count failed")?.int()?
+}
+
+/// Hot-path append (< 1 ms, ZERO LLM calls): inserts the immutable event
+/// into `log` (triggering `log_fts` + `chat_index_mv`) and records a
+/// provisional leaf in `tree_nodes` + `view_state`.
+///
+/// If the formatted leaf exceeds `FREE_NODE_BYTES`, an extractive preview is
+/// stored immediately with `needs_compact = 1` so `compact_step(...)` can
+/// replace it with an LLM summary off the hot path in the DO alarm.
+pub fn MemoryEngine.append_log(me: MemoryEngine, chat_id: str, chat_title: str, scope: str, kind: str, text: str, at_ms: i64) -> i64 needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    let assigned_id = 0i64
+    fragment.finite_agent.sql.Sql.atomically({ =>
+        let appended = try append(chat_id, chat_title, scope, kind, text, at_ms)
+        match appended {
+            .Ok(id) => {
+                assigned_id = id
+                .Ok(())
+            }
+            .Err(e) => .Err(e),
+        }
+    })?
+    assigned_id
+}
+
+priv fn append(chat_id: str, chat_title: str, scope: str, kind: str, text: str, at_ms: i64) -> i64 needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    let rows = fragment.finite_agent.sql.Sql.query("SELECT COALESCE(MAX(id) + 1, 0) FROM log", [])?
+    let id = first(rows, "failed to allocate log id")?.int()?
+
+    fragment.finite_agent.sql.Sql.query(
+        "INSERT INTO log(id, chat_id, chat_title, scope, kind, text, bytes, at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        [
+            .Int(id),
+            .Text(chat_id.clone()),
+            .Text(chat_title.clone()),
+            .Text(scope.clone()),
+            .Text(kind.clone()),
+            .Text(text.clone()),
+            .Int(text.len().to_i64()),
+            .Int(at_ms),
+        ],
+    )?
+
+    // Build leaf immediately: free if <= 512 bytes, otherwise clipped
+    // preview marked `needs_compact = 1` for background alarm compaction.
+    let formatted = "[$chat_id] $kind: ${clean_one_line(text)}"
+    let (leaf_text, needs_compact) = if formatted.len() <= FREE_NODE_BYTES {
+        (formatted, 0i64)
+    } else {
+        (clip_utf8(formatted, FREE_NODE_BYTES), 1i64)
+    }
+    let leaf_bytes = leaf_text.len().to_i64()
+    fragment.finite_agent.sql.Sql.query(
+        "INSERT OR REPLACE INTO tree_nodes(level, idx, first_id, last_id, text, bytes, needs_compact)
+         VALUES (0, ?1, ?1, ?1, ?2, ?3, ?4)",
+        [
+            .Int(id),
+            .Text(leaf_text),
+            .Int(leaf_bytes),
+            .Int(needs_compact),
+        ],
+    )?
+
+    let slot_rows = fragment.finite_agent.sql.Sql.query("SELECT COALESCE(MAX(slot) + 1, 0) FROM view_state", [])?
+    let slot = first(slot_rows, "slot query failed")?.int()?
+    fragment.finite_agent.sql.Sql.query(
+        "INSERT INTO view_state(slot, level, idx) VALUES (?1, 0, ?2)",
+        [.Int(slot), .Int(id)],
+    )?
+    id
+}
+
+/// Whether background alarm compaction has work to do (either >512B leaves
+/// waiting for LLM summarization, or `view_state` over `high_bytes`).
+pub fn MemoryEngine.needs_compaction(me: MemoryEngine) -> bool needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    let pending = fragment.finite_agent.sql.Sql.query(
+        "SELECT 1 FROM tree_nodes WHERE level = 0 AND needs_compact = 1 LIMIT 1",
+        [],
+    )?
+    if !pending.is_empty() {
+        return true
+    }
+    let view = me.load_view()?
+    me.view_rendered_bytes(view)? > me.config.high_bytes
+}
+
+/// Background alarm worker: performs at most `max_llm_calls` LLM summaries /
+/// merges, persisting progress after each step so DO alarm restarts never
+/// repeat completed compactions.
+pub fn MemoryEngine.compact_step(me: MemoryEngine, max_llm_calls: u64) -> CompactProgress needs { fragment.finite_agent.sql.Sql, Compactor } fails { base.Oops } {
+    let progress = CompactProgress.default()
+
+    // 1. Upgrade any > 512 B provisional leaves first.
+    let pending_leaves = fragment.finite_agent.sql.Sql.query(
+        "SELECT t.idx, l.chat_id, l.kind, l.text
+         FROM tree_nodes t JOIN log l ON l.id = t.idx
+         WHERE t.level = 0 AND t.needs_compact = 1
+         ORDER BY t.idx ASC
+         LIMIT ?1",
+        [.Int(std.num.max(max_llm_calls, 1).to_i64())],
+    )?
+    for row in pending_leaves {
+        if progress.llm_calls >= max_llm_calls {
+            progress.has_more = true
+            return progress
+        }
+        let id = row[0].int()?
+        let cid = row[1].text()?
+        let kind = row[2].text()?
+        let text = row[3].text()?
+        let summary = clip_utf8(
+            clean_one_line(Compactor.summarize_leaf(cid, kind, text)?),
+            FREE_NODE_BYTES,
+        )
+        let bytes = summary.len().to_i64()
+        fragment.finite_agent.sql.Sql.query(
+            "UPDATE tree_nodes SET text = ?1, bytes = ?2, needs_compact = 0
+             WHERE level = 0 AND idx = ?3",
+            [.Text(summary), .Int(bytes), .Int(id)],
+        )?
+        progress.llm_calls += 1
+    }
+
+    // 2. Sawtooth batch merge if `view_state` exceeds `high_bytes`.
+    let view = me.load_view()?
+    let cur_bytes = me.view_rendered_bytes(view)?
+    let total = me.message_count()?
+
+    if cur_bytes > me.config.high_bytes {
+        while cur_bytes > me.config.low_bytes {
+            let .Some(pos) = pick_most_due_pair(view, total) else {
+                break
+            }
+            let left = view[pos]
+            let right = view[pos + 1]
+            let parent = ViewEntry {
+                level: left.level + 1,
+                idx: left.idx / 2,
+            }
+
+            let exists = !fragment.finite_agent.sql.Sql.query(
+                    "SELECT 1 FROM tree_nodes WHERE level = ?1 AND idx = ?2",
+                    [.Int(parent.level.to_i64()), .Int(parent.idx)],
+                )?
+                .is_empty()
+
+            if !exists {
+                let left_text = me.node_text(left.level, left.idx)?
+                let right_text = me.node_text(right.level, right.idx)?
+                let joined = "$left_text / $right_text"
+                let merged = if joined.len() <= FREE_NODE_BYTES {
+                    progress.free_nodes += 1
+                    joined
+                } else {
+                    if progress.llm_calls >= max_llm_calls {
+                        progress.has_more = true
+                        break
+                    }
+                    let s = Compactor.merge_nodes(left.label(), left_text, right.label(), right_text)?
+                    progress.llm_calls += 1
+                    clip_utf8(clean_one_line(s), FREE_NODE_BYTES)
+                }
+                let bytes = merged.len().to_i64()
+                fragment.finite_agent.sql.Sql.query(
+                    "INSERT OR REPLACE INTO tree_nodes(level, idx, first_id, last_id, text, bytes, needs_compact)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                    [
+                        .Int(parent.level.to_i64()),
+                        .Int(parent.idx),
+                        .Int(parent.first_id()),
+                        .Int(parent.last_id()),
+                        .Text(merged),
+                        .Int(bytes),
+                    ],
+                )?
+            }
+
+            view[pos] = parent
+            let _ = (try view.remove(pos + 1)).ok()
+            progress.merged_pairs += 1
+            cur_bytes = me.view_rendered_bytes(view)?
+        }
+        me.save_view(view)?
+    }
+
+    progress.has_more = me.needs_compaction()?
+    progress
+}
+
+priv fn MemoryEngine.node_text(me: MemoryEngine, level: u32, idx: i64) -> str needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    let rows = fragment.finite_agent.sql.Sql.query(
+        "SELECT text FROM tree_nodes WHERE level = ?1 AND idx = ?2",
+        [.Int(level.to_i64()), .Int(idx)],
+    )?
+    first(rows, "missing tree node ($level, $idx)")?.text()?
+}
+
+pub fn MemoryEngine.load_view(me: MemoryEngine) -> Vec<ViewEntry> needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    let rows = fragment.finite_agent.sql.Sql.query("SELECT level, idx FROM view_state ORDER BY slot ASC", [])?
+    let out = Vec.with_capacity(rows.len())
+    for row in rows {
+        out.push(ViewEntry {
+            level: row[0].int()?.to_u32(),
+            idx: row[1].int()?,
+        })
+    }
+    out
+}
+
+priv fn MemoryEngine.save_view(me: MemoryEngine, view: [ViewEntry]) needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    fragment.finite_agent.sql.Sql.atomically({ => try write_view(view) })?
+}
+
+priv fn write_view(view: [ViewEntry]) needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    fragment.finite_agent.sql.Sql.query("DELETE FROM view_state", [])?
+    for (slot, entry) in seq.numbered(view) {
+        fragment.finite_agent.sql.Sql.query(
+            "INSERT INTO view_state(slot, level, idx) VALUES (?1, ?2, ?3)",
+            [
+                .Int(slot.to_i64()),
+                .Int(entry.level.to_i64()),
+                .Int(entry.idx),
+            ],
+        )?
+    }
+}
+
+pub fn MemoryEngine.render_view_string(me: MemoryEngine) -> str needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    let view = me.load_view()?
+    let out = "<chat>\n"
+    for entry in view {
+        let text = me.node_text(entry.level, entry.idx)?
+        out.push("${entry.label()}|${clean_one_line(text)}\n")
+    }
+    out.push("</chat>")
+    out
+}
+
+priv fn MemoryEngine.view_rendered_bytes(me: MemoryEngine, view: [ViewEntry]) -> u64 needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    let total = "<chat>\n</chat>".len()
+    for entry in view {
+        let text = me.node_text(entry.level, entry.idx)?
+        total += entry.label().len() + 1 + text.len() + 1
+    }
+    total
+}
+
+/// Build `(stable_memory_block, dynamic_turn_context)` obeying `scope`.
+///
+/// - `OwnerAll`: `stable_memory_block` is the persisted `<chat>` sawtooth view
+///   (byte-identical across chat switches -> 90-97% KV prefix cache hits).
+/// - `SingleChat(cid)`: `stable_memory_block` is empty (never leaks private
+///   chats into shared contexts), and `dynamic_turn_context` includes the
+///   recent verbatim history of `cid` alone.
+pub fn MemoryEngine.render_prompt_blocks(me: MemoryEngine, scope: AccessScope, current_chat_id: str, current_chat_title: str, now_iso: str) -> (str, str) needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    let recent_ids_rows = fragment.finite_agent.sql.Sql.query(
+        "SELECT id FROM log WHERE chat_id = ?1 ORDER BY id DESC LIMIT 6",
+        [.Text(current_chat_id.clone())],
+    )?
+    let recent_ids: Vec<str> = seq.filter_map(seq.reversed(recent_ids_rows), { r =>
+        if r.is_empty() { Option.None } else { (try r[0].int()).ok().map({ move i => "$i" }) }
+    })
+    let recent_ids_in_chat = if recent_ids.is_empty() { "none" } else { std.text.join(recent_ids, ",") }
+
+    match scope {
+        .OwnerAll => {
+            let total = me.message_count()?
+            let stable = if total == 0 {
+                "<chat>\n(empty memory)\n</chat>"
+            } else {
+                me.render_view_string()?
+            }
+            let dynamic = "[Turn context: now=$now_iso | active_chat=$current_chat_id ($current_chat_title) | scope=owner | total_logged_messages=$total | recent_ids_in_chat=$recent_ids_in_chat]"
+            (stable, dynamic)
+        }
+        .SingleChat(allowed_chat) => {
+            let tail = fragment.finite_agent.sql.Sql.query(
+                "SELECT id, kind, text FROM log WHERE chat_id = ?1 ORDER BY id DESC LIMIT ?2",
+                [
+                    .Text(allowed_chat.clone()),
+                    .Int(me.config.shared_recent_limit.to_i64()),
+                ],
+            )?
+            let dynamic = "[Turn context: now=$now_iso | active_chat=$current_chat_id ($current_chat_title) | scope=shared_chat_only | recent_ids_in_chat=$recent_ids_in_chat]"
+            if !tail.is_empty() {
+                dynamic.push("\n<recent_chat_messages>\n")
+                for r in seq.reversed(tail) {
+                    dynamic.push("${int_of(r[0])}| ${text_of(r[1])}: ${clean_one_line(text_of(r[2]))}\n")
+                }
+                dynamic.push("</recent_chat_messages>")
+            }
+            ("", dynamic)
+        }
+    }
+}
+
+pub fn MemoryEngine.sdk_search(me: MemoryEngine, scope: AccessScope, query: str, chat_filter: Option<str>, limit: u64) -> std.json.Value needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    let effective_chat: Option<str> = match scope {
+        .OwnerAll => chat_filter.clone(),
+        .SingleChat(allowed) => .Some(allowed.clone()),
+    }
+    let limit = std.num.min(std.num.max(limit, 1), 30).to_i64()
+    let fts = build_fts_query(query)
+    let rows = if !fts.is_empty() {
+        let attempt = if effective_chat is .Some(cid) {
+            try fragment.finite_agent.sql.Sql.query(
+                "SELECT l.id, l.chat_id, l.chat_title, l.kind, l.at_ms, l.text
+                 FROM log_fts f JOIN log l ON l.id = f.rowid
+                 WHERE log_fts MATCH ?1 AND l.chat_id = ?2
+                 ORDER BY bm25(log_fts), l.id DESC
+                 LIMIT ?3",
+                [.Text(fts.clone()), .Text(cid.clone()), .Int(limit)],
+            )
+        } else {
+            try fragment.finite_agent.sql.Sql.query(
+                "SELECT l.id, l.chat_id, l.chat_title, l.kind, l.at_ms, l.text
+                 FROM log_fts f JOIN log l ON l.id = f.rowid
+                 WHERE log_fts MATCH ?1
+                 ORDER BY bm25(log_fts), l.id DESC
+                 LIMIT ?2",
+                [.Text(fts.clone()), .Int(limit)],
+            )
+        }
+        match attempt {
+            .Ok(r) if !r.is_empty() => r,
+            _ => me.like_fallback_search(query, effective_chat, limit)?,
+        }
+    } else {
+        me.like_fallback_search(query, effective_chat, limit)?
+    }
+    js.list(rows_to_json(rows))
+}
+
+priv fn MemoryEngine.like_fallback_search(me: MemoryEngine, query: str, chat_id: Option<str>, limit: i64) -> Vec<Vec<fragment.finite_agent.sql.Val>> needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    let pattern = "%${base.trimmed(query)}%"
+    if chat_id is .Some(cid) {
+        fragment.finite_agent.sql.Sql.query(
+            "SELECT id, chat_id, chat_title, kind, at_ms, text FROM log
+             WHERE chat_id = ?1 AND (text LIKE ?2 OR chat_title LIKE ?2)
+             ORDER BY id DESC LIMIT ?3",
+            [.Text(cid.clone()), .Text(pattern.clone()), .Int(limit)],
+        )?
+    } else {
+        fragment.finite_agent.sql.Sql.query(
+            "SELECT id, chat_id, chat_title, kind, at_ms, text FROM log
+             WHERE text LIKE ?1 OR chat_title LIKE ?1
+             ORDER BY id DESC LIMIT ?2",
+            [.Text(pattern.clone()), .Int(limit)],
+        )?
+    }
+}
+
+pub fn MemoryEngine.sdk_sql(me: MemoryEngine, scope: AccessScope, query: str) -> std.json.Value needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    if (scope is .SingleChat(_)) {
+        fail base.oops("memory.sql is disabled in shared chats to protect private chat provenance; use memory.search or memory.recent")
+    }
+    let rows = fragment.finite_agent.sql.Sql.query_readonly_json(query, [], 100)?
+    js.list(rows)
+}
+
+pub fn MemoryEngine.sdk_zoom(me: MemoryEngine, scope: AccessScope, id: i64, n: i64) -> std.json.Value needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    if scope is .SingleChat(allowed) {
+        let rows = fragment.finite_agent.sql.Sql.query(
+            "SELECT id, chat_id, chat_title, kind, at_ms, text FROM log
+             WHERE chat_id = ?1 AND id >= ?2 AND id < ?3 ORDER BY id ASC LIMIT 20",
+            [
+                .Text(allowed.clone()),
+                .Int(id),
+                .Int(id + std.num.min(std.num.max(n, 1), 20)),
+            ],
+        )?
+        return js.kept([("type", js.text("messages")), ("items", js.list(rows_to_json(rows)))])
+    }
+
+    if n <= 1 {
+        let rows = fragment.finite_agent.sql.Sql.query(
+            "SELECT id, chat_id, chat_title, kind, at_ms, text FROM log WHERE id = ?1",
+            [.Int(id)],
+        )?
+        let items = rows_to_json(rows)
+        let .Some(item) = items.try_pop() else {
+            fail base.oops("no message with id $id")
+        }
+        return js.kept([("type", js.text("message")), ("message", item)])
+    }
+
+    if n <= 0 || (n & (n - 1)) != 0 {
+        let rows = fragment.finite_agent.sql.Sql.query(
+            "SELECT id, chat_id, chat_title, kind, at_ms, text FROM log
+             WHERE id >= ?1 AND id < ?2 ORDER BY id ASC LIMIT 20",
+            [.Int(id), .Int(id + std.num.min(n, 20))],
+        )?
+        return js.kept([("type", js.text("messages")), ("items", js.list(rows_to_json(rows)))])
+    }
+
+    let child_span = n / 2
+    if child_span == 1 {
+        let rows = fragment.finite_agent.sql.Sql.query(
+            "SELECT id, chat_id, chat_title, kind, at_ms, text FROM log
+             WHERE id IN (?1, ?2) ORDER BY id ASC",
+            [.Int(id), .Int(id + 1)],
+        )?
+        return js.kept([("type", js.text("messages")), ("span", js.of("$id+$n")), ("items", js.list(rows_to_json(rows)))])
+    }
+
+    let child_level = child_span.to_u64().trailing_zeros().to_u32()
+    let left_idx = id / child_span
+    let children = []
+    for c_idx in [left_idx, left_idx + 1] {
+        if (try me.node_text(child_level, c_idx)) is .Ok(text) {
+            let first = c_idx * child_span
+            children.push(js.kept([("id", js.of(first)), ("n", js.of(child_span)), ("span", js.of("$first+$child_span")), ("text", js.of(text))]))
+        }
+    }
+    js.kept([("type", js.text("children")), ("span", js.of("$id+$n")), ("children", js.list(children))])
+}
+
+pub fn MemoryEngine.sdk_date(me: MemoryEngine, scope: AccessScope, id: i64) -> std.json.Value needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    let rows = match scope {
+        .OwnerAll => fragment.finite_agent.sql.Sql.query(
+            "SELECT id, chat_id, chat_title, at_ms FROM log WHERE id = ?1",
+            [.Int(id)],
+        )?,
+        .SingleChat(allowed) => fragment.finite_agent.sql.Sql.query(
+            "SELECT id, chat_id, chat_title, at_ms FROM log WHERE id = ?1 AND chat_id = ?2",
+            [.Int(id), .Text(allowed.clone())],
+        )?,
+    }
+    let .Some(r) = rows.get_view(0) else {
+        fail base.oops("no accessible message with id $id")
+    }
+    let at_ms = r[3].int()?
+    js.kept([
+        ("id", js.of(r[0].int()?)),
+        ("chat_id", js.of(r[1].text()?)),
+        ("chat_title", js.of(r[2].text()?)),
+        ("at_ms", js.of(at_ms)),
+        ("date", js.of(ms_to_iso(at_ms))),
+    ])
+}
+
+pub fn MemoryEngine.sdk_recent(me: MemoryEngine, scope: AccessScope, chat_filter: Option<str>, limit: u64) -> std.json.Value needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    let effective_chat: Option<str> = match scope {
+        .OwnerAll => chat_filter.clone(),
+        .SingleChat(allowed) => .Some(allowed.clone()),
+    }
+    let limit = std.num.min(std.num.max(limit, 1), 30).to_i64()
+    let rows = if effective_chat is .Some(cid) {
+        fragment.finite_agent.sql.Sql.query(
+            "SELECT id, chat_id, chat_title, kind, at_ms, text FROM log
+             WHERE chat_id = ?1 ORDER BY id DESC LIMIT ?2",
+            [.Text(cid.clone()), .Int(limit)],
+        )?
+    } else {
+        fragment.finite_agent.sql.Sql.query(
+            "SELECT id, chat_id, chat_title, kind, at_ms, text FROM log
+             ORDER BY id DESC LIMIT ?1",
+            [.Int(limit)],
+        )?
+    }
+    let items = rows_to_json(rows)
+    items.reverse()
+    js.list(items)
+}
+
+pub fn MemoryEngine.sdk_chats(me: MemoryEngine, scope: AccessScope) -> std.json.Value needs { fragment.finite_agent.sql.Sql } fails { base.Oops } {
+    let rows = match scope {
+        .OwnerAll => fragment.finite_agent.sql.Sql.query(
+            "SELECT chat_id, chat_title, scope, message_count, first_at_ms, last_at_ms, last_user_text
+             FROM chat_index_mv ORDER BY last_id DESC",
+            [],
+        )?,
+        .SingleChat(allowed) => fragment.finite_agent.sql.Sql.query(
+            "SELECT chat_id, chat_title, scope, message_count, first_at_ms, last_at_ms, last_user_text
+             FROM chat_index_mv WHERE chat_id = ?1",
+            [.Text(allowed.clone())],
+        )?,
+    }
+    let items: Vec<std.json.Value> = (rows
+        .map({ r =>
+            js.kept([
+                ("chat_id", js.of(text_of(r[0]))),
+                ("chat_title", js.of(text_of(r[1]))),
+                ("scope", js.of(text_of(r[2]))),
+                ("messages", js.of(int_of(r[3]))),
+                ("first_date", js.of(ms_to_iso(int_of(r[4])))),
+                ("last_date", js.of(ms_to_iso(int_of(r[5])))),
+                ("last_user_preview", if r[6] is .Text(said) { js.text(said) } else { .Null }),
+            ])
+        }))
+    js.list(items)
+}
+
+priv fn rows_to_json(move rows: Vec<Vec<fragment.finite_agent.sql.Val>>) -> Vec<std.json.Value> {
+    (rows
+        .map({ r =>
+            let at_ms = int_of(r[4])
+            js.kept([
+                ("id", js.of(int_of(r[0]))),
+                ("chat_id", js.of(text_of(r[1]))),
+                ("chat_title", js.of(text_of(r[2]))),
+                ("kind", js.of(text_of(r[3]))),
+                ("date", js.of(ms_to_iso(at_ms))),
+                ("text", js.of(text_of(r[5]))),
+            ])
+        }))
+}
+
+priv fn build_fts_query(raw: str) -> str {
+    let tokens: Vec<str> = base.split_where(raw, { c => !std.text.is_alphanumeric(c) && c != '_' })
+        .filter({ t => !t.is_empty() })
+        .map({ t => "\"$t\"" })
+    if tokens.is_empty() {
+        return ""
+    }
+    if tokens.len() <= 3 {
+        std.text.join(tokens, " AND ")
+    } else {
+        std.text.join(tokens, " OR ")
+    }
+}
+
+/// The days chrono knows: from the year -262143 to the year 262142.
+priv const FIRST_DAY: i64 = -96_465_292
+priv const LAST_DAY: i64 = 95_026_236
+
+/// `%Y-%m-%dT%H:%M:%SZ`; the number itself where chrono has no such time.
+priv fn ms_to_iso(ms: i64) -> str {
+    let secs = std.i64.div_floor(ms, 1000)
+    let days = std.i64.div_floor(secs, 86_400)
+    if days < FIRST_DAY || days > LAST_DAY { return "$ms" }
+    let date = std.time.civil_from_days(days)
+    let rest = std.i64.rem_floor(secs, 86_400)
+    let year = date.year.to_i64()
+    let sign = if year < 0 { "-" } else if year > 9999 { "+" } else { "" }
+    "$sign${padded(year.abs(), 4)}-${padded(date.month.to_i64(), 2)}-${padded(date.day.to_i64(), 2)}T${padded(rest / 3600, 2)}:${padded(rest / 60 % 60, 2)}:${padded(rest % 60, 2)}Z"
+}
+
+priv fn padded(n: i64, width: u64) -> str {
+    let out = ""
+    out.push_pad_start("$n", width, std.text.Char('0'))
+    out
+}

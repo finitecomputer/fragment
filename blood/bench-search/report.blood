@@ -1,0 +1,120 @@
+/// What `run` prints and writes.
+namespace fragment.bench_search
+
+@derive(std.Json)
+pub struct Scores {
+    priv system: str,
+    priv recall_at_10: f64,
+    priv ndcg_at_10: f64,
+    priv success_at_10: f64,
+    priv p50_ms: f64,
+    priv p95_ms: f64,
+    /// Recall@10 by the questions' kinds.
+    priv recall_by_kind: sorted.Map<str, f64>,
+}
+
+@derive(std.Json)
+pub struct Freshness {
+    priv engine: str,
+    /// An edited page's write, until the call returns.
+    priv write_ms: f64,
+    /// Found at once by a word only the edit added, and by its new vector.
+    priv lexical_visible: bool,
+    priv semantic_visible: bool,
+    priv delete_ms: f64,
+    /// Gone at once from both: no section of the deleted page comes back.
+    priv lexical_gone: bool,
+    priv semantic_gone: bool,
+    /// LanceDB: bringing its indexes up to the writes, and the same checks
+    /// after it.
+    priv optimize_ms: Option<f64>,
+    priv visible_after_optimize: Option<bool>,
+}
+
+/// The Rust's has `lance_reopen_first_query_ms` before `scores` too: LanceDB
+/// is not ported, and a time nobody measured is not written.
+@derive(std.Json)
+pub struct Report {
+    priv pages: u64,
+    priv sections: u64,
+    /// Made-up sections added to measure a larger index (decoy.rs).
+    priv decoy_sections: u64,
+    priv corpus_bytes: u64,
+    priv questions: u64,
+    priv unanswerable: u64,
+    priv by_kind: sorted.Map<str, u64>,
+    priv model: str,
+    priv dimensions: u64,
+    priv document_tokens: u64,
+    priv runs: u64,
+    priv query_embedding_p50_ms: f64,
+    priv query_embedding_p95_ms: f64,
+    priv brain_skipped_pages: u64,
+    priv build_ms: sorted.Map<str, f64>,
+    priv index_bytes: sorted.Map<str, u64>,
+    /// Of exact float32's top 50, the share each approximate list keeps.
+    priv overlap_at_50: sorted.Map<str, f64>,
+    priv scores: Vec<Scores>,
+    priv freshness: Vec<Freshness>,
+}
+
+pub fn Report.new() -> Report {
+    Report {
+        pages: 0,
+        sections: 0,
+        decoy_sections: 0,
+        corpus_bytes: 0,
+        questions: 0,
+        unanswerable: 0,
+        by_kind: sorted.Map.new(),
+        model: "",
+        dimensions: 0,
+        document_tokens: 0,
+        runs: 0,
+        query_embedding_p50_ms: 0.0,
+        query_embedding_p95_ms: 0.0,
+        brain_skipped_pages: 0,
+        build_ms: sorted.Map.new(),
+        index_bytes: sorted.Map.new(),
+        overlap_at_50: sorted.Map.new(),
+        scores: [],
+        freshness: [],
+    }
+}
+
+pub fn Report.render(me: Report) -> str {
+    let s = ""
+    s.push("${me.pages} pages, ${me.sections} sections (+${me.decoy_sections} decoys), ${base.decimals(me.corpus_bytes.to_f64() / 1e6, 1)} MB of markdown; ${me.questions} questions (${me.unanswerable} without an answer here)\n")
+    s.push("by kind: ${std.text.join(me.by_kind.pairs().map({ pair => "${pair.0} ${pair.1}" }), ", ")}\n")
+    s.push("embeddings: ${me.model} (${me.dimensions} dimensions), ${me.document_tokens} corpus tokens; a question's embedding p50 ${base.decimals(me.query_embedding_p50_ms, 0)} ms, p95 ${base.decimals(me.query_embedding_p95_ms, 0)} ms (not in the latencies below)\n")
+    s.push("brain today: ${me.brain_skipped_pages} pages left out by its 12 MiB index cap\n\n")
+    s.push("| system | Recall@10 | nDCG@10 | Success@10 | p50 ms | p95 ms |\n|---|---:|---:|---:|---:|---:|\n")
+    for x in me.scores {
+        s.push("| ${x.system} | ${base.decimals(x.recall_at_10, 3)} | ${base.decimals(x.ndcg_at_10, 3)} | ${base.decimals(x.success_at_10, 3)} | ${base.decimals(x.p50_ms, 2)} | ${base.decimals(x.p95_ms, 2)} |\n")
+    }
+    let kinds: Vec<str> = if me.scores.is_empty() { [] } else { me.scores[0].recall_by_kind.keys() }
+    if !kinds.is_empty() {
+        s.push("\nRecall@10 by kind\n\n| system | ${std.text.join(kinds, " | ")} |\n|---|${std.text.repeat("---:|", kinds.len())}\n")
+        for x in me.scores {
+            let each: Vec<str> = []
+            for k in kinds { each.push(base.decimals(x.recall_by_kind.at(k), 3)) }
+            s.push("| ${x.system} | ${std.text.join(each, " | ")} |\n")
+        }
+    }
+    s.push("\n| index | build ms |\n|---|---:|\n")
+    for (k, v) in me.build_ms.pairs() {
+        s.push("| $k | ${base.decimals(v, 0)} |\n")
+    }
+    s.push("\n| index | bytes |\n|---|---:|\n")
+    for (k, v) in me.index_bytes.pairs() {
+        s.push("| $k | $v |\n")
+    }
+    s.push("\nof exact float32's top 50: ${std.text.join(me.overlap_at_50.pairs().map({ pair => "${pair.0} keeps ${base.decimals(pair.1, 3)}" }), ", ")}\n")
+    s.push("\n| engine | write ms | lexical visible | semantic visible | delete ms | lexical gone | semantic gone | optimize ms | after optimize |\n|---|---:|---|---|---:|---|---|---:|---|\n")
+    for f in me.freshness {
+        let optimize = match f.optimize_ms { .Some(x) => base.decimals(x, 0), .None => "" }
+        let after = match f.visible_after_optimize { .Some(x) => "$x", .None => "" }
+        s.push("| ${f.engine} | ${base.decimals(f.write_ms, 1)} | ${f.lexical_visible} | ${f.semantic_visible} | ${base.decimals(f.delete_ms, 1)} | ${f.lexical_gone} | ${f.semantic_gone} | $optimize | $after |\n")
+    }
+    s
+}

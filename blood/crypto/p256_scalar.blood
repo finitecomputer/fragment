@@ -1,0 +1,131 @@
+/// Adapted from Blood's own `tls` package (pkg/tls/p256.blood, ecdsa.blood and
+/// mont.blood at 0.0.19), MIT, Copyright (c) 2026 Anomaly: the notice is in
+/// LICENSE-blood.txt beside this file. UNAUDITED: see package.blood.
+///
+/// Constant-time arithmetic modulo P-256's group order n, in Montgomery form.
+namespace fragment.crypto
+
+priv const P256_N0: u64 = 0xf3b9cac2fc632551
+priv const P256_N1: u64 = 0xbce6faada7179e84
+priv const P256_N2: u64 = 0xffffffffffffffff
+priv const P256_N3: u64 = 0xffffffff00000000
+/// -1/n mod 2^64.
+priv const P256_N_INV0: u64 = 0xccd1c8aaee00bc4f
+priv const P256_N_RR: [u64; 4] = [0x83244c95be79eea2, 0x4699799c49bd6fa6, 0x2845b2392b6bec59, 0x66e12d94f3d95620]
+priv const P256_N_ONE: [u64; 4] = [0x0c46353d039cdaaf, 0x4319055258e8617b, 0x0000000000000000, 0x00000000ffffffff]
+
+/// 4-bit sliding-window chain for the low 128 bits of `P-256 n - 2` (27 multiplies after the
+/// top 128 bits `0xffffffff00000000ffffffffffffffff`, 0 trailing squarings).
+priv const P256_N_INV_SQ: [u8; 27] = [4, 2, 5, 6, 4, 4, 5, 5, 5, 7, 2, 6, 2, 8, 3, 5, 4, 5, 5, 3, 8, 4, 5, 5, 6, 4, 6]
+priv const P256_N_INV_IX: [u8; 27] = [5, 1, 3, 6, 7, 2, 5, 6, 3, 5, 1, 7, 0, 4, 3, 3, 3, 3, 2, 1, 5, 7, 1, 1, 4, 2, 7]
+
+/// 1 when `1 <= k < n` and 0 otherwise, with no branch: the range of a private scalar, and of
+/// the r and the s of a signature.
+priv fn p256_scalar_in_range(k: [u64; 4]) -> u64 {
+    let (_, b) = mont_sbb2(k[0], P256_N0, 0u64); let (_, b) = mont_sbb2(k[1], P256_N1, b)
+    let (_, b) = mont_sbb2(k[2], P256_N2, b); let (_, b) = mont_sbb2(k[3], P256_N3, b)
+    (b & (p256_fe_is_zero(k) ^ 1u64)).black_box()
+}
+
+/// A number below 2^256, and so below 2n, modulo n.
+priv fn p256_n_trim(a: [u64; 4]) -> [u64; 4] {
+    p256_sub_cond(a[0], a[1], a[2], a[3], 0u64, P256_N0, P256_N1, P256_N2, P256_N3)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn p256_n_red1(s0: u64, s1: u64, s2: u64, s3: u64) -> [u64; 4] {
+    let q: u64 = s0 * P256_N_INV0
+    let (_, r1, r2, r3, r4) = p256_mul_row(s0, s1, s2, s3, q, P256_N0, P256_N1, P256_N2, P256_N3)
+    [r1, r2, r3, r4]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn p256_n_red4_add(l0: u64, l1: u64, l2: u64, l3: u64, l4: u64, l5: u64, l6: u64, l7: u64) -> [u64; 4] {
+    let u = p256_n_red1(l0, l1, l2, l3)
+    u = p256_n_red1(u[0], u[1], u[2], u[3])
+    u = p256_n_red1(u[0], u[1], u[2], u[3])
+    u = p256_n_red1(u[0], u[1], u[2], u[3])
+    let (s0, c) = mont_adc2(l4, u[0], 0u64)
+    let (s1, c) = mont_adc2(l5, u[1], c)
+    let (s2, c) = mont_adc2(l6, u[2], c)
+    let (s3, c) = mont_adc2(l7, u[3], c)
+    p256_sub_cond(s0, s1, s2, s3, c, P256_N0, P256_N1, P256_N2, P256_N3)
+}
+
+/// Constant-time 4-limb Montgomery product `a * b / 2^256 mod n`. At least one operand `< n`.
+priv fn p256_n_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let b0 = b[0]; let b1 = b[1]; let b2 = b[2]; let b3 = b[3]
+    let (l0, t1, t2, t3, t4) = p256_mul_row(0, 0, 0, 0, a[0], b0, b1, b2, b3)
+    let (l1, t2, t3, t4, t5) = p256_mul_row(t1, t2, t3, t4, a[1], b0, b1, b2, b3)
+    let (l2, t3, t4, t5, t6) = p256_mul_row(t2, t3, t4, t5, a[2], b0, b1, b2, b3)
+    let (l3, l4, l5, l6, l7) = p256_mul_row(t3, t4, t5, t6, a[3], b0, b1, b2, b3)
+    p256_n_red4_add(l0, l1, l2, l3, l4, l5, l6, l7)
+}
+
+/// Constant-time 4-limb Montgomery squaring `a^2 / 2^256 mod n`.
+@inline(always)
+priv fn p256_n_sq(a: [u64; 4]) -> [u64; 4] {
+    let (l0, l1, l2, l3, l4, l5, l6, l7) = p256_sqr4(a)
+    p256_n_red4_add(l0, l1, l2, l3, l4, l5, l6, l7)
+}
+
+priv fn p256_n_sqn_into(mut out: [u64; 4], n: u64) {
+    let r = out; let rem = n
+    while rem >= 2u64 { r = p256_n_sq(p256_n_sq(r)); rem -= 2u64 }
+    if rem != 0u64 { r = p256_n_sq(r) }
+    out = r; p256_wipe4(mut r)
+}
+
+@inline(always)
+priv fn p256_n_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (s0, c) = mont_adc2(a[0], b[0], 0u64)
+    let (s1, c) = mont_adc2(a[1], b[1], c)
+    let (s2, c) = mont_adc2(a[2], b[2], c)
+    let (s3, c) = mont_adc2(a[3], b[3], c)
+    p256_sub_cond(s0, s1, s2, s3, c, P256_N0, P256_N1, P256_N2, P256_N3)
+}
+
+/// Computes `s = k^-1 * (e + r * d) mod n` for ECDSA P-256 signing, wiping secret temporaries.
+priv fn p256_scalar_sign(e: [u64; 4], r: [u64; 4], d: [u8; 32], k: [u8; 32], mut s_out: [u64; 4]) {
+    let dn: [u64; 4] = [0; 4]
+    let kn: [u64; 4] = [0; 4]
+    p256_load_be(d, mut dn)
+    p256_load_be(k, mut kn)
+    // Keep numerator ordinary: `rm = r*R`, `rd = Mont(rm, d) = r*d`, `sum = e + r*d < n`, and
+    // `kinv = k^-1*R`, so `Mont(kinv, sum) = k^-1*(e + r*d) mod n` directly (no e/d/s conversions).
+    let rm = p256_n_mul(r, P256_N_RR)
+    let rd = p256_n_mul(rm, dn)
+    let sum = p256_n_add(e, rd)
+    let km = p256_n_mul(kn, P256_N_RR)
+    let kinv: [u64; 4] = [0; 4]
+    p256_n_inv(km, mut kinv)
+    let s = p256_n_mul(kinv, sum)
+    s_out = s
+    p256_wipe4(mut dn); p256_wipe4(mut kn)
+    p256_wipe4(mut rm); p256_wipe4(mut rd); p256_wipe4(mut km)
+    p256_wipe4(mut sum); p256_wipe4(mut kinv); p256_wipe4(mut s)
+}
+
+/// Constant-time modular inverse `a^(n - 2) mod n` in Montgomery form via fixed addition chain
+/// (253 squarings, 39 multiplies; indices depend only on the public curve order `n`).
+priv fn p256_n_inv(a: [u64; 4], mut out: [u64; 4]) {
+    let odd: [[u64; 4]; 8] = [[0; 4]; 8]
+    let a2 = p256_n_sq(a)
+    odd[0] = a
+    for i: u64 in 1..8 { odd[i] = p256_n_mul(odd[i - 1], a2) }
+    let sq = odd[7]; p256_n_sqn_into(mut sq, 4); let f8 = p256_n_mul(sq, odd[7])
+    sq = f8; p256_n_sqn_into(mut sq, 8); let f16 = p256_n_mul(sq, f8)
+    sq = f16; p256_n_sqn_into(mut sq, 16); let f32 = p256_n_mul(sq, f16)
+    sq = f32; p256_n_sqn_into(mut sq, 64); let t = p256_n_mul(sq, f32)
+    sq = t; p256_n_sqn_into(mut sq, 32); t = p256_n_mul(sq, f32)
+    for i: u64 in 0..27 {
+        sq = t; p256_n_sqn_into(mut sq, P256_N_INV_SQ[i].to_u64())
+        t = p256_n_mul(sq, odd[P256_N_INV_IX[i].to_u64()])
+    }
+    out = t
+    p256_wipe4(mut sq); p256_wipe4(mut a2); p256_wipe4(mut f8)
+    p256_wipe4(mut f16); p256_wipe4(mut f32); p256_wipe4(mut t)
+    for i: u64 in 0..8 { p256_wipe4(mut odd[i]) }
+}

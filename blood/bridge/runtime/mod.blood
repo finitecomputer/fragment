@@ -1,0 +1,700 @@
+/// The runtime side of the bridge: whatever runs the agents. The bridge's
+/// core speaks only these commands and events; each runtime translates them
+/// into its own protocol. These ship here:
+///
+/// - `relay`: Hermes' Relay (docs/bridge.md, "Hermes' Relay"). Hermes
+///   dials the bridge, which is its connector.
+/// - `claude`, `codex` and `antigravity`: the person's own Claude Code,
+///   Codex and Antigravity, each a wire on one core for the coding agents'
+///   CLIs (`cli`; docs/bridge.md, "The coding agents' CLIs").
+/// - `script`: a deterministic scripted agent (the stub image), so the
+///   platform's lanes run without any agent runtime at all.
+///
+/// Another runtime brings its own module here, or its own bridge: nothing
+/// the platform does depends on which one runs (docs/cloudflare-v1.md, the
+/// rule).
+///
+/// A runtime owns the in-flight turn (lesson 1): the bridge hands it a turn
+/// once, and hears back. It never talks to the fragment API: the bridge
+/// downloads a turn's attachments before handing it, and uploads a reply's.
+/// A turn is handed only in the life that claimed it (docs/chat-records.md,
+/// `turn.start`), and a turn is claimed only while its agent's runtime says
+/// it can take one (`Event::Connected`).
+///
+/// A bridge runs one or more runtimes (`Runtimes`), each by the name agents
+/// give it: an agent's `agent.json` `runtime` (`named`), `DEFAULT` when it
+/// names none. Its turns go to that runtime, and that runtime's menu is its
+/// commands (docs/bridge.md, "Which runtime runs an agent").
+namespace fragment.bridge.runtime
+
+/// The runtime an agent whose `agent.json` names none runs (Paul,
+/// 2026-10-30: "`runtime: hermes` default").
+pub const DEFAULT: str = "hermes"
+
+/// A runtime's name, as agents give it: `^[a-z0-9-]{1,32}$`.
+pub fn valid_name(s: str) -> bool {
+    ((s.len()) >= 1 && (s.len()) <= 32) && std.bytes.of_str(s).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+}
+
+/// The runtime an agent's `agent.json` names (its `runtime`), from its bytes
+/// as the platform answered them (none: there is no file). `None`: it names
+/// none, so it runs `DEFAULT`; a file that is not JSON names none, as its
+/// `home` does (`api::Home::of`). A value that is no runtime's name (not a
+/// string, or not `valid_name`) is kept as it is, cut to 64 bytes: no
+/// runtime is run by it, so the agent's turns are refused saying so, never
+/// handed to the default.
+pub fn named(agent_json: Option<[u8]>) -> Option<str> {
+    let v: std.json.Value = (try std.json.decode_bytes<std.json.Value>(agent_json?)).ok()?
+    match js.at(v, "runtime") {
+        .Null => .None,
+        .Str { value: s } => .Some(fragment.bridge.records.cut_bytes(s, RUNTIME_NAMED_MAX_BYTES)),
+        other => .Some(fragment.bridge.records.cut_bytes("${std.json.encode(other)}", RUNTIME_NAMED_MAX_BYTES)),
+    }
+}
+
+/// What `named` keeps of an `agent.json`'s `runtime`, at most.
+pub const RUNTIME_NAMED_MAX_BYTES: u64 = 64
+
+/// What an agent's `agent.json` asks of Claude Code (`"claude": {"model",
+/// "effort"}`; Paul, 2026-11-02): each none, Claude Code's own, and each
+/// passed to its sessions as is (`--model`, `--effort`), so its own names
+/// (`opus`, `sonnet`, `haiku`, `fable`, or a model's full name; `low` to
+/// `max`) track Anthropic's latest with no release of ours.
+@derive(Default, Eq, std.Json)
+pub struct ClaudeSettings {
+    @std.Json(omit_empty: true)
+    pub model: Option<str>,
+    @std.Json(omit_empty: true)
+    pub effort: Option<str>,
+}
+
+/// Claude Code's effort levels (`claude --help`, 2.1.316: `--effort
+/// <level>`).
+pub const CLAUDE_EFFORTS: [str; 5] = ["low", "medium", "high", "xhigh", "max"]
+
+pub fn ClaudeSettings.is_default(me: ClaudeSettings) -> bool {
+    me == ClaudeSettings.default()
+}
+
+/// From an agent's `agent.json` bytes (none: there is no file): its
+/// `claude` object's `model`, when it can be a model's name (an alias or
+/// a full name: `^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,63}$`, never a flag),
+/// and its `effort`, when it is one of `CLAUDE_EFFORTS`. Anything else
+/// is none: Claude Code's own.
+pub fn ClaudeSettings.of(agent_json: Option<[u8]>) -> ClaudeSettings {
+    let .Some(b) = agent_json else { return ClaudeSettings.default() }
+    let .Ok(v) = try js.parse_bytes(b) else { return ClaudeSettings.default() }
+    let model = js.at(js.at(v, "claude"), "model").as_str().filter({ m =>
+        ((m.len()) >= 1 && (m.len()) <= 64) && std.text.is_ascii_alnum(std.bytes.of_str(m)[0]) && std.bytes.of_str(m).all({ b => std.text.is_ascii_alnum(b) || seq.has(b"._-[]", b) })
+    })
+    let effort = js.at(js.at(v, "claude"), "effort").as_str().filter({ e => seq.has(CLAUDE_EFFORTS, e) })
+    ClaudeSettings { model: model, effort: effort }
+}
+
+/// The runtimes a bridge runs, each with the name agents give it, in the
+/// order they start: at most `limits::RUNTIMES_MAX`, each name once.
+pub struct Runtimes { pub v0: Vec<(str, Runtime)> }
+
+pub fn Runtimes.new() -> Runtimes {
+    Runtimes { v0: [] }
+}
+
+/// Adds `runtime`, run for the agents that name `name`.
+pub fn Runtimes.with(move me: Runtimes, name: str, move runtime: Runtime) -> Runtimes {
+    me.may_add(name)
+    let Runtimes { v0 } = move me
+    v0.push_linear((name.clone(), move runtime))
+    Runtimes { v0 }
+}
+
+priv fn Runtimes.may_add(me: Runtimes, name: str) {
+    assert valid_name(name) // a runtime's name: {name:?}
+    assert me.v0.all({ pair => let (n, _) = pair; n != name }) // a runtime is run once: {name}
+    assert me.v0.len() < fragment.bridge.limits.RUNTIMES_MAX // a bridge runs at most {} runtimes
+}
+
+pub fn Runtimes.into_inner(move me: Runtimes) -> Vec<(str, Runtime)> {
+    me.has_one()
+    let Runtimes { v0 } = move me
+    v0
+}
+
+/// Runtimes never run, let go (Rust drops them).
+pub fn Runtimes.free(move me: Runtimes) needs { bridge.All } {
+    let Runtimes { v0 } = move me
+    v0.drain_with({ move pair =>
+        let (_, runtime) = move pair
+        runtime.free()
+    })
+}
+
+priv fn Runtimes.has_one(me: Runtimes) {
+    assert !me.v0.is_empty() // a bridge runs a runtime
+}
+
+impl std.Default for Runtimes {
+    fn default() -> Runtimes {
+        Runtimes.new()
+    }
+}
+
+/// One runtime, run for the agents that name none (`DEFAULT`).
+pub fn Runtimes.from_runtime(move runtime: Runtime) -> Runtimes {
+    Runtimes.new().with(DEFAULT, move runtime)
+}
+
+/// An agent the computer runs (`GET /api/computer`'s `agents`).
+@derive(Eq)
+pub struct Agent {
+    /// The agent fragment's name (`<label>--<suffix>`): who requests act as
+    /// (`x-fragment-agent`).
+    pub fragment: str,
+    /// The agent's identity (its fragment's npub): who its records are by.
+    pub identity: str,
+    /// Its display name, which `@mentions` use.
+    pub name: str,
+    /// Its owner: the only one who answers its prompts (decision 42).
+    pub owner: str,
+    /// The credentials it may use now (docs/computers.md, "Connections and
+    /// operator keys"): each a placeholder that names the agent, which an
+    /// image puts in the environment variables named, for the computer's
+    /// swap to fill on the way to the provider's hosts. The bridge sends
+    /// none itself.
+    pub credentials: Vec<Credential>,
+    /// Its identity's key (64 hex), which its fragment signs as: a door's
+    /// ticket is checked with it (simplex/door.rs). None from a platform
+    /// before doors, which starts no link.
+    pub key: Option<str>,
+    /// The runtime it runs on, as its `agent.json` names it (`named`): none,
+    /// `DEFAULT`. Never the platform's: the driver reads it.
+    pub runtime: Option<str>,
+    /// What its `agent.json` asks of Claude Code (`ClaudeSettings::of`),
+    /// read with its runtime. Never the platform's.
+    pub claude: ClaudeSettings,
+}
+
+impl std.Json for Agent {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("fragment", x.fragment)
+        o.field("identity", x.identity)
+        o.field("name", x.name)
+        o.field("owner", x.owner)
+        o.field("credentials", x.credentials)
+        o.field_if(x.key.is_some(), "key", x.key)
+        o.field_if(x.runtime.is_some(), "runtime", x.runtime)
+        o.field_if(x.claude != std.Default.default(), "claude", x.claude)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Agent.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Agent {
+            fragment: f.need("fragment")?,
+            identity: f.need("identity")?,
+            name: f.need("name")?,
+            owner: f.need("owner")?,
+            credentials: f.or("credentials", std.Default.default())?,
+            key: f.or("key", std.Default.default())?,
+            runtime: f.or("runtime", std.Default.default())?,
+            claude: f.or("claude", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Agent")
+    }
+}
+
+/// One credential of an agent's (`GET /api/computer`'s `agents[].credentials`).
+@derive(Eq)
+pub struct Credential {
+    pub provider: str,
+    /// `connection`, `operator` or `own`.
+    pub kind: str,
+    /// The environment variables it goes in (the vendor's SDK's names).
+    pub env: Vec<str>,
+    /// `fcx_<provider>_<tag>` or `fck_<provider>_<tag>`.
+    pub placeholder: str,
+    /// The only hosts it is swapped for.
+    pub hosts: Vec<str>,
+    /// An own key's provider that serves models: its chat-completions base
+    /// URL, where an agent whose `agent.json` names one of its models sends
+    /// its calls, the placeholder its key.
+    pub model_base: Option<str>,
+    /// Multi-account connection metadata (FIN-184): present on credentials
+    /// for providers that allow several accounts.
+    pub account_id: Option<str>,
+    pub account: Option<str>,
+    pub nickname: Option<str>,
+    pub default: bool,
+    pub access: Option<str>,
+    pub granted: Vec<str>,
+}
+
+impl std.Json for Credential {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("provider", x.provider)
+        o.field("kind", x.kind)
+        o.field("env", x.env)
+        o.field("placeholder", x.placeholder)
+        o.field("hosts", x.hosts)
+        o.field_if(x.model_base.is_some(), "modelBase", x.model_base)
+        o.field_if(x.account_id.is_some(), "accountId", x.account_id)
+        o.field_if(x.account.is_some(), "account", x.account)
+        o.field_if(x.nickname.is_some(), "nickname", x.nickname)
+        o.field_if(x.default, "default", x.default)
+        o.field_if(x.access.is_some(), "access", x.access)
+        o.field_if(!x.granted.is_empty(), "granted", x.granted)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Credential.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Credential {
+            provider: f.need("provider")?,
+            kind: f.need("kind")?,
+            env: f.need("env")?,
+            placeholder: f.need("placeholder")?,
+            hosts: f.need("hosts")?,
+            model_base: f.or("modelBase", std.Default.default())?,
+            account_id: f.or("accountId", std.Default.default())?,
+            account: f.or("account", std.Default.default())?,
+            nickname: f.or("nickname", std.Default.default())?,
+            default: f.or("default", std.Default.default())?,
+            access: f.or("access", std.Default.default())?,
+            granted: f.or("granted", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Credential")
+    }
+}
+
+/// The most credentials one agent is given (the platform's catalog holds
+/// at most 64 providers, and multi-account connections may emit several
+/// credentials for one provider).
+pub const CREDENTIALS_MAX: u64 = 256
+
+/// Subdirectory inside a Claude Code agent's config directory where per-agent
+/// multi-account connection catalogs (`FRAGMENT_CONNECTIONS_FILE`) are stored,
+/// keeping them outside the agent's working repository.
+pub const CLAUDE_CONNECTIONS_DIR: str = "fragment-connections"
+
+priv fn placeholder_ok(p: str) -> bool {
+    (p.starts_with("fcx_") || p.starts_with("fck_"))
+        && p.len() <= 128
+        && std.bytes.of_str(p).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-' })
+}
+
+/// Serializes an agent's multi-account connection credentials into the JSON
+/// file `FRAGMENT_CONNECTIONS_FILE` points to, read by `fragment connection
+/// accounts`, `fragment connection call --account`, and `GOOGLE_ACCOUNT=... gws`.
+/// Holds placeholders only (never real credentials).
+pub fn connections_json(agent: Agent) -> str {
+    let providers: sorted.Map<str, Vec<std.json.Value>> = sorted.Map.new()
+
+    for c in agent.credentials {
+        if c.kind != "connection" || !placeholder_ok(c.placeholder) {
+            continue
+        }
+        let .Some(id) = c.account_id.clone().filter({ s => !s.is_empty() }) else { continue }
+        let entry = js.obj([("id", js.of(id)), ("default", js.of(c.default)), ("placeholder", js.of(c.placeholder))])
+        if c.account is .Some(a) {
+            js.put(mut entry, "account", js.text(a))
+        }
+        if c.nickname is .Some(n) {
+            js.put(mut entry, "nickname", js.text(n))
+        }
+        if c.access is .Some(access) {
+            js.put(mut entry, "access", js.text(access))
+        }
+        if !c.granted.is_empty() {
+            js.put(mut entry, "granted", js.of(c.granted))
+        }
+        let spot = providers.entry(c.provider.clone(), std.Default.default())
+        spot[0].1.push(entry)
+    }
+    base.sure((try std.text.from_utf8_slice(js.pretty_bytes(js.obj([("providers", js.of(providers))])))), "json")
+}
+
+/// A file on the bridge's disk: an attachment, downloaded for the runtime
+/// or written by it.
+@derive(Eq)
+pub struct LocalFile {
+    pub path: str,
+    pub media_type: str,
+    pub name: str,
+    pub size: u64,
+    /// What keeps it in its scratch while any copy of it lives (a reply's
+    /// file, from the relay taking it until its post is done or given up:
+    /// through the event, the open reply, the post's job and a SimpleX
+    /// copy alike). None where no scratch bounds it.
+    pub pin: Kept,
+}
+
+/// A file kept in use (scratch.rs, `InUse`) while any clone of it lives.
+/// Not part of what the file is: any two are equal.
+@derive(Default)
+pub struct Kept { pub v0: Option<fragment.bridge.scratch.InUse> }
+
+impl Eq for Kept {
+    fn eq(me: Kept, _: Kept) -> bool {
+        true
+    }
+}
+
+/// Files a person sent with an answer (`Command::Tell`, `Command::Answer`),
+/// as their message names them. The driver downloads them as a turn's
+/// attachments are, adds each one's name and where it is on this computer
+/// to the answer's words (`with_files`), and takes them off the command
+/// before the runtime hears it: a runtime takes an answer in words alone
+/// (Hermes' clarify does), so its words are how the agent learns of them.
+@derive(Eq)
+pub struct Attached {
+    /// The agent, and the chat its blobs are read from.
+    pub agent: str,
+    pub fragment: str,
+    /// Who sent them, as the agent calls them.
+    pub by_name: str,
+    pub refs: Vec<fragment.bridge.records.AttachmentRef>,
+}
+
+priv fn plain(s: str) -> str {
+    base.map_chars(s, { c => if base.is_control(c) { std.text.Char(' ') } else { c } })
+}
+
+/// A message's words, then a line for each downloaded file: its original name,
+/// its type, and where it is on this computer; and one for any it could not
+/// read. Names are the sender's: anything but plain text in them is a space.
+pub fn with_files(words: str, by_name: str, expected: u64, files: [LocalFile]) -> str {
+    let by = plain(by_name)
+    let lines: Vec<str> = []
+    if !base.trim(words).is_empty() {
+        lines.push("$words")
+    }
+    for f in files {
+        lines.push("[$by sent a file: '${plain(f.name)}' (${plain(f.media_type)}). It is on your computer at: ${f.path}]")
+    }
+    let unread = expected.saturating_sub(files.len())
+    if unread > 0 {
+        lines.push("[$by also sent $unread file${if unread == 1 { "" } else { "s" }} that could not be read]")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// One of the commands a runtime takes from its agent's owner (a chat's
+/// `{kind: "command"}` record, docs/chat-records.md): its menu, which the
+/// bridge publishes in each chat (`commands` on `work`), and how the
+/// bridge carries each. Nothing outside the menu reaches the runtime as a
+/// command: a person's text that starts with `/` is a message.
+@derive(Eq)
+pub struct MenuItem {
+    /// `^[a-z0-9_-]{1,32}$`, without its `/`.
+    pub name: str,
+    pub description: str,
+    /// What its argument is, for the person typing it; `None`: it takes none.
+    pub args: Option<str>,
+    pub how: How,
+    /// Words of its argument that refuse it, each with why: its turn ends
+    /// saying so, and the runtime never hears it.
+    pub refuse: Vec<(str, str)>,
+}
+
+/// How the bridge carries a command.
+@derive(Copy, Eq)
+pub enum How {
+    /// A turn of its own, queued as a message's is: the runtime is handed
+    /// `/<name> <args>` as the turn's text, said as it is
+    /// (`TurnStart::command`).
+    Turn,
+    /// Stops the agent's running turn in the chat, whoever asked it, and
+    /// ends its waiting ones there (they never run). No turn of its own.
+    Stop,
+    /// As `Stop`, then a turn of its own: a new session for the chat.
+    Restart,
+    /// Its argument is a message (a turn like any); with none, a `Turn`.
+    Message,
+    /// Its argument goes into the agent's running turn in the chat at once
+    /// (`Command::Aside`); with no turn running, it is a message.
+    Steer,
+    /// Said beside whatever runs, at once, no turn of its own
+    /// (`Command::Aside`): what the runtime answers is a message of its own.
+    Aside,
+}
+
+/// The message a person's message quotes (`reply_to`), as the runtime is
+/// handed it: read from the chat by the driver before the turn is handed.
+@derive(Eq)
+pub struct Quote {
+    /// The quoted record's id to the runtime (its turn id, as if it were one).
+    pub id: str,
+    /// Its text, at most `limits::QUOTE_TEXT_MAX_BYTES` (a file without
+    /// words, its name).
+    pub text: str,
+    /// It is the agent's own.
+    pub own: bool,
+}
+
+/// A turn handed to a runtime.
+@derive(Eq)
+pub struct TurnStart {
+    pub turn: str,
+    pub agent: Agent,
+    /// The chat the turn answers in.
+    pub fragment: str,
+    /// The chat's label, for the runtime to call it by.
+    pub chat_name: str,
+    /// The record that started it (its seq in its channel).
+    pub seq: u64,
+    /// Who asked, and what the runtime calls them.
+    pub asker: str,
+    pub asker_name: str,
+    pub text: str,
+    /// The message's attachments, as the record names them.
+    pub attachments: Vec<fragment.bridge.records.AttachmentRef>,
+    /// The fragment whose blobs they are, when not the turn's chat: an
+    /// answer's are the chat its question was asked in.
+    pub attachments_in: Option<str>,
+    /// A card's answer read after its turn was gone, this turn its own
+    /// (`LateCard`): none for any other turn.
+    pub late: Option<LateCard>,
+    /// The same attachments on disk (the driver downloads them before the
+    /// runtime hears of the turn).
+    pub files: Vec<LocalFile>,
+    /// A routine (its agent's cron) rather than a person's message.
+    pub routine: bool,
+    /// Where the turn's claim (its `turn.start`) is on its chat's `work`:
+    /// the journal before it says what the turn is told (`note`). `None`
+    /// when the platform's answer did not say.
+    pub claim_seq: Option<u64>,
+    /// What the runtime tells the agent before the message, once
+    /// (docs/computers.md, Durability, P5): its turn before this one in this
+    /// chat was cut by a restart, what that turn was asked, the steps and
+    /// replies the journal recorded of it, and to check what was done before
+    /// doing any of it again. Built from the chat's journal alone
+    /// (crate::note), by the driver, before the runtime hears of the turn;
+    /// `None` when that turn ended any other way. Every runtime is handed
+    /// it: Relay as the inbound's read-only `context`, the scripted agent
+    /// echoes it. It also tells the chat, when the runtime's memory of it
+    /// is behind (crate::seen).
+    pub note: Option<str>,
+    /// How old its message is, in plain words, when it is handed long after
+    /// it was said (crate::note, `age`): the driver puts it first in
+    /// `note`, before a card's or a cut turn's. Its own field, as `note`
+    /// set by the engine means a card's, in the cut note's place.
+    pub age: Option<str>,
+    /// Its computer's disk is filling (crate::note, `disk`): told once at
+    /// each agent's next turn after each read that finds it so; the driver
+    /// puts it first in `note`.
+    pub disk: Option<str>,
+    /// Its text is a command of the runtime's menu (`/<name> <args>`), said
+    /// to it as it is; a message's never is.
+    pub command: bool,
+    /// The seq on `chat` of the message the turn's message quotes, and that
+    /// message (`quote`, read by the driver before the turn is handed;
+    /// `None` when it could not be read, or is no message).
+    pub reply_to: Option<u64>,
+    pub quote: Option<Quote>,
+    /// Its chat is its owner's SimpleX chat while linked (`Engine::mirror`):
+    /// what the agent says there reaches their phone, whatever started the
+    /// turn. Relay tells its agent so in that chat's session
+    /// (`relay::wire::SIMPLEX_TOPIC`).
+    pub simplex: bool,
+    /// It continues the turn named, which a restart cut (engine.rs,
+    /// `continue_turn`): its note is that turn's, by its id (driver.rs,
+    /// `cut_note`); said by the computer, never as its asker's words.
+    pub continues: Option<str>,
+    /// The room of the agent's door it was said in (docs/chat-records.md,
+    /// "A message heard in a room"), by the door's id for it: a runtime
+    /// keeps a conversation per room of a chat (`conversation`), so one
+    /// room's talk never sits in another's.
+    pub room: Option<str>,
+    /// What it is told of that room (note.rs, `place`): where it is, whose
+    /// words they are, and what was said there just before. The driver
+    /// puts it in `note`, before the journal's.
+    pub place: Option<str>,
+}
+
+/// The conversation its runtime keeps it in: its chat's, or, said in a
+/// room of the agent's door, that room's (`<chat>/<room>`).
+pub fn TurnStart.conversation(me: TurnStart) -> str {
+    match me.room {
+        .Some(room) => "${me.fragment}/$room",
+        .None => me.fragment.clone(),
+    }
+}
+
+/// What the bridge asks of a runtime.
+@derive(Eq)
+pub enum Command {
+    Start(TurnStart),
+    /// The turn's asker pressed Stop.
+    Stop { turn: str },
+    /// A prompt's answer (`option`), or its expiry (`None`): only ever once
+    /// per prompt. `seq` is the answering record's (a fresh message id).
+    /// `words`: what was typed for an option answered in words, on its card
+    /// or as a message in its chat (that option's answer). `attached`: the
+    /// files sent with such a message, which the driver puts in its words
+    /// and takes off (`Attached`), giving the downloaded files as `files`,
+    /// as `Tell`'s. `voice`: that message is a voice memo alone, which a
+    /// runtime that hears audio answers the option with what it hears (the
+    /// relay's), as `Tell`'s.
+    Answer { turn: str, prompt: str, option: Option<str>, seq: u64, by: str, words: Option<str>, attached: Option<Attached>, files: Vec<LocalFile>, voice: bool },
+    /// The bridge ended the turn itself (it went quiet too long, or its
+    /// agent left): forget it.
+    Forget { turn: str },
+    /// The asker's next message in the turn's chat, while the turn asked
+    /// them something to answer in words (`Event::Asked`): the answer,
+    /// handed to the running turn at once, never a turn of its own. `seq`
+    /// is the message's record (a fresh message id). Its words, its files
+    /// or both: `attached`, which the driver downloads, names in its words
+    /// and takes off (`Attached`): a runtime never sees them here, but gets
+    /// the downloaded files as `files`, as a turn's start does
+    /// (`TurnStart::files`). `voice`: the answer is a voice memo alone (no
+    /// words, every file audio), which a runtime that hears audio answers
+    /// with what it hears (the relay's), its question open until the turn
+    /// goes on (`Turn::hearing`).
+    Tell { turn: str, seq: u64, by: str, by_name: str, text: str, attached: Option<Attached>, files: Vec<LocalFile>, voice: bool },
+    /// A command of the menu said in the agent's chat at once, beside
+    /// whatever turn runs there, no turn of its own (`How::Steer` into the
+    /// running turn `turn`, `How::Aside`): `/<name> <args>`, its id the
+    /// record's (a turn id, as if it were one). What the runtime answers it
+    /// with is a message of its own (`Event::Say`).
+    /// `simplex`: its chat is its owner's SimpleX chat, as a turn's is
+    /// (`TurnStart::simplex`).
+    Aside { agent: str, fragment: str, chat_name: str, simplex: bool, turn: Option<str>, id: str, by: str, by_name: str, text: str },
+}
+
+/// What a runtime tells the bridge. Every event but `Connected`, `Say`,
+/// `Notice` and a helper's end names its turn; one for a turn the bridge no
+/// longer holds is dropped.
+@derive(Eq)
+pub enum Event {
+    /// The runtime has work outside a chat turn (delegated children).
+    /// Live only: a new bridge life starts with no such work.
+    Working(bool),
+    /// The runtime can take turns now (true), or cannot (false). The bridge
+    /// claims a turn only while it can, so a turn claimed is one the runtime
+    /// is there to run (Relay: Hermes has dialed and said hello). A runtime
+    /// that can always take one says so as it starts.
+    Connected(bool),
+    /// The reply being written, its whole text so far (shown live, never
+    /// stored).
+    Draft { turn: str, text: str },
+    /// Reply `part` (from 1, in order) of the turn, its whole text now. A
+    /// later part, a step, a prompt, or the end posts it.
+    Reply { turn: str, part: u32, text: str },
+    /// Reply `part`, if still open, is interim: the turn worked on after it
+    /// (its step came before it, and a later reply says so). A part posted
+    /// already stays as it was.
+    Interim { turn: str, part: u32 },
+    /// A file reply `part` carries (opened empty if it was not).
+    Attachment { turn: str, part: u32, file: LocalFile },
+    /// Reply `part` taken back before it was posted.
+    Retract { turn: str, part: u32 },
+    /// A tool call the model asked for, before it runs (`records::Call`):
+    /// its intent, recorded so a turn cut while it ran is told of it.
+    Called { turn: str, call: fragment.bridge.records.Call },
+    /// A tool call, ended.
+    Step { turn: str, step: fragment.bridge.records.Step },
+    /// A question with buttons; the turn waits for its answer.
+    Prompt { turn: str, prompt: str, text: str, options: Vec<fragment.bridge.records.PromptOption>, ttl_ms: Option<u64> },
+    /// The turn asked its asker something to answer in words (the question
+    /// itself is a reply part before this): it waits, running, for their
+    /// next message in its chat, which the bridge hands it (`Command::Tell`)
+    /// instead of queueing it as a turn behind this one.
+    Asked { turn: str },
+    /// The runtime holds the turn in its own memory now (Relay: Hermes
+    /// acked its inbound; Claude Code: its process was given the message;
+    /// the scripted agent: at once): the marker of its memory may name it
+    /// (crate::seen; the driver's, never the engine's).
+    Taken { turn: str },
+    /// The turn is over.
+    End { turn: str, outcome: fragment.bridge.records.Outcome },
+    /// Something the runtime said with no turn running (a reminder it set):
+    /// posted as a turn of its own in that chat, in the room of the agent's
+    /// door its conversation is (`TurnStart::room`), if one.
+    Say { agent: str, fragment: str, text: str, files: Vec<LocalFile>, room: Option<str> },
+    /// A notice of the runtime's about the agent's work in a chat, neither a
+    /// step nor a reply (it seems stuck, its context was compressed, it
+    /// updated its memory): the agent's turn running there, or, with none,
+    /// the last that ran there in this life, posts it (`turn.notice`).
+    Notice { agent: str, fragment: str, category: fragment.bridge.records.NoticeCategory, text: str },
+    /// A helper (a child the runtime delegated work to), by the runtime's
+    /// own id for it: started by a running turn, with its task, or ended
+    /// (its chat's set, `turn.helpers`). Its end names no turn: it may come
+    /// long after its turn's.
+    Child { child: str, change: ChildChange },
+}
+
+/// What became of a helper (`Event::Child`).
+@derive(Eq)
+pub enum ChildChange {
+    Started { turn: str, goal: str },
+    Ended,
+}
+
+/// Why a runtime stopped.
+pub enum RuntimeError {
+    /// It could not listen (Relay's port), or read its configuration.
+    Setup(str),
+    /// Its loop failed for good.
+    Failed(str),
+}
+
+impl Show for RuntimeError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Setup(m) => out.push("runtime setup: $m"),
+            .Failed(m) => out.push("runtime failed: $m"),
+        }
+    }
+}
+
+/// A card answered after the turn that asked it was gone (a sleep, a
+/// restart: cards.rs), as the fresh turn of that answer carries it: which
+/// card (`prompt`, its id as its runtime asked it), which of its options,
+/// and what the asking turn was asked (its cause's words, if any). A
+/// runtime that acts on its own cards' answers reads this, never the
+/// fresh turn's words (Alex on #901).
+@derive(Eq, std.Json)
+pub struct LateCard {
+    pub prompt: str,
+    pub option: str,
+    @std.Json(omit_empty: true)
+    pub request: Option<str>,
+}
+
+/// A runtime's two queues, the bridge's shutdown signal, and the hold.
+pub struct RuntimeIo {
+    pub commands: chan.Queue<Command>,
+    pub events: chan.Queue<Event>,
+    pub shutdown: chan.Watch<bool>,
+    /// Whether the platform holds the computer now, for a save
+    /// (docs/computers.md, "The hold"): a runtime quiets what of its own
+    /// runs outside its turns (a turn already running may run on).
+    pub held: chan.Watch<bool>,
+    /// How many things of the runtimes' own the hold's answer waits on, each
+    /// counted while it runs outside a turn under a hold or not: the bridge
+    /// answers only at none. One with nothing outside its turns counts none.
+    pub unquiet: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+/// Its ends let go (Rust drops them): what still waits in them goes too.
+pub fn RuntimeIo.free(move me: RuntimeIo) {
+    let RuntimeIo { commands, events, shutdown, held, unquiet } = move me
+    commands.free()
+    events.free()
+    shutdown.free()
+    held.free()
+    unquiet.release()
+}
+
+

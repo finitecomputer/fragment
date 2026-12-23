@@ -1,0 +1,600 @@
+/// A place's side of its agents' turns (FIN-720; docs/api.md, "Who asked:
+/// mandates"). Whose ask an agent's turn is is the word of the place it
+/// was asked in, from its own records, never its agent's computer's: an
+/// agent talked into it can neither leave someone's ask out nor offer an
+/// earlier one in its place.
+///
+/// - **An ask handed** (`asks_handed`): words on `chat` that start a turn
+///   (`mandate::starts_turn`), someone's (`mandate::asked_of`: their own;
+///   an agent's to another of its owner's agents, said on their owner's
+///   own proven ask, that ask carried on, and no one else's: ask_of), to
+///   an agent member there since before
+///   they were said (`mandate::heard_by`: as its bridge hears them), open
+///   that agent's ask of them
+///   as they first reach it: sent on its socket that follows `chat` (in
+///   the append's own step, `asks_noted`), or read forward past its newest
+///   (a page after its cursor, a subscribe's catch-up). Each is handed
+///   once; a read back hands nothing. Words its computer has not been
+///   given yet (it sleeps) hold it to nothing.
+/// - **A claim** (`claim_noted`, once its append is taken): the agent's
+///   `turn.start` on `work` for a record here opens that record's ask
+///   again, as the record says whose it is, and names the turn; the other
+///   agents' asks of it that they never claimed close.
+/// - **An end** (in the append's step): its `turn.end` closes that turn's
+///   ask and every one it never claimed, each held until its ask's hold
+///   passed (`limits::TURN_HOLD_MS`); a turn it claims later opens again.
+/// - **Unclaimed** (FIN-825): an ask its agent hasn't claimed within
+///   `limits::ASK_UNCLAIMED_MS` of its hand-off lets go (its `until`, set
+///   as it opens), whatever its bridge did with the words; its claim,
+///   later, opens it again.
+/// - **Told**: each change is a new version of the agent's asks here, and
+///   its agent fragment is told all of them that are open, one turn an
+///   asker, each with the place's mandate for it (`calls::TurnsIn`), which
+///   its egress reads (runs_on.rs `asked`). One not taken is told again
+///   from the alarm (`flush_asks`), doubling its wait.
+/// - **A room its owner shared it into** (FIN-896): in a chat of its
+///   owner's (their door's too), anyone's ask is told as its owner's, with
+///   no one else's mandate (`mandate::told_as`): it acts for them, as if
+///   they had asked. Who said the words stays in this place's rows.
+/// - **Fail closed, never lost**: someone else's ask reaches its agent
+///   only once its agent fragment took it. Its sockets hold what they are
+///   sent meanwhile (live.rs), its reads wait (`asks_settled`: 502 until
+///   then), and so does its claim. Its owner's own asks wait for nothing:
+///   they narrow nothing (decision 64), and are told after.
+/// - **Let go**: an agent removed from the place has its asks here closed.
+namespace fragment.cell.asks
+
+/// The channel people ask agents on (docs/chat-records.md).
+priv const CHAT: str = "chat"
+/// The channel an agent claims and ends its turns on.
+priv const WORK: str = "work"
+/// Agents one flush tells, the rest at the next.
+priv const ASKS_FLUSH_MAX: i64 = 16
+/// How long an ended ask is kept: as long as its words could still be
+/// handed (`MANDATE_LIFE_MS`), so another agent's catch-up knows it was
+/// claimed, and a hand-off said in its turn after it ended carries it on.
+priv const ENDED_KEPT_MS: i64 = fragment.proto.limits.MANDATE_LIFE_MS
+
+@derive(std.Json, shape.Serde)
+priv struct Member {
+    priv principal: str,
+    priv owner: Option<str>,
+    priv added_at: i64,
+}
+
+/// An agent's asks here, as told to its agent fragment (`asks_told`).
+@derive(std.Json, shape.Serde)
+priv struct Told {
+    priv agent: str,
+    priv fragment: Option<str>,
+    priv version: i64,
+    priv gate: i64,
+    priv told: i64,
+    priv attempts: i64,
+}
+
+/// An asker's open asks of an agent, as told (`asks`): its newest, and
+/// until when the last of them holds.
+@derive(std.Json, shape.Serde)
+priv struct Open {
+    priv asker: str,
+    priv seq: i64,
+    priv until: i64,
+}
+
+/// One ask's proof: whether there is one, its time, and the ask it
+/// carries on (a hand-off's: `records.carried`).
+@derive(std.Json, shape.Serde)
+priv struct Proved {
+    priv proven: i64,
+    priv at: i64,
+    priv carried: Option<str>,
+}
+
+/// Whose ask a record hands an agent (`ask_of`): its asker, whether a
+/// mandate proves it, its time, and the ask it carries on (a hand-off's:
+/// its owner's own mandate the words were said on).
+pub struct Ask {
+    pub asker: str,
+    pub proven: bool,
+    pub at: i64,
+    pub carried: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Claimed {
+    priv asker: str,
+    priv turn: Option<str>,
+    priv until: Option<i64>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Said {
+    priv principal: str,
+    priv author: Option<str>,
+    priv asker: Option<str>,
+    priv at: i64,
+    priv body: str,
+}
+
+/// In the append's own step (channels.rs `append_asked`): `r` handed
+/// to each agent member whose socket follows its channel
+/// (`asks_handed`), and an agent's end of its turns. Answers the agents
+/// it handed someone else's ask, whose sockets hold what they are sent
+/// until it is told (live.rs).
+pub fn fragment.cell.fragment.FragmentCell.asks_noted(me: fragment.cell.fragment.FragmentCell, r: fragment.proto.ChannelRecord) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if r.channel == WORK && r.author == Option<fragment.proto.Author>.Some(fragment.proto.Author.Agent) {
+        me.ended_noted(r)?
+        return []
+    }
+    if r.channel != CHAT || !fragment.core.mandate.starts_turn(r.body) {
+        return []
+    }
+    let gated = Vec<str>.new()
+    for m in me.agent_members()? {
+        let agent = fragment.core.npub.display(m.principal)
+        if me.follows_live(agent, CHAT) && me.asks_handed(agent, [r.clone()], r.seq - 1)? {
+            gated.push(agent)
+        }
+    }
+    gated
+}
+
+/// `records` of `chat` handed to `agent` (a forward read from `from`,
+/// or one sent live): each past the newest it was handed, its words
+/// someone's ask of it (the module doc), opens that ask. Answers
+/// whether one is someone else's, which its agent waits for
+/// (`asks_settled`).
+pub fn fragment.cell.fragment.FragmentCell.asks_handed(me: fragment.cell.fragment.FragmentCell, agent: str, records: [fragment.proto.ChannelRecord], from: i64) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let agent = fragment.core.npub.display(agent)
+    if records.all({ r => r.channel != CHAT }) {
+        return false
+    }
+    let members = me.agent_members()?
+    let .Some(m) = members.find({ m => fragment.core.npub.display(m.principal) == agent }) else { return false }
+    let handed = match seq.first(me.typed<Handed>("SELECT handed FROM asks_told WHERE agent = ?", [agent.bound()])?) {
+        .Some(h) => h.handed,
+        // first handed now: what it read before is not handed by this
+        .None => {
+            me.exec(
+                "INSERT INTO asks_told (agent, handed, version, gate, told, attempts, next_at) VALUES (?, ?, 0, 0, 0, 0, 0)",
+                [agent.bound(), .Integer(std.num.max(from, 0))],
+            )?
+            std.num.max(from, 0)
+        }
+    }
+    let agents: Vec<str> = members.map({ m => fragment.core.npub.display(m.principal) })
+    let (newest, opened, others, now) = (handed, false, false, fragment.cell.js.now_ms())
+    for r in seq.keep(records, { r => r.channel == CHAT && r.seq > handed }) {
+        newest = std.num.max(newest, r.seq)
+        // words older than a mandate's life start nothing new (its claim of them opens them all the same)
+        let old = r.at.saturating_add(fragment.proto.limits.MANDATE_LIFE_MS) < now
+        if old || r.principal == agent || r.at < m.added_at || !fragment.core.mandate.starts_turn(r.body) {
+            continue
+        }
+        // to it, as its bridge hears whom words are to: words under an
+        // agent member's name (its own, or app code's it called) are
+        // an agent's, whoever wrote them (engine.rs `addressed`)
+        if !fragment.core.mandate.heard_by(r.body, agents.contains(r.principal), agents).contains(agent) {
+            continue
+        }
+        let .Some(asked) = fragment.core.mandate.asked_of(r.principal, r.author, r.asker, r.body) else { continue }
+        let ask = me.ask_of(asked, m, members, (r.seq, r.at))?
+        if ask.asker == agent {
+            continue
+        }
+        // one its words did not name (`to`) that another agent claimed
+        // already was not for it: its own claim opens it all the same
+        if !fragment.core.mandate.named(r.body).contains(agent) && !(me.rows("SELECT 1 AS x FROM asks WHERE channel = ? AND seq = ? AND agent != ? AND turn IS NOT NULL LIMIT 1", [CHAT.bound(), .Integer(r.seq), agent.bound()])?).is_empty() {
+            continue
+        }
+        me.open_ask(agent, r.seq, ask, .None)?
+        opened = true
+        others = !is_owner(m, ask.asker) || others
+    }
+    if newest > handed {
+        me.exec("UPDATE asks_told SET handed = MAX(handed, ?) WHERE agent = ?", [.Integer(newest), agent.bound()])?
+    }
+    if opened {
+        me.asks_changed(agent, others)?
+    }
+    others
+}
+
+/// An agent's `turn.end` here: that turn's ask and every one it never
+/// claimed close, each held its hold from its words.
+priv fn fragment.cell.fragment.FragmentCell.ended_noted(me: fragment.cell.fragment.FragmentCell, r: fragment.proto.ChannelRecord) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = ((try js.parse(r.body)).ok() ?? std.json.Value.Null)
+    let .Some(turn) = js.at(body, "turn").as_str().filter({ t => js.at(body, "kind") == js.text("turn.end") && fragment.proto.valid_op_id(t) }) else { return }
+    let now = fragment.cell.js.now_ms()
+    let closed = me.rows(
+        "UPDATE asks SET until = MIN(COALESCE(until, MAX(?, at + ?)), MAX(?, at + ?)) WHERE agent = ? AND (until IS NULL OR (turn IS NULL AND until > ?)) AND (turn IS NULL OR turn = ?) RETURNING seq",
+        [
+            .Integer(now),
+            .Integer(fragment.proto.limits.TURN_HOLD_MS),
+            .Integer(now),
+            .Integer(fragment.proto.limits.TURN_HOLD_MS),
+            r.principal.bound(),
+            .Integer(now),
+            turn.bound(),
+        ],
+    )?
+    if !closed.is_empty() {
+        me.asks_changed(r.principal, false)?
+    }
+}
+
+/// After a post's append (channels.rs `post`): an agent's claim of a
+/// record here (its `turn.start` on `work`), taken (a claim refused,
+/// another life's under that id, opens nothing), opens that record's
+/// ask again, whoever's the record says it is, naming the turn; its
+/// claim of someone else's is answered only once its agent fragment
+/// holds it.
+pub fn fragment.cell.fragment.FragmentCell.claim_noted(me: fragment.cell.fragment.FragmentCell, agent: str, channel: str, body: std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if channel != WORK || js.at(body, "kind") != js.text("turn.start") {
+        return
+    }
+    let .Some(turn) = js.at(body, "turn").as_str().filter({ t => fragment.proto.valid_op_id(t) }) else { return }
+    let cause = js.at(body, "cause")
+    let mine = (try me.name()).ok()
+    let .Some(the_seq) = js.at(cause, "seq").as_i64().filter({ s => s > 0 && js.at(cause, "channel") == js.text(CHAT) && js.at(cause, "fragment").as_str() == mine }) else { return }
+    let agent = fragment.core.npub.display(agent)
+    let members = me.agent_members()?
+    let .Some(m) = members.find({ m => fragment.core.npub.display(m.principal) == agent }) else { return }
+    // the record it claims, which may be trimmed since it was handed:
+    // its ask, kept, opens all the same
+    let said: Option<Said> = seq.first(me.typed<Said>("SELECT principal, author, asker, at, body FROM records WHERE channel = ? AND seq = ?", [CHAT.bound(), .Integer(the_seq)])?)
+    let named = if said is .Some(s) { fragment.core.mandate.named(s.body) } else { Vec<str>.new() }
+    let said_kept = said.is_some()
+    let rows: Vec<Claimed> = me.typed("SELECT asker, turn, until FROM asks WHERE agent = ? AND channel = ? AND seq = ?", [agent.bound(), CHAT.bound(), .Integer(the_seq)])?
+    let (asker, changed) = match seq.first(rows) {
+        .Some(c) if c.turn == Option<str>.Some(turn.clone()) && c.until.is_none() => (c.asker, false),
+        .Some(c) => {
+            me.exec(
+                "UPDATE asks SET turn = ?, until = NULL WHERE agent = ? AND channel = ? AND seq = ?",
+                [turn.bound(), agent.bound(), CHAT.bound(), .Integer(the_seq)],
+            )?
+            (c.asker, true)
+        }
+        .None => {
+            // gone with no ask kept, said before it joined, or no one's
+            // (app code's): nothing to open
+            let .Some(s) = said.clone().filter({ s => s.at >= m.added_at }) else { return }
+            let author = s.author.clone().and_then({ move x => fragment.proto.Author.parse(x) })
+            let .Some(asked) = fragment.core.mandate.asked_of(fragment.core.npub.display(s.principal), author, s.asker, s.body) else { return }
+            let ask = me.ask_of(asked, m, members, (the_seq, s.at))?
+            if ask.asker == agent {
+                return
+            }
+            me.open_ask(agent, the_seq, ask, .Some(turn))?
+            (ask.asker, true)
+        }
+    }
+    if changed {
+        me.asks_changed(agent, !is_owner(m, asker))?
+    }
+    // the other agents it was handed to, never claimed and not named in
+    // its `to`, let it go (words that mention anyone go to every agent:
+    // `heard_by`); one that claims it after opens it again
+    // whom its `to` named is read from the record: one trimmed since
+    // lets no one else's go (it is not known whom it named)
+    let now = fragment.cell.js.now_ms()
+    let open: Vec<Let> = if said_kept {
+        me.typed<Let>(
+            "SELECT agent FROM asks WHERE channel = ? AND seq = ? AND agent != ? AND turn IS NULL AND (until IS NULL OR until > ?)",
+            [CHAT.bound(), .Integer(the_seq), agent.bound(), .Integer(now)],
+        )?
+    } else {
+        Vec<Let>.new()
+    }
+    for other in open.filter({ o => !named.contains(o.agent) }) {
+        me.exec(
+            "UPDATE asks SET until = MIN(COALESCE(until, MAX(?, at + ?)), MAX(?, at + ?)) WHERE channel = ? AND seq = ? AND agent = ?",
+            [
+                .Integer(now),
+                .Integer(fragment.proto.limits.TURN_HOLD_MS),
+                .Integer(now),
+                .Integer(fragment.proto.limits.TURN_HOLD_MS),
+                CHAT.bound(),
+                .Integer(the_seq),
+                other.agent.bound(),
+            ],
+        )?
+        me.asks_changed(other.agent, false)?
+    }
+    me.asks_settled(agent)?
+}
+
+/// Whose ask `asked` (record `seq` of `chat`, said `at`) is to `to`
+/// here (`Ask`): someone's own words; an agent's to another of their
+/// owner's agents, said on their owner's own proven ask
+/// (`records.carried`, kept in the append's own step), that ask
+/// carried on: the same asker, place, record and day; else the posting
+/// agent's own, unproven, lending nothing; words no one's word proves
+/// (app code's, a door's that relays no one), the place's own, unproven
+/// (an identity every release takes as an asker). Only the owner's own ask is
+/// ever carried on: anyone else's, through another of its agents,
+/// would reach what that agent's cap, grants and lend reach (FIN-615 PR
+/// 16a).
+priv fn fragment.cell.fragment.FragmentCell.ask_of(me: fragment.cell.fragment.FragmentCell, asked: fragment.core.mandate.Asked, to: Member, members: [Member], said: (i64, i64)) -> Ask needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (at_seq, at) = said
+    match asked {
+        .By(asker) => Ask { proven: true, ..own_ask(asker, at) },
+        // no one's word proves it: in the place's own name, never proven
+        .NoOne => own_ask(fragment.core.npub.display(me.must(fragment.cell.fragment.MetaKey.Npub)?), at),
+        .Agent(agent) => {
+            if !members.any({ m => fragment.core.npub.display(m.principal) == agent && m.owner.is_some() && m.owner == to.owner }) {
+                return own_ask(agent, at)
+            }
+            let rows: Vec<AskOfRow> = me.typed("SELECT carried FROM records WHERE channel = ? AND seq = ?", [CHAT.bound(), .Integer(at_seq)])?
+            let carried = seq.first(rows).and_then({ move r => r.carried })
+            let now = fragment.cell.js.now_ms()
+            let m = carried.clone().and_then({ move text => fragment.core.mandate.kept(text) }).filter({ m => fragment.core.npub.display(m.agent) == agent && is_owner(to, fragment.core.npub.display(m.asker)) && m.until >= now })
+            match m {
+                .Some(m) => Ask { asker: fragment.core.npub.display(m.asker), proven: true, at: m.until - fragment.proto.limits.MANDATE_LIFE_MS, carried },
+                .None => own_ask(agent, at),
+            }
+        }
+    }
+}
+
+/// An ask in its asker's own name, said `at`, that nothing proves.
+priv fn own_ask(asker: str, at: i64) -> Ask {
+    Ask { asker: "$asker", proven: false, at, carried: .None }
+}
+
+/// `agent`'s ask of record `seq` of `chat`, opened (`claimed`: by that
+/// turn), as `ask_of` says whose it is. One not claimed yet holds until
+/// `limits::ASK_UNCLAIMED_MS` from now (FIN-825: whatever its bridge
+/// did with the words), and its claim, later, opens it again.
+priv fn fragment.cell.fragment.FragmentCell.open_ask(me: fragment.cell.fragment.FragmentCell, agent: str, seq: i64, ask: Ask, claimed: Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let until = match claimed {
+        .Some(_) => worker.SqlStorageValue.Null,
+        .None => worker.SqlStorageValue.Integer(fragment.cell.js.now_ms() + me.ask_unclaimed_ms()?),
+    }
+    me.exec(
+        "INSERT INTO asks (agent, channel, seq, asker, proven, at, turn, carried, until) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        [
+            agent.bound(),
+            CHAT.bound(),
+            .Integer(seq),
+            ask.asker.bound(),
+            .Integer((if ask.proven { 1 } else { 0 })),
+            .Integer(ask.at),
+            claimed.bound(),
+            ask.carried.bound(),
+            until,
+        ],
+    )?
+}
+
+/// How long an ask its agent hasn't claimed holds it: on test fleets,
+/// what the `unclaimed` lever set (ops.rs `test_fragment`).
+priv fn fragment.cell.fragment.FragmentCell.ask_unclaimed_ms(me: fragment.cell.fragment.FragmentCell) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !me.cfg.test_hooks {
+        return fragment.proto.limits.ASK_UNCLAIMED_MS
+    }
+    (me.meta(fragment.cell.fragment.MetaKey.TestUnclaimedMs)?.and_then({ move v => nums.read_i64(v) }) ?? fragment.proto.limits.ASK_UNCLAIMED_MS)
+}
+
+/// The agent members, in the order they joined (the first is the
+/// chat's lead), as their bridges read them.
+priv fn fragment.cell.fragment.FragmentCell.agent_members(me: fragment.cell.fragment.FragmentCell) -> Vec<Member> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.typed("SELECT principal, owner, added_at FROM members WHERE kind = 'agent' OR owner IS NOT NULL ORDER BY added_at, principal", [])?
+}
+
+/// A new version of `agent`'s asks here, due now: `gate`, one that
+/// opened someone else's, which its agent waits for.
+priv fn fragment.cell.fragment.FragmentCell.asks_changed(me: fragment.cell.fragment.FragmentCell, agent: str, gate: bool) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let gate = (if gate { 1 } else { 0 })
+    me.exec(
+        "INSERT INTO asks_told (agent, handed, version, gate, told, attempts, next_at) VALUES (?, 0, ?, ? * ?, 0, 0, ?)
+         ON CONFLICT (agent) DO UPDATE SET version = MAX(version + 1, excluded.next_at), gate = CASE WHEN ? = 1 THEN MAX(version + 1, excluded.next_at) ELSE gate END, attempts = 0, next_at = excluded.next_at",
+        [agent.bound(), .Integer(now), .Integer(gate), .Integer(now), .Integer(now), .Integer(gate)],
+    )?
+}
+
+priv fn fragment.cell.fragment.FragmentCell.told_of(me: fragment.cell.fragment.FragmentCell, agent: str) -> Option<Told> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    seq.first(me.typed<Told>("SELECT agent, fragment, version, gate, told, attempts FROM asks_told WHERE agent = ?", [agent.bound()])?)
+}
+
+/// The agents whose someone else's ask is not told yet (live.rs: their
+/// sockets are sent nothing meanwhile).
+pub fn fragment.cell.fragment.FragmentCell.asks_waiting(me: fragment.cell.fragment.FragmentCell) -> sorted.Set<str> needs { worker.Host } {
+    let rows = (try me.typed<AsksWaitingRow>("SELECT agent FROM asks_told WHERE told < gate", [])).ok() ?? Vec<AsksWaitingRow>.new()
+    sorted.Set.of(rows.map({ r => r.agent.clone() }))
+}
+
+/// Before `agent` reads records here (a page, a subscribe): someone
+/// else's ask it was handed is told first, or the read waits (502), so
+/// no one's ask reaches it before its turn is open.
+pub fn fragment.cell.fragment.FragmentCell.asks_settled(me: fragment.cell.fragment.FragmentCell, agent: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let agent = fragment.core.npub.display(agent)
+    let .Some(t) = me.told_of(agent)?.filter({ t => t.told < t.gate }) else { return }
+    me.tell(t)
+    if (me.told_of(agent)? is .Some(t) && t.told < t.gate) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "this agent's turn here isn't open yet: ask again in a moment")
+    }
+}
+
+/// The asks due now told, after an append (channels.rs `published`)
+/// and from the alarm (`flush_asks`).
+pub fn fragment.cell.fragment.FragmentCell.tell_asks(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    let .Ok(due) = (try me.typed<Told>(
+        "SELECT agent, fragment, version, gate, told, attempts FROM asks_told WHERE told < version AND next_at <= ? ORDER BY next_at LIMIT ?",
+        [.Integer(fragment.cell.js.now_ms()), .Integer(ASKS_FLUSH_MAX)],
+    )) else {
+        return
+    }
+    for t in due {
+        me.tell(t)
+    }
+}
+
+/// The alarm's turn: the asks due told, and the alarm armed for those
+/// still to tell.
+pub fn fragment.cell.fragment.FragmentCell.flush_asks(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    me.tell_asks()
+}
+
+/// When an agent's asks here are next due to be told (the alarm).
+pub fn fragment.cell.fragment.FragmentCell.asks_due_at(me: fragment.cell.fragment.FragmentCell) -> Option<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    seq.first(me.rows("SELECT MIN(next_at) AS at FROM asks_told WHERE told < version", [])?).and_then({ move r => js.at(r, "at").as_i64() })
+}
+
+/// An agent left: its asks here close now, told as any change is.
+pub fn fragment.cell.fragment.FragmentCell.asks_let_go(me: fragment.cell.fragment.FragmentCell, agent: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let agent = fragment.core.npub.display(agent)
+    let now = fragment.cell.js.now_ms()
+    let closed = me.rows("UPDATE asks SET until = ? WHERE agent = ? AND (until IS NULL OR until > ?) RETURNING seq", [.Integer(now), agent.bound(), .Integer(now)])?
+    if !closed.is_empty() {
+        me.asks_changed(agent, false)?
+    }
+}
+
+/// `t`'s agent fragment told all its open asks here, as one version:
+/// taken, it is told; its agent gone, its asks here go with it; else
+/// due again, doubling, and never dropped (fail closed). Its sockets
+/// then send what they held, or close (live.rs `asks_released`).
+priv fn fragment.cell.fragment.FragmentCell.tell(me: fragment.cell.fragment.FragmentCell, t: Told) needs { worker.Host } {
+    let agent = t.agent.clone()
+    let told = (try me.told_to(t))
+    let taken = match told {
+        .Ok(_) => true,
+        .Err(e) => e.code == fragment.proto.ErrorCode.NotFound,
+    }
+    match told {
+        .Ok(version) => {
+            let _ = try me.exec("UPDATE asks_told SET told = MAX(told, ?), attempts = 0 WHERE agent = ?", [.Integer(version), agent.bound()])
+            // an ended turn's ask is kept `ENDED_KEPT_MS`; one never
+            // claimed, though it let go, until `TURN_HELD_MS`, so its
+            // claim, however late, opens it again with its words trimmed
+            let _ = try me.exec(
+                "DELETE FROM asks WHERE agent = ? AND ((turn IS NOT NULL AND until IS NOT NULL AND at < ?) OR at < ?)",
+                [agent.bound(), .Integer(fragment.cell.js.now_ms() - ENDED_KEPT_MS), .Integer(fragment.cell.js.now_ms() - fragment.proto.limits.TURN_HELD_MS)],
+            )
+        }
+        .Err(e) if e.code == fragment.proto.ErrorCode.NotFound => {
+            let _ = try me.exec("DELETE FROM asks WHERE agent = ?", [agent.bound()])
+            let _ = try me.exec("DELETE FROM asks_told WHERE agent = ?", [agent.bound()])
+        }
+        .Err(e) => {
+            let attempts = base.flat((try me.told_of(agent)).ok()).map_or(0, { move t => t.attempts }) + 1
+            let next_at = fragment.cell.js.now_ms() + fragment.core.backoff.outbox_retry_ms(attempts)
+            let _ = try me.exec("UPDATE asks_told SET attempts = ?, next_at = ? WHERE agent = ?", [.Integer(attempts), .Integer(next_at), agent.bound()])
+            me.event("asks.untold", "$agent's turns here were not told: ${e.message()}", js.obj([("code", shape.of(e.code)), ("attempts", shape.of(attempts))]))
+            let _ = try me.schedule()
+        }
+    }
+    me.asks_released(agent, taken)
+}
+
+/// The call that tells `t`'s agent fragment its open asks here: one
+/// turn an asker (its newest ask's), with the place's mandate for it
+/// when its words prove it, held while any of its asks is; in a chat of
+/// its owner's, each its owner's (`mandate::told_as`). Answers the
+/// version told.
+priv fn fragment.cell.fragment.FragmentCell.told_to(me: fragment.cell.fragment.FragmentCell, t: Told) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let frag = match t.fragment {
+        .Some(f) => f.clone(),
+        .None => {
+            let ids: Vec<str> = [t.agent.clone()]
+            let profiles = (fragment.cell.ask_registry<fragment.cell.registry.calls.ProfilesAnswer, fragment.cell.registry.calls.Profiles>(me.env, fragment.cell.registry.calls.Profiles { ids, emails_of: [] }) catch { e => fail fragment.cell.error.CellError.new(e.code, e.message()) }).profiles
+            // made from no agent fragment, or that fragment gone: it runs nowhere
+            let f = (profiles.get(t.agent).and_then({ move p => p.fragment }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "this agent has no agent fragment"))
+            me.exec("UPDATE asks_told SET fragment = ? WHERE agent = ?", [f.bound(), t.agent.bound()])?
+            f
+        }
+    }
+    let (place, place_key, now) = (me.name()?, me.must(fragment.cell.fragment.MetaKey.Npub)?, fragment.cell.js.now_ms())
+    // the version and its asks read in one step, after the awaits above
+    let version = (if me.told_of(t.agent)? is .Some(now_told) { now_told.version } else { t.version })
+    // a room its owner shared it into (FIN-896): one of their chats,
+    // their door's too; there anyone's ask is told as its owner's
+    let owner = me.agent_members()?.find({ m => fragment.core.npub.display(m.principal) == t.agent }).and_then({ move m => m.owner }).map({ move o => fragment.core.npub.display(o) })
+    let room = me.kind()? == fragment.proto.FragmentKind.Chat && owner == Option<str>.Some(fragment.core.npub.display(me.must(fragment.cell.fragment.MetaKey.Owner)?))
+    let owner = (owner ?? std.Default.default())
+    // one an asker, every asker (past the most an agent fragment holds,
+    // one more, which it holds as no one's), its owner's first, never
+    // the one cut
+    let open: Vec<Open> = me.typed(
+        "SELECT asker, MAX(seq) AS seq, MAX(COALESCE(until, at + ?)) AS until FROM asks WHERE agent = ? AND channel = ? AND (until IS NULL OR until > ?) AND at >= ? GROUP BY asker ORDER BY asker = ? DESC, seq DESC LIMIT ?",
+        [
+            .Integer(fragment.proto.limits.TURN_HELD_MS),
+            t.agent.bound(),
+            CHAT.bound(),
+            .Integer(now),
+            .Integer(now - fragment.proto.limits.TURN_HELD_MS),
+            owner.bound(),
+            .Integer(fragment.proto.limits.TURNS_HELD_MAX + 1),
+        ],
+    )?
+    let proved = Vec<Proved>.new()
+    for o in open {
+        let p =
+            me.typed<Proved>("SELECT proven, at, carried FROM asks WHERE agent = ? AND channel = ? AND seq = ?", [t.agent.bound(), CHAT.bound(), .Integer(o.seq)])?
+        proved.push((seq.first(p) ?? fail fragment.cell.error.CellError.host("an ask read twice in one step is there both times")))
+    }
+    let keys = if proved.any({ p => p.proven == 1 }) { fragment.cell.keys.mandate_keys(me.env)? } else { Vec<fragment.core.mandate.MandateKey>.new() }
+    let turns = Vec<fragment.cell.fragment.calls.PlaceTurn>.new()
+    for (o, p) in seq.zip(open, proved) {
+        let (asker, keeps) = fragment.core.mandate.told_as(o.asker, owner, room)
+        // a carried ask names its own words' place, record and day (`Mandate::carried`)
+        let made = match p.carried {
+            .Some(text) => fragment.core.mandate.kept(text).and_then({ move m => m.carried(t.agent) }),
+            .None => fragment.core.mandate.Mandate.of_record(o.asker, t.agent, place_key, CHAT, o.seq, p.at),
+        }
+        let mandate = if p.proven == 1 && keeps { made.map({ move m => m.text(keys[0]) }) } else { Option<str>.None }
+        turns.push(fragment.cell.fragment.calls.PlaceTurn { turn: fragment.core.mandate.turn_id(frag, place, CHAT, o.seq), asker: "$asker", mandate, until: o.until })
+    }
+    // in a room, however many people asked, their asks are one: its
+    // owner's (its owner's own proven ask beside it, with their
+    // mandate), held while the last of them is, so they never crowd
+    // what its agent fragment holds (`turns_in`, `TURNS_HELD_MAX`)
+    let turns = if room { one_ask(turns) } else { turns }
+    fragment.cell.fragment.call<fragment.cell.error.Nothing, fragment.cell.fragment.calls.TurnsIn>(me.env, frag, fragment.cell.fragment.calls.TurnsIn { agent: t.agent.clone(), place, version, turns })?
+    version
+}
+
+/// A room's turns told as one (`told_to`): those with a mandate, and the
+/// first with none, open while the last of the ones with none is.
+priv fn one_ask(turns: [fragment.cell.fragment.calls.PlaceTurn]) -> Vec<fragment.cell.fragment.calls.PlaceTurn> {
+    let until = seq.most(seq.filter_map(turns, { p => (if p.mandate.is_none() { Option<i64>.Some(p.until) } else { Option<i64>.None }) }))
+    let first = true
+    let told = Vec<fragment.cell.fragment.calls.PlaceTurn>.new()
+    for p in turns {
+        if p.mandate.is_some() {
+            told.push(p.clone())
+        } else if first {
+            first = false
+            told.push(fragment.cell.fragment.calls.PlaceTurn { turn: p.turn.clone(), asker: p.asker.clone(), mandate: .None, until: (until ?? p.until) })
+        }
+    }
+    told
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Handed {
+    priv handed: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Let {
+    priv agent: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct AskOfRow {
+    priv carried: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct AsksWaitingRow {
+    priv agent: str,
+}
+
+/// Whether `asker` is `m`'s owner: its asks narrow nothing.
+priv fn is_owner(m: Member, asker: str) -> bool {
+    (m.owner is .Some(o) && fragment.core.permit.owner_is(asker, o))
+}

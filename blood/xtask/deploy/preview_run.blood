@@ -1,0 +1,458 @@
+/// A checkout's branch preview, from its command line: opened or resumed
+/// under its locks, brought up to the checkout's edits, retired.
+namespace fragment.xtask.deploy.preview
+
+pub struct Environment {
+    pub dir: str,
+    pub state: State,
+    pub deployment: fragment.xtask.deploy.Deployment,
+    // The deployer and runner inherit this lock on stdin. An interrupted
+    // parent must not let a new invocation sweep a child still seeding.
+    // (The descriptor alone: `with_environment` holds the file.)
+    pub guard: i32,
+}
+
+pub fn Environment.save(me: Environment) needs { task.All } fails { base.Oops } {
+    write(paths.join(me.dir, "state.json"), js.bytes_of(me.state))?
+}
+
+pub fn Environment.host(me: Environment) -> str fails { base.Oops } {
+    fragment.xtask.deploy.names(me.deployment, .Some(me.state.branch.clone()))?.platform_host
+}
+
+pub fn Environment.verify(me: Environment) needs { task.All } fails { base.Oops } {
+    if probe_releases("https://${me.host()?}", me.state.verified_classes()?, .None)?.0 != me.state.release { fail base.oops("the deployment changed. Refusing to reuse another release") }
+}
+
+// A checkout without computers (e.g. a native calendar) never touches
+// Docker. Skills installed in the profile are outside the image inputs.
+pub fn Environment.deploy_config(me: Environment) -> (str, Option<str>) needs { task.All } fails { base.Oops } {
+    let start = me.state.hermes_base ?? return (me.state.config.clone(), .None)
+    let inputs = (fragment.xtask.image.by_name("hermes") ?? fail base.oops("missing Hermes image definition")).inputs
+    let key = changed(me.state.root, start, inputs)? ?? return (me.state.config.clone(), .None)
+    let account = me.deployment.account_id.clone()
+    let cache = paths.join(me.dir, "images")
+    private(cache)?
+    let file = paths.join(cache, key)
+    let pin = if files.exists(file) { sh.read_text(file)? } else { me.push_image(start, inputs, key, cache, file)? }
+    if !fragment.xtask.deploy.pinned_ok(pin, account) { fail base.oops("invalid cached Hermes image") }
+    let config = fragment.xtask.deploy.read_json(me.state.config)?
+    js.set(mut config, ["computers", "images", "hermes"], js.obj([("image", js.text(pin))]))
+    let path = paths.join(me.dir, "image.json")
+    write(path, js.bytes_of(config))?
+    (path, .Some(pin))
+}
+
+/// The checkout's own Hermes image, built and pushed; its pin is kept at
+/// `file`.
+priv fn Environment.push_image(me: Environment, start: str, inputs: [str], key: str, cache: str, file: str) -> str needs { task.All } fails { base.Oops } {
+    let account = me.deployment.account_id.clone()
+    let summary = paths.join(cache, "${fragment.devstack.random_hex(8)}.summary")
+    // Keep all BuildKit and disk diagnostics off the manifest stream.
+    let status = sh.status(proc.Command.new(sh.current_exe()?)
+        .current_dir(me.state.root)
+        .env("CARGO_MANIFEST_DIR", paths.join(me.state.root, "xtask"))
+        .env("CLOUDFLARE_ACCOUNT_ID", account)
+        .args(["image", "push", "hermes", "--repository", "fragment-scenario-hermes", "--tag", key.clone(), "--summary", summary.clone()])
+        .stdin(.To { fd: me.guard })
+        .stdout(.To { fd: 2 }))?
+    if !status.success() { fail base.oops("Hermes image push failed") }
+    let report = sh.read_text(summary)?
+    sh.remove_file(summary)?
+    let reference = image_reference(report, account)?
+    if changed(me.state.root, start, inputs)? != .Some(key.clone()) { fail base.oops("Hermes inputs changed during the build") }
+    write(file, std.bytes.of_str(reference))?
+    reference
+}
+
+pub fn Environment.sync(mut me: Environment, profile: fragment.xtask.build.Profile) needs { task.All } fails { base.Oops } {
+    if me.state.attached { fail base.oops("an attached deployment is read-only. Sync a managed deployment instead") }
+    me.sync_at(profile, "https://${me.host()?}")?
+}
+
+pub fn Environment.sync_at(mut me: Environment, profile: fragment.xtask.build.Profile, origin: str) needs { task.All } fails { base.Oops } {
+    let root = me.state.root.clone()
+    // Resolve provider rows in the target tree before any cloud change.
+    let _ = settings(root, me.state.config, me.state.branch)?
+    let protocol = Protocol.at(root)?
+    let request = protocol.request(profile, source(root)?)
+    let target = target_classes(root)?
+    let names = fragment.xtask.deploy.names(me.deployment, .Some(me.state.branch.clone()))?
+    if me.state.check_live(origin, request, target)? {
+        if !(os.env("CLOUDFLARE_API_TOKEN") ?? "").is_empty() {
+            let api = fragment.xtask.cloudflare.Api.from_env(me.deployment.account_id)?
+            fragment.xtask.deploy.preview.resources.verify_cleaner(api, names, protocol.cleaner(me.state.release))?
+        }
+        return
+    }
+    let api = fragment.xtask.cloudflare.Api.from_env(me.deployment.account_id)?
+    let initial = me.state.release.is_empty()
+    let retry = me.state.deploying.is_some()
+    let containers = me.deployment.computers.is_some() || me.deployment.doors.is_some()
+    let before = fragment.xtask.deploy.preview.resources.inventory(api, names, containers)?
+    fragment.xtask.deploy.preview.resources.reconcile(me.state.owned ?? fail base.oops("missing resource record"), before, initial, retry)?
+    me.state.owned = .Some(before)
+    me.save()?
+    let (config, pin) = me.deploy_config()?
+    let expected = protocol.expected(request, root)?
+    me.state.begin(expected, target)
+    me.save()?
+    // Compile even when called via the shortcut: an already running
+    // xtask can have yesterday's shell assets compiled into it.
+    fragment.xtask.run(fragment.devstack.outside_cargo("cargo").current_dir(root).env_remove("CLOUDFLARE_API_TOKEN").args(["build", "--quiet", "--locked", "--target-dir", "target", "-p", "xtask"]))?
+    let cmd = proc.Command.new(paths.join(root, "target/debug/xtask")).current_dir(root).env_remove("CARGO_MANIFEST_DIR").stdin(.To { fd: me.guard })
+    if (try request.check(root)) is .Err(_) { fail base.oops("source changed while building xtask") }
+    if source(root)? != request.source { fail base.oops("source changed while building xtask") }
+    // Both profiles go through the normal checks, rollout and rollback.
+    // Keep stdout machine-readable even on the first (cold) invocation.
+    let no_build = request.profile == fragment.xtask.build.Profile.Release && !request.source.starts_with("sha256:")
+        && (try fragment.devstack.built.release_from(paths.join(root, "cell/build"), request.source)) is .Ok(_)
+    let (status, deployed_id) = protocol.publish(cmd, request, config, me.state.branch, no_build)?
+    let legacy_dirty = protocol == Protocol.Legacy && request.source.starts_with("sha256:")
+    let outcome = try me.state.record_publish_outcome(expected, legacy_dirty, status.success(), deployed_id, now_secs())
+    me.save()?
+    let expected = outcome?
+    let inventory = fragment.xtask.deploy.preview.resources.inventory(api, names, containers)?
+    fragment.xtask.deploy.preview.resources.reconcile(me.state.owned ?? fail base.oops("missing inventory"), inventory, initial, true)?
+    me.state.owned = .Some(inventory)
+    me.save()?
+    if !status.success() { fail base.oops("branch deployment failed") }
+    let (release, _) = probe_releases(origin, me.state.deploying_classes, .None)?
+    if !(source(root)? == request.source && matches_release(expected, release)) { fail base.oops("source or release changed during deployment") }
+    fragment.xtask.deploy.preview.resources.verify_cleaner(api, names, protocol.cleaner(release))?
+    me.deployment = settings(root, config, me.state.branch)?
+    me.state.hermes_pin = pin
+    me.state.complete(request, release)
+    me.save()?
+}
+
+pub fn config_hash(config: str) -> str needs { task.All } fails { base.Oops } {
+    fragment.core.blob.sha256_hex(sh.read(config)?)
+}
+
+pub fn settings(root: str, config: str, branch: str) -> fragment.xtask.deploy.Deployment needs { task.All } fails { base.Oops } {
+    branch_settings(fragment.xtask.deploy.load_at(config, root)?, branch)?
+}
+
+pub fn branch_settings(d: fragment.xtask.deploy.Deployment, branch: str) -> fragment.xtask.deploy.Deployment fails { base.Oops } {
+    let _ = fragment.xtask.deploy.names(d, .Some(branch.clone()))?
+    fragment.xtask.deploy.pinned_only(d)?
+    if d.stripe.is_some() || d.migrations.is_some() || d.dns_token_file.is_some() { fail base.oops("use a dedicated dev config without Stripe, migration or DNS credentials") }
+    let zone = d.zone ?? fail base.oops("a branch config needs a zone")
+    let plain = zone.split(".").all({ label => !label.is_empty() && std.bytes.of_str(label).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' }) })
+    if !(zone.contains(".") && plain) { fail base.oops("invalid preview zone") }
+    d.clone()
+}
+
+pub fn start(root: str, dir: str, args: Options, guard: i32) -> Environment needs { task.All } fails { base.Oops } {
+    let config = sh.canonicalize(args.config ?? fail base.oops("first use needs --config <dev.jsonc>"))?
+    let branch = args.attach.clone() ?? "sc-${fragment.devstack.random_hex(6)}"
+    let deployment = settings(root, config, branch)?
+    let (release, origin) = ("", "")
+    if args.release is .Some(wanted) {
+        if !(wanted.len() >= 12 && std.bytes.of_str(wanted).all({ b => std.text.is_ascii_hexdigit(b) })) { fail base.oops("attach needs the deployed clean commit") }
+        let commit = base.trim(base.utf8(git(root, ["rev-parse", "--verify", "$wanted^{commit}"])?)?)
+        release = fragment.xtask.deploy.short_commit(root, commit)?
+        let _ = fragment.xtask.deploy.read_test_secret(deployment.test_secret_file ?? fail base.oops("attach requires test_secret_file"))?
+        origin = commit.clone()
+    } else {
+        let api = fragment.xtask.cloudflare.Api.from_env(deployment.account_id)?
+        let names = fragment.xtask.deploy.names(deployment, .Some(branch.clone()))?
+        if !fragment.xtask.deploy.preview.resources.inventory(api, names, false)?.is_empty() { fail base.oops("branch name already in use") }
+        let value = fragment.xtask.deploy.read_json(config)?
+        let secret = paths.join(dir, "test.secret")
+        write(secret, std.bytes.of_str(fragment.devstack.random_hex(32)))?
+        js.put(mut value, "test_secret_file", js.text(secret))
+        let copy = paths.join(dir, "dev.json")
+        write(copy, js.bytes_of(value))?
+        deployment = settings(root, copy, branch)?
+        config = copy
+    }
+    // The dev pin is the baseline. Include committed branch edits and
+    // uncommitted changes since the branch forked, even on first use.
+    let hermes_base: Option<str> = .None
+    if args.attach.is_none() && deployment.computers is .Some(c) && c.images.contains("hermes") {
+        let since = git(root, ["merge-base", "HEAD", "origin/master"]) catch { _ => git(root, ["rev-parse", "HEAD"])? }
+        hermes_base = .Some(base.trim(base.utf8(since)?).clone())
+    }
+    let state = State {
+        hermes_base,
+        hermes_pin: .None,
+        root: root.clone(),
+        branch,
+        config_hash: config_hash(config)?,
+        config,
+        attached: args.attach.is_some(),
+        retiring: false,
+        owned: if args.attach.is_none() { .Some(sorted.Map.new<str, str>()) } else { .None },
+        source: origin,
+        profile: .None,
+        release,
+        classes: sorted.Set.new<str>(),
+        observed: sorted.Map.new<str, sorted.Set<str>>(),
+        deploying_classes: sorted.Set.new<str>(),
+        deploying: .None,
+        active: .None,
+        pending: [],
+    }
+    Environment { dir: dir.clone(), state, deployment, guard }
+}
+
+pub fn resume(root: str, dir: str, args: Options, bytes: [u8], guard: i32) -> Environment needs { task.All } fails { base.Oops } {
+    let state = sh.json_bytes<State>(bytes)?
+    state.validate(root)?
+    if config_hash(state.config)? != state.config_hash { fail base.oops("the saved dev config changed") }
+    if args.config is .Some(config) {
+        if state.attached {
+            if sh.canonicalize(config)? != state.config { fail base.oops("different deployment config") }
+        } else {
+            let requested = fragment.xtask.deploy.read_json(config)?
+            let saved = fragment.xtask.deploy.read_json(state.config)?
+            js.put(mut requested, "test_secret_file", js.at(saved, "test_secret_file"))
+            if !js.same(requested, saved) { fail base.oops("different deployment config") }
+        }
+    }
+    if args.attach is .Some(branch) {
+        let named = args.release is .Some(id) && (id == state.release || id == state.source)
+        if !(state.attached && branch == state.branch && named) { fail base.oops("another deployment is attached") }
+    }
+    // The byte-checked config owns the deployment identity. A provider row
+    // in the worktree may be mid-edit while we open or retire this release.
+    let said = fragment.xtask.deploy.read_json(state.config)?
+    let read = js.read<fragment.xtask.deploy.Deployment>(said) catch { e => fail base.oops(js.says(e)) }
+    let deployment = branch_settings(read, state.branch)?
+    if state.hermes_pin is .Some(pin) {
+        if state.attached || !fragment.xtask.deploy.pinned_ok(pin, deployment.account_id) { fail base.oops("invalid scenario pin") }
+        let computers = deployment.computers.clone() ?? fail base.oops("missing computer config")
+        let _ = computers.images.insert("hermes", fragment.xtask.deploy.Image.Pinned(fragment.xtask.deploy.Pinned { image: pin.clone() }))
+        deployment.computers = .Some(computers)
+    }
+    Environment { dir: dir.clone(), state, deployment, guard }
+}
+
+pub fn retire(mut env: Environment, branch: str, dry: bool) -> std.json.Value needs { task.All } fails { base.Oops } {
+    env.state.can_retire(branch, dry)?
+    let api = fragment.xtask.cloudflare.Api.from_env(env.deployment.account_id)?
+    let names = fragment.xtask.deploy.names(env.deployment, .Some(branch.clone()))?
+    if !dry {
+        env.state.retiring = true
+        env.save()?
+    }
+    let containers = env.deployment.computers.is_some() || env.deployment.doors.is_some()
+    let count = fragment.xtask.deploy.preview.resources.teardown(api, names, env.state.owned ?? fail base.oops("missing resource record"), dry, containers)?
+    retired(branch, count, dry)
+}
+
+priv fn retired(branch: str, count: u64, dry: bool) -> std.json.Value {
+    js.obj([("branch", js.text(branch)), ("resources", js.of(count)), ("destroyed", js.yes(!dry)), ("verified", js.yes(true))])
+}
+
+pub fn retire_pr(root: str, config: str, branch: str, dry: bool) -> std.json.Value needs { task.All } fails { base.Oops } {
+    if !pr_branch(branch) { fail base.oops("stateless preview down requires a pr-<number> branch name") }
+    let deployment = settings(root, config, branch)?
+    let api = fragment.xtask.cloudflare.Api.from_env(deployment.account_id)?
+    let names = fragment.xtask.deploy.names(deployment, .Some(branch.clone()))?
+    let containers = deployment.computers.is_some() || deployment.doors.is_some()
+    let owned = fragment.xtask.deploy.preview.resources.inventory(api, names, containers)?
+    if owned.is_empty() {
+        return retired(branch, 0, dry)
+    }
+    retired(branch, fragment.xtask.deploy.preview.resources.teardown(api, names, owned, dry, containers)?, dry)
+}
+
+pub fn checkout(args: Options) -> str needs { task.All } fails { base.Oops } {
+    let here = sh.canonicalize(fragment.devstack.repo_root())?
+    let root = sh.canonicalize(args.checkout ?? here)?
+    if root != here {
+        let common = ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+        if !(git(root, common)? == git(here, common)? && files.is_file(paths.join(root, "xtask/Cargo.toml")) && sh.text(git(root, ["rev-parse", "--show-prefix"])?) == "\n") { fail base.oops("expected another worktree of this Fragment repository") }
+    }
+    root
+}
+
+// Both commands use one lock, deployment record, and ownership check per worktree.
+pub fn with_environment(args: Options, create: bool, check_source: |str| -> Result<(), base.Oops>, execute: |mut Environment| -> Result<std.json.Value, base.Oops>) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let root = checkout(args)?
+    let kept = paths.join(os.env("HOME") ?? fail base.oops("missing HOME"), ".local/state/fragment/scenarios")
+    private(kept)?
+    let key = fragment.core.blob.sha256_hex(std.bytes.of_str(root))
+    let dir = paths.join(kept, key)
+    private(dir)?
+    let worktree = lock(paths.join(dir, "lock"))?
+    let guard = worktree.raw_fd()
+    let result = try with_worktree(args, create, check_source, execute, root, kept, key, guard)
+    worktree.close()
+    result?
+}
+
+priv fn with_worktree(args: Options, create: bool, check_source: |str| -> Result<(), base.Oops>, execute: |mut Environment| -> Result<std.json.Value, base.Oops>, root: str, kept: str, key: str, guard: i32) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let dir = paths.join(kept, key)
+    let file = paths.join(dir, "state.json")
+    let existing = files.exists(file)
+    let env = if existing {
+        let env = resume(root, dir, args, sh.read(file)?, guard)?
+        if create && !env.state.attached {
+            check_source(root)?
+        }
+        env
+    } else {
+        if !create { fail base.oops("no branch preview in this checkout. Use cargo xtask preview up --config <dev.jsonc>") }
+        if args.attach.is_none() {
+            check_source(root)?
+        }
+        start(root, dir, args, guard)?
+    }
+    let host = env.host()?
+    let branch = lock(paths.join(kept, "$host.lock"))?
+    let result = try with_claim(args, execute, mut env, existing, paths.join(kept, "$host.owner"), host, key)
+    branch.close()
+    result?
+}
+
+priv fn with_claim(args: Options, execute: |mut Environment| -> Result<std.json.Value, base.Oops>, mut env: Environment, existing: bool, claim: str, host: str, key: str) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let file = paths.join(env.dir, "state.json")
+    if files.exists(claim) {
+        if sh.read_text(claim)? != key { fail base.oops("another checkout owns $host") }
+    }
+    if !existing {
+        env.save()?
+    }
+    if !files.exists(claim) {
+        write(claim, std.bytes.of_str(key))?
+    }
+    let result = match args.branch {
+        .Some(branch) => try retire(mut env, branch, args.dry),
+        .None => execute(mut env),
+    }
+    if args.branch.is_some() && !args.dry && result is .Ok(_) {
+        sh.remove_file(claim)?
+        sh.remove_file(file)?
+        for private_file in ["dev.json", "test.secret", "image.json"] {
+            let path = paths.join(env.dir, private_file)
+            if files.exists(path) {
+                sh.remove_file(path)?
+            }
+        }
+    } else if env.state.attached && env.state.active.is_none() && env.state.pending.is_empty() {
+        sh.remove_file(claim)?
+        sh.remove_file(file)?
+    }
+    result?
+}
+
+priv const USAGE: str = "cargo xtask preview
+  plan --config <dev.jsonc>       inspect configured integrations offline
+  up [--config <dev.jsonc>] [--release]  deploy this worktree or reuse its preview
+  status                         show saved state and local changes offline
+  sync [--release]               publish edits to the managed branch
+  open                           open the verified site with CHROME_BIN
+  down [--config <dev.jsonc>] --branch <name> [--dry-run]   delete owned Cloudflare resources (irreversible)
+up and sync build incremental dev Wasm by default. Use --release for optimized
+Wasm and release size budgets. Older checkouts always use release builds.
+Use --checkout <path> to target another trusted Fragment worktree. The first
+up needs a dedicated dev config. It runs that checkout's deployer with the
+dev account token. Attached previews are read-only. No scenario is required."
+
+pub fn parse(args: [str]) -> (str, Options) fails { base.Oops } {
+    let it = sh.words(args)
+    let action = it.next() ?? fail base.oops(USAGE)
+    if !seq.has(["plan", "up", "status", "sync", "open", "down"], action) { fail base.oops(USAGE) }
+    let out: Options = std.Default.default()
+    while it.next() is .Some(flag) {
+        if flag == "--release" && (action == "up" || action == "sync") && !out.optimized {
+            out.optimized = true
+            continue
+        }
+        if flag == "--dry-run" && action == "down" && !out.dry {
+            out.dry = true
+            continue
+        }
+        let value = it.next().filter({ s => !s.is_empty() && !s.starts_with("--") }) ?? fail base.oops(USAGE)
+        match flag {
+            "--config" if (action == "plan" || action == "up" || action == "down") && out.config.is_none() => out.config = .Some(value),
+            "--checkout" if out.checkout.is_none() => out.checkout = .Some(value),
+            "--branch" if action == "down" && out.branch.is_none() => out.branch = .Some(value),
+            _ => fail base.oops(USAGE),
+        }
+    }
+    if action == "plan" && out.config.is_none() { fail base.oops(USAGE) }
+    if action == "down" && out.branch.is_none() { fail base.oops(USAGE) }
+    (action, out)
+}
+
+pub fn describe(env: Environment, verified: bool) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let s = env.state
+    let matches: Option<bool> = if s.attached || s.deploying.is_some() || s.retiring { .None } else { .Some(s.source == source(s.root)?) }
+    let url = "https://${env.host()?}"
+    // Never present a pending edit's provider list as the live release's.
+    let capabilities: std.json.Value = .Null
+    if matches == .Some(true) || s.attached {
+        let read = try settings(s.root, s.config, s.branch)
+        match read {
+            .Ok(d) => { capabilities = configured(d, if verified { Option<str>.Some(url.clone()) } else { .None })? }
+            .Err(_) => os.warn("Cannot resolve the checkout's provider configuration. Check it with preview plan."),
+        }
+    }
+    js.obj([
+        ("url", js.text(url)),
+        ("branch", js.text(s.branch)),
+        ("release", js.text(s.release)),
+        ("profile", js.of(s.profile)),
+        ("attached", js.yes(s.attached)),
+        ("verified", js.yes(verified)),
+        ("matches_checkout", js.of(matches)),
+        ("deploying", js.yes(s.deploying.is_some())),
+        ("retiring", js.yes(s.retiring)),
+        ("active_scenario", js.of(s.active)),
+        ("pending_cleanup", js.of(s.pending)),
+        ("configured", capabilities),
+    ])
+}
+
+pub fn execute(mut env: Environment, action: str, profile: fragment.xtask.build.Profile) -> std.json.Value needs { task.All } fails { base.Oops } {
+    if action == "status" {
+        return describe(env, false)?
+    }
+    if env.state.retiring { fail base.oops("teardown in progress. Retry preview down --branch ${env.state.branch}") }
+    match action {
+        "up" if env.state.attached => {
+            os.warn("Attached preview is read-only. Local changes were not published.")
+            env.verify()?
+        }
+        "up" | "sync" => env.sync(profile)?,
+        "open" => env.verify()?,
+        _ => fail base.oops(USAGE),
+    }
+    describe(env, true)?
+}
+
+pub fn run(args: [str]) needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    if args.len > 0 && args[0] == "--help" {
+        os.line(USAGE)
+        return
+    }
+    if args.len > 0 && args[0] == "--publish" {
+        if args.len < 2 { fail base.oops(USAGE) }
+        let request = sh.json<Publish>(args[1])?
+        let asked = fragment.xtask.deploy.args(args[2..])?
+        if request.profile != fragment.xtask.build.Profile.Release && asked.no_build { fail base.oops("dev previews always build") }
+        return fragment.xtask.deploy.deploy_with(asked, .Some(request))?
+    }
+    let (action, options) = parse(args)?
+    let profile = if options.optimized { fragment.xtask.build.Profile.Release } else { fragment.xtask.build.Profile.Dev }
+    let result = if action == "plan" {
+        let d = settings(checkout(options)?, options.config ?? fail base.oops(USAGE), "sc-000000000000")?
+        js.obj([("configured", configured(d, .None)?), ("verified", js.yes(false))])
+    } else if action == "down" && options.config.is_some() {
+        retire_pr(checkout(options)?, options.config ?? fail base.oops(USAGE), options.branch ?? fail base.oops(USAGE), options.dry)?
+    } else {
+        with_environment(options, action == "up", { _ => .Ok(()) }, { mut env => try execute(mut env, action, profile) })?
+    }
+    os.line(sh.pretty(result))
+    if action == "open" {
+        // Release both locks before launching. The browser may stay up while we sync.
+        let launcher = os.env("CHROME_BIN") ?? fail base.oops("set CHROME_BIN to an isolated browser launcher")
+        let e = proc.Command.new(launcher).env_remove("CLOUDFLARE_API_TOKEN").arg(js.at(result, "url").as_str() ?? fail base.oops("missing preview URL")).exec()
+        fail base.oops("launch preview browser: $e")
+    }
+}

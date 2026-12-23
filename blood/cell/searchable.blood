@@ -1,0 +1,735 @@
+/// A fragment's search (docs/api.md, "A fragment's search"): its sources'
+/// sections, indexed in a `SearchIndex` object of the life's own
+/// (search_index.rs), named by its scope (`searchable::scope`: its
+/// identity, its incarnation, `members`), which no caller names. Opt-in:
+/// nothing is held for a fragment until an editor writes a source, and a
+/// fragment that never searches costs nothing: a life that never wrote
+/// one (`MetaKey::Search` unset) answers a search empty, `indexed: false`,
+/// embedding nothing and waking no index.
+///
+/// The fragment is the authority. A reader (a viewer up) searches its
+/// index; an editor writes it; the role is checked before anything is
+/// read or sent, so a member removed reads nothing more. Writes and
+/// questions are embedded here (models.rs `embedded`, on the deployment's
+/// embeddings slot, in chunks the slot reads whole), a write paid for by
+/// the fragment's owner and a question by its asker (an agent's owner);
+/// an anonymous reader's question is searched by its words alone. A
+/// deployment that embeds nothing (`Models::embeddings_refused`: a private
+/// one without a private slot) indexes and searches by words alone.
+///
+/// A question the platform embedded already (`search_asked`, the
+/// meta-brain's fan-out across fragments) is searched by the vector it
+/// carries, never embedded again, so its asker pays once.
+///
+/// The fragment's own app writes and asks its index through its `Search`
+/// capability (`app_upsert`, `app_query`; fragment/calls.rs, entry.mjs,
+/// platform.mjs's `this.searchIndex`), as
+/// the fragment itself: no role, and its owner pays for its questions too.
+///
+/// A source named by one of the fragment's paths is forgotten when a move
+/// of main deletes that file (`search_forget`, plane.rs): written to
+/// `search_forget` in the move's turn, deleted from the index by the alarm
+/// it arms (and before a search), a failure tried again later, and left
+/// out of every answer until it is gone.
+///
+/// One source is sent one thing at a time (`Sending`): a write of a
+/// source waits for a forget of it in flight, and sends any still to send
+/// before itself, whenever it is due, or is refused; so no forget ever
+/// lands after a later write.
+///
+/// A life's index is ended when the life ends (ended.rs), with its
+/// database and blobs, if that life may have written it (`MetaKey::Search`,
+/// set before its first write is sent, recorded with the ended life): its
+/// storage released, and every write refused after, one sent before and
+/// landing after too. A write checks the life after each wait
+/// (`search_life`), so one the end overtook writes nothing, and marks
+/// nothing of the next life.
+namespace fragment.cell.searchable
+
+/// Forgotten sources a pass deletes from the index, at most.
+priv const FORGETS_PER_PASS: i64 = 100
+/// How long after a failed try a forgotten source is tried again.
+priv const FORGET_RETRY_MS: i64 = 5 * 60 * 1000
+
+/// Who writes or asks: a caller, whose role is checked and who pays for a
+/// question, or the fragment's own app (its `Search` capability), which
+/// acts as the fragment itself: no role, its owner paying for all of it.
+priv enum By {
+    Caller(fragment.cell.fragment.Caller),
+    App,
+}
+
+/// Who a caller is, as search pays and counts it.
+priv struct Asker {
+    /// The person whose ledger pays (an agent's owner), if any.
+    priv payer: Option<str>,
+    /// The agent asking, if one is.
+    priv agent: Option<str>,
+}
+
+priv fn asker(caller: fragment.cell.fragment.Caller) -> Asker {
+    match caller.signed {
+        .None => Asker { payer: .None, agent: .None },
+        .Some(s) if s.identity.kind == fragment.proto.IdentityKind.Agent => Asker { payer: s.identity.owner.clone(), agent: .Some(s.identity.id.clone()) },
+        .Some(s) => Asker { payer: .Some(s.identity.id.clone()), agent: .None },
+    }
+}
+
+/// Who pays, given the fragment's `owner`.
+priv fn By.asker(me: By, owner: str) -> Asker {
+    match me {
+        .Caller(c) => asker(c),
+        .App => Asker { payer: .Some(owner.clone()), agent: .None },
+    }
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Forget {
+    priv source: str,
+}
+
+/// The index's answer to `known`.
+@derive(std.Json, shape.Serde)
+priv struct KnownHashes {
+    priv known: Vec<str>,
+}
+
+/// The index's answer to `delete`: `fenced`, the source's higher fence
+/// that refused it.
+@derive(std.Json, shape.Serde)
+priv struct Deleted {
+    priv deleted: bool,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv fenced: Option<u64>,
+}
+
+/// A question's vector: embedded here, or given by the platform's route
+/// (none: by its words alone).
+priv enum Question {
+    Embed,
+    Given(Option<str>),
+}
+
+/// This life's index: its object's name.
+priv fn fragment.cell.fragment.FragmentCell.search_scope(me: fragment.cell.fragment.FragmentCell) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.core.searchable.scope("${me.state.id()}", me.search_life()?)
+}
+
+/// This life (its incarnation): a write checks it is still the one it
+/// began in after each wait, as the fragment may have been deleted
+/// (or wiped, or made again) meanwhile.
+priv fn fragment.cell.fragment.FragmentCell.search_life(me: fragment.cell.fragment.FragmentCell) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let got = me.metas([fragment.cell.fragment.MetaKey.CreatedAt])?
+    got[0].clone().and_then({ move c => nums.read_i64(c) }) ?? fail fragment.cell.fragment.missing(fragment.cell.fragment.MetaKey.CreatedAt)
+}
+
+priv fn fragment.cell.fragment.FragmentCell.search_same_life(me: fragment.cell.fragment.FragmentCell, life: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let got = me.metas([fragment.cell.fragment.MetaKey.CreatedAt])?
+    let created = got[0].clone()
+    if created.and_then({ move c => nums.read_i64(c) }) != .Some(life) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "this fragment was deleted while the source was written")
+    }
+}
+
+/// Whether this life may have written its index.
+pub fn fragment.cell.fragment.FragmentCell.search_indexed(me: fragment.cell.fragment.FragmentCell) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let got = me.metas([fragment.cell.fragment.MetaKey.Search])?
+    got[0].is_some()
+}
+
+/// `op` on the index `scope` (search_index.rs), with `body`: its answer.
+priv fn fragment.cell.fragment.FragmentCell.search_index<T: shape.Serde, J: shape.Serde>(me: fragment.cell.fragment.FragmentCell, scope: str, op: str, body: J) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.test_countdown(fragment.cell.fragment.MetaKey.TestFailSearchIndex, "the search index is out of reach")?
+    fragment.cell.routed.ask_object<T, J>(me.env, "SEARCH_INDEX", scope, "index/$op", body)?
+}
+
+/// `search_index`, its answer a value: its keys sorted, as serde_json's are.
+priv fn fragment.cell.fragment.FragmentCell.search_index_value<J: shape.Serde>(me: fragment.cell.fragment.FragmentCell, scope: str, op: str, body: J) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    js.sorted(me.search_index<std.json.Value, J>(scope, op, body)?)
+}
+
+/// `source`'s forget, if one waits (due or not): sent now, held, before
+/// a write of it. The write is refused if it cannot be.
+priv fn fragment.cell.fragment.FragmentCell.search_forget_first(me: fragment.cell.fragment.FragmentCell, scope: str, source: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let waits = me.rows("SELECT 1 FROM search_forget WHERE source = ?", [source.bound()])?
+    if waits.is_empty() {
+        return
+    }
+    if (try me.search_index<Deleted, std.json.Value>(scope, "delete", js.obj([("source", shape.of(source))]))) is .Err(e) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "its file's deletion is not yet out of the index (${e.message()}): try again")
+    }
+    me.exec("DELETE FROM search_forget WHERE source = ?", [source.bound()])?
+}
+
+/// The space this deployment's vectors are in, or none: it embeds
+/// nothing.
+priv fn fragment.cell.fragment.FragmentCell.search_space(me: fragment.cell.fragment.FragmentCell) -> Option<fragment.proto.search.Space> {
+    let models = me.cfg.models
+    base.then(models.embeddings_refused().is_none(), { => models.embeddings.search_space() })
+}
+
+/// `todo`'s vectors, held as an index holds them (by their hashes),
+/// embedded on the deployment's slot, paid by `payer`.
+priv fn fragment.cell.fragment.FragmentCell.search_embed(me: fragment.cell.fragment.FragmentCell, todo: [fragment.core.searchable.Chunk], payer: str, agent: Option<str>, frag: fragment.cell.models.InFragment) -> sorted.Map<str, str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let out: sorted.Map<str, str> = sorted.Map.new()
+    // nobody asked for its waits (`Server-Timing` is a question's)
+    let laps = fragment.cell.js.Laps.start()
+    // as many a call as the slot's model takes
+    for batch in seq.chunks(todo, me.cfg.models.embeddings.inputs_max) {
+        let inputs: Vec<str> = []
+        for c in batch {
+            inputs.push(c.input.clone())
+        }
+        match fragment.cell.models.embedded(me.env, inputs, payer, agent, .Some(frag.clone()), fragment.cell.later.Background.Fragment(me.state), mut laps)? {
+            .Vectors { vectors, .. } => {
+                for (c, v) in seq.zip(batch, vectors) {
+                    let held = fragment.core.search_index.hold(v) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "the embeddings model answered a vector with no direction")
+                    let _ = out.insert(c.hash.clone(), fragment.cell.search_index.held_b64(held))
+                }
+            }
+            .Refused { status, retry_after_ms, .. } => {
+                let code = if status == 429 { fragment.proto.ErrorCode.RateLimited } else { fragment.proto.ErrorCode.UpstreamFailed }
+                // its status, never the provider's words, which may
+                // echo what was embedded (FIN-1108)
+                fragment.cell.error.vendor_said("embeddings", "embed", status, "")
+                let refused = fragment.cell.error.CellError.new(code, "the embeddings model refused ($status)")
+                // its rate limit: the writer waits this long, then writes again
+                if retry_after_ms is .Some(ms) {
+                    fail refused.retry_after(ms)
+                }
+                fail refused
+            }
+        }
+    }
+    out
+}
+
+/// `POST /api/search/upsert` (an editor): a source, whole.
+pub fn fragment.cell.fragment.FragmentCell.search_upsert(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, up: fragment.proto.search.Upsert) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.search_write(By.Caller(caller.clone()), up)?
+}
+
+priv fn fragment.cell.fragment.FragmentCell.search_write(me: fragment.cell.fragment.FragmentCell, by: By, up: fragment.proto.search.Upsert) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let facts = me.facts()?
+    if by is .Caller(caller) {
+        let _ = me.admit(facts, caller, false, fragment.proto.Role.Editor)?
+    }
+    fragment.core.searchable.check(up) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+    let life = me.search_life()?
+    let scope = fragment.core.searchable.scope("${me.state.id()}", life)
+    // the source, held to its end: a forget of it in flight lands
+    // first, and one still to send is sent first
+    let held = me.search_sending.hold(up.source)
+    defer held.let_go()
+    me.search_same_life(life)?
+    // from here a write may reach the index: the life's end ends it
+    me.set_meta(fragment.cell.fragment.MetaKey.Search, "1")?
+    me.search_forget_first(scope, up.source)?
+    let got = me.metas([fragment.cell.fragment.MetaKey.Owner])?
+    let owner = got[0].clone() ?? fail fragment.cell.fragment.missing(fragment.cell.fragment.MetaKey.Owner)
+    let who = by.asker(owner)
+    let acts_for_another = by is .Caller(c) && c.signed is .Some(s) && s.acting_for is .Some(f) && !fragment.core.permit.owner_is(f, owner)
+    let paid_by_owner = who.payer is .Some(p) && fragment.core.permit.owner_is(p, owner)
+    let frag = fragment.cell.models.InFragment { name: facts.name.clone(), owner: owner.clone(), by_owner: paid_by_owner && !acts_for_another }
+    let space = me.search_space()
+    let slot = me.cfg.models.embeddings
+    let chunks = fragment.core.searchable.chunked(up, slot.max_input_tokens, slot.document_prefix)
+    let vectors: sorted.Map<str, str> = sorted.Map.new()
+    // at most twice: once more, embedding all, when the index lost a
+    // vector it said it held (a write in between took it); `cleared`,
+    // whether either emptied an index of another space first
+    let cleared_before = false
+    for attempt in 0..2 {
+        if space is .Some(space) {
+            let hashes: sorted.Set<str> = sorted.Set.new()
+            for c in chunks {
+                let _ = hashes.insert(c.hash.clone())
+            }
+            let known: Vec<str> = if attempt == 0 {
+                let held: KnownHashes = me.search_index(scope, "known", js.obj([("space", shape.of(space)), ("hashes", shape.of(hashes.list()))]))?
+                held.known
+            } else {
+                []
+            }
+            // what it does not hold, each hash once
+            let seen: sorted.Set<str> = sorted.Set.new()
+            for hash in known {
+                let _ = seen.insert(hash.clone())
+            }
+            let todo: Vec<fragment.core.searchable.Chunk> = []
+            for c in chunks {
+                if !vectors.contains(c.hash) && seen.insert(c.hash.clone()) {
+                    todo.push(c.clone())
+                }
+            }
+            for (hash, vector) in me.search_embed(todo, owner, who.agent, frag)?.pairs() {
+                let _ = vectors.insert(hash.clone(), vector.clone())
+            }
+        }
+        // the life it began in, still: else nothing is sent
+        me.search_same_life(life)?
+        let write = index_write(up, chunks, vectors, space)
+        let wrote: fragment.cell.search_index.Wrote = me.search_index(scope, "upsert", write)?
+        // and after: an end that overtook it refused it
+        me.search_same_life(life)?
+        match wrote {
+            .Written { written, chunks, cleared } => {
+                let cleared = cleared || cleared_before
+                if cleared {
+                    // the deployment's embeddings moved: the index is
+                    // written again from its sources, starting with this one
+                    worker.console_log(shape.text(js.obj([("event", js.text("search.space-changed")), ("fragment", shape.of(facts.name)), ("now", shape.of(space))])))
+                }
+                return fragment.cell.json_response.json_response(js.obj([
+                    ("source", shape.of(up.source)),
+                    ("revision", shape.of(up.revision)),
+                    ("written", shape.of(written)),
+                    ("chunks", shape.of(chunks)),
+                    ("cleared", shape.of(cleared)),
+                ]))?
+            }
+            .Conflict { current, cleared } => {
+                let body = js.obj([
+                    ("error", shape.of(fragment.proto.ErrorCode.Conflict)),
+                    ("message", js.text("the source's revision is not the one this replaces")),
+                    ("current", shape.of(current)),
+                    ("cleared", shape.of(cleared || cleared_before)),
+                ])
+                return (worker.Response.from_json(body) catch { e => fail e.cell() }).with_status(409)
+            }
+            .MissingVectors { cleared } => {
+                cleared_before = cleared || cleared_before
+                if attempt > 0 {
+                    break
+                }
+            }
+            .Full { chunks, max, cleared } => {
+                let message = "this fragment's index holds $chunks chunks, at most $max: split its sources across fragments"
+                let body = js.obj([
+                    ("error", shape.of(fragment.proto.ErrorCode.StorageFull)),
+                    ("message", shape.of(message)),
+                    ("cleared", shape.of(cleared || cleared_before)),
+                ])
+                return (worker.Response.from_json(body) catch { e => fail e.cell() }).with_status(507)
+            }
+            .Fenced { fence } => {
+                let body = js.obj([
+                    ("error", shape.of(fragment.proto.ErrorCode.Conflict)),
+                    ("message", js.text("a newer write or delete of this source was taken (its fence is higher)")),
+                    ("fence", shape.of(fence)),
+                    ("cleared", shape.of(cleared_before)),
+                ])
+                return (worker.Response.from_json(body) catch { e => fail e.cell() }).with_status(409)
+            }
+            .Ended => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "this fragment was deleted while the source was written"),
+        }
+    }
+    let body = js.obj([
+        ("error", shape.of(fragment.proto.ErrorCode.UpstreamFailed)),
+        ("message", js.text("the index lost vectors it held twice: try again")),
+        ("cleared", shape.of(cleared_before)),
+    ])
+    (worker.Response.from_json(body) catch { e => fail e.cell() }).with_status(502)
+}
+
+/// `POST /api/search/delete` (an editor): a source, gone.
+pub fn fragment.cell.fragment.FragmentCell.search_delete(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, d: fragment.proto.search.Delete) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.require(caller, false, fragment.proto.Role.Editor)?
+    me.search_remove(d)?
+}
+
+pub fn fragment.cell.fragment.FragmentCell.search_remove(me: fragment.cell.fragment.FragmentCell, d: fragment.proto.search.Delete) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if d.source.is_empty() || d.source.len() > fragment.proto.search.SOURCE_MAX_BYTES {
+        fail fragment.cell.error.CellError.invalid("source is 1 to ${fragment.proto.search.SOURCE_MAX_BYTES} bytes")
+    }
+    fragment.core.searchable.check_fence(d.fence) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+    if !me.search_indexed()? {
+        if d.fence.is_none() {
+            return fragment.cell.json_response.json_response(js.obj([("source", shape.of(d.source)), ("deleted", js.yes(false))]))?
+        }
+        // a fenced delete leaves its tombstone in an index never written
+        // too: from here the index may hold one, so the life's end ends it
+        me.set_meta(fragment.cell.fragment.MetaKey.Search, "1")?
+    }
+    let life = me.search_life()?
+    let scope = fragment.core.searchable.scope("${me.state.id()}", life)
+    let held = me.search_sending.hold(d.source)
+    defer held.let_go()
+    me.search_same_life(life)?
+    let gone: Deleted = me.search_index(scope, "delete", js.obj([("source", shape.of(d.source)), ("fence", shape.of(d.fence))]))?
+    me.search_same_life(life)?
+    if gone.fenced is .Some(fence) {
+        let body = js.obj([
+            ("error", shape.of(fragment.proto.ErrorCode.Conflict)),
+            ("message", js.text("a newer write or delete of this source was taken (its fence is higher)")),
+            ("fence", shape.of(fence)),
+        ])
+        return (worker.Response.from_json(body) catch { e => fail e.cell() }).with_status(409)
+    }
+    me.exec("DELETE FROM search_forget WHERE source = ?", [d.source.bound()])?
+    fragment.cell.json_response.json_response(js.obj([("source", shape.of(d.source)), ("deleted", shape.of(gone.deleted))]))?
+}
+
+/// `GET /api/search/sources?after=&limit=` (an editor): its sources,
+/// ascending, a page at a time.
+pub fn fragment.cell.fragment.FragmentCell.search_sources(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, after: Option<str>, limit: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.require(caller, false, fragment.proto.Role.Editor)?
+    let limit: u64 = match limit {
+        .None => fragment.proto.search.SOURCES_PAGE_MAX,
+        .Some(l) => nums.read_u64(l).filter({ n => n >= 1 && n <= fragment.proto.search.SOURCES_PAGE_MAX }) ?? fail fragment.cell.error.CellError.invalid("limit is 1 to ${fragment.proto.search.SOURCES_PAGE_MAX}"),
+    }
+    if !me.search_indexed()? {
+        return fragment.cell.json_response.json_response(js.obj([("sources", js.list([])), ("next", std.json.Value.Null)]))?
+    }
+    let scope = me.search_scope()?
+    me.search_drain(scope)
+    let page: std.json.Value = me.search_index_value(scope, "sources", fragment.cell.search_index.Page { after: after.clone() ?? "", limit })?
+    let pending = me.search_pending()?
+    if js.at(page, "sources").is_array() {
+        js.put(mut page, "sources", js.list(not_pending(js.at(page, "sources"), pending)))
+    }
+    fragment.cell.json_response.json_response(page)?
+}
+
+/// `GET /api/search/status` (a reader): what the index holds.
+pub fn fragment.cell.fragment.FragmentCell.search_status(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.require(caller, false, fragment.proto.Role.Viewer)?
+    me.search_state()?
+}
+
+pub fn fragment.cell.fragment.FragmentCell.search_state(me: fragment.cell.fragment.FragmentCell) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let semantic = if me.search_space().is_some() { "on" } else { "off" }
+    let status: std.json.Value = if me.search_indexed()? {
+        let s: std.json.Value = me.search_index_value(me.search_scope()?, "status", js.obj([]))?
+        // a live life's index is never ended: the levers' to see
+        let _ = js.drop(mut s, "ended")
+        s
+    } else {
+        js.obj([
+            ("exists", js.yes(false)),
+            ("sources", shape.of(0i64)),
+            ("chunks", shape.of(0i64)),
+            ("bytes", shape.of(0i64)),
+            ("chunks_split", shape.of(fragment.cell.search_index.CHUNKS_SPLIT)),
+            ("chunks_max", shape.of(fragment.cell.search_index.CHUNKS_MAX)),
+        ])
+    }
+    js.put(mut status, "semantic", shape.of(semantic))
+    js.put(mut status, "forgetting", shape.of(me.search_pending()?.len()))
+    fragment.cell.json_response.json_response(status)?
+}
+
+/// `POST /api/search` (a reader): the sections that answer a question.
+pub fn fragment.cell.fragment.FragmentCell.search_query(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, q: fragment.proto.search.Query) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.search_found(By.Caller(caller.clone()), false, q, Question.Embed)?
+}
+
+/// `POST __search` (a reader, from the fragment's own page, a share
+/// link's too): the sections that answer a question, as the API's
+/// (FIN-372: the files view's search).
+pub fn fragment.cell.fragment.FragmentCell.search_page(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, link: bool, q: fragment.proto.search.Query) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.search_found(By.Caller(caller.clone()), link, q, Question.Embed)?
+}
+
+/// `POST /search/asked` (a reader, by the platform's own route, which
+/// the router maps no outside path to): a question embedded already.
+pub fn fragment.cell.fragment.FragmentCell.search_asked(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, asked: fragment.proto.search.Forwarded) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.search_found(By.Caller(caller.clone()), false, asked.query, Question.Given(asked.vector.clone()))?
+}
+
+priv fn fragment.cell.fragment.FragmentCell.search_found(me: fragment.cell.fragment.FragmentCell, by: By, link: bool, q: fragment.proto.search.Query, question: Question) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let facts = me.facts()?
+    if by is .Caller(caller) {
+        let _ = me.admit(facts, caller, link, fragment.proto.Role.Viewer)?
+    }
+    fragment.core.searchable.check_query(q) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+    let space = me.search_space()
+    // a question across fragments pools every fragment's word
+    // statistics (fragment_core::across::pool_words)
+    let words = question is .Given(_)
+    if question is .Given(.Some(v)) && space is .Some(s) {
+        let _ = fragment.core.search_index.vector_of(v, s.dimensions) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+    }
+    if !me.search_indexed()? {
+        // nothing written, so nothing embedded and no index woken
+        return fragment.cell.json_response.json_response(found_in(space, [], false, false))?
+    }
+    let scope = me.search_scope()?
+    me.search_drain(scope)
+    // what it waited on, for its client (`Server-Timing`)
+    let laps = fragment.cell.js.Laps.start()
+    let vector: Option<str> = if space.is_none() || q.mode == fragment.proto.search.Mode.Lexical {
+        .None
+    } else {
+        match question {
+            .Given(v) => v.clone(),
+            .Embed => me.search_embed_question(by, facts.name, q.q, mut laps)?,
+        }
+    }
+    let mode = match (q.mode, vector.is_some()) {
+        (.Semantic, true) => fragment.proto.search.Mode.Semantic,
+        (.Hybrid, true) => fragment.proto.search.Mode.Hybrid,
+        _ => fragment.proto.search.Mode.Lexical,
+    }
+    let limit = q.limit ?? fragment.proto.search.RESULTS_DEFAULT
+    let ask = fragment.cell.search_index.Ask { q: q.q.clone(), limit, mode, fields: q.fields.clone(), after: q.after.clone(), before: q.before.clone(), vector, space: space.clone(), words }
+    let t0 = fragment.cell.js.now_ms()
+    let answer: std.json.Value = me.search_index_value(scope, "search", ask)?
+    laps.took("index", fragment.cell.js.now_ms() - t0)
+    let pending = me.search_pending()?
+    let results: Vec<std.json.Value> = []
+    for hit in not_pending(js.at(answer, "results"), pending) {
+        let ranked = hit.clone()
+        js.put(mut ranked, "rank", shape.of(results.len() + 1))
+        results.push(ranked)
+    }
+    let found = found_in(space, results, js.is_true(answer, "semantic"), true)
+    if (try answer.get("words")) is .Ok(w) {
+        js.put(mut found, "words", w)
+    }
+    let resp = fragment.cell.json_response.json_response(found)?
+    if laps.server_timing() is .Some(timing) {
+        resp.headers_mut().set("server-timing", timing) catch { e => fail e.cell() }
+    }
+    resp
+}
+
+/// `wire::Found`, its hits passed through as the index wrote them
+/// (`wire::Hit`): read as JSON, not again as a record (the cell's Wasm
+/// is budgeted).
+priv fn found_in(space: Option<fragment.proto.search.Space>, move results: Vec<std.json.Value>, semantic: bool, indexed: bool) -> std.json.Value {
+    let found = js.obj([
+        ("results", js.list(results)),
+        ("semantic", js.text(if semantic { "on" } else { "off" })),
+        ("indexed", js.yes(indexed)),
+    ])
+    if space is .Some(s) {
+        js.put(mut found, "space", shape.of(s))
+        js.put(mut found, "scheme", shape.of(fragment.proto.search.SCHEME))
+    }
+    found
+}
+
+/// Those of `rows` (the index's, each naming its `source`) whose source is
+/// not one still to be forgotten.
+priv fn not_pending(rows: std.json.Value, pending: sorted.Set<str>) -> Vec<std.json.Value> {
+    let kept: Vec<std.json.Value> = []
+    for row in js.items(rows) {
+        if js.at(row, "source").as_str() is .Some(source) && pending.contains(source) {
+            continue
+        }
+        kept.push(row.clone())
+    }
+    kept
+}
+
+/// The question's vector, embedded and paid by its asker (an agent's
+/// owner; the fragment's owner for its app's); none for an anonymous
+/// reader, or a refusal (it is searched by its words).
+priv fn fragment.cell.fragment.FragmentCell.search_embed_question(me: fragment.cell.fragment.FragmentCell, by: By, name: str, q: str, mut laps: fragment.cell.js.Laps) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let got = me.metas([fragment.cell.fragment.MetaKey.Owner])?
+    let owner = got[0].clone() ?? fail fragment.cell.fragment.missing(fragment.cell.fragment.MetaKey.Owner)
+    let who = by.asker(owner)
+    let .Some(payer) = who.payer else { return .None }
+    let frag = fragment.cell.models.InFragment { name: name.clone(), owner: owner.clone(), by_owner: fragment.core.permit.owner_is(payer, owner) }
+    // after the slot's query prefix, as its chunks after its document prefix
+    let question = me.cfg.models.embeddings.question(q)
+    match fragment.cell.models.embedded(me.env, [question], payer, who.agent, .Some(frag), fragment.cell.later.Background.Fragment(me.state), mut laps)? {
+        .Vectors { vectors, .. } => seq.first(vectors).map({ move v => fragment.core.searchable.vector_b64(v) }),
+        // its status, never the vendor's words, which may echo the query
+        .Refused { status, .. } => {
+            worker.console_warn(shape.text(js.obj([("event", js.text("search.query-unembedded")), ("status", shape.of(status))])))
+            .None
+        }
+    }
+}
+
+/// A write through the app facet's `Search` capability (calls.rs).
+/// The app is the fragment itself, so its own index is its to write and
+/// ask, with no role checked, and everything it embeds is paid by the
+/// fragment's owner (its code cannot vouch for whoever called it); its
+/// delete and status are the API's own (`search_remove`, `search_state`).
+pub fn fragment.cell.fragment.FragmentCell.app_upsert(me: fragment.cell.fragment.FragmentCell, up: fragment.proto.search.Upsert) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.search_write(By.App, up)?
+}
+
+/// A question through the app facet's `Search` capability (calls.rs).
+pub fn fragment.cell.fragment.FragmentCell.app_query(me: fragment.cell.fragment.FragmentCell, q: fragment.proto.search.Query) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.search_found(By.App, false, q, Question.Embed)?
+}
+
+/// The sources a move of main deleted (`removed`): forgotten by the
+/// index, if this life wrote one. Written in the move's turn, due at
+/// once: the alarm the move arms sends them (`search_forget_due`).
+pub fn fragment.cell.fragment.FragmentCell.search_forget(me: fragment.cell.fragment.FragmentCell, removed: [str]) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if removed.is_empty() || !me.search_indexed()? {
+        return
+    }
+    let now = fragment.cell.js.now_ms()
+    for path in removed {
+        if path.len() <= fragment.proto.search.SOURCE_MAX_BYTES {
+            me.exec("INSERT INTO search_forget (source, next_at) VALUES (?, ?) ON CONFLICT (source) DO UPDATE SET next_at = excluded.next_at", [path.bound(), .Integer(now)])?
+        }
+    }
+}
+
+/// When the alarm next forgets, if anything is to be forgotten.
+pub fn fragment.cell.fragment.FragmentCell.search_forget_due_at(me: fragment.cell.fragment.FragmentCell) -> Option<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT MIN(next_at) AS at FROM search_forget", [])?
+    let .Some(row) = seq.first(rows) else { return .None }
+    js.at(row, "at").as_i64()
+}
+
+/// The alarm's pass: the sources due to be forgotten, sent.
+pub fn fragment.cell.fragment.FragmentCell.search_forget_due(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    let .Some(at) = base.flat((try me.search_forget_due_at()).ok()) else { return }
+    if at > fragment.cell.js.now_ms() {
+        return
+    }
+    match (try me.search_scope()) {
+        .Ok(scope) => me.search_drain(scope),
+        .Err(e) => {
+            worker.console_error(shape.text(js.obj([("event", js.text("search.forget-unsent")), ("error", shape.of(e.code))])))
+            me.search_forget_later()
+        }
+    }
+}
+
+/// The sources still to forget.
+priv fn fragment.cell.fragment.FragmentCell.search_pending(me: fragment.cell.fragment.FragmentCell) -> sorted.Set<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let pending: sorted.Set<str> = sorted.Set.new()
+    for f in me.typed<Forget>("SELECT source FROM search_forget", [])? {
+        let _ = pending.insert(f.source.clone())
+    }
+    pending
+}
+
+/// Every due source tried again in `FORGET_RETRY_MS`.
+priv fn fragment.cell.fragment.FragmentCell.search_forget_later(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    let now = fragment.cell.js.now_ms()
+    if (try me.exec("UPDATE search_forget SET next_at = ? WHERE next_at <= ?", [.Integer(now + FORGET_RETRY_MS), .Integer(now)])) is .Err(e) {
+        worker.console_error(shape.text(js.obj([("event", js.text("search.forget-unwritten")), ("error", shape.of(e.code))])))
+    }
+}
+
+/// Deletes from the index the sources due to be forgotten, a pass of
+/// at most `FORGETS_PER_PASS`; each gone there goes here. On a failure
+/// the rest wait `FORGET_RETRY_MS`.
+priv fn fragment.cell.fragment.FragmentCell.search_drain(me: fragment.cell.fragment.FragmentCell, scope: str) needs { worker.Host } {
+    let now = fragment.cell.js.now_ms()
+    let due: Vec<Forget> = match (try me.typed<Forget>("SELECT source FROM search_forget WHERE next_at <= ? ORDER BY next_at LIMIT ?", [.Integer(now), .Integer(FORGETS_PER_PASS)])) {
+        .Ok(d) => d,
+        .Err(e) => {
+            said_code("search.forget-unread", e.code)
+            return
+        }
+    }
+    for f in due {
+        // held, so a write of it waits; held already, it is a write's,
+        // which sends it first, or another pass's
+        let .Some(held) = move me.search_sending.try_hold(f.source) else { continue }
+        let on = me.forget_held(scope, f.source)
+        held.let_go()
+        if !on {
+            return
+        }
+    }
+}
+
+/// `search_drain`'s one source, held: whether the pass goes on.
+priv fn fragment.cell.fragment.FragmentCell.forget_held(me: fragment.cell.fragment.FragmentCell, scope: str, source: str) -> bool needs { worker.Host } {
+    match (try me.rows("SELECT 1 FROM search_forget WHERE source = ?", [source.bound()])) {
+        .Ok(rows) => {
+            if rows.is_empty() {
+                return true
+            }
+        }
+        .Err(e) => {
+            said_code("search.forget-unread", e.code)
+            return false
+        }
+    }
+    match (try me.search_index<Deleted, std.json.Value>(scope, "delete", js.obj([("source", shape.of(source))]))) {
+        .Ok(_) => {
+            if (try me.exec("DELETE FROM search_forget WHERE source = ?", [source.bound()])) is .Err(e) {
+                said_code("search.forget-unwritten", e.code)
+            }
+            true
+        }
+        .Err(e) => {
+            worker.console_warn(shape.text(js.obj([("event", js.text("search.forget-failed")), ("code", shape.of(e.code))])))
+            me.search_forget_later()
+            false
+        }
+    }
+}
+
+/// An event of the forgetting that failed, with its error's code, in the log.
+priv fn said_code(event: str, code: fragment.proto.ErrorCode) needs { worker.Host } {
+    worker.console_error(shape.text(js.obj([("event", js.text(event)), ("error", shape.of(code))])))
+}
+
+/// The lever `search-index` (ops.rs, test fleets): the index of this
+/// life, or of the life `incarnation` (an ended one's too), as it
+/// holds; `hold` true or false holds its next writes before they are
+/// written (each counted, `held`), or lets them go; `chunks_max` lowers
+/// the chunks it takes.
+pub fn fragment.cell.fragment.FragmentCell.search_index_lever(me: fragment.cell.fragment.FragmentCell, body: std.json.Value) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let incarnation = match js.at(body, "incarnation").as_i64() {
+        .Some(i) => i,
+        .None => me.search_life()?,
+    }
+    let scope = fragment.core.searchable.scope("${me.state.id()}", incarnation)
+    let ask = js.obj([])
+    if js.at(body, "hold").as_bool() is .Some(hold) {
+        js.put(mut ask, "hold", shape.of(hold))
+    }
+    if !js.at(body, "chunks_max").is_null() {
+        js.put(mut ask, "chunks_max", js.at(body, "chunks_max"))
+    }
+    let index: std.json.Value = me.search_index_value(scope, "test", ask)?
+    js.obj([("incarnation", shape.of(incarnation)), ("index", index)])
+}
+
+/// An ended life's index ended (ended.rs; a life that may have written
+/// one): its storage released, and never written again, by a write
+/// landing late too.
+pub fn fragment.cell.fragment.FragmentCell.search_drop(me: fragment.cell.fragment.FragmentCell, incarnation: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let scope = fragment.core.searchable.scope("${me.state.id()}", incarnation)
+    let _ = me.search_index<std.json.Value, std.json.Value>(scope, "end", js.obj([]))?
+}
+
+/// `up` as its index takes it: each chunk with its held vector, when this
+/// write embedded it (else the index holds its hash's), in `space`.
+priv fn index_write(up: fragment.proto.search.Upsert, chunks: [fragment.core.searchable.Chunk], vectors: sorted.Map<str, str>, space: Option<fragment.proto.search.Space>) -> fragment.cell.search_index.Write {
+    let sections: Vec<fragment.cell.search_index.WriteSection> = []
+    for i in 0..up.sections.len() {
+        let s = up.sections[i]
+        let own: Vec<fragment.cell.search_index.WriteChunk> = []
+        for c in chunks {
+            if c.section == i {
+                own.push(fragment.cell.search_index.WriteChunk { body: c.text.clone(), hash: c.hash.clone(), vector: vectors.get(c.hash) })
+            }
+        }
+        sections.push(fragment.cell.search_index.WriteSection {
+            id: s.id.clone(),
+            heading: s.heading.clone(),
+            context: s.context.clone(),
+            at: s.at.clone(),
+            location: s.location.clone(),
+            chunks: own,
+        })
+    }
+    fragment.cell.search_index.Write {
+        source: up.source.clone(),
+        revision: up.revision.clone(),
+        replaces: up.replaces.clone(),
+        title: up.title.clone() ?? "",
+        at: up.at.clone(),
+        fields: up.fields.clone(),
+        fence: up.fence,
+        space: space.clone(),
+        sections,
+    }
+}

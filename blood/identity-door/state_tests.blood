@@ -1,0 +1,58 @@
+namespace fragment.identity_door.state
+
+priv const SECRET: str = "a door secret of at least thirty-two bytes, for tests"
+
+priv fn begun() -> Begun {
+    Begun { client_id: "client_cell", callback: 0, client_state: .Some(std.text.repeat("a", 64)), at_s: 1_000, salt: "00ff" }
+}
+
+/// Goal: a state the door sealed opens, after a restart too (the same
+/// secret); a changed byte, another secret's, or one past its time
+/// does not; nor does anything else.
+test "a state opens only as sealed" {
+    let key = StateKey.of(std.bytes.of_str(SECRET))
+    let sealed = key.seal(begun())?
+    assert (try StateKey.of(std.bytes.of_str(SECRET)).open(sealed, 1_000 + STATE_TTL_S - 1)) == .Ok(begun()) // a restarted door opens it
+    assert (try key.open(sealed, 1_000 + STATE_TTL_S)) == .Err(StateError.Expired)
+    assert (try key.open(sealed, 999)) == .Err(StateError.Expired) // from the future
+    assert (try StateKey.of(std.bytes.of_str("another door secret of thirty-two bytes or more")).open(sealed, 1_000)) == .Err(StateError.Forged)
+    let (body, tag) = base.must(base.split_once(sealed, "."), "a tag")
+    let other = key.seal(Begun { client_id: "client_other", ..begun() })?
+    let (other_body, _) = base.must(base.split_once(other, "."), "a tag")
+    assert (try key.open("$other_body.$tag", 1_000)) == .Err(StateError.Forged) // another body under this tag
+    assert (try key.open("$body.${std.text.repeat("A", 43)}", 1_000)) == .Err(StateError.Forged)
+    assert (try key.open("nothing", 1_000)) == .Err(StateError.Malformed)
+    assert (try key.open(std.text.repeat("a", STATE_BYTES_MAX + 1), 1_000)) == .Err(StateError.Malformed)
+    assert (try StateKey.of_flows(std.bytes.of_str(SECRET)).open(sealed, 1_000)) == .Err(StateError.Forged) // a flow's key opens no sign-in's state
+}
+
+/// Goal: the platform's state at its bound (1 KiB, printable) seals;
+/// one that JSON escaping doubles past the sealed bound (`\` and `"`)
+/// is refused, never a panic.
+test "a state too long once sealed is refused" {
+    let key = StateKey.of(std.bytes.of_str(SECRET))
+    let plain = Begun { client_state: .Some(std.text.repeat("a", 1024)), ..begun() }
+    assert (try key.open(key.seal(plain)?, 1_000)) == .Ok(plain)
+    assert (try key.seal(Begun { client_state: .Some(std.text.repeat("\\", 1024)), ..begun() })) == .Err(StateError.TooLong)
+    assert (try key.seal(Begun { client_state: .Some(std.text.repeat("\"", 1024)), ..begun() })) == .Err(StateError.TooLong)
+}
+
+/// Goal: any value seals as a sign-in's state does: it opens as itself
+/// under the same key, within the bound it is given; past that bound it
+/// seals to nothing and opens as nothing; read as another shape, it is
+/// malformed, never something else.
+test "any value seals as a state does" {
+    let key = StateKey.of(std.bytes.of_str(SECRET))
+    let sealed = base.must(key.seal_value(Other { n: 7, s: "x" }, 256), "within its bound")
+    assert (try key.open_value<Other>(sealed, 256)) == .Ok(Other { n: 7, s: "x" })
+    assert (try key.open_value<Other>(sealed, sealed.len() - 1)) == .Err(StateError.Malformed) // past its bound
+    assert key.seal_value(Other { n: 7, s: std.text.repeat("x", 256) }, 256) == .None
+    assert (try key.open_value<Begun>(sealed, 256)) == .Err(StateError.Malformed) // another shape
+    assert (try StateKey.of(std.bytes.of_str("another door secret of thirty-two bytes or more")).open_value<Other>(sealed, 256)) == .Err(StateError.Forged)
+}
+
+@derive(std.Json, Eq)
+priv struct Other {
+    priv n: u32,
+    priv s: str,
+}

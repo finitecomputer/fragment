@@ -1,0 +1,311 @@
+/// OpenBao, the secrets service a self-hosted deployment reads its own
+/// secrets from (docs/self-host.md, seam 12): the open-source fork of
+/// HashiCorp Vault, used as it ships, read by celld, the node's secrets
+/// backend for the cell's `secrets_store_secrets` bindings (celld's
+/// `CELLD_SECRETS_FILE`, backend `openbao`: `celld::write_secrets_file`).
+/// celld reads Vault's KV v2 API, so a company's own Vault or OpenBao
+/// stands where this one does.
+///
+/// **The binary** is pinned (openbao_release.rs), fetched once into
+/// `target/tools/openbao-<version>-<platform>/bao` from the release's
+/// tarball, checked against the pinned SHA-256 before anything is read
+/// from it; `FRAGMENT_OPENBAO_TARBALL` names an intranet's copy of the same
+/// tarball instead, checked the same way.
+///
+/// **Its state** is a directory of its own, 0700 (`Layout`):
+///
+/// - `seal.key`: 32 random bytes, 0600, made once. OpenBao's static seal
+///   (an auto-unseal) opens its data with it at every start, unattended.
+/// - `admin.role-id`, `admin.secret-id` (0600, made once): the AppRole the
+///   stack seeds the secrets and keeps the cell's token with. It can write
+///   the mount, make and renew the cell's tokens, and nothing else.
+/// - `cell.token` (0600): the cell's token, "secret zero", the one secret
+///   the node is given outside OpenBao (by path: celld reads the file at
+///   every read, never the cell). Its policy reads the mount and
+///   nothing else. Periodic (`CELL_TOKEN_PERIOD`), renewed at each start
+///   and every `RENEW_EVERY` while the stack runs (`Renewer`); minted
+///   again when it has lapsed.
+/// - `data/`: OpenBao's storage, `pebbledb` (one server, the `file`
+///   backend's successor: 2.7 removed `file`).
+/// - `openbao.hcl` (rendered at each start) and `openbao.log`.
+///
+/// **Initialised once**, by OpenBao itself: the config's `initialize`
+/// stanza (declarative self-initialization) runs on the first start
+/// alone. It mounts KV v2 at `fragment/`, writes the two policies, the
+/// cell's token role and the admin's AppRole (its ids read from their
+/// files), and revokes the root token it used. No root token or recovery
+/// key exists after it: a lost admin credential means removing the
+/// directory, and the next start seeds everything again.
+///
+/// **Loopback only.** The cell and OpenBao share the box, so OpenBao
+/// listens on 127.0.0.1 with no TLS; nothing off the box reaches it, the
+/// LAN's front door included.
+namespace fragment.devstack.openbao
+
+/// Where the release tarballs come from.
+pub const RELEASES_URL: str = "https://github.com/openbao/openbao/releases/download"
+/// Names the pinned tarball on disk, by path, in place of fetching it.
+pub const TARBALL_VAR: str = "FRAGMENT_OPENBAO_TARBALL"
+/// A tarball larger than this is refused unread (2.7.3's are 69 to 78 MB).
+pub const TARBALL_BYTES_MAX: u64 = 128 * 1024 * 1024
+/// The binary, at most (2.7.3's linux_amd64 `bao` is 182 MB).
+pub const BINARY_BYTES_MAX: u64 = 384 * 1024 * 1024
+const BINARY: str = "bao"
+/// The KV v2 mount the deployment's secrets are under, each at
+/// `<MOUNT>/<its store name>`, its value in the field `VALUE_FIELD`.
+pub const MOUNT: str = "fragment"
+pub const VALUE_FIELD: str = "value"
+/// The cell's policy (read the mount) and the stack's (seed it, keep the
+/// cell's token), and the roles that hand out tokens under them.
+pub const CELL_POLICY: str = "fragment-cell"
+pub const ADMIN_POLICY: str = "fragment-admin"
+pub const CELL_ROLE: str = "fragment-cell"
+pub const ADMIN_ROLE: str = "fragment-admin"
+/// The cell's token lives this long unless renewed; each renewal starts it
+/// again.
+pub const CELL_TOKEN_PERIOD: str = "720h"
+/// How often a running stack renews the cell's token (`Renewer`).
+pub const RENEW_EVERY: u64 = 3600_000_000_000
+/// The static seal's key: AES-256-GCM's.
+pub const SEAL_KEY_BYTES: u64 = 32
+/// OpenBao answers, initialised and unsealed, within this of its start.
+pub const READY_TIMEOUT: u64 = 30_000_000_000
+/// A start that stays sealed this long has a key that does not open its data.
+priv const SEALED_GRACE: u64 = 5_000_000_000
+/// A graceful stop finishes within this; past it, the process is killed.
+pub const STOP_TIMEOUT: u64 = 15_000_000_000
+/// One request of the stack's to OpenBao, its answer read whole.
+pub const REQUEST_TIMEOUT: u64 = 10_000_000_000
+/// The largest answer read from OpenBao.
+priv const ANSWER_BYTES_MAX: u64 = 1024 * 1024
+/// The most secrets one seeding writes: a Worker's bindings, with room.
+pub const SEED_MAX: u64 = 64
+/// A secret's value, at most: the Cloudflare store's own limit.
+pub const VALUE_BYTES_MAX: u64 = 64 * 1024
+
+/// Why there is no OpenBao, or it did not do what was asked.
+@derive(Eq)
+pub enum OpenBaoError {
+    /// No tarball is pinned for this machine.
+    UnsupportedPlatform { os: str, arch: str },
+    Fetch { from: str, detail: str },
+    TooLarge { from: str },
+    /// The tarball is not the one pinned; nothing of it was read.
+    HashMismatch { file: str, expected: str, actual: str },
+    Unpack { file: str, detail: str },
+    /// The binary does not answer as the pin.
+    Corrupt { bin: str, detail: str },
+    /// The binary is not the pinned bytes: refused, never run.
+    NotPinned { bin: str, expected: str, actual: str },
+    Io { what: str, source: os.Error },
+    /// A secret file others may read, or one that is not what it must be.
+    BadFile { path: str, detail: str },
+    /// A state directory whose path cannot go in OpenBao's config.
+    BadPath(str),
+    /// A secret's name or value that cannot be stored.
+    BadSecret(str),
+    /// The server exited, stayed sealed, or never answered.
+    Start { detail: str, log: str, tail: str },
+    /// A request answered with what it should not have.
+    Api { what: str, status: u16, detail: str },
+    /// A request found no server, or no answer in time.
+    Down { what: str, detail: str },
+}
+
+impl Show for OpenBaoError {
+    fn show(me: Self, mut out: str) {
+        let version = fragment.devstack.openbao_release.OPENBAO_VERSION
+        match me {
+            .UnsupportedPlatform { os, arch } => out.push("no OpenBao is pinned for $os/$arch (crates/devstack/src/openbao_release.rs)"),
+            .Fetch { from, detail } => out.push("fetching $from: $detail"),
+            .TooLarge { from } => out.push("$from is larger than $TARBALL_BYTES_MAX bytes; refused"),
+            .HashMismatch { file, expected, actual } => out.push("$file has SHA-256 $actual, not the pinned $expected: refused, nothing read from it"),
+            .Unpack { file, detail } => out.push("unpacking $file: $detail"),
+            .Corrupt { bin, detail } => out.push("$bin is not the pinned OpenBao $version ($detail): remove its directory, and the next run fetches it again"),
+            .NotPinned { bin, expected, actual } => out.push("$bin has SHA-256 $actual, not the pinned OpenBao $version's $expected: refused, never run. Remove its directory (${paths.parent(bin) ?? ""}), and the next run fetches and verifies it again"),
+            .Io { what, source } => out.push("$what: $source"),
+            .BadFile { path, detail } => out.push("$path: $detail"),
+            .BadPath(p) => out.push("$p cannot be OpenBao's state directory: its path holds a quote, a backslash, a control character or a template sequence"),
+            .BadSecret(detail) => out.push(detail),
+            .Start { detail, log, tail } => out.push("OpenBao $detail (its log, $log):\n$tail"),
+            .Api { what, status, detail } => out.push("OpenBao refused $what ($status): $detail"),
+            .Down { what, detail } => out.push("OpenBao did not answer $what: $detail"),
+        }
+    }
+}
+
+fn io_error(what: str, source: os.Error) -> OpenBaoError {
+    OpenBaoError.Io { what: what.clone(), source: source.clone() }
+}
+
+pub fn fragment.devstack.openbao_release.Tarball.file_name(me: fragment.devstack.openbao_release.Tarball) -> str {
+    "openbao_${fragment.devstack.openbao_release.OPENBAO_VERSION}_${me.platform}.tar.gz"
+}
+
+pub fn fragment.devstack.openbao_release.Tarball.url(me: fragment.devstack.openbao_release.Tarball) -> str {
+    "$RELEASES_URL/v${fragment.devstack.openbao_release.OPENBAO_VERSION}/${me.file_name()}"
+}
+
+/// Its name under `target/tools`: the pin's version in it.
+pub fn fragment.devstack.openbao_release.Tarball.dir_name(me: fragment.devstack.openbao_release.Tarball) -> str {
+    "openbao-${fragment.devstack.openbao_release.OPENBAO_VERSION}-${me.platform}"
+}
+
+/// The pinned tarball for a machine (`std::env::consts`' OS and ARCH).
+pub fn tarball_for(os: str, arch: str) -> Option<fragment.devstack.openbao_release.Tarball> {
+    let platform = match (os, arch) {
+        ("linux", "x86_64") => "linux_amd64",
+        ("linux", "aarch64") => "linux_arm64",
+        ("macos", "x86_64") => "darwin_amd64",
+        ("macos", "aarch64") => "darwin_arm64",
+        _ => return .None,
+    }
+    .Some(base.must(seq.find(fragment.devstack.openbao_release.TARBALLS, { t => t.platform == platform }), "openbao_release.rs pins a tarball for $platform"))
+}
+
+/// The pinned `bao`, from `tools` (`target/tools`), fetched (or taken from
+/// `FRAGMENT_OPENBAO_TARBALL`) there first if it is not.
+pub fn locate(tools: str) -> str needs { task.All } fails { OpenBaoError } {
+    locate_from(tools, os.env(TARBALL_VAR))?
+}
+
+/// `locate`, the tarball from `given` (by path) when it must be installed.
+fn locate_from(tools: str, given: Option<str>) -> str needs { task.All } fails { OpenBaoError } {
+    let tarball = this_tarball()?
+    let home = paths.join(tools, tarball.dir_name())
+    if !files.is_dir(home) {
+        let held = fragment.devstack.node.lock_tools(tools, "OpenBao") catch { e => fail io_error(e.what, e.source) }
+        let fetched = try fetched_into(tools, home, tarball, given)
+        held.close()
+        (move fetched)?
+    }
+    let bin = paths.join(home, BINARY)
+    // its bytes before anything runs it, `bao version` included
+    pinned_bytes(bin, tarball)?
+    answers_pin(bin)?
+    bin
+}
+
+/// The pin into `home`, under the lock.
+priv fn fetched_into(tools: str, home: str, tarball: fragment.devstack.openbao_release.Tarball, given: Option<str>) needs { task.All } fails { OpenBaoError } {
+    // another run may have installed it while this one waited
+    if files.is_dir(home) {
+        return
+    }
+    let bytes = match given {
+        .Some(path) => read_capped(path)?,
+        .None => {
+            os.warn("fetching OpenBao ${fragment.devstack.openbao_release.OPENBAO_VERSION} for ${tarball.platform} from ${tarball.url()} into $tools")
+            fragment.devstack.node.fetch_capped(tarball.url(), TARBALL_BYTES_MAX) catch {
+                fragment.devstack.node.Fetched.TooLarge => fail OpenBaoError.TooLarge { from: tarball.url() },
+                fragment.devstack.node.Fetched.Failed(detail) => fail OpenBaoError.Fetch { from: tarball.url(), detail },
+            }
+        }
+    }
+    let _ = install(bytes, tarball, tools)?
+}
+
+/// Whether the file at `bin` is the pinned `bao`, by its SHA-256
+/// (`Tarball::bao_sha256`), read at most `BINARY_BYTES_MAX` bytes: a cache
+/// replaced or restored from elsewhere is refused, never run. Checked just
+/// before each run (`locate`, every `OpenBao::up`): a process of the
+/// developer's own that swaps the file between the check and the exec
+/// could still slip one in, but it already holds their permissions.
+fn pinned_bytes(bin: str, tarball: fragment.devstack.openbao_release.Tarball) needs { os.All } fails { OpenBaoError } {
+    let file = files.open(bin) catch { e => fail io_error("open $bin", e) }
+    let read = try file.read_most(BINARY_BYTES_MAX + 1)
+    file.close()
+    let bytes = (move read)? catch { e => fail io_error("read $bin", e) }
+    let actual = fragment.devstack.node.sha256_hex(bytes)
+    if bytes.len() > BINARY_BYTES_MAX || actual != tarball.bao_sha256 {
+        fail OpenBaoError.NotPinned { bin: bin.clone(), expected: tarball.bao_sha256.clone(), actual }
+    }
+}
+
+/// This machine's pinned tarball (`tarball_for`).
+fn this_tarball() -> fragment.devstack.openbao_release.Tarball fails { OpenBaoError } {
+    let (os, arch) = fragment.devstack.node.machine()
+    tarball_for(os, arch) ?? fail OpenBaoError.UnsupportedPlatform { os, arch }
+}
+
+/// A tarball an operator supplied, whole, when it is at most `TARBALL_BYTES_MAX`.
+fn read_capped(path: str) -> Vec<u8> needs { os.All } fails { OpenBaoError } {
+    let from = "$TARBALL_VAR=$path"
+    let file = files.open(path) catch { e => fail OpenBaoError.Fetch { from, detail: "$e" } }
+    let read = try file.read_most(TARBALL_BYTES_MAX + 1)
+    file.close()
+    let bytes = (move read)? catch { e => fail OpenBaoError.Fetch { from, detail: "$e" } }
+    if bytes.len() > TARBALL_BYTES_MAX {
+        fail OpenBaoError.TooLarge { from }
+    }
+    bytes
+}
+
+/// Whether `bao version` answers the pin: `OpenBao v<version> (<commit>), …`.
+fn answers_pin(bin: str) needs { os.All } fails { OpenBaoError } {
+    // just written, its first run may meet another thread's fork (ETXTBSY)
+    let out = fragment.devstack.node.output_of_fresh(proc.Command.new(bin).arg("version").env_clear().stdin(.Null)) catch { e => fail OpenBaoError.Corrupt { bin: bin.clone(), detail: "it does not run: $e" } }
+    let said = base.trimmed(std.text.from_utf8_lossy(out.stdout))
+    if !out.status.success() || !said.starts_with("OpenBao v${fragment.devstack.openbao_release.OPENBAO_VERSION} ") {
+        fail OpenBaoError.Corrupt { bin: bin.clone(), detail: "`bao version` answers ${base.quoted(said)}" }
+    }
+}
+
+/// A tarball into `tools/<its directory>/bao`: verified, its one binary
+/// read out (the tarball's other files are its license and notes) beside
+/// it (`tools/.partial-openbao`), asked its version, and only then given
+/// its directory's name. The caller holds the lock.
+fn install(bytes: [u8], tarball: fragment.devstack.openbao_release.Tarball, tools: str) -> str needs { os.All } fails { OpenBaoError } {
+    let file = tarball.file_name()
+    let actual = fragment.devstack.node.sha256_hex(bytes)
+    if actual != tarball.sha256 {
+        fail OpenBaoError.HashMismatch { file, expected: tarball.sha256.clone(), actual }
+    }
+    let binary = binary_from(bytes, file)?
+    let unpacked = fragment.devstack.node.sha256_hex(binary)
+    if unpacked != tarball.bao_sha256 {
+        fail OpenBaoError.Unpack { file, detail: "its $BINARY has SHA-256 $unpacked, not the pinned ${tarball.bao_sha256}" }
+    }
+    let partial = paths.join(tools, ".partial-openbao")
+    let _ = try files.remove_dir_all(partial)
+    files.create_dir_all(partial) catch { e => fail io_error("create $partial", e) }
+    let bin = paths.join(partial, BINARY)
+    let out = files.Open { write: true, create_new: true, mode: 0o755, ..files.how() }.open(bin) catch { e => fail io_error("create $bin", e) }
+    let written = try out.write_all(binary)
+    out.close()
+    (move written)? catch { e => fail io_error("write $bin", e) }
+    answers_pin(bin) catch { e => fail OpenBaoError.Unpack { file, detail: "$e" } }
+    let home = paths.join(tools, tarball.dir_name())
+    files.rename(partial, home) catch { e => fail io_error("move $partial to $home", e) }
+    os.warn("OpenBao ${fragment.devstack.openbao_release.OPENBAO_VERSION}: $file verified (sha256 ${tarball.sha256}), its bao in $home")
+    home
+}
+
+/// The `bao` a release tarball holds at its top: a regular file, at most
+/// `BINARY_BYTES_MAX`.
+pub fn binary_from(tarball: [u8], file: str) -> Vec<u8> fails { OpenBaoError } {
+    // the binary, one byte more than it may be told from it, and the
+    // tarball's license and notes beside it
+    let whole_max = BINARY_BYTES_MAX * 2
+    let archive = fragment.formats.flate.gz_decode(tarball, whole_max) catch { e => fail OpenBaoError.Unpack { file: file.clone(), detail: e.says.clone() } }
+    let entries = fragment.formats.tar.Entries.new()
+    // bounded: the tarball's entries, read until `bao`
+    loop {
+        let next = entries.next(archive) catch { e => fail OpenBaoError.Unpack { file: file.clone(), detail: e.says.clone() } }
+        let Some(entry) = next else { break }
+        if entry.path() != BINARY {
+            continue
+        }
+        if !(entry.header.entry_type() is .Regular) {
+            fail OpenBaoError.Unpack { file: file.clone(), detail: "its $BINARY is not a regular file" }
+        }
+        let binary = entry.data(archive)
+        if binary.len() > BINARY_BYTES_MAX {
+            fail OpenBaoError.Unpack { file: file.clone(), detail: "its $BINARY is over $BINARY_BYTES_MAX bytes" }
+        }
+        let kept: Vec<u8> = []
+        kept.push_bytes(binary)
+        return kept
+    }
+    fail OpenBaoError.Unpack { file: file.clone(), detail: "it holds no $BINARY" }
+}

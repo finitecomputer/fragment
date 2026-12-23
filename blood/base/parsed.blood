@@ -1,0 +1,44 @@
+/// Whole numbers read from text, or none: Rust's `s.parse::<u64>().ok()`.
+namespace nums
+
+/// `s.parse::<u64>().ok()`: a `+` may lead, nothing else but digits.
+pub fn read_u64(s: str) -> Option<u64> {
+    (try ints.u64_radix(s, 10)).ok()
+}
+
+/// `s.parse::<u32>().ok()`.
+pub fn read_u32(s: str) -> Option<u32> {
+    (try ints.u32_radix(s, 10)).ok()
+}
+
+/// `s.parse::<u16>().ok()`.
+pub fn read_u16(s: str) -> Option<u16> {
+    (try ints.u16_radix(s, 10)).ok()
+}
+
+/// `s.parse::<i64>().ok()`: a `+` or a `-` may lead.
+pub fn read_i64(s: str) -> Option<i64> {
+    if s.starts_with("-") {
+        let rest = s[1..].clone()
+        // `-+5` is no number
+        if rest.starts_with("+") { return .None }
+        let n = read_u64(rest)?
+        if n == 1u64 << 63 { return .Some(i64.MIN) }
+        return .Some(-to_i64(n)?)
+    }
+    to_i64(read_u64(s)?)
+}
+
+/// `a.total_cmp(&b)`: every float in one order, -0 before 0 and a NaN past
+/// the infinity of its sign (std's `cmp` holds the zeros equal). An f32's
+/// is `total_cmp(a.to_f64(), b.to_f64())`.
+pub fn total_cmp(a: f64, b: f64) -> Ordering {
+    ordered(a).cmp(ordered(b))
+}
+
+/// A float's bits, in the order of the floats.
+priv fn ordered(x: f64) -> u64 {
+    let bits = x.to_bits()
+    let sign = 0x8000_0000_0000_0000u64
+    if bits >= sign { u64.MAX - bits } else { bits + sign }
+}

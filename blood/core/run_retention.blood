@@ -1,0 +1,52 @@
+/// How long a fragment keeps its finished runs (cell/src/jobs.rs
+/// `trim_runs`). Here so a host test runs the statements on the real
+/// schema.
+///
+/// A run with a call id is the guard that starts a call once: the same
+/// `(principal, call_id)` again answers that run (`start_run`). A record's
+/// triggered runs are keyed by the record (`record:<channel>:<seq>:<op>`),
+/// and a retry of the post, mutation or publish that appended it starts
+/// them again only where that guard is gone. So a guard of a run that ran
+/// (succeeded or held) is kept for the retry window whatever the count:
+///
+/// - succeeded, past the count: it keeps only its guard (key, hash,
+///   status), its input and output shed. No release replays a succeeded
+///   run, so nothing reads the input it no longer has.
+/// - held, past the count: kept whole, so a replay runs it on its own
+///   input in this release and in the one before it, which replays any
+///   held or blocked row it finds. At most `HELD_RUNS_GUARDED` of them.
+/// - blocked: trimmed by count as before. A blocked run never ran, so a
+///   retry after it is gone starts the call for the first time, not twice.
+///
+/// The rows keep the shape and statuses every release reads: a rollback
+/// needs nothing.
+namespace fragment.core.run_retention
+
+/// Trims finished runs past their age, and past the count kept unless the
+/// run guards a call that ran, inside the window (a held one among the
+/// newest `HELD_RUNS_GUARDED` held guards). Binds: the age cutoff
+/// (`finished_at`), the count kept, the window's start (`created_at`),
+/// the held guards kept.
+///
+/// A run's id follows its creation (AUTOINCREMENT, created at the clock),
+/// and the trim reads every finished run once a pass (`finished_at` has
+/// no index), as it always has.
+pub const RUNS_TRIM_SQL: str = "DELETE FROM runs WHERE status NOT IN ('queued', 'running')
+     AND (finished_at < ? OR (id <= (SELECT MAX(id) FROM runs) - ? AND NOT (call_id IS NOT NULL AND created_at >= ?
+         AND (status = 'succeeded' OR (status = 'held'
+             AND id > COALESCE((SELECT h.id FROM runs h WHERE h.status = 'held' AND h.call_id IS NOT NULL ORDER BY h.id DESC LIMIT 1 OFFSET ?), 0))))))"
+
+/// Sheds the input and output of the succeeded guard runs past the count
+/// (`RUNS_TRIM_SQL` spares them), once each. Binds: the window's start,
+/// the count kept.
+pub const RUNS_SHED_SQL: str = "UPDATE runs SET input = 'null', output = NULL
+     WHERE status = 'succeeded' AND call_id IS NOT NULL AND created_at >= ? AND id <= (SELECT MAX(id) FROM runs) - ?
+     AND (input != 'null' OR output IS NOT NULL)"
+
+/// A held or blocked run queued again (`POST replay`), on the input it
+/// keeps. Binds: the run. The same statement as the release before
+/// `RUNS_SHED_SQL` (a test holds both to it): what the trim leaves, both
+/// replay alike.
+pub const RUN_REPLAY_SQL: str = "UPDATE runs SET status = 'queued', attempt = attempt + 1, error = NULL, output = NULL, finished_at = NULL, launched_at = NULL
+             WHERE id = ? AND status IN ('held', 'blocked') RETURNING op, attempt"
+

@@ -1,0 +1,243 @@
+/// A scratch folder bounded by bytes and files (`limits::SCRATCH_MAX_BYTES`,
+/// `SCRATCH_FILES_MAX`): the message files downloaded for a runtime, and
+/// Hermes' uploads and fetches. No save keeps it, but it is on the
+/// computer's disk, which has filled before.
+///
+/// - **A transfer reserves its bytes and a file first** (`reserve`), until
+///   it is done or given up, its retries and waits among them: two at once
+///   never take the same room. Its `.part` is never let go meanwhile; one
+///   no reservation names (a life that was cut) may go at once.
+/// - **A file in use is never let go** (`InUse`): a running turn's files
+///   (the driver's, until the engine ends the turn), a reply's while it is
+///   uploaded, an upload Hermes may still send (the relay's media table).
+/// - **Room is made from the rest**, those used least lately first (their
+///   modification time, which `touch` moves). When they are not enough, the
+///   reservation is refused and nothing goes: never a file in use, never
+///   past the bound.
+namespace fragment.bridge.scratch
+
+/// The suffix of a file still being written.
+pub const PART: str = "part"
+
+/// Files kept in use while it lives (scratch never lets them go).
+pub struct InUse { priv v0: Vec<str> }
+
+pub fn InUse.new(paths: Vec<str>) -> InUse needs { bridge.All } {
+    bridge.look({ s =>
+        s.in_use.with({ mut used =>
+            for p in paths {
+                let spot = used.entry(p.clone(), 0)
+                spot[0].1 += 1
+            }
+        })
+    })
+    InUse { v0: paths.clone() }
+}
+
+/// Rust runs this when the value goes; here its owner calls it, once.
+pub fn InUse.drop(mut me: InUse) needs { bridge.All } {
+    let gone = std.mem.take(mut me.v0)
+    bridge.look({ s =>
+        s.in_use.with({ mut used =>
+            for p in gone {
+                if used.get(p) is .Some(n) {
+                    if n > 1 { let _ = used.insert(p.clone(), n - 1) } else { let _ = used.remove(p) }
+                }
+            }
+        })
+    })
+}
+
+pub struct Scratch {
+    priv dir: str,
+    priv max_bytes: u64,
+    priv max_files: u64,
+    /// Each live reservation's part and its bytes. Its lock is held while
+    /// room is made, so making room, and taking a file already there into
+    /// use (`reuse`), happen one at a time.
+    priv reserved: std.sync.Shared<std.sync.Mutex<sorted.Map<str, u64>>>,
+}
+
+/// Why a file has no room.
+@derive(Eq)
+pub enum NoRoom {
+    /// Larger than the whole folder may be.
+    TooLarge { size: u64, max: u64 },
+    /// What is in use and reserved leaves too little.
+    Full { size: u64 },
+    /// The folder did not read, or a file did not go.
+    Disk(str),
+}
+
+impl Show for NoRoom {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .TooLarge { size, max } => out.push("$size bytes, past the scratch's $max"),
+            .Full { size } => out.push("no room for $size bytes beside the files in use"),
+            .Disk(e) => out.push("the scratch folder: $e"),
+        }
+    }
+}
+
+/// A transfer's room, held until it drops: its bytes and its part.
+pub struct Reservation {
+    priv reserved: std.sync.Shared<std.sync.Mutex<sorted.Map<str, u64>>>,
+    priv part: str,
+}
+
+pub fn Reservation.part(me: Reservation) -> str {
+    me.part.clone()
+}
+
+/// Rust runs this when the value goes; here its owner calls it, once.
+pub fn Reservation.free(move me: Reservation) {
+    let Reservation { reserved, part } = move me
+    std.sync.Shared.with_mutex(reserved, { mut r => { let _ = r.remove(part) } })
+    free_reserved(reserved)
+}
+
+priv fn free_reserved(move r: std.sync.Shared<std.sync.Mutex<sorted.Map<str, u64>>>) {
+    r.release_with({ move m => { let _ = m.into_inner() } })
+}
+
+/// Its handle on its reservations let go (Rust drops it).
+pub fn Scratch.free(move me: Scratch) {
+    let Scratch { reserved, .. } = move me
+    free_reserved(reserved)
+}
+
+/// The same folder and reservations, for another task (its `Arc`'s clone).
+pub fn Scratch.share(me: Scratch) -> Scratch {
+    Scratch { dir: me.dir.clone(), max_bytes: me.max_bytes, max_files: me.max_files, reserved: me.reserved.share() }
+}
+
+/// The folder, made if it is not there yet.
+pub fn Scratch.new(dir: str, max_bytes: u64) -> Scratch needs { bridge.All } fails { os.Error } {
+    Scratch.bounded(dir, max_bytes, fragment.bridge.limits.SCRATCH_FILES_MAX)?
+}
+
+pub fn Scratch.bounded(dir: str, max_bytes: u64, max_files: u64) -> Scratch needs { bridge.All } fails { os.Error } {
+    files.create_dir_all(dir)?
+    Scratch { dir: dir.clone(), max_bytes, max_files, reserved: std.sync.Shared.new(std.sync.Mutex.new(sorted.Map.new())) }
+}
+
+pub fn Scratch.dir(me: Scratch) -> str {
+    me.dir.clone()
+}
+
+/// Room for `size` bytes and one file, written at `<name>.part` and
+/// then renamed `<name>`: the files used least lately and in use by
+/// nothing go until both fit, or none goes and it is refused.
+pub fn Scratch.reserve(me: Scratch, name: str, size: u64) -> Reservation needs { bridge.All } fails { NoRoom } {
+    if size > me.max_bytes {
+        fail NoRoom.TooLarge { size, max: me.max_bytes }
+    }
+    let part = paths.join(me.dir, "$name.$PART")
+    let freed = std.sync.Shared.with_mutex(me.reserved, { mut reserved => try me.make_room(mut reserved, part, size) })?
+    if freed.0 > 0 {
+        fragment.bridge.log.event("scratch.freed", js.obj([("dir", js.of("${me.dir}")), ("files", js.of(freed.0)), ("bytes", js.of(freed.1))]))
+    }
+    Reservation { reserved: me.reserved.share(), part }
+}
+
+/// `reserve`'s work under the reservations' lock: how many files went, and
+/// their bytes.
+priv fn Scratch.make_room(me: Scratch, mut reserved: sorted.Map<str, u64>, part: str, size: u64) -> (u64, u64) needs { bridge.All } fails { NoRoom } {
+    let found = me.files(reserved) catch { e => fail NoRoom.Disk("$e") }
+    let bytes: u64 = found.fold(0u64, { sum, f => sum + f.size }) + reserved.pairs().fold(0u64, { sum, e => sum + e.1 })
+    let count = found.len() + reserved.len()
+    // held while files are chosen and removed: a file taken into use
+    // meanwhile (`pinned`) is either kept, or seen gone by its taker
+    let freed = bridge.look({ s => s.in_use.with({ used => try me.let_go(found, used, bytes, count, size) }) })?
+    let _ = reserved.insert(part.clone(), size)
+    freed
+}
+
+/// The files free to go, the least lately used first, until `size` more
+/// bytes and one file fit.
+priv fn Scratch.let_go(me: Scratch, all_files: [Entry], used: sorted.Map<str, u64>, all_bytes: u64, all: u64, size: u64) -> (u64, u64) needs { bridge.All } fails { NoRoom } {
+    let (bytes, count) = (all_bytes, all)
+    let free: Vec<Entry> = seq.keep(all_files, { f => !used.contains(f.path) })
+    free.sort_by_key({ f => f.used })
+    let freeable: u64 = free.fold(0u64, { sum, f => sum + f.size })
+    if !me.fits(bytes.saturating_sub(freeable), count - free.len(), size) {
+        fail NoRoom.Full { size }
+    }
+    let freed = (0u64, 0u64)
+    for f in free {
+        if me.fits(bytes, count, size) {
+            break
+        }
+        match (try files.remove_file(f.path)) {
+            .Ok(()) => { freed = (freed.0 + 1, freed.1 + f.size) }
+            .Err(e) => if e.kind != os.Kind.NotFound { fail NoRoom.Disk("${f.path}: $e") },
+        }
+        bytes -= f.size
+        count -= 1
+    }
+    assert me.fits(bytes, count, size) // the room counted is made
+    freed
+}
+
+priv fn Scratch.fits(me: Scratch, bytes: u64, count: u64, size: u64) -> bool {
+    bytes.saturating_add(size) <= me.max_bytes && count < me.max_files
+}
+
+/// `<name>`, already here at `size` bytes, taken into use (and so used
+/// last), or `None`.
+pub fn Scratch.reuse(me: Scratch, name: str, size: u64) -> Option<(str, InUse)> needs { bridge.All } {
+    let path = paths.join(me.dir, name)
+    std.sync.Shared.with_mutex(me.reserved, { mut _making_room =>
+        if !((try files.metadata(path)) is .Ok(m) && m.is_file() && m.len == size) {
+            Option<(str, InUse)>.None
+        } else {
+            touch(path)
+            let used = InUse.new([path.clone()])
+            Option.Some((path.clone(), used))
+        }
+    })
+}
+
+/// Every file in the folder but the reserved parts (counted as their
+/// reservations).
+priv fn Scratch.files(me: Scratch, reserved: sorted.Map<str, u64>) -> Vec<Entry> needs { bridge.All } fails { os.Error } {
+    let out = []
+    // bounded by the folder: max_files each reservation keeps it to
+    for e in files.read_dir(me.dir)? {
+        let .Ok(meta) = try files.symlink_metadata(e.path) else { continue }
+        if !meta.is_file() || reserved.contains(e.path) {
+            continue
+        }
+        out.push(Entry { path: e.path.clone(), size: meta.len, used: meta.modified })
+    }
+    out
+}
+
+/// `file`, pinned (`LocalFile::pin`): as it was if it already is, else
+/// taken into use now if it is still there (a copy kept unpinned, as the
+/// relay's table keeps a message's files, sent on in a reply). Atomic with
+/// any scratch making room: never one it lets go after.
+pub fn pinned(move file: fragment.bridge.runtime.LocalFile) -> fragment.bridge.runtime.LocalFile needs { bridge.All } {
+    if file.pin.v0.is_some() {
+        return file
+    }
+    let used = InUse.new([file.path.clone()])
+    if !files.is_file(file.path) {
+        // gone already: its post says it could not be attached
+        used.drop()
+        return file
+    }
+    fragment.bridge.runtime.LocalFile { pin: fragment.bridge.runtime.Kept { v0: .Some(used) }, ..file }
+}
+
+/// A file used now: the last to go.
+pub fn touch(path: str) needs { bridge.All } {
+    let _ = (try files.set_modified(path, os.now_ns()))
+}
+
+priv struct Entry {
+    priv path: str,
+    priv size: u64,
+    priv used: i64,
+}
+

@@ -1,0 +1,294 @@
+/// What a front-door connection carries (front.rs), told apart as the bytes
+/// pass: each request's head (`GET /x`) and each response's status, so the
+/// node's log says what was asked and answered, as wrangler's proxy's lines
+/// did before the front door passed it by.
+/// It only watches: the bytes are passed on whatever it makes of them, and
+/// anything it cannot follow (a head too long, a body it cannot frame, a
+/// socket's frames after an upgrade) ends its watching of that direction.
+namespace fragment.devstack.framing
+
+/// The longest head followed.
+const HEAD_MAX: u64 = 64 * 1024
+/// The most headers a head is read with.
+priv const HEADERS_MAX: u64 = 96
+
+/// One direction of a connection, framed.
+struct Framer {
+    side: Side,
+    state: State,
+    /// The head's bytes so far; inside a chunked body, those of a chunk's
+    /// size line or of the trailers.
+    held: Vec<u8>,
+}
+
+@derive(Copy, Eq)
+enum Side {
+    /// The client's requests.
+    Requests,
+    /// The runtime's responses.
+    Responses,
+}
+
+@derive(Copy, Eq)
+enum State {
+    /// Reading a head.
+    Head,
+    /// Skipping a body of this many bytes more.
+    Body(u64),
+    /// Inside a chunked body.
+    Chunked(Chunk),
+    /// No longer followed: an upgrade's frames, a body to the close, or
+    /// what it could not frame.
+    Opaque,
+}
+
+@derive(Copy, Eq)
+enum Chunk {
+    /// Reading a chunk's size line.
+    Size,
+    /// Skipping this many bytes of a chunk's data, then its CRLF.
+    Data(u64),
+    /// Skipping the CRLF after a chunk's data: how many of its 2 bytes left.
+    DataEnd(u8),
+    /// Reading the trailers after the last chunk.
+    Trailers,
+}
+
+/// A head the framer read.
+@derive(Eq, Show)
+enum Head {
+    Request { method: str, path: str },
+    Response { status: u16 },
+}
+
+fn Framer.new(side: Side) -> Framer {
+    Framer { side, state: .Head, held: [] }
+}
+
+/// Bytes as they pass, from `at` on, up to the next head they end, which is
+/// answered; none once all of them are read. Ask again for the next.
+/// `head_request`: whether the oldest request not yet answered is a HEAD.
+fn Framer.next(mut me: Framer, bytes: [u8], mut at: u64, head_request: bool) -> Option<Head> {
+    while at < bytes.len() {
+        match me.state {
+            .Opaque => {
+                at = bytes.len()
+            }
+            .Body(left) => {
+                let n = std.num.min(left, bytes.len() - at)
+                at += n
+                me.state = if left == n { State.Head } else { .Body(left - n) }
+            }
+            .Chunked(chunk) => me.state = me.chunked(chunk, bytes, mut at),
+            .Head => {
+                let before = me.held.len()
+                me.held.push_bytes(bytes[at..bytes.len()])
+                let .Some(end) = find(me.held, before, b"\r\n\r\n") else {
+                    at = bytes.len()
+                    if me.held.len() > HEAD_MAX {
+                        me.state = .Opaque
+                    }
+                    return .None
+                }
+                // what of `bytes` follows the head
+                at += end + 4 - before
+                let head: Vec<u8> = []
+                head.push_bytes(me.held[0..end + 4])
+                me.held = []
+                match read(me.side, head, head_request) {
+                    .Some((said, next)) => {
+                        me.state = next
+                        return .Some(said)
+                    }
+                    .None => me.state = .Opaque,
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// A head: what it says, and what comes after it.
+priv fn read(side: Side, head: [u8], head_request: bool) -> Option<(Head, State)> {
+    let (first, headers) = lines_of(head)?
+    let words = std.text.from_utf8_lossy(first).split(" ")
+    match side {
+        .Requests => {
+            if words.len() != 3 || !token(words[0]) || !target(words[1]) || !version(words[2]) {
+                return .None
+            }
+            let next = body(headers, true)?
+            .Some((Head.Request { method: words[0].clone(), path: words[1].clone() }, next))
+        }
+        .Responses => {
+            if words.len() < 2 || !version(words[0]) || words[1].len() != 3 {
+                return .None
+            }
+            let status = nums.read_u16(words[1])?
+            let next = if status == 101 {
+                // a socket's frames from here
+                State.Opaque
+            } else if (status >= 100 && status <= 199) || status == 204 || status == 304 || head_request {
+                State.Head
+            } else {
+                body(headers, false)?
+            }
+            .Some((Head.Response { status }, next))
+        }
+    }
+}
+
+/// A head's first line, and its headers' names and values, as httparse
+/// reads them: none for what it refuses, or past `HEADERS_MAX` of them.
+priv fn lines_of(head: [u8]) -> Option<(Vec<u8>, Vec<(str, Vec<u8>)>)> {
+    let first: Option<Vec<u8>> = .None
+    let headers: Vec<(str, Vec<u8>)> = []
+    let at = 0u64
+    while at < head.len() {
+        let lf = std.bytes.find_byte(head, at, head.len(), '\n')
+        let end = if lf > at && head[lf - 1] == '\r' { lf - 1 } else { lf }
+        let line = head[at..end]
+        at = lf + 1
+        if line.len() == 0 {
+            if first is .None {
+                // an empty line before the first is passed over
+                continue
+            }
+            return first.map({ move f => (f, headers) })
+        }
+        if first is .None {
+            if !line.all({ c => value(c) }) {
+                return .None
+            }
+            let kept: Vec<u8> = []
+            kept.push_bytes(line)
+            first = .Some(kept)
+            continue
+        }
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        let name = std.text.from_utf8_lossy(line[0..colon])
+        let rest = std.bytes.trim_ascii(line[std.num.min(colon + 1, line.len())..line.len()])
+        if colon == line.len() || !token(name) || !rest.all({ c => value(c) }) || headers.len() == HEADERS_MAX {
+            return .None
+        }
+        let said: Vec<u8> = []
+        said.push_bytes(rest)
+        headers.push((name, said))
+    }
+    .None
+}
+
+/// A byte a header's value may hold.
+priv fn value(c: u8) -> bool {
+    c == '\t' || (c >= 32 && c != 127)
+}
+
+/// A method, or a header's name.
+priv fn token(s: str) -> bool {
+    !s.is_empty() && std.bytes.of_str(s).all({ c => std.text.is_ascii_alnum(c) || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~' })
+}
+
+/// A request's target: no space in it, and no control character.
+priv fn target(s: str) -> bool {
+    !s.is_empty() && std.bytes.of_str(s).all({ c => c > 32 && c != 127 })
+}
+
+priv fn version(s: str) -> bool {
+    s == "HTTP/1.1" || s == "HTTP/1.0"
+}
+
+/// What follows a head with `headers`: its body's framing. A request with
+/// neither length has none; a response with neither runs to the close.
+priv fn body(headers: [(str, Vec<u8>)], request: bool) -> Option<State> {
+    if header(headers, "transfer-encoding") is .Some(te) {
+        let te = (try std.text.from_utf8(te)).ok()?
+        return if base.trimmed(std.text.ascii_lower_str(te)).ends_with("chunked") { .Some(State.Chunked(.Size)) } else { .None }
+    }
+    match header(headers, "content-length") {
+        .Some(len) => {
+            let len = nums.read_u64(base.trimmed((try std.text.from_utf8(len)).ok()?))?
+            .Some(if len == 0 { State.Head } else { State.Body(len) })
+        }
+        .None => .Some(if request { State.Head } else { State.Opaque }),
+    }
+}
+
+priv fn header(headers: [(str, Vec<u8>)], name: str) -> Option<Vec<u8>> {
+    seq.find(headers, { h => std.text.eq_ignore_ascii_case(h.0, name) }).map({ move h => h.1.clone() })
+}
+
+/// Follows a chunked body through `bytes` from `at`: what it is in once they
+/// are read, or once it ended or cannot be followed.
+priv fn Framer.chunked(mut me: Framer, chunk: Chunk, bytes: [u8], mut at: u64) -> State {
+    let chunk = chunk
+    while at < bytes.len() {
+        let left_of = bytes.len() - at
+        match chunk {
+            .Size => {
+                let lf = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+                if lf == bytes.len() {
+                    me.held.push_bytes(bytes[at..lf])
+                    at = lf
+                    if me.held.len() > 1024 {
+                        me.held = []
+                        return .Opaque
+                    }
+                    return .Chunked(.Size)
+                }
+                me.held.push_bytes(bytes[at..lf + 1])
+                at = lf + 1
+                let line = std.text.from_utf8_lossy(me.held)
+                me.held = []
+                let hex = base.trimmed(line.split(";")[0])
+                let .Ok(size) = try ints.u64_radix(hex, 16) else { return .Opaque }
+                chunk = if size == 0 { Chunk.Trailers } else { .Data(size) }
+            }
+            .Data(left) => {
+                let n = std.num.min(left, left_of)
+                at += n
+                chunk = if left == n { Chunk.DataEnd(2) } else { .Data(left - n) }
+            }
+            .DataEnd(left) => {
+                let n = std.num.min(left.to_u64(), left_of)
+                at += n
+                chunk = if left.to_u64() == n { Chunk.Size } else { .DataEnd(left - n.to_u8()) }
+            }
+            .Trailers => {
+                let before = me.held.len()
+                me.held.push_bytes(bytes[at..bytes.len()])
+                // the empty line that ends them: right away, or after trailers
+                let end = if std.bytes.starts_with(me.held, b"\r\n") { Option.Some(2u64) } else { find(me.held, before, b"\r\n\r\n").map({ move i => i + 4 }) }
+                if end is .Some(end) {
+                    // what of these bytes the trailers' end took
+                    at += end - before
+                    me.held = []
+                    return .Head
+                }
+                at = bytes.len()
+                if me.held.len() > HEAD_MAX {
+                    me.held = []
+                    return .Opaque
+                }
+            }
+        }
+    }
+    .Chunked(chunk)
+}
+
+/// Where `needle` starts in `haystack`, whose first `before` bytes were
+/// looked through already.
+priv fn find(haystack: [u8], before: u64, needle: [u8]) -> Option<u64> {
+    let at = before - std.num.min(before, needle.len() - 1)
+    while at + needle.len() <= haystack.len() {
+        if haystack[at..at + needle.len()] == needle {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+/// A request and its answer, as the node's log says it.
+fn said(method: str, path: str, status: u16, took_ms: u64) -> str {
+    "[front] $method ${base.first_chars(path, 200)} $status (${took_ms}ms)\n"
+}

@@ -1,0 +1,348 @@
+/// Master's push is the one gate before the preview (.github/workflows/
+/// ci.yml). These run two of its steps, read from the workflows, against a
+/// fake `gh` that answers from canned API bodies and applies each call's
+/// own `--jq`:
+///
+/// - images.yml's `changes` compares a master push with the newest master
+///   commit the workflow passed on, never the push's `before`: a push
+///   whose waiting run a newer one replaced never ran, and its image
+///   change is the newer run's to test (Codex review of #1118).
+/// - ci.yml's `master-red` names what failed, and says the preview keeps
+///   its last deploy only when the deploy never started.
+/// - ci.yml's `proven` names, for production, master's run of this very
+///   commit that kept its build, whose cell the deploy ships: never
+///   another commit's, nor one whose artifact is gone.
+namespace fragment.xtask.ci_gate
+
+/// A run's scratch: the fake `gh` on its PATH, the bodies it answers with
+/// (`answers/<path with / as _>`), the calls it was asked, and the files a
+/// step writes to.
+priv struct Scratch {
+    priv dir: str,
+}
+
+priv fn Scratch.new(name: str) -> Scratch needs { task.All } {
+    let dir = paths.join(os.temp_dir(), "ci-gate-$name-${os.pid()}-${sh.nanos()}")
+    base.sure(try sh.create_dir_all(paths.join(dir, "bin")), "the folder is made")
+    base.sure(try sh.create_dir_all(paths.join(dir, "answers")), "the folder is made")
+    let gh = paths.join(dir, "bin/gh")
+    base.sure(try sh.write_text(gh, r#"#!/usr/bin/env bash
+set -eu
+printf '%s\n' "$*" >> "$ASKED"
+args=("$@"); expr=""; path=""
+for ((i = 1; i < ${#args[@]}; i++)); do
+  case "${args[i]}" in
+    --jq) expr=${args[i+1]}; i=$((i + 1)) ;;
+    -X | -f) i=$((i + 1)) ;;
+    --paginate) ;;
+    *) path=${args[i]} ;;
+  esac
+done
+[ "${args[0]}" = api ] || { echo "unexpected: gh $*" >&2; exit 2; }
+body=$(cat "$ANSWERS/${path//\//_}" 2> /dev/null) || { echo "HTTP 502: $path" >&2; exit 1; }
+if [ -n "$expr" ]; then jq -r "$expr" <<< "$body"; else printf '%s\n' "$body"; fi
+"#), "the fake gh is written")
+    base.sure(try sh.set_mode(gh, 0o755), "it may run")
+    assert ((try sh.output(proc.Command.new("jq").arg("--version"))) is .Ok(o) && o.status.success()) // the fake gh runs jq, which is not installed
+    Scratch { dir }
+}
+
+priv fn Scratch.answer(me: Scratch, path: str, move body: std.json.Value) needs { task.All } {
+    base.sure(try sh.write_text(paths.join(paths.join(me.dir, "answers"), path.replace("/", "_")), body.encode()), "the answer is written")
+}
+
+/// `script` run with the fake `gh` and `env`, GITHUB_OUTPUT and
+/// GITHUB_STEP_SUMMARY in the scratch.
+priv fn Scratch.run(me: Scratch, script: str, env: [(str, str)]) -> proc.Output needs { task.All } {
+    let cmd = proc.Command.new("bash")
+        .args(["-c", script.clone()])
+        .env("PATH", "${paths.join(me.dir, "bin")}:${os.env("PATH") ?? ""}")
+        .env("ASKED", paths.join(me.dir, "asked"))
+        .env("ANSWERS", paths.join(me.dir, "answers"))
+        .env("GITHUB_OUTPUT", paths.join(me.dir, "output"))
+        .env("GITHUB_STEP_SUMMARY", paths.join(me.dir, "summary"))
+        .env("GITHUB_REPOSITORY", "owner/repo")
+        .env("GITHUB_RUN_ID", "41")
+        .env("GITHUB_RUN_ATTEMPT", "1")
+        .env("GITHUB_SHA", std.text.repeat("c", 40))
+    for (k, v) in env {
+        cmd = cmd.env(k, v)
+    }
+    base.sure(try sh.output(cmd), "bash runs")
+}
+
+priv fn Scratch.read(me: Scratch, name: str) -> str needs { task.All } {
+    sh.read_text(paths.join(me.dir, name)) catch { _ => "" }
+}
+
+priv fn Scratch.free(me: Scratch) needs { task.All } {
+    let _ = try sh.remove_dir_all(me.dir)
+}
+
+priv fn said(out: proc.Output) -> str {
+    "${sh.text(out.stdout)}${sh.text(out.stderr)}"
+}
+
+priv fn git(dir: str, args: [str]) -> str needs { task.All } {
+    let out = base.sure(try sh.output(proc.Command.new("git").args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"]).args(args).current_dir(dir)), "git runs")
+    assert out.status.success() // git {args:?}: {}
+    "${base.trim(sh.text(out.stdout))}"
+}
+
+/// `path` written and committed in `dir`: the commit.
+priv fn commit(dir: str, path: str, text: str, message: str) -> str needs { task.All } {
+    base.sure(try sh.write_text(paths.join(dir, path), text), "written")
+    let _ = git(dir, ["add", path.clone()])
+    let _ = git(dir, ["commit", "-qm", message.clone()])
+    git(dir, ["rev-parse", "HEAD"])
+}
+
+priv fn base_step() -> str needs { task.All } {
+    fragment.xtask.ci_caches.step_script("images.yml", "changes", "the newest master commit this workflow passed on")
+}
+
+/// Valid, the case the review found: while master's run of A is under
+/// way, B changes the bridge and waits, and C, a change to the shell
+/// alone, replaces B's waiting run. C's run compares with A, the newest
+/// commit the workflow passed on (B never ran), so B's image change is in
+/// its diff; the push's `before`, B, would have left it out.
+test "a master push compares with the newest commit its workflow passed on" {
+    provide { task.Host } {
+    let repo = Scratch.new("repo")
+    defer repo.free()
+    let dir = paths.join(repo.dir, "git")
+    sh.create_dir_all(paths.join(dir, "images/bridge"))?
+    sh.create_dir_all(paths.join(dir, "cell/shell"))?
+    let _ = git(dir, ["init", "-q"])
+    let a = commit(dir, "images/bridge/engine.rs", "a", "A")
+    let b = commit(dir, "images/bridge/engine.rs", "b", "B: the bridge")
+    let c = commit(dir, "cell/shell/shell.js", "c", "C: the shell")
+
+    let s = Scratch.new("base")
+    defer s.free()
+    s.answer("repos/owner/repo/actions/runs/41", js.obj([("id", js.of(41i64)), ("workflow_id", js.of(7i64))]))
+        // as the API lists the workflow's green master pushes, newest first:
+        // A's passed, B's was replaced before it ran, C's is this one
+    s.answer("repos/owner/repo/actions/workflows/7/runs", js.obj([
+        ("total_count", js.of(1i64)),
+        ("workflow_runs", js.list([js.obj([("id", js.of(40i64)), ("head_sha", js.of(a)), ("conclusion", js.text("success"))])])),
+    ]))
+    let out = s.run(base_step(), [])
+    assert out.status.success() // {}
+    assert base.trim(s.read("output")) == "sha=$a"
+    let asked = s.read("asked")
+    for want in ["-f branch=master", "-f event=push", "-f status=success", "-f per_page=1"] {
+        assert asked.contains(want) // the runs asked for are {want}: {asked}
+    }
+    assert git(dir, ["diff", "--name-only", "$a..$c"]).lines().any({ f => f == "images/bridge/engine.rs" }) // C's run tests B's bridge change: {}
+    assert !git(dir, ["diff", "--name-only", "$b..$c"]).lines().any({ f => f.starts_with("images/") }) // the push's `before` would not: {}
+    }
+}
+
+/// Invalid: with no green master run to name (none listed, one without a
+/// commit, a malformed one, or an API that fails), the step fails and names
+/// no base, so `changes` fails and every job runs.
+test "with no passed run to name every job runs" {
+    provide { task.Host } {
+    let answers: Vec<Option<std.json.Value>> = [.Some(js.obj([("total_count", js.of(0i64)), ("workflow_runs", js.list([]))])), .Some(js.obj([("workflow_runs", js.list([js.obj([("id", js.of(40i64))])]))])), .Some(js.obj([("workflow_runs", js.list([js.obj([("head_sha", js.text("not-a-sha"))])]))])), .None]
+    for runs in answers {
+        let s = Scratch.new("none")
+        defer s.free()
+        s.answer("repos/owner/repo/actions/runs/41", js.obj([("workflow_id", js.of(7i64))]))
+        if runs is .Some(runs) {
+            s.answer("repos/owner/repo/actions/workflows/7/runs", runs.clone())
+        }
+        let out = s.run(base_step(), [])
+        assert !out.status.success() // {runs:?}: {}
+        assert !s.read("output").contains("sha=") // {runs:?}: {}
+    }
+    }
+}
+
+priv fn red_step() -> str needs { task.All } {
+    fragment.xtask.ci_caches.step_script("ci.yml", "master-red", "name what failed")
+}
+
+priv fn jobs(list: [(str, str)]) -> std.json.Value {
+    js.obj([
+        ("total_count", js.of(list.len())),
+        ("jobs", js.list(seq.map(list, { pair => let (name, conclusion) = pair; js.obj([
+        ("name", js.of(name)),
+        ("conclusion", js.of(conclusion)),
+        ("html_url", js.of("https://example.com/${name.replace(" ", "-")}")),
+    ])
+    }))),
+    ])
+}
+
+priv const JOBS: str = "repos/owner/repo/actions/runs/41/attempts/1/jobs"
+
+/// Valid: a red gate (a shard failed, so `e2e` did, and the deploy never
+/// started) names those jobs, and only then says the preview keeps its
+/// last deploy. The step is red itself, its annotation naming them.
+test "a red gate names what failed and the preview it left" {
+    provide { task.Host } {
+        let s = Scratch.new("skipped")
+        defer s.free()
+        s.answer(JOBS, jobs([("check", "success"), ("e2e shard 3/5", "failure"), ("e2e", "failure"), ("preview-image", "success"), ("deploy", "skipped")]))
+        let out = s.run(red_step(), [("DEPLOY", "skipped")])
+        assert !out.status.success()
+        let summary = s.read("summary")
+        assert summary.starts_with("### Preview not deployed\n") // {summary}
+        assert summary.contains("the preview keeps its last deploy") // {summary}
+        assert summary.contains("- [e2e shard 3/5](https://example.com/e2e-shard-3/5): failure") && summary.contains("- [e2e](https://example.com/e2e): failure") // {summary}
+        assert !summary.contains("[check]") && !summary.contains("[preview-image]") // {summary}
+        assert said(out).contains("::error title=Preview not deployed::e2e shard 3/5, e2e") // {}
+    }
+}
+
+/// Invalid to claim: a deploy that started and did not end green either
+/// rolled back to the release before (verified, and failed all the same)
+/// or is stuck forward-only with this release live (rollout.rs); a
+/// cancelled one, either or neither. None says the preview kept its last
+/// deploy: each points at the deploy's log.
+test "a deploy that started claims no preview" {
+    provide { task.Host } {
+        for result in ["failure", "cancelled"] {
+            let s = Scratch.new(result)
+            defer s.free()
+            s.answer(JOBS, jobs([("check", "success"), ("e2e", "success"), ("preview-image", "success"), ("deploy", result.clone())]))
+            let out = s.run(red_step(), [("DEPLOY", result.clone())])
+            assert !out.status.success()
+            let summary = s.read("summary")
+            assert summary.starts_with("### Preview deploy $result\n") // {summary}
+            assert !summary.contains("keeps its last deploy") // {result}: {summary}
+            assert summary.contains("rolled back to the release before, or is stuck forward-only") && summary.contains("only its log says which") // {summary}
+            assert summary.contains("- [deploy](https://example.com/deploy): $result") // {summary}
+        }
+    }
+}
+
+/// Invalid input: when this run's jobs cannot be read, the step still
+/// says what it knows of the preview and fails, rather than stopping
+/// before its summary.
+test "an unread job list still says what the preview runs" {
+    provide { task.Host } {
+        let s = Scratch.new("unread")
+        defer s.free()
+        let out = s.run(red_step(), [("DEPLOY", "skipped")])
+        assert !out.status.success()
+        let summary = s.read("summary")
+        assert summary.contains("### Preview not deployed") && summary.contains("this run's jobs could not be read") // {summary}
+    }
+}
+
+priv fn proven_step() -> str needs { task.All } {
+    fragment.xtask.ci_caches.step_script("ci.yml", "proven", "find the run that proved this tree")
+}
+
+/// A run of this workflow, as the API gives one.
+priv fn run_of(id: u64, head: str) -> std.json.Value {
+    js.obj([
+        ("id", js.of(id)),
+        ("html_url", js.of("https://example.com/runs/$id")),
+        ("run_attempt", js.of(1i64)),
+        ("workflow_id", js.of(7i64)),
+        ("status", js.text("completed")),
+        ("conclusion", js.text("success")),
+        ("event", js.text("push")),
+        ("head_branch", js.text("master")),
+        ("head_sha", js.of(head)),
+        ("head_repository", js.obj([("full_name", js.text("owner/repo"))])),
+    ])
+}
+
+/// A scratch whose API knows this run (41, of `GITHUB_SHA`, all c's, whose
+/// tree is all e's) and, as `tested`, the runs that recorded that tree.
+priv fn proven_scratch(name: str, tested: [u64]) -> Scratch needs { task.All } {
+    let s = Scratch.new(name)
+    s.answer("repos/owner/repo/actions/runs/41", js.obj([("workflow_id", js.of(7i64))]))
+    s.answer("repos/owner/repo/git/commits/${std.text.repeat("c", 40)}", js.obj([("tree", js.obj([("sha", js.of(std.text.repeat("e", 40)))]))]))
+    s.answer("repos/owner/repo/actions/artifacts", js.obj([("artifacts", js.list(seq.map(tested, { id => js.obj([("workflow_run", js.obj([("id", js.of(id))]))]) })))]))
+    s
+}
+
+/// What the step said it found: (`proven`, `build-run`).
+priv fn proven_outputs(s: Scratch, out: proc.Output) -> (str, str) needs { task.All } {
+    assert out.status.success() // {}
+    let output = s.read("output")
+    (said_of(output, "proven"), said_of(output, "build-run"))
+}
+
+priv fn said_of(output: str, key: str) -> str {
+    let l = seq.find(output.lines(), { l => l.starts_with("$key=") }) ?? base.broken("no $key: $output")
+    l[key.len() + 1..].clone()
+}
+
+/// Valid: production's push of a commit master's run tested and kept the
+/// build of: the deploy ships that run's (`build-run`), asked for by name,
+/// and e2e-build need not run.
+test "production ships the build master kept of its commit" {
+    provide { task.Host } {
+        let s = proven_scratch("kept", [])
+        defer s.free()
+        s.answer("repos/owner/repo/actions/workflows/7/runs", js.obj([("workflow_runs", js.list([js.obj([("id", js.of(40i64))])]))]))
+        s.answer("repos/owner/repo/actions/runs/40", run_of(40, std.text.repeat("c", 40)))
+        s.answer("repos/owner/repo/actions/runs/40/artifacts", js.obj([
+            ("total_count", js.of(1i64)),
+            ("artifacts", js.list([js.obj([("name", js.text("e2e-build")), ("expired", js.yes(false))])])),
+        ]))
+        let out = s.run(proven_step(), [("GITHUB_REF", "refs/heads/production")])
+        assert proven_outputs(s, out) == ("true", "40") // {}
+        assert s.read("asked").contains("actions/runs/40/artifacts -f name=e2e-build") // {}
+    }
+}
+
+/// Invalid to ship: on production, a proof whose build is gone (expired,
+/// or the API failing to say), or that is another commit's of the same
+/// tree, names no build-run: e2e-build builds this commit's. Master's
+/// push always builds its own, and asks for no run's artifact; with no
+/// proof, nothing is proven and nothing named.
+test "no other commits build ships and master builds its own" {
+    provide { task.Host } {
+        let this = std.text.repeat("c", 40)
+        let other = std.text.repeat("d", 40)
+        let builds: Vec<(str, Option<std.json.Value>)> = [("expired", .Some(js.obj([("artifacts", js.list([js.obj([("name", js.text("e2e-build")), ("expired", js.yes(true))])]))]))), ("none-kept", .Some(js.obj([("artifacts", js.list([]))]))), ("api-down", .None)]
+        for (name, kept) in builds {
+            let s = proven_scratch(name, [])
+            defer s.free()
+            s.answer("repos/owner/repo/actions/workflows/7/runs", js.obj([("workflow_runs", js.list([js.obj([("id", js.of(40i64))])]))]))
+            s.answer("repos/owner/repo/actions/runs/40", run_of(40, this))
+            if kept is .Some(kept) {
+                s.answer("repos/owner/repo/actions/runs/40/artifacts", kept.clone())
+            }
+            let out = s.run(proven_step(), [("GITHUB_REF", "refs/heads/production")])
+            assert proven_outputs(s, out) == ("true", "") // {name}: {}
+            assert said(out).contains("e2e-build builds it for the deploy") // {name}: {}
+        }
+
+        // another commit of the same tree proved it: proven, but its build is not this commit's
+        let s = proven_scratch("other-commit", [40])
+        defer s.free()
+        s.answer("repos/owner/repo/actions/workflows/7/runs", js.obj([("workflow_runs", js.list([]))]))
+        s.answer("repos/owner/repo/actions/runs/40", run_of(40, "$other"))
+        s.answer("repos/owner/repo/git/commits/$other", js.obj([("tree", js.obj([("sha", js.of(std.text.repeat("e", 40)))]))]))
+        s.answer("repos/owner/repo/actions/runs/40/artifacts", js.obj([("artifacts", js.list([js.obj([("name", js.text("e2e-build")), ("expired", js.yes(false))])]))]))
+        let out = s.run(proven_step(), [("GITHUB_REF", "refs/heads/production")])
+        assert proven_outputs(s, out) == ("true", "") // {}
+        assert !s.read("asked").contains("/artifacts -f name=e2e-build") // {}
+
+        for head in [this.clone(), other.clone()] {
+            let s = proven_scratch("master", [40])
+            defer s.free()
+            s.answer("repos/owner/repo/actions/runs/40", run_of(40, head))
+            s.answer("repos/owner/repo/git/commits/$other", js.obj([("tree", js.obj([("sha", js.of(std.text.repeat("e", 40)))]))]))
+            s.answer("repos/owner/repo/actions/runs/40/artifacts", js.obj([("artifacts", js.list([js.obj([("name", js.text("e2e-build")), ("expired", js.yes(false))])]))]))
+            let out = s.run(proven_step(), [("GITHUB_REF", "refs/heads/master")])
+            assert proven_outputs(s, out) == ("true", "") // {}
+            assert !s.read("asked").contains("/artifacts -f name=e2e-build") // {}
+        }
+
+        let s = proven_scratch("unproven", [])
+        defer s.free()
+        s.answer("repos/owner/repo/actions/workflows/7/runs", js.obj([("workflow_runs", js.list([]))]))
+        let out = s.run(proven_step(), [("GITHUB_REF", "refs/heads/production")])
+        assert proven_outputs(s, out) == ("false", "") // {}
+        assert said(out).contains("testing it first") // {}
+    }
+}

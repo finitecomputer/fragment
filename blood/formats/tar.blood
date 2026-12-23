@@ -1,0 +1,526 @@
+/// Tar archives in memory, as the crate `tar` 0.4.46 reads and writes them:
+/// what crates/core, crates/devstack, crates/e2e and xtask use of it. A port
+/// of that crate's code (LICENSE-tar.txt), its error words with it.
+///
+/// Reading: old, ustar and GNU headers, GNU long names and links, and PAX's
+/// path, linkpath, size, uid and gid. Writing: GNU headers, with long names
+/// and links. Not here: GNU sparse files, refused by name when read and
+/// written whole; and files on a disk, which its caller reads and writes
+/// (`unpack_in`'s rule for where an entry may go is `Entry.place`).
+namespace fragment.formats.tar
+
+pub const BLOCK_SIZE: u64 = 512
+
+/// Why an archive is not read, or an entry not written.
+@derive(Eq, Show)
+pub struct Error { pub says: str }
+
+priv fn other(says: str) -> Error { Error { says: says.clone() } }
+
+@derive(Copy, Eq, Show)
+pub enum EntryType {
+    Regular, Link, Symlink, Char, Block, Directory, Fifo, Continuous,
+    GNULongName, GNULongLink, GNUSparse, XGlobalHeader, XHeader,
+    Other(u8),
+}
+
+pub fn EntryType.new(byte: u8) -> EntryType {
+    match byte {
+        0 | '0' => .Regular,
+        '1' => .Link,
+        '2' => .Symlink,
+        '3' => .Char,
+        '4' => .Block,
+        '5' => .Directory,
+        '6' => .Fifo,
+        '7' => .Continuous,
+        'x' => .XHeader,
+        'g' => .XGlobalHeader,
+        'L' => .GNULongName,
+        'K' => .GNULongLink,
+        'S' => .GNUSparse,
+        b => .Other(b),
+    }
+}
+
+pub fn EntryType.as_byte(t: EntryType) -> u8 {
+    match t {
+        .Regular => '0',
+        .Link => '1',
+        .Symlink => '2',
+        .Char => '3',
+        .Block => '4',
+        .Directory => '5',
+        .Fifo => '6',
+        .Continuous => '7',
+        .XHeader => 'x',
+        .XGlobalHeader => 'g',
+        .GNULongName => 'L',
+        .GNULongLink => 'K',
+        .GNUSparse => 'S',
+        .Other(b) => b,
+    }
+}
+
+/// A field of the header: where it begins and how long it is.
+@derive(Copy)
+priv struct Field { at: u64, len: u64 }
+
+priv const NAME: Field = Field { at: 0, len: 100 }
+priv const MODE: Field = Field { at: 100, len: 8 }
+priv const UID: Field = Field { at: 108, len: 8 }
+priv const GID: Field = Field { at: 116, len: 8 }
+priv const SIZE: Field = Field { at: 124, len: 12 }
+priv const MTIME: Field = Field { at: 136, len: 12 }
+priv const CKSUM: Field = Field { at: 148, len: 8 }
+priv const KIND: u64 = 156
+priv const LINKNAME: Field = Field { at: 157, len: 100 }
+priv const DEV_MAJOR: Field = Field { at: 329, len: 8 }
+priv const DEV_MINOR: Field = Field { at: 337, len: 8 }
+priv const PREFIX: Field = Field { at: 345, len: 155 }
+
+/// One header block.
+pub struct Header { priv bytes: Vec<u8> }
+
+/// A GNU header, all its fields empty but its time, which is 0.
+pub fn Header.new_gnu() -> Header {
+    let h = Header { bytes: Vec.filled(BLOCK_SIZE, 0u8) }
+    let _ = std.slice.copy_bytes(mut h.bytes[257..265], b"ustar  \0")
+    h.set_mtime(0)
+    h
+}
+
+pub fn Header.as_bytes(h: Header) -> [u8] { h.bytes }
+
+priv fn Header.is_ustar(h: Header) -> bool { h.bytes[257..265] == b"ustar\x0000" }
+
+priv fn Header.is_gnu(h: Header) -> bool { h.bytes[257..265] == b"ustar  \0" }
+
+priv fn Header.field(h: Header, f: Field) -> [u8] { h.bytes[f.at..f.at + f.len] }
+
+/// A text field's bytes, up to its first NUL.
+priv fn Header.text(h: Header, f: Field) -> [u8] {
+    h.bytes[f.at..std.bytes.find_byte(h.bytes, f.at, f.at + f.len, 0)]
+}
+
+/// The path the header itself holds; its entry may have a longer one.
+pub fn Header.path_bytes(h: Header) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if h.is_ustar() {
+        let prefix = h.text(PREFIX)
+        if prefix.len() > 0 {
+            out.push_bytes(prefix)
+            out.push('/')
+        }
+    }
+    out.push_bytes(h.text(NAME))
+    out
+}
+
+priv fn Header.path_lossy(h: Header) -> str { std.text.from_utf8_lossy(h.path_bytes()) }
+
+pub fn Header.entry_type(h: Header) -> EntryType { EntryType.new(h.bytes[KIND]) }
+
+pub fn Header.size(h: Header) -> u64 fails { Error } { h.number(SIZE, "size")? }
+
+pub fn Header.uid(h: Header) -> u64 fails { Error } { h.number(UID, "uid")? }
+
+pub fn Header.gid(h: Header) -> u64 fails { Error } { h.number(GID, "gid")? }
+
+pub fn Header.mtime(h: Header) -> u64 fails { Error } { h.number(MTIME, "mtime")? }
+
+/// The low 32 bits of the mode, as the crate keeps them.
+pub fn Header.mode(h: Header) -> u32 fails { Error } { (h.octal(MODE, "mode")? & 0xffff_ffff).to_u32() }
+
+pub fn Header.cksum(h: Header) -> u32 fails { Error } { (h.octal(CKSUM, "cksum")? & 0xffff_ffff).to_u32() }
+
+priv fn Header.octal(h: Header, f: Field, what: str) -> u64 fails { Error } {
+    octal_from(h.field(f)) catch { e => fail other("${e.says} when getting ${what} for ${h.path_lossy()}") }
+}
+
+/// A number in octal text, or in base 256 when its first bit is set.
+priv fn Header.number(h: Header, f: Field, what: str) -> u64 fails { Error } {
+    let b = h.field(f)
+    if b[0] & 128 == 0 { return h.octal(f, what)? }
+    // an 8-byte field is read whole but for that bit, a longer one's last 8
+    let n: u64 = if f.len == 8 { (b[0] ^ 128).to_u64() } else { 0 }
+    for i in (if f.len == 8 { 1u64 } else { f.len - 8 })..f.len { n = n << 8 | b[i].to_u64() }
+    n
+}
+
+priv fn octal_from(field: [u8]) -> u64 fails { Error } {
+    let cut = field[0..std.bytes.find_byte(field, 0, field.len(), 0)]
+    let text = std.bytes.to_str(cut) catch { _ => fail other("numeric field did not have utf-8 text: ${std.text.from_utf8_lossy(cut)}") }
+    let digits = std.bytes.of_str(text.trim())
+    match radix(digits, 8) { .Some(n) => n, .None => fail other("numeric field was not a number: ${text}") }
+}
+
+/// `u64::from_str_radix`: digits, after a `+` or none, that fit 64 bits.
+priv fn radix(text: [u8], base: u64) -> Option<u64> {
+    let from: u64 = if text.len() > 1 && text[0] == '+' { 1 } else { 0 }
+    if text.len() == from { return .None }
+    let n: u64 = 0
+    for i in from..text.len() {
+        if text[i] < '0' { return .None }
+        let d = (text[i] - '0').to_u64()
+        if d >= base || n > (std.u64.MAX - d) / base { return .None }
+        n = n * base + d
+    }
+    .Some(n)
+}
+
+pub fn Header.set_size(mut h: Header, size: u64) { h.set_number(SIZE, size) }
+
+pub fn Header.set_uid(mut h: Header, uid: u64) { h.set_number(UID, uid) }
+
+pub fn Header.set_gid(mut h: Header, gid: u64) { h.set_number(GID, gid) }
+
+pub fn Header.set_mtime(mut h: Header, mtime: u64) { h.set_number(MTIME, mtime) }
+
+pub fn Header.set_mode(mut h: Header, mode: u32) { h.set_octal(MODE, mode.to_u64()) }
+
+pub fn Header.set_device_major(mut h: Header, major: u32) { h.set_octal(DEV_MAJOR, major.to_u64()) }
+
+pub fn Header.set_device_minor(mut h: Header, minor: u32) { h.set_octal(DEV_MINOR, minor.to_u64()) }
+
+pub fn Header.set_entry_type(mut h: Header, t: EntryType) { h.bytes[KIND] = t.as_byte() }
+
+/// Sets the checksum: the last thing before a header is written.
+pub fn Header.set_cksum(mut h: Header) {
+    let sum = h.sum()
+    h.set_octal(CKSUM, sum.to_u64())
+}
+
+/// Every byte added up, the checksum's own read as spaces.
+priv fn Header.sum(h: Header) -> u32 {
+    let n: u32 = 8 * 32
+    for i in 0..BLOCK_SIZE { if i < CKSUM.at || i >= CKSUM.at + CKSUM.len { n += h.bytes[i].to_u32() } }
+    n
+}
+
+/// Octal digits, zeros before them and a NUL after; those that do not fit
+/// are cut from the front.
+priv fn Header.set_octal(mut h: Header, f: Field, value: u64) {
+    let left = value
+    h.bytes[f.at + f.len - 1] = 0
+    for i in 1..f.len {
+        h.bytes[f.at + f.len - 1 - i] = '0' + (left & 7).to_u8()
+        left = left >> 3
+    }
+}
+
+priv fn Header.set_number(mut h: Header, f: Field, value: u64) {
+    if value < 8_589_934_592 && (value < 2_097_152 || f.len != 8) { h.set_octal(f, value); return }
+    for i in 0..f.len {
+        let shift = (f.len - 1 - i) * 8
+        h.bytes[f.at + i] = if shift < 64 { (value >> shift & 255).to_u8() } else { 0 }
+    }
+    h.bytes[f.at] |= 128
+}
+
+/// Fills the path in: relative, with no `..`, at most 100 bytes.
+pub fn Header.set_path(mut h: Header, path: str) fails { Error } {
+    h.put_path(NAME, path, false, false) catch { e => fail other("${e.says} when setting path for ${h.path_lossy()}") }
+}
+
+/// Fills in where a link points, as it is written, at most 100 bytes.
+pub fn Header.set_link_name(mut h: Header, target: str) fails { Error } {
+    h.put_path(LINKNAME, target, true, false) catch { e => fail other("${e.says} when setting link name for ${h.path_lossy()}") }
+}
+
+/// The path's parts put back together in `f`: no `.` but alone, no empty
+/// ones. `link`: any part is taken. `cut`: the path is the start of a longer
+/// one, whose last part may have been cut to `..`.
+priv fn Header.put_path(mut h: Header, f: Field, path: str, link: bool, cut: bool) fails { Error } {
+    let out: Vec<u8> = []
+    let parts = components(std.bytes.of_str(path))
+    let slash = false
+    let emitted = false
+    for i in 0..parts.len() {
+        let part = parts[i].view_of()
+        if !link {
+            if part == b"/" { fail other("paths in archives must be relative") }
+            if part == b".." && (!cut || i + 1 < parts.len()) { fail other("paths in archives must not have `..`") }
+            if part == b"." && parts.len() != 1 { continue }
+        }
+        if slash { h.put(f, mut out, b"/")? }
+        h.put(f, mut out, part)?
+        slash = part != b"/"
+        emitted = true
+    }
+    if !emitted { fail other("paths in archives must have at least one component") }
+    if path.ends_with("/") { h.put(f, mut out, b"/")? }
+}
+
+/// Writes `more` after `done` in the field, and a NUL after it when it fits.
+priv fn Header.put(mut h: Header, f: Field, mut done: Vec<u8>, more: [u8]) fails { Error } {
+    if more.len() > f.len - done.len() { fail other("provided value is too long") }
+    if std.bytes.find_byte(more, 0, more.len(), 0) < more.len() { fail other("provided value contains a nul byte") }
+    for b in more {
+        h.bytes[f.at + done.len()] = b
+        done.push(b)
+    }
+    if done.len() < f.len { h.bytes[f.at + done.len()] = 0 }
+}
+
+/// A path's parts as Rust's `Path::components` gives them on Unix: `/` for a
+/// root, `.` only first, no empty ones.
+priv fn components(path: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if path.len() > 0 && path[0] == '/' { out.push(owned(b"/")) }
+    let at: u64 = 0
+    while at < path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        let part = path[at..end]
+        if part.len() > 0 && (part != b"." || at == 0) { out.push(owned(part)) }
+        at = end + 1
+    }
+    out
+}
+
+priv fn owned(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    out.push_bytes(b)
+    out
+}
+
+/// Where an entry may be unpacked below a folder (`Entry::unpack_in`).
+@derive(Eq, Show)
+pub enum Place {
+    /// It names the folder itself: nothing to do.
+    Nowhere,
+    /// It has a `..`: not to be unpacked at all.
+    Outside,
+    /// The names from the folder down to it.
+    At(Vec<str>),
+}
+
+/// One member of an archive: its header, and where its data lies.
+pub struct Entry {
+    pub header: Header,
+    /// Its data's length: PAX's when it says one, else its header's.
+    pub size: u64,
+    priv at: u64,
+    priv long_pathname: Option<Vec<u8>>,
+    priv long_linkname: Option<Vec<u8>>,
+    priv pax: Option<Vec<u8>>,
+}
+
+/// Its path: GNU's long name, else PAX's, else its header's.
+pub fn Entry.path_bytes(e: Entry) -> Vec<u8> {
+    if e.long_pathname is .Some(long) { return without_nul(long) }
+    if e.pax is .Some(pax) { if pax_value(pax, b"path", true) is .Some(v) { return v } }
+    e.header.path_bytes()
+}
+
+/// Its path as text, what is not UTF-8 replaced (`to_string_lossy`).
+pub fn Entry.path(e: Entry) -> str { std.text.from_utf8_lossy(e.path_bytes()) }
+
+/// Where a link points, found as its path is; none when it says nowhere.
+pub fn Entry.link_name_bytes(e: Entry) -> Option<Vec<u8>> {
+    if e.long_linkname is .Some(long) { return .Some(without_nul(long)) }
+    if e.pax is .Some(pax) { if pax_value(pax, b"linkpath", true) is .Some(v) { return .Some(v) } }
+    let name = e.header.text(LINKNAME)
+    if name.len() == 0 { .None } else { .Some(owned(name)) }
+}
+
+/// Its data in `archive`, the bytes it was read from: less than its `size`
+/// when the archive ends first, which `Entries.next` then refuses.
+pub fn Entry.data(e: Entry, archive: [u8]) -> [u8] from { archive } {
+    archive[e.at..e.at + std.num.min(e.size, archive.len() - e.at)]
+}
+
+pub fn Entry.place(e: Entry) -> Place {
+    let out: Vec<str> = []
+    for part in components(e.path_bytes()) {
+        if part == b"/" || part == b"." { continue }
+        if part == b".." { return .Outside }
+        out.push(std.text.from_utf8_lossy(part))
+    }
+    if out.len() == 0 { .Nowhere } else { .At(out) }
+}
+
+priv fn without_nul(b: [u8]) -> Vec<u8> {
+    if b.len() > 0 && b[b.len() - 1] == 0 { owned(b[0..b.len() - 1]) } else { owned(b) }
+}
+
+/// The first PAX record of `key`'s value. Records end at an empty line; one
+/// that is malformed ends the search too, unless `lenient` passes over it.
+priv fn pax_value(records: [u8], key: [u8], lenient: bool) -> Option<Vec<u8>> {
+    let at: u64 = 0
+    while at <= records.len() {
+        let end = std.bytes.find_byte(records, at, records.len(), '\n')
+        let line = records[at..end]
+        at = end + 1
+        if line.len() == 0 { return .None }
+        let space = std.bytes.find_byte(line, 0, line.len(), ' ')
+        let said: Option<u64> = if space < line.len() { radix(line[0..space], 10) } else { .None }
+        let from = std.num.min(space + 1, line.len())
+        let equals = std.bytes.find_byte(line, from, line.len(), '=')
+        let sound = said == .Some(line.len() + 1) && equals < line.len()
+        if !sound {
+            if lenient { continue }
+            return .None
+        }
+        if line[from..equals] == key { return .Some(owned(line[equals + 1..])) }
+    }
+    .None
+}
+
+priv fn pax_number(records: [u8], key: [u8]) -> Option<u64> {
+    let Some(v) = pax_value(records, key, false) else { return .None }
+    radix(v, 10)
+}
+
+/// Reads an archive's entries in order. `next` takes the same bytes each
+/// time, the whole archive; after its last entry, or an error, it is none.
+pub struct Entries { priv next_at: u64, priv done: bool }
+
+pub fn Entries.new() -> Entries { Entries { next_at: 0, done: false } }
+
+pub fn Entries.next(mut s: Entries, archive: [u8]) -> Option<Entry> fails { Error } {
+    if s.done { return .None }
+    let got = s.next_entry(archive) catch { e => { s.done = true; fail e } }
+    if got is .None { s.done = true }
+    got
+}
+
+priv fn Entries.next_entry(mut s: Entries, archive: [u8]) -> Option<Entry> fails { Error } {
+    let long_pathname: Option<Vec<u8>> = .None
+    let long_linkname: Option<Vec<u8>> = .None
+    let pax: Option<Vec<u8>> = .None
+    let first = true
+    loop {
+        let found = s.next_raw(archive, pax)?
+        let Some(entry) = found else {
+            if first { return .None }
+            fail other("members found describing a future member but no future member found")
+        }
+        first = false
+        let known = entry.header.is_gnu() || entry.header.is_ustar()
+        let kind = entry.header.entry_type()
+        let end = entry.at + std.num.min(entry.size, archive.len() - entry.at)
+        if known && kind == .GNULongName {
+            if long_pathname is .Some(_) { fail other("two long name entries describing the same member") }
+            let held = owned(archive[entry.at..end])
+            long_pathname = .Some(held)
+        } else if known && kind == .GNULongLink {
+            if long_linkname is .Some(_) { fail other("two long name entries describing the same member") }
+            let held = owned(archive[entry.at..end])
+            long_linkname = .Some(held)
+        } else if known && kind == .XHeader {
+            if pax is .Some(_) { fail other("two pax extensions entries describing the same member") }
+            let held = owned(archive[entry.at..end])
+            pax = .Some(held)
+        } else {
+            if kind == .GNUSparse { fail other("a sparse file, which is not read") }
+            return .Some(Entry { header: entry.header, size: entry.size, at: entry.at, long_pathname, long_linkname, pax })
+        }
+    }
+}
+
+priv fn Entries.next_raw(mut s: Entries, archive: [u8], pax: Option<Vec<u8>>) -> Option<Entry> fails { Error } {
+    if s.next_at > archive.len() { fail other("unexpected EOF during skip") }
+    let left = archive.len() - s.next_at
+    if left == 0 { return .None }
+    if left < BLOCK_SIZE { fail other("failed to read entire block") }
+    let header = Header { bytes: owned(archive[s.next_at..s.next_at + BLOCK_SIZE]) }
+    let blank = true
+    for b in header.bytes { if b != 0 { blank = false; break } }
+    if blank { return .None }
+    s.next_at += BLOCK_SIZE
+    if header.sum() != header.cksum()? { fail other("archive header checksum mismatch") }
+    let extends = match header.entry_type() { .GNULongName | .GNULongLink | .XHeader | .XGlobalHeader => true, _ => false }
+    let said: Option<u64> = .None
+    if pax is .Some(records) {
+        if !extends {
+            said = pax_number(records, b"size")
+            if pax_number(records, b"uid") is .Some(uid) { header.set_uid(uid) }
+            if pax_number(records, b"gid") is .Some(gid) { header.set_gid(gid) }
+        }
+    }
+    let own = header.size()?
+    let size = said ?? own
+    let at = s.next_at
+    // its data, to the next whole block
+    if size > std.u64.MAX - (BLOCK_SIZE - 1) { fail other("size overflow") }
+    let blocks = (size + BLOCK_SIZE - 1) / BLOCK_SIZE * BLOCK_SIZE
+    if blocks > std.u64.MAX - s.next_at { fail other("size overflow") }
+    s.next_at += blocks
+    .Some(Entry { header, size, at, long_pathname: .None, long_linkname: .None, pax: .None })
+}
+
+/// Writes an archive, an entry at a time.
+pub struct Builder { priv out: Vec<u8> }
+
+pub fn Builder.new() -> Builder { Builder { out: [] } }
+
+/// A file, or a folder with no data, at `path`, its header's path and
+/// checksum filled in here. The header says its size.
+pub fn Builder.append_data(mut b: Builder, mut header: Header, path: str, data: [u8]) fails { Error } {
+    b.prepare_path(mut header, path)?
+    header.set_cksum()
+    b.append(header, data)
+}
+
+/// A link at `path` to `target`, its header's type the caller's.
+pub fn Builder.append_link(mut b: Builder, mut header: Header, path: str, target: str) fails { Error } {
+    b.prepare_path(mut header, path)?
+    b.prepare_link(mut header, target)?
+    header.set_cksum()
+    b.append(header, [])
+}
+
+/// A header as it is, and its data in whole blocks.
+pub fn Builder.append(mut b: Builder, header: Header, data: [u8]) {
+    b.out.push_bytes(header.bytes)
+    b.out.push_bytes(data)
+    let over = data.len() % BLOCK_SIZE
+    if over > 0 { for _ in over..BLOCK_SIZE { b.out.push(0) } }
+}
+
+/// The archive, with the two empty blocks that end it.
+pub fn Builder.finish(move b: Builder) -> Vec<u8> {
+    let out = b.out
+    for _ in 0..2 * BLOCK_SIZE { out.push(0) }
+    out
+}
+
+/// The path in the header, or, when it is too long for it, in an entry of
+/// its own before this one, its first 100 bytes in the header.
+priv fn Builder.prepare_path(mut b: Builder, mut header: Header, path: str) fails { Error } {
+    let refused: Option<Error> = try { header.set_path(path)?; .None } catch { e => .Some(e) }
+    let Some(why) = refused else { return }
+    let bytes = std.bytes.of_str(path)
+    if bytes.len() < NAME.len { fail why }
+    let end = NAME.len
+    // no character cut in half
+    while end < bytes.len() && bytes[end] & 0xc0 == 0x80 { end -= 1 }
+    let start = std.text.from_utf8_lossy(bytes[0..end])
+    header.put_path(NAME, start, false, true) catch { e => fail other("${e.says} when setting path for ${header.path_lossy()}") }
+    b.long(.GNULongName, bytes)
+}
+
+priv fn Builder.prepare_link(mut b: Builder, mut header: Header, target: str) fails { Error } {
+    let refused: Option<Error> = try { header.set_link_name(target)?; .None } catch { e => .Some(e) }
+    let Some(why) = refused else { return }
+    let bytes = std.bytes.of_str(target)
+    if bytes.len() < LINKNAME.len { fail why }
+    b.long(.GNULongLink, bytes)
+}
+
+/// An entry holding the next one's long name, a NUL after it.
+priv fn Builder.long(mut b: Builder, kind: EntryType, name: [u8]) {
+    let h = Header.new_gnu()
+    let _ = std.slice.copy_bytes(mut h.bytes[0..13], b"././@LongLink")
+    h.set_mode(0o644)
+    h.set_uid(0)
+    h.set_gid(0)
+    h.set_mtime(0)
+    h.set_size(name.len() + 1)
+    h.set_entry_type(kind)
+    h.set_cksum()
+    let data = owned(name)
+    data.push(0)
+    b.append(h, data)
+}

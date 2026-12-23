@@ -1,0 +1,280 @@
+/// The box's plan and state: a deployment, its connections, doors and
+/// messengers, and where its data may be. What the tests share is in
+/// `stack/support_tests.blood`.
+namespace fragment.box.stack
+
+/// Goal: the box's node is configured as a deployment, never as dev:
+/// no local egress (apps' jobs reach public addresses only), no fakes'
+/// URLs (Workers AI, mail, WorkOS, Stripe), no test levers, sign-in
+/// through its own door, its release named, its prices at list (no
+/// hosted fee or margin: FIN-1238), its secrets in its state directory
+/// and none in its variables. The release's own files are only read.
+/// Restart: a second plan keeps every secret it made.
+test "the box is a deployment not dev" {
+    provide { task.Host } {
+        let root = scratch()
+        let release = a_release(root)
+        let config = a_config(root)
+        let state = State { root: config.state_dir.clone() }
+        state.prepare(release)?
+        let vars = vars_of(plan(config, release, state)?.fleet, release, state)?
+        for absent in ["FRAGMENT_EGRESS_LOCAL", "FRAGMENT_AI_URL", "FRAGMENT_MAIL_URL", "STRIPE", "FRAGMENT_TEST_SECRET", "FRAGMENT_PROVIDERS", "s3cret"] {
+            holds(!vars.contains(absent), "$absent in $vars")
+        }
+        for present in ["CODESTORAGE_API_URL=http://127.0.0.1:8792", "CODESTORAGE_ORG=fragment-box", "FRAGMENT_PLATFORM_URL=https://chat.example.net", "FRAGMENT_HOST_SUFFIX=apps.example.net", "WORKOS_API_URL=https://door.example.net", "FRAGMENT_DEPLOY_ID=r1", "FRAGMENT_CLI_VERSION=0.15.26", "FRAGMENT_COMPUTER_IMAGE=hermes", "FRAGMENT_POLL_INTERVAL_S=300", "FRAGMENT_PRICES=list"] {
+            holds(vars.contains(present), "$present not in $vars")
+        }
+        // apps' jobs: the box's own services are refused before a fetch
+        let allow = fragment.core.egress.Allow.default()
+        for private in ["http://127.0.0.1:8802/v1/sys/health", "http://localhost:8804/", "http://[::1]:8790/", "http://100.101.1.2/", "http://192.168.1.10/", "http://openbao/", "http://door.internal/"] {
+            holds((try fragment.core.egress.check(private, vars.contains("FRAGMENT_EGRESS_LOCAL=allow"), allow)).is_err(), "$private is reachable")
+        }
+        assert (try fragment.core.egress.check("https://example.com/", false, allow)).is_ok()
+        // the node's config: the release's files by absolute path, the
+        // computers on the release's image alone
+        let local = json_at(fragment.devstack.local_config(state.node()))
+        assert js.word(local, "main") == "cell/entry.mjs"
+        let cleaner = json_at(fragment.devstack.cleaner_local_config(state.node()))
+        assert js.word(cleaner, "main") == "cell/build/cleaner/index.js" // the disks' cleaner Worker runs the release's build too
+        assert files.read_link(paths.join(state.node(), RELEASE_LINK))? == release.cell() // the node links the release's cell in
+        let containers = js.items(js.at(local, "containers"))
+        assert containers.map({ c => js.word(c, "class_name") }) == [fragment.devstack.COMPUTER_CLASS, fragment.devstack.DOOR_CLASS] // computers and SimpleX doors
+        // the release's pinned image, never a build, and no other
+        assert js.at(containers[0], "images") == json_of("{\"hermes\":{\"image\":\"${release.manifest.computer_image ?? ""}\"}}")
+        assert js.at(containers[1], "images") == json_of("{\"door\":{\"image\":\"${release.manifest.door_image ?? ""}\"}}") // the doors' too
+        assert local.get_view("build").is_none()
+        // its secrets, made once, kept
+        let made: Vec<str> = []
+        for name in ["host-secret", "operator-key", "door-secret", "door-client-secret"] {
+            made.push(files.read_to_string(paths.join(state.secrets(), name))?)
+        }
+        let again = plan(config, release, state)?.fleet
+        assert again.host_secret == made[0]
+        assert (again.workos ?? base.broken("it signs people in")).api_key == made[3]
+        assert (again.operators ?? "").starts_with("npub1")
+        for name in ["operator-key", "door-secret"] {
+            let kept = files.read_to_string(paths.join(state.secrets(), name))?
+            assert made.contains(kept) // a second plan keeps it
+        }
+        files.remove_dir_all(root)?
+    }
+}
+
+/// What the plan of `config` is refused for.
+priv fn plan_refused(config: fragment.box.config.Config, release: fragment.box.release.Release, state: State) -> str needs { task.All } {
+    match (try plan(config, release, state)) {
+        .Ok(_) => base.broken("planned, where it is refused"),
+        .Err(e) => e.says,
+    }
+}
+
+/// Goal: a box offers the connections its config names (FIN-883), each
+/// its row as the release ships it with the org's client id in it, its
+/// secret bound by name and never written in the node's variables, and
+/// their tokens kept in Vaults; a row the release lacks, or a secret
+/// others may read, is refused before anything starts. Replay: planned
+/// again, the same.
+test "a box offers the connections its config names" {
+    provide { task.Host } {
+        let root = scratch()
+        let release = a_release(root)
+        let rows = paths.join(release.dir, fragment.devstack.rows.DIR)
+        files.create_dir_all(rows)?
+        for row in ["google", "slack-user"] {
+            let shipped = paths.join(paths.join(fragment.devstack.repo_root(), fragment.devstack.rows.DIR), "$row.jsonc")
+            let _ = files.copy(shipped, paths.join(rows, "$row.jsonc"))?
+        }
+        let none_named = a_config(root)
+        let secret = paths.join(root, "google-oauth-secret")
+        wrote(secret, "GOCSPX-test-secret\n")
+        moded(secret, 0o600)
+        let google = fragment.box.config.Connection { row: "google", client_id: "123-abc.apps.googleusercontent.com", secret_file: secret.clone(), accounts_max: .Some(2), note: .None }
+        let config = fragment.box.config.Config { connections: [google.clone()], ..none_named.clone() }
+        let state = State { root: config.state_dir.clone() }
+        state.prepare(release)?
+        for _ in 0..2 {
+            let fleet = plan(config, release, state)?.fleet
+            let catalog = js.items(json_of(fleet.providers ?? ""))
+            assert catalog.len() == 1
+            let row = catalog[0].clone()
+            assert js.word(row, "name") == "google" && js.word(row, "kind") == "connection"
+            assert js.at(row, "accounts_max").as_u64() == .Some(2)
+            assert js.word(js.at(row, "connection_oauth"), "client_id") == "123-abc.apps.googleusercontent.com"
+            holds(row.get_view("key").is_none(), "its secret's name is bound, never in the catalog: ${row.encode()}")
+            assert fleet.connection_secret_values == [("google", "GOCSPX-test-secret")]
+            assert fleet.connection_tokens == .Some("vault")
+            let vars = vars_of(fleet, release, state)?
+            holds(vars.contains("FRAGMENT_CONNECTION_TOKENS=vault") && vars.contains("FRAGMENT_PROVIDERS="), vars)
+            assert !vars.contains("GOCSPX-test-secret") // no secret in the node's variables
+        }
+        // none named: none offered, still kept in Vaults
+        let none = plan(none_named, release, state)?.fleet
+        assert none.providers.is_none() && none.connection_secret_values.is_empty()
+        assert none.connection_tokens == .Some("vault")
+        // a row this release lacks
+        let lacking = fragment.box.config.Config { connections: [fragment.box.config.Connection { row: "salesforce", ..google.clone() }], ..none_named.clone() }
+        let e = plan_refused(lacking, release, state)
+        holds(e.contains("connections") && e.contains("salesforce"), e)
+        // a file that is no secret: two lines, or past OpenBao's limit
+        wrote(secret, "line one\nline two\n")
+        let e = plan_refused(config, release, state)
+        holds(e.contains("holds no client secret"), e)
+        wrote(secret, std.text.repeat("x", fragment.devstack.openbao.VALUE_BYTES_MAX + 1))
+        let e = plan_refused(config, release, state)
+        holds(e.contains("holds no client secret"), e)
+        wrote(secret, "GOCSPX-test-secret\n")
+        // a secret others may read
+        moded(secret, 0o644)
+        let e = plan_refused(config, release, state)
+        holds(e.contains("connections.google.client_secret_file") && e.contains("chmod 600"), e)
+        files.remove_dir_all(root)?
+    }
+}
+
+/// The images of the doors' class in the node's config, once `fleet` is
+/// written as its project; none: it has no such class.
+priv fn door_class(fleet: fragment.devstack.Fleet, release: fragment.box.release.Release, state: State) -> Option<std.json.Value> needs { task.All } fails { base.Oops } {
+    let _ = vars_of(fleet, release, state)?
+    let local = json_at(fragment.devstack.local_config(state.node()))
+    for c in js.items(js.at(local, "containers")) {
+        if js.word(c, "class_name") == fragment.devstack.DOOR_CLASS { return .Some(js.at(c, "images").clone()) }
+    }
+    .None
+}
+
+/// `release` as one packed before releases named a doors' image.
+priv fn before_doors(release: fragment.box.release.Release) -> fragment.box.release.Release {
+    let old = release.clone()
+    old.manifest.door_image = .None
+    old
+}
+
+/// Goal (FIN-1289): a box runs SimpleX doors on its release's pinned
+/// image, never a build, and says so; a release packed before releases
+/// named one runs none, its node's config without the doors' class, and
+/// says its people can't link SimpleX. Replay: planned and written
+/// again, the same.
+test "a box runs doors on its releases image alone" {
+    provide { task.Host } {
+        let root = scratch()
+        let release = a_release(root)
+        let config = a_config(root)
+        let state = State { root: config.state_dir.clone() }
+        state.prepare(release)?
+        let image = release.manifest.door_image ?? base.broken("a doors' image")
+        for _ in 0..2 {
+            let fleet = plan(config, release, state)?.fleet
+            assert fleet.doors
+            assert door_class(fleet, release, state)? == .Some(json_of("{\"door\":{\"image\":\"$image\"}}"))
+        }
+        assert doors_said(release) == "SimpleX's, on the engine, a 256 MiB VM for each person who links it, image $image"
+        // a release from before doors: its manifest names no image
+        let old = before_doors(release)
+        let fleet = plan(config, old, state)?.fleet
+        assert !fleet.doors && fleet.door_image.is_none()
+        assert door_class(fleet, release, state)?.is_none() // no doors' class, so no door is started
+        assert doors_said(old) == "none: release r1 names no doors' image, so its people can't link SimpleX"
+        files.remove_dir_all(root)?
+    }
+}
+
+/// The messengers a fleet's cell allows, by id.
+priv fn ids(fleet: fragment.devstack.Fleet) -> Vec<str> {
+    let policy = base.sure((try fragment.core.connectors.Policy.parse(fleet.connectors ?? base.broken("a policy"))), "its policy")
+    seq.map(policy.entries(), { c => c.id.clone() })
+}
+
+/// Goal: a box tells its cell where senders reach its apps' inboxes
+/// only with its public inbox, and allows the messengers its config
+/// names (FIN-1289): unnamed, today's, SimpleX and, with the public
+/// inbox, Slack; never Telegram. `check` and the ready lines say which
+/// are on and off, and, on a release that names no doors' image, that
+/// SimpleX can't run there, whose cell is told so. Replay: planned
+/// again, the same.
+test "a box allows the messengers its config names" {
+    provide { task.Host } {
+        let root = scratch()
+        let release = a_release(root)
+        let off = a_config(root)
+        let state = State { root: off.state_dir.clone() }
+        state.prepare(release)?
+        let inbox = r#""public_inbox": { "url": "https://inbox.tailnet.ts.net" },"#
+        let on = config_with(root, inbox)
+        let slack_alone = config_with(root, "$inbox \"messengers\": [\"slack\"],")
+        let none = config_with(root, r#""messengers": [],"#)
+        for _ in 0..2 {
+            let without = plan(off, release, state)?.fleet
+            assert without.inbox_url.is_none() && ids(without) == ["simplex"]
+            let both = plan(on, release, state)?.fleet
+            assert both.inbox_url == .Some("https://inbox.tailnet.ts.net") && ids(both) == ["simplex", "slack"]
+            assert ids(plan(slack_alone, release, state)?.fleet) == ["slack"]
+            assert ids(plan(none, release, state)?.fleet).is_empty() // none: `[]`
+            assert both.doors // its release names the doors' image
+        }
+        // a release from before doors (its manifest names no image)
+        let old = before_doors(release)
+        assert messengers_said(off, release) == "messengers: SimpleX; off: Telegram, Slack"
+        assert messengers_said(on, release) == "messengers: SimpleX, Slack; off: Telegram"
+        assert messengers_said(off, old) == "messengers: SimpleX; off: Telegram, Slack; SimpleX: not on this release, so Settings doesn't offer it"
+        assert messengers_said(on, old) == "messengers: SimpleX, Slack; off: Telegram; SimpleX: not on this release, so Settings doesn't offer it"
+        assert messengers_said(slack_alone, old) == "messengers: Slack; off: SimpleX, Telegram"
+        assert messengers_said(none, release) == "messengers: none; off: SimpleX, Telegram, Slack"
+        // the cell's variables say it: doors run, so nothing is said of them
+        let now = vars_of(plan(on, release, state)?.fleet, release, state)?
+        holds(now.contains("FRAGMENT_INBOX_URL=https://inbox.tailnet.ts.net"), now)
+        holds(now.contains("\"slack\"") && !now.contains("telegram"), now)
+        holds(!now.contains("FRAGMENT_DOORS"), "it runs doors, so its cell offers SimpleX: $now")
+        let before = vars_of(plan(on, old, state)?.fleet, old, state)?
+        holds(before.contains("FRAGMENT_DOORS=off"), "it runs no doors, so its cell offers no SimpleX: $before")
+        files.remove_dir_all(root)?
+    }
+}
+
+/// Goal: one run at a time on a state, as its owner: a second hold of
+/// its run's lock is refused while the first is held, saying why, and
+/// taken once it is let go (a crash lets it go too); a user other than
+/// the state's owner is refused before anything is made there.
+test "one run at a time as the states owner" {
+    provide { task.Host } {
+        let root = scratch()
+        let state = State { root: paths.join(root, "state") }
+        state.prepare(a_release(root))?
+        let first = state.hold_run()?
+        let second = match move (try state.hold_run()) {
+            .Ok(held) => {
+                held.close()
+                "held twice"
+            }
+            .Err(e) => e.says,
+        }
+        first.close()
+        holds(second.contains("another fragment-box runs") && second.contains("systemctl"), second)
+        let again = state.hold_run()?
+        again.close()
+        assert (try owned_by(state.root, 1000, 1000)).is_ok()
+        let e = why(try owned_by(state.root, 1000, 0))
+        holds(e.contains("belongs to user 1000") && e.contains("runs as user 0"), e)
+        files.remove_dir_all(root)?
+    }
+}
+
+/// Goal: the box's data never lands in a release, and a state directory
+/// others may read is refused.
+test "state lives outside every release" {
+    provide { task.Host } {
+        let root = scratch()
+        let release = a_release(root)
+        let inside = State { root: paths.join(release.dir, "state") }
+        assert why(try inside.prepare(release)).contains("outside every release")
+        let link = paths.join(root, "state-link")
+        files.create_dir_all(paths.join(release.dir, "inside"))?
+        files.symlink(paths.join(release.dir, "inside"), link)?
+        let aliased = State { root: link }
+        assert why(try aliased.prepare(release)).contains("outside every release") // a link into a release is inside it
+        let open = State { root: paths.join(root, "open") }
+        files.create_dir_all(open.root)?
+        moded(open.root, 0o755)
+        assert why(try open.prepare(release)).contains("chmod 700")
+        files.remove_dir_all(root)?
+    }
+}

@@ -1,0 +1,131 @@
+namespace fragment.core.frames
+
+/// Goal: only a browser's own form of an origin is one, since it goes
+/// into a header that decides who may frame a signed-in page. Method:
+/// the platform's forms on fragment.club and on the e2e's nodes, then
+/// every near miss that would widen or bend the source.
+test "origins" {
+    for valid in ["https://fragment.club", "http://127.0.0.1:8790", "http://fragment.localhost:8790", "https://a--b.fragment.boats", "http://[::1]:8790"] {
+        assert is_origin(valid) // {valid}
+    }
+    for invalid in [
+        "",
+        "'self'",
+        "*",
+        "https://fragment.club/",
+        "https://fragment.club/chat",
+        "https://fragment.club?x=1",
+        "https://fragment.club#x",
+        "https://FRAGMENT.club",
+        "https://fragment.club:443",
+        "http://127.0.0.1:80",
+        "https://user@fragment.club",
+        "https://fragment.club https://evil.example",
+        "https://fragment.club; script-src *",
+        "https://*.fragment.boats",
+        "fragment.club",
+        "//fragment.club",
+        "ws://fragment.club",
+        "javascript:alert(1)",
+        "data:text/html,x",
+        "file:///etc/passwd",
+    ] {
+        assert !is_origin(invalid) // {invalid:?}
+    }
+}
+
+/// Goal: a frame of a page on the platform's own origin, and nothing
+/// else, may mint. Method: the one shape that passes, then each header
+/// changed to every value a browser sends instead (and none).
+test "only a frame of the platforms own page mints" {
+    assert platform_frame("iframe", "navigate", "same-origin")
+    assert platform_frame("frame", "navigate", "same-origin")
+    for dest in ["document", "object", "embed", "empty", "image", "script", "style", "worker", "fencedframe", ""] {
+        assert !platform_frame(dest, "navigate", "same-origin") // dest {dest:?}
+    }
+    for mode in ["cors", "no-cors", "same-origin", "websocket", ""] {
+        assert !platform_frame("iframe", mode, "same-origin") // mode {mode:?}
+    }
+    for site in ["same-site", "cross-site", "none", ""] {
+        assert !platform_frame("iframe", "navigate", site) // site {site:?}
+    }
+    assert !platform_frame("IFRAME", "navigate", "same-origin") // browsers send these in lower case
+}
+
+/// Goal: a frame's answer names the platform's exact origin or this
+/// origin's own pages, never another's, and one framed by this origin's
+/// own page those alone. Method: each case for the platform on
+/// fragment.club and on a dev node.
+test "frame ancestors" {
+    for platform in ["https://fragment.club", "http://127.0.0.1:8790"] {
+        let shown = Shown.new(platform, .None)
+        assert ancestors(Framed.Session, shown) == "'self' $platform"
+        assert ancestors(Framed.OwnPage, shown) == "'self'"
+        assert ancestors(Framed.Stranger, shown) == "'self' $platform"
+    }
+}
+
+/// Goal: a frame session minted for a person's place shows in that
+/// place's page alone, and one minted for the platform's as before.
+/// Method: each embedder, with and without a platform embedder of its
+/// own, and one that is no origin.
+test "a places frame session shows in that place alone" {
+    for shown in [Shown.new("https://finite.chat", .None), Shown.new("https://finite.chat", .Some("https://home.finite.house"))] {
+        assert session_ancestors("https://finite.chat", shown) == ancestors(Framed.Session, shown)
+        assert session_ancestors("https://alice.homes.finite.house", shown) == "'self' https://alice.homes.finite.house"
+    }
+    let shown = Shown.new("https://finite.chat", .None)
+    provide { std.test.TrapChild } { std.test.expect_trap_kind(.AssertionFailed, { => let _ = session_ancestors("https://a.example https://b.example", shown) }) }
+}
+
+/// Goal: on a platform another site's page embeds, every policy that
+/// lets the platform's pages frame an answer names that page too (a
+/// browser checks each ancestor), and the shell's own page shows in
+/// that page alone; without one, nothing changes. Method: each
+/// source list, embedded and not.
+test "an embedder is named wherever the platform is" {
+    let alone = Shown.new("https://h1.example", .None)
+    assert (alone.elsewhere(), alone.at_home(), alone.shell(), alone.embedded()) == ("https://h1.example", "'self'", "'none'", false)
+    let embedded = Shown.new("https://h1.example", .Some("https://finite.chat"))
+    assert embedded.elsewhere() == "https://h1.example https://finite.chat"
+    assert embedded.at_home() == "'self' https://finite.chat"
+    assert embedded.shell() == "https://finite.chat"
+    assert embedded.embedded()
+    assert ancestors(Framed.Session, embedded) == "'self' https://h1.example https://finite.chat"
+    assert ancestors(Framed.Stranger, embedded) == "'self' https://h1.example https://finite.chat"
+    assert ancestors(Framed.OwnPage, embedded) == "'self'"
+}
+
+test "a platform that is no origin is never named" {
+    provide { std.test.TrapChild } { std.test.expect_trap_kind(.AssertionFailed, { => let _ = Shown.new("https://fragment.club https://evil.example", .None) }) }
+}
+
+// Goal: an embedder is https (a dev stack's own machine aside) and
+// another site than the platform's; its last two labels stand for its
+// site, so a doubt refuses.
+test "an embedder is another site over https" {
+    for (embedder, platform) in [
+        ("https://finite.chat", "https://ada.homes.finite.house"),
+        ("http://embedder.localhost:8791", "http://127.0.0.1:8790"),
+        ("https://finite.chat", "http://h.fragment.localhost:8790"),
+    ] {
+        assert embedder_refused(embedder, platform) == .None // {embedder} for {platform}
+    }
+    for (embedder, platform, why) in [
+        ("http://portal.example.com", "https://home.example.com", "https"),
+        ("https://portal.example.com", "https://home.example.com", "another site"),
+        ("https://example.com", "https://home.example.com", "another site"),
+        ("https://a.b.example.com", "https://c.example.com:8443", "another site"),
+        ("https://a.co.uk", "https://b.co.uk", "another site"),
+        ("http://127.0.0.1:9000", "http://127.0.0.1:8790", "another site"),
+        ("https://home.example.com", "https://home.example.com", "another site"),
+    ] {
+        let refused = embedder_refused(embedder, platform)
+        assert (refused is .Some(r) && r.contains(why)) // {embedder} for {platform}: {refused:?}
+    }
+    provide { std.test.TrapChild } { std.test.expect_trap_kind(.AssertionFailed, { => let _ = Shown.new("https://home.example.com", .Some("https://portal.example.com")) }) }
+}
+
+test "an embedder that is no origin is never named" {
+    provide { std.test.TrapChild } { std.test.expect_trap_kind(.AssertionFailed, { => let _ = Shown.new("https://h1.example", .Some("https://finite.chat 'unsafe-inline'")) }) }
+}

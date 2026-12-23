@@ -1,0 +1,76 @@
+/// What of a move is read without the runtime:
+/// `blood test cell -k "migrations:"`.
+namespace fragment.cell.migrations
+
+/// A roster of one person, with `agents` (JSON).
+priv fn a_roster(agents: str) -> str {
+    "{\"snapshot\":\"s1\",\"people\":[{\"workos_id\":\"user_1\",\"email\":\"a@b.c\",\"agents\":$agents}]}"
+}
+
+/// How a roster is refused.
+priv fn roster_refused(text: str) -> str {
+    match (try read_roster(text)) { .Err(e) => e.message(), .Ok(_) => "" }
+}
+
+test "migrations: a part's line is its number, then its etag" {
+    assert part_line("3 \"ab cd\"") == .Some((3u16, "\"ab cd\"")) && part_line("65535 x") == .Some((65535u16, "x"))
+    for not in ["", "3", "x y", "65536 x", "-1 x", " x"] {
+        assert part_line(not).is_none()
+    }
+    assert line(["a", "b"], 1) == "b" && line(["a", "b"], 2) == "" && line([], 0) == ""
+}
+
+test "migrations: a query's first value of a name" {
+    let url = base.url("https://x.test/api/migrations?old=a%20b&old=c&empty=")?
+    assert query(url, "old") == "a b" && query(url, "empty") == "" && query(url, "none") == ""
+}
+
+test "migrations: a body is UTF-8, an old id its form, a text its size" {
+    assert text([104, 105])? == "hi"
+    assert (try text([255])) is .Err(e) && e.message() == "body: not UTF-8"
+    old_ok("Agent_1-b")?
+    for not in ["", "a b", "a/b", "é", "a".repeat(65)] {
+        assert (try old_ok(not)) is .Err(e) && e.message() == "an old agent's id is 1 to 64 of A-Z, a-z, 0-9, _ and -"
+    }
+    old_ok("a".repeat(64))?
+    text_ok("email", "a".repeat(512))?
+    assert (try text_ok("email", "a".repeat(513))) is .Err(e) && e.message() == "email is 513 bytes; the limit is 512" && e.code == fragment.proto.ErrorCode.TooLarge
+}
+
+test "migrations: a hand-off is its command, then its kinds" {
+    let (command, kinds) = handoff_in("c1\ntelegram_bot_token,,nostr_nsec")?
+    assert command == "c1" && kinds == [fragment.proto.migrations.SecretKind.TelegramBotToken, fragment.proto.migrations.SecretKind.NostrNsec]
+    let (command, kinds) = handoff_in("c2")?
+    assert command == "c2" && kinds.is_empty()
+    assert (try handoff_in("c3\nopenrouter_key,other")) is .Err(e) && e.message() == "no secret kind other"
+}
+
+test "migrations: a roster keeps each agent's offer as it came" {
+    let offer = r#"{"old":"a1", "name":"Ann \u00e9","z":1.0,"a":2}"#
+    let (r, agents) = read_roster(a_roster("[$offer]"))?
+    assert r.snapshot == "s1" && r.people.len() == 1 && r.people[0].workos_id == "user_1" && r.people[0].email == "a@b.c"
+    assert agents.len() == 1 && agents[0].len() == 1 && agents[0][0].0 == "a1" && agents[0][0].1 == offer
+}
+
+test "migrations: a roster past its bounds, or naming one twice, is refused" {
+    assert roster_refused(r#"{"snapshot":"","people":[]}"#) == "a roster names its snapshot, and at most 2000 people"
+    assert roster_refused(r#"{"snapshot":"s","people":[{"workos_id":"","email":"","agents":[]}]}"#) == "a WorkOS id is not empty, with at most 16 old agents"
+    let many: Vec<str> = []
+    for i in 0..17 {
+        many.push("{\"old\":\"a$i\"}")
+    }
+    assert roster_refused(a_roster("[${std.text.join(many, ",")}]")) == "a WorkOS id is not empty, with at most 16 old agents"
+    assert roster_refused(a_roster("[${std.text.join(many[..16].to_vec(), ",")}]")) == ""
+    assert roster_refused(a_roster(r#"[{"old":"a/b"}]"#)) == "an old agent's id is 1 to 64 of A-Z, a-z, 0-9, _ and -, its offer at most 65536 bytes"
+    let long = "[{\"old\":\"a\",\"x\":\"${"y".repeat(65536)}\"}]"
+    assert roster_refused(a_roster(long)) == "an old agent's id is 1 to 64 of A-Z, a-z, 0-9, _ and -, its offer at most 65536 bytes"
+    let once = "a roster names each WorkOS id and old agent once"
+    assert roster_refused(a_roster(r#"[{"old":"a1"},{"old":"a1"}]"#)) == once
+    assert roster_refused(r#"{"snapshot":"s","people":[{"workos_id":"u","email":"","agents":[]},{"workos_id":"u","email":"","agents":[]}]}"#) == once
+    assert roster_refused(r#"{"snapshot":"s","people":[{"workos_id":"u","email":"","agents":[{"old":"a"}]},{"workos_id":"v","email":"","agents":[{"old":"a"}]}]}"#) == once
+    assert twice(["a", "b", "a"]) && !twice(["a", "b"]) && !twice([])
+}
+
+test "migrations: the keys a move's rows are under" {
+    assert chat_key("a1") == "chat:a1" && repair_key("a1") == "repair:a1"
+}

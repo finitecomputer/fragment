@@ -1,0 +1,300 @@
+/// What the fake WorkOS answers: AuthKit's sign-in, and Pipes' connected
+/// accounts and tokens.
+namespace fragment.fakes.workos
+
+/// The user and provider a connected account's path names.
+priv fn named_in(path: str) -> Option<(str, str)> {
+    let (user, provider) = base.split_once(path[USERS.len()..], "/connected_accounts/")?
+    .Some((user.clone(), provider.clone()))
+}
+
+/// The person a vend's body names, if there is such a user.
+priv fn person_in(s: State, body: std.json.Value) -> Option<str> {
+    let user = js.at(body, "user_id").as_str()?
+    if s.knows(user) { .Some(user.clone()) } else { .None }
+}
+
+/// A list's first: the oldest account.
+fn oldest(list: [Account]) -> Option<Account> {
+    if list.is_empty() { .None } else { .Some(list[0].clone()) }
+}
+
+priv fn strings(v: std.json.Value) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    for x in js.array(v)? { out.push(x.as_str()?.clone()) }
+    .Some(out)
+}
+
+/// Which account an import lands on: the intent a POST's body names; the
+/// account a PUT's query names, as the SDK sends. Else why not.
+priv fn State.target(me: State, req: fragment.fakes.http.Request, body: std.json.Value, listed: [Account]) -> Target fails { fragment.fakes.http.Response } {
+    let intent = js.at(body, "connection_intent").as_str()
+    let id = req.query.lookup("connected_account_id")
+    if intent is .Some(i) && i != "add" { fail pipes_problem(422, "invalid_connection_intent", "a body's intent is add") }
+    if req.method == "POST" {
+        if id.is_some() { fail pipes_problem(422, "invalid_request", "an import names no account") }
+        if intent.is_none() {
+            if listed.any({ a => a.compatibility }) { fail problem(409, "conflict", "already exists") }
+            return Target.Compatibility
+        }
+        if me.refuse_additional && !listed.is_empty() { fail pipes_problem(404, "multiple_connections_unavailable", "Additional connections are not available for this environment.") }
+        if listed.len() >= (me.account_limit ?? ACCOUNTS_LIMIT) { fail pipes_problem(409, "connected_account_limit_reached", "This user has reached the connected account limit for this provider.") }
+        return Target.Add
+    }
+    if intent.is_some() { fail pipes_problem(422, "invalid_connection_intent", "do not send add intent to PUT") }
+    if req.query.lookup("connection_intent") is .Some(i) {
+        if id.is_none() { fail pipes_problem(422, "invalid_request", "an intent needs the account it names") }
+        if i != "reauthorize" { fail pipes_problem(422, "invalid_connection_intent", "an update's intent is reauthorize") }
+    }
+    let .Some(id) = id else { return Target.Compatibility }
+    if !listed.any({ a => a.id == id }) { fail pipes_problem(404, "not_found", "no such connected account") }
+    Target.Named(id)
+}
+
+fn WorkOs.import(me: WorkOs, mut s: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    s.import_attempts += 1
+    if taken(mut s.fail_import) { return problem(503, "unavailable", "test import failure") }
+    if !me.keyed(req) { return problem(401, "unauthorized", "API key") }
+    let .Some((user, provider)) = named_in(req.path) else { return problem(404, "not_found", "route") }
+    if !s.knows(user) { return problem(404, "not_found", "user") }
+    let body = js.parse_bytes(req.body) ?? std.json.Value.Null
+    let target = s.target(req, body, s.listed(user, provider)) catch { refused => return refused }
+    let .Some((refresh, account)) = s.oauth_grants.get(js.at(body, "access_token").as_str() ?? "") else { return problem(422, "invalid_tokens", "not issued here") }
+    let expires_at = js.at(body, "expires_at").as_str()
+    if js.at(body, "refresh_token").as_str() != .Some(refresh) || expires_at.is_none() || js.at(body, "state").as_str() != .Some("connected") { return problem(422, "invalid_tokens", "token combination") }
+    let metadata = js.pointer(body, "/metadata")
+    // WorkOS: metadata is "not accepted on update"
+    if metadata.is_some() && req.method == "PUT" { return pipes_problem(422, "invalid_request", "metadata is not accepted on update") }
+    let import = Import {
+        user,
+        provider,
+        label: js.pointer(body, "/account_display_name"),
+        scopes: strings(js.at(body, "scopes")),
+        identifier: js.at(body, "account_identifier").as_str(),
+        target,
+        account,
+        metadata,
+        expires_at: expires_at ?? "",
+    }
+    if taken(mut s.defer_import) {
+        s.deferred = .Some(import)
+        return problem(504, "gateway_timeout", "test import deferred: it lands later")
+    }
+    match s.land(import) {
+        .Some(made) => fragment.fakes.http.Response.json(if req.method == "POST" { 201 } else { 200 }, made),
+        .None => pipes_problem(404, "not_found", "no such connected account"),
+    }
+}
+
+const FIELDS: [str; 5] = ["client_id", "redirect_uri", "response_type", "provider", "state"]
+
+fn WorkOs.authorize(me: WorkOs, mut s: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    if q(req, "client_id") != me.client_id {
+        return problem(400, "invalid_client", "unknown client_id")
+    }
+    if q(req, "response_type") != "code" || q(req, "redirect_uri").is_empty() {
+        return problem(400, "invalid_request", "response_type=code and a redirect_uri")
+    }
+    let back = q(req, "redirect_uri")
+    if s.next_error.clone() is .Some(error) {
+        s.next_error = .None
+        return redirect(with_query(back, [("error", error), ("error_description", "a failure the test asked for"), ("state", q(req, "state"))]))
+    }
+    let email = q(req, "login_hint")
+    if email.is_empty() {
+        // the browser's session answers, asking no one
+        if s.held.clone() is .Some(held) {
+            let code = s.next("code")
+            let _ = s.codes.insert(code.clone(), held)
+            return redirect(with_query(back, [("code", code), ("state", q(req, "state"))]))
+        }
+        // a person at a browser: who are you?
+        let fields = ""
+        for k in FIELDS { fields.push("<input type=\"hidden\" name=\"$k\" value=\"${q(req, k).replace("\"", "&quot;")}\">") }
+        let page = "<!doctype html><title>WorkOS (fake)</title><form action=\"/user_management/authorize/as\" method=\"get\">\n<p>The WorkOS fake: sign in as</p>$fields<input name=\"login_hint\" value=\"dev@fragment.localhost\" size=\"32\"> <button>Sign in</button></form>"
+        return fragment.fakes.http.Response.bytes(200, "text/html; charset=utf-8", std.bytes.of_str(page))
+    }
+    let user = s.user_for(email) catch { e => return problem(503, "server_error", "the fake could not keep its users: $e") }
+    let code = s.next("code")
+    let sid = s.next("session")
+    let _ = s.codes.insert(code.clone(), (user.id, sid, now_s()))
+    redirect(with_query(back, [("code", code), ("state", q(req, "state"))]))
+}
+
+fn WorkOs.authenticate(me: WorkOs, mut s: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let body = js.parse_bytes(req.body) ?? std.json.Value.Null
+    if js.at(body, "client_id").as_str() != .Some(me.client_id.clone()) || js.at(body, "client_secret").as_str() != .Some(me.api_key.clone()) {
+        return problem(401, "invalid_client", "the client id or secret is wrong")
+    }
+    if js.at(body, "grant_type").as_str() != .Some("authorization_code") {
+        return problem(400, "unsupported_grant_type", "authorization_code only")
+    }
+    let .Some((uid, sid, auth_time)) = s.codes.remove(js.at(body, "code").as_str() ?? "") else {
+        return problem(400, "invalid_grant", "the code is invalid or was used")
+    }
+    let user = base.must(seq.find(s.users, { u => u.id == uid }), "a code names a user")
+    fragment.fakes.http.Response.json(200, js.obj([
+        ("user", js.obj([
+            ("object", js.text("user")),
+            ("id", js.of(user.id)),
+            ("email", js.of(user.email)),
+            ("email_verified", js.yes(user.verified)),
+            ("first_name", std.json.Value.Null),
+            ("last_name", std.json.Value.Null),
+            ("profile_picture_url", std.json.Value.Null),
+            ("created_at", js.text("2026-09-24T00:00:00.000Z")),
+            ("updated_at", js.text("2026-09-24T00:00:00.000Z")),
+        ])),
+        ("organization_id", std.json.Value.Null),
+        ("access_token", js.text(access_token(user.id, sid, auth_time, me.client_id))),
+        ("refresh_token", js.text("refresh_$sid")),
+        ("authentication_method", js.text("Password")),
+    ]))
+}
+
+fn logout(mut s: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let sid = q(req, "session_id")
+    if sid.is_empty() {
+        return problem(400, "invalid_request", "session_id")
+    }
+    if s.held.clone() is .Some(held) && held.1 == sid {
+        s.held = .None
+    }
+    s.ended.push(sid)
+    let to = q(req, "return_to")
+    if to.is_empty() { fragment.fakes.http.Response.bytes(200, "text/plain", std.bytes.of_str("signed out")) } else { redirect(to) }
+}
+
+fn WorkOs.asks_consent(me: WorkOs, mut s: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    s.legacy_authorizations += 1
+    if !me.keyed(req) {
+        return problem(401, "unauthorized", "the API key is wrong")
+    }
+    let provider = req.path[VENDS.len()..req.path.len() - "/authorize".len()].clone()
+    let body = js.parse_bytes(req.body) ?? std.json.Value.Null
+    let .Some(user) = person_in(s, body) else {
+        return problem(404, "not_found", "no such user")
+    }
+    let state = s.next("pipes_state")
+    let _ = s.consents.insert(state.clone(), (user, provider))
+    fragment.fakes.http.Response.json(200, js.obj([("url", js.text("${me.url}/pipes/consent?state=$state")), ("state", js.of(state))]))
+}
+
+fn WorkOs.account_state(me: WorkOs, mut s: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    if !me.keyed(req) {
+        return problem(401, "unauthorized", "the API key is wrong")
+    }
+    let .Some((user, provider)) = named_in(req.path) else { return problem(404, "not_found", "no such route") }
+    s.states_read += 1
+    match s.named(user, provider, req.query.lookup("connected_account_id")) {
+        .None => problem(404, "not_found", "no connected account"),
+        .Some(a) => fragment.fakes.http.Response.json(200, a.json(user, provider)),
+    }
+}
+
+fn WorkOs.providers(me: WorkOs, mut s: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    if !me.keyed(req) {
+        return problem(401, "unauthorized", "the API key is wrong")
+    }
+    let user = if req.path.len() >= USERS.len() + "/data_providers".len() { req.path[USERS.len()..req.path.len() - "/data_providers".len()].clone() } else { "" }
+    if !s.knows(user) { return pipes_problem(404, "not_found", "user") }
+    match s.fail_list_after {
+        .Some(0) => {
+            s.fail_list_after = .None
+            return pipes_problem(503, "unavailable", "test list failure")
+        }
+        .Some(n) => s.fail_list_after = .Some(n - 1),
+        .None => {}
+    }
+    s.states_read += 1
+    let plural = q(req, "supports_multiple_connections") == "true"
+    // by provider: the map keeps them so
+    let data: Vec<std.json.Value> = []
+    for ((u, provider), list) in s.accounts.pairs() {
+        if u != user { continue }
+        let compatibility = match seq.find(list, { a => a.compatibility }) { .Some(a) => a.json(user, provider), .None => std.json.Value.Null }
+        let entry = js.obj([("object", js.text("data_provider")), ("slug", js.of(provider)), ("connection_owner", js.text("user")), ("connected_account", compatibility)])
+        if plural {
+            js.put(mut entry, "connected_accounts", js.list(seq.map(list, { a => a.json(user, provider) })))
+        }
+        data.push(entry)
+    }
+    fragment.fakes.http.Response.json(200, js.obj([("object", js.text("list")), ("data", js.list(data)), ("list_metadata", js.obj([]))]))
+}
+
+fn WorkOs.delete_account(me: WorkOs, mut s: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    if !me.keyed(req) {
+        return problem(401, "unauthorized", "the API key is wrong")
+    }
+    if taken(mut s.fail_delete) { return pipes_problem(503, "unavailable", "test delete failure") }
+    let .Some((user, provider)) = named_in(req.path) else { return problem(404, "not_found", "no such route") }
+    let .Some(gone) = s.named(user, provider, req.query.lookup("connected_account_id")) else { return problem(404, "not_found", "no connected account") }
+    let key = (user.clone(), provider.clone())
+    let left = seq.keep(s.listed(user, provider), { a => a.id != gone.id })
+    if left.is_empty() {
+        let _ = s.accounts.remove(key)
+    } else {
+        let _ = s.accounts.insert(key.clone(), left)
+    }
+    s.deleted.push(key)
+    fragment.fakes.http.Response.bytes(204, "text/plain", [])
+}
+
+fn WorkOs.vend(me: WorkOs, mut s: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    if !me.keyed(req) {
+        return problem(401, "unauthorized", "the API key is wrong")
+    }
+    let credential = req.path.ends_with("/credentials")
+    let provider = base.must(base.rsplit_once(req.path[VENDS.len() - 1..], "/"), "a vend's path").0
+    let provider = if provider.is_empty() { "" } else { provider[1..].clone() }
+    let body = js.parse_bytes(req.body) ?? std.json.Value.Null
+    let .Some(user) = person_in(s, body) else {
+        return problem(404, "not_found", "no such user")
+    }
+    // the account it names; with the plural opt-in and none
+    // named, the one there is, or a refusal while several
+    let named = js.at(body, "connected_account_id").as_str()
+    let plural = js.at(body, "supports_multiple_connections") == js.yes(true)
+    let listed = s.listed(user, provider)
+    if named.is_none() && plural && listed.len() > 1 {
+        return pipes_problem(409, "account_selection_required", "Several connected accounts match this user for '$provider'. Name one with a connected account id.")
+    }
+    let found = if named.is_none() && plural { oldest(listed) } else { s.named(user, provider, named) }
+    let .Some(account) = found else { return fragment.fakes.http.Response.json(200, js.obj([("active", js.yes(false)), ("error", js.text("not_installed"))])) }
+    if !account.authorized { return fragment.fakes.http.Response.json(200, js.obj([("active", js.yes(false)), ("error", js.text("needs_reauthorization"))])) }
+    // an access token past its import's expiry is refreshed first
+    let now = fragment.core.export.rfc3339(fragment.fakes.codestorage.now_ms())
+    if account.expires_at.clone() is .Some(e) && e <= now {
+        s.refreshes += 1
+        account.expires_at = .Some(fragment.core.export.rfc3339(fragment.fakes.codestorage.now_ms() + 3_600_000))
+        s.keep_account(user, provider, account)
+    }
+    let token = s.next("pipes_$provider")
+    let _ = s.pipes_tokens.insert(token.clone(), (user, provider.clone(), account.id.clone()))
+    // what the account holds, and what of the connection's asks it lacks
+    let scopes: Vec<str> = account.scopes.clone() ?? []
+    let missing: Vec<str> = if scopes.is_empty() { [] } else { seq.keep(CONNECTION_SCOPES, { c => !seq.has(scopes, c) }) }
+    let handed = s.tokens.get(provider) ?? []
+    handed.push(token.clone())
+    let _ = s.tokens.insert(provider, handed)
+    let expires = fragment.fakes.codestorage.iso(fragment.fakes.codestorage.now_ms() + 3_600_000)
+    fragment.fakes.http.Response.json(200, match credential {
+        true => js.obj([("active", js.yes(true)), ("credential", js.obj([
+            ("object", js.text("credential")),
+            ("auth_method", js.text("oauth")),
+            ("value", js.of(token)),
+            ("expires_at", js.of(expires)),
+            ("scopes", js.of(scopes)),
+            ("missing_scopes", js.of(missing)),
+            ("metadata", account.metadata.clone()),
+            ("config", js.obj([])),
+        ]))]),
+        false => js.obj([("active", js.yes(true)), ("access_token", js.obj([
+            ("object", js.text("access_token")),
+            ("access_token", js.of(token)),
+            ("expires_at", js.of(expires)),
+            ("scopes", js.of(scopes)),
+            ("missing_scopes", js.of(missing)),
+        ]))]),
+    })
+}

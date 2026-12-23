@@ -1,0 +1,5 @@
+/// Bech32 and Bech32m (BIP-173, BIP-350): what the Rust crate `bech32` 0.9
+/// gives crates/core/src/npub.rs, with its rules, its errors and their
+/// words. An encoding with a checksum, not cryptography: no secret is safe
+/// for being written in it.
+Package { name: "fragment.bech32", caps: [], deps: [] }

@@ -1,0 +1,1277 @@
+/// Posts (decision R18): a channel fragment.json declares with a
+/// `post` role takes records the platform appends for the poster, with no
+/// app code at all. Checked in the `channels` section (the rules: the role,
+/// the replay, the size, a channel without one, the deploy check, the
+/// public call budget, who hears a post, a channel's posters' kind,
+/// `from`, and what its members' lists show of it, `listed`) and the
+/// `browser` section
+/// (`fragment.post` from a page).
+namespace fragment.e2e.lanes.posts
+
+/// Channels and nothing else: no app.mjs.
+priv const ROOM_JSON: [u8; 333] = EMBED_ROOM_JSON
+/// Channels an app hears through a trigger, beside a public query.
+priv const HEARD_APP: [u8; 981] = EMBED_HEARD_MJS
+priv const HEARD_JSON: [u8; 345] = EMBED_HEARD_JSON
+/// A postable channel, and a mutation that fills it 64 records a call.
+priv const WALL_APP: [u8; 344] = EMBED_WALL_MJS
+priv const WALL_JSON: [u8; 268] = EMBED_WALL_JSON
+
+priv fn post(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, channel: str, id: str, move body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "POST", "/api/f/$name/channels/$channel", .Some(js.obj([("id", js.of(id)), ("body", js.of(body))])))?
+}
+
+/// A browser's post, as `fragment.post` sends it: the call's door on the site.
+priv fn site_post(api: fragment.e2e.api.Api, name: str, channel: str, id: str, move body: std.json.Value, cookie: Option<str>, content_type: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call {
+        method: "POST",
+        url: api.site_url(name, "__op/channels/$channel"),
+        body: .Some(std.bytes.of_str("${std.json.encode(js.obj([("id", js.of(id)), ("input", js.of(body))]))}")),
+        content_type: .Some(content_type.clone()),
+        cookie: cookie.clone().map({ move x => "$x" }),
+        ..fragment.e2e.api.Call.default()
+    })?
+}
+
+/// The records of a channel, read by `keys`.
+priv fn records(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, channel: str) -> Vec<std.json.Value> needs { e2e.All } {
+    ((try api.signed(keys, "GET", "/api/f/$name/channels/$channel?after=0", .None)).ok()
+        .and_then({ move r => js.array(js.at(r.body, "records")) }) ?? std.Default.default())
+}
+
+/// A public fragment with no app code: `room.json`'s channels (and, with
+/// `page`, a page to open them from). Answers its name and its creation.
+priv fn room(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, base: str, page: bool) -> (str, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, base)?
+    let c = s.create(api, owner, name)?
+    api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("public"))])))?
+    let files: Vec<(str, Option<Vec<u8>>)> = [("fragment.json", .Some(ROOM_JSON.to_vec()))]
+    if page {
+        files.push(("site/index.html", .Some(b"<!doctype html><meta charset=\"utf-8\"><title>room</title><p>a room</p>")))
+    }
+    s.commit(c, files)?
+    s.deploy(c)?
+    (name, c)
+}
+
+// which of its asker's own posts a channel holds (`channels.held`, a
+// SimpleX link's move asks it): n1 is the editor's and the owner's, n2
+// the viewer's, `never` nobody's
+priv fn posts_held(api: fragment.e2e.api.Api, name: str, keys: fragment.nip98.Keys, channel: str, ids: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "POST", "/api/f/$name/channels/$channel/held", .Some(js.obj([("ids", js.of(ids))])))?
+}
+
+priv fn posts_post_of(list: Vec<std.json.Value>, n: str) -> (std.json.Value, std.json.Value) {
+    (list.find({ c => js.at(c, "name") == js.of(n) }).map({ move c => (js.at(c, "post").clone(), js.at(c, "signedIn").clone()) }) ?? (std.json.Value.Null, std.json.Value.Null))
+}
+
+/// The `channels` section's posts.
+pub fn posts(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let editor = api.person()?
+    let viewer = api.person()?
+    let stranger = api.person()?
+    let (name, c) = room(s, api, owner, "room", false)?
+    for (who, role) in [(editor.clone(), "editor"), (viewer.clone(), "viewer")] {
+        api.share(name, who.pubkey_hex(), role)?
+    }
+    let (owner_id, editor_id) = (api.identity(owner)?, api.identity(editor)?)
+
+    // the role
+    let r = post(api, editor, name, "notes", "n1", js.obj([("text", js.text("from the editor"))]))?
+    let record = js.at(r.body, "record")
+    s.ok(
+        "a post at the channel's role is appended by the platform, naming its poster",
+        r.status == 200
+            && js.at(r.body, "replayed") == js.yes(false)
+            && js.at(record, "seq") == js.of(1i64)
+            && js.at(record, "principal") == js.of(editor_id)
+            && js.at(record, "kind") == js.text("message")
+            && js.at(record, "body") == js.obj([("text", js.text("from the editor"))]),
+        r,
+    )
+    let status = api.status(owner, name)?
+    let builds = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("code-builds"))])))?
+    s.ok(
+        "with no app code: the fragment has none, and loads no worker",
+        js.at(js.at(status.body, "code"), "sha").is_null() && js.at(builds.body, "builds") == js.of(0i64),
+        "${std.json.encode(js.at(status.body, "code"))} ${std.json.encode(builds.body)}",
+    )
+    let held = records(api, viewer, name, "notes")
+    s.ok("the channel holds the record, for its readers", held.len() == 1 && js.at(held[0], "principal") == js.of(editor_id), js.of(held))
+    s.ok(
+        "and says a person wrote it, as the platform stamped it (FIN-615)",
+        js.at(record, "author") == js.text("person") && (held.get_view(0) is .Some(r) && js.at(r, "author") == js.text("person")),
+        js.list([js.of(record), js.of(held)]),
+    )
+    let r = post(api, viewer, name, "notes", "n2", js.obj([("text", js.text("from a viewer"))]))?
+    s.ok(
+        "below the post role is 403, and appends nothing",
+        r.status == 403 && r.message().contains("editor") && records(api, owner, name, "notes").len() == 1,
+        r,
+    )
+    let r = api.signed(owner, "PUT", "/api/f/$name/members/${viewer.pubkey_hex()}", .Some(js.obj([("role", js.text("editor"))])))?
+    let promoted = post(api, viewer, name, "notes", "n2", js.obj([("text", js.text("from a viewer"))]))?
+    s.ok("and the same post at the role goes through", r.status == 200 && promoted.status == 200 && js.at(js.at(promoted.body, "record"), "seq") == js.of(2i64), promoted)
+
+    // the replay
+    let r = post(api, editor, name, "notes", "n1", js.obj([("text", js.text("from the editor"))]))?
+    s.ok(
+        "the same id and body again answer the record, and append nothing",
+        r.status == 200 && js.at(r.body, "replayed") == js.yes(true) && js.at(js.at(r.body, "record"), "seq") == js.of(1i64) && records(api, owner, name, "notes").len() == 2,
+        r,
+    )
+    let r = post(api, editor, name, "notes", "n1", js.obj([("text", js.text("changed my mind"))]))?
+    s.ok(
+        "the same id with another body is 409, and appends nothing",
+        r.code() == .Some(fragment.proto.ErrorCode.ConflictingBody) && records(api, owner, name, "notes").len() == 2,
+        r,
+    )
+    let r = post(api, editor, name, "chat", "n1", js.obj([("text", js.text("from the editor"))]))?
+    s.ok("and so is the same id on another channel (a post is keyed by its poster and id)", r.code() == .Some(fragment.proto.ErrorCode.ConflictingBody) && records(api, owner, name, "chat").is_empty(), r)
+    let r = post(api, owner, name, "notes", "n1", js.obj([("text", js.text("from the editor"))]))?
+    s.ok(
+        "another poster's same id is their own: a new record",
+        r.status == 200 && js.at(r.body, "replayed") == js.yes(false) && js.at(js.at(r.body, "record"), "seq") == js.of(3i64) && js.at(js.at(r.body, "record"), "principal") == js.of(owner_id),
+        r,
+    )
+
+    let (e, o, v) = (posts_held(api, name, editor, "notes", js.list([js.text("never"), js.text("n2"), js.text("n1")]))?, posts_held(api, name, owner, "notes", js.list([js.text("n2"), js.text("n1")]))?, posts_held(api, name, viewer, "notes", js.list([js.text("n1"), js.text("n2")]))?)
+    s.ok(
+        "a channel says which of its asker's own post ids it holds, in the order asked, and never of another poster's",
+        e.status == 200 && js.at(e.body, "held") == js.list([js.text("n1")]) && js.at(o.body, "held") == js.list([js.text("n1")]) && js.at(v.body, "held") == js.list([js.text("n2")]),
+        js.list([js.of(e.body), js.of(o.body), js.of(v.body)]),
+    )
+    let again = posts_held(api, name, editor, "notes", js.list([js.text("never"), js.text("n2"), js.text("n1")]))?
+    let elsewhere = posts_held(api, name, editor, "chat", js.list([js.text("n1")]))?
+    s.ok("asked again, the same answer; and of another channel, none held there", again.body == e.body && elsewhere.status == 200 && js.at(elsewhere.body, "held") == js.list([]), js.list([js.of(again.body), js.of(elsewhere.body)]))
+    let most: Vec<str> = [n for n in 0..fragment.proto.limits.HELD_IDS_MAX].map({ i => "x$i" })
+    let (at, past) = (posts_held(api, name, editor, "notes", js.of(most))?, posts_held(api, name, editor, "notes", js.of(seq.joined(most, ["n1"])))?)
+    s.ok(
+        "`HELD_IDS_MAX` ids an ask are answered; one more is 413, answering nothing",
+        at.status == 200 && js.at(at.body, "held") == js.list([]) && past.status == 413 && past.code() == .Some(fragment.proto.ErrorCode.TooLarge) && past.body.get_view("held").is_none(),
+        js.list([js.of(at.status), js.of(past.body)]),
+    )
+    let (bad, stranger_asks) = (posts_held(api, name, editor, "notes", js.list([js.text("n 1")]))?, posts_held(api, name, stranger, "notes", js.list([js.text("n1")]))?)
+    s.ok(
+        "an id no post could have is 400, and a stranger to a channel it can't read is refused",
+        bad.status == 400 && bad.code() == .Some(fragment.proto.ErrorCode.InvalidRequest) && stranger_asks.status == 403,
+        js.list([js.of(bad.body), js.of(stranger_asks.body)]),
+    )
+
+    // the size: a string of n characters is n + 2 bytes of JSON
+    let edge = fragment.proto.limits.RECORD_BODY_MAX_BYTES - 2
+    let r = post(api, editor, name, "chat", "edge", js.of(std.text.repeat("x", edge)))?
+    s.ok(
+        "a body of exactly 64 KiB of JSON is appended",
+        r.status == 200 && "${e2e.said(js.at(js.at(r.body, "record"), "body"))}".len() == fragment.proto.limits.RECORD_BODY_MAX_BYTES,
+        "status ${r.status}",
+    )
+    let r = post(api, editor, name, "chat", "over", js.of(std.text.repeat("x", edge + 1)))?
+    s.ok(
+        "a byte over it is 413, and appends nothing",
+        r.status == 413 && r.code() == .Some(fragment.proto.ErrorCode.TooLarge) && records(api, owner, name, "chat").len() == 1,
+        r,
+    )
+    // serde_json's own key (fragment_proto::RESERVED_KEY) in a body, as the
+    // least key of an object, so first once sorted: sent as text, after
+    // another key, as any client may (a `Value` sent here would be written
+    // with it first, which the cell's parser refuses on its own)
+    let text = "{\"id\":\"reserved\",\"body\":{\"text\":\"hi\",\"x\":{\"b\":1,\"${fragment.proto.RESERVED_KEY}\":2}}}"
+    let call = fragment.e2e.api.Call { method: "POST", url: "${api.base}/api/f/$name/channels/chat", body: .Some(std.bytes.of_str(text)), content_type: .Some("application/json"), keys: .Some(editor), ..fragment.e2e.api.Call.default() }
+    let r = api.call(call)?
+    s.ok(
+        "a body naming serde_json's own key is 400, and appends nothing",
+        r.status == 400 && r.code() == .Some(fragment.proto.ErrorCode.InvalidRequest) && records(api, owner, name, "chat").len() == 1,
+        r,
+    )
+
+    // a channel that takes no posts, and ones that are not the app's
+    let r = post(api, owner, name, "quiet", "q1", js.obj([("text", js.text("hush"))]))?
+    s.ok(
+        "a channel without a post role refuses every post, the owner's too (403)",
+        r.status == 403 && r.message().contains("takes no posts") && records(api, owner, name, "quiet").is_empty(),
+        r,
+    )
+    let r = post(api, owner, name, "events", "e1", js.obj([("summary", js.text("forged"))]))?
+    let unknown = post(api, owner, name, "nowhere", "u1", js.obj([]))?
+    s.ok("a platform channel refuses posts (403), and an undeclared one is 404", r.status == 403 && unknown.status == 404, "$r $unknown")
+    let r = api.signed(owner, "GET", "/api/f/$name/channels", .None)?
+    let list = (js.items(js.at(r.body, "channels")))
+    s.ok(
+        "the channel list names who may post to each, and whether they must be signed in",
+        posts_post_of(list, "chat") == (js.text("public"), js.yes(false))
+            && posts_post_of(list, "notes").0 == js.text("editor")
+            && posts_post_of(list, "signed") == (js.text("public"), js.yes(true))
+            && posts_post_of(list, "quiet").0.is_null()
+            && posts_post_of(list, "events").0.is_null(),
+        r,
+    )
+
+    // the site's door: a visitor posts as their anonymous principal
+    let r = site_post(api, name, "chat", "v1", js.obj([("text", js.text("from a visitor"))]), .None, "application/json")?
+    let cookie = (r.cookies().find({ c => c.starts_with("fragment_anon=") }) ?? "")
+    s.ok(
+        "a visitor posts from the site, as their anonymous principal (and gets its cookie)",
+        r.status == 200 && (js.at(js.at(r.body, "result"), "principal").as_str() is .Some(p) && p.starts_with("anon:")) && !cookie.is_empty(),
+        r,
+    )
+    let again = site_post(api, name, "chat", "v1", js.obj([("text", js.text("from a visitor"))]), .Some(cookie.clone()), "application/json")?
+    s.ok("the visitor's retry is the same record", js.at(again.body, "replayed") == js.yes(true) && js.at(js.at(again.body, "result"), "seq") == js.at(js.at(r.body, "result"), "seq"), again)
+    let refused = site_post(api, name, "signed", "v3", js.obj([("text", js.text("from a visitor"))]), .Some(cookie.clone()), "application/json")?
+    let signed = post(api, stranger, name, "signed", "s0", js.obj([("text", js.text("signed in"))]))?
+    s.ok(
+        "a channel that says signedIn refuses the visitor's post (401), though their role may post, and a signed-in poster's lands",
+        refused.code() == .Some(fragment.proto.ErrorCode.Unauthenticated) && signed.status == 200 && records(api, owner, name, "signed").len() == 1,
+        "$refused $signed",
+    )
+    let form = site_post(api, name, "chat", "v2", js.obj([("text", js.text("a form"))]), .Some(cookie), "application/x-www-form-urlencoded")?
+    let signed = api.signed(owner, "POST", "/api/f/$name/ops/channels%2Fchat", .Some(js.obj([("id", js.text("o1")), ("input", js.obj([]))])))?
+    s.ok(
+        "a site post that is not JSON is refused (no cross-site forms), and the door is the site's alone",
+        form.status == 400 && signed.code() == .Some(fragment.proto.ErrorCode.NoCode) && records(api, owner, name, "chat").len() == 2,
+        "$form $signed",
+    )
+
+    // the deploy check
+    s.commit(c, [("fragment.json", .Some(b"{\"channels\":{\"chat\":{\"read\":\"viewer\",\"post\":\"public\"}}}"))])?
+    s.deploy(c)?
+    let status = api.status(owner, name)?
+    s.ok(
+        "a post role looser than the channel's read is refused at deploy, saying why",
+        (js.at(js.at(status.body, "code"), "error").as_str() is .Some(e) && e.contains("channels.chat.post (public) is looser than its read (viewer)")),
+        js.at(status.body, "code"),
+    )
+    let r = post(api, stranger, name, "chat", "s1", js.obj([("text", js.text("still open"))]))?
+    s.ok("and the channels deployed before it stand", r.status == 200, r)
+
+    heard(mut s, api, owner, stranger)?
+    posters_kind(mut s, api, owner)?
+    questions(mut s, api, owner)?
+    listed(mut s, api, owner)?
+    newest(mut s, api, owner)?
+    retention(mut s, api, owner)?
+}
+
+priv fn questions_seq(r: fragment.e2e.api.Reply) -> i64 {
+    (js.at(js.at(r.body, "record"), "seq").as_i64() ?? 0)
+}
+
+priv fn questions_answer(channel: str, seq: i64) -> std.json.Value {
+    js.obj([
+    ("kind", js.text("prompt_response")),
+    ("option", js.text("yes")),
+    ("answers", js.obj([("channel", js.of(channel)), ("seq", js.of(seq))])),
+])
+}
+
+priv fn questions_chat(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> u64 needs { e2e.All } {
+    records(api, owner, name, "chat").len()
+}
+
+priv fn questions_refused(r: fragment.e2e.api.Reply) -> bool needs { e2e.All } {
+    r.status == 403 && r.code() == .Some(fragment.proto.ErrorCode.Forbidden) && r.message().contains("answered only by whom it asks")
+}
+
+priv fn questions_for_owner(api: fragment.e2e.api.Api, agent: fragment.nip98.Keys, name: str, owner_id: str, id: str, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(agent, "POST", "/api/f/$name/channels/chat?for=$owner_id", .Some(js.obj([("id", js.of(id)), ("body", js.of(body))])))?
+}
+
+/// Goal: a question is answered only by whom it asks, in any app
+/// (docs/api.md, "Questions and answers"): a record naming whom it `asks`
+/// is a question, and a post whose `answers` names it is taken only as
+/// that identity's own post, of a question they may read. Method: in an
+/// app of no code, the owner's agent asks its owner on its channel, and a
+/// viewer and an editor on a desk only editors read; the owner asks the
+/// agent. Each is answered by whom it asks and by others: an editor, the
+/// agent as itself and acting for its owner, the viewer it asks but who
+/// may not read it. Then answers to what asks no one, is not there or is
+/// misshapen, an `answers` of the app's own, and the owner's answer again
+/// once its question is no longer kept.
+priv fn questions(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "questions")?
+    let c = s.create(api, owner, name)?
+    let (editor, viewer) = (api.person()?, api.person()?)
+    let (agent, agent_id) = fragment.e2e.lanes.delegation.agent_of(api, owner)?
+    let (owner_id, editor_id, viewer_id) = (api.identity(owner)?, api.identity(editor)?, api.identity(viewer)?)
+    for (who, role) in [(editor_id.clone(), "editor"), (agent_id.clone(), "editor"), (viewer_id.clone(), "viewer")] {
+        let r = api.share(name, who, role)?
+        if !(r.status == 200) { fail base.oops("adding $who as $role: $r") }
+    }
+    s.commit(c, [("fragment.json", .Some(b"{\"channels\":{\"work\":{\"read\":\"viewer\",\"post\":\"editor\",\"from\":\"agent\"},\"chat\":{\"read\":\"viewer\",\"post\":\"viewer\"},\"desk\":{\"read\":\"editor\",\"post\":\"editor\"},\"open\":{\"read\":\"public\",\"post\":\"public\"}}}"))])?
+    s.deploy(c)?
+    let asked: Vec<i64> = []
+    for (channel, id, body) in [
+        ("work", "card", js.obj([
+            ("kind", js.text("turn.prompt")),
+            ("prompt", js.text("p1")),
+            ("text", js.text("Delete it?")),
+            ("asks", js.of(owner_id)),
+        ])),
+        ("work", "step", js.obj([("kind", js.text("turn.step")), ("text", js.text("a step asks no one"))])),
+        ("desk", "ask-viewer", js.obj([("text", js.text("Viewer, may I?")), ("asks", js.of(viewer_id))])),
+        ("desk", "ask-editor", js.obj([("text", js.text("Editor, may I?")), ("asks", js.of(editor_id))])),
+    ] {
+        let r = post(api, agent, name, channel, id, body.clone())?
+        if !(r.status == 200) { fail base.oops("the agent's record $id: $r") }
+        asked.push(questions_seq(r))
+    }
+    if asked.len() != 4 { fail e2e.broke("four records") }
+    let (card, step, desk_viewer, desk_editor) = (asked[0], asked[1], asked[2], asked[3])
+
+    let editors = post(api, editor, name, "chat", "a1", questions_answer("work", card))?
+    let agents = post(api, agent, name, "chat", "a2", questions_answer("work", card))?
+    let agents_for = questions_for_owner(api, agent, name, owner_id, "a3", questions_answer("work", card))?
+    s.ok(
+        "an answer from anyone the question does not ask is refused (403) and appends nothing: an editor, the asking agent as itself, and the agent acting for whom it asks",
+        [editors.clone(), agents.clone(), agents_for.clone()].all({ r => questions_refused(r) }) && questions_chat(api, owner, name) == 0,
+        "$editors $agents $agents_for",
+    )
+    let mine = post(api, owner, name, "chat", "a4", questions_answer("work", card))?
+    let again = post(api, owner, name, "chat", "a4", questions_answer("work", card))?
+    s.ok(
+        "whom it asks answers it in their own post, and the same post again is that record, appended once",
+        mine.status == 200 && js.at(js.at(mine.body, "record"), "principal") == js.of(owner_id) && again.status == 200 && js.at(again.body, "replayed") == js.yes(true) && questions_seq(again) == questions_seq(mine) && questions_chat(api, owner, name) == 1,
+        "$mine $again",
+    )
+    let unread = post(api, viewer, name, "chat", "a5", questions_answer("desk", desk_viewer))?
+    let read = post(api, editor, name, "chat", "a6", questions_answer("desk", desk_editor))?
+    s.ok(
+        "a question on a channel its poster may not read is no question to them, though it asks them (403); one they may read, they answer",
+        questions_refused(unread) && read.status == 200 && questions_chat(api, owner, name) == 2,
+        "$unread $read",
+    )
+    let q = post(api, owner, name, "chat", "ask-agent", js.obj([("text", js.text("Agent, are you done?")), ("asks", js.of(agent_id))]))?
+    let as_itself = post(api, agent, name, "chat", "a7", questions_answer("chat", questions_seq(q)))?
+    let for_someone = questions_for_owner(api, agent, name, owner_id, "a8", questions_answer("chat", questions_seq(q)))?
+    s.ok(
+        "a question asking the agent is answered by it as itself, never acting for its owner (that answer would be its owner's say)",
+        q.status == 200 && as_itself.status == 200 && questions_refused(for_someone) && questions_chat(api, owner, name) == 4,
+        "$q $as_itself $for_someone",
+    )
+    let no_one = post(api, owner, name, "chat", "a9", questions_answer("work", step))?
+    let nothing = post(api, owner, name, "chat", "a10", questions_answer("work", card + 100))?
+    let elsewhere = post(api, owner, name, "chat", "a11", questions_answer("nowhere", 1))?
+    let shape = post(api, owner, name, "chat", "a12", js.obj([("answers", js.obj([("channel", js.text("work")), ("seq", js.of("$card"))]))]))?
+    s.ok(
+        "an answer to a record that asks no one, to one not there or on no channel, is refused (403); one naming a seq in another shape is 400; none appends",
+        questions_refused(no_one) && questions_refused(nothing) && questions_refused(elsewhere) && shape.status == 400 && questions_chat(api, owner, name) == 4,
+        "$no_one $nothing $elsewhere $shape",
+    )
+    let quiz = post(api, owner, name, "chat", "a13", js.obj([("answers", js.obj([("q1", js.text("b")), ("q2", js.text("c"))]))]))?
+    s.ok("an `answers` naming no seq is the app's own field, and appends as any post", quiz.status == 200 && questions_chat(api, owner, name) == 5, quiz)
+    // the owner's answer sent again once its card is no longer kept: a
+    // lower cap trims `work` at its next appends, and `chat` keeps all 5
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("posted-kept")), ("n", js.of(5i64))])))?
+    if !(r.status == 200) { fail base.oops("lowering the cap: $r") }
+    for i in 0..5 {
+        let r = post(api, agent, name, "work", "more-$i", js.obj([("kind", js.text("turn.step")), ("text", js.text("more"))]))?
+        if !(r.status == 200) { fail base.oops("a step past the cap: $r") }
+    }
+    let kept = records(api, owner, name, "work")
+    let replay = post(api, owner, name, "chat", "a4", questions_answer("work", card))?
+    s.ok(
+        "an answer sent again after its question is no longer kept is still its record, replayed",
+        !kept.any({ r => js.at(r, "seq") == js.of(card) }) && replay.status == 200 && js.at(replay.body, "replayed") == js.yes(true) && questions_seq(replay) == questions_seq(mine) && questions_chat(api, owner, name) == 5,
+        "$replay; work keeps ${e2e.debug(kept.map({ r => js.at(r, "seq").clone() }))}",
+    )
+    // Public now: a person who reads `work` through their own agent's
+    // membership (a viewer's read, never an act) answers a question there
+    // that asks them, from a channel anyone posts to; a stranger asked
+    // there cannot read it, so it is no question to them.
+    let r = api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("public"))])))?
+    if !(r.status == 200) { fail base.oops("making it public: $r") }
+    let (theirs, stranger) = (api.person()?, api.person()?)
+    let (_, their_agent) = fragment.e2e.lanes.delegation.agent_of(api, theirs)?
+    let r = api.share(name, their_agent, "viewer")?
+    if !(r.status == 200) { fail base.oops("adding their agent: $r") }
+    let asked: Vec<i64> = []
+    for who in [theirs.clone(), stranger.clone()] {
+        let r = post(api, agent, name, "work", "ask-${api.identity(who)?}", js.obj([("text", js.text("May I?")), ("asks", js.of(api.identity(who)?))]))?
+        if !(r.status == 200) { fail base.oops("a question on work: $r") }
+        asked.push(questions_seq(r))
+    }
+    let through = post(api, theirs, name, "open", "o1", questions_answer("work", asked[0]))?
+    let unread = post(api, stranger, name, "open", "o2", questions_answer("work", asked[1]))?
+    s.ok(
+        "a person reading a question through their agent's membership answers it, posting where anyone may; a stranger it asks, who may not read it, is refused (403)",
+        through.status == 200 && questions_refused(unread),
+        "$through $unread",
+    )
+
+}
+
+/// A fragment with a channel its agents post to that any member reads, and
+/// a desk only its editors read, both `listed`.
+pub const LISTED_JSON: str = r#"{"channels":{
+  "work":{"read":"viewer","post":"editor","from":"agent","listed":{"kinds":["turn.start","turn.asked","turn.end"],"fields":["asks"]}},
+  "desk":{"read":"editor","post":"editor","listed":{"kinds":["note"],"fields":["text"]}}}}"#
+
+/// `keys`' row of `name` in their list, or null when it lists none.
+pub fn row_of(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } {
+    let r = (try api.signed(keys, "GET", "/api/fragments", .None)).ok()
+    (r.and_then({ move r => js.array(js.at(r.body, "fragments")).and_then({ move l => l.find({ f => js.at(f, "name") == js.of(name) }) }) }) ?? std.json.Value.Null)
+}
+
+priv fn listed_of_text(v: std.json.Value) -> str {
+    "${(v.as_str() ?? "")}"
+}
+
+/// What `keys`' row of `name` lists: `[(channel, principal, kind, fields)]`,
+/// the newest first.
+pub fn listed_of(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> Vec<(str, str, str, std.json.Value)> needs { e2e.All } {
+    let row = row_of(api, keys, name)
+    (js.array(js.at(row, "listed")).map({ move l => l.map({ r => (listed_of_text(js.at(r, "channel")), listed_of_text(js.at(r, "principal")), listed_of_text(js.at(r, "kind")), js.at(r, "fields").clone()) }) }) ?? std.Default.default())
+}
+
+/// What a row lists, as JSON.
+pub fn listed_said(rows: [(str, str, str, std.json.Value)]) -> std.json.Value {
+    js.list(seq.map(rows, { r => js.list([js.of(r.0), js.of(r.1), js.of(r.2), js.of(r.3)]) }))
+}
+
+/// `json` committed as the fragment's manifest, and deployed.
+/// Deploys `json` as `name`'s fragment.json, then waits for the deploy's
+/// card shot to land: the `cards` lever read, its state there, with
+/// `wanted` none. The shot runs in the fragment's alarm, which sends the
+/// listed rows that wait for their gap: a shot out (the first ones wait on
+/// the browser's cold start, 20 to 35 s on a busy runner) holds those
+/// sends, and the checks below time them. A read that fails is read again
+/// within the bound; a shot that never lands fails here, saying its state.
+priv fn redeploy(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, c: std.json.Value, name: str, json: str) needs { e2e.All } fails { base.Oops } {
+    s.commit(c, [("fragment.json", .Some(std.bytes.of_str(json).clone()))])?
+    s.deploy(c)?
+    let last = std.json.Value.Null
+    let landed = s.eventually(os.secs(120), { =>
+        let read = (try api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("cards"))]))))
+        let (shown, landed) = match read {
+            .Ok(r) if r.status == 200 && js.at(r.body, "cards").is_object() => (js.at(r.body, "cards").clone(), js.at(r.body, "cards").get_view("wanted") == .Some(std.json.Value.Null)),
+            .Ok(r) => (js.obj([("status", js.of(r.status)), ("body", js.of(r.body))]), false),
+            .Err(e) => (js.obj([("error", js.of("$e"))]), false),
+        }
+        last = shown
+        landed
+    })
+    if !(landed) { fail base.oops("$name's deploy's card shot did not land within 120 s: ${std.json.encode(last)}") }
+
+}
+
+/// The next frame a list's socket is told within `wait`, or none.
+priv fn told_within(mut w: fragment.e2e.api.Socket, wait: u64) -> Option<std.json.Value> needs { e2e.All } {
+    (try w.patience(wait)).ok()?
+    let frame = (try w.next()).ok()
+    let _ = (try w.patience(os.secs(5)))
+    frame
+}
+
+priv fn listed_set_role(api: fragment.e2e.api.Api, name: str, who: str, role: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.share(name, who, role)?
+}
+
+priv fn listed_work(api: fragment.e2e.api.Api, agent: fragment.nip98.Keys, name: str, id: str, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    post(api, agent, name, "work", id, body.clone())?
+}
+
+// a kind listed no more leaves every row, and is dropped from what the
+// fragment keeps: listed again, it starts from its next record, never
+// the old one (which only the drop keeps from coming back)
+priv fn listed_ends(json: str) -> str {
+    e2e.replace_first(json, r#""kinds":["turn.start","turn.asked","turn.end"]"#, r#""kinds":["turn.start","turn.asked"]"#)
+}
+
+/// A channel's `listed` (docs/api.md, Listed records): each member's newest
+/// record of a listed kind rides the rows of the members whose role reads
+/// its channel. Goal: a list follows what a fragment's members are doing,
+/// told to their open page as it changes and a few times a burst, never
+/// one a record; it never shows a member what their role may not read,
+/// nor what a member who left did, nor what is listed no more. Method: a fragment with an agents'
+/// channel any member reads and a desk only editors read; its owner, a
+/// viewer, an editor, an outsider and the owner's agent; each one's list
+/// read signed, and the viewer's watched with their key, as the CLI does.
+/// Each check is one only the mechanism it names makes pass: a re-send the
+/// change would cause anyway is not counted as the proof.
+priv fn listed(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "listed")?
+    let c = s.create(api, owner, name)?
+    let (viewer, editor, outsider) = (api.person()?, api.person()?, api.person()?)
+    let (viewer_id, editor_id) = (api.identity(viewer)?, api.identity(editor)?)
+    let (agent, agent_id) = fragment.e2e.lanes.delegation.agent_of(api, owner)?
+    for (who, role) in [(viewer_id.clone(), "viewer"), (editor_id.clone(), "editor"), (agent_id.clone(), "editor")] {
+        let r = listed_set_role(api, name, who, role)?
+        if !(r.status == 200) { fail base.oops("adding $who as $role: $r") }
+    }
+    redeploy(s, api, c, name, LISTED_JSON)?
+    let r = api.signed(owner, "GET", "/api/f/$name/channels", .None)?
+    let declared = (js.array(js.at(r.body, "channels")).and_then({ move l => l.find({ c => js.at(c, "name") == js.text("work") }).map({ move c => js.at(c, "listed").clone() }) }) ?? std.json.Value.Null)
+    s.ok(
+        "a channel's listed is installed, and the channel list names it",
+        js.of(declared) == js.obj([
+            ("kinds", js.list([js.text("turn.start"), js.text("turn.asked"), js.text("turn.end")])),
+            ("fields", js.list([js.text("asks")])),
+        ]),
+        r,
+    )
+
+    // the viewer's open page (a key's socket), past what setting up told it
+    let url = "${api.base}/api/fragments/watch"
+    let (tab, _) = fragment.e2e.api.Socket.connect(api, url, .Some(viewer.clone()), .None, .None)?
+    defer tab.free()
+    tab.expect("hello")?
+    while told_within(mut tab, os.secs(2)).is_some() {}
+    let start = listed_work(api, agent, name, "w1", js.obj([
+        ("kind", js.text("turn.start")),
+        ("turn", js.text("t1")),
+        ("agent", js.of(agent_id)),
+        ("asker", js.of(viewer_id)),
+    ]))?
+    let changed = told_within(mut tab, os.secs(10))
+    let mine = row_of(api, viewer, name)
+    let at = js.at(js.at(start.body, "record"), "at").clone()
+    s.ok(
+        "an agent's listed record reaches a member's row, its kind and when, and their open page is told at once",
+        start.status == 200
+            && changed == .Some(js.obj([("type", js.text("changed"))]))
+            && js.at(mine, "listed") == js.list([js.obj([
+                ("channel", js.text("work")),
+                ("principal", js.of(agent_id)),
+                ("kind", js.text("turn.start")),
+                ("at", js.of(at)),
+            ])]),
+        js.obj([("told", js.of(changed)), ("row", js.of(mine))]),
+    )
+
+    let step = listed_work(api, agent, name, "w2", js.obj([("kind", js.text("turn.step")), ("turn", js.text("t1")), ("step", js.of(1i64))]))?
+    let same = listed_work(api, agent, name, "w3", js.obj([
+        ("kind", js.text("turn.start")),
+        ("turn", js.text("t2")),
+        ("agent", js.of(agent_id)),
+        ("asker", js.of(viewer_id)),
+    ]))?
+    let again = listed_work(api, agent, name, "w1", js.obj([
+        ("kind", js.text("turn.start")),
+        ("turn", js.text("t1")),
+        ("agent", js.of(agent_id)),
+        ("asker", js.of(viewer_id)),
+    ]))?
+    let quiet = told_within(mut tab, os.ms(fragment.proto.limits.LISTED_MIN_GAP_MS.to_u64() + 2000))
+    let mine = row_of(api, viewer, name)
+    s.ok(
+        "records that show nothing new move nothing: a kind not listed, the same kind again, a post replayed (the page is told nothing; the row keeps the first's time)",
+        step.status == 200 && same.status == 200 && js.at(again.body, "replayed") == js.yes(true) && quiet.is_none() && js.at(js.nth(js.at(mine, "listed"), 0), "at") == js.of(at) && js.array(js.at(mine, "listed")).map({ move x => x.len() }) == .Some(1),
+        js.obj([("told", js.of(quiet)), ("row", js.of(mine))]),
+    )
+
+    let asked = listed_work(api, agent, name, "w4", js.obj([
+        ("kind", js.text("turn.asked")),
+        ("turn", js.text("t2")),
+        ("asks", js.of(viewer_id)),
+        ("text", js.text("never listed")),
+    ]))?
+    let changed = told_within(mut tab, os.secs(10))
+    let shown = listed_of(api, viewer, name)
+    s.ok(
+        "another kind moves it, with its listed fields and no others",
+        asked.status == 200 && changed.is_some() && shown == [("work", agent_id.clone(), "turn.asked", js.obj([("asks", js.of(viewer_id))]))],
+        js.obj([("told", js.of(changed)), ("listed", listed_said(shown))]),
+    )
+
+    // a burst of moves is a send or two, the last with the newest record
+    let t0 = clock.now()
+    let kinds = ["turn.start", "turn.end", "turn.start", "turn.end", "turn.start", "turn.end"]
+    let final_at = std.json.Value.Null
+    for i in 0..kinds.len() { let kind = kinds[i];
+        let r = listed_work(api, agent, name, "b$i", js.obj([("kind", js.of(kind)), ("turn", js.of("b$i"))]))?
+        if !(r.status == 200) { fail base.oops("the burst's post $i: $r") }
+        final_at = js.at(js.at(r.body, "record"), "at").clone()
+    }
+    let burst = e2e.since(t0)
+    // the send that waits for the gap's end goes when the fragment's alarm
+    // runs, however late a loaded runner runs it (a fixed window after the
+    // gap failed while the alarm ran seconds late): the row ending on the
+    // burst's last record (its own time: b1 and b3 end turns too), each
+    // frame counted as it comes
+    let (frames, last) = (0i64, std.json.Value.Null)
+    let ended = s.eventually(os.secs(60), { =>
+        while told_within(mut tab, os.ms(250)).is_some() {
+            frames += 1
+        }
+        last = js.nth(js.at(row_of(api, viewer, name), "listed"), 0).clone()
+        js.at(last, "kind") == js.text("turn.end") && js.at(last, "at") == js.of(final_at)
+    })
+    // and the frame that told the page of that row: sent as the row was
+    // applied, before the read that saw it was answered, so it is on its
+    // way or here; read now, so none is left for the checks after
+    while told_within(mut tab, os.secs(2)).is_some() {
+        frames += 1
+    }
+    // a burst that outlasts a gap may take one send more a gap
+    let allowed = 2 + e2e.millis(burst).to_i64() / fragment.proto.limits.LISTED_MIN_GAP_MS
+    s.ok(
+        "a burst of ${kinds.len()} moves within a gap is told at most twice, not once a record, and the row ends on the newest",
+        ended && frames >= 1 && frames <= allowed,
+        js.obj([
+            ("frames", js.of(frames)),
+            ("allowed", js.of(allowed)),
+            ("burstMs", js.of(e2e.millis(burst))),
+            ("newest", js.of(last)),
+            ("lastAt", js.of(final_at)),
+        ]),
+    )
+
+    // the desk is the editors': the viewer's row never carries it
+    let note = post(api, editor, name, "desk", "d1", js.obj([("kind", js.text("note")), ("text", js.text("the budget is 4k"))]))?
+    let owners = s.eventually(os.secs(10), { => listed_of(api, owner, name).any({ r => r.0 == "desk" }) })
+    let quiet = told_within(mut tab, os.ms(fragment.proto.limits.LISTED_MIN_GAP_MS.to_u64() + 2000))
+    let (theirs, editors) = (listed_of(api, viewer, name), listed_of(api, editor, name))
+    let outside = row_of(api, outsider, name)
+    s.ok(
+        "a channel only editors read lists to the owner's and the editor's rows alone: the viewer's row carries none of it and their page is told nothing; an outsider's list has no row",
+        note.status == 200
+            && owners
+            && editors.any({ r => r.0 == "desk" && r.1 == editor_id && js.of(r.3) == js.obj([("text", js.text("the budget is 4k"))]) })
+            && theirs.all({ r => r.0 == "work" })
+            && quiet.is_none()
+            && outside.is_null(),
+        js.obj([("viewer", listed_said(theirs)), ("editor", listed_said(editors)), ("told", js.of(quiet)), ("outsider", js.of(outside))]),
+    )
+
+    // a role changed sends the row again: given, then taken
+    let up = listed_set_role(api, name, viewer_id, "editor")?
+    let told_up = told_within(mut tab, os.secs(10))
+    let raised = listed_of(api, viewer, name)
+    let down = listed_set_role(api, name, editor_id, "viewer")?
+    let lowered = s.eventually(os.secs(10), { => listed_of(api, editor, name).all({ r => r.0 != "desk" }) })
+    s.ok(
+        "a role changed sends the member's row again: raised to editor it carries the desk; lowered to viewer it no longer does",
+        up.status == 200 && told_up.is_some() && raised.any({ r => r.0 == "desk" }) && down.status == 200 && lowered,
+        js.obj([("raised", listed_said(raised)), ("lowered", listed_said(listed_of(api, editor, name)))]),
+    )
+    tab.close()
+
+    // a deploy that tightens a channel's read takes it from the rows that may no longer read it
+    let tightened = e2e.replace_first(LISTED_JSON, r#""work":{"read":"viewer""#, r#""work":{"read":"editor""#)
+    redeploy(s, api, c, name, tightened)?
+    let gone = s.eventually(os.secs(20), { => listed_of(api, editor, name).is_empty() })
+    let (kept, owners) = (listed_of(api, viewer, name), listed_of(api, owner, name))
+    s.ok(
+        "a deploy that tightens work's read to editors takes its record from the row of the member now a viewer (none left), and the editors' rows keep it",
+        gone && kept.any({ r => r.0 == "work" }) && owners.any({ r => r.0 == "work" }),
+        js.obj([
+            ("now a viewer", listed_said(listed_of(api, editor, name))),
+            ("now an editor", listed_said(kept)),
+            ("owner", listed_said(owners)),
+        ]),
+    )
+
+    // an invalid listed is refused at deploy, and what was installed stands
+    let bad = e2e.replace_first(tightened, r#""kinds":["note"]"#, r#""kinds":["a note"]"#)
+    redeploy(s, api, c, name, bad)?
+    let status = api.status(owner, name)?
+    s.ok(
+        "a listed kind that is no kind is refused at deploy, saying why, and the rows keep what they carried",
+        (js.at(js.at(status.body, "code"), "error").as_str() is .Some(e) && e.contains("channels.desk.listed.kinds has \"a note\", which is no kind")) && listed_of(api, owner, name) == owners,
+        js.at(status.body, "code"),
+    )
+
+    // a person who leaves takes their record from every other row: the
+    // other editor's row is sent again only because of it
+    let r = api.signed(owner, "DELETE", "/api/f/$name/members/$editor_id", .None)?
+    let left = s.eventually(os.secs(20), { => listed_of(api, viewer, name).all({ r => r.1 != editor_id }) })
+    s.ok(
+        "a person removed takes their listed record from another member's row (the desk's note), which nothing else sends again",
+        r.status == 200 && left,
+        js.obj([("other", listed_said(listed_of(api, viewer, name)))]),
+    )
+    redeploy(s, api, c, name, listed_ends(tightened))?
+    let dropped = s.eventually(os.secs(20), { => listed_of(api, owner, name).all({ r => r.0 != "work" }) })
+    redeploy(s, api, c, name, tightened)?
+    let relisted = s.eventually(os.secs(20), { =>
+        let r = (try api.signed(owner, "GET", "/api/f/$name/channels", .None)).ok()
+        (r is .Some(r) && (js.array(js.at(r.body, "channels")) is .Some(l) && l.any({ c => js.at(c, "name") == js.text("work") && (js.array(js.at(js.at(c, "listed"), "kinds")) is .Some(k) && k.len() == 3) })))
+    })
+    // the install sent every row again: an old turn.end kept would show now
+    e2e.sleep(os.ms(fragment.proto.limits.LISTED_MIN_GAP_MS.to_u64()))
+    let after = listed_of(api, owner, name)
+    let next = listed_work(api, agent, name, "n1", js.obj([("kind", js.text("turn.end")), ("turn", js.text("n1"))]))?
+    let fresh = s.eventually(os.secs(20), { => listed_of(api, owner, name).any({ r => r.0 == "work" && r.2 == "turn.end" }) })
+    s.ok(
+        "a kind listed no more leaves every row; listed again, the old record does not come back, and the next one shows",
+        dropped && relisted && after.all({ r => r.0 != "work" }) && next.status == 200 && fresh,
+        js.obj([("afterRelisting", listed_said(after)), ("now", listed_said(listed_of(api, owner, name)))]),
+    )
+
+    // a listing dropped, and a channel removed, take theirs from every row
+    let mine = post(api, owner, name, "desk", "d2", js.obj([("kind", js.text("note")), ("text", js.text("mine"))]))?
+    let noted = s.eventually(os.secs(10), { => listed_of(api, owner, name).any({ r => r.0 == "desk" }) })
+    if !(mine.status == 200 && noted) { fail base.oops("the owner's note: $mine") }
+    let without_desk = r#"{"channels":{"work":{"read":"editor","post":"editor","from":"agent","listed":{"kinds":["turn.start","turn.asked","turn.end"],"fields":["asks"]}}}}"#
+    redeploy(s, api, c, name, without_desk)?
+    let no_desk = s.eventually(os.secs(20), { => !listed_of(api, owner, name).any({ r => r.0 == "desk" }) })
+    s.ok("a deploy that removes a listed channel takes its records from every row", no_desk && listed_of(api, owner, name).any({ r => r.0 == "work" }), listed_said(listed_of(api, owner, name)))
+    redeploy(s, api, c, name, r#"{"channels":{"work":{"read":"editor","post":"editor","from":"agent"}}}"#)?
+    let none = s.eventually(os.secs(20), { => listed_of(api, owner, name).is_empty() && listed_of(api, viewer, name).is_empty() })
+    s.ok("one that drops a channel's listed (the channel kept) takes its records from every row", none, js.list([listed_said(listed_of(api, owner, name)), listed_said(listed_of(api, viewer, name))]))
+    listed_posters(mut s, api)?
+}
+
+priv fn listed_posters_mood(api: fragment.e2e.api.Api, posters: Vec<(fragment.nip98.Keys, str)>, name: str, i: u64, id: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    post(api, posters[i].0, name, "wall", id, js.obj([("kind", js.text("mood")), ("n", js.of(i))]))?
+}
+
+priv fn listed_posters_ids(l: Vec<(str, str, str, std.json.Value)>) -> Vec<str> {
+    l.map({ r => r.1.clone() })
+}
+
+/// A listed channel keeps its `LISTED_POSTERS_MAX` posters seen latest.
+/// Goal: past the bound the poster seen longest ago goes, and one who
+/// posts the same again (moving nothing) still counts as seen. Method: one
+/// more agent member than the bound, each posting once in turn, the first
+/// posting the same again before the last.
+priv fn listed_posters(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let name = s.named(api, owner, "listed-many")?
+    let c = s.create(api, owner, name)?
+    s.commit(c, [("fragment.json", .Some(b"{\"channels\":{\"wall\":{\"post\":\"editor\",\"listed\":{\"kinds\":[\"mood\"]}}}}"))])?
+    s.deploy(c)?
+    let posters: Vec<(fragment.nip98.Keys, str)> = []
+    for _ in 0..=fragment.proto.limits.LISTED_POSTERS_MAX {
+        let (keys, id) = fragment.e2e.lanes.delegation.agent_of(api, owner)?
+        let r = api.signed(owner, "PUT", "/api/f/$name/members/$id", .Some(js.obj([("role", js.text("editor"))])))?
+        if !(r.status == 200) { fail base.oops("adding a poster: $r") }
+        posters.push((keys, id))
+    }
+    for i in 0..fragment.proto.limits.LISTED_POSTERS_MAX {
+        let r = listed_posters_mood(api, posters, name, i, "m1")?
+        if !(r.status == 200) { fail base.oops("poster $i: $r") }
+    }
+    let again = listed_posters_mood(api, posters, name, 0, "m2")?
+    let last = listed_posters_mood(api, posters, name, fragment.proto.limits.LISTED_POSTERS_MAX, "m1")?
+    let full = s.eventually(os.secs(20), { => listed_posters_ids(listed_of(api, owner, name)).contains(posters[fragment.proto.limits.LISTED_POSTERS_MAX].1) })
+    let shown = listed_posters_ids(listed_of(api, owner, name))
+    s.ok(
+        "past ${fragment.proto.limits.LISTED_POSTERS_MAX} posters the one seen longest ago goes: the second (the first posted the same again, and stays)",
+        again.status == 200 && last.status == 200 && full && shown.len() == fragment.proto.limits.LISTED_POSTERS_MAX && shown.contains(posters[0].1) && !shown.contains(posters[1].1),
+        js.obj([
+            ("shown", js.of(shown.len())),
+            ("first", js.of(shown.contains(posters[0].1))),
+            ("second", js.of(shown.contains(posters[1].1))),
+        ]),
+    )
+
+}
+
+/// A fragment whose public wall keeps each poster's newest `mood` (and
+/// fills 64 records a call, `fill`), whose desk only editors read keeps
+/// each one's newest `note`, a channel that keeps four kinds, and one
+/// that keeps none.
+priv fn newest_json(wall_keeps: bool) -> str {
+    let keeps = if wall_keeps { r#","newest":["mood"]"# } else { "" }
+    "{\"operations\":{\"fill\":{\"kind\":\"mutation\",\"input\":{\"type\":\"object\",\"required\":[\"n\"],\"properties\":{\"n\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":64}}}}},\n  \"channels\":{\"wall\":{\"read\":\"public\",\"post\":\"editor\"$keeps},\"desk\":{\"read\":\"editor\",\"post\":\"editor\",\"newest\":[\"note\"]},\n  \"many\":{\"read\":\"viewer\",\"post\":\"editor\",\"newest\":[\"k0\",\"k1\",\"k2\",\"k3\"]},\"quiet\":{\"read\":\"viewer\",\"post\":\"editor\"}}}"
+}
+
+priv fn newest_read(api: fragment.e2e.api.Api, name: str, keys: fragment.nip98.Keys, channel: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "GET", "/api/f/$name/channels/$channel/newest", .None)?
+}
+
+// each record's (poster, n), newest first
+priv fn newest_said(r: fragment.e2e.api.Reply) -> Vec<(str, i64)> {
+    ((js.array(js.at(r.body, "records")).map({ move l => (l.map({ x => ("${(js.at(x, "principal").as_str() ?? "")}", (js.at(js.at(x, "body"), "n").as_i64() ?? -1)) })) })) ?? std.Default.default())
+}
+
+priv fn newest_fill(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, id: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.op(owner, name, "fill", id, js.obj([("n", js.of(64i64))]))?
+}
+
+/// A channel's `newest` (docs/api.md, Newest records): each poster's
+/// newest record of a kind it keeps, in one read, however far back it was
+/// posted. Goal: a page asks for the latest state each poster said (a
+/// chat's agents' helpers working) instead of reading history back, and
+/// learns nothing its role may not read. Method: a public fragment
+/// (`newest_json`); two editors post on the wall, a fill puts 1,024
+/// records past them, then a viewer reads by the API and a visitor by the
+/// page's door; nine editors fill the bound; a deploy stops and starts
+/// keeping, and a lowered retention drops what the newest held.
+priv fn newest(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "newest")?
+    let c = s.create(api, owner, name)?
+    api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("public"))])))?
+    let viewer = api.person()?
+    let posters: Vec<fragment.nip98.Keys> = []
+    for _ in 0..9 {
+        let keys = api.person()?
+        let r = api.share(name, api.identity(keys)?, "editor")?
+        if !(r.status == 200) { fail base.oops("adding an editor: $r") }
+        posters.push(keys)
+    }
+    let r = api.share(name, api.identity(viewer)?, "viewer")?
+    if !(r.status == 200) { fail base.oops("adding the viewer: $r") }
+    fragment.e2e.lanes.app.ship(s, c, WALL_APP, std.bytes.of_str(newest_json(true)))?
+    let (ada, bo) = (posters[0].clone(), posters[1].clone())
+    let (ada_id, bo_id) = (api.identity(ada)?, api.identity(bo)?)
+    // the deploy lands: the first post again until it has
+    s.eventually(os.secs(15), { => ((try post(api, ada, name, "wall", "m1", js.obj([("kind", js.text("mood")), ("n", js.of(1i64))]))) is .Ok(r) && r.status == 200) })
+
+    let chatter = post(api, ada, name, "wall", "x1", js.obj([("kind", js.text("chatter")), ("n", js.of(9i64))]))?
+    let b1 = post(api, bo, name, "wall", "m1", js.obj([("kind", js.text("mood")), ("n", js.of(2i64))]))?
+    let a2 = post(api, ada, name, "wall", "m2", js.obj([("kind", js.text("mood")), ("n", js.of(3i64))]))?
+    let filled = 0u64
+    for i in 0..16 {
+        if newest_fill(api, owner, name, "f$i")?.status == 200 { filled += 64 }
+    }
+    let past = s.eventually(os.secs(60), { =>
+        let page = (try api.signed(owner, "GET", "/api/f/$name/channels/wall?before=1000000&limit=1000", .None))
+        (page is .Ok(p) && (js.at(js.nth(js.at(p.body, "records"), 0), "seq").as_i64() is .Some(first) && first > (js.at(js.at(a2.body, "record"), "seq").as_i64() ?? i64.MAX)))
+    })
+    let r = newest_read(api, name, viewer, "wall")?
+    s.ok(
+        "a channel's newest are each poster's newest record of a kind it keeps, the newest first, found past a page of others (a viewer, by the API)",
+        chatter.status == 200 && b1.status == 200 && a2.status == 200 && filled == 1024 && past && r.status == 200
+            && newest_said(r) == [(ada_id.clone(), 3), (bo_id.clone(), 2)]
+            && js.at(js.nth(js.at(r.body, "records"), 0), "seq") == js.at(js.at(a2.body, "record"), "seq") && js.at(js.nth(js.at(r.body, "records"), 0), "kind") == js.text("message"),
+        r,
+    )
+    let door = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "__channel/wall/newest"), ..fragment.e2e.api.Call.default() })?
+    s.ok("a visitor's page reads the same through its door (`__channel/wall/newest`), as the wall's public read allows", door.status == 200 && newest_said(door) == newest_said(r), door)
+
+    let again = post(api, ada, name, "wall", "m2", js.obj([("kind", js.text("mood")), ("n", js.of(3i64))]))?
+    let older = post(api, ada, name, "wall", "m1", js.obj([("kind", js.text("mood")), ("n", js.of(1i64))]))?
+    let r = newest_read(api, name, viewer, "wall")?
+    s.ok(
+        "a post replayed moves nothing: neither its newest again nor an older one",
+        js.at(again.body, "replayed") == js.yes(true) && js.at(older.body, "replayed") == js.yes(true) && newest_said(r) == [(ada_id.clone(), 3), (bo_id.clone(), 2)],
+        r,
+    )
+
+    let note = post(api, ada, name, "desk", "n1", js.obj([("kind", js.text("note")), ("n", js.of(4i64))]))?
+    let (desk_viewer, desk_editor) = (newest_read(api, name, viewer, "desk")?, newest_read(api, name, bo, "desk")?)
+    let quiet = post(api, ada, name, "quiet", "q1", js.obj([("kind", js.text("mood")), ("n", js.of(5i64))]))?
+    let (none, missing, bad) = (newest_read(api, name, viewer, "quiet")?, newest_read(api, name, viewer, "nowhere")?, newest_read(api, name, viewer, "Bad%20Name")?)
+    let door_desk = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "__channel/desk/newest"), ..fragment.e2e.api.Call.default() })?
+    s.ok(
+        "its read is the channel's: a viewer may not read an editors' desk's (403, its door 401 or 403 to a visitor) while an editor does; a channel that keeps none answers none; no such channel is 404, a bad name 400",
+        note.status == 200 && desk_viewer.status == 403 && desk_editor.status == 200 && newest_said(desk_editor) == [(ada_id.clone(), 4)]
+            && (door_desk.status == 401 || door_desk.status == 403)
+            && quiet.status == 200 && none.status == 200 && newest_said(none).is_empty()
+            && missing.status == 404 && bad.status == 400,
+        "$desk_viewer $desk_editor $door_desk $none $missing $bad",
+    )
+
+    // nine posters, four kinds: 36 newest, past the bound
+    for i in 0..posters.len() { let keys = posters[i];
+        for k in 0..4 {
+            let r = post(api, keys, name, "many", "k$k", js.obj([("kind", js.of("k$k")), ("n", js.of(i * 4 + k))]))?
+            if !(r.status == 200) { fail base.oops("poster $i kind $k: $r") }
+        }
+    }
+    let r = newest_read(api, name, viewer, "many")?
+    let ns: Vec<i64> = newest_said(r).map({ pair => let (_, n) = pair; n })
+    s.ok(
+        "a channel keeps its ${fragment.proto.limits.NEWEST_KEPT_MAX} newest across posters and kinds: the oldest go",
+        ns == [36i64 - 1 - back.to_i64() for back in 0..32],
+        js.of(ns),
+    )
+
+    // a deploy that stops keeping a kind drops it; one that keeps it again starts from its next record
+    s.commit(c, [("fragment.json", .Some(std.bytes.of_str(newest_json(false))))])?
+    s.deploy(c)?
+    let dropped = s.eventually(os.secs(30), { => ((try newest_read(api, name, viewer, "wall")) is .Ok(r) && r.status == 200 && newest_said(r).is_empty()) })
+    let kept_desk = newest_read(api, name, bo, "desk")?
+    s.commit(c, [("fragment.json", .Some(std.bytes.of_str(newest_json(true))))])?
+    s.deploy(c)?
+    // each try a new record: one posted before the install landed is not kept, and a replay moves nothing
+    let tries = 0u64
+    let again = s.eventually(os.secs(30), { =>
+        tries += 1
+        ((try post(api, bo, name, "wall", "m2-$tries", js.obj([("kind", js.text("mood")), ("n", js.of(6i64))]))) is .Ok(p) && p.status == 200)
+            && ((try newest_read(api, name, viewer, "wall")) is .Ok(r) && !newest_said(r).is_empty())
+    })
+    let r = newest_read(api, name, viewer, "wall")?
+    s.ok(
+        "a deploy that stops keeping a kind drops what was kept (others stay), and keeping it again starts from its next record",
+        dropped && newest_said(kept_desk) == [(ada_id.clone(), 4)] && again && newest_said(r) == [(bo_id.clone(), 6)],
+        "$kept_desk $r",
+    )
+
+    // what retention drops is none
+    let lever = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("posted-kept")), ("n", js.of(2i64))])))?
+    let a3 = post(api, ada, name, "wall", "m3", js.obj([("kind", js.text("mood")), ("n", js.of(7i64))]))?
+    let x2 = post(api, ada, name, "wall", "x2", js.obj([("kind", js.text("chatter"))]))?
+    let r = newest_read(api, name, viewer, "wall")?
+    s.ok(
+        "a newest record the channel's retention dropped is none: the wall keeps 2, so bo's mood is gone and ada's stays",
+        lever.status == 200 && a3.status == 200 && x2.status == 200 && newest_said(r) == [(ada_id, 7)],
+        r,
+    )
+
+    // live deleted (no code: no channel keeps anything), then deployed again
+    // as it was: keeping starts from its next record (Codex on this read)
+    let deleted_live = "with live deleted and deployed again, what was kept before is gone: keeping starts from the next record"
+    if !s.hosted() && !s.store_levers() {
+        // the contract deletes no branch: only the fake's lever does
+        s.skip_lever(deleted_live, "a branch deleted")
+    } else if !s.hosted() {
+        s.undeploy(c)?
+        let gone = s.eventually(os.secs(30), { => ((try newest_read(api, name, viewer, "wall")) is .Ok(r) && r.status == 404) })
+        s.deploy(c)?
+        let back = s.eventually(os.secs(30), { => ((try newest_read(api, name, viewer, "wall")) is .Ok(r) && r.status == 200) })
+        let r = newest_read(api, name, viewer, "wall")?
+        s.ok(deleted_live, gone && back && newest_said(r).is_empty(), r)
+    }
+
+}
+
+priv fn posters_kind_work(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    records(api, owner, name, "work")
+}
+
+priv fn posters_kind_draft(api: fragment.e2e.api.Api, name: str, keys: fragment.nip98.Keys) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "PUT", "/api/f/$name/channels/work/draft", .Some(js.obj([("turn", js.text("t2")), ("text", js.text("writing"))])))?
+}
+
+priv fn posters_kind_from_of(list: Vec<std.json.Value>, n: str) -> Option<std.json.Value> {
+    list.find({ c => js.at(c, "name") == js.of(n) }).map({ move c => js.at(c, "from").clone() })
+}
+
+// A chat whose agent joined before member rows named their kind (its
+// row's kind NULL) still takes its agent's posts: the row takes the
+// kind of the identity the registry resolved, and keeps it.
+priv fn posters_kind_kind_of(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, who: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "GET", "/api/f/$name/members", .None)?
+    (js.array(js.at(r.body, "members")).and_then({ move l => l.find({ m => js.at(m, "principal") == js.of(who) }).map({ move m => js.at(m, "kind").clone() }) }) ?? std.json.Value.Null)
+}
+
+/// A channel that says `"from": "agent"` (a chat's `work`) takes posts and
+/// drafts from the fragment's agent members only, each posting as itself:
+/// an editor person holds the role it asks for and is refused all the
+/// same, as is the agent acting for its owner. Goal: no person's record
+/// reads as an agent's (audit M7). Method: a fragment of channels alone,
+/// an editor person and an editor agent, each posting and drafting there.
+priv fn posters_kind(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "agents-only")?
+    let c = s.create(api, owner, name)?
+    let editor = api.person()?
+    let (agent, agent_id) = fragment.e2e.lanes.delegation.agent_of(api, owner)?
+    let owner_id = api.identity(owner)?
+    for who in [api.identity(editor)?, agent_id.clone()] {
+        let r = api.share(name, who, "editor")?
+        if !(r.status == 200) { fail base.oops("adding $who as an editor: $r") }
+    }
+    s.commit(c, [("fragment.json", .Some(b"{\"channels\":{\"work\":{\"read\":\"viewer\",\"post\":\"editor\",\"from\":\"agent\"},\"notes\":{\"post\":\"editor\"}}}"))])?
+    s.deploy(c)?
+
+    let person = post(api, editor, name, "work", "w1", js.obj([("kind", js.text("turn.step")), ("turn", js.text("t1")), ("text", js.text("forged"))]))?
+    let owners = post(api, owner, name, "work", "w1", js.obj([("kind", js.text("turn.step")), ("turn", js.text("t1")), ("text", js.text("forged"))]))?
+    s.ok(
+        "an agents' channel refuses an editor person's post, and its owner's (403, saying who posts there), and appends nothing",
+        person.status == 403
+            && person.code() == .Some(fragment.proto.ErrorCode.Forbidden)
+            && person.message().contains("agent members only")
+            && owners.status == 403
+            && posters_kind_work(api, owner, name).is_empty(),
+        "$person $owners",
+    )
+    let notes = post(api, editor, name, "notes", "n1", js.obj([("text", js.text("a person's note"))]))?
+    s.ok("while a channel without from takes the same person's post", notes.status == 200, notes)
+
+    let step = js.obj([("kind", js.text("turn.step")), ("turn", js.text("t1")), ("text", js.text("the agent's step"))])
+    let r = post(api, agent, name, "work", "w1", step.clone())?
+    s.ok(
+        "an agent member's post is appended, naming the agent itself",
+        r.status == 200 && js.at(r.body, "replayed") == js.yes(false) && js.at(js.at(r.body, "record"), "principal") == js.of(agent_id) && posters_kind_work(api, owner, name).len() == 1,
+        r,
+    )
+    s.ok("and says an agent wrote it", js.at(js.at(r.body, "record"), "author") == js.text("agent") && (posters_kind_work(api, owner, name).get_view(0) is .Some(w) && js.at(w, "author") == js.text("agent")), r)
+    let acting = api.signed(agent, "POST", "/api/f/$name/channels/work?for=$owner_id", .Some(js.obj([("id", js.text("w2")), ("body", js.of(step))])))?
+    s.ok(
+        "the same agent acting for its owner is refused (403): the post would be the owner's say",
+        acting.status == 403 && acting.message().contains("agent members only") && posters_kind_work(api, owner, name).len() == 1,
+        acting,
+    )
+    let again = post(api, agent, name, "work", "w1", step.clone())?
+    s.ok(
+        "the agent's same id and body again answer its record, replayed",
+        again.status == 200 && js.at(again.body, "replayed") == js.yes(true) && js.at(js.at(again.body, "record"), "seq") == js.at(js.at(r.body, "record"), "seq") && posters_kind_work(api, owner, name).len() == 1,
+        again,
+    )
+
+    let (person, agents) = (posters_kind_draft(api, name, editor)?, posters_kind_draft(api, name, agent)?)
+    s.ok(
+        "a draft there is a post in progress: the person's is 403, the agent's goes through",
+        person.status == 403 && person.message().contains("agent members only") && agents.status == 200,
+        "$person $agents",
+    )
+
+    let r = api.signed(owner, "GET", "/api/f/$name/channels", .None)?
+    let list = (js.items(js.at(r.body, "channels")))
+    s.ok(
+        "the channel list names each channel's posters' kind (null without one)",
+        posters_kind_from_of(list, "work") == .Some(js.text("agent")) && posters_kind_from_of(list, "notes") == .Some(std.json.Value.Null) && posters_kind_from_of(list, "events") == .Some(std.json.Value.Null),
+        r,
+    )
+
+    let lever = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("legacy-member-kind")), ("principal", js.of(agent_id))])))?
+    let legacy = posters_kind_kind_of(api, owner, name, agent_id)?
+    let r = post(api, agent, name, "work", "w-legacy", js.obj([("kind", js.text("turn.step")), ("turn", js.text("t3")), ("step", js.of(1i64))]))?
+    let filled = posters_kind_kind_of(api, owner, name, agent_id)?
+    s.ok(
+        "an agent member whose row predates its kind posts there all the same, and its row takes the agent's kind",
+        lever.status == 200 && js.at(lever.body, "members") == js.of(1i64) && legacy.is_null() && r.status == 200 && js.at(js.at(r.body, "record"), "principal") == js.of(agent_id) && js.of(filled) == js.text("agent"),
+        js.obj([("lever", js.of(lever.body)), ("before", js.of(legacy)), ("post", js.of(r.body)), ("after", js.of(filled))]),
+    )
+    let editor_id = api.identity(editor)?
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("legacy-member-kind")), ("principal", js.of(editor_id))])))?
+    let r = post(api, editor, name, "work", "p-legacy", js.obj([("kind", js.text("turn.step")), ("turn", js.text("t3")), ("step", js.of(2i64))]))?
+    s.ok(
+        "a person whose row predates its kind is still refused there, its row taking the person's kind",
+        r.status == 403 && js.of(posters_kind_kind_of(api, owner, name, editor_id)?) == js.text("person"),
+        r,
+    )
+
+}
+
+priv fn retention_fill(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, id: str, n: i64) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.op(owner, name, "fill", id, js.obj([("n", js.of(n))]))?
+}
+
+priv fn retention_first(owner: fragment.nip98.Keys, name: str, api: fragment.e2e.api.Api) -> Option<i64> needs { e2e.All } {
+    records(api, owner, name, "wall").get_view(0).and_then({ move r => js.at(r, "seq").as_i64() })
+}
+
+priv fn retention_newest(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Option<i64> needs { e2e.All } {
+    let r = (try api.signed(owner, "GET", "/api/f/$name/channels", .None)).ok()?
+    js.at(js.array(js.at(r.body, "channels"))?.find({ c => js.at(c, "name") == js.text("wall") })?, "seq").as_i64()
+}
+
+/// A channel people may post to keeps its newest `limits::POSTED_KEPT`
+/// records (the oldest go, whoever appended them), as `events` does: a
+/// public chat would otherwise grow for good. Filled by a mutation, 64
+/// records a call. The trim is reached through the `posted-kept` lever
+/// (100,000 posts would take this lane most of an hour): a lower cap, as
+/// an older release's after a rollback, trims everything past it at the
+/// next append, then one record a post.
+priv fn retention(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "wall")?
+    let c = s.create(api, owner, name)?
+    fragment.e2e.lanes.app.ship(s, c, WALL_APP, WALL_JSON)?
+    // the deploy lands: the first fill again until it has
+    s.eventually(os.secs(15), { => ((try retention_fill(api, owner, name, "f0", 64)) is .Ok(r) && r.status == 200) })
+    let calls = 11i64
+    let failed: Option<str> = .None
+    for i in 1..calls {
+        let r = retention_fill(api, owner, name, "f$i", 64)?
+        if r.status != 200 {
+            failed = .Some("$r")
+            break
+        }
+    }
+    let appended = calls * 64
+    e2e.hold(appended < fragment.proto.limits.POSTED_KEPT, "the fill stays under the real cap")?
+    // the fills' effects are applied after their commits; the channel's
+    // listing names the newest, read in the same wait (a read of it once,
+    // after, saw a moment before the last fill had landed)
+    let all = s.eventually(os.secs(60), { => retention_newest(api, owner, name) == .Some(appended) && retention_first(owner, name, api) == .Some(1) })
+    s.ok(
+        "under its cap (${fragment.proto.limits.POSTED_KEPT}) a postable channel keeps every record",
+        failed.is_none() && all,
+        "${e2e.debug(failed)}; newest ${e2e.debug(retention_newest(api, owner, name))}, oldest kept ${e2e.debug(retention_first(owner, name, api))}",
+    )
+    let kept = 640i64
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("posted-kept")), ("n", js.of(kept))])))?
+    s.ok("(a test lever lowers the cap, as an older release's)", r.status == 200 && js.at(r.body, "kept") == js.of(kept), r)
+    let r = post(api, owner, name, "wall", "past", js.obj([("text", js.text("past the cap"))]))?
+    let trimmed = s.eventually(os.secs(30), { => retention_first(owner, name, api) == .Some(appended + 1 - kept + 1) })
+    s.ok(
+        "a lower cap trims every record past its newest $kept at the next append",
+        r.status == 200 && js.at(js.at(r.body, "record"), "seq") == js.of(appended + 1) && trimmed,
+        "${r.status} oldest kept ${e2e.debug(retention_first(owner, name, api))}",
+    )
+    let r = post(api, owner, name, "wall", "last", js.obj([("text", js.text("one more"))]))?
+    let trimmed = s.eventually(os.secs(30), { => retention_first(owner, name, api) == .Some(appended + 2 - kept + 1) })
+    s.ok(
+        "a post past them drops one more of the oldest",
+        r.status == 200 && js.at(js.at(r.body, "record"), "seq") == js.of(appended + 2) && trimmed,
+        "${r.status} oldest kept ${e2e.debug(retention_first(owner, name, api))}",
+    )
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("posted-kept")), ("n", js.of(0i64))])))?
+    s.ok("(a cap of none is refused)", r.status == 400, r)
+    retention_bytes(mut s, api, owner)?
+}
+
+// each body `{"text":"x…"}`, `n` bytes in all
+priv fn retention_bytes_body(n: u64) -> std.json.Value {
+    js.obj([("text", js.of(std.text.repeat("x", n - r#"{"text":""}"#.len())))])
+}
+
+/// Such a channel keeps its newest records by bytes too, whichever bound
+/// comes first (`limits::POSTED_BYTES_MAX`, a safety bound under a Durable
+/// Object's storage): an append past it first lets the oldest go, so it
+/// always makes room, and a record that nearly fills the bound alone is
+/// kept alone. Reached through the `posted-bytes` lever (100,000 bytes),
+/// with posts of known sizes: after each, the channel holds the newest
+/// records whose bodies fit, numbered on (one that empties the channel to
+/// fit is not numbered from 1 again).
+priv fn retention_bytes(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "wall-bytes")?
+    let c = s.create(api, owner, name)?
+    fragment.e2e.lanes.app.ship(s, c, WALL_APP, WALL_JSON)?
+    let cap = 100_000u64
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("posted-bytes")), ("n", js.of(cap))])))?
+    s.ok("(a test lever lowers the byte bound)", r.status == 200 && js.at(r.body, "bytes") == js.of(cap), r)
+    let sizes: [u64; 8] = [20_000, 20_000, 20_000, 20_000, 20_000, 20_000, 60_000, 60_000]
+    // the deploy lands: the first post again until it has
+    s.eventually(os.secs(15), { => ((try post(api, owner, name, "wall", "b0", retention_bytes_body(sizes[0]))) is .Ok(r) && r.status == 200) })
+    let steps: Vec<std.json.Value> = []
+    for i in 0..sizes.len() { let n = sizes[i];
+        let r = post(api, owner, name, "wall", "b$i", retention_bytes_body(n))?
+        let held: Vec<(i64, u64)> = (records(api, owner, name, "wall").map({ r => ((js.at(r, "seq").as_i64() ?? 0), "${std.json.encode(js.at(r, "body"))}".len()) }))
+        // the newest that fit, newest first, as the bound keeps them
+        let want: Vec<(i64, u64)> = []
+        let sum = 0u64
+        for (j, m) in seq.reversed(seq.numbered(sizes[..=i])) {
+            if sum + m > cap {
+                break
+            }
+            sum += m
+            want = seq.joined([(j.to_i64() + 1, m)], want)
+        }
+        steps.push(js.obj([("status", js.of(r.status)), ("held", js.list(held.map({ p => js.two(p) }))), ("want", js.list(want.map({ p => js.two(p) })))]))
+        if r.status != 200 || held != want {
+            break
+        }
+    }
+    let kept_alone = (seq.last(steps) is .Some(l) && js.array(js.at(l, "held")).map({ move x => x.len() }) == .Some(1))
+    s.ok(
+        "past $cap bytes of bodies, the oldest go before each append (whichever bound comes first): the newest that fit are kept, and one that nearly fills the bound alone is kept alone",
+        steps.len() == sizes.len() && steps.all({ x => js.at(x, "status") == js.of(200i64) && js.at(x, "held") == js.at(x, "want") }) && kept_alone,
+        js.of(steps),
+    )
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("posted-bytes")), ("n", js.of(0i64))])))?
+    s.ok("(a byte bound of none is refused)", r.status == 400, r)
+
+}
+
+priv fn heard_log(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } {
+    ((try api.op(owner, name, "log", "q", js.obj([]))).map({ move r => js.at(js.at(r.body, "result"), "heard").clone() }).ok() ?? std.json.Value.Null)
+}
+
+priv fn heard_runs(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/f/$name/runs?op=heard", .None)).map({ move r => js.at(r.body, "runs").clone() }).ok() ?? std.json.Value.Null)
+}
+
+/// Who hears a post (a subscriber's socket, a subscribed URL, the triggers
+/// on its channel), and the public call budget a visitor's posts spend.
+priv fn heard(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, stranger: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "heard")?
+    let c = s.create(api, owner, name)?
+    api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("public"))])))?
+    fragment.e2e.lanes.app.ship(s, c, HEARD_APP, HEARD_JSON)?
+    let stranger_id = api.identity(stranger)?
+    let socket = fragment.e2e.api.Socket.open(api, name, "__live", .None, .None)?
+    defer socket.free()
+    socket.until("hello", 5)?
+    socket.send(js.obj([("type", js.text("subscribe")), ("channel", js.text("chat")), ("after", js.of(0i64))]))?
+    // (on to the checks, which say what is missing, even if it never subscribes)
+    let _ = (try socket.until("subscribed", 5))
+    let r = api.signed(owner, "POST", "/api/f/$name/subscriptions", .Some(js.obj([("channel", js.text("chat")), ("url", js.of("${s.push()?.url}/notify"))])))?
+    s.ok("(the owner subscribes a URL to the channel)", r.status == 200, r)
+
+    let r = post(api, stranger, name, "chat", "hello", js.obj([("text", js.text("hello, room"))]))?
+    let live = (socket.until("record", 5) catch { e => js.obj([("error", js.of("$e"))]) })
+    s.ok(
+        "a posted record reaches a subscriber's socket live, naming its poster",
+        r.status == 200 && js.at(live, "channel") == js.text("chat") && js.at(js.at(live, "body"), "text") == js.text("hello, room") && js.at(live, "principal") == js.of(stranger_id),
+        live,
+    )
+    let delivered = s.eventually(os.secs(15), { => s.push()?.notified().any({ f => js.at(f, "type") == js.text("record") && js.at(js.at(js.at(f, "record"), "body"), "text") == js.text("hello, room") }) })
+    s.ok("and a URL subscribed to the channel (as an agent's is)", delivered, "")
+    let triggered = s.eventually(os.secs(15), { =>
+        let heard = heard_log(api, owner, name)
+        (js.array(heard) is .Some(h) && h.len() == 1 && js.at(js.at(h[0], "body"), "text") == js.text("hello, room") && js.at(h[0], "principal") == js.of(stranger_id))
+    })
+    s.ok("and starts the run its channel's trigger names, with the record", triggered, heard_log(api, owner, name))
+    let r = post(api, stranger, name, "chat", "hello", js.obj([("text", js.text("hello, room"))]))?
+    e2e.sleep(os.secs(1))
+    let started = heard_runs(api, owner, name)
+    s.ok(
+        "a replayed post starts no run again",
+        js.at(r.body, "replayed") == js.yes(true) && (js.array(started) is .Some(a) && a.len() == 1 && js.at(a[0], "via") == js.text("channel") && js.at(a[0], "depth") == js.of(1i64)),
+        started,
+    )
+
+    // A visitor's posts spend the public call budget with their calls:
+    // exactly PUBLIC_CALLS_PER_MIN a clock minute, then 429. A burst that
+    // crosses a minute's boundary counts across two budgets and proves
+    // nothing exact, so it runs once more with another visitor.
+    let limit = fragment.proto.limits.PUBLIC_CALLS_PER_MIN.to_u64()
+    let burst: Option<(u64, Option<(bool, fragment.e2e.api.Reply)>)> = .None
+    for attempt in 0..2 {
+        let minute = fragment.e2e.api.now_s() / 60
+        let visitor = api.person()?
+        let allowed: u64 = 0
+        let refusal: Option<(bool, fragment.e2e.api.Reply)> = .None
+        for i in 0..=limit {
+            // posts and calls by turns: one budget
+            let r = if i % 2 == 0 {
+                post(api, visitor, name, "lobby", "b$attempt-$i", js.obj([("i", js.of(i))]))?
+            } else {
+                api.op(visitor, name, "log", "b$attempt-$i", js.obj([]))?
+            }
+            if r.status != 200 {
+                refusal = .Some((i % 2 == 0, r))
+                break
+            }
+            allowed += 1
+        }
+        if fragment.e2e.api.now_s() / 60 == minute {
+            burst = .Some((allowed, refusal))
+            break
+        }
+    }
+    let exact = (burst is .Some((allowed, refusal)) &&
+        allowed == limit && (refusal is .Some((posted, r)) && posted && r.code() == .Some(fragment.proto.ErrorCode.RateLimited)))
+    let detail = match burst {
+        .None => "both bursts crossed a minute's boundary",
+        .Some((allowed, refusal)) => "$allowed allowed within one minute, then ${e2e.debug(refusal.map({ move pair => let (posted, r) = pair; (posted, "$r") }))}",
+    }
+    s.ok("a visitor's posts spend the public call budget with their calls: $limit a minute, then a post is 429", exact, detail)
+    let member = 0u64
+    for i in 0..=limit {
+        if post(api, owner, name, "notes", "m$i", js.obj([("i", js.of(i))]))?.status == 200 {
+            member += 1
+        }
+    }
+    s.ok("a member's posts spend none of it (${limit + 1} in a row)", member == limit + 1, member)
+
+}
+
+/// The `browser` section's posts: `fragment.post` from a page of a room
+/// with no app code, heard live by another page.
+pub fn browser(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, mut chrome: fragment.e2e.browser.Browser) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let (name, _) = room(s, api, owner, "room-page", true)?
+    let wait = os.secs(15)
+    let url = api.site_url(name, "")
+    let a = chrome.open(url)?
+    let b = chrome.open(url)?
+    // the room's page itself: a new tab is `about:blank`, complete at once,
+    // until its navigation lands (slower on a preview than locally)
+    let here = "location.href.startsWith(${std.json.encode(url)}) && document.readyState === 'complete'"
+    let loaded = chrome.until(a, here, wait) && chrome.until(b, here, wait)
+    s.ok("(two pages of a room with no app code open)", loaded, "")
+    let lib = "import(new URL('./__fragment.js', location.href).href)"
+    chrome.eval(b, "$lib.then((f) => { window.__heard = []; f.subscribe('chat', (r) => window.__heard.push(r)); return f.me(); })")?
+    let record = chrome.eval(a, "$lib.then((f) => f.post('chat', { text: 'from a page' }, { id: 'page-1' }))")?
+    s.ok(
+        "a page posts with fragment.post, as its visitor, and gets the record",
+        js.at(record, "channel") == js.text("chat") && js.at(js.at(record, "body"), "text") == js.text("from a page") && (js.at(record, "principal").as_str() is .Some(p) && p.starts_with("anon:")),
+        record,
+    )
+    s.ok("another page following the channel gets it live", chrome.until(b, "window.__heard.some((r) => r.body.text === 'from a page')", wait), "")
+    let again = chrome.eval(a, "$lib.then((f) => f.post('chat', { text: 'from a page' }, { id: 'page-1' }))")?
+    let held = records(api, owner, name, "chat")
+    s.ok("the same id again is the same record, appended once", js.at(again, "seq") == js.at(record, "seq") && held.len() == 1, js.of(held))
+    let refused = chrome.eval(a, "$lib.then((f) => f.post('quiet', { text: 'hush' }).then(() => 'posted', (e) => `$${e.status} $${e.code}`))")?
+    s.ok("a post to a channel without a post role rejects with the refusal", js.of(refused) == js.text("403 forbidden"), refused)
+    chrome.close(a)?
+    chrome.close(b)?
+
+}

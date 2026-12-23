@@ -1,0 +1,745 @@
+/// The Registry's object (registry/object.rs): its part of content.rs, moved
+/// as it was, so the object can build into a Wasm module of its own
+/// (FIN-983, decision 72).
+namespace fragment.cell.registry.object.content
+
+/// The governance log's actions that set and clear an org's invoiced mark.
+priv const INVOICED: str = "invoiced"
+
+priv const INVOICED_CLEARED: str = "invoiced-cleared"
+
+/// An org's invoiced mark: its governance log's latest entry of setting or
+/// clearing it (its prepaid seats read by SQLite, in the entry's detail).
+/// Each is kept under its request `invoiced:<id>` (`mark_invoiced`): the
+/// range reads those alone off the log's (org, request) index, never the
+/// org's seat history, which every seat read would otherwise scan.
+priv const MARK_SQL: str = "SELECT action, at, json_extract(detail, '$.seats') AS seats FROM org_governance
+  WHERE org = ? AND request >= 'invoiced:' AND request < 'invoiced;' AND action IN ('invoiced', 'invoiced-cleared') ORDER BY seq DESC LIMIT 1"
+
+@derive(std.Json, shape.Serde)
+priv struct MarkRow {
+    priv action: str,
+    priv at: i64,
+    priv seats: Option<i64>,
+}
+
+priv fn MarkRow.mark(move me: MarkRow) -> Option<fragment.proto.org.Invoiced> fails { fragment.cell.error.CellError } {
+    if me.action != INVOICED {
+        return .None
+    }
+    let seats = me.seats.map({ move n => ints.u64(n) catch { _ => fail fragment.cell.error.CellError.host("an invoiced mark's seats are $n") } })
+    .Some(fragment.proto.org.Invoiced { seats, at: me.at })
+}
+
+/// One change's statements, inside its `transactionSync` (`atomically`).
+/// Each answers a value; a statement that fails is the change's failure.
+pub struct Tx { pub v0: worker.SqlStorage }
+
+priv fn Tx.exec(me: Tx, q: str, move binds: Vec<worker.SqlStorageValue>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.registry.object.seat_log.refuse(q)?
+    let _ = me.v0.exec(q, binds) catch { e => fail e.cell() }
+
+}
+
+priv fn Tx.rows<T: shape.Serde>(me: Tx, q: str, move binds: Vec<worker.SqlStorageValue>) -> Vec<T> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.registry.object.seat_log.refuse(q)?
+    let cursor = me.v0.exec(q, binds) catch { e => fail e.cell() }
+    cursor.to_array() catch { e => fail e.cell() }
+}
+
+priv fn Tx.row<T: shape.Serde>(me: Tx, q: str, move binds: Vec<worker.SqlStorageValue>) -> Option<T> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows<T>(q, binds)?
+    for r in move rows {
+        return .Some(r)
+    }
+    .None
+}
+
+priv fn Tx.count(me: Tx, q: str, move binds: Vec<worker.SqlStorageValue>) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.row<N>(q, binds)?.map_or(0, { move r => r.n })
+}
+
+/// Whether `person` is one of `org`'s content admins now, and whether
+/// they are in its content at all.
+priv fn Tx.place(me: Tx, org: str, person: str) -> Option<bool> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.row<PlaceRow>("SELECT admin FROM org_content WHERE org = ? AND person = ?", [org.bound(), person.bound()])?.map({ move r => r.admin != 0 })
+}
+
+priv fn Tx.admins(me: Tx, org: str) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.count("SELECT COUNT(*) AS n FROM org_content WHERE org = ? AND admin = 1", [org.bound()])?
+}
+
+priv fn Tx.people(me: Tx, org: str) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.count("SELECT COUNT(*) AS n FROM org_content WHERE org = ?", [org.bound()])?
+}
+
+/// `org`'s offers past their time, marked expired.
+priv fn Tx.expire(me: Tx, org: str, now: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec(
+        "UPDATE org_content_offers SET answer = 'expired', answered_at = ? WHERE org = ? AND answer IS NULL AND expires_at <= ?",
+        [.Integer(now), org.bound(), .Integer(now)],
+    )?
+}
+
+priv fn Tx.offer(me: Tx, org: str, id: str) -> OfferRow needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (me.row<OfferRow>("SELECT $OFFER_COLUMNS FROM org_content_offers WHERE id = ? AND org = ?", [id.bound(), org.bound()])? ?? fail fragment.cell.registry.object.orgs.not_found("no offer $id"))
+}
+
+/// The waiting offers `person` made, and those to their emails, taken
+/// back as they step down (or are wiped).
+priv fn Tx.retire_offers(me: Tx, org: str, person: str, by: str, now: i64) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // bounded: an org's waiting offers (ADMINS_MAX, an operator's few)
+    let ids = me.rows<Id>(
+        "UPDATE org_content_offers SET answer = 'withdrawn', answered_by = ?, answered_at = ?
+         WHERE org = ? AND answer IS NULL AND (offered_by = ? OR email IN (SELECT email FROM subjects WHERE identity = ?)) RETURNING id",
+        [by.bound(), .Integer(now), org.bound(), person.bound(), person.bound()],
+    )?
+    ids.map({ r => r.id.clone() })
+}
+
+/// `org`'s waiting offers whose grounds hold no more, marked lapsed in
+/// the change that shows it (`governance::lapses`), so none is handed
+/// back as if new, nor counted against the cap. `payer`: who pays now.
+priv fn Tx.settle(me: Tx, org: str, payer: Option<str>, now: i64) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (people, admins) = (me.people(org)?, me.admins(org)?)
+    // bounded: an org's waiting offers (ADMINS_MAX, an operator's few)
+    let waiting: Vec<OfferRow> = me.rows("SELECT $OFFER_COLUMNS FROM org_content_offers WHERE org = ? AND answer IS NULL", [org.bound()])?
+    let lapsed = []
+    for o in waiting {
+        let grounds = o.grounds()?
+        let offerer_stands = match grounds {
+            .Admin => me.place(org, o.offered_by)? == .Some(true),
+            .Payer => payer == .Some(o.offered_by.clone()),
+            .Operator => true,
+        }
+        if fragment.core.governance.lapses(grounds, fragment.core.governance.Now { people, admins, offerer_stands }) {
+            me.exec(
+                "UPDATE org_content_offers SET answer = 'lapsed', answered_at = ? WHERE id = ? AND answer IS NULL",
+                [.Integer(now), o.id.bound()],
+            )?
+            lapsed.push(o.id.clone())
+        }
+    }
+    lapsed
+}
+
+/// The entry `request` made in `org`'s log, if any.
+priv fn Tx.governed(me: Tx, org: str, request: str) -> Option<LogRow> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.row<LogRow>("SELECT seq, at, actor, action, subject, request, detail FROM org_governance WHERE org = ? AND request = ?", [org.bound(), request.bound()])?
+}
+
+/// An entry of `org`'s governance log.
+priv fn Tx.govern(me: Tx, org: str, e: Logged, now: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec(
+        "INSERT INTO org_governance (org, request, at, actor, action, subject, detail) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            org.bound(),
+            e.request.bound(),
+            .Integer(now),
+            e.actor.bound(),
+            e.action.bound(),
+            e.subject.bound(),
+            "${shape.text(e.detail)}".bound(),
+        ],
+    )?
+}
+
+/// `offer_admin`'s change: the id of the offer made, or of the one waiting.
+priv fn Tx.offered(me: Tx, org: str, request: str, actor: str, email: str, payer: Option<str>, offerer: Option<fragment.core.governance.Grounds>) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    // a replay: the offer its entry names, made by the same for the same
+    if me.governed(org, request)? is .Some(e) {
+        let detail: std.json.Value = (js.parse(e.detail) ?? std.json.Value.Null)
+        let offer = js.at(detail, "offer").as_str().map({ move x => x.clone() })
+        if offer is .Some(offer) && e.actor == actor {
+            if me.offer(org, offer)?.email == email {
+                return offer
+            }
+        }
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.ConflictingBody, "this id was used for another change")
+    }
+    me.expire(org, now)?
+    let lapsed = me.settle(org, payer, now)?
+    let waiting = me.count("SELECT COUNT(*) AS n FROM org_content_offers WHERE org = ? AND answer IS NULL AND grounds != 'operator'", [org.bound()])?
+    let (people, admins) = (me.people(org)?, me.admins(org)?)
+    let grounds = fragment.core.governance.may_offer(offerer, people, admins, waiting) catch { e => fail refused(e) }
+    // offered and waiting already: this request names that one
+    let existing: Option<OfferRow> =
+        me.row("SELECT $OFFER_COLUMNS FROM org_content_offers WHERE org = ? AND email = ? AND answer IS NULL", [org.bound(), email.bound()])?
+    let (id, kept) = match existing {
+        .Some(o) => (o.id, o.grounds),
+        .None => {
+            let id = fragment.cell.registry.object.orgs.fresh_id("cof-")
+            me.exec(
+                "INSERT INTO org_content_offers (id, org, email, grounds, offered_by, offered_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    id.bound(),
+                    org.bound(),
+                    email.bound(),
+                    grounds.as_str().bound(),
+                    actor.bound(),
+                    .Integer(now),
+                    .Integer(now + fragment.core.governance.OFFER_TTL_MS),
+                ],
+            )?
+            (id, "${grounds.as_str()}")
+        }
+    }
+    // the offer's own grounds (one waiting already keeps its own)
+    let detail = js.obj([("offer", shape.of(id)), ("grounds", shape.of(kept)), ("lapsed", shape.of(lapsed))])
+    me.govern(org, Logged { request: request.clone(), actor: actor.clone(), action: "admin-offered", subject: .Some(id.clone()), detail }, now)?
+    if grounds == fragment.core.governance.Grounds.Operator {
+        // the operators' log too, in the same change
+        me.exec(
+            "INSERT INTO admin_log (at, operator, action, target, detail) VALUES (?, ?, 'content-admin-offer', ?, ?)",
+            [.Integer(now), actor.bound(), org.bound(), "offer $id".bound()],
+        )?
+    }
+    id
+}
+
+/// `answer_offer`'s change: the offer's id.
+priv fn Tx.answered(me: Tx, org: str, person: str, offer: str, answer: fragment.core.governance.Answer, payer: Option<str>) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let o = me.offer(org, offer)?
+    // only whoever signs in with its email sees it
+    if me.count("SELECT COUNT(*) AS n FROM subjects WHERE identity = ? AND email = ?", [person.bound(), o.email.bound()])? == 0 {
+        fail (fragment.cell.registry.object.orgs.not_found("no offer $offer"))
+    }
+    let standing = o.standing(now)?
+    let first = fragment.core.governance.answer(standing, answer) catch { e => fail refused(e) }
+    if !first {
+        return o.id
+    }
+    if answer == fragment.core.governance.Answer.Accepted {
+        let grounds = o.grounds()?
+        let offerer_stands = match grounds {
+            .Admin => me.place(org, o.offered_by)? == .Some(true),
+            .Payer => payer == .Some(o.offered_by.clone()),
+            .Operator => true,
+        }
+        let now_is = fragment.core.governance.Now { people: me.people(org)?, admins: me.admins(org)?, offerer_stands }
+        fragment.core.governance.grounds_hold(grounds, now_is) catch { e => fail refused(e) }
+        me.exec(
+            "INSERT INTO org_content (org, person, admin, since) VALUES (?, ?, 1, ?) ON CONFLICT (org, person) DO UPDATE SET admin = 1",
+            [org.bound(), person.bound(), .Integer(now)],
+        )?
+    }
+    me.exec(
+        "UPDATE org_content_offers SET answer = ?, answered_by = ?, answered_at = ? WHERE id = ? AND answer IS NULL",
+        [answer.as_str().bound(), person.bound(), .Integer(now), o.id.bound()],
+    )?
+    // an accept can make others lapse (who pays's other "firsts",
+    // an operator's recovery): settled with it, named in its entry
+    let lapsed = me.settle(org, payer, now)?
+    let action = "admin-${answer.as_str()}"
+    let detail = js.obj([("offer", shape.of(o.id)), ("lapsed", shape.of(lapsed))])
+    me.govern(org, Logged { request: "answer:${o.id}", actor: person.clone(), action: action.clone(), subject: .Some(person.clone()), detail }, now)?
+    o.id
+}
+
+/// `withdraw_offer`'s change.
+priv fn Tx.withdrawn(me: Tx, org: str, person: str, offer: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    if me.place(org, person)? != .Some(true) {
+        fail (refused(fragment.core.governance.Refusal.NotAdmin))
+    }
+    let o = me.offer(org, offer)?
+    match o.standing(now)? {
+        .Waiting => {}
+        .Withdrawn => return,
+        .Answered(a) => fail (refused(fragment.core.governance.Refusal.Answered(a))),
+        .Expired | .Lapsed => fail (refused(fragment.core.governance.Refusal.Ended)),
+    }
+    me.exec(
+        "UPDATE org_content_offers SET answer = 'withdrawn', answered_by = ?, answered_at = ? WHERE id = ? AND answer IS NULL",
+        [person.bound(), .Integer(now), o.id.bound()],
+    )?
+    me.govern(org, Logged { request: "withdraw:${o.id}", actor: person.clone(), action: "admin-offer-withdrawn", subject: .Some(o.id.clone()), detail: js.obj([("offer", shape.of(o.id))]) }, now)?
+}
+
+/// `step_down`'s change.
+priv fn Tx.stepped_down(me: Tx, org: str, actor: str, person: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    if me.place(org, actor)? != .Some(true) {
+        fail (refused(fragment.core.governance.Refusal.NotAdmin))
+    }
+    let admin = (me.place(org, person)? ?? fail refused(fragment.core.governance.Refusal.NotIn))
+    let admins = me.admins(org)?
+    let steps = fragment.core.governance.steps_down(admin, admins) catch { e => fail refused(e) }
+    if !steps {
+        return
+    }
+    me.exec("UPDATE org_content SET admin = 0 WHERE org = ? AND person = ?", [org.bound(), person.bound()])?
+    let withdrawn = me.retire_offers(org, person, actor, now)?
+    let request = "step-down:${std.enc.hex_str(fragment.cell.js.random_bytes(8))}"
+    me.govern(org, Logged { request: request.clone(), actor: actor.clone(), action: "admin-stepped-down", subject: .Some(person.clone()), detail: js.obj([("withdrawn", shape.of(withdrawn))]) }, now)?
+}
+
+/// `nominate_payer`'s change: its entry's number.
+priv fn Tx.payer_named(me: Tx, org: str, request: str, operator: str, person: str) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    if me.governed(org, request)? is .Some(e) {
+        return match e.action == "payer-named" && e.subject == .Some(person.clone()) && e.actor == operator {
+            true => e.seq,
+            false => fail (fragment.cell.error.CellError.new(fragment.proto.ErrorCode.ConflictingBody, "this id was used for another change")),
+        }
+    }
+    me.govern(org, Logged { request: request.clone(), actor: operator.clone(), action: "payer-named", subject: .Some(person.clone()), detail: js.obj([]) }, now)?
+    // the operators' log too, in the same change
+    me.exec(
+        "INSERT INTO admin_log (at, operator, action, target, detail) VALUES (?, ?, 'org-payer', ?, ?)",
+        [.Integer(now), operator.bound(), org.bound(), person.bound()],
+    )?
+    (me.governed(org, request)? ?? fail fragment.cell.error.CellError.host("an entry just written is not there")).seq
+}
+
+/// `org_noted`'s change.
+priv fn Tx.noted(me: Tx, org: str, request: str, operator: str, action: str, text: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let detail = js.obj([("note", shape.of(text))])
+    if me.governed(org, request)? is .Some(e) {
+        let same = e.action == action && e.actor == operator && (try js.parse(e.detail)).ok() == .Some(detail)
+        return match same {
+            true => {}
+            false => fail (fragment.cell.error.CellError.new(fragment.proto.ErrorCode.ConflictingBody, "this id was used for another command")),
+        }
+    }
+    let now = fragment.cell.js.now_ms()
+    me.govern(org, Logged { request: request.clone(), actor: operator.clone(), action: action.clone(), subject: .None, detail }, now)?
+    me.exec(
+        "INSERT INTO admin_log (at, operator, action, target, detail) VALUES (?, ?, ?, ?, ?)",
+        [.Integer(now), operator.bound(), action.bound(), "org:$org".bound(), text.bound()],
+    )?
+}
+
+/// `mark_invoiced`'s change: the people whose seats became comps.
+priv fn Tx.marked(me: Tx, id: str, name: str, request: str, operator: str, on: bool, seats: Option<u64>) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (action, detail) = match on {
+        true => (INVOICED, js.obj([("seats", shape.of(seats))])),
+        false => (INVOICED_CLEARED, js.obj([])),
+    }
+    // a replay: the same change by the same operator, answered as the org is now
+    if me.governed(id, request)? is .Some(e) {
+        let same = e.action == action && e.actor == operator && (try js.parse(e.detail)).ok() == .Some(detail)
+        return match same {
+            true => [],
+            false => fail (fragment.cell.error.CellError.new(fragment.proto.ErrorCode.ConflictingBody, "this id was used for another change")),
+        }
+    }
+    if on {
+        let sub = (me.row<Sub>("SELECT subscription, status FROM orgs WHERE id = ?", [id.bound()])? ?? fail fragment.cell.registry.object.orgs.not_found("no org $id"))
+        let live = sub.subscription.is_some() && !(sub.status.and_then({ move x => fragment.core.org.Status.parse(x) }) is .Some(s) && s.is_ended())
+        if live {
+            fail (fragment.cell.registry.object.conflict("$name pays by card: cancel its subscription first, then mark it invoiced"))
+        }
+    }
+    let now = fragment.cell.js.now_ms()
+    me.govern(id, Logged { request: request.clone(), actor: operator.clone(), action, subject: .None, detail }, now)?
+    // its paid seats (its subscription ended) are comps from now,
+    // their holders' plans pushed; bounded: an org's seats
+    let comped: Vec<Held> = match on {
+        true => {
+            fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Staff, operator)?
+            fragment.cell.registry.object.seat_log.rows(me.v0, id, "UPDATE org_members SET comped = 1 WHERE org = ? AND seat IS NOT NULL AND comped = 0 RETURNING person", [id.bound()])?
+        }
+        false => [],
+    }
+    let people: Vec<str> = seq.filter_map(comped, { h => h.person.clone() })
+    for p in people {
+        me.exec(
+            "INSERT INTO plan_syncs (person, since, due, tries) VALUES (?, ?, ?, 0)
+             ON CONFLICT (person) DO UPDATE SET since = excluded.since, due = excluded.due, tries = 0",
+            [p.bound(), .Integer(now), .Integer(now)],
+        )?
+    }
+    let said = match (on, seats) {
+        (true, .Some(n)) => "$n prepaid seats",
+        (true, .None) => "no seat cap",
+        (false, _) => "cleared: its seats stay",
+    }
+    let said = match comped.len() {
+        0 => said,
+        n => "$said; $n paid seats made comps",
+    }
+    // the operators' log too, in the same change
+    me.exec(
+        "INSERT INTO admin_log (at, operator, action, target, detail) VALUES (?, ?, 'org-invoiced', ?, ?)",
+        [.Integer(now), operator.bound(), id.bound(), said.bound()],
+    )?
+    people
+}
+
+/// `content_wiped`'s change in one org.
+priv fn Tx.wiped(me: Tx, org: str, person: str, operator: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let request = "wipe:$person"
+    if me.governed(org, request)?.is_some() {
+        return
+    }
+    let now = fragment.cell.js.now_ms()
+    me.exec("UPDATE org_content SET admin = 0 WHERE org = ? AND person = ?", [org.bound(), person.bound()])?
+    let withdrawn = me.retire_offers(org, person, operator, now)?
+    me.govern(org, Logged { request: request.clone(), actor: operator.clone(), action: "wiped", subject: .Some(person.clone()), detail: js.obj([("withdrawn", shape.of(withdrawn))]) }, now)?
+}
+
+@derive(std.Json, shape.Serde)
+priv struct N {
+    priv n: u64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct PlaceRow {
+    priv admin: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Id {
+    priv id: str,
+}
+
+/// A governance log entry to write: under which request, who did it, what,
+/// to whom, and its detail (ids, never an email).
+pub struct Logged {
+    pub request: str,
+    pub actor: str,
+    pub action: str,
+    pub subject: Option<str>,
+    pub detail: std.json.Value,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct OfferRow {
+    priv id: str,
+    priv org: str,
+    priv email: str,
+    priv grounds: str,
+    priv offered_by: str,
+    priv offered_at: i64,
+    priv expires_at: i64,
+    priv answer: Option<str>,
+}
+
+priv fn OfferRow.standing(me: OfferRow, now: i64) -> fragment.core.governance.Standing fails { fragment.cell.error.CellError } {
+    (fragment.core.governance.Standing.of(me.answer, me.expires_at, now) ?? fail fragment.cell.error.CellError.host("the offer ${me.id}'s answer is ${base.quoted_some(me.answer)}"))
+}
+
+priv fn OfferRow.grounds(me: OfferRow) -> fragment.core.governance.Grounds fails { fragment.cell.error.CellError } {
+    (fragment.core.governance.Grounds.parse(me.grounds) ?? fail fragment.cell.error.CellError.host("the offer ${me.id}'s grounds are ${base.quoted(me.grounds)}"))
+}
+
+priv const OFFER_COLUMNS: str = "id, org, email, grounds, offered_by, offered_at, expires_at, answer"
+
+/// A governance log's row: its detail as kept, JSON text.
+@derive(std.Json, shape.Serde)
+priv struct LogRow {
+    priv seq: u64,
+    priv at: i64,
+    priv actor: str,
+    priv action: str,
+    priv subject: Option<str>,
+    priv request: str,
+    priv detail: str,
+}
+
+priv fn LogRow.entry(me: LogRow) -> fragment.proto.org.GovernanceEntry {
+    let detail = (js.parse(me.detail) ?? std.json.Value.Null)
+    fragment.proto.org.GovernanceEntry { seq: me.seq, at: me.at, actor: me.actor.clone(), action: me.action.clone(), subject: me.subject.clone(), request: me.request.clone(), detail }
+}
+
+priv fn refused(r: fragment.core.governance.Refusal) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(r.code(), r.message())
+}
+
+/// A client's id, kept prefixed by its kind.
+priv fn client_request(kind: str, id: str) -> str fails { fragment.cell.error.CellError } {
+    match fragment.core.governance.valid_request(id) {
+        true => "$kind:$id",
+        false => fail fragment.cell.error.CellError.invalid("an id is 1-${fragment.core.governance.REQUEST_MAX_BYTES} printable ASCII characters, no spaces"),
+    }
+}
+
+/// Runs one change's statements in one `transactionSync`.
+priv fn fragment.cell.registry.object.RegistryCell.atomically<T>(me: fragment.cell.registry.object.RegistryCell, f: (Tx) -> Result<T, fragment.cell.error.CellError> from {}) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let sql = me.state.storage().sql()
+    fragment.cell.js.transaction_sync(me.raw, { => f(Tx { v0: sql }) })?
+}
+
+/// The org named, or 404.
+priv fn fragment.cell.registry.object.RegistryCell.content_org(me: fragment.cell.registry.object.RegistryCell, org: str) -> fragment.cell.registry.object.orgs.OrgRow needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match fragment.core.org.valid_org_id(org) {
+        true => (me.org_row(org)? ?? fail fragment.cell.registry.object.orgs.not_found("no org $org")),
+        false => fail fragment.cell.registry.object.orgs.not_found("no org $org"),
+    }
+}
+
+/// Who asks, a person acting as themselves.
+priv fn fragment.cell.registry.object.RegistryCell.governor(me: fragment.cell.registry.object.RegistryCell, by: fragment.cell.registry.calls.By) -> fragment.proto.Identity needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.by(by)?
+    if who.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "an org's content is governed by people, each as themselves: an agent acts for no one here")
+    }
+    who
+}
+
+/// The latest email `person` signed in with.
+priv fn fragment.cell.registry.object.RegistryCell.email_now(me: fragment.cell.registry.object.RegistryCell, person: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.row<EmailNowRow>("SELECT email FROM subjects WHERE identity = ? ORDER BY signed_in_at DESC LIMIT 1", [person.bound()])?.map({ move r => r.email })
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.offer_view(me: fragment.cell.registry.object.RegistryCell, org: fragment.cell.registry.object.orgs.OrgRow, r: OfferRow) -> fragment.proto.org.ContentOffer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let from = if fragment.core.npub.is_identity(r.offered_by) { me.email_now(r.offered_by)? } else { Option<str>.None }
+    let answer = match r.standing(fragment.cell.js.now_ms())? {
+        .Expired => Option.Some("expired"),
+        _ => r.answer.clone(),
+    }
+    fragment.proto.org.ContentOffer { id: r.id.clone(), org: org.reference(), email: r.email.clone(), grounds: r.grounds.clone(), from, at: r.offered_at, expires_at: r.expires_at, answer }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.offer_admin(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.content.OfferAdmin) -> fragment.proto.org.ContentOffer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let request = client_request("offer", b.request)?
+    let org = me.content_org(b.org)?
+    let email = (fragment.cell.registry.object.signin.email_of(b.email) ?? fail fragment.cell.error.CellError.invalid("${base.quoted(b.email)} is not an email"))
+    // who offers and who pays, read in this turn: the change below runs in it too
+    let payer = me.payer_of(org.id)?
+    let (actor, offerer) = match (b.by, b.operator) {
+        (.None, .Some(op)) => (op.clone(), Option.Some(fragment.core.governance.Grounds.Operator)),
+        (.Some(by), .None) => {
+            let who = me.governor(by)?
+            let admin = me.row<std.json.Value>("SELECT 1 AS one FROM org_content WHERE org = ? AND person = ? AND admin = 1", [org.id.bound(), who.id.bound()])?.is_some()
+            let pays = payer == .Some(who.id.clone())
+            let offerer = match (admin, pays) {
+                (true, _) => Option.Some(fragment.core.governance.Grounds.Admin),
+                (false, true) => Option.Some(fragment.core.governance.Grounds.Payer),
+                (false, false) => Option<fragment.core.governance.Grounds>.None,
+            }
+            (who.id, offerer)
+        }
+        _ => fail fragment.cell.error.CellError.host("an offer is a person's or an operator's"),
+    }
+    let id = me.atomically({ tx => try tx.offered(org.id, request, actor, email, payer, offerer) })?
+    let row = (me.row<OfferRow>("SELECT $OFFER_COLUMNS FROM org_content_offers WHERE id = ?", [id.bound()])? ?? fail fragment.cell.error.CellError.host("an offer made is not there"))
+    me.offer_view(org, row)?
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.answer_offer(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.content.AnswerOffer) -> fragment.proto.org.ContentOffer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.governor(b.by)?
+    let org = me.content_org(b.org)?
+    let payer = me.payer_of(org.id)?
+    let id = me.atomically({ tx => try tx.answered(org.id, who.id, b.offer, b.answer, payer) })?
+    let row = (me.row<OfferRow>("SELECT $OFFER_COLUMNS FROM org_content_offers WHERE id = ?", [id.bound()])? ?? fail fragment.cell.error.CellError.host("an offer answered is not there"))
+    me.offer_view(org, row)?
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.withdraw_offer(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.content.WithdrawOffer) -> fragment.proto.org.ContentOffer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.governor(b.by)?
+    let org = me.content_org(b.org)?
+    me.atomically({ tx => try tx.withdrawn(org.id, who.id, b.offer) })?
+    let row = (me.row<OfferRow>("SELECT $OFFER_COLUMNS FROM org_content_offers WHERE id = ?", [b.offer.bound()])? ?? fail fragment.cell.error.CellError.host("an offer withdrawn is not there"))
+    me.offer_view(org, row)?
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.offers_to_me(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.content.OffersToMe) -> fragment.proto.org.ContentOffers needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.governor(b.by)?
+    // bounded: at most 8 emails a person, each offered once an org; an
+    // offer of an org that is gone is no one's to answer, and none shows
+    let rows = me.rows<OfferRow>(
+        "SELECT $OFFER_COLUMNS FROM org_content_offers o WHERE answer IS NULL AND expires_at > ? AND EXISTS (SELECT 1 FROM orgs WHERE id = o.org)
+               AND email IN (SELECT email FROM subjects WHERE identity = ?) ORDER BY offered_at, id LIMIT 100",
+        [.Integer(fragment.cell.js.now_ms()), who.id.bound()],
+    )?
+    let offers = Vec.with_capacity(rows.len())
+    for r in rows {
+        let org = me.content_org(r.org)?
+        offers.push(me.offer_view(org, r)?)
+    }
+    fragment.proto.org.ContentOffers { offers }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.step_down(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.content.StepDown) -> fragment.proto.org.ContentPerson needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.governor(b.by)?
+    let org = me.content_org(b.org)?
+    me.atomically({ tx => try tx.stepped_down(org.id, who.id, b.person) })?
+    me.person_view(org.id, b.person)?
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.person_view(me: fragment.cell.registry.object.RegistryCell, org: str, person: str) -> fragment.proto.org.ContentPerson needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let r = (me
+        .row<PersonViewRow>("SELECT admin, since FROM org_content WHERE org = ? AND person = ?", [org.bound(), person.bound()])? ?? fail refused(fragment.core.governance.Refusal.NotIn))
+    fragment.proto.org.ContentPerson { person: "$person", email: me.email_now(person)?, admin: r.admin != 0, since: r.since }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.content_of(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.content.ContentOf) -> fragment.proto.org.OrgContent needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let org = me.content_org(b.org)?
+    if b.by is .Some(by) {
+        let who = me.governor(by)?
+        if me.row<std.json.Value>("SELECT 1 AS one FROM org_content WHERE org = ? AND person = ? AND admin = 1", [org.id.bound(), who.id.bound()])?.is_none() {
+            fail refused(fragment.core.governance.Refusal.NotAdmin)
+        }
+    }
+    // bounded: the people who said yes to it (at most its admins, ever)
+    let people = me.rows<Person>(
+        "SELECT c.person, c.admin, c.since, (SELECT email FROM subjects s WHERE s.identity = c.person ORDER BY signed_in_at DESC LIMIT 1) AS email
+         FROM org_content c WHERE c.org = ? ORDER BY c.since, c.person LIMIT 1000",
+        [org.id.bound()],
+    )?
+    let people = people.map({ p => fragment.proto.org.ContentPerson { person: p.person.clone(), email: p.email.clone(), admin: p.admin != 0, since: p.since } })
+    let offers = me.rows<OfferRow>(
+        "SELECT $OFFER_COLUMNS FROM org_content_offers WHERE org = ? AND answer IS NULL AND expires_at > ? ORDER BY offered_at, id",
+        [org.id.bound(), .Integer(fragment.cell.js.now_ms())],
+    )?
+    let offers = offers.map({ r => me.offer_view(org, r)? })
+    let before = ints.i64((b.before ?? i64.MAX.to_u64())) catch { _ => fail fragment.cell.error.CellError.invalid("before is a log entry's number") }
+    // its seat history is billing's (docs/billing.md, "Seat history"):
+    // an operator's to read here, never a content admin's (decision 69)
+    let seats = worker.SqlStorageValue.Integer((if b.by.is_none() { 1 } else { 0 }))
+    let log = me.rows<LogRow>(
+        "SELECT seq, at, actor, action, subject, request, detail FROM org_governance WHERE org = ? AND seq < ? AND (? OR action NOT LIKE 'seat-%')
+         ORDER BY seq DESC LIMIT ?",
+        [org.id.bound(), .Integer(before), seats, .Integer(fragment.core.governance.LOG_PAGE.to_i64())],
+    )?
+    let next = base.flat(base.then(log.len() == fragment.core.governance.LOG_PAGE, { => seq.last(log).map({ move e => e.seq }) }))
+    fragment.proto.org.OrgContent { org: org.reference(), people, offers, log: log.map({ e => e.entry() }), next }
+}
+
+/// Whether `id` is a person the registry holds (one it cannot read is none).
+priv fn fragment.cell.registry.object.RegistryCell.names_person(me: fragment.cell.registry.object.RegistryCell, id: str) -> bool needs { worker.Host } {
+    base.flat((try me.identity(id)).ok()) is .Some(i) && i.kind == fragment.proto.IdentityKind.Person
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.nominate_payer(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.content.NominatePayer) -> fragment.proto.org.PayerNamed needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let request = client_request("payer", b.request)?
+    let org = me.content_org(b.org)?
+    // a person, by an email they sign in with or their npub
+    let person = ((match fragment.core.mail.valid_address(b.person) {
+        true => me.person_by_email(b.person)?,
+        false => fragment.core.npub.parse(b.person).map({ move k => fragment.core.npub.identity_of(k) }).filter({ id => me.names_person(id) }),
+    }) ?? fail fragment.cell.registry.object.orgs.not_found("${b.person} names no person on this fleet"))
+    let seq = me.atomically({ tx => try tx.payer_named(org.id, request, b.operator, person) })?
+    fragment.proto.org.PayerNamed { org: org.id, email: me.email_now(person)?, person, seq }
+}
+
+/// An operator's command on `org`'s ledger (its credit, its budget), in
+/// its governance log and the operators' log in one change, once by its
+/// id, before its ledger takes it (Alex's review): from then the org is
+/// never dropped (`has_content`), so no credit lands on an org gone, and
+/// a command cut short after it is finished by its retry, logged once.
+/// The same command again finds its entry; another under its id (or by
+/// another operator) is 409, before any ledger sees it.
+pub fn fragment.cell.registry.object.RegistryCell.org_noted(me: fragment.cell.registry.object.RegistryCell, org: str, request: str, note: fragment.cell.registry.admin.Note) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let org = me.content_org(org)?.id
+    let text: str = base.first_chars(note.detail, fragment.cell.registry.object.admin.DETAIL_MAX_BYTES)
+
+    me.atomically({ tx => try tx.noted(org, request, note.by, note.action, text) })?
+}
+
+/// Whether `org` holds what outlives its billing: anyone in its content
+/// (decision 69), or credit an operator gave it, a payer they named or
+/// an invoiced mark they set (orgs pay out of band: Paul, 2026-10-30),
+/// so it is never dropped with it, nor its credit stranded.
+pub fn fragment.cell.registry.object.RegistryCell.has_content(me: fragment.cell.registry.object.RegistryCell, org: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let people = me.count("SELECT COUNT(*) AS n FROM org_content WHERE org = ?", [org.bound()])?
+    let funded = me.count("SELECT COUNT(*) AS n FROM org_governance WHERE org = ? AND action IN ('ledger-grant', 'payer-named', 'invoiced')", [org.bound()])?
+    people + funded > 0
+}
+
+/// An org's invoiced mark (docs/billing.md, "An org paid by invoice"),
+/// if it is set: while it is, its admins' seats are comps.
+pub fn fragment.cell.registry.object.RegistryCell.invoiced(me: fragment.cell.registry.object.RegistryCell, org: str) -> Option<fragment.proto.org.Invoiced> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.row<MarkRow>(MARK_SQL, [org.bound()])? {
+        .Some(r) => r.mark()?,
+        .None => .None,
+    }
+}
+
+/// An operator sets an org's invoiced mark, or changes its prepaid
+/// seats, or clears it: once by its id, in its governance log and the
+/// operators' log in one change, so a replay answers the org as it is
+/// and never undoes a later change. Setting it makes the org's paid
+/// seats, held or offered (a subscription that ended), comps: its
+/// seats are all comps while it is set. Clearing it keeps every seat:
+/// it stops new ones. An org a card pays for (a subscription that has
+/// not ended) is not marked, so its payer keeps its billing.
+pub fn fragment.cell.registry.object.RegistryCell.mark_invoiced(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.content.MarkInvoiced) -> fragment.proto.org.OrgView needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let request = client_request("invoiced", b.set.id)?
+    let org = me.content_org(b.org)?
+    let seats = match (b.set.invoiced, b.set.seats) {
+        (false, .Some(_)) => fail fragment.cell.error.CellError.invalid("a mark cleared names no seats"),
+        (true, .Some(n)) if n == 0 || n > fragment.core.org.SEATS_PER_ORG_MAX => {
+            fail fragment.cell.error.CellError.invalid("an org's prepaid seats are 1 to ${fragment.core.org.SEATS_PER_ORG_MAX}")
+        }
+        (_, seats) => seats,
+    }
+    let comped = me.atomically({ tx => try tx.marked(org.id, org.name, request, b.operator, b.set.invoiced, seats) })?
+    // their seats changed: what the registry tells them of it has
+    me.tell_after(comped)
+    me.org_of(fragment.cell.registry.orgs.OrgOf { by: .None, org: .Some(org.id) })?
+}
+
+/// An org dropped with no one in its content: its offers go with it,
+/// in the drop's turn, so none names an org that is not there.
+pub fn fragment.cell.registry.object.RegistryCell.content_dropped(me: fragment.cell.registry.object.RegistryCell, org: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec("DELETE FROM org_content_offers WHERE org = ?", [org.bound()])?
+}
+
+/// A wiped person, in every org's content: an admin no more, and their
+/// waiting offers, made or received, withdrawn, each logged as the
+/// operator who wiped them, once an org (run again, it changes
+/// nothing). Their rows stay, the audit trail (Paul, 2026-10-30). An org
+/// left with no admin waits on an operator's recovery.
+pub fn fragment.cell.registry.object.RegistryCell.content_wiped(me: fragment.cell.registry.object.RegistryCell, person: str, operator: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // bounded: the orgs whose content they said yes to. Each is its own
+    // change, done once: a wipe whose step failed after some (Alex's
+    // review) is run again, and finds those done by their entries
+    for r in me.rows<ContentWipedRow>("SELECT org FROM org_content WHERE person = ?", [person.bound()])? {
+
+        me.atomically({ tx => try tx.wiped(r.org, person, operator) })?
+    }
+
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.content_route(me: fragment.cell.registry.object.RegistryCell, path: str, bytes: [u8]) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    .Some(match path {
+        at if at == fragment.cell.registry.content.OfferAdmin.PATH => fragment.cell.registry.object.reply(me.offer_admin(fragment.cell.registry.object.body<fragment.cell.registry.content.OfferAdmin>(bytes)?)?)?,
+        at if at == fragment.cell.registry.content.AnswerOffer.PATH => fragment.cell.registry.object.reply(me.answer_offer(fragment.cell.registry.object.body<fragment.cell.registry.content.AnswerOffer>(bytes)?)?)?,
+        at if at == fragment.cell.registry.content.WithdrawOffer.PATH => fragment.cell.registry.object.reply(me.withdraw_offer(fragment.cell.registry.object.body<fragment.cell.registry.content.WithdrawOffer>(bytes)?)?)?,
+        at if at == fragment.cell.registry.content.OffersToMe.PATH => fragment.cell.registry.object.reply(me.offers_to_me(fragment.cell.registry.object.body<fragment.cell.registry.content.OffersToMe>(bytes)?)?)?,
+        at if at == fragment.cell.registry.content.StepDown.PATH => fragment.cell.registry.object.reply(me.step_down(fragment.cell.registry.object.body<fragment.cell.registry.content.StepDown>(bytes)?)?)?,
+        at if at == fragment.cell.registry.content.ContentOf.PATH => fragment.cell.registry.object.reply(me.content_of(fragment.cell.registry.object.body<fragment.cell.registry.content.ContentOf>(bytes)?)?)?,
+        at if at == fragment.cell.registry.content.NominatePayer.PATH => fragment.cell.registry.object.reply(me.nominate_payer(fragment.cell.registry.object.body<fragment.cell.registry.content.NominatePayer>(bytes)?)?)?,
+        _ => return .None,
+    })
+}
+
+@derive(std.Json, shape.Serde)
+priv struct EmailNowRow {
+    priv email: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct PersonViewRow {
+    priv admin: i64,
+    priv since: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Person {
+    priv person: str,
+    priv admin: i64,
+    priv since: i64,
+    priv email: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Sub {
+    priv subscription: Option<str>,
+    priv status: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Held {
+    priv person: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct ContentWipedRow {
+    priv org: str,
+}

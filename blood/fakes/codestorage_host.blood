@@ -1,0 +1,318 @@
+/// The routes a fragment's host answers, for CLI unit tests that have no
+/// cell (`Options.host_routes`).
+namespace fragment.fakes.codestorage
+
+/// The name in `/api/f/<name><tail>`.
+fn name_before(path: str, tail: str) -> Option<str> {
+    (try path.strip_prefix("/api/f/")).ok().and_then({ move p => (try p.strip_suffix(tail)).ok() })
+}
+
+/// The fragment host's answer; None for a path it does not serve.
+fn Inner.host_route(me: Inner, mut st: State, req: fragment.fakes.http.Request) -> Option<fragment.fakes.http.Response> needs { task.All } {
+    let (path, m) = (req.path.clone(), req.method.clone())
+    if me.host_blob_route(mut st, req) is .Some(answer) {
+        return .Some(answer)
+    }
+    if stage_route(mut st, req) is .Some(answer) {
+        return .Some(answer)
+    }
+    if name_before(path, "/storage-token") is .Some(name) {
+        return .Some(me.storage_token(mut st, name, req))
+    }
+    // the search write API (crate::search), for a fragment whose
+    // search is on; another's is a host without it (404)
+    let search = (try path.strip_prefix("/api/f/")).ok().and_then({ move p => base.split_once(p, "/search/") })
+    if search is .Some((name, op)) {
+        if m == "POST" && op == "upsert" {
+            if next_ahead(mut st, name) is .Some(a) {
+                st.land(name, a)
+            }
+        }
+        if st.search.get_mut(name) is .Some(index) {
+            return .Some(index[0].1.handle(op, req))
+        }
+        return .Some(problem(404, "no route $m $path"))
+    }
+    // the caller's list (`GET /api/fragments`): every repo, as its
+    // owner's, so a bare label resolves (`Client::fragment`)
+    if path == "/api/fragments" && m == "GET" {
+        return .Some(fragments(st, req))
+    }
+    if path.starts_with("/api/f/") && path.ends_with("/refresh") && m == "POST" {
+        st.refreshes += 1
+        return .Some(fragment.fakes.http.Response.json(200, js.obj([("ok", js.yes(true))])))
+    }
+    if m == "POST" {
+        if name_before(path, "/deploy") is .Some(name) {
+            return .Some(deploy(mut st, name))
+        }
+    }
+    .None
+}
+
+/// The next of another writer's moves on `name`, taken.
+fn next_ahead(mut st: State, name: str) -> Option<Ahead> {
+    let held = st.ahead.get_mut(name)?
+    (try held[0].1.remove(0)).ok()
+}
+
+fn Inner.storage_token(me: Inner, mut st: State, name: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    // an unknown name is a fresh repo with no branches yet
+    let url = match st.url_of(name) {
+        .Some(url) => url.clone(),
+        .None => {
+            let _ = st.repos.insert(name.clone(), Repo.new(name, name, "repo_$name"))
+            name.clone()
+        }
+    }
+    // as the platform: a token that writes is an editor's; one
+    // that reads (`?access=read`) any member's
+    let write = match req.query.lookup("access") {
+        .None => true,
+        .Some("read") => false,
+        .Some(other) => return fragment.fakes.http.Response.json(400, js.obj([("error", js.text("invalid_request")), ("message", js.text("access is read, not ${base.quoted(other)}"))])),
+    }
+    if write && st.viewing.contains(name) {
+        return fragment.fakes.http.Response.json(403, js.obj([("error", js.text("forbidden")), ("message", js.text("this needs the editor role"))]))
+    }
+    let scopes: Vec<str> = if write { ["git:read", "git:write"] } else { ["git:read"] }
+    let token = me.mint(mut st, url, scopes, me.token_ttl_s)
+    // the host's whole answer (fragment_proto::StorageToken)
+    fragment.fakes.http.Response.json(200, js.obj([
+        ("token", js.text(token)),
+        ("repo", js.text(url)),
+        ("api", js.text(me.url)),
+        ("expiresAt", js.of(now_ms() + me.token_ttl_s * 1000)),
+        ("write", js.yes(write)),
+    ]))
+}
+
+fn fragments(st: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let fragments = js.list(seq.map(st.repos.entries_view(), { held => js.obj([("name", js.text(held.1.name)), ("role", js.text("owner"))]) }))
+    let is_agent = req.header("x-fragment-agent").is_some()
+    let .Some(n) = st.upload_max else {
+        return fragment.fakes.http.Response.json(200, js.obj([("fragments", fragments)]))
+    }
+    let upload_max = if is_agent { fragment.proto.limits.BLOB_MAX_BYTES } else { n }
+    let limits = js.obj([("uploadMaxBytes", js.of(upload_max)), ("filesPerMessage", js.of(8u64))])
+    if !st.omit_store_part {
+        js.put(mut limits, "storePartBytes", js.of(std.num.min(n, fragment.proto.limits.UPLOAD_MAX_BYTES_DEFAULT)))
+    }
+    fragment.fakes.http.Response.json(200, js.obj([("fragments", fragments), ("limits", limits)]))
+}
+
+/// The host's deploy (`POST /api/f/{name}/deploy`): live serves
+/// main's tip, as the cell's `go_live` leaves it, and `changed`
+/// says whether it moved (not when main's files were live
+/// already); its steps after a rollback are the cell's, proven by
+/// the e2e's deploy lane.
+fn deploy(mut st: State, name: str) -> fragment.fakes.http.Response needs { task.All } {
+    let .Some(url) = st.url_of(name) else { return problem(404, "no fragment $name") }
+    let .Some(main) = st.repos.at(url).branches.get("main") else { return problem(400, "nothing to deploy: main has no commits") }
+    let (live, changed) = match st.repos.at(url).branches.get("live") {
+        .Some(live) => {
+            if live == main {
+                (live.clone(), false)
+            } else if st.repos.at(url).is_ancestor(main, live) && st.repos.at(url).same_files(main, live) {
+                // after a rollback: a restore of main's tip whose files
+                // live holds already changes nothing (the service's 412)
+                (live.clone(), false)
+            } else if !st.repos.at(url).is_ancestor(live, main) {
+                let tree = st.repos.at(url).commits.at(main).tree.clone()
+                (st.commit(url, Write { branch: "live", message: "deploy", author: "host", changes: [], from: .Some((main.clone(), tree)) }).1, true)
+            } else {
+                let _ = st.move_branch(url, "live", main)
+                (main.clone(), true)
+            }
+        }
+        .None => {
+            let _ = st.move_branch(url, "live", main)
+            (main.clone(), true)
+        }
+    }
+    fragment.fakes.http.Response.json(200, js.obj([("live", js.text(live)), ("changed", js.yes(changed))]))
+}
+
+/// A fragment's status and its blobs, as the host answers them, once a
+/// test keeps blobs (`keep_blobs`); None for any other request.
+fn Inner.host_blob_route(me: Inner, mut st: State, req: fragment.fakes.http.Request) -> Option<fragment.fakes.http.Response> {
+    let (name, rest) = base.split_once((try req.path.strip_prefix("/api/f/")).ok()?, "/")?
+    if st.host_blobs.is_none() { return .None }
+    if req.method == "GET" && rest == "status" {
+        return .Some(me.status(st, name))
+    }
+    if req.method == "GET" && rest == "files" {
+        return .Some(listing(st, name))
+    }
+    let sha = (try rest.strip_prefix("blobs/")).ok()?
+    .Some(blob_answer(mut st, name, sha, req))
+}
+
+fn Inner.status(me: Inner, st: State, name: str) -> fragment.fakes.http.Response {
+    let .Some(url) = st.url_of(name) else { return problem(404, "no fragment $name") }
+    let (visibility, kind) = st.described.get(name) ?? ("members", "app")
+    let role = if st.viewing.contains(name) { "viewer" } else { "owner" }
+    // the whole of fragment_proto::FragmentStatus, as the cell answers it
+    fragment.fakes.http.Response.json(200, js.obj([
+        ("name", js.text(name)),
+        ("kind", js.text(kind)),
+        ("npub", js.text("npub1fake")),
+        ("owner", js.text("npub1fake")),
+        ("role", js.text(role)),
+        ("visibility", js.text(visibility)),
+        ("repo", js.text(url)),
+        ("pins", js.obj([("main", js.of(st.repos.at(url).branches.get("main"))), ("live", std.json.Value.Null)])),
+        ("counts", js.obj([("files", js.of(0u64)), ("events", js.of(0u64)), ("members", js.of(1u64))])),
+        ("code", js.obj([("sha", std.json.Value.Null), ("id", std.json.Value.Null), ("operations", js.obj([])), ("error", std.json.Value.Null)])),
+        ("viewToken", std.json.Value.Null),
+        ("inboxToken", std.json.Value.Null),
+        ("urls", js.obj([("canonical", js.text("http://$name.fragment.localhost")), ("platform", js.text(me.url))])),
+        ("blobMinBytes", js.of(fragment.core.blob.BLOB_MIN_BYTES)),
+    ]))
+}
+
+/// Its files at main, as the cell lists them (`files`): a pointer's
+/// at its blob's size; a pin behind main (`listing_lags`), none yet.
+fn listing(st: State, name: str) -> fragment.fakes.http.Response {
+    let .Some(url) = st.url_of(name) else { return problem(404, "no fragment $name") }
+    let main = st.repos.at(url).branches.get("main").filter({ _ => !st.listing_lags.contains(name) })
+    let files: Vec<std.json.Value> = []
+    if main is .Some(sha) {
+        for entry in st.repos.at(url).commits.at(sha).tree.entries_view() {
+            let bytes = st.repos.at(url).bytes_of(entry.1.blob)
+            files.push(match fragment.core.blob.parse(bytes) {
+                .Some(p) => js.obj([("path", js.text(entry.0)), ("size", js.of(p.size)), ("blob", js.yes(true)), ("sha256", js.text(p.sha256))]),
+                .None => js.obj([("path", js.text(entry.0)), ("size", js.of(bytes.len()))]),
+            })
+        }
+    }
+    fragment.fakes.http.Response.json(200, js.obj([("ref", js.of(main)), ("files", js.list(files))]))
+}
+
+fn refused(status: u16, error: str, message: str) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(status, js.obj([("error", js.text(error)), ("message", js.text(message))]))
+}
+
+/// The blob `name` keeps at `sha`, or none.
+fn kept_blob(st: State, name: str, sha: str) -> Option<Vec<u8>> {
+    match st.host_blobs {
+        .Some(blobs) => blobs.get((name.clone(), sha.clone())),
+        .None => .None,
+    }
+}
+
+fn keep_blob(mut st: State, name: str, sha: str, move bytes: Vec<u8>) {
+    base.edit(mut st.host_blobs, { mut blobs =>
+        let _ = blobs.insert((name.clone(), sha.clone()), bytes.clone())
+    })
+}
+
+fn blob_answer(mut st: State, name: str, sha: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    match req.method {
+        "PUT" => {
+            if st.upload_max is .Some(max) && req.body.len() > max {
+                return refused(413, "too_large", "past the upload limit")
+            }
+            if st.blob_puts_failing > 0 {
+                st.blob_puts_failing -= 1
+                return problem(503, "the blob store is unavailable (the fake's lever)")
+            }
+            if fragment.core.blob.sha256_hex(req.body) != sha {
+                return refused(400, "invalid_request", "the bytes are not that hash's")
+            }
+            let size = req.body.len()
+            keep_blob(mut st, name, sha, req.body.clone())
+            fragment.fakes.http.Response.json(200, js.obj([("ok", js.yes(true)), ("sha", js.text(sha)), ("size", js.of(size)), ("stored", js.yes(true))]))
+        }
+        // a HEAD's answer has no body
+        "HEAD" => fragment.fakes.http.Response.bytes(if kept_blob(st, name, sha).is_some() { 200 } else { 404 }, "application/octet-stream", []),
+        "GET" => match kept_blob(st, name, sha) {
+            .Some(kept) => {
+                let bytes = kept.clone()
+                if st.blobs_corrupt.contains(sha) && !bytes.is_empty() {
+                    bytes[0] = bytes[0] ^ 0xff
+                }
+                fragment.fakes.http.Response.bytes(200, "application/octet-stream", bytes)
+            }
+            .None => refused(404, "not_found", "no such blob"),
+        },
+        _ => refused(404, "not_found", "no such blob"),
+    }
+}
+
+/// A move's stage, as the platform answers its bound agent
+/// (docs/migrations.md, "A new agent's stage"): `open` its manifest, and
+/// `zip` one range of its bytes (206), never the whole without one. None
+/// for any other request.
+fn stage_route(mut st: State, req: fragment.fakes.http.Request) -> Option<fragment.fakes.http.Response> {
+    let (stage, op) = base.split_once((try req.path.strip_prefix("/api/migrations/stages/")).ok()?, "/")?
+    let .Some(zip) = st.stages.get(stage) else { return .Some(refused(404, "not_found", "no stage $stage")) }
+    .Some(match (req.method, op) {
+        ("POST", "open") => stage_open(stage, zip),
+        ("POST", "copy") => stage_copy(mut st, zip, req),
+        ("GET", "zip") => stage_zip(mut st, zip, req),
+        _ => refused(404, "not_found", "no route ${req.method} ${req.path}"),
+    })
+}
+
+fn stage_open(stage: str, zip: [u8]) -> fragment.fakes.http.Response {
+    let manifest = js.obj([
+        ("format", js.text("finite-stage/1")),
+        ("old", js.text((base.split_once(stage, ".") ?? (stage.clone(), "")).0)),
+        ("phase", js.text("p1")),
+        ("attempt", js.of(1u64)),
+        ("layout", js.text("finite-computer")),
+        ("zip_bytes", js.of(zip.len())),
+        ("zip_sha256", js.text(std.enc.hex_str(std.crypto.sha256(zip)))),
+        ("bytes", js.of(zip.len())),
+        ("files", js.of(0u64)),
+    ])
+    fragment.fakes.http.Response.json(200, js.obj([("stage", js.text(stage)), ("manifest", manifest)]))
+}
+
+/// A range into a fragment's blobs, as the platform copies it (with
+/// `keep_blobs`): never through the caller.
+fn stage_copy(mut st: State, zip: [u8], req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let into = req.query.lookup("into") ?? ""
+    let (offset, len) = (nums.read_u64(req.query.lookup("offset") ?? ""), nums.read_u64(req.query.lookup("bytes") ?? ""))
+    let (.Some(offset), .Some(len)) = (offset, len) else { return refused(400, "invalid_request", "offset and bytes are numbers") }
+    if len == 0 || offset > zip.len() || len > zip.len() - offset {
+        return refused(400, "invalid_request", "past the zip's end")
+    }
+    if st.upload_max is .Some(max) && len > max {
+        return refused(413, "too_large", "past the upload limit")
+    }
+    if st.stage_copies_failing.1 > 0 {
+        if st.stage_copies_failing.0 > 0 {
+            st.stage_copies_failing.0 -= 1
+        } else {
+            st.stage_copies_failing.1 -= 1
+            return problem(503, "the stage's copy is unavailable (the fake's lever)")
+        }
+    }
+    let bytes = zip[offset..offset + len].to_vec()
+    let (sha, crc32) = (fragment.core.blob.sha256_hex(bytes), std.hash.crc32(bytes))
+    if st.host_blobs.is_none() {
+        return refused(404, "not_found", "this host keeps no blobs")
+    }
+    keep_blob(mut st, into, sha, move bytes)
+    st.stage_copies = (st.stage_copies.0 + 1, st.stage_copies.1 + len)
+    fragment.fakes.http.Response.json(200, js.obj([("sha256", js.text(sha)), ("bytes", js.of(len)), ("crc32", js.of(crc32))]))
+}
+
+/// `bytes=<first>-<last>`, both there.
+fn range_of(req: fragment.fakes.http.Request) -> Option<(u64, u64)> {
+    let range = (try req.header("range")?.strip_prefix("bytes=")).ok()?
+    let (a, b) = base.split_once(range, "-")?
+    .Some((nums.read_u64(a)?, nums.read_u64(b)?))
+}
+
+fn stage_zip(mut st: State, zip: [u8], req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let range = range_of(req).filter({ r => r.0 <= r.1 && r.1 < zip.len() })
+    let .Some((first, last)) = range else {
+        return refused(400, "invalid_request", "the fake's stage answers a range within its zip alone")
+    }
+    let bytes = zip[first..last + 1].to_vec()
+    st.stage_reads = (st.stage_reads.0 + 1, st.stage_reads.1 + bytes.len())
+    fragment.fakes.http.Response.bytes(206, "application/zip", bytes).with_header("content-range", "bytes $first-$last/${zip.len()}")
+}

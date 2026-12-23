@@ -1,0 +1,34 @@
+/// Against `icu_normalizer` 2.3.0.
+namespace fragment.formats.unicode
+
+/// SHA-256 over two bytes, NFD's length and NFKD's, for every scalar value in
+/// order, as the Rust crate answers them.
+priv const DIGEST: str = "ad7b2399bb50c7698a5e07cc51974531b052c9ff295bed372a5274e868a6f4dc"
+
+test "every character's decompositions are as long as icu_normalizer makes them" {
+    let h = std.crypto.Sha256.new()
+    let buffer: Vec<u8> = Vec.with_capacity(65536)
+    let c: u32 = 0
+    while c <= 0x10ffff {
+        if c == 0xd800 { c = 0xe000 }
+        buffer.push(nfd_len(c).to_u8())
+        buffer.push(nfkd_len(c).to_u8())
+        if buffer.len() == 65536 { h.update(buffer); buffer.clear() }
+        c += 1
+    }
+    h.update(buffer)
+    assert std.enc.hex_str(h.finish()) == DIGEST
+}
+
+test "the longest form, by example" {
+    assert longest_form('a') == 1
+    // e with an acute accent: e and the accent
+    assert nfd_len(0xe9) == 3 && nfkd_len(0xe9) == 3 && longest_form(0xe9) == 3
+    // the ligature fi, itself in NFD and two letters in NFKD
+    assert nfd_len(0xfb01) == 3 && nfkd_len(0xfb01) == 2 && longest_form(0xfb01) == 3
+    // the longest there is: eighteen Arabic letters and spaces
+    assert nfkd_len(0xfdfa) == 33 && longest_form(0xfdfa) == 33
+    // GA, and GAG
+    assert nfd_len(0xac00) == 6 && nfd_len(0xac01) == 9
+    assert longest_form(0x10ffff) == 4
+}

@@ -1,0 +1,27 @@
+/// The door's redirects (its answers whole: tests/door_tests).
+namespace fragment.identity_door.serve
+
+priv fn letter(b: u8) -> str {
+    let bytes: Vec<u8> = if b < 128 { [b] } else { [0xc2u8, b] }
+    base.sure((try std.text.from_utf8_slice(bytes)), "text")
+}
+
+// Goal: whatever a stranger puts in a URL (`return_to`), the redirect to it
+// is a header's text: `found` ends the process on any other. (Not a test of
+// the Rust's: there the same is a panic, of one connection.)
+test "a url a browser is sent to is a headers text" {
+    let taken = 0u64
+    let bad: Vec<str> = []
+    for part in ["/a%", "/?q=%", "/#f%", "/x%/y?z", "@%", ":%", "%", "/b%c?d%e#f%g"] {
+        for b in 0..161u8 {
+            if (try base.url("https://home.example.com${part.replace("%", letter(b))}")) is .Ok(u) {
+                taken += 1
+                if !std.bytes.of_str(u.href()).all({ x => x > 32 && x < 127 }) {
+                    bad.push("$part $b")
+                }
+            }
+        }
+    }
+    assert taken > 900
+    assert bad == []
+}

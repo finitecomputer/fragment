@@ -1,0 +1,226 @@
+/// Which cached extents leave first when the cache is past its bound
+/// (docs/design.md, The cache): S3-FIFO (Yang et al., SOSP 2023), chosen
+/// because a one-pass scan cannot flush out what is used again, and it is
+/// three queues and a counter per extent, nothing more.
+///
+/// - An extent the cache takes for the first time goes into the **small**
+///   queue (a tenth of the bound). One that is used again while there
+///   (its count above zero) moves to the **main** queue when it reaches the
+///   small queue's end; one that is not leaves, and its number is kept in
+///   the **ghost** queue (numbers only).
+/// - An extent taken again while its number is a ghost goes straight to
+///   main: it was used twice within about a cache's worth of traffic.
+/// - Main is a clock: an extent at its end with a count above zero goes
+///   back to its start with the count lowered; one at zero leaves.
+///
+/// So a build's one-pass read of its outputs passes through small and
+/// out, and the agent's hot files, in main, stay. An extent read ahead
+/// (`Taken::Ahead`) counts its first read as its taking, not as a use, so
+/// read-ahead does not promote a scan either.
+///
+/// The policy only chooses. The caller drops: it never drops an extent the
+/// store cannot (dirty, shipping) or one a write is reading; such an
+/// extent goes back to main's start and is asked again later.
+namespace fpac_store.evict
+
+/// The most a count goes to (two bits, as the paper's).
+priv const FREQ_MAX: u8 = 3
+
+/// What the caller says of a candidate (`victim`).
+@derive(Copy, Eq)
+pub enum Verdict {
+    /// It may leave now.
+    Drop,
+    /// Not now (a write is reading it, or it was just taken): back into the
+    /// main queue, asked again later.
+    Keep,
+    /// Not until it is clean (unshipped, or kept for the next pack): out of
+    /// the queues, so a pass never looks at it, until `unpark`.
+    Park,
+    /// It left the cache another way: forgotten.
+    Gone,
+}
+
+@derive(Copy, Eq)
+pub enum Taken {
+    /// Fetched for a read, or written: the taking is its first use.
+    Used,
+    /// Fetched ahead of a read that has not come yet.
+    Ahead,
+}
+
+@derive(Copy, Eq)
+priv enum Queue {
+    Small,
+    Main,
+}
+
+@derive(Copy)
+priv struct Entry {
+    priv queue: Queue,
+    priv freq: u8,
+    /// Read ahead and not read yet: its first read is its taking.
+    priv ahead: bool,
+}
+
+pub struct Evictor {
+    priv small_max: u64,
+    priv ghost_max: u64,
+    priv small: std.VecDeque<u64>,
+    priv main: std.VecDeque<u64>,
+    priv ghost: std.VecDeque<u64>,
+    priv ghosts: Set<u64>,
+    priv entries: Map<u64, Entry>,
+    /// Extents out of the queues until they are clean (`Verdict::Park`):
+    /// a burst's unshipped gigabytes are not scanned by every drop.
+    priv parked: Set<u64>,
+}
+
+/// A policy for a cache of `bound` extents.
+pub fn Evictor.new(bound: u64) -> Evictor {
+    assert bound >= 10 // a cache of at least ten extents
+    Evictor { small_max: bound / 10, ghost_max: bound, small: std.VecDeque.new(), main: std.VecDeque.new(), ghost: std.VecDeque.new(), ghosts: Set.new(), entries: Map.new(), parked: Set.new() }
+}
+
+/// Extents the policy knows to be in the cache.
+pub fn Evictor.len(me: Evictor) -> u64 {
+    me.entries.len()
+}
+
+pub fn Evictor.is_empty(me: Evictor) -> bool {
+    me.entries.is_empty()
+}
+
+/// The cache took `extent` (a fetch, a write, a read ahead); if it
+/// holds it already, this is a use.
+pub fn Evictor.taken(mut me: Evictor, extent: u64, how: Taken) {
+    if me.entries.contains(extent) || me.parked.contains(extent) {
+        if how == Taken.Used {
+            me.used(extent)
+        }
+        return
+    }
+    let queue = if me.ghosts.remove(extent) {
+        Queue.Main
+    } else {
+        Queue.Small
+    }
+    match queue {
+        .Small => me.small.push_back(extent),
+        .Main => me.main.push_back(extent),
+    }
+    let _ = me.entries.insert(extent, Entry { queue, freq: 0, ahead: how == Taken.Ahead })
+}
+
+/// `extent` was read or written while cached.
+pub fn Evictor.used(mut me: Evictor, extent: u64) {
+    let e = me.entries.get(extent) ?? return
+    if e.ahead {
+        e.ahead = false
+    } else {
+        e.freq = std.num.min(e.freq + 1, FREQ_MAX)
+    }
+    let _ = me.entries.insert(extent, e)
+}
+
+/// `extent` left the cache another way (a punch): forgotten.
+pub fn Evictor.gone(mut me: Evictor, extent: u64) {
+    // its queue slot is dropped lazily, when it comes up
+    let _ = me.entries.remove(extent)
+    let _ = me.parked.remove(extent)
+}
+
+/// Parked extents that are clean now (their cut landed): back into
+/// the queue they would be in, main if they were used again.
+pub fn Evictor.unpark(mut me: Evictor, extents: [u64]) {
+    for x in extents {
+        if !me.parked.remove(x) {
+            continue
+        }
+        let e = me.entries.get(x) ?? continue
+        if e.freq > 0 {
+            e.queue = Queue.Main
+            me.main.push_back(x)
+        } else {
+            e.queue = Queue.Small
+            me.small.push_back(x)
+        }
+        let _ = me.entries.insert(x, e)
+    }
+}
+
+/// Extents parked until they are clean.
+pub fn Evictor.parked(me: Evictor) -> u64 {
+    me.parked.len()
+}
+
+/// The next extent to drop, asking `can_drop` of each candidate; at
+/// most `tries` candidates (each queue's length bounds a pass). None
+/// when nothing it was asked about may go.
+pub fn Evictor.victim(mut me: Evictor, verdict: (u64) -> Verdict) -> Option<u64> {
+    // Bounded: each pass looks at an extent at most once per queue
+    // turn; a kept one is put back, so twice the length ends it.
+    let tries = 2 * (me.small.len() + me.main.len()) + 2
+    // main's extents kept in a row: once all of them were, small's turn
+    let kept = 0u64
+    while tries > 0 {
+        tries -= 1
+        let from_small = !me.small.is_empty() && (me.small.len() > me.small_max || me.main.is_empty() || kept >= me.main.len())
+        let next = if from_small { me.small.pop_front() } else { me.main.pop_front() }
+        let x = next?
+        let e = me.entries.get(x) ?? continue
+        let queue = if from_small { Queue.Small } else { Queue.Main }
+        if e.queue != queue {
+            continue
+        }
+        if from_small {
+            if e.freq > 0 {
+                e.queue = Queue.Main
+                e.freq = 0
+                let _ = me.entries.insert(x, e)
+                me.main.push_back(x)
+                continue
+            }
+        } else if e.freq > 0 {
+            e.freq -= 1
+            let _ = me.entries.insert(x, e)
+            me.main.push_back(x)
+            continue
+        }
+        match verdict(x) {
+            .Drop => {}
+            .Keep => {
+                // being read, or just taken: asked again later
+                if !from_small {
+                    kept += 1
+                }
+                e.queue = Queue.Main
+                let _ = me.entries.insert(x, e)
+                me.main.push_back(x)
+                continue
+            }
+            .Park => {
+                let _ = me.parked.insert(x)
+                continue
+            }
+            .Gone => {
+                let _ = me.entries.remove(x)
+                continue
+            }
+        }
+        let _ = me.entries.remove(x)
+        if from_small {
+            let _ = me.ghosts.insert(x)
+            me.ghost.push_back(x)
+            // Bounded: one out for each one in.
+            while me.ghost.len() > me.ghost_max {
+                if me.ghost.pop_front() is .Some(g) {
+                    let _ = me.ghosts.remove(g)
+                }
+            }
+        }
+        return .Some(x)
+    }
+    .None
+}
+

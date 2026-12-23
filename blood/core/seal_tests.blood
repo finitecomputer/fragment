@@ -1,0 +1,50 @@
+namespace fragment.core.seal
+
+priv const HOST: str = "0123456789abcdef0123456789abcdef-current"
+priv const OLD: str = "0123456789abcdef0123456789abcdef-previous"
+priv const CELL: str = "Fragment:aaaa"
+priv const OTHER: str = "Fragment:bbbb"
+
+test "seal and open" {
+    let sealed = seal([HOST], CELL, b"sk-live-123", [7; 12])?
+    assert sealed.starts_with("w2.${key_id(HOST)}.")
+    assert !sealed.contains("sk-live")
+    let opened = open([HOST], CELL, sealed)?
+    assert opened.plaintext == b"sk-live-123"
+    assert !opened.stale
+}
+
+test "another cell cannot open" {
+    let sealed = seal([HOST], CELL, b"x", [1; 12])?
+    assert (try open([HOST], OTHER, sealed)).err() == .Some(SealError.Corrupt)
+}
+
+/// The current secret seals; a previous one still opens, and what it
+/// opens is stale, so the caller reseals it.
+test "rotation" {
+    let sealed = seal([OLD], CELL, b"v", [2; 12])?
+    assert ((try open([HOST], CELL, sealed)) is .Err(.UnknownKey(_)))
+    let opened = open([HOST, OLD], CELL, sealed)?
+    assert opened.plaintext == b"v"
+    assert opened.stale
+    let fresh = seal([HOST, OLD], CELL, opened.plaintext, [3; 12])?
+    assert fresh.starts_with("w2.${key_id(HOST)}.")
+    assert !open([HOST], CELL, fresh)?.stale
+}
+
+test "tampering limits and weak secrets" {
+    let sealed = seal([HOST], CELL, b"value", [3; 12])?
+    let bytes = std.bytes.of_str(sealed)
+    let last = bytes.len() - 3
+    bytes[last] = if bytes[last] == 'A' { 'B' } else { 'A' }
+    let tampered = std.text.from_utf8(bytes)?
+    assert (try open([HOST], CELL, tampered)).is_err()
+    assert (try seal(["short"], CELL, b"v", [0; 12])).err() == .Some(SealError.WeakHostSecret)
+    assert (try seal([], CELL, b"v", [0; 12])).err() == .Some(SealError.NoHostSecret)
+    assert (try open([], CELL, "w2.x.y")).err() == .Some(SealError.NoHostSecret)
+    let big = Vec.zeroed_u8(PLAINTEXT_MAX_BYTES + 1)
+    assert (try seal([HOST], CELL, big, [0; 12])).err() == .Some(SealError.TooLarge(PLAINTEXT_MAX_BYTES + 1))
+    assert (try seal([HOST], CELL, big[1..], [0; 12])).is_ok() // at the limit seals
+    assert (try open([HOST], CELL, "plain")).err() == .Some(SealError.Malformed)
+    assert (try open([HOST], CELL, "w1.x.y")).err() == .Some(SealError.Malformed) // w1 went at the hard cut
+}

@@ -1,0 +1,213 @@
+/// What an authenticator says: its data (WebAuthn level 3, 6.1), and the
+/// attestation object it comes in when a passkey is made (6.5).
+namespace fragment.identity_door.webauthn
+
+/// The longest credential id a passkey may have (WebAuthn, 5.8.3 says 1023).
+/// The crate the Rust door uses takes 4096.
+priv const CREDENTIAL_ID_BYTES_MAX: u64 = 4096
+
+/// The credential made: its id, and its key as it came.
+@derive(Eq)
+pub struct Attested {
+    pub id: Vec<u8>,
+    pub key: Cbor,
+}
+
+/// The authenticator's data. `extensions` is the map of those it signed.
+pub struct Data {
+    pub rp_id_hash: Vec<u8>,
+    pub present: bool,
+    pub verified: bool,
+    pub backup_eligible: bool,
+    pub backup_state: bool,
+    pub counter: u32,
+    pub attested: Option<Attested>,
+    pub extensions: Vec<(str, Cbor)>,
+}
+
+/// Reads an authenticator's data. Bytes after it are let be, as the crate
+/// lets them: they are under the signature with the rest.
+pub fn Data.read(bytes: [u8]) -> Data fails { Error } {
+    if bytes.len() < 37 {
+        fail Error.ParseData
+    }
+    let flags = bytes[32]
+    let counter = 0u32
+    for i in 33..37 {
+        counter = counter << 8 | bytes[i].to_u32()
+    }
+    let at = 37u64
+    let attested: Option<Attested> = .None
+    if flags & 0x40 != 0 {
+        // 16 bytes name the authenticator's make: nothing here asks for them
+        if bytes.len() - at < 18 {
+            fail Error.ParseData
+        }
+        let len = bytes[at + 16].to_u64() << 8 | bytes[at + 17].to_u64()
+        at += 18
+        if len > CREDENTIAL_ID_BYTES_MAX || len > bytes.len() - at {
+            fail Error.ParseData
+        }
+        let id = bytes[at..at + len].to_vec()
+        at += len
+        let (key, used) = cbor_first(bytes[at..]) catch { _ => fail Error.ParseData }
+        at += used
+        attested = .Some(Attested { id, key })
+    }
+    let extensions: Vec<(str, Cbor)> = []
+    if flags & 0x80 != 0 {
+        let (map, _) = cbor_first(bytes[at..]) catch { _ => fail Error.ParseData }
+        extensions = named_members(map) ?? fail Error.ParseData
+    }
+    Data {
+        rp_id_hash: bytes[..32].to_vec(),
+        present: flags & 0x01 != 0,
+        verified: flags & 0x04 != 0,
+        backup_eligible: flags & 0x08 != 0,
+        backup_state: flags & 0x10 != 0,
+        counter,
+        attested,
+        extensions,
+    }
+}
+
+/// A map's members by name, the last of a name given twice; none when it is
+/// no map or a key is no text.
+priv fn named_members(map: Cbor) -> Option<Vec<(str, Cbor)>> {
+    let .Map(pairs) = map else { return .None }
+    let out: Vec<(str, Cbor)> = []
+    for i in 0..pairs.len() {
+        let name = name_of(pairs[i].key)?
+        let later = pairs[i + 1..].any({ p => p.key == pairs[i].key })
+        if !later {
+            out.push((name, pairs[i].value.clone()))
+        }
+    }
+    .Some(out)
+}
+
+/// A key's name: text, or bytes that are text.
+priv fn name_of(key: Cbor) -> Option<str> {
+    match key {
+        .Text(t) => .Some(t.clone()),
+        .Bytes(b) => (try std.text.from_utf8_slice(b)).ok(),
+        _ => .None,
+    }
+}
+
+/// What a new passkey's authenticator signed of `credProtect` and
+/// `hmac-secret`.
+@derive(Eq, Default)
+pub struct Signed {
+    /// `userVerificationOptional` is 1, `…OptionalWithCredentialIDList` 2,
+    /// `userVerificationRequired` 3.
+    pub cred_protect: Option<u8>,
+    pub hmac_secret: Option<bool>,
+}
+
+/// Reads them: a value that is not theirs is refused, one nobody asked for
+/// is let be.
+pub fn Data.signed(me: Data) -> Signed fails { Error } {
+    let s = Signed { cred_protect: .None, hmac_secret: .None }
+    let seen: Vec<str> = []
+    for (name, value) in me.extensions {
+        // a name given as text and again as bytes
+        if (name == "credProtect" || name == "hmac-secret") && seq.has(seen, name) {
+            fail Error.ParseData
+        }
+        seen.push(name.clone())
+        match name {
+            "credProtect" => match value {
+                .Null => {}
+                .Int { below, n } => {
+                    if below || n < 1 || n > 3 {
+                        fail Error.ParseData
+                    }
+                    s.cred_protect = .Some(n.to_u8())
+                }
+                _ => fail Error.ParseData,
+            },
+            "hmac-secret" => match value {
+                .Null => {}
+                .Bool(b) => s.hmac_secret = .Some(b),
+                _ => fail Error.ParseData,
+            },
+            _ => {
+                if !value.fits() {
+                    fail Error.ParseData
+                }
+            }
+        }
+    }
+    s
+}
+
+/// An attestation object: the format it is in, its statement, and the
+/// authenticator's data as signed.
+pub struct Attestation {
+    pub format: str,
+    pub statement: Cbor,
+    pub data: Vec<u8>,
+}
+
+/// The members read of an attestation object, by name or by their place.
+priv const ATTESTATION: [str; 5] = ["fmt", "attStmt", "authData", "epAtt", "largeBlobKey"]
+
+/// Reads an attestation object: a map, the three members needed there, each
+/// of the five given once, and any other let be.
+pub fn Attestation.read(bytes: [u8]) -> Attestation fails { Error } {
+    let .Map(pairs) = (cbor(bytes) catch { _ => fail Error.ParseCbor }) else { fail Error.ParseCbor }
+    let format = attestation_member(pairs, 0)? ?? fail Error.ParseCbor
+    let statement = attestation_member(pairs, 1)? ?? fail Error.ParseCbor
+    let data = attestation_member(pairs, 2)? ?? fail Error.ParseCbor
+    // two members nothing here asks for, and refused out of shape all the same
+    if attestation_member(pairs, 3)? is .Some(enterprise) && !(enterprise.head == NULL_BYTE || enterprise.value is .Bool(_)) {
+        fail Error.ParseCbor
+    }
+    if attestation_member(pairs, 4)? is .Some(blob) && blob.head != NULL_BYTE {
+        let _ = whole_string(blob)?
+    }
+    let format = std.text.from_utf8_slice(whole_string(format)?) catch { _ => fail Error.ParseCbor }
+    Attestation { format, statement: statement.value, data: whole_string(data)? }
+}
+
+/// CBOR's null; `undefined` is another, 0xf7.
+priv const NULL_BYTE: u8 = 0xf6
+
+/// A map's member by the `i`th name; refused when it is given twice, and so
+/// is a key that names nothing.
+priv fn attestation_member(pairs: [CborPair], i: u64) -> Option<CborPair> fails { Error } {
+    let found: Option<CborPair> = .None
+    for p in pairs {
+        let named = match p.key {
+            .Text(t) => t == ATTESTATION[i],
+            .Bytes(b) => b == std.bytes.of_str(ATTESTATION[i]),
+            .Int { below, n } => {
+                if below {
+                    fail Error.ParseCbor
+                }
+                n == i
+            }
+            _ => fail Error.ParseCbor,
+        }
+        if named {
+            if found.is_some() {
+                fail Error.ParseCbor
+            }
+            found = .Some(p.clone())
+        }
+    }
+    found
+}
+
+/// The bytes of a member that is bytes or text, written in one piece.
+priv fn whole_string(p: CborPair) -> Vec<u8> fails { Error } {
+    if p.head & 31 == 31 {
+        fail Error.ParseCbor
+    }
+    match p.value {
+        .Bytes(b) => b.clone(),
+        .Text(t) => std.bytes.of_str(t).clone(),
+        _ => fail Error.ParseCbor,
+    }
+}

@@ -1,0 +1,48 @@
+/// What a deploy reads back of the deployment it changes.
+namespace fragment.xtask.deploy
+
+/// One deployment as Cloudflare lists it: when, and each version's share.
+priv fn deployed_at(when: str, versions: [(str, std.json.Value)]) -> std.json.Value {
+    js.obj([
+        ("created_on", js.text(when)),
+        ("versions", js.list(seq.map(versions, { v => js.obj([("version_id", js.text(v.0)), ("percentage", v.1.clone())]) }))),
+    ])
+}
+
+/// The version a rollback would go back to: the newest deployment's by its
+/// time, wherever the list has it, and only one that runs whole.
+test "the newest deployment s version is read only when it runs whole" {
+    assert version_of("cell", [])?.is_none()
+    let whole = deployed_at("2026-12-20T10:00:00Z", [("a", js.of(100u64))])
+    assert version_of("cell", [whole.clone()])? == .Some("a")
+    assert version_of("cell", [deployed_at("2026-12-20T10:00:00Z", [("f", js.of(100.0f64))])])? == .Some("f")
+    let later = deployed_at("2026-12-21T10:00:00Z", [("b", js.of(100u64))])
+    assert version_of("cell", [whole.clone(), later.clone()])? == .Some("b")
+    assert version_of("cell", [later.clone(), whole.clone()])? == .Some("b")
+    // the first of two made at once, as a stable sort leaves them
+    assert version_of("cell", [whole.clone(), deployed_at("2026-12-20T10:00:00Z", [("c", js.of(100u64))])])? == .Some("a")
+    for split in [
+        deployed_at("2026-12-22T10:00:00Z", [("d", js.of(90u64)), ("a", js.of(10u64))]),
+        deployed_at("2026-12-22T10:00:00Z", [("d", js.of(99u64))]),
+        deployed_at("2026-12-22T10:00:00Z", []),
+    ] {
+        let why = said(try version_of("cell", [whole.clone(), split.clone()]))
+        assert why.contains("the Worker cell's newest deployment is split between versions") // {why}
+    }
+}
+
+/// A cell's config that lists only the door's container is refused where the
+/// deployment has computers: they would have nothing to run on. (The Rust
+/// stops there too, on an index past the end.)
+test "a deploy with computers needs their container" {
+    provide { task.Host, rusqlite.Raw } {
+        let d = load(config_file("no-computers-container", example("deploy/e2e.jsonc")?)?)?
+        assert d.computers.is_some()
+        let door = js.obj([("class_name", js.text(DOOR_CLASS)), ("images", js.obj([]))])
+        let why = said(try containers_of(js.obj([("containers", js.list([door.clone()]))]), d, "/repo"))
+        assert why.contains("names the computers' container") // {why}
+        let theirs = js.obj([("class_name", js.text("Computer")), ("images", js.obj([]))])
+        let kept = containers_of(js.obj([("containers", js.list([door, theirs]))]), d, "/repo")?
+        assert js.items(kept ?? js.list([])).len() == 1
+    }
+}

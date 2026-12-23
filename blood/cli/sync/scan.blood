@@ -1,0 +1,213 @@
+/// The folder as a pass reads it: what syncs, and the scan against the journal.
+namespace fragment.cli.sync.scan
+
+/// The folder as a pass starts: its journal (with the bytes it was read
+/// from) and a scan of the folder against it.
+pub struct Local {
+    pub state: fragment.cli.sync.journal.SyncState,
+    pub journal: Option<Vec<u8>>,
+    pub files: sorted.Map<fragment.proto.RepoPath, LocalFile>,
+    pub stats: fragment.cli.sync.report.ScanStats,
+    pub refused: Vec<fragment.proto.NotRepoPath>,
+}
+
+/// Whether the folder is what the journal says: the same paths, with
+/// the same content. A watcher woken by the OS needs no pass when it is
+/// (the event was the pass's own write, or touched nothing that syncs).
+pub fn Local.matches_journal(me: Local) -> bool {
+    me.files.len() == me.state.files.len()
+        && me.files.entries_view().all({ one => me.state.files.get_view(one.0) is .Some(st) && st.sha256 == one.1.sha256 })
+}
+
+/// The folder's paths and their content, as one hash: a watcher whose
+/// pass left changes unsent (the fragment only reads) needs no pass
+/// for a folder still the same.
+pub fn Local.content_hash(me: Local) -> str {
+    let text = ""
+    for (path, lf) in me.files.entries_view() {
+        text.push(path.as_str())
+        text.push("\0")
+        text.push(lf.sha256)
+        text.push("\n")
+    }
+    fragment.core.blob.sha256_hex(std.bytes.of_str(text))
+}
+
+/// Reads the folder for a pass: the journal and a scan against it. No
+/// network. Every pass reads here, a watcher's too, so a folder that
+/// becomes one sync refuses (`refuse_dir`) is refused before it is sent:
+/// its place first, then a browser profile the scan met. The scan's own
+/// walk decides it, so a profile is never in the files a pass sends while
+/// it says yes: a walk of its own before the scan once let a watch send a
+/// profile's `Cookies` made between the two, or one `.gitignore` stopped
+/// keeping out then.
+pub fn read_local(dir: str, name: str) -> Local needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    fragment.cli.sync.refuse.refuse_place(dir, fcli.home_dir()) catch { e => fail fragment.cli.sync.SyncError.Refused(e) }
+    let (state, journal) = fragment.cli.sync.journal.read_state(dir, name) catch { e => fail fragment.cli.sync.SyncError.Io("$e") }
+    scan_checkout(dir, state, journal, Reader.Pass)?
+}
+
+pub fn scan_checkout(dir: str, move state: fragment.cli.sync.journal.SyncState, move journal: Option<Vec<u8>>, reader: Reader) -> Local needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    let Scan { files: found, stats, refused, profile } = scan_local(dir, .Some(state.clone()), reader) catch { e => fail fragment.cli.sync.SyncError.Io("$e") }
+    if profile is .Some(found) {
+        let dir = files.canonicalize(dir) catch { _ => dir.clone() }
+        fail fragment.cli.sync.SyncError.Refused(fragment.cli.sync.refuse.DirRefused.BrowserProfile { dir, found })
+    }
+    Local { state, journal, files: found, stats, refused }
+}
+
+pub struct LocalFile {
+    pub sha256: str,
+    pub size: u64,
+    pub mtime_ns: i64,
+}
+
+/// Whether a path in the folder (relative, `/`-separated) takes part in
+/// sync, in either direction. One rule for the scan, the watcher, and the
+/// repo's listing (a repo file that is out is never pulled, and never
+/// deleted for being absent here), checked on every segment, so a folder
+/// that is out takes everything under it:
+/// - dot files and folders: sync's own `.fragment/`, `.git/`, an editor's
+///   workspace state (`.obsidian/`), `.DS_Store`, `.#` lock files;
+/// - the top-level `node_modules/`: the platform never loads or serves it
+///   (an app's modules are `applib/`; `site::is_machinery`), and one
+///   install writes thousands of files. One deeper down is content (the
+///   site serves `site/node_modules/…`), so it syncs;
+/// - editor droppings: `~` backups, `~$` lock files, `.swp` swap files;
+/// - sync's own `.conflict-` copies and `.fragment-partial` temp files.
+pub fn syncable(rel: str) -> bool {
+    let segments = rel.split("/")
+    for depth in 0..segments.len() {
+        let seg = segments[depth]
+        let hidden = seg.starts_with(".")
+        let modules = depth == 0 && seg == "node_modules"
+        let dropping = seg.ends_with("~") || seg.starts_with("~$") || seg.ends_with(".swp")
+        let ours = seg.contains(".conflict-") || seg.contains(".fragment-partial")
+        if hidden || modules || dropping || ours {
+            return false
+        }
+    }
+    true
+}
+
+/// `path` relative to `root`, its segments joined by `/` ("" for the root
+/// itself). A segment keeps its name whole: a Unix file named `a\b` is
+/// one segment with a backslash (no repo path), never `a/b`.
+pub fn relative(root: str, path: str) -> str {
+    match paths.strip_prefix(path, root) {
+        .Some(rel) => std.text.join(paths.components(rel), "/"),
+        .None => "",
+    }
+}
+
+/// A folder's scan: its files by repo path, and the names in it that are
+/// not repo paths (a backslash, a control byte, too long), which sync
+/// refuses rather than commit a path the platform never reads.
+pub struct Scan {
+    pub files: sorted.Map<fragment.proto.RepoPath, LocalFile>,
+    pub stats: fragment.cli.sync.report.ScanStats,
+    pub refused: Vec<fragment.proto.NotRepoPath>,
+    /// the first browser profile its walk met (`browser_profile`), by its
+    /// resolved path: a pass's walk ends there and the pass refuses the
+    /// folder (`read_local`), its `files` partial; the audit's reads on
+    /// and reports a profile's files as any others
+    pub profile: Option<str>,
+}
+
+/// Who reads the folder (`scan_local`), which says how much of it.
+@derive(Copy, Eq)
+pub enum Reader {
+    /// a pass (`read_local`): a size+mtime match adopts the journal's hash
+    /// (O(changes)), and the walk ends at a browser profile, so nothing in
+    /// it is read (a file there no one may read once made the refusal an
+    /// error a watch retried, and a large profile was hashed for nothing)
+    Pass,
+    /// A restored file can have its old size and timestamp. Hash it
+    /// again, but stop short of a browser profile as a pass does.
+    Recovery,
+    /// the audit (`verify`): every file is read and hashed, a profile's too
+    Audit,
+}
+
+/// What sync sends of `dir`: its `syncable` paths, never following
+/// symlinks, honoring .gitignore exactly when git would (only inside a
+/// repo). A folder that is out is never entered.
+pub struct Walk {
+    priv root: str,
+    priv under: fragment.cli.ignore.Walk,
+}
+
+/// At most `max_depth` levels of it, or all.
+pub fn walk(dir: str, max_depth: Option<u64>) -> Walk needs { fcli.All } {
+    // `syncable` owns the dotfile rule, as it does for the watcher
+    let how = fragment.cli.ignore.how()
+    Walk { root: dir.clone(), under: fragment.cli.ignore.How { max_depth: max_depth ?? how.max_depth, ..how }.walk(dir) }
+}
+
+/// The next entry of it, or what could not be read; `None` at the end.
+pub fn Walk.next(mut me: Walk) -> Option<Result<fragment.cli.ignore.DirEntry, fcli.Error>> needs { fcli.All } {
+    let root = me.root.clone()
+    me.under.next({ e => syncable(relative(root, e.path)) })
+}
+
+/// Walk the folder, as `reader` reads it (`Reader`). Takes the `syncable`
+/// paths, never following symlinks, and honors .gitignore exactly when git
+/// would (only inside a repo). Notes the first browser profile it walks
+/// (`Scan::profile`), judged under the folder as it resolves, as
+/// `refuse_dir` judges it.
+pub fn scan_local(dir: str, state: Option<fragment.cli.sync.journal.SyncState>, reader: Reader) -> Scan needs { fcli.All } fails { fcli.Error } {
+    let out: Vec<(fragment.proto.RepoPath, LocalFile)> = []
+    let refused: Vec<fragment.proto.NotRepoPath> = []
+    let stats: fragment.cli.sync.report.ScanStats = std.Default.default()
+    let profile: Option<str> = .None
+    let root = files.canonicalize(dir) catch { _ => dir.clone() }
+    let walk = walk(dir, .None)
+    while walk.next() is .Some(entry) {
+        let entry = entry?
+        let file = entry.is_file()
+        if profile.is_none() {
+            let resolved = paths.join(root, paths.strip_prefix(entry.path, dir) ?? entry.path.clone())
+            if fragment.cli.sync.refuse.browser_profile(resolved, entry.depth, file) {
+                profile = .Some(resolved)
+                if reader != Reader.Audit {
+                    break
+                }
+            }
+        }
+        if !file {
+            continue
+        }
+        // a name that is not UTF-8 reads lossily, as no file is named
+        let lossy = relative(dir, entry.path)
+        let parsed: Result<fragment.proto.RepoPath, fragment.proto.NotRepoPath> = if entry.named { try fragment.proto.RepoPath.parse(lossy) } else { .Err(fragment.proto.NotRepoPath { v0: lossy }) }
+        let rel = match parsed {
+            .Ok(rel) => rel,
+            .Err(not) => {
+                refused.push(not)
+                continue
+            }
+        }
+        let md = files.metadata(entry.path) catch { e => fail fcli.own(e) }
+        let size = md.len
+        let mtime_ns = std.num.max(md.modified, 0)
+        let known: Option<str> = match state {
+            .Some(s) if reader is .Pass => match s.files.get_view(rel) {
+                .Some(st) if st.size == size && st.mtime_ns == mtime_ns => .Some(st.sha256.clone()),
+                _ => .None,
+            },
+            _ => .None,
+        }
+        let sha = match known {
+            .Some(sha) => sha,
+            .None => {
+                stats.hashed += 1
+                fragment.core.blob.sha256_hex(files.read(entry.path) catch { e => fail fcli.own(e) })
+            }
+        }
+        stats.files += 1
+        out.push((rel, LocalFile { sha256: sha, size, mtime_ns }))
+    }
+    // in order, so that each goes in at the end
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    Scan { files: sorted.Map.of(out), stats, refused, profile }
+}

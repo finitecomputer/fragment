@@ -1,0 +1,63 @@
+namespace fragment.bridge.simplex.http
+
+/// Goal: every answer names its SHA-256 as its bridge made it, a
+/// refusal's too (its code decides a way back's next ask), and a
+/// save's its own (Codex's round on f434be3bb).
+test "every answer names its sha256" {
+    let refused = named(fragment.bridge.net.refusal(422, "damaged", "its door's save came damaged on its way"))
+    assert refused.headers.get(SHA_HEADER) == .Some(fragment.bridge.simplex.run.sha256_hex(refused.body))
+    let save = http.response(200).header(SHA_HEADER, std.text.repeat("ab", 32)).with(b"a save")
+    let kept = named(save)
+    assert kept.headers.all_of(SHA_HEADER) == [std.text.repeat("ab", 32)] // a save's own, kept
+}
+
+/// Goal: only `/simplex…` is SimpleX's, and it names one agent, once.
+test "its routes name one agent" {
+    assert ours("/simplex/state") && ours("/simplex") && !ours("/simplexx") && !ours("/")
+    assert agent_of(.Some("agent=juniper--k3x9"))? == "juniper--k3x9"
+    assert session_of(.Some("agent=juniper--k3x9&s=${std.text.repeat("0f", 16)}")) == .Some(std.text.repeat("0f", 16))
+    assert session_of(.Some("agent=juniper--k3x9&s=short")) == .None
+    assert (try agent_of(.Some("agent=juniper--k3x9&agent=x--y"))).is_err()
+    assert (try agent_of(.None)).is_err()
+    assert (try agent_of(.Some("agent=../etc"))).is_err()
+}
+
+/// Goal: an invitation is drawn as a QR code of what it says; the page
+/// reaches its routes by relative paths (it is served under a port's
+/// prefix) and promises only what is so.
+test "the page and its qr code" {
+    let link = "https://smp.example/i#Hhok7UlhSUBW_LdyHYk2ztmo4xoXFxK-/bAPg22IJtCe8PV_FpkmDTPiHguNsp44oKGKn9OJ06cU"
+    let svg = base.must(qr_svg(link), "drawn")
+    assert svg.starts_with("<?xml") && svg.contains("<svg") && svg.contains("<path") // {}
+    let full = "simplex:/invitation#/?v=2-7&smp=${std.text.repeat("x", 700)}"
+    assert qr_svg(full).is_some() // a full invitation fits
+    assert qr_svg(std.text.repeat("x", 5_000)).is_none() // past what a QR code holds
+    for path in ["ask(\"GET\", \"state\")", "q(\"qr.svg\")", "act(\"link\"", "act(\"unlink\"", "window.parent.postMessage({ fragment: \"simplex\", agent, want, ...extra }, parentOrigin)"] {
+        assert PAGE.contains(path) // {path}
+    }
+    // Paul, 2026-10-26: as a link starts it asks once whether the agent
+    // reaches its person here (its home), yes by default, and says so in
+    // the link's ask; a link tried again or an unlink says nothing of it
+    assert PAGE.contains("let home = true;") && PAGE.contains("act(\"link\", { home })") && PAGE.contains("box.checked = home;")
+    assert PAGE.split("{ home }").len() == 2 // only the first link's ask says it
+    // Alex's review of #620: the shell's answer kept whole, and a choice
+    // it could not save said in one line, the link going ahead
+    assert PAGE.contains("if (m.ticket) resolve(m);") && PAGE.contains("const ticket = answer.ticket;") // the answer kept whole
+    assert PAGE.contains("homeNote = answer.homeError ?") && PAGE.contains("[view.why, homeNote].filter(Boolean)") // its home not saved, said
+    let note = base.sure((try PAGE.find("homeNote = answer.homeError")), "said")
+    let link = base.sure((try PAGE.find("view = await ask(\"POST\", want, ticket)")), "asked")
+    assert note < link // and the link goes ahead after it
+    assert !PAGE.contains("fetch(\"/") // no absolute path: it runs under /p/6080/
+    assert PAGE.contains("Encrypted between your SimpleX app and your computer")
+    // Alex's review: a stuck link has its way on, and a poll begun before a change shows nothing
+    assert PAGE.contains("button(\"Try again\", \"\", () => act(\"link\"))")
+    // FIN-393: framed in a dialog, an unlink is made sure of in its own step, no browser dialog
+    assert !PAGE.contains("window.confirm") && PAGE.contains("button(\"Unlink\", \"\", () => act(\"unlink\"))")
+    assert PAGE.contains("if (at !== epoch || busy) return;")
+    // FIN-463: a chat staged by its move is offered first, kept by an
+    // adoption's ticket, or set aside for a new link; while the
+    // computer sleeps, said why
+    assert PAGE.contains("button(\"Keep my SimpleX chat\", \"\", () => act(\"adopt\"))") && PAGE.contains("if (view.staged && !fresh) {")
+    assert PAGE.contains("view.phase === \"adopting\"") && PAGE.contains("case \"adopting\":")
+    assert PAGE.contains("if (!view.alwaysOn && view.staged)")
+}

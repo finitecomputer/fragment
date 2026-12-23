@@ -1,0 +1,329 @@
+namespace fragment.xtask.box_pack
+
+priv fn hex(c: str) -> str { c.repeat(64) }
+
+priv fn argv(image: str) -> Vec<str> {
+    ["pack", "--celld", "/x/celld", "--computer-image", image.clone(), "--door-image", "ghcr.io/finitecomputer/fragment-door@sha256:${hex("b")}"]
+}
+
+priv fn refused(given: [str]) -> str needs { os.All } {
+    match (try args(given)) { .Ok(_) => "", .Err(e) => "$e" }
+}
+
+/// Goal: a release names its agents' image and its doors' image, each
+/// pinned by its digest, or is not packed: a box builds nothing and
+/// trusts no moving tag.
+test "a release names a pinned image" {
+    provide { task.Host } {
+        let pinned = "ghcr.io/finitecomputer/fragment-hermes@sha256:${hex("a")}"
+        assert args(argv(pinned))?.computer_image == pinned
+        for bad in ["ghcr.io/finitecomputer/fragment-hermes:latest", "ghcr.io/finitecomputer/fragment-hermes@sha256:abc", ""] {
+            assert refused(argv(bad)) != "" // taken: {bad:?}
+        }
+        assert refused(["pack", "--celld", "/x/celld"]).contains("--computer-image")
+        // and the doors' image, as pinned, or none is packed
+        let door = "ghcr.io/finitecomputer/fragment-door@sha256:${hex("b")}"
+        assert args(argv(pinned))?.door_image == door
+        let doorless = argv(pinned)[0..5].to_vec()
+        assert refused(doorless).contains("--door-image")
+        for bad in ["ghcr.io/finitecomputer/fragment-door:latest", "images/simplex-door/Dockerfile", ""] {
+            assert refused(seq.joined(doorless, ["--door-image", bad.clone()])).contains("--door-image") // {bad:?}
+        }
+        // the CLI release: finite.chat's unless named, and named only exactly
+        assert args(argv(pinned))?.cli == .None
+        assert args(seq.joined(argv(pinned), ["--cli", "0.15.26"]))?.cli == .Some("0.15.26")
+        for bad in ["latest", "v0.15.26", "0.15", ""] {
+            assert refused(seq.joined(argv(pinned), ["--cli", bad.clone()])) != "" // taken: {bad:?}
+        }
+    }
+}
+
+/// Goal: a release's name follows what it holds: a file changed (a
+/// celld swapped) is another release; the same files, the same name.
+test "a release is named for what it holds" {
+    let held: sorted.Map<str, str> = sorted.Map.of([("bin/celld", hex("a")), ("cell/entry.mjs", hex("b"))])
+    let other = held.clone()
+    let _ = other.insert("bin/celld", hex("c"))
+    let image = "ghcr.io/o/hermes@sha256:${hex("d")}"
+    let door = "ghcr.io/o/door@sha256:${hex("f")}"
+    let key = contents_key(held, [image.clone(), door.clone()], "0.15.26")
+    assert key == contents_key(held.clone(), [image.clone(), door.clone()], "0.15.26")
+    assert key != contents_key(other, [image.clone(), door.clone()], "0.15.26")
+    // the same files naming another image, another doors' image, or
+    // another CLI release: another release
+    assert key != contents_key(held, [image.replace("d", "e"), door.clone()], "0.15.26")
+    assert key != contents_key(held, [image.clone(), door.replace("f", "e")], "0.15.26")
+    assert key != contents_key(held, [image.clone(), door.clone()], "0.15.27")
+    assert key.len() == 64
+}
+
+/// Goal: the npm packages a release carries are the cell's
+/// dependencies and theirs, never its devDependencies (wrangler,
+/// esbuild), each from where the repo's node_modules has it. Method:
+/// the repo's own node_modules, as the pinned pnpm installed it; the
+/// Sandbox SDK's own dependencies are below it, not at the top.
+test "the cell carries its dependencies alone" {
+    provide { task.Host } {
+        let root = fragment.devstack.repo_root()
+        assert files.is_dir(paths.join(root, "node_modules/@cloudflare/sandbox")) // no node_modules: the pinned pnpm installs it (cargo xtask check)
+        let found = npm_closure(root)?
+        let sandbox = base.must(found.get("@cloudflare/sandbox"), "the Sandbox SDK is found")
+        let theirs = deps(sandbox)?
+        assert !theirs.is_empty() // the Sandbox SDK has dependencies
+        assert theirs.all({ d => found.contains(d) }) // its dependencies {theirs:?} in {found:?}
+        assert !found.contains("wrangler") && !found.contains("esbuild") // {found:?}
+        for (name, dir) in found.pairs() {
+            let manifest = sh.parse(sh.read_text(paths.join(dir, "package.json"))?)?
+            assert js.word(manifest, "name") == name // {dir}
+            // what stage_cell copies of it: files and directories alone,
+            // as copy_dir takes them (pnpm's links are beside a package)
+            let to = paths.join(os.temp_dir(), "xtask-box-pack-copy-${fragment.devstack.random_hex(6)}")
+            copy_dir(dir, to) catch { e => fail base.within(e, "$name copies") }
+            sh.remove_dir_all(to)?
+        }
+    }
+}
+
+priv fn package(dir: str, name: str, needs_them: [str]) needs { task.All } fails { base.Oops } {
+    sh.create_dir_all(dir)?
+    let theirs = js.obj(seq.map(needs_them, { d => (d.clone(), js.text("1.0.0")) }))
+    sh.write_text(paths.join(dir, "package.json"), js.obj([("name", js.text(name)), ("dependencies", theirs)]).encode())?
+}
+
+/// A node_modules of `layout`'s shape under a fresh directory: the
+/// root's package.json depends on `a`, `a` on `b`; `c` is a
+/// devDependency. `pnpm`: each package's directory in .pnpm, `a` linked
+/// at the top and `b` beside `a` alone. `npm`: every package at the top.
+priv fn modules(layout: str) -> str needs { task.All } fails { base.Oops } {
+    let root = paths.join(os.temp_dir(), "xtask-box-pack-$layout-${fragment.devstack.random_hex(6)}")
+    package(root, "repo", ["a"])?
+    sh.write_text(paths.join(root, "package.json"), r#"{"dependencies":{"a":"1.0.0"},"devDependencies":{"c":"1.0.0"}}"#)?
+    let top = paths.join(root, "node_modules")
+    match layout {
+        "pnpm" => {
+            let store = paths.join(top, ".pnpm")
+            package(paths.join(store, "a@1.0.0/node_modules/a"), "a", ["b"])?
+            package(paths.join(store, "b@1.0.0/node_modules/b"), "b", [])?
+            package(paths.join(store, "c@1.0.0/node_modules/c"), "c", [])?
+            sh.symlink("../../b@1.0.0/node_modules/b", paths.join(store, "a@1.0.0/node_modules/b"))?
+            sh.symlink(".pnpm/a@1.0.0/node_modules/a", paths.join(top, "a"))?
+            sh.symlink(".pnpm/c@1.0.0/node_modules/c", paths.join(top, "c"))?
+        }
+        _ => {
+            package(paths.join(top, "a"), "a", ["b"])?
+            package(paths.join(top, "b"), "b", [])?
+            package(paths.join(top, "c"), "c", [])?
+        }
+    }
+    root
+}
+
+priv fn closure_refused(root: str) -> str needs { task.All } {
+    match (try npm_closure(root)) { .Ok(_) => "", .Err(e) => "$e" }
+}
+
+/// Valid: in pnpm's node_modules and in npm's, the closure is the
+/// dependencies and theirs, each from its own directory; the
+/// devDependency stays out. Invalid: a dependency nowhere installed,
+/// one name installed in two places, a link out of the root.
+test "the closure finds each dependency where node would" {
+    provide { task.Host } {
+        for (layout, a, b) in [
+            ("pnpm", "node_modules/.pnpm/a@1.0.0/node_modules/a", "node_modules/.pnpm/b@1.0.0/node_modules/b"),
+            ("npm", "node_modules/a", "node_modules/b"),
+        ] {
+            let root = modules(layout)?
+            let real = sh.canonicalize(root)?
+            let want: sorted.Map<str, str> = sorted.Map.of([("a", paths.join(real, a)), ("b", paths.join(real, b))])
+            assert npm_closure(root)? == want
+            sh.remove_dir_all(root)?
+        }
+
+        let root = modules("npm")?
+        sh.remove_dir_all(paths.join(root, "node_modules/b"))?
+        assert closure_refused(root).contains("no b for")
+        sh.remove_dir_all(root)?
+
+        let root = modules("npm")?
+        let nested = paths.join(root, "node_modules/a/node_modules/b")
+        sh.create_dir_all(nested)?
+        sh.write_text(paths.join(nested, "package.json"), r#"{"name":"b"}"#)?
+        sh.write_text(paths.join(root, "package.json"), r#"{"dependencies":{"a":"1.0.0","b":"1.0.0"}}"#)?
+        assert closure_refused(root).contains("installed twice")
+        sh.remove_dir_all(root)?
+
+        let root = modules("npm")?
+        let outside = paths.join(os.temp_dir(), "xtask-box-pack-outside-${fragment.devstack.random_hex(6)}")
+        sh.create_dir_all(outside)?
+        sh.write_text(paths.join(outside, "package.json"), r#"{"name":"b"}"#)?
+        sh.remove_dir_all(paths.join(root, "node_modules/b"))?
+        sh.symlink(outside, paths.join(root, "node_modules/b"))?
+        assert closure_refused(root).contains("leads out of")
+        sh.remove_dir_all(root)?
+        sh.remove_dir_all(outside)?
+    }
+}
+
+/// A registry over plain HTTP on loopback serving `docs` (its path,
+/// its bytes), which asks for the token `token` first, as ghcr.io asks
+/// for an anonymous one.
+struct Registry {
+    docs: Vec<(str, Vec<u8>)>,
+    /// None (empty): a host that refuses a request that says who asks.
+    token: str,
+    /// Where its documents are, when that is another host.
+    far: Option<str>,
+}
+
+priv fn Registry.answer(me: Registry, at_url: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    if req.path == "/token" && req.query.get_view("service") is .Some("fake") {
+        return fragment.fakes.http.Response.json(200, js.obj([("token", js.text(me.token))]))
+    }
+    if me.token.is_empty() && req.header("authorization").is_some() {
+        return fragment.fakes.http.Response.bytes(403, "text/plain", [])
+    }
+    if !me.token.is_empty() && req.header("authorization") != .Some("Bearer ${me.token}") {
+        return fragment.fakes.http.Response.bytes(401, "text/plain", []).with_header("WWW-Authenticate", "Bearer realm=\"$at_url/token\",service=\"fake\",scope=\"repository:o/hermes:pull\"")
+    }
+    if me.far is .Some(far) {
+        return fragment.fakes.http.Response.bytes(307, "text/plain", []).with_header("location", "$far${req.path}")
+    }
+    match seq.find(me.docs, { d => d.0 == req.path }) {
+        .Some((_, body)) => fragment.fakes.http.Response.bytes(200, "application/json", body.clone()),
+        .None => fragment.fakes.http.Response.bytes(404, "text/plain", []),
+    }
+}
+
+/// `ask`, while `registry` answers at the address it is given.
+priv fn at_server<T>(registry: Registry, ask: |str| -> Result<T, base.Oops>) -> Result<T, base.Oops> needs { task.All } {
+    let server = fragment.fakes.http.Server.start(0) catch { e => return .Err(base.oops("$e")) }
+    let got = scope {
+        let serving = fork { server.serves({ req => registry.answer(server.url, req) }) }
+        let got = ask(server.url)
+        server.stop()
+        std.tasks.Task.join_ok(move serving)
+        got
+    }
+    server.free()
+    got
+}
+
+priv fn digest(bytes: [u8]) -> str { "sha256:${fragment.core.blob.sha256_hex(bytes)}" }
+
+priv const DOCKER: str = "application/vnd.docker.distribution.manifest.v2+json"
+priv const OCI: str = "application/vnd.oci.image.manifest.v1+json"
+priv const ATTESTED: str = "application/vnd.in-toto+json"
+
+priv fn config(arch: str) -> Vec<u8> {
+    std.bytes.of_str("{\"os\":\"linux\",\"architecture\":\"$arch\",\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[]}}")
+}
+
+priv fn manifest_of(c: [u8]) -> Vec<u8> {
+    std.bytes.of_str("{\"schemaVersion\":2,\"mediaType\":\"$DOCKER\",\"config\":{\"mediaType\":\"application/vnd.docker.container.image.v1+json\",\"size\":${c.len()},\"digest\":\"${digest(c)}\"},\"layers\":[]}")
+}
+
+priv fn entry(kind: str, d: str, arch: str) -> str {
+    "{\"mediaType\":\"$kind\",\"digest\":\"$d\",\"platform\":{\"os\":\"linux\",\"architecture\":\"$arch\"}}"
+}
+
+priv fn at(kind: str, bytes: [u8]) -> (str, Vec<u8>) { ("/v2/o/hermes/$kind/${digest(bytes)}", bytes.to_vec()) }
+
+priv fn pinned(d: str) -> fragment.xtask.box_pack.registry.Pinned fails { base.Oops } {
+    fragment.xtask.box_pack.registry.Pinned.parse("registry.example:5000/o/hermes@$d")?
+}
+
+priv fn id_refused(d: str, at_url: str, arch: str) -> str needs { task.All } fails { base.Oops } {
+    match (try fragment.xtask.box_pack.registry.image_id(pinned(d)?, at_url, arch)) { .Ok(_) => "", .Err(e) => "$e" }
+}
+
+/// Goal: a release's trusted image is its image's id for its own
+/// architecture, read from the registry by digest: the index the
+/// reference pins, that platform's manifest, its config. Valid: each
+/// architecture's id, through the registry's token. Invalid: an index
+/// without the architecture; bytes that are not the digest asked (a
+/// registry or cache answering for another image); a single image of
+/// another platform; a reference not pinned to a registry. An image
+/// the engine holds names none.
+test "a releases trusted image is read from its pinned index" {
+    provide { task.Host } {
+        let (c_amd, c_arm) = (config("amd64"), config("arm64"))
+        let (m_amd, m_arm) = (manifest_of(c_amd), manifest_of(c_arm))
+        // as sandcastle takes an entry: the first image manifest of the
+        // platform; an attestation's (another type) and a later one passed by
+        let entries: Vec<str> = [
+            entry(ATTESTED, digest(b"an attestation"), "arm64"),
+            entry(DOCKER, digest(m_amd), "amd64"),
+            entry(OCI, digest(m_arm), "arm64"),
+            entry(DOCKER, digest(b"a later amd64"), "amd64"),
+        ]
+        let index = std.bytes.of_str("{\"schemaVersion\":2,\"mediaType\":\"application/vnd.docker.distribution.manifest.list.v2+json\",\"manifests\":[${std.text.join(entries, ",")}]}")
+        let forged = digest(b"another image's index")
+        let registry = Registry { docs: [at("manifests", index), at("manifests", m_amd), at("manifests", m_arm), at("blobs", c_amd), ("/v2/o/hermes/manifests/$forged", index.clone())], token: "t0k", far: .None }
+        at_server(registry, { url => try reads(url, index, m_amd, c_amd, c_arm, forged) })?
+        // names a box can't read an id from
+        for bad in ["fragment-hermes@sha256:${hex("a")}", "ghcr.io/o/hermes:latest", "ghcr.io/o/hermes@sha256:${"a".repeat(63)}", "ghcr.io/O/Hermes@sha256:${hex("a")}"] {
+            assert (try fragment.xtask.box_pack.registry.Pinned.parse(bad)) is .Err(_) // {bad}
+        }
+        assert trusted_images("celld-image:${hex("a")}", "aarch64")?.is_empty()
+    }
+}
+
+priv fn reads(at_url: str, index: [u8], m_amd: [u8], c_amd: [u8], c_arm: [u8], forged: str) needs { task.All } fails { base.Oops } {
+    assert fragment.xtask.box_pack.registry.image_id(pinned(digest(index))?, at_url, "arm64")? == digest(c_arm)
+    assert fragment.xtask.box_pack.registry.image_id(pinned(digest(index))?, at_url, "amd64")? == digest(c_amd)
+    let e = id_refused(digest(index), at_url, "riscv64")?
+    assert e.contains("lists no linux/riscv64") // {e}
+    let e = id_refused(forged, at_url, "arm64")?
+    assert e.contains("not ") && e.contains(forged) // a document is its digest's or nothing: {e}
+    // one image, pinned by its manifest: its config says its platform
+    assert fragment.xtask.box_pack.registry.image_id(pinned(digest(m_amd))?, at_url, "amd64")? == digest(c_amd)
+    let e = id_refused(digest(m_amd), at_url, "arm64")?
+    assert e.contains("not linux/arm64") // {e}
+}
+
+priv fn id_at(d: str, at_url: str) -> str needs { task.All } fails { base.Oops } {
+    fragment.xtask.box_pack.registry.image_id(pinned(d)?, at_url, "amd64")?
+}
+
+/// (Not in the Rust, whose reqwest does it.) Goal: a document's redirect is
+/// followed, and the token stays with the registry it is for. Method: a
+/// registry whose every document is at another host, which refuses a
+/// request that says who asks.
+test "a redirect is followed without the token" {
+    provide { task.Host } {
+        let c = config("amd64")
+        let m = manifest_of(c)
+        let far = Registry { docs: [at("manifests", m), at("blobs", c)], token: "", far: .None }
+        let id = at_server(far, { far => at_server(Registry { docs: [], token: "t0k", far: .Some(far.clone()) }, { url => try id_at(digest(m), url) }) })?
+        assert id == digest(c)
+    }
+}
+
+/// (Not in the Rust, whose tar and flate2 are crates.) Goal: a release's
+/// tarball unpacks to what was packed, its modes too. Method: the system's
+/// own tar reads it.
+test "a tarball unpacks to its directory" {
+    provide { task.Host } {
+        let top = paths.join(os.temp_dir(), "xtask-box-pack-tar-${fragment.devstack.random_hex(6)}")
+        let dir = paths.join(top, "release")
+        sh.create_dir_all(paths.join(dir, "bin"))?
+        sh.write_text(paths.join(dir, "bin/celld"), "a celld")?
+        sh.set_mode(paths.join(dir, "bin/celld"), 0o755)?
+        let long = "${"n".repeat(120)}.js"
+        sh.write_text(paths.join(dir, long), "x".repeat(70_000))?
+        let to = paths.join(top, "v1.tar.gz")
+        let sum = write_tarball(dir, "v1", to)?
+        assert sum == fragment.core.blob.sha256_hex(sh.read(to)?)
+        let out = sh.output(proc.Command.new("tar").args(["-xzf", to.clone(), "-C", top.clone()]))?
+        assert out.status.success() // {out.stderr}
+        let want = sorted.Map.new<str, str>()
+        let got = sorted.Map.new<str, str>()
+        fragment.box.release.walk(dir, dir, mut want)?
+        let unpacked = paths.join(top, "v1")
+        fragment.box.release.walk(unpacked, unpacked, mut got)?
+        assert got == want
+        assert got.len() == 2
+        assert sh.metadata(paths.join(unpacked, "bin/celld"))?.mode == 0o755
+        sh.remove_dir_all(top)?
+    }
+}

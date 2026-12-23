@@ -1,0 +1,115 @@
+/// Where a person's own ignore patterns are: git's `core.excludesFile`, as
+/// `ignore::gitignore::gitconfig_excludes_path` looks for it. The crate's own
+/// reading of git's config is kept, quirks and all: no section is looked at,
+/// and git's other places for one (`GIT_CONFIG_GLOBAL`, `/etc`) are not.
+namespace fragment.cli.ignore.global
+
+/// The file they are in, there or not.
+pub fn path() -> Option<str> needs { fcli.All } {
+    if fcli.home_dir() is .Some(home) && named_in(paths.join(home, ".gitconfig")) is .Some(path) {
+        return .Some(path)
+    }
+    let config = match fcli.env("XDG_CONFIG_HOME") {
+        .Some(dir) if !dir.is_empty() => Option.Some(dir.clone()),
+        _ => fcli.home_dir().map({ move home => paths.join(home, ".config") }),
+    }
+    let config = config ?? return .None
+    .Some(named_in(paths.join(config, "git/config")) ?? paths.join(config, "git/ignore"))
+}
+
+/// The file a config of git's names.
+priv fn named_in(config: str) -> Option<str> needs { fcli.All } {
+    let bytes = files.read(config) catch { _ => return .None }
+    let (from, to) = excludes_file(bytes) ?? return .None
+    let path = std.text.from_utf8_slice(bytes[from..to]) catch { _ => return .None }
+    // `expand_tilde`: every one of them
+    .Some(match fcli.home_dir() {
+        .Some(home) => path.replace("~", home),
+        .None => path,
+    })
+}
+
+/// Where the first match's group is, of the crate's expression over bytes
+/// `(?im-u)^\s*excludesfile\s*=\s*"?\s*(\S+?)\s*"?\s*$`: a line's end counts
+/// as white space there, so a setting may go on over lines.
+pub fn excludes_file(data: [u8]) -> Option<(u64, u64)> {
+    let name = std.bytes.of_str("excludesfile")
+    // whether there is only white space since the line's start
+    let fresh = true
+    for at in 0..data.len() {
+        if data[at] == '\n' {
+            fresh = true
+            continue
+        }
+        if space(data[at]) || !fresh {
+            continue
+        }
+        fresh = false
+        if at + name.len() <= data.len() && same_letters(data[at..at + name.len()], name) && value(data, at + name.len()) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+priv fn same_letters(some: [u8], small: [u8]) -> bool {
+    for i in 0..small.len() {
+        if (some[i] | 0x20) != small[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// The group, from behind the setting's name.
+priv fn value(data: [u8], at: u64) -> Option<(u64, u64)> {
+    let equals = past_space(data, at)
+    if equals == data.len() || data[equals] != '=' {
+        return .None
+    }
+    let from = past_space(data, equals + 1)
+    // a quote is no part of it, unless nothing matches so
+    if from < data.len() && data[from] == '"' && word(data, past_space(data, from + 1)) is .Some(found) {
+        return .Some(found)
+    }
+    word(data, from)
+}
+
+/// `(\S+?)\s*"?\s*$` from `at`.
+priv fn word(data: [u8], at: u64) -> Option<(u64, u64)> {
+    let end = at
+    while end < data.len() && !space(data[end]) {
+        end += 1
+        if ends(data, end) {
+            return .Some((at, end))
+        }
+    }
+    .None
+}
+
+/// Whether `\s*"?\s*$` matches from `at`.
+priv fn ends(data: [u8], at: u64) -> bool {
+    let next = past_space(data, at)
+    if line_ends(data, at, next) {
+        return true
+    }
+    data[next] == '"' && line_ends(data, next + 1, past_space(data, next + 1))
+}
+
+/// Whether a line, or all of it, ends somewhere in this white space or just
+/// behind it.
+priv fn line_ends(data: [u8], from: u64, to: u64) -> bool {
+    to == data.len() || std.bytes.find_byte(data, from, to, '\n') < to
+}
+
+priv fn past_space(data: [u8], at: u64) -> u64 {
+    let at = at
+    while at < data.len() && space(data[at]) {
+        at += 1
+    }
+    at
+}
+
+priv fn space(b: u8) -> bool {
+    b == ' ' || b >= 9 && b <= 13
+}

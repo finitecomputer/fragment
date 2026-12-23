@@ -1,0 +1,372 @@
+namespace fragment.bridge.simplex.wire
+
+priv fn fixture(name: str) -> Resp {
+    let text = match name {
+        "invitation" => EMBED_INVITATION_JSON,
+        "contactConnected" => EMBED_CONTACTCONNECTED_JSON,
+        "newChatItems" => EMBED_NEWCHATITEMS_JSON,
+        "sent" => EMBED_SENT_JSON,
+        "apiChat" => EMBED_APICHAT_JSON,
+        "contactRatchetSync" => EMBED_CONTACTRATCHETSYNC_JSON,
+        "contactRatchetSyncStarted" => EMBED_CONTACTRATCHETSYNCSTARTED_JSON,
+        "contactInfo" => EMBED_CONTACTINFO_JSON,
+        "skipped" => EMBED_SKIPPED_JSON,
+        "prohibited" => EMBED_PROHIBITED_JSON,
+        "largeMsg" => EMBED_LARGEMSG_JSON,
+        "contactDeleted" => EMBED_CONTACTDELETED_JSON,
+        "contactConnectionDeleted" => EMBED_CONTACTCONNECTIONDELETED_JSON,
+        "apiChats" => EMBED_APICHATS_JSON,
+        "apiChatsCut" => EMBED_APICHATSCUT_JSON,
+        "voiceItem" => EMBED_VOICEITEM_JSON,
+        "fileReady" => EMBED_FILEREADY_JSON,
+        "fileDone" => EMBED_FILEDONE_JSON,
+        "sentVoice" => EMBED_SENTVOICE_JSON,
+        "fileSent" => EMBED_FILESENT_JSON,
+        "sendCancelled" => EMBED_SENDCANCELLED_JSON,
+        "profileUpdated" => EMBED_PROFILEUPDATED_JSON,
+        "profileNoChange" => EMBED_PROFILENOCHANGE_JSON,
+        "invalidDisplayName" => EMBED_INVALIDDISPLAYNAME_JSON,
+        other => base.broken("no fixture $other"),
+    }
+    (parse(text) catch { e => base.broken<Frame>("$name: $e") }).resp
+}
+
+/// Goal: every frame the lab's core sent is read as what it is (the
+/// fixtures are v7.0.3's own frames).
+test "the cores frames read as what they are" {
+    let .Invitation { conn, link, short } = fixture("invitation") else { return base.broken<()>("an invitation") }
+    assert conn == 1
+    assert link.starts_with("simplex:/invitation#/?v=2-7&smp=") // {link}
+    assert (short is .Some(s) && s.starts_with("https://smp.lab.test/i#"))
+    assert fixture("contactConnected") == Resp.Connected { contact: 3, conn: 1, name: "person" }
+    let .Items(items) = fixture("newChatItems") else { return base.broken<()>("items") }
+    assert items == [Item { id: items[0].id, contact: 3, received: true, content: Content.Message { kind: "text", text: "hello agent" }, shared: .Some("RlBFOStpcVFyc1VrNDJyZQ=="), at: items[0].at.clone(), file: .None }]
+    assert items[0].id > 0 // its item id
+    assert items[0].at.starts_with("2026-10-23T") // {}
+    let .Items(sent) = fixture("sent") else { return base.broken<()>("a send's answer") }
+    assert sent.len() == 1 && !sent[0].received && (sent[0].content is .Message { .. }) && sent[0].shared.is_some() // {sent:?}
+    let .Page(chat) = fixture("apiChat") else { return base.broken<()>("a chat's page") }
+    assert chat.len() == 8 // every item of the chat, the banner and the features too
+    assert seq.windows(chat, 2).all({ w => w[0].id < w[1].id }) // oldest first, by id
+    assert chat.all({ i => i.contact == 3 })
+    assert (chat[0].content is .Other(t) && t == "chatBanner")
+    assert !chat[7].received && (chat[7].content is .Message { .. })
+    assert fixture("contactRatchetSync") == Resp.Sync { contact: 3, status: SyncStatus.Ok }
+    assert fixture("contactRatchetSyncStarted") == Resp.SyncStarted { contact: 3 }
+    assert fixture("contactInfo") == Resp.ContactInfo { contact: 3, status: SyncStatus.Ok }
+    let .Items(skipped) = fixture("skipped") else { return base.broken<()>("items") }
+    assert skipped[0].content == Content.Skipped
+    assert skipped[0].shared == .None // a skip is no message of its sender's
+    assert fixture("prohibited") == Resp.Error { what: "errorAgent CMD PROHIBITED synchronizeRatchet: not allowed" }
+    assert fixture("largeMsg") == Resp.Error { what: "errorStore largeMsg" }
+    // a server not reached says how (a preview computer's, 2026-10-25)
+    let broker = "{\"corrId\":\"2\",\"resp\":{\"type\":\"chatCmdError\",\"chatError\":{\"type\":\"errorAgent\",\"agentError\":{\"type\":\"BROKER\",\"brokerAddress\":\"smp://a@smp5.simplex.im\",\"brokerErr\":{\"type\":\"NETWORK\",\"networkError\":{\"type\":\"NETLSError\",\"tlsError\":\"HandshakeFailed\"}}}}}}"
+    assert parse(broker)?.resp == Resp.Error { what: "errorAgent BROKER NETWORK NETLSError" }
+    assert fixture("contactDeleted") == Resp.Deleted { contact: 4, by_them: false }
+    assert fixture("contactConnectionDeleted") == Resp.ConnDeleted { conn: 2 }
+    // its chats' connections: an invitation unused (its preset contact,
+    // with none, and its notes are none of them)
+    assert fixture("apiChats") == Resp.Conns([ConnState { conn: 1, contact: .None, status: "new", updated_ms: .Some(1_794_408_708_475) }])
+    // one whose core stopped as it took the scan's confirmation (the
+    // lab's `a_scan_cut_short_is_made_anew`): a contact, never accepted
+    let .Conns(cut_short) = fixture("apiChatsCut") else { return base.broken<()>("its connections") }
+    assert cut_short == [ConnState { conn: 1, contact: .Some(3), status: "requested", updated_ms: utc_ms("2026-11-11T15:08:23.998855736Z") }]
+    // a voice message and its file, received (the lab's `voice_against_the_real_core`)
+    let .Items(voice) = fixture("voiceItem") else { return base.broken<()>("items") }
+    assert (voice[0].content is .Message { kind, text } && kind == "voice" && text.is_empty()) // {voice:?}
+    assert voice[0].file == .Some(FileRef { id: 1, name: "short.m4a", size: 82_659, path: .None })
+    assert voice[0].shared.is_some()
+    assert fixture("fileReady") == Resp.FileReady { file: 1 }
+    assert fixture("fileDone") == Resp.FileDone { file: 1, path: "short.m4a" }
+    // a voice reply sent (the lab's exploration of v7.0.3's sends): its
+    // item at once, its file's id, then the upload's end
+    let .Items(sent) = fixture("sentVoice") else { return base.broken<()>("a send's answer") }
+    assert sent.len() == 1 && !sent[0].received && (sent[0].content is .Message { kind, .. } && kind == "voice") // {sent:?}
+    assert (sent[0].file is .Some(f) && f.id == 1 && f.size == 47_647 && f.path.is_none())
+    assert fixture("fileSent") == Resp.FileSent { file: 1 }
+    // the answer to a send's cancel settles nothing of the link's
+    assert fixture("sendCancelled") == Resp.Other("sndFileCancelled")
+    // a sent file that fails, as v7.0.3's source names it (hand-made: the
+    // lab's servers never failed one), and one the core cancels itself
+    let failed = "{\"resp\":{\"type\":\"sndFileError\",\"user\":{},\"chatItem_\":null,\"fileTransferMeta\":{\"fileId\":4,\"fileName\":\"a.mp3\",\"filePath\":\"/x/a.mp3\",\"fileSize\":9,\"chunkSize\":9,\"cancelled\":false},\"errorMessage\":\"XFTP error\"}}"
+    assert parse(failed)?.resp == Resp.FileUnsent { file: 4 }
+    let theirs = "{\"resp\":{\"type\":\"sndFileCancelledXFTP\",\"user\":{},\"fileTransferMeta\":{\"fileId\":5}}}"
+    assert parse(theirs)?.resp == Resp.FileUnsent { file: 5 }
+    // a warning is the core retrying: nothing ends
+    let warned = "{\"resp\":{\"type\":\"sndFileWarning\",\"user\":{},\"fileTransferMeta\":{\"fileId\":4},\"errorMessage\":\"retrying\"}}"
+    assert parse(warned)?.resp == Resp.Other("sndFileWarning")
+    assert ((try parse("{\"resp\":{\"type\":\"sndFileCompleteXFTP\",\"fileTransferMeta\":{}}}")) is .Err(.Shape(_))) // a sent file with no id
+    // the agent's profile renamed (the lab's `a_rename_reaches_the_owners_app`):
+    // changed, then asked again for the name it holds
+    assert fixture("profileUpdated") == Resp.Profile { name: "Waffle Bot", changed: true }
+    assert fixture("profileNoChange") == Resp.Profile { name: "Waffle Bot", changed: false }
+    assert fixture("invalidDisplayName") == Resp.Error { what: "error invalidDisplayName" }
+    assert ((try parse("{\"resp\":{\"type\":\"userProfileUpdated\",\"toProfile\":{}}}")) is .Err(.Shape(_))) // a profile with no name
+    // an adopted identity's maintenance read and its leftovers let go:
+    // the shapes v7.0.3 sent the lab (an old v7.0.2 bot's databases,
+    // 2026-11-10), trimmed to what is read
+    let user = "{\"corrId\":\"1\",\"resp\":{\"type\":\"activeUser\",\"user\":{\"userId\":1,\"localDisplayName\":\"FiniteAgent\",\"profile\":{\"displayName\":\"FiniteAgent\"}}}}"
+    assert parse(user)?.resp == Resp.User { id: 1 }
+    let contacts = "{\"corrId\":\"2\",\"resp\":{\"type\":\"contactsList\",\"user\":{\"userId\":1},\"contacts\":[{\"contactId\":3,\"localDisplayName\":\"phone\",\"profile\":{\"displayName\":\"phone\"}},{\"contactId\":4,\"localDisplayName\":\"friend\",\"profile\":{\"displayName\":\"friend\"}}]}}"
+    assert parse(contacts)?.resp == Resp.Contacts([(3, "phone"), (4, "friend")])
+    let groups = "{\"corrId\":\"3\",\"resp\":{\"type\":\"groupsList\",\"user\":{\"userId\":1},\"groups\":[{\"groupId\":1,\"localDisplayName\":\"team\",\"membership\":{\"memberRole\":\"member\"}}]}}"
+    assert parse(groups)?.resp == Resp.Groups([1])
+    let left = "{\"corrId\":\"4\",\"resp\":{\"type\":\"leftMemberUser\",\"user\":{\"userId\":1},\"groupInfo\":{\"groupId\":1}}}"
+    assert parse(left)?.resp == Resp.GroupLeft { group: 1 }
+    let gone = "{\"corrId\":\"5\",\"resp\":{\"type\":\"groupDeletedUser\",\"user\":{\"userId\":1},\"groupInfo\":{\"groupId\":1}}}"
+    assert parse(gone)?.resp == Resp.GroupDeleted { group: 1 }
+    assert parse("{\"corrId\":\"6\",\"resp\":{\"type\":\"userContactLinkDeleted\",\"user\":{\"userId\":1}}}")?.resp == Resp.AddressDeleted
+    let none = "{\"corrId\":\"7\",\"resp\":{\"type\":\"chatCmdError\",\"chatError\":{\"type\":\"errorStore\",\"storeError\":{\"type\":\"userContactLinkNotFound\"}}}}"
+    assert parse(none)?.resp == Resp.Error { what: "errorStore userContactLinkNotFound" }
+    assert ((try parse("{\"resp\":{\"type\":\"contactsList\",\"contacts\":[{\"contactId\":0}]}}")) is .Err(.Shape(_))) // a contact with no id
+    let groups: Vec<std.json.Value> = []
+    for g in 1..LIST_MAX + 6 {
+        groups.push(js.obj([("groupId", js.of(g))]))
+    }
+    let many = js.obj([
+        ("resp", js.obj([
+            ("type", js.text("groupsList")),
+            ("groups", js.list(groups)),
+        ])),
+    ])
+    assert (parse(js.raw_of(many))?.resp is .Groups(g) && g.len() == LIST_MAX) // a list is bounded
+    // FIN-483: an old core run again on a copy of the databases; v7.0.3
+    // said these to the lab's (2026-11-10), trimmed to what is read
+    let another = "{\"resp\":{\"type\":\"contactAnotherClient\",\"user\":{\"userId\":1},\"contact\":{\"contactId\":3,\"localDisplayName\":\"phone\",\"activeConn\":{\"connId\":2}}}}"
+    assert parse(another)?.resp == Resp.AnotherClient { contact: 3 }
+    let address = "{\"resp\":{\"type\":\"subscriptionEnd\",\"user\":{\"userId\":1},\"connectionEntity\":{\"type\":\"userContactConnection\",\"entityConnection\":{\"connId\":1},\"userContact\":{\"userContactLinkId\":1}}}}"
+    assert parse(address)?.resp == Resp.SubscriptionEnd { contact: .None }
+    let direct = "{\"resp\":{\"type\":\"subscriptionEnd\",\"connectionEntity\":{\"type\":\"rcvDirectMsgConnection\",\"entityConnection\":{\"connId\":2},\"contact\":{\"contactId\":3}}}}"
+    assert parse(direct)?.resp == Resp.SubscriptionEnd { contact: .Some(3) }
+}
+
+/// Goal: a command's line is what the lab's core took.
+test "the cores times read as ms" {
+    assert utc_ms("1970-01-01T00:00:00Z") == .Some(0)
+    assert utc_ms("2026-11-11T14:51:48.47557014Z") == .Some(1_794_408_708_475)
+    assert utc_ms("2000-02-29T23:59:59.9Z") == .Some(951_868_799_900)
+    assert utc_ms("2026-11-11T14:51:48Z") == .Some(1_794_408_708_000)
+    for bad in ["", "2026-11-11T14:51:48", "2026-13-11T14:51:48Z", "2026-11-11 14:51:48Z", "2026-11-11T14:51:48.4x5Z", "1969-12-31T23:59:59Z", "2026-11-11T-1:51:48Z"] {
+        assert utc_ms(bad) == .None // {bad}
+    }
+}
+
+test "commands are lines the core takes" {
+    assert Cmd.Invite.line() == "/connect"
+    assert (Cmd.Sync { contact: 3, force: false }).line() == "/_sync @3"
+    assert (Cmd.Sync { contact: 3, force: true }).line() == "/_sync @3 force=on"
+    assert (Cmd.ContactInfo { contact: 3 }).line() == "/_info @3"
+    assert (Cmd.Delete { contact: 4, notify: false }).line() == "/_delete @4 full notify=off"
+    assert (Cmd.DeleteConn { conn: 2 }).line() == "/_delete :2"
+    assert (Cmd.Conns { again: true }).line() == "/_get chats 1 pcc=on"
+    assert (Cmd.Chat { contact: 3, count: 20, before: .None }).line() == "/_get chat @3 count=20"
+    assert (Cmd.Chat { contact: 3, count: 20, before: .Some(41) }).line() == "/_get chat @3 before=41 count=20"
+    assert (Cmd.ChatAfter { contact: 3, after: 41, count: 32 }).line() == "/_get chat @3 after=41 count=32"
+    assert (Cmd.Receive { file: 7 }).line() == "/freceive 7"
+    assert (Cmd.CancelFile { file: 7 }).line() == "/fcancel 7"
+    // its answer, a receiving file cancelled: nothing waits on it (the
+    // bridge let go of the file before it asked)
+    let cancelled = "{\"corrId\":\"9\",\"resp\":{\"type\":\"rcvFileCancelled\",\"user\":{},\"rcvFileTransfer\":{\"fileId\":7}}}"
+    assert parse(cancelled)?.resp == Resp.Other("rcvFileCancelled")
+    // a text is JSON, so nothing in it reads as more of the command
+    let line = (Cmd.Send { contact: 3, text: "hi\" json [] /_delete @3\nthere" }).line()
+    let body = base.must((try line.strip_prefix("/_send @3 json ")).ok(), "its prefix")
+    let v: std.json.Value = std.json.decode(body)?
+    assert js.at(js.at(js.nth(v, 0), "msgContent"), "text") == js.of("hi\" json [] /_delete @3\nthere")
+    let f: std.json.Value = std.json.decode(Cmd.Invite.frame(7))?
+    assert f == js.obj([("corrId", js.text("7")), ("cmd", js.text("/connect"))])
+    // a file: as a voice message with its length, an image with SimpleX
+    // CLI's preview, or a file, its path JSON (the lab took each)
+    assert sent_as(Kind.Voice { secs: 7 }) == js.list([js.obj([
+        ("filePath", js.text("/data/simplex/j/out/1-0/a \"b\".mp3")),
+        ("msgContent", js.obj([("type", js.text("voice")), ("text", js.text("")), ("duration", js.of(7i64))])),
+    ])])
+    assert js.at(js.nth(sent_as(Kind.Image), 0), "msgContent") == js.obj([("type", js.text("image")), ("text", js.text("")), ("image", js.of(IMAGE_PREVIEW))])
+    assert js.at(js.nth(sent_as(Kind.File), 0), "msgContent") == js.obj([("type", js.text("file")), ("text", js.text(""))])
+    assert IMAGE_PREVIEW.starts_with("data:image/png;base64,") && IMAGE_PREVIEW.len() == 338 // the CLI's own
+    assert (Cmd.CancelSend { file: 9 }).line() == "/fcancel 9"
+    assert js.of(Kind.Voice { secs: 3 }) == js.obj([("kind", js.text("voice")), ("secs", js.of(3i64))])
+    // a profile's name, quoted: one with a space reads whole
+    assert (Cmd.Profile { name: "Waffle Bot" }).line() == "/p 'Waffle Bot'"
+    assert (Cmd.Profile { name: "Waffle" }).line() == "/p 'Waffle'"
+    // a reaction, its emoji JSON
+    assert (Cmd.React { contact: 3, item: 41, on: true }).line() == "/_reaction @3 41 on {\"emoji\":\"🚀\",\"type\":\"emoji\"}"
+    assert (Cmd.React { contact: 3, item: 41, on: false }).line() == "/_reaction @3 41 off {\"emoji\":\"🚀\",\"type\":\"emoji\"}"
+    // an adopted identity's read and its leftovers (the lab took each)
+    assert Cmd.User.line() == "/u"
+    assert Cmd.StartQuiet.line() == "/_start main=off"
+    assert (Cmd.Contacts { user: 1 }).line() == "/_contacts 1"
+    assert (Cmd.Groups { user: 1 }).line() == "/_groups 1"
+    assert (Cmd.LeaveGroup { group: 2 }).line() == "/_leave #2"
+    assert (Cmd.DeleteGroup { group: 2 }).line() == "/_delete #2 full notify=on"
+    assert Cmd.DeleteAddress.line() == "/delete_address"
+    // a SimpleX door's expiry (images/simplex-door)
+    assert Cmd.ExpireDay.line() == "/ttl day"
+}
+
+/// A file sent as `kind`: its command's body.
+priv fn sent_as(kind: Kind) -> std.json.Value {
+    let line = (Cmd.SendFile { contact: 3, path: "/data/simplex/j/out/1-0/a \"b\".mp3", kind }).line()
+    base.sure((try js.parse(base.must((try line.strip_prefix("/_send @3 json ")).ok(), "its prefix"))), "its body is JSON")
+}
+
+/// Goal: `valid_name` is the core's `mkValidName`, by the core's own
+/// tests (v7.0.3's tests/ValidNames.hs, every case), and combining marks
+/// by where they stand (Alex's review of #628: refused at a name's or a
+/// word's start and after punctuation, kept after a letter). A
+/// profile's name is asked only as the core keeps it: anything that
+/// would end the quote, or that the core refuses or changes, never is.
+test "a profiles name is one the core takes" {
+    let long = "01234567890123456789012345678901234567890123456789"
+    let core: Vec<(str, str)> = [
+        ("alice", "alice"),
+        (" alice", "alice"),
+        ("?alice", "alice"),
+        ("алиса", "алиса"),
+        ("John Doe", "John Doe"),
+        ("J.Doe", "JDoe"),
+        ("J. Doe", "J Doe"),
+        ("J..Doe", "JDoe"),
+        ("J ..Doe", "J Doe"),
+        ("J ... Doe", "J Doe"),
+        ("J .... Doe", "J Doe"),
+        ("J . . Doe", "J Doe"),
+        ("@alice", "alice"),
+        ("#alice", "alice"),
+        ("'alice", "alice"),
+        ("alice ", "alice"),
+        ("John  Doe", "John Doe"),
+        ("'John Doe'", "John Doe"),
+        ("\"John Doe\"", "John Doe"),
+        ("`John Doe`", "John Doe"),
+        ("John \"Doe\"", "John Doe"),
+        ("John `Doe`", "John Doe"),
+        ("alice/bob", "alicebob"),
+        ("alice / bob", "alice bob"),
+        ("alice /// bob", "alice bob"),
+        ("alice //// bob", "alice bob"),
+        ("alice >>= bob", "alice >>= bob"),
+        ("alice@example.com", "aliceexamplecom"),
+        ("alice <> bob", "alice <> bob"),
+        ("alice -> bob", "alice -> bob"),
+        ("alice & bob", "alice & bob"),
+        ("alice && bob", "alice & bob"),
+        ("alice & & bob", "alice & bob"),
+        ("alice-bob", "alice-bob"),
+        ("alice--bob", "alice-bob"),
+        ("alice -- bob", "alice - bob"),
+        ("alice \\ bob", "alice bob"),
+        ("alice (bob)", "alice bob"),
+        ("alice: bob", "alice: bob"),
+        ("alice 👍", "alice 👍"),
+        ("👍", "👍"),
+        ("alice >", "alice >"),
+        ("> alice", "alice"),
+        ("123", "123"),
+        ("123 alice", "123 alice"),
+        ("${long}extra", long.clone()),
+        ("${long[..49]} extra", long[..49].clone()),
+    ]
+    for (given, kept) in core {
+        assert valid_name(given) == kept // {given:?}
+    }
+    // the core's Unicode, 15.0 (Alex's review): a letter or a symbol it
+    // assigned is kept; one of 15.1 or later is none to it, so dropped
+    for (given, kept) in [("a\u{870}", "a\u{870}"), ("a\u{11f04}", "a\u{11f04}"), ("🩵", "🩵"), ("a\u{2ebf0}", "a"), ("a\u{2ffc}", "a"), ("a\u{1c89}", "a"), ("Bot 🫩", "Bot"), ("🫩", ""), ("a\u{1faea}", "a")] {
+        assert valid_name(given) == kept // {given:?}
+    }
+    // combining marks: only after a letter (a Devanagari vowel sign, an acute)
+    for (given, kept) in [("\u{93e}Bot", "Bot"), ("Bot \u{93e}", "Bot"), ("a-\u{93e}b", "a-b"), ("a\u{93e}", "a\u{93e}"), ("Zoe\u{301}", "Zoe\u{301}"), ("\u{301}", "")] {
+        assert valid_name(given) == kept // {given:?}
+    }
+    for ok in ["Waffle", "Waffle Bot", "pulsar-360", "Zoë", "алиса", "日本語 ボット", "a_b-c", "a- b", "a -b", "Waffle 🧇!", "a\u{93e}", std.text.repeat("a", NAME_CHARS_MAX)] {
+        assert name_ok(ok) // {ok}
+    }
+    for bad in ["", "Paul's Bot", "Dr. Bot", "a.b", "'", "a  b", " a", "a ", "-a", "a--b", "a-_b", "#a", "@a", "a#b", "a,b", "x²", "Ⅻ", "a\tb", "\u{93e}Bot", "a-\u{93e}b", std.text.repeat("a", NAME_MAX_BYTES + 1)] {
+        assert !name_ok(bad) // {bad:?}
+        // never asked: {bad:?}
+        provide { std.r#test.TrapChild } {
+            std.r#test.expect_trap_msg("Cmd.line", { => let _ = (Cmd.Profile { name: bad.clone() }).line() })
+        }
+    }
+}
+
+/// Goal: a reply of any length goes in parts the core takes, which say
+/// the whole of it in order; a line's end is kept with its part.
+test "a long reply goes in parts the core takes" {
+    assert parts("").is_empty()
+    assert parts("hi") == ["hi"]
+    for text in [std.text.repeat("x", 40_000), std.text.repeat("é", 20_000), std.text.repeat("\"", 9_000), std.text.repeat("\u{01}", 5_000), "${std.text.repeat("a", 11_000)}\n${std.text.repeat("b", 3_000)}", std.text.repeat("日本語", 4_000)] {
+        let ps = parts(text)
+        assert std.text.join(ps, "") == text
+        for p in ps {
+            assert !p.is_empty()
+            let json = std.json.encode(p).len()
+            assert json <= SEND_JSON_MAX_BYTES // a part of {json} JSON bytes
+        }
+    }
+    let ps = parts("${std.text.repeat("a", 11_000)}\n${std.text.repeat("b", 3_000)}")
+    assert ps[0].ends_with("\n") && ps[0].len() == 11_001 // cut at the line's end
+}
+
+/// Goal: what is not a frame of the core's is refused, saying why, and
+/// a known type missing what the link needs is too.
+test "other frames are refused or passed over" {
+    assert ((try parse("nope")) is .Err(.NotJson(_)))
+    assert ((try parse(std.text.repeat("x", FRAME_MAX_BYTES + 1))) is .Err(.TooLarge(_)))
+    assert ((try parse("{\"corrId\":\"1\"}")) is .Err(.Shape(_)))
+    assert ((try parse("{\"resp\":{\"type\":\"invitation\"}}")) is .Err(.Shape(_)))
+    assert ((try parse("{\"resp\":{\"type\":\"invitation\",\"connLinkInvitation\":{\"connFullLink\":\"https://evil.example/\"},\"connection\":{\"pccConnId\":1}}}")) is .Err(.Shape(_))) // a link of another form
+    assert ((try parse("{\"resp\":{\"type\":\"contactConnected\",\"contact\":{\"contactId\":0,\"activeConn\":{\"connId\":1}}}}")) is .Err(.Shape(_)))
+    assert ((try parse("{\"resp\":{\"type\":\"contactRatchetSync\",\"contact\":{\"contactId\":3},\"ratchetSyncProgress\":{\"ratchetSyncStatus\":\"weird\"}}}")) is .Err(.Shape(_)))
+    for stats in [std.json.Value.Null, js.obj([]), js.obj([("ratchetSyncState", js.text("unknown"))])] {
+        let frame = js.obj([
+            ("resp", js.obj([
+                ("type", js.text("contactInfo")),
+                ("contact", js.obj([("contactId", js.of(3i64))])),
+                ("connectionStats_", js.of(stats)),
+            ])),
+        ])
+        assert ((try parse(js.raw_of(frame))) is .Err(.Shape(_))) // an absent or unknown state is never treated as ready
+    }
+    assert parse("{\"resp\":{\"type\":\"subscriptionStatus\"}}")?.resp == Resp.Other("subscriptionStatus")
+    // a group's items are not a contact's
+    let group = "{\"resp\":{\"type\":\"newChatItems\",\"chatItems\":[{\"chatInfo\":{\"type\":\"group\",\"groupInfo\":{\"groupId\":1}},\"chatItem\":{\"chatDir\":{\"type\":\"groupRcv\"},\"content\":{\"type\":\"rcvMsgContent\",\"msgContent\":{\"type\":\"text\",\"text\":\"hi\"}},\"meta\":{}}}]}}"
+    assert parse(group)?.resp == Resp.Items([])
+    // a file the core says it put outside its folder is no file of ours
+    for bad in ["/etc/passwd", "../x", "a/../b", "", "a//b"] {
+        assert !file_path_ok(bad) // {bad}
+        let done = js.obj([
+            ("resp", js.obj([
+                ("type", js.text("rcvFileComplete")),
+                ("chatItem", js.obj([
+                    ("chatItem", js.obj([("file", js.obj([("fileId", js.of(1i64)), ("fileSource", js.obj([("filePath", js.of(bad))]))]))])),
+                ])),
+            ])),
+        ])
+        assert ((try parse(js.raw_of(done))) is .Err(.Shape(_))) // {bad}
+    }
+    assert file_path_ok("voice_1.m4a") && file_path_ok("sub/voice.m4a")
+    // a corrId that is no number of ours is an event
+    assert parse("{\"corrId\":\"x\",\"resp\":{\"type\":\"chatStopped\"}}")?.corr == .None
+    // a text past the chat's bound is cut, at a char boundary
+    let long = js.obj([
+        ("resp", js.obj([
+            ("type", js.text("newChatItems")),
+            ("chatItems", js.list([js.obj([
+                ("chatInfo", js.obj([("type", js.text("direct")), ("contact", js.obj([("contactId", js.of(3i64))]))])),
+                ("chatItem", js.obj([
+                    ("chatDir", js.obj([("type", js.text("directRcv"))])),
+                    ("content", js.obj([
+                        ("type", js.text("rcvMsgContent")),
+                        ("msgContent", js.obj([("type", js.text("text")), ("text", js.of(std.text.repeat("é", TEXT_MAX_BYTES)))])),
+                    ])),
+                    ("meta", js.obj([("itemSharedMsgId", js.text("abc"))])),
+                ])),
+            ])])),
+        ])),
+    ])
+    let .Items(items) = parse(js.raw_of(long))?.resp else { return base.broken<()>("items") }
+    let .Message { text, .. } = items[0].content else { return base.broken<()>("a message") }
+    assert text.len() == TEXT_MAX_BYTES
+}

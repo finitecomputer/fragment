@@ -1,0 +1,81 @@
+/// This process' own signals: `tokio::signal` and `signal_hook`.
+namespace child
+
+pub const HUP: i32 = 1
+pub const INT: i32 = 2
+pub const KILL: i32 = 9
+pub const TERM: i32 = 15
+
+/// Signals kept from ending this process, to be read instead.
+pub struct Signals {
+    /// Reads a byte for each: its number. C keeps it (`os/c/child.c`).
+    fd: std.os.Fd,
+    at: i32,
+}
+
+/// `signal(SignalKind::terminate())`, of all a program listens to:
+/// `child.signals([child.INT, child.TERM])`. Each listener hears every
+/// signal it asked for, on whatever thread, from here on.
+pub fn signals(which: [i32]) -> Signals needs { task.All } fails { os.Error } {
+    let wants = 0u32
+    for sig in which {
+        // KILL is nobody's to hear
+        if sig < 1 || sig > 31 || sig == KILL {
+            fail os.of(std.os.EINVAL)
+        }
+        wants = wants | (1u32 << sig.to_u32())
+    }
+    let fd = std.sys.SpawnStatus { value: -1 }
+    let at = os.Raw.signals_open(wants, mut fd)
+    if at < 0 {
+        fail os.of(-at)
+    }
+    Signals { fd: std.os.from_raw(fd.value), at }
+}
+
+/// `sig.recv()` in a `select`: which one came.
+pub fn Signals.poll(s: Signals, mut w: task.Wait) -> Option<i32> needs { task.All } {
+    let raw = s.fd.borrow().raw_fd()
+    let one: [u8; 1] = [0]
+    if (try std.os.Libc.read(raw, mut one)) is .Ok(n) && n == 1 {
+        return .Some(one[0].to_i32())
+    }
+    w.readable(raw)
+    .None
+}
+
+/// `sig.recv().await`: none when this task is cancelled.
+pub fn Signals.recv(s: Signals) -> Option<i32> needs { task.All } {
+    task.select({ mut w => s.poll(mut w) })
+}
+
+/// They act on this process again as they did, once no other listener has
+/// them. (tokio's stay caught for good.)
+pub fn Signals.free(move s: Signals) needs { task.All } {
+    let Signals { fd, at } = move s
+    let _ = std.os.into_raw(move fd)
+    os.Raw.signals_close(at)
+}
+
+/// Whether this process ignores `sig`: one it was started ignoring (a
+/// background job's INT, nohup's HUP) stays so unless a program says else.
+pub fn ignored(sig: i32) -> bool needs { task.All } {
+    os.Raw.signal_is(sig) == 1
+}
+
+/// `signal(sig, SIG_IGN)`.
+pub fn ignore(sig: i32) needs { task.All } fails { os.Error } {
+    set(sig, 1)?
+}
+
+/// `signal(sig, SIG_DFL)`.
+pub fn default_action(sig: i32) needs { task.All } fails { os.Error } {
+    set(sig, 0)?
+}
+
+priv fn set(sig: i32, ignored: i32) needs { task.All } fails { os.Error } {
+    let rc = os.Raw.signal_set(sig, ignored)
+    if rc < 0 {
+        fail os.of(-rc)
+    }
+}

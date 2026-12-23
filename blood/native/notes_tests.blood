@@ -1,0 +1,63 @@
+/// The examples of notes/native.md for HTTP and children, as they stand there.
+namespace native.notes_tests
+
+priv fn answers(l: net.Listener, stop: chan.Watch<bool>) needs { task.All } {
+    http.serve(l, stop, http.Limits { connections: 200 }, { mut call =>
+        match call.request.path() {
+            "/health" => http.respond(200, "text/plain", "ok"),
+            "/upload" => match (try call.body(4)) {
+                .Ok(b) => http.respond(200, "application/octet-stream", b),
+                .Err(e) => http.respond(if e.why is .TooLarge { 413 } else { 400 }, "text/plain", "$e"),
+            },
+            _ => http.respond(404, "text/plain", "no"),
+        }
+    })
+}
+
+priv fn asks(c: http.Client, method: str, url: str, body: str) -> str needs { task.All } {
+    match (try c.whole(http.ask(method, url).bearer("token").with(body).timeout(os.secs(30)), 1 << 20)) {
+        .Ok(got) => "${got.status} ${got.text()}",
+        .Err(e) => "$e",
+    }
+}
+
+test "a server and a client" {
+    provide { task.Host } {
+        let l = net.listen(std.sys.SocketAddr.localhost(0))?
+        let port = l.port() catch { _ => 0 }
+        let stop = chan.Watch.new(false)
+        let c = http.Client.new(http.Options { user_agent: .Some("fragment") })
+        let said: Vec<str> = []
+        scope {
+            let t = fork { answers(l, stop) }
+            said.push(asks(c, "GET", "http://127.0.0.1:$port/health", ""))
+            said.push(asks(c, "POST", "http://127.0.0.1:$port/upload", "four"))
+            said.push(asks(c, "POST", "http://127.0.0.1:$port/upload", "more than four")[..3].clone())
+            said.push(asks(c, "GET", "http://127.0.0.1:$port/other", ""))
+            let _ = stop.set(true)
+            std.tasks.Task.join_ok(move t)
+        }
+        c.free()
+        stop.free()
+        l.close()
+        assert said == ["200 ok", "200 four", "413", "404 no"]
+    }
+}
+
+test "a child that is read, told to stop and waited for" {
+    provide { task.Host } {
+        let script = "echo one; echo two; sleep 30"
+        let kid = child.start(proc.Command.new("sh").args(["-c", script]), child.How { stdin: true, stdout: true, group: true })?
+        let lines = base.must(kid.take_stdout(), "a pipe").lines()
+        let heard: Vec<str> = []
+        while heard.len() < 2 && lines.next(1 << 16) is .Some(line) {
+            heard.push(line.clone())
+        }
+        kid.signal_group(child.TERM)
+        let status = kid.wait_until(clock.after(os.secs(5)))
+        lines.close()
+        kid.free()
+        assert heard == ["one", "two"]
+        assert status.map({ move s => "$s" }) == .Some("signal: 15 (SIGTERM)")
+    }
+}

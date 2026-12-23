@@ -1,0 +1,19 @@
+namespace fragment.core.diagnose
+
+test "what it did only while its owner lets finite diagnose" {
+    assert on(.Some(10), 9) && !on(.Some(10), 10) && !on(.None, 0) // until is theirs, and passes by itself
+    let (health, did) = (js.obj([("egress", js.text("api")), ("computer", js.text("computer:aa")), ("status", shape.of(502i64))]), js.obj([("path", js.text("/x")), ("message", js.text("words"))]))
+    let alone: std.json.Value = js.parse(base.must(text(false, health.clone(), did.clone()), "it is there"))?
+    assert alone == health // its health, by its id, always
+    let both: std.json.Value = js.parse(base.must(text(true, health, did), "it is there"))?
+    assert both == js.obj([
+        ("egress", js.text("api")),
+        ("computer", js.text("computer:aa")),
+        ("status", shape.of(502i64)),
+        ("path", js.text("/x")),
+        ("message", js.text("words")),
+    ])
+    // a line with no health in it is written only while on
+    assert text(false, std.json.Value.Null, js.obj([("path", js.text("/x"))])) == .None
+    assert text(true, std.json.Value.Null, js.obj([("path", js.text("/x"))])).is_some()
+}

@@ -1,0 +1,21 @@
+/// The end-to-end suite: the real cell under wrangler dev with the vendor
+/// fakes, or a branch deployment on real vendors (--hosted); the CLI; signed
+/// HTTP. Ported from `crates/e2e`.
+Package { name: "fragment.e2e", deps: [
+    Dep { name: "fragment.base", source: .Path { path: "../base" } },
+    Dep { name: "fragment.os", source: .Path { path: "../os" }, allow_ffi: true },
+    Dep { name: "fragment.native", source: .Path { path: "../native" }, allow_ffi: true },
+    Dep { name: "fragment.proto", source: .Path { path: "../proto" } },
+    Dep { name: "fragment.core", source: .Path { path: "../core" }, allow_ffi: true },
+    Dep { name: "fragment.nip98", source: .Path { path: "../nip98" } },
+    Dep { name: "fragment.templates", source: .Path { path: "../templates" }, allow_ffi: true },
+    Dep { name: "fragment.templates_assets", source: .Path { path: "../templates_assets" }, allow_ffi: true },
+    Dep { name: "fragment.fakes", source: .Path { path: "../fakes" }, allow_ffi: true },
+    Dep { name: "fragment.crypto", source: .Path { path: "../crypto" } },
+    Dep { name: "fragment.formats", source: .Path { path: "../formats" } },
+    Dep { name: "fragment.sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true },
+    Dep { name: "fragment.devstack", source: .Path { path: "../devstack" }, allow_ffi: true },
+    Dep { name: "fragment.identity_door", source: .Path { path: "../identity-door" }, allow_ffi: true, caps: [.Fs, .Net, .Env, .Clock, .Scheduler, .Stdio, .Random, .Process] },
+    Dep { name: "fragment.simplex_door", source: .Path { path: "../simplex-door" }, allow_ffi: true },
+    Dep { name: "fragment.bridge", source: .Path { path: "../bridge" }, allow_ffi: true },
+], ffi: Ffi {} }

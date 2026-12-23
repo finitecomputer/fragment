@@ -1,0 +1,476 @@
+/// A computer's disk (docs/computers.md, "A disk"): `/data` mounted from
+/// FPAC when its start says so (`FRAGMENT_DISK=fpac`), by whichever boot
+/// owns the container's life: the stub's bridge as its PID 1
+/// (`BRIDGE_MOUNTS_DISK`), the Hermes boot's pre-init. The daemon (`fpac`,
+/// each image's Dockerfile pins its release by its SHA-256) runs from the
+/// mount to the stop, and makes its final flush on SIGTERM, which the boot
+/// waits for before it exits (`flush`), once every other process in the
+/// container has ended (`end_others`). Its state, its log and status, is
+/// on a tmpfs of its own at `/run/fpac`, never on the disk its cache fills
+/// (FPAC's docs/release.md).
+///
+/// What the mount did, the boot says with its first read of its view
+/// (`query`): the start line's numbers (cell `computer/guest`).
+namespace fragment.bridge.disk
+
+/// What the disk is mounted on.
+pub const DATA: str = "/data"
+/// Its disk's route (the platform's, by FPAC's contract and its own
+/// `POST /unusable`): what the daemon reaches, and where a boot says its
+/// head will not open (`Api::disk_unusable`).
+pub const ROUTE: str = "http://fpac.fragment.internal"
+/// The daemon, as the images put it.
+pub const FPAC: str = "/usr/local/bin/fpac"
+/// Its state (the daemon's default `--state`): a tmpfs of `STATE_BYTES`.
+pub const STATE: str = "/run/fpac"
+priv const STATE_BYTES: u64 = 16 << 20
+/// Its log (its stderr: one JSON event a line), its pid, and what its
+/// mount did, as the boot that started it saw.
+priv const LOG: str = "/run/fpac/log"
+priv const PID: str = "/run/fpac/daemon.pid"
+priv const MOUNTED: str = "/run/fpac/mounted.json"
+/// The daemon's own status, as its flusher writes it each pass.
+priv const STATUS: str = "/run/fpac/status.json"
+/// What a read of its log takes at most: a mount says a few lines.
+priv const LOG_BYTES_MAX: u64 = 1 << 20
+/// A mount is waited for this long: inside the cell's wait for the guest's
+/// first read (`DISK_ALIVE_MS`, 120 s), which its boot makes after.
+pub const MOUNT_MS_MAX: u64 = 100_000
+/// Its final flush is waited for this long when the platform names no
+/// bound (one from before `FRAGMENT_DISK_FLUSH_MS`): inside that platform's
+/// wait for the container's exit (`DISK_EXIT_WAIT_MS`, 150 s), less the
+/// boot's own stop.
+pub const FLUSH_MS_MAX: u64 = 140_000
+/// The most a platform's `FRAGMENT_DISK_FLUSH_MS` asks it to wait: a flush
+/// that cannot land (R2 unreachable: FPAC tries again) keeps the container
+/// that long at most (`fragment_core::computer::fpac::guest_flush_ms`, the
+/// deployment's unsaved bound and its stop's waits; FIN-783).
+pub const FLUSH_MS_CAP: u64 = 6 * 3_600_000
+
+/// How long its final flush is waited for: the platform's bound
+/// (`FRAGMENT_DISK_FLUSH_MS`), within `FLUSH_MS_MAX..=FLUSH_MS_CAP`; none
+/// named, or not a number, `FLUSH_MS_MAX`.
+pub fn flush_ms(named: Option<str>) -> u64 {
+    named.clone().and_then({ move v => (try std.num.parse_u64(base.trimmed(v))).ok() }).map_or(FLUSH_MS_MAX, { move ms => std.num.clamp(ms, FLUSH_MS_MAX, FLUSH_MS_CAP) })
+}
+/// A boot that told the platform its head is unusable waits this long to
+/// be destroyed by that start, rather than exit: an exit heard first would
+/// be a failed start of its own, a strike, and the same head again.
+pub const TOLD_WAIT_MS: u64 = 30_000
+/// How an open that found the disk's head unusable begins its error (FPAC
+/// v0.1.3, `open_store`): a head that will never mount, told from a remote
+/// that did not answer.
+priv const UNUSABLE: str = "the disk does not open"
+/// How a mount of the device's ext4 that failed begins its error (FPAC
+/// v0.1.3, `linux::mount_ext4`).
+priv const EXT4_MOUNT: str = "mount ext4 at"
+
+/// Its start says it is on a disk.
+pub fn wanted() -> bool needs { bridge.All } {
+    (os.env("FRAGMENT_DISK") is .Some(v) && v == "fpac")
+}
+
+/// Its daemon, started, its mount not yet seen.
+pub struct Mounting {
+    priv child: child.Child,
+    priv t0: u64,
+}
+
+/// What its mount did: how long the boot waited for it (from the daemon's
+/// start), and the extents a read fetched meanwhile.
+@derive(Copy, Eq)
+pub struct Mounted {
+    pub ms: u64,
+    pub misses: u64,
+}
+
+/// Why it did not mount.
+@derive(Eq)
+pub enum Unmounted {
+    /// Its head will not open (FPAC's words): its start falls back past it
+    /// (`Api::disk_unusable`).
+    Unusable(str),
+    /// Its device is blank: its head a claim, nothing of it replayed or
+    /// mapped (a new disk's first life ended before anything shipped), so
+    /// no retry mounts it and nothing of it was kept: its start goes again
+    /// as a new disk.
+    Blank(str),
+    /// Its device opened, what shipped replayed, but its filesystem would
+    /// not mount: a format cut short (FPAC ships each second from before
+    /// its `mke2fs`). A disk none of whose lives came up holds nothing of
+    /// anyone's, and starts again as a new disk; the platform decides
+    /// (`fragment_core::computer::fpac::fallback`).
+    Unmountable(str),
+    /// Anything else: the remote, the device, the time.
+    Failed(str),
+}
+
+/// Starts its daemon on `DATA`, its state on a fresh tmpfs. Nothing runs
+/// yet that reads `/data`.
+pub fn start() -> Mounting needs { bridge.All } fails { base.Oops } {
+    files.create_dir_all(STATE) catch { e => fail base.oops("$STATE: $e") }
+    tmpfs(STATE)?
+    let log = files.create(LOG) catch { e => fail base.oops("$LOG: $e") }
+    let t0 = std.sys.Clock.now()
+    let cmd = proc.Command.new(FPAC).args(["mount", "--dir", DATA]).stdin(proc.Stdio.Null).stdout(proc.Stdio.Null).stderr(proc.Stdio.To { fd: log.raw_fd() })
+    let started = try child.start(cmd, child.How {})
+    log.close()
+    let daemon = match move started {
+        .Ok(c) => c,
+        .Err(e) => fail base.oops("$FPAC: $e"),
+    }
+    files.write_text(PID, "${daemon.id()}") catch { e => {
+        daemon.free()
+        fail base.oops("$PID: $e")
+    } }
+    Mounting { child: move daemon, t0 }
+}
+
+/// The daemon's pid.
+pub fn Mounting.pid(me: Mounting) -> u32 {
+    me.child.id()
+}
+
+/// Waits, at most `MOUNT_MS_MAX`, for its mount, and keeps what it did
+/// for its first read (`query`). The daemon goes on as the child of
+/// whatever its starter becomes (an exec keeps the pid); one past its
+/// bound is killed.
+pub fn Mounting.wait(move me: Mounting) -> Mounted needs { bridge.All } fails { Unmounted } {
+    let waited = try me.waited()
+    let Mounting { child, t0: _ } = move me
+    child.free()
+    waited?
+}
+
+priv fn Mounting.waited(me: Mounting) -> Mounted needs { bridge.All } fails { Unmounted } {
+    // bounded by MOUNT_MS_MAX
+    loop {
+        let events = log_events()
+        if seq.find(events, { e => js.word(e, "fpac") == "mounted" }) is .Some(m) {
+            // a new disk's format is in the bucket before anything runs
+            // on it: a life that came up never leaves one cut short
+            // (Codex on #1552)
+            if events.any({ e => js.word(e, "fpac") == "opened" && js.is_true(e, "new") }) {
+                me.wait_shipped()?
+            }
+            let mounted = Mounted { ms: me.elapsed() / 1_000_000, misses: js.at(m, "misses").as_u64() ?? 0 }
+            let _ = try files.write_text(MOUNTED, std.json.encode(js.obj([("mountMs", js.of(mounted.ms)), ("misses", js.of(mounted.misses))])))
+            return mounted
+        }
+        if me.child.try_wait() is .Some(status) {
+            fail unmounted(log_events(), "$status")
+        }
+        if me.elapsed() > os.ms(MOUNT_MS_MAX) {
+            me.child.signal(child.KILL)
+            fail Unmounted.Failed("no mount within ${MOUNT_MS_MAX / 1000} s")
+        }
+        let _ = task.sleep(os.ms(10))
+    }
+}
+
+priv fn Mounting.elapsed(me: Mounting) -> u64 needs { bridge.All } {
+    std.sys.Clock.now().saturating_sub(me.t0)
+}
+
+/// Waits, within `MOUNT_MS_MAX` of its daemon's start, until a segment
+/// landed and nothing written is unshipped (`shipped`).
+priv fn Mounting.wait_shipped(me: Mounting) needs { bridge.All } fails { Unmounted } {
+    // bounded by MOUNT_MS_MAX
+    loop {
+        if shipped(read_value(STATUS) ?? std.json.Value.Null) {
+            return
+        }
+        if me.child.try_wait() is .Some(status) {
+            fail unmounted(log_events(), "$status")
+        }
+        if me.elapsed() > os.ms(MOUNT_MS_MAX) {
+            me.child.signal(child.KILL)
+            fail Unmounted.Failed("its new disk's format did not ship within ${MOUNT_MS_MAX / 1000} s")
+        }
+        let _ = task.sleep(os.ms(20))
+    }
+}
+
+/// The JSON in the file at `path`, when it is there and is JSON.
+priv fn read_value(path: str) -> Option<std.json.Value> needs { bridge.All } {
+    let text = (try files.read_to_string(path)).ok()?
+    (try js.parse(text)).ok()
+}
+
+/// A daemon's status (`STATUS`) that says what it was written has landed:
+/// a segment shipped, nothing unshipped.
+priv fn shipped(status: std.json.Value) -> bool {
+    (js.at(status, "segments").as_u64() is .Some(n) && n >= 1) && js.at(status, "unshipped_extents").as_u64() == .Some(0)
+}
+
+/// Why a daemon that exited (`status`) did not mount, from its log's
+/// `events`: its error, if it said one. A disk it opened as not new with
+/// nothing mapped or replayed is a blank device (a new disk's first life
+/// ended before its filesystem shipped: its head a claim alone), which no
+/// retry mounts: unusable, so the platform starts it as a new disk again.
+priv fn unmounted(events: [std.json.Value], status: str) -> Unmounted {
+    let why = seq.find(seq.reversed(events), { e => js.word(e, "fpac") == "error" }).and_then({ move e => js.at(e, "why").as_str() })
+    let opening = seq.find(seq.reversed(events), { e => js.word(e, "fpac") == "opened" })
+    let opened = opening is .Some(o) && js.at(o, "new").as_bool() == .Some(false)
+    let blank = opened && (opening is .Some(o) && js.at(o, "extents_mapped").as_u64() == .Some(0) && js.at(o, "replayed").as_u64() == .Some(0))
+    match why {
+        .Some(why) if why.starts_with(UNUSABLE) => Unmounted.Unusable(why),
+        .Some(why) if blank => Unmounted.Blank("a blank disk (nothing of it shipped): $why"),
+        .Some(why) if opened && why.starts_with(EXT4_MOUNT) => Unmounted.Unmountable("its filesystem would not mount: $why"),
+        .Some(why) => Unmounted.Failed(why),
+        .None => Unmounted.Failed("fpac exited ($status) saying nothing"),
+    }
+}
+
+/// What a life's final flush did (`flush`).
+@derive(Eq)
+pub struct Flushed {
+    /// Its daemon is gone, and said its last flush landed.
+    pub flushed: bool,
+    /// Its ext4 was unmounted, not frozen: nothing held `/data` when its
+    /// daemon was signalled.
+    pub unmounted: bool,
+    /// From its daemon's signal until it was gone, or its bound.
+    pub ms: u64,
+    /// What was ended before that signal.
+    pub ended: Ended,
+}
+
+/// Ends its life's disk: every other process in its container first
+/// (`end_others`), then SIGTERM to its daemon, which unmounts `/data`,
+/// ships what is left and posts a clean head; then waits for it to be
+/// gone, at most `flush_ms`. A computer on no disk, or one whose daemon is
+/// gone already, `None`. Its own child or not: a daemon that exited is gone
+/// once it is a zombie.
+pub fn flush() -> Option<Flushed> needs { bridge.All } {
+    let pid = parse_pid(base.trimmed((try files.read_to_string(PID)).ok()?))?
+    if !alive(pid) {
+        return .None
+    }
+    let ended = end_others(pid)
+    let t0 = std.sys.Clock.now()
+    let bound = flush_ms(os.env("FRAGMENT_DISK_FLUSH_MS"))
+    // a signal to a pid this boot started
+    proc.signal(pid.to_u32(), child.TERM)
+    // bounded by `bound`, at most FLUSH_MS_CAP
+    while alive(pid) && std.sys.Clock.now().saturating_sub(t0) < os.ms(bound) {
+        let _ = task.sleep(os.ms(20))
+    }
+    let events = events_of(LOG)
+    let flushed = events.any({ e => js.word(e, "fpac") == "flushed" && js.at(e, "error").is_null() })
+    let unmounted = events.any({ e => js.word(e, "fpac") == "ext4-unmounted" && js.is_true(e, "ok") })
+    .Some(Flushed { flushed: !alive(pid) && flushed, unmounted, ms: std.sys.Clock.now().saturating_sub(t0) / 1_000_000, ended })
+}
+
+/// `parse::<pid_t>()` of what `/proc` and this boot write: never negative.
+priv fn parse_pid(s: str) -> Option<i32> {
+    let n = (try std.num.parse_u64(s)).ok()?
+    if n > 0x7fff_ffff { .None } else { .Some(n.to_i32()) }
+}
+
+/// What `end_others` gives each process to stop on SIGTERM before SIGKILL:
+/// the grace s6 gave each in the Hermes image (`S6_KILL_GRACETIME`), whose
+/// kill now comes after the flush.
+pub const END_GRACE_MS: u64 = 1_000
+/// The most `end_others` waits for them all to be gone. Past it the daemon
+/// is signalled anyway, its own guard meeting whatever is left.
+pub const END_MS_MAX: u64 = 3_000
+// within the platform's exit wait (150 s), with the boot's own stop
+priv const HOLDS_1: () = { assert END_GRACE_MS < END_MS_MAX && FLUSH_MS_MAX + END_MS_MAX <= 145_000 }
+
+/// What `end_others` did: how many processes it sent SIGTERM and SIGKILL,
+/// and any still there past `END_MS_MAX` (`<pid> <program>` each).
+@derive(Default, Eq)
+pub struct Ended {
+    pub termed: u64,
+    pub killed: u64,
+    pub left: Vec<str>,
+}
+
+/// Before its daemon's signal, every other process in the container ends
+/// (FIN-1175): SIGTERM, then SIGKILL past `END_GRACE_MS`, each pass
+/// looking again for any started meanwhile, at most `END_MS_MAX`. Only
+/// `flush`'s, in the container whose daemon it found: anywhere else it
+/// would end a host's processes. Which ones is `to_end`'s: whatever the
+/// computer runs, however it started. A process can leave its starter's
+/// group and session (Hermes starts its browser in a session of its own),
+/// outlive its parent, or be started as root from an agent's terminal, and
+/// still hold `/data`. One that held it
+/// at the daemon's unmount made FPAC freeze the file system instead (its
+/// guard). That process's next write then waited uninterruptibly, so no
+/// signal ended it, and the container never exited (an init waits for
+/// every process in its namespace). Its stop was kept until the unsaved
+/// bound (30 minutes on preview).
+priv fn end_others(daemon: i32) -> Ended needs { bridge.All } {
+    let me = os.pid().to_i32()
+    let t0 = std.sys.Clock.now()
+    let termed: sorted.Set<i32> = sorted.Set.new()
+    let killed: sorted.Set<i32> = sorted.Set.new()
+    // bounded by END_MS_MAX
+    loop {
+        let procs = processes()
+        let rest = to_end(procs, me, daemon)
+        let past = std.sys.Clock.now().saturating_sub(t0)
+        if rest.is_empty() || past >= os.ms(END_MS_MAX) {
+            let left = seq.map(seq.keep(procs, { p => seq.has(rest, p.pid) }), { p => "${p.pid} ${p.name}" })
+            return Ended { termed: termed.len(), killed: killed.len(), left }
+        }
+        let gently = past < os.ms(END_GRACE_MS)
+        for pid in rest {
+            // each once; a pid read this pass still names its process:
+            // the kernel hands pids out in turn, so one freed is not
+            // handed out again within it
+            if if gently { termed.insert(pid) } else { killed.insert(pid) } {
+                // a signal to a process of this container
+                proc.signal(pid.to_u32(), if gently { child.TERM } else { child.KILL })
+            }
+        }
+        let _ = task.sleep(os.ms(20))
+    }
+}
+
+/// One process of the container, as `/proc/<pid>/stat` says.
+@derive(Eq)
+priv struct Proc {
+    priv pid: i32,
+    priv ppid: i32,
+    priv name: str,
+    /// Exited, every thread of it, and not yet reaped: it holds nothing.
+    /// A leader whose own thread exited while others still run says `Z`
+    /// too, with its threads counted (Codex on FIN-1175): not one.
+    priv zombie: bool,
+    /// The kernel's own thread (`PF_KTHREAD`): seen where the container's
+    /// init is its machine's.
+    priv kernel: bool,
+    /// A supervisor of the init's own services: a child of PID 1 running
+    /// `s6-supervise` from PID 1's own directory (s6's, in the Hermes image).
+    priv supervisor: bool,
+}
+
+/// `PF_KTHREAD`, in `/proc/<pid>/stat`'s flags.
+priv const PF_KTHREAD: u64 = 0x0020_0000
+
+/// Which of `procs` `end_others` ends: all but PID 1 (the init), `me` and
+/// the processes it runs under, `daemon`, the init's supervisors and
+/// whatever they run (the image's own services: s6's own processes, a
+/// placeholder and an unused dashboard in the Hermes image, none on
+/// `/data`), the daemon's own children (FPAC's `mke2fs` while it mounts),
+/// kernel threads and zombies.
+priv fn to_end(procs: [Proc], me: i32, daemon: i32) -> Vec<i32> {
+    let by_pid: sorted.Map<i32, Proc> = sorted.Map.of(seq.map(procs, { p => (p.pid, p.clone()) }))
+    let most = procs.len()
+    let mine: sorted.Set<i32> = sorted.Set.of(seq.map(line(by_pid, me, most), { p => p.pid }))
+    seq.map(seq.keep(procs, { p => p.pid != 1 && p.pid != me && !mine.contains(p.pid) && !p.zombie && !p.kernel && !line(by_pid, p.pid, most).any({ a => a.supervisor || a.pid == daemon }) }), { p => p.pid })
+}
+
+/// A process and those above it: at most one step per process (`most`), so
+/// a cycle in a snapshot taken while processes come and go ends it.
+priv fn line(by_pid: sorted.Map<i32, Proc>, pid: i32, most: u64) -> Vec<Proc> {
+    let up: Vec<Proc> = []
+    let at = by_pid.get(pid)
+    while up.len() < most {
+        let p = at ?? break
+        at = by_pid.get(p.ppid)
+        up.push(p)
+    }
+    up
+}
+
+/// The container's processes now; one gone while they are read is left out.
+priv fn processes() -> Vec<Proc> needs { bridge.All } {
+    let supervise: Option<str> = (try files.read_link("/proc/1/exe")).ok().and_then({ move init => paths.parent(init).map({ move d => paths.join(d, "s6-supervise") }) })
+    let dir = files.read_dir("/proc") catch { _ => return [] }
+    // bounded by the container's processes
+    let procs: Vec<Proc> = []
+    for e in dir {
+        let pid = parse_pid(e.name) ?? continue
+        // bytes: a name cut at 15 bytes may end mid-character, and one
+        // unread would be a process unended
+        let stat = files.read("/proc/$pid/stat") catch { _ => continue }
+        let p = parse_stat(std.text.from_utf8_lossy(stat)) ?? continue
+        p.supervisor = p.ppid == 1 && (supervise is .Some(s) && ((try files.read_link("/proc/$pid/exe")) is .Ok(exe) && exe == s))
+        procs.push(p)
+    }
+    procs
+}
+
+/// A process from its `/proc/<pid>/stat`: `<pid> (<name>) <state> <ppid>`
+/// and on, its flags the ninth field and its threads the twentieth. The
+/// name may hold spaces and `)`.
+priv fn parse_stat(stat: str) -> Option<Proc> {
+    let (head, rest) = base.rsplit_once(stat, ")")?
+    let (pid, name) = base.split_once(head, " (")?
+    let fields: Vec<str> = rest.split_whitespace()
+    if fields.len() < 18 {
+        return .None
+    }
+    let flags = (try std.num.parse_u64(fields[6])).ok()?
+    let threads = (try std.num.parse_u64(fields[17])).ok()?
+    let exited = fields[0] == "Z" || fields[0] == "X"
+    .Some(Proc { pid: parse_pid(base.trimmed(pid))?, ppid: parse_pid(fields[1])?, name, zombie: exited && threads <= 1, kernel: flags & PF_KTHREAD != 0, supervisor: false })
+}
+
+priv fn alive(pid: i32) -> bool needs { bridge.All } {
+    let s = files.read_to_string("/proc/$pid/stat") catch { _ => return false }
+    let rest = base.rsplit_once(s, ")").map_or(s.clone(), { move h => h.1 })
+    let words: Vec<str> = rest.split_whitespace()
+    words.is_empty() || words[0] != "Z"
+}
+
+/// What its mount did, for its view's read to say (`?diskMountMs=…`):
+/// empty on no disk, and once a read said it (`said`). Misses and the
+/// fetches made again are the daemon's as it says them now.
+pub fn query() -> str needs { bridge.All } {
+    if bridge.look({ s => s.disk_said.load(.Relaxed) }) {
+        return ""
+    }
+    let mounted = read_value(MOUNTED) ?? { return "" }
+    numbers_query(mounted, read_value(paths.join(STATE, "status.json")) ?? std.json.Value.Null)
+}
+
+/// A read said what `query` gave it.
+pub fn said() needs { bridge.All } {
+    bridge.look({ s => s.disk_said.store(true, .Relaxed) })
+}
+
+priv fn numbers_query(mounted: std.json.Value, status: std.json.Value) -> str {
+    let q = ""
+    let misses = if js.at(status, "misses").as_u64() is .Some(n) { Option.Some(n) } else { js.at(mounted, "misses").as_u64() }
+    for (key, value) in [("diskMountMs", js.at(mounted, "mountMs").as_u64()), ("diskMisses", misses), ("diskRefetches", js.at(status, "fetch_retries").as_u64())] {
+        if value is .Some(v) {
+            q.push("${if q.is_empty() { "" } else { "&" }}$key=$v")
+        }
+    }
+    q
+}
+
+/// Its log's events, each a JSON line, the first `LOG_BYTES_MAX` of it.
+priv fn log_events() -> Vec<std.json.Value> needs { bridge.All } {
+    events_of(LOG)
+}
+
+priv fn events_of(path: str) -> Vec<std.json.Value> needs { bridge.All } {
+    let f = files.open(path) catch { _ => return [] }
+    let lines = fragment.bridge.moving.Lines.new(move f)
+    let read = 0u64
+    let events: Vec<std.json.Value> = []
+    // bounded by LOG_BYTES_MAX
+    loop {
+        // one that is not text ends them, as one past the file does
+        let line = ((try lines.next()).ok() ?? .None) ?? break
+        read += line.len() + 1
+        if read > LOG_BYTES_MAX {
+            break
+        }
+        if (try js.parse(line)) is .Ok(v) {
+            events.push(v)
+        }
+    }
+    lines.close()
+    events
+}
+
+/// A tmpfs of `STATE_BYTES` at `dir`, root's alone.
+priv fn tmpfs(dir: str) needs { bridge.All } fails { base.Oops } {
+    system.mount("tmpfs", dir, .Some("tmpfs"), system.NOSUID | system.NODEV | system.NOEXEC, .Some("size=$STATE_BYTES,mode=0700")) catch { e => fail base.oops("a tmpfs at $dir: $e") }
+}

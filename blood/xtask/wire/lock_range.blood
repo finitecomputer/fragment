@@ -1,0 +1,167 @@
+/// What a number may be, as the lock writes it: its ends as decimal text,
+/// compared as whole numbers where both are, so exactly (the Rust compared
+/// them as i128, which Blood lacks; a u128's is refused either way).
+namespace fragment.xtask.wire.lock
+
+/// The sized integer formats schemars writes, and their ranges.
+priv const INTEGER_FORMATS: [(str, str, str); 9] = [
+    ("int8", "-128", "127"),
+    ("int16", "-32768", "32767"),
+    ("int32", "-2147483648", "2147483647"),
+    ("int64", "-9223372036854775808", "9223372036854775807"),
+    ("int128", "-170141183460469231731687303715884105728", "170141183460469231731687303715884105727"),
+    ("uint8", "0", "255"),
+    ("uint16", "0", "65535"),
+    ("uint32", "0", "4294967295"),
+    ("uint64", "0", "18446744073709551615"),
+]
+
+/// `f32::MAX as f64`, as Rust writes it.
+priv const F32_MAX: str = "340282346638528860000000000000000000000"
+
+/// A range of numbers, either end open (`None`), as the lock writes it:
+/// a sized integer by its name (`u32`), else `lo..=hi`, `lo..` or `..=hi`.
+@derive(Eq)
+pub struct Range {
+    priv lo: Option<str>,
+    priv hi: Option<str>,
+}
+
+priv const NAMED: [(str, str); 11] = [
+    ("i8", "int8"),
+    ("i16", "int16"),
+    ("i32", "int32"),
+    ("i64", "int64"),
+    ("i128", "int128"),
+    ("u8", "uint8"),
+    ("u16", "uint16"),
+    ("u32", "uint32"),
+    ("u64", "uint64"),
+    ("f32", "float"),
+    ("f64", "double"),
+]
+
+priv fn Range.of_format(format: str) -> Option<Range> {
+    if seq.find(INTEGER_FORMATS, { f => f.0 == format }) is .Some((_, lo, hi)) {
+        return .Some(Range { lo: .Some(lo), hi: .Some(hi) })
+    }
+    match format {
+        "float" => .Some(Range { lo: .Some("-$F32_MAX"), hi: .Some(F32_MAX.clone()) }),
+        "double" => .Some(Range { lo: .None, hi: .None }),
+        _ => .None,
+    }
+}
+
+pub fn Range.parse(text: str) -> Option<Range> {
+    if seq.find(NAMED, { n => n.0 == text }) is .Some((_, format)) { return Range.of_format(format) }
+    let (lo, hi) = base.split_once(text, "..")?
+    let lo: Option<str> = if lo.is_empty() { .None } else { .Some(a_number(lo)?) }
+    if hi.is_empty() { return .Some(Range { lo, hi: .None }) }
+    if !hi.starts_with("=") { return .None }
+    let hi = a_number(base.cut_start(hi, "="))?
+    .Some(Range { lo, hi: .Some(hi) })
+}
+
+/// `s`, if it is a number.
+priv fn a_number(s: str) -> Option<str> {
+    if whole(s).is_some() { return .Some(s.clone()) }
+    let n = (try std.num.parse_f64(s)).ok()?
+    if n.is_finite() { .Some(s.clone()) } else { .None }
+}
+
+fn Range.render(me: Range) -> str {
+    if seq.find(NAMED, { n => Range.of_format(n.1) == .Some(me.clone()) }) is .Some((name, _)) { return name }
+    let hi = match me.hi { .Some(h) => "=$h", .None => "" }
+    "${me.lo.clone() ?? ""}..$hi"
+}
+
+/// Whether every number in `inner` is in this one.
+pub fn Range.holds(me: Range, inner: Range) -> bool {
+    let lo = match (me.lo.clone(), inner.lo.clone()) {
+        (.None, _) => true,
+        (.Some(_), .None) => false,
+        (.Some(a), .Some(b)) => at_most(a, b),
+    }
+    let hi = match (me.hi.clone(), inner.hi.clone()) {
+        (.None, _) => true,
+        (.Some(_), .None) => false,
+        (.Some(a), .Some(b)) => at_most(b, a),
+    }
+    lo && hi
+}
+
+/// A number's range from its `format` and bounds, or none when it names
+/// neither. An integer's exclusive bounds are inclusive ones a step in; a
+/// number's are refused (no float this wire carries has one yet).
+fn numeric_range(schema: std.json.Value, integer: bool) -> Option<Range> fails { base.Oops } {
+    let range = Range { lo: .None, hi: .None }
+    if has(schema, "format") {
+        let f = js.at(schema, "format").as_str() ?? fail base.oops("a format is a string")
+        if f == "uint128" { fail base.oops("a u128's range is wider than the wire lock compares exactly: use a narrower integer") }
+        range = Range.of_format(f) ?? fail base.oops("`$f` is no sized number: use a sized integer (an isize or usize is as wide as its machine)")
+    }
+    for k in ["minimum", "exclusiveMinimum"] { range.lo = tighter(range.lo.clone(), bound(schema, k, integer)?, true) }
+    for k in ["maximum", "exclusiveMaximum"] { range.hi = tighter(range.hi.clone(), bound(schema, k, integer)?, false) }
+    let named = ["format", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"].any({ k => has(schema, k) })
+    if named { .Some(range) } else { .None }
+}
+
+/// The higher of two low ends, the lower of two high ends.
+priv fn tighter(a: Option<str>, b: Option<str>, low: bool) -> Option<str> {
+    match (a.clone(), b.clone()) {
+        (.None, b) => b,
+        (a, .None) => a,
+        (.Some(a), .Some(b)) => .Some(if at_most(a, b) == low { b } else { a }),
+    }
+}
+
+priv fn bound(schema: std.json.Value, k: str, integer: bool) -> Option<str> fails { base.Oops } {
+    if !has(schema, k) { return .None }
+    let v = js.at(schema, k)
+    if !integer {
+        if k.starts_with("exclusive") { fail base.oops("a number's $k: the wire lock reads only inclusive bounds of numbers") }
+        return .Some(v.encode())
+    }
+    let up = k == "exclusiveMinimum"
+    let down = k == "exclusiveMaximum"
+    if v.as_i64() is .Some(n) {
+        // past i64's ends, as the numbers they are
+        if up && n == i64.MAX { return .Some("9223372036854775808") }
+        if down && n == i64.MIN { return .Some("-9223372036854775809") }
+        return .Some(if up { "${n + 1}" } else if down { "${n - 1}" } else { "$n" })
+    }
+    let n = v.as_u64() ?? fail base.oops("an integer's $k is an integer")
+    if up && n == u64.MAX { return .Some("18446744073709551616") }
+    // no i64, so more than 0
+    .Some(if up { "${n + 1}" } else if down && n > 0 { "${n - 1}" } else { "$n" })
+}
+
+/// A whole number's sign and digits, its leading zeros gone: none for any
+/// other text.
+priv fn whole(s: str) -> Option<(bool, str)> {
+    let under = s.starts_with("-")
+    let digits = if under || s.starts_with("+") { s[1..s.len()] } else { s }
+    if digits.is_empty() || !std.bytes.of_str(digits).all({ b => b >= 0x30 && b <= 0x39 }) { return .None }
+    let zeros = 0u64
+    while zeros < digits.len() && digits[zeros..zeros + 1] == "0" { zeros += 1 }
+    let cut = digits[zeros..digits.len()].clone()
+    .Some((under && !cut.is_empty(), cut))
+}
+
+/// `a <= b`, as integers where both are, else as numbers.
+fn at_most(a: str, b: str) -> bool {
+    match (whole(a), whole(b)) {
+        (.Some((a_under, a)), .Some((b_under, b))) => {
+            if a_under != b_under { return a_under }
+            let less = a.len() < b.len() || (a.len() == b.len() && a < b)
+            if a_under { !less } else { less || a == b }
+        }
+        _ => {
+            let (a, b) = ((try std.num.parse_f64(a)).ok(), (try std.num.parse_f64(b)).ok())
+            match (a, b) {
+                (.Some(a), .Some(b)) => a <= b,
+                _ => false,
+            }
+        }
+    }
+}

@@ -1,0 +1,464 @@
+/// The heads of HTTP/1.1's messages, read and written as hyper and httparse
+/// do. Nothing here waits. (Blood's own `pkg/http` is a framework of 30,000
+/// lines with other rules for what it refuses and other bytes on the wire,
+/// so it is not what this wraps.)
+namespace http
+
+/// Why a head is none, and what a server says to it.
+@derive(Copy, Eq, Show)
+enum Bad {
+    /// 400.
+    Malformed,
+    /// 414.
+    UriTooLong,
+    /// 431.
+    TooLarge,
+}
+
+/// What is still to come of a body.
+@derive(Copy, Eq, Show)
+enum Rest {
+    Done,
+    Length { left: u64 },
+    /// In chunks, before the line of the next one's size.
+    Size,
+    Chunk { left: u64 },
+    /// After a chunk's bytes, before their line's end.
+    ChunkEnd,
+    /// Whatever comes until the peer closes.
+    ToEnd,
+}
+
+struct AskHead {
+    method: str,
+    target: str,
+    /// The 1 of HTTP/1.1.
+    minor: u8,
+    headers: Headers,
+    rest: Rest,
+    /// It wants the connection kept.
+    keep: bool,
+    /// `expect: 100-continue`.
+    expects: bool,
+}
+
+struct AnswerHead {
+    status: u16,
+    minor: u8,
+    headers: Headers,
+    rest: Rest,
+    keep: bool,
+}
+
+/// http's `MAX_LEN` of a target.
+priv const TARGET_BYTES: u64 = 65_534
+
+/// Where the head that starts `b` ends: past its blank line. `from` is where
+/// an earlier look ended.
+fn head_end(b: [u8], from: u64) -> Option<u64> {
+    // a line may have ended in the bytes looked at before
+    let at = from.saturating_sub(2)
+    while at < b.len {
+        let lf = std.bytes.find_byte(b, at, b.len, 10)
+        if lf + 1 >= b.len {
+            return .None
+        }
+        if b[lf + 1] == 10 {
+            return .Some(lf + 2)
+        }
+        if b[lf + 1] == 13 && lf + 2 < b.len && b[lf + 2] == 10 {
+            return .Some(lf + 3)
+        }
+        at = lf + 1
+    }
+    .None
+}
+
+/// Whether what came so far can still become a request: no more than its
+/// method is looked at, as hyper refuses that one before the line has ended.
+fn may_begin(b: [u8]) -> bool {
+    let end = std.bytes.find_byte(b, 0, b.len, ' ')
+    (end > 0 || b.len == 0) && std.slice.all(b[0..end], { c => is_token(c) })
+}
+
+/// The empty lines a peer may send before a head.
+fn blank_lines(b: [u8]) -> u64 {
+    let at = 0u64
+    while at < b.len {
+        if b[at] == 10 {
+            at += 1
+        } else if b[at] == 13 && at + 1 < b.len && b[at + 1] == 10 {
+            at += 2
+        } else {
+            break
+        }
+    }
+    at
+}
+
+/// The line at `at`, without its end, and where the next one starts.
+priv fn line_at(b: [u8], at: u64) -> (u64, u64) fails { Bad } {
+    let lf = std.bytes.find_byte(b, at, b.len, 10)
+    if lf == b.len {
+        fail Bad.Malformed
+    }
+    let end = if lf > at && b[lf - 1] == 13 { lf - 1 } else { lf }
+    (end, lf + 1)
+}
+
+fn is_token(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+}
+
+fn is_value(c: u8) -> bool {
+    c == 9 || (c >= 32 && c != 127)
+}
+
+priv fn read_headers(b: [u8], start: u64, max: u64) -> Headers fails { Bad } {
+    let h = headers()
+    let at = start
+    loop {
+        let (end, next) = line_at(b, at)?
+        if end == at {
+            return h
+        }
+        if h.all.len() == max {
+            fail Bad.TooLarge
+        }
+        h.all.push(read_header(b[at..end])?)
+        at = next
+    }
+}
+
+/// One header's line, without its end.
+fn read_header(line: [u8]) -> (str, str) fails { Bad } {
+    let colon = std.bytes.find_byte(line, 0, line.len, ':')
+    if colon == line.len || colon == 0 || !std.slice.all(line[0..colon], { c => is_token(c) }) || !std.slice.all(line[colon + 1..line.len], { c => is_value(c) }) {
+        fail Bad.Malformed
+    }
+    let value = std.bytes.trim_ascii(line[colon + 1..line.len])
+    (std.text.ascii_lower_str(std.text.from_utf8_lossy(line[0..colon])), std.text.from_utf8_lossy(value))
+}
+
+/// `HTTP/1.` and its digit.
+priv fn minor(b: [u8]) -> u8 fails { Bad } {
+    if b.len != 8 || !std.bytes.starts_with(b, std.bytes.of_str("HTTP/1.")) || (b[7] != '0' && b[7] != '1') {
+        fail Bad.Malformed
+    }
+    b[7] - 48
+}
+
+/// Digits alone, as hyper reads a length: no sign, no space.
+fn length(text: str) -> Option<u64> {
+    let digits = std.bytes.of_str(text)
+    if digits.is_empty() || !std.slice.all(digits, { c => std.text.is_ascii_digit(c) }) {
+        return .None
+    }
+    let n: Option<u64> = try std.text.parse_u64(text)
+    n
+}
+
+/// Whether the last coding of a `transfer-encoding` is `chunked`.
+priv fn is_chunked(value: str) -> bool {
+    let last = ""
+    for part in value.split(",") {
+        last = part.trim()
+    }
+    last.eq_ignore_ascii_case("chunked")
+}
+
+/// http's rules for a request's target: `/path?query`, `*`, `host:port`, or
+/// `http://host/path` to a proxy.
+priv fn target_ok(b: [u8]) -> bool {
+    if b.len == 1 && b[0] == '*' {
+        return true
+    }
+    if b.len == 0 {
+        return false
+    }
+    if b[0] != '/' {
+        let mark = std.bytes.find(b, 0, b.len, std.bytes.of_str("://"))
+        if mark == b.len {
+            return host_ok(b)
+        }
+        let host = mark + 3
+        let end = host
+        while end < b.len && b[end] != '/' && b[end] != '?' && b[end] != '#' {
+            end += 1
+        }
+        let scheme = std.slice.all(b[0..mark], { c => std.text.is_ascii_alnum(c) || c == '+' || c == '-' || c == '.' })
+        return mark > 0 && scheme && host_ok(b[host..end]) && (end == b.len || path_ok(b[end..b.len]))
+    }
+    path_ok(b)
+}
+
+/// http's `Authority`, near enough: its bytes, and at least one.
+priv fn host_ok(b: [u8]) -> bool {
+    b.len > 0 && std.slice.all(b, { c => std.text.is_ascii_alnum(c) || seq.has(std.bytes.of_str("-._~!$&'()*+,;=:@[]%"), c) })
+}
+
+priv fn path_ok(b: [u8]) -> bool {
+    let in_query = false
+    for c in b {
+        if c == '#' {
+            return true
+        }
+        if c == '?' {
+            in_query = true
+        }
+        let ok = c == 0x21 || (c >= 0x24 && c <= 0x3B) || c == 0x3D || (c >= 0x3F && c <= 0x7E && c != '`') || (c == '`' && in_query) || (c == '"' && !in_query) || c >= 0x80
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// A request's head, `b` up to and with its blank line.
+fn read_ask(b: [u8], max: u64) -> AskHead fails { Bad } {
+    let (end, next) = line_at(b, 0)?
+    let first = std.bytes.find_byte(b, 0, end, ' ')
+    if first == end || first == 0 || !std.slice.all(b[0..first], { c => is_token(c) }) {
+        fail Bad.Malformed
+    }
+    let second = std.bytes.find_byte(b, first + 1, end, ' ')
+    if second == end {
+        fail Bad.Malformed
+    }
+    let minor = minor(b[second + 1..end])?
+    let method = std.text.from_utf8_lossy(b[0..first])
+    let target = b[first + 1..second]
+    if target.len > TARGET_BYTES {
+        fail Bad.UriTooLong
+    }
+    if !std.bytes.is_valid_utf8(target) || !target_ok(target) {
+        fail Bad.Malformed
+    }
+    let read = read_headers(b, next, max)?
+    let fragment = std.bytes.find_byte(target, 0, target.len, '#')
+    let head = AskHead { method, target: std.text.from_utf8_lossy(target[0..fragment]), minor, headers: headers(), rest: .Done, keep: minor == 1, expects: false }
+    let coded: Option<bool> = .None
+    let said: Option<u64> = .None
+    // the way a request is smuggled past a proxy: nothing follows it
+    let both = false
+    for (name, value) in read.all {
+        if name == "transfer-encoding" {
+            if minor == 0 {
+                fail Bad.Malformed
+            }
+            both = both || said.is_some()
+            coded = .Some(is_chunked(value))
+        } else if name == "content-length" {
+            // a length beside a coding is not the body's: not handed on
+            both = both || coded.is_some()
+            if coded.is_some() {
+                continue
+            }
+            let n = length(value) ?? fail Bad.Malformed
+            if said is .Some(before) {
+                if before != n {
+                    fail Bad.Malformed
+                }
+                continue
+            }
+            said = .Some(n)
+        } else if name == "connection" {
+            head.keep = if head.keep { !lists(value, "close") } else { lists(value, "keep-alive") }
+        } else if name == "expect" {
+            head.expects = value.eq_ignore_ascii_case("100-continue")
+        }
+        head.headers.all.push((name.clone(), value.clone()))
+    }
+    head.keep = head.keep && !both
+    head.rest = match coded {
+        .Some(true) => .Size,
+        .Some(false) => fail Bad.Malformed,
+        .None => sized(said ?? 0),
+    }
+    head
+}
+
+priv fn sized(n: u64) -> Rest {
+    if n == 0 { .Done } else { .Length { left: n } }
+}
+
+/// Whether one of a value's comma-separated words is `word`.
+priv fn lists(value: str, word: str) -> bool {
+    for part in value.split(",") {
+        if part.trim().eq_ignore_ascii_case(word) {
+            return true
+        }
+    }
+    false
+}
+
+/// An answer's head, to a request of that method.
+fn read_answer(b: [u8], max: u64, method: str) -> AnswerHead fails { Bad } {
+    let (end, next) = line_at(b, 0)?
+    if end < 12 || b[8] != ' ' || !std.slice.all(b[9..12], { c => std.text.is_ascii_digit(c) }) || (end > 12 && b[12] != ' ') {
+        fail Bad.Malformed
+    }
+    let minor = minor(b[0..8])?
+    let status = (b[9].to_u16() - 48) * 100 + (b[10].to_u16() - 48) * 10 + b[11].to_u16() - 48
+    let h = read_headers(b, next, max)?
+    let keep = if minor == 1 { !h.says("connection", "close") } else { h.says("connection", "keep-alive") }
+    let rest = if status == 204 || status == 304 || status < 200 || method == "HEAD" || (method == "CONNECT" && status < 300) {
+        Rest.Done
+    } else if h.has("transfer-encoding") {
+        if minor == 0 {
+            fail Bad.Malformed
+        }
+        let last = h.all_of("transfer-encoding")
+        if is_chunked(last[last.len() - 1]) { Rest.Size } else { Rest.ToEnd }
+    } else if h.has("content-length") {
+        let n: Option<u64> = .None
+        for v in h.all_of("content-length") {
+            // one line may hold several, all the same
+            for part in v.split(",") {
+                let one = length(part.trim()) ?? fail Bad.Malformed
+                if n is .Some(before) && before != one {
+                    fail Bad.Malformed
+                }
+                n = .Some(one)
+            }
+        }
+        sized(n ?? 0)
+    } else {
+        Rest.ToEnd
+    }
+    AnswerHead { status, minor, headers: h, rest, keep: keep && !(rest is .ToEnd) }
+}
+
+/// `h` as hyper writes a `HeaderMap`: in order, those of one name together,
+/// and of `connection` and `transfer-encoding` on one line.
+priv fn write_headers(mut out: Vec<u8>, h: Headers) {
+    for i in 0..h.all.len() {
+        let name = h.all[i].0
+        let before = false
+        for j in 0..i {
+            before = before || h.all[j].0 == name
+        }
+        if before {
+            continue
+        }
+        if name == "connection" || name == "transfer-encoding" {
+            header_line(mut out, name, joined(h.all_of(name)))
+            continue
+        }
+        for j in i..h.all.len() {
+            if h.all[j].0 == name {
+                header_line(mut out, name, h.all[j].1)
+            }
+        }
+    }
+}
+
+priv fn joined(values: Vec<str>) -> str {
+    let out = ""
+    for v in values {
+        if !out.is_empty() {
+            out.push(", ")
+        }
+        out.push(v)
+    }
+    out
+}
+
+fn header_line(mut out: Vec<u8>, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(": ")
+    out.push_str(value)
+    out.push_str("\r\n")
+}
+
+/// Whether these can be sent: a name that is a token, a value of one line
+/// (http's `HeaderName` and `HeaderValue`).
+fn headers_ok(h: Headers) -> bool {
+    std.slice.all(h.all[0..h.all.len()], { e => !e.0.is_empty() && std.slice.all(std.bytes.of_str(e.0), { c => is_token(c) }) && std.slice.all(std.bytes.of_str(e.1), { c => is_value(c) }) })
+}
+
+/// Whether an answer of `status` to `method` may have a body.
+fn may_have_body(method: str, status: u16) -> bool {
+    !(method == "HEAD" || (method == "CONNECT" && status >= 200 && status < 300) || status < 200 || status == 204 || status == 304)
+}
+
+/// How a body goes out.
+@derive(Copy, Eq, Show)
+enum Sends {
+    Nothing,
+    Exactly { left: u64 },
+    Chunks,
+    /// The connection's end is its end.
+    ToClose,
+}
+
+/// An answer's head as hyper writes it, and how its body goes. `size` is the
+/// body's when it is known, `date` a header's text; `keep` is whether the
+/// connection goes on after it.
+fn write_answer(mut out: Vec<u8>, status: u16, given: Headers, size: Option<u64>, method: str, minor: u8, keep: bool, date: str) -> Sends {
+    out.push_str("HTTP/1.$minor $status ${reason(status)}\r\n")
+    let h = given.clone()
+    if minor == 0 {
+        if keep && !h.says("connection", "keep-alive") {
+            h.add("connection", "keep-alive")
+        }
+    } else if !keep && status != 101 && !h.says("connection", "close") {
+        h.add("connection", "close")
+    }
+    let body = may_have_body(method, status)
+    let chunks = minor == 1 && body
+    if !chunks {
+        h.remove("transfer-encoding")
+    } else if h.has("transfer-encoding") && !is_chunked(joined(h.all_of("transfer-encoding"))) {
+        h.add("transfer-encoding", "chunked")
+    }
+    write_headers(mut out, h)
+    let sends = if h.has("transfer-encoding") {
+        Sends.Chunks
+    } else if h.get("content-length") is .Some(said) {
+        Sends.Exactly { left: length(said) ?? 0 }
+    } else if size is .Some(n) {
+        if !(status < 200 || status == 204 || status == 304 || (method == "CONNECT" && status < 300) || (method == "HEAD" && n == 0)) {
+            header_line(mut out, "content-length", "$n")
+        }
+        Sends.Exactly { left: n }
+    } else if chunks {
+        header_line(mut out, "transfer-encoding", "chunked")
+        Sends.Chunks
+    } else {
+        Sends.ToClose
+    }
+    if !h.has("date") {
+        header_line(mut out, "date", date)
+    }
+    out.push_str("\r\n")
+    if body { sends } else { .Nothing }
+}
+
+/// A request's head, as hyper's client writes it: its headers as they are,
+/// then what its body needs.
+fn write_ask(mut out: Vec<u8>, method: str, target: str, given: Headers, size: Option<u64>) -> Sends {
+    out.push_str("$method $target HTTP/1.1\r\n")
+    let h = given.clone()
+    let sends = if h.has("transfer-encoding") {
+        if !is_chunked(joined(h.all_of("transfer-encoding"))) {
+            h.add("transfer-encoding", "chunked")
+        }
+        h.remove("content-length")
+        Sends.Chunks
+    } else if h.get("content-length") is .Some(said) {
+        Sends.Exactly { left: length(said) ?? 0 }
+    } else if size is .Some(n) {
+        // hyper's client says nothing of an empty body, whatever the method
+        if n > 0 {
+            h.add("content-length", "$n")
+        }
+        Sends.Exactly { left: n }
+    } else {
+        h.add("transfer-encoding", "chunked")
+        Sends.Chunks
+    }
+    write_headers(mut out, h)
+    out.push_str("\r\n")
+    sends
+}

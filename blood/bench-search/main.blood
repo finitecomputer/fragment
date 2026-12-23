@@ -1,0 +1,199 @@
+/// The search benchmark (bench/search/README.md): one corpus of markdown and
+/// one file of labelled questions, both kept outside the repo, scored on
+/// each engine the platform might search with. What it prints and the
+/// report it writes hold aggregates only; per-question detail, which names
+/// the corpus's pages, stays in the work directory beside the indexes.
+namespace fragment.bench_search
+
+/// Results scored: what an agent reads from one search.
+priv const K: u64 = 10
+/// Candidates each leg of a hybrid search brings to the fusion.
+priv const DEPTH: u64 = 50
+/// Reciprocal-rank fusion's constant, Finite Brain's and LanceDB's.
+priv const RRF_K: f64 = 60.0
+priv const QUESTIONS_MAX: u64 = 1000
+priv const RUNS_MAX: u64 = 100
+priv const DECOYS_MAX: u64 = 1_000_000
+
+priv const USAGE: str = "usage:
+  search-bench embed --corpus <dir> --work <dir> --embeddings-url <url> --embeddings-model <name>
+  search-bench run --corpus <dir> --questions <file.jsonl> --work <dir>
+      (--embeddings-url <url> --embeddings-model <name> [--query-prefix <text>] | --hashed-embeddings <dims>)
+      [--runs <n>] [--decoys <n>] [--report <file.json>]
+  search-bench across --corpus <dir> --questions <file.jsonl> --work <dir>
+      (--embeddings-url <url> --embeddings-model <name> [--query-prefix <text>] | --hashed-embeddings <dims>)
+      [--window <tokens>] [--document-prefix <text>] [--report <file.json>]"
+
+/// `eprintln!`.
+pub fn say_err(line: str) needs { os.All } {
+    base.sure(try std.sys.Stdio.write_err_bytes(std.bytes.of_str("$line\n")), "failed printing to stderr")
+}
+
+pub struct Args { priv v0: Map<str, str> }
+
+pub fn Args.parse(rest: [str]) -> Args fails { base.Oops } {
+    let map: Map<str, str> = Map.new()
+    let at = 0u64
+    while at < rest.len {
+        let flag = rest[at].clone()
+        if !flag.starts_with("--") {
+            fail base.oops("unexpected $flag\n$USAGE")
+        }
+        let name = base.cut_start(flag, "--")
+        if at + 1 >= rest.len {
+            fail base.oops("$flag wants a value\n$USAGE")
+        }
+        if map.contains(name) {
+            fail base.oops("$flag given twice")
+        }
+        map.insert(name, rest[at + 1].clone())
+        at += 2
+    }
+    Args { v0: map }
+}
+
+pub fn Args.get(me: Args, name: str) -> Option<str> {
+    me.v0.lookup(name)
+}
+
+pub fn Args.need(me: Args, name: str) -> str fails { base.Oops } {
+    me.get(name) ?? fail base.oops("--$name is required\n$USAGE")
+}
+
+pub fn Args.embedder(me: Args) -> fragment.bench_search.embed.Embedder fails { base.Oops } {
+    let url = me.get("embeddings-url")
+    let hashed = me.get("hashed-embeddings")
+    if url is .Some(url) && hashed.is_none() {
+        return fragment.bench_search.embed.Embedder.http(url, me.need("embeddings-model")?, me.get("query-prefix") ?? "")?
+    }
+    if hashed is .Some(dims) && url.is_none() {
+        return .Hashed { dims: nums.read_u64(dims) ?? fail base.oops("--hashed-embeddings $dims: a count") }
+    }
+    fail base.oops("one of --embeddings-url or --hashed-embeddings\n$USAGE")
+}
+
+pub fn Args.work(me: Args) -> str needs { os.All } fails { base.Oops } {
+    let work = me.need("work")?
+    files.create_dir_all(work) catch { e => fail base.oops("$work: ${e.says}") }
+    work
+}
+
+pub fn main() needs { std.sys.Env } {
+    let argv = seq.after(std.os.args(), 0)
+    provide { task.Host, rusqlite.Raw } {
+        if (try whole(argv)) is .Err(e) {
+            say_err("search-bench: ${e.says}")
+            os.exit(1)
+        }
+    }
+}
+
+/// The program's words after its name, done.
+priv fn whole(argv: [str]) needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let verb = if argv.is_empty() { "" } else { argv[0].clone() }
+    match verb {
+        "embed" => embed_corpus(Args.parse(argv[1..])?)?,
+        "run" => say(run(Args.parse(argv[1..])?)?.render()),
+        "across" => say(gate(Args.parse(argv[1..])?)?),
+        _ => fail base.oops(USAGE),
+    }
+}
+
+/// `print!`.
+priv fn say(text: str) needs { os.All } {
+    base.sure(try std.sys.Stdio.write_out(text), "failed printing to stdout")
+}
+
+/// The corpus's pages, each with its sections.
+priv fn load(marks: fragment.bench_search.corpus.Marks, corpus: str) -> (Vec<(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)>, u64) needs { os.All } fails { base.Oops } {
+    let (pages, blobs) = fragment.bench_search.corpus.load(corpus)?
+    let out: Vec<(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)> = []
+    for p in pages {
+        let s = fragment.bench_search.corpus.sections(marks, p).0
+        out.push((p.clone(), s))
+    }
+    (out, blobs)
+}
+
+/// Every page's sections, one after another.
+priv fn all_sections(pages: [(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)]) -> Vec<fragment.bench_search.corpus.Section> {
+    let out: Vec<fragment.bench_search.corpus.Section> = []
+    for pair in pages {
+        for s in pair.1 { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn embed_corpus(args: Args) needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let work = args.work()?
+    let (pages, blobs) = load(fragment.bench_search.corpus.Marks.new(), args.need("corpus")?)?
+    let inputs: Vec<str> = all_sections(pages).map({ s => s.embedding_input() })
+    say_err("${pages.len()} pages ($blobs left out as blobs), ${inputs.len()} sections")
+    let embeddings = fragment.bench_search.embed.Embeddings.open(args.embedder()?, work)?
+    let done = try embeddings.documents(inputs, true)
+    let (dims, tokens) = (embeddings.dims, embeddings.document_tokens)
+    embeddings.free()
+    let _ = done?
+    say_err("$dims dimensions, $tokens tokens")
+}
+
+@derive(std.Json)
+pub struct Question {
+    priv id: str,
+    priv q: str,
+    /// What the question tests (exact, paraphrase, date, …): scores are also
+    /// given by kind.
+    @std.Json(default: true)
+    priv kind: str,
+    /// The pages that answer it (2) or help (1); none: it has no answer here.
+    @std.Json(default: true)
+    priv relevant: sorted.Map<str, u8>,
+}
+
+/// Whether some page answers it, or helps.
+pub fn Question.answerable(q: Question) -> bool { q.relevant.values().any({ g => g > 0 }) }
+
+priv fn questions(path: str, pages: [(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)]) -> Vec<Question> needs { os.All } fails { base.Oops } {
+    let text = files.read_to_string(path) catch { e => fail base.oops("$path: ${e.says}") }
+    let known: Set<str> = Set.new()
+    for pair in pages { known.insert(pair.0.path.clone()) }
+    let out: Vec<Question> = []
+    let n = 0u64
+    for line in std.text.lines(text) {
+        n += 1
+        if base.trim(line).is_empty() { continue }
+        let q = js.decode<Question>(line) catch { e => fail base.oops("$path:$n: ${js.says(e)}") }
+        for page in q.relevant.keys() {
+            if !known.contains(page) { fail base.oops("$path:$n: $page is not a page of the corpus") }
+        }
+        if q.relevant.values().any({ g => g > 2 }) {
+            fail base.oops("$path:$n: a judgment is 0, 1 or 2")
+        }
+        if out.any({ o => o.id == q.id }) {
+            fail base.oops("$path:$n: question ${q.id} twice")
+        }
+        out.push(q)
+    }
+    if out.is_empty() || out.len() > QUESTIONS_MAX {
+        fail base.oops("$path: 1 to $QUESTIONS_MAX questions, not ${out.len()}")
+    }
+    out
+}
+
+/// What `f` gives each question of `which`, scored on its answer at `at` of
+/// its `rankings`: the mean.
+priv fn scored(f: ([str], sorted.Map<str, u8>, u64) -> f64, questions: [Question], rankings: [Vec<Vec<str>>], at: u64, which: [u64]) -> f64 {
+    fragment.bench_search.metrics.mean(seq.map(which, { i => f(rankings[i][at], questions[i].relevant, K) }))
+}
+
+/// Those of `which` that are of `kind`.
+priv fn of_kind(questions: [Question], which: [u64], kind: str) -> Vec<u64> {
+    seq.keep(which, { i => questions[i].kind == kind })
+}
+
+/// `serde_json::to_string_pretty`, in the file `--report` names.
+priv fn reported(args: Args, bytes: [u8]) needs { os.All } fails { base.Oops } {
+    if args.get("report") is .Some(path) {
+        files.write(path, bytes) catch { e => fail base.oops("$path: ${e.says}") }
+    }
+}

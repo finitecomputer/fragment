@@ -1,0 +1,676 @@
+/// `fragment.json`, read at a pin. The cell takes from it what code and
+/// serving need: the operations and the page metadata. Access control is
+/// not in git (docs/MODEL.md: membership is live cell state), so
+/// `visibility`, `editors`, and `viewers` are reported as ignored.
+namespace fragment.core.manifest
+
+@derive(Eq, Default, std.Json, shape.Serde)
+pub struct Meta {
+    /// The title a template's fragment starts with, and a page's Open
+    /// Graph title until its face names one (docs/api.md, "An agent's
+    /// name and picture"): never its face itself.
+    pub title: Option<str>,
+    pub description: Option<str>,
+    pub image: Option<str>,
+}
+
+/// `files` (FIN-372): the platform's files view (`__files`) as the
+/// fragment's own page, and what it opens first and says of it. A
+/// template's layer over the one view, declared, so the view knows no
+/// template.
+@derive(Eq, Default, shape.Serde)
+pub struct FilesDecl {
+    /// Its page (`/`) is the files view.
+    @shape.Serde(default: true)
+    pub page: bool,
+    /// The file it opens first, over the view's own choice.
+    @shape.Serde(default: true, omit_empty: true)
+    pub home: Option<str>,
+    /// A query of its own the view asks for a status line: its answer's
+    /// `line` (text) and `busy` (whether work is under way).
+    @shape.Serde(default: true, omit_empty: true)
+    pub status: Option<str>,
+    /// It opens on its graph of links (pages and the links between them)
+    /// when no file is named, over `home` and the view's own choice.
+    @shape.Serde(default: true, omit_empty: true)
+    pub graph: bool,
+}
+
+impl std.Json for FilesDecl {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("page", x.page)
+        o.field_if(x.home.is_some(), "home", x.home)
+        o.field_if(x.status.is_some(), "status", x.status)
+        o.field_if(x.graph, "graph", x.graph)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FilesDecl.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = FilesDecl {
+            page: f.or("page", std.Default.default())?,
+            home: f.or("home", std.Default.default())?,
+            status: f.or("status", std.Default.default())?,
+            graph: f.or("graph", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("FilesDecl")
+    }
+}
+
+@derive(Eq, Default)
+pub struct Manifest {
+    pub operations: sorted.Map<str, fragment.proto.OpDecl>,
+    /// App channels (the built-ins, `events` and `ops`, are not listed).
+    pub channels: sorted.Map<str, fragment.proto.ChannelDecl>,
+    pub meta: Option<Meta>,
+    pub triggers: Vec<fragment.proto.TriggerDecl>,
+    /// What it is (`kind`; `None`: an app, or its template's kind).
+    pub kind: Option<fragment.proto.FragmentKind>,
+    /// The blessed template whose code it runs (`template`, decision 40):
+    /// the platform's release serves it, and the fragment's own manifest
+    /// names only its face (`on_template`).
+    pub template: Option<str>,
+    /// How its inbox knows a delivery (`inbox`): by one of its secrets, not
+    /// by its inbox token; and what it says back.
+    pub inbox: Option<InboxDecl>,
+    /// Its page as the platform's files view, and that view's layer (`files`).
+    pub files: Option<FilesDecl>,
+    /// The site's paths kept for good (`immutable`: file trigger patterns,
+    /// under `site/`): a bundler's output folder (`assets/**`), whose names
+    /// change with their bytes. Nothing else of a site is (site.rs
+    /// `declared_immutable`).
+    pub immutable: Vec<str>,
+    /// Top-level keys that no longer do anything here.
+    pub ignored: Vec<str>,
+}
+
+/// `inbox`: how its inbox knows a delivery, by one of its secrets, and
+/// the inbox token, which its editors read, admits nothing; and, with
+/// `answer`, what it says back.
+@derive(Eq)
+pub struct InboxDecl {
+    pub check: InboxCheck,
+    /// A query of its own (`answer`), asked with each delivery once it is
+    /// stored, as its triggers are (`{channel, record}`): its result is
+    /// the delivery's answer (crate::inbox::answer).
+    pub answer: Option<str>,
+}
+
+@derive(Eq)
+pub enum InboxCheck {
+    /// `{header, secret}`: `header` holds the fragment's secret `secret`
+    /// (Telegram's `x-telegram-bot-api-secret-token`).
+    /// `header` is lower case: `^[a-z0-9][a-z0-9-]{0,63}$`, none of `RESERVED_INBOX_HEADERS`.
+    Header { header: str, secret: str },
+    /// `{hmac: {…}}`: a signature over its body (crate::inbox).
+    Hmac(fragment.core.inbox.HmacDecl),
+}
+
+/// The name of the secret it checks by.
+pub fn InboxCheck.secret(me: InboxCheck) -> str {
+    match me {
+        .Header { secret, .. } => secret.clone(),
+        .Hmac(h) => h.secret.clone(),
+    }
+}
+
+/// Headers an inbox is never told to read a secret from: the platform's
+/// own and a browser's.
+priv const RESERVED_INBOX_HEADERS: [str; 4] = ["cookie", "host", "authorization", "content-type"]
+
+/// Whether `header` is one an inbox may read its secret from: lower case,
+/// never the platform's own (`x-fragment-…`, every header its objects
+/// trust) or a browser's. The router passes these on to an inbox, and no
+/// other.
+pub fn inbox_header_ok(header: str) -> bool {
+    ((header.len()) >= 1 && (header.len()) <= 64)
+        && base.bytes(header).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+        && !header.starts_with("-")
+        && !header.starts_with("x-fragment-")
+        && !seq.has(RESERVED_INBOX_HEADERS, header)
+}
+
+/// `inbox`'s own shape; `parse` checks that `answer` is a query of its own.
+priv fn inbox(v: std.json.Value) -> InboxDecl fails { base.Oops } {
+    let o = (js.object(v) ?? fail base.oops("inbox must be an object: {header, secret} or {hmac}, and answer?"))
+    if seq.find(o.keys(), { k => !(k is "header" | "secret" | "hmac" | "answer") }) is .Some(k) {
+        fail base.oops("inbox.$k means nothing: inbox is {header, secret} or {hmac}, and answer?")
+    }
+    let answer: Option<str> = match o.get_view("answer") {
+        .None => .None,
+        .Some(.Str { value: op }) => .Some(op.clone()),
+        .Some(_) => fail base.oops("inbox.answer names a query of its own"),
+    }
+    let check = match o.get_view("hmac") {
+        .Some(_) if o.contains("header") || o.contains("secret") => fail base.oops("inbox is {header, secret} or {hmac}, not both"),
+        .Some(h) => InboxCheck.Hmac(fragment.core.inbox.HmacDecl.read(h)?),
+        .None => {
+            let header = (o.get_view("header").and_then({ move v => v.as_str() }) ?? "")
+            if !inbox_header_ok(header) {
+                fail base.oops("inbox.header is a lower-case header name, not the platform's or a browser's (${base.quoted(header)})")
+            }
+            let secret = (o.get_view("secret").and_then({ move v => v.as_str() }) ?? "")
+            if !fragment.proto.valid_secret_name(secret) {
+                fail base.oops("inbox.secret names one of its secrets (^[A-Z][A-Z0-9_]*$), not ${base.quoted(secret)}")
+            }
+            InboxCheck.Header { header: header.clone(), secret: secret.clone() }
+        }
+    }
+    InboxDecl { check, answer }
+}
+
+/// As the cell stores it (its `inbox_secret` meta): `<header> <SECRET>`
+/// for a header and no answer, as every release has; else its JSON,
+/// which the release before can't read, so Fragment step 9 makes this
+/// release forward only (docs/MODEL.md).
+pub fn InboxDecl.stored(me: InboxDecl) -> str {
+    let v = match (me.check, me.answer) {
+        (.Header { header, secret }, .None) => return "$header $secret",
+        (.Header { header, secret }, .Some(_)) => js.obj([("header", shape.of(header)), ("secret", shape.of(secret))]),
+        (.Hmac(h), _) => js.obj([("hmac", h.to_json())]),
+    }
+    if me.answer is .Some(op) {
+        js.put(mut v, "answer", js.text(op))
+    }
+    v.encode()
+}
+
+/// What `stored` wrote, read back.
+pub fn InboxDecl.from_stored(text: str) -> InboxDecl fails { base.Oops } {
+    if text.starts_with("{") {
+        let v = js.parse_bytes(base.bytes(text)) catch { e => fail base.oops("its stored inbox is not JSON: ${js.says(e)}") }
+        return inbox(v)?
+    }
+    let (header, secret) = (base.split_once(text, " ") ?? fail base.oops("its stored inbox ${base.quoted(text)} is not `<header> <SECRET>`"))
+    InboxDecl { check: InboxCheck.Header { header: header.clone(), secret: secret.clone() }, answer: .None }
+}
+
+/// What it is: its own `kind`, else an app.
+pub fn Manifest.kind(me: Manifest) -> fragment.proto.FragmentKind {
+    (me.kind ?? std.Default.default())
+}
+
+/// Its title, if its `meta` names one: a default, taken by a face
+/// that has none.
+pub fn Manifest.title(me: Manifest) -> Option<str> {
+    match me.meta {
+        .Some(m) => m.title.clone(),
+        .None => .None,
+    }
+}
+
+/// A fragment on a blessed template (`own`, its own `fragment.json`, which
+/// names `template`) as it runs: the template's manifest (`blessed`, from
+/// the platform's release), with the fragment's own face, its `meta`, over
+/// the template's. Its own manifest declares nothing else: code it changes
+/// is its own, so it forks (decision 40) rather than overriding.
+pub fn on_template(own: Manifest, blessed: Manifest) -> Manifest fails { base.Oops } {
+    let name = (own.template ?? fail base.oops("on_template is for a fragment that names a template"))
+    let declared: Vec<str> = seq.filter_map([
+        ("operations", !own.operations.is_empty()),
+        ("channels", !own.channels.is_empty()),
+        ("triggers", !own.triggers.is_empty()),
+        ("inbox", own.inbox.is_some()),
+        ("files", own.files.is_some()),
+        ("immutable", !own.immutable.is_empty()),
+    ], { pair => let (k, set) = pair; (if set { .Some(k.clone()) } else { .None }) })
+    if !declared.is_empty() {
+        fail base.oops("a fragment on the $name template declares only its meta, not ${std.text.join(declared, ", ")}: fork it to change its code")
+    }
+    if blessed.template.is_some() {
+        fail base.oops("the $name template names a template itself")
+    }
+    if own.kind is .Some(k) {
+        if k != blessed.kind() {
+            fail base.oops("the $name template's fragments are of kind ${blessed.kind().as_str()}, not ${k.as_str()}")
+        }
+    }
+    let m = blessed.clone()
+    m.template = own.template.clone()
+    m.kind = .Some(blessed.kind())
+    m.ignored = own.ignored.clone()
+    if own.meta is .Some(mine) {
+        let theirs = (blessed.meta.clone() ?? std.Default.default())
+        m.meta = .Some(Meta {
+            title: base.either(mine.title.clone(), theirs.title.clone()),
+            description: base.either(mine.description.clone(), theirs.description.clone()),
+            image: base.either(mine.image.clone(), theirs.image.clone()),
+        })
+    }
+    m
+}
+
+priv const ACCESS_KEYS: [str; 3] = ["visibility", "editors", "viewers"]
+
+priv fn text(v: std.json.Value, key: str, max: u64) -> Option<str> fails { base.Oops } {
+    match js.at(v, key) {
+        .Null => .None,
+        .Str { value: s } => {
+            if std.text.char_count(s) > max {
+                fail base.oops("meta.$key is longer than $max characters")
+            }
+            .Some(s.clone())
+        }
+        _ => fail base.oops("meta.$key must be a string"),
+    }
+}
+
+/// An operation's `description`: plain text of 1 to
+/// `limits::OP_DESCRIPTION_MAX_CHARS` characters (an agent reads it to
+/// choose the operation), with no control characters but line breaks and
+/// tabs. One that says nothing (only whitespace) is refused, not dropped:
+/// the author meant to say something.
+priv fn description(name: str, v: Option<std.json.Value>) -> Option<str> fails { base.Oops } {
+    let max = fragment.proto.limits.OP_DESCRIPTION_MAX_CHARS
+    let text = match v {
+        .None => return .None,
+        .Some(.Str { value: text }) => text.clone(),
+        .Some(_) => fail base.oops("operations.$name.description must be a string"),
+    }
+    let chars = std.text.char_count(text)
+    if base.trimmed(text).is_empty() {
+        fail base.oops("operations.$name.description is empty: say what the operation does, or leave it out")
+    }
+    if chars > max {
+        fail base.oops("operations.$name.description is $chars characters, over $max")
+    }
+    for c in text.chars() {
+        if base.is_control(c) && !(c is '\n' | '\r' | '\t') {
+            fail base.oops("operations.$name.description is plain text: it holds the control character ${base.quoted_char(c)}")
+        }
+    }
+    assert (chars >= 1 && chars <= max) // a kept description is within its bounds
+    .Some(text.clone())
+}
+
+priv fn operation(name: str, v: std.json.Value) -> fragment.proto.OpDecl fails { base.Oops } {
+    let obj = (js.object(v) ?? fail base.oops("operations.$name must be an object"))
+    if seq.find(obj.keys(), { k => !(k is "kind" | "role" | "input" | "ephemeral" | "description") }) is .Some(k) {
+        fail base.oops("operations.$name has an unknown key ${base.quoted(k)} (kind, role, input, ephemeral, description)")
+    }
+    let kind = match obj.get_view("kind").and_then({ move v => v.as_str() }) {
+        .Some("query") => fragment.proto.OpKind.Query,
+        .Some("mutation") => fragment.proto.OpKind.Mutation,
+        .Some("job") => fragment.proto.OpKind.Job,
+        _ => fail base.oops("operations.$name.kind must be \"query\", \"mutation\", or \"job\""),
+    }
+    let role = match obj.get_view("role") {
+        .None => match kind {
+            .Query => fragment.proto.Role.Viewer,
+            .Mutation | .Job => fragment.proto.Role.Editor,
+        },
+        .Some(r) => (r.as_str()
+            .and_then({ move v => fragment.proto.Role.parse(v) }) ?? fail base.oops("operations.$name.role must be public, viewer, editor, or owner")),
+    }
+    let input: Option<std.json.Value> = match obj.get_view("input") {
+        .None => .None,
+        .Some(schema) if schema is .Object { .. } => {
+            fragment.core.schema.check(schema) catch { e => fail base.oops("operations.$name.input$e") }
+            .Some(schema.to_owned())
+        }
+        .Some(_) => fail base.oops("operations.$name.input must be a JSON Schema object"),
+    }
+    let ephemeral = match obj.get_view("ephemeral") {
+        .None | .Some(.Bool { value: false }) => false,
+        .Some(.Bool { value: true }) if kind == fragment.proto.OpKind.Mutation => true,
+        .Some(.Bool { value: true }) => fail base.oops("operations.$name.ephemeral is for a mutation: it keeps no ledger row"),
+        .Some(_) => fail base.oops("operations.$name.ephemeral must be true or false"),
+    }
+    let description = description(name, obj.get("description"))?
+    fragment.proto.OpDecl { kind, role, input, ephemeral, description }
+}
+
+/// One entry of `channels`: who reads it (default `viewer`), who may post
+/// to it (no one by default), whether a poster must be signed in, which
+/// kind of member posts (`"from": "person" | "agent"`, as a channel
+/// trigger's `from`), and which of its records its members' lists show
+/// (`listed`). Whoever may post may read what they posted: a `post`
+/// weaker than `read` is refused.
+priv fn channel(name: str, v: std.json.Value) -> fragment.proto.ChannelDecl fails { base.Oops } {
+    let obj = (js.object(v) ?? fail base.oops("channels.$name must be an object"))
+    if seq.find(obj.keys(), { k => !(k is "read" | "post" | "signedIn" | "from" | "listed" | "newest") }) is .Some(k) {
+        fail base.oops("channels.$name has an unknown key ${base.quoted(k)} (read, post, signedIn, from, listed, newest)")
+    }
+    let read = (channel_role(obj, name, "read")? ?? fragment.proto.Role.Viewer)
+    let post = channel_role(obj, name, "post")?
+    if post is .Some(post) {
+        if post < read {
+            fail base.oops("channels.$name.post (${post.as_str()}) is looser than its read (${read.as_str()}): whoever may post to a channel may read it")
+        }
+    }
+    let signed_in = match obj.get_view("signedIn") {
+        .None | .Some(.Bool { value: false }) => false,
+        .Some(.Bool { value: true }) if post.is_some() => true,
+        .Some(.Bool { value: true }) => fail base.oops("channels.$name.signedIn is about who may post: give it a post role"),
+        .Some(_) => fail base.oops("channels.$name.signedIn must be true or false"),
+    }
+    let from: Option<fragment.proto.IdentityKind> = match obj.get_view("from") {
+        .None => .None,
+        .Some(.Str { .. }) if post.is_none() => fail base.oops("channels.$name.from is about who may post: give it a post role"),
+        .Some(.Str { value: k }) => .Some((fragment.proto.IdentityKind.parse(k) ?? fail base.oops("channels.$name.from is person or agent, not ${base.quoted(k)}"))),
+        .Some(_) => fail base.oops("channels.$name.from must be a string"),
+    }
+    let listed: Option<fragment.proto.ListedDecl> = match obj.get_view("listed") {
+        .None => .None,
+        .Some(l) => .Some(listed(name, l)?),
+    }
+    let newest = match obj.get_view("newest") {
+        .None => [],
+        .Some(v) => {
+            let kinds = names("channels.$name.newest", .Some(v.to_owned()), fragment.proto.limits.NEWEST_KINDS_MAX, fragment.proto.valid_listed_kind, KIND_SHAPE)?
+            if kinds.is_empty() {
+                fail base.oops("channels.$name.newest names the kinds of record it keeps each poster's newest of: at least one")
+            }
+            kinds
+        }
+    }
+    fragment.proto.ChannelDecl { read, post, signed_in, from, listed, newest }
+}
+
+/// A role `channels.<name>` names at `key`, if it does.
+priv fn channel_role(obj: sorted.Map<str, std.json.Value>, name: str, key: str) -> Option<fragment.proto.Role> fails { base.Oops } {
+    let .Some(r) = obj.get_view(key) else { return .None }
+    let said = (r.as_str() ?? "")
+    .Some(fragment.proto.Role.parse(said) ?? fail base.oops("channels.$name.$key must be public, viewer, editor, or owner"))
+}
+
+priv const KIND_SHAPE: str = "kind (^[A-Za-z0-9._-]{1,64}$)"
+
+/// A list of names at `at` (absent: none): at most `max`, each `valid`,
+/// none twice.
+priv fn names(at: str, v: Option<std.json.Value>, max: u64, valid: fn(str) -> bool, shape: str) -> Vec<str> fails { base.Oops } {
+    let list = match v {
+        .None => return [],
+        .Some(list) => (js.array(list) ?? fail base.oops("$at must be an array of names")),
+    }
+    if list.len() > max {
+        fail base.oops("$at names ${list.len()}: at most $max")
+    }
+    let out: Vec<str> = Vec.with_capacity(list.len())
+    for item in list {
+        let .Some(text) = item.as_str() else { fail base.oops("$at must be an array of names") }
+        if !valid(text) {
+            fail base.oops("$at has ${base.quoted(text)}, which is no $shape")
+        }
+        if out.any({ o => o == text }) {
+            fail base.oops("$at names ${base.quoted(text)} twice")
+        }
+        out.push(text)
+    }
+    assert out.len() <= max // names are within their bound
+    out
+}
+
+/// A channel's `listed`: `{"kinds": [...], "fields": [...]}`, its kinds 1
+/// to `LISTED_KINDS_MAX` and its fields at most `LISTED_FIELDS_MAX`, each
+/// named once. The platform never reads what a kind means; these bounds
+/// keep what every member's row carries small.
+priv fn listed(name: str, v: std.json.Value) -> fragment.proto.ListedDecl fails { base.Oops } {
+    let at = "channels.$name.listed"
+    let obj = (js.object(v) ?? fail base.oops("$at must be an object: {\"kinds\": [...], \"fields\": [...]}"))
+    if seq.find(obj.keys(), { k => !(k is "kinds" | "fields") }) is .Some(k) {
+        fail base.oops("$at has an unknown key ${base.quoted(k)} (kinds, fields)")
+    }
+    let kinds = names("$at.kinds", obj.get("kinds"), fragment.proto.limits.LISTED_KINDS_MAX, fragment.proto.valid_listed_kind, KIND_SHAPE)?
+    if kinds.is_empty() {
+        fail base.oops("$at.kinds names the kinds of record its members' lists show: at least one")
+    }
+    let fields = names("$at.fields", obj.get("fields"), fragment.proto.limits.LISTED_FIELDS_MAX, fragment.proto.valid_listed_field, "field (^[A-Za-z][A-Za-z0-9_]{0,31}$, not kind)")?
+    fragment.proto.ListedDecl { kinds, fields }
+}
+
+/// One entry of `triggers`: `{"cron" | "channel" | "files": …, "run": op}`
+/// or `{"installed" | "woke": true, "run": op}`, a channel's with an optional
+/// `"from": "person" | "agent"` (only records a member of that kind posted
+/// start runs) and `"kinds": [...]` (only records of those kinds: a body's
+/// `kind`, named as a channel's `listed` names them).
+priv fn trigger(i: u64, v: std.json.Value, m: Manifest) -> fragment.proto.TriggerDecl fails { base.Oops } {
+    let at = "triggers[$i]"
+    let obj = (js.object(v) ?? fail base.oops("$at must be an object"))
+    if seq.find(obj.keys(), { k => !(k is "cron" | "channel" | "files" | "installed" | "woke" | "run" | "from" | "kinds") }) is .Some(k) {
+        fail base.oops("$at has an unknown key ${base.quoted(k)} (cron, channel, files, installed, woke, run, from, kinds)")
+    }
+    let (installed, woke) = (said_true(obj, at, "installed")?, said_true(obj, at, "woke")?)
+    let on = match (said_text(obj, at, "cron")?, said_text(obj, at, "channel")?, said_text(obj, at, "files")?, installed, woke) {
+        (.None, .None, .None, true, false) => fragment.proto.TriggerOn.Installed(true),
+        (.None, .None, .None, false, true) => fragment.proto.TriggerOn.Woke(true),
+        (.Some(c), .None, .None, false, false) => {
+            fragment.core.cron.Cron.parse(c) catch { e => fail base.oops("$at.cron: $e") }
+            fragment.proto.TriggerOn.Cron(c)
+        }
+        (.None, .Some(c), .None, false, false) => {
+            if c != "inbox" && !m.channels.contains(c) {
+                fail base.oops("$at.channel must be inbox or a channel this fragment.json declares, not ${base.quoted(c)}")
+            }
+            fragment.proto.TriggerOn.Channel(c)
+        }
+        (.None, .None, .Some(f), false, false) => {
+            if !fragment.core.glob.valid(f) {
+                fail base.oops("$at.files must be a relative path pattern (* ** ?), not ${base.quoted(f)}")
+            }
+            fragment.proto.TriggerOn.Files(f)
+        }
+        _ => fail base.oops("$at needs exactly one of cron, channel, files, installed, woke"),
+    }
+    let run = (said_text(obj, at, "run")? ?? fail base.oops("$at needs run: the operation it starts"))
+    let decl = (m.operations.get_view(run) ?? fail base.oops("$at.run names no declared operation: ${base.quoted(run)}"))
+    if decl.kind == fragment.proto.OpKind.Query {
+        fail base.oops("$at.run: $run is a query; a trigger runs a mutation or a job")
+    }
+    // A triggered run acts as the fragment itself, with an editor's reach.
+    if decl.role > fragment.proto.Role.Editor {
+        fail base.oops("$at.run: $run needs the owner role; a trigger acts as an editor")
+    }
+    let from: Option<fragment.proto.IdentityKind> = match said_text(obj, at, "from")? {
+        .None => .None,
+        .Some(_) if !(on is .Channel(_)) => fail base.oops("$at.from is a channel trigger's: who posted the record"),
+        .Some(k) => .Some((fragment.proto.IdentityKind.parse(k) ?? fail base.oops("$at.from is person or agent, not ${base.quoted(k)}"))),
+    }
+    let kinds = match obj.get_view("kinds") {
+        .None => [],
+        .Some(_) if !(on is .Channel(_)) => fail base.oops("$at.kinds is a channel trigger's: the kinds of record it starts runs for"),
+        .Some(v) => {
+            let kinds = names("$at.kinds", .Some(v.to_owned()), fragment.proto.limits.TRIGGER_KINDS_MAX, fragment.proto.valid_listed_kind, KIND_SHAPE)?
+            if kinds.is_empty() {
+                fail base.oops("$at.kinds names the kinds of record it starts runs for: at least one")
+            }
+            kinds
+        }
+    }
+    fragment.proto.TriggerDecl { on, run, from, kinds }
+}
+
+/// The text at `k` of `at`'s object, if it has one.
+priv fn said_text(obj: sorted.Map<str, std.json.Value>, at: str, k: str) -> Option<str> fails { base.Oops } {
+    let .Some(v) = obj.get_view(k) else { return .None }
+    .Some(v.as_str() ?? fail base.oops("$at.$k must be a string"))
+}
+
+/// Whether `at`'s object says `k`, which may only be true.
+priv fn said_true(obj: sorted.Map<str, std.json.Value>, at: str, k: str) -> bool fails { base.Oops } {
+    match obj.get_view(k) {
+        .None => false,
+        .Some(.Bool { value: true }) => true,
+        .Some(_) => fail base.oops("$at.$k must be true"),
+    }
+}
+
+/// `files: {page?, home?, status?, graph?}` (`FilesDecl`): `page` and
+/// `graph` true or false; `home` a content path (not the fragment's
+/// machinery, nor its site); `status` a query it declares, since the view
+/// asks it on every visit.
+priv fn files(v: std.json.Value, m: Manifest) -> FilesDecl fails { base.Oops } {
+    let obj = (js.object(v) ?? fail base.oops("files must be an object: {\"page\": true, \"home\": …, \"status\": …, \"graph\": true}"))
+    if seq.find(obj.keys(), { k => !(k is "page" | "home" | "status" | "graph") }) is .Some(k) {
+        fail base.oops("files has an unknown key ${base.quoted(k)} (page, home, status, graph)")
+    }
+    let page = files_flag(obj, "page")?
+    let graph = files_flag(obj, "graph")?
+    let home: Option<str> = match obj.get_view("home") {
+        .None => .None,
+        .Some(home) => {
+            let p = (home.as_str() ?? "")
+            if !fragment.proto.valid_repo_path(p) || fragment.core.site.is_machinery(p) || p.starts_with("site/") {
+                fail base.oops("files.home must be a content path: not fragment.json, app.mjs, applib/ or site/")
+            }
+            .Some(p)
+        }
+    }
+    let status: Option<str> = match obj.get_view("status") {
+        .None => .None,
+        .Some(.Str { value: op }) => match m.operations.get_view(op) {
+            .Some(d) if d.kind == fragment.proto.OpKind.Query => .Some(op.clone()),
+            .Some(_) => fail base.oops("files.status: $op is not a query; the view asks it on every visit, so it must change nothing"),
+            .None => fail base.oops("files.status names no declared operation: ${base.quoted(op)}"),
+        },
+        .Some(_) => fail base.oops("files.status must name a query"),
+    }
+    FilesDecl { page, home, status, graph }
+}
+
+priv fn files_flag(obj: sorted.Map<str, std.json.Value>, key: str) -> bool fails { base.Oops } {
+    match obj.get_view(key) {
+        .None => false,
+        .Some(.Bool { value: b }) => b,
+        .Some(_) => fail base.oops("files.$key must be true or false"),
+    }
+}
+
+pub fn parse(bytes: [u8]) -> Manifest fails { base.Oops } {
+    if bytes.len() > fragment.proto.limits.MANIFEST_MAX_BYTES {
+        fail base.oops("fragment.json is over ${fragment.proto.limits.MANIFEST_MAX_BYTES} bytes")
+    }
+    let v = js.parse_bytes(bytes) catch { e => fail base.oops("fragment.json is not JSON: ${js.says(e)}") }
+    let obj = (js.object(v) ?? fail base.oops("fragment.json must be an object"))
+    let m = Manifest { ignored: seq.keep(ACCESS_KEYS, { k => obj.contains(k) }), ..Manifest.default() }
+    match obj.get_view("operations") {
+        .None | .Some(.Null) => {}
+        .Some(.Object { .. }) => {
+            let ops = js.members(js.at(v, "operations"))
+            if ops.len() > fragment.proto.limits.OPERATIONS_MAX {
+                fail base.oops("at most ${fragment.proto.limits.OPERATIONS_MAX} operations")
+            }
+            for (name, decl) in ops {
+                if !fragment.proto.valid_op_name(name) {
+                    fail base.oops("operation name ${base.quoted(name)} must match ^[a-z][a-z0-9_]{0,63}$")
+                }
+                if seq.has(fragment.proto.RESERVED_OP_NAMES, name) {
+                    fail base.oops("operation name ${base.quoted(name)} is reserved (the App class's own handlers)")
+                }
+                m.operations.insert(name.clone(), operation(name, decl)?)
+            }
+        }
+        .Some(_) => fail base.oops("operations must be an object"),
+    }
+    match obj.get_view("channels") {
+        .None | .Some(.Null) => {}
+        .Some(found) if found is .Object { .. } => {
+            let chs = js.members(found)
+            if chs.len() > fragment.proto.limits.CHANNELS_MAX {
+                fail base.oops("at most ${fragment.proto.limits.CHANNELS_MAX} channels")
+            }
+            for (name, decl) in chs {
+                if !fragment.proto.valid_channel_name(name) || seq.has(fragment.proto.BUILTIN_CHANNELS, name) {
+                    fail base.oops("channel name ${base.quoted(name)} must match ^[a-z][a-z0-9_-]{0,63}$ and not be events or ops")
+                }
+                m.channels.insert(name.clone(), channel(name, decl)?)
+            }
+        }
+        .Some(_) => fail base.oops("channels must be an object"),
+    }
+    match obj.get_view("meta") {
+        .None | .Some(.Null) => {}
+        .Some(meta) if meta is .Object { .. } => {
+            m.meta = .Some(Meta {
+                // a default, never a refusal: one past its limit, or no
+                // text, names nothing (a face is set by its route)
+                title: (try text(meta, "title", fragment.proto.limits.TITLE_MAX_CHARS)).unwrap_or(.None),
+                description: text(meta, "description", 400)?,
+                image: text(meta, "image", 500)?,
+            })
+        }
+        .Some(_) => fail base.oops("meta must be an object"),
+    }
+    match obj.get_view("triggers") {
+        .None | .Some(.Null) => {}
+        .Some(.List { items: list }) => {
+            if list.len() > fragment.proto.limits.TRIGGERS_MAX {
+                fail base.oops("at most ${fragment.proto.limits.TRIGGERS_MAX} triggers")
+            }
+            for i in 0..list.len() {
+                let t = trigger(i, list[i], m)?
+                m.triggers.push(t)
+            }
+        }
+        .Some(_) => fail base.oops("triggers must be an array"),
+    }
+    match obj.get_view("kind") {
+        .None | .Some(.Null) => {}
+        .Some(.Str { value: k }) => m.kind = .Some((fragment.proto.FragmentKind.parse(k) ?? fail base.oops("kind is app, chat, agent, brain or skills, not ${base.quoted(k)}"))),
+        .Some(_) => fail base.oops("kind must be a string"),
+    }
+    match obj.get_view("template") {
+        .None | .Some(.Null) => {}
+        .Some(named) => {
+            let t = (named.as_str() ?? "")
+            if !fragment.proto.valid_template_name(t) {
+                fail base.oops("template names a blessed template (^[a-z][a-z0-9-]{0,31}$)")
+            }
+            m.template = .Some(t)
+        }
+    }
+    match obj.get_view("inbox") {
+        .None | .Some(.Null) => {}
+        .Some(v) => {
+            let i = inbox(v)?
+            // asked as its triggered runs are: as the fragment, an editor
+            if i.answer is .Some(op) {
+                match m.operations.get_view(op) {
+                    .Some(d) if d.kind == fragment.proto.OpKind.Query && d.role <= fragment.proto.Role.Editor => {}
+                    .Some(_) => fail base.oops("inbox.answer: $op is not a query an editor may ask; the inbox asks it as the fragment, an editor"),
+                    .None => fail base.oops("inbox.answer names no declared operation: ${base.quoted(op)}"),
+                }
+            }
+            m.inbox = .Some(i)
+        }
+    }
+    match obj.get_view("files") {
+        .None | .Some(.Null) => {}
+        .Some(v) => m.files = .Some(files(v, m)?),
+    }
+    match obj.get_view("immutable") {
+        .None | .Some(.Null) => {}
+        .Some(.List { items: list }) => {
+            if list.len() > fragment.proto.limits.IMMUTABLE_MAX {
+                fail base.oops("immutable names at most ${fragment.proto.limits.IMMUTABLE_MAX} paths")
+            }
+            for i in 0..list.len() {
+                let p = (list[i].as_str() ?? fail base.oops("immutable lists paths under site/, as strings"))
+                m.immutable.push(immutable_path(p)?)
+            }
+        }
+        .Some(_) => fail base.oops("immutable must be an array of paths under site/ (\"assets/**\")"),
+    }
+    m
+}
+
+/// One of `immutable`'s paths: a pattern as a file trigger's is (`*`,
+/// `**`, `?`, a trailing `/`), under `site/`, its first folder or file
+/// named outright (`assets/**`, `fonts/inter.woff2`). A pattern that could
+/// take the whole site (`**`, `*.js`) is refused: a file kept for good by
+/// mistake keeps its old bytes in browsers for a year.
+priv fn immutable_path(p: str) -> str fails { base.Oops } {
+    let first = p.split("/")[0].clone()
+    let named = !first.is_empty() && !first.contains("*") && !first.contains("?") && first != "." && first != ".."
+    if !fragment.core.glob.valid(p) || !named || p.split("/").any({ s => s == ".." }) || p.starts_with("site/") {
+        fail base.oops("immutable paths are under site/, each naming its first folder or file (\"assets/**\"), not ${base.quoted(p)}")
+    }
+    p.clone()
+}
+

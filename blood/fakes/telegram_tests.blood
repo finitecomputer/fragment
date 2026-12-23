@@ -1,0 +1,130 @@
+namespace fragment.fakes.telegram
+
+priv fn send(tg: Telegram, method: str, body: [u8], kind: str) -> u16 needs { task.All } {
+    base.sure(try fragment.fakes.http.post("${tg.url}/bott0k/$method", [("content-type", kind.clone())], body), "the telegram fake answers")
+}
+
+priv fn send_json(tg: Telegram, method: str, body: std.json.Value) -> u16 needs { task.All } {
+    send(tg, method, std.bytes.of_str(body.encode()), "application/json")
+}
+
+priv fn get(tg: Telegram, method: str, query: str) -> (u16, std.json.Value) needs { task.All } {
+    let r = base.sure(try http.get("${tg.url}/bott0k/$method$query", 1024 * 1024), "the telegram fake answers")
+    (r.status, base.sure(try js.parse_bytes(r.body), "its JSON"))
+}
+
+/// Valid: an upload is kept as its form carried it, its bytes whole;
+/// invalid: one with no file of its method's field, or no form, is
+/// refused as Telegram refuses it, and keeps nothing.
+test "an upload is kept as its form carried it" {
+    provide { task.Host } {
+        let tg = Telegram.start("t0k")?
+        scope {
+            let served = fork { tg.serves() }
+            let bytes = std.bytes.of_str("%PDF\r\n--b\r\n\0")
+            let body = base.must(fragment.core.multipart.form("fragment-1", [fragment.core.multipart.Field { name: "chat_id", filename: .None, content_type: .None, data: std.bytes.of_str("42") }, fragment.core.multipart.Field { name: "document", filename: .Some("r\u{e9}sum\u{e9}.pdf"), content_type: .Some("application/pdf"), data: bytes }]), "a form")
+            assert send(tg, "sendDocument", body, "multipart/form-data; boundary=fragment-1") == 200
+            assert tg.uploads() == [Upload { method: "sendDocument", chat_id: "42", field: "document", name: .Some("r\u{e9}sum\u{e9}.pdf"), content_type: .Some("application/pdf"), bytes, with_length: true }]
+            assert send(tg, "sendPhoto", body, "multipart/form-data; boundary=fragment-1") == 400 // a photo's field is `photo`
+            assert send(tg, "sendVoice", body, "multipart/form-data; boundary=fragment-1") == 400 // a voice message's field is `voice`
+            assert send(tg, "sendAudio", body, "multipart/form-data; boundary=fragment-1") == 400 // an audio file's field is `audio`
+            assert send(tg, "sendDocument", std.bytes.of_str("{\"chat_id\":42}"), "application/json") == 400 // an upload is a form
+            assert tg.uploads().len() == 1
+            let voice = base.must(fragment.core.multipart.form("fragment-2", [fragment.core.multipart.Field { name: "chat_id", filename: .None, content_type: .None, data: std.bytes.of_str("42") }, fragment.core.multipart.Field { name: "voice", filename: .Some("speech.ogg"), content_type: .Some("audio/ogg"), data: std.bytes.of_str("OggS") }]), "a form")
+            assert send(tg, "sendVoice", voice, "multipart/form-data; boundary=fragment-2") == 200
+            assert send(tg, "sendAudio", voice, "multipart/form-data; boundary=fragment-2") == 400 // an audio file's field is `audio`, not `voice`
+            let up = tg.uploads()[1]
+            assert up.method == "sendVoice" && up.field == "voice" && up.name == .Some("speech.ogg") && up.content_type == .Some("audio/ogg") && up.bytes == std.bytes.of_str("OggS")
+            assert tg.uploads().len() == 2
+            tg.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        tg.free()
+    }
+}
+
+/// Valid: a message's keyboard, the bot's menu and a tap's answer are
+/// kept as sent, and a keyboard comes off a message the bot sent;
+/// invalid: one off a message it never sent is refused as Telegram
+/// refuses it, and keeps nothing.
+test "keyboards menus and taps are kept as sent" {
+    provide { task.Host } {
+        let tg = Telegram.start("t0k")?
+        scope {
+            let served = fork { tg.serves() }
+            let keyboard = js.obj([
+                ("inline_keyboard", js.list([js.list([js.obj([("text", js.text("Allow once")), ("callback_data", js.text("q:1:0"))])])])),
+            ])
+            assert send_json(tg, "sendMessage", js.obj([("chat_id", js.of(42i64)), ("text", js.text("Run it?")), ("reply_markup", js.of(keyboard))])) == 200
+            assert send_json(tg, "sendMessage", js.obj([("chat_id", js.of(42i64)), ("text", js.text("plain"))])) == 200
+            assert tg.sent() == [js.obj([
+                ("chat_id", js.of(42i64)),
+                ("text", js.text("Run it?")),
+                ("message_id", js.of(SENT_IDS)),
+                ("reply_markup", js.of(keyboard)),
+            ]), js.obj([("chat_id", js.of(42i64)), ("text", js.text("plain")), ("message_id", js.of(SENT_IDS + 1))])]
+            assert send_json(tg, "setMyCommands", js.obj([("commands", js.list([js.obj([("command", js.text("usage")), ("description", js.text("Usage"))])]))])) == 200
+            assert tg.commands() == .Some(js.list([js.obj([("command", js.text("usage")), ("description", js.text("Usage"))])]))
+            assert send_json(tg, "answerCallbackQuery", js.obj([("callback_query_id", js.text("cq-1")), ("text", js.text("Sent"))])) == 200
+            assert tg.answers() == [js.obj([("callback_query_id", js.text("cq-1")), ("text", js.text("Sent"))])]
+            let off = js.obj([("inline_keyboard", js.list([]))])
+            assert send_json(tg, "editMessageReplyMarkup", js.obj([("chat_id", js.of(42i64)), ("message_id", js.of(SENT_IDS)), ("reply_markup", js.of(off))])) == 200
+            assert send_json(tg, "editMessageReplyMarkup", js.obj([("chat_id", js.of(42i64)), ("message_id", js.of(9i64)), ("reply_markup", js.of(off))])) == 400
+            assert tg.unbuttoned() == [js.obj([("chat_id", js.of(42i64)), ("message_id", js.of(SENT_IDS)), ("reply_markup", js.of(off))])]
+            assert js.at(js.at(Telegram.tap(5, 42, "Paul", 1, "q:1:0"), "callback_query"), "data") == js.of("q:1:0")
+            // an answer to a message is kept with the message it answers, its
+            // keyboard too; a rich message's the same
+            let answer = js.obj([("message_id", js.of(7i64)), ("allow_sending_without_reply", js.yes(true))])
+            assert send_json(tg, "sendMessage", js.obj([
+                ("chat_id", js.of(42i64)),
+                ("text", js.text("Yes.")),
+                ("reply_parameters", js.of(answer)),
+                ("reply_markup", js.of(keyboard)),
+            ])) == 200
+            assert send_json(tg, "sendRichMessage", js.obj([
+                ("chat_id", js.of(42i64)),
+                ("rich_message", js.obj([("markdown", js.text("**Yes.**"))])),
+                ("reply_parameters", js.of(answer)),
+            ])) == 200
+            assert tg.sent()[2..] == [js.obj([
+                ("chat_id", js.of(42i64)),
+                ("text", js.text("Yes.")),
+                ("message_id", js.of(SENT_IDS + 2)),
+                ("reply_to", js.of(7i64)),
+                ("reply_markup", js.of(keyboard)),
+            ]), js.obj([
+                ("chat_id", js.of(42i64)),
+                ("text", js.text("**Yes.**")),
+                ("rich_message", js.obj([("markdown", js.text("**Yes.**"))])),
+                ("message_id", js.of(SENT_IDS + 3)),
+                ("reply_to", js.of(7i64)),
+            ])]
+            tg.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        tg.free()
+    }
+}
+
+/// Valid: `getWebhookInfo` says the webhook's URL and update types as
+/// `setWebhook` set them, never its secret, and counts each set;
+/// invalid: none set is an empty URL, as Telegram says it.
+test "a webhook is said without its secret" {
+    provide { task.Host } {
+        let tg = Telegram.start("t0k")?
+        scope {
+            let served = fork { tg.serves() }
+            assert js.at(js.at(get(tg, "getWebhookInfo", "").1, "result"), "url") == js.of("")
+            assert get(tg, "setWebhook", "?url=https%3A%2F%2Fa.example%2Fin&secret_token=s3cret&allowed_updates=%5B%22message%22%5D").0 == 200
+            let (status, info) = get(tg, "getWebhookInfo", "")
+            assert status == 200
+            assert js.at(js.at(info, "result"), "url") == js.of("https://a.example/in")
+            assert js.at(js.at(info, "result"), "allowed_updates") == js.list([js.text("message")])
+            assert !info.encode().contains("s3cret") // never its secret
+            assert tg.hooks() == 1
+            tg.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        tg.free()
+    }
+}

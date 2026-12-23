@@ -1,0 +1,85 @@
+/// What of a channel is reckoned without its runtime: `blood test cell -k "channels:"`.
+namespace fragment.cell.channels
+
+priv fn paged(query: str) -> Result<(i64, Option<i64>, u64), str> {
+    let url = base.must(((try base.url("https://f.example/x$query"))).ok(), "a URL")
+    match (try page_query(url)) {
+        .Ok(page) => .Ok(page),
+        .Err(e) => .Err(e.message().clone()),
+    }
+}
+
+test "channels: a page is asked by one cursor" {
+    assert paged("") == .Ok((0, .None, fragment.proto.limits.CHANNEL_PAGE))
+    assert paged("?after=7&limit=3") == .Ok((7, .None, 3))
+    assert paged("?before=7") == .Ok((0, .Some(7), fragment.proto.limits.CHANNEL_PAGE))
+    assert paged("?after=1&after=2") == .Ok((1, .None, fragment.proto.limits.CHANNEL_PAGE)) // the first named counts
+    assert paged("?after=1&before=2") == .Err("choose after or before, not both")
+    for bad in ["?after=-1", "?after=x", "?before=", "?before=-2"] {
+        assert paged(bad) == .Err("a channel cursor must be a nonnegative integer")
+    }
+    // Rust's is a `usize`: 32 bits in the Wasm
+    assert paged("?limit=4294967295") == .Ok((0, .None, 4_294_967_295))
+    for bad in ["?limit=-1", "?limit=", "?limit=x", "?limit=4294967296", "?limit=5000000000"] {
+        assert paged(bad) == .Err("limit must be an integer")
+    }
+}
+
+test "channels: a passing failure waits twice as long each time, to an hour" {
+    assert seq.map([1i64, 2, 3, 9, 10, 60], { n => retry_after_ms(n) }) == [10_000, 20_000, 40_000, 2_560_000, 3_600_000, 3_600_000]
+    // nine doublings from 10 s, then 51 hours of an hour each
+    assert retry_horizon_ms() == 5_110_000 + 51 * 3_600_000
+}
+
+test "channels: a pending run is named by its callers id and its own number" {
+    let p = pending_of(js.parse(r#"{"seq":3,"ledger_id":"npub1a/x/y","op":"say","principal":"npub1a","depth":1,"tries":0,"code":null}"#)?)
+    assert p.key() == "npub1a/x/y#3" && p.id() == "x/y" && p.depth == 1 && p.code.is_none()
+    assert shape.text(tried(p, "no", 2, .Some(20_000))) == r#"{"id":"x/y","op":"say","retryInMs":20000,"tries":2,"why":"no"}"#
+    assert shape.text(tried(p, "no", 60, .None)) == r#"{"id":"x/y","op":"say","retryInMs":null,"tries":60,"why":"no"}"#
+    assert post_key("npub1a", .None, "i") == "post:npub1a/i"
+}
+
+priv fn a_row(author: Option<str>, op: Option<str>, body: str) -> RecordRow {
+    RecordRow { channel: "chat", seq: 4, at: 9, principal: "npub1a", author: author.clone(), asker: .None, kind: "message", body: body.clone(), op: op.clone() }
+}
+
+priv fn stored(move row: RecordRow) -> fragment.proto.ChannelRecord fails { fragment.cell.error.CellError } {
+    records_of([row])?[0].clone()
+}
+
+test "channels: a stored record keeps its bodys own text" {
+    let r = stored(a_row(.Some("person"), .None, r#"{"b": 1, "a":2.50}"#))?
+    assert r.body == r#"{"b": 1, "a":2.50}"# && r.author == .Some(fragment.proto.Author.Person) && r.schedule.is_none()
+    assert stored(a_row(.None, .None, "null"))?.author.is_none()
+    assert ((try stored(a_row(.Some("wat"), .None, "1"))) is .Err(e) && e.message().contains("does not decode"))
+    assert ((try stored(a_row(.None, .None, "{"))) is .Err(e) && e.message().contains("its stored body is not JSON"))
+}
+
+priv fn hex_of(c: str) -> str {
+    std.text.repeat(c, 64)
+}
+
+priv fn agent_of(id: str, owner: str) -> fragment.cell.routed.Signed {
+    fragment.cell.routed.Signed.new(fragment.proto.Identity { id: id.clone(), kind: fragment.proto.IdentityKind.Agent, owner: .Some(owner.clone()), held: .None }, .None)
+}
+
+test "channels: an ask is carried on in its owners own words alone" {
+    let (ana, ben, bot, other) = (fragment.core.npub.display(hex_of("a")), fragment.core.npub.display(hex_of("b")), fragment.core.npub.display(hex_of("c")), fragment.core.npub.display(hex_of("d")))
+    let place = fragment.core.npub.display(hex_of("e"))
+    let key = fragment.core.mandate.MandateKey.derive(std.text.repeat("s", 32))
+    let body = "{\"text\":\"@$bot do\",\"to\":[\"$bot\"]}"
+    let r = fragment.proto.ChannelRecord { principal: ana.clone(), ..stored(a_row(.Some("person"), .None, body))? }
+    let (to_bot, of_ana, of_ben) = (agent_of(bot, ana), agent_of(other, ana), agent_of(other, ben))
+    let first = base.must(first_mandate(r, to_bot, place, 9), "ana asks her agent")
+    assert fragment.core.npub.display(first.asker) == ana && fragment.core.npub.display(first.agent) == bot
+    assert first_mandate(r, to_bot, place, first.until).is_some() && first_mandate(r, to_bot, place, first.until + 1).is_none()
+    assert first_mandate(r, of_ana, place, 9).is_none() // not its to hear
+    // bot's words to another agent of ana's carry her ask; another owner's, or another poster's, do not
+    let text = first.text(key)
+    assert (carried_on([key.clone()], .Some(text.clone()), of_ana, bot, 9) is .Some(m) && fragment.core.npub.display(m.agent) == other && fragment.core.npub.display(m.asker) == ana)
+    assert carried_on([key.clone()], .Some(text.clone()), of_ben, bot, 9).is_none()
+    assert carried_on([key.clone()], .Some(text.clone()), of_ana, other, 9).is_none()
+    assert carried_on([key.clone()], .Some(text.clone()), of_ana, bot, first.until + 1).is_none()
+    assert carried_on([key.clone()], .None, of_ana, bot, 9).is_none()
+    assert carried_on([fragment.core.mandate.MandateKey.derive(std.text.repeat("t", 32))], .Some(text.clone()), of_ana, bot, 9).is_none()
+}

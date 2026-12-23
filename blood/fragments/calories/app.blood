@@ -1,0 +1,115 @@
+/// Calories: each person's own food log. Someone signed in says what they
+/// ate on `ask` ("2 eggs and toast"); `heard` (that channel's trigger)
+/// asks a model for the items, logs each as theirs, and answers them on
+/// `replies`. Every row is its person's: `today` and `forget` read and
+/// change only `call.principal`'s own.
+namespace calories
+
+const DAY_MS: i64 = 24 * 3600 * 1000
+const ENTRIES_MAX: i64 = 200
+const ITEMS_MAX: u64 = 10
+const READ: str = "You keep a food log. Answer with JSON only: {\"items\": [{\"food\": \"2 eggs\", \"calories\": 140}]}, one item per food the message names, a short name and your best estimate of its calories as a whole number. A message that names no food is {\"items\": []}."
+
+@export("app")
+pub fn main() needs { app.Host } {
+    app.serve({ mut ops =>
+        ops.start({ => try start() })
+        ops.mutation("log_food", { it, call => try log_food(it, call) })
+        ops.query("today", { it, call => try today(it, call) })
+        ops.mutation("forget", { it, call => try forget(it, call) })
+        ops.job("heard", { it, job => try heard(it, job) })
+        ops.job("summarize", { it, job => try summarize(it, job) })
+    })
+}
+
+fn start() needs { app.Host } fails { base.Oops } {
+    let _ = app.sql("CREATE TABLE IF NOT EXISTS food (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, who TEXT NOT NULL, food TEXT NOT NULL, calories INTEGER NOT NULL, at INTEGER NOT NULL)", [])?
+}
+
+@derive(app.Shape) struct Nothing {}
+@derive(app.Shape) struct Food { who: str, food: str, calories: i64 }
+@derive(app.Shape) struct Logged { id: i64, food: str, calories: i64 }
+@derive(app.Shape) struct Id { id: i64 }
+@derive(app.Shape) struct Since { since: Option<i64> }
+@derive(app.Shape) struct Entry { id: i64, food: str, calories: i64, at: i64 }
+@derive(app.Shape) struct Day { entries: Vec<Entry>, total: i64 }
+
+/// an editor's (`heard` runs as one): an entry of `who`'s
+fn log_food(it: Food, _: app.Call) -> Logged needs { app.Host } fails { base.Oops } {
+    let made = app.sql("INSERT INTO food (who, food, calories, at) VALUES (?, ?, ?, ?) RETURNING id", [app.of(it.who), app.of(it.food), app.of(it.calories), app.of(app.now())])?.one<Id>()?
+    Logged { id: made.id, food: it.food.clone(), calories: it.calories }
+}
+
+/// the caller's entries since `since` (the page sends its own midnight;
+/// a job, which has no clock of the person's, the last day)
+fn today(it: Since, call: app.Call) -> Day needs { app.Host } fails { base.Oops } {
+    let since = it.since ?? app.now() - DAY_MS
+    let entries = app.sql("SELECT id, food, calories, at FROM food WHERE who = ? AND at >= ? ORDER BY id LIMIT ?", [app.of(call.principal), app.of(since), app.of(ENTRIES_MAX)])?.all<Entry>()?
+    let total = 0i64
+    for e in entries { total += e.calories }
+    Day { entries, total }
+}
+
+fn forget(it: Id, call: app.Call) -> Id needs { app.Host } fails { base.Oops } {
+    let gone = app.sql("DELETE FROM food WHERE id = ? AND who = ? RETURNING id", [app.of(it.id), app.of(call.principal)])?.len()?
+    if gone == 0 { fail base.oops("no entry ${it.id} of yours") }
+    Id { id: it.id }
+}
+
+@derive(app.Shape) struct Said { role: str, content: str }
+@derive(app.Shape) struct Ask { @app.Shape(omit_empty) messages: Option<Vec<Said>>, @app.Shape(omit_empty) prompt: Option<str>, max_tokens: i64 }
+@derive(app.Shape) struct Heard { text: str }
+@derive(app.Shape) struct Item { food: str, calories: i64 }
+@derive(app.Shape) struct Items { logged: Vec<Item> }
+@derive(app.Shape) struct Reply { @app.Shape(rename: "for") who: std.json.Value, text: str }
+@derive(app.Shape) struct Theirs { who: std.json.Value, food: str, calories: i64 }
+
+/// a message on `ask`: its items, logged for whoever posted it, and an answer for them
+fn heard(input: std.json.Value, job: app.Job) -> Items needs { app.Host } fails { base.Oops } {
+    let record = js.at(input, "record")
+    let who = js.at(record, "principal")
+    let said = app.cut(js.at(js.at(record, "body"), "text").as_str() ?? "", 500)
+    let ask = Ask { messages: .Some([Said { role: "system", content: READ }, Said { role: "user", content: said }]), prompt: .None, max_tokens: 1000 }
+    let logged = items(job.ai<Ask, Heard>("text", ask)?.text)
+    for item in logged {
+        job.tell("log_food", Theirs { who: who.clone(), food: item.food.clone(), calories: item.calories })?
+    }
+    let answer = if logged.is_empty() { "I couldn't tell what you ate. Try \"2 eggs and toast\"." } else { "Logged ${eaten(logged)}." }
+    let _ = job.publish("replies", Reply { who: who.clone(), text: answer })?
+    Items { logged }
+}
+
+fn eaten(items: [Item]) -> str {
+    app.joined(seq.map(items, { i => "${i.food} (${i.calories} kcal)" }), ", ")
+}
+
+/// The items a model's answer names, at most ITEMS_MAX: none when it is not
+/// the JSON asked for.
+fn items(text: str) -> Vec<Item> {
+    let from = app.find(text, "{") ?? return []
+    let to = std.text.rfind(text, "}") catch { _ => return [] }
+    if to < from { return [] }
+    let said = js.at(std.json.Value.parse(text[from..=to]) catch { _ => return [] }, "items")
+    let all = js.items(said)
+    // one that is null is no list of items at all
+    if all.any({ i => i.is_null() }) { return [] }
+    seq.first_of(seq.filter_map(all, { i => item(i) }), ITEMS_MAX)
+}
+
+fn item(i: std.json.Value) -> Option<Item> {
+    let food = app.trim(js.at(i, "food").as_str() ?? return .None)
+    let calories = js.at(i, "calories").as_f64() ?? return .None
+    if food.is_empty() || !calories.is_finite() { return .None }
+    .Some(Item { food: app.cut(food, 200), calories: app.round(calories.max(0.0).min(10_000.0)) })
+}
+
+/// the caller's day in one sentence, answered on `replies` too
+fn summarize(_: Nothing, job: app.Job) -> Heard needs { app.Host } fails { base.Oops } {
+    let day = job.call<Nothing, Day>("today", Nothing {})?
+    let had = eaten(day.entries.map({ e => Item { food: e.food.clone(), calories: e.calories } }))
+    let prompt = "In one short sentence, sum up a day of eating: ${if had.is_empty() { "nothing yet" } else { had }}; ${day.total} kcal in all."
+    let answer = job.ai<Ask, Heard>("text", Ask { messages: .None, prompt: .Some(prompt), max_tokens: 1000 })?
+    let _ = job.publish("replies", Reply { who: js.text(job.principal), text: answer.text.clone() })?
+    answer
+}

@@ -1,0 +1,8 @@
+namespace fragment.finite_agent.prompt
+
+test "its own words come first and memory after" {
+    assert build_system_prompt("You are Juniper.\n", "") == "You are Juniper."
+    let p = build_system_prompt("You are Juniper.", "<chat>\n1| a\n</chat>")
+    assert p.starts_with("You are Juniper.\n\n") // {p}
+    assert p.ends_with("<chat>\n1| a\n</chat>") // {p}
+}

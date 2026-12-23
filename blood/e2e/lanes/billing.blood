@@ -1,0 +1,2604 @@
+/// Seats bought through Stripe (docs/billing.md; docs/api.md, Billing), on
+/// the Stripe fake: a person's Checkout for their own seat, which makes
+/// nothing until it is paid, then an org of their own; the seat theirs
+/// once Stripe says it is paid, by its webhook or by the Checkout's return
+/// when no webhook comes; the subscription's lapse and a second purchase,
+/// on the org's own customer; the portal. Every subscription the platform
+/// writes is fetched from Stripe again, so a forged, stale, foreign,
+/// repeated or out-of-order event changes nothing it should not. An org's
+/// seats and admins are offers, no one's until they accept them; who pays
+/// is no other admin's to remove. Valid, invalid, replay, and a webhook
+/// lost. Then the security audit's H1, each of its steps refused
+/// (`consent`), and its M4: a wipe cancels what the wiped would pay, its
+/// customer kept, across a restart mid-step (`wiped`).
+namespace fragment.e2e.lanes.billing
+
+/// How long a seat's push may take to reach a ledger (the registry's alarm).
+pub const PUSHED: u64 = os.secs(20)
+
+priv fn ledger(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(keys, "GET", "/api/ledger", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+/// The credit settings say is left (`Credit this month`, then `$1,234.50
+/// left`, shell.js `usd`), in micro-dollars.
+priv fn credit_shown(text: str) -> Option<i64> needs { e2e.All } {
+    let line = text[(try text.find("Credit this month")).ok()?..].clone()
+    let after = line[(try line.find("$")).ok()? + 1..].clone()
+    let amount = seq.first(after.split(" left"))?
+    if !amount.contains(".") { return .None }
+    nums.read_i64(base.keep_chars(amount, { c => c >= '0' && c <= '9' })).map({ move cents => cents * 10_000 })
+}
+
+/// Checkout's return to settings (`/settings?pack=<session>`) in a page of
+/// its own, its POST held before it is sent; settings opened again once
+/// the query is gone, and left until nothing but that POST is under way;
+/// then the POST let go, and the page left until all is done. Whether each
+/// step came, and what settings show then.
+priv fn held_return(mut b: fragment.e2e.browser.Browser, api: fragment.e2e.api.Api, session: str, wait: u64) -> (bool, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let script = "if (window === window.top) ${fragment.e2e.lanes.shell.hold("POST", "^/api/billing/sessions/", fragment.e2e.lanes.shell.Hold.Request)}"
+    let page = b.open_with_script("${api.base}/settings?pack=$session", script)?
+    let held = b.until(page, "location.search === '' && typeof window.__held?.release === 'function'", wait)
+    b.eval(page, "(document.getElementById('settings').click(), true)")?
+    let waiting = b.until(page, "window.__held.inflight === 1 && performance.now() - window.__held.quiet > 500", wait)
+    b.eval(page, "(window.__held.release(), true)")?
+    let settled = b.until(page, fragment.e2e.lanes.shell.HELD_SETTLED, wait)
+    let seen = b.eval(page, "({ text: document.getElementById('settings-page')?.innerText ?? '', at: location.pathname + location.search })")?
+    b.close(page)?
+    (held && waiting && settled, seen)
+}
+
+/// What settings say of a pack's return that was not applied (billing.js
+/// `NOT_HERE`).
+priv const NOT_HERE: str = "Your purchase isn't here yet. If you were charged, the credit arrives within a few minutes: open Settings again to see it."
+
+/// A page's script, before the shell runs: its read of the computers
+/// names a help link (`support`, as a deployment's `support_url` does),
+/// and what it warns of in the console is kept (`window.__warned`).
+priv const HELP_AND_CONSOLE: str = "if (window === window.top) { const real = window.fetch; window.fetch = async (url, o) => { const r = await real(url, o); if (String(url) !== '/api/computers' || o?.method !== 'GET' || !r.ok) return r; const body = await r.json(); return new Response(JSON.stringify({ ...body, support: 'mailto:help@e2e.test' }), { status: r.status, headers: { 'content-type': 'application/json' } }); }; const warn = console.warn; window.__warned = []; console.warn = (...a) => { window.__warned.push(a.map(String).join(' ')); warn(...a); }; }"
+
+pub fn seat(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(keys, "GET", "/api/seat", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+/// The org's live subscription's id (not one that ended), from what the
+/// platform asked Stripe for.
+pub fn subscription_of(s: fragment.e2e.Suite, org: str) -> Option<str> needs { e2e.All } fails { base.Oops } {
+    seq.find_map(seq.reversed(s.stripe()?.requests()), { r =>
+        let id = (try r.path.strip_prefix("/v1/subscriptions/")).ok()?
+        let sub = s.stripe()?.subscription(id)?
+        (if (sub.metadata.get("fragment_org") == .Some(org.clone()) && sub.status != "canceled") { .Some("$id") } else { .None })
+    })
+}
+
+/// Rust's `{:?}` of a form Stripe was asked with.
+pub fn form_said(form: sorted.Map<str, str>) -> str {
+    "{${std.text.join(form.pairs().map({ pair => "${e2e.debug(pair.0)}: ${e2e.debug(pair.1)}" }), ", ")}}"
+}
+
+priv fn billing_f(asked: fragment.fakes.stripe.Asked, k: str) -> str {
+    (asked.form.get(k) ?? "")
+}
+
+priv fn billing_quantities(sub2: str, s: fragment.e2e.Suite) -> Vec<(str, u64)> needs { e2e.All } fails { base.Oops } {
+    (s.stripe()?.subscription(sub2).map({ move x => x.items.map({ pair => let (_, k, q) = pair; (k.clone(), q) }) }) ?? [])
+}
+
+priv fn billing_seat_q(q: u64) -> Vec<(str, u64)> {
+    [("fragment_seat_always_on_month", q)]
+}
+
+// ---- credit packs: $25, kept until spent, once by their Checkout
+priv fn billing_purchased(api: fragment.e2e.api.Api, k: fragment.nip98.Keys) -> i64 needs { e2e.All } {
+    (js.at(ledger(api, k), "purchasedMicros").as_i64() ?? -1)
+}
+
+priv fn billing_f_2(asked: fragment.fakes.stripe.Asked, k: str) -> str {
+    (asked.form.get(k) ?? "")
+}
+
+pub fn billing(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("billing", [fragment.e2e.needs.Need.Fakes]) {
+        return
+    }
+    let op_session = api.sign_in("operator@e2e.test")?
+    // the ledger section approves the operator's key when it runs first
+    let _ = (try api.approve(op_session, s.operator))
+
+    // ---- a person buys a $200 seat: nothing is made until they pay
+    let ann = api.person()?
+    let ann_id = api.identity(ann)?
+    let ann_email = fragment.e2e.api.Api.email_of(ann)
+    let customers = s.stripe()?.customers().len()
+    let r = api.signed(ann, "POST", "/api/billing/checkout", .Some(js.obj([("kind", js.text("seat_always_on"))])))?
+    let session = "${(js.at(r.body, "session").as_str() ?? "")}"
+    s.ok(
+        "a person's Checkout for a $200 seat: Stripe's page, to pay on",
+        r.status == 200 && session.starts_with("cs_") && (js.at(r.body, "url").as_str() is .Some(u) && u.starts_with(s.stripe()?.url)),
+        r,
+    )
+    let asked = seq.reversed(s.stripe()?.requests()).find({ a => a.path == "/v1/checkout/sessions" }) ?? fail base.oops("a Checkout was asked for")
+    let org = billing_f(asked, "metadata[fragment_org]")
+    s.ok(
+        "it takes a card always, its tax, promotion codes, one seat at its lookup key's price, names this deployment, the org it will make and its buyer, bills a customer Stripe makes for the buyer's email (none named), and returns to the welcome, paid or canceled",
+        billing_f(asked, "mode") == "subscription"
+            && billing_f(asked, "payment_method_collection") == "always"
+            && billing_f(asked, "automatic_tax[enabled]") == "true"
+            && billing_f(asked, "allow_promotion_codes") == "true"
+            && billing_f(asked, "customer_email") == ann_email
+            && !asked.form.contains("customer")
+            && !asked.form.keys().any({ k => k.starts_with("customer_update") })
+            && billing_f(asked, "line_items[0][quantity]") == "1"
+            && billing_f(asked, "metadata[fragment_deployment]") == api.base
+            && billing_f(asked, "subscription_data[metadata][fragment_deployment]") == api.base
+            && billing_f(asked, "subscription_data[metadata][fragment_org]") == org
+            && billing_f(asked, "metadata[fragment_person]") == ann_id
+            && billing_f(asked, "metadata[fragment_kind]") == "seat_always_on"
+            && billing_f(asked, "success_url").ends_with("/welcome?checkout={CHECKOUT_SESSION_ID}")
+            && billing_f(asked, "cancel_url").ends_with("/welcome?checkout=canceled")
+            && fragment.core.org.valid_org_id(org),
+        form_said(asked.form),
+    )
+    let before = seat(api, ann)
+    let none = api.signed(s.operator, "GET", "/api/admin/orgs/$org", .None)?
+    s.ok(
+        "before they pay, nothing is made: they hold no seat and are in no org, the org their Checkout names is none (404), and Stripe made no customer",
+        js.at(before, "seat").is_null() && js.at(before, "org").is_null() && js.at(before, "admin") == js.yes(false) && none.status == 404 && s.stripe()?.customers().len() == customers,
+        js.obj([
+            ("seat", js.of(before)),
+            ("org", js.of(none.status)),
+            ("customers", js.list([js.of(customers), js.of(s.stripe()?.customers().len())])),
+        ]),
+    )
+    s.stripe()?.complete(session) catch { e => fail base.oops("$e") }
+    let pushed = s.eventually(PUSHED, { =>
+        let v = ledger(api, ann)
+        js.at(v, "plan") == js.text("seat_always_on") && js.at(v, "seat") == js.text("active")
+    })
+    let mine = seat(api, ann)
+    let view = api.signed(ann, "GET", "/api/org", .None)?
+    s.ok(
+        "paid, Stripe's webhook makes the org their Checkout named: they admin it and hold its seat, paid not comped, they pay for it, and its plan reaches their ledger",
+        pushed
+            && js.at(js.at(mine, "seat"), "kind") == js.text("seat_always_on")
+            && js.at(js.at(mine, "seat"), "comped") == js.yes(false)
+            && js.at(js.at(mine, "seat"), "good") == js.yes(true)
+            && js.at(mine, "admin") == js.yes(true)
+            && js.at(js.at(mine, "org"), "id") == js.of(org)
+            && js.at(view.body, "payer") == js.of(ann_id)
+            && js.array(js.at(view.body, "members")).map({ move x => x.len() }) == .Some(1),
+        js.list([js.of(mine), js.of(ledger(api, ann)), js.of(view.body)]),
+    )
+    let delivered = s.stripe()?.delivered()
+    s.ok("each event was answered 200", !delivered.is_empty() && delivered.all({ pair => let (_, _, status) = pair; status == 200 }), "${e2e.debug(delivered)}")
+    let back = api.signed(ann, "POST", "/api/billing/sessions/$session", .Some(js.obj([])))?
+    s.ok("the Checkout's return again changes nothing, and answers their seat", back.status == 200 && js.at(back.body, "seat") == js.at(mine, "seat"), back)
+    let again = api.signed(ann, "POST", "/api/billing/checkout", .Some(js.obj([])))?
+    s.ok("someone who holds a seat buys none (409)", again.status == 409, again)
+    let sub = subscription_of(s, org)? ?? fail base.oops("the org's subscription was fetched")
+
+    // ---- webhooks that are not Stripe's, or not this deployment's
+    let object = s.stripe()?.subscription_json(sub) ?? fail base.oops("the subscription")
+    let (body, sig) = s.stripe()?.signed_event("customer.subscription.updated", object.clone(), .None)
+    let forged = s.stripe()?.deliver_raw(body, .Some(sig.replace("v1=", "v1=00"))) catch { e => fail base.oops("$e") }
+    let unsigned = s.stripe()?.deliver_raw(body, .None) catch { e => fail base.oops("$e") }
+    let (stale_body, stale_sig) = s.stripe()?.signed_event("customer.subscription.updated", object.clone(), .Some(fragment.e2e.api.now_s() - 600))
+    let stale = s.stripe()?.deliver_raw(stale_body, .Some(stale_sig)) catch { e => fail base.oops("$e") }
+    s.ok("an event with a forged signature, none, or one ten minutes old is refused (401)", [forged, unsigned, stale] == [401u16, 401, 401], js.list([js.of(forged), js.of(unsigned), js.of(stale)]))
+    let finite = object.clone()
+    js.put(mut finite, "metadata", js.obj([("finite_customer_org_id", js.text("x"))]))
+    let other = object.clone()
+    js.set(mut other, ["metadata", "fragment_deployment"], js.text("https://another.example"))
+    let foreign: Vec<u16> = []
+    for o in [finite, other] {
+        let (b, sig) = s.stripe()?.signed_event("customer.subscription.deleted", o.clone(), .None)
+        foreign.push(s.stripe()?.deliver_raw(b, .Some(sig)) ?? 0)
+    }
+    let replayed = s.stripe()?.deliver_raw(body, .Some(sig)) catch { e => fail base.oops("$e") }
+    s.ok(
+        "finite-mono's event and another deployment's are answered and dropped; a real one again is no change",
+        foreign == [200u16, 200] && replayed == 200 && js.at(js.at(seat(api, ann), "seat"), "good") == js.yes(true),
+        js.list([js.of(foreign), js.of(replayed)]),
+    )
+
+    // ---- a lapse: past due is still good; canceled stops agents
+    s.stripe()?.set_status(sub, "past_due") catch { e => fail base.oops("$e") }
+    e2e.sleep(os.secs(2))
+    s.ok("past due is good standing: Stripe's retries are the grace", js.at(js.at(seat(api, ann), "seat"), "good") == js.yes(true) && js.at(ledger(api, ann), "seat") == js.text("active"), ledger(api, ann))
+    // out of order: the events of active, then canceled, arrive reversed
+    s.stripe()?.hold_events(true)
+    s.stripe()?.set_status(sub, "active") catch { e => fail base.oops("$e") }
+    s.stripe()?.set_status(sub, "canceled") catch { e => fail base.oops("$e") }
+    s.stripe()?.release_events(true)
+    let lapsed = s.eventually(PUSHED, { =>
+        let v = ledger(api, ann)
+        js.at(v, "seat") == js.text("canceled") && js.at(v, "standing") == js.obj([("standing", js.text("agents_stopped")), ("why", js.text("seat_canceled"))])
+    })
+    s.ok(
+        "canceled, whatever order its events came in, their seat lapses: agents stop, the plan is kept",
+        lapsed && js.at(js.at(seat(api, ann), "seat"), "good") == js.yes(false) && js.at(ledger(api, ann), "plan") == js.text("seat_always_on"),
+        js.list([js.of(seat(api, ann)), js.of(ledger(api, ann))]),
+    )
+
+    // ---- buying again: a new subscription replaces the one that ended,
+    // on the org's own customer, for its paid seats
+    let hundred = api.signed(ann, "POST", "/api/billing/checkout", .Some(js.obj([("kind", js.text("seat"))])))?
+    let r = api.signed(ann, "POST", "/api/billing/checkout", .Some(js.obj([])))?
+    let session2 = "${(js.at(r.body, "session").as_str() ?? "")}"
+    let asked = seq.reversed(s.stripe()?.requests()).find({ a => a.path == "/v1/checkout/sessions" }) ?? fail base.oops("a second Checkout was asked for")
+    let own = s.stripe()?.subscription(sub).map({ move x => x.customer }) ?? fail base.oops("the ended subscription's customer")
+    let reused = asked.form.get_view("customer") == .Some(own) && !asked.form.contains("customer_email") && asked.form.get("line_items[0][quantity]") == .Some("1")
+    s.stripe()?.complete(session2) catch { e => fail base.oops("$e") }
+    let restored = s.eventually(PUSHED, { =>
+        let v = ledger(api, ann)
+        js.at(v, "seat") == js.text("active") && js.at(v, "plan") == js.text("seat_always_on")
+    })
+    s.ok(
+        "their org's admin buys again, naming no kind (the seat sold; a $100 one is refused, 400), on its own customer (none made) for its one paid seat: the new subscription replaces the ended one, and the seat is good",
+        hundred.status == 400
+            && hundred.message().contains("not sold")
+            && r.status == 200
+            && reused
+            && restored
+            && js.at(js.at(seat(api, ann), "seat"), "kind") == js.text("seat_always_on")
+            && js.at(js.at(seat(api, ann), "org"), "id") == js.of(org),
+        js.list([js.of(hundred.body), js.of(seat(api, ann)), js.of(ledger(api, ann)), js.of(form_said(asked.form))]),
+    )
+    let old = s.stripe()?.subscription_json(sub) ?? fail base.oops("the old subscription")
+    let (b, sig) = s.stripe()?.signed_event("customer.subscription.updated", old, .None)
+    let late = s.stripe()?.deliver_raw(b, .Some(sig)) catch { e => fail base.oops("$e") }
+    e2e.sleep(os.secs(2))
+    s.ok("the ended subscription's late event changes nothing", late == 200 && js.at(js.at(seat(api, ann), "seat"), "good") == js.yes(true), seat(api, ann))
+
+    // ---- a webhook lost: the Checkout's return carries it
+    let bo = api.person()?
+    let r = api.signed(bo, "POST", "/api/billing/checkout", .Some(js.obj([])))?
+    let session3 = "${(js.at(r.body, "session").as_str() ?? "")}"
+    s.stripe()?.hold_events(true)
+    s.stripe()?.complete(session3) catch { e => fail base.oops("$e") }
+    let none_yet = js.at(seat(api, bo), "seat").is_null()
+    let back = api.signed(bo, "POST", "/api/billing/sessions/$session3", .Some(js.obj([])))?
+    s.ok("with no webhook, the Checkout's return gives them their seat at once", none_yet && back.status == 200 && js.at(js.at(back.body, "seat"), "kind") == js.text("seat_always_on"), back)
+    s.stripe()?.release_events(false)
+    e2e.sleep(os.secs(1))
+    s.ok("its events arriving late change nothing", js.at(seat(api, bo), "seat") == js.at(back.body, "seat"), seat(api, bo))
+    let theirs = api.signed(ann, "POST", "/api/billing/sessions/$session3", .Some(js.obj([])))?
+    let none = api.signed(bo, "POST", "/api/billing/sessions/cs_nonesuch", .Some(js.obj([])))?
+    s.ok("another person's Checkout is none of theirs (404), nor one Stripe never made", theirs.status == 404 && none.status == 404, js.list([js.of(theirs.status), js.of(none.status)]))
+
+    // ---- the portal: card and invoices, the org's admins only
+    let r = api.signed(ann, "POST", "/api/billing/portal", .Some(js.obj([])))?
+    let asked = seq.reversed(s.stripe()?.requests()).find({ a => a.path == "/v1/billing_portal/sessions" }) ?? fail base.oops("a portal session was asked for")
+    s.ok(
+        "an org's admin opens Stripe's portal, on this deployment's own configuration",
+        r.status == 200 && (js.at(r.body, "url").as_str() is .Some(u) && u.contains("/portal/")) && asked.form.get("configuration") == .Some(fragment.e2e.STRIPE_PORTAL),
+        r,
+    )
+    let stranger = api.person()?
+    let r = api.signed(stranger, "POST", "/api/billing/portal", .Some(js.obj([])))?
+    s.ok("someone in no org opens none (403)", r.status == 403, r)
+
+    // ---- an org's admin gives seats: each billed from its invite
+    let sub2 = subscription_of(s, org)? ?? fail base.oops("the org's new subscription")
+    let cy_email = "billing-cy-${e2e.key().pubkey_hex()[..10]}@e2e.test"
+    let hundred = api.signed(ann, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(cy_email)), ("kind", js.text("seat"))])))?
+    let r = api.signed(ann, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(cy_email))])))?
+    let cy_seat = "${(js.at(js.at(r.body, "seat"), "id").as_str() ?? "")}"
+    let replay = api.signed(ann, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(cy_email)), ("kind", js.text("seat_always_on"))])))?
+    s.ok(
+        "an org's admin offers a seat to an email, the always-on one sold (a $100 seat is refused, 400): an offer, no one's, mailed; again it is the same offer",
+        hundred.status == 400
+            && hundred.message().contains("not sold")
+            && r.status == 200
+            && js.at(r.body, "created") == js.yes(true)
+            && js.at(js.at(r.body, "seat"), "person").is_null()
+            && js.at(js.at(r.body, "seat"), "seat") == js.text("seat_always_on")
+            && js.at(js.at(r.body, "seat"), "comped") == js.yes(false)
+            && js.at(replay.body, "created") == js.yes(false)
+            && js.at(js.at(replay.body, "seat"), "id") == js.of(cy_seat),
+        js.list([js.of(hundred.body), js.of(r.body), js.of(replay.body)]),
+    )
+    if !s.hosted() {
+        let sent = s.mail()?.sent_to(cy_email)
+        s.ok(
+            "the email is mailed who offers it, and where to accept or decline it: nothing is theirs until they accept",
+            js.at(r.body, "mailed") == js.yes(true) && sent.len() == 1 && sent[0].text.contains("offers you") && sent[0].text.contains(ann_email) && sent[0].text.contains("accept or decline"),
+            js.list(sent.map({ m => js.obj([("to", js.of(m.to)), ("from", js.of(m.from)), ("subject", js.of(m.subject)), ("text", js.of(m.text))]) })),
+        )
+    }
+    let billed = s.eventually(PUSHED, { => billing_quantities(sub2, s)? == billing_seat_q(2) })
+    s.ok("Stripe bills it from the offer: the subscription's quantity follows the seats", billed, "${e2e.debug(billing_quantities(sub2, s)?)}")
+    let cy = e2e.key()
+    let cy_session = api.sign_in(cy_email)?
+    api.approve(cy_session, cy)?
+    let waiting = seat(api, cy)
+    let offer = js.nth(js.at(waiting, "offered"), 0)
+    s.ok(
+        "signing in with the email attaches nothing: no seat, no org; they see the offer, its org's name, the seat, and who made it",
+        js.at(waiting, "seat").is_null()
+            && js.at(waiting, "org").is_null()
+            && js.array(js.at(waiting, "offered")).map({ move x => x.len() }) == .Some(1)
+            && js.at(offer, "id") == js.of(cy_seat)
+            && js.at(js.at(offer, "org"), "id") == js.of(org)
+            && js.at(offer, "kind") == js.text("seat_always_on")
+            && js.at(offer, "admin") == js.yes(false)
+            && js.at(offer, "from") == js.of(ann_email)
+            && js.at(ledger(api, cy), "plan") != js.text("seat_always_on"),
+        waiting,
+    )
+    let accepted = api.signed(cy, "POST", "/api/seat/offers/$cy_seat/accept", .Some(js.obj([])))?
+    let held = s.eventually(PUSHED, { => js.at(ledger(api, cy), "seat") == js.text("active") && js.at(ledger(api, cy), "plan") == js.text("seat_always_on") })
+    s.ok(
+        "they accept it: the seat is theirs, paid, in its org, and their ledger follows",
+        accepted.status == 200 && js.at(js.at(accepted.body, "seat"), "id") == js.of(cy_seat) && js.at(js.at(accepted.body, "seat"), "admin") == js.yes(false) && js.at(accepted.body, "offered") == js.list([]) && held,
+        js.list([js.of(accepted.body), js.of(ledger(api, cy))]),
+    )
+    let again = api.signed(cy, "POST", "/api/seat/offers/$cy_seat/accept", .Some(js.obj([])))?
+    let declined = api.signed(cy, "POST", "/api/seat/offers/$cy_seat/decline", .Some(js.obj([])))?
+    let stranger_takes = api.signed(api.person()?, "POST", "/api/seat/offers/$cy_seat/accept", .Some(js.obj([])))?
+    s.ok(
+        "accepting it again answers the same seat (a replay); declining it now, or anyone else accepting it, finds no offer (404)",
+        again.status == 200 && js.at(again.body, "seat") == js.at(accepted.body, "seat") && declined.status == 404 && stranger_takes.status == 404 && js.at(js.at(seat(api, cy), "seat"), "id") == js.of(cy_seat),
+        js.list([js.of(again.status), js.of(declined.status), js.of(stranger_takes.status)]),
+    )
+    let r = api.signed(ann, "PATCH", "/api/org/seats/$cy_seat", .Some(js.obj([("kind", js.text("seat"))])))?
+    s.ok("a paid seat's kind changes nowhere: one seat is sold, so there is no route (404)", r.status == 404 && js.at(js.at(seat(api, cy), "seat"), "kind") == js.text("seat_always_on"), r)
+    let prorated = s.stripe()?.requests().filter({ a => a.path == "/v1/subscriptions/$sub2" && a.method == "POST" }).all({ a => a.form.get("proration_behavior") == .Some("create_prorations") })
+    s.ok("every change is prorated onto the next invoice", prorated, "")
+
+    // the seats are the truth: Stripe's count changed behind them is pushed back
+    s.stripe()?.set_quantity(sub2, "fragment_seat_always_on_month", 7) catch { e => fail base.oops("$e") }
+    s.stripe()?.set_status(sub2, "active") catch { e => fail base.oops("$e") }
+    let repaired = s.eventually(PUSHED, { => billing_quantities(sub2, s)? == billing_seat_q(2) })
+    s.ok("a quantity changed in Stripe's dashboard is pushed back to the seats' count", repaired, "${e2e.debug(billing_quantities(sub2, s)?)}")
+
+    let not_admin = api.signed(cy, "POST", "/api/org/seats", .Some(js.obj([("email", js.text("x@e2e.test"))])))?
+    let not_admin_view = api.signed(cy, "GET", "/api/org", .None)?
+    s.ok("a seat's holder who is no admin changes nothing, nor sees the org (403)", not_admin.status == 403 && not_admin_view.status == 403, js.list([js.of(not_admin.status), js.of(not_admin_view.status)]))
+    let r = api.signed(ann, "DELETE", "/api/org/seats/$cy_seat", .None)?
+    let removed = s.eventually(PUSHED, { => billing_quantities(sub2, s)? == billing_seat_q(1) })
+    let canceled = s.eventually(PUSHED, { => js.at(ledger(api, cy), "seat") == js.text("canceled") })
+    s.ok("its admin removes it: the quantity goes down, and its holder's seat is canceled", r.status == 200 && removed && canceled, "${e2e.debug(billing_quantities(sub2, s)?)} ${e2e.said(ledger(api, cy))}")
+    let own = "${(js.at(js.at(seat(api, ann), "seat"), "id").as_str() ?? "")}"
+    let last = api.signed(ann, "DELETE", "/api/org/seats/$own", .None)?
+    s.ok("the org's last paid seat is not removed here: its subscription is canceled in the portal (400)", last.status == 400 && last.message().contains("cancel"), last)
+
+    // ---- admins: offered too, one at least, and who pays steps down only themselves
+    let dee = api.person()?
+    let r = api.signed(ann, "POST", "/api/org/admins", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(dee)))])))?
+    let dee_row = "${(js.at(js.at(r.body, "admin"), "id").as_str() ?? "")}"
+    let offered = seat(api, dee)
+    let unseen = api.signed(dee, "GET", "/api/org", .None)?
+    s.ok(
+        "an admin offers someone in no org an admin's place: an offer only; they are in no org, see it offered (an admin's place, no seat), and nothing of the org (403)",
+        r.status == 200
+            && js.at(r.body, "created") == js.yes(true)
+            && js.at(js.at(r.body, "admin"), "person").is_null()
+            && js.at(offered, "org").is_null()
+            && js.at(offered, "admin") == js.yes(false)
+            && js.at(js.nth(js.at(offered, "offered"), 0), "id") == js.of(dee_row)
+            && js.at(js.nth(js.at(offered, "offered"), 0), "admin") == js.yes(true)
+            && js.at(js.nth(js.at(offered, "offered"), 0), "kind").is_null()
+            && unseen.status == 403,
+        js.list([js.of(r.body), js.of(offered), js.of(unseen.status)]),
+    )
+    let accepted = api.signed(dee, "POST", "/api/seat/offers/$dee_row/accept", .Some(js.obj([])))?
+    let sees = api.signed(dee, "GET", "/api/org", .None)?
+    s.ok("they accept it: an admin, who sees the org and holds no seat", accepted.status == 200 && js.at(accepted.body, "admin") == js.yes(true) && sees.status == 200 && js.at(seat(api, dee), "seat").is_null(), sees)
+    let ann_row = "${(js.items(js.at(sees.body, "members")).find({ m => js.at(m, "person") == js.of(ann_id) }).and_then({ move m => js.at(m, "id").as_str() }) ?? "")}"
+    let removed = api.signed(dee, "DELETE", "/api/org/admins/$ann_row", .None)?
+    let portal = api.signed(dee, "POST", "/api/billing/portal", .Some(js.obj([])))?
+    s.ok(
+        "who pays for the org is no other admin's to remove (403), and only they open its billing: another admin's portal is 403",
+        removed.status == 403 && removed.message().contains("pays for this org") && js.at(seat(api, ann), "admin") == js.yes(true) && portal.status == 403 && js.at(seat(api, ann), "pays") == js.yes(true) && js.at(seat(api, dee), "pays") == js.yes(false),
+        js.list([js.of(removed.body), js.of(portal.body)]),
+    )
+    let r = api.signed(ann, "DELETE", "/api/org/admins/$dee_row", .None)?
+    let gone = api.signed(dee, "GET", "/api/org", .None)?
+    s.ok("who pays removes another admin; one with no seat leaves the org with it", r.status == 200 && gone.status == 403 && js.at(seat(api, dee), "org").is_null(), r)
+    let last_admin = api.signed(ann, "DELETE", "/api/org/admins/$ann_row", .None)?
+    s.ok("the last admin, who pays, stays (409: cancel its billing first)", last_admin.status == 409 && last_admin.message().contains("cancel its subscription"), last_admin)
+
+    let before = billing_purchased(api, ann)
+    let r = api.signed(ann, "POST", "/api/billing/packs", .Some(js.obj([])))?
+    let pack1 = "${(js.at(r.body, "session").as_str() ?? "")}"
+    let asked = seq.reversed(s.stripe()?.requests()).find({ a => a.path == "/v1/checkout/sessions" }) ?? fail base.oops("a pack's Checkout")
+    s.ok(
+        "a seat's holder opens a pack's Checkout: a payment at the pack's price, for their own ledger, its answer naming the page to open (a notice's Buy credit opens it)",
+        r.status == 200
+            && billing_f_2(asked, "mode") == "payment"
+            && billing_f_2(asked, "metadata[fragment_person]") == ann_id
+            && billing_f_2(asked, "metadata[fragment_buyer]") == ann_id
+            && billing_f_2(asked, "metadata[fragment_pack]") == "25"
+            && js.at(r.body, "url").is_str()
+            && js.at(r.body, "open") == js.at(r.body, "url"),
+        "${form_said(asked.form)} | ${e2e.said(r.body)}",
+    )
+    s.stripe()?.complete(pack1) catch { e => fail base.oops("$e") }
+    let granted = s.eventually(PUSHED, { => billing_purchased(api, ann) == before + 25_000_000 })
+    let back = api.signed(ann, "POST", "/api/billing/sessions/$pack1", .Some(js.obj([])))?
+    e2e.sleep(os.secs(1))
+    s.ok("paid, $25 of credit is theirs, once (its return again adds nothing)", granted && back.status == 200 && billing_purchased(api, ann) == before + 25_000_000, ledger(api, ann))
+    let fay = api.person()?
+    let r = api.signed(ann, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(fay)))])))?
+    let fay_row = "${(js.at(js.at(r.body, "seat"), "id").as_str() ?? "")}"
+    let waits = api.signed(ann, "POST", "/api/billing/packs", .Some(js.obj([("member", js.of(fay_row))])))?
+    let took = api.signed(fay, "POST", "/api/seat/offers/$fay_row/accept", .Some(js.obj([])))?
+    s.ok(
+        "a seat offered to someone in no org is theirs once they accept it (no credit is bought for it before: 400)",
+        r.status == 200 && js.at(js.at(r.body, "seat"), "person").is_null() && waits.status == 400 && took.status == 200 && js.at(js.at(took.body, "seat"), "id") == js.of(fay_row),
+        js.list([js.of(r.body), js.of(waits.body), js.of(took.body)]),
+    )
+    let fay_before = billing_purchased(api, fay)
+    let r = api.signed(ann, "POST", "/api/billing/packs", .Some(js.obj([("member", js.of(fay_row))])))?
+    let pack2 = "${(js.at(r.body, "session").as_str() ?? "")}"
+    s.stripe()?.complete(pack2) catch { e => fail base.oops("$e") }
+    let theirs = s.eventually(PUSHED, { => billing_purchased(api, fay) == fay_before + 25_000_000 })
+    s.ok("an org's admin buys a pack for a member who holds a seat: the credit is the member's", r.status == 200 && theirs && billing_purchased(api, ann) == before + 25_000_000, ledger(api, fay))
+    // a pack's Checkout is made on the org's customer for its last payer
+    // alone, as a seat's is: a seat's holder buys theirs on their own email
+    // (the org's customer, its address and its receipts are its payer's)
+    let org_customer = (subscription_of(s, org)?.and_then({ move id => s.stripe()?.subscription(id) }).map({ move x => x.customer }) ?? "")
+    let payers = asked.form.get_view("customer")
+    let fay_id = api.identity(fay)?
+    let mine = api.signed(fay, "POST", "/api/billing/packs", .Some(js.obj([])))?
+    let fays = seq.reversed(s.stripe()?.requests()).find({ a => a.path == "/v1/checkout/sessions" }) ?? fail base.oops("a seat's holder's pack Checkout")
+    s.ok(
+        "a pack's Checkout is made on the org's customer for its last payer alone: a seat's holder's own pack is made on their email, for their own ledger",
+        !org_customer.is_empty()
+            && payers == .Some(org_customer)
+            && mine.status == 200
+            && !fays.form.contains("customer")
+            && fays.form.get_view("customer_email") == .Some(fragment.e2e.api.Api.email_of(fay))
+            && fays.form.get_view("metadata[fragment_person]") == .Some(fay_id)
+            && fays.form.get_view("metadata[fragment_buyer]") == .Some(fay_id),
+        js.obj([
+            ("orgCustomer", js.of(org_customer)),
+            ("payers", js.of(payers)),
+            ("theirs", js.of(form_said(fays.form))),
+            ("answer", js.of(mine.body)),
+        ]),
+    )
+    let not_admin = api.signed(fay, "POST", "/api/billing/packs", .Some(js.obj([("member", js.of(fay_row))])))?
+    let seatless = api.signed(api.person()?, "POST", "/api/billing/packs", .Some(js.obj([])))?
+    s.ok("a member who is no admin buys none for others (403); someone with no seat buys none (400)", not_admin.status == 403 && seatless.status == 400, js.list([js.of(not_admin.status), js.of(seatless.status)]))
+
+    // ---- an admin's place for one of its members is an offer too; its
+    // accept merges it into their row, and replays
+    let r = api.signed(ann, "POST", "/api/org/admins", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(fay)))])))?
+    let promo = "${(js.at(js.at(r.body, "admin"), "id").as_str() ?? "")}"
+    let unseen = api.signed(fay, "GET", "/api/org", .None)?
+    let waiting = seat(api, fay)
+    let took = answer(api, fay, promo, "accept")?
+    let again = answer(api, fay, promo, "accept")?
+    s.ok(
+        "an admin's place for one of the org's members is an offer: they are no admin, and see nothing of the org (403), until they accept it; accepted, it joins their own row (their seat kept), and accepting it again answers the same (a replay)",
+        r.status == 200
+            && js.at(js.at(r.body, "admin"), "person").is_null()
+            && promo != fay_row
+            && unseen.status == 403
+            && js.at(waiting, "admin") == js.yes(false)
+            && js.at(js.nth(js.at(waiting, "offered"), 0), "id") == js.of(promo)
+            && took.status == 200
+            && js.at(took.body, "admin") == js.yes(true)
+            && js.at(js.at(took.body, "seat"), "id") == js.of(fay_row)
+            && js.at(took.body, "offered") == js.list([])
+            && again.status == 200
+            && again.body == took.body,
+        js.list([js.of(r.body), js.of(took.body), js.of(again.body)]),
+    )
+
+    // ---- invalid
+    let refused: Vec<(str, fragment.e2e.api.Reply, u16)> = [
+        ("the $100 seat, no longer sold (400)", api.signed(stranger, "POST", "/api/billing/checkout", .Some(js.obj([("kind", js.text("seat"))])))?, 400),
+        ("a kind that is no seat's (400)", api.signed(stranger, "POST", "/api/billing/checkout", .Some(js.obj([("kind", js.text("guest"))])))?, 400),
+        ("a field it does not take (400)", api.signed(stranger, "POST", "/api/billing/checkout", .Some(js.obj([("kind", js.text("seat_always_on")), ("quantity", js.of(3i64))])))?, 400),
+        ("unsigned (401)", api.unsigned("POST", "/api/billing/checkout", .Some(js.obj([])))?, 401),
+        ("an offer that is none (404)", api.signed(stranger, "POST", "/api/seat/offers/mem-0000000000000000/accept", .Some(js.obj([])))?, 404),
+        ("an offer's id that is no id (404)", api.signed(stranger, "POST", "/api/seat/offers/nonesuch/decline", .Some(js.obj([])))?, 404),
+        ("an answer with a body (400)", api.signed(stranger, "POST", "/api/seat/offers/$cy_seat/accept", .Some(js.obj([("seat", js.text("seat_always_on"))])))?, 400),
+        ("an answer unsigned (401)", api.unsigned("POST", "/api/seat/offers/$cy_seat/accept", .Some(js.obj([])))?, 401),
+        ("leaving with no org (400)", api.signed(stranger, "POST", "/api/seat/leave", .Some(js.obj([])))?, 400),
+    ]
+    for (what, r, status) in refused {
+        s.ok("refused: $what", r.status == status, r)
+    }
+    let payer = consent(mut s, api)?
+    payer_goes(mut s, api)?
+    orphan(mut s, api)?
+    org_credit(mut s, api)?
+    by_invoice(mut s, api)?
+    wiped(mut s, api, payer)?
+}
+
+priv fn by_invoice_fresh() -> str needs { e2e.All } {
+    "inv-${e2e.key().pubkey_hex()[..12]}"
+}
+
+priv fn by_invoice_mark(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, org: str, on: bool) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(operator, "PUT", "/api/admin/orgs/$org/invoiced", .Some(js.obj([("id", js.of(by_invoice_fresh())), ("invoiced", js.of(on))])))?
+}
+
+/// An org paid by invoice (FIN-824; docs/billing.md, "An org paid by
+/// invoice") is never Stripe's: its seats' changes ask Stripe nothing, no
+/// card starts paying for it (its seatless admin's Checkout is refused, as
+/// a paying org's is), and an org a card pays for is not marked.
+priv fn by_invoice(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let operator = s.operator.clone()
+    // an org a card pays for: its payer keeps its billing
+    let carded = api.person()?
+    let carded_org = buys(s, api, carded)?
+    let refused = by_invoice_mark(api, operator, carded_org, true)?
+    let view = api.signed(operator, "GET", "/api/admin/orgs/$carded_org", .None)?
+    s.ok(
+        "an org a card pays for (its subscription live) is not marked paid by invoice (409): cancel it first",
+        refused.status == 409 && js.at(view.body, "invoiced").is_null(),
+        js.list([js.of(refused.body), js.of(view.body)]),
+    )
+    // an org paid by invoice: its admin's seats ask Stripe nothing
+    let admin = api.person()?
+    let made = api.signed(operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(admin))), ("kind", js.text("seat_always_on"))])))?
+    let org = "${(js.at(js.at(made.body, "org"), "id").as_str() ?? "")}"
+    let own_seat = "${(js.at(js.at(made.body, "seat"), "id").as_str() ?? "")}"
+    let asked = s.stripe()?.requests().len()
+    let marked = by_invoice_mark(api, operator, org, true)?
+    let member = api.person()?
+    let offered = api.signed(admin, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(member)))])))?
+    let accepted = api.signed(member, "POST", "/api/seat/offers/${(js.at(js.at(offered.body, "seat"), "id").as_str() ?? "")}/accept", .Some(js.obj([])))?
+    let held = s.eventually(PUSHED, { => js.at(ledger(api, member), "seat") == js.text("active") })
+    let removed = api.signed(admin, "DELETE", "/api/org/seats/${(js.at(js.at(offered.body, "seat"), "id").as_str() ?? "")}", .None)?
+    let gone = s.eventually(PUSHED, { => js.at(ledger(api, member), "seat") == js.text("canceled") })
+    // its admin gives up their own seat: seatless, they buy none by card
+    let given_up = api.signed(admin, "DELETE", "/api/org/seats/$own_seat", .None)?
+    let checkout = api.signed(admin, "POST", "/api/billing/checkout", .Some(js.obj([])))?
+    let after = s.stripe()?.requests()
+    s.ok(
+        "its admin's seat offered, accepted and removed, and their own given up, each a comp, ask Stripe nothing; seatless, their Checkout is refused (409 org_pays): no card pays for it",
+        marked.status == 200
+            && offered.status == 200
+            && js.at(js.at(offered.body, "seat"), "comped") == js.yes(true)
+            && accepted.status == 200
+            && held
+            && removed.status == 200
+            && gone
+            && given_up.status == 200
+            && checkout.status == 409
+            && js.at(checkout.body, "reason") == js.text("org_pays")
+            && after.len() == asked,
+        js.obj([
+            ("marked", js.of(marked.body)),
+            ("offered", js.of(offered.body)),
+            ("removed", js.of(removed.body)),
+            ("givenUp", js.of(given_up.body)),
+            ("checkout", js.of(checkout.body)),
+            ("stripe", js.of(seq.map(after[asked..], { a => a.path.clone() }))),
+        ]),
+    )
+    // cleared, it buys again as any org that pays for nothing does
+    let cleared = by_invoice_mark(api, operator, org, false)?
+    let again = api.signed(admin, "POST", "/api/billing/checkout", .Some(js.obj([])))?
+    s.ok("the mark cleared, its seatless admin's Checkout opens again (buying in it)", cleared.status == 200 && again.status == 200 && js.at(again.body, "session").is_str(), js.list([js.of(cleared.body), js.of(again.body)]))
+    // its subscription ended, its payer opens a Checkout to buy again, and
+    // before they pay an operator marks it paid by invoice
+    let sub = subscription_of(s, carded_org)? ?? fail base.oops("the card org's subscription")
+    s.stripe()?.set_status(sub, "canceled") catch { e => fail base.oops("$e") }
+    let lapsed = s.eventually(PUSHED, { => js.at(js.at(seat(api, carded), "seat"), "good") == js.yes(false) })
+    let open = api.signed(carded, "POST", "/api/billing/checkout", .Some(js.obj([])))?
+    let marked = by_invoice_mark(api, operator, carded_org, true)?
+    let comped = s.eventually(PUSHED, { =>
+        let v = seat(api, carded)
+        js.at(js.at(v, "seat"), "comped") == js.yes(true) && js.at(js.at(v, "seat"), "good") == js.yes(true) && js.at(v, "invoiced") == js.yes(true) && js.at(v, "pays") == js.yes(false) && js.at(ledger(api, carded), "seat") == js.text("active")
+    })
+    let portal = api.signed(carded, "POST", "/api/billing/portal", .Some(js.obj([])))?
+    s.ok(
+        "its card lapsed, marked paid by invoice: its paid seat is a comp, good again, its holder's plan active, and no one is its payer: its old payer opens no portal (403 not_payer)",
+        lapsed && open.status == 200 && marked.status == 200 && js.at(marked.body, "payer").is_null() && comped && portal.status == 403 && js.at(portal.body, "reason") == js.text("not_payer"),
+        js.list([js.of(marked.body), js.of(seat(api, carded)), js.of(ledger(api, carded)), js.of(portal.body)]),
+    )
+    // the Checkout opened before the mark is paid, its completion lost and
+    // no return: the subscription's own event finds it, and it seats no
+    // one, its subscription canceled at once (a stray: refunded by hand)
+    let asked = s.stripe()?.requests().len()
+    s.stripe()?.hold_events(true)
+    s.stripe()?.complete((js.at(open.body, "session").as_str() ?? "")) catch { e => fail base.oops("$e") }
+    s.stripe()?.drop_held("checkout.session.completed")
+    s.stripe()?.release_events(false)
+    let stray: Option<str> = .None
+    // its cancel done: the subscription deleted, then its pending items read
+    let canceled = s.eventually(PUSHED, { =>
+        let after = s.stripe()?.requests()[asked..].to_vec()
+        let at = after.find_index({ a => a.method == "DELETE" && a.path.starts_with("/v1/subscriptions/") })
+        stray = at.map({ move i => after[i].path.clone() })
+        (at is .Some(i) && after[i..].any({ a => a.path.starts_with("/v1/invoiceitems") }))
+    })
+    let stray_sub = stray.clone().and_then({ move p => (try p.strip_prefix("/v1/subscriptions/")).ok() }).and_then({ move id => s.stripe()?.subscription(id) })
+    let after = api.signed(operator, "GET", "/api/admin/orgs/$carded_org", .None)?
+    s.ok(
+        "the Checkout its payer opened before the mark, paid with its completion lost, takes no hold of it: its new subscription is canceled at once, and the org is still paid by invoice, its seat a comp",
+        canceled
+            && (stray_sub is .Some(x) && x.status == "canceled" && x.metadata.get("fragment_org") == .Some(carded_org) && x.id != sub)
+            && js.at(after.body, "invoiced").is_object()
+            && js.at(js.at(seat(api, carded), "seat"), "comped") == js.yes(true),
+        js.obj([("stray", js.of(stray)), ("org", js.of(after.body)), ("seat", js.of(seat(api, carded)))]),
+    )
+    // a Checkout whose subscription's event came first (the org paying
+    // again), then that subscription canceled and the org marked, before
+    // its completion is applied: its buyer's return seats no one, and fails
+    // nothing (Codex's scoped check: it was a registry panic)
+    let late = api.person()?
+    let late_org = buys(s, api, late)?
+    let first = subscription_of(s, late_org)? ?? fail base.oops("its subscription")
+    s.stripe()?.set_status(first, "canceled") catch { e => fail base.oops("$e") }
+    let lapsed = s.eventually(PUSHED, { => js.at(js.at(seat(api, late), "seat"), "good") == js.yes(false) })
+    let open = api.signed(late, "POST", "/api/billing/checkout", .Some(js.obj([])))?
+    let session = "${(js.at(open.body, "session").as_str() ?? "")}"
+    s.stripe()?.hold_events(true)
+    s.stripe()?.complete(session) catch { e => fail base.oops("$e") }
+    s.stripe()?.drop_held("checkout.session.completed")
+    s.stripe()?.release_events(false)
+    let paying = s.eventually(PUSHED, { => js.at(js.at(seat(api, late), "seat"), "good") == js.yes(true) })
+    let second = subscription_of(s, late_org)? ?? fail base.oops("its new subscription")
+    s.stripe()?.set_status(second, "canceled") catch { e => fail base.oops("$e") }
+    let lapsed_again = s.eventually(PUSHED, { => js.at(js.at(seat(api, late), "seat"), "good") == js.yes(false) })
+    let marked = by_invoice_mark(api, operator, late_org, true)?
+    let back = api.signed(late, "POST", "/api/billing/sessions/$session", .Some(js.obj([])))?
+    let theirs = seat(api, late)
+    s.ok(
+        "a Checkout's subscription come first, then canceled and its org marked paid by invoice: its buyer's return answers (200), seating no one, their seat a comp, the org still paid by invoice and no one its payer",
+        lapsed && open.status == 200 && paying && second != first && lapsed_again && marked.status == 200 && back.status == 200 && js.at(js.at(theirs, "seat"), "comped") == js.yes(true) && js.at(theirs, "invoiced") == js.yes(true) && js.at(theirs, "pays") == js.yes(false),
+        js.obj([("back", js.of(back.body)), ("seat", js.of(theirs))]),
+    )
+
+}
+
+priv fn org_credit_read(root: str, api: fragment.e2e.api.Api, who: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(who, "GET", "$root/ledger", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+// what its ledger has written (the `writes` lever): its first read
+// makes it, and a read after writes nothing (F14)
+priv fn org_credit_writes(api: fragment.e2e.api.Api, org: str) -> std.json.Value needs { e2e.All } {
+    ((try api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of("org:$org")), ("op", js.text("writes"))])))).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+// each logged once, in the org's governance log and the operators' log
+priv fn org_credit_logs(s: fragment.e2e.Suite, org: str, api: fragment.e2e.api.Api) -> (u64, u64) needs { e2e.All } fails { base.Oops } {
+    let governed = js.array(js.at(api.signed(s.operator, "GET", "/api/admin/orgs/$org/content", .None)?.body, "log")).map_or(0, { move l => l.filter({ e => js.at(e, "action") == js.text("ledger-grant") }).len() })
+    let noted = js.array(js.at(api.signed(s.operator, "GET", "/api/admin/log", .None)?.body, "entries")).map_or(0, { move e => e.filter({ x => js.at(x, "action") == js.text("ledger-grant") && js.at(x, "target") == js.text("org:$org") }).len() })
+    (governed, noted)
+}
+
+/// An org's own credit (decisions 66 to 68): orgs pay out of band (a
+/// Stripe link, an invoice), so an operator credits an org's ledger and
+/// sets its budget, with `fragment operator credit|budget`, once by its
+/// id, logged; and names who pays (`fragment operator payer`), in its
+/// governance log. Its billing admins read it; no one else does, nor sets
+/// any of it, and the self-serve pack and budget are not there. Its credit
+/// and budget read back after a restart.
+priv fn org_credit(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let vic = api.person()?
+    let vic_id = api.identity(vic)?
+    let org = buys(s, api, vic)?
+    let root = "/api/orgs/$org"
+    let unmade = org_credit_writes(api, org)
+    let fresh = org_credit_read(root, api, vic)
+    let made = org_credit_writes(api, org)
+    let again = org_credit_read(root, api, vic)
+    let still = org_credit_writes(api, org)
+    s.ok(
+        "an org's ledger starts with nothing: no credit, a budget of zero, read-only, and no plan, seat or included credit",
+        js.at(fresh, "org") == js.of(org)
+            && js.at(fresh, "balanceMicros") == js.of(0i64)
+            && js.at(fresh, "budgetMicros") == js.of(0i64)
+            && js.at(fresh, "standing") == js.obj([("standing", js.text("read_only")), ("why", js.text("overdrawn"))])
+            && fresh.get_view("plan").is_none()
+            && fresh.get_view("includedMicros").is_none(),
+        fresh,
+    )
+    s.ok(
+        "its first read makes it, writing its head; a read after writes nothing and answers the same",
+        js.at(unmade, "head") == js.yes(false) && js.at(made, "head") == js.yes(true) && js.at(made, "rows").as_u64() > js.at(unmade, "rows").as_u64() && js.at(still, "rows") == js.at(made, "rows") && again == fresh,
+        js.obj([("unmade", js.of(unmade)), ("made", js.of(made)), ("still", js.of(still)), ("again", js.of(again))]),
+    )
+    // the operator's CLI, with their key's file
+    let dir = s.dir("org-credit")?
+    let file = paths.join(dir, "operator.key")
+    files.write_text(file, "${s.operator.secret_hex()}\n") catch { e => fail base.oops("$e") }
+    {
+        files.set_mode(file, 0o600) catch { e => fail base.oops("$e") }
+    }
+    let (home, key) = (s.dir("org-credit-cli")?, "${file.clone()}")
+    let credit = (try s.cli_json(api, home, ["operator", "credit", org.clone(), "20", "--why", "a pilot, invoiced", "--id", "fund-1", "--key-file", key.clone(), "--json"]))
+    let after = org_credit_read(root, api, vic)
+    let logged = (js.array(js.at(api.signed(s.operator, "GET", "/api/admin/log", .None)?.body, "entries")) is .Some(e) && e.any({ x => js.at(x, "action") == js.text("ledger-grant") && js.at(x, "target") == js.text("org:$org") }))
+    s.ok(
+        "operator_credit_funds_org: `fragment operator credit` credits the org's own ledger, logged; it takes writes, and none of its people's ledgers moved",
+        (credit is .Ok(v) && js.at(v, "org") == js.of(org)) && js.at(after, "balanceMicros") == js.of(20_000_000i64) && js.at(after, "standing") == js.obj([("standing", js.text("ok"))]) && logged,
+        js.obj([("cli", js.of("${e2e.debug(credit)}")), ("org", js.of(after))]),
+    )
+    let again = (try s.cli_json(api, home, ["operator", "credit", org.clone(), "20", "--why", "a pilot, invoiced", "--id", "fund-1", "--key-file", key.clone(), "--json"]))
+    let budget = (try s.cli_json(api, home, ["operator", "budget", org.clone(), "10", "--id", "b-1", "--key-file", key.clone(), "--json"]))
+    let budget_again = (try s.cli_json(api, home, ["operator", "budget", org.clone(), "10", "--id", "b-1", "--key-file", key.clone(), "--json"]))
+    let logged = org_credit_logs(s, org, api)?
+    s.ok(
+        "credit_granted_once: the same credit's id again credits nothing more, and is logged once, in the org's governance log and the operators'; its budget, set by `fragment operator budget`, likewise once by its id",
+        again.is_ok() && budget.is_ok() && budget_again.is_ok() && js.at(org_credit_read(root, api, vic), "balanceMicros") == js.of(20_000_000i64) && js.at(org_credit_read(root, api, vic), "budgetMicros") == js.of(10_000_000i64) && logged == (1, 1),
+        js.list([js.of("${e2e.debug(again)}"), js.of("${e2e.debug(budget)}"), js.of(org_credit_read(root, api, vic)), js.list([js.of(logged.0), js.of(logged.1)])]),
+    )
+    let payer = (try s.cli_json(api, home, ["operator", "payer", org.clone(), fragment.e2e.api.Api.email_of(vic), "--id", "p-1", "--key-file", key.clone(), "--json"]))
+    let view = api.signed(s.operator, "GET", "/api/admin/orgs/$org/content", .None)?
+    let named = (js.array(js.at(view.body, "log")) is .Some(l) && l.any({ e => js.at(e, "action") == js.text("payer-named") && js.at(e, "subject") == js.of(vic_id) }))
+    s.ok(
+        "`fragment operator payer` names who the org's credit is invoiced to, in its governance log",
+        (payer is .Ok(v) && js.at(v, "person") == js.of(vic_id)) && named,
+        js.obj([("cli", js.of("${e2e.debug(payer)}")), ("log", js.of(js.at(view.body, "log")))]),
+    )
+    // payer_named_once: the same id again is the same entry; another person under it, 409
+    let payer_at = "/api/admin/orgs/$org/payer"
+    let again = api.signed(s.operator, "POST", payer_at, .Some(js.obj([("id", js.text("p-1")), ("person", js.of(fragment.e2e.api.Api.email_of(vic)))])))?
+    let yan = api.person()?
+    let other = api.signed(s.operator, "POST", payer_at, .Some(js.obj([("id", js.text("p-1")), ("person", js.of(fragment.e2e.api.Api.email_of(yan)))])))?
+    let entries = js.array(js.at(api.signed(s.operator, "GET", "/api/admin/orgs/$org/content", .None)?.body, "log")).map_or(0, { move l => l.filter({ e => js.at(e, "action") == js.text("payer-named") }).len() })
+    s.ok(
+        "payer_named_once: naming the payer again by its id answers the same entry, another person under it is 409, and the log holds one",
+        again.status == 200 && (payer is .Ok(v) && js.at(v, "seq") == js.at(again.body, "seq")) && entries == 1 && other.status == 409,
+        js.obj([
+            ("again", js.of(again.body)),
+            ("other", js.list([js.of(other.status), js.of(other.body)])),
+            ("entries", js.of(entries)),
+        ]),
+    )
+
+    // nonoperator_cannot_credit, and the self-serve routes are not there
+    let wen = api.person()?
+    let r = api.signed(vic, "POST", "/api/org/admins", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(wen)))])))?
+    answer(api, wen, (js.at(js.at(r.body, "admin"), "id").as_str() ?? ""), "accept")?
+    let xan = api.person()?
+    let op = api.identity(s.operator)?
+    // an agent of who pays, signing as itself
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let made = api.signed(vic, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, vic)))])))?
+    if !(made.status == 200) { fail base.oops("an agent of vic's: $made") }
+    let refused: Vec<(str, fragment.e2e.api.Reply, u16)> = [
+        ("a billing admin credits nothing: an operator's (403)", api.signed(wen, "POST", "/api/ledger/org:$org/grant", .Some(js.obj([("id", js.text("mine")), ("micros", js.of(1i64)), ("by", js.of(api.identity(wen)?)), ("why", js.text(""))])))?, 403),
+        ("nor sets its budget (403)", api.signed(wen, "POST", "/api/ledger/org:$org/budget", .Some(js.obj([("id", js.text("mine")), ("micros", js.of(1i64))])))?, 403),
+        ("nor names its payer (403)", api.signed(wen, "POST", "/api/admin/orgs/$org/payer", .Some(js.obj([("id", js.text("mine")), ("person", js.of(fragment.e2e.api.Api.email_of(wen)))])))?, 403),
+        ("nor reads it as an operator (403)", api.signed(wen, "GET", "/api/admin/orgs/$org/ledger", .None)?, 403),
+        ("an agent of who pays credits nothing (403)", api.signed(hand, "POST", "/api/ledger/org:$org/grant", .Some(js.obj([("id", js.text("bot")), ("micros", js.of(1i64)), ("by", js.of(api.identity(hand)?)), ("why", js.text(""))])))?, 403),
+        ("nor sets its budget (403)", api.signed(hand, "POST", "/api/ledger/org:$org/budget", .Some(js.obj([("id", js.text("bot")), ("micros", js.of(1i64))])))?, 403),
+        ("nor names its payer (403)", api.signed(hand, "POST", "/api/admin/orgs/$org/payer", .Some(js.obj([("id", js.text("bot")), ("person", js.of(fragment.e2e.api.Api.email_of(vic)))])))?, 403),
+        ("the self-serve budget is not there (404)", api.signed(wen, "PUT", "$root/budget", .Some(js.obj([("id", js.text("b")), ("micros", js.of(1i64))])))?, 404),
+        ("nor is the self-serve pack (404)", api.signed(vic, "POST", "$root/billing/pack", .Some(js.obj([])))?, 404),
+        ("someone not in it reads none of it (403)", api.signed(xan, "GET", "$root/ledger", .None)?, 403),
+        ("an org that is not there takes no credit (404)", api.signed(s.operator, "POST", "/api/ledger/org:org-0000000000000000/grant", .Some(js.obj([("id", js.text("x")), ("micros", js.of(1i64)), ("by", js.of(op)), ("why", js.text(""))])))?, 404),
+        ("its ledger takes no plan (403)", api.signed(s.operator, "POST", "/api/ledger/org:$org/plan", .Some(js.obj([("id", js.text("p")), ("plan", js.text("seat"))])))?, 403),
+        ("a budget past its limit (400)", api.signed(s.operator, "POST", "/api/ledger/org:$org/budget", .Some(js.obj([("id", js.text("huge")), ("micros", js.of(100_000_000_001i64))])))?, 400),
+        ("a payer no one on the fleet is (404)", api.signed(s.operator, "POST", "/api/admin/orgs/$org/payer", .Some(js.obj([("id", js.text("nobody")), ("person", js.text("nobody@e2e.test"))])))?, 404),
+    ]
+    let all = true
+    for (what, r, status) in refused {
+        all = r.status == status && all
+        if r.status != status {
+            os.line("      $what: ${r.status} ${e2e.said(r.body)}")
+        }
+    }
+    let bad = s.cli(api, home, ["operator", "credit", "org-nope", "5", "--why", "x", "--id", "x", "--key-file", key])?
+    s.ok(
+        "nonoperator_cannot_credit: no one but an operator credits it, budgets it or names its payer; the self-serve routes are not there; the CLI names no org it cannot parse",
+        all && !bad.status.success(),
+        js.of(refused.map({ pair => let (w, r, _) = pair; js.list([js.of(w), js.of(r.status)]) })),
+    )
+
+    // funded_org_outlives_its_people (Alex's review): an org's credit is in
+    // its log before its ledger takes it, so its last person leaving while
+    // the grant is cut short (its ledger not reached) drops nothing, and
+    // the same command after a restart finishes it, logged once
+    let zed = api.person()?
+    let comped = api.signed(s.operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(zed))), ("kind", js.text("seat"))])))?
+    let zorg = "${(js.at(js.at(comped.body, "org"), "id").as_str() ?? fail base.oops("zed's comped org"))}"
+    let grant = js.obj([("id", js.text("inv-z")), ("micros", js.of(5_000_000i64)), ("by", js.of(op)), ("why", js.text("an invoice"))])
+    let grant_at = "/api/ledger/org:$zorg/grant"
+    let lever = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of("org:$zorg")), ("op", js.text("fail-grants")), ("times", js.of(1i64))])))?
+    let cut = api.signed(s.operator, "POST", grant_at, .Some(grant.clone()))?
+    // and one no operator credited, its person moving after: once it is
+    // dropped (its push, queued after the other's, ran), the other's ran too
+    let yul = api.person()?
+    let comped = api.signed(s.operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(yul))), ("kind", js.text("seat"))])))?
+    let yorg = "${(js.at(js.at(comped.body, "org"), "id").as_str() ?? fail base.oops("yul's comped org"))}"
+    let moved: Vec<u16> = []
+    for who in [zed.clone(), yul] {
+        let r = api.signed(vic, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(who)))])))?
+        moved.push(answer(api, who, (js.at(js.at(r.body, "seat"), "id").as_str() ?? ""), "accept")?.status)
+    }
+    let control_gone = s.eventually(PUSHED, { => ((try api.signed(s.operator, "GET", "/api/admin/orgs/$yorg", .None)) is .Ok(r) && r.status == 404) })
+    let kept = api.signed(s.operator, "GET", "/api/admin/orgs/$zorg", .None)?
+    let none_yet = api.signed(s.operator, "GET", "/api/admin/orgs/$zorg/ledger", .None)?
+    s.ok(
+        "funded_org_outlives_its_people: an org's grant cut short after its log took it (its ledger not reached), its only person gone to another org, the org stays, while one with nothing of its own is dropped",
+        lever.status == 200 && cut.status >= 500 && moved == [200u16, 200] && control_gone && org_of(api, zed) == org && kept.status == 200 && js.at(none_yet.body, "balanceMicros") == js.of(0i64),
+        js.list([js.of(lever.body), js.list([js.of(cut.status), js.of(cut.body.clone())]), js.of(moved), js.of(control_gone), js.of(kept.status), js.of(none_yet.body)]),
+    )
+
+    // org_terms_survive_restart: its credit and budget, read back after a restart
+    let api = if s.runs("billing", [fragment.e2e.needs.Need.Node])? {
+        s.stop()?
+        s.start(false)?
+    } else {
+        api.clone()
+    }
+    let back = org_credit_read(root, api, vic)
+    s.ok(
+        "org_terms_survive_restart: after a restart the org's ledger is its own still, its credit and its budget (its own row, beside the head) as they were",
+        js.at(back, "balanceMicros") == js.of(20_000_000i64) && js.at(back, "budgetMicros") == js.of(10_000_000i64) && js.at(back, "standing") == js.obj([("standing", js.text("ok"))]),
+        back,
+    )
+    // the cut grant, sent again after the restart, lands once; the same
+    // id with another body is refused before any ledger sees it
+    let done = api.signed(s.operator, "POST", grant_at, .Some(grant.clone()))?
+    let again = api.signed(s.operator, "POST", grant_at, .Some(grant))?
+    let other = api.signed(s.operator, "POST", grant_at, .Some(js.obj([("id", js.text("inv-z")), ("micros", js.of(9_000_000i64)), ("by", js.of(op)), ("why", js.text("an invoice"))])))?
+    let zl = api.signed(s.operator, "GET", "/api/admin/orgs/$zorg/ledger", .None)?
+    let governed = js.array(js.at(api.signed(s.operator, "GET", "/api/admin/orgs/$zorg/content", .None)?.body, "log")).map_or(0, { move l => l.filter({ e => js.at(e, "action") == js.text("ledger-grant") && js.at(e, "request") == js.text("grant:inv-z") }).len() })
+    let noted = js.array(js.at(api.signed(s.operator, "GET", "/api/admin/log", .None)?.body, "entries")).map_or(0, { move e => e.filter({ x => js.at(x, "action") == js.text("ledger-grant") && js.at(x, "target") == js.text("org:$zorg") }).len() })
+    s.ok(
+        "a cut-short grant, sent again after a restart, credits the org once, its credit there for an operator; logged once in its governance log and the operators'; its id with another body is 409",
+        done.status == 200 && again.status == 200 && other.status == 409 && zl.status == 200 && js.at(zl.body, "balanceMicros") == js.of(5_000_000i64) && governed == 1 && noted == 1,
+        js.list([js.of(done.body), js.of(again.body), js.list([js.of(other.status), js.of(other.body.clone())]), js.of(zl.body), js.of(governed), js.of(noted)]),
+    )
+
+}
+
+/// The admins' view of `org`, as an operator lists it (its customer and
+/// subscription the registry keeps), or null.
+priv fn listed_org(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, org: str) -> std.json.Value needs { e2e.All } {
+    let all = ((try api.signed(s.operator, "GET", "/api/admin/orgs", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+    (js.items(js.at(all, "orgs")).find({ o => js.at(o, "id") == js.of(org) }) ?? std.json.Value.Null)
+}
+
+priv fn payer_goes_row_of(view: fragment.e2e.api.Reply, id: str) -> str {
+    "${(js.items(js.at(view.body, "members")).find({ m => js.at(m, "person") == js.of(id) }).and_then({ move m => js.at(m, "id").as_str() }) ?? "")}"
+}
+
+priv fn payer_goes_tries(api: fragment.e2e.api.Api, pia: fragment.nip98.Keys, pia_row: str, to_pia: str) -> Vec<fragment.e2e.api.Reply> needs { e2e.All } fails { base.Oops } {
+    [
+        api.signed(pia, "POST", "/api/seat/leave", .Some(js.obj([])))?,
+        api.signed(pia, "DELETE", "/api/org/admins/$pia_row", .None)?,
+        answer(api, pia, to_pia, "accept")?,
+    ]
+}
+
+priv fn payer_goes_refused(api: fragment.e2e.api.Api, pia: fragment.nip98.Keys, p_org: str, r: [fragment.e2e.api.Reply]) -> bool needs { e2e.All } {
+    r.all({ r => r.status == 409 && r.message().contains("cancel its subscription") }) && org_of(api, pia) == p_org && js.at(seat(api, pia), "admin") == js.yes(true)
+}
+
+/// Who pays (the review of #367; Alex's rule, Paul's call, 2026-10-18):
+/// their seat and admin's place are no other admin's, and only they open
+/// its billing; while its subscription lives (set to end at its period's
+/// end too) they stay: their leave, step-down and move are each refused,
+/// saying to cancel first; a non-payer admin goes as they will; once it
+/// has ended the payer goes too; the lapsed org's offer is refused; and
+/// another admin buying it again bills a customer of their own.
+priv fn payer_goes(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let pia = api.person()?
+    let pia_id = api.identity(pia)?
+    let p_org = buys(s, api, pia)?
+    let p_sub = subscription_of(s, p_org)? ?? fail base.oops("the payer's subscription")
+    let pia_customer = (s.stripe()?.subscription(p_sub).map({ move x => x.customer }) ?? "")
+    let quin = api.person()?
+    let r = api.signed(pia, "POST", "/api/org/admins", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(quin)))])))?
+    answer(api, quin, (js.at(js.at(r.body, "admin"), "id").as_str() ?? ""), "accept")?
+    let uri = api.person()?
+    let r = api.signed(pia, "POST", "/api/org/admins", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(uri)))])))?
+    answer(api, uri, (js.at(js.at(r.body, "admin"), "id").as_str() ?? ""), "accept")?
+    let rho = api.person()?
+    let r = api.signed(quin, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(rho)))])))?
+    answer(api, rho, (js.at(js.at(r.body, "seat"), "id").as_str() ?? ""), "accept")?
+    let view = api.signed(quin, "GET", "/api/org", .None)?
+    let pia_row = payer_goes_row_of(view, pia_id)
+    let uri_row = payer_goes_row_of(view, api.identity(uri)?)
+    let seat_taken = api.signed(quin, "DELETE", "/api/org/seats/$pia_row", .None)?
+    let place_taken = api.signed(quin, "DELETE", "/api/org/admins/$pia_row", .None)?
+    let theirs = api.signed(quin, "POST", "/api/billing/portal", .Some(js.obj([])))?
+    let own = api.signed(pia, "POST", "/api/billing/portal", .Some(js.obj([])))?
+    s.ok(
+        "who pays: another admin takes neither their seat nor their admin's place (403), nor opens its billing (403); they open it themselves",
+        seat_taken.status == 403 && place_taken.status == 403 && theirs.status == 403 && own.status == 200 && js.at(view.body, "payer") == js.of(pia_id),
+        js.list([js.of(seat_taken.body), js.of(place_taken.body), js.of(theirs.body), js.of(own.status)]),
+    )
+
+    // a non-payer admin goes as they will, its subscription live: by
+    // stepping down (an admin's leave is refused until then)
+    let leaves = api.signed(uri, "POST", "/api/seat/leave", .Some(js.obj([])))?
+    let stepped = api.signed(uri, "DELETE", "/api/org/admins/$uri_row", .None)?
+    let gone = s.eventually(PUSHED, { => org_of(api, uri).is_empty() })
+    s.ok(
+        "an admin who does not pay leaves only by stepping down first (400); stepping down while its subscription lives, holding no seat, they are out of the org",
+        leaves.status == 400 && leaves.message().contains("step down") && stepped.status == 200 && gone && js.at(seat(api, uri), "org").is_null(),
+        js.list([js.of(leaves.body), js.of(stepped.body)]),
+    )
+
+    // who pays stays while it lives, and while it is set to end
+    let tia = api.person()?
+    buys(s, api, tia)?
+    let r = api.signed(tia, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(pia)))])))?
+    let to_pia = "${(js.at(js.at(r.body, "seat"), "id").as_str() ?? "")}"
+    let live = payer_goes_tries(api, pia, pia_row, to_pia)?
+    s.ok("who pays stays while its subscription lives: their leave, step-down and move are each refused (409), saying to cancel it first", payer_goes_refused(api, pia, p_org, live), js.of(live.map({ r => r.clone().body })))
+    s.stripe()?.set_cancel_at_end(p_sub, true) catch { e => fail base.oops("$e") }
+    let set = s.eventually(PUSHED, { => js.at(listed_org(s, api, p_org), "cancelAtEnd") == js.yes(true) })
+    let ending = payer_goes_tries(api, pia, pia_row, to_pia)?
+    s.ok(
+        "and while it is set to end at its period's end (theirs to renew): each is refused still, and the subscription bills on, not canceled",
+        set && payer_goes_refused(api, pia, p_org, ending) && (s.stripe()?.subscription(p_sub) is .Some(x) && x.status == "active"),
+        js.of(ending.map({ r => r.clone().body })),
+    )
+
+    // an offer waiting, answered after the org lapses
+    let sam = api.person()?
+    let r = api.signed(quin, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(sam)))])))?
+    let sam_offer = "${(js.at(js.at(r.body, "seat"), "id").as_str() ?? "")}"
+    // the period ends: it is canceled; who paid goes now
+    s.stripe()?.set_status(p_sub, "canceled") catch { e => fail base.oops("$e") }
+    let lapsed = s.eventually(PUSHED, { => js.at(js.at(seat(api, rho), "seat"), "good") == js.yes(false) })
+    let stepped = api.signed(pia, "DELETE", "/api/org/admins/$pia_row", .None)?
+    let left = api.signed(pia, "POST", "/api/seat/leave", .Some(js.obj([])))?
+    s.ok(
+        "once its subscription has ended, who paid steps down and leaves: they are out of the org, its paid seats lapsed",
+        lapsed && stepped.status == 200 && left.status == 200 && js.at(seat(api, pia), "org").is_null() && js.at(seat(api, pia), "pays") == js.yes(false),
+        js.list([js.of(stepped.body), js.of(left.body)]),
+    )
+    let late = answer(api, sam, sam_offer, "accept")?
+    let portal = api.signed(quin, "POST", "/api/billing/portal", .Some(js.obj([])))?
+    s.ok(
+        "the lapsed org's offer is refused (400) until it pays again, and its billing is no one else's (403)",
+        late.status == 400 && late.message().contains("pays for nothing") && js.at(seat(api, sam), "org").is_null() && portal.status == 403,
+        js.list([js.of(late.body), js.of(portal.body)]),
+    )
+
+    // another admin buys it again: on a customer of their own
+    let paid_seats = (js.array(js.at(api.signed(quin, "GET", "/api/org", .None)?.body, "members")).map({ move m => m.filter({ m => js.at(m, "seat").is_str() && js.at(m, "comped") == js.yes(false) }).len() }) ?? 0)
+    let r = api.signed(quin, "POST", "/api/billing/checkout", .Some(js.obj([])))?
+    let asked = seq.reversed(s.stripe()?.requests()).find({ a => a.path == "/v1/checkout/sessions" }) ?? fail base.oops("the co-admin's Checkout")
+    s.stripe()?.complete((js.at(r.body, "session").as_str() ?? "")) catch { e => fail base.oops("$e") }
+    let pays = s.eventually(PUSHED, { => js.at(js.at(seat(api, quin), "seat"), "good") == js.yes(true) })
+    let again = (subscription_of(s, p_org)?.and_then({ move id => s.stripe()?.subscription(id) }).map({ move x => x.customer }) ?? "")
+    s.ok(
+        "another admin buys the org again on a customer of their own (its email theirs), never who paid before's, for its paid seats and theirs; now they pay",
+        r.status == 200
+            && !asked.form.contains("customer")
+            && asked.form.get_view("customer_email") == .Some(fragment.e2e.api.Api.email_of(quin))
+            && asked.form.get("line_items[0][quantity]") == .Some("${(paid_seats + 1)}")
+            && pays
+            && !again.is_empty()
+            && again != pia_customer
+            && js.at(seat(api, quin), "pays") == js.yes(true),
+        js.obj([("form", js.of(form_said(asked.form))), ("customer", js.of(again))]),
+    )
+
+}
+
+/// A Checkout whose completion never reaches the platform (its webhook
+/// lost, its buyer's return never made): its subscription's event names an
+/// org the registry lacks, and the platform finds the Checkout that made
+/// it and seats its buyer.
+priv fn orphan(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let ola = api.person()?
+    let r = api.signed(ola, "POST", "/api/billing/checkout", .Some(js.obj([])))?
+    let session = "${(js.at(r.body, "session").as_str() ?? "")}"
+    let asked = seq.reversed(s.stripe()?.requests()).find({ a => a.path == "/v1/checkout/sessions" }) ?? fail base.oops("the Checkout")
+    let named = (asked.form.get("metadata[fragment_org]") ?? "")
+    s.stripe()?.hold_events(true)
+    s.stripe()?.complete(session) catch { e => fail base.oops("$e") }
+    s.stripe()?.drop_held("checkout.session.completed")
+    s.stripe()?.release_events(false)
+    let seated = s.eventually(PUSHED, { => js.at(js.at(seat(api, ola), "seat"), "good") == js.yes(true) })
+    s.ok(
+        "a Checkout's completion lost, and no return: the subscription's own event names an org not made yet, and the platform finds the Checkout that made it and makes the org, its buyer seated",
+        r.status == 200 && seated && org_of(api, ola) == named,
+        seat(api, ola),
+    )
+
+}
+
+/// The id of the org `keys` is in (`GET /api/seat`'s), or "".
+pub fn org_of(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys) -> str needs { e2e.All } {
+    "${(js.at(js.at(seat(api, keys), "org"), "id").as_str() ?? "")}"
+}
+
+/// `keys` buys their own seat on the fake's Checkout and holds it, paid.
+/// Answers the org it made.
+pub fn buys(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, keys: fragment.nip98.Keys) -> str needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(keys, "POST", "/api/billing/checkout", .Some(js.obj([])))?
+    if !(r.status == 200) { fail base.oops("a Checkout: $r") }
+    s.stripe()?.complete((js.at(r.body, "session").as_str() ?? "")) catch { e => fail base.oops("$e") }
+    if !(s.eventually(PUSHED, { => js.at(js.at(seat(api, keys), "seat"), "good") == js.yes(true) })) { fail base.oops("the seat bought holds: ${e2e.said(seat(api, keys))}") }
+    org_of(api, keys)
+}
+
+/// Calls a wipe may take here to finish.
+priv const WIPE_CALLS_MAX: u64 = 5
+
+/// The wipe of the identity `who`, called again until its report says it
+/// is wiped (its own completion signal), as `fragment operator wipe --yes`
+/// calls it: each call goes on where the last stopped, so a step that
+/// waits (its `billing` step, while a push a late webhook queued for its
+/// org is still to land) is done by a later call. At most
+/// `WIPE_CALLS_MAX` calls, none waiting on a clock. Answers the last
+/// report, and every step each call ran, in order.
+pub fn wipe_until_done(api: fragment.e2e.api.Api, wiper: fragment.nip98.Keys, who: str) -> (fragment.e2e.api.Reply, Vec<std.json.Value>) needs { e2e.All } fails { base.Oops } {
+    let ran: Vec<std.json.Value> = []
+    // bounded: WIPE_CALLS_MAX calls
+    for call in 1..=WIPE_CALLS_MAX {
+        let r = api.signed(wiper, "POST", "/api/people/$who/wipe", .Some(js.obj([("confirm", js.of(who))])))?
+        ran.append_cloned((js.items(js.at(r.body, "ran"))))
+        if r.status != 200 || js.at(r.body, "state") == js.text("wiped") || call == WIPE_CALLS_MAX {
+            return (r, ran)
+        }
+        os.line("      (the wipe of $who goes on in call ${call + 1}: ${e2e.said(js.at(r.body, "next"))} waited: ${e2e.said(js.at(billing_ran(ran), "note"))})")
+    }
+    fail e2e.broke("the last call answers")
+}
+
+/// The `billing` step a wipe's calls ran last (`Null`: none ran it).
+priv fn billing_ran(ran: [std.json.Value]) -> std.json.Value {
+    (seq.reversed(ran).find({ x => js.at(x, "step") == js.text("billing") }) ?? std.json.Value.Null)
+}
+
+/// `who` answers the offer `id` (`accept` or `decline`).
+pub fn answer(api: fragment.e2e.api.Api, who: fragment.nip98.Keys, id: str, verb: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(who, "POST", "/api/seat/offers/$id/$verb", .Some(js.obj([])))?
+}
+
+/// The security audit's H1 (2026-10-17), each step refused: no org or
+/// customer before a payment; an admin's place or a seat offered attaches
+/// no one, at an offer or a sign-in, until they accept; someone offered
+/// buys their own seat on a customer of their own, never the offering
+/// org's; they decline; and their own yes elsewhere moves them unless it
+/// leaves people with no admin (the last admin is refused) or they pay for
+/// their org while its subscription lives (they cancel first); an org of
+/// one, its billing ended, ending with them, and one with only offers
+/// waiting too, the offers withdrawn. A seat's holder leaves by their own
+/// yes. Answers a person whose org pays, for `wiped`'s offers.
+priv fn consent(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) -> fragment.nip98.Keys needs { e2e.All } fails { base.Oops } {
+    let mal = api.person()?
+    let mal_email = fragment.e2e.api.Api.email_of(mal)
+    let vic = api.person()?
+    let vic_email = fragment.e2e.api.Api.email_of(vic)
+
+    // 1. a Checkout begun and left makes nothing, so it offers no one anything
+    let customers = s.stripe()?.customers().len()
+    let r = api.signed(mal, "POST", "/api/billing/checkout", .Some(js.obj([])))?
+    let session = "${(js.at(r.body, "session").as_str() ?? "")}"
+    let asked = seq.reversed(s.stripe()?.requests()).find({ a => a.path == "/v1/checkout/sessions" }) ?? fail base.oops("a Checkout was asked for")
+    let named = (asked.form.get("metadata[fragment_org]") ?? "")
+    let looked = api.signed(s.operator, "GET", "/api/admin/orgs/$named", .None)?
+    let forced = api.signed(mal, "POST", "/api/org/admins", .Some(js.obj([("email", js.of(vic_email))])))?
+    let seated = api.signed(mal, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(vic_email))])))?
+    s.ok(
+        "H1: a Checkout begun and left makes no org (the one it names is none: 404) and no customer, so its buyer admins nothing and offers no one an admin's place or a seat (403)",
+        r.status == 200 && js.at(seat(api, mal), "org").is_null() && looked.status == 404 && s.stripe()?.customers().len() == customers && forced.status == 403 && seated.status == 403,
+        js.obj([("org", js.of(looked.status)), ("admins", js.of(forced.body)), ("seats", js.of(seated.body))]),
+    )
+
+    // 2. paid, its admin offers; an offer attaches no one, at once or at a sign-in
+    s.stripe()?.complete(session) catch { e => fail base.oops("$e") }
+    if !(s.eventually(PUSHED, { => js.at(js.at(seat(api, mal), "seat"), "good") == js.yes(true) })) { fail base.oops("the attacker's seat holds") }
+    let a_org = org_of(api, mal)
+    let r = api.signed(mal, "POST", "/api/org/admins", .Some(js.obj([("email", js.of(vic_email))])))?
+    let theirs = seat(api, vic)
+    let unseen = api.signed(vic, "GET", "/api/org", .None)?
+    let again = (try api.sign_in(vic_email)).map({ move _ => seat(api, vic) })?
+    s.ok(
+        "H1: an admin's place offered to someone in no org attaches nothing: they are in none, and see the offer, its org and who made it, and nothing of the org (403); signing in again attaches nothing",
+        r.status == 200
+            && js.at(js.at(r.body, "admin"), "person").is_null()
+            && js.at(theirs, "org").is_null()
+            && js.at(theirs, "admin") == js.yes(false)
+            && js.at(js.at(js.nth(js.at(theirs, "offered"), 0), "org"), "id") == js.of(a_org)
+            && js.at(js.nth(js.at(theirs, "offered"), 0), "admin") == js.yes(true)
+            && js.at(js.nth(js.at(theirs, "offered"), 0), "from") == js.of(mal_email)
+            && unseen.status == 403
+            && js.at(again, "org").is_null(),
+        js.list([js.of(r.body), js.of(theirs), js.of(unseen.status), js.of(again)]),
+    )
+    let new_email = "billing-new-${e2e.key().pubkey_hex()[..10]}@e2e.test"
+    let r = api.signed(mal, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(new_email))])))?
+    let nu = e2e.key()
+    let nu_session = api.sign_in(new_email)?
+    api.approve(nu_session, nu)?
+    let fresh = seat(api, nu)
+    s.ok(
+        "H1: a seat offered to an email no one signs in with attaches no one at their first sign-in: they hold none, in no org, until they accept",
+        r.status == 200 && js.at(fresh, "seat").is_null() && js.at(fresh, "org").is_null() && js.at(js.nth(js.at(fresh, "offered"), 0), "kind") == js.text("seat_always_on") && js.at(ledger(api, nu), "plan") != js.text("seat_always_on"),
+        fresh,
+    )
+
+    // 3. offered, they buy their own seat: never on the offering org's customer
+    let a_customer = subscription_of(s, a_org)?.and_then({ move id => s.stripe()?.subscription(id) }).map({ move x => x.customer }) ?? fail base.oops("the attacker's org's customer")
+    let r = api.signed(vic, "POST", "/api/billing/checkout", .Some(js.obj([])))?
+    let asked = seq.reversed(s.stripe()?.requests()).find({ a => a.path == "/v1/checkout/sessions" }) ?? fail base.oops("the victim's Checkout")
+    let mal_id = api.identity(mal)?
+    let none_other = s.stripe()?.requests().filter({ q => q.path == "/v1/checkout/sessions" }).all({ q => q.form.get_view("customer") != .Some(a_customer) || q.form.get_view("metadata[fragment_person]") == .Some(mal_id) })
+    s.ok(
+        "H1: with an offer waiting, they buy their own seat: a Checkout for a new org of theirs, on a customer Stripe makes for their email, and no Checkout but its buyer's own ever bills the offering org's customer",
+        r.status == 200
+            && !asked.form.contains("customer")
+            && asked.form.get_view("customer_email") == .Some(vic_email)
+            && (asked.form.get_view("metadata[fragment_org]") is .Some(o) && o != a_org)
+            && none_other,
+        form_said(asked.form),
+    )
+    s.stripe()?.complete((js.at(r.body, "session").as_str() ?? "")) catch { e => fail base.oops("$e") }
+    let paid = s.eventually(PUSHED, { => js.at(js.at(seat(api, vic), "seat"), "good") == js.yes(true) })
+    let b_org = org_of(api, vic)
+    let b_sub = subscription_of(s, b_org)? ?? fail base.oops("the victim's subscription")
+    s.ok(
+        "paid, they admin an org of their own, its customer their own, and the offer still waits on their answer",
+        paid && b_org != a_org && js.at(seat(api, vic), "admin") == js.yes(true) && js.array(js.at(seat(api, vic), "offered")).map({ move x => x.len() }) == .Some(1) && (s.stripe()?.subscription(b_sub) is .Some(x) && x.customer != a_customer),
+        seat(api, vic),
+    )
+
+    // 4. they decline it
+    let offer = "${(js.at(js.nth(js.at(seat(api, vic), "offered"), 0), "id").as_str() ?? "")}"
+    let declined = answer(api, vic, offer, "decline")?
+    let twice = answer(api, vic, offer, "decline")?
+    s.ok(
+        "they decline it: it is gone; declining it again finds none (404); they stay in their own org",
+        declined.status == 200 && js.at(declined.body, "offered") == js.list([]) && twice.status == 404 && org_of(api, vic) == b_org,
+        js.list([js.of(declined.body), js.of(twice.status)]),
+    )
+
+    // 5. paying for their own org, they stay until its subscription ends;
+    // then, alone in it, a move ends it
+    let r = api.signed(mal, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(vic_email))])))?
+    let to_vic = "${(js.at(js.at(r.body, "seat"), "id").as_str() ?? "")}"
+    let b_customer = (s.stripe()?.subscription(b_sub).map({ move x => x.customer }) ?? "")
+    let refused = answer(api, vic, to_vic, "accept")?
+    s.stripe()?.set_status(b_sub, "canceled") catch { e => fail base.oops("$e") }
+    let lapsed = s.eventually(PUSHED, { => js.at(js.at(seat(api, vic), "seat"), "good") == js.yes(false) })
+    let moved = answer(api, vic, to_vic, "accept")?
+    let ended = s.eventually(PUSHED, { => ((try api.signed(s.operator, "GET", "/api/admin/orgs/$b_org", .None)) is .Ok(r) && r.status == 404) })
+    s.ok(
+        "who pays for their own org stays while its subscription lives (409: cancel it first); once it has ended, alone in it, they accept another's seat: their org ends with them, its Stripe customer kept, and they hold the seat offered",
+        refused.status == 409
+            && refused.message().contains("cancel its subscription")
+            && lapsed
+            && moved.status == 200
+            && js.at(js.at(moved.body, "seat"), "id") == js.of(to_vic)
+            && js.at(js.at(moved.body, "org"), "id") == js.of(a_org)
+            && ended
+            && s.stripe()?.customers().contains(b_customer),
+        js.obj([("refused", js.of(refused.body)), ("moved", js.of(moved.body))]),
+    )
+
+    // 6. a seat's holder leaves by their own yes; an admin steps down first
+    let left = api.signed(vic, "POST", "/api/seat/leave", .Some(js.obj([])))?
+    let gone = s.eventually(PUSHED, { => js.at(ledger(api, vic), "seat") == js.text("canceled") })
+    let twice = api.signed(vic, "POST", "/api/seat/leave", .Some(js.obj([])))?
+    let admin_leaves = api.signed(mal, "POST", "/api/seat/leave", .Some(js.obj([])))?
+    s.ok(
+        "a seat's holder who is no admin leaves: their seat ends and they are in no org; leaving again is 400; who pays for their org is refused leaving (409: cancel first)",
+        left.status == 200 && js.at(left.body, "org").is_null() && gone && twice.status == 400 && admin_leaves.status == 409 && admin_leaves.message().contains("cancel its subscription"),
+        js.list([js.of(left.body), js.of(twice.status), js.of(admin_leaves.body)]),
+    )
+
+    // 7. the last admin of an org others are in is not moved from it, and
+    // an org that pays for nothing (an operator's comp) offers nothing
+    let quinn = api.person()?
+    let rae = api.person()?
+    let comp = api.signed(s.operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(quinn))), ("kind", js.text("seat"))])))?
+    let q_org = "${(js.at(js.at(comp.body, "org"), "id").as_str() ?? "")}"
+    let rae_comp = api.signed(s.operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(rae))), ("kind", js.text("seat")), ("org", js.of(q_org))])))?
+    let r = api.signed(mal, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(quinn)))])))?
+    let moved = answer(api, quinn, (js.at(js.at(r.body, "seat"), "id").as_str() ?? ""), "accept")?
+    let offers = api.signed(quinn, "POST", "/api/org/admins", .Some(js.obj([("email", js.of(vic_email))])))?
+    s.ok(
+        "the last admin of an org someone else is in is refused a move (409: no one would manage it); an org that pays for nothing offers no admin's place (400)",
+        comp.status == 200 && rae_comp.status == 200 && js.at(js.at(rae_comp.body, "seat"), "person").is_str() && moved.status == 409 && moved.message().contains("last admin") && org_of(api, quinn) == q_org && offers.status == 400,
+        js.list([js.of(moved.body), js.of(offers.body)]),
+    )
+
+    // 8. offers are no one yet: the last admin of an org with only an offer
+    // waiting moves (its billing ended), and their org ends, the offer withdrawn
+    let uma = api.person()?
+    let u_org = buys(s, api, uma)?
+    let u_sub = subscription_of(s, u_org)? ?? fail base.oops("the org's subscription")
+    let vee = api.person()?
+    let r = api.signed(uma, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(vee)))])))?
+    let to_vee = "${(js.at(js.at(r.body, "seat"), "id").as_str() ?? "")}"
+    let offered = (js.array(js.at(seat(api, vee), "offered")) is .Some(o) && o.any({ o => js.at(o, "id") == js.of(to_vee) }))
+    s.stripe()?.set_status(u_sub, "canceled") catch { e => fail base.oops("$e") }
+    let lapsed = s.eventually(PUSHED, { => js.at(js.at(seat(api, uma), "seat"), "good") == js.yes(false) })
+    let r = api.signed(mal, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(uma)))])))?
+    let moved = answer(api, uma, (js.at(js.at(r.body, "seat"), "id").as_str() ?? ""), "accept")?
+    let ended = s.eventually(PUSHED, { => ((try api.signed(s.operator, "GET", "/api/admin/orgs/$u_org", .None)) is .Ok(r) && r.status == 404) })
+    let withdrawn = (js.array(js.at(seat(api, vee), "offered")) is .Some(o) && o.all({ o => js.at(o, "id") != js.of(to_vee) }))
+    s.ok(
+        "offers are no one yet: the last admin of an org with only an offer waiting, its billing ended, moves; their org ends, and the offer is withdrawn",
+        offered && lapsed && moved.status == 200 && org_of(api, uma) == a_org && ended && withdrawn,
+        js.obj([("moved", js.of(moved.body)), ("vee", js.of(seat(api, vee)))]),
+    )
+    mal
+}
+
+priv const ENDS: str = "M4: the dry run of the sole admin of an org someone else holds a seat in says the wipe ends it: its subscription canceled, the other's seat ending"
+
+priv const WAITS: str = "M4: Stripe failing its cancel, the billing step takes their place, says it waits on Stripe, and is not done; an offer to them meanwhile is refused (404: being wiped)"
+
+priv const RESUMED: str = "M4: run again (after a restart mid-step, locally), the billing step goes on where it stopped and the wipe finishes: the subscription canceled, its Stripe customer kept, the org gone, and the other's seat ended"
+
+priv const LEAVES: str = "M4: a seat's holder wiped leaves their org going on: the dry run says so, and its seats' count is pushed down"
+
+priv const SURVIVES: str = "M4: who pays, wiped, while another admin keeps their org: the dry run says it goes on, its subscription canceled; it is, its pending prorations deleted, the org forgets their customer, and its admin opens no billing of theirs"
+
+priv fn wiped_count(p_sub: str, s: fragment.e2e.Suite) -> u64 needs { e2e.All } fails { base.Oops } {
+    (s.stripe()?.subscription(p_sub).and_then({ move x => x.items.get_view(0).map({ move pair => pair.2 }) }) ?? 0)
+}
+
+/// The audit's M4 (2026-10-17): a wipe cancels what the wiped would pay.
+/// Its `billing` step, of the sole admin of an org someone else holds a
+/// seat in: the dry run says it ends, its subscription canceled and the
+/// other seat ending; Stripe failing the cancel, the step waits (an offer
+/// to the person meanwhile refused: they are being wiped), the node
+/// restarts mid-step, and the wipe run again finishes it: the subscription
+/// canceled, its customer kept, the org gone, the other seat ended. A seat
+/// holder wiped leaves their org going on, its count pushed down; who pays,
+/// wiped while another admin keeps their org, has its subscription
+/// canceled and their customer forgotten.
+/// `payer`'s org pays.
+priv fn wiped(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, payer: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    if !s.runs("billing", [fragment.e2e.needs.Need.Operator])? {
+        for label in [ENDS, WAITS, RESUMED, LEAVES, SURVIVES] {
+            s.skip(label, "it needs an operator key no person holds (a wipe's)")
+        }
+        return
+    }
+    let wiper = s.wiper.clone() ?? fail base.oops("Need::Operator lends an operator key")
+    let wes = api.person()?
+    let wes_email = fragment.e2e.api.Api.email_of(wes)
+    let wes_id = api.identity(wes)?
+    let w_org = buys(s, api, wes)?
+    let xi = api.person()?
+    let xi_email = fragment.e2e.api.Api.email_of(xi)
+    let r = api.signed(wes, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(xi_email))])))?
+    answer(api, xi, (js.at(js.at(r.body, "seat"), "id").as_str() ?? ""), "accept")?
+    if !(s.eventually(PUSHED, { => js.at(ledger(api, xi), "seat") == js.text("active") })) { fail base.oops("the other's seat holds") }
+    let w_sub = subscription_of(s, w_org)? ?? fail base.oops("the org's subscription")
+    let w_customer = (s.stripe()?.subscription(w_sub).map({ move x => x.customer }) ?? "")
+
+    let dry = api.signed(wiper, "GET", "/api/people/$wes_email/wipe", .None)?
+    let found = js.at(js.at(dry.body, "found"), "orgs")
+    s.ok(
+        ENDS,
+        dry.status == 200 && js.array(found).map({ move x => x.len() }) == .Some(1) && js.at(js.nth(found, 0), "org") == js.of(w_org) && js.at(js.nth(found, 0), "ends") == js.yes(true) && js.at(js.nth(found, 0), "cancels") == js.yes(true) && js.at(js.nth(found, 0), "lapses") == js.list([js.of(xi_email)]),
+        dry,
+    )
+
+    // the cancel fails: the step waits on Stripe, the person locked
+    s.stripe()?.fail("DELETE", "/v1/subscriptions/", true)
+    let steps = fragment.core.wipe.Step.Billing.index() + 1
+    let r = api.signed(wiper, "POST", "/api/people/$wes_id/wipe", .Some(js.obj([("confirm", js.of(wes_id)), ("steps", js.of(steps))])))?
+    let billing = (js.array(js.at(r.body, "ran")).and_then({ move l => l.find({ x => js.at(x, "step") == js.text("billing") }) }) ?? std.json.Value.Null)
+    let refused = api.signed(payer, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(wes_email))])))?
+    s.ok(
+        WAITS,
+        r.status == 200
+            && js.at(r.body, "next") == js.text("billing")
+            && js.at(billing, "done") == js.yes(false)
+            && (js.at(billing, "note").as_str() is .Some(n) && n.contains("waiting on Stripe") && n.contains(xi_email))
+            && refused.status == 404
+            && (s.stripe()?.subscription(w_sub) is .Some(x) && x.status == "active"),
+        js.obj([("report", js.of(r.body)), ("offer", js.of(refused.body))]),
+    )
+
+    // the node restarts mid-step (locally), then the wipe is run again
+    let api = if s.runs("billing", [fragment.e2e.needs.Need.Node])? {
+        s.stop()?
+        s.start(false)?
+    } else {
+        api.clone()
+    }
+    s.stripe()?.fail("DELETE", "/v1/subscriptions/", false)
+    let (r, ran) = wipe_until_done(api, wiper, wes_id)?
+    let billing = billing_ran(ran)
+    let org_gone = s.eventually(PUSHED, { => ((try api.signed(s.operator, "GET", "/api/admin/orgs/$w_org", .None)) is .Ok(r) && r.status == 404) })
+    let lapsed = s.eventually(PUSHED, { => js.at(ledger(api, xi), "seat") == js.text("canceled") })
+    s.ok(
+        RESUMED,
+        r.status == 200
+            && js.at(r.body, "state") == js.text("wiped")
+            && js.at(billing, "done") == js.yes(true)
+            && (s.stripe()?.subscription(w_sub) is .Some(x) && x.status == "canceled")
+            && s.stripe()?.customers().contains(w_customer)
+            && org_gone
+            && lapsed
+            && js.at(seat(api, xi), "org").is_null(),
+        js.obj([
+            ("report", js.of(r.body)),
+            ("subscription", js.of(s.stripe()?.subscription(w_sub).map({ move x => x.status }))),
+            ("xi", js.of(seat(api, xi))),
+        ]),
+    )
+
+    // a seat's holder wiped: their org goes on without them, its count pushed
+    let p_org = org_of(api, payer)
+    let p_sub = subscription_of(s, p_org)? ?? fail base.oops("the payer's org's subscription")
+    let yuki = api.person()?
+    let yuki_id = api.identity(yuki)?
+    let r = api.signed(payer, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(yuki)))])))?
+    answer(api, yuki, (js.at(js.at(r.body, "seat"), "id").as_str() ?? ""), "accept")?
+    let paid = (js.array(js.at(api.signed(payer, "GET", "/api/org", .None)?.body, "members")).map({ move m => m.filter({ m => js.at(m, "seat").is_str() && js.at(m, "comped") == js.yes(false) }).len() }) ?? 0)
+    let pushed = s.eventually(PUSHED, { => wiped_count(p_sub, s)? == paid })
+    let dry = api.signed(wiper, "GET", "/api/people/$yuki_id/wipe", .None)?
+    let found = js.nth(js.at(js.at(dry.body, "found"), "orgs"), 0).clone()
+    let (r, ran) = wipe_until_done(api, wiper, yuki_id)?
+    let down = s.eventually(PUSHED, { => wiped_count(p_sub, s)? == paid - 1 })
+    s.ok(
+        LEAVES,
+        pushed && js.at(found, "org") == js.of(p_org) && js.at(found, "ends") == js.yes(false) && js.at(found, "cancels") == js.yes(false) && js.at(r.body, "state") == js.text("wiped") && down && (s.stripe()?.subscription(p_sub) is .Some(x) && x.status == "active"),
+        js.obj([
+            ("found", js.of(found)),
+            ("count", js.of(wiped_count(p_sub, s)?)),
+            ("paid", js.of(paid)),
+            ("state", js.of(js.at(r.body, "state"))),
+            ("next", js.of(js.at(r.body, "next"))),
+            ("billing", js.of(billing_ran(ran))),
+        ]),
+    )
+
+    // who pays, wiped, while another admin keeps their org
+    let zed = api.person()?
+    let zed_id = api.identity(zed)?
+    let z_org = buys(s, api, zed)?
+    let z_sub = subscription_of(s, z_org)? ?? fail base.oops("the payer's subscription")
+    let z_customer = (s.stripe()?.subscription(z_sub).map({ move x => x.customer }) ?? "")
+    let yan = api.person()?
+    let r = api.signed(zed, "POST", "/api/org/admins", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(yan)))])))?
+    answer(api, yan, (js.at(js.at(r.body, "admin"), "id").as_str() ?? ""), "accept")?
+    // a seat offered: its proration pending on the payer's customer
+    let xen = "billing-xen-${e2e.key().pubkey_hex()[..10]}@e2e.test"
+    api.signed(zed, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(xen))])))?
+    let prorated = s.eventually(PUSHED, { => !s.stripe()?.pending_items(z_sub).is_empty() })
+    let dry = api.signed(wiper, "GET", "/api/people/$zed_id/wipe", .None)?
+    let found = js.nth(js.at(js.at(dry.body, "found"), "orgs"), 0).clone()
+    let (r, ran) = wipe_until_done(api, wiper, zed_id)?
+    let canceled = s.eventually(PUSHED, { => (s.stripe()?.subscription(z_sub) is .Some(x) && x.status == "canceled") })
+    let forgotten = s.eventually(PUSHED, { =>
+        let o = listed_org(s, api, z_org)
+        js.at(o, "id") == js.of(z_org) && js.at(o, "customer").is_null() && js.at(o, "subscription").is_null()
+    })
+    let portal = api.signed(yan, "POST", "/api/billing/portal", .Some(js.obj([])))?
+    s.ok(
+        SURVIVES,
+        js.at(found, "org") == js.of(z_org)
+            && js.at(found, "ends") == js.yes(false)
+            && js.at(found, "cancels") == js.yes(true)
+            && js.at(r.body, "state") == js.text("wiped")
+            && canceled
+            && prorated
+            && s.stripe()?.pending_items(z_sub).is_empty()
+            && forgotten
+            && s.stripe()?.customers().contains(z_customer)
+            && org_of(api, yan) == z_org
+            && js.at(seat(api, yan), "admin") == js.yes(true)
+            && portal.status == 403,
+        js.obj([
+            ("found", js.of(found)),
+            ("org", js.of(listed_org(s, api, z_org))),
+            ("portal", js.of(portal.body)),
+            ("state", js.of(js.at(r.body, "state"))),
+            ("billing", js.of(billing_ran(ran))),
+        ]),
+    )
+
+}
+
+/// An amount of core's as the shell shows it: whole dollars (`$200`).
+priv fn dollars(micros: i64) -> str fails { base.Oops } {
+    e2e.hold(micros % 1_000_000 == 0, "core's prices are whole dollars")?
+    "$$${micros / 1_000_000}"
+}
+
+/// The person's own fragments of `kind`, counted.
+priv fn owned(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, kind: str) -> u64 needs { e2e.All } {
+    ((try api.signed(keys, "GET", "/api/fragments", .None)).ok()
+        .and_then({ move r => js.array(js.at(r.body, "fragments")).map({ move l => l.filter({ f => js.at(f, "kind") == js.of(kind) && js.at(f, "role") == js.text("owner") }).len() }) }) ?? 0)
+}
+
+/// The welcome is shown: its card, at its address, with its one seat.
+priv const WELCOMED: str = "location.pathname === '/welcome' && !document.getElementById('first-run').hidden && document.querySelectorAll('#first-run-card [data-plan]').length === 1"
+
+/// What the first run's card shows: its address, its text, its seats and
+/// whether they can be pressed, its trial code, the import's place, what
+/// it says went wrong, and the first run's steps.
+priv const SEEN: str = "(() => { const card = document.getElementById('first-run-card'); const slot = card.querySelector('[data-slot=import]'); return { path: location.pathname, search: location.search, layout: !document.getElementById('layout').hidden, card: document.getElementById('first-run').hidden ? '' : card.innerText, plans: [...card.querySelectorAll('[data-plan]')].map((b) => b.dataset.plan), enabled: [...card.querySelectorAll('[data-plan], form button')].every((b) => !b.disabled), trial: card.querySelector('input[placeholder=\"Trial code\"]')?.value ?? null, importing: slot ? (slot.hidden ? 'hidden' : 'shown') : 'absent', errors: [...card.querySelectorAll('.form-error')].filter((e) => !e.hidden).map((e) => e.textContent), steps: [...card.querySelectorAll('.creating-steps li')].map((li) => `$${li.className}: $${li.textContent}`) }; })()"
+
+/// The first run's seat step is done (Checkout's return applied, its query
+/// off), and the first agent is being made in its chat, at home's address
+/// (the in-chat first run: a guest's creates are refused, so only a seat
+/// gets there).
+priv const SEATED: str = "location.pathname === '/' && location.search === '' && document.getElementById('first-run').hidden && !document.getElementById('layout').hidden && !!document.querySelector('#frames iframe[data-fragment]')"
+
+/// Clicks the first run's button (or link) whose text is `text`; answers
+/// whether there was one.
+priv fn press(text: str) -> str {
+    "(() => { const b = [...document.querySelectorAll('#first-run-card button, #first-run-card a')].find((b) => !b.hidden && b.textContent === ${e2e.debug(text)}); b?.click(); return !!b; })()"
+}
+
+/// The page's billing writes (every call to `/api/billing/…`, `/api/seat…`
+/// or `/api/org/…` but a read) refused, each as `window.__next` names (a
+/// status, and a refusal's `reason` or none; then a 503 with none again),
+/// with the platform's words for the test; what it warns of in the console
+/// kept (`window.__warned`), and every confirm said yes.
+priv const REFUSE_BILLING: str = "(() => { const real = window.fetch; window.__next = { status: 503 }; window.__warned = []; const warn = console.warn; console.warn = (...a) => { window.__warned.push(a.map(String).join(' ')); warn(...a); }; window.confirm = () => true; window.fetch = async (url, o) => { if ((o?.method ?? 'GET') === 'GET' || !/^\\/api\\/(billing\\/|seat|org\\/)/.test(String(url))) return real(url, o); const { status, reason } = window.__next; window.__next = { status: 503 }; return new Response(JSON.stringify({ error: 'refused', message: 'the platform said this for the test', ...(reason ? { reason } : {}) }), { status, headers: { 'content-type': 'application/json' } }); }; return true; })()"
+
+/// Clicks the first element `selector` matches; answers whether there was one.
+priv fn click(selector: str) -> str {
+    "(() => { const e = document.querySelector(${e2e.debug(selector)}); e?.click(); return !!e; })()"
+}
+
+/// Clicks the first of the elements `selector` matches whose text is
+/// `text`; answers whether there was one.
+priv fn click_text(selector: str, text: str) -> str {
+    "(() => { const e = [...document.querySelectorAll(${e2e.debug(selector)})].find((e) => e.textContent === ${e2e.debug(text)}); e?.click(); return !!e; })()"
+}
+
+/// Where a page is, what it shows, and which of the shell's files it has.
+/// Resource Timing lists a file once its answer is in, so one the page
+/// lacks is a request that never came back: its modules then never run,
+/// and the page stays blank (CI, 2026-10-13: a page's billing.js and
+/// vendor/split-grid.js never reached the node).
+priv const PAGE: str = "({ at: location.href, ready: document.readyState, firstRun: document.getElementById('first-run')?.hidden === false, layout: document.getElementById('layout')?.hidden === false, text: document.body?.innerText.slice(0, 300) ?? '', shell: performance.getEntriesByType('resource').filter((e) => e.name.includes('/__shell/')).map((e) => `$${e.name.split('/__shell/')[1]} $${e.responseStatus}`) })"
+
+/// `PAGE` on `page`, or why it could not be read.
+priv fn page_state(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page) -> std.json.Value needs { e2e.All } {
+    (b.eval(page, PAGE) catch { e => js.of("$e") })
+}
+
+/// Does `step` on `page`: an action that answers whether it found what it
+/// acts on. When it did not, the step is a FAIL that says where the page is
+/// and what it has, and the caller stops there: each step after it acts on
+/// what this one makes.
+priv fn act(mut s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, what: str, step: str) -> bool needs { e2e.All } fails { base.Oops } {
+    if b.eval(page, step)? == js.yes(true) {
+        return true
+    }
+    s.ok("$what: it is on the page", false, page_state(mut b, page))
+    false
+}
+
+/// Clicks `selector` as a person does (Stripe's pages), as `act` does an action.
+priv fn act_at(mut s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, what: str, selector: str) -> bool needs { e2e.All } {
+    match (try b.click(page, selector)) {
+        .Ok(()) => true,
+        .Err(e) => {
+            s.ok("$what: $e", false, page_state(mut b, page))
+            false
+        }
+    }
+}
+
+/// Waits until `expr` holds on `page`, a page of the shell just loaded or
+/// navigated to. `wrangler dev`'s proxy now and then never answers a
+/// request in a page's burst of module loads (CI, 2026-10-13: billing.js
+/// and vendor/split-grid.js, twice, which never reached the node), and the
+/// page's modules then never run. A page whose shell never ran (neither its
+/// first run nor its layout shows) when the wait runs out is said, with
+/// the files it has, and loaded again, once; anything else is the wait's
+/// own answer.
+priv fn view(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, expr: str, wait: u64) -> bool needs { e2e.All } {
+    if b.until(page, expr, wait) {
+        return true
+    }
+    let state = page_state(mut b, page)
+    if js.at(state, "firstRun") != js.yes(false) || js.at(state, "layout") != js.yes(false) || !(js.at(state, "at").as_str() is .Some(at) && at.starts_with("http")) {
+        return false
+    }
+    os.line("      (the shell never ran, a request of its page never answered: ${e2e.said(state)}; loaded again)")
+    (try b.reload(page)).is_ok() && b.until(page, expr, wait)
+}
+
+/// The shell's Sign In from its signed-out page at `path`, the whole
+/// round trip, in a browser context of its own. With WorkOS holding a
+/// session as `email` in the browser (`held`: the fake's hold, as
+/// AuthKit's cookie on its own domain), WorkOS answers at once and that
+/// session is kept (a sign-in, not a switch), then let go; holding none,
+/// it asks, and `email` is typed. Either way the browser must come back
+/// to `path` (`landed`, a script's condition; `place` says it), signed in
+/// as `email`.
+priv fn signed_in_back(mut s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, api: fragment.e2e.api.Api, path: str, email: str, held: bool, landed: str, place: str) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(30)
+    let sid = if held { Option<str>.Some(s.workos()?.hold(email, 3600)) } else { Option<str>.None }
+    let context = b.another_context()?
+    let page = b.open_in(context, "${api.base}$path")?
+    let href = "/auth/login?screen_hint=sign-in&return=${fragment.e2e.api.url_enc(path)}"
+    let offered = view(mut b, page, "document.querySelector('#first-run-card a.splash-secondary')?.getAttribute('href') === ${e2e.debug(href)}", wait)
+    let pressed = offered && b.eval(page, click("#first-run-card a.splash-secondary"))? == js.yes(true)
+    if pressed && !held {
+        // WorkOS's form (the fake's): who is signing in
+        pressed = b.until(page, "!!document.querySelector('input[name=login_hint]')", wait)
+            && b.eval(page, "(document.querySelector('input[name=login_hint]').value = ${e2e.debug(email)}, document.querySelector('input[name=login_hint]').form.submit(), true)")? == js.yes(true)
+    }
+    let back = pressed && view(mut b, page, "($landed) && document.body.innerText.includes(${e2e.debug(email)})", wait)
+    let kept = !(sid is .Some(sid) && !(s.workos()?.held() == .Some(sid.clone())))
+    let seen = js.obj([
+        ("offered", js.of(offered)),
+        ("pressed", js.of(pressed)),
+        ("at", js.of(b.eval(page, "location.pathname + location.search")?)),
+        ("held", js.of(s.workos()?.held())),
+    ])
+    if sid is .Some(sid) {
+        let ended = api.external("${s.workos()?.url}/user_management/sessions/logout?session_id=$sid")?
+        if !(ended.status == 200 && s.workos()?.held().is_none()) { fail base.oops("letting WorkOS's held session go: $ended") }
+    }
+    b.close(page)?
+    let how = if held { "with WorkOS holding a session in the browser, is that account at once, keeps that session," } else { "with none held, asks who is signing in," }
+    s.ok("signed out at $path, Sign In, $how and lands back at $place", back && kept, seen)
+
+}
+
+/// Pictures of `page` at 1280 px and at a phone's 390 px,
+/// `{name}-{width}.png`, each after `scroll` (an expression) when named;
+/// then 1280 px again.
+priv fn shots_at(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, shots: str, name: str, scroll: Option<str>) needs { e2e.All } fails { base.Oops } {
+    for (width, height, mobile) in [(1280u32, 800u32, false), (390u32, 844u32, true)] {
+        b.viewport(page, width, height, mobile)?
+        if scroll is .Some(scroll) {
+            b.eval(page, scroll)?
+        }
+        e2e.sleep(os.ms(400))
+        let _ = (try b.screenshot(page, paths.join(shots, "$name-$width.png")))
+    }
+    b.viewport(page, 1280, 800, false)?
+}
+
+/// A page of the person signed in with `session`, open at `path`.
+priv fn page_of(mut b: fragment.e2e.browser.Browser, api: fragment.e2e.api.Api, session: str, path: str) -> fragment.e2e.browser.Page needs { e2e.All } fails { base.Oops } {
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let page = b.open("${api.base}$path")?
+    b.viewport(page, 1280, 800, false)?
+    page
+}
+
+/// What a page shows of buying, anywhere the shell offers it: a seat's
+/// button, a trial code, Get a seat, Pay again, Stripe's portal, seats for
+/// others, a pack; and any price in its text.
+priv const BUYS: str = "(() => { const shown = [...document.querySelectorAll('[data-plan], form.trial-code, a, button')].filter((e) => e.getClientRects().length); return { buys: shown.filter((e) => e.matches('[data-plan], form.trial-code') || /^(Get a seat|Start a trial|Pay again|Payment and invoices|Add seats for others|Buy )/.test(e.textContent)).map((e) => e.textContent), prices: document.body.innerText.match(/\\$\\d/g) ?? [] }; })()"
+
+/// A deployment's default plan is no org seat. Its person can buy a
+/// subscription from Settings without first becoming a guest; merely
+/// opening Checkout changes neither their plan nor their credit.
+priv fn default_plan_checkout(mut s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, api: fragment.e2e.api.Api, sells: bool, width: u32, shots: str) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(30)
+    let keys = api.person()?
+    let who = api.identity(keys)?
+    let mine = seat(api, keys)
+    if !(js.at(mine, "guest") == js.yes(false) && js.at(mine, "seat").is_null() && js.at(mine, "org").is_null()) { fail base.oops("a default plan, no org seat: ${e2e.said(mine)}") }
+    let before = ledger(api, keys)
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(keys))?
+    let page = page_of(mut b, api, session, "/settings")?
+    b.viewport(page, width, 844, width < 600)?
+    let shown = view(mut b, page, "location.pathname === '/settings' && (document.getElementById('settings-page')?.innerText ?? '').includes('given to everyone here')", wait)
+    let buying = b.eval(page, BUYS)?
+    let buy = "Buy an always-on seat, ${dollars(fragment.core.stripe.offer().seat_micros)?} a month"
+    s.ok(
+        if sells { "a default-plan person with no org is offered the priced subscription in Settings, but no credit pack or portal" } else { "with no Stripe, a default-plan person's Settings offer no purchase" },
+        shown && js.at(buying, "buys") == js.of(if sells { js.list([js.of(buy)]) } else { js.list([]) }),
+        buying,
+    )
+    if sells {
+        b.eval(page, "(document.querySelector('#settings-page [data-plan]')?.closest('section')?.scrollIntoView({ block: 'start' }), true)")?
+        let fits = b.eval(page, "(() => { const r = document.querySelector('#settings-page [data-plan]')?.getBoundingClientRect(); return !!r && r.width > 0 && r.left >= 0 && r.right <= innerWidth; })()")?
+        s.ok("at ${width}px, the subscription button fits the viewport", js.of(fits) == js.yes(true), fits)
+        b.screenshot(page, paths.join(shots, "default-plan-$width.png"))?
+        let requests = s.stripe()?.requests().len()
+        let customers = s.stripe()?.customers().len()
+        if !act_at(mut s, mut b, page, "the default-plan person's subscription", "#settings-page [data-plan=seat_always_on]") {
+            b.close(page)?
+            return
+        }
+        let checkout = b.until(page, "location.href.startsWith(${e2e.debug(s.stripe()?.url)})", wait)
+        if checkout {
+            b.screenshot(page, paths.join(shots, "default-plan-checkout-$width.png"))?
+        }
+        let asked = seq.after(s.stripe()?.requests(), requests).find({ r => r.path == "/v1/checkout/sessions" })
+        let correct = (asked is .Some(r) &&
+            r.form.get("mode") == .Some("subscription")
+                && r.form.get("line_items[0][quantity]") == .Some("1")
+                && r.form.get_view("metadata[fragment_person]") == .Some(who)
+                && r.form.get("metadata[fragment_kind]") == .Some("seat_always_on"))
+        let after = ledger(api, keys)
+        s.ok(
+            "the default-plan person's Settings open their own subscription Checkout; before payment no org, customer, plan or credit changes",
+            checkout && correct && seat(api, keys) == mine && s.stripe()?.customers().len() == customers && js.at(before, "plan") == js.at(after, "plan") && js.at(before, "purchasedMicros") == js.at(after, "purchasedMicros") && js.at(before, "availableMicros") == js.at(after, "availableMicros"),
+            js.obj([
+                ("checkout", js.of(checkout)),
+                ("correct", js.of(correct)),
+                ("seat", js.of(seat(api, keys))),
+                ("plan", js.of(js.at(after, "plan"))),
+            ]),
+        )
+    }
+    b.close(page)?
+
+}
+
+priv const CLOSED: str = "Finite isn't open for new seats yet."
+
+priv fn sells_nothing_switch(back: str) -> std.json.Value needs { e2e.All } {
+    js.list([js.of("/auth/switch?return=${fragment.e2e.api.url_enc(back)}"), js.text("post"), js.text("Use another account")])
+}
+
+/// A deployment that sells nothing (no Stripe: billing off, as finite.chat
+/// launched; `Shape::SellsNothing`): `GET /api/seat` offers nothing, and a
+/// guest's welcome, Billing, and home beside what was shared with them
+/// show no price and nothing to buy: that seats are not open, who is
+/// signed in, and Use another account.
+priv fn sells_nothing(mut s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, api: fragment.e2e.api.Api, guest: |fragment.e2e.api.Api, str| -> Result<fragment.nip98.Keys, base.Oops>, shots: str) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(30)
+    let gus = guest(api, "billing-page-closed")?
+    let email = fragment.e2e.api.Api.email_of(gus)
+    let said = js.list([js.of(fragment.e2e.lanes.shell.no_seat_said(email))])
+    let mine = seat(api, gus)
+    s.ok("with no Stripe, GET /api/seat sells nothing: its offer is null", js.at(mine, "guest") == js.yes(true) && mine.get_view("offer") == .Some(std.json.Value.Null), mine)
+    let session = api.sign_in(email)?
+    let page = page_of(mut b, api, session, "/")?
+    let welcomed = view(mut b, page, "location.pathname === '/welcome' && !document.getElementById('first-run').hidden && document.getElementById('first-run-card').innerText.includes(${e2e.debug(CLOSED)})", wait)
+    let _ = (try b.screenshot(page, paths.join(shots, "0-welcome-sells-nothing.png")))
+    let welcome = js.obj([("buying", js.of(b.eval(page, BUYS)?)), ("who", js.of(b.eval(page, fragment.e2e.lanes.shell.NO_SEAT_SEEN)?))])
+    b.eval(page, "(location.assign('/settings'), true)")?
+    let billed = view(mut b, page, "location.pathname === '/settings' && /You are a guest/.test(document.getElementById('settings-page').innerText) && document.getElementById('settings-page').innerText.includes(${e2e.debug(CLOSED)})", wait)
+    let billing = js.obj([("buying", js.of(b.eval(page, BUYS)?)), ("who", js.of(b.eval(page, fragment.e2e.lanes.shell.NO_SEAT_SEEN)?))])
+    b.close(page)?
+    let none = js.obj([("buys", js.list([])), ("prices", js.list([]))])
+    s.ok(
+        "with no Stripe, a new guest's welcome and Billing show no price and nothing to buy (no seat, trial code or Get a seat): that Finite isn't open for new seats yet, who is signed in, and Use another account",
+        welcomed
+            && billed
+            && js.at(welcome, "buying") == js.of(none)
+            && js.at(billing, "buying") == js.of(none)
+            && js.at(js.at(welcome, "who"), "said") == js.of(said)
+            && js.at(js.at(billing, "who"), "said") == js.of(said)
+            && js.at(js.at(welcome, "who"), "switches") == js.list([js.of(sells_nothing_switch("/welcome"))])
+            && js.at(js.at(billing, "who"), "switches") == js.list([js.of(sells_nothing_switch("/settings")), js.of(sells_nothing_switch("/settings"))]),
+        js.obj([("welcome", js.of(welcome)), ("billing", js.of(billing))]),
+    )
+    // shared something, a guest is home beside it, told the same
+    let owner = api.person()?
+    let made = api.signed(owner, "POST", "/api/fragments", .Some(js.obj([("label", js.of("closed-${e2e.key().pubkey_hex()[..6]}")), ("template", js.text("todo"))])))?
+    if !(made.status == 200) { fail base.oops("making the app to share: $made") }
+    let app = "${(js.at(made.body, "name").as_str() ?? "")}"
+    let r = api.signed(owner, "POST", "/api/f/$app/invites", .Some(js.obj([("email", js.of(email)), ("role", js.text("editor"))])))?
+    let yes = api.signed(gus, "POST", "/api/invites/$app/accept", .Some(js.obj([])))?
+    if !(r.status == 200 && yes.status == 200) { fail base.oops("sharing it with the guest, and their yes: $r $yes") }
+    let page = page_of(mut b, api, session, "/")?
+    let home = view(mut b, page, "location.pathname === '/' && !!document.querySelector('.viewer iframe[data-fragment=${e2e.debug(app)}]') && (document.getElementById('notice')?.innerText ?? '').includes(${e2e.debug(CLOSED)})", wait)
+    let seen = js.obj([
+        ("buying", js.of(b.eval(page, BUYS)?)),
+        ("row", js.of(b.eval(page, "[...document.querySelectorAll('#notice .notice-row > *')].map((e) => e.textContent)")?)),
+    ])
+    b.close(page)?
+    s.ok(
+        "with no Stripe, a guest home beside what was shared with them is told seats are not open, beside Use another account alone: no price, no Get a seat",
+        home && js.at(seen, "buying") == js.of(none) && js.at(seen, "row") == js.list([js.text("Use another account")]),
+        seen,
+    )
+
+}
+
+priv fn billing_page_guest(operator: fragment.nip98.Keys, api: fragment.e2e.api.Api, id: str) -> fragment.nip98.Keys needs { e2e.All } fails { base.Oops } {
+    let keys = api.person()?
+    let who = api.identity(keys)?
+    let r = api.signed(operator, "POST", "/api/ledger/$who/plan", .Some(js.obj([("id", js.of(id)), ("plan", js.text("guest"))])))?
+    if !(r.status == 200) { fail base.oops("making a guest: $r") }
+    keys
+}
+
+priv fn billing_page_text(mut b: fragment.e2e.browser.Browser, p: fragment.e2e.browser.Page) -> str needs { e2e.All } {
+    (((try b.eval(p, "document.getElementById('settings-page')?.innerText ?? ''"))).map({ move v => "${(v.as_str() ?? "")}" }).ok() ?? "")
+}
+
+// its words come by the platform's reason, not its status (#481
+// review): a code that has ended, and then, Stripe refusing Checkout
+// (a 400, as a 4xx of Stripe's is to the person), a valid code and the
+// seat each say Checkout did not open, neither "ended" nor "not on sale"
+priv fn billing_page_made(api: fragment.e2e.api.Api, s: fragment.e2e.Suite, name: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(s.operator, "POST", "/api/admin/trials", .Some(js.obj([("name", js.of(name)), ("kind", js.text("seat_always_on")), ("days", js.of(30i64)), ("capacity", js.of(5i64))])))?
+}
+
+priv fn billing_page_trial(code: str) -> str {
+    "(() => { const f = document.querySelector('#first-run-card form.trial-code'); if (!f) return false; f.querySelector('input').value = ${e2e.debug(code)}; f.requestSubmit(); return true; })()"
+}
+
+priv fn billing_page_error_is(text: str) -> str {
+    "[...document.querySelectorAll('#first-run-card .form-error')].some((e) => !e.hidden && e.textContent === ${e2e.debug(text)})"
+}
+
+priv fn billing_page_has(buttons: std.json.Value, t: str) -> bool {
+    (js.array(buttons) is .Some(l) && l.contains(js.of(t)))
+}
+
+priv fn billing_page_purchased(gus: fragment.nip98.Keys, api: fragment.e2e.api.Api) -> i64 needs { e2e.All } {
+    (js.at(ledger(api, gus), "purchasedMicros").as_i64() ?? 0)
+}
+
+priv fn billing_page_typed(form: str, email: str) -> str {
+    "(() => { const f = [...document.querySelectorAll('#settings-page form')].find((f) => f.textContent.includes(${e2e.debug(form)})); f.querySelector('input[type=email]').value = ${e2e.debug(email)}; f.requestSubmit(); return true; })()"
+}
+
+/// A new person's first run, and Billing, in Chrome (cell/shell/shell.js
+/// `welcome`, billing.js): a new guest lands on the welcome, never
+/// settings: what this is, the one seat and a trial code. A guest's
+/// Billing in settings links to it. Checkout left by its Back comes back
+/// to it, saying so; a trial code that is none is said there. Paid on
+/// Stripe's page (the fake's), Checkout's return comes back to it, applies
+/// the seat and makes their first agent; that return again goes home.
+/// Billing then manages the seat: its org's seats wait until they ask for
+/// seats for others, they add one, and buy credit. A guest an org offers a
+/// seat sees the offer first on the welcome, accepts it, and goes on to
+/// their first run. An invited guest lands on what was shared with them,
+/// titled as its owner titled it, a seat offered beside it. Another's
+/// Checkout returned is refused, and leads back to the seats; the node
+/// restarts while a buyer is at Checkout, no webhook comes, and the return
+/// alone seats them; a reload mid-wait makes nothing twice, and the webhook
+/// come late changes nothing. A trial mailed brings a signed-out person
+/// through sign-in and back with its code. A guest given a seat goes
+/// straight to the first run. Stripe's pages are the fake's own. A step
+/// that acts on the page does so only on what is there: one that finds
+/// nothing is a FAIL saying where the page is and what it has, not an
+/// error thrown in the page.
+pub fn billing_page(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("billing-page", [fragment.e2e.needs.Need.Chrome, fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Deployment, fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Computers]) {
+        return
+    }
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the welcome and Billing's page (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let shots = s.dir("billing-page")?
+    let wait = os.secs(30)
+    let op_session = api.sign_in("operator@e2e.test")?
+    let _ = (try api.approve(op_session, s.operator))
+    // a guest: the e2e's people are seats, so an operator makes one a guest
+    let operator = s.operator.clone()
+    // ---- a deployment that sells nothing, on a node of its own; then this one again
+    s.stop()?
+    let off = s.start_selling_nothing()?
+    let checked: Result<(), base.Oops> = (try sells_nothing(mut s, mut b, off, { api, id => (try billing_page_guest(operator, api, id)) }, shots))
+    let default_closed: Result<(), base.Oops> = (try default_plan_checkout(mut s, mut b, off, false, 1280, shots))
+    s.stop()?
+    s.start(false)?
+    checked?
+    default_closed?
+    // what is sold, as core has it: every price a page shows is these
+    let offer = fragment.core.stripe.offer()
+    let (seat_price, pack) = (dollars(offer.seat_micros)?, dollars(offer.pack_micros)?)
+    default_plan_checkout(mut s, mut b, api, true, 1280, shots)?
+    default_plan_checkout(mut s, mut b, api, true, 390, shots)?
+
+    // ---- a new guest: the welcome, never settings
+    let gus = billing_page_guest(operator, api, "billing-page-guest")?
+    let mine = seat(api, gus)
+    s.ok(
+        "GET /api/seat says who is a guest (a guest's plan, no seat) and what is sold, at core's prices",
+        js.at(mine, "guest") == js.yes(true)
+            && js.at(mine, "seat").is_null()
+            && js.at(mine, "offer") == js.obj([
+                ("kind", js.text("seat_always_on")),
+                ("seatMicros", js.of(offer.seat_micros)),
+                ("includedMicros", js.of(offer.included_micros)),
+                ("packMicros", js.of(offer.pack_micros)),
+            ]),
+        mine,
+    )
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(gus))?
+    let page = page_of(mut b, api, session, "/")?
+    let welcomed = view(mut b, page, WELCOMED, wait)
+    let _ = (try b.screenshot(page, paths.join(shots, "1-welcome.png")))
+    let seen = b.eval(page, SEEN)?
+    s.ok(
+        "a new guest's first run is the welcome, never settings: what this is, the one seat sold ($seat_price a month, always on, $seat_price of monthly credit, on its ticket), a trial code, what more credit costs, the import's place kept hidden, and who is signed in",
+        welcomed
+            && js.at(seen, "layout") == js.yes(false)
+            && js.at(seen, "plans") == js.list([js.text("seat_always_on")])
+            && js.at(seen, "trial") == js.text("")
+            && js.at(seen, "importing") == js.text("hidden")
+            && js.at(seen, "errors") == js.list([])
+            && (js.at(seen, "card").as_str() is .Some(t) &&
+                t.contains("Welcome to Finite")
+                    && t.contains("Superintelligent agents for you and your organization")
+                    && t.contains("$seat_price / month")
+                    && t.contains("Always on")
+                    && t.contains("$seat_price in monthly usage credit")
+                    && t.contains("Secure Stripe checkout")
+                    && t.contains("$pack a pack")
+                    && t.contains(fragment.e2e.api.Api.email_of(gus))
+                    && t.contains("Sign out")
+                    && !t.contains("Not now")),
+        seen,
+    )
+    // settings' Billing manages a seat; a guest's links to the welcome
+    b.eval(page, "(location.assign('/settings'), true)")?
+    let billing = view(mut b, page, "location.pathname === '/settings' && document.querySelector('#settings-page h2')?.textContent === 'Billing' && /You are a guest/.test(document.getElementById('settings-page').innerText)", wait)
+    let offered = b.eval(
+        page,
+        "({ links: [...document.querySelectorAll('#settings-page a')].filter((a) => a.textContent === 'Get a seat').map((a) => a.getAttribute('href')), buys: [...document.querySelectorAll('#settings-page button, #settings-page input')].map((b) => b.textContent || b.placeholder).filter((t) => /seat|trial/i.test(t)), headings: [...document.querySelectorAll('#settings-page h2')].map((h) => h.textContent), warned: [...document.querySelectorAll('.settings-warning')].map((w) => w.textContent) })",
+    )?
+    s.ok(
+        "a guest's Billing in settings sells nothing itself: it names the one seat's price, its Get a seat is the welcome's, and nothing a guest has no use for shows (a computer, agents, skills, connections)",
+        billing
+            && billing_page_text(mut b, page).contains("A seat, $seat_price a month")
+            && js.at(offered, "links") == js.list([js.text("/welcome")])
+            && js.at(offered, "buys") == js.list([])
+            && js.at(offered, "warned") == js.list([])
+            && (js.array(js.at(offered, "headings")) is .Some(h) && ["Computer", "Agents", "Skills", "Connections"].all({ x => !h.contains(js.of(x)) })),
+        offered,
+    )
+    if !act(mut s, mut b, page, "settings' Get a seat", click_text("#settings-page a", "Get a seat"))? {
+        return
+    }
+    let back = view(mut b, page, WELCOMED, wait)
+
+    // ---- invalid: Checkout left by its Back; a trial code that is none
+    if !act(mut s, mut b, page, "the welcome's seat", click("#first-run-card [data-plan=seat_always_on]"))? {
+        return
+    }
+    let at_stripe = b.until(page, "location.href.startsWith(${e2e.debug(s.stripe()?.url)})", wait)
+    if !act_at(mut s, mut b, page, "Stripe's Back", "#back") {
+        return
+    }
+    let canceled = view(mut b, page, "$WELCOMED && location.search === '' && /Checkout was canceled: nothing was bought/.test(document.getElementById('first-run-card').innerText)", wait)
+    let _ = (try b.screenshot(page, paths.join(shots, "2-canceled.png")))
+    s.ok(
+        "Get a seat there opens the welcome; its seat goes to Stripe's Checkout, whose Back comes back to the welcome, saying nothing was bought, the seat offered again",
+        back && at_stripe && canceled && js.at(seat(api, gus), "seat").is_null(),
+        js.obj([("seen", js.of(b.eval(page, SEEN)?)), ("seat", js.of(seat(api, gus)))]),
+    )
+    let legal = b.eval(
+        page,
+        "(() => { const f = document.querySelector('#first-run .page-footer'); return { shown: !!f && f.getClientRects().length > 0, links: [...(f?.querySelectorAll('a[href^=\"/\"]') ?? [])].filter((a) => /^(Privacy Policy|Terms)$/.test(a.textContent)).map((a) => [a.textContent, a.getAttribute('href'), a.target]) }; })()",
+    )?
+    s.ok(
+        "the welcome's footer names Finite's Privacy Policy and Terms, each in a tab of its own",
+        js.of(legal) == js.obj([
+            ("shown", js.yes(true)),
+            ("links", js.list([js.list([js.text("Privacy Policy"), js.text("/privacy"), js.text("_blank")]), js.list([js.text("Terms"), js.text("/terms"), js.text("_blank")])])),
+        ]),
+        legal,
+    )
+    let typed = "(() => { const f = document.querySelector('#first-run-card form.trial-code'); if (!f) return false; f.querySelector('input').value = 'ZZZZ-ZZZZ-ZZZZ-ZZZZ'; f.requestSubmit(); return true; })()"
+    if !act(mut s, mut b, page, "the welcome's trial code", typed)? {
+        return
+    }
+    let refused = b.until(
+        page,
+        "[...document.querySelectorAll('#first-run-card .form-error')].some((e) => !e.hidden && e.textContent === \"That trial code isn't one we know. Check it and try again.\") && !document.getElementById('first-run-card').innerText.includes('no such trial code')",
+        wait,
+    )
+    let seen = b.eval(page, SEEN)?
+    let _ = (try b.screenshot(page, paths.join(shots, "3-no-such-code.png")))
+    s.ok(
+        "a trial code that is none is said on the welcome in plain words (never the platform's), which stays, its choices open again; nothing is bought",
+        refused && js.at(seen, "path") == js.text("/welcome") && js.at(seen, "enabled") == js.yes(true) && js.at(seat(api, gus), "seat").is_null(),
+        seen,
+    )
+    let valid = billing_page_made(api, s, "billing-page valid")?
+    let ended = billing_page_made(api, s, "billing-page ended")?
+    let ended_off = api.signed(s.operator, "PATCH", "/api/admin/trials/${(js.at(ended.body, "id").as_str() ?? "")}", .Some(js.obj([("revision", js.of(1i64)), ("active", js.yes(false))])))?
+    let said: Vec<(str, bool)> = []
+    b.eval(page, billing_page_trial((js.at(ended.body, "code").as_str() ?? "")))?
+    said.push(("an ended code", b.until(page, billing_page_error_is("That trial code has ended."), wait)))
+    s.stripe()?.refuse("POST", "/v1/checkout/sessions", .Some(400))
+    b.eval(page, billing_page_trial((js.at(valid.body, "code").as_str() ?? "")))?
+    said.push(("a valid code, Stripe refusing", b.until(page, "${billing_page_error_is("Checkout didn't open. Try again in a moment.")} && document.querySelector('#first-run-card [data-plan]')?.disabled === false", wait)))
+    b.eval(page, "(document.querySelector('#first-run-card .form-error').textContent = '', true)")?
+    b.eval(page, click("#first-run-card [data-plan=seat_always_on]"))?
+    said.push(("the seat, Stripe refusing", b.until(page, billing_page_error_is("Checkout didn't open. Try again in a moment."), wait)))
+    s.stripe()?.refuse("POST", "/v1/checkout/sessions", .None)
+    s.ok(
+        "a trial code that has ended says so; with Stripe refusing Checkout, a valid code and the seat each say Checkout didn't open, to try again: the words come by the platform's reason, never its status",
+        valid.status == 200 && ended_off.status == 200 && said.all({ pair => let (_, ok) = pair; ok }),
+        js.obj([
+            ("said", js.of(said.map({ pair => let (what, ok) = pair; js.obj([("what", js.of(what)), ("said", js.of(ok))]) }))),
+            ("seen", js.of(b.eval(page, SEEN)?)),
+        ]),
+    )
+    // a seat's Checkout return that names no payment: said plainly, with
+    // Try again and Choose a seat, which goes back to the welcome
+    b.eval(page, "(location.assign('/welcome?checkout=cs_e2e_nonesuch'), true)")?
+    let unfound = view(
+        mut b,
+        page,
+        "(() => { const c = document.getElementById('first-run-card'); const e = c?.querySelector('.form-error'); return !!e && !e.hidden && e.textContent === \"This payment wasn't found. Choose a seat to start again.\" && !c.innerText.includes('Stripe') && [...c.querySelectorAll('button')].some((b) => !b.hidden && b.textContent === 'Try again'); })()",
+        wait,
+    )
+    let card = b.eval(page, "document.getElementById('first-run-card')?.innerText ?? ''")?
+    b.eval(page, click_text("#first-run-card button", "Choose a seat"))?
+    let chosen = view(mut b, page, WELCOMED, wait)
+    s.ok(
+        "a seat's Checkout return that names no payment says so in plain words (never the platform's), with Try again, and Choose a seat goes back to the welcome",
+        unfound && chosen && js.at(seat(api, gus), "seat").is_null(),
+        card,
+    )
+
+    // ---- valid: the $200 seat paid; its return is the welcome's, then the first run
+    if !act(mut s, mut b, page, "the welcome's $200 seat", click("#first-run-card [data-plan=seat_always_on]"))? {
+        return
+    }
+    let at_stripe = b.until(page, "location.href.startsWith(${e2e.debug(s.stripe()?.url)})", wait)
+    let paid = "${(b.eval(page, "location.pathname.split('/').pop()")?.as_str() ?? "")}"
+    if !act_at(mut s, mut b, page, "Stripe's Pay", "form button") {
+        return
+    }
+    let seated = view(mut b, page, SEATED, wait)
+    let _ = (try b.screenshot(page, paths.join(shots, "4-paid-creating.png")))
+    let made = s.eventually(wait, { => owned(api, gus, "agent") == 1 && owned(api, gus, "chat") == 1 })
+    let mine = seat(api, gus)
+    s.ok(
+        "paid, Checkout's return comes back to the welcome: it applies the seat (a $200 always-on seat), takes its query off, and the first run goes on to their agent and its chat, a seat's creates",
+        at_stripe && seated && made && js.at(js.at(mine, "seat"), "kind") == js.text("seat_always_on") && js.at(js.at(mine, "seat"), "good") == js.yes(true),
+        js.obj([("seen", js.of(b.eval(page, SEEN)?)), ("seat", js.of(mine))]),
+    )
+    // ---- replay: that return again, its first run made, goes home
+    let purchased = js.at(ledger(api, gus), "purchasedMicros").clone()
+    b.eval(page, "(location.assign(${e2e.debug("/welcome?checkout=$paid")}), true)")?
+    let home = view(mut b, page, "location.pathname === '/' && location.search === '' && document.getElementById('first-run').hidden && !document.getElementById('layout').hidden && !!document.querySelector('#frames iframe[data-fragment]')", wait)
+    let again = seat(api, gus)
+    s.ok(
+        "Checkout's return again goes home to their chat: the seat as it was, nothing made or credited twice",
+        home && js.at(again, "seat") == js.at(mine, "seat") && owned(api, gus, "agent") == 1 && owned(api, gus, "chat") == 1 && js.at(ledger(api, gus), "purchasedMicros") == js.of(purchased),
+        js.obj([("seat", js.of(again)), ("at", js.of(b.eval(page, "location.pathname + location.search")?))]),
+    )
+
+    // ---- Billing manages the seat from here
+    b.eval(page, "(location.assign('/settings'), true)")?
+    let held = "Always-on seat, $seat_price a month"
+    let managed = view(
+        mut b,
+        page,
+        "location.pathname === '/settings' && (document.getElementById('settings-page')?.innerText ?? '').includes(${e2e.debug(held)}) && [...document.querySelectorAll('#settings-page button')].some((b) => b.textContent === 'Add seats for others')",
+        wait,
+    )
+    for scheme in ["light", "dark"] {
+        b.color_scheme(page, scheme)?
+        shots_at(mut b, page, shots, "5-billing-$scheme", .Some("document.querySelector('[data-credit]')?.scrollIntoView({ block: 'center' })"))?
+    }
+    b.color_scheme(page, "light")?
+    let bar = b.eval(page, "Number(document.querySelector('[data-credit] [role=progressbar]')?.getAttribute('aria-valuemax'))")?
+    s.ok(
+        "Billing shows the seat price as the monthly limit while the ledger keeps the included grant",
+        bar == js.of(offer.seat_micros) && js.at(ledger(api, gus), "includedGrantedMicros") == js.of(offer.included_micros),
+        js.obj([("limit", js.of(bar)), ("shown", js.of(billing_page_text(mut b, page)))]),
+    )
+    let shown = billing_page_text(mut b, page)
+    let buttons = b.eval(page, "[...document.querySelectorAll('#settings-page button')].map((b) => b.textContent)")?
+    let alone = b.eval(page, "!document.querySelector('.billing-seats') && ![...document.querySelectorAll('#settings-page h2')].some((h) => h.textContent.startsWith('Org'))")?
+    let warned = b.eval(page, "[...document.querySelectorAll('.settings-warning')].map((w) => w.textContent)")?
+    s.ok(
+        "their Billing shows their seat, an always-on seat at $seat_price a month: an org of one shows no org's table, only its invoices and seats for others, and no first run of its own",
+        managed && alone == js.yes(true) && js.of(warned) == js.list([]) && billing_page_has(buttons, "Payment and invoices") && billing_page_has(buttons, "Add seats for others") && !billing_page_has(buttons, "Make your first agent") && !billing_page_has(buttons, "Buy an always-on seat, $seat_price a month"),
+        js.obj([("shown", js.of(shown)), ("buttons", js.of(buttons)), ("warned", js.of(warned))]),
+    )
+    // ---- their seat lapsed (FIN-458): the band over their Settings says so
+    // in Settings' words, Pay again theirs (their org's admin, seats sold),
+    // told live; its subscription unpaid a moment, then paid again
+    let gus_org = "${(js.at(js.at(js.at(seat(api, gus), "seat"), "org"), "id").as_str() ?? "")}"
+    let gus_sub = subscription_of(s, gus_org)? ?? fail base.oops("their subscription")
+    s.stripe()?.set_status(gus_sub, "unpaid") catch { e => fail base.oops("$e") }
+    let row = "#computer-notices .computer-notice[data-id='seat']"
+    let told = b.until(page, "!!document.querySelector(${e2e.debug(row)})", wait)
+    let said = b.eval(page, "document.querySelector(${e2e.debug(row)})?.innerText ?? ''")?
+    for (w, h, mobile) in [(1280u32, 800u32, false), (390, 844, true)] {
+        for scheme in ["light", "dark"] {
+            b.viewport(page, w, h, mobile)?
+            b.color_scheme(page, scheme)?
+            e2e.sleep(os.ms(400))
+            let _ = (try b.screenshot(page, paths.join(shots, "seat-lapsed-$w-$scheme.png")))
+        }
+    }
+    b.viewport(page, 1280, 800, false)?
+    b.color_scheme(page, "light")?
+    s.ok(
+        "their seat lapsed (unpaid): the band over their Settings says so, told live, in Settings' words, with Pay again",
+        told && (said.as_str() is .Some(t) && t.contains("Your seat lapsed") && t.contains("Your agents are stopped. Nothing of yours is gone.") && t.contains("Pay again")),
+        said,
+    )
+    s.stripe()?.set_status(gus_sub, "active") catch { e => fail base.oops("$e") }
+    let back = b.until(page, "!document.querySelector(${e2e.debug(row)})", wait)
+    s.ok("paid again, it is told no more", back, b.eval(page, "document.getElementById('computer-notices').innerText")?)
+    if !act(mut s, mut b, page, "Billing's Add seats for others", click_text("#settings-page button", "Add seats for others"))? {
+        return
+    }
+    let asked = b.until(page, "!!document.querySelector('.billing-seats') && [...document.querySelectorAll('#settings-page form')].some(f => f.textContent.includes('Add a seat'))", wait)
+    s.ok("asked, their org's seats show: theirs alone, and a seat to add by email", asked, billing_page_text(mut b, page))
+    let teammate = "billing-page-mate-${e2e.key().pubkey_hex()[..8]}@e2e.test"
+    let typed = "(() => { const f = [...document.querySelectorAll('#settings-page form')].find(f => f.textContent.includes('Add a seat')); if (!f) return false; f.querySelector('input[type=email]').value = ${e2e.debug(teammate)}; f.requestSubmit(); return true; })()"
+    if !act(mut s, mut b, page, "Billing's Add a seat", typed)? {
+        return
+    }
+    let added = b.until(page, "[...document.querySelectorAll('.billing-seats tr')].some(r => r.textContent.includes(${e2e.debug(teammate)}) && r.textContent.includes('invited'))", wait)
+    let unasked = b.eval(page, "![...document.querySelectorAll('#settings-page button')].some((b) => b.textContent === 'Add seats for others')")?
+    s.ok("as its admin they add a seat by email: it waits, invited, and their org's seats now show unasked", added && unasked == js.yes(true), billing_page_text(mut b, page))
+    let before = (js.at(ledger(api, gus), "purchasedMicros").as_i64() ?? 0)
+    let buy = "Buy $pack of credit"
+    if !act(mut s, mut b, page, "Billing's $buy", click_text("#settings-page button", buy))? {
+        return
+    }
+    let at_stripe = b.until(page, "location.href.startsWith(${e2e.debug(s.stripe()?.url)})", wait)
+    if !act_at(mut s, mut b, page, "Stripe's Pay", "form button") {
+        return
+    }
+    let credited = view(mut b, page, "location.pathname === '/settings' && /Paid: the credit is yours/.test(document.getElementById('settings-page')?.innerText ?? '')", wait)
+    s.ok(
+        "they buy $pack of credit on Stripe's page, and it is theirs as they land back in settings",
+        at_stripe && credited && js.at(ledger(api, gus), "purchasedMicros").as_i64() == .Some(before + offer.pack_micros),
+        ledger(api, gus),
+    )
+    b.close(page)?
+    // ---- Checkout's return settles once for every load of settings (#461
+    // review): its POST held before it is sent, and settings opened again
+    // meanwhile (the query gone); let go, the settings shown read the
+    // ledger after it and say how it went. Its webhook held, so the return
+    // alone applies it.
+    s.stripe()?.hold_events(true)
+    let r = api.signed(gus, "POST", "/api/billing/packs", .Some(js.obj([])))?
+    let session = "${(js.at(r.body, "session").as_str() ?? "")}"
+    s.stripe()?.complete(session) catch { e => fail base.oops("$e") }
+    let before = ledger(api, gus)
+    let bought = billing_page_purchased(gus, api)
+    let expected = 2 * (js.at(before, "includedMicros").as_i64() ?? 0) + bought + offer.pack_micros
+    let (paid, seen) = held_return(mut b, api, session, wait)?
+    let shown = (js.at(seen, "text").as_str() ?? "")
+    let credit = credit_shown(shown)
+    // (their computer's use may meter a few micro-dollars meanwhile: the
+    // pack's $25 is what must be there)
+    s.ok(
+        "a pack's return whose settling answers after settings were opened again: the settings shown say it was paid, and their credit has its $pack",
+        paid && billing_page_purchased(gus, api) == bought + offer.pack_micros && shown.contains("Paid: the credit is yours.") && (credit is .Some(c) && (c - expected).abs() < 1_000_000),
+        js.obj([("seen", js.of(seen)), ("before", js.of(before)), ("credit", js.of(credit))]),
+    )
+    s.stripe()?.release_events(false)
+    let (settled, seen) = held_return(mut b, api, "cs_e2e_nonesuch", wait)?
+    s.ok(
+        "a return that is refused, answering after settings were opened again: the settings shown say the purchase is not here yet",
+        settled && (js.at(seen, "text").as_str() is .Some(t) && t.contains(NOT_HERE)),
+        seen,
+    )
+
+    // ---- a pack's return that is not applied (one Stripe never made) is
+    // said in plain words, what to do, and where to get help (the
+    // deployment's link: put in the page's read of the computers, as the
+    // local node names none); the platform's words go to the console
+    let refused = api.signed(gus, "POST", "/api/billing/sessions/cs_e2e_nonesuch", .Some(js.obj([])))?
+    let page = b.open_with_script("${api.base}/settings?pack=cs_e2e_nonesuch", HELP_AND_CONSOLE)?
+    let told = view(mut b, page, "(document.getElementById('settings-page')?.innerText ?? '').includes(${e2e.debug(NOT_HERE)})", wait)
+    let seen = b.eval(
+        page,
+        "({ text: document.getElementById('settings-page').innerText, help: [...document.querySelectorAll('#settings-page a')].find((a) => a.textContent === 'get help')?.getAttribute('href') ?? null, warned: window.__warned })",
+    )?
+    let said = (js.at(seen, "text").as_str() ?? "")
+    let warned = (js.array(js.at(seen, "warned")) is .Some(l) && l.any({ w => (w.as_str() is .Some(w) && w.contains(refused.message())) }))
+    s.ok(
+        "a pack's return that is not applied says so plainly: not here yet, the credit arrives within minutes if they were charged, and where to get help; the platform's words go to the console, never the page",
+        refused.status == 404 && told && said.contains("$NOT_HERE If it doesn't, get help.") && !said.contains(refused.message()) && js.at(seen, "help") == js.text("mailto:help@e2e.test") && warned,
+        js.obj([("seen", js.of(seen)), ("platform", js.of(refused.message()))]),
+    )
+    b.close(page)?
+
+    // ---- every Billing and Org control whose call fails says so in plain
+    // words, never the platform's (which go to the console): each refused
+    // once by the page's fetch, by the status that picks its words
+    let page = b.open("${api.base}/settings")?
+    let ready = view(mut b, page, "!!document.querySelector('.billing-seats') && [...document.querySelectorAll('#settings-page label')].some((l) => l.textContent.includes('Let my computer sleep'))", wait)
+    b.eval(page, REFUSE_BILLING)?
+    let steps = [
+        ("the sleep switch", "{ status: 503 }", "([...document.querySelectorAll('#settings-page label')].find((l) => l.textContent.includes('Let my computer sleep')).querySelector('input').click(), true)", "That wasn't changed. Try again in a moment."),
+        ("Buy credit, Stripe refusing", "{ status: 400, reason: 'stripe_refused' }", click_text("#settings-page button", "Buy $pack of credit"), "Checkout didn't open. Try again in a moment."),
+        ("Payment and invoices", "{ status: 503 }", click_text("#settings-page button", "Payment and invoices"), "Payment and invoices didn't open. Try again in a moment."),
+        (
+            "Remove seat, the org's last paid one",
+            "{ status: 400, reason: 'last_paid_seat' }",
+            "([...document.querySelectorAll('.billing-seats tr')].find((r) => r.textContent.includes(${e2e.debug(teammate)})).querySelector('button').click(), true)",
+            ("This is your org's last paid seat: to end it, cancel the subscription in Payment and invoices."),
+        ),
+        ("Add a seat, offers used up today", "{ status: 429, reason: 'offers_per_day' }", billing_page_typed("Add a seat", "billing-page-more@e2e.test"), "Your org has sent as many offers as it can today. Try again tomorrow."),
+        ("Add an admin", "{ status: 503 }", billing_page_typed("Add an admin", "billing-page-admin@e2e.test"), "No admin's place was offered to billing-page-admin@e2e.test. Try again in a moment."),
+    ]
+    let said: Vec<std.json.Value> = []
+    for (what, next, act, want) in steps {
+        b.eval(page, "(window.__next = $next, true)")?
+        b.eval(page, act)?
+        let shown = b.until(page, "[...document.querySelectorAll('#settings-page .billing-note')].some((n) => n.textContent === ${e2e.debug(want)})", wait)
+        said.push(js.obj([("what", js.of(what)), ("said", js.of(shown))]))
+    }
+    let seen = b.eval(page, "({ notes: [...document.querySelectorAll('#settings-page .billing-note')].map((n) => n.textContent), server: document.body.innerText.includes('the platform said this for the test'), warned: window.__warned.filter((w) => w.includes('the platform said this for the test')).length })")?
+    s.ok(
+        "every Billing and Org control whose call fails says what happened and what to do, in plain words by its refusal; the platform's words go to the console, never the page",
+        ready && said.all({ x => js.at(x, "said") == js.yes(true) }) && js.at(seen, "server") == js.yes(false) && js.at(seen, "warned") == js.of(6i64),
+        js.obj([("steps", js.of(said)), ("seen", js.of(seen))]),
+    )
+    b.close(page)?
+
+    // ---- a stale two-admin view (#481 review): an org whose subscription
+    // has ended, its payer and another admin, and a member; the other admin
+    // steps down while the payer's settings still show them both; the
+    // payer's own Not admin is then refused as the last admin, and says to
+    // make someone else an admin first (never to cancel a subscription)
+    let pat = api.person()?
+    let pat_org = buys(s, api, pat)?
+    let pat_sub = subscription_of(s, pat_org)? ?? fail base.oops("the payer's subscription")
+    let ben = api.person()?
+    let r = api.signed(pat, "POST", "/api/org/admins", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(ben)))])))?
+    answer(api, ben, (js.at(js.at(r.body, "admin"), "id").as_str() ?? ""), "accept")?
+    let cal = api.person()?
+    let r = api.signed(pat, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(cal)))])))?
+    answer(api, cal, (js.at(js.at(r.body, "seat"), "id").as_str() ?? ""), "accept")?
+    s.stripe()?.set_status(pat_sub, "canceled") catch { e => fail base.oops("$e") }
+    let ended = s.eventually(PUSHED, { => js.at(js.at(seat(api, pat), "seat"), "good") == js.yes(false) })
+    let pat_session = api.sign_in(fragment.e2e.api.Api.email_of(pat))?
+    let page = page_of(mut b, api, pat_session, "/settings")?
+    let own_row = "[...document.querySelectorAll('.billing-seats tr')].find((r) => r.textContent.includes(${e2e.debug(fragment.e2e.api.Api.email_of(pat))}))"
+    let step_down = "[...($own_row)?.querySelectorAll('button') ?? []].find((b) => b.textContent === 'Not admin')"
+    let both = view(mut b, page, "!!$step_down", wait)
+    let org_view = api.signed(ben, "GET", "/api/org", .None)?
+    let ben_id = api.identity(ben)?
+    let ben_row = "${(js.items(js.at(org_view.body, "members")).find({ m => js.at(m, "person") == js.of(ben_id) }).and_then({ move m => js.at(m, "id").as_str() }) ?? "")}"
+    let stepped = api.signed(ben, "DELETE", "/api/org/admins/$ben_row", .None)?
+    b.eval(page, "(window.confirm = () => true, $step_down.click(), true)")?
+    let told = b.until(page, "[...document.querySelectorAll('#settings-page .billing-note')].some((n) => n.textContent === 'That would leave the org with no admin: make someone else an admin first.')", wait)
+    let notes = b.eval(page, "[...document.querySelectorAll('#settings-page .billing-note')].map((n) => n.textContent)")?
+    s.ok(
+        "a stale two-admin view: the payer of an org whose subscription ended steps down after the other admin did, and is told it would leave the org with no admin (its last-admin refusal's reason), not to cancel a subscription",
+        ended && both && stepped.status == 200 && told,
+        js.obj([("notes", js.of(notes)), ("stepped", js.of(stepped.status))]),
+    )
+    b.close(page)?
+
+    // ---- a guest offered a seat: the welcome shows the offer alone (its
+    // org, who made it, Accept and Decline), with no seat to buy or trial
+    // beside it (a card paid by mistake could not accept it after);
+    // accepted, on to their first run
+    let kai = billing_page_guest(operator, api, "billing-page-offered")?
+    let r = api.signed(gus, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(kai)))])))?
+    if !(r.status == 200) { fail base.oops("offering the guest a seat: $r") }
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(kai))?
+    let page = page_of(mut b, api, session, "/")?
+    let offered = "location.pathname === '/welcome' && !document.getElementById('first-run').hidden && (() => { const o = document.querySelector('#first-run-card .billing-offer'); return !!o && o.innerText.includes(${e2e.debug(fragment.e2e.api.Api.email_of(gus))}) && o.innerText.includes('offers you an always-on seat') && [...o.querySelectorAll('button')].map((b) => b.textContent).join() === 'Accept,Decline'; })()"
+    let shown = view(mut b, page, offered, wait)
+    let _ = (try b.screenshot(page, paths.join(shots, "5b-offered.png")))
+    shots_at(mut b, page, shots, "offered-welcome", .None)?
+    let seen = b.eval(page, SEEN)?
+    let buying = b.eval(page, BUYS)?
+    s.ok(
+        "a guest offered a seat lands on the welcome, the offer alone: its org, who made it, Accept and Decline; no seat to buy, no trial and no price beside it",
+        shown && js.of(buying) == js.obj([("buys", js.list([])), ("prices", js.list([]))]),
+        js.obj([("seen", js.of(seen)), ("buying", js.of(buying))]),
+    )
+    if !act(mut s, mut b, page, "the welcome's Accept", press("Accept"))? {
+        return
+    }
+    let seated = view(mut b, page, SEATED, wait)
+    let made = s.eventually(wait, { => owned(api, kai, "agent") == 1 })
+    s.ok(
+        "accepted on the welcome, the seat is theirs and their first run makes their agent",
+        seated && made && js.at(js.at(seat(api, kai), "seat"), "good") == js.yes(true) && js.at(seat(api, kai), "offered") == js.list([]),
+        js.obj([("seen", js.of(b.eval(page, SEEN)?)), ("seat", js.of(seat(api, kai)))]),
+    )
+    b.close(page)?
+
+    // ---- the same at the offer mail's link (Settings): Billing shows the
+    // offer alone (no price, no Get a seat); accepted there, they go home,
+    // where their first run makes their agent, as the welcome's does
+    let lia = billing_page_guest(operator, api, "billing-page-offered-settings")?
+    let r = api.signed(gus, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(lia)))])))?
+    if !(r.status == 200) { fail base.oops("offering the guest a seat: $r") }
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(lia))?
+    let page = page_of(mut b, api, session, "/settings")?
+    let shown = view(mut b, page, "location.pathname === '/settings' && !!document.querySelector('#settings-page .billing-offer')", wait)
+    let said = billing_page_text(mut b, page)
+    let buying = b.eval(page, BUYS)?
+    shots_at(mut b, page, shots, "offered-settings", .Some("document.querySelector('#settings-page .billing-offer')?.scrollIntoView({ block: 'center' })"))?
+    s.ok(
+        "a guest offered a seat, at the offer mail's link (Settings): Billing shows the offer alone, its Accept and Decline: no price, no Get a seat",
+        shown && said.contains("offers you an always-on seat") && js.of(buying) == js.obj([("buys", js.list([])), ("prices", js.list([]))]),
+        js.obj([("said", js.of(said)), ("buying", js.of(buying))]),
+    )
+    if !act(mut s, mut b, page, "Billing's Accept", click_text("#settings-page .billing-offer button", "Accept"))? {
+        return
+    }
+    let home = view(mut b, page, SEATED, wait)
+    let made = s.eventually(wait, { => owned(api, lia, "agent") == 1 })
+    shots_at(mut b, page, shots, "offered-settings-accepted", .None)?
+    s.ok(
+        "accepted in Billing, they go home, where their first run makes their agent, as the welcome's accept does",
+        home && made && js.at(js.at(seat(api, lia), "seat"), "good") == js.yes(true) && js.at(seat(api, lia), "offered") == js.list([]),
+        js.obj([
+            ("page", js.of(page_state(mut b, page))),
+            ("seat", js.of(seat(api, lia))),
+            ("agents", js.of(owned(api, lia, "agent"))),
+        ]),
+    )
+    b.close(page)?
+
+    // ---- an invited guest: someone with a seat invites the guest's email
+    // to an app they titled; the guest lands home, not the welcome, the
+    // invite told them as a notice (decision 63; FIN-458), and its Accept
+    // opens it (its answer names its page)
+    let owner = api.person()?
+    let owner_email = fragment.e2e.api.Api.email_of(owner)
+    let label = "garden-${e2e.key().pubkey_hex()[..6]}"
+    let made = api.signed(owner, "POST", "/api/fragments", .Some(js.obj([("label", js.of(label)), ("template", js.text("todo")), ("title", js.text("Garden plans"))])))?
+    if !(made.status == 200) { fail base.oops("making the app to share: $made") }
+    let app = "${(js.at(made.body, "name").as_str() ?? "")}"
+    let bea = billing_page_guest(operator, api, "billing-page-invited")?
+    let r = api.signed(owner, "POST", "/api/f/$app/invites", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(bea))), ("role", js.text("editor"))])))?
+    if !(r.status == 200) { fail base.oops("sharing it with the guest: $r") }
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(bea))?
+    let page = page_of(mut b, api, session, "/")?
+    let invite = "#computer-notices .computer-notice[data-id=\"invite:$app\"]"
+    let accept = "[...(document.querySelector(${e2e.debug(invite)})?.querySelectorAll('.notice-actions button') ?? [])].find((x) => x.textContent === 'Accept')"
+    let waits = view(
+        mut b,
+        page,
+        "location.pathname === '/' && !!$accept && !document.querySelector('#apps [data-key=\"app:$app\"]') && /accept their invite\\./.test(document.getElementById('notice')?.innerText ?? '')",
+        wait,
+    )
+    let said = b.eval(page, "document.querySelector(${e2e.debug(invite)})?.innerText ?? ''")?
+    let _ = (try b.screenshot(page, paths.join(shots, "6-invited-guest-invite.png")))
+    s.ok(
+        "an invited guest lands home, not the welcome: the invite told them as a notice, titled as its owner titled it, from whom and as what, with Accept and Decline; nothing of it in their dock yet, and their note says to accept it",
+        waits && (said.as_str() is .Some(t) && t.contains("Garden plans") && t.contains("$owner_email invited you to edit it") && t.contains("Decline")),
+        said,
+    )
+    if !act(mut s, mut b, page, "the invite's Accept", click_text("$invite .notice-actions button", "Accept"))? {
+        return
+    }
+    let landed = view(
+        mut b,
+        page,
+        "location.pathname === '/' && !!document.querySelector('.viewer iframe[data-fragment=${e2e.debug(app)}]') && /Get a seat/.test(document.getElementById('notice')?.innerText ?? '')",
+        wait,
+    )
+    let _ = (try b.screenshot(page, paths.join(shots, "6-invited-guest.png")))
+    let row = b.eval(page, "document.querySelector('#apps [data-key=\"app:$app\"] .label')?.textContent ?? null")?
+    // every control that makes something (a guest's create is refused: the
+    // dock's Add, the top bar's new chat, the launcher's start and send), the
+    // launcher open with words typed: it only finds
+    if !act(mut s, mut b, page, "the sidebar's new chat", click("#sidebar-new-chat"))? {
+        return
+    }
+    let typed = "(() => { const i = document.getElementById('workspace-search'); if (!i) return false; i.value = 'garden'; i.dispatchEvent(new Event('input')); return true; })()"
+    if !act(mut s, mut b, page, "the launcher's search", typed)? {
+        return
+    }
+    let found = b.until(page, "!!document.querySelector('#search-results [data-fragment=${e2e.debug(app)}]')", wait)
+    let makes = b.eval(
+        page,
+        "[document.getElementById('add-app') && 'add-app', !document.getElementById('new-chat').hidden && 'new-chat', !document.getElementById('search-send').disabled && 'search-send', document.querySelector('#search-results .search-start') && 'search-start'].filter(Boolean)",
+    )?
+    b.eval(page, "(document.getElementById('search-dialog')?.dispatchEvent(new Event('cancel')), true)")?
+    b.until(page, "!document.getElementById('search-dialog')?.open", wait)
+    s.ok(
+        "their Accept opens what was shared with them: its window open and titled as its owner titled it, a seat offered beside it, and no control that only fails (their launcher only finds)",
+        landed && js.of(row) == js.text("Garden plans") && found && js.of(makes) == js.list([]),
+        js.obj([("row", js.of(row)), ("makes", js.of(makes))]),
+    )
+    // which email is signed in, in bold, and another account, beside the seat
+    let who = b.eval(page, fragment.e2e.lanes.shell.NO_SEAT_SEEN)?
+    s.ok(
+        "beside it they are told which email is signed in, in bold, that it has no seat, and offered Use another account (back home) after Get a seat",
+        js.at(who, "said") == js.list([js.of(fragment.e2e.lanes.shell.no_seat_said(fragment.e2e.api.Api.email_of(bea)))])
+            && js.at(who, "bold") == js.list([js.of(fragment.e2e.api.Api.email_of(bea))])
+            && js.at(who, "switches") == js.list([js.list([js.text("/auth/switch?return=%2F"), js.text("post"), js.text("Use another account")])])
+            && b.eval(page, "[...document.querySelectorAll('#notice .notice-row > *')].map((e) => e.textContent)")? == js.list([js.text("Get a seat"), js.text("Use another account")]),
+        who,
+    )
+    if !act(mut s, mut b, page, "the guest's Get a seat", click("#notice .allow"))? {
+        return
+    }
+    let offered = b.until(page, "$WELCOMED && [...document.querySelectorAll('#first-run-card a')].some((a) => a.textContent === 'Not now' && a.getAttribute('href') === '/')", wait)
+    s.ok("their Get a seat opens the welcome, whose Not now goes back to what is shared with them", offered, b.eval(page, SEEN)?)
+    b.close(page)?
+
+    // ---- another's Checkout returned; the node restarts while a buyer is
+    // at Checkout, and no webhook comes; a reload mid-wait; the webhook late
+    let ida = billing_page_guest(operator, api, "billing-page-restart")?
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(ida))?
+    let page = page_of(mut b, api, session, "/welcome?checkout=$paid")?
+    let failed = view(
+        mut b,
+        page,
+        "[...document.querySelectorAll('#first-run-card .creating-steps li')].some((li) => li.className === 'failed' && li.textContent === 'Setting up your seat') && [...document.querySelectorAll('#first-run-card button')].some((b) => !b.hidden && b.textContent === 'Choose a seat')",
+        wait,
+    )
+    let seen = b.eval(page, SEEN)?
+    let _ = (try b.screenshot(page, paths.join(shots, "7-not-theirs.png")))
+    let chose = b.eval(page, press("Choose a seat"))? == js.yes(true) && b.until(page, "$WELCOMED && location.search === ''", wait)
+    s.ok(
+        "another's Checkout returned is refused and said in plain words (never the platform's), and applies nothing, its address kept until then; Choose a seat goes back to the welcome's seats",
+        failed
+            && (js.at(seen, "search").as_str() is .Some(q) && q.contains("checkout="))
+            && (js.array(js.at(seen, "errors")) is .Some(e) && e.any({ t => t == js.text("This payment wasn't found. Choose a seat to start again.") }) && !e.any({ t => (t.as_str() is .Some(t) && t.contains("no Checkout")) }))
+            && chose
+            && js.at(seat(api, ida), "seat").is_null(),
+        seen,
+    )
+    if !act(mut s, mut b, page, "the welcome's seat", click("#first-run-card [data-plan=seat_always_on]"))? {
+        return
+    }
+    let at_stripe = b.until(page, "location.href.startsWith(${e2e.debug(s.stripe()?.url)})", wait)
+    // the webhook lost, and the node restarted, while they are on Stripe's page
+    s.stripe()?.hold_events(true)
+    let delivered = s.stripe()?.delivered().len()
+    s.stop()?
+    let restarted = (try s.start(false))
+    let seated = restarted.is_ok() && (try b.click(page, "form button")).is_ok() && view(mut b, page, SEATED, wait)
+    let held = s.stripe()?.delivered().len() == delivered
+    let api = restarted?
+    let mine = seat(api, ida)
+    s.ok(
+        "the node restarted while they were at Checkout, and no webhook came: its return alone, after the restart, seats them (the always-on seat) and goes on to their first agent",
+        at_stripe && seated && held && js.at(js.at(mine, "seat"), "kind") == js.text("seat_always_on") && js.at(js.at(mine, "seat"), "good") == js.yes(true),
+        js.obj([("seen", js.of(b.eval(page, SEEN)?)), ("seat", js.of(mine)), ("held", js.of(held))]),
+    )
+    // a reload while its computer starts (the first run's longest wait)
+    let midway = b.until(page, "[...document.querySelectorAll('#first-run-card .creating-steps li')].some((li) => li.textContent === 'Starting its computer' && li.className === 'doing') || !document.getElementById('layout').hidden", wait)
+    b.reload(page)?
+    let resumed = view(
+        mut b,
+        page,
+        "location.pathname === '/' && (document.getElementById('first-run').hidden ? !!document.querySelector('#frames iframe[data-fragment]') : !!document.querySelector('#first-run-card .creating-steps li.doing'))",
+        wait,
+    )
+    let _ = (try b.screenshot(page, paths.join(shots, "8-reloaded.png")))
+    // the in-chat first run makes the chat before the agent: the agent may
+    // still be on its way as the reloaded page shows the chat
+    let once = s.eventually(wait, { => owned(api, ida, "agent") == 1 && owned(api, ida, "chat") == 1 })
+    s.ok(
+        "a reload mid-wait goes on where it stopped, at home's address: one agent, one chat, nothing made twice",
+        midway && resumed && once,
+        js.obj([
+            ("seen", js.of(b.eval(page, SEEN)?)),
+            ("agents", js.of(owned(api, ida, "agent"))),
+            ("chats", js.of(owned(api, ida, "chat"))),
+        ]),
+    )
+    s.stripe()?.release_events(false)
+    let late = s.eventually(wait, { => s.stripe()?.delivered().len() > delivered })
+    let after = seat(api, ida)
+    s.ok(
+        "the webhook, come late, changes nothing: the seat as the return made it",
+        late && js.at(after, "seat") == js.at(mine, "seat") && s.stripe()?.delivered()[delivered..].all({ pair => let (_, _, status) = pair; status == 200 }),
+        js.obj([("seat", js.of(after)), ("delivered", js.list(seq.map(s.stripe()?.delivered()[delivered..], { x => js.list([js.of(x.0), js.of(x.1), js.of(x.2)]) })))]),
+    )
+    b.close(page)?
+
+    // ---- a trial mailed: signed out, its link signs in and comes back with
+    // its code, filled in; its trial's Checkout returns to the welcome too
+    let code = api.signed(s.operator, "POST", "/api/admin/trials", .Some(js.obj([("name", js.text("Page")), ("days", js.of(30i64)), ("capacity", js.of(5i64))])))?
+    let code = "${(js.at(code.body, "code").as_str() ?? "")}"
+    let nobody = b.another_context()?
+    let out = b.open_in(nobody, "${api.base}/welcome?trial=$code")?
+    let to_welcome = "%2Fwelcome%3Ftrial%3D$code"
+    let (up, back_in) = ("/auth/login?screen_hint=sign-up&return=$to_welcome", "/auth/login?screen_hint=sign-in&return=$to_welcome")
+    let asked = view(mut b, out, "document.querySelector('#first-run-card a.primary')?.getAttribute('href') === ${e2e.debug(up)}", wait)
+    let offered = b.eval(out, "({ up: document.querySelector('#first-run-card a.primary')?.getAttribute('href') ?? null, in: document.querySelector('#first-run-card a.splash-secondary')?.getAttribute('href') ?? null })")?
+    s.ok(
+        "signed out, a trial's link offers Sign Up and Sign In, each coming back to the welcome with its code",
+        asked && js.of(offered) == js.obj([("up", js.of(up)), ("in", js.of(back_in))]),
+        offered,
+    )
+    b.close(out)?
+    // Sign In, the whole round trip, from the trial's link and from
+    // settings: with AuthKit holding a session in the browser and without
+    let (held, asked) = (billing_page_guest(operator, api, "billing-page-sign-in-held")?, billing_page_guest(operator, api, "billing-page-sign-in-asked")?)
+    let welcome_with_code = "$WELCOMED && location.search === '' && document.querySelector('#first-run-card input[placeholder=\"Trial code\"]')?.value === ${e2e.debug(code)}"
+    let guest_settings = "location.pathname === '/settings' && /You are a guest/.test(document.getElementById('settings-page')?.innerText ?? '')"
+    for (path, landed, place) in [("/welcome?trial=$code", welcome_with_code, "the welcome, its trial code filled in"), ("/settings", guest_settings, "settings")] {
+        signed_in_back(mut s, mut b, api, path, fragment.e2e.api.Api.email_of(held), true, landed, place)?
+        signed_in_back(mut s, mut b, api, path, fragment.e2e.api.Api.email_of(asked), false, landed, place)?
+    }
+    let jo = billing_page_guest(operator, api, "billing-page-trial")?
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(jo))?
+    let page = page_of(mut b, api, session, "/welcome?trial=$code")?
+    let filled = view(mut b, page, "$WELCOMED && location.search === '' && document.querySelector('#first-run-card input[placeholder=\"Trial code\"]')?.value === ${e2e.debug(code)}", wait)
+    // evidence for a person: the welcome as a mailed trial opens it (kept with a run's scratch)
+    let _ = (try b.screenshot(page, paths.join(shots, "9-trial.png")))
+    let started = "(() => { const f = document.querySelector('#first-run-card form.trial-code'); f?.requestSubmit(); return !!f; })()"
+    if !act(mut s, mut b, page, "the welcome's Start a trial", started)? {
+        return
+    }
+    let at_stripe = b.until(page, "location.href.startsWith(${e2e.debug(s.stripe()?.url)}) && /30-day trial/.test(document.body.innerText) && /no card asked/.test(document.body.innerText)", wait)
+    if !act_at(mut s, mut b, page, "Stripe's Pay", "form button") {
+        return
+    }
+    let seated = view(mut b, page, SEATED, wait)
+    let mine = seat(api, jo)
+    s.ok(
+        "signed in, the link's welcome has its code filled in; its 30-day trial asks no card on Stripe's page and comes back to the welcome, which seats them in their trial of the always-on seat and goes on to their first agent",
+        filled && at_stripe && seated && js.at(js.at(mine, "seat"), "good") == js.yes(true) && js.at(js.at(mine, "seat"), "kind") == js.text("seat_always_on") && js.at(js.at(mine, "seat"), "trialEnds").as_i64().is_some(),
+        js.obj([("seen", js.of(b.eval(page, SEEN)?)), ("seat", js.of(mine))]),
+    )
+    b.close(page)?
+    // their Billing, in the trial: when it ends, and how to keep the seat after it
+    let page = page_of(mut b, api, session, "/settings")?
+    let told = view(
+        mut b,
+        page,
+        "location.pathname === '/settings' && ((t) => /Trial ends/.test(t) && /add a card in Payment and invoices/.test(t))(document.getElementById('settings-page')?.innerText ?? '') && [...document.querySelectorAll('#settings-page button')].some((b) => b.textContent === 'Payment and invoices')",
+        wait,
+    )
+    s.ok(
+        "in their trial, their Billing says when it ends and that a card added in Payment and invoices keeps the seat after it (none asked at its start)",
+        told,
+        js.obj([("shown", js.of(billing_page_text(mut b, page)))]),
+    )
+    b.close(page)?
+
+    // ---- a seat given (an operator's comp; an org's admin gives one the
+    // same way): its plan may not have reached their ledger as they land,
+    // and either way they go straight to the first run, never the seats
+    let max = billing_page_guest(operator, api, "billing-page-given")?
+    let given = api.signed(s.operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(max))), ("kind", js.text("seat"))])))?
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(max))?
+    let page = page_of(mut b, api, session, "/")?
+    // its seat's own step while its plan is on its way, else the chat at once
+    let straight = view(
+        mut b,
+        page,
+        "location.pathname === '/' && !document.querySelector('#first-run-card [data-plan]') && (!!document.querySelector('#first-run-card .creating-steps') || (!document.getElementById('layout').hidden && !!document.querySelector('#frames iframe[data-fragment]')))",
+        wait,
+    )
+    let made = s.eventually(wait, { => owned(api, max, "agent") == 1 })
+    s.ok(
+        "a guest given a seat goes straight to their first run, never the welcome's seats, and it makes their agent",
+        given.status == 200 && straight && made,
+        js.obj([("given", js.of(given.body)), ("seen", js.of(b.eval(page, SEEN)?))]),
+    )
+
+    // ---- their comp ends: their ledger keeps its plan, canceled (decision
+    // 53), and they keep their chat; to the shell, its Billing and its
+    // welcome alike they are a guest, and Get a seat reaches the seat
+    let comp = "${(js.at(js.at(given.body, "seat"), "id").as_str() ?? "")}"
+    let ended = api.signed(s.operator, "DELETE", "/api/admin/seats/$comp", .None)?
+    let guested = s.eventually(PUSHED, { => js.at(seat(api, max), "guest") == js.yes(true) })
+    let (kept, mine) = (ledger(api, max), seat(api, max))
+    s.ok(
+        "their comp ended, GET /api/seat says they are a guest (no seat), though their ledger keeps the seat's plan, canceled",
+        ended.status == 200 && guested && js.at(mine, "seat").is_null() && js.at(kept, "plan") == js.text("seat") && js.at(kept, "seat") == js.text("canceled") && owned(api, max, "chat") == 1,
+        js.obj([
+            ("ended", js.of(ended.body)),
+            ("seat", js.of(mine)),
+            ("ledger", js.obj([("plan", js.of(js.at(kept, "plan"))), ("seat", js.of(js.at(kept, "seat")))])),
+        ]),
+    )
+    b.reload(page)?
+    let home = view(mut b, page, "location.pathname === '/' && !document.getElementById('layout').hidden && !!document.querySelector('#frames iframe[data-fragment]') && document.getElementById('sidebar-new-chat')?.getAttribute('aria-label') === 'Search chats and apps'", wait)
+    let makes = b.eval(page, "[!document.getElementById('new-chat').hidden && 'new-chat', document.getElementById('add-app') && 'add-app'].filter(Boolean)")?
+    b.eval(page, "(location.assign('/settings'), true)")?
+    let billed = view(mut b, page, "location.pathname === '/settings' && /You are a guest/.test(document.getElementById('settings-page')?.innerText ?? '')", wait)
+    let headings = b.eval(page, "[...document.querySelectorAll('#settings-page h2')].map((h) => h.textContent)")?
+    s.ok(
+        "the shell agrees: home, their chat open, makes nothing (its launcher only finds), and their Billing says they are a guest, with settings a guest's (no computer or agents)",
+        home && js.of(makes) == js.list([]) && billed && (js.array(headings) is .Some(h) && ["Computer", "Agents"].all({ x => !h.contains(js.of(x)) })),
+        js.obj([("makes", js.of(makes)), ("headings", js.of(headings)), ("billing", js.of(billing_page_text(mut b, page)))]),
+    )
+    if !act(mut s, mut b, page, "their Billing's Get a seat", click_text("#settings-page a", "Get a seat"))? {
+        return
+    }
+    let offered = view(
+        mut b,
+        page,
+        "$WELCOMED && [...document.querySelectorAll('#first-run-card a')].some((a) => a.textContent === 'Not now') && document.getElementById('first-run-card').innerText.includes(${e2e.debug("$seat_price / month")})",
+        wait,
+    )
+    let _ = (try b.screenshot(page, paths.join(shots, "10-comp-ended.png")))
+    let seen = b.eval(page, SEEN)?
+    if !act(mut s, mut b, page, "the welcome's seat", click("#first-run-card [data-plan=seat_always_on]"))? {
+        return
+    }
+    let at_stripe = b.until(page, "location.href.startsWith(${e2e.debug(s.stripe()?.url)})", wait)
+    s.ok(
+        "its Get a seat reaches the seat offer, though they own a chat (not home, nor a first run): the one seat at core's price, Not now back to their chat, and its seat goes to Stripe's Checkout",
+        offered && at_stripe,
+        js.obj([("seen", js.of(seen)), ("at", js.of(b.eval(page, "location.href")?))]),
+    )
+    b.close(page)?
+    by_invoice_page(mut s, mut b, api, shots)?
+    os.line("      (screenshots: ${shots})")
+
+}
+
+/// The Billing and Org sections' text, alone of settings.
+priv const BILLING_TEXT: str = "[...document.querySelectorAll('#settings-page section')].filter((x) => /^(Billing|Org)/.test(x.querySelector('h2')?.textContent ?? '')).map((x) => x.innerText).join('\\n')"
+
+priv fn by_invoice_page_comp(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(operator, "POST", "/api/admin/seats", .Some(body.clone()))?
+}
+
+priv fn by_invoice_page_unpriced(seat_price: str, said: str, buys: std.json.Value) -> bool needs { e2e.All } {
+    let shown: Vec<str> = seq.filter_map(js.items(js.at(buys, "buys")), { v => v.as_str() })
+    !said.contains(seat_price) && !std.text.lower(said).contains("card") && !said.contains("Pay again") && !shown.any({ b => seq.has(["Payment and invoices", "Pay again", "Continue"], b) || b.starts_with("Buy an always-on seat") })
+}
+
+priv fn by_invoice_page_add(email: str) -> str {
+    "(() => { const f = [...document.querySelectorAll('#settings-page form')].find(f => f.textContent.includes('Add a seat')); if (!f) return false; f.querySelector('input[type=email]').value = ${e2e.debug(email)}; f.requestSubmit(); return true; })()"
+}
+
+/// Billing of an org paid by invoice (FIN-824), in Chrome: its admin is
+/// told it is paid by invoice and its prepaid seats taken, adds a seat by
+/// email, and past its prepaid seats is told to ask Finite for more; its
+/// seat's holder is told theirs is paid by invoice. Neither is shown a
+/// price for a seat, a card, Pay again or the portal. Wide and narrow,
+/// light and dark, for review.
+priv fn by_invoice_page(mut s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, api: fragment.e2e.api.Api, shots: str) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(30)
+    let operator = s.operator.clone()
+    let admin = api.person()?
+    let made = by_invoice_page_comp(api, operator, js.obj([("email", js.of(fragment.e2e.api.Api.email_of(admin))), ("kind", js.text("seat_always_on"))]))?
+    let org = "${(js.at(js.at(made.body, "org"), "id").as_str() ?? "")}"
+    let mate = api.person()?
+    let placed = by_invoice_page_comp(api, operator, js.obj([
+        ("email", js.of(fragment.e2e.api.Api.email_of(mate))),
+        ("kind", js.text("seat_always_on")),
+        ("org", js.of(org)),
+    ]))?
+    let marked = api.signed(operator, "PUT", "/api/admin/orgs/$org/invoiced", .Some(js.obj([
+        ("id", js.of("inv-${e2e.key().pubkey_hex()[..12]}")),
+        ("invoiced", js.yes(true)),
+        ("seats", js.of(3i64)),
+    ])))?
+    if !(made.status == 200 && placed.status == 200 && marked.status == 200) { fail base.oops("an org paid by invoice, two seats held: $made $placed $marked") }
+    let seat_price = dollars(fragment.core.stripe.offer().seat_micros)?
+    // its admin
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(admin))?
+    let page = page_of(mut b, api, session, "/settings")?
+    let shown = view(mut b, page, "location.pathname === '/settings' && !!document.querySelector('.billing-seats') && /Paid by invoice/.test(document.getElementById('settings-page')?.innerText ?? '')", wait)
+    let said = "${(b.eval(page, BILLING_TEXT)?.as_str() ?? "")}"
+    let buys = b.eval(page, BUYS)?
+    s.ok(
+        "an admin of an org paid by invoice is told so, and how many of its prepaid seats are taken; nothing of a price, a card, Pay again or the portal",
+        shown && said.contains("Paid by invoice") && said.contains("2 of 3 taken") && said.contains("Your org pays Finite by invoice.") && by_invoice_page_unpriced(seat_price, said, buys),
+        js.obj([("said", js.of(said)), ("buys", js.of(buys))]),
+    )
+    let teammate = "billing-invoiced-${e2e.key().pubkey_hex()[..8]}@e2e.test"
+    if !act(mut s, mut b, page, "an invoiced org's Add a seat", by_invoice_page_add(teammate))? {
+        return
+    }
+    let added = b.until(page, "[...document.querySelectorAll('.billing-seats tr')].some(r => r.textContent.includes(${e2e.debug(teammate)}) && r.textContent.includes('invited')) && /3 of 3 taken/.test(document.getElementById('settings-page').innerText)", wait)
+    s.ok("they add a seat by email: it waits, invited, a comp, and the prepaid seats are all taken", added, b.eval(page, BILLING_TEXT)?)
+    let over = "billing-invoiced-over-${e2e.key().pubkey_hex()[..8]}@e2e.test"
+    if !act(mut s, mut b, page, "an invoiced org's Add a seat, past its prepaid seats", by_invoice_page_add(over))? {
+        return
+    }
+    let full = b.until(page, "[...document.querySelectorAll('.billing-note')].some((n) => n.textContent === \"Your org's prepaid seats are all taken. Ask Finite for more.\")", wait)
+    s.ok("past its prepaid seats, they are told to ask Finite for more, and nothing is offered", full && js.at(seat(api, admin), "invoiced") == js.yes(true), b.eval(page, BILLING_TEXT)?)
+    for scheme in ["light", "dark"] {
+        b.color_scheme(page, scheme)?
+        for (width, height, mobile) in [(1280u32, 900u32, false), (390u32, 844u32, true)] {
+            b.viewport(page, width, height, mobile)?
+            b.eval(page, "document.querySelector('.billing-seats')?.scrollIntoView({ block: 'center' })")?
+            let _ = (try b.screenshot(page, paths.join(shots, "invoiced-admin-$width-$scheme.png")))
+        }
+    }
+    b.close(page)?
+    // its seat's holder
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(mate))?
+    let page = page_of(mut b, api, session, "/settings")?
+    let shown = view(mut b, page, "location.pathname === '/settings' && /Always-on seat, paid by invoice/.test(document.getElementById('settings-page')?.innerText ?? '')", wait)
+    let said = "${(b.eval(page, BILLING_TEXT)?.as_str() ?? "")}"
+    let buys = b.eval(page, BUYS)?
+    s.ok("its seat's holder is told their seat is paid by invoice; nothing of a price, a card, Pay again or the portal", shown && !said.contains("(given)") && by_invoice_page_unpriced(seat_price, said, buys), js.obj([("said", js.of(said)), ("buys", js.of(buys))]))
+    for scheme in ["light", "dark"] {
+        b.color_scheme(page, scheme)?
+        for (width, height, mobile) in [(1280u32, 900u32, false), (390u32, 844u32, true)] {
+            b.viewport(page, width, height, mobile)?
+            b.eval(page, "[...document.querySelectorAll('#settings-page section')].find((x) => x.querySelector('h2')?.textContent === 'Billing')?.scrollIntoView()")?
+            let _ = (try b.screenshot(page, paths.join(shots, "invoiced-member-$width-$scheme.png")))
+        }
+    }
+    b.close(page)?
+
+}

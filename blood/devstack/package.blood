@@ -1,0 +1,4 @@
+/// The local stack: the node that serves the platform Worker (`wrangler
+/// dev` or `celld dev`), its secrets, its containers, and what starts and
+/// watches them. Ported from `crates/devstack`.
+Package { name: "fragment.devstack", deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }, Dep { name: "fragment.os", source: .Path { path: "../os" }, allow_ffi: true }, Dep { name: "fragment.native", source: .Path { path: "../native" }, allow_ffi: true }, Dep { name: "fragment.proto", source: .Path { path: "../proto" } }, Dep { name: "fragment.crypto", source: .Path { path: "../crypto" } }, Dep { name: "fragment.formats", source: .Path { path: "../formats" } }, Dep { name: "fragment.sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true }, Dep { name: "fragment.core", source: .Path { path: "../core" }, allow_ffi: true }, Dep { name: "fragment.fakes", source: .Path { path: "../fakes" }, allow_ffi: true }], ffi: Ffi {} }

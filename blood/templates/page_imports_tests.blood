@@ -1,0 +1,266 @@
+/// Goal: a page's modules all load where it is served. A template that
+/// links another's site files (the Telegram connector's page is the chat's,
+/// the Session Archive's renders as the chat does) serves every module those
+/// import, so a module the chat gains (`control.js`) is never a page there
+/// that does not start. Method: each relative import in each page file, a
+/// script's or its page's, names a file the template holds; the platform's
+/// own (`__*`) aside. A test, out of src/, as it reads import syntax from
+/// strings (xtask/src/eval_sinks.rs reads src/ as runtime code).
+namespace fragment.templates.page_imports
+
+priv fn some<T>(move x: Option<T>) -> T {
+    base.must(x, "it is there")
+}
+
+/// `text` before its first `end`; nothing where it has none.
+priv fn until(text: str, end: str) -> str {
+    match base.split_once(text, end) {
+        .Some((before, _)) => before,
+        .None => "",
+    }
+}
+
+/// The relative module specifiers `source` imports.
+priv fn imports(source: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for open in ["from \"", "from '", "import(\"", "import('", "import \"", "import '"] {
+        // what opens it closes it
+        for rest in seq.after(source.split(open), 1) {
+            let spec = until(rest, if open.ends_with("\"") { "\"" } else { "'" })
+            if spec.starts_with("./") || spec.starts_with("../") {
+                found.push(spec)
+            }
+        }
+    }
+    found
+}
+
+test "every module a page imports is its own" {
+    provide { os.Host } {
+        let checked = 0u64
+        for t in fragment.templates.ALL {
+            for f in t.files.filter({ f => f.path.starts_with("site/") && !fragment.templates.built(t.name, f.path) && [".js", ".mjs", ".html"].any({ x => f.path.ends_with(x) }) }) {
+                let source = fragment.templates.text_at("templates/${t.name}/${f.path}")
+                for spec in imports(source) {
+                    let parts: Vec<str> = f.path.split("/")
+                    let _ = parts.try_pop()
+                    for part in spec.split("/") {
+                        match part {
+                            "." => {}
+                            ".." => assert parts.try_pop().is_some(),
+                            name => parts.push(name.clone()),
+                        }
+                    }
+                    if !parts.is_empty() && parts[parts.len() - 1].starts_with("__") {
+                        continue
+                    }
+                    let path = std.text.join(parts, "/")
+                    assert t.file(path).is_some() // {}/{} imports {spec}, which {} does not serve: link it (as its other files are)
+                    checked += 1
+                }
+            }
+        }
+        assert checked > 20 // the pages' imports were read ({checked})
+    }
+}
+
+/// A built name's own (`chat.3f9a2c1b4d5e.js` → `chat.js`): its hash out.
+/// A hash is as bundle.rs's `hashed_name` makes it: SHA-256's lowercase
+/// hex, 12 characters or more (longer until it holds a digit and a
+/// letter), so `shell.0499724193773a.css`'s 14 are a hash too.
+priv fn unhashed(name: str) -> str {
+    std.text.join(name.split(".").filter({ p => !hash(p) }), ".")
+}
+
+priv fn hash(p: str) -> bool {
+    p.len() >= 12 && p.len() <= 64
+        && std.bytes.of_str(p).all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') })
+        && std.bytes.of_str(p).any({ b => std.text.is_ascii_digit(b) })
+        && std.bytes.of_str(p).any({ b => std.text.is_ascii_alpha(b) })
+}
+
+/// Goal: `unhashed` takes out every hash bundle.rs names, as long as it
+/// is. Valid: a 12-character hash, one made longer to hold a digit and a
+/// letter, and a whole SHA-256. Invalid: a name with no hash keeps every
+/// part, and a part too short, uppercase, or all digits is no hash.
+test "unhashed takes out a hash of any length the bundler names" {
+    provide { os.Host } {
+        assert unhashed("chat.3f9a2c1b4d5e.js") == "chat.js"
+        assert unhashed("shell.0499724193773a.css") == "shell.css"
+        assert unhashed("shell.${std.text.repeat("ab12", 16)}.css") == "shell.css"
+        assert unhashed("shell.css") == "shell.css"
+        assert unhashed("a.3f9a2c1b4d5.js") == "a.3f9a2c1b4d5.js" // 11 characters
+        assert unhashed("a.3F9A2C1B4D5E.js") == "a.3F9A2C1B4D5E.js" // uppercase
+        assert unhashed("a.049972419377.js") == "a.049972419377.js" // digits alone: the bundler goes on
+    }
+}
+
+/// Only the build keeps source maps. An unlinked map in the release
+/// would still be accessible by name on a blessed template's origin.
+test "the release keeps source maps private" {
+    provide { os.Host } {
+        for file in fragment.templates.release_files() {
+            assert !file.path.ends_with(".map") // source map in Static Assets: {}
+        }
+    }
+}
+
+/// The file named `name` beneath `prefix`.
+priv fn named_in(held: [fragment.templates.File], prefix: str, name: str) -> Option<fragment.templates.File> {
+    seq.find(held, { f => f.path == "$prefix$name" })
+}
+
+/// A file's text, as the release holds it.
+priv fn text_of(f: fragment.templates.File) -> str {
+    base.sure(try std.text.from_utf8(fragment.templates.embedded(f)), "a page's file is UTF-8")
+}
+
+/// What a font's link says after `?v=`: its hash's first 20 characters.
+priv fn font_version(font: str) -> str {
+    let f = fragment.templates.shell(font) ?? base.broken("unknown font $font")
+    f.sha256[..20].clone()
+}
+
+/// Goal: a built page (crates/templates/bundle.rs) comes in one wave and
+/// is kept for good, and is otherwise its page as written (the chat's
+/// early socket, the shell's metas). Method: each page build.rs builds,
+/// from its release. Valid: each script and stylesheet of its own it
+/// names is named by its hash (`site::hashed`, kept for good) and held by
+/// its release; it preloads its bundles and the platform's modules they
+/// import, nothing else. Each private map names its sources by repo path.
+/// Removing hashes and preloads restores the original page.
+/// Invalid: a page naming a source module, or
+/// a file its release lacks.
+test "a built page names its hashed files" {
+    provide { os.Host } {
+        let pages = seq.keep(fragment.templates.BUILT, { pair => pair.1.ends_with("index.html") })
+        assert pages.len() == 6 // the shell's page and the chat's five: {pages:?}
+        for (at, _) in pages {
+            // its release's files beside it, by name
+            let (held, prefix, link, dir) = if at == "shell" {
+                (fragment.templates.SHELL.to_vec(), "", "/__shell/", "cell/shell/")
+            } else {
+                (some(fragment.templates.blessed.template(at)).files, "site/", "./", "templates/$at/site/")
+            }
+            let page = text_of(some(named_in(held, prefix, "index.html")))
+            let open = "\"$link"
+            let named: Vec<str> = seq.map(seq.after(page.split(open), 1), { r => until(r, "\"") })
+            let own: Vec<str> = []
+            for n in named.filter({ n => !n.starts_with("__") && (n.ends_with(".js") || n.ends_with(".css") || (at != "shell" && n.ends_with(".png"))) }) {
+                if !own.contains(n) {
+                    own.push(n.clone())
+                }
+            }
+            assert own.any({ n => n.ends_with(".js") }) // {at}: its page runs a bundle
+            for name in own {
+                assert fragment.core.site.hashed(name) && named_in(held, prefix, name).is_some() // {at}: names {name}, which is no hashed file of its release
+            }
+            let preload = "  <link rel=\"modulepreload\" href=\"$link"
+            let preloads: Vec<str> = seq.filter_map(page.lines(), { l => (try l.strip_prefix(preload)).ok() }).map({ r => until(r, "\"") })
+            let bundles: Vec<str> = own.filter({ n => n.ends_with(".js") })
+            assert preloads.filter({ p => !p.starts_with("__") }) == bundles // {at}: preloads its bundles
+            let scripts = ""
+            for bundle in bundles {
+                let script = text_of(some(named_in(held, prefix, bundle)))
+                scripts.push(script)
+                assert !script.contains("sourceMappingURL") // {at}: {bundle} advertises a source map
+                let bytes = files.read(fragment.templates.source_map(at, bundle))?
+                let map: std.json.Value = std.json.decode_bytes(bytes)?
+                assert (js.at(map, "mappings").as_str() ?? "") != "" // {at}: {bundle} has mappings
+                let sources = js.items(js.at(map, "sources"))
+                assert !sources.is_empty() && sources.all({ s => files.is_file(paths.join(fragment.templates.repo(), some(s.as_str()))) }) // {at}: {bundle}'s sources: {sources:?}
+            }
+            for platform in preloads.filter({ p => p.starts_with("__") }) {
+                assert scripts.contains("\"./$platform\"") // {at}: preloads {platform}, which no bundle imports
+            }
+            let written = std.text.join(page.lines().filter({ l => !l.starts_with(preload) }).map({ l => "$l\n" }), "")
+            for name in own {
+                written = written.replace("$open$name\"", "$open${unhashed(name)}\"")
+            }
+            // Strip `?v=<20-hex>` added to `./__fonts/<font>` links for immutable caching.
+            for font in named.filter({ n => n.starts_with("__fonts/") && n.contains("?v=") }) {
+                let (plain, ver) = some(base.split_once(font, "?v="))
+                let font_name = plain.strip_prefix("__fonts/")?
+                let expected = font_version(font_name)
+                assert ver == expected // {at}: {font} version matches release
+                written = written.replace("$open$font\"", "$open$plain\"")
+            }
+            let source = fragment.templates.text_at("${dir}index.html")
+            assert written == source // {at}: its built page is its page, but for its hashes and preloads
+        }
+    }
+}
+
+/// A template's file that `source` was built into: its hashed name, which
+/// names its bytes, and the bytes.
+priv fn built(t: fragment.templates.Template, source: str) -> (str, Vec<u8>) {
+    let f = seq.find(t.files, { f => fragment.core.site.hashed(f.path) && unhashed(f.path) == source }) ?? base.broken("${t.name}: missing hashed $source")
+    let name = base.sure(try f.path.strip_prefix("site/"), "a file of the site")
+    if !f.sha256.starts_with(name.split(".")[1]) { base.broken<()>("${t.name}: $name does not name its bytes") }
+    (name, fragment.templates.embedded(f))
+}
+
+/// Chat's fonts and avatar should only load when the stylesheet uses them.
+/// Check every page sharing chat.css, including the archive, against the
+/// release's bytes and the original CSS so no URL can escape rewriting.
+test "chat stylesheets name immutable assets without preloading them" {
+    provide { os.Host } {
+        for at in ["chat", "telegram", "simplex", "slack", "sessions"] {
+            let template = some(fragment.templates.blessed.template(at))
+            let page = text_of(some(template.file("site/index.html")))
+            assert !page.contains(r#"rel="preload""#) // {at}: only preload modules
+
+            let (sheet, css) = built(template, "site/chat.css")
+            assert page.contains("href=\"./$sheet\"") // {at}: links {sheet}
+            let (image, bytes) = built(template, "site/agent.png")
+            assert bytes == fragment.templates.embedded(some(template.file("site/agent.png"))) // {at}: the hashed avatar is the original
+            let source = text_of(some(template.file("site/chat.css")))
+            let expected = source.replace(r#"url("agent.png")"#, "url(\"$image\")")
+            assert expected != source // {at}: the avatar is used
+            for url in seq.after(source.split(r#"url("./__fonts/"#), 1) {
+                let font = until(url, "\"")
+                expected = expected.replace("./__fonts/$font", "./__fonts/$font?v=${font_version(font)}")
+            }
+            assert expected.contains("?v=") // {at}: the stylesheet uses versioned fonts
+            assert css == std.bytes.of_str(expected) // {at}: only image and font URLs change
+        }
+    }
+}
+
+/// The document and a subscription without it start with the same windows.
+test "chat initial pages match its subscriptions" {
+    provide { os.Host } {
+        let first = some(fragment.templates.blessed.first_page("chat", "site/index.html"))
+        let source = fragment.templates.text_at("templates/chat/site/chat.js")
+        assert source.contains("getElementById(\"${first.id}\")")
+        for (channel, count) in first.channels {
+            assert source.contains("const ${std.text.upper(channel)}_LAST = $count;")
+        }
+    }
+}
+
+/// The number after the first `after` in `text`, its `_`s aside.
+priv fn number(text: str, after: str) -> u64 {
+    let (_, rest) = base.split_once(text, after) ?? base.broken("${base.quoted(after)} is there")
+    let digits = ""
+    for b in std.bytes.of_str(rest) {
+        if !std.text.is_ascii_digit(b) && b != '_' { break }
+        if b != '_' { digits.push_byte(b) }
+    }
+    let n: Option<u64> = try std.text.parse_u64(digits)
+    base.must(n, "a number follows it")
+}
+
+/// Goal: the chat page's early socket, unclaimed, gives up when the
+/// client's own first dial would (`OPEN_WAIT_MS` and its first backoff,
+/// cell/client.mjs), never sooner. Method: the inline script's `WAIT`, and
+/// the client's two, read from their files. Valid: equal.
+test "the early socket waits as the client does" {
+    provide { os.Host } {
+        let page = fragment.templates.text_at("templates/chat/site/index.html")
+        let client = fragment.templates.text_at("cell/client.mjs")
+        let wait = number(page, "const WAIT=")
+        let (open, backoff) = (number(client, "const OPEN_WAIT_MS = "), number(client, "let backoff = "))
+        assert wait == open + backoff // the early socket's deadline is the client's opening wait and its first backoff
+    }
+}

@@ -1,0 +1,210 @@
+/// Cuts: what was written, named, built into segments and landed.
+namespace fpac_store
+
+/// The segment's object, from its extents' bytes as of the cut (an
+/// extent of zeros ships as a zeroed entry, with no image). Pure, so
+/// a disk runs it outside its lock.
+pub fn Building.encode(me: Building, move bytes: Vec<Vec<u8>>) -> Vec<u8> {
+    assert bytes.len() == me.extents.len()
+    let images: Vec<fpac_format.Image> = Vec.with_capacity(bytes.len())
+    let i = 0u64
+    for b in move bytes {
+        images.push(fpac_format.Image { extent: me.extents[i], bytes: if zeros(b) { .None } else { .Some(b) } })
+        i += 1
+    }
+    match me.seal {
+        .Some(s) => fpac_format.encode_segment_sealed(s, me.id, me.base, me.cut, me.last_of_cut, images),
+        .None => fpac_format.encode_segment(me.id, me.base, me.cut, me.last_of_cut, images),
+    }
+}
+
+/// Cuts everything written since the last cut at this instant
+/// (docs/design.md, The cut): one cut, as many segments as it needs
+/// (at most CUT_SEGMENTS_MAX), the last one marked. It only names
+/// them: each segment is built from the cache by `build_next`, in
+/// order, as there is room to put it, and an extent written again
+/// before then keeps its bytes as of the cut apart. Answers each
+/// segment's number and the extents it names.
+pub fn Store.cut(mut me: Store) -> Vec<(u64, Vec<u64>)> fails { StoreError } {
+    assert me.head_posted // a life ships only after its head is posted
+    if me.fenced {
+        fail StoreError.Fenced("this life")
+    }
+    let dirty = me.local.keys_of({ l => l == Local.Dirty })
+    assert dirty.len() <= fpac_format.limits.DIRTY_EXTENTS_MAX.to_u64() && dirty.len() == me.dirty.to_u64()
+    if dirty.is_empty() {
+        return []
+    }
+    let cut = me.next_cut
+    me.next_cut += 1
+    let groups = seq.chunks(dirty, fpac_format.limits.SEGMENT_EXTENTS_TARGET.to_u64())
+    assert groups.len() <= fpac_format.limits.CUT_SEGMENTS_MAX.to_u64()
+    let out: Vec<(u64, Vec<u64>)> = Vec.with_capacity(groups.len())
+    for gi in 0..groups.len() {
+        let g = groups[gi].clone()
+        let n = me.next_seq
+        me.next_seq += 1
+        for e in g {
+            set_local(mut me, e, .Some(Local.Frozen(n)))
+        }
+        let _ = me.planned.insert(n, Planned { cut, last_of_cut: gi + 1 == groups.len(), extents: g.clone() })
+        me.planned_extents += g.len()
+        out.push((n, g))
+    }
+    out
+}
+
+/// The next planned segment, built here from the cache: `build_take`,
+/// the reads, `build_resolve`, `Building::encode` and `build_done` in
+/// one go. A disk does the reads and the encoding outside its lock
+/// instead, so writes are not held behind a segment's 8 MiB.
+pub fn Store.build_next<C: CacheGate>(mut me: Store, mut cache: C) -> Option<Outgoing> fails { StoreError } {
+    let b = me.build_take()? ?? return .None
+    let bytes: Vec<Vec<u8>> = Vec.with_capacity(b.extents.len())
+    for e in b.extents {
+        let buf = Vec.zeroed_u8(fpac_format.limits.EXTENT_BYTES.to_u64())
+        cache_read(mut cache, e, mut buf)?
+        bytes.push(buf)
+    }
+    let _ = me.build_resolve(mut cache, b, mut bytes)?
+    let body = b.encode(move bytes)
+    .Some(me.build_done(b, body))
+}
+
+/// Takes the next planned segment to build, in order. Its extents stay
+/// frozen: a write to one meanwhile keeps the cut's bytes apart first,
+/// so the cache's bytes may be read without the lock and be torn.
+pub fn Store.build_take(mut me: Store) -> Option<Building> fails { StoreError } {
+    if me.fenced {
+        fail StoreError.Fenced("this life")
+    }
+    assert me.building.is_none() // one segment is built at a time
+    let (seq, p) = me.planned.first() ?? return .None
+    let _ = me.planned.remove(seq)
+    me.building = .Some(seq)
+    .Some(Building { id: fpac_format.SegId { epoch: me.epoch, seq }, base: me.chain_end, cut: p.cut, last_of_cut: p.last_of_cut, extents: p.extents, seal: me.seal.clone() })
+}
+
+/// The segment's bytes as of its cut, from what was read of the cache:
+/// an extent written since then had its bytes kept apart before that
+/// write, and that copy replaces whatever the read saw; any other was
+/// not written, so the read saw its bytes as of the cut. From here on
+/// they ship. Answers, for each, whether its kept copy replaced it.
+pub fn Store.build_resolve<C: CacheGate>(mut me: Store, mut cache: C, b: Building, mut bytes: [Vec<u8>]) -> Vec<bool> fails { StoreError } {
+    if me.fenced {
+        fail StoreError.Fenced("this life")
+    }
+    let seq = b.id.seq
+    assert me.building == .Some(seq) // the segment taken
+    assert bytes.len() == b.extents.len()
+    let replaced: Vec<bool> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let e = b.extents[i]
+        if me.shadows.remove((e, seq)) {
+            CacheGate.shadow_take(mut cache, e, seq, mut bytes[i]) catch { e => fail StoreError.from_error(e) }
+            replaced.push(true)
+        } else {
+            assert me.local.get(e) == .Some(Local.Frozen(seq)) // an extent not written since its cut is still frozen
+            set_local(mut me, e, .Some(Local.Shipping(seq)))
+            replaced.push(false)
+        }
+    }
+    replaced
+}
+
+/// The built segment joins those in flight.
+pub fn Store.build_done(mut me: Store, b: Building, move body: Vec<u8>) -> Outgoing {
+    assert me.building.take() == .Some(b.id.seq) // the segment taken
+    assert b.base == me.chain_end // segments are built in order, one at a time
+    let id = b.id
+    let read = match me.seal {
+        .Some(s) => try fpac_format.decode_segment_header_sealed(s, id, body),
+        .None => try fpac_format.decode_segment_header(body),
+    }
+    let h = base.sure(read, "a segment we made decodes")
+    let link = h.link()
+    let entries: Vec<(u64, fpac_format.Loc)> = seq.map(h.entries, { en => (en.extent, fpac_format.Loc { seg: id, offset: en.offset, len: en.len, sum: en.sum }) })
+    me.planned_extents -= b.extents.len()
+    me.shipping_extents += entries.len()
+    let _ = me.shipping.insert(id.seq, Shipment { base: me.chain_end, link, last_of_cut: b.last_of_cut, entries, landed: false })
+    me.chain_end = link
+    Outgoing { name: fpac_format.segment_name(id), body, kind: Kind.Segment(id.seq) }
+}
+
+/// Segment `seq` of this life landed. The map moves a whole cut at a
+/// time, in segment order: a cut counts only once every segment of it
+/// has landed, so the map (and any checkpoint of it) is always a real
+/// moment of the disk; a segment that landed early waits. Answers the
+/// extents that became clean (the cache's policy may drop them now).
+pub fn Store.landed(mut me: Store, seq: u64) -> Vec<u64> {
+    let s = me.shipping.held(seq, "a segment this life shipped")
+    s[0].1.landed = true
+    // the extents that became clean, for the cache's policy
+    let cleaned: Vec<u64> = []
+    // Bounded by the segments in flight.
+    loop {
+        // the first cut in flight: its segments up to its last
+        let cut: Vec<u64> = []
+        let complete = false
+        for x in me.shipping.entries_view() {
+            if !x.1.landed {
+                break
+            }
+            cut.push(x.0)
+            if x.1.last_of_cut {
+                complete = true
+                break
+            }
+        }
+        if !complete {
+            return cleaned
+        }
+        for q in cut {
+            let s = base.must(me.shipping.remove(q), "present")
+            assert s.base == me.applied_end // segments are applied in chain order
+            me.shipping_extents -= s.entries.len()
+            for (e, loc) in s.entries {
+                me.map.insert(e, loc)
+                let _ = me.pages_dirty.insert(page_of(e))
+                if me.local.get(e) == .Some(Local.Shipping(q)) {
+                    set_local(mut me, e, .Some(Local.Clean))
+                    cleaned.push(e)
+                }
+                if !loc.is_zero() {
+                    // the most recent PACK_EXTENTS_MAX, each once,
+                    // the newest last (bounded: one removal in a
+                    // list of at most PACK_EXTENTS_MAX)
+                    if taken_out(mut me.written, e) {
+                        // carried again: the crash pack's (the same
+                        // bound and order)
+                        let _ = taken_out(mut me.rewritten, e)
+                        noted(mut me.rewritten, e)
+                    }
+                    noted(mut me.written, e)
+                }
+            }
+            let _ = me.segments.insert(fpac_format.SegId { epoch: me.epoch, seq: q }, s.link.sum)
+            me.segments_landed_since += 1
+            me.applied_end = s.link
+        }
+    }
+}
+
+/// Takes `e` out of a list that has it at most once: whether it was there.
+priv fn taken_out(mut xs: Vec<u64>, e: u64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == e {
+            let _ = xs.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+/// `e` last in a list of at most PACK_EXTENTS_MAX, the first let go.
+priv fn noted(mut xs: Vec<u64>, e: u64) {
+    if xs.len() == fpac_format.limits.PACK_EXTENTS_MAX.to_u64() {
+        let _ = xs.try_remove(0)
+    }
+    xs.push(e)
+}

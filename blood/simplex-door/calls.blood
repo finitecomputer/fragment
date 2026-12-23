@@ -1,0 +1,143 @@
+/// What its door calls, and what it is answered.
+namespace fragment.simplex_door
+
+/// What `GET /state` says.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct View {
+    pub generation: u64,
+    pub ready: bool,
+    pub phase: str,
+    pub link: Option<str>,
+    pub short: Option<str>,
+    pub name: Option<str>,
+    pub syncing: bool,
+    pub delivered: i64,
+    pub mark: u64,
+    pub saves: u64,
+    pub forced_syncs: u32,
+    pub waiting: u64,
+    pub replies: u64,
+    pub notices: Vec<str>,
+    /// While inviting, its invitation's QR code (`qr`).
+    pub qr: Option<Qr>,
+    /// It carries files both ways (its door sends a reply's only to a
+    /// runner that does).
+    pub files: bool,
+    /// Its replies' files whose upload is under way.
+    pub sending: u64,
+}
+
+/// An invitation's QR code, for its owner's page to draw (templates/simplex
+/// site/setup.js): `size` modules a side, row by row in `dark`, a `1` each
+/// dark one. Of the short link where there is one, at error correction M,
+/// as the bridge's page draws its own (simplex/http.rs `qr_svg`); none
+/// past what a QR code holds.
+@derive(std.Json)
+pub struct Qr {
+    pub size: u64,
+    pub dark: str,
+}
+
+pub fn qr(text: str) -> Option<Qr> {
+    let code = (try fragment.formats.qr.encode(std.bytes.of_str(text), .M)).ok()?
+    let dark = ""
+    for d in code.dark {
+        dark.push(if d { "1" } else { "0" })
+    }
+    assert dark.len() == code.width * code.width // a QR code is square
+    .Some(Qr { size: code.width, dark })
+}
+
+pub fn answer(status: u16, body: str) -> http.Response {
+    fragment.bridge.net.respond(status, "application/json", body)
+}
+
+pub fn refuse(status: u16, why: str) -> http.Response {
+    fragment.bridge.net.refusal(status, "door", why)
+}
+
+/// The door's calls, to the loop, each answer named by its SHA-256
+/// (`door::SHA_HEADER`), which its door checks before it uses it (FIN-775:
+/// a state's invitation one character off would still parse).
+pub fn handle(to: chan.Queue<Msg>, looping: chan.Watch<bool>, mut call: http.Call) -> http.Response needs { bridge.All } {
+    let r = asked_of(to, looping, mut call)
+    let sha = fragment.simplex_door.files.sha256_hex(r.body)
+    r.header(fragment.simplex_door.door.SHA_HEADER, sha)
+}
+
+/// A call of its door's, answered: refused at once (503) before its loop
+/// runs, as it is up no sooner (a restore asked again, as a copy damaged on
+/// its way is, may take a while).
+pub fn asked_of(to: chan.Queue<Msg>, looping: chan.Watch<bool>, mut call: http.Call) -> http.Response needs { bridge.All } {
+    if !looping.get() {
+        return refuse(503, "the door is starting or stopping")
+    }
+    let mark = base.flat(call.request.header(fragment.simplex_door.door.MARK_HEADER).map({ move v => nums.read_u64(v) }))
+    let path = call.request.path()
+    let post = call.request.method == "POST"
+    let asked = if call.request.method == "GET" && path == "/state" {
+        Asked.State
+    } else if !(post && (path == "/link" || path == "/unlink" || path == "/reply")) {
+        return refuse(404, "no such route")
+    } else {
+        let mark = mark ?? return refuse(400, "an ask carries its mark")
+        if path == "/link" {
+            Asked.Link { mark }
+        } else if path == "/unlink" {
+            Asked.Unlink { mark }
+        } else {
+            let sha = call.request.header(fragment.simplex_door.door.SHA_HEADER)
+            let body = call.body(REPLY_BODY_MAX_BYTES) catch { _ => return refuse(413, "a reply past its bound") }
+            // taken only as its door hashed it: one damaged on its way
+            // (FIN-775) is refused before anything, and its door asks again
+            if !fragment.simplex_door.door.whole(body, sha) {
+                return refuse(422, "a reply that is not the bytes its SHA-256 names: damaged on its way")
+            }
+            let (key, text, files) = reply(body) catch { why => return refuse(400, "$why") }
+            Asked.Reply { key, text, files, mark }
+        }
+    }
+    let (tx, rx) = chan.once<http.Response>()
+    match move to.put(Msg.Asked { asked, answer: move tx }) {
+        .None => {}
+        .Some(m) => {
+            Msg.drop(move m)
+            rx.free()
+            return refuse(503, "the runner is ending")
+        }
+    }
+    rx.recv() ?? refuse(503, "the runner is ending")
+}
+
+/// A reply's body: `{key, text, files?}`, a key of letters, digits, `-`,
+/// `_`, `:` and `.`, and something to say or a file to send (at most
+/// `REPLY_FILES_MAX`, each named by its SHA-256, which its door holds).
+pub fn reply(body: [u8]) -> (str, str, Vec<fragment.simplex_door.door.File>) fails { base.Oops } {
+    let r: ReplyBody = js.decode_bytes(body) catch { _ => fail base.oops("a reply is {key, text, files?}") }
+    let key_ok = !r.key.is_empty() && r.key.len() <= KEY_MAX_BYTES && std.bytes.of_str(r.key).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == ':' || b == '.' })
+    if !key_ok {
+        fail base.oops("a reply's key is 1-128 of letters, digits, -, _, : and .")
+    }
+    if (base.trim(r.text).is_empty() && r.files.is_empty()) || r.text.len() > fragment.bridge.limits.REPLY_TEXT_MAX_BYTES {
+        fail base.oops("a reply says something, or sends a file, within its bound")
+    }
+    if r.files.len() > REPLY_FILES_MAX || !r.files.all({ f => file_ok(f) }) {
+        fail base.oops("a reply's files are at most a message's, each {sha256, name, type, size}")
+    }
+    (r.key, r.text, r.files)
+}
+
+priv fn file_ok(f: fragment.simplex_door.door.File) -> bool {
+    f.sha256.len() == 64 && std.bytes.of_str(f.sha256).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }) && f.name.len() <= 255 && f.media_type.len() <= 128
+}
+
+/// Rust's `Reply`, within `reply`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct ReplyBody {
+    key: str,
+    text: str,
+    @std.Json(default: true)
+    files: Vec<fragment.simplex_door.door.File>,
+}

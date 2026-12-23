@@ -1,0 +1,144 @@
+/// Both sides changed: the folder keeps its bytes, and the remote's are saved beside them.
+namespace fragment.cli.sync.conflicts
+
+/// Both sides changed: keep local, save the remote bytes beside it
+/// (`save_copy`), then record the remote's bytes at its commit, never the
+/// folder's: the folder's stay a change, so a writer's next pass sends them
+/// (theirs survives in the copy and in git history), a pass that only reads
+/// keeps them unsent, and neither ever fetches over them. The remote's next
+/// change is a conflict again. Both sides changed to the SAME bytes is no
+/// conflict (our own commit whose answer was lost, or two writers
+/// agreeing): that adopts silently.
+/// `recorded`: the paths recorded as conflicts this pass (the push plan
+/// and the pull can both name one).
+pub fn record_conflicts(
+    ctx: ConflictCtx,
+    local: sorted.Map<fragment.proto.RepoPath, fragment.cli.sync.scan.LocalFile>,
+    listing: fragment.cli.sync.listing.Listing,
+    mut state: fragment.cli.sync.journal.SyncState,
+    mut report: fragment.cli.sync.report.Report,
+    mut recorded: Set<fragment.proto.RepoPath>,
+    conflicts: [fragment.proto.RepoPath],
+) needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    for path in conflicts {
+        // by path, not by report line: `a.md`'s line starts with "a", so
+        // matching the text skipped a real conflict on `a` whenever `a.md`
+        // was recorded first
+        if !recorded.insert(path.clone()) {
+            continue // already recorded this pass
+        }
+        let (rf_commit, rf_size): (str, u64) = match listing.files.get_view(path) {
+            .Some(r) => (r.last_commit_sha.clone(), r.size),
+            .None => ("", 0),
+        }
+        let git_bytes = try ctx.storage.read_file(path.as_str(), listing.rev())
+        let remote_sha: Option<str> = match git_bytes {
+            .Ok(bytes) => .Some(fragment.cli.blobs.content_sha(bytes)),
+            .Err(_) => .None,
+        }
+        let same = remote_sha is .Some(sha) && local.get_view(path) is .Some(lf) && sha == lf.sha256
+        if !same {
+            match (try theirs(ctx, git_bytes)) {
+                .Ok(bytes) => match save_copy(ctx.dir, path, ctx.writer_id, epoch_s(), bytes)? {
+                    .Ok(copy) => report.conflicts.push("$path (remote copy: $copy)"),
+                    .Err(why) => report.conflicts.push("$path (remote copy not saved, $why; it is in git history)"),
+                },
+                .Err(e) => report.conflicts.push("$path (remote copy unavailable: $e)"),
+            }
+        }
+        let entry = match local.get_view(path) {
+            // the remote commit's bytes, not the folder's: an mtime no file
+            // has keeps the scan hashing the folder's
+            .Some(_) if !same => fragment.cli.sync.journal.FileState { sha256: remote_sha ?? "", size: rf_size, mtime_ns: -1, commit: rf_commit },
+            .Some(lf) => fragment.cli.sync.journal.FileState { sha256: lf.sha256.clone(), size: lf.size, mtime_ns: lf.mtime_ns, commit: rf_commit },
+            .None => match state.files.get(path) {
+                .Some(st) => fragment.cli.sync.journal.FileState { commit: rf_commit, ..st },
+                .None => continue,
+            },
+        }
+        let _ = state.files.insert(path.clone(), entry)
+    }
+}
+
+/// The file's own bytes, of what git answered.
+priv fn theirs(ctx: ConflictCtx, move git: Result<Vec<u8>, fragment.cli.codestorage.CsError>) -> Vec<u8> needs { fcli.All } fails { fcli.Error } {
+    match move git {
+        .Ok(bytes) => ctx.blobs.resolve(bytes)?,
+        .Err(e) => fail fcli.own(e),
+    }
+}
+
+/// Conflict copies of one path `save_copy` names within one second: past
+/// it, the copy is not saved (its bytes are in git history), and the
+/// report says so.
+priv const COPIES_A_SECOND: u64 = 100
+
+/// The `n`th name (from 1) for the remote's bytes of `path` beside the
+/// folder's own in second `ts`: `<stem>.conflict-<ts>-<writer><ext>`, then
+/// `<ts>-2`, `<ts>-3`…; or why there is no room.
+priv fn conflict_copy(path: fragment.proto.RepoPath, writer_id: str, ts: u64, n: u64) -> fragment.proto.RepoPath fails { fragment.proto.NotRepoPath } {
+    let (stem, ext) = parted(path.as_str(), 0)
+    let time = if n == 1 { "$ts" } else { "$ts-$n" }
+    fragment.proto.RepoPath.parse("$stem.conflict-$time-$writer_id$ext")?
+}
+
+/// `text` before and from its last `.`, when that is in its last segment
+/// and not before `from`; else all of it, and nothing.
+pub fn parted(text: str, from: u64) -> (str, str) {
+    let at = text.len()
+    while at > from {
+        at -= 1
+        if text.byte(at) == '/' {
+            break
+        }
+        if text.byte(at) == '.' {
+            return (text[..at].clone(), text[at..].clone())
+        }
+    }
+    (text.clone(), "")
+}
+
+/// Saves the remote's `bytes` of `path` beside the folder's own as a new
+/// file (`conflict_copy`), never over anything, an earlier copy included:
+/// the name is taken before the bytes land, and a taken one moves on to the
+/// next. Its name, or why it was not saved (a path near the limit has no
+/// room for the copy's mark; a folder on its way is a symlink). `ts`: the
+/// second it is named for (`epoch_s`).
+pub fn save_copy(dir: str, path: fragment.proto.RepoPath, writer_id: str, ts: u64, bytes: [u8]) -> Result<fragment.proto.RepoPath, str> needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    for n in 1..COPIES_A_SECOND + 1 {
+        let copy = match (try conflict_copy(path, writer_id, ts, n)) {
+            .Ok(copy) => copy,
+            .Err(not) => return .Err("its name $not"),
+        }
+        let target = fragment.cli.sync.folder.place(dir, copy)? ?? return .Err(fragment.cli.sync.folder.through_link(copy))
+        if paths.parent(target) is .Some(parent) {
+            files.create_dir_all(parent) catch { e => fail fragment.cli.sync.SyncError.Io("$target: $e") }
+        }
+        match (try fcli.create_new(target, 0o666)) {
+            .Ok(f) => {
+                f.close()
+                fragment.cli.sync.journal.atomic_write(target, bytes) catch { e => fail fragment.cli.sync.SyncError.Io("$e") }
+                return .Ok(copy)
+            }
+            .Err(e) => if !(e.kind is .AlreadyExists) {
+                fail fragment.cli.sync.SyncError.Io("$target: $e")
+            }
+        }
+    }
+    .Err("$COPIES_A_SECOND copies of it were saved this second")
+}
+
+/// Seconds since the Unix epoch: the time in a conflict copy's name.
+pub fn epoch_s() -> u64 needs { fcli.All } {
+    std.num.max(fcli.now_s(), 0).to_u64()
+}
+
+/// What a conflict is saved with. (The Rust's holds the folder's files, the
+/// listing and what is written to as well; here those are passed beside it,
+/// since a struct would hold copies of them.)
+pub struct ConflictCtx {
+    pub storage: fragment.cli.codestorage.CodeStorage,
+    pub blobs: fragment.cli.blobs.Blobs,
+    pub dir: str,
+    pub writer_id: str,
+}

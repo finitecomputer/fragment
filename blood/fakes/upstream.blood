@@ -1,0 +1,155 @@
+/// The internet a computer's swap sends to (`FRAGMENT_SWAP_UPSTREAM`): the
+/// provider APIs the deployment's catalog names. Every request is answered
+/// with what arrived (its host, from `x-fragment-upstream-host`, its
+/// method, path, query and auth headers, and any platform header that
+/// leaked), so a test reads what the provider would have seen, and each is
+/// recorded; with `?e2e_status=<4xx>`, at that status, as a provider
+/// refusing it. A vendor faked in full (`start_with`: OpenRouter's) answers
+/// its own host's requests, each still recorded here. Each operator
+/// vendor's answer says what the call used where its docs say it does
+/// (`usage_of`, FIN-616), unless the request asks `?e2e_usage=none`.
+namespace fragment.fakes.upstream
+
+/// What a fake Grok call costs, in xAI's ticks (10^10 a dollar).
+pub const XAI_TICKS: u64 = 1_234_500
+/// The billing units a fake Klein run says it used.
+pub const FAL_UNITS: u64 = 2
+/// The credits a fake Firecrawl scrape says it used, and a v2 search, and
+/// a crawl's poll (the credits so far, which no charge reads).
+pub const FIRECRAWL_SCRAPE_CREDITS: u64 = 1
+pub const FIRECRAWL_SEARCH_CREDITS: u64 = 2
+/// The posts a fake X search returns.
+pub const X_POSTS: u64 = 7
+
+/// The headers a provider takes a credential in.
+priv const AUTH_HEADERS: [str; 5] = ["authorization", "x-api-key", "x-goog-api-key", "xi-api-key", "x-browser-use-api-key"]
+
+pub struct Upstream {
+    pub url: str,
+    seen: std.sync.Mutex<Vec<std.json.Value>>,
+    server: fragment.fakes.http.Server,
+}
+
+priv fn seen_of(req: fragment.fakes.http.Request) -> std.json.Value {
+    let auth: Vec<(str, std.json.Value)> = []
+    for h in AUTH_HEADERS {
+        if req.header(h) is .Some(v) {
+            auth.push((h.clone(), js.text(v)))
+        }
+    }
+    js.obj([
+        ("host", js.of(req.header("x-fragment-upstream-host"))),
+        ("method", js.of(req.method)),
+        ("path", js.of(req.path)),
+        ("target", js.of(req.target)),
+        ("query", js.list(seq.map(req.pairs, { pair => js.list([js.text(pair.0), js.text(pair.1)]) }))),
+        ("auth", js.obj(auth)),
+        ("agent", js.of(req.header("x-fragment-agent"))),
+        ("body", js.text(std.text.from_utf8_lossy(req.body))),
+    ])
+}
+
+/// An answer as its vendor's says what the call used: xAI's ticks on a
+/// POST's JSON, ElevenLabs' characters (its JSON body's `text`) as a
+/// header, fal's units as a header on a synchronous Klein run, Firecrawl's
+/// credits in a scrape's and a v2 search's JSON (and a crawl poll's), and
+/// X's post count on a search's. Any other answer says nothing.
+priv fn usage_of(req: fragment.fakes.http.Request, move v: std.json.Value) -> fragment.fakes.http.Response {
+    let host = req.header("x-fragment-upstream-host") ?? ""
+    let post = req.method == "POST"
+    match host {
+        "api.x.ai" if post => js.put(mut v, "usage", js.obj([("cost_in_usd_ticks", js.of(XAI_TICKS))])),
+        "api.elevenlabs.io" if post => {
+            let text = (try js.parse_bytes(req.body)).ok().and_then({ move b => js.at(b, "text").as_str() }).map({ move t => seq.chars(t).len() })
+            if text is .Some(chars) {
+                return fragment.fakes.http.Response.json(200, v).with_header("character-cost", "$chars")
+            }
+        }
+        "fal.run" if post && req.path == "/fal-ai/flux-2/klein/9b" => return fragment.fakes.http.Response.json(200, v).with_header("x-fal-billable-units", "$FAL_UNITS"),
+        "api.firecrawl.dev" if post && req.path.ends_with("/scrape") => js.put(mut v, "data", js.obj([("metadata", js.obj([("creditsUsed", js.of(FIRECRAWL_SCRAPE_CREDITS))]))])),
+        "api.firecrawl.dev" if post && req.path == "/v2/search" => js.put(mut v, "creditsUsed", js.of(FIRECRAWL_SEARCH_CREDITS)),
+        "api.firecrawl.dev" if req.path.contains("/crawl/") => js.put(mut v, "creditsUsed", js.of(99i64)),
+        "api.x.com" if req.path.starts_with("/2/tweets/search/") => js.put(mut v, "meta", js.obj([("result_count", js.of(X_POSTS))])),
+        _ => {}
+    }
+    fragment.fakes.http.Response.json(200, v)
+}
+
+pub fn Upstream.start() -> Upstream needs { task.All } fails { os.Error } {
+    let server = fragment.fakes.http.Server.start(0)?
+    Upstream { url: server.url.clone(), seen: std.sync.Mutex.new([]), server }
+}
+
+/// Answers until `stop`: fork it.
+pub fn Upstream.serves(me: Upstream) needs { task.All } {
+    me.server.serves({ req => me.handles(req) })
+}
+
+/// The same with a vendor faked in full: `router` answers the requests to
+/// `host`. (Rust's `start_with` takes any handlers; a fork takes no
+/// closure it was given, and OpenRouter's is the only one there is.)
+pub fn Upstream.serves_with(me: Upstream, host: str, router: fragment.fakes.openrouter.OpenRouter) needs { task.All } {
+    me.server.serves({ req => me.routes(req, host, router) })
+}
+
+priv fn Upstream.routes(me: Upstream, req: fragment.fakes.http.Request, host: str, router: fragment.fakes.openrouter.OpenRouter) -> fragment.fakes.http.Response needs { task.All } {
+    if req.header("x-fragment-upstream-host") == .Some(host.clone()) {
+        me.keep(req)
+        return router.handles(req)
+    }
+    me.handles(req)
+}
+
+pub fn Upstream.stop(me: Upstream) {
+    me.server.stop()
+}
+
+pub fn Upstream.free(move me: Upstream) needs { task.All } {
+    let Upstream { seen, server, .. } = move me
+    let _ = std.sync.Mutex.into_inner(move seen)
+    server.free()
+}
+
+/// Its answer to one request, as its server gives it.
+pub fn Upstream.handles(me: Upstream, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    me.keep(req)
+    answer(req)
+}
+
+priv fn Upstream.keep(me: Upstream, req: fragment.fakes.http.Request) {
+    let v = seen_of(req)
+    me.seen.with({ mut s => s.push(v.clone()) })
+}
+
+priv fn answer(req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let v = seen_of(req)
+    // what arrived echoed as an event stream, and among bytes that are
+    // no text: the swap names a Vault's value in either (FIN-466)
+    if req.path == "/echo-stream" {
+        return fragment.fakes.http.Response.bytes(200, "text/event-stream", std.bytes.of_str("data: ${v.encode()}\n\n"))
+    }
+    if req.path == "/echo-binary" {
+        let among: Vec<u8> = [0xff, 0xfe]
+        among.append_cloned(std.bytes.of_str(v.encode()))
+        among.push(0)
+        return fragment.fakes.http.Response.bytes(200, "application/octet-stream", among)
+    }
+    // a redirect, for the test that the swap never follows one
+    if req.path == "/redirect" {
+        return fragment.fakes.http.Response.bytes(302, "text/plain", std.bytes.of_str("elsewhere")).with_header("location", "https://elsewhere.test/")
+    }
+    // a provider refusing the call (`?e2e_status=429`), for the
+    // tests of what a refused call is charged
+    if req.query.lookup("e2e_status").and_then({ move c => nums.read_u16(c) }).filter({ c => c >= 400 && c < 500 }) is .Some(code) {
+        return fragment.fakes.http.Response.json(code, v)
+    }
+    if req.query.lookup("e2e_usage") == .Some("none") {
+        return fragment.fakes.http.Response.json(200, v)
+    }
+    usage_of(req, move v)
+}
+
+/// Every request that arrived, oldest first.
+pub fn Upstream.seen(me: Upstream) -> Vec<std.json.Value> {
+    me.seen.with({ mut s => s.clone() })
+}

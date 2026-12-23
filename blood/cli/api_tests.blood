@@ -1,0 +1,473 @@
+namespace fragment.cli.api
+
+// NOT PORTED: a_transfer_holds_its_bytes_once: it compares the addresses of
+// two buffers (`as_ptr`), which Blood does not give. What it guarded: a body
+// of `PIECES_FROM` and up is written straight from the buffer kept for its
+// retries (`attempt`), and an answer's `Vec` moves into the `Resp`.
+
+/// `f` with a host that reads each request, counts it, and closes the
+/// connection without answering (an answer lost on its way back).
+@inline priv fn silent_host(f: |std.sync.Atomic<u32>, Client| -> ()) needs { fcli.All } {
+    let seen = std.sync.Atomic.new(0u32)
+    let server = base.sure((try fragment.fakes.http.Server.start(0)), "start the silent host")
+    defer { server.free() }
+    scope {
+        let served = fork {
+            server.serves({ _r => {
+                let _ = seen.fetch_add(1, .SeqCst)
+                fragment.fakes.http.Response.unanswered()
+            } })
+        }
+        defer { server.stop(); std.tasks.Task.join_ok(move served) }
+        f(seen, Client.new(server.url, fragment.cli.auth.fixed(7)))
+    }
+}
+
+/// A port no host is at, held while the socket lives: bound and never
+/// listening, so a connection to it is refused (it never opens), and
+/// no other process can take the port meanwhile. A port freed by
+/// dropping a listener could be taken, and answer ("expected a failure,
+/// got http 404", on a machine running other servers).
+priv fn refusing_port() -> (std.os.Fd, u16) needs { fcli.All } {
+    let raw = base.sure((try std.os.socket_stream()), "a socket")
+    let held = std.os.from_raw(raw)
+    base.sure((try std.os.bind(held, std.sys.SocketAddr.localhost(0))), "bound to a free port")
+    let port = base.sure((try std.os.port_of(held)), "its address")
+    match (try net.listen(std.sys.SocketAddr.localhost(port))) {
+        .Ok(l) => {
+            l.close()
+            base.broken<()>("no one else may listen on a held port")
+        }
+        .Err(_) => {}
+    }
+    (move held, port)
+}
+
+/// The failure's stable code (a request that got an answer fails the test).
+priv fn code_of(r: Result<Resp, fcli.Error>) -> str {
+    match r {
+        .Ok(resp) => base.broken("expected a failure, got http ${resp.status}"),
+        .Err(e) => if e.coded is .Some(c) { c.code.as_str() } else { "uncoded" },
+    }
+}
+
+/// Goal: a write that reached the host is never sent again blind.
+/// Method: the host swallows every answer; a POST and a DELETE each
+/// arrive once and fail as outcome_unknown, where the old client sent
+/// them three times.
+test "a write whose answer is lost is sent once" {
+    provide { fcli.Host } {
+        silent_host({ seen, c =>
+            assert code_of(try c.post_json("/api/fragments", js.obj([("name", js.text("x"))]))) == "outcome_unknown"
+            assert seen.load(.SeqCst) == 1 // the POST arrived once
+            assert code_of(try c.delete("/api/f/x--k3x9")) == "outcome_unknown"
+            assert seen.load(.SeqCst) == 2 // the DELETE arrived once
+            assert code_of(try c.put_bytes("/api/f/x--k3x9/secrets/K", b"v")) == "outcome_unknown"
+            assert seen.load(.SeqCst) == 3 // a PUT that is not content-addressed arrived once
+        })
+    }
+}
+
+/// The flip side: reads and content-addressed uploads are safe to
+/// repeat, so they are, within REQUEST_ATTEMPTS.
+test "reads and blob uploads are retried" {
+    provide { fcli.Host } {
+        silent_host({ seen, c =>
+            assert code_of(try c.get("/api/f/x--k3x9/status")) == "unavailable"
+            assert seen.load(.SeqCst) == REQUEST_ATTEMPTS
+            assert code_of(try c.put_blob("/api/f/x--k3x9/blobs/abc", [1, 2, 3], .None)) == "unavailable"
+            assert seen.load(.SeqCst) == 2 * REQUEST_ATTEMPTS
+        })
+    }
+}
+
+/// Goal: an operation call, which carries its idempotency id, is
+/// retried like a read, and a failure after it may have landed says the
+/// outcome is unknown. Method: the host swallows every answer; the call
+/// arrives REQUEST_ATTEMPTS times (a plain POST arrives once), and with
+/// no host at all it is merely unavailable.
+test "an op call is retried by its id" {
+    provide { fcli.Host } {
+        silent_host({ seen, c =>
+            let call = js.obj([("id", js.text("cli-1")), ("input", js.obj([]))])
+            assert code_of(try c.post_json_by_id("/api/f/x--k3x9/ops/add", call)) == "outcome_unknown"
+            assert seen.load(.SeqCst) == REQUEST_ATTEMPTS // each try arrived
+            let (held, port) = refusing_port()
+            defer { std.os.close_quiet(move held) }
+            let nowhere = Client.new("http://127.0.0.1:$port", fragment.cli.auth.fixed(7))
+            assert code_of(try nowhere.post_json_by_id("/api/f/x--k3x9/ops/add", call)) == "unavailable" // no try reached a host
+        })
+    }
+}
+
+/// A connection that never opened carried nothing, so even a POST is
+/// retried, and the failure is plain unavailability.
+test "a write that never connected is unavailable" {
+    provide { fcli.Host } {
+        let (held, port) = refusing_port()
+        defer { std.os.close_quiet(move held) }
+        let c = Client.new("http://127.0.0.1:$port", fragment.cli.auth.fixed(7))
+        assert code_of(try c.post_json("/api/fragments", js.obj([("name", js.text("x"))]))) == "unavailable"
+    }
+}
+
+test "the timeout grows with the upload" {
+    assert timeout_for(0) == REQUEST_TIMEOUT_BASE
+    assert timeout_for(UPLOAD_BYTES_PER_S_MIN * 90) == REQUEST_TIMEOUT_BASE + os.secs(90)
+    // the largest blob gets hours, not 30 seconds
+    assert timeout_for(fragment.proto.limits.BLOB_MAX_BYTES) > os.secs(2 * 3600)
+}
+
+/// One percent-encoder for the query values and path segments the CLI
+/// builds: unreserved bytes and `/` pass, everything else is escaped.
+test "query values are percent encoded" {
+    assert encode_q("site/a b.md") == "site/a%20b.md"
+    assert encode_q("x?y=1&z#é") == "x%3Fy%3D1%26z%23%C3%A9"
+    assert encode_q("preview/abc-1_2") == "preview/abc-1_2"
+}
+
+/// Goal: every refusal the platform names maps to the CLI code an
+/// agent should act on, read from the body's code, never its wording.
+/// Method: one body per `ErrorCode`, at that code's own status, with a
+/// message that would have fooled the old text matching; each decodes
+/// to the code this table names (written out, not computed).
+test "every error code maps to its cli code" {
+    let table = [
+        (fragment.proto.ErrorCode.InvalidRequest, "invalid_request"),
+        (fragment.proto.ErrorCode.Unauthenticated, "auth_failed"),
+        (fragment.proto.ErrorCode.Forbidden, "forbidden"),
+        (fragment.proto.ErrorCode.NotFound, "not_found"),
+        (fragment.proto.ErrorCode.UnknownOperation, "not_found"),
+        (fragment.proto.ErrorCode.NoCode, "not_found"),
+        (fragment.proto.ErrorCode.AlreadyExists, "name_taken"),
+        (fragment.proto.ErrorCode.ConflictingBody, "conflicting_body"),
+        (fragment.proto.ErrorCode.Conflict, "conflict"),
+        (fragment.proto.ErrorCode.TooLarge, "too_large"),
+        (fragment.proto.ErrorCode.AppFailed, "app_failed"),
+        (fragment.proto.ErrorCode.RateLimited, "rate_limited"),
+        (fragment.proto.ErrorCode.HostFailed, "server_error"),
+        (fragment.proto.ErrorCode.UpstreamFailed, "unavailable"),
+        (fragment.proto.ErrorCode.RegistryUnavailable, "unavailable"),
+        (fragment.proto.ErrorCode.BudgetUsedUp, "budget_used_up"),
+        (fragment.proto.ErrorCode.StorageFull, "storage_full"),
+        (fragment.proto.ErrorCode.NodeFull, "unavailable"),
+        (fragment.proto.ErrorCode.WontWake, "unavailable"),
+        (fragment.proto.ErrorCode.NotConnected, "forbidden"),
+        (fragment.proto.ErrorCode.SchemaRefused, "server_error"),
+        (fragment.proto.ErrorCode.Deploying, "unavailable"),
+    ]
+    for (error, cli) in table {
+        let body = js.bytes_of(fragment.proto.ErrorBody { error, message: "name taken, already exists", reason: .None, retry_after_ms: .None })
+        let refusal = (Resp { status: error.status(), body, fragment_ref: .None }).refusal()
+        assert refusal.code.as_str() == cli // {error:?}
+        assert refusal.msg == "http ${error.status()}: name taken, already exists"
+    }
+    // an answer that is not the platform's speaks only through its status
+    assert page(502) == Code.Unavailable
+    assert page(504) == Code.Unavailable
+    assert page(500) == Code.ServerError
+    assert page(409) == Code.ServerError // a 409 without a code is no conflict the CLI can name
+    assert page(401) == Code.AuthFailed
+    assert page(403) == Code.Forbidden
+    assert page(404) == Code.NotFound
+    assert page(413) == Code.TooLarge
+    assert page(429) == Code.RateLimited
+    assert page(400) == Code.ServerError // a 400 without a code names no reason
+}
+
+/// The code of a proxy's page with this status.
+priv fn page(status: u16) -> Code {
+    (Resp { status, body: b"<html>bad gateway</html>".to_vec(), fragment_ref: .None }).refusal().code
+}
+
+/// A request the recording host kept.
+priv struct Asked {
+    method: str,
+    path: str,
+    pairs: Vec<(str, str)>,
+    auth: Option<str>,
+    named: Option<str>,
+}
+
+priv fn Asked.note(seen: std.sync.Mutex<Vec<Asked>>, r: fragment.fakes.http.Request) {
+    seen.with({ mut s => s.push(Asked { method: r.method.clone(), path: r.path.clone(), pairs: r.pairs.clone(), auth: r.header("authorization"), named: r.header(AGENT_HEADER) }) })
+}
+
+priv fn Asked.query(a: Asked, key: str) -> Option<str> {
+    seq.find_map(a.pairs, { pair => if pair.0 == key { .Some(pair.1.clone()) } else { .None } })
+}
+
+/// `f` with a host that answers `{}` to everything and keeps each request's
+/// method, path, query pairs, and the two headers that say who sent it;
+/// then what it kept.
+@inline priv fn recording_host(f: |str| -> ()) -> Vec<Asked> needs { fcli.All } {
+    let seen: std.sync.Mutex<Vec<Asked>> = std.sync.Mutex.new([])
+    defer { let _ = seen.into_inner() }
+    let server = base.sure((try fragment.fakes.http.Server.start(0)), "start the recording host")
+    defer { server.free() }
+    scope {
+        let served = fork {
+            server.serves({ r => {
+                Asked.note(seen, r)
+                fragment.fakes.http.Response.json(200, js.obj([]))
+            } })
+        }
+        defer { server.stop(); std.tasks.Task.join_ok(move served) }
+        f(server.url)
+    }
+    seen.with({ mut s => s.clone() })
+}
+
+/// Goal: inside a computer the CLI holds no key; its egress signs each
+/// request as the agent the request names (docs/computers.md). Method: an
+/// agent-mode client's requests name the agent and carry no
+/// authorization; acting for its owner, a fragment's routes and the
+/// fragment list name the owner in `for`, and no other route does (the
+/// platform refuses `for` there); a key-mode client signs and names no agent.
+test "an agent names itself and signs nothing" {
+    provide { fcli.Host } {
+        let seen = recording_host({ url =>
+            let agent = Client.new(url, Signer.Agent(AgentMode { agent: "juniper.paul", acting_for: .Some("id:paul") }))
+            let _ = agent.get("/api/fragments")?
+            let _ = agent.get("/api/identities/me")?
+            let _ = agent.post_json_by_id("/api/f/garden.paul/ops/add", js.obj([("id", js.text("x")), ("input", js.obj([]))]))?
+            let _ = agent.get("/api/f/garden.paul/channels/chat?after=3")?
+            let _ = agent.get("/api/ledger")?
+            // a search across fragments names `for`; the launcher's search never
+            let _ = agent.post_json("/api/search", js.obj([("q", js.text("x")), ("in", js.list([js.text("garden--k3x9")]))]))?
+            let _ = agent.get("/api/search?q=x")?
+            let key = Client.new(url, fragment.cli.auth.fixed(7))
+            let _ = key.get("/api/fragments")?
+            let _ = key.post_json("/api/search", js.obj([("q", js.text("x")), ("in", js.list([js.text("garden--k3x9")]))]))?
+        })
+        for a in seen[..7] {
+            assert a.named == .Some("juniper.paul") // each request names its agent
+            assert a.auth.is_none() // and carries no signature of its own
+            let honored = (a.path is "/api/fragments" | "/api/f/garden.paul/ops/add" | "/api/f/garden.paul/channels/chat") || (a.method == "POST" && a.path == "/api/search")
+            assert a.query("for") == (if honored { .Some("id:paul") } else { .None })
+        }
+        assert seen[3].query("after") == .Some("3") // a query of its own is kept beside `for`
+        assert seen.len() == 9
+        for a in seen[7..] {
+            assert (a.auth is .Some(auth) && auth.starts_with("Nostr ")) && a.named.is_none() && a.query("for").is_none() // a key signs, and names no agent
+        }
+        // an agent acting for no one names no one
+        let alone = Signer.Agent(AgentMode { agent: "juniper.paul", acting_for: .None })
+        assert alone.path("GET", "/api/fragments") == "/api/fragments"
+        let agent = Client.new("http://127.0.0.1:1", Signer.Agent(AgentMode { agent: "juniper.paul", acting_for: .Some("id:paul") }))
+        let key = Client.new("http://127.0.0.1:1", fragment.cli.auth.fixed(7))
+        assert (try agent.key()).is_err() && (try key.key()).is_ok() // an agent holds no key
+        assert agent.writer_id() == agent.writer_id()
+        assert agent.writer_id().len() == 8
+        assert agent.writer_id() != key.writer_id()
+    }
+}
+
+test "for is named on a fragments routes the list and the invites only" {
+    for yes in ["/api/f/x--k3x9.paul/status", "/api/f/x--k3x9.paul/ops/add", "/f/x.paul/__live", "/api/fragments", "/api/fragments?x=1", "/api/invites", "/api/invites/x--k3x9/accept"] {
+        assert honors_for("GET", yes) // {yes}
+    }
+    for no in ["/api/identities/me", "/api/ledger", "/api/search?q=a", "/api/fragments/x.paul/archived", "/api/computers", "/api/fx", "/api/invitesx"] {
+        assert !honors_for("GET", no) // {no}
+    }
+    // a search across fragments takes it; the launcher's search never
+    assert honors_for("POST", "/api/search")
+    assert !honors_for("GET", "/api/search?q=a") && !honors_for("POST", "/api/searchx")
+    // a move's copy into a fragment, often its owner's; no other stage route
+    assert honors_for("POST", "/api/migrations/stages/o1.p1.1/copy?into=x--k3x9&offset=0&bytes=1")
+    for no in ["/api/migrations/stages/o1.p1.1/open", "/api/migrations/stages/o1.p1.1/done", "/api/migrations/stages/o1.p1.1/zip"] {
+        assert !honors_for("POST", no) && !honors_for("GET", no) // {no}
+    }
+    assert !honors_for("GET", "/api/migrations/stages/o1.p1.1/copy")
+}
+
+/// Every code has its own name, and GUIDE.md lists each one.
+test "the guide lists every code" {
+    let guide = EMBED_GUIDE_MD
+    let names: Vec<str> = seq.map(Code.ALL, { c => c.as_str() })
+    for name in names {
+        assert guide.contains("`$name`") // GUIDE.md does not list {name}
+    }
+    names.sort()
+    names.dedup()
+    assert names.len() == Code.ALL.len()
+}
+
+/// Goal: a label still resolves when the caller's list, from a newer
+/// platform, holds a fragment of a kind this CLI does not know (#587):
+/// one new kind breaks no lookup. Method: a host whose list holds a
+/// `site` beside a chat; each label resolves to its fragment, the
+/// site's too, through the list the CLI reads (`Client::fragment`).
+test "a label resolves over a list with a kind this cli does not know" {
+    provide { fcli.Host } {
+        let list = js.obj([
+            ("fragments", js.list([js.obj([
+                ("name", js.text("home--k3x9")),
+                ("role", js.text("owner")),
+                ("kind", js.text("site")),
+                ("title", js.text("Home")),
+            ]), js.obj([("name", js.text("talk--m4pq")), ("role", js.text("editor")), ("kind", js.text("chat"))])])),
+        ])
+        let server = fragment.fakes.http.Server.start(0)?
+        defer { server.free() }
+        scope {
+            let served = fork { server.serves({ _r => fragment.fakes.http.Response.json(200, list) }) }
+            defer { server.stop(); std.tasks.Task.join_ok(move served) }
+            let c = Client.new(server.url, fragment.cli.auth.fixed(7))
+            assert c.fragment("talk")? == "talk--m4pq"
+            assert c.fragment("home")? == "home--k3x9"
+            let missing = base.refusal((try c.fragment("garden")))
+            assert missing.coded.map({ move e => e.code }) == .Some(Code.NotFound) // a label on no row is still not found
+        }
+    }
+}
+
+/// An answer that is a success.
+priv fn ok(body: str) -> Resp {
+    Resp { status: 200, body: std.bytes.of_str(body), fragment_ref: .None }
+}
+
+/// A success decodes into its type at the door, and one in another
+/// shape is a coded failure, not a default.
+test "answers decode at the door" {
+    let c = Client.new("http://127.0.0.1:1", fragment.cli.auth.fixed(7))
+    let listed: fragment.proto.FragmentList = c.call_as(ok(r#"{"fragments":[{"name":"a","role":"owner"}]}"#))?
+    assert listed.fragments[0].role == fragment.proto.Role.Owner
+    let wrong = base.refusal((try c.call_as<fragment.proto.FragmentList>(ok(r#"{"fragments":[{"name":"a"}]}"#))))
+    assert wrong.coded.map({ move e => e.code }) == .Some(Code.ServerError)
+    let refused = base.refusal((try c.call_as<std.json.Value>(Resp { status: 402, body: b"{\"error\":\"budget_used_up\",\"message\":\"out\"}".to_vec(), fragment_ref: .None })))
+    assert refused.coded.map({ move e => e.code }) == .Some(Code.BudgetUsedUp)
+}
+
+/// The port's own: an answer without a type (`--json` prints it) has its
+/// members in serde_json's order, however the host wrote them.
+test "an answer without a type is in serde_json's order" {
+    let c = Client.new("http://127.0.0.1:1", fragment.cli.auth.fixed(7))
+    let v = c.call(ok(r#"{"live":"9","changed":true,"at":{"z":1,"b":[{"y":2,"x":3}]}}"#))?
+    assert std.json.encode(v) == r#"{"at":{"b":[{"x":3,"y":2}],"z":1},"changed":true,"live":"9"}"#
+}
+
+/// The port's own: a request that reached no host says the error's own
+/// words (reqwest's `Display`), not what caused it.
+test "a request that reached no host is told in the error's own words" {
+    provide { fcli.Host } {
+        let c = Client.new("http://127.0.0.1:1", fragment.cli.auth.fixed(7))
+        let said = base.refusal((try c.get("/api/x"))).whole()
+        assert said.ends_with("check the request size): error sending request for url (http://127.0.0.1:1/api/x)")
+    }
+}
+
+/// Goal (FIN-555): `get_range` rejects non-206 status, missing or
+/// mismatched `Content-Range`, or mismatched `Content-Length` from
+/// response headers BEFORE reading any body bytes, and caps chunked reads
+/// at `len + 1` bytes so a misbehaving server cannot OOM the CLI.
+test "get range checks headers before reading body and caps stream" {
+    provide { fcli.Host } {
+        // 1. Valid 206 with matching Content-Range and exact len succeeds
+        one_shot_server(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-19/100\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789", false, { c =>
+            assert c.get_range("/zip", 10, 10)? == b"0123456789"
+        })
+
+        // 2. 200 OK claiming a 1 GiB body that never arrives: rejected immediately on headers
+        one_shot_server(b"HTTP/1.1 200 OK\r\nContent-Length: 1073741824\r\nConnection: close\r\n\r\n", true, { c =>
+            let err = "${base.refusal((try c.get_range("/zip", 10, 10)))}"
+            assert err.contains("answered 200, not 206") // {err}
+        })
+
+        // 3. 206 with wrong Content-Range and a 1 GiB body that never arrives: rejected immediately
+        one_shot_server(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/100\r\nContent-Length: 1073741824\r\nConnection: close\r\n\r\n", true, { c =>
+            let err = "${base.refusal((try c.get_range("/zip", 10, 10)))}"
+            assert err.contains("content-range") // {err}
+        })
+
+        // 4. 206 missing Content-Range: rejected immediately
+        one_shot_server(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789", false, { c =>
+            let err = "${base.refusal((try c.get_range("/zip", 10, 10)))}"
+            assert err.contains("content-range") // {err}
+        })
+
+        // 5. 206 with valid Content-Range but mismatched Content-Length: rejected immediately
+        one_shot_server(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-19/100\r\nContent-Length: 1073741824\r\nConnection: close\r\n\r\n", true, { c =>
+            let err = "${base.refusal((try c.get_range("/zip", 10, 10)))}"
+            assert err.contains("content-length 1073741824, not 10") // {err}
+        })
+
+        // 6. 206 chunked (no Content-Length) streaming more than len bytes: stopped at len + 1
+        one_shot_server(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-19/100\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n14\r\n01234567890123456789\r\n0\r\n\r\n", false, { c =>
+            let err = "${base.refusal((try c.get_range("/zip", 10, 10)))}"
+            assert err.contains("11 bytes, not 10") // {err}
+        })
+
+        // 7. valid_content_range edge cases
+        assert valid_content_range("bytes 0-0/1", 0, 0)
+        assert valid_content_range("bytes 10-19/*", 10, 19)
+        assert !valid_content_range("bytes 10-19/19", 10, 19) // total must exceed end
+        assert !valid_content_range("bytes 10-20/100", 10, 19)
+        assert !valid_content_range("items 10-19/100", 10, 19)
+
+        // 8. Truncated 502 refusal retries and succeeds when next attempt returns valid 206
+        shots_server([
+            // Declares 100 bytes but closes immediately after 5 bytes
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 100\r\nConnection: close\r\n\r\nerror",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-19/100\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+        ], { hits, c =>
+            assert c.get_range("/zip", 10, 10)? == b"0123456789"
+            assert hits.load(.SeqCst) == 2 // retried truncated 502
+        })
+
+        // 9. Complete refusal returns immediately after 1 request (no retry)
+        shots_server([b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror"], { hits, c =>
+            assert (try c.get_range("/zip", 10, 10)).is_err()
+            assert hits.load(.SeqCst) == 1 // complete refusal does not retry
+        })
+    }
+}
+
+/// `f` with a client of a server that reads one request and writes
+/// `raw_response`.
+@inline priv fn one_shot_server(raw_response: [u8], hold_open: bool, f: |Client| -> ()) needs { fcli.All } {
+    let l = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a port of its own")
+    defer { l.close() }
+    let port = base.sure((try l.port()), "its address")
+    scope {
+        let served = fork { one_shot(l, raw_response, hold_open) }
+        defer { std.tasks.Task.join_ok(move served) }
+        f(Client.new("http://127.0.0.1:$port", fragment.cli.auth.fixed(7)))
+    }
+}
+
+/// The same of one that answers a request with each of `shots`, counted.
+@inline priv fn shots_server(shots: [[u8]], f: |std.sync.Atomic<u32>, Client| -> ()) needs { fcli.All } {
+    let l = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a port of its own")
+    defer { l.close() }
+    let port = base.sure((try l.port()), "its address")
+    let hits = std.sync.Atomic.new(0u32)
+    scope {
+        let served = fork {
+            for shot in shots {
+                let _ = hits.fetch_add(1, .SeqCst)
+                one_shot(l, shot, false)
+            }
+        }
+        defer { std.tasks.Task.join_ok(move served) }
+        f(hits, Client.new("http://127.0.0.1:$port", fragment.cli.auth.fixed(7)))
+    }
+}
+
+priv fn one_shot(l: net.Listener, raw_response: [u8], hold_open: bool) needs { fcli.All } {
+    match move l.accept() {
+        .Some(.Ok(stream)) => {
+            let req = Vec.filled(2048, 0u8)
+            let _ = try stream.read(mut req)
+            let _ = try stream.write_all(raw_response)
+            if hold_open {
+                // Wait for client to drop the socket without draining body.
+                let drain = Vec.filled(64, 0u8)
+                stream.deadline(std.sys.Clock.now() + os.secs(5))
+                let _ = try stream.read(mut drain)
+            }
+            stream.close()
+        }
+        .Some(.Err(_)) | .None => {}
+    }
+}

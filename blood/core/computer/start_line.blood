@@ -1,0 +1,458 @@
+/// One log line per start of a computer (docs/computers.md, "The start
+/// line"): the path it took, why a whole restore when it is one, what it
+/// restored, and how long each step took from the wake that asked for it.
+/// The Computer DO keeps the start under way in memory (`Starts`), tells it
+/// each step as it happens, and writes its line once, as it ends: failed,
+/// replaced, or ready (once its guest takes a turn, `TURN_WAIT_MS` pass, or
+/// its life ends first). A week of these says how production wakes go.
+///
+/// In memory only: nothing is stored, and no step waits on it. A start
+/// whose isolate goes before its line is written (a deploy, a crash of the
+/// platform) has none, and an ask an earlier isolate heard is not known.
+namespace fragment.core.computer.start_line
+
+/// After a start comes up, how long its line waits for its guest's first
+/// turn (a keepalive opened): a turn its bridge takes up after that is not
+/// its wake's.
+pub const TURN_WAIT_MS: i64 = 60_000
+/// A computer's id, as a line names it, at most this long (`computer:` and
+/// 24 hex digits are 33).
+pub const LINE_ID_MAX_BYTES: u64 = 64
+/// A line, whole, at most this long.
+pub const LINE_MAX_BYTES: u64 = 512
+
+/// Why a start restores its save whole, rather than from a snapshot
+/// (`Saves::full_why`).
+@derive(Copy, Eq)
+pub enum Full {
+    /// This deployment takes no snapshots (or names no image to take them of).
+    Off,
+    /// Its owner restarted it: a restart's start is fresh from the image.
+    Restart,
+    /// A newer save would not restore: it falls back to an older one.
+    Unusable,
+    /// Its newer saves were set aside: an operator chose an older one for
+    /// its next start (`Saves::choose`), or they did not fit its disk
+    /// (`Saves::too_big`).
+    Aside,
+    /// Its snapshot is of another image (a deploy, or a pin).
+    Image,
+    /// Its start from the snapshot, in this wake, failed or came up dead.
+    DeadSnapshot,
+    /// Its last life ended by an exit: a crash, or a host's stop of it
+    /// while its work was unsaved.
+    Crash,
+    /// Its last sleep could not save.
+    Unsaved,
+    /// Its last life ended saved, and no snapshot of that save is kept: a
+    /// host stopped it while it was idle, or that sleep's snapshot failed.
+    NoSnapshot,
+    /// None of these (a computer whose last end the DO never kept).
+    Other,
+}
+
+priv fn Full.code(move me: Full) -> str {
+    match me {
+        .Off => "off",
+        .Restart => "restart",
+        .Unusable => "unusable",
+        .Aside => "aside",
+        .Image => "image",
+        .DeadSnapshot => "dead_snapshot",
+        .Crash => "crash",
+        .Unsaved => "unsaved",
+        .NoSnapshot => "no_snapshot",
+        .Other => "other",
+    }
+}
+
+/// What asked for the wake a start is of.
+@derive(Copy, Eq)
+pub enum Woke {
+    Wake(fragment.core.computer.lifecycle.event.Wake),
+    /// Its owner's restart.
+    Restart,
+}
+
+priv fn Woke.code(move me: Woke) -> str {
+    match me {
+        .Wake(.Record) => "record",
+        .Wake(.Tab) => "tab",
+        .Wake(.Owner) => "owner",
+        .Wake(.Joined) => "joined",
+        .Restart => "restart",
+    }
+}
+
+/// Why a start did not come up.
+@derive(Copy, Eq)
+pub enum Failed {
+    /// Its own steps failed (the platform, the container, the runtime).
+    Start,
+    /// Its snapshot would not start.
+    Snapshot,
+    /// Its guest never read its view within its wait: a start from a
+    /// snapshot that came up dead (#362), or the `alive-check` lever's.
+    Dead,
+    /// Its save would not restore.
+    Unusable,
+    /// Its save's restore found no room on its disk (`Saves::too_big`).
+    NoRoom,
+    /// Its container stopped before it came up.
+    Exit,
+    /// It did not come up within `START_DEADLINE_MS`.
+    Deadline,
+    /// The container before it still ran past its destroy: it started
+    /// nothing, and is made again (`Event::StartBlocked`).
+    Blocked,
+    Other,
+}
+
+priv fn Failed.code(move me: Failed) -> str {
+    match me {
+        .Start => "start",
+        .Snapshot => "snapshot",
+        .Dead => "dead",
+        .Unusable => "unusable",
+        .NoRoom => "no_room",
+        .Exit => "exit",
+        .Deadline => "deadline",
+        .Blocked => "blocked",
+        .Other => "other",
+    }
+}
+
+/// Why, as the lifecycle heard it, when the start said nothing first.
+priv fn Failed.by(event: fragment.core.computer.lifecycle.event.Event) -> Failed {
+    match event {
+        .StartFailed { .. } => Failed.Start,
+        .SnapshotFailed { .. } => Failed.Snapshot,
+        .RestoreFailed { .. } => Failed.Unusable,
+        .Exited { .. } => Failed.Exit,
+        .Alarm => Failed.Deadline,
+        .StartBlocked { .. } => Failed.Blocked,
+        _ => Failed.Other,
+    }
+}
+
+/// What a start restores, as its plan chose it.
+@derive(Copy, Eq)
+pub struct Facts {
+    pub path: fragment.proto.computer.RestoreSource,
+    /// Why a whole restore (`path` the save's alone).
+    pub why: Option<Full>,
+    /// The stored bytes of the save it restores, or that its snapshot
+    /// caches (each record's `size`: archives, compressed).
+    pub bytes: Option<u64>,
+    /// Whether it runs another image than its last life ran (none: no
+    /// life of it ran yet). Whether the host pulled it is not known here.
+    pub new_image: Option<bool>,
+}
+
+/// What a start's disk did (docs/computers.md, "The start line"), on a
+/// disk's start: its guest's own numbers, as its boot reports them with
+/// its first read of its view (`fpac`'s, at that read), and what its last
+/// sleep left unshipped (the DO's own reading at that sleep).
+@derive(Copy, Eq, Default)
+pub struct DiskFacts {
+    /// ms from its daemon's start to `/data` mounted: its open, its pack's
+    /// head, the device and the mount.
+    pub mount_ms: Option<u64>,
+    /// Reads its daemon fetched from R2 by then.
+    pub misses: Option<u64>,
+    /// Fetches it made again by then, the bytes failing their checksum.
+    pub refetches: Option<u64>,
+    /// Bytes its last sleep had not yet shipped as its stop began.
+    pub slept_unshipped: Option<u64>,
+}
+
+/// Each fact `other` has, over this one's.
+priv fn DiskFacts.with(move me: DiskFacts, other: DiskFacts) -> DiskFacts {
+    DiskFacts {
+        mount_ms: base.either(other.mount_ms, me.mount_ms),
+        misses: base.either(other.misses, me.misses),
+        refetches: base.either(other.refetches, me.refetches),
+        slept_unshipped: base.either(other.slept_unshipped, me.slept_unshipped),
+    }
+}
+
+/// How a start's line ended.
+@derive(Copy, Eq)
+priv enum End {
+    Ready,
+    Failed,
+    /// A later start began before this one's end was heard.
+    Replaced,
+}
+
+/// The start under way, as its line will say it. Times are ms.
+priv struct Line {
+    priv computer: str,
+    priv generation: u64,
+    priv woke: Option<Woke>,
+    /// When the wake it is of was asked (its own beginning, when none
+    /// was): what each step's time counts from.
+    priv from_ms: i64,
+    priv began_ms: i64,
+    priv facts: Option<Facts>,
+    priv up_ms: Option<i64>,
+    priv data_ms: Option<i64>,
+    priv ready_ms: Option<i64>,
+    priv heard_ms: Option<i64>,
+    priv turn_ms: Option<i64>,
+    priv failing: Option<Failed>,
+    priv disk: Option<DiskFacts>,
+}
+
+/// Its line, plain JSON, at most `LINE_MAX_BYTES`.
+priv fn Line.render(me: Line, end: End) -> str {
+    let s = ""
+    let end_code = match end {
+        .Ready => "ready",
+        .Failed => "failed",
+        .Replaced => "replaced",
+    }
+    let _ = s.push("{\"start\":{\"generation\":${me.generation},\"end\":\"$end_code\"")
+    if end == End.Failed && me.failing is .Some(f) {
+        let _ = s.push(",\"failed\":\"${f.code()}\"")
+    }
+    let _ = s.push(",\"woke\":\"${me.woke.map_or("itself", Woke.code)}\"")
+    if me.facts is .Some(f) {
+        let path = match f.path {
+            .Snapshot => "snapshot",
+            .Backup => "restore",
+            .Nothing => "fresh",
+            .Disk => "disk",
+        }
+        let _ = s.push(",\"path\":\"$path\"")
+        if f.why is .Some(why) {
+            let _ = s.push(",\"why\":\"${why.code()}\"")
+        }
+        if f.bytes is .Some(bytes) {
+            let _ = s.push(",\"bytes\":$bytes")
+        }
+        if f.new_image is .Some(new) {
+            let _ = s.push(",\"newImage\":$new")
+        }
+    }
+    if me.disk is .Some(d) {
+        let facts: Vec<(str, Option<u64>)> = [("mountMs", d.mount_ms), ("misses", d.misses), ("refetches", d.refetches), ("sleptUnshipped", d.slept_unshipped)]
+        let _ = s.push(",\"disk\":{")
+        let first = true
+        for (key, value) in facts {
+            if value is .Some(v) {
+                let _ = s.push("${if first { "" } else { "," }}\"$key\":$v")
+                first = false
+            }
+        }
+        let _ = s.push("}")
+    }
+    let steps: Vec<(str, Option<i64>)> = [("beganMs", .Some(me.began_ms)), ("upMs", me.up_ms), ("dataMs", me.data_ms), ("readyMs", me.ready_ms), ("heardMs", me.heard_ms), ("turnMs", me.turn_ms)]
+    for (key, at) in steps {
+        if at is .Some(at) {
+            let _ = s.push(",\"$key\":${std.num.max(at.saturating_sub(me.from_ms), 0)}")
+        }
+    }
+    let _ = s.push("},\"computer\":\"${me.computer}\"}")
+    assert s.len() <= LINE_MAX_BYTES // a start's line is bounded: {s}
+    s
+}
+
+/// What a disk's sleep did (docs/computers.md, "The sleep line"): one line
+/// per sleep of a computer on a disk, beside the start line, so its stops
+/// can be graphed as its wakes are.
+@derive(Copy, Eq)
+pub struct SleepFacts {
+    pub generation: u64,
+    /// Bytes its disk had not shipped as its stop began: written and not
+    /// cut, or cut and not landed (`fpac status`). None: unread.
+    pub unshipped: Option<u64>,
+    /// Its life's misses and fetches made again, as its disk counted them
+    /// as its stop began.
+    pub misses: Option<u64>,
+    pub refetches: Option<u64>,
+    /// ms its hold waited for its disk to ship, and its stop took (SIGTERM
+    /// to its container gone).
+    pub drain_ms: i64,
+    pub stop_ms: i64,
+    /// Its guest exited within its wait: its final flush ended.
+    pub exited: bool,
+    /// Its head after the stop marks a clean sleep: the next open replays
+    /// nothing.
+    pub clean: bool,
+}
+
+/// A disk's sleep's line, plain JSON, at most `LINE_MAX_BYTES`:
+/// `{"sleep":{"generation":7,"unshipped":0,…},"computer":"computer:…"}`.
+pub fn sleep_line(computer: str, f: SleepFacts) -> str {
+    let s = ""
+    let _ = s.push("{\"sleep\":{\"generation\":${f.generation}")
+    for (key, value) in [("unshipped", f.unshipped), ("misses", f.misses), ("refetches", f.refetches)] {
+        if value is .Some(v) {
+            let _ = s.push(",\"$key\":$v")
+        }
+    }
+    let _ = s.push(",\"drainMs\":${std.num.max(f.drain_ms, 0)},\"stopMs\":${std.num.max(f.stop_ms, 0)},\"exited\":${f.exited},\"clean\":${f.clean}},\"computer\":\"${id_of(computer)}\"}")
+    assert s.len() <= LINE_MAX_BYTES // a sleep's line is bounded: {s}
+    s
+}
+
+/// The id a line names: what an id is made of (`computer:` and hex), at
+/// most `LINE_ID_MAX_BYTES`, so a line needs no escaping and stays bounded.
+priv fn id_of(computer: str) -> str {
+    base.first_chars(base.keep_chars(computer, { c => (c < 128 && std.text.is_ascii_alnum(c.to_u8())) || c == std.text.Char(':') || c == std.text.Char('-') || c == std.text.Char('_') }), LINE_ID_MAX_BYTES)
+}
+
+/// The Computer DO's start under way, and the wake asked that it answers.
+@derive(Default)
+pub struct Starts {
+    priv line: Option<Line>,
+    /// The wake asked that no start has answered yet (its first ask, and
+    /// what asked).
+    priv asked: Option<(i64, Woke)>,
+}
+
+/// A wake was asked at `now_ms`, its computer `phase` (read as it was
+/// let start): the clock of the start it brings. Nothing while a start
+/// is under way or up (it answers no ask of its own). While a start is
+/// owed or due (a sleep's end, a retry), the first ask stands; with
+/// none, an older ask is no longer waited on. An owner's restart is its
+/// own wake, whatever came before.
+pub fn Starts.asked(mut me: Starts, woke: Woke, phase: fragment.core.computer.lifecycle.Phase, now_ms: i64) {
+    let anew = woke == Woke.Restart || (phase is .Asleep { retry: .None } | .Failed { .. })
+    let keeps = match phase {
+        .Starting { .. } => true,
+        .Awake { .. } => woke != Woke.Restart,
+        _ => !anew && me.asked.is_some(),
+    }
+    if !keeps {
+        me.asked = .Some((now_ms, woke))
+    }
+}
+
+/// The lifecycle is about to apply `event` to `life` at `now_ms`: an
+/// owner's restart it takes (`Lifecycle::restarts`) asks the start it
+/// brings, from then. One of an earlier start, made already, asks
+/// nothing, so it never stands in for another's ask.
+pub fn Starts.applying(mut me: Starts, event: fragment.core.computer.lifecycle.event.Event, life: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64) {
+    if event is .Restart { generation } {
+        if life.restarts(generation) {
+            me.asked(Woke.Restart, life.phase, now_ms)
+        }
+    }
+}
+
+/// Start `generation` of `computer` begins at `now_ms`: what the line
+/// of a start before it says, if one was under way still (replaced).
+pub fn Starts.begin(mut me: Starts, computer: str, generation: u64, now_ms: i64) -> Option<str> {
+    let before = me.line.take().map({ move l => l.render(if l.ready_ms.is_some() { End.Ready } else { End.Replaced }) })
+    let (from_ms, woke): (i64, Option<Woke>) = match me.asked {
+        .Some((at, woke)) if at <= now_ms => (at, Option.Some(woke)),
+        _ => (now_ms, .None),
+    }
+    me.line = .Some(Line { computer: id_of(computer), generation, woke, from_ms, began_ms: now_ms, facts: .None, up_ms: .None, data_ms: .None, ready_ms: .None, heard_ms: .None, turn_ms: .None, failing: .None, disk: .None })
+    before
+}
+
+priv fn Starts.of(mut me: Starts, generation: u64, f: (mut Line) -> ()) {
+    base.edit(mut me.line, { mut l =>
+        if l.generation == generation {
+            f(mut l)
+        }
+    })
+}
+
+/// What start `generation` restores, as its plan chose.
+pub fn Starts.planned(mut me: Starts, generation: u64, facts: Facts) {
+    me.of(generation, { mut l => l.facts = .Some(facts) })
+}
+
+/// What start `generation`'s disk did, as far as is known now: its last
+/// sleep's unshipped bytes as it is planned, its guest's numbers as it
+/// reports them. Each fact once known stands.
+pub fn Starts.disk(mut me: Starts, generation: u64, facts: DiskFacts) {
+    me.of(generation, { mut l => l.disk = .Some((l.disk ?? DiskFacts.default()).with(facts)) })
+}
+
+/// Start `generation`'s container took its first exec.
+pub fn Starts.up(mut me: Starts, generation: u64, now_ms: i64) {
+    me.of(generation, { mut l => let _ = base.get_or_insert(mut l.up_ms, now_ms) })
+}
+
+/// Start `generation`'s `/data` is back: its save restored and checked,
+/// its gate open.
+pub fn Starts.data(mut me: Starts, generation: u64, now_ms: i64) {
+    me.of(generation, { mut l => let _ = base.get_or_insert(mut l.data_ms, now_ms) })
+}
+
+/// Start `generation` failed so: its line says it once the lifecycle
+/// has its report (`after`).
+pub fn Starts.failing(mut me: Starts, generation: u64, why: Failed) {
+    me.of(generation, { mut l => let _ = base.get_or_insert(mut l.failing, why) })
+}
+
+/// Its guest read its view at `now_ms`: the first read since the start
+/// under way began (its boot's, or its bridge's), with what its disk
+/// did if it is on one and said so. Answers a line due.
+pub fn Starts.heard(mut me: Starts, now_ms: i64, disk: Option<DiskFacts>) -> Option<str> {
+    base.edit(mut me.line, { mut l =>
+        if now_ms >= l.began_ms {
+            if l.heard_ms.is_none() {
+                if disk is .Some(d) {
+                    l.disk = .Some((l.disk ?? DiskFacts.default()).with(d))
+                }
+            }
+            let _ = base.get_or_insert(mut l.heard_ms, now_ms)
+        }
+    })
+    me.due(now_ms)
+}
+
+/// The lifecycle applied `event` at `now_ms`, and is `life` now: the
+/// start under way came up (it is awake on it), its guest opened a
+/// keepalive (a turn), or the lifecycle runs it no more (it ended).
+/// Answers its line, when that ends it.
+pub fn Starts.after(mut me: Starts, event: fragment.core.computer.lifecycle.event.Event, life: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64) -> Option<str> {
+    // a wake that leaves it awake was answered by the container it has
+    // (it cancelled an idle sleep): no start comes for its ask
+    if (event is .Wake { .. }) && (life.phase is .Awake { .. }) {
+        me.asked = .None
+    }
+    let l = me.line.take()?
+    if life.running() != Option.Some(l.generation) {
+        // ended: as it came up, or as it failed
+        if l.ready_ms.is_none() {
+            let _ = base.get_or_insert(mut l.failing, Failed.by(event))
+        }
+        me.line = .Some(l)
+        return me.write()
+    }
+    if l.ready_ms.is_none() && (life.phase is .Awake { generation, .. } && generation == l.generation) {
+        l.ready_ms = .Some(now_ms)
+        // the wake it answered is answered
+        me.asked = .None
+    }
+    // a turn once the wait passed is not its wake's, though no event
+    // came between to write its line
+    if (event is .Opened { socket: .Keepalive }) && !(l.ready_ms is .Some(ready) && !(now_ms - ready < TURN_WAIT_MS)) {
+        let _ = base.get_or_insert(mut l.turn_ms, now_ms)
+    }
+    me.line = .Some(l)
+    me.due(now_ms)
+}
+
+/// Its line, once its start came up and its guest took a turn or
+/// `TURN_WAIT_MS` passed (written at the first event or view read after).
+priv fn Starts.due(mut me: Starts, now_ms: i64) -> Option<str> {
+    let l = me.line.clone()?
+    match l.ready_ms {
+        .Some(ready) if l.turn_ms.is_some() || now_ms - ready >= TURN_WAIT_MS => me.write(),
+        _ => .None,
+    }
+}
+
+pub fn Starts.write(mut me: Starts) -> Option<str> {
+    let l = me.line.take()?
+    .Some(l.render(if l.ready_ms.is_some() { End.Ready } else { End.Failed }))
+}
+

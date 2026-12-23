@@ -1,0 +1,134 @@
+namespace fragment.core.face
+
+/// Valid: each of the four types, by its bytes alone, up to the limit
+/// itself. Invalid: one byte past it, text, an empty file, and a
+/// RIFF that is no WebP, each saying why in words its maker acts on.
+test "a picture is one of four images of at most 256 kib" {
+    let png: Vec<u8> = [0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert (try check_picture(png)) == .Ok("image/png")
+    assert (try check_picture([0xFF, 0xD8, 0xFF, 0xE0, 0, 0])) == .Ok("image/jpeg")
+    assert (try check_picture(b"GIF89a......")) == .Ok("image/gif")
+    assert (try check_picture(b"RIFF\0\0\0\0WEBPVP8 ")) == .Ok("image/webp")
+    let full: Vec<u8> = Vec.filled(fragment.proto.limits.PICTURE_MAX_BYTES, 0u8)
+    full[0] = 0x89
+    full[1] = 'P'
+    full[2] = 'N'
+    full[3] = 'G'
+    assert (try check_picture(full)) == .Ok("image/png") // the limit itself is a picture
+    full.push(0)
+    let over = try check_picture(full)
+    assert over == .Err(Refused.TooLarge(fragment.proto.limits.PICTURE_MAX_BYTES + 1))
+    let said = base.refusal(over).message(AGENT_PICTURE)
+    assert said.starts_with("avatar.png is 262145 bytes") && said.contains("262144") // {said}
+    for bytes in [b"hello, I am text"[..], b"", b"RIFF\0\0\0\0WAVEfmt "] {
+        assert (try check_picture(bytes)) == .Err(Refused.NotAnImage) // {bytes:?}
+    }
+    assert Refused.NotAnImage.message(AGENT_PICTURE).contains("PNG, JPEG, WebP or GIF")
+}
+
+/// Valid: a title is its name, trimmed. Invalid: none, or one of only
+/// spaces, is no name: the label stands in, never a blank or a word it
+/// was not given.
+test "an agent is called by its title else its label" {
+    assert title(.Some("  Juniper ")) == .Some("Juniper")
+    assert title(.Some(" \t ")) == .None
+    assert title(.None) == .None
+    assert agent_name(.Some("Waffle"), "pulsar-360--k3x9") == "Waffle"
+    assert agent_name(.Some("  "), "pulsar-360--k3x9") == "pulsar-360"
+    assert agent_name(.None, "pulsar-360--k3x9") == "pulsar-360"
+    assert agent_name(.None, "not a name") == "not a name" // what is no fragment's name is said as it is
+}
+
+/// Goal (Paul, 2026-10-27: Skyler's XP, once Bliss, still said Bliss
+/// in "Its job"): a rename says the new name wherever the job said the
+/// old one as a word. Valid: each whole mention, the legacy first
+/// line's name too, longest first, in one pass. Invalid: a part of a
+/// word, another case, no old name, a job past its bound. Replay: the
+/// same rename again, its old name now the new one, changes nothing.
+test "a rename says the new name in its job" {
+    let job = "You are Bliss, skyler@example.com's default agent: the first one they talk to.\nBliss keeps notes. Blissful, bliss_x and Bliss2 are not it; (Bliss) is.\n"
+    assert job_first_name(job) == .Some("Bliss")
+    let renamed = base.must(job_renamed(job, ["XP", "Bliss"], "XP"), "it is there")
+    assert renamed == "You are XP, skyler@example.com's default agent: the first one they talk to.\nXP keeps notes. Blissful, bliss_x and Bliss2 are not it; (XP) is.\n"
+    // replay: the old name is the new one now, and the first line says it
+    assert job_first_name(renamed) == .Some("XP")
+    assert job_renamed(renamed, ["XP", "XP"], "XP") == .None // asked again, nothing to rewrite
+    // a name with spaces, a longer old one first, the new one holding the old
+    let two = "Waffle Bot and Waffle are friends."
+    assert job_renamed(two, ["Waffle", "Waffle Bot"], "Waffle Bot II") == .Some("Waffle Bot II and Waffle Bot II are friends.")
+    assert job_renamed("Waffle Bots", ["Waffle Bot", "Waffle"], "X") == .Some("X Bots") // a longer one not whole: the shorter
+    assert job_renamed("$& and a.b (x)", ["a.b", "(x)"], "$1") == .Some("$& and $1 $1") // said literally
+    assert job_renamed("Ünï here", ["Ünï"], "Zoë") == .Some("Zoë here")
+    assert job_renamed("aÜnï", ["Ünï"], "Zoë") == .None // a part of a word
+    // invalid: nothing to do
+    assert job_renamed(job, [], "XP") == .None
+    assert job_renamed(job, ["  ", "Nova"], "Nova") == .None // no old name but the new one
+    assert job_renamed("You keep the garden.\n", ["Bliss"], "XP") == .None // a job that names no one is left as it is
+    assert job_renamed("BLISS and bliss", ["Bliss"], "XP") == .None // another case is another word
+    assert job_renamed(std.text.repeat("Bliss ", JOB_RENAME_MAX_BYTES / 6 + 1), ["Bliss"], "XP") == .None // past its bound
+    assert job_renamed(std.text.repeat("B ", JOB_RENAME_MAX_BYTES / 2 - 1), ["B"], std.text.repeat("N", 100)) == .None // past its bound once rewritten
+    // the legacy line only where the template wrote it
+    for other in ["You keep the garden.", "Hello Bliss, skyler's default agent: x", "You are , x's default agent: y", "You are Bliss's default agent: y", ""] {
+        assert job_first_name(other) == .None // {other:?}
+    }
+    assert job_first_name("You are Bliss, the Great, paul's default agent: x") == .Some("Bliss, the Great") // the owner holds no ", "
+}
+
+/// Goal: a rename never renames its new name again. Where the job
+/// says the new name already (a retry of a rename whose commit landed
+/// unseen, or a job that named it so), it stands, though an old name
+/// begins it ("Scout" in "Scout Prime"); an old name longer than the
+/// new one there is still renamed (replay, invalid).
+test "a rename leaves its new name standing" {
+    assert job_renamed("Scout Prime helps with research.\n", ["Scout"], "Scout Prime") == .None // a retry: nothing to rewrite
+    assert job_renamed("Scout, then Scout Prime.", ["Scout"], "Scout Prime") == .Some("Scout Prime, then Scout Prime.")
+    assert job_renamed("Scout Prime Alpha here.", ["Scout Prime Alpha"], "Scout Prime") == .Some("Scout Prime here.") // a longer old name is renamed
+}
+
+/// Valid: a title, a role, both, trimmed; a role of spaces taken away.
+/// Invalid: neither, a blank or too long title, a role too long, and a
+/// role for anything but an agent, each saying why.
+test "a face change is a title or an agents role" {
+    assert (try change(.Some(" Garden "), .None, false)) == .Ok((.Some("Garden"), .None))
+    assert (try change(.None, .Some(" chief of staff "), true)) == .Ok((.None, .Some(.Some("chief of staff"))))
+    assert (try change(.Some("Rowan"), .Some("   "), true)) == .Ok((.Some("Rowan"), .Some(.None))) // a role of spaces is none
+    let most = std.text.repeat("t", fragment.proto.limits.TITLE_MAX_CHARS)
+    assert (try change(.Some(most.clone()), .None, false)) == .Ok((.Some(most.clone()), .None))
+    let role = std.text.repeat("r", fragment.proto.limits.ROLE_MAX_CHARS)
+    assert (try change(.None, .Some(role.clone()), true)) == .Ok((.None, .Some(.Some(role.clone()))))
+    assert (try change(.None, .None, true)) == .Err(base.oops("name its title, its role, or both"))
+    assert (try change(.Some("  "), .None, false)) == .Err(base.oops("a title is 1 to 120 characters"))
+    assert (try change(.Some("${most}t"), .None, false)) == .Err(base.oops("a title is 1 to 120 characters"))
+    assert (try change(.None, .Some("${role}r"), true)) == .Err(base.oops("a role is at most 48 characters"))
+    assert (try change(.Some("Garden"), .Some("a chat"), false)) == .Err(base.oops("a role is an agent's alone"))
+}
+
+/// Goal: a face the cell keeps never meets the release before, which
+/// read it from live at each install (it would write a rename away).
+/// An object that took
+/// Fragment step 10 is refused by the code of the step before, so
+/// rollout's `eligible` never rolls back across it; rolled forward, it
+/// runs as it was (valid, rollback, restart). Method: an object made by
+/// this code, started by the code one step before, then by this again.
+test "a face of its own makes the release forward only" {
+    provide { rusqlite.Raw } {
+        let newest = fragment.core.migrate.FRAGMENT.steps.len().to_u32()
+        assert fragment.core.migrate.FRAGMENT.steps[9].name == "face_forward_only" // the face's step is step 10
+        let before = fragment.core.migrate.stepped(fragment.core.migrate.FRAGMENT.steps[..9], fragment.core.migrate.FRAGMENT)
+        let db = fragment.core.migrate.host.Lite.new()
+        defer db.close()
+        assert (db.transaction({ db => try db.migrate(fragment.core.migrate.FRAGMENT, 0) })) == .Ok(fragment.core.migrate.Ran.Made { version: newest })
+        db.exec(r#"INSERT INTO meta (key, value) VALUES ('face', '{"kind":"agent","title":"Rowan"}')"#)?
+        assert (db.transaction({ db => try db.migrate(before, 100) })) == .Err(fragment.core.migrate.SchemaError.Newer { class: "Fragment", held: newest, known: 9 }) // the release before refuses the object
+        assert (db.transaction({ db => try db.migrate(fragment.core.migrate.FRAGMENT, 200) })) == .Ok(fragment.core.migrate.Ran.Current { version: newest })
+        let back = db.rows("SELECT value FROM meta WHERE key = 'face'")?
+        assert js.at(back[0], "value") == shape.of(r#"{"kind":"agent","title":"Rowan"}"#) // rolled forward, its face is as it was
+    }
+}
+
+/// The address names the picture's hash, so a new one is a new address.
+test "a pictures address names its hash" {
+    let sha = std.text.repeat("0123456789abcdef", 4)
+    assert picture_path("npub1x", sha) == "/api/identities/npub1x/picture?v=0123456789ab"
+    assert picture_path("npub1x", sha) != picture_path("npub1x", std.text.repeat("f", 64))
+}

@@ -1,0 +1,289 @@
+/// What the deployment's operators do. Each command's flags and its help, which `clap` prints
+/// (`commands/all.blood` has the list), and what the CLI reads of them.
+namespace commands
+
+pub enum OperatorCmd {
+    Key { path: str },
+    Wipe { person: str, dry_run: bool, yes: bool, key_file: Option<str> },
+    Reach { key_file: Option<str> },
+    People { q: Option<str>, after: Option<str>, key_file: Option<str> },
+    Person { npub: str, key_file: Option<str> },
+    Pin { npub: str, image: str, key_file: Option<str> },
+    SimplexMove { npub: str, agent: str, dry_run: bool, yes: bool, back: bool, key_file: Option<str> },
+    StartFrom { npub: str, save: u64, key_file: Option<str> },
+    Orgs { after: Option<str>, key_file: Option<str> },
+    Comp { email: str, kind: str, org: Option<str>, key_file: Option<str> },
+    Uncomp { seat: str, key_file: Option<str> },
+    Trials { name: Option<str>, days: u32, capacity: u64, send: Option<str>, to: Option<str>, key_file: Option<str> },
+    Health { key_file: Option<str> },
+    Wake { class: str, ids: str, key_file: Option<str> },
+    Log { before: Option<u64>, key_file: Option<str> },
+    Notify { title: str, text: Option<str>, audience: str, level: str, banner: bool, changelog: Option<str>, action_label: Option<str>, action_open: Option<str>, expires_days: Option<u32>, key_file: Option<str> },
+    Notifications { key_file: Option<str> },
+    Unnotify { id: str, key_file: Option<str> },
+    Credit { org: str, usd: f64, why: str, id: str, key_file: Option<str> },
+    Budget { org: str, usd: f64, id: Option<str>, key_file: Option<str> },
+    Payer { org: str, person: str, id: Option<str>, key_file: Option<str> },
+    Moves { withdrawn: bool, key_file: Option<str> },
+    Withdraw { old: str, why: str, key_file: Option<str> },
+    Include { old: str, key_file: Option<str> },
+    Retry { old: str, key_file: Option<str> },
+    RestartOld { old: str, key_file: Option<str> },
+    Retire { old: str, key_file: Option<str> },
+}
+
+/// The command named, with what it was given.
+pub fn OperatorCmd.read(of: (str, clap.Matches)) -> OperatorCmd {
+    let (name, m) = of
+    match name {
+        "key" => .Key { path: m.text("path") },
+        "wipe" => .Wipe { person: m.text("person"), dry_run: m.flag("dry_run"), yes: m.flag("yes"), key_file: m.maybe("key_file") },
+        "reach" => .Reach { key_file: m.maybe("key_file") },
+        "people" => .People { q: m.maybe("q"), after: m.maybe("after"), key_file: m.maybe("key_file") },
+        "person" => .Person { npub: m.text("npub"), key_file: m.maybe("key_file") },
+        "pin" => .Pin { npub: m.text("npub"), image: m.text("image"), key_file: m.maybe("key_file") },
+        "simplex-move" => .SimplexMove { npub: m.text("npub"), agent: m.text("agent"), dry_run: m.flag("dry_run"), yes: m.flag("yes"), back: m.flag("back"), key_file: m.maybe("key_file") },
+        "start-from" => .StartFrom { npub: m.text("npub"), save: m.u64("save"), key_file: m.maybe("key_file") },
+        "orgs" => .Orgs { after: m.maybe("after"), key_file: m.maybe("key_file") },
+        "comp" => .Comp { email: m.text("email"), kind: m.text("kind"), org: m.maybe("org"), key_file: m.maybe("key_file") },
+        "uncomp" => .Uncomp { seat: m.text("seat"), key_file: m.maybe("key_file") },
+        "trials" => .Trials { name: m.maybe("name"), days: m.u32("days"), capacity: m.u64("capacity"), send: m.maybe("send"), to: m.maybe("to"), key_file: m.maybe("key_file") },
+        "health" => .Health { key_file: m.maybe("key_file") },
+        "wake" => .Wake { class: m.text("class"), ids: m.text("ids"), key_file: m.maybe("key_file") },
+        "log" => .Log { before: m.maybe_u64("before"), key_file: m.maybe("key_file") },
+        "notify" => .Notify { title: m.text("title"), text: m.maybe("text"), audience: m.text("audience"), level: m.text("level"), banner: m.flag("banner"), changelog: m.maybe("changelog"), action_label: m.maybe("action_label"), action_open: m.maybe("action_open"), expires_days: m.maybe_u32("expires_days"), key_file: m.maybe("key_file") },
+        "notifications" => .Notifications { key_file: m.maybe("key_file") },
+        "unnotify" => .Unnotify { id: m.text("id"), key_file: m.maybe("key_file") },
+        "credit" => .Credit { org: m.text("org"), usd: m.f64("usd"), why: m.text("why"), id: m.text("id"), key_file: m.maybe("key_file") },
+        "budget" => .Budget { org: m.text("org"), usd: m.f64("usd"), id: m.maybe("id"), key_file: m.maybe("key_file") },
+        "payer" => .Payer { org: m.text("org"), person: m.text("person"), id: m.maybe("id"), key_file: m.maybe("key_file") },
+        "moves" => .Moves { withdrawn: m.flag("withdrawn"), key_file: m.maybe("key_file") },
+        "withdraw" => .Withdraw { old: m.text("old"), why: m.text("why"), key_file: m.maybe("key_file") },
+        "include" => .Include { old: m.text("old"), key_file: m.maybe("key_file") },
+        "retry" => .Retry { old: m.text("old"), key_file: m.maybe("key_file") },
+        "restart-old" => .RestartOld { old: m.text("old"), key_file: m.maybe("key_file") },
+        "retire" => .Retire { old: m.text("old"), key_file: m.maybe("key_file") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+fn operator() -> clap.Command {
+    clap.command("operator", "The deployment's operators: an operator key, wiping a person, and the admin (people, orgs, comped seats, trial codes, billing's health, the log of what operators did)")
+        .sub(operator_key())
+        .sub(operator_wipe())
+        .sub(operator_reach())
+        .sub(operator_people())
+        .sub(operator_person())
+        .sub(operator_pin())
+        .sub(operator_simplex_move())
+        .sub(operator_start_from())
+        .sub(operator_orgs())
+        .sub(operator_comp())
+        .sub(operator_uncomp())
+        .sub(operator_trials())
+        .sub(operator_health())
+        .sub(operator_wake())
+        .sub(operator_log())
+        .sub(operator_notify())
+        .sub(operator_notifications())
+        .sub(operator_unnotify())
+        .sub(operator_credit())
+        .sub(operator_budget())
+        .sub(operator_payer())
+        .sub(operator_moves())
+        .sub(operator_withdraw())
+        .sub(operator_include())
+        .sub(operator_retry())
+        .sub(operator_restart_old())
+        .sub(operator_retire())
+}
+
+fn operator_key() -> clap.Command {
+    clap.command("key", "Make an operator key: a new key's secret in a file of its own (0600, never overwritten, never printed); prints its npub, to list in the deployment's `operators`. It is held by no person, so a wipe never removes it")
+        .arg(clap.word("path", "").path())
+}
+
+fn operator_wipe() -> clap.Command {
+    clap.command("wipe", "Wipe a person (an email, or an npub): everything theirs and their agents' is deleted, and their email and sign-in freed, so their next sign-in is a new person. --dry-run says what it deletes and changes nothing; --yes deletes it (again: it goes on where it stopped)")
+        .arg(clap.word("person", ""))
+        .arg(clap.flag("dry-run", "").not_with(["yes"]))
+        .arg(clap.flag("yes", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "The operator key's file (else FRAGMENT_OPERATOR_KEY_FILE, else this machine's own key)").path())
+}
+
+fn operator_reach() -> clap.Command {
+    clap.command("reach", "FIN-352's census: of everyone's fragments, how many of each kind hold a key or a door, and how many of those are open by their link or public; and, by name, each agent fragment shared beyond its owner (FIN-544). No other names")
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_people() -> clap.Command {
+    clap.command("people", "List people, a page at a time; --q finds them by the start of their email")
+        .arg(clap.value("q", "Q", ""))
+        .arg(clap.value("after", "AFTER", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_person() -> clap.Command {
+    clap.command("person", "One person: their seat (and whether they let its computer sleep), org, ledger and computer")
+        .arg(clap.word("npub", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_pin() -> clap.Command {
+    clap.command("pin", "Pin a person's computer to one of the deployment's images (or back to the default): its next start runs it, and awake, its owner is told an update is ready")
+        .arg(clap.word("npub", ""))
+        .arg(clap.word("image", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_simplex_move() -> clap.Command {
+    clap.command("simplex-move", "Move an agent's SimpleX link from its person's computer into a SimpleX connector of theirs, on a door of its own: the same contact in their SimpleX app, its databases carried, nothing for them to do; their old SimpleX chat archived. Alone (or --dry-run) it says what it would do next and changes nothing; --yes moves it, going on where it stopped; --back takes it back to the computer from wherever it stopped")
+        .arg(clap.word("npub", "The person (an npub)"))
+        .arg(clap.word("agent", "The agent fragment (`<label>--<suffix>`)"))
+        .arg(clap.flag("dry-run", "").not_with(["yes", "back"]))
+        .arg(clap.flag("yes", "").not_with(["back"]))
+        .arg(clap.flag("back", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_start_from() -> clap.Command {
+    clap.command("start-from", "Start a person's computer from one of the saves it keeps (its number, as `person` lists them), while it is asleep or won't wake: its next start restores that save, and the newer are set aside, kept for a while and exportable, never restored by a start")
+        .arg(clap.word("npub", ""))
+        .arg(clap.word("save", "").read_as(.U64))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_orgs() -> clap.Command {
+    clap.command("orgs", "List orgs, a page at a time: seats, admins, Stripe status")
+        .arg(clap.value("after", "AFTER", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_comp() -> clap.Command {
+    clap.command("comp", "Comp a seat for an email: in --org, else the org its person is in, else a new org of one (the email is mailed). Someone in another org than --org is offered it, and moves once they accept it")
+        .arg(clap.word("email", ""))
+        .arg(clap.value("kind", "KIND", "seat (a computer that sleeps) or always-on").or("seat"))
+        .arg(clap.value("org", "ORG", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_uncomp() -> clap.Command {
+    clap.command("uncomp", "End a comped seat (its row's id, as `comp` and `orgs` print it)")
+        .arg(clap.word("seat", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_trials() -> clap.Command {
+    clap.command("trials", "Trial codes: list them, or make one of the always-on seat (--name …), or mail one (--send <id> --to <email>)")
+        .arg(clap.value("name", "NAME", ""))
+        .arg(clap.value("days", "DAYS", "").read_as(.U32).or("7"))
+        .arg(clap.value("capacity", "CAPACITY", "").read_as(.U64).or("10"))
+        .arg(clap.value("send", "SEND", ""))
+        .arg(clap.value("to", "TO", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_health() -> clap.Command {
+    clap.command("health", "Billing's health: orgs paying, seats, the push queues, what is failing")
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_wake() -> clap.Command {
+    clap.command("wake", "Start platform objects by the ids Cloudflare lists them under, each as a call would, its schema made current (one made before versioned schemas adopted): says which refused, and how many are ready")
+        .arg(clap.word("class", "Registry, Principal, Ledger, Fragment or Computer"))
+        .arg(clap.word("ids", "A file of their ids, one a line").path())
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_log() -> clap.Command {
+    clap.command("log", "What operators did, newest first")
+        .arg(clap.value("before", "BEFORE", "").read_as(.U64))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_notify() -> clap.Command {
+    clap.command("notify", "Publish a broadcast notification to users (`POST /api/admin/notifications`)")
+        .arg(clap.value("title", "TITLE", "").needed())
+        .arg(clap.value("text", "TEXT", ""))
+        .arg(clap.value("audience", "AUDIENCE", "Target audience: all (default), seats, or guests").or("all"))
+        .arg(clap.value("level", "LEVEL", "Severity level: info (default) or warn").or("info"))
+        .arg(clap.flag("banner", "Also show as a banner above chat (default: inbox only)"))
+        .arg(clap.value("changelog", "CHANGELOG", "Link to the deployment's changelog fragment (optional anchor, e.g. 2026-12-04)").bare(""))
+        .arg(clap.value("action-label", "ACTION_LABEL", "Custom action button label (paired with --action-open)"))
+        .arg(clap.value("action-open", "ACTION_OPEN", "Custom action target (`changelog`, `changelog#<anchor>`, `/settings#...`, https://, or mailto:)"))
+        .arg(clap.value("expires-days", "EXPIRES_DAYS", "Automatically expire this notification after this many days").read_as(.U32))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_notifications() -> clap.Command {
+    clap.command("notifications", "List broadcast notifications (`GET /api/admin/notifications`)")
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_unnotify() -> clap.Command {
+    clap.command("unnotify", "Retract a broadcast notification (`DELETE /api/admin/notifications/<id>`)")
+        .arg(clap.word("id", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_credit() -> clap.Command {
+    clap.command("credit", "Credit an org's own ledger, which pays for what it owns (orgs pay out of band: a Stripe link, an invoice): its id (`org-…`, as `orgs` prints it), dollars, why, and --id, the invoice's or payment's reference, so a retry credits it once. Prints its balance then")
+        .arg(clap.word("org", ""))
+        .arg(clap.word("usd", "").read_as(.F64))
+        .arg(clap.value("why", "WHY", "").needed())
+        .arg(clap.value("id", "ID", "").needed())
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_budget() -> clap.Command {
+    clap.command("budget", "An org's monthly budget: what its fragments may spend before their AI steps stop (zero until set). Once by --id")
+        .arg(clap.word("org", ""))
+        .arg(clap.word("usd", "").read_as(.F64))
+        .arg(clap.value("id", "ID", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_payer() -> clap.Command {
+    clap.command("payer", "Name the person an org's credit is invoiced to (an email, or an npub), in its governance log. Once by --id")
+        .arg(clap.word("org", ""))
+        .arg(clap.word("person", ""))
+        .arg(clap.value("id", "ID", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_moves() -> clap.Command {
+    clap.command("moves", "The finite.computer move's old agents (FIN-463), each by its old id: its state, whose it is, and staff's why. --withdrawn lists the will-not-move list alone: the moves staff withdrew")
+        .arg(clap.flag("withdrawn", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_withdraw() -> clap.Command {
+    clap.command("withdraw", "Keep an old agent out of the move, saying why: never offered, never archived at the cutoff, whatever the roster says. An old id no roster has listed yet is kept out ahead of it")
+        .arg(clap.word("old", ""))
+        .arg(clap.value("why", "WHY", "").needed())
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_include() -> clap.Command {
+    clap.command("include", "Take back staff's withdrawal of an old agent: offered again. One withdrawn ahead of any roster is forgotten; one the roster dropped stays withdrawn until a roster lists it")
+        .arg(clap.word("old", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_retry() -> clap.Command {
+    clap.command("retry", "A held move tried again from where it was held: a new attempt at its stage, or its retirement or (phase 2) its import again")
+        .arg(clap.word("old", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_restart_old() -> clap.Command {
+    clap.command("restart-old", "The old agent started again, and the move offered again: a phase 1 move asked, staging, importing, or held from one of those")
+        .arg(clap.word("old", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}
+
+fn operator_retire() -> clap.Command {
+    clap.command("retire", "A held move's old agent retired as migrated: the move done")
+        .arg(clap.word("old", ""))
+        .arg(clap.value("key-file", "KEY_FILE", "").path())
+}

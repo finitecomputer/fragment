@@ -1,0 +1,259 @@
+/// One `data:` line of a streamed answer, read as strictly as goose reads
+/// it, but for the types that are given as an array of their fields.
+namespace oi_kit
+
+pub enum DeltaContent {
+    Text(str),
+    Parts(Vec<ContentPart>),
+}
+
+@derive(Eq, Show)
+pub struct ContentPart {
+    pub kind: str,
+    pub text: Option<str>,
+    pub thought_signature: Option<str>,
+}
+
+pub struct DeltaToolCall {
+    pub id: Option<str>,
+    pub name: Option<str>,
+    pub arguments: str,
+    pub index: Option<i64>,
+    /// What else came of it, an object.
+    pub extra: std.json.Value,
+}
+
+pub struct Delta {
+    pub content: Option<DeltaContent>,
+    pub tool_calls: Vec<DeltaToolCall>,
+    reasoning: Option<str>,
+    reasoning_content: Option<str>,
+}
+
+/// Prefer `reasoning_content` (DeepSeek/OpenRouter) over `reasoning`
+/// (vLLM); some servers (gpt-oss via vLLM) emit both. Skip empty values.
+pub fn Delta.reasoning_text(d: Delta) -> Option<str> {
+    base.either(base.some_text(d.reasoning_content ?? ""), base.some_text(d.reasoning ?? ""))
+}
+
+pub struct StreamingChoice {
+    pub delta: Delta,
+    /// None for "" too.
+    pub finish_reason: Option<str>,
+}
+
+pub struct StreamingChunk {
+    pub choices: Vec<StreamingChoice>,
+    pub id: Option<str>,
+}
+
+/// SSE spec allows both "data: value" and "data:value" (space after colon is optional)
+pub fn strip_data_prefix(line: str) -> Option<str> {
+    if line.starts_with("data:") { .Some(base.trimmed(line[5..])) } else { .None }
+}
+
+priv fn wrong(v: std.json.Value, expected: str) -> base.Oops {
+    base.oops("invalid type: ${describe_json_value(v)}, expected $expected")
+}
+
+pub fn describe_json_value(value: std.json.Value) -> str {
+    match value {
+        .List { .. } => "an array",
+        .Str { .. } => "a string",
+        .Number { .. } => "a number",
+        .Bool { .. } => "a boolean",
+        .Null => "null",
+        .Object { .. } => "an object",
+    }
+}
+
+/// An `Option<String>`: left out or null is none.
+priv fn maybe_text(v: std.json.Value, key: str) -> Option<str> fails { base.Oops } {
+    let .Some(value) = member(v, key) else { return .None }
+    if value.is_null() { return .None }
+    let .Some(text) = value.as_str() else { fail wrong(value, "a string") }
+    .Some(text)
+}
+
+/// An `Option` of a whole number from `least` to `most`.
+priv fn maybe_whole(v: std.json.Value, key: str, least: i64, most: i64) -> Option<i64> fails { base.Oops } {
+    let .Some(value) = member(v, key) else { return .None }
+    if value.is_null() { return .None }
+    let .Some(n) = value.as_i64() else { fail wrong(value, "an integer") }
+    if n < least || n > most { fail base.oops("invalid value: integer `$n`") }
+    .Some(n)
+}
+
+priv const I32_MIN: i64 = -2_147_483_648
+priv const I32_MAX: i64 = 2_147_483_647
+
+/// An `Option<Vec<_>>`: left out or null is none, and none here is empty.
+priv fn maybe_list(v: std.json.Value, key: str) -> Vec<std.json.Value> fails { base.Oops } {
+    let .Some(value) = member(v, key) else { return [] }
+    if value.is_null() { return [] }
+    if !value.is_array() { fail wrong(value, "a sequence") }
+    js.items(value)
+}
+
+priv fn read_content(delta: std.json.Value) -> Option<DeltaContent> fails { base.Oops } {
+    let .Some(value) = member(delta, "content") else { return .None }
+    if value.is_null() { return .None }
+    if value.as_str() is .Some(text) { return .Some(.Text(text)) }
+    let no_match = "data did not match any variant of untagged enum DeltaContentBlock"
+    if !value.is_array() { fail base.oops(no_match) }
+    let parts: Vec<ContentPart> = []
+    for part in js.items(value) {
+        let text = maybe_text(part, "text")?
+        let thought_signature = maybe_text(part, "thoughtSignature")?
+        let .Some(kind) = maybe_text(part, "type")? else { fail base.oops(no_match) }
+        parts.push(ContentPart { kind, text, thought_signature })
+    }
+    .Some(.Parts(parts))
+}
+
+priv fn read_tool_call(call: std.json.Value) -> DeltaToolCall fails { base.Oops } {
+    if !call.is_object() { fail wrong(call, "struct DeltaToolCall") }
+    let .Some(function) = member(call, "function") else { fail base.oops("missing field `function`") }
+    if !function.is_object() { fail wrong(function, "struct DeltaToolCallFunction") }
+    let _ = maybe_text(call, "type")?
+    DeltaToolCall {
+        id: maybe_text(call, "id")?,
+        name: maybe_text(function, "name")?,
+        arguments: maybe_text(function, "arguments")? ?? "",
+        index: maybe_whole(call, "index", I32_MIN, I32_MAX)?,
+        extra: js.kept(js.members(call).filter({ pair => !["id", "function", "index", "type"].any({ known => known == pair.0 }) })),
+    }
+}
+
+priv fn read_choice(choice: std.json.Value) -> StreamingChoice fails { base.Oops } {
+    if !choice.is_object() { fail wrong(choice, "struct StreamingChoice") }
+    let _ = maybe_whole(choice, "index", I32_MIN, I32_MAX)?
+    let finish_reason = maybe_text(choice, "finish_reason")?.filter({ reason => !reason.is_empty() })
+    let delta = member(choice, "delta") ?? js.kept([])
+    if !delta.is_object() { fail wrong(delta, "struct Delta") }
+    let _ = maybe_text(delta, "role")?
+    let _ = maybe_list(delta, "reasoning_details")?
+    let tool_calls: Vec<DeltaToolCall> = []
+    for call in maybe_list(delta, "tool_calls")? { tool_calls.push(read_tool_call(call)?) }
+    StreamingChoice {
+        delta: Delta {
+            content: read_content(delta)?,
+            tool_calls,
+            reasoning: maybe_text(delta, "reasoning")?,
+            reasoning_content: maybe_text(delta, "reasoning_content")?,
+        },
+        finish_reason,
+    }
+}
+
+priv fn read_chunk(value: std.json.Value) -> StreamingChunk fails { base.Oops } {
+    if !value.is_object() { fail wrong(value, "struct StreamingChunk") }
+    let listed = member(value, "choices") ?? .Null
+    if !listed.is_array() { fail wrong(listed, "a sequence") }
+    let _ = maybe_whole(value, "created", i64.MIN, i64.MAX)?
+    let _ = maybe_text(value, "model")?
+    let choices: Vec<StreamingChoice> = []
+    for choice in js.items(listed) { choices.push(read_choice(choice)?) }
+    StreamingChunk { choices, id: maybe_text(value, "id")? }
+}
+
+/// Longest error text pulled out of a stream frame, so a pathological payload cannot be
+/// pasted wholesale into a user-facing message.
+priv const MAX_STREAM_ERROR_LEN: u64 = 500
+
+/// Best-effort human-readable text for an error payload that may not be a plain string.
+///
+/// FastAPI reports `HTTPException` as `{"detail": "..."}` but `RequestValidationError` as
+/// `{"detail": [{"loc": [...], "msg": "field required", ...}]}`, so a string-only read would
+/// drop the commoner validation shape entirely.
+priv fn stream_error_text(value: std.json.Value) -> Option<str> {
+    let text = if value.is_array() {
+        std.text.join(seq.filter_map(js.items(value), { item => one_error(item) }), "; ")
+    } else {
+        one_error(value) ?? ""
+    }
+    if text.is_empty() { return .None }
+    let start = base.first_chars(text, MAX_STREAM_ERROR_LEN)
+    .Some(if start.len() < text.len() { "$start…" } else { text })
+}
+
+priv fn one_error(value: std.json.Value) -> Option<str> {
+    if value.is_null() { return .None }
+    if value.as_str() is .Some(text) { return .Some(text) }
+    if value.is_object() {
+        let said = base.either(member(value, "msg"), member(value, "message"))
+        if said.and_then({ move m => m.as_str() }) is .Some(text) { return .Some(text) }
+    }
+    .Some(value.encode())
+}
+
+/// Decide whether a choice-less SSE frame reports an in-stream failure.
+///
+/// Returns `Some(err)` when it does, `None` when it is gateway metadata that can be skipped.
+///
+/// Requires an actual error *signal* — a `status`/`statusCode`/`code` of 400 or above, a
+/// `type` of `"error"`, or a `detail` field, which has no benign meaning in this position.
+/// Mere prose is not enough: gateways also emit informational frames, and treating
+/// `{"message": "processing"}` as a failure would kill a healthy stream, which is the very
+/// bug this skip exists to avoid. The converse matters just as much — a gateway that
+/// rate-limits with a bare `{"statusCode": 429, "message": …}` on an HTTP 200 must not be
+/// silently skipped, or a failed turn is reported as an empty successful one.
+priv fn classify_choiceless_frame(value: std.json.Value) -> Option<ProviderError> {
+    let status = seq.find_map(["status", "statusCode", "code"], { key =>
+        member(value, key).and_then({ move raw => base.either(raw.as_i64(), raw.as_str().and_then({ move s => nums.read_i64(s) })) })
+    })
+
+    let has_error_signal = (status ?? 0) >= 400
+        || js.word(value, "type") == "error"
+        || !(member(value, "detail") ?? .Null).is_null()
+    if !has_error_signal { return .None }
+
+    let details = seq.find_map(["message", "detail", "error"], { key => member(value, key).and_then({ move said => stream_error_text(said) }) })
+    // A status with no recoverable text must still be loud rather than vanish.
+    let unsaid = match status {
+        .Some(s) => "Gateway returned status $s mid-stream",
+        .None => "Unknown server error",
+    }
+    .Some(.ServerError(details ?? unsaid))
+}
+
+priv fn not_read(why: str, line: str) -> ProviderError {
+    ProviderError.stream_decode_error("Failed to parse streaming chunk: $why: ${base.quoted(line)}")
+}
+
+/// Parse one SSE `data:` payload.
+///
+/// Returns `Ok(None)` for a metadata-only frame — a JSON object with no `choices` key at
+/// all. Gateways interleave these with the real chunks: Portkey/Azure APIM and friends
+/// emit trace/guardrail objects such as `{"hook_results": {...}}` before the first token.
+/// They carry nothing this parser consumes, so they are skipped rather than failed on;
+/// treating them as decode errors kills the whole turn on an otherwise healthy stream.
+///
+/// A frame with `"choices": []` is NOT metadata — that is the standard usage-only chunk,
+/// so it still deserializes and flows through the empty-choices paths below.
+///
+/// A choice-less frame that reports an in-stream failure is NOT metadata either — see
+/// `classify_choiceless_frame`.
+pub fn parse_streaming_chunk(line: str) -> Option<StreamingChunk> fails { ProviderError } {
+    let parsed = try js.parse_kept(line)
+    let value = match parsed {
+        .Ok(value) => value,
+        .Err(e) => fail not_read(js.says(e), line),
+    }
+
+    let failed = base.either(member(value, "error"), if js.word(value, "object") == "error" { Option.Some(value.clone()) } else { .None })
+    if failed is .Some(error) {
+        fail ProviderError.ServerError(member(error, "message").and_then({ move m => m.as_str() }) ?? "Unknown server error")
+    }
+
+    if value.is_object() && member(value, "choices").is_none() {
+        if classify_choiceless_frame(value) is .Some(err) { fail err }
+        return .None
+    }
+
+    let read = try read_chunk(value)
+    match read {
+        .Ok(chunk) => .Some(chunk),
+        .Err(e) => fail not_read(e.says, line),
+    }
+}

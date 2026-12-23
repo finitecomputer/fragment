@@ -1,0 +1,165 @@
+namespace fragment.xtask.js_syntax
+
+/// A path's extension and `CLASSIC` decide how it parses; anything
+/// else is not JavaScript.
+test "a file parses as its extension and classic list say" {
+    let kinds: Vec<(str, Option<InputType>)> = [
+        ("cell/shell/shell.js", .Some(InputType.Module)),
+        ("cell/shell/launcher.js", .Some(InputType.Module)),
+        ("cell/shell/settings.js", .Some(InputType.Module)),
+        ("cell/shell/chat-list.js", .Some(InputType.Module)),
+        ("cell/shell/threads.js", .Some(InputType.Module)),
+        ("cell/shell/session-refresh.js", .Some(InputType.Module)),
+        ("cell/shell/onboarding.js", .Some(InputType.Module)),
+        ("cell/shell/computer.js", .Some(InputType.Module)),
+        ("cell/shell/agent-settings.js", .Some(InputType.Module)),
+        ("cell/shell/agent-runtimes.js", .Some(InputType.Module)),
+        ("cell/shell/connections.js", .Some(InputType.Module)),
+        ("cell/shell/exports.js", .Some(InputType.Module)),
+        ("cell/client.mjs", .Some(InputType.Module)),
+        ("templates/chat/site/chat.js", .Some(InputType.Module)),
+        ("cell/sw.js", .Some(InputType.CommonJs)),
+        ("cell/shell/alerts-sw.js", .Some(InputType.CommonJs)),
+        ("templates/x/sw.js", .Some(InputType.Module)),
+        ("tools/config.cjs", .Some(InputType.CommonJs)),
+        ("cell/src/lib.rs", .None),
+        ("templates/todo/site/index.html", .None),
+        ("templates/sessions/site/sessions.js.map", .None),
+        ("package.json", .None),
+    ]
+    for (path, kind) in kinds {
+        assert input_type(path) == kind // {path}
+    }
+}
+
+priv fn kind_in(found: [(str, InputType)], path: str) -> Option<InputType> {
+    for (p, k) in found {
+        if p == path { return .Some(k) }
+    }
+    .None
+}
+
+/// The walk over the repo itself finds the shell, the templates' site
+/// and app code (the session archive's page among them), the classic service
+/// worker and every test, and leaves out vendored code.
+test "the walk covers the shell and templates and skips vendored code" {
+    provide { task.Host } {
+        let found = files(fragment.devstack.repo_root())?
+        assert kind_in(found, "cell/shell/shell.js") == .Some(InputType.Module)
+        // the Worker's backups' checks, a SimpleX door's object and its rules, a computer's disk route and its intercepts (each beside
+        // the module it tests), the shell's tests, and the board's, brain's
+        // and the SimpleX, Slack and Telegram connectors' apps' and their question's and reply parts'
+        // and SimpleX's, Slack's and Telegram's setup pages', and the slides' build's and presenter's (beside the
+        // templates crate: a file under templates/ would ship with its template)
+        let want: Vec<str> = [".github/scripts/pr-preview-reconcile.test.mjs", "cell/backups.test.mjs", "cell/clock.test.mjs", "cell/door-rules.test.mjs", "cell/door.test.mjs", "cell/fpac.test.mjs", "cell/intercepts.test.mjs"]
+        want.append_cloned(SHELL_TESTS.to_vec())
+        want.append_cloned(["crates/templates/tests/board_app.test.mjs", "crates/templates/tests/brain_app.test.mjs", "crates/templates/tests/door_parts.test.mjs", "crates/templates/tests/door_question.test.mjs", "crates/templates/tests/door_refusals.test.mjs", "crates/templates/tests/door_turn_status.test.mjs", "crates/templates/tests/setup_page_copy.test.mjs", "crates/templates/tests/simplex_connector.test.mjs", "crates/templates/tests/simplex_setup_page.test.mjs", "crates/templates/tests/slack_connector.test.mjs", "crates/templates/tests/slack_setup_page.test.mjs", "crates/templates/tests/slides_build.test.mjs", "crates/templates/tests/slides_present.test.mjs", "crates/templates/tests/telegram_commands.test.mjs", "crates/templates/tests/telegram_connect.test.mjs", "crates/templates/tests/telegram_files.test.mjs", "crates/templates/tests/telegram_gather.test.mjs", "crates/templates/tests/telegram_intake.test.mjs", "crates/templates/tests/telegram_setup_page.test.mjs"])
+        want.append_cloned(["xtask/preview-oauth/relay.test.mjs"])
+        assert tests(found) == want
+        // sorted, each once, so two changes conflict only where they add
+        // beside each other (no count to bump)
+        assert seq.windows(SHELL_TESTS, 2).all({ w => w[0] < w[1] }) // SHELL_TESTS is sorted, each once
+        // the launcher, a module shell.js imports
+        assert kind_in(found, "cell/shell/launcher.js") == .Some(InputType.Module)
+        assert kind_in(found, "templates/todo/app.mjs") == .Some(InputType.Module)
+        assert kind_in(found, "templates/chat/site/chat.js") == .Some(InputType.Module)
+        assert kind_in(found, "templates/sessions/site/sessions.js") == .Some(InputType.Module)
+        assert kind_in(found, "cell/markdown.mjs") == .Some(InputType.Module)
+        assert kind_in(found, "cell/sw.js") == .Some(InputType.CommonJs)
+        assert kind_in(found, "cell/shell/alerts-sw.js") == .Some(InputType.CommonJs)
+        assert found.all({ pair => let (p, _) = pair; !vendored(p) }) // nothing vendored is checked
+        assert found.all({ pair => let (p, _) = pair; !p.split("/").any({ c => c == "node_modules" || c == "target" }) })
+        assert seq.windows(found, 2).all({ w => w[0].0 < w[1].0 }) // sorted, each once
+    }
+}
+
+priv fn paths_and(extra: [str]) -> Vec<str> {
+    let all: Vec<str> = ["cell/shell/alerts-sw.js", "cell/shell/shell.js", "cell/sw.js", "cell/shell/vendor/split-grid.js", "crates/e2e/fixtures/slides-site/assets/index-C_sEAvZ8.js"]
+    all.append_cloned(extra.to_vec())
+    all
+}
+
+priv fn without(gone: str) -> Vec<(str, InputType)> fails { base.Oops } {
+    select(paths_and([]).filter({ p => p != gone }))?
+}
+
+/// A stale `VENDORED` or `CLASSIC` entry, or a walk without the shell,
+/// fails rather than checking less.
+test "a stale list or a walk without the shell is refused" {
+    let selected = select(paths_and(["templates/todo/app.mjs", "README.md"]))?
+    assert selected.map({ f => f.0.clone() }) == ["cell/shell/alerts-sw.js", "cell/shell/shell.js", "cell/sw.js", "templates/todo/app.mjs"]
+
+    assert (try without("cell/sw.js")).is_err() // CLASSIC names a file that is gone
+    assert (try without("cell/shell/alerts-sw.js")).is_err() // CLASSIC names a file that is gone
+    assert (try without("cell/shell/vendor/split-grid.js")).is_err() // VENDORED names a directory with no JavaScript
+    assert (try without("cell/shell/shell.js")).is_err() // the walk missed the shell
+    let many = seq.range(0, FILES_MAX + 1).map({ i => "gen/$i.js" })
+    assert (try select(paths_and(many))).is_err() // more than FILES_MAX
+}
+
+/// Node's report on stdin is narrowed to the file, its line, the caret
+/// and the message; one without a location is kept whole.
+test "a report names the file and line not stdin" {
+    let stderr = "(node:20958) Warning: Failed to load the ES module: [stdin]. Make sure to set \"type\": \"module\".\n(Use `node --trace-warnings ...` to show where the warning was created)\n[stdin]:2\nconst a = 2;\n      ^\n\nSyntaxError: Identifier 'a' has already been declared\n    at checkSyntax (node:internal/main/check_syntax:84:5)\n    at node:internal/main/check_syntax:45:5\n\nNode.js v24.21.0\n"
+    assert located("cell/shell/shell.js", stderr) == "cell/shell/shell.js:2\nconst a = 2;\n      ^\nSyntaxError: Identifier 'a' has already been declared"
+    // a source line shaped as a stack frame is still the source line
+    let frame_like = "[stdin]:7\n    at = at + ;\n              ^\n\nSyntaxError: Unexpected token ';'\n    at checkSyntax (node:internal/main/check_syntax:84:5)\n"
+    assert located("a.js", frame_like) == "a.js:7\n    at = at + ;\n              ^\nSyntaxError: Unexpected token ';'"
+    let end_of_input = "[stdin]:3\n\n\n\nSyntaxError: Unexpected end of input\n    at checkSyntax (node:internal/main/check_syntax:84:5)\n"
+    assert located("b.mjs", end_of_input) == "b.mjs:3\nSyntaxError: Unexpected end of input"
+    assert located("x.js", "node: bad option: --input-type=nope\n") == "x.js: node --check failed:\nnode: bad option: --input-type=nope"
+}
+
+priv fn list_of(set: [(str, InputType, str)]) -> Vec<(str, InputType)> {
+    seq.map(set, { f => (f.0.clone(), f.1) })
+}
+
+/// The pass on the real pinned Node: each kind of file that does not
+/// parse fails the check, named with its line, and a file that parses
+/// only as its own kind passes as that kind. Method: a scratch
+/// directory of good and broken files (a duplicate `const`, as once in
+/// the shell; an export of nothing; strict mode in a module; an
+/// `import` in a classic script), checked together and then only the
+/// good ones. Fetches the pinned Node into target/tools if it is not
+/// there (`cargo xtask check` has by the time its tests run).
+test "a file that does not parse fails the check naming its line" {
+    provide { task.Host } {
+        let root = fragment.devstack.repo_root()
+        let node = fragment.devstack.node.locate(paths.join(root, fragment.devstack.TOOLS_DIR))?
+        let cache = paths.join(root, fragment.devstack.CACHE_DIR)
+        let dir = paths.join(os.temp_dir(), "xtask-js-syntax-${fragment.devstack.random_hex(6)}")
+        let good: [(str, InputType, str); 4] = [
+            ("site/app.js", InputType.Module, "import { x } from \"./lib.mjs\";\nexport const y = x + 1;\nawait Promise.resolve(y);\n"),
+            ("lib.mjs", InputType.Module, "export const x = 1;\n"),
+            // sloppy mode, which no module may be
+            ("sw.js", InputType.CommonJs, "var n = 010;\nwith (self) { n += 1; }\n"),
+            ("conf.cjs", InputType.CommonJs, "module.exports = { a: 1 };\n"),
+        ]
+        let broken: [(str, InputType, str); 4] = [
+            ("site/shell.js", InputType.Module, "import { x } from \"../lib.mjs\";\nconst a = x;\nconst a = 2;\n"),
+            ("lib/broken.mjs", InputType.Module, "const ok = 1;\nexport { nope };\n"),
+            ("site/strict.js", InputType.Module, "export const n = 1;\nlet m = 010;\n"),
+            ("classic.js", InputType.CommonJs, "self.onpush = () => {};\nimport \"./lib.mjs\";\n"),
+        ]
+        for (path, _, source) in seq.joined(good, broken) {
+            sh.create_dir_all(base.must(paths.parent(paths.join(dir, path)), "a folder"))?
+            sh.write(paths.join(dir, path), source)?
+        }
+        check(node, cache, dir, list_of(good))?
+        let all = seq.joined(list_of(good), list_of(broken))
+        let err = "${base.refusal((try check(node, cache, dir, all)))}"
+        assert err.starts_with("JavaScript that does not parse (node --check on Node v${fragment.devstack.node_release.NODE_VERSION}), 4 file(s):") // {err}
+        for (at, message) in [
+            ("site/shell.js:3\nconst a = 2;", "SyntaxError: Identifier 'a' has already been declared"),
+            ("lib/broken.mjs:2", "SyntaxError: Export 'nope' is not defined in module"),
+            ("site/strict.js:2", "SyntaxError: Octal literals are not allowed in strict mode."),
+            ("classic.js:2", "SyntaxError: Cannot use import statement outside a module"),
+        ] {
+            assert err.contains(at) // {at} in: {err}
+            assert err.contains(message) // {message} in: {err}
+        }
+        assert !err.contains("[stdin]") && !err.contains("node:internal") // named by path, without Node's stack: {err}
+        assert good.all({ pair => let (p, _, _) = pair; !err.contains("$p:") }) // only the broken files are named: {err}
+        sh.remove_dir_all(dir)?
+    }
+}

@@ -1,0 +1,275 @@
+/// The one bundle of the machine's services the ported programs use, its
+/// one layer, and `std::io::Error`.
+namespace os
+
+/// The C calls std.os has no name for.
+pub shareable extern service Raw {
+    fn getenv(name: std.ffi.CStr) -> Option<str> = "getenv";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    fn lchown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "lchown";
+    fn chown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "chown";
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown";
+    fn flock(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "flock";
+    fn readlink(path: std.ffi.CStr, mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlink";
+    fn mkfifo(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkfifo";
+    fn geteuid() -> u32 = "geteuid";
+    fn close(fd: i32) -> i32 = "close";
+    fn openat(dir: i32, name: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
+    fn readlinkat(dir: i32, name: std.ffi.CStr, mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlinkat";
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat";
+    fn unlinkat(dir: i32, name: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "unlinkat";
+    fn mkdirat(dir: i32, name: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdirat";
+    fn renameat(from: i32, old: std.ffi.CStr, to: i32, new: std.ffi.CStr) -> i32 fails { std.os.Errno } = "renameat";
+    fn fchownat(dir: i32, name: std.ffi.CStr, uid: u32, gid: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchownat";
+    fn addchdir(mut actions: std.sys.SpawnActions, path: std.ffi.CStr) -> i32 = "posix_spawn_file_actions_addchdir_np";
+    // c/child.c; what each is for is said in proc.blood and signals.blood
+    fn spawn(program: [u8], argv: [u8], env: [u8], dir: [u8], how: Asked) -> i32 = "os_spawn";
+    fn pipe(mut ends: std.sys.PipePair) -> i32 = "os_pipe";
+    fn forking(on: i32) = "os_forking";
+    fn kid_start(program: [u8], argv: [u8], env: [u8], dir: [u8], how: Asked, mut out: Begun) -> u64 = "os_kid_start";
+    fn kid_status(kid: u64, mut raw: std.sys.SpawnStatus) -> i32 = "os_kid_status";
+    fn kid_signal(kid: u64, sig: i32, group: i32) -> i32 = "os_kid_signal";
+    fn kid_leave(kid: u64) = "os_kid_leave";
+    fn signals_open(wants: u32, mut fd: std.sys.SpawnStatus) -> i32 = "os_signals_open";
+    fn signals_close(at: i32) = "os_signals_close";
+    fn signal_is(sig: i32) -> i32 = "os_signal_is";
+    fn signal_set(sig: i32, ignored: i32) -> i32 = "os_signal_set";
+    fn getgid() -> u32 = "getgid";
+    fn getppid() -> i32 = "getppid";
+    // c/system.c
+    fn space(path: std.ffi.CStr, mut out: system.Space) -> i32 = "os_space";
+    fn user(uid: u32, mut out: [u8], mut gid: system.Number) -> i32 = "os_user";
+    fn touch(path: std.ffi.CStr, ns: i64) -> i32 = "os_touch";
+    fn allocate(fd: i32, at: u64, len: u64) -> i32 = "os_allocate";
+    fn mount(from: std.ffi.CStr, at: std.ffi.CStr, kind: std.ffi.CStr, flags: u64, data: std.ffi.CStr) -> i32 = "os_mount";
+    fn unmount(at: std.ffi.CStr) -> i32 = "os_unmount";
+    fn process_fd(pid: u32) -> i32 = "os_process_fd";
+    fn process_signal(fd: i32, sig: i32) -> i32 = "os_process_signal";
+    fn limit_files(most: u64) -> i32 = "os_limit_files";
+    fn adopt() -> i32 = "os_adopt";
+    fn end_with_parent(sig: i32) -> i32 = "os_end_with_parent";
+    fn arch() -> i32 = "os_arch";
+    fn program(mut out: [u8]) -> i64 = "os_program";
+}
+
+/// How a child is made, as c/child.c reads it.
+@repr(C) @derive(Copy)
+struct Asked {
+    uid: i64,
+    gid: i64,
+    /// A file's number here, -1 for this process' own, -2 for /dev/null.
+    input: i32,
+    out: i32,
+    err: i32,
+    group: i32,
+    session: i32,
+    dies: i32,
+    keep: i32,
+    ignore: u32,
+    restore: u32,
+    /// `RLIMIT_FSIZE`, or -1.
+    most: i64,
+}
+
+@repr(C) @derive(Copy)
+struct Begun { pid: i32, ended: i32 }
+
+/// What a function that touches the machine needs. All of it is
+/// shareable, so a forked task may use it too.
+pub bundle All = { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.ProcSys, std.os.Libc, Raw }
+
+/// What a `main` or a test provides for it.
+pub layer Host = { std.sys.Host, std.sys.ProcSys, std.os.Libc, Raw }
+
+/// `std::io::ErrorKind`, those the ported code asks about.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    NotADirectory,
+    IsADirectory,
+    DirectoryNotEmpty,
+    InvalidInput,
+    InvalidData,
+    TimedOut,
+    Interrupted,
+    WouldBlock,
+    UnexpectedEof,
+    BrokenPipe,
+    ConnectionRefused,
+    ConnectionReset,
+    AddrInUse,
+    Other,
+}
+
+/// `std::io::Error`: shown as Rust shows it, `(os error 2)` and all.
+@derive(Eq)
+pub struct Error {
+    pub kind: Kind,
+    /// `raw_os_error()`
+    pub code: Option<i32>,
+    pub says: str,
+}
+
+impl Show for Error {
+    fn show(e: Error, mut out: str) {
+        out.push(e.says)
+    }
+}
+
+/// `Error::from_raw_os_error`.
+pub fn of(code: i32) -> Error {
+    Error { kind: kind_of(code), code: .Some(code), says: "${message(code)} (os error $code)" }
+}
+
+/// `Error::new(kind, says)`.
+pub fn error(kind: Kind, says: str) -> Error {
+    Error { kind, code: .None, says: says.clone() }
+}
+
+/// `Error::other(says)`.
+pub fn other(says: str) -> Error {
+    error(.Other, says)
+}
+
+priv fn kind_of(code: i32) -> Kind {
+    if code == std.os.ENOENT {
+        .NotFound
+    } else if code == std.os.EPERM || code == std.os.EACCES {
+        .PermissionDenied
+    } else if code == std.os.EEXIST {
+        .AlreadyExists
+    } else if code == std.os.ENOTDIR {
+        .NotADirectory
+    } else if code == std.os.EISDIR {
+        .IsADirectory
+    } else if code == std.os.ENOTEMPTY {
+        .DirectoryNotEmpty
+    } else if code == std.os.EINVAL {
+        .InvalidInput
+    } else if code == std.os.ETIMEDOUT {
+        .TimedOut
+    } else if code == std.os.EINTR {
+        .Interrupted
+    } else if code == std.os.EAGAIN {
+        .WouldBlock
+    } else if code == std.os.EPIPE {
+        .BrokenPipe
+    } else if code == std.os.ECONNREFUSED {
+        .ConnectionRefused
+    } else if code == std.os.ECONNRESET {
+        .ConnectionReset
+    } else if code == std.os.EADDRINUSE {
+        .AddrInUse
+    } else {
+        .Other
+    }
+}
+
+/// `std::env::var(name).ok()`: unset, or not text, is none.
+pub fn env(name: str) -> Option<str> needs { All } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return .None }
+        Raw.getenv(c)
+    }
+}
+
+/// `geteuid()`: the user this process acts as.
+pub fn uid() -> u32 needs { All } {
+    Raw.geteuid()
+}
+
+/// `std::process::id()`.
+pub fn pid() -> u32 needs { All } {
+    std.sys.Process.pid()
+}
+
+/// `std::process::exit(code)`.
+pub fn exit<T: ?Discard>(code: u8) -> T needs { All } {
+    std.sys.Process.exit(code)
+    base.broken("a process that exited does not run on")
+}
+
+/// Rust's `panic!` on a program's main thread: the reason on stderr, and
+/// 101. (`base.broken` traps, and a trap says none of its reason: this is
+/// for what a person set wrong and must read, such as a variable.)
+pub fn broken<T: ?Discard>(why: str) -> T needs { All } {
+    warn("panicked: $why")
+    exit(101)
+}
+
+/// `broken`, for an `expect` on an Option at a program's start.
+pub fn must<T: ?Discard>(move x: Option<T>, why: str) -> T needs { All } {
+    x ?? broken(why)
+}
+
+/// `broken`, for an `expect` on a Result at a program's start: its error
+/// after the reason, as Rust says it.
+pub fn sure<T: ?Discard, E: Show>(move x: Result<T, E>, why: str) -> T needs { All } {
+    match move x {
+        .Ok(v) => v,
+        .Err(e) => broken("$why: ${std.text.show(e)}"),
+    }
+}
+
+/// `std::env::temp_dir()`: `TMPDIR`, else `/tmp`.
+pub fn temp_dir() -> str needs { All } {
+    env("TMPDIR") ?? "/tmp"
+}
+
+/// `println!`: a line on stdout.
+pub fn line(text: str) needs { All } {
+    std.sys.Stdio.write_out("$text\n") catch { e => base.broken("failed printing to stdout: $e") }
+}
+
+/// `eprintln!`: a line on stderr.
+pub fn warn(text: str) needs { All } {
+    std.sys.Stdio.eprintln(text)
+}
+
+/// `std::time::Instant`: a reading of the monotonic clock.
+@derive(Copy, Eq, Ord, Show)
+pub struct Instant {
+    ns: u64,
+}
+
+pub fn Instant.now() -> Instant needs { All } {
+    Instant { ns: std.sys.Clock.now() }
+}
+
+/// `t.elapsed()`, in nanoseconds: compare it with `ms(…)`.
+pub fn Instant.elapsed(t: Instant) -> u64 needs { All } {
+    std.sys.Clock.now().saturating_sub(t.ns)
+}
+
+/// `t.elapsed().as_millis() as u64`.
+pub fn Instant.elapsed_ms(t: Instant) -> u64 needs { All } {
+    t.elapsed() / 1_000_000
+}
+
+/// `Duration::from_millis(n)`, in nanoseconds.
+pub fn ms(n: u64) -> u64 {
+    n * 1_000_000
+}
+
+/// `Duration::from_secs(n)`, in nanoseconds.
+pub fn secs(n: u64) -> u64 {
+    n * 1_000_000_000
+}
+
+/// `std::thread::sleep(Duration::from_millis(n))`.
+pub fn sleep_ms(n: u64) needs { All } {
+    std.sys.Clock.sleep(std.time.nanos(ms(n)))
+}
+
+/// `SystemTime::now()` since the epoch, in milliseconds.
+pub fn now_ms() -> u64 needs { All } {
+    (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+}
+
+/// `SystemTime::now()` since the epoch, in nanoseconds: what
+/// `files.Meta.modified` is told in.
+pub fn now_ns() -> i64 needs { All } {
+    std.sys.Clock.wall().ns
+}

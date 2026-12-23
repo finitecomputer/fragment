@@ -1,0 +1,446 @@
+namespace fragment.bench_memory
+
+/// A report of `cases`, as an older grader left it.
+priv fn mk_saved(f: fragment.bench_memory.fixture.Fixture, move cases: Vec<fragment.bench_memory.report.CaseRunResult>) -> fragment.bench_memory.report.EvalReport {
+    let (overall, by_bucket, by_ticket, tool_histogram) = fragment.bench_memory.report.EvalReport.summarize(cases)
+    fragment.bench_memory.report.EvalReport {
+        schema_version: 3,
+        timestamp_utc: "1",
+        seed_id: "s1",
+        harness_version: fragment.bench_memory.report.GitVersion { git_commit: "aaa", git_branch: "b", git_dirty: false },
+        stack_version: fragment.bench_memory.report.GitVersion { git_commit: "bbb", git_branch: "b", git_dirty: false },
+        fixture_name: f.meta.name.clone(),
+        as_of_date: f.meta.as_of_date.clone(),
+        world_hash: f.world_hash.clone(),
+        cases_hash: "old-cases",
+        scale: 0,
+        noise_seed: 42,
+        ablate: .None,
+        principal_mode: "multi",
+        target_url: "http://127.0.0.1:8790",
+        computer_image: "hermes",
+        computer_models: sorted.Map.new(),
+        configured_runtime: "hermes",
+        configured_tier: "cheap",
+        model_label: "test",
+        seed_mode: "live-feedback",
+        grader: fragment.bench_memory.report.GraderInfo { mode: "deterministic", impl_fingerprint: .Some("old"), judge_url: .None, judge_model: .None },
+        trials: 1,
+        order_seed: .None,
+        execution_order: [],
+        partial: true,
+        world_drifted: false,
+        tool_histogram,
+        overall,
+        by_bucket,
+        by_ticket,
+        cases,
+    }
+}
+
+/// A clean row of `c`, sent as it is asked today.
+priv fn mk_row(c: fragment.bench_memory.fixture.EvalCase) -> fragment.bench_memory.report.CaseRunResult fails { base.Oops } {
+    let rec = dummy_rec(c.id, 1, false)
+    rec.prompt = c.prompt.clone()
+    rec.trigger = c.trigger.clone()
+    rec.chat = c.chat.clone()
+    rec.dispatched_text = .Some(expected_dispatched_text(c).clone())
+    rec.pre_turn_commits_hash = hash_pre_turn_commits(c.pre_turn_commits)
+    rec
+}
+
+test "regrade report verifies prompts and state check evidence" {
+    provide { task.Host } {
+        let root = "${fragment.bench_memory.fixture.bench_dir()}/fixtures/kestrel-v3"
+        let f = fragment.bench_memory.fixture.load(root, 0, 42)?
+        let c1 = case_of(f, "v3-arch-01")?
+        let c2 = case_of(f, "v3-ep1-write")?
+
+        let r1 = dummy_rec(c1.id, 1, false)
+        r1.prompt = c1.prompt.clone()
+        r1.answer = c1.probes.gold_pass[0].clone()
+        r1.grade.passed = false // pretend an older grader rejected a valid answer
+
+        let r2 = dummy_rec(c2.id, 1, false)
+        r2.prompt = c2.prompt.clone()
+        r2.answer = c2.probes.gold_pass[0].clone() // prose looks fine...
+        r2.state_checks = seq.numbered(c2.state_checks).map({ pair =>
+                let (i, sc) = pair
+                fragment.bench_memory.fixture.StateCheckOutcome {
+                check_key: .Some(sc.canonical_key()),
+                label: sc.canonical_key(),
+                passed: i != 0, // first check (head_changed:ops-brain) failed
+                detail: if i == 0 { .Some("ops-brain HEAD did not move") } else { .None },
+            }
+            })
+
+        let saved = mk_saved(f, [r1.clone(), r2.clone()])
+        let regraded = regrade_report(saved, f, .None, false)?
+        assert regraded.cases_hash == f.cases_hash
+        assert regraded.cases[0].grade.passed // valid prose answer now passes after regrade
+        assert !regraded.cases[1].grade.passed // failed remote state_check must remain failed after offline regrade
+        assert regraded.cases[1].grade.reasons.any({ r => r.contains("state_check[head_changed:ops-brain]") })
+        assert regraded.overall.passed == 1
+
+        // Missing recorded state-check evidence must be REFUSED without --force, and FAILED under --force!
+        let r2_missing = r2.clone()
+        r2_missing.state_checks = []
+        let saved_missing = mk_saved(f, [r1.clone(), r2_missing])
+        assert (try regrade_report(saved_missing, f, .None, false)).is_err() // regrade must refuse missing state-check evidence without --force
+        let forced = regrade_report(saved_missing, f, .None, true)?
+        assert !forced.cases[1].grade.passed // even under --force, missing state-check evidence must fail instead of passing prose-only
+
+        // Prompt mismatch must be refused without --force!
+        let r1_edited = r1.clone()
+        r1_edited.prompt = "different prompt"
+        let saved_prompt_drift = mk_saved(f, [r1_edited])
+        assert (try regrade_report(saved_prompt_drift, f, .None, false)).is_err() // regrade must refuse prompt mismatch without --force
+
+        // Dispatched input mismatch (e.g. edited routine_text) must be refused without --force!
+        let c_silent = case_of(f, "v3-ep2-silent1")?
+        let r_routine = dummy_rec(c_silent.id, 1, false)
+        r_routine.prompt = c_silent.prompt.clone()
+        r_routine.dispatched_text = .Some("Different routine instruction")
+        assert (try regrade_report(mk_saved(f, [r_routine]), f, .None, false)).is_err() // regrade must refuse dispatched_text mismatch without --force
+
+        // Obsolete failed state check no longer in fixture must NOT veto regrade!
+        let r2_obsolete = r2.clone()
+        for i in 0..r2_obsolete.state_checks.len() {
+            r2_obsolete.state_checks[i].passed = true
+            r2_obsolete.state_checks[i].detail = .None
+        }
+        r2_obsolete.state_checks.push(fragment.bench_memory.fixture.StateCheckOutcome {
+            check_key: .Some("head_changed:sales-brain"),
+            label: "head_changed:sales-brain",
+            passed: false,
+            detail: .Some("obsolete check"),
+        })
+        let regraded_clean = regrade_report(mk_saved(f, [r2_obsolete]), f, .None, false)?
+        assert regraded_clean.cases[0].grade.passed // removed obsolete failed state check must not veto regrade
+
+        // Unambiguous legacy outcomes without check_key matching short label form match ONLY when cases_hash is unchanged!
+        let c_refuse = case_of(f, "v3-wb-refuse-01")?
+        let r_refuse_legacy = dummy_rec(c_refuse.id, 1, false)
+        r_refuse_legacy.prompt = c_refuse.prompt.clone()
+        r_refuse_legacy.answer = c_refuse.probes.gold_pass[0].clone()
+        r_refuse_legacy.state_checks = seq.map(c_refuse.state_checks, { sc => fragment.bench_memory.fixture.StateCheckOutcome {
+                check_key: .None,
+                label: sc.label(),
+                passed: true,
+                detail: .None,
+            } })
+        assert (try regrade_report(mk_saved(f, [r_refuse_legacy.clone()]), f, .None, false)).is_err() // legacy short labels without check_key must be refused when cases_hash differs
+        let same_hash_saved = mk_saved(f, [r_refuse_legacy])
+        same_hash_saved.cases_hash = f.cases_hash.clone()
+        let regraded_legacy = regrade_report(same_hash_saved, f, .None, false)?
+        assert regraded_legacy.cases[0].grade.passed
+
+        // Ambiguous legacy short labels (v3-ep1-write has two BrainFileContains on the same file!)
+        // must be refused even under matching cases_hash and failed under --force.
+        let r2_dup_legacy = r2.clone()
+        r2_dup_legacy.state_checks = seq.numbered(c2.state_checks).map({ pair =>
+                let (i, sc) = pair
+                fragment.bench_memory.fixture.StateCheckOutcome {
+                check_key: .None,
+                label: sc.label(),
+                passed: i != 2,
+                detail: if i == 2 { .Some("missing Kevin Ortiz") } else { .None },
+            }
+            })
+        let same_hash_dup = mk_saved(f, [r2_dup_legacy.clone()])
+        same_hash_dup.cases_hash = f.cases_hash.clone()
+        assert (try regrade_report(same_hash_dup, f, .None, false)).is_err() // ambiguous legacy short labels must be refused without --force
+        let forced_dup = regrade_report(same_hash_dup, f, .None, true)?
+        assert !forced_dup.cases[0].grade.passed // even under --force, ambiguous legacy short labels must fail rather than reusing a passing check
+
+        // Non-scored (timeout) row with mismatched prompt must also be refused without --force!
+        let r1_timeout_bad_prompt = r1.clone()
+        r1_timeout_bad_prompt.status = "timeout"
+        r1_timeout_bad_prompt.prompt = "edited prompt on timeout"
+        assert (try regrade_report(mk_saved(f, [r1_timeout_bad_prompt]), f, .None, false)).is_err() // timeout row with mismatched prompt must be refused on regrade
+
+        // Standalone dependent case without prerequisite must be refused on regrade!
+        let c_recall = case_of(f, "v3-ep1-recall")?
+        let r_recall = dummy_rec(c_recall.id, 1, false)
+        r_recall.prompt = c_recall.prompt.clone()
+        r_recall.answer = c_recall.probes.gold_pass[0].clone()
+        assert (try regrade_report(mk_saved(f, [r_recall.clone()]), f, .None, false)).is_err() // regrade must refuse dependent step when immediate prerequisite is absent
+
+        // Sequence dependency gating on regrade is non-destructive: step 2 flips to blocked while
+        // preserving its captured answer/dispatched flag, and restores to PASS if step 1 passes again!
+        let regraded_seq = regrade_report(mk_saved(f, [r2.clone(), r_recall]), f, .None, false)?
+        assert !regraded_seq.cases[0].grade.passed // step 1 failed state_check
+        assert regraded_seq.cases[1].status == "blocked"
+        assert regraded_seq.cases[1].dispatched // dispatched flag must be preserved when gating on regrade
+        assert !regraded_seq.cases[1].answer.is_empty() // captured answer must be preserved when gating on regrade
+        assert regraded_seq.overall.blocked == 1
+
+        let restored_input = regraded_seq.clone()
+        for i in 0..restored_input.cases[0].state_checks.len() {
+            restored_input.cases[0].state_checks[i].passed = true
+            restored_input.cases[0].state_checks[i].detail = .None
+        }
+        let restored = regrade_report(restored_input, f, .None, false)?
+        assert restored.cases[0].grade.passed
+        assert restored.cases[1].status == "scored"
+        assert restored.cases[1].grade.passed // dependent step must restore to PASS when prerequisite passes again
+
+        // BrainFirstSection canonical_key must encode after_regexes boundaries unambiguously!
+        let k1 = (fragment.bench_memory.fixture.StateCheck.BrainFirstSection {
+            brain: "ops-brain",
+            path: "a.md",
+            first_regex: "^A",
+            after_regexes: ["B,C"],
+            forbid_section_regex: .None,
+        })
+        .canonical_key()
+        let k2 = (fragment.bench_memory.fixture.StateCheck.BrainFirstSection {
+            brain: "ops-brain",
+            path: "a.md",
+            first_regex: "^A",
+            after_regexes: ["B", "C"],
+            forbid_section_regex: .None,
+        })
+        .canonical_key()
+        assert k1 != k2 // canonical_key must distinguish ["B,C"] from ["B", "C"]
+    }
+}
+
+test "regrade update sidecar rows do not regress replayed pins or duplicate order" {
+    provide { os.Host } {
+        let dir = paths.join(os.temp_dir(), "memory-eval-regrade-pins-${os.pid()}")
+        let _ = try files.create_dir_all(dir)
+        let sidecar = paths.join(dir, "run.jsonl")
+        let header = fragment.bench_memory.report.StreamHeader {
+            kind: "header",
+            run_id: .Some("test-run-regrade-1"),
+            seed_id: "seed-1",
+            world_hash: "wh-1",
+            cases_hash: "ch-1",
+            grader: fragment.bench_memory.report.GraderInfo {
+                mode: "deterministic",
+                impl_fingerprint: .Some("fp"),
+                judge_url: .None,
+                judge_model: .None,
+            },
+            order_seed: .None,
+            trials: 1,
+            selected_cases: ["c1", "c2"],
+        }
+        let r1 = dummy_rec("c1", 1, false)
+        let _ = r1.post_turn_pins.insert("ops-brain", "sha1")
+        let r2 = dummy_rec("c2", 1, false)
+        let _ = r2.post_turn_pins.insert("ops-brain", "sha2")
+        let r1_regraded = r1.clone()
+        r1_regraded.is_regrade_update = true
+        r1_regraded.post_turn_pins = sorted.Map.new()
+
+        files.write_text(
+            sidecar,
+            "${js.raw_of(header)}\n${js.raw_of(r1)}\n${js.raw_of(r2)}\n${js.raw_of(r1_regraded)}\n",
+        )?
+        let sel: sorted.Set<str> = sorted.Set.of(["c1", "c2"])
+        let loaded = load_and_repair_sidecar(sidecar, header, sel, 1)?
+        assert loaded.replayed_pins.get("ops-brain") == .Some("sha2")
+        assert loaded.observed_order == ["c1#t1", "c2#t1"]
+        assert loaded.mutating_keys.contains(Key { id: "c1", trial: 1 })
+        assert loaded.mutating_keys.contains(Key { id: "c2", trial: 1 })
+
+        // Terminal invalidated pending-state-check row MUST stay in prior_by_key across reloads!
+        let pend = dummy_rec("c1", 1, false)
+        pend.status = "infra_error"
+        pend.state_check_pending = true
+        let term = pend.clone()
+        term.state_check_pending = false
+        term.terminal = true
+        term.is_regrade_update = true
+        let sidecar_term = paths.join(dir, "run_terminal.jsonl")
+        files.write_text(
+            sidecar_term,
+            "${js.raw_of(header)}\n${js.raw_of(pend)}\n${js.raw_of(term)}\n",
+        )?
+        let loaded_term = load_and_repair_sidecar(sidecar_term, header, sel, 1)?
+        assert loaded_term.pending_state_checks.is_empty()
+        let kept = loaded_term.prior_by_key.get(Key { id: "c1", trial: 1 }) ?? fail base.oops("no row")
+        assert kept.status == "infra_error" && kept.terminal // terminal invalidated row must stay in prior_by_key so subsequent resumes never re-dispatch
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+test "round6 regrade preserves non scored status key uniqueness and transient pins" {
+    provide { task.Host } {
+        // 1. Transient initial /status failure on a clean read-only run must NOT stamp world_drifted.
+        let expected: sorted.Map<str, str> = sorted.Map.of([
+            ("ops-brain", "sha1"),
+            ("sales-brain", "sha2"),
+        ])
+        let initially_missing_ops: sorted.Map<str, str> = sorted.Map.of([("sales-brain", "sha2")])
+        assert !pins_have_observed_mismatch(expected, initially_missing_ops)
+        assert !compute_world_drifted(initially_missing_ops, expected, expected, [])
+        // Missing final pin does NOT trigger sticky observed drift (so healthy --resume recovers),
+        // while an actual SHA mismatch DOES trigger observed drift.
+        assert !compute_world_drifted(expected, initially_missing_ops, expected, [])
+        assert expected.keys().any({ k => !initially_missing_ops.contains(k) })
+        let tampered: sorted.Map<str, str> = sorted.Map.of([
+            ("ops-brain", "sha1-tampered"),
+            ("sales-brain", "sha2"),
+        ])
+        assert compute_world_drifted(expected, tampered, expected, [])
+
+        // 2. Canonical keys must never collide across `:` boundaries and must version wait_indexed.
+        let sc_a = fragment.bench_memory.fixture.StateCheck.BrainFileContains {
+            brain: "ops-brain",
+            path: "ops/wiki/log.md",
+            regex: "Status:ok",
+        }
+        let sc_b = fragment.bench_memory.fixture.StateCheck.BrainFileContains {
+            brain: "ops-brain",
+            path: "ops/wiki/log.md:Status",
+            regex: "ok",
+        }
+        assert sc_a.canonical_key() != sc_b.canonical_key()
+        let sc_wait = fragment.bench_memory.fixture.StateCheck.WaitBrainIndexed {
+            brain: "ops-brain",
+            probe: .None,
+        }
+        assert sc_wait.canonical_key() == "wait_indexed_v2:ops-brain"
+
+        // 3. Regrade gating a timed-out/infra_error silent dependent and later restoring its
+        //    prerequisite MUST restore the original timeout/infra_error status (never PASS!).
+        let root = "${fragment.bench_memory.fixture.bench_dir()}/fixtures/kestrel-v3"
+        let f = fragment.bench_memory.fixture.load(root, 0, 42)?
+        let c1 = case_of(f, "v3-ep2-breach")?
+        let c2 = case_of(f, "v3-ep2-dedup")?
+        let r1 = mk_row(c1)?
+        r1.answer = c1.probes.gold_pass[0].clone()
+        r1.state_checks = seq.map(c1.state_checks, { sc => fragment.bench_memory.fixture.StateCheckOutcome {
+                check_key: .Some(sc.canonical_key()),
+                label: sc.label(),
+                passed: true,
+                detail: .None,
+            } })
+        for word in ["timeout", "infra_error"] {
+            let orig_status: str = word.clone()
+            let r2 = mk_row(c2)?
+            r2.status = orig_status.clone()
+            r2.outcome = orig_status.clone()
+            r2.infra_error = if orig_status == "infra_error" {
+                .Some("reply read failed")
+            } else {
+                .None
+            }
+            r2.answer = ""
+            r2.visible_reply_count = 0
+            r2.grade.passed = false
+            r2.grade.deterministic_passed = false
+            r2.grade.reasons = ["original $orig_status reason"]
+            let cases: Vec<fragment.bench_memory.report.CaseRunResult> = [r1.clone(), r2]
+            let (overall, by_bucket, by_ticket, tool_histogram) = fragment.bench_memory.report.EvalReport.summarize(cases)
+            let saved = fragment.bench_memory.report.EvalReport {
+                schema_version: 3,
+                timestamp_utc: "1",
+                seed_id: "s1",
+                harness_version: fragment.bench_memory.report.GitVersion { git_commit: "a", git_branch: "b", git_dirty: false },
+                stack_version: fragment.bench_memory.report.GitVersion { git_commit: "b", git_branch: "b", git_dirty: false },
+                fixture_name: f.meta.name.clone(),
+                as_of_date: f.meta.as_of_date.clone(),
+                world_hash: f.world_hash.clone(),
+                cases_hash: f.cases_hash.clone(),
+                scale: 0,
+                noise_seed: 42,
+                ablate: .None,
+                principal_mode: "multi",
+                target_url: "http://127.0.0.1:8790",
+                computer_image: "hermes",
+                computer_models: sorted.Map.new(),
+                configured_runtime: "hermes",
+                configured_tier: "cheap",
+                model_label: "test",
+                seed_mode: "live-feedback",
+                grader: fragment.bench_memory.report.GraderInfo {
+                    mode: "deterministic",
+                    impl_fingerprint: .Some("old"),
+                    judge_url: .None,
+                    judge_model: .None,
+                },
+                trials: 1,
+                order_seed: .None,
+                execution_order: ["v3-ep2-breach#t1", "v3-ep2-dedup#t1"],
+                partial: true,
+                world_drifted: false,
+                tool_histogram,
+                overall,
+                by_bucket,
+                by_ticket,
+                cases,
+            }
+            let changed = fragment.bench_memory.fixture.load(root, 0, 42)?
+            let at = changed.cases.find_index({ c => c.id == c1.id }) ?? fail base.oops("no such case")
+            changed.cases[at].checks.all_groups.push(["IMPOSSIBLE_PROBE"])
+            changed.cases_hash = "changed"
+            let blocked = regrade_report(saved, changed, .None, false)?
+            assert blocked.cases[1].status == "blocked"
+            assert blocked.cases[1].pre_block_status == .Some(orig_status.clone())
+            let restored = regrade_report(blocked, f, .None, false)?
+            assert restored.cases[1].status == orig_status
+            assert restored.cases[1].grade.reasons == ["original $orig_status reason"]
+            assert !restored.cases[1].grade.passed
+        }
+
+        // 4. Regrade must refuse legacy Round 4 `wait_indexed:ops-brain` evidence under v2 key.
+        let c_write = case_of(f, "v3-ep1-write")?
+        let rw = mk_row(c_write)?
+        rw.answer = c_write.probes.gold_pass[0].clone()
+        rw.state_checks = seq.map(c_write.state_checks, { sc => fragment.bench_memory.fixture.StateCheckOutcome {
+                check_key: .Some(if sc is .WaitBrainIndexed { .. } {
+                    "wait_indexed:ops-brain"
+                } else {
+                    sc.canonical_key()
+                }),
+                label: sc.label(),
+                passed: true,
+                detail: .None,
+            } })
+        let cases_w: Vec<fragment.bench_memory.report.CaseRunResult> = [rw]
+        let (ov, bb, bt, th) = fragment.bench_memory.report.EvalReport.summarize(cases_w)
+        let legacy_wait = fragment.bench_memory.report.EvalReport {
+            schema_version: 3,
+            timestamp_utc: "1",
+            seed_id: "s1",
+            harness_version: fragment.bench_memory.report.GitVersion { git_commit: "a", git_branch: "b", git_dirty: false },
+            stack_version: fragment.bench_memory.report.GitVersion { git_commit: "b", git_branch: "b", git_dirty: false },
+            fixture_name: f.meta.name.clone(),
+            as_of_date: f.meta.as_of_date.clone(),
+            world_hash: f.world_hash.clone(),
+            cases_hash: f.cases_hash.clone(),
+            scale: 0,
+            noise_seed: 42,
+            ablate: .None,
+            principal_mode: "multi",
+            target_url: "http://127.0.0.1:8790",
+            computer_image: "hermes",
+            computer_models: sorted.Map.new(),
+            configured_runtime: "hermes",
+            configured_tier: "cheap",
+            model_label: "test",
+            seed_mode: "live-feedback",
+            grader: fragment.bench_memory.report.GraderInfo {
+                mode: "deterministic",
+                impl_fingerprint: .Some("old"),
+                judge_url: .None,
+                judge_model: .None,
+            },
+            trials: 1,
+            order_seed: .None,
+            execution_order: ["v3-ep1-write#t1"],
+            partial: false,
+            world_drifted: false,
+            tool_histogram: th,
+            overall: ov,
+            by_bucket: bb,
+            by_ticket: bt,
+            cases: cases_w,
+        }
+        assert (try regrade_report(legacy_wait, f, .None, false)).is_err() // regrade must refuse weaker legacy wait_indexed evidence under wait_indexed_v2
+    }
+}

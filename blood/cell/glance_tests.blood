@@ -1,0 +1,59 @@
+/// The logs' numbers as the operators' glance keeps and tells them:
+/// `blood test cell -k "glance:"`.
+namespace fragment.cell.glance
+
+priv fn a_read(whys: Result<Vec<(str, i64, str)>, str>) -> Read {
+    Read { awake_now: 2, awake_today: 5, awake_week: ["computer:a", "computer:b"], trouble: [("computer:a", .SavesFailing, 7), ("computer:b", .SavesFailing, 1)], whys: whys.clone() }
+}
+
+test "glance: a kept read is what serde wrote of it" {
+    // serde_json of the Rust's `Read` (a tuple a list, a Result by its variant)
+    let ok = r#"{"awake_now":2,"awake_today":5,"awake_week":["computer:a","computer:b"],"trouble":[["computer:a","saves_failing",7],["computer:b","saves_failing",1]],"whys":{"Ok":[["computer:a",9,"no room"]]}}"#
+    assert shape.text(a_read(.Ok([("computer:a", 9, "no room")]))) == ok
+    assert shape.text(shape.decode<Read>(ok)?) == ok
+    let err = shape.text(a_read(.Err("not read")))
+    assert err.contains(r#""whys":{"Err":"not read"}"#)
+    assert shape.decode<Read>(err)?.whys is .Err("not read")
+    assert (try shape.decode<Read>(r#"{"awake_now":2}"#)).is_err()
+}
+
+test "glance: trouble is told with whose it is and why" {
+    let owners = [("computer:a", "npub1a", Option.Some("a@x.test"))]
+    let said = told(a_read(.Ok([("computer:a", 9, "no room")])), 100, .Some("the logs did not answer"), owners)
+    let .Read { at, why_kept, why_unread, computers_awake_now, computers_awake_today, computers_awake_week, trouble } = said else { return assert false }
+    assert at == 100 && why_kept == .Some("the logs did not answer") && why_unread.is_none()
+    assert (computers_awake_now, computers_awake_today, computers_awake_week) == (2, 5, 2)
+    assert trouble.len() == 2
+    assert trouble[0].npub == .Some("npub1a") && trouble[0].email == .Some("a@x.test") && trouble[0].why is .Some(why) && why.at == 9 && why.text == "no room"
+    assert trouble[1].npub.is_none() && trouble[1].email.is_none() && trouble[1].why.is_none() && trouble[1].lines == 1
+    let unread = told(a_read(.Err("not read")), 100, .None, owners)
+    assert unread is .Read { why_unread, .. } && why_unread == .Some("not read")
+}
+
+priv fn counted(n: u64) -> std.json.Value fails { std.json.Bad } {
+    js.parse(r#"{"success":true,"result":{"calculations":[{"aggregates":[{"value":N,"groups":[{"key":"computer","value":"computer:a"}]}]}]}}"#.replace("N", "$n"))?
+}
+
+test "glance: each question is asked once, and none after a refusal" {
+    let h = Hearing.new()
+    let asked: Vec<fragment.core.glance.Question> = []
+    while h.next_question() is .Some(q) {
+        asked.push(q)
+        // why saves failed is not read: it leaves the rest
+        let answer: Result<std.json.Value, fragment.cell.error.CellError> = if q == .SaveWhys { .Err(fragment.cell.error.CellError.host("too long")) } else { .Ok(counted(asked.len())?) }
+        assert h.heard(q, answer)
+    }
+    assert asked == fragment.core.glance.Question.ALL.to_vec()
+    assert (h.said.awake_now, h.said.awake_today, h.said.awake_week) == (1, 2, ["computer:a"])
+    assert h.kinds == [(.WontWake, [("computer:a", 4)]), (.SavesFailing, [("computer:a", 5)]), (.DiskFilling, [("computer:a", 6)])]
+    assert h.said.whys == .Err("too long") && h.refusal.is_none()
+
+    let failed = Hearing.new()
+    let first = failed.next_question()
+    let second = failed.next_question()
+    assert first == .Some(.AwakeNow) && second == .Some(.AwakeToday)
+    assert !failed.heard(.AwakeToday, .Err(fragment.cell.error.CellError.host("no logs")))
+    assert !failed.heard(.AwakeNow, .Err(fragment.cell.error.CellError.host("a later one")))
+    assert failed.refusal is .Some(e) && e.message() == "no logs"
+    assert failed.next_question().is_none()
+}

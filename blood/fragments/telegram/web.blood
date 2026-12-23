@@ -1,0 +1,245 @@
+/// Telegram's Bot API, as a run asks it.
+namespace telegram
+
+const TELEGRAM: str = "https://api.telegram.org"
+
+/// The refusals no retry mends, in its owner's words (Telegram's own status
+/// and code, never a 500 wrapping one): its bot's token (401), the account
+/// (403: it blocked the bot, or is gone), or its chat (400: not found).
+const TOKEN_REFUSED: str = "Telegram refused your bot's token: set it up again."
+const BLOCKED: str = "Your Telegram account blocked the bot: unblock it in Telegram."
+const UNREACHABLE: str = "Telegram can't reach your paired account: pair it again."
+
+// What its webhook takes from Telegram (`setWebhook`'s `allowed_updates`):
+// messages, their edits, and taps on a question's buttons. The one list: a
+// webhook set with another (an older release's) is set again with this one,
+// once (`subscribe`), so a name added here reaches every connection.
+const UPDATES: [str; 3] = ["message", "edited_message", "callback_query"]
+// A command Telegram's `/` menu can name (`setMyCommands`): lowercase
+// letters, digits and underscores.
+const BOT_COMMAND_MAX: u64 = 32
+
+/// What Telegram answered a call.
+struct Sent { ok: bool, status: i64, code: i64, result: std.json.Value, description: str }
+
+enum Ask { Plain, Query(str), Body(str), Form(app.Form) }
+
+/// The whole number at `key`: none where there is none.
+fn whole(of: std.json.Value, key: str) -> Option<i64> { js.at(of, key).as_i64() }
+
+/// A Bot API call, the bot's token filled at the platform's egress point,
+/// toward Telegram's host alone (its secret's): its JSON `body`, or a
+/// `form` whose one file is one of this chat's blobs, which the platform
+/// streams as Telegram takes an upload (`job.fetch`'s `form`).
+@inline(never)
+fn telegram(job: app.Job, api: str, method: str, move ask: Ask = .Plain) -> Sent needs { app.Host } fails { base.Oops } {
+    let f = app.Fetch { url: "$api/bot{{TELEGRAM_BOT_TOKEN}}/$method" }
+    match ask {
+        .Plain => {}
+        .Query(q) => { f.url.push("?$q") }
+        .Body(json) => {
+            f.method = "POST"
+            f.headers.push(("content-type", "application/json"))
+            f.body = .Some(json)
+        }
+        .Form(form) => {
+            f.method = "POST"
+            f.form = .Some(form)
+        }
+    }
+    let resp = job.fetch(f)?
+    let answer = app.value(resp.body) catch { _ => app.object_of([]) }
+    if answer.is_null() { fail app.type_error("Cannot read properties of null (reading '${if resp.ok() { "ok" } else { "error_code" }}')") }
+    Sent {
+        ok: resp.ok() && applib.is_yes(answer, "ok"),
+        status: resp.status,
+        code: whole(answer, "error_code") ?? resp.status,
+        result: js.at(answer, "result"),
+        description: applib.word(answer, "description") ?? "Telegram answered ${resp.status}",
+    }
+}
+
+/// Whether Telegram's words for its refusal have one of these, in capitals
+/// or not.
+fn Sent.says(sent: Sent, any: [str]) -> bool {
+    let words = std.text.ascii_lower_str(sent.description)
+    for w in any { if app.find(words, w).is_some() { return true } }
+    false
+}
+
+fn Sent.refusal(sent: Sent) -> Option<str> {
+    if sent.status != sent.code { return .None }
+    match sent.code {
+        401 => .Some(TOKEN_REFUSED),
+        403 => .Some(if sent.says(["blocked"]) { BLOCKED } else { UNREACHABLE }),
+        400 => if sent.says(["chat not found", "user is deactivated"]) { .Some(UNREACHABLE) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Whether a refusal means the recipient cannot be reached, so falling back
+/// to plain `sendMessage` would only repeat the same refusal.
+fn Sent.no_fallback(sent: Sent) -> bool { sent.says(["chat not found", "user is deactivated", "blocked"]) }
+
+/// What a send Telegram refused fails with: a refusal no retry mends, said
+/// (applib/refusals.blood ends its run with it), or any other, which fails
+/// its step, to be tried again.
+@inline(never)
+fn failed(method: str, sent: Sent, chat: i64) fails { base.Oops, applib.Refused } {
+    let says = sent.refusal() ?? fail base.oops("$method: ${sent.description}")
+    let at: Option<str> = if says == TOKEN_REFUSED { .None } else { .Some("$chat") }
+    fail applib.Refused { says, at }
+}
+
+/// A message sent: its id in the chat, as Telegram answered it, or none.
+fn Sent.id(sent: Sent) -> Option<i64> { whole(sent.result, "message_id") }
+
+/// What makes a message an answer to another (its turn's, from this chat),
+/// as Telegram shows one: above it, quoted. One deleted meanwhile is no
+/// reason not to send.
+@derive(app.Shape) struct Answering { message_id: i64, allow_sending_without_reply: bool }
+
+fn answering(message: Option<i64>) -> Option<Answering> {
+    .Some(Answering { message_id: message ?? return .None, allow_sending_without_reply: true })
+}
+
+@derive(app.Shape) struct Key { text: str, callback_data: str }
+@derive(app.Shape) struct Markup { inline_keyboard: Vec<Vec<Key>> }
+@derive(app.Shape) struct Message { chat_id: i64, text: str, @app.Shape(omit_empty) reply_markup: Option<Markup> = .None, @app.Shape(omit_empty) reply_parameters: Option<Answering> = .None }
+
+/// A message, sent: its id in the chat.
+@inline(never)
+fn send(job: app.Job, api: str, m: Message) -> Option<i64> needs { app.Host } fails { base.Oops, applib.Refused } {
+    let sent = telegram(job, api, "sendMessage", .Body(app.json(m)))?
+    if !sent.ok { failed("sendMessage", sent, m.chat_id)? }
+    sent.id()
+}
+
+/// What a run says to Telegram when it may: a bound connector whose door
+/// is shut (its deployment turned it off) sends nothing, and that is no
+/// failure of the run; nor is a note `intake` sends that Telegram refuses
+/// or never answers (an account that blocked the bot, an outage past the
+/// platform's tries): the message it is about went, or never could, and
+/// a run held for it would count toward pausing every message after.
+fn tell(job: app.Job, api: str, chat: i64, text: str) needs { app.Host } {
+    let _ = try telegram(job, api, "sendMessage", .Body(app.json(Message { chat_id: chat, text: text.clone() })))
+}
+
+fn updates() -> std.json.Value { js.list([js.text(UPDATES[0]), js.text(UPDATES[1]), js.text(UPDATES[2])]) }
+
+/// Its webhook at its own inbox (`job.inbox`, the platform's word for
+/// where Telegram reaches it), taking UPDATES, with its secret (filled at
+/// the platform's egress, never seen here).
+fn set_hook(job: app.Job, api: str) -> Sent needs { app.Host } fails { base.Oops } {
+    let query = app.form([("url", job.inbox.clone() ?? "null"), ("allowed_updates", app.json(updates()))])
+    telegram(job, api, "setWebhook", .Query("$query&secret_token={{TELEGRAM_WEBHOOK_SECRET}}"))?
+}
+
+/// Its webhook set again with UPDATES, once, when what it last set
+/// differs (`route`'s `resubscribe`): only while Telegram's webhook is its
+/// own inbox, so another connector of the same bot, or a service its owner
+/// moved the bot to, keeps it (said so, and not asked again for this
+/// list). A refusal is asked again next run.
+fn subscribe(job: app.Job, api: str) needs { app.Host } fails { base.Oops } {
+    // another run setting it now: that one's alone
+    if !job.call<Nothing, Claimed>("subscribing", Nothing {})?.claimed { return }
+    job.tell("subscribed", Subscribed { outcome: subscribing_to(job, api) })?
+}
+
+/// Telegram not answering (its retries run out: a step that failed) is
+/// no answer either: asked again next run, and this run goes on.
+fn subscribing_to(job: app.Job, api: str) -> str needs { app.Host } {
+    let info = (try telegram(job, api, "getWebhookInfo")).ok() ?? return "unanswered"
+    if !info.ok { return "unanswered" }
+    let inbox = job.inbox.clone() ?? return "elsewhere"
+    if !applib.is_word(info.result, "url", inbox) { return "elsewhere" }
+    let hook = (try set_hook(job, api)).ok() ?? return "unanswered"
+    if hook.ok { "taken" } else { "unanswered" }
+}
+
+/// Its route (`route`), its webhook set again first if it takes another
+/// list than UPDATES: what Telegram sends it follows from the one list,
+/// from the first reply after a release (an update's, `intake`, after its
+/// words went, so they never wait on Telegram).
+fn routed(job: app.Job) -> Route needs { app.Host } fails { base.Oops } {
+    let r = route_of(job)?
+    if !r.resubscribe { return r }
+    subscribe(job, r.api)?
+    // read again: what its webhook takes, and who is paired, as they are
+    // now (its owner may have unpaired it while Telegram answered)
+    route_of(job)?
+}
+
+@inline(never)
+fn route_of(job: app.Job) -> Route needs { app.Host } fails { base.Oops } { job.call<Nothing, Route>("route", Nothing {})? }
+
+/// Whether the account a run began sending to is still the one paired, read
+/// again as a step of its own (a run reads each step's answer back as it
+/// was): one its owner unpaired, or another paired in its place, meanwhile
+/// is sent nothing more of it.
+fn still_paired(job: app.Job, paired: Theirs) -> bool needs { app.Host } fails { base.Oops } {
+    match route_of(job)?.paired { .Some(now) => now.user == paired.user && now.chat == paired.chat, .None => false }
+}
+
+/// Whether its agent's bridge takes `kind` relayed through this door, as
+/// the menu it posted here last says (`relays`): a bridge before it says
+/// nothing, and is sent nothing it would pass over, its owner's commands
+/// going as words and its questions answered in words.
+fn takes(menu: Option<Menu>, door: app.Door, kind: str) -> bool {
+    match menu { .Some(m) => m.agent == door.to && seq.has(m.relays, kind), .None => false }
+}
+
+@derive(app.Shape) struct BotCommand { command: str, description: str }
+@derive(app.Shape) struct BotMenu { commands: Vec<BotCommand> }
+
+fn botly(name: str) -> bool {
+    if name.is_empty() || name.len() > BOT_COMMAND_MAX { return false }
+    for c in std.bytes.of_str(name) { if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { return false } }
+    true
+}
+
+/// The bot's `/` menu (`setMyCommands`), as its agent's menu says: each
+/// command Telegram can name, described as the menu describes it. Whether
+/// Telegram took it; a refusal is no failure of the run.
+fn set_menu(job: app.Job, api: str, menu: [applib.Command]) -> bool needs { app.Host } {
+    let commands: Vec<BotCommand> = []
+    for c in menu {
+        if botly(c.name) { commands.push(BotCommand { command: c.name.clone(), description: if c.description.is_empty() { c.name.clone() } else { c.description.clone() } }) }
+    }
+    let r = (try telegram(job, api, "setMyCommands", .Body(app.json(BotMenu { commands })))).ok() ?? return false
+    r.ok
+}
+
+@derive(app.Shape) struct Setup { api: Option<str>, attempt: Option<str> }
+@derive(app.Shape) struct Learned { @app.Shape(omit_empty) bot: Option<Bot> = .None, @app.Shape(omit_empty) api: Option<str> = .None, @app.Shape(omit_empty) updates: Option<std.json.Value> = .None, @app.Shape(omit_empty) error: Option<str> = .None, @app.Shape(omit_empty) attempt: Option<str> }
+@derive(app.Shape) struct Connected { connected: bool, @app.Shape(omit_empty) bot: Option<str> }
+
+// `platform`, which a page before `job.inbox` named, is not read
+// (docs/technical-debt-ledger.md, "Telegram's connect takes a `platform`
+// it does not read")
+fn connect(it: Setup, job: app.Job) -> Connected needs { app.Host } fails { base.Oops } {
+    let base_url = app.origin(it.api.clone() ?? TELEGRAM)?
+    // the attempt its page named, if it named one, with each answer
+    let attempt = it.attempt.clone()
+    let me = telegram(job, base_url, "getMe")?
+    let username = applib.word(me.result, "username")
+    if !me.ok || username.is_none() {
+        job.tell("known", Learned { error: .Some("Telegram didn't take that bot token (${me.description})."), attempt })?
+        return Connected { connected: false, bot: .None }
+    }
+    let hook = set_hook(job, base_url)?
+    if !hook.ok {
+        job.tell("known", Learned { error: .Some("Telegram didn't take its webhook (${hook.description})."), attempt })?
+        return Connected { connected: false, bot: .None }
+    }
+    let bot = Bot { id: app.held(me.result, "id"), username: username.clone() ?? "" }
+    job.tell("known", Learned { bot: .Some(bot), api: .Some(base_url.clone()), updates: .Some(updates()), attempt })?
+    // the bot's `/` menu, as its agent last posted it here: another bot's
+    // token has none until it is set
+    let menu = route_of(job)?.menu
+    if menu is .Some(m) { if job.door is .Some(door) { if m.agent == door.to {
+        let none: Vec<applib.Command> = []
+        let _ = set_menu(job, base_url, if takes(menu, door, "command") { m.commands } else { none })
+    } } }
+    Connected { connected: true, bot: username }
+}

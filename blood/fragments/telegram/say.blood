@@ -1,0 +1,114 @@
+/// A reply's words, in Telegram's own Markdown.
+namespace telegram
+
+// A reply's words go in parts of at most half a `sendRichMessage`'s 32,768,
+// room for `literal` to escape every `#` of one.
+const RICH_PART_MAX: u64 = 16_384
+
+fn alnum(c: u8) -> bool { (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+/// Whether `s` has an email-shaped token (`openai:user@example.com` too):
+/// Telegram's own links in a rich message take it for an email it cannot
+/// link, and refuse the whole message (RICH_MESSAGE_EMAIL_INVALID), so a
+/// part with one goes with that detection off, as Hermes sends it. Letters,
+/// digits and an address's other marks, an `@`, then a host of two names or
+/// more, each of letters, digits and inner dashes, at most 63.
+fn has_email(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    for at in 1..b.len() {
+        if b[at] != 64 || !(alnum(b[at - 1]) || std.bytes.of_str(".!#$$%&'*+/=?^_`{|}~-").any({ k => k == b[at - 1] })) { continue }
+        let to = at + 1
+        while to < b.len() && (alnum(b[to]) || b[to] == 45) { to += 1 }
+        let n = to - at - 1
+        if n == 0 || n > 63 || !alnum(b[at + 1]) || !alnum(b[to - 1]) { continue }
+        if to + 1 < b.len() && b[to] == 46 && alnum(b[to + 1]) { return true }
+    }
+    false
+}
+
+fn blank(c: u8) -> bool { c == 32 || c == 9 }
+
+/// A line whose first word starts with `#` (`#89`, `#tag`, in a quote or a
+/// list too), so escaped (`\#`): Telegram's rich Markdown reads it as a
+/// heading even with no space after it, as Hermes sends it. A heading
+/// (`# Title`) stays one. Each mark of a quote or list item is read once.
+fn unheaded(line: str) -> str {
+    let b = std.bytes.of_str(line)
+    let at = 0u64
+    while true {
+        while at < b.len() && blank(b[at]) { at += 1 }
+        let to = marker(b, at)
+        if to == at { break }
+        at = to
+    }
+    let end = at
+    while end < b.len() && b[end] == 35 { end += 1 }
+    if end == at || end == b.len() || app.white(std.text.decode_char(line, end).c) { return line.clone() }
+    let out = line[..at].clone()
+    for _ in at..end { out.push("\\#") }
+    out.push(line[end..])
+    out
+}
+
+/// Where a quote's or a list item's mark at `at` ends (`>`, a `-` or a `1.`
+/// before a space); `at` where there is none.
+fn marker(b: [u8], at: u64) -> u64 {
+    if at >= b.len { return at }
+    if b[at] == 62 { return at + 1 }
+    let to = at
+    if b[at] == 45 || b[at] == 43 || b[at] == 42 { to = at + 1 } else {
+        while to < b.len && to - at < 9 && b[to] >= 48 && b[to] <= 57 { to += 1 }
+        if to == at || to >= b.len || (b[to] != 46 && b[to] != 41) { return at }
+        to += 1
+    }
+    if to < b.len && blank(b[to]) { to } else { at }
+}
+
+/// `text`, its lines that would be headings by mistake escaped; a code
+/// block's lines are its own.
+fn literal(text: str) -> str { applib.prose(text, { line => unheaded(line) }) }
+
+@derive(app.Shape) struct Markdown { markdown: str, @app.Shape(omit_empty) skip_entity_detection: Option<bool> }
+@derive(app.Shape) struct Rich { chat_id: i64, rich_message: Markdown, @app.Shape(omit_empty) reply_parameters: Option<Answering> }
+
+/// The messages a turn's words went in, each one's id (none: Telegram named
+/// none), and whether its account was unpaired (or another paired)
+/// meanwhile.
+struct Spoken { ids: Vec<Option<i64>>, unpaired: bool }
+
+/// A turn's words, whole: in parts of Telegram's rich Markdown
+/// (`sendRichMessage`, applib/parts.blood), the first an answer to `message`;
+/// a part Telegram refuses as formatted (a 400 its Markdown or its size
+/// earns) goes as plain text instead, in parts of `sendMessage`'s, as every
+/// part does when `plainly` (what a turn's status says, in plain words).
+/// Each send but the first (which follows `mirror`'s own look) comes after
+/// a look that its account is still paired, as a reply's files do.
+/// Bounded by its record (at most 56 KiB), each part at least half a
+/// part's room: at most 8 rich parts, each at most 9 plain ones, a look
+/// before each, within a run's steps. A refusal no retry mends fails, as
+/// `failed` says.
+fn say(job: app.Job, api: str, paired: Theirs, text: str, message: Option<i64> = .None, plainly: bool = false) -> Spoken needs { app.Host } fails { base.Oops, applib.Refused } {
+    let (ids, first): (Vec<Option<i64>>, bool) = ([], true)
+    for part in applib.parts(text, RICH_PART_MAX)? {
+        if !plainly {
+            if !first && !still_paired(job, paired)? { return Spoken { ids, unpaired: true } }
+            first = false
+            let rich = Markdown { markdown: literal(part), skip_entity_detection: if has_email(part) { .Some(true) } else { .None } }
+            let r = telegram(job, api, "sendRichMessage", .Body(app.json(Rich { chat_id: paired.chat, rich_message: rich, reply_parameters: reply_to(ids, message) })))?
+            if r.ok {
+                ids.push(r.id())
+                continue
+            }
+            if r.status != 400 || r.code != 400 || r.no_fallback() { failed("sendRichMessage", r, paired.chat)? }
+        }
+        for piece in applib.parts(part, TEXT_MAX)? {
+            if !first && !still_paired(job, paired)? { return Spoken { ids, unpaired: true } }
+            first = false
+            let sent = send(job, api, Message { chat_id: paired.chat, text: piece.clone(), reply_parameters: reply_to(ids, message) })?
+            ids.push(sent)
+        }
+    }
+    Spoken { ids, unpaired: false }
+}
+
+fn reply_to(ids: [Option<i64>], message: Option<i64>) -> Option<Answering> { if ids.is_empty() { answering(message) } else { .None } }

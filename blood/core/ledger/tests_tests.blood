@@ -1,0 +1,1334 @@
+/// The ledger's mutations one at a time. For each: the valid case, every
+/// refusal (a refusal changes nothing), a replay (the same id again
+/// answers as the first did and changes nothing; another body under it is
+/// refused), and a restart (the state written and read back answers the
+/// rest as the state that never stopped). Then the money rules (decisions
+/// 25–27 and 62) and the port's fix (bug 2), each on its own; and what the
+/// releases before decision 62 kept (holds, reservations) reads.
+namespace fragment.core.ledger.tests
+
+priv const FLASH: str = "@cf/zai-org/glm-5.3-flash"
+/// A month after T0: 2026-11-01T00:00:00Z.
+priv const NOVEMBER: i64 = fragment.core.ledger.sim.T0 + 31 * fragment.core.ledger.DAY_MS
+/// A Flash turn of $0.004 at list, charged $0.0063 (price/defaults.rs).
+priv const TURN: i64 = 6_300
+
+priv fn flash(input: u64, output: u64) -> fragment.core.price.usage.Usage {
+    fragment.core.price.usage.Usage.Tokens { model: FLASH.clone(), input, cached_input: 0, cache_write: 0, output }
+}
+
+priv fn turn() -> fragment.core.price.usage.Usage {
+    flash(26_000, 200)
+}
+
+/// The default book, plus a key that charges one micro-dollar a unit (2
+/// per 3 units, × 1.5): `spend` moves the balance by exact amounts.
+/// The defaults' prices, at version 1 (the books these tests set are
+/// numbered from there), and a key.
+priv fn book() -> fragment.core.price.book.PriceBook {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    book.version = 1
+    book.keys.push(fragment.core.price.book.KeyPrice { key: "micro", micros: 2, per: 3 })
+    book
+}
+
+priv fn grant(id: str, micros: i64) -> fragment.core.ledger.sim.Op {
+    fragment.core.ledger.sim.Op.Grant(fragment.proto.ledger.GrantCredit { id: id.clone(), micros, by: "id:operator", why: "a test" })
+}
+
+priv fn plan(id: str, plan: fragment.proto.ledger.Plan) -> fragment.core.ledger.sim.Op {
+    fragment.core.ledger.sim.Op.Plan(fragment.proto.ledger.SetPlan { id: id.clone(), plan })
+}
+
+priv fn seat(id: str, seat: fragment.proto.ledger.SeatState, seq: u64) -> fragment.core.ledger.sim.Op {
+    fragment.core.ledger.sim.Op.Seat(fragment.proto.ledger.SetSeat { id: id.clone(), seat, seq })
+}
+
+priv fn overdraft(id: str, micros: i64) -> fragment.core.ledger.sim.Op {
+    fragment.core.ledger.sim.Op.Overdraft(fragment.proto.ledger.SetOverdraft { id: id.clone(), micros })
+}
+
+priv fn cap(id: str, within: str, micros: Option<i64>) -> fragment.core.ledger.sim.Op {
+    fragment.core.ledger.sim.Op.Cap(fragment.proto.ledger.SetFragmentCap { id: id.clone(), fragment: within.clone(), micros })
+}
+
+/// `book()` at another margin.
+priv fn set_book(margin_bp: u32) -> fragment.core.ledger.sim.Op {
+    fragment.core.ledger.sim.Op.Book(fragment.core.price.book.PriceBook { margin_bp, ..book() })
+}
+
+priv fn row(reference: str, move usage: fragment.core.price.usage.Usage, move within: Option<str>, at_ms: i64) -> fragment.core.ledger.MeterRow {
+    fragment.core.ledger.MeterRow { reference: reference.clone(), usage, fragment: within, agent: .None, computer: .None, at_ms }
+}
+
+priv fn meter(batch: str, move rows: Vec<fragment.core.ledger.MeterRow>) -> fragment.core.ledger.sim.Op {
+    fragment.core.ledger.sim.Op.Meter(fragment.core.ledger.Meter { batch: batch.clone(), rows })
+}
+
+/// What a batch was answered.
+priv fn metered(move answer: fragment.core.ledger.sim.Outcome) -> fragment.core.ledger.Metered {
+    match move answer {
+        .Metered(m) => m,
+        _ => base.broken("a batch answers Metered"),
+    }
+}
+
+priv struct World {
+    priv ledger: fragment.core.ledger.Ledger,
+    priv store: fragment.core.ledger.Memory,
+    priv now: i64,
+    /// The configured book of the release applying each op.
+    priv book: fragment.core.price.book.PriceBook,
+}
+
+priv fn World.guest() -> World {
+    World { ledger: fragment.core.ledger.Ledger.new(fragment.core.ledger.sim.T0), store: fragment.core.ledger.Memory.default(), now: fragment.core.ledger.sim.T0, book: book() }
+}
+
+/// A $100 seat, active, with its $50 for October.
+priv fn World.seat() -> World {
+    let w = World.guest()
+    w.ok(plan("plan:seat", fragment.proto.ledger.Plan.Seat))
+    w
+}
+
+priv fn World.apply(mut me: World, op: fragment.core.ledger.sim.Op) -> fragment.core.ledger.sim.Outcome fails { fragment.core.ledger.Refused } {
+    me.store.apply(mut me.ledger, op, me.now, mut me.book)?
+}
+
+priv fn World.ok(mut me: World, op: fragment.core.ledger.sim.Op) -> fragment.core.ledger.sim.Outcome {
+    (me.apply(op) catch { e => base.broken("an op was refused: ${shape.text<fragment.core.ledger.Refused>(e)}") })
+}
+
+priv fn World.status(me: World) -> fragment.proto.ledger.LedgerStatus {
+    me.store.status(me.ledger, me.now, me.book)
+}
+
+priv fn World.balance(me: World) -> i64 {
+    me.status().balance_micros
+}
+
+/// Meters `micros` of usage through the exact key, in `fragment`.
+priv fn World.spend_in(mut me: World, id: str, micros: i64, move within: Option<str>) {
+    let usage = fragment.core.price.usage.Usage.Key { key: "micro", units: micros.to_u64() }
+    let answer = me.ok(meter(id, [row(id, usage, within, me.now)]))
+    let m = metered(answer)
+    assert (m.charged, m.rows_new) == (micros, 1) // the exact key charges what it meters
+}
+
+priv fn World.spend(mut me: World, id: str, micros: i64) {
+    me.spend_in(id, micros, .None)
+}
+
+/// What a one-row batch of its own (`id`, the row's reference too)
+/// charged: a paid call's charge, as the cell sends it after the call.
+priv fn World.charged(mut me: World, id: str, move usage: fragment.core.price.usage.Usage) -> i64 {
+    let m = metered(me.ok(meter(id, [row(id, usage, .None, me.now)])))
+    assert (m.rows_new, m.refused.len()) == (1, 0) // {id} is charged
+    m.charged
+}
+
+/// `op` is refused with `why`, and nothing changes.
+priv fn World.refused(mut me: World, op: fragment.core.ledger.sim.Op, why: fragment.core.ledger.Refused) {
+    let (ledger, store) = (me.ledger.clone(), me.store.clone())
+    assert base.refusal((try me.apply(op))) == why // {op:?}
+    assert me.ledger == ledger && me.store == store // a refusal changes nothing
+}
+
+/// `op` applied, then again: the second answers as the first did and
+/// changes nothing.
+priv fn World.replays(mut me: World, op: fragment.core.ledger.sim.Op) -> fragment.core.ledger.sim.Outcome {
+    let first = me.ok(op.clone())
+    let (ledger, store) = (me.ledger.clone(), me.store.clone())
+    assert (try me.apply(op)) == .Ok(first.clone()) // a replay of {op:?} answers as the first did
+    assert me.ledger == ledger && me.store == store // a replay of {op:?} changes nothing
+    first
+}
+
+/// The state written and read back, as the Durable Object's is across
+/// a restart.
+priv fn World.restarted(me: World) -> World {
+    let ledger: fragment.core.ledger.Ledger = base.sure((try shape.decode<fragment.core.ledger.Ledger>(shape.text(me.ledger))), "it is there")
+    let store: fragment.core.ledger.Memory = base.sure((try shape.decode<fragment.core.ledger.Memory>(shape.text(me.store))), "it is there")
+    assert ledger == me.ledger && store == me.store // the state reads back as it was written
+    World { ledger, store, now: me.now, book: me.book.clone() }
+}
+
+test "months are utc and count from 1970" {
+    assert fragment.core.ledger.Month.of(0) == fragment.core.ledger.Month { v0: 0 }
+    assert fragment.core.ledger.Month.of(0).label() == "1970-01"
+    assert fragment.core.ledger.Month.of(fragment.core.ledger.sim.T0) == fragment.core.ledger.Month { v0: 681 }
+    assert fragment.core.ledger.Month.of(fragment.core.ledger.sim.T0).label() == "2026-10"
+    assert fragment.core.ledger.Month.of(fragment.core.ledger.sim.T0 - 1).label() == "2026-09"
+    assert fragment.core.ledger.Month.of(NOVEMBER).label() == "2026-11"
+    assert fragment.core.ledger.Month.of(1_709_164_800_000).label() == "2024-02" // 2024-02-29
+    assert fragment.core.ledger.Month.of(1_767_225_599_999).label() == "2025-12"
+    assert fragment.core.ledger.Month.of(1_767_225_600_000).label() == "2026-01"
+    // a label reads back as its month, and nothing else is one
+    for ms in [0i64, fragment.core.ledger.sim.T0, fragment.core.ledger.sim.T0 - 1, NOVEMBER, 1_709_164_800_000] {
+        assert fragment.core.ledger.Month.parse(fragment.core.ledger.Month.of(ms).label()) == .Some(fragment.core.ledger.Month.of(ms))
+    }
+    for bad in ["", "2026", "2026-13", "2026-00", "1969-12", "26-10", "2026-1", "2026/10", "+026-10", "2026-10-01"] {
+        assert fragment.core.ledger.Month.parse(bad) == .None // {bad}
+    }
+}
+
+test "the standing is a pure function of plan seat balance and latch" {
+    let cases = [
+        (fragment.proto.ledger.Plan.Guest, fragment.proto.ledger.SeatState.Active, 10i64, false, fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.Guest }),
+        (fragment.proto.ledger.Plan.Seat, fragment.proto.ledger.SeatState.Canceled, 10, false, fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.SeatCanceled }),
+        (fragment.proto.ledger.Plan.Seat, fragment.proto.ledger.SeatState.Active, 0, false, fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit }),
+        (fragment.proto.ledger.Plan.SeatAlwaysOn, fragment.proto.ledger.SeatState.Active, -1, false, fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit }),
+        (fragment.proto.ledger.Plan.Seat, fragment.proto.ledger.SeatState.Active, 1, false, fragment.proto.ledger.Standing.Ok),
+        (fragment.proto.ledger.Plan.Seat, fragment.proto.ledger.SeatState.PastDue, 1, false, fragment.proto.ledger.Standing.Ok),
+        (fragment.proto.ledger.Plan.Seat, fragment.proto.ledger.SeatState.Active, -5, true, fragment.proto.ledger.Standing.ReadOnly { why: fragment.proto.ledger.Why.Overdrawn }),
+        (fragment.proto.ledger.Plan.Seat, fragment.proto.ledger.SeatState.Canceled, 0, true, fragment.proto.ledger.Standing.ReadOnly { why: fragment.proto.ledger.Why.Overdrawn }),
+    ]
+    for (plan, seat, balance, read_only, standing) in cases {
+        assert fragment.core.ledger.standing_of(plan, seat, balance, read_only) == standing // {plan:?} {seat:?} {balance} {read_only}
+    }
+    assert fragment.core.ledger.included(fragment.proto.ledger.Plan.Seat, fragment.proto.ledger.SeatState.Active) == 50 * fragment.core.price.limits.USD
+    assert fragment.core.ledger.included(fragment.proto.ledger.Plan.SeatAlwaysOn, fragment.proto.ledger.SeatState.Active) == 100 * fragment.core.price.limits.USD
+    for (p, s) in [(fragment.proto.ledger.Plan.Guest, fragment.proto.ledger.SeatState.Active), (fragment.proto.ledger.Plan.Seat, fragment.proto.ledger.SeatState.PastDue), (fragment.proto.ledger.Plan.SeatAlwaysOn, fragment.proto.ledger.SeatState.Canceled)] {
+        assert fragment.core.ledger.included(p, s) == 0 // {p:?} {s:?}
+    }
+}
+
+/// A new person is a guest: no credit, no agents, nothing billed to them.
+test "a new ledger is a guest who pays for nothing" {
+    let w = World.guest()
+    assert w.ledger.standing(fragment.core.ledger.sim.T0) == fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.Guest }
+    for spend in [fragment.core.ledger.Spend.AgentTurn, fragment.core.ledger.Spend.AiStep, fragment.core.ledger.Spend.Wake, fragment.core.ledger.Spend.Write] {
+        assert base.refusal((try w.ledger.gate(spend, fragment.core.ledger.sim.T0))) == fragment.core.ledger.Refused.GuestPayer // {spend:?}
+    }
+    assert base.refusal((try w.ledger.gate(fragment.core.ledger.Spend.Create, fragment.core.ledger.sim.T0))) == fragment.core.ledger.Refused.GuestCreates // nor makes a fragment
+    w.refused(meter("b1", [row("row:1", fragment.core.price.usage.Usage.Requests { count: 1 }, .None, fragment.core.ledger.sim.T0)]), fragment.core.ledger.Refused.GuestPayer)
+    let s = w.status()
+    assert (s.plan, s.seat, s.month) == (fragment.proto.ledger.Plan.Guest, fragment.proto.ledger.SeatState.Active, "2026-10")
+    assert (s.balance_micros, s.included_micros) == (0, 0)
+    assert (s.overdraft_micros, s.price_book, s.reserved_micros, s.available_micros) == (fragment.core.ledger.OVERDRAFT_DEFAULT, 1, 0, fragment.core.ledger.OVERDRAFT_DEFAULT)
+}
+
+/// May `w`'s person make a fragment?
+priv fn may_create(w: World) fails { fragment.core.ledger.Refused } {
+    w.store.may_spend(w.ledger, fragment.core.ledger.Spend.Create, .None, true, w.now)?
+}
+
+/// Goal: a guest makes no fragment (Paul, 2026-10-03), nor does a canceled
+/// seat (decision 49), and a seat does, whatever its credit, until its
+/// fragments are read-only. Method: the
+/// question is a read, so it is asked twice (a replay answers the same and
+/// changes nothing), then again after an operator's plan change.
+test "a guest makes no fragments and a seat does" {
+    let w = World.guest()
+    let (ledger, store) = (w.ledger.clone(), w.store.clone())
+    assert base.refusal((try may_create(w))) == fragment.core.ledger.Refused.GuestCreates
+    assert base.refusal((try may_create(w))) == fragment.core.ledger.Refused.GuestCreates // asked again, the same
+    assert w.ledger == ledger && w.store == store // a question changes nothing
+    let refused = fragment.core.ledger.Refused.GuestCreates
+    assert refused.code() == fragment.proto.ErrorCode.Forbidden // a plan's refusal, as a role's: no credit is short
+    assert refused.message().starts_with("guests can't create fragments") // {}
+    w.ok(plan("plan:seat", fragment.proto.ledger.Plan.Seat))
+    assert (try may_create(w)).is_ok() // a seat makes fragments
+    w.spend("b1", 50 * fragment.core.price.limits.USD)
+    assert w.ledger.standing(fragment.core.ledger.sim.T0) == fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit }
+    assert (try may_create(w)).is_ok() // at zero too, as it writes
+    w.ok(seat("s1", fragment.proto.ledger.SeatState.Canceled, 1))
+    assert base.refusal((try may_create(w))) == fragment.core.ledger.Refused.GuestCreates // a canceled seat (it ended, or its org stopped paying) makes none: a guest's (decision 49)
+    assert (try w.ledger.gate(fragment.core.ledger.Spend.Write, w.now)).is_ok() // what is theirs still takes writes, on what is left (decision 53)
+    w.spend("b2", 2 * fragment.core.price.limits.USD)
+    assert base.refusal((try may_create(w))) == fragment.core.ledger.Refused.GuestCreates
+    assert base.refusal((try w.ledger.gate(fragment.core.ledger.Spend.Write, w.now))) == fragment.core.ledger.Refused.ReadOnly { why: fragment.proto.ledger.Why.Overdrawn } // past the overdraft its fragments are read-only
+    w.ok(plan("plan:guest", fragment.proto.ledger.Plan.Guest))
+    assert base.refusal((try may_create(w))) == fragment.core.ledger.Refused.GuestCreates // made a guest again: the plan first
+    w.ok(seat("s2", fragment.proto.ledger.SeatState.Active, 2))
+    w.ok(plan("plan:seat-again", fragment.proto.ledger.Plan.Seat))
+    w.ok(grant("g1", 5 * fragment.core.price.limits.USD))
+    assert (try may_create(w)).is_ok()
+    assert (try may_create(w.restarted())).is_ok() // restarted, the same answer
+}
+
+// Grants
+
+test "a grant adds purchased credit once" {
+    let w = World.seat()
+    w.replays(grant("g1", 10 * fragment.core.price.limits.USD))
+    let s = w.status()
+    assert (s.balance_micros, s.purchased_micros, s.included_micros) == (60 * fragment.core.price.limits.USD, 10 * fragment.core.price.limits.USD, 50 * fragment.core.price.limits.USD)
+    assert w.ledger.totals().purchased == 10 * fragment.core.price.limits.USD
+    w.refused(grant("g1", 11 * fragment.core.price.limits.USD), fragment.core.ledger.Refused.ConflictingBody)
+    w.refused(plan("g1", fragment.proto.ledger.Plan.Guest), fragment.core.ledger.Refused.ConflictingBody)
+    // any plan may hold purchased credit; a guest's simply buys nothing yet
+    let g = World.guest()
+    g.ok(grant("g1", fragment.core.price.limits.USD))
+    assert g.balance() == fragment.core.price.limits.USD
+}
+
+test "a grant outside its rules is refused" {
+    let w = World.seat()
+    for micros in [0i64, -1, fragment.core.ledger.GRANT_MAX + 1] {
+        w.refused(grant("g1", micros), fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Amount })
+    }
+    let long = std.text.repeat("x", fragment.core.ledger.ID_MAX_BYTES + 1)
+    for id in ["", "a b", long, "é"] {
+        w.refused(grant(id, fragment.core.price.limits.USD), fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Id })
+    }
+    w.refused(fragment.core.ledger.sim.Op.Grant(fragment.proto.ledger.GrantCredit { id: "g1", micros: fragment.core.price.limits.USD, by: "", why: "" }), fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Id })
+    let long = std.text.repeat("w", fragment.core.ledger.NOTE_MAX_BYTES + 1)
+    w.refused(fragment.core.ledger.sim.Op.Grant(fragment.proto.ledger.GrantCredit { id: "g1", micros: fragment.core.price.limits.USD, by: "stripe", why: long }), fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Note })
+    // a refusal is not remembered: the id is still free
+    w.ok(grant("g1", fragment.core.ledger.GRANT_MAX))
+    assert w.status().purchased_micros == fragment.core.ledger.GRANT_MAX
+}
+
+/// Every command is idempotent by an id of the same shape as a
+/// reference's; one that is not is refused before anything else.
+test "every command refuses a bad id" {
+    let w = World.seat()
+    let bad = fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Id }
+    for id in ["", "two words", "é"] {
+        w.refused(grant(id, fragment.core.price.limits.USD), bad)
+        w.refused(plan(id, fragment.proto.ledger.Plan.SeatAlwaysOn), bad)
+        w.refused(seat(id, fragment.proto.ledger.SeatState.Canceled, 1), bad)
+        w.refused(overdraft(id, fragment.core.price.limits.USD), bad)
+        w.refused(cap(id, "todo.ann", .Some(fragment.core.price.limits.USD)), bad)
+    }
+}
+
+// Plans and included credit
+
+/// Decision 25: a seat's credit arrives each UTC month and expires at its
+/// end; purchased credit stays; a charge spends included credit first.
+test "a seats credit is spent first and expires with its month" {
+    let w = World.seat()
+    assert w.ledger.standing(fragment.core.ledger.sim.T0) == fragment.proto.ledger.Standing.Ok
+    w.ok(grant("g1", 20 * fragment.core.price.limits.USD))
+    w.spend("b1", 3 * fragment.core.price.limits.USD)
+    let s = w.status()
+    assert (s.included_micros, s.purchased_micros) == (47 * fragment.core.price.limits.USD, 20 * fragment.core.price.limits.USD) // included credit first
+    w.now = NOVEMBER
+    w.spend("b2", fragment.core.price.limits.USD)
+    let s = w.status()
+    assert (s.month, s.included_micros, s.purchased_micros) == ("2026-11", 49 * fragment.core.price.limits.USD, 20 * fragment.core.price.limits.USD)
+    assert w.ledger.totals().expired == 47 * fragment.core.price.limits.USD // October's credit expired
+    // a credit that runs out spends purchased credit next
+    w.spend("b3", 60 * fragment.core.price.limits.USD)
+    let s = w.status()
+    assert (s.included_micros, s.purchased_micros, s.balance_micros) == (0, 9 * fragment.core.price.limits.USD, 9 * fragment.core.price.limits.USD)
+}
+
+test "a plan that grows mid month gets the difference once" {
+    let w = World.seat()
+    w.spend("b1", 10 * fragment.core.price.limits.USD)
+    w.replays(plan("p2", fragment.proto.ledger.Plan.SeatAlwaysOn))
+    let s = w.status()
+    assert (s.included_granted_micros, s.included_micros) == (100 * fragment.core.price.limits.USD, 90 * fragment.core.price.limits.USD) // the larger seat's credit, less what was spent
+    // a plan that shrinks takes nothing back; growing again grants nothing new
+    w.ok(plan("p3", fragment.proto.ledger.Plan.Seat))
+    w.ok(plan("p4", fragment.proto.ledger.Plan.SeatAlwaysOn))
+    assert (w.status().included_granted_micros, w.status().included_micros) == (100 * fragment.core.price.limits.USD, 90 * fragment.core.price.limits.USD)
+    assert w.ledger.totals().included == 100 * fragment.core.price.limits.USD
+    w.refused(plan("p2", fragment.proto.ledger.Plan.Guest), fragment.core.ledger.Refused.ConflictingBody)
+    w.ok(plan("p5", fragment.proto.ledger.Plan.Seat))
+    w.now = NOVEMBER
+    assert w.status().included_micros == 50 * fragment.core.price.limits.USD // November's credit is the plan's then
+}
+
+// Seats
+
+test "a seat past due keeps this month and waits for the next" {
+    let w = World.seat()
+    w.replays(seat("s1", fragment.proto.ledger.SeatState.PastDue, 1))
+    assert (w.status().included_micros, w.ledger.standing(fragment.core.ledger.sim.T0)) == (50 * fragment.core.price.limits.USD, fragment.proto.ledger.Standing.Ok)
+    w.now = NOVEMBER
+    w.ok(seat("s0", fragment.proto.ledger.SeatState.PastDue, 2))
+    let s = w.status()
+    assert (s.included_micros, s.standing) == (0, fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit })
+    w.ok(seat("s2", fragment.proto.ledger.SeatState.Active, 3))
+    assert w.status().included_micros == 50 * fragment.core.price.limits.USD // November's credit when the seat is active again
+}
+
+test "a canceled seat stops agents and its fragments keep writing" {
+    let w = World.seat()
+    w.ok(seat("s1", fragment.proto.ledger.SeatState.Canceled, 1))
+    let stopped = fragment.core.ledger.Refused.AgentsStopped { why: fragment.proto.ledger.Why.SeatCanceled }
+    assert w.ledger.standing(fragment.core.ledger.sim.T0) == fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.SeatCanceled }
+    for spend in [fragment.core.ledger.Spend.AgentTurn, fragment.core.ledger.Spend.AiStep, fragment.core.ledger.Spend.Wake] {
+        assert base.refusal((try w.ledger.gate(spend, fragment.core.ledger.sim.T0))) == stopped // {spend:?}
+    }
+    assert (try w.ledger.gate(fragment.core.ledger.Spend.Write, fragment.core.ledger.sim.T0)).is_ok()
+    w.spend("b1", fragment.core.price.limits.USD)
+    assert w.balance() == 49 * fragment.core.price.limits.USD // its fragments' hosting is still metered
+}
+
+/// Pushes arrive out of order: a late `active` never undoes a `canceled`,
+/// and is refused as stale, naming the order the ledger is at, so its
+/// sender (the registry) knows it was not applied and can order its next
+/// past it. A stale change is kept by nothing: again, it is refused again;
+/// one of its order with another body is stale too, not a conflict.
+test "a seat change older than the last is refused as stale" {
+    let w = World.seat()
+    w.replays(seat("s5", fragment.proto.ledger.SeatState.Canceled, 5))
+    let stale = fragment.core.ledger.Refused.StaleSeat { current: 5 }
+    w.refused(seat("s4", fragment.proto.ledger.SeatState.Active, 4), stale)
+    w.refused(seat("s4", fragment.proto.ledger.SeatState.Active, 4), stale)
+    w.refused(seat("s4", fragment.proto.ledger.SeatState.PastDue, 4), stale)
+    w.refused(seat("s5b", fragment.proto.ledger.SeatState.Active, 5), stale)
+    assert w.ledger.standing(fragment.core.ledger.sim.T0) == fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.SeatCanceled } // the late change moved nothing
+    assert (stale.code(), stale.message()) == (fragment.proto.ErrorCode.InvalidRequest, ("the ledger's seat is at order 5; a change to it has a higher one"))
+    w.refused(seat("s9", fragment.proto.ledger.SeatState.Active, 0), fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Order })
+    w.refused(seat("s5", fragment.proto.ledger.SeatState.Active, 5), fragment.core.ledger.Refused.ConflictingBody)
+    let w = w.restarted()
+    w.refused(seat("s4", fragment.proto.ledger.SeatState.Active, 4), stale)
+    w.ok(seat("s6", fragment.proto.ledger.SeatState.Active, 6))
+    assert w.ledger.standing(fragment.core.ledger.sim.T0) == fragment.proto.ledger.Standing.Ok
+    // an order far ahead of any clock (an operator's `seat` command set
+    // one, before it went) is passed by the next change past it
+    w.ok(seat("legacy", fragment.proto.ledger.SeatState.Canceled, u32.MAX.to_u64() * 1_000))
+    w.refused(seat("s7", fragment.proto.ledger.SeatState.Active, 7), fragment.core.ledger.Refused.StaleSeat { current: u32.MAX.to_u64() * 1_000 })
+    w.ok(seat("s8", fragment.proto.ledger.SeatState.Active, u32.MAX.to_u64() * 1_000 + 1))
+    assert w.ledger.standing(fragment.core.ledger.sim.T0) == fragment.proto.ledger.Standing.Ok
+}
+
+// Zero, the overdraft, read-only
+
+/// Decision 27, end to end.
+test "at zero agents stop and fragments write until the overdraft" {
+    let w = World.seat()
+    w.spend("b1", 50 * fragment.core.price.limits.USD)
+    let no_credit = fragment.core.ledger.Refused.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit }
+    assert w.ledger.standing(fragment.core.ledger.sim.T0) == fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit }
+    for spend in [fragment.core.ledger.Spend.AgentTurn, fragment.core.ledger.Spend.AiStep, fragment.core.ledger.Spend.Wake] {
+        assert base.refusal((try w.ledger.gate(spend, fragment.core.ledger.sim.T0))) == no_credit // {spend:?}
+    }
+    assert (try w.ledger.gate(fragment.core.ledger.Spend.Write, fragment.core.ledger.sim.T0)).is_ok()
+    assert w.status().available_micros == fragment.core.ledger.OVERDRAFT_DEFAULT // what may still be charged before read-only: the overdraft's room
+    // meters always record: what happened is charged
+    w.spend("b2", 3 * fragment.core.price.limits.USD / 2)
+    assert (w.balance(), w.ledger.standing(fragment.core.ledger.sim.T0)) == (-3 * fragment.core.price.limits.USD / 2, fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit })
+    w.spend("b3", fragment.core.price.limits.USD / 2)
+    let read_only = fragment.core.ledger.Refused.ReadOnly { why: fragment.proto.ledger.Why.Overdrawn }
+    assert (w.balance(), w.ledger.standing(fragment.core.ledger.sim.T0)) == (-2 * fragment.core.price.limits.USD, fragment.proto.ledger.Standing.ReadOnly { why: fragment.proto.ledger.Why.Overdrawn }) // read-only at the overdraft
+    assert base.refusal((try w.ledger.gate(fragment.core.ledger.Spend.Write, fragment.core.ledger.sim.T0))) == read_only
+    assert base.refusal((try w.ledger.gate(fragment.core.ledger.Spend.AgentTurn, fragment.core.ledger.sim.T0))) == read_only
+    assert w.status().available_micros == 0 // read-only, nothing more
+    w.spend("b4", fragment.core.price.limits.USD)
+    // a top-up that leaves the balance at or below zero keeps it read-only
+    w.ok(grant("g1", 3 * fragment.core.price.limits.USD))
+    assert (w.balance(), w.ledger.standing(fragment.core.ledger.sim.T0)) == (0, fragment.proto.ledger.Standing.ReadOnly { why: fragment.proto.ledger.Why.Overdrawn })
+    w.ok(grant("g2", 1))
+    assert (w.balance(), w.ledger.standing(fragment.core.ledger.sim.T0)) == (1, fragment.proto.ledger.Standing.Ok) // writable and running above zero
+}
+
+test "an operator sets the overdraft and read only follows" {
+    let w = World.seat()
+    w.spend("b1", 51 * fragment.core.price.limits.USD)
+    assert w.ledger.standing(fragment.core.ledger.sim.T0) == fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit }
+    w.replays(overdraft("o1", 0))
+    assert w.ledger.standing(fragment.core.ledger.sim.T0) == fragment.proto.ledger.Standing.ReadOnly { why: fragment.proto.ledger.Why.Overdrawn } // no overdraft: read-only below zero
+    w.ok(overdraft("o2", 5 * fragment.core.price.limits.USD))
+    assert w.ledger.standing(fragment.core.ledger.sim.T0) == fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit } // a larger overdraft lets fragments write again
+    assert w.status().overdraft_micros == 5 * fragment.core.price.limits.USD
+    for micros in [-1i64, fragment.core.ledger.OVERDRAFT_MAX + 1] {
+        w.refused(overdraft("o3", micros), fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Amount })
+    }
+    w.refused(overdraft("o1", 3 * fragment.core.price.limits.USD), fragment.core.ledger.Refused.ConflictingBody)
+    let _ = w.ok(overdraft("o3", fragment.core.ledger.OVERDRAFT_MAX))
+}
+
+/// A debt is paid from the next month's credit, once.
+test "a debt is paid once from the next months credit" {
+    let w = World.seat()
+    w.spend("b1", 51 * fragment.core.price.limits.USD + fragment.core.price.limits.USD / 2)
+    assert (w.status().included_micros, w.status().purchased_micros) == (0, -3 * fragment.core.price.limits.USD / 2)
+    w.now = NOVEMBER
+    let s = w.status()
+    assert (s.included_micros, s.purchased_micros, s.balance_micros) == (48 * fragment.core.price.limits.USD + fragment.core.price.limits.USD / 2, 0, 48 * fragment.core.price.limits.USD + fragment.core.price.limits.USD / 2)
+    w.spend("b2", fragment.core.price.limits.USD)
+    w.now = fragment.core.ledger.sim.T0 + 61 * fragment.core.ledger.DAY_MS
+    let s = w.status()
+    assert (s.month, s.included_micros, s.purchased_micros) == ("2026-12", 50 * fragment.core.price.limits.USD, 0) // December owes nothing
+}
+
+// Caps
+
+/// May `w`'s person spend on `spend` in `within` at T0?
+priv fn may(w: World, spend: fragment.core.ledger.Spend, within: Option<str>, by_owner: bool) fails { fragment.core.ledger.Refused } {
+    w.store.may_spend(w.ledger, spend, within, by_owner, fragment.core.ledger.sim.T0)?
+}
+
+/// Decision 26: past its cap, a fragment stops spenders other than its owner.
+test "a fragment past its cap stops others but not its owner" {
+    let w = World.seat()
+    assert (try w.store.fragment_open(w.ledger, "todo.ann", fragment.core.ledger.sim.T0)).is_ok()
+    w.spend_in("b1", fragment.core.ledger.CAP_DEFAULT - 1, .Some("todo.ann"))
+    assert (try w.store.fragment_open(w.ledger, "todo.ann", fragment.core.ledger.sim.T0)).is_ok()
+    w.spend_in("b2", 1, .Some("todo.ann"))
+    let reached = fragment.core.ledger.Refused.CapReached { cap: fragment.core.ledger.CAP_DEFAULT, spent: fragment.core.ledger.CAP_DEFAULT }
+    assert base.refusal((try w.store.fragment_open(w.ledger, "todo.ann", fragment.core.ledger.sim.T0))) == reached
+    assert base.refusal((try may(w, fragment.core.ledger.Spend.AgentTurn, .Some("todo.ann"), false))) == reached
+    assert (try may(w, fragment.core.ledger.Spend.AgentTurn, .Some("todo.ann"), true)).is_ok() // the owner spends past the cap
+    assert (try may(w, fragment.core.ledger.Spend.AgentTurn, .Some("chat.ann"), false)).is_ok() // another fragment has its own cap
+    // usage that happened in it is charged past it, by anyone: meters always record
+    w.spend_in("b3", 1, .Some("todo.ann"))
+    let listed = w.status().fragments
+    assert listed[0] == fragment.proto.ledger.FragmentSpend { fragment: "todo.ann", spent_micros: fragment.core.ledger.CAP_DEFAULT + 1, cap_micros: fragment.core.ledger.CAP_DEFAULT }
+    w.now = NOVEMBER
+    assert (try w.store.fragment_open(w.ledger, "todo.ann", NOVEMBER)).is_ok() // a new month, a new cap
+}
+
+/// The one question the platform asks before a spend: for whom, in
+/// which fragment.
+test "may this spend happen for whom in which fragment" {
+    let w = World.seat()
+    w.ok(cap("c1", "todo.ann", .Some(fragment.core.price.limits.USD)))
+    w.spend_in("b1", fragment.core.price.limits.USD, .Some("todo.ann"))
+    let reached = fragment.core.ledger.Refused.CapReached { cap: fragment.core.price.limits.USD, spent: fragment.core.price.limits.USD }
+    assert base.refusal((try may(w, fragment.core.ledger.Spend.AgentTurn, .Some("todo.ann"), false))) == reached // a visitor's agent
+    assert base.refusal((try may(w, fragment.core.ledger.Spend.AiStep, .Some("todo.ann"), false))) == reached // a visitor's AI step
+    assert (try may(w, fragment.core.ledger.Spend.AgentTurn, .Some("todo.ann"), true)).is_ok() // the owner's own agent
+    assert (try may(w, fragment.core.ledger.Spend.Write, .Some("todo.ann"), false)).is_ok() // caps never stop writes
+    assert (try may(w, fragment.core.ledger.Spend.Wake, .None, false)).is_ok()
+    assert (try may(w, fragment.core.ledger.Spend.AgentTurn, .Some("chat.ann"), false)).is_ok()
+    w.ok(seat("s1", fragment.proto.ledger.SeatState.Canceled, 1))
+    assert base.refusal((try may(w, fragment.core.ledger.Spend.AgentTurn, .Some("chat.ann"), true))) == fragment.core.ledger.Refused.AgentsStopped { why: fragment.proto.ledger.Why.SeatCanceled } // the payer's standing first
+    let g = World.guest()
+    assert base.refusal((try may(g, fragment.core.ledger.Spend.Write, .None, true))) == fragment.core.ledger.Refused.GuestPayer
+}
+
+test "a cap is set by the fragments owner" {
+    let w = World.seat()
+    w.replays(cap("c1", "todo.ann", .Some(fragment.core.price.limits.USD)))
+    w.spend_in("b1", fragment.core.price.limits.USD, .Some("todo.ann"))
+    assert base.refusal((try w.store.fragment_open(w.ledger, "todo.ann", fragment.core.ledger.sim.T0))) == fragment.core.ledger.Refused.CapReached { cap: fragment.core.price.limits.USD, spent: fragment.core.price.limits.USD }
+    w.ok(cap("c2", "todo.ann", .None))
+    assert (try w.store.fragment_open(w.ledger, "todo.ann", fragment.core.ledger.sim.T0)).is_ok() // back to the default
+    w.ok(cap("c3", "site.ann", .Some(0)))
+    assert base.refusal((try w.store.fragment_open(w.ledger, "site.ann", fragment.core.ledger.sim.T0))) == fragment.core.ledger.Refused.CapReached { cap: 0, spent: 0 } // a cap of nothing: only the owner
+    w.refused(cap("c4", "", .Some(fragment.core.price.limits.USD)), fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Id })
+    for micros in [-1i64, fragment.core.ledger.CAP_MAX + 1] {
+        w.refused(cap("c4", "todo.ann", .Some(micros)), fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Amount })
+    }
+    w.refused(cap("c1", "todo.ann", .Some(2 * fragment.core.price.limits.USD)), fragment.core.ledger.Refused.ConflictingBody)
+    assert base.refusal((try w.store.fragment_open(w.ledger, "a fragment", fragment.core.ledger.sim.T0))) == fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Id }
+}
+
+test "a late row from last month does not spend this months cap" {
+    let w = World.seat()
+    w.now = NOVEMBER
+    let late = row("row:late", fragment.core.price.usage.Usage.Key { key: "micro", units: fragment.core.ledger.CAP_DEFAULT.to_u64() }, .Some("todo.ann"), NOVEMBER - 1)
+    w.ok(meter("b1", [late]))
+    assert (try w.store.fragment_open(w.ledger, "todo.ann", NOVEMBER)).is_ok()
+    assert w.store.spent(fragment.core.ledger.Month.of(fragment.core.ledger.sim.T0), "todo.ann") == fragment.core.ledger.CAP_DEFAULT // it counts in October
+}
+
+// Price books
+
+/// A ledger keeps no book (decision 62): a batch is priced with the
+/// configured book of the release applying it, whatever its version (#451):
+/// the books are compared, never ordered, and one used before is used
+/// again, as a configuration rolled back is. Each is kept once, under
+/// `book:<digest>`, as it first priced a batch, for the audit; a row is
+/// charged at the book of its time.
+test "a batch is priced with the configured book of its release" {
+    let w = World.seat()
+    let (cost_basis, dearer) = (fragment.core.price.book.PriceBook { margin_bp: 0, ..book() }, fragment.core.price.book.PriceBook { margin_bp: 10_000, ..book() })
+    w.replays(fragment.core.ledger.sim.Op.Book(cost_basis.clone()))
+    assert w.status().price_book == 1 // the status names the configured book's version: it is informational
+    assert w.charged("aig:1", turn()) == 4_200 // no margin: the cost basis
+    w.now += 1_000
+    w.replays(fragment.core.ledger.sim.Op.Book(fragment.core.price.book.PriceBook { version: 0, ..dearer.clone() }))
+    assert w.status().price_book == 0 // and at a lower one
+    w.replays(fragment.core.ledger.sim.Op.Book(dearer.clone()))
+    assert w.store.entry("aig:1").and_then({ move e => e.charge() }) == .Some(4_200) // charged at the book of its time
+    assert w.charged("aig:2", turn()) == 8_400 // the new book's margin
+    // rolled back, then forward again: each taken again
+    w.now += 1_000
+    w.replays(fragment.core.ledger.sim.Op.Book(cost_basis.clone()))
+    assert w.charged("aig:3", turn()) == 4_200 // the book rolled back to
+    w.replays(fragment.core.ledger.sim.Op.Book(dearer.clone()))
+    assert w.charged("aig:4", turn()) == 8_400 // and forward
+    for (b, at_ms) in [(cost_basis, fragment.core.ledger.sim.T0), (dearer, fragment.core.ledger.sim.T0 + 1_000)] {
+        let id = "book:${b.digest()}"
+        let kept = fragment.core.ledger.CommandRecord { command: fragment.core.ledger.Command.SetBook(fragment.core.ledger.SetPriceBook { id: id.clone(), book: b.clone() }), at_ms }
+        assert w.store.command(id) == .Some(kept) // kept once, as first taken
+    }
+}
+
+/// #451: operator keys' rows were added to the deployments' configurations
+/// with no version raised, and every ledger kept the book it had and
+/// refused their calls as unpriced. Goal: a configuration that adds one
+/// key's price, and changes nothing else (its version included), prices
+/// the next call on that key, across a restart and a replay; the ledger
+/// keeps no book of its own. Method: the release's book changed, then its
+/// batches, restarted between.
+test "a key the configuration adds is priced at the next call" {
+    let configured = book()
+    configured.keys.push(fragment.core.price.book.KeyPrice { key: "google-places", micros: 35_000_000, per: 1_000 })
+    let w = World.seat()
+    let call = fragment.core.price.usage.Usage.Key { key: "google-places", units: 1 }
+    let charge_call = meter("key:1", [row("key:1", call.clone(), .None, fragment.core.ledger.sim.T0)])
+    assert base.refusal((try w.book.price(call))) == fragment.core.price.book.PriceError.NoPrice // the book configured before has no price for the key
+    w.ok(fragment.core.ledger.sim.Op.Book(configured.clone()))
+    // $35 per thousand calls, and the margin
+    let charge = 52_500
+    let charged = fragment.core.ledger.sim.Outcome.Metered(fragment.core.ledger.Metered { charged: charge, rows_new: 1, rows_before: 0, refused: [] })
+    assert w.replays(charge_call.clone()) == charged
+    let w = w.restarted()
+    assert (try shape.of(w.ledger).get("book")).is_err() // the head keeps no book
+    w.replays(fragment.core.ledger.sim.Op.Book(configured.clone()))
+    assert w.ok(charge_call.clone()) == charged // a batch sent again answers as it did
+    let w = w.restarted()
+    let (ledger, store) = (w.ledger.clone(), w.store.clone())
+    w.ok(fragment.core.ledger.sim.Op.Book(configured.clone()))
+    assert w.ledger == ledger && w.store == store // the same configuration again changes nothing
+    let again = w.ok(meter("key:1-again", [row("key:1", call, .None, fragment.core.ledger.sim.T0)]))
+    assert again == fragment.core.ledger.sim.Outcome.Metered(fragment.core.ledger.Metered { charged: 0, rows_new: 0, rows_before: 1, refused: [] }) // and the row in another batch is charged once
+}
+
+/// One vendor's row, an operator's key.
+priv fn vendor(name: str) -> std.json.Value {
+    js.obj([
+        ("name", shape.of(name)),
+        ("kind", js.text("operator")),
+        ("hosts", js.list([shape.of("api.$name.test")])),
+        ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+        ("env", js.list([shape.of("${std.text.upper(name)}_KEY")])),
+    ])
+}
+
+/// What a call to `name`'s `path` is charged, its vendor having said `said`.
+priv fn vendor_charged(catalog: fragment.core.catalog.Catalog, name: str, method: str, path: str, said: Option<u64>) -> Option<fragment.core.price.usage.Usage> {
+    let segments: Vec<Vec<u8>> = path.split("/").filter({ s => !s.is_empty() }).map({ s => std.bytes.of_str(s) })
+    base.must(catalog.get(name), "it is there").charged([method.clone()], segments, 200, { _ => said })
+}
+
+/// FIN-616: an operator key's call is charged what its vendor said it
+/// used, at its unit's list price and the margin. Goal: a deployment's
+/// book (its keys' prices from its catalog) charges a Grok call its ticks,
+/// a speech its characters, a scrape its credits and a search a call, each
+/// once across a replay and a restart; a row an older release queued, as
+/// it priced it; and a release whose book has no unit's price (one rolled
+/// back to) charges its rows nothing. Method: the swap's rows as
+/// `Provider::charged` makes them, sent again.
+test "a vendors number is charged at its unit and once" {
+    let catalog = fragment.core.catalog.Catalog.parse(shape.of(seq.map(["xai", "elevenlabs", "firecrawl", "perplexity"], vendor)).encode())?
+    let configured = book()
+    configured.keys.append_cloned(catalog.key_prices())
+    let grok = base.must(vendor_charged(catalog, "xai", "POST", "/v1/responses", .Some(1_234_567_000)), "it is there")
+    let spoken = base.must(vendor_charged(catalog, "elevenlabs", "POST", "/v1/text-to-speech/voice", .Some(200)), "it is there")
+    let scraped = base.must(vendor_charged(catalog, "firecrawl", "POST", "/v2/scrape", .Some(5)), "it is there")
+    let parsed = base.must(vendor_charged(catalog, "firecrawl", "POST", "/v2/parse", .Some(4)), "it is there")
+    let free_discovery = base.must(vendor_charged(catalog, "firecrawl", "POST", "/v2/search", .Some(0)), "it is there")
+    let searched = base.must(vendor_charged(catalog, "perplexity", "POST", "/search", .None), "it is there")
+    assert grok == fragment.core.price.usage.Usage.Key { key: "xai:tick", units: 1_234_567_000 }
+    assert spoken == fragment.core.price.usage.Usage.Key { key: "elevenlabs:character", units: 200 }
+    assert scraped == fragment.core.price.usage.Usage.Key { key: "firecrawl:credit", units: 5 }
+    assert parsed == fragment.core.price.usage.Usage.Key { key: "firecrawl:credit", units: 4 }
+    assert free_discovery == fragment.core.price.usage.Usage.Key { key: "firecrawl:credit", units: 0 }
+    assert searched == fragment.core.price.usage.Usage.Key { key: "perplexity:call", units: 1 }
+    let w = World.seat()
+    w.ok(fragment.core.ledger.sim.Op.Book(configured.clone()))
+    let before = w.balance()
+    let rows: Vec<fragment.core.ledger.MeterRow> = [
+        row("key:c-1:a1", grok.clone(), .None, fragment.core.ledger.sim.T0),
+        row("key:c-1:a2", spoken, .None, fragment.core.ledger.sim.T0),
+        row("key:c-1:a3", scraped, .None, fragment.core.ledger.sim.T0),
+        row("key:c-1:a4", searched, .None, fragment.core.ledger.sim.T0),
+        row("key:c-1:a5", parsed, .None, fragment.core.ledger.sim.T0),
+        row("key:c-1:a6", free_discovery, .None, fragment.core.ledger.sim.T0),
+    ]
+    let batch = meter("key:c-1:a1", rows)
+    // $0.1234567 rounded up once with the margin; 200 characters at $0.08
+    // per 1,000; 5 + 4 credits at $0.005 (0 credits charges nothing); a search at $5 per 1,000
+    let total = 185_186 + 24_000 + 37_500 + 7_500 + 30_000
+    let answered = fragment.core.ledger.sim.Outcome.Metered(fragment.core.ledger.Metered { charged: total, rows_new: 6, rows_before: 0, refused: [] })
+    assert w.replays(batch.clone()) == answered
+    assert w.balance() == before - total
+    let w = w.restarted()
+    w.replays(fragment.core.ledger.sim.Op.Book(configured.clone()))
+    assert w.ok(batch) == answered // a batch sent again answers as it did
+    let again = w.ok(meter("key:c-1:a1-again", [row("key:c-1:a1", grok.clone(), .None, fragment.core.ledger.sim.T0)]))
+    assert again == fragment.core.ledger.sim.Outcome.Metered(fragment.core.ledger.Metered { charged: 0, rows_new: 0, rows_before: 1, refused: [] }) // the row in another batch is charged once
+    // a row an older release queued, as it priced it: a speech's characters
+    let queued = w.ok(meter("key:c-1:old", [row("key:c-1:old", fragment.core.price.usage.Usage.Key { key: "elevenlabs:speech", units: 200 }, .None, fragment.core.ledger.sim.T0)]))
+    assert queued == fragment.core.ledger.sim.Outcome.Metered(fragment.core.ledger.Metered { charged: 24_000, rows_new: 1, rows_before: 0, refused: [] })
+    assert w.balance() == before - total - 24_000
+    // a release before the tick's price: its row refused as unpriced, charging nothing
+    let older = fragment.core.price.book.PriceBook { keys: configured.keys.filter({ k => k.key != "xai:tick" }), ..configured }
+    w.ok(fragment.core.ledger.sim.Op.Book(older))
+    let m = metered(w.ok(meter("key:c-1:b1", [row("key:c-1:b1", grok, .None, fragment.core.ledger.sim.T0)])))
+    assert (m.charged, m.rows_new, m.refused.map({ r => r.why })) == (0, 0, [fragment.core.ledger.Refused.NoPrice])
+    assert w.balance() == before - total - 24_000
+}
+
+/// Bug 2: a step's charge is its row under the step's key, whatever
+/// attempt made the call (decision 62): a retry or a replay that sends it
+/// again, in a batch of its own, is charged nothing more.
+test "a retried step after a storage failure never pays twice" {
+    let w = World.seat()
+    let step = "step:avatar-lab.paul@1/run/7/step/2"
+    assert w.charged(step, flash(10_000, 1_000)) == 3_150
+    // storing the image failed; the job retries the step, which finds what it kept
+    let again = w.ok(meter("frag:avatar-lab.paul@1:2", [row(step, flash(10_000, 1_000), .None, fragment.core.ledger.sim.T0)]))
+    assert again == fragment.core.ledger.sim.Outcome.Metered(fragment.core.ledger.Metered { charged: 0, rows_new: 0, rows_before: 1, refused: [] })
+    assert w.ledger.totals().charged == 3_150 // one paid call, metered once
+}
+
+// Meters
+
+test "a batch charges each row once whatever batch carries it" {
+    let w = World.seat()
+    let rows: Vec<fragment.core.ledger.MeterRow> = [
+        row("aig:1", turn(), .Some("chat.ann"), fragment.core.ledger.sim.T0),
+        row("aig:2", fragment.core.price.usage.Usage.Neurons { milli: 1_000_000 }, .Some("chat.ann"), fragment.core.ledger.sim.T0),
+        row("awake:1", fragment.core.price.usage.Usage.Awake { instance: "2vcpu-6gib", ms: 3_600_000 }, .None, fragment.core.ledger.sim.T0),
+        row("store:1", fragment.core.price.usage.Usage.Storage { class: fragment.core.price.usage.StorageClass.Sqlite, byte_hours: 720_000_000_000 }, .Some("todo.ann"), fragment.core.ledger.sim.T0),
+        row("req:1", fragment.core.price.usage.Usage.Requests { count: 1_000_000 }, .Some("todo.ann"), fragment.core.ledger.sim.T0),
+        row("dw:1", fragment.core.price.usage.Usage.DynamicWorkers { count: 1 }, .Some("todo.ann"), fragment.core.ledger.sim.T0),
+        row("shot:1", fragment.core.price.usage.Usage.Browser { ms: 3_000 }, .Some("site.ann"), fragment.core.ledger.sim.T0),
+        row("img:1", fragment.core.price.usage.Usage.Images { count: 1 }, .Some("site.ann"), fragment.core.ledger.sim.T0),
+    ]
+    let charged = TURN + 17_325 + 96_336 + 300_000 + 675_000 + 3_000 + 113 + 750
+    let answer = w.replays(meter("b1", rows.clone()))
+    assert answer == fragment.core.ledger.sim.Outcome.Metered(fragment.core.ledger.Metered { charged, rows_new: 8, rows_before: 0, refused: [] })
+    assert w.balance() == 50 * fragment.core.price.limits.USD - charged
+    let spends: Vec<(str, i64)> = w.status().fragments.map({ f => (f.fragment.clone(), f.spent_micros) })
+    assert spends == [("todo.ann", 978_000), ("chat.ann", TURN + 17_325), ("site.ann", 863)]
+    // the same rows in another batch: charged before, not again
+    let again = w.ok(meter("b2", rows.clone()))
+    assert again == fragment.core.ledger.sim.Outcome.Metered(fragment.core.ledger.Metered { charged: 0, rows_new: 0, rows_before: 8, refused: [] })
+    w.refused(meter("b1", seq.first_of(rows, 7)), fragment.core.ledger.Refused.ConflictingBody)
+}
+
+/// A source flushes a batch and crashes before it marks it flushed: it
+/// sends the batch again, after its ledger restarted too.
+test "a batch retried after a crash between meter and flush is applied once" {
+    let w = World.seat()
+    let batch = meter("computer:0a1b:flush:41", [row("awake:0a1b:41", fragment.core.price.usage.Usage.Awake { instance: "2vcpu-6gib", ms: 600_000 }, .None, fragment.core.ledger.sim.T0)])
+    let first = w.ok(batch.clone())
+    let w = w.restarted()
+    assert w.ok(batch) == first // the retried batch answers as it did
+    assert w.ledger.totals().charged == 16_056 // ten minutes awake, charged once
+}
+
+/// One request's usage.
+priv fn req() -> fragment.core.price.usage.Usage {
+    fragment.core.price.usage.Usage.Requests { count: 1 }
+}
+
+/// One row of it.
+priv fn one() -> Vec<fragment.core.ledger.MeterRow> {
+    [row("row:1", req(), .None, fragment.core.ledger.sim.T0)]
+}
+
+test "every refusal of a batch" {
+    let w = World.seat()
+    w.refused(meter("", one()), fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Id })
+    w.refused(meter("b1", []), fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Rows })
+    let many = seq.range(0, fragment.core.ledger.BATCH_ROWS_MAX + 1).map({ i => row("row:$i", fragment.core.price.usage.Usage.Requests { count: 1 }, .None, fragment.core.ledger.sim.T0) })
+    w.refused(meter("b1", many), fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Rows })
+    let g = World.guest()
+    g.refused(meter("b1", one()), fragment.core.ledger.Refused.GuestPayer)
+    let full = seq.range(0, fragment.core.ledger.BATCH_ROWS_MAX).map({ i => row("row:$i", fragment.core.price.usage.Usage.Requests { count: 1 }, .None, fragment.core.ledger.sim.T0) })
+    assert (w.ok(meter("b1", full)) is .Metered(fragment.core.ledger.Metered { rows_new: 1_000, .. })) // BATCH_ROWS_MAX rows fit
+}
+
+/// A row is refused alone: the batch's other rows are charged, and the
+/// refused one may come again in a later batch.
+test "every refusal of a row" {
+    let w = World.seat()
+    // a reservation the releases before decision 62 kept
+    w.store.put_entry("r1", shape.read(old_reservation("r1", fragment.core.ledger.sim.T0))?)
+    w.now = fragment.core.ledger.sim.T0 + fragment.core.ledger.REF_KEEP_MS + fragment.core.ledger.DAY_MS
+    let now = w.now
+    let rows: Vec<fragment.core.ledger.MeterRow> = [
+        row("", req(), .None, now),
+        row("row:1", req(), .Some(""), now),
+        row("row:2", flash(fragment.core.price.limits.QUANTITY_MAX + 1, 0), .None, now),
+        row("row:3", req(), .None, now + fragment.core.ledger.CLOCK_SKEW_MS + 1),
+        row("row:4", req(), .None, -1),
+        row("row:5", req(), .None, now - fragment.core.ledger.REF_KEEP_MS - 1),
+        row("row:6", fragment.core.price.usage.Usage.Awake { instance: "8vcpu", ms: 1 }, .None, now),
+        row("row:7", fragment.core.price.usage.Usage.DynamicWorkers { count: fragment.core.price.limits.QUANTITY_MAX }, .None, now),
+        row("r1", req(), .None, now),
+        row("row:8", req(), .None, now),
+        row("row:8", req(), .None, now),
+        row("row:8", fragment.core.price.usage.Usage.Requests { count: 2 }, .None, now),
+        row("row:9", req(), .None, now + fragment.core.ledger.CLOCK_SKEW_MS),
+    ]
+    let m = metered(w.replays(meter("b1", rows)))
+    let why: Vec<(u32, fragment.core.ledger.Refused)> = m.refused.map({ r => (r.index, r.why.clone()) })
+    assert why == [
+            (0, fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Id }),
+            (1, fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Id }),
+            (2, fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Usage(fragment.core.price.usage.UsageFault.Quantity) }),
+            (3, fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Time }),
+            (4, fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Time }),
+            (5, fragment.core.ledger.Refused.Stale),
+            (6, fragment.core.ledger.Refused.NoPrice),
+            (7, fragment.core.ledger.Refused.TooLarge),
+            (8, fragment.core.ledger.Refused.ConflictingBody),
+            (11, fragment.core.ledger.Refused.ConflictingBody),
+        ]
+    assert (m.rows_new, m.rows_before, m.charged) == (2, 1, 2) // row:8 once, its twin as before, and row:9
+    // once the book prices it, the refused row comes again
+    let priced = book()
+    priced.instances.push(fragment.core.price.book.InstancePrice { instance: "8vcpu", hour: 3_600_000 })
+    w.ok(fragment.core.ledger.sim.Op.Book(priced))
+    let again = w.ok(meter("b2", [row("row:6", fragment.core.price.usage.Usage.Awake { instance: "8vcpu", ms: 1 }, .None, now)]))
+    assert again == fragment.core.ledger.sim.Outcome.Metered(fragment.core.ledger.Metered { charged: 2, rows_new: 1, rows_before: 0, refused: [] })
+}
+
+/// An hour awake.
+priv fn hour() -> fragment.core.price.usage.Usage {
+    fragment.core.price.usage.Usage.Awake { instance: "2vcpu-6gib", ms: 3_600_000 }
+}
+
+/// A row of `computer`'s.
+priv fn on(reference: str, move usage: fragment.core.price.usage.Usage, move computer: Option<str>) -> fragment.core.ledger.MeterRow {
+    fragment.core.ledger.MeterRow { computer, ..row(reference, usage, .None, fragment.core.ledger.sim.T0) }
+}
+
+/// The person's own computer.
+priv fn own() -> Option<str> {
+    .Some(fragment.core.computer.which.default_computer_of(fragment.core.ledger.sim.PERSON))
+}
+
+/// Decision 25 (Paul, 2026-12-16: "$200 seat cover one always on
+/// computer"): a $200 seat's awake time is not charged on its person's own
+/// computer, the one it keeps always on; the row is still kept, priced.
+/// Invalid, each charged as any computer's: their agent's own computer,
+/// which always sleeps; another person's computer; a row that names none;
+/// and their own computer's storage, which is not awake time. Without the
+/// $200 seat, their own computer's awake time is charged too.
+test "a 200 seat waives its own computers awake time alone" {
+    let an_hour: i64 = 96_336
+    let w = World.seat()
+    w.ok(plan("p2", fragment.proto.ledger.Plan.SeatAlwaysOn))
+    let answer = w.ok(meter("b1", [on("awake:1", hour(), own())]))
+    assert answer == fragment.core.ledger.sim.Outcome.Metered(fragment.core.ledger.Metered { charged: 0, rows_new: 1, rows_before: 0, refused: [] }) // their own computer's
+    let .Some(.Row { priced, charge, .. }) = w.store.entry("awake:1") else { return base.broken("the row is kept") }
+    assert (priced.charge, charge) == (an_hour, 0)
+    let agents: Option<str> = .Some(fragment.core.computer.which.default_computer_of("npub1juniper"))
+    let anns: Option<str> = .Some(fragment.core.computer.which.default_computer_of("npub1ann"))
+    let others: Vec<Option<str>> = [agents.clone(), anns, .None]
+    for (i, computer) in seq.numbered(others) {
+        let answer = w.ok(meter("b2:$i", [on("awake:2:$i", hour(), computer.clone())]))
+        assert answer == fragment.core.ledger.sim.Outcome.Metered(fragment.core.ledger.Metered { charged: an_hour, rows_new: 1, rows_before: 0, refused: [] }) // {computer:?}
+    }
+    let stored = fragment.core.price.usage.Usage.Storage { class: fragment.core.price.usage.StorageClass.R2, byte_hours: 1_000_000_000_000 }
+    let m = metered(w.ok(meter("b3", [on("stored:1", stored, own())])))
+    assert m.charged > 0 && m.rows_new == 1 // their own computer's storage: {m:?}
+    // without the $200 seat: their own computer's awake time, and their agent's
+    w.ok(plan("p3", fragment.proto.ledger.Plan.Seat))
+    let answer = w.ok(meter("b4", [on("awake:4", hour(), own()), on("awake:5", hour(), agents)]))
+    assert answer == fragment.core.ledger.sim.Outcome.Metered(fragment.core.ledger.Metered { charged: 2 * an_hour, rows_new: 2, rows_before: 0, refused: [] })
+}
+
+// Sweeps
+
+test "a sweep forgets what is past the ledgers memory" {
+    let w = World.seat()
+    w.ok(meter("b1", [row("row:1", fragment.core.price.usage.Usage.Requests { count: 1 }, .Some("todo.ann"), fragment.core.ledger.sim.T0)]))
+    w.now = fragment.core.ledger.sim.T0 + fragment.core.ledger.REF_KEEP_MS
+    assert w.ok(fragment.core.ledger.sim.Op.Sweep) == fragment.core.ledger.sim.Outcome.Swept(fragment.core.ledger.Swept { forgotten: 0 }) // kept for REF_KEEP_MS
+    assert w.ledger.next_sweep_ms(w.now) == w.now + fragment.core.ledger.SWEEP_EVERY_MS // a sweep a day
+    w.now += 1
+    assert w.ok(fragment.core.ledger.sim.Op.Sweep) == fragment.core.ledger.sim.Outcome.Swept(fragment.core.ledger.Swept { forgotten: 2 }) // a reference and a batch
+    assert w.store.spent(fragment.core.ledger.Month.of(fragment.core.ledger.sim.T0), "todo.ann") == 1 // October's spend is kept while part of October is remembered
+    // a row from then, sent again, is refused as stale: it is never charged twice
+    let m = metered(w.ok(meter("b1", [row("row:1", fragment.core.price.usage.Usage.Requests { count: 1 }, .Some("todo.ann"), fragment.core.ledger.sim.T0)])))
+    assert m.refused == [fragment.core.ledger.RowRefused { index: 0, why: fragment.core.ledger.Refused.Stale }]
+    assert w.ledger.totals().charged == 1
+    w.now = NOVEMBER + fragment.core.ledger.REF_KEEP_MS
+    w.ok(fragment.core.ledger.sim.Op.Sweep)
+    assert w.store.spent(fragment.core.ledger.Month.of(fragment.core.ledger.sim.T0), "todo.ann") == 0 // and forgotten once all of October is
+}
+
+// Reads
+
+test "a read sees its own month and changes nothing" {
+    let w = World.seat()
+    w.spend("b1", 10 * fragment.core.price.limits.USD)
+    let ledger = w.ledger.clone()
+    let s = w.store.status(w.ledger, NOVEMBER, w.book)
+    assert (s.month, s.included_micros, s.balance_micros) == ("2026-11", 50 * fragment.core.price.limits.USD, 50 * fragment.core.price.limits.USD)
+    assert w.ledger.standing(NOVEMBER) == fragment.proto.ledger.Standing.Ok
+    assert w.ledger == ledger // a read rolls a copy, never the ledger
+    assert w.status().included_micros == 40 * fragment.core.price.limits.USD
+}
+
+// Restarts
+
+/// What each op of `part` is answered, each at its time.
+priv fn run(mut w: World, part: [(i64, fragment.core.ledger.sim.Op)]) -> Vec<Result<fragment.core.ledger.sim.Outcome, fragment.core.ledger.Refused>> {
+    let answers: Vec<Result<fragment.core.ledger.sim.Outcome, fragment.core.ledger.Refused>> = []
+    for (at, op) in part {
+        w.now = fragment.core.ledger.sim.T0 + at
+        answers.push(try w.apply(op))
+    }
+    answers
+}
+
+/// Every mutation, written and read back at every point of a script that
+/// crosses a month: the restarted state answers the rest as the one that
+/// never stopped, and ends the same.
+test "every mutation answers the same after a restart" {
+    let script: Vec<(i64, fragment.core.ledger.sim.Op)> = [
+        (0, plan("p1", fragment.proto.ledger.Plan.Seat)),
+        (0, grant("g1", 5 * fragment.core.price.limits.USD)),
+        (0, seat("s1", fragment.proto.ledger.SeatState.PastDue, 1)),
+        (0, overdraft("o1", fragment.core.price.limits.USD)),
+        (0, cap("c1", "todo.ann", .Some(fragment.core.price.limits.USD))),
+        (0, set_book(4_000)),
+        (60_000, meter("aig:1", [row("aig:1", flash(50_000, 2_000), .Some("todo.ann"), fragment.core.ledger.sim.T0 + 60_000)])),
+        (120_000, meter("aig:2", [row("aig:2", turn(), .None, fragment.core.ledger.sim.T0 + 120_000)])),
+        (180_000, meter("b1", [row("row:1", fragment.core.price.usage.Usage.Requests { count: 10_000 }, .Some("todo.ann"), fragment.core.ledger.sim.T0)])),
+        (180_000, grant("g1", 5 * fragment.core.price.limits.USD)),
+        (180_000, meter("b1", [row("row:1", fragment.core.price.usage.Usage.Requests { count: 10_000 }, .Some("todo.ann"), fragment.core.ledger.sim.T0)])),
+        (240_000, meter("aig:2", [row("aig:2", turn(), .None, fragment.core.ledger.sim.T0 + 120_000)])),
+        (31 * fragment.core.ledger.DAY_MS, seat("s2", fragment.proto.ledger.SeatState.Active, 2)),
+        (31 * fragment.core.ledger.DAY_MS, fragment.core.ledger.sim.Op.Sweep),
+        (31 * fragment.core.ledger.DAY_MS + 1, plan("p2", fragment.proto.ledger.Plan.SeatAlwaysOn)),
+        (31 * fragment.core.ledger.DAY_MS + 2, meter("b2", [row("awake:1", fragment.core.price.usage.Usage.Awake { instance: "2vcpu-6gib", ms: 60_000 }, .None, fragment.core.ledger.sim.T0 + 31 * fragment.core.ledger.DAY_MS)])),
+    ]
+    let straight = World.guest()
+    let expected = run(mut straight, script)
+    assert expected.all({ a => a.is_ok() }) // the script is all valid: {expected:?}
+    for k in 0..=script.len() {
+        let w = World.guest()
+        let _ = run(mut w, script[..k])
+        let restarted = w.restarted()
+        assert run(mut restarted, script[k..]) == seq.after(expected, k) // restarted after {k} steps
+        assert restarted.ledger == straight.ledger && restarted.store == straight.store
+    }
+}
+
+// Refusals as the platform answers them
+
+test "money refusals are 402 with a reason people can read" {
+    let capped = fragment.core.ledger.Refused.CapReached { cap: fragment.core.ledger.CAP_DEFAULT, spent: fragment.core.ledger.CAP_DEFAULT }
+    assert capped.message() == "this fragment spent $5.00 of its $5.00 cap this month: only its owner spends in it until next month"
+    for r in [fragment.core.ledger.Refused.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit }, fragment.core.ledger.Refused.ReadOnly { why: fragment.proto.ledger.Why.Overdrawn }, capped] {
+        assert r.code() == fragment.proto.ErrorCode.BudgetUsedUp // {r:?}
+    }
+    assert (fragment.core.ledger.Refused.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit }).message().contains("credit is used up")
+    assert fragment.core.ledger.Refused.ConflictingBody.code() == fragment.proto.ErrorCode.ConflictingBody
+    assert fragment.core.ledger.Refused.GuestPayer.code() == fragment.proto.ErrorCode.Forbidden
+    assert fragment.core.ledger.Refused.GuestCreates.code() == fragment.proto.ErrorCode.Forbidden
+    assert shape.of(fragment.core.ledger.Refused.GuestCreates) == js.obj([("refused", js.text("guest_creates"))])
+    // a wiped person's ledger refuses as one that is not there, and says why
+    assert fragment.core.ledger.Refused.Wiped.code() == fragment.proto.ErrorCode.NotFound
+    assert shape.of(fragment.core.ledger.Refused.Wiped) == js.obj([("refused", js.text("wiped"))])
+    assert fragment.core.ledger.Refused.Wiped.message().contains("wiped")
+    assert fragment.core.ledger.Refused.TooLarge.code() == fragment.proto.ErrorCode.TooLarge
+    assert (fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Rows }).code() == fragment.proto.ErrorCode.InvalidRequest
+    assert shape.of(capped) == js.obj([
+        ("refused", js.text("cap_reached")),
+        ("cap", shape.of(fragment.core.ledger.CAP_DEFAULT)),
+        ("spent", shape.of(fragment.core.ledger.CAP_DEFAULT)),
+    ])
+    assert shape.of(fragment.core.ledger.Refused.Invalid { what: fragment.core.ledger.Invalid.Usage(fragment.core.price.usage.UsageFault.Name) }) == js.obj([("refused", js.text("invalid")), ("what", js.obj([("usage", js.text("name"))]))])
+}
+
+/// The inner routes' bodies are these types; they refuse fields they do
+/// not name.
+test "route bodies refuse unknown fields" {
+    let row = js.obj([
+        ("ref", js.text("aig:1")),
+        ("usage", js.obj([("kind", js.text("requests")), ("count", shape.of(1i64))])),
+        ("fragment", .Null),
+        ("agent", .Null),
+        ("computer", .Null),
+        ("at_ms", shape.of(fragment.core.ledger.sim.T0)),
+    ])
+    let body = js.obj([("batch", js.text("aig:1")), ("rows", js.list([shape.of(row)]))])
+    let m: fragment.core.ledger.Meter = shape.read(body.clone())?
+    assert m.rows[0].reference == "aig:1"
+    let extra = body
+    js.set(mut extra, ["rows", "0", "amount"], shape.of(5i64))
+    assert (try shape.read<fragment.core.ledger.Meter>(extra)).is_err()
+    assert (try shape.read<fragment.core.ledger.Meter>(js.obj([("batch", js.text("b")), ("rows", js.list([])), ("cost", shape.of(3i64))]))).is_err()
+}
+
+// What the releases before decision 62 kept
+
+/// A reservation's entry as those releases wrote it (settled, here).
+priv fn old_reservation(reference: str, at_ms: i64) -> std.json.Value {
+    js.obj([
+        ("entry", js.text("reservation")),
+        ("reserve", js.obj([
+            ("ref", shape.of(reference)),
+            ("spend", js.text("agent_turn")),
+            ("worst", js.obj([("kind", js.text("requests")), ("count", shape.of(1i64))])),
+            ("fragment", js.text("todo.ann")),
+            ("agent", .Null),
+            ("capped", js.yes(false)),
+        ])),
+        ("amount", shape.of(TURN)),
+        ("at_ms", shape.of(at_ms)),
+        ("end", js.obj([
+            ("end", js.text("settled")),
+            ("usage", .Null),
+            ("priced", .Null),
+            ("charge", shape.of(TURN)),
+            ("basis", js.text("reservation")),
+        ])),
+    ])
+}
+
+/// Goal: a head those releases kept, holding reservations, loads with its
+/// holds let go, never charged (what they held was never drawn), and its
+/// balance and every other part as they were; it is written back without
+/// them. Valid, replayed (read twice: the same), and restarted. Method: a
+/// head written now, the holds of the old shape put back into its JSON.
+test "a head kept with holds loads without them and charges nothing" {
+    let w = World.seat()
+    w.spend_in("b1", 3 * fragment.core.price.limits.USD, .Some("todo.ann"))
+    let old = shape.of(w.ledger)
+    js.put(mut old, "holds", js.obj([
+        ("aig:held", js.obj([("amount", shape.of(TURN)), ("fragment", js.text("todo.ann")), ("at_ms", shape.of(fragment.core.ledger.sim.T0))])),
+        ("step:x@1/run/1/attempt/1/step/0", js.obj([
+            ("amount", shape.of(25 * fragment.core.price.limits.USD)),
+            ("fragment", .Null),
+            ("at_ms", shape.of(fragment.core.ledger.sim.T0 - 7 * 3_600_000)),
+        ])),
+    ]))
+    let loaded: fragment.core.ledger.Ledger = shape.read(old.clone())?
+    loaded.assert_valid()
+    assert loaded == w.ledger // the holds are let go; nothing else moves
+    assert shape.read<fragment.core.ledger.Ledger>(old)? == loaded // read again, the same
+    let s = w.store.status(loaded, fragment.core.ledger.sim.T0, w.book)
+    assert (s.balance_micros, s.reserved_micros, s.available_micros) == (47 * fragment.core.price.limits.USD, 0, 47 * fragment.core.price.limits.USD + fragment.core.ledger.OVERDRAFT_DEFAULT) // nothing held, nothing charged
+    assert (try w.store.fragment_open(loaded, "todo.ann", fragment.core.ledger.sim.T0)).is_ok() // a hold no more counts toward a cap: $3 of $5
+    w.ledger = loaded
+    let w = w.restarted()
+    w.now += 7 * 3_600_000
+    assert w.ok(fragment.core.ledger.sim.Op.Sweep) == fragment.core.ledger.sim.Outcome.Swept(fragment.core.ledger.Swept { forgotten: 0 })
+    assert (w.balance(), w.ledger.totals().charged) == (47 * fragment.core.price.limits.USD, 3 * fragment.core.price.limits.USD) // no sweep charges a hold that was
+    let written = shape.of(w.ledger)
+    assert (try written.get("holds")).is_err() // written back without them: {written}
+}
+
+/// Goal: a head those releases kept names the book it charged with: it
+/// loads, the book let go, and its next batch is priced with the
+/// configured book of the release applying it, not that one. Method: a
+/// head written now, a dearer book of the old shape put back into it.
+test "a head kept with its book loads and charges with the configured one" {
+    let w = World.seat()
+    let old = shape.of(w.ledger)
+    js.put(mut old, "book", shape.of(fragment.core.price.book.PriceBook { margin_bp: 10_000, version: 7, ..book() }))
+    let loaded: fragment.core.ledger.Ledger = shape.read(old)?
+    assert loaded == w.ledger // the book is let go; nothing else moves
+    w.ledger = loaded
+    let w = w.restarted()
+    assert w.charged("aig:1", turn()) == TURN // priced with the configured book (a 50% margin), not the head's (100%)
+    assert w.status().price_book == 1 // and the status names the configured one
+}
+
+/// An entry, read from `v`'s text.
+priv fn read_entry(v: std.json.Value) -> fragment.core.ledger.Entry fails { std.json.Bad } {
+    shape.decode_bytes<fragment.core.ledger.Entry>(std.bytes.of_str(v.encode()))?
+}
+
+/// Goal: an entry those releases kept (a reservation, held, settled or
+/// released) reads as one from before, by its time: never charged again,
+/// a row under its reference another body, forgotten by its own time as
+/// any is. Valid and invalid shapes, each read from its stored text.
+/// Method: each as it was written.
+test "an old reservation entry reads as one from before" {
+    let settled = old_reservation("aig:old", fragment.core.ledger.sim.T0)
+    let held = settled.clone()
+    js.put(mut held, "end", std.json.Value.Null)
+    let released = settled.clone()
+    js.put(mut released, "end", js.obj([("end", js.text("released"))]))
+    for old in [settled.clone(), held.clone(), released] {
+        let entry = read_entry(old)?
+        assert entry == fragment.core.ledger.Entry.Before { at_ms: fragment.core.ledger.sim.T0 } // {old}
+        assert (entry.charge(), entry.at_ms()) == (.None, fragment.core.ledger.sim.T0)
+    }
+    assert (try read_entry(js.obj([("row", js.obj([]))]))).is_err() // an entry names its kind
+    assert (try read_entry(js.obj([("entry", js.text("hold")), ("at_ms", shape.of(fragment.core.ledger.sim.T0))]))).is_err() // a row or a reservation
+    // its kind is a name, a string, as the reading through a Value took it
+    let named_by_an_object = settled.clone()
+    js.put(mut named_by_an_object, "entry", js.obj([("reservation", .Null)]))
+    assert js.says(base.refusal((try read_entry(named_by_an_object)))).contains("invalid type: map") // a reservation named by an object
+    let timeless = held
+    js.drop(mut timeless, "at_ms")
+    assert (try read_entry(timeless)).is_err() // a reservation from before has its time
+    let w = World.seat()
+    w.store.put_entry("aig:old", read_entry(settled)?)
+    let m = metered(w.ok(meter("b1", [row("aig:old", turn(), .None, fragment.core.ledger.sim.T0)])))
+    assert (m.charged, m.refused.clone()) == (0, [fragment.core.ledger.RowRefused { index: 0, why: fragment.core.ledger.Refused.ConflictingBody }])
+    w.now = fragment.core.ledger.sim.T0 + fragment.core.ledger.REF_KEEP_MS
+    w.ok(fragment.core.ledger.sim.Op.Sweep)
+    assert w.store.entry("aig:old").is_some() // kept for its time: a replay stays refused
+    w.now += 1
+    w.ok(fragment.core.ledger.sim.Op.Sweep)
+    assert w.store.entry("aig:old") == .None // forgotten as any is
+}
+
+/// `text` with the first `from` of it made `to` (`replacen(from, to, 1)`).
+priv fn once(text: str, from: str, to: str) -> str {
+    match base.split_once(text, from) {
+        .Some((before, after)) => "$before$to$after",
+        .None => text.clone(),
+    }
+}
+
+/// Goal: an entry a ledger stored reads as its fields, once, from its
+/// text, and writes back as it was (FIN-453 M7: no `Value` between).
+/// Method: `stored/entries.jsonl`, rows of every kind of usage that a
+/// local e2e run's ledgers stored (each identity in them that run's own).
+test "a stored entry reads from its text and writes back as it was" {
+    for line in EMBED_ENTRIES_JSONL.lines().filter({ l => !l.is_empty() }) {
+        let entry: fragment.core.ledger.Entry = (shape.decode_bytes<fragment.core.ledger.Entry>(std.bytes.of_str(line)) catch { e => base.broken("$line: ${js.says(e)}") })
+        assert (entry is .Row { .. }) // {line}
+        assert shape.text(entry) == line
+        // a row named by an object, not its name, is no entry
+        let object = once(line, r#""entry":"row""#, r#""entry":{"row":null}"#)
+        assert object != line
+        let e = js.says(base.refusal((try shape.decode_bytes<fragment.core.ledger.Entry>(std.bytes.of_str(object)))))
+        assert e.contains("invalid type: map") // {object}: {e}
+    }
+}
+
+/// The two bodies the ledger queue carries, as this release and the one
+/// before write them (`serde_json::to_value`, sent as JSON and read back
+/// by the consumer from `JSON.stringify` of what arrives), every kind of
+/// usage among their rows: the outbox's batch, and a paid call's charge.
+priv fn queued_batches() -> Vec<(fragment.core.ledger.MeterBatch, str)> {
+    let usages = [
+        fragment.core.price.usage.Usage.Tokens { model: "@cf/zai-org/glm-5.3", input: 1200, cached_input: 300, cache_write: 0, output: 450 },
+        fragment.core.price.usage.Usage.Neurons { milli: 100_000_000 },
+        fragment.core.price.usage.Usage.Awake { instance: "standard-1", ms: 60_000 },
+        fragment.core.price.usage.Usage.Storage { class: fragment.core.price.usage.StorageClass.R2, byte_hours: 9 },
+        fragment.core.price.usage.Usage.Storage { class: fragment.core.price.usage.StorageClass.Sqlite, byte_hours: 1 },
+        fragment.core.price.usage.Usage.Storage { class: fragment.core.price.usage.StorageClass.Git, byte_hours: 2 },
+        fragment.core.price.usage.Usage.Requests { count: 3 },
+        fragment.core.price.usage.Usage.DynamicWorkers { count: 1 },
+        fragment.core.price.usage.Usage.Browser { ms: 1500 },
+        fragment.core.price.usage.Usage.Images { count: 4 },
+        fragment.core.price.usage.Usage.Key { key: "brave", units: 1 },
+    ]
+    let rows: Vec<fragment.core.ledger.MeterRow> = seq.numbered(usages).map({ pair => let (i, u) = pair; row("r:$i", u.clone(), .Some("notes--8x7j"), fragment.core.ledger.sim.T0 + i.to_i64()) })
+    let outbox = fragment.core.ledger.MeterBatch { payer: "npub1owner", source: "notes--8x7j", seq: 7, meter: fragment.core.ledger.Meter { batch: "frag:k:7", rows } }
+    let charged = fragment.core.ledger.MeterRow { agent: .Some("npub1agent"), computer: .Some("cmp-1"), fragment: .None, ..row("key:cmp-1:00aa", fragment.core.price.usage.Usage.Key { key: "brave", units: 1 }, .None, fragment.core.ledger.sim.T0) }
+    let charge = fragment.core.ledger.MeterBatch { payer: "npub1owner", source: "", seq: 0, meter: fragment.core.ledger.Meter { batch: "key:cmp-1:00aa", rows: [charged] } }
+    [(outbox, OUTBOX), (charge, CHARGE)]
+}
+
+priv const OUTBOX: str = r#"{"meter":{"batch":"frag:k:7","rows":[{"agent":null,"at_ms":1790812800000,"computer":null,"fragment":"notes--8x7j","ref":"r:0","usage":{"cache_write":0,"cached_input":300,"input":1200,"kind":"tokens","model":"@cf/zai-org/glm-5.3","output":450}},{"agent":null,"at_ms":1790812800001,"computer":null,"fragment":"notes--8x7j","ref":"r:1","usage":{"kind":"neurons","milli":100000000}},{"agent":null,"at_ms":1790812800002,"computer":null,"fragment":"notes--8x7j","ref":"r:2","usage":{"instance":"standard-1","kind":"awake","ms":60000}},{"agent":null,"at_ms":1790812800003,"computer":null,"fragment":"notes--8x7j","ref":"r:3","usage":{"byte_hours":9,"class":"r2","kind":"storage"}},{"agent":null,"at_ms":1790812800004,"computer":null,"fragment":"notes--8x7j","ref":"r:4","usage":{"byte_hours":1,"class":"sqlite","kind":"storage"}},{"agent":null,"at_ms":1790812800005,"computer":null,"fragment":"notes--8x7j","ref":"r:5","usage":{"byte_hours":2,"class":"git","kind":"storage"}},{"agent":null,"at_ms":1790812800006,"computer":null,"fragment":"notes--8x7j","ref":"r:6","usage":{"count":3,"kind":"requests"}},{"agent":null,"at_ms":1790812800007,"computer":null,"fragment":"notes--8x7j","ref":"r:7","usage":{"count":1,"kind":"dynamic_workers"}},{"agent":null,"at_ms":1790812800008,"computer":null,"fragment":"notes--8x7j","ref":"r:8","usage":{"kind":"browser","ms":1500}},{"agent":null,"at_ms":1790812800009,"computer":null,"fragment":"notes--8x7j","ref":"r:9","usage":{"count":4,"kind":"images"}},{"agent":null,"at_ms":1790812800010,"computer":null,"fragment":"notes--8x7j","ref":"r:10","usage":{"key":"brave","kind":"key","units":1}}]},"payer":"npub1owner","seq":7,"source":"notes--8x7j"}"#
+priv const CHARGE: str = r#"{"meter":{"batch":"key:cmp-1:00aa","rows":[{"agent":"npub1agent","at_ms":1790812800000,"computer":"cmp-1","fragment":null,"ref":"key:cmp-1:00aa","usage":{"key":"brave","kind":"key","units":1}}]},"payer":"npub1owner","seq":0,"source":""}"#
+
+test "a queued batch reads back from its json text" {
+    for (batch, text) in queued_batches() {
+        assert shape.of(batch).encode() == text // the form this release writes
+        assert (try fragment.core.ledger.MeterBatch.from_queue(std.bytes.of_str(text))) == .Ok(batch.clone()) // {text}
+    }
+}
+
+/// Each queued form with a field a later release might add (to the batch,
+/// its meter, and a row), as a message from it would reach this one, mid-deploy
+/// or after a rollback.
+priv fn with_added_fields(text: str) -> str {
+    let v: std.json.Value = base.sure((try js.parse(text)), "it is there")
+    js.put(mut v, "region", js.text("weur"))
+    js.set(mut v, ["meter", "sent_at"], shape.of(fragment.core.ledger.sim.T0))
+    for i in 0..js.items(js.at(js.at(v, "meter"), "rows")).len() {
+        js.set(mut v, ["meter", "rows", "$i", "model_route"], js.obj([("tier", js.text("cheap"))]))
+        js.set(mut v, ["meter", "rows", "$i", "note"], std.json.Value.Null)
+    }
+    v.encode()
+}
+
+/// What a queued form's batch is answered on a seat's ledger, and the
+/// balance it leaves.
+priv fn billed(text: str) -> (fragment.core.ledger.sim.Outcome, i64) {
+    let w = World.seat()
+    let priced = book()
+    priced.keys.push(fragment.core.price.book.KeyPrice { key: "brave", micros: 5_000_000, per: 1_000 })
+    priced.instances.push(fragment.core.price.book.InstancePrice { instance: "standard-1", hour: 100_000 })
+    w.ok(fragment.core.ledger.sim.Op.Book(priced))
+    let batch = base.sure((try fragment.core.ledger.MeterBatch.from_queue(std.bytes.of_str(text))), "it reads")
+    let answer = w.ok(fragment.core.ledger.sim.Op.Meter(batch.meter))
+    (answer, w.balance())
+}
+
+/// The meter of a queued form, as the route is sent it.
+priv fn meter_text(text: str) -> str {
+    js.at(base.sure((try js.parse(text)), "it is JSON"), "meter").encode()
+}
+
+test "a queued batch with fields a later release added still reads and bills" {
+    for (batch, text) in queued_batches() {
+        let added = with_added_fields(text)
+        assert added != text
+        assert (try fragment.core.ledger.MeterBatch.from_queue(std.bytes.of_str(added))) == .Ok(batch.clone()) // {added}
+        // billed exactly as its own form is, on a seat's ledger
+        let (answer, balance) = billed(added)
+        let m = metered(answer.clone())
+        assert m.rows_new.to_u64() == batch.meter.rows.len() // every row is new: {m:?}
+        assert m.charged > 0 && m.refused.is_empty() // {m:?}
+        assert (answer, balance) == billed(text)
+    }
+    // the route's own decoder keeps its contract: no field it does not know
+    assert js.says(base.refusal((try shape.decode<fragment.core.ledger.Meter>(meter_text(with_added_fields(OUTBOX)))))).contains("unknown field")
+    assert (try shape.decode<fragment.core.ledger.Meter>(meter_text(OUTBOX))).is_ok()
+}
+
+/// The outbox's form with its first `from` made `to`, and why it is refused.
+priv fn queue_refused(from: str, to: str) -> (str, str) {
+    let text = once(OUTBOX, from, to)
+    assert text != OUTBOX // {from}
+    let e = base.refusal((try fragment.core.ledger.MeterBatch.from_queue(std.bytes.of_str(text)))).says
+    (text, e)
+}
+
+test "a queued batch missing or malformed is still refused" {
+    for (from, to, says) in [
+        (r#""ref":"r:0","#, "", "missing field `ref`"),
+        (r#""at_ms":1790812800000,"#, r#""at_ms":"soon","#, "invalid type"),
+        (r#""kind":"neurons","#, r#""kind":"neutrinos","#, "unknown variant"),
+        (r#""milli":100000000}"#, r#""milli":100000000,"extra":1}"#, "unknown field `extra`"),
+        (r#""payer":"npub1owner","#, "", "missing field `payer`"),
+        (r#""batch":"frag:k:7","#, "", "missing field `batch`"),
+        (r#""seq":7"#, r#""seq":"7""#, "invalid type"),
+    ] {
+        let (text, e) = queue_refused(from, to)
+        assert e.contains(says) // {text}: {e}
+    }
+    // a usage's kind an object, not its name, for every kind the outbox carries
+    let kinds = 0u64
+    for kind in ["tokens", "neurons", "awake", "storage", "requests", "dynamic_workers", "browser", "images", "key"] {
+        let named = "\"kind\":\"$kind\""
+        if OUTBOX.contains(named) {
+            kinds += 1
+            let (text, e) = queue_refused(named, "\"kind\":{\"$kind\":null}")
+            assert e.contains("invalid type: map") // {text}: {e}
+        }
+    }
+    assert kinds == 9 // the outbox carries every kind
+    assert (try fragment.core.ledger.MeterBatch.from_queue(b"{}")).is_err()
+    assert (try fragment.core.ledger.MeterBatch.from_queue(b"{\"meter\":7,\"payer\":\"p\",\"seq\":0,\"source\":\"\"}")).is_err()
+    assert (try fragment.core.ledger.MeterBatch.from_queue(b"not json")).is_err()
+}
+
+/// What a ledger has stored and answered, byte for byte as the releases
+/// before reading a usage and a refusal as their fields wrote it (FIN-453
+/// M7), in `stored/`: `entries.jsonl`, `entries.entry` rows from a local
+/// e2e run (the ledger, billing, computers, keys and icons lanes; each
+/// identity in them that run's own); `answers.jsonl`, `batches.answer`
+/// from that run and from `Ledger::meter` refusing a row each way it does,
+/// then those answers as the ledger's route sends them (`to_value`: keys
+/// sorted, a tag no longer first); `refused.jsonl`, every refusal as an
+/// answer stores it; and `refusals.jsonl`, each as the ledger's refusal
+/// body carries it. Each reads, and writes back, as it was.
+test "what a ledger stored and answered reads back byte for byte" {
+    let entries: Vec<fragment.core.ledger.Entry> = lines(EMBED_ENTRIES_JSONL).map({ l => read<fragment.core.ledger.Entry>(l) })
+    for (line, entry) in seq.zip(lines(EMBED_ENTRIES_JSONL), entries) {
+        assert (entry is .Row { .. }) // {line}
+        assert shape.text(entry) == line // an entry is stored as it was
+    }
+    let kinds: sorted.Set<str> = sorted.Set.of(seq.filter_map(entries, { e =>
+        match e {
+            .Row { row, .. } => js.at(shape.of(row.usage), "kind").as_str(),
+            .Before { .. } => Option<str>.None,
+        }
+    }))
+    assert kinds.len() == 9 // every kind of usage is among the stored rows: {kinds:?}
+    for line in lines(EMBED_ANSWERS_JSONL) {
+        let answer = read<fragment.core.ledger.Metered>(line)
+        let (stored, sent) = (shape.text(answer), shape.of(answer).encode())
+        assert line == stored || line == sent // an answer reads back as it was stored or sent: {line}
+    }
+    let refused: Vec<fragment.core.ledger.Refused> = lines(EMBED_REFUSED_JSONL).map({ l => read<fragment.core.ledger.Refused>(l) })
+    for (line, why) in seq.zip(lines(EMBED_REFUSED_JSONL), refused) {
+        assert shape.text(why) == line // a refusal is stored as it was
+    }
+    for (line, why) in seq.zip(lines(EMBED_REFUSALS_JSONL), refused) {
+        let body = read<Body>(line)
+        assert body.refused == why && body.error == why.code() && body.message == why.message() // {line}
+        assert js.obj([("error", shape.of(body.error)), ("message", shape.of(body.message)), ("refused", shape.of(body.refused))]).encode() == line
+    }
+    assert refused.len() == 23 // every refusal, each `Invalid` its own
+}
+
+priv fn lines(text: str) -> Vec<str> {
+    text.lines().filter({ l => !l.is_empty() })
+}
+
+priv fn read<T: shape.Serde>(line: str) -> T {
+    (shape.decode_bytes<T>(std.bytes.of_str(line)) catch { e => base.broken("$line: ${js.says(e)}") })
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Body {
+    priv error: fragment.proto.ErrorCode,
+    priv message: str,
+    priv refused: fragment.core.ledger.Refused,
+}
+
+/// A refusal's `refused` is a name, a string, as the tagged reading's tag
+/// was: an object (`{"no_price": null}`) is no refusal, for every one
+/// (FIN-453 M7, review).
+test "a refusal is named by a string alone" {
+    for line in EMBED_REFUSED_JSONL.lines().filter({ l => !l.is_empty() }) {
+        let kind = base.must(js.at(js.parse(line)?, "refused").as_str(), "it is there")
+        let object = once(line, "\"refused\":\"$kind\"", "\"refused\":{\"$kind\":null}")
+        assert object != line
+        let e = js.says(base.refusal((try shape.decode_bytes<fragment.core.ledger.Refused>(std.bytes.of_str(object)))))
+        assert e.contains("invalid type: map") // {object}: {e}
+    }
+}
+
+/// Goal (FIN-458, a reviewer's): what a ledger keeps as told is what it
+/// says, so a seat that ends or comes back is news though the standing
+/// holds (overdrawn): Buy credit goes, or comes back, and the page that
+/// read before the seat's push is told again.
+test "a seat that ends or comes back is news though its standing holds" {
+    let w = World.seat()
+    w.ok(seat("seat:1", fragment.proto.ledger.SeatState.Active, 1))
+    w.spend("b1", 52 * fragment.core.price.limits.USD)
+    let overdrawn = fragment.proto.ledger.Standing.ReadOnly { why: fragment.proto.ledger.Why.Overdrawn }
+    assert w.ledger.standing(fragment.core.ledger.sim.T0) == overdrawn
+    let with_buy = w.ledger.told_key(fragment.core.ledger.sim.T0, true, (0, .None))
+    w.ok(seat("seat:2", fragment.proto.ledger.SeatState.Canceled, 2))
+    assert w.ledger.standing(fragment.core.ledger.sim.T0) == overdrawn // its standing holds
+    let without = w.ledger.told_key(fragment.core.ledger.sim.T0, true, (0, .None))
+    assert fragment.core.ledger.said.news(.Some(with_buy.clone()), without) // the seat gone: Buy credit goes, and that is news
+    w.ok(seat("seat:3", fragment.proto.ledger.SeatState.Active, 3))
+    let back = w.ledger.told_key(fragment.core.ledger.sim.T0, true, (0, .None))
+    assert fragment.core.ledger.said.news(.Some(without), back) // the seat back: Buy credit is back, news too
+    assert !fragment.core.ledger.said.news(.Some(with_buy), back) // the same notices as before: nothing new
+}
+
+/// A request's minute (cell/src/meter.rs): now's; above the minutes closed
+/// and folded; and after a clock step back, the open one's, never one the
+/// fold marker has passed (where its count would be dropped).
+test "a request counts in now s minute or the open one after a step back" {
+    assert fragment.core.ledger.request_minute(100, -1, -1, .None) == 100 // now's minute
+    assert fragment.core.ledger.request_minute(100, 100, 99, .None) == 101 // above the minute closed
+    assert fragment.core.ledger.request_minute(100, 98, 100, .None) == 101 // above the minute folded
+    assert fragment.core.ledger.request_minute(100, 98, 99, .Some(100)) == 100 // the open minute, while it is now's
+    assert fragment.core.ledger.request_minute(101, 98, 99, .Some(100)) == 101 // a later minute's request opens it
+    // the clock steps back from the open minute 101 to 100, both floors below
+    assert fragment.core.ledger.request_minute(100, 98, 99, .Some(101)) == 101 // a step back keeps counting into the open minute
+}
+
+/// The queue's reader drops what a list does not name (`from_queue`), so
+/// each list is what its struct writes, no more and no less. (Blood's
+/// own: the Rust reads the struct's fields and passes the others over.)
+test "each list of a queued batchs fields is what its struct writes" {
+    let (batch, _) = queued_batches()[0].clone()
+    let wrote = shape.of(batch)
+    let rows = js.items(js.at(js.at(wrote, "meter"), "rows"))
+    assert names_of(wrote) == sorted.Set.of(seq.map(fragment.core.ledger.METER_BATCH_FIELDS, { n => n.clone() }))
+    assert names_of(js.at(wrote, "meter")) == sorted.Set.of(seq.map(fragment.core.ledger.METER_FIELDS, { n => n.clone() }))
+    assert names_of(rows[0]) == sorted.Set.of(seq.map(fragment.core.ledger.METER_ROW_FIELDS, { n => n.clone() }))
+}
+
+priv fn names_of(v: std.json.Value) -> sorted.Set<str> {
+    sorted.Set.of(js.members(v).map({ m => m.0.clone() }))
+}

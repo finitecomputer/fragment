@@ -1,0 +1,64 @@
+/// Work that goes on after an answer, and that the Worker and its objects
+/// begin alike: Rust's `trait Background` with a boxed future. Blood brings
+/// work back as an event (`worker.Event.Task`) that holds a value, never a
+/// closure, so the work is a case of an enum. Each object (and the Worker)
+/// has one type of task, its own `Job`, beside its events (`events.blood`);
+/// this one is that type's case `Shared`.
+namespace fragment.cell.later
+
+/// Who keeps the work alive until it ends, and so whose `Job` it is. An
+/// object that is no case here begins no work of `Work`'s.
+pub enum Background {
+    /// The Worker's request (`ctx.wait_until`).
+    Worker(worker.Context),
+    /// A fragment's object.
+    Fragment(worker.State),
+    /// A payer's ledger.
+    Ledger(worker.State),
+    /// The registry.
+    Registry(worker.State),
+}
+
+pub enum Work {
+    /// A paid call's charge (`models.Charge.later`).
+    Charge { charge: fragment.cell.models.Charge, usage: Option<fragment.core.price.usage.Usage>, log_id: Option<str> },
+    /// A gate's question, asked beside the call it gates (`ledger.may_beside`).
+    Asked { env: worker.Env, person: str, path: str, body: str },
+    /// A model's stream, read to its end (`models.complete`).
+    Read(fragment.cell.models.Reading),
+    /// An answer passed on as it comes, its values hidden (`pipe.answer`).
+    Passed(fragment.cell.pipe.Passing),
+    /// People's pages told their notices changed (`principal.tell_later`).
+    Told { env: worker.Env, people: Vec<str>, event: str },
+}
+
+/// Has `work` run past the answer.
+pub fn Background.later(after: Background, move work: Work) needs { worker.Host } {
+    match after {
+        .Worker(ctx) => ctx.wait_until(fragment.cell.Job.Shared(work)),
+        .Fragment(state) => state.wait_until(fragment.cell.fragment.Job.Shared(work)),
+        .Ledger(state) => state.wait_until(fragment.cell.ledger.Job.Shared(work)),
+        .Registry(state) => state.wait_until(fragment.cell.registry.object.Job.Shared(work)),
+    }
+}
+
+/// What the `Job.run` of the ledger and the registry does with its case
+/// `Shared`: they begin `Told` alone, and a module that names no other work
+/// holds none of the model calls'.
+pub fn Work.told(move work: Work) needs { worker.Host } {
+    match move work {
+        .Told { env, people, event } => fragment.cell.principal.tell(env, people, event),
+        _ => worker.broken("the ledger and the registry begin no work past an answer but telling people"),
+    }
+}
+
+/// What each other `Job.run` does with its case `Shared`.
+pub fn Work.run(move work: Work) needs { worker.Host } {
+    match move work {
+        .Charge { charge, usage, log_id } => charge.charge(usage, log_id),
+        .Asked { env, person, path, body } => fragment.cell.ledger.asked_beside(env, person, path, body),
+        .Read(reading) => reading.run(),
+        .Passed(passing) => passing.run(),
+        .Told { env, people, event } => fragment.cell.principal.tell(env, people, event),
+    }
+}

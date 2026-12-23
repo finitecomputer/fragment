@@ -1,0 +1,438 @@
+/// code.storage, the fragment file plane: ES256 JWTs signed with the
+/// fleet's org key, and the response shapes the cell reads (the documented
+/// HTTP API; the fake in `crates/fakes` serves the same shapes).
+namespace fragment.core.codestorage
+
+/// The fleet's code.storage org key (PKCS#8 PEM, P-256).
+pub struct OrgKey { priv v0: fragment.crypto.SigningKey }
+
+/// Accepts the PEM with real newlines or with literal `\n` (how a
+/// one-line variable carries it).
+pub fn OrgKey.from_pem(pem: str) -> OrgKey fails { base.Oops } {
+    let pem = pem.replace("\\n", "\n")
+    let key = fragment.crypto.SigningKey.from_pkcs8_pem(base.trimmed(pem)) catch { e => fail base.oops("the code.storage org key is not a PKCS#8 P-256 PEM: ${e.says}") }
+    OrgKey { v0: key }
+}
+
+/// A signed JWT. code.storage requires the `repo` claim on every call,
+/// org-level ones included (where it is the org).
+pub fn OrgKey.token(me: OrgKey, claims: Claims) -> str {
+    let header = base64.encode_url(b"{\"alg\":\"ES256\",\"typ\":\"JWT\"}")
+    let body = js.obj([
+        ("iss", shape.of(claims.iss)),
+        ("sub", shape.of(claims.sub)),
+        ("repo", shape.of(claims.repo)),
+        ("scopes", shape.of(claims.scopes.to_vec())),
+        ("iat", shape.of(claims.iat)),
+        ("exp", shape.of(claims.exp)),
+    ])
+    let payload = base64.encode_url(shape.bytes(body))
+    let signing_input = "$header.$payload"
+    let sig: fragment.crypto.Signature = me.v0.sign(base.bytes(signing_input))
+    "$signing_input.${base64.encode_url(sig.to_bytes())}"
+}
+
+pub struct Claims {
+    /// The org.
+    pub iss: str,
+    /// Who the token is for: `fragment-runtime`, or `editor:<hex>` for a storage token.
+    pub sub: str,
+    /// The repo's url-form id, or the org for org-level calls.
+    pub repo: str,
+    pub scopes: [str],
+    pub iat: i64,
+    pub exp: i64,
+}
+
+/// The cell's own code.storage tokens, per isolate (`cell/src/cs.rs`),
+/// keyed by (repo, scopes).
+///
+/// - Source: `KEYS`' `codestorage/token`, signed with the org key the node
+///   read from its environment when it started.
+/// - Invalidation: a token is served until `margin_s` before its expiry,
+///   and a new one is minted after that. Each insert drops the expired
+///   entries, and at `max` entries the one nearest its expiry as well, so
+///   the map never holds more than `max`.
+/// - Why not keyed by the signing key: the key never reaches the cell, and
+///   the node takes a new one only by restarting, which starts new
+///   isolates and so empty caches.
+/// - A stale read: a token is at most its lifetime less the margin old
+///   when served, and valid for the margin after. A token code.storage
+///   refuses anyway (the key revoked on its side) fails that call as
+///   `upstream_failed`, as a freshly minted one would.
+pub struct TokenCache {
+    priv entries: sorted.Map<(str, str), (str, i64)>,
+    priv max: u64,
+}
+
+pub fn TokenCache.new(max: u64) -> TokenCache {
+    assert max > 0 // a cache holds at least one token
+    TokenCache { entries: sorted.Map.new(), max }
+}
+
+priv fn TokenCache.key(repo: str, scopes: [str]) -> (str, str) {
+    (repo.clone(), std.text.join(scopes.to_vec(), ","))
+}
+
+/// A token for (repo, scopes) valid for at least `margin_s` more seconds.
+pub fn TokenCache.get(me: TokenCache, repo: str, scopes: [str], now_s: i64, margin_s: i64) -> Option<str> {
+    let (token, expires_s) = me.entries.get(TokenCache.key(repo, scopes))?
+    if expires_s - margin_s > now_s { .Some(token) } else { .None }
+}
+
+pub fn TokenCache.insert(mut me: TokenCache, repo: str, scopes: [str], move token: str, expires_s: i64, now_s: i64) {
+    me.entries.retain({ _, pair => let (_, exp) = pair; exp > now_s })
+    let key = TokenCache.key(repo, scopes)
+    if me.entries.len() >= me.max && !me.entries.contains(key) {
+        let nearest = 0u64
+        let held = me.entries.pairs()
+        assert !held.is_empty() // a full cache has an entry
+        for i in 1..held.len() {
+            if held[i].1.1 < held[nearest].1.1 { nearest = i }
+        }
+        me.entries.remove(held[nearest].0)
+    }
+    me.entries.insert(key, (token, expires_s))
+    assert me.entries.len() <= me.max // the cache is bounded
+}
+
+/// The API base when the fleet does not override it.
+pub fn default_api(org: str) -> str {
+    "https://api.$org.code.storage"
+}
+
+/// The host a computer's guest reaches code.storage at through its egress,
+/// when code.storage is at a loopback address: a local fleet's fake, on
+/// the machine the guest's container runs on, which the container's own
+/// loopback is not (cell/src/computer.rs, `egress_codestorage`).
+pub const GUEST_HOST: str = "codestorage.fragment.internal"
+
+/// The code.storage API a computer's guest is told to call, for the
+/// fleet's `api`: `http://GUEST_HOST`, through its egress, when `api` is at
+/// a loopback address; `None` when the guest reaches `api` itself, as on
+/// every deployment (docs/technical-debt-ledger.md, "An agent's sync and
+/// deploy reach code.storage directly").
+pub fn guest_api(api: str) -> Option<str> {
+    let url = (try std.url.parse(api)).ok()?
+    if url.host == "" { return .None }
+    if fragment.core.catalog.is_loopback(url.host) { .Some("http://$GUEST_HOST") } else { .None }
+}
+
+pub fn is_sha(s: str) -> bool {
+    s.len() == 40 && base.bytes(s).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// `GET /api/repos/{repo}/branch?name=` → the head sha.
+pub fn branch_head(v: std.json.Value) -> Option<str> {
+    let sha = js.at(js.at(v, "branch"), "head_sha").as_str()?
+    (if is_sha(sha) { .Some("$sha") } else { .None })
+}
+
+@derive(Eq)
+pub struct TreeEntry {
+    pub path: fragment.proto.RepoPath,
+    pub size: u64,
+    pub mode: str,
+    pub last_commit_sha: str,
+}
+
+/// One page of a tree listing: the blobs at repo paths, the paths that
+/// are not repo paths (refused, never an entry), and the next cursor.
+@derive(Default, Eq)
+pub struct TreePage {
+    pub entries: Vec<TreeEntry>,
+    /// A path the platform never writes (`valid_repo_path`): someone wrote
+    /// it to code.storage past the cell (a storage token's commit), and
+    /// nothing reads, indexes, or writes a file for it. Each reader says
+    /// so its own way.
+    pub refused: Vec<fragment.proto.NotRepoPath>,
+    pub next: Option<str>,
+}
+
+/// `GET /api/repos/{repo}/files/metadata` → one page of blobs and the next cursor.
+pub fn tree_page(v: std.json.Value) -> TreePage fails { base.Oops } {
+    let files = (js.array(js.at(v, "files")) ?? fail base.oops("a tree listing has no files array"))
+    let page = TreePage { entries: Vec.with_capacity(files.len()), ..TreePage.default() }
+    for f in files {
+        if (js.at(f, "type").as_str() is .Some(t) && t != "blob") {
+            continue
+        }
+        let short = base.oops("a tree entry is missing path, size, or last_commit_sha: ${f.encode()}")
+        let path = (js.at(f, "path").as_str() ?? fail short)
+        let size = (js.at(f, "size").as_u64() ?? fail short)
+        let last = (js.at(f, "last_commit_sha").as_str() ?? fail short)
+        match (try fragment.proto.RepoPath.parse(path)) {
+            .Ok(path) => page.entries.push(TreeEntry {
+                path,
+                size,
+                mode: (js.at(f, "mode").as_str() ?? "100644"),
+                last_commit_sha: last,
+            }),
+            .Err(refused) => page.refused.push(refused),
+        }
+    }
+    // A page that has more but names no cursor would end the listing
+    // early, and a missing file reads as a deleted one: fail instead.
+    page.next = if js.at(v, "has_more").as_bool() == .Some(true) {
+        let cursor = (js.at(v, "next_cursor").as_str() ?? "")
+        if cursor.is_empty() {
+            fail base.oops("a tree listing has more pages but names no cursor: ${js.at(v, "next_cursor").encode()}")
+        }
+        .Some(cursor)
+    } else {
+        .None
+    }
+    assert page.entries.len() + page.refused.len() <= files.len() // a page answers at most what it listed
+    page
+}
+
+/// Hex digits of the life's key's digest a repo's name carries: 48 bits,
+/// so two lives that ever have one name share a repo name once in 2^48.
+pub const REPO_LIFE_HEX: u64 = 12
+
+/// A new fragment's code.storage repo name: the one place it is derived.
+/// The cell names the repo with it once in a life and keeps the repo it
+/// made (`Created.repo`, the url-form id every later call uses); nothing
+/// rebuilds the name.
+///
+/// `<prefix><name>--<hex>`: the deployment's prefix (a branch's
+/// `<branch>--`), the fragment's name, and the first 12 hex digits of a
+/// digest of its life's own key (its npub, drawn new for each life). A
+/// repo is one life's alone: a name made again, by anyone, never finds a
+/// repo an earlier life made, so a delete or a wipe deletes that one
+/// (cell ended.rs) with no later life in it, and no name code.storage
+/// deleted is asked for again (it may never be free). A seed's try again
+/// within its life finds the repo by this name. `None`: not a fragment's
+/// name, or not a key's npub.
+pub fn repo_name(prefix: str, fragment_name: str, life: str) -> Option<str> {
+    assert prefix.is_empty() || prefix.ends_with("--") // a deployment's repo prefix is empty or ends in --: {prefix:?}
+    if !fragment.proto.valid_fragment_name(fragment_name) || !fragment.core.npub.is_identity(life) {
+        return .None
+    }
+    let digest = std.crypto.sha256(base.bytes("fragment repo life\0$life"))
+    let hex = std.enc.hex_str(digest)
+    let name = "$prefix$fragment_name--${hex[..REPO_LIFE_HEX]}"
+    assert name.starts_with(prefix) && name.ends_with(hex[..REPO_LIFE_HEX]) // the name is the prefix, the fragment's name, and the life's digits
+    .Some(name)
+}
+
+/// `POST /api/repos` → the new repo's id.
+pub fn created_repo_id(v: std.json.Value) -> Option<str> {
+    js.at(v, "repo_id").as_str().filter({ s => !s.is_empty() }).map({ move s: str => s.clone() })
+}
+
+/// `GET /api/repo-urls/{id}` → the url-form identity every repo call uses.
+pub fn repo_url(v: std.json.Value) -> Option<str> {
+    js.at(v, "url").as_str().filter({ s => !s.is_empty() }).map({ move s: str => s.clone() })
+}
+
+/// `GET /api/repos` → the url-form identity of the repo named `name`.
+pub fn listed_repo_url(v: std.json.Value, name: str) -> Option<str> {
+    let repo = seq.find(js.array(js.at(v, "repos"))?, { r => js.at(r, "repo_name").as_str() == .Some(name.clone()) })?
+    repo_url(repo)
+}
+
+/// `GET /api/repos` → the cursor of the next page, when there is one.
+pub fn next_repos_cursor(v: std.json.Value) -> Option<str> {
+    if js.at(v, "has_more").as_bool() != .Some(true) { return .None }
+    js.at(v, "next_cursor").as_str().filter({ c => !c.is_empty() })
+}
+
+/// One change in a commit pack. It owns its bytes, where the Rust's
+/// borrowed them: a list of views cannot be filled in a loop here.
+pub enum FileChange {
+    Upsert { path: str, bytes: Vec<u8> },
+    Delete { path: str },
+}
+
+/// Decoded bytes per `blob_chunk` line (the service's limit).
+pub const CHUNK_MAX: u64 = 4 * 1024 * 1024
+
+/// An NDJSON commit pack for `POST /api/repos/<repo>/commit-pack`:
+/// metadata first, then each upsert's content as base64 chunks, each
+/// stream ending with an `eof` chunk. A delete names an id but streams
+/// nothing, as code.storage's SDKs send it: the service refuses a chunk
+/// no upsert names ("unexpected content_id"). `expected` is the branch
+/// head the commit must land on (the service answers 409 when it moved).
+pub fn commit_pack(branch: str, expected: Option<str>, message: str, author: (str, str), changes: [FileChange]) -> str {
+    let files: Vec<std.json.Value> = Vec.with_capacity(changes.len())
+    let chunks = ""
+    for i in 0..changes.len() {
+        let id = "c$i"
+        match changes[i] {
+            .Upsert { path, bytes } => {
+                files.push(js.obj([
+                    ("path", shape.of(path)),
+                    ("operation", js.text("upsert")),
+                    ("content_id", shape.of(id)),
+                    ("mode", js.text("100644")),
+                ]))
+                if bytes.len() == 0 {
+                    chunk(mut chunks, id, bytes, true)
+                }
+                let from = 0u64
+                while from < bytes.len() {
+                    let to = std.num.min(from + CHUNK_MAX, bytes.len())
+                    chunk(mut chunks, id, bytes[from..to], to == bytes.len())
+                    from = to
+                }
+            }
+            .Delete { path } => files.push(js.obj([("path", shape.of(path)), ("operation", js.text("delete")), ("content_id", shape.of(id))])),
+        }
+    }
+    let meta = js.obj([
+        ("target_branch", shape.of(branch)),
+        ("commit_message", shape.of(message)),
+        ("author", js.obj([("name", shape.of(author.0)), ("email", shape.of(author.1))])),
+        ("files", js.list(files)),
+    ])
+    if expected is .Some(sha) {
+        js.put(mut meta, "expected_target_sha", js.text(sha))
+    }
+    "${js.obj([("metadata", meta)]).encode()}\n$chunks"
+}
+
+/// One `blob_chunk` line of a commit pack.
+priv fn chunk(mut chunks: str, id: str, data: [u8], eof: bool) {
+    chunks.push(js.obj([("blob_chunk", js.obj([("content_id", shape.of(id)), ("data", shape.of(base64.encode(data))), ("eof", shape.of(eof))]))]).encode())
+    chunks.push("\n")
+}
+
+/// The new head from a commit pack's answer.
+pub fn committed(v: std.json.Value) -> Option<str> {
+    let result = js.at(v, "result")
+    if js.at(result, "success").as_bool() != .Some(true) { return .None }
+    js.at(result, "new_sha").as_str().filter({ s => is_sha(s) })
+}
+
+/// The one NDJSON line of `POST /api/repos/<repo>/restore-commit`: a
+/// commit on `branch` (whose tip must be `expected`) with the tree of
+/// `base`, an ancestor of that tip.
+pub fn restore_commit(branch: str, base: str, expected: str, message: str, author: (str, str)) -> str {
+    let meta = js.obj([
+        ("target_branch", shape.of(branch)),
+        ("base_ref", shape.of(base)),
+        ("expected_target_sha", shape.of(expected)),
+        ("commit_message", shape.of(message)),
+        ("author", js.obj([("name", shape.of(author.0)), ("email", shape.of(author.1))])),
+    ])
+    "${js.obj([("metadata", meta)]).encode()}\n"
+}
+
+/// The query of `GET /api/repos/<repo>/merge/preview` for a deploy: main
+/// merged into live.
+pub const DEPLOY_PREVIEW_QUERY: str = "source_branch=main&target_branch=live"
+
+/// How a deploy makes `live` serve `main`'s tip, from a preview of
+/// merging main into live. code.storage's merge is git's three-way merge,
+/// so once a rollback's restore commit is on `live`, merging main into it
+/// keeps what the rollback reverted (and conflicts where main changed a
+/// file it reverted), and when main is unchanged since, does nothing. So a
+/// deploy merges only a `live` that holds nothing main lacks, or whose
+/// files are their merge base's; restore commits, which take a tree whole,
+/// do the rest. Each step is guarded by the `live` it read.
+@derive(Eq)
+pub enum Promotion {
+    /// `live` is at main's tip.
+    Current { live: str },
+    /// `live` is an ancestor of main: the merge fast-forwards it.
+    FastForward { live: str },
+    /// main's tip is an ancestor of `live` (a rollback, and main unchanged
+    /// since the deploy before it): a restore commit of main's tip.
+    Restore { live: str, main: str },
+    /// They diverged (a rollback, then main moved): a restore commit of
+    /// their merge base, then the merge, which takes main's side of every
+    /// path since live's files are the base's. A deploy after such a deploy
+    /// is one too, its restore a no-op (412).
+    RestoreThenMerge { live: str, base: str },
+}
+
+/// `GET /api/repos/<repo>/merge/preview?source_branch=main&target_branch=live`
+/// → the deploy's steps; `None` for an answer that is not one.
+pub fn promotion(v: std.json.Value) -> Option<Promotion> {
+    let (live, main) = (sha_at(v, "target_tip_sha")?, sha_at(v, "source_tip_sha")?)
+    let result = js.at(v, "result").as_str()?
+    if live == main { return .Some(Promotion.Current { live }) }
+    match result {
+        "fast_forward" => .Some(Promotion.FastForward { live }),
+        "no_op" => .Some(Promotion.Restore { live, main }),
+        "merge_commit" => .Some(Promotion.RestoreThenMerge { live, base: sha_at(v, "merge_base_sha")? }),
+        _ => .None,
+    }
+}
+
+priv fn sha_at(v: std.json.Value, k: str) -> Option<str> {
+    js.at(v, k).as_str().filter({ s => is_sha(s) })
+}
+
+/// The message of a deploy's first step after a rollback (`RestoreThenMerge`),
+/// as `drafts` lists it beside the deploy's own: `base` is a sha.
+pub fn back_to_base_message(deploy: str, base: str) -> str {
+    "$deploy (first, live back to ${base[..std.num.min(12u64, base.len())]}: the last of main it holds)"
+}
+
+/// A merge's 409 that is a conflict, not a target that moved (the service
+/// answers 409 for both, told apart by `conflict_type`): a retry cannot
+/// pass.
+pub fn merge_conflicted(body: [u8]) -> bool {
+    ((try js.parse_bytes(body)) is .Ok(v) && (js.at(v, "conflict_type") == js.text("merge_conflict") || js.at(v, "code") == js.text("merge_conflict")))
+}
+
+/// What `DELETE /api/repos/{repo}` answered (the service deletes softly,
+/// then cleans up its storage after).
+@derive(Copy, Eq)
+pub enum RepoDeleted {
+    /// Deleted by this call.
+    Now,
+    /// Gone before it: deleted already (409 `repository_deleted`), or
+    /// never there (404, 410). A replay of a delete lands here.
+    Already,
+    /// The repo may still be there, and a retry may pass: a timeout, a
+    /// rate limit, a 5xx, or a 409 that is not a delete's (one thawing).
+    Transient,
+    /// The service refused the call (another 4xx): the same call cannot
+    /// pass until something else changes (its key, its scopes).
+    Refused,
+}
+
+pub fn repo_deleted(status: u16, body: [u8]) -> RepoDeleted {
+    match status {
+        n if n >= 200 && n <= 299 => RepoDeleted.Now,
+        404 | 410 => RepoDeleted.Already,
+        409 => {
+            if ((try js.parse_bytes(body)) is .Ok(v) && js.at(v, "code") == js.text("repository_deleted")) { RepoDeleted.Already } else { RepoDeleted.Transient }
+        }
+        n if (n == 408 || n == 409 || n == 425 || n == 429 || n >= 500 && n <= 599) => RepoDeleted.Transient,
+        n if n >= 400 && n <= 499 => RepoDeleted.Refused,
+        _ => RepoDeleted.Transient,
+    }
+}
+
+/// A commit pack's 412 that says it would change nothing: the branch's
+/// tip holds its files already (a retry of a pack that landed, or a
+/// write of what is there). The service makes no empty commit.
+pub fn nothing_to_commit(body: [u8]) -> bool {
+    let v = js.parse_bytes(body) ?? return false
+    let result = js.at(v, "result")
+    js.at(result, "status") == js.text("precondition_failed") && js.at(result, "message") == js.text("no changes to commit")
+}
+
+/// Whether a file can be at `path` in code.storage, which keeps each repo
+/// in git: a repo path (`valid_repo_path`) none of whose parts is one git
+/// refuses. That is `.git`, in any case, or a name Windows reads as it
+/// (`git~1`, its short name), either followed by nothing but dots and
+/// spaces up to its end or a `:`. This is git's own `verify_path` as git
+/// runs on Linux (core.protectNTFS on, core.protectHFS off), held to the
+/// `git` here by a test. code.storage was seen refusing a `.git` file
+/// (FIN-863); a writer keeps such a file under another path.
+pub fn git_takes(path: str) -> bool {
+    fragment.proto.valid_repo_path(path)
+        && path.split("/").all({ part =>
+            let lower = std.text.ascii_lower_str(part)
+            match base.either((try lower.strip_prefix(".git")).ok(), (try lower.strip_prefix("git~1")).ok()) {
+                .Some(rest) => !base.bytes(rest.split(":")[0]).all({ b => b == '.' || b == ' ' }),
+                .None => true,
+            }
+        })
+}
+

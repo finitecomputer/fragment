@@ -1,0 +1,236 @@
+/// The platform host (docs/cloudflare-v1.md, decision 15: "The platform
+/// has one runtime of its own, as it has one model route. Images bring the
+/// others."). An agent whose host is the platform (`fragment_core::host`)
+/// runs in its **runtime object**: a `FiniteAgent` Durable Object of its
+/// own for each agent life, named by its identity, called only by its
+/// agent fragment (runs_on.rs), as a search index is called only by its
+/// fragment. Its code is a Wasm module of its own in the cell's Worker
+/// (`--features finite_agent`; lib.rs, "One Worker, several Wasm
+/// modules"), so an isolate that hosts no agent never loads it. Here are
+/// its calls, the egress its requests go through, and the operators' route
+/// that puts an agent on it.
+///
+/// - **A record for its agent** (`Wake`, from its agent fragment, which a
+///   wake subscription's record reaches: deliveries.rs) is written as a
+///   turn keyed by its cause, so a record delivered twice is one turn. It
+///   is answered at once and run from the object's own alarm, never inside
+///   another object's request.
+/// - **Its requests** go through the cell's egress in-process
+///   (`PlatformEgress`, entry.mjs's `FiniteAgent`), as a computer's
+///   guest's do: signed by its agent fragment, which signs for the
+///   platform only while that is its host. Its model calls go through the
+///   agent's model route, metered there.
+/// - **What it keeps** is derived: its turns and a memory index over what
+///   its agent has read. Its agent's leaving (unassigned, deleted, or its
+///   person wiped) deletes all of it (`Forget`).
+/// - **Who puts an agent on it**: an operator, of their own agent, while
+///   the deployment's switch is on (`FRAGMENT_PLATFORM_AGENTS`), by
+///   `PUT /api/platform/agents/{fragment}`; `DELETE` takes it off, and
+///   `GET` says whether it is there (the shell lists their agents so).
+namespace fragment.cell.finite_agent
+
+/// The channel a platform-hosted agent follows in a place, and answers in.
+pub const CHAT: str = "chat"
+
+/// Record `seq` of `channel` in `fragment`, said at `at` (ms; none known,
+/// 0), for agent `identity` (the object's own), whose agent fragment is
+/// `agent`, whose owner is `owner` and whose name (its face's title, else
+/// none) is `name`: a turn to run, unless it is one already. A wake past the
+/// turns that may wait is `rate_limited`, for its outbox to try again.
+@derive(std.Json, shape.Serde)
+pub struct Wake {
+    pub agent: str,
+    pub identity: str,
+    pub owner: str,
+    pub name: str,
+    pub fragment: str,
+    pub channel: str,
+    pub seq: i64,
+    pub at: i64,
+}
+
+pub const Wake.PATH: str = "/finite/wake"
+impl fragment.cell.routed.Call<Heard> for Wake {
+    fn path(_c: Self) -> str { Wake.PATH }
+}
+
+/// A wake's answer: the bytes the object keeps (its SQLite), which its agent
+/// fragment counts with its own storage (meter.rs `sample_storage`).
+@derive(std.Json, shape.Serde)
+pub struct Heard {
+    pub bytes: u64,
+}
+
+/// Its agent left the platform, or ended: all it kept goes.
+@derive(std.Json, shape.Serde)
+pub struct Forget {}
+
+pub const Forget.PATH: str = "/finite/forget"
+impl fragment.cell.routed.Call<bool> for Forget {
+    fn path(_c: Self) -> str { Forget.PATH }
+}
+
+/// A runtime object's calls are its `/finite/…` routes.
+priv fn finite_call(path: str) {
+    assert fragment.cell.routed.routed_under(path, "/finite/") // a runtime object's calls are its own routes
+}
+
+/// Asks the runtime object of agent `identity` `call`.
+pub fn call<A: shape.Serde, C: fragment.cell.routed.Call<A> + shape.Serde>(env: worker.Env, identity: str, call: C) -> A needs { worker.Host } fails { fragment.cell.error.CellError } {
+    finite_call(fragment.cell.routed.Call.path(call))
+    fragment.cell.routed.call(env, "FINITE_AGENT", identity, call)?
+}
+
+/// `call`, its answer unread.
+pub fn tell<A, C: fragment.cell.routed.Call<A> + shape.Serde>(env: worker.Env, identity: str, call: C) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    finite_call(fragment.cell.routed.Call.path(call))
+    let _answered = fragment.cell.routed.call_bytes(env, "FINITE_AGENT", identity, call)?
+}
+
+/// A runtime object's request as its agent (entry.mjs's `FiniteAgent`):
+/// `api`, the platform's API or a fragment's routes, and `model`, the model
+/// route, each as a computer's guest's is (computer/egress.rs `as_agent`),
+/// from the platform; `vendor`, an operator key's host, its key placed by
+/// the platform (`egress_vendor`); and `tools`, what its owner's skills
+/// declare (`declared_tools`). A class with a static method, as
+/// `ComputerEgress` is.
+// exported by the cell's build alone (lib.rs, "One Worker, several Wasm modules")
+pub struct PlatformEgress {}
+
+pub fn PlatformEgress.handle(request: worker.JsValue, env: worker.Env, ctx: worker.JsValue, move route: str) -> worker.JsValue needs { worker.Host } {
+    let resp = match (try egressed(worker.Request.at(request), env, worker.Context.at(ctx), route)) {
+        .Ok(r) => r,
+        // a refusal keeps its words for the runtime that asked, as a
+        // computer's guest's does
+        .Err(e) => e.unmarked_response() catch { _ => base.sure((try worker.Response.error("egress failed", 500)), "a plain response") },
+    }
+    base.sure((try resp.js()), "a response of the platform's own")
+}
+
+priv fn egressed(req: worker.Request, env: worker.Env, ctx: worker.Context, route: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match route {
+        "api" => fragment.cell.computer.egress.as_agent(req, env, ctx, fragment.core.host.PLATFORM, false)?,
+        "model" => fragment.cell.computer.egress.egress_model(req, env, ctx, fragment.core.host.PLATFORM)?,
+        "vendor" => fragment.cell.computer.egress.egress_vendor(req, env, ctx)?,
+        "tools" => declared_tools(req, env)?,
+        "messages" => personal_messages(req, env)?,
+        r => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no egress route $r"),
+    }
+}
+
+/// The agent fragment a runtime object's request names (`x-fragment-agent`).
+pub fn calling_agent(req: worker.Request) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let named = req.headers().get(fragment.cell.computer.AGENT_HEADER) catch { e => fail e.cell() }
+    named.filter({ a => fragment.proto.valid_fragment_name(a) }) ?? fail fragment.cell.error.CellError.invalid("name the agent that calls (x-fragment-agent)")
+}
+
+/// Whose `agent` is, in its fragment's word while the platform is its
+/// host: its identity, and its owner (as their ledger and list are named).
+pub fn whose(env: worker.Env, agent: str) -> (str, str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = fragment.cell.fragment.ask(env, agent, "computer/identity", js.obj([("host", shape.of(fragment.core.host.PLATFORM))]))?
+    let .Some(identity) = js.at(who, "identity").as_str() else { fail fragment.cell.error.CellError.host("$agent named no identity and owner") }
+    let .Some(owner) = js.at(who, "owner").as_str() else { fail fragment.cell.error.CellError.host("$agent named no identity and owner") }
+    (identity, fragment.core.npub.display(owner))
+}
+
+/// Runtime-only egress, never an agent's delegated HTTP search. The host
+/// supplies the chat and the cause. The agent fragment names the owner and
+/// the chat verifies that person's own post and its current readers.
+pub fn personal_messages(req: worker.Request, env: worker.Env) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let agent = calling_agent(req)?
+    let (identity, owner) = whose(env, agent)?
+    let body = req.json<std.json.Value>() catch { e => fail e.cell() }
+    let chat = js.at(body, "chat").as_str().filter({ s => fragment.proto.valid_fragment_name(s) }) ?? fail fragment.cell.error.CellError.invalid("missing chat")
+    let q = js.at(body, "q").as_str() ?? fail fragment.cell.error.CellError.invalid("missing query")
+    if js.at(body, "identity").as_str() != .Some(identity.clone()) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "the agent changed")
+    }
+    let cause = js.obj([
+        ("identity", shape.of(identity)),
+        ("owner", shape.of(owner)),
+        ("seq", js.at(body, "seq")),
+        ("at", js.at(body, "at")),
+    ])
+    let post = fragment.cell.fragment.ask(env, chat, "computer/private-chat", cause)?
+    let seq = js.at(body, "seq").as_i64() ?? fail fragment.cell.error.CellError.invalid("missing sequence")
+    let search = fragment.cell.principal.calls.PrivateMessages { q, chat, seq,
+        context: js.at(body, "context").as_bool() == .Some(true), subject: js.at(post, "subject").as_str() }
+    let quotes = fragment.cell.principal.ask<Vec<std.json.Value>, fragment.cell.principal.calls.PrivateMessages>(env, owner, search)?
+    fragment.cell.json_response.json_answer(quotes.map({ q => js.sorted(q) }))?
+}
+
+/// `tools`: what its agent's owner's skills declare
+/// (fragment_core::tools::declared), as its host reads it for it, as
+/// Hermes' boot installs a computer's skills: their skills fragment, picked
+/// from their own list as Hermes picks it, and the release's index of the
+/// blessed skills' (none without one). Whoever asks the agent, it has the
+/// same tools, as a computer's agent has its skills; what a call spends is
+/// its owner's lend's to say (`egress_vendor`).
+pub fn declared_tools(req: worker.Request, env: worker.Env) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let agent = calling_agent(req)?
+    let (_, owner) = whose(env, agent)?
+    let theirs: fragment.proto.FragmentList = fragment.cell.principal.ask<fragment.proto.FragmentList, fragment.cell.principal.calls.List>(env, owner, fragment.cell.principal.calls.List.default())?
+    if fragment.core.tools.declared.pick(theirs.fragments).is_none() {
+        return fragment.cell.json_response.json_answer(fragment.core.tools.declared.Index.default())?
+    }
+    let bytes = fragment.cell.assets.read(env, fragment.templates.TOOLS_INDEX)?
+    let headers = worker.Headers.new()
+    headers.set("content-type", "application/json") catch { e => fail e.cell() }
+    (worker.Response.from_bytes(bytes) catch { e => fail e.cell() }).with_headers(headers)
+}
+
+/// `GET|PUT|DELETE /api/platform/agents/{fragment}` (the router resolved
+/// the signer `who`): whether its agent runs on the platform, and its
+/// identity when it does; its agent put there, or taken off, by its owner,
+/// who is one of the deployment's operators, while the deployment runs
+/// agents there. A deployment that does not is 404, as if the route were
+/// none.
+pub fn route(env: worker.Env, who: fragment.cell.routed.Signed, method: worker.Method, rest: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cfg = fragment.cell.config.Config.from_env(env)
+    if rest.len() != 2 || rest[0] != "agents" || !cfg.platform_agents {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no such route")
+    }
+    let frag = rest[1]
+    // an operator however they ask (decision 59): signed, or through the
+    // shell's session, which names no key
+    let view = fragment.cell.ask_registry<fragment.proto.IdentityView, fragment.cell.registry.calls.View>(env, fragment.cell.registry.calls.View { identity: .None, by: fragment.cell.registry.calls.By.Identity(who.identity.id.clone()) })?
+    if !fragment.cell.orgs.is_operator(cfg, view)? {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the deployment's operators run an agent on the platform")
+    }
+    if !fragment.proto.valid_fragment_name(frag) {
+        fail fragment.cell.error.CellError.invalid("name an agent fragment (<label>--<suffix>)")
+    }
+    // its owner's alone, as their computer's routes are (runs_on.rs `assign`)
+    let asked = js.obj([("host", shape.of(fragment.core.host.PLATFORM)), ("owner", shape.of(who.identity.id))])
+    match method {
+        .Put => {
+            let took = fragment.cell.fragment.ask(env, frag, "computer/assign", asked)?
+            let identity = js.at(took, "identity").as_str() ?? fail fragment.cell.error.CellError.host("the agent fragment named no identity")
+            // it comes in where its person is (decision 64), as an agent
+            // their computer takes does
+            fragment.cell.members.agent_made(env, who.identity.id, identity)
+            fragment.cell.json_response.json_response(js.obj([
+                ("agent", shape.of(frag)),
+                ("host", shape.of(fragment.core.host.PLATFORM)),
+                ("identity", shape.of(fragment.core.npub.display(identity))),
+            ]))?
+        }
+        .Delete => {
+            let _ = fragment.cell.fragment.ask(env, frag, "computer/unassign", asked)?
+            fragment.cell.json_response.json_response(js.obj([("agent", shape.of(frag)), ("host", std.json.Value.Null)]))?
+        }
+        .Get => {
+            let hosted = fragment.cell.fragment.ask(env, frag, "computer/hosted", asked)?
+            let answer = match js.at(hosted, "identity").as_str() {
+                .Some(identity) => js.obj([
+                    ("agent", shape.of(frag)),
+                    ("host", shape.of(fragment.core.host.PLATFORM)),
+                    ("identity", shape.of(fragment.core.npub.display(identity))),
+                ]),
+                .None => js.obj([("agent", shape.of(frag)), ("host", std.json.Value.Null)]),
+            }
+            fragment.cell.json_response.json_response(answer)?
+        }
+        _ => fail fragment.cell.error.CellError.invalid("GET says whether an agent runs on the platform; PUT puts it there; DELETE takes it off"),
+    }
+}

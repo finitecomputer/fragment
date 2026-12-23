@@ -1,0 +1,230 @@
+/// The little of DER that P-256 keys and signatures are written in: PKCS#8
+/// (RFC 5958) around SEC1's ECPrivateKey (RFC 5915), SubjectPublicKeyInfo,
+/// and ECDSA's pair of integers. Strict, as the Rust crates `der`, `pkcs8`,
+/// `sec1`, `spki` and `ecdsa` are: the shortest lengths, nothing after the
+/// end. UNAUDITED: see package.blood.
+namespace fragment.crypto
+
+/// One element: its tag, and where its contents start and end.
+@derive(Copy)
+priv struct DerItem { tag: u8, start: u64, end: u64 }
+
+priv const DER_INTEGER: u8 = 0x02
+priv const DER_BITS: u8 = 0x03
+priv const DER_OCTETS: u8 = 0x04
+priv const DER_OID: u8 = 0x06
+priv const DER_SEQUENCE: u8 = 0x30
+
+/// id-ecPublicKey (1.2.840.10045.2.1), its contents.
+priv const OID_EC: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+/// prime256v1 (1.2.840.10045.3.1.7), its contents.
+priv const OID_P256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+
+/// Why a key's DER is refused. The Rust crates have more words for the first
+/// (its place, and what was found there).
+priv enum DerError {
+    /// An element that is not what must stand there.
+    Value { what: str },
+    /// Something after the end.
+    Trailing,
+    /// Another algorithm or curve than this one.
+    Oid { expected: str },
+    /// No curve.
+    NoParameters,
+}
+
+priv fn der_bad(what: str) -> DerError { DerError.Value { what: what.clone() } }
+
+/// The refusal in the words of `pkcs8` (a secret key) or `spki` (a public
+/// one), which puts its own inside the other's.
+priv fn der_refusal(e: DerError, secret: bool) -> BadKey {
+    let asn1 = if secret { "PKCS#8 ASN.1 error" } else { "ASN.1 error" }
+    let key = if secret { "public key error: " } else { "" }
+    BadKey { says: match e {
+        .Value { what } => "$asn1: malformed ASN.1 DER value for $what",
+        .Trailing => "$asn1: trailing data at end of DER message",
+        .Oid { expected } => "${key}unknown/unsupported algorithm OID: $expected",
+        .NoParameters => "${key}AlgorithmIdentifier parameters missing",
+    } }
+}
+
+/// The element at `at`, which must end by `end`.
+priv fn der_item(der: [u8], at: u64, end: u64) -> Option<DerItem> {
+    if end > der.len() || at >= end || end - at < 2 { return .None }
+    let tag = der[at]
+    if tag & 0x1f == 0x1f { return .None }
+    let first = der[at + 1]
+    let start = at + 2
+    let len: u64 = first.to_u64()
+    if first >= 0x80 {
+        let n = (first & 0x7f).to_u64()
+        if n == 0 || n > 4 || end - start < n { return .None }
+        len = 0
+        for i in 0..n { len = len << 8 | der[start + i].to_u64() }
+        let least: u64 = if n == 1 { 0x80 } else { 1u64 << 8 * (n - 1) }
+        if len < least { return .None }
+        start += n
+    }
+    if end - start < len { return .None }
+    .Some(DerItem { tag, start, end: start + len })
+}
+
+/// The element at `at`, when it has this tag.
+priv fn der_expect(der: [u8], at: u64, end: u64, tag: u8, what: str) -> DerItem fails { DerError } {
+    let item = der_item(der, at, end) ?? fail der_bad(what)
+    if item.tag != tag { fail der_bad(what) }
+    item
+}
+
+/// The bytes of a BIT STRING that leaves no bit unused.
+priv fn der_bits(der: [u8], item: DerItem) -> DerItem fails { DerError } {
+    if item.end <= item.start || der[item.start] != 0 { fail der_bad("BIT STRING") }
+    DerItem { tag: item.tag, start: item.start + 1, end: item.end }
+}
+
+/// The context-specific field `number`, if it is the next one, and where
+/// reading goes on. Those with a lower number are passed over unread, as
+/// `der` does.
+priv fn der_field(der: [u8], from: u64, end: u64, number: u8) -> (Option<DerItem>, u64) fails { DerError } {
+    let at = from
+    while at < end {
+        let tag = der[at]
+        if tag & 0xc0 != 0x80 || tag & 0x1f > number { return (.None, at) }
+        let item = der_item(der, at, end) ?? fail der_bad("a context-specific field")
+        at = item.end
+        if tag & 0x1f == number { return (.Some(item), at) }
+    }
+    (.None, at)
+}
+
+/// Reads `AlgorithmIdentifier { id-ecPublicKey, prime256v1 }`; answers where
+/// it ends.
+priv fn der_p256_algorithm(der: [u8], at: u64, end: u64) -> u64 fails { DerError } {
+    let whole = der_expect(der, at, end, DER_SEQUENCE, "SEQUENCE")?
+    let oid = der_expect(der, whole.start, whole.end, DER_OID, "OBJECT IDENTIFIER")?
+    if oid.end == whole.end {
+        if der[oid.start..oid.end] != OID_EC { fail DerError.Oid { expected: "1.2.840.10045.2.1" } }
+        fail DerError.NoParameters
+    }
+    let curve = der_item(der, oid.end, whole.end) ?? fail der_bad("OBJECT IDENTIFIER")
+    if curve.end != whole.end { fail der_bad("SEQUENCE") }
+    if der[oid.start..oid.end] != OID_EC { fail DerError.Oid { expected: "1.2.840.10045.2.1" } }
+    if curve.tag != DER_OID { fail der_bad("OBJECT IDENTIFIER") }
+    if der[curve.start..curve.end] != OID_P256 { fail DerError.Oid { expected: "1.2.840.10045.3.1.7" } }
+    whole.end
+}
+
+/// The secret scalar's bytes and, if it is there, the public point's, out of
+/// a PKCS#8 document. Neither is judged here.
+priv fn der_private_key(der: [u8]) -> (DerItem, Option<DerItem>) fails { DerError } {
+    let whole = der_expect(der, 0, der.len(), DER_SEQUENCE, "SEQUENCE")?
+    if whole.end != der.len() { fail DerError.Trailing }
+    let version = der_expect(der, whole.start, whole.end, DER_INTEGER, "INTEGER")?
+    if version.end - version.start != 1 || der[version.start] > 1 { fail der_bad("INTEGER") }
+    let after = der_p256_algorithm(der, version.end, whole.end)?
+    let octets = der_expect(der, after, whole.end, DER_OCTETS, "OCTET STRING")?
+    let (outer, at) = der_field(der, octets.end, whole.end, 1)?
+    if outer is .Some(field) {
+        if field.tag != 0x81 { fail der_bad("BIT STRING") }
+        der_bits(der, field)?
+    }
+    if (der[version.start] == 1) != outer.is_some() { fail der_bad("CONTEXT-SPECIFIC [1] (constructed)") }
+    while at < whole.end {
+        let extra = der_item(der, at, whole.end) ?? fail der_bad("a context-specific field")
+        if extra.tag & 0xe0 != 0xa0 { fail der_bad("a context-specific field") }
+        let inner = der_item(der, extra.start, extra.end) ?? fail der_bad("a context-specific field")
+        if inner.end != extra.end { fail der_bad("a context-specific field") }
+        at = extra.end
+    }
+    der_sec1_key(der, octets.start, octets.end)?
+}
+
+/// RFC 5915's ECPrivateKey, all of `der[at..end]`.
+priv fn der_sec1_key(der: [u8], at: u64, end: u64) -> (DerItem, Option<DerItem>) fails { DerError } {
+    let whole = der_expect(der, at, end, DER_SEQUENCE, "SEQUENCE")?
+    if whole.end != end { fail DerError.Trailing }
+    let version = der_expect(der, whole.start, whole.end, DER_INTEGER, "INTEGER")?
+    if version.end - version.start != 1 || der[version.start] != 1 { fail der_bad("INTEGER") }
+    let secret = der_expect(der, version.end, whole.end, DER_OCTETS, "OCTET STRING")?
+    let (curve, next) = der_field(der, secret.end, whole.end, 0)?
+    if curve is .Some(field) {
+        if field.tag != 0xa0 { fail der_bad("OBJECT IDENTIFIER") }
+        let oid = der_expect(der, field.start, field.end, DER_OID, "OBJECT IDENTIFIER")?
+        if oid.end != field.end || oid.end == oid.start || der[oid.end - 1] >= 0x80 { fail der_bad("OBJECT IDENTIFIER") }
+    }
+    let (point, next) = der_field(der, next, whole.end, 1)?
+    let public: Option<DerItem> = .None
+    if point is .Some(field) {
+        if field.tag != 0xa1 { fail der_bad("BIT STRING") }
+        let bits = der_expect(der, field.start, field.end, DER_BITS, "BIT STRING")?
+        if bits.end != field.end { fail der_bad("BIT STRING") }
+        public = .Some(der_bits(der, bits)?)
+    }
+    if next != whole.end { fail DerError.Trailing }
+    (secret, public)
+}
+
+/// The point's bytes out of a SubjectPublicKeyInfo.
+priv fn der_public_key(der: [u8]) -> DerItem fails { DerError } {
+    let whole = der_expect(der, 0, der.len(), DER_SEQUENCE, "SEQUENCE")?
+    if whole.end != der.len() { fail DerError.Trailing }
+    let after = der_p256_algorithm(der, whole.start, whole.end)?
+    let bits = der_expect(der, after, whole.end, DER_BITS, "BIT STRING")?
+    if bits.end != whole.end { fail der_bad("SEQUENCE") }
+    der_bits(der, bits)?
+}
+
+/// PKCS#8 of a secret key and its point, as `to_pkcs8_pem` writes it.
+priv fn der_write_private(secret: [u8; 32], point: [u8; 65]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(138)
+    out.push_bytes([0x30u8, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07])
+    out.push_bytes(OID_EC)
+    out.push_bytes([0x06u8, 0x08])
+    out.push_bytes(OID_P256)
+    out.push_bytes([0x04u8, 0x6d, 0x30, 0x6b, 0x02, 0x01, 0x01, 0x04, 0x20])
+    out.push_bytes(secret)
+    out.push_bytes([0xa1u8, 0x44, 0x03, 0x42, 0x00])
+    out.push_bytes(point)
+    out
+}
+
+/// SubjectPublicKeyInfo of a point.
+priv fn der_write_public(point: [u8; 65]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(91)
+    out.push_bytes([0x30u8, 0x59, 0x30, 0x13, 0x06, 0x07])
+    out.push_bytes(OID_EC)
+    out.push_bytes([0x06u8, 0x08])
+    out.push_bytes(OID_P256)
+    out.push_bytes([0x03u8, 0x42, 0x00])
+    out.push_bytes(point)
+    out
+}
+
+/// A positive INTEGER of at most 32 bytes, as `ecdsa` reads r and s: no
+/// needless zero in front, not negative.
+priv fn der_scalar(der: [u8], at: u64, end: u64, mut out: [u8; 32]) -> Option<u64> {
+    let item = der_item(der, at, end)?
+    if item.tag != DER_INTEGER || item.end == item.start { return .None }
+    let from = item.start
+    if der[from] >= 0x80 { return .None }
+    if der[from] == 0 && item.end - from > 1 {
+        if der[from + 1] < 0x80 { return .None }
+        from += 1
+    }
+    let n = item.end - from
+    if n > 32 { return .None }
+    for i in 0..n { out[32 - n + i] = der[from + i] }
+    .Some(item.end)
+}
+
+/// The same, written.
+priv fn der_push_scalar(mut out: Vec<u8>, be: [u8]) {
+    let from: u64 = 0
+    while from + 1 < be.len() && be[from] == 0 { from += 1 }
+    let n = be.len() - from
+    let pad: u64 = if be[from] >= 0x80 { 1 } else { 0 }
+    out.push(DER_INTEGER)
+    out.push((n + pad).to_u8())
+    if pad == 1 { out.push(0) }
+    out.push_bytes(be[from..])
+}

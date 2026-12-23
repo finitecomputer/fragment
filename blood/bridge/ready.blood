@@ -1,0 +1,143 @@
+/// Which of its computer's agents the bridge runs, when the image says so
+/// (`BRIDGE_AGENTS_FILE`, docs/bridge.md). A computer's agents may change
+/// while it runs (docs/computers.md). An image whose runtime must prepare
+/// an agent before its first turn (ours writes a Hermes profile) lists the
+/// agents it has made ready in a file, and the bridge runs only those of
+/// `GET /api/computer`'s, in the platform's order. Without the setting it
+/// runs every agent the platform lists (the stub).
+///
+/// The file is `{"agents": ["juniper--k3x9", …], "runtimes": {"rowan--k3x9":
+/// "claude"}}`, the host's, written whole and renamed into place, so a read
+/// never sees half of one. Each agent named is the bridge's to run, made
+/// ready for the runtime `runtimes` names (none: for none yet). A file with
+/// no `runtimes` at all has every agent ready for the default (Hermes'). One
+/// whose `agent.json` names another runtime than it is ready for stays the
+/// bridge's, its turns waiting (`unready`, the engine's `Input::Unready`),
+/// until the file says it is ready for that one (FIN-542: a Claude agent's
+/// files are restored before its first turn). A missing file is no agent ready. One
+/// that does not read keeps the set before it (a host's bug must not stop
+/// the agents it had made ready), and says so.
+namespace fragment.bridge.ready
+
+/// The file is at most this many bytes: `AGENTS_MAX` names, each a
+/// fragment's name (at most 128 bytes), with room for the JSON.
+pub const READY_FILE_MAX_BYTES: u64 = 16 * 1024
+/// A name in it is at most this long (a fragment's `<label>--<suffix>`).
+pub const READY_NAME_MAX_BYTES: u64 = 128
+/// A runtime's name in it is at most this long: any an `agent.json` names
+/// (`runtime::named`), whatever it holds.
+pub const READY_RUNTIME_MAX_BYTES: u64 = fragment.bridge.runtime.RUNTIME_NAMED_MAX_BYTES
+
+priv const HOLDS_1: () = { assert fragment.bridge.limits.AGENTS_MAX * (2 * READY_NAME_MAX_BYTES + READY_RUNTIME_MAX_BYTES + 12) < READY_FILE_MAX_BYTES }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct File {
+    priv agents: Vec<str>,
+    priv runtimes: Option<sorted.Map<str, str>>,
+}
+
+/// The agents a ready file names, and the runtime each is ready for.
+@derive(Default, Eq)
+pub struct Prepared {
+    pub agents: sorted.Set<str>,
+    priv runtimes: Option<sorted.Map<str, str>>,
+}
+
+/// Whether `a` is ready for the runtime its `agent.json` names now.
+pub fn Prepared.runs(me: Prepared, a: fragment.bridge.runtime.Agent) -> bool {
+    let ready_for = match me.runtimes {
+        .None => Option.Some(fragment.bridge.runtime.DEFAULT.clone()),
+        .Some(m) => m.get(a.fragment),
+    }
+    me.agents.contains(a.fragment) && ready_for == .Some((a.runtime.clone() ?? fragment.bridge.runtime.DEFAULT))
+}
+
+/// The agents a ready file names.
+pub fn parse(bytes: [u8]) -> Prepared fails { base.Oops } {
+    if bytes.len() > READY_FILE_MAX_BYTES {
+        fail base.oops("${bytes.len()} bytes, past $READY_FILE_MAX_BYTES")
+    }
+    let f: File = js.decode_bytes(bytes) catch { e => fail base.oops("$e") }
+    if f.agents.len() > fragment.bridge.limits.AGENTS_MAX {
+        fail base.oops("${f.agents.len()} agents; a computer runs at most ${fragment.bridge.limits.AGENTS_MAX}")
+    }
+    if f.agents.find({ a => a.is_empty() || a.len() > READY_NAME_MAX_BYTES || seq.chars(a).any(std.text.is_whitespace) }) is .Some(bad) {
+        fail base.oops("${base.quoted(bad)} is no agent fragment's name")
+    }
+    let agents: sorted.Set<str> = sorted.Set.of(f.agents)
+    let runtimes = match f.runtimes { .Some(m) => m.pairs(), .None => [] }
+    if seq.find(runtimes, { pair => !agents.contains(pair.0) || pair.1.len() > READY_RUNTIME_MAX_BYTES }) is .Some((a, r)) {
+        fail base.oops("${base.quoted(a)} is ready for ${base.quoted(r)}: no agent it names, or past $READY_RUNTIME_MAX_BYTES bytes")
+    }
+    Prepared { agents, runtimes: f.runtimes }
+}
+
+/// The platform's agents the file names, in the platform's order.
+pub fn gate(move agents: Vec<fragment.bridge.runtime.Agent>, ready: Prepared) -> Vec<fragment.bridge.runtime.Agent> {
+    agents.filter({ a => ready.agents.contains(a.fragment) })
+}
+
+/// Those of `agents` not ready yet for the runtime they name now: their
+/// turns wait.
+pub fn unready(agents: [fragment.bridge.runtime.Agent], ready: Prepared) -> sorted.Set<str> {
+    sorted.Set.of(seq.keep(agents, { a => !ready.runs(a) }).map({ a => a.fragment.clone() }))
+}
+
+// What tells one version of the file from the next: a rename makes a new
+// inode, and a write in place a new length or time.
+// type Signature = Option<(u64, u64, i64, i64)>;
+
+/// The ready file, read again when it changes.
+pub struct Ready {
+    priv path: str,
+    priv seen: Option<(u64, u64, i64, i64)>,
+    priv read_once: bool,
+    priv agents: Prepared,
+}
+
+pub fn Ready.new(path: str) -> Ready {
+    Ready { path: path.clone(), seen: .None, read_once: false, agents: Prepared.default() }
+}
+
+pub fn Ready.agents(me: Ready) -> view Prepared from { me } {
+    me.agents
+}
+
+priv fn Ready.signature(me: Ready) -> Option<(u64, u64, i64, i64)> needs { bridge.All } {
+    let m = (try files.metadata(me.path)).ok()?
+    .Some(bridge.signed(m))
+}
+
+/// The file as it is now.
+priv fn read(path: str) -> Prepared needs { bridge.All } fails { base.Oops } {
+    parse(files.read(path) catch { e => fail base.oops("$e") })?
+}
+
+/// Reads the file again if it changed since the last look (always on
+/// the first): whether the set of ready agents changed.
+pub fn Ready.refresh(mut me: Ready) -> bool needs { bridge.All } {
+    let sig = me.signature()
+    if me.read_once && sig == me.seen {
+        return false
+    }
+    me.read_once = true
+    me.seen = sig
+    let next = match sig {
+        .None => Prepared.default(),
+        .Some(_) => match (try read(me.path)) {
+            .Ok(set) => set,
+            .Err(e) => {
+                fragment.bridge.log.event("agents_file.unread", js.obj([("path", js.of("${me.path}")), ("error", js.text("$e")), ("kept", js.of(me.agents.agents.len()))]))
+                return false
+            }
+        },
+    }
+    if next == me.agents {
+        return false
+    }
+    fragment.bridge.log.event("agents_file.read", js.obj([("ready", js.of(next.agents)), ("runtimes", js.of(next.runtimes))]))
+    me.agents = next
+    true
+}
+

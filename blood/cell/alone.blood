@@ -1,0 +1,51 @@
+/// An agent fragment is its owner's alone (FIN-544; approved 2026-11-18
+/// with the apps-as-members design). Its agent sits in its owner's private
+/// chats; its `SOUL.md` and `skills/` steer it there and its `memories/`
+/// keep what it learnt. So no one but its owner and their own agents is in
+/// it or invited, and its link and public never open it, whoever asks: its
+/// owner, the agent acting for them, the CLI or the share sheet (which
+/// offers none: share.rs).
+///
+/// Both ways, as reach.rs: sharing it further is refused, and a fragment
+/// shared past its owner is not made an agent (its first run on a
+/// computer). It is one by its kind or by the identity it ran as, so a
+/// deploy that renames its kind frees nothing. Narrowing is never refused,
+/// and one shared before the rule keeps what it had
+/// (docs/technical-debt-ledger.md).
+namespace fragment.cell.alone
+
+/// Why an agent fragment is shared with no one.
+pub const AGENT: str = "An agent's own page stays private to its owner."
+
+/// Why a fragment shared past its owner does not run as an agent.
+priv const SHARED: str = "It is shared, so it does not run as an agent: make it members only, with no one else in it or invited, first."
+
+/// Why it is its owner's alone, if it is: an agent fragment.
+pub fn fragment.cell.fragment.FragmentCell.alone(me: fragment.cell.fragment.FragmentCell) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let agent = me.kind()? == fragment.proto.FragmentKind.Agent || me.meta(fragment.cell.fragment.MetaKey.AgentIdentity)?.is_some()
+    base.then(agent, { => AGENT })
+}
+
+/// Sharing it past its owner and their own agents, refused while it is
+/// theirs alone.
+pub fn fragment.cell.fragment.FragmentCell.share_while_alone(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.alone()? {
+        .Some(why) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, why),
+        .None => {},
+    }
+}
+
+/// Whether it is shared past its owner and their own agents (not "Only
+/// you", `Sharing::only_you`): what an agent fragment shared before the
+/// rule still is (an operator's count asks this).
+pub fn fragment.cell.fragment.FragmentCell.shared_past_owner(me: fragment.cell.fragment.FragmentCell) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    !me.sharing_counts()?.only_you()
+}
+
+/// Made an agent, refused while it is shared past its owner.
+pub fn fragment.cell.fragment.FragmentCell.alone_while_shared(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.shared_past_owner()? {
+        true => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, SHARED),
+        false => {},
+    }
+}

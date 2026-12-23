@@ -1,0 +1,72 @@
+/// An enum as serde writes it, "externally tagged": a variant that holds
+/// nothing is its name (`"idle"`), one that holds a value is an object of
+/// one member (`{"error": "why"}`). `@derive(std.Json)` writes the second
+/// as `{"error": {"0": "why"}}`, so such an enum's impl is by hand:
+///
+///     fn to_json(…) { match x {
+///         .Idle => js.name("idle", mut out, mut at),
+///         .Error(why) => js.held("error", why, mut out, mut at),
+///     } }
+///     fn from_json_at(…) {
+///         let v = js.variant(bytes, mut at, depth)?
+///         match v.name {
+///             "idle" => { v.bare()?; Outcome.Idle }
+///             "error" => Outcome.Error(v.value()?),
+///             _ => fail v.unknown(),
+///         }
+///     }
+namespace js
+
+/// A variant read: its name, and the text of what it holds.
+pub struct Variant {
+    pub name: str,
+    priv text: Option<str>,
+    priv start: u64,
+}
+
+/// Writes a variant that holds nothing.
+pub fn name(name: str, mut out: [u8], mut at: u64) {
+    write(std.json.encode(name), mut out, mut at)
+}
+
+/// Writes a variant that holds `x`.
+pub fn held<T: std.Json>(name: str, x: T, mut out: [u8], mut at: u64) {
+    let o = Out.new()
+    o.field(name, x)
+    o.put(mut out, mut at)
+}
+
+/// Reads the variant at `at`, and moves past it.
+pub fn variant(bytes: [u8], mut at: u64, depth: u64) -> Variant fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    if start < bytes.len() && bytes[start] == '"' {
+        let here = start
+        let name = std.json.get_str(bytes, mut here)?
+        at = here
+        return Variant { name, text: .None, start }
+    }
+    let f = fields(bytes, mut at, depth)?
+    let name = f.sole(start)?
+    let text = f.take(name)
+    Variant { name, text, start }
+}
+
+/// What it holds.
+pub fn Variant.value<T: std.Json>(v: Variant) -> T fails { std.json.Bad } {
+    match v.text {
+        .Some(text) => read_at(text, v.name, v.start)?,
+        .None => fail refused(v.start, "`${v.name}` holds a value"),
+    }
+}
+
+/// That it holds nothing (or `null`, as serde takes it).
+pub fn Variant.bare(v: Variant) fails { std.json.Bad } {
+    if v.text is .Some(text) && std.text.trim(text) != "null" {
+        fail refused(v.start, "`${v.name}` holds nothing")
+    }
+}
+
+/// The refusal of a name that is none of the enum's.
+pub fn Variant.unknown(v: Variant) -> std.json.Bad {
+    refused(v.start, "unknown variant `${v.name}`")
+}

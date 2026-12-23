@@ -1,0 +1,158 @@
+/// The Blood tree (blood/), which the Rust's lists do not know: the port of
+/// what `RUNTIME` names is runtime code as well, and is read as Blood
+/// (`Lang.Blood`) under the same rules. Its lists count once git tracks the
+/// tree; until then a file of it is read when the walk finds it.
+namespace fragment.xtask.eval_sinks
+
+/// The whole tree is runtime code, but for these.
+const BLOOD: str = "blood/"
+
+/// Its folders that are not, each with why (a prefix, as the others are).
+const BLOOD_NOT_RUNTIME: [(str, str); 7] = [
+    ("blood/xtask/", "the repo's tooling"),
+    ("blood/e2e/", "the e2e, which drives Chrome by Runtime.evaluate"),
+    ("blood/fakes/", "the vendors' fakes, for dev and the e2e"),
+    ("blood/devstack/", "the dev stack, for dev and the e2e"),
+    ("blood/bench-", "benchmarks, run by hand on a machine of one's own"),
+    ("blood/xcheck/", "checks of the port against the Rust, run by hand"),
+    // written by templates_build: what it copies is read where it is written
+    ("blood/templates_embed", "the bytes of templates/ and cell/shell/, read there"),
+]
+
+/// The folders inside a package that hold what is run by hand or by a test
+/// (`side` with a number too: cell/side5).
+priv const BLOOD_ASIDE: [str; 5] = ["test", "tests", "side", "tools", "port"]
+
+/// Whether `path` is runtime code of the Blood tree.
+priv fn blood_runtime(path: str) -> bool {
+    path.starts_with(BLOOD)
+        && !BLOOD_NOT_RUNTIME.any({ pair => path.starts_with(pair.0) })
+        && !path.ends_with("_tests.blood")
+        // a harness that runs an app beside the Rust's
+        && !base.last_part(path, "/").starts_with("side_by_side")
+        && !path.split("/").any({ c => seq.has(BLOOD_ASIDE, c) || numbered_side(c) })
+}
+
+priv fn numbered_side(folder: str) -> bool {
+    folder.starts_with("side") && folder.len() > 4 && std.bytes.of_str(folder)[4..].all({ b => std.text.is_ascii_digit(b) })
+}
+
+/// The Blood tree's lists, when `tracked` holds any of it.
+priv fn blood_lists(tracked: [str]) -> Vec<(str, str)> {
+    if !tracked.any({ p => p.starts_with(BLOOD) }) { return [] }
+    seq.joined([(BLOOD, "the port to Blood of what ships or runs for people")], BLOOD_NOT_RUNTIME)
+}
+
+/// The refused uses in a Blood file: the DevTools and drivers' names, a
+/// method `eval(`, JavaScript's evaluators reached by name through worker's
+/// `JsValue` (js_sys's in the Rust), and the JavaScript its strings carry.
+priv fn blood_hits(b: [u8], mut at: Vec<(u64, str)>) {
+    let parts = lex_blood(b)
+    devtools(b, parts, mut at)
+    drivers(b, parts, mut at)
+    called(b, parts, "eval", "eval", mut at)
+    for method in ["global", "construct", "get", "call", "call_wait", "callback"] {
+        for i in words(b, parts, method, code) {
+            let p = call_args(b, parts, i + method.len()) ?? continue
+            let s = string_at(b, parts, p) ?? continue
+            let name = sh.text(string_body(b, s))
+            if name == "eval" { at.push((p, "eval")) }
+            if name == "Function" { at.push((p, "js_sys::Function")) }
+        }
+    }
+    for run in literals(parts) {
+        let (value, from) = blood_string(b, run) ?? continue
+        carried(value, from, mut at)
+    }
+}
+
+/// Blood: `//` comments (it has no `/* */`); strings (raw and byte strings
+/// too) and characters as literals, but the code of each interpolation in
+/// one (`${…}`) as code, its own strings read the same way. `$name` stays
+/// text: a name alone runs nothing.
+priv fn lex_blood(b: [u8]) -> Vec<Part> {
+    let parts = Vec.filled(b.len, Part.Code)
+    // each string an interpolation is open in: the brace depth it opened at
+    // (the `}` there closes it)
+    let open: Vec<u64> = []
+    let depth = 0u64
+    let i = 0u64
+    // bounded: each pass moves `i` forward
+    while i < b.len {
+        let (c, start) = (b[i], i)
+        if c == '}' && !open.is_empty() && open[open.len() - 1] == depth {
+            let _ = open.try_pop()
+            parts[i] = Part.Literal
+            i = blood_text(b, i + 1, mut parts, mut open, depth)
+        } else if c == '/' && byte_at(b, i + 1) == .Some('/') {
+            i = line_end(b, i)
+            mark(mut parts, start, i, Part.Comment)
+        } else if c == '"' {
+            parts[i] = Part.Literal
+            i = blood_text(b, i + 1, mut parts, mut open, depth)
+        } else if c == '\'' {
+            i = char_end(b, i) ?? i + 1
+            if i > start + 1 { mark(mut parts, start, i, Part.Literal) }
+        } else if is_ident(c) {
+            let end = word_end(b, i)
+            i = prefixed_end(b, b[start..end], end) ?? end
+            if i > end { mark(mut parts, start, i, Part.Literal) }
+        } else {
+            if c == '{' { depth += 1 }
+            if c == '}' && depth > 0 { depth -= 1 }
+            i += 1
+        }
+    }
+    parts
+}
+
+/// A Blood string's text from `from`, marked as literal: to past its closing
+/// quote, or past the `${` of an interpolation, whose brace depth is pushed
+/// on `open`.
+priv fn blood_text(b: [u8], from: u64, mut parts: [Part], mut open: Vec<u64>, depth: u64) -> u64 {
+    let i = from
+    // bounded: each pass moves `i` forward
+    while i < b.len {
+        let next = byte_at(b, i + 1)
+        let two = b[i] == '\\' || (b[i] == '$' && (next == .Some('$') || next == .Some('{')))
+        let end = std.num.min(i + if two { 2 } else { 1 }, b.len)
+        mark(mut parts, i, end, Part.Literal)
+        if b[i] == '"' { return end }
+        if b[i] == '$' && next == .Some('{') {
+            open.push(depth)
+            return end
+        }
+        i = end
+    }
+    i
+}
+
+/// A Blood literal's value, each byte with the offset in `b` it comes from:
+/// a whole string, or the piece of one before, between or after its
+/// interpolations; `None` for a character.
+priv fn blood_string(b: [u8], run: Span) -> Option<(Vec<u8>, Vec<u64>)> {
+    if b[run.start] != '"' && b[run.start] != '}' { return rust_string(b, run) }
+    let j = run.start + 1
+    let end = if run.end > j && b[run.end - 1] == '"' { run.end - 1 } else if run.end > j + 1 && b[run.end - 1] == '{' { run.end - 2 } else { run.end }
+    let value: Vec<u8> = []
+    let from: Vec<u64> = []
+    // bounded: each pass moves `j` forward
+    while j < end {
+        let (c, at) = (b[j], j)
+        j += 1
+        if c == '\\' && j < end {
+            let (decoded, next) = escaped(b, j, end)
+            j = next
+            for x in decoded {
+                value.push(x)
+                from.push(at)
+            }
+            continue
+        }
+        // `$$` is a dollar
+        if c == '$' && j < end && b[j] == '$' { j += 1 }
+        value.push(c)
+        from.push(at)
+    }
+    .Some((value, from))
+}

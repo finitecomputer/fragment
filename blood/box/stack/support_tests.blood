@@ -1,0 +1,117 @@
+/// What the stack's tests share: a release with the cell's configs as the
+/// repo has them, a config whose secret files exist, and a stack at work.
+namespace fragment.box.stack
+
+/// A release with the cell's configs as the repo has them, built files
+/// stood in for.
+fn a_release(root: str) -> fragment.box.release.Release needs { task.All } {
+    base.sure((try packed(root)), "a release")
+}
+
+priv fn packed(root: str) -> fragment.box.release.Release needs { task.All } fails { base.Oops } {
+    let dir = paths.join(root, "releases/r1")
+    let cell = paths.join(dir, "cell")
+    for made in ["build/assets", "build/admin", "build/cleaner"] {
+        files.create_dir_all(paths.join(cell, made)) catch { e => fail base.within(e, "make $made") }
+    }
+    let repo = fragment.devstack.cell_dir()
+    let config = fragment.devstack.read_config(repo)?
+    let _ = js.drop(mut config, "build")
+    wrote(paths.join(cell, "wrangler.jsonc"), config.encode())
+    for name in [fragment.devstack.ADMIN_CONFIG, fragment.devstack.CLEANER_CONFIG] {
+        let _ = files.copy(paths.join(repo, name), paths.join(cell, name)) catch { e => fail base.within(e, "copy $name") }
+    }
+    for empty in ["entry.mjs", "build/admin/index.js", "build/cleaner/index.js"] {
+        wrote(paths.join(cell, empty), "")
+    }
+    let manifest = fragment.box.release.Manifest {
+        version: "r1",
+        commit: std.text.repeat("c", 40),
+        arch: "x86_64",
+        schema: "s",
+        celld: "celld",
+        computer_image: .Some("ghcr.io/finitecomputer/fragment-hermes@sha256:${std.text.repeat("b", 64)}"),
+        door_image: .Some("ghcr.io/finitecomputer/fragment-door@sha256:${std.text.repeat("d", 64)}"),
+        trusted_images: [],
+        cli: .Some("0.15.26"),
+        files: sorted.Map.new(),
+    }
+    wrote(paths.join(dir, fragment.box.release.MANIFEST), std.json.encode(manifest))
+    fragment.box.release.Release.at(dir)?
+}
+
+/// `text` in the file at `path`.
+fn wrote(path: str, text: str) needs { task.All } {
+    base.sure((try files.write_text(path, text)), "write $path")
+}
+
+/// `path`'s mode, set.
+fn moded(path: str, mode: u32) needs { task.All } {
+    base.sure((try files.set_mode(path, mode)), "set the mode of $path")
+}
+
+fn scratch() -> str needs { task.All } {
+    let dir = paths.join(os.temp_dir(), "box-stack-${fragment.devstack.random_hex(6)}")
+    base.sure((try files.create_dir_all(dir)), "a scratch folder")
+    base.sure((try files.canonicalize(dir)), "its path")
+}
+
+/// A config whose secret files exist, under `root`.
+fn a_config(root: str) -> fragment.box.config.Config needs { task.All } {
+    config_with(root, "")
+}
+
+/// As `a_config`, with `keys` (each `"key": value,`) beside its own.
+fn config_with(root: str, keys: str) -> fragment.box.config.Config needs { task.All } {
+    for (f, value) in [("provider-secret", "s3cret\n"), ("model-key", "s3cret\n"), ("codestore-key.pem", fragment.fakes.codestorage.generate_org_key_pem())] {
+        wrote(paths.join(root, f), value)
+        moded(paths.join(root, f), 0o600)
+    }
+    let text = fragment.box.config.config_text(fragment.box.config.MODELS)
+        .replace("/var/lib/fragment-box", paths.join(root, "state"))
+        .replace("/etc/fragment-box", root)
+        .replace("\"engine\"", "$keys \"engine\"")
+    base.sure((try fragment.box.config.Config.parse(text)), "a config")
+}
+
+/// The JSON in the file at `path`.
+fn json_at(path: str) -> std.json.Value needs { task.All } {
+    json_of(base.sure((try files.read_to_string(path)), "read $path"))
+}
+
+fn json_of(text: str) -> std.json.Value {
+    base.sure((try js.parse(text)), "JSON")
+}
+
+/// Why it is refused, whole.
+fn why<T>(move x: Result<T, base.Oops>) -> str {
+    base.refusal(move x).says
+}
+
+/// `fleet` written as the node's project, and the node's variables.
+fn vars_of(fleet: fragment.devstack.Fleet, release: fragment.box.release.Release, state: State) -> str needs { task.All } fails { base.Oops } {
+    let open = fragment.devstack.Fleet { secrets: .Vars, ..fleet.clone() }
+    write_project(release, state.node())?
+    open.configure(.None, state.node())?
+    files.read_to_string(paths.join(state.node(), ".dev.vars")) catch { e => fail base.within(e, "read the variables") }
+}
+
+/// `body` with a stack at work beside it, freed once it is done.
+fn staged(body: |fragment.devstack.Stack| -> Result<(), base.Oops>) needs { task.All } {
+    let stack = fragment.devstack.Stack.new()
+    let did: Result<(), base.Oops> = .Ok(())
+    scope {
+        let work = fork { stack.run() }
+        did = body(stack)
+        stack.close()
+        std.tasks.Task.join_ok(move work)
+    }
+    stack.free()
+    if did is .Err(e) { base.broken<()>("$e") }
+}
+
+/// `assert`, where a value is held that must be freed: Blood's own is
+/// refused there, being a way out.
+fn holds(ok: bool, why: str) {
+    if !ok { base.broken<()>(why) }
+}

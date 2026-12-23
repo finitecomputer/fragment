@@ -1,0 +1,71 @@
+namespace base
+
+/// `Url::parse`: the URL `raw` is, or why it is none, in the crate `url`'s
+/// words (std's own error is a byte's place alone).
+///
+/// Unlike the crate, std maps no letter of a host that is not ASCII before
+/// it encodes it (UTS 46): `BÜCHER.example` and `bücher.example` are two
+/// hosts here, `ｌocalhost` is not `localhost`, and `xn--a` is let through.
+pub fn url(raw: str) -> std.url.Url fails { base.Oops } {
+    std.url.parse(raw) catch { _ => fail base.oops(url_fault(raw)) }
+}
+
+/// Why `raw`, which `std.url.parse` refuses, is no URL: the crate `url`'s
+/// `ParseError`, as it says it. A host that is percent-encoded may be
+/// called an invalid domain name where the crate says which address.
+priv fn url_fault(raw: str) -> str {
+    let text = base.keep_chars(url_trimmed(raw), { c => c != '\t' && c != '\n' && c != '\r' })
+    let .Some((scheme, after)) = base.split_once(text, ":") else {
+        return "relative URL without a base"
+    }
+    if !url_scheme(scheme) {
+        return "relative URL without a base"
+    }
+    let special = seq.has(["http", "https", "ws", "wss", "ftp", "file"], std.text.ascii_lower_str(scheme))
+    let rest = if special { base.trim_start(after.replace("\\", "/"), "/") } else { base.trim_start(after, "/") }
+    let authority = base.split_where(rest, { c => c == '/' || c == '?' || c == '#' })[0].clone()
+    let place = base.last_part(authority, "@")
+    // the port is what follows a `:` outside an IPv6 address's brackets
+    let closed = match base.rsplit_once(place, "]") { .Some((inner, _)) => inner.len() + 1, .None => 0 }
+    let tail = "${place[closed..]}"
+    let parts: Option<(str, str)> = if std.text.ascii_lower_str(scheme) == "file" { .None } else { base.split_once(tail, ":") }
+    let (host, port): (str, Option<str>) = match parts {
+        .Some((more, port)) => ("${place[..closed]}$more", .Some(port)),
+        .None => (place.clone(), .None),
+    }
+    if host.is_empty() && (special || port.is_some() || place.len() < authority.len()) {
+        return "empty host"
+    }
+    if host.starts_with("[") {
+        let whole = host.ends_with("]") && (try std.sys.Ipv6Addr.parse(host[1..host.len() - 1])).is_ok()
+        return if whole { "invalid port number" } else { "invalid IPv6 address" }
+    }
+    if !special {
+        let odd = std.bytes.of_str(host).any({ b => b == 0 || seq.has(std.bytes.of_str(" :<>?@[]^|\\"), b) })
+        return if odd { "invalid domain character" } else { "invalid port number" }
+    }
+    if (try std.url.parse("http://$host/")).is_ok() {
+        return "invalid port number"
+    }
+    let labels = base.trim_end("$host.", ".").split(".")
+    let last = std.text.ascii_lower_str(labels[labels.len() - 1])
+    let number = !last.is_empty() && (std.bytes.of_str(last).all({ b => std.text.is_ascii_digit(b) }) || (last.starts_with("0x") && std.bytes.of_str(last)[2..].all({ b => std.text.is_ascii_hexdigit(b) })))
+    let plain = std.bytes.of_str(host).all({ b => std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' })
+    if number && plain { "invalid IPv4 address" } else { "invalid international domain name" }
+}
+
+/// Without the control characters and spaces around it, as a URL is read.
+priv fn url_trimmed(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let from = bytes.find_index({ b => b > ' ' }) ?? bytes.len()
+    let to = bytes.len()
+    while to > from && bytes[to - 1] <= ' ' {
+        to -= 1
+    }
+    "${raw[from..to]}"
+}
+
+priv fn url_scheme(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    !b.is_empty() && std.text.is_ascii_alpha(b[0]) && b.all({ c => std.text.is_ascii_alnum(c) || c == '+' || c == '-' || c == '.' })
+}

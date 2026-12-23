@@ -1,0 +1,8 @@
+Package {
+    name: "board",
+    deps: [
+        Dep { name: "fragment.base", source: .Path { path: "../../base" } },
+        Dep { name: "fragment.app", source: .Path { path: "../../app" }, allow_ffi: true },
+    ],
+    ffi: Ffi { symbols: ["app"] },
+}

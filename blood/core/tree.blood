@@ -1,0 +1,46 @@
+/// A pin's tree index (the cell's `tree` table, plane.rs) follows its
+/// branch by the changes alone: when a pin moves, the files added or
+/// changed are upserted and the ones gone are deleted, so the rows written
+/// scale with the change, not with the tree.
+namespace fragment.core.tree
+
+/// A file as the index holds it: what a change is judged by.
+@derive(Eq)
+pub struct Indexed {
+    pub size: u64,
+    pub mode: str,
+    pub last_commit: str,
+}
+
+/// What moving a pin changes in its index.
+@derive(Default, Eq)
+pub struct TreeDiff {
+    /// Files added or changed, in the listing's order: one row each to upsert.
+    pub upserts: Vec<fragment.core.codestorage.TreeEntry>,
+    /// Paths the index holds that the listing does not: one row each to delete.
+    pub removed: Vec<str>,
+}
+
+/// Every path the move changed, as the change feed and file triggers
+/// see them: the upserts, then the removals.
+pub fn TreeDiff.paths(me: TreeDiff) -> Vec<str> {
+    let out: Vec<str> = me.upserts.map({ e => "${e.path}" })
+    out.append_cloned(me.removed.map({ p => "$p" }))
+    out
+}
+
+/// The index's changes from `prior` (its rows now) to `listing` (the new
+/// commit's tree). A file whose size, mode, or last commit differs is
+/// changed: the last commit alone names its bytes at that path.
+pub fn diff(prior: sorted.Map<str, Indexed>, listing: [fragment.core.codestorage.TreeEntry]) -> TreeDiff {
+    let upserts: Vec<fragment.core.codestorage.TreeEntry> = seq.keep(listing, { e => match prior.get_view(e.path.as_str()) {
+        .Some(held) => held.size != e.size || held.mode != e.mode || held.last_commit != e.last_commit_sha,
+        .None => true,
+    } })
+    let listed: sorted.Set<str> = fragment.core.gather.gathered_set(seq.map(listing, { e => e.path.as_str().clone() }))
+    let removed: Vec<str> = prior.keys().filter({ p => !listed.contains(p) })
+    assert upserts.len() <= listing.len() // an upsert is a listed file
+    assert removed.len() <= prior.len() // a removal is a held file
+    TreeDiff { upserts, removed }
+}
+

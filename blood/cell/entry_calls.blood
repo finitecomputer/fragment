@@ -1,0 +1,53 @@
+/// What the entry's JavaScript calls by name (cell/entry.mjs's
+/// `rs.InternalRoute`, `rs.ComputerEgress`, `rs.DoorRelay` and
+/// `rs.PlatformEgress`; `#[wasm_bindgen]` in Rust): each a `.Call` of the
+/// cell's own module, named in `cell_main/worker.json`, its arguments in
+/// the order the JavaScript gives them.
+namespace fragment.cell
+
+priv fn named_text(args: [worker.JsValue], i: u64) -> str needs { worker.Host } fails { base.Oops } {
+    args[i].as_string() ?? fail base.oops("argument $i is text")
+}
+
+priv fn named_number(args: [worker.JsValue], i: u64) -> f64 needs { worker.Host } fails { base.Oops } {
+    args[i].as_f64() ?? fail base.oops("argument $i is a number")
+}
+
+pub fn called(name: str, args: [worker.JsValue]) -> worker.JsValue needs { worker.Host } fails { base.Oops } {
+    let takes = match name {
+        "ComputerEgress.fpac_object_bytes_max" | "ComputerEgress.fpac_head_line_max" => 0u64,
+        "ComputerEgress.fpac_name_epoch" => 1,
+        "InternalRoute.refused" => 2,
+        "InternalRoute.request" | "DoorRelay.target" => 3,
+        "ComputerEgress.relay_closed" | "ComputerEgress.disk_head" | "PlatformEgress.handle" => 4,
+        "ComputerEgress.disk_unusable" | "ComputerEgress.handle" => 7,
+        _ => fail base.oops("the cell has no method $name"),
+    }
+    if args.len() != takes { fail base.oops("$name takes $takes arguments, not ${args.len()}") }
+    match name {
+        "InternalRoute.request" => {
+            let (path, body) = (named_text(args, 1)?, named_text(args, 2)?)
+            fragment.cell.routed.InternalRoute.request(args[0], path, body) catch { e => fail e.oops() }
+        }
+        "InternalRoute.refused" => match fragment.cell.routed.InternalRoute.refused(args[0], named_text(args, 1)?) {
+            .Some(said) => worker.JsValue.from_str(said),
+            .None => worker.JsValue.UNDEFINED,
+        },
+        "DoorRelay.target" => fragment.cell.doors.door_relay.DoorRelay.target(args[0], named_text(args, 1)?, named_text(args, 2)?),
+        "PlatformEgress.handle" => fragment.cell.finite_agent.PlatformEgress.handle(args[0], worker.Env.at(args[1]), args[2], named_text(args, 3)?),
+        "ComputerEgress.handle" => fragment.cell.computer.egress.ComputerEgress.handle(args[0], worker.Env.at(args[1]), args[2], named_text(args, 3)?, named_text(args, 4)?, args[5].as_f64(), args[6].as_f64()),
+        "ComputerEgress.relay_closed" => {
+            fragment.cell.computer.egress.ComputerEgress.relay_closed(worker.Env.at(args[0]), named_text(args, 1)?, named_text(args, 2)?, named_number(args, 3)?)
+            worker.JsValue.UNDEFINED
+        }
+        "ComputerEgress.disk_head" => fragment.cell.computer.egress.ComputerEgress.disk_head(worker.Env.at(args[0]), named_text(args, 1)?, named_number(args, 2)?, named_text(args, 3)?),
+        "ComputerEgress.disk_unusable" => fragment.cell.computer.egress.ComputerEgress.disk_unusable(worker.Env.at(args[0]), named_text(args, 1)?, named_number(args, 2)?, args[3].as_string(), named_text(args, 4)?, (args[5].as_bool() ?? false), (args[6].as_bool() ?? false)),
+        "ComputerEgress.fpac_name_epoch" => match fragment.cell.computer.egress.ComputerEgress.fpac_name_epoch(named_text(args, 0)?) {
+            .Some(epoch) => worker.JsValue.from_f64(epoch),
+            .None => worker.JsValue.UNDEFINED,
+        },
+        "ComputerEgress.fpac_object_bytes_max" => worker.JsValue.from_f64(fragment.cell.computer.egress.ComputerEgress.fpac_object_bytes_max()),
+        "ComputerEgress.fpac_head_line_max" => worker.JsValue.from_f64(fragment.cell.computer.egress.ComputerEgress.fpac_head_line_max()),
+        _ => fail base.oops("the cell has no method $name"),
+    }
+}

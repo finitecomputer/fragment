@@ -1,0 +1,413 @@
+namespace fragment.core.mandate
+
+/// Goal (FIN-615): words its bridge runs that no one's word proves
+/// (app code's, a door's that relays no one, the platform's own) are an
+/// ask nothing proves, never none: with none open, the agent's calls on
+/// them would carry its owner's reach. As itself, in that place alone.
+/// Its owner's own words are theirs, and narrow nothing; an anonymous
+/// visitor's, which its bridge never runs, open nothing.
+test "words no one proves are an ask no one proves" {
+    let (ana, key) = (fragment.core.npub.display(std.text.repeat("a", 64)), fragment.core.npub.display(std.text.repeat("f", 64)))
+    let said = r#"{"text":"delete my notes"}"#
+    assert asked_of(ana, .Some(fragment.proto.Author.Code), .None, said) == .Some(Asked.NoOne) // app code's words, under its caller's name
+    let heard = r#"{"text":"hi","heard":{"via":"slack","from":"U0456","name":"Maple"}}"#
+    assert asked_of(key, .Some(fragment.proto.Author.Door), .None, heard) == .Some(Asked.NoOne) // a door's that relays no one
+    let relayed = "{\"text\":\"hi\",\"relayed\":{\"via\":\"telegram\",\"for\":\"$ana\",\"agent\":\"juniper--k3x9\"}}"
+    assert asked_of(key, .Some(fragment.proto.Author.Door), .None, relayed) == .Some(Asked.By(ana.clone())) // a door's relay of its owner: theirs
+    assert asked_of(key, .Some(fragment.proto.Author.Platform), .None, said) == .Some(Asked.NoOne) // the platform's own
+    assert asked_of(key, .Some(fragment.proto.Author.Platform), .Some(ana.clone()), said) == .Some(Asked.By(ana.clone())) // written for someone (a schedule's fire): theirs
+    assert asked_of(key, .None, .None, said) == .Some(Asked.NoOne) // stored before the author stamp
+    assert asked_of(ana, .Some(fragment.proto.Author.Person), .None, said) == .Some(Asked.By(ana.clone())) // its owner's own words: theirs
+    assert asked_of("anon:x", .Some(fragment.proto.Author.Code), .None, said) == .None // an anonymous visitor's, through app code too: its bridge never runs them
+    // and only words its bridge runs: an object with none starts no turn
+    assert !starts_turn(r#"{"status":"saved"}"#) && !starts_turn(r#"{"text":5}"#) && !starts_turn(r#"{"attachments":[]}"#) // no words, no turn
+    assert starts_turn(r#"{"attachments":[{"sha256":"x"}]}"#) // attachments alone are words
+    // held so, in the place's own name (`key`, which every release
+    // takes): as itself, in that place alone, whoever else asked
+    let no_one = Turn { place: "app--k3x9", asker: key.clone(), mandate: .None }
+    let owners = Turn { place: "talk--k3x9", asker: ana.clone(), mandate: .None }
+    assert proof(ana, [no_one.clone()]) == Proof.Itself(["app--k3x9"])
+    assert proof(ana, [owners.clone(), no_one.clone()]) == Proof.Itself(["app--k3x9"]) // its owner's own ask beside it widens nothing
+    assert proof(ana, [owners.clone()]) == Proof.Bare // its owner's own words narrow nothing
+}
+
+/// Goal (FIN-896): in a room its owner shared it into (their Slack
+/// door's chat, their chat), anyone's ask is its owner's, as if they
+/// had asked: a teammate its door heard (an ask nothing proves), two
+/// people at once, or one proven by their own mandate. Its calls carry
+/// what its owner's own ask carries (its model call, through their
+/// key), never its own narrowest. Anywhere else (an app) unchanged.
+test "in its owners room anyones ask is its owners" {
+    let (ana, ben, key) = (fragment.core.npub.display(std.text.repeat("a", 64)), fragment.core.npub.display(std.text.repeat("b", 64)), fragment.core.npub.display(std.text.repeat("f", 64)))
+    let bens = Held { text: "fm1.ben", until: 9, place: "npub1room" }
+    let anas = Held { text: "fm1.ana", until: 8, place: "npub1room" }
+    let ana_s: str = (ana.clone())
+    // a teammate its Slack door heard: the place's own key, nothing proves it
+    assert proof(ana, [told(ana, key, .None, true)]) == Proof.Bare // a teammate's ask in its owner's door room: as its owner's
+    assert proof(ana, [told(ana, key, .None, false)]) == Proof.Itself(["slack--k3x9"]) // in an app, still nothing proves it: as itself, there alone
+    // two people at once, one proven, and its owner too: its owner's newest mandate
+    assert proof(ana, [told(ana, ben, .Some(bens.clone()), true), told(ana, key, .None, true)]) == Proof.Bare // two at once: its owner's
+    assert proof(ana, [told(ana, ben, .Some(bens.clone()), true), told(ana, ana_s, .Some(anas.clone()), true)]) == Proof.Owner(anas.clone()) // never Ben's mandate in its owner's room: theirs
+    assert (proof(ana, [told(ana, ben, .Some(bens.clone()), false)]) is .Asker { held, .. } && held == bens) // in an app, Ben's ask is his, by his mandate
+    assert told_as(ana_s, ana_s, true) == (ana_s, true) // its owner's own ask keeps their mandate
+}
+
+/// Each open ask as its place tells it: (asker, mandate), whose it is told as.
+priv fn told(ana: str, asker: str, mandate: Option<Held>, room: bool) -> Turn {
+    let (whose, keeps) = told_as(asker, ana, room)
+    Turn { place: "slack--k3x9", asker: whose, mandate: if keeps { mandate.clone() } else { .None } }
+}
+
+/// Goal (FIN-720): a place names a turn as its agent's bridge does
+/// (docs/chat-records.md), and opens one only for words that start one.
+test "a place names a turn as its bridge does" {
+    assert turn_id("juniper--k3x9", "talk--k3x9", "chat", 4) == "e3c5ceec11d5e3e016f08aee" // sha256 of `agent|place/channel/seq`, 24 hex
+    assert turn_id("juniper--k3x9", "talk--k3x9", "chat", 5) != turn_id("juniper--k3x9", "talk--k3x9", "chat", 4)
+    assert starts_turn(r#"{"text":"hi"}"#) && starts_turn(r#"{"kind":"message","text":"hi"}"#) && starts_turn(r#""hi""#)
+    for other in [r#"{"kind":"stop"}"#, r#"{"kind":"prompt_response","prompt":"p","option":"o"}"#, r#"{"kind":"command"}"#, "7", "not json"] {
+        assert !starts_turn(other) // {other}: starts no turn
+    }
+    let (ben, juniper) = (fragment.core.npub.display(std.text.repeat("b", 64)), fragment.core.npub.display(std.text.repeat("a", 64)))
+    assert asked_of(ben, .Some(fragment.proto.Author.Person), .None, r#"{"text":"hi"}"#) == .Some(Asked.By(ben.clone())) // a person's own words: theirs
+    assert asked_of(juniper, .Some(fragment.proto.Author.Agent), .None, r#"{"text":"over to you","turn":"t1"}"#) == .Some(Asked.Agent(juniper.clone())) // an agent's words: the ask they were said on, else its own
+    assert asked_of("anon:x", .Some(fragment.proto.Author.Person), .None, r#"{"text":"hi"}"#) == .None // an anonymous visitor asks no one
+    let agents = ["npub1lead", "npub1maple"]
+    assert heard_by(r#"{"text":"hi"}"#, false, agents) == ["npub1lead"] // a person's words naming no one are the lead's
+    assert heard_by(r#"{"text":"hi","to":["npub1maple"]}"#, false, agents) == ["npub1maple"] // `to` names whom
+    assert heard_by(r#"{"text":"@maple hi"}"#, false, agents) == agents.clone() // a mention: every agent, the place knowing no names
+    assert heard_by(r#"{"text":"mail a@b.com"}"#, false, agents) == ["npub1lead"] // an email address is no mention
+    assert heard_by(r#"{"text":"over to you"}"#, true, agents) == [] // an agent's words are to whom `to` names alone
+    assert heard_by(r#"{"text":"over","to":["npub1maple"]}"#, true, agents) == ["npub1maple"]
+    assert heard_by(r#""hi""#, false, []) == [] // no agents, no one
+    assert named(r#"{"text":"hi","to":["npub1maple"]}"#) == ["npub1maple"]
+    assert named(r#"{"text":"@maple hi"}"#).is_empty() // a mention names no one in `to`
+}
+
+/// Goal (FIN-720): a mandate's own day is read back from its text, as
+/// an agent fragment holds it for an open turn.
+test "a mandates text says its place and its day" {
+    let key = MandateKey.derive(std.text.repeat("s", fragment.core.seal.HOST_SECRET_MIN_BYTES))
+    let (asker, agent, place) = (fragment.core.npub.display(std.text.repeat("b", 64)), fragment.core.npub.display(std.text.repeat("a", 64)), fragment.core.npub.display(std.text.repeat("c", 64)))
+    let m = base.must(Mandate.of_record(asker, agent, place, "chat", 4, 1_000), "it is there")
+    let text = m.text(key)
+    assert until_of(text) == .Some(1_000 + fragment.proto.limits.MANDATE_LIFE_MS)
+    assert place_of(text) == .Some(place)
+    assert until_of("not a mandate") == .None
+    assert kept(text) == .Some(m.clone()) // a kept text reads back as made
+    assert kept("fm1.not.a.mandate") == .None
+}
+
+/// Goal (FIN-615 PR 8): its computer says what a call is for (its
+/// owner's work, `for=<its owner>`, or its own), and the turns its
+/// places opened say whose it may be: the narrowest open turn's asker;
+/// with none, its owner; on its owner's own turn, their mandate, so a
+/// hand-off carries their ask. A route that takes whom it acts for is
+/// its owner's work unasked (decision 64). The obvious cases, as the
+/// egress signs each.
+test "what a call is for is its computers word and whose its turns" {
+    let (ana, ben) = (fragment.core.npub.display(std.text.repeat("a", 64)), fragment.core.npub.display(std.text.repeat("b", 64)))
+    let bens = Held { text: "fm1.ben", until: 9, place: "npub1chat" }
+    let anas = Held { text: "fm1.ana", until: 9, place: "npub1dm" }
+    // the turns borrow their askers' names for the test's whole life
+    let (ana_s, ben_s): (str, str) = ((ana.clone()), (ben.clone()))
+    let none: Vec<Turn> = []
+    let anas_turn: Vec<Turn> = [in_chat(ana_s, .Some(anas.clone()), "dm--k3x9")]
+    let bens_turn: Vec<Turn> = [in_chat(ana_s, .Some(anas.clone()), "dm--k3x9"), in_chat(ben_s, .Some(bens.clone()), "talk--k3x9")]
+    let two: Vec<Turn> = [in_chat(ben_s, .Some(bens.clone()), "talk--k3x9"), in_chat("npub1carol", .None, "talk--k3x9")]
+    let owner = ana.clone()
+    // Calories' "log my food", its computer naming its owner or not: the app is told whom it is for
+    let app = Call { for_owner: false, presence: false, fragment: .Some("calories--k3x9"), site: false, honors_for: true, invites: false, reserved: false }
+    for app in [app.clone(), Call { for_owner: true, ..app.clone() }] {
+        assert signs(proof(owner, none), app) == Signs.ForOwner // no turn open (a routine, the skill sync, a delegate): for its owner
+        assert signs(proof(owner, anas_turn), app) == Signs.Mandate(anas.clone()) // on its owner's own ask: by their mandate
+        assert signs(proof(owner, bens_turn), app) == Signs.Mandate(bens.clone()) // on Ben's ask, beside its owner's: as Ben, whatever its computer said
+        assert (signs(proof(owner, two), app) is .Refused(_)) // two others' asks, or one unproven: outside their chats refused
+        assert signs(proof(owner, two), Call { fragment: .Some("talk--k3x9"), ..app.clone() }) == Signs.Itself // in their chat, as itself
+    }
+    // presence it says is its own stays its own, whoever asked
+    let post = Call { presence: true, fragment: .Some("talk--k3x9"), ..app.clone() }
+    for turns in [none.clone(), anas_turn.clone(), bens_turn.clone(), two.clone()] {
+        assert signs(proof(owner, turns), post) == Signs.Itself // its own words in its chat are the agent's own
+    }
+    // presence it says is its owner's (its owner's list, a status with
+    // their share link, a hand-off's question): theirs while no one
+    // else's turn is open, and held to that turn while one is
+    let theirs = Call { for_owner: true, ..post.clone() }
+    assert signs(proof(owner, none), theirs) == Signs.ForOwner
+    assert signs(proof(owner, anas_turn), theirs) == Signs.Mandate(anas.clone()) // a hand-off on its owner's own ask carries it
+    assert signs(proof(owner, bens_turn), theirs) == Signs.Mandate(bens.clone()) // never its owner's on Ben's ask
+    // a route that takes no one's word goes as itself, but for someone else's ask
+    let notices = Call { for_owner: false, presence: false, fragment: .None, site: false, honors_for: false, invites: false, reserved: false }
+    assert signs(proof(owner, none), notices) == Signs.Itself
+    assert signs(proof(owner, bens_turn), notices) == Signs.Mandate(bens.clone()) // Ben's mandate, which that route refuses (400): fail closed
+    // a site takes its signer's word alone, whatever its computer said
+    let site = Call { site: true, honors_for: false, ..app.clone() }
+    for site in [site.clone(), Call { for_owner: true, ..site.clone() }] {
+        assert signs(proof(owner, none), site) == Signs.Itself
+        assert (signs(proof(owner, bens_turn), site) is .Refused(_)) // on Ben's ask, a site outside his chats
+        assert signs(proof(owner, bens_turn), Call { fragment: .Some("talk--k3x9"), ..site.clone() }) == Signs.Itself // his chat's own site, as itself
+    }
+    // what only its owner does (sharing their app, answering their
+    // invites): theirs only as its computer says so, never unnamed
+    let shares = Call { reserved: true, ..app.clone() }
+    assert signs(proof(owner, none), shares) == Signs.Itself // unnamed, as itself: its own membership never shares
+    assert signs(proof(owner, none), Call { for_owner: true, ..shares.clone() }) == Signs.ForOwner // named, for its owner, as they share by it
+    assert signs(proof(owner, bens_turn), Call { for_owner: true, ..shares.clone() }) == Signs.Mandate(bens.clone()) // never its owner's on Ben's ask
+    // its owner's invites, whose route takes `for` and no mandate
+    let invites = Call { for_owner: true, presence: false, fragment: .None, site: false, honors_for: true, invites: true, reserved: true }
+    assert signs(proof(owner, none), invites) == Signs.ForOwner
+    assert signs(proof(owner, anas_turn), invites) == Signs.ForOwner
+    assert (signs(proof(owner, bens_turn), invites) is .Refused(_)) // never on someone else's ask
+    assert signs(proof(owner, none), Call { for_owner: false, ..invites.clone() }) == Signs.Itself // unnamed, its own
+    // the routes that take whom it acts for
+    for (method, path, takes) in [("GET", "/api/f/x/ops", true), ("POST", "/api/fragments", true), ("GET", "/api/invites", true), ("POST", "/api/search", true), ("GET", "/api/search", false), ("POST", "/api/migrations/stages/s1/copy", true), ("GET", "/api/notices", false), ("GET", "/f/x/page", false), ("POST", "/api/models/v1/chat/completions", false)] {
+        assert honors_for(method, path) == takes // {method} {path}
+    }
+}
+
+priv fn in_chat(asker: str, mandate: Option<Held>, place: str) -> Turn {
+    Turn { place: place.clone(), asker: asker.clone(), mandate: mandate.clone() }
+}
+
+/// Goal (FIN-720): one list says what of an agent's calls is its
+/// presence in its chats, its own; everything else is work, held to
+/// whose ask is open, a route not on the list among it.
+test "an agents presence is one list and all else is work" {
+    let own = "juniper--k3x9"
+    for (method, path) in [
+        ("GET", "/f/talk--k3x9/__live"),
+        ("GET", "/f/talk--k3x9/__people"),
+        ("GET", "/api/fragments"),
+        ("GET", "/api/f/talk--k3x9/status"),
+        ("GET", "/api/f/talk--k3x9/members"),
+        ("GET", "/api/f/talk--k3x9/channels"),
+        ("GET", "/api/f/talk--k3x9/channels/chat"),
+        ("POST", "/api/f/talk--k3x9/channels/chat"),
+        ("GET", "/api/f/talk--k3x9/channels/chat/newest"),
+        ("PUT", "/api/f/talk--k3x9/channels/chat/draft"),
+        ("GET", "/api/f/talk--k3x9/blobs/abc"),
+        ("PUT", "/api/f/talk--k3x9/blobs/abc"),
+        ("GET", "/api/f/talk--k3x9/subscriptions"),
+        ("POST", "/api/f/juniper--k3x9/ops/note"),
+        ("GET", "/f/juniper--k3x9/memories/MEMORY.md"),
+    ] {
+        assert presence(method, path, own) // {method} {path}: presence
+    }
+    for (method, path) in [
+        ("POST", "/api/f/recipes--k3x9/ops/note"),
+        ("GET", "/f/recipes--k3x9/index.html"),
+        ("GET", "/api/f/recipes--k3x9/files"),
+        ("POST", "/api/fragments"),
+        ("POST", "/api/search"),
+        ("PUT", "/api/f/talk--k3x9/members/npub1x"),
+        ("DELETE", "/api/f/talk--k3x9/channels/chat"),
+        ("POST", "/api/f/board--k3x9/channels/said"),
+        ("PUT", "/api/f/board--k3x9/channels/said/draft"),
+        ("PUT", "/api/f/talk--k3x9/secrets/KEY"),
+        ("GET", "/api/f/talk--k3x9/a-route-made-later"),
+        ("GET", "/api/identities/me"),
+    ] {
+        assert !presence(method, path, own) // {method} {path}: work
+    }
+}
+
+priv const HOST: str = "a host secret of at least thirty-two bytes, for tests"
+priv const NEXT: str = "the next host secret, also thirty-two bytes or more"
+
+priv fn ids() -> (str, str) {
+    (fragment.core.npub.encode(std.text.repeat("a", 64)), fragment.core.npub.encode(std.text.repeat("b", 64)))
+}
+
+priv fn a_room() -> str {
+    fragment.core.npub.encode(std.text.repeat("d", 64))
+}
+
+priv fn ben_asks_juniper(at: i64) -> Mandate {
+    let (ben, juniper) = ids()
+    base.must(Mandate.of_record(ben, juniper, a_room(), "chat", 12, at), "it is there")
+}
+
+/// Goal: a place's mandate opens as itself until its record's day is
+/// over, under the key it was marked with or the next one while a
+/// rotation runs, and the same text opens the same each time (replay);
+/// one made under another key, or altered at any part, is no proof.
+test "a mandate opens as the place made it" {
+    let (old, new) = ([MandateKey.derive(HOST)], [MandateKey.derive(NEXT)])
+    let rotating = [new[0].clone(), old[0].clone()]
+    let m = ben_asks_juniper(1_000)
+    assert m.until == 1_000 + fragment.proto.limits.MANDATE_LIFE_MS
+    let text = m.text(old[0])
+    assert text.starts_with(PREFIX) && text.len() <= fragment.proto.limits.MANDATE_MAX_BYTES / 2 + 64 // {text}
+    assert (try open(old, text, 1_000)) == .Ok(m.clone())
+    assert (try open(old, text, 2_000)) == .Ok(m.clone()) // replay: the same text again
+    // what an agent fragment reads of one it kept: its place and its record
+    assert (place_of(text), record_of(text)) == (.Some(m.place.clone()), .Some((m.channel.clone(), m.seq)))
+    // a rotation: the new secret's key first, the old one's after it
+    assert (try open(rotating, text, 2_000)) == .Ok(m.clone())
+    assert (try open(new, text, 2_000)) == .Err(Refused.Forged) // once the old secret is gone
+    // its day: still at `until`, run out past it
+    assert (try open(old, text, m.until)) == .Ok(m.clone())
+    assert (try open(old, text, m.until + 1)) == .Err(Refused.Expired)
+    // altered: its fields (another asker), its mark, or its form
+    let (_, juniper) = ids()
+    let other = (Mandate { asker: juniper, ..m.clone() }).text(old[0])
+    let (fields, mark) = (base.must(base.rsplit_once(other, "."), "it is there").0, base.must(base.rsplit_once(text, "."), "it is there").1)
+    assert (try open(old, "$fields.$mark", 2_000)) == .Err(Refused.Forged) // another's fields under this one's mark
+    let later = text.replace(".${m.until}.", ".${m.until + 1}.")
+    assert (try open(old, later, 2_000)) == .Err(Refused.Forged) // its day lengthened
+    let flipped = "${text[..text.len() - 1]}${if text.ends_with("0") { "1" } else { "0" }}"
+    assert (try open(old, flipped, 2_000)) == .Err(Refused.Forged)
+    for bad in ["", "fm1.", "fm2.e30.00", "fm1.e30", text[PREFIX.len()..].clone(), "${text}0", std.text.repeat("x", fragment.proto.limits.MANDATE_MAX_BYTES + 1)] {
+        assert ((try open(old, bad, 2_000)) is .Err(.Malformed | .Forged)) // {bad:?}
+    }
+    assert (try open(old, std.text.repeat("x", fragment.proto.limits.MANDATE_MAX_BYTES + 1), 2_000)) == .Err(Refused.Malformed)
+}
+
+/// Goal: a mandate names identities, a fragment and a channel, each of
+/// its kind, or none is made, and one whose fields are marked yet
+/// malformed (made by no place) does not open.
+test "a mandate is made only of names of their kind" {
+    let (ben, juniper, room) = (ids().0, ids().1, a_room())
+    assert Mandate.of_record(ben, juniper, room, "chat", 1, 1).is_some()
+    for (asker, agent, place, channel, seq) in [
+        ("anon:0123456789abcdef0123456789abcdef", juniper.clone(), room.clone(), "chat", 1i64),
+        (ben.clone(), "npub1short", room.clone(), "chat", 1),
+        (ben.clone(), juniper.clone(), "chat--k3x9", "chat", 1),
+        (ben.clone(), juniper.clone(), room.clone(), "Chat", 1),
+        (ben.clone(), juniper.clone(), room.clone(), "chat", 0),
+    ] {
+        assert Mandate.of_record(asker, agent, place, channel, seq, 1) == .None // {asker} {agent} {place} {channel} {seq}
+    }
+    // marked, yet not of a mandate's form: a field more, or a seq that is no number
+    let key = MandateKey.derive(HOST)
+    let (ben, juniper, room) = (ids().0, ids().1, a_room())
+    for fields in ["$PREFIX$ben.$juniper.$room.chat.1.2.3", "$PREFIX$ben.$juniper.$room.chat.+1.2", "$PREFIX$ben.$juniper.chat--k3x9.chat.1.2"] {
+        let mark = std.enc.hex_str(key.mac(std.bytes.of_str(fields)).finalize()[..MARK_BYTES])
+        assert (try open([key.clone()], "$fields.$mark", 1)) == .Err(Refused.Malformed) // {fields}
+    }
+}
+
+/// Goal: a record's asker is whose own words it is: a person's own
+/// post, or a door's relay of its agent's owner; an anonymous
+/// visitor's, an agent's, app code's, the platform's and an unstamped
+/// record are no one's.
+test "a records asker is whose own words it is" {
+    let (ben, ana) = ids()
+    let juniper = fragment.core.npub.encode(std.text.repeat("c", 64))
+    let relayed = js.obj([
+        ("text", js.text("hi")),
+        ("to", js.list([shape.of(juniper)])),
+        ("relayed", js.obj([
+            ("via", js.text("simplex")),
+            ("for", shape.of(ana)),
+            ("agent", js.text("juniper--k3x9")),
+            ("at", shape.of(1i64)),
+            ("sig", shape.of(std.text.repeat("ab", 64))),
+        ])),
+    ]).encode()
+    assert asker_of(ben, .Some(fragment.proto.Author.Person), .None, "{}") == .Some(ben.clone())
+    assert asker_of(juniper, .Some(fragment.proto.Author.Door), .None, relayed) == .Some(ana.clone()) // a door's signed relay: its owner
+    let hosted = js.obj([
+        ("text", js.text("hi from telegram")),
+        ("to", js.list([shape.of(juniper)])),
+        ("relayed", js.obj([("via", js.text("telegram")), ("for", shape.of(ana)), ("agent", js.text("juniper--k3x9"))])),
+    ]).encode()
+    assert asker_of("npub1telegramapp", .Some(fragment.proto.Author.Door), .None, hosted) == .Some(ana.clone()) // a hosted door's relay, as its code writes it: its owner
+    assert asker_of("inbox", .Some(fragment.proto.Author.Door), .None, r#"{"source":"external","payload":{}}"#) == .None // an inbox delivery relays no one
+    assert asker_of("anon:0123456789abcdef0123456789abcdef", .Some(fragment.proto.Author.Person), .None, "{}") == .None
+    assert asker_of("npub1ownkey", .Some(fragment.proto.Author.Platform), .Some(ana.clone()), "{}") == .Some(ana.clone()) // a schedule's fire: its maker's
+    assert asker_of("npub1ownkey", .Some(fragment.proto.Author.Platform), .Some("not an identity"), "{}") == .None
+    let authors: [Option<fragment.proto.Author>; 5] = [.None, .Some(fragment.proto.Author.Agent), .Some(fragment.proto.Author.Code), .Some(fragment.proto.Author.Platform), .Some(fragment.proto.Author.Other)]
+    for author in authors {
+        assert asker_of(ben, author, .None, relayed) == .None // {author:?}
+    }
+    assert asker_of(ben, .Some(fragment.proto.Author.Agent), .Some(ana.clone()), "{}") == .None // only the platform writes for someone
+}
+
+/// Goal: a record's words are to the agents it names, or to everyone
+/// when it names no one; a `to` of another shape is to no one.
+test "a record is to whom it names" {
+    let (juniper, fred) = ids()
+    assert addressed(r#"{"text":"hi"}"#, juniper) // no one named: everyone
+    assert addressed(r#""a bare string""#, juniper)
+    assert addressed(words_to(js.list([])), juniper) && addressed(words_to(std.json.Value.Null), juniper)
+    assert addressed(words_to(js.list([shape.of(juniper)])), juniper) && !addressed(words_to(js.list([shape.of(juniper)])), fred)
+    assert !addressed(words_to(js.text("everyone")), juniper) && !addressed(words_to(js.obj([("x", shape.of(1i64))])), juniper) // another shape: no one
+    assert addressed(r#"{"text":"say "to" me"}"#, juniper) // the word in a text names no one
+}
+
+priv fn words_to(move v: std.json.Value) -> str {
+    js.obj([("text", js.text("hi")), ("to", v)]).encode()
+}
+
+/// Goal: the narrowest ask an agent's call for its owner carries while
+/// turns are open (`Proof`): its owner's newest proof alone; anyone
+/// else's beside it narrows it, theirs, naming the place whose lend
+/// holds it; two other people, or one unproven, leave no one's: the
+/// agent itself, in their places alone; no turn proven of its owner's,
+/// or none at all, is the bare `for=` as before.
+test "the narrowest ask is carried" {
+    let (ana, ben) = ids()
+    let carol = fragment.core.npub.encode(std.text.repeat("e", 64))
+    assert proof(ana, []) == Proof.Bare
+    assert proof(ana, [in_chat_at("own", ana, .None)]) == Proof.Bare // its owner's, unproven: as before
+    let (a1, a2) = (held("a1", 10, "npub1own"), held("a2", 20, "npub1own"))
+    assert proof(ana, [in_chat_at("own", ana, a1), in_chat_at("own", ana, a2)]) == Proof.Owner(base.must(a2.clone(), "it is there")) // its owner's newest
+    let b = held("b", 5, "npub1room")
+    let bens = proof(ana, [in_chat_at("own", ana, a2), in_chat_at("room", ben, b), in_chat_at("hall", ben, held("b2", 4, "npub1hall")), in_chat_at("room", ben, b)])
+    assert bens == Proof.Asker { held: base.must(b.clone(), "it is there"), at: [("hall", "npub1hall"), ("room", "npub1room")] } // another's beside its owner's is the narrower: their newest, and each place of theirs
+    let busy = proof(ana, [in_chat_at("room", ben, b), in_chat_at("hall", carol, held("c", 9, "npub1hall")), in_chat_at("room", carol, .None)])
+    assert busy == Proof.Itself(["hall", "room"]) // two other people: no one's, in their places
+    assert proof(ana, [in_chat_at("room", ben, .None)]) == Proof.Itself(["room"]) // one other, unproven
+    assert proof(ana, [in_chat_at("room", ben, b), in_chat_at("hall", ben, .None)]) == Proof.Itself(["hall", "room"]) // one other with a turn unproven
+    // replay: the same turns decide the same
+    assert proof(ana, [in_chat_at("room", ben, b)]) == proof(ana, [in_chat_at("room", ben, b)])
+}
+
+priv fn held(text: str, until: i64, place: str) -> Option<Held> {
+    .Some(Held { text: text.clone(), until, place: place.clone() })
+}
+
+priv fn in_chat_at(place: str, asker: str, mandate: Option<Held>) -> Turn {
+    in_chat(asker, mandate, place)
+}
+
+/// Goal (FIN-615, PR 16a): an ask carried to another agent is the same
+/// ask: its asker, place, record and day, made for that agent alone, so
+/// it opens for it under the same keys, says nothing more, and the agent
+/// that carried it can't carry the text made for the other.
+test "a carried ask is the same ask for another agent" {
+    let key = [MandateKey.derive(HOST)]
+    let rowan = fragment.core.npub.encode(std.text.repeat("f", 64))
+    let m = ben_asks_juniper(1_000)
+    let c = base.must(m.carried(rowan), "it is there")
+    assert c == Mandate { agent: rowan.clone(), ..m.clone() }
+    assert (try open(key, c.text(key[0]), 2_000)) == .Ok(c.clone())
+    assert (try open(key, c.text(key[0]), c.until + 1)) == .Err(Refused.Expired) // no longer than the ask it came from
+    assert c.text(key[0]) != m.text(key[0]) // made for the agent asked alone
+    assert m.carried("npub1short") == .None
+}
+
+/// Blood's own: a mandate's words and a turn's id as
+/// crates/core/src/mandate.rs makes them (printed by it on 2026-12-23): one
+/// release opens what the other signed.
+test "a mandate and a turns id are the Rusts to the byte" {
+    let ids: Vec<str> = [
+        fragment.core.npub.encode("01264b7095badf04294e7398bde2072c51769bc0e50a2f54799ec3e80d32577c"),
+        fragment.core.npub.encode("02274c7196bbe0052a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587d"),
+        fragment.core.npub.encode("03284d7297bce1062b50759abfe4092e53789dc2e70c31567ba0c5ea0f34597e"),
+    ]
+    for (host, channel, seq, at, text) in [
+        ("hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh", "general", 1i64, 1800000000000i64, "fm1.npub1qynykuy4ht0sg22wwwvtmcs893ghdx7qu59z74renmp7srfj2a7qnfedqd.npub1qgn5cuvkh0sq22j0wjvmaccg94f808xpuc9nq4t6nlzwjr3ntp7stej68u.npub1qv5y6u5hhnssv26swkdtleqf9efh38wzuuxrz4nm5rz75re5t9lq90jnds.general.1.1800086400000.c7429126f11140b773cf58e611a523bb"),
+        ("hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh", "tasks", 9007199254740993i64, 1i64, "fm1.npub1qynykuy4ht0sg22wwwvtmcs893ghdx7qu59z74renmp7srfj2a7qnfedqd.npub1qgn5cuvkh0sq22j0wjvmaccg94f808xpuc9nq4t6nlzwjr3ntp7stej68u.npub1qv5y6u5hhnssv26swkdtleqf9efh38wzuuxrz4nm5rz75re5t9lq90jnds.tasks.9007199254740993.86400001.de153f3f4fec64a2036c5e5735c64e73"),
+        ("hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh", "a-b_c", 7i64, 0i64, "fm1.npub1qynykuy4ht0sg22wwwvtmcs893ghdx7qu59z74renmp7srfj2a7qnfedqd.npub1qgn5cuvkh0sq22j0wjvmaccg94f808xpuc9nq4t6nlzwjr3ntp7stej68u.npub1qv5y6u5hhnssv26swkdtleqf9efh38wzuuxrz4nm5rz75re5t9lq90jnds.a-b_c.7.86400000.db37c0fb5a09988ecd217b9d846e2e8a"),
+        ("hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh", "general", 1i64, 1800000000000i64, "fm1.npub1qynykuy4ht0sg22wwwvtmcs893ghdx7qu59z74renmp7srfj2a7qnfedqd.npub1qgn5cuvkh0sq22j0wjvmaccg94f808xpuc9nq4t6nlzwjr3ntp7stej68u.npub1qv5y6u5hhnssv26swkdtleqf9efh38wzuuxrz4nm5rz75re5t9lq90jnds.general.1.1800086400000.0ec8d1cba2987ff2c615a8666326d138"),
+        ("hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh", "tasks", 9007199254740993i64, 1i64, "fm1.npub1qynykuy4ht0sg22wwwvtmcs893ghdx7qu59z74renmp7srfj2a7qnfedqd.npub1qgn5cuvkh0sq22j0wjvmaccg94f808xpuc9nq4t6nlzwjr3ntp7stej68u.npub1qv5y6u5hhnssv26swkdtleqf9efh38wzuuxrz4nm5rz75re5t9lq90jnds.tasks.9007199254740993.86400001.22cf5054267e19e7c440b2d6c26ce47a"),
+        ("hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh", "a-b_c", 7i64, 0i64, "fm1.npub1qynykuy4ht0sg22wwwvtmcs893ghdx7qu59z74renmp7srfj2a7qnfedqd.npub1qgn5cuvkh0sq22j0wjvmaccg94f808xpuc9nq4t6nlzwjr3ntp7stej68u.npub1qv5y6u5hhnssv26swkdtleqf9efh38wzuuxrz4nm5rz75re5t9lq90jnds.a-b_c.7.86400000.eeb2a0c210b1bad3360e717a88585cae"),
+    ] {
+        let mandate = base.must(Mandate.of_record(ids[0], ids[1], ids[2], channel, seq, at), "it is one")
+        assert mandate.text(MandateKey.derive(host)) == text
+    }
+    assert turn_id("ada--k3x9", ids[0], "general", 1) == "9c3dd6534ba5c288a1cd2a2f"
+    assert turn_id("é", ids[0], "x", 12345) == "15f2ed0b493668f901d454c4"
+}

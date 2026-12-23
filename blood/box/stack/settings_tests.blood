@@ -1,0 +1,84 @@
+/// What the box's node starts with: its egress, its handlers' budget and
+/// its share of the machine's memory.
+namespace fragment.box.stack
+
+/// Goal: the node's egress is public-only, and opens exactly the box's
+/// own services the cell calls, each by its host and port: the door,
+/// the code store, the platform and each model server, once each.
+test "egress opens the boxs own services alone" {
+    provide { task.Host } {
+        let root = scratch()
+        let config = a_config(root)
+        let settings = egress_settings(config)?
+        assert settings[0] == (PUBLIC_ONLY_VAR, "1")
+        assert settings[1] == (SERVICES_VAR, "127.0.0.1:8792,chat.example.net:443,door.example.net:443,models.example.net:443")
+        // a slot's request body is data, never an endpoint
+        let models = json_of(config.models)
+        js.set(mut models, ["slots", "cheap", "body"], json_of(r#"{"routing":{"base_url":"/v1"}}"#))
+        assert models.encode().contains(r#""body":{"routing":{"base_url":"/v1"}}"#) // it is there to be passed over
+        let with_body = fragment.box.config.Config { models: models.encode(), ..config }
+        assert egress_settings(with_body)? == settings
+        files.remove_dir_all(root)?
+    }
+}
+
+/// Goal: the node's celld gives each handler more than the longest any
+/// of the cell's runs: one drive, a request's as an alarm's, up to an
+/// alarm's wall (a request that wakes a computer makes its start, each
+/// fallback past a save that would not restore its alarm's); not
+/// celld's default 300 s, which cut a start from a big save, nor six
+/// walls, which kept a queue's message 91 minutes after a stop.
+/// Valid: the budget is among what the node starts with, its egress
+/// beside it.
+test "the node gives handlers one alarms wall" {
+    provide { task.Host } {
+        let root = scratch()
+        let config = a_config(root)
+        let settings = celld_settings(config, .Some(5_771))?
+        let (_, said) = seq.find(settings, { pair => pair.0 == HANDLER_BUDGET_VAR }) ?? base.broken("the budget is set")
+        let budget = nums.read_u64(said) ?? base.broken("a number")
+        assert budget == 960 // one drive of 15 minutes, and a minute
+        assert budget * 1_000 > fragment.core.computer.limits.ALARM_WALL_MS.to_u64() && budget > 300
+        assert settings[0..2] == egress_settings(config)?[..] // the egress beside it
+        // FIN-1077: its computers outlive the node's process, for its next start
+        assert settings.contains((KEEP_VAR, "1")) // the node keeps its computers
+        files.remove_dir_all(root)?
+    }
+}
+
+/// Goal (FIN-1237): the box gives its node the machine's memory less
+/// the computers' budget and the system's, and refuses a budget that
+/// leaves chats and pages too little, saying what to set; the node is
+/// told its share, and only a sound one. Valid: the guide's split (the
+/// machine less 8 GB for computers), the least share. Invalid: the
+/// lab's overfilled box (12 GiB of a 14 GiB machine), a budget past
+/// the machine, a machine too small for a box, an engine config with
+/// no budget, a meminfo with no total.
+test "the box splits its memory and refuses a split that overfills it" {
+    provide { task.Host } {
+        assert Split.of(65_536, 65_536 - 8_192)? == Split { machine_mib: 65_536, computers_mib: 57_344, node_mib: 6_144 }
+        assert Split.of(16_384, 16_384 - SYSTEM_MIB - NODE_MIN_MIB)?.node_mib == NODE_MIN_MIB // the least share
+        let lab = why(try Split.of(13_963, 12_288))
+        holds(lab.contains("leaves chats and pages 0 MiB") && lab.contains("at most 9867") && lab.contains(ENGINE_CONFIG), lab)
+        assert (try Split.of(8_192, 1 << 40)).is_err() // a budget past the machine
+        assert why(try Split.of(4_096, 0)).contains("before any computer")
+        // read as the box reads them
+        let root = scratch()
+        let (engine, meminfo) = (paths.join(root, "engine.json"), paths.join(root, "meminfo"))
+        wrote(meminfo, "MemTotal:       14298344 kB\nMemFree:          1024 kB\n")
+        wrote(engine, r#"{"memory_mib_max": 6144, "pull": true}"#)
+        assert memory_split(engine, meminfo)? == Split { machine_mib: 13_963, computers_mib: 6_144, node_mib: 5_771 }
+        wrote(engine, r#"{"memory_mib_max": 12288}"#)
+        assert why(try memory_split(engine, meminfo)).contains("at most 9867")
+        wrote(engine, r#"{"pull": true}"#)
+        assert why(try memory_split(engine, meminfo)).contains("names no \"memory_mib_max\"")
+        wrote(meminfo, "MemFree: 1024 kB\n")
+        assert why(try memory_split(engine, meminfo)).contains("MemTotal")
+        let config = a_config(root)
+        assert celld_settings(config, .Some(5_771))?.contains((MEMORY_VAR, "5771"))
+        assert !celld_settings(config, .None)?.any({ pair => pair.0 == MEMORY_VAR }) // a machine whose memory can't be read: celld finds its own
+        wrote(meminfo, "MemTotal:       14298344 kB\n")
+        assert machine_mib(meminfo)? == 13_963 // an unsound split's node is told the whole machine
+        files.remove_dir_all(root)?
+    }
+}

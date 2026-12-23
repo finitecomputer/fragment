@@ -1,0 +1,170 @@
+namespace proc_tests
+
+priv fn sh(move script: str) -> proc.Command {
+    proc.Command.new("sh").args(["-c", script])
+}
+
+priv fn text(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b)
+}
+
+priv fn says(got: Result<proc.Child, os.Error>) -> str {
+    match got {
+        .Ok(_) => "started",
+        .Err(e) => "$e",
+    }
+}
+
+test "a command's output, end and environment" {
+    provide { os.Host } {
+        let out = sh("echo out; echo err >&2; exit 3").output()?
+        assert text(out.stdout) == "out\n" && text(out.stderr) == "err\n"
+        assert !out.status.success() && out.status.code() == .Some(3) && "${out.status}" == "exit status: 3"
+        assert "${sh("kill -15 $$$$").status()?}" == "signal: 15 (SIGTERM)"
+        let told = sh("echo $$A-$$B-$$HOME; pwd").env("A", "1").env("A", "2").env("B", "x y").env_remove("HOME").current_dir("/").output()?
+        assert text(told.stdout) == "2-x y-\n/\n"
+        assert text(proc.Command.new("/usr/bin/env").env_clear().env("ONE", "1").output()?.stdout) == "ONE=1\n"
+        // its stdin is nothing, as output()'s is
+        assert proc.Command.new("cat").output()?.stdout.is_empty()
+    }
+}
+
+test "more than a pipe holds comes whole from both streams" {
+    provide { os.Host } {
+        let out = sh("i=0; while [ $$i -lt 3000 ]; do echo 0123456789012345678901234567890123456789; echo abcdefghijabcdefghijabcdefghijabcdefghij >&2; i=$$((i+1)); done").output()?
+        assert out.stdout.len() == 123_000 && out.stderr.len() == 123_000
+    }
+}
+
+test "a child that outlasts its limit is killed" {
+    provide { os.Host } {
+        let since = os.Instant.now()
+        assert sh("exec sleep 20").output_within(os.ms(100))?.is_none()
+        // one that closes its streams and lives on is not ended yet
+        assert sh("exec >/dev/null 2>&1; exec sleep 20").output_within(os.ms(100))?.is_none()
+        assert since.elapsed() < os.secs(5)
+        assert sh("echo quick").output_within(os.secs(10))? is .Some(out) && text(out.stdout) == "quick\n"
+    }
+}
+
+test "a started child is waited for, asked after and signalled" {
+    provide { os.Host } {
+        let child = sh("exec sleep 20").spawn()?
+        assert child.try_wait()?.is_none()
+        proc.signal(child.id(), 15)
+        assert child.wait()?.signal() == .Some(15)
+        assert child.try_wait()?.get()?.signal() == .Some(15)
+        child.kill()?
+        let other = sh("exec sleep 20").spawn()?
+        other.kill()?
+        assert "${other.wait()?}" == "signal: 9 (SIGKILL)"
+    }
+}
+
+test "what cannot start says why" {
+    provide { os.Host } {
+        assert says(try proc.Command.new("no-such-program").spawn()) == "No such file or directory (os error 2)"
+        assert says(try proc.Command.new("/etc/hosts").spawn()) == "Permission denied (os error 13)"
+    }
+}
+
+test "a program that is no program is told in the system's words" {
+    provide { os.Host } {
+        let file = "/tmp/blood-os-no-program-${os.pid()}"
+        files.write(file, [0x7f, 1, 2, 3])?
+        files.set_mode(file, 0o755)?
+        let direct = says(try proc.Command.new(file).spawn())
+        let forked = says(try proc.Command.new(file).process_group(0).spawn())
+        files.remove_file(file)?
+        assert direct == "Exec format error (os error 8)"
+        assert forked == direct
+        assert "${os.of(9999)}".contains("(os error 9999)")
+    }
+}
+
+test "a child of a group, a session, a user or signals of its own" {
+    provide { os.Host } {
+        let me = "${os.pid()}"
+        // as posix_spawn starts one, so does the fork: streams, words, folder, environment, refusals
+        let c = sh("echo \"$$0 $$A\"; pwd; cat; echo err >&2; exit 7").env("A", "x y").current_dir("/").process_group(0)
+        let out = c.output()?
+        assert text(out.stdout) == "sh x y\n/\n" && text(out.stderr) == "err\n" && out.status.code() == .Some(7)
+        assert says((try proc.Command.new("/no/such").process_group(0).spawn())) == "No such file or directory (os error 2)"
+        assert says((try sh("true").process_group(0).current_dir("/no/such").spawn())) == "No such file or directory (os error 2)"
+        assert says((try proc.Command.new("/etc/hosts").session().spawn())) == "Permission denied (os error 13)"
+        assert says((try sh("true").env("A", "b\0c").process_group(0).spawn())) == "nul byte found in provided data"
+        // its group is its own pid
+        let ids = text(sh("echo $$$$; ps -o pgid= -p $$$$").process_group(0).output()?.stdout).split_whitespace()
+        assert ids.len() == 2 && ids[0] == ids[1]
+        let inherited = text(sh("ps -o pgid= -p $$$$; ps -o pgid= -p $me").output()?.stdout).split_whitespace()
+        assert inherited.len() == 2 && inherited[0] == inherited[1]
+        // another user is root's to choose
+        if os.uid() == 0 {
+            assert text(sh("id -u; id -g; id -G").uid(65_534).gid(65_533).output()?.stdout) == "65534\n65533\n65533\n"
+        } else {
+            assert says((try sh("true").uid(0).spawn())) == "Operation not permitted (os error 1)"
+            assert text(sh("id -u").uid(os.uid()).output()?.stdout) == "${os.uid()}\n"
+        }
+        // the signals it ignores, and those it does not though we might
+        let ignores = sh("kill -HUP $$$$; echo still").ignoring([1]).output()?
+        assert text(ignores.stdout) == "still\n"
+        assert sh("kill -HUP $$$$; echo still").ignoring([1]).default_signals([15]).output()?.status.success()
+        assert "${sh("kill -HUP $$$$; echo still").default_signals([1]).output()?.status}" == "signal: 1 (SIGHUP)"
+        // a file of ours, under its number
+        let (from, to) = proc.pipe()?
+        let kept = sh("echo kept >&$to").keep_fd(to).status()?
+        proc.shut(to)
+        assert kept.success()
+        let buf = Vec.filled<u8>(16, 0)
+        assert std.os.Libc.read(from, mut buf)? == 5
+        proc.shut(from)
+    }
+}
+
+/// Goal: a child told how much a file may hold writes no more, and this
+/// process still may. Method: `dd` writes 64 KiB with 4,096 bytes allowed,
+/// SIGXFSZ ignored (its write fails) and not (the signal ends it); then
+/// this process writes 64 KiB beside it.
+test "a child's files end at its limit, and this process' do not" {
+    provide { os.Host } {
+        let dir = "${os.temp_dir()}/os-limit-${os.pid()}"
+        files.create_dir_all(dir)?
+        let write = "exec dd if=/dev/zero of=$dir/out bs=1024 count=64"
+        let sigxfsz = 25i32
+        let refused = sh("$write").limit_files(4096).ignoring([sigxfsz]).output()?
+        assert refused.status == proc.Status.Exited { code: 1 }
+        assert text(refused.stderr).contains("File too large")
+        assert files.read("$dir/out")?.len() == 4096
+        assert sh("$write").limit_files(4096).default_signals([sigxfsz]).output()?.status.signal() == .Some(sigxfsz)
+        files.write("$dir/ours", Vec.zeroed_u8(65536))?
+        assert files.read("$dir/ours")?.len() == 65536
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// Goal: a process that adopts orphans hears the end of a grandchild whose
+/// own parent is gone. Method: a shell starts a `sleep` and exits at once;
+/// this process then waits for both, each by its own end (on a Mac, which
+/// has no such adoption, for the shell alone, and is told so).
+test "an orphan below this process is its child, and its end is heard" {
+    provide { os.Host } {
+        let adopts = try system.adopt_orphans()
+        if adopts is .Err(e) {
+            assert !std.os.linux() && "$e".contains("not implemented")
+        }
+        let started = sh("sleep 0.2 >/dev/null & echo $!").output()?
+        let orphan = ints.u32_radix(text(started.stdout).trim(), 10)?
+        let shell = sh("exit 3").spawn()?
+        let heard: Vec<(u32, proc.Status)> = []
+        let since = os.Instant.now()
+        while since.elapsed() < 2_000_000_000 {
+            match proc.next_ended()? {
+                .Some(one) => heard.push(one),
+                .None => os.sleep_ms(5),
+            }
+        }
+        assert heard.any({ one => one.0 == shell.id() && one.1.code() == .Some(3) })
+        assert heard.any({ one => one.0 == orphan && one.1.success() }) == adopts.is_ok()
+        assert proc.next_ended()? is .None
+    }
+}

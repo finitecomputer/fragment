@@ -1,0 +1,119 @@
+/// JSON values as JavaScript reads them: what counts as true, what is the
+/// same, and the order an object's keys are walked in.
+namespace app
+
+/// Whether `if (v)` takes it; nothing there is `undefined`.
+pub fn truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Str { value } => !value.is_empty(),
+        .Number { .. } => v.as_f64() != .Some(0.0),
+        _ => true,
+    }
+}
+
+/// A whole number. (`js.of` reads one back from its text, as serde_json
+/// does: 24 KB of module.)
+pub fn number(n: i64) -> std.json.Value { .Number { value: std.json.Number { text: "$n" } } }
+
+/// `a === b`, of two values read apart: two objects are never the same.
+pub fn same(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => match (x, y) {
+            (.Null, .Null) => true,
+            (.Bool { value: p }, .Bool { value: q }) => p == q,
+            (.Str { value: p }, .Str { value: q }) => p == q,
+            (.Number { .. }, .Number { .. }) => x.as_f64() == y.as_f64(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// An object of these members, in the order JavaScript keeps them: those
+/// whose key is a whole number first, by its size, then the others as they
+/// came. A key is given once.
+pub fn object_of(pairs: [(str, std.json.Value)]) -> std.json.Value {
+    let o = std.json.object()
+    for p in ordered(pairs) { o.push(p.0, p.1.clone()) }
+    o.finish()
+}
+
+/// `{ ...v, [key]: x }`: `v` with `x` at `key`, in its place where it has
+/// one, else last.
+pub fn with(v: std.json.Value, key: str, x: std.json.Value) -> std.json.Value {
+    let (o, had) = (std.json.object(), false)
+    for p in js.members(v) {
+        let here = p.0 == key
+        had = had || here
+        o.push(p.0, if here { x.clone() } else { p.1.clone() })
+    }
+    if !had { o.push(key, x.clone()) }
+    o.finish()
+}
+
+/// `Object.entries(v)`; none of what is no object.
+pub fn entries(v: std.json.Value) -> Vec<(str, std.json.Value)> { ordered(js.members(v)) }
+
+@inline(never)
+priv fn ordered(pairs: [(str, std.json.Value)]) -> Vec<(str, std.json.Value)> {
+    let (numbers, others): (Vec<(u64, u64)>, Vec<u64>) = ([], [])
+    for i in 0..pairs.len {
+        let .Some(n) = place(pairs[i].0) else { others.push(i); continue }
+        let at = numbers.len()
+        while at > 0 && numbers[at - 1].0 > n { at -= 1 }
+        numbers.insert(at, (n, i)) ?? base.broken("a place in it is there")
+    }
+    let out: Vec<(str, std.json.Value)> = []
+    for n in numbers { out.push((pairs[n.1].0.clone(), pairs[n.1].1.clone())) }
+    for i in others { out.push((pairs[i].0.clone(), pairs[i].1.clone())) }
+    out
+}
+
+/// The place in a list `key` names, if it is one: a whole number below
+/// 2^32 - 1, as it is written.
+priv fn place(key: str) -> Option<u64> {
+    let b = std.bytes.of_str(key)
+    if b.is_empty() || b.len() > 10 || (b[0] == 48 && b.len() > 1) { return .None }
+    let n = 0u64
+    for c in b {
+        if c < 48 || c > 57 { return .None }
+        n = n * 10 + (c - 48).to_u64()
+    }
+    if n < 4_294_967_295 { .Some(n) } else { .None }
+}
+
+/// `Number.parseFloat(s)`, where that is a finite number: what `s` starts
+/// with that is one, after its white space.
+pub fn parse_float(s: str) -> Option<f64> {
+    let text = trim_start(s)
+    let b = std.bytes.of_str(text)
+    let sign = if !b.is_empty() && (b[0] == 45 || b[0] == 43) { 1u64 } else { 0 }
+    let whole = digits(b, sign)
+    let to = whole
+    let some = whole > sign
+    if whole < b.len() && b[whole] == 46 {
+        let after = digits(b, whole + 1)
+        if after > whole + 1 { to = after; some = true } else if some { to = whole }
+    }
+    if !some { return .None }
+    if to < b.len() && (b[to] == 101 || b[to] == 69) {
+        let from = if to + 1 < b.len() && (b[to + 1] == 45 || b[to + 1] == 43) { to + 2 } else { to + 1 }
+        let after = digits(b, from)
+        if after > from { to = after }
+    }
+    // std reads no number that starts with its dot, or with a plus
+    let from = if sign == 1 && b[0] == 43 { 1u64 } else { 0 }
+    let said = text[from..to].clone()
+    if b[sign] == 46 { said = "${if b[0] == 45 { "-" } else { "" }}0${text[sign..to]}" }
+    let x = std.num.parse_f64(said) catch { _ => return .None }
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+priv fn digits(b: [u8], from: u64) -> u64 {
+    let to = from
+    while to < b.len && b[to] >= 48 && b[to] <= 57 { to += 1 }
+    to
+}

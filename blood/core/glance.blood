@@ -1,0 +1,438 @@
+/// The operators' glance (`GET /api/admin/glance`; docs/api.md,
+/// Operators): what it asks the deployment's Workers Logs, through the
+/// Workers Observability query API, and how it reads the answers. Each
+/// number comes from lines the platform writes anyway, so no person's
+/// object is called to count it (Paul, 2026-11-04: "if anything has to
+/// route down to the users it's not worth building right now"):
+///
+/// - a computer is awake when its lines say so (`"phase": {"phase":
+///   "awake"}`): an awake computer's meter alarm runs at least every
+///   `computer::METER_EVERY_MS`, and each event it applies writes a line;
+/// - a computer is in trouble when its lines in the last day say it was
+///   failed (won't wake), that a save failed, or that its disk had less
+///   than `computer::ROOM_TOLD_MAX` of room (`computer::room`);
+/// - why a save failed is its line's own words (the lifecycle's
+///   `Event::SaveFailed`'s `why`), the newest of each computer's among the
+///   newest lines read (`WHYS_READ_MAX`), shown short and with a person's
+///   paths left out (`why`).
+///
+/// Every query counts this deployment's Worker's lines alone
+/// (`$workers.scriptName`): an account holds other deployments (a
+/// preview's account, its branches'), whose computers' ids are hashes of
+/// the same people.
+///
+/// The page asks again every minute, from each tab and operator, and the
+/// account's query API is limited per account: the admin keeps a read for
+/// `LOGS_FRESH_MS`, and, when a newer one fails, stands on it for up to
+/// `LOGS_KEPT_MS`, its age and why shown (`kept`; cell/src/glance.rs).
+namespace fragment.core.glance
+
+/// "Now": the last ten minutes, twice an awake computer's meter alarm.
+pub const NOW_MS: i64 = 10 * 60_000
+/// A day, and a week (the logs keep seven days).
+pub const DAY_MS: i64 = 24 * 3_600_000
+pub const WEEK_MS: i64 = 7 * DAY_MS
+/// The operator's midnight is at most this long ago (a day, and an hour
+/// for a clock that moved).
+pub const DAY_START_MAX_MS: i64 = DAY_MS + 3_600_000
+/// The newest people listed.
+pub const NEW_PEOPLE_MAX: u32 = 50
+/// The groups one grouped query answers: computers awake in a week, or in
+/// trouble in a day. A week with more is counted as this many, at least.
+pub const GROUPS_MAX: u32 = 1_000
+/// Computers in trouble listed, the most lines first.
+pub const TROUBLE_MAX: u64 = 100
+/// Failed saves' lines read for their reasons, at most: the events
+/// themselves, each a couple of KB, well within the cell's bound on an
+/// answer (`OBSERVABILITY_ANSWER_MAX_BYTES`, 1 MiB). A computer failing
+/// all day writes about a hundred (its retries back off to every 15
+/// minutes); a computer whose last failure is older than these shows none.
+pub const WHYS_READ_MAX: u32 = 100
+/// A save's reason, as the glance shows it, at most (cut at a character).
+pub const WHY_MAX_BYTES: u64 = 160
+/// A reason read, at most: a longer one is left out whole (`why`).
+pub const WHY_READ_MAX_BYTES: u64 = 4096
+/// What the queries are named in Cloudflare's own records.
+pub const QUERY_ID: str = "fragment-admin-glance"
+/// A Worker's name, at most (Cloudflare's own limit).
+pub const SCRIPT_MAX_BYTES: u64 = 63
+
+/// Whether `name` is a Worker's name a query may name: 1 to
+/// `SCRIPT_MAX_BYTES` of a-z, 0-9 and dashes inside (`fragment`,
+/// `fragment-preview`), so it goes into a query as it is.
+pub fn valid_script(name: str) -> bool {
+    !name.is_empty()
+        && name.len() <= SCRIPT_MAX_BYTES
+        && !name.starts_with("-")
+        && !name.ends_with("-")
+        && base.bytes(name).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+}
+
+// an awake computer writes a line at least twice in a now
+priv const HOLDS_1: () = { assert NOW_MS >= 2 * fragment.core.computer.limits.METER_EVERY_MS }
+
+/// Each question the glance asks, one query each.
+@derive(Copy, Eq)
+pub enum Question {
+    /// Distinct computers awake in the last `NOW_MS`, and since the day's start.
+    AwakeNow,
+    AwakeToday,
+    /// The computers awake in the last week, by computer: its count, and
+    /// whether a new person's came up.
+    AwakeWeek,
+    /// The computers whose lines in the last day said each trouble, by computer.
+    WontWake,
+    SavesFailing,
+    DiskFilling,
+    /// The newest lines that said a save failed (at most `WHYS_READ_MAX`):
+    /// the lines themselves, for their reasons and when.
+    SaveWhys,
+}
+
+pub const Question.ALL: [Question; 7] = [
+    Question.AwakeNow,
+    Question.AwakeToday,
+    Question.AwakeWeek,
+    Question.WontWake,
+    Question.SavesFailing,
+    Question.DiskFilling,
+    Question.SaveWhys,
+]
+
+/// The query API's body for it, over `script`'s lines (this
+/// deployment's Worker), at `now_ms`, the day starting at
+/// `day_start_ms`: one template for all (a body of `json!` for each
+/// cost the cell's Wasm some 4 KB more).
+pub fn Question.body(move me: Question, script: str, now_ms: i64, day_start_ms: i64) -> std.json.Value {
+    assert valid_script(script) // a Worker's name is checked as the config is read
+    assert (try day_start(.Some(day_start_ms), now_ms)).is_ok() // the day's start is checked
+    // its one filter (key, operation, type, value as JSON), what it
+    // asks (a distinct count of a key, lines by computer, or the lines
+    // themselves), and from when
+    let awake: (str, str, str, str) = ("phase.phase", "eq", "string", "\"awake\"")
+    let save_failed: (str, str, str, str) = ("event.event", "eq", "string", "\"save_failed\"")
+    // told at ROOM_TOLD_MAX or less: lt one more (the query has no lte)
+    let disk = "${(fragment.core.computer.disk.ROOM_TOLD_MAX + 1)}"
+    let (filter, asks, from) = match me {
+        .AwakeNow => (awake, Asks.Uniq("computer"), now_ms - NOW_MS),
+        .AwakeToday => (awake, Asks.Uniq("computer"), day_start_ms),
+        .AwakeWeek => (awake, Asks.ByComputer, now_ms - WEEK_MS),
+        .WontWake => (("phase.phase", "eq", "string", "\"failed\""), Asks.ByComputer, now_ms - DAY_MS),
+        .SavesFailing => (save_failed, Asks.ByComputer, now_ms - DAY_MS),
+        .DiskFilling => (("disk.room", "lt", "number", disk), Asks.ByComputer, now_ms - DAY_MS),
+        .SaveWhys => (save_failed, Asks.Lines, now_ms - DAY_MS),
+    }
+    let (key, op, kind, value) = filter
+    let (view, limit, asked) = match asks {
+        .Uniq(k) => ("calculations", GROUPS_MAX, ",\"calculations\":[{\"operator\":\"uniq\",\"key\":\"$k\",\"alias\":\"n\"}]"),
+        .ByComputer => ("calculations", GROUPS_MAX, r#","calculations":[{"operator":"count","alias":"n"}],"groupBys":[{"type":"string","value":"computer"}]"#),
+        .Lines => ("events", WHYS_READ_MAX, ""),
+    }
+    let body = "{\"queryId\":\"$QUERY_ID\",\"timeframe\":{\"from\":$from,\"to\":$now_ms},\"view\":\"$view\",\"limit\":$limit,\"parameters\":{\"datasets\":[\"cloudflare-workers\"],\"filters\":[{\"key\":\"$$workers.scriptName\",\"operation\":\"eq\",\"type\":\"string\",\"value\":\"$script\"},{\"key\":\"$key\",\"operation\":\"$op\",\"type\":\"$kind\",\"value\":$value}]$asked}}"
+    base.sure((try js.parse(body)), "a glance's query is JSON")
+}
+
+priv enum Asks {
+    Uniq(str),
+    ByComputer,
+    Lines,
+}
+
+priv fn owned(s: Option<str>) -> Option<str> {
+    s.clone()
+}
+
+/// Rust's `v as u64` of a number no less than 0: past the largest, the
+/// largest.
+priv fn whole(v: f64) -> u64 {
+    if v >= 18_446_744_073_709_551_615.0 { u64.MAX } else { v.to_u64() }
+}
+
+/// An answer's result, or the API's own error.
+priv fn result(answer: std.json.Value) -> std.json.Value fails { base.Oops } {
+    if js.at(answer, "success").as_bool() != .Some(true) {
+        let errors = std.text.join(seq.filter_map(js.items(js.at(answer, "errors")), { e => owned(js.at(e, "message").as_str()) }), "; ")
+        fail base.oops(if errors.is_empty() { "the logs answered no result" } else { errors })
+    }
+    js.at(answer, "result")
+}
+
+/// The aggregates of an answer's one calculation, or why it is none: the
+/// API's own error, or a shape it does not have.
+priv fn aggregates(answer: std.json.Value) -> Vec<std.json.Value> fails { base.Oops } {
+    let calculations = js.items(js.at(result(answer)?, "calculations"))
+    // a calculation over no lines answers no aggregate
+    if calculations.is_empty() { return [] }
+    js.array(js.at(calculations[0], "aggregates")) ?? fail base.oops("the logs answered a calculation with no aggregates")
+}
+
+/// A distinct count's answer: its value (none over no lines: 0).
+pub fn uniq_of(answer: std.json.Value) -> u64 fails { base.Oops } {
+    let found = aggregates(answer)?
+    if found.is_empty() { return 0 }
+    let value = js.at(found[0], "value")
+    let n = value.as_f64().filter({ v => v >= 0.0 }) ?? fail base.oops("a distinct count is a number, not ${shape.text(value)}")
+    whole(n)
+}
+
+/// A count by computer's answer: each computer and its lines, at most
+/// `GROUPS_MAX`.
+pub fn by_computer_of(answer: std.json.Value) -> Vec<(str, u64)> fails { base.Oops } {
+    let groups = aggregates(answer)?
+    groups.truncate(GROUPS_MAX.to_u64())
+    let out: Vec<(str, u64)> = []
+    for a in groups {
+        let group = js.items(js.at(a, "groups")).find({ g => js.at(g, "key").as_str() == .Some("computer") }) ?? std.json.Value.Null
+        let computer = js.at(group, "value").as_str() ?? ""
+        if !computer.starts_with("computer:") { fail base.oops("a group names no computer: ${shape.text(a)}") }
+        let value = js.at(a, "value")
+        let lines = value.as_f64().filter({ v => v >= 0.0 }) ?? fail base.oops("a count is a number, not ${shape.text(value)}")
+        out.push((computer, whole(lines)))
+    }
+    out
+}
+
+/// The lines' answer (`Question::SaveWhys`): each computer's newest
+/// failed save's reason, as the glance shows it (`why`), and when (ms), in
+/// the order each computer was first read. The lines come in the API's
+/// order, which this does not count on for which is newest. A line of no computer or no reason is no row's: passed
+/// over. An answer of another shape says why.
+pub fn whys_of(answer: std.json.Value) -> Vec<(str, i64, str)> fails { base.Oops } {
+    let events = js.at(result(answer)?, "events")
+    if !events.is_object() {
+        fail base.oops("the logs answered no events")
+    }
+    let said = js.at(events, "events")
+    // none matched: the list is left out
+    if said.is_null() { return [] }
+    let lines = js.array(said) ?? fail base.oops("the logs' events are a list, not ${shape.text(said)}")
+    lines.truncate(WHYS_READ_MAX.to_u64())
+    // a list, not a map: at most `WHYS_READ_MAX` lines, and a map's code
+    // costs the cell's Wasm more than the scan does
+    let newest: Vec<(str, i64, str)> = []
+    for e in lines {
+        let stamp = js.at(e, "timestamp")
+        let at = stamp.as_i64() ?? fail base.oops("a line's timestamp is its ms, not ${shape.text(stamp)}")
+        let line = js.at(e, "source")
+        let computer = js.at(line, "computer").as_str() ?? ""
+        if !computer.starts_with("computer:") { continue }
+        let .Some(said) = owned(js.at(js.at(line, "event"), "why").as_str()) else { continue }
+        match newest.find_index({ n => n.0 == computer }) {
+            .Some(i) => {
+                if at > newest[i].1 { newest[i] = (computer, at, said) }
+            }
+            .None => newest.push((computer, at, said)),
+        }
+    }
+    newest.map({ n => (n.0.clone(), n.1, why(n.2)) })
+}
+
+/// An OS error's own words, as Rust's `io::Error` writes Linux's
+/// (`strerror`): the only words a reason keeps after a path.
+priv const OS_ERRORS: [str; 24] = [
+    "Operation not permitted",
+    "No such file or directory",
+    "Input/output error",
+    "Resource temporarily unavailable",
+    "Permission denied",
+    "Device or resource busy",
+    "File exists",
+    "Invalid cross-device link",
+    "Not a directory",
+    "Is a directory",
+    "Invalid argument",
+    "Too many open files in system",
+    "Too many open files",
+    "File too large",
+    "No space left on device",
+    "Read-only file system",
+    "Too many links",
+    "Broken pipe",
+    "File name too long",
+    "Directory not empty",
+    "Connection reset by peer",
+    "Connection timed out",
+    "Stale file handle",
+    "Disk quota exceeded",
+]
+
+/// An errno's name, as the Sandbox SDK writes a file error's detail when
+/// its shim said no more.
+priv const ERRNOS: [str; 20] = [
+    "EPERM", "ENOENT", "EIO", "EAGAIN", "EACCES", "EBUSY", "EEXIST", "EXDEV", "ENOTDIR", "EISDIR", "EINVAL", "ENFILE", "EMFILE", "EFBIG", "ENOSPC", "EROFS", "EPIPE", "ENAMETOOLONG", "ENOTEMPTY", "EDQUOT",
+]
+
+/// A failed save's reason as the glance shows it: the platform's words,
+/// never a person's file names (a backup's error may name a file it could
+/// not read, and a name may hold any mark, so no delimiter can say where
+/// it ends: `/data/work Tax Return.pdf` is a file of /data's). Shown whole
+/// are a reason with no path, and the platform's own forms: a backup past
+/// its bound (`the backup of <dir>: no answer within N ms`), and the
+/// Sandbox SDK's `backup '<dir>': <detail>` whose detail is a listed OS
+/// error's words, an errno's name or R2's count (`<dir>` one of
+/// `SAVED_DIRS`). Any other reason with a path is left out whole (the
+/// SDK's keeping its `backup`), but for a listed OS error's words after
+/// its last `": "`; one longer than `WHY_READ_MAX_BYTES` is left out whole,
+/// as a cut could hide its path or make a platform form. When in doubt, it
+/// is cut. Its spaces are one, and it is at most `WHY_MAX_BYTES`, cut at a
+/// character.
+pub fn why(raw: str) -> str {
+    if raw.len() > WHY_READ_MAX_BYTES {
+        return "…"
+    }
+    let text = std.text.join(base.words(raw), " ")
+    let out = shown(text)
+    if out.len() > WHY_MAX_BYTES {
+        out = "${fragment.core.search.cut(out, WHY_MAX_BYTES - "…".len())}…"
+    }
+    assert out.len() <= WHY_MAX_BYTES // a reason shown is short
+    out
+}
+
+/// A lifecycle line's event or phase (`{"event": …, "why": …}`, `{"phase":
+/// …, "why": …}`) as the Computer writes it always, its health (FIN-1108):
+/// a failed save's reason as the glance shows it (`why`, which
+/// `Question::SaveWhys` reads), any other reason only said to be (a guest's
+/// words may name a person's file, with no `/` to tell it by). The whole
+/// reason only while its owner lets Finite diagnose it. An agent's awake
+/// hold (FIN-1198) is its activity: which agent asked, and its own words
+/// why (`agent`, `reason`), only said to be.
+pub fn unpathed(move v: std.json.Value) -> std.json.Value {
+    let save = js.at(v, "event").as_str() == .Some("save_failed")
+    if owned(js.at(v, "why").as_str()) is .Some(w) {
+        js.put(mut v, "why", if save { js.text(why(w)) } else { js.yes(true) })
+    }
+    for key in ["agent", "reason"] {
+        if js.at(v, key).as_str().is_some() {
+            js.put(mut v, key, js.yes(true))
+        }
+    }
+    v
+}
+
+/// `why`'s words, before its bound.
+priv fn shown(text: str) -> str {
+    // the platform's: a backup of a saved directory past its bound
+    let overdue = false
+    for d in fragment.core.computer.held.SAVED_DIRS {
+        if after(text, "the backup of $d: no answer within ") is .Some(t) && (try t.strip_suffix(" ms")) is .Ok(ms) && digits(ms, 10) {
+            overdue = true
+        }
+    }
+    if overdue || !text.contains("/") {
+        return "$text"
+    }
+    // the Sandbox SDK's, of a saved directory: whole only when its detail is the platform's own
+    let sdk = seq.find_map(fragment.core.computer.held.SAVED_DIRS, { d => after(text, "backup '$d': ") })
+    match sdk {
+        .Some(detail) => {
+            if os_error(detail) || seq.has(ERRNOS, detail) || r2_count(detail) { "$text" } else { "backup …${os_error_after(detail)}" }
+        }
+        .None => "…${os_error_after(text)}",
+    }
+}
+
+/// What follows `prefix` in `text`.
+priv fn after(text: str, prefix: str) -> Option<str> {
+    (try text.strip_prefix(prefix)).ok()
+}
+
+/// Whether `n` is 1 to `most` digits.
+priv fn digits(n: str, most: u64) -> bool {
+    n.len() >= 1 && n.len() <= most && base.bytes(n).all({ b => std.text.is_ascii_digit(b) })
+}
+
+/// After a reason left out: `": "` and a listed OS error's own words,
+/// when its last `": "` is followed by just those; else nothing.
+priv fn os_error_after(text: str) -> str {
+    let words = match base.rsplit_once(text, ": ") {
+        .Some((_, words)) => words,
+        .None => return "",
+    }
+    if os_error(words) { ": $words" } else { "" }
+}
+
+/// Whether `words` are an OS error's own: one of `OS_ERRORS` and its code
+/// (`No space left on device (os error 28)`).
+priv fn os_error(words: str) -> bool {
+    let .Some((said, code)) = (try words.strip_suffix(")")).ok().and_then({ move w => base.rsplit_once(w, " (os error ") }) else { return false }
+    seq.has(OS_ERRORS, said) && digits(code, 3)
+}
+
+/// Whether `detail` is the Sandbox SDK's count of a backup R2 kept short
+/// (`R2 stored 10 bytes, but the container uploaded 12`).
+priv fn r2_count(detail: str) -> bool {
+    let .Some(counts) = after(detail, "R2 stored ") else { return false }
+    let .Some((a, b)) = base.split_once(counts, " bytes, but the container uploaded ") else { return false }
+    digits(a, 20) && digits(b, 20)
+}
+
+/// The computers in trouble: each kind's, by computer, the most lines
+/// first (a kind before another at the same count), at most `TROUBLE_MAX`.
+pub fn troubles<K: Copy + Ord>(move kinds: Vec<(K, Vec<(str, u64)>)>) -> Vec<(str, K, u64)> {
+    let all: Vec<(str, K, u64)> = []
+    for (kind, rows) in move kinds {
+        for (computer, lines) in move rows {
+            all.push((computer, kind, lines))
+        }
+    }
+    all.sort_by({ a, b => b.2.cmp(a.2).then(a.1.cmp(b.1)).then(a.0.cmp(b.0)) })
+    all.truncate(TROUBLE_MAX)
+    all
+}
+
+/// The day's start an operator names (their midnight, `dayStart`), or,
+/// unnamed, the UTC day's: refused past `DAY_START_MAX_MS` ago, or ahead.
+pub fn day_start(named: Option<i64>, now_ms: i64) -> i64 fails { base.Oops } {
+    match named {
+        .None => now_ms - std.i64.rem_floor(now_ms, DAY_MS),
+        // checked: an `at` far below zero would overflow `now_ms - at`
+        .Some(at) => {
+            if (try now_ms.checked_sub(at)) is .Ok(ago) && ago >= 0 && ago <= DAY_START_MAX_MS { return at }
+            fail base.oops("dayStart is the start of today, at most a day and an hour ago, not $at")
+        }
+    }
+}
+
+/// The questions asked at once, at most: all of them at once met the
+/// account's query limit (a 429) on their own.
+pub const QUERIES_AT_ONCE_MAX: u64 = 3
+/// How long a read of the logs' numbers stands before a load reads them
+/// again: twice the page's minute, so a problem new in the logs shows
+/// within two minutes, and every tab and operator open in that time is
+/// answered from one read (2026-11-20: nine queries a load, each tab each
+/// minute, hit the account's query limit, a 429).
+pub const LOGS_FRESH_MS: i64 = 2 * 60_000
+/// How long a read is kept to stand in for a newer one that fails (a 429,
+/// an outage), its age and the newer one's failure shown beside it.
+pub const LOGS_KEPT_MS: i64 = 3_600_000
+// a read goes stale before it is let go, within a day
+priv const HOLDS_2: () = { assert LOGS_FRESH_MS < LOGS_KEPT_MS && LOGS_KEPT_MS <= DAY_MS }
+
+/// What a load makes of a read kept from `at`, at `now_ms`.
+@derive(Copy, Eq)
+pub enum Kept {
+    /// Answered as it is, its age shown.
+    Fresh,
+    /// Read again; answered only when that read fails, with why.
+    Stale,
+    /// Never answered: past `LOGS_KEPT_MS`, or from a time ahead of any
+    /// clock's (not a read of ours).
+    Gone,
+}
+
+pub fn kept(at: i64, now_ms: i64) -> Kept {
+    // checked: a kept `at` is read back from the cache, so any i64
+    let .Ok(age) = (try now_ms.checked_sub(at)) else { return Kept.Gone }
+    // another isolate's clock may run a little ahead of this one's
+    if age < -LOGS_FRESH_MS {
+        Kept.Gone
+    } else if age < LOGS_FRESH_MS {
+        Kept.Fresh
+    } else if age < LOGS_KEPT_MS {
+        Kept.Stale
+    } else {
+        Kept.Gone
+    }
+}
+

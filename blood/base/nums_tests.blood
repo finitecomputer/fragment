@@ -1,0 +1,41 @@
+namespace nums
+
+test "what does not fit is none" {
+    assert to_u8(255) == .Some(255u8) && to_u8(256).is_none()
+    assert to_u32(4_294_967_295) == .Some(4_294_967_295u32) && to_u32(4_294_967_296).is_none()
+    assert to_i64(9_223_372_036_854_775_807) == .Some(9_223_372_036_854_775_807i64) && to_i64(9_223_372_036_854_775_808).is_none()
+    assert to_u64(0) == .Some(0u64) && to_u64(-1).is_none()
+    assert small(4_294_967_295) == .Some(4_294_967_295u32) && small(4_294_967_296).is_none() && small(-1).is_none()
+}
+
+test "bytes read highest first" {
+    assert from_be([1u8, 2]) == 258
+    assert from_be([0xFFu8, 0, 0, 1]) == 0xFF00_0001
+    assert from_be([0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]) == 18_446_744_073_709_551_615
+}
+
+test "a radix reads as Rust's from_str_radix" {
+    assert in_radix("1f", 16, 255) == .Some(31u64) && in_radix("FF", 16, 255) == .Some(255u64)
+    assert in_radix("+7", 8, 255) == .Some(7u64)
+    for bad in ["", "+", "-1", "8", " 7", "7 "] { assert in_radix(bad, 8, 255).is_none() }
+    assert in_radix("100", 16, 255).is_none()
+    assert in_radix("ffffffffffffffff", 16, 18_446_744_073_709_551_615) == .Some(18_446_744_073_709_551_615u64)
+    assert in_radix("10000000000000000", 16, 18_446_744_073_709_551_615).is_none()
+}
+
+test "scaled is exact past 64 bits" {
+    assert scaled(18_446_744_073_709_551_615, 3_600_000, 3_600_000) == .Some(18_446_744_073_709_551_615u64)
+    assert scaled(18_446_744_073_709_551_615, 2, 1).is_none()
+    assert scaled(10, 3, 4) == .Some(7u64)
+}
+
+test "a division rounded up" {
+    assert (nums.div_ceil(0, 3), nums.div_ceil(1, 3), nums.div_ceil(3, 3), nums.div_ceil(4, 3)) == (0, 1, 1, 2)
+    assert nums.div_ceil(u64.MAX, 2) == 0x8000_0000_0000_0000
+}
+
+test "a number's bytes, the highest first" {
+    assert nums.be32(0x0102_0304) == [1u8, 2, 3, 4] && nums.be32(u32.MAX) == [255u8, 255, 255, 255]
+    assert nums.be64(0x0102_0304_0506_0708) == [1u8, 2, 3, 4, 5, 6, 7, 8]
+    assert nums.from_be(nums.be64(1_790_000_000_123)) == 1_790_000_000_123
+}

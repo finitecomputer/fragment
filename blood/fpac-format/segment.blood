@@ -1,0 +1,274 @@
+/// Segments: the extents one flush shipped.
+namespace fpac_format
+
+pub const SEGMENT_MAGIC: [u8; 8] = b"FPACSEG1"
+pub const PAGE_MAGIC: [u8; 8] = b"FPACMAP1"
+/// The third checkpoint format: a crash pack beside the boot pack, and
+/// the map pages the last boot touched.
+pub const CHECKPOINT_MAGIC: [u8; 8] = b"FPACCKP3"
+/// The second pack format: each entry names its extent's place (P5's lazy
+/// map pages: a pack's extents need no page).
+pub const PACK_MAGIC: [u8; 8] = b"FPACPAK2"
+pub const VERSION: u32 = 1
+pub const LAST_OF_CUT: u32 = 1
+
+/// One extent in a segment: its number on the disk, where its image is in
+/// the object (`len` 0 for a zeroed extent, which has none), its sum64.
+@derive(Copy, Eq)
+pub struct Entry {
+    pub extent: u64,
+    pub offset: u32,
+    pub len: u32,
+    pub sum: u64,
+}
+
+@derive(Eq)
+pub struct SegmentHeader {
+    pub id: SegId,
+    /// The link this segment follows.
+    pub base: Link,
+    /// The flush this segment is part of; a flush bigger than one segment
+    /// counts only when its last segment is there.
+    pub cut: u64,
+    pub last_of_cut: bool,
+    pub entries: Vec<Entry>,
+    /// The header's own SHA-256 (its last 32 bytes): what the next
+    /// segment's base names, so a replay checks the chain from headers.
+    pub seal: [u8; 32],
+}
+
+/// Whether each of `n` things is `before` the next.
+priv fn rising(n: u64, before: (u64, u64) -> bool) -> bool {
+    let i = 1
+    while i < n {
+        if !before(i - 1, i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Sixteen bytes of a slice, as a tag.
+priv fn tag_of(b: [u8]) -> [u8; 16] {
+    let tag = [0u8; 16]
+    std.slice.copy_bytes(mut tag, b)
+    tag
+}
+
+/// The link a segment after this one follows.
+pub fn SegmentHeader.link(me: SegmentHeader) -> Link {
+    Link { epoch: me.id.epoch, seq: me.id.seq, sum: me.seal }
+}
+
+pub fn SegmentHeader.header_len(me: SegmentHeader) -> u64 {
+    segment_header_len(me.entries.len())
+}
+
+pub fn segment_header_len(count: u64) -> u64 {
+    fpac_format.limits.SEGMENT_FIXED_BYTES.to_u64() + count * fpac_format.limits.SEGMENT_ENTRY_BYTES.to_u64() + 32
+}
+
+/// An extent to ship: its number and its bytes, or `None` for zeros. (The
+/// Rust borrows them; a list of borrowed bytes can't be collected here.)
+pub struct Image {
+    pub extent: u64,
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// A segment's object. `images` are in ascending extent order, each
+/// extent once, at most `SEGMENT_EXTENTS_MAX`.
+pub fn encode_segment(id: SegId, base: Link, cut: u64, last_of_cut: bool, images: [Image]) -> Vec<u8> {
+    assert id.epoch > 0 && id.seq > 0
+    assert !images.is_empty() && images.len() <= fpac_format.limits.SEGMENT_EXTENTS_MAX.to_u64()
+    assert rising(images.len(), { a, b => images[a].extent < images[b].extent }) // ascending, each once
+    let header = segment_header_len(images.len())
+    let offset = header.to_u32()
+    let entries: Vec<Entry> = Vec.with_capacity(images.len())
+    for i in images {
+        match i.bytes {
+            .Some(b) => {
+                entries.push(Entry { extent: i.extent, offset, len: fpac_format.limits.EXTENT_BYTES, sum: sum64(b) })
+                offset += fpac_format.limits.EXTENT_BYTES
+            }
+            .None => entries.push(Entry { extent: i.extent, offset: 0, len: 0, sum: 0 }),
+        }
+    }
+    let w = fpac_format.wire.W { out: Vec.with_capacity(offset.to_u64()) }
+    write_segment_header(mut w, id, base, cut, last_of_cut, entries)
+    for i in images {
+        if i.bytes is .Some(b) {
+            w.bytes(b)
+        }
+    }
+    assert w.out.len() == offset.to_u64()
+    w.out
+}
+
+/// A segment's header alone, sealed: the bytes a decoded header came
+/// from, when they were canonical (the fuzz targets' round trip).
+pub fn encode_segment_header(h: SegmentHeader) -> Vec<u8> {
+    let w = fpac_format.wire.W { out: Vec.with_capacity(h.header_len()) }
+    write_segment_header(mut w, h.id, h.base, h.cut, h.last_of_cut, h.entries)
+    w.out
+}
+
+/// A sealed segment's header bytes: its clear prefix, its plain header,
+/// the header's tag. Its first image follows.
+pub fn sealed_segment_header_len(count: u64) -> u64 {
+    fpac_format.seal.SEALED_PREFIX_BYTES.to_u64() + segment_header_len(count) + fpac_format.seal.TAG_BYTES.to_u64()
+}
+
+/// A segment's object, sealed (seal.rs): each image sealed at its place,
+/// its tag after it and its sum the tag's first 8 bytes; the header sealed
+/// under the segment's name.
+pub fn encode_segment_sealed(s: fpac_format.seal.Sealer, id: SegId, base: Link, cut: u64, last_of_cut: bool, images: [Image]) -> Vec<u8> {
+    assert !images.is_empty() && images.len() <= fpac_format.limits.SEGMENT_EXTENTS_MAX.to_u64()
+    let header = sealed_segment_header_len(images.len())
+    let offset = header.to_u32()
+    let sealed: Vec<Vec<u8>> = []
+    let entries: Vec<Entry> = Vec.with_capacity(images.len())
+    for i in images {
+        match i.bytes {
+            .Some(b) => {
+                assert b.len() == fpac_format.limits.EXTENT_BYTES.to_u64()
+                let c = std.slice.to_vec(b)
+                let tag = s.seal_detached(fpac_format.seal.Place.Image { seg: id, extent: i.extent, offset }, mut c)
+                c.push_bytes(tag)
+                entries.push(Entry { extent: i.extent, offset, len: fpac_format.limits.EXTENT_BYTES, sum: fpac_format.seal.Sealer.sum_of(tag) })
+                sealed.push(c)
+                offset += fpac_format.seal.SEALED_EXTENT_BYTES
+            }
+            .None => entries.push(Entry { extent: i.extent, offset: 0, len: 0, sum: 0 }),
+        }
+    }
+    let w = fpac_format.wire.W { out: Vec.with_capacity(offset.to_u64()) }
+    w.bytes(fpac_format.seal.SEGMENT_SEALED_MAGIC)
+    w.u32(images.len().to_u32())
+    w.u32(0)
+    // the plain header on its own: its SHA-256 covers it alone
+    let plain = fpac_format.wire.W { out: Vec.with_capacity(segment_header_len(entries.len())) }
+    write_segment_header(mut plain, id, base, cut, last_of_cut, entries)
+    let tag = s.seal_detached(fpac_format.seal.Place.Object(segment_name(id)), mut plain.out)
+    w.bytes(plain.out)
+    w.bytes(tag)
+    assert w.out.len() == header
+    for c in sealed {
+        w.bytes(c)
+    }
+    assert w.out.len() == offset.to_u64()
+    w.out
+}
+
+/// A sealed segment's header, from a prefix of its object at least as
+/// long as its header (`SEGMENT_HEADER_BYTES_MAX + SEALED_PREFIX_BYTES +
+/// TAG_BYTES` reads any): `id` is the segment asked for, which its seal
+/// binds.
+pub fn decode_segment_header_sealed(s: fpac_format.seal.Sealer, id: SegId, b: [u8]) -> SegmentHeader fails { FormatError } {
+    let r = fpac_format.wire.R { b, at: 0, what: "a sealed segment" }
+    if r.take(8)? != fpac_format.seal.SEGMENT_SEALED_MAGIC {
+        fail FormatError.Magic("a sealed segment")
+    }
+    let count = r.u32()?
+    if r.u32()? != 0 {
+        fail FormatError.Layout("a sealed segment's reserved field")
+    }
+    if count == 0 || count > fpac_format.limits.SEGMENT_EXTENTS_MAX {
+        fail FormatError.Limit("a segment's extents")
+    }
+    let end = sealed_segment_header_len(count.to_u64())
+    let plain = std.slice.to_vec(r.take(segment_header_len(count.to_u64()))?)
+    let tag: [u8; 16] = tag_of(r.take(fpac_format.seal.TAG_BYTES.to_u64())?)
+    s.open_detached(fpac_format.seal.Place.Object(segment_name(id)), mut plain, tag)?
+    let h = decode_segment_header_placed(plain, .Some(end.to_u32()), fpac_format.seal.SEALED_EXTENT_BYTES)?
+    if h.id != id || h.entries.len() != count.to_u64() {
+        fail FormatError.Layout("a sealed segment names itself otherwise")
+    }
+    h
+}
+
+pub fn write_segment_header(mut w: fpac_format.wire.W, id: SegId, base: Link, cut: u64, last_of_cut: bool, entries: [Entry]) {
+    assert id.epoch > 0 && id.seq > 0
+    assert !entries.is_empty() && entries.len() <= fpac_format.limits.SEGMENT_EXTENTS_MAX.to_u64()
+    assert rising(entries.len(), { a, b => entries[a].extent < entries[b].extent }) // ascending, each once
+    assert w.out.is_empty() // a header's SHA-256 covers it alone
+    let start = w.out.len()
+    w.bytes(SEGMENT_MAGIC)
+    w.u32(VERSION)
+    w.u32(if last_of_cut { LAST_OF_CUT } else { 0 })
+    w.u64(id.epoch)
+    w.u64(id.seq)
+    w.u64(base.epoch)
+    w.u64(base.seq)
+    w.bytes(base.sum)
+    w.u64(cut)
+    w.u32(entries.len().to_u32())
+    w.u32(0)
+    assert w.out.len() - start == fpac_format.limits.SEGMENT_FIXED_BYTES.to_u64()
+    for e in entries {
+        assert e.extent < fpac_format.limits.EXTENTS_MAX
+        w.u64(e.extent)
+        w.u32(e.offset)
+        w.u32(e.len)
+        w.u64(e.sum)
+    }
+    w.seal()
+    assert w.out.len() - start == segment_header_len(entries.len())
+}
+
+/// A segment's header, from a prefix of its object at least as long as
+/// the header (a replay fetches `SEGMENT_HEADER_BYTES_MAX`, or less of a
+/// smaller object).
+pub fn decode_segment_header(b: [u8]) -> SegmentHeader fails { FormatError } {
+    decode_segment_header_placed(b, .None, fpac_format.limits.EXTENT_BYTES)?
+}
+
+/// A plain header whose images start at `first` (its own end when None)
+/// and are `stride` apart: a plain segment's (64 KiB), or a sealed one's
+/// (64 KiB and a tag, after the sealed header).
+pub fn decode_segment_header_placed(b: [u8], first: Option<u32>, stride: u32) -> SegmentHeader fails { FormatError } {
+    let r = fpac_format.wire.R { b, at: 0, what: "a segment" }
+    r.magic(SEGMENT_MAGIC, VERSION)?
+    let flags = r.u32()?
+    if flags & (u32.MAX ^ LAST_OF_CUT) != 0 {
+        fail FormatError.Layout("a segment's flags")
+    }
+    let id = SegId { epoch: r.u64()?, seq: r.u64()? }
+    let base = Link { epoch: r.u64()?, seq: r.u64()?, sum: r.sum()? }
+    let cut = r.u64()?
+    let count = r.u32()?
+    if r.u32()? != 0 {
+        fail FormatError.Layout("a segment's reserved field")
+    }
+    if id.epoch == 0 || id.seq == 0 {
+        fail FormatError.Layout("a segment's identity")
+    }
+    if count == 0 || count > fpac_format.limits.SEGMENT_EXTENTS_MAX {
+        fail FormatError.Limit("a segment's extents")
+    }
+    let header = segment_header_len(count.to_u64())
+    let entries: Vec<Entry> = Vec.with_capacity(count.to_u64())
+    let offset = (first ?? header.to_u32())
+    for _ in 0..count {
+        let e = Entry { extent: r.u64()?, offset: r.u32()?, len: r.u32()?, sum: r.u64()? }
+        if e.extent >= fpac_format.limits.EXTENTS_MAX {
+            fail FormatError.Limit("an extent's number")
+        }
+        if entries.len() > 0 && entries[entries.len() - 1].extent >= e.extent {
+            fail FormatError.Order("a segment's extents")
+        }
+        let placed = if e.len == 0 { e.offset == 0 && e.sum == 0 } else { e.len == fpac_format.limits.EXTENT_BYTES && e.offset == offset }
+        if !placed {
+            fail FormatError.Layout("an extent's place in its segment")
+        }
+        if e.len > 0 {
+            offset += stride
+        }
+        entries.push(e)
+    }
+    r.sealed()?
+    let seal = [0u8; 32]
+    std.slice.copy_bytes(mut seal, b[r.at - 32..r.at])
+    SegmentHeader { id, base, cut, last_of_cut: flags & LAST_OF_CUT != 0, entries, seal }
+}
+

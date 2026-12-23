@@ -1,0 +1,188 @@
+/// Agents: asking them, their schedules and their homes. Each command's flags and its help, which `clap` prints
+/// (`commands/all.blood` has the list), and what the CLI reads of them.
+namespace commands
+
+pub enum GardenerCmd {
+    Status { brain: str },
+    Set { brain: str, cadence: Option<str>, agent: Option<str>, digest_chat: Option<str>, quiet: bool },
+    Run { brain: str, force: bool },
+}
+
+/// The command named, with what it was given.
+pub fn GardenerCmd.read(of: (str, clap.Matches)) -> GardenerCmd {
+    let (name, m) = of
+    match name {
+        "status" => .Status { brain: m.text("brain") },
+        "set" => .Set { brain: m.text("brain"), cadence: m.maybe("cadence"), agent: m.maybe("agent"), digest_chat: m.maybe("digest_chat"), quiet: m.flag("quiet") },
+        "run" => .Run { brain: m.text("brain"), force: m.flag("force") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+pub enum HomeCmd {
+    Survey { source: str, layout: str },
+    Files { source: str, into: str, store: Option<str>, notes: Option<str>, plan: bool, layout: str },
+    Extract { source: str, paths: Vec<str>, to: str, layout: str },
+}
+
+/// The command named, with what it was given.
+pub fn HomeCmd.read(of: (str, clap.Matches)) -> HomeCmd {
+    let (name, m) = of
+    match name {
+        "survey" => .Survey { source: m.text("source"), layout: m.text("layout") },
+        "files" => .Files { source: m.text("source"), into: m.text("into"), store: m.maybe("store"), notes: m.maybe("notes"), plan: m.flag("plan"), layout: m.text("layout") },
+        "extract" => .Extract { source: m.text("source"), paths: m.all("paths"), to: m.text("to"), layout: m.text("layout") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+pub enum SessionCmd {
+    Import { path: str, kinds: Vec<str>, layout: Option<str> },
+}
+
+/// The command named, with what it was given.
+pub fn SessionCmd.read(of: (str, clap.Matches)) -> SessionCmd {
+    let (name, m) = of
+    match name {
+        "import" => .Import { path: m.text("path"), kinds: m.all("kinds"), layout: m.maybe("layout") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+pub enum ConnectionCmd {
+    Accounts { provider: str },
+    Call { provider: str, method: str, url: str, params: Vec<str>, body: Option<str>, content_type: Option<str>, query: Option<str>, variables: Option<str>, headers: Vec<str>, out: Option<str>, env: Option<str>, account: Option<str>, timeout: Option<u64> },
+}
+
+/// The command named, with what it was given.
+pub fn ConnectionCmd.read(of: (str, clap.Matches)) -> ConnectionCmd {
+    let (name, m) = of
+    match name {
+        "accounts" => .Accounts { provider: m.text("provider") },
+        "call" => .Call { provider: m.text("provider"), method: m.text("method"), url: m.text("url"), params: m.all("params"), body: m.maybe("body"), content_type: m.maybe("content_type"), query: m.maybe("query"), variables: m.maybe("variables"), headers: m.all("headers"), out: m.maybe("out"), env: m.maybe("env"), account: m.maybe("account"), timeout: m.maybe_u64("timeout") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+fn ask() -> clap.Command {
+    clap.command("ask", "Ask another of your agents (an agent: of its owner's) something, in a chat of the two of you and your owner, made the first time (a person: their direct chat with it), or in --chat; prints the chat and the question's record. Its answer comes in that chat; --wait prints it; --return-to brings it back to you as a new turn")
+        .arg(clap.word("agent", "The agent: its label or fragment (`fred`, `fred--k3x9`), or its identity"))
+        .arg(clap.word("text", "What to ask it"))
+        .arg(clap.value("chat", "CHAT", "Ask in this chat instead (each of you two not in it is added, as its owner's agent may)"))
+        .arg(clap.value("wait", "SECS", "Wait for its answer and print it: at most SECS seconds (default 150, under an agent's terminal's own 180 s; at most 1800)").read_as(.U64).bare("150"))
+        .arg(clap.value("return-to", "CHAT", "An agent's: once the asked agent's turn is over, its answer comes back to this chat (the one you ask from) as a new turn of yours, however long it takes and whether or not you still run").not_with(["wait"]))
+        .arg(clap.value("id", "ID", "The question's post id (a retry with the same --id posts nothing again)"))
+}
+
+fn agent() -> clap.Command {
+    clap.command("agent", "Show or change an agent's name and picture, as every page shows it: its agent fragment's title and its avatar.png, set at once")
+        .arg(clap.maybe_word("agent", "The agent fragment (`juniper--k3x9`); an agent on a computer names itself by leaving it out"))
+        .arg(clap.value("name", "NAME", "Its new name"))
+        .arg(clap.value("picture", "FILE", "Its picture: a PNG, JPEG, WebP or GIF of at most 256 KiB").path().not_with(["no_picture"]))
+        .arg(clap.flag("no-picture", "Take its picture away"))
+}
+
+fn awake() -> clap.Command {
+    clap.command("awake", "As an agent on a computer, from a turn: keep it awake for a job your turn leaves running (a build, a crawl), up to 8 hours at a time. Its owner sees why, and can stop it. `--end` lets it sleep again")
+        .arg(clap.maybe_word("reason", "Why it stays awake, in one line its owner reads").not_with(["end"]))
+        .arg(clap.value("for", "TIME", "For how long: 90m, 2h, 1h30m (asking again moves the end later)").fills("time").not_with(["end"]))
+        .arg(clap.flag("end", "End your hold: it sleeps as it would have"))
+}
+
+fn gardener() -> clap.Command {
+    clap.command("gardener", "Configure, inspect, or manually trigger a brain's designated Gardener routine (off on empty brains, auto-enabled daily on first chute, $$0 on quiet days when pending == 0)")
+        .sub(gardener_status())
+        .sub(gardener_set())
+        .sub(gardener_run())
+}
+
+fn gardener_status() -> clap.Command {
+    clap.command("status", "Show a brain's Gardener cadence, designated agent, digest chat, live health (`FIN-720`), last gardened time/summary, and pending count")
+        .arg(clap.word("brain", "Brain fragment name or label"))
+}
+
+fn gardener_set() -> clap.Command {
+    clap.command("set", "Configure or reassign a brain's designated Gardener")
+        .arg(clap.word("brain", "Brain fragment name or label"))
+        .arg(clap.value("cadence", "CADENCE", "Schedule cadence: off, hourly, daily, or weekly").one_of(["off", "hourly", "daily", "weekly"]))
+        .arg(clap.value("agent", "AGENT", "Designated Gardener agent fragment name or label (defaults to your primary agent when enabling)"))
+        .arg(clap.value("digest-chat", "DIGEST_CHAT", "Post a concise digest into this chat fragment after gardening").not_with(["quiet"]))
+        .arg(clap.flag("quiet", "Keep gardening quiet (wiki-only updates, no chat digest)"))
+}
+
+fn gardener_run() -> clap.Command {
+    clap.command("run", "Trigger the brain's Gardener immediately (\"Garden now\")")
+        .arg(clap.word("brain", "Brain fragment name or label"))
+        .arg(clap.flag("force", "Run even when pending == 0 (live membership checks still apply)"))
+}
+
+fn home() -> clap.Command {
+    clap.command("home", "An agent's home brought here from wherever it ran: what an import would bring (`survey`), and its files copied out (`extract`)")
+        .sub(home_survey())
+        .sub(home_files())
+        .sub(home_extract())
+}
+
+fn home_survey() -> clap.Command {
+    clap.command("survey", "What an import of an agent's home would bring, changing nothing: its chats, SOUL, memories, settings, skills (with where each came from), scheduled jobs as routines in UTC, and its files: what the cap brings and what stays behind, and why. SOURCE is the home's folder, a zip of it, or a move's stage (`stage:<the stage>`, read where the platform keeps it, never downloaded)")
+        .arg(clap.word("source", "").path())
+        .arg(clap.value("layout", "LAYOUT", "Where the home keeps things: `hermes` (a bare Hermes home), or a layout file (a platform's, carried by its import skill)").or("hermes"))
+}
+
+fn home_files() -> clap.Command {
+    clap.command("files", "Bring an agent's own files into a fragment of files you edit (make one with `fragment create <label> --visibility members`): each under `files/`, large ones as blobs, the cap's pick (photos, video, audio and documents first, the newest first, up to 10 GiB), and `left-behind.md` listing what stayed and why. Running it again goes on where it stopped, and sends nothing twice. With --store, nothing stays behind: every other file of the home (but those whose names say they may hold a password or key, never read) is kept whole in a storage fragment, a note where each was (`fragment offload --back` brings it back)")
+        .arg(clap.word("source", "").path())
+        .arg(clap.value("into", "INTO", "The fragment to bring them into").needed())
+        .arg(clap.value("store", "STORE", "The members-only storage fragment the rest of the home is kept in (a move's import: from a stage, copied there on the platform, never through this disk). One that fills says what is left, for another").not_with(["plan"]).with(["notes"]))
+        .arg(clap.value("notes", "NOTES", "The folder the notes go in, laid out as the home: one for each folder or file kept, `<name>.offloaded.md`").path().with(["store"]))
+        .arg(clap.flag("plan", "Only say what it would bring and leave; send nothing"))
+        .arg(clap.value("layout", "LAYOUT", "").or("hermes"))
+}
+
+fn home_extract() -> clap.Command {
+    clap.command("extract", "Copy files and folders out of an agent's home into a folder of yours, as they are (a SOUL, a skill's folder, a site's files), to read and adapt them. PATHS are relative to the home's root")
+        .arg(clap.word("source", "").path())
+        .arg(clap.words("paths", "").needed())
+        .arg(clap.value("to", "TO", "The folder to copy into (made if missing): each path lands at its own place under it").needed().path())
+        .arg(clap.value("layout", "LAYOUT", "").or("hermes"))
+}
+
+fn session() -> clap.Command {
+    clap.command("session", "An agent's past conversations, in your Session Archive")
+        .sub(session_import())
+}
+
+fn session_import() -> clap.Command {
+    clap.command("import", "Bring an agent's past conversations into your Session Archive, a private fragment of yours (made the first time): from the old Finite's export (its chats/ folder, or the folder holding it), or Hermes' own state.db (or a Hermes home holding one), or an agent's home with --layout (a zip, or a move's stage, `stage:<the stage>`, read in place). Each conversation is kept by its own id, so importing again adds nothing twice and only a newer copy of one replaces it")
+        .arg(clap.word("path", "").path())
+        .arg(clap.value("kind", "KIND", "Only conversations of these kinds: chat, cron (a scheduled job's runs), subagent (side tasks), files (a home's chat files no conversation names). All of them unless named").fills("kinds").repeats())
+        .arg(clap.value("layout", "LAYOUT", "Where the agent's home keeps its Hermes home, when PATH is a whole home or a zip of one (`fragment home`): `hermes` (the home is its Hermes home, the default for a zip), or a layout file"))
+}
+
+fn connection() -> clap.Command {
+    clap.command("connection", "A connected service, as this agent (on a computer): call its API")
+        .sub(connection_accounts())
+        .sub(connection_call())
+}
+
+fn connection_accounts() -> clap.Command {
+    clap.command("accounts", "List the connected accounts this agent may use for a multi-account provider (email, nickname, default, access, scopes — never tokens)")
+        .arg(clap.word("provider", "The connection's name, as Settings' Connections lists it (e.g. google)"))
+}
+
+fn connection_call() -> clap.Command {
+    clap.command("call", "Call the connected service's API: the service's placeholder is found in the environment and sent as a bearer token, which the computer swaps for a short-lived one on the way to that service's own hosts. Prints the answer's body; a refusal is one line of JSON on stderr ({error, status, message, hint, body}, `body` what the service answered, as it came) and exit 1. A redirect is followed, the token never to another host. `fragment connection call linear POST https://api.linear.app/graphql --query 'query { viewer { name } }'`")
+        .arg(clap.word("provider", "The connection's name, as Settings' Connections lists it (linear, google)"))
+        .arg(clap.word("method", "GET, POST, PUT, PATCH, DELETE or HEAD"))
+        .arg(clap.word("url", "The whole address, on one of the service's own hosts"))
+        .arg(clap.value("param", "NAME=VALUE", "A query parameter, name=value, encoded for you (repeat it)").fills("params").repeats())
+        .arg(clap.value("body", "BODY", "The body: JSON as written, @<file>, or - for stdin"))
+        .arg(clap.value("content-type", "CONTENT_TYPE", "The body's type, when it is not JSON"))
+        .arg(clap.value("query", "QUERY", "A GraphQL document: sent as {query, variables}, and an answer that names errors is a refusal (graphql_errors)"))
+        .arg(clap.value("variables", "VARIABLES", "The GraphQL document's variables, a JSON object"))
+        .arg(clap.value("header", "NAME: VALUE", "A header, \"Name: value\" (repeat it); never Authorization").fills("headers").repeats())
+        .arg(clap.value("out", "OUT", "Save the answer's body to this file, whole or not at all, and print where (a download, or an answer too long to read at once)").path())
+        .arg(clap.value("env", "ENV", "Read the token from this environment variable instead (off a computer: any token of the service's)"))
+        .arg(clap.value("account", "ACCOUNT", "Target a specific connected account by email, nickname, or id when this agent has access to several accounts for `provider`"))
+        .arg(clap.value("timeout", "TIMEOUT", "Seconds the call may take (default 120; a large file takes more)").read_as(.U64))
+}

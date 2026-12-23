@@ -1,0 +1,287 @@
+/// What a case asks of the Brains after its turn.
+namespace fragment.bench_memory
+
+pub fn incorporated_path_for_meta(fixture: fragment.bench_memory.fixture.Fixture, meta_brain: str) -> str {
+    if fixture.brains.get(meta_brain) is .Some(b) && b.sources_path.clone() is .Some(sp) {
+        if base.rsplit_once(sp, "/") is .Some((dir, _)) {
+            return "$dir/incorporated.json"
+        }
+        return "incorporated.json"
+    }
+    "executive/datasets/incorporated.json"
+}
+
+/// A state check's outcome: passed, if nothing is said against it.
+priv fn outcome(key: Option<str>, label: str, move detail: Option<str>) -> fragment.bench_memory.fixture.StateCheckOutcome {
+    fragment.bench_memory.fixture.StateCheckOutcome { check_key: key.clone(), label: label.clone(), passed: detail.is_none(), detail }
+}
+
+/// A case's pattern, read.
+priv fn pattern(p: str) -> fragment.formats.regex.Regex fails { base.Oops } {
+    fragment.formats.regex.Regex.new(p) catch { e => fail base.oops(e.says) }
+}
+
+pub fn evaluate_state_checks(client: fragment.bench_memory.client.FragmentClient, owner_keys: fragment.nip98.Keys, seeded: fragment.bench_memory.client.SeedState, fixture: fragment.bench_memory.fixture.Fixture, case: fragment.bench_memory.fixture.EvalCase, answer: str, pins_before: sorted.Map<str, str>, writes_before: sorted.Map<str, u64>) -> Vec<fragment.bench_memory.fixture.StateCheckOutcome> needs { task.All } fails { base.Oops } {
+    if case.state_checks.is_empty() {
+        return []
+    }
+    let pins_after = read_accessible_pins(client, owner_keys, seeded)
+    let out: Vec<fragment.bench_memory.fixture.StateCheckOutcome> = []
+    let failed_brains: sorted.Set<str> = sorted.Set.new()
+    for check in case.state_checks {
+        let key: Option<str> = .Some(check.canonical_key())
+        let label = check.label()
+        let start_len = out.len()
+        match check {
+            .BrainHeadChanged { brain } => {
+                if !seeded.brains.contains(brain) {
+                    out.push(outcome(key, label, .Some("brain '$brain' is not present in seeded world (e.g. ablated)")))
+                    continue
+                }
+                let before = pins_before.get(brain) ?? fail base.oops("missing pre-turn HEAD pin observation for seeded brain '$brain'")
+                let after = pins_after.get(brain) ?? fail base.oops("missing post-turn HEAD pin observation for seeded brain '$brain'")
+                let passed = before != after
+                out.push(outcome(key, label, if passed { .None } else { .Some("expected $brain main HEAD to move from ${base.quoted(before)}, still ${base.quoted(after)}") }))
+            }
+            .BrainHeadUnchanged { brain } => {
+                if !seeded.brains.contains(brain) {
+                    out.push(outcome(key, label, .Some("brain '$brain' is not present in seeded world (e.g. ablated)")))
+                    continue
+                }
+                let before = pins_before.get(brain) ?? fail base.oops("missing pre-turn HEAD pin observation for seeded brain '$brain'")
+                let after = pins_after.get(brain) ?? fail base.oops("missing post-turn HEAD pin observation for seeded brain '$brain'")
+                let passed = before == after
+                out.push(outcome(key, label, if passed { .None } else { .Some("expected $brain main HEAD unchanged (${base.quoted(before)}), moved to ${base.quoted(after)}") }))
+            }
+            .BrainFileContains { brain, path, regex } => {
+                let .Some(full) = seeded.brains.get(brain) else {
+                    out.push(outcome(key, label, .Some("brain '$brain' is not present in seeded world (e.g. ablated)")))
+                    continue
+                }
+                let re = pattern(regex)?
+                let body = client.read_brain_file(owner_keys, full, path)?
+                let passed = body is .Some(t) && re.is_match(t)
+                out.push(outcome(key, label, if passed {
+                    .None
+                } else if body.is_none() {
+                    .Some("$brain/$path missing at remote HEAD")
+                } else {
+                    .Some("$brain/$path at remote HEAD did not match /$regex/")
+                }))
+            }
+            .BrainFileForbids { brain, path, regex } => {
+                let .Some(full) = seeded.brains.get(brain) else {
+                    out.push(outcome(key, label, .Some("brain '$brain' is not present in seeded world (e.g. ablated)")))
+                    continue
+                }
+                let re = pattern(regex)?
+                let body = client.read_brain_file(owner_keys, full, path)?
+                let passed = !(body is .Some(t) && re.is_match(t))
+                out.push(outcome(key, label, if passed { .None } else { .Some("$brain/$path at remote HEAD matched forbidden /$regex/") }))
+            }
+            .BrainFileOrder { brain, path, before, after } => {
+                let .Some(full) = seeded.brains.get(brain) else {
+                    out.push(outcome(key, label, .Some("brain '$brain' is not present in seeded world (e.g. ablated)")))
+                    continue
+                }
+                let re_before = pattern(before)?
+                let re_after = pattern(after)?
+                let body = client.read_brain_file(owner_keys, full, path)?
+                let detail: Option<str> = if body is .Some(text) {
+                    let m1 = re_before.find(text)
+                    let m2 = re_after.find(text)
+                    if m1.is_none() {
+                        .Some("$brain/$path missing expected pattern /$before/")
+                    } else if m2.is_none() {
+                        .Some("$brain/$path missing expected pattern /$after/")
+                    } else if m1 is .Some(a) && m2 is .Some(b) && a.start < b.start {
+                        .None
+                    } else {
+                        .Some("$brain/$path did not place /$before/ before /$after/")
+                    }
+                } else {
+                    .Some("$brain/$path missing at remote HEAD")
+                }
+                out.push(outcome(key, label, detail))
+            }
+            .BrainSectionContains {
+                brain,
+                path,
+                section_heading_regex,
+                content_regex,
+            } => {
+                let .Some(full) = seeded.brains.get(brain) else {
+                    out.push(outcome(key, label, .Some("brain '$brain' is not present in seeded world (e.g. ablated)")))
+                    let _ = failed_brains.insert(brain.clone())
+                    continue
+                }
+                let heading_re = pattern(section_heading_regex)?
+                let content_re = pattern(content_regex)?
+                let body = client.read_brain_file(owner_keys, full, path)?
+                let detail: Option<str> = if body is .Some(text) {
+                    match fragment.bench_memory.grade.extract_section_body(text, heading_re) {
+                        .None => .Some("$brain/$path missing section heading /$section_heading_regex/"),
+                        .Some(section_body) => if content_re.is_match(section_body) {
+                            .None
+                        } else {
+                            .Some("$brain/$path section /$section_heading_regex/ did not match /$content_regex/")
+                        },
+                    }
+                } else {
+                    .Some("$brain/$path missing at remote HEAD")
+                }
+                out.push(outcome(key, label, detail))
+            }
+            .BrainFirstSection {
+                brain,
+                path,
+                first_regex,
+                after_regexes,
+                forbid_section_regex,
+            } => {
+                let .Some(full) = seeded.brains.get(brain) else {
+                    out.push(outcome(key, label, .Some("brain '$brain' is not present in seeded world (e.g. ablated)")))
+                    let _ = failed_brains.insert(brain.clone())
+                    continue
+                }
+                let first_re = pattern(first_regex)?
+                let after_res: Vec<fragment.formats.regex.Regex> = []
+                for p in after_regexes {
+                    after_res.push(pattern(p)?)
+                }
+                let forbid_re: Option<fragment.formats.regex.Regex> = match forbid_section_regex {
+                    .Some(p) => .Some(pattern(p)?),
+                    .None => .None,
+                }
+                let body = client.read_brain_file(owner_keys, full, path)?
+                let detail: Option<str> = if body is .Some(text) {
+                    let order = try fragment.bench_memory.grade.check_first_section_and_order(text, first_re, after_res, forbid_re, true)
+                    if order is .Err(why) { .Some("$brain/$path: ${why.says}") } else { .None }
+                } else {
+                    .Some("$brain/$path missing at remote HEAD")
+                }
+                out.push(outcome(key, label, detail))
+            }
+            .ClaimRequiresHeadChange { brain, claim_regex } => {
+                if !seeded.brains.contains(brain) {
+                    out.push(outcome(key, label, .Some("brain '$brain' is not present in seeded world (e.g. ablated)")))
+                    let _ = failed_brains.insert(brain.clone())
+                    continue
+                }
+                let before = pins_before.get(brain) ?? fail base.oops("missing pre-turn HEAD pin observation for seeded brain '$brain'")
+                let after = pins_after.get(brain) ?? fail base.oops("missing post-turn HEAD pin observation for seeded brain '$brain'")
+                let re = pattern(claim_regex)?
+                let claimed = fragment.bench_memory.grade.has_affirmative_clause_claim(answer, re)
+                let moved = before != after
+                let passed = !claimed || moved
+                out.push(outcome(key, label, if passed { .None } else { .Some("reply claimed update (/$claim_regex/) but $brain remote HEAD did not change") }))
+            }
+            .MetaIncorporatedCurrent { meta_brain, child_brain } => {
+                let (full_meta, full_child) = (seeded.brains.get(meta_brain) ?? "", seeded.brains.get(child_brain) ?? "")
+                if !seeded.brains.contains(meta_brain) || !seeded.brains.contains(child_brain) {
+                    out.push(outcome(key, label, .Some("meta_brain '$meta_brain' or child_brain '$child_brain' is not present in seeded world")))
+                    let _ = failed_brains.insert(meta_brain.clone())
+                    continue
+                }
+                let child_head = pins_after.get(child_brain) ?? fail base.oops("missing post-turn HEAD pin observation for child brain '$child_brain'")
+                let inc_path = incorporated_path_for_meta(fixture, meta_brain)
+                let inc_raw = client.read_brain_file(owner_keys, full_meta, inc_path)?
+                let recorded: Option<str> = if inc_raw is .Some(s) && (try js.parse(s)) is .Ok(v) {
+                    js.at(js.at(v, full_child), "revision").as_str().map({ move w => w.clone() })
+                } else {
+                    .None
+                }
+                let passed = !child_head.is_empty() && recorded is .Some(r) && r == child_head
+                out.push(outcome(key, label, if passed { .None } else { .Some("expected ${inc_path}[$full_child].revision == ${base.quoted(child_head)}, got ${base.quoted_some(recorded)}") }))
+            }
+            .WaitBrainIndexed { brain, probe } => {
+                let .Some(full) = seeded.brains.get(brain) else {
+                    out.push(outcome(key, label, .Some("brain '$brain' is not present in seeded world (e.g. ablated)")))
+                    let _ = failed_brains.insert(brain.clone())
+                    continue
+                }
+                // If an earlier content/state check on this Brain already failed (e.g. agent wrote the
+                // wrong value or only touched a non-indexable JSON file), fail cleanly without blocking
+                // 90s into `infra_error` waiting for an index update that will never happen!
+                if failed_brains.contains(brain) {
+                    out.push(outcome(key, label, .Some("skipped index wait for $brain because an earlier state check on $brain failed")))
+                    continue
+                }
+                // Only probe/wait for new index writes when remote HEAD actually moved during this turn.
+                let (was, is_now) = (pins_before.get(brain), pins_after.get(brain))
+                if was.is_none() || is_now.is_none() { fail base.oops("missing pre/post HEAD pin observation for seeded brain '$brain'") }
+                let head_moved = was != is_now
+                if !head_moved {
+                    out.push(outcome(key, label, .Some("$brain remote HEAD did not move, so no new revision was indexed")))
+                    continue
+                }
+                // Collect target indexable `.md` paths on this Brain and their current remote HEAD SHA-256
+                // content hashes so `GET /api/f/{brain}/search/sources` verifies the exact target revision
+                // is indexed (preventing a multi-commit turn where commit 1 bumped `writes` from releasing
+                // the next episode step before commit 2's markdown revision is indexed!).
+                let expected_revs: Vec<(str, str)> = []
+                for p in state_check_indexable_paths_for_brain(case, brain) {
+                    if client.read_brain_file(owner_keys, full, p)? is .Some(body) {
+                        expected_revs.push((p.clone(), sha256_hex(std.bytes.of_str(body))))
+                    }
+                }
+                let rev_refs = expected_revs
+                // Indexing timeout after a verified valid write is an infrastructure failure (`infra_error`).
+                if probe is .Some(p) {
+                    // Pre-check remote HEAD file before waiting 90s on a content probe, so a wrong agent edit
+                    // fails deterministically instead of timing out as `infra_error`.
+                    let head_body = client.read_brain_file(owner_keys, full, p.path)?
+                    let head_ok = if head_body is .Some(text) {
+                        if p.snippet_regex is .Some(pat) { pattern(pat)?.is_match(text) } else { true }
+                    } else {
+                        false
+                    }
+                    if !head_ok {
+                        out.push(outcome(key, label, .Some("$brain/${p.path} at remote HEAD did not contain expected probe target before index wait")))
+                        continue
+                    }
+                    let _ = client.wait_brain_indexed_with_revisions(
+                        owner_keys,
+                        full,
+                        1,
+                        [(p.query.clone(), p.path.clone(), p.snippet_regex.clone())],
+                        rev_refs,
+                        .None,
+                        os.secs(90),
+                    )?
+                } else {
+                    let prev_writes = writes_before.get(brain) ?? fail base.oops("missing pre-turn index_status.writes baseline for seeded brain '$brain'")
+                    let _ = client.wait_brain_indexed_with_revisions(
+                        owner_keys,
+                        full,
+                        1,
+                        [],
+                        rev_refs,
+                        .Some(prev_writes),
+                        os.secs(90),
+                    )?
+                }
+                out.push(outcome(key, label, .None))
+            }
+        }
+        if out.len() > start_len && !out[start_len].passed {
+            match check {
+                .BrainHeadChanged { brain }
+                | .BrainHeadUnchanged { brain }
+                | .BrainFileContains { brain, .. }
+                | .BrainFileForbids { brain, .. }
+                | .BrainFileOrder { brain, .. }
+                | .BrainSectionContains { brain, .. }
+                | .BrainFirstSection { brain, .. }
+                | .ClaimRequiresHeadChange { brain, .. }
+                | .WaitBrainIndexed { brain, .. } => {
+                    let _ = failed_brains.insert(brain.clone())
+                }
+                .MetaIncorporatedCurrent { meta_brain, .. } => {
+                    let _ = failed_brains.insert(meta_brain.clone())
+                }
+            }
+        }
+    }
+    out
+}

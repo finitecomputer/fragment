@@ -1,0 +1,213 @@
+namespace fragment.xtask.prepare
+
+/// Cloudflare, scripted, and a clock that moves only when it is slept on or
+/// when an ask takes its time: each image's answers in turn, its last kept
+/// once the script runs out, each one taking `takes` (past the first
+/// `slow_after` asks, `slow`) on the clock; and every ask made, with when it
+/// started.
+priv struct Scripted {
+    answers: sorted.Map<str, Vec<Result<Preparation, AskError>>>,
+    asked: Vec<str>,
+    started: Vec<u64>,
+    takes: u64,
+    slow_after: Option<(u64, u64)>,
+    now: u64,
+}
+
+priv fn Scripted.with(image: str, move answers: Vec<Result<Preparation, AskError>>) -> Scripted {
+    Scripted { answers: sorted.Map.of([(image.clone(), move answers)]), asked: [], started: [], takes: 0, slow_after: .None, now: 0 }
+}
+
+priv fn Scripted.ask(mut me: Scripted, image: str) -> Result<Preparation, AskError> {
+    if me.slow_after is .Some((after, slow)) {
+        me.takes = if me.asked.len() >= after { slow } else { 0 }
+    }
+    me.asked.push(image.clone())
+    me.started.push(me.now)
+    me.now += me.takes
+    let q = me.answers.held(image, "answers scripted for it")
+    let next = q[0].1[0].clone()
+    if q[0].1.len() > 1 { let _ = seq.drain_first(mut q[0].1, 1) }
+    next
+}
+
+priv layer Stage(at: std.sync.Mutex<Scripted>): Preparer {
+    fn ask(image: str) -> Preparation fails { AskError } {
+        let r: Result<Preparation, AskError> = at.with({ mut s => s.ask(image) })
+        r?
+    }
+}
+
+priv layer StageClock(at: std.sync.Mutex<Scripted>): Clock {
+    fn now() -> u64 { at.with({ mut s => s.now }) }
+    fn sleep(pause: u64) { at.with({ mut s => s.now += pause }) }
+}
+
+/// `until_ready` on the stage, which `me` is after it.
+priv fn Scripted.waits(mut me: Scripted, images: [str], limit: u64) -> Result<(), base.Oops> needs { task.All } {
+    let at = std.sync.Mutex.new(me.clone())
+    let done = staged(at, images, limit)
+    me = at.into_inner()
+    done
+}
+
+priv fn staged(at: std.sync.Mutex<Scripted>, images: [str], limit: u64) -> Result<(), base.Oops> needs { task.All } {
+    provide { Stage(at), StageClock(at) } { try until_ready(images, limit) }
+}
+
+priv fn pending_then_ready(n: u64) -> Vec<Result<Preparation, AskError>> {
+    let all: Vec<Result<Preparation, AskError>> = seq.repeat(.Ok(Preparation.Pending), n)
+    all.push(.Ok(Preparation.Ready))
+    all
+}
+
+priv const STABLE: str = "registry.cloudflare.com/0123456789abcdef0123456789abcdef/fragment-computer-hermes@sha256:5b8481f0bb8913e37832d0d6544a28eafdbbded347b38d7a3774fcf3444524b6"
+priv const NEXT: str = "registry.cloudflare.com/0123456789abcdef0123456789abcdef/fragment-computer-hermes@sha256:0a022c96d88a451a3243f04eb53448e6f656cd4d218a76453ac4ebfdbca64f84"
+
+test "an image ready at once is asked once" {
+    provide { task.Host } {
+        let api = Scripted.with(STABLE, [.Ok(Preparation.Ready)])
+        api.waits([STABLE], DEPLOY_LIMIT)?
+        assert (api.asked.len(), api.now) == (1, 0)
+    }
+}
+
+test "a pending image is asked again until it is ready" {
+    provide { task.Host } {
+        let api = Scripted.with(NEXT, [.Ok(Preparation.Pending), .Ok(Preparation.Pending), .Ok(Preparation.Pending), .Ok(Preparation.Ready)])
+        api.waits([NEXT], DEPLOY_LIMIT)?
+        assert (api.asked.len(), api.now) == (4, 3 * POLL)
+    }
+}
+
+test "an image still pending at the limit is refused and asked no more" {
+    provide { task.Host } {
+        // 2026-10-24: round 11's copy, pending for wrangler's whole 15 minutes
+        let api = Scripted.with(NEXT, [.Ok(Preparation.Pending)])
+        let e = "${base.refusal(api.waits([NEXT], DEPLOY_LIMIT))}"
+        assert e.contains("still being prepared") && e.contains(NEXT) && e.contains("20m00s") // {e}
+        assert api.now == DEPLOY_LIMIT // it waits the limit and no longer
+        assert api.asked.len() == DEPLOY_LIMIT / POLL // an ask each POLL, none at the deadline
+    }
+}
+
+test "the limit holds across slow asks and every image" {
+    provide { task.Host } {
+        // review of #602: 239 pending answers at once (19m55s of pauses),
+        // then answers that each take 29 s, for two images: the ready one
+        // comes back past the deadline and is not taken, and no ask starts
+        // after it
+        let api = Scripted.with(STABLE, pending_then_ready(239))
+        let _ = api.answers.insert(NEXT.clone(), [.Ok(Preparation.Ready)])
+        let slow = os.secs(29)
+        api.slow_after = .Some((239, slow))
+        let e = "${base.refusal(api.waits([STABLE, NEXT], DEPLOY_LIMIT))}"
+        assert e.contains("only after") && e.contains(STABLE) // {e}
+        assert api.started.all({ t => t < DEPLOY_LIMIT }) // no ask starts at or after the deadline: {:?}
+        assert !api.asked.contains(NEXT) // nor for the next image
+        assert api.now < DEPLOY_LIMIT + slow + POLL // it ends with the ask that crossed it: {:?}
+
+        // slow pending answers: the pause before the next ask is cut to what
+        // is left, and the wait ends at the deadline
+        let api = Scripted.with(STABLE, [.Ok(Preparation.Pending)])
+        api.takes = os.secs(3)
+        let e = "${base.refusal(api.waits([STABLE], DEPLOY_LIMIT))}"
+        assert e.contains("still being prepared") || e.contains("only after") // {e}
+        assert api.started.all({ t => t < DEPLOY_LIMIT })
+        assert api.now <= DEPLOY_LIMIT + api.takes // {:?}
+    }
+}
+
+test "an image cloudflare cannot prepare is refused at once" {
+    provide { task.Host } {
+        for (failed, said) in [
+            (Preparation.Failed("400: {\"error\":\"image does not exist in this account\"}"), "does not exist"),
+            (Preparation.Failed(("the image is not linux/amd64")), "linux/amd64"),
+        ] {
+            let api = Scripted.with(STABLE, [.Ok(Preparation.Pending), .Ok(failed.clone())])
+            let e = "${base.refusal(api.waits([STABLE], DEPLOY_LIMIT))}"
+            assert e.contains("cannot prepare") && e.contains(said) // {e}
+            assert api.asked.len() == 2 // not asked again
+        }
+    }
+}
+
+test "an api that does not answer is asked again and one that refuses is not" {
+    provide { task.Host } {
+        let api = Scripted.with(STABLE, [.Err(AskError.Transient("503")), .Err(AskError.Transient("timed out")), .Ok(Preparation.Ready)])
+        api.waits([STABLE], DEPLOY_LIMIT)?
+        assert api.asked.len() == 3
+
+        let api = Scripted.with(STABLE, [.Err(AskError.Transient("503"))])
+        let e = "${base.refusal(api.waits([STABLE], DEPLOY_LIMIT))}"
+        assert e.contains("answered nothing") && e.contains("503") // {e}
+
+        let api = Scripted.with(STABLE, [.Err(AskError.Refused("403: Authentication error")), .Ok(Preparation.Ready)])
+        let e = "${base.refusal(api.waits([STABLE], DEPLOY_LIMIT))}"
+        assert e.contains("could not ask") && e.contains("403") // {e}
+        assert api.asked.len() == 1
+    }
+}
+
+test "every image is ready within one limit and each is asked once ready" {
+    provide { task.Host } {
+        let api = Scripted.with(STABLE, [.Ok(Preparation.Ready)])
+        let _ = api.answers.insert(NEXT.clone(), pending_then_ready(10))
+        // two names at one digest are one image
+        api.waits([STABLE, NEXT, STABLE], DEPLOY_LIMIT)?
+        assert api.asked.filter({ i => i == STABLE }).len() == 1
+        assert api.asked.filter({ i => i == NEXT }).len() == 11
+
+        // the limit is the whole wait's: a second image pending past it is refused
+        let api = Scripted.with(STABLE, pending_then_ready(200))
+        let _ = api.answers.insert(NEXT.clone(), [.Ok(Preparation.Pending)])
+        let e = "${base.refusal(api.waits([STABLE, NEXT], DEPLOY_LIMIT))}"
+        assert e.contains(NEXT) // {e}
+        assert api.now == DEPLOY_LIMIT
+    }
+}
+
+test "cloudflare s answers read as it gives them" {
+    // as the dev account answered on 2026-10-24
+    let ready = js.obj([
+        ("success", js.yes(true)),
+        ("result", js.obj([("image", js.of(STABLE)), ("status", js.text("ready")), ("artifact_digest", js.text("sha256:b2e8"))])),
+        ("messages", js.list([])),
+        ("errors", js.list([])),
+    ])
+    assert (try answered(200, ready)) == .Ok(Preparation.Ready)
+    let pending = js.obj([
+        ("success", js.yes(true)),
+        ("result", js.obj([("image", js.of(STABLE)), ("status", js.text("pending"))])),
+        ("errors", js.list([])),
+    ])
+    assert (try answered(202, pending)) == .Ok(Preparation.Pending)
+    let error = js.obj([
+        ("success", js.yes(true)),
+        ("result", js.obj([("image", js.of(STABLE)), ("status", js.text("error")), ("reason", js.text("unsupported platform"))])),
+    ])
+    assert (try answered(200, error)) == .Ok(Preparation.Failed("unsupported platform"))
+    let missing = js.obj([
+        ("success", js.yes(false)),
+        ("result", .Null),
+        ("errors", js.list([js.obj([("code", js.of(1000i64)), ("message", js.text("{\"error\":\"image does not exist in this account\"}"))])])),
+    ])
+    assert (try answered(400, missing)) is .Ok(.Failed(why)) && why.contains("does not exist in this account")
+    assert (try answered(403, js.obj([
+        ("success", js.yes(false)),
+        ("errors", js.list([js.obj([("code", js.of(10000i64)), ("message", js.text("Authentication error"))])])),
+    ]))) is .Err(.Refused(why)) && why.contains("Authentication error")
+    assert (try answered(503, std.json.Value.Null)) is .Err(.Transient(_))
+    assert (try answered(429, std.json.Value.Null)) is .Err(.Transient(_))
+    assert (try answered(200, js.obj([("success", js.yes(true)), ("result", js.obj([("status", js.text("warming"))]))]))) is .Err(.Refused(_)) // a status it does not know is no ready
+}
+
+priv fn asks_about_too_many() needs { task.All } {
+    let images = seq.repeat(STABLE, IMAGES_MAX + 1)
+    let api = Scripted.with(STABLE, [.Ok(Preparation.Ready)])
+    let _ = api.waits(images, DEPLOY_LIMIT)
+}
+
+test "a wait asks about a bounded number of images" {
+    provide { task.Host, std.test.TrapChild } { std.test.expect_trap({ => asks_about_too_many() }) }
+}

@@ -1,0 +1,99 @@
+namespace fragment.core.models
+
+/// Deployments' `models` the cases below run on.
+priv fn configs() -> Vec<Models> {
+    let texts: Vec<str> = [
+        r#"{"default":"cheap","routes":[{"name":"cheap","slot":"cheap","vision":"vision"},{"deep":"cheap","label":"Medium","name":"medium","slot":"medium","vision":"vision"}],"slots":{"cheap":{"fallback":"fallback","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","provider":"workers_ai"},"fallback":{"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","provider":"workers_ai"},"medium":{"base_url":"https://openrouter.ai/api/v1","body":{"provider":{"max_price":{"completion":0.5,"prompt":0.15},"quantizations":["fp8","bf16"],"require_parameters":true,"sort":"throughput","zdr":true}},"fallback":"fallback","model":"z-ai/glm-5.3-flash","provider":"openai"},"vision":{"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","provider":"workers_ai"}}}"#,
+        r#"{"default":"standard","embeddings":{"dimensions":1024,"model":"@cf/baai/bge-m3","provider":"workers_ai"},"routes":[{"label":"Standard","name":"standard","slot":"std","vision":"vision"},{"deep":"seeing","label":"Private","name":"private","slot":"priv","vision":"seeing"}],"slots":{"priv":{"base_url":"https://finite-private.finite.containers.tinfoil.dev/v1","fallback":"seeing","model":"glm-5-3-flash","private":true,"provider":"openai"},"seeing":{"base_url":"https://inference.tinfoil.sh/v1","images":true,"model":"deepseek-v4-1-flash","price":{"cached_input":0.13,"input":0.65,"output":1.45},"private":true,"provider":"openai"},"std":{"base_url":"https://openrouter.ai/api/v1","body":{"provider":{"max_price":{"completion":0.5,"prompt":0.15},"quantizations":["fp8","bf16"],"require_parameters":true,"sort":"throughput","zdr":true}},"fallback":"seeing","model":"z-ai/glm-5.3-flash","provider":"openai"},"vision":{"images":true,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","provider":"workers_ai"}},"transcription":{"model":"@cf/openai/whisper-large-v3-turbo","price":{"neurons_a_minute":46.63},"provider":"workers_ai"}}"#,
+        r#"{"default":"one","routes":[{"name":"one","slot":"one","vision":"one"}],"slots":{"one":{"base_url":"https://inference.tinfoil.sh/v1","images":true,"max_tokens":1000,"model":"deepseek-v4-1-flash","price":{"cached_input":0.13,"input":0.65,"output":1.45},"private":true,"provider":"openai","reasoning":"high"}},"transcription":{"base_url":"http://127.0.0.1:8000/v1","model":"local-whisper","price":{"audio_minute":0.006,"request":0.001},"provider":"openai"}}"#,
+        r#"{"default":"one","embeddings":{"base_url":"https://inference.tinfoil.sh/v1","dimensions":768,"document_prefix":"search_document: ","inputs_max":32,"model":"nomic-embed-text","price":{"input":0.05,"output":0},"private":true,"provider":"openai","query_prefix":"search_query: ","version":"nomic-v1.5"},"routes":[{"name":"one","slot":"one","vision":"one"}],"slots":{"one":{"base_url":"https://inference.tinfoil.sh/v1","images":true,"model":"deepseek-v4-1-flash","price":{"cached_input":0.13,"input":0.65,"output":1.45},"private":true,"provider":"openai"}}}"#,
+    ]
+    texts.map({ text => Models.parse(.Some(text.clone()), fragment.core.price.book.PriceBook.defaults(), true) ?? base.broken("a config parses") })
+}
+
+/// What the Rust made of a call's usage (crates/core, printed by it on
+/// 2026-12-23 for random usages): the config, the slot, the usage as its API
+/// answered it, then `usage_of`'s reading and `Upstream::used`'s, each with
+/// its list price, its cost and its charge in micro-dollars.
+priv fn rust_used() -> Vec<(u64, u64, str, str, str)> {
+    [
+        (0, 0, r#"{"cache_creation_input_tokens":500,"completion_tokens":49740,"cost":0.001234567,"prompt_tokens":30000,"prompt_tokens_details":{"cache_write_tokens":1000,"cached_tokens":25000},"total_tokens":30600}"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":4000,"cached_input":25000,"cache_write":1000,"output":49740} 61338 64405 96608"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":4000,"cached_input":25000,"cache_write":1000,"output":49740} 61338 64405 96608"#),
+        (0, 1, r#"{"cache_creation_input_tokens":500,"completion_tokens":600,"cost":18446744073709551615,"prompt_tokens":30000,"prompt_tokens_details":"x","total_tokens":1.0}"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":29500,"cached_input":0,"cache_write":500,"output":600} 9720 10206 15309"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":29500,"cached_input":0,"cache_write":500,"output":600} 9720 10206 15309"#),
+        (0, 2, r#"{"cache_creation_input_tokens":500,"completion_tokens":600,"cost":0.001234567,"prompt_tokens":222334,"prompt_tokens_details":{"cache_write_tokens":18232,"cached_tokens":192514},"total_tokens":30600}"#, r#"{"kind":"tokens","model":"z-ai/glm-5.3-flash","input":11588,"cached_input":192514,"cache_write":18232,"output":600} 33811 35502 53252"#, r#"{"kind":"key","key":"openrouter/nanousd","units":1234567} 1303 1303 1954"#),
+        (0, 2, r#"{"cache_creation_input_tokens":500,"completion_tokens":1.0,"cost":0.001234567,"data":[""],"prompt_tokens":30000,"prompt_tokens_details":{"cache_write_tokens":12744,"cached_tokens":29921},"total_tokens":30600}"#, r#"none"#, r#"{"kind":"key","key":"openrouter/nanousd","units":1234567} 1303 1303 1954"#),
+        (0, 3, r#"{"cache_creation_input_tokens":500,"completion_tokens":600,"cost":0.001234567,"prompt_tokens":4821,"prompt_tokens_details":{"cache_write_tokens":242,"cached_tokens":908},"total_tokens":30600}"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":3671,"cached_input":908,"cache_write":242,"output":600} 1900 1995 2992"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":3671,"cached_input":908,"cache_write":242,"output":600} 1900 1995 2992"#),
+        (1, 0, r#"{"cache_creation_input_tokens":{"a":1},"completion_tokens":600,"cost":0.001234567,"price":"héllo, 世界 😀","prompt_tokens":4818288551,"prompt_tokens_details":{"cache_write_tokens":1000,"cached_tokens":25000},"total_tokens":30600}"#, r#"{"kind":"tokens","model":"glm-5-3-flash","input":4818262551,"cached_input":25000,"cache_write":1000,"output":600} 722740583 758877612 1138316418"#, r#"{"kind":"tokens","model":"glm-5-3-flash","input":4818262551,"cached_input":25000,"cache_write":1000,"output":600} 722740583 758877612 1138316418"#),
+        (1, 1, r#"{"cache_creation_input_tokens":"https://a.example/v1","completion_tokens":600,"cost":0.001234567,"prompt_tokens":296836,"prompt_tokens_details":{"cache_write_tokens":1000,"cached_tokens":25000},"total_tokens":30600}"#, r#"{"kind":"tokens","model":"deepseek-v4-1-flash","input":270836,"cached_input":25000,"cache_write":1000,"output":600} 180814 189855 284782"#, r#"{"kind":"tokens","model":"deepseek-v4-1-flash","input":270836,"cached_input":25000,"cache_write":1000,"output":600} 180814 189855 284782"#),
+        (1, 2, r#"{"cache_creation_input_tokens":500,"completion_tokens":600,"cost":60.0,"prompt_tokens":30000,"prompt_tokens_details":{"cache_write_tokens":1000,"cached_tokens":25000}}"#, r#"{"kind":"tokens","model":"z-ai/glm-5.3-flash","input":4000,"cached_input":25000,"cache_write":1000,"output":600} 4823 5065 7597"#, r#"{"kind":"key","key":"openrouter/nanousd","units":60000000000} 63300000 63300000 94950000"#),
+        (1, 2, r#"{"cache_creation_input_tokens":500,"completion_tokens":600,"cost":0.001234567,"prompt_tokens":4495660355,"prompt_tokens_details":{"cache_write_tokens":["a","b"],"cached_tokens":25000},"total_tokens":30600}"#, r#"none"#, r#"{"kind":"key","key":"openrouter/nanousd","units":1234567} 1303 1303 1954"#),
+        (1, 3, r#"{"cache_creation_input_tokens":500,"completion_tokens":143462,"cost":"low","prompt_tokens":30000,"prompt_tokens_details":{"cache_write_tokens":1000,"cached_tokens":25000},"total_tokens":30600}"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":4000,"cached_input":25000,"cache_write":1000,"output":143462} 173805 182495 273742"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":4000,"cached_input":25000,"cache_write":1000,"output":143462} 173805 182495 273742"#),
+        (2, 0, r#"{"cache_creation_input_tokens":500,"completion_tokens":1156,"cost":1000.5,"prompt_tokens":30000,"prompt_tokens_details":{"cache_write_tokens":1000,"cached_tokens":25000},"total_tokens":30600}"#, r#"{"kind":"tokens","model":"deepseek-v4-1-flash","input":4000,"cached_input":25000,"cache_write":1000,"output":1156} 8177 8586 12878"#, r#"{"kind":"tokens","model":"deepseek-v4-1-flash","input":4000,"cached_input":25000,"cache_write":1000,"output":1156} 8177 8586 12878"#),
+        (3, 0, r#"{"cache_creation_input_tokens":500,"completion_tokens":92673,"cost":0.001234567,"prompt_tokens":30000,"prompt_tokens_details":"json","total_tokens":30600}"#, r#"{"kind":"tokens","model":"deepseek-v4-1-flash","input":29500,"cached_input":0,"cache_write":500,"output":92673} 153876 161570 242355"#, r#"{"kind":"tokens","model":"deepseek-v4-1-flash","input":29500,"cached_input":0,"cache_write":500,"output":92673} 153876 161570 242355"#),
+        (0, 0, r#"{"cache_creation_input_tokens":"fallback","completion_tokens":600,"cost":0.001234567,"prompt_tokens":30000,"prompt_tokens_details":{"cache_write_tokens":712,"cached_tokens":29242},"total_tokens":"héllo, 世界 😀"}"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":46,"cached_input":29242,"cache_write":712,"output":600} 1123 1179 1769"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":46,"cached_input":29242,"cache_write":712,"output":600} 1123 1179 1769"#),
+        (0, 1, r#"{"cache_creation_input_tokens":500,"completion_tokens":289480,"cost":0.001234567,"prompt_tokens":30000,"prompt_tokens_details":{"cache_write_tokens":11137,"cached_tokens":311},"total_tokens":30600}"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":18552,"cached_input":311,"cache_write":11137,"output":289480} 356285 374099 561149"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":18552,"cached_input":311,"cache_write":11137,"output":289480} 356285 374099 561149"#),
+        (0, 2, r#"{"cache_creation_input_tokens":500,"completion_tokens":600,"cost":0.001234567,"output":-0.5,"prompt_tokens":703256821,"prompt_tokens_details":{"cache_write_tokens":61204780,"cached_tokens":557270200},"total_tokens":30600}"#, r#"{"kind":"tokens","model":"z-ai/glm-5.3-flash","input":84781841,"cached_input":557270200,"cache_write":61204780,"output":600} 105991654 111291236 166936854"#, r#"{"kind":"key","key":"openrouter/nanousd","units":1234567} 1303 1303 1954"#),
+        (0, 2, r#"{"cache_creation_input_tokens":500,"completion_tokens":2770743090,"cost":0.001234567,"prompt_tokens_details":{"cache_write_tokens":1000,"cached_tokens":25000},"total_tokens":30600}"#, r#"none"#, r#"{"kind":"key","key":"openrouter/nanousd","units":1234567} 1303 1303 1954"#),
+        (0, 3, r#"{"cache_creation_input_tokens":500,"completion_tokens":1807,"cost":0.001234567,"prompt_tokens":30000,"prompt_tokens_details":{"cache_write_tokens":1000,"cached_tokens":25000},"total_tokens":30600}"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":4000,"cached_input":25000,"cache_write":1000,"output":1807} 3819 4010 6014"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":4000,"cached_input":25000,"cache_write":1000,"output":1807} 3819 4010 6014"#),
+        (1, 0, r#"{"cache_creation_input_tokens":500,"completion_tokens":600,"cost":0.001234567,"prompt_tokens":30000,"prompt_tokens_details":{"cache_write_tokens":3213,"cached_tokens":24680},"total_tokens":30600}"#, r#"{"kind":"tokens","model":"glm-5-3-flash","input":2107,"cached_input":24680,"cache_write":3213,"output":600} 1839 1931 2896"#, r#"{"kind":"tokens","model":"glm-5-3-flash","input":2107,"cached_input":24680,"cache_write":3213,"output":600} 1839 1931 2896"#),
+        (1, 1, r#"{"cache_creation_input_tokens":500,"completion_tokens":0,"cost":0.001234567,"prompt_tokens":30000,"prompt_tokens_details":{"cache_write_tokens":731,"cached_tokens":11323},"total_tokens":"high"}"#, r#"{"kind":"tokens","model":"deepseek-v4-1-flash","input":17946,"cached_input":11323,"cache_write":731,"output":0} 13613 14293 21439"#, r#"{"kind":"tokens","model":"deepseek-v4-1-flash","input":17946,"cached_input":11323,"cache_write":731,"output":0} 13613 14293 21439"#),
+        (1, 2, r#"{"cache_creation_input_tokens":2,"completion_tokens":4133,"cost":0.001234567,"prompt_tokens":2273162644,"prompt_tokens_details":{"cache_write_tokens":443899169,"cached_tokens":1235816615}}"#, r#"{"kind":"tokens","model":"z-ai/glm-5.3-flash","input":593446860,"cached_input":1235816615,"cache_write":443899169,"output":4133} 342601785 359731874 539597811"#, r#"{"kind":"key","key":"openrouter/nanousd","units":1234567} 1303 1303 1954"#),
+        (1, 2, r#"{"completion_tokens":1.5,"cost":0.001234567,"prompt_tokens":30000,"prompt_tokens_details":{"cache_write_tokens":12226,"cached_tokens":16243},"total_tokens":30600}"#, r#"none"#, r#"{"kind":"key","key":"openrouter/nanousd","units":1234567} 1303 1303 1954"#),
+        (1, 3, r#"{"cache_creation_input_tokens":"abababababababababababababababababababababababababababababababab","completion_tokens":600,"cost":0.001234567,"prompt_tokens":30000,"prompt_tokens_details":{"cache_write_tokens":1000,"cached_tokens":25000},"total_tokens":"abababababababababababababababababababababababababababababababab"}"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":4000,"cached_input":25000,"cache_write":1000,"output":600} 2370 2489 3733"#, r#"{"kind":"tokens","model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","input":4000,"cached_input":25000,"cache_write":1000,"output":600} 2370 2489 3733"#),
+        (2, 0, r#"{"cache_creation_input_tokens":500,"completion_tokens":600,"cost":1.5,"prompt_tokens":1054994737,"prompt_tokens_details":{"cache_write_tokens":1000,"cached_tokens":25000},"total_tokens":"text"}"#, r#"{"kind":"tokens","model":"deepseek-v4-1-flash","input":1054968737,"cached_input":25000,"cache_write":1000,"output":600} 685734450 720021172 1080031758"#, r#"{"kind":"tokens","model":"deepseek-v4-1-flash","input":1054968737,"cached_input":25000,"cache_write":1000,"output":600} 685734450 720021172 1080031758"#),
+        (3, 0, r#"{"cache_creation_input_tokens":"fallback","completion_tokens":203061,"cost":0.001234567,"prompt_tokens":30000,"prompt_tokens_details":{"cache_write_tokens":1000,"cached_tokens":25000},"total_tokens":30600}"#, r#"{"kind":"tokens","model":"deepseek-v4-1-flash","input":4000,"cached_input":25000,"cache_write":1000,"output":203061} 300939 315986 473979"#, r#"{"kind":"tokens","model":"deepseek-v4-1-flash","input":4000,"cached_input":25000,"cache_write":1000,"output":203061} 300939 315986 473979"#),
+    ]
+}
+
+/// What the Rust quoted for random plans: the config, the plan, the items,
+/// then each item's quote and the total.
+priv fn rust_quoted() -> Vec<(u64, str, str, str)> {
+    [
+        (0, r#""guest""#, r#"[{"calls":1,"key":"brave"}]"#, r#"[{"pricedAs":"brave","calls":1,"unknown":"no_price"}] 0"#),
+        (0, r#""seat""#, r#"[{"calls":100000,"key":"disk-writes/byte","units":850},{"calls":1,"key":"exa"}]"#, r#"[{"pricedAs":"disk-writes/byte","eachMicros":1,"calls":100000,"chargeMicros":100000},{"pricedAs":"exa","calls":1,"unknown":"no_units"}] 100000"#),
+        (0, r#""seat_always_on""#, r#"[{"calls":1,"usage":{"calls":3,"key":"exa","kind":"key"}}]"#, r#"[{"calls":1,"unknown":"invalid"}] 0"#),
+        (1, r#""guest""#, r#"[{"calls":100000,"key":"nope"}]"#, r#"[{"pricedAs":"nope","calls":100000,"unknown":"no_price"}] 0"#),
+        (1, r#""seat""#, r#"[{"calls":100000,"usage":{"kind":"awake","seconds":4932155115}},{"calls":1,"key":"exa"}]"#, r#"[{"calls":100000,"unknown":"invalid"},{"pricedAs":"exa","calls":1,"unknown":"no_units"}] 0"#),
+        (1, r#""seat_always_on""#, r#"[{"calls":30,"key":"nope"},{"calls":1,"usage":{"cache_write":0,"cached_input":0,"input":415881,"kind":"tokens","model":"z-ai/glm-5.3-flash","output":7}},{"calls":100000,"usage":{"kind":"neurons","milli":4}}]"#, r#"[{"pricedAs":"nope","calls":30,"unknown":"no_price"},{"pricedAs":"z-ai/glm-5.3-flash","eachMicros":98726,"calls":1,"chargeMicros":98726},{"pricedAs":"neurons","eachMicros":1,"calls":100000,"chargeMicros":100000}] 198726"#),
+        (2, r#""guest""#, r#"[{"calls":1,"usage":{"calls":3,"key":"exa","kind":"key"}},{"calls":30,"key":"disk-writes/byte","units":1}]"#, r#"[{"calls":1,"unknown":"invalid"},{"pricedAs":"disk-writes/byte","eachMicros":1,"calls":30,"chargeMicros":30}] 30"#),
+        (2, r#""seat""#, r#"[{"calls":2,"key":"brave"},{"calls":1,"key":"exa"},{"calls":2,"key":"brave"}]"#, r#"[{"pricedAs":"brave","calls":2,"unknown":"no_price"},{"pricedAs":"exa","calls":1,"unknown":"no_units"},{"pricedAs":"brave","calls":2,"unknown":"no_price"}] 0"#),
+        (2, r#""seat_always_on""#, r#"[{"calls":100000,"key":"disk-writes/byte","units":551},{"calls":1,"key":"disk-writes/byte","units":2024053019},{"calls":30,"key":"disk-writes/byte","units":2300298690}]"#, r#"[{"pricedAs":"disk-writes/byte","eachMicros":1,"calls":100000,"chargeMicros":100000},{"pricedAs":"disk-writes/byte","eachMicros":75902,"calls":1,"chargeMicros":75902},{"pricedAs":"disk-writes/byte","eachMicros":86262,"calls":30,"chargeMicros":2587860}] 2763762"#),
+        (3, r#""guest""#, r#"[{"calls":1,"key":"nope"}]"#, r#"[{"pricedAs":"nope","calls":1,"unknown":"no_price"}] 0"#),
+    ]
+}
+
+priv fn priced_as(book: fragment.core.price.book.PriceBook, u: Option<fragment.core.price.usage.Usage>) -> str {
+    match u {
+        .None => "none",
+        .Some(u) => match (try book.price(u)) {
+            .Ok(p) => "${shape.text(u)} ${p.list} ${p.cost} ${p.charge}",
+            .Err(_) => "${shape.text(u)} E",
+        },
+    }
+}
+
+/// Goal: a call's usage is read, priced and charged as the Rust does, digit
+/// for digit, on each kind of slot. Method: the Rust's own answers.
+test "a call is charged what the rust charges" {
+    let all = configs()
+    for (at, slot, usage, read, used) in move rust_used() {
+        let up = all[at].slots[slot].upstream.clone()
+        let book = all[at].priced(fragment.core.price.book.PriceBook.defaults())
+        book.keys.append_cloned(all[at].cost_keys())
+        let v = js.parse(usage)?
+        assert priced_as(book, usage_of(up.model(), v)) == read
+        assert priced_as(book, up.used(up.model(), v)) == used
+    }
+}
+
+/// Goal: a planned job is quoted what the Rust quotes it, item by item.
+/// Method: the Rust's own answers.
+test "a plan is quoted what the rust quotes" {
+    let all = configs()
+    for (at, plan, items, quoted) in move rust_quoted() {
+        let plan = shape.decode<fragment.proto.ledger.Plan>(plan)?
+        let items = shape.decode<Vec<fragment.proto.ledger.Planned>>(items)?
+        let book = all[at].priced(fragment.core.price.book.PriceBook.defaults())
+        let (each, total) = fragment.core.ledger.quote.quote(items, book, all[at], plan, ["exa"])
+        assert "${shape.text(each)} $total" == quoted
+    }
+}

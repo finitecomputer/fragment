@@ -1,0 +1,164 @@
+/// "Only you" or "Shared" (FIN-615 PR 18): each of a person's fragments
+/// says which, derived as their list is read (`Sharing::only_you`, the
+/// list's `onlyYou`), never kept; and its link and
+/// public stay shut for one reason the fragment gives (its status's
+/// `linkShut`, reach.rs `link_shut`), which its visibility refuses with and
+/// its share sheet shows.
+namespace fragment.e2e.lanes.share.label
+
+// members only (an app is made open to its link)
+priv fn only_you_label_make(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, label: str, title: str) -> str needs { e2e.All } fails { base.Oops } {
+    let name = api.qualified(owner, label)?
+    let r = api.create_with(owner, js.obj([
+        ("name", js.of(name)),
+        ("template", js.text("todo")),
+        ("title", js.of(title)),
+        ("visibility", js.text("members")),
+    ]))?
+    if !(r.status == 200) { fail base.oops("making $name: $r") }
+    name
+}
+
+// the list's word, as it is read
+priv fn only_you_label_rows(api: fragment.e2e.api.Api, session: str, path: str, key: str) -> Vec<std.json.Value> needs { e2e.All } {
+    ((try fragment.e2e.lanes.shell.shell(api, session, "GET", path, .None, [])).ok().and_then({ move r => js.array(js.at(r.body, key)) }) ?? [])
+}
+
+priv fn only_you_label_word(rows: [std.json.Value], name: str) -> std.json.Value {
+    (seq.find(rows, { f => js.at(f, "name") == js.of(name) }).map({ move f => js.at(f, "onlyYou").clone() }) ?? js.text("missing"))
+}
+
+priv fn only_you_label_said(alone: str, keyed: str, named: str, linked: str, rows: [std.json.Value]) -> std.json.Value {
+    js.obj([
+    ("alone", js.of(only_you_label_word(rows, alone))),
+    ("keyed", js.of(only_you_label_word(rows, keyed))),
+    ("named", js.of(only_you_label_word(rows, named))),
+    ("linked", js.of(only_you_label_word(rows, linked))),
+])
+}
+
+// one reason its link stays shut, which its visibility refuses with
+priv fn only_you_label_shut(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } {
+    ((try api.status(owner, name)).ok().map({ move r => js.at(r.body, "linkShut").clone() }) ?? js.text("unread"))
+}
+
+priv fn only_you_label_row(name: str) -> str {
+    "document.querySelector(${std.json.encode("#apps-page .app-row[data-fragment=\"$name\"]")})"
+}
+
+priv fn only_you_label_line(name: str) -> str {
+    "(${only_you_label_row(name)}?.querySelector('.app-row-access')?.textContent ?? '')"
+}
+
+priv fn only_you_label_head(name: str) -> str needs { e2e.All } {
+    let pane = std.json.encode("#stack .pane[data-key=\"app:$name\"] .pane-sharing")
+    "(() => { const s = document.querySelector($pane); return s ? [s.textContent, !!s.querySelector('svg')] : null; })()"
+}
+
+/// Valid: the owner's app no one else may open reads "Only you" on their
+/// list, and one shared by name or by link reads nothing there (so
+/// "Shared"), nor does a member's row of someone else's; one
+/// holding a key says why its link stays shut (`linkShut: reach`), and its
+/// link is refused for that reason, while one without says nothing. In the
+/// shell, the Apps page's row leads with "Only you" or "Shared" (then "Anyone
+/// with the link" for a linked one), and each window's header says the same
+/// word, with the globe only on the linked one; its link opened while both
+/// are up, each says Shared at once (the list's change). Shot at a
+/// desktop's width and a phone's, light and dark.
+pub fn only_you_label(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(20)
+    let (owner, owner_session) = fragment.e2e.lanes.templates.person(api)?
+    let (member, member_session) = fragment.e2e.lanes.templates.person(api)?
+    let member_id = api.identity(member)?
+    let alone = only_you_label_make(api, owner, s.name("alone"), "Notes")?
+    let named = only_you_label_make(api, owner, s.name("named"), "Recipes")?
+    let linked = only_you_label_make(api, owner, s.name("linked"), "Trips")?
+    let keyed = only_you_label_make(api, owner, s.name("keyed"), "Budget")?
+    let r = api.share(named, member_id, "viewer")?
+    if !(r.status == 200) { fail base.oops("sharing $named: $r") }
+    let r = api.signed(owner, "PUT", "/api/f/$linked/visibility", .Some(js.obj([("visibility", js.text("link"))])))?
+    if !(r.status == 200) { fail base.oops("$linked by link: $r") }
+    let key = js.obj([("value", js.text("sk-e2e-label-never-shown")), ("hosts", js.list([js.text("api.example.com")]))])
+    let r = api.signed(owner, "PUT", "/api/f/$keyed/secrets/API_KEY", .Some(key))?
+    if !(r.status == 200) { fail base.oops("a key on $keyed: $r") }
+
+    let settled = s.eventually(wait, { =>
+        let list = only_you_label_rows(api, owner_session, "/api/fragments", "fragments")
+        js.of(only_you_label_word(list, alone)) == js.yes(true) && js.of(only_you_label_word(list, keyed)) == js.yes(true) && only_you_label_word(list, named).is_null() && only_you_label_word(list, linked).is_null()
+    })
+    let list = only_you_label_rows(api, owner_session, "/api/fragments", "fragments")
+    let theirs = only_you_label_rows(api, member_session, "/api/fragments", "fragments")
+    s.ok(
+        "the owner's list says Only you (`onlyYou`) of theirs no one else may open, a key or not, and nothing of one shared by name or by link; a member's row of someone else's says nothing",
+        settled && only_you_label_word(theirs, named).is_null(),
+        js.obj([("list", js.of(only_you_label_said(alone, keyed, named, linked, list))), ("member's", js.of(only_you_label_word(theirs, named)))]),
+    )
+
+    let refused = api.signed(owner, "PUT", "/api/f/$keyed/visibility", .Some(js.obj([("visibility", js.text("link"))])))?
+    s.ok(
+        "one holding a key says why its link stays shut (`linkShut: reach`), and its link is refused for that reason (403 private_while_reaching); one without says nothing",
+        js.of(only_you_label_shut(api, owner, keyed)) == js.text("reach") && refused.status == 403 && js.at(refused.body, "reason") == js.text("private_while_reaching") && only_you_label_shut(api, owner, alone).is_null(),
+        js.obj([
+            ("keyed", js.of(only_you_label_shut(api, owner, keyed))),
+            ("refused", js.of(refused.status)),
+            ("reason", js.of(js.at(refused.body, "reason"))),
+            ("alone", js.of(only_you_label_shut(api, owner, alone))),
+        ]),
+    )
+
+    // the shell: the Apps page's rows, and each window's header
+    let .Some(chrome) = s.browser()? else {
+        s.ok("Chrome is installed for the share lane (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer chrome.end()
+    chrome.set_cookie("${api.base}/", "fragment_session", owner_session)?
+    let page = chrome.open("${api.base}/apps")?
+    chrome.viewport(page, 1280, 860, false)?
+    let drawn = chrome.until(page, "location.pathname === '/apps' && ${only_you_label_line(alone)}.startsWith('Only you') && ${only_you_label_line(named)}.startsWith('Shared') && ${only_you_label_line(linked)}.includes('Anyone with the link')", wait)
+    let lines = chrome.eval(page, "[${only_you_label_line(alone)}, ${only_you_label_line(named)}, ${only_you_label_line(linked)}]")?
+    s.ok(
+        "the Apps page's row leads with Only you or Shared, then what shares it (Anyone with the link)",
+        drawn && js.nth(lines, 0) == js.text("Only you") && (js.nth(lines, 1).as_str() is .Some(t) && t.starts_with("Shared ·")) && (js.nth(lines, 2).as_str() is .Some(t) && t.starts_with("Shared · Anyone with the link")),
+        lines,
+    )
+    let shots = s.dir("only-you")?
+    fragment.e2e.lanes.chat.shell_shots(mut chrome, page, shots, "apps-rows", (1280, 860))?
+    // each window, opened from its row
+    for name in [alone.clone(), named.clone(), linked.clone()] {
+        chrome.eval(page, "(${only_you_label_row(name)}?.querySelector('.app-row-art')?.click(), true)")?
+        chrome.until(page, "!!document.querySelector(${std.json.encode("#stack .pane[data-key=\"app:$name\"]")})", wait)
+    }
+    let heads = chrome.eval(page, "[${only_you_label_head(alone)}, ${only_you_label_head(named)}, ${only_you_label_head(linked)}]")?
+    s.ok(
+        "each window's header says the same word, Only you or Shared, with the globe only while its link opens it",
+        js.of(heads) == js.list([js.list([js.text("Only you"), js.yes(false)]), js.list([js.text("Shared"), js.yes(false)]), js.list([js.text("Shared"), js.yes(true)])]),
+        heads,
+    )
+    // the windows: at a desktop's width beside the page; at a phone's, its
+    // desktop column shown (its toggle)
+    for (width, height, phone) in [(1280u32, 860u32, false), (390u32, 844u32, true)] {
+        chrome.viewport(page, width, height, phone)?
+        if phone {
+            chrome.eval(page, "(document.getElementById('toggle-right')?.click(), true)")?
+        }
+        for scheme in ["light", "dark"] {
+            chrome.color_scheme(page, scheme)?
+            e2e.sleep(os.ms(400))
+            chrome.screenshot(page, paths.join(shots, "windows-$width-$scheme.png"))?
+        }
+    }
+    chrome.color_scheme(page, "light")?
+    chrome.viewport(page, 1280, 860, false)?
+    // its link opened while its window and its row are up: both say so at once
+    let r = api.signed(owner, "PUT", "/api/f/$alone/visibility", .Some(js.obj([("visibility", js.text("link"))])))?
+    let now = chrome.until(page, "JSON.stringify(${only_you_label_head(alone)}) === JSON.stringify(['Shared', true]) && ${only_you_label_line(alone)}.startsWith('Shared · Anyone with the link')", wait)
+    let seen = chrome.eval(page, "[${only_you_label_head(alone)}, ${only_you_label_line(alone)}]")?
+    s.ok(
+        "its link opened while its window and its Apps row are up, each says Shared at once (the globe too): neither keeps an old word",
+        r.status == 200 && now,
+        js.obj([("opened", js.of(r.status)), ("seen", js.of(seen))]),
+    )
+    chrome.close(page)?
+
+}

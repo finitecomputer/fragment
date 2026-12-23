@@ -1,0 +1,354 @@
+/// The link's rules (`link`) applied: what a core says given to them, and
+/// what they ask done.
+namespace fragment.bridge.simplex.run
+
+/// A message of the owner's, to post on the agent's chat: with the file it
+/// carries, once received, or a note of why none, signed by its door.
+struct Post {
+    inbound: fragment.bridge.simplex.link.Inbound,
+    file: Option<fragment.bridge.runtime.LocalFile>,
+    note: Option<str>,
+    door: fragment.bridge.simplex.door.Key,
+}
+
+fn Manager.frame(mut me: Manager, f: str, epoch: u64, text: str) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    if me.slots[i].epoch != epoch || me.slots[i].core.is_none() {
+        return
+    }
+    let frame = match (try fragment.bridge.simplex.wire.parse(text)) {
+        .Ok(fr) => fr,
+        .Err(e) => {
+            fragment.bridge.log.event("simplex.frame_unread", js.obj([("agent", js.text(f)), ("error", js.text(fragment.bridge.simplex.wire.cut("$e", 200).clone()))]))
+            return
+        }
+    }
+    let asked: Option<fragment.bridge.simplex.wire.Cmd> = match frame.corr {
+        .Some(c) => me.slots[i].pending.remove(c),
+        .None => .None,
+    }
+    let since = me.slots[i].spawned_ms
+    if asked is .Some(.CancelFile { file }) {
+        let settled = cancel_settled(frame.resp)
+        fragment.bridge.log.event("simplex.cancel_answered", js.obj([("agent", js.text(f)), ("file", js.of(file)), ("settled", js.yes(settled))]))
+        if settled {
+            me.abandon(f, file, Abandoned.Settled)
+        }
+    }
+    if asked is .Some(.SendFile { path, kind, .. }) {
+        me.sent(f, path, kind, frame.resp.clone())
+    }
+    // a reaction answered, done or refused (`Link::react`)
+    if asked is .Some(.React { item, on, .. }) {
+        me.apply(f, fragment.bridge.simplex.link.Input.Reacted { item, on })
+    }
+    if asked is .Some(.Profile { .. }) && frame.resp is .Profile { name, changed } {
+        fragment.bridge.log.event("simplex.profile", js.obj([("agent", js.text(f)), ("name", js.text(name)), ("changed", js.yes(changed))]))
+    }
+    match asked {
+        .Some(cmd) => match frame.resp {
+            .Conns(conns) => {
+                let again = cmd is .Conns { again: true }
+                let read = seq.map(conns, { c => js.list([js.of(c.conn), js.of(c.contact), js.text(c.status), js.of(c.updated_ms)]) })
+                fragment.bridge.log.event("simplex.conns", js.obj([("agent", js.text(f)), ("since", js.of(since)), ("again", js.yes(again)), ("conns", js.list(read))]))
+                me.apply(f, fragment.bridge.simplex.link.Input.Conns { conns: conns.clone(), since, again })
+            }
+            .Error { what } => {
+                fragment.bridge.log.event("simplex.refused", js.obj([("agent", js.text(f)), ("cmd", js.text(kind_of(cmd))), ("what", js.text(what))]))
+                me.apply(f, fragment.bridge.simplex.link.Input.Failed { cmd: cmd.clone(), what: what.clone() })
+            }
+            _ => me.apply(f, fragment.bridge.simplex.link.Input.Said(frame.resp.clone())),
+        },
+        .None => me.apply(f, fragment.bridge.simplex.link.Input.Said(frame.resp.clone())),
+    }
+    me.file_event(f, frame.resp)
+}
+
+/// A message's post, confirmed or refused: the link's delivered mark
+/// moves to it, short of a message still waiting for its file, and
+/// never past one this life did not post (`gap`).
+fn Manager.delivered(mut me: Manager, f: str, item: i64, ok: bool) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    let _ = me.slots[i].outstanding.remove(item)
+    if !ok {
+        me.slots[i].gap = true
+    }
+    if me.slots[i].gap || item <= 0 {
+        return
+    }
+    let acked = std.num.max(me.slots[i].acked, item)
+    me.slots[i].acked = acked
+    let waiting = me.slots[i].outstanding.items_view()
+    let upto = if waiting.is_empty() { acked } else { std.num.min(acked, waiting[0] - 1) }
+    me.apply(f, fragment.bridge.simplex.link.Input.Delivered(upto))
+}
+
+/// A message forwarded that will not be posted this life (dropped past
+/// a bound): what was delivered moves no more (`gap`).
+fn Manager.dropped(mut me: Manager, f: str, item: i64) {
+    if me.slot(f) is .Some(i) {
+        let _ = me.slots[i].outstanding.remove(item)
+        me.slots[i].gap = true
+    }
+}
+
+/// Hands a message to the agent's poster, started at its first, with
+/// its door's key to sign it; with none, its owner is told it did not
+/// arrive (the platform would refuse it).
+fn Manager.post(mut me: Manager, f: str, inbound: fragment.bridge.simplex.link.Inbound, file: Option<fragment.bridge.runtime.LocalFile>, note: Option<str>) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    let item = inbound.item
+    let door = match me.slots[i].door {
+        .Some(k) => k.clone(),
+        .None => {
+            fragment.bridge.log.event("simplex.no_door", js.obj([("agent", js.text(f))]))
+            me.dropped(f, item)
+            return me.apply(f, fragment.bridge.simplex.link.Input.Reply(NO_DOOR.clone()))
+        }
+    }
+    if !me.poster(f) {
+        return
+    }
+    let took = match me.slots[i].poster {
+        .Some(posts) => posts.try_send(Post { inbound: inbound.clone(), file: file.clone(), note: note.clone(), door }).is_ok(),
+        .None => return,
+    }
+    if !took {
+        // the next start's catch-up reads it again (by the same id)
+        fragment.bridge.log.event("simplex.posts_bounded", js.obj([("agent", js.text(f)), ("max", js.of(POSTS_MAX))]))
+        me.dropped(f, item)
+    }
+}
+
+/// The agent's SimpleX chat's name (`Saved::chat`), chosen once and
+/// written to its link's file before anything makes that chat
+/// (write-ahead), so every life makes and mirrors the one name; none
+/// while it cannot be written (chosen again at the next look).
+fn Manager.chat_name(mut me: Manager, f: str) -> Option<str> needs { bridge.All } {
+    let i = me.slot(f)?
+    if me.slots[i].saved.chat.is_none() {
+        let random = match (try four_random()) {
+            .Ok(r) => r,
+            .Err(e) => {
+                fragment.bridge.log.event("simplex.chat_unnamed", js.obj([("agent", js.text(f)), ("error", js.text("$e"))]))
+                return .None
+            }
+        }
+        let name = fragment.bridge.api.simplex_chat_name(me.slots[i].agent.fragment, random)
+        me.slots[i].saved.chat = .Some(name.clone())
+        if (try store(me.slots[i].dir, me.slots[i].saved)) is .Err(e) {
+            fragment.bridge.log.event("simplex.store_failed", js.obj([("agent", js.text(f)), ("error", js.text("$e"))]))
+            me.slots[i].saved.chat = .None
+            return .None
+        }
+        fragment.bridge.log.event("simplex.chat_named", js.obj([("agent", js.text(f)), ("chat", js.text(name))]))
+    }
+    me.slots[i].saved.chat.clone()
+}
+
+/// What makes a chat's name its own.
+priv fn four_random() -> [u8; 4] needs { bridge.All } fails { os.Error } {
+    let r = files.open("/dev/urandom")?
+    defer { r.close() }
+    let random = [0u8; 4]
+    r.read_exact(mut random)?
+    random
+}
+
+/// The agent's poster on its SimpleX chat (`chat_name`), started when it
+/// has none running: it makes that chat unless it is there
+/// (`ensure_chat`), then posts. False while its chat has no name.
+fn Manager.poster(mut me: Manager, f: str) -> bool needs { bridge.All } {
+    let i = me.slot(f) ?? return false
+    let runs = match me.slots[i].poster {
+        .Some(posts) => !posts.is_closed(),
+        .None => false,
+    }
+    if !runs {
+        let chat = me.chat_name(f) ?? return false
+        let posts = chan.Queue.new<Post>(POSTS_MAX)
+        me.jobs.go(Job.Posts { agent: me.slots[i].agent.clone(), chat, posts: posts.share() })
+        me.slots[i].put_poster(move posts)
+    }
+    true
+}
+
+/// The agents whose link is bound, each with its SimpleX chat's name,
+/// for the bridge's engine: named before the chat is made, so any record
+/// that could be in it is known to be its owner's phone. Each one's
+/// poster started, so its chat is made as the link is bound, before
+/// anything is said.
+fn Manager.publish_relaying(mut me: Manager) needs { bridge.All } {
+    let linked: Vec<str> = []
+    for i in 0..me.slots.len() {
+        if (me.slots[i].saved.link.phase is .Linked { .. }) && me.slots[i].saved.moved.is_none() {
+            linked.push(me.slots[i].agent.fragment.clone())
+        }
+    }
+    let now: sorted.Map<str, Option<str>> = sorted.Map.new()
+    for f in linked {
+        let _ = me.poster(f)
+        if me.slot(f) is .Some(i) {
+            let _ = now.insert(f.clone(), me.slots[i].saved.chat.clone())
+        }
+    }
+    let _ = me.relaying.update_if({ mut was =>
+        if was == now {
+            false
+        } else {
+            was = now.clone()
+            true
+        }
+    })
+}
+
+/// The link's rules on `input` for agent `f`: its file written if it
+/// changed, then what it asks.
+fn Manager.apply(mut me: Manager, f: str, input: fragment.bridge.simplex.link.Input) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    // handed over: its link is its door's now, as its save holds it
+    if me.slots[i].saved.moved.is_some() {
+        fragment.bridge.log.event("simplex.moved_dropped", js.obj([("agent", js.text(f))]))
+        return
+    }
+    let before = me.slots[i].saved.clone()
+    let actions = me.slots[i].saved.link.apply(input)
+    // what it shows working follows each change (a start, a ratchet in
+    // step again, a message posted), asked only of a core that runs
+    if me.slots[i].up && me.slots[i].core.is_some() {
+        let working = me.slots[i].working.clone()
+        for a in me.slots[i].saved.link.react(working) {
+            actions.push(a.clone())
+        }
+    }
+    let off = me.slots[i].saved.link.phase == fragment.bridge.simplex.link.Phase.Off
+    // a link let go sends nothing more: its uploads' copies go with it
+    if off && !me.slots[i].saved.sending.is_empty() {
+        for sending in me.slots[i].saved.sending.values() {
+            remove_copy(me.slots[i].dir, sending.folder)
+        }
+        me.slots[i].saved.sending = sorted.Map.new()
+        me.slots[i].sends = sorted.Map.new()
+    }
+    if me.slots[i].saved != before {
+        // the link moves on; a restart before it is written may go back
+        me.stored(i)
+    }
+    // a link let go (unlinked, by either side) keeps no door key
+    if off && me.slots[i].door.is_some() {
+        me.slots[i].door = .None
+        fragment.bridge.simplex.door.Key.forget(me.slots[i].dir)
+        me.slots[i].session = .None
+        fragment.bridge.log.event("simplex.door_forgotten", js.obj([("agent", js.text(f))]))
+    }
+    for a in actions {
+        me.act(f, a)
+    }
+    me.publish_relaying()
+}
+
+/// What its agent works on, as the engine says it now, shown on its
+/// owner's messages (`Link::react`) while its core runs; else at its
+/// next start (`apply`).
+fn Manager.react(mut me: Manager, f: str) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    if !me.slots[i].up || me.slots[i].core.is_none() {
+        return
+    }
+    let before = me.slots[i].saved.link.reacted.clone()
+    let working = me.slots[i].working.clone()
+    let actions = me.slots[i].saved.link.react(working)
+    if me.slots[i].saved.link.reacted != before {
+        me.stored(i)
+    }
+    for a in actions {
+        me.act(f, a)
+    }
+}
+
+fn Manager.act(mut me: Manager, f: str, a: fragment.bridge.simplex.link.Action) needs { bridge.All } {
+    let i = me.slot(f) ?? return
+    match a {
+        .Ask(cmd) => {
+            let corr = me.slots[i].corr + 1
+            let why = match me.slots[i].core {
+                .None => "its core does not run",
+                .Some(core) => if core.writer.try_send(cmd.frame(corr)).is_ok() { "" } else { "its core is not taking commands" },
+            }
+            if me.slots[i].core.is_some() {
+                me.slots[i].corr = corr
+            }
+            if why == "" {
+                let _ = me.slots[i].pending.insert(corr, cmd.clone())
+                return
+            }
+            fragment.bridge.log.event("simplex.unsent", js.obj([("agent", js.text(f)), ("cmd", js.text(kind_of(cmd))), ("why", js.text(why))]))
+            // a reaction not sent is asked again (a removal never dropped:
+            // its 🚀 would stay)
+            if cmd is .React { item, on, .. } {
+                let _ = me.slots[i].saved.link.apply(fragment.bridge.simplex.link.Input.NotReacted { item, on })
+            }
+        }
+        .Forward(inbound) => {
+            fragment.bridge.log.event("simplex.forward", js.obj([
+                ("agent", js.text(f)),
+                ("kind", js.text(inbound.kind)),
+                ("bytes", js.of(inbound.text.len())),
+                ("file", js.yes(inbound.file.is_some())),
+            ]))
+            if inbound.item > 0 {
+                let _ = me.slots[i].outstanding.insert(inbound.item)
+            }
+            me.forward(f, inbound)
+        }
+        .Tell(n) => {
+            match n {
+                .Linked { .. } | .Adopted { .. } => me.slots[i].note = .None,
+                .Refused => fragment.bridge.log.event("simplex.refused_contact", js.obj([("agent", js.text(f))])),
+                .MaybeLost | .Resynced => {}
+                .Taken => me.slots[i].taken = true,
+                .Stalled => me.slots[i].recheck_at = .Some(clock.after(os.ms(RECHECK_MS))),
+                .ScanLost => me.slots[i].note = .Some(SCAN_LOST.clone()),
+                .Unlinked { by_them } => {
+                    me.slots[i].note = .Some(if by_them { "They removed this agent in their SimpleX app." } else { "Unlinked." })
+                }
+                .Failed { what } => me.slots[i].note = .Some("SimpleX said: $what"),
+            }
+            fragment.bridge.log.event("simplex.told", js.obj([("agent", js.text(f)), ("notice", js.text(notice_text(n)))]))
+            match n {
+                // a link made instead: its old conversation is no one's to keep
+                .Linked { .. } => {
+                    if me.slots[i].staged.is_some() {
+                        me.slots[i].staged = .None
+                        fragment.bridge.simplex.stage.forget(me.slots[i].dir)
+                    }
+                    let name = me.slots[i].shown_name()
+                    me.apply(f, fragment.bridge.simplex.link.Input.Reply(greeting(name)))
+                }
+                .Adopted { .. } => me.slots[i].moved = true,
+                _ => {}
+            }
+        }
+        .Save => {
+            let _ = me.pulse.set(true)
+            me.pulse_until = .Some(clock.after(os.ms(PULSE_MS)))
+            fragment.bridge.log.event("simplex.save_asked", js.obj([("agent", js.text(f))]))
+        }
+    }
+}
+
+/// `n` as Rust's `{:?}` writes it.
+fn notice_text(n: fragment.bridge.simplex.link.Notice) -> str {
+    match n {
+        .Linked { name } => "Linked { name: ${base.quoted(name)} }",
+        .Adopted { name } => "Adopted { name: ${base.quoted(name)} }",
+        .Refused => "Refused",
+        .MaybeLost => "MaybeLost",
+        .Resynced => "Resynced",
+        .Unlinked { by_them } => "Unlinked { by_them: $by_them }",
+        .Failed { what } => "Failed { what: ${base.quoted(what)} }",
+        .Stalled => "Stalled",
+        .ScanLost => "ScanLost",
+        .Taken => "Taken",
+    }
+}

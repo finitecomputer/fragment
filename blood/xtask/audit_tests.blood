@@ -1,0 +1,168 @@
+namespace fragment.xtask.audit
+
+/// These advisories, each in package `p`.
+priv fn ids_found(ids: [str]) -> sorted.Set<(str, str)> {
+    sorted.Set.of(seq.map(ids, { id => ("$id", "p") }))
+}
+
+priv fn repo() -> str needs { task.All } {
+    fragment.devstack.repo_root()
+}
+
+/// The locks git tracks, by directory.
+priv fn tracked(name: str) -> sorted.Set<str> needs { task.All } {
+    let out = base.sure(try sh.output(proc.Command.new("git").args(["ls-files", "--", name.clone(), "**/$name"]).current_dir(repo())), "git runs")
+    assert out.status.success() // git ls-files: {}
+    sorted.Set.of(sh.text(out.stdout).lines().map({ path => dir(path) }))
+}
+
+priv fn dir(path: str) -> str {
+    let at = paths.parent(path) ?? ""
+    if at.is_empty() { "." } else { at }
+}
+
+/// Goal: no lock goes unscanned. Valid: each Cargo.lock,
+/// package-lock.json and pnpm-lock.yaml git tracks is in its list.
+/// Invalid: a new workspace or package whose lock nothing audits, or a
+/// listed one gone.
+test "every tracked lock is audited" {
+    provide { task.Host } {
+        assert tracked("Cargo.lock") == sorted.Set.of(seq.map(RUST_WORKSPACES, { s => "$s" }))
+        assert tracked("package-lock.json") == sorted.Set.of(seq.map(NPM_LOCKS, { s => "$s" }))
+        assert tracked("pnpm-lock.yaml") == sorted.Set.of(seq.map(PNPM_LOCKS, { s => "$s" }))
+    }
+}
+
+/// Each workspace's deny.toml exists, checks advisories, and fails on
+/// an ignore entry it no longer needs; each of its entries has a reason.
+test "each workspace keeps its policy" {
+    provide { task.Host } {
+        for ws in RUST_WORKSPACES {
+            let path = paths.join(paths.join(repo(), ws), "deny.toml")
+            let text = (sh.read_text(path) catch { e => base.broken("$path: $e") })
+            assert text.contains("[advisories]") && text.contains("unused-ignored-advisory = \"deny\"") // {}: the advisories policy, failing on unused ignores
+            for line in text.lines().map({ x => base.trim(x) }).filter({ l => l.starts_with("{ id = ") }) {
+                assert line.contains("reason = \"") && !line.contains("reason = \"\"") // {}: an ignore without its reason: {line}
+            }
+        }
+    }
+}
+
+/// Goal: unsoundness is a finding at any depth, as the doc says.
+/// cargo-deny 0.20 scopes `unsound` to workspace crates unless told
+/// otherwise, which skips a transitive one. Invalid: a deny.toml
+/// without `unsound = "all"`.
+test "each workspace counts unsoundness at any depth" {
+    provide { task.Host } {
+        for ws in RUST_WORKSPACES {
+            let path = paths.join(paths.join(repo(), ws), "deny.toml")
+            let text = (sh.read_text(path) catch { e => base.broken("$path: $e") })
+            assert text.lines().any({ l => base.trim(l) == "unsound = \"all\"" }) // {}: unsound = "all"
+        }
+    }
+}
+
+/// Goal: the scan reads the committed lock, never one cargo rewrote.
+/// Valid: cargo-deny runs with `--locked`, before its subcommand (a
+/// global option). Invalid: without it, `cargo metadata` updates a
+/// stale lock and the scan passes on what is not committed.
+test "cargo deny reads the committed lock" {
+    let args = deny_args("ws")
+    let locked = args.find_index({ a => a == "--locked" }) ?? base.broken("--locked")
+    let at_check = args.find_index({ a => a == "check" }) ?? base.broken("check")
+    assert locked < at_check // --locked is cargo-deny's own option: {args:?}
+}
+
+/// Goal: dev dependencies are audited, because they build and deploy
+/// what ships. Invalid: npm's default, which drops them under
+/// NODE_ENV=production.
+test "npm audit includes dev dependencies" {
+    assert seq.has(NPM_AUDIT_ARGS, "--include=dev") // {NPM_AUDIT_ARGS:?}
+    assert seq.has(NPM_AUDIT_ARGS, "--package-lock-only") // {NPM_AUDIT_ARGS:?}
+    assert seq.find(PNPM_AUDIT_ARGS, { a => seq.has(["--prod", "-P", "--production"], a) }).is_none() // {PNPM_AUDIT_ARGS:?}
+}
+
+/// CI installs the cargo-deny release the run requires.
+test "ci installs the pinned cargo deny" {
+    provide { task.Host } {
+        let workflow = sh.read_text(paths.join(repo(), ".github/workflows/audit.yml"))?
+        assert workflow.contains("cargo-deny@$CARGO_DENY_VERSION") // audit.yml installs cargo-deny@{CARGO_DENY_VERSION}
+        // `cargo xtask audit`, with xtask's own build held to the committed lock
+        assert workflow.contains("cargo run --locked --package xtask -- audit") // audit.yml runs xtask audit, built --locked
+    }
+}
+
+/// Each npm ignore entry names a lock this audits, a GHSA id, and a reason, once.
+test "npm ignores are well formed" {
+    let seen: sorted.Set<(str, str)> = sorted.Set.new()
+    for i in NPM_IGNORED {
+        assert seq.has(NPM_LOCKS, i.lock) || seq.has(PNPM_LOCKS, i.lock) // {}: no lock {}
+        assert i.id.starts_with("GHSA-") && i.id.len() == 19 // not a GHSA id: {}
+        assert !base.trim(i.reason).is_empty() // {} has no reason
+        assert seen.insert((i.lock.clone(), i.id.clone())) // {} is listed twice for {}
+    }
+}
+
+priv fn report(move vulnerabilities: std.json.Value) -> std.json.Value {
+    js.obj([("auditReportVersion", js.of(2i64)), ("vulnerabilities", js.of(vulnerabilities)), ("metadata", js.obj([]))])
+}
+
+/// The report's advisories, with their packages; the names in a `via`
+/// (a package it comes through) are not advisories.
+test "reads advisories from the report" {
+    let r = report(js.obj([
+        ("wrangler", js.obj([("via", js.list([js.text("miniflare")]))])),
+        ("undici", js.obj([
+            ("via", js.list([js.obj([("source", js.of(1i64)), ("url", js.text("https://github.com/advisories/GHSA-aaaa-bbbb-cccc"))]), js.obj([("source", js.of(2i64)), ("url", js.text("https://github.com/advisories/GHSA-dddd-eeee-ffff"))])])),
+        ])),
+    ]))
+    let found = advisories(r)?
+    let want: sorted.Set<(str, str)> = sorted.Set.of([("GHSA-aaaa-bbbb-cccc", "undici"), ("GHSA-dddd-eeee-ffff", "undici")])
+    assert found == want
+    assert advisories(report(js.obj([])))?.is_empty() // a clean lock
+}
+
+/// Invalid: npm's own failure (no registry), another report version, an
+/// advisory with no GHSA id. Each is an error, never a clean lock.
+test "refuses what is not a report" {
+    assert (try advisories(js.obj([("error", js.obj([("code", js.text("ENOTFOUND"))]))]))).is_err()
+    assert (try advisories(js.obj([("auditReportVersion", js.of(1i64)), ("advisories", js.obj([]))]))).is_err()
+    let odd = report(js.obj([("x", js.obj([("via", js.list([js.obj([("url", js.text("https://example.com/advisory/1"))])]))]))]))
+    assert (try advisories(odd)).is_err()
+}
+
+/// pnpm's report (npm's older form): each advisory's GHSA id and package.
+/// Invalid: pnpm's own failure, a report with no advisories map, an
+/// advisory with no GHSA id. Each is an error, never a clean lock.
+test "reads advisories from pnpm s report" {
+    let r = js.obj([
+        ("advisories", js.obj([
+            ("1243078", js.obj([
+                ("module_name", js.text("undici")),
+                ("github_advisory_id", js.text("GHSA-aaaa-bbbb-cccc")),
+                ("url", js.text("https://github.com/advisories/GHSA-aaaa-bbbb-cccc")),
+            ])),
+            ("1243066", js.obj([("module_name", js.text("zod")), ("github_advisory_id", js.text("GHSA-dddd-eeee-ffff"))])),
+        ])),
+        ("metadata", js.obj([])),
+    ])
+    let want: sorted.Set<(str, str)> = sorted.Set.of([("GHSA-aaaa-bbbb-cccc", "undici"), ("GHSA-dddd-eeee-ffff", "zod")])
+    assert pnpm_advisories(r)? == want
+    assert pnpm_advisories(js.obj([("advisories", js.obj([])), ("metadata", js.obj([]))]))?.is_empty() // a clean lock
+    assert (try pnpm_advisories(js.obj([("error", js.obj([("code", js.text("ERR_PNPM_AUDIT_BAD_RESPONSE"))]))]))).is_err()
+    assert (try pnpm_advisories(js.obj([("auditReportVersion", js.of(2i64)), ("vulnerabilities", js.obj([]))]))).is_err()
+    assert (try pnpm_advisories(js.obj([
+        ("advisories", js.obj([("1", js.obj([("module_name", js.text("x")), ("github_advisory_id", js.text("CVE-2026-1"))]))])),
+    ]))).is_err()
+}
+
+/// Valid: everything found is ignored for this lock. Invalid: a new
+/// advisory; an entry nothing found; another lock's entry, which does
+/// not cover this one.
+test "judges findings against the ignore list" {
+    let ignored = [Ignored { lock: ".", id: "GHSA-1111-1111-1111", reason: "r" }, Ignored { lock: "other", id: "GHSA-2222-2222-2222", reason: "r" }]
+
+    assert judge(".", ids_found(["GHSA-1111-1111-1111"]), ignored) == Verdict { new: [], stale: [] }
+    assert judge(".", ids_found(["GHSA-1111-1111-1111", "GHSA-2222-2222-2222"]), ignored) == Verdict { new: [("GHSA-2222-2222-2222", "p")], stale: [] }
+    assert judge(".", ids_found([]), ignored) == Verdict { new: [], stale: ["GHSA-1111-1111-1111"] }
+}

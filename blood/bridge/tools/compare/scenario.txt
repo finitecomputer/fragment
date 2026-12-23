@@ -1,0 +1,117 @@
+/// A scenario run against a built bridge (DIFF_BIN, DIFF_BIN2 for its second life), what it did kept in DIFF_OUT.
+namespace fragment.bridge.tests.diff
+
+priv fn runs(bin: str, port: str, dir: str, log: str) -> child.Child needs { bridge.All } {
+    base.sure((try child.start(proc.Command.new("/bin/sh").arg("-c").arg("exec \"$$0\" run 2>>\"$$1\"").arg(bin).arg(log)
+        .env("FRAGMENT_API", "http://127.0.0.1:$port")
+        .env("FRAGMENT_COMPUTER", "c1").env("FRAGMENT_IMAGE", "img")
+        .env("BRIDGE_RUNTIME", "script").env("BRIDGE_SCRIPT_PACE_MS", "20")
+        .env("BRIDGE_SCRIPT_SCRATCH", paths.join(dir, "scratch")).env("BRIDGE_SCRIPT_DATA", paths.join(dir, "data"))
+        .env("BRIDGE_HOLD", paths.join(dir, "hold")).env("BRIDGE_HELD", paths.join(dir, "held")).env("BRIDGE_SAVING", paths.join(dir, "saving"))
+        .env("BRIDGE_RESTORED", paths.join(dir, "restored"))
+        .env("BRIDGE_STATE_DIR", paths.join(dir, "bridge"))
+        .env("BRIDGE_MEDIA_DIR", paths.join(dir, "media")), child.How {})), "the bridge runs")
+}
+
+priv fn ended(w: fragment.bridge.tests.support.fake.World, chat: str, turn: str) -> bool {
+    w.bodies(chat, "work", "turn.end").any({ b => js.word(b, "turn") == turn })
+}
+
+priv fn asked(w: fragment.bridge.tests.support.fake.World, chat: str) -> bool {
+    !w.bodies(chat, "work", "turn.asked").is_empty()
+}
+
+priv fn says(fake: fragment.bridge.tests.support.fake.Fake, chat: str, agent: str, body: std.json.Value) -> str needs { bridge.All } {
+    let r = fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), body)
+    fragment.bridge.records.turn_id("$agent--k3x9", chat, "chat", base.must(js.at(r, "seq").as_u64(), "a seq"))
+}
+
+priv fn keep(from: str, to: str) needs { bridge.All } {
+    base.sure((try files.create_dir_all(to)), "a folder")
+    let _ = proc.Command.new("cp").arg("-R").arg(from).arg(to).status() catch { _ => base.broken<proc.Status>("cp") }
+}
+
+test "a scenario" {
+    provide { bridge.Host } {
+        let out = os.env("DIFF_OUT") ?? "/nowhere"
+        let bin = os.env("DIFF_BIN") ?? "/nowhere"
+        let bin2 = os.env("DIFF_BIN2") ?? bin
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper", "maple"])
+            let talk = fake.chat("talk", ["juniper"])
+            let notes = fake.chat("notes", ["maple", "juniper"])
+            let dir = fragment.bridge.tests.support.dir("diff")
+            let at = paths.join(out, "port")
+            let rec = base.sure((try child.start(proc.Command.new("python3").arg(paths.join(out, "../../blood/bridge/tools/compare/rec.py")).arg(base.last_part(fake.url(), ":")).arg(at).arg(paths.join(out, "wire")), child.How {})), "the recorder runs")
+            fragment.bridge.tests.support.until(5_000, "the recorder", { => files.exists(at) })
+            let port = base.sure((try files.read_to_string(at)), "its port")
+            let log = paths.join(out, "log")
+            let one = runs(bin, port, dir, log)
+            fake.until(10_000, "followed", { w => w.follows() >= 5 })
+            let _ = task.sleep(os.ms(700))
+            let t = says(fake, talk, "juniper", js.obj([("text", js.text("hello there é \"q\"\n<b>"))]))
+            fake.until(10_000, "a turn", { w => ended(w, talk, t) })
+            let t = says(fake, talk, "juniper", js.obj([("text", js.text("tell me a long story please"))]))
+            fake.until(10_000, "a story", { w => ended(w, talk, t) })
+            let t = says(fake, notes, "maple", js.obj([("text", js.text("@maple hi"))]))
+            fake.until(10_000, "maple's", { w => ended(w, notes, t) })
+            let t = says(fake, talk, "juniper", js.obj([("text", js.text("name my plant, ask-me"))]))
+            fake.until(10_000, "a question", { w => asked(w, talk) })
+            let _ = says(fake, talk, "juniper", js.obj([("text", js.text("Fernando"))]))
+            fake.until(10_000, "its end", { w => ended(w, talk, t) })
+            let _ = task.sleep(os.ms(300))
+            keep(paths.join(dir, "bridge"), paths.join(out, "state-1-running"))
+            // held, and let go
+            let _ = base.sure((try files.write(paths.join(dir, "hold"), b"")), "held")
+            fragment.bridge.tests.support.until(10_000, "held", { => files.exists(paths.join(dir, "held")) })
+            keep(paths.join(dir, "bridge"), paths.join(out, "state-2-held"))
+            let _ = base.sure((try files.write_text(paths.join(out, "held"), base.sure((try files.read_to_string(paths.join(dir, "held"))), "its word"))), "kept")
+            base.sure((try files.remove_file(paths.join(dir, "hold"))), "let go")
+            let _ = task.sleep(os.ms(700))
+            // stopped in the middle of a turn
+            let cut = says(fake, talk, "juniper", js.obj([("text", js.text("slow one"))]))
+            fake.until(10_000, "running", { w => w.keepalive_open == 1 })
+            let _ = task.sleep(os.ms(100))
+            one.signal(child.TERM)
+            let s = one.wait_until(clock.after(os.secs(8)))
+            std.sys.Stdio.eprintln("first life ended: ${s is .Some(x) && x.success()}")
+            one.free()
+            keep(paths.join(dir, "bridge"), paths.join(out, "state-3-stopped"))
+            let _ = says(fake, talk, "juniper", js.obj([("text", js.text("while away"))]))
+            let two = runs(bin2, port, dir, paths.join(out, "log2"))
+            fake.until(20_000, "back", { w => w.follows() >= 5 })
+            let t = says(fake, talk, "juniper", js.obj([("text", js.text("and after"))]))
+            fake.until(20_000, "after", { w => ended(w, talk, t) })
+            let _ = task.sleep(os.ms(1500))
+            two.signal(child.TERM)
+            let s = two.wait_until(clock.after(os.secs(8)))
+            std.sys.Stdio.eprintln("second life ended: ${s is .Some(x) && x.success()}")
+            two.free()
+            keep(paths.join(dir, "bridge"), paths.join(out, "state-4-after"))
+            {
+                let w = fake.seen()
+                let said = ""
+                for (r, q, agent, signed) in w.requests { said.push("$r ?$q ${agent ?? "-"} $signed\n") }
+                let _ = base.sure((try files.write_text(paths.join(out, "requests"), said)), "kept")
+                let said = ""
+                for l in w.log { said.push("$l\n") }
+                let _ = base.sure((try files.write_text(paths.join(out, "order"), said)), "kept")
+                let said = ""
+                for f in w.fragments.keys() { for c in ["tasks", "chat", "work"] { for r in w.records(f, c) { said.push("$f $c ${r.encode()}\n") } } }
+                let _ = base.sure((try files.write_text(paths.join(out, "records"), said)), "kept")
+                let said = ""
+                for d in w.drafts { said.push("${d.0} ${d.1} ${d.2} ${d.3 ?? "null"}\n") }
+                let _ = base.sure((try files.write_text(paths.join(out, "drafts"), said)), "kept")
+            }
+            rec.signal(child.TERM)
+            let _ = rec.wait()
+            rec.free()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}

@@ -1,0 +1,20 @@
+/// What the repo's own test of the connector asks of its module's own
+/// exports (`taken`, `readable`), which a test on the Wasm cannot reach.
+namespace slack
+
+priv fn taken_from(json: str) -> bool { taken(js.parse(json) ?? std.json.Value.Null, js.obj([("user", js.text("U0BOT"))])).is_some() }
+
+test "what is no message to the agent is taken as nothing" {
+    assert !taken_from(r#"{"type": "app_mention", "user": "U0MAPLE", "ts": "1.2", "channel": "DXYZ", "channel_type": "im", "text": "<@U0BOT>"}"#) // a DM's mention (its message comes too)
+    assert !taken_from(r#"{"type": "message", "user": "U0MAPLE", "ts": "1.2", "channel": "C0DEPLOY", "channel_type": "channel", "text": "no mention"}"#) // a channel's message that mentions no one
+    assert !taken_from(r#"{"type": "message", "subtype": "message_changed", "user": "U0MAPLE", "ts": "1.2", "channel": "DXYZ", "channel_type": "im"}"#) // an edit
+    assert !taken_from(r#"{"type": "message", "bot_id": "B9", "user": "U9", "ts": "1.2", "channel": "DXYZ", "channel_type": "im", "text": "x"}"#) // a bot's
+    assert !taken_from(r#"{"type": "message", "user": "U0BOT", "ts": "1.2", "channel": "DXYZ", "channel_type": "im", "text": "x"}"#) // its own
+}
+
+test "Slack's text, as a person reads it" {
+    let names: Vec<(str, str)> = [("U0MAPLE", "Maple"), ("C0DEPLOY", "deploys")]
+    assert readable("hi <@U0MAPLE>, see <#C0DEPLOY> and <#C0X|general>", names) == "hi @Maple, see #deploys and #general"
+    assert readable("<https://x.example|the doc> or <https://y.example> &lt;b&gt; &amp;", names) == "the doc (https://x.example) or https://y.example <b> &"
+    assert readable("<!here> <!subteam^S1|@devs> <@U0NOBODY>", names) == "@here @devs @someone"
+}

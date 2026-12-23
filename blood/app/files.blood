@@ -1,0 +1,99 @@
+/// The fragment's files at `main`: read from a query, a job or a route,
+/// changed by a mutation (one commit, once it commits) or by a job's step.
+namespace app
+
+@derive(Shape)
+pub struct File {
+    pub path: str,
+    pub size: i64,
+    /// Kept beside the repo, too large to read whole.
+    @Shape(omit_empty: true) pub blob: Option<bool>,
+}
+
+@derive(Shape)
+pub struct Stat { pub path: str, pub size: i64, pub sha: str, pub commit: Option<str> }
+
+/// A file's text, or nothing where there is no such file. As the app sees
+/// `main` now; `Job.read_file` is the step a job reads with.
+pub fn read(path: str) -> Option<str> needs { Host } fails { base.Oops } {
+    asked_of<Option<str>>("app.files.read", "[${json(path)}]")?
+}
+
+pub fn read_bytes(path: str) -> Option<Vec<u8>> needs { Host } fails { base.Oops } {
+    bytes_of(Host.wait("app.files.bytes", "[${json(path)}]"))?
+}
+
+pub fn list(prefix: str = "") -> Vec<File> needs { Host } fails { base.Oops } {
+    asked_of<Vec<File>>("app.files.list", "[${json(prefix)}]")?
+}
+
+pub fn stat(path: str) -> Option<Stat> needs { Host } fails { base.Oops } {
+    asked_of<Option<Stat>>("app.files.stat", "[${json(path)}]")?
+}
+
+/// Writes a file once the mutation commits, in one commit with its others.
+pub fn Call.write(_: Call, path: str, text: str) needs { Host } fails { base.Oops } {
+    let _ = text_of(Host.call("files.write", "[${json(path)},${json(text)}]"))?
+}
+
+pub fn Call.write_bytes(_: Call, path: str, bytes: [u8]) needs { Host } fails { base.Oops } {
+    Host.attach(bytes)
+    let _ = text_of(Host.call("files.write", "[${json(path)},{\"$$bytes\":0}]"))?
+}
+
+pub fn Call.remove(_: Call, path: str) needs { Host } fails { base.Oops } {
+    let _ = text_of(Host.call("files.remove", "[${json(path)}]"))?
+}
+
+/// What a file must be for a step to write it.
+pub enum Expect {
+    Anything,
+    /// The file has this blob (`Stat.sha`).
+    Sha(str),
+    /// There is no such file.
+    Absent,
+}
+
+priv fn Expect.said(e: Expect) -> str {
+    match e {
+        .Anything => "{}",
+        .Sha(sha) => "{\"expect\":${json(sha)}}",
+        .Absent => "{\"expect\":null}",
+    }
+}
+
+pub struct Write { pub path: str, pub text: str, pub expect: Expect = .Anything }
+
+pub fn Job.read_file(_: Job, path: str) -> Option<str> needs { Host } fails { base.Oops } {
+    asked_of<Option<str>>("files.read", "[${json(path)}]")?
+}
+
+pub fn Job.list_files(_: Job, prefix: str = "") -> Vec<File> needs { Host } fails { base.Oops } {
+    asked_of<Vec<File>>("files.list", "[${json(prefix)}]")?
+}
+
+pub fn Job.stat_file(_: Job, path: str) -> Option<Stat> needs { Host } fails { base.Oops } {
+    asked_of<Option<Stat>>("files.stat", "[${json(path)}]")?
+}
+
+pub fn Job.write_file(_: Job, w: Write) -> std.json.Value needs { Host } fails { base.Oops } {
+    asked_of<std.json.Value>("files.write", "[${json(w.path)},${json(w.text)},${w.expect.said()}]")?
+}
+
+/// Several files in one commit, or none of them.
+pub fn Job.write_files(_: Job, all: [Write]) -> std.json.Value needs { Host } fails { base.Oops } {
+    let entries: Vec<str> = []
+    for w in all {
+        let expect = match w.expect {
+            .Anything => "",
+            .Sha(sha) => ",\"expect\":${json(sha)}",
+            .Absent => ",\"expect\":null",
+        }
+        entries.push("{\"path\":${json(w.path)},\"content\":${json(w.text)}$expect}")
+    }
+    asked_of<std.json.Value>("files.writeBatch", "[[${joined(entries, ",")}]]")?
+}
+
+pub fn Job.remove_file(_: Job, path: str, expect: Expect = .Anything) -> std.json.Value needs { Host } fails { base.Oops } {
+    asked_of<std.json.Value>("files.remove", "[${json(path)},${expect.said()}]")?
+}

@@ -1,0 +1,26 @@
+/// An object's one alarm (a Durable Object has one): when to set it.
+namespace fragment.core.alarm
+
+/// The time to set the alarm to, given the time `set` it is set to now, if
+/// any, and the earliest `at` its due work asks for, at `now`, no sooner
+/// than `min_ms` from it: `None` when work is due at once (`at` is that
+/// soonest) and the alarm already set is still to come and no later, so it
+/// stays. Arms one after another (a burst of calls, each with work due at
+/// once) then never push a coming alarm out, each a moment past the last,
+/// past the burst's end. Work due later is set as asked: a sooner alarm,
+/// its work gone (the meter's minute closed early), moves out to it.
+pub fn to_set(set: Option<i64>, at: i64, now: i64, min_ms: i64) -> Option<i64> {
+    match set {
+        .Some(set) if set > now && set <= at && at <= now + min_ms => .None,
+        _ => .Some(at),
+    }
+}
+
+/// Whether the alarm's pass leaves a due card's shot (a browser's seconds,
+/// which an object's next alarm waits for) to its next pass: while runs
+/// wait to start, they go first, but a card due `max_ms` or longer is shot
+/// all the same, so a busy fragment's runs never keep it off for good.
+pub fn card_waits(runs_waiting: bool, card_due_at: Option<i64>, now: i64, max_ms: i64) -> bool {
+    runs_waiting && (card_due_at is .Some(at) && now - at < max_ms)
+}
+

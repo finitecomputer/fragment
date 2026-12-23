@@ -1,0 +1,13 @@
+namespace base
+
+test "a text is cut at its ends" {
+    assert base.cut_start("//a/b/", "/") == "a/b/"
+    assert base.cut_start("/", "/") == ""
+    assert base.cut_start("a", "/") == "a"
+    assert base.cut_start("disks/disks/x", "disks/") == "x"
+    assert base.cut_end("//a/b//", "/") == "//a/b"
+    assert base.cut_end("..", ".") == ""
+    assert base.cut_end("a", ".") == "a"
+    assert base.some_text("") is .None
+    assert base.some_text("a.b") == .Some("a.b")
+}

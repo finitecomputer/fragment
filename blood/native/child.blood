@@ -1,0 +1,212 @@
+/// Child processes with pipes and groups, and this process' own signals:
+/// what `tokio::process`, `std::process::Child` with its streams and
+/// `tokio::signal` are here. One run to its end with nothing to stop it is
+/// `proc.Command`'s `output()`, in `fragment.os`.
+namespace child
+
+/// Which streams are pipes of this process', and whose group it is in: one
+/// the command itself asks for (`stdout(.Piped)`, `process_group(0)`) needs
+/// no word here.
+@derive(Copy)
+pub struct How {
+    /// `stdin(Stdio::piped())`; else what the command says, and with no word
+    /// of it this process' own.
+    pub stdin: bool = false,
+    pub stdout: bool = false,
+    pub stderr: bool = false,
+    /// `process_group(0)`: a group of its own, which `Child.signal_group`
+    /// reaches with all it starts.
+    pub group: bool = false,
+    /// `setsid()`: a session of its own (and so a group).
+    pub session: bool = false,
+}
+
+/// A started child: end it, or wait for it, and `free` it.
+pub struct Child {
+    kid: proc.Kid,
+    /// Reads its end once the child has ended.
+    ended: std.os.Fd,
+    kills: bool,
+    /// Its streams' ends here, for `take_stdin()` and the like. The first
+    /// also goes when it is waited for.
+    stdin: std.sync.Mutex<Option<Pipe>>,
+    stdout: Option<Pipe>,
+    stderr: Option<Pipe>,
+}
+
+/// `cmd.spawn()`: its error is what stopped it before it ran (`NotFound`
+/// for a program that is not there).
+pub fn start(c: proc.Command, how: How) -> Child needs { task.All } fails { os.Error } {
+    // a write to a child that has gone fails, and does not end this process
+    // (Rust's own start sees to that; the child has it as it was)
+    std.sys.Process.ignore_sigpipe()
+    let (says_in, says_out, says_err) = c.streams()
+    let input = lay(how.stdin, says_in, false)?
+    let out = lay(how.stdout, says_out, true) catch { e => {
+        input.drop()
+        fail e
+    } }
+    let err = lay(how.stderr, says_err, true) catch { e => {
+        input.drop()
+        out.drop()
+        fail e
+    } }
+    let begun = try asked(c, how).start_kid(input.to, out.to, err.to)
+    match begun {
+        .Ok(kid) => Child {
+            kid,
+            ended: std.os.from_raw(kid.ended),
+            kills: c.kills_on_drop(),
+            stdin: std.sync.Mutex.new(input.ours()),
+            stdout: out.ours(),
+            stderr: err.ours(),
+        },
+        .Err(e) => {
+            input.drop()
+            out.drop()
+            err.drop()
+            fail e
+        }
+    }
+}
+
+priv fn asked(c: proc.Command, how: How) -> proc.Command {
+    let asked = c.clone()
+    if how.group {
+        asked = asked.process_group(0)
+    }
+    if how.session {
+        asked = asked.session()
+    }
+    asked
+}
+
+/// One stream on its way: what the child gets, and this process' end of a
+/// pipe.
+@derive(Copy)
+struct Laid {
+    to: proc.Stdio,
+    ours: Option<i32>,
+}
+
+priv fn lay(piped: bool, says: Option<proc.Stdio>, from_it: bool) -> Laid needs { task.All } fails { os.Error } {
+    let to = if piped { proc.Stdio.Piped } else { says ?? proc.Stdio.Inherit }
+    if !(to is .Piped) {
+        return Laid { to, ours: .None }
+    }
+    let (reads, writes) = proc.pipe()?
+    let (theirs, ours) = if from_it { (writes, reads) } else { (reads, writes) }
+    // of this end alone: the child's waits, as every program's does
+    if (try std.os.Libc.fcntl(ours, std.os.F_SETFL, std.os.O_NONBLOCK)) is .Err(std.os.Errno { code }) {
+        proc.shut(reads)
+        proc.shut(writes)
+        fail os.of(code)
+    }
+    Laid { to: .To { fd: theirs }, ours: .Some(ours) }
+}
+
+/// The child has its end now; this one's is a pipe to use.
+priv fn Laid.ours(l: Laid) -> Option<Pipe> needs { task.All } {
+    if l.ours is .Some(fd) && l.to is .To { fd: theirs } {
+        proc.shut(theirs)
+        .Some(Pipe { fd: std.os.from_raw(fd) })
+    } else {
+        .None
+    }
+}
+
+priv fn Laid.drop(l: Laid) needs { task.All } {
+    drop_pipe(l.ours())
+}
+
+/// `child.id()`.
+pub fn Child.id(c: Child) -> u32 {
+    c.kid.pid.to_u32()
+}
+
+/// `child.stdin.take()`: none the second time, or when it is no pipe.
+pub fn Child.take_stdin(mut c: Child) -> Option<Pipe> {
+    c.stdin.with({ mut at => std.mem.replace(mut at, .None) })
+}
+
+pub fn Child.take_stdout(mut c: Child) -> Option<Pipe> {
+    std.mem.replace(mut c.stdout, .None)
+}
+
+pub fn Child.take_stderr(mut c: Child) -> Option<Pipe> {
+    std.mem.replace(mut c.stderr, .None)
+}
+
+/// `child.wait()` in a `select`. As there, a stdin nobody took is closed
+/// first, or a child that reads it to its end would never end.
+pub fn Child.poll(c: Child, mut w: task.Wait) -> Option<proc.Status> needs { task.All } {
+    drop_pipe(c.stdin.with({ mut at => std.mem.replace(mut at, .None) }))
+    if c.kid.status() is .Some(status) {
+        return .Some(status)
+    }
+    w.readable(c.ended.borrow().raw_fd())
+    .None
+}
+
+/// `child.wait().await`: none when this task is cancelled first.
+pub fn Child.wait(c: Child) -> Option<proc.Status> needs { task.All } {
+    task.select({ mut w => c.poll(mut w) })
+}
+
+/// `timeout(…, child.wait())`: none too when it has not ended by then.
+pub fn Child.wait_until(c: Child, until: u64) -> Option<proc.Status> needs { task.All } {
+    let got = task.select<Option<proc.Status>>({ mut w => if c.poll(mut w) is .Some(status) {
+        .Some(.Some(status))
+    } else if w.at(until) {
+        .Some(.None)
+    } else {
+        .None
+    } })
+    got ?? .None
+}
+
+/// `child.try_wait()`: none while it runs.
+pub fn Child.try_wait(c: Child) -> Option<proc.Status> needs { task.All } {
+    c.kid.status()
+}
+
+/// `waitid(…, WNOWAIT)`: whether it has ended, and nothing of it taken: its
+/// number, and its group's, are still its own until it is waited for.
+pub fn Child.exited(c: Child) -> bool needs { task.All } {
+    net.readable_now(c.ended.borrow().raw_fd())
+}
+
+/// The same in a `select`.
+pub fn Child.poll_exited(c: Child, mut w: task.Wait) -> bool needs { task.All } {
+    if c.exited() {
+        return true
+    }
+    w.readable(c.ended.borrow().raw_fd())
+    false
+}
+
+/// `start_kill()`, `libc::kill(pid, sig)`: nothing once it was waited for,
+/// when its number may be another's.
+pub fn Child.signal(c: Child, sig: i32) needs { task.All } {
+    c.kid.signal(sig, false)
+}
+
+/// `libc::killpg(pid, sig)`: also once the child itself has ended, for what
+/// it left running.
+pub fn Child.signal_group(c: Child, sig: i32) needs { task.All } {
+    c.kid.signal(sig, true)
+}
+
+/// Lets it go as Rust's `drop` does: it runs on, unless the command said
+/// `kill_on_drop(true)`. It is reaped when it ends, either way.
+pub fn Child.free(move c: Child) needs { task.All } {
+    let Child { kid, ended, kills, stdin, stdout, stderr } = move c
+    if kills {
+        kid.signal(KILL, false)
+    }
+    kid.leave()
+    std.os.close_quiet(move ended)
+    drop_pipe(std.sync.Mutex.into_inner(move stdin))
+    drop_pipe(move stdout)
+    drop_pipe(move stderr)
+}

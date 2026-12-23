@@ -1,0 +1,126 @@
+namespace fragment.core.multipart
+
+/// A body as OpenAI's Python SDK (httpx) writes a transcription's form.
+priv fn sdk_form(boundary: str, audio: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for (name, value) in [("model", "whisper"), ("response_format", "json")] {
+        b.append_cloned(std.bytes.of_str("--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n"))
+    }
+    b.append_cloned(std.bytes.of_str("--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"note.ogg\"\r\nContent-Type: audio/ogg\r\n\r\n"))
+    b.append_copy(audio.to_vec())
+    b.append_cloned(std.bytes.of_str("\r\n--$boundary--\r\n"))
+    b
+}
+
+/// A part's names, as its headers said them.
+priv fn named(p: Part) -> (str, Option<str>, Option<str>) {
+    (p.name.clone(), p.filename.clone(), p.content_type.clone())
+}
+
+/// Valid: an SDK's form reads as its fields and its file, the file's
+/// bytes exactly as sent, a CRLF and a boundary-like run inside them
+/// included.
+test "an sdks form reads as its fields and file" {
+    let boundary = boundary("multipart/form-data; boundary=8a2bc1f00e")?
+    assert boundary == "8a2bc1f00e"
+    let audio = b"OggS\x00\x02\r\n--8a2bc1f0\r\nnot a boundary\xff\xfe".clone()
+    let body = sdk_form(boundary, audio)
+    let p = parts(body, boundary)?
+    assert p.map({ p => p.name.clone() }) == ["model", "response_format", "file"]
+    assert p[0].data(body) == b"whisper" && p[0].filename == .None
+    assert p[2].data(body) == audio && p[2].filename == .Some("note.ogg") && p[2].content_type == .Some("audio/ogg")
+    // quoted, and among other parameters, with headers in any case
+    assert (try boundary_of("Multipart/Form-Data; charset=utf-8; boundary=\"a b\"")) == .Ok("a b")
+    let lower = b"--x\r\ncontent-disposition: form-data; filename=\"a;b.wav\"; name=file\r\n\r\nRIFF\r\n--x--"
+    let p = parts(lower, "x")?
+    assert p[0].name == "file" && p[0].filename == .Some("a;b.wav") && p[0].data(lower) == b"RIFF"
+    // an empty field, and a preamble before the first boundary
+    let after = b"preamble\r\n--x\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n\r\n--x--\r\n"
+    let p = parts(after, "x")?
+    assert p[0].name == "prompt" && p[0].data(after).is_empty()
+}
+
+priv fn boundary_of(ct: str) -> str fails { Malformed } {
+    boundary(ct)?
+}
+
+/// Valid: a form written reads back as its fields, a file's bytes as
+/// they were (a CRLF and a boundary-like run among them); a boundary
+/// that occurs in them writes none; a name no header may carry is
+/// none `form` takes.
+test "a form written reads back" {
+    let audio = b"OggS\r\n--fragment-x\r\n\xff".clone()
+    let fields = [
+        Field { name: "model", filename: .None, content_type: .None, data: b"local-whisper" },
+        Field { name: "file", filename: .Some("memo.ogg"), content_type: .Some("audio/ogg"), data: audio },
+    ]
+    let body = base.must(fragment.core.multipart.form("fragment-0a1b", fields), "its boundary is in none")
+    let p = parts(body, "fragment-0a1b")?
+    assert p.len() == 2
+    assert named(p[0]) == ("model", .None, .None) && p[0].data(body) == b"local-whisper"
+    assert named(p[1]) == ("file", .Some("memo.ogg"), .Some("audio/ogg")) && p[1].data(body) == audio
+    assert fragment.core.multipart.form("fragment-x", fields) == .None // its boundary in the audio: another is picked
+    let none = base.must(fragment.core.multipart.form("b", []), "no field holds it")
+    assert (try parts(none, "b")) == .Ok([])
+    for bad in ["a\"b.ogg", "a\r\nX: y", "a;b", "a\\b", "", std.text.repeat("a", HEADER_VALUE_MAX_BYTES + 1), "é.ogg"] {
+        assert !header_safe(bad) // {bad:?}
+    }
+    assert header_safe("voice memo (1).m4a") && header_safe("audio/mp4")
+}
+
+/// Valid: a form written around a file, the file's bytes sent between
+/// its halves, reads back as `form` writes the same fields whole, its
+/// file's name as a browser writes it (UTF-8 as it is, a quote and a
+/// backslash percent-encoded).
+test "a form around a file reads as written whole" {
+    let bytes = b"%PDF-1.7\r\n--fragment-y\r\n\x00\xff".clone()
+    let name = base.must(file_name("R\u{e9}sum\u{e9} \"final\" a\\b.pdf"), "a name")
+    assert name == "R\u{e9}sum\u{e9} %22final%22 a%5Cb.pdf"
+    let fields = [Field { name: "chat_id", filename: .None, content_type: .None, data: b"424242" }]
+    let file = Field { name: "document", filename: .Some(name.clone()), content_type: .Some("application/pdf"), data: b"" }
+    let (before, after) = base.must(around("fragment-0a1b", fields, file), "its boundary is in no field")
+    let sent = before.clone()
+    sent.append_copy(bytes[..].to_vec())
+    sent.append_copy(after)
+    let whole = base.must(fragment.core.multipart.form("fragment-0a1b", [fields[0].clone(), Field { data: bytes, ..file.clone() }]), "its boundary is in none")
+    assert sent == whole // its halves and its file are the form written whole
+    let p = parts(sent, "fragment-0a1b")?
+    assert p.len() == 2
+    assert named(p[0]) == ("chat_id", .None, .None) && p[0].data(sent) == b"424242"
+    assert named(p[1]) == ("document", .Some(name.clone()), .Some("application/pdf")) && p[1].data(sent) == bytes
+    assert around("fragment-0a1b", [Field { data: b"--fragment-0a1b", ..fields[0].clone() }], file) == .None // its boundary in a field: another is picked
+    let (alone, end) = base.must(around("b", [], file), "no field holds it")
+    alone.append_copy(end)
+    assert fragment.core.multipart.form("b", [file]) == .Some(alone) // a file alone, empty
+}
+
+/// Invalid: a file's name no form may carry in its quotes is none.
+test "a file name out of shape is none" {
+    for bad in ["", "a\r\nX: y.pdf", "tab\there", "nul\0", std.text.repeat("a", FILE_NAME_MAX_BYTES + 1), std.text.repeat("\"", FILE_NAME_MAX_BYTES / 3 + 1)] {
+        assert file_name(bad) == .None // {bad:?}
+    }
+    assert file_name(std.text.repeat("\u{e9}", FILE_NAME_MAX_BYTES / 2)).map({ move n => n.len() }) == .Some(FILE_NAME_MAX_BYTES) // its bound in bytes, written
+    assert file_name("a;b (1).pdf") == .Some("a;b (1).pdf") // in its quotes, a `;` ends nothing
+}
+
+/// Invalid: what is no multipart form is refused, saying which way.
+test "a body out of shape is refused" {
+    for ct in ["application/json", "multipart/form-data", "multipart/form-data; boundary=", "multipart/mixed; boundary=x", "multipart/form-data; boundary=${std.text.repeat("x", 71)}"] {
+        assert (try boundary(ct)) == .Err(Malformed.ContentType) // {ct}
+    }
+    assert (try parts(b"no boundary here", "x")) == .Err(Malformed.Boundary)
+    assert (try parts(b"--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nunclosed", "x")) == .Err(Malformed.Boundary)
+    assert (try parts(b"--x\r\nContent-Disposition: form-data; name=\"a\"\r\nno blank line", "x")) == .Err(Malformed.Headers)
+    assert (try parts(b"--x\r\nContent-Disposition: attachment; name=\"a\"\r\n\r\nv\r\n--x--", "x")) == .Err(Malformed.Disposition)
+    assert (try parts(b"--x\r\nContent-Type: text/plain\r\n\r\nv\r\n--x--", "x")) == .Err(Malformed.Disposition)
+    assert (try parts(b"--x\r\nnot a header\r\n\r\nv\r\n--x--", "x")) == .Err(Malformed.Headers)
+    let long = "--x\r\nX-Pad: ${std.text.repeat("p", HEADERS_MAX_BYTES)}\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nv\r\n--x--"
+    assert (try parts(std.bytes.of_str(long), "x")) == .Err(Malformed.Headers)
+    let many = ""
+    for i in 0..=PARTS_MAX {
+        many.push("--x\r\nContent-Disposition: form-data; name=\"f$i\"\r\n\r\nv\r\n")
+    }
+    many.push("--x--")
+    assert (try parts(std.bytes.of_str(many), "x")) == .Err(Malformed.TooMany)
+    assert (try parts(b"--x--", "x")) == .Ok([]) // a form with no fields
+}

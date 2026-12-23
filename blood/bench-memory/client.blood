@@ -1,0 +1,342 @@
+/// Agent-agnostic Fragment HTTP client, seeder, and turn runner.
+/// Speaks strictly standard Fragment HTTP + NIP-98 APIs (zero runtime specifics).
+namespace fragment.bench_memory.client
+
+@derive(std.Json)
+pub struct SeedTurnRecord {
+    pub chat: str,
+    pub author: str,
+    pub at: str,
+    pub index: u64,
+    pub outcome: str,
+    pub latency_ms: u64,
+}
+
+@derive(std.Json)
+pub struct SeedState {
+    pub seed_id: str,
+    pub base_url: str,
+    pub fixture_name: str,
+    pub as_of_date: str,
+    pub world_hash: str,
+    pub scale: u8,
+    pub noise_seed: u64,
+    @std.Json(default: true)
+    pub ablate: Option<str>,
+    /// `"multi"` (distinct local principals invited per chat) or `"single"` (`--single-principal`).
+    pub principal_mode: str,
+    /// Path to owner NIP-98 key file (never stores secret inline in state.json!).
+    pub owner_key_file: str,
+    pub owner_id: str,
+    pub computer_id: Option<str>,
+    pub computer_image: str,
+    /// Observed model mapping from `GET /api/computers/{id}` when available.
+    @std.Json(default: true)
+    pub computer_models: sorted.Map<str, str>,
+    pub agent_fragment: str,
+    pub agent_identity: str,
+    pub configured_runtime: str,
+    pub configured_tier: str,
+    pub model_label: str,
+    pub seed_mode: str,
+    pub stack_git_commit: str,
+    pub stack_git_branch: str,
+    pub stack_git_dirty: bool,
+    /// Logical brain name -> created full fragment name (`<label>--<suffix>`).
+    pub brains: sorted.Map<str, str>,
+    /// Logical brain name -> Commit 1 SHA (pinned in Meta-Brain's `incorporated.json`).
+    pub commit1_shas: sorted.Map<str, str>,
+    /// Logical brain name -> final expected `main` SHA after all seeded commits.
+    pub head_shas: sorted.Map<str, str>,
+    /// Logical brain name -> verified indexed page count at seed time.
+    pub indexed_pages: sorted.Map<str, u64>,
+    /// Logical chat id -> created full chat fragment name.
+    pub chats: sorted.Map<str, str>,
+    /// Logical schedule id -> numeric Fragment schedule id (paused at seed).
+    pub schedules: sorted.Map<str, i64>,
+    /// Created Session Archive fragment name (`template: "sessions"`), if the fixture seeds one.
+    @std.Json(omit_empty: true)
+    pub sessions_fragment: Option<str>,
+    /// Verified outcomes of live-feedback seed turns (empty for history-import mode).
+    @std.Json(default: true)
+    pub seed_turns: Vec<SeedTurnRecord>,
+}
+
+/// `free` it: it keeps connections.
+pub struct FragmentClient {
+    pub base_url: str,
+    priv agent: http.Client,
+}
+
+pub struct HttpReply {
+    pub status: u16,
+    pub body: std.json.Value,
+    pub text: str,
+    pub location: Option<str>,
+    pub cookies: Vec<str>,
+}
+
+/// Pure pagination helper extracted for direct unit testing.
+pub fn next_page_cursor(page_start: i64, recs: [std.json.Value], next: Option<i64>, more: bool) -> (i64, bool) {
+    let max_seq = page_start
+    for rec in recs {
+        if js.at(rec, "seq").as_i64() is .Some(s) {
+            if s > max_seq {
+                max_seq = s
+            }
+        }
+    }
+    if next is .Some(n) {
+        if n > max_seq {
+            max_seq = n
+        }
+    }
+    let keep_going = more && max_seq > page_start
+    (max_seq, keep_going)
+}
+
+/// Returns `Some("prompt")` if the turn has an unclosed `turn.prompt` card, or `Some("asked")`
+/// if its latest `turn.asked` has no subsequent `turn.step`/`turn.call`/`turn.end` continuation
+/// (see `docs/chat-records.md`). Returns `None` once `turn.end` is present or the wait cleared.
+priv fn interactive_wait_kind(turn_work: [std.json.Value]) -> Option<str> {
+    let closed_prompts: sorted.Set<str> = sorted.Set.new()
+    let last_asked_idx: Option<u64> = .None
+    for i in 0..turn_work.len() {
+        let r = turn_work[i]
+        if says(r, "kind", "turn.end") {
+            return .None
+        }
+        if says(r, "kind", "turn.prompt.closed") && a_word(said(r, "prompt")) is .Some(id) {
+            let _ = closed_prompts.insert(id)
+        }
+        if says(r, "kind", "turn.asked") {
+            last_asked_idx = .Some(i)
+        }
+    }
+    let has_open_prompt = seq.find_map(turn_work, { r =>
+        let open = says(r, "kind", "turn.prompt")
+            && if a_word(said(r, "prompt")) is .Some(id) { !closed_prompts.contains(id) } else { true }
+        if open { .Some(true) } else { .None }
+    }).is_some()
+    if has_open_prompt {
+        return .Some("prompt")
+    }
+    if last_asked_idx is .Some(at) {
+        let resumed = seq.after(turn_work, at + 1).any({ r =>
+            says(r, "kind", "turn.step") || says(r, "kind", "turn.call") || says(r, "kind", "turn.end")
+        })
+        if !resumed {
+            return .Some("asked")
+        }
+    }
+    .None
+}
+
+pub fn FragmentClient.new(base_url: str) -> FragmentClient {
+    let agent = http.Client.new(http.Options {
+        redirects: 0,
+        connect_ns: .Some(os.secs(15)),
+        limit_ns: .Some(os.secs(90)),
+        user_agent: .Some("ureq/2.12.1"),
+    })
+    FragmentClient { base_url: base.trim_end(base_url, "/"), agent }
+}
+
+pub fn FragmentClient.free(move me: FragmentClient) needs { task.All } {
+    let FragmentClient { agent, .. } = move me
+    agent.free()
+}
+
+/// `thread::sleep`, in milliseconds.
+priv fn nap(ms: u64) needs { task.All } { let _ = task.sleep(os.ms(ms)) }
+
+/// Whole milliseconds since `started`.
+priv fn millis_since(started: u64) -> u64 needs { task.All } { (clock.now() - started) / 1_000_000 }
+
+/// `r["body"][key]`.
+priv fn said(r: std.json.Value, key: str) -> std.json.Value { js.at(js.at(r, "body"), key) }
+
+/// Whether `v` is the string `s`.
+priv fn is_word(v: std.json.Value, s: str) -> bool { v.as_str() is .Some(w) && w == s }
+
+/// `r["body"][key] == s`.
+priv fn says(r: std.json.Value, key: str, s: str) -> bool { is_word(said(r, key), s) }
+
+/// `v`, if it is a string.
+priv fn a_word(v: std.json.Value) -> Option<str> { v.as_str().map({ move s => s.clone() }) }
+
+/// `v`, which must be a string: else `missing` is said.
+priv fn word_or(v: std.json.Value, missing: str) -> str fails { base.Oops } { a_word(v) ?? fail base.oops(missing) }
+
+/// Whether `v` is an object with `key`, whatever it holds.
+priv fn has_key(v: std.json.Value, key: str) -> bool { js.object(v) is .Some(o) && o.contains(key) }
+
+/// Whether `v[key]` is a list with one that is `ok`.
+priv fn some_of(v: std.json.Value, key: str, ok: |std.json.Value| -> bool) -> bool {
+    for x in js.items(js.at(v, key)) { if ok(x) { return true } }
+    false
+}
+
+/// Sends a NIP-98 signed request with automatic retry on transient 5xx responses (e.g. 503 deploying),
+/// and optionally on transport errors when the request is idempotent (such as channel POST with
+/// client-generated `{id, body}`), returning both the final result and whether ANY attempt observed
+/// an ambiguous outcome (5xx, 408 timeout, or transport error) even if a later retry returned 429/4xx.
+priv fn FragmentClient.signed_inner(me: FragmentClient, keys: fragment.nip98.Keys, method: str, path: str, json_body: Option<std.json.Value>, retry_transport: bool) -> (Result<HttpReply, base.Oops>, bool) needs { task.All } {
+    let url = "${me.base_url}$path"
+    let bytes: Vec<u8> = match json_body {
+        .Some(v) => js.bytes_of(v),
+        .None => [],
+    }
+    let last_reply: Option<HttpReply> = .None
+    let last_err: Option<base.Oops> = .None
+    let saw_ambiguous = false
+    for attempt in 0..4 {
+        let auth = keys.header(method, url, bytes, now_s())
+        let req = http.ask(method, url).header("authorization", auth)
+        if json_body.is_some() {
+            req = req.header("content-type", "application/json")
+        }
+        if !bytes.is_empty() {
+            req = req.with(bytes)
+        }
+        let sent = try me.sent(req)
+        let reply = match sent {
+            .Ok(r) => r,
+            .Err(e) => {
+                saw_ambiguous = true
+                if retry_transport && attempt < 3 {
+                    last_err = .Some(e)
+                    nap(500 * (attempt + 1))
+                    continue
+                }
+                return (.Err(e), true)
+            }
+        }
+        if reply.status == 408 || ((reply.status) >= 500 && (reply.status) < 600) {
+            saw_ambiguous = true
+        }
+        if ((reply.status) >= 500 && (reply.status) < 600) && attempt < 3 {
+            last_reply = .Some(reply)
+            nap(500 * (attempt + 1))
+            continue
+        }
+        return (.Ok(reply), saw_ambiguous)
+    }
+    if last_reply is .Some(reply) {
+        (.Ok(reply), saw_ambiguous)
+    } else {
+        (.Err(base.must(last_err, "retry loop returned without reply or error")), saw_ambiguous)
+    }
+}
+
+/// Sends a NIP-98 signed request with automatic retry on transient 5xx responses,
+/// returning `(result, saw_ambiguous)`.
+pub fn FragmentClient.signed_with_ambiguity(me: FragmentClient, keys: fragment.nip98.Keys, method: str, path: str, json_body: Option<std.json.Value>) -> (Result<HttpReply, base.Oops>, bool) needs { task.All } {
+    me.signed_inner(keys, method, path, json_body, false)
+}
+
+/// Sends an idempotent NIP-98 signed request with automatic retry on both transient 5xx
+/// responses AND dropped-connection transport errors (recovering lost ACKs via Fragment's
+/// idempotent `{id, body}` replay), returning `(result, saw_ambiguous)`.
+pub fn FragmentClient.signed_idempotent_with_ambiguity(me: FragmentClient, keys: fragment.nip98.Keys, method: str, path: str, json_body: Option<std.json.Value>) -> (Result<HttpReply, base.Oops>, bool) needs { task.All } {
+    me.signed_inner(keys, method, path, json_body, true)
+}
+
+/// Sends a NIP-98 signed request with automatic retry on transient 5xx responses (e.g. 503 deploying).
+pub fn FragmentClient.signed(me: FragmentClient, keys: fragment.nip98.Keys, method: str, path: str, json_body: Option<std.json.Value>) -> HttpReply needs { task.All } fails { base.Oops } {
+    let (res, _) = me.signed_with_ambiguity(keys, method, path, json_body)
+    res?
+}
+
+pub fn FragmentClient.raw_call(me: FragmentClient, method: str, url: str, body: Option<[u8]>, content_type: Option<str>, cookie: Option<str>, origin: Option<str>) -> HttpReply needs { task.All } fails { base.Oops } {
+    let req = http.ask(method, url)
+    if content_type is .Some(ct) {
+        req = req.header("content-type", ct)
+    }
+    if cookie is .Some(c) {
+        req = req.header("cookie", c)
+    }
+    if origin is .Some(o) {
+        req = req.header("origin", o)
+    }
+    if body is .Some(b) && !b.is_empty() {
+        req = req.with(b)
+    }
+    me.sent(req)?
+}
+
+priv fn pretty_title(slug: str) -> str {
+    std.text.join(slug.split("-").map({ w =>
+        let first = base.first_chars(w, 1)
+        "${std.text.upper(first)}${w[first.len()..]}"
+    }), " ")
+}
+
+pub fn turn_of(agent: str, fragment: str, channel: str, seq: i64) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("$agent|$fragment/$channel/$seq"))
+    std.enc.hex_str(h.finish()[..12])
+}
+
+/// The most of an answer that is read (`ureq`'s own).
+priv const ANSWER_MAX: u64 = 10_485_760
+
+/// Sends `a`, and reads its answer.
+pub fn FragmentClient.sent(me: FragmentClient, move a: http.Ask) -> HttpReply needs { task.All } fails { base.Oops } {
+    let resp = me.agent.send(a) catch { e => fail base.oops("HTTP transport error: ${e.says}: ${e.cause}") }
+    let status = resp.status
+    let location = resp.headers.get("location")
+    let cookies = resp.headers.all_of("set-cookie").map({ v => base.trim(seq.first(v.split(";")) ?? "") })
+    let read = try resp.body(ANSWER_MAX)
+    resp.free()
+    // Preserve definitive non-408 4xx rejection statuses (e.g. 400/401/403/404) even if reading
+    // the diagnostic error body fails, while propagating body-read errors on 2xx/408/5xx so
+    // truncated HTTP 200 acknowledgements retry cleanly via idempotent replay.
+    let text = match read {
+        .Ok(bytes) => std.text.from_utf8_lossy(bytes),
+        .Err(e) => if status >= 400 && status < 500 && status != 408 {
+            ""
+        } else {
+            fail base.within("${e.says}: ${e.cause}", "HTTP transport error reading response body")
+        },
+    }
+    let body = js.parse(text) ?? std.json.Value.Null
+    HttpReply { status, body, text, location, cookies }
+}
+
+priv fn now_s() -> i64 needs { task.All } { now_ms() / 1000 }
+
+priv fn now_ms() -> i64 needs { task.All } { os.now_ms().to_i64() }
+
+priv fn url_enc(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push(std.text.from_scalar(b.to_u32()))
+        } else {
+            out.push("%${base.fmt(b, "02X")}")
+        }
+    }
+    out
+}
+
+/// `{o:?}` of a number that may be none.
+priv fn an_u64(o: Option<u64>) -> str { if o is .Some(n) { "Some($n)" } else { "None" } }
+
+/// `{pairs:?}`.
+priv fn pairs_shown(pairs: [(str, str)]) -> str {
+    let shown = seq.map(pairs, { pair =>
+        let (a, b) = pair
+        "(${base.quoted(a)}, ${base.quoted(b)})"
+    })
+    "[${std.text.join(shown, ", ")}]"
+}
+
+/// `{probes:?}`.
+priv fn probes_shown(probes: [(str, str, Option<str>)]) -> str {
+    let shown = seq.map(probes, { probe =>
+        let (a, b, c) = probe
+        "(${base.quoted(a)}, ${base.quoted(b)}, ${base.quoted_some(c)})"
+    })
+    "[${std.text.join(shown, ", ")}]"
+}

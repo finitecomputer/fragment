@@ -1,0 +1,67 @@
+namespace fragment.cli.home.layout
+
+/// A layout file of `body` in `dir`, by its path.
+priv fn written(dir: str, body: str) -> str needs { fcli.All } {
+    let p = paths.join(dir, "layout.json")
+    base.sure((try files.write_text(p, body)), "writing a layout")
+    p
+}
+
+test "a layout file is checked" {
+    provide { fcli.Host } {
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        let good = written(t.v0, r#"{"format":"fragment-home-layout/1","name":"x","hermes_home":"agent/home","work":"work","parts":{"brains":"work/brains"},"secret":["agent/keys/**"],"attention":["oldtool"]}"#)
+        let l = Layout.named(good)?
+        assert (l.in_home("state.db"), l.config_path()) == ("agent/home/state.db", "agent/home/config.yaml")
+        assert l.secret_globs()?.is_match("agent/keys/a/b.json")
+        assert Layout.named("hermes")?.in_home("SOUL.md") == "SOUL.md"
+        for (body, said) in [
+            (r#"{"format":"other/1","name":"x","hermes_home":"."}"#, "its format is"),
+            (r#"{"format":"fragment-home-layout/1","name":"x","hermes_home":"../up"}"#, "is no path inside the source"),
+            (r#"{"format":"fragment-home-layout/1","name":"x","hermes_home":"/abs"}"#, "is no path inside the source"),
+            (r#"{"format":"fragment-home-layout/1","name":"x","hermes_home":".","secret":["a/[b"]}"#, "is no glob"),
+            (r#"{"format":"fragment-home-layout/1","name":"x","hermes_home":".","extra":1}"#, "unknown field"),
+        ] {
+            let e = base.refusal((try Layout.named(written(t.v0, body))))
+            assert e.whole().contains(said) // {body}: {e:#}
+        }
+        assert base.refusal((try Layout.named("finite-computer"))).whole().contains("is `hermes` or a layout file")
+    }
+}
+
+/// Not the Rust's: what serde refuses in one is refused here, naming the
+/// field. (Its words go on with what it expected and the line and column,
+/// which Blood's reader does not say.)
+test "a layout file is refused where serde refuses it" {
+    provide { fcli.Host } {
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        for (body, said) in [
+            (r#"{"format":"fragment-home-layout/1","name":"x","hermes_home":".","name":"y"}"#, "duplicate field `name`"),
+            (r#"{"format":"fragment-home-layout/1","name":"x"}"#, "missing field `hermes_home`"),
+            (r#"{"format":"fragment-home-layout/1","name":"x","hermes_home":".","extra":1}"#, "unknown field `extra`"),
+            (r#"{"format":"fragment-home-layout/1","name":"x","hermes_home":7}"#, "at `hermes_home`"),
+            (r#"["fragment-home-layout/1","x"]"#, "invalid type: sequence"),
+        ] {
+            let e = base.refusal((try Layout.named(written(t.v0, body))))
+            assert e.whole().contains(said) // {body}: {e:#}
+        }
+    }
+}
+
+/// Goal (FIN-463): the finite-computer layout the import skill ships
+/// never reads what its stage keeps for the computer itself: the old
+/// agent's SimpleX identity (`.finite-stage/simplex/`), which only its
+/// bridge adopts, at its owner's word (docs/migrations.md).
+test "the finite computer layout never reads the stages own files" {
+    let shipped = "../templates/skills/skills/productivity/import-agent-home/profiles/finite-computer.layout.json"
+    provide { fcli.Host } {
+        let l = Layout.named(shipped)?
+        let secret = l.secret_globs()?
+        for p in [".finite-stage/simplex/chat.db", ".finite-stage/simplex/agent.db", ".finite-stage/simplex/owner.json"] {
+            assert secret.is_match(p) // {p}
+        }
+        assert !secret.is_match("workspace/notes.md")
+    }
+}

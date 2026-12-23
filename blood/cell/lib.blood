@@ -1,0 +1,1853 @@
+/// The fragment platform on Cloudflare Workers, in Rust.
+///
+/// The router (this file's `fetch`) verifies NIP-98, bounds request
+/// bodies, decides which fragment a request is for, and hands it to that
+/// fragment's supervisor (`fragment.rs`). On the control API it asks the
+/// registry (`registry.rs`) which identity the signing key belongs to first,
+/// and hands on the identity and the key; a signed request the registry
+/// cannot answer for is refused (503), never let through. A site request's
+/// signer or session goes on unresolved (`routed::Credential`): the
+/// fragment asks the registry only when its answer depends on who is
+/// asking, so a page anyone who may see it gets alike costs no hop. The
+/// public routes are docs/api.md's.
+///
+/// A browser on a fragment's origin is its person through that origin's own
+/// session cookie (`__signin`), looked up live like a key when it matters.
+/// Which of a browser's cookies count is decided here, from the Fetch
+/// Metadata it sends (`Fetched`): another fragment's page is one site with
+/// this one, so only those headers say whose page asked. A socket, which
+/// has no CORS, is taken only from the fragment's own page
+/// (`own_page_socket`), and its cookies count only when it names one.
+///
+/// `/f/<name>/…` on the platform's host redirects to the fragment's own
+/// host: fragments sharing one origin could act as each other's visitors.
+/// `__watch` and `__live` stay reachable there for the CLI and the
+/// bridge, served as on the fragment's host.
+///
+/// The suffix's own name, when the platform is elsewhere, sends a browser
+/// to the platform.
+namespace fragment.cell
+
+// the admin Worker's build and an object's own module's reach a part of
+// the crate by design (and leave the macros' imports unused), and the
+// cell's build lints the rest ("Two Workers, one crate", below)
+
+// public: only the admin Worker's build calls its router (`fetch` below)
+// public: only the cleaner Worker's build calls its route (`fetch` below)
+
+/// Client headers a fragment's supervisor sees; everything else, and any
+/// `x-fragment-*` a client sends, stays at the router. `sec-fetch-mode`
+/// says a page's navigation (where a share link's token leaves the URL),
+/// and `service-worker` a worker's script (only the platform's is served:
+/// serve.rs); a page's code sets neither.
+pub const PASSED_HEADERS: [str; 9] = ["content-type", "cookie", "origin", "accept", "if-none-match", "upgrade", "range", "sec-fetch-mode", "service-worker"]
+
+/// A WebSocket upgrade's own handshake, passed too, so the fragment's
+/// Durable Object accepts the upgrade the client asked for.
+pub const WEBSOCKET_HEADERS: [str; 4] = ["sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions"]
+
+/// `PUT /api/fragments/{name}/archived`'s body, `{archived}`, `…/dock`'s,
+/// `{dock}`, and `…/pinned`'s, `{pinned}`, are a few bytes.
+pub const OWN_VIEW_BODY_MAX_BYTES: u64 = 1024
+/// `PUT /api/fragments/{name}/seen` takes no body: what is read of one, to
+/// refuse it.
+pub const SEEN_BODY_MAX_BYTES: u64 = 1024
+
+/// The agent docs on the platform's origin, for an agent with no CLI yet
+/// (llmstxt.org): `fragment skill`'s text and `fragment guide`'s, the same
+/// files (cli/SKILL.md, cli/GUIDE.md), so they cannot drift: the release's,
+/// read from its Static Assets, their blanks filled with this deployment's
+/// platform and fragments (assets.rs).
+pub const LLMS_TXT: fragment.templates.File = fragment.templates.SKILL_MD
+pub const LLMS_FULL_TXT: fragment.templates.File = fragment.templates.GUIDE_MD
+
+// Two Workers, one crate (M19, FIN-475: the platform split by who uses
+// it). The cell is this crate's default build: its router (`fetch`,
+// `queue`) and every object class. The operators' admin is the same crate
+// built with the `admin` feature, a Worker of its own (admin.rs): its
+// `fetch` is the admin's router, and it exports no class, reaching the
+// cell's objects through bindings to the cell's script. The disks' cleaner
+// is a third (`cleaner`, cleaner.rs: FIN-783), which binds the bucket
+// alone and exports no class either. Only the exports
+// differ, each cfg'd here or at its class (its export and its object
+// impl: "exported by the cell's build alone"), never the code they call:
+// link-time optimization keeps in each Wasm only what its exports reach,
+// so code only the admin reaches costs no fragment's isolate, and the
+// objects cost the admin nothing. The one
+// crate shares the cell's own callers' code (its config, errors, calls
+// and sessions) without moving it into another; what it costs is the
+// crate compiled twice per build (xtask/src/build.rs). In the admin's
+// build most of the crate is code it never reaches by design: the cell's
+// build lints all of it, the admin's router included (public above).
+//
+// One Worker, several Wasm modules (FIN-983): an object no other object's
+// isolate needs is a Wasm module of its own in the cell's Worker, the
+// crate built with its feature alone (`search_index`: SearchIndex;
+// `computer`: the Computer, its egress staying the cell's; `finite_agent`:
+// the platform's runtime objects, their egress the cell's too; `registry`:
+// the Registry), which
+// entry.mjs imports at its object's first start. An isolate that hosts
+// none of its objects never instantiates it, and it deploys with the cell
+// in one upload, its class and storage where they were, so a deploy stays
+// atomic and a rollback is any other release. Its object's code compiles
+// into its module alone (`#[cfg(feature = "search_index")]`), its callers'
+// into the cell's. A build is one of these, never two at once.
+
+pub fn queue(batch: worker.MessageBatch, env: worker.Env, _ctx: worker.Context) needs { worker.Host } fails { base.Oops } {
+    // a branch deployment's queue is named for its branch after this
+    if batch.queue().starts_with(fragment.cell.meter.QUEUE) {
+        return fragment.cell.meter.consume(batch, env)?
+    }
+    fragment.cell.deliveries.consume(batch, env)?
+}
+
+pub fn fetch(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let url = arrived(req)?
+    let reference = fragment.cell.error.reference_of(req)?
+    let resp = match (try route(req, env, ctx)) {
+        // The one door every answer of the cell's leaves by: a refusal
+        // still marked as an object's (`CellError::response`), on any host,
+        // an early return's among them, is said here as at the edges
+        // within, and the mark leaves no answer (`error::public_answer`).
+        .Ok(resp) => fragment.cell.error.public_answer(resp, reference)?,
+        .Err(e) => e.public_response(reference)?,
+    }
+    strict_transport(resp, url.scheme)?
+}
+
+/// The URL a request came to, as its client named it
+/// (`fragment_nip98::arrived_url`).
+priv fn arrived(req: worker.Request) -> std.url.Url needs { worker.Host } fails { base.Oops } {
+    let came = req.url()?.text
+    let proto = req.headers().get("x-forwarded-proto")?
+    base.url(fragment.nip98.arrived_url(came, proto) catch { _ => fail base.oops("failed to parse Url from $came") })?
+}
+
+/// Every answer reached over HTTPS, on every host the cell answers (the
+/// platform's, each fragment's, each computer's, an error's), tells the
+/// browser to come back only over HTTPS (`answer_headers::hsts`), set
+/// over any value an app or image sent. Over plain HTTP the answer is
+/// left as it came, an app's own header included: a browser ignores HSTS
+/// there. Cloned,
+/// as `platform_origin` does, which keeps a socket's 101 and its WebSocket.
+pub fn strict_transport(move resp: worker.Response, scheme: str) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    let .Some(hsts) = fragment.core.answer_headers.hsts(scheme) else { return resp }
+    let h = resp.headers().copied()
+    h.set("strict-transport-security", hsts)?
+    resp.with_headers(h)
+}
+
+/// The admin Worker's `fetch` (admin.rs): the requests the cell hands it.
+pub fn admin_fetch(req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    match (try fragment.cell.admin.route(req, env)) {
+        .Ok(resp) => resp,
+        .Err(e) => e.response()?,
+    }
+}
+
+/// The cleaner Worker's `fetch` (cleaner.rs): a sleeping computer's pass.
+pub fn cleaner_fetch(req: worker.Request, env: worker.Env, _ctx: worker.Context) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    match (try fragment.cell.cleaner.route(req, env)) {
+        .Ok(resp) => resp,
+        .Err(e) => e.response()?,
+    }
+}
+
+/// A request body of at most `max` bytes, read as it arrives: a declared
+/// length over `max` is refused unread, and a body without one (chunked)
+/// is refused at the chunk that crosses `max`, so an upload never fills
+/// the router's memory before it is measured.
+pub fn read_body(req: worker.Request, max: u64) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let declared: Option<u64> = (req.headers().get("content-length") catch { e => fail e.cell() }).and_then({ move l => nums.read_u64(l) })
+    let body = fragment.core.body.LimitedBody.new(max, declared) catch { e => fail fragment.cell.error.CellError.too_large("request body", e.bytes, e.max) }
+    if req.body().is_none() {
+        return body.finish()
+    }
+    let stream = req.stream() catch { e => fail e.cell() }
+    // bounded: LimitedBody refuses the chunk that would cross `max`, and the read stops
+    while (stream.next() catch { e => fail e.cell() }) is .Some(chunk) {
+        body.push(chunk) catch { e => fail fragment.cell.error.CellError.too_large("request body", e.bytes, e.max) }
+    }
+    body.finish()
+}
+
+/// The header the shell's own requests carry: a request from another
+/// origin cannot send it without a preflight the platform never answers.
+pub const SHELL_HEADER: str = "x-fragment-shell"
+
+/// Who asks an API request, unresolved: the key that signed it (NIP-98),
+/// or, from the platform's own page (the shell), the person's platform
+/// session.
+pub enum Caller {
+    Key(str),
+    Session(str),
+}
+
+/// A request's caller: its signature when it has one; else the platform
+/// session, only for the shell's own requests (`shell_session`); else the
+/// unsigned request's 401.
+pub fn caller(env: worker.Env, req: worker.Request, url: std.url.Url, payload: fragment.nip98.Payload) -> Caller needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if (req.headers().get("authorization") catch { e => fail e.cell() }).is_none() {
+        if shell_session(fragment.cell.config.Config.from_env(env), req, url)? is .Some(token) {
+            return Caller.Session(token)
+        }
+    }
+    Caller.Key(authenticate(req, url, payload)?)
+}
+
+/// The platform session of a request from the shell: on the platform's
+/// host, `Sec-Fetch-Site: same-origin` (a fragment's page is one site with
+/// the platform where they share a zone, and its fetch carries the Lax
+/// cookie; only the fetch metadata tells them apart), the shell's header,
+/// and for a write the platform's exact Origin.
+pub fn shell_session(cfg: fragment.cell.config.Config, req: worker.Request, url: std.url.Url) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let host = (base.some_text(url.host) ?? std.Default.default())
+    if !cfg.is_platform_host(host) || (req.headers().get(SHELL_HEADER) catch { e => fail e.cell() }) != .Some("1") {
+        return .None
+    }
+    if (req.headers().get("sec-fetch-site") catch { e => fail e.cell() }) != .Some("same-origin") {
+        return .None
+    }
+    if !(req.method() is .Get | .Head) {
+        let platform = cfg.platform()
+        if !((req.headers().get("origin") catch { e => fail e.cell() }) is .Some(o) && !(base.cut_end(o, "/") != platform)) {
+            return .None
+        }
+    }
+    fragment.cell.auth.platform_session_token(req, url)?
+}
+
+/// The key that signed the request (NIP-98), not yet resolved.
+pub fn authenticate(req: worker.Request, url: std.url.Url, payload: fragment.nip98.Payload) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let header = req.headers().get("authorization") catch { e => fail e.cell() }
+    let now_s = fragment.cell.js.now_ms() / 1000
+    fragment.nip98.verify_request(header, req.method().as_str(), url.text, payload, now_s, fragment.proto.limits.AUTH_WINDOW_S) catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "$e") }
+}
+
+/// Asks the registry cell one of its calls (`registry/calls.rs`: the path,
+/// the body, and the answer are one definition both ends compile against).
+/// Its refusals pass through; not reaching it, a failure inside it, or an
+/// answer that does not decode is `registry_unavailable`: nothing signed
+/// is decided without it (docs/cloudflare-v1.md, R15, rule 7). A registry
+/// of another release refuses the call before it reads it, and is asked
+/// again a few times, then is `deploying` (routed.rs, `send_again`): a
+/// deploy going out never has one release act and the other read its
+/// answer (2026-10-20: an old Registry exchanged a WorkOS code and answered
+/// a shape the new Worker could not read).
+pub fn ask_registry<A: shape.Serde, C: fragment.cell.registry.calls.Call<A> + shape.Serde>(env: worker.Env, call: C) -> A needs { worker.Host } fails { fragment.cell.error.CellError } {
+    call.checked(ask_registry_as<A, A, C>(env, call)?)?
+}
+
+/// `ask_registry`, its answer read as `A`: for a call whose answer is each
+/// of its kinds' own (a test hook's: `calls::TestHook`), read once as the
+/// one its caller asked.
+pub fn ask_registry_as<A: shape.Serde, B, C: fragment.cell.registry.calls.Call<B> + shape.Serde>(env: worker.Env, call: C) -> A needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = shape.text(call)
+    // the one generic step is reading the answer: every call type costs
+    // the cell's Wasm a parse, not a copy of the round trip
+    let bytes = registry_round_trip(env, fragment.cell.registry.calls.Call.path(call), body)?
+    shape.decode_bytes<A>(bytes) catch { e => fail registry_unavailable("its answer: ${js.says(e)}") }
+}
+
+pub fn registry_unavailable(move why: str) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RegistryUnavailable, "the identity registry did not answer ($why); try again shortly")
+}
+
+/// The request that carries one, made anew each time it is asked.
+priv fn registry_request(path: str, body: str) -> worker.Request needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let headers = worker.Headers.new()
+    headers.set("content-type", "application/json") catch { e => fail e.cell() }
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Post)
+    init.with_headers(headers)
+    init.with_body(.Some(worker.JsValue.from_str(body)))
+    worker.Request.new_with_init("https://registry.internal$path", init) catch { e => fail e.cell() }
+}
+
+/// One call to the registry at `path`: its 200's body, or its refusal.
+pub fn registry_round_trip(env: worker.Env, path: str, body: str) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // Asked once: a throw may come after the registry acted (a failure
+    // inside it, a connection dropped mid-answer), and its calls are not
+    // idempotent (a second Mint is a second redemption, a second
+    // RegisterAgent may answer as a replay what the first one made). Its
+    // refusal of this release alone is asked again: that one acted on nothing.
+    let resp = match (try fragment.cell.routed.send_again(env, "REGISTRY", fragment.cell.registry.NAME, { => try registry_request(path, body) })) {
+        .Ok(resp) => resp,
+        // a deploy under way, or a server too busy to run it: said as they are
+        .Err(e) if (e.code is .Deploying | .NodeFull) => fail e,
+        .Err(e) => fail registry_unavailable(e.message()),
+    }
+    let status = resp.status_code()
+    let bytes = resp.bytes() catch { e => fail registry_unavailable("$e") }
+    if status == 200 {
+        return bytes
+    }
+    match (try shape.decode_bytes<fragment.proto.ErrorBody>(bytes)) {
+        .Ok(e) if status < 500 => fail fragment.cell.error.CellError.heard(fragment.proto.ErrorBody { retry_after_ms: .None, ..e }),
+        .Ok(e) => fail registry_unavailable(e.message),
+        .Err(_) => fail registry_unavailable("status $status"),
+    }
+}
+
+/// The identity a request's signed URL names in `for` (decision R17). Today
+/// only the agent's owner (`permit::may_act_for`, checked in `signer_of`): a
+/// bare claim naming anyone else is refused, since nothing proves they asked;
+/// acting for another member will come with that proof (such as their own
+/// signed chat record). At most one, an identity.
+pub fn acting_for(url: std.url.Url) -> Option<str> fails { fragment.cell.error.CellError } {
+    let named = forms.of_url(url).filter({ pair => let (k, _) = pair; k == "for" }).map({ pair => let (_, v) = pair; v.clone() })
+    if named.len() > 1 {
+        fail fragment.cell.error.CellError.invalid("`for` is named once")
+    }
+    let .Some(id) = seq.first(named) else { return .None }
+    if !fragment.core.npub.is_identity(id) {
+        fail fragment.cell.error.CellError.invalid("`for` names an identity (an npub), not ${base.quoted(id)}")
+    }
+    .Some(id)
+}
+
+/// Whether a request names whom it acts for, by `for` or by a mandate (its
+/// proof: `fragment_core::mandate`): what a route that takes neither
+/// refuses (400, `FOR_HONORED`), so neither is ever silently dropped.
+pub fn names_for(req: worker.Request, url: std.url.Url) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    acting_for(url)?.is_some() || (req.headers().get(fragment.core.mandate.HEADER) catch { e => fail e.cell() }).is_some()
+}
+
+/// Where `for` is honored (`signer_for`: docs/api.md, Principals and
+/// access), as a refusal elsewhere says it.
+pub const FOR_HONORED: str = "`for` is honored on a fragment's routes (/api/f/…), a search across fragments (POST /api/search), /api/fragments, the model routes (/api/models/…) and a move's copy (POST /api/migrations/stages/…/copy) only"
+
+/// The signer of a request that must be signed, resolved, with the body
+/// the router read. It acts as itself: a `for` is refused here
+/// (`FOR_HONORED`), and the routes that honor one call `signer_for`.
+pub fn signer(env: worker.Env, req: worker.Request, url: std.url.Url, body: [u8]) -> fragment.cell.routed.Signed needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = signer_of(env, req, url, fragment.nip98.Payload.of(body), Mandates.Refused)?
+    if who.acting_for.is_some() {
+        fail fragment.cell.error.CellError.invalid(FOR_HONORED)
+    }
+    who
+}
+
+/// `signer`, honoring `for`: an agent's request acts for the identity it
+/// names, capped (the fragment decides: `fragment_core::permit`).
+pub fn signer_for(env: worker.Env, req: worker.Request, url: std.url.Url, body: [u8]) -> fragment.cell.routed.Signed needs { worker.Host } fails { fragment.cell.error.CellError } {
+    signer_of(env, req, url, fragment.nip98.Payload.of(body), Mandates.Honored)?
+}
+
+/// Whether a route takes whom an agent acts for (`for`, or a mandate: its
+/// proof, docs/api.md "Who asked: mandates"): where `for` is honored
+/// (`FOR_HONORED`), and nowhere else, where a mandate is 400 as `for` is.
+@derive(Copy, Eq)
+pub enum Mandates {
+    Honored,
+    Refused,
+}
+
+/// The signer for any payload: a body the router read, or one it streams
+/// through unread (a blob, whose URL names its hash). `for` is inside the
+/// signed URL, and only an agent may name it, and only its own owner
+/// (`permit::may_act_for`): a person acts as themselves. A mandate
+/// (`fragment_core::mandate`) names whom an agent acts for with proof that
+/// their own words asked it: its owner, or anyone else, who then acts as
+/// themselves through it. It is checked here, beside the signature, with no
+/// call but the signer's own lookup.
+pub fn signer_of(env: worker.Env, req: worker.Request, url: std.url.Url, payload: fragment.nip98.Payload, mandates: Mandates) -> fragment.cell.routed.Signed needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let acting_for = acting_for(url)?
+    let mandate = req.headers().get(fragment.core.mandate.HEADER) catch { e => fail e.cell() }
+    if mandate.is_some() {
+        match mandates {
+            .Refused => fail fragment.cell.error.CellError.invalid(FOR_HONORED),
+            .Honored => if acting_for.is_some() {
+                fail fragment.cell.error.CellError.invalid("a request names whom it acts for once: by `for`, or by a mandate")
+            },
+        }
+    }
+    let (identity, key): (fragment.proto.Identity, Option<str>) = match caller(env, req, url, payload)? {
+        .Key(key) => (ask_registry<fragment.proto.Identity, fragment.cell.registry.calls.Resolve>(env, fragment.cell.registry.calls.Resolve { key: key.clone() })?, .Some(key)),
+        // the shell's: a person, signed in on the platform
+        .Session(token) => (ask_registry<fragment.cell.registry.calls.LiveSession, fragment.cell.registry.calls.Session>(env, fragment.cell.registry.calls.Session { token, fragment: .None, frame: false })?.identity, .None),
+    }
+    let .Some(text) = mandate else {
+        if acting_for is .Some(named) {
+            fragment.core.permit.may_act_for(identity.kind, identity.owner, named) catch { r => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "${r.message()}") }
+        }
+        return fragment.cell.routed.Signed { identity, key, acting_for, mandated: false, mandate: .None, life: .None, embedder: .None }
+    }
+    let keys = fragment.cell.keys.mandate_keys(env)?
+    let m = fragment.core.mandate.open(keys, text, fragment.cell.js.now_ms()) catch { r => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "${r.message()}") }
+    if identity.kind != fragment.proto.IdentityKind.Agent || m.agent != identity.id {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a mandate is carried only by the agent it names")
+    }
+    fragment.cell.routed.Signed { identity, key, acting_for: .Some(m.asker), mandated: true, mandate: .Some(text), life: .None, embedder: .None }
+}
+
+/// Who is asking a site request, unresolved: a signature names its key
+/// (verified here, which needs no registry: a bad one is still 401); a
+/// browser, its session on this origin, as far as its cookies count
+/// (`Fetched`), a frame's navigation by its frame cookie first. `payload`
+/// is the body a signature covers (a blob upload's, streamed: its hash).
+pub fn site_credential(req: worker.Request, url: std.url.Url, payload: fragment.nip98.Payload, fetched: Fetched) -> Option<fragment.cell.routed.Credential> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if (req.headers().get("authorization") catch { e => fail e.cell() }).is_some() {
+        return .Some(fragment.cell.routed.Credential.Key(authenticate(req, url, payload)?))
+    }
+    let site: Option<fragment.cell.routed.Credential> = if fetched.site { fragment.cell.auth.site_token(req, url)?.map(fragment.cell.routed.Credential.Session) } else { .None }
+    let frame: Option<fragment.cell.routed.Credential> = if fetched.frame { fragment.cell.auth.frame_token(req, url)?.map(fragment.cell.routed.Credential.Frame) } else { .None }
+    let (first, second) = if fetched.framed { (frame, site) } else { (site, frame) }
+    if first.is_some() { first } else { second }
+}
+
+pub fn is_socket(req: worker.Request) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    ((req.headers().get("upgrade") catch { e => fail e.cell() }) is .Some(u) && std.text.eq_ignore_ascii_case(u, "websocket"))
+}
+
+/// A WebSocket has no CORS: a browser opens one from any page to any host,
+/// and every fragment's origin is one site with the others, so a page on
+/// another fragment's origin (its author's code, or an agent's) would bring
+/// this origin's cookies along (its session, its share link, its visitor)
+/// and read the fragment as them. A browser names the page on every
+/// upgrade (`Origin`), so a socket is taken only from the fragment's own
+/// page: another origin, `null` included, is refused before anything of
+/// the visitor's is read.
+pub fn own_page_socket(req: worker.Request, cfg: fragment.cell.config.Config, url: std.url.Url, name: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !is_socket(req)? {
+        return
+    }
+    match req.headers().get("origin") catch { e => fail e.cell() } {
+        .Some(o) if o != cfg.origin(url, name) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a fragment's socket opens from its own page"),
+        _ => {},
+    }
+}
+
+/// Which of a browser's cookies count on a fragment's origin, from the
+/// Fetch Metadata it sends (`Sec-Fetch-*`, which no page's script sets;
+/// docs/api.md, Which cookies count). Every fragment is one site with
+/// the others, so a SameSite=Lax cookie rides along on another fragment's
+/// images, scripts, fetches, and forms; these headers say whose page asked:
+///
+/// - the fragment's own page (`same-origin`): all of them;
+/// - a top-level navigation (GET or HEAD, from anywhere): the origin's own
+///   (`fragment_site`, `fragview`, `fragment_anon`, each `__Host-` over https), as Lax means them;
+/// - a frame's navigation (an `iframe`, or an `object` or `embed`, which
+///   show a page too): the frame cookie (`/auth/frame`'s), and the answer
+///   shows only in the page that framed it (`bound`);
+/// - anything else from another page (an image, a script, a fetch, a form
+///   or a POST navigation): none, so it is served as to a stranger;
+/// - no Fetch Metadata (a browser from before 2023, or not a browser): the
+///   origin's own, as before;
+/// - a socket: those of a page that names itself (`own_page_socket` took
+///   it only from this one's); an upgrade that names no page is no
+///   browser's, so its cookies are no one's (the CLI signs instead).
+@derive(Copy)
+pub struct Fetched {
+    /// The origin's own cookies count.
+    pub site: bool,
+    /// The frame cookie counts.
+    pub frame: bool,
+    /// A frame's navigation.
+    pub framed: bool,
+    /// A navigation: a top-level one or a frame's, or one without Fetch Metadata.
+    pub navigation: bool,
+}
+
+pub fn fetched(req: worker.Request) -> Fetched needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if is_socket(req)? {
+        let named = (req.headers().get("origin") catch { e => fail e.cell() }).is_some()
+        return Fetched { site: named, frame: named, framed: false, navigation: false }
+    }
+    let site = ((req.headers().get("sec-fetch-site") catch { e => fail e.cell() }) ?? "")
+    if site.is_empty() {
+        return Fetched { site: true, frame: false, framed: false, navigation: true }
+    }
+    let get = (req.method() is .Get | .Head)
+    let dest = ((req.headers().get("sec-fetch-dest") catch { e => fail e.cell() }) ?? "")
+    let framed = get && (dest is "iframe" | "frame" | "object" | "embed")
+    let top = get && dest == "document" && ((req.headers().get("sec-fetch-mode") catch { e => fail e.cell() }) ?? "") == "navigate"
+    let own = site == "same-origin"
+    Fetched { site: own || top, frame: own || framed, framed, navigation: top || framed }
+}
+
+/// A navigation's answer: it differs by the kind of navigation (`Vary`),
+/// and a frame's (`ancestors`: `fragment_core::frames::ancestors`) shows
+/// only in the pages that names: this origin's own, and, for a frame
+/// session its mint made (`/auth/frame`) or a stranger's answer, the
+/// platform's. It is never reused from a cache without that. An app's own
+/// policy stays: a second one only narrows it.
+pub fn bound(move resp: worker.Response, ancestors: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let h = resp.headers().copied()
+    h.append("vary", "sec-fetch-dest") catch { e => fail e.cell() }
+    if ancestors is .Some(ancestors) {
+        h.append("content-security-policy", "frame-ancestors $ancestors") catch { e => fail e.cell() }
+        // A private page may already forbid storage (the chat's first page).
+        if (h.get("cache-control") catch { e => fail e.cell() }) != .Some("no-store") {
+            h.set("cache-control", "private, no-cache") catch { e => fail e.cell() }
+        }
+    }
+    resp.with_headers(h)
+}
+
+/// The identity a path names: `None` for `me`, whoever signed.
+pub fn named_identity(who: str) -> Option<str> fails { fragment.cell.error.CellError } {
+    if who == "me" {
+        return .None
+    }
+    if fragment.core.npub.is_identity(who) {
+        return .Some("$who")
+    }
+    fail fragment.cell.error.CellError.invalid("${base.quoted(who)} is not an identity (an npub) or `me`")
+}
+
+/// Names drawn for one create from a label, at most: a draw taken (2^20
+/// names a label) is drawn again.
+pub const NAME_DRAWS: u64 = 3
+
+/// Makes a fragment for a person: the API's create (the shell's catalog
+/// calls it), the one door every fragment is made through (an agent's or a
+/// template's included). It is named in full by its caller, or from a
+/// label with a random suffix (decision 47). An agent makes one for its
+/// owner: the owner's (billed to them, in their list), with the agent an
+/// editor of it. Its maker's ledger is asked first: a guest makes none
+/// (Paul, 2026-10-03), nor does someone whose fragments are read-only past
+/// the overdraft.
+pub fn create_fragment(env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, move create: fragment.proto.CreateFragment, move principal: fragment.cell.routed.Signed) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (maker, agent): (fragment.cell.routed.Signed, Option<str>) = match principal.identity.kind {
+        .Person => (principal, .None),
+        .Agent => {
+            let owner = (principal.identity.owner.clone() ?? fail fragment.cell.error.CellError.host("${principal.identity.kind.as_str()} ${principal.identity.id} has no owner"))
+            let identity = fragment.proto.Identity { id: owner, kind: fragment.proto.IdentityKind.Person, owner: .None, held: .None }
+            (fragment.cell.routed.Signed.new(identity, .None), .Some(principal.identity.id))
+        }
+    }
+    assert maker.identity.kind == fragment.proto.IdentityKind.Person // a fragment is a person's: an agent's maker is its owner
+    // the names to try, in turn: the one asked for, or draws from a label
+    let names: Vec<str> = match (create.name.is_empty(), create.label.take()) {
+        (false, .None) if fragment.proto.valid_fragment_name(create.name) => [create.name.clone()],
+        (true, .Some(label)) if fragment.proto.valid_label(label) => seq.range(0, NAME_DRAWS).map({ _ => fragment.proto.fragment_name(label, fragment.cell.js.random_3()) }),
+        (false, .None) => fail fragment.cell.error.CellError.invalid("${base.quoted(create.name)} is no fragment's name: a name is <label>--<suffix> (todo--k3x9); to have one made, send its label"),
+        (true, .Some(_)) => {
+            let room = fragment.proto.label_room(cfg.host_label_suffix())
+            fail fragment.cell.error.CellError.invalid("a label is lowercase letters, digits, and single dashes, not starting or ending with one, at most $room bytes here (docs/api.md, Names)")
+        }
+        _ => fail fragment.cell.error.CellError.invalid("a create names a label (the platform adds its suffix) or a name in full, one of the two"),
+    }
+    // its host is one DNS label, its mark included: refused, never cut
+    fragment.core.names.host_fits(names[0], cfg.host_label_suffix()) catch { e => fail fragment.cell.error.CellError.invalid("$e") }
+    // what it waited on, for its client (`Server-Timing`): the router's
+    // here, the object's (fragment.rs `create`) after them
+    let laps = fragment.cell.js.Laps.start()
+    may_create(env, maker.identity.id)?
+    laps.lap("ledger")
+    let drawn = names.len() > 1
+    let made: Option<worker.Response> = .None
+    // bounded: at most NAME_DRAWS names
+    for name in move names {
+        create.name = name
+        let body = shape.bytes(create)
+        // a fresh request: nothing of the caller's but what the router decided
+        let bare = worker.Request.new(url.text, worker.Method.Post) catch { e => fail e.cell() }
+        let routed = fragment.cell.routed.Routed { name: create.name.clone(), url: url.clone(), signed: .Some(maker.clone()), credential: .None }
+        let answer = forward(env, bare, bytes_body(body), Forward { routed, inner: "/create", extra: [] })?
+        laps.lap("object")
+        // a drawn name someone holds already: draw again
+        if drawn && answer.status_code() == fragment.proto.ErrorCode.AlreadyExists.status() {
+            continue
+        }
+        made = .Some(answer)
+        break
+    }
+    let made = (made ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.AlreadyExists, "$NAME_DRAWS names drawn for this label were all taken: try again"))
+    if agent is .Some(agent) && made.status_code() == 200 {
+        let put = worker.Request.new(url.text, worker.Method.Put) catch { e => fail e.cell() }
+        // a connector has no editor but its owner: its maker's agent views it (doors.rs)
+        let connector = (create.template is .Some(t) && seq.has(fragment.templates.blessed.CONNECTORS, t))
+        let role = shape.bytes(js.obj([("role", shape.of(if connector { "viewer" } else { "editor" }))]))
+        let routed = fragment.cell.routed.Routed { name: create.name.clone(), url: url.clone(), signed: .Some(maker), credential: .None }
+        let added = forward(env, put, bytes_body(role), Forward { routed, inner: "/api/members/$agent", extra: [] })?
+        if added.status_code() != 200 {
+            fail fragment.cell.error.CellError.host("${create.name} was made, but its agent was not made a member: ${(try added.text()).ok() ?? ""}")
+        }
+        laps.lap("agent")
+    }
+    laps.stamp(made) catch { e => fail e.cell() }
+}
+
+/// `GET /api/fragments/watch`: a socket on which the caller's list says
+/// it changed (principal.rs, Watching). A key signs it (the CLI's); the
+/// shell opens it with the platform session, which a socket carries
+/// without the shell's header (a browser sets none on an upgrade), so it
+/// counts only on the platform's host from the platform's own page: a
+/// socket has no CORS, and a browser names its page on every upgrade
+/// (`Origin`). One from any other page, a fragment's (one site with the
+/// platform, so its cookie rides along) or none, is no one's. A person's
+/// place (places.rs) opens theirs from its own page with a one-use
+/// `ticket` its key asked for, bound to that page's origin.
+pub fn watch_list(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !is_socket(req)? {
+        fail fragment.cell.error.CellError.invalid("/api/fragments/watch is a WebSocket; send Upgrade: websocket")
+    }
+    let ticket = fragment.cell.auth.query(url, "ticket")
+    let identity = match (req.headers().get("authorization") catch { e => fail e.cell() }, ticket) {
+        (.Some(_), .Some(_)) => fail fragment.cell.error.CellError.invalid("a live list is opened signed, or by a ticket: not both"),
+        (.Some(_), .None) => signer(env, req, url, [])?.identity.id,
+        // a place's page, by the ticket its key asked for (places.rs), from that page alone
+        (.None, .Some(ticket)) => {
+            let origin = (req.headers().get("origin") catch { e => fail e.cell() }).map({ move o => "${base.cut_end(o, "/")}" })
+            let origin = origin.filter({ o => fragment.core.places.listed(cfg.private_homes, o).is_some() })
+            let origin = (origin ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "a live list's ticket opens it from its place's page alone"))
+            ask_registry<fragment.cell.registry.places.WatchRedeemed, fragment.cell.registry.places.WatchRedeem>(env, fragment.cell.registry.places.WatchRedeem { ticket, origin })?.identity
+        }
+        (.None, .None) => {
+            let platform = cfg.platform()
+            let own_page = cfg.is_platform_host((base.some_text(url.host) ?? std.Default.default()))
+                && ((req.headers().get("origin") catch { e => fail e.cell() }) is .Some(o) && base.cut_end(o, "/") == platform)
+            let token = if own_page { fragment.cell.auth.platform_session_token(req, url)? } else { Option<str>.None }
+            let token = (token ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "sign in: a list is watched from the platform's own page, or signed"))
+            ask_registry<fragment.cell.registry.calls.LiveSession, fragment.cell.registry.calls.Session>(env, fragment.cell.registry.calls.Session { token, fragment: .None, frame: false })?.identity.id
+        }
+    }
+    fragment.cell.principal.watch(env, identity, req)?
+}
+
+/// Whether `maker`'s ledger lets them make a fragment (`Spend::Create`):
+/// its refusal is theirs to read, 403 for a guest and 402 past the
+/// overdraft. A ledger that does not answer refuses nothing, as a write's
+/// does (meter.rs `writable`): making a fragment is the product, and an
+/// outage lets at most a guest's fragment through, billed nothing.
+pub fn may_create(env: worker.Env, maker: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let may = fragment.cell.ledger.MaySpend { spend: fragment.core.ledger.Spend.Create, fragment: .None, by_owner: true }
+    match (try fragment.cell.ledger.ask<fragment.cell.ledger.Done, fragment.cell.ledger.MaySpend>(env, maker, may)) {
+        .Ok(_) => {},
+        .Err(e) if e.refused.is_some() => fail fragment.cell.error.CellError.new(e.code, e.message),
+        .Err(e) => {
+            worker.console_error("${shape.text(js.obj([("event", js.text("create.standing-unknown")), ("maker", shape.of(maker)), ("error", shape.of(e.code))]))}")
+
+        }
+    }
+}
+
+/// A picture refused (`fragment_core::face`): one too large is 413, one
+/// that is no picture 400.
+pub fn picture_refused(r: fragment.core.face.Refused, what: str) -> fragment.cell.error.CellError {
+    let code = match r {
+        .TooLarge(_) => fragment.proto.ErrorCode.TooLarge,
+        .NotAnImage => fragment.proto.ErrorCode.InvalidRequest,
+    }
+    fragment.cell.error.CellError.new(code, r.message(what))
+}
+
+/// `GET /api/identities/<npub>/picture`: anyone may see an identity's
+/// picture (a page shows it beside their name). A person's is the
+/// registry's; an agent's is its agent fragment's `avatar.png` at live,
+/// which that fragment answers (docs/api.md, "An agent's name and picture").
+pub fn picture(env: worker.Env, identity: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.npub.is_identity(identity) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "${base.quoted(identity)} is no identity")
+    }
+
+    let .Some(picture) = ask_registry<Option<fragment.cell.registry.calls.Picture>, fragment.cell.registry.calls.PictureOf>(env, fragment.cell.registry.calls.PictureOf { identity: "$identity" })? else {
+        let named = ask_registry<fragment.cell.registry.calls.ProfilesAnswer, fragment.cell.registry.calls.Profiles>(env, fragment.cell.registry.calls.Profiles { ids: ["$identity"], emails_of: [] })?
+        let agent = named.profiles.get(identity).filter({ p => p.kind == fragment.proto.IdentityKind.Agent })
+        let holder = agent.and_then({ move p => p.fragment }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "$identity has no picture")
+        return fragment.cell.fragment.pass(env, holder, fragment.cell.fragment.calls.Picture {})?
+    }
+    let blob = (fragment.cell.js.blob_get(env, fragment.cell.js.BLOBS, "pictures/${picture.sha}", .None)? ?? fail fragment.cell.error.CellError.host("a picture's bytes are missing"))
+    let headers = worker.Headers.new()
+    headers.set("content-type", picture.mime) catch { e => fail e.cell() }
+    headers.set("cache-control", "public, max-age=300") catch { e => fail e.cell() }
+    headers.set("x-content-type-options", "nosniff") catch { e => fail e.cell() }
+    (worker.Response.from_body(worker.ResponseBody.Stream(blob.body)) catch { e => fail e.cell() }).with_headers(headers)
+}
+
+pub fn key_in_path(k: str) -> str fails { fragment.cell.error.CellError } {
+    (fragment.core.npub.parse(k) ?? fail fragment.cell.error.CellError.invalid("${base.quoted(k)} is not an npub or a 64-hex key"))
+}
+
+/// The key a key proof in a body proves, for this request and its signer.
+pub fn proven_key(proof: str, req: worker.Request, url: std.url.Url, signer_key: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now_s = fragment.cell.js.now_ms() / 1000
+    let key = fragment.nip98.verify_proof(proof, req.method().as_str(), url.text, signer_key, now_s, fragment.proto.limits.AUTH_WINDOW_S) catch { e => fail fragment.cell.error.CellError.invalid("proof: $e") }
+    if key == signer_key {
+        fail fragment.cell.error.CellError.invalid("proof: the new key must not be the key that signs the request")
+    }
+    key
+}
+
+/// `GET /api/fragments?for=<asker>`, signed by an agent: the fragments it
+/// reaches for whom it names (docs/cloudflare-v1.md, R17; today only its
+/// owner, see `acting_for`): the asker's, where the
+/// agent or its owner is in too, each with the role the agent acts with
+/// there (`permit::listed_role`). A call decides again, live.
+pub fn reachable(env: worker.Env, agent: fragment.cell.routed.Signed, asker: str) -> fragment.proto.FragmentList needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let owner = (agent.identity.owner ?? fail fragment.cell.error.CellError.host("an agent without an owner"))
+    let list = fragment.cell.principal.calls.List.default()
+    let (askers, (own, owners)) = worker.join({ => try fragment.cell.principal.ask(env, asker, list) }, { => worker.join({ => try fragment.cell.principal.ask(env, agent.identity.id, list) }, { => try fragment.cell.principal.ask(env, owner, list) }) })
+    let (own, owners) = (roles(own?), roles(owners?))
+    let fragments = seq.filter_map(askers?
+        .fragments, { f =>
+            let cap = fragment.core.permit.Cap { agent: own.get(f.name), owner: owners.get(f.name) }
+            // the asker's own view (their search's preview and unread, their
+            // archiving and their dock) stays theirs, as do the listed
+            // records their role reads: the agent's capped role may read less
+            let owned = f.role == fragment.proto.Role.Owner
+            fragment.core.permit.listed_role(.Some(f.role), cap).map({ move role => fragment.proto.ListedFragment { role, sharing: .None, preview: .None, preview_at: .None, unread: 0, archived: false, dock: true, pinned: false, microphone: false, only_you: false, owned, listed: [], ..f.clone() } })
+        })
+    fragment.proto.FragmentList { fragments, limits: .Some(fragment.cell.config.Config.from_env(env).uploads_for(agent.identity.kind)) }
+}
+
+/// Each fragment of a list, and its reader's role there.
+priv fn roles(list: fragment.proto.FragmentList) -> sorted.Map<str, fragment.proto.Role> {
+    sorted.Map.of(list.fragments.map({ f => (f.name.clone(), f.role) }))
+}
+
+/// Whose ledger a signer reads: a person's own; an agent's owner's.
+pub fn payer_of(who: fragment.cell.routed.Signed) -> str fails { fragment.cell.error.CellError } {
+    match who.identity.kind {
+        .Person => who.identity.id.clone(),
+        .Agent => (who.identity.owner.clone() ?? fail fragment.cell.error.CellError.host("an agent without an owner")),
+    }
+}
+
+/// An operator's command id, kept apart from every other kind's on the
+/// person's ledger (`<kind>:<id>`): a grant's `g1` is not a plan's.
+pub fn commanded(kind: str, id: str) -> str fails { fragment.cell.error.CellError } {
+    if !fragment.core.price.usage.printable(id, LEDGER_ID_MAX_BYTES) {
+        fail fragment.cell.error.CellError.invalid("a command's id is 1-$LEDGER_ID_MAX_BYTES printable ASCII characters, no spaces")
+    }
+    "$kind:$id"
+}
+
+/// A command's id as an operator names it (`commanded` prefixes it).
+pub const LEDGER_ID_MAX_BYTES: u64 = 128
+
+/// An operator command's body, as proto's type for it (unknown fields refused).
+pub fn command_body<T: shape.Serde>(body: [u8], what: str) -> T fails { fragment.cell.error.CellError } {
+    shape.decode_bytes(body) catch { e => fail fragment.cell.error.CellError.invalid("$what: ${js.says(e)}") }
+}
+
+/// `/api/ledger…` (docs/ledger.md; docs/api.md, Ledger): `GET` reads the
+/// signer's (an agent's: its owner's), and `GET uses` its agents' uses; the
+/// deployment's operators grant
+/// credit and set a person's plan and overdraft, the person named by email
+/// or identity, and grant an org's own credit and set its budget, named
+/// `org:<org id>` (orgs pay out of band: Paul, 2026-10-30). A seat's state
+/// has one writer, the registry (docs/billing.md): an operator comps or
+/// ends a seat through it.
+pub fn ledger_route(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, rest: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+    if req.method() is .Get && routes.of(rest) is .End {
+        let who = signer(env, req, url, body)?
+        let payer = payer_of(who)?
+        return fragment.cell.json_response.json_answer(fragment.cell.ledger.ask<fragment.proto.ledger.LedgerStatus, fragment.cell.ledger.Status>(env, payer, fragment.cell.ledger.Status {}) catch { e => fail e.cell() })?
+    }
+    // what the signer's agents (an agent's: its owner's) used of each
+    // provider, this month or `YYYY-MM`'s (docs/ledger.md, "Usage"),
+    // passed on as its ledger answered it
+    if req.method() is .Get && routes.of(rest) is .At("uses", month_segs) {
+        let who = signer(env, req, url, body)?
+        let month: Option<fragment.core.ledger.Month> = match month_segs {
+            .End => .None,
+            .At(m, .End) => .Some((fragment.core.ledger.Month.parse(m) ?? fail fragment.cell.error.CellError.invalid("a month is YYYY-MM"))),
+            _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route GET ${url.path}"),
+        }
+        let q = shape.text(fragment.cell.ledger.UsesOf { month })
+        let payer = payer_of(who)?
+        return fragment.cell.json_response.json_bytes(fragment.cell.ledger.asked(env, payer, fragment.cell.ledger.UsesOf.PATH, q) catch { e => fail e.cell() })?
+    }
+    // a quote (FIN-448): a planned job priced with this release's book, as
+    // its payer's ledger would charge it, beside that ledger; it reads and
+    // keeps nothing
+    if req.method() is .Post && routes.of(rest) is .At("quote", .End) {
+        let who = signer(env, req, url, body)?
+        let ask: fragment.proto.ledger.QuoteAsk = shape.decode_bytes<fragment.proto.ledger.QuoteAsk>(body) catch { e => fail fragment.cell.error.CellError.invalid("a quote is {items}, each {key, units?, calls?}, {model, input?, cachedInput?, cacheWrite?, output?, calls?} or {usage, calls?}: ${js.says(e)}") }
+        fragment.core.ledger.quote.check(ask.items) catch { f => fail fragment.cell.error.CellError.invalid("$f") }
+        let payer = payer_of(who)?
+        let ledger = fragment.cell.ledger.ask<fragment.proto.ledger.LedgerStatus, fragment.cell.ledger.Status>(env, payer, fragment.cell.ledger.Status {}) catch { e => fail e.cell() }
+        let (items, total_micros) = fragment.core.ledger.quote.quote(ask.items, cfg.book, cfg.models, ledger.plan, cfg.providers.counted())
+        return fragment.cell.json_response.json_answer(fragment.proto.ledger.Quote { items, total_micros, left_micros: std.num.max(ledger.balance_micros, 0), ledger })?
+    }
+    let (.Post, .At(person, .At(command, .End))) = (req.method(), routes.of(rest)) else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route ${req.method()} ${url.path}")
+    }
+    // the operator, as the admin's routes take one (its name: a grant's `by`)
+    let op = fragment.cell.orgs.operator(env, cfg, req, url, body)?
+    let person = match person {
+        "me" => op.clone(),
+        id if fragment.core.npub.is_identity(id) => "$id",
+        // an org's own credit and budget (decisions 66 and 68), an org that is
+        // there (its ledger refuses a plan or an overdraft)
+        id if id.starts_with(fragment.core.ledger.org.ORG_LEDGER_PREFIX) => match fragment.core.ledger.org.Payer.parse(id) {
+            .Some(.Org(org)) => {
+                ask_registry<fragment.proto.org.OrgView, fragment.cell.registry.orgs.OrgOf>(env, fragment.cell.registry.orgs.OrgOf { by: .None, org: .Some(org) })?
+                "$id"
+            }
+            _ => fail fragment.cell.error.CellError.invalid("${base.quoted(id)} names no org: org:org-<16 hex>"),
+        },
+        email if fragment.core.mail.valid_address(email) => ask_registry<fragment.proto.Identity, fragment.cell.registry.calls.Lookup>(env, fragment.cell.registry.calls.Lookup { who: "$email" })?.id,
+        other => fail fragment.cell.error.CellError.invalid("${base.quoted(other)} is not an email, an identity (an npub), `org:<org id>`, or `me`"),
+    }
+    // each command is the operators' log's too (docs/api.md, Operators);
+    // an org's, its governance log's, written before its ledger takes it
+    // (`registry::content::org_noted`), its body checked as its ledger will
+    let org = person.starts_with(fragment.core.ledger.org.ORG_LEDGER_PREFIX)
+    match command {
+        "grant" => {
+            let g: fragment.proto.ledger.GrantCredit = command_body(body, "grant")?
+            // who granted it is who signs
+            if g.by != op {
+                fail fragment.cell.error.CellError.invalid("a grant's `by` is the operator who signs it ($op)")
+            }
+            g.id = commanded("grant", g.id)?
+            let noted = fragment.cell.registry.admin.Note { by: op.clone(), action: "ledger-$command", target: person.clone(), detail: "${g.micros} micros: ${g.why}", request: .Some("${g.id}") }
+            if org {
+                if fragment.core.ledger.grant_invalid(g) is .Some(why) {
+                    fail fragment.cell.ledger.LedgerError.from_refused(why).cell()
+                }
+                ask_registry(env, noted)?
+            }
+            let answer = fragment.cell.ledger.ask<fragment.cell.ledger.Done, fragment.proto.ledger.GrantCredit>(env, person, g) catch { e => fail e.cell() }
+            if !org {
+                ask_registry(env, noted)?
+            }
+            fragment.cell.json_response.json_answer(answer)?
+        }
+        "plan" => {
+            let c: fragment.proto.ledger.SetPlan = command_body(body, "plan")?
+            c.id = commanded("plan", c.id)?
+            let answer = fragment.cell.ledger.ask<fragment.cell.ledger.Done, fragment.proto.ledger.SetPlan>(env, person, c) catch { e => fail e.cell() }
+            ask_registry(env, fragment.cell.registry.admin.Note { by: op.clone(), action: "ledger-$command", target: person.clone(), detail: plan_word(c.plan), request: .Some("${c.id}") })?
+            fragment.cell.json_response.json_answer(answer)?
+        }
+        "overdraft" => {
+            let c: fragment.proto.ledger.SetOverdraft = command_body(body, "overdraft")?
+            c.id = commanded("overdraft", c.id)?
+            let answer = fragment.cell.ledger.ask<fragment.cell.ledger.Done, fragment.proto.ledger.SetOverdraft>(env, person, c) catch { e => fail e.cell() }
+            ask_registry(env, fragment.cell.registry.admin.Note { by: op.clone(), action: "ledger-$command", target: person.clone(), detail: "${c.micros} micros", request: .Some("${c.id}") })?
+            fragment.cell.json_response.json_answer(answer)?
+        }
+        // an org's monthly budget (decision 68), an operator's while orgs
+        // pay out of band (a person's ledger refuses it: 403)
+        "budget" => {
+            let c: fragment.proto.ledger.OrgBudget = command_body(body, "budget")?
+            c.id = commanded("budget", c.id)?
+            if !org {
+                fail fragment.cell.ledger.LedgerError.from_refused(fragment.core.ledger.Refused.OrgsOnly).cell()
+            }
+            if fragment.core.ledger.org.budget_invalid(c) is .Some(why) {
+                fail fragment.cell.ledger.LedgerError.from_refused(why).cell()
+            }
+            ask_registry(env, fragment.cell.registry.admin.Note { by: op.clone(), action: "ledger-$command", target: person.clone(), detail: "${c.micros} micros", request: .Some("${c.id}") })?
+            fragment.cell.json_response.json_answer(fragment.cell.ledger.ask<fragment.cell.ledger.Done, fragment.proto.ledger.OrgBudget>(env, person, c) catch { e => fail e.cell() })?
+        }
+        // a seat is the registry's alone: an operator comps or ends one there (`/api/admin/seats`)
+        other => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no ledger command ${base.quoted(other)}: grant, plan, overdraft, or an org's budget (a seat is comped or ended at /api/admin/seats)"),
+    }
+}
+
+/// A plan as Rust's `{:?}` names it, in the operators' log.
+priv fn plan_word(plan: fragment.proto.ledger.Plan) -> str {
+    match plan {
+        .Guest => "Guest",
+        .Seat => "Seat",
+        .SeatAlwaysOn => "SeatAlwaysOn",
+    }
+}
+
+/// `/api/identities…`: the registry's public face. The signer's key is
+/// checked here and resolved by the registry in the same turn as what it
+/// asks (`calls::By`): one round trip a call, and a key revoked a moment
+/// before cannot act.
+pub fn identities(req: worker.Request, env: worker.Env, ctx: worker.Context, url: std.url.Url, rest: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if names_for(req, url)? {
+        fail fragment.cell.error.CellError.invalid(FOR_HONORED)
+    }
+    let body = read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+    let method = req.method()
+    if method is .Post && routes.of(rest) is .End {
+        let reg: fragment.proto.Register = shape.decode_bytes<fragment.proto.Register>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+        return match reg.kind {
+            .Person => fail fragment.cell.error.CellError.invalid("people sign in: `fragment login` adds a key to you"),
+            // FIN-11's trusted initial registration: the owner signs, and the
+            // agent's key proves itself inside
+            .Agent => {
+                let owner_key = authenticate(req, url, fragment.nip98.Payload.of(body))?
+                let proof = (reg.proof ?? fail fragment.cell.error.CellError.invalid("registering an agent needs a proof by its key"))
+                let key = proven_key(proof, req, url, owner_key)?
+                let agent = ask_registry<fragment.proto.IdentityView, fragment.cell.registry.calls.RegisterAgent>(env, fragment.cell.registry.calls.RegisterAgent { owner: fragment.cell.registry.calls.By.Key(owner_key), key, fragment: .None })?
+                // it comes in where its person is (decision 64)
+                if agent.owner is .Some(person) {
+                    fragment.cell.members.agent_made(env, person, agent.id)
+                }
+                fragment.cell.json_response.json_answer(agent)?
+            }
+        }
+    }
+    let caller = caller(env, req, url, fragment.nip98.Payload.of(body))?
+
+    match (method, routes.of(rest)) {
+        (.Put, .At("me", .At("picture", .End))) => {
+            let mime = fragment.core.face.check_picture(body) catch { r => fail picture_refused(r, "the picture") }
+            // Two round trips, on purpose: the bytes land in BLOBS before the
+            // registry names them, so no one it does not know stores any.
+            ask_registry<fragment.proto.IdentityView, fragment.cell.registry.calls.View>(env, fragment.cell.registry.calls.View { identity: .None, by: caller.by() })?
+            let sha = std.enc.hex_str(std.crypto.sha256(body))
+            fragment.cell.js.blob_put_bytes(env, fragment.cell.js.BLOBS, "pictures/$sha", body)?
+            fragment.cell.json_response.json_answer(ask_registry<fragment.cell.registry.calls.Picture, fragment.cell.registry.calls.SetPicture>(env, fragment.cell.registry.calls.SetPicture { by: caller.by(), sha, mime: "$mime" })?)?
+        }
+        (.Get, .At(id, .End)) => {
+            let identity = named_identity(id)?
+            let view = ask_registry<fragment.proto.IdentityView, fragment.cell.registry.calls.View>(env, fragment.cell.registry.calls.View { identity, by: caller.by() })?
+            // whether they may put an agent on the platform: an operator,
+            // while the deployment runs agents there (finite_agent.rs)
+            let cfg = fragment.cell.config.Config.from_env(env)
+            if id == "me" && cfg.platform_agents && fragment.cell.orgs.is_operator(cfg, view)? {
+                view.platform_agents = .Some(true)
+            }
+            // and their private home, where the deployment lists one (docs/api.md, "A private agent")
+            if id == "me" {
+                view.private_home = fragment.cell.orgs.private_home(cfg, view).map({ move h => fragment.proto.PrivateHome { origin: h.origin() } })
+                view.places = fragment.cell.places.places_of(cfg, view)
+                // the messengers Settings offers them: the policy's, SimpleX's with doors
+                view.messengers = .Some(cfg.connectors.offered(fragment.templates.blessed.CONNECTORS, cfg.doors))
+            }
+            fragment.cell.json_response.json_answer(view)?
+        }
+        (.Post, .At(id, .At("keys", .End))) => {
+            let identity = named_identity(id)?
+            let add: fragment.proto.AddKey = shape.decode_bytes<fragment.proto.AddKey>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            let signing = caller.signer_key()?
+            let key = proven_key(add.proof, req, url, signing)?
+            let view = ask_registry<fragment.proto.IdentityView, fragment.cell.registry.calls.AddKey>(env, fragment.cell.registry.calls.AddKey { v0: fragment.cell.registry.calls.KeyChange { identity, key: key.clone(), by: caller.by() } })?
+            // every key added to a person is mailed to them, saying by which key (auth.rs)
+            if view.kind == fragment.proto.IdentityKind.Person && view.created == .Some(true) {
+                fragment.cell.auth.mail_key_added(ctx, env, view.email, key, fragment.core.mail.KeyHow.ByKey(fragment.core.npub.encode(signing)))
+            }
+            fragment.cell.json_response.json_answer(view)?
+        }
+        (.Put, .At(id, .At("held", .End))) => {
+            let agent = (named_identity(id)? ?? fail fragment.cell.error.CellError.invalid("name the agent"))
+            let b: Held = shape.decode_bytes<Held>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            fragment.cell.json_response.json_answer(ask_registry<fragment.proto.IdentityView, fragment.cell.registry.calls.Hold>(env, fragment.cell.registry.calls.Hold { agent, held: b.held, by: caller.by() })?)?
+        }
+        (.Delete, .At(id, .At("keys", .At(k, .End)))) => {
+            let identity = named_identity(id)?
+            let key = key_in_path(k)?
+            fragment.cell.json_response.json_answer(ask_registry<fragment.proto.IdentityView, fragment.cell.registry.calls.RevokeKey>(env, fragment.cell.registry.calls.RevokeKey { v0: fragment.cell.registry.calls.KeyChange { identity, key, by: caller.by() } })?)?
+        }
+        (.Get, .At(id, .At("keys", .At(k, .End)))) => {
+            let identity = named_identity(id)?
+            let key = key_in_path(k)?
+            fragment.cell.json_response.json_answer(ask_registry<fragment.cell.registry.calls.Active, fragment.cell.registry.calls.CheckKey>(env, fragment.cell.registry.calls.CheckKey { v0: fragment.cell.registry.calls.KeyChange { identity, key, by: caller.by() } })?)?
+        }
+        (m, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $m ${url.path}"),
+    }
+}
+
+/// Who asks, as the registry is told it.
+priv fn Caller.by(c: Caller) -> fragment.cell.registry.calls.By {
+    match c {
+        .Key(k) => fragment.cell.registry.calls.By.Key(k.clone()),
+        .Session(t) => fragment.cell.registry.calls.By.Session(t.clone()),
+    }
+}
+
+/// A key's proof names the key that signed the request: the shell signs none.
+priv fn Caller.signer_key(c: Caller) -> str fails { fragment.cell.error.CellError } {
+    match c {
+        .Key(k) => k.clone(),
+        .Session(_) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "adding a key is signed by a key you hold (`fragment login`)"),
+    }
+}
+
+/// `PUT /api/identities/{agent}/held`'s body.
+@derive(std.Json, shape.Serde)
+pub struct Held {
+    pub held: Option<fragment.proto.Role>,
+}
+
+/// A fragment named in an API path: its name in full (`todo--k3x9`). A
+/// bare label names nothing here: the CLI finds one among the caller's
+/// fragments (`GET /api/fragments`).
+pub fn named_fragment(name: str) -> str fails { fragment.cell.error.CellError } {
+    check_name(name)?
+    "$name"
+}
+
+pub fn check_name(name: str) fails { fragment.cell.error.CellError } {
+    match (fragment.proto.valid_fragment_name(name), fragment.proto.valid_label(name)) {
+        (true, _) => {},
+        (false, true) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no fragment $name: a fragment is named in full, <label>--<suffix> (todo--k3x9)"),
+        (false, false) => fail fragment.cell.error.CellError.invalid("a fragment's name is <label>--<suffix> (todo--k3x9)"),
+    }
+}
+
+/// Headers an inbox delivery passes on at most, besides the inbox's token
+/// and hop count (`manifest::inbox_header_ok`): read in name order, so
+/// high enough that Cloudflare's own (`cf-…`, a few dozen at most) never
+/// crowd out a webhook's `x-…`; their bytes are Cloudflare's to bound.
+pub const INBOX_HEADERS_MAX: u64 = 100
+
+/// A request for a fragment's supervisor: what the router decided, and
+/// where it goes inside.
+pub struct Forward {
+    pub routed: fragment.cell.routed.Routed,
+    /// The inner path; the query string travels only in `routed.url`.
+    pub inner: str,
+    /// Headers this route passes on purpose (the inbox's token, hop count,
+    /// and the headers an inbox may read its secret from).
+    pub extra: Vec<(str, str)>,
+}
+
+/// A blob upload declares its length, at most `most`: past that it is
+/// refused unread (the API's upload, and a page's at `__blob/<sha256>`).
+/// A person's bound is the deployment's (`Config::uploads`, which clients
+/// are told); an agent's, through its computer's egress, a blob's.
+pub fn blob_length(req: worker.Request, most: u64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let declared: Option<u64> = (req.headers().get("content-length") catch { e => fail e.cell() }).and_then({ move l => nums.read_u64(l) })
+    match declared {
+        .None => fail fragment.cell.error.CellError.invalid("a blob upload declares its content-length"),
+        .Some(n) if n > most => fail fragment.cell.error.CellError.too_large("a blob", n, most),
+        .Some(_) => {},
+    }
+}
+
+/// Bytes the router read, as a body to forward.
+pub fn bytes_body(move body: Vec<u8>) -> Option<worker.JsValue> needs { worker.Host } {
+    base.then(!body.is_empty(), { => worker.JsValue.from_bytes(body).clone() })
+}
+
+/// Hands a request to the fragment's supervisor.
+pub fn forward(env: worker.Env, req: worker.Request, body: Option<worker.JsValue>, f: Forward) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let headers = worker.Headers.new()
+    let cookies = fetched(req)?.site
+    for k in PASSED_HEADERS {
+        if k == "cookie" && !cookies {
+            continue
+        }
+        if (req.headers().get(k) catch { e => fail e.cell() }) is .Some(v) {
+            headers.set(k, v) catch { e => fail e.cell() }
+        }
+    }
+    if is_socket(req)? {
+        headers.set("connection", "Upgrade") catch { e => fail e.cell() }
+        for k in WEBSOCKET_HEADERS {
+            if (req.headers().get(k) catch { e => fail e.cell() }) is .Some(v) {
+                headers.set(k, v) catch { e => fail e.cell() }
+            }
+        }
+    }
+    f.routed.to_headers(headers)?
+    for (k, v) in f.extra {
+        headers.set(k, v) catch { e => fail e.cell() }
+    }
+    let init = worker.RequestInit.new()
+    // a fragment's redirect (an app's) is the browser's to follow: followed
+    // here, it came back to the fragment at its Location, outside its routes
+    init.with_method(req.method())
+    init.with_headers(headers)
+    init.with_redirect(worker.RequestRedirect.Manual)
+    if body.is_some() {
+        init.with_body(body)
+    }
+    let inner = worker.Request.new_with_init("https://fragment.internal${f.inner}", init) catch { e => fail e.cell() }
+    fragment.cell.routed.send(env, "FRAGMENT", f.routed.name, inner)?
+}
+
+/// `len` bytes the platform holds (a move's stage, read from R2) streamed
+/// to a fragment's route (`inner`), as `routed` says who asks: a copy's
+/// blob upload, which the fragment checks as its client's.
+pub fn stream_to(env: worker.Env, routed: fragment.cell.routed.Routed, method: worker.Method, inner: str, body: worker.ReadableStream, len: u64) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let headers = worker.Headers.new()
+    routed.to_headers(headers)?
+    headers.set("content-length", "$len") catch { e => fail e.cell() }
+    let init = worker.RequestInit.new()
+    init.with_method(method)
+    init.with_headers(headers)
+    init.with_body(.Some(body.raw()))
+    let req = worker.Request.new_with_init("https://fragment.internal$inner", init) catch { e => fail e.cell() }
+    fragment.cell.routed.send(env, "FRAGMENT", routed.name, req)?
+}
+
+/// Whether a request is a browser's navigation to a page (its `Accept`
+/// names HTML): a refusal answers it as one (`auth::refused`), and an API
+/// call, a fetch, or a request that asks for no HTML keeps the JSON.
+pub fn shows_page(req: worker.Request, fetched: Fetched) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fetched.navigation && ((req.headers().get("accept") catch { e => fail e.cell() }) is .Some(a) && a.contains("text/html"))
+}
+
+/// The answer without the fragment's mark on its refusal (`serve::REFUSAL`).
+pub fn unmarked(move resp: worker.Response) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let h = resp.headers().copied()
+    h.delete(serve.REFUSAL) catch { e => fail e.cell() }
+    resp.with_headers(h)
+}
+
+/// A request on a fragment's site, whatever answers it (a page, a file, the
+/// app, a socket's upgrade, a refusal, an error), with the origin's own
+/// headers (`fragment_origin`). An error is answered here, not at `fetch`,
+/// so its JSON carries them too.
+pub fn serve(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, name: str, rest: str, identity: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let reference = fragment.cell.error.reference_of(req) catch { e => fail e.cell() }
+    let resp = match (try served(req, env, cfg, url, name, rest, identity)) {
+        .Ok(resp) => resp,
+        .Err(e) => e.public_response(reference) catch { e => fail e.cell() },
+    }
+    fragment_origin(resp)?
+}
+
+/// The headers every answer on a fragment's origin carries, set over any
+/// the fragment's app sent so it cannot weaken them: no type sniffing (a
+/// browser takes bytes as the type they name, never a page or a script
+/// guessed from them), and no referrer beyond the origin (a page's URL may
+/// hold its share link, `?view=`, and every fragment is another origin;
+/// a page's own `<meta name="referrer">` still governs its own links).
+/// No other policy here: a fragment's scripts and styles are its app's to
+/// decide (its framing floor is `route`'s, `framing_floor`).
+/// Scriptable media (an SVG, the XML types: `site::opened_as`) is sandboxed
+/// besides, so opened directly it runs no script and has an opaque origin,
+/// while a page's `<img>` of it is unaffected (a subresource's policy is
+/// ignored); appended, so an app's own policy still applies beside it. A
+/// Durable Object's or a fetch's answer has immutable headers: cloned, as
+/// `bound` does, which keeps a socket's 101 and its WebSocket.
+pub fn fragment_origin(move resp: worker.Response) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let h = resp.headers().copied()
+    h.set("x-content-type-options", "nosniff") catch { e => fail e.cell() }
+    h.set("referrer-policy", "same-origin") catch { e => fail e.cell() }
+    let content_type = ((h.get("content-type") catch { e => fail e.cell() }) ?? std.Default.default())
+    if fragment.core.site.opened_as(content_type) == fragment.core.site.Opened.ScriptableMedia {
+        h.append("content-security-policy", "sandbox") catch { e => fail e.cell() }
+    }
+    resp.with_headers(h)
+}
+
+/// `serve`'s answer: a refusal a browser navigated to is answered as a
+/// page, the router's own here, the fragment's in `site`.
+pub fn served(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, name: str, rest: str, identity: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    check_name(name)?
+    let fetched = fetched(req)?
+    let page = shows_page(req, fetched)?
+    match move (try site(req, env, cfg, url, name, rest, fetched, page, identity)) {
+        .Ok(resp) => resp,
+        // the router's own refusals; the fragment's are answered in `site`,
+        // which looks for an invite waiting (`auth::refused_by_fragment`)
+        .Err(e) => {
+            if page && fragment.cell.auth.is_refusal(e.code) {
+                return fragment.cell.auth.refused(cfg, url, name, rest, fetched.framed, false, e)?
+            }
+            fail e
+        }
+    }
+}
+
+/// The header that names the claimed address a request came to, where one did.
+priv fn named_by(identity: Option<str>) -> Vec<(str, str)> {
+    match identity {
+        .Some(id) => [("${fragment.cell.address.IDENTITY_HEADER}", "$id")],
+        .None => [],
+    }
+}
+
+pub fn site(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, name: str, rest: str, fetched: Fetched, page: bool, identity: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // the platform's notices on this origin link their look from it
+    // (share.rs `sheet_html`): the release's, whoever asks
+    if fragment.cell.shell.is_fragment_sheet(rest) && (req.method() is .Get | .Head) {
+        return fragment.cell.shell.fragment_sheet_asset(req, env)?
+    }
+    // and the platform's type, which its pages load from it (shell.rs `fragment_font`)
+    if (fragment.cell.shell.fragment_font(rest).filter({ _ => (req.method() is .Get | .Head) })) is .Some(font) {
+        return fragment.cell.shell.fragment_font_asset(req, env, font)?
+    }
+    // content-hashed built assets of blessed templates (chat.<hash>.js/css,
+    // agent.<hash>.png) served directly from Static Assets without waking DOs
+    if (req.method() is .Get | .Head) {
+        if fragment.cell.shell.blessed_hashed_asset(req, env, rest)? is .Some(resp) {
+            return resp
+        }
+    }
+    if fragment.cell.auth.is_fragment_route(rest) {
+        match fragment.cell.auth.fragment(req, env, cfg, url, name, rest, fetched)? {
+            .Response(resp) => return resp,
+            .DirectServe { signed, return_to, cookie, laps } => {
+                let target_url = base.url("${cfg.origin(url, name)}$return_to") catch { e => fail fragment.cell.error.CellError.host("direct-serve return url: $e") }
+                let target_rest = "${base.cut_start(target_url.path, "/")}"
+                let extra = named_by(identity)
+                let resp = forward(
+                    env,
+                    req,
+                    .None,
+                    Forward { routed: fragment.cell.routed.Routed { name: "$name", url: target_url.clone(), signed: .Some(signed), credential: .None }, inner: "/serve/$target_rest", extra },
+                )?
+                if (resp.headers().has(serve.REFUSAL) catch { e => fail e.cell() }) {
+                    resp = match page {
+                        true => {
+                            let e: fragment.proto.ErrorBody = read_json(resp) catch { e => fail e.cell() }
+                            fragment.cell.auth.refused_by_fragment(req, env, cfg, target_url, name, target_rest, fetched.framed, fragment.cell.error.CellError.new(e.error, e.message))?
+                        }
+                        false => unmarked(resp)?,
+                    }
+                    let reference = fragment.cell.error.reference_of(req) catch { e => fail e.cell() }
+                let resp = fragment.cell.error.public_answer(resp, reference) catch { e => fail e.cell() }
+                    return bound(laps.stamp(resp) catch { e => fail e.cell() }, .Some(fragment.core.frames.ancestors(fragment.core.frames.Framed.Session, cfg.shown())))?
+                }
+                if resp.status_code() == 200 && ((resp.headers().get("content-type") catch { e => fail e.cell() }) is .Some(ct) && ct.starts_with("text/html")) {
+                    let h = resp.headers().copied()
+                    let html = resp.text() catch { e => fail e.cell() }
+                    let escaped = (shape.text(return_to))
+                        .replace("<", "\\u003c")
+                    let fix_url = "<script>try{history.replaceState(null,\"\",$escaped)}catch{}</script>"
+                    let at = match (try html.find("<head>")) {
+                        .Ok(at) => at + "<head>".len(),
+                        .Err(_) => 0,
+                    }
+                    let html = "${html[..at]}$fix_url${html[at..]}"
+                    h.set("cache-control", "no-store") catch { e => fail e.cell() }
+                    h.set("referrer-policy", "no-referrer") catch { e => fail e.cell() }
+                    h.append("set-cookie", cookie) catch { e => fail e.cell() }
+                    resp = (worker.Response.from_html(html) catch { e => fail e.cell() }).with_headers(h)
+                } else if resp.status_code() < 400 {
+                    let h = resp.headers().copied()
+                    h.set("cache-control", "no-store") catch { e => fail e.cell() }
+                    h.set("referrer-policy", "no-referrer") catch { e => fail e.cell() }
+                    h.append("set-cookie", cookie) catch { e => fail e.cell() }
+                    resp = resp.with_headers(h)
+                }
+                let reference = fragment.cell.error.reference_of(req) catch { e => fail e.cell() }
+                let resp = fragment.cell.error.public_answer(resp, reference) catch { e => fail e.cell() }
+                return bound(laps.stamp(resp) catch { e => fail e.cell() }, .Some(fragment.core.frames.ancestors(fragment.core.frames.Framed.Session, cfg.shown())))?
+            }
+        }
+    }
+    own_page_socket(req, cfg, url, name)?
+    // a page's blob upload streams through, as the API's does: the router
+    // never holds its bytes (the fragment checks who uploads, and the hash)
+    let upload: Option<str> = match (req.method(), (try rest.strip_prefix("__blob/")).ok()) {
+        (.Put, .Some(sha)) => {
+            blob_length(req, cfg.uploads.upload_max_bytes)?
+            .Some(sha)
+        }
+        _ => .None,
+    }
+    // a GET or HEAD has no body to wait for
+    let body: Vec<u8> = match req.method() {
+        .Get | .Head => [],
+        _ if upload.is_some() => [],
+        _ => read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?,
+    }
+    let payload = match upload {
+        .Some(sha) => fragment.nip98.Payload.Streamed { sha256_hex: sha.clone() },
+        .None => fragment.nip98.Payload.of(body),
+    }
+    // a site takes no one's word but its signer's: a mandate here is
+    // refused, never dropped (`FOR_HONORED`)
+    if (req.headers().get(fragment.core.mandate.HEADER) catch { e => fail e.cell() }).is_some() {
+        fail fragment.cell.error.CellError.invalid(FOR_HONORED)
+    }
+    let credential = site_credential(req, url, payload, fetched)?
+    // a frame's page shows only in the page its session was made for (and
+    // in its own frames there): that session is asked for here, for the
+    // page's origin (`bound`). Only the platform's page has one, or a
+    // place the deployment lists (`Config::frame_page`): a session for any
+    // other is no one's, so no answer names another page.
+    // Its identity goes with the life it was signed in to, which the
+    // fragment holds it to (`Signed::life`). One from before lives were
+    // kept names none, and is passed on unresolved for the fragment to ask
+    // for within its own life (docs/technical-debt-ledger.md, "Sign-in
+    // rows from before lives were kept").
+    let signed: Option<fragment.cell.routed.Signed> = .None
+    let framed = fragment.core.frames.Framed.Stranger
+    let embedder: Option<str> = .None
+    if fetched.framed && credential is .Some(.Frame(token)) {
+        let unbound = false
+        if fragment.cell.routed.site_session(env, token.clone(), name, true)? is .Some(live) {
+            if cfg.frame_page(live.embedder) is .Some(shown_in) {
+                framed = fragment.core.frames.Framed.Session
+                embedder = .Some(shown_in)
+                match live.life {
+                    .Some(_) => signed = .Some(fragment.cell.routed.Signed.of_site(live)),
+                    .None => unbound = true,
+                }
+            }
+        }
+        if !unbound {
+            credential = .None
+        }
+    }
+    // an upload from no one is refused here, its bytes never forwarded
+    if upload.is_some() && signed.is_none() && credential.is_none() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "sign in on this fragment's page to upload a blob")
+    }
+    // a frame whose navigation this origin's own cookies count in is one
+    // of its own page's (`fetched`: same-origin), as whoever they name
+    if framed == fragment.core.frames.Framed.Stranger && fetched.site {
+        framed = fragment.core.frames.Framed.OwnPage
+    }
+    let routed = fragment.cell.routed.Routed { name: "$name", url: url.clone(), signed, credential }
+    let body = match upload {
+        .Some(_) => req.body().map({ move s => s.raw() }),
+        .None => bytes_body(body),
+    }
+    let extra = named_by(identity)
+    let resp = forward(env, req, body, Forward { routed, inner: "/serve/$rest", extra })?
+    // the fragment's own refusal, never its app's answer
+    if (resp.headers().has(serve.REFUSAL) catch { e => fail e.cell() }) {
+        resp = match page {
+            true => {
+                let e: fragment.proto.ErrorBody = read_json(resp) catch { e => fail e.cell() }
+                fragment.cell.auth.refused_by_fragment(req, env, cfg, url, name, rest, fetched.framed, fragment.cell.error.CellError.new(e.error, e.message))?
+            }
+            false => unmarked(resp)?,
+        }
+    }
+    // any other failure of the fragment's own (its facts' storage, say),
+    // said as the edge says one; its app's answer carries no mark and
+    // passes as it is (`error::PLATFORM_REFUSAL`)
+    let reference = fragment.cell.error.reference_of(req) catch { e => fail e.cell() }
+    let resp = fragment.cell.error.public_answer(resp, reference) catch { e => fail e.cell() }
+    match fetched.navigation {
+        true => {
+            let ancestors = match embedder {
+                .Some(embedder) if framed == fragment.core.frames.Framed.Session => fragment.core.frames.session_ancestors(embedder, cfg.shown()),
+                _ => fragment.core.frames.ancestors(framed, cfg.shown()),
+            }
+            bound(resp, if fetched.framed { .Some(ancestors) } else { .None })?
+        }
+        false => resp,
+    }
+}
+
+/// A URL's path and query, as a redirect to another host keeps them.
+pub fn path_and_query(url: std.url.Url) -> str {
+    match url.query {
+        .Some(q) => "${url.path}?$q",
+        .None => "${url.path}",
+    }
+}
+
+/// The router's own 404, for a path it has no route for: the levers to a
+/// request without the fleet's secret, and `/admin` to anyone but an
+/// operator, answer it word for word, so a scan cannot tell them from a
+/// path that is not there.
+pub fn no_route(path: str) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $path")
+}
+
+/// `/cli/fragment-<uname -s>-<uname -m>.tar.gz`, the CLI's one-line
+/// install (cli/SKILL.md): a `302`, never cached, to that file of the CLI
+/// release this deployment names (`FRAGMENT_CLI_VERSION`, the version
+/// `x-fragment-cli` names), so every install fetches an exact release and
+/// none depends on GitHub's `latest`. A deployment that names none
+/// answers 404, as it does a file no release holds.
+pub fn cli_download(cfg: fragment.cell.config.Config, file: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(version) = cfg.cli_version else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "this platform names no published fragment CLI: see https://github.com/finitecomputer/fragment/releases")
+    }
+    let to = (fragment.core.release.cli_download(version, file) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no fragment CLI is built as that file: one is for macOS or Linux, x86_64 or arm64 (on Windows, in WSL)"))
+    fragment.cell.auth.redirect(to, [])?
+}
+
+/// The suffix's own name's redirect to the platform. No cache keeps it, so
+/// the platform can still move: a browser caches a bare `308` for good.
+pub fn moved(to: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let resp = (worker.Response.empty() catch { e => fail e.cell() }).with_status(308)
+    resp.headers_mut().set("location", to) catch { e => fail e.cell() }
+    resp.headers_mut().set("cache-control", "no-store") catch { e => fail e.cell() }
+    resp
+}
+
+pub fn route(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let navigation = fragment.cell.updating.navigation(req)?
+    let cfg = fragment.cell.config.Config.from_env(env)
+    let host = "${((base.some_text((req.url() catch { e => fail e.cell() }).host)) ?? std.Default.default())}"
+    let platform = cfg.is_platform_host(host)
+    let reference = fragment.cell.error.reference_of(req) catch { e => fail e.cell() }
+    let resp = match (try route_inner(req, env, ctx)) {
+        .Ok(resp) => resp,
+        .Err(e) => e.public_response(reference) catch { e => fail e.cell() },
+    }
+    let resp = if navigation { fragment.cell.updating.answer(resp, env, platform)? } else { resp }
+    framing_floor(resp, cfg, host)?
+}
+
+/// Who may frame an answer that names no one itself
+/// (`answer_headers::floor`), by the host it answers on, told apart as
+/// `route_inner` tells them, and on a fragment's (its own host, a claimed
+/// address's) by who made it: the platform's answer there may be framed by
+/// the fragment's own pages and the platform's (the shell shows every
+/// fragment in a frame); an app's own answer, as the fragment marked it
+/// (`serve::APP_ANSWER`), is the app's to frame, so a published page stays
+/// embeddable as it was. A computer's
+/// gets nothing here (`computer::framed_by` frames its every answer). The
+/// platform's, and any other host's, may be framed by the platform's own
+/// pages, with `X-Frame-Options` where the answer sent none. Last, after
+/// the updating notice (`updating::answer`) has its own policy, so each
+/// answer carries one: the floor joins the answer's policy, and an answer
+/// whose policy names `frame-ancestors` (a frame's `bound`, a page any page
+/// may frame, an app's own) keeps it as it came
+/// (`answer_headers::with_frame_floor`). Cloned, as `platform_origin`
+/// does, which keeps a socket's 101 and its WebSocket.
+pub fn framing_floor(move resp: worker.Response, cfg: fragment.cell.config.Config, host: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let h = resp.headers().copied()
+    let app = h.has(serve.APP_ANSWER) catch { e => fail e.cell() }
+    h.delete(serve.APP_ANSWER) catch { e => fail e.cell() }
+    let own = !cfg.is_platform_host(host)
+    let answered = if own && cfg.fragment_of_host(host).is_some() {
+        if app { fragment.core.answer_headers.Answered.FragmentApp } else { fragment.core.answer_headers.Answered.FragmentPlatform }
+    } else if own && cfg.computer_of_host(host).is_some() {
+        fragment.core.answer_headers.Answered.Computer
+    } else if own && cfg.address_of_host(host).is_some() {
+        if app { fragment.core.answer_headers.Answered.FragmentApp } else { fragment.core.answer_headers.Answered.FragmentPlatform }
+    } else {
+        fragment.core.answer_headers.Answered.Platform
+    }
+    if fragment.core.answer_headers.floor(answered, cfg.shown()) is .Some((ancestors, options)) {
+        let policy = h.get("content-security-policy") catch { e => fail e.cell() }
+        if fragment.core.answer_headers.with_frame_floor(policy, ancestors) is .Some(policy) {
+            h.set("content-security-policy", policy) catch { e => fail e.cell() }
+        }
+        if options is .Some(options) {
+            if !(h.has("x-frame-options") catch { e => fail e.cell() }) {
+                h.set("x-frame-options", options) catch { e => fail e.cell() }
+            }
+        }
+    }
+    resp.with_headers(h)
+}
+
+pub fn route_inner(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cfg = fragment.cell.config.Config.from_env(env)
+    // as its client named it: signatures, links, and cookies name the https URL
+    let url = arrived(req) catch { e => fail e.cell() }
+    let path = "${url.path}"
+    // the platform's own host first: it may sit under the suffix
+    let host = base.some_text(url.host).filter({ h => !cfg.is_platform_host(h) })
+    // A fragment's own host is all its own (`/api/…` included: apps have
+    // routes there); the platform API answers on the platform's host.
+    if host.clone().and_then({ move h => cfg.fragment_of_host(h) }) is .Some(name) {
+        let rest = "${base.cut_start(path, "/")}"
+        return serve(req, env, cfg, url, name, rest, .None)?
+    }
+    // a computer's own origin: its ports, for its owner (computer.rs)
+    if host.clone().and_then({ move h => cfg.computer_of_host(h) }) is .Some(id) {
+        let signer: Option<str> = match req.headers().get("authorization") catch { e => fail e.cell() } {
+            // a refused signature is still this origin's answer, framed as its others are
+            .Some(_) => match (try signer(env, req, url, [])) {
+                .Ok(signed) => .Some(signed.identity.id),
+                .Err(e) => return fragment.cell.computer.framed_by(e.response() catch { e => fail e.cell() }, cfg.shown())?,
+            },
+            .None => .None,
+        }
+        return fragment.cell.computer.serve_host(req, env, url, id, signer)?
+    }
+    if host.clone().and_then({ move h => cfg.address_of_host(h) }) is .Some(label) {
+        let address = match (try address_here(env, label)) {
+            .Ok(address) => address,
+            // an unclaimed address, or a registry that did not answer, is
+            // still a fragment's host: its answer gets the headers `serve`
+            // gives every other one there
+            .Err(e) => return fragment_origin(e.response() catch { e => fail e.cell() })?,
+        }
+        let rest = "${base.cut_start(path, "/")}"
+        return serve(req, env, cfg, url, address.fragment, rest, .Some(address.npub))?
+    }
+    // everything else is the platform's own answer, an error's included,
+    // with the platform's headers (`platform_origin`); a person's place
+    // reads the API's across origins, signed (places.rs)
+    let release = fragment.cell.levers.answered_release(cfg, req)
+    let reference = fragment.cell.error.reference_of(req) catch { e => fail e.cell() }
+    let cors = match host {
+        .None => fragment.cell.places.cors_of(req, cfg, path)?,
+        .Some(_) => fragment.core.places.Cors.None,
+    }
+    if cors is .Preflight(origin) {
+        return platform_origin(fragment.cell.places.preflight(origin)?, release, cfg.cli_version)?
+    }
+    let answered = match (try platform_answer(req, env, ctx, cfg, url)) {
+        .Ok(resp) => resp,
+        .Err(e) => e.public_response(reference) catch { e => fail e.cell() },
+    }
+    // an object's refusal the platform's routes passed on as it came
+    let answered = fragment.cell.error.public_answer(answered, reference) catch { e => fail e.cell() }
+    let answered = match cors {
+        .Answer(origin) => fragment.cell.places.readable_at(answered, origin)?,
+        _ => answered,
+    }
+    platform_origin(answered, release, cfg.cli_version)?
+}
+
+/// The address claimed at `label`'s host.
+priv fn address_here(env: worker.Env, move label: str) -> fragment.core.address.Address needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let found = ask_registry<Option<fragment.core.address.Address>, fragment.cell.registry.calls.AddressOf>(env, fragment.cell.registry.calls.AddressOf.Label { label })?
+    found ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no fragment here: no app has claimed this address")
+}
+
+/// The header the platform's own host names the release that answered in
+/// (`FRAGMENT_DEPLOY_ID`, or a local fleet's test cookie's: levers.rs
+/// `answered_release`), on every answer there, `/healthz`'s among them.
+pub const DEPLOY_HEADER: str = "x-fragment-deploy"
+
+/// The headers every answer of the platform's own host carries (a page,
+/// sign-in's and `/cli`'s, a callback's, the API's JSON, a refusal): no
+/// type sniffing, no referrer beyond the origin unless the answer chose
+/// its own (sign-in's hand-offs send none; the shell's pages say theirs),
+/// and the release that answered (`DEPLOY_HEADER`: the shell compares it
+/// with its page's, to reload once the platform under it changed;
+/// docs/api.md, The shell). `x-fragment-cli`, when set, names a published
+/// CLI for this deployment's inputs, independent of its platform commit.
+/// A computer's origin is left as its guest
+/// answers: its pages are the image's own.
+pub fn platform_origin(move resp: worker.Response, release: str, cli_version: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let h = resp.headers().copied()
+    h.set("x-content-type-options", "nosniff") catch { e => fail e.cell() }
+    h.set(DEPLOY_HEADER, release) catch { e => fail e.cell() }
+    if cli_version is .Some(version) {
+        h.set("x-fragment-cli", version) catch { e => fail e.cell() }
+    }
+    if !(h.has("referrer-policy") catch { e => fail e.cell() }) {
+        h.set("referrer-policy", "same-origin") catch { e => fail e.cell() }
+    }
+    resp.with_headers(h)
+}
+
+/// The platform's own routes, on its host (and a name under the suffix
+/// that is no fragment's).
+pub fn platform_answer(req: worker.Request, env: worker.Env, ctx: worker.Context, cfg: fragment.cell.config.Config, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let path = "${url.path}"
+    let host = base.some_text(url.host).filter({ h => !cfg.is_platform_host(h) })
+    // the suffix's own (its name, its www), with the platform elsewhere, is the platform's
+    if (host is .Some(h) && cfg.is_suffix(h)) {
+        return moved("${cfg.platform()}${path_and_query(url)}")?
+    }
+    // any other name under the suffix is no one's: the platform answers on its own host only
+    if host.and_then({ move h => cfg.subdomain(h) }).is_some() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no fragment here: a fragment's host is <name>.<suffix>")
+    }
+    let segments: Vec<str> = base.cut_start(path, "/").split("/")
+    if routes.of(segments) is .At("api", .At("test", lever_segs)) {
+        // The levers exist only on a fleet with a test secret, for a
+        // request that carries it: to anyone else they are the 404 any
+        // missing route is, so a scan cannot tell a preview's from production.
+        let carried = req.headers().get(fragment.core.levers.SECRET_HEADER) catch { e => fail e.cell() }
+        if !(cfg.test_secret is .Some(secret) && secret.admits(carried)) {
+            fail no_route(path)
+        }
+        return fragment.cell.levers.route(req, env, cfg, lever_segs.list())?
+    }
+    match (req.method(), routes.of(segments)) {
+        (.Get | .Head, .At("__shell", file_segs)) => { let file = file_segs.list(); match fragment.cell.shell.asset(req, env, std.text.join(file, "/"))? {
+            .Some(resp) => resp,
+            .None => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no shell file ${std.text.join(file, "/")}"),
+        } },
+        // the shell, for everyone: signed out it asks them to sign in;
+        // `/settings` opens its settings, `/apps` the person's apps, `/brains`
+        // their brains, `/history` every chat they have had, `/schedules` every scheduled job of theirs,
+        // `/skills` what their agents know and the optional skills to turn on, `/welcome` a new person's welcome
+        (.Get, .At("", .End) | .At("settings", .End) | .At("apps", .End) | .At("brains", .End) | .At("history", .End) | .At("schedules", .End) | .At("skills", .End) | .At("welcome", .End) | .At("move", .End)) => fragment.cell.shell.page(req, env, cfg, url)?,
+        // at a private home, where its platform sends its pairing's ticket
+        // (`places::PAIRED_PATH`): the shell, which redeems it
+        (.Get, .At("auth", .At("paired", .End))) if cfg.home_of.is_some() => fragment.cell.shell.page(req, env, cfg, url)?,
+        (.Get, .At("vault", .At("ask", .At(id, .End)))) if fragment.core.vault.ask_id_ok(id) => fragment.cell.shell.page(req, env, cfg, url)?,
+        // the operators' admin, its page and API, and its probe of every
+        // object class: the admin Worker's (admin.rs), handed to it as they
+        // came. It answers anyone else the 404 below, word for word.
+        (.Get, .At("admin", .End) | .At("healthz", .At("admin", .End))) | (_, .At("api", .At("admin", _))) => fragment.cell.admin.forward(req, env)?,
+        // Finite's about page, privacy policy and terms, for anyone (signed out too)
+        (.Get | .Head, .At("about", .End)) => fragment.cell.shell.legal_page(req, env, "about.html")?,
+        (.Get | .Head, .At("privacy", .End)) => fragment.cell.shell.legal_page(req, env, "privacy.html")?,
+        (.Get | .Head, .At("terms", .End)) => fragment.cell.shell.legal_page(req, env, "terms.html")?,
+        (_, .At("auth", _) | .At("cli", .End) | .At("cli", .At("begin" | "approve", .End))) => {
+            let segs = segments.clone()
+            fragment.cell.auth.platform(req, env, ctx, cfg, url, segs)?
+        }
+        // MCP clients' OAuth (oauth.rs), and the MCP server their tokens reach (mcp.rs)
+        (_, .At(".well-known", .At("oauth-protected-resource", _)) | .At(".well-known", .At("oauth-authorization-server", .End)) | .At("oauth", _)) => {
+            let segs = segments.clone()
+            fragment.cell.oauth.route(req, env, ctx, cfg, url, segs)?
+        }
+        (_, .At("mcp", .End)) => fragment.cell.mcp.route(req, env, ctx, cfg)?,
+        (_, .At("share", .At(_, .End))) => {
+            let segs = segments.clone()
+            fragment.cell.share.route(req, env, cfg, url, segs)?
+        }
+        (.Get | .Head, .At("llms.txt", .End)) => fragment.cell.assets.agent_doc(req, env, cfg, LLMS_TXT)?,
+        (.Get | .Head, .At("llms-full.txt", .End)) => fragment.cell.assets.agent_doc(req, env, cfg, LLMS_FULL_TXT)?,
+        (.Get | .Head, .At("cli", .At(file, .End))) => cli_download(cfg, file)?,
+        // its release in `DEPLOY_HEADER`, as every answer here names it (`platform_origin`)
+        (.Get | .Head, .At("healthz", .End)) => worker.Response.ok("ok") catch { e => fail e.cell() },
+        // each object class answering this release, which a deploy waits for
+        (.Get, .At("healthz", .At("objects", .End))) => fragment.cell.routed.objects(env, cfg)?,
+        (.Post, .At("api", .At("fragments", .End))) => {
+            let body = read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+            let create: fragment.proto.CreateFragment = shape.decode_bytes<fragment.proto.CreateFragment>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            let principal = signer_for(env, req, url, body)?
+            // what an agent makes is its owner's: `for` names no one else
+            // (`signer_of`), and someone else's ask makes nothing
+            if principal.other_asker().is_some() {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "an agent makes fragments only for its owner, never for someone else who asked it")
+            }
+            create_fragment(env, cfg, url, create, principal)?
+        }
+        (.Get, .At("api", .At("fragments", .At("watch", .End)))) => watch_list(req, env, cfg, url)?,
+        // a person's places: their key's pairing, and their live list's ticket (places.rs)
+        (.Post, .At("api", .At("fragments", .At("watch", .At("ticket", .End))))) => fragment.cell.places.watch_ticket(req, env, url)?,
+        (.Get, .At("places", .At("pair", .End))) => fragment.cell.places.pair_page(req, env, cfg, url)?,
+        (.Post, .At("api", .At("places", .At("pair", .End)))) => fragment.cell.places.pair(req, env, ctx, url)?,
+        (.Get | .Post | .Delete, .At("api", .At("places", .At("key", .End)))) => fragment.cell.places.key(req, env, cfg, url)?,
+        (.Post, .At("api", .At("places", .At("sign", .End)))) => fragment.cell.places.sign(req, env, cfg, url)?,
+        // who has access to each fragment the signer owns (share.rs)
+        (.Get, .At("api", .At("access", .End))) => {
+            let who = signer(env, req, url, [])?
+            fragment.cell.json_response.json_answer(fragment.cell.share.access(env, url, who)?)?
+        }
+        // what the signer is told now, each owner's in its own words (notices.rs)
+        (.Get, .At("api", .At("notices", .End))) => fragment.cell.notices.route(req, env, cfg, url)?,
+        (.Post, .At("api", .At("notices", .At("read", .End)))) => fragment.cell.notices.mark_read(req, env, url)?,
+        (.Post, .At("api", .At("notices", .At("dismiss", .End)))) => fragment.cell.notices.dismiss(req, env, url)?,
+        // the invites waiting on the signer's emails, theirs to answer (share.rs)
+        (_, .At("api", .At("invites", rest_segs))) => { let rest = rest_segs.list();
+            let rest = rest.clone()
+            fragment.cell.share.invites(req, env, url, rest)?
+        }
+        // a request for access to the signer's fragment, theirs to dismiss (share.rs)
+        (_, .At("api", .At("access-requests", rest_segs))) => { let rest = rest_segs.list();
+            let rest = rest.clone()
+            fragment.cell.share.dismiss_request(req, env, url, rest)?
+        }
+        (.Get, .At("api", .At("fragments", .End))) => {
+            let principal = signer_for(env, req, url, [])?
+            if principal.acting_for is .Some(asker) {
+                return fragment.cell.json_response.json_answer(reachable(env, principal, asker)?)?
+            }
+            // the list says what this signer's messages carry (`uploads_for`)
+            let list = fragment.cell.principal.calls.List { agent: principal.identity.kind == fragment.proto.IdentityKind.Agent }
+            fragment.cell.principal.pass(env, principal.identity.id, list)?
+        }
+        // the signer's own view of a fragment of theirs (principal.rs): it
+        // changes nothing of the fragment's, nor anyone else's list
+        (.Put, .At("api", .At("fragments", .At(name, .At("archived", .End))))) => {
+            let body = read_body(req, OWN_VIEW_BODY_MAX_BYTES)?
+            let set: fragment.proto.SetArchived = shape.decode_bytes<fragment.proto.SetArchived>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            let who = signer(env, req, url, body)?
+            let name = named_fragment(name)?
+            fragment.cell.principal.ask<fragment.cell.error.Nothing, fragment.cell.principal.calls.SetOwn>(env, who.identity.id, fragment.cell.principal.calls.SetOwn { fragment: name.clone(), own: fragment.cell.principal.calls.Own.Archived, on: set.archived })?
+            fragment.cell.json_response.json_answer(fragment.proto.Archived { name, archived: set.archived })?
+        }
+        // whether the signer's dock shows a fragment of theirs (principal.rs):
+        // their own view again, as archiving is
+        (.Put, .At("api", .At("fragments", .At(name, .At("dock", .End))))) => {
+            let body = read_body(req, OWN_VIEW_BODY_MAX_BYTES)?
+            let set: fragment.proto.SetDock = shape.decode_bytes<fragment.proto.SetDock>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            let who = signer(env, req, url, body)?
+            let name = named_fragment(name)?
+            fragment.cell.principal.ask<fragment.cell.error.Nothing, fragment.cell.principal.calls.SetOwn>(env, who.identity.id, fragment.cell.principal.calls.SetOwn { fragment: name.clone(), own: fragment.cell.principal.calls.Own.Dock, on: set.dock })?
+            fragment.cell.json_response.json_answer(fragment.proto.Docked { name, dock: set.dock })?
+        }
+        // whether the signer lets a fragment's page use their microphone
+        // (principal.rs): their own yes, the shell's to ask (one ask)
+        (.Put, .At("api", .At("fragments", .At(name, .At("microphone", .End))))) => {
+            let body = read_body(req, OWN_VIEW_BODY_MAX_BYTES)?
+            let set: fragment.proto.SetMicrophone = shape.decode_bytes<fragment.proto.SetMicrophone>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            let who = signer(env, req, url, body)?
+            let name = named_fragment(name)?
+            fragment.cell.principal.ask<fragment.cell.error.Nothing, fragment.cell.principal.calls.SetOwn>(env, who.identity.id, fragment.cell.principal.calls.SetOwn { fragment: name.clone(), own: fragment.cell.principal.calls.Own.Microphone, on: set.microphone })?
+            fragment.cell.json_response.json_answer(fragment.proto.Microphone { name, microphone: set.microphone })?
+        }
+        // whether the signer pinned a fragment of theirs (principal.rs):
+        // their own view again, as archiving is
+        (.Put, .At("api", .At("fragments", .At(name, .At("pinned", .End))))) => {
+            let body = read_body(req, OWN_VIEW_BODY_MAX_BYTES)?
+            let set: fragment.proto.SetPinned = shape.decode_bytes<fragment.proto.SetPinned>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            let who = signer(env, req, url, body)?
+            let name = named_fragment(name)?
+            fragment.cell.principal.ask<fragment.cell.error.Nothing, fragment.cell.principal.calls.SetOwn>(env, who.identity.id, fragment.cell.principal.calls.SetOwn { fragment: name.clone(), own: fragment.cell.principal.calls.Own.Pinned, on: set.pinned })?
+            fragment.cell.json_response.json_answer(fragment.proto.Pinned { name, pinned: set.pinned })?
+        }
+        // the signer has seen a chat's messages (principal.rs): their own
+        // view again, so their row counts none of them unread
+        (.Put, .At("api", .At("fragments", .At(name, .At("seen", .End))))) => {
+            let body = read_body(req, SEEN_BODY_MAX_BYTES)?
+            let who = signer(env, req, url, body)?
+            if !body.is_empty() {
+                fail fragment.cell.error.CellError.invalid("PUT …/seen takes no body: it marks what the list holds now")
+            }
+            let name = named_fragment(name)?
+            fragment.cell.principal.pass(env, who.identity.id, fragment.cell.principal.calls.MarkSeen { fragment: name })?
+        }
+        // search over the signer's own list (principal.rs): agents need none,
+        // and acting for someone (`for`) is not honored here
+        (.Get, .At("api", .At("search", .End))) => {
+            let who = signer(env, req, url, [])?
+            let asked = forms.of_url(url).filter({ pair => let (k, _) = pair; k == "q" }).map({ pair => let (_, v) = pair; v.clone() })
+            if asked.len() != 1 {
+                fail fragment.cell.error.CellError.invalid("name what to look for, once: ?q=")
+            }
+            fragment.cell.principal.pass(env, who.identity.id, fragment.cell.principal.calls.Search { q: asked[0].clone() })?
+        }
+        // one question asked of several fragments' indexes, as the signer
+        // (across.rs): the meta-brain's search
+        (.Post, .At("api", .At("search", .End))) => fragment.cell.across.route(req, env, cfg, url, ctx)?,
+        // a person's export of everything that is theirs (export.rs)
+        (_, .At("api", .At("export", rest_segs))) => { let rest = rest_segs.list();
+            let rest = rest.clone()
+            fragment.cell.export.route(req, env, cfg, url, rest)?
+        }
+        (.Post, .At("api", .At("stripe", .At("webhook", .End)))) => fragment.cell.billing.webhook(req, env, cfg)?,
+        (_, .At("api", .At("billing", rest_segs))) => { let rest = rest_segs.list();
+            let rest = rest.clone()
+            fragment.cell.billing.route(req, env, cfg, url, rest)?
+        }
+        (_, .At("api", .At("seat", rest_segs))) => { let rest = rest_segs.list();
+            let rest = rest.clone()
+            fragment.cell.orgs.seat(req, env, cfg, url, rest)?
+        }
+        (_, .At("api", .At("org", rest_segs))) => { let rest = rest_segs.list();
+            let rest = rest.clone()
+            fragment.cell.orgs.org(req, env, cfg, url, rest)?
+        }
+        (_, .At("api", .At("orgs", .At(org, rest_segs)))) => { let rest = rest_segs.list();
+            let (org, rest) = ("$org", rest.clone())
+            fragment.cell.orgs.named(req, env, url, org, rest)?
+        }
+        // the finite.computer move's mover (migrations.rs)
+        (_, .At("api", .At("migrations", rest_segs))) => { let rest = rest_segs.list();
+            let rest = rest.clone()
+            fragment.cell.migrations.route(req, env, cfg, url, rest)?
+        }
+        (_, .At("api", .At("ledger", rest_segs))) => { let rest = rest_segs.list();
+            let rest = rest.clone()
+            ledger_route(req, env, cfg, url, rest)?
+        }
+        (.Post, .At("api", .At("models", .At("v1", .At("chat", .At("completions", .End)))))) => fragment.cell.models.route(req, env, url, .Worker(ctx))?,
+        (.Get, .At("api", .At("models", .At("v1", .At("models", .End))))) => fragment.cell.models.list_route(req, env, url)?,
+        (.Post, .At("api", .At("models", .At("v1", .At("audio", .At("transcriptions", .End)))))) => fragment.cell.models.transcription_route(req, env, url, .Worker(ctx))?,
+        (.Post, .At("api", .At("models", .At("v1", .At("decide", .End))))) => fragment.cell.models.decide_route(req, env, url, .Worker(ctx))?,
+        (.Post, .At("api", .At("models", .At("v1", .At("embeddings", .End))))) => fragment.cell.models.embeddings_route(req, env, url, .Worker(ctx))?,
+        (.Get, .At("api", .At("identities", .At(id, .At("picture", .End))))) => picture(env, id)?,
+        // an operator's wipe of a person (wipe.rs): GET its dry run, POST it
+        (.Get | .Post, .At("api", .At("people", .At(person, .At("wipe", .End))))) => {
+            let person = "$person"
+            fragment.cell.wipe.route(req, env, cfg, url, person)?
+        }
+        // the person's browser, back from an own key's sign-in: no signature,
+        // but the state cookie of the browser that began it and its session
+        // (connections.rs)
+        (.Get, .At("api", .At("connections", .At(provider, .At("callback", .End))))) => {
+            let provider = "$provider"
+            fragment.cell.connections.callback(req, env, url, provider)?
+        }
+        // a signer's own connections, computers and Vault (vault.rs: theirs
+        // alone, never an agent's): one body read and one signature checked
+        // for the three, each its module's to answer
+        (method, .At("api", .At(area, rest_segs))) if (area is "connections" | "computers" | "vault" | "platform") => { let rest = rest_segs.list();
+            let area = area
+            let body = read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+            let who = signer(env, req, url, body)?
+            let rest = rest.clone()
+            match area {
+                "connections" => fragment.cell.connections.route(req, env, url, who, method, rest, body)?,
+                "computers" => fragment.cell.computer.route(env, who.identity.id, who.identity.kind, method, rest, body)?,
+                "platform" => fragment.cell.finite_agent.route(env, who, method, rest)?,
+                _ => fragment.cell.vault.route(env, url, who, method, rest, body)?,
+            }
+        }
+        (_, .At("api", .At("identities", rest_segs))) => { let rest = rest_segs.list();
+            let rest = rest.clone()
+            identities(req, env, ctx, url, rest)?
+        }
+        // a person's approved key opens a fragment's pages (auth.rs): the
+        // platform's sign-in, not the fragment's, which has no such route
+        (.Post, .At("api", .At("f", .At(name, .At("session", .End))))) => fragment.cell.auth.key_session(req, env, cfg, url, name)?,
+        // A blob's bytes stream through: the router never holds them. The
+        // signature covers the URL, which names the bytes' hash; the
+        // fragment checks the hash as they arrive. A payload tag may name
+        // that hash too (older CLIs sign one), or be absent.
+        (.Put, .At("api", .At("f", .At(name, .At("blobs", .At(sha, .End)))))) => {
+            let principal = signer_of(env, req, url, fragment.nip98.Payload.Streamed { sha256_hex: sha.clone() }, Mandates.Honored)?
+            blob_length(req, cfg.uploads_for(principal.identity.kind).upload_max_bytes)?
+            let name = named_fragment(name)?
+            let body = req.body().map({ move s => s.raw() })
+            let routed = fragment.cell.routed.Routed { name, url: url.clone(), signed: .Some(principal), credential: .None }
+            forward(env, req, body, Forward { routed, inner: "/api/blobs/$sha", extra: [] })?
+        }
+        (method, .At("api", .At("f", .At(name, rest_segs)))) => { let rest = rest_segs.list();
+            if !fragment.proto.valid_fragment_name(name) && !fragment.proto.valid_label(name) {
+                fail fragment.cell.error.CellError.invalid("a fragment's name is <label>--<suffix>")
+            }
+            let reserved = fragment.core.permit.reserved(method.as_str(), rest)
+            let inner = match (method, routes.of(rest)) {
+                (.Delete, .End | .At("", .End)) => "/delete",
+                (_, .End | .At("", .End)) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $path"),
+                _ => "/api/${std.text.join(rest, "/")}",
+            }
+            // a search source is written whole, so its upsert's body is larger
+            let max = if rest == ["search", "upsert"] { fragment.proto.search.UPSERT_MAX_BYTES } else { fragment.proto.limits.BODY_MAX_BYTES }
+            let body = read_body(req, max)?
+            // the inbox takes its token instead of a signature
+            let extra: Vec<(str, str)> = []
+            let principal: Option<fragment.cell.routed.Signed> = match inner {
+                "/api/inbox" | "/api/inbox/quiet" => {
+                    for k in ["x-fragment-inbox-token", fragment.cell.jobs.HOPS_HEADER] {
+                        if (req.headers().get(k) catch { e => fail e.cell() }) is .Some(v) {
+                            extra.push(("$k", v))
+                        }
+                    }
+                    // a webhook's own secret header, whichever its code names
+                    // (`inbox`): none the platform's objects trust
+                    for (k, v) in seq.first_of(req.headers().entries().filter({ pair => fragment.core.manifest.inbox_header_ok(pair.0) }), INBOX_HEADERS_MAX) {
+                        extra.push((k.clone(), v.clone()))
+                    }
+                    .None
+                }
+                _ => .Some(signer_for(env, req, url, body)?),
+            }
+            // An agent on a reserved route: deleting and the cap are never
+            // its, and it shares only for its own owner, unheld (Paul,
+            // 2026-10-04). Who it is decides that much here; the fragment
+            // decides the rest from its owner's share there, and decides
+            // again on its own (`permit::agent_shares`).
+            if reserved is .Some(reserved) && principal is .Some(agent) && agent.identity.kind != fragment.proto.IdentityKind.Person {
+                let sharer = fragment.core.permit.Sharer.of(agent.identity.owner, agent.acting_for, agent.identity.held)
+                fragment.core.permit.agent_may_ask(reserved, sharer) catch { refusal => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, refusal.message()) }
+            }
+            let name = named_fragment(name)?
+            let routed = fragment.cell.routed.Routed { name, url: url.clone(), signed: principal, credential: .None }
+            forward(env, req, bytes_body(body), Forward { routed, inner, extra })?
+        }
+        // `/f/<name>` too: its root
+        (method, .At("f", .At(name, rest_segs))) => { let rest = rest_segs.list();
+            check_name(name)?
+            let rest = std.text.join(rest, "/")
+            if rest == "__watch" || rest == "__live" {
+                return serve(req, env, cfg, url, name, rest, .None)?
+            }
+            if !(method is .Get | .Head) {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "fragments are served from their own origin")
+            }
+            let to = base.url(cfg.canonical(url, name)) catch { e => fail fragment.cell.error.CellError.host("$e") }
+            let to = base.with_query(base.with_path(to, "/$rest"), url.query)
+            worker.Response.redirect_with_status(to, 308) catch { e => fail e.cell() }
+        }
+        _ => fail no_route(path),
+    }
+}
+
+/// `serde_json::from_str`, read as `serde_json::from_slice` of its bytes: the
+/// same answer for any `&str`, through the one decoder (`SliceRead`) every
+/// type the cell reads from bytes already has, not a second (`StrRead`) copy
+/// of each type's decoder in the Wasm.
+pub fn json_text<T: shape.Serde>(text: str) -> T fails { base.Oops } {
+    shape.decode_bytes(base.bytes(text)) catch { e => fail base.oops("${js.says(e)}") }
+}
+
+/// A call's body, read from its bytes once as `T`: one that does not fit is
+/// the caller's (400). A dispatcher hands each route the bytes, and the
+/// route reads its own type, never a `Value` read again as one.
+pub fn json_body<T: shape.Serde>(bytes: [u8]) -> T fails { fragment.cell.error.CellError } {
+    shape.decode_bytes(bytes) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+}
+
+/// `worker::Response::json`, its text read through `json_text`: the same
+/// answer, without the `StrRead` decoders `json` would add for each type.
+pub fn read_json<T: shape.Serde>(resp: worker.Response) -> T needs { worker.Host } fails { base.Oops } {
+    json_text(resp.text()?) catch { e => fail base.oops("$e") }
+}
+
+/// The crate's version (`CARGO_PKG_VERSION`, cell/Cargo.toml).
+pub const PKG_VERSION: str = "0.1.0"

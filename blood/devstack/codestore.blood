@@ -1,0 +1,275 @@
+/// Where a stack's git lives (docs/self-host.md, seam 5): the code.storage
+/// fake (`crates/fakes`, the default, which the caller starts), macrofiche
+/// (github.com/finitecomputer/macrofiche, a self-hosted git store that answers
+/// code.storage's API) started here on a state directory, or a store
+/// already running, named as the cell names one in production.
+///
+/// The cell needs nothing of this: it calls whatever `CODESTORAGE_API_URL`
+/// names, with tokens signed by the org's key. macrofiche is given the
+/// key's public half alone, derived here (`public_half`), in a config file
+/// of its own (its docs/design.md, Config and command line): no macrofiche
+/// process ever reads the private key. It takes no
+/// per-fragment webhook, and the platform registers none with any store:
+/// a fragment's pins move by its writers' refreshes and the poll, as on
+/// the fake.
+namespace fragment.devstack.codestore
+
+/// The API base the cell calls (`cell/src/config.rs`).
+pub const API_URL_VAR: str = "CODESTORAGE_API_URL"
+/// The org: every token's `iss`.
+pub const ORG_VAR: str = "CODESTORAGE_ORG"
+/// The org's private key (PKCS#8 PEM, P-256), by its file: a secret is
+/// named by its path, never given as a value.
+pub const KEY_FILE_VAR: str = "CODESTORAGE_PRIVATE_KEY_FILE"
+/// The macrofiche binary a stack starts.
+pub const MACROFICHE_BIN_VAR: str = "MACROFICHE_BIN"
+/// macrofiche answers HTTP within this of its start: it reads every
+/// repository's identity and sweeps what a crash left first (its
+/// docs/design.md, Recovery), so a large state takes longer than an empty one.
+pub const READY_TIMEOUT: u64 = 120_000_000_000
+/// A stop gives requests in flight 15 s (its docs/design.md); past this it
+/// is killed.
+pub const STOP_TIMEOUT: u64 = 20_000_000_000
+/// An org's name: what a token's `iss` carries (the cell's own bound).
+pub const ORG_BYTES_MAX: u64 = 64
+
+/// Whether `org` is an org's name a token can carry: 1 to `ORG_BYTES_MAX`
+/// letters, digits, `-` and `_`. A self-hosted box's config asks the same
+/// (crates/box).
+pub fn valid_org(org: str) -> bool {
+    org.len() > 0 && org.len() <= ORG_BYTES_MAX && std.bytes.of_str(org).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' })
+}
+
+/// Which store a stack keeps its git in.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// The in-repo fake, which the caller starts.
+    Fake,
+    /// macrofiche, started by the stack (`MACROFICHE_BIN`).
+    Macrofiche,
+    /// A store already running (`CODESTORAGE_API_URL`, `CODESTORAGE_ORG`,
+    /// `CODESTORAGE_PRIVATE_KEY_FILE`): a box's own macrofiche service.
+    External,
+}
+
+pub fn Kind.parse(s: str) -> Kind fails { base.Oops } {
+    match s {
+        "fake" => Kind.Fake,
+        "macrofiche" => Kind.Macrofiche,
+        "external" => Kind.External,
+        other => fail base.oops("a code store is fake, macrofiche or external, not ${base.quoted(other)}"),
+    }
+}
+
+/// Whether `dev --clean` may clear this store's data: the fake's and
+/// dev's own macrofiche are the dev stack's; an external store's data
+/// is its own, whatever directory it keeps it in.
+pub fn Kind.cleared_by_clean(move me: Kind) -> bool {
+    me != Kind.External
+}
+
+pub fn Kind.name(move me: Kind) -> str {
+    match me {
+        .Fake => "fake",
+        .Macrofiche => "macrofiche",
+        .External => "external",
+    }
+}
+
+/// A store already running, as the cell is configured with it.
+pub struct ExternalStore {
+    pub url: str,
+    pub org: str,
+    /// The org's private key, PKCS#8 PEM.
+    pub key_pem: str,
+}
+
+/// From `CODESTORAGE_API_URL`, `CODESTORAGE_ORG` and the key's file
+/// `CODESTORAGE_PRIVATE_KEY_FILE`, each required.
+pub fn ExternalStore.from_env() -> ExternalStore needs { os.All } fails { base.Oops } {
+    let url = named(API_URL_VAR) ?? fail base.oops("an external code store is named by $API_URL_VAR, $ORG_VAR and $KEY_FILE_VAR: $API_URL_VAR is unset")
+    let org = named(ORG_VAR) ?? fail base.oops("$API_URL_VAR needs $ORG_VAR, the org its tokens name")
+    let file = named(KEY_FILE_VAR) ?? fail base.oops("$API_URL_VAR needs $KEY_FILE_VAR, the file of the org's private key (PKCS#8 PEM)")
+    let key_pem = files.read_to_string(file) catch { e => fail base.within(e, "read $file ($KEY_FILE_VAR)") }
+    ExternalStore.new(url, org, key_pem)?
+}
+
+/// An environment variable that says something.
+priv fn named(k: str) -> Option<str> needs { os.All } {
+    os.env(k).map({ move v => base.trimmed(v) }).filter({ v => v.len() > 0 })
+}
+
+/// Checked as the cell reads them: an http(s) base (no trailing slash),
+/// an org a token can name, and a P-256 key.
+pub fn ExternalStore.new(url: str, org: str, key_pem: str) -> ExternalStore fails { base.Oops } {
+    let end = url.len()
+    while end > 0 && std.bytes.of_str(url)[end - 1] == '/' {
+        end -= 1
+    }
+    let url = url[..end]
+    let rest = if (try url.strip_prefix("http://")) is .Ok(r) { r } else { url.strip_prefix("https://") catch { _ => "" } }
+    if rest == "" {
+        fail base.oops("$API_URL_VAR is an http(s) URL, not ${base.quoted(url)}")
+    }
+    if !valid_org(org) {
+        fail base.oops("$ORG_VAR is 1 to $ORG_BYTES_MAX letters, digits, - and _, not ${base.quoted(org)}")
+    }
+    let _ = fragment.core.codestorage.OrgKey.from_pem(key_pem) catch { e => fail base.oops("$KEY_FILE_VAR: $e") }
+    ExternalStore { url: url.clone(), org: org.clone(), key_pem: key_pem.clone() }
+}
+
+/// `MACROFICHE_BIN`, which must be a file.
+pub fn macrofiche_bin() -> str needs { os.All } fails { base.Oops } {
+    let bin = os.env(MACROFICHE_BIN_VAR) ?? fail base.oops("set $MACROFICHE_BIN_VAR to a macrofiche binary (github.com/finitecomputer/macrofiche: cargo xtask engine, then cargo build --release -p macrofiche)")
+    if !files.is_file(bin) {
+        fail base.oops("no macrofiche at $bin ($MACROFICHE_BIN_VAR)")
+    }
+    bin
+}
+
+pub struct MacroficheOptions {
+    /// Its directory: `state/` (the repositories), its config, and the
+    /// org's public key.
+    pub dir: str,
+    /// The loopback port it listens on.
+    pub port: u16,
+    pub org: str,
+    /// The org's private key (PKCS#8 PEM): macrofiche is given its public
+    /// half, never this.
+    pub key_pem: str,
+    /// Its log (`macrofiche-<port>.log`): its JSON lines, appended across starts.
+    pub log_dir: str,
+}
+
+pub fn MacroficheOptions.state(me: MacroficheOptions) -> str {
+    paths.join(me.dir, "state")
+}
+
+priv fn MacroficheOptions.config(me: MacroficheOptions) -> str {
+    paths.join(me.dir, "macrofiche.json")
+}
+
+priv fn MacroficheOptions.public_key(me: MacroficheOptions) -> str {
+    paths.join(me.dir, "${me.org}.pub.pem")
+}
+
+/// macrofiche's config for `opts` (its docs/design.md, Config and command
+/// line): the three keys it requires, nothing else. Plain HTTP on
+/// loopback, its git jailed (`jail` defaults to `enforce`).
+fn macrofiche_config(opts: MacroficheOptions) -> std.json.Value {
+    js.obj([
+        ("listen", js.of("127.0.0.1:${opts.port}")),
+        ("state_dir", js.of(opts.state())),
+        ("orgs", js.list([js.obj([("name", js.of(opts.org)), ("keys", js.list([js.obj([("pem_file", js.of(opts.public_key()))])]))])])),
+    ])
+}
+
+/// The org key's public half, SPKI PEM: what macrofiche verifies the
+/// cell's tokens with. Derived here, so the private key stays with the
+/// stack and the cell.
+fn public_half(key_pem: str) -> str fails { base.Oops } {
+    let key = fragment.crypto.SecretKey.from_pkcs8_pem(base.trimmed(key_pem.replace("\\n", "\n"))) catch { e => fail base.oops("the org key: $e") }
+    key.public_key().to_public_key_pem()
+}
+
+/// One macrofiche process, this process's child: stopped (`stop`, or when
+/// freed) with the stack.
+pub struct Macrofiche {
+    /// None or one: none once it is stopped.
+    child: Vec<child.Child>,
+    pub url: str,
+    pub log: str,
+}
+
+/// Starts macrofiche on `opts.dir` (made on first use; a state already
+/// there is served as it is) and waits until it answers: an unsigned
+/// `GET /api/repos`, which it refuses (401) once it serves.
+pub fn Macrofiche.start(stack: fragment.devstack.Stack, bin: str, opts: MacroficheOptions) -> (Macrofiche, u64) needs { task.All } fails { base.Oops } {
+    files.create_dir_all(opts.dir) catch { e => fail base.within(e, "create ${opts.dir}") }
+    files.create_dir_all(opts.log_dir) catch { e => fail base.oops("$e") }
+    let public = public_half(opts.key_pem)?
+    files.write_text(opts.public_key(), public) catch { e => fail base.oops("$e") }
+    files.write(opts.config(), js.pretty_bytes(macrofiche_config(opts))) catch { e => fail base.oops("$e") }
+    let log = paths.join(opts.log_dir, "macrofiche-${opts.port}.log")
+    let out = files.Open { create: true, append: true, mode: 0o600, ..files.how() }.open(log) catch { e => fail base.within(e, "open $log") }
+    let t0 = os.Instant.now()
+    let begun = try begun(stack, bin, opts, out)
+    out.close()
+    let kid = (move begun)?
+    let one: Vec<child.Child> = []
+    one.push_linear(move kid)
+    let m = Macrofiche { child: move one, url: "http://127.0.0.1:${opts.port}", log }
+    let client = http.Client.new(http.Options { limit_ns: .Some(5_000_000_000) })
+    let answered = try m.answers(client, opts, t0)
+    client.free()
+    if answered is .Err(e) {
+        m.free()
+        fail e
+    }
+    (move m, t0.elapsed())
+}
+
+/// Its process, writing to `out`.
+priv fn begun(stack: fragment.devstack.Stack, bin: str, opts: MacroficheOptions, out: files.File) -> child.Child needs { task.All } fails { base.Oops } {
+    out.write_all(std.bytes.of_str("== fragment: macrofiche $bin on 127.0.0.1:${opts.port}, state ${opts.state()}\n")) catch { e => fail base.oops("$e") }
+    // in the caller's process group, so the Ctrl-C that stops `xtask
+    // dev` stops it too; its git children are its own to end
+    let cmd = proc.Command.new(bin).arg("serve").arg("--config").arg(opts.config()).stdin(.Null).stdout(.To { fd: out.raw_fd() }).stderr(.To { fd: out.raw_fd() })
+    fragment.devstack.spawn(stack, cmd, child.How {}) catch { e => fail base.within(e, "start $bin") }
+}
+
+priv fn Macrofiche.answers(mut me: Macrofiche, client: http.Client, opts: MacroficheOptions, t0: os.Instant) needs { task.All } fails { base.Oops } {
+    // bounded by READY_TIMEOUT
+    loop {
+        if (try client.whole(http.ask("GET", "${me.url}/api/repos"), 1024 * 1024)) is .Ok(r) && r.status == 401 {
+            return
+        }
+        if me.exited() is .Some(status) {
+            fail base.oops("macrofiche exited ($status) before it answered; its log, ${me.log}:\n${tail(me.log)}")
+        }
+        if t0.elapsed() > READY_TIMEOUT {
+            fail base.oops("macrofiche on :${opts.port} did not answer within ${READY_TIMEOUT / 1_000_000_000}s; its log, ${me.log}:\n${tail(me.log)}")
+        }
+        if !task.sleep(os.ms(100)) {
+            fail base.oops("macrofiche on :${opts.port} was not waited for: the run is ending")
+        }
+    }
+}
+
+/// Whether it still runs: a stack whose store has died says so.
+pub fn Macrofiche.exited(me: Macrofiche) -> Option<proc.Status> needs { task.All } {
+    if me.child.len() == 1 { me.child[0].try_wait() } else { Option<proc.Status>.None }
+}
+
+/// SIGTERM and its exit awaited: a write it answered is durable (its
+/// contract, section 9), so a stop loses none. Killed past `STOP_TIMEOUT`.
+pub fn Macrofiche.stop(mut me: Macrofiche) needs { task.All } fails { base.Oops } {
+    match me.child.try_pop() {
+        .None => {}
+        .Some(c) => {
+            let ended = fragment.devstack.stopped(c, STOP_TIMEOUT)
+            c.free()
+            if !ended {
+                fail base.oops("macrofiche did not stop within ${STOP_TIMEOUT / 1_000_000_000}s, and was killed")
+            }
+        }
+    }
+}
+
+
+/// An early error leaves it holding neither its port nor its state.
+pub fn Macrofiche.free(move me: Macrofiche) needs { task.All } {
+    let _ = try me.stop()
+    let Macrofiche { child, url: _, log: _ } = move me
+    Vec.drain_with(move child, { move c => c.free() })
+}
+
+/// A log's last lines, for an error.
+priv fn tail(log: str) -> str needs { os.All } {
+    let text = match (try files.read(log)) {
+        .Ok(b) => std.text.from_utf8_lossy(b),
+        .Err(_) => "",
+    }
+    let lines = std.text.lines(text)
+    std.text.join(seq.after(lines, if lines.len() > 20 { lines.len() - 20 } else { 0 }), "\n")
+}

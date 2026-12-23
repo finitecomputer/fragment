@@ -1,0 +1,1112 @@
+/// Serving: each fragment on its own host, gated by visibility; the
+/// machine-read plane; Open Graph pages; preview cards; and the change feed.
+///
+/// A preview card (docs/cloudflare-v1.md, decision 31) is shot by
+/// wrangler's local Browser Rendering: the binding's own local mode, a
+/// Chrome for Testing it runs on this machine (a lower rung than
+/// Cloudflare's browsers, which the hosted lane meets).
+namespace fragment.e2e.lanes.site
+
+/// How long a card may take after its deploy: the fragment's alarm takes
+/// the shot (a browser started, the page loaded and let settle) and keeps
+/// it.
+pub const CARD_WAIT: u64 = os.secs(60)
+
+/// A fragment's preview card once it shows `live` (the commit live moved
+/// to), read as `keys`; `None` if it never did within `CARD_WAIT`.
+pub fn card_showing(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, live: str) -> Option<fragment.e2e.api.Reply> needs { e2e.All } {
+    let got: Option<fragment.e2e.api.Reply> = .None
+    s.eventually(CARD_WAIT, { =>
+        got = (try api.signed(keys, "GET", "/api/f/$name/card", .None)).ok().filter({ r => r.status == 200 && r.header("x-fragment-ref") == live })
+        got.is_some()
+    })
+    got
+}
+
+/// Whether a card's answer is one: a JPEG of the viewport, 1280×800, tagged
+/// by its bytes' SHA-256, private to caches.
+pub fn is_card(r: fragment.e2e.api.Reply) -> bool {
+    let sha = std.enc.hex_str(std.crypto.sha256(r.bytes))
+    r.status == 200
+        && r.header("content-type") == "image/jpeg"
+        && fragment.core.media.jpeg_size(r.bytes) == .Some((1280, 800))
+        && r.header("etag") == "\"$sha\""
+        && r.header("cache-control") == "private, no-cache"
+}
+
+/// A card's answer, for a failure's detail (its bytes left out).
+pub fn card_detail(r: Option<fragment.e2e.api.Reply>) -> std.json.Value {
+    match r {
+        .Some(r) => js.obj([
+            ("status", js.of(r.status)),
+            ("type", js.of(r.header("content-type"))),
+            ("etag", js.of(r.header("etag"))),
+            ("ref", js.of(r.header("x-fragment-ref"))),
+            ("bytes", js.of(r.bytes.len())),
+            ("size", js.maybe_two(fragment.core.media.jpeg_size(r.bytes))),
+        ]),
+        .None => std.json.Value.Null,
+    }
+}
+
+/// The card and its schedule as the fragment keeps them (a test hook).
+pub fn cards(api: fragment.e2e.api.Api, name: str) -> std.json.Value needs { e2e.All } {
+    ((try api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("cards"))])))).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+/// The kinds of a fragment's newest events, read as `keys`.
+pub fn event_kinds(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> Vec<str> needs { e2e.All } {
+    let r = ((try api.signed(keys, "GET", "/api/f/$name/events?tail=200", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+    seq.filter_map(js.items(js.at(r, "events")), { e => js.at(e, "kind").as_str().map({ move x => "$x" }) })
+}
+
+/// An SVG that runs script when opened as a document, unless sandboxed.
+priv const SCRIPTED_SVG: [u8; 85] = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><script>document.title = 'ran'</script></svg>"
+
+/// Whether an answer carries the headers every answer on a fragment's
+/// origin does (the router's `fragment_origin`).
+priv fn guarded(r: fragment.e2e.api.Reply) -> bool {
+    r.header("x-content-type-options") == "nosniff" && r.header("referrer-policy") == "same-origin"
+}
+
+/// Whether any of an answer's policies sandboxes it (`sandbox`, a
+/// directive of its own in any of its `Content-Security-Policy` headers).
+priv fn sandboxed(r: fragment.e2e.api.Reply) -> bool needs { e2e.All } {
+    r.headers.all_of("content-security-policy").any({ v => v.replace(";", ",").split(",").any({ d => base.trim(d) == "sandbox" }) })
+}
+
+/// What a failed check of the origin's headers shows.
+priv fn origin_detail(r: fragment.e2e.api.Reply) -> std.json.Value needs { e2e.All } {
+    let csp: Vec<str> = r.headers.all_of("content-security-policy")
+    js.obj([
+        ("status", js.of(r.status)),
+        ("type", js.of(r.header("content-type"))),
+        ("nosniff", js.of(r.header("x-content-type-options"))),
+        ("referrer", js.of(r.header("referrer-policy"))),
+        ("csp", js.of(csp)),
+    ])
+}
+
+priv fn origin_headers_page(api: fragment.e2e.api.Api, name: str, cookie: str, path: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.page(name, path, .Some(cookie.clone()))?
+}
+
+/// The origin's own headers (audit, the lows beside H2), on the `site`
+/// fragment as its first deploy left it, `cookie` its link: every answer
+/// carries nosniff and a same-origin referrer policy, whoever made it (a
+/// page, a file, the platform's script, the fragment's 404, the router's
+/// refusal page, an error the router raised itself); scriptable media
+/// (an SVG, at its site path or in `__file`) and `__file`'s HTML are
+/// sandboxed; a page, a markdown file and a picture are not.
+priv fn origin_headers(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, name: str, cookie: str, view: str) needs { e2e.All } fails { base.Oops } {
+    for (what, r) in [
+        ("a page", origin_headers_page(api, name, cookie, "")?),
+        ("a site file", origin_headers_page(api, name, cookie, "style.css")?),
+        ("the browser library", origin_headers_page(api, name, cookie, "__fragment.js")?),
+        ("the fragment's 404", origin_headers_page(api, name, cookie, "nope.html")?),
+        ("a content file", origin_headers_page(api, name, cookie, "__file?path=notes/a.md")?),
+    ] {
+        s.ok("$what carries nosniff and a same-origin referrer policy", guarded(r), origin_detail(r))
+    }
+    let r = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "?view=wrong"), extra: [("accept", "text/html")], ..fragment.e2e.api.Call.default() })?
+    s.ok(
+        "so does the router's refusal page (a changed link)",
+        r.status == 401 && r.header("content-type").starts_with("text/html") && guarded(r),
+        origin_detail(r),
+    )
+    // the share link's navigation, which goes on without `view`, and a
+    // worker's script, which only `__sw.js` is (#366): the router's
+    // headers on both
+    let r = api.call(fragment.e2e.api.Call {
+        method: "GET",
+        url: api.site_url(name, "docs/?view=$view&x=1"),
+        extra: [("accept", "text/html"), ("sec-fetch-mode", "navigate")],
+        ..fragment.e2e.api.Call.default()
+    })?
+    s.ok(
+        "so does a share link's navigation, on to its URL without the link",
+        r.status == 302 && !r.header("location").contains("view") && guarded(r),
+        origin_detail(r),
+    )
+    let r = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "style.css"), cookie: .Some("$cookie"), extra: [("service-worker", "script")], ..fragment.e2e.api.Call.default() })?
+    s.ok("and the refusal of a worker's script that is not the platform's", r.status == 404 && guarded(r), origin_detail(r))
+    let sha = std.text.repeat("0", 64)
+    let r = api.call(fragment.e2e.api.Call { method: "PUT", url: api.site_url(name, "__blob/$sha"), body: .Some(b"x".clone()), content_type: .Some("text/plain"), ..fragment.e2e.api.Call.default() })?
+    s.ok(
+        "and an error the router raises itself (an upload from no one), answered as JSON",
+        r.status == 401 && r.message().contains("sign in on this fragment's page") && guarded(r),
+        origin_detail(r),
+    )
+    for (what, path, kind) in [
+        ("a site's SVG at its path", "logo.svg", "image/svg+xml"),
+        ("the preview image", "__preview.svg", "image/svg+xml"),
+        ("an SVG in __file", "__file?path=notes/x.svg", "image/svg+xml"),
+        ("HTML in __file", "__file?path=notes/x.html", "text/html"),
+    ] {
+        let r = origin_headers_page(api, name, cookie, path)?
+        s.ok("$what is sandboxed: opened directly, it runs no script on the origin", r.status == 200 && r.header("content-type").starts_with(kind) && sandboxed(r) && guarded(r), origin_detail(r))
+    }
+    let r = api.call(fragment.e2e.api.Call { method: "HEAD", url: api.site_url(name, "__file?path=notes/x.html"), cookie: .Some("$cookie"), ..fragment.e2e.api.Call.default() })?
+    s.ok("so is a HEAD of it", r.status == 200 && r.text.is_empty() && sandboxed(r), origin_detail(r))
+    for (what, path) in [("a page", ""), ("a markdown file in __file", "__file?path=notes/a.md"), ("a picture", "dot.png")] {
+        let r = origin_headers_page(api, name, cookie, path)?
+        s.ok("$what is not sandboxed", r.status == 200 && !sandboxed(r) && guarded(r), origin_detail(r))
+    }
+
+}
+
+/// The change feed opened as `api::watch` opens it, with the upgrade's
+/// answer: its status and headers.
+priv fn watch_answered(api: fragment.e2e.api.Api, name: str, query: str) -> (fragment.e2e.api.Socket, http.Headers) needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.api.watched(api, name, query, .None)?
+}
+
+/// The platform's type on a fragment's origin, which `__fragment.css`
+/// (`css`) imports from it, never from another domain: `__fonts/fonts.css`
+/// and each font it names beside it, the shell's own bytes, to whoever
+/// asks (the release's files are no one's), and nothing else of the
+/// shell's there: the rest is the fragment's own, asked as its viewer
+/// (`cookie`).
+priv fn platform_type(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, name: str, cookie: str, css: fragment.e2e.api.Reply) needs { e2e.All } fails { base.Oops } {
+    let release = fragment.templates.shell("fonts.css") ?? fail base.oops("the release's fonts.css")
+    let fonts = api.page(name, "__fonts/fonts.css", .None)?
+    let named: Vec<str> = seq.filter_map(seq.after(fonts.text.split("url(\""), 1), { rest => base.split_once(rest, "\"") }).map({ pair => let (n, _) = pair; n.clone() })
+    let served: Vec<std.json.Value> = []
+    for font in named {
+        let r = api.page(name, "__fonts/$font", .None)?
+        let same = (fragment.templates.shell(font) is .Some(f) && fragment.templates_assets.bytes(f) == r.bytes)
+        served.push(js.obj([
+            ("font", js.of(font)),
+            ("status", js.of(r.status)),
+            ("type", js.of(r.header("content-type"))),
+            ("release", js.of(same)),
+            ("cors", js.of(r.header("access-control-allow-origin"))),
+        ]))
+    }
+    let woff2 = named.filter({ n => n.ends_with(".woff2") }).len()
+    s.ok(
+        "__fragment.css imports the platform's type from this origin (__fonts/fonts.css, the release's), which names its seven fonts beside it, each served as the release's bytes and type to anyone, any origin too (a sandboxed page's fonts)",
+        css.text.contains("@import url(\"__fonts/fonts.css\");")
+            && !css.text.contains("://")
+            && fonts.status == 200
+            && fonts.bytes == fragment.templates_assets.bytes(release)
+            && fonts.header("content-type") == "text/css; charset=utf-8"
+            && named.len() == 7
+            && woff2 == 3
+            && served.all({ f => js.at(f, "status") == js.of(200i64) && js.at(f, "release") == js.yes(true) && js.at(f, "cors") == js.text("*") && (js.at(f, "type").as_str() is .Some(t) && t.starts_with("font/")) }),
+        js.obj([("fonts.css", js.of(fonts.status)), ("named", js.of(named)), ("served", js.of(served))]),
+    )
+    let other: Vec<(str, u16)> = []
+    for path in ["__fonts/shell.css", "__fonts/platform-pages.css", "__fonts/index.html", "__fonts/CREDITS.md", "__fonts/vendor/jetbrains-mono-OFL.txt", "__fonts/"] {
+        other.push((path.clone(), api.page(name, path, .Some(cookie.clone()))?.status))
+    }
+    let post = api.call(fragment.e2e.api.Call { method: "POST", url: api.site_url(name, "__fonts/fonts.css"), cookie: .Some("$cookie"), ..fragment.e2e.api.Call.default() })?
+    s.ok(
+        "nothing else of the shell's is under __fonts/ (its other files, its pages, credits and licenses: the fragment's own paths, none here), and only GET and HEAD are the platform's",
+        other.all({ pair => let (_, status) = pair; status == 404 }) && post.status == 404,
+        js.obj([("other", js.list(other.map({ p => js.two(p) }))), ("post", js.of(post.status))]),
+    )
+
+}
+
+// a page's navigation keeps the token in the cookie alone (the audit's
+// M2): on to its URL without `view`, where no page's code reads it
+priv fn site_navigate(api: fragment.e2e.api.Api, name: str, path: str, cookie: Option<str>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let extra = [
+        ("accept", "text/html,application/xhtml+xml,*/*;q=0.8"),
+        ("sec-fetch-dest", "document"),
+        ("sec-fetch-mode", "navigate"),
+        ("sec-fetch-site", "none"),
+    ]
+    api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, path), cookie: cookie.clone().map({ move x => "$x" }), extra: extra.to_vec(), ..fragment.e2e.api.Call.default() })?
+}
+
+priv fn site_signed(api: fragment.e2e.api.Api, name: str, keys: fragment.nip98.Keys) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, ""), keys: .Some(keys.clone()), ..fragment.e2e.api.Call.default() })?
+}
+
+// kept for good: what its fragment.json names (`immutable`), never a
+// page there; a name alone, however hashed it looks, is revalidated
+priv fn site_caching(api: fragment.e2e.api.Api, name: str, cookie: str, path: str) -> (u16, str) needs { e2e.All } fails { base.Oops } {
+    let r = api.page(name, path, .Some(cookie.clone()))?
+    (r.status, r.header("cache-control"))
+}
+
+priv fn site_pinned(pair: (u16, str)) -> bool {
+    let (status, cache): (u16, str) = pair; status == 200 && cache == "private, max-age=31536000, immutable"
+}
+
+priv fn site_revalidated(pair: (u16, str)) -> bool {
+    let (status, cache): (u16, str) = pair; status == 200 && cache == "private, no-cache"
+}
+
+priv fn site_conditional(api: fragment.e2e.api.Api, name: str, cookie: str, path: str, tag: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, path), cookie: .Some(cookie.clone()), extra: [("if-none-match", "$tag")], ..fragment.e2e.api.Call.default() })?
+}
+
+priv fn site_tag(api: fragment.e2e.api.Api, name: str, cookie: str, path: str) -> str needs { e2e.All } {
+    ((try api.page(name, path, .Some(cookie.clone()))).map({ move r => r.header("etag") }).ok() ?? "")
+}
+
+pub fn site(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("site", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Deployment, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    public_addresses(mut s, api)?
+    let owner = api.person()?
+    let viewer = api.person()?
+    let stranger = api.person()?
+    let name = s.named(api, owner, "site")?
+    let c = s.create(api, owner, name)?
+    let view = "${(js.at(c, "viewToken").as_str() ?? "")}"
+    let r = api.page(name, "", .None)?
+    s.ok("visibility is checked before anything about the site", r.status == 401, r)
+    let r = api.page(name, "?view=$view", .None)?
+    s.ok("a fragment with nothing deployed says so", r.status == 404 && r.message().contains("deploy first"), r)
+    // The first request read the branches; later views ask code.storage
+    // nothing (before, each asked for both). The poll backstop still reads
+    // them every couple of seconds, far fewer than the views.
+    let repo = "${(js.at(c, "repo").as_str() ?? "")}"
+    let reads = s.requests(repo, "GET branch")?
+    let views = 20u64
+    let answered = 0u64
+    for _ in 0..views {
+        if ((try api.page(name, "?view=$view", .None)) is .Ok(r) && r.status == 404) { answered += 1 }
+    }
+    let label = "while nothing is deployed, page views do not ask code.storage for the branches"
+    match e2e.both(reads, s.requests(repo, "GET branch")?) {
+        .Some((reads, now)) => {
+            let asked = now - reads
+            s.ok(label, answered == views && (asked.to_u64()) < views, "$answered of $views views answered 404; $asked branch reads")
+        }
+        .None => {
+            s.ok("(while nothing is deployed, every page view answers 404)", answered == views, "$answered of $views")
+            s.skip_lever(label, "request counts")
+        }
+    }
+    s.commit(
+        c,
+        [
+            ("site/index.html", .Some(b"<!doctype html><html><head></head><body>front</body></html>")),
+            ("site/docs/index.html", .Some(b"<p>docs</p>")),
+            ("site/app.3f9a1c2e.js", .Some(b"console.log(1)")),
+            // Vite's and esbuild's names for their output, and a look-alike
+            ("site/assets/index-Ikq0sZO3.js", .Some(b"console.log(2)")),
+            ("site/assets/index-S4M26L7U.js", .Some(b"console.log(3)")),
+            ("site/assets/about.html", .Some(b"<p>about</p>")),
+            ("site/my-component.js", .Some(b"console.log(4)")),
+            ("site/style.css", .Some(b"body{color:red}")),
+            ("notes/a.md", .Some(b"alpha")),
+            ("site/logo.svg", .Some(SCRIPTED_SVG.to_vec())),
+            ("site/dot.png", .Some(b"\x89PNG\r\n\x1a\n")),
+            ("notes/x.svg", .Some(SCRIPTED_SVG.to_vec())),
+            ("notes/x.html", .Some(b"<!doctype html><script>document.title = 'ran'</script>")),
+            ("workflows/w.mjs", .Some(b"code")),
+            // its bundler's output folder kept for good (FIN-391), nothing else
+            ("fragment.json", .Some(b"{\"meta\":{\"title\":\"Site <Test>\",\"description\":\"d\"},\"immutable\":[\"assets/**\"]}")),
+        ],
+    )?
+    let live = s.deploy(c)?
+    api.share(name, viewer.pubkey_hex(), "viewer")?
+
+    // link (the default)
+    let r = api.page(name, "", .None)?
+    s.ok("a link fragment refuses a visitor without the link", r.status == 401 && r.message().contains("share link"), r)
+    let r = api.page(name, "?view=$view", .None)?
+    let set = "${fragment.e2e.api.plain_set_cookie(r.header("set-cookie"))}"
+    s.ok("the share link opens it", r.status == 200 && r.text.contains("front"), r)
+    s.ok("and sets a cookie for the fragment's origin", set.starts_with("fragview=$view; Path=/;") && set.contains("HttpOnly"), set)
+    let cookie = "fragview=$view"
+    let r = site_navigate(api, name, "docs/?q=1&view=$view&b=x%20y", .None)?
+    let set = "${fragment.e2e.api.plain_set_cookie(r.header("set-cookie"))}"
+    s.ok(
+        "a navigation with the share link sets its cookie and goes on to its URL without it, uncached",
+        r.status == 302 && r.header("location") == "/docs/?q=1&b=x%20y" && set.starts_with("fragview=$view; Path=/;") && set.contains("HttpOnly") && r.header("cache-control") == "no-store",
+        "$r $set",
+    )
+    let r = site_navigate(api, name, "?view=$view", .None)?
+    s.ok("one whose query was the token alone goes on to its path", r.status == 302 && r.header("location") == "/", r)
+    let r = site_navigate(api, name, "docs/?q=1&b=x%20y", .Some(cookie.clone()))?
+    s.ok("where the cookie opens it", r.status == 200 && r.text.contains("docs"), r)
+    let r = site_navigate(api, name, "?view=0123456789abcdef01234567", .None)?
+    s.ok("a token that opens nothing is not followed on: its page says the link changed", r.status == 401 && r.header("location").is_empty() && r.header("set-cookie").is_empty(), r)
+    let r = site_navigate(api, name, "/evil.example/?view=$view", .None)?
+    s.ok("the way on is a path on this origin, never another host (`//evil.example/`)", r.status == 302 && r.header("location") == "/evil.example/", r)
+    // a link unfurler sends no Fetch Metadata: it reads the page where it
+    // asked, and its Open Graph tags (no redirect it may not follow)
+    let unfurled = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "?view=$view"), extra: [("accept", "text/html")], ..fragment.e2e.api.Call.default() })?
+    s.ok("a share link's preview still unfurls: no Fetch Metadata, no redirect, the page and its tags", unfurled.status == 200 && unfurled.text.contains("og:title"), unfurled)
+    let r = api.page(name, "docs/", .Some(cookie.clone()))?
+    s.ok("the cookie opens other pages", r.status == 200 && r.text.contains("docs"), r)
+    s.ok("a link fragment's pages are private to caches", r.header("cache-control") == "private, no-cache", r.header("cache-control"))
+    let r = api.page(name, "", .Some("fragview=wrong"))?
+    s.ok("a wrong link is refused", r.status == 401, r)
+    let r = site_signed(api, name, viewer)?
+    s.ok("a signed member needs no link", r.status == 200, r)
+    let r = site_signed(api, name, stranger)?
+    s.ok("a signed stranger without the link is 403", r.status == 403, r)
+
+    // its preview card: shot as a link holder sees the page, for its members
+    if s.shoots_cards() {
+        let card = card_showing(s, api, owner, name, live)
+        s.ok("a deploy makes the fragment's preview card: a 1280×800 JPEG of its page, tagged by its bytes", (card is .Some(shown) && is_card(shown)), card_detail(card))
+        let etag = (card.map({ move r => r.header("etag") }) ?? "")
+        let r = api.signed(viewer, "GET", "/api/f/$name/card", .None)?
+        s.ok("a viewer gets the card", is_card(r) && r.header("etag") == etag, card_detail(.Some(r)))
+    } else {
+        s.skip_card("a deploy makes the fragment's preview card, which a viewer gets")
+    }
+    let r = api.signed(stranger, "GET", "/api/f/$name/card", .None)?
+    let anon = api.unsigned("GET", "/api/f/$name/card", .None)?
+    s.ok("a stranger does not (403), nor anyone unsigned (401)", r.status == 403 && anon.status == 401 && r.bytes.len() < 1000, "$r | $anon")
+
+    // the page itself
+    let r = api.page(name, "", .Some(cookie.clone()))?
+    s.ok("meta becomes Open Graph tags", r.text.contains(r#"og:title" content="Site &lt;Test&gt;""#) && r.text.contains("__preview.svg"), r)
+    let r = api.page(name, "__preview.svg", .Some(cookie.clone()))?
+    s.ok("the preview image is served", r.status == 200 && r.header("content-type") == "image/svg+xml", r)
+    let (vite, esbuild, page_there) = (site_caching(api, name, cookie, "assets/index-Ikq0sZO3.js")?, site_caching(api, name, cookie, "assets/index-S4M26L7U.js")?, site_caching(api, name, cookie, "assets/about.html")?)
+    let (hex, plain) = (site_caching(api, name, cookie, "app.3f9a1c2e.js")?, site_caching(api, name, cookie, "my-component.js")?)
+    s.ok(
+        "the files its fragment.json names immutable (assets/**) are kept for good, privately here; a page there, and a hashed-looking name elsewhere, are revalidated",
+        site_pinned(vite) && site_pinned(esbuild) && site_revalidated(page_there) && site_revalidated(hex) && site_revalidated(plain),
+        js.obj([
+            ("vite", js.two(vite)),
+            ("esbuild", js.two(esbuild)),
+            ("page", js.two(page_there)),
+            ("hex", js.two(hex)),
+            ("plain", js.two(plain)),
+        ]),
+    )
+    let r = api.page(name, "nope.html", .Some(cookie.clone()))?
+    s.ok("a missing page is 404", r.status == 404, r)
+    let r = api.call(fragment.e2e.api.Call { method: "HEAD", url: api.site_url(name, ""), cookie: .Some(cookie.clone()), ..fragment.e2e.api.Call.default() })?
+    s.ok("HEAD answers without a body", r.status == 200 && r.text.is_empty(), r)
+    let r = api.call(fragment.e2e.api.Call { method: "DELETE", url: api.site_url(name, ""), cookie: .Some(cookie.clone()), ..fragment.e2e.api.Call.default() })?
+    s.ok("other methods are for the app's routes (none here: 404)", r.status == 404 && r.message().contains("no page or app route for DELETE /"), r)
+    origin_headers(mut s, api, name, cookie, view)?
+
+    // revalidation: each file names its bytes in an ETag, and a conditional
+    // GET naming it is answered before code.storage is asked for anything
+    let repo = "${(js.at(c, "repo").as_str() ?? "")}"
+    let (css, hashed, page) = (site_tag(api, name, cookie, "style.css"), site_tag(api, name, cookie, "app.3f9a1c2e.js"), site_tag(api, name, cookie, ""))
+    s.ok("site files carry strong ETags, a page with Open Graph tags a weak one", css.starts_with("\"") && hashed.starts_with("\"") && page.starts_with("W/\""), "$css $hashed $page")
+    let reads = s.requests(repo, "GET file")?
+    let r = site_conditional(api, name, cookie, "style.css", css)?
+    s.ok("a conditional GET naming a file's ETag is 304, without a body", r.status == 304 && r.text.is_empty() && r.header("etag") == css, r)
+    let r = site_conditional(api, name, cookie, "", "\"other\", $page")?
+    s.ok("a page revalidates too, by any tag in the list", r.status == 304 && r.header("cache-control") == "private, no-cache", r)
+    match e2e.both(reads, s.requests(repo, "GET file")?) {
+        .Some((reads, now)) => s.ok("revalidating asks code.storage for nothing", now == reads, now - reads),
+        .None => s.skip_lever("revalidating asks code.storage for nothing", "request counts"),
+    }
+    // its name is its face's, set with no commit: a rename is a new page
+    // tag, so a page revalidated says the new name in its Open Graph title
+    let titled = api.page(name, "", .Some(cookie.clone()))?
+    let renamed = api.signed(owner, "PUT", "/api/f/$name/face", .Some(js.obj([("title", js.text("Site renamed"))])))?
+    let r = site_conditional(api, name, cookie, "", page)?
+    s.ok(
+        "its page's Open Graph title is its face's (the first install's manifest title, unnamed till then), and a rename, deploying nothing, answers a revalidation with the new name under a new tag",
+        titled.text.contains(r#"og:title" content="Site &lt;Test&gt;""#) && renamed.status == 200 && r.status == 200 && r.header("etag") != page && r.text.contains(r#"og:title" content="Site renamed""#) && s.head(repo, "live")? == .Some(live),
+        "$renamed / ${r.status} ${r.header("etag")}",
+    )
+    for (path, file, mime) in [
+        ("__fragment.js", fragment.templates.CLIENT_JS, "text/javascript; charset=utf-8"),
+        ("__fragment.css", fragment.templates.CLIENT_CSS, "text/css; charset=utf-8"),
+        ("__files.js", fragment.templates.FILES_JS, "text/javascript; charset=utf-8"),
+        ("__files.css", fragment.templates.FILES_CSS, "text/css; charset=utf-8"),
+        ("__markdown.js", fragment.templates.MARKDOWN_JS, "text/javascript; charset=utf-8"),
+        ("__sw.js", fragment.templates.SW_JS, "text/javascript; charset=utf-8"),
+    ] {
+        let first = api.page(name, path, .Some(cookie.clone()))?
+        let etag = "\"${file.sha256[..16]}\""
+        s.ok(
+            "$path serves the release's bytes and indexed SHA",
+            first.status == 200 && first.bytes == fragment.templates_assets.bytes(file) && first.header("etag") == etag && first.header("content-type") == mime && first.header("cache-control") == "no-cache",
+            first,
+        )
+        let r = site_conditional(api, name, cookie, path, etag)?
+        let head = api.call(fragment.e2e.api.Call { method: "HEAD", url: api.site_url(name, path), cookie: .Some(cookie.clone()), ..fragment.e2e.api.Call.default() })?
+        s.ok(
+            "$path revalidates and HEAD names its size without a body",
+            r.status == 304 && r.bytes.is_empty() && r.header("etag") == etag && r.header("cache-control") == "no-cache"
+                && head.status == 200 && head.bytes.is_empty() && head.header("content-length") == "${file.size}"
+                && head.header("etag") == etag && head.header("content-type") == mime && head.header("cache-control") == "no-cache",
+            "$r / HEAD $head",
+        )
+    }
+    let r = api.page(name, "__fragment.css", .Some(cookie.clone()))?
+    s.ok("__fragment.css is a stylesheet: the theme's variables", r.status == 200 && r.header("content-type") == "text/css; charset=utf-8" && r.text.contains("--accent:"), r.header("content-type"))
+    platform_type(mut s, api, name, cookie, r)?
+    s.commit(c, [("site/style.css", .Some(b"body{color:blue}"))])?
+    s.deploy(c)?
+    let r = site_conditional(api, name, cookie, "style.css", css)?
+    s.ok("a deploy that changes a file changes its ETag: the old one gets the new bytes", r.status == 200 && r.text == "body{color:blue}" && r.header("etag") != css, r)
+    let r = site_conditional(api, name, cookie, "", page)?
+    s.ok("a deploy changes a page's ETag (its tags follow live's fragment.json)", r.status == 200 && r.text.contains("front") && r.header("etag") != page, r)
+    let r = site_conditional(api, name, cookie, "app.3f9a1c2e.js", hashed)?
+    s.ok("a file the deploy did not touch keeps its ETag", r.status == 304, r)
+
+    // A signed member's read waits on the Registry (without the link, the
+    // anonymous standing may not read), and other requests run meanwhile.
+    // A deploy that lands during that wait must not leave the answer
+    // naming the new commit while it streams the old one's bytes.
+    let blue = site_tag(api, name, cookie, "style.css")
+    s.commit(c, [("site/style.css", .Some(b"body{color:green}"))])?
+    let r = api.unsigned("POST", "/api/test/registry", .Some(js.obj([("hold", js.of(3000i64))])))?
+    s.ok("the registry holds its next answer (a test hook)", r.status == 200 && js.at(r.body, "hold") == js.of(3000i64), r)
+    let asked = clock.now()
+    let (raced, sent, deployed) = scope {
+        let read = fork {
+            let r = try api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "style.css"), keys: .Some(viewer.clone()), ..fragment.e2e.api.Call.default() })
+            (r, clock.now())
+        }
+        e2e.sleep(os.ms(300))
+        // the deploy is made now; when its refresh answers is the
+        // cell's business, not the race's
+        let sent = clock.now()
+        let deployed = try s.deploy(c)
+        (std.tasks.Task.join_ok(move read), sent, deployed)
+    }
+    deployed?
+    let ((r, answered), green) = (raced, site_tag(api, name, cookie, "style.css"))
+    let r = r?
+    s.ok(
+        "the deploy was sent while the member's read waited on the registry",
+        r.status == 200 && answered - asked >= os.ms(2_500) && sent < answered,
+        "${r.status}: answered after ${e2e.debug(answered - asked)}, the deploy sent at ${e2e.debug(sent - asked)}",
+    )
+    s.ok(
+        "and its answer names the bytes it carries: the new commit's tag with the new bytes",
+        r.header("etag") == green && r.text == "body{color:green}",
+        "etag ${r.header("etag")} (new $green, old $blue): ${e2e.debug(r.text)}",
+    )
+
+    // the machine-read plane
+    let r = api.page(name, "__file?path=notes/a.md", .Some(cookie.clone()))?
+    s.ok("__file returns content", r.status == 200 && r.text == "alpha", r)
+    let r = api.page(name, "__file?path=workflows/w.mjs", .Some(cookie.clone()))?
+    s.ok("__file refuses machinery", r.status == 400, r)
+    s.commit(c, [("data/new.json", .Some(b"{}"))])?
+    let r = api.page(name, "__file?path=data/new.json", .Some(cookie.clone()))?
+    s.ok("__file reads a file only main has yet", r.status == 200 && r.text == "{}", r)
+    let r = api.page(name, "__files", .Some(cookie.clone()))?
+    s.ok(
+        "__files is the files viewer, the platform's page",
+        r.status == 200 && r.header("content-type").starts_with("text/html") && r.text.contains("./__files.js") && r.text.contains("./__files.css"),
+        r,
+    )
+    let r = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "__files"), cookie: .Some(cookie.clone()), extra: [("accept", "application/json")], ..fragment.e2e.api.Call.default() })?
+    let listed: Vec<str> = (js.array(js.at(r.body, "files")).map({ move a => seq.filter_map(a, { f => js.at(f, "path").as_str() }) }) ?? std.Default.default())
+    s.ok(
+        "asked for JSON, it lists the content files of live and main, with their sizes, and not the machinery",
+        r.status == 200
+            && listed.contains("notes/a.md")
+            && listed.contains("data/new.json")
+            && !listed.any({ p => p.starts_with("workflows/") || p == "fragment.json" })
+            && (js.array(js.at(r.body, "files")) is .Some(a) && a.any({ f => js.at(f, "path") == js.text("notes/a.md") && js.at(f, "size") == js.of(5i64) })),
+        r,
+    )
+    versioned_files(mut s, api, c, name, cookie, view)?
+    for asset in ["__files.js", "__files.css"] {
+        let r = api.page(name, asset, .Some(cookie.clone()))?
+        s.ok("$asset is served, tagged with its build-time hash", r.status == 200 && r.header("etag").len() == 18 && !r.text.is_empty(), r)
+    }
+    let r = api.page(name, "__files", .None)?
+    s.ok("__files is gated like the site", r.status == 401, r)
+
+    // rotating the link
+    let r = api.signed(owner, "POST", "/api/f/$name/rotate", .Some(js.obj([("scopes", js.list([js.text("view")]))])))?
+    let fresh = "${(js.at(r.body, "viewToken").as_str() ?? "")}"
+    s.ok("the owner rotates the share link", r.status == 200 && fresh != view && js.at(r.body, "rotated") == js.list([js.text("view")]), r)
+    let r = api.page(name, "", .Some(cookie))?
+    s.ok("the old link stops working", r.status == 401, r)
+    let r = api.page(name, "?view=$fresh", .None)?
+    s.ok("the new one works", r.status == 200, r)
+    let r = api.signed(viewer, "POST", "/api/f/$name/rotate", .Some(js.obj([])))?
+    s.ok("only the owner rotates", r.status == 403, r)
+
+    // members and public
+    let r = api.signed(viewer, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("public"))])))?
+    s.ok("only the owner changes visibility", r.status == 403, r)
+    api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    let r = api.page(name, "?view=$fresh", .None)?
+    s.ok("a members fragment ignores the link", r.status == 401 && r.message().contains("members only"), r)
+    let r = site_signed(api, name, viewer)?
+    s.ok("a members fragment serves its members", r.status == 200, r)
+    api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("public"))])))?
+    let r = api.page(name, "", .None)?
+    s.ok("a public fragment serves anyone", r.status == 200 && r.header("cache-control") == "public, max-age=60", r)
+    let r = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "__files"), extra: [("accept", "application/json")], ..fragment.e2e.api.Call.default() })?
+    s.ok("a public fragment's file list is public", r.status == 200 && js.at(r.body, "files").is_array(), r)
+
+    // /f/<name>/ on a fleet with hostnames
+    let r = api.call(fragment.e2e.api.Call { method: "GET", url: "${api.base}/f/$name/docs/?x=1", ..fragment.e2e.api.Call.default() })?
+    s.ok(
+        "a path URL redirects to the fragment's own origin",
+        r.status == 308 && r.header("location") == api.site_url(name, "docs/?x=1"),
+        r.header("location"),
+    )
+    let r = api.call(fragment.e2e.api.Call { method: "GET", url: "${api.base}/f/$name", ..fragment.e2e.api.Call.default() })?
+    s.ok("the bare path redirects to its root", r.status == 308 && r.header("location") == api.site_url(name, ""), r)
+    let r = api.call(fragment.e2e.api.Call {
+        method: "POST",
+        url: "${api.base}/f/$name/__op/x",
+        body: .Some(b"{}".clone()),
+        content_type: .Some("application/json"),
+        ..fragment.e2e.api.Call.default()
+    })?
+    s.ok("a path URL never takes writes when fragments have hosts", r.status == 404, r)
+    let r = api.call(fragment.e2e.api.Call { method: "POST", url: "${api.base}/f/$name", body: .Some(b"{}".clone()), content_type: .Some("application/json"), ..fragment.e2e.api.Call.default() })?
+    s.ok("nor does the bare path: a write is no redirect (a 308 would send it on)", r.status == 404 && r.header("location").is_empty(), r)
+    preview_cards(mut s, api, owner)?
+}
+
+priv fn versioned_files_listed(api: fragment.e2e.api.Api, name: str, cookie: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "__files"), cookie: .Some("$cookie"), extra: [("accept", "application/json")], ..fragment.e2e.api.Call.default() })?
+}
+
+priv fn versioned_files_version(r: fragment.e2e.api.Reply, path: str) -> str {
+    "${(js.array(js.at(r.body, "files")).and_then({ move a => a.find({ f => js.at(f, "path") == js.of(path) }) }).and_then({ move f => js.at(f, "commit").as_str() }) ?? "")}"
+}
+
+priv fn versioned_files_at(v: str) -> str {
+    "__file?path=data%2Fnew.json&v=$v"
+}
+
+priv fn versioned_files_fetched_twice(page: fragment.e2e.browser.Page, mut b: fragment.e2e.browser.Browser, url: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    b.eval(page, "(async () => { const u = new URL(${e2e.debug(url)}, location).href; for (const _ of [1, 2]) await (await fetch(u)).text(); return performance.getEntriesByName(u).map((e) => e.transferSize); })()")?
+}
+
+priv fn versioned_files_sizes(v: std.json.Value) -> Vec<u64> {
+    (js.array(v).map({ move a => seq.filter_map(a, { v => v.as_u64() }) }) ?? std.Default.default())
+}
+
+/// A pretty address really serves the same app at its own origin. The
+/// registry arbitrates claims, and an ended app never hands that origin
+/// to a replacement with the same generated name.
+/// FIN-340: a file's version. `__files` names each file's (`commit`, the
+/// commit that last changed it), and `__file?path=&v=<commit>` answers it
+/// kept for good, tagged by the commit (304 to a browser that has it).
+/// Invalid: a `v` that names no commit is refused. Replay: rewritten, the
+/// old URL goes on to the new version's (302, never other bytes at one
+/// URL); written again with the same bytes, the version is the same; gone,
+/// none. In Chrome, a page fetching a version twice fetches it once, as it
+/// does not the file's unversioned URL.
+priv fn versioned_files(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, c: std.json.Value, name: str, cookie: str, view: str) needs { e2e.All } fails { base.Oops } {
+    let first = versioned_files_version(versioned_files_listed(api, name, cookie)?, "data/new.json")
+    let r = api.page(name, versioned_files_at(first), .Some(cookie.clone()))?
+    s.ok(
+        "__files names each file's version, and __file at that version answers it, kept for good, tagged by its commit",
+        fragment.core.site.valid_version(first) && r.status == 200 && r.text == "{}" && r.header("cache-control") == "private, max-age=31536000, immutable" && r.header("etag") == "\"$first\"",
+        r,
+    )
+    let again = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, versioned_files_at(first)), cookie: .Some("$cookie"), extra: [("if-none-match", "\"$first\"")], ..fragment.e2e.api.Call.default() })?
+    s.ok("a browser that has it is told so (304)", again.status == 304 && again.header("cache-control") == "private, max-age=31536000, immutable", again)
+    let bad: Vec<(str, u16)> = []
+    for v in ["${first[..39]}", std.text.upper(first), "../notes/a.md", ""] {
+        bad.push((v.clone(), api.page(name, "__file?path=data%2Fnew.json&v=$v", .Some(cookie.clone()))?.status))
+    }
+    s.ok("a version that names no commit is refused", bad.all({ pair => let (_, status) = pair; status == 400 }), js.list(bad.map({ p => js.two(p) })))
+
+    // rewritten: the old URL goes on to the new version
+    s.commit(c, [("data/new.json", .Some(b"{\"n\":2}"))])?
+    let second = versioned_files_version(versioned_files_listed(api, name, cookie)?, "data/new.json")
+    let moved = api.page(name, versioned_files_at(first), .Some(cookie.clone()))?
+    let now = api.page(name, versioned_files_at(second), .Some(cookie.clone()))?
+    s.ok(
+        "rewritten, its old version's URL goes on to the new one's, uncached, and that answers the new bytes, kept for good",
+        second != first && moved.status == 302 && moved.header("location") == versioned_files_at(second) && moved.header("cache-control") == "no-store" && now.status == 200 && now.text == "{\"n\":2}" && now.header("cache-control") == "private, max-age=31536000, immutable",
+        js.obj([("first", js.of(first)), ("second", js.of(second)), ("moved", js.of("$moved")), ("now", js.of("$now"))]),
+    )
+    // through the platform's own write, which commits nothing for bytes main holds
+    let wrote = s.as_owner(c, "files", js.obj([("files", js.list([js.obj([("path", js.text("data/new.json")), ("text", js.text("{\"n\":2}"))])]))]))?
+    let same = versioned_files_version(versioned_files_listed(api, name, cookie)?, "data/new.json")
+    s.ok("written again with the same bytes, its version is the same", same == second, js.obj([("before", js.of(second)), ("after", js.of(same)), ("wrote", js.of(wrote))]))
+
+    // in Chrome: a version is fetched once, the unversioned URL each time
+    match s.browser()? {
+        .Some(b) => {
+            defer b.end()
+            b.set_cookie(api.site_url(name, ""), "fragview", view)?
+            let page = b.open(api.site_url(name, ""))?
+            let opened = b.until(page, "document.body?.textContent === 'front'", os.secs(15))
+            if !(opened) { fail base.oops("the site's page did not open: ${e2e.said(b.eval(page, "location.href")?)}") }
+            let pinned = versioned_files_fetched_twice(page, mut b, versioned_files_at(second))?
+            let latest = versioned_files_fetched_twice(page, mut b, "__file?path=data%2Fnew.json")?
+            let (pinned, latest) = (versioned_files_sizes(pinned), versioned_files_sizes(latest))
+            s.ok(
+                "a page fetching a file's version twice fetches it once (the second from its cache), and its unversioned URL each time",
+                pinned.len() == 2 && pinned[0] > 0 && pinned[1] == 0 && latest.len() == 2 && latest.all({ n => n > 0 }),
+                js.obj([("versioned", js.of(pinned)), ("unversioned", js.of(latest))]),
+            )
+            b.close(page)?
+        }
+        .None => s.skip("a page fetching a file's version twice fetches it once", "no Chrome here"),
+    }
+
+    // gone: no version answers
+    s.commit(c, [("data/new.json", .None)])?
+    let r = api.page(name, versioned_files_at(second), .Some(cookie.clone()))?
+    s.ok("gone, its version is not found", r.status == 404, r)
+
+}
+
+priv fn public_addresses(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let viewer = api.person()?
+    let name = s.named(api, owner, "pretty-address")?
+    let other = s.named(api, owner, "other-address")?
+    for name in [name.clone(), other.clone()] {
+        let made = api.signed(owner, "POST", "/api/fragments", .Some(js.obj([("name", js.of(name)), ("template", js.text("todo")), ("visibility", js.text("public"))])))?
+        s.ok("a public-address test app is deployed from the real template", made.status == 200, made)
+    }
+    api.share(name, viewer.pubkey_hex(), "viewer")?
+    let route = "/api/f/$name/address"
+    let label = e2e.must(seq.first(name.split("--")), "a named fragment has a label")?
+    let body = js.obj([("label", js.of(label))])
+    let refused = api.signed(viewer, "PUT", route, .Some(body.clone()))?
+    s.ok("a viewer cannot claim the app's address", refused.status == 403, refused)
+    for bad in ["UPPER", "a.b", "a--b", "-a", "a-", ""] {
+        let refused = api.signed(owner, "PUT", route, .Some(js.obj([("label", js.of(bad))])))?
+        s.ok("an invalid public hostname is refused", refused.status == 400, refused)
+    }
+    // www under the suffix redirects to the platform: no app holds it
+    let www = api.signed(owner, "PUT", route, .Some(js.obj([("label", js.text("www"))])))?
+    s.ok("www is the platform's: claiming it is refused (409), nothing claimed", www.status == 409 && www.message().contains("reserved for the platform"), www)
+    let none = api.signed(owner, "GET", route, .None)?
+    s.ok("after the refused www, the app has no address", none.status == 200 && js.at(none.body, "address").is_null(), none)
+    let agent = e2e.key()
+    let registered = api.signed(owner, "POST", "/api/identities", .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(agent, "POST", "/api/identities", owner)))])))?
+    s.ok("the address owner's agent is registered", registered.status == 200, registered)
+    let owner_id = api.identity(owner)?
+    let by_itself = api.signed(agent, "PUT", route, .Some(body.clone()))?
+    s.ok("an agent claims only acting for its owner", by_itself.status == 403, by_itself)
+    let agent_id = e2e.must(js.at(registered.body, "id").as_str(), "the registered agent has an identity")?
+    let hold = "/api/identities/$agent_id/held"
+    api.signed(owner, "PUT", hold, .Some(js.obj([("held", js.text("viewer"))])))?
+    let held = api.signed(agent, "PUT", "$route?for=$owner_id", .Some(body.clone()))?
+    s.ok("a held agent cannot claim an address above its owner's hold", held.status == 403, held)
+    api.signed(owner, "PUT", hold, .Some(js.obj([("held", .Null)])))?
+    let claimed = api.signed(agent, "PUT", "$route?for=$owner_id", .Some(body.clone()))?
+    let replay = api.signed(owner, "PUT", route, .Some(body.clone()))?
+    let collision = api.signed(owner, "PUT", "/api/f/$other/address", .Some(body.clone()))?
+    s.ok("the first address claim wins, retrying it is idempotent, and a competing app is refused", claimed.status == 200 && replay.body == claimed.body && collision.status == 409, js.obj([("claim", js.of(claimed.body)), ("replay", js.of(replay.body)), ("collision", js.of(collision.body))]))
+    let address = "${(js.at(js.at(claimed.body, "address"), "url").as_str() ?? "")}"
+    let page = api.call(fragment.e2e.api.Call { method: "GET", url: address.clone(), ..fragment.e2e.api.Call.default() })?
+    s.ok("the pretty origin serves the real app directly, with no redirect", page.status == 200 && page.header("location").is_empty() && page.text.contains("__fragment.js") && guarded(page), origin_detail(page))
+    let old = api.page(name, "", .None)?
+    // Origin-specific metadata (canonical and preview URLs) must differ;
+    // the app's body is still the same deployed file.
+    let old_body = base.split_once(old.text, "<body").map({ move pair => let (_, body) = pair; body })
+    let pretty_body = base.split_once(page.text, "<body").map({ move pair => let (_, body) = pair; body })
+    s.ok("the generated address still opens the same app", old.status == 200 && old_body.is_some() && old_body == pretty_body, origin_detail(old))
+    let gone = api.signed(owner, "DELETE", "/api/f/$name", .None)?
+    let ended = api.call(fragment.e2e.api.Call { method: "GET", url: address.clone(), ..fragment.e2e.api.Call.default() })?
+    s.ok("deleting an app ends its pretty address", gone.status == 200 && ended.status == 404, js.obj([("delete", js.of(gone.body)), ("address_status", js.of(ended.status))]))
+    let stolen = api.signed(owner, "PUT", "/api/f/$other/address", .Some(body))?
+    s.ok("an ended app's public origin cannot be claimed by another app", stolen.status == 409, stolen)
+
+}
+
+priv fn preview_cards_lever(api: fragment.e2e.api.Api, name: str, times: u64) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("fail-cards")), ("times", js.of(times))])))?
+}
+
+/// Preview cards beyond the first: who gets none, and a shot that fails.
+priv fn preview_cards(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let page: [u8] = b"<!doctype html><title>card</title><h1 style=\"font:64px system-ui\">a card</h1>"
+
+    // a members-only fragment's page is a refusal to a visitor: it has no card
+    let members = s.named(api, owner, "site-members")?
+    let name = members.clone()
+    let c = s.create(api, owner, name)?
+    api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    s.commit(c, [("site/index.html", .Some(page.to_vec()))])?
+    s.deploy(c)?
+    let skipped = s.eventually(CARD_WAIT, { => event_kinds(api, owner, name).any({ k => k == "card.skipped" }) })
+    let r = api.signed(owner, "GET", "/api/f/$name/card", .None)?
+    s.ok(
+        "a members-only fragment gets no card (a visitor without an account sees only its refusal): 404, saying none was made",
+        skipped && r.status == 404 && r.message().contains("no card yet") && js.at(js.at(cards(api, name), "cards"), "wanted").is_null(),
+        js.obj([
+            ("card", js.of(r.status)),
+            ("cards", js.of(cards(api, name))),
+            ("events", js.of(event_kinds(api, owner, name))),
+        ]),
+    )
+
+    if !s.shoots_cards() {
+        s.skip_card("a shot's own checks: members only while it loads, tried again, given up, an editor's asks and uploads, content after a shot, and a page's errors heard")
+        return
+    }
+
+    // gone members only while its shot loads (FIN-359): the shot lands on
+    // the platform's sign-in, which is no card of it; its next look skips it
+    let name = s.named(api, owner, "site-private-shot")?
+    let c = s.create(api, owner, name)?
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("members-while-shot")), ("times", js.of(1i64))])))?
+    s.commit(c, [("site/index.html", .Some(page.to_vec()))])?
+    s.deploy(c)?
+    let skipped = s.eventually(CARD_WAIT, { => event_kinds(api, owner, name).any({ k => k == "card.skipped" }) })
+    let r = api.signed(owner, "GET", "/api/f/$name/card", .None)?
+    if r.status == 200 {
+        // what it kept instead, for the record
+        let _ = (try files.write(paths.join(s.dir("cards")?, "members-while-shot.jpg"), r.bytes))
+    }
+    let made = event_kinds(api, owner, name).any({ k => k == "card.made" })
+    let visibility = js.at(api.signed(owner, "GET", "/api/f/$name/status", .None)?.body, "visibility").clone()
+    s.ok(
+        "a fragment gone members only while its shot loads keeps no card of the sign-in its shot landed on: none made, 404, and its next look skips it",
+        skipped && !made && r.status == 404 && js.of(visibility) == js.text("members"),
+        js.obj([
+            ("card", js.of(r.status)),
+            ("made", js.of(made)),
+            ("visibility", js.of(visibility)),
+            ("cards", js.of(cards(api, name))),
+            ("events", js.of(event_kinds(api, owner, name))),
+        ]),
+    )
+
+    // a shot that fails is tried again, with a wait between, and the card comes
+    let name = s.named(api, owner, "site-retry")?
+    let c = s.create(api, owner, name)?
+    preview_cards_lever(api, name, 2)?
+    s.commit(c, [("site/index.html", .Some(page.to_vec()))])?
+    let live = s.deploy(c)?
+    let card = card_showing(s, api, owner, name, live)
+    let kept = cards(api, name)
+    s.ok(
+        "a shot that fails is tried again: two failed tries, then the card, from the third",
+        (card is .Some(shown) && is_card(shown)) && js.at(js.at(js.at(kept, "cards"), "card"), "attempt") == js.of(3i64) && js.at(kept, "failCardsLeft") == js.of(0i64) && !event_kinds(api, owner, name).any({ k => k == "card.failed" }),
+        js.obj([("card", js.of(card_detail(card))), ("cards", js.of(kept))]),
+    )
+
+    // and one that keeps failing ends quietly: one event, no card, nothing else changed
+    let name = s.named(api, owner, "site-giveup")?
+    let c = s.create(api, owner, name)?
+    let view = "${(js.at(c, "viewToken").as_str() ?? "")}"
+    preview_cards_lever(api, name, 9)?
+    s.commit(c, [("site/index.html", .Some(page.to_vec()))])?
+    s.deploy(c)?
+    let ended = s.eventually(os.secs(120), { => event_kinds(api, owner, name).any({ k => k == "card.failed" }) })
+    let kept = cards(api, name)
+    let r = api.signed(owner, "GET", "/api/f/$name/card", .None)?
+    let failed = event_kinds(api, owner, name).filter({ k => k == "card.failed" }).len()
+    s.ok(
+        "a shot that keeps failing gives up after five tries: one card.failed event, no card, and no more tries",
+        ended && failed == 1 && r.status == 404 && js.at(js.at(kept, "cards"), "wanted").is_null() && js.at(kept, "failCardsLeft") == js.of(4i64),
+        js.obj([("card", js.of(r.status)), ("cards", js.of(kept)), ("failed", js.of(failed))]),
+    )
+    let site = api.page(name, "?view=$view", .None)?
+    s.ok("and the fragment serves its page all the same", site.status == 200 && site.text.contains("a card"), site)
+    card_asks(mut s, api, owner, members)?
+    content_after_shot(mut s, api, owner, page)?
+    page_errors(mut s, api, owner, page)?
+}
+
+/// Goal: an app whose files change after its live's shot (main moves, live
+/// stays: a brain's pages arriving after its empty first shot) is shot
+/// once more, of the same live, and a busy app's next change shoots
+/// nothing until its next deploy (FIN-368). Replay: the same change twice.
+priv fn content_after_shot(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, page: [u8]) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "site-content")?
+    let c = s.create(api, owner, name)?
+    s.commit(c, [("site/index.html", .Some(page.to_vec()))])?
+    let live = s.deploy(c)?
+    let first = card_showing(s, api, owner, name, live)
+    let first_at = js.at(js.at(js.at(cards(api, name), "cards"), "card"), "at_ms").clone()
+    s.commit(c, [("notes/first.md", .Some(b"# its first note"))])?
+    let wanted = js.at(js.at(cards(api, name), "cards"), "content_shot") == js.of(live)
+    let kept = std.json.Value.Null
+    let again = s.eventually(CARD_WAIT, { =>
+        kept = cards(api, name)
+        js.at(js.at(js.at(kept, "cards"), "card"), "at_ms") != js.of(first_at) && js.at(js.at(js.at(kept, "cards"), "card"), "live") == js.of(live) && js.at(js.at(kept, "cards"), "wanted").is_null()
+    })
+    s.ok(
+        "its files changed after its live's shot: its first change wants the same live shot once more, and that shot is its card",
+        (first is .Some(shown) && is_card(shown)) && wanted && again,
+        js.obj([("first", js.of(card_detail(first))), ("cards", js.of(kept))]),
+    )
+    // a busy app: its next changes shoot nothing until its next deploy
+    let shot_at = js.at(js.at(js.at(kept, "cards"), "card"), "at_ms").clone()
+    s.commit(c, [("notes/second.md", .Some(b"# its second note"))])?
+    s.commit(c, [("notes/third.md", .Some(b"# its third note"))])?
+    let after = cards(api, name)
+    s.ok(
+        "its later changes shoot nothing until its next deploy",
+        js.at(js.at(after, "cards"), "wanted").is_null() && js.at(js.at(js.at(after, "cards"), "card"), "at_ms") == js.of(shot_at) && js.at(js.at(after, "cards"), "content_shot") == js.of(live),
+        after,
+    )
+
+}
+
+/// A JPEG header of `w` × `h` (SOI, SOF0, EOI): what `card::check_image`
+/// reads, and no picture.
+priv fn jpeg_header(w: u16, h: u16) -> Vec<u8> {
+    let b = [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08]
+    b.append_cloned(nums.be32((h).to_u32())[2..].to_vec())
+    b.append_cloned(nums.be32((w).to_u32())[2..].to_vec())
+    b.append_cloned([0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xD9])
+    b
+}
+
+priv fn card_asks_ask(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "POST", "/api/f/$name/card", .None)?
+}
+
+priv fn card_asks_put(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, body: Vec<u8>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "PUT", url: "${api.base}/api/f/$name/card", body: .Some(body.clone()), content_type: .Some("image/jpeg"), keys: .Some(keys.clone()), ..fragment.e2e.api.Call.default() })?
+}
+
+priv fn card_asks_get(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "GET", "/api/f/$name/card", .None)?
+}
+
+/// An editor's asks of a card (docs/api.md, Cards): an image of their own,
+/// which a deploy's shot leaves, and a shot asked for again, which
+/// replaces it; each refused where it must be, saying why. `members` is
+/// a members-only fragment's name, deployed.
+priv fn card_asks(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, members: str) needs { e2e.All } fails { base.Oops } {
+    let page: [u8] = b"<!doctype html><title>asks</title><h1 style=\"font:64px system-ui\">asked</h1>"
+    let (viewer, editor) = (api.person()?, api.person()?)
+    let name = s.named(api, owner, "site-asks")?
+    let c = s.create(api, owner, name)?
+    api.share(name, viewer.pubkey_hex(), "viewer")?
+    api.share(name, editor.pubkey_hex(), "editor")?
+    let r = card_asks_ask(api, editor, name)?
+    s.ok("a shot asked for again with nothing deployed is refused, 400, saying so", r.status == 400 && r.message().contains("nothing is deployed"), r)
+    s.commit(c, [("site/index.html", .Some(page.to_vec()))])?
+    let first = s.deploy(c)?
+    let shot = card_showing(s, api, owner, name, first)
+    s.ok("(the fragment asked of has its deploy's card)", (shot is .Some(shown) && is_card(shown)), card_detail(shot))
+    let shot = (shot.map({ move r => r.bytes }) ?? std.Default.default())
+
+    // an upload: a real card's JPEG made other bytes by a comment segment after its start
+    let mine: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xFE, 0x00, 0x0C]
+    mine.append_cloned(b"e2e upload")
+    mine.append_cloned(e2e.reach(shot, 2, .None) ?? [])
+    let sha = std.enc.hex_str(std.crypto.sha256(mine))
+    let before = cards(api, name)
+    let r = card_asks_put(api, viewer, name, mine.clone())?
+    s.ok("a viewer may not upload a card (403)", r.status == 403, r)
+    let r = card_asks_put(api, owner, name, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".clone())?
+    s.ok("an upload that is no JPEG is refused, 400, saying so", r.status == 400 && r.message().contains("no JPEG"), r)
+    let r = card_asks_put(api, owner, name, jpeg_header(640, 400))?
+    s.ok("one of another size is refused, 400, naming both", r.status == 400 && r.message().contains("640×400") && r.message().contains("1280×800"), r)
+    let big = mine.clone()
+    while big.len() < fragment.core.card.limits.BYTES_MAX + 1 {
+        big.push(0)
+    }
+    let r = card_asks_put(api, owner, name, big)?
+    s.ok("one over 512 KiB is refused, 413", r.status == 413 && r.message().contains("over the 524288"), r)
+    let r = card_asks_put(api, owner, name, [])?
+    s.ok("an empty one is refused, 400", r.status == 400 && r.message().contains("empty"), r)
+    // cut short: a frame header that ends early (Alex's 11 bytes), a
+    // header and its end with no image, a real card's first half
+    let sof: Vec<u8> = [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x03, 0x20, 0x05, 0x00]
+    let half = e2e.reach(mine, 0, .Some(mine.len() / 2)) ?? []
+    let short: Vec<fragment.e2e.api.Reply> = []
+    for body in [sof, jpeg_header(1280, 800), half] {
+        short.push(card_asks_put(api, editor, name, body)?)
+    }
+    s.ok(
+        "a JPEG of 1280×800 cut short (a frame header that ends early, a header with no image, a card's first half) is refused, 400, saying so",
+        short.all({ r => r.status == 400 && r.message().contains("no whole JPEG") }),
+        std.text.join(short.map({ r => "$r" }), " | "),
+    )
+    let after = cards(api, name)
+    let shown = card_asks_get(api, viewer, name)?
+    s.ok(
+        "and a refused upload changes nothing: the card is still its deploy's shot",
+        js.at(after, "cards") == js.at(before, "cards") && shown.bytes == shot,
+        js.obj([("before", js.of(before)), ("after", js.of(after)), ("shown", js.of(card_detail(.Some(shown))))]),
+    )
+    let r = card_asks_put(api, editor, name, mine.clone())?
+    s.ok("an editor uploads a card: a JPEG of 1280×800, its blob named", r.status == 200 && js.at(r.body, "blob") == js.of(sha) && js.at(r.body, "size") == js.of(mine.len()), r)
+    let r = card_asks_get(api, viewer, name)?
+    let kept = cards(api, name)
+    s.ok(
+        "it is the card at once, for its members: its bytes, tagged by them, naming no live (it shows no commit)",
+        is_card(r) && r.bytes == mine && r.header("etag") == "\"$sha\"" && !r.headers.has("x-fragment-ref") && js.at(js.at(kept, "cards"), "keep_upload") == js.yes(true) && js.at(js.at(js.at(kept, "cards"), "card"), "attempt") == js.of(0i64),
+        js.obj([("card", js.of(card_detail(.Some(r)))), ("cards", js.of(kept))]),
+    )
+    let r = card_asks_put(api, editor, name, mine.clone())?
+    let uploaded = event_kinds(api, owner, name).filter({ k => k == "card.uploaded" }).len()
+    s.ok("the same image again changes nothing: one card.uploaded event", r.status == 200 && uploaded == 1 && js.at(cards(api, name), "cards") == js.at(kept, "cards"), js.obj([("uploaded", js.of(uploaded))]))
+
+    // a deploy is still shot, for the page's report, and leaves the upload
+    s.commit(c, [("site/index.html", .Some(b"<!doctype html><title>asks</title><h1>asked again</h1>"))])?
+    let second = s.deploy(c)?
+    let reported = s.eventually(CARD_WAIT, { =>
+        ((try api.signed(owner, "GET", "/api/f/$name/status", .None)) is .Ok(r) && js.at(js.at(r.body, "page"), "live") == js.of(second))
+    })
+    let r = card_asks_get(api, owner, name)?
+    s.ok(
+        "a later deploy is shot all the same (its page report says so), and its shot leaves the uploaded card",
+        reported && r.header("etag") == "\"$sha\"" && js.at(js.at(cards(api, name), "cards"), "keep_upload") == js.yes(true),
+        js.obj([("reported", js.of(reported)), ("card", js.of(card_detail(.Some(r)))), ("cards", js.of(cards(api, name)))]),
+    )
+
+    // a shot asked for again replaces it
+    let r = card_asks_ask(api, viewer, name)?
+    s.ok("a viewer may not ask for a shot again (403)", r.status == 403, r)
+    let asked = card_asks_ask(api, editor, name)?
+    s.ok("an editor asks for a shot of the live again", asked.status == 200 && js.at(asked.body, "live") == js.of(second) && js.at(asked.body, "joined") == js.yes(false), asked)
+    let r = card_asks_ask(api, editor, name)?
+    s.ok("asked again while that shot is wanted, the ask is that shot", r.status == 200 && js.at(r.body, "joined") == js.yes(true) && js.at(r.body, "since") == js.at(asked.body, "since"), r)
+    let card = card_showing(s, api, owner, name, second)
+    let kept = cards(api, name)
+    s.ok(
+        "its shot replaces the uploaded card: a shot of the live, as a deploy's",
+        (card is .Some(r) && is_card(r) && r.header("etag") != "\"$sha\"")
+            && js.at(js.at(kept, "cards"), "keep_upload").is_null()
+            && (js.at(js.at(js.at(kept, "cards"), "card"), "attempt").as_u64() is .Some(a) && a >= 1),
+        js.obj([("card", js.of(card_detail(card))), ("cards", js.of(kept))]),
+    )
+    let r = card_asks_ask(api, editor, name)?
+    s.ok("another ask within the minute is refused, 429, saying how long is left", r.status == 429 && r.message().contains("ask in"), r)
+
+    // a members-only app is not shot, but takes an upload
+    let r = card_asks_ask(api, owner, members)?
+    s.ok("a shot asked for again of a members-only fragment is refused, 400, saying why", r.status == 400 && r.message().contains("members-only"), r)
+    let r = card_asks_put(api, owner, members, mine.clone())?
+    let card = card_asks_get(api, owner, members)?
+    s.ok(
+        "a members-only app takes an uploaded card all the same",
+        r.status == 200 && is_card(card) && card.bytes == mine,
+        js.obj([("put", js.of(r.body)), ("card", js.of(card_detail(.Some(card))))]),
+    )
+
+}
+
+priv fn page_errors_status(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/f/$name/status", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+priv fn page_errors_has(errors: Vec<std.json.Value>, kind: str, f: |std.json.Value| -> bool) -> bool {
+    errors.any({ e => js.at(e, "kind") == js.of(kind) && f(e) })
+}
+
+priv fn page_errors_text(e: std.json.Value, s: str) -> bool {
+    (js.at(e, "text").as_str() is .Some(t) && t.contains(s))
+}
+
+/// What a page reports as its card's shot loads it: on status and in
+/// events, and cleared by a clean page's deploy.
+priv fn page_errors(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, clean: [u8]) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "site-errors")?
+    let c = s.create(api, owner, name)?
+    let before = page_errors_status(api, owner, name)
+    s.ok("before its first shot, a fragment's status has no page report", js.at(before, "name") == js.of(name) && before.get_view("page").is_none(), before)
+    let view = "${(js.at(c, "viewToken").as_str() ?? "-")}"
+    // its shot is a link holder's: what it reports must hold no token,
+    // whatever the page logs (`location.href`) or throws from (its URL)
+    let throws: [u8] = b"<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"img-src 'none'\"><title>throws</title><script src=\"missing.js\"></script><img src=\"blocked.png\"><script>console.error(\"e2e console\", 7, location.href, document.cookie); throw new Error(\"e2e boom at \" + location.href)</script>"
+    s.commit(c, [("site/index.html", .Some(throws.to_vec()))])?
+    let live = s.deploy(c)?
+    let page = std.json.Value.Null
+    s.eventually(CARD_WAIT, { =>
+        page = js.at(page_errors_status(api, owner, name), "page").clone()
+        js.at(page, "live") == js.of(live)
+    })
+    let errors = (js.items(js.at(page, "errors")))
+    // the missing script's 404 is JSON, which nosniff (on every answer of
+    // the origin) refuses to run: a load that fails says so twice
+    s.ok(
+        "a page that throws as it loads shows on status, tagged with its live: the exception, the console error, the failed load and its refusal as a script, the CSP violation",
+        page_errors_has(errors, "exception", { e => page_errors_text(e, "Error: e2e boom") })
+            && page_errors_has(errors, "console", { e => page_errors_text(e, "e2e console 7") })
+            && page_errors_has(errors, "network", { e => (js.at(e, "source").as_str() is .Some(u) && u.ends_with("/missing.js")) })
+            && page_errors_has(errors, "security", { e => page_errors_text(e, "strict MIME type checking") })
+            && page_errors_has(errors, "security", { e => page_errors_text(e, "img-src") })
+            && errors.len() == 5
+            && js.at(page, "dropped") == js.of(0i64)
+            && (js.at(page, "at").as_i64() is .Some(at) && at > 0),
+        page,
+    )
+    let r = api.signed(owner, "GET", "/api/f/$name/events?tail=200", .None)?
+    let said: Vec<std.json.Value> = js.items(js.at(r.body, "events")).filter({ e => js.at(e, "kind") == js.text("page.errors") })
+    s.ok(
+        "and as one page.errors event, saying the first",
+        said.len() == 1 && js.at(said[0], "data") == js.of(page) && (js.at(said[0], "summary").as_str() is .Some(t) && t.contains("5 errors") && t.contains(live[..12])),
+        js.obj([("said", js.of(said)), ("page", js.of(page))]),
+    )
+    s.ok(
+        "a link holder's shot reports no token: it set the cookie and opened the page at a URL without it",
+        page_errors_has(errors, "console", { e => page_errors_text(e, "e2e console 7 http") })
+            && !"${std.json.encode(page)}".contains(view)
+            && !"${std.json.encode(js.of(said))}".contains(view)
+            && !"${std.json.encode(page)}".contains("view="),
+        js.obj([("page", js.of(page)), ("said", js.of(said))]),
+    )
+    s.commit(c, [("site/index.html", .Some(clean.to_vec()))])?
+    let fixed = s.deploy(c)?
+    s.eventually(CARD_WAIT, { =>
+        page = js.at(page_errors_status(api, owner, name), "page").clone()
+        js.at(page, "live") == js.of(fixed)
+    })
+    let said = event_kinds(api, owner, name).filter({ k => k == "page.errors" }).len()
+    s.ok(
+        "a later deploy of a clean page clears it, and says nothing",
+        js.at(page, "errors") == js.list([]) && js.at(page, "dropped") == js.of(0i64) && said == 1,
+        js.obj([("page", js.of(page)), ("said", js.of(said))]),
+    )
+
+}
+
+pub fn watch(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("watch", []) {
+        return
+    }
+    let owner = api.person()?
+    let name = s.named(api, owner, "watch")?
+    let c = s.create(api, owner, name)?
+    let view = "${(js.at(c, "viewToken").as_str() ?? "")}"
+    s.commit(c, [("a.md", .Some(b"1"))])?
+    let r = api.call(fragment.e2e.api.Call { method: "GET", url: "${api.base}/f/$name/__watch", keys: .Some(owner.clone()), ..fragment.e2e.api.Call.default() })?
+    s.ok("__watch without an upgrade is 400", r.status == 400, r)
+    let anonymous = try fragment.e2e.api.watch(api, name, "", .None)
+    let refused = match move anonymous {
+        .Ok(opened) => {
+            opened.free()
+            false
+        }
+        .Err(_) => true
+    }
+    s.ok("an anonymous feed on a link fragment is refused", refused, "")
+    let feed = fragment.e2e.api.watch(api, name, "?view=$view", .None)?
+    defer feed.free()
+    let said = feed.read_text()?
+    let hello: std.json.Value = js.parse(said) catch { e => fail base.oops("$e") }
+    s.ok("the link opens the feed; hello names main's pin", js.at(hello, "type") == js.text("hello") && (js.at(hello, "sha").as_str() is .Some(s) && s.len() == 40), hello)
+    // the router sets the origin's headers on every answer, a socket's
+    // upgrade too: rebuilt with them, it must still upgrade
+    let (answered, answer) = watch_answered(api, name, "?view=$view")?
+    let told = try answered.read_text()
+    // done with: the feed above is the one the frames below are read from
+    answered.close()
+    answered.free()
+    let told = told?
+    let hello: std.json.Value = js.parse(told) catch { e => fail base.oops("$e") }
+    let nosniff = (answer.get("x-content-type-options") ?? "")
+    // the handshake takes no other answer
+    let answered_with = 101u16
+    s.ok(
+        "the feed's upgrade, carrying the origin's headers (nosniff), still answers 101 and delivers its hello",
+        answered_with == 101 && nosniff == "nosniff" && js.at(hello, "type") == js.text("hello"),
+        js.obj([("status", js.of(answered_with)), ("nosniff", js.of(nosniff)), ("hello", js.of(hello))]),
+    )
+    s.commit(c, [("b.md", .Some(b"2"))])?
+    let told = feed.read_text()?
+    let changed: std.json.Value = js.parse(told) catch { e => fail base.oops("$e") }
+    s.ok("a push arrives as a changed frame with its paths", js.at(changed, "type") == js.text("changed") && js.at(changed, "paths") == js.list([js.text("b.md")]), changed)
+    api.signed(owner, "POST", "/api/f/$name/rotate", .Some(js.obj([("scopes", js.list([js.text("view")]))])))?
+    let closed = ((try feed.read()) is .Ok(.Close { code: .Some(code), .. }) && code == 4003)
+    s.ok("rotating the link closes link holders' feeds", closed, "")
+    let signed = fragment.e2e.api.watch(api, name, "", .Some(owner))?
+    defer signed.free()
+    let hello = signed.read_text()?
+    s.ok("a signed member opens the feed without the link", hello.contains("hello"), hello)
+
+}

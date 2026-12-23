@@ -1,0 +1,321 @@
+/// The routes that write a commit: packs, branches, merges and restores.
+namespace fragment.fakes.codestorage
+
+/// A stream of a pack: what came of it, and whether it ended.
+struct Stream {
+    bytes: Vec<u8> = [],
+    ended: bool = false,
+}
+
+/// The commits levers land ahead of a pack, and the refusal one brings.
+fn others_first(mut st: State, url: str) -> Option<fragment.fakes.http.Response> needs { task.All } {
+    if taken(mut st.before_commit) is .Some(theirs) {
+        let _ = st.commit(url, Write { branch: "main", message: "another writer", author: "another", changes: theirs, from: .None })
+    }
+    if st.sabotage > 0 && st.sabotage_after > 0 {
+        st.sabotage_after -= 1
+    } else if st.sabotage > 0 {
+        st.sabotage -= 1
+        let theirs: Vec<(str, Option<Vec<u8>>)> = st.competitor.clone() ?? [("competitor.txt", .Some(std.bytes.of_str("competitor ${st.counter}")))]
+        let (_, tip) = st.commit(url, Write { branch: "main", message: "competitor", author: "competitor", changes: theirs, from: .None })
+        return .Some(cas_failed("main", tip))
+    }
+    .None
+}
+
+/// A pack's lines that say something.
+fn lines_of(body: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.from_utf8_lossy(body).lines() {
+        if !base.trim(l).is_empty() { out.push(l.clone()) }
+    }
+    out
+}
+
+fn Inner.commit_pack(me: Inner, mut st: State, url: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    st.commit_packs += 1
+    if st.packs_failing {
+        return problem(503, "commits are unavailable (the fake's commit outage lever)")
+    }
+    if others_first(mut st, url) is .Some(lost) {
+        return lost
+    }
+    let lines = lines_of(req.body)
+    if lines.is_empty() { return problem(400, "empty pack or a bad metadata line") }
+    let first = js.parse(lines[0]) catch { _ => return problem(400, "empty pack or a bad metadata line") }
+    let meta = js.at(first, "metadata")
+    if !meta.is_object() {
+        return fragment.fakes.http.Response.json(400, js.obj([
+            ("error", js.text("first payload must be metadata")),
+            ("result", js.obj([("status", js.text("invalid")), ("message", js.text("first payload must be metadata"))])),
+        ]))
+    }
+    let .Some(branch) = js.at(meta, "target_branch").as_str() else { return problem(400, "metadata needs target_branch") }
+    let changes = match (try changes_of(js.items(js.at(meta, "files")), lines)) {
+        .Ok(changes) => changes.clone(),
+        .Err(r) => return r,
+    }
+    let current = st.repos.at(url).branches.get(branch) ?? ZERO
+    if js.at(meta, "expected_target_sha").as_str() is .Some(exp) {
+        let exp = if exp.is_empty() { ZERO.clone() } else { exp.clone() }
+        if exp != current {
+            return cas_failed(branch, current)
+        }
+    }
+    if st.repos.at(url).changes_nothing(branch, changes) {
+        return nothing_to_commit()
+    }
+    let author = js.at(js.at(meta, "author"), "name").as_str() ?? "unknown"
+    let message = js.at(meta, "commit_message").as_str() ?? ""
+    let (old, new) = st.commit(url, Write { branch: branch.clone(), message, author, changes, from: .None })
+    if (st.unanswered.get(url) ?? 0) > 0 {
+        st.unanswered.edit(url.clone(), 0, { mut left => left -= 1 })
+        if taken(mut st.fail_after_lost) is .Some(path) {
+            st.read_failing = .Some(path.clone())
+        }
+        return fragment.fakes.http.Response.unanswered()
+    }
+    landed(branch, old, new, req.body.len(), changes.len())
+}
+
+/// A commit's answer.
+fn landed(branch: str, old: str, new: str, pack_bytes: u64, blob_count: u64) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(
+        201,
+        js.obj([
+            ("commit", js.obj([
+                ("commit_sha", js.text(new)),
+                ("tree_sha", js.text(new)),
+                ("target_branch", js.text(branch)),
+                ("pack_bytes", js.of(pack_bytes)),
+                ("blob_count", js.of(blob_count)),
+            ])),
+            ("result", js.obj([
+                ("target_branch", js.text(branch)),
+                ("branch", js.text(branch)),
+                ("old_sha", js.text(old)),
+                ("new_sha", js.text(new)),
+                ("success", js.yes(true)),
+                ("status", js.text("ok")),
+            ])),
+        ]),
+    )
+}
+
+/// What a pack changes: the files its metadata names, with the bytes its
+/// other lines stream; else the refusal.
+fn changes_of(files: [std.json.Value], lines: [str]) -> Vec<(str, Option<Vec<u8>>)> fails { fragment.fakes.http.Response } {
+    let chunks = chunks_of(files, lines)?
+    let changes: Vec<(str, Option<Vec<u8>>)> = []
+    for f in files {
+        let (path, op) = (js.at(f, "path").as_str(), js.at(f, "operation").as_str())
+        let (.Some(path), .Some(op)) = (path, op) else { fail problem(400, "a file needs path and operation") }
+        if !fragment.core.codestorage.git_takes(path) {
+            fail invalid("invalid path ${base.quoted(path)}: git refuses it")
+        }
+        if op == "delete" {
+            changes.push((path.clone(), .None))
+            continue
+        }
+        let stream = chunks.get(js.at(f, "content_id").as_str() ?? "") ?? Stream {}
+        if !stream.ended { fail problem(400, "incomplete content stream for $path") }
+        changes.push((path.clone(), .Some(stream.bytes.clone())))
+    }
+    changes
+}
+
+/// The bytes streamed under each content id.
+fn chunks_of(files: [std.json.Value], lines: [str]) -> sorted.Map<str, Stream> fails { fragment.fakes.http.Response } {
+    // as code.storage checks: every upsert names a content_id, and a
+    // chunk streams only for one (a delete's id streams nothing)
+    let streams: sorted.Set<str> = sorted.Set.new()
+    for f in files {
+        if js.at(f, "operation").as_str() == .Some("delete") { continue }
+        let id = js.at(f, "content_id").as_str() ?? ""
+        if id.is_empty() { fail invalid("missing content_id for ${js.at(f, "path").encode()}") }
+        let _ = streams.insert(id)
+    }
+    let chunks: sorted.Map<str, Stream> = sorted.Map.new()
+    for i in 1..lines.len() {
+        let v = js.parse(lines[i]) catch { _ => fail problem(400, "a line is not JSON") }
+        let chunk = js.at(v, "blob_chunk")
+        let .Some(id) = js.at(chunk, "content_id").as_str() else { fail problem(400, "a line is not a blob_chunk") }
+        if !streams.contains(id) {
+            fail invalid("unexpected content_id ${base.quoted(id)}")
+        }
+        let data: Vec<u8> = base64.decode(js.at(chunk, "data").as_str() ?? "") ?? []
+        if data.len() > fragment.core.codestorage.CHUNK_MAX {
+            fail fragment.fakes.http.Response.json(
+                413,
+                js.obj([
+                    ("result", js.obj([
+                        ("status", js.text("payload_too_large")),
+                        ("success", js.yes(false)),
+                        ("message", js.text("blob chunk size ${data.len()} exceeds maximum ${fragment.core.codestorage.CHUNK_MAX}")),
+                    ])),
+                ]),
+            )
+        }
+        let ended = js.at(chunk, "eof").as_bool() ?? false
+        let held = chunks.entry(id.clone(), Stream {})
+        held[0].1.bytes.append_cloned(data)
+        held[0].1.ended = ended
+    }
+    chunks
+}
+
+fn branch_create(mut st: State, url: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let body = js.parse_bytes(req.body) ?? std.json.Value.Null
+    let target = js.at(body, "target_branch").as_str() ?? ""
+    if target.is_empty() { return problem(400, "target_branch is required") }
+    let .Some(from) = st.repos.at(url).resolve(js.at(body, "base_ref").as_str() ?? "") else { return problem(404, "base_ref not found") }
+    if target == "main" {
+        return problem(409, "cannot replace the default branch")
+    }
+    if st.repos.at(url).branches.contains(target) {
+        return problem(409, "branch already exists: $target")
+    }
+    let ephemeral = js.at(body, "target_is_ephemeral").as_bool() ?? false
+    let _ = st.move_branch(url, target, from)
+    fragment.fakes.http.Response.json(
+        201,
+        js.obj([
+            ("message", js.text("branch created")),
+            ("target_branch", js.text(target)),
+            ("target_is_ephemeral", js.yes(ephemeral)),
+            ("commit_sha", js.text(from)),
+        ]),
+    )
+}
+
+/// What merging `source` into `target` does, as code.storage's merge and
+/// its preview see it: nothing when the target holds the source already,
+/// a fast-forward when the source holds the target, else git's three-way
+/// merge from their merge base (`Repo::merge_trees`). `None` for
+/// unrelated histories.
+enum Merging {
+    NoOp,
+    FastForward,
+    Merge { base: str, merged: sorted.Map<str, Entry> },
+    Conflicted { base: str, paths: Vec<str> },
+}
+
+fn Repo.merging(me: Repo, target: str, source: str) -> Option<Merging> {
+    if me.is_ancestor(source, target) {
+        return .Some(Merging.NoOp)
+    }
+    if me.is_ancestor(target, source) {
+        return .Some(Merging.FastForward)
+    }
+    let from = me.merge_base(target, source)?
+    .Some(match (try me.merge_trees(from, target, source)) {
+        .Ok(merged) => Merging.Merge { base: from.clone(), merged: merged.clone() },
+        .Err(conflicts) => Merging.Conflicted { base: from.clone(), paths: conflicts.paths.clone() },
+    })
+}
+
+/// A merge that conflicts, in the service's shape: its 409 is also a
+/// stale `expected_target_sha`'s, told apart by `conflict_type`.
+fn merge_conflict(from: str, paths: [str]) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(409, js.obj([
+        ("error", js.text("merge conflict")),
+        ("conflict_type", js.text("merge_conflict")),
+        ("conflict_paths", js.list(seq.map(paths, { p => js.text(p) }))),
+        ("merge_base_sha", js.text(from)),
+    ]))
+}
+
+fn merge(mut st: State, url: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    let body = js.parse_bytes(req.body) ?? std.json.Value.Null
+    let target = js.at(body, "target_branch").as_str() ?? ""
+    let .Some(source) = st.repos.at(url).resolve(js.at(body, "source_ref").as_str() ?? "") else { return problem(404, "source_ref not found") }
+    let .Some(old) = st.repos.at(url).branches.get(target) else { return problem(404, "branch not found: $target") }
+    if js.at(body, "expected_target_sha").as_str() is .Some(exp) {
+        if exp != old {
+            return cas_failed(target, old)
+        }
+    }
+    let .Some(does) = st.repos.at(url).merging(old, source) else { return problem(400, "refusing to merge unrelated histories") }
+    let (new, strategy) = match does {
+        .NoOp => (old.clone(), "no_op"),
+        .FastForward => {
+            let _ = st.move_branch(url, target, source)
+            (source.clone(), "ff")
+        }
+        .Conflicted { base, paths } => return merge_conflict(base, paths),
+        .Merge { merged, .. } => {
+            let message = js.at(body, "commit_message").as_str() ?? "merge"
+            let author = js.at(js.at(body, "author"), "name").as_str() ?? "unknown"
+            let (_, new) = st.commit(url, Write { branch: target.clone(), message, author, changes: [], from: .Some((source.clone(), merged.clone())) })
+            (new, "merge_commit")
+        }
+    }
+    fragment.fakes.http.Response.json(
+        200,
+        js.obj([
+            ("target", js.obj([("branch", js.text(target)), ("old_sha", js.text(old)), ("new_sha", js.text(new)), ("strategy", js.text(strategy))])),
+            ("result", js.obj([("success", js.yes(true)), ("status", js.text("ok"))])),
+        ]),
+    )
+}
+
+/// `GET merge/preview?source_branch=&target_branch=`: what that merge
+/// would do, changing nothing.
+fn merge_preview(repo: Repo, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let (source_branch, target_branch) = (req.query.lookup("source_branch") ?? "", req.query.lookup("target_branch") ?? "")
+    let (.Some(source), .Some(target)) = (repo.branches.get(source_branch), repo.branches.get(target_branch)) else { return problem(404, "branch not found") }
+    let .Some(does) = repo.merging(target, source) else { return problem(400, "refusing to merge unrelated histories") }
+    let none: Vec<str> = []
+    let (result, from, conflicts) = match does {
+        .NoOp => ("no_op", source.clone(), none.clone()),
+        .FastForward => ("fast_forward", target.clone(), none.clone()),
+        .Merge { base, .. } => ("merge_commit", base.clone(), none.clone()),
+        .Conflicted { base, paths } => ("merge_commit", base.clone(), paths.clone()),
+    }
+    fragment.fakes.http.Response.json(
+        200,
+        js.obj([
+            ("status", js.text(if conflicts.is_empty() { "clean" } else { "conflicted" })),
+            ("result", js.text(result)),
+            ("source_branch", js.text(source_branch)),
+            ("target_branch", js.text(target_branch)),
+            ("source_tip_sha", js.text(source)),
+            ("target_tip_sha", js.text(target)),
+            ("merge_base_sha", js.text(from)),
+            ("conflict_paths", js.of(conflicts)),
+            ("conflicts", js.list([])),
+        ]),
+    )
+}
+
+fn restore(mut st: State, url: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    let lines = lines_of(req.body)
+    if lines.is_empty() { return problem(400, "a bad metadata line") }
+    let first = js.parse(lines[0]) catch { _ => return problem(400, "a bad metadata line") }
+    let meta = js.at(first, "metadata")
+    let target = js.at(meta, "target_branch").as_str() ?? ""
+    let .Some(old) = st.repos.at(url).branches.get(target) else { return problem(404, "branch not found: $target") }
+    // as the service refuses a restore that cannot move the branch: to its
+    // own tip, to a commit it does not hold (an unknown one included), or
+    // to the files it has
+    let from = st.repos.at(url).resolve(js.at(meta, "base_ref").as_str() ?? "") ?? ""
+    if from == old {
+        return problem(412, "the branch already points at base_ref")
+    }
+    if !st.repos.at(url).is_ancestor(from, old) {
+        return problem(412, "base_ref is not an ancestor of the target's tip")
+    }
+    if st.repos.at(url).same_files(from, old) {
+        return problem(412, "the restore would produce no change")
+    }
+    if js.at(meta, "expected_target_sha").as_str() is .Some(exp) {
+        if exp != old {
+            return cas_failed(target, old)
+        }
+    }
+    let tree = st.repos.at(url).commits.at(from).tree.clone()
+    let message = js.at(meta, "commit_message").as_str() ?? "restore"
+    let author = js.at(js.at(meta, "author"), "name").as_str() ?? "unknown"
+    let (_, new) = st.commit(url, Write { branch: target.clone(), message, author, changes: [], from: .Some((from, tree)) })
+    landed(target, old, new, 0, 0)
+}

@@ -1,0 +1,317 @@
+namespace fragment.core.tools.agent
+
+priv fn status(role: fragment.proto.Role, move ops: std.json.Value) -> fragment.proto.FragmentStatus {
+    base.sure((try shape.read<fragment.proto.FragmentStatus>(js.obj([
+        ("name", js.text("bees--k3x9")),
+        ("kind", js.text("brain")),
+        ("title", js.text("Bees")),
+        ("npub", js.text("npub1x")),
+        ("owner", js.text("npub1o")),
+        ("role", js.text(role.as_str())),
+        ("visibility", js.text("members")),
+        ("repo", js.text("")),
+        ("pins", js.obj([("main", std.json.Value.Null), ("live", std.json.Value.Null)])),
+        ("counts", js.obj([("files", shape.of(0i64)), ("events", shape.of(0i64)), ("members", shape.of(1i64))])),
+        ("code", js.obj([("sha", std.json.Value.Null), ("id", std.json.Value.Null), ("operations", shape.of(ops)), ("error", std.json.Value.Null)])),
+        ("viewToken", std.json.Value.Null),
+        ("inboxToken", std.json.Value.Null),
+        ("urls", js.obj([("canonical", js.text("https://bees.example"))])),
+    ]))), "a status reads")
+}
+
+priv fn args(v: std.json.Value) -> sorted.Map<str, std.json.Value> {
+    base.must(js.object(v), "it is there")
+}
+
+priv fn op(kind: str, role: str) -> std.json.Value {
+    js.obj([("kind", shape.of(kind)), ("role", shape.of(role)), ("description", js.text("Does a thing."))])
+}
+
+priv fn names(o: Vec<std.json.Value>) -> Vec<str> {
+    o.map({ t => base.must(js.at(t, "name").as_str(), "it is there") })
+}
+
+test "personal evidence keeps both sides of changes and disagreements in time order" {
+    let original = js.obj([("at", shape.of(10i64)), ("text", js.text("Our visit is at 15:00."))])
+    for later in ["Our visit has moved to 09:00.", "Our visit is at 09:00."] {
+        let latest = js.obj([("at", shape.of(11i64)), ("text", shape.of(later))])
+        let hits: Vec<std.json.Value> = [latest.clone(), original.clone()]
+        let shown = message_evidence(hits, u64.MAX)
+        assert js.parse(shown)? == js.list([original.clone(), latest.clone()])
+    }
+}
+
+test "dropping context preserves the verified subject match" {
+    let quote = js.obj([("at", shape.of(1i64)), ("text", js.text("Mercury")), ("sameFragment", js.yes(true))])
+    let expected = js.list([quote.clone()]).encode()
+    let pair = quote.clone()
+    js.put(mut pair, "then", js.obj([("at", shape.of(2i64)), ("text", js.text("context"))]))
+    assert message_evidence([pair], expected.len()) == expected
+}
+
+test "nearby messages never displace a match or appear without it" {
+    let hit = js.obj([("at", shape.of(2i64)), ("text", js.text("Harbor at noon."))])
+    let older = js.obj([("at", shape.of(1i64)), ("text", js.text("Harbor planning."))])
+    let paired = hit.clone()
+    js.put(mut paired, "then", js.obj([("at", shape.of(3i64)), ("text", js.text("Actually, an hour later."))]))
+    let matches = js.list([older.clone(), hit.clone()]).encode()
+    let both = js.list([older.clone(), paired.clone()]).encode()
+    let page: Vec<std.json.Value> = [paired.clone(), older.clone()]
+    assert message_evidence(page, matches.len()) == matches
+    assert message_evidence(page, both.len() - 1) == matches
+    assert message_evidence(page, both.len()) == both
+}
+
+test "the newest whole quotes survive the result limit" {
+    let latest = js.obj([("at", shape.of(30i64)), ("text", js.text("Café \"North\" moved to 08:15."))])
+    let first = js.obj([("at", shape.of(20i64)), ("text", js.text("Café \"North\" is at 18:00."))])
+    let hits: Vec<std.json.Value> = [latest.clone(), first.clone(), js.obj([("at", shape.of(10i64)), ("text", shape.of(std.text.repeat("older", 60)))])]
+    let expected = js.list([js.obj([("earlier_matches_omitted", js.yes(true))]), first.clone(), latest.clone()])
+    let budget = expected.encode().len()
+    let shown = message_evidence(hits, budget)
+    assert shown.len() <= budget
+    assert js.parse(shown)? == expected
+    let shorter = message_evidence(hits, budget - 1)
+    assert js.parse(shorter)? == js.list([js.obj([("earlier_matches_omitted", js.yes(true))]), latest.clone()])
+    assert message_evidence(hits, 2) == "[]"
+    assert message_evidence(hits, 1) == ""
+    assert message_evidence([], budget) == "[]"
+}
+
+test "personal quotes cannot feed outside tools and vendor text cannot trigger recall" {
+    let turn = TurnTools.default()
+    let personal = turn.calling(MESSAGES, false)?
+    assert (try personal.calling("web-search", true)).is_err()
+    assert (try personal.calling(fragment.core.tools.SEARCH, false)).is_err()
+    assert (try personal.calling(QUERY, false)).is_err()
+    assert personal.calling(MESSAGES, false)? == personal
+    let external = turn.calling("web-search", true)?
+    assert (try external.calling(MESSAGES, false)).is_err()
+    assert external.calling(LIST, false)? == external
+    assert turn.calling(LIST, false)?.calling(MESSAGES, false)? == personal
+}
+
+test "only a private turn can search messages and only by words" {
+    let q = js.obj([("q", js.text("harbor meeting"))])
+    let words = args(q)
+    assert js.at(messages_tool(), "name") == js.text(MESSAGES)
+    assert message_query(true, words)? == "harbor meeting"
+    assert (try message_query(false, words)).is_err()
+    assert (try Call.read(MESSAGES, words.clone(), false)).is_err() && (try Call.read(MESSAGES, words.clone(), true)).is_err() // never a generic API call
+    for bad in [js.obj([]), js.obj([("q", js.text(""))]), js.obj([("q", shape.of(7i64))]), js.obj([("q", js.text("trip")), ("owner", js.text("another"))]), js.obj([("q", js.text("trip")), ("chat", js.text("another"))])] {
+        assert (try message_query(true, args(bad))).is_err()
+    }
+}
+
+/// Goal: each tool is named as no operation can be, its input an
+/// object's, and the search it offers names its fragments.
+test "its tools are the platforms and none an operation" {
+    let all = offered(false)
+    let named = names(all)
+    assert named == [LIST, DESCRIBE, QUERY, READ, fragment.core.tools.SEARCH, fragment.core.tools.QUOTE]
+    assert named.all({ n => !fragment.proto.valid_op_name(n) }) // no operation's name
+    assert all.all({ t => js.at(js.at(t, "inputSchema"), "type") == js.text("object") && (js.at(t, "description").as_str() is .Some(d) && !d.is_empty()) })
+    assert js.at(js.at(all[4], "inputSchema"), "required") == js.list([js.text("q"), js.text("in")])
+}
+
+/// Goal: a call is read before anything is asked: a fragment named in
+/// full, a query's name and its input an object, a file's path; and
+/// each asks its route, a path's query encoded.
+test "a call is read then asks its route" {
+    assert Call.read(LIST, args(js.obj([])), false)?.ask().path == "/api/fragments"
+    assert Call.read(LIST, args(js.obj([("kind", js.text("brain"))])), false)? == Call.List { kind: .Some(fragment.proto.FragmentKind.Brain) }
+    assert (try Call.read(LIST, args(js.obj([("kind", js.text("boat"))])), false)).is_err()
+    let status = Ask.get("/api/f/bees--k3x9/status")
+    assert Call.read(DESCRIBE, args(js.obj([("fragment", js.text("bees--k3x9"))])), false)?.ask() == status
+    assert base.refusal((try Call.read(DESCRIBE, args(js.obj([("fragment", js.text("../admin"))])), false))).says.contains("in full")
+    assert (try Call.read(DESCRIBE, args(js.obj([])), false)).is_err()
+    let q = Call.read(QUERY, args(js.obj([("fragment", js.text("bees--k3x9")), ("operation", js.text("guide"))])), false)?
+    assert q == Call.Query { fragment: "bees--k3x9", operation: "guide", input: js.obj([]) } // no input is {{}}
+    assert (try Call.read(QUERY, args(js.obj([("fragment", js.text("bees--k3x9")), ("operation", js.text("a/b"))])), false)).is_err()
+    assert (try Call.read(QUERY, args(js.obj([("fragment", js.text("bees--k3x9")), ("operation", js.text("guide")), ("input", js.list([shape.of(1i64)]))])), false)).is_err()
+    let read = Call.read(READ, args(js.obj([("fragment", js.text("bees--k3x9")), ("path", js.text("hives/a b&c.md"))])), false)?.ask().path
+    assert read == "/api/f/bees--k3x9/file?path=hives%2Fa+b%26c.md"
+    assert Call.read(READ, args(js.obj([("fragment", js.text("bees--k3x9"))])), false)?.ask().path == "/api/f/bees--k3x9/files"
+    assert (try Call.read(READ, args(js.obj([("fragment", js.text("bees--k3x9")), ("path", js.text(" "))])), false)).is_err()
+    let s = Call.read(fragment.core.tools.SEARCH, args(js.obj([("q", js.text("queen")), ("in", js.list([js.text("bees--k3x9")]))])), false)?.ask()
+    assert s == Ask { method: "POST", path: "/api/search", body: .Some(js.obj([("q", js.text("queen")), ("in", js.list([js.text("bees--k3x9")]))])) } // the route's question, as asked
+    assert (try Call.read("fragment-write", args(js.obj([])), false)).is_err()
+}
+
+priv fn sent(name: str, v: std.json.Value) -> str fails { base.Oops } {
+    Call.read(name, args(v), false)?.ask().path_for("npub1o")
+}
+
+/// Goal: each call is its owner's work where the platform takes whom
+/// an agent acts for, so its egress holds it to whose ask is open (a
+/// fragment's status, the list, a file, a search, a query), and
+/// elsewhere (a quote) it names no one.
+test "a call names its owner where the platform takes it" {
+    assert sent(LIST, js.obj([]))? == "/api/fragments?for=npub1o"
+    assert sent(DESCRIBE, js.obj([("fragment", js.text("bees--k3x9"))]))? == "/api/f/bees--k3x9/status?for=npub1o"
+    assert sent(READ, js.obj([("fragment", js.text("bees--k3x9")), ("path", js.text("a.md"))]))? == "/api/f/bees--k3x9/file?path=a.md&for=npub1o"
+    assert sent(fragment.core.tools.SEARCH, js.obj([("q", js.text("x")), ("in", js.list([js.text("bees--k3x9")]))]))? == "/api/search?for=npub1o"
+    assert sent(fragment.core.tools.QUOTE, js.obj([("items", js.list([]))]))? == "/api/ledger/quote" // a route that takes no one's word
+    let read = Ask { method: "POST", path: "/api/f/bees--k3x9/reads/guide", body: .None }
+    assert read.path_for("npub1o") == "/api/f/bees--k3x9/reads/guide?for=npub1o"
+}
+
+/// Goal: a query is called only where `fragment mcp` would serve it
+/// read-only to the caller's role; a mutation, a job, a role above
+/// theirs or an undescribed one is refused in words, and nothing is
+/// asked.
+test "only a query the caller may call is called" {
+    let ops = js.obj([
+        ("guide", op("query", "viewer")),
+        ("add", op("mutation", "editor")),
+        ("audit", op("query", "owner")),
+        ("quiet", js.obj([("kind", js.text("query")), ("role", js.text("viewer"))])),
+    ])
+    let s = status(fragment.proto.Role.Editor, ops)
+    let asked = query(s, "guide", js.obj([("k", shape.of(1i64))]), "fa:1")?
+    assert asked == Ask { method: "POST", path: "/api/f/bees--k3x9/reads/guide", body: .Some(js.obj([("id", js.text("fa:1")), ("input", js.obj([("k", shape.of(1i64))]))])) } // by the route that runs a query alone
+    assert base.refusal((try query(s, "add", js.obj([]), "fa:2"))).says.contains("only read")
+    assert base.refusal((try query(s, "audit", js.obj([]), "fa:3"))).says.contains("owners") && base.refusal((try query(s, "audit", js.obj([]), "fa:3"))).says.contains("editor")
+    assert base.refusal((try query(s, "quiet", js.obj([]), "fa:4"))).says.contains("says nothing")
+    assert base.refusal((try query(s, "nope", js.obj([]), "fa:5"))).says.contains(DESCRIBE)
+    // its description lists the queries it may call, and no more
+    let d = described(s, false)
+    assert d.starts_with("bees--k3x9: a brain \"Bees\", its visibility members, your role editor.") // {d}
+    assert d.contains("\n- guide: Does a thing. Input: {\"type\":\"object\"}") && !d.contains("add") && !d.contains("audit") && !d.contains("quiet") // {d}
+    assert described(status(fragment.proto.Role.Viewer, js.obj([])), false).ends_with("It has no queries you may call.")
+}
+
+/// Goal: what each answer says is short words for a model: the list a
+/// line each, chats last; a search a hit a line with its snippet, and
+/// each fragment not searched.
+test "answers are words for a model" {
+    let list = shape.read<fragment.proto.FragmentList>(js.obj([
+        ("fragments", js.list([js.obj([
+            ("name", js.text("talk--a1")),
+            ("role", js.text("owner")),
+            ("kind", js.text("chat")),
+            ("title", js.text("Talk")),
+        ]), js.obj([
+            ("name", js.text("bees--k3x9")),
+            ("role", js.text("editor")),
+            ("kind", js.text("brain")),
+            ("title", js.text("Bees")),
+        ]), js.obj([
+            ("name", js.text("old--b2")),
+            ("role", js.text("viewer")),
+            ("kind", js.text("app")),
+            ("archived", js.yes(true)),
+        ])])),
+    ]))?
+    assert listed(list, .None) == "bees--k3x9 (brain, editor): Bees\nold--b2 (app, viewer, archived)\ntalk--a1 (chat, owner): Talk"
+    assert listed(list, .Some(fragment.proto.FragmentKind.Brain)) == "bees--k3x9 (brain, editor): Bees"
+    assert listed(list, .Some(fragment.proto.FragmentKind.Agent)) == "No fragments."
+    let answer = shape.read<fragment.proto.search.FoundAcross>(js.obj([
+        ("results", js.list([js.obj([
+            ("fragment", js.text("bees--k3x9")),
+            ("rank", shape.of(1i64)),
+            ("source", js.text("hives/queen.md")),
+            ("section", js.text("s0")),
+            ("revision", js.text("r1")),
+            ("title", js.text("Queen")),
+            ("heading", js.text("Marking")),
+            ("snippet", js.text("Mark the queen\nin spring")),
+            ("score", std.json.Value.from_f64(0.03)),
+            ("signals", js.list([js.text("lexical")])),
+        ])])),
+        ("fragments", js.list([js.obj([("name", js.text("bees--k3x9")), ("state", js.text("searched"))]), js.obj([("name", js.text("theirs--c3")), ("state", js.text("denied"))])])),
+        ("semantic", js.text("off")),
+    ]))?
+    assert found(answer) == "1. bees--k3x9 hives/queen.md #s0  Queen › Marking\n   Mark the queen in spring\ntheirs--c3 not searched (denied)\n(by its words alone)"
+    let none = fragment.proto.search.FoundAcross { results: [], fragments: [], semantic: "on" }
+    assert found(none) == "Nothing found."
+    assert files(js.obj([("files", js.list([js.obj([("path", js.text("index.md")), ("size", shape.of(12i64))])]))])) == "index.md (12 bytes)"
+    assert answered(js.obj([("result", js.text("# The guide")), ("replayed", js.yes(false))])) == "# The guide"
+    assert answered(js.obj([("result", js.obj([("n", shape.of(1i64))]))])) == "{\"n\":1}"
+    // its keys in order, however the app wrote them, as serde_json's are
+    let wrote = shape.decode<std.json.Value>(r#"{"result":{"b":1,"a":[{"d":2,"c":3}]}}"#)?
+    assert answered(wrote) == r#"{"a":[{"c":3,"d":2}],"b":1}"#
+}
+
+/// Goal: writing offers two tools more, each marked as changing
+/// something, and a server that only reads neither offers nor reads
+/// them; every tool says whether it reads.
+test "writing offers two tools more and reading refuses them" {
+    assert names(offered(true)) == [LIST, DESCRIBE, QUERY, READ, fragment.core.tools.SEARCH, fragment.core.tools.QUOTE, CALL, CREATE]
+    for t in offered(true) {
+        let reads = base.must(js.at(js.at(t, "annotations"), "readOnlyHint").as_bool(), "it is there")
+        let name = js.at(t, "name").as_str()
+        assert reads == (name != .Some(CALL) && name != .Some(CREATE)) // $name
+    }
+    assert base.refusal((try Call.read(CALL, args(js.obj([("fragment", js.text("bees--k3x9")), ("operation", js.text("add"))])), false))).says.contains("only read")
+    assert base.refusal((try Call.read(CREATE, args(js.obj([("template", js.text("todo"))])), false))).says.contains("only read")
+    assert instructions(false).contains("Nothing here changes them") && instructions(true).contains(CREATE)
+}
+
+priv fn to(s: [u8], operation: str) -> Option<Ask> fails { base.Oops } {
+    Call.read(CALL, args(js.obj([("fragment", js.text("bees--k3x9")), ("operation", shape.of(operation))])), true)?.then(s, "mcp-3")?
+}
+
+/// Goal: an operation's call asks its fragment's status, then the
+/// operation's route by the call's own id or a fresh one, only for an
+/// operation that changes it and the caller's role may call; a query
+/// is sent to fragment-query, and each refusal is words.
+test "an operation is called after its status says it may be" {
+    let ops = js.obj([
+        ("guide", op("query", "viewer")),
+        ("add", op("mutation", "editor")),
+        ("wipe", op("job", "owner")),
+    ])
+    let s = shape.bytes(status(fragment.proto.Role.Editor, ops))
+    let call = Call.read(CALL, args(js.obj([("fragment", js.text("bees--k3x9")), ("operation", js.text("add")), ("input", js.obj([("t", shape.of(1i64))]))])), true)?
+    let first = Ask.get("/api/f/bees--k3x9/status")
+    assert call.ask() == first
+    let asked = call.then(s, "mcp-1")?
+    assert asked == .Some(Ask { method: "POST", path: "/api/f/bees--k3x9/ops/add", body: .Some(js.obj([("id", js.text("mcp-1")), ("input", js.obj([("t", shape.of(1i64))]))])) })
+    let named = Call.read(CALL, args(js.obj([("fragment", js.text("bees--k3x9")), ("operation", js.text("add")), ("id", js.text("mine-1"))])), true)?
+    assert named.then(s, "mcp-2")?.and_then({ move a => a.body }) == .Some(js.obj([("id", js.text("mine-1")), ("input", js.obj([]))])) // its own id, so a retry runs once
+    assert (try Call.read(CALL, args(js.obj([("fragment", js.text("bees--k3x9")), ("operation", js.text("add")), ("id", js.text("a b"))])), true)).is_err()
+    assert base.refusal((try to(s, "guide"))).says.contains(QUERY) // a query goes by fragment-query
+    assert base.refusal((try to(s, "wipe"))).says.contains("owners") && base.refusal((try to(s, "wipe"))).says.contains("editor")
+    assert base.refusal((try to(s, "nope"))).says.contains(DESCRIBE)
+    let q = Call.read(QUERY, args(js.obj([("fragment", js.text("bees--k3x9")), ("operation", js.text("guide"))])), true)?
+    assert q.then(s, "mcp-4")?.map({ move a => a.path }) == .Some("/api/f/bees--k3x9/reads/guide")
+    assert base.refusal((try Call.read(QUERY, args(js.obj([("fragment", js.text("bees--k3x9")), ("operation", js.text("add"))])), true)?.then(s, "mcp-5"))).says.contains("only reads")
+    assert call.said(b"{\"result\":{\"id\":7},\"replayed\":false}")? == "{\"id\":7}"
+    assert base.refusal((try call.then(b"<html>", "mcp-6"))).says.contains("not what this tool reads")
+    let d = described(status(fragment.proto.Role.Editor, js.obj([("guide", op("query", "viewer")), ("add", op("mutation", "editor"))])), true)
+    assert d.contains("Its queries (fragment-query):\n- guide") && d.contains("Its operations that change it (fragment-call):\n- add") // {d}
+    assert described(status(fragment.proto.Role.Viewer, js.obj([])), true).ends_with("It has no operations you may call.")
+}
+
+priv fn ask(v: std.json.Value) -> Ask fails { base.Oops } {
+    Call.read(CREATE, args(v), true)?.ask()
+}
+
+/// Goal: a create names one of the templates that work as they land,
+/// labelled by its own or the template's name, and says the fragment
+/// it made; anything else is refused, and nothing is asked.
+test "a create makes from a template and says what it made" {
+    assert ask(js.obj([("template", js.text("todo"))]))? == Ask { method: "POST", path: "/api/fragments", body: .Some(js.obj([("label", js.text("todo")), ("template", js.text("todo"))])) }
+    assert ask(js.obj([("template", js.text("doc")), ("label", js.text("plans")), ("title", js.text("Plans"))]))?.body == .Some(js.obj([("label", js.text("plans")), ("template", js.text("doc")), ("title", js.text("Plans"))]))
+    assert base.refusal((try ask(js.obj([("template", js.text("blank"))])))).says.contains("no template")
+    assert base.refusal((try ask(js.obj([("template", js.text("todo")), ("label", js.text("Big Plans"))])))).says.contains("no label")
+    assert (try ask(js.obj([]))).is_err()
+    let created = b"{\"name\":\"todo--k3x9\",\"npub\":\"npub1f\",\"owner\":\"npub1o\",\"visibility\":\"link\",\"viewToken\":\"v\",\"inboxToken\":\"i\",\"repo\":\"r\",\"canonical\":\"https://todo--k3x9.example/\"}"
+    let made = Call.read(CREATE, args(js.obj([("template", js.text("todo"))])), true)?.said(created)?
+    assert made == "Made todo--k3x9, yours: https://todo--k3x9.example/ (its name in full, as the other tools take it)."
+}
+
+priv fn said(name: str, v: std.json.Value, last: [u8]) -> str fails { base.Oops } {
+    Call.read(name, args(v), false)?.said(last)?
+}
+
+/// Goal: each call's last answer is said as its words; a file and a
+/// quote as they came.
+test "each last answer is said" {
+    assert said(LIST, js.obj([]), b"{\"fragments\":[{\"name\":\"bees--k3x9\",\"role\":\"owner\",\"kind\":\"brain\"}]}")? == "bees--k3x9 (brain, owner)"
+    assert said(READ, js.obj([("fragment", js.text("bees--k3x9")), ("path", js.text("a.md"))]), b"# A")? == "# A"
+    assert said(READ, js.obj([("fragment", js.text("bees--k3x9"))]), b"{\"files\":[{\"path\":\"a.md\",\"size\":3}]}")? == "a.md (3 bytes)"
+    assert said(fragment.core.tools.QUOTE, js.obj([("items", js.list([]))]), b"{\"left\":1}")? == r#"{"left":1}"#
+    assert Call.read(LIST, args(js.obj([])), false)?.then(b"{}", "x")?.is_none() // one ask alone
+}

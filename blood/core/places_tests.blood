@@ -1,0 +1,128 @@
+namespace fragment.core.places
+
+priv fn home(door: str) -> fragment.core.private_home.Home {
+    fragment.core.private_home.Home { key: std.text.repeat("a", 64), door: "$door" }
+}
+
+/// Goal: a ticket and a state are only what is minted and given, since
+/// both go into a URL's fragment and a ticket into a query. Method:
+/// each shape that passes, then each near miss.
+test "tickets and states" {
+    assert ticket_ok(std.text.repeat("0123456789abcdef", 4))
+    for bad in ["", std.text.repeat("a", 63), std.text.repeat("a", 65), std.text.repeat("A", 64), std.text.repeat("g", 64), "${std.text.repeat("a", 63)}&"] {
+        assert !ticket_ok(bad) // {bad:?}
+    }
+    assert state_ok("abcDEF0123456789")
+    assert state_ok(std.text.repeat("x_-", 42))
+    for bad in ["", "short", std.text.repeat("a", STATE_MAX + 1), "abcdefghijklmno&", "abcdefghijklmno#", "abcdefghijklmn o", "abcdefghijklmnoé"] {
+        assert !state_ok(bad) // {bad:?}
+    }
+}
+
+/// Goal: a pairing's ticket goes to the place's own page alone, in the
+/// URL's fragment. Method: the URL built, and what it refuses to build.
+test "a ticket goes to the place alone" {
+    let (t, s) = (std.text.repeat("ab", 32), std.text.repeat("s", 16))
+    assert paired_url("https://home.example", t, s) == "https://home.example/auth/paired#ticket=$t&state=$s"
+    for origin in ["https://home.example/", "https://home.example/x", "https://*.example"] {
+        provide { std.os.Libc, std.test.TrapChild } { std.test.expect_trap({ => let _ = paired_url(origin, t, s) }) } // {origin:?}
+    }
+    provide { std.os.Libc, std.test.TrapChild } { std.test.expect_trap({ => let _ = paired_url("https://home.example", "nope", s) }) }
+}
+
+/// `cors` of the listed homes the test below names.
+priv fn at(path: str, method: str, origin: Option<str>, signed: bool, preflight: bool) -> Cors {
+    cors(path, method, origin, signed, preflight, [home("https://alice.homes.example"), home("http://localhost:9000/door")])
+}
+
+/// Goal: the API answers across origins only a listed place's page,
+/// only on `/api/`, and only a signed call or its preflight. Method:
+/// each request shape from a listed home, an unlisted one, and none.
+test "only a listed place reads a signed answer" {
+    let home = Option<str>.Some("https://alice.homes.example")
+    assert at("/api/identities/me", "GET", home, true, false) == Cors.Answer("https://alice.homes.example")
+    assert at("/api/f/x--abcd/session", "POST", .Some("http://localhost:9000"), true, false) == Cors.Answer("http://localhost:9000")
+    assert at("/api/fragments", "OPTIONS", home, false, true) == Cors.Preflight("https://alice.homes.example")
+    // a cookie's call, an OPTIONS that is no preflight, another path
+    assert at("/api/identities/me", "GET", home, false, false) == Cors.None
+    assert at("/api/fragments", "OPTIONS", home, false, false) == Cors.None
+    for path in ["/", "/settings", "/auth/login", "/places/pair", "/apix", "/cli/begin"] {
+        assert at(path, "GET", home, true, false) == Cors.None // {path}
+    }
+    // another origin, near misses of a listed one, and none
+    for origin in ["https://bob.homes.example", "https://alice.homes.example/", "https://ALICE.homes.example", "http://alice.homes.example", "https://alice.homes.example:443", "null", ""] {
+        assert at("/api/identities/me", "GET", .Some(origin.clone()), true, false) == Cors.None // {origin:?}
+        assert at("/api/identities/me", "OPTIONS", .Some(origin.clone()), false, true) == Cors.None // {origin:?}
+    }
+    assert at("/api/identities/me", "GET", .None, true, false) == Cors.None
+    assert cors("/api/identities/me", "GET", home, true, false, []) == Cors.None // no home listed, no origin answered
+}
+
+/// `parse_home_of` of its three fields.
+priv fn of(platform: str, fragments: str, email: str) -> HomeOf fails { base.Oops } {
+    parse_home_of(js.obj([("platform", shape.of(platform)), ("fragments", shape.of(fragments)), ("email", shape.of(email))]).encode())?
+}
+
+/// Goal: a home names its platform, that platform's fragments and its
+/// owner exactly, so its pages' policies name nothing wider. Method:
+/// each shape read, what it derives, and each near miss refused.
+test "a home names its platform" {
+    let h = of("https://finite.chat", "https://{name}.finite.chat", "a@example.com")?
+    assert (h.fragments_source(), h.socket_origin()) == ("https://*.finite.chat", "wss://finite.chat")
+    let branch = of("https://www--b.preview.example", "https://{name}--b.preview.example", "a@example.com")?
+    assert branch.fragments_source() == "https://*.preview.example"
+    let local = of("http://127.0.0.1:8790", "http://{name}.fragment.localhost:8790", "a@e2e.test")?
+    assert (local.fragments_source(), local.socket_origin()) == ("http://*.fragment.localhost:8790", "ws://127.0.0.1:8790")
+    for (platform, fragments) in [
+        ("http://finite.chat", "http://{name}.finite.chat"),
+        ("https://finite.chat/", "https://{name}.finite.chat"),
+        ("https://finite.chat/x", "https://{name}.finite.chat"),
+        ("https://*.finite.chat", "https://{name}.finite.chat"),
+        ("https://finite.chat", "http://{name}.finite.chat"),
+        ("https://finite.chat", "https://{name}"),
+        ("https://finite.chat", "https://x.{name}.finite.chat"),
+        ("https://finite.chat", "https://{name}.{name}.finite.chat"),
+        ("https://finite.chat", "https://{name}.finite.chat/"),
+        ("https://finite.chat", "https://{name}.finite.chat."),
+        ("https://finite.chat", "https://{name}.FINITE.chat"),
+        ("https://finite.chat", "https://{name}.finite.chat:443"),
+    ] {
+        assert (try of(platform, fragments, "a@example.com")).is_err() // {platform} {fragments}
+    }
+    for email in ["", "a", "@example.com", "a@", "a @example.com", "a@example.com\n", "${std.text.repeat("a", 250)}@example.com"] {
+        assert (try of("https://finite.chat", "https://{name}.finite.chat", email)).is_err() // {email:?}
+    }
+    assert (try parse_home_of(r#"{"platform":"https://finite.chat","fragments":"https://{name}.finite.chat","email":"a@b.c","more":1}"#)).is_err()
+    assert (try parse_home_of(std.text.repeat("x", HOME_OF_BYTES_MAX + 1))).is_err()
+}
+
+/// Goal: a home's key signs its owner's calls to its own platform's
+/// API alone, since it acts as its owner there. Method: calls there
+/// signed, and each near miss (another origin, a page, another
+/// method, a URL not as a URL writes itself, a bad hash) refused.
+test "a home signs for its platform alone" {
+    let p = "https://finite.chat"
+    let sha = std.text.repeat("ab", 32)
+    assert sign_ok(p, "GET", "https://finite.chat/api/fragments", .None)
+    assert sign_ok(p, "POST", "https://finite.chat/api/f/notes--abcd/session", .Some(sha))
+    assert sign_ok(p, "DELETE", "https://finite.chat/api/fragments/notes--abcd?x=1", .None)
+    let refused: Vec<(str, str, Option<str>)> = [
+        ("GET", "https://evil.example/api/fragments", .None),
+        ("GET", "https://finite.chat.evil.example/api/fragments", .None),
+        ("GET", "https://x.finite.chat/api/fragments", .None),
+        ("GET", "http://finite.chat/api/fragments", .None),
+        ("GET", "https://finite.chat/places/pair", .None),
+        ("GET", "https://finite.chat/apix", .None),
+        ("GET", "https://finite.chat/api/fragments#x", .None),
+        ("GET", "https://FINITE.chat/api/fragments", .None),
+        ("GET", "https://finite.chat:443/api/fragments", .None),
+        ("PATCH", "https://finite.chat/api/fragments", .None),
+        ("get", "https://finite.chat/api/fragments", .None),
+        ("POST", "https://finite.chat/api/fragments", .Some(std.text.repeat("AB", 32))),
+        ("POST", "https://finite.chat/api/fragments", .Some(std.text.repeat("ab", 31))),
+    ]
+    for (method, url, payload) in refused {
+        assert !sign_ok(p, method, url, payload) // {method} {url} {payload:?}
+    }
+    assert !sign_ok(p, "GET", "https://finite.chat/api/${std.text.repeat("x", SIGNED_URL_BYTES_MAX)}", .None)
+}

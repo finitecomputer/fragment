@@ -1,0 +1,114 @@
+/// Large files on the Rust cell (phase 2 slice E): a file of 1 MiB or more
+/// is kept in git as a git-lfs pointer, and its bytes in the fragment's
+/// blob store. Sync uploads the bytes before it commits the pointer, and
+/// downloads a pointer's bytes when it pulls one, so a folder always holds
+/// real files, at the threshold the host names (`blobMinBytes` in status).
+namespace fragment.cli.blobs
+
+pub struct Blobs {
+    priv client: fragment.cli.api.Client,
+    priv name: str,
+    /// the host's threshold once asked: a pass's transfers at once
+    /// (`sync::BLOB_TRANSFERS_AT_ONCE`) share it, and ask it once
+    priv min: std.sync.Atomic<u64>,
+}
+
+/// `Blobs.min` before the host is asked, while it is, and its answer when it
+/// keeps everything in git. (Rust held a lock over the asking; a lock here
+/// makes its owner linear, and a `Blobs` is plain data.)
+priv const UNASKED: u64 = u64.MAX
+priv const ASKING: u64 = u64.MAX - 1
+priv const ALL_IN_GIT: u64 = u64.MAX - 2
+
+pub fn Blobs.new(client: fragment.cli.api.Client, name: str) -> Blobs {
+    Blobs { client: client.clone(), name: name.clone(), min: std.sync.Atomic.new(UNASKED) }
+}
+
+/// The host's blob threshold, asked once per pass (`None`: it keeps
+/// everything in git).
+priv fn Blobs.min_bytes(me: Blobs) -> Option<u64> needs { fcli.All } fails { fcli.Error } {
+    loop {
+        let (was, mine) = me.min.compare_exchange(UNASKED, ASKING, .AcqRel, .Acquire)
+        if mine {
+            break
+        }
+        if was != ASKING {
+            return if was == ALL_IN_GIT { .None } else { .Some(was) }
+        }
+        // another transfer of this pass is asking
+        fcli.sleep(os.ms(1))
+    }
+    match (try me.asked()) {
+        .Ok(min) => {
+            me.min.store(min ?? ALL_IN_GIT, .Release)
+            min
+        }
+        .Err(e) => {
+            me.min.store(UNASKED, .Release)
+            fail e
+        }
+    }
+}
+
+priv fn Blobs.asked(me: Blobs) -> Option<u64> needs { fcli.All } fails { fcli.Error } {
+    let status: fragment.proto.FragmentStatus = me.client.call_as(me.client.get("/api/f/${me.name}/status")?)?
+    status.blob_min_bytes
+}
+
+/// Whether bytes of `size` are kept as a blob here (else in git).
+pub fn Blobs.keeps(me: Blobs, size: u64) -> bool needs { fcli.All } fails { fcli.Error } {
+    size >= fragment.core.blob.BLOB_MIN_BYTES && (me.min_bytes()? is .Some(min) && size >= min)
+}
+
+priv fn Blobs.path(me: Blobs, sha: str) -> str {
+    "/api/f/${me.name}/blobs/$sha"
+}
+
+/// What git holds for these local bytes: the bytes themselves, or, for
+/// a large file on a host with blobs, its pointer once the bytes are
+/// uploaded (an upload the store already has is skipped).
+pub fn Blobs.store(me: Blobs, move bytes: Vec<u8>) -> Vec<u8> needs { fcli.All } fails { fcli.Error } {
+    if bytes.len() < fragment.core.blob.BLOB_MIN_BYTES {
+        return bytes
+    }
+    match me.min_bytes()? {
+        .Some(min) if bytes.len() >= min => {}
+        _ => return bytes,
+    }
+    let sha = fragment.core.blob.sha256_hex(bytes)
+    let size = bytes.len()
+    let head = me.client.head(me.path(sha))?
+    if head.status == 404 {
+        me.client.call(me.client.put_blob(me.path(sha), bytes, .None)?)?
+    } else if !head.ok() {
+        fail fcli.oops("checking blob $sha: http ${head.status}")
+    }
+    std.bytes.of_str(fragment.core.blob.pointer(sha, size))
+}
+
+/// A file's bytes from what git holds: a pointer's come from the blob
+/// store, checked against the hash it names.
+pub fn Blobs.resolve(me: Blobs, move bytes: Vec<u8>) -> Vec<u8> needs { fcli.All } fails { fcli.Error } {
+    let .Some(p) = fragment.core.blob.parse(bytes) else { return bytes }
+    let resp = me.client.get_sized(me.path(p.sha256), p.size)?
+    if !resp.ok() {
+        fail fcli.own(resp.refusal()).context("the bytes of blob ${p.sha256}")
+    }
+    if fragment.core.blob.sha256_hex(resp.body) != p.sha256 {
+        fail fcli.oops("blob ${p.sha256} arrived with other bytes")
+    }
+    resp.body
+}
+
+/// The hash a local file is compared by: a pointer names its bytes' hash.
+pub fn content_sha(git_bytes: [u8]) -> str {
+    match fragment.core.blob.parse(git_bytes) {
+        .Some(p) => p.sha256,
+        .None => fragment.core.blob.sha256_hex(git_bytes),
+    }
+}
+
+/// Whether a file this size in git could be a pointer to a local file this size.
+pub fn could_point(git_size: u64, local_size: u64) -> bool {
+    git_size <= fragment.core.blob.POINTER_MAX_BYTES && local_size >= fragment.core.blob.BLOB_MIN_BYTES
+}

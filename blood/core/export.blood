@@ -1,0 +1,1026 @@
+/// A person's export of everything that is theirs (docs/api.md, Export),
+/// pure: the archive's layout and its README, its limits, the tar it is
+/// written as, the parts it is uploaded in, when a press starts one, and
+/// the transcript a chat's records read as. The cell builds it (cell
+/// export.rs): in the person's list (`Principal`), on its alarm, reading
+/// each fragment and computer through the routes their owner reads them by.
+///
+/// **Why tar.** An archive is written front to back in fixed-size parts
+/// (R2's multipart upload), and a crash or a restart goes on from the last
+/// part written, so a format that needs nothing but what came before suits
+/// it: a tar entry is a header that names its size, then its bytes. Zip
+/// needs each entry's CRC-32 before its bytes (or a data descriptor after
+/// them, which a reader of a stored entry cannot find its end by) and a
+/// directory of them all at its end. Every system opens a tar (macOS's
+/// Archive Utility, `tar -xf` on Linux, macOS and Windows 10 and later,
+/// 7-Zip), and a computer's saves are tars already (`tar+zstd`). It is not
+/// compressed: most of its bytes (saves, pictures, audio) are already, and
+/// the build stays within one alarm's CPU.
+namespace fragment.core.export
+
+/// What a manifest names its format, and the version of it this writes.
+pub const FORMAT: str = "fragment-export"
+pub const VERSION: u32 = 1
+
+/// The one folder an archive holds, so extracting it spills nothing.
+pub const ROOT: str = "fragment-export"
+
+/// The limits of an export: each enforced, and each a typed failure its
+/// view shows (`fragment_proto::export::ExportFailure`).
+namespace fragment.core.export.limits
+
+pub const GIB: u64 = 1024 * 1024 * 1024
+/// The files one agent's home import brings at most (`fragment home
+/// files`, Paul, FIN-463), into one fragment: that fragment's part of
+/// its person's export holds them with room (`FRAGMENT_MAX_BYTES`), so
+/// whoever imports an agent can still export everything.
+pub const HOME_FILES_MAX_BYTES: u64 = 10 * GIB
+/// The whole archive: past it, the export fails `too_large`. Four
+/// fragments at their most, so several imported agents' files: in
+/// `PART_BYTES` parts, 8,192 of R2's `R2_PARTS_MAX`.
+pub const ARCHIVE_MAX_BYTES: u64 = 64 * GIB
+/// One fragment's part of it (its files, database, channels, transcript
+/// and blobs): past it, `too_large`. An imported agent's files, and
+/// room for the rest and every entry's header.
+pub const FRAGMENT_MAX_BYTES: u64 = 16 * GIB
+// an imported agent's files fit its fragment's part, and several fragments the archive
+priv const HOLDS_1: () = { assert HOME_FILES_MAX_BYTES + 2 * GIB <= FRAGMENT_MAX_BYTES && 4 * FRAGMENT_MAX_BYTES <= ARCHIVE_MAX_BYTES }
+// an archive at its most is within R2's parts
+priv const HOLDS_2: () = { assert nums.div_ceil(ARCHIVE_MAX_BYTES, PART_BYTES) <= R2_PARTS_MAX }
+// a part is a size R2 takes
+priv const HOLDS_3: () = { assert PART_BYTES >= R2_PART_MIN_BYTES && PART_BYTES <= R2_PART_MAX_BYTES }
+/// R2's multipart upload: at most 10,000 parts, each 5 MiB to 5 GiB
+/// (all but the last).
+pub const R2_PARTS_MAX: u64 = 10_000
+pub const R2_PART_MIN_BYTES: u64 = 5 * 1024 * 1024
+pub const R2_PART_MAX_BYTES: u64 = 5 * GIB
+/// Fragments exported (the person's own and their agents'): past it, `too_many`.
+pub const FRAGMENTS_MAX: u64 = 1000
+/// Fragments named under `sharedWithMe`: past it, `too_many`.
+pub const SHARED_MAX: u64 = 2000
+/// Files one fragment's main holds: past it, `too_many`. An imported
+/// agent's files are as many at most (`fragment home files` takes its
+/// count from here). Not more: a fragment lists its files whole
+/// (`GET /api/f/{name}/files`), in its object's memory and the build's.
+pub const FILES_MAX: u64 = 20_000
+/// Blobs one fragment's records attach: past it, `too_many`.
+pub const BLOBS_MAX: u64 = 10_000
+/// Tables in one app's database: past it, `too_many`.
+pub const TABLES_MAX: u64 = 256
+/// Entries in the archive (`tar`): past it, `too_many`. A computer's
+/// 16 agents, each with an imported agent's files (`FILES_MAX`), and
+/// room for the rest.
+pub const ENTRIES_MAX: u32 = 500_000
+// a computer's agents' files fit the archive's entries
+priv const HOLDS_4: () = { assert 16 * FILES_MAX + 100_000 <= ENTRIES_MAX.to_u64() }
+/// Exports a person starts in any 24 hours: one more is 429.
+pub const PER_DAY: u64 = 3
+pub const DAY_MS: i64 = 24 * 3600 * 1000
+/// How long a ready archive is kept, then deleted.
+pub const KEPT_MS: i64 = 7 * DAY_MS
+/// How long a build may take: past it, `timed_out`. An archive at its
+/// most at 1 MB/s, and its entries at about 6 a second; well within the
+/// 7 days R2 keeps an upload unfinished.
+pub const BUILD_MAX_MS: i64 = 24 * 3600 * 1000
+/// The archive's parts (R2's multipart upload: at least 5 MiB, all but
+/// the last the same size): what the build holds of it at most.
+pub const PART_BYTES: u64 = 8 * 1024 * 1024
+/// Most of an entry of unknown size (a channel's records, a table's
+/// rows) the build holds before it puts it aside in R2, and most of a
+/// stored source (a save, a blob) it reads at once.
+pub const PIECE_BYTES: u64 = 8 * 1024 * 1024
+/// One alarm's work, then its place is kept and the next alarm goes on.
+pub const SLICE_MS: i64 = 20_000
+/// Tries of a part that fails for a reason that may pass, then the
+/// export fails `unavailable`.
+pub const ATTEMPTS_MAX: u32 = 8
+/// A computer on a disk keeps no save of its own: its export asks for
+/// one, taken awake (docs/computers.md, "A disk"), and looks again
+/// every `COMPUTER_WAIT_MS`, until `COMPUTER_WAIT_MAX_MS` from its first
+/// look (about a start's deadline and its save's), then goes on without
+/// it, saying so.
+pub const COMPUTER_WAIT_MS: i64 = 20_000
+pub const COMPUTER_WAIT_MAX_MS: i64 = 20 * 60_000
+/// Records read from a channel a page (the platform cuts a page at
+/// about 4 MiB of bodies, `limits::CHANNEL_HTTP_PAGE_MAX_BYTES`).
+pub const CHANNEL_PAGE: u64 = 100
+/// Rows of a table read a page, and the most of their JSON a page holds.
+pub const TABLE_PAGE: u64 = 1000
+pub const TABLE_PAGE_MAX_BYTES: u64 = 4 * 1024 * 1024
+/// Exports a person's list keeps the rows of (for the day's count).
+pub const KEPT_ROWS: u64 = 16
+
+namespace fragment.core.export
+
+// ---- the layout ----
+
+/// `README.md`, at the root.
+pub fn readme_path() -> str {
+    "$ROOT/README.md"
+}
+
+/// `manifest.json`, at the root.
+pub fn manifest_path() -> str {
+    "$ROOT/manifest.json"
+}
+
+/// A fragment's folder.
+pub fn fragment_dir(name: str) -> str {
+    assert fragment.proto.valid_fragment_name(name) // a fragment's folder is its name
+    "$ROOT/fragments/$name"
+}
+
+/// One of its files, at its path in git.
+pub fn file_path(name: str, path: str) -> str {
+    assert fragment.proto.valid_repo_path(path) // a file's path is a repo path
+    "${fragment_dir(name)}/files/$path"
+}
+
+pub fn meta_path(name: str) -> str {
+    "${fragment_dir(name)}/meta.json"
+}
+
+pub fn schema_path(name: str) -> str {
+    "${fragment_dir(name)}/database/schema.sql"
+}
+
+/// A table's rows; its name made a file's (`segment`).
+pub fn table_path(name: str, table: str) -> str {
+    "${fragment_dir(name)}/database/${segment(table)}.jsonl"
+}
+
+pub fn channel_path(name: str, channel: str) -> str {
+    assert fragment.proto.valid_channel_name(channel) // a channel's file is its name
+    "${fragment_dir(name)}/channels/$channel.jsonl"
+}
+
+pub fn transcript_path(name: str) -> str {
+    "${fragment_dir(name)}/transcript.md"
+}
+
+/// A blob its records attach, by its SHA-256.
+pub fn blob_path(name: str, sha: str) -> str {
+    assert fragment.core.blob.valid_sha(sha) // a blob's file is its hash
+    "${fragment_dir(name)}/blobs/$sha"
+}
+
+/// A computer's folder: its id's 24 hex (a `:` is no file name everywhere).
+pub fn computer_dir(id: str) -> str {
+    let hex = (try id.strip_prefix("computer:")).ok().filter({ h => h.len() == 24 && base.bytes(h).all({ b => std.text.is_ascii_hexdigit(b) }) })
+    "$ROOT/computers/${base.must(hex, "a computer's id is computer:<24 hex>")}"
+}
+
+pub fn computer_meta_path(id: str) -> str {
+    "${computer_dir(id)}/meta.json"
+}
+
+/// A save's record of `dir` (`/data` → `data.tar.zst`, `/data/work` →
+/// `data-work.tar.zst`), as stored: a tar compressed with zstd.
+pub fn save_path(id: str, dir: str) -> str {
+    let name = std.text.join(dir.trim_matches("/").split("/").map(segment), "-")
+    "${computer_dir(id)}/${if name.is_empty() { "root" } else { name }}.tar.zst"
+}
+
+/// A record of the newest save set aside (docs/computers.md, "Saves and
+/// what a wake restores"), beside the save exported: `set-aside/`, named
+/// as `save_path` names its records.
+pub fn set_aside_path(id: str, dir: str) -> str {
+    let file = save_path(id, dir)
+    let name = base.last_part(file, "/")
+    "${computer_dir(id)}/set-aside/$name"
+}
+
+/// `path` as the JSON file in `dir` names it: relative to that folder (a
+/// manifest's to the root, a meta's to its fragment's or computer's).
+pub fn within(path: str, dir: str) -> str {
+    let rest = (try path.strip_prefix(dir)).ok().and_then({ move r => (try r.strip_prefix("/")).ok() })
+    "${(base.must(rest, "a file named is under the folder that names it"))}"
+}
+
+/// A name made one path segment: ASCII letters, digits, `.`, `_` and `-`
+/// as they are, any other byte as `%XX` (so `.`, `..` and the empty name,
+/// which name no file, are written `%2E`, `%2E%2E` and `%`).
+pub fn segment(name: str) -> str {
+    if name.is_empty() {
+        return "%"
+    }
+    if name == "." || name == ".." {
+        return name.replace(".", "%2E")
+    }
+    let out = ""
+    for b in base.bytes(name) {
+        match b {
+            n if (n >= 'A' && n <= 'Z' || n >= 'a' && n <= 'z' || n >= '0' && n <= '9' || n == '.' || n == '_' || n == '-') => out.push(std.text.from_scalar(n.to_u32())),
+            _ => out.push("%${base.fmt(b, "02X")}"),
+        }
+    }
+    out
+}
+
+// ---- tar ----
+
+/// A tar block.
+pub const BLOCK: u64 = 512
+
+/// The archive's end: two empty blocks.
+pub const END: [u8; 1024] = [0; 1024]
+
+/// The largest entry a ustar header's size field holds (11 octal digits,
+/// 8 GiB less a byte); a larger one (a computer's save may be) is named by
+/// a pax `size` record.
+pub const USTAR_SIZE_MAX: u64 = 0o777_7777_7777
+
+/// The zeros after an entry's `size` bytes, to its block's end.
+pub fn padding(size: u64) -> u64 {
+    ((BLOCK - size % BLOCK) % BLOCK)
+}
+
+/// An entry's header: one ustar block, or, for a path ustar cannot hold
+/// (past its 100 + 155 bytes, or not ASCII) or a size past its field's, a
+/// pax header naming them first. A regular file, `0644`, modified at
+/// `mtime_s`.
+pub fn header(path: str, size: u64, mtime_s: u64) -> Vec<u8> {
+    assert !path.is_empty() && !path.starts_with("/") && !path.split("/").any({ s => s.is_empty() || s == "." || s == ".." }) // an entry's path is relative, with no empty, . or .. segment: {path:?}
+    let fits = size <= USTAR_SIZE_MAX
+    if fits && ustar_split(path) is .Some((prefix, name)) {
+        return ustar(name, prefix, size, mtime_s, '0')
+    }
+    // a pax header: its records name the path in UTF-8 and, past ustar's
+    // field, the size (the entry's own header then says 0)
+    let record = match fits {
+        true => pax_record("path", path),
+        false => "${pax_record("path", path)}${pax_record("size", "$size")}",
+    }
+    let size = if fits { size } else { 0 }
+    let out = ustar("$ROOT/PaxHeader", "", record.len(), mtime_s, 'x')
+    out.append_cloned(std.bytes.of_str(record))
+    out.append_move(Vec.filled(padding(record.len()), 0u8))
+    // what a reader without pax finds: the path's ASCII, cut to fit
+    let plain: str = base.map_chars(path, { c => if c >= 0x20 && c < 0x7f { c } else { std.text.Char(0x5f) } })
+    let cut = plain[plain.len().saturating_sub(100)..]
+    out.append_move(ustar(base.trim_start(cut, "/"), "", size, mtime_s, '0'))
+    assert out.len() % BLOCK == 0 // a header is whole blocks
+    out
+}
+
+/// A path as ustar holds one: all of it as its name (at most 100 bytes), or
+/// split at a `/` into a prefix (at most 155) and a name; `None` when it
+/// cannot be, or is not ASCII.
+pub fn ustar_split(path: str) -> Option<(str, str)> {
+    if base.bytes(path).any({ b => b >= 0x80 || b < 0x20 || b == 0x7f }) {
+        return .None
+    }
+    if path.len() <= 100 {
+        return .Some(("", "$path"))
+    }
+    let bytes = base.bytes(path)
+    let i = 0
+    while i < bytes.len() {
+        let after = bytes.len() - i - 1
+        if bytes[i] == '/' && i <= 155 && after <= 100 && after > 0 {
+            return .Some((path[..i].clone(), path[i + 1..].clone()))
+        }
+        i += 1
+    }
+    .None
+}
+
+/// One pax record, `<length> <key>=<value>\n`, its length counting itself.
+pub fn pax_record(key: str, value: str) -> str {
+    let rest = key.len() + value.len() + 3
+    let len = rest + 1
+    // bounded: the length's digits settle within two rounds
+    for _ in 0..3 {
+        let total = rest + "$len".len()
+        if total == len {
+            break
+        }
+        len = total
+    }
+    let record = "$len $key=$value\n"
+    assert record.len() == len // a pax record's length counts itself
+    record
+}
+
+/// `bytes` over a block's own, from `at`.
+priv fn put(mut h: Vec<u8>, at: u64, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        h[at + i] = bytes[i]
+    }
+}
+
+pub fn ustar(name: str, prefix: str, size: u64, mtime_s: u64, kind: u8) -> Vec<u8> {
+    assert name.len() <= 100 && prefix.len() <= 155 // ustar's fields hold them
+    let h: Vec<u8> = Vec.filled(BLOCK, 0u8)
+    put(mut h, 0, base.bytes(name))
+    put(mut h, 100, b"0000644\0")
+    put(mut h, 108, b"0000000\0")
+    put(mut h, 116, b"0000000\0")
+    put(mut h, 124, base.bytes("${base.fmt(size, "011o")}\0"))
+    put(mut h, 136, base.bytes("${base.fmt(std.num.min(mtime_s, USTAR_SIZE_MAX), "011o")}\0"))
+    put(mut h, 148, b"        ")
+    h[156] = kind
+    put(mut h, 257, b"ustar\0")
+    put(mut h, 263, b"00")
+    put(mut h, 345, base.bytes(prefix))
+    let sum = h.fold(0u32, { sum, b => sum + b.to_u32() })
+    put(mut h, 148, base.bytes("${base.fmt(sum, "06o")}\0 "))
+    h
+}
+
+// ---- the parts ----
+
+/// What the build holds of the archive that is not uploaded yet: whole
+/// parts leave it as they fill (`full`), all the same size, and its last,
+/// smaller one leaves it at the end. It is what each alarm keeps between
+/// alarms, so it is never more than a part.
+@derive(Default)
+pub struct Tail {
+    pub part: u64,
+    pub bytes: Vec<u8>,
+}
+
+pub fn Tail.new(part: u64, move kept: Vec<u8>) -> Tail {
+    assert part > 0 && kept.len() < part // a tail kept is less than a part
+    Tail { part, bytes: kept }
+}
+
+/// Takes `data`, answering the whole parts it filled, in order.
+pub fn Tail.push(mut me: Tail, data: [u8]) -> Vec<Vec<u8>> {
+    me.bytes.append_move(data.to_vec())
+    let parts: Vec<Vec<u8>> = Vec.with_capacity(me.bytes.len() / me.part)
+    // bounded: each round takes a part's bytes
+    while me.bytes.len() >= me.part {
+        let rest = seq.split_off(mut me.bytes, me.part)
+        parts.push(std.mem.replace(mut me.bytes, rest))
+    }
+    assert me.bytes.len() < me.part && parts.all({ p => p.len() == me.part }) // only whole parts leave, and less than one stays
+    parts
+}
+
+pub fn Tail.len(me: Tail) -> u64 {
+    me.bytes.len()
+}
+
+pub fn Tail.is_empty(me: Tail) -> bool {
+    me.bytes.is_empty()
+}
+
+/// What it holds: kept between alarms, or the archive's last part.
+pub fn Tail.bytes(me: Tail) -> [u8] from { me } {
+    me.bytes
+}
+
+pub fn Tail.into_bytes(move me: Tail) -> Vec<u8> {
+    me.bytes
+}
+
+// ---- starting one ----
+
+/// An export a person's list keeps, as a press reads it.
+@derive(Eq)
+pub struct Begun {
+    pub id: str,
+    pub started_at: i64,
+    pub building: bool,
+}
+
+/// What a press of "Export everything" does.
+@derive(Eq)
+pub enum Start {
+    /// One is building: the same one, nothing started.
+    Replay(str),
+    /// `limits::PER_DAY` started in the last 24 hours: the next may start at `next_at`.
+    Refused { next_at: i64 },
+    /// A new one.
+    New,
+}
+
+/// What a press does, at `now`, given what the list keeps.
+pub fn start(begun: [Begun], now: i64) -> Start {
+    if seq.find(begun, { b => b.building }) is .Some(b) {
+        return Start.Replay(b.id.clone())
+    }
+    let recent: Vec<i64> = seq.map(begun, { b => b.started_at }).filter({ at => at > now - fragment.core.export.limits.DAY_MS })
+    if recent.len() >= fragment.core.export.limits.PER_DAY {
+        recent.sort_unstable()
+        // the day's oldest leaves the window first
+        return Start.Refused { next_at: recent[recent.len() - fragment.core.export.limits.PER_DAY] + fragment.core.export.limits.DAY_MS }
+    }
+    Start.New
+}
+
+/// What an export does after a look at a disk's save (a computer on a disk
+/// keeps none of its own: `limits::COMPUTER_WAIT_MS`): look `Again` after a
+/// wait; it came (`Done`); or `GiveUp`, its wait from the first look run
+/// out, and `drop` the ask when this look woke the computer for it (an
+/// ask it would otherwise take later, for no one).
+@derive(Copy, Eq)
+pub enum ComputerLook {
+    Again,
+    Done,
+    GiveUp { drop: bool },
+}
+
+/// `ComputerLook` for a look that answered `pending` (or not), `waited_ms`
+/// from the first look as it answered, made `woke` (within the wait, so it
+/// may have asked and woken).
+pub fn computer_look(pending: bool, waited_ms: i64, woke: bool) -> ComputerLook {
+    match (pending, waited_ms < fragment.core.export.limits.COMPUTER_WAIT_MAX_MS) {
+        (false, _) => ComputerLook.Done,
+        (true, true) => ComputerLook.Again,
+        (true, false) => ComputerLook.GiveUp { drop: woke },
+    }
+}
+
+/// The wait before a part's next try: 5 s, doubling, at most 5 minutes.
+pub fn retry_ms(attempt: u32) -> i64 {
+    std.num.min((5_000i64 << std.num.min(attempt, 6).to_i64()), 300_000)
+}
+
+// ---- what it says ----
+
+/// `manifest.json`: what the archive holds, and whose it is.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Manifest {
+    pub format: str,
+    pub version: u32,
+    pub deployment: Deployment,
+    /// When the export began (ms), and as an RFC 3339 time.
+    pub made_at: i64,
+    pub made: str,
+    pub export: str,
+    pub person: Person,
+    /// The person's agents (their npubs).
+    pub agents: Vec<str>,
+    pub fragments: Vec<Listed>,
+    pub computers: Vec<ComputerListed>,
+    /// Fragments others own that the person, or an agent of theirs, is in:
+    /// named, never copied.
+    pub shared_with_me: Vec<Shared>,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Deployment {
+    pub id: str,
+    pub platform: str,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Person {
+    pub npub: str,
+    pub email: Option<str>,
+}
+
+/// A fragment the archive holds.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Listed {
+    pub name: str,
+    pub kind: fragment.proto.FragmentKind,
+    pub title: Option<str>,
+    /// Whose it is: the person, or an agent of theirs.
+    pub owner: str,
+    /// Its folder in the archive.
+    pub path: str,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct ComputerListed {
+    pub id: str,
+    pub path: str,
+}
+
+/// A fragment someone else owns, shared with the person or their agent.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Shared {
+    pub name: str,
+    pub kind: fragment.proto.FragmentKind,
+    pub title: Option<str>,
+    /// Its owner (an npub), as its status names them; `None` when it would
+    /// not say (it was deleted meanwhile).
+    pub owner: Option<str>,
+    pub role: fragment.proto.Role,
+    /// Whose membership it is: the person's, or an agent's (its npub).
+    pub member: str,
+}
+
+/// Something of a fragment's (or a computer's) the export could not take,
+/// and why: a refusal (an agent's fragment's invites, which only its owner
+/// reads) or what is not there (no app code, so no database).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Skipped {
+    pub part: str,
+    pub why: str,
+}
+
+/// A part of a fragment exported, and its file in the archive.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Counted {
+    pub name: str,
+    pub count: u64,
+    pub file: str,
+}
+
+/// A fragment's `meta.json`. `status`, `members`, `invites` and `channels`
+/// are what its owner reads at those routes (docs/api.md, Control API),
+/// less every token: `shareLink` and `inboxToken` say only whether they are.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct FragmentMeta {
+    pub name: str,
+    pub kind: fragment.proto.FragmentKind,
+    pub title: Option<str>,
+    /// The blessed template it runs (`chat`, `agent`, `brain`, `skills`), if one.
+    pub template: Option<str>,
+    pub npub: Option<str>,
+    pub owner: Option<str>,
+    pub visibility: Option<fragment.proto.Visibility>,
+    /// Its share link opens it (`link` or `public`, with a token).
+    pub share_link: bool,
+    /// It has an inbox token (its webhooks' door).
+    pub inbox_token: bool,
+    pub pins: Option<fragment.proto.Pins>,
+    /// The code live runs (`code.id` of status), and why the newest was not installed.
+    pub code: Option<str>,
+    pub code_error: Option<str>,
+    /// Its members as its owner's share sheet shows them: a person with
+    /// their email and their agents (a share is a person's and their
+    /// agents'), an agent with its name (its label), its title and its owner's email.
+    pub members: Vec<std.json.Value>,
+    /// The invites waiting on an email.
+    pub invites: Vec<std.json.Value>,
+    /// Its secrets' names: their values never leave.
+    pub secrets: Vec<str>,
+    /// Its scheduled records, as its viewers list them (docs/api.md,
+    /// "Scheduled records"); absent when it has none.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub schedules: Vec<std.json.Value>,
+    /// Its files at `ref` (main's commit), and their bytes.
+    pub files: FilesCounted,
+    /// Its app's tables, their rows counted; `None` without app code.
+    pub database: Option<Vec<Counted>>,
+    /// Its channels, their records counted.
+    pub channels: Vec<Counted>,
+    /// Its blobs its records attach, by SHA-256, and their sizes.
+    pub blobs: Vec<BlobCounted>,
+    pub transcript: Option<str>,
+    pub skipped: Vec<Skipped>,
+}
+
+@derive(Default, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct FilesCounted {
+    @std.Json(rename: "ref")
+    @shape.Serde(rename: "ref")
+    pub reference: Option<str>,
+    pub count: u64,
+    pub bytes: u64,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct BlobCounted {
+    pub sha256: str,
+    pub size: u64,
+}
+
+/// A computer's `meta.json`: its view as its owner reads it, and the save
+/// exported (`None`: it was never saved), each record's file beside it.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct ComputerMeta {
+    pub view: std.json.Value,
+    pub save: Option<SaveExported>,
+    /// The newest save set aside, when one is kept: newer files than the
+    /// save exported may be in it (its newest save did not fit its disk,
+    /// or an operator started it from an older one).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub set_aside: Option<SaveExported>,
+    pub skipped: Vec<Skipped>,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct SaveExported {
+    pub number: u64,
+    pub id: str,
+    pub at: i64,
+    pub generation: u64,
+    pub held: bool,
+    /// Each `DirectoryBackup` record (`{id, dir, size, sha256, format}`) and its file.
+    pub records: Vec<std.json.Value>,
+}
+
+/// A JSON file's bytes, as the archive holds it: pretty, and ending in a newline.
+pub fn json_file<T: shape.Serde>(v: T) -> Vec<u8> {
+    let bytes = shape.pretty_bytes(v)
+    bytes.push('\n')
+    bytes
+}
+
+// ---- time ----
+
+/// `ms` as an RFC 3339 time, to the second, in UTC.
+pub fn rfc3339(ms: i64) -> str {
+    let (y, mo, d, h, mi, s) = clock(ms)
+    "${base.fmt(y, "04")}-${base.fmt(mo, "02")}-${base.fmt(d, "02")}T${base.fmt(h, "02")}:${base.fmt(mi, "02")}:${base.fmt(s, "02")}Z"
+}
+
+/// `ms` as a person reads a time: `2026-10-13 14:02 UTC`.
+pub fn readable(ms: i64) -> str {
+    let (y, mo, d, h, mi, _) = clock(ms)
+    "${base.fmt(y, "04")}-${base.fmt(mo, "02")}-${base.fmt(d, "02")} ${base.fmt(h, "02")}:${base.fmt(mi, "02")} UTC"
+}
+
+pub fn clock(ms: i64) -> (i64, u32, u32, i64, i64, i64) {
+    let s = std.i64.div_floor(ms, 1000)
+    let (y, mo, d) = fragment.core.cron.civil(std.i64.div_floor(s, 86_400))
+    let t = std.i64.rem_floor(s, 86_400)
+    (y, mo, d, t / 3600, t / 60 % 60, t % 60)
+}
+
+// ---- a chat's transcript ----
+
+/// Who a principal is, as a transcript names them: a member's email or an
+/// agent's name, a short npub for anyone the fragment no longer names.
+/// `members` holds the fragment's members (`principal -> owner` for agents,
+/// `None` for people) so relayed and room-heard records are honored only from
+/// the keys that may carry them.
+@derive(Default)
+pub struct Names {
+    pub display: sorted.Map<str, str>,
+    pub members: sorted.Map<str, Option<str>>,
+}
+
+pub fn Names.of(me: Names, principal: str) -> str {
+    if me.display.get_view(principal) is .Some(n) {
+        return "$n"
+    }
+    if principal == "platform" {
+        return "Fragment"
+    }
+    if principal.starts_with("anon:") {
+        return "A visitor"
+    }
+    let shown = fragment.core.npub.display(principal)
+    match shown.len() {
+        n if n > 20 => "${shown[..12]}…${shown[n - 6..]}",
+        _ => shown,
+    }
+}
+
+pub fn Names.relayed_owner(me: Names, principal: str, author: Option<str>, body: std.json.Value) -> Option<(str, str)> {
+    if (author is .Some(a) && a != "door") || me.members.is_empty() {
+        return .None
+    }
+    if !js.at(body, "heard").is_null() {
+        return .None
+    }
+    let r = js.at(body, "relayed")
+    let via = js.at(r, "via").as_str()?
+    let target = js.at(r, "for").as_str()?
+    if !fragment.core.connectors.id_ok(via) || !fragment.core.npub.is_identity(target) {
+        return .None
+    }
+    let allowed = match me.members.get_view(principal) {
+        .None => true,
+        .Some(.Some(owner)) => owner == target,
+        .Some(.None) => false,
+    }
+    if allowed { .Some((via, target)) } else { .None }
+}
+
+/// Someone a door heard: only on a record the platform stamped a door's,
+/// as the bridge runs it (docs/chat-records.md, "A message heard in a room").
+pub fn Names.heard_speaker(me: Names, principal: str, author: Option<str>, body: std.json.Value) -> Option<(str, str)> {
+    if !by_door(author) || me.members.is_empty() {
+        return .None
+    }
+    if !fragment.core.npub.is_identity(principal) || me.members.contains(principal) {
+        return .None
+    }
+    if !js.at(body, "relayed").is_null() {
+        return .None
+    }
+    let h = js.at(body, "heard")
+    let via = js.at(h, "via").as_str()?
+    let from = js.at(h, "from").as_str()?
+    if !fragment.core.connectors.id_ok(via) || !door_token(from, 128) {
+        return .None
+    }
+    let name = one_line(js.at(h, "name").as_str()?)
+    if name.is_empty() {
+        return .None
+    }
+    .Some((via, cut_chars(name, NAME_MAX_CHARS)))
+}
+
+/// Whether the platform stamped a record a door's.
+priv fn by_door(author: Option<str>) -> bool {
+    author is .Some(a) && a == "door"
+}
+
+/// One record of a chat, as the transcript reads it.
+pub struct Said {
+    pub channel: str,
+    pub seq: i64,
+    pub at: i64,
+    pub principal: str,
+    pub author: Option<str>,
+    pub body: std.json.Value,
+}
+
+/// Where it falls in the transcript: by time, a message before the
+/// work of the same moment, then by its place in its channel.
+pub fn Said.order(me: Said) -> (i64, bool, i64) {
+    (me.at, me.channel != "chat", me.seq)
+}
+
+/// The transcript's first lines.
+pub fn transcript_head(name: str, title: Option<str>, made_at: i64) -> str {
+    let shown = if title is .Some(t) && !base.trim(t).is_empty() { "$t" } else { "$name" }
+    "# ${one_line(shown)}\n\nThe conversation in $name, as its records hold it (`channels/chat.jsonl` and\n`channels/work.jsonl`), exported ${readable(made_at)}. Times are UTC; a file attached is in\n`blobs/`, named by its SHA-256.\n"
+}
+
+/// A text the record's body names, or none.
+priv fn word(body: std.json.Value, k: str) -> str {
+    js.at(body, k).as_str() ?? ""
+}
+
+/// What one record adds to a transcript (docs/chat-records.md), or nothing
+/// for a record a person never reads there (a turn's claim, a menu, a
+/// page's own kinds).
+pub fn transcript_part(r: Said, names: Names) -> Option<str> {
+    let who = names.of(r.principal)
+    let when = readable(r.at)
+    match r.channel {
+        "chat" => {
+            // no kind (or one that is no text) is a message
+            match js.at(r.body, "kind").as_str() ?? "message" {
+                "message" => {
+                    let text = r.body.as_str() ?? word(r.body, "text")
+                    let files = attachments(r.body)
+                    if base.trim(text).is_empty() && files.is_empty() {
+                        return .None
+                    }
+                    let is_turn = js.at(r.body, "turn").is_str()
+                    let room = if is_turn { RoomParsed.Absent } else { parse_room(r.body) }
+                    let speaker = one_line(who)
+                    let origin = ""
+                    let has_room = false
+                    if is_turn {
+                        // an agent's own answer
+                    } else if room is .Valid(place) && names.heard_speaker(r.principal, r.author, r.body) is .Some((via, name)) {
+                        speaker = escape_md(name)
+                        origin = " (${door_name(via)} · ${escape_md(place)})"
+                        has_room = true
+                    } else if names.relayed_owner(r.principal, r.author, r.body) is .Some((via, owner)) {
+                        // a relayed message's room only when stamped a door's; a
+                        // malformed one is no one's relay either way (speakers.js)
+                        match room {
+                            .Malformed => {}
+                            .Valid(place) if by_door(r.author) => {
+                                speaker = one_line(names.of(owner))
+                                origin = " (via ${door_name(via)} · ${escape_md(place)})"
+                                has_room = true
+                            }
+                            .Valid(_) | .Absent => {
+                                speaker = one_line(names.of(owner))
+                                origin = " (via ${door_name(via)})"
+                            }
+                        }
+                    }
+                    let out = "\n**$speaker**$origin · $when\n\n"
+                    if has_room {
+                        let ctx = parse_context(r.body)
+                        if !ctx.is_empty() {
+                            for (who, line) in ctx {
+                                out.push("> **${escape_md(who)}:** ${escape_md(line)}\n")
+                            }
+                            out.push("\n")
+                        }
+                    }
+                    if !base.trim(text).is_empty() {
+                        out.push(base.trim_right(text))
+                        out.push("\n")
+                    }
+                    for f in files {
+                        out.push(f)
+                    }
+                    .Some(out)
+                }
+                "stop" => .Some("\n*${one_line(who)} stopped a turn · $when*\n"),
+                "prompt_response" => {
+                    let said = if word(r.body, "text").is_empty() { "" } else { ": ${one_line(word(r.body, "text"))}" }
+                    .Some("\n*${one_line(who)} answered ${code(word(r.body, "option"))}$said · $when*\n")
+                }
+                "command" => .Some("\n**${one_line(who)}** · $when\n\n${code(base.trim_right("/${word(r.body, "command")} ${word(r.body, "args")}"))}\n"),
+                _ => .None,
+            }
+        }
+        "work" => {
+            let kind = js.at(r.body, "kind").as_str()?
+            let line = match kind {
+                "turn.step" => {
+                    let verb = match word(r.body, "category") {
+                        "shell" => "ran",
+                        "web" => "searched the web for",
+                        "read" => "read",
+                        "write" => "wrote",
+                        "browser" => "used the browser:",
+                        "image" => "made an image:",
+                        "delegate" => "handed off",
+                        "memory" => "changed its memory:",
+                        _ => "used",
+                    }
+                    let what = if word(r.body, "args").is_empty() { word(r.body, "tool") } else { word(r.body, "args") }
+                    let failed = if js.at(r.body, "ok").as_bool() == .Some(false) { " (it failed)" } else { "" }
+                    "${one_line(who)} $verb ${code(what)}$failed"
+                }
+                "turn.prompt" => {
+                    let options: Vec<str> = seq.filter_map(js.items(js.at(r.body, "options")), { x => js.at(x, "label").as_str() })
+                    "${one_line(who)} asked: ${one_line(word(r.body, "text"))} (${std.text.join(options, " / ")})"
+                }
+                "turn.prompt.closed" => match word(r.body, "outcome") {
+                    "answered" => "Answered ${code(word(r.body, "option"))} by ${names.of(word(r.body, "by"))}",
+                    "expired" => "The question expired",
+                    _ => "The question was stopped",
+                },
+                "turn.notice" => "${one_line(who)}: ${one_line(word(r.body, "text"))}",
+                "turn.end" => match word(r.body, "outcome") {
+                    "error" => "${one_line(who)}'s turn ended: ${one_line(word(r.body, "error"))}",
+                    "stopped" => "${one_line(who)}'s turn was stopped",
+                    _ => return .None,
+                },
+                _ => return .None,
+            }
+            .Some("\n> $line · $when\n")
+        }
+        _ => .None,
+    }
+}
+
+/// A record's attachments (docs/chat-records.md), each a line naming its file.
+pub fn attachments(body: std.json.Value) -> Vec<str> {
+    seq.filter_map(js.items(js.at(body, "attachments")), { a => attachment(a) })
+}
+
+priv fn attachment(a: std.json.Value) -> Option<str> {
+    let sha = js.at(a, "sha256").as_str()?
+    if !fragment.core.blob.valid_sha(sha) {
+        return .None
+    }
+    let name = if js.at(a, "name").as_str() is .Some(n) { one_line(n) } else { sha[..12].clone() }
+    let kind = js.at(a, "type").as_str() ?? "a file"
+    .Some("\nAttached: [$name](blobs/$sha) (${one_line(kind)})\n")
+}
+
+/// A text on one line, for a line of markdown.
+pub fn one_line(text: str) -> str {
+    let flat: str = base.map_chars(text, { c => if base.is_control(c) { std.text.Char(0x20) } else { c } })
+    std.text.join(base.words(flat), " ")
+}
+
+/// Escapes inline Markdown and HTML metacharacters so untrusted outside display
+/// names, room names, and quoted context cannot break transcript formatting or
+/// inject links, images, or raw HTML.
+pub fn escape_md(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if (c is '\\' | '`' | '*' | '_' | '[' | ']' | '(' | ')' | '<' | '>' | '!' | '~' | '|') {
+            out.push("\\")
+        }
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+pub fn cut_chars(text: str, max: u64) -> str {
+    let head = base.first_chars(text, max)
+    if head.len() == text.len() {
+        head
+    } else {
+        "${base.first_chars(head, max.saturating_sub(1))}…"
+    }
+}
+
+pub fn door_name(via: str) -> str {
+    match via {
+        "simplex" => "SimpleX",
+        "telegram" => "Telegram",
+        "slack" => "Slack",
+        other => "$other",
+    }
+}
+
+/// A door's id for a room (at most 64) or a speaker (at most 128), by the
+/// record's own rule (docs/chat-records.md, "A message heard in a room"),
+/// as the bridge and the chat page read it.
+pub fn door_token(s: str, max: u64) -> bool {
+    !s.is_empty() && s.len() <= max && base.bytes(s).all({ b => std.text.is_ascii_alnum(b) || (b is '.' | '_' | '-') })
+}
+
+/// A name a door gives (a room's, a speaker's), cut at this many characters.
+pub const NAME_MAX_CHARS: u64 = 60
+
+pub enum RoomParsed {
+    Absent,
+    Malformed,
+    Valid(str),
+}
+
+pub fn parse_room(body: std.json.Value) -> RoomParsed {
+    let r = js.at(body, "room")
+    if r.is_null() {
+        return RoomParsed.Absent
+    }
+    if !r.is_object() { return RoomParsed.Malformed }
+    let id = js.at(r, "id").as_str() ?? ""
+    if !door_token(id, 64) {
+        return RoomParsed.Malformed
+    }
+    let named = js.at(r, "name")
+    if !named.is_null() && !named.is_str() {
+        return RoomParsed.Malformed
+    }
+    let name = cut_chars(one_line(named.as_str() ?? ""), NAME_MAX_CHARS)
+    // `thread` is the door's own, for its replies: read by no one here
+    RoomParsed.Valid(if name.is_empty() { id } else { name })
+}
+
+pub fn parse_context(body: std.json.Value) -> Vec<(str, str)> {
+    let max_messages: u64 = 20
+    let max_bytes: u64 = 16 * 1024
+    let items = js.items(js.at(body, "context"))
+    if items.is_empty() || items.len() > max_messages {
+        return []
+    }
+    let bytes = 0u64
+    let out: Vec<(str, str)> = Vec.with_capacity(items.len())
+    for c in items {
+        let .Some(raw_name) = js.at(c, "name").as_str() else { return [] }
+        let .Some(raw_text) = js.at(c, "text").as_str() else { return [] }
+        let at = js.at(c, "at")
+        if !at.is_null() && at.as_i64().is_none() {
+            return []
+        }
+        let name = one_line(raw_name)
+        let text = one_line(raw_text)
+        if name.is_empty() || text.is_empty() {
+            return []
+        }
+        bytes = bytes.saturating_add(raw_name.len()).saturating_add(raw_text.len())
+        if bytes > max_bytes {
+            return []
+        }
+        out.push((cut_chars(name, NAME_MAX_CHARS), cut_chars(text, 4000)))
+    }
+    out
+}
+
+/// A code span around `text`, fenced past any run of backticks in it.
+pub fn code(text: str) -> str {
+    let text = one_line(text)
+    let run = 0u64
+    let longest = 0u64
+    for c in base.bytes(text) {
+        run = if c == '`' { run + 1 } else { 0 }
+        longest = std.num.max(longest, run)
+    }
+    let fence = std.text.repeat("`", longest + 1)
+    let pad = if text.starts_with("`") || text.ends_with("`") { " " } else { "" }
+    "$fence$pad$text$pad$fence"
+}
+
+// ---- the README ----
+
+// `README.md` (`readme_path`): the archive's layout and every format in
+// it, the same in every export (its manifest says whose, from where, and
+// when). Its text is `export_readme.md`, a release file in the Worker's
+// Static Assets (crates/templates, `EXPORT_README`), which the cell reads
+// as it writes an archive: not compiled into the cell's Wasm (its budget:
+// FIN-327).
+

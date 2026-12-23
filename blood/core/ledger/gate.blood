@@ -1,0 +1,214 @@
+/// The gate's cache (docs/ledger.md, "The gate"): what a person's ledger
+/// last answered a question a spend asks before it starts (`may_spend`, or
+/// `fragment_open` of a fragment they own), kept by each isolate, so a paid
+/// call or a write waits on the ledger at most once a `STANDING_CACHE_MS`,
+/// never on every call (decision 62).
+///
+/// Off the call path (Paul, 2026-11-01: "prioritize user experience over
+/// nickel-and-diming"): an agent's paid call waits on no ledger unless this
+/// isolate last heard its question refused (`Gate::step`), or is asking it
+/// beside another call. Otherwise it starts at once and the ledger is asked
+/// beside it, its answer kept for the next call: a refusal stops the call
+/// after the one that taught it.
+///
+/// A cache, so its contract. Source: the person's ledger (its
+/// `/may-spend` and `/fragment-open` routes). Invalidation: time alone, and
+/// a test fleet's `forget-standing` lever, which forgets every answer.
+/// Stale reads: for up to `STANDING_CACHE_MS` after a person's standing
+/// changes, an isolate answers as it last heard: a person out of credit
+/// spends on for up to a minute more (what it spends is charged: meters
+/// always record), and one who topped up waits up to a minute for their
+/// agents (Paul, 2026-10-21: "'overspend by whatever is in flight during
+/// the cache window' is a small price to pay"). A refusal is kept as an
+/// answer is. A ledger that does not answer is no answer: the spend goes
+/// on, and nothing is kept, so the next one asks again.
+namespace fragment.core.ledger.gate
+
+/// How long an isolate trusts what a ledger answered its gate.
+pub const STANDING_CACHE_MS: i64 = 60_000
+/// Answers an isolate keeps at once: one per person and question it asked
+/// within the window. Past it, the stale go first, then the oldest.
+pub const GATE_ENTRIES_MAX: u64 = 1_024
+
+/// How long a question is asked beside a call at most (cell ledger.rs
+/// `BESIDE_WAIT_MS`, this value), and so how long it is marked asked
+/// (`Gate::step`): every call on it meanwhile waits for an answer, each
+/// for at most the gate's own wait (`GATE_WAIT_MS`).
+pub const ASKING_MS: i64 = 20_000
+
+// a spend learns its payer's standing within a minute
+priv const HOLDS_1: () = { assert STANDING_CACHE_MS <= 60_000 }
+
+/// What a model call does about one gate question (`Gate::step`).
+@derive(Copy, Eq)
+pub enum Step {
+    /// Allowed within the window: it starts, asking nothing.
+    Go,
+    /// Nothing heard, or an allowance gone stale: it starts at once, and
+    /// the ledger is asked beside it for the next call.
+    GoAndAsk,
+    /// Refused, but longer ago than the window: the ledger is asked first,
+    /// as before (it may have topped up), for at most the gate's wait. So
+    /// is a question being asked beside a call now: one call goes while it
+    /// is asked, and the rest wait for its answer.
+    AskFirst,
+    /// Refused within the window: it does not start.
+    Refuse(fragment.core.ledger.Refused),
+}
+
+/// One question's answer, and when it was heard (the isolate's clock).
+priv struct Seen {
+    priv key: str,
+    priv at_ms: i64,
+    priv answer: Result<(), fragment.core.ledger.Refused>,
+}
+
+/// What each question was last answered. A list searched whole (at most
+/// `GATE_ENTRIES_MAX`, a few microseconds), not a map: the cell's Wasm is
+/// held to a budget, and a map's code costs more of it.
+@derive(Default)
+pub struct Gate {
+    priv seen: Vec<Seen>,
+    /// Questions asked beside a call (`Step::GoAndAsk`), and since when:
+    /// at most one per question, gone once it is heard (`heard`).
+    priv asking: Vec<(str, i64)>,
+}
+
+priv fn fresh_at(at_ms: i64, now_ms: i64) -> bool {
+    (((now_ms - at_ms)) >= 0 && ((now_ms - at_ms)) < STANDING_CACHE_MS)
+}
+
+/// Whether a question marked asked at `at_ms` is still being asked.
+priv fn asked_at(at_ms: i64, now_ms: i64) -> bool {
+    now_ms - at_ms >= 0 && now_ms - at_ms < ASKING_MS
+}
+
+pub fn Gate.new() -> Gate {
+    Gate { seen: [], asking: [] }
+}
+
+/// The answer to `key` heard less than `STANDING_CACHE_MS` before
+/// `now_ms`. A clock that runs backwards makes it stale, never fresher.
+pub fn Gate.fresh(me: Gate, key: str, now_ms: i64) -> Option<Result<(), fragment.core.ledger.Refused>> {
+    let seen = me.seen.find({ s => s.key == key })?
+    if fresh_at(seen.at_ms, now_ms) { .Some(seen.answer) } else { .None }
+}
+
+/// What a paid call does about `key` at `now_ms`: only a question
+/// last heard refused, or being asked beside another call, waits on the
+/// ledger. A stale refusal is kept until the bound needs its room
+/// (`heard`), so it is read here. A call that goes and asks marks its
+/// question asked, for at most `ASKING_MS`, so a burst on a cold gate
+/// starts one call, never all of them.
+pub fn Gate.step(mut me: Gate, key: str, now_ms: i64) -> Step {
+    if me.seen.find({ s => s.key == key }) is .Some(seen) {
+        if fresh_at(seen.at_ms, now_ms) {
+            return match seen.answer {
+                .Ok(_) => Step.Go,
+                .Err(why) => Step.Refuse(why),
+            }
+        }
+        if seen.answer.is_err() {
+            return Step.AskFirst
+        }
+    }
+    if me.asking.any({ pair => pair.0 == key && asked_at(pair.1, now_ms) }) {
+        return Step.AskFirst
+    }
+    me.asking.retain({ pair => pair.0 != key && asked_at(pair.1, now_ms) })
+    if me.asking.len() >= GATE_ENTRIES_MAX {
+        let _ = try me.asking.swap_remove(0)
+    }
+    me.asking.push((key.clone(), now_ms))
+    assert me.asking.len() <= GATE_ENTRIES_MAX // the gate marks at most GATE_ENTRIES_MAX questions asked
+    Step.GoAndAsk
+}
+
+/// The answers kept for `person`'s questions (keys `<person> …`) that
+/// are fresh at `now_ms`: a test fleet's lever (`gate-heard`) waits on
+/// one heard beside a call.
+pub fn Gate.heard_for(me: Gate, person: str, now_ms: i64) -> Vec<Result<(), fragment.core.ledger.Refused>> {
+    let prefix = "$person "
+    me.seen.filter({ s => s.key.starts_with(prefix) && fresh_at(s.at_ms, now_ms) }).map({ s => s.answer })
+}
+
+/// What the ledger said to `key`, asked at `now_ms` (`None`: it did not
+/// answer, or not as a ledger does), as the spend reads it: a refusal
+/// stops it, anything else lets it start. An answer is kept; no answer
+/// is not, so the next spend asks again, and lets the spend start
+/// unless another ask heard a fresh answer meanwhile (an ask beside a
+/// call, while this one waited): that answer is this spend's too.
+pub fn Gate.heard(mut me: Gate, key: str, answer: Option<Result<(), fragment.core.ledger.Refused>>, now_ms: i64) fails { fragment.core.ledger.Refused } {
+    // asked: the calls that waited on it go as it says, or ask again
+    me.asking.retain({ pair => pair.0 != key })
+    let .Some(answer) = answer else { return said(me.fresh(key, now_ms) ?? .Ok(()))? }
+    if me.seen.find_index({ s => s.key == key }) is .Some(i) {
+        me.seen[i].at_ms = now_ms
+        me.seen[i].answer = answer
+        return said(answer)?
+    }
+    if me.seen.len() >= GATE_ENTRIES_MAX {
+        me.seen.retain({ s => fresh_at(s.at_ms, now_ms) })
+    }
+    if me.seen.len() >= GATE_ENTRIES_MAX {
+        // a full gate holds an answer: the first of the oldest goes
+        let oldest = 0u64
+        for i in 1..me.seen.len() {
+            if me.seen[i].at_ms < me.seen[oldest].at_ms {
+                oldest = i
+            }
+        }
+        let _ = try me.seen.swap_remove(oldest)
+    }
+    me.seen.push(Seen { key: key.clone(), at_ms: now_ms, answer })
+    assert me.seen.len() <= GATE_ENTRIES_MAX // the gate keeps at most GATE_ENTRIES_MAX answers
+    said(answer)?
+}
+
+/// An answer kept as a value, given as a spend reads it.
+priv fn said(answer: Result<(), fragment.core.ledger.Refused>) fails { fragment.core.ledger.Refused } {
+    match answer {
+        .Ok(_) => {}
+        .Err(why) => fail why,
+    }
+}
+
+/// Forgets every answer (a test fleet's `forget-standing`).
+pub fn Gate.forget(mut me: Gate) {
+    me.seen.clear()
+    me.asking.clear()
+}
+
+pub fn Gate.len(me: Gate) -> u64 {
+    me.seen.len()
+}
+
+pub fn Gate.is_empty(me: Gate) -> bool {
+    me.seen.is_empty()
+}
+
+/// A spend's two questions, asked side by side (cell models.rs `gate`):
+/// its payer's `may_spend`, and, when another person owns its fragment,
+/// that owner's `fragment_open`. Neither answer depends on the other, so
+/// neither waits for the other (cold, each wakes a Ledger: FIN-320). Both
+/// must allow; both refusing, the payer's refusal is the one said.
+/// `ask` is the payer's question at `ASK_PAYER` and the owner's at
+/// `ASK_OWNER`, which answers none when there is no owner to ask: one
+/// closure, since Blood hands a worker the closure it was given and no
+/// other.
+pub fn asked_together<E>(ask: (u64) -> Option<Result<(), E>> from {}) -> Result<(), E> needs { std.tasks.Tasks } {
+    let answers = std.tasks.run_workers(2, ask)
+    let owner = base.flat((try answers.pop()).ok())
+    let payer = base.must(base.flat((try answers.pop()).ok()), "the payer is always asked")
+    both_allow(move payer, move owner)
+}
+
+pub const ASK_PAYER: u64 = 0
+pub const ASK_OWNER: u64 = 1
+
+/// What the two answers say together, for a caller that asks them side by
+/// side its own way (the cell's Worker has no `std.tasks`: `worker.join`).
+pub fn both_allow<E>(move payer: Result<(), E>, move owner: Option<Result<(), E>>) -> Result<(), E> {
+    if payer.is_err() { payer } else { owner ?? .Ok(()) }
+}
+

@@ -1,0 +1,35 @@
+namespace fragment.core.blob
+
+priv const SHA: str = "4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393"
+
+test "round trip" {
+    let p = pointer(SHA, 12_345_678)
+    assert p.len() <= POINTER_MAX_BYTES
+    assert parse(std.bytes.of_str(p)) == .Some(Pointer { sha256: SHA.clone(), size: 12_345_678 })
+}
+
+test "not pointers" {
+    for bad in [
+        "",
+        "hello",
+        "${pointer(SHA, 1).trim_end()}",
+        "${pointer(SHA, 1)}extra\n",
+        pointer(SHA, 1).replace("sha256:", "sha1:"),
+        pointer(SHA, 1).replace(SHA, std.text.upper(SHA)),
+        pointer(SHA, 1).replace("size 1", "size x"),
+    ] {
+        assert parse(std.bytes.of_str(bad)) == .None // {bad:?}
+    }
+}
+
+test "served types are passive media" {
+    assert served_type("image/jpeg") == .Some("image/jpeg")
+    assert served_type(" Image/PNG ; q=1") == .Some("image/png")
+    // a voice memo as a browser records it (a chat's: docs/chat-records.md)
+    assert served_type("audio/webm;codecs=opus") == .Some("audio/webm")
+    assert served_type("audio/ogg; codecs=opus") == .Some("audio/ogg")
+    assert served_type("audio/mp4") == .Some("audio/mp4")
+    for active in ["text/html", "image/svg+xml", "text/javascript", "application/xml", "text/css", ""] {
+        assert served_type(active) == .None // {active}
+    }
+}

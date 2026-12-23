@@ -1,0 +1,111 @@
+namespace fragment.bridge.lease
+
+priv fn human(v: str, epoch: u64) -> Lease {
+    Lease { holder: Holder.Human(.Some(v.clone())), since: 1.0, reason: "", epoch }
+}
+
+/// Valid: a person takes the screen and gives it back, each a change of
+/// one epoch, the agent's again after.
+test "take and give are one epoch each" {
+    let fresh = Lease.default()
+    let taken = base.must(take(fresh, "v1", 10.0), "a change")
+    assert (taken.holder.clone(), taken.epoch, taken.since) == (Holder.Human(.Some("v1")), 1, 10.0)
+    assert taken.holder.is("v1") && !taken.holder.is("v2")
+    let given = base.must(give(taken, .Some("v1"), 11.0), "a change")
+    assert (given.holder, given.epoch) == (Holder.Agent, 2)
+    // another viewer takes it from the first: the last to take it wins
+    let stolen = base.must(take(taken, "v2", 12.0), "a change")
+    assert (stolen.holder.said(), stolen.epoch) == (.Some("v2"), 2)
+}
+
+/// Replay: taking what one holds, or giving back what the agent holds,
+/// changes nothing, so no epoch moves under an action admitted before.
+test "a change that changes nothing is none" {
+    assert take(human("v1", 4), "v1", 20.0) == .None
+    assert give(Lease.default(), .Some("v1"), 20.0) == .None
+    assert give(Lease.default(), .None, 20.0) == .None
+}
+
+/// Invalid: a viewer gives back only what it holds (one leaving never
+/// takes the screen from the one who took over after it); a lease no
+/// viewer of this life holds goes back to the agent only when named so.
+test "only the holder gives back" {
+    assert give(human("v2", 3), .Some("v1"), 20.0) == .None
+    assert give(unreadable("lease file corrupt"), .Some("v1"), 20.0) == .None // a viewer never gives back what no viewer holds
+    let stale = base.must(give(unreadable("lease file corrupt"), .None, 20.0), "an earlier life's lease, let go")
+    assert (stale.holder, stale.epoch) == (Holder.Agent, 1)
+    assert give(human("v2", 3), .None, 20.0).map({ move l => l.epoch }) == .Some(4)
+}
+
+/// The file as Hermes writes it reads back; what is no lease is a person
+/// holding, never the agent.
+test "a file reads as hermes reads it" {
+    let hermes = b"{\"holder\": \"human\", \"viewer_id\": \"abc\", \"since\": 1759800000.25, \"reason\": \"log in to X\", \"epoch\": 7}"
+    assert parse(hermes) == Lease { holder: Holder.Human(.Some("abc")), since: 1_759_800_000.25, reason: "log in to X", epoch: 7 }
+    assert parse(b"{\"holder\": \"agent\", \"viewer_id\": null, \"since\": 1.5, \"reason\": \"\", \"epoch\": 2, \"later\": true}").holder == Holder.Agent // a field Hermes adds later is its own
+    let round = human("v1", 9)
+    assert parse(std.bytes.of_str(render(round))) == round
+    // a time read back is the time written, within a millisecond: this
+    // one comes back a bit off (CI, 2026-10-07: the read-back check
+    // refused a lease it had just written whole)
+    let off = Lease { since: 1_791_397_732.459_677_5, ..human("v1", 1) }
+    assert parse(std.bytes.of_str(render(off))).same(off) // {}
+    assert !(Lease { epoch: 2, ..off.clone() }).same(off) && !(Lease { since: off.since + 1.0, ..off.clone() }).same(off)
+    assert render(round).starts_with(r#"{"holder":"human","viewer_id":"v1","since":"#) // Hermes' field order
+    let bads: [[u8]] = [b"", b"[]", b"{}", b"{\"holder\": \"nobody\"}", b"{\"holder\": \"agent\", \"epoch\": \"3\"}", b"{\"holder\": \"agent\", \"epoch\": -1}", b"{\"holder\": \"human\", \"viewer_id\": 5}"]
+    for bad in bads {
+        assert parse(bad).holder == Holder.Human(.Some(UNREADABLE.clone())) // {:?} is no lease
+    }
+    let long = "{\"holder\": \"agent\", \"reason\": \"${std.text.repeat("x", LEASE_FILE_MAX_BYTES)}\"}"
+    assert parse(std.bytes.of_str(long)).holder == Holder.Human(.Some(UNREADABLE.clone()))
+    assert human("v1", 1).holder.said() == .Some("v1")
+    assert Holder.Human(.None).said() == .Some(UNREADABLE.clone()) // a person the lease names no viewer of is someone
+    assert Holder.Agent.said() == .None
+}
+
+priv fn dir(name: str) -> str needs { bridge.All } {
+    let d = paths.join(os.temp_dir(), "bridge-lease-$name-${os.pid()}")
+    let _ = (try files.remove_dir_all(d))
+    base.sure((try files.create_dir_all(paths.join(d, "bot-desktop"))), "it is there")
+    d
+}
+
+/// The file changed under its lock: written whole, read back, its epoch
+/// one on per change; a change that changes nothing writes nothing; a
+/// file that does not read is let go of whole by the next change.
+test "a lease file changes under its lock" {
+    provide { bridge.Host } {
+        let d = dir("change")
+        let f = LeaseFile.new(paths.join(d, "bot-desktop/lease.json"))
+        assert f.read() == Lease.default() // no file: the agent's
+        let (taken, changed) = base.sure((try f.change({ l => take(l, "v1", now_s()) })), "it is there")
+        assert changed && taken.holder.is("v1") && taken.epoch == 1
+        assert f.read().same(taken) // {:?} read back as {:?}
+        assert files.exists(paths.join(d, "bot-desktop/lease.lock")) && !files.exists(paths.join(d, "bot-desktop/lease.json.tmp"))
+        let sig = f.signature()
+        let (again, changed) = base.sure((try f.change({ l => take(l, "v1", now_s()) })), "it is there")
+        assert !changed && again.same(taken) // taken again: no change
+        assert f.signature() == sig // and nothing written
+        let (given, _) = base.sure((try f.change({ l => give(l, .Some("v1"), now_s()) })), "it is there")
+        assert (given.holder, given.epoch) == (Holder.Agent, 2)
+        files.write(paths.join(d, "bot-desktop/lease.json"), b"{torn")?
+        assert f.read().holder.is(UNREADABLE) // a torn lease is a person's
+        let (repaired, _) = base.sure((try f.change({ l => give(l, .None, now_s()) })), "it is there")
+        assert (repaired.holder, repaired.epoch) == (Holder.Agent, 1)
+        let mode = files.metadata(f.path())?.mode & 0o777
+        assert mode == 0o600 // the runtime's own, as Hermes makes it
+        let _ = (try files.remove_dir_all(d))
+    }
+}
+
+/// Invalid: a lease whose directory is not there makes nothing (the
+/// runtime makes its desktop's directory).
+test "no directory makes nothing" {
+    provide { bridge.Host } {
+        let d = dir("nodir")
+        let f = LeaseFile.new(paths.join(d, "missing/lease.json"))
+        assert ((try f.change({ l => take(l, "v1", 1.0) })) is .Err(.NoDirectory(_)))
+        assert !files.exists(paths.join(d, "missing"))
+        let _ = (try files.remove_dir_all(d))
+    }
+}

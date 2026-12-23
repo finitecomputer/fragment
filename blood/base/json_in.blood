@@ -1,0 +1,41 @@
+/// Changes inside a JSON value where they are, nothing else of it copied:
+/// for one that grows large (`js.put` copies the object it puts into).
+namespace js
+
+/// `&mut v["key"]`, handed to `f`: null when the object has no such key,
+/// which it has from then on. `v` is an object.
+pub fn within(mut v: std.json.Value, key: str, f: (mut std.json.Value) -> ()) {
+    match move std.mem.replace(mut v, std.json.Value.Null) {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key {
+                    let held = std.mem.replace(mut values[i], std.json.Value.Null)
+                    f(mut held)
+                    values[i] = held
+                    v = std.json.Value.Object { keys, values }
+                    return
+                }
+            }
+            v = std.json.Value.Object { keys, values }
+            let made = std.json.Value.Null
+            f(mut made)
+            put(mut v, key, made)
+        }
+        _ => base.broken<()>("only an object has keys"),
+    }
+}
+
+/// `list.push(x)`, on a list; whether `v` is one.
+pub fn push(mut v: std.json.Value, move x: std.json.Value) -> bool {
+    match move std.mem.replace(mut v, std.json.Value.Null) {
+        .List { items } => {
+            std.buf.push(mut items, x)
+            v = std.json.Value.List { items }
+            true
+        }
+        other => {
+            v = other
+            false
+        }
+    }
+}

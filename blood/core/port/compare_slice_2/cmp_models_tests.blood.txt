@@ -1,0 +1,187 @@
+namespace fragment.core.models
+
+priv fn upstream(u: Upstream) -> str {
+    fragment.core.cmp.s(u)
+}
+
+priv fn prices(p: Result<Option<fragment.core.price.book.TokenPrices>, base.Oops>) -> str {
+    match p {
+        .Ok(.Some(p)) => fragment.core.cmp.s(p),
+        .Ok(.None) => "none",
+        .Err(e) => "E ${e.says}",
+    }
+}
+
+priv fn place_of(n: Option<u64>) -> str {
+    match n { .None => "-1", .Some(n) => "$n" }
+}
+
+priv fn tprice(p: fragment.core.transcribe.Price) -> str {
+    match p {
+        .Neurons { milli_a_minute } => "n $milli_a_minute",
+        .Usd { micros_a_minute, micros_a_request } => "u $micros_a_minute $micros_a_request",
+    }
+}
+
+priv fn code(n: Named) -> str {
+    match n {
+        .Vision => "v",
+        .Fallback => "f",
+        .Slot(n) => "s$n",
+        .Route(n) => "r$n",
+    }
+}
+
+priv fn of_code(t: str) -> Named {
+    if t == "v" {
+        return .Vision
+    }
+    if t == "f" {
+        return .Fallback
+    }
+    let n = std.num.parse_u8(t[1..t.len()]) ?? base.broken("no place")
+    if t.starts_with("s") { .Slot(n) } else { .Route(n) }
+}
+
+priv fn dump(m: Models) -> str {
+    let slots = seq.map(m.slots, { x =>
+        "${x.name}|${upstream(x.upstream)}|${x.images}|${x.private}|${place_of(x.fallback)}|${fragment.core.cmp.s(x.opts.reasoning)}|${fragment.core.cmp.s(x.opts.max_tokens)}|${prices(try x.upstream.ceiling(550))}|${prices(try x.upstream.own_price(550))}"
+    })
+    let routes = seq.map(seq.numbered(m.routes), { ir =>
+        let (i, r) = (ir.0, ir.1.clone())
+        let c = m.capped(.Route(nums.to_u8(i) ?? 0))
+        let v = m.capped_for(.Vision, .Some(i))
+        let f = m.capped_for(.Fallback, .Some(i))
+        let reached = seq.map(m.reached(i), { ab => "${ab.0}=${ab.1}" })
+        let deep = match m.deep_of(i) { .None => "none", .Some(d) => d.id() }
+        "${r.name}|${fragment.core.cmp.s(r.label)}|${r.slot}|${r.vision}|${place_of(r.deep)}|${c.model.id()} ${c.model.slot} ${c.max_tokens}|${v.model.id()} ${v.max_tokens}|${f.model.id()} ${f.max_tokens}|${std.text.join(reached, ",")}|$deep"
+    })
+    let keys = seq.map(m.cost_keys(), { k => "${k.key} ${k.micros} ${k.per}" })
+    let e = m.embeddings.clone()
+    let t = match m.transcription {
+        .None => "none",
+        .Some(t) => "${upstream(t.upstream)} ${tprice(t.price)} ${t.private}",
+    }
+    "${std.text.join(slots, "\n")}\n${std.text.join(routes, "\n")}\n${m.default} ${fragment.core.cmp.s(m.embeddings_refused())} ${fragment.core.cmp.s(m.transcription_refused())}\n${std.text.join(keys, ",")}\n${m.listed().encode()}\n${fragment.core.cmp.s(m.ids_by_name())}\n${upstream(e.upstream)} ${e.dimensions} ${fragment.core.cmp.s(e.version)} ${e.max_input_tokens} ${e.private} ${fragment.core.cmp.s(e.document_prefix)} ${fragment.core.cmp.s(e.query_prefix)} ${e.inputs_max}\n$t\n${m.priced(fragment.core.cmp.book()).digest()}"
+}
+
+priv fn parse_case(a: Vec<str>) -> str {
+    match (try Models.parse(.Some(a[1].clone()), fragment.core.cmp.book(), a[0] == "1")) {
+        .Ok(m) => "O ${dump(m)}",
+        .Err(e) => "E ${e.says}",
+    }
+}
+
+priv fn legacy_case(a: Vec<str>) -> str {
+    match (try legacy(fragment.core.cmp.json(a[0]))) {
+        .Ok(v) => "O ${v.encode()}",
+        .Err(e) => "E ${e.says}",
+    }
+}
+
+pub fn configs() -> Vec<Models> needs { os.All } fails { os.Error } {
+    let t = files.read_to_string("${fragment.core.cmp.DIR}/configs.txt")?
+    seq.map(t.split("\n"), { l => (Models.parse(.Some("$l"), fragment.core.cmp.book(), true) ?? base.broken("a config")) })
+}
+
+priv fn bound_case(all: [Models], a: Vec<str>) -> str {
+    let m = all[fragment.core.cmp.count(a[0])].clone()
+    let named = of_code(a[2])
+    match (try bound(m.capped_for(named, .Some(fragment.core.cmp.count(a[1]))), fragment.core.cmp.json(a[4]), a[3] == "1")) {
+        .Err(e) => "E ${e.message()}",
+        .Ok(b) => {
+            let body = match b.model.upstream { .Openai { body, .. } => body.clone(), .WorkersAi { .. } => Option<sorted.Map<str, std.json.Value>>.None }
+            let fell = match m.fallback_for_input(b.model.slot, b.input) { .None => "none", .Some(f) => f.id() }
+            "O ${b.max_tokens} ${b.model.id()} ${b.stream} $fell\n${b.input.encode()}\n${openai_request(b.input, b.model.id(), body)}"
+        }
+    }
+}
+
+priv fn named_case(a: Vec<str>) -> str {
+    let m = Models.parse(.Some(a[0].clone()), fragment.core.cmp.book(), true) ?? base.broken("a config")
+    let route = if a[2] == "-" { Option<u64>.None } else { Option<u64>.Some(fragment.core.cmp.count(a[2])) }
+    let out = match (try m.named(.Some(a[1].clone()), route)) {
+        .Ok(n) => "O ${code(n)} ${m.name_of(n)} ${m.route_for(n, route).id()}",
+        .Err(e) => "E ${e.message()}",
+    }
+    let step = match (try m.step_route(.Some(a[1].clone()))) {
+        .Ok(n) => "O $n",
+        .Err(e) => "E ${e.message()}",
+    }
+    "$out\n$step"
+}
+
+priv fn money(priced: fragment.core.price.book.PriceBook, u: Option<fragment.core.price.usage.Usage>) -> str {
+    match u {
+        .None => "none",
+        .Some(u) => match (try priced.price(u)) {
+            .Ok(p) => "${fragment.core.cmp.s(u)} ${p.list} ${p.cost} ${p.charge}",
+            .Err(_) => "${fragment.core.cmp.s(u)} E",
+        },
+    }
+}
+
+priv fn usage_case(all: [Models], books: [fragment.core.price.book.PriceBook], a: Vec<str>) -> str {
+    let m = all[fragment.core.cmp.count(a[0])].clone()
+    let up = m.slots[fragment.core.cmp.count(a[1])].upstream.clone()
+    let v = fragment.core.cmp.json(a[2])
+    let priced = books[fragment.core.cmp.count(a[0])].clone()
+    "${money(priced, usage_of(up.model(), v))}\n${money(priced, up.used(up.model(), v))}"
+}
+
+priv fn stream_case(a: Vec<str>) -> str {
+    let st = if a[1] == "1" { Stream.answering() } else { Stream.default() }
+    let on = if a[0] == "1" { Upstream.Openai { base_url: "https://a.example/v1", model: "m", body: .None, price: .None } } else { Upstream.WorkersAi { model: "m" } }
+    st = st.on(on)
+    let step = fragment.core.cmp.count(a[2])
+    let text = fragment.core.cmp.bytes(a[3])
+    let out: Option<Vec<u8>> = .Some([])
+    let i: u64 = 0
+    while i < text.len() {
+        let end = if i + step < text.len() { i + step } else { text.len() }
+        st.push(text[i..end], mut out)
+        i = end
+    }
+    st.finish(mut out)
+    let usage = match st.usage() { .None => "none", .Some(u) => u.encode() }
+    let answer = match st.answer() { .None => "none", .Some(w) => "${w.message().encode()} ${fragment.core.cmp.s(w.finish_reason)}" }
+    "$usage\n${st.lines()} ${st.began()} ${st.done()} ${st.thought()}\n$answer\n${fragment.core.cmp.hexed(out ?? [])}"
+}
+
+priv fn text_case(a: Vec<str>) -> str {
+    let step = fragment.core.steps.Step.from_parts("ai.text", fragment.core.cmp.json(a[0])) catch { e => return "refused: ${e.says}" }
+    match step {
+        .AiText(t) => {
+            let out = match (try text_body(t)) { .Ok(v) => "O ${v.encode()}", .Err(e) => "E ${e.message()}" }
+            let draft = match draft_of(t) { .None => "null", .Some(d) => js.list([js.text(d.0), js.text(d.1)]).encode() }
+            "$out\n$draft"
+        }
+        _ => "another step",
+    }
+}
+
+priv fn agent_case(a: Vec<str>) -> str {
+    match (try agent_named(fragment.core.cmp.maybe(a[0]), fragment.core.cmp.maybe(a[1]))) { .Ok(n) => "O $n", .Err(e) => "E ${e.message()}" }
+}
+
+priv fn falls_case(all: [Models], a: Vec<str>) -> str {
+    let up = all[fragment.core.cmp.count(a[0])].slots[fragment.core.cmp.count(a[1])].upstream.clone()
+    let status = std.num.parse_u16(a[2]) ?? base.broken("no status")
+    "${falls_back(up, status)} ${fragment.core.cmp.s(key_alarm(up, status))}"
+}
+
+test "cmp parse" { provide { os.Host } { assert fragment.core.cmp.differ("parse", { a => parse_case(a) })? == "" } }
+test "cmp legacy" { provide { os.Host } { assert fragment.core.cmp.differ("legacy", { a => legacy_case(a) })? == "" } }
+test "cmp bound" { provide { os.Host } { let all = configs()?; assert fragment.core.cmp.differ("bound", { a => bound_case(all, a) })? == "" } }
+test "cmp named" { provide { os.Host } { assert fragment.core.cmp.differ("named", { a => named_case(a) })? == "" } }
+test "cmp usage" { provide { os.Host } { let all = configs()?; let books = seq.map(all, { m => with_costs(m) }); assert fragment.core.cmp.differ("usage", { a => usage_case(all, books, a) })? == "" } }
+test "cmp stream" { provide { os.Host } { assert fragment.core.cmp.differ("stream", { a => stream_case(a) })? == "" } }
+test "cmp text_body" { provide { os.Host } { assert fragment.core.cmp.differ("text_body", { a => text_case(a) })? == "" } }
+test "cmp agent" { provide { os.Host } { assert fragment.core.cmp.differ("agent", { a => agent_case(a) })? == "" } }
+test "cmp falls" { provide { os.Host } { let all = configs()?; assert fragment.core.cmp.differ("falls", { a => falls_case(all, a) })? == "" } }
+
+priv fn with_costs(m: Models) -> fragment.core.price.book.PriceBook {
+    let b = m.priced(fragment.core.cmp.book())
+    b.keys.append_cloned(m.cost_keys())
+    b
+}

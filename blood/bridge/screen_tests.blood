@@ -1,0 +1,205 @@
+namespace fragment.bridge.screen
+
+priv fn handshake() -> Vec<u8> {
+    let h = b"RFB 003.008\n".to_vec()
+    h.push(1) // security: none
+    h.push(1) // ClientInit: shared
+    h
+}
+
+/// What the gate forwards of `bytes`, which it follows.
+priv fn pushed(mut g: InputGate, bytes: [u8], holds_control: || -> bool) -> Vec<u8> {
+    base.sure((try g.push(bytes, holds_control)), "the gate follows it")
+}
+
+test "input passes only with control" {
+    let g = InputGate.default()
+    assert pushed(mut g, handshake(), { => base.broken<bool>("the handshake is no input") }) == handshake() // the handshake always passes
+    let update: Vec<u8> = [3u8, 0, 0, 0, 0, 0, 0, 10, 0, 10]
+    let key: Vec<u8> = [4u8, 1, 0, 0, 0, 0, 0, 0x61]
+    let pointer: Vec<u8> = [5u8, 1, 0, 10, 0, 10]
+    let both = update.clone()
+    both.append_cloned(key)
+    both.append_cloned(pointer)
+    assert pushed(mut g, both, { => false }) == update.clone() // a viewer without control sends no input
+    assert pushed(mut g, both, { => true }) == both // the holder's input passes
+    assert pushed(mut g, update, { => base.broken<bool>("asked only when there is input") }) == update.clone()
+}
+
+test "messages split across frames" {
+    let g = InputGate.default()
+    let _ = pushed(mut g, handshake(), { => true })
+    let enc: Vec<u8> = [2u8, 0, 0, 2, 0, 0, 0, 7, 0xff, 0xff, 0xff, 0x21]
+    assert pushed(mut g, enc[..3], { => true }).is_empty() // not whole yet
+    assert pushed(mut g, enc[3..], { => true }) == enc.clone()
+    let cut: Vec<u8> = [6u8, 0, 0, 0, 0, 0, 0, 3, 'a', 'b', 'c']
+    assert pushed(mut g, cut[..9], { => false }).is_empty()
+    assert pushed(mut g, cut[9..], { => false }).is_empty() // clipboard is input
+    assert (try g.push([9], { => false })) == .Err(Unframed.Unknown(9)) // an unknown message closes the viewer
+}
+
+/// `n.to_be_bytes()`.
+priv fn be32(n: i32) -> Vec<u8> {
+    let bits = n.to_i64() & 0xffff_ffff
+    [((bits >> 24) & 0xff).to_u8(), ((bits >> 16) & 0xff).to_u8(), ((bits >> 8) & 0xff).to_u8(), (bits & 0xff).to_u8()]
+}
+
+/// What noVNC 1.7.0 sends once Xvnc offers its extensions (Paul,
+/// 2026-10-05: "I can't remote control the desktop"): its extended
+/// clipboard caps, a ClientCutText whose length is negative, came right
+/// after the first update request, and the gate read the length as a
+/// u32 and waited for a megabyte, so no input of the viewer's, nor its
+/// next update request, ever reached the screen after Take over.
+test "novncs extensions are followed" {
+    let g = InputGate.default()
+    let _ = pushed(mut g, handshake(), { => true })
+    // extendedClipboardCaps: flags (caps, five actions; text) and text's max size
+    let caps_body: Vec<u8> = [0x1fu8, 0, 0, 1, 0, 0, 0, 0]
+    let caps: Vec<u8> = [6u8, 0, 0, 0]
+    caps.append_cloned(be32(-(caps_body.len().to_i32())))
+    caps.append_cloned(caps_body)
+    let update: Vec<u8> = [3u8, 1, 0, 0, 0, 0, 5, 160, 3, 132]
+    let pointer: Vec<u8> = [5u8, 1, 0, 101, 0, 57]
+    let extended_pointer: Vec<u8> = [5u8, 0x80, 0, 9, 0, 9, 1]
+    let stream = caps.clone()
+    stream.append_cloned(update)
+    stream.append_cloned(pointer)
+    stream.append_cloned(extended_pointer)
+    let want = caps.clone()
+    want.append_cloned(update)
+    want.append_cloned(pointer)
+    want.append_cloned(extended_pointer)
+    assert pushed(mut g, stream, { => true }) == want // the holder's caps, update request and pointer all pass, in order
+    let watched = caps
+    watched.append_cloned(update)
+    watched.append_cloned(extended_pointer)
+    assert pushed(mut g, watched, { => false }) == update.clone() // a watcher's update request passes; its clipboard and pointer do not
+    // a viewer resizing the agent's screen is input
+    let resize: Vec<u8> = [251u8, 0, 3, 32, 2, 88, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 32, 2, 88, 0, 0, 0, 0]
+    assert pushed(mut g, resize, { => false }).is_empty() // a watcher does not resize the screen
+    assert pushed(mut g, resize, { => true }) == resize.clone()
+    // a clipboard longer than Xvnc takes closes the viewer, either sign
+    for len in [CUT_TEXT_MAX.to_i32() + 1, -(CUT_TEXT_MAX.to_i32()) - 1] {
+        let g = InputGate.default()
+        let _ = pushed(mut g, handshake(), { => true })
+        let long: Vec<u8> = [6u8, 0, 0, 0]
+        long.append_cloned(be32(len))
+        assert (try g.push(long, { => true })) == .Err(Unframed.TooLong(CUT_TEXT_MAX + 1))
+    }
+}
+
+/// A display that stays down is started again, at most once a minute:
+/// a viewer before the agent's profile was whole is not the screen's
+/// last word; a burst of viewers is one start.
+test "a display down is started again once a minute" {
+    provide { bridge.Host } {
+        let t = std.sys.Clock.now()
+        assert Starts { last: .None, up_since: false }.may_start(t) // never started: start it
+        assert !Starts { last: .Some(t), up_since: false }.may_start(t) // just started: wait for it
+        assert !Starts { last: .Some(t), up_since: false }.may_start(t + os.ms(START_AGAIN_MS - 1))
+        assert Starts { last: .Some(t), up_since: false }.may_start(t + os.ms(START_AGAIN_MS)) // still down a minute on: start it again
+        assert !Starts { last: .Some(t + os.secs(5)), up_since: false }.may_start(t) // a clock read before the last start never starts twice
+    }
+}
+
+/// A display that answered since its last start and is down now was
+/// stopped or restarted under its viewers (p5, 2026-10-05: the screen
+/// showed the agent's browser only once it was reopened): the next
+/// viewer, the page opening its stream again, starts it at once, and
+/// the viewers after it wait for that start.
+test "a display that went down is started at once" {
+    provide { bridge.Host } {
+        let t = std.sys.Clock.now()
+        let went_down = Starts { last: .Some(t), up_since: true }
+        assert went_down.may_start(t + os.secs(1)) // up since the last start: start it now, not a minute on
+        let starting = Starts { last: .Some(t + os.secs(1)), up_since: false }
+        assert !starting.may_start(t + os.secs(2)) // one start for a burst of viewers
+    }
+}
+
+test "vnc auth and targets" {
+    let g = InputGate.default()
+    let h = b"RFB 003.008\n".to_vec()
+    h.push(2)
+    h.append_cloned(seq.repeat(7u8, 16))
+    h.push(0)
+    h.append_cloned([5u8, 0, 0, 1, 0, 1])
+    assert pushed(mut g, h, { => false }) == h[..h.len() - 6].clone()
+    assert Target.parse("unix:/a/rfb.sock")? == Target.Unix("/a/rfb.sock")
+    assert Target.parse("tcp:127.0.0.1:5901")? == Target.Tcp("127.0.0.1:5901")
+    assert (try Target.parse("/a")).is_err()
+}
+
+/// Valid: a socket names its viewer and its agent. Invalid: either
+/// missing, named twice, escaped or out of shape, which is no name.
+test "a socket names its viewer and agent" {
+    assert (try asked(.Some("viewer=v_1-a&agent=juniper--k3x9"))) == .Ok(("v_1-a", "juniper--k3x9"))
+    assert (try asked(.Some("agent=fred-2--p2m4&viewer=x&other=1"))) == .Ok(("x", "fred-2--p2m4")) // in any order, among others
+    let bads: Vec<Option<str>> = [
+        .None,
+        .Some("viewer=v"),
+        .Some("agent=juniper--k3x9"),
+        .Some("viewer=&agent=juniper--k3x9"),
+        .Some("viewer=v&agent="),
+        .Some("viewer=v&agent=juniper"),
+        .Some("viewer=v&agent=juniper--k3x9.x"),
+        .Some("viewer=v&agent=Juniper--k3x9"),
+        .Some("viewer=v&agent=juniper%2Epaul"),
+        .Some("viewer=v&agent=../x--k3x9"),
+        .Some("viewer=v&agent=juniper--k3x9&agent=fred--k3x9"),
+        .Some("viewer=v v&agent=juniper--k3x9"),
+    ]
+    for bad in bads {
+        assert (try asked(bad)).is_err() // {bad:?}
+    }
+    assert (try asked(.Some("viewer=${std.text.repeat("v", fragment.bridge.lease.VIEWER_MAX_BYTES + 1)}&agent=a.b"))).is_err()
+    assert (try asked(.Some("viewer=v&agent=${std.text.repeat("a", AGENT_MAX_BYTES)}.b"))).is_err()
+}
+
+/// Take over on a screen with no lease file of its runtime's follows the
+/// lease's rules all the same: the last to take it holds it, only the
+/// holder gives it back, and taking or giving again changes nothing.
+test "a screens own lease follows the leases rules" {
+    provide { bridge.Host } {
+        let s = Screen.new("juniper--k3x9", .None)
+        assert s.control.holder() == fragment.bridge.lease.Holder.Agent
+        s.change("take", { l => fragment.bridge.lease.take(l, "v1", 1.0) })
+        assert s.control.holder().is("v1")
+        s.change("give", { l => fragment.bridge.lease.give(l, .Some("v2"), 2.0) })
+        assert s.control.holder().is("v1") // only the holder gives back
+        s.change("take", { l => fragment.bridge.lease.take(l, "v2", 3.0) })
+        s.change("left", { l => fragment.bridge.lease.give(l, .Some("v1"), 4.0) })
+        assert s.control.holder().is("v2") // the first viewer leaving takes nothing from the second
+        s.change("give", { l => fragment.bridge.lease.give(l, .Some("v2"), 5.0) })
+        assert s.control.holder() == fragment.bridge.lease.Holder.Agent
+        s.free()
+    }
+}
+
+priv fn display(d: str, lease: str) -> Option<fragment.bridge.screens.Display> {
+    .Some(fragment.bridge.screens.Display { rfb: Target.Unix(paths.join(d, "rfb.sock")), lease: .Some(lease.clone()), activity: .None })
+}
+
+/// Restart: a screen first seen in a life gives back a lease a person
+/// held in the last (no viewer of it survives), and leaves the agent's
+/// alone; its directory not there yet, nothing is made.
+test "a lease held in an earlier life is given back" {
+    provide { bridge.Host } {
+        let d = paths.join(os.temp_dir(), "bridge-screen-life-${os.pid()}")
+        let _ = try files.remove_dir_all(d)
+        files.create_dir_all(paths.join(d, "bot-desktop"))?
+        let path = paths.join(d, "bot-desktop/lease.json")
+        let file = fragment.bridge.lease.LeaseFile.new(path.clone())
+        let _ = file.change({ l => fragment.bridge.lease.take(l, "gone", 1.0) })?
+        assert file.read().holder.is("gone")
+        let s = Screen.new("juniper--k3x9", display(d, path))
+        assert s.control.holder() == fragment.bridge.lease.Holder.Agent
+        assert file.read().epoch == 2 // given back once
+        s.free()
+        Screen.new("juniper--k3x9", display(d, path)).free()
+        assert file.read().epoch == 2 // the agent's already: nothing written
+        Screen.new("fred--k3x9", display(d, paths.join(d, "missing/lease.json"))).free()
+        assert !files.exists(paths.join(d, "missing"))
+        let _ = try files.remove_dir_all(d)
+    }
+}

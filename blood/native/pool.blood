@@ -1,0 +1,78 @@
+/// The connections a client keeps for its next request.
+namespace http
+
+struct Idle {
+    /// `http://host:port`: whom it goes to.
+    to: str,
+    wire: Wire,
+    since: u64,
+}
+
+struct Pool {
+    at: chan.Lock<Vec<Idle>>,
+}
+
+fn Pool.new() -> Pool {
+    Pool { at: chan.Lock.new(Vec.new_linear<Idle>()) }
+}
+
+fn Pool.share(p: Pool) -> Pool {
+    Pool { at: p.at.share() }
+}
+
+/// One to `to` that is still open and quiet; those that are not are closed.
+fn Pool.find(p: Pool, to: str, idle_ns: u64) -> Option<Wire> needs { task.All } {
+    let all = p.at.lent()
+    let found = Vec.new_linear<Wire>()
+    let kept = Vec.new_linear<Idle>()
+    let now = clock.now()
+    // the one used last first, as hyper-util
+    while all.try_pop() is .Some(one) {
+        let Idle { to: whom, wire, since } = move one
+        if now - since >= idle_ns || (whom == to && !wire.quiet()) {
+            wire.free()
+        } else if whom == to && found.is_empty() {
+            found.push_linear(move wire)
+        } else {
+            kept.push_linear(Idle { to: whom, wire: move wire, since })
+        }
+    }
+    kept.reverse()
+    close_all(move all)
+    p.at.back(move kept)
+    let one = found.try_pop()
+    Vec.drain_with(move found, { move w => w.free() })
+    one
+}
+
+/// Whether nothing has come on it: neither its peer's end nor a word nobody
+/// asked for.
+priv fn Wire.quiet(w: Wire) -> bool needs { task.All } {
+    if w.stream.is_empty() || w.have() > 0 {
+        return false
+    }
+    let one = [0u8; 1]
+    match (try w.stream[0].try_read(mut one[0..1])) {
+        .Ok(_) => false,
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+fn Pool.keep(p: Pool, to: str, move wire: Wire) needs { task.All } {
+    wire.deadline(clock.NEVER)
+    let all = p.at.lent()
+    all.push_linear(Idle { to: to.clone(), wire: move wire, since: clock.now() })
+    p.at.back(move all)
+}
+
+fn Pool.free(move p: Pool) needs { task.All } {
+    let Pool { at } = move p
+    at.free_with({ move all => close_all(move all) })
+}
+
+priv fn close_all(move all: Vec<Idle>) needs { task.All } {
+    Vec.drain_with(move all, { move one => {
+        let Idle { wire, .. } = move one
+        wire.free()
+    } })
+}

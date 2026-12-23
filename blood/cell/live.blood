@@ -1,0 +1,879 @@
+/// The fragment's live socket (`__live`), one per page: channel
+/// subscriptions resumed from a cursor, presence, change signals, and the
+/// page's live queries. Each socket's state lives in its hibernation
+/// attachment, so a hibernated object still knows who subscribed to what.
+/// The frames are `fragment_proto::live::{LiveIn, LiveOut}`: every message
+/// is decoded into one before anything reads it, and a frame that does not
+/// decode is answered with an error naming why.
+///
+/// A subscribe answers one page: at most `CHANNEL_PAGE` records and about
+/// `CHANNEL_PAGE_MAX_BYTES` of frames. With `more`, the socket is not live
+/// on the channel yet, and the client subscribes again from `next`; the
+/// page that reaches the end makes it live. A record appended while a
+/// client pages comes in a later page, never live ahead of the records
+/// before it, so a client's cursor never jumps a gap.
+///
+/// A socket is sent a channel's record or draft only on a decision that
+/// holds now (`sends_to`): its role, the one a connect decides
+/// (`permit::decide` over the caller's standing), reads the channel as it
+/// is declared now (`socket_reads`), and a socket signed by a key was
+/// asked who it is within `LIVE_IDENTITY_MS`. A follower that is not is
+/// closed with 4001 (`ROLE_CHANGED`), never skipped: the library
+/// reconnects, decided afresh, and resubscribes each channel from its
+/// cursor, which a channel above its role refuses until it may read it
+/// again; so no record is missed. Each time who it is is asked again
+/// (below), its role is decided again too, and one that would differ now
+/// closes it with 4001 as well. So what the fragment decides reaches
+/// every socket at once: a member removed or their role changed, a person
+/// joining (their agents' sockets reopen: a hold applies beside its
+/// person), the visibility, the share link (decided as a socket opens),
+/// and a deploy that changes a channel's read role or drops a channel
+/// (every socket reopens, plane.rs `install_rows`, so one refused it
+/// subscribes again as it may now). And what the registry
+/// holds of who it is reaches a key's socket (an agent held lower by its
+/// owner, a key revoked) within `LIVE_IDENTITY_MS` plus one reconnect, and
+/// a cookie's (a sign-out) at its next frame after that. A socket asks
+/// the same `decide` at its subscribe and at each query. Removing a member
+/// closes theirs, and rotating the share link closes link holders' (4003);
+/// deleting the fragment closes every socket (4004). Both codes are final:
+/// the browser library does not reconnect after them. A member whose role
+/// changes here has theirs closed with 4001 at once.
+///
+/// A query over the socket runs as the socket's principal and role, as its
+/// subscriptions read, and outside the public call budget (ops.rs): no
+/// HTTP request, router, or registry lookup a run. Its bound is the
+/// principal's (`fragment_core::live::QueryBudget`), shared by its
+/// sockets. Opening a socket at the public role is one call of the public
+/// budget, so reconnecting to get more is bounded as calls are.
+///
+/// A signed-in socket acts as who it connected as, at the role it
+/// connected with, until the registry is asked again with the credential
+/// it connected with, and its role decided again with what it answers: at
+/// its next frame once `LIVE_IDENTITY_MS` passed, or half that for a key's
+/// socket, so a client that pings that often (a computer's follower, the
+/// CLI) is never past the bound when a broadcast comes. A key is a public key, kept in the
+/// socket's attachment, so it is asked about after waking too; a cookie's
+/// token is a secret, held in this activation's memory only. A socket
+/// whose credential no longer names its principal (a sign-out, an ended
+/// session, a revoked key), or whose cookie this activation does not hold
+/// (it woke from hibernation), is closed with 4001, and its page
+/// reconnects as whoever it is now. A computer's follower and a phone sign
+/// with a key: each reconnect costs them a catch-up, and a phone shows it.
+/// A page's (a cookie's) is unseen.
+///
+/// A fragment holds at most `LIVE_SOCKETS_MAX` sockets, and a principal at
+/// most `LIVE_SOCKETS_PER_PRINCIPAL`. Presence comes whole in `hello`,
+/// then one change at a time, each encoded once and sent to every socket
+/// (the O(N) bytes of a change, never O(N²)); a socket's changes past
+/// `PRESENCE_PER_S` a second are dropped.
+namespace fragment.cell.live
+
+/// Channels one socket may follow.
+priv const SUBSCRIPTIONS_MAX: u64 = 16
+/// Records read at a time while a page fills: a page stops at its byte
+/// budget long before a thousand records of 64 KiB are in memory.
+priv const PAGE_READ_BATCH: u64 = 50
+/// The close code for a socket whose member's role changed, or whose
+/// identity is checked again: not final, so the page reconnects and hears
+/// who it is now.
+priv const ROLE_CHANGED: u16 = 4001
+/// The close code for a socket whose page may no longer see the fragment
+/// (a member removed, the share link rotated, a page signed out): final,
+/// so the browser library dials no more and tells its page.
+pub const ACCESS_ENDED: u16 = 4003
+/// A close frame's reason, at most (RFC 6455 5.5: a control frame's 125
+/// bytes, less the code's two).
+priv const CLOSE_REASON_MAX_BYTES: u64 = 123
+/// Every live socket's tag.
+priv const LIVE_TAG: str = "live"
+
+/// A page's socket this fragment refuses (401 or 403: its person signed
+/// out, or may no longer see it), opened and closed at once, for good
+/// (4003), not refused as an HTTP answer. A browser shows no page a
+/// refused upgrade's status, only a failed connection, so the page's
+/// library dialled again as after a network failure: every half minute,
+/// for as long as the page stayed open. And Firefox counts each refused
+/// handshake against every socket to that address and path (RFC 6455
+/// 7.2.3; its `FailDelayManager` keys an address, a path and a port), and
+/// every fragment's socket is `/__live` on the platform's addresses: it
+/// held each next one back for up to a minute, one at a time, so one
+/// signed-out page left open in a tab kept a new chat's socket in that
+/// browser from opening for minutes (Austin, 2026-10-25: an empty chat
+/// on the web, even after a reload, that his phone opened). A handshake
+/// that completes clears that count, and 4003 is final to the library,
+/// pages already open included, which says so to its page (`closed`).
+pub fn refused_page(why: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let reason = why[..why.floor_char_boundary(CLOSE_REASON_MAX_BYTES)]
+    let pair = worker.WebSocketPair.new() catch { e => fail e.cell() }
+    pair.server.accept() catch { e => fail e.cell() }
+    pair.server.close(.Some(ACCESS_ENDED), .Some("$reason")) catch { e => fail e.cell() }
+    worker.Response.from_websocket(pair.client) catch { e => fail e.cell() }
+}
+
+@derive(shape.Serde)
+pub struct LiveState {
+    pub id: str,
+    pub principal: str,
+    pub role: fragment.proto.Role,
+    pub subs: Vec<str>,
+    pub presence: Option<std.json.Value>,
+    /// When the socket's next presence change is due at its steady pace
+    /// (`presence_admit`); 0 lets its first changes through.
+    pub presence_at: i64,
+    /// When the registry last said who a signed-in socket is.
+    pub checked_at: i64,
+    /// The key (64 hex, public) a socket signed in with: what the registry
+    /// is asked again, however long the object slept. None on a cookie's
+    /// socket, and in attachments written before releases kept it (closed
+    /// at their next check, as all were); an older release ignores it.
+    @shape.Serde(default: true, omit_empty: true)
+    pub key: Option<str>,
+    /// Whether it opened with the share link: its role is decided again
+    /// as it was decided as it connected (`still_who`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub link: bool,
+    /// Whether what it is sent is held while someone else's ask of its
+    /// agent is told (asks.rs, `LiveMemory::held`): one whose held frames
+    /// this activation does not have (it woke) is closed, never sent past
+    /// them. An older release ignores it.
+    @shape.Serde(default: true, omit_empty: true)
+    pub held: bool,
+}
+
+impl std.Json for LiveState {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("principal", x.principal)
+        o.field("role", x.role)
+        o.field("subs", x.subs)
+        o.field("presence", x.presence)
+        o.field("presence_at", x.presence_at)
+        o.field("checked_at", x.checked_at)
+        o.field_if(x.key.is_some(), "key", x.key)
+        o.field_if(x.link, "link", x.link)
+        o.field_if(x.held, "held", x.held)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        LiveState.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = LiveState {
+            id: f.need("id")?,
+            principal: f.need("principal")?,
+            role: f.need("role")?,
+            subs: f.need("subs")?,
+            presence: f.or("presence", .None)?,
+            presence_at: f.need("presence_at")?,
+            checked_at: f.need("checked_at")?,
+            key: f.or("key", std.Default.default())?,
+            link: f.or("link", std.Default.default())?,
+            held: f.or("held", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("LiveState")
+    }
+}
+
+/// Whether someone signed in on this socket: an anonymous visitor's
+/// principal names no one the registry knows.
+priv fn LiveState.signed(me: LiveState) -> bool {
+    !me.principal.starts_with(fragment.core.npub.ANON_PREFIX)
+}
+
+/// The passes a subscribe's catch-up takes to hand its agent what it reads
+/// (`catch_up_handed`), each told before the next: past them it reconnects.
+priv const CATCH_UP_PASSES: u64 = 4
+
+/// What this activation knows of its live sockets besides their
+/// attachments, which are the source: after the object wakes, it starts
+/// empty and is gathered from them again. Nothing here is authoritative.
+@derive(Default)
+pub struct LiveMemory {
+    /// The sockets (ids) that may follow each channel, gathered from the
+    /// attachments at the first append of the activation (`None` before).
+    /// A subscribe that makes a socket live adds it in the same step that
+    /// writes its attachment, so a follower is never missing; each append
+    /// that scans puts its channel's set back to the followers it found,
+    /// so one that left (or went without its close event) stays at most
+    /// until then. An append to a channel whose set is empty scans nothing.
+    pub followers: Option<sorted.Map<str, sorted.Set<str>>>,
+    /// Mutations applied in this activation: each refills every
+    /// principal's query budget.
+    pub changes: u64,
+    /// Each principal's query budget, shared by its sockets.
+    pub queries: sorted.Map<str, fragment.core.live.QueryBudget>,
+    /// The cookie (a session's or a frame's) each signed-in socket
+    /// connected with, by socket id: what the registry is asked again once
+    /// `LIVE_IDENTITY_MS` passed. Memory only, never an attachment (a
+    /// token is a secret, never stored); a cookie's socket this activation
+    /// holds none for is closed at that point. A key is `LiveState::key`.
+    pub credentials: sorted.Map<str, fragment.cell.routed.Credential>,
+    /// When the fragment's next draft is due at its steady pace
+    /// (`presence_admit`'s, across its drafts).
+    pub draft_at: i64,
+    /// What each agent's sockets were sent (socket id, frame) while
+    /// someone else's ask of it is told (asks.rs): sent once it is, in
+    /// order. One whose ask waits with nothing held here (it woke) is
+    /// closed at its next record instead (`broadcast_record`).
+    pub held: sorted.Map<str, Vec<(str, str)>>,
+}
+
+priv fn state_of(ws: worker.WebSocket) -> Option<LiveState> needs { worker.Host } {
+    base.flat((try ws.deserialize_attachment<LiveState>()).ok())
+}
+
+/// What a broadcast reads of a socket's attachment: its id, whose it is,
+/// its role, the channels it follows, and when a key's socket was last asked who it is,
+/// and no more (its presence is any JSON a page set). Every release's
+/// attachment has carried them (`LiveState`).
+@derive(std.Json, shape.Serde)
+priv struct Follows {
+    priv id: str,
+    priv principal: str,
+    priv role: fragment.proto.Role,
+    priv subs: Vec<str>,
+    priv checked_at: i64,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv key: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv held: bool,
+}
+
+/// Whether a follower is sent what a channel read at `read` carries (none:
+/// not declared now), on a decision that holds now: its role reads it,
+/// and a key's socket was asked who it is within `LIVE_IDENTITY_MS`. One
+/// that is not is closed (4001), never skipped (the module doc): records
+/// and drafts alike.
+priv fn sends_to(ws: worker.WebSocket, st: Follows, read: Option<fragment.proto.Role>, now: i64) -> bool needs { worker.Host } {
+    let why = if st.key.is_some() && now - st.checked_at >= fragment.proto.limits.LIVE_IDENTITY_MS {
+        "who you are is checked again: reconnect"
+    } else if !(read is .Some(read) && (try socket_reads(st.role, read)).is_ok()) {
+        "what you follow changed: reconnect"
+    } else {
+        return true
+    }
+    let _ = try ws.close(.Some(ROLE_CHANGED), .Some(why))
+    false
+}
+
+/// Whether a socket at `role` reads what needs `read` (a channel, a
+/// query): `decide`, over the socket's kept standing.
+priv fn socket_reads(role: fragment.proto.Role, read: fragment.proto.Role) -> fragment.proto.Role fails { fragment.cell.error.CellError } {
+    fragment.cell.fragment.decide(fragment.proto.Visibility.Members, fragment.core.permit.Standing.kept(role), fragment.core.permit.Action.Read(read))?
+}
+
+priv fn follows_of(ws: worker.WebSocket) -> Option<Follows> needs { worker.Host } {
+    base.flat((try ws.deserialize_attachment<Follows>()).ok())
+}
+
+priv fn send(ws: worker.WebSocket, frame: fragment.proto.live.LiveOut) needs { worker.Host } {
+    let _ = try ws.send_with_str(frame.encode())
+}
+
+/// A query running on a socket: it is done when this is let go
+/// (`live_query`), however its run ended.
+pub struct Running {
+    pub principal: str,
+    /// The run's name in its principal's budget: its socket's and the
+    /// page's id, so two tabs' ids never collide.
+    pub run: str,
+}
+
+fn LiveMemory.let_go(mut me: LiveMemory, running: Running) {
+    // the budget went if the map was pruned meanwhile
+    if me.queries.get_mut(running.principal) is .Some(budget) {
+        let _ = budget[0].1.done(running.run)
+    }
+}
+
+/// Keeps `frame` for socket `st` where its agent's frames are held, and
+/// whether they are.
+fn LiveMemory.hold(mut me: LiveMemory, st: Follows, frame: str) -> bool {
+    match me.held.get_mut(st.principal) {
+        .Some(held) => {
+            held[0].1.push((st.id.clone(), "$frame"))
+            true
+        }
+        .None => false,
+    }
+}
+
+/// `channel`'s followers are `found`, where they are kept at all.
+fn LiveMemory.found(mut me: LiveMemory, channel: str, found: sorted.Set<str>) {
+    base.edit(mut me.followers, { mut followers => let _ = followers.insert("$channel", found.clone()) })
+}
+
+/// Socket `socket` follows `channel` or no longer does (`set_follower`).
+fn LiveMemory.follows(mut me: LiveMemory, channel: str, socket: str, follows: bool) {
+    base.edit(mut me.followers, { mut followers =>
+        let sockets = followers.entry("$channel", sorted.Set.new<str>())
+        let _ = if follows { sockets[0].1.insert("$socket") } else { sockets[0].1.remove(socket) }
+    })
+}
+
+/// Admits a run of `principal`'s (`admit_query`).
+fn LiveMemory.admit(mut me: LiveMemory, principal: str, run: str) fails { fragment.core.live.QueryRefused } {
+    let change = me.changes
+    // One budget a principal. Past as many as there may be sockets, the
+    // idle ones go (a principal whose sockets all left keeps one until
+    // then); one that goes while its principal is here starts afresh,
+    // which opening sockets (public calls) bounds.
+    if me.queries.len() >= fragment.proto.limits.LIVE_SOCKETS_MAX && !me.queries.contains(principal) {
+        me.queries.retain({ _, budget => !budget.idle() })
+    }
+    let budget = me.queries.entry("$principal", std.Default.default())
+    budget[0].1.admit(run, change)?
+}
+
+/// Socket `st` closed: its cookie goes, and it follows nothing.
+fn LiveMemory.gone(mut me: LiveMemory, st: LiveState) {
+    let _ = me.credentials.remove(st.id)
+    base.edit(mut me.followers, { mut followers =>
+        for c in st.subs {
+            if followers.get_mut(c) is .Some(sockets) {
+                let _ = sockets[0].1.remove(st.id)
+            }
+        }
+    })
+}
+
+/// Everyone on `sockets` who shares presence.
+priv fn present_on(sockets: [worker.WebSocket]) -> Vec<fragment.proto.live.Present> needs { worker.Host } {
+    let here = Vec<fragment.proto.live.Present>.new()
+    for ws in sockets {
+        let .Some(s) = state_of(ws) else { continue }
+        if s.presence is .Some(data) {
+            here.push(fragment.proto.live.Present { id: s.id.clone(), principal: s.principal.clone(), data: data.clone() })
+        }
+    }
+    here
+}
+
+/// Who is here now, as every page's presence list holds them: one
+/// entry a socket that shares presence (a job's `presence` step).
+pub fn fragment.cell.fragment.FragmentCell.present(me: fragment.cell.fragment.FragmentCell) -> Vec<fragment.proto.live.Present> needs { worker.Host } {
+    present_on(me.state.get_websockets_with_tag(LIVE_TAG))
+}
+
+/// Opens a live socket for a caller who can see the fragment, resolved
+/// from `credential` (kept to ask the registry again later).
+pub fn fragment.cell.fragment.FragmentCell.live(me: fragment.cell.fragment.FragmentCell, req: worker.Request, caller: fragment.cell.fragment.Caller, credential: Option<fragment.cell.routed.Credential>, principal: str, link: bool) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let upgrade = req.headers().get("upgrade") catch { e => fail e.cell() }
+    if !(upgrade is .Some(u) && std.text.eq_ignore_ascii_case(u, "websocket")) {
+        fail fragment.cell.error.CellError.invalid("__live is a WebSocket; send Upgrade: websocket")
+    }
+    let role = me.require(caller, link, fragment.proto.Role.Public)?
+    let sockets = me.state.get_websockets_with_tag(LIVE_TAG)
+    if sockets.len() >= fragment.proto.limits.LIVE_SOCKETS_MAX {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "this fragment has ${sockets.len()} live sockets open, its most; try again later")
+    }
+    let display = fragment.core.npub.display(principal)
+    let who = "who:$display"
+    let mine = me.state.get_websockets_with_tag(who).len()
+    if mine >= fragment.proto.limits.LIVE_SOCKETS_PER_PRINCIPAL {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "you have $mine live sockets open on this fragment, the most one may; close a page")
+    }
+    // Opening a socket is a public call for a caller holding the public
+    // floor alone, so a new socket's queries are paid for once.
+    if role == fragment.proto.Role.Public && !me.rate.with({ mut it => it.allow(principal, fragment.cell.js.now_ms()) }) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "too many public calls this minute; retry shortly")
+    }
+    let presence = present_on(sockets)
+    let stands = caller.principal().is_some() && me.has_standing(caller)?
+    let tag = match caller.principal() {
+        .Some(p) if stands => "p:$p",
+        _ if link => "view",
+        _ => "anon",
+    }
+    let pair = worker.WebSocketPair.new() catch { e => fail e.cell() }
+    let tags = [LIVE_TAG, tag, who]
+    me.state.accept_websocket_with_tags(pair.server, tags) catch { e => fail e.cell() }
+    let signed_in = caller.principal().is_some()
+    // a key goes in the attachment, a cookie's token in memory alone
+    let (key, cookie) = match credential.clone().filter({ _ => signed_in }) {
+        .Some(.Key(key)) => (Option<str>.Some(key.clone()), Option<fragment.cell.routed.Credential>.None),
+        cookie => (Option<str>.None, cookie.clone()),
+    }
+    assert key.clone().map_or(true, { move x => fragment.core.npub.is_hex_key(x) }) // the router forwards a key it checked
+    let st = LiveState {
+        id: fragment.cell.js.random_hex(8),
+        principal: display,
+        role,
+        subs: [],
+        presence: .None,
+        presence_at: 0,
+        checked_at: if signed_in { fragment.cell.js.now_ms() } else { 0 },
+        key,
+        link,
+        held: false,
+    }
+    assert st.signed() == signed_in // a signed-in socket's principal is not an anonymous one
+    if cookie is .Some(cookie) {
+        let _ = me.live.with({ mut it => it.credentials.insert(st.id.clone(), cookie.clone()) })
+    }
+    pair.server.serialize_attachment(st) catch { e => fail e.cell() }
+    // the page its person's session speaks to: a frame session's own
+    // (the platform's, or a private home's), else the platform's; and
+    // where outside senders reach it when that is not there (a
+    // self-hosted box's public inbox, or the platform's own when a
+    // private home frames it: never the home's)
+    let embedder = caller.signed.clone().and_then({ move s => s.embedder })
+    let platform = (me.cfg.frame_page(embedder) ?? me.cfg.platform())
+    let inbox = (if me.cfg.inbox() is .Some(own) { Option<str>.Some(own) } else { base.then(platform != me.cfg.platform(), { => me.cfg.platform() }) })
+    send(pair.server, fragment.proto.live.LiveOut.Hello { id: st.id, principal: st.principal, role, platform, presence, limits: .Some(me.cfg.uploads.clone()), inbox })
+    worker.Response.from_websocket(pair.client) catch { e => fail e.cell() }
+}
+
+/// One socket's presence changed, to every socket (its own too): one
+/// frame, encoded once, and no attachment read.
+priv fn fragment.cell.fragment.FragmentCell.broadcast_presence(me: fragment.cell.fragment.FragmentCell, change: fragment.proto.live.Present) needs { worker.Host } {
+    let frame = fragment.proto.live.LiveOut.Presence(change.clone()).encode()
+    for ws in me.state.get_websockets_with_tag(LIVE_TAG) {
+        let _ = try ws.send_with_str(frame)
+    }
+}
+
+/// A record to the sockets following its channel, each on a decision
+/// that holds now (`sends_to`): none are looked at when no socket may
+/// follow it (`LiveMemory::followers`).
+pub fn fragment.cell.fragment.FragmentCell.broadcast_record(me: fragment.cell.fragment.FragmentCell, r: fragment.proto.ChannelRecord) needs { worker.Host } {
+    if !me.followed(r.channel) {
+        return
+    }
+    let (read, now) = ((try me.channel_read_role(r.channel)).ok(), fragment.cell.js.now_ms())
+    let frame = fragment.proto.live.LiveOut.record_frame(r)
+    // an agent handed someone else's ask is sent nothing before it is
+    // told (asks.rs): held, in order, or closed when nothing holds it
+    let waiting = me.asks_waiting()
+    let found = sorted.Set.new<str>()
+    for ws in me.state.get_websockets_with_tag(LIVE_TAG) {
+        let .Some(st) = follows_of(ws) else { continue }
+        if st.subs.contains(r.channel) && sends_to(ws, st, read, now) {
+            if !(st.held || waiting.contains(st.principal)) {
+                let _ = try ws.send_with_str(frame)
+            } else if !me.live.with({ mut it => it.hold(st, frame) }) {
+                // what it held is gone with the activation, or its
+                // agent's ask waits with nothing to hold it: reconnect
+                let _ = try ws.close(.Some(ROLE_CHANGED), .Some("a turn of yours here is being opened: reconnect"))
+                continue
+            }
+            let _ = found.insert(st.id.clone())
+        }
+    }
+    me.live.with({ mut it => it.found(r.channel, found) })
+}
+
+/// A draft to the sockets following its channel, each on a decision
+/// that holds now (`sends_to`), at most
+/// `limits::PRESENCE_PER_S` a second across the fragment (a poster
+/// sends only its latest): `false` when past that pace, and dropped.
+/// `thinking`: ms a text step's model has reasoned with no words yet.
+pub fn fragment.cell.fragment.FragmentCell.broadcast_draft(me: fragment.cell.fragment.FragmentCell, channel: str, principal: str, turn: str, text: Option<str>, thinking: Option<u64>) -> bool needs { worker.Host } {
+    let now = fragment.cell.js.now_ms()
+    let due = me.live.with({ mut it => it.draft_at })
+    let .Some(next) = fragment.core.live.presence_admit(due, now) else { return false }
+    me.live.with({ mut it => it.draft_at = next })
+    if !me.followed(channel) {
+        return true
+    }
+    let read = (try me.channel_read_role(channel)).ok()
+    let frame = fragment.proto.live.LiveOut.Draft { channel: "$channel", principal: "$principal", turn: "$turn", text: text.clone(), at: now, thinking }
+    for ws in me.state.get_websockets_with_tag(LIVE_TAG) {
+        if (follows_of(ws) is .Some(st) && st.subs.any({ c => c == channel }) && sends_to(ws, st, read, now)) {
+            send(ws, frame)
+        }
+    }
+    true
+}
+
+pub fn fragment.cell.fragment.FragmentCell.broadcast_changed(me: fragment.cell.fragment.FragmentCell, op: str) needs { worker.Host } {
+    me.live.with({ mut it => it.changes += 1 })
+    let frame = (fragment.proto.live.LiveOut.Changed { op: "$op" }).encode()
+    for ws in me.state.get_websockets_with_tag(LIVE_TAG) {
+        let _ = try ws.send_with_str(frame)
+    }
+}
+
+/// Whether any socket may follow `channel`, from the followers this
+/// activation gathered (the first call gathers them).
+priv fn fragment.cell.fragment.FragmentCell.followed(me: fragment.cell.fragment.FragmentCell, channel: str) -> bool needs { worker.Host } {
+    if !me.live.with({ mut it => it.followers.is_some() }) {
+        let gathered = sorted.Map.new<str, sorted.Set<str>>()
+        for ws in me.state.get_websockets_with_tag(LIVE_TAG) {
+            let .Some(st) = follows_of(ws) else { continue }
+            for c in st.subs {
+                let sockets = gathered.entry(c.clone(), sorted.Set.new<str>())
+                let _ = sockets[0].1.insert(st.id.clone())
+            }
+        }
+        me.live.with({ mut it => it.followers = Option<sorted.Map<str, sorted.Set<str>>>.Some(gathered.clone()) })
+    }
+    me.live.with({ mut it => (it.followers is .Some(followers) && (followers.get_view(channel) is .Some(sockets) && !sockets.is_empty())) })
+}
+
+/// A socket goes live on a channel, or stops following it.
+priv fn fragment.cell.fragment.FragmentCell.set_follower(me: fragment.cell.fragment.FragmentCell, channel: str, socket: str, follows: bool) needs { worker.Host } {
+    me.live.with({ mut it => it.follows(channel, socket, follows) })
+}
+
+/// Test fleets: forgets what this activation knows of its sockets, as
+/// waking from hibernation does (`/api/test/fragment` `forget-live`).
+pub fn fragment.cell.fragment.FragmentCell.live_forget(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    assert me.cfg.test_hooks // only a test fleet forgets its sockets on demand
+    let _ = me.live.replace(std.Default.default())
+}
+
+/// Test fleets: makes every socket's identity check `ms` older, as if
+/// that long had passed (`/api/test/fragment` `age-live`). Answers how
+/// many sockets it aged.
+pub fn fragment.cell.fragment.FragmentCell.live_age(me: fragment.cell.fragment.FragmentCell, ms: i64) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert me.cfg.test_hooks // only a test fleet ages its sockets on demand
+    let sockets = me.state.get_websockets_with_tag(LIVE_TAG)
+    for ws in sockets {
+        if state_of(ws) is .Some(st) {
+            st.checked_at -= ms
+            ws.serialize_attachment(st) catch { e => fail e.cell() }
+        }
+    }
+    sockets.len()
+}
+
+/// Test fleets: a socket's upgrade waits while `hold-live` is on, at
+/// most `TEST_HOLD_MAX_MS`, saying so (`live-held`): a test changes the
+/// fragment between who it is being asked and its accept.
+pub fn fragment.cell.fragment.FragmentCell.held_live(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert me.cfg.test_hooks // only a test fleet holds an upgrade
+    for _ in 0..fragment.cell.jobs.TEST_HOLD_MAX_MS / fragment.cell.jobs.TEST_HOLD_POLL_MS {
+        if me.meta(fragment.cell.fragment.MetaKey.TestHoldLive)?.is_none() {
+            return
+        }
+        me.set_meta(fragment.cell.fragment.MetaKey.TestLiveHeld, "1")?
+        worker.Delay.from(std.time.millis(fragment.cell.jobs.TEST_HOLD_POLL_MS.to_i64()))
+    }
+}
+
+/// Whether a socket of `principal`'s follows `channel` live: what is
+/// appended there reaches it now (asks.rs `asks_noted`).
+pub fn fragment.cell.fragment.FragmentCell.follows_live(me: fragment.cell.fragment.FragmentCell, principal: str, channel: str) -> bool needs { worker.Host } {
+    me.followed(channel) && me.state.get_websockets_with_tag("who:$principal").any({ ws => (follows_of(ws) is .Some(st) && st.subs.contains(channel)) })
+}
+
+/// `agents`' sockets hold what they are sent from here (asks.rs: each
+/// was handed someone else's ask, told next).
+pub fn fragment.cell.fragment.FragmentCell.hold_live(me: fragment.cell.fragment.FragmentCell, agents: [str]) needs { worker.Host } {
+    for a in agents {
+        let had = me.live.with({ mut it =>
+            let had = it.held.contains(a)
+            if !had {
+                let _ = it.held.insert(a.clone(), Vec<(str, str)>.new())
+            }
+            had
+        })
+        for ws in me.state.get_websockets_with_tag("who:$a") {
+            let .Some(st) = state_of(ws) else { continue }
+            if st.held && !had {
+                // what it held went with an activation: it catches up
+                let _ = try ws.close(.Some(ROLE_CHANGED), .Some("a turn of yours here is being opened: reconnect"))
+            } else if !st.held {
+                st.held = true
+                let _ = try ws.serialize_attachment(st)
+            }
+        }
+    }
+}
+
+/// `agent`'s asks here were told (`told`: its sockets are sent what
+/// they held, in order; while a newer one is still to tell, they hold
+/// on), or were not (closed, 4001: each reconnects and catches up once
+/// they are, asks.rs `asks_settled`).
+pub fn fragment.cell.fragment.FragmentCell.asks_released(me: fragment.cell.fragment.FragmentCell, agent: str, told: bool) needs { worker.Host } {
+    if told && me.asks_waiting().contains(agent) {
+        return
+    }
+    let held = me.live.with({ mut it => it.held.remove(agent) })
+    for ws in me.state.get_websockets_with_tag("who:$agent") {
+        let .Some(st) = state_of(ws) else { continue }
+        match held {
+            // what it held, in order, and it holds nothing more
+            .Some(frames) if told => {
+                for (id, frame) in frames {
+                    if id == st.id {
+                        let _ = try ws.send_with_str(frame)
+                    }
+                }
+                if st.held {
+                    st.held = false
+                    let _ = try ws.serialize_attachment(st)
+                }
+            }
+            // not told, or what it held gone with an activation: it
+            // reconnects and catches up once it is
+            _ if st.held || !told => {
+                let _ = try ws.close(.Some(ROLE_CHANGED), .Some("a turn of yours here could not be opened yet: reconnect"))
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Closes every live socket so that its page reconnects, decided afresh:
+/// what the fragment's channels let it read changed (plane.rs).
+pub fn fragment.cell.fragment.FragmentCell.reopen_live(me: fragment.cell.fragment.FragmentCell, reason: str) needs { worker.Host } {
+    me.reopen_sockets(LIVE_TAG, reason)
+}
+
+/// Closes the sockets of `tag` so that their pages reconnect: a
+/// member's role changed.
+pub fn fragment.cell.fragment.FragmentCell.reopen_sockets(me: fragment.cell.fragment.FragmentCell, tag: str, reason: str) needs { worker.Host } {
+    for ws in me.state.get_websockets_with_tag(tag) {
+        let _ = try ws.close(.Some(ROLE_CHANGED), .Some(reason.clone()))
+    }
+}
+
+/// One message on a live socket: decoded, then answered. A refusal
+/// goes back on the socket as an error frame; the socket stays open.
+pub fn fragment.cell.fragment.FragmentCell.live_message(me: fragment.cell.fragment.FragmentCell, ws: worker.WebSocket, text: str) needs { worker.Host } {
+    let .Some(st) = state_of(ws) else { return }
+    if !me.still_who(ws, mut st) {
+        return
+    }
+    let answered: Result<(), fragment.cell.error.CellError> = match (try fragment.cell.json_text<fragment.proto.live.LiveIn>(text)) {
+        .Ok(.Query(query)) => {
+            send(ws, fragment.proto.live.LiveOut.Result(me.live_query(st, query)))
+            Result<(), fragment.cell.error.CellError>.Ok(())
+        }
+        // an agent's catch-up hands it what it reads (asks.rs), sent
+        // once its turns here are told, or it reconnects to ask again
+        .Ok(.Subscribe(sub)) => match (try me.catch_up_handed(st.principal, sub)) {
+            .Ok(()) => (try me.live_frame(ws, mut st, fragment.proto.live.LiveIn.Subscribe(sub.clone()))),
+            .Err(e) => {
+                // said as the edge says it (the platform's own failure,
+                // a reference), within a close frame's reason
+                let why = e.public_message()
+                let _ = try ws.close(.Some(ROLE_CHANGED), .Some("${why[..why.floor_char_boundary(CLOSE_REASON_MAX_BYTES)]}"))
+                return
+            }
+        },
+        .Ok(frame) => (try me.live_frame(ws, mut st, frame)),
+        .Err(e) => Result<(), fragment.cell.error.CellError>.Err(fragment.cell.error.CellError.invalid("a live frame: $e")),
+    }
+    if answered is .Err(e) {
+        send(ws, fragment.proto.live.LiveOut.Error { message: e.public_message() })
+    }
+}
+
+/// A subscribe's catch-up, as it hands what it reads to an agent
+/// (asks.rs `asks_handed`): its turns told first. Nothing for anyone
+/// else, and nothing when its channel does not read.
+priv fn fragment.cell.fragment.FragmentCell.catch_up_handed(me: fragment.cell.fragment.FragmentCell, principal: str, sub: fragment.proto.live.Subscribe) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // what is appended while one is told is handed at the next pass:
+    // the page goes out (no await between) after one hands nothing new
+    for _ in 0..CATCH_UP_PASSES {
+        let .Ok(after) = (try me.subscribe_after(sub.channel, sub.from)) else { return }
+        let records = me.read_channel(sub.channel, after, fragment.proto.limits.CHANNEL_PAGE)?
+        if !me.asks_handed(principal, records, after)? && !me.asks_waiting().contains(principal) {
+            return
+        }
+        me.asks_settled(principal)?
+    }
+    fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "asks keep coming as this catches up: reconnect")
+}
+
+/// Where a subscribe reads from: after its cursor, or its last `n`
+/// (a page opening near the end of a long channel).
+priv fn fragment.cell.fragment.FragmentCell.subscribe_after(me: fragment.cell.fragment.FragmentCell, channel: str, from: fragment.proto.live.Cursor) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match from {
+        .Last(n) => std.num.max((me.channel_head(channel)? - std.num.clamp((n), 0, fragment.proto.limits.CHANNEL_PAGE.to_i64())), 0),
+        .After(n) => std.num.max((n), 0),
+    }
+}
+
+priv fn fragment.cell.fragment.FragmentCell.live_frame(me: fragment.cell.fragment.FragmentCell, ws: worker.WebSocket, mut st: LiveState, frame: fragment.proto.live.LiveIn) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match frame {
+        .Ping => send(ws, fragment.proto.live.LiveOut.Pong),
+        .Subscribe(fragment.proto.live.Subscribe { channel, from }) => {
+            let _ = socket_reads(st.role, me.channel_read_role(channel)?)?
+            let live = st.subs.contains(channel)
+            if !live && st.subs.len() >= SUBSCRIPTIONS_MAX {
+                fail fragment.cell.error.CellError.invalid("a socket follows at most $SUBSCRIPTIONS_MAX channels")
+            }
+            let after = me.subscribe_after(channel, from)?
+            let (frames, next, more) = me.live_page(channel, after)?
+            // live only with the last page (the module doc)
+            if more && live {
+                st.subs = st.subs.filter({ c => c != channel })
+                ws.serialize_attachment(st) catch { e => fail e.cell() }
+                me.set_follower(channel, st.id, false)
+            } else if !more && !live {
+                st.subs.push(channel.clone())
+                ws.serialize_attachment(st) catch { e => fail e.cell() }
+                me.set_follower(channel, st.id, true)
+            }
+            for f in frames {
+                let _ = try ws.send_with_str(f)
+            }
+            send(ws, fragment.proto.live.LiveOut.Subscribed { channel: channel.clone(), next, more })
+        }
+        .Unsubscribe { channel } => {
+            st.subs = st.subs.filter({ c => c != channel })
+            ws.serialize_attachment(st) catch { e => fail e.cell() }
+            me.set_follower(channel, st.id, false)
+        }
+        .Presence { data } => {
+            // as serde_json holds a value: its keys sorted
+            let data = js.sorted(data)
+            let size = fragment.proto.canonical_json(data).len()
+            if size > fragment.proto.limits.PRESENCE_MAX_BYTES {
+                fail fragment.cell.error.CellError.too_large("presence data", size, fragment.proto.limits.PRESENCE_MAX_BYTES)
+            }
+            let .Some(at) = fragment.core.live.presence_admit(st.presence_at, fragment.cell.js.now_ms()) else {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "presence changes past ${fragment.proto.limits.PRESENCE_PER_S} a second are dropped")
+            }
+            let had = st.presence.is_some()
+            st.presence = (if data.is_null() { Option<std.json.Value>.None } else { Option<std.json.Value>.Some(data) })
+            st.presence_at = at
+            ws.serialize_attachment(st) catch { e => fail e.cell() }
+            // clearing presence that was never shared changes nothing
+            if had || st.presence.is_some() {
+                me.broadcast_presence(fragment.proto.live.Present { id: st.id.clone(), principal: st.principal.clone(), data: (st.presence.clone() ?? std.json.Value.Null) })
+            }
+        }
+        .Query(_) => base.broken<()>("live_message answers a query"),
+    }
+}
+
+/// Whether a socket still acts as who it connected as, at the role a
+/// connect would decide now (the module doc); a registry that cannot
+/// answer closes it too: fail closed.
+priv fn fragment.cell.fragment.FragmentCell.still_who(me: fragment.cell.fragment.FragmentCell, ws: worker.WebSocket, mut st: LiveState) -> bool needs { worker.Host } {
+    let now = fragment.cell.js.now_ms()
+    // a key's socket before it reaches the bound at a broadcast (`sends_to`)
+    let due = if st.key.is_some() { fragment.proto.limits.LIVE_IDENTITY_MS / 2 } else { fragment.proto.limits.LIVE_IDENTITY_MS }
+    if !st.signed() || now - st.checked_at < due {
+        return true
+    }
+    let credential = match st.key {
+        .Some(key) => Option<fragment.cell.routed.Credential>.Some(fragment.cell.routed.Credential.Key(key.clone())),
+        .None => me.live.with({ mut it => it.credentials.get(st.id) }),
+    }
+    let named = (try me.meta(fragment.cell.fragment.MetaKey.Name))
+    let same = match (credential, named) {
+        (.Some(credential), .Ok(.Some(name))) => match (try credential.resolve(me.env, name)) {
+            .Ok(.Some(signed)) if fragment.core.npub.display(signed.identity.id) == st.principal => Option<fragment.cell.fragment.Caller>.Some(fragment.cell.fragment.Caller.of(signed)),
+            .Ok(_) | .Err(_) => Option<fragment.cell.fragment.Caller>.None,
+        },
+        _ => Option<fragment.cell.fragment.Caller>.None,
+    }
+    // the role a connect would decide now, after the last await: one
+    // that differs is reconnected to, at it
+    let role = same.map({ move caller => (try me.require(caller, st.link, fragment.proto.Role.Public)).ok() })
+    if role is .Some(.Some(now_at)) && now_at == st.role {
+        st.checked_at = now
+        if (try ws.serialize_attachment(st)).is_ok() {
+            return true
+        }
+    }
+    let _ = me.live.with({ mut it => it.credentials.remove(st.id) })
+    let why = if role.is_some() { "your role here changed: reconnect" } else { "who you are is checked again: reconnect" }
+    let _ = try ws.close(.Some(ROLE_CHANGED), .Some(why))
+    false
+}
+
+/// A query over the socket, admitted by its principal's budget and
+/// answered with its id: a refusal is the answer's, as `__op` would
+/// refuse it.
+priv fn fragment.cell.fragment.FragmentCell.live_query(me: fragment.cell.fragment.FragmentCell, st: LiveState, query: fragment.proto.live.Query) -> fragment.proto.live.Answer needs { worker.Host } {
+    let fragment.proto.live.Query { id, op, input } = query.clone()
+    let outcome = match (try me.admit_query(st.principal, st.id, id)) {
+        .Ok(running) => {
+            let ran = (try me.socket_query(st, op, id, input))
+            me.live.with({ mut it => it.let_go(running) })
+            ran
+        }
+        .Err(e) => Result<fragment.core.facet.Answered, fragment.cell.error.CellError>.Err(e),
+    }
+    let outcome = match outcome {
+        .Ok(r) => Result<str, fragment.proto.ErrorBody>.Ok(r.result),
+        .Err(e) => Result<str, fragment.proto.ErrorBody>.Err(fragment.proto.ErrorBody { error: e.code, message: e.message(), reason: e.reason(), retry_after_ms: e.retry_after_ms() }),
+    }
+    fragment.proto.live.Answer { id, outcome }
+}
+
+priv fn fragment.cell.fragment.FragmentCell.admit_query(me: fragment.cell.fragment.FragmentCell, principal: str, socket: str, id: str) -> Running needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.proto.valid_op_id(id) {
+        fail fragment.cell.error.CellError.invalid("a query's id must match ^[A-Za-z0-9._:-]{1,128}$")
+    }
+    let run = "$socket/$id"
+    match (try me.live.with({ mut it => it.admit(principal, run)? })) {
+        .Ok(()) => Running { principal: "$principal", run },
+        .Err(.InFlight) => fail fragment.cell.error.CellError.invalid("query $id is still running on this socket: one run at a time for each id"),
+        .Err(.Spent) => fail fragment.cell.error.CellError.new(
+            fragment.proto.ErrorCode.RateLimited,
+            "you ran ${fragment.proto.limits.LIVE_QUERIES_MAX} queries over live sockets since the fragment last changed: run it over HTTP, or after the next change",
+        ),
+    }
+}
+
+/// Runs query `op` as the socket's principal and role (both fixed when
+/// it connected), as `__op` runs one but for the public call budget.
+priv fn fragment.cell.fragment.FragmentCell.socket_query(me: fragment.cell.fragment.FragmentCell, st: LiveState, op: str, id: str, move input: std.json.Value) -> fragment.core.facet.Answered needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let decl = me.declared(op)?
+    if decl.kind != fragment.proto.OpKind.Query {
+        fail fragment.cell.error.CellError.invalid("$op is not a query: only queries run over the live socket (call it through __op)")
+    }
+    let _ = socket_reads(st.role, decl.role)?
+    let inv = fragment.cell.ops.Invocation { principal: st.principal.clone(), asker: .None, other: .None, role: st.role, op: "$op", decl, id: "$id", input, depth: 0, via: fragment.proto.Via.Call, trigger: .None }
+    me.invoke(inv)?
+}
+
+/// The newest record's seq on a channel (0 when it has none).
+priv fn fragment.cell.fragment.FragmentCell.channel_head(me: fragment.cell.fragment.FragmentCell, channel: str) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT MAX(seq) AS n FROM records WHERE channel = ?", [channel.bound()])?
+    (seq.first(rows).and_then({ move r => js.at(r, "n").as_i64() }) ?? 0)
+}
+
+/// One page of a channel after `after` (the module doc's bounds): the
+/// frames, the cursor after them, and whether more may follow.
+priv fn fragment.cell.fragment.FragmentCell.live_page(me: fragment.cell.fragment.FragmentCell, channel: str, after: i64) -> (Vec<str>, i64, bool) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let frames: Vec<str> = []
+    let (next, bytes) = (after, 0u64)
+    for _ in 0..nums.div_ceil(fragment.proto.limits.CHANNEL_PAGE, PAGE_READ_BATCH) {
+        let batch = me.read_channel(channel, next, PAGE_READ_BATCH)?
+        let end = batch.len() < PAGE_READ_BATCH
+        for r in batch {
+            assert r.seq > next // a channel reads in order
+            let seq = r.seq
+            let frame = fragment.proto.live.LiveOut.record_frame(r)
+            if !frames.is_empty() && bytes + frame.len() > fragment.proto.limits.CHANNEL_PAGE_MAX_BYTES {
+                return (frames, next, true)
+            }
+            bytes += frame.len()
+            next = seq
+            frames.push(frame)
+            if frames.len() == fragment.proto.limits.CHANNEL_PAGE {
+                return (frames, next, true)
+            }
+        }
+        if end {
+            return (frames, next, false)
+        }
+    }
+    base.broken<(Vec<str>, i64, bool)>("a page read ${nums.div_ceil(fragment.proto.limits.CHANNEL_PAGE, PAGE_READ_BATCH)} full batches without filling ${fragment.proto.limits.CHANNEL_PAGE} records")
+}
+
+/// A live socket closed: its presence goes, with its query budget and
+/// its place among followers.
+pub fn fragment.cell.fragment.FragmentCell.live_closed(me: fragment.cell.fragment.FragmentCell, ws: worker.WebSocket) needs { worker.Host } {
+    let .Some(st) = state_of(ws) else { return }
+    me.live.with({ mut it => it.gone(st) })
+    if st.presence.is_some() {
+        me.broadcast_presence(fragment.proto.live.Present { id: st.id, principal: st.principal, data: std.json.Value.Null })
+    }
+}

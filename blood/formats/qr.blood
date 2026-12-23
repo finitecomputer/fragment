@@ -1,0 +1,836 @@
+/// QR codes, as simplex-door (an invitation's, for its owner's page) and the
+/// bridge (its own page's, an SVG) use the crate `qrcode` 0.14.1:
+/// `QrCode::with_error_correction_level`, `width`, `to_colors`, and
+/// `render::<svg::Color>().min_dimensions(…).quiet_zone(true).build()`.
+///
+/// The same code for the same bytes, module by module: the crate's own
+/// splitting into modes, its choice of a version and of a mask (its
+/// penalties kept in 16 bits, as there). No Micro codes: that function never
+/// makes one.
+namespace fragment.formats.qr
+
+/// Error correction, least first.
+@derive(Copy, Eq, Show)
+pub enum Level { L, M, Q, H }
+
+/// More than the largest code (version 40) holds at its level.
+@derive(Copy, Eq, Show)
+pub struct TooLong {}
+
+/// `QrError::DataTooLong`'s words.
+pub fn TooLong.message(e: TooLong) -> str {
+    "data too long"
+}
+
+/// A code: `width` modules a side, row by row.
+@derive(Eq)
+pub struct Code {
+    pub width: u64,
+    /// Whether each module is dark.
+    pub dark: Vec<bool>,
+}
+
+priv fn Level.at(level: Level) -> u64 {
+    match level {
+        .L => 0,
+        .M => 1,
+        .Q => 2,
+        .H => 3,
+    }
+}
+
+// ---- modes ----
+
+@derive(Copy, Eq, Show)
+priv enum Mode { Numeric, Alphanumeric, Byte, Kanji }
+
+/// How many bits say how many characters follow, in this version.
+priv fn Mode.length_bits(m: Mode, version: u64) -> u64 {
+    if version <= 9 {
+        match m { .Numeric => 10, .Alphanumeric => 9, .Byte => 8, .Kanji => 8 }
+    } else if version <= 26 {
+        match m { .Numeric => 12, .Alphanumeric => 11, .Byte => 16, .Kanji => 10 }
+    } else {
+        match m { .Numeric => 14, .Alphanumeric => 13, .Byte => 16, .Kanji => 12 }
+    }
+}
+
+priv fn Mode.data_bits(m: Mode, characters: u64) -> u64 {
+    match m {
+        .Numeric => (characters * 10 + 2) / 3,
+        .Alphanumeric => (characters * 11 + 1) / 2,
+        .Byte => characters * 8,
+        .Kanji => characters * 13,
+    }
+}
+
+priv fn Mode.indicator(m: Mode) -> u64 {
+    match m { .Numeric => 1, .Alphanumeric => 2, .Byte => 4, .Kanji => 8 }
+}
+
+/// The least mode that holds what both hold.
+priv fn Mode.max(a: Mode, b: Mode) -> Mode {
+    if a == b { return a }
+    match (a, b) {
+        (.Numeric, .Alphanumeric) => .Alphanumeric,
+        (.Alphanumeric, .Numeric) => .Alphanumeric,
+        _ => .Byte,
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Segment { mode: Mode, begin: u64, end: u64 }
+
+priv fn Segment.bits(s: Segment, version: u64) -> u64 {
+    let size = s.end - s.begin
+    let characters = if s.mode == Mode.Kanji { size / 2 } else { size }
+    4 + s.mode.length_bits(version) + s.mode.data_bits(characters)
+}
+
+/// Which exclusive set of characters a byte is in (the crate's
+/// `ExclCharSet`; 0 is the end of the data).
+priv fn set_of(c: u8) -> u64 {
+    if c == 0x20 || c == 0x24 || c == 0x25 || c == 0x2a || c == 0x2b || (c >= 0x2d && c <= 0x2f) || c == 0x3a { return 1 }
+    if c >= 0x30 && c <= 0x39 { return 2 }
+    if c >= 0x41 && c <= 0x5a { return 3 }
+    if c >= 0x81 && c <= 0x9f { return 4 }
+    if c >= 0xe0 && c <= 0xea { return 5 }
+    if c == 0xeb { return 6 }
+    if c == 0x40 || (c >= 0x5b && c <= 0x7e) || c == 0x80 || (c >= 0xa0 && c <= 0xbf) { return 7 }
+    if (c >= 0xc0 && c <= 0xdf) || (c >= 0xec && c <= 0xfc) { return 8 }
+    9
+}
+
+/// The next state, by the state (`Init, Numeric, Alpha, Byte, KanjiHi12,
+/// KanjiHi3, Kanji`, ten apart) and the next byte's set.
+priv const NEXT: [u64; 70] = [
+    0, 20, 10, 20, 40, 40, 50, 30, 30, 30,
+    0, 20, 10, 20, 40, 40, 50, 30, 30, 30,
+    0, 20, 10, 20, 40, 40, 50, 30, 30, 30,
+    0, 20, 10, 20, 40, 40, 50, 30, 30, 30,
+    0, 20, 10, 60, 60, 60, 60, 60, 60, 30,
+    0, 20, 10, 60, 60, 40, 50, 60, 30, 30,
+    0, 20, 10, 20, 40, 40, 50, 30, 30, 30,
+]
+
+/// What to do then: 0 nothing; push the segment so far as 1 numeric, 2
+/// alphanumeric, 3 bytes, 4 kanji; 5 as kanji but for its last byte, then
+/// that byte alone.
+priv const ACT: [u64; 70] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 0, 1, 1, 1, 1, 1, 1, 1,
+    2, 0, 2, 0, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 0, 0, 0,
+    5, 5, 5, 0, 0, 0, 0, 0, 0, 5,
+    5, 5, 5, 0, 0, 5, 5, 0, 5, 5,
+    4, 4, 4, 4, 0, 0, 0, 4, 4, 4,
+]
+
+/// The data cut where its characters change set.
+priv fn parsed(data: [u8]) -> Vec<Segment> {
+    let out = Vec.new<Segment>()
+    let state = 0u64
+    let begin = 0u64
+    for i in 0..data.len() + 1 {
+        let at = state + (if i < data.len() { set_of(data[i]) } else { 0 })
+        state = NEXT[at]
+        let mode = match ACT[at] {
+            0 => continue,
+            1 => Mode.Numeric,
+            2 => Mode.Alphanumeric,
+            3 => Mode.Byte,
+            4 => Mode.Kanji,
+            _ => {
+                if begin == i - 1 {
+                    Mode.Byte
+                } else {
+                    out.push(Segment { mode: .Kanji, begin, end: i - 1 })
+                    out.push(Segment { mode: .Byte, begin: i - 1, end: i })
+                    begin = i
+                    continue
+                }
+            }
+        }
+        out.push(Segment { mode, begin, end: i })
+        begin = i
+    }
+    out
+}
+
+/// Neighbours joined where one segment of a wider mode is no longer.
+priv fn optimized(segments: [Segment], version: u64) -> Vec<Segment> {
+    let out = Vec.new<Segment>()
+    if segments.is_empty() { return out }
+    let last = segments[0]
+    let last_size = last.bits(version)
+    for i in 1..segments.len() {
+        let s = segments[i]
+        let size = s.bits(version)
+        let joined = Segment { mode: last.mode.max(s.mode), begin: last.begin, end: s.end }
+        let joined_size = joined.bits(version)
+        if last_size + size >= joined_size {
+            last = joined
+            last_size = joined_size
+        } else {
+            out.push(last)
+            last = s
+            last_size = size
+        }
+    }
+    out.push(last)
+    out
+}
+
+// ---- bits ----
+
+/// Bits in order, the highest of each byte first.
+priv struct Bits { data: Vec<u8>, len: u64 }
+
+priv fn Bits.push(mut b: Bits, n: u64, number: u64) {
+    for i in 0..n {
+        if b.len % 8 == 0 { b.data.push(0) }
+        if (number >> (n - 1 - i)) & 1 == 1 {
+            let last = b.data.len() - 1
+            b.data[last] = b.data[last] | (0x80u8 >> (b.len % 8).to_u8())
+        }
+        b.len += 1
+    }
+}
+
+priv fn alphanumeric(c: u8) -> u64 {
+    if c >= 0x30 && c <= 0x39 { return (c - 0x30).to_u64() }
+    if c >= 0x41 && c <= 0x5a { return (c - 0x41).to_u64() + 10 }
+    match c {
+        0x20 => 36,
+        0x24 => 37,
+        0x25 => 38,
+        0x2a => 39,
+        0x2b => 40,
+        0x2d => 41,
+        0x2e => 42,
+        0x2f => 43,
+        0x3a => 44,
+        _ => 0,
+    }
+}
+
+priv fn Bits.segment(mut b: Bits, data: [u8], s: Segment, version: u64) {
+    let size = s.end - s.begin
+    b.push(4, s.mode.indicator())
+    b.push(s.mode.length_bits(version), if s.mode == Mode.Kanji { size / 2 } else { size })
+    let at = s.begin
+    while at < s.end {
+        let left = s.end - at
+        match s.mode {
+            .Numeric => {
+                let n = if left < 3 { left } else { 3 }
+                let number = 0u64
+                for i in 0..n { number = number * 10 + (data[at + i] - 0x30).to_u64() }
+                b.push(n * 3 + 1, number)
+                at += n
+            }
+            .Alphanumeric => {
+                let n = if left < 2 { left } else { 2 }
+                let number = 0u64
+                for i in 0..n { number = number * 45 + alphanumeric(data[at + i]) }
+                b.push(n * 5 + 1, number)
+                at += n
+            }
+            .Byte => {
+                b.push(8, data[at].to_u64())
+                at += 1
+            }
+            .Kanji => {
+                let cp = data[at].to_u64() * 256 + data[at + 1].to_u64()
+                let bytes = if cp < 0xe040 { cp - 0x8140 } else { cp - 0xc140 }
+                b.push(13, (bytes >> 8) * 0xc0 + (bytes & 0xff))
+                at += 2
+            }
+        }
+    }
+}
+
+/// The end of the data, then padding to the version's whole length.
+priv fn Bits.end(mut b: Bits, length: u64) {
+    let left = length - b.len
+    b.push(if left < 4 { left } else { 4 }, 0)
+    let first = true
+    while b.data.len() < length / 8 {
+        b.data.push(if first { 0b1110_1100 } else { 0b0001_0001 })
+        first = !first
+    }
+}
+
+/// Bits of data each version (1 to 40) holds at each level.
+priv const DATA_LENGTHS: [u64; 160] = [
+    152, 128, 104, 72,
+    272, 224, 176, 128,
+    440, 352, 272, 208,
+    640, 512, 384, 288,
+    864, 688, 496, 368,
+    1088, 864, 608, 480,
+    1248, 992, 704, 528,
+    1552, 1232, 880, 688,
+    1856, 1456, 1056, 800,
+    2192, 1728, 1232, 976,
+    2592, 2032, 1440, 1120,
+    2960, 2320, 1648, 1264,
+    3424, 2672, 1952, 1440,
+    3688, 2920, 2088, 1576,
+    4184, 3320, 2360, 1784,
+    4712, 3624, 2600, 2024,
+    5176, 4056, 2936, 2264,
+    5768, 4504, 3176, 2504,
+    6360, 5016, 3560, 2728,
+    6888, 5352, 3880, 3080,
+    7456, 5712, 4096, 3248,
+    8048, 6256, 4544, 3536,
+    8752, 6880, 4912, 3712,
+    9392, 7312, 5312, 4112,
+    10208, 8000, 5744, 4304,
+    10960, 8496, 6032, 4768,
+    11744, 9024, 6464, 5024,
+    12248, 9544, 6968, 5288,
+    13048, 10136, 7288, 5608,
+    13880, 10984, 7880, 5960,
+    14744, 11640, 8264, 6344,
+    15640, 12328, 8920, 6760,
+    16568, 13048, 9368, 7208,
+    17528, 13800, 9848, 7688,
+    18448, 14496, 10288, 7888,
+    19472, 15312, 10832, 8432,
+    20528, 15936, 11408, 8768,
+    21616, 16816, 12016, 9136,
+    22496, 17728, 12656, 9776,
+    23648, 18672, 13328, 10208,
+]
+
+/// The smallest version that holds `length` bits.
+priv fn min_version(length: u64, level: Level) -> u64 {
+    let version = 1u64
+    while DATA_LENGTHS[(version - 1) * 4 + level.at()] < length { version += 1 }
+    version
+}
+
+// ---- error correction ----
+
+/// Bytes of correction a block, by version and level.
+priv const EC_BYTES: [u64; 160] = [
+    7, 10, 13, 17,
+    10, 16, 22, 28,
+    15, 26, 18, 22,
+    20, 18, 26, 16,
+    26, 24, 18, 22,
+    18, 16, 24, 28,
+    20, 18, 18, 26,
+    24, 22, 22, 26,
+    30, 22, 20, 24,
+    18, 26, 24, 28,
+    20, 30, 28, 24,
+    24, 22, 26, 28,
+    26, 22, 24, 22,
+    30, 24, 20, 24,
+    22, 24, 30, 24,
+    24, 28, 24, 30,
+    28, 28, 28, 28,
+    30, 26, 28, 28,
+    28, 26, 26, 26,
+    28, 26, 30, 28,
+    28, 26, 28, 30,
+    28, 28, 30, 24,
+    30, 28, 30, 30,
+    30, 28, 30, 30,
+    26, 28, 30, 30,
+    28, 28, 28, 30,
+    30, 28, 30, 30,
+    30, 28, 30, 30,
+    30, 28, 30, 30,
+    30, 28, 30, 30,
+    30, 28, 30, 30,
+    30, 28, 30, 30,
+    30, 28, 30, 30,
+    30, 28, 30, 30,
+    30, 28, 30, 30,
+    30, 28, 30, 30,
+    30, 28, 30, 30,
+    30, 28, 30, 30,
+    30, 28, 30, 30,
+    30, 28, 30, 30,
+]
+
+/// The data's blocks, by version and level: (bytes, count) twice.
+priv const BLOCKS: [u64; 640] = [
+    19, 1, 0, 0, 16, 1, 0, 0, 13, 1, 0, 0, 9, 1, 0, 0,
+    34, 1, 0, 0, 28, 1, 0, 0, 22, 1, 0, 0, 16, 1, 0, 0,
+    55, 1, 0, 0, 44, 1, 0, 0, 17, 2, 0, 0, 13, 2, 0, 0,
+    80, 1, 0, 0, 32, 2, 0, 0, 24, 2, 0, 0, 9, 4, 0, 0,
+    108, 1, 0, 0, 43, 2, 0, 0, 15, 2, 16, 2, 11, 2, 12, 2,
+    68, 2, 0, 0, 27, 4, 0, 0, 19, 4, 0, 0, 15, 4, 0, 0,
+    78, 2, 0, 0, 31, 4, 0, 0, 14, 2, 15, 4, 13, 4, 14, 1,
+    97, 2, 0, 0, 38, 2, 39, 2, 18, 4, 19, 2, 14, 4, 15, 2,
+    116, 2, 0, 0, 36, 3, 37, 2, 16, 4, 17, 4, 12, 4, 13, 4,
+    68, 2, 69, 2, 43, 4, 44, 1, 19, 6, 20, 2, 15, 6, 16, 2,
+    81, 4, 0, 0, 50, 1, 51, 4, 22, 4, 23, 4, 12, 3, 13, 8,
+    92, 2, 93, 2, 36, 6, 37, 2, 20, 4, 21, 6, 14, 7, 15, 4,
+    107, 4, 0, 0, 37, 8, 38, 1, 20, 8, 21, 4, 11, 12, 12, 4,
+    115, 3, 116, 1, 40, 4, 41, 5, 16, 11, 17, 5, 12, 11, 13, 5,
+    87, 5, 88, 1, 41, 5, 42, 5, 24, 5, 25, 7, 12, 11, 13, 7,
+    98, 5, 99, 1, 45, 7, 46, 3, 19, 15, 20, 2, 15, 3, 16, 13,
+    107, 1, 108, 5, 46, 10, 47, 1, 22, 1, 23, 15, 14, 2, 15, 17,
+    120, 5, 121, 1, 43, 9, 44, 4, 22, 17, 23, 1, 14, 2, 15, 19,
+    113, 3, 114, 4, 44, 3, 45, 11, 21, 17, 22, 4, 13, 9, 14, 16,
+    107, 3, 108, 5, 41, 3, 42, 13, 24, 15, 25, 5, 15, 15, 16, 10,
+    116, 4, 117, 4, 42, 17, 0, 0, 22, 17, 23, 6, 16, 19, 17, 6,
+    111, 2, 112, 7, 46, 17, 0, 0, 24, 7, 25, 16, 13, 34, 0, 0,
+    121, 4, 122, 5, 47, 4, 48, 14, 24, 11, 25, 14, 15, 16, 16, 14,
+    117, 6, 118, 4, 45, 6, 46, 14, 24, 11, 25, 16, 16, 30, 17, 2,
+    106, 8, 107, 4, 47, 8, 48, 13, 24, 7, 25, 22, 15, 22, 16, 13,
+    114, 10, 115, 2, 46, 19, 47, 4, 22, 28, 23, 6, 16, 33, 17, 4,
+    122, 8, 123, 4, 45, 22, 46, 3, 23, 8, 24, 26, 15, 12, 16, 28,
+    117, 3, 118, 10, 45, 3, 46, 23, 24, 4, 25, 31, 15, 11, 16, 31,
+    116, 7, 117, 7, 45, 21, 46, 7, 23, 1, 24, 37, 15, 19, 16, 26,
+    115, 5, 116, 10, 47, 19, 48, 10, 24, 15, 25, 25, 15, 23, 16, 25,
+    115, 13, 116, 3, 46, 2, 47, 29, 24, 42, 25, 1, 15, 23, 16, 28,
+    115, 17, 0, 0, 46, 10, 47, 23, 24, 10, 25, 35, 15, 19, 16, 35,
+    115, 17, 116, 1, 46, 14, 47, 21, 24, 29, 25, 19, 15, 11, 16, 46,
+    115, 13, 116, 6, 46, 14, 47, 23, 24, 44, 25, 7, 16, 59, 17, 1,
+    121, 12, 122, 7, 47, 12, 48, 26, 24, 39, 25, 14, 15, 22, 16, 41,
+    121, 6, 122, 14, 47, 6, 48, 34, 24, 46, 25, 10, 15, 2, 16, 64,
+    122, 17, 123, 4, 46, 29, 47, 14, 24, 49, 25, 10, 15, 24, 16, 46,
+    122, 4, 123, 18, 46, 13, 47, 32, 24, 48, 25, 14, 15, 42, 16, 32,
+    117, 20, 118, 4, 47, 40, 48, 7, 24, 43, 25, 22, 15, 10, 16, 67,
+    118, 19, 119, 6, 47, 18, 48, 31, 24, 34, 25, 34, 15, 20, 16, 61,
+]
+
+/// A product in GF(256), over x^8 + x^4 + x^3 + x^2 + 1.
+priv fn times(a: u8, b: u8) -> u8 {
+    let wide = a.to_u64()
+    let out = 0u64
+    for i in 0..8u64 {
+        if (b.to_u64() >> i) & 1 == 1 { out = out ^ (wide << i) }
+    }
+    let i = 14u64
+    while i >= 8 {
+        if (out >> i) & 1 == 1 { out = out ^ (0x11du64 << (i - 8)) }
+        i -= 1
+    }
+    (out & 0xff).to_u8()
+}
+
+/// The generator polynomial of `n` correction bytes, its leading 1 left out.
+priv fn generator(n: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let root = 1u8
+    for _ in 0..n {
+        // times (x + root)
+        out.push(0)
+        let carried = 1u8
+        for i in 0..out.len() {
+            let was = out[i]
+            out[i] = was ^ times(carried, root)
+            carried = was
+        }
+        root = times(root, 2)
+    }
+    out
+}
+
+priv fn corrected(block: [u8], generator: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for _ in 0..generator.len() { out.push(0) }
+    for b in block {
+        let lead = b ^ out[0]
+        for i in 0..generator.len() {
+            let next = if i + 1 < out.len() { out[i + 1] } else { 0 }
+            out[i] = next ^ times(lead, generator[i])
+        }
+    }
+    out
+}
+
+/// The first byte of each block, then the second of each, …
+priv fn interleaved(blocks: [Vec<u8>], mut out: Vec<u8>) {
+    let longest = blocks[blocks.len() - 1].len()
+    for i in 0..longest {
+        for b in blocks {
+            if i < b.len() { out.push(b[i]) }
+        }
+    }
+}
+
+/// What is drawn: the data's blocks, then their correction.
+priv fn codewords(data: [u8], version: u64, level: Level) -> Vec<u8> {
+    let at = (version - 1) * 16 + level.at() * 4
+    let g = generator(EC_BYTES[(version - 1) * 4 + level.at()])
+    let blocks = Vec.new<Vec<u8>>()
+    let checks = Vec.new<Vec<u8>>()
+    let from = 0u64
+    for kind in 0..2u64 {
+        let size = BLOCKS[at + kind * 2]
+        for _ in 0..BLOCKS[at + kind * 2 + 1] {
+            let block = data[from..from + size]
+            checks.push(corrected(block, g))
+            blocks.push(block.to_vec())
+            from += size
+        }
+    }
+    assert from == data.len() // the version's blocks hold its data
+    let out = Vec.new<u8>()
+    interleaved(blocks, mut out)
+    interleaved(checks, mut out)
+    out
+}
+
+// ---- modules ----
+
+/// The square, as it is drawn: a module is a pattern's (`fixed`, never
+/// masked), data's, or not yet drawn (light, and masked as data is).
+priv struct Canvas {
+    width: i64,
+    version: u64,
+    dark: Vec<bool>,
+    drawn: Vec<bool>,
+    fixed: Vec<bool>,
+}
+
+/// Where a module is; a coordinate below 0 counts from the far side.
+priv fn Canvas.at(c: Canvas, x: i64, y: i64) -> u64 {
+    let x = if x < 0 { x + c.width } else { x }
+    let y = if y < 0 { y + c.width } else { y }
+    (y * c.width + x).to_u64()
+}
+
+priv fn Canvas.put(mut c: Canvas, x: i64, y: i64, dark: bool) {
+    let at = c.at(x, y)
+    c.dark[at] = dark
+    c.drawn[at] = true
+    c.fixed[at] = true
+}
+
+priv fn far(i: i64, j: i64) -> i64 {
+    let i = if i < 0 { -i } else { i }
+    let j = if j < 0 { -j } else { j }
+    if i > j { i } else { j }
+}
+
+priv fn Canvas.finder(mut c: Canvas, x: i64, y: i64) {
+    let left = if x >= 0 { -3i64 } else { -4 }
+    let top = if y >= 0 { -3i64 } else { -4 }
+    for j in 0..8i64 {
+        for i in 0..8i64 {
+            let d = far(left + i, top + j)
+            c.put(x + left + i, y + top + j, d != 4 && d != 2)
+        }
+    }
+}
+
+/// Where each version from 7 has its alignment patterns, both ways.
+priv const ALIGNMENT: [u64; 238] = [
+    6, 22, 38, 0, 0, 0, 0,
+    6, 24, 42, 0, 0, 0, 0,
+    6, 26, 46, 0, 0, 0, 0,
+    6, 28, 50, 0, 0, 0, 0,
+    6, 30, 54, 0, 0, 0, 0,
+    6, 32, 58, 0, 0, 0, 0,
+    6, 34, 62, 0, 0, 0, 0,
+    6, 26, 46, 66, 0, 0, 0,
+    6, 26, 48, 70, 0, 0, 0,
+    6, 26, 50, 74, 0, 0, 0,
+    6, 30, 54, 78, 0, 0, 0,
+    6, 30, 56, 82, 0, 0, 0,
+    6, 30, 58, 86, 0, 0, 0,
+    6, 34, 62, 90, 0, 0, 0,
+    6, 28, 50, 72, 94, 0, 0,
+    6, 26, 50, 74, 98, 0, 0,
+    6, 30, 54, 78, 102, 0, 0,
+    6, 28, 54, 80, 106, 0, 0,
+    6, 32, 58, 84, 110, 0, 0,
+    6, 30, 58, 86, 114, 0, 0,
+    6, 34, 62, 90, 118, 0, 0,
+    6, 26, 50, 74, 98, 122, 0,
+    6, 30, 54, 78, 102, 126, 0,
+    6, 26, 52, 78, 104, 130, 0,
+    6, 30, 56, 82, 108, 134, 0,
+    6, 34, 60, 86, 112, 138, 0,
+    6, 30, 58, 86, 114, 142, 0,
+    6, 34, 62, 90, 118, 146, 0,
+    6, 30, 54, 78, 102, 126, 150,
+    6, 24, 50, 76, 102, 128, 154,
+    6, 28, 54, 80, 106, 132, 158,
+    6, 32, 58, 84, 110, 136, 162,
+    6, 26, 54, 82, 110, 138, 166,
+    6, 30, 58, 86, 114, 142, 170,
+]
+
+priv fn Canvas.alignment(mut c: Canvas, x: i64, y: i64) {
+    if c.drawn[c.at(x, y)] { return }
+    for j in 0..5i64 {
+        for i in 0..5i64 {
+            c.put(x + i - 2, y + j - 2, far(i - 2, j - 2) != 1)
+        }
+    }
+}
+
+priv fn Canvas.alignments(mut c: Canvas) {
+    if c.version == 1 { return }
+    if c.version <= 6 {
+        c.alignment(-7, -7)
+        return
+    }
+    let row = (c.version - 7) * 7
+    for i in 0..7u64 {
+        for j in 0..7u64 {
+            let (x, y) = (ALIGNMENT[row + i], ALIGNMENT[row + j])
+            if x > 0 && y > 0 { c.alignment(x.to_i64(), y.to_i64()) }
+        }
+    }
+}
+
+/// What a code of each level and mask says of itself, twice.
+priv const FORMAT_INFOS: [u64; 32] = [
+    0x5412, 0x5125, 0x5e7c, 0x5b4b, 0x45f9, 0x40ce, 0x4f97, 0x4aa0,
+    0x77c4, 0x72f3, 0x7daa, 0x789d, 0x662f, 0x6318, 0x6c41, 0x6976,
+    0x1689, 0x13be, 0x1ce7, 0x19d0, 0x0762, 0x0255, 0x0d0c, 0x083b,
+    0x355f, 0x3068, 0x3f31, 0x3a06, 0x24b4, 0x2183, 0x2eda, 0x2bed,
+]
+
+priv fn Canvas.format(mut c: Canvas, info: u64) {
+    // round the first finder, then beside the two others
+    let main: [(i64, i64); 15] = [(0, 8), (1, 8), (2, 8), (3, 8), (4, 8), (5, 8), (7, 8), (8, 8), (8, 7), (8, 5), (8, 4), (8, 3), (8, 2), (8, 1), (8, 0)]
+    for i in 0..15u64 {
+        let dark = (info >> (14 - i)) & 1 == 1
+        let (x, y) = main[i]
+        c.put(x, y, dark)
+        if i < 7 {
+            c.put(8, -1 - i.to_i64(), dark)
+        } else {
+            c.put(i.to_i64() - 15, 8, dark)
+        }
+    }
+    c.put(8, -8, true)
+}
+
+/// What a code from version 7 says of its version, twice.
+priv const VERSION_INFOS: [u64; 34] = [
+    0x07c94, 0x085bc, 0x09a99, 0x0a4d3, 0x0bbf6, 0x0c762, 0x0d847, 0x0e60d, 0x0f928, 0x10b78, 0x1145d, 0x12a17,
+    0x13532, 0x149a6, 0x15683, 0x168c9, 0x177ec, 0x18ec4, 0x191e1, 0x1afab, 0x1b08e, 0x1cc1a, 0x1d33f, 0x1ed75,
+    0x1f250, 0x209d5, 0x216f0, 0x228ba, 0x2379f, 0x24b0b, 0x2542e, 0x26a64, 0x27541, 0x28c69,
+]
+
+priv fn Canvas.version_info(mut c: Canvas) {
+    if c.version < 7 { return }
+    let info = VERSION_INFOS[c.version - 7]
+    for i in 0..18u64 {
+        let dark = (info >> (17 - i)) & 1 == 1
+        let (a, b) = (5 - (i / 3).to_i64(), -9 - (i % 3).to_i64())
+        c.put(a, b, dark)
+        c.put(b, a, dark)
+    }
+}
+
+/// Every module that is no data's, before the data.
+priv fn Canvas.patterns(mut c: Canvas) {
+    c.finder(3, 3)
+    c.finder(-4, 3)
+    c.finder(3, -4)
+    c.alignments()
+    c.format(0)
+    let x = 8i64
+    while x <= c.width - 9 {
+        c.put(x, 6, x % 2 == 0)
+        c.put(6, x, x % 2 == 0)
+        x += 1
+    }
+    c.version_info()
+}
+
+/// The data's bits, two columns at a time from the right, up then down.
+priv fn Canvas.data(mut c: Canvas, words: [u8]) {
+    let bit = 0u64
+    let end = words.len() * 8
+    let right = c.width - 1
+    let up = true
+    while right > 0 {
+        if right == 6 { right -= 1 }
+        for step in 0..c.width {
+            let y = if up { c.width - 1 - step } else { step }
+            for side in 0..2i64 {
+                let at = c.at(right - side, y)
+                if !c.drawn[at] && bit < end {
+                    c.dark[at] = (words[bit / 8] >> (7 - bit % 8).to_u8()) & 1 == 1
+                    c.drawn[at] = true
+                    bit += 1
+                }
+            }
+        }
+        up = !up
+        right -= 2
+    }
+}
+
+priv fn masks(pattern: u64, x: u64, y: u64) -> bool {
+    match pattern {
+        0 => (x + y) % 2 == 0,
+        1 => y % 2 == 0,
+        2 => x % 3 == 0,
+        3 => (x + y) % 3 == 0,
+        4 => (y / 2 + x / 3) % 2 == 0,
+        5 => (x * y) % 2 + (x * y) % 3 == 0,
+        6 => ((x * y) % 2 + (x * y) % 3) % 2 == 0,
+        _ => ((x + y) % 2 + (x * y) % 3) % 2 == 0,
+    }
+}
+
+/// The modules under one mask, and what they say of it.
+priv fn Canvas.masked(c: Canvas, pattern: u64, level: Level) -> Vec<bool> {
+    let width = c.width.to_u64()
+    let out = Canvas { width: c.width, version: c.version, dark: Vec.with_capacity<bool>(width * width), drawn: c.drawn.clone(), fixed: c.fixed.clone() }
+    for y in 0..width {
+        for x in 0..width {
+            let at = y * width + x
+            out.dark.push(if c.fixed[at] { c.dark[at] } else { c.dark[at] != masks(pattern, x, y) })
+        }
+    }
+    out.format(FORMAT_INFOS[((level.at() ^ 1) << 3) | pattern])
+    out.dark
+}
+
+// ---- the mask that reads best ----
+
+/// Runs of five or more alike, a row (or a column: `across`, `down` are how
+/// far the next module and the next line are).
+priv fn runs(dark: [bool], width: u64, across: u64, down: u64) -> u64 {
+    let score = 0u64
+    for i in 0..width {
+        let run = 1u64
+        for j in 1..width {
+            let at = i * down + j * across
+            if dark[at] == dark[at - across] {
+                run += 1
+            } else {
+                if run >= 5 { score += run - 2 }
+                run = 1
+            }
+        }
+        if run >= 5 { score += run - 2 }
+    }
+    score
+}
+
+/// Squares of two by two alike.
+priv fn squares(dark: [bool], width: u64) -> u64 {
+    let score = 0u64
+    for y in 0..width - 1 {
+        for x in 0..width - 1 {
+            let at = y * width + x
+            let this = dark[at]
+            if this == dark[at + 1] && this == dark[at + width] && this == dark[at + width + 1] { score += 3 }
+        }
+    }
+    score
+}
+
+/// What looks like a finder, four light modules on a side of it.
+priv fn finders(dark: [bool], width: u64, across: u64, down: u64) -> u64 {
+    let pattern: [bool; 7] = [true, false, true, true, true, false, true]
+    let score = 0u64
+    for i in 0..width {
+        for j in 0..width - 6 {
+            let at = i * down + j * across
+            let like = true
+            for k in 0..7u64 {
+                if dark[at + k * across] != pattern[k] {
+                    like = false
+                    break
+                }
+            }
+            if !like { continue }
+            let before = false
+            for k in 1..5u64 {
+                if j >= k && dark[at - k * across] { before = true }
+            }
+            let after = false
+            for k in 7..11u64 {
+                if j + k < width && dark[at + k * across] { after = true }
+            }
+            if !before || !after { score += 40 }
+        }
+    }
+    score - 360
+}
+
+/// The lower, the easier to read. Kept in 16 bits, as the crate's are.
+priv fn penalty(dark: [bool], width: u64) -> u64 {
+    let count = 0u64
+    for d in dark {
+        if d { count += 1 }
+    }
+    let ratio = count * 200 / dark.len()
+    let balance = if ratio >= 100 { ratio - 100 } else { 100 - ratio }
+    let total = runs(dark, width, 1, width) + runs(dark, width, width, 1) + squares(dark, width) + finders(dark, width, 1, width) + finders(dark, width, width, 1) + balance
+    total & 0xffff
+}
+
+// ---- a code ----
+
+/// `QrCode::with_error_correction_level`: the smallest code that holds
+/// `data`.
+pub fn encode(data: [u8], level: Level) -> Code fails { TooLong } {
+    let segments = parsed(data)
+    for largest in [9u64, 26, 40] {
+        let best = optimized(segments, largest)
+        let total = 0u64
+        for s in best { total += s.bits(largest) }
+        if total <= DATA_LENGTHS[(largest - 1) * 4 + level.at()] {
+            return drawn(data, best, min_version(total, level), level)
+        }
+    }
+    fail TooLong {}
+}
+
+priv fn drawn(data: [u8], segments: [Segment], version: u64, level: Level) -> Code {
+    let bits = Bits { data: Vec.new<u8>(), len: 0 }
+    for s in segments { bits.segment(data, s, version) }
+    bits.end(DATA_LENGTHS[(version - 1) * 4 + level.at()])
+    let words = codewords(bits.data, version, level)
+
+    let width = version * 4 + 17
+    let blank = Vec.with_capacity<bool>(width * width)
+    for _ in 0..width * width { blank.push(false) }
+    let c = Canvas { width: width.to_i64(), version, dark: blank.clone(), drawn: blank.clone(), fixed: blank }
+    c.patterns()
+    c.data(words)
+
+    let best = c.masked(0, level)
+    let least = penalty(best, width)
+    for pattern in 1..8u64 {
+        let dark = c.masked(pattern, level)
+        let p = penalty(dark, width)
+        if p < least {
+            least = p
+            best = dark
+        }
+    }
+    Code { width, dark: best }
+}
+
+/// `render::<svg::Color>().min_dimensions(min, min).quiet_zone(true).build()`:
+/// black on white, four light modules round it, at least `min` a side.
+pub fn Code.svg(c: Code, min: u64) -> str {
+    let modules = c.width + 8
+    let unit = (min + modules - 1) / modules
+    if unit == 0 { unit = 1 }
+    let side = modules * unit
+    let out = std.text.Builder.new()
+    out.push_str("<?xml version=\"1.0\" standalone=\"yes\"?><svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"$side\" height=\"$side\" viewBox=\"0 0 $side $side\" shape-rendering=\"crispEdges\"><rect x=\"0\" y=\"0\" width=\"$side\" height=\"$side\" fill=\"#fff\"/><path fill=\"#000\" d=\"")
+    for y in 0..c.width {
+        for x in 0..c.width {
+            if c.dark[y * c.width + x] {
+                let (left, top) = ((x + 4) * unit, (y + 4) * unit)
+                out.push_str("M$left ${top}h${unit}v${unit}H${left}V$top")
+            }
+        }
+    }
+    out.push_str("\"/></svg>")
+    out.finish()
+}

@@ -1,0 +1,433 @@
+/// Extents read, fetched, written and dropped.
+namespace fpac_store
+
+/// After a crash, the newest extents the replay brought back (the
+/// crashed life's last writes: ext4's journal and metadata, which the
+/// mount's recovery reads), up to REPLAY_FETCH_EXTENTS, as fetches of
+/// runs within a segment: fetch them beside the mount and `install`
+/// each. Empty after a clean sleep.
+pub fn Store.replay_fetches(me: Store) -> Vec<Fetch> {
+    let seen: Set<u64> = Set.new()
+    let want: Vec<u64> = []
+    for e in seq.reversed(me.replayed) {
+        if want.len() == REPLAY_FETCH_EXTENTS || !seen.insert(e) {
+            continue
+        }
+        want.push(e)
+    }
+    me.fetches_for(want, fpac_format.limits.READ_AHEAD_EXTENTS.to_u64())
+}
+
+/// A sequential read's next extents (docs/design.md, Read-ahead): those
+/// in `from..to` the cache does not hold and the map places, as
+/// fetches of runs within a segment of at most `run_max` extents, for
+/// the caller to make in parallel and `install` (each extent once,
+/// whoever asks). An extent whose page is not loaded is left to its
+/// read.
+pub fn Store.ahead(me: Store, from: u64, to: u64, run_max: u64) -> Vec<Fetch> {
+    assert to >= from && to - from <= fpac_format.limits.AHEAD_EXTENTS_MAX.to_u64() // a read-ahead window within its limit
+    me.fetches_for(seq.range(from, std.num.max(from, std.num.min(to, me.extents()))), run_max)
+}
+
+/// The fetches for `extents` the cache does not hold and the map
+/// places: runs of consecutive places in one segment, at most
+/// `run_max` extents each.
+priv fn Store.fetches_for(me: Store, extents: [u64], run_max: u64) -> Vec<Fetch> {
+    assert run_max >= 1 && run_max <= fpac_format.limits.SEGMENT_EXTENTS_MAX.to_u64()
+    let want = me.missing(extents)
+    want.sort_by_key({ x => (x.1.seg, x.1.offset) })
+    let stride = me.stride()
+    let out: Vec<Fetch> = []
+    let run: Vec<(u64, fpac_format.Loc)> = []
+    for (e, l) in want {
+        if run.len() > 0 {
+            let last = run[run.len() - 1].1
+            if last.seg == l.seg && last.offset + stride == l.offset && run.len() < run_max {
+                run.push((e, l))
+                continue
+            }
+            out.push(fetch_of(std.mem.take(mut run), stride))
+        }
+        run.push((e, l))
+    }
+    if run.len() > 0 {
+        out.push(fetch_of(run, stride))
+    }
+    out
+}
+
+/// Those of `extents` the cache does not hold and the map places, with
+/// their places.
+priv fn Store.missing(me: Store, extents: [u64]) -> Vec<(u64, fpac_format.Loc)> {
+    let out: Vec<(u64, fpac_format.Loc)> = []
+    for e in extents {
+        if me.local.contains(e) {
+            continue
+        }
+        if me.map.get(e) is .Some(l) && !l.is_zero() {
+            out.push((e, l))
+        }
+    }
+    out
+}
+
+/// The get of `run`, whose places follow each other in one segment.
+priv fn fetch_of(move run: Vec<(u64, fpac_format.Loc)>, stride: u32) -> Fetch {
+    let (extent, first) = run[0]
+    Fetch { name: fpac_format.segment_name(first.seg), offset: first.offset.to_u64(), len: run.len() * stride.to_u64(), extent, run, stride }
+}
+
+/// One ranged get of segment `seg` covering each of `extents` the
+/// cache does not hold and the map places there, from the first to
+/// the last (the dead images between come along, unused): how
+/// compaction reads a mostly dead segment in one round trip rather
+/// than one per run of live extents. None when none needs fetching.
+pub fn Store.segment_fetch(me: Store, seg: fpac_format.SegId, extents: [u64]) -> Option<Fetch> {
+    let run = seq.keep(me.missing(extents), { x => x.1.seg == seg })
+    if run.is_empty() {
+        return .None
+    }
+    run.sort_by({ a, b => a.1.offset.cmp(b.1.offset) })
+    let (first, last) = (run[0].1, run[run.len() - 1].1)
+    let len = (last.offset - first.offset + me.stride()).to_u64()
+    assert len <= fpac_format.limits.SEGMENT_BYTES_MAX // a fetch within one segment
+    .Some(Fetch { name: fpac_format.segment_name(seg), offset: first.offset.to_u64(), len, extent: run[0].0, run, stride: me.stride() })
+}
+
+/// Whether a write that is not to a dirty extent must wait.
+priv fn Store.full(me: Store) -> bool {
+    me.dirty >= fpac_format.limits.DIRTY_EXTENTS_MAX || me.unshipped_extents() >= fpac_format.limits.UNSHIPPED_EXTENTS_MAX
+}
+
+/// Before the cache's bytes for `extent` change: a frozen extent's
+/// bytes as of its cut are kept apart for its segment.
+priv fn Store.keep_frozen<C: CacheGate>(mut me: Store, mut cache: C, extent: u64) fails { StoreError } {
+    // once: a write that failed after its copy was kept apart (a full
+    // disk) leaves the extent frozen, and the copy is still the cut's
+    if me.local.get(extent) is .Some(.Frozen(seq)) {
+        if !me.shadows.contains((extent, seq)) {
+            CacheGate.shadow_save(mut cache, extent, seq) catch { e => fail StoreError.from_error(e) }
+            let _ = me.shadows.insert((extent, seq))
+        }
+    }
+}
+
+/// Whether the cache holds `extent` as the store's bytes (clean) and it
+/// may leave: not one the boot read (or, on a new disk, wrote), which
+/// the next pack takes from the cache (at most PACK_EXTENTS_MAX, so
+/// 100 MB stays).
+pub fn Store.may_leave(me: Store, extent: u64) -> bool {
+    me.local.get(extent) == .Some(Local.Clean) && !me.boot_seen.contains(extent)
+}
+
+/// Drops a clean extent from the cache: its bytes are the store's, and
+/// a later read fetches them again. A dirty or shipping extent stays
+/// (the cache is its only copy). Answers whether it was dropped.
+pub fn Store.evict<C: CacheGate>(mut me: Store, mut cache: C, extent: u64) -> bool fails { StoreError } {
+    if me.local.get(extent) != .Some(Local.Clean) {
+        return false
+    }
+    CacheGate.punch(mut cache, extent) catch { e => fail StoreError.from_error(e) }
+    set_local(mut me, extent, .None)
+    true
+}
+
+priv fn Store.note(mut me: Store, extent: u64) {
+    if me.recording && me.boot.len() < fpac_format.limits.PACK_EXTENTS_MAX.to_u64() && me.boot_seen.insert(extent) {
+        me.boot.push(extent)
+    }
+    me.note_page(extent)
+}
+
+/// The boot touched `extent`'s map page.
+priv fn Store.note_page(mut me: Store, extent: u64) {
+    if me.recording && me.boot_pages.len() < fpac_format.limits.BOOT_PAGES_MAX.to_u64() {
+        let _ = me.boot_pages.insert(page_of(extent))
+    }
+}
+
+/// Reads extent `extent` into `buf` (one extent long): from the cache
+/// when it holds it, else from the store, with read-ahead, each extent
+/// checked, a wrong one fetched again (FETCH_TRIES_MAX tries in all).
+/// This composes `read_local`, the remote's ranged get and `install`,
+/// which a caller that must not hold its lock across the network calls
+/// apart.
+pub fn Store.read<R: RemoteGate, C: CacheGate>(mut me: Store, mut remote: R, mut cache: C, extent: u64, mut buf: [u8]) fails { StoreError } {
+    // Bounded: a page, then the extent.
+    for _ in 0..3 {
+        match me.read_local(mut cache, extent, mut buf)? {
+            .Done => return,
+            .Fetch(f) => {
+                me.fetch(mut remote, mut cache, f, mut buf)?
+                return
+            }
+            .Page(pr) => me.load_page(mut remote, pr)?,
+        }
+    }
+    base.broken("a loaded page places the extent")
+}
+
+priv fn Store.fetch<R: RemoteGate, C: CacheGate>(mut me: Store, mut remote: R, mut cache: C, f: Fetch, mut buf: [u8]) fails { StoreError } {
+    let f = f.clone()
+    let window = Vec.zeroed_u8(f.len)
+    let last = ""
+    for _ in 0..fpac_format.limits.FETCH_TRIES_MAX {
+        if window.len() != f.len {
+            window = Vec.zeroed_u8(f.len)
+        }
+        match (try RemoteGate.get_range(mut remote, f.name, f.offset, mut window)) {
+            .Ok(.Some(n)) => {
+                if me.install(mut cache, f, window[..n], mut buf)? {
+                    return
+                }
+                last = "${f.name} at ${f.offset}: $n bytes, the extent's checksum does not match"
+            }
+            .Ok(.None) => fail StoreError.Corrupt("${f.name} is gone, and the map names it"),
+            .Err(.Unavailable(s)) => last = s.clone(),
+            .Err(e) => fail from_remote(e),
+        }
+        // the next try fetches only the extent asked for
+        f = f.single()
+    }
+    fail StoreError.Corrupt("extent ${f.extent}, after ${fpac_format.limits.FETCH_TRIES_MAX} tries: $last")
+}
+
+/// The local half of a read: answered from the cache (or as zeros),
+/// or a fetch for the caller to make.
+pub fn Store.read_local<C: CacheGate>(mut me: Store, mut cache: C, extent: u64, mut buf: [u8]) -> Read fails { StoreError } {
+    assert buf.len() == fpac_format.limits.EXTENT_BYTES.to_u64()
+    assert extent < me.extents()
+    me.note(extent)
+    match me.local.get(extent) {
+        .Some(.Dirty) | .Some(.Frozen(_)) | .Some(.Shipping(_)) => {
+            cache_read(mut cache, extent, mut buf)?
+            return Read.Done
+        }
+        .Some(.Clean) => {
+            // a sealed disk's cache is sealed too: its seal checks the
+            // bytes (the map's sum is the store's tag, not theirs), and
+            // one that does not open is a lie like a wrong sum
+            let opened = true
+            CacheGate.read(mut cache, extent, mut buf) catch { e => {
+                if me.seal.is_none() {
+                    fail StoreError.from_error(e)
+                }
+                opened = false
+            } }
+            let right = opened
+                && match me.map.get(extent) {
+                    .Some(l) if !l.is_zero() => me.seal.is_some() || fpac_format.sum64(buf) == l.sum,
+                    _ => zeros(buf),
+                }
+            if right {
+                return Read.Done
+            }
+            // A cache that lies: dropped, and fetched again.
+            set_local(mut me, extent, .None)
+        }
+        .None => {}
+    }
+    let placed = me.map.get(extent)
+    if placed is .Some(l) && !l.is_zero() {
+        return Read.Fetch(me.plan(extent, l))
+    }
+    if placed.is_none() && me.unloaded.get(page_of(extent)) is .Some(pr) {
+        return Read.Page(pr)
+    }
+    buf.fill(0)
+    Read.Done
+}
+
+/// A fetch of `extent` and the extents after it in the same segment,
+/// up to READ_AHEAD_EXTENTS, that the cache does not hold: one ranged
+/// get.
+priv fn Store.plan(me: Store, extent: u64, loc: fpac_format.Loc) -> Fetch {
+    let run: Vec<(u64, fpac_format.Loc)> = [(extent, loc)]
+    // Bounded: READ_AHEAD_EXTENTS.
+    while run.len() < fpac_format.limits.READ_AHEAD_EXTENTS.to_u64() {
+        let (pe, pl) = run[run.len() - 1]
+        let next = pe + 1
+        if next >= me.extents() || me.local.contains(next) {
+            break
+        }
+        let l = me.map.get(next) ?? break
+        if l.is_zero() || l.seg != pl.seg || l.offset != pl.offset + me.stride() {
+            break
+        }
+        run.push((next, l))
+    }
+    fetch_of(run, me.stride())
+}
+
+/// Installs what a fetch brought (`window`, possibly short): each
+/// extent whose bytes match its sum64, and that the map still places
+/// there and the cache does not hold by now, goes to the cache as
+/// clean (unless the cache's disk is full: then it is only answered). Answers whether the extent asked for is in `buf`; false when
+/// its bytes were wrong (the caller fetches it again). Each extent is
+/// at its own place in the window (a segment's fetch has gaps).
+pub fn Store.install<C: CacheGate>(mut me: Store, mut cache: C, f: Fetch, window: [u8], mut buf: [u8]) -> bool fails { StoreError } {
+    let stride = f.stride.to_u64()
+    let asked = false
+    let plain = Vec.zeroed_u8(fpac_format.limits.EXTENT_BYTES.to_u64())
+    for (e, l) in f.run {
+        let at = l.offset.to_u64() - f.offset // within a segment
+        if at + stride > window.len() {
+            break
+        }
+        let got = window[at..at + stride]
+        let placed = me.map.get(e) == .Some(l)
+        let held = me.local.contains(e)
+        if e == f.extent && held {
+            // written or fetched meanwhile: the cache is its truth now
+            cache_read(mut cache, e, mut buf)?
+            asked = true
+            continue
+        }
+        if !image_of(me.seal, fpac_format.seal.Place.Image { seg: l.seg, extent: e, offset: l.offset }, got, l.sum, mut plain) {
+            continue
+        }
+        if placed && !held {
+            if kept(mut cache, e, plain)? {
+                set_local(mut me, e, .Some(Local.Clean))
+            }
+            if e == f.extent {
+                std.slice.copy_bytes(mut buf, plain)
+                asked = true
+            }
+        }
+    }
+    if !asked && me.map.get(f.extent) != .Some(f.run[0].1) {
+        // the map moved meanwhile (a landed cut): read it anew
+        fail StoreError.Unavailable("the extent moved while it was fetched; read again")
+    }
+    asked
+}
+
+/// An image's bytes, checked, into `plain`: a sealed one opened at `place`,
+/// a plain one that has the map's `sum`. False when it is not right.
+priv fn image_of(seal: Option<fpac_format.seal.Sealer>, place: fpac_format.seal.Place, got: [u8], sum: u64, mut plain: [u8]) -> bool {
+    match seal {
+        .Some(s) => (try s.open_extent(place, got, sum, mut plain)).is_ok(),
+        .None => {
+            if fpac_format.sum64(got) != sum {
+                return false
+            }
+            std.slice.copy_bytes(mut plain, got)
+            true
+        }
+    }
+}
+
+/// Puts a checked image in the cache. False when the cache's disk is full:
+/// the extent is answered, not kept (its next read fetches it again), so
+/// reads go on.
+priv fn kept<C: CacheGate>(mut cache: C, extent: u64, image: [u8]) -> bool fails { StoreError } {
+    CacheGate.write(mut cache, extent, image) catch { e => {
+        if e.storage_full {
+            return false
+        }
+        fail StoreError.from_error(e)
+    } }
+    true
+}
+
+priv fn cache_read<C: CacheGate>(mut cache: C, extent: u64, mut buf: [u8]) fails { StoreError } {
+    CacheGate.read(mut cache, extent, mut buf) catch { e => fail StoreError.from_error(e) }
+}
+
+priv fn cache_write<C: CacheGate>(mut cache: C, extent: u64, bytes: [u8]) fails { StoreError } {
+    CacheGate.write(mut cache, extent, bytes) catch { e => fail StoreError.from_error(e) }
+}
+
+/// Writes `data` at `offset` within extent `extent`. A partial write
+/// to an extent the cache does not hold reads it first.
+pub fn Store.write<R: RemoteGate, C: CacheGate>(mut me: Store, mut remote: R, mut cache: C, extent: u64, offset: u32, data: [u8]) fails { StoreError } {
+    // Bounded: a write needs at most a page and a fetch, then lands.
+    for _ in 0..3 {
+        match me.write_local(mut cache, extent, offset, data)? {
+            .None => return,
+            .Some(.Fetch(f)) => {
+                let buf = Vec.zeroed_u8(fpac_format.limits.EXTENT_BYTES.to_u64())
+                me.fetch(mut remote, mut cache, f, mut buf)?
+            }
+            .Some(.Page(pr)) => me.load_page(mut remote, pr)?,
+        }
+    }
+    base.broken("a fetched extent is held by the cache")
+}
+
+/// The local half of a write: done, or the fetch it needs first (a
+/// partial write to an extent the cache does not hold); after that
+/// fetch is installed, call it again.
+pub fn Store.write_local<C: CacheGate>(mut me: Store, mut cache: C, extent: u64, offset: u32, data: [u8]) -> Option<Need> fails { StoreError } {
+    assert extent < me.extents()
+    assert offset.to_u64() + data.len() <= fpac_format.limits.EXTENT_BYTES.to_u64() && !data.is_empty()
+    if me.fenced {
+        fail StoreError.Fenced("this life")
+    }
+    let was = me.local.get(extent)
+    if was != .Some(Local.Dirty) && me.full() {
+        fail StoreError.Full(me.dirty)
+    }
+    if me.fresh {
+        me.note(extent)
+    } else if was.is_none() {
+        // a write to an extent the cache does not hold may need its page
+        me.note_page(extent)
+    }
+    let whole_extent = offset == 0 && data.len() == fpac_format.limits.EXTENT_BYTES.to_u64()
+    if whole_extent {
+        me.keep_frozen(mut cache, extent)?
+        cache_write(mut cache, extent, data)?
+    } else {
+        let buf = Vec.zeroed_u8(fpac_format.limits.EXTENT_BYTES.to_u64())
+        if was.is_some() {
+            cache_read(mut cache, extent, mut buf)?
+        } else {
+            let placed = me.map.get(extent)
+            if placed is .Some(l) && !l.is_zero() {
+                return .Some(Need.Fetch(me.plan(extent, l)))
+            }
+            if placed.is_none() && me.unloaded.get(page_of(extent)) is .Some(pr) {
+                return .Some(Need.Page(pr))
+            }
+        }
+        std.slice.copy_bytes(mut buf[offset.to_u64()..offset.to_u64() + data.len()], data)
+        me.keep_frozen(mut cache, extent)?
+        cache_write(mut cache, extent, buf)?
+    }
+    set_local(mut me, extent, .Some(Local.Dirty))
+    .None
+}
+
+/// The extent reads as zeros from now on (a discard).
+pub fn Store.punch<C: CacheGate>(mut me: Store, mut cache: C, extent: u64) fails { StoreError } {
+    assert extent < me.extents()
+    if me.fenced {
+        fail StoreError.Fenced("this life")
+    }
+    if me.local.get(extent) != .Some(Local.Dirty) && me.full() {
+        fail StoreError.Full(me.dirty)
+    }
+    me.keep_frozen(mut cache, extent)?
+    CacheGate.punch(mut cache, extent) catch { e => fail StoreError.from_error(e) }
+    set_local(mut me, extent, .Some(Local.Dirty))
+}
+
+/// Whether every byte of `b` is 0.
+priv fn zeros(b: [u8]) -> bool {
+    let i = 0u64
+    while i + 8 <= b.len() {
+        if std.bytes.load_u64_le(b, i) != 0 {
+            return false
+        }
+        i += 8
+    }
+    while i < b.len() {
+        if b[i] != 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}

@@ -1,0 +1,622 @@
+/// Proof of who asked (FIN-615, FIN-720; docs/api.md, "Who asked:
+/// mandates"). A mandate is a place's word that a person's own record there
+/// asked one of its agents: its asker, the agent, the place, the record,
+/// and until when. As a
+/// place hands an agent member the records people wrote to it there (`GET
+/// …/channels/<c>`, read as the agent itself), each carries one. The
+/// agent's calls carry it beside their NIP-98 signature
+/// (`x-fragment-mandate`) in place of `for=<its owner>`, and the router
+/// checks it in the signer's own lookup, with no round trip: the call acts
+/// for its asker, held to their own role (`permit`, rule 3). Its owner's
+/// own word lends everything of theirs; anyone else's, only what its owner
+/// lends that place now (`Lend`, read where it is kept at each use).
+///
+/// Only the platform makes one: its mark is a keyed MAC under a key derived
+/// from the host secret (as `swap::TagKey`'s), never stored, rotating with
+/// it. An agent's computer can neither make nor alter one, and one names
+/// its agent, so no other key may carry it. It holds from its record's
+/// writing for `limits::MANDATE_LIFE_MS`, so old words start nothing new.
+///
+/// **Carried** (FIN-615, PR 16a: `fragment ask`, a hand-off): an agent on
+/// its owner's own proven ask that asks another agent of its owner's hands
+/// that agent the same ask (`Mandate::carried`), so it too acts for its
+/// owner, proven, for as long as the ask holds. Only its owner's own ask is
+/// carried (the caller checks): anyone else's is lent and capped per agent,
+/// and goes on unproven, the agent acting as itself (docs/api.md).
+namespace fragment.core.mandate
+
+/// What a mandate's text begins with (its form's version).
+pub const PREFIX: str = "fm1."
+/// The request header a mandate rides in.
+pub const HEADER: str = "x-fragment-mandate"
+/// What the mandate key is derived from the host secret with.
+priv const SALT: [u8; 17] = b"fragment mandates"
+priv const INFO: [u8; 2] = b"v1"
+/// A mandate's mark is this many bytes of its MAC, as lower-case hex.
+priv const MARK_BYTES: u64 = 16
+
+/// The key mandates are marked with: HKDF-SHA256 of a host secret under a
+/// label of its own (as `swap::TagKey`), so it is never stored, never
+/// provisioned apart, and rotates with the host secret.
+pub struct MandateKey { priv v0: [u8; 32] }
+
+impl Show for MandateKey {
+    fn show(_me: MandateKey, mut out: str) {
+        out.push("MandateKey(…)")
+    }
+}
+
+pub fn MandateKey.derive(host_secret: str) -> MandateKey {
+    assert host_secret.len() >= fragment.core.seal.HOST_SECRET_MIN_BYTES // a host secret is checked before mandates are marked with it
+    let key = [0u8; 32]
+    base.sure((try fragment.crypto.Hkdf.new(SALT, base.bytes(host_secret)).expand(INFO, mut key)), "32 bytes is a valid HKDF-SHA256 length")
+    MandateKey { v0: key }
+}
+
+fn MandateKey.mac(me: MandateKey, text: [u8]) -> fragment.crypto.Hmac {
+    let mac = fragment.crypto.Hmac.new(me.v0)
+    mac.update(text)
+    mac
+}
+
+/// A place's word that `asker`'s own record asked `agent` there.
+@derive(Eq)
+pub struct Mandate {
+    /// Whose own words asked (an identity).
+    pub asker: str,
+    /// The agent they asked (an identity): the only signer that carries it.
+    pub agent: str,
+    /// The fragment they asked in, by its life's own key (its npub): a name
+    /// made again is another place.
+    pub place: str,
+    /// Their record there.
+    pub channel: str,
+    pub seq: i64,
+    /// Until when it holds, ms since the epoch: its record's `at` and
+    /// `limits::MANDATE_LIFE_MS`.
+    pub until: i64,
+}
+
+/// Why a request's mandate is no proof.
+@derive(Copy, Eq)
+pub enum Refused {
+    /// Not a mandate's form, or longer than one is.
+    Malformed,
+    /// Its mark is not the platform's: made or altered elsewhere.
+    Forged,
+    /// Past its `until`.
+    Expired,
+}
+
+pub fn Refused.message(move me: Refused) -> str {
+    match me {
+        .Malformed => "a mandate is the text a place gave its agent beside a record, unchanged",
+        .Forged => "this mandate is not the platform's: only a place makes one",
+        .Expired => "this mandate has run out: an asker's words hold for a day after they were said",
+    }
+}
+
+/// The mandate for `agent` of a record `asker` wrote in `place`, on
+/// `channel` at `seq`, at `at` (ms); none when a name is not of its
+/// kind, which no mandate could carry.
+pub fn Mandate.of_record(asker: str, agent: str, place: str, channel: str, seq: i64, at: i64) -> Option<Mandate> {
+    let m = Mandate { asker: asker.clone(), agent: agent.clone(), place: place.clone(), channel: channel.clone(), seq, until: at.saturating_add(fragment.proto.limits.MANDATE_LIFE_MS) }
+    (if well_formed(m) { .Some(m) } else { .None })
+}
+
+/// This ask carried by its agent to `agent`, another agent of the same
+/// owner's it asked, the ask its owner's own (the caller checks both):
+/// the same asker, place, record and day, so it holds no longer and says
+/// no more than the ask it came from. None for a name not of its kind.
+pub fn Mandate.carried(me: Mandate, agent: str) -> Option<Mandate> {
+    let m = Mandate { agent: agent.clone(), ..me.clone() }
+    (if well_formed(m) { .Some(m) } else { .None })
+}
+
+/// Its text: `fm1.<asker>.<agent>.<place>.<channel>.<seq>.<until>.<mark>`,
+/// its mark of all before it. No field holds a dot (each is of its
+/// kind: `well_formed`), so the text reads back as made.
+pub fn Mandate.text(me: Mandate, key: MandateKey) -> str {
+    assert well_formed(me) // a mandate is made of names of their kind (`of_record`)
+    let Mandate { asker, agent, place, channel, seq, until } = me
+    let fields = "$PREFIX$asker.$agent.$place.$channel.$seq.$until"
+    let mark = key.mac(base.bytes(fields)).finalize()
+    let text = "$fields.${std.enc.hex_str(mark[..MARK_BYTES])}"
+    assert text.len() <= fragment.proto.limits.MANDATE_MAX_BYTES // a mandate's names are bounded, so its text is
+    text
+}
+
+/// A mandate's fields are each of their kind: the identities and the
+/// place's key (npubs), a channel's name, a record's place.
+priv fn well_formed(m: Mandate) -> bool {
+    fragment.core.npub.is_identity(m.asker) && fragment.core.npub.is_identity(m.agent) && fragment.core.npub.is_identity(m.place) && fragment.proto.valid_channel_name(m.channel) && m.seq >= 1 && m.until > 0
+}
+
+/// `text` read as a mandate, its mark checked under any of `keys` (the
+/// current host secret's, then the previous one's while a rotation is
+/// under way), at `now` (ms).
+pub fn open(keys: [MandateKey], text: str, now: i64) -> Mandate fails { Refused } {
+    assert !keys.is_empty() // a mandate is checked under at least one key
+    if text.len() > fragment.proto.limits.MANDATE_MAX_BYTES {
+        fail Refused.Malformed
+    }
+    let (fields, mark) = (base.rsplit_once(text, ".").filter({ pair => let (f, _) = pair; f.starts_with(PREFIX) }) ?? fail Refused.Malformed)
+    let mark = ((try std.enc.hex_decode_vec(mark)).ok().filter({ m => m.len() == MARK_BYTES }) ?? fail Refused.Malformed)
+    if !keys.any({ k => k.mac(base.bytes(fields)).verify_truncated_left(mark) }) {
+        fail Refused.Forged
+    }
+    // marked by the platform, so made by `text`: anything else is a fault
+    let rest = fields[PREFIX.len()..].clone()
+    let parts = rest.split(".")
+    if parts.len() != 6 {
+        fail Refused.Malformed
+    }
+    let digits = base.bytes("${parts[4]}${parts[5]}").all({ b => std.text.is_ascii_digit(b) })
+    let (asked, until) = (whole(parts[4]) ?? fail Refused.Malformed, whole(parts[5]) ?? fail Refused.Malformed)
+    if !digits { fail Refused.Malformed }
+    let m = Mandate { asker: parts[0].clone(), agent: parts[1].clone(), place: parts[2].clone(), channel: parts[3].clone(), seq: asked, until }
+    if !well_formed(m) {
+        fail Refused.Malformed
+    }
+    if now > m.until {
+        fail Refused.Expired
+    }
+    m
+}
+
+/// `n.parse::<i64>().ok()`.
+priv fn whole(n: str) -> Option<i64> {
+    try std.num.parse_i64(n)
+}
+
+/// A mandate's fields read from a text the platform kept after it opened
+/// it (`records.carried`): no mark is checked, so never a text from a
+/// request.
+pub fn kept(text: str) -> Option<Mandate> {
+    let fields = base.rsplit_once((try text.strip_prefix(PREFIX)).ok()?, ".")?.0
+    let parts: Vec<str> = fields.split(".")
+    if parts.len() != 6 {
+        return .None
+    }
+    let m = Mandate { asker: parts[0].clone(), agent: parts[1].clone(), place: parts[2].clone(), channel: parts[3].clone(), seq: whole(parts[4])?, until: whole(parts[5])? }
+    (if well_formed(m) { .Some(m) } else { .None })
+}
+
+/// The place a mandate's text names (its key), read from a text already
+/// opened (`open`), as an agent fragment keeps one for an open turn.
+pub fn place_of(text: str) -> Option<str> {
+    field(text, 2)
+}
+
+/// The record a mandate's text names (the asker's request in its place):
+/// its channel and its seq, read as `place_of` reads its place. Allow once
+/// lends the first such request after its answer (docs/api.md, "One ask").
+pub fn record_of(text: str) -> Option<(str, i64)> {
+    .Some((field(text, 3)?, whole(field(text, 4)?)?))
+}
+
+/// The `n`th field of a mandate's text.
+priv fn field(text: str, n: u64) -> Option<str> {
+    (try text.strip_prefix(PREFIX)).ok()?.split(".").get_cloned(n)
+}
+
+/// Until when a mandate's text holds, read from a text its place made.
+pub fn until_of(text: str) -> Option<i64> {
+    whole(field(text, 5)?)
+}
+
+/// Which of a chat's agents (in the order they joined it: the first is
+/// its lead) a record's words are to, as their bridges hear them: those
+/// its `to` names; with none, an agent's words are to no agent, and a
+/// person's to the agents they @-mention, else to the lead. A mention
+/// names its agent by its own name, which a place does not know, so
+/// words that mention anyone are to every agent (one it was not to lets
+/// its ask go as another claims it: cell/src/asks.rs).
+pub fn heard_by(body: str, from_agent: bool, agents: [str]) -> Vec<str> {
+    let v: std.json.Value = (js.parse(body) ?? std.json.Value.Null)
+    let to = to_of(v)
+    if !to.is_empty() {
+        return seq.keep(agents, { a => to.contains(a) })
+    }
+    if from_agent {
+        return []
+    }
+    let text = (base.either(v.as_str(), js.at(v, "text").as_str()) ?? "")
+    if mentions_anyone(text) {
+        return agents.to_vec()
+    }
+    seq.first_of(agents, 1)
+}
+
+/// Whom a record's body names in its `to` (none: no one in particular).
+pub fn named(body: str) -> Vec<str> {
+    let v: std.json.Value = (js.parse(body) ?? std.json.Value.Null)
+    to_of(v)
+}
+
+priv fn to_of(v: std.json.Value) -> Vec<str> {
+    seq.filter_map(js.items(js.at(v, "to")), { a => a.as_str() })
+}
+
+/// Whether `text` @-mentions anyone, as a bridge reads a mention: an `@`
+/// that follows no word character, before a word (`[A-Za-z0-9_-]`), so an
+/// email address is none.
+priv fn mentions_anyone(text: str) -> bool {
+    let b = base.bytes(text)
+    for i in 0..b.len() {
+        let after_word = i > 0 && (std.text.is_ascii_alnum(b[i - 1]) || b[i - 1] == '_')
+        if b[i] == '@' && !after_word && (i + 1 < b.len() && (std.text.is_ascii_alnum(b[i + 1]) || b[i + 1] == '_' || b[i + 1] == '-')) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whose ask a record of a place hands its agents (FIN-720), as its place
+/// opens their turns on it.
+@derive(Eq)
+pub enum Asked {
+    /// Someone's own words (`asker_of`), proven by their mandate.
+    By(str),
+    /// An agent's words: the ask they were said on carried on, where that
+    /// is their owner's own (`records.carried`, `Mandate::carried`), else
+    /// the agent's own, with nothing to prove it.
+    Agent(str),
+    /// Words its bridge runs that no one's word proves: app code's, a
+    /// door's that relays no one, the platform's own. An ask in the place's
+    /// own name, which nothing proves: the agent acts as itself, in that
+    /// place alone (`Proof::Itself`), as on anyone's unproven ask.
+    NoOne,
+}
+
+/// Whose ask a record is (`Asked`), or none: an anonymous visitor's words,
+/// whoever wrote them, which its bridge never runs.
+pub fn asked_of(principal: str, author: Option<fragment.proto.Author>, asker: Option<str>, body: str) -> Option<Asked> {
+    if !fragment.core.npub.is_identity(principal) {
+        return .None
+    }
+    if author == .Some(fragment.proto.Author.Agent) {
+        return .Some(Asked.Agent(principal.clone()))
+    }
+    .Some(match asker_of(principal, author, asker, body) {
+        .Some(who) => Asked.By(who),
+        .None => Asked.NoOne,
+    })
+}
+
+/// Whose own words a record is, as a mandate names them: a person's own
+/// post (its `principal`, an identity: an anonymous visitor asks no one
+/// elsewhere), or a door's relay of its agent's owner (its `body`'s
+/// `relayed.for`, read only then). The platform stamps `door` only on what
+/// it took as a door's (a signed relay its door checked, or the one
+/// `relayed` a hosted door's code may write: `effects::check_record`), so
+/// `for` is its word in either shape; an inbox's delivery relays no one.
+/// The platform's record written for someone (`asker`: a schedule's fire,
+/// for its maker, checked again as it fired) is theirs. An agent's, app
+/// code's and the platform's own records, and one stored before the author
+/// stamp, are no one's.
+pub fn asker_of(principal: str, author: Option<fragment.proto.Author>, asker: Option<str>, body: str) -> Option<str> {
+    match author? {
+        .Person => identity(principal),
+        .Door => {
+            let body = (try js.parse(body)).ok()?
+            identity(js.at(js.at(body, "relayed"), "for").as_str()?)
+        }
+        .Platform => identity(asker?),
+        .Agent | .Code | .Other => .None,
+    }
+}
+
+priv fn identity(s: str) -> Option<str> {
+    if fragment.core.npub.is_identity(s) { .Some(s.clone()) } else { .None }
+}
+
+/// Whether a record's words are to `agent`: its body names whom it is `to`
+/// (identities), or names no one, which is everyone there. A `to` of any
+/// other shape is to no one: only the agents a record names hear it as
+/// asked of them.
+pub fn addressed(body: str, agent: str) -> bool {
+    // most bodies name no one: no parse for them
+    if !body.contains("\"to\"") {
+        return true
+    }
+    let .Ok(o) = try js.parse(body) else { return true }
+    if !o.is_object() { return true }
+    match js.at(o, "to") {
+        .Null => true,
+        .List { items: to } => to.len() == 0 || to_of(o).contains(agent),
+        _ => false,
+    }
+}
+
+/// A mandate an agent's bridge holds for an open turn, as the agent
+/// fragment checked it: its text, and what of it the decisions read: its
+/// day, and its place's own key, where what its owner lends is kept.
+@derive(Eq)
+pub struct Held {
+    pub text: str,
+    pub until: i64,
+    pub place: str,
+}
+
+/// A turn's id (docs/chat-records.md): what one agent, by its fragment's
+/// name, does about one record of a place. A place opens the turn its
+/// agent will run on someone's ask by this id, as the agent's bridge names
+/// it.
+pub fn turn_id(agent_fragment: str, place: str, channel: str, seq: i64) -> str {
+    let digest = std.crypto.sha256(base.bytes("$agent_fragment|$place/$channel/$seq"))
+    std.enc.hex_str(digest)[..24].clone()
+}
+
+/// Whether a record's body is words an agent answers with a turn: a
+/// message (no `kind`, or `message`) that says something, as an agent's
+/// bridge hears one; a stop, a card's answer, a command or an object
+/// with no words starts none.
+pub fn starts_turn(body: str) -> bool {
+    let .Ok(o) = try js.parse(body) else { return false }
+    match o {
+        .Str { .. } => true,
+        // words, as its bridge reads a message (records.rs `message`): a
+        // `text`, or with none, attachments; a status object says nothing
+        .Object { .. } => {
+            let words = match o.get_view("text") {
+                .Some(text) => text.is_str(),
+                .None => !js.items(js.at(o, "attachments")).is_empty(),
+            }
+            (o.get_view("kind").is_none() || js.at(o, "kind") == js.text("message")) && words
+        }
+        _ => false,
+    }
+}
+
+/// Whether an agent's call is its presence in its chats, which stays its
+/// own and carries no one's mandate: its live socket, and a fragment's
+/// channels (their list, records, newest; posts and drafts on `chat` and
+/// `work`, where it speaks: an app's own channel is work), blobs, roster
+/// (`members`, `__people`), status and subscriptions; its own fragment
+/// list; and anything on its own fragment (`own`, its name), its own
+/// state. Every other call is work, held to whose ask is open (FIN-720):
+/// this one list decides, and a route not on it is work.
+/// The channels an agent speaks on as itself in a chat: its words, and its
+/// turns' records. A post anywhere else (an app's own channel) is work,
+/// for whoever asked.
+priv const SPOKEN: [str; 2] = ["chat", "work"]
+
+pub fn presence(method: str, path: str, own: str) -> bool {
+    let parts: Vec<str> = base.trim_start(base.trim_end(path, "/"), "/").split("/")
+    let reads = (method is "GET" | "HEAD")
+    let n = parts.len()
+    let part: Vec<str> = seq.map([0u64, 1, 2, 3, 4, 5], { i => if i < n { parts[i].clone() } else { "" } })
+    if n >= 1 && part[0] == "f" {
+        if n >= 2 && part[1] == own {
+            return true
+        }
+        return n == 3 && (part[2] == "__live" || part[2] == "__people") && reads
+    }
+    if n < 2 || part[0] != "api" {
+        return false
+    }
+    if part[1] == "fragments" {
+        return n == 2 && reads
+    }
+    if part[1] != "f" || n < 3 {
+        return false
+    }
+    if part[2] == own {
+        return true
+    }
+    let what = part[3]
+    if n == 4 && (what is "status" | "members" | "channels" | "subscriptions") {
+        return reads
+    }
+    if n == 5 && what == "channels" {
+        return reads || (method == "POST" && seq.has(SPOKEN, part[4]))
+    }
+    if n == 6 && what == "channels" && part[5] == "newest" {
+        return reads
+    }
+    if n == 6 && what == "channels" && part[5] == "draft" {
+        return method == "PUT" && seq.has(SPOKEN, part[4])
+    }
+    if n >= 4 && what == "blobs" {
+        return reads || method == "PUT"
+    }
+    false
+}
+
+/// One of an agent's open turns, as its bridge told its agent fragment: in
+/// `place` (a fragment's name), started by `asker`'s words, proven by
+/// their mandate when it carried one still unexpired.
+@derive(Eq)
+pub struct Turn {
+    pub place: str,
+    pub asker: str,
+    pub mandate: Option<Held>,
+}
+
+/// Whose ask an agent's call for its owner (`for=<its owner>`) carries
+/// while `turns` are open. Hermes runs one gateway for every chat, so a
+/// call can't say which turn it is (FIN-615: the narrowest, Paul
+/// 2026-11-21 "yes"). Anyone's turn beside its owner's is the narrower.
+@derive(Eq)
+pub enum Proof {
+    /// No turn proven, none but its owner's: the bare `for=` as before
+    /// (an image that tells no turns, or work no one's words started),
+    /// until `for=` goes (FIN-615 PR 8).
+    Bare,
+    /// Its owner's own words: their newest mandate.
+    Owner(Held),
+    /// One other person's words, proven: their newest mandate, theirs to
+    /// act for inside what its owner lends each place their turns are in
+    /// (`at`: each fragment, by its name and its key), read there at each
+    /// use, the narrowest of them.
+    Asker { held: Held, at: Vec<(str, str)> },
+    /// No single proven asker (two other people's turns, or one with no
+    /// proof): the agent acts as itself, in those turns' places alone,
+    /// and lends no one anything of its owner's.
+    Itself(Vec<str>),
+}
+
+/// `owner`'s agent's proof while `turns` are open (`Proof`).
+pub fn proof(owner: str, turns: [Turn]) -> Proof {
+    let others: Vec<Turn> = seq.keep(turns, { t => t.asker != owner })
+    if others.is_empty() {
+        return match newest(turns) {
+            .Some(held) => Proof.Owner(held),
+            .None => Proof.Bare,
+        }
+    }
+    let one = others.all({ t => t.asker == others[0].asker })
+    if one && others.all({ t => t.mandate.is_some() }) && newest(others) is .Some(held) {
+        let at: Vec<(str, str)> = seq.filter_map(others, { t => if t.mandate is .Some(m) { .Some((t.place.clone(), m.place.clone())) } else { .None } })
+        at.sort_unstable()
+        at.dedup()
+        return Proof.Asker { held, at }
+    }
+    let places: Vec<str> = others.map({ t => t.place.clone() })
+    places.sort_unstable()
+    places.dedup()
+    Proof.Itself(places)
+}
+
+/// The mandate that holds longest among these turns', the last of equals.
+priv fn newest(of: [Turn]) -> Option<Held> {
+    let found: Option<Held> = .None
+    for i in 0..of.len() {
+        if of[i].mandate is .Some(m) {
+            if !(found is .Some(best) && best.until > m.until) {
+                found = .Some(m.clone())
+            }
+        }
+    }
+    found
+}
+
+/// Whether a route takes whom an agent acts for (`for`, or a mandate in its
+/// place): a fragment's API, the fragment list, the invites waiting on an
+/// owner's email, a search across fragments, a move's copy. The router
+/// refuses either anywhere else (lib.rs `FOR_HONORED`). The one list: the
+/// CLI names its owner by it (cli/src/api.rs `honors_for`).
+pub fn honors_for(method: str, path: str) -> bool {
+    let p = path.split("?")[0].clone()
+    let stage_copy = method == "POST" && p.starts_with("/api/migrations/stages/") && p.ends_with("/copy")
+    p.starts_with("/api/f/") || p == "/api/fragments" || p == "/api/invites" || p.starts_with("/api/invites/") || (method == "POST" && p == "/api/search") || stage_copy
+}
+
+/// One of an agent's calls, as its egress reads it (`signs`).
+@derive(Eq)
+pub struct Call {
+    /// Its computer says it is its owner's work (`for=<its owner>`): what
+    /// the call is for, never whose it may be.
+    pub for_owner: bool,
+    /// Its presence in its chats (`presence`): its own, unless its
+    /// computer says it is its owner's.
+    pub presence: bool,
+    /// The fragment it goes to, by name, when it goes to one.
+    pub fragment: Option<str>,
+    /// It goes to that fragment's site (`/f/<name>/…`), which takes no
+    /// one's word but its signer's.
+    pub site: bool,
+    /// Its route takes whom it acts for (`honors_for`).
+    pub honors_for: bool,
+    /// The platform's invites, waiting on its owner's email.
+    pub invites: bool,
+    /// Its route is what only its owner does by it: sharing
+    /// (`permit::reserved`: members, invites, visibility, a link's
+    /// rotation, an address) or answering the invites waiting on their
+    /// email. Its owner's work only as its computer says so, never
+    /// unnamed (decision 64 lends their role at most an editor's).
+    pub reserved: bool,
+}
+
+/// How an agent's egress signs a call (FIN-615): its computer says what a
+/// call is for (`Call::for_owner`), and the turns its places opened say
+/// what it may be (`proof`). Whom an app is told asked is the asker of the
+/// narrowest open turn, and with none its owner (decision 64: the agent
+/// and its owner are one entity); the agent is credited beside them always.
+@derive(Eq)
+pub enum Signs {
+    /// As the agent itself: its presence, a site, or a route that takes no
+    /// one's word.
+    Itself,
+    /// For its owner (`for`): no one else's turn is open, nor its owner's.
+    ForOwner,
+    /// By a mandate: someone else's, theirs the one open turn; or its
+    /// owner's own, while their turn is open, so what it says there carries
+    /// their ask (a hand-off).
+    Mandate(Held),
+    /// Refused, and why.
+    Refused(str),
+}
+
+/// `signs`'s rule (`Signs`), the one place it is decided.
+pub fn signs(proof: Proof, call: Call) -> Signs {
+
+    if call.presence && !call.for_owner {
+        return Signs.Itself
+    }
+    if call.site {
+        return match proof {
+            .Bare | .Owner(_) => Signs.Itself,
+            .Asker { at, .. } => site_in(call, at.map({ pair => pair.0.clone() })),
+            .Itself(places) => site_in(call, places),
+        }
+    }
+    if call.invites && call.for_owner {
+        return match proof {
+            .Bare | .Owner(_) => Signs.ForOwner,
+            .Asker { .. } | .Itself(_) => Signs.Refused("an agent answers its owner's invites for its owner alone, never on someone else's ask"),
+        }
+    }
+    // its owner's work: its computer says so, or its route takes whom it
+    // acts for (decision 64: as itself on its owner's own fragments, it has
+    // their role, at most an editor's), but for what only its owner does
+    let owners = call.for_owner || (call.honors_for && !call.reserved)
+    match proof {
+        .Bare if owners => Signs.ForOwner,
+        .Owner(held) if owners => Signs.Mandate(held.clone()),
+        .Bare | .Owner(_) => Signs.Itself,
+        .Asker { held, .. } => Signs.Mandate(held.clone()),
+        .Itself(places) => {
+            if in_places(call, places) {
+                Signs.Itself
+            } else {
+                Signs.Refused("more than one other person has asked this agent, or one without proof: it acts only in their chats, as itself, until those turns end")
+            }
+        }
+    }
+}
+
+/// Whether a call goes to one of these fragments.
+priv fn in_places(call: Call, places: Vec<str>) -> bool {
+    (call.fragment is .Some(f) && places.contains(f))
+}
+
+/// A call to a site while someone else's turn is open.
+priv fn site_in(call: Call, places: Vec<str>) -> Signs {
+    if in_places(call, places) {
+        Signs.Itself
+    } else {
+        Signs.Refused("on someone else's ask, an agent reaches a fragment's site only in the chats they asked it in: call its API (/api/f/…) to act as them")
+    }
+}
+
+/// Whose ask a place tells its agent an open ask is (FIN-896, decided
+/// 2026-12-02: "if someone shares their agent with their team they're
+/// going to expect their team to be able to do anything they can do… if
+/// they want to do it, WE LET THEM DO IT"). In a room its owner shared it
+/// into (`room`: a chat of its owner's it is in, a door's too, whose
+/// sharing warns them once, `permit::asked_here`), anyone's ask is its
+/// owner's, exactly as if they had asked: told as theirs, with no one
+/// else's mandate, so `proof` holds none of it narrower. Who said the
+/// words stays in the place's own records. Anywhere else (an app), its
+/// asker's, by their mandate. Answers whom it is told as, and whether its
+/// mandate goes with it.
+pub fn told_as(asker: str, owner: str, room: bool) -> (str, bool) {
+    if room && asker != owner {
+        (owner.clone(), false)
+    } else {
+        (asker.clone(), true)
+    }
+}
+

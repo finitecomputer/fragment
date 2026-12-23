@@ -1,0 +1,140 @@
+/// Your account and this CLI: keys, hosts, money. Each command's flags and its help, which `clap` prints
+/// (`commands/all.blood` has the list), and what the CLI reads of them.
+namespace commands
+
+pub enum KeysCmd {
+    List,
+    Rotate,
+    Revoke { npub: str },
+}
+
+/// The command named, with what it was given.
+pub fn KeysCmd.read(of: (str, clap.Matches)) -> KeysCmd {
+    let (name, m) = of
+    match name {
+        "list" => .List,
+        "rotate" => .Rotate,
+        "revoke" => .Revoke { npub: m.text("npub") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+pub enum LedgerCmd {
+    Grant { who: str, usd: f64, why: str, id: Option<str> },
+}
+
+/// The command named, with what it was given.
+pub fn LedgerCmd.read(of: (str, clap.Matches)) -> LedgerCmd {
+    let (name, m) = of
+    match name {
+        "grant" => .Grant { who: m.text("who"), usd: m.f64("usd"), why: m.text("why"), id: m.maybe("id") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+pub enum InvitesCmd {
+    Accept { name: str },
+    Decline { name: str },
+}
+
+/// The command named, with what it was given.
+pub fn InvitesCmd.read(of: (str, clap.Matches)) -> InvitesCmd {
+    let (name, m) = of
+    match name {
+        "accept" => .Accept { name: m.text("name") },
+        "decline" => .Decline { name: m.text("name") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+fn login() -> clap.Command {
+    clap.command("login", "Make a nostr key (or use the one you have) and add it to you: it prints a code, which you type at the host's /cli page, signed in, in a browser (--force makes a new key)")
+        .arg(clap.flag("force", ""))
+        .arg(clap.flag("no-wait", "Print the code and the page to type it at, and return (run `fragment login` again once it is typed)"))
+        .arg(clap.flag("no-browser", "Print the page's address instead of opening a browser"))
+}
+
+fn whoami() -> clap.Command {
+    clap.command("whoami", "Who the host says you are: your identity, email, this key, your other keys")
+}
+
+fn keys() -> clap.Command {
+    clap.command("keys", "Your keys: list them, rotate this one (a new key replaces it and keeps every grant), or revoke one")
+        .sub(keys_list())
+        .sub(keys_rotate())
+        .sub(keys_revoke())
+        .alone_too()
+}
+
+fn keys_list() -> clap.Command {
+    clap.command("list", "Your identity's keys (the same as `fragment whoami`)")
+}
+
+fn keys_rotate() -> clap.Command {
+    clap.command("rotate", "Make a new key, add it to you (proving you hold it), switch this machine to it, and revoke the old one")
+}
+
+fn keys_revoke() -> clap.Command {
+    clap.command("revoke", "Revoke one of your keys (never the last)")
+        .arg(clap.word("npub", ""))
+}
+
+fn host() -> clap.Command {
+    clap.command("host", "Set the default host (or show it, with no argument)")
+        .arg(clap.maybe_word("url", "Base URL, e.g. http://127.0.0.1:8790"))
+}
+
+fn export() -> clap.Command {
+    clap.command("export", "Export everything that is yours (your fragments and your agents', your computer's newest save, the names of what others share with you) as one tar file: starts an export, or finds the one building, waits for it, and downloads it (docs/api.md, Export)")
+        .arg(clap.value("out", "OUT", "Where to write it (default: fragment-export-<date>.tar here)").path())
+}
+
+fn ledger() -> clap.Command {
+    clap.command("ledger", "Your usage ledger: your credit, your plan, what you may still spend, and this month's spend by fragment (your fragments' hosting and AI, and your agents' models, bill you)")
+        .sub(ledger_grant())
+        .alone_too()
+}
+
+fn ledger_grant() -> clap.Command {
+    clap.command("grant", "Grant someone credit (the deployment's operators): an email, an identity (an npub), or `me` (an org's: `fragment operator credit`)")
+        .arg(clap.word("who", ""))
+        .arg(clap.word("usd", "").read_as(.F64))
+        .arg(clap.value("why", "WHY", "Why, for whoever reads the ledger later").needed())
+        .arg(clap.value("id", "ID", "The grant's id (again: the same grant, made once)"))
+}
+
+fn quote() -> clap.Command {
+    clap.command("quote", "What a planned job would cost, priced with the book your ledger charges with, and what you have left this month (an agent: its owner's). Items one after another, each a name (an operator key, a part of one, or a model) and its amounts: `fragment quote elevenlabs:character 60000chars`, `fragment quote perplexity:call 40x 1048576px`, `fragment quote cheap 2000in 500out 40x`. Spends nothing; with no items, what is left")
+        .arg(clap.words("items", "Each item's name, then its amounts: `<n>` or `<n>x` its calls, `<n>in` `<n>cached` `<n>write` `<n>out` a model's tokens a call, `<n>` and a unit (`60000chars`) a key's units a call"))
+}
+
+fn cap() -> clap.Command {
+    clap.command("cap", "A fragment's monthly cap, which you own: past it, AI steps and agent turns stop for everyone but you until next month (default $$5)")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("usd", "Dollars a month, or `default`"))
+}
+
+fn invites() -> clap.Command {
+    clap.command("invites", "The invites waiting for your yes (an agent: its owner's, acting for them): list them, or accept or decline one")
+        .sub(invites_accept())
+        .sub(invites_decline())
+        .alone_too()
+}
+
+fn invites_accept() -> clap.Command {
+    clap.command("accept", "Accept one (its name, or its label): you are a member at its role, and it is in your list (an agent's: its owner is, and its owner's list)")
+        .arg(clap.word("name", ""))
+}
+
+fn invites_decline() -> clap.Command {
+    clap.command("decline", "Decline one: it waits no more")
+        .arg(clap.word("name", ""))
+}
+
+fn guide() -> clap.Command {
+    clap.command("guide", "Print the agent guide (start here if you are an agent)")
+}
+
+fn skill() -> clap.Command {
+    clap.command("skill", "Print a SKILL.md that teaches a coding agent (Claude Code, Codex) to use fragment")
+}

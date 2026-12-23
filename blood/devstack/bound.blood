@@ -1,0 +1,201 @@
+namespace fragment.devstack.store
+
+/// The store secrets a deployment's Workers are bound to, each by name;
+/// the bindings' own names are `fragment_core::secrets_store`'s.
+@derive(Eq)
+pub struct Bound {
+    pub host_secret: str,
+    /// Bound only while a rotation runs (docs/secrets.md, Rotating).
+    pub host_secret_previous: Option<str>,
+    pub codestorage_key: str,
+    /// WorkOS's client id and API key: sign-in (a local fleet may run without).
+    pub workos: Option<(str, str)>,
+    /// Stripe's restricted key and the deployment's webhook signing secret:
+    /// seats sold (docs/billing.md; without them, seats are comped only).
+    /// A branch deployment whose deploy makes its endpoint binds no store
+    /// secret for it: its deploy uploads the endpoint's (decision 58).
+    pub stripe: Option<(str, Option<str>)>,
+    /// Each operator key's provider and its secret's name.
+    pub operator_keys: Vec<(str, str)>,
+    pub connection_secrets: Vec<(str, str)>,
+    /// Each slot of the model route that runs on an OpenAI-compatible API
+    /// (`fragment_core::models::SLOTS`), and its key's secret's name (two
+    /// slots may name one: Finite's tiers name the platform's OpenRouter key).
+    pub model_keys: Vec<(str, str)>,
+    /// A read-only key to the account's Workers Observability, which the
+    /// operators' glance reads its logs with (none: the glance says so):
+    /// the admin Worker's alone (`admin`), so no fragment's isolate holds
+    /// an account-wide log read key.
+    pub observability_read: Option<str>,
+    /// The key the operators' admin signs its asks to the private home's
+    /// door with: the admin Worker's alone (`admin`), as the glance's.
+    pub private_home_key: Option<str>,
+}
+
+/// The model key's name in the store that deploy/example.jsonc's tiers
+/// name (the platform's OpenRouter key), which dev and the e2e bind in
+/// wrangler's local store for each slot they run on an OpenAI-compatible
+/// API.
+pub const MODEL_KEY: str = "fragment-openrouter-key"
+
+/// The names `deploy/example.jsonc` uses, which dev and the e2e bind in
+/// wrangler's local store: `model_slots` each on the model key.
+pub fn Bound.conventional(workos: bool, stripe: bool, operator_keys: [str], model_slots: [str]) -> Bound {
+    Bound {
+        host_secret: "fragment-host-secret",
+        host_secret_previous: .None,
+        codestorage_key: "fragment-codestorage-private-key",
+        workos: if workos { .Some(("fragment-workos-client-id", "fragment-workos-api-key")) } else { .None },
+        stripe: if stripe { .Some(("fragment-stripe-key", .Some("fragment-stripe-webhook-secret"))) } else { .None },
+        operator_keys: seq.map(operator_keys, { p => ("$p", "fragment-$p-api-key") }),
+        connection_secrets: [],
+        model_keys: seq.map(model_slots, { s => ("$s", "$MODEL_KEY") }),
+        observability_read: .None,
+        private_home_key: .None,
+    }
+}
+
+/// The platform Worker's: every one but the admin Worker's (`admin`).
+pub fn Bound.cell(me: Bound) -> Vec<(str, str)> {
+    let bound: Vec<(str, str)> = [("${fragment.core.secrets_store.HOST_SECRET}", me.host_secret.clone())]
+    if me.host_secret_previous is .Some(previous) {
+        bound.push(("${fragment.core.secrets_store.HOST_SECRET_PREVIOUS}", previous.clone()))
+    }
+    bound.push(("${fragment.core.secrets_store.CODESTORAGE_KEY}", me.codestorage_key.clone()))
+    if me.workos is .Some((client, key)) {
+        bound.push(("${fragment.core.secrets_store.WORKOS_CLIENT}", client.clone()))
+        bound.push(("${fragment.core.secrets_store.WORKOS_KEY}", key.clone()))
+    }
+    if me.stripe is .Some((key, webhook)) {
+        bound.push(("${fragment.core.secrets_store.STRIPE_KEY}", key.clone()))
+        if webhook is .Some(w) {
+            bound.push(("${fragment.core.secrets_store.STRIPE_WEBHOOK}", w.clone()))
+        }
+    }
+    for (slot, name) in me.model_keys {
+        bound.push((fragment.core.secrets_store.model_key(slot), name.clone()))
+    }
+    for (provider, name) in me.operator_keys {
+        bound.push((fragment.core.secrets_store.operator_key(provider), name.clone()))
+    }
+    for (provider, name) in me.connection_secrets {
+        bound.push((fragment.core.secrets_store.connection_secret(provider), name.clone()))
+    }
+    assert bound.len() <= fragment.core.secrets_store.CACHE_ENTRIES_MAX // the cell's cache holds every binding
+    bound
+}
+
+/// The operators' admin Worker's (cell/src/admin.rs): the key its
+/// glance reads the logs with, and the key it asks the private home
+/// with.
+pub fn Bound.admin(me: Bound) -> Vec<(str, str)> {
+    let bound: Vec<(str, str)> = []
+    if me.observability_read is .Some(name) {
+        bound.push(("${fragment.core.secrets_store.OBSERVABILITY_READ}", name.clone()))
+    }
+    if me.private_home_key is .Some(name) {
+        bound.push(("${fragment.core.secrets_store.PRIVATE_HOME_KEY}", name.clone()))
+    }
+    bound
+}
+
+/// The secrets `cell` and `admin` bind, each once: two bindings may name one.
+pub fn Bound.secrets(me: Bound) -> Vec<str> {
+    let names: Vec<str> = []
+    for (_, name) in seq.joined(me.cell(), me.admin()) {
+        if !seq.has(names, name) {
+            names.push(name.clone())
+        }
+    }
+    names
+}
+
+/// A Worker config's `secrets_store_secrets`: each binding to its secret
+/// in the store `store_id`.
+pub fn bindings_json(store_id: str, bound: [(str, str)]) -> std.json.Value {
+    assert !store_id.is_empty() // a binding names its store
+    let seen = sorted.Set.new<str>()
+    let rows: Vec<std.json.Value> = []
+    for (binding, name) in bound {
+        let first = seen.insert(binding.clone())
+        assert first // {binding} is bound once
+        assert valid_name(name) // {binding}'s secret {name:?} is a store name (the config is checked first)
+        rows.push(js.obj([("binding", js.text(binding)), ("store_id", js.text(store_id)), ("secret_name", js.text(name))]))
+    }
+    js.list(rows)
+}
+
+/// The names `bound` names that `listed` lacks, each with its binding, in
+/// binding order: what a deploy refuses to go without.
+pub fn missing(bound: [(str, str)], listed: [Listed]) -> Vec<(str, str)> {
+    seq.keep(bound, { b => !listed.any({ l => l.name == b.1 }) })
+}
+
+/// Seeds wrangler's local store under `persist` (a node's state directory)
+/// with `values` (each a name and its value), each secret unless it holds
+/// it already at that value: a stamp beside the state records each secret
+/// seeded (its name and a digest of its value), and a cleared state takes
+/// it along. A node of another shape binds a few secrets more or fewer, so
+/// switching shapes seeds only those (one wrangler run each, about a
+/// second), and a changed value is seeded again. Locally, a `create` of a
+/// name the store holds replaces its value, so this never lists or
+/// updates; a secret no value names stays, bound by nothing. Answers how
+/// many it seeded.
+pub fn seed_local(tools: fragment.devstack.Tools, persist: str, values: [(str, str)]) -> u64 needs { task.All } fails { StoreError } {
+    assert paths.is_absolute(persist) // a state directory is named absolutely: wrangler runs from the repo root
+    assert values.len() <= fragment.core.secrets_store.CACHE_ENTRIES_MAX // at most a Worker's bindings
+    for (name, _) in values {
+        checked_name(name)?
+    }
+    let stamp = paths.join(persist, SEEDED_STAMP)
+    let held = read_seeded((try files.read_to_string(stamp)).ok() ?? "")
+    let todo = unseeded(held, values)
+    if todo.is_empty() {
+        return 0
+    }
+    files.create_dir_all(persist) catch { source => fail StoreError.Io { what: "create $persist", source } }
+    let store = Store.Local { persist: "$persist" }
+    // bounded: at most a Worker's bindings, one wrangler run each
+    for (name, value, digest) in todo {
+        let _ = put(tools, store, name, Value.checked(std.bytes.of_str(value), name)?, .None)?
+        // after each put: a seeding cut short seeds the rest again
+        let _ = held.insert(name.clone(), digest.clone())
+        files.write_text(stamp, seeded_lines(held)) catch { source => fail StoreError.Io { what: "write $stamp", source } }
+    }
+    todo.len()
+}
+
+/// The stamp's text.
+fn seeded_lines(held: sorted.Map<str, str>) -> str {
+    std.text.join(seq.map(held.pairs(), { h => "${h.0} ${h.1}\n" }), "")
+}
+
+/// A secret's digest in the stamp: the local store's id, its name and its
+/// value, each length-prefixed.
+fn seeded_digest(name: str, value: str) -> str {
+    let text: Vec<u8> = []
+    for part in [LOCAL_STORE_ID.clone(), name.clone(), value.clone()] {
+        text.push_bytes(nums.be64(part.len()))
+        text.push_str(part)
+    }
+    std.enc.hex_str(std.crypto.sha256(text))
+}
+
+/// The stamp's secrets, each name to its value's digest: a line that is
+/// not a name and a digest (an older stamp's one digest, a write cut
+/// short) names nothing, so its secrets are seeded again.
+fn read_seeded(stamp: str) -> sorted.Map<str, str> {
+    let held = sorted.Map.new<str, str>()
+    for line in std.text.lines(stamp) {
+        if base.split_once(line, " ") is .Some((name, digest)) && valid_name(name) && digest.len() == 64 && std.bytes.of_str(digest).all({ b => std.text.is_ascii_hexdigit(b) }) {
+            let _ = held.insert(name, digest)
+        }
+    }
+    held
+}
+
+/// The `values` `held` lacks at their value, in order, each with its digest.
+fn unseeded(held: sorted.Map<str, str>, values: [(str, str)]) -> Vec<(str, str, str)> {
+    let digested = seq.map(values, { v => (v.0.clone(), v.1.clone(), seeded_digest(v.0, v.1)) })
+    seq.keep(digested, { v => held.get(v.0) != .Some(v.2.clone()) })
+}

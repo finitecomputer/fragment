@@ -1,0 +1,275 @@
+/// `hermes-boot`: everything the Hermes image does around Hermes itself
+/// (docs/computers.md, the guest's contract; spike S3b's boot list):
+///
+/// ```text
+/// hermes-boot pre-init     the ENTRYPOINT: preload the gateway, wait for the
+///                          restore gate (or mount /data from its disk), then
+///                          exec s6's /init with `main`
+/// hermes-boot main         /init's main program: config, profiles from the
+///                          computer's agents and their repos, the bridge,
+///                          the gateway, its answer to the hold; then, until
+///                          SIGTERM, the agents followed as they change
+///                          (agents.rs)
+/// hermes-boot readahead    warm the page cache with the gateway's files
+/// hermes-boot warm <cli>   (main's, on a disk, for a Claude, Codex or
+///                          Antigravity agent) read the person's CLI once
+/// hermes-boot screen-start <agent>
+///                          (the bridge's, when a viewer finds an agent's
+///                          screen down) that agent's desktop
+/// hermes-boot build-info   (at image build) the lean plugin list, the
+///                          image's Chromium, the platform skill
+/// ```
+namespace fragment.hermes_boot
+
+/// Where the image keeps its own files.
+pub const OPT: str = "/opt/fragment"
+/// The fragment CLI the agents' terminals run (its skill is the platform
+/// skill's: skills.rs).
+pub const FRAGMENT_CLI: str = "/usr/local/bin/fragment"
+/// This boot's runtime files (the relay secret, the gateway's go): emptied
+/// at every start, since a container started from a snapshot carries the
+/// last boot's (S3b).
+pub const RUN: str = "/var/lib/fragment-run"
+/// The SimpleX core the image carries (images/hermes/Dockerfile): the
+/// bridge's alone, root's and on no PATH of the agents'.
+pub const SIMPLEX_CHAT: str = "/opt/fragment/bin/simplex-chat"
+/// The relay's port, on loopback only: Hermes dials it, nothing else can.
+pub const RELAY_LISTEN: str = "127.0.0.1:8650"
+/// The gateway id both sides name.
+pub const GATEWAY_ID: str = "fragment-computer"
+/// The restore gate is given this long before the boot gives up.
+pub const GATE_MS_MAX: u64 = 15 * 60 * 1000
+/// The CA for HTTPS interception appears shortly after boot (S3); it is
+/// waited for this long, off the boot's path.
+pub const CA_WAIT_MS: u64 = 15_000
+pub const CA: str = "/etc/cloudflare/certs/cloudflare-containers-ca.crt"
+pub const CA_BUNDLE: str = "/etc/ssl/certs/ca-certificates.crt"
+/// The agents' repos sync this often while awake.
+pub const SYNC_EVERY_MS: u64 = 60_000
+/// Each agent's `agent.json` is read again this often while awake: a model
+/// its owner picks in settings is its next turn's within about this
+/// (`write_config`). One small file read per agent.
+pub const MODEL_EVERY_MS: u64 = 10_000
+/// The managed skills (skills.rs) are read again this often while awake: a
+/// platform release changes them, and an install fetches only what changed.
+/// While the owner has none, every `skills::ABSENT_EVERY_MS`.
+pub const SKILLS_EVERY_MS: u64 = 10 * 60_000
+// no skills fragment is looked for sooner, never in a loop
+priv const HOLDS_1: () = { assert fragment.hermes_boot.skills.ABSENT_EVERY_MS < SKILLS_EVERY_MS && fragment.hermes_boot.skills.ABSENT_EVERY_MS >= 10_000 }
+/// SIGTERM: children are told, then the boot is gone within this.
+pub const STOP_MS_MAX: u64 = 2_500
+/// Ending the previous start (`end_previous_life`: its leases cleared, its
+/// cut turns closed), then the stored prompts' refresh when their inputs
+/// changed (`refresh_stored_prompts`), are each waited for at most this
+/// long before the gateway starts; each takes about half a second.
+pub const END_PREVIOUS_LIFE_MS_MAX: u64 = 30_000
+/// Bot Mode's hook in a profile, as images before route A linked it (to
+/// `/opt/fragment/hooks/fragment-bot-chat`, which this image does not hold).
+pub const OLD_HOOK: str = "hooks/fragment-bot-chat"
+/// The bridge is restarted at most this many times before the boot fails.
+pub const BRIDGE_RESTARTS_MAX: u32 = 10
+/// Readahead reads at most this many files.
+pub const READAHEAD_FILES_MAX: u64 = 5_000
+/// `warm` reads at most this much of a CLI's program (one version of Claude
+/// Code: about 230–300 MB; of Codex, less), in this many parts at once:
+/// each a sequential read the disk's daemon follows on its own, as many as
+/// it fetches ahead at once (FPAC v0.1.4's AHEAD_WINDOWS_MAX).
+pub const WARM_BYTES_MAX: u64 = 1 << 30
+pub const WARM_PARTS: u64 = 4
+/// The computer's agents are read again this often while awake: one
+/// assigned meanwhile has its profile, and is run, within about this
+/// (docs/computers.md). One `GET /api/computer`, answered by the Computer
+/// DO itself.
+pub const AGENTS_EVERY_MS: u64 = 3_000
+/// The gateway's answer to a control verb is waited for this long (its
+/// rescan waits up to 5 s on its own loop before answering `pending`).
+pub const CONTROL_WAIT_MS: u64 = 8_000
+/// Under `RUN`: the bridge's ready file (the agents whose profiles are
+/// written: its `ready.rs`), and its screens file (each of those agents'
+/// own desktop: its `screens.rs`).
+pub const READY_FILE: str = "agents.json"
+pub const SCREENS_FILE: str = "screens.json"
+
+// agents are read often, and at most once a tick
+priv const HOLDS_2: () = { assert AGENTS_EVERY_MS >= 1_000 && AGENTS_EVERY_MS < SYNC_EVERY_MS }
+
+pub fn env(name: str) -> Option<str> needs { bridge.All } {
+    os.env(name).filter({ v => !base.trimmed(v).is_empty() })
+}
+
+pub fn home() -> str needs { bridge.All } {
+    env("HERMES_HOME") ?? "/data/hermes"
+}
+
+/// A coding agent's CLI (`agents::CLIS`): its program in Hermes' home,
+/// where its maker's installer puts it (a link naming the version it runs,
+/// or the program itself) (docs/computers.md, "Claude Code in our Hermes
+/// image", "Codex", "Antigravity").
+pub fn cli_bin(cli: str) -> str needs { bridge.All } {
+    paths.join(paths.join(home(), ".local/bin"), fragment.hermes_boot.agents.bin_of(cli) ?? cli)
+}
+
+/// The Rust's `fail`, a word Blood keeps for itself.
+pub fn fail_boot<T>(why: str) -> T needs { bridge.All } {
+    fragment.bridge.log.event("boot.failed", js.obj([("why", js.of(why))]))
+    os.exit(1)
+}
+
+pub fn main() needs { std.sys.Env } {
+    let args = std.os.args()
+    provide { bridge.Host } {
+        let rest: Vec<str> = seq.after(args, 1)
+        match first_of(args) ?? "" {
+            "pre-init" => pre_init(),
+            "main" => boot_main(),
+            "readahead" => readahead(),
+            "warm" => cli_warm(first_of(rest)),
+            "screen-start" => screen_start(first_of(rest)),
+            "build-info" => build_info(),
+            "copy" => copy(rest),
+            "check-restore" => check_restore(),
+            "quick-check" => quick_check(rest),
+            "sqlite-report" => sqlite_report(rest),
+            "move" => move_step(rest),
+            _ => fail_boot<()>("hermes-boot pre-init | main | readahead | warm | screen-start | build-info | copy | check-restore | quick-check | sqlite-report | move"),
+        }
+    }
+}
+
+// ---- the hold's copies (held.rs) ----
+
+/// The exit that says what a start restored is unusable (the platform's
+/// check, docs/computers.md: it then starts from the save before).
+pub const UNUSABLE: u8 = 3
+
+pub fn first_of(args: [str]) -> Option<str> {
+    if args.is_empty() { .None } else { .Some(args[0].clone()) }
+}
+
+/// What the Rust's threads and tasks share, each an `Arc` or a clone there.
+pub struct App {
+    pub api: fragment.bridge.api.Api,
+    pub home: str,
+    pub ids: Option<(u32, u32)>,
+    pub quiet: Quiet,
+    pub restoring: std.sync.Mutex<Restores>,
+    /// What the last install of the managed skills found: the owner's skills
+    /// fragment, none, or no answer (skills.rs, `next_install_ms`).
+    pub skills_found: std.sync.Mutex<Option<bool>>,
+    /// An install of them is under way (the Rust's `JoinHandle`, not finished).
+    pub skills_running: std.sync.Atomic<bool>,
+    /// The agents whose desktop's stop is under way.
+    pub stopping: std.sync.Mutex<sorted.Set<str>>,
+    pub booting: std.sync.Mutex<Booting>,
+    /// The boot's steps are done: a stop is the loop's.
+    pub booted: chan.Watch<bool>,
+    /// The boot waits no longer for its refresh of the stored prompts.
+    pub late: std.sync.Atomic<bool>,
+    /// SIGTERM, and that it came: kept, so whoever looks next still sees it.
+    pub signals: child.Signals,
+    pub term: chan.Watch<bool>,
+    pub jobs: task.Jobs<Job>,
+    /// Each agent's runtime as its `agent.json` named it last.
+    pub runtime_names: std.sync.Mutex<sorted.Map<str, (Option<str>, fragment.bridge.runtime.ClaudeSettings)>>,
+}
+
+/// Lets it go: the program's end, which an exit reaches first.
+pub fn App.free(move app: App) needs { bridge.All } {
+    let App { api, quiet, restoring, skills_found, skills_running, stopping, booting, booted, late, signals, term, jobs, runtime_names, .. } = move app
+    let _ = std.sync.Mutex.into_inner(move restoring)
+    let _ = std.sync.Mutex.into_inner(move skills_found)
+    let _ = std.sync.Mutex.into_inner(move stopping)
+    let _ = std.sync.Mutex.into_inner(move booting)
+    api.free()
+    booted.free()
+    term.free()
+    signals.free()
+    jobs.free_with({ move j => drop_job(move j) })
+    let _ = std.sync.Mutex.into_inner(move runtime_names)
+}
+
+priv fn drop_job(move j: Job) {
+    match move j {
+        .StopBooting { done } => done.free(),
+        .EndPreviousLife { done, .. } => done.free(),
+        .EarlyBridge { done, .. } => done.free(),
+        .RefreshPrompts { done, .. } => done.free(),
+        .Term => {}
+        .TrustCa => {}
+        .PythonEnv => {}
+        .Restore { .. } => {}
+        .ServeAsk { .. } => {}
+        .StopIdle { .. } => {}
+        .Skills { .. } => {}
+        .AnswerHolds => {}
+        .Wait { .. } => {}
+    }
+}
+
+/// Each place the Rust starts a task or a thread that outlives its function.
+pub enum Job {
+    /// Waits for SIGTERM, and says so (`App.term`).
+    Term,
+    TrustCa,
+    PythonEnv,
+    StopBooting { done: chan.Answer<()> },
+    EndPreviousLife { agents: Vec<fragment.bridge.runtime.Agent>, done: chan.Answer<()> },
+    EarlyBridge { agents: Vec<fragment.bridge.runtime.Agent>, card_timeout_s: u64, done: chan.Answer<Option<Option<proc.Child>>> },
+    /// The stored prompts' refresh, for the boot (`since`: none) or for a
+    /// skills round, which began with this many holds begun.
+    RefreshPrompts { why: str, since: Option<u64>, done: chan.Answer<()> },
+    Restore { a: fragment.bridge.runtime.Agent },
+    ServeAsk { waiting: Vec<fragment.bridge.runtime.Agent> },
+    StopIdle { agent: str, profile: str, idle: u64 },
+    Skills { reader: fragment.bridge.runtime.Agent, owner: str },
+    AnswerHolds,
+    /// A child waited for off the boot's path (`spawn_warm`).
+    Wait { child: proc.Child },
+}
+
+/// Does one.
+pub fn did(app: App, move job: Job) needs { bridge.All } {
+    match move job {
+        .Term => {
+            if app.signals.recv().is_some() {
+                let _ = app.term.set(true)
+            }
+        }
+        .TrustCa => trust_ca(),
+        .PythonEnv => python_env(app.ids),
+        .StopBooting { done } => {
+            stop_booting(app)
+            let _ = done.send(())
+        }
+        .EndPreviousLife { agents, done } => {
+            end_previous_life(agents, app.home)
+            let _ = done.send(())
+        }
+        .EarlyBridge { agents, card_timeout_s, done } => {
+            let _ = done.send(early_bridge(app, agents, card_timeout_s))
+        }
+        .RefreshPrompts { why, since, done } => {
+            // a hold begun while it ran (one slower than the hold's wait for
+            // rounds under way, a database long locked) may have copied its
+            // databases before the request: its stamp is left then, and the
+            // next round asks again
+            match since {
+                .Some(held) => refresh_stored_prompts(app.home, why, { => app.quiet.paused() || app.quiet.holds() != held }),
+                .None => refresh_stored_prompts(app.home, why, { => app.late.load(.SeqCst) }),
+            }
+            let _ = done.send(())
+        }
+        .Restore { a } => restore_one(app, a),
+        .ServeAsk { waiting } => serve_ask(app, waiting),
+        .StopIdle { agent, profile, idle } => stop_idle(app, agent, profile, idle),
+        .Skills { reader, owner } => {
+            skills_round(app, reader, owner)
+            app.quiet.done()
+            app.skills_running.store(false, .SeqCst)
+        }
+        .AnswerHolds => answer_holds(app.quiet, app.ids),
+        .Wait { child } => {
+            let _ = try child.wait()
+        }
+    }
+}

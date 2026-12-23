@@ -1,0 +1,137 @@
+/// A deleted fragment's cleanup (cell/src/ended.rs; docs/api.md, `DELETE
+/// /api/f/{name}` and Operators): how one try of a part of it is told
+/// apart, and when the part is tried again.
+///
+/// An ended life has four kinds of part to clean: each member's list to
+/// tell (one row each), its app's database and blobs (one), an agent
+/// fragment's agent (one: its computer runs it no more, and the registry
+/// names it by the fragment no more; not a wipe's, which empties both
+/// itself), and its repo (one, when it was made). A try of a part
+/// ends one of three ways:
+///
+/// - **done**: the part is gone, cleaned by this try or before it (a repo
+///   code.storage says is gone, or was never there, is gone; so is an
+///   agent whose computer is gone: asking again cannot make it more so);
+/// - **failed, for now** (`Failure::Transient`): the dependency may answer
+///   otherwise on a later try (a timeout, a 5xx, a 429). It is tried again,
+///   the wait doubling (`backoff::outbox_retry_ms`), `TRIES_MAX` times;
+/// - **refused** (`Failure::Refused`): the dependency answered that the
+///   same call cannot pass (a 4xx that is not a gone repo). Retrying it is
+///   pointless until something changes, so it is held at once.
+///
+/// A part that failed `TRIES_MAX` times, or was refused, is **held**: the
+/// alarm tries it once a day (`HELD_RETRY_MS`), so a deleted fragment's
+/// cleanup still finishes once its dependency mends, and nothing spins
+/// meanwhile. Its last error is kept beside it and named: a wipe's report
+/// says which fragments are held and why, never an endless "still
+/// cleaning". A wipe's own call makes every part of its fragment's ended
+/// lives due at once, held ones too: the operator running a wipe again is
+/// the retry, one try a call.
+namespace fragment.core.ended
+
+/// Failed tries of one part before it is held.
+pub const TRIES_MAX: i64 = 10
+/// How long a held part waits between the alarm's tries.
+pub const HELD_RETRY_MS: i64 = 24 * 60 * 60 * 1000
+/// The longest error a part keeps (in characters): enough for a vendor's
+/// status and the start of its answer.
+pub const ERROR_MAX_CHARS: u64 = 300
+
+/// Why a try of a part failed.
+@derive(Eq)
+pub enum Failure {
+    /// A later try may pass.
+    Transient(str),
+    /// The same try cannot pass until something else changes.
+    Refused(str),
+}
+
+pub fn Failure.message(me: Failure) -> str {
+    match me {
+        .Transient(m) | .Refused(m) => m.clone(),
+    }
+}
+
+/// A part's row after a failed try: its count of failed tries, and when it
+/// is next due.
+@derive(Copy, Eq)
+pub struct Retry {
+    pub attempts: i64,
+    pub next_at: i64,
+}
+
+/// The row of a part that failed after `attempts` failed tries before
+/// this one, at `now`.
+pub fn after_failure(attempts: i64, failure: Failure, now: i64) -> Retry {
+    let attempts = std.num.max(attempts, 0) + 1
+    let attempts = match failure {
+        .Transient(_) => attempts,
+        // held at once: no try of the same call passes
+        .Refused(_) => std.num.max(attempts, TRIES_MAX),
+    }
+    let wait = if held(attempts) { HELD_RETRY_MS } else { fragment.core.backoff.outbox_retry_ms(attempts) }
+    let r = Retry { attempts, next_at: now + wait }
+    assert r.attempts >= 1 && r.next_at > now // a failed part is tried again, later
+    assert !(failure is .Refused(_)) || held(r.attempts) // a refused part is held
+    r
+}
+
+/// Whether a part with this many failed tries is held (tried daily, and
+/// named as failed).
+pub fn held(attempts: i64) -> bool {
+    attempts >= TRIES_MAX
+}
+
+/// An error as a part keeps it: bounded, on one line.
+pub fn kept_error(message: str) -> str {
+    let one_line = base.map_chars(message, { c => if base.is_control(c) { std.text.Char(' ') } else { c } })
+    let kept = base.first_chars(one_line, ERROR_MAX_CHARS)
+    assert std.text.char_count(kept) <= ERROR_MAX_CHARS // a kept error is bounded
+    kept
+}
+
+/// What an index change's delivery to a member's list answered, told
+/// apart: the list's own refusal (a 4xx) cannot pass again; anything else
+/// that is not a 200 (its object failing, the network) may.
+pub fn list_told(status: Option<u16>, detail: str) fails { Failure } {
+    match status {
+        .Some(200) => {},
+        .Some(s) if s >= 400 && s <= 499 => fail Failure.Refused(kept_error("its list refused the change: $s $detail")),
+        .Some(s) => fail Failure.Transient(kept_error("its list answered $s $detail")),
+        .None => fail Failure.Transient(kept_error("its list did not answer: $detail")),
+    }
+}
+
+/// What a try of an ended agent's leaving was refused with (its
+/// computer's `computer/unassign`, or the registry's forgetting of its
+/// fragment), told apart: none found (404: a computer its owner's wipe
+/// emptied) is done, as an agent already gone is; a 429 or a 5xx may pass
+/// later; any other refusal cannot.
+pub fn agent_left(code: fragment.proto.ErrorCode, message: str) fails { Failure } {
+    let status = code.status()
+    match status {
+        404 => {},
+        n if (n == 429 || n >= 500 && n <= 599) => fail Failure.Transient(kept_error("$status $message")),
+        _ => fail Failure.Refused(kept_error("$status $message")),
+    }
+}
+
+/// What a try of an ended connector's door's end answered (cell/door.mjs
+/// `/door/end`), told apart: 200 is done (an end asked again ends it
+/// again); a 429 or a 5xx (its object deploying, the bucket failing) may
+/// pass later; any other refusal (a door that is another's) cannot.
+pub fn door_ended(status: u16, detail: str) fails { Failure } {
+    match status {
+        200 => {},
+        n if (n == 429 || n >= 500 && n <= 599) => fail Failure.Transient(kept_error("its door answered $status $detail")),
+        _ => fail Failure.Refused(kept_error("its door refused its end: $status $detail")),
+    }
+}
+
+/// How a life ended: its owner's delete, or an operator's wipe of them.
+@derive(Copy, Eq)
+pub enum End {
+    Delete,
+    Wipe,
+}
+

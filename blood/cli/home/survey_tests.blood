@@ -1,0 +1,82 @@
+namespace fragment.cli.home.survey
+
+test "settings by name only" {
+    let yaml = "timezone: Europe/Berlin\nmodel:\n  default: some/model # the one\n  api_key: sk-secret-value-123456789\nagent:\n  personality: \"kind\"\n  nested:\n    personality: no\ngateway:\n  platforms:\n    telegram:\n      token: 123456:abc\n"
+    let c = config("config.yaml", yaml)
+    assert (c.timezone.clone(), c.model.clone(), c.personality.clone()) == (.Some("Europe/Berlin"), .Some("some/model"), .Some("kind"))
+    let json = std.json.encode(c)
+    assert !json.contains("secret") && !json.contains("123456") // nothing else is read: {json}
+    assert config("c", "model: plain/model\n").model == .Some("plain/model")
+    // a flow mapping or sequence is no scalar: nothing of it is read
+    let flow = config("c", "model: {default: example/model, api_key: SYNTHETIC_MUST_NOT_EXPORT}\ntimezone: [a, b]\nagent: {personality: kind, token: SYNTHETIC_TOO}\n")
+    let json = std.json.encode(flow)
+    assert !json.contains("SYNTHETIC") && flow.model.is_none() && flow.timezone.is_none() && flow.personality.is_none() // {json}
+    // a child indented by four spaces, or a tab, is its section's
+    let deep = config("c", "agent:\n    personality: warm\nmodel:\n\tdefault: tabbed/model\n")
+    assert (deep.personality.clone(), deep.model.clone()) == (.Some("warm"), .Some("tabbed/model"))
+    // a value that is no name (words, a URL with a password) is not read
+    assert config("c", "agent:\n  personality: you are a helpful bot\n").personality.is_none()
+    assert config("c", "model: https://user:pw@example.org/m\n").model.is_none()
+}
+
+test "lines naming the old platform" {
+    let lines = attention_lines("SKILL.md", "Use FSITE to deploy.\nfine\nsee /data/workspace and fsite", ["fsite", "/data/workspace"])
+    let got: Vec<(u64, Vec<str>)> = seq.map(lines, { l => (l.line, l.words.clone()) })
+    assert got == [(1, ["fsite"]), (3, ["fsite", "/data/workspace"])]
+    assert attention_lines("x", "fsite", []).is_empty()
+    assert frontmatter("---\nname: a\ndescription: \"b: c\"\n  nested: x\n---\nbody").get("description") == .Some("b: c")
+}
+
+test "a part is a folder and a file beside it is none" {
+    provide { fcli.Host } {
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        for (p, body) in [("sites/garden/index.html", "hi"), ("sites/garden.json", "{}"), ("brains/b/index.md", "# B"), ("brains/b.json", "{}"), ("brains/b/raw/n.md", "n")] {
+            let path = paths.join(t.v0, p)
+            files.create_dir_all(base.must(paths.parent(path), "a folder"))?
+            files.write_text(path, body)?
+        }
+        let layout = fragment.cli.home.layout.Layout.hermes()
+        layout.parts = sorted.Map.of([("sites", "sites"), ("brains", "brains")])
+        let src = fragment.cli.home.source.Source.open(t.v0)?
+        defer { src.free() }
+        let got = parts(src, layout)
+        let sites = seq.map(got.get("sites") ?? [], { p => (p.name.clone(), p.files) })
+        let brains = seq.map(got.get("brains") ?? [], { p => (p.name.clone(), p.files) })
+        // the facts a platform writes beside a part's folder (finite.computer's
+        // `sites/<site>.json`) are no part: one named "." sent an agent to
+        // make a site of the whole folder
+        assert sites == [("garden", 1)]
+        assert brains == [("b", 2)]
+    }
+}
+
+test "survey includes stage restricted folders when present" {
+    provide { fcli.Host } {
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        files.write_text(paths.join(t.v0, "notes.md"), "hi")?
+        let src = fragment.cli.home.source.Source.open(t.v0)?
+        defer { src.free() }
+        let plain = survey(src, fragment.cli.home.layout.Layout.hermes(), 0)?
+        let plain_json = js.of(plain)
+        let plain_text = std.json.encode(plain)
+        assert js.at(plain_json, "restricted_folders") == std.json.Value.Null && !plain_text.contains("restricted_folders") // omitted when empty: {plain_json}
+
+        src.restricted_folders = [fragment.proto.migrations.RestrictedBrain {
+            brain: "brain_org",
+            members: 8,
+            folders: [fragment.proto.migrations.RestrictedFolder {
+                path: "Leadership",
+                access: "restricted",
+                readers: ["alice@org.test", "bob@org.test"],
+            }],
+        }]
+        let with_rf = survey(src, fragment.cli.home.layout.Layout.hermes(), 0)?
+        let val = js.of(with_rf)
+        assert js.at(js.nth(js.at(val, "restricted_folders"), 0), "brain") == js.of("brain_org")
+        assert js.at(js.nth(js.at(val, "restricted_folders"), 0), "members") == js.of(8i64)
+        assert js.at(js.nth(js.at(js.nth(js.at(val, "restricted_folders"), 0), "folders"), 0), "path") == js.of("Leadership")
+        assert js.at(js.nth(js.at(js.nth(js.at(val, "restricted_folders"), 0), "folders"), 0), "readers") == js.list([js.text("alice@org.test"), js.text("bob@org.test")])
+    }
+}

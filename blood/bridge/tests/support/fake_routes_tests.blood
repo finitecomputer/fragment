@@ -1,0 +1,922 @@
+/// The fake platform's server: its routes, and its sockets. (Rust had them
+/// in fake.rs with the world.)
+namespace fragment.bridge.tests.support.fake
+
+/// A request as the fake's routes look at it.
+priv struct Asked {
+    method: str,
+    path: str,
+    /// `path`, split.
+    p: Vec<str>,
+    q: str,
+    /// `x-fragment-agent`.
+    agent: Option<str>,
+}
+
+/// Whether it asks `method` of the path `shape`, `*` any one part.
+priv fn Asked.on(a: Asked, method: str, shape: [str]) -> bool {
+    a.method == method && fits(a.p, shape)
+}
+
+priv fn fits(p: [str], shape: [str]) -> bool {
+    if p.len() != shape.len() {
+        return false
+    }
+    for i in 0..p.len() {
+        if shape[i] != "*" && shape[i] != p[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn json_of(body: [u8]) -> std.json.Value {
+    js.parse_bytes(body) ?? std.json.Value.Null
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    js.at(v, key).as_str() ?? ""
+}
+
+/// How long this call's answer waits, as the levers say; none while down.
+priv fn World.delay_ms(me: World, a: Asked) -> Option<u64> {
+    if me.down {
+        return .None
+    }
+    let its = if a.method == "POST" && a.path.ends_with("/channels/work") {
+        me.work_post_delay_ms
+    } else if a.method == "POST" && a.path.ends_with("/channels/chat") {
+        me.chat_post_delay_ms
+    } else if a.method == "GET" && a.path.ends_with("/__people") {
+        me.people_delay_ms
+    } else if a.method == "GET" && a.path.contains("/blobs/") {
+        me.blob_get_delay_ms
+    } else if a.method == "GET" && a.path.contains("/channels/") && page_of(a.q, fragment.bridge.limits.RECAP_PAGE_RECORDS.to_u64()) {
+        me.recap_page_delay_ms
+    } else if a.method == "GET" && a.path == "/api/fragments" {
+        me.list_delay_ms
+    } else if a.method == "GET" && a.path.ends_with("/channels") {
+        me.channels_delay_ms
+    } else {
+        0
+    }
+    .Some(me.hop_ms + its)
+}
+
+priv fn World.holds_read(me: World, path: str) -> bool {
+    me.hold_reads_of.items_view().any({ f => path.starts_with("/api/f/$f/") })
+}
+
+priv fn World.holds_files(me: World, path: str) -> bool {
+    me.hold_files_of.items_view().any({ f => path == "/api/f/$f/files" })
+}
+
+priv fn handle(mut call: http.Call, stand: Stand, stop: chan.Watch<bool>) -> http.Response needs { bridge.All } {
+    let path = call.request.path()
+    let a = Asked { method: call.request.method.clone(), path, p: base.trim_start(path, "/").split("/").map({ x => x.clone() }), q: call.request.query() ?? "", agent: call.request.header("x-fragment-agent") }
+    let delay = stand.with({ mut w =>
+        w.calls.push("${a.method} ${a.path}")
+        w.delay_ms(a)
+    })
+    let .Some(delay_ms) = delay else { return refuse(503, "the fake is down") }
+    if delay_ms > 0 {
+        let _ = task.sleep(os.ms(delay_ms))
+    }
+    if a.method == "GET" && a.path.contains("/channels/") && page_of(a.q, fragment.bridge.limits.CATCHUP_PAGE_RECORDS.to_u64()) {
+        let waits = stand.with({ mut w =>
+            let waits = w.holds_read(a.path)
+            if waits { w.reads_held += 1 }
+            waits
+        })
+        // bounded by the test, which lets each held fragment go
+        while stand.with({ mut w => w.holds_read(a.path) }) && task.sleep(os.ms(20)) {}
+        if waits {
+            stand.with({ mut w => w.reads_held -= 1 })
+        }
+    }
+    if a.method == "GET" {
+        let waits = stand.with({ mut w =>
+            let waits = w.holds_files(a.path)
+            if waits { w.files_held += 1 }
+            waits
+        })
+        // bounded by the test, which lets each held fragment go
+        while stand.with({ mut w => w.holds_files(a.path) }) && task.sleep(os.ms(20)) {}
+        if waits {
+            stand.with({ mut w => w.files_held -= 1 })
+        }
+    }
+
+    // The computer's own routes take no agent.
+    if a.on("GET", ["api", "computer"]) {
+        return stand.with({ mut w => w.view(a) })
+    }
+    if a.on("POST", ["api", "computer", "door"]) {
+        let body = call.body(BODY_MAX) ?? []
+        return stand.with({ mut w => w.redeems(json_of(body)) })
+    }
+    if a.on("GET", ["api", "migrations", "stages", "*", "zip"]) {
+        return stage_read(call, a, stand)
+    }
+    if a.on("GET", ["api", "computer", "relay"]) {
+        return relay(mut call, a, stand, stop)
+    }
+    if a.on("GET", ["api", "computer", "notices"]) && !stand.with({ mut w => w.refuse_notices }) {
+        return notices(mut call, stand, stop)
+    }
+    if a.on("GET", ["api", "computer", "keepalive"]) {
+        return keepalive(mut call, stand, stop)
+    }
+
+    let .Some(agent) = a.agent else { return refuse(401, "a request acts as one of the computer's agents") }
+    let .Some(me) = stand.with({ mut w => w.agent_identity(agent) }) else { return refuse(403, "not an agent of this computer") }
+    let signed = call.request.headers.has("authorization")
+    // `for`: the agent acts for its owner (the platform's: only its owner)
+    let acting_for = asked_for(a.q, "for")
+    let its_owner = stand.with({ mut w =>
+        w.requests.push(("${a.method} ${a.path}", a.q.clone(), .Some(agent.clone()), signed))
+        acting_for.is_none() || w.agent_owner(agent) == acting_for
+    })
+    if !its_owner {
+        return refuse(403, "an agent acts for its owner")
+    }
+
+    if a.p[0] == "f" && a.p.len() >= 3 {
+        let frag = a.p[1].clone()
+        let member = stand.with({ mut w => w.fragments.get_view(frag) is .Some(f) && World.role_in(f, me, acting_for).is_some() })
+        if !member {
+            return refuse(403, "not a member")
+        }
+        return match a.p[2] {
+            "__live" => {
+                stand.with({ mut w => w.live_opens += 1 })
+                live(mut call, stand, stop, frag, me)
+            }
+            "__people" => stand.with({ mut w => w.people(a.q) }),
+            _ => refuse(404, "no such fragment route"),
+        }
+    }
+
+    // a chat an agent makes for its owner, as the platform makes one: theirs,
+    // the agent its maker and an editor, told so on its own `tasks`
+    if a.on("POST", ["api", "fragments"]) {
+        let v = json_of(call.body(BODY_MAX) ?? [])
+        return stand.with({ mut w => w.makes(agent, me, acting_for, v) })
+    }
+    if fits(a.p, ["api", "fragments"]) {
+        return stand.with({ mut w => w.lists(me, acting_for) })
+    }
+    if a.p.len() < 4 || a.p[0] != "api" || a.p[1] != "f" {
+        return refuse(404, "no such route")
+    }
+    // `bytes=<from>-`, the one form the bridge asks (a blob's resumed download)
+    let from = range_from(call.request.header("range") ?? "")
+    let body = call.body(BODY_MAX) ?? []
+    stand.with({ mut w => w.answers(a, agent, me, acting_for, from, body) })
+}
+
+/// More than any test sends.
+priv const BODY_MAX: u64 = 1 << 30
+
+priv fn range_from(range: str) -> Option<u64> {
+    let rest = (try range.strip_prefix("bytes=")).ok()?
+    nums.read_u64((try rest.strip_suffix("-")).ok()?)
+}
+
+/// `bytes=<from>-<to>`.
+priv fn range_of(range: str) -> Option<(u64, u64)> {
+    let (from, to) = base.split_once((try range.strip_prefix("bytes=")).ok()?, "-")?
+    .Some((nums.read_u64(from)?, nums.read_u64(to)?))
+}
+
+/// `GET /api/computer`.
+priv fn World.view(mut me: World, a: Asked) -> http.Response {
+    let said = query(a.q, "simplex")
+    if said.len() == 1 && said[0] == "1" {
+        me.simplex_said += 1
+    } else {
+        me.simplex_unsaid += 1
+    }
+    if me.fail_computer_reads > 0 {
+        me.fail_computer_reads -= 1
+        return refuse(503, "a failed read, as asked")
+    }
+    let view = me.computer.clone()
+    if me.partial_views > 0 {
+        me.partial_views -= 1
+        js.put(mut view, "partial", js.yes(true))
+    }
+    answer(200, view)
+}
+
+/// `POST /api/computer/door`.
+priv fn World.redeems(mut me: World, v: std.json.Value) -> http.Response {
+    let (agent, nonce, key) = (text_at(v, "agent"), text_at(v, "nonce"), text_at(v, "key"))
+    if text_at(v, "door") != "simplex" || key.len() != 64 || me.door_tickets.get(agent) != .Some(nonce.clone()) || nonce.is_empty() {
+        return refuse(403, "that ticket is not the link its owner started last")
+    }
+    let _ = me.door_tickets.remove(agent)
+    let _ = me.doors.insert(agent, key.clone())
+    answer(200, js.obj([("door", js.text("simplex")), ("key", js.of(key))]))
+}
+
+priv fn stage_read(call: http.Call, a: Asked, stand: Stand) -> http.Response needs { bridge.All } {
+    let stage = a.p[3].clone()
+    let range = range_of(call.request.header("range") ?? "")
+    let late = stand.with({ mut w => w.stage_read_ms })
+    let _ = task.sleep(os.ms(late))
+    stand.with({ mut w =>
+        match w.stages.get(stage) {
+            .None => refuse(409, "that stage is not importing"),
+            .Some((bound, zip)) => if a.agent != .Some(bound) {
+                refuse(403, "only the agent the move is bound to reads its stage")
+            } else if range is .Some((from, to)) && from <= to && to < zip.len() {
+                w.stage_reads.push((stage.clone(), from, to))
+                http.respond(206, "application/zip", zip[from..to + 1]).header("content-range", "bytes $from-$to/${zip.len()}")
+            } else {
+                http.respond(200, "application/zip", zip)
+            },
+        }
+    })
+}
+
+/// `__people`: who each id asked is.
+priv fn World.people(me: World, q: str) -> http.Response {
+    let profiles: Vec<(str, std.json.Value)> = []
+    for id in query(q, "id") {
+        if me.names.get(id) is .Some(u) {
+            profiles.push((id.clone(), js.obj([("kind", js.text("person")), ("email", js.of(u))])))
+        }
+        // an agent of the fake's (`npub1<label>`, its fragment `<label>--k3x9`):
+        // its label as `name`, its fragment's title as it shows
+        let label = base.trim_start(id, "npub1")
+        if me.fragments.get_view("$label--k3x9") is .Some(f) && f.kind == "agent" {
+            profiles.push((id.clone(), js.obj([
+                ("kind", js.text("agent")),
+                ("name", js.of(label)),
+                ("fragment", js.of("$label--k3x9")),
+                ("title", js.of(f.title)),
+            ])))
+        }
+    }
+    answer(200, js.obj([("profiles", js.obj(profiles))]))
+}
+
+/// `POST /api/fragments?for=`.
+priv fn World.makes(mut me: World, agent: str, identity: str, acting_for: Option<str>, v: std.json.Value) -> http.Response needs { bridge.All } {
+    let (owner, name) = match (acting_for, js.at(v, "name").as_str()) {
+        (.Some(owner), .Some(name)) if js.at(v, "template") == js.text("chat") => (owner.clone(), name.clone()),
+        _ => return refuse(400, "a chat made by its name for the agent's owner"),
+    }
+    if me.refuse_makes {
+        return refuse(503, "a making refused, as asked")
+    }
+    if me.fragments.contains(name) {
+        return refuse(409, "that name is taken")
+    }
+    let at = me.now()
+    let f = Frag { kind: "chat", title: text_at(v, "title"), ..std.Default.default() }
+    f.members.push(Member { principal: owner.clone(), role: "owner", kind: "person", added_at: at, door: .None })
+    f.members.push(Member { principal: identity.clone(), role: "editor", kind: "agent", added_at: at, door: .None })
+    let _ = f.channels.insert("chat", Chan { post: .Some("viewer"), ..std.Default.default() })
+    let _ = f.channels.insert("work", Chan { post: .Some("editor"), ..std.Default.default() })
+    let _ = me.fragments.insert(name.clone(), f)
+    me.made.push(name.clone())
+    let _ = me.append(agent, "tasks", identity, js.obj([("kind", js.text("joined")), ("fragment", js.of(name))]))
+    // the platform's `Created`, whole (the CLI reads it so)
+    answer(200, js.obj([
+        ("name", js.of(name)),
+        ("owner", js.of(owner)),
+        ("npub", js.of("npub1${name.replace("-", "")}")),
+        ("visibility", js.text("members")),
+        ("viewToken", js.text("")),
+        ("inboxToken", js.text("")),
+        ("repo", js.text("")),
+        ("canonical", js.of("http://$name.fake")),
+    ]))
+}
+
+/// `GET /api/fragments`.
+priv fn World.lists(mut me: World, identity: str, acting_for: Option<str>) -> http.Response {
+    if me.fail_lists > 0 {
+        me.fail_lists -= 1
+        return refuse(503, "a failed list, as asked")
+    }
+    let list: Vec<std.json.Value> = []
+    for (n, f) in me.fragments.entries_view() {
+        if World.role_in(f, identity, acting_for) is .Some(role) {
+            // an agent's list `for` someone marks what that someone owns
+            // (`owned`), as the platform's does: Hermes finds its owner's
+            // skills fragment by it
+            let owns = acting_for is .Some(p) && f.members.any({ m => m.principal == p && m.role == "owner" })
+            list.push(js.obj([
+                ("name", js.of(n)),
+                ("role", js.of(role)),
+                ("kind", js.of(f.kind)),
+                ("owned", js.yes(owns)),
+                ("title", js.of(f.title)),
+            ]))
+        }
+    }
+    answer(200, js.obj([("fragments", js.list(list))]))
+}
+
+/// The routes of one fragment, `/api/f/{name}/…`.
+priv fn World.answers(mut me: World, a: Asked, agent: str, identity: str, acting_for: Option<str>, from: Option<u64>, body: [u8]) -> http.Response needs { bridge.All } {
+    let frag = a.p[2].clone()
+    let at = Asked { p: seq.after(a.p, 3), ..a.clone() }
+    // an agent saying `done` as its turn is claimed (`done_on_claim`)
+    if at.on("POST", ["channels", "work"]) && js.at(js.at(json_of(body), "body"), "kind") == js.text("turn.start") {
+        if me.done_on_claim.take() is .Some(stage) {
+            let _ = me.stages.remove(stage)
+        }
+    }
+    let .Some(f) = me.fragments.get(frag) else { return refuse(404, "no such fragment") }
+    let role = match World.role_in(f, identity, acting_for) {
+        .Some(role) => role,
+        .None => if f.public && at.method == "GET" { "public" } else { return refuse(403, "not a member") },
+    }
+    // what a status says of it that the image reads: its title (an
+    // agent's name: hermes-boot's Bot Mode identity)
+    if at.on("GET", ["status"]) {
+        return answer(200, js.obj([("name", js.of(frag)), ("kind", js.of(f.kind)), ("title", js.of(f.title))]))
+    }
+    if at.on("GET", ["channels"]) {
+        if seq.has(me.broken, frag) {
+            return refuse(500, "a broken fragment, as asked")
+        }
+        let list = seq.map(f.channels.entries_view(), { e => js.obj([("name", js.of(e.0)), ("read", js.text("viewer")), ("post", js.of(e.1.post)), ("seq", js.of(e.1.records.len()))]) })
+        return answer(200, js.obj([("channels", js.list(list))]))
+    }
+    // a member added (`fragment ask` adds the agent it asks), as the
+    // platform adds one: an agent of the computer is told so on its own
+    // `tasks` (`joined`), so its bridge follows the chat at once
+    if at.on("PUT", ["members", "*"]) && (role == "editor" || role == "owner") {
+        return me.adds_member(frag, at.p[1], js.at(json_of(body), "role").as_str() ?? "viewer")
+    }
+    if at.on("GET", ["members"]) {
+        return me.members(frag, f)
+    }
+    if at.on("GET", ["subscriptions"]) {
+        let mine = seq.keep(f.subscriptions, { s => js.at(s, "principal") == js.of(identity) })
+        return answer(200, js.obj([("subscriptions", js.list(mine))]))
+    }
+    if at.on("POST", ["subscriptions"]) {
+        let v = json_of(body)
+        let channel = text_at(v, "channel")
+        if js.at(v, "wake") != js.yes(true) || !f.channels.contains(channel) {
+            return refuse(400, "{channel, wake: true}")
+        }
+        let s = js.obj([("id", js.of(f.subscriptions.len() + 1)), ("principal", js.of(identity)), ("channel", js.of(channel)), ("wake", js.yes(true))])
+        let spot = me.fragments.held(frag, "it is there")
+        spot[0].1.subscriptions.push(s.clone())
+        return answer(200, s)
+    }
+    if at.on("POST", ["channels", "*", "held"]) {
+        if me.fail_held > 0 {
+            me.fail_held -= 1
+            return refuse(503, "deploying")
+        }
+        // which of the ids asked it holds as posts (the platform answers of
+        // the asker's own alone; the fake's posts are its agents')
+        let .Some(c) = f.channels.get(at.p[1]) else { return refuse(404, "no such channel") }
+        let held = seq.keep(js.items(js.at(json_of(body), "ids")), { id => id.as_str() is .Some(id) && c.ids.contains(id) })
+        return answer(200, js.obj([("held", js.list(held))]))
+    }
+    if at.on("GET", ["channels", "*"]) {
+        return me.reads_page(at, frag, f, identity)
+    }
+    if at.on("POST", ["channels", "*"]) {
+        return me.posts(at.p[1], frag, f, role, agent, identity, json_of(body))
+    }
+    if at.on("PUT", ["channels", "*", "draft"]) {
+        return me.drafted(at.p[1], frag, identity, json_of(body))
+    }
+    if at.on("PUT", ["blobs", "*"]) {
+        if me.blob_put_max is .Some(max) && body.len() > max {
+            return refuse(413, "past what the egress reads")
+        }
+        let sha = at.p[1].clone()
+        if fragment.bridge.records.hex(std.crypto.sha256(body)) != sha {
+            return refuse(400, "the bytes are not their hash")
+        }
+        let spot = me.fragments.held(frag, "it is there")
+        let _ = spot[0].1.blobs.insert(sha.clone(), ("application/octet-stream", body.to_vec()))
+        return answer(200, js.obj([("ok", js.yes(true)), ("sha", js.of(sha)), ("size", js.of(body.len())), ("stored", js.yes(true))]))
+    }
+    if at.on("GET", ["blobs", "*"]) {
+        return match f.blobs.get_view(at.p[1]) {
+            .None => refuse(404, "no such blob"),
+            .Some(kept) => {
+                let start = from ?? 0
+                let size = kept.1.len()
+                if start > 0 && start < size {
+                    http.respond(206, kept.0, kept.1[start..]).header("content-range", "bytes $start-${size - 1}/$size")
+                } else {
+                    http.respond(200, kept.0, kept.1)
+                }
+            }
+        }
+    }
+    if at.on("GET", ["files"]) {
+        if counts_down(mut me.fail_files, frag) {
+            return refuse(503, "deploying")
+        }
+        // a file's version moves with its bytes, as a commit's does
+        let list = seq.map(f.files.entries_view(), { e => js.obj([
+            ("path", js.of(e.0)),
+            ("size", js.of(e.1.len())),
+            ("mode", js.text("100644")),
+            ("lastCommitSha", js.of("c${fragment.bridge.records.hex(std.crypto.sha256(e.1))[..12]}")),
+            ("machinery", js.yes(false)),
+        ]) })
+        return answer(200, js.obj([("ref", js.text("main")), ("files", js.list(list))]))
+    }
+    if at.on("GET", ["file"]) {
+        let path = asked_for(at.q, "path") ?? ""
+        if path == "agent.json" && me.fail_agent_json > 0 {
+            me.fail_agent_json -= 1
+            return refuse(503, "deploying")
+        }
+        return match f.files.get_view(path) {
+            .Some(b) => http.respond(200, "application/octet-stream", b[..]),
+            .None => refuse(404, "no such file"),
+        }
+    }
+    if at.on("POST", ["files"]) {
+        return me.commits(frag, json_of(body))
+    }
+    refuse(404, "no such route")
+}
+
+/// One less of those `key` is still to have: whether it had any.
+priv fn counts_down(mut me: sorted.Map<str, u32>, key: str) -> bool {
+    match me.get(key) {
+        .Some(n) if n > 0 => {
+            let _ = me.insert(key.clone(), n - 1)
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn World.adds_member(mut me: World, frag: str, who: str, added: str) -> http.Response needs { bridge.All } {
+    let its = seq.find(js.items(js.at(me.computer, "agents")), { a => js.at(a, "identity") == js.of(who) }).and_then({ move a => js.at(a, "fragment").as_str() })
+    let at = me.now()
+    let there = if me.fragments.get_view(frag) is .Some(f) { f.members.any({ m => m.principal == who }) } else { false }
+    if !there {
+        let spot = me.fragments.held(frag, "it is there")
+        spot[0].1.members.push(Member { principal: who.clone(), role: added.clone(), kind: if its.is_some() { "agent" } else { "person" }, added_at: at, door: .None })
+        if its is .Some(a) {
+            let _ = me.append(a, "tasks", who, js.obj([("kind", js.text("joined")), ("fragment", js.of(frag))]))
+        }
+    }
+    answer(200, js.obj([("principal", js.of(who)), ("role", js.of(added))]))
+}
+
+priv fn World.members(mut me: World, frag: str, f: Frag) -> http.Response {
+    let refused = counts_down(mut me.fail_members_of, frag)
+    if refused || me.fail_members > 0 {
+        if !refused {
+            me.fail_members -= 1
+        }
+        return answer(503, js.obj([("error", js.text("unavailable")), ("message", js.text("the fake's members, refused"))]))
+    }
+    let list = seq.map(f.members, { m => js.obj([
+        ("principal", js.of(m.principal)),
+        ("role", js.of(m.role)),
+        ("kind", js.of(m.kind)),
+        ("addedAt", js.of(m.added_at)),
+        ("addedBy", js.text("npub1paul")),
+        ("door", js.of(m.door)),
+    ]) })
+    answer(200, js.obj([("members", js.list(list))]))
+}
+
+/// A page of a channel's records.
+priv fn World.reads_page(mut me: World, at: Asked, frag: str, f: Frag, identity: str) -> http.Response {
+    let catching_up = page_of(at.q, fragment.bridge.limits.CATCHUP_PAGE_RECORDS.to_u64())
+    if catching_up && counts_down(mut me.fail_reads_of, frag) {
+        return refuse(503, "deploying")
+    }
+    if me.fail_history_reads > 0 && asked_for(at.q, "limit") == .Some("100") {
+        me.fail_history_reads -= 1
+        return refuse(503, "deploying")
+    }
+    let channel = at.p[1].clone()
+    let .Some(c) = f.channels.get_view(channel) else { return refuse(404, "no such channel") }
+    let after = nums.read_u64(asked_for(at.q, "after") ?? "") ?? 0
+    let limit = std.num.min(nums.read_u64(asked_for(at.q, "limit") ?? "") ?? 1000, 1000)
+    // at most `limit` records, and past the first at most the
+    // platform's bytes of bodies (`CHANNEL_HTTP_PAGE_MAX_BYTES`)
+    let page: Vec<std.json.Value> = []
+    let (next, bytes) = (after, 0u64)
+    let more = false
+    for r in c.records {
+        let its = js.at(r, "seq").as_u64() ?? 0
+        if its <= after {
+            continue
+        }
+        let size = js.at(r, "body").encode().len()
+        if page.len() >= limit || (!page.is_empty() && bytes + size > fragment.bridge.limits.CHANNEL_PAGE_MAX_BYTES) {
+            more = true
+            break
+        }
+        bytes += size
+        next = its
+        page.push(r.clone())
+    }
+    if limit == fragment.bridge.limits.CATCHUP_PAGE_RECORDS.to_u64() {
+        me.reads.push((identity.clone(), frag.clone(), channel.clone()))
+    }
+    answer(200, js.obj([("channel", js.of(channel)), ("records", js.list(page)), ("next", js.of(next)), ("more", js.yes(more))]))
+}
+
+/// A record posted on a channel, by its id.
+priv fn World.posts(mut me: World, channel: str, frag: str, f: Frag, role: str, agent: str, identity: str, v: std.json.Value) -> http.Response needs { bridge.All } {
+    let .Some(c) = f.channels.get_view(channel) else { return refuse(404, "no such channel") }
+    if c.post.is_none() {
+        return refuse(403, "this channel takes no posts")
+    }
+    if c.post == .Some("editor") && !(role == "editor" || role == "owner") {
+        return refuse(403, "editors post here")
+    }
+    let body = js.at(v, "body")
+    let .Some(id) = js.at(v, "id").as_str() else { return refuse(400, "{id, body}") }
+
+    // the platform's rule: a record that relays is its agent's door's alone
+    let relayed = body.get_view("relayed").is_some()
+    if relayed {
+        let r = js.at(body, "relayed")
+        let key = me.doors.get(agent) ?? ""
+        let digest = fragment.bridge.simplex.door.record_digest("simplex", frag, channel, id, body)
+        if js.at(r, "agent") != js.of(agent) || !fragment.bridge.simplex.door.verify(key, digest, text_at(r, "sig")) {
+            return refuse(403, "a relayed record is signed by its agent's door")
+        }
+    }
+    if relayed && me.lose_relayed is .Some((on, n)) && on == channel && n > 0 {
+        me.lose_relayed = .Some((on.clone(), n - 1))
+        if !c.ids.contains(id) {
+            let _ = me.appended(frag, channel, identity, id, body)
+        }
+        return refuse(503, "taken, and its answer lost, as asked")
+    }
+    if c.ids.get(id) is .Some((its, old)) {
+        if old == body {
+            return answer(200, js.obj([("record", c.records[its - 1].clone()), ("replayed", js.yes(true))]))
+        }
+        return refuse(409, "that id was posted with another body")
+    }
+    if me.fail_closures && js.at(body, "kind") == js.text("turn.prompt.closed") {
+        me.refused_closures += 1
+        return refuse(503, "deploying")
+    }
+    if me.fail_posts > 0 {
+        me.fail_posts -= 1
+        return refuse(503, "a failed post, as asked")
+    }
+    let lost: Option<bool> = match me.fail_channel.clone() {
+        .Some((on, n, after)) if on == channel && n > 0 => {
+            me.fail_channel = .Some((on, n - 1, after))
+            .Some(after)
+        }
+        _ => .None,
+    }
+    if lost == .Some(false) {
+        return refuse(503, "a failed post on this channel, as asked")
+    }
+    let record = me.appended(frag, channel, identity, id, body)
+    if lost == .Some(true) {
+        return refuse(503, "appended, and the answer lost, as asked")
+    }
+    answer(200, js.obj([("record", record), ("replayed", js.yes(false))]))
+}
+
+/// The record appended, and its id kept.
+priv fn World.appended(mut me: World, frag: str, channel: str, identity: str, id: str, body: std.json.Value) -> std.json.Value needs { bridge.All } {
+    let record = me.append(frag, channel, identity, body.clone())
+    let its = js.at(record, "seq").as_u64() ?? 0
+    let spot = me.fragments.held(frag, "it is there")
+    let c = spot[0].1.channels.held(channel, "it is there")
+    let _ = c[0].1.ids.insert(id.clone(), (its, body.clone()))
+    record
+}
+
+priv fn World.drafted(mut me: World, channel: str, frag: str, identity: str, v: std.json.Value) -> http.Response needs { bridge.All } {
+    let turn = text_at(v, "turn")
+    let text = js.at(v, "text").as_str()
+    me.drafts.push((frag.clone(), identity.clone(), turn.clone(), text.clone()))
+    me.log.push("draft $frag $turn ${if text.is_some() { "text" } else { "null" }}")
+    let at = me.now()
+    me.tell_live(frag, channel, js.obj([
+        ("type", js.text("draft")),
+        ("channel", js.of(channel)),
+        ("principal", js.of(identity)),
+        ("turn", js.of(turn)),
+        ("text", js.of(text)),
+        ("at", js.of(at)),
+    ]))
+    answer(200, js.obj([("ok", js.yes(true))]))
+}
+
+priv fn World.commits(mut me: World, frag: str, v: std.json.Value) -> http.Response {
+    let spot = me.fragments.held(frag, "it is there")
+    for c in js.items(js.at(v, "files")) {
+        let path = text_at(c, "path")
+        if js.at(c, "delete") == js.yes(true) {
+            let _ = spot[0].1.files.remove(path)
+        } else if js.at(c, "text").as_str() is .Some(t) {
+            let _ = spot[0].1.files.insert(path, std.bytes.of_str(t))
+        } else if js.at(c, "base64").as_str() is .Some(b) {
+            let _ = spot[0].1.files.insert(path, base64.decode(b) ?? [])
+        }
+    }
+    spot[0].1.commits.push(v.clone())
+    let n = spot[0].1.commits.len()
+    answer(200, js.obj([("commit", js.of("c$n"))]))
+}
+
+// ---- the sockets ----
+
+/// What a socket's task does next.
+priv enum Next {
+    /// The world has something for it to say.
+    Say { m: wsock.Message },
+    /// Its peer said this; none at its end.
+    Came { m: Option<wsock.Message> },
+    /// The world told someone something: look again.
+    Look,
+    Over,
+}
+
+/// The next of a socket: what it is to say goes first.
+priv fn Stand.next(me: Stand, ws: wsock.Socket, id: u64, mut seen: u64, stop: chan.Watch<bool>) -> Next needs { bridge.All } {
+    task.select({ mut w =>
+        if stop.is(true, w) {
+            .Some(Next.Over)
+        } else if me.taken(id) is .Some(m) {
+            .Some(Next.Say { m })
+        } else if me.bell.poll(mut seen, w).is_some() {
+            .Some(Next.Look)
+        } else {
+            match ws.poll(mut w) {
+                .Some(.Some(.Ok(m))) => .Some(Next.Came { m: .Some(m) }),
+                .Some(_) => .Some(Next.Came { m: .None }),
+                .None => .None,
+            }
+        }
+    }) ?? .Over
+}
+
+/// The first of what socket `id` is still to say.
+priv fn Stand.taken(me: Stand, id: u64) -> Option<wsock.Message> {
+    let w = me.world.lent()
+    let m: Option<wsock.Message> = if w.boxes.get_mut(id) is .Some(spot) { (try spot[0].1.remove(0)).ok() } else { .None }
+    me.world.back(move w)
+    m
+}
+
+priv fn says(v: str) -> wsock.Message {
+    wsock.Message.Text { text: js.obj([("type", js.of(v))]).encode() }
+}
+
+/// A socket that is told, and answers pings, until either side ends it.
+/// `cut` says whether its platform side is cut: then it answers none.
+priv fn Stand.keeps(me: Stand, ws: wsock.Socket, id: u64, stop: chan.Watch<bool>, cut: |World| -> bool) needs { bridge.All } {
+    let seen = me.bell.version()
+    loop {
+        match me.next(ws, id, mut seen, stop) {
+            .Over => break,
+            .Look => {}
+            .Say { m } => {
+                let close = m is .Close { .. }
+                let _ = try ws.send(m)
+                if close { break }
+            }
+            .Came { m } => match m {
+                .None | .Some(.Close { .. }) => break,
+                // a ping is answered, as the Computer DO answers it; a cut one's is not
+                .Some(.Text { text }) => {
+                    let is_cut = me.with({ mut w => cut(w) })
+                    if !is_cut && (try js.parse(text)) is .Ok(v) && js.at(v, "type") == js.text("ping") {
+                        let _ = try ws.send(says("pong"))
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+priv fn notices(mut call: http.Call, stand: Stand, stop: chan.Watch<bool>) -> http.Response needs { bridge.All } {
+    // before the answer: the bridge may read a channel as soon as it has it
+    let read = stand.with({ mut w => w.reads.len() })
+    let .Some(ws) = fragment.bridge.net.accept_ws(mut call) else { return refuse(400, "a socket") }
+    let id = stand.with({ mut w =>
+        let id = w.socket()
+        // one at a time, as the platform's: the one before is closed
+        for before in std.mem.take(mut w.notices) {
+            w.tell(before, close_word())
+        }
+        // it opens saying the view changed, as the cell's does
+        if !w.notices_say_no_view {
+            w.tell(id, says("computer"))
+        }
+        for (_, notice) in std.mem.take(mut w.unheard) {
+            w.tell(id, .Text { text: notice.clone() })
+        }
+        w.notices.push(id)
+        w.notices_open = 1
+        w.notices_opens += 1
+        w.reads_at_open = read
+        id
+    })
+    stand.keeps(ws, id, stop, { w => seq.has(w.notices_cut, id) })
+    ws.free()
+    stand.with({ mut w => w.notices_over(id) })
+    http.sent()
+}
+
+/// The notices' socket `id` is over.
+priv fn World.notices_over(mut me: World, id: u64) {
+    let _ = me.boxes.remove(id)
+    me.notices_cut.retain({ i => i != id })
+    if seq.has(me.notices, id) {
+        me.notices.retain({ i => i != id })
+        me.notices_open = 0
+    }
+}
+
+/// The keepalive `id` is over.
+priv fn World.keepalive_over(mut me: World, id: u64) {
+    let _ = me.boxes.remove(id)
+    // a cut one was counted closed as it was cut
+    if seq.has(me.keepalives_cut, id) {
+        me.keepalives_cut.retain({ i => i != id })
+    } else {
+        me.keepalives.retain({ i => i != id })
+        me.keepalive_open -= 1
+        me.keepalive_log.push(false)
+    }
+}
+
+/// The `__live` socket `id` is over.
+priv fn World.live_over(mut me: World, id: u64) {
+    let _ = me.boxes.remove(id)
+    me.live.retain({ s => s.id != id })
+}
+
+priv fn keepalive(mut call: http.Call, stand: Stand, stop: chan.Watch<bool>) -> http.Response needs { bridge.All } {
+    let .Some(ws) = fragment.bridge.net.accept_ws(mut call) else { return refuse(400, "a socket") }
+    let id = stand.with({ mut w =>
+        let id = w.socket()
+        w.keepalives.push(id)
+        w.keepalive_open += 1
+        w.keepalive_log.push(true)
+        id
+    })
+    stand.keeps(ws, id, stop, { w => seq.has(w.keepalives_cut, id) })
+    ws.free()
+    stand.with({ mut w => w.keepalive_over(id) })
+    http.sent()
+}
+
+/// `__live`: hello, subscribe paging from a cursor (`World::page` a page),
+/// then live records and drafts; ping → pong.
+priv fn live(mut call: http.Call, stand: Stand, stop: chan.Watch<bool>, frag: str, principal: str) -> http.Response needs { bridge.All } {
+    let .Some(ws) = fragment.bridge.net.accept_ws(mut call) else { return refuse(400, "a socket") }
+    let id = stand.with({ mut w =>
+        let id = w.socket()
+        w.live.push(LiveSock { id, fragment: frag.clone(), principal: principal.clone(), live: [] })
+        w.tell(id, .Text { text: js.obj([
+            ("type", js.text("hello")),
+            ("id", js.of("s$id")),
+            ("principal", js.of(principal)),
+            ("role", js.text("editor")),
+            ("presence", js.list([])),
+        ]).encode() })
+        id
+    })
+    let seen = stand.bell.version()
+    loop {
+        match stand.next(ws, id, mut seen, stop) {
+            .Over => break,
+            .Look => {}
+            .Say { m } => {
+                let close = m is .Close { .. }
+                if (try ws.send(m)).is_err() || close { break }
+            }
+            .Came { m } => match m {
+                .Some(.Text { text }) => {
+                    let v = js.parse(text) ?? std.json.Value.Null
+                    stand.with({ mut w => w.hears(id, frag, v) })
+                }
+                .Some(.Ping { .. }) | .Some(.Pong { .. }) => {}
+                _ => break,
+            },
+        }
+    }
+    ws.free()
+    stand.with({ mut w => w.live_over(id) })
+    http.sent()
+}
+
+/// A frame of a `__live` socket's.
+priv fn World.hears(mut me: World, id: u64, frag: str, v: std.json.Value) {
+    match text_at(v, "type") {
+        "ping" => { me.tell(id, says("pong")) }
+        "subscribe" => {
+            let channel = text_at(v, "channel")
+            let after = js.at(v, "after").as_u64() ?? 0
+            let rest = seq.keep(me.records(frag, channel), { r => (js.at(r, "seq").as_u64() ?? 0) > after })
+            let more = rest.len() > me.page
+            let next = after
+            for r in seq.first_of(rest, me.page) {
+                let frame = r.clone()
+                js.put(mut frame, "type", js.text("record"))
+                next = js.at(r, "seq").as_u64() ?? next
+                me.tell(id, .Text { text: frame.encode() })
+            }
+            if !more {
+                for s in mut me.live {
+                    if s.id == id { s.live.push(channel.clone()) }
+                }
+            }
+            me.tell(id, .Text { text: js.obj([("type", js.text("subscribed")), ("channel", js.of(channel)), ("next", js.of(next)), ("more", js.yes(more))]).encode() })
+        }
+        _ => { me.tell(id, .Text { text: js.obj([("type", js.text("error")), ("message", js.text("unknown frame"))]).encode() }) }
+    }
+}
+
+/// What a relay does next.
+priv enum Carry { Down { n: u64 }, Up { m: Option<wsock.Message> }, Over }
+
+/// The XFTP relay: a socket whose binary frames are a TCP connection's.
+priv fn relay(mut call: http.Call, a: Asked, stand: Stand, stop: chan.Watch<bool>) -> http.Response needs { bridge.All } {
+    let host = asked_for(a.q, "host") ?? ""
+    let to = stand.with({ mut w => w.relay_to.get(host) })
+    let .Some(to) = to.filter({ _ => asked_for(a.q, "port") == .Some("443") }) else { return refuse(403, "not relayed") }
+    let .Some(ws) = fragment.bridge.net.accept_ws(mut call) else { return refuse(400, "a socket") }
+    if (try net.connect_to(to, clock.after(os.secs(30)))) is .Ok(tcp) {
+        let (up, down) = carries(ws, tcp, stand, stop)
+        tcp.close()
+        stand.with({ mut w => w.relayed.push("$host $up $down") })
+    }
+    ws.free()
+    http.sent()
+}
+
+/// Both ways until either ends: the bytes that went up, and down.
+priv fn carries(ws: wsock.Socket, tcp: net.Stream, stand: Stand, stop: chan.Watch<bool>) -> (u64, u64) needs { bridge.All } {
+    let buf = Vec.zeroed_u8(16 * 1024)
+    let (up, down) = (0u64, 0u64)
+    let up_first = false
+    loop {
+        // each way first in turn, so that neither keeps the other waiting
+        up_first = !up_first
+        let next: Carry = task.select({ mut w =>
+            if stop.is(true, w) {
+                .Some(Carry.Over)
+            } else if up_first && comes_up(ws, mut w) is .Some(m) {
+                .Some(Carry.Up { m })
+            } else if tcp.poll_read(mut w, mut buf) is .Some(r) {
+                .Some(Carry.Down { n: r.ok() ?? 0 })
+            } else if comes_up(ws, mut w) is .Some(m) {
+                .Some(Carry.Up { m })
+            } else {
+                .None
+            }
+        }) ?? .Over
+        match next {
+            .Over => break,
+            .Down { n } => {
+                if n == 0 {
+                    let _ = try ws.send(close_word())
+                    break
+                }
+                down += n
+                stand.with({ mut w => w.relay_down += n })
+                if (try ws.send(.Binary { bytes: buf[..n].to_vec() })).is_err() { break }
+            }
+            .Up { m } => match m {
+                .Some(.Binary { bytes }) => {
+                    up += bytes.len()
+                    stand.with({ mut w => w.relay_up += bytes.len() })
+                    if (try tcp.write_all(bytes)).is_err() { break }
+                }
+                .None | .Some(.Close { .. }) => break,
+                _ => {}
+            },
+        }
+    }
+    (up, down)
+}
+
+/// What the socket's peer says next: none at its end.
+priv fn comes_up(ws: wsock.Socket, mut w: task.Wait) -> Option<Option<wsock.Message>> needs { bridge.All } {
+    match ws.poll(mut w) {
+        .Some(.Some(.Ok(m))) => .Some(.Some(m)),
+        .Some(_) => .Some(.None),
+        .None => .None,
+    }
+}

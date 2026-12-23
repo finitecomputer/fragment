@@ -1,0 +1,15 @@
+[package]
+name = "fk"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+base64 = "0.22"
+fragment-fakes = { path = "../../../../crates/fakes" }
+fragment-core = { path = "../../../../crates/core" }
+fragment-nip98 = { path = "../../../../crates/nip98", features = ["sign"] }
+fragment-templates = { path = "../../../../crates/templates", features = ["embed", "platform"] }
+
+[workspace]

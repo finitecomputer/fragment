@@ -1,0 +1,58 @@
+/// The cell's own wire types, whose JSON is written by hand here: each text
+/// is what serde wrote of the Rust type (2026-12-23). They ask the Workers
+/// runtime nothing, so they run natively: `blood test cell -k "wire:"`.
+namespace fragment.cell
+
+priv fn wrote<T: shape.Serde>(x: T, text: str) -> bool {
+    let same = shape.text(x) == text
+    // what it wrote, it reads, and writes the same
+    same && shape.text(shape.decode<T>(text) ?? return false) == text
+}
+
+priv fn wire_agent() -> fragment.proto.Identity {
+    fragment.proto.Identity { id: "npub1a", kind: fragment.proto.IdentityKind.Agent, owner: .Some("npub1b"), held: .None }
+}
+
+test "wire: a signer" {
+    let plain = fragment.cell.routed.Signed.new(wire_agent(), .None)
+    assert wrote(plain, r#"{"id":"npub1a","kind":"agent","owner":"npub1b","key":null}"#)
+    let full = fragment.cell.routed.Signed { identity: wire_agent(), key: .Some("k"), acting_for: .Some("npub1c"), mandated: true, mandate: .Some("fm1.x"), life: .Some("npub1l"), embedder: .Some("https://finite.chat") }
+    assert wrote(full, r#"{"id":"npub1a","kind":"agent","owner":"npub1b","key":"k","for":"npub1c","mandated":true,"mandate":"fm1.x","life":"npub1l","embedder":"https://finite.chat"}"#)
+    let read = shape.decode<fragment.cell.routed.Signed>(r#"{"id":"npub1a","kind":"person"}"#)?
+    assert shape.text(read) == r#"{"id":"npub1a","kind":"person","owner":null,"key":null}"#
+    assert (try shape.decode<fragment.cell.routed.Signed>(r#"{"id":"npub1a","kind":"person","mandated":null}"#)).is_err()
+}
+
+test "wire: a credential, and who asks" {
+    assert wrote(fragment.cell.routed.Credential.Key("ab"), r#"{"key":"ab"}"#)
+    assert wrote(fragment.cell.routed.Credential.Session("cd"), r#"{"session":"cd"}"#)
+    assert wrote(fragment.cell.routed.Credential.Frame("ef"), r#"{"frame":"ef"}"#)
+    assert wrote(fragment.cell.registry.calls.By.Key("ab"), r#"{"key":"ab"}"#)
+    assert wrote(fragment.cell.registry.calls.By.Session("cd"), r#"{"session":"cd"}"#)
+    assert wrote(fragment.cell.registry.calls.By.Identity("npub1a"), r#"{"identity":"npub1a"}"#)
+    assert (try shape.decode<fragment.cell.registry.calls.By>(r#"{"other":"x"}"#)).is_err()
+}
+
+test "wire: the registry's words" {
+    assert wrote(fragment.cell.registry.calls.NicknameOp.Keep, r#"{"op":"keep"}"#)
+    assert wrote(fragment.cell.registry.calls.NicknameOp.Set("n"), r#"{"op":"set","value":"n"}"#)
+    assert wrote(fragment.cell.registry.calls.NicknameOp.Clear, r#"{"op":"clear"}"#)
+    assert shape.text(shape.decode<fragment.cell.registry.calls.NicknameOp>(r#"{"value":"v","op":"set"}"#)?) == r#"{"op":"set","value":"v"}"#
+    assert (try shape.decode<fragment.cell.registry.calls.NicknameOp>(r#"{"op":"set"}"#)).is_err()
+    assert wrote(fragment.cell.registry.calls.Exchanged.SignedIn { token: "t", return_to: "/a" }, r#"{"signedIn":{"token":"t","returnTo":"/a"}}"#)
+    assert wrote(fragment.cell.registry.calls.Exchanged.Held { workos_sid: "s" }, r#"{"held":{"workosSid":"s"}}"#)
+    assert wrote(fragment.cell.registry.calls.SigninsHook.Count, "\"count\"")
+    assert wrote(fragment.cell.registry.calls.SigninsHook.ExpireSession("t"), r#"{"expireSession":"t"}"#)
+    assert wrote(fragment.cell.registry.calls.SigninsHook.ExpireConnectionIn { state: "s", ms: 9 }, r#"{"expireConnectionIn":{"state":"s","ms":9}}"#)
+}
+
+test "wire: a lend, and a subscription" {
+    let lend = fragment.cell.fragment.calls.LendOf { agent: "a", place: "p", asker: "q", request: .Some(("general", 7)) }
+    assert wrote(lend, r#"{"agent":"a","place":"p","asker":"q","request":["general",7]}"#)
+    assert wrote(fragment.cell.fragment.calls.LendOf { request: .None, ..lend }, r#"{"agent":"a","place":"p","asker":"q","request":null}"#)
+    assert (try shape.decode<fragment.cell.fragment.calls.LendOf>(r#"{"agent":"a","place":"p","asker":"q"}"#)).is_ok()
+    assert (try shape.decode<fragment.cell.fragment.calls.LendOf>(r#"{"agent":"a","place":"p","asker":"q","request":["g"]}"#)).is_err()
+    let copy = fragment.cell.registry.billing.SubscriptionCopy { id: "sub", customer: "cus", status: "active", items: [(fragment.proto.org.SeatKind.SOLD, "si", 3)], period_end: .Some(5), trial_end: .None, cancel_at_end: false }
+    assert wrote(copy, r#"{"id":"sub","customer":"cus","status":"active","items":[["seat_always_on","si",3]],"periodEnd":5,"trialEnd":null,"cancelAtEnd":false}"#)
+    assert (try shape.decode<fragment.cell.registry.billing.SubscriptionCopy>(r#"{"id":"sub","customer":"cus","status":"active","items":[]}"#)).is_err()
+}

@@ -1,0 +1,268 @@
+/// The mock server the runs' tests talk to: the API's paths a run asks, in memory.
+namespace fragment.bench_memory
+
+/// What a finished turn did to a brain.
+pub struct Edit {
+    pub brain: str, // full_brain
+    pub path: str,
+    pub text: str, // new_text
+    pub sha: str, // new_sha
+}
+
+pub struct MockTurnEffect {
+    pub target_chat: str,
+    pub reply_text: str,
+    pub brain_to_update: Option<Edit>,
+}
+
+/// A fragment and what of it: a file, or a channel.
+@derive(Eq, Ord)
+pub struct Spot { pub frag: str, pub of: str }
+
+priv fn spot(frag: str, of: str) -> Spot { Spot { frag: frag.clone(), of: of.clone() } }
+
+pub struct MockServerState {
+    pub owner_id: str,
+    pub agent_fragment: str,
+    pub agent_identity: str,
+    pub brain_pins: sorted.Map<str, str>,
+    pub brain_files: sorted.Map<Spot, str>,
+    pub brain_index_writes: sorted.Map<str, u64>,
+    pub channels: sorted.Map<Spot, Vec<std.json.Value>>,
+    pub held_ids: sorted.Map<Spot, sorted.Map<str, i64>>,
+    pub post_counts: sorted.Map<Spot, u64>,
+    pub replayed_counts: sorted.Map<Spot, u64>,
+    pub posted_msg_ids: sorted.Map<Spot, Vec<str>>,
+    pub create_chat_count: u64,
+    pub file_commit_count: u64,
+    pub fail_reconcile_status: Option<u16>,
+    /// The first is the next.
+    pub turn_effects: Vec<MockTurnEffect>,
+}
+
+/// `serves` answers, in a task of its own, until `stop`; then `free` it.
+pub struct MockFragmentServer {
+    pub base_url: str,
+    pub state: std.sync.Mutex<MockServerState>,
+    pub listener: net.Listener,
+    pub ending: chan.Watch<bool>,
+}
+
+pub fn MockFragmentServer.start(move initial: MockServerState) -> MockFragmentServer needs { task.All } fails { base.Oops } {
+    let listener = net.listen(std.sys.SocketAddr.localhost(0)) catch { e => fail base.oops(e.says) }
+    let port = listener.port() ?? 0
+    MockFragmentServer { base_url: "http://127.0.0.1:$port", state: std.sync.Mutex.new(initial), listener, ending: chan.Watch.new(false) }
+}
+
+pub fn MockFragmentServer.serves(me: MockFragmentServer) needs { task.All } {
+    http.serve(me.listener, me.ending, http.Limits {}, { mut call => me.answers(mut call) })
+}
+
+priv fn MockFragmentServer.answers(me: MockFragmentServer, mut call: http.Call) -> http.Response needs { task.All } {
+    let body_bytes = call.body(64 * 1024 * 1024) ?? []
+    let method = call.request.method.clone()
+    let path = call.request.path()
+    let query = call.request.query() ?? ""
+    let (status, content_type, resp_body) = me.state.with({ mut s => dispatch_request(mut s, method, path, query, body_bytes) })
+    http.respond(status, content_type, std.bytes.of_str(resp_body)).header("connection", "close")
+}
+
+pub fn MockFragmentServer.stop(me: MockFragmentServer) { let _ = me.ending.set(true) }
+
+pub fn MockFragmentServer.free(move me: MockFragmentServer) needs { task.All } {
+    let MockFragmentServer { state, listener, ending, .. } = move me
+    let _ = std.sync.Mutex.into_inner(move state)
+    listener.close()
+    ending.free()
+}
+
+/// `work` with a server that begins as `initial`, and a client of it.
+priv fn mocked(move initial: MockServerState, work: |MockFragmentServer, fragment.bench_memory.client.FragmentClient| -> Result<(), base.Oops> from {}) needs { task.All } fails { base.Oops } {
+    let server = MockFragmentServer.start(move initial)?
+    let client = fragment.bench_memory.client.FragmentClient.new(server.base_url)
+    let ended = scope {
+        let bg = fork { server.serves() }
+        let ended = work(server, client)
+        server.stop()
+        std.tasks.Task.join_ok(move bg)
+        ended
+    }
+    client.free()
+    server.free()
+    ended?
+}
+
+/// `r["seq"].as_i64()` of a channel's last record, 0 where it has none.
+priv fn last_seq(records: [std.json.Value]) -> i64 {
+    seq.most(seq.filter_map(records, { r => js.at(r, "seq").as_i64() })) ?? 0
+}
+
+priv fn answered(v: std.json.Value) -> (u16, str, str) { (200, "application/json", js.raw_of(v)) }
+
+priv fn missing(status: u16, error: str) -> (u16, str, str) {
+    (status, "application/json", js.raw_of(js.obj([("error", js.text(error))])))
+}
+
+/// Puts a record of `principal`'s at the end of a channel; its seq.
+priv fn record(mut st: MockServerState, where: Spot, at: i64, principal: str, move body: std.json.Value) -> i64 {
+    let n = last_seq(st.channels.get(where) ?? []) + 1
+    st.channels.edit(where.clone(), [], { mut v => v.push(js.obj([
+        ("channel", js.text(where.of)),
+        ("seq", js.of(n)),
+        ("at", js.of(at)),
+        ("principal", js.text(principal)),
+        ("body", body.clone()),
+    ])) })
+    n
+}
+
+priv fn dispatch_request(mut st: MockServerState, method: str, path: str, query: str, body_bytes: [u8]) -> (u16, str, str) {
+    let req_json: std.json.Value = js.parse_bytes(body_bytes) ?? .Null
+
+    if method == "GET" && path == "/api/ledger" {
+        return answered(js.obj([("balanceMicros", js.of(1_000_000i64)), ("fragments", js.list([]))]))
+    }
+    if method == "POST" && path == "/api/fragments" {
+        st.create_chat_count += 1
+        let label = js.at(req_json, "label").as_str() ?? "chat"
+        return answered(js.obj([("name", js.text("$label-mock-${st.create_chat_count}"))]))
+    }
+    let rest = path.strip_prefix("/api/f/") catch { _ => return missing(404, "not found") }
+    let (frag, sub) = base.split_once(rest, "/") ?? return missing(404, "not found")
+
+    if method == "GET" && sub == "status" {
+        if st.brain_pins.get(frag) is .Some(sha) {
+            return answered(js.obj([("pins", js.obj([("main", js.text(sha))]))]))
+        }
+        return missing(404, "unknown fragment")
+    }
+    if method == "GET" && sub == "file" {
+        let file_path: str = asked(query, "path") ?? ""
+        if st.brain_files.get(spot(frag, file_path)) is .Some(content) {
+            return (200, "text/plain; charset=utf-8", content)
+        }
+        return missing(404, "missing file")
+    }
+    if method == "POST" && sub == "files" {
+        st.file_commit_count += 1
+        let commit_sha = "precommit-sha-${st.file_commit_count}"
+        for f in js.items(js.at(req_json, "files")) {
+            if js.at(f, "path").as_str() is .Some(p) {
+                if js.at(f, "text").as_str() is .Some(t) {
+                    let _ = st.brain_files.insert(spot(frag, p), t.clone())
+                }
+            }
+        }
+        let _ = st.brain_pins.insert(frag.clone(), commit_sha.clone())
+        st.brain_index_writes.edit(frag.clone(), 0, { mut n => n += 1 })
+        return answered(js.obj([("commit", js.text(commit_sha))]))
+    }
+    if method == "POST" && sub == "ops/index_status" {
+        let writes = st.brain_index_writes.get(frag) ?? 1
+        let pages = std.num.max(st.brain_files.keys().filter({ at => at.frag == frag && is_indexable_brain_path(at.of) }).len(), 1)
+        return answered(js.obj([
+            ("result", js.obj([
+                ("busy", js.yes(false)),
+                ("pending", js.of(0i64)),
+                ("pages", js.of(pages)),
+                ("writes", js.of(writes)),
+                ("format", js.text("v1")),
+            ])),
+        ]))
+    }
+    if method == "GET" && sub == "search/sources" {
+        let sources: Vec<std.json.Value> = []
+        for (at, text) in st.brain_files.pairs() {
+            if at.frag == frag && is_indexable_brain_path(at.of) {
+                sources.push(js.obj([("source", js.text(at.of)), ("revision", js.text("v1:${sha256_hex(std.bytes.of_str(text))}"))]))
+            }
+        }
+        return answered(js.obj([("sources", js.list(sources))]))
+    }
+    if method == "POST" && sub == "ops/search" {
+        let q = js.at(js.at(req_json, "input"), "q").as_str() ?? ""
+        let results: Vec<std.json.Value> = []
+        for (at, text) in st.brain_files.pairs() {
+            if at.frag == frag && base.lower(text).contains(base.lower(q)) {
+                results.push(js.obj([("path", js.text(at.of)), ("heading", js.text("")), ("snippet", js.text(text))]))
+            }
+        }
+        return answered(js.obj([("result", js.obj([("results", js.list(results))]))]))
+    }
+    if method == "PUT" && sub.starts_with("members/") {
+        return answered(js.obj([("ok", js.yes(true))]))
+    }
+    if method == "GET" && sub == "subscriptions" {
+        return answered(js.obj([
+            ("subscriptions", js.list([js.obj([("wake", js.yes(true)), ("principal", js.text(st.agent_identity)), ("channel", js.text("chat"))])])),
+        ]))
+    }
+    let chan_rest = sub.strip_prefix("channels/") catch { _ => return missing(404, "unhandled route") }
+    if method == "POST" && chan_rest.ends_with("/held") {
+        if st.fail_reconcile_status is .Some(code) {
+            return missing(code, "simulated reconcile error")
+        }
+        let chan: str = chan_rest[..chan_rest.len() - "/held".len()].clone()
+        let held_map = st.held_ids.get(spot(frag, chan)) ?? sorted.Map.new()
+        let held = js.items(js.at(req_json, "ids")).filter({ id => if id.as_str() is .Some(s) { held_map.contains(s) } else { false } })
+        return answered(js.obj([("held", js.list(held))]))
+    }
+    if method == "GET" {
+        return page_of(st, spot(frag, chan_rest), query)
+    }
+    if method == "POST" {
+        return posted_to(mut st, spot(frag, chan_rest), req_json)
+    }
+    missing(404, "unhandled route")
+}
+
+/// The first value a query gives `key`.
+priv fn asked(query: str, key: str) -> Option<str> {
+    for (k, v) in forms.pairs(std.bytes.of_str(query)) {
+        if k == key { return .Some(v.clone()) }
+    }
+    .None
+}
+
+/// A channel's records after the one asked for, all in one page.
+priv fn page_of(st: MockServerState, at: Spot, query: str) -> (u16, str, str) {
+    let after: i64 = if asked(query, "after") is .Some(v) { nums.read_i64(v) ?? 0 } else { 0 }
+    let recs = (st.channels.get(at) ?? []).filter({ r => (js.at(r, "seq").as_i64() ?? 0) > after })
+    let next = if recs.is_empty() { after } else { last_seq(recs) }
+    answered(js.obj([("records", js.list(recs)), ("more", js.yes(false)), ("next", js.of(next))]))
+}
+
+/// A record posted: taken once, and the agent's turn run at once if a test planned one.
+priv fn posted_to(mut st: MockServerState, key: Spot, req_json: std.json.Value) -> (u16, str, str) {
+    let msg_id: str = (js.at(req_json, "id").as_str() ?? "").clone()
+    st.post_counts.edit(key.clone(), 0, { mut n => n += 1 })
+    st.posted_msg_ids.edit(key.clone(), [], { mut v => v.push(msg_id.clone()) })
+
+    let held = st.held_ids.get(key) ?? sorted.Map.new()
+    if held.get(msg_id) is .Some(existing_seq) {
+        st.replayed_counts.edit(key.clone(), 0, { mut n => n += 1 })
+        return answered(js.obj([("record", js.obj([("seq", js.of(existing_seq))])), ("replayed", js.yes(true))]))
+    }
+    let owner_id = st.owner_id.clone()
+    let next_seq = last_seq(st.channels.get(key) ?? []) + 1
+    let _ = record(mut st, key, 1_700_000_000_000i64 + next_seq, owner_id, js.at(req_json, "body").clone())
+    let _ = held.insert(msg_id, next_seq)
+    let _ = st.held_ids.insert(key.clone(), held)
+
+    // Simulate the agent immediately executing and finishing this accepted turn!
+    if (try st.turn_effects.remove(0)) is .Ok(effect) {
+        let turn = fragment.bench_memory.client.turn_of(st.agent_fragment, key.frag, key.of, next_seq)
+        if effect.brain_to_update is .Some(e) {
+            let _ = st.brain_files.insert(spot(e.brain, e.path), e.text.clone())
+            let _ = st.brain_pins.insert(e.brain.clone(), e.sha.clone())
+            st.brain_index_writes.edit(e.brain.clone(), 0, { mut n => n += 1 })
+        }
+        let agent_id = st.agent_identity.clone()
+        let work = spot(effect.target_chat, "work")
+        let _ = record(mut st, work, 1_700_000_001_000i64, agent_id, js.obj([("kind", js.text("turn.start")), ("turn", js.text(turn))]))
+        let _ = record(mut st, work, 1_700_000_002_000i64, agent_id, js.obj([("kind", js.text("turn.end")), ("turn", js.text(turn)), ("outcome", js.text("idle"))]))
+        let _ = record(mut st, spot(effect.target_chat, "chat"), 1_700_000_002_000i64, agent_id, js.obj([("turn", js.text(turn)), ("text", js.text(effect.reply_text))]))
+    }
+
+    answered(js.obj([("record", js.obj([("seq", js.of(next_seq))])), ("replayed", js.yes(false))]))
+}

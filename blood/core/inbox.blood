@@ -1,0 +1,237 @@
+/// An inbox's own check and answer (docs/api.md, Apps, `inbox`), less the
+/// network: a webhook signed with an HMAC (`inbox.hmac`), and what a
+/// fragment's `answer` query says back. The shape is a webhook's, never a
+/// vendor's: a hex HMAC-SHA256, under one of the fragment's secrets, of a
+/// string made from the raw body and some of the delivery's headers.
+namespace fragment.core.inbox
+
+/// `signed`, at most this many bytes.
+pub const SIGNED_MAX_BYTES: u64 = 256
+/// `prefix`, at most this many bytes.
+pub const PREFIX_MAX_BYTES: u64 = 32
+/// `within_s`, at most: an hour.
+pub const WITHIN_MAX_S: u64 = 3600
+
+/// `inbox.hmac`: a delivery is taken only when `header` holds `prefix`
+/// and then the hex HMAC-SHA256, under the fragment's secret `secret`, of
+/// `signed` with `{body}` the raw body and `{<fresh>}` that header's value
+/// (Slack's `v0:{x-slack-request-timestamp}:{body}`), compared in constant
+/// time; with `fresh`, only while that header's Unix seconds are at most
+/// `within_s` from now. `signed` is `<text>{body}`, or with `fresh`
+/// `<text>{<fresh>}<text>{body}`, the text after the time starting with
+/// no digit, and a time is digits alone: what is signed has one reading,
+/// so no bytes can move between its pieces to make an old time new.
+/// Every signer it serves fits (Slack's, GitHub's and Linear's).
+@derive(Eq)
+pub struct HmacDecl {
+    pub secret: str,
+    pub header: str,
+    pub prefix: str,
+    pub signed: str,
+    /// The header holding the delivery's time, and how far from now it may be.
+    pub fresh: Option<(str, u64)>,
+}
+
+/// A piece of `signed`.
+@derive(Eq)
+priv enum Part {
+    Text(str),
+    Header(str),
+    Body,
+}
+
+/// `signed`'s pieces: text, `{body}`, and `{<header>}`s an inbox may
+/// read. A `{` or `}` is only ever a placeholder's.
+priv fn parts(signed: str) -> Vec<Part> fails { base.Oops } {
+    let out: Vec<Part> = []
+    let rest = signed.clone()
+    // bounded: each turn takes at least one byte of `signed`
+    while base.find_where(rest, { c => c == '{' || c == '}' }) is .Some(open) {
+        if rest.byte(open) == '}' {
+            fail base.oops("inbox.hmac.signed has a } that closes nothing (${base.quoted(signed)})")
+        }
+        let close = ((try rest.find_from("}", open)).ok() ?? fail base.oops("inbox.hmac.signed has a { that is never closed (${base.quoted(signed)})"))
+        if open > 0 {
+            out.push(Part.Text(rest[..open].clone()))
+        }
+        let name = rest[open + 1..close].clone()
+        if name == "body" {
+            out.push(Part.Body)
+        } else if fragment.core.manifest.inbox_header_ok(name) {
+            out.push(Part.Header(name))
+        } else {
+            fail base.oops("inbox.hmac.signed names {body} and lower-case headers, not the platform's or a browser's (${base.quoted(name)})")
+        }
+        rest = rest[close + 1..].clone()
+    }
+    if !rest.is_empty() {
+        out.push(Part.Text(rest))
+    }
+    out
+}
+
+/// The text at `k` of `inbox.hmac`, if it has one.
+priv fn text(o: sorted.Map<str, std.json.Value>, k: str) -> Option<str> fails { base.Oops } {
+    let .Some(v) = o.get_view(k) else { return .None }
+    .Some(v.as_str() ?? fail base.oops("inbox.hmac.$k must be a string"))
+}
+
+/// `inbox.hmac`, as its code declares it: every key known, each of its shape.
+pub fn HmacDecl.read(v: std.json.Value) -> HmacDecl fails { base.Oops } {
+    let o = (js.object(v) ?? fail base.oops("inbox.hmac must be an object: {secret, header, prefix?, signed, fresh?, within_s?}"))
+    if seq.find(o.keys(), { k => !(k is "secret" | "header" | "prefix" | "signed" | "fresh" | "within_s") }) is .Some(k) {
+        fail base.oops("inbox.hmac.$k means nothing: inbox.hmac is {secret, header, prefix?, signed, fresh?, within_s?}")
+    }
+    let secret = (text(o, "secret")? ?? "")
+    if !fragment.proto.valid_secret_name(secret) {
+        fail base.oops("inbox.hmac.secret names one of its secrets (^[A-Z][A-Z0-9_]*$), not ${base.quoted(secret)}")
+    }
+    let header = (text(o, "header")? ?? "")
+    if !fragment.core.manifest.inbox_header_ok(header) {
+        fail base.oops("inbox.hmac.header is a lower-case header name, not the platform's or a browser's (${base.quoted(header)})")
+    }
+    let prefix = (text(o, "prefix")? ?? "")
+    if prefix.len() > PREFIX_MAX_BYTES || !base.bytes(prefix).all({ b => base.is_graphic(b) }) {
+        fail base.oops("inbox.hmac.prefix is at most $PREFIX_MAX_BYTES printable characters, no spaces (${base.quoted(prefix)})")
+    }
+    let signed = (text(o, "signed")? ?? fail base.oops("inbox.hmac needs signed: what is signed, naming {body}"))
+    if signed.len() > SIGNED_MAX_BYTES {
+        fail base.oops("inbox.hmac.signed is at most $SIGNED_MAX_BYTES bytes")
+    }
+    let pieces = parts(signed)?
+    let fresh: Option<(str, u64)> = match (text(o, "fresh")?, o.get("within_s")) {
+        (.None, .None) => .None,
+        (.Some(h), .Some(w)) => {
+            if !fragment.core.manifest.inbox_header_ok(h) {
+                fail base.oops("inbox.hmac.fresh is a lower-case header name, not the platform's or a browser's (${base.quoted(h)})")
+            }
+            let w = (w.as_u64().filter({ w => w >= 1 && w <= WITHIN_MAX_S }) ?? fail base.oops("inbox.hmac.within_s is whole seconds, 1 to $WITHIN_MAX_S"))
+            .Some((h.clone(), w))
+        }
+        _ => fail base.oops("inbox.hmac.fresh and within_s come together: the header holding its time, and how far from now it may be"),
+    }
+    // one reading (HmacDecl): no header but the signed time, then text
+    // that starts with no digit, then {body}, last
+    let after_text = if (!pieces.is_empty() && pieces[0] is .Text(_)) { pieces[1..] } else { pieces[0..] }
+    let one_reading = match fresh {
+        .None => after_text.len() == 1 && after_text[0] is .Body,
+        .Some(pair) => after_text.len() == 3
+            && (after_text[0] is .Header(h) && h == pair.0)
+            && (after_text[1] is .Text(t) && !(!t.is_empty() && std.text.is_ascii_digit(t.byte(0))))
+            && after_text[2] is .Body,
+    }
+    if !one_reading {
+        let time = match fresh {
+            .Some(pair) => pair.0.clone(),
+            .None => "<fresh>",
+        }
+        fail base.oops("inbox.hmac.signed is <text>{body}, or with fresh <text>{$time}<text>{body}, its text after the time starting with no digit, so what is signed has one reading (not ${base.quoted(signed)})")
+    }
+    HmacDecl { secret: secret.clone(), header: header.clone(), prefix: prefix.clone(), signed: signed.clone(), fresh }
+}
+
+/// As its code declared it (`read` reads it back the same).
+pub fn HmacDecl.to_json(me: HmacDecl) -> std.json.Value {
+    let v = js.obj([
+        ("secret", shape.of(me.secret)),
+        ("header", shape.of(me.header)),
+        ("prefix", shape.of(me.prefix)),
+        ("signed", shape.of(me.signed)),
+    ])
+    if me.fresh is .Some((h, w)) {
+        js.put(mut v, "fresh", js.text(h))
+        js.put(mut v, "within_s", shape.of(w))
+    }
+    v
+}
+
+priv fn HmacDecl.mac(me: HmacDecl, key: [u8], header: (str) -> Option<str>, body: [u8]) -> fragment.crypto.Hmac fails { Refused } {
+    let mac = fragment.crypto.Hmac.new(key)
+    for part in base.sure((try parts(me.signed)), "a declared inbox.hmac.signed parses") {
+        match part {
+            .Text(t) => mac.update(base.bytes(t)),
+            .Header(h) => mac.update(base.bytes((header(h) ?? fail Refused.Missing(h.clone())))),
+            .Body => mac.update(body),
+        }
+    }
+    mac
+}
+
+/// Whether a delivery is signed with `key`, now. `header` reads one of
+/// its headers by name.
+pub fn HmacDecl.check(me: HmacDecl, key: [u8], header: (str) -> Option<str>, body: [u8], now_s: i64) fails { Refused } {
+    let given = (header(me.header) ?? fail Refused.Missing(me.header.clone()))
+    let sig = ((try given.strip_prefix(me.prefix)).ok() ?? fail Refused.Malformed)
+    let sig = std.enc.hex_decode_vec(sig) catch { _ => fail Refused.Malformed }
+    if me.fresh is .Some((h, within)) {
+        let at = (header(h) ?? fail Refused.Missing(h.clone()))
+        if !base.bytes(at).all({ b => std.text.is_ascii_digit(b) }) {
+            fail Refused.Malformed
+        }
+        let at = std.num.parse_i64(at) catch { _ => fail Refused.Malformed }
+        if (if now_s > at { now_s - at } else { at - now_s }).to_u64() > within {
+            fail Refused.Stale
+        }
+    }
+    if !me.mac(key, header, body)?.verify_slice(sig) {
+        fail Refused.Mismatch
+    }
+}
+
+/// The header value that signs `body` with `key` (the fakes', and tests').
+pub fn HmacDecl.sign(me: HmacDecl, key: [u8], header: (str) -> Option<str>, body: [u8]) -> Option<str> {
+    let mac = (try me.mac(key, header, body)).ok()?
+    .Some("${me.prefix}${std.enc.hex_str(mac.finalize())}")
+}
+
+/// Why a delivery's HMAC admits nothing.
+@derive(Eq)
+pub enum Refused {
+    /// A header it names is not there.
+    Missing(str),
+    /// The signature lacks its prefix or is not hex, or the time is not digits alone.
+    Malformed,
+    /// Its time is farther from now than `within_s`.
+    Stale,
+    /// No HMAC of what it signs under the secret.
+    Mismatch,
+}
+
+pub fn Refused.message(me: Refused) -> str {
+    match me {
+        .Missing(h) => "no $h header",
+        .Malformed => "a signature is its prefix then hex, and a time its Unix seconds in digits alone",
+        .Stale => "its time is too far from now",
+        .Mismatch => "its signature does not match",
+    }
+}
+
+/// What an inbox's `answer` query said back, as its delivery's answer.
+@derive(Eq)
+pub enum Answer {
+    /// `null`: the platform's own, `{ok, seq, runs}`.
+    Platform,
+    /// `{body: "<text>"}`: that text, as `text/plain`.
+    Text(str),
+    /// `{body: <any other JSON>}`: that JSON.
+    Json(str),
+}
+
+/// An `answer` query's result: `null`, or `{body}`. Its content type
+/// follows its body, so no fragment answers HTML, or anything else a
+/// browser runs, from the platform's origin.
+pub fn answer(result: std.json.Value) -> Answer fails { base.Oops } {
+    let no = base.oops("an inbox's answer is null or {body}")
+    match result {
+        .Null => Answer.Platform,
+        .Object { keys, .. } => {
+            if keys.len() != 1 { fail no }
+            match (result.get("body") ?? fail no) {
+                .Str { value: s } => Answer.Text(s.clone()),
+                v => Answer.Json(shape.text(v)),
+            }
+        }
+        _ => fail no,
+    }
+}
+

@@ -1,0 +1,319 @@
+/// The Registry's object (registry/object.rs): its part of trials.rs, moved
+/// as it was, so the object can build into a Wasm module of its own
+/// (FIN-983, decision 72).
+namespace fragment.cell.registry.object.trials
+
+@derive(std.Json, shape.Serde)
+priv struct CodeRow {
+    priv id: str,
+    priv code: str,
+    priv name: str,
+    priv kind: str,
+    priv days: i64,
+    priv capacity: i64,
+    priv expires_at: Option<i64>,
+    priv active: i64,
+    priv revision: i64,
+    priv created_at: i64,
+    priv created_by: str,
+}
+
+priv const CODE_COLUMNS: str = "id, code, name, kind, days, capacity, expires_at, active, revision, created_at, created_by"
+
+priv fn CodeRow.kind(me: CodeRow) -> fragment.proto.org.SeatKind fails { fragment.cell.error.CellError } {
+    (fragment.proto.org.SeatKind.parse(me.kind) ?? fail fragment.cell.error.CellError.host("trial_codes.kind of ${me.id} is ${base.quoted(me.kind)}"))
+}
+
+@derive(std.Json, shape.Serde)
+priv struct UseRow {
+    priv subscription: Option<str>,
+}
+
+/// `trial_uses.attempts`, read: the attempt ids holding a place.
+priv fn attempts_of(text: str) -> Vec<str> fails { fragment.cell.error.CellError } {
+    fragment.cell.json_text(text) catch { e => fail fragment.cell.error.CellError.host("trial_uses.attempts: $e") }
+}
+
+/// `trial_uses.attempts`, as stored.
+priv fn attempts_text(ids: [str]) -> str {
+    shape.text(ids.to_vec())
+}
+
+priv fn not_a_code() -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no such trial code").because(fragment.proto.Reason.TrialUnknown)
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.code_row(me: fragment.cell.registry.object.RegistryCell, id: str) -> CodeRow needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (me.row<CodeRow>("SELECT $CODE_COLUMNS FROM trial_codes WHERE id = ?", [id.bound()])? ?? fail fragment.cell.registry.object.orgs.not_found("no trial code $id"))
+}
+
+/// How many places a code's subscriptions and open Checkouts hold (a
+/// person's own open Checkout aside: they may open another).
+priv fn fragment.cell.registry.object.RegistryCell.places_taken(me: fragment.cell.registry.object.RegistryCell, code: str, besides: Option<str>) -> (u64, u64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let r = ((me
+        .row<PlacesTakenRow>(
+            "SELECT (SELECT COUNT(*) FROM trial_uses WHERE code = ?1 AND subscription IS NOT NULL) AS subscribed,
+                    (SELECT COUNT(*) FROM trial_uses WHERE code = ?1 AND subscription IS NULL AND expires_at > ?2 AND person != ?3) AS open",
+            [code.bound(), .Integer(fragment.cell.js.now_ms()), (besides ?? "").bound()],
+        )?) ?? fail fragment.cell.error.CellError.host("COUNT answered no row"))
+    (r.subscribed, r.open)
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.trial_view(me: fragment.cell.registry.object.RegistryCell, r: CodeRow, with_uses: bool) -> fragment.proto.org.TrialCode needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (subscribed, open) = me.places_taken(r.id, .None)?
+    let uses = if with_uses {
+        // bounded: a code has at most TRIAL_CAPACITY_MAX subscribed uses, and its open ones expire in 31 minutes
+        me.rows<TrialViewRow>(
+            "SELECT u.person, u.at, o.status, (SELECT email FROM subjects WHERE identity = u.person ORDER BY signed_in_at DESC LIMIT 1) AS email
+             FROM trial_uses u LEFT JOIN orgs o ON o.subscription = u.subscription
+             WHERE u.code = ? AND (u.subscription IS NOT NULL OR u.expires_at > ?) ORDER BY u.at",
+            [r.id.bound(), .Integer(fragment.cell.js.now_ms())],
+        )?
+        .map({ u => fragment.proto.org.TrialUse { person: u.person.clone(), email: u.email.clone(), at: u.at, status: u.status.clone() } })
+    } else {
+        []
+    }
+    fragment.proto.org.TrialCode {
+        id: r.id.clone(),
+        code: fragment.core.org.shown_trial_code(r.code),
+        name: r.name.clone(),
+        kind: r.kind()?,
+        days: ints.u32(r.days) catch { _ => fail fragment.cell.error.CellError.host("trial_codes.days") },
+        capacity: ints.u64(r.capacity) catch { _ => fail fragment.cell.error.CellError.host("trial_codes.capacity") },
+        expires_at: r.expires_at,
+        active: r.active != 0,
+        revision: ints.u64(r.revision) catch { _ => fail fragment.cell.error.CellError.host("trial_codes.revision") },
+        created_at: r.created_at,
+        created_by: r.created_by.clone(),
+        subscribed,
+        open,
+        uses,
+    }
+}
+
+/// A code's typed form, free of any other code's.
+priv fn fragment.cell.registry.object.RegistryCell.free_code(me: fragment.cell.registry.object.RegistryCell, raw: str, besides: Option<str>) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let code = (fragment.core.org.trial_code(raw) ?? fail fragment.cell.error.CellError.invalid("a trial code is 8-64 of A-Z (no I or O) and 2-9, dashes and spaces aside"))
+    let holder = me.row<fragment.cell.registry.object.IdRow>("SELECT id FROM trial_codes WHERE code = ?", [code.bound()])?
+    if (holder is .Some(h) && Option.Some(h.id.clone()) != besides) {
+        fail fragment.cell.registry.object.conflict("another trial code is that already")
+    }
+    code
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.trial_new(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.trials.TrialNew) -> fragment.proto.org.TrialCode needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let n = b.code
+    fragment.core.stripe.for_sale(n.kind) catch { e => fail e.cell() }
+    let name = base.trim(n.name)
+    if name.is_empty() || name.len() > fragment.core.org.TRIAL_NAME_MAX_BYTES || base.any_char(name, { c => base.is_control(c) }) {
+        fail fragment.cell.error.CellError.invalid("a trial code's name is 1-${fragment.core.org.TRIAL_NAME_MAX_BYTES} bytes on one line")
+    }
+    if !((n.days) >= 1 && (n.days) <= fragment.core.org.TRIAL_DAYS_MAX) {
+        fail fragment.cell.error.CellError.invalid("a trial is 1-${fragment.core.org.TRIAL_DAYS_MAX} days")
+    }
+    if !((n.capacity) >= 1 && (n.capacity) <= fragment.core.org.TRIAL_CAPACITY_MAX) {
+        fail fragment.cell.error.CellError.invalid("a code has 1-${fragment.core.org.TRIAL_CAPACITY_MAX} places")
+    }
+    let now = fragment.cell.js.now_ms()
+    if (n.expires_at is .Some(at) && at <= now) {
+        fail fragment.cell.error.CellError.invalid("a code's expiry is in the future")
+    }
+    if me.count("SELECT COUNT(*) AS n FROM trial_codes", [])? >= fragment.core.org.TRIAL_CODES_MAX {
+        fail fragment.cell.error.CellError.invalid("a fleet keeps at most ${fragment.core.org.TRIAL_CODES_MAX} trial codes")
+    }
+    let code = match n.code {
+        .Some(raw) => me.free_code(raw, .None)?,
+        .None => base.must(fragment.core.org.trial_code(fragment.core.org.new_trial_code(fragment.cell.js.random_10())), "a made code reads back"),
+    }
+    if me.count("SELECT COUNT(*) AS n FROM trial_codes WHERE code = ?", [code.bound()])? > 0 {
+        fail fragment.cell.registry.object.conflict("that code was just made: make another")
+    }
+    let id = "trial-${std.enc.hex_str(fragment.cell.js.random_bytes(8))}"
+    me.exec(
+        "INSERT INTO trial_codes ($CODE_COLUMNS) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?)",
+        [
+            id.bound(),
+            code.bound(),
+            name.bound(),
+            n.kind.as_str().bound(),
+            .Integer(n.days.to_i64()),
+            .Integer(n.capacity.to_i64()),
+            n.expires_at.bound(),
+            .Integer(now),
+            b.by.bound(),
+        ],
+    )?
+    me.log_admin(b.by, "trial-new", id, "$name: ${n.days} days of a ${n.kind.as_str()} seat, ${n.capacity} places")?
+    me.trial_view(me.code_row(id)?, true)?
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.trial_list(me: fragment.cell.registry.object.RegistryCell) -> fragment.cell.registry.trials.TrialCodes needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // bounded: a fleet keeps at most TRIAL_CODES_MAX codes
+    let rows = me.rows<CodeRow>("SELECT $CODE_COLUMNS FROM trial_codes ORDER BY created_at DESC, id", [])?
+    fragment.cell.registry.trials.TrialCodes { codes: rows.map({ r => me.trial_view(r, false)? }) }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.trial_change(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.trials.TrialChange) -> fragment.proto.org.TrialCode needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let r = me.code_row(b.id)?
+    let c = b.change
+    if c.revision != r.revision.to_u64() {
+        fail fragment.cell.registry.object.conflict("the code changed since revision ${c.revision} (it is at ${r.revision}): read it again")
+    }
+    if c.capacity is .Some(cap) {
+        let (subscribed, open) = me.places_taken(r.id, .None)?
+        let floor = fragment.core.org.trial_capacity_floor(subscribed, open)
+        if !(cap >= floor && cap <= fragment.core.org.TRIAL_CAPACITY_MAX) {
+            fail fragment.cell.error.CellError.invalid("this code may have $floor to ${fragment.core.org.TRIAL_CAPACITY_MAX} places: $subscribed bought and $open held by an open Checkout are taken")
+        }
+    }
+    if (c.expires_at is .Some(at) && at <= fragment.cell.js.now_ms()) {
+        fail fragment.cell.error.CellError.invalid("a code's expiry is in the future")
+    }
+    let code = c.code.clone().map({ move raw => me.free_code(raw, .Some(r.id.clone()))? })
+    me.exec(
+        "UPDATE trial_codes SET capacity = COALESCE(?, capacity), active = COALESCE(?, active), code = COALESCE(?, code),
+         expires_at = COALESCE(?, expires_at), revision = revision + 1 WHERE id = ?",
+        [
+            c.capacity.map({ move n => n.to_i64() }).bound(),
+            c.active.map({ move n => if n { 1i64 } else { 0 } }).bound(),
+            code.bound(),
+            c.expires_at.bound(),
+            r.id.bound(),
+        ],
+    )?
+    me.log_admin(b.by, "trial-change", r.id, shape.text(c))?
+    me.trial_view(me.code_row(r.id)?, true)?
+}
+
+/// What a code offers `person`, or why not: it is unknown, off, past
+/// its expiry, of a seat no longer sold, or full; they trialed already,
+/// or their org has paid. Changes nothing (`hold_trial_place` does, once
+/// all is checked).
+pub fn fragment.cell.registry.object.RegistryCell.trial_offer(me: fragment.cell.registry.object.RegistryCell, person: str, raw: str, org: Option<str>) -> fragment.cell.registry.trials.TrialOffer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let code = (fragment.core.org.trial_code(raw) ?? fail not_a_code())
+    let r = (me.row<CodeRow>("SELECT $CODE_COLUMNS FROM trial_codes WHERE code = ?", [code.bound()])? ?? fail not_a_code())
+    if r.active == 0 || (r.expires_at is .Some(at) && at <= fragment.cell.js.now_ms()) {
+        fail fragment.cell.error.CellError.invalid("this trial code has ended").because(fragment.proto.Reason.TrialEnded)
+    }
+    // a code made before the $100 seat stopped being sold (2026-10-15)
+    let kind = r.kind()?
+    let _ = fragment.core.stripe.for_sale(kind) catch { e => fail (fragment.cell.error.CellError.invalid("this trial code has ended: it is of a ${e.v0.as_str()} seat, which is no longer sold")).because(fragment.proto.Reason.TrialEnded) }
+    let mine = me.row<UseRow>("SELECT subscription FROM trial_uses WHERE person = ?", [person.bound()])?
+    if (mine is .Some(u) && u.subscription.is_some()) {
+        fail (fragment.cell.registry.object.conflict("a trial is once a person: you had yours")).because(fragment.proto.Reason.TrialUsed)
+    }
+    if org is .Some(o) {
+        // a subscription it has, or one a Checkout of its bought (an org
+        // forgets one its payer left: seats.rs `forget_payer`)
+        let bought = me.count("SELECT COUNT(*) AS n FROM checkouts WHERE org = ?", [o.bound()])? > 0
+        if bought || me.row<Paid>("SELECT subscription FROM orgs WHERE id = ?", [o.bound()])?.and_then({ move p => p.subscription }).is_some() {
+            fail (fragment.cell.registry.object.conflict("a trial is for an org that never paid")).because(fragment.proto.Reason.TrialNotHere)
+        }
+    }
+    let (subscribed, open) = me.places_taken(r.id, .Some(person.clone()))?
+    if !fragment.core.org.trial_has_place(r.capacity.to_u64(), subscribed, open) {
+        fail fragment.cell.registry.object.conflict("this trial code's places are taken").because(fragment.proto.Reason.TrialTaken)
+    }
+    fragment.cell.registry.trials.TrialOffer { id: r.id.clone(), kind: r.kind()?, days: ints.u32(r.days) catch { _ => fail fragment.cell.error.CellError.host("trial_codes.days") } }
+}
+
+/// Holds a code's place for `person`'s Checkout until it expires: this
+/// Checkout's own attempt id, among those of their open hold of the
+/// code (fragment_core::org::hold_taken), which `TrialRelease` takes
+/// out if it never is.
+pub fn fragment.cell.registry.object.RegistryCell.hold_trial_place(me: fragment.cell.registry.object.RegistryCell, code: str, person: str, until_ms: i64) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let open = me.row<Open>(
+        "SELECT code, attempts FROM trial_uses WHERE person = ? AND subscription IS NULL AND expires_at > ?",
+        [person.bound(), .Integer(now)],
+    )?
+    let held = match open {
+        .Some(o) if o.code == code => Option.Some(match o.attempts {
+            .Some(a) => attempts_of(a)?,
+            // held before attempts were named: kept to its expiry
+            .None => ["${fragment.core.org.HOLD_KEPT}"].to_vec(),
+        }),
+        // none open, or another code's (this Checkout moves the hold)
+        _ => Option<Vec<str>>.None,
+    }
+    let attempt = std.enc.hex_str(fragment.cell.js.random_bytes(8))
+    let ids = fragment.core.org.hold_taken(held, attempt)
+    me.exec(
+        "INSERT INTO trial_uses (person, code, at, expires_at, subscription, attempts) VALUES (?, ?, ?, ?, NULL, ?)
+         ON CONFLICT (person) DO UPDATE SET code = excluded.code, at = excluded.at, expires_at = excluded.expires_at, attempts = excluded.attempts
+         WHERE trial_uses.subscription IS NULL",
+        [person.bound(), code.bound(), .Integer(now), .Integer(until_ms), attempts_text(ids).bound()],
+    )?
+    attempt
+}
+
+/// A Checkout that never was takes its part out of the held place, which
+/// goes once no Checkout holds it (`TrialRelease`).
+priv fn fragment.cell.registry.object.RegistryCell.trial_release(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.trials.TrialRelease) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(h) = me.row<Held>("SELECT attempts FROM trial_uses WHERE person = ? AND subscription IS NULL", [b.person.bound()])? else {
+        return
+    }
+    let ids: Vec<str> = h.attempts.map({ move a => attempts_of(a)? }) ?? []
+    match fragment.core.org.hold_released(ids, b.attempt) {
+        .None => {},
+        .Some(left) if left.is_empty() => me.exec("DELETE FROM trial_uses WHERE person = ? AND subscription IS NULL", [b.person.bound()])?,
+        .Some(left) => me.exec("UPDATE trial_uses SET attempts = ? WHERE person = ? AND subscription IS NULL", [attempts_text(left).bound(), b.person.bound()])?,
+    }
+}
+
+/// A trial's Checkout completed: its use holds its place for good,
+/// however its hold went meanwhile (expired, moved to another code, or
+/// given back after an answer of Stripe's that was lost while the
+/// session was made): the person's row is this trial's, bought.
+pub fn fragment.cell.registry.object.RegistryCell.trial_bought(me: fragment.cell.registry.object.RegistryCell, code: str, person: str, subscription: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    me.exec(
+        "INSERT INTO trial_uses (person, code, at, expires_at, subscription) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (person) DO UPDATE SET code = excluded.code, subscription = excluded.subscription",
+        [person.bound(), code.bound(), now.clone(), now, subscription.bound()],
+    )?
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.trials_route(me: fragment.cell.registry.object.RegistryCell, path: str, bytes: [u8]) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    .Some(match path {
+        at if at == fragment.cell.registry.trials.TrialNew.PATH => fragment.cell.registry.object.reply(me.trial_new(fragment.cell.registry.object.body<fragment.cell.registry.trials.TrialNew>(bytes)?)?)?,
+        at if at == fragment.cell.registry.trials.TrialList.PATH => fragment.cell.registry.object.reply(me.trial_list()?)?,
+        at if at == fragment.cell.registry.trials.TrialGet.PATH => fragment.cell.registry.object.reply(me.trial_view(me.code_row(fragment.cell.registry.object.body<fragment.cell.registry.trials.TrialGet>(bytes)?.id)?, true)?)?,
+        at if at == fragment.cell.registry.trials.TrialChange.PATH => fragment.cell.registry.object.reply(me.trial_change(fragment.cell.registry.object.body<fragment.cell.registry.trials.TrialChange>(bytes)?)?)?,
+        at if at == fragment.cell.registry.trials.TrialRelease.PATH => {
+            me.trial_release(fragment.cell.registry.object.body<fragment.cell.registry.trials.TrialRelease>(bytes)?)?
+            fragment.cell.registry.object.reply(fragment.cell.error.Nothing {})?
+        },
+        _ => return .None,
+    })
+}
+
+@derive(std.Json, shape.Serde)
+priv struct PlacesTakenRow {
+    priv subscribed: u64,
+    priv open: u64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct TrialViewRow {
+    priv person: str,
+    priv at: i64,
+    priv status: Option<str>,
+    priv email: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Paid {
+    priv subscription: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Open {
+    priv code: str,
+    priv attempts: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Held {
+    priv attempts: Option<str>,
+}

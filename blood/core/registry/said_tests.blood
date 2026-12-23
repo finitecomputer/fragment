@@ -1,0 +1,60 @@
+namespace fragment.core.registry.said
+
+/// Goal: an invite says what it shares, who shared it and as what, with
+/// its two answers' routes, so a client draws it with no code of its own.
+test "an invite in words with its answers" {
+    let n = invite("garden--k3x9", true, "Garden plans", .Some("ada@example.com"))
+    assert (n.id, n.kind, n.level, n.title) == ("invite:garden--k3x9", "invite", fragment.proto.notice.NoticeLevel.Info, "Garden plans")
+    assert n.text == .Some("ada@example.com invited you to edit it.")
+    let routes: Vec<(str, str, std.json.Value)> = (n.actions.map({ a => (a.label.clone(), (a.post.clone() ?? ""), (a.body.clone() ?? std.json.Value.Null)) }))
+    assert routes == [("Accept", "/api/invites/garden--k3x9/accept", js.obj([])), ("Decline", "/api/invites/garden--k3x9/decline", js.obj([]))]
+    assert invite("notes--a2b4", false, "notes--a2b4", .None).text == .Some("Someone invited you to view it.")
+}
+
+/// Goal: a request for access is told its owner by the requester's
+/// email, about the fragment's title, with sharing it at either role
+/// (the owner's own invite, by that email) and dismissing it as its
+/// answers, so a client draws it with no code of its own.
+test "a request for access in words with its answers" {
+    let n = access_asked("garden--k3x9", "npub1bea", "bea@example.com", "Garden plans")
+    assert (n.id, n.kind, n.level, n.title) == ("asked:garden--k3x9:npub1bea", "access_asked", fragment.proto.notice.NoticeLevel.Info, "Garden plans")
+    assert n.text == .Some("bea@example.com asked for access to it.")
+    let routes: Vec<(str, str, std.json.Value)> = (n.actions.map({ a => (a.label.clone(), (a.post.clone() ?? ""), (a.body.clone() ?? std.json.Value.Null)) }))
+    assert routes == [
+            ("Share as viewer", "/api/f/garden--k3x9/invites", js.obj([("email", js.text("bea@example.com")), ("role", js.text("viewer"))])),
+            ("Share as editor", "/api/f/garden--k3x9/invites", js.obj([("email", js.text("bea@example.com")), ("role", js.text("editor"))])),
+            ("Dismiss", "/api/access-requests/garden--k3x9/dismiss", js.obj([("requester", js.text("npub1bea"))])),
+        ]
+    // sharing grants access, so a client in another site's page takes
+    // it in the platform's own tab alone (NoticeAction::grants); Dismiss
+    // grants nothing
+    assert n.actions.map({ a => a.grants }) == [true, true, false]
+}
+
+/// Goal: a lapsed seat is told in Settings' words, Pay again for its
+/// admin where seats are sold, anyone else asking their admin.
+test "a lapsed seat in words" {
+    let mine = seat_lapsed(true, true)
+    assert (mine.id, mine.level, mine.title) == ("seat", fragment.proto.notice.NoticeLevel.Warn, "Your seat lapsed")
+    assert mine.text == .Some("Your agents are stopped. Nothing of yours is gone.")
+    assert mine.actions.map({ a => (a.label.clone(), a.post.clone()) }) == [("Pay again", .Some("/api/billing/checkout"))]
+    let theirs = seat_lapsed(false, false)
+    assert theirs.text == .Some("Your agents are stopped. Nothing of yours is gone. Ask your org's admin to pay for it again.")
+    assert theirs.actions.is_empty()
+}
+
+/// Goal: a trial is told in its last three days alone, its end's date
+/// in words, Payment and invoices for whoever pays for it.
+test "a trial ending is told in its last three days" {
+    // 2026-11-16T12:00:00Z
+    let end = 1_794_830_400_000i64
+    let day = 24i64 * 60 * 60 * 1000
+    assert seat_ends(Ending.Trial, end, end - 3 * day - 1, true).is_none() // not before its last three days
+    let told = base.must(seat_ends(Ending.Trial, end, end - 3 * day, true), "it is there")
+    assert (told.id, told.kind, told.level) == ("seat-ends", "seat_ends", fragment.proto.notice.NoticeLevel.Info)
+    assert told.title == "Your trial ends on November 16"
+    assert told.text == .Some("Your seat continues with a card on file; without one it lapses then. Nothing of yours is deleted.")
+    assert told.actions.map({ a => (a.label.clone(), a.post.clone()) }) == [("Payment and invoices", .Some("/api/billing/portal"))]
+    assert (seat_ends(Ending.Trial, end, end - day, false) is .Some(n) && n.actions.is_empty()) // no portal for someone who does not pay
+    assert seat_ends(Ending.Trial, end, end, true).is_none() // ended, it is no longer told as ending
+}

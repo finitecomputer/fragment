@@ -1,0 +1,64 @@
+/// The platform's mail (docs/api.md, Mail): one plain-text message to one
+/// person (`fragment_core::mail` checks what it holds), from the
+/// deployment's address (`FRAGMENT_MAIL_FROM`), through Cloudflare Email
+/// Sending's binding (`EMAIL`: wrangler.jsonc `send_email`). In dev and the
+/// e2e it goes instead to the fake at `FRAGMENT_MAIL_URL` (crates/fakes,
+/// mail.rs), which takes the binding's input as it is and sends nothing.
+/// Transactional mail only: what a person asked for or is owed (an invite,
+/// a seat), never a campaign.
+namespace fragment.cell.mail
+
+/// What the fake answers, as the binding resolves (`{messageId}`) or
+/// rejects (`{code, message}`).
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+priv struct Answer {
+    priv message_id: Option<str>,
+    priv code: Option<str>,
+    priv message: Option<str>,
+}
+
+/// Sends `mail`: its message id.
+pub fn send(env: worker.Env, cfg: fragment.cell.config.Mailing, mail: fragment.core.mail.Mail) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if fragment.core.mail.refusal(mail) is .Some(why) {
+        fail fragment.cell.error.CellError.invalid(why)
+    }
+    // an e2e person's address (`<name>@e2e.test`) names no mailbox: on a
+    // preview, whose mail is real, it goes nowhere rather than bounce
+    if cfg.url.is_none() && cfg.test_hooks && fragment.core.levers.valid_e2e_email(mail.to) {
+        return "e2e-unsent-${fragment.cell.js.random_hex(8)}"
+    }
+    let from = (cfg.from ?? fail fragment.cell.error.CellError.host("this deployment sends no mail: set its mail_from (FRAGMENT_MAIL_FROM)"))
+    let message = fragment.core.mail.message(from, mail)
+    let .Some(url) = cfg.url else {
+        return fragment.cell.js.email_send(env.raw(), message) catch { e => fail refused(e.code, e.words) }
+    }
+    // the lower rung: the binding's input, to a fake at the vendor boundary
+    let h = worker.Headers.new()
+    h.set("content-type", "application/json") catch { e => fail e.cell() }
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Post)
+    init.with_headers(h)
+    init.with_body(.Some(worker.JsValue.from_str("${shape.text(message)}")))
+    let asked = worker.Request.new_with_init("$url/send", init) catch { e => fail e.cell() }
+    let resp = worker.Fetch.Request(asked).send() catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "the mail fake did not answer: $e") }
+    let answer: Answer = fragment.cell.read_json(resp) catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "the mail fake's answer: $e") }
+    match (resp.status_code(), answer.message_id) {
+        (200, .Some(id)) => id,
+        _ => fail refused((answer.code ?? ""), (answer.message ?? "no reason given")),
+    }
+}
+
+/// The service's refusal (its `E_…` code), as the platform answers it:
+/// too many sent is the caller's to wait out, a message it will not take
+/// (an address that bounced before, a field it refuses) is the caller's,
+/// and the rest (an unverified sender, an outage) is the service failing.
+priv fn refused(code: str, why: str) -> fragment.cell.error.CellError {
+    let error = match code {
+        "E_RATE_LIMIT_EXCEEDED" => fragment.proto.ErrorCode.RateLimited,
+        "E_RECIPIENT_SUPPRESSED" | "E_VALIDATION_ERROR" | "E_FIELD_MISSING" | "E_TOO_MANY_RECIPIENTS" | "E_CONTENT_TOO_LARGE" => fragment.proto.ErrorCode.InvalidRequest,
+        _ => fragment.proto.ErrorCode.UpstreamFailed,
+    }
+    fragment.cell.error.CellError.new(error, "the mail was not sent (${if code.is_empty() { "no code" } else { code }}): $why")
+}

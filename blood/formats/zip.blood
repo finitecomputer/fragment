@@ -1,0 +1,299 @@
+/// Zip files, as cli/src/home and crates/fakes use the crate `zip` 9.0: an
+/// archive read by ranges, never whole, and one written with its files stored
+/// or deflated. A port of that crate's reading and writing (LICENSE-zip.txt),
+/// without what neither uses: encryption, other compressions, reading a
+/// stream, writing on to an archive, unpacking to a disk.
+///
+/// The crate reads through a `Read + Seek`. Here each call that reads takes
+/// the way to read, a closure `{ at, n => … }` that answers `n` bytes from
+/// `at`, or fewer where the file ends:
+///
+///     let zip = fragment.formats.zip.ZipArchive.new(len, { at, n => try file.read_at(at, n) })?
+///     let member = zip.by_index(0, { at, n => try file.read_at(at, n) })?
+///     while member.read({ at, n => try file.read_at(at, n) }, mut out)? { … }
+///
+/// What it takes and refuses, and its words, are the crate's, but for why
+/// broken compression is refused (see `fragment.formats.flate`). What it
+/// writes is the crate's byte for byte when stored; deflated, the
+/// compression is std's.
+namespace fragment.formats.zip
+
+/// `ZipError`, or the `io::Error` of a file being read, as its words.
+@derive(Eq, Show)
+pub struct Error { pub says: str }
+
+priv fn invalid(why: str) -> Error { Error { says: "invalid Zip archive: $why" } }
+priv fn unsupported(why: str) -> Error { Error { says: "unsupported Zip archive: $why" } }
+
+/// Where in the bytes the archive starts.
+@derive(Eq, Show, Copy)
+pub enum ArchiveOffset {
+    /// Found by looking for the central directory: everything from where it
+    /// says it is up to its end is read.
+    Detect,
+    /// At this offset, and nowhere else.
+    Known(u64),
+}
+
+@derive(Eq, Show, Copy)
+pub enum CompressionMethod { Stored, Deflated, Unsupported(u16) }
+
+priv fn method_of(id: u16) -> CompressionMethod {
+    match id {
+        0 => .Stored,
+        8 => .Deflated,
+        _ => .Unsupported(id),
+    }
+}
+
+/// A file's time: no zone, to two seconds, 1980 to 2107.
+@derive(Eq, Show, Copy)
+pub struct DateTime { priv datepart: u16, priv timepart: u16 }
+
+pub fn DateTime.from_date_and_time(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> DateTime fails { Error } {
+    if year < 1980 || year > 2107 || month < 1 || month > 12 || day < 1 || hour > 23 || minute > 59 || second > 60 || day > last_day(year, month) {
+        fail Error { says: "a date could not be represented within the bounds the MS-DOS date range (1980-2107)" }
+    }
+    DateTime {
+        datepart: day.to_u16() | month.to_u16() << 5 | (year - 1980) << 9,
+        // a leap second, or the 59th, is the 58th: there is room for no more
+        timepart: std.num.min(second, 58u8).to_u16() >> 1 | minute.to_u16() << 5 | hour.to_u16() << 11,
+    }
+}
+
+priv fn last_day(year: u16, month: u8) -> u8 {
+    match month {
+        4 | 6 | 9 | 11 => 30,
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 },
+        _ => 31,
+    }
+}
+
+/// `DateTime::try_from_msdos`: .None where the fields are no date.
+priv fn dos_time(date: u16, time: u16) -> Option<DateTime> {
+    let read = try DateTime.from_date_and_time((date >> 9) + 1980, (date >> 5 & 15).to_u8(), (date & 31).to_u8(), (time >> 11).to_u8(), (time >> 5 & 63).to_u8(), ((time & 31) << 1).to_u8())
+    read.ok()
+}
+
+pub fn DateTime.year(t: DateTime) -> u16 { (t.datepart >> 9) + 1980 }
+pub fn DateTime.month(t: DateTime) -> u8 { (t.datepart >> 5 & 15).to_u8() }
+pub fn DateTime.day(t: DateTime) -> u8 { (t.datepart & 31).to_u8() }
+pub fn DateTime.hour(t: DateTime) -> u8 { (t.timepart >> 11).to_u8() }
+pub fn DateTime.minute(t: DateTime) -> u8 { (t.timepart >> 5 & 63).to_u8() }
+pub fn DateTime.second(t: DateTime) -> u8 { ((t.timepart & 31) << 1).to_u8() }
+
+/// A file as the central directory lists it (`ZipFileEntry`).
+@derive(Eq)
+pub struct Entry {
+    priv name_raw: Vec<u8>,
+    priv method: CompressionMethod,
+    priv modified: Option<DateTime>,
+    priv encrypted: bool,
+    priv crc32: u32,
+    priv compressed_size: u64,
+    priv size: u64,
+    /// The system that made it: 0 is DOS, 3 Unix.
+    priv system: u8,
+    priv external: u32,
+    priv header_start: u64,
+}
+
+/// The name's bytes as they are.
+pub fn Entry.name_raw(e: Entry) -> [u8] from { e } { e.name_raw.view_of() }
+
+/// The name: UTF-8, or else code page 437. The crate's can fail by its type,
+/// and never does.
+pub fn Entry.name(e: Entry) -> str { std.bytes.to_str(e.name_raw) ?? from_cp437(e.name_raw) }
+
+/// The name as a path under a folder, or .None for one that would leave it.
+/// It is read as Windows would: `\` parts names too, and `C:` and a share
+/// are left out.
+pub fn Entry.enclosed_name(e: Entry) -> Option<str> { enclosed(e.name()) }
+
+pub fn Entry.is_dir(e: Entry) -> bool {
+    e.name_raw.len() > 0 && (e.name_raw[e.name_raw.len() - 1] == '/' || e.name_raw[e.name_raw.len() - 1] == '\\')
+}
+
+pub fn Entry.is_symlink(e: Entry) -> bool {
+    match e.unix_mode() { .Some(mode) => mode & 0o120000 == 0o120000, .None => false }
+}
+
+pub fn Entry.compression(e: Entry) -> CompressionMethod { e.method }
+pub fn Entry.compressed_size(e: Entry) -> u64 { e.compressed_size }
+pub fn Entry.size(e: Entry) -> u64 { e.size }
+pub fn Entry.crc32(e: Entry) -> u32 { e.crc32 }
+pub fn Entry.last_modified(e: Entry) -> Option<DateTime> { e.modified }
+
+/// The file's kind and permissions, as Unix writes them; .None where the
+/// directory does not say.
+pub fn Entry.unix_mode(e: Entry) -> Option<u32> {
+    if e.external == 0 { return .None }
+    let mode = e.external >> 16 & 0o170777
+    if e.system == 3 { return .Some(mode) }
+    if e.system == 0 {
+        let mode: u32 = if e.external & 0x10 != 0 { 0o040775 } else { 0o100664 }
+        return .Some(if e.external & 1 != 0 { mode & 0o177555 } else { mode })
+    }
+    if e.external >> 16 == 0 { .None } else { .Some(mode) }
+}
+
+/// An archive's central directory. Reading a file of it takes the way to
+/// read again: nothing else of the archive is kept.
+pub struct ZipArchive {
+    priv entries: Vec<Entry>,
+    /// The entries' places, by name.
+    priv by_name: Vec<u64>,
+}
+
+/// An archive of `len` bytes, wherever in them it starts.
+pub fn ZipArchive.new(len: u64, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> ZipArchive fails { Error } {
+    ZipArchive.with_config(.Detect, len, read)?
+}
+
+pub fn ZipArchive.with_config(offset: ArchiveOffset, len: u64, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> ZipArchive fails { Error } {
+    let entries = find_entries(offset, len, read)?
+    named(move entries)
+}
+
+/// The entries with one for each name: the last of a name in the first's
+/// place, as the crate's index keeps them.
+priv fn named(move entries: Vec<Entry>) -> ZipArchive {
+    let by_name: Vec<u64> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() { by_name.push(i) }
+    by_name.sort_by({ a, b => std.bytes.cmp(entries[a].name_raw, entries[b].name_raw).then(a.cmp(b)) })
+    let twice = false
+    for i in 1..by_name.len() { if entries[by_name[i]].name_raw == entries[by_name[i - 1]].name_raw { twice = true } }
+    if !twice { return ZipArchive { entries, by_name } }
+    // where each kept entry's bytes are listed: its name's last place
+    let last: Vec<Option<u64>> = Vec.filled(entries.len(), .None)
+    let first: u64 = 0
+    for i in 0..by_name.len() {
+        if i > 0 && entries[by_name[i]].name_raw != entries[by_name[i - 1]].name_raw { first = i }
+        last[by_name[first]] = .Some(by_name[i])
+    }
+    let kept: Vec<Entry> = []
+    for at in last { if at is .Some(i) { kept.push(entries[i].clone()) } }
+    named(move kept)
+}
+
+/// Files in it.
+pub fn ZipArchive.len(z: ZipArchive) -> u64 { z.entries.len() }
+
+pub fn ZipArchive.is_empty(z: ZipArchive) -> bool { z.entries.len() == 0 }
+
+/// A file as the directory lists it, with nothing read.
+pub fn ZipArchive.by_index_data(z: ZipArchive, i: u64) -> view Entry from { z } fails { Error } {
+    if i >= z.entries.len() { fail Error { says: "specified file not found in archive" } }
+    z.entries[i]
+}
+
+/// The index of the file of this name.
+pub fn ZipArchive.index_for_name(z: ZipArchive, name: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = z.by_name.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.bytes.cmp(z.entries[z.by_name[mid]].name_raw, std.bytes.of_str(name)) {
+            .Equal => return .Some(z.by_name[mid]),
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+        }
+    }
+    .None
+}
+
+/// Where a file's bytes begin, as they are in the archive
+/// (`by_index_raw(i)?.data_start()`): past its local header, which is read.
+pub fn ZipArchive.data_start(z: ZipArchive, i: u64, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> u64 fails { Error } {
+    let e = z.by_index_data(i)?
+    let b = block(LOCAL, e.header_start, read)?
+    let past = 30 + std.bytes.load_u16_le(b, 26).to_u64() + std.bytes.load_u16_le(b, 28).to_u64()
+    e.header_start.checked_add(past) ?? fail invalid("Local header end offset overflows u64")
+}
+
+/// A file being unpacked, a piece at a time.
+pub struct ZipFile {
+    /// What is left of its bytes in the archive.
+    priv at: u64,
+    priv left: u64,
+    /// Its bytes are the file's as they are, and `inflate` is not used.
+    priv stored: bool,
+    priv inflate: fragment.formats.flate.Inflate,
+    priv ended: bool,
+    priv size: u64,
+    priv crc32: u32,
+    /// What was unpacked so far.
+    priv got: u64,
+    priv got_crc32: u32,
+}
+
+/// The bytes one `read` takes from the archive, at most.
+priv const PIECE: u64 = 64 * 1024
+
+/// Starts reading a file: its local header is read, and none of its bytes.
+pub fn ZipArchive.by_index(z: ZipArchive, i: u64, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> ZipFile fails { Error } {
+    let at = z.data_start(i, read)?
+    let e = z.by_index_data(i)?
+    if e.encrypted { fail unsupported("Password required to decrypt file") }
+    if e.method is .Unsupported(id) { fail Error { says: "compression method not supported: $id" } }
+    ZipFile { at, left: e.compressed_size, stored: e.method == .Stored, inflate: fragment.formats.flate.Inflate.new(e.size), ended: false, size: e.size, crc32: e.crc32, got: 0, got_crc32: 0 }
+}
+
+/// Puts the file's next bytes on the end of `out`, which the caller may empty
+/// between. False once there are none, and then its checksum was the
+/// directory's; more than the size listed is refused.
+pub fn ZipFile.read(mut f: ZipFile, read: |u64, u64| -> Result<Vec<u8>, base.Oops>, mut out: Vec<u8>) -> bool fails { Error } {
+    let from = out.len()
+    while !f.ended && out.len() == from { f.step(read, mut out)? }
+    let made = out.len() - from
+    if made == 0 {
+        if f.got_crc32 != f.crc32 { fail Error { says: "Invalid checksum" } }
+        return false
+    }
+    f.got += made
+    if f.got > f.size {
+        out.truncate(from)
+        fail Error { says: LARGER.clone() }
+    }
+    f.got_crc32 = std.hash.crc32_from(f.got_crc32, out[from..])
+    true
+}
+
+priv const LARGER: str = "File is larger than its declared uncompressed size"
+
+/// The file whole, on the end of `out`.
+pub fn ZipFile.read_to_end(mut f: ZipFile, read: |u64, u64| -> Result<Vec<u8>, base.Oops>, mut out: Vec<u8>) fails { Error } {
+    while f.read(read, mut out)? {}
+}
+
+/// Takes one piece from the archive, or finds that there are no more.
+priv fn ZipFile.step(mut f: ZipFile, read: |u64, u64| -> Result<Vec<u8>, base.Oops>, mut out: Vec<u8>) fails { Error } {
+    if f.left == 0 {
+        f.ended = true
+        if !f.stored { f.inflate.finish(mut out) catch { e => if !e.is_past_the_end() { fail said(e) } } }
+        return
+    }
+    let n = std.num.min(f.left, PIECE)
+    let piece = match read(f.at, n) {
+        .Ok(piece) => piece,
+        .Err(e) => fail Error { says: e.says },
+    }
+    f.at += n
+    // the archive may end before what it lists
+    f.left = if piece.len() < n { 0 } else { f.left - n }
+    if f.stored {
+        out.push_bytes(piece)
+        return
+    }
+    f.inflate.write(piece, mut out) catch {
+        e => {
+            // what follows the compression's end is not looked at
+            if !e.is_past_the_end() { fail said(e) }
+            f.ended = true
+        },
+    }
+}
+
+priv fn said(e: fragment.formats.flate.Error) -> Error {
+    Error { says: if e.is_too_large() { LARGER.clone() } else { e.says.clone() } }
+}

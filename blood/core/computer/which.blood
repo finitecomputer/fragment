@@ -1,0 +1,95 @@
+/// Which computer: a person's own, or an agent's own.
+///
+/// An agent runs on its person's own computer (decision 13: one each, its
+/// id derived from them), beside their other agents there, or on a
+/// computer of its own, its id derived from the agent's identity by the
+/// one function that derives a person's (`default_computer_of`): an
+/// identity names one computer, and an agent's identity is its agent
+/// fragment's key, so a name deleted and made again gets another. Which
+/// one a new agent gets is its maker's choice as it is made (the shell's:
+/// every runtime but Hermes, cell/shell/agent-runtimes.js `ownComputer`),
+/// never changed after. An agent's own computer runs that agent alone and
+/// always sleeps when idle: a seat's always-on is its person's own
+/// computer's (decision 25), never an agent's own (`may_be_always_on`).
+namespace fragment.core.computer.which
+
+/// The agents an agent's own computer runs: that agent alone, a named limit
+/// checked as an agent is assigned (`may_run`) and asserted where a
+/// computer keeps its agents.
+pub const AGENTS_ON_OWN_MAX: u64 = 1
+
+/// The id of the computer an identity owns: a person's own (one each:
+/// decision 13), or an agent's own. Derived, so making it twice makes one.
+pub fn default_computer_of(owner: str) -> str {
+    let digest = std.crypto.sha256(base.bytes("fragment computer\0$owner"))
+    "computer:${std.enc.hex_str(digest)[..24]}"
+}
+
+/// Whose computer `computer` is, to an agent fragment of `owner`'s whose
+/// agent is `agent` (its identity, its fragment's npub): the person's own,
+/// the agent's own, or neither, which may not run it.
+@derive(Copy, Eq)
+pub enum Runs {
+    /// The person's own computer: it runs several agents.
+    Owners,
+    /// The agent's own computer: it runs that agent alone.
+    AgentsOwn,
+    /// Another computer: refused.
+    Neither,
+}
+
+/// Whether `computer` may run `owner`'s agent `agent`: on their own
+/// computer, or its own. An agent's own computer runs no other
+/// agent, whoever's, since its id names that agent alone.
+pub fn may_run(computer: str, owner: str, agent: str) -> Runs {
+    assert owner != agent // an agent is not its own owner
+    if computer == default_computer_of(agent) {
+        Runs.AgentsOwn
+    } else if computer == default_computer_of(owner) {
+        Runs.Owners
+    } else {
+        Runs.Neither
+    }
+}
+
+/// Whether `computer`, its owner `owner`'s, may be kept always on (a
+/// `seat_always_on` seat's: decision 25): only their own computer, the one
+/// whose awake time that seat covers (`ledger::covers`). An agent's own
+/// always sleeps when idle and is charged its awake time, so a person's
+/// many agents never keep many computers awake (Paul, 2026-11-24,
+/// 2026-12-15 and 2026-12-16).
+pub fn may_be_always_on(computer: str, owner: str) -> bool {
+    computer == default_computer_of(owner)
+}
+
+/// The computers a person's agents may run on, the order a list shows
+/// them: their own, then each agent's own, in their agents'
+/// order (`agents`, the registry's: the first made first). Which of them
+/// were made is each computer's to say.
+pub fn computers_of(person: str, agents: [str]) -> Vec<str> {
+    let out = Vec.with_capacity(agents.len() + 1)
+    out.push(default_computer_of(person))
+    out.append_cloned(seq.map(agents, { a => default_computer_of(a) }))
+    assert out.len() == agents.len() + 1 // one computer each, and the person's own
+    out
+}
+
+/// `GET /api/computers`'s answer: each computer's view as it answered
+/// (`ComputerView`, written by its own object), in their order, and where
+/// its person gets help, as one list (`{computers, support}`). Its views
+/// are joined as bytes, never read: the router decodes and encodes none.
+pub fn views_joined(views: [Vec<u8>], support: Option<str>) -> Vec<u8> {
+    let out = b"{\"computers\":[".clone()
+    for i in 0..views.len() { let view = views[i];
+        assert !view.is_empty() && view[0] == '{' && view[view.len() - 1] == '}' // a computer's view is an object
+        if i > 0 {
+            out.push(',')
+        }
+        out.push_bytes(view)
+    }
+    out.push_bytes(b"],\"support\":")
+    out.push_bytes(base.bytes(shape.text(support)))
+    out.push('}')
+    out
+}
+

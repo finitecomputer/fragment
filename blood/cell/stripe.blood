@@ -1,0 +1,112 @@
+/// Stripe's API as the cell calls it (docs/billing.md, "Stripe"): form
+/// bodies, the pinned `Stripe-Version`, an `Idempotency-Key` on every POST,
+/// and only the fields fragment reads parsed (`fragment_core::stripe`). The
+/// key is the account's restricted key (`keys::stripe_key`), read when a
+/// call needs it. No SDK: the API is a few form posts.
+namespace fragment.cell.stripe
+
+/// A call to Stripe is answered within this, or is `UpstreamFailed`.
+priv const TIMEOUT: std.time.Duration = std.time.seconds(30)
+/// An answer past this is refused (a subscription is a few KB).
+priv const ANSWER_MAX_BYTES: u64 = 256 * 1024
+
+pub struct Stripe {
+    priv api: str,
+    priv key: str,
+}
+
+/// Stripe's refusal, as far as it says why.
+@derive(std.Json, shape.Serde)
+priv struct Refusal {
+    priv error: RefusalError,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct RefusalError {
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv message: Option<str>,
+    @std.Json(default: true, rename: "type")
+    @shape.Serde(rename: "type", default: true)
+    priv kind: Option<str>,
+}
+
+/// The deployment's Stripe (`cfg.stripe`), when it sells seats: else a 400
+/// that says so (`config::configured_stripe`).
+pub fn client(env: worker.Env, stripe: Option<fragment.cell.config.StripeConfig>) -> Stripe needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let api = fragment.cell.config.configured_stripe(stripe)?.api.clone()
+    let key = fragment.cell.keys.stripe_key(env)?
+    Stripe { api, key }
+}
+
+pub fn Stripe.get<T: shape.Serde>(me: Stripe, path: str) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    Stripe.parse(path, me.send(worker.Method.Get, path, .None, .None)?)?
+}
+
+/// A DELETE: Stripe's take no idempotency key, each being idempotent of
+/// itself (a subscription's cancel; its caller fetches it first).
+pub fn Stripe.delete<T: shape.Serde>(me: Stripe, path: str) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    Stripe.parse(path, me.send(worker.Method.Delete, path, .None, .None)?)?
+}
+
+/// A POST, once by `idempotency` (Stripe answers a repeat as the first).
+pub fn Stripe.post<T: shape.Serde>(me: Stripe, path: str, form: fragment.core.stripe.Form, idempotency: str) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert !idempotency.is_empty() && idempotency.len() <= 255 // an idempotency key is 1-255 characters
+    Stripe.parse(path, me.send(worker.Method.Post, path, .Some(form.encode()), .Some(idempotency.clone()))?)?
+}
+
+/// An answer's body, read as `T`: the one generic step, so each type
+/// read costs the cell's Wasm a parse, not a copy of `send`.
+priv fn Stripe.parse<T: shape.Serde>(path: str, move body: Vec<u8>) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    shape.decode_bytes(body) catch { e => {
+        // our path names Stripe's ids: the logs' alone
+        fragment.cell.error.vendor_said("Stripe", path, 200, "its answer did not decode: $e")
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "Stripe's answer did not decode").because(fragment.proto.Reason.StripeRefused)
+    } }
+}
+
+/// One call to Stripe: its 200's body, or why not.
+priv fn Stripe.send(me: Stripe, method: worker.Method, path: str, body: Option<str>, idempotency: Option<str>) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert path.starts_with("/v1/") // a Stripe path is the API's: {path}
+    let headers = worker.Headers.new()
+    headers.set("authorization", "Bearer ${me.key}") catch { e => fail e.cell() }
+    headers.set("stripe-version", fragment.core.stripe.API_VERSION) catch { e => fail e.cell() }
+    if idempotency is .Some(k) {
+        headers.set("idempotency-key", k) catch { e => fail e.cell() }
+    }
+    if body.is_some() {
+        headers.set("content-type", "application/x-www-form-urlencoded") catch { e => fail e.cell() }
+    }
+    let init = worker.RequestInit.new()
+    init.with_method(method)
+    init.with_headers(headers)
+    if body is .Some(b) {
+        init.with_body(.Some(worker.JsValue.from_str(b)))
+    }
+    let req = worker.Request.new_with_init("${me.api}$path", init) catch { e => fail e.cell() }
+    // our path names Stripe's ids: in the logs alone, as its words are
+    let a = fragment.cell.cs.fetch_all(req, TIMEOUT, ANSWER_MAX_BYTES) catch { e => {
+        fragment.cell.error.vendor_said("Stripe", path, 0, "no answer: ${e.message()}")
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "Stripe did not answer").because(fragment.proto.Reason.StripeRefused)
+    } }
+    if a.cut {
+        fragment.cell.error.vendor_said("Stripe", path, a.status, "its answer was cut")
+        fail (fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "Stripe's answer is over $ANSWER_MAX_BYTES bytes")).because(fragment.proto.Reason.StripeRefused)
+    }
+    if a.status == 200 {
+        return a.body
+    }
+    let why = (try shape.decode_bytes<Refusal>(a.body)).ok().map({ move r => "${(r.error.kind ?? std.Default.default())}: ${(r.error.message ?? std.Default.default())}" })
+    let why = (why ?? "no reason given")
+    // its 4xx is a request it will not take (a bug of ours, or a
+    // subscription no longer changeable); 429 and 5xx are its to retry
+    let code = match a.status {
+        404 => fragment.proto.ErrorCode.NotFound,
+        429 => fragment.proto.ErrorCode.RateLimited,
+        n if n >= 400 && n <= 499 => fragment.proto.ErrorCode.InvalidRequest,
+        _ => fragment.proto.ErrorCode.UpstreamFailed,
+    }
+    // its words and our path (which names its ids) are the logs' alone
+    fragment.cell.error.vendor_said("Stripe", path, a.status, why)
+    fail fragment.cell.error.CellError.new(code, "Stripe refused the call (${a.status})").because(fragment.proto.Reason.StripeRefused)
+}

@@ -1,0 +1,19 @@
+/// What the module's `sections` answers, for the side-by-side proof of the
+/// text alone (sections_proof.mjs).
+namespace brain
+
+test "a page's title, its sections and what is above each" {
+    let p = sections("w/a-b.md", "---\ntitle: \"The [[x|lease]]\"\ntags: [a, 'b']\n---\nlead\n# One ##\ntext\n### Deep\n```\n# no\n```\n## Two\n")
+    assert p.title == "The lease"
+    assert p.sections.len() == 4
+    assert p.sections[0].body == "a, b\n\nlead"
+    assert p.sections[2].ancestry == ["One"]
+    assert p.sections[3].heading == .Some("Two")
+    assert p.sections[3].ancestry == ["One"]
+    assert !p.truncated
+}
+
+test "a link is its words, wherever it opens" {
+    assert link_words("[[|[[a|b]] [[frost-dates]] [[[x]] [[a|b] [[c]]") == "|b [[frost dates [x [[a|b] c"
+    assert plain("![a *b*](c) [d](e) [f]") == "a b d [f]"
+}

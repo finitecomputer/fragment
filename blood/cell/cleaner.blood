@@ -1,0 +1,315 @@
+/// The cleaner Worker (FIN-783; docs/computers.md, "A disk"): this crate
+/// built with its `cleaner` feature alone (lib.rs, "Two Workers, one crate"),
+/// deployed as its own Worker beside the cell from the same run and release
+/// (cell/wrangler.cleaner.jsonc; xtask/src/deploy.rs), so a disk's deletes
+/// cost no fragment's isolate anything (Paul, 2026-12-01: "the cleaner runs
+/// in its own Worker, like the admin split"). Only the cell's `CLEANER`
+/// binding reaches it: no route, no workers.dev or preview URL. It binds the
+/// platform's bucket and nothing else.
+///
+/// One call, `POST /clean`, from a sleeping computer's Durable Object, at
+/// most once a day (its count of what it keeps, computer/object.rs): the disk's
+/// prefix and the heads the DO stores. It lists the prefix whole, reads the
+/// checkpoints it keeps, each checked against the sum its head names or
+/// R2's own, plans by `fragment_core::computer::clean` (FPAC's rule), and,
+/// when asked to, deletes what the plan names, `DELETES_MAX` at most, only
+/// well within the turn the DO gave it (`Clean::until_ms`). A pass that
+/// cannot tell (a listing past its pages, a kept checkpoint missing,
+/// unreadable or not its sum) deletes nothing and says why.
+namespace fragment.cell.cleaner
+
+/// The cell's binding to the cleaner Worker (cell/wrangler.jsonc `services`).
+pub const BINDING: str = "CLEANER"
+/// Pages (1000 objects each) a pass lists, at most: a disk's prefix whole
+/// (its live objects, FPAC's 16,384 segments and their map pages, and what
+/// a day or more of rewrites left), or no deletes.
+pub const LIST_PAGES: u64 = 100
+
+/// A pass the DO asks for.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Clean {
+    /// The computer's id: its disk's prefix is `fpac::disk_prefix`'s.
+    pub computer: str,
+    /// Its head, and the head its start falls back to, as the DO stores
+    /// them (`Head::encode`).
+    pub head: str,
+    pub back: Option<str>,
+    /// Objects younger than this stay (`clean::CLEAN_AGE_MS_MIN`; a test
+    /// fleet's lever, less).
+    pub age_ms_min: i64,
+    /// Delete what the plan names (the deployment's switch); else plan only.
+    pub delete: bool,
+    /// When the turn its DO gave it ends (ms; `ComputerCell::counting`):
+    /// no count of the disk lists before then, and the pass deletes only
+    /// well within it (`clean::may_delete`), whenever the DO stops waiting.
+    pub until_ms: i64,
+    /// Every life up to it charged whole for its writes
+    /// (`written::Written::settled`; 0, a disk never counted): no object of
+    /// a later life goes yet, so each is charged before it may. None from a
+    /// cell before disk writes were charged (a rollback of the cell alone):
+    /// it plans, and deletes nothing (Codex on PR 4).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub charged: Option<u64>,
+}
+
+/// What a pass found and did.
+@derive(Default, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Cleaned {
+    /// The objects its listing found, and their bytes.
+    pub objects: u64,
+    pub bytes: u64,
+    /// What its plan named, and its bytes.
+    pub planned: u64,
+    pub planned_bytes: u64,
+    /// What it deleted (`planned`, when asked to delete).
+    pub deleted: u64,
+    /// Why it planned nothing, when it could not tell.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub skipped: Option<str>,
+}
+
+/// The cell's side: a pass asked of the cleaner Worker through its binding
+/// (cell/wrangler.jsonc `services`), its answer as it said it. A deployment
+/// that binds none has no cleaner: none asked (computer/object.rs). The
+/// Computer's module's alone (lib.rs, "One Worker, several Wasm modules").
+pub fn ask(env: worker.Env, ask: Clean) -> Cleaned needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let bytes = call(env, "clean", shape.text(ask))?
+    shape.decode_bytes<Cleaned>(bytes) catch { e => fail fragment.cell.error.CellError.host("the cleaner's answer: ${js.says(e)}") }
+}
+
+/// A call of the cleaner Worker's route `path` with `body`, through its
+/// binding: its answer's bytes, or why not. One for both routes, not one
+/// per answer's type (each its own state machine in the cell's Wasm).
+priv fn call(env: worker.Env, path: str, move body: str) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let service = env.service(BINDING) catch { _ => fail fragment.cell.error.CellError.host("this deployment binds no cleaner Worker ($BINDING)") }
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Post)
+    init.with_body(.Some(worker.JsValue.from_str(body)))
+    let req = worker.Request.new_with_init("https://cleaner.internal/$path", init) catch { e => fail e.cell() }
+    let answer = service.fetch_request(req) catch { e => fail e.cell() }
+    let bytes = answer.bytes() catch { e => fail e.cell() }
+    if answer.status_code() != 200 {
+        fail fragment.cell.error.CellError.host("the cleaner answered ${answer.status_code()}: ${std.text.from_utf8_lossy(bytes)}")
+    }
+    bytes
+}
+
+/// The cleaner Worker's routes (its `fetch`, lib.rs): `POST /clean` and
+/// `POST /compact`.
+pub fn route(req: worker.Request, env: worker.Env) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if req.method() != worker.Method.Post {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no such route")
+    }
+    match req.path() {
+        "/clean" => {
+            let body = fragment.cell.read_body(req, 4096)?
+            let ask = shape.decode_bytes<Clean>(body) catch { e => fail fragment.cell.error.CellError.invalid("a pass: ${js.says(e)}") }
+            let cleaned = pass(env, ask)?
+            worker.Response.from_json(cleaned) catch { e => fail e.cell() }
+        }
+        "/compact" => {
+            let body = fragment.cell.read_body(req, 4096)?
+            let ask = shape.decode_bytes<Compact>(body) catch { e => fail fragment.cell.error.CellError.invalid("a compaction: ${js.says(e)}") }
+            let compacted = compaction(env, ask)?
+            worker.Response.from_json(compacted) catch { e => fail e.cell() }
+        }
+        _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no such route"),
+    }
+}
+
+/// A compaction the DO asks for (`compact`): its disk, its stored head
+/// (clean), the epoch it minted for it, and when its turn ends.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Compact {
+    pub computer: str,
+    pub head: str,
+    pub epoch: u64,
+    pub until_ms: i64,
+}
+
+/// What a compaction did: the head for its DO to post (none: nothing
+/// moved, or it could not, and why), what it moved, and what it put.
+@derive(Default, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Compacted {
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub head: Option<str>,
+    pub segments: u64,
+    pub extents: u64,
+    pub objects: u64,
+    pub bytes: u64,
+    pub rounds: u32,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub skipped: Option<str>,
+}
+
+/// The cell's side of a compaction (`ask`'s): the Computer's module's
+/// alone, as `ask`.
+pub fn ask_compact(env: worker.Env, ask: Compact) -> Compacted needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let bytes = call(env, "compact", shape.text(ask))?
+    shape.decode_bytes<Compacted>(bytes) catch { e => fail fragment.cell.error.CellError.host("the cleaner's answer: ${js.says(e)}") }
+}
+
+/// Fetches what a run named into `fetched`, within the pass's bound,
+/// weighed before any is fetched (`sizes`: each object's bytes, as listed
+/// or put).
+priv fn fetch(env: worker.Env, prefix: str, mut fetched: fragment.core.computer.compact.Fetched, asks: [fpac_store.Ask], sizes: sorted.Map<str, u64>) -> Result<(), base.Oops> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let more: u64 = 0
+    for a in asks {
+        more += match a {
+            .Whole(name) => sizes.get(name) ?? 0,
+            .Range { len, .. } => len,
+        }
+    }
+    if fetched.bytes() + more > fragment.core.computer.compact.FETCHED_BYTES_MAX {
+        return .Err(base.oops("its reads would pass ${fragment.core.computer.compact.FETCHED_BYTES_MAX} bytes"))
+    }
+    for a in asks {
+        let body = match a {
+            .Whole(name) => fragment.cell.js.blob_whole(env, fragment.cell.js.BLOBS, "$prefix$name", fragment.core.computer.compact.FETCHED_BYTES_MAX)?.map({ move pair => let (b, _) = pair; b }),
+            .Range { name, offset, len } => fragment.cell.js.blob_range(env, "$prefix$name", offset, len)?,
+        }
+        fetched.add(a, body)
+        if fetched.bytes() > fragment.core.computer.compact.FETCHED_BYTES_MAX {
+            return .Err(base.oops("its reads pass ${fragment.core.computer.compact.FETCHED_BYTES_MAX} bytes"))
+        }
+    }
+    .Ok(())
+}
+
+/// Runs `run` over what is fetched, fetching what it names, `ROUNDS_MAX`
+/// rounds at most.
+priv fn rounds<T>(env: worker.Env, prefix: str, sizes: sorted.Map<str, u64>, mut fetched: fragment.core.computer.compact.Fetched, mut done: Compacted, run: (fragment.core.computer.compact.Fetched) -> fragment.core.computer.compact.Step<T> from {}) -> Result<T, base.Oops> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    for _ in 0..fragment.core.computer.compact.ROUNDS_MAX {
+        done.rounds += 1
+        match run(fetched) {
+            .Done(t) => return .Ok(t),
+            .Failed(why) => return .Err(base.oops(why)),
+            .Needs(asks) => {
+                if fetch(env, prefix, mut fetched, asks, sizes)? is .Err(why) {
+                    return .Err(why)
+                }
+            }
+        }
+    }
+    .Err(base.oops("its reads took past ${fragment.core.computer.compact.ROUNDS_MAX} rounds"))
+}
+
+/// A compaction (`compact`'s): runs FPAC's own over what it fetches, sums
+/// what it moved as the old head names it, puts its new objects (only
+/// where nothing is), reads them back through the new head and checks
+/// each extent against those sums. Only then is its head answered, for
+/// its DO to post by the head's rules; any other way, none, and the old
+/// head stands.
+priv fn compaction(env: worker.Env, ask: Compact) -> Compacted needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let prefix = (fragment.core.computer.fpac.disk_prefix(ask.computer) ?? fail fragment.cell.error.CellError.invalid("a compaction names a computer's id"))
+    let head = (fragment.core.computer.fpac.Head.decode(ask.head).filter({ h => h.clean && ask.epoch > h.epoch }) ?? fail fragment.cell.error.CellError.invalid("a compaction starts from a clean head before its epoch: ${base.quoted(ask.head)}"))
+    let done = Compacted.default()
+    let (listed, whole) = fragment.cell.js.blob_listed(env, fragment.cell.js.BLOBS, prefix, LIST_PAGES)?
+    if !whole {
+        return Compacted { skipped: .Some("its prefix lists past $LIST_PAGES pages"), ..done }
+    }
+    let sizes = fragment.core.computer.compact.segment_sizes(listed.map({ o => (o.key[prefix.len()..].clone(), o.size) }))
+    let bytes: sorted.Map<str, u64> = sorted.Map.of(listed.map({ o => ("${o.key[prefix.len()..]}", o.size) }))
+    let _ = listed
+    let fetched = fragment.core.computer.compact.Fetched.default()
+    let moved = match rounds(env, prefix, bytes, mut fetched, mut done, { f => fragment.core.computer.compact.pass(f, ask.epoch, head, sizes) })? {
+        .Ok(.Some(m)) => m,
+        .Ok(.None) => return done,
+        .Err(why) => return Compacted { skipped: .Some(why.says), ..done },
+    }
+    done.segments = moved.segments
+    done.extents = moved.extents.len()
+    let before = match rounds(env, prefix, bytes, mut fetched, mut done, { f => fragment.core.computer.compact.sums(f, head, moved.extents) })? {
+        .Ok(b) => b,
+        .Err(why) => return Compacted { skipped: .Some(why.says), ..done },
+    }
+    let _ = fetched
+    if fragment.cell.js.now_ms() >= ask.until_ms {
+        return Compacted { skipped: .Some("its turn ended before its puts"), ..done }
+    }
+    for (name, body) in moved.puts {
+        let sum: [u8; 32] = std.crypto.sha256(body).clone()
+        if !fragment.cell.js.blob_put_new(env, fragment.cell.js.BLOBS, "$prefix$name", body, sum)? {
+            return Compacted { skipped: .Some("$name was there already"), ..done }
+        }
+        done.objects += 1
+        done.bytes += body.len()
+        bytes.insert(name.clone(), body.len())
+    }
+    // its bodies landed: the check reads them back from the bucket alone
+    let fragment.core.computer.compact.Moved { head: new_head, extents, .. } = moved
+    let back = fragment.core.computer.compact.Fetched.default()
+    match rounds(env, prefix, bytes, mut back, mut done, { f => fragment.core.computer.compact.check(f, new_head, extents, before) })? {
+        .Ok(()) => {}
+        .Err(why) => return Compacted { skipped: .Some("its check: ${why.says}"), ..done },
+    }
+    if fragment.cell.js.now_ms() >= ask.until_ms {
+        return Compacted { skipped: .Some("its turn ended before its head"), ..done }
+    }
+    done.head = .Some(new_head.encode())
+    done
+}
+
+priv fn pass(env: worker.Env, ask: Clean) -> Cleaned needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let prefix = (fragment.core.computer.fpac.disk_prefix(ask.computer) ?? fail fragment.cell.error.CellError.invalid("a pass names a computer's id"))
+    let head = (fragment.core.computer.fpac.Head.decode(ask.head) ?? fail fragment.cell.error.CellError.invalid("a head: ${base.quoted(ask.head)}"))
+    let back = ask.back.clone().map({ move line: str => fragment.core.computer.fpac.Head.decode(line) ?? fail fragment.cell.error.CellError.invalid("a head: ${base.quoted(line)}") })
+    let now = fragment.cell.js.now_ms()
+    let (listed, whole) = fragment.cell.js.blob_listed(env, fragment.cell.js.BLOBS, prefix, LIST_PAGES)?
+    let done = Cleaned { objects: listed.len(), bytes: listed.map({ o => o.size }).fold(0, { sum, x => sum + x }), ..Cleaned.default() }
+    if !whole {
+        done.skipped = .Some("its prefix lists past $LIST_PAGES pages")
+        return done
+    }
+    let names: Vec<str> = listed.map({ o => "${o.key[prefix.len()..]}" })
+    let kept = match (try fragment.core.computer.clean.kept(head, back, names)) {
+        .Ok(kept) => kept,
+        .Err(.NoCheckpoint) => return Cleaned { skipped: .Some("a head names no checkpoint"), ..done },
+        .Err(.Unlisted(name)) => return Cleaned { skipped: .Some("the checkpoint $name is not listed"), ..done },
+    }
+    let read = Vec.with_capacity(kept.len())
+    for k in kept {
+        let key = "$prefix${k.name}"
+        let .Some((body, r2_sum)) = fragment.cell.js.blob_whole(env, fragment.cell.js.BLOBS, key, fragment.core.computer.clean.CHECKPOINT_BYTES_MAX)? else {
+            return Cleaned { skipped: .Some("the checkpoint ${k.name} is gone"), ..done }
+        }
+        let sum: [u8; 32] = std.crypto.sha256(body).clone()
+        let want = base.either(k.sum, r2_sum)
+        if want != .Some(sum) {
+            return Cleaned { skipped: .Some("the checkpoint ${k.name} is not its sum"), ..done }
+        }
+        match (try fragment.core.computer.clean.read_checkpoint(k.name, body)) {
+            .Ok(c) => read.push(c),
+            .Err(e) => return Cleaned { skipped: .Some("the checkpoint ${k.name}: $e"), ..done },
+        }
+    }
+    let aged: Vec<(str, i64)> = listed.map({ o => ("${o.key[prefix.len()..]}", now - o.uploaded_ms) })
+    let planned = fragment.core.computer.clean.plan(head, back, ask.charged, read, aged, ask.age_ms_min)
+    let named = sorted.Set.of(planned.clone())
+    done.planned = planned.len()
+    done.planned_bytes = listed.filter({ o => named.contains(o.key[prefix.len()..]) }).map({ o => o.size }).fold(0, { sum, x => sum + x })
+    if ask.delete && !planned.is_empty() {
+        if ask.charged.is_none() {
+            return Cleaned { skipped: .Some("its cell charges no disk writes: nothing deleted"), ..done }
+        }
+        if !fragment.core.computer.clean.may_delete(fragment.cell.js.now_ms(), ask.until_ms) {
+            return Cleaned { skipped: .Some("its turn was ending: nothing deleted"), ..done }
+        }
+        let keys: Vec<str> = planned.map({ n => "$prefix$n" })
+        fragment.cell.js.blob_delete(env, fragment.cell.js.BLOBS, keys)?
+        done.deleted = done.planned
+    }
+    done
+}

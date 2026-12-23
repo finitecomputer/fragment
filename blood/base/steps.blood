@@ -1,0 +1,86 @@
+/// Rust methods with no Blood one, as functions: text's trims, an
+/// Option's `or`, whole-number division, a range as a list.
+namespace base
+
+/// `a.or(b)`.
+pub fn either<T>(move a: Option<T>, move b: Option<T>) -> Option<T> {
+    match move a {
+        .Some(x) => .Some(x),
+        .None => b,
+    }
+}
+
+/// `s.trim_end_matches(of)`: every `of` at the end goes.
+pub fn trim_end(s: str, of: str) -> str requires of.len() > 0 {
+    let to = s.len()
+    while to >= of.len() && s[..to].ends_with(of) {
+        to -= of.len()
+    }
+    s[..to].clone()
+}
+
+/// `s.trim_start_matches(of)`: every `of` at the start goes.
+pub fn trim_start(s: str, of: str) -> str requires of.len() > 0 {
+    let from = 0u64
+    while s[from..].starts_with(of) {
+        from += of.len()
+    }
+    s[from..].clone()
+}
+
+/// `s.rsplit(sep).next()`: what follows the last `sep`, all of `s` when
+/// there is none.
+pub fn last_part(s: str, sep: str) -> str {
+    match rsplit_once(s, sep) {
+        .Some((_, after)) => after,
+        .None => s.clone(),
+    }
+}
+
+/// `b.is_ascii_graphic()`.
+pub fn is_graphic(b: u8) -> bool {
+    b >= 0x21 && b <= 0x7E
+}
+
+/// `s.chars().map(f).collect::<String>()`.
+pub fn map_chars(s: str, f: (std.text.Char) -> std.text.Char) -> str {
+    let out = ""
+    for c in s.chars() {
+        out.push_char(f(c))
+    }
+    out
+}
+
+/// `s.chars().any(f)`.
+pub fn any_char(s: str, f: (std.text.Char) -> bool) -> bool {
+    for c in s.chars() {
+        if f(c) { return true }
+    }
+    false
+}
+
+/// `s.chars().all(f)`.
+pub fn every_char(s: str, f: (std.text.Char) -> bool) -> bool {
+    for c in s.chars() {
+        if !f(c) { return false }
+    }
+    true
+}
+
+/// `s.chars().filter(f).collect::<String>()`.
+pub fn keep_chars(s: str, f: (std.text.Char) -> bool) -> str {
+    let out = ""
+    for c in s.chars() {
+        if f(c) { out.push_char(c) }
+    }
+    out
+}
+
+/// `xs.concat()` of text, `xs.collect::<String>()`.
+pub fn concat(xs: [str]) -> str {
+    let out = ""
+    for x in xs {
+        out.push(x)
+    }
+    out
+}

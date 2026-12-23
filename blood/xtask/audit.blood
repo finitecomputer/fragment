@@ -1,0 +1,253 @@
+/// `cargo xtask audit`: every dependency the repo locks, checked against
+/// the public advisory databases (FIN-576; docs/security/dependency-scanning.md).
+///
+/// Rust: cargo-deny's advisories check (the RustSec database), on each
+/// workspace with a Cargo.lock of its own (`RUST_WORKSPACES`), each with
+/// the deny.toml beside its manifest: its policy and its ignore list, each
+/// entry with its reason. cargo-deny is a tool of the machine's, at
+/// `CARGO_DENY_VERSION` (CI installs that release, audit.yml), refused at
+/// any other: a version's findings are its own.
+///
+/// JavaScript: the npm registry's advisories (GitHub's advisory database),
+/// on each package-lock.json (`NPM_LOCKS`) by the pinned Node's own npm
+/// audit with `--package-lock-only`, and on each pnpm-lock.yaml
+/// (`PNPM_LOCKS`) by the pinned pnpm's audit (docs/pinned-node.md): each
+/// reads the lock and installs nothing. Neither keeps an ignore list here,
+/// so `NPM_IGNORED` is that list, each entry with its lock and its reason.
+///
+/// Every finding fails the run but an ignored one, and an ignore entry no
+/// longer found fails it too (deny.toml's `unused-ignored-advisory`, and
+/// `stale` here), so a fixed finding leaves its list in the change that
+/// fixes it. Each lock is audited, the failures gathered, and all named at
+/// the end.
+///
+/// Not in `check`: an advisory published upstream would turn every pull
+/// request red with no change of its own. CI runs this on master's pushes,
+/// once a day, and on a pull request that changes a lock or this policy
+/// (.github/workflows/audit.yml), and nothing waits on it.
+namespace fragment.xtask.audit
+
+/// The cargo-deny release CI installs (.github/workflows/audit.yml, which a
+/// test holds to this) and the run requires.
+pub const CARGO_DENY_VERSION: str = "0.20.2"
+
+/// Each Rust workspace with a Cargo.lock of its own, by its directory; each
+/// has its deny.toml there. A test holds this to the locks git tracks.
+pub const RUST_WORKSPACES: [str; 6] = [".", "cell", "crates/finite-agent", "images", "bench/search", "bench/memory"]
+
+/// Each directory with a package-lock.json. A test holds this to the locks
+/// git tracks.
+pub const NPM_LOCKS: [str; 1] = ["templates/slides"]
+
+/// Each directory with a pnpm-lock.yaml. A test holds this to the locks git
+/// tracks.
+pub const PNPM_LOCKS: [str; 1] = ["."]
+
+/// An advisory a JavaScript lock may hold for now: its GitHub advisory id,
+/// and why.
+pub struct Ignored {
+    pub lock: str,
+    pub id: str,
+    pub reason: str,
+}
+
+/// wrangler 4.145's miniflare: the dev stack's and the e2e's local
+/// runtime, never in the production Worker (workerd on Cloudflare runs no
+/// miniflare). wrangler 4.167 fixes them all; that bump needs the whole
+/// e2e and a hosted check (FIN-640).
+priv const WRANGLER: str = "miniflare under wrangler 4.145: dev, e2e and deploy tooling, not in the Worker; wrangler 4.167 bump is FIN-640"
+
+pub const NPM_IGNORED: [Ignored; 9] = [
+    // undici before 7.30.1, in miniflare
+    Ignored { lock: ".", id: "GHSA-2m5v-pch6-74hx", reason: WRANGLER },
+    Ignored { lock: ".", id: "GHSA-4w7w-5xrc-9h26", reason: WRANGLER },
+    Ignored { lock: ".", id: "GHSA-qrxm-fqhp-jwvm", reason: WRANGLER },
+    Ignored { lock: ".", id: "GHSA-xjj6-f33q-929c", reason: WRANGLER },
+    Ignored { lock: ".", id: "GHSA-4qv8-2p9j-2685", reason: WRANGLER },
+    Ignored { lock: ".", id: "GHSA-f72v-6w45-q472", reason: WRANGLER },
+    Ignored { lock: ".", id: "GHSA-9fm3-97px-rjf6", reason: WRANGLER },
+    Ignored { lock: ".", id: "GHSA-55wc-3pg8-jfw6", reason: WRANGLER },
+    // sharp before 0.35.5 (librsvg), in miniflare's local Images
+    Ignored { lock: ".", id: "GHSA-wq5f-xc86-pv6w", reason: WRANGLER },
+]
+
+/// `cargo xtask audit`.
+pub fn run(args: [str]) needs { task.All } fails { base.Oops } {
+    if !(args.is_empty()) { fail base.oops("audit takes no arguments, not ${sh.quoted_all(args)}") }
+    let root = fragment.devstack.repo_root()
+    deny_is_pinned()?
+    let failed: Vec<str> = []
+    for ws in RUST_WORKSPACES {
+        if (try rust(root, ws)) is .Err(e) {
+            failed.push("$ws/Cargo.lock: $e")
+        }
+    }
+    let tools = paths.join(root, fragment.devstack.TOOLS_DIR)
+    let node = fragment.devstack.node.locate(tools) catch { e => fail base.oops("$e") }
+    let pnpm = fragment.devstack.pnpm.locate(tools) catch { e => fail base.oops("$e") }
+    let cache = paths.join(root, fragment.devstack.CACHE_DIR)
+    for lock in NPM_LOCKS {
+        if (try npm(node, cache, root, lock)) is .Err(e) {
+            failed.push("$lock/package-lock.json: $e")
+        }
+    }
+    for lock in PNPM_LOCKS {
+        if (try pnpm_lock(node, pnpm, cache, root, lock)) is .Err(e) {
+            failed.push("$lock/pnpm-lock.yaml: $e")
+        }
+    }
+    let locks = RUST_WORKSPACES.len() + NPM_LOCKS.len() + PNPM_LOCKS.len()
+    if !failed.is_empty() {
+        fail base.oops("${failed.len()} of $locks locks have findings (docs/security/dependency-scanning.md says how each is handled):\n  ${std.text.join(failed, "\n  ")}")
+    }
+    os.line("audit: $locks locks (Cargo.lock, package-lock.json, pnpm-lock.yaml) hold no advisory but their ignore lists'")
+
+}
+
+priv fn deny_is_pinned() needs { task.All } fails { base.Oops } {
+    let install = "cargo install --locked cargo-deny --version $CARGO_DENY_VERSION"
+    let out = sh.output(proc.Command.new("cargo").args(["deny", "--version"]).stdin(proc.Stdio.Null)) catch { e => fail base.within(e, "could not run cargo deny: $install") }
+    let version = sh.text(out.stdout)
+    if !(out.status.success()) { fail base.oops("cargo deny is not installed: $install") }
+    if !(base.trim(version) == "cargo-deny $CARGO_DENY_VERSION") { fail base.oops("audit runs cargo-deny $CARGO_DENY_VERSION, not ${base.quoted(base.trim(version))}: $install") }
+
+}
+
+/// One workspace's lock, by cargo-deny with its deny.toml; its report goes
+/// to the terminal as it comes.
+priv fn rust(root: str, ws: str) needs { task.All } fails { base.Oops } {
+    let status = sh.status(proc.Command.new("cargo")
+        .args(deny_args(paths.join(root, ws)))
+        .stdin(proc.Stdio.Null)) catch { e => fail base.within(e, "run cargo deny") }
+    if !(status.success()) { fail base.oops("cargo deny check advisories failed ($status): its report is above") }
+    os.line("audit: $ws/Cargo.lock: no advisory but deny.toml's ignore list")
+
+}
+
+/// cargo-deny's arguments for the workspace in `dir`. `--locked`: its
+/// `cargo metadata` and `cargo fetch` must read the committed lock as it is,
+/// and fail on one that no longer matches its manifests, never rewrite it
+/// and scan what is not committed.
+priv fn deny_args(dir: str) -> Vec<str> {
+    ["deny", "--locked", "--manifest-path", paths.join(dir, "Cargo.toml"), "--workspace", "--config", paths.join(dir, "deny.toml"), "check", "--show-stats", "advisories"]
+}
+
+/// npm audit's arguments. `--include=dev`: dev dependencies build and
+/// deploy what ships, and npm drops them by default under
+/// NODE_ENV=production, which a shell or a CI runner may set.
+priv const NPM_AUDIT_ARGS: [str; 4] = ["audit", "--json", "--package-lock-only", "--include=dev"]
+
+/// One package-lock.json, by npm audit, held to `NPM_IGNORED`.
+priv fn npm(node: fragment.devstack.node.Node, cache: str, root: str, lock: str) needs { task.All } fails { base.Oops } {
+    let npm = node.script(node.npm_cli, cache) catch { e => fail base.oops("$e") }
+    let out = sh.output(npm
+        .args(NPM_AUDIT_ARGS)
+        .env("npm_config_cache", paths.join(cache, "npm"))
+        .env("npm_config_update_notifier", "false")
+        .current_dir(paths.join(root, lock))
+        .stdin(proc.Stdio.Null)
+        .stderr(proc.Stdio.Inherit)) catch { e => fail base.within(e, "run npm audit") }
+    // npm exits 1 when it finds any advisory; its report says which
+    let report: std.json.Value = sh.json_bytes(out.stdout) catch { e => fail base.within(e, "npm audit (${out.status}) printed no JSON report") }
+    held("$lock/package-lock.json", lock, advisories(report)?)?
+}
+
+/// pnpm audit's arguments: its report as JSON. It audits dev dependencies
+/// unless told not to (`--prod`), NODE_ENV=production or not.
+priv const PNPM_AUDIT_ARGS: [str; 3] = ["audit", "--json", "--config.update-notifier=false"]
+
+/// One pnpm-lock.yaml, by pnpm audit (the lock alone: no node_modules),
+/// held to `NPM_IGNORED`.
+priv fn pnpm_lock(node: fragment.devstack.node.Node, pnpm: fragment.devstack.pnpm.Pnpm, cache: str, root: str, lock: str) needs { task.All } fails { base.Oops } {
+    let running = node.running(pnpm.bin, cache) catch { e => fail base.oops("$e") }
+    let out = sh.output(running
+        .args(PNPM_AUDIT_ARGS)
+        .current_dir(paths.join(root, lock))
+        .stdin(proc.Stdio.Null)
+        .stderr(proc.Stdio.Inherit)) catch { e => fail base.within(e, "run pnpm audit") }
+    // pnpm exits 1 when it finds any advisory, and prints no report when
+    // the registry does not answer (its error is on stderr, above)
+    let report: std.json.Value = sh.json_bytes(out.stdout) catch { e => fail base.within(e, "pnpm audit (${out.status}) printed no JSON report") }
+    held("$lock/pnpm-lock.yaml", lock, pnpm_advisories(report)?)?
+}
+
+/// A lock's advisories (`file` names it), each printed, held to
+/// `NPM_IGNORED`'s entries for `lock`.
+priv fn held(file: str, lock: str, found: sorted.Set<(str, str)>) needs { task.All } fails { base.Oops } {
+    let verdict = judge(lock, found, NPM_IGNORED)
+    for (id, package) in found.list() {
+        match seq.find(NPM_IGNORED, { i => i.lock == lock && i.id == id }) {
+            .Some(i) => os.line("audit: $file: ignored $id in $package: ${i.reason}"),
+            .None => os.line("audit: $file: FOUND   $id in $package"),
+        }
+    }
+    let problems = []
+    if !verdict.new.is_empty() {
+        let named: Vec<str> = verdict.new.map({ pair => let (id, p) = pair; "$id in $p (https://github.com/advisories/$id)" })
+        problems.push("advisories not on NPM_IGNORED (xtask/src/audit.rs): ${std.text.join(named, ", ")}")
+    }
+    if !verdict.stale.is_empty() {
+        problems.push("NPM_IGNORED names advisories this lock no longer holds; remove them: ${std.text.join(verdict.stale, ", ")}")
+    }
+    if !(problems.is_empty()) { fail base.oops("${std.text.join(problems, "; ")}") }
+    os.line("audit: $file: no advisory but NPM_IGNORED's")
+
+}
+
+/// Each advisory npm audit's report names (v2, npm 7 and on), with the
+/// package it is in: a vulnerability's `via` lists advisories (objects) and
+/// the packages it has them through (names), and the names add nothing.
+priv fn advisories(report: std.json.Value) -> sorted.Set<(str, str)> fails { base.Oops } {
+    if report.get_view("error") is .Some(error) {
+        fail base.oops("npm audit failed: ${error.encode()}")
+    }
+    if js.at(report, "auditReportVersion").as_i64() != .Some(2) { fail base.oops("npm audit's report is not version 2: ${base.first_chars(report.encode(), 200)}") }
+    let vulnerabilities = js.object(js.at(report, "vulnerabilities")) ?? fail base.oops("npm audit's report has no vulnerabilities map")
+    let found: sorted.Set<(str, str)> = sorted.Set.new()
+    for (package, entry) in vulnerabilities.pairs() {
+        let via = js.array(js.at(entry, "via")) ?? fail base.oops("$package's entry has no via list")
+        for advisory in via.filter({ v => js.object(v).is_some() }) {
+            let url = js.at(advisory, "url").as_str().map({ move u => u.clone() }) ?? fail base.oops("an advisory on $package has no url: ${advisory.encode()}")
+            let id = base.last_part(url, "/")
+            if !id.starts_with("GHSA-") { fail base.oops("an advisory on $package names no GHSA id: $url") }
+            let _ = found.insert((id, package.clone()))
+        }
+    }
+    found
+}
+
+/// Each advisory pnpm audit's report names, with the package it is in: its
+/// `advisories`, keyed by the registry's own number, each naming its
+/// GitHub advisory id and its package (`module_name`).
+priv fn pnpm_advisories(report: std.json.Value) -> sorted.Set<(str, str)> fails { base.Oops } {
+    if report.get_view("error") is .Some(error) {
+        fail base.oops("pnpm audit failed: ${error.encode()}")
+    }
+    let advisories = js.object(js.at(report, "advisories")) ?? fail base.oops("pnpm audit's report has no advisories map: ${base.first_chars(report.encode(), 200)}")
+    let found: sorted.Set<(str, str)> = sorted.Set.new()
+    for (key, advisory) in advisories.pairs() {
+        let package = js.at(advisory, "module_name").as_str().map({ move p => p.clone() }) ?? fail base.oops("advisory $key names no package")
+        let id = js.word(advisory, "github_advisory_id")
+        if !id.starts_with("GHSA-") { fail base.oops("advisory $key on $package names no GHSA id") }
+        let _ = found.insert((id, package))
+    }
+    found
+}
+
+/// What a lock's findings come to under the ignore list.
+@derive(Eq)
+priv struct Verdict {
+    /// advisories found that `lock` may not hold
+    priv new: Vec<(str, str)>,
+    /// ignore entries for `lock` that nothing found
+    priv stale: Vec<str>,
+}
+
+priv fn judge(lock: str, found: sorted.Set<(str, str)>, ignored: [Ignored]) -> Verdict {
+    let mine: sorted.Set<str> = sorted.Set.of(seq.keep(ignored, { i => i.lock == lock }).map({ i => i.id.clone() }))
+    let new = found.list().filter({ pair => !mine.contains(pair.0) })
+    let held: sorted.Set<str> = sorted.Set.of(found.list().map({ pair => pair.0.clone() }))
+    let stale = mine.list().filter({ id => !held.contains(id) })
+    Verdict { new, stale }
+}
+

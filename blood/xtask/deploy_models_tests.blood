@@ -1,0 +1,377 @@
+/// A deployment's models, and the small fields of its config that reach
+/// the cell's variables.
+namespace fragment.xtask.deploy
+
+/// The Worker's config of p5 on a config of the tree's, and what it binds.
+priv fn cell_and_bound(file: str) -> (std.json.Value, fragment.devstack.store.Bound) needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let d = load(paths.join(fragment.devstack.repo_root(), file))?
+    (cell_of(d, names(d, .Some("p5"))?)?, bound(d)?)
+}
+
+/// What a dollar price a million tokens is in the price book, a call
+/// through OpenRouter paid with its own fee in it.
+priv fn ceiling(per_million: std.json.Value) -> i64 fails { base.Oops } {
+    let dollars = js.read<f64>(per_million) catch { e => fail base.oops("$e") }
+    let bp = fragment.core.price.limits.BP
+    let paid = (bp + fragment.core.price.defaults.OPENROUTER_FEE_BP).to_i64()
+    (dollars * 1e6).round().to_i64() * paid / (bp + fragment.core.price.limits.CREDITS_FEE_BP_DEFAULT).to_i64()
+}
+
+/// What a branch deployment is refused with when its `models` are these;
+/// nothing when it is not.
+priv fn with_models(models: std.json.Value) -> str {
+    let d = deployment(.None, .None)
+    d.models = .Some(models.clone())
+    said(try checked(d))
+}
+
+/// A config's `cheap` slot, Finite Private's, with `extra`'s fields in place
+/// of its own.
+priv fn cheap_with(extra: std.json.Value) -> std.json.Value {
+    let r = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://finite-private.finite.containers.tinfoil.dev/v1")),
+        ("key", js.text("fragment-finite-private-key")),
+        ("model", js.text("glm-5-3-flash")),
+    ])
+    for (name, value) in js.members(extra) { js.put(mut r, name, value.clone()) }
+    js.obj([("cheap", r)])
+}
+
+/// A `cheap` slot on OpenRouter, under this ceiling.
+priv fn on_openrouter(max_price: std.json.Value) -> std.json.Value {
+    cheap_with(js.obj([
+        ("base_url", js.text("https://openrouter.ai/api/v1")),
+        ("key", js.text("fragment-openrouter-key")),
+        ("model", js.text("deepseek/deepseek-v4.1-flash")),
+        ("body", js.obj([("provider", js.obj([("zdr", js.yes(true)), ("max_price", max_price.clone())]))])),
+    ]))
+}
+
+/// A `fallback` slot on Tinfoil, at this list price.
+priv fn on_tinfoil(price: std.json.Value) -> std.json.Value {
+    js.obj([
+        ("fallback", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://inference.tinfoil.sh/v1")),
+            ("key", js.text("fragment-tinfoil-api-key")),
+            ("model", js.text("deepseek-v4-1-flash")),
+            ("price", price.clone()),
+        ])),
+    ])
+}
+
+/// Finite's own deployment's `models` (deploy/example.jsonc; decision
+/// 61): its tiers on GLM-5.3 Flash through OpenRouter, each naming its
+/// key, which is bound for each slot (one secret, two bindings) and is
+/// nowhere in the cell's variable, and its provider routing, which is,
+/// under the ceiling the price book charges; its fallback and vision on
+/// Workers AI's DeepSeek V4.1 Flash. A preview's (deploy/e2e.jsonc) names
+/// its transcription slot alone: its tiers are on Workers AI, and it
+/// needs no OpenRouter key to deploy.
+test "a deployments models bind their keys and render without them" {
+    provide { task.Host, rusqlite.Raw } {
+        let (cell, b) = cell_and_bound("deploy/example.jsonc")?
+        let models: std.json.Value = sh.json(js.word(js.at(cell, "vars"), "FRAGMENT_MODELS"))?
+        let routing = js.obj([
+            ("provider", js.obj([
+                ("zdr", js.yes(true)),
+                ("sort", js.text("throughput")),
+                ("require_parameters", js.yes(true)),
+                ("quantizations", js.list([js.text("fp8"), js.text("bf16")])),
+                ("max_price", js.obj([("prompt", js.of(0.15f64)), ("completion", js.of(0.5f64))])),
+            ])),
+        ])
+        let routed = js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://openrouter.ai/api/v1")),
+            ("model", js.text("z-ai/glm-5.3-flash")),
+            ("body", routing.clone()),
+        ])
+        let flash = js.obj([("provider", js.text("workers_ai")), ("model", js.text("@cf/deepseek-ai/deepseek-v4.1-flash-1017"))])
+        let whisper = js.obj([
+            ("provider", js.text("workers_ai")),
+            ("model", js.text("@cf/openai/whisper-large-v3-turbo")),
+            ("price", js.obj([("neurons_a_minute", js.of(46.63f64))])),
+        ])
+        let listed = fragment.core.models.legacy(js.obj([
+            ("cheap", routed.clone()),
+            ("medium", routed.clone()),
+            ("fallback", flash.clone()),
+            ("vision", flash.clone()),
+            ("transcription", whisper.clone()),
+        ]))?
+        assert models == listed // no key in the cell's variable, the routing in it, as routes over slots, its transcription slot as named
+        assert js.at(models, "transcription") == whisper
+        assert js.items(js.at(models, "routes")).map({ r => js.word(r, "name") }) == ["cheap", "medium"]
+        let parsed = fragment.core.models.Models.parse(.Some(std.json.encode(models)), fragment.core.price.book.PriceBook.defaults(), false)?
+        assert parsed.slots[parsed.routes[parsed.default].slot].upstream.model() == fragment.core.models.OPENROUTER_FLASH
+        // the ceiling OpenRouter routes under is the one the price book charges, with OpenRouter's fee
+        let priced = parsed.priced(fragment.core.price.book.PriceBook.defaults())
+        let row = base.must(seq.find(priced.models, { m => m.model == fragment.core.models.OPENROUTER_FLASH }), "it is priced").price
+        let max = js.at(js.at(routing, "provider"), "max_price")
+        assert row.input >= ceiling(js.at(max, "prompt"))? && row.cached_input >= row.input && row.cache_write >= row.input && row.output >= ceiling(js.at(max, "completion"))? // {row:?}
+        let bindings = js.items(js.at(cell, "secrets_store_secrets")).map({ b => (js.word(b, "binding"), js.word(b, "secret_name")) })
+        assert bindings.any({ b => b.0 == "MODEL_KEY_CHEAP" && b.1 == "fragment-openrouter-key" }) && bindings.any({ b => b.0 == "MODEL_KEY_MEDIUM" && b.1 == "fragment-openrouter-key" }) // {bindings:?}
+        assert !bindings.any({ b => b.0 == "MODEL_KEY_FALLBACK" || b.0 == "MODEL_KEY_VISION" }) // Workers AI needs no key
+        assert b.model_keys == [("cheap", "fragment-openrouter-key"), ("medium", "fragment-openrouter-key")]
+        // a deploy without the key is refused, naming it once, with both slots
+        let named = named_secrets(b)
+        assert named.filter({ n => n.1 == "fragment-openrouter-key" }).map({ n => n.0.clone() }) == ["models.cheap.key, models.medium.key"]
+        let listed = listed_as(named.filter({ n => n.1 != "fragment-openrouter-key" }).map({ n => n.1.clone() }))
+        let missing = fragment.devstack.store.missing(named, listed)
+        let said = refusal("/home/p/prod.jsonc", .Some(fragment.devstack.store.AccountStore { name: "fragment", id: "0f0e" }), missing)
+        assert said.contains("lacks 1 of the secrets") && said.contains("models.cheap.key, models.medium.key  cargo xtask secret set fragment-openrouter-key --config /home/p/prod.jsonc") // {said}
+
+        // the preview's: every tier on Workers AI, no key named or bound,
+        // and the transcription slot it names
+        let (cell, b) = cell_and_bound("deploy/e2e.jsonc")?
+        let models: std.json.Value = sh.json(js.word(js.at(cell, "vars"), "FRAGMENT_MODELS"))?
+        assert models == fragment.core.models.legacy(js.obj([("transcription", whisper.clone())]))? // the cell's defaults, every slot on Workers AI, transcribing on the Whisper it names
+        let parsed = fragment.core.models.Models.parse(.Some(std.json.encode(models)), fragment.core.price.book.PriceBook.defaults(), false)?
+        assert parsed == fragment.core.models.Models { transcription: parsed.transcription.clone(), ..fragment.core.models.Models.defaults() } // the cell's defaults
+        assert base.must(parsed.transcription.clone(), "it transcribes").upstream.model() == "@cf/openai/whisper-large-v3-turbo"
+        assert b.model_keys.is_empty() && !std.json.encode(cell).contains("MODEL_KEY_")
+    }
+}
+
+/// Goal: a deployment's `models` the cell would refuse, or whose key the
+/// deploy could not bind, is refused before anything is read or made,
+/// saying which slot and why; the fields it replaced are refused, naming
+/// it. Invalid: an unknown provider, an OpenAI-compatible API without a
+/// key's name (or with one that is no string, or no store name), a key
+/// on a Workers AI slot, a bad base URL, an unknown slot, an unpriced
+/// model (on OpenRouter, one whose slot names no whole ceiling),
+/// `models` no object, and `vision_model` or `fallback_model`. Valid: a
+/// slot alone, rendered with the rest the cell's, and any model on
+/// OpenRouter at its ceiling.
+test "a deployments models out of shape are refused" {
+    provide { task.Host, rusqlite.Raw } {
+        assert with_models(cheap_with(js.obj([]))) == "" // Finite Private's, as example.jsonc names it
+        assert with_models(cheap_with(js.obj([("provider", js.text("anthropic"))]))).contains("models.slots.cheap: its provider is workers_ai (a Workers AI model, through the gateway) or openai (an OpenAI-compatible API), not \"anthropic\"")
+        assert with_models(js.obj([("cheap", js.obj([("model", js.text("glm-5-3-flash"))]))])).contains("models.slots.cheap: its provider is workers_ai")
+        assert with_models(js.obj([
+            ("cheap", js.obj([
+                ("provider", js.text("openai")),
+                ("base_url", js.text("https://a.example/v1")),
+                ("model", js.text("glm-5-3-flash")),
+            ])),
+        ])).contains("models.slots.cheap: an OpenAI-compatible API names its key")
+        assert with_models(cheap_with(js.obj([("key", js.of(7i64))]))).contains("models.slots.cheap: its key is its secret's name in the store, a string")
+        assert with_models(cheap_with(js.obj([("key", js.text("~/.config/fragment/secrets/finite-private"))]))).contains("models.cheap.key is \"~/.config/fragment/secrets/finite-private\", which is no Secrets Store secret's name")
+        assert with_models(js.obj([
+            ("vision", js.obj([
+                ("provider", js.text("workers_ai")),
+                ("model", js.text("@cf/deepseek-ai/deepseek-v4.1-flash-1017")),
+                ("key", js.text("fragment-finite-private-key")),
+            ])),
+        ])).contains("models.slots.vision: only an OpenAI-compatible API (provider openai) names a key")
+        assert with_models(cheap_with(js.obj([("base_url", js.text("http://finite-private.finite.containers.tinfoil.dev/v1"))]))).contains("models.slots.cheap: base_url:")
+        assert with_models(cheap_with(js.obj([("base_url", js.text("http://127.0.0.1:4810/v1"))]))).contains("models.slots.cheap: base_url:")
+        assert with_models(cheap_with(js.obj([("base_url", js.text("https://finite-private.finite.containers.tinfoil.dev/v1/"))]))).contains("without a query or a trailing /")
+        assert with_models(cheap_with(js.obj([("model", js.text("glm-6"))]))).contains("models.slots.cheap: the model \"glm-6\" is not in the price book")
+        // a model on OpenRouter is priced at the ceiling its slot names: any id, none without one
+        assert with_models(on_openrouter(js.obj([("prompt", js.of(0.15f64)), ("completion", js.of(0.5f64))]))) == "" // an id the book has no row for, at its ceiling
+        assert with_models(cheap_with(js.obj([
+            ("base_url", js.text("https://openrouter.ai/api/v1")),
+            ("model", js.text("deepseek/deepseek-v4.1-flash")),
+            ("body", js.obj([("provider", js.obj([("zdr", js.yes(true))]))])),
+        ]))).contains("models.slots.cheap: a model on OpenRouter is priced at the ceiling its calls route under: name it in body.provider.max_price")
+        assert with_models(on_openrouter(js.obj([("prompt", js.of(0.15f64))]))).contains("models.slots.cheap: body.provider.max_price.completion is the dollars a million tokens")
+        for base_url in ["https://OPENROUTER.AI/api/v1", "https://openrouter.ai:443/api/v1", "https://eu.openrouter.ai/api/v1"] {
+            assert with_models(cheap_with(js.obj([("base_url", js.of(base_url)), ("model", js.text("anthropic/claude-opus-5.5"))]))).contains("models.slots.cheap: a model on OpenRouter is priced at the ceiling its calls route under")
+        }
+        // a list of routes is checked as the cell checks it
+        assert with_models(js.obj([
+            ("routes", js.list([])),
+            ("default", js.text("cheap")),
+            ("slots", js.obj([("cheap", js.obj([("provider", js.text("workers_ai")), ("model", js.text("@cf/zai-org/glm-5.3"))]))])),
+        ])).contains("models.routes: 1 to 8 routes, the ones people pick, not 0")
+        assert with_models(js.list([])).contains("models is an object")
+        // a body: the API's own fields, rendered as named; one the cell refuses, refused here
+        assert with_models(cheap_with(js.obj([("body", js.text("zdr"))]))).contains("body is a JSON object of the fields every call to this API carries")
+        assert with_models(cheap_with(js.obj([("body", js.obj([("max_tokens", js.of(64i64))]))]))).contains("models.slots.cheap: body names max_tokens, which the route writes itself")
+        assert with_models(cheap_with(js.obj([("body", js.obj([("x", js.of(std.text.repeat("a", 4096)))]))]))).contains("models.slots.cheap: body is 4104 bytes of JSON, past 4096")
+        let big = js.at(cheap_with(js.obj([("body", js.obj([("x", js.of(std.text.repeat("a", 2500)))]))])), "cheap")
+        assert with_models(js.obj([("cheap", big.clone()), ("medium", big.clone())])).contains("past a Workers variable's 5000: shorten the slots' bodies")
+        assert with_models(cheap_with(js.obj([("body", js.obj([("provider", js.obj([("zdr", js.yes(true))]))]))]))) == "" // a body within its bounds
+        // a model off OpenRouter at the list price its slot names (the private tier's fallback, Tinfoil's)
+        let listed = js.obj([
+            ("input", js.of(0.65f64)),
+            ("cached_input", js.of(0.13f64)),
+            ("output", js.of(1.45f64)),
+        ])
+        assert with_models(on_tinfoil(listed)) == "" // an id the book has no row for, at the price its slot names
+        assert with_models(on_tinfoil(js.obj([("input", js.of(0.65f64))]))).contains("models.slots.fallback: price.output is the dollars a million tokens its API lists, from 0 to 1000, not nothing")
+        assert with_models(on_tinfoil(js.obj([("input", js.of(-1i64)), ("output", js.of(1.45f64))]))).contains("models.slots.fallback: price.input is the dollars a million tokens its API lists, from 0 to 1000, not -1")
+        let priced_twice = on_openrouter(js.obj([("prompt", js.of(0.15f64)), ("completion", js.of(0.5f64))]))
+        js.set(mut priced_twice, ["cheap", "price"], listed.clone())
+        assert with_models(priced_twice).contains("models.slots.cheap: a model on OpenRouter is priced at its ceiling (body.provider.max_price), not a price of its own")
+        // a slot alone: rendered as the routes it meant, the rest the default config's
+        let v = example("deploy/e2e.jsonc")?
+        js.set(mut v, ["models"], js.obj([("fallback", js.obj([("provider", js.text("workers_ai")), ("model", js.text("@cf/zai-org/glm-5.3"))]))]))
+        let d = load(config_file("models-fallback", v)?)?
+        let n = names(d, .Some("p5"))?
+        let vars = js.at(cell_of(d, n)?, "vars")
+        let alone = js.obj([("fallback", js.obj([("provider", js.text("workers_ai")), ("model", js.text("@cf/zai-org/glm-5.3"))]))])
+        assert js.word(vars, "FRAGMENT_MODELS") == std.json.encode(fragment.core.models.legacy(alone)?) // and no transcription slot: none named
+        let parsed = fragment.core.models.Models.parse(js.at(vars, "FRAGMENT_MODELS").as_str(), fragment.core.price.book.PriceBook.defaults(), false)?
+        assert parsed.transcription == .None // a config naming no transcription slot transcribes nothing
+        // Tinfoil's, its price in the cell's variable and its key bound for its slot alone
+        js.put(mut v, "models", on_tinfoil(listed))
+        let d = load(config_file("models-tinfoil", v)?)?
+        let cell = cell_of(d, n)?
+        let models: std.json.Value = sh.json(js.word(js.at(cell, "vars"), "FRAGMENT_MODELS"))?
+        assert js.at(js.at(models, "slots"), "fallback") == js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://inference.tinfoil.sh/v1")),
+            ("model", js.text("deepseek-v4-1-flash")),
+            ("price", listed.clone()),
+        ]) // no key in the cell's variable, the price in it
+        assert bound(d)?.model_keys == [("fallback", "fragment-tinfoil-api-key")]
+        // a transcription slot on an OpenAI-compatible API (a box's own
+        // server): its price in the cell's variable, its key bound for it alone
+        let stt = js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://stt.example.internal/v1")),
+            ("model", js.text("whisper-large-v3")),
+            ("price", js.obj([("audio_minute", js.of(0.006f64))])),
+        ])
+        let keyed = stt.clone()
+        js.set(mut keyed, ["key"], js.text("fragment-transcription-key"))
+        js.set(mut v, ["models"], js.obj([("transcription", keyed.clone())]))
+        let d = load(config_file("models-transcription", v)?)?
+        let cell = cell_of(d, n)?
+        let models: std.json.Value = sh.json(js.word(js.at(cell, "vars"), "FRAGMENT_MODELS"))?
+        assert js.at(models, "transcription") == stt // no key in the cell's variable, the price in it
+        assert bound(d)?.model_keys == [("transcription", "fragment-transcription-key")]
+        assert with_models(js.obj([("transcription", stt.clone())])).contains("models.transcription: an OpenAI-compatible API names its key")
+        let plain = keyed.clone()
+        js.set(mut plain, ["base_url"], js.text("http://stt.example.internal/v1"))
+        assert with_models(js.obj([("transcription", plain.clone())])).contains("models.transcription: base_url:")
+        assert with_models(js.obj([
+            ("transcription", js.obj([("provider", js.text("workers_ai")), ("model", js.text("@cf/openai/whisper-large-v3-turbo"))])),
+        ])).contains("models.transcription: price is {\"neurons_a_minute\"")
+        assert with_models(js.obj([
+            ("transcription", js.obj([
+                ("provider", js.text("workers_ai")),
+                ("model", js.text("@cf/openai/whisper-large-v3-turbo")),
+                ("price", js.obj([("neurons_a_minute", js.of(46.63f64))])),
+                ("key", js.text("k")),
+            ])),
+        ])).contains("models.transcription: only an OpenAI-compatible API (provider openai) names a key")
+        assert with_models(js.obj([
+            ("transcription", js.obj([
+                ("provider", js.text("workers_ai")),
+                ("model", js.text("@cf/openai/whisper-large-v3-turbo")),
+                ("price", js.obj([("neurons_a_minute", js.of(46.63f64))])),
+                ("private", js.yes(true)),
+            ])),
+        ])).contains("models.transcription: Workers AI and OpenRouter are not private")
+        // Tinfoil's Whisper, private, at its price a request: as preview names it
+        let ears = js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://inference.tinfoil.sh/v1")),
+            ("model", js.text("whisper-large-v3-turbo")),
+            ("price", js.obj([("request", js.of(0.01f64))])),
+            ("private", js.yes(true)),
+        ])
+        js.set(mut ears, ["key"], js.text("fragment-tinfoil-api-key"))
+        assert with_models(js.obj([("transcription", ears.clone())])) == "" // a private slot on a confidential API
+        // a private tier whose fallback is not private is refused before anything is made (Paul, 2026-10-22)
+        let private = cheap_with(js.obj([("private", js.yes(true))]))
+        js.set(mut private, ["vision"], js.at(private, "cheap"))
+        js.set(mut private, ["fallback"], js.obj([("provider", js.text("workers_ai")), ("model", js.text("@cf/deepseek-ai/deepseek-v4.1-flash-1017"))]))
+        assert with_models(private.clone()).contains("models.slots.fallback: the route cheap is private, and its agents' failures and stalls reach fallback")
+        js.set(mut private, ["fallback"], js.at(on_tinfoil(listed), "fallback"))
+        js.set(mut private, ["fallback", "private"], js.yes(true))
+        assert with_models(private) == "" // the private tier: every slot its calls reach private
+        // the fields it replaced
+        for (field, now) in [("vision_model", "models.vision"), ("fallback_model", "models.fallback")] {
+            let v = v.clone()
+            js.put(mut v, field, js.text("@cf/deepseek-ai/deepseek-v4.1-flash-1017"))
+            let refused = said(try load(config_file(field, v)?))
+            assert refused.contains("$field is gone; name it as $now") // {refused}
+        }
+    }
+}
+
+/// The support link a person whose computer will not start is shown:
+/// an https page or a mailto address, refused before a deploy
+/// otherwise; named, it is the cell's `FRAGMENT_SUPPORT_URL`.
+test "a support link is checked and rendered" {
+    provide { task.Host, rusqlite.Raw } {
+        let d = deployment(.None, .None)
+        assert (try checked(Deployment { support_url: .Some("https://help.example.dev"), ..d.clone() })).is_ok() && (try checked(Deployment { support_url: .Some("mailto:help@example.dev"), ..d.clone() })).is_ok() && (try checked(Deployment { support_url: .None, ..d.clone() })).is_ok()
+        let refused = said(try checked(Deployment { support_url: .Some("javascript:alert(1)"), ..d.clone() }))
+        assert refused.contains("support_url: \"javascript:alert(1)\" is no https: page or mailto: address") // {refused}
+        let v = example("deploy/e2e.jsonc")?
+        js.set(mut v, ["support_url"], js.text("mailto:help@example.dev"))
+        let d = load(config_file("support-named", v)?)?
+        let n = names(d, .Some("p5"))?
+        assert js.at(js.at(cell_of(d, n)?, "vars"), "FRAGMENT_SUPPORT_URL") == js.of("mailto:help@example.dev")
+    }
+}
+
+test "a changelog fragment is checked and rendered" {
+    provide { task.Host, rusqlite.Raw } {
+        let d = deployment(.None, .None)
+        assert (try checked(Deployment { changelog_fragment: .None, ..d.clone() })).is_ok()
+        assert (try checked(Deployment { changelog_fragment: .Some("changelog--k3x9"), ..d.clone() })).is_ok()
+        assert (try checked(Deployment { changelog_fragment: .Some("https://changelog--k3x9.finite.place"), ..d.clone() })).is_ok()
+        let refused = said(try checked(Deployment { changelog_fragment: .Some("javascript:alert(1)"), ..d.clone() }))
+        assert refused.contains("changelog_fragment:") // {refused}
+        let v = example("deploy/e2e.jsonc")?
+        js.set(mut v, ["changelog_fragment"], js.text("changelog--k3x9"))
+        let d = load(config_file("changelog-named", v)?)?
+        let n = names(d, .Some("p5"))?
+        assert js.at(js.at(cell_of(d, n)?, "vars"), "FRAGMENT_CHANGELOG_FRAGMENT") == js.of("changelog--k3x9")
+    }
+}
+
+/// A person's upload bound: the zone's, named or the default (no
+/// variable), refused before a deploy past a blob's or at 0; named, it
+/// is the cell's `FRAGMENT_UPLOAD_MAX_BYTES`.
+test "an upload bound is checked and rendered" {
+    provide { task.Host, rusqlite.Raw } {
+        let d = deployment(.None, .None)
+        let most = fragment.proto.limits.BLOB_MAX_BYTES
+        assert (try checked(Deployment { upload_max_bytes: .Some(200_000_000), ..d.clone() })).is_ok() && (try checked(Deployment { upload_max_bytes: .Some(most), ..d.clone() })).is_ok() && (try checked(Deployment { upload_max_bytes: .None, ..d.clone() })).is_ok()
+        for refused in [0u64, most + 1] {
+            let said = said(try checked(Deployment { upload_max_bytes: .Some(refused), ..d.clone() }))
+            assert said.contains("upload_max_bytes: $refused is not 1 to $most bytes") // {said}
+        }
+        let v = example("deploy/e2e.jsonc")?
+        let d = load(config_file("upload-default", v)?)?
+        let n = names(d, .Some("p5"))?
+        assert js.at(js.at(cell_of(d, n)?, "vars"), "FRAGMENT_UPLOAD_MAX_BYTES").is_null() // the default names none
+        js.set(mut v, ["upload_max_bytes"], js.of(200_000_000i64))
+        let d = load(config_file("upload-named", v)?)?
+        assert js.at(js.at(cell_of(d, n)?, "vars"), "FRAGMENT_UPLOAD_MAX_BYTES") == js.of("200000000")
+    }
+}
+
+/// The operator's egress allowlist: none by default (no variable), and
+/// one that would open the deployment's own hosts or loopback refused
+/// before a deploy; named, it is the cell's `FRAGMENT_EGRESS_ALLOW`.
+test "an egress allowlist is checked and rendered" {
+    provide { task.Host, rusqlite.Raw } {
+        let v = example("deploy/e2e.jsonc")?
+        let d = load(config_file("egress-default", v)?)?
+        let n = names(d, .Some("p5"))?
+        assert js.at(js.at(cell_of(d, n)?, "vars"), "FRAGMENT_EGRESS_ALLOW").is_null() // the default names none
+        js.set(mut v, ["egress_allow"], js.list([js.text("*.corp.internal"), js.text("10.20.0.0/16"), js.text("100.101.102.103")]))
+        let d = load(config_file("egress-named", v)?)?
+        let rendered = js.word(js.at(cell_of(d, n)?, "vars"), "FRAGMENT_EGRESS_ALLOW")
+        assert rendered == "*.corp.internal,10.20.0.0/16,100.101.102.103"
+        // as the cell reads it back at its start
+        let read = fragment.core.egress.Allow.from_var(.Some(rendered.clone()), n.platform_host, n.suffix)?
+        assert !read.is_empty() && read.celld().starts_with("*.corp.internal,10.20.0.0/16,100.101.102.103/32,!") // {}
+        for (entry, why) in [("127.0.0.0/8", "loopback"), ("p5.finite.place", "the platform's own"), ("*.finite.place", "the platform's own"), ("wiki:80", "no host name")] {
+            js.set(mut v, ["egress_allow"], js.list([js.of(entry)]))
+            let d = load(config_file("egress-refused", v)?)?
+            let refused = said(try egress_allow(d, n))
+            assert refused.starts_with("egress_allow: ") && refused.contains(why) // {entry}: {refused}
+        }
+    }
+}

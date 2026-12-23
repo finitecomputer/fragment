@@ -1,0 +1,178 @@
+/// The folder's journal (`.fragment/state.json`), its lock, and atomic writes.
+namespace fragment.cli.sync.journal
+
+/// stat cache v3: content sha + last-seen remote commit per path.
+/// Anything else (or a v2 file from the old engine) reads as fresh —
+/// corrupt or old states never wedge the folder.
+@derive(Default)
+pub struct SyncState {
+    pub schema_version: u32, // 3
+    pub name: str,
+    /// url-form repo identity this folder last synced against, plus the
+    /// fragment host it synced through. The mirror trusts the journal to
+    /// mean "same world": a journal from another (a recreated fragment, or
+    /// the same name on another host) makes every file look remotely
+    /// changed, and the pull mirrors the wrong world over the folder.
+    /// None on old journals; bound on the first sync.
+    pub host: Option<str>,
+    pub repo: Option<str>,
+    /// by path, in order: the journal serializes the same for the same
+    /// state, so an unchanged one is recognized and not written again. A
+    /// key that is not a repo path makes the journal unreadable, so it
+    /// starts fresh.
+    pub files: sorted.Map<fragment.proto.RepoPath, FileState>,
+}
+
+impl std.Json for SyncState {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let by_path = js.Out.new()
+        for (path, st) in x.files.entries_view() {
+            by_path.field(path.as_str(), st)
+        }
+        let o = js.Out.new()
+        o.field("schemaVersion", x.schema_version)
+        o.field("name", x.name)
+        o.field("host", x.host)
+        o.field("repo", x.repo)
+        o.raw("files", by_path.text())
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        SyncState.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        // in the struct's order, so the first that is missing is the one serde names
+        let schema_version: u32 = f.need("schemaVersion")?
+        let name: str = f.need("name")?
+        let host: Option<str> = f.or("host", .None)?
+        let repo: Option<str> = f.or("repo", .None)?
+        let by_path: sorted.Map<str, FileState> = f.need("files")?
+        let pairs: Vec<(fragment.proto.RepoPath, FileState)> = []
+        for (path, st) in by_path.entries_view() {
+            pairs.push((fragment.proto.RepoPath.parse(path) catch { e => fail js.refused(at, "$e") }, st.clone()))
+        }
+        SyncState { schema_version, name, host, repo, files: sorted.Map.of(pairs) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a sync journal")
+    }
+}
+
+@derive(std.Json)
+pub struct FileState {
+    pub sha256: str,
+    pub size: u64,
+    pub mtime_ns: i64,
+    /// last commit SHA we saw touch this path (the listing's
+    /// last_commit_sha) — our per-file remote version marker
+    pub commit: str,
+}
+
+pub fn state_path(dir: str) -> str {
+    paths.join(paths.join(dir, ".fragment"), "state.json")
+}
+
+/// The single-watcher lock: an advisory flock on .fragment/sync.lock, held
+/// until `free`, or the process' end: stale by construction (the OS drops it
+/// when the holder dies).
+pub linear struct SyncLock { priv file: files.File } // the open file IS the lock
+
+pub fn SyncLock.acquire(dir: str) -> SyncLock needs { fcli.All } fails { fcli.Error } {
+    files.create_dir_all(paths.join(dir, ".fragment")) catch { e => fail fcli.own(e) }
+    let p = paths.join(paths.join(dir, ".fragment"), "sync.lock")
+    let f = files.create(p) catch { e => fail fcli.own(e) }
+    if !(f.try_lock() catch { _ => false }) {
+        f.close()
+        fail fcli.oops("another fragment sync holds this folder ($p). If that's wrong, no process should own it; otherwise stop it or use a different folder.")
+    }
+    SyncLock { file: f }
+}
+
+/// Lets another sync have the folder.
+pub fn SyncLock.free(move me: SyncLock) needs { fcli.All } {
+    let SyncLock { file } = move me
+    file.close()
+}
+
+pub fn load_state(dir: str, name: str) -> SyncState needs { fcli.All } fails { fcli.Error } {
+    read_state(dir, name)?.0
+}
+
+/// A sync can rebuild a bad journal. An offline recovery check cannot
+/// infer anything about local edits without a valid baseline.
+pub fn decode(bytes: [u8]) -> SyncState fails { fcli.Error } {
+    let state: SyncState = js.decode_bytes<SyncState>(bytes) catch { e => fail fcli.own(e) }
+    if state.schema_version != 3 {
+        fail fcli.oops("unknown sync journal version")
+    }
+    state
+}
+
+priv fn fresh(name: str) -> SyncState {
+    SyncState { schema_version: 3, name: name.clone(), host: .None, repo: .None, files: sorted.Map.new() }
+}
+
+/// The journal, and the bytes it was read from (`None` when there was
+/// none, or it was unreadable and starts fresh).
+pub fn read_state(dir: str, name: str) -> (SyncState, Option<Vec<u8>>) needs { fcli.All } fails { fcli.Error } {
+    let p = state_path(dir)
+    if !files.exists(p) {
+        return (fresh(name), .None)
+    }
+    let bytes = files.read(p) catch { e => fail fcli.own(e) }
+    match (try decode(bytes)) {
+        .Ok(s) => {
+            // a journal a sync named by its bare label wrote (`todo`, before
+            // a sync resolved it) is the same fragment's, named in full now
+            let bare = fragment.proto.split_fragment_name(name) is .Some((label, _)) && label == s.name
+            if s.name != name && !bare {
+                fail fcli.oops("directory is synced to fragment '${s.name}', not '$name'")
+            }
+            (SyncState { name: name.clone(), ..s.clone() }, .Some(bytes))
+        }
+        .Err(_) => {
+            os.warn("warning: $p unreadable or old format — rebuilding state")
+            (fresh(name), .None)
+        }
+    }
+}
+
+/// atomic write: tmp in the same directory (unique name), fsync, rename
+pub fn atomic_write(path: str, bytes: [u8]) needs { fcli.All } fails { fcli.Error } {
+    if paths.parent(path) is .Some(parent) {
+        files.create_dir_all(parent) catch { e => fail fcli.own(e) }
+    }
+    let tmp = partial_path(path)
+    whole_file(tmp, bytes) catch { e => fail fcli.own(e) }
+    files.rename(tmp, path) catch { e => fail fcli.own(e) }
+}
+
+priv fn whole_file(path: str, bytes: [u8]) needs { fcli.All } fails { os.Error } {
+    let f = files.create(path)?
+    defer f.close()
+    f.write_all(bytes)?
+    f.sync_all()?
+}
+
+/// Where `atomic_write` puts `path`'s bytes before the rename: beside it,
+/// named after its whole file name and a count of this process's writes,
+/// so files written at once never share one (`a.md` and `a.txt` did, by
+/// extension, when a pull wrote one file at a time). `syncable` leaves
+/// it out by its `.fragment-partial` mark.
+pub fn partial_path(path: str) -> str needs { fcli.All } {
+    let name = paths.file_name(path) ?? ""
+    let n = fcli.look({ s => s.writes.fetch_add(1, .Relaxed) })
+    paths.with_file_name(path, "$name.fragment-partial-${os.pid()}-$n")
+}
+
+/// Writes the journal, unless it is byte for byte what was read (`before`):
+/// a pass that changed nothing leaves the file alone, with no fsync'd
+/// rewrite.
+pub fn save_state(dir: str, state: SyncState, before: Option<Vec<u8>>) needs { fcli.All } fails { fcli.Error } {
+    let bytes = js.pretty_bytes(state)
+    if before is .Some(before) && before == bytes {
+        return
+    }
+    atomic_write(state_path(dir), bytes)?
+}

@@ -1,0 +1,17 @@
+{
+  "worker": "cell_worker",
+  "events": [
+    "fetch"
+  ],
+  "objects": {
+    "FragmentCell": "FragmentCell",
+    "PrincipalCell": "PrincipalCell",
+    "LedgerCell": "LedgerCell",
+    "VaultCell": "VaultCell",
+    "MigrationsCell": "MigrationsCell",
+    "RegistryCell": "RegistryCell",
+    "ComputerCell": "ComputerCell",
+    "SearchIndexCell": "SearchIndexCell"
+  },
+  "calls": {}
+}

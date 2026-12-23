@@ -1,0 +1,20 @@
+namespace fragment.core.card.meter
+
+priv fn price(book: fragment.core.price.book.PriceBook, ms: u64) -> fragment.core.price.book.Priced {
+    base.sure((try book.price(fragment.core.price.usage.Usage.Browser { ms })), "a browser's time is priced")
+}
+
+/// Goal: a shot is metered as Browser Rendering bills it: its session's
+/// time at $0.09 a browser hour (the price book's source), plus the
+/// margin, and a lost close is billed its session's inactivity timeout.
+/// Method: a typical two-second shot, an hour, and one whose close was lost.
+test "a shot is priced by the browser hour" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    assert price(book, billed_ms(2_000, true)) == fragment.core.price.book.Priced { list: 50, cost: 50, charge: 75 } // 2 s at $0.09 an hour: 50 µ$, 75 with the margin
+    assert price(book, 3_600_000) == fragment.core.price.book.Priced { list: 90_000, cost: 90_000, charge: 135_000 } // an hour lists at exactly $0.09
+    assert billed_ms(2_000, false) == 12_000
+    assert price(book, billed_ms(2_000, false)).list == 300 // 12 s
+    assert billed_ms(u64.MAX, false) == u64.MAX // saturates
+    let s = fragment.core.card.schedule.Shot { live: fragment.core.card.testing.A.clone(), since: fragment.core.card.testing.T0, attempt: 2 }
+    assert meter_ref("todo.ann@1790000000000", s) == "card:todo.ann@1790000000000:aaaaaaaaaaaa:${fragment.core.card.testing.T0}:2"
+}

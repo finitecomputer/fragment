@@ -1,0 +1,142 @@
+/// A fragment with reach has no share link and is not public (Paul,
+/// 2026-11-01, FIN-352): "as an extra safety right now we should disallow
+/// sharing for apps that have reach". Narrowed 2026-11-11: "this needs to
+/// only apply to public and anyone with the link. restricted will be used
+/// for brain sharing and brains really need those connections for
+/// workflows." The people its owner names, at any role, may use its keys,
+/// and the share sheet says so to its owner, once.
+///
+/// It has reach when it holds a secret (its jobs may send one to a host) or
+/// a door (a connector bound as one, doors.rs; an agent's SimpleX door,
+/// runs_on.rs). While it has reach its link does not open it
+/// (`Sharing::beyond`), whichever comes first:
+///
+/// - its link or public visibility is refused (403,
+///   `Reason::PrivateWhileReaching`);
+/// - giving it reach while its link opens it is refused (403,
+///   `Reason::UnshareFirst`): a secret set, a connector bound, an agent's
+///   door linked.
+///
+/// People named (added, given a role, invited, an invite's yes) are never
+/// refused, nor what narrows it (members only, deleting a secret,
+/// unlinking), and one opened by its link before the rule keeps serving as
+/// it was. Its owner's list rows and its status say it (`reach`), and the
+/// share sheet offers members only (share.rs). A public address is the
+/// same fragment's other origin, its members and visibility the same, so it
+/// is no sharing here. Temporary: docs/technical-debt-ledger.md.
+namespace fragment.cell.reach
+
+/// Why its link or public is refused.
+priv const PRIVATE: str = "it holds a key or a door, so for now it is not shared by link or made public: add people by name instead"
+
+/// Why its link or public is refused where the deployment shares nothing
+/// beyond its members (a private home's: `beyond_members`).
+priv const MEMBERS_ONLY_HERE: str = "nothing here is shared beyond its members: no link opens it and it is never public. Add people by name instead"
+
+/// Its link or public (`v`), refused where the deployment shares nothing
+/// beyond its members (`Config::shareable`, `permit::Shareable::allows`):
+/// the one check, as a fragment is made and as its visibility is set.
+/// What it was set to before is served as members only (`permit::
+/// Shareable::served`, fragment.rs `facts`).
+pub fn beyond_members(cfg: fragment.cell.config.Config, v: fragment.proto.Visibility) fails { fragment.cell.error.CellError } {
+    match cfg.shareable.allows(v) {
+        true => {},
+        false => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, MEMBERS_ONLY_HERE).because(fragment.proto.Reason.MembersOnlyHere),
+    }
+}
+
+/// Why reach is refused.
+priv const UNSHARE_FIRST: str = "it is shared by link or public, so for now it holds no key and no door: make it members only first (`fragment visibility <name> members`)"
+
+/// Whether it has reach: a secret, or a door.
+pub fn fragment.cell.fragment.FragmentCell.reaches(me: fragment.cell.fragment.FragmentCell) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.count("SELECT COUNT(*) AS n FROM secrets")? > 0 || me.meta(fragment.cell.fragment.MetaKey.DoorActor)?.is_some() || me.meta(fragment.cell.fragment.MetaKey.Door)?.is_some()
+}
+
+/// Its owner's row told its reach, once: a fragment from before
+/// `Sharing.reach` (its rows sent without it) sends its row again on
+/// its first request after the release, so a key or a door set then
+/// shows (the census, touching each, brings every row current).
+pub fn fragment.cell.fragment.FragmentCell.reach_told(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.meta(fragment.cell.fragment.MetaKey.ReachTold)?.is_some() || me.meta(fragment.cell.fragment.MetaKey.Owner)?.is_none() {
+        return
+    }
+    if me.reaches()? {
+        me.sharing_changed()?
+    }
+    me.set_meta(fragment.cell.fragment.MetaKey.ReachTold, "1")?
+}
+
+/// Why its link and public stay shut, if they do (FIN-615 PR 18): the
+/// one reason its visibility refuses them with (`link_refused`), its
+/// status says (`linkShut`) and its share sheet shows. An agent's own
+/// page is its owner's alone (alone.rs); one with reach is shared by
+/// name only (above).
+pub fn fragment.cell.fragment.FragmentCell.link_shut(me: fragment.cell.fragment.FragmentCell) -> Option<fragment.proto.LinkShut> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.alone()? {
+        .Some(_) => .Some(fragment.proto.LinkShut.Alone),
+        .None => base.then(me.reaches()?, { => fragment.proto.LinkShut.Reach }),
+    }
+}
+
+/// Its link or public (`v`), refused where the deployment shares
+/// nothing beyond its members (`beyond_members`), else while they stay
+/// shut (`link_shut`).
+pub fn fragment.cell.fragment.FragmentCell.link_refused(me: fragment.cell.fragment.FragmentCell, v: fragment.proto.Visibility) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert v != fragment.proto.Visibility.Members // members only narrows it: never refused
+    beyond_members(me.cfg, v)?
+    match me.link_shut()? {
+        .Some(.Alone) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, fragment.cell.alone.AGENT),
+        .Some(.Reach) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, PRIVATE).because(fragment.proto.Reason.PrivateWhileReaching),
+        .None => {},
+    }
+}
+
+/// Reach, refused while its link opens it.
+pub fn fragment.cell.fragment.FragmentCell.reach_while_private(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.sharing_counts()?.beyond() {
+        true => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, UNSHARE_FIRST).because(fragment.proto.Reason.UnshareFirst),
+        false => {},
+    }
+}
+
+/// `GET /api/admin/people/{person}/reach`, an operator's: of the fragments
+/// `person` owns, how many of each kind have reach, and how many of those
+/// are open by their link or public (from before the rule: they keep
+/// serving, and stay so until made members only); and by name, each agent
+/// fragment shared past them and their own agents (from before FIN-544,
+/// alone.rs), for its cleanup. Counts alone for the rest, no other names;
+/// `fragment operator reach` sums them over everyone.
+pub fn census(env: worker.Env, person: str) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.npub.is_identity(person) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no person $person")
+    }
+    let owned: Vec<str> = fragment.cell.principal.ask<fragment.proto.FragmentList, fragment.cell.principal.calls.List>(env, person, fragment.cell.principal.calls.List.default())?.fragments.filter({ f => f.role == fragment.proto.Role.Owner }).map({ f => f.name.clone() })
+    let asked = worker.join_all(owned, { name => try fragment.cell.fragment.call<fragment.cell.fragment.calls.Reach, fragment.cell.fragment.calls.ReachOf>(env, name, fragment.cell.fragment.calls.ReachOf {}) })
+    let reaching: sorted.Map<str, u64> = sorted.Map.new()
+    let beyond: sorted.Map<str, u64> = sorted.Map.new()
+    let shared: Vec<str> = []
+    let unanswered = 0u64
+    for (name, answer) in seq.zip(owned, asked) {
+        let .Ok(a) = answer else {
+            unanswered += 1
+            continue
+        }
+        if a.shared {
+            shared.push(name.clone())
+        }
+        if a.reach {
+            { let slot = reaching.entry(a.kind.as_str(), 0); slot[0].1 += 1 }
+            if a.beyond {
+                { let slot = beyond.entry(a.kind.as_str(), 0); slot[0].1 += 1 }
+            }
+        }
+    }
+    js.obj([
+        ("owned", shape.of(owned.len())),
+        ("reaching", shape.of(reaching)),
+        ("beyond", shape.of(beyond)),
+        ("sharedAgents", shape.of(shared)),
+        ("unanswered", shape.of(unanswered)),
+    ])
+}

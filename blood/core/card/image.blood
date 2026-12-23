@@ -1,0 +1,57 @@
+/// What a shot or an upload must be: a JPEG of the card's size, within its bytes.
+namespace fragment.core.card.image
+
+/// Why an image (a shot's, or an upload's) is no card.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum ImageFault {
+    Empty,
+    TooLarge { size: u64 },
+    NotJpeg,
+    Size { width: u16, height: u16 },
+    /// An upload whose JPEG is cut short or has a part missing
+    /// (`media::jpeg_whole`).
+    NotWhole,
+}
+
+pub fn ImageFault.message(move me: ImageFault) -> str {
+    match me {
+        .Empty => ("the image is empty"),
+        .TooLarge { size } => "the image is $size bytes, over the ${fragment.core.card.limits.BYTES_MAX} a card holds",
+        .NotJpeg => ("the image is no JPEG: a card is one"),
+        .Size { width, height } => "the image is $width×$height, not the card's ${fragment.core.card.limits.WIDTH}×${fragment.core.card.limits.HEIGHT}",
+        .NotWhole => ("the image is no whole JPEG: it is cut short, or a part of it is missing"),
+    }
+}
+
+/// Whether an upload's `bytes` are a card: a card's image (`check_image`)
+/// that is a whole JPEG too (`media::jpeg_whole`), so one cut short never
+/// replaces the card. A shot is Chrome's own encoding, held to
+/// `check_image` alone; an upload is anyone's bytes.
+pub fn check_upload(bytes: [u8]) fails { ImageFault } {
+    check_image(bytes)?
+    if fragment.core.media.jpeg_whole(bytes) {
+
+    } else {
+        fail ImageFault.NotWhole
+    }
+}
+
+/// Whether `bytes` are a card: a JPEG of the viewport's size, within the
+/// cap. An upload is held to it too, so every card is one shape, which the
+/// shell lays out without asking.
+pub fn check_image(bytes: [u8]) fails { ImageFault } {
+    if bytes.is_empty() {
+        fail ImageFault.Empty
+    }
+    if bytes.len() > fragment.core.card.limits.BYTES_MAX {
+        fail ImageFault.TooLarge { size: bytes.len() }
+    }
+    match fragment.core.media.jpeg_size(bytes) {
+        .None => fail ImageFault.NotJpeg,
+        .Some((fragment.core.card.limits.WIDTH, fragment.core.card.limits.HEIGHT)) => {},
+        .Some((width, height)) => fail ImageFault.Size { width, height },
+    }
+}
+

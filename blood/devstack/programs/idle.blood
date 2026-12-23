@@ -1,0 +1,16 @@
+/// The two Workers a node runs beside the platform's, the operators' admin
+/// and the disks' cleaner, as ones that do nothing: `Node.start` gives
+/// wrangler their configs too, and wrangler ends at once when one is not
+/// there. The Rust's three tests by name (build_failed, debug_terminal,
+/// front_door) write the platform's config alone, so at d2c2953e5 each fails
+/// before it begins ("Could not read file: …/wrangler.admin.local.jsonc");
+/// here they write these, and test what they mean to.
+namespace fragment.devstack.programs.idle
+
+/// Writes both configs and their Worker into `project`.
+pub fn write(project: str) needs { task.All } {
+    os.sure((try files.write_text(paths.join(project, "idle.js"), "export default { fetch() { return new Response(null, { status: 404 }); } };\n")), "the idle Workers' code")
+    for (name, config) in [("idle-admin", fragment.devstack.admin_local_config(project)), ("idle-cleaner", fragment.devstack.cleaner_local_config(project))] {
+        os.sure((try files.write_text(config, "{ \"name\": \"$name\", \"main\": \"idle.js\", \"compatibility_date\": \"2026-01-01\" }")), "an idle Worker's config")
+    }
+}

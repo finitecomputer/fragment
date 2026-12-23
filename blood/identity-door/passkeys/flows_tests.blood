@@ -1,0 +1,36 @@
+/// A flow's JSON, inside its seal, is the Rust door's (serde's), so a
+/// ceremony begun on one is finished on the other, given its secret. Not a
+/// test of the Rust's, which reads only its own.
+namespace fragment.identity_door.passkeys
+
+priv const ID: str = "00000000-0000-4000-8000-000000000001"
+
+test "a flow is written as the Rust door writes it" {
+    provide { task.Host } {
+        let (p, d) = door("json")
+        let own = Device.new()
+        enroll(p, own, "own@example.com", 1_000)?
+        let id = base.must(fragment.identity_door.Uuid.parse(ID), "an id")
+        let a = base.must(p.store.read()?.by_email("own@example.com"), "the account")
+        let (_, auth) = p.webauthn.start_passkey_authentication(a.passkeys)?
+        let (_, reg) = p.webauthn.start_passkey_registration(id, "x", "x", .None)?
+        // what is in these two: webauthn_tests, against the crate's own
+        let (au, re) = (std.json.encode(auth), std.json.encode(reg))
+        for (flow, text) in [
+            (Flow.SignIn { begun: begun(), account: id, auth: auth.clone() }, "{\"SignIn\":{\"begun\":{\"c\":\"c\",\"r\":0,\"t\":0,\"n\":\"s\"},\"account\":\"$ID\",\"auth\":$au}}"),
+            (Flow.Enroll { invite_sha256: "ab", email: "e", account: id, reg: reg.clone() }, "{\"Enroll\":{\"invite_sha256\":\"ab\",\"email\":\"e\",\"account\":\"$ID\",\"reg\":$re}}"),
+            (Flow.AddProve { account: id, auth: auth.clone() }, "{\"AddProve\":{\"account\":\"$ID\",\"auth\":$au}}"),
+            (Flow.AddMake { account: id, by: fragment.identity_door.webauthn.B64 { bytes: [1, 2, 255] }, reg: reg.clone() }, "{\"AddMake\":{\"account\":\"$ID\",\"by\":\"AQL_\",\"reg\":$re}}"),
+            (Flow.Recover { account: id, reg: reg.clone() }, "{\"Recover\":{\"account\":\"$ID\",\"reg\":$re}}"),
+            (Flow.Replace { account: id, auth: auth.clone() }, "{\"Replace\":{\"account\":\"$ID\",\"auth\":$au}}"),
+            (Flow.Owner { account: id, auth: auth.clone(), act: Act.People }, "{\"Owner\":{\"account\":\"$ID\",\"auth\":$au,\"act\":\"People\"}}"),
+            (Flow.Owner { account: id, auth: auth.clone(), act: Act.Invite { invitee: "z" } }, "{\"Owner\":{\"account\":\"$ID\",\"auth\":$au,\"act\":{\"Invite\":{\"invitee\":\"z\"}}}}"),
+            (Flow.Owner { account: id, auth: auth.clone(), act: Act.Remove { account: id } }, "{\"Owner\":{\"account\":\"$ID\",\"auth\":$au,\"act\":{\"Remove\":{\"account\":\"$ID\"}}}}"),
+        ] {
+            let sealed = std.json.encode(Sealed { id: "t", at_s: 5, flow: flow.clone() })
+            assert sealed == "{\"id\":\"t\",\"at_s\":5,\"flow\":$text}"
+            assert std.json.encode(js.decode<Sealed>(sealed)?) == sealed
+        }
+        files.remove_dir_all(d)?
+    }
+}

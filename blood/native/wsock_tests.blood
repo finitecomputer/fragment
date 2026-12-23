@@ -1,0 +1,214 @@
+/// WebSockets between this package's own two sides, and with peers that do
+/// not keep to it.
+namespace wsock
+
+/// A server that sends every message back, until its peer ends.
+priv fn echoes(mut call: http.Call) -> http.Response needs { task.All } {
+    if call.request.path() == "/no" {
+        return http.respond(401, "text/plain", std.bytes.of_str("who?"))
+    }
+    let more = http.headers()
+    more.add("x-more", "1")
+    match move accept(mut call, more, Limits {}) {
+        .Some(ws) => {
+            while ws.recv() is .Some(.Ok(m)) {
+                match m {
+                    .Text { .. } => { let _ = try ws.send(m) }
+                    .Binary { .. } => { let _ = try ws.send(m) }
+                    _ => {}
+                }
+            }
+            ws.free()
+            http.sent()
+        }
+        .None => http.respond(426, "text/plain", std.bytes.of_str("upgrade")),
+    }
+}
+
+/// `act` with the port of that server.
+priv fn with_echo<T: std.Portable>(act: |u16| -> T) -> T needs { task.All } fails { os.Error } {
+    let l = net.listen(std.sys.SocketAddr.localhost(0))?
+    let port = l.port() ?? 0
+    let stop = chan.Watch.new(false)
+    let got = scope {
+        let t = fork { http.serve(l, stop, http.Limits {}, { mut call => echoes(mut call) }) }
+        let got = act(port)
+        let _ = stop.set(true)
+        std.tasks.Task.join_ok(move t)
+        got
+    }
+    stop.free()
+    l.close()
+    got
+}
+
+priv fn soon() -> u64 needs { task.All } {
+    clock.after(os.secs(10))
+}
+
+/// What came, or why nothing did.
+priv fn next(ws: Socket) -> str needs { task.All } {
+    match ws.recv() {
+        .Some(.Ok(.Binary { bytes })) if bytes.len() > 20 => "binary of ${bytes.len()}",
+        .Some(.Ok(m)) => event(m),
+        .Some(.Err(e)) => "error $e",
+        .None => "end",
+    }
+}
+
+priv fn a_talk(port: u16) -> Vec<str> needs { task.All } fails { Error } {
+    let ws = connect("ws://localhost:$port/", http.headers(), Limits {}, soon())?
+    ws.deadline(soon())
+    let heard: Vec<str> = [ws.headers.get("x-more") ?? "?"]
+    let _ = try ws.send(.Text { text: "héllo" })
+    heard.push(next(ws))
+    let _ = try ws.send(.Ping { bytes: [1, 2] })
+    heard.push(next(ws))
+    let big = Vec.zeroed_u8(5_000_000)
+    big[4_999_999] = 7
+    let _ = try ws.send(.Binary { bytes: big.clone() })
+    heard.push(match ws.recv() {
+        .Some(.Ok(.Binary { bytes })) => if bytes == big { "the same" } else { "another" },
+        _ => "nothing",
+    })
+    let _ = try ws.close(.Some(4001), "enough")
+    heard.push(match (try ws.send(.Text { text: "x" })) {
+        .Ok(_) => "sent",
+        .Err(e) => "$e",
+    })
+    heard.push(next(ws))
+    heard.push(next(ws))
+    heard.push(next(ws))
+    ws.free()
+    heard
+}
+
+test "text, a ping, five megabytes and the end, there and back" {
+    provide { task.Host } {
+        let heard = with_echo({ port => try a_talk(port) })?
+        assert heard? == [
+            "1", "text héllo", "pong 0102", "the same",
+            "WebSocket protocol error: Sending after closing is not allowed",
+            "close 4001 enough", "end", "end",
+        ]
+    }
+}
+
+test "a refusal, a plain request, nobody there" {
+    provide { task.Host } {
+        let heard = with_echo({ port => {
+            let refused = match move (try connect("ws://127.0.0.1:$port/no", http.headers(), Limits {}, soon())) {
+                .Ok(ws) => {
+                    ws.free()
+                    "open"
+                }
+                .Err(e) => "$e",
+            }
+            let plain = match (try http.get("http://127.0.0.1:$port/", 100)) {
+                .Ok(w) => "${w.status} ${w.text()}",
+                .Err(e) => "$e",
+            }
+            "$refused, $plain"
+        } })?
+        assert heard == "HTTP error: 401 Unauthorized, 426 upgrade"
+        match move (try connect("ws://127.0.0.1:1/", http.headers(), Limits {}, soon())) {
+            .Ok(ws) => {
+                ws.free()
+                assert false
+            }
+            .Err(e) => assert "$e".starts_with("IO error: Connection refused (os error "),
+        }
+    }
+}
+
+test "a peer that says nothing, does not read, or goes without a word" {
+    provide { task.Host } {
+        // no answer to the handshake
+        let (near, far) = net.pair()?
+        let went = match move (try connect_over(move near, "ws://h/", http.headers(), Limits {}, clock.after(os.ms(50)))) {
+            .Ok(ws) => {
+                ws.free()
+                "open"
+            }
+            .Err(e) => "$e",
+        }
+        assert went == "IO error: operation timed out"
+        far.close()
+        // open, and silent
+        let (one, other) = net.pair()?
+        let ws = over(move one, false, Limits {}, [])
+        ws.deadline(clock.after(os.ms(50)))
+        assert next(ws) == "error IO error: operation timed out"
+        // never reading
+        ws.deadline(clock.after(os.ms(100)))
+        let big = Vec.zeroed_u8(10_000_000)
+        let sent = match (try ws.send(.Binary { bytes: big.clone() })) {
+            .Ok(_) => "sent",
+            .Err(e) => "$e",
+        }
+        assert sent == "IO error: operation timed out"
+        other.close()
+        // Linux resets a peer that closed with bytes unread; macOS ends it
+        let gone = if std.os.linux() { "error IO error: Connection reset by peer (os error 104)" } else { "error WebSocket protocol error: Connection reset without closing handshake" }
+        assert next(ws) == gone
+        assert next(ws) == "end"
+        ws.free()
+    }
+}
+
+/// Texts of one letter each, of several writers on one socket.
+priv fn writes(ws: Socket, letter: str, n: u64) -> bool needs { task.All } {
+    let text = letter.repeat(3000)
+    for _ in 0..n {
+        if (try ws.send(.Text { text: text.clone() })).is_err() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mixed(port: u16) -> Option<u64> needs { task.All } {
+    let ws = connect("ws://127.0.0.1:$port/", http.headers(), Limits {}, soon()) catch { _ => return .None }
+    ws.deadline(clock.after(os.secs(20)))
+    let good = scope {
+        let a = fork { writes(ws, "a", 100) }
+        let b = fork { writes(ws, "b", 100) }
+        let c = fork { writes(ws, "c", 100) }
+        let good = 0u64
+        for _ in 0..300 {
+            if ws.recv() is .Some(.Ok(.Text { text })) && (text == "a".repeat(3000) || text == "b".repeat(3000) || text == "c".repeat(3000)) {
+                good += 1
+            }
+        }
+        let all = std.tasks.Task.join_ok(move a)
+        all = std.tasks.Task.join_ok(move b) && all
+        all = std.tasks.Task.join_ok(move c) && all
+        if all { good } else { 0 }
+    }
+    ws.free()
+    .Some(good)
+}
+
+test "three write one socket at once while it is read" {
+    provide { task.Host } {
+        assert with_echo({ port => mixed(port) })? == .Some(300)
+    }
+}
+
+priv fn many_sockets(port: u16, n: u64) -> u64 needs { task.All } {
+    let right = std.sync.Atomic.new(0u64)
+    scope {
+        let asking = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..n {
+            asking.push_linear(fork { if (try a_talk(port)) is .Ok(heard) && heard.len() == 8 && heard[3] == "the same" { let _ = right.fetch_add(1, .AcqRel) } })
+        }
+        Vec.drain_with(move asking, { move one => std.tasks.Task.join_ok(move one) })
+    }
+    right.load(.Acquire)
+}
+
+test "twenty sockets at once" {
+    provide { task.Host } {
+        assert with_echo({ port => many_sockets(port, 20) })? == 20
+    }
+}

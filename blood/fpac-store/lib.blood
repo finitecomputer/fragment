@@ -1,0 +1,421 @@
+/// `fpac-store`: the disk's state and every rule that changes it
+/// (docs/design.md). It knows extents, segments, checkpoints and packs; it
+/// knows nothing of FUSE, threads or HTTP. The world comes in through two
+/// gates (`RemoteGate`, `CacheGate`) and a clock the caller reads.
+///
+/// **The life of a disk.** A life opens from the head the platform kept
+/// (`open`): it loads the head's checkpoint, replays the head life's
+/// segments after it, and then, before it ships anything of its own,
+/// writes a checkpoint if it replayed anything and posts its head
+/// (`prepare_head`, `head_posted`). Reads come from the cache, or are
+/// fetched from the store with read-ahead and checked extent by extent;
+/// writes go to the cache. About once a second the caller cuts what
+/// changed into segments (`cut`), ships them, several at once, and tells
+/// the store as each lands (`landed`); the map moves only in segment
+/// order, so what the store holds is always a real moment of the disk. Now
+/// and then, and at a sleep, a checkpoint (`checkpoint`) bounds the next
+/// open's replay, and a pack of the boot's reads (`pack`) makes the next
+/// wake one fetch.
+///
+/// **What is checked.** Every extent's bytes against their sum64, after
+/// every fetch and every read of a clean extent from the cache: a wrong
+/// one is fetched again, and if it stays wrong the read fails rather than
+/// hand ext4 wrong bytes. Every object's header against its own SHA-256.
+/// Every segment against the chain (its life, its number, and the header
+/// it follows). A contradiction in our own state is corruption: the store
+/// refuses to go on.
+namespace fpac_store
+
+pub enum StoreError {
+    /// The remote is slow, absent or failing: the caller tries later.
+    Unavailable(str),
+    /// Another writer put other bytes at one of this life's names. This
+    /// life is fenced: it ships nothing more.
+    Fenced(str),
+    /// Bytes that fail their checksums after every try, or objects that
+    /// contradict each other: the disk as stored cannot be trusted here.
+    Corrupt(str),
+    Cache(CacheError),
+    /// The cache file's disk is full: the write that asked for room failed
+    /// and changed nothing; what was written before is kept (typed, so the
+    /// kernel is told ENOSPC, not EIO).
+    NoSpace(str),
+    /// DIRTY_EXTENTS_MAX are written and not yet cut: the write waits for
+    /// the next cut (an operating error, retried).
+    Full(u32),
+    /// The remote refused a call it should take (a bug or a fence).
+    Refused(str),
+}
+
+impl Show for StoreError {
+    fn show(e: StoreError, mut out: str) {
+        match e {
+            .Unavailable(s) => out.push("the remote is unavailable: $s"),
+            .Fenced(s) => out.push("fenced: $s holds another writer's bytes"),
+            .Corrupt(s) => out.push("corrupt: $s"),
+            .Cache(e) => out.push("the cache file: $e"),
+            .NoSpace(s) => out.push("the cache file's disk is full: $s"),
+            .Full(n) => out.push("$n extents wait to be cut: the write waits"),
+            .Refused(s) => out.push("refused: $s"),
+        }
+    }
+}
+
+pub fn StoreError.from_error(move e: CacheError) -> StoreError {
+    if e.storage_full { StoreError.NoSpace("$e") } else { StoreError.Cache(e) }
+}
+
+pub fn from_remote(e: fpac_remote.RemoteError) -> StoreError {
+    match e {
+        .Unavailable(s) => StoreError.Unavailable(s.clone()),
+        .Corrupt(s) => StoreError.Corrupt(s.clone()),
+        .Refused { status, detail } => StoreError.Refused("$status: $detail"),
+        .Protocol(s) => StoreError.Refused(s.clone()),
+    }
+}
+
+/// What the platform tells a life when it opens (docs/contract.md, open).
+pub struct OpenInfo {
+    pub epoch: u64,
+    pub volume_bytes: u64,
+    pub head: Option<fpac_remote.Head>,
+    /// The disk's data key, when it is sealed (docs/encryption.md): every
+    /// object this life reads must open with it, and every one it writes
+    /// is sealed. A disk is sealed or plain for good: the other kind's
+    /// objects are refused by their magic.
+    pub seal: Option<fpac_format.seal.Sealer>,
+}
+
+/// An object for the caller to put.
+pub struct Outgoing {
+    pub name: str,
+    pub body: Vec<u8>,
+    pub kind: Kind,
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Segment(u64),
+    Page,
+    Checkpoint(fpac_remote.CheckpointRef),
+    Pack(fpac_format.PackRef),
+    CrashPack(fpac_format.PackRef),
+}
+
+/// Extents a wake after a crash fetches beside its mount, at most: the
+/// newest its replay brought back, 64 MiB (ext4's recovery read 55
+/// extents as misses after a crash on Cloudflare, 2.5 to 11.8 s).
+pub const REPLAY_FETCH_EXTENTS: u64 = 1024
+
+/// A periodic checkpoint's crash pack, at most: the extents a life
+/// rewrote, newest first. ext4's journal, which a wake after a crash
+/// replays, is rewritten commit by commit; 8 MiB every five minutes of
+/// activity is about $0.0024 an hour of container egress (docs/costs.md).
+pub const CRASH_PACK_EXTENTS: u64 = 128
+
+/// What a read needs: nothing more, or a fetch the caller makes.
+pub enum Read {
+    Done,
+    Fetch(Fetch),
+    /// The map page that places the extent is not loaded yet: fetch it
+    /// (`page_name`), `install_page` it, and read again.
+    Page(fpac_format.PageRef),
+}
+
+/// What a write needs first.
+pub enum Need {
+    /// The extent's bytes (a partial write to an extent the cache does
+    /// not hold).
+    Fetch(Fetch),
+    /// The map page that places it.
+    Page(fpac_format.PageRef),
+}
+
+/// One ranged get of a segment: the extent asked for and the read-ahead
+/// after it.
+pub struct Fetch {
+    pub name: str,
+    pub offset: u64,
+    pub len: u64,
+    pub extent: u64,
+    pub run: Vec<(u64, fpac_format.Loc)>,
+    /// An image's bytes in the object: 64 KiB, and its tag when sealed.
+    pub stride: u32,
+}
+
+/// The extents this fetch may install.
+pub fn Fetch.extents(me: Fetch) -> Vec<u64> {
+    seq.map(me.run, { r => r.0 })
+}
+
+/// The same fetch for the extent asked for alone.
+pub fn Fetch.single(me: Fetch) -> Fetch {
+    let first = me.run[0]
+    Fetch { name: me.name.clone(), offset: me.offset, len: me.stride.to_u64(), extent: me.extent, run: [first], stride: me.stride }
+}
+
+/// An extent's state in the cache file.
+@derive(Copy, Eq)
+priv enum Local {
+    /// Its bytes are the map's (checked against its sum when read).
+    Clean,
+    /// Written since the last cut: the cache is its truth.
+    Dirty,
+    /// Named by this life's cut segment `seq`, not yet built: its bytes as
+    /// of the cut are the cache's until a write changes them, which keeps
+    /// them apart first (`CacheGate::shadow_save`).
+    Frozen(u64),
+    /// Built into this life's segment `seq`, not yet landed; a write makes
+    /// it Dirty again.
+    Shipping(u64),
+}
+
+/// A segment a cut named and nobody has built yet.
+priv struct Planned {
+    pub cut: u64,
+    pub last_of_cut: bool,
+    pub extents: Vec<u64>,
+}
+
+/// A segment taken to be built (`Store::build_take`): its extents' bytes
+/// are read and encoded outside the disk's lock, between `build_take` and
+/// `build_resolve`, and between that and `build_done`.
+pub struct Building {
+    priv id: fpac_format.SegId,
+    priv base: fpac_format.Link,
+    priv cut: u64,
+    priv last_of_cut: bool,
+    priv extents: Vec<u64>,
+    priv seal: Option<fpac_format.seal.Sealer>,
+}
+
+/// The extents whose bytes to read, in the segment's order.
+pub fn Building.extents(me: Building) -> [u64] from { me } {
+    me.extents
+}
+
+priv struct Shipment {
+    pub base: fpac_format.Link,
+    pub link: fpac_format.Link,
+    pub last_of_cut: bool,
+    pub entries: Vec<(u64, fpac_format.Loc)>,
+    pub landed: bool,
+}
+
+/// What an open did, for the caller's log.
+@derive(Eq)
+pub struct Opened {
+    pub replayed: u32,
+    pub extents_mapped: u64,
+    /// Map pages the checkpoint named.
+    pub pages: u32,
+    pub pack: Option<fpac_format.PackRef>,
+    pub crash_pack: Option<fpac_format.PackRef>,
+}
+
+pub struct Store {
+    priv volume_bytes: u64,
+    priv epoch: u64,
+    priv seal: Option<fpac_format.seal.Sealer>,
+    /// Where each written extent's bytes are, as the store holds them.
+    pub map: Paged<fpac_format.Loc>,
+    /// Every segment the map may name, with its header's seal.
+    priv segments: sorted.Map<fpac_format.SegId, [u8; 32]>,
+    priv local: Paged<Local>,
+    /// How many of `local` are Dirty (kept with every change of state).
+    priv dirty: u32,
+    /// Segments cut and not yet built, in order, and the extents they name.
+    priv planned: sorted.Map<u64, Planned>,
+    priv planned_extents: u64,
+    /// The segment taken from `planned` and being built outside the
+    /// disk's lock (`build_take`), at most one.
+    priv building: Option<u64>,
+    /// Extents in segments built and not yet landed.
+    priv shipping_extents: u64,
+    /// A frozen extent's bytes kept apart, by (extent, segment).
+    priv shadows: sorted.Set<(u64, u64)>,
+    /// What this life's next segment follows.
+    priv chain_end: fpac_format.Link,
+    /// What the map reflects: the last segment applied.
+    priv applied_end: fpac_format.Link,
+    priv next_seq: u64,
+    priv next_cut: u64,
+    /// This life's next checkpoint's and pack's numbers.
+    priv next_checkpoint: u64,
+    priv next_pack: u64,
+    priv shipping: sorted.Map<u64, Shipment>,
+    pub checkpoint: Option<fpac_format.Checkpoint>,
+    priv checkpoint_ref: Option<fpac_remote.CheckpointRef>,
+    priv pages_dirty: sorted.Set<u32>,
+    /// The checkpoint's map pages not loaded yet (docs/design.md, lazy
+    /// pages): an extent of one is placed only once its page is fetched,
+    /// on its first read, a partial write to it, or a checkpoint that
+    /// rewrites the page. The map holds every other placement.
+    pub unloaded: sorted.Map<u32, fpac_format.PageRef>,
+    /// Segments applied since the last checkpoint (the live list's growth).
+    priv segments_landed_since: u64,
+    priv pack: Option<fpac_format.PackRef>,
+    priv crash_pack: Option<fpac_format.PackRef>,
+    priv head_posted: bool,
+    priv fenced: bool,
+    priv boot: Vec<u64>,
+    priv boot_seen: sorted.Set<u64>,
+    /// The extents a replay brought back, in the order its segments wrote
+    /// them: a wake after a crash fetches the newest of them beside its
+    /// mount (`replay_fetches`).
+    priv replayed: Vec<u64>,
+    /// The map pages this boot touched (at most BOOT_PAGES_MAX): its
+    /// checkpoints name them for the next open's round.
+    pub boot_pages: sorted.Set<u32>,
+    /// The map pages the extents of the boot pack and of the crash pack
+    /// this life's checkpoints name are on (FIN-933): those checkpoints
+    /// name them among the boot's pages, so the next open loads them in
+    /// its round and checks the packs against them. Known for a pack this
+    /// life built, and for one it opened once its header is read
+    /// (`pack_header`).
+    priv pack_pages: sorted.Set<u32>,
+    priv crash_pack_pages: sorted.Set<u32>,
+    /// The last pack this life built, by its number, and its pages: they
+    /// become the pack's or the crash pack's when it lands.
+    priv built_pack_pages: Option<(u64, sorted.Set<u32>)>,
+    /// Extents this life's cuts carried, the most recent last (each once):
+    /// what the next boot is likely to read that this boot did not (a
+    /// database's pages, a log's tail).
+    priv written: Vec<u64>,
+    /// Extents this life's cuts carried more than once, the most recent
+    /// last (each once): the crash pack's.
+    priv rewritten: Vec<u64>,
+    /// A new disk's first life: the boot's writes are noted for the next
+    /// wake's pack too (the files its first boot made are what its next
+    /// boot reads).
+    priv fresh: bool,
+    priv recording: bool,
+    priv opened: Opened,
+}
+
+/// A map page's object name.
+pub fn page_name(pr: fpac_format.PageRef) -> str {
+    fpac_format.page_name(pr.epoch, pr.seq, pr.page)
+}
+
+priv fn page_of(extent: u64) -> u32 {
+    (extent / fpac_format.limits.PAGE_EXTENTS.to_u64()).to_u32() // bounded by the volume
+}
+
+/// The head a sleep posts when its last checkpoint covers everything
+/// it shipped (nothing new to checkpoint): the same, marked clean.
+pub fn Store.clean_head(me: Store) -> fpac_remote.Head {
+    fpac_remote.Head { epoch: me.epoch, checkpoint: me.checkpoint_ref, clean: true }
+}
+
+/// Map pages not loaded yet.
+pub fn Store.pages_unloaded(me: Store) -> u64 {
+    me.unloaded.len()
+}
+
+pub fn Store.extents(me: Store) -> u64 {
+    me.volume_bytes / fpac_format.limits.EXTENT_BYTES.to_u64()
+}
+
+pub fn Store.epoch(me: Store) -> u64 {
+    me.epoch
+}
+
+pub fn Store.opened(me: Store) -> view Opened from { me } {
+    me.opened
+}
+
+pub fn Store.dirty_extents(me: Store) -> u64 {
+    assert me.dirty.to_u64() == me.local.count_of({ l => l == Local.Dirty })
+    me.dirty.to_u64()
+}
+
+/// Changes an extent's local state, keeping the dirty count.
+priv fn set_local(mut me: Store, extent: u64, to: Option<Local>) {
+    let was = me.local.get(extent)
+    match to {
+        .Some(l) => me.local.insert(extent, l),
+        .None => me.local.remove(extent),
+    }
+    if was == .Some(Local.Dirty) {
+        me.dirty -= 1
+    }
+    if to == .Some(Local.Dirty) {
+        me.dirty += 1
+    }
+    assert me.dirty <= fpac_format.limits.DIRTY_EXTENTS_MAX // a write past the dirty limit was let in
+}
+
+pub fn Store.shipping(me: Store) -> u64 {
+    me.shipping.len()
+}
+
+/// Whether this disk's objects are sealed.
+pub fn Store.sealed(me: Store) -> bool {
+    me.seal.is_some()
+}
+
+/// An image's bytes in a segment: 64 KiB, and its tag when sealed.
+pub fn Store.stride(me: Store) -> u32 {
+    if me.seal.is_some() { fpac_format.seal.SEALED_EXTENT_BYTES } else { fpac_format.limits.EXTENT_BYTES }
+}
+
+/// Segments cut and not yet built.
+pub fn Store.planned(me: Store) -> u64 {
+    me.planned.len()
+}
+
+/// Images written and not yet landed: dirty, planned or in flight
+/// (an extent written again after its cut counts twice). Writes wait
+/// past UNSHIPPED_EXTENTS_MAX.
+pub fn Store.unshipped_extents(me: Store) -> u64 {
+    me.dirty.to_u64() + me.planned_extents + me.shipping_extents
+}
+
+/// The last segment the map reflects: every cut up to it has landed.
+pub fn Store.applied_seq(me: Store) -> u64 {
+    if me.applied_end.epoch == me.epoch { me.applied_end.seq } else { 0 }
+}
+
+/// Extents the cache holds (clean, dirty or shipping).
+pub fn Store.cached_extents(me: Store) -> u64 {
+    me.local.len()
+}
+
+/// Whether the cache holds `extent`.
+pub fn Store.is_cached(me: Store, extent: u64) -> bool {
+    me.local.contains(extent)
+}
+
+/// The head is posted: this life may ship.
+pub fn Store.head_posted(mut me: Store) {
+    me.head_posted = true
+}
+
+/// Starts noting the extents read, in order, for the next wake's pack.
+pub fn Store.record_boot(mut me: Store) {
+    me.recording = true
+}
+
+pub fn Store.stop_boot(mut me: Store) {
+    me.recording = false
+}
+
+/// Another writer holds one of this life's names: nothing more ships.
+pub fn Store.fence(mut me: Store) {
+    me.fenced = true
+}
+
+// Every object the store writes is one the route takes (docs/contract.md,
+// Limits): a pack over it was refused 413 on krun before this was asserted.
+priv const HOLDS_1: () = { assert fpac_format.limits.SEGMENT_BYTES_MAX <= fpac_remote.limits.OBJECT_BYTES_MAX }
+
+priv const HOLDS_2: () = { assert fpac_format.limits.PACK_OBJECT_BYTES_MAX <= fpac_remote.limits.OBJECT_BYTES_MAX }
+
+priv const HOLDS_3: () = { assert fpac_format.limits.CHECKPOINT_BYTES_MAX <= fpac_remote.limits.OBJECT_BYTES_MAX }
+
+priv const HOLDS_4: () = { assert fpac_format.limits.PAGE_BYTES_MAX <= fpac_remote.limits.OBJECT_BYTES_MAX }
+
+priv const HOLDS_5: () = { assert fpac_format.limits.CHECKPOINT_BYTES_MAX + fpac_format.seal.SEALED_OBJECT_EXTRA_BYTES <= fpac_remote.limits.OBJECT_BYTES_MAX }
+
+priv const HOLDS_6: () = { assert fpac_format.limits.PAGE_BYTES_MAX + fpac_format.seal.SEALED_OBJECT_EXTRA_BYTES <= fpac_remote.limits.OBJECT_BYTES_MAX }

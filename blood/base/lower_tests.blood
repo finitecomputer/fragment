@@ -1,0 +1,23 @@
+namespace base
+
+/// Blood's own: `lower` gives what Rust's `to_lowercase` printed for these
+/// on 2026-12-23. All 4,452,224 strings of one character beside a `Σ`
+/// (`AΣ_B`, `AΣ_`, `_Σ`, `A_Σ`) were compared the same day, byte for byte.
+test "a sigma that ends its word and a dotted capital I lower as in Rust" {
+    for (s, want) in [
+        ("ΣΊΣΥΦΟΣ", "σίσυφος"),
+        ("ΟΔΟΣ ΟΔΟΣ.", "οδος οδος."),
+        ("Σ", "σ"),
+        ("ΑΣ'Β", "ασ'β"),
+        ("ΑΣ\u{301}", "ας\u{301}"),
+        ("ΑΣ1Β", "ας1β"),
+        ("a.Σ", "a.ς"),
+        ("İSTANBUL Σ", "i\u{307}stanbul σ"),
+        ("ΑΣ\u{ad}Β ΑΣ-Β", "ασ\u{ad}β ας-β"),
+        ("ΣΣ", "σς"),
+        ("Hello, World", "hello, world"),
+        ("", ""),
+    ] {
+        assert lower(s) == want
+    }
+}

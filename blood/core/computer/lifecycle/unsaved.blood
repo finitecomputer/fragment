@@ -1,0 +1,196 @@
+/// A save that fails (docs/computers.md, Lifecycle): tried again after a
+/// growing pause; a sleep's keeps its container up to its bound, the time
+/// kept free, then sleeps unsaved and says so; and what its owner is told.
+namespace fragment.core.computer.lifecycle.unsaved
+
+/// A run of saves that failed in a row in one life: since when, and the
+/// last one's words.
+@derive(Eq, std.Json, shape.Serde)
+pub struct Failing {
+    pub since_ms: i64,
+    pub why: str,
+}
+
+/// What its saves failing means now, for its owner (`Lifecycle::unsaved`).
+@derive(Eq)
+pub struct Unsaved {
+    /// Saves of this life that failed in a row, and the run's first.
+    pub failures: u32,
+    pub failing: Failing,
+    /// A sleep's save failed since then: the bound runs from this.
+    pub sleep_failed_since_ms: Option<i64>,
+    /// When it is put to sleep unsaved if no save works first and nothing
+    /// new holds it: `None` while it is in use (a socket open) or always on.
+    pub stops_at_ms: Option<i64>,
+}
+
+/// What its saves failing means for its owner now: `None` while none
+/// has failed since the last that worked (or this life's start).
+pub fn fragment.core.computer.lifecycle.Lifecycle.unsaved(me: fragment.core.computer.lifecycle.Lifecycle, rules: fragment.core.computer.lifecycle.event.Rules) -> Option<Unsaved> {
+    let failing = me.failing.clone()?
+    assert me.save_failures > 0 // a run of failures has one at least
+    let stops_at_ms = match me.unsaved_since_ms {
+        .Some(since) if !me.always_on && !me.open() => {
+            // a sleep is tried when its holds run out and its next try
+            // is due; the one at or past the bound stops it
+            Option.Some(std.num.max(std.num.max((since + rules.unsaved_max_ms), me.held_until_ms), (me.save_due_ms ?? i64.MIN)))
+        }
+        _ => Option<i64>.None,
+    }
+    .Some(Unsaved { failures: me.save_failures, failing, sleep_failed_since_ms: me.unsaved_since_ms, stops_at_ms })
+}
+
+/// Since when a sleep's save has kept failing (it stays awake), if one has.
+pub fn fragment.core.computer.lifecycle.Lifecycle.unsaved_since_ms(me: fragment.core.computer.lifecycle.Lifecycle) -> Option<i64> {
+    me.unsaved_since_ms
+}
+
+/// Since when its awake time is free, while it is (`unmetered`): the
+/// start of the try whose save failed first.
+pub fn fragment.core.computer.lifecycle.Lifecycle.free_since_ms(me: fragment.core.computer.lifecycle.Lifecycle) -> Option<i64> {
+    me.unmetered.map({ move pair => let (from, _) = pair; from })
+}
+
+/// A save of this life failed: one more in the run, since its first.
+pub fn fragment.core.computer.lifecycle.Lifecycle.save_failed(mut me: fragment.core.computer.lifecycle.Lifecycle, why: str, now_ms: i64) {
+    me.save_failures += 1
+    let why = "${fragment.core.search.cut(why, fragment.core.computer.limits.FAILED_WHY_MAX_BYTES)}"
+    // the run's first failure keeps its time, the last one its words
+    let since_ms = match me.failing {
+        .Some(f) => f.since_ms,
+        .None => now_ms,
+    }
+    me.failing = .Some(Failing { since_ms, why })
+    assert me.save_failures > 0 && me.failing.is_some() // a failure is counted and told
+}
+
+/// A sleep's save failed, the first since one worked: its unsaved
+/// window opens. The bound counts from this failure; the free time from
+/// the start of the try that failed (its sleep's hold), since the
+/// computer was kept for that save as long as it ran, a hung one to its
+/// bound: metered up to that start, then none of it, up to the bound.
+priv fn fragment.core.computer.lifecycle.Lifecycle.begin_unsaved(mut me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64, rules: fragment.core.computer.lifecycle.event.Rules, mut step: fragment.core.computer.lifecycle.event.Step) {
+    assert me.unsaved_since_ms.is_none() && me.unmetered.is_none() // one unsaved window at a time
+    assert (me.phase is .Sleeping { .. }) // a sleep's failure opens the window
+    // the sleep set it as it began; what was metered stays metered
+    let tried = std.num.min(std.num.max(me.save_asked_ms, me.metered_to_ms), now_ms)
+    me.meter(tried, mut step)
+    // and the try's time up to here is the window's: passed over
+    me.metered_to_ms = std.num.max(me.metered_to_ms, now_ms)
+    me.unsaved_since_ms = .Some(now_ms)
+    me.unmetered = .Some((tried, now_ms + rules.unsaved_max_ms))
+}
+
+/// The unsaved window ends (a save worked, it stops, or its container
+/// went): its free time is passed over up to here, and what comes
+/// after is metered as any.
+pub fn fragment.core.computer.lifecycle.Lifecycle.end_unsaved(mut me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    if me.unmetered.is_some() {
+        me.meter(now_ms, mut step)
+    }
+    me.unsaved_since_ms = .None
+    me.unmetered = .None
+}
+
+/// The pause before the next try of a save that failed `save_failures`
+/// times in a row.
+priv fn fragment.core.computer.lifecycle.Lifecycle.retry_pause_ms(me: fragment.core.computer.lifecycle.Lifecycle) -> i64 {
+    assert me.save_failures > 0 // a retry follows a failure
+    std.num.min(fragment.core.computer.limits.SAVE_RETRY_MS << std.num.min(me.save_failures - 1, 8).to_i64(), fragment.core.computer.limits.SAVE_EVERY_MS)
+}
+
+/// A sleep's save failed: within the bound it keeps its container ,
+/// awake again and held no more, and its sleep is tried again after a
+/// pause, the last try at the bound itself; past it, it sleeps unsaved,
+/// and says so. Its owner's restart keeps nothing: it stops unsaved at
+/// once, as they asked, and starts again.
+pub fn fragment.core.computer.lifecycle.Lifecycle.sleep_save_failed(mut me: fragment.core.computer.lifecycle.Lifecycle, generation: u64, why: str, now_ms: i64, rules: fragment.core.computer.lifecycle.event.Rules, mut step: fragment.core.computer.lifecycle.event.Step) {
+    me.save_failed(why, now_ms)
+    if (me.phase is .Sleeping { restarting: true, .. }) {
+        me.end_unsaved(now_ms, mut step)
+        me.saving = .Some(fragment.core.computer.lifecycle.saving.Saving.Stop { since_ms: now_ms, saved: false })
+        me.stop_free(now_ms)
+        step.actions.push(fragment.core.computer.lifecycle.event.Action.Stop { generation, saved: false })
+        step.note = fragment.core.computer.lifecycle.event.SaveNote.Says(if me.disk {
+            "its restart stopped it before its disk shipped all it held ($why): what it had not shipped is lost"
+        } else {
+            "its restart could not save /data first ($why), so it started again from its last save"
+        })
+        return
+    }
+    if me.unsaved_since_ms.is_none() {
+        me.begin_unsaved(now_ms, rules, mut step)
+    }
+    let since = base.must(me.unsaved_since_ms, "its window is open")
+    let bound = since + rules.unsaved_max_ms
+    if now_ms < bound {
+        // awake again: what its sleep was (its owner's, a start owed)
+        // goes with it; a wake heard as it went held it
+        me.phase = fragment.core.computer.lifecycle.Phase.Awake { generation, since_ms: now_ms }
+        me.saving = .None
+        // the try at the bound is the one that stops it: its owner is
+        // told that time, and it is kept
+        me.save_due_ms = .Some(std.num.min((now_ms + me.retry_pause_ms()), bound))
+        step.actions.push(fragment.core.computer.lifecycle.event.Action.Unhold { generation })
+        step.note = fragment.core.computer.lifecycle.event.SaveNote.Says("its sleep could not ${if me.disk { "ship all its disk held" } else { "save /data" }} ($why): it stays awake and tries again, for up to ${rules.unsaved_max_ms / 60_000} minutes")
+    } else {
+        // the try under way at the bound, begun within the window, was
+        // kept for a failed save as the others were: free to its failure
+        if me.unmetered is .Some((from, to)) {
+            if me.save_asked_ms <= to {
+                me.unmetered = .Some((from, std.num.max(to, now_ms)))
+            }
+        }
+        me.end_unsaved(now_ms, mut step)
+        me.saving = .Some(fragment.core.computer.lifecycle.saving.Saving.Stop { since_ms: now_ms, saved: false })
+        me.stop_free(now_ms)
+        step.actions.push(fragment.core.computer.lifecycle.event.Action.Stop { generation, saved: false })
+        step.note = fragment.core.computer.lifecycle.event.SaveNote.Says(if me.disk {
+            "it slept with writes its disk could not ship in ${rules.unsaved_max_ms / 60_000} minutes ($why): those are lost, the rest is on its disk"
+        } else {
+            "it slept unsaved: its saves failed for ${rules.unsaved_max_ms / 60_000} minutes ($why), so its next wake goes back to its last save"
+        })
+    }
+}
+
+/// An awake save failed: tried again after a pause, held no more.
+pub fn fragment.core.computer.lifecycle.Lifecycle.awake_save_failed(mut me: fragment.core.computer.lifecycle.Lifecycle, generation: u64, why: str, now_ms: i64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    assert (me.phase is .Awake { .. }) // an awake save's failure is an awake computer's
+    me.saving = .None
+    me.save_failed(why, now_ms)
+    me.save_due_ms = .Some(now_ms + me.retry_pause_ms())
+    // a disk's export's save, after the same pause
+    if me.export_due_ms.is_some() {
+        me.export_due_ms = me.save_due_ms
+    }
+    step.actions.push(fragment.core.computer.lifecycle.event.Action.Unhold { generation })
+}
+
+/// A step of the save under way that ran past its deadline. A hold or a
+/// stop is asked for again: the cell bounds each well within its
+/// deadline, so one past it lost its report (its isolate died with it,
+/// say). A save past its deadline failed, counted as any failure is:
+/// asked again, a backup that never returns would keep its sleep held
+/// and billed for good, and the unsaved bound would never end it.
+pub fn fragment.core.computer.lifecycle.Lifecycle.overdue(mut me: fragment.core.computer.lifecycle.Lifecycle, generation: u64, saving: fragment.core.computer.lifecycle.saving.Saving, now_ms: i64, rules: fragment.core.computer.lifecycle.event.Rules, mut step: fragment.core.computer.lifecycle.event.Step) {
+    let sleeping = (me.phase is .Sleeping { .. })
+    match saving {
+        .Hold { .. } => {
+            me.saving = .Some(fragment.core.computer.lifecycle.saving.Saving.Hold { since_ms: now_ms })
+            step.actions.push(if sleeping { fragment.core.computer.lifecycle.event.Action.Sleep { generation } } else { fragment.core.computer.lifecycle.event.Action.Hold { generation } })
+        }
+        .Save { seq, .. } => {
+            let why = "save $seq did not report within ${fragment.core.computer.limits.SAVE_DEADLINE_MS / 60_000} minutes"
+            match sleeping {
+                true => me.sleep_save_failed(generation, why, now_ms, rules, mut step),
+                false => me.awake_save_failed(generation, why, now_ms, mut step),
+            }
+        }
+        .Stop { saved, .. } => {
+            assert sleeping // only a sleep stops
+            me.saving = .Some(fragment.core.computer.lifecycle.saving.Saving.Stop { since_ms: now_ms, saved })
+            step.actions.push(fragment.core.computer.lifecycle.event.Action.Stop { generation, saved })
+        }
+    }
+}
+

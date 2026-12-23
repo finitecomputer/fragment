@@ -1,0 +1,164 @@
+/// gzip and raw deflate, as images/bridge, crates/devstack and xtask use the
+/// crate `flate2` 1.1: a gzip member written at a level and read with a
+/// bound, and a zip entry's deflated bytes packed whole and unpacked a piece
+/// at a time.
+///
+/// What it takes and refuses is that crate's. What it writes is not byte for
+/// byte the same: the header and the trailer are, and the compression between
+/// them is std's. Three things it reads differently, all in broken compression:
+/// - why it is refused may be said in another of the crate's own words;
+/// - where the bound is reached right before the break, one of the two may
+///   read the member and the other refuse it;
+/// - a match that reaches back past the data's first byte is refused, where
+///   the crate can read zeros.
+namespace fragment.formats.flate
+
+/// `Compression::fast()`, `Compression::default()` and `Compression::best()`.
+pub const FAST: u8 = 1
+pub const DEFAULT: u8 = 6
+pub const BEST: u8 = 9
+
+/// Why some bytes do not unpack, in the crate's words.
+@derive(Eq, Show)
+pub struct Error { pub says: str }
+
+/// Whether the compression ended and more bytes came (`Inflate` alone says it).
+pub fn Error.is_past_the_end(e: Error) -> bool { e.says == PAST }
+
+/// Whether there was more in it than the most asked for (`Inflate` alone).
+pub fn Error.is_too_large(e: Error) -> bool { e.says.starts_with(MORE) }
+
+priv fn no(says: str) -> Error { Error { says: says.clone() } }
+
+priv const CORRUPT: str = "corrupt deflate stream"
+priv const PAST: str = "failed to write whole buffer"
+priv const MORE: str = "more than "
+priv const CUT: str = "unexpected end of file"
+priv const HEADER: str = "invalid gzip header"
+priv const CHECKSUM: str = "corrupt gzip stream does not have a matching checksum"
+
+/// What `GzEncoder` writes: one member with no name and no time.
+pub fn gz_encode(data: [u8], level: u8) -> Vec<u8> {
+    let fastest: u8 = if level >= BEST { 2 } else if level <= FAST { 4 } else { 0 }
+    let out: Vec<u8> = Vec.with_capacity(data.len() / 2 + 64)
+    out.push_bytes([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, fastest, 255])
+    std.compress.deflate.deflate_level_into(data, level, mut out)
+    out.push_bytes(trailer(std.hash.crc32(data), data.len()))
+    out
+}
+
+/// A member's end: its data's CRC-32 and its length's low 32 bits.
+priv fn trailer(crc: u32, len: u64) -> [u8; 8] {
+    let out = [0u8; 8]
+    std.bytes.store_u32_le_slice(mut out, 0, crc)
+    std.bytes.store_u32_le_slice(mut out, 4, (len & 0xffff_ffff).to_u32())
+    out
+}
+
+/// What `GzDecoder` reads of the first member, `max` bytes of it at most
+/// (`take(max).read_to_end`). Bytes after the member are not looked at, and
+/// neither is its checksum once `max` bytes are read.
+pub fn gz_decode(packed: [u8], max: u64) -> Vec<u8> fails { Error } {
+    if max == 0 { return [] }
+    let body = packed[after_header(packed)?..]
+    let guess = std.num.min(body.len() * 4 + 4_096, max)
+    let options = std.compress.deflate.Options { max_out: max, max_blocks: std.u64.MAX, size_hint: guess }
+    let out: Vec<u8> = []
+    let got = std.compress.deflate.inflate_prefix_into(body, options, std.compress.deflate.WINDOW, mut out) catch { _ => fail no(CORRUPT) }
+    if out.len() == max { return out }
+    let end: u64 = match got {
+        .Complete { consumed, .. } => consumed,
+        _ => fail no("incomplete deflate stream"),
+    }
+    if body.len() - end < 8 { fail no(CUT) }
+    if body[end..end + 8] != trailer(std.hash.crc32(out), out.len())[..] { fail no(CHECKSUM) }
+    out
+}
+
+/// Where a member's data begins: past its ten bytes and whatever its flags
+/// say follows them.
+priv fn after_header(b: [u8]) -> u64 fails { Error } {
+    if b.len() < 10 { fail no(CUT) }
+    let flags = b[3]
+    if b[0] != 0x1f || b[1] != 0x8b || b[2] != 8 || flags & 0xe0 != 0 { fail no(HEADER) }
+    let at: u64 = 10
+    if flags & 4 != 0 {
+        if b.len() < at + 2 { fail no(CUT) }
+        at += 2 + b[at].to_u64() + b[at + 1].to_u64() * 256
+        if b.len() < at { fail no(CUT) }
+    }
+    // a name, then a comment, each to its NUL
+    for flag in [8u8, 16] {
+        if flags & flag == 0 { continue }
+        at = std.bytes.find_byte(b, at, b.len(), 0) + 1
+        if at > b.len() { fail no(CUT) }
+    }
+    if flags & 2 != 0 {
+        if b.len() < at + 2 { fail no(CUT) }
+        if b[at].to_u32() + b[at + 1].to_u32() * 256 != std.hash.crc32(b[0..at]) & 0xffff { fail no(CHECKSUM) }
+        at += 2
+    }
+    at
+}
+
+/// What `DeflateEncoder` writes: raw deflate, as a zip entry holds.
+pub fn deflate(data: [u8], level: u8) -> Vec<u8> { std.compress.deflate.deflate_level(data, level) }
+
+/// `write::DeflateDecoder`: raw deflate unpacked as its pieces come, never
+/// more than `max` bytes of it in all.
+pub struct Inflate {
+    /// std unpacks a piece at a time only inside gzip, so the stream is given
+    /// the header and the trailer it lacks.
+    priv inner: std.compress.gzip.Decoder,
+    priv max: u64,
+}
+
+pub fn Inflate.new(max: u64) -> Inflate {
+    let inner = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: max })
+    let none: Vec<u8> = []
+    let _ = inner.push_bounded([0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255], 0, mut none) catch { _ => (0u64, 0u64) }
+    Inflate { inner, max }
+}
+
+/// Unpacks `piece` onto the end of `out`, which the caller may empty before
+/// the next. Some of it may come only with the next piece, or with `finish`.
+pub fn Inflate.write(mut d: Inflate, piece: [u8], mut out: Vec<u8>) fails { Error } {
+    let _ = d.inner.push_bounded(piece, 0, mut out) catch { e => fail d.why(e) }
+    // a refusal found after some output waits for the next call
+    let _ = d.inner.push_bounded([], 0, mut out) catch { e => fail d.why(e) }
+    // the stream ended with the very trailer gzip has, and std would read on
+    if d.inner.members() > 0 { fail no(PAST) }
+}
+
+/// Unpacks what is left once the last piece is in. Fails when the stream is
+/// not at its end, where the crate says nothing and leaves its caller short.
+///
+/// The end is told from the trailer std looks for after it. Only a stream that
+/// ended has these four bytes left for its checksum, which they are not: that
+/// it was found wrong is the proof. A stream that was cut takes its next bits
+/// from them, and is short again. So data whose CRC-32 is ffffffff, one in
+/// four billion, is refused; and up to seven bytes after the stream's end can
+/// pass, which the crate refuses.
+pub fn Inflate.finish(mut d: Inflate, mut out: Vec<u8>) fails { Error } {
+    let _ = d.inner.push_bounded([0xffu8; 4], 0, mut out) catch { e => return d.ended(e)? }
+    while !d.inner.is_finished() {
+        let _ = d.inner.finish_bounded(0, mut out) catch { e => return d.ended(e)? }
+    }
+}
+
+priv fn Inflate.ended(d: Inflate, e: std.compress.gzip.Error) fails { Error } {
+    match e {
+        .ChecksumMismatch => if d.inner.staged_input() != 0 { fail d.why(e) },
+        .Truncated => fail no("incomplete deflate stream"),
+        _ => fail d.why(e),
+    }
+}
+
+priv fn Inflate.why(d: Inflate, e: std.compress.gzip.Error) -> Error {
+    match e {
+        .OutputTooLarge => no("$MORE${d.max} bytes"),
+        // the stream ended, and what followed was no trailer
+        .ChecksumMismatch | .BadMagic => no(PAST),
+        _ => no(CORRUPT),
+    }
+}

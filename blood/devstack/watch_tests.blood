@@ -1,0 +1,120 @@
+namespace fragment.devstack.watch
+
+/// A directory of this test's own under target/tmp.
+priv fn scratch(name: str) -> str needs { os.All } fails { os.Error } {
+    let dir = paths.join(fragment.devstack.repo_root(), "target/tmp/watch-$name-${os.pid()}")
+    files.create_dir_all(dir)?
+    dir
+}
+
+/// What a run that ended by itself fails with.
+priv fn unasked(ended: Ended, log: str) -> str needs { os.All } {
+    "${base.refusal((try End { ended: ended.clone(), asked: false, log: log.clone() }.result()))}"
+}
+
+/// Goal: a run ends cleanly only on a stop asked for; a node or OpenBao
+/// that exits by itself fails it, whatever its status (a celld node
+/// that fences exits 3; one sent SIGTERM by someone else exits 0), and
+/// says what ended, how, where its log is, and the log's end. Valid:
+/// asked, either way. Invalid: unasked, each kind and status, and a
+/// log that can't be read.
+test "a run ends cleanly only on a stop asked for" {
+    provide { os.Host } {
+        let dir = scratch("end")?
+        // a long-running node's log: far more than the end that is read
+        let log = paths.join(dir, "node.log")
+        let text = ""
+        for i in 0..20_000u64 {
+            text.push("request $i: 200\n")
+        }
+        text.push("SELF-FENCE: node lease not renewed within TTL\n")
+        files.write_text(log, text)?
+        for status in [proc.Status.Exited { code: 0 }, proc.Status.Exited { code: 3 }, proc.Status.Signaled { signal: 9, core: false }] {
+            assert (try End { ended: .Node { what: "celld dev", status }, asked: true, log: log.clone() }.result()).is_ok() // asked, {status}
+            assert (try End { ended: .OpenBao { status }, asked: true, log: log.clone() }.result()).is_ok() // asked, OpenBao {status}
+            let e = unasked(.Node { what: "celld dev", status }, log)
+            assert e.contains("the node (celld dev) exited by itself") && e.contains("$status") // {e}
+            assert e.contains(log) && e.ends_with("SELF-FENCE: node lease not renewed within TTL") // names its log and ends with its end: {e}
+            assert e.contains("request 19999: 200") && !e.contains("request 19900: 200") // its last lines alone: {e}
+            let e = unasked(.OpenBao { status }, log)
+            assert e.contains("OpenBao exited by itself") && e.contains("the node was stopped") // {e}
+            let e = unasked(.Node { what: "celld dev", status }, paths.join(dir, "gone.log"))
+            assert e.contains("(unread: ") // a log that can't be read still fails the run, saying so: {e}
+        }
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// Goal: a log's end is read from its last bytes alone, whole lines
+/// only, however long the log; a log of one long line keeps that
+/// line's end; a short log is read whole.
+test "a log tail reads only the end" {
+    provide { os.Host } {
+        let dir = scratch("tail")?
+        let long = paths.join(dir, "long.log")
+        let text = ""
+        for i in 0..100_000u64 {
+            text.push("line $i\n")
+        }
+        files.write_text(long, text)?
+        let lines = std.text.lines(tail(long))
+        assert lines.len() == TAIL_LINES
+        assert lines[lines.len() - 1] == "line 99999"
+        assert lines[0] == "line ${100_000 - TAIL_LINES}"
+        let one = paths.join(dir, "one.log")
+        files.write_text(one, std.text.repeat("x", 40_000))?
+        assert tail(one).len() == TAIL_BYTES // a single long line keeps its end
+        let short = paths.join(dir, "short.log")
+        files.write_text(short, "one\ntwo\n")?
+        assert tail(short) == "one\ntwo"
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// How long a run may take to start, and to end.
+priv const WAIT: u64 = 20_000_000_000
+
+/// Goal: `until_end` itself, which only a dev stack and a box call (this test
+/// is not in the Rust). Method: a child runs a stand-in celld that says it is
+/// ready. Valid: Ctrl-C, sent to the child and to its node, ends the run as
+/// asked for. Invalid: a node that ends by itself, with its status and its
+/// log's end.
+test "a run lasts until its node ends or a stop is asked for" {
+    provide { task.Host } {
+        let (status, said) = run_of("sleep 1; echo SELF-FENCE; exit 3", false)
+        assert status.code() == .Some(0) // the child ended: {said}
+        assert said.contains("the node (celld dev) exited: exit status: 3") // {said}
+        assert said.contains("by itself (exit status: 3), with no stop asked") && said.contains("SELF-FENCE") // {said}
+        let (status, said) = run_of("exec sleep 600", true)
+        assert status.code() == .Some(0) // it outlived the Ctrl-C: {said}
+        assert said.contains("the node (celld dev) exited: signal: 2 (SIGINT)") && said.contains("a stop asked for") // {said}
+    }
+}
+
+/// A child's run of a celld that does `then` once it is ready, sent Ctrl-C
+/// or not: its end, and what it said.
+priv fn run_of(then: str, stopped: bool) -> (proc.Status, str) needs { task.All } {
+    let dir = base.sure((try scratch(if stopped { "asked" } else { "unasked" })), "its folder")
+    base.sure((try files.create_dir_all(paths.join(dir, "bin"))), "its bin")
+    let pid_file = paths.join(dir, "node.pid")
+    let port = "while [ $$# -gt 0 ]; do [ \"$$1\" = --port ] && port=$$2; shift; done"
+    base.sure((try files.write_text(paths.join(dir, "bin/celld"), "#!/bin/sh\n$port\necho $$$$ > $pid_file\necho \"ready  http://127.0.0.1:$$port\"\n$then\n")), "a celld")
+    base.sure((try files.set_mode(paths.join(dir, "bin/celld"), 0o755)), "one to run")
+    base.sure((try files.write_text(paths.join(dir, "bin/esbuild"), "")), "an esbuild")
+    for config in [fragment.devstack.local_config(dir), fragment.devstack.admin_local_config(dir), fragment.devstack.cleaner_local_config(dir)] {
+        base.sure((try files.write_text(config, "{}")), "a config")
+    }
+    base.sure((try fragment.devstack.celld.write_secrets_file(dir, js.obj([("backend", js.text("vars")), ("values", js.obj([]))]))), "its secrets")
+    let c = fragment.devstack.Ran.start(proc.Command.new(fragment.devstack.child_program()).args(["until-end", dir.clone()]).default_signals([child.INT]))
+    let ready = c.line()
+    assert ready.starts_with("ready; ") // {ready}
+    if stopped {
+        // a terminal's Ctrl-C reaches both; the node leads a group of its own
+        let pid = base.must(nums.read_u32(base.trimmed(base.sure((try files.read_to_string(pid_file)), "its pid"))), "a pid")
+        c.signal(child.INT)
+        base.sure((try proc.Command.new("kill").args(["-INT", "$pid"]).output()), "a kill")
+    }
+    let (status, said) = c.ended(WAIT)
+    base.sure((try files.remove_dir_all(dir)), "removed")
+    (status, said)
+}

@@ -1,0 +1,227 @@
+/// The app's files (docs/MODEL.md: every file is in git; phase 2 slice E).
+///
+/// Reads come from `main`, the working copy, at its pin: through the
+/// `FILES` capability the app facet holds (`this.files` in queries,
+/// `App.fetch`, and jobs), and as job steps (`job.files.read`). Writes land
+/// on `main` as commits the cell makes: a mutation's file effects (one
+/// commit per mutation, once the facet has committed it) and a job's
+/// `job.files.write` steps, which may compare-and-swap on a file's blob
+/// sha. Each commit is keyed by its mutation or step, so applying it again
+/// commits nothing twice. A move of `main` that the cell's own commit made
+/// carries that write's depth, so file triggers count toward the hop budget.
+namespace fragment.cell.files
+
+/// Commits tried against a `main` that keeps moving.
+priv const WRITE_ATTEMPTS: u64 = 5
+/// Write keys (a commit or a push happens once per key) and own commits
+/// are remembered this long; a pending mutation's last try comes well
+/// inside it (channels.rs).
+pub const WRITES_KEPT_MS: i64 = 7 * 24 * 3600 * 1000
+
+pub struct FileWrite {
+    /// A repo path (`RepoPath`): each source of a write parses its own,
+    /// so no commit is handed a path the platform never reads.
+    pub path: fragment.proto.RepoPath,
+    /// `None` removes the file.
+    pub bytes: Option<Vec<u8>>,
+}
+
+pub enum Wrote {
+    Commit(str),
+    /// A compare-and-swap found the file changed.
+    Conflict(str),
+}
+
+priv fn describe(sha: Option<str>) -> str {
+    match sha {
+        .Some(s) => "blob ${s[..std.num.min(s.len(), 12)]}",
+        .None => "absent",
+    }
+}
+
+/// A commit's author: the principal's display form, and an address that
+/// is never mail.
+pub fn author(principal: str) -> (str, str) {
+    let name = fragment.core.npub.display(principal)
+    let email = "${base.first_chars(name, 64)}@fragment.invalid"
+    (name, email)
+}
+
+/// Bytes as a step's answer: `{text}` when they are UTF-8, `{base64}` otherwise.
+pub fn content_json(move bytes: Vec<u8>) -> std.json.Value {
+    shape.of(fragment.core.effects.FileContent.of(bytes))
+}
+
+/// Bytes from `{text}` or `{base64}` (a file in `POST /api/files`).
+pub fn content_of(v: std.json.Value) -> Vec<u8> fails { base.Oops } {
+    let obj = (js.object(v) ?? fail base.oops("a file's content is text or base64"))
+    (fragment.core.effects.FileContent.from_fields(obj)? ?? fail base.oops("a file's content is text or base64")).into_bytes()?
+}
+
+/// Writes to `main` as one commit, once per `key`. `expect` maps a path
+/// to the blob sha it must have (`None`: it must not exist) at the head
+/// the commit lands on.
+pub fn fragment.cell.fragment.FragmentCell.commit_files(me: fragment.cell.fragment.FragmentCell, key: str, writes: [FileWrite], expect: sorted.Map<str, Option<str>>, message: str, principal: str, asker: Option<str>, depth: u32) -> Wrote needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if writes.len() > fragment.proto.limits.FILE_WRITES_MAX {
+        fail fragment.cell.error.CellError.invalid("at most ${fragment.proto.limits.FILE_WRITES_MAX} files per write")
+    }
+    let total = 0u64
+    for w in writes {
+        if w.bytes is .Some(x) {
+            total += x.len()
+        }
+    }
+    if total > fragment.proto.limits.FILE_WRITE_MAX_BYTES {
+        fail fragment.cell.error.CellError.too_large("the files written", total, fragment.proto.limits.FILE_WRITE_MAX_BYTES)
+    }
+    me.commit(key, writes, expect, message, principal, asker, depth)?
+}
+
+/// [`Self::commit_files`] without a write's limits: the platform's own
+/// commits (a template).
+pub fn fragment.cell.fragment.FragmentCell.commit(me: fragment.cell.fragment.FragmentCell, key: str, writes: [FileWrite], expect: sorted.Map<str, Option<str>>, message: str, principal: str, asker: Option<str>, depth: u32) -> Wrote needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if seq.first(me.rows("SELECT sha FROM file_commits WHERE key = ?", [key.bound()])?) is .Some(r) {
+        return Wrote.Commit(js.at(r, "sha").as_str() ?? "")
+    }
+    // a write before its template's first commit makes the repo and
+    // lands that commit first (plane.rs `repo_ready`)
+    let repo = me.repo_ready()?
+    me.commit_in(repo, key, writes, expect, message, principal, asker, depth)?
+}
+
+/// [`Self::commit`] to `repo`, made: the template's seed's own
+/// (publish.rs `seed`), which makes the repo it commits to.
+pub fn fragment.cell.fragment.FragmentCell.commit_in(me: fragment.cell.fragment.FragmentCell, repo: str, key: str, writes: [FileWrite], expect: sorted.Map<str, Option<str>>, message: str, principal: str, asker: Option<str>, depth: u32) -> Wrote needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if seq.first(me.rows("SELECT sha FROM file_commits WHERE key = ?", [key.bound()])?) is .Some(r) {
+        return Wrote.Commit(js.at(r, "sha").as_str() ?? "")
+    }
+    // whoever's ask it is: past here, it may land
+    me.stamp_others(principal, asker)?
+    let cs = me.cs()?
+    let (author, email) = author(principal)
+    for _ in 0..WRITE_ATTEMPTS {
+        let head = cs.branch_head(repo, "main")?
+        for (path, want) in expect.pairs() {
+            let current = match head {
+                .Some(h) => cs.head(repo, h, path)?.map({ move f => f.blob_sha }),
+                .None => Option<str>.None,
+            }
+            if current != want {
+                return Wrote.Conflict("$path is ${describe(current)} (expected ${describe(want)})")
+            }
+        }
+        let changes: Vec<fragment.core.codestorage.FileChange> = seq.map(writes, { w => match w.bytes {
+            .Some(b) => fragment.core.codestorage.FileChange.Upsert { path: w.path.as_str(), bytes: b.clone() },
+            .None => fragment.core.codestorage.FileChange.Delete { path: w.path.as_str() },
+        } })
+        let pack = fragment.core.codestorage.commit_pack("main", head, message, (author.clone(), email.clone()), changes)
+        let .Some(tip) = me.landed(cs, repo, move pack, key, depth)? else { continue }
+        // The pin follows now; failing that, the poll backstop.
+        if (try me.interpret(["main"])) is .Err(e) {
+            me.event("files.refresh-failed", e.message(), js.obj([("commit", shape.of(tip))]))
+            me.may_lag()?
+        }
+        return Wrote.Commit(tip)
+    }
+    fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "main kept moving under $WRITE_ATTEMPTS commits; try again")
+}
+
+/// One try of `commit_in`'s commit; none when main moved under it.
+priv fn fragment.cell.fragment.FragmentCell.landed(me: fragment.cell.fragment.FragmentCell, cs: fragment.cell.cs.Cs, repo: str, move pack: str, key: str, depth: u32) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // Held until the commit is recorded as ours: a refresh or a poll
+    // can read main before `commit` returns, and the pin move it makes must
+    // find the write's depth.
+    let held = me.plane.lock()
+    defer held.release()
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    let tip = match cs.commit(repo, move pack)? {
+        .Landed(tip) => {
+            me.exec("INSERT OR IGNORE INTO own_commits (sha, depth, at) VALUES (?, ?, ?)", [tip.bound(), .Integer(depth.to_i64()), now.clone()])?
+            tip.clone()
+        }
+        .Moved => return .None,
+        // main holds these files already (this key's commit landed
+        // and lost its answer, or the bytes were there): its tip is
+        // the write's commit, and no move of main is this write's
+        .Unchanged => (cs.branch_head(repo, "main")? ?? fail fragment.cell.error.CellError.host("code.storage: nothing to commit to a main that is gone")),
+    }
+    me.exec("INSERT OR IGNORE INTO file_commits (key, sha, at) VALUES (?, ?, ?)", [key.bound(), tip.bound(), now])?
+    .Some(tip)
+}
+
+/// The hop depth of a move of `main` to `sha`: one past the write that
+/// made it, or 0 for anyone else's commit.
+pub fn fragment.cell.fragment.FragmentCell.commit_depth(me: fragment.cell.fragment.FragmentCell, sha: Option<str>) -> u32 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(sha) = sha else { return 0 }
+    let rows = me.rows("SELECT depth FROM own_commits WHERE sha = ?", [sha.bound()])?
+    match seq.first(rows).and_then({ move r => js.at(r, "depth").as_u64() }) {
+        .Some(d) => d.to_u32().wrapping_add(1),
+        .None => 0,
+    }
+}
+
+/// From the alarm: forgets old write keys and own commits.
+pub fn fragment.cell.fragment.FragmentCell.trim_writes(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.trim_writes_before(fragment.cell.js.now_ms() - WRITES_KEPT_MS)?
+}
+
+/// Forgets write keys and own commits made before `before_ms` (a test
+/// ages them by passing a later time).
+pub fn fragment.cell.fragment.FragmentCell.trim_writes_before(me: fragment.cell.fragment.FragmentCell, before_ms: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let before = worker.SqlStorageValue.Integer(before_ms)
+    me.exec("DELETE FROM file_commits WHERE at < ?", [before.clone()])?
+    me.exec("DELETE FROM own_commits WHERE at < ?", [before.clone()])?
+    me.exec("DELETE FROM sent WHERE at < ?", [before])?
+}
+
+/// A file's bytes at `main`'s pin, up to the read limit; `None` when absent.
+pub fn fragment.cell.fragment.FragmentCell.read_main(me: fragment.cell.fragment.FragmentCell, path: str) -> Option<Vec<u8>> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (.Some(pin), .Some(row)) = (me.pin("main")?, me.tree_row("main", path)?) else { return .None }
+    if row.size > fragment.proto.limits.FILE_READ_MAX_BYTES {
+        fail fragment.cell.error.CellError.too_large("$path (${row.size} bytes; serve larger files from the site)", row.size, fragment.proto.limits.FILE_READ_MAX_BYTES)
+    }
+    let bytes = me.cs()?.read(me.must(fragment.cell.fragment.MetaKey.Repo)?, pin, path, fragment.proto.limits.FILE_READ_MAX_BYTES)?
+    match bytes {
+        .Some(b) => match fragment.core.blob.parse(b) {
+            .Some(p) => fail fragment.cell.error.CellError.too_large("$path (${p.size} bytes; serve larger files from the site)", p.size, fragment.proto.limits.FILE_READ_MAX_BYTES),
+            .None => .Some(b),
+        },
+        .None => .None,
+    }
+}
+
+/// Files at `main`'s pin under `prefix`: `[{path, size}]`.
+pub fn fragment.cell.fragment.FragmentCell.list_main(me: fragment.cell.fragment.FragmentCell, prefix: str) -> Vec<std.json.Value> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let blobs = me.pointer_sizes("main")?
+    me
+        .tree_rows("main")?
+        .filter({ r => r.path.starts_with(prefix) })
+        .map({ r => match blobs.get_view(r.path) {
+            .Some(size) => js.obj([("path", shape.of(r.path)), ("size", shape.of(size)), ("blob", js.yes(true))]),
+            .None => js.obj([("path", shape.of(r.path)), ("size", shape.of(r.size))]),
+        }
+        })
+}
+
+/// A file at `main`'s pin: `{path, size, sha, commit}` (`sha` is its git
+/// blob, what a compare-and-swap names); `None` when absent.
+pub fn fragment.cell.fragment.FragmentCell.stat_main(me: fragment.cell.fragment.FragmentCell, path: str) -> Option<std.json.Value> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (.Some(pin), .Some(_)) = (me.pin("main")?, me.tree_row("main", path)?) else { return .None }
+    let head = me.cs()?.head(me.must(fragment.cell.fragment.MetaKey.Repo)?, pin, path)?
+    head.map({ move h => js.obj([
+        ("path", shape.of(path)),
+        ("size", shape.of(h.size)),
+        ("sha", shape.of(h.blob_sha)),
+        ("commit", shape.of(h.last_commit_sha)),
+    ])
+    })
+}
+
+/// The app facet's `Files` capability's read (calls.rs `FilesRead`):
+/// a file's bytes at `main`, 404 when there is none.
+pub fn fragment.cell.fragment.FragmentCell.files_read(me: fragment.cell.fragment.FragmentCell, path: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.read_main(path)? {
+        .Some(bytes) => worker.Response.from_bytes(bytes) catch { e => fail e.cell() },
+        .None => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no file $path"),
+    }
+}

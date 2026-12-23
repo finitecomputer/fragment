@@ -1,0 +1,3 @@
+/// The wire: what the cell, the CLI, the apps and the bridge say to each
+/// other. Ported from `crates/proto`.
+Package { name: "fragment.proto", caps: [], deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }] }

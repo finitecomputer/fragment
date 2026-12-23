@@ -1,0 +1,496 @@
+/// Regular expressions as the crate regex 1.13 has them: the same syntax
+/// (with Unicode on), the same choice among matches (what an engine that
+/// backtracks would find first), in time linear in the text. A Pike machine,
+/// after the crate's own (`regex_automata::nfa::thompson::pikevm`).
+///
+///     let re = regex.Regex.new(r"(?i)\bv(\d+)\b")?
+///     re.is_match("up to V12")
+///     re.find_iter(text)          // each Match { start, end }, in bytes
+///     re.captures(text)           // .get(1), .name("major")
+///     re.replace_all(text, "${major}")
+///
+/// Not here: `\p{…}` but for L and N, patterns of bytes (`(?-u)`), half edges of words, and the
+/// crate's own words for what is wrong with a pattern.
+namespace fragment.formats.regex
+
+/// A step of the machine: what to do, and which step is next.
+@derive(Copy)
+enum Inst {
+    Char(u32, u64),
+    Set(u64, u64),
+    Look(Look, u64),
+    /// The first way is the better.
+    Split(u64, u64),
+    Save(u64, u64),
+    Match,
+}
+
+/// A set, its ASCII part worked out.
+struct Known { low: u64, high: u64, root: u64 }
+
+pub struct Regex {
+    pattern: str,
+    insts: Vec<Inst>,
+    start: u64,
+    known: Vec<Known>,
+    sets: Vec<Set>,
+    names: Vec<Option<str>>,
+}
+
+/// Where in the text a match is, in bytes.
+@derive(Copy, Eq, Show)
+pub struct Match { pub start: u64, pub end: u64 }
+
+pub fn Match.is_empty(m: Match) -> bool { m.start == m.end }
+
+/// A match and its groups', each a text's part or none.
+pub struct Captures {
+    pub groups: Vec<Option<Match>>,
+    names: Vec<Option<str>>,
+}
+
+pub fn Captures.get(c: Captures, i: u64) -> Option<Match> { if i < c.groups.len() { c.groups[i] } else { .None } }
+
+pub fn Captures.name(c: Captures, name: str) -> Option<Match> {
+    for (i, n) in seq.numbered(c.names) {
+        if n == .Some(name.clone()) { return c.get(i) }
+    }
+    .None
+}
+
+/// `RegexBuilder`'s options that anyone here sets.
+@derive(Copy)
+pub struct Options { pub case_insensitive: bool = false, pub multi_line: bool = false }
+
+pub fn Regex.new(pattern: str) -> Regex fails { base.Oops } { Regex.with(pattern, Options {})? }
+
+pub fn Regex.with(pattern: str, options: Options) -> Regex fails { base.Oops } {
+    let (p, top) = parsed(pattern, Flags { any_case: options.case_insensitive, lines: options.multi_line, dot_all: false, swap_greed: false, spaced: false })?
+    let m = Maker { insts: [.Match], known: [] }
+    let body = m.of(p, top, 0)?
+    let Maker { insts, known } = move m
+    let Parser { sets, names, .. } = move p
+    // a group that nothing asks for, as in `(a){0}`, is none
+    let last = 0u64
+    for (i, _) in seq.numbered(names) {
+        if insts.any({ step => step is .Save(slot, _) && slot == 2 * i }) { last = i } else { names[i] = .None }
+    }
+    while names.len() > last + 1 { let _ = try names.pop() }
+    Regex { pattern: pattern.clone(), insts, start: body, known, sets, names }
+}
+
+pub fn Regex.as_str(re: Regex) -> str { re.pattern.clone() }
+
+// --- a pattern's parts as steps, made from the last to the first ---
+
+struct Maker { insts: Vec<Inst>, known: Vec<Known> }
+
+/// The steps a pattern may come to (the crate counts bytes: 10 MiB).
+priv const MOST_STEPS: u64 = 250_000
+
+priv fn Maker.add(mut m: Maker, i: Inst) -> u64 fails { base.Oops } {
+    if m.insts.len() >= MOST_STEPS { fail base.oops("Compiled regex exceeds size limit") }
+    m.insts.push(i)
+    m.insts.len() - 1
+}
+
+priv fn Maker.split(mut m: Maker, greedy: bool, on: u64, off: u64) -> u64 fails { base.Oops } {
+    m.add(if greedy { Inst.Split(on, off) } else { Inst.Split(off, on) })?
+}
+
+/// The step `node` starts at, when `next` is what follows it.
+priv fn Maker.of(mut m: Maker, p: Parser, node: u64, next: u64) -> u64 fails { base.Oops } {
+    match p.nodes[node] {
+        .Empty => next,
+        .Char(c) => m.add(.Char(c, next))?,
+        .Set(root) => {
+            m.known.push(known_of(p.sets, root))
+            m.add(.Set(m.known.len() - 1, next))?
+        }
+        .Look(look) => m.add(.Look(look, next))?,
+        .Seq(parts) => {
+            let at = next
+            for part in seq.reversed(parts) { at = m.of(p, part, at)? }
+            at
+        }
+        .Or(ways) => {
+            let starts: Vec<u64> = []
+            for way in ways { starts.push(m.of(p, way, next)?) }
+            let at = starts[starts.len() - 1]
+            for start in seq.after(seq.reversed(starts), 1) { at = m.add(.Split(start, at))? }
+            at
+        }
+        .Group(index, inner) => {
+            let close = m.add(.Save(2 * index + 1, next))?
+            let body = m.of(p, inner, close)?
+            m.add(.Save(2 * index, body))?
+        }
+        .Repeat { node, least, most, greedy } => {
+            let at = next
+            let copies = least
+            match most {
+                .Some(most) => for _ in least..most {
+                    let body = m.of(p, node, at)?
+                    at = m.split(greedy, body, next)?
+                },
+                .None => {
+                    let again = m.add(.Split(0, 0))?
+                    let body = m.of(p, node, again)?
+                    m.insts[again] = if greedy { Inst.Split(body, next) } else { Inst.Split(next, body) }
+                    if least > 0 {
+                        at = body
+                        copies = least - 1
+                    } else if may_be_empty(p, node) {
+                        // `(?:x+)?`, which chooses as one that backtracks does
+                        at = m.split(greedy, body, next)?
+                    } else {
+                        at = again
+                    }
+                }
+            }
+            for _ in 0..copies { at = m.of(p, node, at)? }
+            at
+        }
+    }
+}
+
+priv fn may_be_empty(p: Parser, node: u64) -> bool {
+    match p.nodes[node] {
+        .Empty | .Look(_) => true,
+        .Char(_) | .Set(_) => false,
+        .Seq(parts) => parts.all({ n => may_be_empty(p, n) }),
+        .Or(ways) => ways.any({ n => may_be_empty(p, n) }),
+        .Group(_, inner) => may_be_empty(p, inner),
+        .Repeat { node, least, .. } => least == 0 || may_be_empty(p, node),
+    }
+}
+
+priv fn known_of(sets: Vec<Set>, root: u64) -> Known {
+    let (low, high) = (0u64, 0u64)
+    for c in 0..64u32 {
+        if holds(sets, root, c) { low |= 1u64 << c.to_u64() }
+        if holds(sets, root, c + 64) { high |= 1u64 << c.to_u64() }
+    }
+    Known { low, high, root }
+}
+
+priv fn holds(sets: Vec<Set>, set: u64, c: u32) -> bool {
+    match sets[set] {
+        .Run(a, b) => a <= c && c <= b,
+        .Class(perl, not) => {
+            let one = match perl {
+                .Word => is_word(c),
+                .Digit => within(DIGITS, c),
+                .Space => within(SPACES, c),
+                .Letter => within(LETTERS, c),
+                .Number => within(NUMBERS, c),
+            }
+            one != not
+        }
+        .Any(all) => all.any({ s => holds(sets, s, c) }),
+        .Not(s) => !holds(sets, s, c),
+        .Both(a, b) => holds(sets, a, c) && holds(sets, b, c),
+        .Minus(a, b) => holds(sets, a, c) && !holds(sets, b, c),
+        .One(a, b) => holds(sets, a, c) != holds(sets, b, c),
+    }
+}
+
+/// Where in a table the first entry of `c` or past it is.
+fn first_at_least(table: [u64], c: u32) -> u64 {
+    let (lo, hi) = (0u64, table.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if (table[mid] >> 20).to_u32() < c { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Whether one of a table's runs has `c`.
+fn within(table: [u64], c: u32) -> bool {
+    let i = first_at_least(table, c + 1)
+    i > 0 && (table[i - 1] & 0xfffff).to_u32() >= c
+}
+
+fn is_word(c: u32) -> bool {
+    if c < 0x80 { return c >= 0x61 && c <= 0x7a || c >= 0x41 && c <= 0x5a || c >= 0x30 && c <= 0x39 || c == 0x5f }
+    within(WORDS, c)
+}
+
+/// The characters that differ from `c` in case only.
+fn folds(c: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i = first_at_least(FOLDS, c)
+    while i < FOLDS.len() && (FOLDS[i] >> 20).to_u32() == c {
+        out.push((FOLDS[i] & 0xfffff).to_u32())
+        i += 1
+    }
+    out
+}
+
+// --- the machine ---
+
+/// No character: before the text's first or after its last.
+priv const NONE: u32 = 0xffff_ffff
+
+priv const UNSET: u64 = 0xffff_ffff_ffff_ffff
+
+/// The character at `at` and how many bytes it is; `NONE` at the end.
+priv fn char_at(b: [u8], at: u64) -> (u32, u64) {
+    if at >= b.len() { return (NONE, 0) }
+    let c = b[at].to_u32()
+    if c < 0x80 { return (c, 1) }
+    if c < 0xe0 { return ((c & 0x1f) << 6 | b[at + 1].to_u32() & 0x3f, 2) }
+    if c < 0xf0 { return ((c & 0x0f) << 12 | (b[at + 1].to_u32() & 0x3f) << 6 | b[at + 2].to_u32() & 0x3f, 3) }
+    ((c & 0x07) << 18 | (b[at + 1].to_u32() & 0x3f) << 12 | (b[at + 2].to_u32() & 0x3f) << 6 | b[at + 3].to_u32() & 0x3f, 4)
+}
+
+priv fn char_before(b: [u8], at: u64) -> u32 {
+    if at == 0 { return NONE }
+    let i = at - 1
+    while i > 0 && b[i] & 0xc0 == 0x80 { i -= 1 }
+    let (c, _) = char_at(b, i)
+    c
+}
+
+/// Steps being taken at one place, best first, and each one's saved places.
+struct Threads {
+    steps: Vec<u64>,
+    /// When a step was last put in, by the count of places passed.
+    put: Vec<u64>,
+    saved: Vec<u64>,
+}
+
+priv fn Threads.new(steps: u64, slots: u64) -> Threads {
+    Threads { steps: [], put: seq.repeat(0u64, steps), saved: seq.repeat(UNSET, steps * slots) }
+}
+
+/// The place between two characters.
+@derive(Copy)
+struct Place { at: u64, before: u32, after: u32, turn: u64 }
+
+priv fn Place.holds(p: Place, look: Look) -> bool {
+    match look {
+        .Start => p.before == NONE,
+        .End => p.after == NONE,
+        .LineStart => p.before == NONE || p.before == 10,
+        .LineEnd => p.after == NONE || p.after == 10,
+        _ => {
+            let before = p.before != NONE && is_word(p.before)
+            let after = p.after != NONE && is_word(p.after)
+            match look {
+                .Edge => before != after,
+                .NotEdge => before == after,
+                .WordStart => !before && after,
+                _ => before && !after,
+            }
+        }
+    }
+}
+
+/// What is left to do while a step's ways are followed.
+@derive(Copy)
+enum Left { Follow(u64), Restore(u64, u64) }
+
+/// Puts in every step that reads a character (or ends) and is reached from
+/// `from` without one, better ways first.
+priv fn Regex.follow(re: Regex, mut into: Threads, mut slots: Vec<u64>, mut left: Vec<Left>, from: u64, place: Place) {
+    left.push(.Follow(from))
+    while !left.is_empty() {
+        let now = left[left.len() - 1]
+        let _ = try left.pop()
+        match now {
+            .Restore(slot, old) => slots[slot] = old,
+            .Follow(first) => {
+                let step = first
+                loop {
+                    if into.put[step] == place.turn { break }
+                    into.put[step] = place.turn
+                    match re.insts[step] {
+                        .Char(_, _) | .Set(_, _) | .Match => {
+                            into.steps.push(step)
+                            let n = slots.len()
+                            for i in 0..n { into.saved[step * n + i] = slots[i] }
+                            break
+                        }
+                        .Look(look, next) => {
+                            if !place.holds(look) { break }
+                            step = next
+                        }
+                        .Split(better, worse) => {
+                            left.push(.Follow(worse))
+                            step = better
+                        }
+                        .Save(slot, next) => {
+                            if slot < slots.len() {
+                                left.push(.Restore(slot, slots[slot]))
+                                slots[slot] = place.at
+                            }
+                            step = next
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn Known.has(k: Known, sets: Vec<Set>, c: u32) -> bool {
+    if c < 64 { return k.low >> c.to_u64() & 1 == 1 }
+    if c < 128 { return k.high >> (c - 64).to_u64() & 1 == 1 }
+    holds(sets, k.root, c)
+}
+
+/// The first match at `from` or after it: the places saved in `count` slots
+/// (0, 1 the match's, then each group's). With `any`, whichever ends first.
+priv fn Regex.search(re: Regex, text: [u8], from: u64, count: u64, any: bool) -> Option<Vec<u64>> {
+    let now = Threads.new(re.insts.len(), count)
+    let then = Threads.new(re.insts.len(), count)
+    let left: Vec<Left> = []
+    let found: Option<Vec<u64>> = .None
+    let blank: Vec<u64> = seq.repeat(UNSET, count)
+    let at = from
+    let before = char_before(text, from)
+    let turn = 1u64
+    loop {
+        let (c, size) = char_at(text, at)
+        if now.steps.is_empty() && found.is_some() { break }
+        if found.is_none() {
+            let slots = blank.clone()
+            slots[0] = at
+            re.follow(mut now, mut slots, mut left, re.start, Place { at, before, after: c, turn })
+        }
+        let (after, _) = char_at(text, at + size)
+        let to = Place { at: at + size, before: c, after, turn: turn + 1 }
+        for step in now.steps {
+            let next: Option<u64> = match re.insts[step] {
+                .Char(x, next) => if x == c { .Some(next) } else { .None },
+                .Set(k, next) => if c != NONE && re.known[k].has(re.sets, c) { .Some(next) } else { .None },
+                _ => {
+                    let slots = now.saved[step * count..(step + 1) * count].to_vec()
+                    slots[1] = at
+                    found = .Some(slots)
+                    break
+                }
+            }
+            if next is .Some(next) {
+                let slots = now.saved[step * count..(step + 1) * count].to_vec()
+                re.follow(mut then, mut slots, mut left, next, to)
+            }
+        }
+        if any && found.is_some() || c == NONE { break }
+        std.mem.swap(mut now, mut then)
+        then.steps.clear()
+        before = c
+        at += size
+        turn += 1
+    }
+    found
+}
+
+pub fn Regex.is_match(re: Regex, text: str) -> bool { re.search(std.bytes.of_str(text), 0, 2, true).is_some() }
+
+/// The first match.
+pub fn Regex.find(re: Regex, text: str) -> Option<Match> { re.find_at(text, 0) }
+
+/// The first match at `from` or after it; what is before still says whether
+/// a line or a word starts there.
+pub fn Regex.find_at(re: Regex, text: str, from: u64) -> Option<Match> {
+    let .Some(s) = re.search(std.bytes.of_str(text), from, 2, false) else { return .None }
+    .Some(Match { start: s[0], end: s[1] })
+}
+
+/// Every match, one after another.
+pub fn Regex.find_iter(re: Regex, text: str) -> Vec<Match> { re.captures_iter_of(text, 2).map({ c => c.groups[0] ?? Match { start: 0, end: 0 } }) }
+
+pub fn Regex.captures(re: Regex, text: str) -> Option<Captures> {
+    let .Some(s) = re.search(std.bytes.of_str(text), 0, 2 * re.names.len(), false) else { return .None }
+    .Some(re.captured(s))
+}
+
+/// Every match with its groups.
+pub fn Regex.captures_iter(re: Regex, text: str) -> Vec<Captures> { re.captures_iter_of(text, 2 * re.names.len()) }
+
+priv fn Regex.captured(re: Regex, s: Vec<u64>) -> Captures {
+    let groups: Vec<Option<Match>> = []
+    for i in 0..s.len() / 2 {
+        groups.push(if s[2 * i] == UNSET || s[2 * i + 1] == UNSET { Option.None } else { .Some(Match { start: s[2 * i], end: s[2 * i + 1] }) })
+    }
+    Captures { groups, names: re.names.clone() }
+}
+
+priv fn Regex.captures_iter_of(re: Regex, text: str, slots: u64) -> Vec<Captures> {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<Captures> = []
+    let from = 0u64
+    let last_end: Option<u64> = .None
+    while from <= bytes.len() {
+        let .Some(s) = re.search(bytes, from, slots, false) else { break }
+        // an empty match where the last one ended is none: a character on
+        if s[0] == s[1] && last_end == .Some(s[1]) {
+            let (_, size) = char_at(bytes, from)
+            if size == 0 { break }
+            from += size
+            let .Some(again) = re.search(bytes, from, slots, false) else { break }
+            s = again
+        }
+        from = s[1]
+        last_end = .Some(s[1])
+        out.push(re.captured(s))
+    }
+    out
+}
+
+/// `text` with each match in its place `with`, where `$1`, `$name` and
+/// `${name}` are the groups' and `$$` is a dollar.
+pub fn Regex.replace_all(re: Regex, text: str, with: str) -> str {
+    let out = ""
+    let done = 0u64
+    for c in re.captures_iter(text) {
+        let whole = c.groups[0] ?? continue
+        out.push(text[done..whole.start])
+        c.expand(with, text, mut out)
+        done = whole.end
+    }
+    out.push(text[done..])
+    out
+}
+
+priv fn Captures.expand(c: Captures, with: str, text: str, mut out: str) {
+    let at = 0u64
+    while at < with.len() {
+        let next = (try with.find_from("$$", at)).ok() ?? with.len()
+        out.push(with[at..next])
+        if next == with.len() { return }
+        at = next + 1
+        if at < with.len() && with.byte(at) == 0x24 {
+            out.push("$$")
+            at += 1
+            continue
+        }
+        let name = ""
+        let end = at
+        if at < with.len() && with.byte(at) == 0x7b {
+            let close = (try with.find_from("}", at)).ok() ?? with.len()
+            if close == with.len() {
+                out.push("$$")
+                continue
+            }
+            name = with[at + 1..close].clone()
+            end = close + 1
+        } else {
+            while end < with.len() && with.byte(end) < 0x80 && is_word(with.byte(end).to_u32()) { end += 1 }
+            name = with[at..end].clone()
+        }
+        if end == at {
+            out.push("$$")
+            continue
+        }
+        let number = nums.read_u64(name)
+        let group = match number {
+            .Some(i) => c.get(i),
+            .None => c.name(name),
+        }
+        if group is .Some(m) { out.push(text[m.start..m.end]) }
+        at = end
+    }
+}

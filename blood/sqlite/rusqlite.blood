@@ -1,0 +1,308 @@
+/// SQLite, in the shape of the rusqlite crate: the same library, defaults
+/// (a busy database waited on for 5 s, foreign keys on) and error words.
+///
+///     let db = rusqlite.Connection.open(path)?
+///     defer db.close()
+///     db.execute("INSERT INTO t VALUES (?1, ?2)", [sql.of(7), sql.of("x")])?
+///     for r in db.rows("SELECT n, s FROM t", [])? { r.int(0) … }
+///
+/// What differs from the crate: nothing closes by itself. Where Rust let a
+/// connection go, `close` it; `rusqlite.open_now()` counts those left open.
+/// Every function takes `needs { rusqlite.Raw }`. A connection and what is
+/// made of it are numbers the C side looks up (`c/held.c`): one used after
+/// its end is an error (`ApiMisuse`), and tasks may share one, as if it
+/// were in a `Mutex` (it is opened with SQLite's own, whatever the flags).
+namespace rusqlite
+
+/// Every one of these may be called from any thread (`c/held.c` locks).
+pub shareable extern service Raw {
+    fn open(path: [u8], flags: i32) -> u64 = "held_open"
+    fn close(db: u64) -> i32 = "held_close"
+    fn code(db: u64) -> i32 = "held_code"
+    fn offset(db: u64) -> i32 = "held_offset"
+    fn says(db: u64, mut buf: [u8]) -> i64 = "held_says"
+    fn errstr(code: i32, mut buf: [u8]) -> i64 = "held_errstr"
+    fn prepare(db: u64, sql: [u8]) -> u64 = "held_prepare"
+    fn tail(st: u64) -> i64 = "held_tail"
+    fn finalize(st: u64) -> i32 = "held_finalize"
+    fn step(st: u64) -> i32 = "held_step"
+    fn reset(st: u64) -> i32 = "held_reset"
+    fn bind_null(st: u64, i: i32) -> i32 = "held_bind_null"
+    fn bind_int(st: u64, i: i32, v: i64) -> i32 = "held_bind_int"
+    fn bind_real(st: u64, i: i32, v: f64) -> i32 = "held_bind_real"
+    fn bind_text(st: u64, i: i32, v: [u8]) -> i32 = "held_bind_text"
+    fn bind_blob(st: u64, i: i32, v: [u8]) -> i32 = "held_bind_blob"
+    fn params(st: u64) -> i32 = "held_params"
+    fn columns(st: u64) -> i32 = "held_columns"
+    fn empty(st: u64) -> i32 = "held_empty"
+    fn name(st: u64, i: i32, mut buf: [u8]) -> i64 = "held_name"
+    fn status(st: u64, op: i32) -> i64 = "held_status"
+    fn row(st: u64, mut buf: [u8]) -> i64 = "held_row"
+    fn count(db: u64, which: i32) -> i64 = "held_count"
+    fn busy_timeout(db: u64, ms: i32) -> i32 = "held_busy_timeout"
+    fn allow(db: u64, bits: i32, pragmas: [u8]) -> i32 = "held_allow"
+    fn backup(from: u64, name: [u8], to: u64) -> u64 = "held_backup"
+    fn backup_step(b: u64, pages: i32) -> i32 = "held_backup_step"
+    fn backup_count(b: u64, which: i32) -> i32 = "held_backup_count"
+    fn backup_finish(b: u64) -> i32 = "held_backup_finish"
+    fn open_now() -> i32 = "held_open_now"
+    fn version() -> i32 = "held_version"
+}
+
+priv const OK: i32 = 0
+priv const NOMEM: i32 = 7
+priv const MISUSE: i32 = 21
+priv const ROW: i32 = 100
+priv const DONE: i32 = 101
+
+pub const MAIN_DB: str = "main"
+
+/// `rusqlite::version_number()`: 3054001 is 3.54.1.
+pub fn version_number() -> i32 needs { Raw } { Raw.version() }
+
+/// `rusqlite::version()`.
+pub fn version() -> str needs { Raw } {
+    let n = Raw.version()
+    "${n / 1_000_000}.${n / 1000 % 1000}.${n % 1000}"
+}
+
+/// How many connections are open in this process.
+pub fn open_now() -> u64 needs { Raw } { Raw.open_now().to_u64() }
+
+/// How to open a database (`OpenFlags::A | OpenFlags::B`).
+@derive(Copy, Eq)
+pub struct OpenFlags { pub bits: i32 }
+
+pub const OpenFlags.SQLITE_OPEN_READ_ONLY: OpenFlags = OpenFlags { bits: 1 }
+pub const OpenFlags.SQLITE_OPEN_READ_WRITE: OpenFlags = OpenFlags { bits: 2 }
+pub const OpenFlags.SQLITE_OPEN_CREATE: OpenFlags = OpenFlags { bits: 4 }
+pub const OpenFlags.SQLITE_OPEN_URI: OpenFlags = OpenFlags { bits: 0x40 }
+/// Taken, and has no effect: a connection here is always safe to share.
+pub const OpenFlags.SQLITE_OPEN_NO_MUTEX: OpenFlags = OpenFlags { bits: 0x8000 }
+
+/// Both: `OpenFlags.SQLITE_OPEN_READ_ONLY.with(.SQLITE_OPEN_NO_MUTEX)`.
+pub fn OpenFlags.with(a: OpenFlags, b: OpenFlags) -> OpenFlags { OpenFlags { bits: a.bits | b.bits } }
+
+/// What `Connection::open` opens with: made when it is not there.
+pub fn OpenFlags.default() -> OpenFlags { OpenFlags { bits: 2 | 4 | 0x40 } }
+
+/// An open database.
+pub struct Connection { held: u64 }
+
+pub fn Connection.open_in_memory() -> Connection needs { Raw } fails { Error } {
+    Connection.open(":memory:")?
+}
+
+pub fn Connection.open(path: str) -> Connection needs { Raw } fails { Error } {
+    Connection.open_with_flags(path, OpenFlags.default())?
+}
+
+pub fn Connection.open_with_flags(path: str, flags: OpenFlags) -> Connection needs { Raw } fails { Error } {
+    let bytes = std.bytes.of_str(path)
+    for b in bytes {
+        if b == 0 {
+            fail Error.of("nul byte found in provided data")
+        }
+    }
+    // FULLMUTEX in NOMUTEX's place
+    let held = Raw.open(bytes, flags.bits & 0x7FFE_7FFF | 0x10000)
+    if held == 0 {
+        fail Error.said(NOMEM, errstr(NOMEM))
+    }
+    let c = Connection { held }
+    let code = Raw.code(held)
+    if code == OK {
+        return c
+    }
+    let e = c.error()
+    let _ = Raw.close(held)
+    fail if e.code() is .CannotOpen { Error.said(code, "${e.says}: $path") } else { e }
+}
+
+/// `Connection::close`: refused, and still open, while a statement or a
+/// backup of it is not ended.
+pub fn Connection.close(c: Connection) needs { Raw } fails { Error } {
+    let rc = Raw.close(c.held)
+    if rc != OK {
+        fail c.refusal(rc)
+    }
+}
+
+/// How long a statement waits for a lock another connection has, in
+/// nanoseconds: 5 s until it is said, 0 for not at all.
+pub fn Connection.busy_timeout(c: Connection, ns: u64) needs { Raw } fails { Error } {
+    c.checked(Raw.busy_timeout(c.held, std.num.min(ns / 1_000_000, 0x7FFF_FFFF).to_i32()))?
+}
+
+/// Runs `sql`: one statement or several, the rows of each dropped.
+pub fn Connection.execute_batch(c: Connection, sql: str) needs { Raw } fails { Error } {
+    let from = 0u64
+    while from < sql.len() {
+        let s = c.prepared(sql[from..sql.len()])?
+        defer s.finalize()
+        if !s.is_empty() {
+            let _ = s.step()?
+        }
+        let tail = s.tail()
+        if tail == 0 {
+            return
+        }
+        from += tail
+    }
+}
+
+/// Runs one statement: the rows it changed.
+pub fn Connection.execute(c: Connection, sql: str, binds: [Value]) -> u64 needs { Raw } fails { Error } {
+    let s = c.prepare(sql)?
+    defer s.finalize()
+    s.execute(binds)?
+}
+
+/// Every row one statement answers. For more than memory should hold, use
+/// `each`, or `prepare` and `next`.
+pub fn Connection.rows(c: Connection, sql: str, binds: [Value]) -> Vec<Row> needs { Raw } fails { Error } {
+    let s = c.prepare(sql)?
+    defer s.finalize()
+    s.rows(binds)?
+}
+
+/// The first row: none is an error (`Error.is_no_rows`).
+pub fn Connection.row(c: Connection, sql: str, binds: [Value]) -> Row needs { Raw } fails { Error } {
+    let s = c.prepare(sql)?
+    defer s.finalize()
+    s.query(binds)?
+    s.next()? ?? fail Error.no_rows()
+}
+
+/// `query_row(…).optional()`: the first row, if there is one.
+pub fn Connection.first(c: Connection, sql: str, binds: [Value]) -> Option<Row> needs { Raw } fails { Error } {
+    let s = c.prepare(sql)?
+    defer s.finalize()
+    s.query(binds)?
+    s.next()?
+}
+
+/// Two more names, as `prepare(…).query_map` and `query_row` had them.
+pub fn Connection.query(c: Connection, sql: str, binds: [Value]) -> Vec<Row> needs { Raw } fails { Error } { c.rows(sql, binds)? }
+pub fn Connection.query_row(c: Connection, sql: str, binds: [Value]) -> Row needs { Raw } fails { Error } { c.row(sql, binds)? }
+
+/// `f` with each row in turn, until it answers false.
+pub fn Connection.each(c: Connection, sql: str, binds: [Value], f: (Row) -> bool) needs { Raw } fails { Error } {
+    let s = c.prepare(sql)?
+    defer s.finalize()
+    s.query(binds)?
+    while s.next()? is .Some(r) {
+        if !f(r) {
+            return
+        }
+    }
+}
+
+/// The steps of SQLite's machine `sql` takes to its last row
+/// (`StatementStatus::VmStep`).
+pub fn Connection.vm_steps(c: Connection, sql: str, binds: [Value]) -> u64 needs { Raw } fails { Error } {
+    let s = c.prepare(sql)?
+    defer s.finalize()
+    let _ = s.rows(binds)?
+    s.vm_steps()
+}
+
+/// `PRAGMA name = value` (`pragma_update`), its answer dropped.
+pub fn Connection.pragma_update(c: Connection, name: str, value: Value) needs { Raw } fails { Error } {
+    if name.is_empty() || !std.bytes.of_str(name).all({ b => b == 95 || b >= 128 || (b | 32) >= 97 && (b | 32) <= 122 || b >= 48 && b <= 57 }) {
+        fail Error.said(MISUSE, "Invalid pragma \"$name\"")
+    }
+    let text = match value {
+        .Integer(n) => "$n",
+        .Real(x) => "$x",
+        .Text(s) => "'${s.replace("'", "''")}'",
+        .Null | .Blob(_) => fail Error.said(MISUSE, "Unsupported value"),
+    }
+    c.execute_batch("PRAGMA $name=$text")?
+}
+
+/// The rows the last INSERT, UPDATE or DELETE changed.
+pub fn Connection.changes(c: Connection) -> u64 needs { Raw } { std.num.max(Raw.count(c.held, 0), 0).to_u64() }
+pub fn Connection.total_changes(c: Connection) -> u64 needs { Raw } { std.num.max(Raw.count(c.held, 1), 0).to_u64() }
+pub fn Connection.last_insert_rowid(c: Connection) -> i64 needs { Raw } { Raw.count(c.held, 2) }
+/// Whether no transaction is open.
+pub fn Connection.is_autocommit(c: Connection) -> bool needs { Raw } { Raw.count(c.held, 3) != 0 }
+
+/// What its statements may do from now on (`authorizer`); one that does
+/// more fails, `not authorized`.
+pub fn Connection.allow(c: Connection, allowed: Allowed) needs { Raw } fails { Error } {
+    let names: Vec<u8> = []
+    for p in allowed.pragmas {
+        names.push_str(p)
+        names.push(0)
+    }
+    let bits: i32 = (if allowed.transactions { 1 } else { 0 }) | (if allowed.savepoints { 2 } else { 0 }) | (if allowed.attach { 4 } else { 0 }) | (if allowed.temp { 8 } else { 0 })
+    c.checked(Raw.allow(c.held, bits, names))?
+}
+
+/// What a connection's authorizer lets through; anything it does not name
+/// is allowed.
+pub struct Allowed {
+    /// The PRAGMAs it answers, in any case.
+    pub pragmas: Vec<str>,
+    /// BEGIN, COMMIT and ROLLBACK.
+    pub transactions: bool,
+    pub savepoints: bool,
+    /// ATTACH and DETACH.
+    pub attach: bool,
+    /// Making or dropping a TEMP table, index, trigger or view.
+    pub temp: bool,
+}
+
+/// `f` in one transaction (`Connection::transaction`): committed when it
+/// answers `.Ok`, rolled back when it answers `.Err` or the commit fails.
+pub fn Connection.transaction<T, E>(c: Connection, f: (Connection) -> Result<T, E>) -> Result<T, E> needs { Raw } fails { Error } {
+    c.execute_batch("BEGIN DEFERRED")?
+    let answer = f(c)
+    if answer.is_ok() {
+        c.execute_batch("COMMIT") catch { e => {
+            let _ = try c.execute_batch("ROLLBACK")
+            fail e
+        } }
+    } else if !c.is_autocommit() {
+        c.execute_batch("ROLLBACK")?
+    }
+    answer
+}
+
+/// The failure of the call that answered `rc`.
+fn Connection.checked(c: Connection, rc: i32) needs { Raw } fails { Error } {
+    if rc != OK {
+        fail c.refusal(rc)
+    }
+}
+
+fn Connection.refusal(c: Connection, rc: i32) -> Error needs { Raw } {
+    // of misuse, or of one that is closed, only the code is known
+    if Raw.code(c.held) == rc && rc != MISUSE { c.error() } else { Error.said(rc, errstr(rc)) }
+}
+
+/// The connection's last failure.
+fn Connection.error(c: Connection) -> Error needs { Raw } {
+    Error.said(Raw.code(c.held), text_from({ mut buf => Raw.says(c.held, mut buf) }))
+}
+
+fn errstr(code: i32) -> str needs { Raw } {
+    text_from({ mut buf => Raw.errstr(code, mut buf) })
+}
+
+/// What `f` writes in a buffer, asked again with a larger one when it needs
+/// it.
+fn text_from(f: (mut [u8]) -> i64) -> str {
+    let buf = Vec.filled<u8>(256, 0)
+    loop {
+        let n = f(mut buf[0..buf.len()])
+        if n < 0 {
+            return ""
+        }
+        if n.to_u64() <= buf.len() {
+            return std.text.from_utf8_lossy(buf[0..n.to_u64()])
+        }
+        buf = Vec.filled<u8>(n.to_u64(), 0)
+    }
+}

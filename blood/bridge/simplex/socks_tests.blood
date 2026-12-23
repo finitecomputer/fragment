@@ -1,0 +1,275 @@
+namespace fragment.bridge.simplex.socks
+
+/// Goal (Alex's review of #611): a relay that closes cleanly right after
+/// its last frame has that frame written to the core, every time (the
+/// pipe's close never races its queue). Method: a WebSocket server that
+/// sends one 65,536-byte frame and closes, twenty times, the core
+/// reading to its end.
+test "a clean close delivers what came before it" {
+    provide { bridge.Host } {
+        for run in 0..20u8 {
+            let (down, got) = piped(run)
+            assert down == 65_536 && got.len() == 65_536 // run {run}: the last frame before a clean close is the core's
+            assert got.all({ b => b == run })
+        }
+    }
+}
+
+/// One such run: what the pipe sent down, and what the core read.
+priv fn piped(run: u8) -> (u64, Vec<u8>) needs { bridge.All } {
+    let wsl = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a socket")
+    let at = base.sure((try wsl.port()), "its port")
+    let (side, core) = base.sure((try net.pair()), "the core and its side")
+    let stop = chan.Watch.new(false)
+    // a fork takes nothing with it
+    let sides = chan.Queue.new<net.Stream>(1)
+    match sides.try_send(move side) {
+        .Ok(_) => {}
+        .Err(.Closed { item }) => item.close(),
+        .Err(.Full { item }) => item.close(),
+    }
+    let (_, down, got) = all { sends_and_closes(wsl, run), pipes(at, sides, stop), read_all(core) }
+    sides.free_with({ move s => s.close() })
+    stop.free()
+    core.close()
+    wsl.close()
+    (down, got)
+}
+
+/// The relay: one frame, a close, and then its peer's end.
+priv fn sends_and_closes(wsl: net.Listener, run: u8) needs { bridge.All } {
+    let tcp = base.sure((base.must(move wsl.accept(), "a call")), "accepted")
+    let ws = base.sure((try wsock.accept_over(move tcp, wsock.Limits {}, clock.after(os.secs(10)))), "a handshake")
+    base.sure((try ws.send(wsock.Message.Binary { bytes: Vec.filled(65_536, run) })), "sent")
+    base.sure((try ws.close(.None, "")), "closed")
+    // bounded by the pipe's end
+    while ws.recv().is_some() {}
+    ws.free()
+}
+
+priv fn pipes(at: u16, sides: chan.Queue<net.Stream>, stop: chan.Watch<bool>) -> u64 needs { bridge.All } {
+    let of = base.sure((try fragment.bridge.net.Base.parse("http://127.0.0.1:$at")), "a base")
+    let ws = base.sure((try fragment.bridge.net.connect_ws(of, "/", [])), "a relay")
+    let side = base.must(move sides.recv(), "the core's side")
+    let (_, down) = pipe(move side, move ws, stop)
+    down
+}
+
+priv fn read_all(io: net.Stream) -> Vec<u8> needs { bridge.All } {
+    let out: Vec<u8> = []
+    let buf = Vec.zeroed_u8(CHUNK_BYTES)
+    loop {
+        let n = io.read(mut buf) catch { _ => return out }
+        if n == 0 {
+            return out
+        }
+        out.append_cloned(buf[..n].to_vec())
+    }
+}
+
+/// The core's own handshake: a user name and password it offers, then
+/// CONNECT to a name.
+priv fn cores(host: str, port: u16) -> Vec<u8> {
+    let b: Vec<u8> = [5, 2, 0, 2, 1, 3, 'u', 's', 'r', 2, 'p', 'w', 5, 1, 0, 3, host.len().to_u8()]
+    b.append_cloned(std.bytes.of_str(host))
+    b.append_cloned(be(port))
+    b
+}
+
+priv fn be(port: u16) -> Vec<u8> {
+    [(port >> 8).to_u8(), (port & 0xFF).to_u8()]
+}
+
+priv fn shake(bytes: [u8]) -> (Result<Ask, str>, Vec<u8>) needs { bridge.All } {
+    let (ours, theirs) = base.sure((try net.pair()), "a pair")
+    base.sure((try theirs.write_all(bytes)), "written")
+    // all it will send: a request cut short ends, never waits
+    base.sure((try theirs.shutdown_write()), "its side closed")
+    let r: Result<Ask, str> = match (try handshake(ours)) {
+        .Ok(ask) => .Ok(ask),
+        .Err(e) => .Err("$e"),
+    }
+    ours.close()
+    let said = read_all(theirs)
+    theirs.close()
+    (r, said)
+}
+
+/// Goal: the core's handshake (a user name and password, then CONNECT to
+/// a name) and a plain one (no authentication, an address) are read as
+/// what they ask, each answered as SOCKS5 answers; anything else (another
+/// version, no method it takes, another command, a bad name, an unknown
+/// address type, a request cut short) is refused with SOCKS's own reply,
+/// or dropped.
+test "its handshake reads the cores and refuses the rest" {
+    provide { bridge.Host } {
+        let (r, said) = shake(cores("xftp3.simplex.im", 443))
+        assert r == .Ok(Ask { dest: Dest.Name("xftp3.simplex.im"), port: 443 })
+        assert said == [5, 2, 1, 0] // the user name and password method, then taken
+        let (r, said) = shake([5, 1, 0, 5, 1, 0, 1, 23, 128, 248, 112, 0x14, 0x5f])
+        assert r == .Ok(Ask { dest: Dest.V4(std.sys.Ipv4Addr.from_octets([23, 128, 248, 112])), port: 5215 })
+        assert said == [5, 0]
+        let v6: Vec<u8> = [5, 1, 0, 5, 1, 0, 4]
+        v6.append_cloned(std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]).octets().to_vec())
+        v6.append_cloned(be(5223))
+        let (r, _) = shake(v6)
+        assert r == .Ok(Ask { dest: Dest.V6(std.sys.Ipv6Addr.from_octets([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])), port: 5223 })
+
+        let (r, said) = shake([4, 1, 0])
+        assert r.is_err() && said.is_empty() // SOCKS4: dropped
+        let (r, said) = shake([5, 1, 1])
+        assert r.is_err() && said == [5, 0xff] // GSSAPI alone: no method it takes
+        let (r, said) = shake([5, 1, 0, 5, 2, 0, 1, 1, 2, 3, 4, 0, 80])
+        assert r.is_err() && said == [5, 0, 5, fragment.bridge.simplex.socks.reply.COMMAND, 0, 1, 0, 0, 0, 0, 0, 0] // BIND: refused
+        let (r, said) = shake([5, 1, 0, 5, 1, 0, 9])
+        assert r.is_err() && said[2..4] == [5, fragment.bridge.simplex.socks.reply.ADDRESS] // an unknown address type: refused
+        let bads: Vec<Vec<u8>> = [std.bytes.of_str("bad host"), [], [0xff, 0xfe]]
+        for bad in bads {
+            let b: Vec<u8> = [5, 1, 0, 5, 1, 0, 3, bad.len().to_u8()]
+            b.append_cloned(bad)
+            b.append_cloned(be(443))
+            let (r, said) = shake(b)
+            assert r.is_err() && said[2..4] == [5, fragment.bridge.simplex.socks.reply.ADDRESS] // {bad:?}: no host's name
+        }
+        let cut = cores("xftp3.simplex.im", 443)
+        let _ = try cut.pop()
+        let (r, _) = shake(cut)
+        assert r.is_err() // a request cut short
+    }
+}
+
+/// Goal: a connection goes through the relay only to a host and port the
+/// relay carries (any case), and only from a platform that offers one;
+/// anything else (another port, another host, an address, no offer)
+/// goes straight out.
+test "only what the relay carries goes through it" {
+    let offer = fragment.bridge.api.RelayOffer { hosts: ["xftp3.simplex.im"], port: 443 }
+    assert (Ask { dest: Dest.Name("xftp3.simplex.im"), port: 443 }).relayed(.Some(offer.clone())) == .Some("xftp3.simplex.im")
+    assert (Ask { dest: Dest.Name("XFTP3.simplex.im"), port: 443 }).relayed(.Some(offer.clone())) == .Some("xftp3.simplex.im") // named as its list names it
+    assert (Ask { dest: Dest.Name("xftp3.simplex.im"), port: 5223 }).relayed(.Some(offer.clone())) == .None
+    assert (Ask { dest: Dest.Name("smp4.simplex.im"), port: 443 }).relayed(.Some(offer.clone())) == .None
+    assert (Ask { dest: Dest.V4(std.sys.Ipv4Addr.from_octets([23, 128, 248, 115])), port: 443 }).relayed(.Some(offer.clone())) == .None
+    assert (Ask { dest: Dest.Name("xftp3.simplex.im"), port: 443 }).relayed(.None) == .None // no relay offered: straight out
+}
+
+/// Goal: as many sessions as there may be, all gone straight out and open
+/// at once (a computer's cores hold theirs for as long as they run), each
+/// carry bytes both ways, and leave the process `REST` threads for all else
+/// (it has about 250; the Rust's are tasks). A side's end is told to the
+/// other, which may still speak. Method: each opened through the proxy to a
+/// listener here, which holds them all; then that many tasks more, which
+/// must all have begun within 2 s.
+test "as many sessions as there may be leave threads for the rest" {
+    provide { bridge.Host } {
+        let l = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "the proxy")
+        let far = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a server")
+        let port = base.sure((try l.port()), "its port")
+        let stop = chan.Watch.new(false)
+        let (open, rest, carried, ended) = scope {
+            let serving = fork { serve_with(l, stop, { _, _ => .None }, { _, _ => .Err(base.oops("no relay")) }, { => {} }) }
+            let told = all_at_once(port, far)
+            let _ = stop.set(true)
+            std.tasks.Task.join_ok(move serving)
+            told
+        }
+        stop.free()
+        far.close()
+        l.close()
+        assert open == SESSIONS_MAX
+        assert rest == REST
+        assert carried == SESSIONS_MAX
+        assert ended == SESSIONS_MAX
+    }
+}
+
+/// Threads for all but the sessions, at least.
+priv const REST: u64 = 150
+
+/// Tasks more, of `REST`, that begin within 2 s.
+priv fn more() -> u64 needs { bridge.All } {
+    let begun = std.sync.Atomic.new(0u64)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..REST {
+            tasks.push_linear(fork {
+                let _ = begun.fetch_add(1, .AcqRel)
+                let _ = task.sleep(os.secs(2))
+            })
+        }
+        let until = clock.after(os.secs(2))
+        while begun.load(.Acquire) < REST && clock.now() < until && task.sleep(os.ms(10)) {}
+        let n = begun.load(.Acquire)
+        std.tasks.scope_token().cancel()
+        Vec.drain_with(move tasks, { move t => std.tasks.Task.join_ok(move t) })
+        n
+    }
+}
+
+/// Opens as many sessions as there may be, one after another: how many
+/// opened, how many tasks more then began, how many carried a byte each way,
+/// and told their end.
+priv fn all_at_once(port: u16, far: net.Listener) -> (u64, u64, u64, u64) needs { bridge.All } {
+    let held = Vec.new_linear<Both>()
+    while held.len_linear() < SESSIONS_MAX {
+        match opened(port, far) {
+            .Some(both) => held.push_linear(move both),
+            .None => break,
+        }
+    }
+    let (carried, ended) = (0u64, 0u64)
+    let (open, rest) = (held.len_linear(), more())
+    Vec.drain_with(move held, { move both => {
+        if both.carries(carried.to_u8()) {
+            carried += 1
+        }
+        if both.ends() {
+            ended += 1
+        }
+        let Both { core, there } = move both
+        core.close()
+        there.close()
+    } })
+    (open, rest, carried, ended)
+}
+
+/// A session through the proxy: the core's end of it and the server's.
+priv linear struct Both {
+    core: net.Stream,
+    there: net.Stream,
+}
+
+/// One through the proxy at `port` to `far`, or none when it is not there in
+/// 5 s.
+priv fn opened(port: u16, far: net.Listener) -> Option<Both> needs { bridge.All } {
+    let until = clock.after(os.secs(5))
+    let core = base.sure((try net.connect_to(std.sys.SocketAddr.localhost(port), until)), "the proxy's socket")
+    core.deadline(until)
+    let ask: Vec<u8> = [5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1]
+    ask.append_cloned(be(base.sure((try far.port()), "its port")))
+    let said = Vec.zeroed_u8(12)
+    if (try core.write_all(ask)).is_err() || (try core.read_exact(mut said)).is_err() || said[3] != fragment.bridge.simplex.socks.reply.SUCCEEDED {
+        core.close()
+        return .None
+    }
+    let there = base.sure((base.must(move far.accept(), "a call")), "accepted")
+    there.deadline(clock.after(os.secs(60)))
+    core.deadline(clock.after(os.secs(60)))
+    .Some(Both { core: move core, there: move there })
+}
+
+/// Whether a byte goes each way.
+fn Both.carries(b: Both, n: u8) -> bool needs { bridge.All } {
+    says(b.core, b.there, n) && says(b.there, b.core, n + 100)
+}
+
+/// Whether the core's end is heard, and the server still speaks after it.
+fn Both.ends(b: Both) -> bool needs { bridge.All } {
+    let got = Vec.zeroed_u8(1)
+    (try b.core.shutdown_write()).is_ok() && (try b.there.read(mut got)) is .Ok(0) && says(b.there, b.core, 7)
+}
+
+/// Whether `n` written to `a` comes out of `b`.
+priv fn says(a: net.Stream, b: net.Stream, n: u8) -> bool needs { bridge.All } {
+    let got = Vec.zeroed_u8(1)
+    (try a.write_all([n])).is_ok() && (try b.read_exact(mut got)).is_ok() && got[0] == n
+}

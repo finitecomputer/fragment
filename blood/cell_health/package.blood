@@ -1,0 +1,11 @@
+/// A build of the cell that answers its health routes alone: see main.blood.
+Package {
+    name: "fragment.cell_health",
+    caps: [],
+    ffi: Ffi { symbols: ["cell_worker", "FragmentCell", "PrincipalCell", "LedgerCell", "VaultCell", "MigrationsCell", "RegistryCell", "ComputerCell", "SearchIndexCell", "w_*"] },
+    deps: [
+        Dep { name: "fragment.base", source: .Path { path: "../base" } },
+        Dep { name: "fragment.cell", source: .Path { path: "../cell" }, allow_ffi: true },
+        Dep { name: "fragment.worker", source: .Path { path: "../worker" }, allow_ffi: true },
+    ],
+}

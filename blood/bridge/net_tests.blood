@@ -1,0 +1,26 @@
+namespace fragment.bridge.net
+
+test "bases parse" {
+    assert Base.parse("http://api.fragment.internal")? == Base { host: "api.fragment.internal", port: 80, prefix: "" }
+    let b = Base.parse("http://127.0.0.1:8790/x/")?
+    assert (b.port, b.prefix.clone()) == (8790, "/x")
+    assert b.url("/api/computer") == "http://127.0.0.1:8790/x/api/computer"
+    assert Base.parse("http://h")?.url("/a") == "http://h/a"
+    for bad in ["https://h", "h:1", "http://", "http://h:port"] {
+        assert (try Base.parse(bad)).is_err() // {bad}
+    }
+}
+
+test "backoff doubles with jitter" {
+    provide { bridge.Host } {
+        let b = Backoff.default()
+        let steps: Vec<u64> = []
+        for _ in 0..8 {
+            steps.push(b.next_ms())
+        }
+        assert steps[0] >= 500 && steps[0] <= 1500 // {steps:?}
+        assert steps[7] >= fragment.bridge.limits.RECONNECT_MS_MAX / 2 && steps[7] <= fragment.bridge.limits.RECONNECT_MS_MAX * 3 / 2 // {steps:?}
+        b.reset()
+        assert b.next_ms() <= 1500
+    }
+}

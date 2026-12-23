@@ -1,0 +1,44 @@
+/// What of a wipe is reckoned without the runtime:
+/// `blood test cell -k "wipe:"`.
+namespace fragment.cell.wipe
+
+/// The JSON `text` holds.
+priv fn read(text: str) -> std.json.Value {
+    js.parse(text) catch { _ => std.json.Value.Null }
+}
+
+test "wipe: a step is done only when it says so" {
+    let ran = ran_of(fragment.core.wipe.Step.Ledger, .Ok(Did { done: true, deleted: 3, note: .None, cleaning: [] }))
+    assert ran.step == "ledger" && ran.done && ran.deleted == 3 && ran.note.is_none() && ran.cleaning.is_empty()
+    let ran = ran_of(fragment.core.wipe.Step.Cleanup, .Ok(Did { done: false, deleted: 2, note: .Some("more"), cleaning: [] }))
+    assert ran.step == "cleanup" && !ran.done && ran.deleted == 2 && ran.note == .Some("more")
+    let ran = ran_of(fragment.core.wipe.Step.Registry, .Err(fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "not yet")))
+    assert ran.step == "registry" && !ran.done && ran.deleted == 0 && ran.cleaning.is_empty()
+    assert ran.note == .Some("failed this time (${fragment.cell.error.named(fragment.proto.ErrorCode.Conflict)}): not yet")
+    assert !Did.default().done
+}
+
+test "wipe: a computer that holds anything of theirs" {
+    for holds in [r#"{"made":true}"#, r#"{"made":false,"saves":1}"#, r#"{"backups":2}"#, r#"{"disk":1}"#, r#"{"more":true}"#] {
+        assert holds_anything(read(holds))
+    }
+    for not in ["{}", "null", r#"{"made":false,"saves":0,"backups":0,"disk":0,"more":false}"#, r#"{"made":null,"phase":"asleep"}"#] {
+        assert !holds_anything(read(not))
+    }
+}
+
+test "wipe: a computer as a report says it" {
+    let f = found_of("c1", read(r#"{"phase":"asleep","saves":3,"backups":2,"more":true,"snapshot":true}"#))
+    assert f.computer == "c1" && f.phase == .Some("asleep") && f.saves == 3 && f.backups == 2 && f.more && f.snapshot
+    let f = found_of("c1", read("{}"))
+    assert f.phase.is_none() && f.saves == 0 && f.backups == 0 && !f.more && !f.snapshot
+}
+
+test "wipe: the person, then each agent of theirs" {
+    let facts = fragment.cell.registry.calls.WipeFacts {
+        identity: "npub1p", email: .None, agents: ["npub1a", "npub1b"], agent_fragments: [], sign_ins: 0, keys: 0, sessions: 0, pictures: [], done: .None, orgs: [],
+    }
+    assert whom(facts) == [("npub1p", fragment.proto.IdentityKind.Person), ("npub1a", fragment.proto.IdentityKind.Agent), ("npub1b", fragment.proto.IdentityKind.Agent)]
+    let owned = wipe_owned(facts)
+    assert owned.owner == "npub1p" && owned.agents == ["npub1a", "npub1b"]
+}

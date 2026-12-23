@@ -1,0 +1,407 @@
+/// A core's process: its command line, its bot API's port, a staged
+/// identity's read by its own core, and its stop.
+namespace fragment.bridge.simplex.run
+
+/// A core's command line: its state under `dir`, its bot API on loopback,
+/// on a port the kernel picks as the core binds it (`-p 0`; the bridge
+/// reads it back, `listening_port`), and the servers a test names (else
+/// the core's presets).
+/// Every connection through the bridge's own proxy (`socks`, on loopback, at
+/// `socks`), which sends SimpleX's file servers through the platform's XFTP
+/// relay, and the rest straight out: the hosts it names, never their onion
+/// addresses (`--host-mode public`: the proxy is no Tor).
+/// SMP servers only on their own port (5223): the core reaches presets on
+/// 443 by default, with no server name in its TLS hello (SNI: a SimpleX
+/// server on 443 tells its protocol from its website by its absence), and
+/// Cloudflare Containers reset every such hello on 443 (measured on a
+/// preview computer, 2026-10-25: each SMP preset reset there, and the same
+/// servers answering on 5223). XFTP's servers are on 443 alone, so a file
+/// arrives only through the relay (docs/bridge.md, "SimpleX").
+pub fn core_args(cfg: Config, db: str, dir: str, name: str, socks: Option<u16>) -> Vec<str> {
+    let args: Vec<str> = ["-d", "$db", "-p", "0"]
+    args.append_cloned(["--files-folder", paths.join(dir, "files"), "--temp-folder", paths.join(dir, "tmp")])
+    args.append_cloned(["-y", "--mute", "--create-bot-display-name", "$name", "--create-bot-allow-files", "--smp-web-port-servers", "off"])
+    if socks is .Some(p) {
+        args.append_cloned(["--socks-proxy", "127.0.0.1:$p", "--host-mode", "public"])
+    }
+    if cfg.smp is .Some(smp) {
+        args.append_cloned(["-s", "$smp"])
+    }
+    if cfg.xftp is .Some(xftp) {
+        args.append_cloned(["--xftp-server", "$xftp"])
+    }
+    args
+}
+
+/// A core's process, in `dir`, its output its stderr alone: it dies with the
+/// bridge, however the bridge dies (a SIGKILL runs no handler of ours), so
+/// no core outlives it to run beside the next one's.
+pub fn core_command(bin: str, dir: str) -> proc.Command {
+    // Linux's alone, as the image is. Elsewhere (a reviewer's Mac, for the
+    // tests) there is no parent-death signal: a core outlives a SIGKILLed
+    // bridge there, and `kill_strays`, which reads `/proc`, finds none of
+    // them. (Rust's `kill_on_drop` is each caller's `signal(SIGKILL)`.)
+    proc.Command.new(bin).dies_with_parent().current_dir(dir).stdin(.Null).stdout(.Null).stderr(.Piped)
+}
+
+/// `core_command`'s process, its stderr a pipe of the bridge's.
+fn started_core(cmd: proc.Command) -> child.Child needs { bridge.All } fails { os.Error } {
+    child.start(cmd, child.How { stderr: true })?
+}
+
+/// Why a staged identity's maintenance read found nothing to adopt.
+enum Read {
+    /// It is not one to adopt (it would not open, or its owner is no
+    /// contact of it): let go.
+    Invalid(str),
+    /// Its core did not run or answer: tried again at its owner's word.
+    Failed(str),
+}
+
+/// A staged identity, read by its own core (`-m`, maintenance: started
+/// with nothing subscribed, so no message arrives while it is read): its
+/// owner's contact there and their name, the newest item of their chat
+/// (what is delivered already), and its other contacts and groups (with
+/// its address, let go after). Then its core stopped. The caller bounds it.
+fn maintenance_read(cfg: Config, dir: str, name: str, owner: i64) -> Adoption needs { bridge.All } fails { Read } {
+    let staged = paths.join(dir, fragment.bridge.simplex.stage.STAGED_DIR)
+    for sub in ["files", "tmp"] {
+        files.create_dir_all(paths.join(staged, sub)) catch { e => fail Read.Failed("its folder: $e") }
+    }
+    let cmd = core_command(cfg.bin, staged).args(core_args(cfg, fragment.bridge.simplex.stage.core_prefix(dir), staged, name, .None)).arg("-m")
+    let core = started_core(cmd) catch { e => fail Read.Failed("its core: $e") }
+    let pid = core.id()
+    bridge.look({ s => s.cores.with({ mut c => { let _ = c.insert(pid) } }) })
+    let read = try read_through(core, pid, owner)
+    // its end, whole (SIGTERM; the lab: no journal left), within STOP_MS_MAX
+    core.signal(SIGTERM)
+    if !ended_within(core, os.ms(STOP_MS_MAX)) {
+        core.signal(SIGKILL)
+        let _ = ended_within(core, os.ms(STOP_MS_MAX))
+    }
+    core.free()
+    bridge.look({ s => s.cores.with({ mut c => { let _ = c.remove(pid) } }) })
+    read?
+}
+
+const SIGKILL: i32 = 9
+const SIGTERM: i32 = 15
+
+/// Whether it ended within `ns`; not, when this task is cancelled first.
+fn ended_within(core: child.Child, ns: u64) -> bool needs { bridge.All } {
+    let until = clock.after(ns)
+    task.select({ mut w => {
+        if core.poll(mut w).is_some() {
+            .Some(true)
+        } else if w.at(until) {
+            .Some(false)
+        } else {
+            .None
+        }
+    } }) ?? false
+}
+
+/// What it answers, asked once its bot API opens.
+fn read_through(core: child.Child, pid: u32, owner: i64) -> Adoption needs { bridge.All } fails { Read } {
+    // bounded by the caller's MAINT_MS_MAX
+    loop {
+        if core.try_wait() is .Some(status) {
+            // a database that will not open ends its core at once
+            fail Read.Invalid("its core ended: $status")
+        }
+        if listening_port(pid) is .Some(port) {
+            match move (try wsock.connect("ws://127.0.0.1:$port", http.headers(), wsock.Limits {}, clock.NEVER)) {
+                .Ok(ws) => {
+                    let read = try asked_of(ws, owner)
+                    ws.free()
+                    return read?
+                }
+                .Err(_) => {}
+            }
+        }
+        if !task.sleep(os.ms(100)) {
+            fail Read.Failed("its read was cut off")
+        }
+    }
+}
+
+/// One command to it, and its answer.
+fn ask_core(ws: wsock.Socket, mut corr: u64, cmd: fragment.bridge.simplex.wire.Cmd) -> fragment.bridge.simplex.wire.Resp needs { bridge.All } fails { Read } {
+    corr += 1
+    ws.send(wsock.Message.Text { text: cmd.frame(corr) }) catch { e => fail Read.Failed("$e") }
+    // bounded by the caller: events (none subscribed) are passed over
+    loop {
+        match ws.recv() {
+            .Some(.Ok(.Text { text })) => {
+                let frame = fragment.bridge.simplex.wire.parse(text) catch { e => fail Read.Failed("$e") }
+                if frame.corr == .Some(corr) {
+                    return frame.resp
+                }
+            }
+            .Some(.Ok(_)) => {}
+            _ => fail Read.Failed("its bot API closed"),
+        }
+    }
+}
+
+fn asked_of(ws: wsock.Socket, owner: i64) -> Adoption needs { bridge.All } fails { Read } {
+    let corr = 0u64
+    let .User { id: user } = ask_core(ws, mut corr, .User)? else { fail Read.Invalid("it has no user") }
+    if ask_core(ws, mut corr, .StartQuiet)? is .Error { what } {
+        fail Read.Failed("its start: $what")
+    }
+    let .Contacts(contacts) = ask_core(ws, mut corr, .Contacts { user })? else { fail Read.Failed("its contacts did not read") }
+    let .Some((_, owner_name)) = seq.find(contacts, { c => c.0 == owner }) else { fail Read.Invalid("its owner, contact $owner, is not one of its contacts") }
+    let .Groups(groups) = ask_core(ws, mut corr, .Groups { user })? else { fail Read.Failed("its groups did not read") }
+    let newest = match ask_core(ws, mut corr, .Chat { contact: owner, count: 1, before: .None })? {
+        .Page(items) => seq.most(seq.map(items, { i => i.id })) ?? 0,
+        other => fail Read.Failed("its owner's chat did not read: ${debug_of(other)}"),
+    }
+    let leftovers = seq.map(seq.keep(contacts, { c => c.0 != owner }), { c => fragment.bridge.simplex.link.Leftover.Contact(c.0) })
+    for g in groups {
+        leftovers.push(fragment.bridge.simplex.link.Leftover.Group(g))
+    }
+    leftovers.push(fragment.bridge.simplex.link.Leftover.Address)
+    Adoption { owner, name: owner_name, newest, leftovers }
+}
+
+/// Any core still running on the databases at `prefix` (a maintenance read
+/// cut off by its bound), killed: none outlives its read.
+fn kill_cores_of(prefix: str) needs { bridge.All } {
+    let me = os.pid()
+    for e in files.read_dir("/proc") catch { _ => return } {
+        let .Some(pid) = nums.read_u32(e.name) else { continue }
+        if pid == me {
+            continue
+        }
+        let raw = files.read(paths.join(e.path, "cmdline")) catch { _ => continue }
+        if names_databases(command_line(raw), { d => d == prefix }) {
+            // SIGKILL to a core on this agent's staged databases
+            proc.signal(pid, SIGKILL)
+        }
+    }
+}
+
+/// `/proc/<pid>/cmdline`, word by word.
+fn command_line(raw: [u8]) -> Vec<str> {
+    base.split_where(std.text.from_utf8_lossy(raw), { c => c == 0 })
+}
+
+/// Whether a `-d` of it is one `is_it` says.
+fn names_databases(args: [str], is_it: (str) -> bool) -> bool {
+    let i = 1u64
+    while i < args.len() {
+        if args[i - 1] == "-d" && is_it(args[i]) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Every core's process the bridge runs, by pid, from its spawn until it is
+/// reaped: what the bridge stops before it exits (`stop_cores`), so no core
+/// outlives it (a bridge started again would run a second core on the same
+/// databases, outside its hold).
+fn cores_alive() -> Vec<u32> needs { bridge.All } {
+    bridge.look({ s => s.cores.with({ c => c.list() }) })
+}
+
+/// Every core this process runs stopped before the bridge exits (main.rs),
+/// whatever its manager is doing: SIGTERM, `grace` to end, then SIGKILL,
+/// until each is reaped (`grace` and a second more, at most).
+pub fn stop_cores(grace: u64) needs { bridge.All } {
+    if cores_alive().is_empty() {
+        return
+    }
+    let t0 = clock.now()
+    for pid in cores_alive() {
+        // a signal to a core this process spawned and has not reaped
+        proc.signal(pid, SIGTERM)
+    }
+    // bounded by `grace`, then a second
+    while !cores_alive().is_empty() && clock.now() - t0 < grace && task.sleep(os.ms(20)) {}
+    kill_cores()
+    while !cores_alive().is_empty() && clock.now() - t0 < grace + os.ms(1_000) && task.sleep(os.ms(20)) {}
+    fragment.bridge.log.event("simplex.cores_stopped", js.obj([
+        ("ms", js.of((clock.now() - t0) / 1_000_000)),
+        ("left", js.of(cores_alive().len())),
+    ]))
+}
+
+/// Any core still running as this computer's from a bridge before this one
+/// (one whose death its child outlived: the image before this one, which
+/// set no parent-death signal), killed before this bridge answers a hold or
+/// starts a core of its own: a process whose command line names `cfg.bin`
+/// and a `-d` under `cfg.dir`. Bounded: two seconds for each to end.
+pub fn kill_strays(cfg: Config) needs { bridge.All } {
+    let me = os.pid()
+    let strays: Vec<u32> = []
+    for e in files.read_dir("/proc") catch { _ => return } {
+        let .Some(pid) = nums.read_u32(e.name) else { continue }
+        if pid == me {
+            continue
+        }
+        let raw = files.read(paths.join(e.path, "cmdline")) catch { _ => continue }
+        let args = command_line(raw)
+        // under it by path components: a sibling that shares its prefix (`simplex-other`) is not
+        if seq.has(args, cfg.bin) && names_databases(args, { d => paths.starts_with(d, cfg.dir) }) {
+            strays.push(pid)
+        }
+    }
+    if strays.is_empty() {
+        return
+    }
+    for pid in strays {
+        // SIGKILL to a stray core of this computer's, by its pid
+        proc.signal(pid, SIGKILL)
+    }
+    let t0 = clock.now()
+    // bounded: two seconds
+    while !lives(strays).is_empty() && clock.now() - t0 < os.ms(2_000) && task.sleep(os.ms(20)) {}
+    fragment.bridge.log.event("simplex.strays_killed", js.obj([("pids", js.of(strays)), ("left", js.of(lives(strays).len()))]))
+}
+
+/// Those of them still running, no zombie.
+fn lives(pids: [u32]) -> Vec<u32> needs { bridge.All } {
+    let left: Vec<u32> = []
+    for p in pids {
+        let stat = files.read_to_string("/proc/$p/stat") catch { _ => continue }
+        if base.rsplit_once(stat, ")") is .Some((_, rest)) && !base.trim_left(rest).starts_with("Z") {
+            left.push(p)
+        }
+    }
+    left
+}
+
+/// The port a core's bot API listens on, read from `/proc`: the core binds
+/// one the kernel picks (`-p 0`) and reports no bound port (simplex-chat
+/// v7.0.3 has no flag, port file or log line for it), so its own sockets'
+/// inodes (`/proc/<pid>/fd`) are found among the loopback listeners
+/// (`/proc/<pid>/net/tcp`). A port picked for it and let go before it bound
+/// was not its own: another socket bound to port 0 could be handed it, and
+/// two cores started together the same one, so one agent's bridge dialed
+/// another agent's core. None until it listens; Linux's alone, as the core
+/// is (elsewhere there is no `/proc`, and no core).
+pub fn listening_port(pid: u32) -> Option<u16> needs { bridge.All } {
+    let inodes: sorted.Set<u64> = sorted.Set.new()
+    for e in files.read_dir("/proc/$pid/fd") catch { _ => return .None } {
+        let to = files.read_link(e.path) catch { _ => continue }
+        if to.starts_with("socket:[") && to.ends_with("]") && nums.read_u64(base.cut_end(base.cut_start(to, "socket:["), "]")) is .Some(inode) {
+            let _ = inodes.insert(inode)
+        }
+    }
+    let table = files.read_to_string("/proc/$pid/net/tcp") catch { _ => return .None }
+    loopback_listener(table, inodes)
+}
+
+/// The port of the one loopback listener among `inodes` in a
+/// `/proc/net/tcp` table: a second is not told from the bot API, so none.
+fn loopback_listener(table: str, inodes: sorted.Set<u64>) -> Option<u16> {
+    let ports: Vec<u16> = []
+    for row in seq.after(table.lines(), 1) {
+        if listens(row, inodes) is .Some(port) {
+            ports.push(port)
+        }
+    }
+    if ports.len() == 1 { .Some(ports[0]) } else { .None }
+}
+
+/// The port one row of that table has a socket of `inodes` listening on, on
+/// loopback.
+fn listens(row: str, inodes: sorted.Set<u64>) -> Option<u16> {
+    // sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode
+    let cols = base.words(row)
+    if cols.len() < 10 {
+        return .None
+    }
+    let inode = nums.read_u64(cols[9])?
+    let (addr, port) = base.split_once(cols[1], ":")?
+    // the address as the kernel's u32 in host order: its bytes are the
+    // address's (little-endian, as every machine an image runs on)
+    let loopback = (try ints.u32_radix(addr, 16)) is .Ok(a) && a & 0xff == 127
+    if cols[3] == "0A" && loopback && inodes.contains(inode) {
+        (try ints.u16_radix(port, 16)).ok()
+    } else {
+        .None
+    }
+}
+
+/// SIGKILL to every core still running (the bridge's forced exit).
+pub fn kill_cores() needs { bridge.All } {
+    for pid in cores_alive() {
+        // a signal to a core this process spawned and has not reaped
+        proc.signal(pid, SIGKILL)
+    }
+}
+
+/// SIGTERM, then (past `STOP_MS_MAX`) SIGKILL; until its process ended.
+fn stop_process(f: str, core: Core) needs { bridge.All } {
+    let pid = core.pid
+    let t0 = clock.now()
+    // signals to the core's own process, by its pid, while it lives
+    proc.signal(pid, SIGTERM)
+    let ended = turned(core.exited, os.ms(STOP_MS_MAX))
+    if !ended {
+        proc.signal(pid, SIGKILL)
+        let _ = turned(core.exited, os.ms(1_000))
+    }
+    core.writer.close()
+    fragment.bridge.log.event("simplex.core_stopped", js.obj([
+        ("agent", js.text(f)),
+        ("ms", js.of((clock.now() - t0) / 1_000_000)),
+        ("killed", js.yes(!ended)),
+    ]))
+}
+
+/// Whether it turned true (or nobody can turn it any more) within `ns`.
+fn turned(w: chan.Watch<bool>, ns: u64) -> bool needs { bridge.All } {
+    let until = clock.after(ns)
+    task.select({ mut round => {
+        if w.is(true, round) {
+            .Some(true)
+        } else if round.at(until) {
+            .Some(false)
+        } else {
+            .None
+        }
+    } }) ?? false
+}
+
+fn kind_of(cmd: fragment.bridge.simplex.wire.Cmd) -> str {
+    match cmd {
+        .Invite => "invite",
+        .Send { .. } => "send",
+        .Sync { force: true, .. } => "sync_forced",
+        .Sync { .. } => "sync",
+        .ContactInfo { .. } => "contact_info",
+        .Delete { .. } => "delete",
+        .DeleteConn { .. } => "delete_conn",
+        .Conns { .. } => "conns",
+        .Chat { .. } => "chat",
+        .ChatAfter { .. } => "chat_after",
+        .Receive { .. } => "receive",
+        .CancelFile { .. } => "cancel_file",
+        .SendFile { .. } => "send_file",
+        .CancelSend { .. } => "cancel_send",
+        .Profile { .. } => "profile",
+        .React { .. } => "react",
+        .User => "user",
+        .StartQuiet => "start_quiet",
+        .Contacts { .. } => "contacts",
+        .Groups { .. } => "groups",
+        .LeaveGroup { .. } => "leave_group",
+        .DeleteGroup { .. } => "delete_group",
+        .DeleteAddress => "delete_address",
+        .ExpireDay => "expire_day",
+    }
+}
+
+/// `{resp:?}`, of what may come in a page's place; the rest by no name.
+fn debug_of(resp: fragment.bridge.simplex.wire.Resp) -> str {
+    match resp {
+        .Error { what } => "Error { what: ${base.quoted(what)} }",
+        .Other(kind) => "Other(${base.quoted(kind)})",
+        _ => "an answer to something else",
+    }
+}

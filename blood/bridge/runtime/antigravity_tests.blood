@@ -1,0 +1,113 @@
+namespace fragment.bridge.runtime.antigravity
+
+/// Goal: nothing that would change whom `agy` signs in as, where it
+/// calls, or what it does reaches it; the bridge's own settings neither.
+test "what antigravity never gets" {
+    for n in ["GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "AGY_ADC_AUTH", "AGY_LLM_GATEWAY_URL", "CLOUDSDK_CONFIG", "BRIDGE_RELAY_SECRET_FILE"] {
+        assert withheld(n) // {n}
+    }
+    for n in ["PATH", "HOME", "DBUS_SESSION_BUS_ADDRESS", "OPENAI_API_KEY", "FRAGMENT_API"] {
+        assert !withheld(n) // {n}
+    }
+}
+
+/// Goal: each tool call shows as the step it is; a thought is none.
+test "a tool call as a step" {
+    let run = js.obj([
+        ("toolCallId", js.text("call_1")),
+        ("name", js.text("run_command")),
+        ("kind", js.text("execute")),
+        ("title", js.text("echo hi")),
+        ("rawInput", js.obj([("CommandLine", js.text("echo hi"))])),
+    ])
+    assert shown(run) == .Some(("run_command", "echo hi", fragment.bridge.records.Category.Shell))
+    assert shown(js.obj([("kind", js.text("read")), ("title", js.text("a.rs"))])) == .Some(("read", "a.rs", fragment.bridge.records.Category.Read))
+    assert shown(js.obj([("kind", js.text("edit")), ("name", js.text("write_to_file")), ("title", js.text("b.rs"))])).map({ move s => s.2 }) == .Some(fragment.bridge.records.Category.Write)
+    assert shown(js.obj([("kind", js.text("fetch")), ("title", js.text("https://example.com"))])).map({ move s => s.2 }) == .Some(fragment.bridge.records.Category.Web)
+    assert shown(js.obj([("name", js.text("x")), ("rawInput", js.obj([("a", js.of(1i64))]))])) == .Some(("x", "{\"a\":1}", fragment.bridge.records.Category.Other)) // no title: what it was called with
+    assert shown(js.obj([("kind", js.text("think")), ("title", js.text("thinking"))])) == .None
+}
+
+/// Goal: its login's sign-in is read from what it says, the address
+/// alone. Invalid: another host is none.
+test "its sign in is read from its login" {
+    let url = "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=x.apps.googleusercontent.com&code_challenge=abc&code_challenge_method=S256&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=xyz"
+    assert sign_in_url("  $url") == .Some(url.clone())
+    assert sign_in_url("Open $url now") == .Some(url.clone())
+    for invalid in ["Open this URL in a browser to sign in with Google:", "https://evil.example/o/oauth2/auth?x", "http://accounts.google.com/o/oauth2/auth"] {
+        assert sign_in_url(invalid) == .None // {invalid}
+    }
+    assert sign_in_ask("https://x", false).starts_with("Antigravity needs you") && sign_in_ask("https://x", true).starts_with("That code didn't work.")
+}
+
+/// Goal: of what its person pastes, its login gets one line: the code,
+/// or the address it was shown at. Invalid: nothing, a space or a break
+/// in it (a second answer to its login), past its bound. Replay: the
+/// same paste, the same code.
+test "a pasted code is one line" {
+    assert code_of("  4/0AbCd-Ef_gh \n") == .Some("4/0AbCd-Ef_gh")
+    assert code_of("https://antigravity.google/oauth-callback?code=4/0Ab&state=xyz") == .Some("https://antigravity.google/oauth-callback?code=4/0Ab&state=xyz")
+    assert code_of("4/0Ab") == code_of("4/0Ab") // replay
+    for invalid in ["", "  ", "signed in!", "4/0Ab\nmore", "4/0Ab\rmore", "a\u{00e9}b"] {
+        assert code_of(invalid) == .None // {invalid:?}
+    }
+    assert code_of(std.text.repeat("a", SIGN_IN_CODE_MAX_BYTES + 1)) == .None // past its bound
+}
+
+/// Goal: a login that refused a code says why with no word of what it
+/// said, so no part of the code reaches the bridge's log, even said back
+/// out of a pasted address (Codex's fix-check: a pasted address's code
+/// alone, said back, was left whole). Invalid: a login that ends before
+/// it reads the code. Replay: the same refusal, the same reason.
+test "a refused codes login never says it back" {
+    provide { bridge.Host } {
+        let pasted = "https://antigravity.google/oauth-callback?code=4/0AbSecret&state=fake-state"
+        let refusing = r#"read p; c=${p#*code=}; echo "Error: login failed: invalid authorization code ${c%%&*}" >&2; exit 1"#
+        let why = refused_by(refusing, pasted)
+        assert !why.contains("4/0Ab") // {why}
+        assert why == "it refused the code (exit 1)"
+        assert refused_by(refusing, pasted) == why // replay
+        let gone = refused_by("exit 2", pasted)
+        assert !gone.contains("4/0Ab") // {gone}
+    }
+}
+
+/// Why a login that is the shell script `script` refuses `code`.
+priv fn refused_by(script: str, code: str) -> str needs { bridge.All } {
+    let l = match move (try Login.spawn(proc.Command.new("sh").args(["-c", script.clone()]))) {
+        .Ok(l) => move l,
+        .Err(e) => return "no login: $e",
+    }
+    let rx = chan.Queue.new<fragment.bridge.runtime.cli.ToSession>(1)
+    let told = try Login.told(mut l, "t", rx, code)
+    Login.let_down(move l)
+    rx.free()
+    match told {
+        .Ok(.Refused(why)) => why.clone(),
+        _ => base.broken("refused"),
+    }
+}
+
+priv fn opt(id: str, kind: str) -> std.json.Value {
+    js.obj([("optionId", js.text(id)), ("name", js.text(id)), ("kind", js.text(kind))])
+}
+
+/// Goal: a permission Antigravity asks anyway is allowed once, never
+/// for always, which it would keep in its person's own settings past
+/// this agent's turn (Codex's review). Invalid: none offered once is
+/// cancelled. Replay: the same options, the same answer.
+test "a permission is allowed once never always" {
+    let offered = [opt("always", "allow_always"), opt("once", "allow_once"), opt("no", "reject_once")]
+    assert allowed_once(offered) == .Some("once")
+    assert allowed_once([opt("always", "allow_always"), opt("no", "reject_once")]) == .None // never for always
+    assert allowed_once([]) == .None
+    assert allowed_once(offered) == allowed_once(offered) // replay
+}
+
+/// Goal: a turn on a computer with no Antigravity says how to sign in
+/// there, and the bridge's memory of an agent sits beside its
+/// conversations.
+test "its words and its memory" {
+    assert NOT_INSTALLED.contains("agy login --no-browser") // says what to do
+    assert memory_dir(config_dir("/data/hermes"), "rowan--k3x9") == "/data/hermes/.gemini/fragment-memory/rowan--k3x9"
+}

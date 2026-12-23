@@ -1,0 +1,573 @@
+namespace fragment.cli.session.hermes
+
+/// `read` opens a database and its `-wal` out of an archive someone
+/// else made. SQLite before 3.54.0 can return stale process memory
+/// (this CLI's signing key among it) for a crafted pair whose page
+/// sizes differ (RUSTSEC-2026-0459), which would then be uploaded as
+/// chats. The bundled SQLite must be the fixed one.
+test "bundled sqlite has the wal page size fix" {
+    provide { fcli.Host } {
+        let fixed: i32 = 3_054_000
+        let linked = rusqlite.version_number()
+        assert linked >= fixed // SQLite {} is linked; RUSTSEC-2026-0459 needs >= 3.54.0
+    }
+}
+
+/// A database with the tables and columns of Hermes v0.21.7's that a
+/// read uses (hermes_state_common.py's SCHEMA_SQL, these columns only),
+/// so a test writes the rows Hermes writes.
+pub const SCHEMA: str = "
+    CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, session_key TEXT, display_name TEXT, model TEXT, model_config TEXT,
+        parent_session_id TEXT, started_at REAL NOT NULL, ended_at REAL, end_reason TEXT, title TEXT, last_activity_at REAL, profile_name TEXT);
+    CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT,
+        tool_call_id TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL NOT NULL, reasoning TEXT, reasoning_content TEXT,
+        _compressed_summary INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, compacted INTEGER NOT NULL DEFAULT 0,
+        display_kind TEXT, display_metadata TEXT);"
+
+/// A synthetic Hermes database at `path`, made of `sql` after the schema.
+pub fn database(path: str, sql: str) needs { fcli.All } {
+    let db = base.sure(try rusqlite.Connection.open(path), "a database at $path")
+    base.sure(try db.execute_batch(SCHEMA), "the schema")
+    base.sure(try db.execute_batch(sql), "the rows")
+    let _ = (try db.close())
+}
+
+/// What a spool holds, its conversations as their files say.
+pub fn spooled(spool: fragment.cli.session.Spool) -> Vec<fragment.core.session.Session> needs { fcli.All } {
+    seq.map(spool.entries.keys(), { k =>
+        let bytes = base.sure(try files.read(spool.path(k)), "the spool holds $k")
+        base.sure(try js.decode_bytes<fragment.core.session.Session>(bytes), "it is a conversation")
+    })
+}
+
+priv fn read_path(path: str) -> (fragment.cli.session.Spool, Vec<fragment.core.session.Session>) needs { fcli.All } {
+    let spool = spool()
+    let kept = fragment.cli.session.files.HomeFiles.none()
+    let done = try read(path, mut spool, .None, mut kept)
+    kept.free()
+    base.sure(move done, "it reads")
+    let sessions = spooled(spool)
+    (spool, sessions)
+}
+
+priv fn spool() -> fragment.cli.session.Spool needs { fcli.All } {
+    base.sure(try fragment.cli.session.Spool.new(sorted.Set.new<fragment.core.session.Kind>()), "a spool")
+}
+
+/// Why a read of `path` is refused, as `own`'s computer.
+priv fn why_refused(path: str, own: Option<str>) -> str needs { fcli.All } {
+    let spool = spool()
+    defer { spool.free() }
+    let kept = fragment.cli.session.files.HomeFiles.none()
+    defer { kept.free() }
+    base.refusal(try read(path, mut spool, own, mut kept)).whole()
+}
+
+/// Their ids, as they are listed.
+priv fn ids(all: [fragment.core.session.Session]) -> Vec<str> {
+    seq.map(all, { s => s.id.clone() })
+}
+
+priv fn refused_ids(spool: fragment.cli.session.Spool) -> Vec<str> {
+    seq.map(spool.refused, { r => r.id.clone() })
+}
+
+priv fn read_sql(sql: str) -> (fragment.cli.session.Spool, Vec<fragment.core.session.Session>) needs { fcli.All } {
+    let dir = fragment.cli.session.tempdir()
+    defer { dir.free() }
+    let path = paths.join(dir.path, "state.db")
+    database(path, sql)
+    read_path(path)
+}
+
+priv fn texts(s: fragment.core.session.Session) -> Vec<str> {
+    seq.map(s.messages, { m => "${if m.summary { "summary " } else { "" }}${m.role}:${m.text ?? ""}" })
+}
+
+priv fn by_id(all: [fragment.core.session.Session], id: str) -> Option<fragment.core.session.Session> {
+    seq.find(all, { s => s.id == id })
+}
+
+priv fn kind_of(all: [fragment.core.session.Session], id: str) -> Option<fragment.core.session.Kind> {
+    match by_id(all, id) { .Some(s) => .Some(s.kind.clone()), .None => .None }
+}
+
+/// Whether `id` is there, of `kind` and joined of `parts`.
+priv fn is_one(all: [fragment.core.session.Session], id: str, kind: fragment.core.session.Kind, parts: [str]) -> bool {
+    by_id(all, id) is .Some(s) && s.kind == kind && s.parts == parts
+}
+
+/// How a cut text says how much more there was.
+priv fn more(n: u64) -> str {
+    "… [$n more characters not kept]"
+}
+
+/// Goal: text that is a JSON list but no list of typed parts (a person's
+/// `["red", "blue"]`, a mixed list, an empty one) is kept as the text it
+/// is, with the messages around it, and typed parts still read as
+/// text; a call list of anything but objects drops its odd entries, not
+/// the conversation. Valid and invalid lists, a call list of strings.
+test "json lists that are no parts are kept as text" {
+    provide { fcli.Host } {
+        let (spool, all) = read_sql(
+            r#"
+            INSERT INTO sessions VALUES ('s1','cli',NULL,NULL,'m',NULL,NULL,100,200,NULL,'Lists',NULL,NULL);
+            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s1','user','before',110);
+            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s1','user','["red", "blue"]',111);
+            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s1','assistant','[{"type":"text","text":"x"}, "y"]',112);
+            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s1','user','[]',113);
+            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s1','tool','[1, [2], null]',114);
+            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s1','user',char(0) || 'json:[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]',115);
+            INSERT INTO messages (session_id,role,content,tool_calls,timestamp) VALUES ('s1','assistant','calling','["web", {"id":"c1","function":{"name":"web","arguments":"{}"}}]',116);
+            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s1','assistant','after',117);
+            "#,
+        )
+        defer { spool.free() }
+        assert spool.refused.is_empty() // {:?}
+        let s = base.must(by_id(all, "s1"), "s1 is there")
+        assert texts(s) == ["user:before", "user:[\"red\", \"blue\"]", "assistant:[{\"type\":\"text\",\"text\":\"x\"}, \"y\"]", "user:[]", "tool:[1, [2], null]", "user:look\n[image]", "assistant:calling", "assistant:after"]
+        assert seq.map(s.messages[6].tool_calls, { c => c.name.clone() }) == ["web"] // the call that is one
+    }
+}
+
+/// Goal: a conversation SQLite cannot read whole is refused whole (its
+/// root's session or a continuation's), never kept as the part read
+/// before the failure, and the next conversation is read. Method: a
+/// view of the messages whose content fails for one row, in a
+/// continuation of one conversation; a second conversation beside it.
+test "a conversation that cannot be read whole is refused whole" {
+    provide { fcli.Host } {
+        let dir = fragment.cli.session.tempdir()
+        defer { dir.free() }
+        let path = paths.join(dir.path, "state.db")
+        let db = rusqlite.Connection.open(path)?
+        db.execute_batch(SCHEMA.replace("CREATE TABLE messages ", "CREATE TABLE stored "))?
+        db.execute_batch(
+            r#"
+            CREATE VIEW messages AS SELECT id, session_id, role,
+                CASE WHEN content = 'unreadable' THEN json_extract('not json', '$') ELSE content END AS content,
+                tool_call_id, tool_calls, tool_name, timestamp, reasoning, reasoning_content, _compressed_summary, active, compacted, display_kind, display_metadata
+              FROM stored;
+            INSERT INTO sessions VALUES ('s1','cli',NULL,NULL,'m',NULL,NULL,100,200,'compression','Cut',NULL,NULL);
+            INSERT INTO sessions VALUES ('s2','cli',NULL,NULL,'m','{}','s1',200,300,NULL,NULL,NULL,NULL);
+            INSERT INTO sessions VALUES ('ok','cli',NULL,NULL,'m',NULL,NULL,400,500,NULL,'Fine',NULL,NULL);
+            INSERT INTO stored (session_id,role,content,timestamp) VALUES ('s1','user','before',110);
+            INSERT INTO stored (session_id,role,content,timestamp) VALUES ('s2','user','unreadable',210);
+            INSERT INTO stored (session_id,role,content,timestamp) VALUES ('s2','user','after',220);
+            INSERT INTO stored (session_id,role,content,timestamp) VALUES ('ok','user','hello',410);
+            "#,
+        )?
+        let (spool, all) = read_path(path)
+        defer { spool.free() }
+        assert ids(all) == ["ok"] // {all:#?}
+        assert refused_ids(spool) == ["s1"]
+        assert spool.refused[0].why.contains("could not be read") // {:?}
+    }
+}
+
+/// Goal: a time SQLite cannot read takes no conversation with it but its
+/// own: which was last written to is then not known, and the import goes
+/// on. Method: the view above, its timestamp failing for one row.
+test "a time that cannot be read costs its own conversation alone" {
+    provide { fcli.Host } {
+        let dir = fragment.cli.session.tempdir()
+        defer { dir.free() }
+        let path = paths.join(dir.path, "state.db")
+        let db = rusqlite.Connection.open(path)?
+        db.execute_batch(SCHEMA.replace("CREATE TABLE messages ", "CREATE TABLE stored "))?
+        db.execute_batch(
+            r#"
+            CREATE VIEW messages AS SELECT id, session_id, role, content, tool_call_id, tool_calls, tool_name,
+                CASE WHEN content = 'timeless' THEN json_extract('not json', '$') ELSE timestamp END AS timestamp,
+                reasoning, reasoning_content, _compressed_summary, active, compacted, display_kind, display_metadata
+              FROM stored;
+            INSERT INTO sessions VALUES ('s1','cli',NULL,NULL,'m',NULL,NULL,100,200,NULL,'Cut',NULL,NULL);
+            INSERT INTO sessions VALUES ('ok','cli',NULL,NULL,'m',NULL,NULL,400,500,NULL,'Fine',NULL,NULL);
+            INSERT INTO stored (session_id,role,content,timestamp) VALUES ('s1','user','timeless',110);
+            INSERT INTO stored (session_id,role,content,timestamp) VALUES ('ok','user','hello',410);
+            "#,
+        )?
+        db.close()?
+        let (spool, all) = read_path(path)
+        defer { spool.free() }
+        assert ids(all) == ["ok"]
+        assert refused_ids(spool) == ["s1"]
+        assert spool.refused[0].why == "it could not be read whole (session s1: malformed JSON)"
+    }
+}
+
+/// Goal: every row a conversation reads counts toward what it may hold,
+/// so rows with nothing in them cannot pass the bound. Method: a
+/// session of more empty rows than the bound has room for.
+test "empty rows count toward what a conversation holds" {
+    provide { fcli.Host } {
+        let rows = 2 * fragment.core.session.SESSION_MAX_BYTES / ROW_HELD_BYTES + 10
+        let (spool, all) = read_sql("INSERT INTO sessions VALUES ('e','cli',NULL,NULL,'m',NULL,NULL,100,200,NULL,'Empty',NULL,NULL);
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < $rows)
+             INSERT INTO messages (session_id,role,content,timestamp) SELECT 'e','assistant',NULL,100 FROM n;")
+        defer { spool.free() }
+        assert all.is_empty()
+        assert refused_ids(spool) == ["e"]
+    }
+}
+
+/// Goal: a conversation Hermes compressed twice is one conversation,
+/// its messages once each in the order Hermes wrote them. Method: a
+/// root, a continuation that compressed again, and its continuation;
+/// a stale sibling continuation (a reaped socket's) beside the one
+/// Hermes follows; the tail each compression copies; a summary with the
+/// person's next words after it; a row taken back; a model-only row,
+/// one of them its metadata double-encoded as an older Hermes wrote it.
+test "a compressed conversation is one with each message once" {
+    provide { fcli.Host } {
+        let (spool, all) = read_sql(
+            r#"
+            INSERT INTO sessions VALUES ('s1','telegram','tg:1','Ann','m1',NULL,NULL,100,200,'compression','Garden',NULL,'juniper');
+            INSERT INTO sessions VALUES ('s2','telegram','tg:1','Ann','m1','{}','s1',200,300,'compression',NULL,NULL,'juniper');
+            INSERT INTO sessions VALUES ('stale','telegram','tg:1','Ann','m1','{}','s1',201,205,'ws_orphan_reap',NULL,NULL,'juniper');
+            INSERT INTO sessions VALUES ('s3','telegram','tg:1','Ann','m2','{}','s2',300,NULL,NULL,NULL,450,'juniper');
+            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s1','user','plant beans',110);
+            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s1','assistant','in spring',120);
+            INSERT INTO messages (session_id,role,content,timestamp,_compressed_summary,display_kind) VALUES ('s2','user','We talked beans. --- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---
+and peas?',210,1,'hidden');
+            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s2','assistant','in spring',120);
+            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s2','assistant','peas too',220);
+            INSERT INTO messages (session_id,role,content,timestamp,active) VALUES ('s2','user','undone',230,0);
+            INSERT INTO messages (session_id,role,content,timestamp,display_metadata) VALUES ('s2','user','for the model',231,'{"model_only":true}');
+            INSERT INTO messages (session_id,role,content,timestamp,display_metadata) VALUES ('s2','user','for the model too',232,'"{\"model_only\": true}"');
+            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('stale','user','stray',202);
+            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s3','user','thanks',400);
+            "#,
+        )
+        defer { spool.free() }
+        assert spool.refused.is_empty() // {:?}
+        let chats: Vec<fragment.core.session.Session> = all.filter({ s => s.kind == fragment.core.session.Kind.Chat })
+        assert chats.len() == 1 // {all:#?}
+        let c = chats[0]
+        assert c.id == "s1" && c.title == "Garden" && c.parts == ["s1", "s2", "s3"] && c.reader == READER
+        assert c.model == .Some("m2") && c.agent == .Some("juniper") // the model it ended on, the profile it was
+        assert texts(c) == [
+                "user:plant beans",
+                "assistant:in spring",
+                "summary user:We talked beans. --- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---",
+                "user:and peas?",
+                "assistant:peas too",
+                "user:thanks"
+            ] // the tail copied into s2 is shown once, where it was first said
+        assert c.ended_at == fragment.core.session.iso(400.0) // it ends when it was last said
+        assert kind_of(all, "stale") == .Some(fragment.core.session.Kind.Subagent) // a continuation Hermes passed over is kept, as a side task
+    }
+}
+
+/// Goal: what a session is follows Hermes' markers. Valid: a branch and
+/// a reset are chats of their own, a cron run is `cron`, a delegate and
+/// a tool's run are side tasks, their parent gone or not (a deleted
+/// chat's delegates lose their parent). Invalid: a branch or a reset of
+/// a compressed session is never its continuation, and a reset that
+/// compressed is one conversation of its own.
+test "branches resets runs and side tasks are what hermes says" {
+    provide { fcli.Host } {
+        let (spool, all) = read_sql(
+            r#"
+            INSERT INTO sessions VALUES ('root','cli','k',NULL,NULL,NULL,NULL,100,200,'compression',NULL,NULL,NULL);
+            INSERT INTO sessions VALUES ('cont','cli','k',NULL,NULL,'{}','root',200,NULL,NULL,NULL,NULL,NULL);
+            INSERT INTO sessions VALUES ('branch','cli','k',NULL,NULL,'{"_branched_from":"root"}','root',201,NULL,NULL,NULL,NULL,NULL);
+            INSERT INTO sessions VALUES ('reset','cli','k',NULL,NULL,'{"_reset_from":"root"}','root',202,250,'compression',NULL,NULL,NULL);
+            INSERT INTO sessions VALUES ('reset2','cli','k',NULL,NULL,'{"_reset_from":"root"}','reset',250,NULL,NULL,NULL,NULL,NULL);
+            INSERT INTO sessions VALUES ('old','telegram','tg',NULL,NULL,NULL,NULL,10,20,'idle',NULL,NULL,NULL);
+            INSERT INTO sessions VALUES ('old2','telegram','tg',NULL,NULL,NULL,'old',30,NULL,NULL,NULL,NULL,NULL);
+            INSERT INTO sessions VALUES ('job','cron',NULL,NULL,NULL,NULL,NULL,50,60,NULL,NULL,NULL,NULL);
+            INSERT INTO sessions VALUES ('dlg','cli',NULL,NULL,NULL,'{"_delegate_from":"cont"}','cont',210,220,NULL,NULL,NULL,NULL);
+            INSERT INTO sessions VALUES ('tool','tool',NULL,NULL,NULL,NULL,'cont',211,221,NULL,NULL,NULL,NULL);
+            INSERT INTO sessions VALUES ('orphan','cli',NULL,NULL,NULL,'{"_delegate_from":"deleted"}',NULL,212,222,NULL,NULL,NULL,NULL);
+            INSERT INTO sessions VALUES ('orphan_tool','tool',NULL,NULL,NULL,NULL,NULL,213,223,NULL,NULL,NULL,NULL);
+            "#,
+        )
+        defer { spool.free() }
+        assert is_one(all, "root", fragment.core.session.Kind.Chat, ["root", "cont"])
+        assert kind_of(all, "branch") == .Some(fragment.core.session.Kind.Chat)
+        assert is_one(all, "reset", fragment.core.session.Kind.Chat, ["reset", "reset2"]) // a reset that compressed goes on in its continuation, though it carries the marker
+        assert kind_of(all, "old2") == .Some(fragment.core.session.Kind.Chat) // a child on its parent's routing key after an idle reset is a new chat
+        assert kind_of(all, "job") == .Some(fragment.core.session.Kind.Cron)
+        for side in ["dlg", "tool", "orphan", "orphan_tool"] {
+            assert kind_of(all, side) == .Some(fragment.core.session.Kind.Subagent) // {side}
+        }
+        assert by_id(all, "cont").is_none() // a continuation is its conversation's, not one of its own
+        assert all.len() == 10
+    }
+}
+
+/// Goal: Hermes' stored forms read as text, and a tool's output and
+/// reasoning come cut, saying how much more there was. Method:
+/// structured content with an image (`\0json:`), a legacy list of
+/// parts, tool calls with their ids, a tool's long result naming its
+/// call, long reasoning.
+test "stored content reads as text and calls" {
+    provide { fcli.Host } {
+        let long = std.text.repeat("r", fragment.core.session.TOOL_TEXT_MAX_CHARS * 5)
+        let (spool, all) = read_sql("\n            INSERT INTO sessions VALUES ('s','cli',NULL,NULL,NULL,NULL,NULL,1,NULL,NULL,NULL,NULL,NULL);\n            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s','user',char(0) || 'json:[{\"type\":\"text\",\"text\":\"see\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:x\"}}]',2);\n            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s','user','[{\"type\":\"input_text\",\"text\":\"old\"}]',3);\n            INSERT INTO messages (session_id,role,content,timestamp,tool_calls,reasoning) VALUES ('s','assistant','',4,'[{\"id\":\"c1\",\"function\":{\"name\":\"web\",\"arguments\":\"{\\\"q\\\":1}\"}}]','$long');\n            INSERT INTO messages (session_id,role,content,timestamp,tool_name,tool_call_id) VALUES ('s','tool','$long',5,'web','c1');\n            ")
+        defer { spool.free() }
+        let s = all[0]
+        assert s.messages[0].text == .Some("see\n[image]")
+        assert s.messages[1].text == .Some("old")
+        assert s.messages[2].tool_calls == [fragment.core.session.ToolCall { id: .Some("c1"), name: "web", arguments: "{\"q\":1}" }]
+        assert (s.messages[2].reasoning is .Some(r) && r.ends_with(more(fragment.core.session.TOOL_TEXT_MAX_CHARS * 5 - fragment.core.session.REASONING_MAX_CHARS))) // its reasoning, cut, saying how much more
+        assert s.messages[3].tool == .Some("web") && s.messages[3].call == .Some("c1")
+        assert (s.messages[3].text is .Some(t) && t.ends_with(more(fragment.core.session.TOOL_TEXT_MAX_CHARS * 4))) // {:?}
+        assert s.messages[0].at == .Some("1970-01-01T00:00:02.000Z")
+    }
+}
+
+/// Goal: a conversation too large is refused alone, its rows let go,
+/// and a database past what an import reads is refused whole.
+test "too much is refused" {
+    provide { fcli.Host } {
+        let (spool, all) = read_sql("\n            INSERT INTO sessions VALUES ('big','cli',NULL,NULL,NULL,NULL,NULL,1,NULL,NULL,NULL,NULL,NULL);\n            INSERT INTO sessions VALUES ('small','cli',NULL,NULL,NULL,NULL,NULL,2,NULL,NULL,NULL,NULL,NULL);\n            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('big','user',hex(zeroblob(${fragment.core.session.SESSION_MAX_BYTES / 2})),2);\n            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('big','user',hex(zeroblob(${fragment.core.session.SESSION_MAX_BYTES / 2})),3);\n            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('big','user',hex(zeroblob(${fragment.core.session.SESSION_MAX_BYTES / 2})),4);\n            INSERT INTO messages (session_id,role,content,timestamp) VALUES ('small','user','hi',3);\n            ")
+        defer { spool.free() }
+        assert ids(all) == ["small"]
+        assert spool.refused.len() == 1
+        assert spool.refused[0].id == "big"
+
+        let dir = fragment.cli.session.tempdir()
+        defer { dir.free() }
+        let path = paths.join(dir.path, "state.db")
+        database(path, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i <= $SESSIONS_READ_MAX) INSERT INTO sessions (id, source, started_at) SELECT 's' || i, 'cli', i FROM n;")
+        assert why_refused(path, .None).contains("past the 200000 an import reads") // {e:#}
+    }
+}
+
+/// Goal: a database from an older Hermes, without the columns a newer
+/// one added, reads with each missing one as its default (every row
+/// live). Invalid: a file that is no Hermes database is refused, saying
+/// so.
+test "an older database reads and another file is refused" {
+    provide { fcli.Host } {
+        let dir = fragment.cli.session.tempdir()
+        defer { dir.free() }
+        let path = paths.join(dir.path, "state.db")
+        let db = rusqlite.Connection.open(path)?
+        db.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, started_at REAL);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+             INSERT INTO sessions VALUES ('a','cli',1);
+             INSERT INTO messages VALUES (1,'a','user','hi',2);",
+        )?
+        let (spool, all) = read_path(path)
+        defer { spool.free() }
+        assert texts(all[0]) == ["user:hi"]
+        let other = paths.join(dir.path, "other.db")
+        let db = rusqlite.Connection.open(other)?
+        db.execute_batch("CREATE TABLE t (x)")?
+        db.close()?
+        assert why_refused(other, .None).contains("is it Hermes' state.db?") // {e:#}
+        let text = paths.join(dir.path, "notes.txt")
+        files.write_text(text, "not a database")?
+        let _ = why_refused(text, .None)
+    }
+}
+
+/// Goal: a read changes nothing: the database is opened read-only.
+test "a read writes nothing" {
+    provide { fcli.Host } {
+        let dir = fragment.cli.session.tempdir()
+        defer { dir.free() }
+        let path = paths.join(dir.path, "state.db")
+        database(path, "INSERT INTO sessions VALUES ('a','cli',NULL,NULL,NULL,NULL,NULL,1,NULL,NULL,NULL,NULL,NULL);")
+        let before = files.read(path)?
+        let (spool, _) = read_path(path)
+        spool.free()
+        assert files.read(path)? == before
+    }
+}
+
+/// Goal: on a platform computer, its own Hermes databases are refused,
+/// any agent's of it: its root's, and each profile's; one elsewhere
+/// reads. Method: the home a profile's folder (as `$HERMES_HOME` is in
+/// an agent's terminal), the check given it, as the CLI gives it only
+/// as an agent; with none (a person's own Hermes), nothing is refused.
+test "a platform computers own databases are refused" {
+    provide { fcli.Host } {
+        let root = fragment.cli.session.tempdir()
+        defer { root.free() }
+        let (mine, sibling) = (paths.join(root.path, "profiles/juniper"), paths.join(root.path, "profiles/maple"))
+        files.create_dir_all(mine)?
+        files.create_dir_all(sibling)?
+        let away = fragment.cli.session.tempdir()
+        defer { away.free() }
+        let elsewhere = paths.join(away.path, "state.db")
+        for db in [paths.join(root.path, "state.db"), paths.join(sibling, "state.db"), paths.join(mine, "state.db"), elsewhere.clone()] {
+            database(db, "")
+        }
+        let refused: Vec<bool> = seq.map([paths.join(root.path, "state.db"), paths.join(sibling, "state.db"), paths.join(mine, "state.db"), elsewhere.clone()], { p => (try refuse_own(p, mine)).is_err() })
+        assert refused == [true, true, true, false]
+        let (spool, all) = read_path(paths.join(mine, "state.db"))
+        defer { spool.free() }
+        assert all.is_empty() // a person's own Hermes reads, refused by nothing
+        let _ = why_refused(paths.join(mine, "state.db"), .Some(mine))
+    }
+}
+
+/// Goal: what a conversation keeps is read, not what Hermes stored:
+/// a screenshot's result reads as its words and a mark, never its
+/// data; photos a person sent do not make a chat too large, nor do a
+/// tool's long arguments, cut saying how much more there was; a list
+/// that is no parts, and a string Hermes encoded so, read as they are.
+test "what is kept is read not what is stored" {
+    provide { fcli.Host } {
+        let data = std.text.repeat("A", 200_000)
+        let photo = std.text.repeat("B", 3 * 1024 * 1024)
+        let sql = "INSERT INTO sessions VALUES ('s','telegram',NULL,NULL,NULL,NULL,NULL,1,NULL,NULL,NULL,NULL,NULL);"
+        sql.push("INSERT INTO messages (session_id,role,content,timestamp,tool_name) VALUES ('s','tool',char(0) || 'json:[{\"type\":\"text\",\"text\":\"Screenshot taken\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$data\"}}]',2,'browser');")
+        for i in 0..6 {
+            sql.push("INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s','user',char(0) || 'json:[{\"type\":\"text\",\"text\":\"meal $i\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,$photo\"}}]',${10 + i});")
+        }
+        let args = std.text.repeat("x", 1024 * 1024)
+        for i in 0..20 {
+            sql.push("INSERT INTO messages (session_id,role,content,timestamp,tool_calls) VALUES ('s','assistant','',${100 + i},'[{\"id\":\"w$i\",\"function\":{\"name\":\"write_file\",\"arguments\":\"$args\"}}]');")
+        }
+        sql.push("INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s','user','[1, 2]',200);")
+        sql.push("INSERT INTO messages (session_id,role,content,timestamp) VALUES ('s','user',char(0) || 'json:\"[not parts]\"',201);")
+        let (spool, all) = read_sql(sql)
+        defer { spool.free() }
+        assert spool.refused.is_empty() // {:?}
+        let s = all[0]
+        assert s.messages[0].text == .Some("Screenshot taken\n[image]")
+        assert s.messages[1].text == .Some("meal 0\n[image]")
+        let call = s.messages[7].tool_calls[0]
+        assert call.id == .Some("w0") && call.name == "write_file"
+        assert call.arguments.ends_with("… [${1024 * 1024 - fragment.core.session.ARGUMENTS_MAX_CHARS} more characters not kept]") // {}
+        assert s.messages[27].text == .Some("[1, 2]")
+        assert s.messages[28].text == .Some("[not parts]")
+        assert spool.bytes < 200_000 // {}
+    }
+}
+
+/// What Hermes v0.21.7 itself writes (its own `SessionDB`, run in our
+/// image with no model: `regenerate_the_hermes_fixture`), its
+/// `sessions` and `messages` tables as it makes them and the rows it
+/// wrote, so a change in Hermes' schema or writes is seen here.
+priv const FIXTURE: str = EMBED_HERMES_V0_21_7_SQL
+
+/// What made `FIXTURE`, in Hermes' own Python: run in our image by
+/// `regenerate_the_hermes_fixture`.
+priv const FIXTURE_SCRIPT: str = r#"import sqlite3, sys, tempfile, os
+sys.path.insert(0, "/opt/hermes")
+from hermes_state import SessionDB
+from pathlib import Path
+path = Path(tempfile.mkdtemp()) / "state.db"
+db = SessionDB(db_path=path)
+t0 = 1790845200.0
+r = "20261001_090000_root01"
+db.create_session(r, "telegram", model="m1", session_key="tg:1", display_name="Ann")
+db.append_message(r, "user", "plant beans?", timestamp=t0)
+db.append_message(r, "assistant", None, tool_calls=[{"id": "call_1", "type": "function", "function": {"name": "web_search", "arguments": "{\"q\": \"beans\"}"}}], timestamp=t0 + 1)
+db.append_message(r, "tool", "beans like warm soil", tool_name="web_search", tool_call_id="call_1", timestamp=t0 + 2)
+db.append_message(r, "assistant", "In spring, once the soil is warm.", timestamp=t0 + 3)
+db.append_message(r, "user", [{"type": "text", "text": "here is my plot"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}], timestamp=t0 + 4)
+db.set_session_title(r, "Beans")
+db.end_session(r, "compression")
+c = "20261001_091000_cont01"
+db.create_session(c, "telegram", model="m2", parent_session_id=r, session_key="tg:1")
+db.append_message(c, "user", "Summary: we talked about beans.\n--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---\nand peas?", _compressed_summary=True, display_kind="hidden", timestamp=t0 + 600)
+db.append_message(c, "assistant", "In spring, once the soil is warm.", timestamp=t0 + 3)
+db.append_message(c, "assistant", "Peas too.", timestamp=t0 + 601)
+db.append_message(c, "user", "for the model only", display_metadata={"model_only": True}, timestamp=t0 + 602)
+b = "20261001_100000_branch"
+db.create_session(b, "cli", parent_session_id=r, model_config={"_branched_from": r})
+db.append_message(b, "user", "what about corn?", timestamp=t0 + 3600)
+# a reset of the chat that then compressed: its continuation goes on in it
+s1 = "20261002_090000_reset1"
+db.create_session(s1, "telegram", parent_session_id=c, session_key="tg:1", model_config={"_reset_from": c})
+db.append_message(s1, "user", "new day, new plan", timestamp=t0 + 86400)
+db.end_session(s1, "compression")
+s2 = "20261002_093000_reset2"
+db.create_session(s2, "telegram", parent_session_id=s1, session_key="tg:1")
+db.append_message(s2, "assistant", "here is the plan", timestamp=t0 + 88200)
+db.create_session("cron_digest_20261003_0600", "cron")
+db.append_message("cron_digest_20261003_0600", "user", "the morning digest", timestamp=t0 + 172800)
+d = "20261001_091500_dlg001"
+db.create_session(d, "cli", parent_session_id=c, model_config={"_delegate_from": c})
+db.append_message(d, "user", "look up pea varieties", timestamp=t0 + 900)
+# a delegate whose parent a prune let go (its parent NULLed, as pruning does)
+o = "20261001_092000_dlg002"
+db.create_session(o, "cli", parent_session_id=c, model_config={"_delegate_from": c})
+db.append_message(o, "user", "a pruned side task", timestamp=t0 + 1200)
+db.close() if hasattr(db, "close") else None
+conn = sqlite3.connect(path)
+conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE id = '{o}'")
+conn.commit()
+# the tables a read uses, as Hermes made them, and the rows it wrote
+for (sql,) in conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name IN ('sessions', 'messages') ORDER BY name DESC"):
+    print(sql + ";")
+def literal(v):
+    if v is None:
+        return "NULL"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, bytes):
+        return "X'" + v.hex() + "'"
+    # a NUL (Hermes' structured content starts with one) as SQL says it
+    return " || char(0) || ".join("'" + part.replace("'", "''") + "'" for part in v.split(chr(0)))
+for table in ("sessions", "messages"):
+    for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid"):
+        print(f"INSERT INTO {table} VALUES(" + ",".join(literal(v) for v in row) + ");")
+"#
+
+/// Goal: the reader reads what Hermes v0.21.7 wrote, as Hermes shows
+/// it. Method: `FIXTURE`: a chat it compressed (its tail copied, an
+/// image, a summary carrying the person's next words, a model-only
+/// row), a branch of it, a reset that compressed in turn, a cron run, a
+/// delegate, and one whose parent a prune let go.
+test "what hermes wrote reads as hermes shows it" {
+    provide { fcli.Host } {
+        let dir = fragment.cli.session.tempdir()
+        defer { dir.free() }
+        let path = paths.join(dir.path, "state.db")
+        // its other tables (a prompt's hash) left out: their keys are not this test's
+        let db = rusqlite.Connection.open(path)?
+        db.execute_batch("PRAGMA foreign_keys = OFF;\n$FIXTURE")?
+        db.close()?
+        let (spool, all) = read_path(path)
+        defer { spool.free() }
+        assert spool.refused.is_empty() // {:?}
+        let kinds: Vec<(str, fragment.core.session.Kind, u64)> = seq.map(all, { s => (s.id.clone(), s.kind.clone(), s.parts.len()) })
+        assert kinds == [
+                ("20261001_090000_root01", fragment.core.session.Kind.Chat, 2),
+                ("20261001_091500_dlg001", fragment.core.session.Kind.Subagent, 1),
+                ("20261001_092000_dlg002", fragment.core.session.Kind.Subagent, 1),
+                ("20261001_100000_branch", fragment.core.session.Kind.Chat, 1),
+                ("20261002_090000_reset1", fragment.core.session.Kind.Chat, 2),
+                ("cron_digest_20261003_0600", fragment.core.session.Kind.Cron, 1),
+            ]
+        let beans = all[0]
+        assert texts(beans) == [
+                "user:plant beans?",
+                "assistant:",
+                "tool:beans like warm soil",
+                "assistant:In spring, once the soil is warm.",
+                "user:here is my plot\n[image]",
+                "summary user:Summary: we talked about beans.\n--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---",
+                "user:and peas?",
+                "assistant:Peas too.",
+            ]
+        assert beans.messages[1].tool_calls[0].id == .Some("call_1") && beans.messages[2].call == .Some("call_1") // a result names its call
+        assert texts(all[4]) == ["user:new day, new plan", "assistant:here is the plan"]
+    }
+}
+
+/// Makes `FIXTURE` again with Hermes' own code, in an image built from
+/// this tree (`HERMES_IMAGE`, e.g. a `docker build -f
+/// images/hermes/Dockerfile .`'s tag): run by name, when Hermes moves.
+test "regenerate the hermes fixture" {
+    provide { fcli.Host } {
+        // Rust's `#[ignore]`: it does nothing until the image is named
+        let .Some(image) = fcli.env("HERMES_IMAGE") else {
+            return
+        }
+        let out = proc.Command.new("docker")
+            .args(["run", "--rm", "-e", "HERMES_HOME=/tmp/home", "--entrypoint", "/opt/hermes/.venv/bin/python", image, "-c", FIXTURE_SCRIPT])
+            .output()?
+        assert out.status.success() // {}
+        files.write("../cli/src/session/hermes-v0.21.7.sql", out.stdout)?
+    }
+}

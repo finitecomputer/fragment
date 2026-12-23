@@ -1,0 +1,48 @@
+namespace base
+
+test "text is quoted as Rust debugs it" {
+    assert quoted("a b") == "\"a b\""
+    assert quoted("say \"hi\"\n\t\\") == "\"say \\\"hi\\\"\\n\\t\\\\\""
+    assert quoted("\u{1}é") == "\"\\u{1}é\""
+    // what nobody sees: a zero-width space, a no-break space, a joining accent, a tag, a private one; not a face or a letter
+    assert quoted("é\u{200b}\u{a0}e\u{301}\u{e0041}\u{e000}") == "\"é\\u{200b}\\u{a0}e\\u{301}\\u{e0041}\\u{e000}\""
+    assert quoted("日本 ñ 🙂 ›…") == "\"日本 ñ 🙂 ›…\""
+}
+
+test "an error keeps what was being done" {
+    assert std.text.show(within(oops("no such file"), "reading the box")) == "reading the box: no such file"
+}
+
+test "what is there is there" {
+    let one: Option<u64> = .Some(1)
+    assert must(one, "it was just put") == 1
+}
+
+test "text is split at its first or last mark" {
+    assert split_once("a:b:c", ":") == .Some(("a", "b:c"))
+    assert rsplit_once("a:b:c", ":") == .Some(("a:b", "c"))
+    assert split_once("abc", ":").is_none()
+}
+
+test "part cuts no character" {
+    assert part("héllo", 0, 1) == .Some("h")
+    assert part("héllo", 0, 2).is_none()
+    assert part("héllo", 3, 6) == .Some("llo")
+    assert part("héllo", 3, 7).is_none()
+}
+
+/// The table of characters past ASCII against Rust's own count and sum of
+/// those it writes by their number, and its edges.
+test "what is hidden is what Rust hides" {
+    let count = 0u64
+    let sum = 0u64
+    for (a, b) in hidden_ranges() {
+        assert a <= b
+        count += b - a + 1
+        sum += (a + b) * (b - a + 1) / 2
+    }
+    // the surrogates are no characters; one range runs over them
+    assert (count - 0x800, sum - (0xd800u64 + 0xdfff) * 0x800 / 2) == (941_585u64, 600_492_389_623u64)
+    assert hidden(std.text.Char(0x80)) && hidden(std.text.Char(0xa0)) && !hidden(std.text.Char(0xa1)) && hidden(std.text.Char(0xad)) && !hidden(std.text.Char(0xae))
+    assert hidden(std.text.Char(0x300)) && hidden(std.text.Char(0x36f)) && !hidden(std.text.Char(0x370)) && hidden(std.text.Char(0x10ffff))
+}

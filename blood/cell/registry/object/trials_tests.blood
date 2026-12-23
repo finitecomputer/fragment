@@ -1,0 +1,12 @@
+/// `trial_uses.attempts` as it is stored: pure of the storage (the Rust had
+/// no unit test of it).
+namespace fragment.cell.registry.object.trials
+
+test "slice 4: the attempts that hold a place" {
+    let ids = attempts_of(r#"["a","b"]"#)?
+    assert ids.len() == 2 && ids[1] == "b"
+    assert attempts_text(ids) == r#"["a","b"]"#
+    assert attempts_text([]) == "[]"
+    assert attempts_of("[]")?.is_empty()
+    assert (try attempts_of("{}")).is_err()
+}

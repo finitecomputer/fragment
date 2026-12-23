@@ -1,0 +1,655 @@
+namespace fragment.cli.mcp
+
+priv const NAME: str = "todo--k3x9"
+
+/// A fragment's status as a host answers it, the caller holding `role`.
+priv fn status(role: str) -> std.json.Value {
+    js.obj([
+        ("name", js.of(NAME)),
+        ("npub", js.text("n")),
+        ("owner", js.text("id:p")),
+        ("role", js.of(role)),
+        ("visibility", js.text("members")),
+        ("repo", js.text("r")),
+        ("pins", js.obj([("main", js.text("a")), ("live", js.text("a"))])),
+        ("counts", js.obj([("files", js.of(1i64)), ("events", js.of(0i64)), ("members", js.of(2i64))])),
+        ("code", js.obj([
+            ("sha", js.text("a")),
+            ("id", js.text("app:x")),
+            ("error", .Null),
+            ("operations", js.obj([
+                ("list", js.obj([("kind", js.text("query")), ("role", js.text("viewer")), ("description", js.text("Every todo."))])),
+                ("find", js.obj([
+                    ("kind", js.text("query")),
+                    ("role", js.text("viewer")),
+                    ("description", js.text("The todos with this text.")),
+                    ("input", js.obj([("required", js.list([js.text("q")])), ("properties", js.obj([("q", js.obj([("type", js.text("string"))]))]))])),
+                ])),
+                ("count", js.obj([("kind", js.text("query")), ("role", js.text("viewer"))])),
+                ("secret", js.obj([("kind", js.text("query")), ("role", js.text("owner")), ("description", js.text("The owner's own."))])),
+                ("shout", js.obj([
+                    ("kind", js.text("query")),
+                    ("role", js.text("viewer")),
+                    ("description", js.text("Takes a string.")),
+                    ("input", js.obj([("type", js.text("string"))])),
+                ])),
+                ("add", js.obj([
+                    ("kind", js.text("mutation")),
+                    ("role", js.text("editor")),
+                    ("description", js.text("Add a todo.")),
+                    ("input", js.obj([
+                        ("type", js.text("object")),
+                        ("required", js.list([js.text("text")])),
+                        ("properties", js.obj([("text", js.obj([("type", js.text("string"))]))])),
+                    ])),
+                ])),
+                ("remove", js.obj([("kind", js.text("mutation")), ("role", js.text("editor"))])),
+                ("digest", js.obj([("kind", js.text("job")), ("role", js.text("editor")), ("description", js.text("Sum it up."))])),
+            ])),
+        ])),
+        ("viewToken", .Null),
+        ("inboxToken", .Null),
+        ("urls", js.obj([("canonical", js.text("https://todo--k3x9.x/")), ("platform", js.text("https://x"))])),
+    ])
+}
+
+/// A request the host saw, its signature's scheme and whom it was for.
+priv struct Asked {
+    method: str,
+    path: str,
+    body: std.json.Value,
+    scheme: Option<str>,
+    acting_for: Option<str>,
+}
+
+/// The JSON `r` carries, `null` for none.
+priv fn body_of(r: fragment.fakes.http.Request) -> std.json.Value {
+    js.parse_bytes(r.body) catch { _ => std.json.Value.Null }
+}
+
+priv fn Asked.note(seen: std.sync.Mutex<Vec<Asked>>, r: fragment.fakes.http.Request) {
+    let body = body_of(r)
+    let scheme = r.header("authorization").map({ move a => (base.split_once(a, " ") ?? (a.clone(), "")).0 })
+    let acting_for = seq.find_map(r.pairs, { pair => if pair.0 == "for" { .Some(pair.1.clone()) } else { .None } })
+    seen.with({ mut s => s.push(Asked { method: r.method.clone(), path: r.path.clone(), body: body.clone(), scheme: scheme.clone(), acting_for: acting_for.clone() }) })
+}
+
+/// Which of the hosts below answers.
+@derive(Eq)
+priv enum Host {
+    /// A host serving the fragment, the caller holding this role: its
+    /// status, and each operation as its app would answer it.
+    App(str),
+    /// The search of a reader's.
+    Reader,
+    /// A computer's egress, a search behind it.
+    Egress,
+    /// The quote route, the caller a stranger to the fragment.
+    Ledger,
+    /// The caller's fragments as the platform's tools ask them.
+    Platform,
+}
+
+/// `f` with a client of `signer`'s of the host `of`; then what the host saw.
+@inline priv fn hosted(of: Host, signer: fragment.cli.api.Signer, f: |fragment.cli.api.Client| -> ()) -> Vec<Asked> needs { fcli.All } {
+    let seen: std.sync.Mutex<Vec<Asked>> = std.sync.Mutex.new([])
+    defer { let _ = seen.into_inner() }
+    let server = base.sure((try fragment.fakes.http.Server.start(0)), "start the fake host")
+    defer { server.free() }
+    scope {
+        let served = fork {
+            server.serves({ r => {
+                Asked.note(seen, r)
+                answers(of, r)
+            } })
+        }
+        defer { server.stop(); std.tasks.Task.join_ok(move served) }
+        f(fragment.cli.api.Client.new(server.url, signer))
+    }
+    seen.with({ mut s => s.clone() })
+}
+
+/// The key the tests' client signs with.
+priv fn key() -> fragment.cli.api.Signer {
+    fragment.cli.api.Signer.Key(fragment.cli.auth.fixed(7))
+}
+
+priv fn answers(of: Host, r: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let body = body_of(r)
+    match of {
+        .App(role) => app(r, body, role),
+        .Reader => reader(r, body),
+        .Egress => egress(r),
+        .Ledger => ledger(r, body),
+        .Platform => platform(r, body),
+    }
+}
+
+priv fn app(r: fragment.fakes.http.Request, body: std.json.Value, role: str) -> fragment.fakes.http.Response {
+    let prefix = "/api/f/$NAME/ops/"
+    let asks_status = r.path == "/api/f/$NAME/status"
+    let q = js.word(js.at(body, "input"), "q")
+    let untold = js.at(js.at(body, "input"), "text") == std.json.Value.Null
+    match (r.method, (try r.path.strip_prefix(prefix)).ok()) {
+        ("GET", _) if asks_status => fragment.fakes.http.Response.json(200, status(role)),
+        ("GET", _) => fragment.fakes.http.Response.json(404, js.obj([("error", js.text("not_found")), ("message", js.text("no fragment named nope--a2b3"))])),
+        (_, .Some("list")) => fragment.fakes.http.Response.json(200, js.obj([
+            ("result", js.obj([("todos", js.list([js.obj([("id", js.of(1i64)), ("text", js.text("milk"))])]))])),
+            ("replayed", js.yes(false)),
+        ])),
+        (_, .Some("find")) if q == "boom" => fragment.fakes.http.Response.json(422, js.obj([("error", js.text("app_failed")), ("message", js.text("the app threw: boom"))])),
+        (_, .Some("find")) => fragment.fakes.http.Response.json(200, js.obj([("result", js.list([js.at(js.at(body, "input"), "q")])), ("replayed", js.yes(false))])),
+        (_, .Some("add")) if untold => {
+            fragment.fakes.http.Response.json(400, js.obj([("error", js.text("invalid_request")), ("message", js.text("input /text: is required"))]))
+        }
+        (_, .Some("add")) => fragment.fakes.http.Response.json(200, js.obj([("result", js.obj([("id", js.of(7i64))])), ("replayed", js.yes(false))])),
+        (_, .Some("digest")) => fragment.fakes.http.Response.unanswered(),
+        _ => fragment.fakes.http.Response.json(404, js.obj([("error", js.text("unknown_operation")), ("message", js.text("no operation"))])),
+    }
+}
+
+priv fn reader(r: fragment.fakes.http.Request, body: std.json.Value) -> fragment.fakes.http.Response {
+    let asks_status = r.path == "/api/f/$NAME/status"
+    let q = js.word(body, "q")
+    match (r.method, r.path) {
+        ("GET", _) if asks_status => fragment.fakes.http.Response.json(200, status("viewer")),
+        ("POST", "/api/search") if q == "boom" => fragment.fakes.http.Response.json(403, js.obj([("error", js.text("forbidden")), ("message", js.text("viewers and up"))])),
+        ("POST", "/api/search") => fragment.fakes.http.Response.json(200, js.obj([
+            ("semantic", js.text("on")),
+            ("fragments", js.list([js.obj([("name", js.of(NAME)), ("state", js.text("searched"))])])),
+            ("results", js.list([js.obj([
+                ("fragment", js.of(NAME)),
+                ("rank", js.of(1i64)),
+                ("source", js.text("notes/a.md")),
+                ("section", js.text("s0")),
+                ("revision", js.text("r1")),
+                ("title", js.text("Trip")),
+                ("snippet", js.text("the harbour lantern")),
+                ("score", std.json.Value.from_f64(0.03)),
+                ("signals", js.list([js.text("lexical")])),
+            ])])),
+        ])),
+        _ => fragment.fakes.http.Response.json(404, js.obj([("error", js.text("not_found")), ("message", js.text("no such route"))])),
+    }
+}
+
+priv fn egress(r: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    match (r.method, r.path) {
+        ("GET", _) => fragment.fakes.http.Response.json(200, status("viewer")),
+        _ => {
+            fragment.fakes.http.Response.json(200, js.obj([
+                ("semantic", js.text("on")),
+                ("fragments", js.list([js.obj([("name", js.of(NAME)), ("state", js.text("denied"))])])),
+                ("results", js.list([])),
+            ]))
+        }
+    }
+}
+
+priv fn ledger(r: fragment.fakes.http.Request, body: std.json.Value) -> fragment.fakes.http.Response {
+    let ledger = js.obj([
+        ("plan", js.text("seat")),
+        ("seat", js.text("active")),
+        ("month", js.text("2026-11")),
+        ("balanceMicros", js.of(95_400_000i64)),
+        ("includedMicros", js.of(95_400_000i64)),
+        ("includedGrantedMicros", js.of(100_000_000i64)),
+        ("purchasedMicros", js.of(0i64)),
+        ("reservedMicros", js.of(0i64)),
+        ("availableMicros", js.of(97_400_000i64)),
+        ("overdraftMicros", js.of(2_000_000i64)),
+        ("standing", js.obj([("standing", js.text("ok"))])),
+        ("priceBook", js.of(9i64)),
+        ("fragments", js.list([])),
+    ])
+    let asks_status = r.path == "/api/f/$NAME/status"
+    let first = js.word(js.nth(js.at(body, "items"), 0), "key")
+    match (r.method, r.path) {
+        ("GET", _) if asks_status => fragment.fakes.http.Response.json(200, status("public")),
+        ("POST", "/api/ledger/quote") if first == "boom" => fragment.fakes.http.Response.json(402, js.obj([("error", js.text("budget_used_up")), ("message", js.text("no credit"))])),
+        ("POST", "/api/ledger/quote") => fragment.fakes.http.Response.json(200, js.obj([
+            ("items", js.list([js.obj([
+                ("pricedAs", js.text("elevenlabs:character")),
+                ("eachMicros", js.of(4_800_000i64)),
+                ("calls", js.of(1i64)),
+                ("chargeMicros", js.of(4_800_000i64)),
+            ])])),
+            ("totalMicros", js.of(4_800_000i64)),
+            ("leftMicros", js.of(95_400_000i64)),
+            ("ledger", js.of(ledger)),
+        ])),
+        _ => fragment.fakes.http.Response.json(404, js.obj([("error", js.text("not_found")), ("message", js.text("no such route"))])),
+    }
+}
+
+/// The list, a fragment's status, a query, an operation (one whose
+/// answer is lost), and a create.
+priv fn platform(r: fragment.fakes.http.Request, body: std.json.Value) -> fragment.fakes.http.Response {
+    let ops = "/api/f/$NAME/"
+    let told = js.word(js.at(body, "input"), "text")
+    match (r.method, r.path, (try r.path.strip_prefix(ops)).ok()) {
+        ("GET", "/api/fragments", _) => fragment.fakes.http.Response.json(200, js.obj([
+            ("fragments", js.list([js.obj([("name", js.of(NAME)), ("role", js.text("editor")), ("kind", js.text("app")), ("title", js.text("Todo"))])])),
+        ])),
+        ("POST", "/api/fragments", _) => fragment.fakes.http.Response.json(200, js.obj([
+            ("name", js.text("todo--n3w1")),
+            ("npub", js.text("npub1f")),
+            ("owner", js.text("npub1o")),
+            ("visibility", js.text("link")),
+            ("viewToken", js.text("v")),
+            ("inboxToken", js.text("i")),
+            ("repo", js.text("r")),
+            ("canonical", js.text("https://todo--n3w1.x/")),
+        ])),
+        ("GET", _, .Some("status")) => fragment.fakes.http.Response.json(200, status("editor")),
+        ("POST", _, .Some("reads/list")) => fragment.fakes.http.Response.json(200, js.obj([
+            ("result", js.obj([("todos", js.list([js.obj([("id", js.of(1i64)), ("text", js.text("milk"))])]))])),
+            ("replayed", js.yes(false)),
+        ])),
+        ("POST", _, .Some("ops/add")) if told == "spill" => {
+            fragment.fakes.http.Response.json(422, js.obj([
+                ("error", js.text("app_failed")),
+                ("message", js.text("add committed, but the platform refused its effects: no")),
+            ]))
+        }
+        ("POST", _, .Some("ops/add")) => fragment.fakes.http.Response.json(200, js.obj([("result", js.obj([("id", js.of(7i64))])), ("replayed", js.yes(false))])),
+        ("POST", _, .Some("ops/digest")) => fragment.fakes.http.Response.unanswered(),
+        _ => fragment.fakes.http.Response.json(404, js.obj([("error", js.text("not_found")), ("message", js.text("no such route"))])),
+    }
+}
+
+/// The server's answers to `lines`, one JSON value per line it wrote.
+priv fn session(client: fragment.cli.api.Client, named: str, write: bool, lines: [std.json.Value]) -> Vec<std.json.Value> needs { fcli.All } {
+    served(client, .Some(named.clone()), write, lines)
+}
+
+/// The answers of the server of the fragment `named`, or of the platform's tools.
+priv fn served(client: fragment.cli.api.Client, named: Option<str>, write: bool, lines: [std.json.Value]) -> Vec<std.json.Value> needs { fcli.All } {
+    let input = ""
+    for l in lines {
+        input.push(std.json.encode(l))
+        input.push("\n")
+    }
+    read_through(client, named, write, input)
+}
+
+/// The same for `input` as it stands, on the server's stdin.
+priv fn read_through(client: fragment.cli.api.Client, named: Option<str>, write: bool, input: str) -> Vec<std.json.Value> needs { fcli.All } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        base.sure(try serve(client, named, write), "the session ends at the input's end")
+        let text = base.sure(try base.utf8(std.sys.Stdio.Capture.stdout_bytes()), "UTF-8")
+        let said: Vec<std.json.Value> = []
+        for l in text.lines() {
+            said.push(js.parse(l) catch { e => base.broken("stdout carries only JSON-RPC: ${base.quoted(l)}: ${js.says(e)}") })
+        }
+        said
+    }
+}
+
+priv fn initialize(id: i64, version: str) -> std.json.Value {
+    js.obj([
+        ("jsonrpc", js.text("2.0")),
+        ("id", js.of(id)),
+        ("method", js.text("initialize")),
+        ("params", js.obj([
+            ("protocolVersion", js.of(version)),
+            ("capabilities", js.obj([])),
+            ("clientInfo", js.obj([("name", js.text("test")), ("version", js.text("1"))])),
+        ])),
+    ])
+}
+
+priv fn request(id: i64, method: str, move params: std.json.Value) -> std.json.Value {
+    js.obj([("jsonrpc", js.text("2.0")), ("id", js.of(id)), ("method", js.of(method)), ("params", js.of(params))])
+}
+
+priv fn call(id: i64, name: str, move arguments: std.json.Value) -> std.json.Value {
+    request(id, "tools/call", js.obj([("name", js.of(name)), ("arguments", js.of(arguments))]))
+}
+
+priv fn names(list: std.json.Value) -> Vec<str> {
+    seq.map(js.items(js.at(js.at(list, "result"), "tools")), { t => js.word(t, "name") })
+}
+
+priv fn text(answer: std.json.Value) -> str {
+    js.word(js.nth(js.at(js.at(answer, "result"), "content"), 0), "text")
+}
+
+/// The words of the error `answer` is.
+priv fn message(answer: std.json.Value) -> str {
+    js.word(js.at(answer, "error"), "message")
+}
+
+/// The code of the error `answer` is, and whose answer.
+priv fn code(answer: std.json.Value) -> (Option<i64>, std.json.Value) {
+    (js.at(js.at(answer, "error"), "code").as_i64(), js.at(answer, "id"))
+}
+
+/// The platform's error in a tool's, structured.
+priv fn refusal_of(answer: std.json.Value) -> std.json.Value {
+    js.at(js.at(js.at(answer, "result"), "structuredContent"), "error")
+}
+
+/// The bodies posted to `path`.
+priv fn posts(seen: [Asked], path: str) -> Vec<std.json.Value> {
+    seq.filter_map(seen, { r => if r.method == "POST" && r.path == path { .Some(r.body.clone()) } else { .None } })
+}
+
+/// Goal: a client sees the fragment's described operations as tools,
+/// read-only unless --write, and calls them; a refusal is the tool's
+/// error with the platform's code. Method: a whole session against a
+/// fake host (initialize, the initialized notification, a ping,
+/// tools/list, calls), read-only and then with --write; each answer
+/// checked, and each request the host saw.
+test "a session serves the described operations" {
+    provide { fcli.Host } {
+        let seen = hosted(Host.App("editor"), key(), { client =>
+            let answers = session(client, NAME, false, [
+                initialize(1, "2025-06-18"),
+                js.obj([("jsonrpc", js.text("2.0")), ("method", js.text("notifications/initialized"))]),
+                request(2, "ping", js.obj([])),
+                request(3, "tools/list", js.obj([])),
+                call(4, "list", js.obj([])),
+                call(5, "find", js.obj([("q", js.text("milk"))])),
+                call(6, "add", js.obj([("text", js.text("eggs"))])),
+                call(7, "find", js.obj([("q", js.text("boom"))])),
+                request(8, "tools/call", js.obj([("name", js.text("list"))])),
+            ])
+            described(answers)
+        })
+        let calls = seq.keep(seen, { r => r.method == "POST" })
+        assert calls.len() == 4 // list, find, the refused find, list: the write never left
+        let ids = sorted.Set.new<str>()
+        for c in calls {
+            let id = js.word(c.body, "id")
+            assert fragment.proto.valid_op_id(id) && id.starts_with("mcp-")
+            ids.insert(id)
+        }
+        assert ids.len() == 4 // a fresh id a call
+        assert calls[1].path == "/api/f/$NAME/ops/find"
+        assert js.at(calls[1].body, "input") == js.obj([("q", js.text("milk"))]) // the arguments are the input, flat
+        assert js.at(calls[3].body, "input") == js.obj([])
+        assert seen.all({ r => r.scheme == .Some("Nostr") }) // each request signed with the key, as the CLI's are
+        assert seq.keep(seen, { r => r.method == "GET" }).len() == 2 // the operations read at initialize and at tools/list (add is among them: no read for it)
+
+        // with --write: the described mutations and jobs too
+        let _ = hosted(Host.App("editor"), key(), { client =>
+            let answers = session(client, NAME, true, [initialize(1, "2025-06-18"), request(2, "tools/list", js.obj([])), call(3, "add", js.obj([("text", js.text("eggs"))])), call(4, "add", js.obj([]))])
+            assert js.word(js.at(answers[0], "result"), "instructions").contains("change it")
+            assert names(answers[1]) == ["add", "digest", "find", "list", fragment.core.tools.SEARCH, fragment.core.tools.QUOTE]
+            let add = js.nth(js.at(js.at(answers[1], "result"), "tools"), 0)
+            assert js.at(add, "annotations") == js.obj([("readOnlyHint", js.yes(false)), ("idempotentHint", js.yes(false)), ("openWorldHint", js.yes(false))])
+            assert js.at(js.at(answers[2], "result"), "structuredContent") == js.obj([("id", js.of(7i64))])
+            assert refusal_of(answers[3]) == js.obj([("code", js.text("invalid_request")), ("status", js.of(400i64)), ("message", js.text("input /text: is required"))]) // a schema refusal, with its code
+        })
+    }
+}
+
+/// The answers of that session, read-only.
+priv fn described(answers: [std.json.Value]) {
+    assert answers.len() == 8 // every request answered, the notification not
+    assert answers.all({ a => js.word(a, "jsonrpc") == "2.0" })
+    let init = js.at(answers[0], "result")
+    assert js.word(init, "protocolVersion") == "2025-06-18" // a revision it knows is answered in kind
+    assert js.at(init, "capabilities") == js.obj([("tools", js.obj([("listChanged", js.yes(false))]))])
+    assert (js.word(js.at(init, "serverInfo"), "name"), js.word(js.at(init, "serverInfo"), "title")) == ("fragment", NAME)
+    let told = js.word(init, "instructions")
+    assert told.contains(NAME) && told.contains("--write") && told.contains("(editor)")
+    assert answers[1] == js.obj([("jsonrpc", js.text("2.0")), ("id", js.of(2i64)), ("result", js.obj([]))]) // ping
+    assert names(answers[2]) == ["find", "list", fragment.core.tools.SEARCH, fragment.core.tools.QUOTE] // read-only: the described queries the caller may call, whose input is an object, a reader's search, and a quote
+    let tools = js.at(js.at(answers[2], "result"), "tools")
+    assert js.nth(tools, 1) == js.obj([
+        ("name", js.text("list")),
+        ("description", js.text("Every todo.")),
+        ("inputSchema", js.obj([("type", js.text("object"))])),
+        ("annotations", js.obj([("readOnlyHint", js.yes(true)), ("openWorldHint", js.yes(false))])),
+    ]) // no input declared: any object
+    assert js.at(js.nth(tools, 0), "inputSchema") == js.obj([
+        ("type", js.text("object")),
+        ("required", js.list([js.text("q")])),
+        ("properties", js.obj([("q", js.obj([("type", js.text("string"))]))])),
+    ]) // its own schema, saying it is an object's
+    assert (text(answers[3]), js.at(js.at(answers[3], "result"), "isError")) == (r#"{"todos":[{"id":1,"text":"milk"}]}"#, js.yes(false)) // a result as JSON
+    assert js.at(js.at(answers[3], "result"), "structuredContent") == js.obj([("todos", js.list([js.obj([("id", js.of(1i64)), ("text", js.text("milk"))])]))]) // and structured, an object
+    assert text(answers[4]) == r#"["milk"]"#
+    assert js.members(js.at(answers[4], "result")).all({ m => m.0 != "structuredContent" }) // a result that is no object is text alone
+    assert code(answers[5]).0 == .Some(fragment.core.mcp.INVALID_PARAMS) // a write without --write is refused
+    assert message(answers[5]).contains("--write")
+    assert js.at(js.at(answers[6], "result"), "isError") == js.yes(true) // the fragment's refusal is the tool's error
+    assert refusal_of(answers[6]) == js.obj([("code", js.text("app_failed")), ("status", js.of(422i64)), ("message", js.text("the app threw: boom"))]) // with the platform's code
+    assert text(answers[6]).starts_with("app_failed: the app threw: boom (operation id mcp-")
+    assert text(answers[7]) == text(answers[3]) // arguments may be left out
+}
+
+/// The caller's role there bounds the tools, and a call to one beyond
+/// it is refused here, saying why.
+test "the callers role bounds the tools" {
+    provide { fcli.Host } {
+        let _ = hosted(Host.App("owner"), key(), { client =>
+            assert names(session(client, NAME, false, [request(1, "tools/list", js.obj([]))])[0]) == ["find", "list", "secret", fragment.core.tools.SEARCH, fragment.core.tools.QUOTE]
+        })
+        let seen = hosted(Host.App("viewer"), key(), { client =>
+            let answers = session(client, NAME, true, [request(1, "tools/list", js.obj([])), call(2, "add", js.obj([("text", js.text("x"))])), call(3, "secret", js.obj([]))])
+            assert names(answers[0]) == ["find", "list", fragment.core.tools.SEARCH, fragment.core.tools.QUOTE] // a viewer's --write adds nothing an editor calls
+            assert message(answers[1]).contains("needs the editor role, and you are a viewer")
+            assert message(answers[2]).contains("needs the owner role")
+        })
+        assert seen.all({ r => r.method == "GET" }) // nothing was called
+    }
+}
+
+/// Goal: what is not a well-formed request is answered as JSON-RPC
+/// says, and the session goes on. Method: a revision it does not know,
+/// a line that is not JSON, a blank line, a batch, an id that is no
+/// id, a request with no method, an unknown method, a client's own
+/// answer, bad tool params, an operation that is no tool (undescribed,
+/// unknown, taking a string), a line over the limit; then a fragment
+/// it cannot read.
+test "what is not a request is answered as json rpc says" {
+    provide { fcli.Host } {
+        let seen = hosted(Host.App("editor"), key(), { client =>
+            let input = ""
+            for line in [
+                std.json.encode(initialize(1, "2099-01-01")),
+                "{not json",
+                "",
+                std.json.encode(js.list([request(2, "ping", js.obj([]))])),
+                std.json.encode(js.obj([("jsonrpc", js.text("2.0")), ("id", js.obj([])), ("method", js.text("ping"))])),
+                std.json.encode(js.obj([("jsonrpc", js.text("2.0")), ("id", js.of(3i64))])),
+                std.json.encode(request(4, "resources/list", js.obj([]))),
+                std.json.encode(js.obj([("jsonrpc", js.text("2.0")), ("id", js.of(77i64)), ("result", js.obj([]))])),
+                std.json.encode(request(5, "tools/call", js.obj([("arguments", js.obj([]))]))),
+                std.json.encode(call(6, "list", js.list([js.of(1i64)]))),
+                std.json.encode(call(7, "count", js.obj([]))),
+                std.json.encode(call(8, "nothing", js.obj([]))),
+                std.json.encode(call(9, "shout", js.obj([]))),
+                std.text.repeat("x", MESSAGE_MAX_BYTES + 10),
+                std.json.encode(js.obj([("jsonrpc", js.text("2.0")), ("id", js.text("s")), ("method", js.text("ping"))])),
+            ] {
+                input.push(line)
+                input.push("\r\n")
+            }
+            let answers = read_through(client, .Some(NAME), false, input)
+            assert js.word(js.at(answers[0], "result"), "protocolVersion") == fragment.core.mcp.PROTOCOL_VERSIONS[0] // a revision it does not know, with its newest
+            assert code(answers[1]) == (.Some(fragment.core.mcp.PARSE_ERROR), std.json.Value.Null) // not JSON (and a blank line is no message)
+            assert code(answers[2]) == (.Some(fragment.core.mcp.INVALID_REQUEST), std.json.Value.Null) // a batch
+            assert code(answers[3]) == (.Some(fragment.core.mcp.INVALID_REQUEST), std.json.Value.Null) // an id that is no string or number
+            assert code(answers[4]) == (.Some(fragment.core.mcp.INVALID_REQUEST), js.of(3i64)) // no method
+            assert code(answers[5]) == (.Some(fragment.core.mcp.METHOD_NOT_FOUND), js.of(4i64))
+            assert code(answers[6]) == (.Some(fragment.core.mcp.INVALID_PARAMS), js.of(5i64)) // the client's own answer is not answered; a call names its tool
+            assert code(answers[7]) == (.Some(fragment.core.mcp.INVALID_PARAMS), js.of(6i64)) // arguments are an object
+            assert message(answers[8]).contains("description") // an undescribed operation is no tool
+            assert message(answers[9]).contains("no such operation")
+            assert message(answers[10]).contains("not an object")
+            assert code(answers[11]).0 == .Some(fragment.core.mcp.INVALID_REQUEST) // a line over the limit
+            assert answers[12] == js.obj([("jsonrpc", js.text("2.0")), ("id", js.text("s")), ("result", js.obj([]))]) // and the session goes on
+            assert answers.len() == 13
+
+            // a fragment it cannot read: initialize fails, with the platform's error
+            let answers = session(client, "nope--a2b3", false, [initialize(1, "2025-06-18"), request(2, "tools/list", js.obj([]))])
+            assert answers.len() == 2
+            for a in answers {
+                assert code(a).0 == .Some(fragment.core.mcp.INTERNAL_ERROR)
+                let data = js.at(js.at(a, "error"), "data")
+                assert (js.at(data, "code"), js.at(data, "status")) == (js.text("not_found"), js.of(404i64))
+                assert message(a).contains("nope--a2b3") && message(a).contains("no fragment named")
+            }
+        })
+        assert seen.all({ r => r.method == "GET" }) // nothing was called
+    }
+}
+
+/// A call whose answer was lost may have run: the tool's error says
+/// so, with the id that replays it, and the client's retries reused it.
+test "a call whose answer was lost names its id" {
+    provide { fcli.Host } {
+        let named: std.sync.Mutex<str> = std.sync.Mutex.new("")
+        let seen = hosted(Host.App("editor"), key(), { client =>
+            let answers = session(client, NAME, true, [call(1, "digest", js.obj([]))])
+            let error = js.at(answers[0], "result")
+            assert (js.at(error, "isError"), js.word(refusal_of(answers[0]), "code")) == (js.yes(true), "outcome_unknown")
+            let id = js.word(js.at(error, "structuredContent"), "id")
+            assert text(answers[0]).contains("--id $id")
+            named.with({ mut n => n = id.clone() })
+        })
+        let id = named.into_inner()
+        let tries = posts(seen, "/api/f/$NAME/ops/digest")
+        assert !id.is_empty() && tries.len() == 3 && tries.all({ t => js.word(t, "id") == id }) // the client's retries reuse the call's id
+    }
+}
+
+/// Goal: a reader has the `fragment-search` tool beside the
+/// operations: this fragment's index searched unless its `in` names
+/// others, its answer as the route's, a refusal the tool's error with
+/// the platform's code, an argument the route does not take refused
+/// before anything is sent; a caller with no role has no such tool.
+test "a reader searches through one tool more" {
+    provide { fcli.Host } {
+        let seen = hosted(Host.Reader, key(), { client =>
+            let answers = session(client, NAME, false, [
+                call(1, fragment.core.tools.SEARCH, js.obj([("q", js.text("harbour lantern"))])),
+                call(2, fragment.core.tools.SEARCH, js.obj([("q", js.text("lantern")), ("in", js.list([js.text("notes--m4p7"), js.text(NAME)]))])),
+                call(3, fragment.core.tools.SEARCH, js.obj([("q", js.text("boom"))])),
+                call(4, fragment.core.tools.SEARCH, js.obj([("q", js.text("x")), ("order", js.text("newest"))])),
+            ])
+            assert js.word(js.nth(js.at(js.at(js.at(answers[0], "result"), "structuredContent"), "results"), 0), "fragment") == NAME
+            assert js.at(js.at(answers[2], "result"), "isError") == js.yes(true)
+            assert js.word(refusal_of(answers[2]), "code") == "forbidden"
+            assert code(answers[3]).0 == .Some(fragment.core.mcp.INVALID_PARAMS)
+        })
+        let asked = posts(seen, "/api/search")
+        assert asked.len() == 3 // the refused argument sent nothing
+        assert (js.at(asked[0], "in"), js.at(asked[1], "in")) == (js.list([js.text(NAME)]), js.list([js.text("notes--m4p7"), js.text(NAME)])) // this fragment unless named
+        // an agent acting for someone asks as them: `for`, as `fragment search` does
+        let agent = fragment.cli.api.Signer.Agent(fragment.cli.api.AgentMode { agent: "juniper--k3x9", acting_for: .Some("id:paul") })
+        let seen = hosted(Host.Egress, agent, { client =>
+            let answered = session(client, NAME, false, [call(1, fragment.core.tools.SEARCH, js.obj([("q", js.text("lantern"))]))])
+            assert js.word(js.nth(js.at(js.at(js.at(answered[0], "result"), "structuredContent"), "fragments"), 0), "state") == "denied"
+        })
+        let asked = seq.keep(seen, { r => r.method != "GET" })
+        assert asked.len() == 1 && asked[0].acting_for == .Some("id:paul")
+        let _ = hosted(Host.App("public"), key(), { client =>
+            assert !seq.has(names(session(client, NAME, false, [request(1, "tools/list", js.obj([]))])[0]), fragment.core.tools.SEARCH) // no reader, no search
+        })
+    }
+}
+
+/// Goal: anyone has the `fragment-quote` tool, whatever their role
+/// here: the quote route's question its arguments, its answer the
+/// route's with the line a person reads first, a refusal the tool's
+/// error with the platform's code, arguments the route does not take
+/// refused before anything is sent. Method: a session against a host
+/// answering the route, as a stranger to the fragment.
+test "anyone quotes through one tool more" {
+    provide { fcli.Host } {
+        let speech = js.obj([("items", js.list([js.obj([("key", js.text("elevenlabs:character")), ("units", js.of(60000i64))])]))])
+        let boom = js.obj([("items", js.list([js.obj([("key", js.text("boom"))])]))])
+        let seen = hosted(Host.Ledger, key(), { client =>
+            let answers = session(client, NAME, false, [
+                request(1, "tools/list", js.obj([])),
+                call(2, fragment.core.tools.QUOTE, speech.clone()),
+                call(3, fragment.core.tools.QUOTE, boom.clone()),
+                call(4, fragment.core.tools.QUOTE, js.obj([("items", js.list([js.obj([("key", js.text("fal")), ("unit", js.of(3i64))])]))])),
+                call(5, fragment.core.tools.QUOTE, js.obj([])),
+            ])
+            assert names(answers[0]) == [fragment.core.tools.QUOTE] // a stranger here has the quote alone
+            assert js.at(js.at(js.nth(js.at(js.at(answers[0], "result"), "tools"), 0), "annotations"), "readOnlyHint") == js.yes(true)
+            let q = js.at(answers[1], "result")
+            assert (js.at(q, "isError"), js.at(js.at(q, "structuredContent"), "totalMicros")) == (js.yes(false), js.of(4_800_000i64))
+            assert text(answers[1]).starts_with("about $4.80; you have $95.40 left this month\n{")
+            assert js.at(js.at(answers[2], "result"), "isError") == js.yes(true)
+            assert refusal_of(answers[2]) == js.obj([("code", js.text("budget_used_up")), ("status", js.of(402i64)), ("message", js.text("no credit"))])
+            assert answers.len() == 5
+            for refused in answers[3..] {
+                assert (js.at(js.at(refused, "result"), "isError"), js.word(refusal_of(refused), "code")) == (js.yes(true), "invalid_usage")
+            }
+        })
+        assert posts(seen, "/api/ledger/quote") == [speech, boom] // the arguments as they came; the refused ones sent nothing
+    }
+}
+
+/// Goal: with no fragment named, a client sees the platform's tools,
+/// read-only unless --write, and each call asks the routes the mapping
+/// says, signed as this machine's key: the list, a fragment's status
+/// then its query, and with --write an operation by a fresh id (or the
+/// call's own) and a create. A write without --write is no tool, and a
+/// call whose answer was lost, or that failed, says its id.
+test "with no fragment named it serves the platforms tools" {
+    provide { fcli.Host } {
+        let seen = hosted(Host.Platform, key(), { client =>
+            let read = served(client, .None, false, [
+                initialize(1, "2025-06-18"),
+                request(2, "tools/list", js.obj([])),
+                call(3, fragment.core.tools.agent.LIST, js.obj([])),
+                call(4, fragment.core.tools.agent.QUERY, named("list", [])),
+                call(5, fragment.core.tools.agent.CALL, named("add", [("input", js.obj([("text", js.text("eggs"))]))])),
+                call(6, fragment.core.tools.agent.QUERY, named("add", [])),
+            ])
+            assert js.word(js.at(js.at(read[0], "result"), "serverInfo"), "name") == "fragment"
+            assert js.word(js.at(read[0], "result"), "instructions").contains("Nothing here changes them")
+            assert names(read[1]) == [fragment.core.tools.agent.LIST, fragment.core.tools.agent.DESCRIBE, fragment.core.tools.agent.QUERY, fragment.core.tools.agent.READ, fragment.core.tools.SEARCH, fragment.core.tools.QUOTE]
+            assert text(read[2]) == "$NAME (app, editor): Todo"
+            assert text(read[3]) == r#"{"todos":[{"id":1,"text":"milk"}]}"#
+            assert code(read[4]).0 == .Some(fragment.core.mcp.INVALID_PARAMS) // no write tool without --write
+            assert message(read[4]).contains("--write")
+            assert js.at(js.at(read[5], "result"), "isError") == js.yes(true) // a mutation is no query: the tool's error, in words
+            assert text(read[5]).contains("only reads")
+
+            let wrote = served(client, .None, true, [
+                request(1, "tools/list", js.obj([])),
+                call(2, fragment.core.tools.agent.CALL, named("add", [("input", js.obj([("text", js.text("eggs"))]))])),
+                call(3, fragment.core.tools.agent.CALL, named("add", [("id", js.text("mine-1"))])),
+                call(4, fragment.core.tools.agent.CALL, named("digest", [])),
+                call(5, fragment.core.tools.agent.CREATE, js.obj([("template", js.text("todo")), ("title", js.text("Shopping"))])),
+                call(6, fragment.core.tools.agent.CALL, named("add", [("input", js.obj([("text", js.text("spill"))]))])),
+            ])
+            assert names(wrote[0]).len() == 8 // two tools more
+            assert text(wrote[1]) == r#"{"id":7}"#
+            assert js.at(js.at(wrote[3], "result"), "isError") == js.yes(true)
+            assert text(wrote[3]).contains("It may have run: call it again with id mcp-")
+            assert text(wrote[4]).starts_with("Made todo--n3w1, yours: https://todo--n3w1.x/")
+            // it committed, then failed: its id still named, so calling it again with it runs nothing twice
+            assert text(wrote[5]).starts_with("app_failed: add committed, but the platform refused its effects: no (operation id mcp-")
+        })
+        assert posts(seen, "/api/f/$NAME/reads/list").len() == 1 // read-only, the query alone left
+        let adds = posts(seen, "/api/f/$NAME/ops/add")
+        assert adds.len() == 3 // each write once, and none read-only
+        let id = js.word(adds[0], "id")
+        assert id.starts_with("mcp-") && fragment.proto.valid_op_id(id) // a fresh id
+        assert (js.at(adds[0], "input"), js.word(adds[1], "id"), js.at(adds[1], "input")) == (js.obj([("text", js.text("eggs"))]), "mine-1", js.obj([])) // the call's own id
+        let digests = posts(seen, "/api/f/$NAME/ops/digest")
+        assert !digests.is_empty() && digests.all({ d => js.at(d, "id") == js.at(digests[0], "id") }) // sent again only by its id
+        assert posts(seen, "/api/fragments") == [js.obj([("label", js.text("todo")), ("template", js.text("todo")), ("title", js.text("Shopping"))])]
+        assert seen.all({ r => r.scheme == .Some("Nostr") }) // each request signed with the key, as the CLI's are
+    }
+}
+
+/// The arguments of a call of the fragment's operation `op`, and `more`.
+priv fn named(op: str, more: [(str, std.json.Value)]) -> std.json.Value {
+    let pairs: Vec<(str, std.json.Value)> = [("fragment", js.text(NAME)), ("operation", js.text(op))]
+    for one in more {
+        pairs.push(one.clone())
+    }
+    js.obj(pairs)
+}

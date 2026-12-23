@@ -1,0 +1,301 @@
+/// Which of a CI run's cached builds cargo may take as built
+/// (.github/actions/e2e-build restores and records them, for ci.yml's
+/// `e2e-build`). Cargo takes a crate of ours as built when none of its
+/// sources is newer than its last build's start (the mtime it gives the
+/// build's dep-info), and every file of a fresh checkout is newer than
+/// every cached build. So the builds are cached with a record of the tree
+/// they were built from, each entry of `git ls-tree -r -t` (file, symlink
+/// or directory: its mode, object and path) with the time since which it
+/// has held that object, the start of the first build in the cache's line
+/// that saw it so ("since"). Restoring:
+///
+/// - every entry of the checkout is touched now, after the cache is in
+///   place: newer than any build in it, whenever that cache was saved (a
+///   build saved after this checkout was made, and restored by it, is not
+///   newer than a source it lacks);
+/// - then each entry the record holds as the checkout does is given its
+///   since. A build made at or after that time, in the line of builds that
+///   saved the cache one after another, was made from this very object,
+///   and stays built; one made before it (another feature set's, kept in
+///   the target directory from an older tree) was not, and is rebuilt. A
+///   directory's object moves with anything under it, which a build script
+///   watching it (crates/templates/build.rs) needs.
+///
+/// A since is the build's, not the record's: one time for the whole tree
+/// (the newest build's start) would take every crate that build did not
+/// itself rebuild for stale. Content decides, never a commit's date, which
+/// can be older than builds that lack its change.
+///
+/// Why keep this (tooling review, 2026-10-30): git-restore-mtime has no
+/// Python dependencies, but restores commit dates, not the content/build
+/// relationship above; a change committed before a cached build can look
+/// fresh without having been built. Swatinem/rust-cache is already used;
+/// caching workspace crates there does not repair checkout mtimes. sccache
+/// 0.19.0 with only its GHA backend has 292 normal transitive packages and
+/// cannot cache linker-invoking crates (our CLI, e2e and cell cdylib). Using
+/// dependency caches alone is correct, but gives up first-party build reuse:
+/// a shard's build and sections once overran CI's 20-minute cap (ci.yml's
+/// e2e-shard, lanes/mod.rs). Retain this until a simpler cache's run
+/// proves a shard stays well inside its timeout.
+///
+/// Std alone, no crate: CI compiles this file by itself with `rustc`
+/// before its first cargo build, as no cargo build is to be trusted before
+/// it has run. xtask holds it for its tests alone.
+///
+///   stamp restore <record> <state dir>   after the cache is restored
+///   stamp record <record> <state dir>    after a build that succeeded
+namespace fragment.xtask.stamp
+
+/// The state dir's files, from `restore` to `record`: the record restored
+/// (empty when there was none) and this build's start (seconds).
+priv const PREVIOUS: str = "previous"
+priv const START: str = "start"
+/// Paths per `touch`, within any argument list's limit.
+priv const TOUCH_BATCH: u64 = 500
+
+pub enum StampError {
+    Usage,
+    /// A command that did not run, or ran and failed.
+    Command(str),
+    /// The checkout is not HEAD's tree: the record would not say what was built.
+    Dirty,
+    /// A listing, record or start that does not parse.
+    Malformed(str),
+    Io(str, os.Error),
+}
+
+impl Show for StampError {
+    fn show(me: StampError, mut out: str) {
+        match me {
+            .Usage => out.push("usage: stamp restore|record <record> <state dir>"),
+            .Command(what) => out.push("$what"),
+            .Dirty => out.push("the checkout is not HEAD's tree, which the record describes"),
+            .Malformed(what) => out.push("malformed $what"),
+            .Io(what, e) => out.push("$what: $e"),
+        }
+    }
+}
+
+// CI's entry point; xtask compiles this file for its tests, which run `run`.
+// `blood build fragment.xtask.stamp.main` makes the program.
+pub fn main() {
+    provide { task.Host } {
+        if (try run(std.os.args())) is .Err(e) {
+            os.warn("stamp: $e")
+            os.exit<()>(1)
+        }
+    }
+}
+
+priv fn run(args: [str]) needs { task.All } fails { StampError } {
+    let root = "."
+    if args.len() == 3 && args[0] == "restore" {
+        let r = restore(root, args[1], args[2])?
+        if r.recorded {
+            os.line("${r.unchanged} of ${r.entries} files and directories as the cached builds' tree held them; the rest are new to them")
+        } else {
+            os.line("no record of the cached builds' tree: all ${r.entries} files and directories are new to them")
+        }
+    } else if args.len() == 3 && args[0] == "record" {
+        let n = record_tree(root, args[1], args[2])?
+        os.line("recorded the tree of this build, $n files and directories")
+    } else {
+        fail StampError.Usage
+    }
+}
+
+pub struct Restored {
+    pub entries: u64,
+    pub unchanged: u64,
+    pub recorded: bool,
+}
+
+/// After the cache is restored, before any cargo build: the checkout's
+/// mtimes, as the module says. The record is moved into `state`, with this
+/// build's start, for `record_tree`: a record left beside builds made after
+/// it would say what they were not built from.
+pub fn restore(root: str, record: str, state: str) -> Restored needs { task.All } fails { StampError } {
+    clean(root)?
+    let current = entries(git(root, ["ls-tree", "-r", "-t", "-z", "HEAD"])?)?
+    let kept: Option<Vec<u8>> = match (try files.read(record)) {
+        .Ok(bytes) => .Some(bytes.clone()),
+        .Err(e) if e.kind == os.Kind.NotFound => .None,
+        .Err(e) => fail StampError.Io("read $record", e.clone()),
+    }
+    let recorded = kept.is_some()
+    let before = kept ?? []
+    let since = parse_record(before)?
+    let all: Vec<str> = current.map({ e => path_of(e) })
+    touch(root, .None, all)?
+    let same = 0u64
+    for (at, held) in unchanged(since, current).pairs() {
+        touch(root, .Some(at), held)?
+        same += held.len()
+    }
+    let start = now()
+    files.create_dir_all(state) catch { e => fail StampError.Io("create $state", e) }
+    write(paths.join(state, PREVIOUS), before)?
+    write(paths.join(state, START), std.bytes.of_str("$start"))?
+    if recorded {
+        files.remove_file(record) catch { e => fail StampError.Io("remove $record", e) }
+    }
+    Restored { entries: current.len(), unchanged: same, recorded }
+}
+
+/// After a build that succeeded, before its cache is saved: the record of
+/// the tree it was built from, each entry's since kept from the restored
+/// record where it held the same object, else this build's start.
+pub fn record_tree(root: str, record: str, state: str) -> u64 needs { task.All } fails { StampError } {
+    clean(root)?
+    let current = entries(git(root, ["ls-tree", "-r", "-t", "-z", "HEAD"])?)?
+    let previous = read(paths.join(state, PREVIOUS))?
+    let start = read(paths.join(state, START))?
+    let start: u64 = whole(start) ?? fail StampError.Malformed("start in $state")
+    write(record, next_record(parse_record(previous)?, current, start))?
+    current.len()
+}
+
+/// The number these bytes write.
+priv fn whole(b: [u8]) -> Option<u64> {
+    nums.read_u64(base.trim((try base.utf8(b)).ok()?))
+}
+
+/// The pieces of `listing` between its NULs, but the empty ones.
+priv fn pieces(listing: [u8]) -> Vec<Vec<u8>> {
+    let out = []
+    let from = 0u64
+    for i in 0..listing.len + 1 {
+        if i == listing.len || listing[i] == 0 {
+            if i > from { out.push(listing[from..i].to_vec()) }
+            from = i + 1
+        }
+    }
+    out
+}
+
+/// The entries of `git ls-tree -r -t -z`: `<mode> <type> <object>\t<path>`.
+priv fn entries(listing: [u8]) -> Vec<str> fails { StampError } {
+    let out = []
+    for e in pieces(listing) { out.push(entry(e)?) }
+    out
+}
+
+priv fn entry(bytes: [u8]) -> str fails { StampError } {
+    let text = base.utf8(bytes) catch { _ => fail StampError.Malformed("entry: a path that is not UTF-8") }
+    let well_formed = match base.split_once(text, "\t") { .Some((meta, path)) => meta.split(" ").len() == 3 && !path.is_empty(), .None => false }
+    if !well_formed {
+        fail StampError.Malformed("entry ${base.quoted(text)}")
+    }
+    text
+}
+
+priv fn path_of(entry: str) -> str {
+    base.must(base.split_once(entry, "\t").map({ move pair => let (_, path) = pair; path }), "an entry names its path")
+}
+
+/// A record: `<since> <entry>` for each entry, NUL after each.
+priv fn parse_record(bytes: [u8]) -> Map<str, u64> fails { StampError } {
+    let since: Map<str, u64> = Map.new()
+    // bounded: one turn per entry
+    for line in pieces(bytes) {
+        let space = line.find_index({ b => b == ' ' }) ?? fail bad(line)
+        let at = whole(line[..space]) ?? fail bad(line)
+        since.insert(entry(line[space + 1..])?, at)
+    }
+    since
+}
+
+priv fn bad(line: [u8]) -> StampError {
+    StampError.Malformed("record line ${base.quoted(sh.text(line))}")
+}
+
+/// The paths the record holds as the checkout does, by their since.
+priv fn unchanged(since: Map<str, u64>, current: [str]) -> sorted.Map<u64, Vec<str>> {
+    let by_time: sorted.Map<u64, Vec<str>> = sorted.Map.new()
+    for e in current {
+        if since.get_cloned(e) is .Some(at) {
+            let path = path_of(e)
+            by_time.edit(at, [], { mut paths => paths.push(path.clone()) })
+        }
+    }
+    by_time
+}
+
+priv fn next_record(previous: Map<str, u64>, current: [str], start: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for e in current {
+        let at = previous.get_cloned(e) ?? start
+        out.append_cloned(std.bytes.of_str("$at $e"))
+        out.push(0)
+    }
+    out
+}
+
+/// Touches `paths` (under `root`; a symlink itself, not its target) now, or
+/// at `at`, in seconds since the epoch. `touch -t` and `-h` are POSIX: GNU's
+/// and BSD's (a Mac's) take them alike, read in UTC here.
+priv fn touch(root: str, at: Option<u64>, paths: [str]) needs { task.All } fails { StampError } {
+    for batch in seq.chunks(paths, TOUCH_BATCH) {
+        let cmd = proc.Command.new("touch").current_dir(root).env("TZ", "UTC").arg("-h")
+        if at is .Some(at) {
+            cmd = cmd.arg("-t").arg(touch_time(at))
+        }
+        let status = cmd.arg("--").args(batch).status() catch { e => fail StampError.Io("run touch", e) }
+        if !status.success() {
+            fail StampError.Command("touch ${batch.len()}: $status")
+        }
+    }
+
+}
+
+/// `CCYYMMDDhhmm.SS`, UTC, for `touch -t`.
+priv fn touch_time(secs: u64) -> str {
+    let (y, m, d) = civil((secs / 86_400).to_i64())
+    let s = secs % 86_400
+    "${base.fmt(y, "04")}${base.fmt(m, "02")}${base.fmt(d, "02")}${base.fmt(s / 3600, "02")}${base.fmt(s % 3600 / 60, "02")}.${base.fmt(s % 60, "02")}"
+}
+
+/// The proleptic Gregorian date of a day counted from 1970-01-01 (Howard
+/// Hinnant's `civil_from_days`).
+priv fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468
+    // a day here is never before 1970, so these divide as Euclid's do
+    let era = z / 146_097
+    let doe = z % 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = (doy - (153 * mp + 2) / 5 + 1).to_u32()
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }).to_u32()
+    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+priv fn clean(root: str) needs { task.All } fails { StampError } {
+    let status = proc.Command.new("git").current_dir(root).args(["diff", "--quiet", "HEAD", "--"]).status() catch { e => fail StampError.Io("run git diff", e) }
+    match status.code() {
+        .Some(0) => {},
+        .Some(1) => fail StampError.Dirty,
+        _ => fail StampError.Command("git diff --quiet HEAD: $status"),
+    }
+}
+
+priv fn git(root: str, args: [str]) -> Vec<u8> needs { task.All } fails { StampError } {
+    let out = proc.Command.new("git").current_dir(root).args(args).output() catch { e => fail StampError.Io("run git", e) }
+    if !out.status.success() {
+        fail StampError.Command("git ${std.text.join(args.to_vec(), " ")}: ${base.trim(sh.text(out.stderr))}")
+    }
+    out.stdout.clone()
+}
+
+priv fn now() -> u64 needs { task.All } {
+    os.now_ms() / 1000
+}
+
+priv fn read(path: str) -> Vec<u8> needs { task.All } fails { StampError } {
+    files.read(path) catch { e => fail StampError.Io("read $path", e) }
+}
+
+priv fn write(path: str, bytes: [u8]) needs { task.All } fails { StampError } {
+    files.write(path, bytes) catch { e => fail StampError.Io("write $path", e) }
+}
+

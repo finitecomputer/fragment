@@ -1,0 +1,274 @@
+/// `fake-claude`: Claude Code's stream-json wire, recorded from the real
+/// `claude` and replayed, for the bridge's tests of its `claude` runtime
+/// (tests/claude.rs), and the stub image's Claude Code.
+///
+/// It reads what to do from `fake-claude.json` beside its own executable
+/// (each test copies it into a directory of its own, so tests in parallel
+/// never share one):
+///
+/// - `{"mode": "record", "real": <claude>, "out": <dir>}`: runs the real
+///   `claude` with its own arguments, isolated from its user's settings
+///   and MCP servers (`--setting-sources "" --strict-mcp-config`) and with
+///   no auto memory (a test's directory is inside this repo, whose memory
+///   is its user's), passes every line both ways unchanged, and writes them
+///   in the order they came to `<dir>/<n>.jsonl` (`n` the next free), as
+///   `{"args"}`, then `{"in"}` and `{"out"}` lines, then `{"exit"}`,
+///   scrubbed of the machine (`scrub`). A rate-limit line (the account's
+///   plan) is passed on and never written.
+/// - `{"mode": "replay", "script": <dir>}`: plays `<dir>/<n>.jsonl`, the
+///   next one no process played yet, back: each `in` waits for the next
+///   line of its input, which must be of the same kind (else it exits 3,
+///   saying what it expected); each `out` is written; `sleep_ms` (a
+///   composed script's, never recorded) pauses; `exit` exits. A
+///   session is as Claude Code keeps one: `--session-id` of one whose
+///   transcript is there, and `--resume` of one that is not, fail as the
+///   real one does, and its first message makes its transcript.
+///
+/// - `{"mode": "echo"}`: answers each message `echo: <its words>` (the stub
+///   image's Claude Code, images/stub/Dockerfile).
+///
+/// In record or replay mode each line it is given is appended to
+/// `heard.jsonl` beside it, as it came: what a test reads of what Claude
+/// Code was told. Every process, in any mode, first appends its arguments
+/// there (`{"args": [...]}`).
+///
+/// `claude auth status` and `claude auth login` are as the real ones with
+/// no display: signed in, unless its config says `"signed_out": true` and
+/// no sign-in took `SIGN_IN_CODE` yet. Its config may slow them
+/// (`login_url_after_ms`, `login_exchange_ms`, `status_signed_in_ms`).
+namespace fragment.bridge.tests.support.fake_claude
+
+pub fn main() needs { std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    provide { bridge.Host } {
+        runs(args)
+    }
+}
+
+priv fn runs(args: [str]) needs { bridge.All } {
+    // as the real one says it, which an install reads (FIN-258)
+    if args == ["--version"] {
+        os.line("2.1.316 (Claude Code)")
+        return
+    }
+    let cfg = fragment.bridge.tests.support.fakes.config("fake-claude.json")
+    // signing in, as the real one does with no display (FIN-353): signed
+    // out only when its config says so (`signed_out`), until a sign-in
+    if fragment.bridge.tests.support.fakes.nth(args, 0) == "auth" {
+        let creds = paths.join(os.env("CLAUDE_CONFIG_DIR") ?? ".claude", ".credentials.json")
+        let signed_in = !js.is_true(cfg, "signed_out") || files.is_file(creds)
+        match fragment.bridge.tests.support.fakes.nth(args, 1) {
+            "status" => {
+                if signed_in {
+                    fragment.bridge.tests.support.fakes.pause(cfg, "status_signed_in_ms")
+                }
+                fragment.bridge.tests.support.fakes.say(js.obj([("loggedIn", js.yes(signed_in)), ("authMethod", js.text(if signed_in { "claude.ai" } else { "none" }))]))
+                os.exit<()>(if signed_in { 0 } else { 1 })
+            }
+            "login" => auth_login(cfg, creds),
+            other => base.broken<()>("fake-claude: no auth ${base.quoted(other)}"),
+        }
+    }
+    // what each process was started with, for a test to read (`{"args"}`)
+    fragment.bridge.tests.support.fakes.heard(js.raw_of(js.obj([("args", js.of(args.to_vec()))])))
+    match js.word(cfg, "mode") {
+        "record" => record(args, js.word(cfg, "real"), js.word(cfg, "out")),
+        "replay" => replay(args, js.word(cfg, "script")),
+        "echo" => echo(args),
+        other => base.broken<()>("fake-claude: no mode ${base.quoted(other)}"),
+    }
+}
+
+/// The code its sign-in takes (the stub image's, and the tests'): any other
+/// is invalid, as a mistyped one is.
+pub const SIGN_IN_CODE: str = "the-right-code"
+
+/// `claude auth login` as the real one runs with no display: it says its
+/// URL and waits for a pasted code (no newline after its prompt), takes
+/// `SIGN_IN_CODE` (its credentials written, then it exits), and says any
+/// other is invalid and asks again. Its URL comes in two writes, apart, as
+/// a pipe may deliver it. Its input closed, it waits on (only a kill ends
+/// it: the bridge's tests see that it was killed). Slow where its config
+/// says (`pause`): before its URL, and in a code's exchange. Each code it
+/// reads, it marks (`login-took-a-code` beside it; never the code).
+priv fn auth_login(cfg: std.json.Value, creds: str) needs { bridge.All } {
+    let prompt = "Paste code here if prompted > "
+    fragment.bridge.tests.support.fakes.pause(cfg, "login_url_after_ms")
+    fragment.bridge.tests.support.fakes.out("Opening browser to sign in…\n")
+    fragment.bridge.tests.support.fakes.out("If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&client_id=fa")
+    let _ = task.sleep(os.ms(50))
+    fragment.bridge.tests.support.fakes.out("ke&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&state=fake\n")
+    fragment.bridge.tests.support.fakes.out(prompt)
+    let input = fragment.bridge.tests.support.fakes.Input.new()
+    // bounded by its input: one code per pass
+    while input.read() is .Some(code) {
+        base.sure((try files.write(fragment.bridge.tests.support.fakes.beside("login-took-a-code"), b"")), "its mark")
+        if base.trim(code) == SIGN_IN_CODE {
+            fragment.bridge.tests.support.fakes.pause(cfg, "login_exchange_ms")
+            base.sure((try files.create_dir_all(base.must(paths.parent(creds), "a config dir"))), "its config dir")
+            base.sure((try files.write(creds, b"{}")), "its credentials")
+            fragment.bridge.tests.support.fakes.out("\nLogin successful.\n")
+            os.exit<()>(0)
+        }
+        fragment.bridge.tests.support.fakes.out("Invalid code. Please make sure the full code was copied.\n")
+        fragment.bridge.tests.support.fakes.out(prompt)
+    }
+    // only a kill ends it
+    while task.sleep(os.secs(3600)) {}
+}
+
+/// Where Claude Code keeps a session's transcript, in this working directory.
+priv fn transcript_of(config: str, id: str) -> str needs { bridge.All } {
+    let project = base.map_chars(fragment.bridge.tests.support.fakes.cwd(), { c => if c < 0x80 && std.text.is_alphanumeric(c) { c } else { std.text.Char('-') } })
+    paths.join(paths.join(paths.join(config, "projects"), project), "$id.jsonl")
+}
+
+/// A scripted Claude Code (the stub image's: images/stub/Dockerfile): each
+/// message answered `echo: <its words>` on Claude Code's own stream-json
+/// wire, its session's transcript kept as the real one keeps it (so a
+/// later process resumes it), an interrupt answered.
+priv fn echo(args: [str]) needs { bridge.All } {
+    let id = flag(args, "--session-id") ?? flag(args, "--resume") ?? "echo"
+    let transcript = transcript_of(os.env("CLAUDE_CONFIG_DIR") ?? ".claude", id)
+    let inited = false
+    let input = fragment.bridge.tests.support.fakes.Input.new()
+    // bounded by its input: one line per pass
+    while input.read() is .Some(line) {
+        let got = (try js.parse(line)).ok() ?? std.json.Value.Null
+        match js.word(got, "type") {
+            "user" => {
+                if !files.is_file(transcript) {
+                    let _ = try files.create_dir_all(base.must(paths.parent(transcript), "a project"))
+                    let _ = try files.write(transcript, b"")
+                }
+                let said = match js.at(js.at(got, "message"), "content") {
+                    .Str { value } => value.clone(),
+                    content => std.text.join(seq.filter_map(js.items(content), { c => if js.at(c, "text") is .Str { value } { Option.Some(value.clone()) } else { Option<str>.None } }), " "),
+                }
+                let text = "echo: $said"
+                if !inited {
+                    inited = true
+                    fragment.bridge.tests.support.fakes.say(js.obj([("type", js.text("system")), ("subtype", js.text("init")), ("session_id", js.text(id))]))
+                }
+                fragment.bridge.tests.support.fakes.say(js.obj([
+                    ("type", js.text("assistant")),
+                    ("message", js.obj([("content", js.list([js.obj([("type", js.text("text")), ("text", js.text(text))])]))])),
+                    ("parent_tool_use_id", .Null),
+                ]))
+                fragment.bridge.tests.support.fakes.say(js.obj([("type", js.text("result")), ("subtype", js.text("success")), ("is_error", js.yes(false)), ("result", js.text(text))]))
+            }
+            "control_request" => fragment.bridge.tests.support.fakes.say(js.obj([
+                ("type", js.text("control_response")),
+                ("response", js.obj([("subtype", js.text("success")), ("request_id", js.at(got, "request_id")), ("response", js.obj([]))])),
+            ])),
+            _ => {}
+        }
+    }
+}
+
+priv fn record(args: [str], real: str, out: str) needs { bridge.All } {
+    // recording spends its user's own plan: Haiku 5.5 alone (Paul,
+    // 2026-10-30), by its name or Claude Code's alias for the latest Haiku
+    let model = flag(args, "--model") ?? ""
+    if model != "claude-haiku-5-5" && model != "haiku" {
+        base.broken<()>("fake-claude records only with --model claude-haiku-5-5 or haiku: ${base.quoted(std.text.join(args.to_vec(), " "))}")
+    }
+    let (_, path) = fragment.bridge.tests.support.fakes.next_file(out, "recorded")
+    let cmd = proc.Command.new(real).args(args).args(["--setting-sources", "", "--strict-mcp-config"]).env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+    fragment.bridge.tests.support.fakes.records(.Claude, cmd, path, args, fragment.bridge.tests.support.fakes.Input.new())
+}
+
+/// A recorded line, without the machine it was recorded on: its init's
+/// directories and sockets dropped; a tool input's streamed pieces emptied
+/// (the bridge reads the whole input from its `assistant` line, and a piece
+/// can split a path past scrubbing); its working directory (where its tools
+/// ran) the image's, `/data/work/<agent>`; its home directory `~`; and its
+/// user's name, as a word (a listing's owner), `user`.
+pub fn scrub(v: std.json.Value) -> std.json.Value needs { bridge.All } {
+    let v = v.clone()
+    if js.word(v, "type") == "system" && js.word(v, "subtype") == "init" {
+        for k in ["cwd", "original_cwd", "memory_paths", "messaging_socket_path", "additional_directories"] {
+            let _ = js.drop(mut v, k)
+        }
+    }
+    if js.word(v, "type") == "stream_event" && js.word(js.at(js.at(v, "event"), "delta"), "type") == "input_json_delta" {
+        js.set(mut v, ["event", "delta", "partial_json"], js.text(""))
+    }
+    let home = os.env("HOME") ?? ""
+    (try js.parse(fragment.bridge.tests.support.fakes.unnamed(js.raw_of(v), [home.clone()], home))).ok() ?? v
+}
+
+/// The value of `--<flag>` among `args`.
+priv fn flag(args: [str], name: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == name {
+            return if i + 1 < args.len() { Option.Some(args[i + 1].clone()) } else { Option<str>.None }
+        }
+    }
+    .None
+}
+
+/// What kind of line a wire message is, as the replay matches them.
+priv fn kind(v: std.json.Value) -> str {
+    let response = js.at(v, "response")
+    match js.word(v, "type") {
+        "control_request" => "control_request ${js.word(js.at(v, "request"), "subtype")}",
+        "control_response" => "control_response ${if js.at(js.at(response, "response"), "behavior") is .Str { value } { value.clone() } else { js.word(response, "subtype") }}",
+        t => t.clone(),
+    }
+}
+
+priv fn replay(args: [str], script: str) needs { bridge.All } {
+    let (n, path) = fragment.bridge.tests.support.fakes.next_file(script, "played")
+    let lines = fragment.bridge.tests.support.fakes.recorded("fake-claude", path)
+    // a session as Claude Code keeps one, by its transcript's file
+    let (id, resume) = match (flag(args, "--session-id"), flag(args, "--resume")) {
+        (.Some(id), _) => (id.clone(), false),
+        (_, .Some(id)) => (id.clone(), true),
+        _ => base.broken<(str, bool)>("fake-claude: neither --session-id nor --resume"),
+    }
+    let transcript = transcript_of(base.must(os.env("CLAUDE_CONFIG_DIR"), "CLAUDE_CONFIG_DIR"), id)
+    if resume && !files.is_file(transcript) {
+        os.warn("No conversation found with session ID: $id")
+        fragment.bridge.tests.support.fakes.say(js.obj([("type", js.text("result")), ("subtype", js.text("error_during_execution")), ("is_error", js.yes(true)), ("session_id", js.text(id))]))
+        os.exit<()>(0)
+    }
+    if !resume && files.is_file(transcript) {
+        os.warn("Error: Session ID $id is already in use.")
+        os.exit<()>(1)
+    }
+    let recorded_resume = !lines.is_empty() && js.items(js.at(lines[0], "args")).any({ x => x is .Str { value } && value == "--resume" })
+    if recorded_resume != resume {
+        os.warn("fake-claude: recording $n was made ${if recorded_resume { "resuming" } else { "new" }}, this process ${if resume { "resumes" } else { "is new" }}")
+        os.exit<()>(3)
+    }
+    let input = fragment.bridge.tests.support.fakes.Input.new()
+    for l in lines {
+        let (what, v) = fragment.bridge.tests.support.fakes.line_of(l)
+        match what {
+            "in" => {
+                let .Some(line) = input.next() else {
+                    os.exit<()>(0)
+                    return
+                }
+                let got = (try js.parse(line)).ok() ?? std.json.Value.Null
+                if kind(got) != kind(v) {
+                    os.warn("fake-claude: recording $n expected `${kind(v)}`, got `${kind(got)}`")
+                    os.exit<()>(3)
+                }
+                if js.word(got, "type") == "user" && !files.is_file(transcript) {
+                    base.sure((try files.create_dir_all(base.must(paths.parent(transcript), "a project"))), "its project")
+                    base.sure((try files.write(transcript, b"")), "its transcript")
+                }
+            }
+            "out" => fragment.bridge.tests.support.fakes.say(v),
+            // a composed script's pause: Claude Code slow to answer
+            "sleep_ms" => fragment.bridge.tests.support.fakes.pause(l, "sleep_ms"),
+            "exit" => os.exit<()>(fragment.bridge.tests.support.fakes.code_of(v)),
+            _ => {}
+        }
+    }
+    // as the real one: on until its input closes
+    // bounded by its input
+    while input.read().is_some() {}
+}

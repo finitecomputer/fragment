@@ -1,0 +1,122 @@
+/// What a computer's guest last said of reaching what its agents need
+/// (FIN-1108; docs/computers.md, "The platform's names"), kept on its
+/// Computer for its owner's notice (`ComputerNotice::Unreached`), never
+/// logged naming it: whether public DNS answers where it runs, and when its
+/// own calls to the platform last went unanswered for long. Pure: the
+/// Computer DO keeps one `Reach` and asks `heard` and `notices`.
+namespace fragment.core.computer.reach
+
+/// Its calls went unanswered at least this long before its owner is told:
+/// shorter runs are a deploy's or a reconnect's.
+pub const UNREACHED_MIN_MS: i64 = 5 * 60_000
+/// How long its owner is told of such a run after it ended.
+pub const UNREACHED_TOLD_MS: i64 = 24 * 60 * 60_000
+
+/// What its guest last said, as its Computer keeps it.
+@derive(Default, Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct Reach {
+    /// Public DNS hasn't answered its guest since then, on start `dns_life`
+    /// (its own: another start's guest says anew).
+    @shape.Serde(default: true, omit_empty: true)
+    pub dns_since: Option<i64>,
+    @shape.Serde(default: true)
+    pub dns_life: u64,
+    /// The last run of its calls to the platform that went unanswered at
+    /// least `UNREACHED_MIN_MS`: from, to.
+    @shape.Serde(default: true, omit_empty: true)
+    pub unreached: Option<(i64, i64)>,
+}
+
+impl std.Json for Reach {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field_if(x.dns_since.is_some(), "dnsSince", x.dns_since)
+        o.field("dnsLife", x.dns_life)
+        if x.unreached is .Some((from, to)) {
+            let pair: Vec<i64> = [from, to]
+            o.field("unreached", pair)
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Reach.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let pair: Option<Vec<i64>> = f.or("unreached", .None)?
+        if pair is .Some(p) && p.len() != 2 {
+            fail js.refused(at, "unreached is a pair of times")
+        }
+        Reach {
+            dns_since: f.or("dnsSince", .None)?,
+            dns_life: f.or("dnsLife", 0)?,
+            unreached: pair.map({ move p => (p[0], p[1]) }),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Reach")
+    }
+}
+
+/// One read of its view's report (its query's words, already checked):
+/// its DNS check's word (`ok`, `repinned`, `failing`) and since when it
+/// fails, and the first of its unanswered calls since its last read.
+@derive(Default, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Heard {
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub dns: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub dns_since: Option<i64>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub failed_since: Option<i64>,
+}
+
+pub fn Heard.is_empty(me: Heard) -> bool {
+    me.dns.is_none() && me.failed_since.is_none()
+}
+
+/// A time its guest said, taken only between `UNREACHED_TOLD_MS` before
+/// `now` and `now` (a guest's clock, or its words, are its own: one before
+/// that is that far back, one after it is now).
+priv fn said_at(t: Option<i64>, now: i64) -> Option<i64> {
+    t.filter({ t => t > 0 }).map({ move t => std.num.clamp(t, now.saturating_sub(UNREACHED_TOLD_MS), now) })
+}
+
+/// `self` after its guest's read at `now`, on start `life`, said `h`: a
+/// read that answered ends any run of unanswered calls, which is kept if
+/// it was long.
+pub fn Reach.heard(me: Reach, h: Heard, now: i64, life: u64) -> Reach {
+    let own = me.dns_since.filter({ _ => me.dns_life == life })
+    let dns_since: Option<i64> = match h.dns {
+        .Some("failing") => base.either(base.either(own, said_at(h.dns_since, now)), .Some(now)),
+        .Some(_) => .None,
+        .None => own,
+    }
+    let unreached: Option<(i64, i64)> = match said_at(h.failed_since, now).filter({ from => now.saturating_sub(from) >= UNREACHED_MIN_MS }) {
+        .Some(from) => .Some((from, now)),
+        .None => me.unreached,
+    }
+    Reach { dns_since, dns_life: life, unreached }
+}
+
+/// What its owner is told at `now`, its start `running` (none: asleep):
+/// public DNS failing, while it is, on the start that said so (asleep,
+/// or another start, says nothing of it until its own check does); a
+/// long run of unanswered calls, for `UNREACHED_TOLD_MS` after it ended.
+pub fn Reach.notices(me: Reach, now: i64, running: Option<u64>) -> Vec<fragment.proto.computer.ComputerNotice> {
+    let out: Vec<fragment.proto.computer.ComputerNotice> = []
+    if me.dns_since.filter({ _ => running == .Some(me.dns_life) }) is .Some(since) {
+        out.push(fragment.proto.computer.ComputerNotice.Unreached { dns_since: .Some(since), from: .None, to: .None })
+    }
+    if me.unreached.filter({ pair => now.saturating_sub(pair.1) < UNREACHED_TOLD_MS }) is .Some((from, to)) {
+        out.push(fragment.proto.computer.ComputerNotice.Unreached { dns_since: .None, from: .Some(from), to: .Some(to) })
+    }
+    out
+}
+

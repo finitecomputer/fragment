@@ -1,0 +1,116 @@
+/// `POST /api/search`: one question, asked of several fragments' own
+/// indexes as the signer (docs/api.md, "Search across fragments"). The
+/// meta-brain's search: a parent and its sources, or a person's brains and
+/// their Session Archive, searched as one.
+///
+/// Each fragment named is asked as the signer, all at once, exactly as if
+/// the signer asked it alone: it checks their role, leaves out what it is
+/// forgetting, and answers its own hits (searchable.rs, at the internal
+/// `/search/asked`). The question is embedded once, here, paid by its
+/// asker (an agent's owner), and each fragment searches with that vector.
+/// The hits are merged (fragment_core::across); each fragment's own
+/// answer is also said: searched, no index, denied, missing, or failed.
+/// So this route returns nothing the signer could not have from each
+/// fragment, holds nothing, and adds no index.
+namespace fragment.cell.across
+
+/// A question's body, at most: its words, 32 names and its filters.
+pub const BODY_MAX_BYTES: u64 = 16 * 1024
+
+pub fn route(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, ctx: worker.Context) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // what this fan-out waited on, for its client (`Server-Timing`)
+    let route_t0 = fragment.cell.js.now_ms()
+    let laps = fragment.cell.js.Laps.start()
+    let body = fragment.cell.read_body(req, BODY_MAX_BYTES)?
+    let who = fragment.cell.signer_for(env, req, url, body)?
+    laps.lap("auth")
+    let asked: fragment.proto.search.Across = shape.decode_bytes<fragment.proto.search.Across>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+    fragment.core.across.check(asked) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+    let limit = (asked.limit ?? fragment.proto.search.RESULTS_DEFAULT)
+    let vector = question_vector(env, cfg, who, asked, ctx, mut laps)?
+    // the space the question is in, which an answer's cosines must name
+    let space = vector.clone().map({ move _ => cfg.models.embeddings.search_space() })
+    let semantic = vector.is_some()
+    let inner = "${shape.text(shape.of(fragment.proto.search.Forwarded { query: fragment.core.across.query(asked, .Some(fragment.core.across.asked_limit(limit))), vector }))}"
+    let fanout_t0 = fragment.cell.js.now_ms()
+    let answers = worker.join_all(asked.fragments, { name => {
+        let t0 = fragment.cell.js.now_ms()
+        let res = try ask(env, url, who, name, inner)
+        (res, std.num.max((fragment.cell.js.now_ms() - t0), 0))
+    }
+    })
+    laps.took("fanout", fragment.cell.js.now_ms() - fanout_t0)
+    let frag_ms: Vec<i64> = Vec.with_capacity(answers.len())
+    let fragments = Vec.with_capacity(answers.len())
+    let replies: Vec<fragment.core.across.Reply> = Vec.with_capacity(answers.len())
+    let legs: Vec<Vec<fragment.core.across.Legs>> = Vec.with_capacity(answers.len())
+    // each with its name: `answers` are in the fragments' order
+    let at = 0u64
+    for (answer, ms) in move answers {
+        let name = asked.fragments[at].clone()
+        at += 1
+        frag_ms.push(ms)
+        let reply = match move answer {
+            .Ok((status, bytes)) => fragment.core.across.reached(status, bytes, space),
+            .Err(e) => fragment.core.across.Reply { state: fragment.proto.search.Reached.Failed, message: .Some(e.message()), hits: [], cosines: false, words: .None },
+        }
+        legs.push(seq.numbered(reply.hits).map({ pair => let (i, h) = pair; fragment.core.across.legs(h, i, reply.cosines) }))
+        fragments.push(fragment.proto.search.Asked { name, state: reply.state, message: reply.message.clone() })
+        replies.push(reply)
+    }
+    if !frag_ms.is_empty() {
+        frag_ms.sort_unstable()
+        laps.took("frag_p50", frag_ms[frag_ms.len() / 2])
+        laps.took("frag_max", frag_ms[frag_ms.len() - 1])
+    }
+    fragment.core.across.pool_words(fragment.core.search_index.words_of(asked.q), replies, mut legs)
+    let results: Vec<std.json.Value> = (seq.numbered(fragment.core.across.merge(legs, limit))
+        .map({ pair =>let (i, p) = pair;
+            let hit = replies[p.fragment].hits[p.hit].clone()
+            // each word's score by its own fragment's statistics: pooled here
+            js.drop(mut hit, "words")
+            js.put(mut hit, "fragment", shape.of(asked.fragments[p.fragment]))
+            js.put(mut hit, "rank", shape.of(i + 1))
+            js.put(mut hit, "score", shape.of(p.score))
+            hit
+        }))
+    let resp = worker.Response.from_json(js.obj([
+        ("results", shape.of(results)),
+        ("fragments", shape.of(fragments)),
+        ("semantic", shape.of(if semantic { "on" } else { "off" })),
+    ])) catch { e => fail e.cell() }
+    laps.took("total", fragment.cell.js.now_ms() - route_t0)
+    laps.stamp(resp) catch { e => fail e.cell() }
+}
+
+/// The question's vector (base64, the deployment's space), embedded once
+/// and paid by its asker; none for words alone, on a deployment that
+/// embeds nothing, or when the model refused it (searched by its words).
+priv fn question_vector(env: worker.Env, cfg: fragment.cell.config.Config, who: fragment.cell.routed.Signed, asked: fragment.proto.search.Across, ctx: worker.Context, mut laps: fragment.cell.js.Laps) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if asked.mode == fragment.proto.search.Mode.Lexical || cfg.models.embeddings_refused().is_some() {
+        return .None
+    }
+    let (payer, agent): (Option<str>, Option<str>) = match who.identity.kind {
+        .Agent => (who.identity.owner.clone(), .Some(who.identity.id.clone())),
+        _ => (.Some(who.identity.id.clone()), .None),
+    }
+    let .Some(payer) = payer else { return .None }
+    // after the slot's query prefix, as each child's chunks after its
+    // document prefix (searchable.rs)
+    match fragment.cell.models.embedded(env, [cfg.models.embeddings.question(asked.q)], payer, agent, .None, .Worker(ctx), mut laps)? {
+        .Vectors { vectors, .. } => seq.first(vectors).map({ move v => fragment.core.searchable.vector_b64(v) }),
+        // its status, never the vendor's words, which may echo the query
+        .Refused { status, .. } => {
+            worker.console_warn(shape.text(js.obj([("event", js.text("search.across-unembedded")), ("status", shape.of(status))])))
+            .None
+        }
+    }
+}
+
+/// `name` asked the question as the signer: its status and answer's bytes.
+priv fn ask(env: worker.Env, url: std.url.Url, who: fragment.cell.routed.Signed, name: str, inner: str) -> (u16, Vec<u8>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let routed = fragment.cell.routed.Routed { name: "$name", url: url.clone(), signed: .Some(who.clone()), credential: .None }
+    let resp = routed.ask(env, worker.Method.Post, "/search/asked", .Some(inner.clone()), .None)?
+    let status = resp.status_code()
+    (status, resp.bytes() catch { e => fail e.cell() })
+}

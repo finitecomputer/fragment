@@ -1,0 +1,535 @@
+/// The server: `hyper::server::conn::http1` with its accept loop.
+namespace http
+
+/// A request's head. Its body is read through its `Call`.
+pub struct Request {
+    /// `GET`, as it was written.
+    pub method: str,
+    /// Its path and query, byte for byte (`uri().path_and_query()`).
+    pub target: str,
+    pub headers: Headers,
+    /// `127.0.0.1:51234`; nothing over a Unix socket.
+    pub peer: str,
+}
+
+/// `uri().path()`: also of `http://host/path`, and nothing of `host:port`.
+pub fn Request.path(r: Request) -> str {
+    let whole = match base.split_once(r.target, "?") {
+        .Some((path, _)) => path.clone(),
+        .None => r.target.clone(),
+    }
+    if whole.starts_with("/") || whole == "*" {
+        return whole
+    }
+    match base.split_once(whole, "://") {
+        .Some((_, after)) => match base.split_once(after, "/") {
+            .Some((_, path)) => "/$path",
+            .None => "/",
+        },
+        .None => "",
+    }
+}
+
+/// `uri().query()`: what follows the first `?`.
+pub fn Request.query(r: Request) -> Option<str> {
+    match base.split_once(r.target, "?") {
+        .Some((_, query)) => .Some(query.clone()),
+        .None => .None,
+    }
+}
+
+/// `headers().get(name)`.
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    r.headers.get(name)
+}
+
+/// What a handler answers: `Response<Full<Bytes>>`.
+pub struct Response {
+    pub status: u16,
+    pub headers: Headers,
+    pub body: Vec<u8>,
+    how: How,
+}
+
+@derive(Copy, Eq)
+enum How { Whole, Sent, Unanswered }
+
+/// `Response::builder().status(status)`, with nothing in it yet.
+pub fn response(status: u16) -> Response {
+    Response { status, headers: headers(), body: [], how: .Whole }
+}
+
+/// An answer whose body is `body`, of that `content-type`.
+pub fn respond(status: u16, content_type: str, body: [u8]) -> Response {
+    response(status).header("content-type", content_type).with(body)
+}
+
+/// `.header(name, value)`: one more.
+pub fn Response.header(move r: Response, name: str, value: str) -> Response {
+    r.headers.add(name, value)
+    r
+}
+
+/// `.body(bytes)`.
+pub fn Response.with(move r: Response, body: [u8]) -> Response {
+    r.body = body.to_vec()
+    r
+}
+
+/// What a handler answers that has sent its answer itself, with `begin`, or
+/// has taken the connection.
+pub fn sent() -> Response {
+    Response { how: .Sent, ..response(200) }
+}
+
+/// The connection closes without a word: an answer lost on its way.
+pub fn unanswered() -> Response {
+    Response { how: .Unanswered, ..response(200) }
+}
+
+/// What a server keeps to.
+@derive(Copy)
+pub struct Limits {
+    /// A request's line and headers, in bytes; more is a 431.
+    pub head_bytes: u64 = 417_792,
+    /// Its headers, in number; more is a 431.
+    pub headers: u64 = 100,
+    /// From a request's first byte to its head's last.
+    pub head_ns: u64 = 30_000_000_000,
+    /// From the moment a request is waited for (the connection's start, or
+    /// the last answer's end) to its head's last byte: hyper's
+    /// `header_read_timeout`. `clock.NEVER`: a peer may say nothing for as
+    /// long as its connection lasts.
+    pub wait_ns: u64 = std.u64.MAX,
+    /// A whole connection, whatever it carries; `clock.NEVER` for no limit.
+    pub connection_ns: u64 = std.u64.MAX,
+    /// At once; one more waits, unaccepted, for one of them to end. Each is
+    /// a thread, and a process has about 250
+    /// (`std.tasks.Tasks.carrier_limit()`).
+    pub connections: u64 = 128,
+    pub keep_alive: bool = true,
+    /// How long, once stopped, those under way may still end by themselves.
+    pub grace_ns: u64 = 0,
+}
+
+/// One request being answered.
+pub struct Call {
+    pub request: Request,
+    wire: Wire,
+    rest: Rest,
+    minor: u8,
+    /// It waits for a 100 before it sends its body.
+    expects: bool,
+    /// The connection goes on after this one.
+    keep: bool,
+    /// Its body could not be read, so nor can what follows it.
+    broken: bool,
+    /// The moment this connection ends at.
+    until: u64,
+    /// How the body goes, once `begin` has sent a head.
+    sends: Option<Sends>,
+}
+
+/// The next bytes of the request's body, 0 at its end.
+pub fn Call.read(mut c: Call, mut buf: [u8]) -> u64 needs { task.All } fails { Error } {
+    c.invite()?
+    c.wire.body(mut c.rest, mut buf) catch { e => {
+        c.broken = true
+        fail of_body(e)
+    } }
+}
+
+/// `Limited::new(body, max).collect().await`: all of it, or `.TooLarge`.
+pub fn Call.body(mut c: Call, max: u64) -> Vec<u8> needs { task.All } fails { Error } {
+    if c.rest is .Length { left } && left > max {
+        // refused before it is asked for
+        fail error(.TooLarge, "length limit exceeded")
+    }
+    c.invite()?
+    c.wire.whole(mut c.rest, max) catch { e => {
+        c.broken = true
+        fail of_body(e)
+    } }
+}
+
+/// `body.size_hint().exact()`: its length, when its head told.
+pub fn Call.size(c: Call) -> Option<u64> {
+    match c.rest {
+        .Done => .Some(0),
+        .Length { left } => .Some(left),
+        _ => .None,
+    }
+}
+
+/// The moment its reads and writes end at from now on: `clock.NEVER` for as
+/// long as the connection may last.
+pub fn Call.deadline(c: Call, until: u64) {
+    c.wire.deadline(std.num.min(until, c.until))
+}
+
+/// `100 Continue`, for one that asked, before its body is first read.
+priv fn Call.invite(mut c: Call) needs { task.All } fails { Error } {
+    if c.expects {
+        c.expects = false
+        if c.sends.is_none() {
+            c.wire.write(std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))?
+        }
+    }
+}
+
+/// Sends the head of an answer whose body `write` sends as it goes; `r`'s
+/// own is not looked at. Without a `content-length` it goes in chunks.
+pub fn Call.begin(mut c: Call, r: Response) needs { task.All } fails { Error } {
+    c.start(r, .None, [])?
+}
+
+/// The head, with the body's `first` bytes after it in the same write.
+priv fn Call.start(mut c: Call, r: Response, size: Option<u64>, first: [u8]) needs { task.All } fails { Error } {
+    assert c.sends.is_none()
+    if !headers_ok(r.headers) {
+        fail error(.Malformed, "invalid HTTP header")
+    }
+    if r.headers.says("connection", "close") {
+        c.keep = false
+    }
+    let head: Vec<u8> = []
+    let sends = write_answer(mut head, r.status, r.headers, size, c.request.method, c.minor, c.keep, clock.http_date())
+    if sends is .ToClose {
+        c.keep = false
+    }
+    let sent = try c.wire.send(move head, mut sends, first)
+    c.sends = .Some(sends)
+    sent?
+}
+
+/// A piece of the body, on its way when this returns.
+pub fn Call.write(mut c: Call, bytes: [u8]) needs { task.All } fails { Error } {
+    let sends = c.sends ?? fail error(.Malformed, "a body before its head")
+    let sent = try c.wire.send([], mut sends, bytes)
+    c.sends = .Some(sends)
+    sent?
+}
+
+/// Whether its peer has closed, in a `select`: an answer held open with
+/// nothing to say learns of it here, not by a write. (hyper drops the
+/// handler then; here it goes on until it asks.)
+pub fn Call.peer_gone(mut c: Call, mut w: task.Wait) -> bool needs { task.All } {
+    if c.wire.stream.is_empty() {
+        return true
+    }
+    loop {
+        // what it sends meanwhile is kept for its turn, up to a limit
+        if c.wire.kept.len() >= PIECE * 4 {
+            return false
+        }
+        let piece = Vec.zeroed_u8(PIECE)
+        match c.wire.stream[0].poll_read(mut w, mut piece[0..PIECE]) {
+            .Some(.Ok(n)) => {
+                if n == 0 {
+                    return true
+                }
+                c.wire.kept.push_bytes(piece[0..n])
+            }
+            .Some(.Err(_)) => return true,
+            .None => return false,
+        }
+    }
+}
+
+/// The connection itself, and what had been read past the request: what a
+/// 101 or a CONNECT goes on with; none the second time. The handler answers
+/// `sent()` after, and closes the stream.
+pub fn Call.take(mut c: Call) -> Option<(net.Stream, Vec<u8>)> needs { task.All } {
+    let (stream, kept) = c.wire.take()
+    match move stream {
+        .Some(s) => {
+            s.deadline(clock.NEVER)
+            .Some((move s, kept))
+        }
+        .None => .None,
+    }
+}
+
+/// `serve(listener, handler, stop)`: answers each request with `handle`, in
+/// its connection's own task, until `stop` is true or this task is cancelled:
+///
+///     http.serve(l, stop, http.Limits {}, { mut call => routed(app, mut call) })
+///
+/// It returns once every connection has ended: idle ones at once, the others
+/// within `grace_ns`, after which their tasks are cancelled.
+pub fn serve(l: net.Listener, stop: chan.Watch<bool>, limits: Limits, handle: |mut Call| -> Response from {}) needs { task.All } {
+    // (Not a `task.Jobs`: Blood lets no closure of a forked task hold another
+    // closure, as the one that called `handle` would.)
+    let ended = chan.Queue.new<u64>(0)
+    // a fork takes nothing with it: each finds its connection here
+    let arrived = chan.Queue.new<net.Stream>(0)
+    scope {
+        let open = Vec.new_linear<(u64, std.tasks.Task<(), std.tasks.NoError>)>()
+        let n = 0u64
+        loop {
+            match move came(l, stop, ended, open.len() < limits.connections) {
+                .Conn { s } => {
+                    n += 1
+                    match arrived.try_send(move s) {
+                        .Ok(_) => open.push_linear((n, fork { attend(arrived, n, ended, stop, limits, handle) })),
+                        .Err(.Closed { item }) => item.close(),
+                        .Err(.Full { item }) => item.close(),
+                    }
+                }
+                .Ended { n } => join_one(mut open, n),
+                .Failed => if !task.sleep(ACCEPT_PAUSE_NS) {
+                    break
+                }
+                .Stop => break,
+            }
+        }
+        let until = clock.after(limits.grace_ns)
+        while open.len() > 0 {
+            let gone = task.select({ mut w => match ended.poll(w) {
+                .Some(n) => .Some(n),
+                .None => if w.at(until) { .Some(.None) } else { .None },
+            } }) ?? .None
+            join_one(mut open, gone ?? break)
+        }
+        std.tasks.scope_token().cancel()
+        Vec.drain_with(move open, { move o => {
+            let (_, t) = move o
+            std.tasks.Task.join_ok(move t)
+        } })
+    }
+    ended.free()
+    arrived.free_with({ move s => s.close() })
+}
+
+priv fn join_one(mut open: Vec<(u64, std.tasks.Task<(), std.tasks.NoError>)>, n: u64) needs { task.All } {
+    for i in 0..open.len() {
+        if open[i].0 == n {
+            match (try open.swap_remove(i)) {
+                .Ok(o) => {
+                    let (_, t) = move o
+                    std.tasks.Task.join_ok(move t)
+                }
+                .Err(_) => {}
+            }
+            return
+        }
+    }
+}
+
+enum Came {
+    Conn { s: net.Stream },
+    Ended { n: u64 },
+    /// No descriptor left, most likely: tried again in a while, as
+    /// hyper-util does.
+    Failed,
+    Stop,
+}
+
+/// `takes`: there is room for one more connection.
+priv fn came(l: net.Listener, stop: chan.Watch<bool>, ended: chan.Queue<u64>, takes: bool) -> Came needs { task.All } {
+    let got = task.select<Came>({ mut w => if stop.is(true, w) {
+        .Some(Came.Stop)
+    } else if ended.poll(w) is .Some(.Some(n)) {
+        .Some(Came.Ended { n })
+    } else if !takes {
+        .None
+    } else {
+        match l.poll(mut w) {
+            .Some(.Ok(s)) => .Some(Came.Conn { s: move s }),
+            .Some(.Err(_)) => .Some(Came.Failed),
+            .None => .None,
+        }
+    } })
+    match move got {
+        .Some(c) => c,
+        .None => .Stop,
+    }
+}
+
+priv fn attend(arrived: chan.Queue<net.Stream>, n: u64, ended: chan.Queue<u64>, stop: chan.Watch<bool>, limits: Limits, handle: |mut Call| -> Response from {}) needs { task.All } {
+    match arrived.recv() {
+        .Some(s) => converse(move s, stop, limits, handle),
+        .None => {}
+    }
+    let _ = ended.try_send(n)
+}
+
+priv const ACCEPT_PAUSE_NS: u64 = 50_000_000
+
+/// How a wait for a request ended.
+enum Next {
+    Head { h: AskHead },
+    Refused { bad: Bad },
+    /// Its peer, its time or the server is done.
+    Over,
+}
+
+/// One connection, from its first request to its last.
+priv fn converse(move s: net.Stream, stop: chan.Watch<bool>, limits: Limits, handle: |mut Call| -> Response from {}) needs { task.All } {
+    let peer = s.peer()
+    let until = clock.after(limits.connection_ns)
+    let wire = Wire.new(move s)
+    loop {
+        let kept = match next_head(mut wire, stop, limits, until) {
+            .Head { h } => {
+                let AskHead { method, target, minor, headers, rest, keep, expects } = move h
+                wire.deadline(until)
+                let c = Call { request: Request { method, target, headers, peer: peer.clone() }, wire: move wire, rest, minor, expects, keep: keep && limits.keep_alive, broken: false, until, sends: .None }
+                let r = handle(mut c)
+                let (next, kept) = answered(move c, move r, stop)
+                wire = move next
+                kept
+            }
+            .Refused { bad } => {
+                refuse(wire, bad)
+                part(mut wire)
+                false
+            }
+            .Over => false,
+        }
+        if !kept {
+            break
+        }
+    }
+    wire.free()
+}
+
+/// Waits for a request, as long as it takes, and reads its head.
+priv fn next_head(mut wire: Wire, stop: chan.Watch<bool>, limits: Limits, until: u64) -> Next needs { task.All } {
+    let looked = 0u64
+    let by = std.num.min(until, clock.after(limits.wait_ns))
+    loop {
+        if looked == 0 {
+            wire.used(blank_lines(wire.kept[wire.at..wire.kept.len()]))
+        }
+        let have = wire.have()
+        if head_end(wire.kept[wire.at..wire.kept.len()], looked) is .Some(end) {
+            if end > limits.head_bytes {
+                return .Refused { bad: .TooLarge }
+            }
+            let read = try read_ask(wire.kept[wire.at..wire.at + end], limits.headers)
+            wire.used(end)
+            return match read {
+                .Ok(h) => Next.Head { h },
+                .Err(bad) => Next.Refused { bad },
+            }
+        }
+        if have > limits.head_bytes {
+            return .Refused { bad: .TooLarge }
+        }
+        // a lone CR may be half of an empty line
+        let partial = wire.kept[wire.at..wire.kept.len()]
+        if !may_begin(partial) && !(partial.len == 1 && partial[0] == 13) {
+            return .Refused { bad: .Malformed }
+        }
+        if have > 0 && looked == 0 {
+            by = std.num.min(by, clock.after(limits.head_ns))
+        }
+        looked = have
+        // with nothing said yet, a stop ends it
+        let idle = have == 0
+        let piece = Vec.zeroed_u8(PIECE)
+        let got = task.select({ mut w => if (idle && stop.is(true, w)) || w.at(by) {
+            .Some(0u64)
+        } else {
+            match wire.stream[0].poll_read(mut w, mut piece[0..PIECE]) {
+                .Some(.Ok(n)) => .Some(n),
+                .Some(.Err(_)) => .Some(0u64),
+                .None => .None,
+            }
+        } }) ?? 0
+        if got == 0 {
+            return .Over
+        }
+        wire.kept.push_bytes(piece[0..got])
+    }
+}
+
+/// What hyper says to a head it cannot read.
+priv fn refuse(wire: Wire, bad: Bad) needs { task.All } {
+    let status: u16 = match bad {
+        .Malformed => 400,
+        .UriTooLong => 414,
+        .TooLarge => 431,
+    }
+    let out: Vec<u8> = []
+    let _ = write_answer(mut out, status, headers(), .Some(0), "GET", 1, false, clock.http_date())
+    wire.deadline(clock.after(PART_NS))
+    let _ = try wire.write(out)
+}
+
+/// Sends what the handler answered and has not sent; whether the connection
+/// goes on.
+priv fn answered(move c: Call, move r: Response, stop: chan.Watch<bool>) -> (Wire, bool) needs { task.All } {
+    if stop.get() {
+        c.keep = false
+    }
+    let whole = !(r.how is .Unanswered) && !c.wire.stream.is_empty() && (try c.conclude(r)).is_ok()
+    let Call { wire, rest, keep, broken, sends, .. } = move c
+    if r.how is .Unanswered || wire.stream.is_empty() {
+        return (move wire, false)
+    }
+    let on = whole && keep && !broken && all_sent(sends) && spent(mut wire, rest)
+    if !on && whole {
+        part(mut wire)
+    }
+    (move wire, on)
+}
+
+priv fn all_sent(sends: Option<Sends>) -> bool {
+    match sends {
+        .Some(.Nothing) => true,
+        .Some(.Chunks) => true,
+        .Some(.Exactly { left }) => left == 0,
+        .Some(.ToClose) => false,
+        .None => false,
+    }
+}
+
+priv fn Call.conclude(mut c: Call, r: Response) needs { task.All } fails { Error } {
+    if c.sends.is_none() {
+        // one that said it had sent, and has not, is an answer with no body
+        c.start(r, .Some(r.body.len()), r.body)?
+        return
+    }
+    let _ = c.wire.finish(c.sends ?? .Nothing)?
+}
+
+/// Reads past what the handler left of the request's body, if it is there
+/// already and not much: the connection can go on then.
+priv fn spent(mut wire: Wire, rest: Rest) -> bool needs { task.All } {
+    let rest = rest
+    let piece = Vec.zeroed_u8(PIECE)
+    wire.deadline(clock.now())
+    for _ in 0..8 {
+        if rest is .Done {
+            return true
+        }
+        let _ = wire.body(mut rest, mut piece[0..PIECE]) catch { _ => return false }
+    }
+    rest is .Done
+}
+
+/// How long a connection that ends may still take to hear the last answer.
+priv const PART_NS: u64 = 1_000_000_000
+
+/// Says the end and reads past what the peer still sends, for a while: closed
+/// with that unread, the peer would lose the answer.
+priv fn part(mut wire: Wire) needs { task.All } {
+    if wire.stream.is_empty() {
+        return
+    }
+    wire.deadline(clock.after(PART_NS))
+    if (try wire.stream[0].shutdown_write()).is_err() {
+        return
+    }
+    let piece = Vec.zeroed_u8(PIECE)
+    let left = 64u64
+    while left > 0 {
+        let n = wire.stream[0].read(mut piece[0..PIECE]) catch { _ => return }
+        if n == 0 {
+            return
+        }
+        left -= 1
+    }
+}

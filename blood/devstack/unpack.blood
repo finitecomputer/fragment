@@ -1,0 +1,162 @@
+///! A pinned tarball onto the disk, as the crate `tar` does it
+/// (`Entry::unpack_in`, 0.4.46), its rules and its error words.
+namespace fragment.devstack.node
+
+/// Whether a tarball entry's path lies inside its one directory, `top`.
+fn inside(path: str, top: str) -> bool {
+    let parts = paths.components(path)
+    parts.len() > 0 && parts[0] == top && parts.all({ c => c != "/" && c != ".." && c != "." })
+}
+
+/// Unpacks a verified tarball into `into`; every entry lies under `top`.
+/// Returns how many entries it held.
+fn unpack(bytes: [u8], top: str, into: str) -> u64 needs { os.All } fails { NodeError } {
+    let file = "$top.tar.gz"
+    files.create_dir_all(into) catch { e => fail NodeError.Io { what: "create $into", source: e } }
+    // each entry's header and padding beside what it holds
+    let whole_max = UNPACK_BYTES_MAX + UNPACK_ENTRIES_MAX * 2 * fragment.formats.tar.BLOCK_SIZE
+    let archive = fragment.formats.flate.gz_decode(bytes, whole_max) catch { e => fail NodeError.Unpack { file, detail: e.says.clone() } }
+    let (count, size) = (0u64, 0u64)
+    let entries = fragment.formats.tar.Entries.new()
+    // bounded: UNPACK_ENTRIES_MAX entries and UNPACK_BYTES_MAX bytes
+    loop {
+        let next = entries.next(archive) catch { e => fail NodeError.Unpack { file, detail: e.says.clone() } }
+        let Some(entry) = next else { break }
+        count += 1
+        if count > UNPACK_ENTRIES_MAX {
+            fail NodeError.Unpack { file, detail: "more than $UNPACK_ENTRIES_MAX entries" }
+        }
+        let more = entry.header.size() catch { e => fail NodeError.Unpack { file, detail: e.says.clone() } }
+        size = if more > std.u64.MAX - size { std.u64.MAX } else { size + more }
+        if size > UNPACK_BYTES_MAX {
+            fail NodeError.Unpack { file, detail: "more than $UNPACK_BYTES_MAX bytes" }
+        }
+        // a pax global header names no file
+        if entry.header.entry_type() is .XGlobalHeader {
+            continue
+        }
+        let path = entry.path()
+        if !inside(path, top) {
+            fail NodeError.Unpack { file, detail: "an entry outside $top/: $path" }
+        }
+        let placed = unpack_in(entry, archive, into) catch { e => fail NodeError.Unpack { file, detail: "$path: $e" } }
+        if !placed {
+            fail NodeError.Unpack { file, detail: "tar would not place $path" }
+        }
+    }
+    if count == 0 {
+        fail NodeError.Unpack { file, detail: "no entries" }
+    }
+    count
+}
+
+/// `entry.unpack_in(into)`, with the archive as `unpack` sets it: the mode
+/// bits as packed, less setuid, setgid and sticky; nothing already there is
+/// overwritten (the directory is new). False for an entry that names a way
+/// out of it.
+priv fn unpack_in(entry: fragment.formats.tar.Entry, archive: [u8], into: str) -> bool needs { os.All } fails { base.Oops } {
+    let names = match entry.place() {
+        .Nowhere => return true,
+        .Outside => return false,
+        .At(names) => names,
+    }
+    let to = into.clone()
+    for name in names {
+        to = paths.join(to, name)
+    }
+    let above = paths.parent(to) ?? return false
+    let made = try made_below(into, above)
+    if made is .Err(e) {
+        fail base.oops("failed to create `$above`")
+    }
+    let inner = canonical_inside(into, above)?
+    place(entry, archive, inner, to) catch { e => fail base.oops("failed to unpack `$to`") }
+    true
+}
+
+/// `dir` and what is missing above it, each made inside `into`.
+priv fn made_below(into: str, dir: str) needs { os.All } fails { base.Oops } {
+    let missing: Vec<str> = []
+    let at: Option<str> = .Some(dir.clone())
+    while at is .Some(one) {
+        if (try files.symlink_metadata(one)) is .Ok(_) {
+            break
+        }
+        missing.push(one.clone())
+        at = paths.parent(one)
+    }
+    for one in seq.reversed(missing) {
+        if paths.parent(one) is .Some(above) {
+            let _ = canonical_inside(into, above)?
+        }
+        files.create_dir_all(one) catch { e => fail base.oops("$e") }
+    }
+}
+
+/// `into`'s own name, once `path` is found inside it, links followed.
+priv fn canonical_inside(into: str, path: str) -> str needs { os.All } fails { base.Oops } {
+    let at = files.canonicalize(path) catch { e => fail base.oops("$e while canonicalizing $path") }
+    let whole = files.canonicalize(into) catch { e => fail base.oops("$e while canonicalizing $into") }
+    if !paths.starts_with(at, whole) {
+        fail base.oops("trying to unpack outside of destination path: $whole")
+    }
+    whole
+}
+
+/// The entry itself, at `to`: a folder, a link, or a file with its bytes.
+priv fn place(entry: fragment.formats.tar.Entry, archive: [u8], inner: str, to: str) needs { os.All } fails { base.Oops } {
+    let kind = entry.header.entry_type()
+    if kind is .Directory {
+        place_folder(entry, to) catch { e => fail base.oops("$e") }
+        return
+    }
+    if kind is .Link || kind is .Symlink {
+        let said = entry.link_name_bytes() ?? fail base.oops("hard link listed for $to but no link name found")
+        let target = std.text.from_utf8_lossy(said)
+        if target.is_empty() {
+            fail base.oops("symlink destination for $to is empty")
+        }
+        if kind is .Link {
+            let from = paths.join(inner, target)
+            let _ = canonical_inside(inner, from)?
+            files.hard_link(from, to) catch { e => fail base.oops("$e when hard linking $from to $to") }
+        } else {
+            files.symlink(target, to) catch { e => fail base.oops("$e when symlinking $target to $to") }
+        }
+        return
+    }
+    // a name that ends in a slash is a folder's, in an archive from before ustar
+    if entry.header.as_bytes()[257..265] != b"ustar\x0000" && entry.path().ends_with("/") {
+        place_folder(entry, to) catch { e => fail base.oops("$e") }
+        return
+    }
+    place_file(entry, archive, to) catch { e => fail base.oops("$e") }
+}
+
+priv fn place_folder(entry: fragment.formats.tar.Entry, to: str) needs { os.All } fails { os.Error } {
+    files.create_dir(to) catch { e => {
+        if !(e.kind is .AlreadyExists) || !files.is_dir(to) || files.is_symlink(to) {
+            fail e
+        }
+    } }
+    mode_of(entry, to)?
+}
+
+priv fn place_file(entry: fragment.formats.tar.Entry, archive: [u8], to: str) needs { os.All } fails { os.Error } {
+    let f = files.Open { write: true, create_new: true, ..files.how() }.open(to)?
+    let written = try f.write_all(entry.data(archive))
+    f.close()
+    (move written)?
+    if (try entry.header.mtime()) is .Ok(at) {
+        // the crate writes 0 as 1
+        files.set_modified(to, (if at == 0 { 1u64 } else { at }).to_i64() * 1_000_000_000)?
+    }
+    mode_of(entry, to)?
+}
+
+/// The mode as packed, less setuid, setgid and sticky.
+priv fn mode_of(entry: fragment.formats.tar.Entry, to: str) needs { os.All } fails { os.Error } {
+    if (try entry.header.mode()) is .Ok(mode) {
+        files.set_mode(to, mode & 0o777)?
+    }
+}

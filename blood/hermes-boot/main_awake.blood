@@ -1,0 +1,294 @@
+/// The computer's life once its boot is done: the loop's one pass a second,
+/// and what it follows.
+namespace fragment.hermes_boot
+
+/// What the loop knows of the computer, and when it last looked. A pass
+/// that waits on the platform (`slow`) answers it anew, so one SIGTERM cuts
+/// short changes nothing.
+pub struct Awake {
+    pub agents: Vec<fragment.bridge.runtime.Agent>,
+    pub route: fragment.hermes_boot.hermes.Route,
+    pub credential_env: Vec<str>,
+    pub team: Vec<fragment.hermes_boot.hermes.Teammate>,
+    pub failed_connections: sorted.Set<str>,
+    /// The ready file as it was last written, and the restores it names.
+    pub ready_now: Option<str>,
+    pub published: sorted.Set<(str, str)>,
+    /// The last read of the computer's agents was not answered.
+    pub unread: bool,
+    pub last_sync: os.Instant,
+    pub last_agents: os.Instant,
+    pub last_models: os.Instant,
+    /// Every agent's runtime is read again on its model's cadence.
+    pub last_runtimes: os.Instant,
+}
+
+/// The loop's cadences.
+@derive(Copy)
+pub struct Cadence {
+    /// HERMES_BOOT_MODEL_MS: a test's cadence for reading agent.json again, at least 1 s.
+    pub models_ms: u64,
+    /// HERMES_BOOT_SYNC_MS: the operator's (a test's) cadence, at least 1 s.
+    pub sync_ms: u64,
+    /// HERMES_BOOT_SKILLS_MS: a test's, at least 1 s.
+    pub skills_ms: u64,
+}
+
+pub fn Cadence.read() -> Cadence needs { bridge.All } {
+    Cadence { models_ms: every_named("HERMES_BOOT_MODEL_MS", MODEL_EVERY_MS), sync_ms: every_named("HERMES_BOOT_SYNC_MS", SYNC_EVERY_MS), skills_ms: every_named("HERMES_BOOT_SKILLS_MS", SKILLS_EVERY_MS) }
+}
+
+/// The cadence a variable names, at least 1 s; else `usual`.
+priv fn every_named(name: str, usual: u64) -> u64 needs { bridge.All } {
+    let v = env(name) ?? { return usual }
+    let n = std.num.parse_u64(v) ?? { return usual }
+    std.num.max(n, 1_000)
+}
+
+/// From the boot's end to SIGTERM, then the stop and the exit.
+pub fn follow(app: App, move awake: Awake, owner: str, model: str, gateway: u32, move bridge: Option<proc.Child>, card_timeout_s: u64, screen_idle_ms: u64, screen_idle_every_ms: u64) needs { bridge.All } {
+    let restarts = 0u32
+    let tick = clock.Ticker.new(os.secs(1)).delayed()
+    let every = Cadence.read()
+    // the managed skills: installed now, off the boot's path, then again
+    // every SKILLS_EVERY_MS (HERMES_BOOT_SKILLS_MS: a test's, at least 1 s),
+    // or every minute while the owner has no skills fragment; one install at
+    // a time, and none until the computer has an agent
+    let skills_task = spawn_skills(app, fragment.hermes_boot.agents.hermes(awake.agents), owner)
+    let last_skills = os.Instant.now()
+    // idle desktops: looked at on their cadence, never while held
+    let last_idle_look = os.Instant.now()
+    // bounded by the computer's life: one tick or one signal per pass
+    loop {
+        // SIGTERM first: it means stop now (docs/computers.md)
+        let stopped = task.select({ mut w => if app.term.is(true, w) { .Some(true) } else if tick.poll(mut w) { .Some(false) } else { .None } }) ?? true
+        if stopped {
+            break
+        }
+        if !alive(gateway) {
+            fragment.bridge.log.event("boot.gateway_exited", js.obj([]))
+            stop(gateway, bridge)
+            os.exit<()>(1)
+        }
+        if bridge is .Some(running) {
+            let b = running
+            if (try b.try_wait()) is .Ok(.Some(status)) {
+                restarts += 1
+                fragment.bridge.log.event("boot.bridge_exited", js.obj([("status", js.of(status.code())), ("restarts", js.of(restarts))]))
+                if restarts > BRIDGE_RESTARTS_MAX {
+                    stop(gateway, .None)
+                    fail_boot<()>("the bridge keeps exiting")
+                }
+                bridge = spawn_bridge(card_timeout_s)
+            } else {
+                bridge = .Some(b)
+            }
+        }
+        // the managed skills again: the first as soon as there is an agent to
+        // read them as, then on their cadence (sooner while the owner has no
+        // skills fragment: the shell makes one), never two at once
+        let skills_due = if !skills_task {
+            !fragment.hermes_boot.agents.hermes(awake.agents).is_empty()
+        } else {
+            let found = app.skills_found.with({ mut f => f })
+            !app.skills_running.load(.SeqCst) && last_skills.elapsed() >= os.ms(fragment.hermes_boot.skills.next_install_ms(found, every.skills_ms))
+        }
+        if skills_due {
+            skills_task = spawn_skills(app, fragment.hermes_boot.agents.hermes(awake.agents), owner)
+            last_skills = os.Instant.now()
+        }
+        // a desktop no one uses is stopped (desktop.rs); not while held, so
+        // nothing under /data moves under a hold for it
+        if !app.quiet.paused() && last_idle_look.elapsed() >= os.ms(screen_idle_every_ms) {
+            last_idle_look = os.Instant.now()
+            stop_idle_desktops(app, fragment.hermes_boot.agents.hermes(awake.agents), screen_idle_ms)
+        }
+        // What waits on the platform (each call up to its 15 s), cut short by
+        // SIGTERM: a slow platform never holds the stop. Cut, it is done
+        // again at the next boot (a profile written whole again, a sync
+        // whose commits are keyed by their content).
+        if awake.due(every) {
+            let next = race {
+                signalled(app)
+                slow(app, awake, every, model)
+            }
+            match move next {
+                .Some(a) => awake = move a,
+                .None => break,
+            }
+        }
+    }
+    fragment.bridge.log.event("boot.signal", js.obj([]))
+    stop(gateway, bridge)
+    flush_and_exit()
+}
+
+/// Whether SIGTERM cut this pass short (`follow`'s race). The Rust drops a
+/// pass where it waits; here its call is answered by an error, and it must
+/// go no further than there: nothing said, nothing written.
+pub fn cut() -> bool {
+    std.tasks.scope_cancelled()
+}
+
+/// None once SIGTERM came.
+priv fn signalled(app: App) -> Option<Awake> needs { bridge.All } {
+    let _ = app.term.wait_for({ t => t })
+    .None
+}
+
+/// A pass has something to ask the platform.
+priv fn Awake.due(me: Awake, every: Cadence) -> bool needs { bridge.All } {
+    me.last_agents.elapsed() >= os.ms(AGENTS_EVERY_MS) || me.last_models.elapsed() >= os.ms(every.models_ms) || me.last_sync.elapsed() > os.ms(every.sync_ms)
+}
+
+/// One pass over what waits on the platform: what the loop knows after it.
+priv fn slow(app: App, before: Awake, every: Cadence, model: str) -> Option<Awake> needs { bridge.All } {
+    let me = before.clone()
+    // held, nothing new starts: the next tick after the hold goes does it
+    if app.quiet.paused() {
+        return .Some(me)
+    }
+    app.quiet.begin()
+    // The computer's agents may change while it runs (docs/computers.md).
+    if me.last_agents.elapsed() >= os.ms(AGENTS_EVERY_MS) {
+        me.last_agents = os.Instant.now()
+        match (try app.api.computer(false)) {
+            .Ok(c) => me.read(app, c, every, model),
+            .Err(_) if cut() => {}
+            // once per outage: the next read that answers ends it
+            .Err(e) => if !me.unread {
+                me.unread = true
+                fragment.bridge.log.event("agents.unread", js.obj([("error", js.text("$e"))]))
+            },
+        }
+    }
+    if cut() {
+        return .None
+    }
+    // each agent's model, as its owner last picked it (agent.json),
+    // and its name, as it or its owner last named it
+    if me.last_models.elapsed() >= os.ms(every.models_ms) {
+        me.last_models = os.Instant.now()
+        // and its teammates, as they are named and doing now
+        let (faces, team) = team_of(app.api, me.agents, app.home)
+        me.team = team
+        for (a, face) in seq.zip(me.agents, faces) {
+            if cut() {
+                return .None
+            }
+            if !fragment.hermes_boot.agents.of_hermes(a) {
+                continue
+            }
+            let dir = fragment.bridge.runtime.relay.wire.profile_dir(app.home, a.fragment)
+            let _ = write_config(app.api, a, dir, app.ids, me.route, me.credential_env, face, me.team)
+            if cut() {
+                return .None
+            }
+            write_identity(a, dir, app.ids, face)
+        }
+    }
+    if me.last_sync.elapsed() > os.ms(every.sync_ms) {
+        me.last_sync = os.Instant.now()
+        // another runtime's agent only once the bridge was told it
+        // is ready (the ready file written), and no agent whose
+        // files a restore is syncing: the restore is the one sync
+        // of its files while it runs
+        let running = restoring_now(app)
+        for a in me.agents {
+            if cut() {
+                return .None
+            }
+            let hermes = fragment.hermes_boot.agents.of_hermes(a)
+            if !hermes && !me.published.contains(fragment.hermes_boot.agents.restored_key(a)) || running.contains(a.fragment) {
+                continue
+            }
+            // a Hermes agent's job may have changed: its role with it
+            if sync_own(app.api, a, app.home, app.ids) is .Some(d) && d.pulled > 0 && hermes {
+                let face = try read_face(app.api, a)
+                if cut() {
+                    return .None
+                }
+                write_identity(a, fragment.bridge.runtime.relay.wire.profile_dir(app.home, a.fragment), app.ids, face)
+            }
+        }
+    }
+    app.quiet.done()
+    .Some(me)
+}
+
+/// The agents whose files a restore is syncing (`restore`).
+priv fn restoring_now(app: App) -> sorted.Set<str> {
+    app.restoring.with({ mut r => sorted.Set.of(r.running.keys()) })
+}
+
+/// The computer's agents, read again.
+priv fn Awake.read(mut me: Awake, app: App, c: fragment.bridge.api.Computer, every: Cadence, model: str) needs { bridge.All } {
+    let (home, ids) = (app.home.clone(), app.ids)
+    me.unread = false
+    let here: Vec<fragment.bridge.runtime.Agent> = fragment.hermes_boot.agents.hermes(me.agents).filter({ a => c.agents.any({ n => n.fragment == a.fragment }) })
+    // the deployment's credential names changed (a release):
+    // every profile's config names them, which Hermes reads
+    // at its next start
+    if c.credential_env != me.credential_env {
+        me.credential_env = c.credential_env.clone()
+        // none whose files a restore is syncing (`restore`)
+        let running = restoring_now(app)
+        for a in here {
+            if !running.contains(a.fragment) {
+                let ok = write_profile(app.api, a, home, ids, me.route, me.credential_env, me.team)
+                if cut() {
+                    return
+                }
+                record_credentials_result(mut me.failed_connections, a.fragment, ok)
+            }
+        }
+    }
+    // the deployment's models changed (a release): every
+    // profile names them, which Hermes reads at its next turn
+    if c.models.is_some() && c.models != .Some(me.route.ids.clone()) {
+        me.route = fragment.hermes_boot.hermes.Route.new(model, c.models)
+        fragment.bridge.log.event("profile.model_ids", js.obj([("ids", js.of(me.route.ids))]))
+        for a in here {
+            let face = try read_face(app.api, a)
+            let _ = write_config(app.api, a, fragment.bridge.runtime.relay.wire.profile_dir(home, a.fragment), ids, me.route, me.credential_env, face, me.team)
+            if cut() {
+                return
+            }
+        }
+    }
+    // each new agent's runtime, and every agent's again on
+    // its model's cadence: one that names another runtime
+    // now leaves Hermes as a removed agent does, and one
+    // that names Hermes again is added
+    let again = me.last_runtimes.elapsed() >= os.ms(every.models_ms)
+    if again {
+        me.last_runtimes = os.Instant.now()
+    }
+    let (read, _) = fragment.bridge.driver.with_runtimes(app.api, c.agents.clone(), app.runtime_names, again)
+    if cut() {
+        return
+    }
+    // another runtime's agent new here, switched to it, or
+    // whose last try failed: its own files restored on
+    // their own, and it ready for that runtime once they
+    // are (meanwhile in the roster, its turns held)
+    restore(app, read)
+    // one switched back to Hermes while a restore of its
+    // files runs waits alone (agents.rs, `until_restored`)
+    let now = fragment.hermes_boot.agents.until_restored(me.agents, read, restoring_now(app))
+    let restored = app.restoring.with({ mut r => r.done.clone() })
+    let change = fragment.hermes_boot.agents.diff(fragment.hermes_boot.agents.hermes(me.agents), fragment.hermes_boot.agents.hermes(now))
+    retry_failed_connections(mut change, now, mut me.failed_connections)
+    if !change.is_empty() || ready_needs_publish(now, restored, me.failed_connections, me.ready_now) {
+        let (ready_now, published) = follow_agents(app, change, now, mut me.failed_connections, me.route, me.credential_env, me.team)
+        if cut() {
+            return
+        }
+        me.ready_now = ready_now
+        me.published = published
+    } else {
+        me.published = restored
+    }
+    serve_check(app, now)
+    me.agents = now
+}

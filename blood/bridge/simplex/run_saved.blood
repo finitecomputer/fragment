@@ -1,0 +1,314 @@
+/// What an agent's link keeps on disk (`link.json`) and the words its owner
+/// is told.
+namespace fragment.bridge.simplex.run
+
+/// An agent's `link.json`: its link, the agent it is of (a fragment's name
+/// may come back as another agent's), the computer's start it last ran
+/// in, and the tickets it took (nonce → when it runs out), so none is
+/// taken twice.
+@derive(Eq)
+pub struct Saved {
+    pub identity: str,
+    pub generation: u64,
+    pub link: fragment.bridge.simplex.link.Link,
+    pub used: sorted.Map<str, i64>,
+    /// The files it gave up on (`FILE_WAIT_MS`), each until its receiving
+    /// is cancelled at the core, then settled: only these are ever deleted
+    /// when they arrive anyway, and a message that carries one is posted
+    /// with its note, never waited for again (Alex's review of #610). At
+    /// most `ABANDONED_MAX`: only a settled one is ever let go (the oldest
+    /// first), never a cancel still to be taken; no new file is received
+    /// while those and the files waiting would pass it (`forward`).
+    pub abandoned: sorted.Map<i64, Abandoned>,
+    /// The files it asked its core to receive (`/freceive`) and that have
+    /// not yet arrived, failed or been given up on. Kept across restarts, as
+    /// the core resumes them from its own database: each holds its place
+    /// within `ABANDONED_MAX`, and its message is waited for again however
+    /// its catch-up and a newer message arrive (Alex's review of #612).
+    pub receiving: sorted.Set<i64>,
+    /// The files it sent whose upload has not ended, by the core's id for
+    /// each (its send's answer named it): each one's copy is let go once the
+    /// core says it is sent or failed, or it is given up on
+    /// (`SEND_WAIT_MS`), at most `SENDING_MAX`. Kept across restarts, as the
+    /// core resumes an upload from its own database; a folder in `OUT_DIR`
+    /// that none names is let go as the bridge starts (`sweep_out`).
+    pub sending: sorted.Map<i64, Sending>,
+    /// Its SimpleX chat's name in full (`chat_name`), chosen as its link is
+    /// first bound and written here before the chat is made (`ensure_chat`),
+    /// so a restart makes that same name, never a second chat, and the
+    /// chat is its owner's phone from the first record that could be in it.
+    /// Kept through an unlink: a link again is that chat again.
+    pub chat: Option<str>,
+    /// Handed over to its door (`handover`): from then on its core never
+    /// starts on this computer, until a way back (`back`) places its door's
+    /// newest save here. The ticket it went by (the same one asked again is
+    /// answered again) and when.
+    pub moved: Option<Moved>,
+    /// What a way back brought from its door that its door had taken and
+    /// not sent (its replies' words, and a note for their files, which
+    /// stay with that door): sent once its core is next up, then let go.
+    pub carried: Vec<str>,
+}
+
+impl std.Json for Saved {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("identity", x.identity)
+        o.field("generation", x.generation)
+        o.flat(x.link)
+        o.field_if(!x.used.is_empty(), "used", x.used)
+        o.field_if(!x.abandoned.is_empty(), "abandoned", x.abandoned)
+        o.field_if(!x.receiving.is_empty(), "receiving", x.receiving)
+        o.field_if(!x.sending.is_empty(), "sending", x.sending)
+        o.field_if(x.chat.is_some(), "chat", x.chat)
+        o.field_if(x.moved.is_some(), "moved", x.moved)
+        o.field_if(!x.carried.is_empty(), "carried", x.carried)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Saved.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let identity: str = f.need("identity")?
+        let generation = f.or("generation", 0u64)?
+        let used: sorted.Map<str, i64> = f.or("used", sorted.Map.new())?
+        let abandoned: sorted.Map<i64, Abandoned> = f.or("abandoned", sorted.Map.new())?
+        let receiving: sorted.Set<i64> = f.or("receiving", sorted.Set.new())?
+        let sending: sorted.Map<i64, Sending> = f.or("sending", sorted.Map.new())?
+        let chat: Option<str> = f.or("chat", .None)?
+        let moved: Option<Moved> = f.or("moved", .None)?
+        let carried: Vec<str> = f.or("carried", [])?
+        let link: fragment.bridge.simplex.link.Link = f.rest()?
+        Saved { identity, generation, link, used, abandoned, receiving, sending, chat, moved, carried }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an object")
+    }
+}
+
+/// One of `identity`'s, as its first start finds it: nothing yet linked.
+fn Saved.fresh(identity: str) -> Saved {
+    Saved { identity: identity.clone(), generation: 0, link: fragment.bridge.simplex.link.Link.default(), used: sorted.Map.new(), abandoned: sorted.Map.new(), receiving: sorted.Set.new(), sending: sorted.Map.new(), chat: .None, moved: .None, carried: [] }
+}
+
+/// A link handed over to its door; or its staged identity, never kept here
+/// (`stage`), with what its read found (the same ticket again packs the
+/// same, unread again).
+@derive(Eq)
+pub struct Moved {
+    pub nonce: str,
+    pub at: i64,
+    pub staged: Option<Adoption>,
+}
+
+impl std.Json for Moved {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("nonce", x.nonce)
+        o.field("at", x.at)
+        o.field_if(x.staged.is_some(), "staged", x.staged)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Moved.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let nonce: str = f.need("nonce")?
+        let when: i64 = f.need("at")?
+        let staged: Option<Adoption> = f.or("staged", .None)?
+        Moved { nonce, at: when, staged }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an object")
+    }
+}
+
+/// A file given up on: its cancel still to be taken by the core, or taken.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Abandoned {
+    Cancelling,
+    Settled,
+}
+
+/// Whether a core's answer to a cancel settles it: it took it, or refused
+/// it for good (the file unknown, done, or cancelled already: a store or a
+/// chat error). Its agent's or its database's failures are retried, as is
+/// a cancel it was never sent or never answered.
+pub fn cancel_settled(answer: fragment.bridge.simplex.wire.Resp) -> bool {
+    match answer {
+        .Error { what } => !(what.starts_with("errorAgent") || what.starts_with("errorDatabase")),
+        _ => true,
+    }
+}
+
+/// Whether a core's first start in this life went back in time: the
+/// platform says this start did, and the link last ran in an earlier one.
+pub fn rolled_back(computer: fragment.bridge.api.Computer, saved: Saved) -> bool {
+    computer.rolled_back() && saved.generation < computer.generation
+}
+
+/// An agent fragment's name, as a directory: `<label>--<suffix>`, of
+/// lowercase letters, digits and `-`.
+pub fn dir_name_ok(name: str) -> bool {
+    !name.is_empty() && name.len() <= 96 && std.bytes.of_str(name).all({ b => (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' })
+}
+
+/// The name an agent's SimpleX profile shows: its title, else (it has none,
+/// or none of it is kept) its label, else "Agent"; as the core keeps it
+/// (`wire::valid_name`, its own rule), cut to at most `DISPLAY_NAME_MAX`
+/// bytes (a name's start is a name the core keeps too), so one it takes as
+/// it is (`wire::name_ok`). A label is always one (lowercase letters,
+/// digits and single dashes inside).
+pub fn display_name(title: Option<str>, label: str) -> str {
+    let titled = clean(title ?? "")
+    let labelled = clean(label)
+    let name = if !titled.is_empty() { titled } else if !labelled.is_empty() { labelled } else { "Agent" }
+    assert fragment.bridge.simplex.wire.name_ok(name) // an agent's SimpleX name is one the core takes: {name:?}
+    name
+}
+
+fn clean(s: str) -> str {
+    base.trim_end(fragment.bridge.simplex.wire.cut(fragment.bridge.simplex.wire.valid_name(s), DISPLAY_NAME_MAX), " ")
+}
+
+/// What the owner's SimpleX app is told as the link is made.
+fn greeting(name: str) -> str {
+    "Hi, it's $name. You're linked: write to me here any time, as you would in our chat."
+}
+
+/// What the owner's SimpleX app is told as their old conversation is kept:
+/// the same contact, its new home.
+pub fn moved(name: str) -> str {
+    "Hi, it's $name. I've moved to my new home: write to me here, as before."
+}
+
+/// What its page says when the owner's scan was cut short (`Notice::ScanLost`)
+/// and a new invitation is shown in its place.
+const SCAN_LOST: str = "That scan didn't finish. Scan the new code."
+
+/// What it is told when its message cannot be carried: this link has no
+/// door key (one made before doors, or one a rollback took).
+const NO_DOOR: str = "Your message didn't reach me. Please link SimpleX to me again from your Settings."
+
+/// Reads an agent's `link.json`: none when there is none; one that does
+/// not read, contradicts itself, or is another agent's is set aside (its
+/// directory renamed, kept for whoever runs the computer) and none read.
+pub fn load(dir: str, agent: fragment.bridge.runtime.Agent) -> Option<Saved> needs { bridge.All } {
+    let path = paths.join(dir, LINK_FILE)
+    let text = match (try files.read_to_string(path)) {
+        .Ok(t) => t,
+        .Err(e) => {
+            if e.kind != os.Kind.NotFound {
+                set_aside(dir, "unreadable: $e")
+            }
+            return .None
+        }
+    }
+    match (try whole_link(text)) {
+        .Ok(s) => {
+            if s.identity != agent.identity {
+                set_aside(dir, "another agent's")
+                return .None
+            }
+            // one given up on is received no more, whatever an earlier
+            // write left (Alex's review: it would hold its place for good)
+            let given_up = s.abandoned.keys()
+            let kept = s
+            for id in given_up {
+                let _ = kept.receiving.remove(id)
+            }
+            .Some(kept)
+        }
+        .Err(e) => {
+            set_aside(dir, e.says)
+            .None
+        }
+    }
+}
+
+/// A link's file, its link one that does not contradict itself.
+fn whole_link(text: str) -> Saved fails { base.Oops } {
+    let s: Saved = js.decode(text) catch { e => fail base.oops(js.says(e)) }
+    let _ = fragment.bridge.simplex.link.Link.from_json(s.link.to_json())?
+    s
+}
+
+fn set_aside(dir: str, why: str) needs { bridge.All } {
+    let to = paths.with_file_name(dir, "${paths.file_name(dir) ?? ""}.set-aside-${fragment.bridge.log.now_ms()}")
+    let said = fragment.bridge.simplex.wire.cut(why, 200).clone()
+    fragment.bridge.log.event("simplex.set_aside", js.obj([("dir", js.text(dir)), ("to", js.text(to)), ("why", js.text(said))]))
+    if (try files.rename(dir, to)) is .Err(e) {
+        fragment.bridge.log.event("simplex.set_aside_failed", js.obj([("error", js.text("$e"))]))
+    }
+}
+
+/// The cores' state is the bridge's alone: `dir` (`/data/simplex`) made, and
+/// made 0700, at every start (a save from before this restores it as it
+/// was). The bridge runs as root and an agent as a user of its own (our
+/// Hermes image's `hermes`), so the agent's tools read nothing under it: no
+/// core's keys or databases, no door's key. Its passwordless sudo still
+/// reaches root (docs/computers.md, "Root in our Hermes image").
+pub fn keep_private(dir: str) needs { bridge.All } fails { os.Error } {
+    files.create_dir_all(dir)?
+    files.set_mode(dir, 0o700)?
+}
+
+/// The copies in a link's `OUT_DIR` that none of its sends under way names
+/// let go (one asked as the last life ended, its answer never read), at
+/// most `OUT_SWEEP_MAX` a sweep: run as the link's slot is made, before any
+/// send of this life.
+pub fn sweep_out(dir: str, saved: Saved) needs { bridge.All } {
+    let keep: sorted.Set<str> = sorted.Set.of(seq.map(saved.sending.entries_view(), { e => e.1.folder.clone() }))
+    let entries = files.read_dir(paths.join(dir, OUT_DIR)) catch { _ => return }
+    let gone = 0u64
+    for e in seq.first_of(entries, OUT_SWEEP_MAX) {
+        if keep.contains(e.name) {
+            continue
+        }
+        let removed = if files.is_dir(e.path) { try files.remove_dir_all(e.path) } else { try files.remove_file(e.path) }
+        if removed.is_ok() {
+            gone += 1
+        }
+    }
+    if gone > 0 {
+        fragment.bridge.log.event("simplex.out_swept", js.obj([("dir", js.text(dir)), ("gone", js.of(gone)), ("kept", js.of(keep.len()))]))
+    }
+}
+
+/// Writes an agent's `link.json` whole (a temporary file, synced, renamed).
+pub fn store(dir: str, saved: Saved) needs { bridge.All } fails { os.Error } {
+    files.create_dir_all(dir)?
+    let tmp = paths.join(dir, "$LINK_FILE.tmp")
+    let f = files.create(tmp)?
+    let written = try write_synced(f, std.bytes.of_str(std.json.encode(saved)))
+    f.close()
+    written?
+    files.rename(tmp, paths.join(dir, LINK_FILE))?
+}
+
+fn write_synced(f: files.File, bytes: [u8]) needs { bridge.All } fails { os.Error } {
+    f.write_all(bytes)?
+    f.sync_all()?
+}
+
+/// The agents whose link is bound, as their files say, each with its
+/// SimpleX chat's name when chosen (read at the bridge's start, before any
+/// record: the engine honors their relayed records, and knows their phone,
+/// from the first).
+pub fn linked_on_disk(dir: str, agents: [fragment.bridge.runtime.Agent]) -> Vec<(str, Option<str>)> needs { bridge.All } {
+    let found: Vec<(str, Option<str>)> = []
+    for a in agents {
+        if !dir_name_ok(a.fragment) {
+            continue
+        }
+        let text = files.read_to_string(paths.join(paths.join(dir, a.fragment), LINK_FILE)) ?? ""
+        let s: Saved = js.decode(text) catch { _ => continue }
+        if s.identity == a.identity && (s.link.phase is .Linked { .. }) && s.moved.is_none() {
+            found.push((a.fragment.clone(), s.chat.clone()))
+        }
+    }
+    found
+}

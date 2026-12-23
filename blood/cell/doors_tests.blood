@@ -1,0 +1,16 @@
+/// A connector's binding as it is stored: pure of the storage (the Rust had
+/// no unit test of it).
+namespace fragment.cell.doors
+
+test "slice 4: a door's binding is three words" {
+    let b = Binding.read("door--k8ew scout--k8ew npub1a")?
+    assert b.door == "door--k8ew" && b.agent == "scout--k8ew" && b.identity == "npub1a"
+    assert b.stored() == "door--k8ew scout--k8ew npub1a"
+    for bad in ["", "a", "a b", "a b c d"] {
+        let refused = (try Binding.read(bad)).err()
+        assert refused.map_or(false, { move e => e.message() == "its door binding ${base.quoted(bad)} is not `<door> <agent> <identity>`" })
+    }
+    // two spaces are an empty word between them, as Rust's split says
+    let empty = Binding.read("a  c")?
+    assert empty.agent == ""
+}

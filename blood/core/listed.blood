@@ -1,0 +1,99 @@
+/// Listed records (docs/api.md, "Listed records"): a channel that declares
+/// `listed` puts each member's newest record of the kinds it names on its
+/// members' rows in their lists, so a list says what the people and agents
+/// in each fragment are doing (a chat's agents: working, waiting) without
+/// anyone reading the channel. The fragment keeps each member's newest; the
+/// index outbox that carries a row's face carries them, each row only the
+/// records of the channels its role may read.
+///
+/// The platform never reads what a kind means. As search reads a message
+/// (`search::record_text`), it reads a record's body by the chat's
+/// convention (docs/chat-records.md): its kind is the body's `kind`, a
+/// string, and what a list carries of it is the body's fields the channel
+/// names that are strings, each cut short.
+namespace fragment.core.listed
+
+/// What a list carries of a record: its kind and its listed fields.
+@derive(Eq)
+pub struct Shown {
+    pub kind: str,
+    pub fields: sorted.Map<str, str>,
+}
+
+/// What `decl` lists of a record's body: `None` when the body names no kind
+/// it lists. A listed field that is absent or no string is left out.
+pub fn shown(decl: fragment.proto.ListedDecl, body: std.json.Value) -> Option<Shown> {
+    assert decl.fields.len() <= fragment.proto.limits.LISTED_FIELDS_MAX // a checked manifest's listed fields are bounded
+    let kind = js.at(body, "kind").as_str()?
+    if !decl.kinds.any({ k => k == kind }) {
+        return .None
+    }
+    let fields: sorted.Map<str, str> = sorted.Map.new()
+    for field in decl.fields {
+        if js.at(body, field).as_str() is .Some(text) {
+            fields.insert(field.clone(), cut(text))
+        }
+    }
+    assert fields.values().all({ v => std.text.char_count(v) <= fragment.proto.limits.LISTED_VALUE_MAX_CHARS }) // a listed value is cut to its bound
+    .Some(Shown { kind, fields })
+}
+
+/// At most `LISTED_VALUE_MAX_CHARS` characters of `text`.
+priv fn cut(text: str) -> str {
+    base.first_chars(text, fragment.proto.limits.LISTED_VALUE_MAX_CHARS)
+}
+
+/// A member's newest listed record as the fragment keeps it, and sent it.
+@derive(Eq)
+pub struct Kept {
+    pub shown: Shown,
+    pub seq: i64,
+    pub at: i64,
+}
+
+/// Whether a member's new record of a listed kind is sent to the lists:
+/// when it shows something other than the one sent, or the same once it is
+/// `LISTED_FRESH_MS` newer, so a list tells a poster still at it from one
+/// gone quiet. Back-to-back records that change nothing send nothing, and
+/// a record no newer than the one kept (a rebuild ahead of it) sends
+/// nothing either: a late record never undoes a newer one.
+pub fn moves(kept: Option<Kept>, shown: Shown, seq: i64, at: i64) -> bool {
+    let .Some(kept) = kept else { return true }
+    if seq <= kept.seq {
+        return false
+    }
+    kept.shown != shown || at - kept.at >= fragment.proto.limits.LISTED_FRESH_MS
+}
+
+/// What a kept record shows under `decl` as installed now: nothing when
+/// its kind is listed no more, and only the fields listed still. The copy
+/// may be older than the install (its rebuild failed, or has not run), so
+/// every row is made through this.
+pub fn still(decl: fragment.proto.ListedDecl, kept: Shown) -> Option<Shown> {
+    if !decl.kinds.contains(kept.kind) {
+        return .None
+    }
+    let fields = kept.fields.clone()
+    fields.retain({ field, _ => decl.fields.contains(field) })
+    assert fields.len() <= decl.fields.len() // a record shows the fields listed, at most
+    .Some(Shown { kind: kept.kind.clone(), fields })
+}
+
+/// The listed records a row at `role` carries: of `all` (each with the
+/// role that may read its channel, as the channel's one read check
+/// answered, and the newest first), those its role may read, at most
+/// `LISTED_POSTERS_MAX`.
+pub fn for_role(all: [(fragment.proto.Role, fragment.proto.ListedRecord)], role: fragment.proto.Role) -> Vec<fragment.proto.ListedRecord> {
+    let rows: Vec<fragment.proto.ListedRecord> = seq.first_of(seq.keep(all, { pair => role >= pair.0 }), fragment.proto.limits.LISTED_POSTERS_MAX).map({ pair => pair.1.clone() })
+    assert rows.len() <= fragment.proto.limits.LISTED_POSTERS_MAX // a row carries a bounded number of listed records
+    rows
+}
+
+/// Whether a listed record is one a fragment sends: a list refuses any
+/// other (principal.rs).
+pub fn valid(r: fragment.proto.ListedRecord) -> bool {
+    let fields_valid = r.fields.len() <= fragment.proto.limits.LISTED_FIELDS_MAX
+        && r.fields.pairs().all({ pair => fragment.proto.valid_listed_field(pair.0) && std.text.char_count(pair.1) <= fragment.proto.limits.LISTED_VALUE_MAX_CHARS })
+    fragment.proto.valid_channel_name(r.channel) && fragment.core.npub.is_identity(r.principal) && fragment.proto.valid_listed_kind(r.kind) && fields_valid && r.at >= 0
+}
+

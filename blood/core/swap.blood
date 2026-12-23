@@ -1,0 +1,767 @@
+/// The computer's swap (decisions 22 and 37; Paul, 2026-10-04;
+/// docs/computers.md): a guest finds each credential its agent may use as
+/// a placeholder in a standard environment variable
+/// (`PERPLEXITY_API_KEY=fck_perplexity_<tag>`), so any SDK or CLI sends it
+/// where its provider takes a credential, unmodified, with no header of
+/// ours. The intercept swaps in the real credential when the request goes
+/// to one of that provider's own hosts, in a place its catalog row names
+/// (`catalog::Placement`).
+///
+/// - `fcx_<provider>_<tag>`: a connection (WorkOS Pipes, as the person);
+/// - `fck_<provider>_<tag>`: a key (the operator's, or the person's own).
+///
+/// `<tag>` is a keyed MAC of (computer, agent fragment, provider) under a
+/// key only the platform holds (`TagKey`, derived from its host secret).
+/// So a placeholder names its agent, and no one can make one: the
+/// intercept reads the agent from it, among the agents that run on that
+/// computer now (an agent removed has no tags that verify), and a guest
+/// that leaks one leaks nothing usable from anywhere but that computer.
+namespace fragment.core.swap
+
+/// A connection's placeholder begins so, a key's so.
+pub const CONNECTION_PREFIX: str = "fcx_"
+pub const KEY_PREFIX: str = "fck_"
+/// A tag is this many bytes of its MAC, as lower-case hex.
+pub const TAG_BYTES: u64 = 16
+pub const TAG_HEX: u64 = 2 * TAG_BYTES
+/// The most placeholders one request carries.
+pub const PLACEHOLDERS_MAX: u64 = 4
+/// What the tag key is derived from the host secret with.
+priv const TAG_SALT: [u8; 24] = b"fragment credential tags"
+priv const TAG_INFO: [u8; 2] = b"v1"
+
+/// The key tags are made with: HKDF-SHA256 of a host secret under a label
+/// of its own, so it is never stored, never provisioned apart, and rotates
+/// with the host secret.
+pub struct TagKey { priv v0: [u8; 32] }
+
+impl Show for TagKey {
+    fn show(_me: TagKey, mut out: str) {
+        out.push("TagKey(…)")
+    }
+}
+
+pub fn TagKey.derive(host_secret: str) -> TagKey {
+    assert host_secret.len() >= fragment.core.seal.HOST_SECRET_MIN_BYTES // a host secret is checked before tags are made with it
+    let key = [0u8; 32]
+    base.sure((try fragment.crypto.Hkdf.new(TAG_SALT, base.bytes(host_secret)).expand(TAG_INFO, mut key)), "32 bytes is a valid HKDF-SHA256 length")
+    TagKey { v0: key }
+}
+
+priv fn TagKey.mac(me: TagKey, computer: str, agent: str, provider: str) -> fragment.crypto.Hmac {
+    // NUL-separated: no name holds one, so no two triples MAC alike
+    assert ![computer.clone(), agent.clone(), provider.clone()].any({ s => s.is_empty() || s.contains("\0") }) // a tag names a computer, an agent and a provider
+    let mac = fragment.crypto.Hmac.new(me.v0)
+    for part in [computer.clone(), agent.clone(), provider.clone()] {
+        mac.update(base.bytes(part))
+        mac.update(b"\0")
+    }
+    mac
+}
+
+priv fn TagKey.mac_account(me: TagKey, computer: str, agent: str, provider: str, account: str) -> fragment.crypto.Hmac {
+    // 4 NUL-separated non-empty parts: domain-separated from the 3-part MAC above.
+    assert ![computer.clone(), agent.clone(), provider.clone(), account.clone()].any({ s => s.is_empty() || s.contains("\0") }) // an account tag names a computer, an agent, a provider and an account
+    let mac = fragment.crypto.Hmac.new(me.v0)
+    for part in [computer.clone(), agent.clone(), provider.clone(), account.clone()] {
+        mac.update(base.bytes(part))
+        mac.update(b"\0")
+    }
+    mac
+}
+
+/// The tag of `agent` on `computer` for `provider`.
+pub fn TagKey.tag(me: TagKey, computer: str, agent: str, provider: str) -> str {
+    let made = me.mac(computer, agent, provider).finalize()
+    std.enc.hex_str(made[..TAG_BYTES])
+}
+
+/// The tag of `agent` on `computer` for a specific connected `account` at `provider`.
+pub fn TagKey.account_tag(me: TagKey, computer: str, agent: str, provider: str, account: str) -> str {
+    let made = me.mac_account(computer, agent, provider, account).finalize()
+    std.enc.hex_str(made[..TAG_BYTES])
+}
+
+/// Whether `tag` is that one (in constant time).
+pub fn TagKey.verifies(me: TagKey, computer: str, agent: str, provider: str, tag: str) -> bool {
+    let .Ok(bytes) = try std.enc.hex_decode_vec(tag) else { return false }
+    bytes.len() == TAG_BYTES && me.mac(computer, agent, provider).verify_truncated_left(bytes)
+}
+
+/// Whether `tag` is `agent`'s tag for `account` at `provider` (in constant time).
+pub fn TagKey.verifies_account(me: TagKey, computer: str, agent: str, provider: str, account: str, tag: str) -> bool {
+    let .Ok(bytes) = try std.enc.hex_decode_vec(tag) else { return false }
+    bytes.len() == TAG_BYTES && me.mac_account(computer, agent, provider, account).verify_truncated_left(bytes)
+}
+
+/// The agent among `agents` (those on `computer` now) whose tag for
+/// `provider` this is, under any of `keys` (the current host secret's,
+/// then the previous one's while a rotation is under way).
+pub fn agent_of(keys: [TagKey], computer: str, agents: [str], provider: str, tag: str) -> Option<str> {
+    assert !keys.is_empty() // a tag is verified under at least one key
+    seq.find(agents, { a => keys.any({ k => k.verifies(computer, a, provider, tag) }) }).map({ move s: str => s.clone() })
+}
+
+/// The agent (and optional specific account id) whose tag for `provider`
+/// this is: first checks the 3-part `(computer, agent, provider)` tag
+/// (`None` account, for single-account providers and older guests), then
+/// checks 4-part `(computer, agent, provider, account)` tags across
+/// `accounts` (for multi-account connections).
+pub fn target_of(keys: [TagKey], computer: str, agents: [str], provider: str, accounts: [str], tag: str) -> Option<(str, Option<str>)> {
+    if agent_of(keys, computer, agents, provider, tag) is .Some(agent) {
+        return .Some((agent, .None))
+    }
+    for agent in agents {
+        for account in accounts {
+            if keys.any({ k => k.verifies_account(computer, agent, provider, account, tag) }) {
+                return .Some((agent.clone(), .Some(account.clone())))
+            }
+        }
+    }
+    .None
+}
+
+/// A placeholder, as a guest sends it.
+@derive(Eq, Ord, Hash)
+pub struct Placeholder {
+    /// `fcx_` (a connection's) rather than `fck_` (a key's).
+    pub connection: bool,
+    pub provider: str,
+    pub tag: str,
+}
+
+pub fn Placeholder.new(kind: fragment.proto.computer.ProviderKind, provider: str, tag: str) -> Placeholder {
+    assert fragment.core.catalog.valid_name(provider) && tag.len() == TAG_HEX // a placeholder names a provider and a tag
+    Placeholder { connection: kind == fragment.proto.computer.ProviderKind.Connection, provider: "$provider", tag: "$tag" }
+}
+
+pub fn Placeholder.text(me: Placeholder) -> str {
+    "${if me.connection { CONNECTION_PREFIX } else { KEY_PREFIX }}${me.provider}_${me.tag}"
+}
+
+/// The placeholder, its tag elided: what a log or a refusal names.
+pub fn Placeholder.named(me: Placeholder) -> str {
+    "${if me.connection { CONNECTION_PREFIX } else { KEY_PREFIX }}${me.provider}_…"
+}
+
+/// Where in a request a placeholder was found.
+@derive(Eq, Ord, Hash)
+pub enum Location {
+    /// A header, by its lower-case name.
+    Header(str),
+    /// A query parameter, by its name.
+    Query(str),
+    /// A half of `Authorization: Basic`.
+    Basic(fragment.core.catalog.Half),
+    /// The URL's path, where no credential goes.
+    Path,
+}
+
+priv fn Location.describe(me: Location) -> str {
+    match me {
+        .Header(h) => "the $h header",
+        .Query(q) => "the query parameter $q",
+        .Basic(.User) => "basic auth's user",
+        .Basic(.Password) => "basic auth's password",
+        .Path => "the path",
+    }
+}
+
+priv fn Location.allowed_by(me: Location, p: fragment.core.catalog.Placement) -> bool {
+    match (me, p) {
+        (.Header(h), .Header { name, .. }) => h == name,
+        (.Query(q), .Query { name }) => q == name,
+        (.Basic(a), .Basic { half }) => a == half,
+        _ => false,
+    }
+}
+
+/// Why a request's placeholders are refused, typed: each says what to do
+/// instead.
+@derive(Eq)
+pub enum SwapError {
+    /// A placeholder's prefix followed by no provider and tag.
+    Malformed { at: str },
+    /// A provider the deployment does not offer.
+    NotOffered { placeholder: str },
+    /// A connection's prefix on a key's provider, or the other way.
+    WrongKind { placeholder: str, kind: fragment.proto.computer.ProviderKind },
+    /// Sent to a host that is not its provider's.
+    WrongHost { placeholder: str, host: str, hosts: Vec<str> },
+    /// In a place its provider does not take its credential.
+    WrongPlace { placeholder: str, at: str, places: Vec<str> },
+    /// More than one placeholder, or more than the placeholder, in one
+    /// place that takes a credential alone.
+    NotAlone { at: str },
+    /// More than `PLACEHOLDERS_MAX` placeholders.
+    TooMany(u64),
+    /// An operator key on a call its row denies (`catalog::Deny`), named
+    /// as the row names it.
+    Denied { placeholder: str, call: str },
+    /// An operator key that denies calls, on a path its row can't read
+    /// plainly (`plain_segments`), which a vendor might read as one.
+    Unplain { placeholder: str },
+}
+
+pub fn SwapError.code(me: SwapError) -> fragment.proto.ErrorCode {
+    match me {
+        // a token is never sent to a host it was not made for, nor a
+        // shared key on a call that reaches its whole account
+        .WrongHost { .. } | .Denied { .. } | .Unplain { .. } => fragment.proto.ErrorCode.Forbidden,
+        _ => fragment.proto.ErrorCode.InvalidRequest,
+    }
+}
+
+impl Show for SwapError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Malformed { at } => out.push("a placeholder in $at is malformed (fcx_<provider>_<tag> or fck_<provider>_<tag>, as its environment variable holds it)"),
+            .NotOffered { placeholder } => out.push("$placeholder names a provider this deployment does not offer"),
+            .WrongKind { placeholder, kind } => out.push("$placeholder has the wrong prefix: the provider is a ${kind.name()}"),
+            .WrongHost { placeholder, host, hosts } => out.push("$placeholder is for ${std.text.join(hosts, ", ")}, not $host"),
+            .WrongPlace { placeholder, at, places } => out.push("$placeholder goes in ${std.text.join(places, " or ")}, not $at"),
+            .NotAlone { at } => out.push("$at takes one placeholder, alone"),
+            .TooMany(n) => out.push("at most $PLACEHOLDERS_MAX placeholders a request, not $n"),
+            .Denied { placeholder, call } => out.push("$placeholder is a key every agent shares, so it is never sent on $call: that call reaches the whole account"),
+            .Unplain { placeholder } => out.push("$placeholder goes only on a path read plainly: no encoded / or \\, no ;, leftover %, space or control byte, and no . or .. segment"),
+        }
+    }
+}
+
+priv fn token_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+/// The placeholders in `text`, each with where it starts and ends. A
+/// placeholder begins with its prefix where no token byte comes before it
+/// (so one inside a longer token, a JWT's say, is none), then a provider's
+/// name and `_`, and ends where no token byte comes after it. One so begun
+/// whose tag is not 32 lower-case hex is malformed (cut short, or run on):
+/// refused, never sent on as it is.
+priv fn tokens(text: str, at: Location) -> Vec<(u64, u64, Placeholder)> fails { SwapError } {
+    let bytes = base.bytes(text)
+    let out: Vec<(u64, u64, Placeholder)> = []
+    let i = 0u64
+    // bounded by the text: each pass moves past a match or ends
+    while (try text[i..].find("fc")).ok() is .Some(off) {
+        let start = i + off
+        i = start + 2
+        let rest = text[start..]
+        let connection = rest.starts_with(CONNECTION_PREFIX)
+        if !(connection || rest.starts_with(KEY_PREFIX)) || (start > 0 && token_byte(bytes[start - 1])) {
+            continue
+        }
+        let body = rest[CONNECTION_PREFIX.len()..]
+        let name_len = run(body, { b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+        let provider = body[..name_len]
+        let after = body[name_len..]
+        // a candidate is a prefix, a provider's name and `_`; past that, a
+        // tag that is not one is a placeholder cut short
+        if !fragment.core.catalog.valid_name(provider) || !after.starts_with("_") {
+            continue
+        }
+        let tag_len = run(after[1..], { b => std.text.is_ascii_hexdigit(b) && !std.text.is_ascii_upper(b) })
+        let end = start + CONNECTION_PREFIX.len() + name_len + 1 + tag_len
+        if tag_len != TAG_HEX || (end < bytes.len() && token_byte(bytes[end])) {
+            fail SwapError.Malformed { at: at.describe() }
+        }
+        out.push((start, end, Placeholder { connection, provider: "$provider", tag: "${after[1..1 + tag_len]}" }))
+        i = end
+    }
+    out
+}
+
+/// How many of the bytes `text` starts with `f` holds for.
+priv fn run(text: str, f: (u8) -> bool) -> u64 {
+    let n = 0u64
+    for b in base.bytes(text) {
+        if !f(b) {
+            break
+        }
+        n += 1
+    }
+    n
+}
+
+/// `Authorization: Basic`'s `(user, password)`, when the value is one.
+priv fn basic_of(value: str) -> Option<(str, str)> {
+    let (scheme, rest) = base.split_once(base.trim(value), " ")?
+    if !std.text.eq_ignore_ascii_case(scheme, "basic") {
+        return .None
+    }
+    let decoded = (try base64.decode(base.trim(rest))).ok()?
+    let text = (try decoded.to_str()).ok()?
+    base.split_once(text, ":")
+}
+
+/// A query string's pieces: each raw `name=value` and its decoded pair.
+priv fn query_pieces(query: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for piece in query.split("&") {
+        if piece.is_empty() {
+            continue
+        }
+        let pairs = forms.pairs(base.bytes(piece))
+        let (k, v) = if pairs.is_empty() { ("", "") } else { pairs[0].clone() }
+        out.push((piece.clone(), k, v))
+    }
+    out
+}
+
+/// One placeholder found, and where.
+@derive(Eq)
+priv struct Found {
+    priv placeholder: Placeholder,
+    priv at: Location,
+    /// The place holds the placeholder alone (a header may hold a scheme
+    /// word beside it: `Bearer fck_…`).
+    priv alone: bool,
+}
+
+/// A request as the swap reads it: its headers (names lower case), its
+/// raw query string and its path.
+@derive(Eq)
+pub struct Outgoing {
+    pub headers: Vec<(str, str)>,
+    pub query: Option<str>,
+}
+
+/// A request's swap, planned: the placeholders it carries, each checked
+/// against the catalog (its provider offered, its kind's prefix, the host
+/// its provider's, the place one its provider takes), the distinct ones
+/// in `wanted`, in the order they appear.
+@derive(Eq)
+pub struct Plan {
+    priv found: Vec<Found>,
+    pub wanted: Vec<Placeholder>,
+}
+
+/// The placeholders of one place, `text`, onto `found`.
+priv fn add(mut found: Vec<Found>, text: str, at: Location) fails { SwapError } {
+    let t = tokens(text, at)?
+    let alone = t.len() == 1 && t[0].0 == 0 && t[0].1 == text.len()
+    for (_, _, placeholder) in t {
+        found.push(Found { placeholder: placeholder.clone(), at: at.clone(), alone })
+    }
+}
+
+/// The halves of a header's value, when it is `Authorization: Basic`.
+priv fn halves(name: str, value: str) -> Option<(str, str)> {
+    if name == "authorization" { basic_of(value) } else { .None }
+}
+
+/// Every placeholder in a request's `headers`, `query` and `path`, where
+/// it is: a malformed one refused.
+priv fn scan(headers: [(str, str)], query: Option<str>, path: str) -> Vec<Found> fails { SwapError } {
+    let all: Vec<Found> = []
+    for (name, value) in headers {
+        assert name == std.text.ascii_lower_str(name) // header names are read lower case
+        match halves(name, value) {
+            .Some((user, password)) => {
+                add(mut all, user, Location.Basic(fragment.core.catalog.Half.User))?
+                add(mut all, password, Location.Basic(fragment.core.catalog.Half.Password))?
+            }
+            .None => add(mut all, value, Location.Header(name.clone()))?,
+        }
+    }
+    for (_, name, value) in query_pieces((query ?? "")) {
+        add(mut all, value, Location.Query(name.clone()))?
+    }
+    add(mut all, path, Location.Path)?
+    all
+}
+
+/// The distinct placeholders a request carries, in the order they appear,
+/// before any is checked against a catalog: a person's Vault names its
+/// own (`vault`), so the swap asks it before planning (`Plan::of`).
+pub fn found(headers: [(str, str)], query: Option<str>, path: str) -> Vec<Placeholder> fails { SwapError } {
+    let distinct: Vec<Placeholder> = []
+    for f in scan(headers, query, path)? {
+        if !distinct.contains(f.placeholder) {
+            distinct.push(f.placeholder.clone())
+        }
+    }
+    if distinct.len() > PLACEHOLDERS_MAX {
+        fail SwapError.TooMany(distinct.len())
+    }
+    distinct
+}
+
+/// Each wanted placeholder's secret among those resolved for its request
+/// (the Computer's, then the Vault's), matched by the whole placeholder: a
+/// connection's and a Vault secret's may share a name and a tag
+/// (`Catalog::named`), never a secret. One resolved to nothing is left out.
+pub fn resolved(wanted: [Placeholder], answered: [(Placeholder, str)]) -> sorted.Map<Placeholder, str> {
+    let out: sorted.Map<Placeholder, str> = sorted.Map.new()
+    for w in wanted {
+        if seq.find(answered, { pair => pair.0 == w && !pair.1.is_empty() }) is .Some((_, s)) {
+            out.insert(w.clone(), s.clone())
+        }
+    }
+    out
+}
+
+/// Whether `s` is a credential the swap may place: printable ASCII, a
+/// space only inside (no line break, so it never adds a header).
+priv fn credential_ok(s: str) -> bool {
+    !s.is_empty() && base.bytes(s).all({ b => (b >= 0x20 && b <= 0x7e) }) && !s.starts_with(" ") && !s.ends_with(" ")
+}
+
+/// Headers some servers read a request's method from instead of its own
+/// (`X-HTTP-Method-Override: GET` on a POST): a row's `deny` reads each.
+priv const METHOD_OVERRIDES: [str; 3] = ["x-http-method-override", "x-http-method", "x-method-override"]
+
+/// A request's path as a row's `deny` reads it: each segment
+/// percent-decoded, an empty one (a doubled or a trailing `/`) dropped.
+/// `None` when it can't be read plainly, so a vendor might read it as
+/// another path: a segment holding a `/` or `\` (encoded), a `;`, a `%`
+/// left after decoding, a space or a control byte, or a `.` or `..`
+/// segment.
+priv fn plain_segments(path: str) -> Option<Vec<Vec<u8>>> {
+    let out: Vec<Vec<u8>> = []
+    for raw in path.split("/") {
+        let s = fragment.core.site.percent_decoded(base.bytes(raw))
+        if s == b"." || s == b".." || s.any({ b => seq.has(b"/\\;%", b) || b <= ' ' || b == 0x7f }) {
+            return .None
+        }
+        if !s.is_empty() {
+            out.push(s)
+        }
+    }
+    .Some(out)
+}
+
+/// A request as a row's `deny` and `charges` read it (`Deny::matches`):
+/// its method and any a header overrides it with, and its path's plain
+/// segments; none when the path can't be read plainly.
+pub fn call_of(method: str, headers: [(str, str)], path: str) -> Option<(Vec<str>, Vec<Vec<u8>>)> {
+    let segments = plain_segments(path)?
+    let methods: Vec<str> = [method.clone()]
+    for (n, v) in headers {
+        if seq.has(METHOD_OVERRIDES, n) {
+            methods.push(base.trim(v))
+        }
+    }
+    .Some((methods, segments))
+}
+
+/// A call the platform makes for its own agent (`PlatformEgress`'s
+/// `vendor` route), which holds no placeholder: the one operator row that
+/// takes `host`, its placeholder, and the header a guest's would ride in,
+/// in that row's first header placement. Planned with that header
+/// (`Plan::of`), the call is denied, placed, hidden and charged as a
+/// guest's is. Its tag names no agent: the platform knows which it is.
+pub fn platform_call(catalog: fragment.core.catalog.Catalog, host: str) -> (fragment.core.catalog.Provider, Placeholder, (str, str)) fails { base.Oops } {
+    let rows: Vec<fragment.core.catalog.Provider> = seq.keep(catalog.providers(), { p => p.kind == fragment.proto.computer.ProviderKind.Operator && p.takes(host).is_some() })
+    let row = match rows.len() {
+        1 => rows[0].clone(),
+        0 => fail base.oops("no operator key is for $host"),
+        _ => fail base.oops("more than one operator key is for $host"),
+    }
+    let header = seq.find_map(row.placements, { pl => match pl {
+        .Header { name, format } => .Some((name.clone(), format.clone())),
+        _ => .None,
+    }
+    })
+    let (name, format) = (header ?? fail base.oops("${row.name}'s key goes in no header"))
+    let placeholder = Placeholder.new(fragment.proto.computer.ProviderKind.Operator, row.name, std.text.repeat("0", TAG_HEX))
+    let value = filled(format, placeholder.text())
+    (row, placeholder, (name.clone(), value))
+}
+
+/// A header's `format` around a credential: its first `{}` is where.
+priv fn filled(format: str, credential: str) -> str {
+    let .Some((before, after)) = base.split_once(format, "{}") else { return format.clone() }
+    "$before$credential$after"
+}
+
+/// Reads `headers`, `query` and `path` of a `method` request to
+/// `host`. A request with no placeholder plans nothing, and goes on as
+/// it came.
+pub fn Plan.of(method: str, headers: [(str, str)], query: Option<str>, path: str, catalog: fragment.core.catalog.Catalog, host: str) -> Plan fails { SwapError } {
+    let found = scan(headers, query, path)?
+    let wanted: Vec<Placeholder> = []
+    let places: Vec<Location> = []
+    for f in found {
+        let text = f.placeholder.named()
+        // its kind's row; else another of its name, to say it is the wrong kind
+        let row = base.either(catalog.named(f.placeholder.provider, f.placeholder.connection), catalog.get(f.placeholder.provider))
+        let p = (row ?? fail SwapError.NotOffered { placeholder: text.clone() })
+        if (p.kind == fragment.proto.computer.ProviderKind.Connection) != f.placeholder.connection {
+            fail SwapError.WrongKind { placeholder: text, kind: p.kind }
+        }
+        // a host under a connection's account host is planned here; the
+        // computer holds it to the account's own (`AccountHost::of_metadata`)
+        if p.takes(host).is_none() {
+            fail SwapError.WrongHost { placeholder: text, host: "$host", hosts: p.where_taken() }
+        }
+        if !p.placements.any({ pl => f.at.allowed_by(pl) }) {
+            fail SwapError.WrongPlace { placeholder: text, at: f.at.describe(), places: p.placements.map(fragment.core.catalog.Placement.describe) }
+        }
+        // a query parameter and a half of basic auth are the credential
+        // alone; a header is its format, which may hold more
+        let alone_needed = !(f.at is .Header(_))
+        if places.contains(f.at) || (alone_needed && !f.alone) {
+            fail SwapError.NotAlone { at: f.at.describe() }
+        }
+        // a key every agent shares never goes on a call its row denies,
+        // by its method or one a header overrides it with; and a call
+        // its charges price is one they read plainly, so no spelling
+        // of a path goes uncharged (FIN-616)
+        if p.kind == fragment.proto.computer.ProviderKind.Operator && !(p.deny.is_empty() && p.charges.is_empty()) {
+            let (methods, segments) = (call_of(method, headers, path) ?? fail SwapError.Unplain { placeholder: text.clone() })
+            if p.deny.find({ d => methods.any({ m => d.matches(m, segments) }) }) is .Some(d) {
+                fail SwapError.Denied { placeholder: text, call: "$d" }
+            }
+        }
+        places.push(f.at.clone())
+        if !wanted.contains(f.placeholder) {
+            wanted.push(f.placeholder.clone())
+        }
+    }
+    if wanted.len() > PLACEHOLDERS_MAX {
+        fail SwapError.TooMany(wanted.len())
+    }
+    Plan { found, wanted }
+}
+
+pub fn Plan.is_empty(me: Plan) -> bool {
+    me.wanted.is_empty()
+}
+
+/// What an answer to this request must never show its guest: each
+/// operator key it carried, by its provider's name, as a Vault's fills
+/// are named (a vendor may echo what it was sent). Where one went as a
+/// half of basic auth, the header's base64 is named too, which a short
+/// key's own spellings would not name. A connection's token and an own
+/// key are its agent's owner's, not the operator's; a Vault's fills are
+/// named apart, as the Vault answers them. `out` is `apply`'s, with
+/// `secrets`.
+pub fn Plan.operator_keys(me: Plan, catalog: fragment.core.catalog.Catalog, secrets: sorted.Map<Placeholder, str>, out: Outgoing) -> Vec<(str, str)> {
+    let hidden: Vec<(str, str)> = []
+    for f in me.found {
+        let operator = (catalog.named(f.placeholder.provider, f.placeholder.connection) is .Some(row) && row.kind == fragment.proto.computer.ProviderKind.Operator)
+        if !operator {
+            continue
+        }
+        let .Some(secret) = secrets.get(f.placeholder) else { continue }
+        hide(mut hidden, f.placeholder.provider, secret)
+        if (f.at is .Basic(_)) {
+            hide(mut hidden, f.placeholder.provider, basic_sent(out) ?? "")
+        }
+    }
+    hidden
+}
+
+/// One more value to hide, by its provider's name: none empty, none twice.
+priv fn hide(mut hidden: Vec<(str, str)>, name: str, value: str) {
+    if !value.is_empty() && !hidden.any({ pair => pair.0 == name && pair.1 == value }) {
+        hidden.push((name.clone(), value.clone()))
+    }
+}
+
+/// The base64 a request's `Authorization: Basic` went out with.
+priv fn basic_sent(out: Outgoing) -> Option<str> {
+    let header = seq.find(out.headers, { pair => pair.0 == "authorization" })
+    let .Some((_, value)) = header else { return .None }
+    (try value.strip_prefix("Basic ")).ok().map({ move s => s.clone() })
+}
+
+/// The request with each placeholder's credential in its place: a
+/// header is its placement's format around the secret, a query
+/// parameter the secret (percent-encoded), a half of basic auth the
+/// secret (the other half as it came). Everything else goes as it came.
+/// Every wanted placeholder is in `secrets`, each printable ASCII: a
+/// token, or a Vault's value with a space inside, where its person's
+/// place carries one (`vault::check`; a query's is encoded).
+pub fn Plan.apply(me: Plan, headers: [(str, str)], query: Option<str>, catalog: fragment.core.catalog.Catalog, secrets: sorted.Map<Placeholder, str>) -> Outgoing {
+    for w in me.wanted {
+        assert credential_ok(given(secrets, w)) // a credential is printable ASCII, a space only inside (checked as it is resolved)
+    }
+    let out: Vec<(str, str)> = Vec.with_capacity(headers.len())
+    for (name, value) in headers {
+        let swapped = match halves(name, value) {
+            .Some((user, password)) => {
+                let user_s = me.secret_at(Location.Basic(fragment.core.catalog.Half.User), secrets)
+                let pass_s = me.secret_at(Location.Basic(fragment.core.catalog.Half.Password), secrets)
+                if user_s.is_none() && pass_s.is_none() {
+                    value.clone()
+                } else {
+                    let user = user_s ?? user
+                    let password = pass_s ?? password
+                    "Basic ${base64.encode(base.bytes("$user:$password"))}"
+                }
+            }
+            .None => match me.at(Location.Header(name.clone())) {
+                .Some(f) => filled(format_of(catalog, f), given(secrets, f.placeholder)),
+                .None => value.clone(),
+            },
+        }
+        out.push((name.clone(), swapped))
+    }
+    let .Some(q) = query else { return Outgoing { headers: out, query: .None } }
+    let pieces: Vec<str> = []
+    for (raw, name, _) in query_pieces(q) {
+        match me.secret_at(Location.Query(name.clone()), secrets) {
+            .Some(secret) => pieces.push("${forms.escape(name)}=${forms.escape(secret)}"),
+            .None => pieces.push(raw.clone()),
+        }
+    }
+    Outgoing { headers: out, query: .Some(std.text.join(pieces, "&")) }
+}
+
+/// The placeholder found at `loc`, the first there.
+priv fn Plan.at(me: Plan, loc: Location) -> Option<Found> {
+    seq.find(me.found, { f => f.at == loc })
+}
+
+/// The credential that goes at `loc`, where a placeholder was found.
+priv fn Plan.secret_at(me: Plan, loc: Location, secrets: sorted.Map<Placeholder, str>) -> Option<str> {
+    me.at(loc).map({ move f => given(secrets, f.placeholder) })
+}
+
+priv fn given(secrets: sorted.Map<Placeholder, str>, p: Placeholder) -> str {
+    base.must(secrets.get(p), "every wanted placeholder is resolved before the swap")
+}
+
+/// The format of the header a planned placeholder goes in.
+priv fn format_of(catalog: fragment.core.catalog.Catalog, f: Found) -> str {
+    let p = base.must(catalog.named(f.placeholder.provider, f.placeholder.connection), "a planned placeholder's provider is offered")
+    let format: Option<str> = seq.find_map(p.placements, { pl => match pl {
+        .Header { name, format } if Location.Header(name.clone()) == f.at => .Some(format.clone()),
+        _ => .None,
+    }
+    })
+    base.must(format, "a header's placeholder is planned only where its provider takes it")
+}
+
+/// Scans `Authorization: Basic ...` headers for `{{NAME}}` placeholders inside
+/// the decoded `user:password` payload so job fetches can fill lent connection
+/// credentials placed in Basic auth halves.
+pub fn basic_placeholders(headers: sorted.Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, v) in headers.entries_view() {
+        if !std.text.eq_ignore_ascii_case(k, "authorization") {
+            continue
+        }
+        let .Some((user, pass)) = basic_of(v) else { continue }
+        for half in [user, pass] {
+            for name in fragment.core.secrets.placeholders(half) {
+                if !out.any({ existing => existing == name }) {
+                    out.push("$name")
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A job fetch's lent-connection placeholders, planned through `Plan::of` so
+/// app fetches and computer swaps share one placement checker and canonical
+/// renderer (FIN-1101 / FIN-1277): headers, Basic auth halves, query
+/// parameters, path refusal, host matching, and Basic base64 redaction.
+@derive(Eq)
+pub struct AppPlan {
+    priv plan: Plan,
+    priv headers: Vec<(str, str)>,
+    priv query: Option<str>,
+    priv by_key: sorted.Map<str, Placeholder>,
+}
+
+/// Plans `connections` (app placeholder key → catalog connection provider)
+/// against `method`, lower-case `headers`, raw `query`, `path`, and `host`
+/// using `Plan::of`.
+pub fn AppPlan.of(method: str, headers: [(str, str)], query: Option<str>, path: str, catalog: fragment.core.catalog.Catalog, host: str, connections: sorted.Map<str, str>) -> AppPlan fails { SwapError } {
+    let by_key: sorted.Map<str, Placeholder> = sorted.Map.new()
+    for (i, (key, provider)) in seq.numbered(connections.entries_view()) {
+        if catalog.named(provider, true).is_none() {
+            fail SwapError.NotOffered { placeholder: "{{$key}}" }
+        }
+        let tag = "${base.fmt(i + 1, "032x")}"
+        by_key.insert(key.clone(), Placeholder.new(fragment.proto.computer.ProviderKind.Connection, provider, tag))
+    }
+    let norm_headers: Vec<(str, str)> = Vec.with_capacity(headers.len())
+    for (name, value) in headers {
+        let lower = std.text.ascii_lower_str(name)
+        let rewritten = match halves(lower, value) {
+            .Some((user, pass)) => {
+                let u2 = substitute(by_key, user)
+                let p2 = substitute(by_key, pass)
+                if u2 == user && p2 == pass {
+                    value.clone()
+                } else {
+                    "Basic ${base64.encode(base.bytes("$u2:$p2"))}"
+                }
+            }
+            .None => {
+                let sub = substitute(by_key, value)
+                // A header carrying a lent connection is formatted whole by
+                // `Plan::apply`: refuse mixing another `{{SECRET}}` in it.
+                if sub != value && !fragment.core.secrets.placeholders(sub).is_empty() {
+                    fail SwapError.NotAlone { at: Location.Header(lower.clone()).describe() }
+                }
+                sub
+            }
+        }
+        norm_headers.push((lower, rewritten))
+    }
+    let norm_query: Option<str> = match query { .Some(q) => .Some(substitute_query(by_key, q)), .None => .None }
+    let decoded_path = std.text.from_utf8_lossy(fragment.core.site.percent_decoded(base.bytes(path)))
+    let norm_path = substitute(by_key, decoded_path)
+    let plan = Plan.of(method, norm_headers, norm_query, norm_path, catalog, host)?
+    AppPlan { plan, headers: norm_headers, query: norm_query, by_key }
+}
+
+/// `text` with each app placeholder (`{{key}}`) as the swap's own.
+priv fn substitute(by_key: sorted.Map<str, Placeholder>, text: str) -> str {
+    let s = text.clone()
+    for (key, ph) in by_key.entries_view() {
+        s = s.replace("{{$key}}", ph.text())
+    }
+    s
+}
+
+/// A query's values so, each piece that holds none as it came.
+priv fn substitute_query(by_key: sorted.Map<str, Placeholder>, query: str) -> str {
+    let pieces: Vec<str> = []
+    for (raw, name, value) in query_pieces(query) {
+        let sub = substitute(by_key, value)
+        if sub == value {
+            pieces.push(raw.clone())
+        } else {
+            pieces.push("${forms.escape(name)}=${forms.escape(sub)}")
+        }
+    }
+    std.text.join(pieces, "&")
+}
+
+/// Applies `values` (app placeholder key → vended access token) through
+/// `Plan::apply`, returning the rendered request and every `(key, secret)`
+/// pair to redact from responses and error messages (including any encoded
+/// Basic auth header value).
+pub fn AppPlan.apply(me: AppPlan, catalog: fragment.core.catalog.Catalog, values: sorted.Map<str, str>) -> (Outgoing, Vec<(str, str)>) {
+    let secrets: sorted.Map<Placeholder, str> = sorted.Map.new()
+    for (key, ph) in me.by_key.entries_view() {
+        if values.get(key) is .Some(val) {
+            secrets.insert(ph.clone(), val.clone())
+        }
+    }
+    let out = me.plan.apply(me.headers, me.query, catalog, secrets)
+    let hidden: Vec<(str, str)> = []
+    for (key, ph) in me.by_key.entries_view() {
+        if values.get(key) is .Some(val) {
+            if !val.is_empty() {
+                hidden.push((key.clone(), val.clone()))
+            }
+        }
+        if me.plan.found.any({ f => f.placeholder == ph && (f.at is .Basic(_)) }) {
+            if basic_sent(out) is .Some(sent) {
+                if !sent.is_empty() {
+                    hidden.push((key.clone(), sent.clone()))
+                }
+            }
+        }
+    }
+    (out, hidden)
+}
+

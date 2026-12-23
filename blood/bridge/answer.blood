@@ -1,0 +1,107 @@
+/// An answer for the computer (docs/bridge.md, "An answer for the
+/// computer"): a card's option its runtime asks to be answered on the
+/// agent's computer, never in a record (`PromptOption::computer`: a
+/// sign-in's code), on the computer's screen port (6080), reached through
+/// the platform by its owner alone (docs/computers.md, Ports), as the
+/// SimpleX link page is.
+///
+/// - `GET /answer/`: its page (`answer.html`, in the bridge, so every image
+///   serves the same one), which the shell frames, unseen, through a port
+///   ticket, and hands the answer the chat's card took
+///   (templates/chat/site/frame-messages.js, `cardToComputer`); it posts it
+///   here, and tells the shell what came of it (`computerAnswered`).
+/// - `POST /answer?agent=<fragment>`: `{turn, prompt, option, value}`,
+///   JSON from this page's own origin alone, at most `ANSWER_MAX_BYTES`: the
+///   engine's (`Input::ComputerAnswer`). 200 `{ok: true}` once it is taken;
+///   409 with why, in words its person reads.
+///
+/// Its value is the runtime's alone: never logged, never kept here. The
+/// port is its owner's through the platform; something on the computer
+/// itself may call it too (the agent's own tools), which already holds what
+/// such an answer opens, so an answer of its own can only fail.
+namespace fragment.bridge.answer
+
+/// A posted answer is at most this many bytes.
+pub const ANSWER_MAX_BYTES: u64 = 4096
+
+/// How long a post waits for the engine to take its answer.
+priv const TAKEN_WAIT_MS: u64 = 10_000
+
+priv const PAGE: str = EMBED_ANSWER_HTML
+
+/// A posted answer, for the driver to step the engine with (`Input::
+/// ComputerAnswer`), and where whether it was taken goes.
+pub struct Ask {
+    pub agent: str,
+    pub turn: str,
+    pub prompt: str,
+    pub option: str,
+    pub words: str,
+    pub taken: chan.Answer<Result<bool, str>>,
+}
+
+/// One nobody steps the engine with: its post hears so.
+pub fn Ask.free(move me: Ask) {
+    let Ask { agent, turn, prompt, option, words, taken } = move me
+    let _ = (agent, turn, prompt, option, words)
+    taken.free()
+}
+
+// pub type Answers = mpsc::Sender<Ask>;
+
+/// Whether `path` is this page's.
+pub fn ours(path: str) -> bool {
+    path == "/answer" || path == "/answer/"
+}
+
+/// `GET /answer/` and `POST /answer`; `runs` says whether the bridge runs
+/// an agent (none until it has read them).
+pub fn handle(mut call: http.Call, answers: Option<chan.Queue<Ask>>, runs: (str) -> bool) -> http.Response needs { bridge.All } {
+    let path = call.request.path()
+    if call.request.method == "GET" && path == "/answer/" {
+        return fragment.bridge.net.respond(200, "text/html; charset=utf-8", PAGE)
+    }
+    if call.request.method != "POST" || path != "/answer" {
+        return fragment.bridge.net.refusal(404, "not_found", "GET /answer/; POST /answer")
+    }
+    let .Some(answers) = answers else { return fragment.bridge.net.refusal(404, "not_found", "this computer takes no answers") }
+    let agent = match (try fragment.bridge.simplex.http.agent_of(call.request.query())) {
+        .Ok(a) => a,
+        .Err(why) => return fragment.bridge.net.refusal(400, "invalid", "$why"),
+    }
+    if !runs(agent) {
+        return fragment.bridge.net.refusal(404, "not_found", "no agent $agent runs on this computer")
+    }
+    // from this page alone: JSON (a form cannot send it), and no
+    // other site's page (a browser says where a request comes from)
+    if !(call.request.headers.get("content-type") ?? "").starts_with("application/json") {
+        return fragment.bridge.net.refusal(415, "invalid", "send JSON")
+    }
+    if (call.request.headers.get("sec-fetch-site") ?? "same-origin") != "same-origin" {
+        return fragment.bridge.net.refusal(403, "forbidden", "an answer comes from this page alone")
+    }
+    let .Ok(bytes) = try call.body(ANSWER_MAX_BYTES) else {
+        return fragment.bridge.net.refusal(413, "invalid", "at most $ANSWER_MAX_BYTES bytes")
+    }
+    let v: std.json.Value = js.parse_bytes(bytes) ?? std.json.Value.Null
+    let (.Some(turn), .Some(prompt), .Some(option), .Some(words)) = (field(v, "turn"), field(v, "prompt"), field(v, "option"), js.at(v, "value").as_str()) else {
+        return fragment.bridge.net.refusal(400, "invalid", "{turn, prompt, option, value}")
+    }
+    let (taken, said) = chan.once<Result<bool, str>>()
+    if answers.put(Ask { agent, turn, prompt, option, words: words.clone(), taken: move taken }) is .Some(back) {
+        back.free()
+        said.free()
+        return fragment.bridge.net.refusal(503, "starting", "this computer is starting: try again in a moment")
+    }
+    match said.recv_within(os.ms(TAKEN_WAIT_MS)) {
+        .Some(.Ok(_)) => fragment.bridge.net.json_answer(200, js.obj([("ok", js.yes(true))])),
+        .Some(.Err(why)) => fragment.bridge.net.refusal(409, "not_taken", why),
+        .None => fragment.bridge.net.refusal(503, "busy", "this computer did not answer in time: try again"),
+    }
+}
+
+/// A field of the post's: a word or two, never empty.
+priv fn field(v: std.json.Value, k: str) -> Option<str> {
+    let s = js.at(v, k).as_str()?
+    if s.is_empty() || s.len() > 256 { .None } else { .Some(s.clone()) }
+}

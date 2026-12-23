@@ -1,0 +1,4008 @@
+/// The wire contract between the fragment cell, the CLI, and the e2e.
+///
+/// Every request body, response body, error code, and limit that crosses
+/// the HTTP boundary is defined here once. The cell compiles this crate to
+/// wasm32, so it holds data and pure functions only.
+namespace fragment.proto
+
+/// Limits every side enforces the same way (docs/MODEL.md, Limits).
+namespace fragment.proto.limits
+
+/// A fragment's name: one DNS label (decision 47), its label and a
+/// suffix (`NAME_SUFFIX_BYTES`) after a `--`.
+pub const NAME_MAX_BYTES: u64 = 63
+/// A label: the part of a name its maker gives it (an agent's name),
+/// `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$` with no `--`, room left in a
+/// name for its suffix.
+pub const LABEL_MAX_BYTES: u64 = NAME_MAX_BYTES - 2 - NAME_SUFFIX_BYTES
+/// A name's suffix, of `NAME_SUFFIX_ALPHABET`: 2^20 names a label.
+pub const NAME_SUFFIX_BYTES: u64 = 4
+/// A fragment's host label, its name and a branch deployment's mark
+/// (`--<branch>`), is one DNS label: a create whose host label would be
+/// longer is refused, never cut (`label_room`).
+pub const HOST_LABEL_MAX_BYTES: u64 = 63
+/// A branch deployment's name (`valid_branch`): its fragments' and
+/// computers' host labels end in its mark, `--<branch>`.
+pub const BRANCH_MAX_BYTES: u64 = 16
+/// The room every deployment leaves for a label: the room under the
+/// longest branch's mark. A label this long fits any deployment's
+/// hosts.
+pub const LABEL_ROOM_MIN_BYTES: u64 = LABEL_MAX_BYTES - "--".len() - BRANCH_MAX_BYTES
+/// A profile picture (PNG, JPEG, WebP, or GIF).
+pub const PICTURE_MAX_BYTES: u64 = 256 * 1024
+/// An operation id: `^[A-Za-z0-9._:-]{1,128}$`.
+pub const OP_ID_MAX_BYTES: u64 = 128
+/// An operation name: `^[a-z][a-z0-9_]{0,63}$`.
+pub const OP_NAME_MAX_BYTES: u64 = 64
+/// Operation input is a request, not an upload.
+pub const INPUT_MAX_BYTES: u64 = 256 * 1024
+/// Operation results must fit a Workflows step result.
+pub const RESULT_MAX_BYTES: u64 = 1024 * 1024
+/// The app's source (`app.mjs` at the live pin).
+pub const SOURCE_MAX_BYTES: u64 = 1024 * 1024
+/// `fragment.json` at a pin.
+pub const MANIFEST_MAX_BYTES: u64 = 256 * 1024
+/// Declared operations per fragment.
+pub const OPERATIONS_MAX: u64 = 256
+/// An operation's `description`, in characters: what an agent reads to
+/// choose the operation (an MCP tool's description), a sentence or a
+/// paragraph, never a manual (`MANIFEST_MAX_BYTES` bounds them all
+/// together).
+pub const OP_DESCRIPTION_MAX_CHARS: u64 = 1024
+/// A fragment's title (an agent's name), in characters: given at its
+/// create, or set through its face (`PUT /api/f/{name}/face`).
+pub const TITLE_MAX_CHARS: u64 = 120
+/// An agent's role ("chief of staff"), in characters, set through its
+/// face: a tag beside its name, so a few words.
+pub const ROLE_MAX_CHARS: u64 = 48
+/// CPU per call into author code: the runtime's guard against a
+/// runaway call, each call's own (measured on a preview, 2026-11-01:
+/// e2e `capability-cost`). An app's subrequests have no limit of the
+/// platform's: the facet has no network, so they are its capability
+/// calls alone (docs/technical-debt-ledger.md, "An app facet's
+/// subrequests are the account's, for the facet's life").
+pub const APP_CPU_MS: u32 = 30_000
+/// A NIP-98 event's `created_at` may differ from the cell's clock by this much.
+pub const AUTH_WINDOW_S: i64 = 60
+/// Request bodies the router reads (to hash for NIP-98).
+pub const BODY_MAX_BYTES: u64 = 2 * 1024 * 1024
+/// A secret's value.
+pub const SECRET_MAX_BYTES: u64 = 64 * 1024
+/// The app facet's database (docs/MODEL.md): a mutation that leaves it
+/// larger rolls back (the platform checks).
+pub const APP_DB_MAX_BYTES: u64 = 16 * 1024 * 1024
+/// Secrets per fragment.
+pub const SECRETS_MAX: u64 = 100
+/// Per-target cross-fragment call grants (`job.invoke`) per fragment.
+pub const CALL_GRANTS_MAX: u64 = 32
+/// Hosts one secret may go to (`fragment_core::secrets::may_fill`).
+pub const SECRET_HOSTS_MAX: u64 = 8
+/// A host a secret names: a DNS name's most.
+pub const SECRET_HOST_MAX_BYTES: u64 = 253
+/// Members per fragment.
+pub const MEMBERS_MAX: u64 = 1000
+/// Invites waiting per fragment.
+pub const INVITES_MAX: u64 = 100
+/// How long an invite waits on its email (decision 48).
+pub const INVITE_TTL_S: i64 = 30 * 24 * 3600
+/// Invites one person may have mailed in a day (decision 48).
+pub const INVITE_MAILS_DAILY_MAX: u32 = 50
+/// Invites waiting on one email, across the fleet's fragments.
+pub const INVITES_PER_EMAIL_MAX: u64 = 100
+/// How long a request for access to a fragment waits on its owner
+/// (FIN-502): as long as an invite waits on its person.
+pub const ACCESS_ASK_TTL_S: i64 = INVITE_TTL_S
+/// How long after its owner dismissed it a request asked again tells
+/// them nothing (no notice, no mail).
+pub const ACCESS_ASK_QUIET_S: i64 = 7 * 24 * 3600
+/// Requests for access one person may make in a day, across fragments.
+pub const ACCESS_ASKS_DAILY_MAX: u32 = 20
+/// Requests waiting on one fragment's owner (dismissed ones counted
+/// while they keep a request asked again quiet).
+pub const ACCESS_ASKS_PER_FRAGMENT_MAX: u64 = 50
+/// Mails about requests one owner is sent in a day; past it, the
+/// request is their notice alone.
+pub const ACCESS_ASK_MAILS_DAILY_MAX: u32 = 20
+/// Requests an owner's notices show, the newest first.
+pub const ACCESS_ASKS_NOTICED_MAX: u64 = 20
+/// A storage token's lifetime.
+pub const STORAGE_TOKEN_TTL_S: i64 = 900
+/// A file path in the repo.
+pub const PATH_MAX_BYTES: u64 = 300
+/// Events per page of `GET events`.
+pub const EVENTS_PAGE: u64 = 500
+/// Records `events` and `ops` each keep (the oldest go first).
+pub const AUDIT_KEPT: i64 = 10_000
+/// Records a channel people may post to keeps (a `post` role in
+/// fragment.json; the oldest go first, whoever appended them): at the
+/// public call limits a public chat would otherwise grow ~38 MB a
+/// minute, for good (FIN-415: about 150 MB a channel at a chat's
+/// typical 1.5 KB a record).
+pub const POSTED_KEPT: i64 = 100_000
+/// Records one call of the `records` test lever fills (cell
+/// channels.rs `fill_records`): an e2e fixture's thousands in a few
+/// calls, each within a request's body.
+pub const RECORDS_FILL_MAX: u64 = 1_000
+/// Bytes of record bodies such a channel keeps, whichever bound comes
+/// first: a safety bound, not the policy (that is `POSTED_KEPT`).
+/// `POSTED_KEPT` records of `RECORD_BODY_MAX_BYTES` would be 6.1 GiB a
+/// channel, 12.2 GiB a chat, past a Durable Object's 10 GB of SQLite.
+/// At most the bodies the old 10,000-record cap allowed (625 MiB): a
+/// chat's two channels hold at most 1 GiB of bodies, far under the
+/// object's limit with their rows' and indexes' overhead. (Its files,
+/// blobs and transcript are not bounded by it: an export's
+/// `FRAGMENT_MAX_BYTES` is no promise that every chat fits.)
+pub const POSTED_BYTES_MAX: i64 = 512 * 1024 * 1024
+/// `public`-role calls per minute by one principal that is not a member.
+pub const PUBLIC_CALLS_PER_MIN: u32 = 60
+/// `public`-role calls per minute into one fragment by non-members.
+pub const PUBLIC_CALLS_PER_MIN_FRAGMENT: u32 = 600
+/// A channel record's body.
+pub const RECORD_BODY_MAX_BYTES: u64 = 64 * 1024
+/// How long a mandate holds from its asker's record's writing
+/// (fragment_core::mandate): a day, a turn's whole life however long
+/// it works, and old words start nothing new.
+pub const MANDATE_LIFE_MS: i64 = 24 * 60 * 60 * 1000
+/// A mandate's text, at most: its names are each bounded, so one the
+/// platform makes is about half this.
+pub const MANDATE_MAX_BYTES: u64 = 1024
+/// How long a card the platform asks on stays answerable (docs/api.md,
+/// "One ask"): a mandate's day, as its asker's request lasts.
+pub const ASK_LIFE_MS: i64 = MANDATE_LIFE_MS
+/// The platform's cards open in one chat at once: past it an agent's
+/// next ask there is refused (429) until one is answered or runs out.
+pub const ASKS_OPEN_MAX: u64 = 8
+/// Open turns an agent fragment holds as its places open them (cell
+/// runs_on.rs `turn_opened`): past it a turn is refused, and its ask
+/// waits.
+pub const TURNS_HELD_MAX: i64 = 64
+/// How long an agent fragment holds a turn its place never said ended
+/// (the agent never ended it there): its mandate's day and as long
+/// again, then it is forgotten.
+pub const TURN_HELD_MS: i64 = 2 * MANDATE_LIFE_MS
+/// How long an ask holds its agent before the agent claims it (Paul,
+/// 2026-11-27: ten minutes, FIN-825): past it the ask lets go, whatever
+/// its bridge did with the words, and the agent's claim of it, later,
+/// opens it again.
+pub const ASK_UNCLAIMED_MS: i64 = 10 * 60 * 1000
+/// How long a turn holds from its ask, at the least, however soon its
+/// agent says it ended (cell `opened.rs`): an agent that ends someone
+/// else's turn early is held to it that long. None for now; its length
+/// is Paul's to choose.
+pub const TURN_HOLD_MS: i64 = 0
+/// Records per page of a channel read.
+pub const CHANNEL_PAGE: u64 = 1000
+/// Post ids one `channels.held` ask names, at most (the bridge's
+/// copy, `HELD_IDS_MAX`, held to it by xtask's guards).
+pub const HELD_IDS_MAX: u64 = 256
+/// A page of a channel on the live socket also ends at about this many
+/// bytes of record frames (a record is at most `RECORD_BODY_MAX_BYTES`).
+pub const CHANNEL_PAGE_MAX_BYTES: u64 = 1024 * 1024
+/// A page of a channel over HTTP also ends at this many bytes of record
+/// bodies (at least one record a page): `CHANNEL_PAGE` records of
+/// `RECORD_BODY_MAX_BYTES` would be 64 MiB. Its `more` says whether
+/// records remain, so a page cut short is not read as the last.
+pub const CHANNEL_HTTP_PAGE_MAX_BYTES: u64 = 4 * 1024 * 1024
+/// Effects one mutation may have, of every kind together: the records
+/// it publishes, the files it writes, and its pushes.
+pub const EFFECTS_MAX: u64 = 64
+/// App channels per fragment.
+pub const CHANNELS_MAX: u64 = 32
+/// How long `events` and `ops` records are kept.
+pub const AUDIT_RETENTION_MS: i64 = 90 * 24 * 3600 * 1000
+/// A socket's presence data.
+pub const PRESENCE_MAX_BYTES: u64 = 4 * 1024
+/// Presence changes one live socket may make a second, after a burst
+/// of `PRESENCE_BURST`: faster ones are dropped.
+pub const PRESENCE_PER_S: i64 = 10
+pub const PRESENCE_BURST: i64 = 10
+/// Live sockets one fragment holds open at once: each presence change
+/// and each mutation's change signal goes to all of them.
+pub const LIVE_SOCKETS_MAX: u64 = 1000
+/// Queries one principal may run over its live sockets between two
+/// changes to the fragment (a page's live views re-run after changes),
+/// and at once: its sockets share them, so reconnecting refills none.
+pub const LIVE_QUERIES_MAX: u32 = 16
+/// Live sockets one principal holds open on a fragment at once (a
+/// person's tabs), so no one client takes every socket a fragment has.
+pub const LIVE_SOCKETS_PER_PRINCIPAL: u64 = 8
+/// How long a signed-in socket acts as who it connected as before the
+/// fragment asks the registry again, at the socket's next frame: a
+/// sign-out, an ended session, or a revoked key holds within this.
+pub const LIVE_IDENTITY_MS: i64 = 60_000
+/// Sockets watching one person's list at once (`GET
+/// /api/fragments/watch`: their shell's tabs, and any CLI), each told
+/// of every change to it; past this one more is refused (429).
+pub const LIST_WATCHERS_MAX: u64 = 16
+/// A fragment's agents its row in a person's list names, the first
+/// added first (a page that needs every one reads its members).
+pub const LISTED_AGENTS_MAX: u64 = 16
+/// A chat's preview in a person's list: its newest message's first line.
+pub const LISTED_PREVIEW_MAX_BYTES: u64 = 160
+/// A chat's unread messages its row counts, at most: past it the count
+/// stops (the shell shows this many as "99+").
+pub const LISTED_UNREAD_MAX: u32 = 100
+/// A channel's `listed` (`ListedDecl`): the kinds of record it lists,
+/// at most (`valid_listed_kind`).
+pub const LISTED_KINDS_MAX: u64 = 8
+/// The body's fields a listed record carries to a list, at most
+/// (`valid_listed_field`).
+pub const LISTED_FIELDS_MAX: u64 = 4
+/// A listed field's value: a longer string is cut to this many
+/// characters (an npub is 63).
+pub const LISTED_VALUE_MAX_CHARS: u64 = 128
+/// The posters a listed channel keeps the newest record of, at most
+/// (the one who posted longest ago goes first), and the listed records
+/// a row in a person's list carries, at most (the newest first).
+pub const LISTED_POSTERS_MAX: u64 = 16
+/// How far a listed record's time may fall behind while its poster
+/// posts the same again: the newest is sent once it is this much newer
+/// than the one sent, so a list tells a poster still at it from one
+/// gone quiet to within a minute.
+pub const LISTED_FRESH_MS: i64 = 60_000
+/// A fragment sends its listed records' rows at most once in this
+/// long: a move within it waits for its end and goes with every move
+/// till then, so an agent's turn costs a few fan-outs to its members'
+/// lists, not one a record.
+pub const LISTED_MIN_GAP_MS: i64 = 3_000
+/// A channel's `newest` (`ChannelDecl::newest`): the kinds whose newest
+/// record each poster's it keeps, at most (`valid_listed_kind`).
+pub const NEWEST_KINDS_MAX: u64 = 4
+/// The newest records a channel keeps, at most, across its kinds and
+/// posters: past it, the one posted longest ago goes. So its read
+/// (`ChannelNewest`) holds at most this many, each a record's bounded
+/// body.
+pub const NEWEST_KEPT_MAX: u64 = 32
+/// Fragments `GET /api/access` asks for their members and invites, at
+/// most: those someone else is in or invited to, the first listed
+/// first. Past it, a fragment's row has its counts alone (its share
+/// sheet has the rest).
+pub const ACCESS_ASKED_MAX: u64 = 64
+/// Members (but its owner) a fragment's row in `GET /api/access` lists,
+/// at most: past it, `more` counts the rest.
+pub const ACCESS_MEMBERS_MAX: u64 = 50
+/// Fragments `GET /api/access` asks at once.
+pub const ACCESS_ASKED_AT_ONCE: u64 = 16
+/// Identities `GET /api/access` names by email, at most (eight of the
+/// registry's asks): past it, a member shows by their npub.
+pub const ACCESS_PROFILES_MAX: u64 = 512
+/// Modules an app may load besides `app.mjs` (`applib/`), and their total size.
+pub const APPLIB_FILES_MAX: u64 = 64
+pub const APP_MODULES_MAX_BYTES: u64 = 4 * 1024 * 1024
+/// Triggers per fragment.
+pub const TRIGGERS_MAX: u64 = 32
+/// The kinds of record one channel trigger starts runs for, at most
+/// (`TriggerDecl::kinds`): as many as a channel lists.
+pub const TRIGGER_KINDS_MAX: u64 = LISTED_KINDS_MAX
+/// Paths a fragment.json names as kept for good (`immutable`).
+pub const IMMUTABLE_MAX: u64 = 16
+/// How many hops a chain of triggered runs may take (a mutation's record
+/// triggering a run whose record triggers another …) before the next is
+/// blocked as a loop.
+pub const HOP_DEPTH_MAX: u32 = 16
+/// Inbox records whose runs have not succeeded; past this a post is 429.
+pub const INBOX_PENDING_MAX: u64 = 1000
+/// Steps one job run may take (an agent's turn waits in polls and sleeps).
+pub const JOB_STEPS_MAX: u64 = 256
+/// Every step result of one run together (the job re-reads them at each step).
+pub const JOB_RESULTS_MAX_BYTES: u64 = 4 * 1024 * 1024
+/// A job's `fetch`: its request body, its response body, and how long it may take.
+pub const FETCH_BODY_MAX_BYTES: u64 = 256 * 1024
+pub const FETCH_RESPONSE_MAX_BYTES: u64 = 1024 * 1024
+pub const FETCH_TIMEOUT_MS: u64 = 120_000
+/// A triggered operation pauses itself after this many held runs within the window …
+pub const AUTO_PAUSE_HELD: u64 = 5
+pub const AUTO_PAUSE_WINDOW_MS: i64 = 10 * 60 * 1000
+/// … or after this many triggered runs within an hour.
+pub const TRIGGERED_RUNS_PER_HOUR: u64 = 120
+/// A fragment's scheduled records (docs/api.md, "Scheduled records"):
+/// data schedules its editors add at run time, at most this many. The
+/// same bound as its code's triggers (`TRIGGERS_MAX`): a list a person
+/// reads, and a small alarm pass. What their fires start is its
+/// owner's ledger's to bound.
+pub const RECORD_SCHEDULES_MAX: u64 = 32
+/// A fragment's comments (docs/api.md, Comments), first comments and
+/// replies together: its list is answered whole, so at most this many,
+/// each held to the bounds below (some 3,400 characters with its
+/// target), keep that answer bounded.
+pub const COMMENTS_MAX: u64 = 500
+/// A comment's words, in characters.
+pub const COMMENT_TEXT_MAX_CHARS: u64 = 2000
+/// What a comment's target keeps of its element: its selector, its
+/// visible text and its HTML, each cut to these, in characters, and
+/// its page's path.
+pub const COMMENT_SELECTOR_MAX_CHARS: u64 = 300
+pub const COMMENT_ELEMENT_TEXT_MAX_CHARS: u64 = 200
+pub const COMMENT_ELEMENT_HTML_MAX_CHARS: u64 = 600
+pub const COMMENT_PATH_MAX_CHARS: u64 = 300
+/// The closest two fires of one scheduled record may be, in minutes:
+/// every 15 at most often. A record is what wakes a computer that
+/// follows its channel (an agent's `tasks`: a turn of model calls, and
+/// a computer that then stays awake 20 idle minutes, docs/computers.md)
+/// and what starts an app's channel triggers' runs, all its owner's to
+/// pay for, and a schedule is added at run time, by any editor (an
+/// agent among them), with no deploy. At 15 minutes one already keeps
+/// a computer awake around the clock (about $46 a month at
+/// `2vcpu-6gib`'s $0.064224 an hour) and makes 96 turns a day; every 5
+/// minutes would make 288 and buy no freshness a person notices. What
+/// must run more often is code's: an app's cron trigger and its job,
+/// which the trigger breakers watch (`TRIGGERED_RUNS_PER_HOUR`).
+pub const RECORD_SCHEDULE_EVERY_MIN_MINUTES: i64 = 15
+/// A scheduled record's body, as JSON: an instruction of a paragraph or
+/// two (an agent's routine) or a small payload a job reads, well under
+/// a channel record's `RECORD_BODY_MAX_BYTES`, and every fire stores
+/// it again.
+pub const RECORD_SCHEDULE_BODY_MAX_BYTES: u64 = 4 * 1024
+/// A scheduled record's optional pre-fire `when` guard (`ScheduleWhen`):
+/// dotted field path length, maximum path segments, and canonical JSON
+/// input size.
+pub const SCHEDULE_WHEN_FIELD_MAX_BYTES: u64 = 128
+pub const SCHEDULE_WHEN_FIELD_SEGMENTS_MAX: u64 = 8
+pub const SCHEDULE_WHEN_INPUT_MAX_BYTES: u64 = 1024
+/// Sign-ins begun and not yet finished that the platform keeps when the
+/// fleet does not say (`FRAGMENT_SIGNINS_PENDING_MAX`): each is good for
+/// ten minutes, so the oldest is let go only past about 166 starts a
+/// second, sustained.
+pub const SIGNINS_PENDING_MAX_DEFAULT: u64 = 100_000
+/// CLI codes one address may ask for a minute (`POST /cli/begin`) when
+/// the fleet does not say (`FRAGMENT_CLI_BEGINS_PER_IP_MINUTE`): a
+/// person logs in a machine or two; past it, 429 until the next minute.
+pub const CLI_BEGINS_PER_IP_MINUTE_DEFAULT: u32 = 30
+/// CLI codes the whole fleet hands out a minute, at most: in a code's
+/// ten minutes that is far below the codes the registry keeps, so a
+/// flood from many addresses is refused before it can push out the
+/// codes real people are typing.
+pub const CLI_BEGINS_PER_MINUTE_MAX: u32 = 5_000
+// a code's ten minutes of the fleet's begins fit the codes it keeps
+priv const HOLDS_1: () = { assert CLI_BEGINS_PER_MINUTE_MAX.to_u64() * 10 < SIGNINS_PENDING_MAX_DEFAULT }
+/// The sessions one browser's platform session keeps on one fragment's
+/// origin (past this, the oldest go first).
+pub const SITE_SESSIONS_PER_FRAGMENT_MAX: u64 = 4
+/// Unspent single-use redemptions (a fragment origin's way in) one
+/// platform session holds: past this, the oldest go first.
+pub const REDEMPTIONS_PER_SESSION_MAX: u64 = 16
+/// Live keys one identity holds at once (a person's machines, phones,
+/// homes and connected apps): past this, adding one is refused until
+/// one is revoked. Revoked keys don't count (Paul, 2026-12-16: "we can
+/// up the limit to 128, and revoked keys shouldn't count against the
+/// cap").
+pub const KEYS_PER_IDENTITY_MAX: u64 = 128
+/// Keys one identity keeps in all, live and revoked, and so the most
+/// its view lists. A revoked key is kept so that it stays revoked. To
+/// add one past this, the registry lets go of the identity's oldest
+/// revoked key, of any kind (Paul, 2026-12-16: "sure, delete oldest
+/// revoked key that's fine"), but never the key the identity is named
+/// by; there is always one, as fewer are live. A key let go of comes
+/// back only as a new one does, added by its person again.
+pub const KEYS_KEPT_PER_IDENTITY_MAX: u64 = 512
+// every live key is kept, with room for revoked ones
+priv const HOLDS_2: () = { assert KEYS_PER_IDENTITY_MAX < KEYS_KEPT_PER_IDENTITY_MAX }
+/// Agents one person owns.
+pub const AGENTS_PER_OWNER_MAX: u64 = 100
+/// A file an app reads (a larger one is served from the site).
+pub const FILE_READ_MAX_BYTES: u64 = 1024 * 1024
+/// What one mutation or one job step may write to files, and in how many.
+pub const FILE_WRITE_MAX_BYTES: u64 = 256 * 1024
+pub const FILE_WRITES_MAX: u64 = 16
+/// What one `POST /api/f/{name}/files` may write in all, decoded: an
+/// editor's write (an image or a document, `fragment write`), larger
+/// than an app's; bigger files go through the CLI as blobs.
+pub const API_FILES_WRITE_MAX_BYTES: u64 = 1024 * 1024
+/// Push subscriptions a fragment holds.
+pub const PUSH_SUBS_MAX: u64 = 10_000
+/// A push's `who`, the tag a page subscribed with, in characters
+/// (Unicode scalar values: `chars()` here, `[...who]` in JavaScript).
+pub const PUSH_WHO_MAX_CHARS: u64 = 64
+/// The largest blob an upload may carry (files of 1 MiB or more are
+/// blobs): a computer's file's bound, as a computer's requests never
+/// leave Cloudflare's network.
+pub const BLOB_MAX_BYTES: u64 = 256 * 1024 * 1024
+/// One file a person sends (from a browser, a phone or a laptop), at
+/// most, unless the deployment names its own (`upload_max_bytes`):
+/// the request body Cloudflare takes on a Free or Pro zone, which each
+/// such upload passes. Clients read the deployment's (`UploadLimits`).
+pub const UPLOAD_MAX_BYTES_DEFAULT: u64 = 100_000_000
+priv const HOLDS_3: () = { assert UPLOAD_MAX_BYTES_DEFAULT <= BLOB_MAX_BYTES }
+/// Files one chat message carries, at most (docs/chat-records.md).
+pub const FILES_PER_MESSAGE: u32 = 8
+/// Finished runs are kept this long, and at most this many, but for a
+/// run that ran and guards a call, kept past the count for the retry
+/// window (core `run_retention`).
+pub const RUN_RETENTION_MS: i64 = 30 * 24 * 3600 * 1000
+pub const RUNS_KEPT: i64 = 10_000
+/// A held run that guards a call is kept whole past `RUNS_KEPT` for the
+/// retry window (core `run_retention`) while it is among the newest
+/// this many held guards: a safety bound, so a window's held runs hold
+/// at most the inputs the count alone would. Older ones go, and a
+/// retry of one starts it again.
+pub const HELD_RUNS_GUARDED: i64 = 10_000
+/// Search (docs/api.md, Search): the text of one record a fragment
+/// sends its people's lists. A longer message is searched by its
+/// first 4 KiB (its record keeps all of it).
+pub const SEARCH_TEXT_MAX_BYTES: u64 = 4 * 1024
+/// Entries a person's list keeps for one fragment, its newest, and the
+/// fragment's own log of what it sends: a tenth of what a chat keeps,
+/// so one long chat leaves room in a person's list for nine others
+/// (docs/technical-debt-ledger.md, "Search finds a chat's newest
+/// messages only").
+pub const SEARCH_ENTRIES_PER_FRAGMENT_MAX: i64 = 10_000
+/// Entries a person's list keeps in all (ten full chats); past this
+/// the oldest go first, whichever fragment they came from.
+pub const SEARCH_ENTRIES_MAX: i64 = 100_000
+/// Entries one delivery from a fragment to a person's list carries
+/// (at most 400 KiB of text).
+pub const SEARCH_BATCH_MAX: u64 = 100
+/// A query: its bytes, and its words.
+pub const SEARCH_QUERY_MAX_BYTES: u64 = 256
+pub const SEARCH_QUERY_WORDS_MAX: u64 = 8
+/// What one search answers: fragments whose title or name match, and
+/// message hits, newest first.
+pub const SEARCH_FRAGMENTS_MAX: u64 = 20
+pub const SEARCH_MESSAGES_MAX: u64 = 50
+/// A hit's snippet of its message.
+pub const SEARCH_SNIPPET_MAX_BYTES: u64 = 300
+
+namespace fragment.proto
+
+// A person's list keeps every entry one fragment sends it, and room for
+// more than one fragment; one delivery is a small part of a fragment's.
+priv const HOLDS_4: () = { assert fragment.proto.limits.SEARCH_ENTRIES_PER_FRAGMENT_MAX < fragment.proto.limits.SEARCH_ENTRIES_MAX }
+priv const HOLDS_5: () = { assert fragment.proto.limits.SEARCH_ENTRIES_PER_FRAGMENT_MAX <= fragment.proto.limits.POSTED_KEPT }
+// A postable channel's byte bound holds many records whole, and a chat's two
+// channels at it stay no larger than at the old cap (10,000 of the largest).
+priv const HOLDS_6: () = { assert fragment.proto.limits.POSTED_BYTES_MAX >= 1000 * fragment.proto.limits.RECORD_BODY_MAX_BYTES.to_i64() }
+priv const HOLDS_7: () = { assert fragment.proto.limits.POSTED_BYTES_MAX <= 10_000 * fragment.proto.limits.RECORD_BODY_MAX_BYTES.to_i64() }
+priv const HOLDS_8: () = { assert (fragment.proto.limits.SEARCH_BATCH_MAX.to_i64()) < fragment.proto.limits.SEARCH_ENTRIES_PER_FRAGMENT_MAX }
+priv const HOLDS_9: () = { assert fragment.proto.limits.SEARCH_BATCH_MAX * fragment.proto.limits.SEARCH_TEXT_MAX_BYTES < fragment.proto.limits.BODY_MAX_BYTES }
+// A page over HTTP holds at least one record whole, and a socket's page
+// is the smaller.
+priv const HOLDS_10: () = { assert fragment.proto.limits.RECORD_BODY_MAX_BYTES < fragment.proto.limits.CHANNEL_HTTP_PAGE_MAX_BYTES }
+priv const HOLDS_11: () = { assert fragment.proto.limits.CHANNEL_PAGE_MAX_BYTES < fragment.proto.limits.CHANNEL_HTTP_PAGE_MAX_BYTES }
+// An editor's write through the API is an app's and more, in a body the
+// router reads.
+priv const HOLDS_12: () = { assert fragment.proto.limits.FILE_WRITE_MAX_BYTES < fragment.proto.limits.API_FILES_WRITE_MAX_BYTES }
+priv const HOLDS_13: () = { assert fragment.proto.limits.API_FILES_WRITE_MAX_BYTES < fragment.proto.limits.BODY_MAX_BYTES }
+
+/// A secret's name: `^[A-Z][A-Z0-9_]{0,63}$`.
+pub fn valid_secret_name(name: str) -> bool {
+    let b = base.bytes(name)
+    !b.is_empty() && b.len() <= 64 && std.text.is_ascii_upper(b[0]) && b.all({ c => std.text.is_ascii_upper(c) || std.text.is_ascii_digit(c) || c == '_' })
+}
+
+/// A repo path the platform reads: relative, no `.` or `..` segments, no
+/// empty segments, no control bytes or backslashes, not beginning with a
+/// drive (`C:`, which Windows joins as another root), at most
+/// `PATH_MAX_BYTES` bytes of UTF-8.
+pub fn valid_repo_path(path: str) -> bool {
+    let b = base.bytes(path)
+    let drive = b.len() >= 2 && std.text.is_ascii_alpha(b[0]) && b[1] == ':'
+    !path.is_empty()
+        && path.len() <= fragment.proto.limits.PATH_MAX_BYTES
+        && !path.starts_with("/")
+        && !drive
+        && path.split("/").all({ seg => !seg.is_empty() && seg != "." && seg != ".." })
+        && !base.bytes(path).any({ b => b < 0x20 || b == '\\' })
+}
+
+/// A repo path that passed `valid_repo_path`: `RepoPath::parse` is the
+/// only way to make one, so holding one is the proof. A path from outside
+/// (a listing, a request, a folder's scan) becomes one before anything
+/// reads, writes, or joins it, and `under` is the one join onto a local
+/// folder.
+@derive(Eq, Ord, Hash)
+pub struct RepoPath { priv v0: str }
+
+impl shape.Serde for RepoPath {
+    fn write_json(x: Self, mut w: shape.Writer) { w.str(x.as_str()) }
+    fn read_json(mut r: shape.Reader) -> Self {
+        let path = r.str()
+        RepoPath.parse(path) catch { e => {
+            r.refuse("$e")
+            RepoPath { v0: "" }
+        } }
+    }
+}
+
+impl std.Json for RepoPath {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.write(std.json.encode(x.as_str()), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        RepoPath.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let path: str = std.json.get_str(bytes, mut at)?
+        RepoPath.parse(path) catch { e => fail js.refused(start, "$e") }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a repo path")
+    }
+}
+
+/// A path refused as a repo path (`valid_repo_path`), named as it came.
+@derive(Eq)
+pub struct NotRepoPath { pub v0: str }
+
+impl Show for NotRepoPath {
+    fn show(me: Self, mut out: str) {
+        out.push("${base.quoted(me.v0)} is not a repo path (relative; no `.`, `..`, or empty segments; no control bytes or backslashes; at most ${fragment.proto.limits.PATH_MAX_BYTES} bytes)")
+    }
+}
+
+pub fn RepoPath.parse(path: str) -> RepoPath fails { NotRepoPath } {
+    if valid_repo_path(path) {
+        RepoPath { v0: "$path" }
+    } else {
+        fail NotRepoPath { v0: "$path" }
+    }
+}
+
+pub fn RepoPath.as_str(me: RepoPath) -> str {
+    me.v0.clone()
+}
+
+/// The path under `root`. A repo path is relative and every segment
+/// is a name, so the join never replaces `root` (as an absolute path
+/// would) or climbs out of it (as `..` would); both are asserted.
+pub fn RepoPath.under(me: RepoPath, root: str) -> str {
+    let joined = std.path.join(root, me.v0)
+    let rest = base.must((try joined.strip_prefix(root)).ok(), "a repo path joined onto a root stays under it")
+    assert ((try rest.strip_prefix("/")).ok() ?? rest.clone()) == me.v0 // a repo path joined onto a root stays under it
+    assert std.text.split(me.v0, "/").all({ seg => seg != "" && seg != "." && seg != ".." }) // a repo path's segments are names
+    joined
+}
+
+pub fn RepoPath.from_str(move path: str) -> RepoPath fails { NotRepoPath } {
+    RepoPath.parse(path)?
+}
+
+pub fn RepoPath.into_str(move path: RepoPath) -> str {
+    path.v0
+}
+
+impl Show for RepoPath {
+    fn show(me: Self, mut out: str) {
+        out.push(me.v0)
+    }
+}
+
+// A map keyed by repo paths is read with a `&str`: the newtype hashes and
+// orders as its string does.
+
+/// `valid_repo_path` for the app facet's in-app check (its `limits.js`,
+/// `fragment_core::facet`), branch for branch: bytes are counted in UTF-8
+/// as here, not in UTF-16 units, and a control byte of UTF-8 is a control
+/// unit of UTF-16.
+pub const VALID_REPO_PATH_JS: str = r#"export function validRepoPath(path) {
+  if (typeof path !== "string" || path.length === 0 || utf8Bytes(path) > PATH_MAX_BYTES || path.startsWith("/")) return false;
+  if (/^[A-Za-z]:/.test(path)) return false;
+  if (!path.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..")) return false;
+  return !/[\x00-\x1f\\]/.test(path);
+}"#
+
+/// A fragment's label (and an agent's name): lowercase letters, digits,
+/// and single dashes, not starting or ending with one, at most
+/// `LABEL_MAX_BYTES`. Never `--` (a host joins a branch's mark with it).
+pub fn valid_label(label: str) -> bool {
+    let b = base.bytes(label)
+    !b.is_empty()
+        && b.len() <= fragment.proto.limits.LABEL_MAX_BYTES
+        && lower_alnum(b[0])
+        && lower_alnum(b[b.len() - 1])
+        && b.all({ c => lower_alnum(c) || c == '-' })
+        && !label.contains("--")
+}
+
+priv fn lower_alnum(c: u8) -> bool {
+    std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c)
+}
+
+/// What a name's suffix is made of: lowercase letters and digits, less
+/// those read as each other (`l`, `o`, `0`, `1`), 32 of them.
+pub const NAME_SUFFIX_ALPHABET: [u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789"
+
+/// A fragment's name (decision 47): its label, then `--` and a suffix of
+/// `NAME_SUFFIX_BYTES` from `NAME_SUFFIX_ALPHABET`, as `todo--k3x9`. A
+/// label never holds `--`, so no label reads as a name (`reader-chat`
+/// would, with one dash). One DNS label: its host under the fleet's
+/// suffix, so one wildcard certificate covers every fragment, and its
+/// code.storage repo's name.
+pub fn valid_fragment_name(name: str) -> bool {
+    split_fragment_name(name).is_some()
+}
+
+/// (label, suffix) of a fragment's name.
+pub fn split_fragment_name(name: str) -> Option<(str, str)> {
+    let (label, suffix) = base.rsplit_once(name, "--")?
+    let suffix_ok = suffix.len() == fragment.proto.limits.NAME_SUFFIX_BYTES && base.bytes(suffix).all({ c => seq.has(NAME_SUFFIX_ALPHABET, c) })
+    (if (suffix_ok && valid_label(label)) { .Some((label, suffix)) } else { .None })
+}
+
+/// A fragment's name from its label and a suffix of 20 bits of
+/// `random` (the caller's randomness: the platform's own, or for a name
+/// that must come out the same each time, a digest's).
+pub fn fragment_name(label: str, random: [u8; 3]) -> str {
+    assert valid_label(label) // a name is made from a valid label
+    let bits = random[0].to_u32() << 16 | random[1].to_u32() << 8 | random[2].to_u32()
+    let suffix = ""
+    for i in 0..fragment.proto.limits.NAME_SUFFIX_BYTES {
+        suffix.push_byte(NAME_SUFFIX_ALPHABET[((bits >> (5 * i).to_u32()) & 31).to_u64()])
+    }
+    let name = "$label--$suffix"
+    assert valid_fragment_name(name) // a name made is a valid name
+    name
+}
+
+/// A branch deployment's name: 1 to 16 lowercase letters, digits, and
+/// single dashes inside. It is served at `<branch>.<zone>`, and its
+/// fragments' host labels end in its mark, `--<branch>`.
+pub fn valid_branch(branch: str) -> bool {
+    let b = base.bytes(branch)
+    ((b.len()) >= 1 && (b.len()) <= fragment.proto.limits.BRANCH_MAX_BYTES)
+        && b.all({ c => std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '-' })
+        && b[0] != '-'
+        && b[b.len() - 1] != '-'
+        && !branch.contains("--")
+}
+
+/// A fragment's host label where the deployment's hosts carry `mark` (a
+/// branch's `--<branch>`, or nothing): `<name><mark>`.
+pub fn host_label(name: str, mark: str) -> Option<str> {
+    (if valid_fragment_name(name) { .Some("$name$mark") } else { .None })
+}
+
+/// How long a label may be where hosts carry `mark`, so that its name's
+/// host label (`<label>--<suffix><mark>`) is one DNS label.
+pub fn label_room(mark: str) -> u64 {
+    fragment.proto.limits.LABEL_MAX_BYTES.saturating_sub(mark.len())
+}
+
+pub fn valid_op_id(id: str) -> bool {
+    !id.is_empty()
+        && id.len() <= fragment.proto.limits.OP_ID_MAX_BYTES
+        && base.bytes(id).all({ c => std.text.is_ascii_alnum(c) || seq.has(b"._:-", c) })
+}
+
+pub fn valid_op_name(name: str) -> bool {
+    let b = base.bytes(name)
+    !b.is_empty()
+        && b.len() <= fragment.proto.limits.OP_NAME_MAX_BYTES
+        && std.text.is_ascii_lower(b[0])
+        && b.all({ c => std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '_' })
+}
+
+/// Names the App class answers for the runtime or the platform, never
+/// operations: `fragment.json` may not declare one (a name that could not
+/// match `valid_op_name` is listed too, since the facet's platform code
+/// refuses to call any of them), and the facet never calls one as a
+/// method (its `limits.js`). Methods beginning `__` are the platform's.
+pub const RESERVED_OP_NAMES: [str; 6] = ["constructor", "fetch", "alarm", "webSocketMessage", "webSocketClose", "webSocketError"]
+
+/// A record's kind: `^[a-z][a-z0-9._-]{0,63}$`.
+pub fn valid_kind(kind: str) -> bool {
+    let b = base.bytes(kind)
+    !b.is_empty()
+        && b.len() <= 64
+        && std.text.is_ascii_lower(b[0])
+        && b.all({ c => std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || seq.has(b"._-", c) })
+}
+
+/// `valid_kind` for the app facet's in-app check (its `limits.js`): the
+/// pattern is ASCII, so a string of UTF-16 units matches it exactly when
+/// its UTF-8 bytes do.
+pub const VALID_KIND_JS: str = r#"export function validKind(kind) {
+  return typeof kind === "string" && /^[a-z][a-z0-9._-]{0,63}$/.test(kind);
+}"#
+
+/// The message of the one `not_found` a fragment never made, or deleted,
+/// answers whatever it is asked (cell/src/fragment.rs `not_created`).
+pub const NOT_CREATED: str = "no such fragment"
+
+/// Every refusal the platform answers with, as `{"error": code, "message"}`.
+///
+/// Open (`x-fragment-open`, docs/wire): a code this reader does not know
+/// is read by its HTTP status (the CLI's `Resp::refusal`), so one is added
+/// without breaking a shipped client.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum ErrorCode {
+    /// 400: the request is malformed or breaks a rule.
+    InvalidRequest,
+    /// 401: no valid NIP-98 signature.
+    Unauthenticated,
+    /// 403: signed, but this principal may not do this.
+    Forbidden,
+    /// 404: no such fragment or route.
+    NotFound,
+    /// 404: the fragment has no operation by that name.
+    UnknownOperation,
+    /// 404: the fragment's live commit has no `app.mjs`.
+    NoCode,
+    /// 409: the fragment already exists.
+    AlreadyExists,
+    /// 409: this operation id was used with a different input.
+    ConflictingBody,
+    /// 409: a write's precondition no longer holds (a search source's
+    /// revision is not the one the write replaces).
+    Conflict,
+    /// 413: a body, input, or result is over its limit.
+    TooLarge,
+    /// 422: the author's code refused or failed.
+    AppFailed,
+    /// 429: too many calls; retry later.
+    RateLimited,
+    /// 500: the platform failed.
+    HostFailed,
+    /// 502: code.storage (or another service the platform calls) failed.
+    UpstreamFailed,
+    /// 503: the identity registry did not answer; nothing signed is
+    /// decided without it (docs/cloudflare-v1.md, R15, rule 7).
+    RegistryUnavailable,
+    /// 402: the paying person's ledger refused the spend (no credit, a
+    /// fragment's cap, a read-only overdraft; the message says which:
+    /// docs/ledger.md).
+    BudgetUsedUp,
+    /// 507: the app's database is at its cap (`limits::APP_DB_MAX_BYTES`);
+    /// the mutation was rolled back.
+    StorageFull,
+    /// 503: the runtime takes on no more work just now: the app is
+    /// answering as many calls at once as the runtime lets it (a dynamic
+    /// worker's concurrency limit), or the server has no room to run one
+    /// of the platform's objects (an overloaded Durable Object, a
+    /// self-hosted box out of memory). Nothing ran; try again shortly.
+    NodeFull,
+    /// 503: the computer won't wake (its starts kept failing); its owner
+    /// can wake it to try again.
+    WontWake,
+    /// 403: a computer's swap found no account to swap in: the agent's
+    /// owner has not connected that provider, or must connect it again.
+    NotConnected,
+    /// 500: the platform's object refuses its code's schema (fragment_core::
+    /// migrate): it holds a newer version (a rollback), another code's step,
+    /// or tables from before versions that need a reset. It answers nothing
+    /// else until newer code is deployed or an operator resets it; the
+    /// message names it and why.
+    SchemaRefused,
+    /// 503: a deploy is going out, and a call between the platform's own
+    /// Worker and one of its objects met another release on the other
+    /// side, which refused it before doing anything (docs/MODEL.md, "Calls
+    /// between releases"); try again in a few seconds.
+    Deploying,
+}
+
+pub fn ErrorCode.status(move me: ErrorCode) -> u16 {
+    match me {
+        .InvalidRequest => 400,
+        .Unauthenticated => 401,
+        .Forbidden => 403,
+        .NotFound | .UnknownOperation | .NoCode => 404,
+        .AlreadyExists | .ConflictingBody | .Conflict => 409,
+        .TooLarge => 413,
+        .AppFailed => 422,
+        .RateLimited => 429,
+        .HostFailed | .SchemaRefused => 500,
+        .UpstreamFailed => 502,
+        .RegistryUnavailable => 503,
+        .BudgetUsedUp => 402,
+        .StorageFull => 507,
+        .NodeFull | .WontWake | .Deploying => 503,
+        .NotConnected => 403,
+    }
+}
+
+@derive(Eq)
+pub struct ErrorBody {
+    pub error: ErrorCode,
+    pub message: str,
+    /// Why, where one status means several causes a person acts on
+    /// differently (billing's, seats' and orgs' refusals): the shell picks
+    /// its plain words by it. Add-only: absent from every other refusal, and
+    /// a client that knows none ignores it, and one that does not know this
+    /// one reads none (`reason_or_none`).
+    pub reason: Option<Reason>,
+    /// How long to wait before asking again, in ms, where a refusal knows
+    /// (a 429 `rate_limited` of an embeddings model's rate limit: its
+    /// writer waits exactly this, then writes again). Add-only: absent
+    /// from every other refusal.
+    pub retry_after_ms: Option<u64>,
+}
+
+impl shape.Serde for ErrorBody {
+    fn write_json(x: Self, mut w: shape.Writer) {
+        w.open(ERROR_BODY)
+        x.error.write_json(mut w)
+        w.str(x.message)
+        x.reason.write_json(mut w)
+        x.retry_after_ms.write_json(mut w)
+        w.close()
+    }
+    fn read_json(mut r: shape.Reader) -> Self {
+        r.open(ERROR_BODY)
+        let error: ErrorCode = shape.Serde.read_json(mut r)
+        let message = r.str()
+        let reason: Option<str> = shape.Serde.read_json(mut r)
+        let retry_after_ms: Option<u64> = shape.Serde.read_json(mut r)
+        r.close()
+        ErrorBody { error, message, reason: reason_or_none(reason), retry_after_ms }
+    }
+}
+
+priv const ERROR_BODY: str = "ErrorBody:error,message,reason=?,retry_after_ms=?"
+
+impl std.Json for ErrorBody {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("error", x.error)
+        o.field("message", x.message)
+        o.field_if(x.reason.is_some(), "reason", x.reason)
+        o.field_if(x.retry_after_ms.is_some(), "retry_after_ms", x.retry_after_ms)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ErrorBody.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        ErrorBody {
+            error: f.need("error")?,
+            message: f.need("message")?,
+            reason: reason_or_none(f.need("reason")?),
+            retry_after_ms: f.need("retry_after_ms")?,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("ErrorBody")
+    }
+}
+
+/// A reason this reader does not know is none: reasons are add-only, so a
+/// refusal of a newer platform still reads as its code and message.
+priv fn reason_or_none(named: Option<str>) -> Option<Reason> {
+    Reason.parse(named?)
+}
+
+/// A refusal's cause, for the people who read it (`ErrorBody::reason`):
+/// billing's, seats' and orgs' (docs/api.md, "Seats and orgs"). On the wire
+/// as its snake_case name (`as_str`), written by hand rather than derived:
+/// the cell's Wasm carries one name table, not serde's visitors.
+@derive(Copy, Eq)
+pub enum Reason {
+    /// No such trial code.
+    TrialUnknown,
+    /// The trial code was turned off, is past its expiry, or is of a seat
+    /// no longer sold.
+    TrialEnded,
+    /// A trial is once a person, and they had theirs.
+    TrialUsed,
+    /// The trial code's places are taken.
+    TrialTaken,
+    /// A trial is for someone starting a seat of their own: not an org
+    /// that paid before, nor a seat beside others.
+    TrialNotHere,
+    /// This deployment sells no seats, or not that one.
+    NotSold,
+    /// Stripe refused, or did not answer, the call the platform made for
+    /// it (a Checkout, the portal): nothing the person asked is wrong.
+    StripeRefused,
+    /// They hold a seat already (here, or in this org).
+    HoldsSeat,
+    /// Their org pays for its seats: an admin adds theirs.
+    OrgPays,
+    /// They hold no seat.
+    NoSeat,
+    /// Only whoever pays for the org opens its billing.
+    NotPayer,
+    /// They pay for their org, and its subscription has not ended: they
+    /// stay (an admin, a member) until it has.
+    Pays,
+    /// They are the last admin of an org other people are in.
+    LastAdmin,
+    /// An admin leaves only by stepping down first.
+    StepDownFirst,
+    /// That is whoever pays's seat or admin's place: theirs alone to give up.
+    PayerOnly,
+    /// The seat, offer or admin's place named is gone (withdrawn, answered,
+    /// removed).
+    Gone,
+    /// The org pays for no seats now: it buys again first.
+    OrgNotPaying,
+    /// Only an org's admins do that.
+    NotAdmin,
+    /// That is not an email.
+    NotAnEmail,
+    /// That email holds a seat in the org, or is offered one, already.
+    AlreadyOffered,
+    /// The org holds as many seats as it may.
+    OrgFull,
+    /// The org has as many admins as it may, offered ones included.
+    AdminsFull,
+    /// That email is offered something by as many orgs as it may be.
+    TooManyOffers,
+    /// The org has mailed as many offers as it may today.
+    OffersPerDay,
+    /// The org's last paid seat: its subscription is canceled instead.
+    LastPaidSeat,
+    /// It holds a secret or a door (it has reach), so for now it is not
+    /// given its link and not made public; people named by its owner may
+    /// still be added or invited (Paul, 2026-11-01 and 2026-11-11,
+    /// FIN-352; `Sharing::reach`).
+    PrivateWhileReaching,
+    /// Its link opens it (`link` or `public` visibility), so for now it
+    /// takes no secret and no door: it is made members only first (FIN-352;
+    /// `Sharing::beyond`).
+    UnshareFirst,
+    /// A trial is for a seat of one: while the org's subscription is a
+    /// trial, it takes no further paid seat (offered, given or accepted).
+    TrialSeatOfOne,
+    /// The org pays by invoice, and its prepaid seats are all held or
+    /// offered: an operator raises them.
+    PrepaidSeatsTaken,
+    /// The deployment shares nothing beyond its members (a private home,
+    /// `FRAGMENT_SHARING=members`; FragmentStatus `membersOnlyHere`): no
+    /// fragment here is given its link or made public.
+    MembersOnlyHere,
+}
+
+pub const Reason.ALL: [Reason; 30] = [
+    Reason.TrialUnknown,
+    Reason.TrialEnded,
+    Reason.TrialUsed,
+    Reason.TrialTaken,
+    Reason.TrialNotHere,
+    Reason.NotSold,
+    Reason.StripeRefused,
+    Reason.HoldsSeat,
+    Reason.OrgPays,
+    Reason.NoSeat,
+    Reason.NotPayer,
+    Reason.Pays,
+    Reason.LastAdmin,
+    Reason.StepDownFirst,
+    Reason.PayerOnly,
+    Reason.Gone,
+    Reason.OrgNotPaying,
+    Reason.NotAdmin,
+    Reason.NotAnEmail,
+    Reason.AlreadyOffered,
+    Reason.OrgFull,
+    Reason.AdminsFull,
+    Reason.TooManyOffers,
+    Reason.OffersPerDay,
+    Reason.LastPaidSeat,
+    Reason.PrivateWhileReaching,
+    Reason.UnshareFirst,
+    Reason.TrialSeatOfOne,
+    Reason.PrepaidSeatsTaken,
+    Reason.MembersOnlyHere,
+]
+
+/// Its name on the wire.
+pub fn Reason.as_str(move me: Reason) -> str {
+    match me {
+        .TrialUnknown => "trial_unknown",
+        .TrialEnded => "trial_ended",
+        .TrialUsed => "trial_used",
+        .TrialTaken => "trial_taken",
+        .TrialNotHere => "trial_not_here",
+        .NotSold => "not_sold",
+        .StripeRefused => "stripe_refused",
+        .HoldsSeat => "holds_seat",
+        .OrgPays => "org_pays",
+        .NoSeat => "no_seat",
+        .NotPayer => "not_payer",
+        .Pays => "pays",
+        .LastAdmin => "last_admin",
+        .StepDownFirst => "step_down_first",
+        .PayerOnly => "payer_only",
+        .Gone => "gone",
+        .OrgNotPaying => "org_not_paying",
+        .NotAdmin => "not_admin",
+        .NotAnEmail => "not_an_email",
+        .AlreadyOffered => "already_offered",
+        .OrgFull => "org_full",
+        .AdminsFull => "admins_full",
+        .TooManyOffers => "too_many_offers",
+        .OffersPerDay => "offers_per_day",
+        .LastPaidSeat => "last_paid_seat",
+        .PrivateWhileReaching => "private_while_reaching",
+        .UnshareFirst => "unshare_first",
+        .TrialSeatOfOne => "trial_seat_of_one",
+        .PrepaidSeatsTaken => "prepaid_seats_taken",
+        .MembersOnlyHere => "members_only_here",
+    }
+}
+
+/// The reason a wire name names; none for one this reader does not know.
+pub fn Reason.parse(name: str) -> Option<Reason> {
+    seq.find(Reason.ALL, { r => r.as_str() == name })
+}
+
+impl shape.Serde for Reason {
+    fn write_json(x: Self, mut w: shape.Writer) { w.str(x.as_str()) }
+    /// Only for a type that holds one: `ErrorBody` reads its own, and none
+    /// for a name it does not know.
+    fn read_json(mut r: shape.Reader) -> Self {
+        let name = r.str()
+        Reason.parse(name) ?? {
+            r.refuse("unknown reason `$name`")
+            Reason.ALL[0]
+        }
+    }
+}
+
+impl std.Json for Reason {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.write(std.json.encode(x.as_str()), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Reason.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let name: str = std.json.get_str(bytes, mut at)?
+        Reason.parse(name) ?? fail std.json.Bad { at: start, field: .None, expected: "a reason", found: .Str }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a reason")
+    }
+}
+
+/// A member's role in a fragment. `Public` is the floor anyone who can see
+/// the fragment holds; the others are granted. Ordered weakest first.
+@derive(Copy, Eq, Ord, Hash, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum Role {
+    Public,
+    Viewer,
+    Editor,
+    Owner,
+}
+
+pub fn Role.as_str(move me: Role) -> str {
+    match me {
+        .Public => "public",
+        .Viewer => "viewer",
+        .Editor => "editor",
+        .Owner => "owner",
+    }
+}
+
+pub fn Role.parse(s: str) -> Option<Role> {
+    match s {
+        "public" => .Some(Role.Public),
+        "viewer" => .Some(Role.Viewer),
+        "editor" => .Some(Role.Editor),
+        "owner" => .Some(Role.Owner),
+        _ => .None,
+    }
+}
+
+/// What a fragment is to the people who use it (`fragment.json`'s `kind`,
+/// decision 6): the shell lists each kind in its own place. An app unless
+/// it says otherwise.
+///
+/// Open (`x-fragment-open`, docs/wire): a kind this build does not know
+/// reads as `Other`.
+@derive(Copy, Eq, Default, shape.Serde)
+@shape.Serde(rename_all: "snake_case")
+pub enum FragmentKind {
+    @std.Default(default)
+    App,
+    Chat,
+    Agent,
+    Brain,
+    /// A person's managed skills (decision 17: the blessed `skills`
+    /// template), which their agents' computers install.
+    Skills,
+    /// A person's session archive (the blessed `sessions` template): the
+    /// conversations they had with an agent elsewhere, which `fragment
+    /// session import` brings in (templates/sessions/README.md).
+    Sessions,
+    /// A kind this build does not know: one a newer platform's list,
+    /// status or access view names (#587's), read as this so that one new
+    /// kind breaks no shipped CLI or pinned image. It is only ever read:
+    /// `parse` never answers it, so no `fragment.json` names it (the cell
+    /// refuses its install, as any kind it does not know), and it is
+    /// written only as `other`, a name no kind may take, never as a kind
+    /// it is not. Last: serde's `other` must be.
+    @shape.Serde(other: true)
+    Other,
+}
+
+impl std.Json for FragmentKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.write(std.json.encode(x.as_str()), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FragmentKind.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let name: str = std.json.get_str(bytes, mut at)?
+        FragmentKind.parse(name) ?? FragmentKind.Other
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a kind")
+    }
+}
+
+pub fn FragmentKind.as_str(move me: FragmentKind) -> str {
+    match me {
+        .App => "app",
+        .Chat => "chat",
+        .Agent => "agent",
+        .Brain => "brain",
+        .Skills => "skills",
+        .Sessions => "sessions",
+        .Other => "other",
+    }
+}
+
+/// A kind this build knows, as a `fragment.json` names it; never
+/// `Other`, which no manifest may name.
+pub fn FragmentKind.parse(s: str) -> Option<FragmentKind> {
+    match s {
+        "app" => .Some(FragmentKind.App),
+        "chat" => .Some(FragmentKind.Chat),
+        "agent" => .Some(FragmentKind.Agent),
+        "brain" => .Some(FragmentKind.Brain),
+        "skills" => .Some(FragmentKind.Skills),
+        "sessions" => .Some(FragmentKind.Sessions),
+        _ => .None,
+    }
+}
+
+/// A blessed template's name (`fragment.json`'s `template`, decision 40).
+pub fn valid_template_name(s: str) -> bool {
+    ((s.len()) >= 1 && (s.len()) <= 32) && std.text.is_ascii_lower(base.bytes(s)[0]) && base.bytes(s).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+}
+
+/// Who can see a fragment: everyone, holders of its share link, or members.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum Visibility {
+    Public,
+    Link,
+    Members,
+}
+
+pub fn Visibility.as_str(move me: Visibility) -> str {
+    match me {
+        .Public => "public",
+        .Link => "link",
+        .Members => "members",
+    }
+}
+
+pub fn Visibility.parse(s: str) -> Option<Visibility> {
+    match s {
+        "public" => .Some(Visibility.Public),
+        "link" => .Some(Visibility.Link),
+        "members" => .Some(Visibility.Members),
+        _ => .None,
+    }
+}
+
+/// Who may open a fragment made from `template` with no visibility
+/// asked: a chat or an agent (its SOUL and memories) only its members
+/// (Paul, 2026-10-13), as a session archive (a person's old chats) and
+/// a connector (a chat of its owner's direct messages, holding its
+/// keys: FIN-352); anything else anyone with its share link (decision 48).
+pub fn Visibility.made_from(template: Option<str>) -> Visibility {
+    match template {
+        .Some("chat" | "agent" | "sessions" | "telegram" | "simplex" | "slack") => Visibility.Members,
+        _ => Visibility.Link,
+    }
+}
+
+/// `POST /api/fragments`. The fragment's own key is made by the node's
+/// `KEYS` and stays sealed there; no client sends one.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true, rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct CreateFragment {
+    /// The name to make, in full (`todo-k3x9`), for a client that must
+    /// know it beforehand (an ask's chat, a test); a name taken is 409.
+    /// Empty: the platform makes one from `label`.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub name: str,
+    /// The label of a fragment the platform names (`todo` makes
+    /// `todo-k3x9`, its suffix random: decision 47). A create names a
+    /// label or a name, never both.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub label: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub visibility: Option<Visibility>,
+    /// Starts the fragment from one of the platform's templates (`todo`,
+    /// `blank`, …): its files are the first commit, and live. A blessed
+    /// template (`chat`, `agent`: decision 40) is named, not copied: the
+    /// first commit is a `fragment.json` that names it.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub template: Option<str>,
+    /// With `template`, the fragment's title, over the template's (at most
+    /// `limits::TITLE_MAX_CHARS`): its face's from its making.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub title: Option<str>,
+    /// One of its maker's own agents (its identity), an editor from the
+    /// first moment: in every list row of the fragment, and its computer
+    /// told it joined once its template is installed, as `PUT
+    /// /api/f/{name}/members/{agent}` does after. Anyone else's is refused,
+    /// as it is with a connector's template, and nothing is made.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub agent: Option<str>,
+}
+
+/// The answer to a create.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Created {
+    pub name: str,
+    pub npub: str,
+    pub owner: str,
+    pub visibility: Visibility,
+    pub view_token: str,
+    pub inbox_token: str,
+    /// Its code.storage repo: `""` while not made yet (a chat's, made
+    /// after the create answers: docs/api.md, Names).
+    pub repo: str,
+    pub canonical: str,
+}
+
+/// Where its refs point (`PINNED_REFS`).
+@derive(Eq, std.Json, shape.Serde)
+pub struct Pins {
+    /// The commit `main` points at; none before its first.
+    pub main: Option<str>,
+    /// The commit installed as `live`; none before the first deploy.
+    pub live: Option<str>,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+pub struct Counts {
+    /// Files at main.
+    pub files: u64,
+    /// Records of its `events` channel.
+    pub events: u64,
+    /// Its members.
+    pub members: u64,
+}
+
+/// The app code installed from the `live` pin.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct CodeStatus {
+    /// The live commit the code was installed from; `None` without app code.
+    pub sha: Option<str>,
+    /// What runs: `app:<hash>` (the live commit's `app.mjs` and `applib/`),
+    /// or `blessed:<template>@<release>` (the platform release's code, which
+    /// a fragment on a blessed template runs whatever its commit: decision 40).
+    pub id: Option<str>,
+    pub operations: sorted.Map<str, OpDecl>,
+    /// Why the latest live commit's code was not installed, if it was not.
+    pub error: Option<str>,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+pub struct Urls {
+    /// Its own origin, where its page is served.
+    pub canonical: str,
+    /// The platform's own origin, where people open its join links and
+    /// send its inbox's webhooks: a client inside a computer reaches the
+    /// API at an internal host, so a link for a person names this one.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub platform: str,
+    /// Where outside senders send its inbox's webhooks instead, when that
+    /// is not the platform's origin: a self-hosted box's public inbox
+    /// (add-only; absent, `platform`).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub inbox: Option<str>,
+}
+
+/// `GET /api/f/<name>/status` (viewer and up).
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct FragmentStatus {
+    pub name: str,
+    /// What it is, as its live `fragment.json` last said (an app until it
+    /// has), and its title, its face's (`PUT /api/f/{name}/face`).
+    @shape.Serde(default: true)
+    pub kind: FragmentKind,
+    @shape.Serde(default: true, omit_empty: true)
+    pub title: Option<str>,
+    /// An agent fragment's role, as its face says it (`ListedFragment`'s
+    /// `agent_role`): what its runtime tells it it does.
+    @shape.Serde(default: true, omit_empty: true)
+    pub agent_role: Option<str>,
+    pub npub: str,
+    pub owner: str,
+    /// The caller's role.
+    pub role: Role,
+    pub visibility: Visibility,
+    /// Its code.storage repo: `""` while not made yet (a chat's, made
+    /// after the create answers: docs/api.md, Names).
+    pub repo: str,
+    pub pins: Pins,
+    pub counts: Counts,
+    pub code: CodeStatus,
+    /// The share link's token: its owner's alone (and their agent's,
+    /// sharing for them, but on a connector), as the share sheet shows it. A member does not
+    /// share by link: they ask its owner.
+    pub view_token: Option<str>,
+    /// It holds a secret or a door, so it has no share link and is not
+    /// public, and the people its owner adds can use its keys (FIN-352,
+    /// `Sharing::reach`): the share sheet says so. Add-only: left out when
+    /// false.
+    @shape.Serde(default: true, omit_empty: true)
+    pub reach: bool,
+    /// Why its link and public stay shut, if they do (`LinkShut`): the
+    /// reason its visibility refuses them with, which its share sheet
+    /// shows. Left out while they may open it.
+    @shape.Serde(default: true, omit_empty: true)
+    pub link_shut: Option<LinkShut>,
+    /// This deployment shares nothing beyond its members
+    /// (`FRAGMENT_SHARING=members`: a private home, FIN-1254): its
+    /// `visibility` is `members` whatever its owner set before, and link
+    /// and public are refused (`Reason::MembersOnlyHere`), so a client
+    /// offers neither. Add-only: left out when false.
+    @shape.Serde(default: true, omit_empty: true)
+    pub members_only_here: bool,
+    /// Editors and up see the inbox token.
+    pub inbox_token: Option<str>,
+    pub urls: Urls,
+    /// Files this large or larger are stored as blobs, their pointers in
+    /// git (absent from hosts without blobs: the TypeScript runtime).
+    @shape.Serde(default: true, omit_empty: true)
+    pub blob_min_bytes: Option<u64>,
+    /// What the page reported as its last preview card's shot loaded it
+    /// (docs/api.md, Cards); absent before the first.
+    @shape.Serde(default: true, omit_empty: true)
+    pub page: Option<PageReport>,
+}
+
+impl std.Json for FragmentStatus {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("name", x.name)
+        o.field("kind", x.kind)
+        o.field_if(x.title.is_some(), "title", x.title)
+        o.field_if(x.agent_role.is_some(), "agentRole", x.agent_role)
+        o.field("npub", x.npub)
+        o.field("owner", x.owner)
+        o.field("role", x.role)
+        o.field("visibility", x.visibility)
+        o.field("repo", x.repo)
+        o.field("pins", x.pins)
+        o.field("counts", x.counts)
+        o.field("code", x.code)
+        o.field("viewToken", x.view_token)
+        o.field_if(x.reach != std.Default.default(), "reach", x.reach)
+        o.field_if(x.link_shut.is_some(), "linkShut", x.link_shut)
+        o.field_if(x.members_only_here != std.Default.default(), "membersOnlyHere", x.members_only_here)
+        o.field("inboxToken", x.inbox_token)
+        o.field("urls", x.urls)
+        o.field_if(x.blob_min_bytes.is_some(), "blobMinBytes", x.blob_min_bytes)
+        o.field_if(x.page.is_some(), "page", x.page)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FragmentStatus.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = FragmentStatus {
+            name: f.need("name")?,
+            kind: f.or("kind", std.Default.default())?,
+            title: f.or("title", std.Default.default())?,
+            agent_role: f.or("agentRole", std.Default.default())?,
+            npub: f.need("npub")?,
+            owner: f.need("owner")?,
+            role: f.need("role")?,
+            visibility: f.need("visibility")?,
+            repo: f.need("repo")?,
+            pins: f.need("pins")?,
+            counts: f.need("counts")?,
+            code: f.need("code")?,
+            view_token: f.or("viewToken", .None)?,
+            reach: f.or("reach", std.Default.default())?,
+            link_shut: f.or("linkShut", std.Default.default())?,
+            members_only_here: f.or("membersOnlyHere", std.Default.default())?,
+            inbox_token: f.or("inboxToken", .None)?,
+            urls: f.need("urls")?,
+            blob_min_bytes: f.or("blobMinBytes", std.Default.default())?,
+            page: f.or("page", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("FragmentStatus")
+    }
+}
+
+/// The errors a page reported as the platform loaded it for its preview
+/// card, as a visitor without an account sees it: as it loaded and in
+/// the second after, with no interaction.
+@derive(Eq, std.Json, shape.Serde)
+pub struct PageReport {
+    /// The live commit the shot loaded.
+    pub live: str,
+    /// When the shot landed (ms).
+    pub at: i64,
+    /// The first it reported, in order (at most `fragment_core::card::ERRORS_MAX`).
+    pub errors: Vec<PageError>,
+    /// How many more it reported past those.
+    pub dropped: u32,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+pub struct PageError {
+    pub kind: PageErrorKind,
+    /// What the page or the browser said (cut to
+    /// `fragment_core::card::ERROR_BYTES_MAX`, as `source` is).
+    pub text: str,
+    /// The script or resource it names (`url`, or `url:line:column`).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub source: Option<str>,
+}
+
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum PageErrorKind {
+    /// An uncaught exception or an unhandled rejection (a syntax error too).
+    Exception,
+    /// `console.error`, or a `console.assert` that failed.
+    Console,
+    /// A load that failed: the page itself, a script, an image, a fetch.
+    Network,
+    /// A load the browser refused for its security: a Content Security
+    /// Policy violation, mixed content.
+    Security,
+}
+
+/// A fragment the signer holds a role on: a row of `GET /api/fragments`
+/// (and of a search's fragments), with the role they hold.
+@derive(Eq, shape.Serde)
+pub struct ListedFragment {
+    pub name: str,
+    pub role: Role,
+    /// What it is, as its live `fragment.json` last said (an app until it
+    /// has), and its title, its face's (`PUT /api/f/{name}/face`).
+    @shape.Serde(default: true)
+    pub kind: FragmentKind,
+    @shape.Serde(default: true, omit_empty: true)
+    pub title: Option<str>,
+    /// Its picture, as the address on the platform that serves it: an
+    /// agent fragment's `avatar.png` at main (its agent's identity's
+    /// `/api/identities/<npub>/picture?v=…`), any other's icon
+    /// (`/api/f/<name>/icon?v=…`, docs/api.md, Icons).
+    @shape.Serde(default: true, omit_empty: true)
+    pub picture: Option<str>,
+    /// An agent fragment's role, as its face says it (trimmed; none when
+    /// it says nothing): the tag the shell shows beside its name. Never
+    /// any other fragment's.
+    @shape.Serde(rename: "agentRole", default: true, omit_empty: true)
+    pub agent_role: Option<str>,
+    /// Its agent members, the first added (a chat's lead) first, at most
+    /// `limits::LISTED_AGENTS_MAX`, as the fragment last said.
+    @shape.Serde(default: true, omit_empty: true)
+    pub agents: Vec<str>,
+    /// A chat's newest message, its first line (at most
+    /// `limits::LISTED_PREVIEW_MAX_BYTES`), as the signer's search holds it
+    /// (none when it holds none: docs/api.md, Search).
+    @shape.Serde(default: true, omit_empty: true)
+    pub preview: Option<str>,
+    /// With `preview`: when its message was said (ms), so a list can put
+    /// its chats newest first.
+    @shape.Serde(rename: "previewAt", default: true, omit_empty: true)
+    pub preview_at: Option<i64>,
+    /// A chat's messages the signer's search holds that came after the
+    /// last they saw (`PUT /api/fragments/{name}/seen`), at most
+    /// `limits::LISTED_UNREAD_MAX`; left out at 0.
+    @shape.Serde(default: true, omit_empty: true)
+    pub unread: u32,
+    /// Its owner's row only: who else is in it, as the fragment last said
+    /// (`None` until it has).
+    @shape.Serde(default: true, omit_empty: true)
+    pub sharing: Option<Sharing>,
+    /// The signer archived it: their own view, not the fragment's (the
+    /// shell's sidebar leaves it out; search still finds it).
+    @shape.Serde(default: true, omit_empty: true)
+    pub archived: bool,
+    /// On the signer's dock: their own choice, not the fragment's (`PUT
+    /// /api/fragments/{name}/dock`), true until they take it off (the
+    /// shell's dock shows apps and brains, less these and the archived).
+    /// Left out while true, so a row from before the choice, or from an
+    /// older platform, reads as on it.
+    @shape.Serde(yes: true, omit_empty: true)
+    pub dock: bool,
+    /// The signer pinned it: their own view, not the fragment's (`PUT
+    /// /api/fragments/{name}/pinned`; the shell's sidebar shows it first in
+    /// its section). Left out while false, so a row from an older platform
+    /// reads as not pinned.
+    @shape.Serde(default: true, omit_empty: true)
+    pub pinned: bool,
+    /// The signer lets its page use their microphone: their own yes, asked
+    /// in the shell once (docs/api.md, "One ask"; `PUT
+    /// /api/fragments/{name}/microphone`), one for every chat on the
+    /// release's chat template. Left out while false.
+    @shape.Serde(default: true, omit_empty: true)
+    pub microphone: bool,
+    /// It runs the release's chat template, its page the platform's code,
+    /// as its face says (its blessed release): `microphone` is then the
+    /// signer's one yes for every such chat. Left out while false.
+    @shape.Serde(rename: "chatRelease", default: true, omit_empty: true)
+    pub chat_release: bool,
+    /// Its signer's own and theirs alone (`Sharing::only_you`): the label
+    /// "Only you", which a row they own without it reads as "Shared"
+    /// (FIN-615 PR 18). Derived as the row is read, never kept; left out
+    /// while false, and on a row they don't own.
+    @shape.Serde(rename: "onlyYou", default: true, omit_empty: true)
+    pub only_you: bool,
+    /// An agent's list `for` someone: whether that someone owns it (beside
+    /// the role the agent acts with there), as no name says any more.
+    @shape.Serde(default: true, omit_empty: true)
+    pub owned: bool,
+    /// What its members are doing, as its channels that declare `listed`
+    /// last said (each member's newest such record, the newest first, at
+    /// most `limits::LISTED_POSTERS_MAX`): only those of channels this
+    /// row's role may read; none when there are none.
+    @shape.Serde(default: true, omit_empty: true)
+    pub listed: Vec<ListedRecord>,
+}
+
+impl std.Json for ListedFragment {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("name", x.name)
+        o.field("role", x.role)
+        o.field("kind", x.kind)
+        o.field_if(x.title.is_some(), "title", x.title)
+        o.field_if(x.picture.is_some(), "picture", x.picture)
+        o.field_if(x.agent_role.is_some(), "agentRole", x.agent_role)
+        o.field_if(!x.agents.is_empty(), "agents", x.agents)
+        o.field_if(x.preview.is_some(), "preview", x.preview)
+        o.field_if(x.preview_at.is_some(), "previewAt", x.preview_at)
+        o.field_if(x.unread != std.Default.default(), "unread", x.unread)
+        o.field_if(x.sharing.is_some(), "sharing", x.sharing)
+        o.field_if(x.archived != std.Default.default(), "archived", x.archived)
+        o.field_if(!is_true(x.dock), "dock", x.dock)
+        o.field_if(x.pinned != std.Default.default(), "pinned", x.pinned)
+        o.field_if(x.microphone != std.Default.default(), "microphone", x.microphone)
+        o.field_if(x.chat_release != std.Default.default(), "chatRelease", x.chat_release)
+        o.field_if(x.only_you != std.Default.default(), "onlyYou", x.only_you)
+        o.field_if(x.owned != std.Default.default(), "owned", x.owned)
+        o.field_if(!x.listed.is_empty(), "listed", x.listed)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ListedFragment.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = ListedFragment {
+            name: f.need("name")?,
+            role: f.need("role")?,
+            kind: f.or("kind", std.Default.default())?,
+            title: f.or("title", std.Default.default())?,
+            picture: f.or("picture", std.Default.default())?,
+            agent_role: f.or("agentRole", std.Default.default())?,
+            agents: f.or("agents", std.Default.default())?,
+            preview: f.or("preview", std.Default.default())?,
+            preview_at: f.or("previewAt", std.Default.default())?,
+            unread: f.or("unread", std.Default.default())?,
+            sharing: f.or("sharing", std.Default.default())?,
+            archived: f.or("archived", std.Default.default())?,
+            dock: f.or("dock", default_true())?,
+            pinned: f.or("pinned", std.Default.default())?,
+            microphone: f.or("microphone", std.Default.default())?,
+            chat_release: f.or("chatRelease", std.Default.default())?,
+            only_you: f.or("onlyYou", std.Default.default())?,
+            owned: f.or("owned", std.Default.default())?,
+            listed: f.or("listed", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("ListedFragment")
+    }
+}
+
+/// `PUT /api/f/{name}/face` (editors and up): its new title, an agent's
+/// new role (`""` takes it away), or both (docs/api.md, "An agent's
+/// name and picture"); with `was`, only while its title is that
+/// (else 409: a chat titled from its first message keeps a rename made
+/// meanwhile). Answered with its face as its lists show it.
+@derive(Default, Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct FaceChange {
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub title: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub role: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub was: Option<str>,
+    /// Its picture's address, in an answer (a change never names one: an
+    /// agent's picture is its `avatar.png`).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub picture: Option<str>,
+}
+
+/// `PUT /api/fragments/{name}/archived`: the signer's own view of a
+/// fragment they hold a role on.
+@derive(Copy, Eq, std.Json, shape.Serde)
+pub struct SetArchived {
+    pub archived: bool,
+}
+
+/// Its answer: the fragment, and whether it is archived now.
+@derive(Eq, std.Json, shape.Serde)
+pub struct Archived {
+    pub name: str,
+    pub archived: bool,
+}
+
+/// `PUT /api/fragments/{name}/dock`: the signer's own choice of whether
+/// their dock shows a fragment they hold a role on.
+@derive(Copy, Eq, std.Json, shape.Serde)
+pub struct SetDock {
+    pub dock: bool,
+}
+
+/// `PUT /api/fragments/{name}/microphone`: the signer's own yes (or its
+/// taking back) to a fragment's page using their microphone; on a chat of
+/// the release's chat template, their one yes for every such chat.
+@derive(Copy, Eq, std.Json, shape.Serde)
+pub struct SetMicrophone {
+    pub microphone: bool,
+}
+
+/// Its answer: the fragment, and whether its page is lent the microphone now.
+@derive(Eq, std.Json, shape.Serde)
+pub struct Microphone {
+    pub name: str,
+    pub microphone: bool,
+}
+
+/// `PUT /api/fragments/{name}/pinned`: the signer's own choice of whether
+/// a fragment they hold a role on is pinned in their sidebar.
+@derive(Copy, Eq, std.Json, shape.Serde)
+pub struct SetPinned {
+    pub pinned: bool,
+}
+
+/// Its answer: the fragment, and whether it is pinned now.
+@derive(Eq, std.Json, shape.Serde)
+pub struct Pinned {
+    pub name: str,
+    pub pinned: bool,
+}
+
+/// Its answer: the fragment, and whether it is on their dock now.
+@derive(Eq, std.Json, shape.Serde)
+pub struct Docked {
+    pub name: str,
+    pub dock: bool,
+}
+
+/// A default of `true` (a row's `dock` that names none is on the dock).
+pub fn default_true() -> bool {
+    true
+}
+
+/// A `true` is left out, as its default is `true` (`default_true`).
+pub fn is_true(b: bool) -> bool {
+    b
+}
+
+/// `PUT /api/fragments/{name}/seen`'s answer: the signer has seen the
+/// fragment's messages their search holds, so its row counts none unread.
+@derive(Eq, std.Json, shape.Serde)
+pub struct Seen {
+    pub name: str,
+    /// Always 0: none of its messages is unread now.
+    pub unread: u32,
+}
+
+/// `GET /api/search?q=` (any signer): the signer's fragments whose title
+/// or name match every word of the query, then the messages that do,
+/// newest first, including chat messages kept after leaving.
+@derive(Eq, std.Json, shape.Serde)
+pub struct SearchAnswer {
+    pub fragments: Vec<ListedFragment>,
+    pub messages: Vec<MessageHit>,
+}
+
+/// One record whose text matched: where it is, when it was written, and
+/// a snippet of its text around the match (plain text, at most
+/// `limits::SEARCH_SNIPPET_MAX_BYTES`).
+@derive(Eq, shape.Serde)
+pub struct MessageHit {
+    pub fragment: str,
+    /// A received copy with no current membership. Show the snippet without a link.
+    @shape.Serde(default: true, omit_empty: true)
+    pub retained: bool,
+    pub channel: str,
+    /// The record's place in its channel.
+    pub seq: i64,
+    /// When it was written (ms).
+    pub at: i64,
+    pub snippet: str,
+}
+
+impl std.Json for MessageHit {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("fragment", x.fragment)
+        o.field_if(x.retained != std.Default.default(), "retained", x.retained)
+        o.field("channel", x.channel)
+        o.field("seq", x.seq)
+        o.field("at", x.at)
+        o.field("snippet", x.snippet)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        MessageHit.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = MessageHit {
+            fragment: f.need("fragment")?,
+            retained: f.or("retained", std.Default.default())?,
+            channel: f.need("channel")?,
+            seq: f.need("seq")?,
+            at: f.need("at")?,
+            snippet: f.need("snippet")?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("MessageHit")
+    }
+}
+
+/// A fragment's sharing, in its owner's list (the platform's page): who
+/// may open it, how many members it has, how many of them are guests
+/// (neither the owner nor an agent of theirs), and how many invites wait
+/// on an email (`None` in a row sent before rows counted them).
+@derive(Copy, Eq, shape.Serde)
+pub struct Sharing {
+    pub visibility: Visibility,
+    pub members: u64,
+    pub guests: u64,
+    @shape.Serde(default: true, omit_empty: true)
+    pub invites: Option<u64>,
+    /// It holds a secret or a door, so it has no share link and is not
+    /// public (FIN-352: `Reason::PrivateWhileReaching`,
+    /// `Reason::UnshareFirst`). Add-only: left out when false, and a row
+    /// from before it reads none.
+    @shape.Serde(default: true, omit_empty: true)
+    pub reach: bool,
+}
+
+impl std.Json for Sharing {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("visibility", x.visibility)
+        o.field("members", x.members)
+        o.field("guests", x.guests)
+        o.field_if(x.invites.is_some(), "invites", x.invites)
+        o.field_if(x.reach != std.Default.default(), "reach", x.reach)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Sharing.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Sharing {
+            visibility: f.need("visibility")?,
+            members: f.need("members")?,
+            guests: f.need("guests")?,
+            invites: f.or("invites", std.Default.default())?,
+            reach: f.or("reach", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Sharing")
+    }
+}
+
+/// Why a fragment's link and public stay shut (FIN-615 PR 18): the one
+/// reason, decided in its own cell (`FragmentCell::link_shut`), that its
+/// visibility refuses them with, its status says and its share sheet shows.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "lowercase")
+@shape.Serde(rename_all: "lowercase")
+pub enum LinkShut {
+    /// An agent's own page: its owner's alone (FIN-544).
+    Alone,
+    /// It holds a key or a door, so it is shared by name only (FIN-352).
+    Reach,
+}
+
+/// Whether anyone but its owner and their own agents is in it, or is
+/// invited (a row sent before invites were counted may have some).
+pub fn Sharing.with_others(me: Sharing) -> bool {
+    me.guests > 0 || !(me.invites is .Some(n) && !(n > 0))
+}
+
+/// Whether it is shared beyond the people named in it: its link opens
+/// it, or it is public (FIN-352; Paul, 2026-11-11: people named, at any
+/// role, are not beyond).
+pub fn Sharing.beyond(me: Sharing) -> bool {
+    me.visibility != Visibility.Members
+}
+
+/// Whether it is its owner's alone ("Only you", FIN-615: the label PR
+/// 18 shows): no link opens it and no one else is in it or invited, so
+/// no one but its owner and their own agents reads it or changes its
+/// code. What an app must be to read its owner's other apps as them
+/// (PR 16b, `job.read`).
+pub fn Sharing.only_you(me: Sharing) -> bool {
+    !me.beyond() && !me.with_others()
+}
+
+/// `GET /api/access` (a person): who has access to each fragment they own
+/// (docs/api.md, Sharing).
+@derive(Eq, std.Json, shape.Serde)
+pub struct Access {
+    pub fragments: Vec<AccessRow>,
+}
+
+/// One fragment its asker owns, and who may open it.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct AccessRow {
+    pub name: str,
+    pub kind: FragmentKind,
+    @shape.Serde(default: true, omit_empty: true)
+    pub title: Option<str>,
+    /// Who may open it, and its counts, as its owner's list holds them
+    /// (`None` until the fragment has sent them).
+    @shape.Serde(default: true, omit_empty: true)
+    pub sharing: Option<Sharing>,
+    /// Its agent members as the list names them (`ListedFragment::agents`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub agents: Vec<str>,
+    /// Its members but its owner, asked of the fragment when someone else
+    /// may be in it or invited (`Sharing::with_others`), at most
+    /// `limits::ACCESS_MEMBERS_MAX`; `None` when it was not asked (no one
+    /// else is, or it is past `limits::ACCESS_ASKED_MAX` fragments asked).
+    @shape.Serde(default: true, omit_empty: true)
+    pub members: Option<Vec<AccessMember>>,
+    /// Members past `ACCESS_MEMBERS_MAX`, not listed.
+    @shape.Serde(default: true, omit_empty: true)
+    pub more: u64,
+    /// The invites waiting, when it was asked.
+    @shape.Serde(default: true, omit_empty: true)
+    pub invites: Vec<Invite>,
+}
+
+impl std.Json for AccessRow {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("name", x.name)
+        o.field("kind", x.kind)
+        o.field_if(x.title.is_some(), "title", x.title)
+        o.field_if(x.sharing.is_some(), "sharing", x.sharing)
+        o.field_if(!x.agents.is_empty(), "agents", x.agents)
+        o.field_if(x.members.is_some(), "members", x.members)
+        o.field_if(!is_zero_u64(x.more), "more", x.more)
+        o.field_if(!x.invites.is_empty(), "invites", x.invites)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AccessRow.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = AccessRow {
+            name: f.need("name")?,
+            kind: f.need("kind")?,
+            title: f.or("title", std.Default.default())?,
+            sharing: f.or("sharing", std.Default.default())?,
+            agents: f.or("agents", std.Default.default())?,
+            members: f.or("members", std.Default.default())?,
+            more: f.or("more", std.Default.default())?,
+            invites: f.or("invites", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("AccessRow")
+    }
+}
+
+pub fn is_zero_u64(n: u64) -> bool {
+    n == 0
+}
+
+/// A member as the access view shows them: a person by their email, an
+/// agent by its name and by its owner's email (its owner reads what it
+/// reads).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct AccessMember {
+    pub principal: str,
+    pub role: Role,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub kind: Option<IdentityKind>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub email: Option<str>,
+    /// An agent's name: its agent fragment's label.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub name: Option<str>,
+    /// An agent's title, as it shows: its agent fragment's.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub title: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub owner: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub owner_email: Option<str>,
+    /// A person's agents, who reach what the person does (Paul,
+    /// 2026-10-13: a share is "all the pubkeys under the umbrella of this
+    /// email"), each acting with at most its cap (R17).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub agents: Vec<AccessAgent>,
+}
+
+/// A member's agent, as the access view names it.
+@derive(Eq, std.Json, shape.Serde)
+pub struct AccessAgent {
+    pub principal: str,
+    /// Its agent fragment's label, when it was made from one.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub name: Option<str>,
+    /// Its agent fragment's title.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub title: Option<str>,
+}
+
+/// `GET /api/fragments` (any signer).
+@derive(Eq, std.Json, shape.Serde)
+pub struct FragmentList {
+    pub fragments: Vec<ListedFragment>,
+    /// What a message of the signer's may carry here, which every client
+    /// checks its files against before it sends them: a person's, the
+    /// deployment's bound; an agent's (`?for=` too), a blob's (add-only:
+    /// absent from an older platform, and from a list read inside).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub limits: Option<UploadLimits>,
+}
+
+/// The one statement of what a person's message may carry, as the
+/// deployment sets it: on `GET /api/fragments` (the shell, the app) and
+/// a page's hello (`fragment.me()`). A file over `uploadMaxBytes`, or
+/// more files than `filesPerMessage`, is refused before it is sent.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct UploadLimits {
+    /// One file's bytes (`limits::UPLOAD_MAX_BYTES_DEFAULT` unless named).
+    pub upload_max_bytes: u64,
+    /// `limits::FILES_PER_MESSAGE`.
+    pub files_per_message: u32,
+    /// One part's bytes for `fragment home files --store`, the same for
+    /// every caller (person and agent alike) so a run resumed by someone
+    /// else writes the same part paths (FIN-758): the deployment's person
+    /// upload limit, capped at `limits::UPLOAD_MAX_BYTES_DEFAULT`.
+    /// Add-only: absent from an older platform, where `--store` refuses
+    /// before writing rather than risking mismatched part paths.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub store_part_bytes: Option<u64>,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Member {
+    /// The member's identity (an npub).
+    pub principal: str,
+    pub role: Role,
+    /// Who granted it: the owner, or their agent for them (an invite's maker).
+    pub added_by: str,
+    pub added_at: i64,
+    /// `person` or `agent`.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub kind: Option<IdentityKind>,
+    /// An agent member's owner, who reads what it reads.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub owner: Option<str>,
+    /// A person member's email, as the share sheet shows it (decision
+    /// 48): in `GET members` to the owner and their agent for them, and in
+    /// no other list (add-only: absent from an older platform).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub email: Option<str>,
+    /// On a connector bound as an agent's door, that agent's row alone: the
+    /// door it is (`telegram`), while it is open (docs/api.md, "An agent's
+    /// doors"). Its records relaying that agent's owner come through it, so
+    /// the agent's bridge and its pages take them as its owner's words
+    /// (docs/chat-records.md). Add-only: absent from an older platform.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub door: Option<str>,
+    /// An agent member's lend here (the lend card), to its owner alone:
+    /// what of theirs it may use for someone else's ask. Add-only: absent
+    /// from an older platform.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub lend: Option<Lend>,
+}
+
+/// What an agent's owner lends it for someone else's ask in one place (the
+/// lend card, FIN-720): working there as the one who asked, with no more
+/// than their own role, is always lent; these two are the owner's to
+/// choose. A place keeps each agent member's on its row, set by the
+/// agent's owner; one never set is `Lend::DEFAULT`.
+/// `PUT /api/f/{name}/members/{agent}/lend` sets it.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Lend {
+    /// The owner's credit, for paid tools (an operator's keys).
+    pub spend: bool,
+    /// The owner's accounts and keys: their connections, their own keys,
+    /// their Vault's secrets.
+    pub accounts: bool,
+}
+
+/// A place's lend until its agent's owner sets one: spend on, as
+/// before; accounts off.
+pub const Lend.DEFAULT: Lend = Lend { spend: true, accounts: false }
+/// What the owner's own ask lends: everything of theirs.
+pub const Lend.OWNER: Lend = Lend { spend: true, accounts: true }
+/// What no one's proven ask lends: nothing of the owner's.
+pub const Lend.NONE: Lend = Lend { spend: false, accounts: false }
+
+/// As a stored row writes it: 0 to 3.
+pub fn Lend.bits(move me: Lend) -> u8 {
+    (if me.spend { 1u8 } else { 0u8 }) + (if me.accounts { 2u8 } else { 0u8 })
+}
+
+pub fn Lend.from_bits(bits: u8) -> Option<Lend> {
+    (if (bits <= 3) { .Some(Lend { spend: bits & 1 == 1, accounts: bits & 2 == 2 }) } else { .None })
+}
+
+/// `GET /api/f/<name>/members` (viewer).
+@derive(Eq, std.Json, shape.Serde)
+pub struct MemberList {
+    pub members: Vec<Member>,
+}
+
+/// What an identity is (docs/cloudflare-v1.md, R15). A fragment's own key
+/// stays the fragment's and is not registered. An agent has a designated
+/// owner, a person.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum IdentityKind {
+    Person,
+    Agent,
+}
+
+pub fn IdentityKind.as_str(move me: IdentityKind) -> str {
+    match me {
+        .Person => "person",
+        .Agent => "agent",
+    }
+}
+
+pub fn IdentityKind.parse(s: str) -> Option<IdentityKind> {
+    match s {
+        "person" => .Some(IdentityKind.Person),
+        "agent" => .Some(IdentityKind.Agent),
+        _ => .None,
+    }
+}
+
+/// Who a key, a browser's session, or a lookup names, as the registry
+/// holds them: the one description of an identity every hop shares (the
+/// router's signer, a fragment's caller, a member being added).
+@derive(Eq, std.Json, shape.Serde)
+pub struct Identity {
+    /// The npub of the key it was made with (docs/cloudflare-v1.md,
+    /// decision 45).
+    pub id: str,
+    pub kind: IdentityKind,
+    /// An agent's owner.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub owner: Option<str>,
+    /// An agent held below its owner (decision 36): the most it acts with
+    /// anywhere. `None`: as its owner would.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub held: Option<Role>,
+}
+
+/// One of a person's sign-ins, as their identity shows it: the email is an
+/// attribute, refreshed at each sign-in and never the key.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Subject {
+    /// `workos:<client id>`: the environment that vouches for it.
+    pub issuer: str,
+    pub email: Option<str>,
+    pub linked_at: i64,
+}
+
+/// Headers only the router sets on a request it hands a fragment's
+/// supervisor (the cell's `routed.rs` writes and reads them); the router
+/// drops any a client sends.
+namespace fragment.proto.routed
+
+/// The fragment's full name.
+pub const NAME: str = "x-fragment-name"
+/// The URL the request arrived on.
+pub const URL: str = "x-fragment-url"
+/// Who is asking (JSON: the identity and the key it signed with).
+pub const SIGNED: str = "x-fragment-signed"
+/// Who is asking a site request, not yet resolved (JSON: the key a
+/// signature was verified for, or the origin's session token).
+pub const CREDENTIAL: str = "x-fragment-credential"
+pub const ALL: [str; 4] = [NAME, URL, SIGNED, CREDENTIAL]
+
+namespace fragment.proto
+
+/// `POST /api/identities`: register an agent the signer owns, with a key
+/// proof by the agent's key. People come from sign-in.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true, rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Register {
+    pub kind: IdentityKind,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub proof: Option<str>,
+}
+
+/// `POST /api/identities/<id>/keys`: a key proof by the key to add.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct AddKey {
+    pub proof: str,
+}
+
+/// `POST <platform>/cli/begin`'s answer (signed by a new key, which no one
+/// holds yet): the code its person types at `url`, a page signed in to the
+/// platform, by `expires_at` (ms), once.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct CliCode {
+    /// As shown: `WDJB-MJHT`.
+    pub code: str,
+    pub url: str,
+    pub expires_at: i64,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct KeyView {
+    pub npub: str,
+    pub added_at: i64,
+    /// The identity that added it.
+    pub added_by: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub revoked_at: Option<i64>,
+    /// The place whose key it is (docs/api.md, "Places"), by its origin:
+    /// a private home of its person's, paired with no page between. A
+    /// CLI's, an app's or an agent's names none.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub place: Option<str>,
+    /// What its holder is called, where the platform knows: an MCP
+    /// client's connection, by the client's name and the host it sends
+    /// its person back to (docs/api.md, "Connecting an MCP client").
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub label: Option<str>,
+    /// A live connection's: whether its person let it change things.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub writes: Option<bool>,
+}
+
+/// An identity as it, or its owner, sees it.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct IdentityView {
+    pub id: str,
+    pub kind: IdentityKind,
+    /// An agent's owner.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub owner: Option<str>,
+    /// A person's email: their latest sign-in's, verified (decision 45).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub email: Option<str>,
+    /// Where a person's picture is served (`/api/identities/<npub>/picture`).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub picture: Option<str>,
+    pub created_at: i64,
+    pub keys: Vec<KeyView>,
+    /// A person's agents.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub agents: Vec<str>,
+    /// A person's sign-ins.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub subjects: Vec<Subject>,
+    /// Whether this answer made it (a registration's replay answers false).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub created: Option<bool>,
+    /// `true` on a person's own `GET /api/identities/me` when they may put
+    /// an agent on the platform (docs/cloudflare-v1.md, decision 15): one of
+    /// the deployment's operators, while it runs agents there.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub platform_agents: Option<bool>,
+    /// On a person's own `GET /api/identities/me`, their private home,
+    /// when the deployment lists one for them (docs/api.md, "A private
+    /// agent"): where the shell frames it.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub private_home: Option<PrivateHome>,
+    /// On a person's own `GET /api/identities/me`, their other places
+    /// (docs/api.md, "Places"): each private home the deployment lists for
+    /// them, and whether its key is paired. None listed, none named.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub places: Vec<PlaceView>,
+    /// On a person's own `GET /api/identities/me`, the messengers they may
+    /// set up for their agents here (docs/api.md, "An agent's doors"): each
+    /// a connector template's id (`simplex`, `telegram`, `slack`) that the
+    /// deployment's connectors allow and it runs
+    /// (`fragment_core::connectors::Policy::offered`); `[]` when none.
+    /// Absent from a release before it, whose Settings offered all three.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub messengers: Option<Vec<str>>,
+}
+
+/// One of a person's other places, as their own view names it: its
+/// origin, and the key it acts here with once paired (an npub: revoking
+/// it unpairs the place), none until then.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct PlaceView {
+    pub origin: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub key: Option<str>,
+}
+
+/// `POST /api/places/pair`'s body (docs/api.md, "Places"): the ticket
+/// this deployment sent the place's page, redeemed signed by the key it
+/// names.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct PairPlace {
+    pub ticket: str,
+}
+
+/// `POST /api/places/pair`'s answer: whose the key is now, as which
+/// place's.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct PlacePaired {
+    pub identity: str,
+    pub origin: str,
+}
+
+/// `GET /api/places/key`'s answer, at a private home, to its owner's
+/// session alone (docs/api.md, "Places"): the platform the home is theirs
+/// at (`platform`, its origin), where its fragments are (`fragments`, an
+/// origin with `{name}`), whose the home is (`email`, as that platform's
+/// account names them), and the key the home keeps for them there, sealed
+/// (`key`, its npub), and whether that platform took it (`paired`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct PlaceKey {
+    pub platform: str,
+    pub fragments: str,
+    pub email: str,
+    pub key: str,
+    pub paired: bool,
+}
+
+/// `POST /api/places/sign`'s body: one call of the shell's to the home's
+/// platform, to sign with the home's key: its method, its URL in full (on
+/// that platform), and its body's SHA-256 (64 hex), when it sends one.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct PlaceSign {
+    pub method: str,
+    pub url: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub payload: Option<str>,
+}
+
+/// `POST /api/places/sign`'s answer: the call's `Authorization`, a NIP-98
+/// signature by the home's key, good for a minute.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct PlaceSigned {
+    pub authorization: str,
+}
+
+/// `POST /api/fragments/watch/ticket`'s answer: a one-use ticket that
+/// opens the signer's live list (`GET /api/fragments/watch?ticket=`)
+/// from their place's page, which a browser's socket cannot sign.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct WatchTicket {
+    pub ticket: str,
+    pub expires_at: i64,
+}
+
+/// A person's private home, as their own view names it: its origin, which
+/// the shell frames (and its page lets frame it).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct PrivateHome {
+    pub origin: str,
+}
+
+/// `POST /api/admin/private-agent`'s answer (docs/api.md, "A private
+/// agent"): where the browser goes, the person's own invite at their home
+/// (`invited`), or, for an email with an account there, the home itself,
+/// to sign in.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct PrivateAgent {
+    pub url: str,
+    pub invited: bool,
+}
+
+/// `PUT /api/f/<name>/members/<npub>` (owner)
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true, rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct SetRole {
+    pub role: Role,
+}
+
+/// `POST /api/f/<name>/invites` (owner): share with whoever signs in as
+/// `email` (decision 48).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true, rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct CreateInvite {
+    pub email: str,
+    pub role: Role,
+}
+
+/// An invite waiting on an email: whoever signs in as it, and accepts it,
+/// becomes a member at its role.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Invite {
+    pub email: str,
+    pub role: Role,
+    pub expires_at: i64,
+    pub created_by: str,
+}
+
+/// The answer to `POST /api/f/<name>/invites`: the invite, mailed, waiting
+/// on its person's yes. `Member` is what it answered before invites waited
+/// for one (the person who held the email, a member at once): no invite
+/// answers it now, and clients still read it.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub enum Shared {
+    Member(Member),
+    Invited(Invite),
+}
+
+impl std.Json for Shared {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        match x {
+            .Member(member) => o.field("member", member),
+            .Invited(invite) => o.field("invited", invite),
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Shared.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = js.fields(bytes, mut at, depth)?
+        let x = match f.sole(start)? {
+            "member" => Shared.Member(f.need("member")?),
+            "invited" => Shared.Invited(f.need("invited")?),
+            other => fail js.refused(start, "unknown variant `$other`"),
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("what a share answered")
+    }
+}
+
+/// `GET /api/invites` (a person): the invites waiting on the emails they
+/// sign in with, theirs to accept or decline, the soonest to run out
+/// first.
+@derive(Eq, std.Json, shape.Serde)
+pub struct InvitesWaiting {
+    pub invites: Vec<WaitingInvite>,
+}
+
+/// An invite waiting on an email of the asker's: the fragment, the role
+/// it grants, what it was called as it was sent, who shared it (their
+/// email; null when no one signs in as them now), the email it waits on,
+/// and when it runs out. The cell answers it as its registry reads it
+/// (cell/src/registry/invites.rs `waiting_for`, which names each column
+/// as this names its field), not through this type.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct WaitingInvite {
+    pub fragment: str,
+    pub role: Role,
+    pub title: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub from: Option<str>,
+    pub email: str,
+    pub expires_at: i64,
+}
+
+/// The answer to `POST /api/invites/<fragment>/accept`: the role they
+/// hold there now (a stronger one they held already is kept), and the
+/// fragment's page, which a client opens (FIN-458: an action's answer may
+/// name a page to open). Add-only: an answer from before it names none.
+@derive(Eq, std.Json, shape.Serde)
+pub struct InviteAccepted {
+    pub fragment: str,
+    pub role: Role,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub open: Option<str>,
+}
+
+/// `GET /api/f/<name>/invites` (owner): the invites waiting.
+@derive(Eq, std.Json, shape.Serde)
+pub struct InviteList {
+    pub invites: Vec<Invite>,
+}
+
+/// The answer to `POST /api/f/<name>/rotate` (owner): the tokens as they
+/// are now, and which of them this rotation renewed.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Rotated {
+    pub inbox_token: str,
+    pub view_token: str,
+    /// The scopes renewed: `inbox`, `view`.
+    pub rotated: Vec<str>,
+}
+
+/// `PUT /api/f/<name>/secrets/<KEY>` (editor): a secret's value and the
+/// hosts it may go to, always together. Its hosts change only with its
+/// value, so no editor widens where a value goes without holding it.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct PutSecret {
+    pub value: str,
+    /// At least one, at most `SECRET_HOSTS_MAX`, each as a URL names it
+    /// (`fragment_core::secrets::secret_host`).
+    pub hosts: Vec<str>,
+}
+
+/// A secret as `GET /api/f/<name>/secrets` (editor) shows it: its name and
+/// where it may go. Values never leave.
+@derive(Eq, std.Json, shape.Serde)
+pub struct SecretInfo {
+    pub name: str,
+    /// Empty for one set before secrets named hosts: it fills nowhere.
+    pub hosts: Vec<str>,
+}
+
+/// `GET /api/f/<name>/secrets` (editor), by name.
+@derive(Eq, std.Json, shape.Serde)
+pub struct SecretList {
+    pub secrets: Vec<SecretInfo>,
+}
+
+/// `PUT /api/f/<name>/grants` (owner, in person): grant this fragment's jobs
+/// permission to invoke `op` on `target` as this fragment's owner, while this
+/// fragment remains theirs alone (`only_you`, never written by others, not
+/// unmade). Checked live at use time.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct PutCallGrant {
+    pub target: str,
+    pub op: str,
+}
+
+/// One granted cross-fragment operation call (`GET /api/f/<name>/grants`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct CallGrant {
+    pub target: str,
+    pub op: str,
+    pub granted_by: str,
+    pub granted_at: i64,
+}
+
+/// `GET /api/f/<name>/grants` (viewer), ordered by `(target, op)`.
+@derive(Eq, std.Json, shape.Serde)
+pub struct CallGrantList {
+    pub grants: Vec<CallGrant>,
+}
+
+/// `DELETE /api/f/<name>/grants/<target>/<op>` (owner, in person).
+@derive(Eq, std.Json, shape.Serde)
+pub struct CallGrantRemoved {
+    pub ok: bool,
+    pub target: str,
+    pub op: str,
+}
+
+/// `PUT /api/f/<name>/visibility` (owner)
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct SetVisibility {
+    pub visibility: Visibility,
+}
+
+/// The refs a fragment's git has that the platform follows (its pins).
+pub const PINNED_REFS: [str; 2] = ["main", "live"]
+
+/// `POST /api/f/<name>/refresh`'s body: the ref its writer moved, which is
+/// all the platform reads again (a sync moved main, a rollback live).
+/// Without one (an older CLI's `{}`, or no body), both.
+@derive(Default, Eq, std.Json, shape.Serde)
+pub struct Refresh {
+    @std.Json(rename: "ref", omit_empty: true)
+    @shape.Serde(rename: "ref", default: true, omit_empty: true)
+    pub moved: Option<str>,
+}
+
+/// The refs a refresh with this body reads again. A body that names
+/// no ref, or is not one (the route once read none), reads both; a ref
+/// the platform does not pin is refused.
+pub fn Refresh.refs_of(body: [u8]) -> Vec<str> fails { base.Oops } {
+    let asked: Refresh = (shape.decode_bytes(body) ?? std.Default.default())
+    match asked.moved {
+        .None => seq.map(PINNED_REFS, { r => r.clone() }),
+        .Some(r) => if seq.has(PINNED_REFS, r) { [r.clone()] } else { fail base.oops("ref is main or live, not ${base.quoted(r)}") },
+    }
+}
+
+/// `GET /api/f/<name>/storage-token` (an editor and up: `git:read` +
+/// `git:write`), or with `?access=read` (a member, viewer and up:
+/// `git:read` alone): a code.storage JWT scoped to this fragment's repo.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct StorageToken {
+    pub token: str,
+    pub repo: str,
+    pub api: str,
+    pub expires_at: i64,
+    /// Whether it writes (`git:write`). A host before `?access=read`
+    /// named none, and minted only writers' tokens.
+    @shape.Serde(yes: true)
+    pub write: bool,
+}
+
+impl std.Json for StorageToken {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("token", x.token)
+        o.field("repo", x.repo)
+        o.field("api", x.api)
+        o.field("expiresAt", x.expires_at)
+        o.field("write", x.write)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        StorageToken.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = StorageToken {
+            token: f.need("token")?,
+            repo: f.need("repo")?,
+            api: f.need("api")?,
+            expires_at: f.need("expiresAt")?,
+            write: f.or("write", StorageToken.writes())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("StorageToken")
+    }
+}
+
+pub fn StorageToken.writes() -> bool {
+    true
+}
+
+/// What a storage token is asked for: `?access=read` asks for one that
+/// only reads; none, for one that writes too.
+@derive(Copy, Eq)
+pub enum StorageAccess {
+    Write,
+    Read,
+}
+
+/// The query's `access`: none or `read`.
+pub fn StorageAccess.parse(access: Option<str>) -> StorageAccess fails { base.Oops } {
+    match access {
+        .None => StorageAccess.Write,
+        .Some("read") => StorageAccess.Read,
+        .Some(other) => fail base.oops("access is read, or left out for a token that writes too, not ${base.quoted(other)}"),
+    }
+}
+
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum OpKind {
+    Query,
+    Mutation,
+    /// Runs as a Workflow, one durable step at a time.
+    Job,
+}
+
+pub fn OpKind.as_str(move me: OpKind) -> str {
+    match me {
+        .Query => "query",
+        .Mutation => "mutation",
+        .Job => "job",
+    }
+}
+
+pub fn OpKind.parse(s: str) -> Option<OpKind> {
+    seq.find([OpKind.Query, OpKind.Mutation, OpKind.Job], { k => k.as_str() == s })
+}
+
+/// An operation as `fragment.json` declares it.
+@derive(Eq, shape.Serde)
+pub struct OpDecl {
+    pub kind: OpKind,
+    /// The weakest role that may call it.
+    pub role: Role,
+    /// Its input's JSON Schema (the supported subset); also its tool schema.
+    @shape.Serde(default: true, omit_empty: true)
+    pub input: Option<std.json.Value>,
+    /// A mutation whose calls leave no ledger row (`"ephemeral": true`):
+    /// no replay (the same id runs again) and no effects (docs/api.md, Apps).
+    @shape.Serde(default: true, omit_empty: true)
+    pub ephemeral: bool,
+    /// What it does, in plain text, for a person or an agent choosing it
+    /// (1 to `limits::OP_DESCRIPTION_MAX_CHARS` characters). None when the
+    /// manifest gives none, and then absent from the wire.
+    @shape.Serde(default: true, omit_empty: true)
+    pub description: Option<str>,
+}
+
+impl std.Json for OpDecl {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("kind", x.kind)
+        o.field("role", x.role)
+        o.field_if(x.input.is_some(), "input", x.input)
+        o.field_if(x.ephemeral != std.Default.default(), "ephemeral", x.ephemeral)
+        o.field_if(x.description.is_some(), "description", x.description)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        OpDecl.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = OpDecl {
+            kind: f.need("kind")?,
+            role: f.need("role")?,
+            input: f.maybe_value("input")?,
+            ephemeral: f.or("ephemeral", std.Default.default())?,
+            description: f.or("description", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("OpDecl")
+    }
+}
+
+/// A channel as `fragment.json` declares it (app channels), or a built-in.
+@derive(Eq, shape.Serde)
+pub struct ChannelDecl {
+    /// The weakest role that may read it.
+    pub read: Role,
+    /// The weakest role that may post to it (the platform appends the
+    /// record: no app code runs); never weaker than `read`. `None`: the
+    /// channel takes no posts.
+    @shape.Serde(default: true, omit_empty: true)
+    pub post: Option<Role>,
+    /// Only a signed-in poster's post is appended (`"signedIn": true`): an
+    /// anonymous visitor holding the `post` role is refused (401).
+    @shape.Serde(rename: "signedIn", default: true, omit_empty: true)
+    pub signed_in: bool,
+    /// Only this kind of member posts (`"from": "agent"`): a poster who is
+    /// no member of the fragment, a member of the other kind, or an agent
+    /// acting for someone is refused (403), and an app publishes nothing
+    /// there (a mutation's effect or a job step names whoever called it:
+    /// `effects::check_record`), so a record there is that kind's own (a
+    /// chat's `work`: its agents' steps, never a person's forgery of one).
+    /// The same fact a channel trigger's `from` reads.
+    /// `None`: whoever holds the `post` role.
+    @shape.Serde(default: true, omit_empty: true)
+    pub from: Option<IdentityKind>,
+    /// Its members' lists show each member's newest record of these kinds
+    /// (`"listed": {"kinds": [...], "fields": [...]}`): what a chat's agents
+    /// are doing, on their people's rows. The platform never reads what a
+    /// kind means: it is the template's. `None`: nothing is listed.
+    @shape.Serde(default: true, omit_empty: true)
+    pub listed: Option<ListedDecl>,
+    /// Kinds of record it keeps each poster's newest of (`"newest":
+    /// [...]`), which one read answers (`GET …/channels/{c}/newest`): the
+    /// latest state each poster says, found however far back it was said
+    /// (a chat's agents' helpers working). A kind is a body's `kind`, as
+    /// for `listed`; nothing goes to its members' lists. Empty: none kept.
+    @shape.Serde(default: true, omit_empty: true)
+    pub newest: Vec<str>,
+}
+
+impl std.Json for ChannelDecl {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("read", x.read)
+        o.field_if(x.post.is_some(), "post", x.post)
+        o.field_if(x.signed_in, "signedIn", x.signed_in)
+        o.field_if(x.from.is_some(), "from", x.from)
+        o.field_if(x.listed.is_some(), "listed", x.listed)
+        o.field_if(!x.newest.is_empty(), "newest", x.newest)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ChannelDecl.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = ChannelDecl {
+            read: f.need("read")?,
+            post: f.or("post", std.Default.default())?,
+            signed_in: f.or("signedIn", std.Default.default())?,
+            from: f.or("from", std.Default.default())?,
+            listed: f.or("listed", std.Default.default())?,
+            newest: f.or("newest", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("ChannelDecl")
+    }
+}
+
+/// A channel's `listed`: the kinds of record whose newest, each member's,
+/// its members' lists show, and the fields of its body they carry. A
+/// record's kind here is its body's `kind` (a string), as a template
+/// writes it (a post's record kind is always `message`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct ListedDecl {
+    /// 1 to `limits::LISTED_KINDS_MAX`, each `valid_listed_kind`, no repeats.
+    pub kinds: Vec<str>,
+    /// At most `limits::LISTED_FIELDS_MAX`, each `valid_listed_field`, no
+    /// repeats; a body's field that is no string is left out.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub fields: Vec<str>,
+}
+
+/// A listed record as a person's list carries it (`ListedFragment.listed`):
+/// a member's newest record of a kind its channel lists, sent to the lists
+/// of the members whose role may read that channel, and to no one else's.
+@derive(Eq, shape.Serde)
+pub struct ListedRecord {
+    pub channel: str,
+    /// Who posted it: a member of the fragment.
+    pub principal: str,
+    /// Its body's `kind`.
+    pub kind: str,
+    /// Its body's listed fields that are strings, each cut to
+    /// `limits::LISTED_VALUE_MAX_CHARS` characters.
+    @shape.Serde(default: true, omit_empty: true)
+    pub fields: sorted.Map<str, str>,
+    /// When it was posted (ms); a poster who posts the same again moves it
+    /// at most `limits::LISTED_FRESH_MS` behind.
+    pub at: i64,
+}
+
+impl std.Json for ListedRecord {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("channel", x.channel)
+        o.field("principal", x.principal)
+        o.field("kind", x.kind)
+        o.field_if(!x.fields.is_empty(), "fields", x.fields)
+        o.field("at", x.at)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ListedRecord.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = ListedRecord {
+            channel: f.need("channel")?,
+            principal: f.need("principal")?,
+            kind: f.need("kind")?,
+            fields: f.or("fields", std.Default.default())?,
+            at: f.need("at")?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("ListedRecord")
+    }
+}
+
+/// A listed kind: `^[A-Za-z0-9._-]{1,64}$` (a chat's `turn.start`).
+pub fn valid_listed_kind(kind: str) -> bool {
+    !kind.is_empty() && kind.len() <= 64 && base.bytes(kind).all({ c => std.text.is_ascii_alnum(c) || seq.has(b"._-", c) })
+}
+
+/// A listed field: `^[A-Za-z][A-Za-z0-9_]{0,31}$`, and never `kind`, which
+/// every listed record names already.
+pub fn valid_listed_field(field: str) -> bool {
+    let b = base.bytes(field)
+    !b.is_empty() && b.len() <= 32 && std.text.is_ascii_alpha(b[0]) && b.all({ c => std.text.is_ascii_alnum(c) || c == '_' }) && field != "kind"
+}
+
+/// Who wrote a record, as the platform stamps it as it appends one, never
+/// as its caller says (FIN-615): its principal is whom it was written as,
+/// and this is what wrote the words. Only a person's or an agent's own post
+/// is its principal's own words.
+///
+/// Open (`x-fragment-open`, docs/wire): an author this build does not know
+/// reads as `Other`.
+@derive(Copy, Eq, shape.Serde)
+@shape.Serde(rename_all: "snake_case")
+pub enum Author {
+    /// A person's post, signed or in their session (an anonymous visitor's
+    /// too).
+    Person,
+    /// An agent's post, as itself or for its owner.
+    Agent,
+    /// App code: a mutation's effect or a job's step, in a fragment that
+    /// runs its author's own code. It speaks for no one: its principal is
+    /// whoever called the code, not who chose the words.
+    Code,
+    /// The platform: its own records (`events`, `ops`, a schedule firing),
+    /// and what a release's code writes (a blessed template, unforked).
+    Platform,
+    /// A door: a relay its owner opened (a connector's release code, a
+    /// door's signed post), or a delivery to the fragment's inbox.
+    Door,
+    /// An author this build does not know, which a newer platform names:
+    /// read as this so that one new author breaks no shipped CLI or pinned
+    /// image. Never written. Last: serde's `other` must be.
+    @shape.Serde(other: true)
+    Other,
+}
+
+impl std.Json for Author {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.write(std.json.encode(x.as_str()), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Author.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let name: str = std.json.get_str(bytes, mut at)?
+        Author.parse(name) ?? Author.Other
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an author")
+    }
+}
+
+pub fn Author.as_str(move me: Author) -> str {
+    match me {
+        .Person => "person",
+        .Agent => "agent",
+        .Code => "code",
+        .Platform => "platform",
+        .Door => "door",
+        .Other => "other",
+    }
+}
+
+/// An author the platform writes, by its stored name: never `Other`.
+pub fn Author.parse(s: str) -> Option<Author> {
+    match s {
+        "person" => .Some(Author.Person),
+        "agent" => .Some(Author.Agent),
+        "code" => .Some(Author.Code),
+        "platform" => .Some(Author.Platform),
+        "door" => .Some(Author.Door),
+        _ => .None,
+    }
+}
+
+/// One record in a channel. Records are appended by the platform (`events`,
+/// `ops`, and posts to a channel its fragment.json declares postable) or by
+/// mutations' effects (app channels), never by a client's own hand.
+@derive(Eq, std.Json, shape.Serde)
+pub struct ChannelRecord {
+    pub channel: str,
+    pub seq: i64,
+    pub at: i64,
+    /// npub, `anon:…`, or `platform`
+    pub principal: str,
+    /// Who wrote it, as the platform stamped it as it appended it. Absent
+    /// on a record stored before the stamp, which reads as it did.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub author: Option<Author>,
+    pub kind: str,
+    /// The JSON text the cell stored, passed through as it is: the cell
+    /// neither parses a body it just wrote nor one it reads back.
+    @std.Json(raw: true)
+    @shape.Serde(raw: true)
+    pub body: str,
+    /// Whose ask the platform wrote it for, when it wrote it for someone: a
+    /// schedule's fire, its maker's (FIN-720). Absent on any other record.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub asker: Option<str>,
+    /// The schedule id that fired this record (`record_schedules.id`; FIN-1081),
+    /// stamped only on platform-appended schedule fires. Absent on all other records.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub schedule: Option<i64>,
+    /// Proof that its asker asked the agent reading it (docs/api.md, "Who
+    /// asked: mandates"): on a channel read by an agent member as itself,
+    /// a record a person wrote to it (or a door relayed for them, or a
+    /// schedule fired for them) carries one, which its calls carry in
+    /// place of `for`. Absent elsewhere.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub mandate: Option<str>,
+}
+
+/// `POST /api/f/<name>/channels/<channel>` (the channel's `post` role): a
+/// record the platform appends as the poster. `id` is the poster's own
+/// (`^[A-Za-z0-9._:-]{1,128}$`): the same id with the same body answers the
+/// record it appended and appends nothing; with another body it is 409.
+@derive(Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct PostRecord {
+    pub id: str,
+    /// At most `limits::RECORD_BODY_MAX_BYTES` of JSON.
+    pub body: std.json.Value,
+}
+
+impl std.Json for PostRecord {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("body", x.body)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        PostRecord.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = PostRecord {
+            id: f.need("id")?,
+            body: f.value("body")?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("PostRecord")
+    }
+}
+
+/// `PUT /api/f/<name>/channels/<channel>/draft`, by whoever may post
+/// there: a record not written yet, as it is written (a reply as it
+/// streams), shown to the channel's readers live and never stored (a
+/// `draft` frame on `__live`); `text: null` stops it. The record its poster
+/// then writes with the same `turn` replaces it on a page.
+@derive(Eq, std.Json, shape.Serde)
+pub struct PutDraft {
+    pub turn: str,
+    /// At most `limits::RECORD_BODY_MAX_BYTES`.
+    pub text: Option<str>,
+}
+
+/// `POST /api/f/<name>/channels/<channel>/held`: the post ids (each one a
+/// `PostRecord::id`) the asker wonders whether it posted there, at most
+/// `limits::HELD_IDS_MAX`.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct PostsHeldAsk {
+    pub ids: Vec<str>,
+}
+
+/// Its answer: those of them the channel holds as the asker's own posts,
+/// in the order asked. It never answers of another poster's.
+@derive(Eq, std.Json, shape.Serde)
+pub struct PostsHeld {
+    pub held: Vec<str>,
+}
+
+/// A post's answer: the record, and whether this id had posted it before.
+@derive(Eq, std.Json, shape.Serde)
+pub struct Posted {
+    pub record: ChannelRecord,
+    pub replayed: bool,
+}
+
+/// The kind of every posted record (a mutation's publish names its own).
+pub const POST_KIND: str = "message"
+
+/// `GET /api/f/<name>/channels/<channel>?after=` (the channel's reader):
+/// A page in ascending seq order. `next` is its last seq for a forward
+/// read, its first seq for a backwards read, or the input cursor if empty.
+/// `more`: whether the channel holds records past the page in the
+/// direction read (added 2026-11; absent from older releases' pages).
+// Eq is of a record's body as text (raw JSON), for what reads one text two
+// ways; to compare two records' bodies, compare the JSON instead
+@derive(Eq, std.Json, shape.Serde)
+pub struct ChannelPage {
+    pub channel: str,
+    pub records: Vec<ChannelRecord>,
+    /// The next page's cursor: `after` it reading forward, `before` it
+    /// reading back.
+    pub next: i64,
+    /// Whether records remain past the page in the direction read: a page
+    /// cut short by its bytes (`limits::CHANNEL_HTTP_PAGE_MAX_BYTES`) says
+    /// so here, so it is not read as the last.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub more: bool,
+}
+
+/// `GET /api/f/<name>/channels/<channel>/newest` (the channel's reader):
+/// each poster's newest record of each kind the channel keeps the newest
+/// of (`ChannelDecl::newest`), the newest first, at most
+/// `limits::NEWEST_KEPT_MAX`. A record the channel no longer keeps (past
+/// its retention) is none; a channel that keeps no kind answers none.
+// Eq is of a record's body as text (raw JSON), for what reads one text two
+// ways; to compare two records' bodies, compare the JSON instead
+@derive(Eq, std.Json, shape.Serde)
+pub struct ChannelNewest {
+    pub channel: str,
+    pub records: Vec<ChannelRecord>,
+}
+
+// a newest read fits one page's bytes
+priv const HOLDS_14: () = { assert fragment.proto.limits.NEWEST_KEPT_MAX * fragment.proto.limits.RECORD_BODY_MAX_BYTES < fragment.proto.limits.CHANNEL_HTTP_PAGE_MAX_BYTES }
+
+/// What a subscription's URL receives (`POST`, unsigned: the URL is the
+/// subscriber's capability): one new record of the channel it follows.
+@derive(std.Json, shape.Serde)
+pub struct Delivery {
+    @std.Json(rename: "type")
+    @shape.Serde(rename: "type")
+    pub kind: DeliveryType,
+    pub fragment: str,
+    pub channel: str,
+    pub record: ChannelRecord,
+}
+
+/// The kinds of `Delivery` (one so far).
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum DeliveryType {
+    Record,
+}
+
+/// Channel names: `^[a-z][a-z0-9_-]{0,63}$`.
+pub fn valid_channel_name(name: str) -> bool {
+    let b = base.bytes(name)
+    !b.is_empty() && b.len() <= 64 && std.text.is_ascii_lower(b[0]) && b.all({ c => std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '_' || c == '-' })
+}
+
+/// The channels every fragment has.
+pub const BUILTIN_CHANNELS: [str; 3] = ["events", "ops", "inbox"]
+
+/// What starts a triggered run, as `fragment.json`'s `triggers` declares it.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "lowercase")
+pub enum TriggerOn {
+    /// A five-field schedule, UTC.
+    Cron(str),
+    /// Each record appended to this channel (`inbox`, or an app channel).
+    Channel(str),
+    /// A move of `main` that changes a path matching this pattern.
+    Files(str),
+    /// Each install of new code: a deploy that moves `live`, or a blessed
+    /// template's changed release re-installed. Always `true` (the
+    /// manifest refuses any other value).
+    Installed(bool),
+    /// The fragment's object waking for someone: the first request of its
+    /// activation that a person or an agent made, never an alarm or the
+    /// platform's own. At most once per activation. Always `true`.
+    Woke(bool),
+}
+
+impl std.Json for TriggerOn {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        match x {
+            .Cron(schedule) => o.field("cron", schedule),
+            .Channel(channel) => o.field("channel", channel),
+            .Files(pattern) => o.field("files", pattern),
+            .Installed(yes) => o.field("installed", yes),
+            .Woke(yes) => o.field("woke", yes),
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        TriggerOn.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = js.fields(bytes, mut at, depth)?
+        let x = match f.sole(start)? {
+            "cron" => TriggerOn.Cron(f.need("cron")?),
+            "channel" => TriggerOn.Channel(f.need("channel")?),
+            "files" => TriggerOn.Files(f.need("files")?),
+            "installed" => TriggerOn.Installed(f.need("installed")?),
+            "woke" => TriggerOn.Woke(f.need("woke")?),
+            other => fail js.refused(start, "unknown variant `$other`"),
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("what starts it")
+    }
+}
+
+/// What starts it, and on what: `("cron", schedule)`, `("channel",
+/// channel)`, `("files", pattern)`, `("installed", "")` or `("woke",
+/// "")`; the names are its wire keys.
+pub fn TriggerOn.parts(me: TriggerOn) -> (str, str) {
+    match me {
+        .Cron(c) => ("cron", c.clone()),
+        .Channel(c) => ("channel", c.clone()),
+        .Files(f) => ("files", f.clone()),
+        .Installed(_) => ("installed", ""),
+        .Woke(_) => ("woke", ""),
+    }
+}
+
+pub fn TriggerOn.from_parts(kind: str, move target: str) -> Option<TriggerOn> {
+    match kind {
+        "cron" => .Some(TriggerOn.Cron(target)),
+        "channel" => .Some(TriggerOn.Channel(target)),
+        "files" => .Some(TriggerOn.Files(target)),
+        "installed" => .Some(TriggerOn.Installed(true)),
+        "woke" => .Some(TriggerOn.Woke(true)),
+        _ => .None,
+    }
+}
+
+@derive(Eq, shape.Serde)
+pub struct TriggerDecl {
+    @shape.Serde(flatten: true)
+    pub on: TriggerOn,
+    /// The operation it runs (a mutation or a job).
+    pub run: str,
+    /// A channel trigger's posters: only a record posted by a member of
+    /// this kind starts a run (a chat's agents' replies: `"from":
+    /// "agent"`). None: every record.
+    @shape.Serde(default: true, omit_empty: true)
+    pub from: Option<IdentityKind>,
+    /// A channel trigger's kinds of record: only a record whose body's
+    /// `kind` is one of these starts a run (a chat's agents' questions:
+    /// `"kinds": ["turn.prompt"]` on `work`), at most
+    /// `limits::TRIGGER_KINDS_MAX`, each `valid_listed_kind`. Empty: every
+    /// record.
+    @shape.Serde(default: true, omit_empty: true)
+    pub kinds: Vec<str>,
+}
+
+impl std.Json for TriggerDecl {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.flat(x.on)
+        o.field("run", x.run)
+        o.field_if(x.from.is_some(), "from", x.from)
+        o.field_if(!x.kinds.is_empty(), "kinds", x.kinds)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        TriggerDecl.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = js.fields(bytes, mut at, depth)?
+        let run = f.need("run")?
+        let from = f.need("from")?
+        let kinds = f.or("kinds", [])?
+        let on = match f.first(["cron", "channel", "files", "installed", "woke"]) {
+            .Some(named) => std.json.decode<TriggerOn>(named)?,
+            .None => fail js.refused(start, "no variant of enum TriggerOn found in flattened data"),
+        }
+        TriggerDecl { on, run, from, kinds }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("TriggerDecl")
+    }
+}
+
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum RunStatus {
+    /// Recorded; its Workflow is being started.
+    Queued,
+    Running,
+    Succeeded,
+    /// Failed after its retries: kept for a replay.
+    Held,
+    /// Not started: its operation was paused, or the chain was too deep.
+    Blocked,
+}
+
+pub fn RunStatus.as_str(move me: RunStatus) -> str {
+    match me {
+        .Queued => "queued",
+        .Running => "running",
+        .Succeeded => "succeeded",
+        .Held => "held",
+        .Blocked => "blocked",
+    }
+}
+
+pub fn RunStatus.parse(s: str) -> Option<RunStatus> {
+    seq.find([RunStatus.Queued, RunStatus.Running, RunStatus.Succeeded, RunStatus.Held, RunStatus.Blocked], { r => r.as_str() == s })
+}
+
+/// How a run started: someone's call, another run's step, or a trigger.
+///
+/// This release tolerates what the next writes: a `via` it does not know
+/// (a trigger kind a later release added, read after a rollback, or by an
+/// older CLI) is `Unknown`, shown as written and taken as a trigger's, so
+/// a new kind needs no forward-only step (FIN-328's needed one).
+@derive(Eq)
+pub enum Via {
+    Call,
+    /// A step of another run called it (`trigger` names the parent run).
+    Job,
+    Cron,
+    Channel,
+    Files,
+    Installed,
+    Woke,
+    Unknown(str),
+}
+
+impl shape.Serde for Via {
+    fn write_json(x: Self, mut w: shape.Writer) { w.str(x.as_str()) }
+    fn read_json(mut r: shape.Reader) -> Self { Via.from_str(r.str()) }
+}
+
+impl std.Json for Via {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.write(std.json.encode(x.as_str()), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Via.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        Via.from_str(std.json.get_str(bytes, mut at)?)
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a via")
+    }
+}
+
+pub const Via.KNOWN: [Via; 7] = [Via.Call, Via.Job, Via.Cron, Via.Channel, Via.Files, Via.Installed, Via.Woke]
+
+pub fn Via.as_str(me: Via) -> str {
+    match me {
+        .Call => "call",
+        .Job => "job",
+        .Cron => "cron",
+        .Channel => "channel",
+        .Files => "files",
+        .Installed => "installed",
+        .Woke => "woke",
+        .Unknown(s) => s.clone(),
+    }
+}
+
+/// Started by a trigger: these runs act as the fragment, pause with
+/// their operation, and count toward its hourly ceiling. One this
+/// release does not know is a trigger's: calls and jobs are known.
+pub fn Via.triggered(me: Via) -> bool {
+    !(me is .Call | .Job)
+}
+
+pub fn Via.from_str(move s: str) -> Via {
+    seq.find(Via.KNOWN, { v => v.as_str() == s }) ?? Via.Unknown(s)
+}
+
+pub fn Via.into_str(v: Via) -> str {
+    v.as_str()
+}
+
+/// One run of an operation: a job, or a triggered mutation (`GET /api/f/<name>/runs`).
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct Run {
+    pub id: i64,
+    pub op: str,
+    pub via: Via,
+    /// The cron schedule, channel, file pattern, or parent run.
+    @shape.Serde(default: true, omit_empty: true)
+    pub trigger: Option<str>,
+    pub principal: str,
+    pub status: RunStatus,
+    pub attempt: u32,
+    pub depth: u32,
+    pub created_at: i64,
+    @shape.Serde(default: true, omit_empty: true)
+    pub finished_at: Option<i64>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub error: Option<str>,
+    /// Only when one run is read.
+    @shape.Serde(default: true, omit_empty: true)
+    pub input: Option<std.json.Value>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub output: Option<std.json.Value>,
+    /// What its paid steps were charged on the ledger that paid (micro-dollars).
+    @shape.Serde(default: true, omit_empty: true)
+    pub cost_micros: Option<i64>,
+    /// Its input and error are withheld from this reader: they may hold
+    /// the record that started it (`via: channel`), of a channel the
+    /// reader's role may not read, or one no longer declared.
+    @shape.Serde(default: true, omit_empty: true)
+    pub withheld: bool,
+}
+
+impl std.Json for Run {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("op", x.op)
+        o.field("via", x.via)
+        o.field_if(x.trigger.is_some(), "trigger", x.trigger)
+        o.field("principal", x.principal)
+        o.field("status", x.status)
+        o.field("attempt", x.attempt)
+        o.field("depth", x.depth)
+        o.field("createdAt", x.created_at)
+        o.field_if(x.finished_at.is_some(), "finishedAt", x.finished_at)
+        o.field_if(x.error.is_some(), "error", x.error)
+        o.field_if(x.input.is_some(), "input", x.input)
+        o.field_if(x.output.is_some(), "output", x.output)
+        o.field_if(x.cost_micros.is_some(), "costMicros", x.cost_micros)
+        o.field_if(x.withheld, "withheld", x.withheld)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Run.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Run {
+            id: f.need("id")?,
+            op: f.need("op")?,
+            via: f.need("via")?,
+            trigger: f.or("trigger", std.Default.default())?,
+            principal: f.need("principal")?,
+            status: f.need("status")?,
+            attempt: f.need("attempt")?,
+            depth: f.need("depth")?,
+            created_at: f.need("createdAt")?,
+            finished_at: f.or("finishedAt", std.Default.default())?,
+            error: f.or("error", std.Default.default())?,
+            input: f.maybe_value("input")?,
+            output: f.maybe_value("output")?,
+            cost_micros: f.or("costMicros", std.Default.default())?,
+            withheld: f.or("withheld", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Run")
+    }
+}
+
+/// `GET /api/f/<name>/runs` (viewer): newest first, how many runs are in
+/// each status (`queued`, `running`, …), and the operations whose triggers
+/// are paused.
+@derive(Eq, std.Json, shape.Serde)
+pub struct RunList {
+    pub runs: Vec<Run>,
+    pub counts: sorted.Map<str, u64>,
+    pub paused: Vec<str>,
+}
+
+/// `POST /api/f/<name>/pause` (editor): triggers stop starting runs of
+/// `op`; calls still work.
+@derive(Eq, std.Json, shape.Serde)
+pub struct SetPaused {
+    pub op: str,
+    pub paused: bool,
+}
+
+/// Optional generic pre-fire guard on a scheduled record (`AddSchedule.when`,
+/// `Schedule.when`): before a tick appends its record, the platform runs
+/// read-only query `op` on `fragment` (or this fragment when omitted) as the
+/// schedule's asker, and fires only when `field` in the query's JSON answer is
+/// truthy (`true`, a finite number > 0, or a non-empty string, array, or object).
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct ScheduleWhen {
+    /// Target fragment (`<label>--<suffix>`). Omit to query this fragment itself.
+    @shape.Serde(default: true, omit_empty: true)
+    pub fragment: Option<str>,
+    /// Declared `query` operation on the target fragment.
+    pub op: str,
+    /// Optional JSON object passed as input to the query (defaults to `{}`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub input: Option<std.json.Value>,
+    /// Dotted JSON field path in the query result (e.g. `"pending"` or `"counts.due"`).
+    pub field: str,
+}
+
+impl std.Json for ScheduleWhen {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field_if(x.fragment.is_some(), "fragment", x.fragment)
+        o.field("op", x.op)
+        o.field_if(x.input.is_some(), "input", x.input)
+        o.field("field", x.field)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ScheduleWhen.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = ScheduleWhen {
+            fragment: f.need("fragment")?,
+            op: f.need("op")?,
+            input: f.maybe_value("input")?,
+            field: f.need("field")?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("ScheduleWhen")
+    }
+}
+
+/// `POST /api/f/<name>/schedules` (editor): a scheduled record (docs/api.md,
+/// "Scheduled records"): at each minute `cron` names (UTC), the fragment
+/// appends `record` to its channel `channel`, as itself (when `when`, if set,
+/// matches).
+@derive(Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct AddSchedule {
+    pub cron: str,
+    pub channel: str,
+    pub record: std.json.Value,
+    /// Optional pre-fire query guard evaluated as the schedule's asker.
+    @shape.Serde(default: true, omit_empty: true)
+    pub when: Option<ScheduleWhen>,
+}
+
+impl std.Json for AddSchedule {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("cron", x.cron)
+        o.field("channel", x.channel)
+        o.field("record", x.record)
+        o.field_if(x.when.is_some(), "when", x.when)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AddSchedule.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = AddSchedule {
+            cron: f.need("cron")?,
+            channel: f.need("channel")?,
+            record: f.value("record")?,
+            when: f.need("when")?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("AddSchedule")
+    }
+}
+
+/// `PUT /api/f/<name>/schedules/<id>` (editor): update a schedule's pause
+/// state, cron, channel, and/or record in place (at least one field must be named).
+@derive(Default, Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct SetSchedule {
+    @shape.Serde(default: true, omit_empty: true)
+    pub paused: Option<bool>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub cron: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub channel: Option<str>,
+    @shape.Serde(default: true, omit_empty: true, given: true)
+    pub record: Option<std.json.Value>,
+    /// Optional optimistic-concurrency guard: when set, the server rejects the
+    /// update with `409 Conflict` if the stored record no longer matches.
+    @shape.Serde(default: true, omit_empty: true, given: true)
+    pub if_record: Option<std.json.Value>,
+}
+
+impl std.Json for SetSchedule {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field_if(x.paused.is_some(), "paused", x.paused)
+        o.field_if(x.cron.is_some(), "cron", x.cron)
+        o.field_if(x.channel.is_some(), "channel", x.channel)
+        o.field_if(x.record.is_some(), "record", x.record)
+        o.field_if(x.if_record.is_some(), "if_record", x.if_record)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        SetSchedule.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = SetSchedule {
+            paused: f.need("paused")?,
+            cron: f.need("cron")?,
+            channel: f.need("channel")?,
+            record: f.given_value("record")?,
+            if_record: f.given_value("if_record")?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("SetSchedule")
+    }
+}
+
+/// `POST /api/f/<name>/schedules/<id>/fire` (editor): trigger a scheduled
+/// record immediately outside its regular cron tick.
+@derive(Default, Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct FireSchedule {
+    /// When true, bypass the `when.field` truthiness check while still
+    /// enforcing live target access and role checks.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub force: bool,
+}
+
+/// A scheduled record, as a fragment's viewers read it.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct Schedule {
+    pub id: i64,
+    pub cron: str,
+    /// Its schedule in words (`fragment_core::schedule::said`).
+    pub said: str,
+    pub channel: str,
+    /// The record's body each fire appends.
+    pub record: std.json.Value,
+    /// Optional pre-fire query guard, when set.
+    @shape.Serde(default: true, omit_empty: true)
+    pub when: Option<ScheduleWhen>,
+    /// Who added it (an editor).
+    pub created_by: str,
+    pub created_at: i64,
+    pub paused: bool,
+    /// When it fires next (ms since the epoch); none while paused.
+    @shape.Serde(default: true, omit_empty: true)
+    pub next_at: Option<i64>,
+    /// When it last fired; none before its first.
+    @shape.Serde(default: true, omit_empty: true)
+    pub last_at: Option<i64>,
+}
+
+impl std.Json for Schedule {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("cron", x.cron)
+        o.field("said", x.said)
+        o.field("channel", x.channel)
+        o.field("record", x.record)
+        o.field_if(x.when.is_some(), "when", x.when)
+        o.field("createdBy", x.created_by)
+        o.field("createdAt", x.created_at)
+        o.field("paused", x.paused)
+        o.field_if(x.next_at.is_some(), "nextAt", x.next_at)
+        o.field_if(x.last_at.is_some(), "lastAt", x.last_at)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Schedule.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Schedule {
+            id: f.need("id")?,
+            cron: f.need("cron")?,
+            said: f.need("said")?,
+            channel: f.need("channel")?,
+            record: f.value("record")?,
+            when: f.need("when")?,
+            created_by: f.need("createdBy")?,
+            created_at: f.need("createdAt")?,
+            paused: f.need("paused")?,
+            next_at: f.need("nextAt")?,
+            last_at: f.need("lastAt")?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Schedule")
+    }
+}
+
+/// `GET /api/f/<name>/schedules` (viewer): oldest first.
+@derive(Eq, std.Json, shape.Serde)
+pub struct ScheduleList {
+    pub schedules: Vec<Schedule>,
+}
+
+/// An add's answer: the schedule, and whether the same one was there
+/// already (the same cron, channel, record, and `when` guard: added again,
+/// it is that one).
+@derive(Eq, std.Json, shape.Serde)
+pub struct ScheduleAdded {
+    pub schedule: Schedule,
+    pub replayed: bool,
+}
+
+/// `PUT /api/f/<name>/schedules/<id>` answer.
+@derive(Eq, std.Json, shape.Serde)
+pub struct ScheduleUpdated {
+    pub schedule: Schedule,
+}
+
+/// `DELETE /api/f/<name>/schedules/<id>` answer.
+@derive(Eq, std.Json, shape.Serde)
+pub struct ScheduleRemoved {
+    pub ok: bool,
+    pub removed: i64,
+}
+
+/// `POST /api/f/<name>/schedules/<id>/fire` answer.
+@derive(Eq, std.Json, shape.Serde)
+pub struct ScheduleFired {
+    pub fired: bool,
+    pub skipped: bool,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub reason: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub record: Option<ChannelRecord>,
+    pub schedule: Schedule,
+}
+
+/// What a comment points at on a fragment's page (docs/api.md, Comments):
+/// the element its author picked, as the page's own picker described it
+/// (cell/comments.mjs). For agents: the shell shows the note and its pin,
+/// not these. The page's code can say anything here, so it is a hint for
+/// whoever acts on the comment, never a grant.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct CommentTarget {
+    /// The page's path, from its root (`/`, `/settings.html`).
+    pub path: str,
+    /// A CSS selector that found the element as it was picked.
+    pub selector: str,
+    /// Its tag, lower case (`button`); none from an agent naming it by
+    /// selector alone (`fragment comment add --on`).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub tag: str,
+    /// The start of its visible text.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub text: str,
+    /// The start of its HTML.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub html: str,
+    /// Its size on screen, in CSS pixels.
+    /// None (0) from an agent naming it by selector alone.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub width: u32,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub height: u32,
+    /// How wide the page was when it was picked; none (0) from an agent.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub viewport: u32,
+    /// Where in the element it was clicked, in thousandths of its width and
+    /// height from its top left (`0..=1000`): its pin is drawn there.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub at_x: Option<u16>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub at_y: Option<u16>,
+    /// An area drawn on the page (a drag, not a click): its size in
+    /// thousandths of the element's, from `at_x`, `at_y` (its top left).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub at_w: Option<u16>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub at_h: Option<u16>,
+}
+
+/// `POST /api/f/<name>/comments` (a member, signed in): a comment on an
+/// element (`target`), or a reply to a thread (`replyTo`, its first
+/// comment's id), never both.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct AddComment {
+    pub text: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub target: Option<CommentTarget>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub reply_to: Option<i64>,
+}
+
+/// `PUT /api/f/<name>/comments/<id>` (editor): a thread resolved, or
+/// reopened.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct SetComment {
+    pub resolved: bool,
+}
+
+/// A comment, as a fragment's members read it.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Comment {
+    pub id: i64,
+    /// Its thread's first comment; none on a first comment.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub reply_to: Option<i64>,
+    /// Who wrote it (an npub).
+    pub author: str,
+    pub text: str,
+    /// What a first comment points at; none on a reply.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub target: Option<CommentTarget>,
+    /// The live deploy its page showed when it was written, when one had.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub live: Option<str>,
+    pub created_at: i64,
+    /// When its thread was resolved, and by whom; on a first comment.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub resolved_at: Option<i64>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub resolved_by: Option<str>,
+}
+
+/// Someone a comment names, as its readers see them: a person's email
+/// (to a member, of a member: decision 48), an agent's title.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct CommentAuthor {
+    pub kind: IdentityKind,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub email: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub title: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub picture: Option<str>,
+}
+
+/// `GET /api/f/<name>/comments` (a member, signed in): every comment,
+/// oldest first, and the people they name.
+@derive(Eq, std.Json, shape.Serde)
+pub struct CommentList {
+    pub comments: Vec<Comment>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub authors: sorted.Map<str, CommentAuthor>,
+}
+
+/// `POST /api/f/<name>/replay` (editor): runs a held or blocked run again
+/// with its original input.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Replay {
+    pub run: i64,
+}
+
+/// `POST /api/f/<name>/ops/<op>`
+@derive(Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct OpCall {
+    pub id: str,
+    @shape.Serde(default: true)
+    pub input: std.json.Value,
+}
+
+impl std.Json for OpCall {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("input", x.input)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        OpCall.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = OpCall {
+            id: f.need("id")?,
+            input: f.given_value("input")? ?? std.json.Value.Null,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("OpCall")
+    }
+}
+
+@derive(Eq, shape.Serde)
+pub struct OpResult {
+    pub result: std.json.Value,
+    /// True when this operation id already ran and the stored result is returned.
+    pub replayed: bool,
+}
+
+impl std.Json for OpResult {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("result", x.result)
+        o.field("replayed", x.replayed)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        OpResult.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = OpResult {
+            result: f.value("result")?,
+            replayed: f.need("replayed")?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("OpResult")
+    }
+}
+
+/// The canonical form of an operation input: object keys sorted at every
+/// level, so equal inputs serialize equally. Explicit rather than relying on
+/// serde_json's map order, which a `preserve_order` feature anywhere in the
+/// dependency graph would change.
+pub fn canonical_json(v: std.json.Value) -> str {
+    let out = ""
+    write_canonical(v, mut out)
+    out
+}
+
+/// The object key serde_json keeps for itself. Since 1.0.157 (the fix for
+/// RUSTSEC-2026-0649) it refuses to keep JSON as raw JSON when an object
+/// in it has this key first, and the platform keeps an operation's input,
+/// a record's body and an app's answer as raw JSON, written with each
+/// object's keys sorted (`canonical_json`; serde_json's own map sorts them
+/// too). So JSON with an object whose least key is this one is refused
+/// where it comes in (`kept_raw`), before anything is written.
+pub const RESERVED_KEY: str = "$$serde_json::private::RawValue"
+
+/// Why serde_json would not keep some JSON as raw JSON (its error, `e`),
+/// in words.
+pub fn unkept_raw(e: std.json.Bad) -> str {
+    "an object in it has ${base.quoted(RESERVED_KEY)} as its first key (keys sorted), which serde_json keeps for itself (${js.says(e)})"
+}
+
+/// `json`, as `canonical_json` writes it, kept as serde_json keeps raw
+/// JSON, or why it would not be (`unkept_raw`). Only for JSON the
+/// platform wrote: any other refusal (whitespace, a syntax error) would be
+/// named wrongly.
+pub fn kept_raw(json: str) -> str fails { base.Oops } {
+    js.raw(json) catch { e => fail base.oops(unkept_raw(e)) }
+}
+
+pub fn write_canonical(v: std.json.Value, mut out: str) {
+    out.push(js.sorted(v).encode())
+}
+

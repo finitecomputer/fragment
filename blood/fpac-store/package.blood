@@ -1,0 +1,6 @@
+/// `fpac-store` (github fpac, 61c454c, crates/store): the state of a
+/// computer's disk and every rule that changes it, its cleaner included.
+///
+/// UNAUDITED, as fpac-format is: a sealed disk's seals are
+/// `fragment.crypto`'s. An experiment: it must not guard anything real.
+Package { name: "fpac_store", caps: [], deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }, Dep { name: "fpac_format", source: .Path { path: "../fpac-format" } }, Dep { name: "fpac_remote", source: .Path { path: "../fpac-remote" } }] }

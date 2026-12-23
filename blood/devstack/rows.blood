@@ -1,0 +1,74 @@
+/// A deployment's connection rows, by reference (FIN-509).
+///
+/// A connection's catalog row is a file of the checkout,
+/// `deploy/providers/<name>.jsonc`, and a deployment's `providers` names it
+/// (`{"row": "<name>", …}`) beside what is the deployment's alone: the store
+/// name of its OAuth client's secret (`key`) and the client's id
+/// (`client_id`). So a row's hosts, scopes and names for people ship with
+/// the release that reads them, a fix to one reaches every deployment, and
+/// no deployment keeps a copy to drift.
+///
+/// A row written in place (an operator key, a person's own key, or a
+/// connection a deployment keeps for itself) is as it was.
+namespace fragment.devstack.rows
+
+/// Where the rows are, under the checkout.
+pub const DIR: str = "deploy/providers"
+
+/// A `providers` list with each reference (`{"row": "<name>", …}`) replaced
+/// by its row, in place; every other entry is kept as it is.
+pub fn resolved(providers: [std.json.Value], root: str) -> Vec<std.json.Value> needs { os.All } fails { base.Oops } {
+    seq.map(providers, { p => if p.get_view("row").is_some() { referenced(p, root)? } else { p.clone() } })
+}
+
+/// One reference's row: its file's, with the reference's own fields beside
+/// it.
+///
+/// - `key` and `client_id` are the deployment's two facts, both or neither.
+///   With both, the row connects through the browser (`client_id` goes into
+///   its `connection_oauth`). With neither, the row is offered without that
+///   connect, its `connection_oauth` dropped: as dev and the e2e offer
+///   Google, through the Pipes fake.
+/// - Any other field replaces the row's (a deployment's own `note`, its
+///   `accounts_max`), never its `name` or `kind`.
+priv fn referenced(reference: std.json.Value, root: str) -> std.json.Value needs { os.All } fails { base.Oops } {
+    if js.object(reference).is_none() {
+        fail base.oops("providers: a reference to a row is an object")
+    }
+    let named = js.at(reference, "row")
+    let name = named.as_str().filter({ n => name_ok(n) }) ?? fail base.oops("providers: a row is named by its file ($DIR/<name>.jsonc), not ${named.encode()}")
+    let path = paths.join(paths.join(root, DIR), "$name.jsonc")
+    let text = files.read_to_string(path) catch { e => fail base.within(e, "providers: the row $name is $path") }
+    let row = js.parse(fragment.devstack.strip_comments(text)) catch { e => fail base.oops("parse $path: ${js.says(e)}") }
+    if js.object(row).is_none() || js.word(row, "name") != name {
+        fail base.oops("$path: a row is an object, named as its file")
+    }
+    match ((try reference.get("key")).ok(), (try reference.get("client_id")).ok()) {
+        (.Some(key), .Some(client_id)) => {
+            let oauth = js.at(row, "connection_oauth")
+            if js.object(oauth).is_none() {
+                fail base.oops("providers: the row $name has no connection_oauth for a client_id to go in")
+            }
+            js.put(mut oauth, "client_id", client_id)
+            js.put(mut row, "connection_oauth", oauth)
+            js.put(mut row, "key", key)
+        }
+        (.None, .None) => {
+            let _ = js.drop(mut row, "connection_oauth")
+        }
+        _ => fail base.oops("providers: the row $name names its key (its client secret's name in the store) and its client_id, or neither"),
+    }
+    for (field, value) in js.members(reference) {
+        match field {
+            "row" | "key" | "client_id" => {}
+            "name" | "kind" => fail base.oops("providers: the row $name is a $DIR file's: a reference gives it no other $field"),
+            _ => js.put(mut row, field, value.clone()),
+        }
+    }
+    row
+}
+
+/// A row's name, as a file's: nothing a path would read as more.
+priv fn name_ok(name: str) -> bool {
+    name.len() >= 1 && name.len() <= 64 && std.bytes.of_str(name).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+}

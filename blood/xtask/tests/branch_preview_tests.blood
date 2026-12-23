@@ -1,0 +1,68 @@
+/// Run the actual CLI without an account token, a browser or a Calendar template.
+namespace fragment.xtask.tests
+
+priv const DEV: str = r#"{
+    "account_id":"local-account", "zone":"dev.example", "host_secret":"private-host-name",
+    "workos":{"client_id":"private-client","api_key":"private-key"},
+    "codestorage":{"org":"org","private_key":"private-git-key"},
+    "connectors":[], "ai_gateway":"gateway", "platform_agents":true,
+    "providers":[{
+        "name":"google","kind":"connection","hosts":["www.googleapis.com"],
+        "placements":[{"header":"authorization","format":"Bearer {}"}],"env":["GOOGLE_OAUTH_ACCESS_TOKEN"]
+    }]
+}"#
+
+/// xtask on the checkout in `dir`, its config beside it.
+priv fn ran(dir: str, args: [str]) -> proc.Output needs { task.All } {
+    let command = proc.Command.new(program())
+        .env("HOME", dir)
+        .env("CARGO_MANIFEST_DIR", paths.join(dir, "checkout"))
+        .env_remove("CLOUDFLARE_API_TOKEN")
+        .env_remove("CHROME_BIN")
+        .args(args)
+        .arg("--config")
+        .arg(paths.join(dir, "dev.json"))
+    base.sure((try sh.output(command)), "xtask runs")
+}
+
+priv fn refuses(dir: str, args: [str], reason: str) needs { task.All } {
+    let out = ran(dir, args)
+    let error = sh.text(out.stderr)
+    assert !out.status.success() && error.contains(reason) // {args:?}: {error}
+}
+
+@timeout(ms: 600000)
+test "a bare checkout can plan and reach deployment without creating a scenario" {
+    provide { task.Host } {
+        let dir = scratch("branch-preview")
+        let root = paths.join(dir, "checkout")
+        base.sure((try sh.create_dir_all(paths.join(root, "crates/devstack"))), "a checkout")
+        base.sure((try sh.write_text(paths.join(root, "crates/devstack/Cargo.toml"), "")), "its mark")
+        let config = paths.join(dir, "dev.json")
+        let d = base.sure((try sh.parse(DEV)), "a config")
+        base.sure((try sh.write_text(config, d.encode())), "its config")
+        let plan = ran(dir, ["preview", "plan"])
+        assert plan.status.success()
+        let output = sh.text(plan.stdout)
+        assert !output.contains("private-")
+        let result = base.sure((try sh.parse(output)), "a plan is JSON")
+        let configured = js.at(result, "configured")
+        assert js.at(configured, "connections") == js.list([])
+        assert js.at(configured, "connections_without_oauth") == js.list([js.text("google")])
+        assert js.at(configured, "connectors") == js.list([])
+        assert js.at(configured, "computers") == js.yes(false)
+        assert js.at(configured, "models") == js.yes(true)
+        assert js.at(configured, "platform_agents") == js.yes(true)
+        assert js.at(result, "verified") == js.yes(false)
+        assert !files.exists(paths.join(dir, ".local"))
+
+        refuses(dir, ["preview", "up"], "CLOUDFLARE_API_TOKEN is not set")
+        refuses(dir, ["scenario", "up", "calendar"], "lacks Calendar")
+        refuses(dir, ["scenario", "up", "world"], "CLOUDFLARE_API_TOKEN is not set")
+        assert !files.exists(paths.join(root, "target"))
+        js.put(mut d, "dns_token_file", js.text("do-not-read"))
+        base.sure((try sh.write_text(config, d.encode())), "its config")
+        refuses(dir, ["preview", "plan"], "dedicated dev config")
+        base.sure((try sh.remove_dir_all(dir)), "removed")
+    }
+}

@@ -1,0 +1,727 @@
+/// `fragment home files --store`: nothing left behind. Every file of an
+/// agent's home that its files' pick does not bring (files.rs), but those
+/// never read (a name that may hold a password or key), is kept whole in a
+/// storage fragment the way `fragment offload` keeps what it moves
+/// (offload.rs): under `home/<its path>`, a file past one upload in parts,
+/// and a note where it was, under `--notes`, so `fragment offload --back
+/// <note>` brings it back, checked against the zip's own CRC-32 of it.
+/// Paul (2026-11-19): a move always carries all the data, never less.
+///
+/// **Never through this disk.** From a move's stage, each part of a blob's
+/// size is copied on the platform, stage to blobs (`Source::copy`); a
+/// smaller one is read by range into git. An old agent's home can be many
+/// times this computer's disk (2026-11-18: a 47 GB import failed on 20 GB).
+///
+/// **A note per bounded group.** A folder whose kept files are at most
+/// `NOTE_FILES_MAX` and `NOTE_BYTES_MAX` gets one note, so any note can
+/// come back onto a computer with room; past either, its folders and its
+/// files each get their own (a file alone, whatever its size).
+///
+/// **Too deep is kept, not refused** (FIN-755). A file whose own place,
+/// `home/<its path>`, would be past a repo path's length (an old export's
+/// run logs, folders deep) is a group alone, kept under a short place of
+/// its own (`LONG`), or a shorter one still for a long name. Its note is
+/// still where it was, and names that place; a name too long for its
+/// note's own is named short (`offload::note_name`).
+///
+/// **A path git refuses is kept the same way** (FIN-863). Storage is git,
+/// which refuses a path with a `.git` part (a worktree's or a submodule's
+/// `.git` file, a file in a `.git` folder) or a name Windows reads as one
+/// (`codestorage::git_takes`). Such a file is a group alone under a short
+/// place too, and one whose own name git refuses is kept there by another
+/// (`~` for its first letter, its record's `stored`), so `--back` brings it
+/// back by its own name.
+///
+/// **Proven before its note.** A group's parts are committed, then found
+/// at main, each the size it was written, and each blob in the store. Only
+/// then is its note written (whole, never over another: offload's
+/// `publish`). Cut off, a run goes on: the notes say what is kept (and a
+/// file brought back beside its note's place, what was), and a group with
+/// no note yet is made again: the same paths, the same blobs.
+///
+/// **Never over what is kept.** Each notes folder is its own place in
+/// storage, named as it is (`~/old-agent/home`'s files under `home/`): a
+/// file the notes name counts as kept only while its size and CRC-32 are
+/// the home's, and a home whose files differ from what its notes keep (an
+/// old agent that ran again before another move) is refused before
+/// anything is written, to be kept beside, with a new notes folder. Every
+/// path a run writes is checked first against every other, and against
+/// what the notes keep: a file named as another's part never takes it.
+///
+/// **One storage fragment holds at most `STORE_FILES_MAX` files and
+/// `STORE_BYTES_MAX` bytes**, what a person's export takes of one (FIN-869:
+/// past either, the whole export fails). What it holds is counted as the
+/// export counts it, a blob at its own size (`export_sizes`), whoever wrote
+/// it. A home with more is kept in several: a run stops before the first
+/// note past either and says what is left, for another (`--store` again,
+/// naming the next). A file alone past it is refused before anything is
+/// written, as a name too long is: a note names one fragment, so a file is
+/// never split across two.
+namespace fragment.cli.home.store
+
+/// The files one note keeps, at most: what `fragment offload` moves at once.
+pub const NOTE_FILES_MAX: u64 = fragment.cli.offload.FILES_MAX
+/// The bytes one folder's note keeps, at most: a third of the room a
+/// computer's owner is told it is short of (`ROOM_TOLD_MAX`), so any note
+/// comes back where there is room. A file past it has a note alone.
+pub const NOTE_BYTES_MAX: u64 = fragment.core.computer.disk.ROOM_TOLD_MAX / 3
+/// The files one storage fragment holds, at most: what a person's export
+/// takes of one fragment, less room for its own (manifest, and the like).
+pub const STORE_FILES_MAX: u64 = fragment.core.export.limits.FILES_MAX - STORE_ROOM
+priv const STORE_ROOM: u64 = 16
+/// The bytes one storage fragment holds, at most (FIN-869): what a
+/// person's export takes of one fragment's part (`FRAGMENT_MAX_BYTES`;
+/// past it the whole export fails, every time), less room for its own:
+/// each file's header and padding in the archive (`ENTRY_ROOM` at most),
+/// and its manifest, meta and the like. Counted as the export counts
+/// them: a blob at its own size, never its pointer's (`export_sizes`).
+pub const STORE_BYTES_MAX: u64 = fragment.core.export.limits.FRAGMENT_MAX_BYTES - STORE_BYTES_ROOM
+priv const STORE_BYTES_ROOM: u64 = fragment.core.export.limits.GIB
+/// One file's header and padding in the archive, at most: a pax header,
+/// its record and the file's own (a path past ustar's), three blocks, and
+/// its last block's padding (`a_storage_fragment_at_its_most_is_within_the_exports`).
+priv const ENTRY_ROOM: u64 = 4 * fragment.core.export.BLOCK
+// every file's header and padding is a small part of the room
+priv const HOLDS_1: () = { assert fragment.core.export.limits.FILES_MAX * ENTRY_ROOM <= STORE_BYTES_ROOM / 8 }
+/// Copies on the platform at once.
+priv const COPIES_AT_ONCE: u64 = 4
+/// The parts of a group read or copied before they are committed, at most:
+/// what a run holds in memory at once (small parts are under a blob's size).
+priv const WINDOW: u64 = 16
+// a note a store writes is one offload reads
+priv const HOLDS_2: () = { assert NOTE_FILES_MAX <= fragment.cli.offload.PARTS_MAX && STORE_FILES_MAX <= fragment.cli.offload.PARTS_MAX }
+// a note comes back where there is room
+priv const HOLDS_3: () = { assert NOTE_BYTES_MAX > 0 && NOTE_BYTES_MAX < fragment.core.computer.disk.ROOM_TOLD_MAX }
+// a folder's note fits one storage fragment: only a file alone can be past it
+priv const HOLDS_4: () = { assert NOTE_BYTES_MAX < STORE_BYTES_MAX }
+
+
+/// What `into` holds as a person's export counts it (FIN-869): each of its
+/// own files at main, by path, at its size (a blob's, never its pointer's),
+/// as the platform lists them (`GET /api/f/{name}/files`, the listing the
+/// export reads). Its pin is refreshed first, so the listing is of main at
+/// `head`; one of another (a writer between, or a pin behind) is refused,
+/// never guessed at.
+pub fn export_sizes(c: fragment.cli.api.Client, into: str, head: Option<str>) -> Map<str, u64> needs { fcli.All } fails { fcli.Error } {
+    c.call_as<std.json.Value>(c.post_json("/api/f/$into/refresh", fragment.proto.Refresh { moved: .Some(fragment.cli.codestorage.MAIN) })?)?
+    let listed: std.json.Value = c.call_as(c.get("/api/f/$into/files")?)?
+    if js.at(listed, "ref").as_str() != head {
+        fail fcli.coded(fragment.cli.api.Code.Conflict, "$into's files changed as they were counted (another writer, or the platform behind): nothing was written. Run this again")
+    }
+    let files = (js.array(js.at(listed, "files")) ?? fail fcli.oops("$into's files listed no files"))
+    let sizes: Map<str, u64> = Map.new<str, u64>()
+    for f in files {
+        if js.is_true(f, "release") {
+            continue
+        }
+        match (js.at(f, "path").as_str(), js.at(f, "size").as_u64()) {
+            (.Some(path), .Some(size)) => {
+                sizes.insert(path.clone(), size)
+            }
+            _ => fail fcli.oops("$into's files listed one without its path and size: ${js.raw_of(js.sorted(f))}"),
+        }
+    }
+    sizes
+}
+
+/// What `keep` did, and what it leaves for another storage fragment.
+@derive(std.Json)
+pub struct Stored {
+    /// The storage fragment of this run.
+    pub fragment: str,
+    /// Where the notes are.
+    pub notes: str,
+    /// Kept now, and the notes written for them.
+    pub files: u64,
+    pub bytes: u64,
+    pub notes_written: u64,
+    /// Kept before (a note says so, or brought back from one).
+    pub already: u64,
+    pub already_bytes: u64,
+    /// Not kept yet: this storage fragment is full. Keep them in another.
+    @std.Json(omit_empty: true)
+    pub more: Option<More>,
+}
+
+@derive(Copy, std.Json)
+pub struct More {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// Whether `path` at `rev` in `into` holds `want` byte-for-byte (either
+/// inline in git or through its blob pointer). Fails closed (`false`) on any
+/// missing file, size/hash mismatch, or read failure.
+priv fn stored_bytes_match(c: fragment.cli.api.Client, mut held: fragment.cli.codestorage.Held, into: str, rev: str, path: str, want: [u8]) -> bool needs { fcli.All } {
+    let .Ok(git) = (try read_at(c, mut held, rev, path)) else {
+        return false
+    }
+    match fragment.core.blob.parse(git) {
+        .Some(p) => {
+            if p.size != want.len() || p.sha256 != fragment.core.blob.sha256_hex(want) {
+                return false
+            }
+            let .Ok(got) = (try download(c, "/api/f/$into/blobs/${p.sha256}", p.size)) else {
+                return false
+            }
+            got[..] == want
+        }
+        .None => git[..] == want,
+    }
+}
+
+priv fn read_at(c: fragment.cli.api.Client, mut held: fragment.cli.codestorage.Held, rev: str, path: str) -> Vec<u8> needs { fcli.All } fails { fragment.cli.codestorage.CsError } {
+    let storage = held.get(c)?
+    storage.read_file(path, rev)?
+}
+
+/// The bytes at `path`, `size` of them, whole.
+priv fn download(c: fragment.cli.api.Client, path: str, size: u64) -> Vec<u8> needs { fcli.All } fails { fcli.Error } {
+    let got: Vec<u8> = Vec.with_capacity(size)
+    c.download_into(path, size, { piece => got.push_bytes(piece) })?
+    got
+}
+
+/// What a part is in git once kept: a blob's pointer, whose blob must be
+/// in the store, or its own bytes.
+priv enum Kept {
+    Blob(str),
+    Bytes,
+}
+
+/// A part of a file being kept: whose it is (its place in its group),
+/// where it begins there, the path it is kept at, and its length.
+priv struct Part {
+    priv file: u64,
+    priv offset: u64,
+    priv path: str,
+    priv len: u64,
+}
+
+/// A part made: what git holds of it, what that is, and its bytes' CRC-32.
+priv struct Made {
+    priv bytes: Vec<u8>,
+    priv kept: Kept,
+    priv crc: u32,
+}
+
+/// The CRC-32 of some bytes and `len` more, from the first's (`a`) and the
+/// others' (`b`): what crc32fast's `Hasher::combine` answers. Bytes pushed
+/// after others multiply theirs by x^8 each, in the field the CRC is in.
+priv fn combined(a: u32, b: u32, len: u64) -> u32 {
+    let (left, power, shift) = (len, 1u32 << 23, 1u32 << 31)
+    while left > 0 {
+        if left & 1 == 1 {
+            shift = times(power, shift)
+        }
+        power = times(power, power)
+        left >>= 1
+    }
+    times(shift, a) ^ b
+}
+
+/// `a * b` modulo the CRC-32's polynomial, bits in its order (the highest
+/// bit is x^0).
+priv fn times(a: u32, b: u32) -> u32 {
+    let (out, bit, b) = (0u32, 1u32 << 31, b)
+    while bit > 0 {
+        if a & bit != 0 {
+            out ^= b
+        }
+        b = if b & 1 == 1 { (b >> 1) ^ 0xEDB88320u32 } else { b >> 1 }
+        bit >>= 1
+    }
+    out
+}
+
+/// Keeps `keep` (every file of `src` not brought otherwise) in the storage
+/// fragment `into`, with a note for each group under `notes`.
+pub fn keep(c: fragment.cli.api.Client, src: fragment.cli.home.source.Source, move keep: Vec<str>, into: str, notes: str) -> Stored needs { fcli.All } fails { fcli.Error } {
+    keep_within(c, src, keep, into, notes, STORE_FILES_MAX, STORE_BYTES_MAX)?
+}
+
+/// Keeps `keep` in `into` using a `storePartBytes` already validated by the
+/// caller (`files::bring`), before anything was written to either fragment.
+pub fn keep_with_part_bytes(c: fragment.cli.api.Client, src: fragment.cli.home.source.Source, move keep: Vec<str>, into: str, notes: str, part_bytes: u64) -> Stored needs { fcli.All } fails { fcli.Error } {
+    keep_bounded(c, src, keep, into, notes, Bounds { files_max: STORE_FILES_MAX, bytes_max: STORE_BYTES_MAX, part_bytes: .Some(part_bytes) })?
+}
+
+priv struct Bounds {
+    priv files_max: u64,
+    priv bytes_max: u64,
+    priv part_bytes: Option<u64>,
+}
+
+/// `keep`, a storage fragment holding at most `files_max` files and
+/// `bytes_max` bytes.
+priv fn keep_within(c: fragment.cli.api.Client, src: fragment.cli.home.source.Source, move keep: Vec<str>, into: str, notes: str, files_max: u64, bytes_max: u64) -> Stored needs { fcli.All } fails { fcli.Error } {
+    keep_bounded(c, src, keep, into, notes, Bounds { files_max, bytes_max, part_bytes: .None })?
+}
+
+/// A home's file's size and its zip's CRC-32 of it, when it has both.
+priv fn size_and_crc(src: fragment.cli.home.source.Source, path: str) -> Option<(u64, u32)> {
+    let .Some(e) = src.get(path) else { return .None }
+    if (try src.sums(path)) is .Ok(sums) && sums is .Some((crc, _)) { .Some((e.size, crc)) } else { .None }
+}
+
+/// Each file at `rev`, by its path, at its size in git.
+priv fn files_at(c: fragment.cli.api.Client, mut held: fragment.cli.codestorage.Held, rev: str) -> Map<str, u64> needs { fcli.All } fails { fcli.Error } {
+    let storage = held.get(c) catch { e => fail fcli.own(e) }
+    let listed = storage.list_files(rev) catch { e => fail fcli.own(e) }
+    let there: Map<str, u64> = Map.new<str, u64>()
+    for e in listed.entries {
+        there.insert("${e.path}", e.size)
+    }
+    there
+}
+
+/// Whether the note at `at` (its bytes `bytes`, its record `r`) is an old
+/// one of the home's own, restored there and backed up in this store
+/// already (FIN-769).
+priv fn restored_old_note(c: fragment.cli.api.Client, mut held: fragment.cli.codestorage.Held, src: fragment.cli.home.source.Source, keep_paths: Map<str, str>, sizes: Map<str, u64>, root: str, into: str, head: Option<str>, at: str, bytes: [u8], r: fragment.cli.offload.Record) -> bool needs { fcli.All } {
+    if !r.files.any({ f => f.crc32.is_none() }) {
+        return false
+    }
+    let .Some(rel) = keep_paths.lookup(at) else { return false }
+    let .Some((size, crc32)) = size_and_crc(src, rel) else { return false }
+    if bytes.len() != size || std.hash.crc32(bytes) != crc32 {
+        return false
+    }
+    let .Some(stored) = stored_path_of(root, rel) else { return false }
+    if sizes.lookup(stored) != .Some(size) {
+        return false
+    }
+    let .Some(rev) = head else { return false }
+    stored_bytes_match(c, mut held, into, rev, stored, bytes)
+}
+
+priv fn keep_bounded(c: fragment.cli.api.Client, src: fragment.cli.home.source.Source, move keep: Vec<str>, into: str, notes: str, bounds: Bounds) -> Stored needs { fcli.All } fails { fcli.Error } {
+    let Bounds { files_max, bytes_max, part_bytes } = bounds
+    if files_max > STORE_FILES_MAX || bytes_max > STORE_BYTES_MAX {
+        base.broken<()>("a storage fragment holds what an export takes")
+    }
+    if src.kind() == "folder" {
+        fail fcli.coded(fragment.cli.api.Code.InvalidUsage, "--store keeps a zip's or a stage's files, whose CRC-32 each note names: zip the folder first")
+    }
+    let part_bytes = match part_bytes {
+        .Some(n) => {
+            if n == 0 {
+                base.broken<()>("a part holds bytes")
+            }
+            n
+        }
+        .None => {
+            let list: fragment.proto.FragmentList = c.call_as(c.get("/api/fragments")?)?
+            fragment.cli.session.store_part_bytes(list, c.agent().is_some())?
+        }
+    }
+    let into = fragment.cli.offload.check_into(c, into)?
+    files.create_dir_all(notes) catch { e => fail fcli.within(e, "making $notes") }
+    let notes = files.canonicalize(notes) catch { e => fail fcli.within(e, "finding $notes") }
+
+    // this notes folder's own place in storage: its name, never `LONG`,
+    // where any notes folder's long names are kept, nor one git refuses
+    let root = paths.file_name(notes) ?? ""
+    if root.is_empty() || root == LONG || !fragment.core.codestorage.git_takes("$root/x") {
+        fail fcli.coded(fragment.cli.api.Code.InvalidUsage, "$notes: --notes names a folder whose name a fragment's folder can be (such as home), but $LONG")
+    }
+
+    let held = fragment.cli.codestorage.Held.new(into, fragment.cli.codestorage.Wants.Write)
+    let storage = held.get(c) catch { e => fail fcli.own(e) }
+    if !storage.writes() {
+        fail fcli.coded(fragment.cli.api.Code.Forbidden, "you can read $into but not write it: keep files in a fragment you edit")
+    }
+    let blobs = fragment.cli.blobs.Blobs.new(c, into)
+    let author = fragment.cli.codestorage.Author.writer(c.writer_id())
+    let head = storage.branch_head(fragment.cli.codestorage.MAIN) catch { e => fail fcli.own(e) }
+    let there: Map<str, u64> = match head {
+        .Some(rev) => files_at(c, mut held, rev)?,
+        .None => Map.new<str, u64>(),
+    }
+    let had_manifest = there.contains("fragment.json")
+    // what it holds as its person's export counts it, by path, and in all
+    let sizes = export_sizes(c, into, head)?
+    let bytes_held = 0u64
+    for size in sizes.values() {
+        bytes_held += size
+    }
+
+    // what the notes keep: each file as kept (its size and sums), and the
+    // paths its parts hold, by fragment
+    let covered: Map<str, fragment.cli.offload.Moved> = Map.new<str, fragment.cli.offload.Moved>()
+    let taken: Map<(str, str), str> = Map.new<(str, str), str>()
+    let keep_paths: Map<str, str> = Map.new<str, str>()
+    let keep_dirs: Map<str, str> = Map.new<str, str>()
+    for p in keep {
+        keep_paths.insert(paths.join(notes, p), p.clone())
+        for dir in folders_of(p) {
+            let at = paths.join(notes, dir)
+            if !keep_dirs.contains(at) {
+                keep_dirs.insert(at, dir.clone())
+            }
+        }
+    }
+    // a non-note file there named as a note is, with the home's bytes, was
+    // brought back from its note (FIN-757)
+    // (`brought`, below)
+    // FIN-769: a valid `fragment offload` note (no zip CRC-32) at a kept file's
+    // place is treated as a restored archive file ONLY when this storage
+    // fragment already holds the exact same bytes at its storage path. A live
+    // `fragment offload` note — even if another file of the exact same length
+    // happens to sit at `<root>/<rel>` in storage — fails that content check
+    // and stays in `found`, so the collision is refused before anything is
+    // written (never silently dropped and lost on `offload --back`).
+    let found = notes_under_with(notes, { at => brought(src, keep_paths, at) }, { at, bytes, r => restored_old_note(c, mut held, src, keep_paths, sizes, root, into, head, at, bytes, r) })?
+    for (note, r) in found {
+        let folder = base.must(paths.parent(note), "a note has a folder")
+        let dir = base.must(paths.strip_prefix(folder, notes), "found under the notes")
+        for f in r.files {
+            let path = if dir.is_empty() { f.path.clone() } else { "$dir/${f.path}" }
+            for (part, _) in r.parts(f) {
+                taken.insert((r.fragment.clone(), part.clone()), path.clone())
+            }
+            covered.insert(path, f.clone())
+        }
+    }
+    // FIN-769: existing notes also reserve their restore destinations (both
+    // exact file paths and their ancestor directories), so a later import into
+    // the same `--notes` folder cannot place a new note where an earlier note
+    // needs to restore a file or folder.
+    let reserved_paths = keep_paths.clone()
+    let reserved_dirs = keep_dirs.clone()
+    for path in covered.keys() {
+        let at = paths.join(notes, path)
+        if !reserved_paths.contains(at) {
+            reserved_paths.insert(at, path.clone())
+        }
+        for dir in folders_of(path) {
+            let at = paths.join(notes, dir)
+            if !reserved_dirs.contains(at) {
+                reserved_dirs.insert(at, dir.clone())
+            }
+        }
+    }
+    // a path that is a file and a folder of the home both is no home a
+    // filesystem held: its notes could not say which comes back
+    let folders: Map<str, bool> = Map.new<str, bool>()
+    for e in src.entries() {
+        for dir in folders_of(e.path) {
+            folders.insert(dir.clone(), true)
+        }
+    }
+    for both in src.entries() {
+        if folders.contains(both.path) {
+            fail fcli.coded(fragment.cli.api.Code.InvalidRequest, "${both.path} is a file and a folder of this home both: it is not kept")
+        }
+    }
+    let todo: Vec<Keep> = []
+    let differ: Vec<str> = []
+    let (already, already_bytes) = (0u64, 0u64)
+    for path in keep {
+        let size = (src.get(path) ?? fail fcli.oops("$path: no such file")).size
+        let (crc32, mode) = (src.sums(path)? ?? fail fcli.oops("$path: its zip names no CRC-32"))
+        if covered.lookup(path) is .Some(f) {
+            if f.size == size && f.crc32 == .Some(crc32) {
+                // kept already, as this home holds it
+                already += 1
+                already_bytes += size
+            } else {
+                // kept, but other bytes: another copy of the home's
+                differ.push(path.clone())
+            }
+        } else if brought_back(paths.join(notes, path), size, crc32) {
+            already += 1
+            already_bytes += size
+        } else {
+            let mode = if mode is .Some(m) && m != 0 { m } else { 0o644u32 }
+            todo.push(Keep { path: path.clone(), size, crc32, mode })
+        }
+    }
+    if !differ.is_empty() {
+        fail fcli.coded(fragment.cli.api.Code.Conflict, "${differ.len()} files the notes in $notes keep are other bytes than this home's (${differ[0]}, …): they keep another copy of it. Nothing was written. Keep this one beside it, with --notes naming a new folder (such as $notes-2)")
+    }
+    // FIN-769: a home file that lands at an existing live note's place cannot
+    // share that path with the note: refuse before anything is written.
+    for (note, _) in found {
+        if keep_paths.lookup(note) is .Some(clash) {
+            fail fcli.coded(fragment.cli.api.Code.Conflict, "$clash in this home is at an existing note's place ($note): move $clash aside, then run this again. Nothing was written")
+        }
+    }
+
+    let done = Stored { fragment: into.clone(), notes: "$notes", files: 0, bytes: 0, notes_written: 0, already, already_bytes, more: .None }
+    let groups = groups(todo, part_bytes, root)
+    let records: Vec<fragment.cli.offload.Record> = []
+    for g in groups {
+        let at = (g.at(root) ?? fail fcli.coded(fragment.cli.api.Code.InvalidUsage, "${g.key} cannot be kept: its name is longer than a file's can be (${fragment.cli.offload.NAME_MAX} bytes), or one no fragment's file can have. Nothing was written"))
+        records.push(g.record(into, at, notes, part_bytes))
+    }
+    // every path a run writes is its file's alone: never another's, nor
+    // one a note keeps (a file named as another's part), and each note's
+    // place its own, never a note's there (a name named short, crafted to
+    // be another's), checked first
+    let noted: Map<str, bool> = Map.new<str, bool>()
+    for (note, _) in found {
+        noted.insert(note.clone(), true)
+    }
+    for (n, g) in seq.numbered(groups) {
+        let r = records[n]
+        let note_path = g.note(notes)
+        if noted.contains(note_path) {
+            fail fcli.coded(fragment.cli.api.Code.InvalidRequest, "${g.key}'s note would be $note_path, a note's place already: nothing was written")
+        }
+        noted.insert(note_path.clone(), true)
+        // FIN-769: a planned note's place cannot also be a kept file's path in
+        // this home or an existing note's restore destination: refuse before
+        // anything is written, naming the path to move aside.
+        if reserved_paths.lookup(note_path) is .Some(clash) {
+            fail fcli.coded(fragment.cli.api.Code.Conflict, "${g.key}'s note would be $note_path, which is also a path in this home ($clash): move $clash aside, then run this again. Nothing was written")
+        }
+        if (try files.symlink_metadata(note_path)) is .Ok(m) && m.is_dir() {
+            fail fcli.coded(fragment.cli.api.Code.Conflict, "${g.key}'s note would be $note_path, where a folder already exists: move it aside, then run this again. Nothing was written")
+        }
+        for (i, k) in seq.numbered(g.files) {
+            for (part, _) in r.parts(r.files[i]) {
+                let _ = fragment.proto.RepoPath.parse(part) catch { e => fail fcli.coded(fragment.cli.api.Code.InvalidUsage, "${k.path} cannot be kept as $e") }
+                if !fragment.core.codestorage.git_takes(part) {
+                    fail fcli.coded(fragment.cli.api.Code.InvalidUsage, "${k.path} cannot be kept as $part, a path git refuses: nothing was written")
+                }
+                if taken.replace((into.clone(), part.clone()), k.path.clone()) is .Some(other) && other != k.path {
+                    fail fcli.coded(fragment.cli.api.Code.InvalidRequest, "${k.path} and $other would both be kept as $part: nothing was written")
+                }
+            }
+        }
+        // a note names one fragment, so a group past what one holds (a
+        // file alone: a folder's note is far within) is never split
+        let bytes = bytes_of(g)
+        if bytes > bytes_max {
+            fail fcli.coded(fragment.cli.api.Code.TooLarge, "${g.key} is ${fragment.cli.home.survey.size(bytes)}, more than one storage fragment holds (${fragment.cli.home.survey.size(bytes_max)}, what a person's export takes of one fragment): it cannot be kept. Nothing was written")
+        }
+    }
+    // nor a folder of another, in storage or among the notes: git, and a
+    // file system, hold a path as a file or a folder, never both (a home's
+    // own `.long` file, beside a file kept under `.long/`)
+    let stored: Map<str, bool> = Map.new<str, bool>()
+    for p in there.keys() {
+        stored.insert(p.clone(), true)
+    }
+    for (f, p) in taken.keys() {
+        if f == into {
+            stored.insert(p.clone(), true)
+        }
+    }
+    let in_order = stored.keys()
+    in_order.sort_by({ a, b => a.cmp(b) })
+    for p in in_order {
+        for both in folders_of(p) {
+            if stored.contains(both) {
+                fail fcli.coded(fragment.cli.api.Code.InvalidRequest, "$both in $into would be a file and a folder both, which git can't hold: nothing was written")
+            }
+        }
+    }
+    let notes_in_order = noted.keys()
+    notes_in_order.sort_by({ a, b => paths.order(a, b) })
+    for n in notes_in_order {
+        // the nearest folder first, as its ancestors go
+        for both in seq.reversed(folders_of(n)) {
+            if noted.contains(both) {
+                fail fcli.coded(fragment.cli.api.Code.InvalidRequest, "$both would be a note and a folder of notes, a file and a folder both: nothing was written")
+            }
+        }
+    }
+    // FIN-769: nor may any existing or planned note sit at an ancestor
+    // directory of a kept home file or an existing note's restore destination
+    // (e.g. `foo` beside `foo.offloaded.md/bar`, in one archive or across two
+    // imports): restoring the folder first would fail because `foo`'s note
+    // occupies that directory.
+    for note in notes_in_order {
+        if reserved_dirs.lookup(note) is .Some(clash) {
+            fail fcli.coded(fragment.cli.api.Code.Conflict, "$note would be a note and a folder in this home ($clash), a file and a folder both: move $clash aside, then run this again. Nothing was written")
+        }
+    }
+    let total = groups.len()
+    for (n, g) in seq.numbered(groups) {
+        let r = records[n]
+        let parts: Vec<Part> = []
+        // its bytes once kept: each part's, in place of what its path holds
+        // now (a run cut off wrote some), each path once
+        let (new, replaced, added) = (0u64, 0u64, 0u64)
+        for (file, f) in seq.numbered(r.files) {
+            for (i, (path, len)) in seq.numbered(r.parts(f)) {
+                if !there.contains(path) {
+                    new += 1
+                }
+                replaced += sizes.lookup(path) ?? 0
+                added += len
+                parts.push(Part { file, offset: i * part_bytes, path: path.clone(), len })
+            }
+        }
+        if new > files_max {
+            fail fcli.coded(fragment.cli.api.Code.TooLarge, "${g.key} is $new parts, more than a storage fragment holds ($files_max): it is not kept")
+        }
+        let bytes_after = bytes_held - replaced + added
+        if there.len() + new > files_max || bytes_after > bytes_max {
+            let more = More { files: 0, bytes: 0 }
+            for g in groups[n..] {
+                more.files += g.files.len()
+                more.bytes += bytes_of(g)
+            }
+            done.more = .Some(more)
+            break
+        }
+        // its parts, a window at a time: the blobs copied (or uploaded),
+        // the small ones read, then committed
+        let kept: Vec<(str, u64, Kept)> = Vec.with_capacity(parts.len())
+        // each file's CRC-32 as its parts were kept, in order, to check
+        // against the zip's own of the old file before its note
+        let sums: Vec<u32> = seq.map(g.files, { _ => 0u32 })
+        let batch: Vec<fragment.cli.codestorage.Change> = []
+        let batch_bytes = 0u64
+        let message = "home store: ${g.key}"
+        let from = 0u64
+        while from < parts.len() {
+            let window = parts[from..std.num.min(from + WINDOW, parts.len())]
+            from += WINDOW
+            let made = part_bytes_of(src, blobs, into, g.files, window)?
+            for (i, m) in seq.numbered(made) {
+                let part = window[i]
+                sums[part.file] = combined(sums[part.file], m.crc, part.len)
+                batch_bytes += m.bytes.len()
+                batch.push(fragment.cli.codestorage.Change.Upsert { path: base.sure((try fragment.proto.RepoPath.parse(part.path)), "checked above"), bytes: m.bytes.clone() })
+                kept.push((part.path.clone(), part.len, m.kept.clone()))
+                if batch.len() >= fragment.cli.home.files.BATCH_FILES || batch_bytes >= fragment.cli.home.files.BATCH_BYTES {
+                    head = fragment.cli.home.files.commit(c, mut held, author, head, message, batch)?
+                    batch = []
+                    batch_bytes = 0
+                }
+            }
+        }
+        if !batch.is_empty() {
+            head = fragment.cli.home.files.commit(c, mut held, author, head, message, batch)?
+        }
+        // proven: each file the old one (its parts' CRC-32, combined, the
+        // zip's of it), each part at main, the size it was written, each
+        // blob in the store
+        for (i, k) in seq.numbered(g.files) {
+            // each file has a part, so a CRC-32 (what Rust's {:08x?} prints)
+            if sums[i] != k.crc32 {
+                fail fcli.oops("${k.path} in the stage is not the old file it names (its CRC-32 is Some(${base.fmt(sums[i], "08x")}), the zip's ${base.fmt(k.crc32, "08x")}); no note was written for ${g.key}")
+            }
+        }
+        let rev = (head.clone() ?? fail fcli.oops("$into's main has no head after its commit"))
+        there = files_at(c, mut held, rev)?
+        for (path, len, k) in kept {
+            let want = match k {
+                .Blob(sha) => fragment.core.blob.pointer(sha, len).len(),
+                .Bytes => len,
+            }
+            let now = there.lookup(path)
+            if now != .Some(want) {
+                let shown = if now is .Some(n) { "Some($n)" } else { "None" }
+                fail fcli.oops("$path is not in $into as it was kept ($shown bytes there, $want written); no note was written for ${g.key}")
+            }
+            if k is .Blob(sha) {
+                let found = c.head("/api/f/$into/blobs/$sha")?
+                if !found.ok() {
+                    fail fcli.oops("$path's blob $sha is not in $into's store (http ${found.status}); no note was written for ${g.key}")
+                }
+            }
+        }
+        for (path, len, _) in kept {
+            sizes.insert(path.clone(), len)
+        }
+        bytes_held = bytes_after
+        let note = g.note(notes)
+        let dir = base.must(paths.parent(note), "a note has a folder")
+        files.create_dir_all(dir) catch { e => fail fcli.within(e, "making $dir") }
+        let when = base.must(clock.said(clock.wall_ms(), "%Y-%m-%d"), "a time says itself")
+        let said = fragment.cli.offload.Said { title: "Kept in storage", came: "came from the old agent's home in its move here on $when, and was kept off this disk" }
+        let text = fragment.cli.offload.readable_note(r, note, g.name(), said) catch { e => fail fcli.within(e, "${g.key}'s files are in $into, under ${r.at}, but no note was written") }
+        fragment.cli.offload.publish(note, text)?
+        done.files += g.files.len()
+        done.bytes += bytes_of(g)
+        done.notes_written += 1
+        os.warn("kept ${n + 1} of $total (${g.key}): ${done.files + done.already} files, ${fragment.cli.home.survey.size(done.bytes + done.already_bytes)}")
+    }
+    if !had_manifest {
+        if head.clone() is .Some(rev) {
+            fragment.cli.home.files.manifest(c, mut held, author, rev)?
+        }
+    }
+    fragment.cli.sync.pass.refresh_pins(c, into, fragment.cli.codestorage.MAIN)
+    done
+}
+
+/// Whether the home's own file is back at `at`, a note's place, from its
+/// note (FIN-757).
+priv fn brought(src: fragment.cli.home.source.Source, keep_paths: Map<str, str>, at: str) -> bool needs { fcli.All } {
+    let .Some(rel) = keep_paths.lookup(at) else { return false }
+    size_and_crc(src, rel) is .Some((size, crc32)) && brought_back(at, size, crc32)
+}
+
+/// A group's files' bytes in all.
+priv fn bytes_of(g: Group) -> u64 {
+    let sum = 0u64
+    for k in g.files {
+        sum += k.size
+    }
+    sum
+}
+
+/// Each part of `window`, as git keeps it, and its bytes' CRC-32: a blob's
+/// copied on the platform from a stage (`COPIES_AT_ONCE` at once, its
+/// CRC-32 the platform's) or uploaded from a zip here, its pointer; a small
+/// one read, its bytes.
+priv fn part_bytes_of(src: fragment.cli.home.source.Source, blobs: fragment.cli.blobs.Blobs, into: str, files: [Keep], window: [Part]) -> Vec<Made> needs { fcli.All } fails { fcli.Error } {
+    let out: Vec<Made> = []
+    let copies: Vec<Copy> = []
+    for (i, part) in seq.numbered(window) {
+        let k = files[part.file]
+        let as_blob = blobs.keeps(part.len)?
+        let span = src.span(k.path)?
+        if !as_blob {
+            let read = src.read_range(k.path, part.offset, part.len)?
+            let crc = std.hash.crc32(read)
+            out.push(Made { bytes: read, kept: Kept.Bytes, crc })
+        } else if src.stage_id().is_some() && span is .Some((start, size)) {
+            if size != k.size || part.offset + part.len > size {
+                base.broken<()>("a part is within its file")
+            }
+            copies.push(Copy { of: i, at: start + part.offset, len: part.len })
+            // made below
+            out.push(Made { bytes: [], kept: Kept.Bytes, crc: 0 })
+        } else {
+            let read = src.read_range(k.path, part.offset, part.len)?
+            let crc = std.hash.crc32(read)
+            let stored = blobs.store(read)?
+            let .Some(p) = fragment.core.blob.parse(stored) else {
+                fail fcli.oops("${k.path}: kept as a blob, but no pointer came back")
+            }
+            out.push(Made { bytes: stored, kept: Kept.Blob(p.sha256), crc })
+        }
+    }
+    for chunk in seq.chunks(copies, COPIES_AT_ONCE) {
+        let copied = fragment.cli.sync.at_once.at_once(chunk, COPIES_AT_ONCE, { copy => (try src.copy_out(into, copy.at, copy.len)) })
+        for (n, copy) in seq.numbered(chunk) {
+            let answer: Result<(str, u32), fcli.Error> = base.must(copied[n].clone(), "one is left only by another's failure before it")
+            if answer is .Err(e) {
+                fail fcli.within(e, "copying ${files[window[copy.of].file].path}")
+            }
+            let (sha, crc) = base.sure(answer, "not a failure")
+            out[copy.of] = Made { bytes: std.bytes.of_str(fragment.core.blob.pointer(sha, copy.len)), kept: Kept.Blob(sha.clone()), crc }
+        }
+    }
+    out
+}
+
+/// A part to copy on the platform: which of a window, and where it is in
+/// the stage.
+@derive(Copy)
+priv struct Copy { priv of: u64, priv at: u64, priv len: u64 }
+
+pub fn print(s: Stored) needs { fcli.All } {
+    os.line("Kept ${s.files} files (${fragment.cli.home.survey.size(s.bytes)}) in ${s.fragment}, ${s.notes_written} notes in ${s.notes}; ${s.already} kept before (${fragment.cli.home.survey.size(s.already_bytes)})")
+    if s.more is .Some(m) {
+        os.line("  ${m.files} files (${fragment.cli.home.survey.size(m.bytes)}) more to keep: ${s.fragment} is full. Run this again with --store naming another storage fragment.")
+    }
+}
+

@@ -1,0 +1,385 @@
+namespace fragment.xtask.deploy
+
+/// CD's preview deploy's failure (master run 39495348843), as wrangler
+/// printed it there, colours and all.
+const CONTAINER_APPLY_CI: str = "Uploaded fragment-preview (6.41 sec)\n\n\x1b[31m✘ \x1b[41;31m[\x1b[41;97mERROR\x1b[41;31m]\x1b[0m \x1b[1mThe Worker version was deployed, but Wrangler could not finish applying its Durable Object-managed Container application settings. Re-run the same `wrangler deploy` command to retry and finish deployment.\x1b[0m\n\n\n🪵  Logs were written to \"/home/runner/.config/.wrangler/logs/wrangler-2026-10-20_21-14-56_155.log\"\n"
+/// A hand deploy's image push that timed out (2026-10-07).
+const PUSH_TIMEOUT_HAND: str = "edd7ace4: Pushing [=====>    ] 1.2GB/4.1GB\nfailed to do request: Put \"https://registry.cloudflare.com/v2/acct/fragment-claude-smoke-computer-hermes/blobs/uploads/edd7ace4-5361-459f-9b4d-c51822ce7ada?digest=sha256%3A964fade076b4f7bfb29f8230df8d4fe482bf097ede709a00fff82a55c78391f8\": net/http: timeout awaiting response headers\n\n✘ [ERROR] Docker command exited with code: 1\n"
+
+fn exited(code: i32) -> proc.Status {
+    proc.Status.Exited { code }
+}
+
+/// How a `wrangler deploy` ended, for rollout.rs: the registry's push
+/// timeout (before any upload) and the container settings wrangler
+/// could not apply (it says to run it again) are worth running again;
+/// every failure is said as wrangler said it (in CI's colours, or
+/// plain and wrapped as a terminal wraps it), and rollout.rs reads the
+/// Worker's deployments to know whether it left the Worker live. A
+/// timeout from any host but the registry is no push timeout, and the
+/// settings' words are read only as the error wrangler ended on.
+test "a deploy s end is read as wrangler says it" {
+    assert wrangled(exited(0), "Current Version ID: 13f90f05") == fragment.xtask.rollout.Wrangled.Done
+    let applying = "The Worker version was deployed, but Wrangler could not finish applying its Durable Object-managed Container application settings. Re-run the same `wrangler deploy` command to retry and finish deployment."
+    assert wrangled(exited(1), CONTAINER_APPLY_CI) == fragment.xtask.rollout.Wrangled.SettingsUnapplied(applying.clone())
+    let wrapped = "✘ [ERROR] The Worker version was deployed, but Wrangler could not finish\n  applying its Durable Object-managed Container application settings.\n  Re-run the same `wrangler deploy` command to retry and finish deployment.\n"
+    assert wrangled(exited(1), wrapped) == fragment.xtask.rollout.Wrangled.SettingsUnapplied(applying.clone())
+    let then_other = "$applying\n\n✘ [ERROR] Docker command exited with code: 1\n"
+    assert wrangled(exited(1), then_other) == fragment.xtask.rollout.Wrangled.Failed("Docker command exited with code: 1") // only the error it ended on
+    let preparing = "├ Preparing hermes for Cloudflare Containers\n\n\x1b[31m✘ \x1b[41;31m[\x1b[41;97mERROR\x1b[41;31m]\x1b[0m \x1b[1mTimed out while preparing the container image on Cloudflare's network.\x1b[0m\n\n"
+    assert wrangled(exited(1), preparing) == fragment.xtask.rollout.Wrangled.Failed("Timed out while preparing the container image on Cloudflare's network.")
+    assert wrangled(exited(1), PUSH_TIMEOUT_HAND) == fragment.xtask.rollout.Wrangled.PushTimedOut
+    assert wrangled(exited(1), "\x1b[2m$PUSH_TIMEOUT_HAND\x1b[0m") == fragment.xtask.rollout.Wrangled.PushTimedOut
+    let pull = "failed to do request: Head \"https://registry-1.docker.io/v2/library/debian/manifests/bookworm\": net/http: timeout awaiting response headers\n✘ [ERROR] Docker command exited with code: 1\n"
+    assert wrangled(exited(1), pull) == fragment.xtask.rollout.Wrangled.Failed("Docker command exited with code: 1") // a base image's pull timing out is no push's
+    assert wrangled(exited(1), "") == fragment.xtask.rollout.Wrangled.Failed("wrangler deploy failed: exit status: 1") // nothing said
+    assert without_ansi("\x1b[41;97mERROR\x1b[0m \x1b7ok\x1b[1m") == "ERROR ok"
+}
+
+/// The release a deploy goes back to is read from a version as
+/// Cloudflare answers it (production's 13f90f05, 2026-10-24, its
+/// bindings cut down), and its schema is the lock's, named in the
+/// rendered config.
+test "a version names its release and schema" {
+    provide { task.Host, rusqlite.Raw } {
+        let version = js.obj([
+            ("resources", js.obj([
+                ("bindings", js.list([js.obj([
+                    ("name", js.text("COMPUTER")),
+                    ("class_name", js.text("Computer")),
+                    ("namespace_id", js.text("89eb26fc134141d1b2b7dee7b2ed9fd6")),
+                    ("type", js.text("durable_object_namespace")),
+                ]), js.obj([("name", js.text("FRAGMENT_DEPLOY_ID")), ("text", js.text("0e9bc7b36e5c")), ("type", js.text("plain_text"))]), js.obj([("name", js.text("FRAGMENT_SCHEMA")), ("text", js.text("5c1e3b0f2a9d4e61")), ("type", js.text("plain_text"))]), js.obj([("name", js.text("HOST_SECRET")), ("type", js.text("secrets_store_secret"))])])),
+            ])),
+        ])
+        assert variable(version, "FRAGMENT_DEPLOY_ID") == .Some("0e9bc7b36e5c")
+        assert variable(version, "FRAGMENT_SCHEMA") == .Some("5c1e3b0f2a9d4e61")
+        assert variable(version, "HOST_SECRET") == .None // a secret is no variable
+        assert variable(js.obj([]), "FRAGMENT_DEPLOY_ID") == .None
+        let schema = schema_id(fragment.devstack.read_config(paths.join(fragment.devstack.repo_root(), "cell"))?)?
+        assert schema.len() == 16 && std.bytes.of_str(schema).all({ b => std.text.is_ascii_hexdigit(b) }) // {schema}
+    }
+}
+
+/// Goal: the schema a version names is its code's, whatever the lock
+/// file in a hand deploy's tree says (review of #605: a stale lock
+/// would let a rollback go beneath steps the objects ran). Method: the
+/// fingerprint is of the lock the compiled steps make; the tree's lock,
+/// current, makes the same one, and a stale lock (a step's line cut
+/// off) is drift `cargo xtask check` names, with the fingerprint unmoved.
+test "a release names the schema its code runs not its lock file" {
+    provide { task.Host, rusqlite.Raw } {
+        let made = fragment.core.migrate.host.platform_lock()?
+        let cell = fragment.devstack.read_config(paths.join(fragment.devstack.repo_root(), "cell"))?
+        let tag = js.word(base.must(seq.last(js.items(js.at(cell, "migrations"))), "the config has migrations"), "tag")
+        let fingerprint = "${fragment.core.blob.sha256_hex(std.bytes.of_str("${made}migration $tag\n"))[..16]}"
+        assert schema_id(cell)? == fingerprint
+        let file = sh.read_text(paths.join(fragment.devstack.repo_root(), fragment.core.migrate.host.LOCK_PATH))?
+        assert file == made // the tree's lock is current (cargo xtask check holds it)
+        // the lock as a tree whose newest step was never locked holds it
+        let newest = base.must(seq.last(std.text.lines(file).filter({ l => l.starts_with("step ") })), "the lock has steps")
+        let stale = std.text.join(std.text.lines(file).filter({ l => l != newest }).map({ l => "$l\n" }), "")
+        assert !fragment.core.migrate.host.drift(stale, fragment.core.migrate.CLASSES).is_empty() // a lock missing a step is drift: {newest}
+        assert schema_id(cell)? == fingerprint // and the fingerprint is the code's still
+    }
+}
+
+/// Goal: a class made, renamed or deleted (a Durable Object migration,
+/// with no schema step) is forward only, as a step is: the release
+/// before has no class the migration made, so a failed deploy does not
+/// go back to it. Method: the tree's config with one migration more
+/// names another schema (one rollout.rs never goes back across:
+/// `a_release_whose_schema_moved_is_never_rolled_back`); the same
+/// config names the same; one with no migration none.
+test "a durable object migration is a new schema" {
+    provide { task.Host, rusqlite.Raw } {
+        let cell = fragment.devstack.read_config(paths.join(fragment.devstack.repo_root(), "cell"))?
+        let moved = cell.clone()
+        let migrations = js.items(js.at(cell, "migrations"))
+        migrations.push(js.obj([("tag", js.text("e2e-next")), ("new_sqlite_classes", js.list([js.text("Probe")]))]))
+        js.put(mut moved, "migrations", js.list(migrations))
+        assert schema_id(cell)? == schema_id(cell.clone())? // a deploy of the same tree is the same schema
+        assert schema_id(moved)? != schema_id(cell)? // a new migration is a new schema, with no step
+        let none = cell.clone()
+        js.drop(mut none, "migrations")
+        assert (try schema_id(none)).is_err() // a Worker config with no migration names no schema
+    }
+}
+
+/// A new Worker's upload that Cloudflare did not yet answer for is
+/// deployed again; any other failure, or that error with no upload
+/// before it (another Worker's, or none), is not. The output is the
+/// cleaner's first deploy's, 2026-12-01, as wrangler printed it.
+test "a new workers upload not yet answered for is deployed again" {
+    let raced = "Total Upload: 385.93 KiB / gzip: 157.57 KiB\nWorker Startup Time: 2 ms\nUploaded fragment-cleanpr2--cleaner (1.49 sec)\n\x1b[31m✘ \x1b[41;31m[\x1b[41;97mERROR\x1b[41;31m]\x1b[0m \x1b[1mA request to the Cloudflare API (/accounts/5ae8/workers/workers/fragment-cleanpr2--cleaner) failed.\x1b[0m\n  This Worker does not exist on your account. [code: 10007]\n"
+    assert new_worker_unseen(raced, "fragment-cleanpr2--cleaner")
+    assert !new_worker_unseen(raced, "fragment-cleanpr2--admin") // another Worker's upload
+    assert !new_worker_unseen(raced.replace("Uploaded fragment-cleanpr2--cleaner (1.49 sec)\n", ""), "fragment-cleanpr2--cleaner") // nothing uploaded
+    let refused = "Uploaded fragment-cleanpr2--cleaner (1.49 sec)\n✘ [ERROR] A request to the Cloudflare API failed.\n  Authentication error [code: 10000]\n"
+    assert !new_worker_unseen(refused, "fragment-cleanpr2--cleaner") // any other error
+    let elsewhere = raced.replace("/workers/workers/fragment-cleanpr2--cleaner)", "/workers/scripts/fragment-cleanpr2--cleaner/settings)")
+    assert !new_worker_unseen(elsewhere, "fragment-cleanpr2--cleaner") // a 404 from another of its reads
+}
+
+/// What `tee` keeps of `input`, and what it shows.
+priv fn teed_from(input: [u8]) -> (Vec<u8>, Vec<u8>) fails { base.Oops } {
+    let at = 0u64
+    let shown: Vec<u8> = []
+    let kept = tee({ mut buf =>
+        let n = if input.len - at < buf.len { input.len - at } else { buf.len }
+        for i in 0..n { buf[i] = input[at + i] }
+        at += n
+        .Ok(n)
+    }, { bytes => shown.push_bytes(bytes) })?
+    (kept, shown)
+}
+
+/// A try's output is passed through whole, and only its end is kept
+/// to classify it, at most twice DEPLOY_KEPT_BYTES.
+test "a tries output passes through and its end is kept" {
+    provide { task.Host } {
+        let input: Vec<u8> = []
+        for i in 0..3 * DEPLOY_KEPT_BYTES + 12_345 { input.push((i % 251).to_u8()) }
+        let (kept, shown) = teed_from(input)?
+        assert shown == input // everything is passed through
+        assert kept.len() >= DEPLOY_KEPT_BYTES && kept.len() <= 2 * DEPLOY_KEPT_BYTES // {} kept
+        assert input[input.len() - kept.len()..] == kept[..] // the end is kept
+        let (kept, _) = teed_from(std.bytes.of_str(CONTAINER_APPLY_CI))?
+        assert kept[..] == std.bytes.of_str(CONTAINER_APPLY_CI)
+        // a child's two streams are both kept, as wrangler's error is on
+        // stderr and Docker's push on either
+        let said = "✘ [ERROR] Authentication error [code: 10000]"
+        let (status, output) = run_teed(proc.Command.new("/bin/sh").args(["-c", "echo pushed; echo \"$0\" >&2; exit 1", said]))?
+        assert status.code() == .Some(1)
+        assert output == "pushed\n✘ [ERROR] Authentication error [code: 10000]\n"
+        assert wrangled(status, output) == fragment.xtask.rollout.Wrangled.Failed("Authentication error [code: 10000]")
+    }
+}
+
+/// A deploy's id is its commit, which `/healthz` answers and CD checks;
+/// an uncommitted tree's is that deploy's alone, so two of one commit
+/// are two releases. Both are releases' ids.
+test "a deploy id names one release" {
+    assert deploy_id("bc8b87e7a1b2", false, 1_760_918_400) == "bc8b87e7a1b2"
+    assert deploy_id("bc8b87e7a1b2", false, 1) == deploy_id("bc8b87e7a1b2", false, 2) // a commit deployed again is one release
+    let (a, b) = (deploy_id("bc8b87e7a1b2", true, 1_760_918_400), deploy_id("bc8b87e7a1b2", true, 1_760_918_401))
+    assert a == "bc8b87e7a1b2-dirty-1760918400"
+    assert a != b // two uncommitted trees of one commit are two releases
+    assert fragment.core.release.valid(a) && fragment.core.release.valid(deploy_id(std.text.repeat("f", 12), true, 18_446_744_073_709_551_615))
+}
+
+/// The release the rendering tests deploy.
+fn test_release() -> Release {
+    Release { id: "abc123", deployed_at: 1_792_615_843, cli_version: .None }
+}
+
+/// The Worker's variables name the release and when it was deployed,
+/// as the cell reads them (config.rs): what an object of the release
+/// before restarts onto (fragment_core::release `restarts`).
+test "a deploy names its release and its second" {
+    provide { task.Host, rusqlite.Raw } {
+        let n = names(deployment(.None, .None), .Some("dev"))?
+        let vars = js.at(cell_of(deployment(.None, .None), n)?, "vars")
+        assert js.at(vars, "FRAGMENT_DEPLOY_ID") == js.of("abc123")
+        assert js.at(vars, "FRAGMENT_DEPLOYED_AT") == js.of("1792615843") // a Worker variable is a string
+        assert fragment.core.release.deployed(js.word(vars, "FRAGMENT_DEPLOYED_AT")) == .Some(1_792_615_843)
+        assert js.word(vars, "FRAGMENT_SCHEMA") == schema_id(fragment.devstack.read_config(paths.join(fragment.devstack.repo_root(), "cell"))?)? // the schema a rollback to it is checked against
+        assert js.at(vars, "FRAGMENT_CLI_VERSION").is_null() // a failed or absent CLI release promises no update
+        let with_cli = test_release()
+        with_cli.cli_version = .Some("0.15.10")
+        let named = worker_config(deployment(.None, .None), n, "0f0e0d0c", with_cli, fragment.devstack.repo_root())?
+        assert js.at(js.at(named, "vars"), "FRAGMENT_CLI_VERSION") == js.of("0.15.10")
+        let release = release_at(fragment.devstack.repo_root())?
+        assert fragment.core.release.valid(release.id) && release.deployed_at > 1_792_615_843 // this tree's, made now
+    }
+}
+
+/// A branch config (on the zone finite.place) with neither host, else a
+/// deployment of its own's (no zone).
+fn deployment(platform: Option<str>, suffix: Option<str>) -> Deployment {
+    Deployment {
+        account_id: "acct",
+        preview_oauth: [],
+        zone: if platform.is_none() && suffix.is_none() { Option<str>.Some("finite.place") } else { .None },
+        platform_host: platform.clone(),
+        fragment_suffix: suffix.clone(),
+        dns_token_file: .None,
+        host_secret: "fragment-host-secret",
+        host_secret_previous: .None,
+        codestorage: CodeStorage { org: "o", private_key: "fragment-codestorage-private-key", api: .None },
+        workos: WorkOs { client_id: "fragment-workos-client-id", api_key: "fragment-workos-api-key" },
+        stripe: .None,
+        observability_read: .None,
+        private_homes: .None,
+        request_logs: false,
+        operators: [],
+        allowed_emails: [],
+        migrations: .None,
+        ai_gateway: .None,
+        models: .None,
+        default_plan: .None,
+        support_url: .None,
+        changelog_fragment: .None,
+        platform_agents: false,
+        upload_max_bytes: .None,
+        egress_allow: [],
+        mail_from: .None,
+        computers: .None,
+        doors: .None,
+        connectors: .None,
+        providers: [],
+        price_book_version: .None,
+        test_secret_file: .None,
+    }
+}
+
+/// A config file of `body` in this test's own scratch, and its path.
+fn config_file(name: str, body: std.json.Value) -> str needs { task.All } fails { base.Oops } {
+    let dir = paths.join(paths.join(fragment.devstack.repo_root(), "target/xtask-tests"), name)
+    sh.create_dir_all(dir)?
+    let path = paths.join(dir, "deploy.jsonc")
+    sh.write(path, std.json.encode(body))?
+    path
+}
+
+/// A config of the tree's, as it is written there.
+fn example(file: str) -> std.json.Value needs { task.All } fails { base.Oops } {
+    read_json(paths.join(fragment.devstack.repo_root(), file))?
+}
+
+/// The Worker's config a deploy of `d` writes, under `n`'s names.
+fn cell_of(d: Deployment, n: Names) -> std.json.Value needs { os.All, rusqlite.Raw } fails { base.Oops } {
+    worker_config(d, n, "0f0e0d0c", test_release(), fragment.devstack.repo_root())?
+}
+
+/// What it was refused with; nothing when it was not.
+fn said<T>(move got: Result<T, base.Oops>) -> str {
+    match move got {
+        .Ok(_) => "",
+        .Err(e) => "$e",
+    }
+}
+
+test "shared callbacks are only for selected connections on managed dev hosts" {
+    provide { task.Host, rusqlite.Raw } {
+        let root = fragment.devstack.repo_root()
+        let d = deployment(.None, .None)
+        d.zone = .Some("finite.build")
+        d.providers = fragment.devstack.rows.resolved([js.obj([("row", js.text("google")), ("key", js.text("test-google")), ("client_id", js.text("test-client"))])], root)?
+        let branch: str = "sc-012345abcdef"
+        let direct = cell_of(d, names(d, .Some(branch.clone()))?)?
+        assert js.items(js.at(direct, "services")).len() == 2
+        assert js.at(js.at(direct, "vars"), "FRAGMENT_PREVIEW_CALLBACKS").is_null()
+        d.preview_oauth = ["google"]
+        for bad in [Option<str>.None, .Some("preview"), .Some("sc-bad"), .Some("sc-012345abcdefg")] {
+            assert (try names(d, bad)).is_err()
+        }
+        let routed_names = names(d, .Some(branch.clone()))?
+        let routed = cell_of(d, routed_names)?
+        assert js.nth(js.at(routed, "services"), 2) == js.obj([
+            ("binding", js.text("PREVIEW_CALLBACKS")),
+            ("service", js.text("fragment-branch-connections")),
+            ("entrypoint", js.text("Register")),
+            ("props", js.obj([("branch", js.of(branch))])),
+        ])
+        let admin = admin_config(d, routed, routed_names, "0f0e0d0c", root)?
+        assert js.word(admin, "name") == routed_names.admin
+        let cleaner = cleaner_config(routed, routed_names, root)?
+        assert js.word(cleaner, "name") == routed_names.cleaner
+        let callbacks: std.json.Value = sh.json(js.word(js.at(routed, "vars"), "FRAGMENT_PREVIEW_CALLBACKS"))?
+        assert callbacks == js.obj([("google", js.text("https://branch-connections.finite.build/api/connections/google/callback"))])
+        let reported = fragment.xtask.deploy.preview.configured(d, .Some("https://sc-012345abcdef.finite.build"))?
+        assert js.nth(js.at(js.at(reported, "callbacks"), "providers"), 0) == js.at(callbacks, "google")
+        assert js.at(js.at(reported, "callbacks"), "workos") == js.of("https://sc-012345abcdef.finite.build/auth/callback")
+        d.zone = .Some("other.example")
+        assert (try names(d, .Some(branch.clone()))).is_err()
+        d.zone = .Some("finite.build")
+        d.preview_oauth = ["missing"]
+        assert (try config_vars(d)).is_err()
+        d.preview_oauth = ["google", "google"]
+        assert (try config_vars(d)).is_err()
+    }
+}
+
+/// A catalog's rows, as the cell is handed them.
+fn providers_said(c: fragment.core.catalog.Catalog) -> str {
+    std.json.encode(js.all(c.providers()))
+}
+
+/// `row`, naming how its client authenticates.
+priv fn with_auth(row: std.json.Value, how: str) -> std.json.Value {
+    let r = row.clone()
+    js.put(mut r, "client_auth", js.text(how))
+    r
+}
+
+test "a connection binds its client secret without exposing it in the catalog" {
+    let d = deployment(.Some("fragment.club"), .Some("fragment.boats"))
+    let google = js.obj([
+        ("name", js.text("google")),
+        ("kind", js.text("connection")),
+        ("hosts", js.list([js.text("www.googleapis.com")])),
+        ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+        ("env", js.list([js.text("GOOGLE_OAUTH_ACCESS_TOKEN")])),
+        ("connection_oauth", js.obj([
+            ("authorize", js.text("https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent")),
+            ("exchange", js.text("https://oauth2.googleapis.com/token")),
+            ("client_id", js.text("mock-client")),
+            ("access", js.obj([
+                ("read", js.obj([("scopes", js.list([js.text("scope.readonly")]))])),
+                ("write", js.obj([("scopes", js.list([js.text("scope")]))])),
+            ])),
+        ])),
+        ("key", js.text("fragment-google-oauth-secret")),
+    ])
+    d.providers = [google.clone()]
+    let (catalog, _) = catalog_of(d)?
+    assert !providers_said(catalog).contains("fragment-google-oauth-secret")
+    let bound = bound_for(d, .None)?
+    assert bound.operator_keys.is_empty()
+    assert bound.cell().any({ b => b.0 == "CONNECTION_SECRET_GOOGLE" && b.1 == "fragment-google-oauth-secret" })
+    // how its client authenticates reaches the cell's catalog as its row says it
+    assert !providers_said(catalog).contains("client_auth") // a row that names none is as it was
+    d.providers = [with_auth(google, "basic")]
+    assert providers_said(catalog_of(d)?.0).contains(r#""client_auth":"basic""#)
+    d.providers = [with_auth(google, "digest")]
+    assert (try catalog_of(d)).is_err() // a way to authenticate the catalog does not know
+    js.drop(mut google, "key")
+    d.providers = [google.clone()]
+    assert (try catalog_of(d)).is_err() // configured OAuth needs its secret binding
+    js.drop(mut google, "connection_oauth")
+    d.providers = [google]
+    assert (try catalog_of(d)).is_ok() // a disabled connection can still read its existing state
+}
+
+/// The test levers are a preview's: a deployment of its own (production)
+/// that names a test secret is refused before anything is read, a
+/// branch takes it, and a config without one has none.
+test "a test secret is a branch deployments alone" {
+    let production = deployment(.Some("fragment.club"), .Some("fragment.boats"))
+    production.test_secret_file = .Some("~/.config/fragment/secrets/test-secret")
+    let refused = said(try test_secret_file(production, .None))
+    assert refused.contains("never has test levers") // {refused}
+    // nor may it be deployed as a branch to slip one in
+    assert (try names(production, .Some("p5"))).is_err()
+
+    let branch = deployment(.None, .None)
+    assert test_secret_file(branch, .Some("p5"))? == .None // no field, no levers
+    branch.test_secret_file = .Some("/run/secrets/test")
+    assert test_secret_file(branch, .Some("p5"))? == .Some("/run/secrets/test")
+    assert (try test_secret_file(branch, .None)).is_err() // a branch config deployed without --branch is a deployment of its own
+}
+
+/// A test secret is checked as the cell checks it: too short is refused.
+test "a short test secret is refused" {
+    provide { task.Host } {
+        let dir = paths.join(fragment.devstack.repo_root(), "target/xtask-tests/short-secret")
+        sh.create_dir_all(dir)?
+        let (short, long) = (paths.join(dir, "short"), paths.join(dir, "long"))
+        sh.write(short, "too-short\n")?
+        sh.write(long, "${std.text.repeat("a1", 32)}\n")?
+        let refused = said(try read_test_secret(short))
+        assert refused.contains("at least 32 bytes") && !refused.contains("too-short") // {refused}
+        assert read_test_secret(long)?.len() == 64
+    }
+}

@@ -1,0 +1,185 @@
+/// What a page posts back: the browser's answers to `create()` and `get()`
+/// as JSON (WebAuthn, 5.1's `toJSON`), named as the crate the Rust door
+/// uses names them. Members nobody knows are let be.
+namespace fragment.identity_door.webauthn
+
+/// A passkey just made.
+pub struct RegisterPublicKeyCredential {
+    pub id: str,
+    pub raw_id: Vec<u8>,
+    pub attestation_object: Vec<u8>,
+    pub client_data_json: Vec<u8>,
+    pub transports: Option<Vec<str>>,
+    pub kind: str,
+    /// `credProps`, if the browser gave it: whether the passkey can be found
+    /// with no email. Nothing signs it.
+    pub cred_props: Option<CredProps>,
+}
+
+@derive(std.Json, Eq)
+pub struct CredProps {
+    @std.Json(default: true)
+    pub rk: Option<bool>,
+}
+
+/// A passkey's answer to a challenge.
+pub struct PublicKeyCredential {
+    pub id: str,
+    pub raw_id: Vec<u8>,
+    pub authenticator_data: Vec<u8>,
+    pub client_data_json: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub user_handle: Option<Vec<u8>>,
+    pub kind: str,
+}
+
+@derive(std.Json)
+priv struct AttestationResponse {
+    @std.Json(rename: "attestationObject")
+    priv attestation_object: B64,
+    @std.Json(rename: "clientDataJSON")
+    priv client_data_json: B64,
+    @std.Json(default: true)
+    priv transports: Option<Vec<str>>,
+}
+
+@derive(std.Json)
+priv struct AssertionResponse {
+    @std.Json(rename: "authenticatorData")
+    priv authenticator_data: B64,
+    @std.Json(rename: "clientDataJSON")
+    priv client_data_json: B64,
+    priv signature: B64,
+    @std.Json(rename: "userHandle", default: true)
+    priv user_handle: Option<B64>,
+}
+
+/// What a browser says of a new passkey's extensions. Only `credProps` is
+/// used; any other that is known is refused out of shape.
+@derive(std.Json, Default)
+priv struct RegistrationOutputs {
+    @std.Json(default: true, omit_empty: true)
+    priv appid: Option<bool>,
+    @std.Json(rename: "credProps", default: true, omit_empty: true)
+    priv cred_props: Option<CredProps>,
+    @std.Json(rename: "hmacSecret", default: true, omit_empty: true)
+    priv hmac_secret: Option<bool>,
+    @std.Json(rename: "credProtect", default: true, omit_empty: true)
+    priv cred_protect: Option<Protect>,
+    @std.Json(rename: "minPinLength", default: true, omit_empty: true)
+    priv min_pin_length: Option<u32>,
+}
+
+/// The same of a sign-in's.
+@derive(std.Json, Default)
+priv struct AuthenticationOutputs {
+    @std.Json(default: true, omit_empty: true)
+    priv appid: Option<bool>,
+    @std.Json(default: true, omit_empty: true)
+    priv hmac_get_secret: Option<HmacSecrets>,
+}
+
+@derive(std.Json)
+priv struct HmacSecrets {
+    priv output1: B64,
+    @std.Json(default: true)
+    priv output2: Option<B64>,
+}
+
+/// How far a passkey hides until its user is verified (`credProtect`).
+@derive(Copy, Eq)
+pub struct Protect { pub level: u8 }
+
+priv const PROTECT: [str; 3] = ["userVerificationOptional", "userVerificationOptionalWithCredentialIDList", "userVerificationRequired"]
+
+impl std.Json for Protect {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.name(PROTECT[x.level.to_u64() - 1], mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Protect.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let name = std.json.get_str(bytes, mut at)?
+        let i = PROTECT.to_vec().find_index({ p => p == name }) ?? fail js.refused(start, "unknown variant `$name`")
+        Protect { level: i.to_u8() + 1 }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a protection policy")
+    }
+}
+
+/// `extensions`, by either of its two names, and not by both.
+priv fn outputs<T: std.Json>(mut f: js.In, move none: T, start: u64) -> T fails { std.json.Bad } {
+    let named: Option<T> = f.given("extensions")?
+    let other: Option<T> = f.given("clientExtensionResults")?
+    if named.is_some() && other.is_some() {
+        fail js.refused(start, "duplicate field `extensions`")
+    }
+    named ?? (other ?? none)
+}
+
+impl std.Json for RegisterPublicKeyCredential {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("rawId", b64_of(x.raw_id))
+        o.field("response", AttestationResponse { attestation_object: b64_of(x.attestation_object), client_data_json: b64_of(x.client_data_json), transports: x.transports.clone() })
+        o.field("type", x.kind)
+        o.field("extensions", RegistrationOutputs { appid: .None, cred_props: x.cred_props.clone(), hmac_secret: .None, cred_protect: .None, min_pin_length: .None })
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        RegisterPublicKeyCredential.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = js.fields(bytes, mut at, depth)?
+        let id: str = f.need("id")?
+        let raw_id: B64 = f.need("rawId")?
+        let r: AttestationResponse = f.need("response")?
+        let kind: str = f.need("type")?
+        let said = outputs(mut f, RegistrationOutputs.default(), start)?
+        RegisterPublicKeyCredential { id, raw_id: raw_id.bytes, attestation_object: r.attestation_object.bytes, client_data_json: r.client_data_json.bytes, transports: r.transports, kind, cred_props: said.cred_props }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a new passkey")
+    }
+}
+
+impl std.Json for PublicKeyCredential {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let handle: Option<B64> = match x.user_handle {
+            .Some(h) => .Some(b64_of(h)),
+            .None => .None,
+        }
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("rawId", b64_of(x.raw_id))
+        o.field("response", AssertionResponse { authenticator_data: b64_of(x.authenticator_data), client_data_json: b64_of(x.client_data_json), signature: b64_of(x.signature), user_handle: handle })
+        o.field("type", x.kind)
+        o.field("extensions", AuthenticationOutputs.default())
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        PublicKeyCredential.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = js.fields(bytes, mut at, depth)?
+        let id: str = f.need("id")?
+        let raw_id: B64 = f.need("rawId")?
+        let r: AssertionResponse = f.need("response")?
+        let kind: str = f.need("type")?
+        let _ = outputs(mut f, AuthenticationOutputs.default(), start)?
+        let user_handle: Option<Vec<u8>> = match r.user_handle {
+            .Some(h) => .Some(h.bytes),
+            .None => .None,
+        }
+        PublicKeyCredential { id, raw_id: raw_id.bytes, authenticator_data: r.authenticator_data.bytes, client_data_json: r.client_data_json.bytes, signature: r.signature.bytes, user_handle, kind }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a passkey's answer")
+    }
+}

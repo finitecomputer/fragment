@@ -1,0 +1,304 @@
+/// serde_json's way with a `Value`: an object's keys are sorted and each
+/// is there once, so the same facts are always the same text, and a number
+/// is a whole one or a double (`settled`). Blood's own `std.json.Value`
+/// keeps the order and the digits it was given; build and read values here
+/// wherever their text is compared, signed or stored.
+namespace js
+
+/// The object these pairs make, sorted by key; a key's last value wins.
+/// (Never in its caller: `shape.Reader.any_object` stands on the stack once
+/// for each object in an object, and must be small.)
+@inline(never)
+pub fn obj(move pairs: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let sorted: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+    for (key, value) in move pairs {
+        let _ = sorted.insert(key, value)
+    }
+    of_map(sorted)
+}
+
+fn of_map(sorted: std.BTreeMap<str, std.json.Value>) -> std.json.Value {
+    let o = std.json.object()
+    sorted.for_each({ key, value => o.push(key, value.clone()) })
+    o.finish()
+}
+
+pub fn list(move items: Vec<std.json.Value>) -> std.json.Value {
+    .List { items: items.items }
+}
+
+pub fn text(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+pub fn yes(b: bool) -> std.json.Value {
+    .Bool { value: b }
+}
+
+/// Anything that has JSON, as a value: `serde_json::to_value`. A double in
+/// it stays the double it is: `settled` would read its text as serde_json
+/// reads text from outside, a bit off now and then.
+pub fn of<T: std.Json>(x: T) -> std.json.Value { of_text(std.json.encode(x)) }
+
+/// The value whose JSON this text is, which was written here.
+@inline(never)
+fn of_text(text: str) -> std.json.Value {
+    let r = shape.Reader.of_own(text)
+    let v = r.value()
+    r.done() catch { _ => base.broken<()>("what is written here is read here") }
+    v
+}
+
+/// `serde_json::from_str::<T>` of text from outside: `std.json.decode`, but
+/// half a surrogate pair (`"\ud83d"`) is refused, as serde_json refuses it;
+/// std reads one as U+FFFD.
+pub fn decode<T: std.Json>(s: str) -> T fails { std.json.Bad } {
+    if half_pair(std.bytes.of_str(s)) is .Some(at) {
+        fail refused(at, "unexpected end of hex escape")
+    }
+    std.json.decode<T>(s)?
+}
+
+/// Where a `\u` escape names half a surrogate pair without its other half.
+priv fn half_pair(b: [u8]) -> Option<u64> {
+    let i = 0u64
+    while i + 1 < b.len() {
+        if b[i] != '\\' {
+            i += 1
+            continue
+        }
+        match surrogate(b, i) {
+            .None => i += 2,
+            .Some(high) => {
+                if !high || !(surrogate(b, i + 6) is .Some(false)) { return .Some(i) }
+                i += 12
+            }
+        }
+    }
+    .None
+}
+
+/// Whether the escape at `i` names a surrogate, and if so its first half.
+priv fn surrogate(b: [u8], i: u64) -> Option<bool> {
+    if i + 5 >= b.len() || b[i] != '\\' || b[i + 1] != 'u' || (b[i + 2] | 0x20) != 'd' {
+        return .None
+    }
+    match b[i + 3] | 0x20 {
+        '8' | '9' | 'a' | 'b' => .Some(true),
+        'c' | 'd' | 'e' | 'f' => .Some(false),
+        _ => .None,
+    }
+}
+
+/// `serde_json::from_str::<Value>`; `says` of its refusal is serde_json's
+/// own, its line and column too.
+pub fn parse(s: str) -> std.json.Value fails { std.json.Bad } { shape.decode<std.json.Value>(s)? }
+
+/// A refusal of these bytes in serde_json's words.
+priv fn told(move e: std.json.Bad, bytes: [u8]) -> std.json.Bad {
+    match js.fault.why(bytes) {
+        .Some(says) => refused(e.at, says),
+        .None => e,
+    }
+}
+
+/// Whether serde_json reads it: every number a double holds, and no more
+/// than 127 lists and objects in each other (its recursion limit).
+priv fn in_range(v: std.json.Value, left: u64) -> bool {
+    if left == 1 && (v is .List { .. } || v is .Object { .. }) {
+        return false
+    }
+    match v {
+        .Number { value } => settled(value.text).is_some(),
+        .List { items } => {
+            for i in 0..items.len() {
+                if !in_range(items[i], left - 1) { return false }
+            }
+            true
+        }
+        .Object { keys: _, values } => {
+            for i in 0..values.len() {
+                if !in_range(values[i], left - 1) { return false }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// `v` with every object in it sorted and every number settled (one no
+/// double holds is left as it is).
+pub fn sorted(v: std.json.Value) -> std.json.Value {
+    ordered(v, { text => settled(text) ?? text.clone() })
+}
+
+/// `v` with every object in it sorted and every number's text as `number`
+/// writes it.
+priv fn ordered(v: std.json.Value, number: (str) -> str) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(ordered(items[i], number))
+            }
+            list(out)
+        }
+        .Object { keys, values } => {
+            let pairs: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() {
+                pairs.push((keys[i].clone(), ordered(values[i], number)))
+            }
+            obj(pairs)
+        }
+        .Number { value } => .Number { value: std.json.Number { text: number(value.text) } },
+        _ => v.clone(),
+    }
+}
+
+/// Puts `value` at `key` of an object, in its sorted place: `v["key"] = …`.
+/// A null becomes an object, as serde_json's index does.
+pub fn put(mut v: std.json.Value, key: str, move value: std.json.Value) {
+    let pairs: Vec<(str, std.json.Value)> = []
+    match v {
+        .Null => {}
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                pairs.push((keys[i].clone(), values[i].clone()))
+            }
+        }
+        _ => base.broken<()>("only an object has keys"),
+    }
+    pairs.push((key.clone(), value))
+    v = obj(pairs)
+}
+
+/// What is at `key`, or null: serde_json's `v["key"]`.
+pub fn at(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) catch { NotFound => std.json.Value.Null }
+}
+
+/// What is at `i` of a list, or null: `v[i]`.
+pub fn nth(v: std.json.Value, i: u64) -> std.json.Value {
+    v.at(i) catch { NotFound => std.json.Value.Null }
+}
+
+/// A list's items; no list has none.
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(items[i].clone())
+            }
+            out
+        }
+        _ => [],
+    }
+}
+
+/// An object's members; no object has none.
+pub fn members(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    match v {
+        .Object { keys, values } => {
+            let out: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() {
+                out.push((keys[i].clone(), values[i].clone()))
+            }
+            out
+        }
+        _ => [],
+    }
+}
+
+/// Takes `key` off an object; whether it was there.
+pub fn drop(mut v: std.json.Value, key: str) -> bool {
+    let had = v.get_view(key).is_some()
+    if had {
+        v = obj(members(v).filter({ pair => pair.0 != key }))
+    }
+    had
+}
+
+/// `v` read as a `T`: `serde_json::from_value`.
+pub fn read<T: std.Json>(v: std.json.Value) -> T fails { std.json.Bad } {
+    std.json.decode<T>(v.encode())?
+}
+
+/// JSON text kept as it came, once it is known to be one value:
+/// `RawValue::from_string`.
+pub fn raw(text: str) -> str fails { std.json.Bad } {
+    let kept = shape.decode<js.Raw>(text)?
+    kept.text
+}
+
+/// `to_raw_value`: the text `x` is on the wire.
+pub fn raw_of<T: std.Json>(x: T) -> str {
+    std.json.encode(x)
+}
+
+/// An object's members by name; none for anything else.
+pub fn object(v: std.json.Value) -> Option<sorted.Map<str, std.json.Value>> {
+    match v {
+        .Object { .. } => .Some(sorted.Map.of(members(v))),
+        _ => .None,
+    }
+}
+
+/// `x` as the JSON bytes serde_json's `to_vec` writes.
+pub fn bytes_of<T: std.Json>(x: T) -> Vec<u8> {
+    std.bytes.of_str(raw_of(x))
+}
+
+/// `x` as `to_vec_pretty` writes it: two spaces a level.
+pub fn pretty_bytes<T: std.Json>(x: T) -> Vec<u8> {
+    std.bytes.of_str(std.json.encode_pretty(x))
+}
+
+/// `v.as_array()`: a list's items, none where it is no list.
+pub fn array(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if v.is_array() { .Some(items(v)) } else { .None }
+}
+
+/// What a JSON pointer names (`v.pointer("/a/0/b")`): a key at an object,
+/// an index at a list; `~1` in a key is `/`, `~0` is `~`. One that is
+/// neither empty nor starts with `/` names nothing, as in serde_json.
+pub fn pointer(v: std.json.Value, path: str) -> Option<std.json.Value> {
+    if path != "" && !path.starts_with("/") { return .None }
+    let now = v.clone()
+    for part in steps(path) {
+        now = match now {
+            .Object { .. } => match (try now.get(part)) { .Ok(x) => x.clone(), .Err(_) => return .None },
+            .List { .. } => {
+                let .Some(i) = spot(part) else { return .None }
+                if i >= now.len() { return .None }
+                nth(now, i)
+            }
+            _ => return .None,
+        }
+    }
+    .Some(now)
+}
+
+priv fn steps(path: str) -> Vec<str> {
+    if path == "" { return [] }
+    assert path.starts_with("/") // a pointer is empty or starts at the top
+    let out: Vec<str> = []
+    let rest = path[1..].clone()
+    for p in rest.split("/") {
+        out.push(p.replace("~1", "/").replace("~0", "~").clone())
+    }
+    out
+}
+
+priv fn spot(part: str) -> Option<u64> {
+    if part == "" || (part.len() > 1 && part.starts_with("0")) || !std.bytes.of_str(part).all({ b => std.text.is_ascii_digit(b) }) {
+        return .None
+    }
+    (try part.parse_u64()).ok()
+}
+
+/// A list's JSON (`json!(xs)` of a slice): arrays and slices have none of
+/// their own.
+pub fn all<T: std.Json>(xs: [T]) -> std.json.Value {
+    list([of(x) for x in xs])
+}

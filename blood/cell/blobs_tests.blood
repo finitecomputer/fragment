@@ -1,0 +1,11 @@
+/// What of a blob is reckoned without its runtime: `blood test cell -k "blobs:"`.
+namespace fragment.cell.blobs
+
+test "blobs: only a file of a pointers size is read to find one" {
+    assert !maybe_pointer(POINTER_MIN_BYTES - 1) && maybe_pointer(POINTER_MIN_BYTES) && maybe_pointer(fragment.core.blob.POINTER_MAX_BYTES) && !maybe_pointer(fragment.core.blob.POINTER_MAX_BYTES + 1)
+    let sha = std.text.repeat("a", 64)
+    let row = "{\"path\":\"p\",\"sha\":\"$sha\",\"size\":3}"
+    assert pointer_row(js.parse(row)?) == .Some(("p", (sha.clone(), 3)))
+    assert pointer_row(js.parse(r#"{"path":"p","sha":null,"size":3}"#)?).is_none()
+    assert (try check_sha(sha)).is_ok() && (try check_sha("AA")) is .Err(e) && e.message() == "a blob is named by its SHA-256, 64 lowercase hex characters"
+}

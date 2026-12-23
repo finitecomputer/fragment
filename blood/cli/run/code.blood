@@ -1,0 +1,468 @@
+/// A fragment's code: folders, deploys, files read and written through the platform.
+namespace fragment.cli
+
+fn run_new(dir: Option<str>, template: Option<str>, list: bool) needs { fcli.All } fails { fcli.Error } {
+    if list {
+        for t in fragment.templates.SCAFFOLDS {
+            os.line("${t.name} (${t.files.len()} files)")
+        }
+        return
+    }
+    let dir = (dir ?? fail usage("usage: fragment new <dir> [--template <name>]"))
+    let tpl_name = (template ?? "todo")
+    let (created, skipped) = scaffold(dir, tpl_name)?
+    for rel in created {
+        os.line("  $rel")
+    }
+    let created = created.len()
+    os.line("scaffolded '$tpl_name' into $dir ($created files${if skipped > 0 { ", $skipped existing left alone" } else { "" }})")
+    os.line("next:")
+    os.line("  fragment init <name> --template <tpl>  (scaffold + create + deploy in one step)")
+}
+
+// read here, changing nothing: no platform, no key
+fn run_checkouts(j: bool, dir: str) needs { fcli.All } fails { fcli.Error } {
+    let report = fragment.cli.sync.verify.changed_checkouts(dir)
+    if j {
+        emit_ok(report)
+    } else {
+        for path in report.changed {
+            os.line("local changes since the last sync in ${base.quoted(path)} — review before publishing")
+        }
+        for issue in report.skipped {
+            os.warn("skipped $issue")
+        }
+        if report.changed.is_empty() && report.skipped.is_empty() {
+            os.line("no changes since the last sync found under $dir")
+        }
+    }
+    if !report.skipped.is_empty() {
+        fail fcli.ended(1)
+    }
+}
+
+fn run_sync(c: fragment.cli.api.Client, j: bool, name: str, dir: str, watch: bool, mode: Option<str>, prune: bool, live: bool, apply_mass_delete: bool) needs { fcli.All } fails { fcli.Error } {
+    // never stream JSON envelopes mid-run: watch prints progress
+    // lines forever; a json consumer would choke on line 2
+    if j && watch {
+        fail usage("sync --watch streams progress lines continuously, so --json does not apply: run single passes with --json (`fragment sync <name> --dir .`), or drop --json to watch")
+    }
+    // every pass refuses it too (`read_local`); this one is before
+    // the watcher takes the folder or anything is asked of the host
+    fragment.cli.sync.refuse.refuse_dir(dir, fcli.home_dir()) catch { e => fail usage("$e") }
+    let opts = fragment.cli.sync.SyncOptions {
+        mode: match mode {
+            _ if live => fragment.cli.sync.Mode.Pull,
+            .Some("push") => fragment.cli.sync.Mode.Push,
+            .Some("pull") => fragment.cli.sync.Mode.Pull,
+            .Some("mirror") | .None => fragment.cli.sync.Mode.Mirror,
+            .Some(other) => fail usage("--mode must be push|pull|mirror, got Some(${base.quoted(other)})"),
+        },
+        apply_mass_delete,
+        prune: prune || live,
+        live,
+        writer_id: writer_id(c),
+    }
+    if watch {
+        fragment.cli.watch.run(c, name, dir, opts)?
+        return
+    }
+    let report = fragment.cli.sync.pass.sync_once(c, name, dir, opts) catch { e => fail cs_anyhow(e) }
+    // scriptable exit codes survive the envelope (3 conflicts, 4 guard)
+    if j {
+        emit_ok(report)
+    } else {
+        os.line("sync $name ($dir)")
+        report.print()
+        if report.local_copy_note(name, dir) is .Some(note) {
+            os.line("$note")
+        }
+    }
+    fail fcli.ended(report.exit_code())
+}
+
+fn run_verify_page(c: fragment.cli.api.Client, j: bool, name: str, dir: str, path: str, from: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let path = fragment.proto.RepoPath.parse(path) catch { e => fail usage("$e") }
+    let file = from ?? paths.join(dir, "$path")
+    let state = fragment.cli.sync.verify.verify_page(c, name, "$path", file)?
+    if j {
+        emit_ok(js.obj([("path", js.text("$path")), ("state", js.of(state))]))
+    } else {
+        os.line("$path: ${state.message()}")
+    }
+    fail fcli.ended(state.exit_code())
+}
+
+fn run_verify(c: fragment.cli.api.Client, j: bool, name: str, dir: str) needs { fcli.All } fails { fcli.Error } {
+    let report = fragment.cli.sync.verify.verify(c, name, dir) catch { e => fail cs_anyhow(e) }
+    if j {
+        emit_ok(report)
+    } else {
+        os.line("verify $name ($dir)")
+        report.print()
+    }
+    fail fcli.ended(report.exit_code())
+}
+
+fn run_read(c: fragment.cli.api.Client, j: bool, name: str, path: str) needs { fcli.All } fails { fcli.Error } {
+    let r = c.get("/api/f/$name/file?path=${fragment.cli.api.encode_q(path)}")?
+    if !r.ok() {
+        fail fcli.own(r.refusal())
+    }
+    // --json carries text as it is, and other bytes as base64
+    match (try base.utf8(r.body)) {
+        .Ok(text) => {
+            json_exit(j, js.obj([("path", js.of(path)), ("text", js.of(text))]))?
+            fcli.print(text)?
+        }
+        .Err(_) => {
+            json_exit(j, js.obj([("path", js.of(path)), ("base64", js.of(std.enc.base64_str(r.body, .Standard)))]))?
+            fcli.print_bytes(r.body)?
+        }
+    }
+}
+
+fn run_write(c: fragment.cli.api.Client, j: bool, name: str, named: Vec<str>, from: Option<str>, text: Option<str>, dir: Option<str>, message: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    // the files API's own caps (docs/api.md), refused before they are sent
+    let (max, most) = (fragment.proto.limits.API_FILES_WRITE_MAX_BYTES, fragment.proto.limits.FILE_WRITES_MAX)
+    let writes: Vec<(str, str)> = match dir {
+        .Some(dir) => {
+            if named.len() > most {
+                fail usage("one write is at most $most files; split it into writes that each stand alone")
+            }
+            let writes: Vec<(str, str)> = []
+            for path in named {
+                // a repo path, so its file is under the folder
+                let at = fragment.proto.RepoPath.parse(path) catch { not => fail usage("$not") }
+                let file = paths.join(dir, "$at")
+                let text = files.read_to_string(file) catch { e => fail fcli.within(e, "reading $file (a file written this way is text; sync a folder for others)") }
+                writes.push((path.clone(), text))
+            }
+            writes
+        }
+        .None => {
+            if named.len() != 1 {
+                fail usage("--text and --from write one file: name one path, or several with --dir")
+            }
+            let text = match (from, text) {
+                (.Some(f), .None) if f == "-" => {
+                    fcli.stdin_text() catch { e => fail e.context("reading stdin (a file is text)") }
+                }
+                (.Some(f), .None) => files.read_to_string(f) catch { e => fail fcli.within(e, "reading $f (a file written this way is text; sync a folder for others)") },
+                (.None, .Some(t)) => t.clone(),
+                _ => fail usage("name the file's text: --text TEXT, or --from FILE (- for stdin), or several files with --dir"),
+            }
+            if text.len() > max {
+                fail usage("a file written this way is at most ${max / 1024} KiB; sync a folder for larger ones")
+            }
+            [(named[0].clone(), text)]
+        }
+    }
+    let total: u64 = writes.fold(0, { sum, pair => sum + pair.1.len() })
+    if total > max {
+        fail usage("one write is at most ${max / 1024} KiB in all; split it into writes that each stand alone")
+    }
+    let msg = message ?? if writes.len() == 1 { "write ${writes[0].0}" } else { "write ${writes.len()} files" }
+    let body: Vec<std.json.Value> = writes.map({ pair => js.obj([("path", js.text(pair.0)), ("text", js.text(pair.1))]) })
+    let r = c.post_json("/api/f/$name/files", js.obj([("files", js.of(body)), ("message", js.of(msg))]))?
+    let v = c.call(r)?
+    let short = if js.at(v, "commit").as_str() is .Some(c) { base.first_chars(c, 8) } else { "?" }
+    if dir.is_some() {
+        json_exit(j, js.obj([("paths", js.of(named)), ("commit", js.at(v, "commit"))]))?
+        os.line("wrote ${writes.len()} files to main in one commit ($short); `fragment deploy $name` puts it live")
+    } else {
+        json_exit(j, js.obj([("path", js.text(named[0])), ("commit", js.at(v, "commit"))]))?
+        os.line("wrote ${named[0]} to main ($short); `fragment deploy $name` puts it live")
+    }
+}
+
+fn run_deploy(c: fragment.cli.api.Client, j: bool, name: str, dir: Option<str>, note: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let deployed = deploy(c, name, dir, note)?
+    if !j {
+        match deployed {
+            .Guarded(report) => report.print(),
+            .Live { synced: .Some(report), .. } => report.print(),
+            .Live { .. } => {}
+        }
+    }
+    let .Live { live_tip, changed, .. } = deployed else {
+        let dir = (dir ?? ".")
+        fail fcli.oops("sync refused a mass deletion — deploy aborted before moving live. If the deletions are intended, run `fragment sync $name --dir $dir --apply-mass-delete` first, then deploy again.")
+    }
+    let st = refused_live(c, name, live_tip, changed)?
+    let live_url = st.urls.canonical
+    let data = js.obj([("live", js.of(live_url)), ("liveTip", js.of(live_tip))])
+    if changed is .Some(changed) {
+        js.put(mut data, "changed", js.yes(changed))
+    }
+    json_exit(j, data)?
+    if changed == .Some(false) {
+        os.line("${nothing_changed(live_tip)}")
+    }
+    os.line("live: $live_url")
+    if st.visibility is .Link && st.view_token is .Some(tok) {
+        os.line("share link: ${share_link(live_url, tok)}")
+    }
+}
+
+fn run_rollback(c: fragment.cli.api.Client, j: bool, name: str, to: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let storage = fragment.cli.codestorage.CodeStorage.connect(c, name, fragment.cli.codestorage.Wants.Write) catch { e => fail cs_failed(e) }
+    let history = storage.list_commits(fragment.cli.codestorage.LIVE, 30) catch { e => fail cs_failed(e) }
+    let live_tip = (seq.first(history).map({ move cm => cm.sha.clone() }) ?? fail fcli.oops("live has no deploys yet (see `fragment deploy $name`)"))
+    let target = match to {
+        .Some(s) => s.clone(),
+        .None => {
+            if history.len() < 2 {
+                fail fcli.oops("no earlier deploy to roll back to (see `fragment drafts $name`)")
+            }
+            history[1].sha.clone()
+        }
+    }
+    let author = fragment.cli.codestorage.Author.writer(writer_id(c))
+    let new_tip = storage.restore_live(target, live_tip, "rollback $name to $target", author) catch { e => fail cs_failed(e) }
+    fragment.cli.sync.pass.refresh_pins(c, name, fragment.cli.codestorage.LIVE)
+    json_exit(j, js.obj([("rolledBackTo", js.of(target)), ("liveTip", js.of(new_tip))]))?
+    os.line("rolled back to ${base.first_chars(target, 8)}: live is now ${base.first_chars(new_tip, 8)}")
+}
+
+fn run_drafts(c: fragment.cli.api.Client, j: bool, name: str) needs { fcli.All } fails { fcli.Error } {
+    let storage = fragment.cli.codestorage.CodeStorage.connect(c, name, fragment.cli.codestorage.Wants.Read) catch { e => fail cs_failed(e) }
+    let commits = storage.list_commits(fragment.cli.codestorage.LIVE, 30) catch { e => fail cs_failed(e) }
+    json_exit(j, js.obj([("deploys", js.of(commits))]))?
+    if commits.is_empty() {
+        os.line("(no deploys yet)")
+        return
+    }
+    for i in 0..commits.len() { let cm = commits[i];
+        os.line("${base.first_chars(cm.sha, 8)} ${if i == 0 { "[live] " } else { "" }}${cm.message}  ${cm.date}")
+    }
+    os.line("roll back with: fragment rollback $name --to <sha>")
+}
+
+fn run_init(c: fragment.cli.api.Client, j: bool, name: str, template: Option<str>, title: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let title = fragment.cli.apps.checked_title((title ?? fragment.cli.apps.default_title(name)))?
+    let dir = paths.join((fcli.current_dir() catch { e => fail fcli.own(e) }), name)
+    if files.exists(dir) {
+        fail fcli.oops("$dir already exists")
+    }
+    let tpl_name = (template ?? "todo")
+    scaffold(dir, tpl_name)?
+    // stamp the fragment's name into the manifest BEFORE the first
+    // sync — fragment.json is a git file and rides the commit
+    let mf = paths.join(dir, "fragment.json")
+    if files.exists(mf) {
+        let text = files.read_to_string(mf) catch { e => fail fcli.own(e) }
+        let m = js.parse(text) catch { e => fail fcli.oops(js.says(e)) }
+        if m.is_object() {
+            js.put(mut m, "name", js.text(name))
+            fragment.cli.apps.set_title(mut m, title)?
+        }
+        files.write(mf, js.pretty_bytes(m)) catch { e => fail fcli.own(e) }
+    }
+    if !j {
+        os.line("scaffolded '$tpl_name' into $dir")
+    }
+    let created = try made_on(c, name)
+    let name = match created {
+        .Ok(made) => made.name,
+        .Err(e) => {
+            // nothing was created, so leave nothing here either: the same init can be retried
+            let _ = try files.remove_dir_all(dir)
+            fail e
+        }
+    }
+    // the name the platform made it under, in full (`todo--k3x9`)
+    if files.exists(mf) {
+        let text = files.read_to_string(mf) catch { e => fail fcli.own(e) }
+        let m = js.parse(text) catch { e => fail fcli.oops(js.says(e)) }
+        if m.is_object() {
+            js.put(mut m, "name", js.text(name))
+        }
+        files.write(mf, js.pretty_bytes(m)) catch { e => fail fcli.own(e) }
+    }
+    // push the scaffold, then point live at it — the first deploy
+    // is the real site, not an empty one
+    let .Live { synced: .Some(report), .. } = deploy(c, name, .Some(dir.clone()), .None)? else {
+        fail fcli.oops("the first deploy of $name did not go live")
+    }
+    if !j {
+        report.print()
+    }
+    let st: fragment.proto.FragmentStatus = c.call_as(c.get("/api/f/$name/status")?)?
+    let canon = st.urls.canonical.clone()
+    let shared: Option<str> = match (st.visibility, st.view_token) {
+        (.Link, .Some(tok)) => .Some(share_link(canon, tok)),
+        _ => Option<str>.None,
+    }
+    let webhook: Option<str> = if st.inbox_token is .Some(tok) { .Some("${inbox_of(c, st)}/api/f/${st.name}/inbox?t=$tok") } else { Option<str>.None }
+    if j {
+        let data = js.obj([
+            ("canonical", js.of(canon)),
+            ("webhookUrl", js.of(webhook)),
+            ("folder", js.of("$dir")),
+            ("status", js.of(st)),
+        ])
+        if shared is .Some(link) {
+            js.put(mut data, "shareLink", js.text(link))
+        }
+        ok_exit(data)?
+    }
+    os.line("live: $canon")
+    if shared is .Some(link) {
+        os.line("share link: $link")
+    }
+    if webhook is .Some(url) {
+        os.line("webhook URL: $url")
+    }
+    os.line("folder: $dir")
+}
+
+priv fn made_on(c: fragment.cli.api.Client, name: str) -> fragment.proto.Created needs { fcli.All } fails { fcli.Error } {
+    c.call_as<fragment.proto.Created>(c.post_json("/api/fragments", to_create(name))?)?
+}
+
+fn run_blob_put(c: fragment.cli.api.Client, j: bool, name: str, file: str) needs { fcli.All } fails { fcli.Error } {
+    let bytes = files.read(file) catch { e => fail fcli.within(e, "reading $file") }
+    let sha = fragment.core.blob.sha256_hex(bytes)
+    let kind = fragment.core.site.mime_for_path(file)
+    let path = "/api/f/$name/blobs/$sha"
+    let v = c.call(c.put_blob(path, bytes, .Some(kind))?)?
+    json_exit(j, v)?
+    os.line("$sha")
+}
+
+fn run_offload(c: fragment.cli.api.Client, j: bool, path: str, into: Option<str>, back: bool) needs { fcli.All } fails { fcli.Error } {
+    match (into, back) {
+        (.Some(into), false) => {
+            let moved = fragment.cli.offload.offload(c, path, into)?
+            json_exit(j, moved)?
+            fragment.cli.offload.print(moved)
+        }
+        (.None, true) => {
+            let back = fragment.cli.offload.back(c, path)?
+            json_exit(j, back)?
+            fragment.cli.offload.print_back(back)
+        }
+        _ => base.broken("clap requires --into or --back, never both"),
+    }
+}
+
+/// What `fragment deploy` did.
+pub enum Deployed {
+    /// the folder's sync refused a mass deletion, so nothing moved
+    Guarded(fragment.cli.sync.report.Report),
+    /// `changed`: whether the platform moved live (`Some(false)`: main's
+    /// files were live already, so nothing changed); `None` from a
+    /// platform that does not say
+    Live { synced: Option<fragment.cli.sync.report.Report>, live_tip: str, changed: Option<bool> },
+}
+
+/// What `fragment deploy` says when it changed nothing, so neither a
+/// person nor an agent reads it as an update.
+pub fn nothing_changed(live_tip: str) -> str {
+    "Nothing changed: live is still ${base.first_chars(live_tip, 12)}, which already holds main's files."
+}
+
+/// `fragment deploy`: syncs `dir` first when one is given (fragment.json
+/// rides its commit, so files and machinery go live together; a pass that
+/// landed nudges the cell's pins), then the platform moves live to main's
+/// tip (POST …/deploy) under the fragment's plane lock: after a rollback
+/// that takes two steps (docs/api.md), and no pin ever serves the files
+/// live holds between them. It pins live before it answers.
+pub fn deploy(c: fragment.cli.api.Client, name: str, dir: Option<str>, note: Option<str>) -> Deployed needs { fcli.All } fails { fcli.Error } {
+    let synced: Option<fragment.cli.sync.report.Report> = match dir {
+        .Some(dir) => {
+            let report = fragment.cli.sync.pass.sync_once(c, name, dir, fragment.cli.sync.SyncOptions { writer_id: writer_id(c), ..fragment.cli.sync.SyncOptions.default() }) catch { e => fail cs_anyhow(e) }
+            if report.mass_delete_guard.is_some() {
+                return Deployed.Guarded(report)
+            }
+            .Some(report)
+        }
+        .None => .None,
+    }
+    let v = c.call(c.post_json("/api/f/$name/deploy", js.obj([("note", js.of(note))]))?)?
+    let live_tip = js.word(v, "live")
+    if live_tip.is_empty() {
+        fail fcli.oops("the platform's deploy named no live commit: ${std.json.encode(v)}")
+    }
+    Deployed.Live { synced, live_tip, changed: js.at(v, "changed").as_bool() }
+}
+
+/// A fragment's status after a deploy to `live_tip`, or the refusal of
+/// what it put live: the deploy installed live (or refused its code)
+/// before it answered. `changed` is the deploy's: one that moved nothing
+/// is not said to have moved live.
+pub fn refused_live(c: fragment.cli.api.Client, name: str, live_tip: str, changed: Option<bool>) -> fragment.proto.FragmentStatus needs { fcli.All } fails { fcli.Error } {
+    let st: fragment.proto.FragmentStatus = c.call_as(c.get("/api/f/$name/status")?)?
+    if st.code.error is .Some(why) && st.code.sha != .Some(live_tip.clone()) {
+        let short = base.first_chars(live_tip, 12)
+        let what = match changed {
+            .Some(false) => "nothing changed: live is still $short, and the platform refused its code",
+            _ => "live moved to $short, but the platform refused its code",
+        }
+        fail fcli.coded(fragment.cli.api.Code.InvalidRequest, "$what, so the last good code keeps serving: $why")
+    }
+    st
+}
+
+pub fn writer_id(c: fragment.cli.api.Client) -> str {
+    c.writer_id()
+}
+
+/// typed sync/code.storage errors -> anyhow. CAS rejections map to the
+/// stable "conflict" machine code, and a write whose answer was lost to
+/// "outcome_unknown", so `--json` consumers can branch.
+pub fn cs_anyhow(e: fragment.cli.sync.SyncError) -> fcli.Error {
+    match e {
+        .Cs(.CasRejected { .. }) => fcli.coded(fragment.cli.api.Code.Conflict, "$e"),
+        .Cs(.OutcomeUnknown(_)) => fcli.coded(fragment.cli.api.Code.OutcomeUnknown, "$e"),
+        // the host's refusal keeps its code (a viewer's sync is forbidden)
+        .Cs(.Host(refused)) => fcli.own(refused),
+        .Host(refused) => fcli.own(refused),
+        .Refused(folder) => fcli.own(fragment.cli.api.CodedError.from_dir_refused(folder)),
+        other => fcli.oops("$other"),
+    }
+}
+
+/// `cs_anyhow` of a storage call's own error.
+pub fn cs_failed(e: fragment.cli.codestorage.CsError) -> fcli.Error {
+    cs_anyhow(fragment.cli.sync.SyncError.from_cs_error(e))
+}
+
+/// unix seconds -> "YYYY-MM-DD HH:MM:SSZ" (UTC)
+pub fn chrono_like(secs: u64) -> str {
+    let (y, m, d) = fragment.core.cron.civil((secs / 86_400).to_i64())
+    "${base.fmt(y, "04")}-${base.fmt(m, "02")}-${base.fmt(d, "02")} ${base.fmt(secs % 86_400 / 3600, "02")}:${base.fmt(secs % 3600 / 60, "02")}:${base.fmt(secs % 60, "02")}Z"
+}
+
+/// Writes a template's files into `dir`, never over a file that exists:
+/// the paths it wrote, and how many it left alone.
+pub fn scaffold(dir: str, tpl_name: str) -> (Vec<str>, u64) needs { fcli.All } fails { fcli.Error } {
+    let t = (seq.find(fragment.templates.SCAFFOLDS, { t => t.name == tpl_name }) ?? fail usage("unknown template '$tpl_name' (use `fragment new --list`)"))
+    if files.exists(dir) && !files.is_dir(dir) {
+        fail fcli.oops("$dir exists and is not a directory")
+    }
+    let created: Vec<str> = []
+    let skipped = 0u64
+    for f in t.files {
+        let target = paths.join(dir, f.path)
+        if files.exists(target) {
+            skipped += 1
+            continue
+        }
+        files.create_dir_all(paths.parent(target) ?? dir) catch { e => fail fcli.own(e) }
+        let bytes = base.must(fragment.templates_embed.bytes(f.sha256), "a template's file is in the program")
+        files.write(target, bytes) catch { e => fail fcli.own(e) }
+        created.push(f.path.clone())
+    }
+    if created.contains("fragment.json") {
+        let path = paths.join(dir, "fragment.json")
+        let bytes = files.read(path) catch { e => fail fcli.own(e) }
+        let manifest = js.parse_bytes(bytes) catch { e => fail fcli.oops(js.says(e)) }
+        let resolved = files.canonicalize(dir) catch { e => fail fcli.own(e) }
+        let label = paths.file_name(resolved) ?? tpl_name
+        fragment.cli.apps.set_title(mut manifest, fragment.cli.apps.default_title(label))?
+        files.write(path, js.pretty_bytes(manifest)) catch { e => fail fcli.own(e) }
+    }
+    (created, skipped)
+}

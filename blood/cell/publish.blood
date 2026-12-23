@@ -1,0 +1,470 @@
+/// A fragment's files from the platform (docs/api.md, Control API): a
+/// template as a new fragment's first commit and first deploy,
+/// `POST /api/files` (one commit to `main`, as a CLI sync makes), and
+/// `POST /api/deploy` (`live` to `main`'s tip, as `fragment deploy` does).
+/// The shell uses the same two routes (an agent's settings and job).
+namespace fragment.cell.publish
+
+/// `live` moving under a deploy this many times is an error.
+priv const DEPLOY_ATTEMPTS: u64 = 5
+
+/// Where a deploy left `live`, and whether `live` moved from where the
+/// deploy found it (by the deploy, by its template's seed in the same
+/// call, or by another writer meanwhile). One that found main's files live
+/// already (live at main's tip, or a restore of it after a rollback)
+/// commits nothing and leaves it where it was: `moved` false.
+pub struct WentLive {
+    pub tip: str,
+    pub moved: bool,
+}
+
+/// The name of the repo of `fragment` in the life whose own key is `life`
+/// (its npub): derived here alone, from both, so a name made again never
+/// finds an earlier life's repo (`fragment_core::codestorage::repo_name`).
+pub fn repo_name(cfg: fragment.cell.config.Config, frag: str, life: str) -> str fails { fragment.cell.error.CellError } {
+    (fragment.core.codestorage.repo_name(cfg.codestorage().repo_prefix, frag, life) ?? fail fragment.cell.error.CellError.invalid("a fragment's name is <label>--<suffix>, and its life's key an npub"))
+}
+
+/// A blessed template's `fragment.json` as its seed commits it: the
+/// template named, nothing else (its face is its cell's, from its making).
+/// What runs before the commit lands (`install_pending`) is read from
+/// these same bytes.
+pub fn blessed_manifest_bytes(which: str) -> Vec<u8> {
+    shape.pretty_bytes(js.obj([("template", shape.of(which))]))
+}
+
+/// A template a fragment can start from (`fragment_templates::CATALOG`):
+/// its files are copied into the fragment's repo.
+pub fn template(name: str) -> Option<fragment.templates.Template> {
+    seq.find(fragment.templates.CATALOG, { t => t.name == name })
+}
+
+/// The template's fragment.json with the fragment's own name in it, and
+/// the title its maker gave it, if any, over the template's.
+priv fn stamp(bytes: [u8], name: str, title: Option<str>) -> Vec<u8> {
+    match (try js.parse_bytes(bytes)) {
+        .Ok(v) if js.object(v).is_some() => {
+            // as serde_json holds an object: its keys sorted
+            let v = js.sorted(v)
+            js.put(mut v, "name", shape.of(name))
+            if title is .Some(title) {
+                if js.object(js.at(v, "meta")).is_some() {
+                    js.set(mut v, ["meta", "title"], shape.of(title))
+                } else {
+                    js.put(mut v, "meta", js.obj([("title", shape.of(title))]))
+                }
+            }
+            shape.pretty_bytes(v)
+        }
+        _ => bytes.to_vec(),
+    }
+}
+
+/// A template's files as the fragment `name` holds them, read from the
+/// release: its fragment.json stamped with that name and title.
+priv fn stamped(env: worker.Env, t: fragment.templates.Template, name: str, title: Option<str>) -> Vec<fragment.cell.files.FileWrite> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let files = t.files.clone()
+    let read = fragment.cell.assets.read_all(env, files)?
+    let writes = Vec<fragment.cell.files.FileWrite>.with_capacity(files.len())
+    for (f, bytes) in seq.zip(files, read) {
+        let path = fragment.proto.RepoPath.parse(f.path) catch { not => fail fragment.cell.error.CellError.host("the ${t.name} template: $not") }
+        writes.push(fragment.cell.files.FileWrite { path, bytes: .Some(if f.path == "fragment.json" { stamp(bytes, name, title) } else { bytes.clone() }) })
+    }
+    writes
+}
+
+/// The rows the stage of its making is read from (`seed::Rows`): its
+/// template's commit is the one keyed by its life, asked only while a
+/// template is to land. Not live's pin: a life made before each life
+/// had a repo of its own may have found a deleted life's, with its
+/// live (#1072), which proves nothing of this life's deploy.
+priv fn fragment.cell.fragment.FragmentCell.seed_rows(me: fragment.cell.fragment.FragmentCell) -> fragment.core.seed.Rows needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let got = me.metas([fragment.cell.fragment.MetaKey.ClaimedAt, fragment.cell.fragment.MetaKey.CreatedAt, fragment.cell.fragment.MetaKey.TemplatePending, fragment.cell.fragment.MetaKey.Repo, fragment.cell.fragment.MetaKey.Blessed])?
+    let (claimed_at, created_at, pending, repo, blessed) = (got[0].clone(), got[1].clone(), got[2].clone(), got[3].clone(), got[4].clone())
+    let created_at = match created_at {
+        .Some(at) => Option<i64>.Some(nums.read_i64(at) ?? fail fragment.cell.error.CellError.host("its created_at is not a time: ${base.quoted(at)}")),
+        .None => Option<i64>.None,
+    }
+    let committed = match (created_at, pending) {
+        (.Some(life), .Some(_)) => !me.rows("SELECT 1 FROM file_commits WHERE key = ?", ["template:$life".bound()])?.is_empty(),
+        _ => false,
+    }
+    // a claim that is not a time holds nothing, as a lapsed one
+    let claimed_at = claimed_at.and_then({ move at => nums.read_i64(at) })
+    fragment.core.seed.Rows { now_ms: fragment.cell.js.now_ms(), claimed_at, created_at, template_pending: pending.is_some(), repo: repo.is_some(), committed, blessed: blessed.is_some() }
+}
+
+/// How far its making has got (`fragment_core::seed`), read from its
+/// rows: the one answer to whether its template is still to land.
+pub fn fragment.cell.fragment.FragmentCell.stage(me: fragment.cell.fragment.FragmentCell) -> fragment.core.seed.Stage needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.seed_rows()?
+    fragment.core.seed.stage(rows) catch { e => fail contradiction(e) }
+}
+
+/// [`Self::stage`] for a seed that began in `life` (`Stage::Ended` once
+/// that life is not the fragment's).
+priv fn fragment.cell.fragment.FragmentCell.stage_in(me: fragment.cell.fragment.FragmentCell, life: i64) -> fragment.core.seed.Stage needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.seed_rows()?
+    fragment.core.seed.stage_in(rows, life) catch { e => fail contradiction(e) }
+}
+
+/// Lands the template a fragment was made from (`template_pending`), a
+/// step of `fragment_core::seed` at a time from the stage its rows
+/// say: its repo, its commit (keyed by its life, so a retry commits
+/// nothing twice), its deploy and install, and its landing. A pass
+/// after a failure or a restart takes the step that is next; past its
+/// commit, that is its deploy again (live already at main's tip, it
+/// moves nothing), for only its own deploy's install lands it.
+///
+/// Taken by `by` (`seed::Event`): a writer of its repo (`Write`,
+/// `repo_ready`), or its alarm's pass (`Alarm`), which takes no step of
+/// a template the release runs: that one's repo is made at its first
+/// file (`seed::Making::SeedsLater`).
+///
+/// One at a time: the create seeds, and the alarm it arms meanwhile
+/// (its index flush) seeds too. On code.storage, a round trip away, the
+/// two met: the second commit, changing nothing, was refused (412), and
+/// when that was the create's, it answered before its template was
+/// live (a skills fragment listing none of the release). Under the
+/// lock the second finds the template landed, and does nothing.
+///
+/// Landed is installed: the agents that joined meanwhile are told then
+/// (`Stage::joins_wait`), by whichever seed lands it, the create's or a
+/// later one.
+///
+/// `life`, a writer's: the life it was let in to, so a writer that
+/// waited on the lock while its fragment was deleted and made again
+/// seeds nothing of the next life's (`repo_ready` then answers 404).
+pub fn fragment.cell.fragment.FragmentCell.seed(me: fragment.cell.fragment.FragmentCell, by: fragment.core.seed.Event, life: Option<i64>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    for effect in me.seed_locked(by, life)? {
+        assert effect == fragment.core.seed.Effect.TellJoined // only its agents' notice follows a seed's lock
+        me.flush_joined()
+    }
+}
+
+/// [`Self::seed`] under its lock: each step carried out, its outcome
+/// stepped, and the rows read back, which must say the step the
+/// machine said as far as rows can (`Stage::durable`; a life that ended
+/// meanwhile goes no further). Answers what is left for after the lock.
+priv fn fragment.cell.fragment.FragmentCell.seed_locked(me: fragment.cell.fragment.FragmentCell, by: fragment.core.seed.Event, life: Option<i64>) -> Vec<fragment.core.seed.Effect> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // its alarm's with no step to take (the release runs it, waiting for
+    // its first writer) waits on no writer's seed for the lock: its
+    // notices, deliveries and runs go on meanwhile
+    if by == fragment.core.seed.Event.Alarm {
+        let .Some(at) = base.either(life, me.seed_rows()?.created_at) else { return [] }
+        let stage = me.stage_in(at)?
+        if !stage.waits_template() {
+            return []
+        }
+        let (_, first) = fragment.core.seed.step(stage, by) catch { e => fail refused(e) }
+        if first.is_empty() {
+            return []
+        }
+    }
+    let seeding = me.seeding.lock()
+    defer seeding.release()
+    me.seed_held(by, life)?
+}
+
+/// [`Self::seed_locked`]'s own steps, the lock held by it.
+priv fn fragment.cell.fragment.FragmentCell.seed_held(me: fragment.cell.fragment.FragmentCell, by: fragment.core.seed.Event, life: Option<i64>) -> Vec<fragment.core.seed.Effect> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(life) = base.either(life, me.seed_rows()?.created_at) else { return [] }
+    let stage = me.stage_in(life)?
+    if !stage.waits_template() {
+        return []
+    }
+    let (_, effects) = fragment.core.seed.step(stage, by) catch { e => fail refused(e) }
+    // no step to take (its alarm's, while the release runs it): it waits
+    // for its first writer
+    if effects.is_empty() {
+        return []
+    }
+    let (name, owner) = (me.name()?, me.must(fragment.cell.fragment.MetaKey.Owner)?)
+    let after = Vec<fragment.core.seed.Effect>.new()
+    let steps = 0u32
+    while !effects.is_empty() {
+        let effect = base.sure((try effects.remove(0)), "there is one")
+        if !effect.is_seed_step() {
+            after.push(effect)
+            continue
+        }
+        steps += 1
+        assert steps <= fragment.core.seed.SEED_STEPS_MAX // a seed takes each of its steps once
+        let events = me.seed_step(effect, life, name, owner)?
+        let want = stage.clone()
+        for event in events {
+            let (next, more) = fragment.core.seed.step(want, event) catch { e => fail refused(e) }
+            want = next
+            effects.append_cloned(more)
+        }
+        // the rows say where it is: its life may have ended under an
+        // await (its next life's pending template is that life's own
+        // seed's), and the machine's step must be theirs
+        let read = me.stage_in(life)?
+        if read == fragment.core.seed.Stage.Ended {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "$name ended during its template's ${effect.name()}")
+        }
+        // deployed is not installed: an install its deploy left to the
+        // poll keeps it pending, and the next seed's deploy, from the
+        // same commit, installs it (its agents' joins wait meanwhile)
+        if want is .Pending { step: .Deployed { live }, .. } {
+            fail fragment.cell.error.CellError.host("$name's template is deployed (live $live) but not installed yet")
+        }
+        if !read.same_step(want) {
+            fail fragment.cell.error.CellError.host("$name's template: after its ${effect.name()} its rows say ${read.name()}, not ${want.durable().name()}")
+        }
+        // the machine's own stage goes on (a deploy installed is a
+        // seed's own; its rows say committed)
+        stage = want
+    }
+    assert stage == fragment.core.seed.Stage.Landed // a seed whose every step passed lands its template
+    after
+}
+
+/// Carries out one seed step in `life` (`seed::Effect`): what happened.
+priv fn fragment.cell.fragment.FragmentCell.seed_step(me: fragment.cell.fragment.FragmentCell, effect: fragment.core.seed.Effect, life: i64, name: str, owner: str) -> Vec<fragment.core.seed.Event> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match effect {
+        // a blessed template's (`seed::Making::SeedsLater`), at its first
+        // writer, makes its repo here, once: a later try finds it by its name
+        .EnsureRepo => {
+            let life_key = me.must(fragment.cell.fragment.MetaKey.Npub)?
+            let repo = me.cs()?.ensure_repo(repo_name(me.cfg, name, life_key)?)?
+            // its life ended while code.storage made the repo, which its
+            // end did not record: the repo, that life's alone (named by
+            // its key), is recorded for the alarm to delete, and this
+            // life's seed goes no further
+            if (try me.same_life(life, "while its repo was made")) is .Err(ended) {
+                me.end_repo_of_no_life(life, name, repo)?
+                fail ended
+            }
+            me.set_meta(fragment.cell.fragment.MetaKey.Repo, repo)?
+            // for a rollback alone (`MetaKey::RepoOfLife`)
+            me.set_meta(fragment.cell.fragment.MetaKey.RepoOfLife, "1")?
+            me.event("template.repo", "$name's repo is made ($repo)", js.obj([("repo", shape.of(repo))]))
+            [fragment.core.seed.Event.RepoMade]
+        }
+        .Commit => {
+            let which = me.must(fragment.cell.fragment.MetaKey.TemplatePending)?
+            let title = me.meta(fragment.cell.fragment.MetaKey.TemplateTitle)?
+            let files: Vec<fragment.cell.files.FileWrite> = match (template(which), fragment.templates.blessed.template(which)) {
+                (.Some(t), _) => stamped(me.env, t, name, title)?,
+                // a blessed template is named, not copied: the release serves it
+                (.None, .Some(_)) => {
+                    let bytes = blessed_manifest_bytes(which)
+                    let write = fragment.cell.files.FileWrite { path: base.sure((try fragment.proto.RepoPath.parse("fragment.json")), "fragment.json is a repo path"), bytes: .Some(bytes) }
+                    [write].to_vec()
+                }
+                (.None, .None) => fail fragment.cell.error.CellError.host("no template $which"),
+            }
+            me.same_life(life, "while its template's files were read")?
+            let repo = me.must(fragment.cell.fragment.MetaKey.Repo)?
+            let key = "template:$life"
+            if me.commit_in(repo, key, files, sorted.Map.new<str, Option<str>>(), "start from the $which template", owner, .None, 0)? is .Conflict(why) {
+                fail fragment.cell.error.CellError.host("$why")
+            }
+            [fragment.core.seed.Event.Committed]
+        }
+        .Deploy => {
+            let repo = me.must(fragment.cell.fragment.MetaKey.Repo)?
+            let live = me.go_live_in(repo, owner, "deploy $name")?.tip
+            // what follows live installed from it with the deploy, or
+            // was left to the poll
+            let installed = me.meta(fragment.cell.fragment.MetaKey.LiveReadAt)? == Option<str>.Some(live.clone())
+            let events: Vec<fragment.core.seed.Event> = [fragment.core.seed.Event.Deployed { live: live.clone() }]
+            if installed {
+                events.push(fragment.core.seed.Event.Installed { live })
+            }
+            events
+        }
+        .Land => {
+            let which = me.must(fragment.cell.fragment.MetaKey.TemplatePending)?
+            me.event("template", "$name starts from the $which template", js.obj([("template", shape.of(which))]))
+            me.del_meta(fragment.cell.fragment.MetaKey.TemplateTitle)?
+            me.del_meta(fragment.cell.fragment.MetaKey.TemplatePending)?
+            [fragment.core.seed.Event.Landed]
+        }
+        .InstallFromRelease | .FlushIndex | .TellJoined | .Arm { .. } => base.broken<Vec<fragment.core.seed.Event>>("not a seed step"),
+    }
+}
+
+/// The life a seed began in, `life` (its `CreatedAt`), is still the
+/// fragment's, or the seed goes no further (404): a delete, and the
+/// name made again, between its awaits leaves the next life's pending
+/// template, title and repo to that life's own seed. Asked after an
+/// await and before what the step writes or commits next.
+pub fn fragment.cell.fragment.FragmentCell.same_life(me: fragment.cell.fragment.FragmentCell, life: i64, when: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.meta(fragment.cell.fragment.MetaKey.CreatedAt)?.and_then({ move at => nums.read_i64(at) }) == Option<i64>.Some(life) {
+        return
+    }
+    fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "${((try me.name()).ok() ?? "")} ended $when")
+}
+
+/// Moves `live` to `main`'s tip: the first deploy makes the branch,
+/// later ones fast-forward it (after a rollback, restore commits and a
+/// merge: `Cs::promote_live`), each guarded against a `live` that moved
+/// meanwhile. Answers the new tip, and whether live moved.
+pub fn fragment.cell.fragment.FragmentCell.go_live(me: fragment.cell.fragment.FragmentCell, principal: str, message: str) -> WentLive needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // a deploy before its template's first commit lands that first, and
+    // the seed's own deploy makes live (`repo_ready`): this call made it
+    let seeds = me.stage()?.waits_template()
+    let repo = me.repo_ready()?
+    let went = me.go_live_in(repo, principal, message)?
+    WentLive { tip: went.tip, moved: went.moved || seeds }
+}
+
+/// `live` moved onto main, by its two steps. The plane's lock is held
+/// across them: a refresh or a poll between them waits, then pins the
+/// second, so the files live holds between them are never served.
+priv fn fragment.cell.fragment.FragmentCell.promoted(me: fragment.cell.fragment.FragmentCell, cs: fragment.cell.cs.Cs, repo: str, message: str, author: (str, str)) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let held = me.plane.lock()
+    defer held.release()
+    cs.promote_live(repo, message, author)?
+}
+
+/// [`Self::go_live`] in `repo`, made: the template's seed's own.
+priv fn fragment.cell.fragment.FragmentCell.go_live_in(me: fragment.cell.fragment.FragmentCell, repo: str, principal: str, message: str) -> WentLive needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let repo = "$repo"
+    let cs = me.cs()?
+    let main = (cs.branch_head(repo, "main")? ?? fail fragment.cell.error.CellError.invalid("nothing to deploy: main has no commits"))
+    let (author, email) = fragment.cell.files.author(principal)
+    // live as this deploy found it, its first read: a tip that is
+    // still this, after it, moved nothing
+    let found = Option<Option<str>>.None
+    for _ in 0..DEPLOY_ATTEMPTS {
+        let head = cs.branch_head(repo, "live")?
+        if found.is_none() {
+            found = Option<Option<str>>.Some(head.clone())
+        }
+        let first = base.flat(found.clone())
+        let moved = match head {
+            .None => cs.create_branch(repo, main, "live")?,
+            .Some(tip) if tip == main => Option<str>.Some(tip),
+            .Some(_) => me.promoted(cs, repo, message, (author.clone(), email.clone()))?,
+        }
+        if moved is .Some(tip) {
+            // the pin follows now, reading live as it stands under the
+            // plane lock (another's rollback meanwhile included);
+            // failing that, the poll backstop
+            let stands = match (try me.interpret(["live"])) {
+                .Ok(read) => read.find({ pair => pair.0 == "live" }).and_then({ move pair => pair.1.to }),
+                .Err(e) => {
+                    me.event("deploy.refresh-failed", e.message(), js.obj([("live", shape.of(tip))]))
+                    me.may_lag()?
+                    Option<str>.None
+                }
+            }
+            // live not where this deploy found it, by its step or another's
+            let moved = first != Option<str>.Some(tip.clone()) || (stands is .Some(s) && first != Option<str>.Some(s.clone()))
+            return WentLive { moved, tip }
+        }
+    }
+    fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "live kept moving under $DEPLOY_ATTEMPTS deploys; try again")
+}
+
+/// `POST /api/files {files: [{path, text | base64 | delete: true}],
+/// message?, key?}`: one commit to `main`, for editors (at most 16
+/// files and 1 MiB). A `key` makes a retry commit nothing twice.
+pub fn fragment.cell.fragment.FragmentCell.write_files_api(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, move body: std.json.Value) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.require(caller, false, fragment.proto.Role.Editor)?
+    let life = me.life()?
+    me.writable()?
+    // let in to this life: one ended while its ledger was asked is not its
+    me.same_life(life, "while its ledger was asked")?
+    let who = "${me.caller_id(caller)?}"
+    let asker = caller.signed.clone().and_then({ move s => s.acting_for })
+    let files = (js.array(js.at(body, "files")).filter({ f => !f.is_empty() }) ?? fail fragment.cell.error.CellError.invalid("files: a list of {path, text | base64 | delete}"))
+    let writes = Vec<fragment.cell.files.FileWrite>.with_capacity(files.len())
+    for f in files {
+        let given = (js.at(f, "path").as_str() ?? fail fragment.cell.error.CellError.invalid("each file has a path"))
+        let path = fragment.proto.RepoPath.parse(given) catch { not => fail fragment.cell.error.CellError.invalid("$not") }
+        let bytes = match js.at(f, "delete").as_bool() {
+            .Some(true) => Option<Vec<u8>>.None,
+            _ => Option<Vec<u8>>.Some(fragment.cell.files.content_of(f) catch { e => fail fragment.cell.error.CellError.invalid("$path: $e") }),
+        }
+        writes.push(fragment.cell.files.FileWrite { path, bytes })
+    }
+    if writes.len() > fragment.proto.limits.FILE_WRITES_MAX {
+        fail fragment.cell.error.CellError.invalid("at most ${fragment.proto.limits.FILE_WRITES_MAX} files per write")
+    }
+    let total = 0u64
+    for w in writes {
+        if w.bytes is .Some(bytes) {
+            total += bytes.len()
+        }
+    }
+    if total > fragment.proto.limits.API_FILES_WRITE_MAX_BYTES {
+        fail fragment.cell.error.CellError.too_large("the files written", total, fragment.proto.limits.API_FILES_WRITE_MAX_BYTES)
+    }
+    // an agent's picture is refused here, before it is committed, as main's
+    // read of it would refuse it (docs/api.md, "An agent's name and picture")
+    if writes.find({ w => w.path.as_str() == fragment.core.face.AGENT_PICTURE }).and_then({ move w => w.bytes }) is .Some(bytes) {
+        if me.kind()? == fragment.proto.FragmentKind.Agent {
+            let _ = fragment.core.face.check_picture(bytes) catch { r => fail fragment.cell.picture_refused(r, fragment.core.face.AGENT_PICTURE) }
+        }
+    }
+    let message = (js.at(body, "message").as_str() ?? "write ${writes.len()} file(s)")
+    let given = (js.at(body, "key").as_str() ?? fragment.cell.js.random_hex(16))
+    let key = "api:$who:$given"
+    // an older CLI's rename (plane.rs `title_from_read`) is one at a time
+    // with the face route's, its commit and its face together
+    let manifest = writes.find({ w => w.path.as_str() == "fragment.json" }).and_then({ move w => w.bytes })
+    if manifest is .Some(_) {
+        let renaming = me.renaming.lock()
+        defer renaming.release()
+        return me.written(life, key, writes, manifest, message, who, asker)?
+    }
+    me.written(life, key, writes, manifest, message, who, asker)?
+}
+
+/// Commits what `write_files_api` let in, `manifest` the `fragment.json`
+/// among it (then under `renaming`).
+priv fn fragment.cell.fragment.FragmentCell.written(me: fragment.cell.fragment.FragmentCell, life: i64, key: str, writes: [fragment.cell.files.FileWrite], manifest: Option<Vec<u8>>, message: str, who: str, asker: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // one whose read was before a rename since is refused whole, its job
+    // and all, rather than half done
+    if manifest is .Some(m) && me.title_read_stale(m)? {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "it was renamed since its manifest was read: nothing was written; read it again")
+    }
+    match me.commit(key, writes, sorted.Map.new<str, Option<str>>(), message, who, asker, 0)? {
+        .Commit(sha) => {
+            // in the life it was let in to: one ended meanwhile renames no other
+            if manifest is .Some(written) && (try me.life()).ok() == Option<i64>.Some(life) {
+                if me.title_from_read(written, who)? {
+                    me.flush_index()
+                }
+            }
+            fragment.cell.json_response.json_response(js.obj([("commit", shape.of(sha))]))?
+        }
+        // nothing was expected, so nothing can conflict
+        .Conflict(why) => fail fragment.cell.error.CellError.host("$why"),
+    }
+}
+
+/// `POST /api/deploy {note?}`: `live` to `main`'s tip, for editors.
+/// `changed` says whether it moved live: false when main's files were
+/// live already, so a client can say nothing changed.
+pub fn fragment.cell.fragment.FragmentCell.deploy_api(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, move body: std.json.Value) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.require(caller, false, fragment.proto.Role.Editor)?
+    let life = me.life()?
+    me.writable()?
+    me.same_life(life, "while its ledger was asked")?
+
+    let who = "${me.caller_id(caller)?}"
+    let name = me.name()?
+    let message = "deploy $name${(if js.at(body, "note").as_str() is .Some(n) { ": $n" } else { "" })}"
+    let went = me.go_live(who, message)?
+    fragment.cell.json_response.json_response(js.obj([
+        ("live", shape.of(went.tip)),
+        ("changed", shape.of(went.moved)),
+        ("canonical", shape.of(me.cfg.canonical(caller.url, name))),
+    ]))?
+}
+
+/// Rows no making leaves: the fragment fails closed, writing nothing.
+priv fn contradiction(c: fragment.core.seed.Contradiction) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.host("its making's rows contradict each other: $c")
+}
+
+/// The machine refused a step the cell took: the cell's mistake.
+pub fn refused(r: fragment.core.seed.Refused) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.host("its making's machine refused a step: ${r.why()}")
+}

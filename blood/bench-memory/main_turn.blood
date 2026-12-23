@@ -1,0 +1,333 @@
+/// One case's turn: sent, waited for, scored.
+namespace fragment.bench_memory
+
+pub fn print_case_outcome(rec: fragment.bench_memory.report.CaseRunResult) needs { os.All } {
+    let took = (rec.turn_latency_ms ?? rec.wall_latency_ms).to_f64() / 1000.0
+    let note = if rec.status == "scored" && rec.grade.provisional { " [provisional]" } else { "" }
+    fragment.bench_memory.report.say("${outcome_word(rec)}$note (status=${rec.outcome}, steps=${rec.tool_steps}, ${base.decimals(took, 1)}s)")
+    if rec.status == "scored" && !rec.grade.passed && !rec.grade.reasons.is_empty() {
+        fragment.bench_memory.report.say("    reasons: ${std.text.join(rec.grade.reasons, "; ")}")
+    }
+    if rec.infra_error is .Some(err) {
+        fragment.bench_memory.report.say("    infra_error: $err")
+    }
+}
+
+pub fn stable_turn_msg_id(run_id: str, seed_id: str, case_id: str, trial: u64, attempt: u64) -> str {
+    let raw = "eval-$run_id-$seed_id-$case_id-t$trial-a$attempt"
+    let sanitized = ""
+    for c in raw.chars() {
+        let one = seq.text([c])
+        let kept = c < 0x80 && (std.text.is_ascii_alnum(c.to_u8()) || one == "." || one == "_" || one == ":" || one == "-")
+        sanitized.push(if kept { one } else { "-" })
+    }
+    if sanitized.len() <= 128 {
+        sanitized
+    } else {
+        let digest = sha256_hex(std.bytes.of_str("$run_id\0$seed_id\0$case_id\0$trial\0$attempt"))
+        "eval-${digest[..32]}-t$trial-a$attempt"
+    }
+}
+
+pub fn make_unknown_dispatch_result(case: fragment.bench_memory.fixture.EvalCase, trial: u64, move reason: str) -> fragment.bench_memory.report.CaseRunResult {
+    let rec = make_infra_error_result(case, trial, reason, false)
+    rec.outcome = "unknown_dispatch"
+    rec.dispatched = true
+    rec.terminal = true
+    rec
+}
+
+pub fn prepare_dispatch_intent(client: fragment.bench_memory.client.FragmentClient, owner_keys: fragment.nip98.Keys, seeded: fragment.bench_memory.client.SeedState, run_id: str, case: fragment.bench_memory.fixture.EvalCase, trial: u64, attempt: u64, pre_turn_pins: sorted.Map<str, str>, pre_turn_writes: sorted.Map<str, u64>, pre_turn_commit_pins: sorted.Map<str, str>, pre_pin_mismatch: bool, retried_after_later_mutation: bool) -> fragment.bench_memory.report.DispatchIntent needs { task.All } fails { base.Oops } {
+    let target_chat = if case.chat == "fresh" {
+        let c = client.create_chat(
+            owner_keys,
+            "eval-${case.id}-t$trial",
+            "Eval ${case.id} (t$trial)",
+        )?
+        client.add_own_agent(owner_keys, c, seeded.agent_identity, "editor")?
+        client.wait_chat_subscribed(owner_keys, c, seeded.agent_identity, os.secs(30))?
+        c
+    } else {
+        seeded.chats.get(case.chat) ?? fail base.oops("seeded state missing chat ${case.chat}")
+    }
+    let cursors = client.prepare_turn_cursors(owner_keys, target_chat, seeded.agent_fragment, case.trigger)?
+    let ledger_before = client.ledger_snapshot(owner_keys, seeded.agent_fragment)
+    let msg_id = stable_turn_msg_id(run_id, seeded.seed_id, case.id, trial, attempt)
+    fragment.bench_memory.report.DispatchIntent {
+        kind: "dispatch_intent",
+        id: case.id.clone(),
+        trial,
+        target_chat,
+        target_fragment: cursors.target_fragment,
+        target_channel: cursors.target_channel,
+        msg_id,
+        trigger: case.trigger.clone(),
+        dispatched_text: expected_dispatched_text(case),
+        target_cursor_start: cursors.target_cursor_start,
+        work_cursor_start: cursors.work_cursor_start,
+        chat_cursor_start: cursors.chat_cursor_start,
+        ledger_before,
+        pre_turn_pins: pre_turn_pins.clone(),
+        pre_turn_writes: pre_turn_writes.clone(),
+        pre_turn_commit_pins: pre_turn_commit_pins.clone(),
+        pre_pin_mismatch,
+        retried_after_later_mutation,
+    }
+}
+
+pub fn execute_dispatch_post_and_wait(client: fragment.bench_memory.client.FragmentClient, owner_keys: fragment.nip98.Keys, seeded: fragment.bench_memory.client.SeedState, fixture: fragment.bench_memory.fixture.Fixture, case: fragment.bench_memory.fixture.EvalCase, trial: u64, intent: fragment.bench_memory.report.DispatchIntent, timeout: u64, judge: Option<fragment.bench_memory.grade.JudgeConfig>) -> fragment.bench_memory.report.CaseRunResult needs { task.All } fails { base.Oops } {
+    let started = clock.now()
+    let posted = client.post_turn_record(
+        owner_keys,
+        owner_keys,
+        intent.target_chat,
+        seeded.agent_fragment,
+        intent.msg_id,
+        intent.trigger,
+        intent.dispatched_text,
+    )?
+    let record_seq = match posted {
+        .Accepted { seq: n } => n,
+        .AmbiguousFailure(err) => {
+            let turn = fragment.bench_memory.client.TurnOutcome {
+                answer: "",
+                visible_reply_count: 0,
+                tool_steps: 0,
+                tools: [],
+                tool_trace: [],
+                wall_latency_ms: (clock.now() - started) / 1_000_000,
+                turn_latency_ms: .None,
+                cost_micros: .None,
+                agent_cost_micros: .None,
+                outcome: "poll_error",
+                poll_error: .Some(err.clone()),
+            }
+            return score_turn_outcome(
+                client,
+                owner_keys,
+                seeded,
+                fixture,
+                case,
+                trial,
+                turn,
+                judge,
+                intent.pre_turn_pins,
+                intent.pre_turn_writes,
+            )?
+        }
+    }
+    let turn = client.wait_for_turn_outcome(
+        owner_keys,
+        owner_keys,
+        intent.target_chat,
+        seeded.agent_fragment,
+        seeded.agent_identity,
+        intent.target_fragment,
+        intent.target_channel,
+        record_seq,
+        intent.work_cursor_start,
+        intent.chat_cursor_start,
+        intent.ledger_before,
+        started,
+        timeout,
+    )
+    score_turn_outcome(
+        client,
+        owner_keys,
+        seeded,
+        fixture,
+        case,
+        trial,
+        turn,
+        judge,
+        intent.pre_turn_pins,
+        intent.pre_turn_writes,
+    )?
+}
+
+pub fn finalize_dispatched_case(client: fragment.bench_memory.client.FragmentClient, keys: fragment.nip98.Keys, seeded: fragment.bench_memory.client.SeedState, case: fragment.bench_memory.fixture.EvalCase, trial: u64, res: Result<fragment.bench_memory.report.CaseRunResult, base.Oops>, turn_pins_before: sorted.Map<str, str>, pre_pin_mismatch: bool, retried_after_later_mutation: bool, from_reconciled_accepted: bool, mut turn_pin_updates: sorted.Map<str, str>, mut expected_pins: sorted.Map<str, str>, mut drift_marker_written: bool, stream_path: str) -> fragment.bench_memory.report.CaseRunResult needs { task.All } fails { base.Oops } {
+    let turn_pins_after = read_accessible_pins(client, keys, seeded)
+    let allowed_set: sorted.Set<str> = sorted.Set.of(case.allowed_writes.clone())
+    // Detect an unresolved stateful dispatch, unknown resumed outcome, or hidden/lost-ACK agent write:
+    // 1) If an authorized Brain's HEAD moved while execution returned `Err`, `poll_error`, or
+    //    `unknown_dispatch`, mark the row dispatched, terminal, AND drifted.
+    // 2) If a mutating case (`allowed_writes` or `pre_turn_commits` non-empty) ends with
+    //    `poll_error`, `timeout`, or `unknown_dispatch`, persist `terminal = true` AND drift so
+    //    `--resume` NEVER re-dispatches and double-writes a stateful turn!
+    // 3) If a reconciled already-accepted turn ends with an unknown/incomplete non-scored outcome
+    //    (not `state_check_pending`), mark it `terminal = true` so `--resume` stops the case
+    //    rather than double-submitting.
+    let is_poll_err = res is .Ok(r) && r.status == "infra_error" && r.outcome == "poll_error"
+    let is_unknown_dispatch = res is .Ok(r) && r.status == "infra_error" && r.outcome == "unknown_dispatch"
+    let is_timeout = res is .Ok(r) && r.status == "timeout"
+    let is_err_or_poll_err = res.is_err() || is_poll_err || is_unknown_dispatch
+    let is_mutating_case = !case.allowed_writes.is_empty() || !case.pre_turn_commits.is_empty()
+    let unresolved_stateful_dispatch =
+        is_mutating_case && (is_poll_err || is_unknown_dispatch || is_timeout)
+    let allowed_moved_on_err = (is_err_or_poll_err || is_timeout)
+        && case.allowed_writes.any({ wb => differ(turn_pins_before, turn_pins_after, wb) })
+    let drifted_at_turn = retried_after_later_mutation
+        || pre_pin_mismatch
+        || allowed_moved_on_err
+        || unresolved_stateful_dispatch
+        || pins_drifted_excluding_allowed(expected_pins, turn_pins_after, allowed_set)
+    // Advance expected_pins ONLY when an authorized Brain's remote HEAD actually changed
+    // AND the turn did not fail with an unresolved/unknown dispatch error!
+    if !is_unknown_dispatch {
+        for wb in case.allowed_writes {
+            if turn_pins_after.get(wb) is .Some(new_sha) && expected_pins.get(wb) != .Some(new_sha.clone()) {
+                let _ = expected_pins.insert(wb.clone(), new_sha.clone())
+                let _ = turn_pin_updates.insert(wb.clone(), new_sha)
+            }
+        }
+    }
+    if drifted_at_turn && !drift_marker_written {
+        append_drift_marker(stream_path)?
+        drift_marker_written = true
+    }
+    let rec = match res {
+        .Ok(held) => {
+            let r = held.clone()
+            let reconciled_incomplete =
+                from_reconciled_accepted && r.status != "scored" && !r.state_check_pending
+            if allowed_moved_on_err
+                || unresolved_stateful_dispatch
+                || is_unknown_dispatch
+                || reconciled_incomplete
+            {
+                r.dispatched = true
+                r.terminal = true
+            }
+            r
+        }
+        .Err(e) => {
+            let err_rec = make_infra_error_result(case, trial, e.says.clone(), drifted_at_turn)
+            if allowed_moved_on_err {
+                err_rec.dispatched = true
+                err_rec.terminal = true
+            }
+            err_rec
+        }
+    }
+    rec.world_drifted_at_turn = drifted_at_turn
+    rec.post_turn_pins = turn_pin_updates.clone()
+    turn_pin_updates.clear()
+    if rec.state_check_pending {
+        rec.observed_post_turn_pins = turn_pins_after
+    }
+    rec
+}
+
+/// Not passed, for `reasons`.
+priv fn not_passed(move reasons: Vec<str>) -> fragment.bench_memory.grade.GradeResult {
+    fragment.bench_memory.grade.GradeResult {
+        passed: false,
+        deterministic_passed: false,
+        provisional: false,
+        reasons,
+        judge_passed: .None,
+        judge_reason: .None,
+        judge_error: .None,
+    }
+}
+
+pub fn score_turn_outcome(client: fragment.bench_memory.client.FragmentClient, owner_keys: fragment.nip98.Keys, seeded: fragment.bench_memory.client.SeedState, fixture: fragment.bench_memory.fixture.Fixture, case: fragment.bench_memory.fixture.EvalCase, trial: u64, turn: fragment.bench_memory.client.TurnOutcome, judge: Option<fragment.bench_memory.grade.JudgeConfig>, pins_before: sorted.Map<str, str>, writes_before: sorted.Map<str, u64>) -> fragment.bench_memory.report.CaseRunResult needs { task.All } fails { base.Oops } {
+    let text = expected_dispatched_text(case)
+
+    let (status, grade, state_checks, infra_error, pre_turn_pins, pre_turn_writes, state_check_pending): (str, fragment.bench_memory.grade.GradeResult, Vec<fragment.bench_memory.fixture.StateCheckOutcome>, Option<str>, sorted.Map<str, str>, sorted.Map<str, u64>, bool) =
+        match turn.outcome {
+            "timeout" => (
+                "timeout",
+                not_passed(["turn timed out"]),
+                [],
+                .None,
+                sorted.Map.new(),
+                sorted.Map.new(),
+                false,
+            ),
+            "poll_error" => (
+                "infra_error",
+                not_passed(["post-dispatch polling failed"]),
+                [],
+                .Some(turn.poll_error.clone() ?? "post-dispatch channel polling failed"),
+                sorted.Map.new(),
+                sorted.Map.new(),
+                false,
+            ),
+            "error" | "stopped" => (
+                "infra_error",
+                not_passed(["turn ended with outcome '${turn.outcome}'"]),
+                [],
+                .None,
+                sorted.Map.new(),
+                sorted.Map.new(),
+                false,
+            ),
+            _ => {
+                let g = fragment.bench_memory.grade.grade_case(case, turn.answer, turn.visible_reply_count, judge)?
+                let looked = try evaluate_state_checks(
+                    client,
+                    owner_keys,
+                    seeded,
+                    fixture,
+                    case,
+                    turn.answer,
+                    pins_before,
+                    writes_before,
+                )
+                match looked {
+                    .Ok(sc) => ("scored", g, sc.clone(), .None, sorted.Map.new(), sorted.Map.new(), false),
+                    .Err(e) => (
+                        "infra_error",
+                        not_passed([]),
+                        [],
+                        .Some("state_check observation failed: ${e.says}"),
+                        pins_before.clone(),
+                        writes_before.clone(),
+                        true,
+                    ),
+                }
+            }
+        }
+
+    // Any failed canonical remote-state assertion overrides prose-only pass!
+    let grade = grade.clone()
+    apply_state_checks_to_grade(mut grade, state_checks)
+
+    fragment.bench_memory.report.CaseRunResult {
+        id: case.id.clone(),
+        trial,
+        bucket: case.bucket.clone(),
+        tracks: case.tracks.clone(),
+        chat: case.chat.clone(),
+        trigger: case.trigger.clone(),
+        prompt: case.prompt.clone(),
+        answer: turn.answer.clone(),
+        visible_reply_count: turn.visible_reply_count,
+        status,
+        grade,
+        tool_steps: turn.tool_steps,
+        tools: turn.tools.clone(),
+        tool_trace: turn.tool_trace.clone(),
+        state_checks,
+        wall_latency_ms: turn.wall_latency_ms,
+        turn_latency_ms: turn.turn_latency_ms,
+        cost_micros: turn.cost_micros,
+        agent_cost_micros: turn.agent_cost_micros,
+        outcome: turn.outcome.clone(),
+        infra_error,
+        world_drifted_at_turn: false,
+        dispatched_text: .Some(text),
+        pre_turn_commits_hash: hash_pre_turn_commits(case.pre_turn_commits),
+        pre_turn_pins,
+        pre_turn_writes,
+        observed_post_turn_pins: sorted.Map.new(),
+        state_check_pending,
+        terminal: false,
+        pre_block_status: .None,
+        pre_block_reasons: .None,
+        is_regrade_update: false,
+        dispatched: true,
+        post_turn_pins: sorted.Map.new(),
+    }
+}

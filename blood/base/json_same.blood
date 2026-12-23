@@ -1,0 +1,46 @@
+namespace js
+
+/// `a == b` of two `serde_json::Value`s. `==` of two of std's compares a
+/// number's text, and an object's keys in the order they stand; here the
+/// keys may come in any order, a whole number is never a double's equal
+/// (`1` and `1.0`), and `0.0` is `-0.0`.
+pub fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Object { keys, values } => {
+            let (x, y) = (sorted.Map.of(js.members(a)), sorted.Map.of(js.members(b)))
+            let (x, y) = (x.entries_view(), y.entries_view())
+            if !b.is_object() || x.len() != y.len() {
+                return false
+            }
+            for i in 0..x.len() {
+                if x[i].0 != y[i].0 || !same(x[i].1, y[i].1) {
+                    return false
+                }
+            }
+            true
+        }
+        .List { items } => {
+            let ys = js.items(b)
+            if !b.is_array() || items.len() != ys.len() {
+                return false
+            }
+            for i in 0..items.len() {
+                if !same(items[i], ys[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        .Number { value } => {
+            let .Number { value: other } = b else { return false }
+            value.text == other.text || is_double(value) && is_double(other) && a.as_f64() == b.as_f64()
+        }
+        _ => a == b,
+    }
+}
+
+/// `Number::is_f64`: not a whole number within `u64` or `i64`. True of
+/// numbers `js.parse`, `js.of` or `Value.from_f64` made, whose text says it.
+pub fn is_double(n: std.json.Number) -> bool {
+    n.text.contains(".") || n.text.contains("e") || n.text.contains("E")
+}

@@ -1,0 +1,1003 @@
+namespace fragment.core.connection_signin
+
+/// `tokens_of`, read against what was asked alone: an answer that
+/// spells its scopes as its row does.
+priv fn tokens(answer: std.json.Value, requested: [str]) -> Tokens fails { Refused } {
+    tokens_of(answer, requested, requested)?
+}
+
+priv fn grant(scopes: [str]) -> fragment.core.catalog.Grant {
+    fragment.core.catalog.Grant { scopes: scopes.to_vec() }
+}
+
+/// A Registry's database as its migrations make it.
+priv fn registry() -> rusqlite.Connection needs { rusqlite.Raw } fails { rusqlite.Error } {
+    let db = rusqlite.Connection.open_in_memory()?
+    for step in fragment.core.migrate.REGISTRY.steps {
+        db.execute_batch(step.sql)?
+    }
+    db
+}
+
+/// An authorize URL's own pairs, or a form's, by their names.
+priv fn query(url: str) -> sorted.Map<str, str> {
+    sorted.Map.of(forms.of_url(base.must((try std.url.parse(url)).ok(), "a url")))
+}
+
+priv fn sent(form: str) -> sorted.Map<str, str> {
+    sorted.Map.of(forms.pairs(std.bytes.of_str(form)))
+}
+
+/// `$scope` of a Graph scope, as Microsoft names it whole.
+priv fn graph(scope: str) -> str {
+    "https://graph.microsoft.com/$scope"
+}
+
+priv fn config() -> fragment.core.catalog.ConnectionOAuth {
+    let access = fragment.core.catalog.Access { read: .Some(grant(["mail.read", "files.read"])), write: .Some(grant(["mail.read", "mail.send", "files.read"])) }
+    fragment.core.catalog.ConnectionOAuth { authorize: "https://accounts.example/authorize?access_type=offline&prompt=consent", exchange: "https://accounts.example/token", client_id: "client", access, revoke: .None, format: .None, install: .None }
+}
+
+priv fn b64(v: std.json.Value) -> str {
+    base64.encode_url(std.bytes.of_str(v.encode()))
+}
+
+priv fn id_token(move claims: std.json.Value) -> std.json.Value {
+    js.obj([("id_token", shape.of("${b64(js.obj([("alg", js.text("RS256"))]))}.${b64(claims)}.signature"))])
+}
+
+priv fn unlabeled(move claims: std.json.Value) -> bool {
+    account_label(id_token(claims), "client").is_none()
+}
+
+priv fn identified(move claims: std.json.Value) -> Option<str> {
+    account_identifier(id_token(claims), "client")
+}
+
+test "an account label is a verified email of an id token for this client" {
+    let good = js.obj([("aud", js.text("client")), ("email", js.text("me@example.com")), ("email_verified", js.yes(true))])
+    assert account_label(id_token(good.clone()), "client") == .Some("me@example.com")
+    assert account_label(id_token(js.obj([("aud", js.list([js.text("other"), js.text("client")])), ("email", js.text("me@example.com"))])), "client") == .Some("me@example.com") // an audience list naming this client
+    assert unlabeled(js.obj([("aud", js.text("another-client")), ("email", js.text("me@example.com"))])) // another client's token
+    assert unlabeled(js.obj([("email", js.text("me@example.com"))])) // no audience
+    assert unlabeled(js.obj([("aud", js.text("client")), ("email", js.text("me@example.com")), ("email_verified", js.yes(false))])) // an unverified email
+    assert unlabeled(js.obj([("aud", js.text("client")), ("email", js.text("me@example.com")), ("email_verified", js.text("false"))])) // an unverified email, as a string
+    assert unlabeled(js.obj([("aud", js.text("client")), ("email", js.text("moc.elpmaxe@\u{202e}me"))])) // a bidi override
+    assert unlabeled(js.obj([("aud", js.text("client")), ("email", js.text("me\u{2066}@example.com"))])) // a bidi isolate
+    assert unlabeled(js.obj([("aud", js.text("client")), ("email", js.text(""))])) // an empty email
+    assert unlabeled(js.obj([("aud", js.text("client")), ("email", js.text("me\n@example.com"))])) // a control character
+    assert unlabeled(js.obj([("aud", js.text("client")), ("email", shape.of("${std.text.repeat("x", ACCOUNT_LABEL_MAX_BYTES)}@example.com"))])) // too long
+    assert unlabeled(js.obj([("aud", js.text("client")), ("email", shape.of(7i64))])) // not a string
+    for answer in [js.obj([]), js.obj([("id_token", js.text("not-a-jwt"))]), js.obj([("id_token", js.text("a.!!!.c"))]), js.obj([("id_token", shape.of(1i64))]), js.obj([("id_token", shape.of("a.${std.text.repeat("x", TOKEN_MAX_BYTES)}.c"))])] {
+        assert account_label(answer, "client").is_none() // {answer}
+    }
+}
+
+test "an account identifier is the sub of an id token for this client" {
+    assert identified(js.obj([("aud", js.text("client")), ("sub", js.text("110248495921238986420")), ("email", js.text("me@example.com"))])) == .Some("110248495921238986420")
+    assert identified(js.obj([("aud", js.list([js.text("other"), js.text("client")])), ("sub", js.text("1102"))])) == .Some("1102") // an audience list naming this client
+    assert identified(js.obj([("aud", js.text("client")), ("sub", js.text("1102")), ("email_verified", js.yes(false))])) == .Some("1102") // an unverified email does not change whose account it is
+    assert identified(js.obj([("aud", js.text("another-client")), ("sub", js.text("1102"))])).is_none() // another client's token
+    assert identified(js.obj([("aud", js.text("client"))])).is_none() // no sub
+    for bad in [js.text(""), js.text("a b"), shape.of(7i64), shape.of(std.text.repeat("x", 256))] {
+        assert identified(js.obj([("aud", js.text("client")), ("sub", shape.of(bad))])).is_none() // {bad}
+    }
+    assert account_identifier(js.obj([]), "client").is_none() // no ID token
+}
+
+test "a revocation endpoint is checked as the others and absent from the config hash" {
+    let o = config()
+    let without = shape.text(o)
+    assert !without.contains("revoke") // a row without one hashes as it did before revocation was offered
+    o.revoke = .Some("https://accounts.example/revoke")
+    assert (try check(o)).is_ok()
+    for bad in ["http://attacker.example/revoke", "https://accounts.example/revoke?token=fixed", "not a url"] {
+        o.revoke = .Some(bad.clone())
+        assert (try check(o)).is_err() // {bad}
+    }
+    let form = sent(revoke_form("a+b/c="))
+    assert form == sorted.Map.of([("token", "a+b/c=")])
+}
+
+/// The names of a form's fields, in order.
+priv fn fields(form: str) -> Vec<str> {
+    sent(form).keys()
+}
+
+/// The `id:secret` of a Basic header.
+priv fn credentials(header: Option<str>) -> str {
+    let header = base.must(header.clone(), "a header")
+    let given = base.must((try header.strip_prefix("Basic ")).ok(), "a Basic one")
+    base.must((try std.text.from_utf8(base.must((try base64.decode(given)).ok(), "base64"))).ok(), "text")
+}
+
+/// Goal: a client that authenticates with HTTP Basic (its row's
+/// `client_auth`: RFC 6749 §2.3.1, as Zoom's, Airtable's, Xero's and
+/// Notion's token endpoints ask) sends its id and secret in the header
+/// alone, each form-encoded first; in the body, an exchange is the
+/// form it always was, with no header.
+test "a basic client authenticates in its header and never its body" {
+    let callback = "https://platform.example/api/connections/mail/callback"
+    let o = config()
+    let (header, form) = exchange(o, fragment.core.catalog.ClientAuth.Post, callback, "c+/=&", "verifier", "fake-secret")
+    assert (header, form.clone()) == (.None, exchange_form(o, callback, "c+/=&", "verifier", "fake-secret")) // in the body: no header, and the form as it was
+    assert fields(form) == ["client_id", "client_secret", "code", "code_verifier", "grant_type", "redirect_uri"]
+    assert client_authorization(fragment.core.catalog.ClientAuth.Post, "client", "fake-secret") == .None
+
+    let (header, form) = exchange(o, fragment.core.catalog.ClientAuth.Basic, callback, "c+/=&", "verifier", "fake-secret")
+    assert credentials(header) == "client:fake-secret"
+    assert fields(form) == ["code", "code_verifier", "grant_type", "redirect_uri"] // one authentication method a request: neither its id nor its secret is the body's
+    assert !form.contains("fake-secret")
+    let form = sent(form)
+    assert form.get("grant_type") == .Some("authorization_code") && form.get("redirect_uri") == .Some(callback.clone()) && form.get("code") == .Some("c+/=&") && form.get("code_verifier") == .Some("verifier")
+    // each half form-encoded before they are joined, so a colon in an
+    // id is never taken for the join
+    o.client_id = "cli:ent"
+    assert credentials(exchange(o, fragment.core.catalog.ClientAuth.Basic, callback, "code", "verifier", "s e/c+r=t").0) == "cli%3Aent:s+e%2Fc%2Br%3Dt"
+    assert credentials(client_authorization(fragment.core.catalog.ClientAuth.Basic, "cli:ent", "s e/c+r=t")) == "cli%3Aent:s+e%2Fc%2Br%3Dt"
+}
+
+/// Whether the attempt was there to take, once.
+priv fn take(db: rusqlite.Connection, state: str, session: str, provider: str, now: i64) -> bool needs { rusqlite.Raw } fails { rusqlite.Error } {
+    !db.query(TAKE_PENDING, sql.row([sql.of(state), sql.of(session), sql.of(provider), sql.of(now)]))?.is_empty()
+}
+
+test "the durable transaction is session provider bound and spent once" {
+    provide { rusqlite.Raw } {
+        let db = registry()?
+        for (state, session, provider, expiry) in [("a", "session-a", "mail", 100i64), ("b", "session-b", "drive", 100), ("old", "session-a", "mail", 50)] {
+            db.execute("INSERT INTO connection_signins (state, session, provider, issuer, subject, config, sealed, expires_at) VALUES (?, ?, ?, 'issuer', 'user', 'config', 'sealed', ?)", sql.row([sql.of(state), sql.of(session), sql.of(provider), sql.of(expiry)]))?
+        }
+        assert !take(db, "a", "session-b", "mail", 50)? // another user/session cannot take it
+        assert !take(db, "a", "another-session-a", "mail", 50)? // same identity in another session is insufficient
+        assert !take(db, "a", "session-a", "drive", 50)? // another provider cannot take it
+        assert !take(db, "old", "session-a", "mail", 50)? // expiry is exclusive
+        assert take(db, "a", "session-a", "mail", 50)? // the correct attempt survives mismatches
+        assert !take(db, "a", "session-a", "mail", 50)? // replay has no transaction
+        assert take(db, "b", "session-b", "drive", 50)? // another person's transaction was untouched
+    }
+}
+
+/// How many attempts a disconnect of `provider` ended.
+priv fn fence(db: rusqlite.Connection, issuer: str, subject: str, provider: str) -> u64 needs { rusqlite.Raw } fails { rusqlite.Error } {
+    db.execute(FENCE_PENDING, sql.row([sql.of(issuer), sql.of(subject), sql.of(provider)]))?
+}
+
+test "a disconnect ends every pending attempt at its account and no other" {
+    provide { rusqlite.Raw } {
+        let db = registry()?
+        for (state, session, issuer, subject, provider) in [
+            ("a1", "session-a", "issuer", "user-a", "mail"),
+            ("a2", "another-session-a", "issuer", "user-a", "mail"),
+            ("a-drive", "session-a", "issuer", "user-a", "drive"),
+            ("b", "session-b", "issuer", "user-b", "mail"),
+            ("a-elsewhere", "session-a", "another-issuer", "user-a", "mail"),
+        ] {
+            db.execute("INSERT INTO connection_signins (state, session, provider, issuer, subject, config, sealed, expires_at) VALUES (?, ?, ?, ?, ?, 'config', 'sealed', 100)", sql.row([sql.of(state), sql.of(session), sql.of(provider), sql.of(issuer), sql.of(subject)]))?
+        }
+        assert fence(db, "issuer", "user-a", "mail")? == 2 // each of the account's sessions' attempts
+        assert !take(db, "a1", "session-a", "mail", 50)? && !take(db, "a2", "another-session-a", "mail", 50)? // a callback after the disconnect has no transaction
+        assert fence(db, "issuer", "user-a", "mail")? == 0 // a second disconnect finds none
+        assert take(db, "a-drive", "session-a", "drive", 50)? // the person's attempt at another provider is untouched
+        assert take(db, "b", "session-b", "mail", 50)? // another person's attempt at the provider is untouched
+        assert take(db, "a-elsewhere", "session-a", "mail", 50)? // another issuer's user is another account
+    }
+}
+
+/// The providers a person's lasting fences stand at, sorted.
+priv fn fenced(db: rusqlite.Connection, issuer: str, subject: str) -> Vec<str> needs { rusqlite.Raw } fails { rusqlite.Error } {
+    let providers: Vec<str> = []
+    for r in db.query(FENCED, sql.row([sql.of(issuer), sql.of(subject)]))? {
+        providers.push(r.text(0))
+    }
+    providers.sort()
+    providers
+}
+
+test "a lasting fence stands until a known import and only for its account" {
+    provide { rusqlite.Raw } {
+        let db = registry()?
+        db.execute(FENCE, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("mail"), sql.of(10i64)]))?
+        db.execute(FENCE, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("mail"), sql.of(20i64)]))?
+        db.execute(FENCE, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("drive"), sql.of(30i64)]))?
+        assert fenced(db, "issuer", "user-a")? == ["drive", "mail"] // a second disconnect keeps one fence, at its later time
+        assert db.query_row("SELECT fenced_at FROM connection_fences WHERE provider = 'mail'", [])?.int(0) == 20
+        assert fenced(db, "issuer", "user-b")?.is_empty() && fenced(db, "another-issuer", "user-a")?.is_empty() // another person's account is not fenced
+        assert db.execute(UNFENCE, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("mail")]))? == 1 // a known import lifts its provider's fence
+        assert fenced(db, "issuer", "user-a")? == ["drive"] // and no other provider's
+        assert db.execute(UNFENCE, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("mail")]))? == 0
+    }
+}
+
+/// The accounts a person's fences stand at, by provider and
+/// identifier, sorted.
+priv fn fenced_accounts(db: rusqlite.Connection, subject: str) -> Vec<(str, str)> needs { rusqlite.Raw } fails { rusqlite.Error } {
+    let l: Vec<(str, str)> = []
+    for r in db.query(FENCED_ACCOUNTS, sql.row([sql.of("issuer"), sql.of(subject)]))? {
+        l.push((r.text(0), r.text(1)))
+    }
+    l.sort()
+    l
+}
+
+/// Whether a disconnect of this one account is recorded.
+priv fn disconnected(db: rusqlite.Connection, subject: str, provider: str, account: str) -> bool needs { rusqlite.Raw } fails { rusqlite.Error } {
+    db.query_row(DISCONNECTED, sql.row([sql.of("issuer"), sql.of(subject), sql.of(provider), sql.of(account)]))?.int(0) == 1
+}
+
+test "an accounts fence stands for its identifier alone until it imports" {
+    provide { rusqlite.Raw } {
+        let db = registry()?
+        db.execute(FENCE_ACCOUNT, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("mail"), sql.of("sub-1"), sql.of(10i64)]))?
+        db.execute(FENCE_ACCOUNT, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("mail"), sql.of("sub-1"), sql.of(20i64)]))?
+        db.execute(FENCE_ACCOUNT, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("mail"), sql.of("sub-2"), sql.of(30i64)]))?
+        db.execute(FENCE_ACCOUNT, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("drive"), sql.of("sub-1"), sql.of(40i64)]))?
+        assert fenced_accounts(db, "user-a")? == [("drive", "sub-1"), ("mail", "sub-1"), ("mail", "sub-2")] // one fence an identifier and provider
+        assert fenced_accounts(db, "user-b")?.is_empty() // another person's accounts are not fenced
+        assert db.execute(UNFENCE_ACCOUNT, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("mail"), sql.of("sub-1")]))? == 1 // a known import of that account lifts its fence
+        assert fenced_accounts(db, "user-a")? == [("drive", "sub-1"), ("mail", "sub-2")] // and no other's
+        for i in 0..ACCOUNT_FENCES_MAX + 3 {
+            db.execute(FENCE_ACCOUNT, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("mail"), sql.of("many-$i"), sql.of(100 + i.to_i64())]))?
+            db.execute(TRIM_ACCOUNT_FENCES, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("mail")]))?
+        }
+        let mail: Vec<str> = fenced_accounts(db, "user-a")?.filter({ pair => pair.0 == "mail" }).map({ pair => pair.1.clone() })
+        assert mail.len() == ACCOUNT_FENCES_MAX // the newest are kept
+        assert !mail.contains("many-0") && mail.contains("many-${ACCOUNT_FENCES_MAX + 2}")
+        assert fenced_accounts(db, "user-a")?.filter({ pair => pair.0 == "drive" }).len() == 1 // another provider's are not trimmed
+        assert TRIM_ACCOUNT_FENCES.ends_with("LIMIT $ACCOUNT_FENCES_MAX)") // the trim keeps ACCOUNT_FENCES_MAX
+        // every disconnect of one of several, by its id, its fence or none:
+        // the person's own, at that provider, the newest kept
+        db.execute(DISCONNECTING, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("mail"), sql.of("data_installation_1"), sql.of(10i64)]))?
+        db.execute(DISCONNECTING, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("mail"), sql.of("data_installation_1"), sql.of(20i64)]))?
+        assert disconnected(db, "user-a", "mail", "data_installation_1")? // asked twice, one record
+        assert !disconnected(db, "user-b", "mail", "data_installation_1")? && !disconnected(db, "user-a", "drive", "data_installation_1")? // never another person's, nor at another provider
+        for i in 0..DISCONNECTS_MAX + 2 {
+            db.execute(DISCONNECTING, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("mail"), sql.of("data_installation_d$i"), sql.of(100 + i.to_i64())]))?
+            db.execute(TRIM_DISCONNECTS, sql.row([sql.of("issuer"), sql.of("user-a"), sql.of("mail")]))?
+        }
+        let kept: i64 = db.query_row("SELECT COUNT(*) FROM connection_disconnects WHERE provider = 'mail'", [])?.int(0)
+        assert kept.to_u64() == DISCONNECTS_MAX // the newest are kept
+        assert !disconnected(db, "user-a", "mail", "data_installation_1")? && disconnected(db, "user-a", "mail", "data_installation_d${DISCONNECTS_MAX + 1}")?
+        assert TRIM_DISCONNECTS.ends_with("LIMIT $DISCONNECTS_MAX)") // the trim keeps DISCONNECTS_MAX
+        // a pending row from before several accounts is a connect
+        db.execute("INSERT INTO connection_signins (state, session, provider, issuer, subject, config, sealed, expires_at) VALUES ('s', 'session', 'mail', 'issuer', 'user-a', 'config', 'sealed', 100)", [])?
+        let taken = db.query_row(TAKE_PENDING, sql.row([sql.of("s"), sql.of("session"), sql.of("mail"), sql.of(50i64)]))?
+        assert taken.text(5) == "connect" && taken.text_or(6) == .None
+    }
+}
+
+priv fn account(subject: str, provider: str) -> Account {
+    Account { issuer: "issuer", subject: subject.clone(), provider: provider.clone() }
+}
+
+test "a fence cancels the accounts exchanging callbacks and waits for an importing one" {
+    let (a, b, a_drive) = (account("user-a", "mail"), account("user-b", "mail"), account("user-a", "drive"))
+    let f = Finishing.default()
+    let (a1, a2, b1, d1) = (f.begin(a.clone()), f.begin(a.clone()), f.begin(b.clone()), f.begin(a_drive.clone()))
+    assert f.fence(a)? == 2
+    assert !f.may_import(a1) && !f.may_import(a2) // a callback exchanging when its account was disconnected imports nothing
+    assert f.may_import(b1) && f.may_import(d1) // another person's, and another provider's, import
+    assert f.fence(a)? == 0 // a cancelled callback holds no fence back
+    for id in [a1, a2, b1, d1] {
+        f.end(id)
+    }
+    assert f.under_way.is_empty()
+
+    let newer = f.begin(a.clone())
+    assert f.may_import(newer) // a connect begun after the fence imports
+    let exchanging = f.begin(a.clone())
+    assert ((try f.fence(a)) is .Err(Importing {})) // an import under way refuses the disconnect
+    assert f.fence(b)? == 0 // and no other account's
+    assert f.may_import(exchanging) // a refused fence cancelled nothing
+    f.end(newer)
+    assert ((try f.fence(a)) is .Err(Importing {}))
+    f.end(exchanging)
+    assert f.fence(a)? == 0 // once the imports answered, the disconnect goes
+    assert f.under_way.is_empty()
+    let restarted = Finishing.default()
+    assert restarted.fence(a)? == 0 // a restarted Registry has none under way
+}
+
+/// Goal: a wipe never lists a person's accounts at Pipes while an
+/// import of theirs may land after (FIN-588): its fence of every
+/// connection of theirs is refused while one imports at any, and
+/// changes nothing then (no callback cancelled); once none does, each
+/// exchanging is cancelled and imports nothing, and another person's
+/// is untouched. Method: imports and exchanges at two providers.
+test "a wipes fence waits for every import and cancels every exchange" {
+    let (mail, drive, other) = (account("user-a", "mail"), account("user-a", "drive"), account("user-b", "mail"))
+    let theirs = [mail.clone(), drive.clone()]
+    let f = Finishing.default()
+    let (importing, exchanging, others) = (f.begin(drive.clone()), f.begin(mail.clone()), f.begin(other.clone()))
+    assert f.may_import(importing)
+    assert ((try f.fence_all(theirs, 0)) is .Err(Importing {})) // an import at drive refuses the wipe's fence
+    assert f.may_import(exchanging) // a refused fence cancelled nothing: mail's exchange still imports
+    assert ((try f.fence_all(theirs, 0)) is .Err(Importing {}))
+    f.end(importing)
+    f.end(exchanging)
+    let late = f.begin(mail.clone())
+    assert ((try f.fence_all(theirs, 1)) is .Err(Importing {})) // none under way, but an import of theirs held (its row) refuses it too, and cancels nothing
+    assert f.fence_all(theirs, 0)? == 1 // no import under way nor held: mail's exchange cancelled
+    assert !f.may_import(late) // it imports nothing after the wipe's fence
+    assert f.may_import(others) // another person's callback imports
+    assert f.fence_all([], 0)? == 0 // no connections: nothing fenced
+    let restarted = Finishing.default()
+    assert restarted.fence_all(theirs, 0)? == 0 // a restarted Registry has none under way
+}
+
+/// Sends an import at `now`, the past ones let go first; its row's id.
+priv fn import_sent(db: rusqlite.Connection, issuer: str, subject: str, now: i64) -> i64 needs { rusqlite.Raw } fails { rusqlite.Error } {
+    db.execute(IMPORTS_PAST, sql.row([sql.of(now)]))?
+    db.query_row(IMPORT_SENT, sql.row([sql.of(issuer), sql.of(subject), sql.of(now + IMPORT_HELD_MS)]))?.int(0)
+}
+
+/// How many of a person's imports may still land at `now`.
+priv fn imports_held(db: rusqlite.Connection, subject: str, now: i64) -> u64 needs { rusqlite.Raw } fails { rusqlite.Error } {
+    db.query_row(IMPORTS_HELD, sql.row([sql.of("issuer"), sql.of(subject), sql.of(now)]))?.int(0).to_u64()
+}
+
+/// The same, asked by the identity their account is linked to.
+priv fn identity_held(db: rusqlite.Connection, identity: str, now: i64) -> u64 needs { rusqlite.Raw } fails { rusqlite.Error } {
+    db.query_row(IDENTITY_IMPORTS_HELD, sql.row([sql.of(identity), sql.of(now)]))?.int(0).to_u64()
+}
+
+/// Goal: an import sent to Pipes may land there until Pipes answers it
+/// with a known outcome, or, unknown (a timeout or a fault after it was
+/// sent), until its hold runs out, a restart of the Registry between or
+/// not (FIN-588): a wipe neither fences, lists nor ends the person
+/// meanwhile, of one account or several; one Pipes answered holds
+/// nothing; another person's, or another issuer's, holds none of
+/// theirs; and past ones go. Method: the import rows on the migrated
+/// Registry schema, asked by a `Finishing` as a restarted Registry's
+/// (none under way), either side of each hold.
+test "a wipe waits out an import sent even across a restart" {
+    provide { rusqlite.Raw } {
+        let db = registry()?
+        for (identity, issuer, subject) in [("person-a", "issuer", "user-a"), ("person-b", "issuer", "user-b")] {
+            db.execute("INSERT INTO subjects (issuer, subject, identity, linked_at, email, signed_in_at) VALUES (?, ?, ?, 0, '', 0)", sql.row([sql.of(issuer), sql.of(subject), sql.of(identity)]))?
+        }
+        let theirs = [account("user-a", "mail"), account("user-a", "drive")]
+
+        // sent at 1_000; the Registry restarts before Pipes answers
+        import_sent(db, "issuer", "user-a", 1_000)?
+        let restarted = Finishing.default()
+        assert ((try restarted.fence_all(theirs, imports_held(db, "user-a", 2_000)?)) is .Err(Importing {})) // an import a restart cut off may still land: the wipe waits
+        assert identity_held(db, "person-a", 2_000)? == 1 // and its end waits too
+        assert ((try restarted.fence_all(theirs, imports_held(db, "user-a", 1_000 + IMPORT_HELD_MS - 1)?)) is .Err(Importing {})) // until it may no longer land
+        assert (imports_held(db, "user-b", 2_000)?, identity_held(db, "person-b", 2_000)?) == (0, 0) // another person's wipe does not wait for it
+        import_sent(db, "other-issuer", "user-b", 2_000)?
+        assert identity_held(db, "person-b", 2_000)? == 0 // nor for another issuer's user of the same id
+        assert restarted.fence_all(theirs, imports_held(db, "user-a", 1_000 + IMPORT_HELD_MS)?)? == 0 // its hold out: the wipe fences, then lists again
+        assert identity_held(db, "person-a", 1_000 + IMPORT_HELD_MS)? == 0
+
+        // one Pipes answered, either way, holds nothing once it did
+        let known = import_sent(db, "issuer", "user-a", 300_000)?
+        assert imports_held(db, "user-a", 300_000)? == 1 // an import under way is held
+        db.execute(IMPORT_KNOWN, sql.row([sql.of(known)]))?
+        assert (imports_held(db, "user-a", 300_000)?, identity_held(db, "person-a", 300_000)?) == (0, 0) // one Pipes answered holds nothing
+        assert db.query_row("SELECT COUNT(*) FROM connection_imports WHERE until <= 300000", [])?.int(0) == 0 // past ones went as it was sent
+
+        // one whose answer was unknown: held from its end, or its send's
+        // hold, the later
+        let early = import_sent(db, "issuer", "user-a", 400_000)?
+        db.execute(IMPORT_UNKNOWN, sql.row([sql.of(400_000 + 1_000 + fragment.core.connection_accounts.UNCERTAIN_HOLD_MS), sql.of(early)]))?
+        assert imports_held(db, "user-a", 400_000 + IMPORT_HELD_MS - 1)? == 1 // an early unknown end keeps its send's hold
+        assert imports_held(db, "user-a", 400_000 + IMPORT_HELD_MS)? == 0
+        let slow = import_sent(db, "issuer", "user-a", 500_000)?
+        let end = 500_000 + IMPORT_HELD_MS
+        db.execute(IMPORT_UNKNOWN, sql.row([sql.of(end + fragment.core.connection_accounts.UNCERTAIN_HOLD_MS), sql.of(slow)]))?
+        assert ((try restarted.fence_all(theirs, imports_held(db, "user-a", end + fragment.core.connection_accounts.UNCERTAIN_HOLD_MS - 1)?)) is .Err(Importing {})) // a slow unknown end is held from it
+        assert restarted.fence_all(theirs, imports_held(db, "user-a", end + fragment.core.connection_accounts.UNCERTAIN_HOLD_MS)?)? == 0
+    }
+}
+
+test "a callback imports once" {
+    provide { std.test.TrapChild } {
+        std.test.expect_trap({ =>
+            let f = Finishing.default()
+            let id = f.begin(account("user-a", "mail"))
+            assert f.may_import(id)
+            let _ = f.may_import(id)
+        })
+    }
+}
+
+test "a callback ends once" {
+    provide { std.test.TrapChild } {
+        std.test.expect_trap({ =>
+            let f = Finishing.default()
+            let id = f.begin(account("user-a", "mail"))
+            f.end(id)
+            f.end(id)
+        })
+    }
+}
+
+test "protocol parameters cannot be overridden by configuration" {
+    let o = config()
+    assert (try check(o)).is_ok()
+    for key in RESERVED {
+        let o = o.clone()
+        o.authorize.push("&$key=another")
+        assert (try check(o)).is_err() // {key}
+    }
+    let bad = o.clone()
+    bad.exchange.push("?code=wrong")
+    assert (try check(bad)).is_err()
+    for access in [fragment.proto.computer.ConnectionAccess.Read, fragment.proto.computer.ConnectionAccess.Write] {
+        let lists: Vec<Vec<str>> = [["scope with spaces"], seq.repeat("s", SCOPES_MAX + 1), [], ["a\"b"]]
+        for refused in lists {
+            bad = o.clone()
+            match access {
+                .Read => bad.access.read = .Some(grant(refused)),
+                .Write => bad.access.write = .Some(grant(refused)),
+            }
+            assert (try check(bad)).is_err() // {access:?}: {refused:?}
+        }
+    }
+    bad = o.clone()
+    bad.access.write = bad.access.read.clone()
+    assert (try check(bad)).is_err() // write asks for nothing read does not
+    base.edit(mut bad.access.write, { mut w => w.scopes.push("openid") })
+    assert (try check(bad)).is_err() // nor only a sign-in scope beside it
+    bad.access.read = .None
+    assert (try check(bad)).is_ok() // write alone, its provider having no read-only scope
+    bad.access.write = .None
+    assert (try check(bad)).is_err() // neither read nor write
+    bad = o.clone()
+    bad.access.write = .None
+    assert (try check(bad)).is_ok() // read alone, a connection that only reads
+    bad = o
+    bad.authorize = "http://attacker.example/authorize"
+    assert (try check(bad)).is_err()
+}
+
+/// A provider whose app an admin installs in their account before
+/// anyone there connects (monday.com's, for an app not in its
+/// marketplace): its install page, with the client's id, is a step of
+/// its own; the authorization is as any other's, its row's own query
+/// kept. A row names no client id there, and no install page is any
+/// other row's.
+test "an install page names the client and leaves the authorization as it was" {
+    let o = config()
+    assert install_url(o) == .None // a row with no install page offers none
+    o.authorize = "https://auth.monday.com/oauth2/authorize?force_install_if_needed=true"
+    o.install = .Some("https://auth.monday.com/oauth2/authorize?response_type=install")
+    assert (try check(o)).is_ok()
+    assert install_url(o) == .Some("https://auth.monday.com/oauth2/authorize?response_type=install&client_id=client")
+    let callback = "https://platform.example/api/connections/monday-com/callback"
+    let u = std.url.parse(authorize_url(o, base.must(o.access.write.clone(), "it is there"), callback, "challenge", "state"))?
+    let q: Vec<(str, str)> = forms.of_url(u)
+    assert q == [("force_install_if_needed", "true"), ("client_id", "client"), ("redirect_uri", callback), ("response_type", "code"), ("scope", "mail.read mail.send files.read"), ("state", "state"), ("code_challenge", "challenge"), ("code_challenge_method", "S256")]
+    for refused in ["https://auth.monday.com/oauth2/authorize?response_type=install&client_id=another", "http://auth.monday.com/install", "https://auth.monday.com/install#x", "not a url"] {
+        let bad = o.clone()
+        bad.install = .Some(refused.clone())
+        assert (try check(bad)).is_err() // {refused}
+    }
+}
+
+/// An attempt begun before a deploy that names, or changes, a row's
+/// install page finishes after it: the fingerprint it keeps is the
+/// row's authorization as it was before the field was, install page
+/// aside. One that changes what the authorization asks still finishes
+/// nothing.
+test "an install page leaves an attempt under way to finish" {
+    let o = config()
+    let before = shape.text(o)
+    assert !before.contains("install") // a row naming none serializes as before the field was: {before}
+    assert fingerprint(o) == before
+    let installs = o.clone()
+    installs.install = .Some("https://accounts.example/install")
+    assert fingerprint(installs) == before // named
+    installs.install = .Some("https://accounts.example/install?again=1")
+    assert fingerprint(installs) == before // changed
+    let asks = o.clone()
+    asks.authorize.push("&another=1")
+    assert fingerprint(asks) != before
+    asks = o.clone()
+    base.edit(mut asks.access.write, { mut w => w.scopes.push("mail.delete") })
+    assert fingerprint(asks) != before
+}
+
+test "a shared callback changes the attempt but not the code verifier" {
+    let o = config()
+    let host = "https://sc-012345abcdef.dev.example"
+    let direct = Callback.new(host, "mail", .None)
+    assert !direct.shared
+    assert direct.uri == "$host/api/connections/mail/callback"
+    assert direct.fingerprint(o) == fingerprint(o)
+    let uri = "https://shared.dev.example/api/connections/mail/callback"
+    let shared = Callback.new(host, "mail", .Some(uri.clone()))
+    assert shared.shared
+    assert shared.fingerprint(o) != direct.fingerprint(o)
+    assert shared.fingerprint(o) != Callback.new(host, "mail", .Some("https://elsewhere.example")).fingerprint(o)
+    let auth = authorize_url(o, base.must(o.access.read.clone(), "it is there"), shared.uri, "challenge", "ticket")
+    let asked = query(auth)
+    assert asked.get("state") == .Some("ticket")
+    assert asked.get("redirect_uri") == .Some(uri)
+    assert asked.get("code_challenge") == .Some("challenge")
+    let form = sent(exchange_form(o, shared.uri, "code", "verifier", "secret"))
+    assert form.get("redirect_uri") == asked.get("redirect_uri")
+    assert form.get("code_verifier") == .Some("verifier")
+    assert !form.contains("state")
+}
+
+test "authorize and exchange bind the same client callback and challenge" {
+    let o = config()
+    let callback = "https://platform.example/api/connections/mail/callback"
+    let q = query(authorize_url(o, base.must(o.access.of(fragment.proto.computer.ConnectionAccess.Read), "it is there"), callback, "challenge", "state"))
+    let wrote = std.url.parse(authorize_url(o, base.must(o.access.write.clone(), "it is there"), callback, "challenge", "state"))?
+    assert forms.of_url(wrote).find({ pair => pair.0 == "scope" }).map({ move pair => pair.1 }) == .Some("mail.read mail.send files.read") // read and write asks for its own scopes
+    assert q.get("state") == .Some("state")
+    assert q.get("code_challenge_method") == .Some("S256")
+    assert q.get("code_challenge") == .Some("challenge")
+    assert q.get("redirect_uri") == .Some(callback.clone())
+    assert q.get("client_id") == .Some("client")
+    assert q.get("scope") == .Some("mail.read files.read")
+    assert q.get("access_type") == .Some("offline")
+    let form = sent(exchange_form(o, callback, "c+/=&", "verifier", "fake-secret"))
+    assert form.get("code") == .Some("c+/=&")
+    assert form.get("code_verifier") == .Some("verifier")
+    assert form.get("redirect_uri") == .Some(callback)
+    assert form.get("client_id") == .Some("client")
+    assert form.get("grant_type") == .Some("authorization_code")
+}
+
+priv const EMAIL: str = "https://www.googleapis.com/auth/userinfo.email"
+
+priv fn requested() -> Vec<str> {
+    ["mail.read", "files.read", "openid", EMAIL]
+}
+
+priv fn granting(scope: str) -> std.json.Value {
+    js.obj([
+        ("access_token", js.text("mock-access")),
+        ("refresh_token", js.text("mock-refresh")),
+        ("expires_in", shape.of(3600i64)),
+        ("token_type", js.text("Bearer")),
+        ("scope", shape.of(scope)),
+    ])
+}
+
+/// The scopes Pipes would hold of a grant answered with `scope`.
+priv fn imported(scope: str) -> std.json.Value fails { Refused } {
+    js.at(tokens(granting(scope), requested())?.import_body("2026-10-20T20:00:00Z", .None), "scopes")
+}
+
+test "bounded grants are imported with exactly the scopes granted" {
+    let requested = requested()
+    let good = granting(std.text.join(requested, " "))
+    let got = tokens(good, requested)?
+    let body = got.import_body("2026-10-20T20:00:00Z", .None)
+    assert js.at(body, "state") == shape.of("connected")
+    assert js.at(body, "scopes") == shape.of(requested)
+    assert (try body.get("account_display_name")).ok() == .Some(.Null) // an update clears an earlier account's label
+    assert js.at(got.import_body("2026-10-20T20:00:00Z", .Some("me@example.com")), "account_display_name") == shape.of("me@example.com")
+    assert imported("openid mail.read")? == js.list([js.text("openid"), js.text("mail.read")]) // a partial grant, recorded as the provider answered it
+    assert imported("files.read")? == js.list([js.text("files.read")]) // with no sign-in scope at all
+    for field in ["access_token", "refresh_token", "token_type"] {
+        let bad = good.clone()
+        js.drop(mut bad, field)
+        assert (try tokens(bad, requested)).err() == .Some(Refused.Invalid) // missing {field}
+    }
+    let too_long = "mail.read ${std.text.repeat("s", SCOPE_MAX_BYTES + 1)}"
+    let too_many = std.text.join(seq.repeat("mail.read", SCOPES_MAX + 1), " ")
+    for (field, value) in [("scope", std.json.Value.Null), ("scope", js.text("")), ("scope", js.text("mail.read  files.read")), ("scope", shape.of(too_long)), ("scope", shape.of(too_many)), ("expires_in", shape.of(0i64)), ("expires_in", shape.of(86401i64)), ("expires_in", .Null), ("expires_in", js.text("3600")), ("expires_in", std.json.Value.from_f64(3600.5)), ("access_token", shape.of(std.text.repeat("x", TOKEN_MAX_BYTES + 1))), ("token_type", js.text("MAC"))] {
+        let bad = good.clone()
+        js.put(mut bad, field, value.clone())
+        assert (try tokens(bad, requested)).err() == .Some(Refused.Invalid) // invalid {field}
+    }
+    let omitted = good
+    js.drop(mut omitted, "scope")
+    assert js.at(tokens(omitted, requested)?.import_body("2026-10-20T20:00:00Z", .None), "scopes") == shape.of(requested) // RFC 6749: an omitted scope is the one requested
+}
+
+/// A connection's account host: the field of the grant's answer its
+/// row names (Salesforce's `instance_url`) is what Pipes keeps, when it
+/// names a host under the suffix; anything else of the answer, and a
+/// field naming another host, is never sent. Tokens carry it unchanged.
+test "what pipes keeps of a grant is its account host alone" {
+    let a = fragment.core.catalog.AccountHost { metadata: "instance_url", under: "my.salesforce.com" }
+    let answer = granting("api refresh_token")
+    js.put(mut answer, "instance_url", js.text("https://acme.my.salesforce.com"))
+    js.put(mut answer, "id", js.text("https://login.salesforce.com/id/00D000000000001/005000000000001"))
+    js.put(mut answer, "signature", js.text("c2lnbmF0dXJl"))
+    assert import_metadata(answer, a) == .Some(js.obj([("instance_url", js.text("https://acme.my.salesforce.com"))]))
+    for elsewhere in [js.text("https://evil.test"), js.text("http://acme.my.salesforce.com"), shape.of(7i64)] {
+        js.put(mut answer, "instance_url", elsewhere.clone())
+        assert import_metadata(answer, a) == .None // {elsewhere}
+    }
+    js.drop(mut answer, "instance_url")
+    assert import_metadata(answer, a) == .None // none named
+    let requested = ["api", "refresh_token"]
+    let kept = tokens(granting("api refresh_token"), requested)?.keeping(.Some(js.obj([("instance_url", js.text("https://acme.my.salesforce.com"))])))
+    assert kept.metadata() == .Some(js.obj([("instance_url", js.text("https://acme.my.salesforce.com"))]))
+    assert kept.import_body("2026-11-10T00:00:00Z", .None).get_view("metadata").is_none() // the body an update sends too names none
+    assert tokens(granting("api"), requested)?.metadata() == .None
+}
+
+/// A token endpoint that names no `expires_in` (RFC 6749 §5.1 only
+/// recommends it; Salesforce's never does) leaves the grant's lifetime
+/// unknown: it is imported as expired already, so Pipes refreshes it
+/// before its first use, on a first connect (WorkOS: an access token, a
+/// refresh token and `expires_at`) and a reconnect alike (an update
+/// replaces both, the earlier grant's included). A grant that names
+/// one keeps it, as before.
+test "a grant of unknown lifetime is imported expired" {
+    let requested = requested()
+    let named = granting(std.text.join(requested, " "))
+    let unnamed = named.clone()
+    js.drop(mut unnamed, "expires_in")
+    let now = 1_793_000_000_000
+    let unknown = tokens(unnamed, requested)?
+    assert unknown.expires_in == .None
+    assert unknown.expires_at(now) == fragment.core.export.rfc3339(now) // expired as it lands
+    let body = unknown.import_body(unknown.expires_at(now), .None)
+    assert js.at(body, "access_token") == shape.of("mock-access") && js.at(body, "refresh_token") == shape.of("mock-refresh") && js.at(body, "state") == shape.of("connected")
+    let known = tokens(named, requested)?
+    assert known.expires_in == .Some(3600)
+    assert known.expires_at(now) == fragment.core.export.rfc3339(now + 3_600_000)
+}
+
+/// A Salesforce-shaped row, built here, and its token endpoint's
+/// answer as Salesforce documents it (help.salesforce.com,
+/// remoteaccess_oauth_web_server_flow, read 2026-11-10): no
+/// `expires_in`, the scopes granted space-separated, its org's
+/// `instance_url`, and an ID token for this client. It connects: Pipes
+/// gets it expired (to refresh first) and keeps its org's host, its
+/// label the ID token's verified email, and nothing it asked for missing.
+test "salesforces answer connects expired keeping its orgs host" {
+    let requested: Vec<str> = ["api", "refresh_token", "openid", "email"]
+    let a = fragment.core.catalog.AccountHost { metadata: "instance_url", under: "my.salesforce.com" }
+    let answer = id_token(js.obj([
+        ("aud", js.text("client")),
+        ("sub", js.text("https://login.salesforce.com/id/00D000000000001EAA/005000000000001AAA")),
+        ("email", js.text("ada@acme.com")),
+        ("email_verified", js.yes(true)),
+    ]))
+    for (k, v) in [("access_token", js.text("00D000000000001!AQ0AQ")), ("refresh_token", js.text("5Aep861.refresh")), ("signature", js.text("c2lnbmF0dXJl")), ("scope", js.text("refresh_token openid api email")),
+                   ("instance_url", js.text("https://acme.my.salesforce.com")), ("id", js.text("https://login.salesforce.com/id/00D000000000001EAA/005000000000001AAA")), ("token_type", js.text("Bearer")), ("issued_at", js.text("1793000000000"))] {
+        js.put(mut answer, k, v.clone())
+    }
+    let granted = tokens(answer, requested)?
+    assert granted.expires_in == .None
+    assert granted.expires_at(1_793_000_000_000) == fragment.core.export.rfc3339(1_793_000_000_000) // expired as it lands
+    let held = pipes_scopes(js.obj([("scopes", js.at(granted.import_body("x", .None), "scopes"))]))
+    let held = base.must(held, "scopes")
+    assert missing(requested, held).is_empty()
+    assert import_metadata(answer, a) == .Some(js.obj([("instance_url", js.text("https://acme.my.salesforce.com"))]))
+    assert account_label(answer, "client") == .Some("ada@acme.com")
+    // no read-only scope: read and write alone, and no access to tell
+    let access = fragment.core.catalog.Access { read: .None, write: .Some(fragment.core.catalog.Grant { scopes: requested.clone() }) }
+    let o = fragment.core.catalog.ConnectionOAuth { authorize: "https://login.salesforce.com/services/oauth2/authorize?prompt=login%20consent", exchange: "https://login.salesforce.com/services/oauth2/token", client_id: "client", access, revoke: .None, format: .None, install: .None }
+    assert (try check(o)).is_ok()
+    assert (o.access.offered(), access_of(o, granted.scopes)) == ([fragment.proto.computer.ConnectionAccess.Write], .None)
+}
+
+test "a grant of signing in alone is refused as no scopes" {
+    let requested = requested()
+    for scope in ["openid", "openid https://www.googleapis.com/auth/userinfo.email", "openid email profile https://www.googleapis.com/auth/userinfo.profile", "calendar openid"] {
+        assert (try tokens(granting(scope), requested)).err() == .Some(Refused.NoScopes) // {scope}
+    }
+    let signing_in: Vec<str> = ["openid", "email"]
+    assert (try tokens(granting("openid"), signing_in)).is_ok() // a row that asks for signing in alone takes any grant of it
+    assert (try tokens(granting("openid  email"), signing_in)).err() == .Some(Refused.Invalid) // and still only a bounded one
+}
+
+test "what a grant lacks is what its row asks for beyond signing in" {
+    let requested = requested()
+    assert missing(requested, ["openid", "mail.read"]) == ["files.read"]
+    assert missing(requested, ["mail.read", "files.read"]) == [] // sign-in's scopes are never missing
+    assert missing(requested, ["openid"]) == ["mail.read", "files.read"] // in the row's order
+    assert missing(requested, ["calendar", "files.read", "mail.read", EMAIL, "openid"]) == []
+    // what Pipes holds of a connected account, read back as a grant is
+    assert pipes_scopes(js.obj([("scopes", js.list([js.text("openid"), js.text("mail.read")]))])) == .Some(["openid", "mail.read"])
+    let too_many = seq.repeat("mail.read", SCOPES_MAX + 1)
+    for account in [js.obj([]), js.obj([("scopes", js.list([]))]), js.obj([("scopes", .Null)]), js.obj([("scopes", js.text("mail.read"))]), js.obj([("scopes", js.list([js.text("mail.read"), shape.of(7i64)]))]), js.obj([("scopes", js.list([js.text("mail read")]))]), js.obj([("scopes", js.list([js.text("")]))]), js.obj([("scopes", js.list([shape.of(std.text.repeat("s", SCOPE_MAX_BYTES + 1))]))]), js.obj([("scopes", shape.of(too_many))])] {
+        assert pipes_scopes(account) == .None // {account}
+    }
+}
+
+/// A grant is read and write while it holds a scope only read and
+/// write asks for, whatever was picked: one of read only, or of read
+/// and write with every such scope unticked, is read only; a read-only
+/// reconnect that kept an earlier grant's write scope is read and write.
+test "a grant is read and write while it holds a scope read only does not ask for" {
+    let o = config()
+    assert access_of(o, ["mail.read", "files.read", "openid"]) == .Some(fragment.proto.computer.ConnectionAccess.Read)
+    assert access_of(o, ["mail.read", "mail.send", "files.read"]) == .Some(fragment.proto.computer.ConnectionAccess.Write)
+    assert access_of(o, ["mail.send"]) == .Some(fragment.proto.computer.ConnectionAccess.Write) // a partial grant of read and write
+    assert access_of(o, ["openid", "mail.read"]) == .Some(fragment.proto.computer.ConnectionAccess.Read) // read and write with its write scope unticked
+    assert access_of(o, []) == .Some(fragment.proto.computer.ConnectionAccess.Read)
+    // a scope read only does not ask for is never taken for reading:
+    // one its row no longer names, or one the provider added
+    assert access_of(o, ["mail.read", "mail.modify"]) == .Some(fragment.proto.computer.ConnectionAccess.Write) // a write scope the row dropped since
+    assert access_of(o, ["mail.read", "admin"]) == .Some(fragment.proto.computer.ConnectionAccess.Write) // a scope the provider granted beside
+    // a sign-in scope only read and write names tells nothing
+    let signs_in = config()
+    base.edit(mut signs_in.access.write, { mut w => w.scopes.push("openid") })
+    assert access_of(signs_in, ["openid", "mail.read"]) == .Some(fragment.proto.computer.ConnectionAccess.Read)
+    // write alone (no read-only scope at its provider): nothing to tell
+    let one = config()
+    one.access.read = .None
+    assert access_of(one, ["mail.read"]) == .None
+    // read alone (the connection only reads): read only while every non-identity scope is read's
+    let read_only = config()
+    read_only.access.write = .None
+    assert access_of(read_only, ["openid", "mail.read"]) == .Some(fragment.proto.computer.ConnectionAccess.Read)
+    assert access_of(read_only, ["mail.read", "mail.send"]) == .Some(fragment.proto.computer.ConnectionAccess.Write)
+}
+
+/// Microsoft's row asks for these beside signing in.
+priv fn graphs(scopes: [str]) -> fragment.core.catalog.Grant {
+    grant(seq.joined(["openid", "email", "profile", "offline_access"], seq.map(scopes, { s => graph(s) })))
+}
+
+/// Microsoft's documented answer to `scopes`.
+priv fn microsofts(scopes: [str]) -> std.json.Value {
+    let a = id_token(js.obj([
+        ("aud", js.text("client")),
+        ("sub", js.text("AAAAAAAAAAAAAAAAAAAAAIkzqFVrSaSaFHy782bbtaQ")),
+        ("email", js.text("ada@contoso.com")),
+        ("preferred_username", js.text("ada@contoso.com")),
+        ("name", js.text("Ada")),
+    ]))
+    let scope = std.text.join(seq.joined(["openid", "profile", "email"], seq.map(scopes, { s => graph(s) })), " ")
+    for (k, v) in [("token_type", js.text("Bearer")), ("scope", shape.of(scope)), ("expires_in", shape.of(3599i64)), ("ext_expires_in", shape.of(3599i64)), ("access_token", js.text("eyJ0eXAiOiJKV1Qi.access")), ("refresh_token", js.text("M.C5.refresh"))] {
+        js.put(mut a, k, v.clone())
+    }
+    a
+}
+
+/// The access a grant answered with `scope` is, read against every
+/// scope its row names.
+priv fn access_answered(o: fragment.core.catalog.ConnectionOAuth, answer: std.json.Value, scope: str) -> Option<fragment.proto.computer.ConnectionAccess> {
+    let answer = answer.clone()
+    js.put(mut answer, "scope", shape.of(scope))
+    let granted = (try tokens_of(answer, base.must(o.access.write.clone(), "it is there").scopes, scopes_named(o))).ok()
+    let .Some(granted) = granted else { return .None }
+    access_of(o, granted.scopes)
+}
+
+/// Microsoft's documented answer (Microsoft identity platform, the
+/// authorization code flow): its Graph scopes by their full names, no
+/// `offline_access` in its `scope` beside the refresh token, and an ID
+/// token whose `email` has no `email_verified`. It connects with nothing
+/// missing, read only or read and write as its grant holds, labeled by
+/// that email.
+test "microsofts answer connects with its graph scopes and its email" {
+    let reads: Vec<str> = ["User.Read", "Mail.Read", "Calendars.Read", "Files.Read", "Contacts.Read"]
+    let writes: Vec<str> = ["User.Read", "Mail.ReadWrite", "Mail.Send", "Calendars.ReadWrite", "Files.ReadWrite", "Contacts.ReadWrite"]
+    let access = fragment.core.catalog.Access { read: .Some(graphs(reads)), write: .Some(graphs(writes)) }
+    let o = fragment.core.catalog.ConnectionOAuth { authorize: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?prompt=select_account", exchange: "https://login.microsoftonline.com/common/oauth2/v2.0/token", client_id: "client", access, revoke: .None, format: .None, install: .None }
+    assert (try check(o)).is_ok()
+    for (access, scopes) in [(fragment.proto.computer.ConnectionAccess.Read, reads), (fragment.proto.computer.ConnectionAccess.Write, writes)] {
+        let requested = base.must(o.access.of(access), "it is there").scopes.clone()
+        let a = microsofts(scopes)
+        let granted = tokens(a, requested)?
+        assert access_of(o, granted.scopes) == .Some(access) // {access:?}
+        assert missing(requested, granted.scopes) == [] // {access:?}: offline_access, answered or not, is never missing
+        assert account_label(a, "client") == .Some("ada@contoso.com")
+    }
+    // offline_access with signing in alone is no grant of anything
+    let write_scopes = base.must(o.access.write.clone(), "it is there").scopes.clone()
+    assert (try tokens(granting("openid offline_access"), write_scopes)).err() == .Some(Refused.NoScopes)
+    // Microsoft may answer its Graph scopes by their short names, or in
+    // another case: read in the row's spelling, they connect the same
+    let read = base.must(o.access.read.clone(), "it is there").scopes.clone()
+    let short = microsofts([])
+    for scope in ["openid profile email User.Read Mail.Read Calendars.Read Files.Read Contacts.Read", "openid profile email https://graph.microsoft.com/user.read https://graph.microsoft.com/mail.read https://graph.microsoft.com/calendars.read https://graph.microsoft.com/files.read https://graph.microsoft.com/contacts.read", "openid profile email User.Read https://graph.microsoft.com/Mail.Read mail.read Calendars.Read Files.Read Contacts.Read"] {
+        let a = short.clone()
+        js.put(mut a, "scope", shape.of(scope))
+        let granted = tokens(a, read)?
+        assert access_of(o, granted.scopes) == .Some(fragment.proto.computer.ConnectionAccess.Read) && missing(read, granted.scopes) == [] // {scope}
+        assert granted.scopes.all({ s => seq.has(["openid", "profile", "email"], s) || read.contains(s) }) // {scope}: {:?}
+    }
+    assert access_answered(o, short, "openid Mail.Read mail.send") == .Some(fragment.proto.computer.ConnectionAccess.Write) // a write scope by its short name is read and write
+    // read against the row's every scope, whichever access was asked: a
+    // read and write connect answered with read only's short names is
+    // read only, as their full names are
+    let full = access_answered(o, short, "openid ${graph("User.Read")} ${graph("Mail.Read")}")
+    assert (access_answered(o, short, "openid User.Read Mail.Read"), full) == (.Some(fragment.proto.computer.ConnectionAccess.Read), .Some(fragment.proto.computer.ConnectionAccess.Read))
+}
+
+priv fn spell(granted: [str], row: [str]) -> Vec<str> {
+    spelled_as_asked(granted.to_vec(), row)
+}
+
+/// A provider's answer spelled another way is read as the row names its
+/// scopes, never guessed: an exact name first; a short or other-case name
+/// only where it is one scope's; two such, and it stays as answered.
+test "an answer spelled another way is read as its row names it never guessed" {
+    assert spell(["read"], ["https://a.example/read", "https://b.example/read"]) == ["read"] // two URL scopes end in it: not guessed
+    assert spell(["read"], ["https://a.example/read", "read"]) == ["read"] // an exact name over an alias
+    assert spell(["READ"], ["https://a.example/read", "read"]) == ["read"] // one named so without regard to case
+    assert spell(["Read"], ["https://a.example/read", "https://a.example/READ"]) == ["Read"] // two of other case: not guessed
+    assert spell(["Read"], ["read", "READ", "https://a.example/read"]) == ["Read"] // a tie of case is kept as answered, never taken on to a URL's last segment
+    assert spell(["mail.read", "Mail.Read"], ["https://graph.microsoft.com/Mail.Read"]) == ["https://graph.microsoft.com/Mail.Read"] // one scope, kept once
+    assert spell(["email"], ["https://www.googleapis.com/auth/userinfo.email"]) == ["email"] // Google's sign-in names are no aliases of each other
+    assert spell(["api", "refresh_token"], ["api", "refresh_token", "openid"]) == ["api", "refresh_token"] // as named, unchanged
+}
+
+/// Google's row asks it to show its account chooser, then its consent,
+/// and to keep what the person granted before, so a reconnect asks only
+/// for the rest (docs/pipes-browser-binding.md): the authorize URL's own
+/// query goes to Google as written, its space still one `prompt` of two
+/// values.
+test "a fixed prompt of two values reaches the provider whole" {
+    let o = config()
+    o.authorize = "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&include_granted_scopes=true&prompt=select_account%20consent"
+    assert (try check(o)).is_ok()
+    let u = std.url.parse(authorize_url(o, base.must(o.access.write.clone(), "it is there"), "https://platform.example/api/connections/google/callback", "challenge", "state"))?
+    let prompts: Vec<str> = forms.of_url(u).filter({ pair => pair.0 == "prompt" }).map({ pair => pair.1.clone() })
+    assert prompts == ["select_account consent"]
+    assert forms.of_url(u).filter({ pair => pair.0 == "include_granted_scopes" && pair.1 == "true" }).len() == 1
+}
+
+/// What a connection's authorize URL asks for `access`, in order.
+priv fn asked(o: fragment.core.catalog.ConnectionOAuth, access: fragment.proto.computer.ConnectionAccess, provider: str) -> Vec<(str, str)> {
+    let url = authorize_url(o, base.must(o.access.of(access), "it is there"), "https://platform.example/api/connections/$provider/callback", "challenge", "state")
+    forms.of_url(base.must((try std.url.parse(url)).ok(), "a url"))
+}
+
+/// A Linear-shaped row, built here: Linear's authorize takes its
+/// scopes comma-separated and always grants `read` beside them, so the
+/// row asks for `write` alone, one scope either way; its answer names
+/// both, space-separated (linear.app/developers/oauth-2-0-authentication,
+/// read 2026-11-10), and nothing is missing. An answer naming its scopes
+/// as a list (Linear's apps made before December 2023) is refused, never
+/// read as a grant of nothing.
+test "a grant of more than was asked connects with nothing missing" {
+    let access = fragment.core.catalog.Access { read: .Some(grant(["read"])), write: .Some(grant(["write"])) }
+    let o = fragment.core.catalog.ConnectionOAuth { authorize: "https://linear.app/oauth/authorize?actor=user&prompt=consent", exchange: "https://api.linear.app/oauth/token", client_id: "client", access, revoke: .Some("https://api.linear.app/oauth/revoke"), format: .None, install: .None }
+    assert (try check(o)).is_ok()
+    for (access, scope) in [(fragment.proto.computer.ConnectionAccess.Read, "read"), (fragment.proto.computer.ConnectionAccess.Write, "write")] {
+        let pairs = asked(o, access, "linear")
+        assert pairs.contains(("scope", scope.clone())) && pairs.contains(("actor", "user")) && pairs.contains(("prompt", "consent")) // {access:?}: {query:?}
+    }
+    let answer = js.obj([
+        ("access_token", js.text("mock-access")),
+        ("token_type", js.text("Bearer")),
+        ("expires_in", shape.of(86399i64)),
+        ("scope", js.text("read write")),
+        ("refresh_token", js.text("mock-refresh")),
+    ])
+    let requested = base.must(o.access.write.clone(), "it is there").scopes.clone()
+    let granted = tokens(answer, requested)?
+    assert js.at(granted.import_body("2026-11-10T00:00:00Z", .None), "scopes") == js.list([js.text("read"), js.text("write")]) // Pipes holds what Linear granted
+    assert missing(requested, granted.scopes).is_empty()
+    assert access_of(o, granted.scopes) == .Some(fragment.proto.computer.ConnectionAccess.Write)
+    let read = answer.clone()
+    js.put(mut read, "scope", js.text("read"))
+    let read_scopes = base.must(o.access.read.clone(), "it is there").scopes.clone()
+    let read_only = tokens(read, read_scopes)?
+    assert access_of(o, read_only.scopes) == .Some(fragment.proto.computer.ConnectionAccess.Read) && missing(read_scopes, read_only.scopes) == [] // read only, as picked, nothing missing
+    let listed = answer
+    js.put(mut listed, "scope", js.list([js.text("read"), js.text("write")]))
+    assert (try tokens(listed, requested)).err() == .Some(Refused.Invalid)
+}
+
+/// Slack's documented answer to a grant of `scope`.
+priv fn slacks(scope: str) -> std.json.Value {
+    js.obj([
+        ("ok", js.yes(true)),
+        ("app_id", js.text("A0KRD7HC3")),
+        ("team", js.obj([("id", js.text("T9TK3CUKW")), ("name", js.text("Acme"))])),
+        ("enterprise", .Null),
+        ("is_enterprise_install", js.yes(false)),
+        ("authed_user", js.obj([
+            ("id", js.text("U1234")),
+            ("scope", shape.of(scope)),
+            ("access_token", js.text("xoxe.xoxp-1-mock")),
+            ("token_type", js.text("user")),
+            ("refresh_token", js.text("xoxe-1-mock")),
+            ("expires_in", shape.of(43200i64)),
+        ])),
+    ])
+}
+
+/// `slacks` with one field of the person's own grant gone.
+priv fn slacks_without(scope: str, field: str) -> std.json.Value {
+    let a = slacks(scope)
+    let user = js.at(a, "authed_user")
+    js.drop(mut user, field)
+    js.put(mut a, "authed_user", user)
+    a
+}
+
+/// The grant an answer holds, where its row says the provider puts it.
+priv fn granted_where(o: fragment.core.catalog.ConnectionOAuth, a: std.json.Value, requested: [str]) -> Tokens fails { Refused } {
+    let .Some(g) = answered(o, a) else { fail Refused.Invalid }
+    tokens_of(g, requested, scopes_named(o))?
+}
+
+/// A renewal's scopes, as real Slack answered them: `identify` beside
+/// what was granted.
+priv fn renewed(scopes: [str]) -> Vec<str> {
+    seq.joined(["identify"], scopes)
+}
+
+/// Whether the row is refused once `change` changed it, or its format.
+priv fn refuses(o: fragment.core.catalog.ConnectionOAuth, change: (mut fragment.core.catalog.ConnectionOAuth) -> ()) -> bool {
+    let o = o.clone()
+    change(mut o)
+    (try check(o)).is_err()
+}
+
+priv fn refuses_format(o: fragment.core.catalog.ConnectionOAuth, change: (mut fragment.core.catalog.OAuthFormat) -> ()) -> bool {
+    let format = base.must(o.format.clone(), "it is there")
+    change(mut format)
+    let o = o.clone()
+    o.format = .Some(format)
+    (try check(o)).is_err()
+}
+
+/// Slack's user token, its person's own (FIN-832): its authorization
+/// asks for them as `user_scope`, comma-joined (`scope` is its app's
+/// own, the bot's), and its token endpoint answers the person's grant
+/// under `authed_user`, `token_type` `user` and its scopes comma-joined,
+/// beside `ok` and the team (docs.slack.dev, installing-with-oauth,
+/// oauth.v2.access and using-token-rotation, read 2026-11-29: a refresh
+/// token, and `expires_in` 43,200, only with rotation on). Valid: read
+/// only asks for its scopes as `user_scope` and no `scope`; that answer
+/// is a grant of read only, imported with each scope; read and write's
+/// is read and write; a renewal's scopes, which add `identify`, are the
+/// access they were. Invalid: an answer with no `authed_user` (Slack's
+/// `ok: false`, or its app's token alone), or one with no refresh token
+/// (rotation off), imports nothing; `identify` alone is no scope to act
+/// on; a row whose parameter is another
+/// protocol one, or the authorize URL's own, whose joiner is neither a
+/// space nor a comma, or whose grant field is no field name, is refused.
+test "slacks user grant is asked and read where slack puts it" {
+    let read: Vec<str> = ["channels:history", "channels:read", "search:read"]
+    let access = fragment.core.catalog.Access { read: .Some(grant(read)), write: .None }
+    let o = fragment.core.catalog.ConnectionOAuth {
+        authorize: "https://slack.com/oauth/v2/authorize", exchange: "https://slack.com/api/oauth.v2.access", client_id: "1234.5678", access, revoke: .None,
+        format: .Some(fragment.core.catalog.OAuthFormat { scope_param: "user_scope", scopes_joined: ",", grant_at: .Some("authed_user"), token_type: .Some("user") }),
+        install: .None,
+    }
+    check(o)?
+    assert o.access.offered() == [fragment.proto.computer.ConnectionAccess.Read]
+    let pairs = asked(o, .Read, "slack")
+    assert pairs.contains(("user_scope", "channels:history,channels:read,search:read")) // {query:?}
+    assert !pairs.any({ pair => pair.0 == "scope" }) // no bot scopes: {query:?}
+    let read_scopes = base.must(o.access.read.clone(), "it is there").scopes.clone()
+    let got = granted_where(o, slacks("channels:history,channels:read,search:read"), read_scopes)?
+    assert (got.access.clone(), got.refresh.clone(), got.expires_in) == ("xoxe.xoxp-1-mock", "xoxe-1-mock", .Some(43200))
+    assert js.at(got.import_body("2026-11-29T00:00:00Z", .None), "scopes") == shape.of(read) // Pipes holds each scope Slack granted
+    assert access_of(o, got.scopes) == .Some(fragment.proto.computer.ConnectionAccess.Read) && missing(read_scopes, got.scopes) == []
+    // a renewal's scopes, as real Slack answered them: `identify` beside
+    // what was granted, which is no access of its own
+    assert access_of(o, renewed(read)) == .Some(fragment.proto.computer.ConnectionAccess.Read) && missing(read_scopes, renewed(read)) == [] // renewed, it is still read only
+    assert access_of(o, renewed(["channels:read", "chat:write"])) == .Some(fragment.proto.computer.ConnectionAccess.Write)
+    assert (try granted_where(o, slacks("identify"), read_scopes)).err() == .Some(Refused.NoScopes) // who they are alone is nothing to do
+    let refused = js.obj([("ok", js.yes(false)), ("error", js.text("invalid_code"))])
+    let bots = js.obj([
+        ("ok", js.yes(true)),
+        ("access_token", js.text("xoxb-mock")),
+        ("token_type", js.text("bot")),
+        ("scope", js.text("chat:write")),
+        ("refresh_token", js.text("xoxe-1-bot")),
+        ("expires_in", shape.of(43200i64)),
+    ])
+    let unrotated = slacks_without("channels:history", "refresh_token")
+    let bot_typed = slacks("channels:history")
+    js.set(mut bot_typed, ["authed_user", "token_type"], js.text("bot"))
+    let unscoped = slacks_without("channels:history", "scope")
+    for (why, a) in [("ok: false", refused), ("its app's token alone", bots), ("rotation off: no refresh token", unrotated), ("a token of another type", bot_typed), ("no scope named: never taken for what was asked", unscoped)] {
+        assert (try granted_where(o, a, read_scopes)).err() == .Some(Refused.Invalid) // {why}
+    }
+    assert refuses_format(o, { mut f => f.scope_param = "state" }) // another protocol parameter
+    assert refuses_format(o, { mut f => f.scope_param = "response_mode" }) // one that changes how the callback comes back
+    assert refuses(o, { mut o => o.authorize = "https://slack.com/oauth/v2/authorize?user_scope=admin" }) // the authorize URL's own
+    assert refuses_format(o, { mut f => f.scope_param = "User_scope" }) // no parameter name
+    assert refuses_format(o, { mut f => f.scopes_joined = "+" }) // neither a space nor a comma
+    assert refuses(o, { mut o => o.access.read = .Some(grant(["channels:history,chat:write", "channels:read", "search:read"])) }) // a comma in a scope asks for two
+    assert refuses_format(o, { mut f => f.grant_at = .Some("authed user") }) // no field name
+    assert refuses_format(o, { mut f => f.token_type = .Some("User Token") }) // no token type
+    assert !refuses_format(o, { mut f =>
+        f.scope_param = "scope"
+        f.grant_at = .None
+        f.token_type = .None
+    }) // `scope` itself, comma-joined, the answer itself (Linear's)
+}

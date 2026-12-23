@@ -1,0 +1,84 @@
+namespace fragment.proto.migrations
+
+/// A stage's id names its old agent, phase and attempt, and reads back
+/// as them; anything else reads as none.
+test "a stage id reads back" {
+    let id = stage_id(Phase.P1, "prj_1-a", 2)
+    assert id == "prj_1-a.p1.2"
+    assert parse_stage(id) == .Some(("prj_1-a", Phase.P1, 2))
+    assert stage_prefix(Phase.P2, "prj_1-a", 1) == "p2/prj_1-a/1/"
+    for bad in ["", "a.p1", "a.p3.1", "a.p1.0", "a.p1.01", "a.p1.x", ".p1.1", "a/b.p1.1", "a.b.p1.1", "${std.text.repeat("a", 65)}.p1.1"] {
+        assert parse_stage(bad) == .None // {bad:?}
+    }
+    assert valid_old(std.text.repeat("a", 64)) && !valid_old("a b") && !valid_old("../a")
+}
+
+/// The mailbox on the wire, flat: its kind and that kind's fields, `as`
+/// a retirement's mark.
+test "a command on the wire" {
+    let c = Command { id: command_id("o", 1, "stop_and_stage"), old: "o", attempt: 1, kind: CommandKind.StopAndStage, phase: .Some(Phase.P1), stage: .Some(stage_id(Phase.P1, "o", 1)), mark: .None, secrets: [] }
+    assert shape.of(c) == js.obj([
+        ("id", js.text("o:1:stop_and_stage")),
+        ("old", js.text("o")),
+        ("attempt", shape.of(1i64)),
+        ("kind", js.text("stop_and_stage")),
+        ("phase", js.text("p1")),
+        ("stage", js.text("o.p1.1")),
+    ])
+    let retire = Command { id: command_id("o", 1, "retire_migrated"), old: "o", attempt: 1, kind: CommandKind.Retire, phase: .None, stage: .None, mark: .Some(Mark.Migrated), secrets: [] }
+    let v = shape.of(retire)
+    assert v == js.obj([
+        ("id", js.text("o:1:retire_migrated")),
+        ("old", js.text("o")),
+        ("attempt", shape.of(1i64)),
+        ("kind", js.text("retire")),
+        ("as", js.text("migrated")),
+    ])
+    assert shape.read<Command>(v)? == retire
+}
+
+/// A report's events, as the mover sends them.
+test "a report on the wire" {
+    let r: Report = shape.read(js.obj([
+        ("command", js.text("o:1:stop_and_stage")),
+        ("seq", shape.of(3i64)),
+        ("kind", js.text("staged")),
+        ("manifest_sha256", js.text("ab")),
+        ("bytes", shape.of(10i64)),
+        ("files", shape.of(2i64)),
+    ]))?
+    assert (r.kind, r.manifest_sha256, r.bytes, r.files) == ("staged", .Some("ab"), .Some(10), .Some(2))
+    let stopped: Report = shape.read(js.obj([("command", js.text("c")), ("seq", shape.of(1i64)), ("kind", js.text("stopped"))]))?
+    assert stopped == Report.of("c", 1, "stopped")
+    assert shape.of(stopped) == js.obj([("command", js.text("c")), ("seq", shape.of(1i64)), ("kind", js.text("stopped"))])
+    // a kind is read as text: one there is not is the platform's to refuse
+    assert (try shape.read<Report>(js.obj([("command", js.text("c")), ("seq", shape.of(1i64))]))).is_err()
+}
+
+/// A roster row with what it may leave out, and `move` its staged bytes.
+test "a roster row on the wire" {
+    let a: RosterAgent = shape.read(js.obj([
+        ("old", js.text("o")),
+        ("name", js.text("Ada")),
+        ("sizes", js.obj([
+            ("cache", shape.of(1i64)),
+            ("history", shape.of(2i64)),
+            ("work", shape.of(3i64)),
+            ("move", shape.of(5i64)),
+            ("total", shape.of(6i64)),
+        ])),
+        ("has", js.obj([("telegram", js.yes(true)), ("openrouter", js.yes(false)), ("nostr", js.yes(true))])),
+    ]))?
+    assert a.sizes.staged == 5
+    assert a.brains.is_empty() && a.sites.is_empty() && a.picture_url.is_none()
+}
+
+/// Each state and reason reads back from its name.
+test "states and reasons read back" {
+    for s in MoveState.ALL {
+        assert MoveState.parse(s.as_str()) == .Some(s)
+        assert shape.of(s) == js.text(s.as_str())
+    }
+    assert shape.of(HeldReason.NotOpened) == js.text(HeldReason.NotOpened.as_str())
+    assert HeldReason.parse("import_failed") == .Some(HeldReason.ImportFailed)
+}

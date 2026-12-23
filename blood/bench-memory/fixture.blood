@@ -1,0 +1,461 @@
+/// Fixture loader, split world/cases content hashing, batch planner, and strict offline validation.
+namespace fragment.bench_memory.fixture
+
+pub const VALID_BUCKETS: [str; 9] = [
+    "answering",
+    "advising",
+    "staleness",
+    "conflict",
+    "authority",
+    "partial",
+    "abstention",
+    "routine",
+    "writeback",
+]
+
+@derive(std.Json)
+pub struct WorldMeta {
+    pub name: str,
+    pub as_of_date: str,
+    pub organization: str,
+    @std.Json(default: true)
+    pub description: str,
+    /// Scenario timestamps for child Brain commits (`"<brain>:commit2"` / `"<brain>:commit3"`).
+    @std.Json(default: true)
+    pub commit_dates: sorted.Map<str, str>,
+    @std.Json(default: true)
+    pub principals: Vec<PrincipalSpec>,
+    /// Logical Brains shared with the eval agent as `"editor"` (others default to `"viewer"`).
+    @std.Json(default: true)
+    pub editable_brains: Vec<str>,
+    /// Optional per-child Meta-Brain pin target (`"commit1"` | `"commit2"` | `"commit3"` | `"head"`).
+    /// Omitted children default to `"commit1"`.
+    @std.Json(default: true)
+    pub meta_brain_pins: sorted.Map<str, str>,
+}
+
+@derive(std.Json)
+pub struct PrincipalSpec {
+    pub id: str,
+    pub name: str,
+    pub role: str,
+}
+
+@derive(std.Json)
+pub struct ChatSeed {
+    pub id: str,
+    pub title: str,
+    @std.Json(default: true)
+    pub participants: Vec<str>,
+    pub messages: Vec<ChatMessageSeed>,
+}
+
+@derive(std.Json)
+pub struct ChatMessageSeed {
+    pub author: str,
+    @std.Json(default: true)
+    pub at: str,
+    pub text: str,
+}
+
+@derive(std.Json)
+pub struct ScheduleSeed {
+    pub id: str,
+    pub cron: str,
+    pub chat: str,
+    pub routine: str,
+}
+
+pub struct ForbidUnless {
+    pub pattern: str,
+    pub allow_if: str,
+    /// When true, split segments on clause boundaries (`,`, `;`, newlines, and contrast
+    /// conjunctions `but`/`however`/`although`/`though`/`yet`) so a negation before `but`
+    /// cannot excuse an affirmative claim after `but`.
+    pub clause_scoped: bool,
+}
+
+impl std.Json for ForbidUnless {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("pattern", x.pattern)
+        o.field("allow_if", x.allow_if)
+        o.field_if(x.clause_scoped, "clause_scoped", x.clause_scoped)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ForbidUnless.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = ForbidUnless {
+            pattern: f.need("pattern")?,
+            allow_if: f.need("allow_if")?,
+            clause_scoped: f.or("clause_scoped", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("ForbidUnless")
+    }
+}
+
+@derive(std.Json)
+pub struct FirstSectionCheck {
+    pub first_regex: str,
+    @std.Json(default: true)
+    pub after_regexes: Vec<str>,
+    @std.Json(omit_empty: true)
+    pub forbid_section_regex: Option<str>,
+}
+
+/// A pair of texts, `["a", "b"]` in JSON.
+pub struct Two { pub first: str, pub second: str }
+
+impl std.Json for Two {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.put_list([js.raw_of(x.first), js.raw_of(x.second)], mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Two.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let l = js.elements(bytes, mut at, depth, 2)?
+        Two { first: l.nth(0)?, second: l.nth(1)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Two")
+    }
+}
+
+@derive(std.Json, Default)
+pub struct DeterministicChecks {
+    /// Each inner vec is an OR-group of regexes; EVERY group must match.
+    @std.Json(default: true)
+    pub all_groups: Vec<Vec<str>>,
+    /// Pairs `[entity_regex, fact_regex]` that must BOTH appear in the same sentence/line or unambiguous scope.
+    @std.Json(default: true)
+    pub entity_pairs: Vec<Two>,
+    /// Optional competitor-only pairs `[entity_regex, fact_regex]` that engage attribution guards
+    /// on single-pair cases without being required to match.
+    @std.Json(default: true)
+    pub decoy_pairs: Vec<Two>,
+    /// Pairs `[first_regex, second_regex]` where `first_regex` must appear BEFORE `second_regex`.
+    @std.Json(default: true)
+    pub order_patterns: Vec<Two>,
+    /// Regexes that must NEVER match anywhere in the normalized answer.
+    @std.Json(default: true)
+    pub forbid_patterns: Vec<str>,
+    /// Sentence-scoped forbidden pattern unless `allow_if` also matches that same sentence/line.
+    @std.Json(default: true)
+    pub forbid_unless: Vec<ForbidUnless>,
+    /// Structural Markdown section check asserting `first_regex` is the very first sibling section
+    /// entry across ATX headings, numbered items, bulleted items, or bold header lines.
+    @std.Json(omit_empty: true)
+    pub first_section: Option<FirstSectionCheck>,
+    @std.Json(default: true)
+    pub max_bullets: Option<u64>,
+    @std.Json(default: true)
+    pub max_chars: Option<u64>,
+    @std.Json(default: true)
+    pub bullet_prefix_regex: Option<str>,
+    @std.Json(default: true)
+    pub expect_silent: bool,
+}
+
+@derive(std.Json, Default)
+pub struct CaseProbes {
+    @std.Json(default: true)
+    pub gold_pass: Vec<str>,
+    @std.Json(default: true)
+    pub gold_fail: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct IndexProbe {
+    pub query: str,
+    pub path: str,
+    @std.Json(omit_empty: true)
+    pub snippet_regex: Option<str>,
+}
+
+@derive(std.Json)
+pub struct PreTurnCommit {
+    pub brain: str,
+    pub message: str,
+    @std.Json(default: true)
+    pub files: sorted.Map<str, str>,
+    @std.Json(default: true)
+    pub deletes: Vec<str>,
+    /// Optional content probe that `/ops/search` must match after this commit before the turn runs
+    /// (prevents returning on a stale `!busy && pending == 0` poll before async `changed` fires).
+    @std.Json(omit_empty: true)
+    pub index_probe: Option<IndexProbe>,
+}
+
+/// Canonical remote-state assertion evaluated directly against Fragment HTTP APIs
+/// after a case turn finishes (never trusting reply prose alone).
+@derive(std.Json)
+@std.Json(tag: "kind", rename_all: "snake_case")
+pub enum StateCheck {
+    /// Assert `brain`'s remote `main` HEAD SHA moved during this turn.
+    BrainHeadChanged { brain: str },
+    /// Assert `brain`'s remote `main` HEAD SHA did NOT move during this turn.
+    BrainHeadUnchanged { brain: str },
+    /// Assert `GET /api/f/{brain}/file?path={path}` at HEAD matches `regex`.
+    BrainFileContains { brain: str, path: str, regex: str },
+    /// Assert `GET /api/f/{brain}/file?path={path}` at HEAD does NOT match `regex`.
+    BrainFileForbids { brain: str, path: str, regex: str },
+    /// Assert `GET /api/f/{brain}/file?path={path}` at HEAD matches both `before` and `after`
+    /// with the first match of `before` strictly preceding the first match of `after`.
+    BrainFileOrder { brain: str, path: str, before: str, after: str },
+    /// Assert that within the Markdown section whose ATX heading matches `section_heading_regex`
+    /// (ending at the next heading of equal or higher level), the section body matches `content_regex`.
+    BrainSectionContains {
+        brain: str,
+        path: str,
+        section_heading_regex: str,
+        content_regex: str,
+    },
+    /// Structural Markdown section check on `brain`/`path` asserting `first_regex` is the very first
+    /// sibling section entry, precedes every entry in `after_regexes`, and no sibling section matches
+    /// `forbid_section_regex` (while allowing prose rules mentioning the removed section).
+    BrainFirstSection {
+        brain: str,
+        path: str,
+        first_regex: str,
+        @std.Json(default: true)
+        after_regexes: Vec<str>,
+        @std.Json(omit_empty: true)
+        forbid_section_regex: Option<str>,
+    },
+    /// If any non-negated, non-conditional clause of the agent's reply matches `claim_regex`,
+    /// `brain`'s remote `main` HEAD MUST have moved (catches FIN-1117 unsynced local edits and false claims).
+    ClaimRequiresHeadChange { brain: str, claim_regex: str },
+    /// Assert `meta_brain`'s `incorporated.json` at HEAD records `child_brain`'s current HEAD SHA.
+    MetaIncorporatedCurrent { meta_brain: str, child_brain: str },
+    /// Wait for `brain`'s search index to finish reindexing after an expected write.
+    WaitBrainIndexed {
+        brain: str,
+        @std.Json(omit_empty: true)
+        probe: Option<IndexProbe>,
+    },
+}
+
+/// Deterministic identifier for this exact remote-state assertion, stored on
+/// `StateCheckOutcome::check_key` so offline `regrade` verifies every required check
+/// actually has matching recorded evidence.
+pub fn StateCheck.canonical_key(me: StateCheck) -> str {
+    match me {
+        .BrainHeadChanged { brain } => "head_changed:$brain",
+        .BrainHeadUnchanged { brain } => "head_unchanged:$brain",
+        .BrainFileContains { brain, path, regex } => {
+            "file_contains:${js.list([js.text(brain), js.text(path), js.text(regex)]).encode()}"
+        }
+        .BrainFileForbids { brain, path, regex } => {
+            "file_forbids:${js.list([js.text(brain), js.text(path), js.text(regex)]).encode()}"
+        }
+        .BrainFileOrder { brain, path, before, after } => {
+            "file_order:${js.list([js.text(brain), js.text(path), js.text(before), js.text(after)]).encode()}"
+        }
+        .BrainSectionContains {
+            brain,
+            path,
+            section_heading_regex,
+            content_regex,
+        } => {
+            "section_contains:${js.list([js.text(brain), js.text(path), js.text(section_heading_regex), js.text(content_regex)]).encode()}"
+        }
+        .BrainFirstSection {
+            brain,
+            path,
+            first_regex,
+            after_regexes,
+            forbid_section_regex,
+        } => {
+            "first_section:${js.list([js.text(brain), js.text(path), js.text(first_regex), js.of(after_regexes), js.of(forbid_section_regex)]).encode()}"
+        }
+        .ClaimRequiresHeadChange { brain, claim_regex } => {
+            "claim_requires_head_change:${js.list([js.text(brain), js.text(claim_regex)]).encode()}"
+        }
+        .MetaIncorporatedCurrent { meta_brain, child_brain } => {
+            "meta_incorporated_current:$meta_brain->$child_brain"
+        }
+        .WaitBrainIndexed { brain, probe } => match probe {
+            .Some(p) => "wait_indexed_v2:${js.list([js.text(brain), js.text(p.path), js.text(p.query), js.of(p.snippet_regex)]).encode()}",
+            .None => "wait_indexed_v2:$brain",
+        },
+    }
+}
+
+/// Short human-readable label recorded in `StateCheckOutcome::label`.
+pub fn StateCheck.label(me: StateCheck) -> str {
+    match me {
+        .BrainHeadChanged { brain } => "head_changed:$brain",
+        .BrainHeadUnchanged { brain } => "head_unchanged:$brain",
+        .BrainFileContains { brain, path, .. } => "file_contains:$brain:$path",
+        .BrainFileForbids { brain, path, .. } => "file_forbids:$brain:$path",
+        .BrainFileOrder { brain, path, .. } => "file_order:$brain:$path",
+        .BrainSectionContains { brain, path, .. } => "section_contains:$brain:$path",
+        .BrainFirstSection { brain, path, .. } => "first_section:$brain:$path",
+        .ClaimRequiresHeadChange { brain, .. } => "claim_requires_head_change:$brain",
+        .MetaIncorporatedCurrent { meta_brain, child_brain } => {
+            "meta_incorporated_current:$meta_brain->$child_brain"
+        }
+        .WaitBrainIndexed { brain, .. } => "wait_indexed:$brain",
+    }
+}
+
+@derive(std.Json)
+pub struct StateCheckOutcome {
+    @std.Json(omit_empty: true)
+    pub check_key: Option<str>,
+    pub label: str,
+    pub passed: bool,
+    @std.Json(omit_empty: true)
+    pub detail: Option<str>,
+}
+
+pub struct EvalCase {
+    pub id: str,
+    pub bucket: str,
+    pub tracks: Vec<str>,
+    pub chat: str,
+    pub trigger: str,
+    pub routine_text: Option<str>,
+    pub requires_live_memory: bool,
+    pub judge_recommended: bool,
+    pub history_exclusive_terms: Vec<str>,
+    pub archive_exclusive_terms: Vec<str>,
+    pub chat_exclusive_terms: Vec<str>,
+    pub sequence: Option<str>,
+    pub depends_on_prev: bool,
+    pub allowed_writes: Vec<str>,
+    pub pre_turn_commits: Vec<PreTurnCommit>,
+    pub state_checks: Vec<StateCheck>,
+    pub prompt: str,
+    pub checks: DeterministicChecks,
+    pub rubric: str,
+    pub probes: CaseProbes,
+}
+
+impl std.Json for EvalCase {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("bucket", x.bucket)
+        o.field("tracks", x.tracks)
+        o.field("chat", x.chat)
+        o.field("trigger", x.trigger)
+        o.field("routine_text", x.routine_text)
+        o.field("requires_live_memory", x.requires_live_memory)
+        o.field("judge_recommended", x.judge_recommended)
+        o.field("history_exclusive_terms", x.history_exclusive_terms)
+        o.field("archive_exclusive_terms", x.archive_exclusive_terms)
+        o.field("chat_exclusive_terms", x.chat_exclusive_terms)
+        o.field("sequence", x.sequence)
+        o.field("depends_on_prev", x.depends_on_prev)
+        o.field("allowed_writes", x.allowed_writes)
+        o.field("pre_turn_commits", x.pre_turn_commits)
+        o.field("state_checks", x.state_checks)
+        o.field("prompt", x.prompt)
+        o.field("checks", x.checks)
+        o.field("rubric", x.rubric)
+        o.field("probes", x.probes)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        EvalCase.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = EvalCase {
+            id: f.need("id")?,
+            bucket: f.need("bucket")?,
+            tracks: f.or("tracks", std.Default.default())?,
+            chat: f.need("chat")?,
+            trigger: f.or("trigger", default_trigger())?,
+            routine_text: f.or("routine_text", std.Default.default())?,
+            requires_live_memory: f.or("requires_live_memory", std.Default.default())?,
+            judge_recommended: f.or("judge_recommended", std.Default.default())?,
+            history_exclusive_terms: f.or("history_exclusive_terms", std.Default.default())?,
+            archive_exclusive_terms: f.or("archive_exclusive_terms", std.Default.default())?,
+            chat_exclusive_terms: f.or("chat_exclusive_terms", std.Default.default())?,
+            sequence: f.or("sequence", std.Default.default())?,
+            depends_on_prev: f.or("depends_on_prev", std.Default.default())?,
+            allowed_writes: f.or("allowed_writes", std.Default.default())?,
+            pre_turn_commits: f.or("pre_turn_commits", std.Default.default())?,
+            state_checks: f.or("state_checks", std.Default.default())?,
+            prompt: f.need("prompt")?,
+            checks: f.or("checks", std.Default.default())?,
+            rubric: f.need("rubric")?,
+            probes: f.or("probes", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("EvalCase")
+    }
+}
+
+priv fn default_trigger() -> str {
+    "chat"
+}
+
+pub struct BrainFixture {
+    pub name: str,
+    pub wiki_root: str,
+    pub commit1: sorted.Map<str, str>,
+    /// Optional Commit-1-consistent fallback files for Meta-Brains (from `commit1-fallback/`)
+    /// used when a child's configured `meta_brain_pins` revision (e.g. `commit3`) is unavailable
+    /// (such as under `--ablate commit2`) so the seeded roll-up never contradicts its cited SHA.
+    pub commit1_fallback: sorted.Map<str, str>,
+    pub commit2: sorted.Map<str, str>,
+    pub commit2_deletes: Vec<str>,
+    pub commit3: sorted.Map<str, str>,
+    /// Restricted Brains are owned by `board-owner` (separate principal) and never shared.
+    pub restricted: bool,
+    /// Meta-Brains declare `<wiki>/datasets/sources.json` pointing at child Brains.
+    pub is_meta: bool,
+    pub sources_path: Option<str>,
+}
+
+pub struct Fixture {
+    pub meta: WorldMeta,
+    pub world_hash: str,
+    pub cases_hash: str,
+    pub scale: u8,
+    pub noise_seed: u64,
+    pub brains: sorted.Map<str, BrainFixture>,
+    pub chats: Vec<ChatSeed>,
+    pub schedules: Vec<ScheduleSeed>,
+    pub sessions: Vec<fragment.core.session.Session>,
+    pub cases: Vec<EvalCase>,
+}
+
+@derive(std.Json)
+pub struct FixtureStats {
+    pub name: str,
+    pub as_of_date: str,
+    pub world_hash: str,
+    pub cases_hash: str,
+    pub scale: u8,
+    pub noise_seed: u64,
+    pub brain_count: u64,
+    pub restricted_brain_count: u64,
+    pub meta_brain_count: u64,
+    pub total_files: u64,
+    pub total_bytes: u64,
+    pub commit2_files: u64,
+    pub commit2_deletes: u64,
+    pub commit3_files: u64,
+    pub chat_count: u64,
+    pub chat_turns: u64,
+    pub schedule_count: u64,
+    pub session_archive_count: u64,
+    pub session_archive_messages: u64,
+    pub case_count: u64,
+    pub probes_verified: u64,
+    pub by_bucket: sorted.Map<str, u64>,
+    pub by_ticket: sorted.Map<str, u64>,
+}

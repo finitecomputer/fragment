@@ -1,0 +1,191 @@
+/// `std::path` on text: what `Path`'s methods answer, for the unix paths
+/// the ported code has.
+namespace paths
+
+/// `base.join(child)`: `child` alone when it is absolute, a `/` between
+/// only where there is none.
+pub fn join(base: str, child: str) -> str {
+    if child.starts_with("/") || base.is_empty() {
+        child.clone()
+    } else if base.ends_with("/") {
+        "$base$child"
+    } else {
+        "$base/$child"
+    }
+}
+
+/// Its parts as `components()` has them: `/` first when it is absolute,
+/// no empty ones, and `.` only at the head of a relative path.
+pub fn components(p: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.starts_with("/") {
+        out.push("/")
+    }
+    let first = true
+    for part in p.split("/") {
+        if !part.is_empty() && (part != "." || first && out.is_empty()) {
+            out.push(part.clone())
+        }
+        first = false
+    }
+    out
+}
+
+priv fn of_components(parts: [str]) -> str {
+    let out = ""
+    for p in parts {
+        out = join(out, p)
+    }
+    out
+}
+
+/// `parent()`: none of `/` and of nothing; `""` of one relative name.
+pub fn parent(p: str) -> Option<str> {
+    let parts = components(p)
+    if parts.is_empty() || parts.len() == 1 && parts[0] == "/" {
+        return .None
+    }
+    // Rust's is the text before the last part, its odd slashes kept
+    let head = trimmed(p[0..last_from(p)])
+    if head == 0 && p.starts_with("/") {
+        return .Some("/")
+    }
+    .Some(p[0..head].clone())
+}
+
+/// Where its last part begins.
+priv fn last_from(p: str) -> u64 {
+    let cut = trimmed(p)
+    while cut > 0 && p.byte(cut - 1) != '/' {
+        cut -= 1
+    }
+    cut
+}
+
+/// Where `p` ends without the slashes and the `/.`s after its last part.
+priv fn trimmed(p: str) -> u64 {
+    let end = p.len()
+    loop {
+        if end > 0 && p.byte(end - 1) == '/' {
+            end -= 1
+        } else if end > 1 && p.byte(end - 1) == '.' && p.byte(end - 2) == '/' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    end
+}
+
+/// `file_name()`: none of `/`, of nothing and of what ends in `..`.
+pub fn file_name(p: str) -> Option<str> {
+    let parts = components(p)
+    if parts.is_empty() {
+        return .None
+    }
+    let last = parts[parts.len() - 1].clone()
+    if last == "/" || last == ".." || last == "." { .None } else { .Some(last) }
+}
+
+/// `extension()`: what follows the last dot of its name, a leading one
+/// aside.
+pub fn extension(p: str) -> Option<str> {
+    let name = file_name(p)?
+    match base.rsplit_once(name, ".") {
+        .Some((before, after)) if !before.is_empty() => .Some(after.clone()),
+        _ => .None,
+    }
+}
+
+/// `file_stem()`.
+pub fn file_stem(p: str) -> Option<str> {
+    let name = file_name(p)?
+    match base.rsplit_once(name, ".") {
+        .Some((before, _)) if !before.is_empty() => .Some(before.clone()),
+        _ => .Some(name),
+    }
+}
+
+/// `with_file_name(name)`.
+pub fn with_file_name(p: str, name: str) -> str {
+    if file_name(p).is_none() {
+        return join(p, name)
+    }
+    join(parent(p) ?? "", name)
+}
+
+/// `with_extension(ext)`: `ext` in place of its own, or after its name.
+pub fn with_extension(p: str, ext: str) -> str {
+    let .Some(stem) = file_stem(p) else { return p.clone() }
+    // the text before its last part stays as it is written
+    let from = last_from(p)
+    let kept = p[0..from + stem.len()]
+    if ext.is_empty() { kept.clone() } else { "$kept.$ext" }
+}
+
+pub fn is_absolute(p: str) -> bool {
+    p.starts_with("/")
+}
+
+/// `p.starts_with(base)`: whole parts, not letters.
+pub fn starts_with(p: str, base: str) -> bool {
+    strip_prefix(p, base).is_some()
+}
+
+/// `p.ends_with(tail)`: whole parts.
+pub fn ends_with(p: str, tail: str) -> bool {
+    let (a, b) = (components(p), components(tail))
+    if b.len() > a.len() {
+        return false
+    }
+    for i in 0..b.len() {
+        if a[a.len() - b.len() + i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// `p.strip_prefix(base)`: the parts of `p` past `base`'s.
+pub fn strip_prefix(p: str, base: str) -> Option<str> {
+    let (a, b) = (components(p), components(base))
+    if b.len() > a.len() {
+        return .None
+    }
+    for i in 0..b.len() {
+        if a[i] != b[i] {
+            return .None
+        }
+    }
+    .Some(of_components(a.view_of()[b.len()..a.len()]))
+}
+
+/// `a == b` as paths: the same parts.
+pub fn same(a: str, b: str) -> bool {
+    components(a) == components(b)
+}
+
+priv fn rank(part: str) -> u64 {
+    match part {
+        "/" => 0,
+        "." => 1,
+        ".." => 2,
+        _ => 3,
+    }
+}
+
+/// How two paths are ordered (`Path`'s `Ord`): name by name, so `a/b`
+/// comes before `a.b`, where their text's order is the other way. A root
+/// comes first, then `.`, then `..`, then a name.
+pub fn order(a: str, b: str) -> std.Ordering {
+    let (xs, ys) = (components(a), components(b))
+    let i = 0u64
+    while i < xs.len() && i < ys.len() {
+        let (x, y) = (rank(xs[i]), rank(ys[i]))
+        if x != y { return if x < y { .Less } else { .Greater } }
+        let o = std.text.cmp(xs[i], ys[i])
+        if !(o is .Equal) { return o }
+        i += 1
+    }
+    if xs.len() < ys.len() { .Less } else if xs.len() > ys.len() { .Greater } else { .Equal }
+}

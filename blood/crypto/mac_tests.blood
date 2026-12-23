@@ -1,0 +1,171 @@
+/// What the Rust crates `hmac` 0.12, `hkdf` 0.12 and `aes-gcm` 0.10 answer,
+/// and what they refuse. The rows are printed by them.
+namespace fragment.crypto
+
+/// A row's fields.
+priv fn cells(row: str) -> Vec<str> { std.text.split(row, "|") }
+
+priv fn hex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? base.broken("not hex: $s") }
+
+priv fn fixed32(b: [u8]) -> [u8; 32] requires b.len == 32 {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = b[i] }
+    out
+}
+
+/// key, data, tag
+priv fn hmac_rows() -> Vec<str> {
+    [
+        "||b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad",
+        "74|dd7d54|bb6130f8ea992670ae644c9ee3343c66562550d9f9ef2edac229a323480caedb",
+        "fb28fbada4dff757a19e201eca26aa2b|3cec6a3b144627836ab0e5cb310f402ff2f101cb88d9b3b9801315c85a6b814e9aba8737cde242f44c3cc130f6d4086a|90505abd8e574c36c77c8403107d27f56c97add7b71850d4b421a56a5816f66a",
+        "4d10acf1c7af9e823887eb52946e682acb28267e83588e03ca59997db26f25|0c8405796989315873792fa7311f45de54c56cec4f76edf42a3f8b0dae0cbcc5cfb23d6dca1298eecd00b59aa1796faf1550fbfbf285c79627a5179bc2f75d3917cad3a37d95969ffda1625a9a99a8452bed45d1cf330c2585e9fb9258|217a99aa7dcdf8ecbe673095128b429897c4b01d206080ca219f88ddda8b2995",
+        "d493023f1cba7c5f2acc2df420dc0e9407b533ab3f9b1a42811ff168f5c0d047|8586cf76a53bd6ea7dad2fca6c60781364bd60ede5a0185504c223711bf676815aec400844b968446e2d0d9cabf6add9aa03e7d705114ff324cad5b1cfef19faf13c7ddd659aa8a15e47ecb6896141c3ac08491709c5678d334fc0815e2238ef|7bf3337100c80636b9c010f8ce2556c494a68cda80e16ab31f478501b515fe09",
+        "778ea7f2a903152f98ef437e54723878e9070e1f62011243ae6c22f20697c87938|51b76c8c7c8c76622ad88c9ad67f4499495a028a73918b83fcc4c9a3ef747f141a2e3dd873222f732c4f34fa6610efaf674f3efd2666a270ada6a2673e02d41caec60fd0d30d0b5973f30b83b847170455d1992dc1860af3a44cb62b376d99a13f54a5|288485c549d844667941fd54c880053dc5a98419e9e82d873e0d38c1e9f9a497",
+        "f0981d463b1f3afaba9d65b6392f679a1169c8077984df7978507d8ea956bfd9619356b69a52ce8dccfff8c22c756f60baa091571b7e7a041245e2a13cbc38|7beb318898b49cc07b80df348617b39132a3298a6ed353fa408c80ebd2455192e97f504ee09189c08a70be3b9964b79a98b9df159fb2a49f2b9e|47da20e04abeeb1eb54758b836f5dbad481464d85cc5d7fb8cf80efc940e477c",
+        "a6714aa15996be4ce1d19289e1a8eba3a1033c18ee009d00ba4ac3cd922b3496a77912f6e5e65fd87606f80c23b4ff6beb7dc4de83ed8d4975915a714a97380d|1cffecbe00b7a247c62aad033a717cbb0c7658ad308e2c8cf61322a057a99e753af6815e5dc86f285e6f6165102f58744b5040073a1b2279f354f90d36|04b018190402855de222a1d4cdf84f683e128d29310019d3f4014163e4eeb5f9",
+        "1860151824b4912608a90a4090e1a265976d443792d6619c22737bf401495aa392326c270d280a1200621bb62479be4c79ea877d968a9e26b96a41cb103486b1ca|5865a241164c858a41aa4022ed08b5bd65989a6bb648aa8a93fc322719d4b6a7d97d3ef1dbd49772ab42e7b33ce54c4ade19554a3ce7d4aa5c4f250f807e61f2|a2167e94d8250edf5302e699d194195b3a2bf7cb53d196303dcb40d9a71dfa2f",
+        "7ba8394536bc53f7407d173c04f36e412b581285a17f7c8338b253091a2e1211d470bc340f8766f1977a0739dfc7766253fecca7778bc6cd0fed53106807ff1d74cc089db109c5a5a4ce11e9d2376bab3ca4904b6b02bdac2fd2537f45f59f67fa71dfc4|812f9ed37beb9bfe060446050e09e4de915475ebd0eb14a080742167a40cc837af1fa560a9d1|9b46629a96c4c3dbe4cd4d42950e337941e5a45b35d4980284725c790cebd348",
+        "7fa59a480b21731eb02e997de35c7c4afe590ad25b224d11e3bfa7e905387f2422fd97789863fe293539a39c488cc5a742425bc613a33b822d51e83befa86d8567c218d339becc3b845563cb6c295f4ea79ecaf73ab6ea1f23ce55f9db3c7e30a80af29df70c21ef39d3718d4167b88fa5a449db38a923bcccc55f8fd7662b52c58777b3b92bd8129a0af818a4ac8be9c446987e122dc2be152680144d0c53f6fe35958f0b92a69512caf4c36c2a1150c331464453cad7dc60cbbcba886360b500855f5d022d3ac5|3843fbc2b7cce494a66ed4dfdb3bb630c1d608346d37c997cb81aff64300cfa656986322631a5cbe259f26a077da3bb58e34dbd6143fc66890b940bcdcffd658003ec510d4c820939bf72cf6|3df6b17ca241b0db063cfd5df3ba3848e94c2158d307c41468e2049f6393ae98",
+    ]
+}
+
+/// salt, input key, info, output
+priv fn hkdf_rows() -> Vec<str> {
+    [
+        "|57055aceb27eb2ea04c72665c8ca903971a82b4f13e1edf2fce4bc9e26f6949d||60c07717df15104f3c12b2932f72f08a225413b532ecff7ca0178796396babff",
+        "6731b4d0e2e177c31beebeffc05d14a1|7bd02aef492696e67a90c69d6b609b069691ae0bca590aa9c03cbe8b99939f1f|62c9c361981646cf41|164c6de206db7ce3b294bd63719fdcfb",
+        "fcc5de85370714d27545f88e7e0ba88ef8cb73af7e0551663b17c2809e90cffb|e0edb7116967621c86e59e3bf84dbf3240b5cbdb1312|cdf61139206caa2302d1|74c4c60d5448c40cd37621f635807307552f1deacfcdad084517c112267023d4a945de071af09ac10365",
+        "305eed6702662ea505198edee911fdd9dc579c44b7d3c61e4dfe70c6d41a269663efd1e8576eb54964c6e38097468c44430b97e4ca7d473176247b83fa9d38924fcde65d84b09418c116597c7adad224|e746c3e388b447d13e900b5e500d9cc9b8dc8d87dffd5c347c53a29da3996193bff1a570652fa46b90d66dab4995182a93f867611c738ea00961642a9c6f79d53c246ead5633bf70878ab67b44428101|d42d52d4f4e71a0840ef042d51370aff4ebed9389d4fcd3c50df32305ed627ff2d007bce942c353dabd3ae87a4a9d2e7dfa1fa0a29c2e68e325583956e994a322a9ed85d2fb9013010c92dc6d4b8a19c|94954fde617792ddcb2809e1983deedee8c3a9b606ef74d167e5c110ca2deb2bb6fe4c7ebf38177c42abefcc0332f6b7d9ba45204ca7e24098e1dd0bcebf044382cba6fd929fdcc01803b650b800aa6711ec",
+        "5d629527cc065e00463b8997ed|cb|620d744be6519b0bd12928d465eae7060aeecc9a6fa9f141e3fd5fee8c92fc8dadff7150e555f76c416c883c62090c1bdf8438cfcbd4040d4ca1129d69d1210d8047d1a00a34de30167cf15f407d358ef23cbb08fb0befa7e9287d5aef3728c846be29878054ff8f40c9b9a60143285b613f0271df5e78eb74ba2a4d039dc24510b9b457ce07a2437e973ae1149d0431|e33cff282597f13486733521",
+        "aabda2832af82da29f9b2ddcb7af625ed5e0cdba3ea445d4947e2b3ece34374a3620295ee907f05022b5e5cfa2c5aa21563a53610ae19b2eb5ff374a97f36841|541a410c83d136ec9a52ce7ead05009d77ff2a02b035e202aa611bee0013154e702b98e9dedfd96204aa6d2967dc3178d4b99499051ca2dff1272c55163736ae00|55|422f7a955981c4435214f75b7f164c15d570e58ec9fe457f8cd5426c688d4d4e34678b9edf59410212123b07aead78028aaa63454d171d594262f800bfabd438e30897ccee4812f6754473ef64f6172e03a40df232bb2d4742d523aefedecf994bc3d1c161f73b886346f211682d81cc42f517edc8236c984616cadab64cbd3d7d3355a7029a7f386750b9a0610cdc4c9b4847c7f870b4df7dd6014c144ae1ee38bb8a30d71b6331a38f0f82f5fa1eefd48c7a060b6c3a0abcfff49b5612586c302b6d1fc06fb63e54fd0ed41647962029fe284f8d98a12eac052427e521e331ab1b4d65c01e383606dcd745eaeda4ca9e4b1e7ad50188c052706eb25d794d",
+        "6c5ac5933161ff27a8557de6fcdbe396ef14110fb530fa1eb8859b80d90aaadca81b087302b7f5bd36952bc768e2cf4230531d34a921a48d9688f19654054cd5a2|||51",
+        "aacff9a64b8cf6|f6309cd21dc17d|f79ff207dd1565|",
+    ]
+}
+
+/// key (128 bits or 256), nonce, text, sealed text
+priv fn gcm_rows() -> Vec<str> {
+    [
+        "d4a516cefb61bb0fa08d68bb2a747601|d49cf8493bcbd3606c888344||c626e716a12f9c4af8000a5cc62fc211",
+        "270ce5b7f708a34fed3b5f29ba0c03fa10df21307b55983e982ded5e0d10ebd8|6f94d659a5f21d6b8c8bc9aa|0f|3dca680f788041346041c5bb6f606b900d",
+        "f19f874ed7e3cad8a3a998fdf0270941071034c5e247f0dda13e82aaf568a3ad|25c1e05551b861d20182e625|ec71bf299551d0bad5a1566bfcf689|6acf7e189e50751b83d58cf05a67cd596993a3551100e275eca9aaef33f09b",
+        "0d9012c9fdf8bf1eb184150eed538f15|47a221f1685eb6e92568a5bc|23f75e225c5f7b6474aeb5aaf9d1fcc4|67f9f6b8bcb9e5226cee4d76c236362925905582434c7ace8a389908c0e24031",
+        "429a372b9930162660281714089aac81a0e10d97fc52abd4dbc32e9c5b4dddd5|6cda989756f33f4c6f559e64|948387e41959e070be7779d4527683f7af|eef220770b5111f741f4be1deb8177f16a0b6158a6db9008bbdf46f80344655cb7",
+        "bd1f6852164bcd5e7a4f13f07459f36a5f7c98a6b616681b263bfac62c96e056|575c0d8f5d6f8bf621ca2c99|9a35ca1afca767c7411e572dec17e7402e27fec60f00db542bcf1a686d104e|d08cbdbfe06d86304fb4836b196ea5d5c8c78b9ba466ea88c5abd497fa767a46f24aeb575f11ccdd7cf5e18a1ab71d",
+        "0c4613e084a5abcf80666397ad1b5df8|8ff79eb758bd652b41f90d8b|d1b98af2917fc88b11942ec91c54fbf833a600c8a72b548d682ab5308162bb99|9100d603fc6c4f206d4c81e498a42ba1ac7ff83be524ee9584f2b8992396e32f82439f0eb81f3e1319f95d5ecf475d53",
+        "d2c979a06462d91613d27a23e727c3f99732a8c206b10325cf6468cf35deef64|67f9ad977d2b237c1998b34f|ff35047665618e205695e7f399bc0aade2c487efcf62dc198ec2172e0ac21b160a|11e0342396f335d0a364d2153637881bc256627ea6545e8a5f21f117c9a5531e5cfd4b98a81024842a9be9a15f6db9b4bf",
+        "758a14f86e646745c68715228b298ab2|0df682a0491256a9d1d191a6|94ae7f8726068b0cda7336c5a6e946e2360f360efb2b087e2719701af04c6d9300649d87564ab0909ffe416ed2397f614deb6e6db002f5d2f92992c1c10c0913|1adbf9bddb2f6b2d98ecc85aac742f41c64c142c796adbe85a158570f5cbad989a4b92fba7f606ba73c8d5ba5f79e635945df5c575bb044303af46ccd7dd4374ca2177d28b1018640cfff455cd510b45",
+        "e2d80a79e586ae344c67e5212a9c1f96|89f4889367dc8ff413ab2710|7c73482a8ae6be8503a4d09dbd42b14484db7a770066bb4528e52a15ce6d34e7e53a26e63c4e7f2b4f74cc74c3547d81c51bc01f1eda484eb8d358ac389bc621142203580fb63ce9149cb0164cc8baaeb7548ed022b406f979be848a32631d092297617b|b3a95e4b392c37e121308d082c22c90f1d0272ec0a34b9ab1a6e957ca400259b8f353e7b3184627b4853a4ca3a548fa8c25898d839cc7e08266721a44e0f457ada751a9a084ed6636585fe30ccc5fa64edc015e2af870dbb1d2fcdf2de819e218e4d3e28584f02a6ef16c598a33de2f0dafe5351",
+        "157a51e08bdf56e920e37b11f6e8e3a7956f357239a29e4520faffd8ddb1a9b4|14b634cd1a1ebd88f6ed980c|2c774d70737920ce633d894c6583a8adc23bd21119508b68f526580e4bd82e7496d56b0946ecf0a4224104a0cc67e72e30516aef60c0a8bbf93f2620f20e56d60f658c4b848d6f766578d4a4ee58b564c1d056d3cb80cdfb35a8e2c8fc33fab38cb29c082c7829accae0a8009b023d110d9b9f04022046f0d98b3519d7231482946d47d2d0d6f43b11dc2b1ad93076b353cd335167fa9a32fc9ba9157995d8c23e10a7f20be28eaad3dbd349dccf48973e60059229ddfb433835b01dfde0e02a2ba881f7391d5ba71e6ddf47da7089ea53e165def4b288e5a317a490791d369680b05408d287bda24113f4c80105f8aad234c739e21b4e69ba80cffc65ddf9|aa243afdf9eae028b795a304c6dd84d6ecd25b2a6a4024329a88e997f150745a087ae344c6e13eefe6cd6a1f5221e90d56d4a5e0ffccc2f4741ad0441c2965dc984fa88bba7fde18d8e54e071796a69b679fc274e018a18b1de5d4b92bd9a58f4b619ba2aafdb738d6a3263b0215b4524a07cb6b40e1ecbb39d50cfc5a8d1627d6ec64f21844943585e53f6ae1995cc6180297e2898da8b3587876a8354d367e3cca771bf7de2fbd50bd19e223c2e96c7f46efeb148d9f95a2a0aad3578c9072b3843ea3bdc724a5bb8df1af2a5a36961552e7d6f277fa79d1ef78b2c12a4b19ea798eb31ec76387c1aa47ab9a02121c01773c2fef09fdc8ef42bb0d03102734724659649064104bc6db68a61de2bd",
+        "1b24ebd4a45116ece9988b83b86669a2b14dbdaa9f7f701adb1d009d48cfd281|dc10d2df992621566b8f47d7|29c4e6892c72351d30b5922e1cfeba2af58f4d39b133991f657e03a1fc62a00702079fc72e0d2530ed14e7432c8cc4d2d16e0e1c4ee2bb8e155472bc1601ba2ada65c96c8532e2ca105a9f6c67bc6e58fa2e749d3b0a17d7e3562605c800b17376d4763ba36d4f5eaff0047241f995297f5be5a54db6d6d3cacd592bc7a8680b292d2a02250cd65fe3e9917ca577df31a0aa0ddca90359e7e05d1183a4615a6a3f5f210bd6a3c8ad60235fe4d29ec20d7413e11ffbd9e8b06aae29bd118e57d093fa3b30d0235907a7b4999b112d332b932d0dfeb5b7e2f08cd78313b82fc3cd06385817712143d02c767c4f118ff16ad2bdaf05c7e347aecd1a3fcffb77020776|b232c3ca57d449ada22aef7f72824d13b59ecfb8fde73013826dafc281f614ec9429af967034da14913ab0ce4f4c4ab3fc43fae58f00fa32e17ef13c7f5094696973fa22644eb86287722614daae1b097a72dad5def71130c0e7f112737a0c4b6abf1d9667168270a00236da55eca75d623b5504244d5785741a5abcc95ed2e90d1131fe6a4146a618752194abab78e86c39fb984b8a56b384bb38d49bfdbc35dc19655410515c005c4c9a357e00472cd06b07382a5c5ce1304945b602d102a0357ae844f7d7a3f69d9ab3dbf6cb0633c28c0b6bb6ce7fdd22948b33b7d7e5f7339f02084e48bd1efa200c6691c714762ab206044636c0f79049c68b918a311f8e5ec798be5d57f190f80c87635073a17d",
+    ]
+}
+
+test "HMAC-SHA256 answers as the Rust does" {
+    for row in hmac_rows() {
+        let f = cells(row)
+        let (key, data, tag) = (hex(f[0]), hex(f[1]), hex(f[2]))
+        let m = Hmac.new(key)
+        m.update(data)
+        assert m.finalize() == fixed32(tag)
+        // In pieces, and through the two comparisons.
+        let half = data.len() / 2
+        let m = Hmac.new(key)
+        m.update(data[..half])
+        m.update(data[half..])
+        assert m.verify_slice(tag)
+        let m = Hmac.new(key)
+        m.update(data)
+        assert m.verify_truncated_left(tag[..16])
+    }
+}
+
+priv fn mac_of(key: str, data: str) -> Hmac {
+    let m = Hmac.new(std.bytes.of_str(key))
+    m.update(std.bytes.of_str(data))
+    m
+}
+
+test "a tag that is another's, cut or empty is refused" {
+    let tag = mac_of("k", "d").finalize()
+    assert mac_of("k", "d").verify_slice(tag)
+    assert !mac_of("k", "e").verify_slice(tag)
+    assert !mac_of("l", "d").verify_slice(tag)
+    assert !mac_of("k", "d").verify_slice(tag[..31])
+    assert !mac_of("k", "d").verify_slice([])
+    for i in 0..32 {
+        let other = tag
+        other[i] = other[i] ^ 1
+        assert !mac_of("k", "d").verify_slice(other)
+        assert mac_of("k", "d").verify_truncated_left(tag[..i + 1])
+        assert !mac_of("k", "d").verify_truncated_left(other[..i + 1])
+    }
+    assert !mac_of("k", "d").verify_truncated_left([])
+    let long: Vec<u8> = tag.to_vec()
+    long.push(0)
+    assert !mac_of("k", "d").verify_slice(long)
+    assert !mac_of("k", "d").verify_truncated_left(long)
+}
+
+test "HKDF-SHA256 answers as the Rust does" {
+    for row in hkdf_rows() {
+        let f = cells(row)
+        let want = hex(f[3])
+        let okm: Vec<u8> = Vec.filled(want.len(), 0)
+        hkdf_sha256(hex(f[0]), hex(f[1]), hex(f[2]), mut okm)
+        assert okm == want
+    }
+}
+
+test "HKDF gives 255 blocks and no more" {
+    let h = Hkdf.new([], [1, 2, 3])
+    let most: Vec<u8> = Vec.filled(255 * 32, 0)
+    h.expand([], mut most)?
+    let over: Vec<u8> = Vec.filled(255 * 32 + 1, 0)
+    assert (try h.expand([], mut over)).is_err()
+}
+
+priv fn sealed_with(key: [u8], nonce: [u8; 12], text: [u8]) -> Vec<u8> requires key.len == 16 || key.len == 32 {
+    if key.len() == 32 { return Aes256Gcm.new(fixed32(key)).encrypt(nonce, text) }
+    let k: [u8; 16] = [0; 16]
+    for i in 0..16 { k[i] = key[i] }
+    Aes128Gcm.new(k).encrypt(nonce, text)
+}
+
+priv fn opened_with(key: [u8], nonce: [u8; 12], sealed: [u8]) -> Option<Vec<u8>> requires key.len == 16 || key.len == 32 {
+    if key.len() == 32 { return (try Aes256Gcm.new(fixed32(key)).decrypt(nonce, sealed)).ok() }
+    let k: [u8; 16] = [0; 16]
+    for i in 0..16 { k[i] = key[i] }
+    (try Aes128Gcm.new(k).decrypt(nonce, sealed)).ok()
+}
+
+test "AES-GCM seals as the Rust does, opens its own, and opens nothing changed" {
+    for row in gcm_rows() {
+        let f = cells(row)
+        let (key, given, text, want) = (hex(f[0]), hex(f[1]), hex(f[2]), hex(f[3]))
+        let nonce: [u8; 12] = [0; 12]
+        for i in 0..12 { nonce[i] = given[i] }
+        assert sealed_with(key, nonce, text) == want
+        assert opened_with(key, nonce, want) == .Some(text.clone())
+        for i in 0..want.len() {
+            let bad = want.clone()
+            bad[i] = bad[i] ^ 0x10
+            assert opened_with(key, nonce, bad).is_none()
+        }
+        assert opened_with(key, nonce, want[..want.len() - 1]).is_none()
+        assert opened_with(key, nonce, want[..15]).is_none()
+        assert opened_with(key, nonce, []).is_none()
+        nonce[11] = nonce[11] ^ 1
+        assert opened_with(key, nonce, want).is_none()
+    }
+}
+
+test "bytes are the same or not, whatever their lengths" {
+    assert ct_eq([], [])
+    assert ct_eq([1, 2, 3], [1, 2, 3])
+    assert !ct_eq([1, 2, 3], [1, 2, 4])
+    assert !ct_eq([0, 2, 3], [1, 2, 3])
+    assert !ct_eq([1, 2], [1, 2, 3])
+    assert !ct_eq([], [0])
+}

@@ -1,0 +1,295 @@
+/// Brain Ingest v1: the durable capture ledger (kept across index format
+/// rebuilds). Deduplicates identical captures by (wiki, source,
+/// external_id, content_hash) and tracks unsynthesized raw captures for the
+/// Gardener routine.
+namespace brain
+
+const CAPTURES_LIMIT_DEFAULT: i64 = 50
+const CAPTURES_LIMIT_MAX: i64 = 200
+const GARDENER_SUMMARY_MAX: u64 = 500
+
+fn start_captures() needs { app.Host } fails { base.Oops } {
+    done("CREATE TABLE IF NOT EXISTS captures (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      wiki TEXT NOT NULL,
+      source TEXT NOT NULL,
+      external_id TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      path TEXT NOT NULL UNIQUE,
+      title TEXT NOT NULL,
+      url TEXT,
+      occurred_at TEXT,
+      origin TEXT,
+      commit_sha TEXT NOT NULL,
+      captured_at INTEGER NOT NULL,
+      synthesized_at INTEGER,
+      UNIQUE (wiki, source, external_id, content_hash))", [])?
+    done("CREATE INDEX IF NOT EXISTS captures_pending ON captures (synthesized_at, id) WHERE synthesized_at IS NULL", [])?
+    done("CREATE INDEX IF NOT EXISTS captures_entity ON captures (wiki, source, external_id, id)", [])?
+    // Latest snapshot per (wiki, source, external_id): only the latest snapshot is
+    // indexed in search; older immutable snapshots stay in git/raw for citations.
+    done("CREATE TABLE IF NOT EXISTS latest_captures (
+      wiki TEXT NOT NULL,
+      source TEXT NOT NULL,
+      external_id TEXT NOT NULL,
+      capture_id INTEGER NOT NULL,
+      path TEXT NOT NULL,
+      content_hash TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (wiki, source, external_id))", [])?
+    // Per-run capture timestamp anchor so explicit workflow replays derive the
+    // exact same dated paths as attempt 1 even across a UTC day boundary.
+    done("CREATE TABLE IF NOT EXISTS ingest_runs (
+      run_id INTEGER PRIMARY KEY,
+      captured_at INTEGER NOT NULL,
+      captured_date TEXT NOT NULL)", [])?
+}
+
+@derive(app.Shape) struct Entity { wiki: str, source: str, external_id: str }
+
+/// Whether `path` is an older immutable raw capture superseded by a newer
+/// snapshot of the same (wiki, source, external_id). Older snapshots remain
+/// in git for citations but are excluded from search so stale hits do not
+/// fill the search index cap.
+fn superseded(path: str) -> bool needs { app.Host } fails { base.Oops } {
+    let cap = app.sql("SELECT wiki, source, external_id FROM captures WHERE path = ?", [app.of(path)])?.first<Entity>()? ?? return false
+    let latest = app.sql("SELECT path FROM latest_captures WHERE wiki = ? AND source = ? AND external_id = ?", [app.of(cap.wiki), app.of(cap.source), app.of(cap.external_id)])?.first<Path>()? ?? return false
+    latest.path != path
+}
+
+@derive(app.Shape) struct Ask {
+    index: i64,
+    wiki: str,
+    source: str,
+    @app.Shape(rename: "externalId") external_id: str,
+    @app.Shape(rename: "contentHash") content_hash: str,
+}
+@derive(app.Shape) struct Plan { run: Option<i64>, items: Vec<Ask> }
+@derive(app.Shape) struct Before { path: str, commit: str }
+@derive(app.Shape) struct Planned {
+    @app.Shape(rename: "capturedAt") captured_at: i64,
+    @app.Shape(rename: "capturedDate") captured_date: str,
+    existing: Map<str, Option<Before>>,
+}
+@derive(app.Shape) struct Anchor { captured_at: i64, captured_date: str }
+@derive(app.Shape) struct Committed { path: str, commit_sha: str }
+
+/// Helper mutation for `ingest`: pins capturedAt/capturedDate per run_id (so
+/// explicit workflow replays derive identical filenames even across midnight)
+/// and checks which prepared items already exist in `captures`.
+fn ingest_plan(it: Plan, _: app.Call) -> Planned needs { app.Host } fails { base.Oops } {
+    let now = app.now()
+    let anchor = Anchor { captured_at: now, captured_date: day_of(now) }
+    if it.run is .Some(run) && run >= 1 {
+        done("INSERT OR IGNORE INTO ingest_runs (run_id, captured_at, captured_date) VALUES (?, ?, ?)", [app.of(run), app.of(anchor.captured_at), app.of(anchor.captured_date)])?
+        let pinned = app.sql("SELECT captured_at, captured_date FROM ingest_runs WHERE run_id = ?", [app.of(run)])?.first<Anchor>()?
+        if pinned is .Some(first) { anchor = first }
+    }
+    let existing: Map<str, Option<Before>> = Map.new()
+    for item in it.items {
+        let row = app.sql("SELECT path, commit_sha FROM captures WHERE wiki = ? AND source = ? AND external_id = ? AND content_hash = ?", [
+            app.of(item.wiki), app.of(item.source), app.of(item.external_id), app.of(item.content_hash),
+        ])?.first<Committed>()?
+        existing.insert("${item.index}", row.map({ move r => Before { path: r.path, commit: r.commit_sha } }))
+    }
+    Planned { captured_at: anchor.captured_at, captured_date: anchor.captured_date.clone(), existing }
+}
+
+/// A committed capture, to be written down.
+@derive(app.Shape) struct Capture {
+    wiki: str,
+    source: str,
+    @app.Shape(rename: "externalId") external_id: str,
+    @app.Shape(rename: "contentHash") content_hash: str,
+    path: str,
+    title: str,
+    url: Option<str>,
+    @app.Shape(rename: "occurredAt") occurred_at: Option<str>,
+    origin: Option<str>,
+    commit: str,
+}
+@derive(app.Shape) struct Record { @app.Shape(rename: "capturedAt") captured_at: i64, items: Vec<Capture> }
+@derive(app.Shape) struct Recorded {
+    /// By a capture's path, the older snapshot it stands for now.
+    superseded: Map<str, Option<str>>,
+    @app.Shape(rename: "supersededPaths") superseded_paths: Vec<str>,
+}
+@derive(app.Shape) struct Id { id: i64 }
+@derive(app.Shape) struct Latest { capture_id: i64, path: str, updated_at: i64 }
+
+/// The paths this recording took out of search, each once, all at one generation.
+struct Evicted { gen: Option<i64>, paths: Vec<str> }
+
+fn Evicted.evict(mut e: Evicted, path: str) needs { app.Host } fails { base.Oops } {
+    let gen = match e.gen { .Some(gen) => gen, .None => bump("gen")? }
+    e.gen = .Some(gen)
+    dirty(path, gen)?
+    if !seq.has(e.paths, path) { e.paths.push(path.clone()) }
+}
+
+/// Helper mutation for `ingest`: records committed captures atomically,
+/// advances `latest_captures` monotonically (never rolling back to an older
+/// or already-recorded snapshot), and marks superseded snapshot paths `dirty`
+/// so `changed` removes stale snapshots from the search index.
+fn ingest_record(it: Record, _: app.Call) -> Recorded needs { app.Host } fails { base.Oops } {
+    let superseded: Map<str, Option<str>> = Map.new()
+    let evicted = Evicted { gen: .None, paths: [] }
+    for item in it.items {
+        let was = record(item, it.captured_at, mut evicted)?
+        superseded.insert(item.path.clone(), was)
+    }
+    Recorded { superseded, superseded_paths: evicted.paths.clone() }
+}
+
+/// One capture; the path of the snapshot it supersedes.
+fn record(item: Capture, captured_at: i64, mut evicted: Evicted) -> Option<str> needs { app.Host } fails { base.Oops } {
+    let existing = app.sql("SELECT id, path FROM captures WHERE wiki = ? AND source = ? AND external_id = ? AND content_hash = ?", [
+        app.of(item.wiki), app.of(item.source), app.of(item.external_id), app.of(item.content_hash),
+    ])?.first<Id>()?
+    // Already recorded: never roll back `latest_captures` to an older snapshot.
+    if existing.is_some() { return .None }
+    let id = app.sql("INSERT INTO captures (wiki, source, external_id, content_hash, path, title, url, occurred_at, origin, commit_sha, captured_at, synthesized_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+           ON CONFLICT DO NOTHING RETURNING id", [
+        app.of(item.wiki), app.of(item.source), app.of(item.external_id), app.of(item.content_hash), app.of(item.path),
+        app.of(item.title), app.of(item.url), app.of(item.occurred_at), app.of(item.origin), app.of(item.commit), app.of(captured_at),
+    ])?.first<Id>()? ?? return .None
+    let entity = [app.of(item.wiki), app.of(item.source), app.of(item.external_id)]
+    let prev = app.sql("SELECT capture_id, path, updated_at FROM latest_captures WHERE wiki = ? AND source = ? AND external_id = ?", entity)?.first<Latest>()?
+    let before: Option<str> = .None
+    if prev is .Some(latest) {
+        // A delayed recording with an older timestamp must not roll back an
+        // already-recorded newer latest snapshot; instead mark this older path
+        // dirty so the search index evicts it as superseded. A genuinely newer
+        // snapshot recovered from git after an interruption has
+        // `capturedAt >= prev.updated_at` and advances `latest_captures`.
+        let older = captured_at < latest.updated_at || latest.capture_id >= id.id
+        if latest.path != item.path {
+            evicted.evict(if older { item.path } else { latest.path })?
+            before = .Some(latest.path.clone())
+        }
+        if older { return .None }
+    }
+    done("INSERT INTO latest_captures (wiki, source, external_id, capture_id, path, content_hash, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (wiki, source, external_id) DO UPDATE SET
+           capture_id = excluded.capture_id, path = excluded.path, content_hash = excluded.content_hash, updated_at = excluded.updated_at", [
+        app.of(item.wiki), app.of(item.source), app.of(item.external_id), app.of(id.id), app.of(item.path), app.of(item.content_hash), app.of(captured_at),
+    ])?
+    before
+}
+
+@derive(app.Shape) struct List {
+    wiki: Option<str>,
+    source: Option<str>,
+    after: Option<i64>,
+    limit: Option<i64>,
+    @app.Shape(rename: "includeSynthesized") include_synthesized: Option<bool>,
+}
+@derive(app.Shape) struct CaptureRow {
+    id: i64, wiki: str, source: str, external_id: str, content_hash: str, path: str, title: str, url: Option<str>, occurred_at: Option<str>,
+    origin: Option<str>, commit_sha: str, captured_at: i64, synthesized_at: Option<i64>, latest_path: Option<str>,
+}
+@derive(app.Shape) struct Listed {
+    id: i64,
+    wiki: str,
+    source: str,
+    @app.Shape(rename: "externalId") external_id: str,
+    path: str,
+    title: str,
+    url: Option<str>,
+    @app.Shape(rename: "occurredAt") occurred_at: Option<str>,
+    origin: Option<str>,
+    @app.Shape(rename: "contentHash") content_hash: str,
+    commit: str,
+    @app.Shape(rename: "capturedAt") captured_at: i64,
+    @app.Shape(rename: "synthesizedAt") synthesized_at: Option<i64>,
+    latest: bool,
+    @app.Shape(rename: "supersededBy") superseded_by: Option<str>,
+}
+@derive(app.Shape) struct Captures { captures: Vec<Listed>, pending: i64, more: bool }
+
+fn listed(r: CaptureRow) -> Listed {
+    let latest = (r.latest_path.clone() ?? "") == r.path
+    Listed {
+        id: r.id, wiki: r.wiki.clone(), source: r.source.clone(), external_id: r.external_id.clone(), path: r.path.clone(), title: r.title.clone(),
+        url: r.url.clone(), occurred_at: r.occurred_at.clone(), origin: r.origin.clone(), content_hash: r.content_hash.clone(), commit: r.commit_sha.clone(),
+        captured_at: r.captured_at, synthesized_at: r.synthesized_at, latest, superseded_by: if latest { .None } else { r.latest_path.clone() },
+    }
+}
+
+/// `clauses` and `binds`, narrowed to a wiki and a source where one is named.
+fn narrowed(mut clauses: Vec<str>, mut binds: Vec<app.Bind>, table: str, wiki: Option<str>, source: Option<str>) {
+    if wiki is .Some(w) { clauses.push("${table}wiki = ?"); binds.push(app.of(w)) }
+    if source is .Some(s) { clauses.push("${table}source = ?"); binds.push(app.of(s)) }
+}
+
+/// Gardener read query: lists unsynthesized captures (or all captures when
+/// `includeSynthesized: true`), ordered oldest first with cursor pagination.
+fn pending_captures(it: List, _: app.Call) -> Captures needs { app.Host } fails { base.Oops } {
+    let bounded = std.num.clamp(it.limit ?? CAPTURES_LIMIT_DEFAULT, 1, CAPTURES_LIMIT_MAX)
+    let clauses: Vec<str> = ["c.id > ?"]
+    let binds: Vec<app.Bind> = [app.of(std.num.max(it.after ?? 0, 0))]
+    if !(it.include_synthesized ?? false) { clauses.push("c.synthesized_at IS NULL") }
+    narrowed(mut clauses, mut binds, "c.", it.wiki, it.source)
+    binds.push(app.of(bounded + 1))
+    let rows = app.sql("SELECT c.id, c.wiki, c.source, c.external_id, c.content_hash, c.path, c.title, c.url,
+                c.occurred_at, c.origin, c.commit_sha, c.captured_at, c.synthesized_at,
+                l.path AS latest_path
+         FROM captures c
+         LEFT JOIN latest_captures l ON l.wiki = c.wiki AND l.source = c.source AND l.external_id = c.external_id
+         WHERE ${app.joined(clauses, " AND ")}
+         ORDER BY c.id ASC LIMIT ?", binds)?.all<CaptureRow>()?
+    let more = rows.len().to_i64() > bounded
+    let captures: Vec<Listed> = []
+    for r in rows { if captures.len().to_i64() < bounded { captures.push(listed(r)) } }
+    let counted: Vec<str> = ["synthesized_at IS NULL"]
+    let counts: Vec<app.Bind> = []
+    narrowed(mut counted, mut counts, "", it.wiki, it.source)
+    Captures { captures, pending: count("SELECT COUNT(*) AS n FROM captures WHERE ${app.joined(counted, " AND ")}", counts)?, more }
+}
+
+@derive(app.Shape) struct Ack {
+    ids: Option<Vec<i64>>,
+    paths: Option<Vec<str>>,
+    @app.Shape(rename: "upToId") up_to_id: Option<i64>,
+    wiki: Option<str>,
+    source: Option<str>,
+    synthesized: Option<bool>,
+    summary: Option<str>,
+}
+@derive(app.Shape) struct Acked { updated: i64, remaining: i64 }
+
+/// Marks what `where` names, unless it is so already; how many it marked.
+fn stamp(at: Option<i64>, clause: str, move what: app.Bind) -> i64 needs { app.Host } fails { base.Oops } {
+    app.sql("UPDATE captures SET synthesized_at = ? WHERE $clause = ? AND ((? IS NOT NULL AND synthesized_at IS NULL) OR (? IS NULL AND synthesized_at IS NOT NULL)) RETURNING id", [app.of(at), what, app.of(at), app.of(at)])?.len()?.to_i64()
+}
+
+/// Gardener acknowledgement mutation: marks captures as synthesized (or
+/// clears synthesized_at when `synthesized: false`), and records
+/// `lastGardenedAt` / `lastSummary` on the brain's Gardener state.
+fn ack_captures(it: Ack, _: app.Call) -> Acked needs { app.Host } fails { base.Oops } {
+    let synthesized = it.synthesized ?? true
+    let summary = app.cut(clean_line(it.summary.clone() ?? ""), GARDENER_SUMMARY_MAX)
+    let ids = it.ids.clone() ?? []
+    let paths = it.paths.clone() ?? []
+    if ids.is_empty() && paths.is_empty() && it.up_to_id.is_none() && !(synthesized && !summary.is_empty()) {
+        fail base.oops("ack_captures requires ids, paths, upToId, or summary")
+    }
+    let now = app.now()
+    let at: Option<i64> = if synthesized { .Some(now) } else { .None }
+    let updated = 0i64
+    for id in ids { updated += stamp(at, "id", move app.of(id))? }
+    for p in paths { updated += stamp(at, "path", move app.of(p))? }
+    if it.up_to_id is .Some(up_to) {
+        let clauses: Vec<str> = ["id <= ?", if synthesized { "synthesized_at IS NULL" } else { "synthesized_at IS NOT NULL" }]
+        let binds: Vec<app.Bind> = [app.of(at), app.of(up_to)]
+        narrowed(mut clauses, mut binds, "", it.wiki, it.source)
+        updated += app.sql("UPDATE captures SET synthesized_at = ? WHERE ${app.joined(clauses, " AND ")} RETURNING id", binds)?.len()?.to_i64()
+    }
+    if synthesized && (updated > 0 || !summary.is_empty()) {
+        let said = if summary.is_empty() { "Synthesized $updated capture${if updated == 1 { "" } else { "s" }}" } else { summary }
+        keep_gardener(Gardener { last_gardened_at: .Some(now), last_summary: .Some(said), ..gardener()? })?
+    }
+    Acked { updated, remaining: count("SELECT COUNT(*) AS n FROM captures WHERE synthesized_at IS NULL", [])? }
+}

@@ -1,0 +1,7 @@
+/// `fpac-format` (github fpac, 61c454c, crates/format): what a computer's
+/// disk is in the store, its bytes written and read.
+///
+/// UNAUDITED. The seals (seal.blood) are AES-256-GCM-SIV from
+/// `fragment.crypto`, which nobody has reviewed: this is an experiment and
+/// must not guard anything real.
+Package { name: "fpac_format", caps: [], deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }, Dep { name: "fragment.crypto", source: .Path { path: "../crypto" } }] }

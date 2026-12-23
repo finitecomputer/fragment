@@ -1,0 +1,50 @@
+/// `{:?}` of what holds texts, as Rust writes it (`quoted` is one text's).
+namespace base
+
+/// `format!("{xs:?}")` of a list: `["a", "b"]`.
+pub fn quoted_all(xs: [str]) -> str {
+    "[${std.text.join([quoted(x) for x in xs], ", ")}]"
+}
+
+/// `format!("{o:?}")` of an Option: `Some("a")` or `None`.
+pub fn quoted_some(o: Option<str>) -> str {
+    match o {
+        .Some(x) => "Some(${quoted(x)})",
+        .None => "None",
+    }
+}
+
+/// `format!("{d:?}")` of a Duration, never negative: `30s`, `1.5s`, `20ms`.
+pub fn quoted_time(d: std.time.Duration) -> str requires d.ns >= 0 {
+    let ns = d.ns.to_u64()
+    if ns >= 1_000_000_000 { return tail_cut(ns, 1_000_000_000, "s") }
+    if ns >= 1_000_000 { return tail_cut(ns, 1_000_000, "ms") }
+    if ns >= 1_000 { return tail_cut(ns, 1_000, "µs") }
+    "${ns}ns"
+}
+
+/// `ns` in `unit`s, its decimals as far as they are not 0.
+priv fn tail_cut(ns: u64, unit: u64, word: str) -> str {
+    let rest = ns % unit
+    if rest == 0 { return "${ns / unit}$word" }
+    // the unit's digits after its 1 are the places: `unit + rest` shows them all
+    let digits = "${unit + rest}"
+    "${ns / unit}.${trim_end(digits[1..digits.len()], "0")}$word"
+}
+
+/// `format!("{:.1?}", Duration::from_nanos(ns))`: `1.2s`, `350.0ms`, to a
+/// tenth, a half to the even one.
+pub fn short_time(ns: u64) -> str {
+    if ns >= 1_000_000_000 { return tenth(ns, 1_000_000_000, "s") }
+    if ns >= 1_000_000 { return tenth(ns, 1_000_000, "ms") }
+    if ns >= 1_000 { return tenth(ns, 1_000, "µs") }
+    "$ns.0ns"
+}
+
+priv fn tenth(ns: u64, unit: u64, word: str) -> str {
+    let step = unit / 10
+    let (down, rest) = (ns / step, ns % step)
+    let up = rest * 2 > step || (rest * 2 == step && down % 2 == 1)
+    let n = if up { down + 1 } else { down }
+    "${n / 10}.${n % 10}$word"
+}

@@ -1,0 +1,66 @@
+/// Offers (docs/billing.md, "The model"; the security audit's H1): nobody
+/// joins an org, or takes an admin's place in one, without their own yes.
+/// An org's admin offers a seat, an admin's place, or both, to an email
+/// (seats.rs), one of its own members' too; the row waits on it with no
+/// person (`org_members.person` NULL), and a paid seat offered bills from
+/// the offer (decision 52). Whoever signs in with that email, verified,
+/// sees it (`GET /api/seat`'s `offered`, with its org's name and who
+/// offered it), and accepts it while its org pays (an operator's comp
+/// stands alone), which makes them its person, or merges it into their own
+/// row in that org, or declines it, which removes it. Signing in attaches
+/// nothing.
+///
+/// One function writes a row's person, `enroll`, and each caller names the
+/// yes it acts on (`Yes`): the person's accept; their own Checkout, paid,
+/// whose org it makes (billing.rs); or an operator's comp of a person
+/// (orgs.rs; operators are trusted). An org's members given a seat need no
+/// offer: they are in it by their yes, and leave it by their own (`leave`,
+/// or stepping down as its admin).
+///
+/// Accepting while in another org is a move, one of the departures `depart`
+/// makes (`fragment_core::org::departing`): alone there (offers aside), that
+/// org ends with them, its offers withdrawn; else they go, unless they are
+/// its last admin while other people are in it, or pay for it while its
+/// subscription lives (they cancel it first). Their old seat goes with
+/// their old row.
+namespace fragment.cell.registry.offers
+
+/// `POST /orgs/offers/accept`: the asker accepts an offer to an email of
+/// theirs. Answers their seat as it is then; accepted already, the same.
+@derive(std.Json, shape.Serde)
+pub struct AcceptOffer {
+    pub by: fragment.cell.registry.calls.By,
+    pub offer: str,
+}
+
+pub const AcceptOffer.PATH: str = "/orgs/offers/accept"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.MySeat> for AcceptOffer {
+    fn path(_c: Self) -> str { AcceptOffer.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.MySeat) -> fragment.proto.org.MySeat fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /orgs/offers/decline`: the asker declines an offer to an email of
+/// theirs: it goes. One that is none (declined already) is 404.
+@derive(std.Json, shape.Serde)
+pub struct DeclineOffer {
+    pub by: fragment.cell.registry.calls.By,
+    pub offer: str,
+}
+
+pub const DeclineOffer.PATH: str = "/orgs/offers/decline"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.MySeat> for DeclineOffer {
+    fn path(_c: Self) -> str { DeclineOffer.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.MySeat) -> fragment.proto.org.MySeat fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /orgs/leave`: a seat's holder who is no admin leaves their org.
+@derive(std.Json, shape.Serde)
+pub struct LeaveOrg {
+    pub by: fragment.cell.registry.calls.By,
+}
+
+pub const LeaveOrg.PATH: str = "/orgs/leave"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.MySeat> for LeaveOrg {
+    fn path(_c: Self) -> str { LeaveOrg.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.MySeat) -> fragment.proto.org.MySeat fails { fragment.cell.error.CellError } { answer }
+}

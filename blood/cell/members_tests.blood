@@ -1,0 +1,42 @@
+/// What of a membership is reckoned without its runtime: `blood test cell -k "members:"`.
+namespace fragment.cell.members
+
+test "members: an invite to someone in it already says how to change them" {
+    assert already_in("a@x.test", fragment.proto.Role.Owner) == "a@x.test owns it"
+    assert already_in("a@x.test", fragment.proto.Role.Editor) == "a@x.test is in it already, as an editor: a role changes with PUT members/a@x.test (`fragment members role`), not an invite"
+    assert already_in("a@x.test", fragment.proto.Role.Viewer).contains("as a viewer:")
+}
+
+test "members: a refusal is the owners mistake, anyone elses reach" {
+    assert refusal(true, "why").code == fragment.proto.ErrorCode.InvalidRequest && refusal(false, "why").code == fragment.proto.ErrorCode.Forbidden
+}
+
+test "members: a members row" {
+    let m = member_json(js.parse(r#"{"principal":"anon:a","role":"editor","added_by":"anon:b","added_at":5,"kind":"agent","owner":"npub1o"}"#)?)?
+    assert m.principal == "anon:a" && m.role == fragment.proto.Role.Editor && m.added_at == 5 && m.kind == .Some(fragment.proto.IdentityKind.Agent) && m.owner == .Some("npub1o")
+    for bad in [r#"{"role":"editor","added_by":"b"}"#, r#"{"principal":"a","role":"wat","added_by":"b"}"#, r#"{"principal":"a","role":"editor"}"#] {
+        assert (try member_json(js.parse(bad)?)).is_err()
+    }
+    let i = invite_json(js.parse(r#"{"email":"a@x.test","role":"editor","expires_at":7,"created_by":"anon:b"}"#)?)
+    assert i.email == "a@x.test" && i.role == fragment.proto.Role.Editor && i.expires_at == 7 && i.created_by == "anon:b"
+    assert in_with(js.text("editor")) && in_with(js.text("viewer")) && !in_with(js.text("owner")) && !in_with(.Null)
+}
+
+test "members: a secrets hosts are named once each, sorted, at least one" {
+    assert secret_hosts(["b.example.com", "A.example.com", "b.example.com"])? == ["a.example.com", "b.example.com"]
+    assert (try secret_hosts([])) is .Err(e) && e.message().starts_with("a secret names the hosts it may go to")
+    let many = Vec<str>.new()
+    for i in 0..fragment.proto.limits.SECRET_HOSTS_MAX + 1 {
+        many.push("h$i.example.com")
+    }
+    assert (try secret_hosts(many)) is .Err(e) && e.message() == "a secret goes to at most ${fragment.proto.limits.SECRET_HOSTS_MAX} hosts"
+}
+
+test "members: a face keeps a role for an agent alone, and a chats release for a chat" {
+    let (app, agent, chat) = (fragment.proto.FragmentKind.App, fragment.proto.FragmentKind.Agent, fragment.proto.FragmentKind.Chat)
+    assert face(app, .Some("Notes"), .Some("cook"), .Some("p.png"), true) == r#"{"kind":"app","picture":"p.png","title":"Notes"}"#
+    assert face(agent, .Some("  "), .Some("cook"), .None, true) == r#"{"kind":"agent","role":"cook","title":null}"#
+    assert face(chat, .None, .None, .None, true) == r#"{"chatRelease":true,"kind":"chat","title":null}"#
+    assert face_kind(js.parse(face(agent, .None, .None, .None, false))?) == agent
+    assert face_kind(js.parse(r#"{"kind":"newer"}"#)?) == fragment.proto.FragmentKind.Other && face_kind(js.parse("{}")?) == app
+}

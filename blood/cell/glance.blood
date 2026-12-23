@@ -1,0 +1,335 @@
+/// `GET /api/admin/glance` (docs/api.md, Operators): the operators'
+/// glance at who joined and what runs. The registry answers who joined and
+/// signed in; the deployment's Workers Logs, read through Cloudflare's
+/// Workers Observability with a read-only key (`keys::observability_query`),
+/// answer what runs: computers awake, and computers in trouble, with why a
+/// save failed (`fragment_core::glance`). No person's
+/// object is called. The admin Worker's alone (admin.rs): every
+/// fragment's isolate holds neither this nor the key it reads with.
+///
+/// The page asks again every minute, from each tab and operator open, and
+/// the query API is limited per account, so the logs' numbers are kept in
+/// the Cache API (`caches.default`, this data center's) for a short while
+/// (`core::kept`): its source is the logs, it is let go on its own
+/// (`core::LOGS_KEPT_MS`, its `max-age`), and a read past
+/// `core::LOGS_FRESH_MS` is read again. A kept read is always answered
+/// with when it was read (`at`), and, standing in for a newer read that
+/// failed, with why (`whyKept`), so no age hides a problem. The registry's
+/// numbers are read every load. A cache that keeps nothing (a node
+/// without one) makes every load read, as before.
+namespace fragment.cell.glance
+
+/// What the logs said, before the registry names whose each computer is:
+/// kept in the cache as it is, with when it was read (`keep`).
+@derive(shape.Serde)
+priv struct Read {
+    priv awake_now: u64,
+    priv awake_today: u64,
+    /// The computers awake in the last week (at most `core::GROUPS_MAX`).
+    priv awake_week: Vec<str>,
+    priv trouble: Vec<(str, fragment.proto.org.TroubleKind, u64)>,
+    /// Each computer's newest failed save's reason, and when, of the lines
+    /// read (`core::whys_of`), or why they were not read.
+    priv whys: Result<Vec<(str, i64, str)>, str>,
+}
+
+impl std.Json for Read {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("awake_now", x.awake_now)
+        o.field("awake_today", x.awake_today)
+        o.field("awake_week", x.awake_week)
+        o.field("trouble", js.threes(x.trouble))
+        o.field("whys", match x.whys {
+            .Ok(whys) => js.obj([("Ok", js.threes(whys))]),
+            .Err(why) => js.obj([("Err", js.text(why))]),
+        })
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Read.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        Read {
+            awake_now: f.need("awake_now")?,
+            awake_today: f.need("awake_today")?,
+            awake_week: f.need("awake_week")?,
+            trouble: js.read_threes(f.need<std.json.Value>("trouble")?)?,
+            whys: read_whys(f.need<std.json.Value>("whys")?)?,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Read")
+    }
+}
+
+/// A `Result` as serde writes one: `{"Ok": …}` or `{"Err": …}`.
+priv fn read_whys(v: std.json.Value) -> Result<Vec<(str, i64, str)>, str> fails { std.json.Bad } {
+    if (try v.get("Ok")) is .Ok(whys) {
+        return .Ok(js.read_threes(whys)?)
+    }
+    .Err(js.at(v, "Err").as_str() ?? fail js.missing("Ok or Err"))
+}
+
+/// The glance now, the day starting at the operator's `dayStart`.
+pub fn glance(env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url) -> fragment.proto.org.AdminGlance needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let named: Option<i64> = .None
+    for (k, v) in forms.of_url(url) {
+        if k == "dayStart" {
+            named = .Some(nums.read_i64(v) ?? fail fragment.cell.error.CellError.invalid("dayStart is the start of today, in ms"))
+            break
+        }
+    }
+    let day_start = fragment.core.glance.day_start(named, now) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+    let said: Result<(Read, i64, Option<str>), Option<str>> = match cfg.observability {
+        .None => .Err(.None),
+        .Some(o) => match (try logs(env, o, now, day_start)) {
+            .Ok(said) => .Ok(said),
+            .Err(e) => .Err(.Some(e.says)),
+        },
+    }
+    // the computers in trouble, each once, for the registry to say whose
+    let computers: sorted.Set<str> = sorted.Set.new()
+    if said is .Ok(read) {
+        for t in read.0.trouble {
+            let _ = computers.insert(t.0.clone())
+        }
+    }
+    let g = fragment.cell.admin.reads.glanced(env, now, day_start, computers.list())?
+    let new_people = g.new_people
+    if said is .Ok(read) {
+        for i in 0..new_people.len() {
+            let computer = new_people[i].computer
+            new_people[i].computer_up = .Some(read.0.awake_week.any({ c => c == computer }))
+        }
+    }
+    let logs = match said {
+        .Err(.None) => fragment.proto.org.GlanceLogs.NotConfigured,
+        .Err(.Some(why)) => fragment.proto.org.GlanceLogs.Failed { why },
+        .Ok(read) => told(read.0, read.1, read.2, g.owners),
+    }
+    fragment.proto.org.AdminGlance { at: now, signups: g.signups, signed_in: g.signed_in, new_people, logs }
+}
+
+/// The logs' numbers as the glance answers them, each computer in trouble
+/// with whose it is (`owners`).
+priv fn told(r: Read, at: i64, why_kept: Option<str>, owners: [(str, str, Option<str>)]) -> fragment.proto.org.GlanceLogs {
+    let whys: Vec<(str, i64, str)> = []
+    let why_unread: Option<str> = .None
+    match r.whys {
+        .Ok(read) => { whys = read.clone() }
+        .Err(why) => { why_unread = .Some(why.clone()) }
+    }
+    let trouble: Vec<fragment.proto.org.GlanceTrouble> = []
+    for said in r.trouble {
+        let (computer, kind, lines) = (said.0.clone(), said.1, said.2)
+        let npub: Option<str> = .None
+        let email: Option<str> = .None
+        if seq.find(owners, { o => o.0 == computer }) is .Some(owner) {
+            npub = .Some(owner.1.clone())
+            email = owner.2.clone()
+        }
+        let why: Option<fragment.proto.org.TroubleWhy> = .None
+        if kind == .SavesFailing && whys.find({ w => w.0 == computer }) is .Some(newest) {
+            why = .Some(fragment.proto.org.TroubleWhy { at: newest.1, text: newest.2.clone() })
+        }
+        trouble.push(fragment.proto.org.GlanceTrouble { npub, email, computer, kind, lines, why })
+    }
+    fragment.proto.org.GlanceLogs.Read {
+        at,
+        why_kept: why_kept.clone(),
+        why_unread,
+        computers_awake_now: r.awake_now,
+        computers_awake_today: r.awake_today,
+        computers_awake_week: r.awake_week.len(),
+        trouble,
+    }
+}
+
+/// The logs' numbers for the day from `day_start`, when they were read,
+/// and why a newer read failed when they stand in for it: the cache's
+/// while fresh (`core::kept`); else read now, and kept; a read that fails
+/// stands on the cache's older one, if it is still under `LOGS_KEPT_MS`
+/// when the read has failed (a read takes seconds), saying why, or is
+/// that failure. Loads at once each read: the Cache API makes no load
+/// wait for another's (a lock would be a Durable Object's), and each is
+/// still at most `QUERIES_AT_ONCE_MAX` queries at once.
+priv fn logs(env: worker.Env, o: fragment.cell.config.ObservabilityConfig, now: i64, day_start: i64) -> (Read, i64, Option<str>) needs { worker.Host } fails { base.Oops } {
+    let cache = worker.Cache.default()
+    // its shape's version: a shape this release cannot read is no kept read
+    let key = "https://glance.admin.internal/v2/${o.script}/$day_start"
+    let stale: Option<(i64, Read)> = .None
+    if kept(cache, key) is .Some(found) {
+        match fragment.core.glance.kept(found.0, now) {
+            .Fresh => return (found.1, found.0, .None),
+            .Stale => { stale = .Some(found) }
+            .Gone => {}
+        }
+    }
+    match (try read(env, o, now, day_start)) {
+        .Ok(said) => {
+            keep(cache, key, now, said)
+            (said, now, .None)
+        }
+        .Err(e) => {
+            // judged again now: the read took its seconds
+            if stale is .Some(old) && fragment.core.glance.kept(old.0, fragment.cell.js.now_ms()) != fragment.core.glance.Kept.Gone {
+                return (old.1, old.0, .Some(e.message()))
+            }
+            fail base.oops(e.message())
+        }
+    }
+}
+
+/// The read the cache keeps under `key`, and when it was read; none when
+/// it keeps none, or one this release cannot read.
+priv fn kept(cache: worker.Cache, key: str) -> Option<(i64, Read)> needs { worker.Host } {
+    let resp = match (try cache.get(key, true)) {
+        .Ok(.Some(found)) => found,
+        .Ok(.None) => return .None,
+        .Err(_) => {
+            worker.console_error(shape.text(js.obj([("event", js.text("glance.cache-unread"))])))
+            return .None
+        }
+    }
+    let .Ok(body) = (try resp.bytes()) else { return .None }
+    let .Ok(pair) = (try js.parse_bytes(body)) else { return .None }
+    (try js.read_two<i64, Read>(pair)).ok()
+}
+
+/// `read`, kept under `key` from `at`, let go by the cache after
+/// `core::LOGS_KEPT_MS`, unless the cache holds a newer read by then (a
+/// load begun later that finished first): an older read never replaces a
+/// newer one. One not kept is logged: the next load reads again.
+priv fn keep(cache: worker.Cache, key: str, at: i64, read: Read) needs { worker.Host } {
+    if kept(cache, key) is .Some(held) && held.0 > at {
+        return
+    }
+    if (try put(cache, key, at, read)).is_err() {
+        worker.console_error(shape.text(js.obj([("event", js.text("glance.cache-unkept"))])))
+    }
+}
+
+priv fn put(cache: worker.Cache, key: str, at: i64, read: Read) needs { worker.Host } fails { base.Oops } {
+    let resp = worker.Response.ok(shape.text(js.two((at, read.clone()))))?
+    resp.headers().set("cache-control", "max-age=${fragment.core.glance.LOGS_KEPT_MS / 1000}")?
+    cache.put(key, resp)?
+}
+
+/// Every question, `core::QUERIES_AT_ONCE_MAX` at once: what the logs say,
+/// or the first counting question's failure, met as soon as it comes (each
+/// answer read as it arrives, in no order: each question writes its own
+/// part, and `core::troubles` orders the trouble), so no question waits on
+/// a slower one before it, and none is asked after it. Why saves failed is the lines
+/// themselves, which may run past the cell's bound on an answer: its read
+/// failing leaves the rest, and says why (`why_unread`).
+priv fn read(env: worker.Env, o: fragment.cell.config.ObservabilityConfig, now: i64, day_start: i64) -> Read needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // what the lanes share is in a cell of its own: a plain variable that
+    // several branches change is each branch's own copy across a wait
+    let hearing = worker.RefCell.new(Hearing.new())
+    let refused = worker.Channel.new<bool>()
+    // so many ask side by side, each taking the next question as it is
+    // answered; the first refusal is met as it comes, and what is still
+    // asked then is dropped
+    let _ = worker.select(
+        { => refused.next() },
+        { => worker.join_all(seq.range(0, fragment.core.glance.QUERIES_AT_ONCE_MAX), { _ =>
+            // bounded: one answer per question
+            while hearing.with({ mut h => h.next_question() }) is .Some(q) {
+                let answered = try fragment.cell.keys.observability_query(env, o, q.body(o.script, now, day_start))
+                if !hearing.with({ mut h => h.heard(q, answered) }) {
+                    let _ = refused.send(true)
+                }
+            }
+        }) },
+    )
+    let Hearing { said, kinds, refusal, .. } = hearing.release()
+    if refusal is .Some(e) {
+        fail e
+    }
+    said.trouble = fragment.core.glance.troubles(kinds)
+    said
+}
+
+/// What the questions' lanes share: how many are asked, what is heard, and
+/// the first refusal, after which none is asked.
+pub struct Hearing {
+    asked: u64,
+    said: Read,
+    kinds: Vec<(fragment.proto.org.TroubleKind, Vec<(str, u64)>)>,
+    refusal: Option<fragment.cell.error.CellError>,
+}
+
+pub fn Hearing.new() -> Hearing {
+    Hearing { asked: 0, said: Read { awake_now: 0, awake_today: 0, awake_week: [], trouble: [], whys: .Ok([]) }, kinds: [], refusal: .None }
+}
+
+/// The next question to ask; none after the last, or after a refusal.
+pub fn Hearing.next_question(mut me: Hearing) -> Option<fragment.core.glance.Question> {
+    let questions = fragment.core.glance.Question.ALL
+    if me.refusal.is_some() || me.asked >= questions.len() {
+        return .None
+    }
+    let q = questions[me.asked]
+    me.asked += 1
+    .Some(q)
+}
+
+/// An answer heard; whether the read goes on. The first refusal is kept.
+pub fn Hearing.heard(mut me: Hearing, q: fragment.core.glance.Question, answered: Result<std.json.Value, fragment.cell.error.CellError>) -> bool {
+    match (try hear(mut me.said, mut me.kinds, q, answered)) {
+        .Ok(_) => true,
+        .Err(e) => {
+            if me.refusal.is_none() { me.refusal = .Some(e.clone()) }
+            false
+        }
+    }
+}
+
+/// One question's answer, put in its own part of what is read; a counting
+/// question's failure is the read's.
+priv fn hear(mut said: Read, mut kinds: Vec<(fragment.proto.org.TroubleKind, Vec<(str, u64)>)>, q: fragment.core.glance.Question, answered: Result<std.json.Value, fragment.cell.error.CellError>) fails { fragment.cell.error.CellError } {
+    if q == .SaveWhys {
+        said.whys = match answered {
+            .Ok(a) => match (try fragment.core.glance.whys_of(a)) {
+                .Ok(whys) => .Ok(whys),
+                .Err(e) => .Err(unread(q, e).message()),
+            },
+            .Err(e) => .Err(e.message().clone()),
+        }
+        return
+    }
+    let answer = match answered {
+        .Ok(a) => a,
+        .Err(e) => fail e.clone(),
+    }
+    match q {
+        .AwakeNow => { said.awake_now = fragment.core.glance.uniq_of(answer) catch { e => fail unread(q, e) } }
+        .AwakeToday => { said.awake_today = fragment.core.glance.uniq_of(answer) catch { e => fail unread(q, e) } }
+        .AwakeWeek => { said.awake_week = by_computer(q, answer)?.map({ c => c.0.clone() }) }
+        .WontWake => kinds.push((fragment.proto.org.TroubleKind.WontWake, by_computer(q, answer)?)),
+        .SavesFailing => kinds.push((fragment.proto.org.TroubleKind.SavesFailing, by_computer(q, answer)?)),
+        .DiskFilling => kinds.push((fragment.proto.org.TroubleKind.DiskFilling, by_computer(q, answer)?)),
+        .SaveWhys => {}
+    }
+}
+
+priv fn by_computer(q: fragment.core.glance.Question, answer: std.json.Value) -> Vec<(str, u64)> fails { fragment.cell.error.CellError } {
+    fragment.core.glance.by_computer_of(answer) catch { e => fail unread(q, e) }
+}
+
+/// An answer of a shape the question does not have.
+priv fn unread(q: fragment.core.glance.Question, e: base.Oops) -> fragment.cell.error.CellError {
+    let asked = match q {
+        .AwakeNow => "AwakeNow",
+        .AwakeToday => "AwakeToday",
+        .AwakeWeek => "AwakeWeek",
+        .WontWake => "WontWake",
+        .SavesFailing => "SavesFailing",
+        .DiskFilling => "DiskFilling",
+        .SaveWhys => "SaveWhys",
+    }
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "Workers Observability, $asked: ${e.says}")
+}

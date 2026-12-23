@@ -1,0 +1,12 @@
+/// What a fragment's own code is written against: its operations, its
+/// SQLite, what it publishes, its files and its search. `README.md` says how
+/// an app is written, built and run; `js/app.mjs` is its JavaScript half.
+///
+/// Whoever depends on it writes `Dep { name: "fragment.app", source: .Path {
+/// path: "../../app" }, allow_ffi: true }`.
+Package {
+    name: "fragment.app",
+    caps: [],
+    deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }],
+    ffi: Ffi { symbols: ["a_*"] },
+}

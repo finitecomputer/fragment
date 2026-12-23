@@ -1,0 +1,242 @@
+/// An account's ways in: its enrolling, its sign-ins, another passkey, and
+/// a lost one's recovery.
+namespace fragment.identity_door.passkeys
+
+// ---- enrolling: an invite's new account and its first passkey
+
+pub fn Passkeys.enroll_begin(me: Passkeys, invite: str, now_s: i64) -> (str, std.json.Value) needs { os.All } fails { PasskeyError } {
+    let email = me.invite_email(invite, now_s)?
+    if me.state()?.by_email(email).is_some() {
+        fail .Refused("that email already has an account: sign in with its passkey")
+    }
+    let account = fragment.identity_door.Uuid.new_v4()
+    let (options, reg) = me.webauthn.start_passkey_registration(account, email, email, .None) catch { e => fail webauthn_error(e) }
+    let flow = me.seal(Flow.Enroll { invite_sha256: sha256_hex(invite), email, account, reg }, now_s)?
+    (flow, options)
+}
+
+/// The new account, made, its one passkey the one just made and its
+/// backup key the one `backup` offers, signed for this flow: both in one
+/// change, or nothing. Its flow is spent with its invite: the same
+/// answer again finds no invite.
+pub fn Passkeys.enroll_finish(me: Passkeys, flow: str, credential: fragment.identity_door.webauthn.RegisterPublicKeyCredential, backup: fragment.identity_door.passkeys.backup.Offered, now_s: i64) needs { os.All } fails { PasskeyError } {
+    let (_, .Enroll { invite_sha256, email, account, reg }) = me.open(flow, now_s)? else {
+        fail .Refused("this is not an enrollment: start again")
+    }
+    let backup = offered_key(backup, fragment.identity_door.passkeys.backup.Purpose.Enroll, flow, now_s)?
+    let passkey = me.webauthn.finish_passkey_registration(credential, reg) catch { _ => fail .Refused("that passkey was not made for this enrollment") }
+    let withdrawn = me.change({ mut st => enrolled(mut st, invite_sha256, email, account, passkey, backup, now_s)? })?
+    // its id, never its email: the door's log names no one
+    if (try me.state()) is .Ok(st) && owner(st) is .Some(o) && o.id == account {
+        os.warn("identity-door: account $account enrolled a passkey and a backup key (an invite spent): the home's owner, $withdrawn other open invites withdrawn")
+    } else {
+        os.warn("identity-door: account $account enrolled a passkey and a backup key (an invite spent)")
+    }
+}
+
+/// `enroll_finish`'s change: the invite spent, its account made. How many
+/// other invites were withdrawn.
+priv fn enrolled(mut st: fragment.identity_door.passkeys.store.State, invite_sha256: str, email: str, account: fragment.identity_door.Uuid, passkey: fragment.identity_door.webauthn.Passkey, backup: fragment.identity_door.passkeys.backup.Backup, now_s: i64) -> u64 fails { PasskeyError } {
+    st.prune(now_s)
+    // the invite is spent once, and only for an email still without
+    // an account: two enrollments racing on one invite make one
+    let at = st.invites.find_index({ i => i.token_sha256 == invite_sha256 && i.email == email }) ?? fail .Refused("this invite is used or expired")
+    if st.by_email(email).is_some() {
+        fail .Refused("that email already has an account")
+    }
+    if st.credential_taken(passkey) {
+        fail .Refused("that passkey is another account's")
+    }
+    if removed(st, email) {
+        fail .Refused(REMOVED)
+    }
+    let _ = st.invites.try_remove(at)
+    st.accounts.push(fragment.identity_door.passkeys.store.Account { id: account, email: email.clone(), created_at_s: now_s, passkeys: [passkey.clone()], spent: [], backup: .Some(backup.clone()) })
+    // the home's first account is its owner: every invite still
+    // open was made before it had one, and goes
+    st.withdraw_unowned()
+}
+
+// ---- signing in for the platform
+
+pub fn Passkeys.signin_begin(me: Passkeys, begun: fragment.identity_door.state.Begun, email: str, now_s: i64) -> (str, std.json.Value) needs { os.All } fails { PasskeyError } {
+    let a = me.account(me.state()?, email)?
+    let (options, auth) = me.webauthn.start_passkey_authentication(a.passkeys) catch { e => fail webauthn_error(e) }
+    let flow = me.seal(Flow.SignIn { begun: begun.clone(), account: a.id, auth }, now_s)?
+    (flow, options)
+}
+
+/// The account's own passkey answered: the person, and the round trip
+/// back to the platform.
+pub fn Passkeys.signin_finish(me: Passkeys, flow: str, credential: fragment.identity_door.webauthn.PublicKeyCredential, now_s: i64) -> (fragment.identity_door.state.Begun, fragment.identity_door.person.Person) needs { os.All } fails { PasskeyError } {
+    let (spent, .SignIn { begun, account, auth }) = me.open(flow, now_s)? else {
+        fail .Refused("this is not a sign-in: start again")
+    }
+    let (a, _) = me.prove(spent, account, credential, auth, now_s)?
+    (begun, me.person(a))
+}
+
+/// Checks an assertion of one of `account`'s passkeys, spends its flow
+/// into the account (`spend`), and keeps the passkey's counter, all in
+/// one change of the state: the account as it is now. `webauthn`
+/// checks the counter against the flow's snapshot of the passkeys; it
+/// is checked again here against the passkey as it is now, since two
+/// flows begun together share a snapshot. The account, and which of its
+/// passkeys answered.
+pub fn Passkeys.prove(me: Passkeys, flow: fragment.identity_door.passkeys.store.Spent, account: fragment.identity_door.Uuid, credential: fragment.identity_door.webauthn.PublicKeyCredential, auth: fragment.identity_door.webauthn.PasskeyAuthentication, now_s: i64) -> (fragment.identity_door.passkeys.store.Account, Vec<u8>) needs { os.All } fails { PasskeyError } {
+    let result = me.answered(credential, auth)?
+    let a = me.change({ mut st => proves(mut st, flow, account, result, now_s)? })?
+    (a, result.cred_id)
+}
+
+/// `prove`'s first half: the assertion, checked against the flow's
+/// snapshot of the account's passkeys.
+pub fn Passkeys.answered(me: Passkeys, credential: fragment.identity_door.webauthn.PublicKeyCredential, auth: fragment.identity_door.webauthn.PasskeyAuthentication) -> fragment.identity_door.webauthn.AuthenticationResult fails { PasskeyError } {
+    me.webauthn.finish_passkey_authentication(credential, auth) catch { _ => fail .Refused("that passkey did not answer for this account") }
+}
+
+/// `prove`'s second half, in a change of the state, which may go on to
+/// change the account proved (`replaced`) or the whole state (`owned`): the
+/// account as it is now. (The Rust's `prove_then` and `proved` take the rest
+/// of the change as a closure.)
+priv fn proves(mut st: fragment.identity_door.passkeys.store.State, flow: fragment.identity_door.passkeys.store.Spent, account: fragment.identity_door.Uuid, result: fragment.identity_door.webauthn.AuthenticationResult, now_s: i64) -> fragment.identity_door.passkeys.store.Account fails { PasskeyError } {
+    let at = st.at_id(account) ?? fail .Refused("that account is gone")
+    let which = st.accounts[at].passkeys.find_index({ p => p.cred_id() == result.cred_id }) ?? fail .Refused("that passkey is no longer this account's")
+    let kept = st.accounts[at].passkeys[which].counter()
+    // as WebAuthn says: a counter at 0 on both sides is a passkey
+    // that keeps none (a synced one); any other must go forward
+    if (result.counter > 0 || kept > 0) && result.counter <= kept {
+        fail .Refused("that passkey's counter went back: it may be a copy")
+    }
+    spend(mut st.accounts[at], flow, now_s)?
+    for i in 0..st.accounts[at].passkeys.len() {
+        let _ = st.accounts[at].passkeys[i].update_credential(result)
+    }
+    st.accounts[at].clone()
+}
+
+// ---- another passkey: approved by one of the account's own
+
+pub fn Passkeys.add_begin(me: Passkeys, email: str, now_s: i64) -> (str, std.json.Value) needs { os.All } fails { PasskeyError } {
+    let a = me.account(me.state()?, email)?
+    add_room(a, now_s)?
+    let (options, auth) = me.webauthn.start_passkey_authentication(a.passkeys) catch { e => fail webauthn_error(e) }
+    (me.seal(Flow.AddProve { account: a.id, auth }, now_s)?, options)
+}
+
+/// The account's own passkey answered: the new passkey's ceremony, its
+/// existing ones excluded (a device makes one per account). Refused
+/// here, before the device makes one, when the door could not keep it
+/// (`add_room`).
+pub fn Passkeys.add_prove(me: Passkeys, flow: str, credential: fragment.identity_door.webauthn.PublicKeyCredential, now_s: i64) -> (str, std.json.Value) needs { os.All } fails { PasskeyError } {
+    let (spent, .AddProve { account, auth }) = me.open(flow, now_s)? else {
+        fail .Refused("this is not a passkey's approval: start again")
+    }
+    let (a, by) = me.prove(spent, account, credential, auth, now_s)?
+    add_room(a, now_s)?
+    let exclude = seq.map(a.passkeys, { p => p.cred_id() })
+    let (options, reg) = me.webauthn.start_passkey_registration(a.id, a.email, a.email, .Some(exclude)) catch { e => fail webauthn_error(e) }
+    (me.seal(Flow.AddMake { account: a.id, by: fragment.identity_door.webauthn.B64 { bytes: by }, reg }, now_s)?, options)
+}
+
+/// The new passkey, kept: its flow spent into the account with it, so
+/// one approval makes one passkey, and only while the passkey that
+/// approved it is still the account's.
+pub fn Passkeys.add_finish(me: Passkeys, flow: str, credential: fragment.identity_door.webauthn.RegisterPublicKeyCredential, now_s: i64) needs { os.All } fails { PasskeyError } {
+    let (spent, .AddMake { account, by, reg }) = me.open(flow, now_s)? else {
+        fail .Refused("this is not a new passkey: start again")
+    }
+    let passkey = me.webauthn.finish_passkey_registration(credential, reg) catch { _ => fail .Refused("that passkey was not made for this account") }
+    me.keep(spent, account, by.bytes, passkey, now_s)?
+    os.warn("identity-door: account $account added a passkey (approved by its own)")
+}
+
+pub fn Passkeys.keep(me: Passkeys, flow: fragment.identity_door.passkeys.store.Spent, account: fragment.identity_door.Uuid, by: Vec<u8>, passkey: fragment.identity_door.webauthn.Passkey, now_s: i64) needs { os.All } fails { PasskeyError } {
+    me.change({ mut st => kept(mut st, flow, account, by, passkey, now_s)? })?
+}
+
+/// `keep`'s change.
+priv fn kept(mut st: fragment.identity_door.passkeys.store.State, flow: fragment.identity_door.passkeys.store.Spent, account: fragment.identity_door.Uuid, by: Vec<u8>, passkey: fragment.identity_door.webauthn.Passkey, now_s: i64) fails { PasskeyError } {
+    if st.credential_taken(passkey) {
+        fail .Refused("that passkey is already an account's")
+    }
+    let at = st.at_id(account) ?? fail .Refused("that account is gone")
+    if !st.accounts[at].passkeys.any({ p => p.cred_id() == by }) {
+        fail .Refused("the passkey that approved this is no longer this account's: start again")
+    }
+    if st.accounts[at].passkeys.len() >= fragment.identity_door.passkeys.store.PASSKEYS_MAX {
+        fail .Refused(FULL)
+    }
+    spend(mut st.accounts[at], flow, now_s)?
+    st.accounts[at].passkeys.push(passkey.clone())
+}
+
+// ---- a lost passkey: the backup key signs for a new one
+
+/// A new passkey's ceremony for `email`'s account, if it has a backup
+/// key and room in its spent list for the recovery's flow.
+pub fn Passkeys.recover_begin(me: Passkeys, email: str, now_s: i64) -> (str, std.json.Value) needs { os.All } fails { PasskeyError } {
+    let a = me.account(me.state()?, email)?
+    if a.backup.is_none() {
+        fail .Refused("this account has no backup key: sign in with a passkey, then save new words")
+    }
+    if is_busy(a, now_s) {
+        fail .Refused(BUSY)
+    }
+    let (options, reg) = me.webauthn.start_passkey_registration(a.id, a.email, a.email, .None) catch { e => fail webauthn_error(e) }
+    (me.seal(Flow.Recover { account: a.id, reg }, now_s)?, options)
+}
+
+/// Whether `signature` (hex) is the account's backup key's, signed for
+/// this recovery, before the browser makes its passkey: a device asked
+/// to make one for words the door then refuses could put it in place of
+/// a passkey of its own that worked. The flow is not spent;
+/// `recover_finish` decides, and checks again.
+pub fn Passkeys.recover_check(me: Passkeys, flow: str, signature: str, now_s: i64) needs { os.All } fails { PasskeyError } {
+    let (_, .Recover { account, .. }) = me.open(flow, now_s)? else {
+        fail .Refused("this is not a recovery: start again")
+    }
+    let st = me.state()?
+    let at = st.at_id(account) ?? fail .Refused("that account is gone")
+    if !signed_recovery(st.accounts[at], flow, signature) {
+        fail .Refused(UNSIGNED)
+    }
+}
+
+/// Whether `signature` (hex) is the account's own backup key's, for the
+/// recovery whose token is `flow`.
+priv fn signed_recovery(a: fragment.identity_door.passkeys.store.Account, flow: str, signature: str) -> bool {
+    let .Some(backup) = a.backup else { return false }
+    let .Some(key) = backup.key() else { return false }
+    fragment.identity_door.passkeys.backup.verify(key, fragment.identity_door.passkeys.backup.Purpose.Recover, flow, signature)
+}
+
+/// The new passkey, kept in place of all of the account's, once its
+/// backup key signed for this flow (`signature`, hex): spent into the
+/// account as a sign-in's is, in one change. The backup key stays.
+pub fn Passkeys.recover_finish(me: Passkeys, flow: str, credential: fragment.identity_door.webauthn.RegisterPublicKeyCredential, signature: str, now_s: i64) needs { os.All } fails { PasskeyError } {
+    let (spent, .Recover { account, reg }) = me.open(flow, now_s)? else {
+        fail .Refused("this is not a recovery: start again")
+    }
+    let passkey = me.webauthn.finish_passkey_registration(credential, reg) catch { _ => fail .Refused("that passkey was not made for this recovery") }
+    let replaced = me.change({ mut st => recovered(mut st, spent, account, passkey, flow, signature, now_s)? })?
+    os.warn("identity-door: account $account recovered by its backup key ($replaced passkeys replaced by a new one)")
+}
+
+/// `recover_finish`'s change: how many passkeys the new one replaced.
+priv fn recovered(mut st: fragment.identity_door.passkeys.store.State, spent: fragment.identity_door.passkeys.store.Spent, account: fragment.identity_door.Uuid, passkey: fragment.identity_door.webauthn.Passkey, flow: str, signature: str, now_s: i64) -> u64 fails { PasskeyError } {
+    if st.accounts.any({ a => a.id != account && a.passkeys.any({ p => p.cred_id() == passkey.cred_id() }) }) {
+        fail .Refused("that passkey is another account's")
+    }
+    let at = st.at_id(account) ?? fail .Refused("that account is gone")
+    // checked by the account's backup key as it is in this change:
+    // new words saved since the recovery began end it
+    if !signed_recovery(st.accounts[at], flow, signature) {
+        fail .Refused(UNSIGNED)
+    }
+    spend(mut st.accounts[at], spent, now_s)?
+    let had = st.accounts[at].passkeys.len()
+    st.accounts[at].passkeys = [passkey.clone()]
+    had
+}
+

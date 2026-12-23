@@ -1,0 +1,6 @@
+namespace fragment.hermes_boot.skill_references
+
+test "paths in prose links and tool calls" {
+    let text = "`references/desktop.md`, [API](references/api.json#scope), file_path=\"references/a-b.md\". Read references/deep/page.md. Generic references/… and references/...; external https://example.com/references/api.md"
+    assert paths(text) == ["references/desktop.md", "references/api.json", "references/a-b.md", "references/deep/page.md"]
+}

@@ -1,0 +1,710 @@
+/// A SimpleX door on the platform (cell/door.mjs, docs/computers.md "F"):
+/// its object starts its container from the door's image; the runner
+/// restores (none: a new door), saves to the bucket and names each save to
+/// its object; a crash starts it again from its newest save, in step; a
+/// save that will not restore is passed over for the one before it; its
+/// saves are kept to the newest three; and a planned stop saves last and
+/// is not started again until asked. Then its connector (templates/simplex)
+/// on a door of its own: its connect starts it, and its owner's message
+/// goes from the door to the connector's inbox and its trigger.
+///
+/// Locally on workerd and Docker, its containers reaching no SimpleX server
+/// (the e2e's reach none), so no link here: SimpleX itself is the lab's
+/// (images/bridge/tests/door.rs). Hosted, on a deployment whose config
+/// names `doors`. Run by name: a local stack builds the door's image for
+/// it alone (devstack::Fleet::doors).
+///
+/// With `simplex-link` named too (`--only simplex-door,simplex-link`; hosted,
+/// a door on Cloudflare's containers), its files against the real thing
+/// (`files_for_real`): a door of the run's linked to a SimpleX app of the
+/// run's on SimpleX's preset servers; the app's voice message, past what
+/// goes inline, reaches the door whole through its XFTP relay, and the
+/// door sends the same bytes back, which the app receives whole. Its
+/// levers alone: no connector, no agent, no model call.
+///
+/// `connector` (in the computers lane, whose stub agent it binds, on a
+/// stack that runs doors: `--only computers,simplex-door`): the SimpleX connector
+/// (templates/simplex) end to end on a door. Its owner's `connect` starts
+/// its life's door; no other fragment's job reaches a
+/// door; bound to the agent, its owner's message as the door's runner
+/// delivers it reaches the connector's inbox, is published there as its
+/// owner's to the agent, whose computer, asleep, wakes and answers; the
+/// answer goes to the door's runner (which has no SimpleX link here, and
+/// says so); its owner's voice message (a file its runner gave the door)
+/// is kept as one of the connector's blobs and published as its
+/// attachment; its agent's reply's file (uploaded there by its agent, a
+/// viewer) is given to the door, which holds those very bytes (hashed
+/// again there); its question to its owner (a card on `work`) starts the
+/// mirror, and no other work of its turns does, and their next message
+/// through the door answers it, once (FIN-747); a delivery without the
+/// inbox's secret is refused, and one once its owner unbound it reaches no
+/// one.
+namespace fragment.e2e.lanes.simplex_door
+
+pub const NAME: str = "simplex-door"
+
+pub fn lever(api: fragment.e2e.api.Api, door: str, op: str, move more: std.json.Value) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let body = js.obj([("door", js.of(door)), ("op", js.of(op))])
+    e2e.extend(mut body, more, "an object")?
+    let r = api.unsigned("POST", "/api/test/door", .Some(body))?
+    if !(r.status == 200) { fail base.oops("the door's $op: $r") }
+    r.body
+}
+
+/// Its state, once `done` holds (within `within`).
+priv fn until(api: fragment.e2e.api.Api, door: str, within: u64, done: |std.json.Value| -> bool) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let t0 = clock.now()
+    // bounded by `within`
+    loop {
+        let s = lever(api, door, "state", js.obj([]))?
+        if done(s) {
+            return s
+        }
+        if !(e2e.since(t0) < within) { fail base.oops("the door is not there within ${e2e.took(within)}: ${std.json.encode(s)}") }
+        e2e.sleep(os.ms(250))
+    }
+}
+
+/// Whether it has ended (cell/door.mjs `/door/end`): its storage gone,
+/// so its every ask but a start is refused (410); and its files left
+/// under its prefix in the bucket.
+priv fn end_of(api: fragment.e2e.api.Api, door: str) -> (bool, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let r = api.unsigned("POST", "/api/test/door", .Some(js.obj([("door", js.of(door)), ("op", js.text("state"))])))?
+    if !(r.status == 200 || r.status == 410) { fail base.oops("the door's state: $r") }
+    (r.status == 410, js.at(lever(api, door, "files", js.obj([]))?, "files").clone())
+}
+
+/// Its end, once it has and its files are gone (within `within`): whether
+/// it ended, and its files left. A door refuses its asks (410) from the
+/// moment its end begins, before its files are deleted.
+pub fn ended(api: fragment.e2e.api.Api, door: str, within: u64) -> (bool, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let t0 = clock.now()
+    // bounded by `within`
+    loop {
+        let (gone, files) = end_of(api, door)?
+        if (gone && (js.array(files) is .Some(x) && x.is_empty())) || e2e.since(t0) >= within {
+            return (gone, files)
+        }
+        e2e.sleep(os.ms(250))
+    }
+}
+
+/// Its runner up, at start `generation` or a later one: an exit Docker
+/// restarts in place (a code of the runner's own) keeps its generation.
+priv fn ready_from(generation: u64, s: std.json.Value) -> bool {
+    js.at(js.at(s, "runner"), "ready") == js.yes(true) && (js.at(js.at(s, "runner"), "generation").as_u64() is .Some(g) && g >= generation) && js.at(js.at(s, "runner"), "generation") == js.at(js.at(s, "door"), "generation")
+}
+
+priv fn generation(s: std.json.Value) -> u64 {
+    (js.at(js.at(s, "door"), "generation").as_u64() ?? 0)
+}
+
+/// The newest save's start and seq.
+priv fn newest(s: std.json.Value) -> (u64, u64) {
+    ((seq.most((js.items(js.at(s, "saves")).filter({ x => js.at(x, "unreadable") == js.of(0i64) }).map({ x => ((js.at(x, "generation").as_u64() ?? 0), (js.at(x, "seq").as_u64() ?? 0)) })))) ?? (0, 0))
+}
+
+/// A run's door, named as a fragment is (`<label>--<suffix>`), from the
+/// run's label for it (`Suite::name`: hosted, `e2e-<run>-door`, as a
+/// preview's door lever takes it).
+fn door_name(label: str) -> str {
+    "$label--k3x9"
+}
+
+// a copy damaged on its way (FIN-775, Codex's round on #1541), one
+// byte flipped: its restore's save on its way out to its runner, then
+// a save on its way in. Neither is ever taken as a save that will not
+// restore: the restore is asked for again, the save refused and saved
+// again, every save readable and restored
+priv fn door_unread(st: std.json.Value) -> u64 {
+    js.items(js.at(st, "saves")).filter({ x => js.at(x, "unreadable") != js.of(0i64) }).len()
+}
+
+pub fn door(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    // named before the section's own check, so a plan knows the name
+    let real = s.names(fragment.e2e.lanes.simplex_setup.LINK)
+    if !s.section_by_name(NAME, [fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Doors], "its stack builds the door's image (SimpleX's core and its runner)") {
+        return
+    }
+    // the run's own door: it ends exhausted (its saves lost), so another
+    // run's on the same deployment, after it or beside it, is never this one
+    let door = door_name(s.name("door"))
+    let door = door
+    // a new door: no save, a new profile, its first save in the bucket
+    lever(api, door, "start", js.obj([("agent", js.text("Juniper"))]))?
+    let st = until(api, door, os.secs(300), { x => ready_from(1, x) && newest(x).0 == generation(x) })?
+    s.ok("a new door starts with no save, and its first save is in the bucket", js.at(js.at(st, "door"), "started") == js.of(1i64) && newest(st) == (generation(st), 1), st)
+
+    // a crash: started again (a new start) from its newest save, in step
+    lever(api, door, "kill", js.obj([]))?
+    let st = until(api, door, os.secs(120), { x => ready_from(2, x) && newest(x).0 == generation(x) })?
+    s.ok("a crash starts it again from its newest save, in step (no sync)", js.at(js.at(st, "runner"), "forcedSyncs") == js.of(0i64), st)
+
+    lever(api, door, "damage", js.obj([("on", js.text("restore")), ("n", js.of(1i64))]))?
+    lever(api, door, "kill", js.obj([]))?
+    let before = generation(st)
+    let st = until(api, door, os.secs(120), { x => ready_from(before + 1, x) && newest(x).0 == generation(x) })?
+    // its start, then a life for the damaged restore and one for the restore asked again
+    s.ok("a restore's save damaged on its way to its runner is asked for again: never taken as one that will not restore", door_unread(st) == 0 && js.at(js.at(st, "runner"), "forcedSyncs") == js.of(0i64) && generation(st) >= before + 3, js.obj([("before", js.of(before)), ("state", js.of(st))]))
+    lever(api, door, "damage", js.obj([("on", js.text("save")), ("n", js.of(1i64))]))?
+    lever(api, door, "kill", js.obj([]))?
+    let st = until(api, door, os.secs(120), { x => ready_from(generation(st) + 1, x) && newest(x).0 == generation(x) })?
+    lever(api, door, "kill", js.obj([]))?
+    let st = until(api, door, os.secs(120), { x => ready_from(generation(st) + 1, x) && newest(x).0 == generation(x) })?
+    let used = lever(api, door, "damage", js.obj([("on", js.text("save")), ("n", js.of(0i64))]))?
+    s.ok(
+        "a save damaged on its way in is never kept: refused, saved again, and the newest restores",
+        door_unread(st) == 0 && js.at(js.at(st, "runner"), "forcedSyncs") == js.of(0i64) && js.at(used, "damage") == js.obj([("restore", js.of(0i64)), ("save", js.of(0i64))]),
+        js.obj([("state", js.of(st)), ("damage", js.of(used))]),
+    )
+    let crashed = generation(st)
+
+    // a save that will not restore: its runner says so and ends; it comes
+    // up again on the one before it, and the bad one is never given again
+    let corrupted = lever(api, door, "corrupt", js.obj([]))?
+    let bad = "${(js.at(corrupted, "corrupted").as_str() ?? "")}"
+    let st = until(api, door, os.secs(120), { x => ready_from(crashed + 1, x) && newest(x).0 == generation(x) })?
+    let given = js.items(js.at(st, "saves")).any({ x => "${std.json.encode(js.at(x, "generation"))}-${std.json.encode(js.at(x, "seq"))}" == bad && js.at(x, "unreadable") == js.of(0i64) })
+    s.ok("a save that will not restore is never given again: it comes up on the one before", !bad.is_empty() && !given, st)
+
+    // its saves kept to the newest three readable
+    let readable = js.array(js.at(st, "saves")).map_or(0, { move a => a.filter({ x => js.at(x, "unreadable") == js.of(0i64) }).len() })
+    s.ok("its saves are kept to the newest three readable", (readable >= 1 && readable <= 3), st)
+
+    // a planned stop: its last save, and it stays stopped until asked
+    let before = newest(st)
+    lever(api, door, "stop", js.obj([]))?
+    let st = until(api, door, os.secs(60), { x => js.at(x, "running") == js.yes(false) })?
+    s.ok("a planned stop saves last", newest(st) > before, st)
+    e2e.sleep(os.secs(3))
+    let later = lever(api, door, "state", js.obj([]))?
+    s.ok("a stopped door is not started again", js.at(later, "running") == js.yes(false), later)
+    let stopped = generation(st)
+    lever(api, door, "start", js.obj([("agent", js.text("Juniper"))]))?
+    let st = until(api, door, os.secs(120), { x => ready_from(stopped + 1, x) })?
+    s.ok("started again after its stop, from its last save, in step", js.at(js.at(st, "runner"), "forcedSyncs") == js.of(0i64) && newest(st).0 >= stopped, st)
+
+    // every save's file lost: a door that saved finds none to restore and
+    // stops, never a new profile over them (review of #1435)
+    lever(api, door, "lose", js.obj([]))?
+    let st = until(api, door, os.secs(120), { x => js.at(js.at(x, "door"), "stopped").is_str() && js.at(x, "running") == js.yes(false) })?
+    s.ok("a door whose saves are all lost stops: never a new profile over them", js.at(js.at(st, "door"), "stopped") == js.text("no save of this door restores") && (js.array(js.at(st, "saves")) is .Some(a) && a.all({ x => js.at(x, "unreadable") == js.of(1i64) })), st)
+
+    // its connector (templates/simplex), on a door of its own: its owner's
+    // message goes from the door to the connector's inbox, as a webhook's
+    // does, and its trigger takes it (bound to no agent here, it reaches no
+    // one: `connector`, in the computers lane, binds one)
+    let owner = api.person()?
+    // its own name, never `<agent>-simplex` (the computer's SimpleX chat's)
+    let named = s.named(api, owner, "sxlane")?
+    let (name, door, _) = connected(mut s, api, owner, named.clone(), SECRET)?
+    deliver(api, door, "sx-lane-1", "hello from simplex")?
+    let kept = lever(api, door, "deliveries", js.obj([]))?
+    let intake = newest_run(api, owner, name, "intake", os.secs(60))
+    s.ok(
+        "its owner's message reaches the connector's inbox from the door, and its inbox's trigger takes it (bound to no agent, it reaches no one)",
+        (js.array(kept) is .Some(k) && k.any({ d => js.at(d, "id") == js.text("sx-lane-1") && js.at(d, "sent") == js.of(1i64) })) && js.at(js.at(intake, "output"), "ignored") == js.text("not linked"),
+        js.obj([("deliveries", js.of(kept)), ("intake", js.of(intake))]),
+    )
+    // its connector deleted, its door stopped already (FIN-614): the
+    // alarm ends it all the same, its saves and storage gone
+    let saved = until(api, door, os.secs(120), { x => (js.array(js.at(x, "saves")) is .Some(a) && !a.is_empty()) })?
+    lever(api, door, "stop", js.obj([]))?
+    let before = end_of(api, door)?.1
+    let deleted = api.signed(owner, "DELETE", "/api/f/$name", .None)?
+    if !(deleted.status == 200) { fail base.oops("deleting the connector: $deleted") }
+    let (gone, files) = ended(api, door, os.secs(60))?
+    s.ok(
+        "its connector deleted, its door (stopped already) ends: its saves' files and its storage gone",
+        (js.array(before) is .Some(f) && !f.is_empty()) && gone && (js.array(files) is .Some(x) && x.is_empty()),
+        js.obj([
+            ("saves", js.of(js.at(saved, "saves"))),
+            ("filesBefore", js.of(before)),
+            ("ended", js.of(gone)),
+            ("filesAfter", js.of(files)),
+        ]),
+    )
+    // its name made again by someone else (the review of #1450): their
+    // connect starts a door of their own, new, and the earlier door's
+    // files come back no more
+    let other = api.person()?
+    let (_, theirs, fresh) = connected(mut s, api, other, name.clone(), "e2e-simplex-inbox-of-the-next-life-0a1b2c3d4e5f6a7b")?
+    let (earlier, left) = end_of(api, door)?
+    s.ok(
+        "its name made again by someone else: their connect starts a new door of their own, and the earlier one's stays ended, its files gone",
+        theirs != door && generation(fresh) <= 2 && (js.at(js.at(fresh, "door"), "saved").as_u64() is .Some(n) && n <= 1) && earlier && (js.array(left) is .Some(x) && x.is_empty()),
+        js.obj([
+            ("theirs", js.of(theirs)),
+            ("earlier", js.of(door)),
+            ("fresh", js.of(js.at(fresh, "door"))),
+            ("earlierEnded", js.of(earlier)),
+            ("earlierFiles", js.of(left)),
+        ]),
+    )
+    // theirs ends with their connector, deleted while it runs
+    let deleted = api.signed(other, "DELETE", "/api/f/$name", .None)?
+    if !(deleted.status == 200) { fail base.oops("deleting their connector: $deleted") }
+    let (gone, files) = ended(api, theirs, os.secs(60))?
+    s.ok("their connector deleted while its door runs: its door ends, its files gone", gone && (js.array(files) is .Some(x) && x.is_empty()), js.obj([("ended", js.of(gone)), ("files", js.of(files))]))
+    if real {
+        files_for_real(mut s, api)?
+    }
+
+}
+
+/// A lever's ask whose door answers other than 200 (a reply taken, 202):
+/// its status and body.
+priv fn ask(api: fragment.e2e.api.Api, door: str, op: str, move more: std.json.Value) -> (u16, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let body = js.obj([("door", js.of(door)), ("op", js.of(op))])
+    e2e.extend(mut body, more, "an object")?
+    let r = api.unsigned("POST", "/api/test/door", .Some(body))?
+    (r.status, r.body)
+}
+
+/// How long SimpleX's own servers, a door's start, or a file over XFTP
+/// take, at most.
+priv const REAL: u64 = os.secs(300)
+
+priv fn files_for_real_back_now(mut phone: fragment.e2e.lanes.simplex_setup.Phone, dir: str) -> Vec<u8> needs { e2e.All } fails { base.Oops } {
+    let e = phone.wait(REAL, { e => fragment.e2e.lanes.simplex_setup.tag(e) == "newChatItems" && (js.array(js.at(e, "chatItems")) is .Some(cs) && cs.any({ ci => fragment.e2e.lanes.simplex_setup.brings_a_file(ci) })) })?
+    let id = (js.array(js.at(e, "chatItems")).and_then({ move cs => cs.find({ c => fragment.e2e.lanes.simplex_setup.brings_a_file(c) }) }).map({ move c => js.at(js.at(js.at(c, "chatItem"), "file"), "fileId").clone() }) ?? std.json.Value.Null)
+    phone.wait(REAL, { e => fragment.e2e.lanes.simplex_setup.tag(e) == "rcvFileDescrReady" && js.at(js.at(js.at(js.at(e, "chatItem"), "chatItem"), "file"), "fileId") == js.of(id) })?
+    let r = phone.cmd("/freceive ${std.json.encode(id)}")?
+    if !(!fragment.e2e.lanes.simplex_setup.tag(r).contains("rror")) { fail base.oops("/freceive ${std.json.encode(id)}: ${std.json.encode(r)}") }
+    let done = phone.wait(REAL, { e => fragment.e2e.lanes.simplex_setup.tag(e) == "rcvFileComplete" && js.at(js.at(js.at(js.at(e, "chatItem"), "chatItem"), "file"), "fileId") == js.of(id) })?
+    let path = "${(js.at(js.at(js.at(js.at(js.at(done, "chatItem"), "chatItem"), "file"), "fileSource"), "filePath").as_str() ?? "")}"
+    files.read(paths.join(paths.join(dir, "files"), base.last_part(path, "/"))) catch { e => fail base.oops("$e") }
+}
+
+/// S1 against the real thing (module doc): a door of the run's, linked
+/// by its invitation to a SimpleX app of the run's (the lab's client on
+/// SimpleX's preset servers, as a phone's app is), carries a voice message
+/// in and the same bytes back out, each whole, its core's file traffic
+/// through its relay alone (on Cloudflare, a container's own TLS hello to
+/// an XFTP server is reset).
+priv fn files_for_real(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let door = door_name(s.name("door-files"))
+    let door = door
+    lever(api, door, "start", js.obj([("agent", js.text("Juniper"))]))?
+    until(api, door, REAL, { x => ready_from(1, x) })?
+    let (asked, _) = ask(api, door, "link", js.obj([]))?
+    if !(asked == 202) { fail base.oops("the door's link: $asked") }
+    let st = until(api, door, REAL, { x => js.at(js.at(x, "runner"), "phase") == js.text("inviting") && js.at(js.at(x, "runner"), "link").is_str() })?
+    let link = "${(base.either(js.at(js.at(st, "runner"), "short").as_str(), js.at(js.at(st, "runner"), "link").as_str()) ?? "")}"
+    let dir = s.dir("simplex-door-phone")?
+    let phone = fragment.e2e.lanes.simplex_setup.Phone.start(dir, s.name("door-phone"))?
+    defer phone.free()
+    let r = phone.cmd("/c $link")?
+    if !(!fragment.e2e.lanes.simplex_setup.tag(r).contains("rror")) { fail base.oops("the phone's connect: ${e2e.said(r)}") }
+    let contact = (js.at(js.at(phone.wait(REAL, { e => fragment.e2e.lanes.simplex_setup.tag(e) == "contactConnected" })?, "contact"), "contactId").as_i64() ?? 0)
+    until(api, door, REAL, { x => js.at(js.at(x, "runner"), "phase") == js.text("linked") })?
+
+    // its voice message, past what goes inline (over XFTP), whole at the door
+    let memo = fragment.e2e.lanes.simplex_setup.scrambled(400_000)
+    let sha = fragment.core.blob.sha256_hex(memo)
+    files.write(paths.join(paths.join(dir, "files"), "memo.m4a"), memo) catch { e => fail base.oops("$e") }
+    let body = js.list([js.obj([
+        ("filePath", js.text("/data/files/memo.m4a")),
+        ("msgContent", js.obj([("type", js.text("voice")), ("text", js.text("")), ("duration", js.of(5i64))])),
+    ])])
+    let sent = phone.cmd("/_send @$contact json ${std.json.encode(body)}")?
+    let t0 = clock.now()
+    let delivered = s.eventually(REAL, { => ((try lever(api, door, "deliveries", js.obj([]))) is .Ok(d) && (js.array(d) is .Some(d) && d.any({ m => js.at(js.at(m, "file"), "sha256") == js.of(sha) }))) })
+    let came_ms = e2e.millis(e2e.since(t0))
+    let held = (lever(api, door, "file", js.obj([("sha", js.of(sha))])) ?? std.json.Value.Null)
+    s.ok(
+        "a SimpleX app's voice message (over XFTP, SimpleX's own servers) reaches the door whole through its relay, and is delivered naming it",
+        fragment.e2e.lanes.simplex_setup.tag(sent) == "newChatItems" && delivered && js.at(held, "sha256") == js.of(sha) && js.at(held, "size") == js.of(memo.len()),
+        js.obj([
+            ("sent", js.of(fragment.e2e.lanes.simplex_setup.tag(sent))),
+            ("delivered", js.of(delivered)),
+            ("ms", js.of(came_ms)),
+            ("held", js.of(held)),
+            ("logs", js.of(if delivered { "" } else { phone.logs() })),
+        ]),
+    )
+
+    // the same bytes back, as a reply's file, whole at the app
+    let files = js.list([js.obj([
+        ("sha256", js.of(sha)),
+        ("name", js.text("echo.bin")),
+        ("type", js.text("application/octet-stream")),
+        ("size", js.of(memo.len())),
+    ])])
+    let t0 = clock.now()
+    let done = s.eventually(REAL, { => ((try ask(api, door, "reply", js.obj([("key", js.text("files-echo")), ("text", js.text("your memo, back")), ("files", js.of(files))]))) is .Ok((status, _)) && status == 200) })
+    let back = try files_for_real_back_now(mut phone, dir)
+    let back_ms = e2e.millis(e2e.since(t0))
+    s.ok(
+        "the door sends the same bytes back as a reply's file (over XFTP, through its relay), whole at the app",
+        done && (back is .Ok(b) && b == memo),
+        js.obj([
+            ("done", js.of(done)),
+            ("ms", js.of(back_ms)),
+            ("received", fragment.e2e.lanes.simplex_setup.kept(match back {
+                .Ok(b) => .Ok(js.of(b.len())),
+                .Err(e) => .Err(e.clone()),
+            })),
+            ("logs", js.of(if back.is_ok() { "" } else { phone.logs() })),
+        ]),
+    )
+    let _ = lever(api, door, "stop", js.obj([]))?
+
+}
+
+/// Whose connector it is, and the agent it binds (the computers lane's).
+pub struct Agent {
+    pub owner: fragment.nip98.Keys,
+    pub owner_id: str,
+    pub computer: str,
+    pub agent: str,
+    pub identity: str,
+    pub wake: u64,
+}
+
+/// An app of its author's own: a job that asks what URL it is given, as
+/// a door's connector would, naming a door of its choosing.
+priv const REACHER_APP: str = r#"import { DurableObject } from "cloudflare:workers";
+
+export class App extends DurableObject {
+  async reach({ url, door }, job) {
+    const r = await job.fetch(url, { method: "POST", headers: { "content-type": "application/json", "x-fragment-door": door }, body: "{}" });
+    return { status: r.status };
+  }
+}
+"#
+priv const REACHER_JSON: str = r#"{ "operations": { "reach": { "kind": "job" } } }"#
+
+/// The newest run of `op` on `name`, once it ends (within `within`).
+priv fn newest_run(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, op: str, within: u64) -> std.json.Value needs { e2e.All } {
+    let id = ((try api.signed(owner, "GET", "/api/f/$name/runs?op=$op&limit=1", .None)).ok().and_then({ move r => js.at(js.nth(js.at(r.body, "runs"), 0), "id").as_i64() }) ?? 0)
+    fragment.e2e.lanes.jobs.settle(api, owner, name, id, ["succeeded", "failed", "held"], within)
+}
+
+/// One of its owner's messages, as the door's runner delivers it.
+priv fn deliver(api: fragment.e2e.api.Api, door: str, id: str, text: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    lever(api, door, "deliver", js.obj([
+        ("message", js.obj([
+            ("id", js.of(id)),
+            ("kind", js.text("text")),
+            ("text", js.of(text)),
+            ("at", js.text("2026-11-21T00:00:00Z")),
+            ("file", .Null),
+        ])),
+    ]))?
+}
+
+/// A file as the door's runner gives one (`bytes`, typed `type`): its
+/// SHA-256, which a delivery then names.
+priv fn give(api: fragment.e2e.api.Api, door: str, bytes: [u8], kind: str) -> str needs { e2e.All } fails { base.Oops } {
+    let r = lever(api, door, "file", js.obj([("bytes", js.of(base64.encode(bytes))), ("type", js.of(kind))]))?
+    js.at(r, "sha256").as_str() ?? fail base.oops("the door's file: ${std.json.encode(r)}")
+}
+
+/// One of its owner's messages carrying file `sha256`, as its runner delivers it.
+priv fn deliver_file(api: fragment.e2e.api.Api, door: str, id: str, kind: str, move file: std.json.Value) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    lever(api, door, "deliver", js.obj([
+        ("message", js.obj([
+            ("id", js.of(id)),
+            ("kind", js.of(kind)),
+            ("text", js.text("")),
+            ("at", js.text("2026-11-24T00:00:00Z")),
+            ("file", js.of(file)),
+        ])),
+    ]))?
+}
+
+/// A SimpleX connector of `owner`'s named `name`, its inbox's `secret`
+/// set, connected: its own job's connect starts its life's door
+/// (`fragment_core::door::door_id`) and gives it that secret. Its name,
+/// its door's and the door's state.
+priv fn connected(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, move name: str, secret: str) -> (str, str, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("simplex"))]))?
+    if !(made.status == 200) { fail base.oops("making the SimpleX connector: $made") }
+    s.owned(made.body, owner)?
+    let door = (fragment.core.door.door_id(name, (js.at(made.body, "npub").as_str() ?? "")) ?? fail base.oops("no door for $name: $made"))
+    let r = api.signed(owner, "PUT", "/api/f/$name/secrets/SIMPLEX_DOOR_SECRET", .Some(js.obj([("value", js.of(secret)), ("hosts", js.list([js.of(fragment.core.door.DOOR_HOST)]))])))?
+    if !(r.status == 200) { fail base.oops("its inbox's secret: $r") }
+    let r = api.op(owner, name, "connect", "connect", js.obj([("name", js.text("Juniper"))]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, owner, name, (js.at(js.at(r.body, "result"), "run").as_i64() ?? 0), ["succeeded", "failed", "held"], os.secs(300))
+    let st = until(api, door, os.secs(300), { x => ready_from(1, x) })?
+    s.ok(
+        "its owner's connect, the connector's own job, starts its life's own door and gives it the inbox's secret",
+        js.at(js.at(run, "output"), "connected") == js.yes(true) && js.at(js.at(st, "door"), "door") == js.of(door) && js.at(js.at(st, "door"), "agent") == js.text("Juniper") && js.at(st, "inbox") == js.yes(true),
+        js.obj([("run", js.of(run)), ("door", js.of(st))]),
+    )
+    (name, door, st)
+}
+
+/// The inbox's secret a run's connector is set with.
+priv const SECRET: str = "e2e-simplex-inbox-5ec4e7a9f0b1c2d3e4f5061728394a5b"
+
+priv fn connector_newest(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, a: Agent, op: str) -> std.json.Value needs { e2e.All } {
+    newest_run(api, owner, name, op, a.wake)
+}
+
+// the newest reply's mirror run (a turn's end starts one on `work` too)
+priv fn connector_replied(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, a: Agent) -> std.json.Value needs { e2e.All } {
+    let runs = ((try api.signed(owner, "GET", "/api/f/$name/runs?op=mirror&limit=50", .None)).ok().and_then({ move r => js.array(js.at(r.body, "runs")) }) ?? std.Default.default())
+    let id = (runs.find({ r => js.at(r, "trigger") == js.text("chat") }).and_then({ move r => js.at(r, "id").as_i64() }) ?? 0)
+    fragment.e2e.lanes.jobs.settle(api, owner, name, id, ["succeeded", "failed", "held"], a.wake)
+}
+
+// the binding makes its agent a member of the connector, whose join is
+// told, and its computer woken for it, after the binding answers
+// (cell/src/runs_on.rs, `joined_outbox`): a wake that lands as it sleeps
+// starts it again (its sleep answers starting): once that start is up,
+// it is slept again, and never otherwise
+priv fn connector_sleep(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, a: Agent) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "POST", "/api/computers/${a.computer}/sleep", .Some(js.obj([])))?
+}
+
+// up within the deadline: a start that comes up past it fails the check
+priv fn connector_up(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, a: Agent, deadline: u64) -> bool needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/computers/${a.computer}", .None)) is .Ok(r) && js.at(r.body, "phase") == js.text("awake")) && clock.now() < deadline
+}
+
+priv fn connector_chat(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.jobs.records(api, owner, name, "chat")
+}
+
+priv fn connector_look(api: fragment.e2e.api.Api, door: str, fsha: str) -> std.json.Value needs { e2e.All } {
+    ((try api.unsigned("POST", "/api/test/door", .Some(js.obj([("door", js.of(door)), ("op", js.text("file")), ("sha", js.of(fsha))])))).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+// its agent's question (FIN-747): its card on `work` starts the mirror,
+// and no other work of its turns does; the mirror sends it to the door
+// (which has no SimpleX link here, and says so), as the computer's own
+// SimpleX words it (applib/question.mjs: its words are Telegram's
+// lane's to see); its owner's next message through the door answers
+// it, once, and its turn goes on
+priv fn connector_work(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.jobs.records(api, owner, name, "work")
+}
+
+priv fn connector_on_work(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    let runs = ((try api.signed(owner, "GET", "/api/f/$name/runs?op=mirror&limit=50", .None)).ok().and_then({ move r => js.array(js.at(r.body, "runs")) }) ?? std.Default.default())
+    // each read whole: the list leaves out a run's input
+    seq.filter_map(runs.filter({ r => js.at(r, "trigger") == js.text("work") }), { r => (try fragment.e2e.lanes.jobs.run(api, owner, name, js.at(r, "id").as_i64()?)).ok().map({ move r => r.body }) })
+}
+
+priv fn connector_kind_of(r: std.json.Value) -> str {
+    "${(js.at(js.at(js.at(js.at(r, "input"), "record"), "body"), "kind").as_str() ?? "")}"
+}
+
+priv fn connector_failed(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Option<std.json.Value> needs { e2e.All } {
+    connector_work(api, owner, name).find({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.end") && js.at(js.at(r, "body"), "outcome") == js.text("error") })
+}
+
+// what its door asks before a way back stops it (the review of
+// 354324b90): its connector, quiet, says so; a reply its mirror holds
+// (paused, so its run waits blocked) makes it busy, naming that run,
+// until it has gone; a question unsigned is refused
+priv fn connector_quiet(api: fragment.e2e.api.Api, door: str) -> std.json.Value needs { e2e.All } {
+    ((try lever(api, door, "quiet", js.obj([]))).map({ move v => js.at(v, "busy").clone() }) catch { e => js.of("$e") })
+}
+
+priv fn connector_pause(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, on: bool) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "POST", "/api/f/$name/pause", .Some(js.obj([("op", js.text("mirror")), ("paused", js.of(on))])))?
+}
+
+priv fn connector_blocked_runs(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Vec<i64> needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/f/$name/runs?op=mirror&status=blocked&limit=50", .None)).ok().and_then({ move r => js.array(js.at(r.body, "runs")).map({ move l => seq.filter_map(l, { r => js.at(r, "id").as_i64() }) }) }) ?? std.Default.default())
+}
+
+pub fn connector(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, a: Agent) needs { e2e.All } fails { base.Oops } {
+    if !s.runs_doors() {
+        s.skip("the SimpleX connector on a door", "the stack runs no doors: a local one builds their image for a run that names their lane (cargo xtask e2e --only computers,${NAME})")
+        return
+    }
+    let owner = a.owner
+    let named = s.named(api, owner, "sxdoor")?
+    let (name, door, st) = connected(mut s, api, owner, named.clone(), SECRET)?
+
+    // no other fragment's job reaches a door, whichever it names
+    let reacher = s.named(api, owner, "reacher")?
+    let c = s.create(api, owner, reacher)?
+    fragment.e2e.lanes.app.ship(s, c, std.bytes.of_str(REACHER_APP), std.bytes.of_str(REACHER_JSON))?
+    let marks = js.at(js.at(st, "door"), "marks").clone()
+    let r = api.op(owner, reacher, "reach", "reach", js.obj([("url", js.of("https://${fragment.core.door.DOOR_HOST}/state")), ("door", js.of(door))]))?
+    let refused = fragment.e2e.lanes.jobs.settle(api, owner, reacher, (js.at(js.at(r.body, "result"), "run").as_i64() ?? 0), ["succeeded", "failed", "held"], a.wake)
+    let after = lever(api, door, "state", js.obj([]))?
+    s.ok(
+        "another fragment's job reaches no door: its fetch of the door's host fails unsent",
+        js.at(refused, "status") != js.text("succeeded") && (js.at(refused, "error").as_str() is .Some(e) && e.contains("a SimpleX connector's own door")) && js.at(js.at(after, "door"), "marks") == js.of(marks),
+        js.obj([("run", js.of(refused)), ("door", js.of(after))]),
+    )
+
+    // bound to its owner's agent, whose computer then sleeps
+    let r = api.signed(owner, "POST", "/api/f/$name/door", .Some(js.obj([("act", js.text("link")), ("agent", js.of(a.agent))])))?
+    if !(r.status == 200 && js.at(r.body, "door") == js.text("simplex")) { fail base.oops("binding the connector as the agent's simplex door: $r") }
+    let deadline = clock.now() + a.wake
+    let slept = connector_sleep(api, owner, a)?
+    // bounded by its wake, one deadline for every pass
+    while slept.status == 200 && js.at(slept.body, "phase") == js.text("starting") && clock.now() < deadline {
+        if !(s.eventually(deadline.saturating_sub(clock.now()), { => connector_up(api, owner, a, deadline) })) { fail base.oops("the start a late wake owed comes up: $slept") }
+        slept = connector_sleep(api, owner, a)?
+    }
+    if !(js.at(slept.body, "phase") == js.text("asleep")) { fail base.oops("the agent's computer asleep first: $slept") }
+
+    // its owner's message, as the door's runner delivers it: on to the
+    // connector's inbox, published there as theirs to their agent, which
+    // wakes and answers; the answer goes to the door's runner
+    deliver(api, door, "sx-e2e-1", "hello from simplex")?
+    let kept = lever(api, door, "deliveries", js.obj([]))?
+    let intake = connector_newest(api, owner, name, a, "intake")
+    let relayed = (connector_chat(api, owner, name).find({ r => js.at(js.at(r, "body"), "text") == js.text("hello from simplex") }) ?? std.json.Value.Null)
+    s.ok(
+        "its owner's message reaches the connector's inbox from the door, and is published there as theirs, to their agent, through its simplex door",
+        (js.array(kept) is .Some(k) && k.any({ d => js.at(d, "id") == js.text("sx-e2e-1") && js.at(d, "sent") == js.of(1i64) }))
+            && js.at(js.at(intake, "output"), "relayed") == js.yes(true)
+            && js.at(js.at(relayed, "body"), "relayed") == js.obj([("via", js.text("simplex")), ("for", js.of(a.owner_id)), ("agent", js.of(a.agent))])
+            && js.at(js.at(relayed, "body"), "to") == js.list([js.of(a.identity)]),
+        js.obj([("deliveries", js.of(kept)), ("intake", js.of(intake)), ("record", js.of(relayed))]),
+    )
+    let answered = s.eventually(a.wake, { => fragment.e2e.lanes.computers.agent_replies(connector_chat(api, owner, name), a.identity).any({ r => (js.at(js.at(r, "body"), "text").as_str() is .Some(t) && t.contains("hello from simplex")) }) })
+    let mirror = connector_replied(api, owner, name, a)
+    s.ok(
+        "its agent's computer, asleep, wakes for it and answers; the answer goes to the door's runner, which has no SimpleX link here and says so",
+        answered && js.at(mirror, "output") == js.obj([("sent", js.of(0i64)), ("why", js.text("not linked"))]),
+        js.obj([("replies", js.of(fragment.e2e.lanes.computers.agent_replies(connector_chat(api, owner, name), a.identity))), ("mirror", js.of(mirror))]),
+    )
+
+    // its owner's voice message: its file, which its runner gave the door,
+    // kept as one of the connector's blobs and published as its attachment
+    // within a lever's body as base64 (cell/door.mjs `BODY_MAX`)
+    let memo: Vec<u8> = seq.range(0, 150_000).map({ n => (n % 253).to_u8() })
+    let sha = give(api, door, memo, "audio/mp4")?
+    let named = js.obj([
+        ("sha256", js.of(sha)),
+        ("name", js.text("memo.m4a")),
+        ("type", js.text("audio/mp4")),
+        ("size", js.of(memo.len())),
+    ])
+    // its first copy to the connector damaged on its way (FIN-775): never
+    // kept, asked for again (Codex's round on 45fc87eee)
+    lever(api, door, "damage", js.obj([("on", js.text("give")), ("n", js.of(1i64))]))?
+    deliver_file(api, door, "sx-e2e-voice", "voice", named.clone())?
+    let intake = connector_newest(api, owner, name, a, "intake")
+    let voiced = (connector_chat(api, owner, name).find({ r => js.at(js.nth(js.at(js.at(r, "body"), "attachments"), 0), "sha256") == js.of(sha) }) ?? std.json.Value.Null)
+    let blob = api.signed(owner, "GET", "/api/f/$name/blobs/$sha", .None)?
+    s.ok(
+        "its owner's voice message reaches their agent with its file, kept from the door as one of the connector's blobs, whole, its first copy damaged on its way and asked for again",
+        js.at(intake, "output") == js.obj([("relayed", js.yes(true)), ("file", js.yes(true))])
+            && js.at(js.at(voiced, "body"), "attachments") == js.list([js.obj([
+                ("sha256", js.of(sha)),
+                ("size", js.of(memo.len())),
+                ("type", js.text("audio/mp4")),
+                ("name", js.text("memo.m4a")),
+            ])])
+            && js.at(js.at(js.at(voiced, "body"), "relayed"), "via") == js.text("simplex")
+            && blob.status == 200
+            && blob.bytes == memo,
+        js.obj([
+            ("intake", js.of(intake)),
+            ("record", js.of(voiced)),
+            ("blob", js.of(blob.status)),
+            ("bytes", js.of(blob.bytes.len())),
+        ]),
+    )
+
+    // its agent's reply's file (a drawing), uploaded there by its agent, a
+    // viewer: given to the door, which holds those very bytes, its first
+    // copy damaged on its way, refused and given again (FIN-775)
+    lever(api, door, "damage", js.obj([("on", js.text("file")), ("n", js.of(1i64))]))?
+    deliver(api, door, "sx-e2e-draw", "draw me something")?
+    let drew = s.eventually(a.wake, { => fragment.e2e.lanes.computers.agent_replies(connector_chat(api, owner, name), a.identity).any({ r => js.at(js.nth(js.at(js.at(r, "body"), "attachments"), 0), "sha256").is_str() }) })
+    let drawn = (fragment.e2e.lanes.computers.agent_replies(connector_chat(api, owner, name), a.identity).find({ r => js.at(js.nth(js.at(js.at(r, "body"), "attachments"), 0), "sha256").is_str() }) ?? std.json.Value.Null)
+    let file = js.nth(js.at(js.at(drawn, "body"), "attachments"), 0).clone()
+    let fsha = "${(js.at(file, "sha256").as_str() ?? "")}"
+    let held = s.eventually(a.wake, { => js.at(connector_look(api, door, fsha), "sha256") == js.of(fsha) })
+    let mirror = connector_replied(api, owner, name, a)
+    s.ok(
+        "its agent's reply's file is uploaded to the connector's chat by its agent, given to the door as the reply goes (its first copy damaged on its way, given again), and the door holds those very bytes",
+        drew && held && js.at(connector_look(api, door, fsha), "size") == js.at(file, "size") && js.at(mirror, "output") == js.obj([("sent", js.of(0i64)), ("why", js.text("not linked"))]) && !(js.at(js.at(drawn, "body"), "text").as_str() ?? "").contains("could not be attached"),
+        js.obj([("reply", js.of(drawn)), ("held", js.of(connector_look(api, door, fsha))), ("mirror", js.of(mirror))]),
+    )
+
+    deliver(api, door, "sx-e2e-2", "choose a plant")?
+    let carded = s.eventually(a.wake, { => connector_work(api, owner, name).any({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.prompt") && js.at(js.at(r, "body"), "text") == js.text("What should I plant?") }) })
+    let card = (connector_work(api, owner, name).find({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.prompt") && js.at(js.at(r, "body"), "text") == js.text("What should I plant?") }) ?? std.json.Value.Null)
+    let started = s.eventually(a.wake, { => !connector_on_work(api, owner, name).is_empty() })
+    let asked = ((connector_on_work(api, owner, name).get_view(0).map({ move r => fragment.e2e.lanes.jobs.settle(api, owner, name, (js.at(r, "id").as_i64() ?? 0), ["succeeded", "failed", "held"], a.wake) })) ?? std.json.Value.Null)
+    s.ok(
+        "its agent's question to its owner, its card on work, starts the mirror, which sends it to the door (no SimpleX link here, which it says)",
+        carded && js.at(js.at(card, "body"), "asks") == js.of(a.owner_id) && started && js.at(asked, "output") == js.obj([("sent", js.of(0i64)), ("why", js.text("not linked"))]) && js.at(js.at(js.at(asked, "input"), "record"), "seq") == js.at(card, "seq"),
+        js.obj([("card", js.of(card)), ("mirror", js.of(asked))]),
+    )
+    deliver(api, door, "sx-e2e-3", "Mint")?
+    let chose = s.eventually(a.wake, { => fragment.e2e.lanes.computers.agent_replies(connector_chat(api, owner, name), a.identity).any({ r => (js.at(js.at(r, "body"), "text").as_str() is .Some(t) && t.contains("choose a plant (chose: Mint)")) }) })
+    let closed: Vec<std.json.Value> = connector_work(api, owner, name).filter({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.prompt.closed") && js.at(js.at(r, "body"), "prompt") == js.at(js.at(card, "body"), "prompt") })
+    let own_turn = fragment.e2e.lanes.computers.agent_replies(connector_chat(api, owner, name), a.identity).any({ r => (js.at(js.at(r, "body"), "text").as_str() is .Some(t) && t.ends_with("] Mint")) })
+    let turns = connector_work(api, owner, name).filter({ r => js.at(js.at(r, "body"), "kind") == js.text("turn.start") }).len()
+    let mirrored = connector_on_work(api, owner, name)
+    s.ok(
+        "its owner's next message through the door answers it, once: the card closed with their words, its turn going on with them, no turn of its own; and only its question and its turns' ends started the mirror, never a step",
+        chose && closed.len() == 1 && js.at(js.at(closed[0], "body"), "outcome") == js.text("answered") && js.at(js.at(closed[0], "body"), "by") == js.of(a.owner_id) && js.at(js.at(closed[0], "body"), "text") == js.text("Mint") && !own_turn && turns >= 2 && mirrored.filter({ r => connector_kind_of(r) == "turn.prompt" }).len() == 1 && mirrored.all({ r => seq.has(["turn.prompt", "turn.end"], connector_kind_of(r)) }),
+        js.obj([("closed", js.of(closed)), ("turns", js.of(turns)), ("mirrorsOnWork", js.of(mirrored))]),
+    )
+    // a turn that fails (FIN-1294, applib/turn-status.mjs): its end starts
+    // the mirror, which says so to the door, by its record (no SimpleX link
+    // here, which it says)
+    deliver(api, door, "sx-e2e-fail", "the message that fails")?
+    let ended = s.eventually(a.wake, { => connector_failed(api, owner, name).is_some() })
+    let end = (connector_failed(api, owner, name) ?? std.json.Value.Null)
+    let told = s.eventually(a.wake, { => connector_on_work(api, owner, name).any({ r => js.at(js.at(js.at(r, "input"), "record"), "seq") == js.at(end, "seq") }) })
+    let run = ((connector_on_work(api, owner, name).find({ r => js.at(js.at(js.at(r, "input"), "record"), "seq") == js.at(end, "seq") }).map({ move r => fragment.e2e.lanes.jobs.settle(api, owner, name, (js.at(r, "id").as_i64() ?? 0), ["succeeded", "failed", "held"], a.wake) })) ?? std.json.Value.Null)
+    s.ok(
+        "a turn that fails starts the mirror on its end, which says so to the door by its record (no SimpleX link here, which it says), its run succeeding",
+        ended && told && js.at(run, "status") == js.text("succeeded") && js.at(run, "output") == js.obj([("sent", js.of(0i64)), ("why", js.text("not linked")), ("ended", js.yes(true))]),
+        js.obj([("end", js.of(end)), ("mirror", js.of(run))]),
+    )
+
+    let idle = s.eventually(a.wake, { => connector_quiet(api, door).is_null() })
+    if !(connector_pause(api, owner, name, true)?.status == 200) { fail base.oops("pausing its mirror") }
+    deliver(api, door, "sx-e2e-quiet", "are you quiet")?
+    let blocked = s.eventually(a.wake, { => !connector_blocked_runs(api, owner, name).is_empty() })
+    let busy = connector_quiet(api, door)
+    if !(connector_pause(api, owner, name, false)?.status == 200) { fail base.oops("unpausing its mirror") }
+    // each run blocked while it was paused: its reply's, and its turn's end's
+    let replayed: Vec<u16> = (connector_blocked_runs(api, owner, name).map({ id => ((try api.signed(owner, "POST", "/api/f/$name/replay", .Some(js.obj([("run", js.of(id))])))).map({ move r => r.status }).ok() ?? 0) }))
+    let again = s.eventually(a.wake, { => connector_quiet(api, door).is_null() })
+    let unsigned = api.call(fragment.e2e.api.Call { method: "POST", url: "${api.base}/api/f/$name/inbox/quiet", body: .Some(b"{}".clone()), content_type: .Some("application/json"), ..fragment.e2e.api.Call.default() })?
+    s.ok(
+        "its connector tells its door whether anything is on its way: quiet, then busy while its agent's reply waits in a blocked mirror run (named), quiet once that run went; an unsigned question is refused",
+        idle && blocked && (busy.as_str() is .Some(b) && b.contains("has a mirror run blocked")) && !replayed.is_empty() && replayed.all({ s => s == 200 }) && again && unsigned.status == 403,
+        js.obj([("busy", js.of(busy)), ("replayed", js.of(replayed)), ("unsigned", js.of(unsigned.status))]),
+    )
+
+    // a delivery without the inbox's secret, from anyone, starts nothing
+    let url = "${api.base}/api/f/$name/inbox"
+    let forged = api.call(fragment.e2e.api.Call { method: "POST", url, body: .Some(std.bytes.of_str("${std.json.encode(js.obj([
+        ("payload", js.obj([
+            ("id", js.text("sx-forged")),
+            ("kind", js.text("text")),
+            ("text", js.text("forged")),
+            ("at", js.text("2026-11-21T00:00:00Z")),
+        ])),
+    ]))}")), content_type: .Some("application/json"), extra: [("x-simplex-door-secret", "not-the-secret")], ..fragment.e2e.api.Call.default() })?
+    s.ok("a delivery without the inbox's secret is refused", forged.status == 403, forged)
+
+    // unbound by its owner (FIN-614): its door ends with the unlink, its
+    // saves and storage gone, and its binding with it
+    let before = end_of(api, door)?.1
+    let r = api.signed(owner, "POST", "/api/f/$name/door", .Some(js.obj([("act", js.text("unlink"))])))?
+    if !(r.status == 200) { fail base.oops("unbinding: $r") }
+    let (gone, files) = end_of(api, door)?
+    let bound = api.signed(owner, "GET", "/api/f/$name/door", .None)?
+    s.ok(
+        "unbound by its owner, its door ends with the unlink: its saves' files and its storage gone, and it is no one's door",
+        (js.array(before) is .Some(f) && !f.is_empty()) && gone && (js.array(files) is .Some(x) && x.is_empty()) && bound.status == 200 && js.at(bound.body, "bound").is_null(),
+        js.obj([
+            ("filesBefore", js.of(before)),
+            ("ended", js.of(gone)),
+            ("filesAfter", js.of(files)),
+            ("bound", js.of(bound.body)),
+        ]),
+    )
+
+}
+

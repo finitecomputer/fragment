@@ -1,0 +1,127 @@
+/// How the runtime reaches Blood. A Worker, and each of its Durable Objects,
+/// is one exported call that makes its state and hands it to `serve`, with
+/// what answers each event:
+///
+///     @export("FragmentCell")
+///     pub fn fragment_cell(ctx: u32, env: u32) needs { worker.Host } {
+///         let cell = FragmentCell.new(worker.State.given(ctx), worker.Env.given(env))
+///         worker.serve(cell, { me, move ev => try me.on(ev) })
+///     }
+///
+/// Each event is an activation of its own, so many run at once and share
+/// the state by borrow, as `&self` does. README.md has the whole of it.
+namespace worker
+
+/// What the runtime asks. The object's own `State` and `Env` are its from
+/// the start; the Worker's events bring theirs.
+pub enum Event {
+    /// A request, for the Worker or for the object.
+    Fetch { req: Request, env: Env, ctx: Context },
+    /// The Worker's cron.
+    Scheduled { cron: str, at: Date, env: Env, ctx: Context },
+    /// The Worker's batch of a queue's messages.
+    Queue { batch: MessageBatch, env: Env, ctx: Context },
+    /// The object's alarm rang: the runtime rings again if this fails.
+    Alarm { retry_count: u32, is_retry: bool },
+    /// A hibernating socket said something.
+    Message { ws: WebSocket, message: WebSocketIncomingMessage },
+    /// A hibernating socket closed.
+    Closed { ws: WebSocket, code: u16, reason: str, was_clean: bool },
+    /// A hibernating socket broke.
+    Errored { ws: WebSocket, error: JsValue },
+    /// Work that `wait_until` or `spawn` was given.
+    Task(Task),
+    /// A method of the class that JavaScript calls by name (an RPC's, an
+    /// entrypoint's), or a `JsValue.callback`.
+    Call { name: str, args: Vec<JsValue> },
+}
+
+/// What an event is answered with.
+pub enum Answer { Done, Response(Response), Value(JsValue) }
+
+/// The object's `ctx`, as its export gets it.
+pub fn State.given(handle: u32) -> State { State { js: JsValue { id: handle } } }
+
+/// The object's `env`, or the Worker's, as its export gets it.
+pub fn Env.given(handle: u32) -> Env { Env { js: JsValue { id: handle } } }
+
+// The first of an event's values is its name, as `js/serve.mjs` calls it.
+
+priv fn event_value(i: u32) -> JsValue needs { Host } { JsValue { id: Host.event(i) } }
+
+priv fn Event.read(raw: u64) -> Event needs { Host } {
+    if raw != 0 { return .Task(Task { raw }) }
+    let name = event_value(0).as_string() ?? broken("an event without a name")
+    match name {
+        "fetch" => .Fetch { req: Request.at(event_value(1)), env: Env.at(event_value(2)), ctx: Context.at(event_value(3)) },
+        "scheduled" => .Scheduled {
+            cron: event_value(1).field("cron").as_string() ?? "",
+            at: Date { ms: event_value(1).field("scheduledTime").as_f64() ?? 0.0 },
+            env: Env.at(event_value(2)),
+            ctx: Context.at(event_value(3)),
+        },
+        "queue" => .Queue { batch: MessageBatch.at(event_value(1)), env: Env.at(event_value(2)), ctx: Context.at(event_value(3)) },
+        "alarm" => alarm_event(event_value(1)),
+        "webSocketMessage" => .Message { ws: WebSocket.at(event_value(1)), message: WebSocketIncomingMessage.read(event_value(2)) },
+        "webSocketClose" => .Closed {
+            ws: WebSocket.at(event_value(1)),
+            code: (event_value(2).as_f64() ?? 0.0).to_u16(),
+            reason: event_value(3).as_string() ?? "",
+            was_clean: event_value(4).same(JsValue.TRUE),
+        },
+        "webSocketError" => .Errored { ws: WebSocket.at(event_value(1)), error: event_value(2) },
+        _ => {
+            let args: Vec<JsValue> = []
+            for i in 1..Host.event_count() { args.push(event_value(i)) }
+            .Call { name, args }
+        }
+    }
+}
+
+priv fn alarm_event(info: JsValue) -> Event needs { Host } {
+    if info.is_nothing() { return .Alarm { retry_count: 0, is_retry: false } }
+    .Alarm { retry_count: (info.field("retryCount").as_f64() ?? 0.0).to_u32(), is_retry: info.field("isRetry").same(JsValue.TRUE) }
+}
+
+/// `serve`'s callback is called for an event, or to let the state go.
+priv const ASK_EVENT: u32 = 0
+
+/// Answers events with `on` for as long as the object, or the isolate,
+/// lives: it does not return. `state` stays where it is until the runtime
+/// lets the object go, and is dropped then.
+///
+/// An object's export gets here without waiting for anything: what a
+/// constructor would wait for belongs in the first event.
+///
+/// A failure is the caller's: the Worker's `fetch` logs it and answers 500,
+/// as workers-rs does; every other caller gets an `Error` of its words.
+pub fn serve<S>(move state: S, on: |S, move Event| -> Result<Answer, base.Oops> from {}) needs { Host } {
+    let held: Option<S> = .Some(state)
+    Host.serve(|ask: u32, _c: std.ffi.Ctx| -> () {
+        if ask != ASK_EVENT {
+            held = .None
+            return
+        }
+        match held {
+            .None => broken("an event for an object that was let go"),
+            .Some(me) => match on(me, Event.read(Host.event_task())) {
+                .Ok(answer) => answer.give(),
+                .Err(e) => Host.refuse(base.bytes(e.says)),
+            },
+        }
+    }, std.ffi.Ctx.null())
+    broken("serve: the host let it go on")
+}
+
+priv fn Answer.give(move a: Answer) needs { Host } {
+    match move a {
+        .Done => Host.answer(JsValue.UNDEFINED.id),
+        .Value(v) => Host.answer(v.id),
+        .Response(r) => {
+            match (try r.js()) {
+                .Ok(js) => Host.answer(js.id),
+                .Err(e) => Host.refuse(base.bytes(e.says)),
+            }
+        }
+    }
+}

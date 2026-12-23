@@ -1,0 +1,141 @@
+/// The cleaner's plan (docs/computers.md, "A disk"; FIN-783): which of a
+/// sleeping disk's objects no head it may open from needs, so the platform
+/// deletes them (finitecomputer/fpac docs/design.md, "The cleaner", at the
+/// v0.1.3 our images pin). Planned from the heads its Computer DO stores,
+/// never from a guest's word: a guest that could delete could destroy its
+/// own past, and one that lied could have the platform delete what a kept
+/// checkpoint needs. Pure: the cleaner Worker (cell/src/cleaner.rs) lists,
+/// reads and deletes.
+///
+/// Kept, by FPAC's rule (`fpac_format::plan_deletes`):
+/// - the head's checkpoint and the `KEPT_CHECKPOINTS - 1` before it in the
+///   chain's order (FPAC's `fpac_store::clean::kept_checkpoints`), and the
+///   checkpoint of the head a start falls back to (`back`, which a life
+///   that checkpointed often may have pushed out of those three);
+/// - everything each names (its pages, live segments, pack and crash pack),
+///   and the segments a replay from it reads;
+/// - every object of the oldest of those two heads' lives and of every
+///   later life (a life still writing, or one a replay reads);
+/// - every object younger than `CLEAN_AGE_MS_MIN`.
+///
+/// Everything else of FPAC's naming under the disk's prefix goes, at most
+/// `DELETES_MAX` a pass. A pass that cannot tell (a head with no checkpoint,
+/// a kept checkpoint missing from its listing) plans nothing.
+namespace fragment.core.computer.clean
+
+/// A checkpoint's object, at most: FPAC's own bound.
+pub const CHECKPOINT_BYTES_MAX: u64 = fpac_format.limits.CHECKPOINT_BYTES_MAX
+
+/// A checkpoint as a pass reads it from its object `name` (`e5/c3`), a
+/// sealed disk's too: authenticated, not sealed, so read without its key
+/// (FPAC's `decode_checkpoint_unverified`; its object's SHA-256 is checked
+/// before, `Kept::sum`). One that says it is another (misfiled) is no
+/// checkpoint to plan from, as FPAC's open refuses it.
+pub fn read_checkpoint(name: str, body: [u8]) -> fpac_format.Checkpoint fails { base.Oops } {
+    let c = fpac_format.decode_checkpoint_unverified(body) catch { e => fail base.oops("$e") }
+    match fpac_format.checkpoint_name(c.epoch, c.seq) == name {
+        true => c,
+        false => fail base.oops("it says it is ${fpac_format.checkpoint_name(c.epoch, c.seq)}"),
+    }
+}
+
+/// Checkpoints kept up to the head's: FPAC's `KEPT_CHECKPOINTS`.
+pub const KEPT_CHECKPOINTS: u64 = 3
+/// Objects younger than this are never deleted: FPAC's `CLEAN_AGE_MS_MIN`
+/// (a replay, or a life still writing, may need them; R2 promises no bound
+/// on a put in flight).
+pub const CLEAN_AGE_MS_MIN: i64 = 24 * 3_600_000
+/// Deletes one pass makes, at most: one R2 delete of many keys. What is
+/// left is the next day's.
+pub const DELETES_MAX: u64 = 1000
+
+/// A pass deletes only with this much of its turn left (`may_delete`):
+/// its one delete of `DELETES_MAX` keys lands well within it, so no delete
+/// outlasts the turn its DO gave it, whenever the DO stops waiting.
+pub const TURN_LEFT_MS_MIN: i64 = 15_000
+// a turn leaves a pass time to delete
+priv const HOLDS_1: () = { assert TURN_LEFT_MS_MIN < fragment.core.computer.limits.STORED_CLEAN_MS }
+
+/// Whether a pass may still delete at `now_ms`, the turn its DO gave it
+/// ending at `until_ms` (no count of its disk lists before then: a delete
+/// between a listing's pages would make that count part before and part
+/// after).
+pub fn may_delete(now_ms: i64, until_ms: i64) -> bool {
+    now_ms < until_ms.saturating_sub(TURN_LEFT_MS_MIN)
+}
+
+/// Why a pass plans nothing.
+@derive(Eq)
+pub enum Skip {
+    /// A head with no checkpoint: a first life's, nothing to plan from.
+    NoCheckpoint,
+    /// A checkpoint it keeps is not in the listing (another listing's
+    /// part, or gone): planning without it could delete what it names.
+    Unlisted(str),
+}
+
+/// A checkpoint a pass reads before it plans: its object's name under the
+/// disk's prefix, and the SHA-256 its head names (the head's, back's), or
+/// none (checked against R2's own record as it is read).
+@derive(Eq)
+pub struct Kept {
+    pub name: str,
+    pub sum: Option<[u8; 32]>,
+}
+
+/// The checkpoints a pass keeps and reads, from the heads its DO stores and
+/// the object names its listing found (under the disk's prefix, `e5/c3`).
+pub fn kept(head: fragment.core.computer.fpac.Head, back: Option<fragment.core.computer.fpac.Head>, names: [str]) -> Vec<Kept> fails { Skip } {
+    let .Some(h) = head.checkpoint else { fail Skip.NoCheckpoint }
+    let back: Option<fragment.core.computer.fpac.CheckpointRef> = match back {
+        .Some(b) => Option.Some((b.checkpoint ?? fail Skip.NoCheckpoint)),
+        .None => Option.None,
+    }
+    let all: Vec<(u64, u64)> = seq.filter_map(names, { n => checkpoint_of(n) }).filter({ c => c <= (h.epoch, h.seq) })
+    all.sort_unstable()
+    all.dedup()
+    let past = all.len().saturating_sub(KEPT_CHECKPOINTS)
+    let newest = seq.split_off(mut all, past)
+    let kept: Vec<Kept> = newest.map({ pair => let (e, s) = pair; Kept { name: fpac_format.checkpoint_name(e, s), sum: (if ((e, s) == (h.epoch, h.seq)) { .Some(h.sum) } else { .None }) } })
+    let wanted: Vec<fragment.core.computer.fpac.CheckpointRef> = [h]
+    if back is .Some(b) { wanted.push(b) }
+    for want in wanted {
+        let sum = want.sum
+        let name = fpac_format.checkpoint_name(want.epoch, want.seq)
+        if !names.any({ n => n == name }) {
+            fail Skip.Unlisted(name)
+        }
+        match kept.find_index({ k => k.name == name }) {
+            .Some(i) => kept[i].sum = .Some(sum),
+            .None => kept.push(Kept { name, sum: .Some(sum) }),
+        }
+    }
+    kept
+}
+
+/// What a pass deletes: of `objects` (each its name under the disk's prefix
+/// and its age by R2's record, ms), those none of the `kept` checkpoints
+/// (as read and checked) needs, by FPAC's rule from the oldest of the two
+/// heads' lives on, and from the first life whose writes may not all be
+/// charged yet (`charged`: every life up to it charged whole,
+/// `written::Written::settled`; none, a disk never counted, charges
+/// nothing it holds): an object is charged before it may go; at most
+/// `DELETES_MAX`, in the listing's order.
+pub fn plan(head: fragment.core.computer.fpac.Head, back: Option<fragment.core.computer.fpac.Head>, charged: Option<u64>, kept: [fpac_format.Checkpoint], objects: [(str, i64)], age_ms_min: i64) -> Vec<str> {
+    assert !kept.is_empty() // a pass plans from the checkpoints it kept
+    let heads = back.map_or(head.epoch, { move b => std.num.min(b.epoch, head.epoch) })
+    let floor = charged.map_or(heads, { move c => std.num.min(heads, c.saturating_add(1)) })
+    let aged: Vec<(str, u64)> = seq.map(objects, { pair => (pair.0.clone(), (nums.to_u64(pair.1) ?? 0)) })
+    let deletes = fpac_format.plan_deletes(kept, floor, aged, (nums.to_u64(age_ms_min) ?? u64.MAX))
+    deletes.truncate(DELETES_MAX)
+    deletes
+}
+
+/// A checkpoint's object name, `e<epoch>/c<seq>`: its (epoch, seq).
+priv fn checkpoint_of(name: str) -> Option<(u64, u64)> {
+    let (e, rest) = base.split_once((try name.strip_prefix("e")).ok()?, "/")?
+    let seq = (try rest.strip_prefix("c")).ok()?
+    let (e, seq) = (nums.read_u64(e)?, nums.read_u64(seq)?)
+    (if (fpac_format.checkpoint_name(e, seq) == name) { .Some((e, seq)) } else { .None })
+}
+

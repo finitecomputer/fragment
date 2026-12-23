@@ -1,0 +1,279 @@
+/// One agent's SimpleX, as the manager holds it.
+namespace fragment.bridge.simplex.run
+
+/// A running core.
+struct Core {
+    pid: u32,
+    writer: chan.Queue<str>,
+    /// How many commands its writer holds.
+    room: u64,
+    /// Turns true when its process has ended.
+    exited: chan.Watch<bool>,
+    /// The bridge stopped it: its end is no failure.
+    planned: bool,
+}
+
+/// Rust's drop of it: its writer's end closes, its process runs on.
+fn Core.free(move me: Core) {
+    let Core { writer, exited, .. } = move me
+    writer.close()
+    writer.free()
+    exited.free()
+}
+
+/// One agent's SimpleX.
+struct Slot {
+    agent: fragment.bridge.runtime.Agent,
+    dir: str,
+    saved: Saved,
+    /// Its name, as its profile is to show it (`display_name` of its
+    /// title), as its status last said: none until a read answers, its
+    /// label standing in till then; a read that fails keeps it.
+    name: Option<str>,
+    /// When its name was last asked for, and whether that read is under
+    /// way: read every `TITLE_EVERY_MS` while its core runs, one at a time.
+    named_at: Option<u64>,
+    naming: bool,
+    /// The name its core was asked to show (`Cmd::Profile`) since it came
+    /// up: asked once a name, so a rename is one command. Each core that
+    /// comes up is asked again: its database keeps the profile its first
+    /// start made (`--create-bot-display-name` names only a new one).
+    profiled: Option<str>,
+    epoch: u64,
+    core: Option<Core>,
+    /// When its core's process last started (ms since the Unix epoch): what
+    /// the core changed before it, an earlier life did (`Input::Conns`).
+    spawned_ms: u64,
+    up: bool,
+    corr: u64,
+    pending: sorted.Map<u64, fragment.bridge.simplex.wire.Cmd>,
+    /// Its core has started once in this life (its first start asks
+    /// whether this start went back in time).
+    started: bool,
+    exits: std.VecDeque<u64>,
+    retry_at: Option<u64>,
+    /// When a forced sync still waiting is asked again (`Input::Resync`).
+    resync_at: Option<u64>,
+    /// When an invitation whose scan stalled is looked at again
+    /// (`Input::Recheck`).
+    recheck_at: Option<u64>,
+    /// It stopped too often: not started again until its owner asks.
+    broken: Option<str>,
+    /// Another client took its contact's queues (`Notice::Taken`): its core
+    /// is stopped at the next tick and started again (FIN-483).
+    taken: bool,
+    /// What last went wrong, or what the owner last did, for its page.
+    note: Option<str>,
+    /// Since when it should not run but has commands under way.
+    draining_since: Option<u64>,
+    /// When its cancels still to be taken are asked of its core next.
+    cancel_at: Option<u64>,
+    /// Messages whose file it waits to receive, by the file, and since when.
+    files: sorted.Map<i64, (fragment.bridge.simplex.link.Inbound, u64)>,
+    /// Since when each of its sends under way (`Saved::sending`) has
+    /// waited: since its send's answer, or this life's start.
+    sends: sorted.Map<i64, u64>,
+    /// Its poster: its messages, posted in order on its SimpleX chat.
+    poster: Option<chan.Queue<Post>>,
+    /// A message of this life was not posted (refused, or dropped past a
+    /// bound): nothing more is acknowledged, so the next start reads back
+    /// to before it and carries it then.
+    gap: bool,
+    /// The messages forwarded and not yet acknowledged, by item: receiving
+    /// their file, queued, or being posted. What was delivered never moves
+    /// past the oldest of them.
+    outstanding: sorted.Set<i64>,
+    /// The newest message acknowledged as posted.
+    acked: i64,
+    /// Its link's door key (`door.key`): what it relays is signed by it.
+    door: Option<fragment.bridge.simplex.door.Key>,
+    /// The ticket nonce of the page that asked for its invitation last:
+    /// that page alone is shown it.
+    session: Option<str>,
+    /// The link ticket taken last, its registration at the platform under
+    /// way: only it installs its key (`want`).
+    linking: Option<str>,
+    /// What its agent works on in its SimpleX chat, as the engine said last
+    /// (`Msg::Working`): the seqs its link shows working (`Link::react`).
+    working: sorted.Set<u64>,
+    /// Its owner's old SimpleX conversation, set aside from its move's
+    /// stage (`stage::ready`), until it is adopted or let go.
+    staged: Option<fragment.bridge.simplex.stage.Staged>,
+    /// A set-aside under way.
+    staging: bool,
+    /// What waits for it to end: the move's routine (`set_aside_first`).
+    waiting: Vec<chan.Answer<()>>,
+    /// Adopted, and its owner not yet told it moved: told as its core comes
+    /// up (it does not run as the link is bound), after its new name.
+    moved: bool,
+    /// The adoption ticket taken last, and once read, what its read found:
+    /// only it binds the link (`adopted`).
+    adopting: Option<(str, Option<Adoption>)>,
+    /// An adoption committed (`stage::commit`) and not yet finished: its
+    /// databases placed and its link bound and written, retried at each
+    /// start and every `COMMIT_RETRY_MS` until it is (`finish_adoption`).
+    /// No core runs, and nothing else links, meanwhile.
+    committing: Option<Adoption>,
+    commit_at: Option<u64>,
+    /// A handover or a way back under way (`handover`, `back`): its
+    /// databases are read or placed, so no core runs and no other one
+    /// begins.
+    handing: bool,
+}
+
+/// What a staged identity's maintenance read found: its owner's contact
+/// there and their name, the newest item of their chat, and what else it
+/// holds. Its adoption's intent once its door is registered
+/// (`stage::commit`).
+@derive(Eq, std.Json)
+pub struct Adoption {
+    pub owner: i64,
+    pub name: str,
+    pub newest: i64,
+    pub leftovers: Vec<fragment.bridge.simplex.link.Leftover>,
+}
+
+/// Its name as its profile and its greeting say it: as last read, else
+/// its label's.
+fn Slot.shown_name(me: Slot) -> str {
+    match me.name {
+        .Some(n) => n.clone(),
+        .None => display_name(.None, me.agent.name),
+    }
+}
+
+fn Slot.view(me: Slot, always_on: bool, session: Option<str>) -> View {
+    let shown = session.is_some() && session == me.session
+    let v = View { agent: me.agent.fragment.clone(), phase: "", staged: false, link: .None, short: .None, name: .None, hidden: false, always_on, running: me.core.is_some() && me.up, why: .None }
+    match me.saved.link.phase {
+        .Off => v.phase = if me.adopting.is_some() || me.committing.is_some() { "adopting" } else { "off" },
+        .Asking => v.phase = "asking",
+        .Inviting { link, short, .. } => {
+            v.phase = "inviting"
+            if shown {
+                v.link = .Some(link.clone())
+                v.short = short.clone()
+            } else {
+                v.hidden = true
+            }
+        }
+        .Linked { name, .. } => {
+            v.phase = "linked"
+            v.name = .Some(name.clone())
+        }
+    }
+    v.why = if !always_on {
+        .Some("SimpleX works while your computer stays on, which the always-on plan does.")
+    } else {
+        base.either(me.broken.clone(), me.note.clone())
+    }
+    v.staged = me.staged.is_some() && (me.saved.link.phase is .Off) && me.saved.moved.is_none()
+    v
+}
+
+/// Why it cannot be handed over now: each would be lost, or sent twice.
+fn Slot.busy(me: Slot) -> Option<str> {
+    if me.adopting.is_some() || me.committing.is_some() || me.staging || me.handing {
+        .Some("its old SimpleX chat is being kept or set aside")
+    } else if !me.working.is_empty() {
+        .Some("its agent is working in its SimpleX chat")
+    } else if !me.saved.receiving.is_empty() || !me.saved.sending.is_empty() || !me.files.is_empty() || me.saved.abandoned.values().any({ a => a == Abandoned.Cancelling }) {
+        .Some("files are on their way")
+    } else if !me.outstanding.is_empty() || !me.pending.is_empty() {
+        .Some("messages are on their way")
+    } else {
+        .None
+    }
+}
+
+/// Whether a ticket for `act` may be taken as things are (`Manager.take`).
+fn Slot.may(me: Slot, act: str, nonce: str, always_on: bool) fails { Refused } {
+    if me.saved.used.contains(nonce) {
+        fail Refused.new(403, "that ticket was used already: start again from your Settings")
+    }
+    if act == "link" && (me.saved.link.phase is .Linked { .. }) {
+        fail Refused.new(409, "it is linked already: unlink it first")
+    }
+    if act == "link" && (me.adopting.is_some() || me.committing.is_some()) {
+        fail Refused.new(409, "your old SimpleX chat is being kept: wait a moment")
+    }
+    if act == "adopt" {
+        if !(me.saved.link.phase is .Off) || me.saved.link.cleanup.is_some() || me.adopting.is_some() || me.committing.is_some() {
+            fail Refused.new(409, "it is linked, or being linked, already: unlink it first")
+        }
+        if me.staged.is_none() {
+            fail Refused.new(404, "there is no SimpleX chat from your old agent to keep: link SimpleX instead")
+        }
+        if !always_on {
+            fail Refused.new(409, "SimpleX works while your computer stays on, which the always-on plan does.")
+        }
+    }
+}
+
+/// Asked by its owner: what kept its core from starting is forgotten.
+fn Slot.tried_again(mut me: Slot) {
+    me.broken = .None
+    me.exits.clear()
+    me.retry_at = .None
+    me.note = .None
+}
+
+/// Its poster, just started.
+fn Slot.put_poster(mut me: Slot, move posts: chan.Queue<Post>) {
+    me.drop_poster()
+    match move std.mem.replace(mut me.poster, .Some(move posts)) {
+        .Some(old) => old.free(),
+        .None => {}
+    }
+}
+
+/// Its poster let go (it posts what it has): the next message starts another.
+fn Slot.drop_poster(mut me: Slot) {
+    match move std.mem.replace(mut me.poster, .None) {
+        .Some(q) => {
+            q.close()
+            q.free()
+        }
+        .None => {}
+    }
+}
+
+/// Its core, just started.
+fn Slot.put_core(mut me: Slot, move c: Core) {
+    match move std.mem.replace(mut me.core, .Some(move c)) {
+        .Some(old) => old.free(),
+        .None => {}
+    }
+}
+
+/// Its core taken from it: it runs none, and nothing is under way.
+fn Slot.take_core(mut me: Slot) -> Option<Core> {
+    let core = std.mem.replace(mut me.core, .None)
+    if core.is_some() {
+        me.up = false
+        me.pending.clear()
+    }
+    move core
+}
+
+/// `agent`'s, as this life begins, from what its file says.
+fn Slot.new(agent: fragment.bridge.runtime.Agent, dir: str, saved: Saved) -> Slot {
+    Slot { agent: agent.clone(), dir: dir.clone(), saved: saved.clone(), name: .None, named_at: .None, naming: false, profiled: .None, epoch: 0, core: .None, spawned_ms: 0, up: false, corr: 0, pending: sorted.Map.new(), started: false, exits: std.VecDeque.new(), retry_at: .None, resync_at: .None, recheck_at: .None, broken: .None, taken: false, note: .None, draining_since: .None, cancel_at: .None, files: sorted.Map.new(), sends: sorted.Map.new(), poster: .None, gap: false, outstanding: sorted.Set.new(), acked: 0, door: .None, session: .None, linking: .None, working: sorted.Set.new(), staged: .None, staging: false, waiting: Vec.new_linear<chan.Answer<()>>(), moved: false, adopting: .None, committing: .None, commit_at: .None, handing: false }
+}
+
+/// Rust's drop of it: whoever waits for its set-aside is told it is over.
+fn Slot.free(move me: Slot) {
+    let Slot { core, poster, waiting, .. } = move me
+    match move core {
+        .Some(c) => c.free(),
+        .None => {}
+    }
+    match move poster {
+        .Some(q) => {
+            q.close()
+            q.free()
+        }
+        .None => {}
+    }
+    Vec.drain_with(move waiting, { move a => a.free() })
+}

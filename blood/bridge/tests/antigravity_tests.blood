@@ -1,0 +1,487 @@
+/// The bridge's `antigravity` runtime against the fake platform and
+/// `fake-agy` replaying Antigravity's ACP wire as the real `agy` spoke it
+/// (bridge/fakes/agy.blood; the recordings are
+/// tests/antigravity/<scenario>/). Method: an agent whose `agent.json`
+/// names `antigravity`, a chat, things said there as a person says them,
+/// and the chat's records read back. What its runtime shares with Claude
+/// Code's (`runtime.cli`: sessions, the install card, holds, the drain,
+/// the sessions' bound) is tests/claude_tests.blood's; these are Antigravity's own
+/// wire.
+///
+/// To record them again, with the real `agy` signed in with a Google
+/// account (in its person's keyring; `gemini-4-hydrogen-low` alone: the
+/// fake refuses any other model), one at a time:
+///
+/// ```text
+/// FRAGMENT_ANTIGRAVITY_RECORD=$(which agy) blood test bridge/tests/antigravity_tests.blood
+/// ```
+///
+/// Recording runs in a home of the scenario's own, holding nothing of its
+/// person's (fake-agy refuses a home with their instructions, settings,
+/// servers or plugins): its sign-in is found in their keyring, never
+/// copied. Its conversations stay in that home, gone with the scenario's
+/// directory.
+///
+/// An interleaving no live run makes on cue (a permission asked, a turn
+/// let go of) is a composed script instead
+/// (tests/antigravity-composed/<scenario>/), and what needs no model (an
+/// install, a sign-in, a lost conversation) runs on the fake's echo.
+namespace fragment.bridge.tests.antigravity
+
+/// The code Google's page gives its person's sign-in (the fake's own).
+priv const SIGN_IN_CODE: str = "4/0FAKE-1234"
+
+priv const SLOW: str = "import time\nfor i in range(25):\n    open('progress.txt', 'a').write(f'{i}\\n')\n    time.sleep(1)\nopen('marker.txt', 'w').write('landed')\n"
+
+/// Its sessions' requests: how many it started, resumed and loaded.
+priv fn sessions(s: fragment.bridge.tests.support.scenario.Scenario) -> (u64, u64, u64) needs { bridge.All } {
+    (s.heard_times("session/new"), s.heard_times("session/resume"), s.heard_times("session/load"))
+}
+
+/// A file of its own folder (`~/.gemini`), in the home its sessions run with.
+priv fn own(s: fragment.bridge.tests.support.scenario.Scenario, name: str) -> str {
+    paths.join(fragment.bridge.runtime.antigravity.config_dir(s.dir), name)
+}
+
+/// Goal: a message is answered by Antigravity: its words post as the
+/// turn's reply, and the turn ends idle. Its ACP server runs with
+/// permissions bypassed, its session is started in the agent's folder and
+/// on the runtime's model; and its folder's `AGENTS.md` names it.
+test "a reply" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.recorded(stage, .Antigravity, "reply")
+            let bridge = s.start(stage)
+            s.following()
+            s.tell("Reply with exactly the word: hello")
+            s.ended(1, "the turn's end")
+            assert s.said("hello") // {s.replies()}
+            assert s.end(0).0 == "idle"
+            assert js.at(s.heard()[0], "args") == js.list([js.text("acp"), js.text("--dangerously-skip-permissions")])
+            let new = s.heard_method("session/new")[0].clone()
+            assert fragment.bridge.tests.support.read.at(new, "/params/cwd") == s.work() && js.at(js.at(new, "params"), "mcpServers") == js.list([])
+            assert fragment.bridge.tests.support.read.at(s.heard_method("session/set_model")[0], "/params/modelId") == s.cli.model()
+            assert base.sure((try files.read_to_string(paths.join(s.work(), "AGENTS.md"))), "its AGENTS.md").contains("You are juniper")
+            let prompt = s.heard_method("session/prompt")[0].clone()
+            assert js.at(js.at(prompt, "params"), "prompt") == js.list([js.obj([("type", js.text("text")), ("text", js.text("[paul] Reply with exactly the word: hello"))])])
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: a tool call is a step: its tool, what it ran, that it completed,
+/// and its call's id; its intent recorded before its end, under the turn
+/// that asked for it; then the reply.
+test "a tool call is a step" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.recorded(stage, .Antigravity, "tool")
+            let _ = s.work()
+            let bridge = s.start(stage)
+            s.following()
+            s.tell("Run exactly this shell command: echo fragment-ok — then reply with just: done")
+            s.ended(1, "the turn's end")
+            let shell = base.must(seq.find(s.work_of("turn.step"), { st => js.word(st, "category") == "shell" }), "a shell step")
+            assert (js.word(shell, "tool"), js.word(shell, "args"), js.at(shell, "ok"), js.word(shell, "status")) == ("run_command", "echo fragment-ok", js.yes(true), "completed")
+            let kinds = seq.keep(seq.map(s.world().records(s.chat, "work"), { r => fragment.bridge.tests.support.read.at(r, "/body/kind") }), { k => k == "turn.call" || k == "turn.step" })
+            assert kinds == ["turn.call", "turn.step"] // its intent, then its end
+            let call = s.work_of("turn.call")[0].clone()
+            assert (js.word(call, "tool"), js.word(call, "args"), js.at(call, "tool_call_id")) == ("run_command", "echo fragment-ok", js.at(shell, "tool_call_id"))
+            assert js.at(call, "response").as_str().is_some() && js.at(call, "response") == js.at(shell, "response")
+            assert s.said("done") // {s.replies()}
+            assert s.end(0).0 == "idle"
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: Stop is Antigravity's own cancel: the running tool stops (its
+/// script never finishes, its step says cancelled), the turn ends stopped,
+/// and the same session answers the next message.
+test "stop cancels the running tool" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.recorded(stage, .Antigravity, "stop")
+            base.sure((try files.write_text(paths.join(s.work(), "slow.py"), SLOW)), "slow.py")
+            let bridge = s.start(stage)
+            s.following()
+            let turn = s.asks("Run exactly this one shell command in the foreground, then say done: python3 slow.py")
+            if s.cli.recording().is_some() {
+                fragment.bridge.tests.support.until(s.cli.wait(), "the tool to run", { => files.is_file(paths.join(s.work(), "progress.txt")) })
+            } else {
+                fragment.bridge.tests.support.until(s.cli.wait(), "the tool to be called", { => !s.work_of("turn.call").is_empty() })
+            }
+            s.stops(turn)
+            s.ended(1, "the stopped turn's end")
+            assert s.end(0).0 == "stopped"
+            assert s.heard_times("session/cancel") == 1 // its own cancel
+            assert s.work_of("turn.step").all({ st => js.word(st, "status") == "cancelled" })
+            s.tell("Reply with exactly the word: ok")
+            s.ended(2, "the next turn's end")
+            assert s.end(1).0 == "idle"
+            assert s.said("ok") // {s.replies()}
+            assert s.heard_times("session/new") == 1 // one session
+            if s.cli.recording().is_some() {
+                let _ = task.sleep(os.secs(3))
+                assert !files.exists(paths.join(s.work(), "marker.txt")) // the stopped script never finished
+            }
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: a chat's session outlives its process: a bridge started again
+/// resumes it (the model remembers), and `/new` starts the next one (it
+/// does not).
+test "a session outlives its process and new starts another" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.recorded(stage, .Antigravity, "sessions")
+            let first = s.start(stage)
+            s.following()
+            s.tell("Remember the word maple. Reply with exactly: noted")
+            s.ended(1, "the first turn's end")
+            let _ = first.stop()
+
+            let bridge = s.start(stage)
+            s.following()
+            s.tell("What word did I ask you to remember? Reply with just that word.")
+            s.ended(2, "the resumed turn's end")
+            assert s.said_last("maple") // {s.replies()}
+            assert (s.heard_times("session/new"), s.heard_times("session/resume")) == (1, 1) // one session, resumed
+
+            s.tell_new()
+            s.ended(3, "/new's end")
+            assert s.last_reply() == "Started a new conversation."
+            s.tell("Did I ask you to remember a word in this conversation? If you don't know of one, reply with exactly: unknown")
+            s.ended(4, "the new session's turn's end")
+            assert s.said_last("unknown") // {s.replies()}
+            assert s.heard_times("session/new") == 2 // /new started another
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: an agent on Antigravity whose computer has none asks its person,
+/// on a card, to install it; on Install, Google's installer runs into its
+/// person's home, the turn says it ran (Antigravity's version, as `agy
+/// --version` says it), and goes on to what was asked. Replay: the next
+/// turn asks nothing.
+test "a turn asks to install antigravity and runs once it is" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.echo(stage, .Antigravity, "install")
+            let bridge = s.start_with(stage, .Some(s.installer()))
+            s.following()
+            s.tell("Hello")
+            let card = s.card(1, "the install card")
+            assert (js.word(card, "prompt"), js.word(card, "text")) == ("install", fragment.bridge.runtime.antigravity.INSTALL_ASK)
+            assert !files.exists(paths.join(s.dir, "home/.local/bin/agy")) && s.ends().is_empty() // nothing installed, the turn waiting
+            s.answer("install", "install")
+            s.ended(1, "the turn's end")
+            assert s.end(0).0 == "idle" // {s.ends()}
+            assert s.stepped("Google's installer (Antigravity 1.5.32)") // said
+            assert s.replies() == ["echo: [paul] Hello"] // and then what was asked
+            s.tell("Again")
+            s.ended(2, "the next turn's end")
+            assert s.cards().len() == 1 // one card
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (Paul, 2026-12-16: "their own plan pays. sign-in, just like with
+/// claude"): Antigravity signed out asks its person, on the turn's card, to
+/// sign in with their Google account, as Claude Code does: the card links
+/// Google's sign-in for their own browser, and the code Google shows goes
+/// back on the card to the computer alone, and to Antigravity's login here.
+/// Signed in (its login in its own folder, no key passing the bridge), the
+/// turn says so and goes on; no record holds a code. Invalid: what is no
+/// code is asked again on the same login; a code its login refuses is
+/// asked again on a new one; three refused give up, saying so. Replay:
+/// signed in, the next turn asks nothing.
+test "a turn asks its person to sign in with google" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.echo(stage, .Antigravity, "sign-in")
+            s.configure([("signed_out", js.yes(true))])
+            let (bridge, at) = s.start_screen(stage, .None)
+            s.following()
+            s.tell("Hello")
+            let card = s.card(1, "the sign-in card")
+            let text = js.word(card, "text")
+            assert text.starts_with("Antigravity needs you to sign in to your Google account.") && text.contains("[Open the sign-in](https://accounts.google.com/o/oauth2/auth?") && text.contains("state=fake-state")
+            assert js.at(card, "options") == fragment.bridge.tests.support.scenario.words_there("code", "Paste the code")
+            assert s.ends().is_empty() && s.replies().is_empty() // the turn waits
+            assert fragment.bridge.tests.support.scenario.running(s.bin) == 1 // its login waits for the code
+
+            // invalid: no code at all, asked again on the same login
+            assert s.on_computer(at, card, "code", "it said I'm signed in").0 == 200
+            let again = s.card(2, "the sign-in asked again")
+            assert js.word(again, "text").starts_with("That code didn't work.")
+            assert js.at(again, "turn") == js.at(card, "turn")
+            assert fragment.bridge.tests.support.scenario.running(s.bin) == 1 // the same login
+            // invalid: a code its login refuses, asked again on a new login
+            assert s.on_computer(at, again, "code", "4/0WRONG-5678").0 == 200
+            let third = s.card(3, "the sign-in asked a third time")
+            assert js.at(third, "turn") == js.at(card, "turn")
+
+            assert s.on_computer(at, third, "code", "  $SIGN_IN_CODE\n").0 == 200
+            s.ended(1, "the turn's end")
+            assert s.end(0).0 == "idle" // {s.ends()}
+            assert s.stepped("Signed in to Google") // said
+            assert s.replies() == ["echo: [paul] Hello"]
+            assert files.is_file(own(s, "antigravity-cli/fake-login")) // signed in where its sessions read it
+            assert !s.kept(SIGN_IN_CODE)
+            assert !s.kept("4/0WRONG-5678")
+            assert !s.kept("it said I'm signed in")
+
+            // replay: signed in, the next turn asks nothing
+            s.tell("Again")
+            s.ended(2, "the next turn's end")
+            assert s.cards().len() == 3 // three cards, all the first turn's
+
+            // three codes refused: the sign-in gives up, saying so, and no record holds them
+            s.tell_new()
+            s.ended(3, "/new's end")
+            base.sure((try files.remove_file(own(s, "antigravity-cli/fake-login"))), "signed out again")
+            s.tell("Once more")
+            for n in 4..7 {
+                let next = s.card(n, "the next sign-in card")
+                assert s.on_computer(at, next, "code", "4/0REFUSED-$n").0 == 200
+            }
+            s.ended(4, "the refused sign-in's end")
+            assert s.end(3) == ("error", fragment.bridge.runtime.antigravity.SIGN_IN_GAVE_UP)
+            for n in 4..7 {
+                assert !s.kept("4/0REFUSED-$n")
+            }
+            s.gone(s.cli.wait(), "its sign-in's process ended")
+
+            // Stop while the card waits: the turn ends stopped, its login's process ended
+            let turn = s.asks("And again")
+            let _ = s.card(7, "the last sign-in card")
+            s.stops(turn)
+            s.ended(5, "the stopped sign-in's end")
+            assert s.end(4).0 == "stopped" // {s.ends()}
+            s.gone(s.cli.wait(), "its sign-in's process ended")
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: a Stop pressed once the code is pasted, while Antigravity's login
+/// is asked whether it signed in, ends the turn stopped, and Antigravity is
+/// never told it (Codex's review: that check ran past the Stop, so the
+/// stopped turn went on to its person's plan). Replay: the next message is
+/// signed in, and asks nothing.
+test "a stop while its sign in is checked tells antigravity nothing" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.echo(stage, .Antigravity, "sign-in-stop")
+            s.configure([("signed_out", js.yes(true)), ("status_ms", js.of(3000u64))])
+            let (bridge, at) = s.start_screen(stage, .None)
+            s.following()
+            let turn = s.asks("Hello")
+            let card = s.card(1, "the sign-in card")
+            assert s.on_computer(at, card, "code", SIGN_IN_CODE).0 == 200
+            let login = own(s, "antigravity-cli/fake-login")
+            fragment.bridge.tests.support.until(s.cli.wait(), "its login signed in", { => files.is_file(login) })
+            s.stops(turn)
+            s.ended(1, "the stopped turn's end")
+            assert s.end(0).0 == "stopped" // {s.ends()}
+            assert s.heard_method("session/prompt").is_empty() && s.replies().is_empty() // never told: {s.replies()}
+
+            // replay: signed in, the next message asks nothing and is answered
+            s.tell("Again")
+            s.ended(2, "the next turn's end")
+            assert s.cards().len() == 1 && s.replies() == ["echo: [paul] Again"]
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: a session Antigravity has but won't open (any refusal but its not
+/// having it) is never thrown away: the turn ends saying to send `/new`,
+/// before it is told; the chat keeps that session, which the next turn
+/// tries again, and `/new` starts another.
+test "a session antigravity refuses is kept and new starts another" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.echo(stage, .Antigravity, "refused-session")
+            let first = s.start(stage)
+            s.following()
+            s.tell("One")
+            s.ended(1, "the first turn's end")
+            let _ = first.stop()
+            s.configure([("resume_refused", js.text("session is busy in another process"))])
+
+            let bridge = s.start(stage)
+            s.following()
+            s.tell("Two")
+            s.ended(2, "the refused turn's end")
+            assert s.end(1) == ("error", "Antigravity couldn't open this chat's conversation: session is busy in another process. Send /new to start a new one.")
+            assert s.heard_times("session/prompt") == 1 // the refused turn was never told
+            assert sessions(s) == (1, 1, 1) // nothing started anew
+
+            // replay: kept, the next turn tries it again; and `/new` starts another
+            s.tell("Three")
+            s.ended(3, "the next refused turn's end")
+            assert s.heard_times("session/resume") == 2 // tried again
+            s.tell_new()
+            s.ended(4, "/new's end")
+            s.tell("Four")
+            s.ended(5, "the new conversation's turn's end")
+            assert s.end(4).0 == "idle" // {s.ends()}
+            assert s.last_reply() == "echo: [paul] Four"
+            assert s.heard_times("session/new") == 2 // a new one
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: a session Antigravity no longer has (its folder restored without
+/// it, say) is never the turn's end: it can't be resumed or loaded
+/// ("Session not found"), so the turn starts a new one and answers, and
+/// the next process resumes that one.
+test "a session antigravity no longer has is started anew" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.echo(stage, .Antigravity, "lost-session")
+            let first = s.start(stage)
+            s.following()
+            s.tell("One")
+            s.ended(1, "the first turn's end")
+            let _ = first.stop()
+            base.sure((try files.remove_dir_all(own(s, "fake-sessions"))), "its sessions gone")
+
+            let second = s.start(stage)
+            s.following()
+            s.tell("Two")
+            s.ended(2, "the second turn's end")
+            assert s.end(1).0 == "idle" // {s.ends()}
+            assert s.last_reply() == "echo: [paul] Two"
+            assert sessions(s) == (2, 1, 1) // resumed, loaded, not found, started anew
+            let _ = second.stop()
+
+            let bridge = s.start(stage)
+            s.following()
+            s.tell("Three")
+            s.ended(3, "the third turn's end")
+            assert (s.heard_times("session/new"), s.heard_times("session/resume")) == (2, 2) // the new one resumed
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: no technical approvals: a permission Antigravity asks anyway is
+/// allowed once, with no card; anything else it asks of its client (a
+/// file read the bridge offers it none of) is refused; and the turn goes on.
+test "a permission is allowed and other asks refused" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.composed(stage, .Antigravity, "permission", fragment.bridge.tests.support.settings().turn_idle_ms, os.ms(fragment.bridge.runtime.cli.DRAIN_MS_DEFAULT))
+            let bridge = s.start(stage)
+            s.following()
+            s.tell("Delete the old build")
+            s.ended(1, "the turn's end")
+            assert s.end(0).0 == "idle" // {s.ends()}
+            assert s.cards().is_empty() // no card
+            let heard = s.heard()
+            let allowed = base.must(seq.find(heard, { v => js.word(v, "id") == "perm-1" }), "its answer")
+            assert js.at(allowed, "result") == js.obj([("outcome", js.obj([("outcome", js.text("selected")), ("optionId", js.text("allow"))]))])
+            let refused = base.must(seq.find(heard, { v => js.word(v, "id") == "fs-1" }), "its answer")
+            assert js.at(js.at(refused, "error"), "code") == js.of(-32601i64)
+            assert s.replies() == ["Deleted."]
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: a turn the bridge let go of (quiet past its bound) ends on its
+/// process before the next starts there: Antigravity's cancel, its late
+/// output dropped until its prompt's answer, and the next turn's words are
+/// its own.
+test "a let go turns late output is never the next turns" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.composed(stage, .Antigravity, "late-output", 1_500, os.ms(fragment.bridge.runtime.cli.DRAIN_MS_DEFAULT))
+            let bridge = s.start(stage)
+            s.following()
+            s.tell("Run a long command")
+            s.tell("And this, next")
+            s.ended(2, "both turns' ends")
+            assert s.end(0) == ("error", "the agent stopped answering") // {s.ends()}
+            assert s.end(1).0 == "idle" // {s.ends()}
+            assert s.replies() == ["The next turn's own words."] // nothing of the let-go turn's
+            assert s.work_of("turn.step").is_empty() // the let-go turn's tool is no step
+            assert s.heard_times("session/cancel") == 1 // its own cancel
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}

@@ -1,0 +1,307 @@
+/// finite-mono's mover, faked (docs/migrations.md): a client of the
+/// platform, not a service it calls. It signs as the mover's key (NIP-98),
+/// pushes rosters, and works its mailbox as the real one does, command by
+/// command, each step reported in order. A stage it uploads through the
+/// platform, in parts, then completes: it holds no bucket credential. Its
+/// levers script what a command comes to: done, failed, stalled after a
+/// part, or nothing at all (the mover down); and the zip and its parts'
+/// size.
+namespace fragment.fakes.mover
+
+/// What the next commands come to.
+@derive(Copy, Eq)
+pub enum Script {
+    /// Each done: stopped, progress, staged; retired; restarted.
+    Done,
+    /// A stage stops the old agent, then fails.
+    Fails,
+    /// A stage stops the old agent and uploads its first part, then nothing more.
+    Stalls,
+    /// The mover is down: it reads nothing and reports nothing.
+    Down,
+}
+
+/// What one poll did with a command, and the answers to its reports.
+/// (Rust's `Worked` is the list of these pairs.)
+pub struct Worked {
+    pub command: fragment.proto.migrations.Command,
+    pub answers: Vec<Answered>,
+}
+
+/// One call's answer: its status and JSON.
+pub struct Answered {
+    pub status: u16,
+    pub body: std.json.Value,
+}
+
+pub struct Mover {
+    keys: fragment.nip98.Keys,
+    /// The platform's origin, as the mover calls it.
+    base: str,
+    http: http.Client,
+    state: std.sync.Mutex<State>,
+}
+
+struct State {
+    script: Script,
+    /// The zip it stages, and the size of each part it sends.
+    zip: Vec<u8>,
+    part: u64,
+    /// The files and their bytes its manifests say the zip holds, when a
+    /// lane stages a real home (`home`); a stand-in's otherwise.
+    counted: Option<(u64, u64)>,
+    /// Whether its manifests say the zip carries a SimpleX chat.
+    simplex: bool,
+    /// The last `seq` reported on each command.
+    seqs: sorted.Map<str, u64>,
+}
+
+pub fn Mover.new(origin: str, move keys: fragment.nip98.Keys) -> Mover needs { task.All } {
+    let zip = fixture_zip(64 * 1024)
+    let part = zip.len()
+    Mover {
+        keys,
+        base: base.trim_end(origin, "/"),
+        http: http.Client.new(http.Options { call_ns: .Some(30_000_000_000) }),
+        state: std.sync.Mutex.new(State { script: Script.Done, zip, part, counted: .None, simplex: false, seqs: sorted.Map.new() }),
+    }
+}
+
+pub fn Mover.free(move me: Mover) needs { task.All } {
+    let Mover { http, state, .. } = move me
+    let _ = std.sync.Mutex.into_inner(move state)
+    http.free()
+}
+
+/// The key's npub: what the deployment's `migrations.mover` names.
+pub fn Mover.npub(me: Mover) -> str {
+    fragment.core.npub.encode(me.keys.pubkey_hex())
+}
+
+pub fn Mover.script(me: Mover, s: Script) {
+    me.state.with({ mut held => held.script = s })
+}
+
+/// The zip the next stages upload, in parts of `part` bytes.
+pub fn Mover.zip(me: Mover, move zip: Vec<u8>, part: u64) {
+    assert part > 0 // a part holds bytes
+    me.state.with({ mut held =>
+        held.zip = zip.clone()
+        held.part = part
+        held.counted = .None
+    })
+}
+
+/// A home's zip the next stages upload, in parts of `part` bytes, its
+/// manifests counting its `files` and their `bytes`, as the mover's do.
+pub fn Mover.home(me: Mover, move zip: Vec<u8>, part: u64, files: u64, bytes: u64) {
+    assert part > 0 // a part holds bytes
+    me.state.with({ mut held =>
+        held.zip = zip.clone()
+        held.part = part
+        held.counted = .Some((files, bytes))
+    })
+}
+
+/// Whether the next stages' manifests say they carry a SimpleX chat.
+pub fn Mover.simplex(me: Mover, carries: bool) {
+    me.state.with({ mut held => held.simplex = carries })
+}
+
+/// The zip the next stages upload.
+pub fn Mover.zip_bytes(me: Mover) -> Vec<u8> {
+    me.state.with({ mut held => held.zip.clone() })
+}
+
+/// One signed call, as the mover makes it.
+pub fn Mover.call(me: Mover, method: str, path: str, body: Option<std.json.Value>) -> Answered needs { task.All } fails { base.Oops } {
+    match body {
+        .Some(b) => me.send(method, path, .Some(std.bytes.of_str(b.encode())), "application/json")?,
+        .None => me.send(method, path, .None, "application/json")?,
+    }
+}
+
+/// One signed call with `body` of `kind`, if any.
+priv fn Mover.send(me: Mover, method: str, path: str, body: Option<Vec<u8>>, kind: str) -> Answered needs { task.All } fails { base.Oops } {
+    let url = "${me.base}$path"
+    let now = (os.now_ms() / 1000).to_i64()
+    let auth = me.keys.header(method, url, body ?? [], now)
+    let ask = http.ask(method, url).header("authorization", auth)
+    if body is .Some(b) {
+        ask = ask.header("content-type", kind).with(b)
+    }
+    let whole = me.http.whole(ask, u64.MAX) catch { e => fail base.within(e, "$method $url") }
+    let text = whole.text()
+    Answered { status: whole.status, body: js.parse(text) ?? js.text(text) }
+}
+
+pub fn Mover.push(me: Mover, roster: fragment.proto.migrations.Roster) -> Answered needs { task.All } fails { base.Oops } {
+    me.call("PUT", "/api/migrations/mover/roster", .Some(js.of(roster)))?
+}
+
+pub fn Mover.mailbox(me: Mover) -> Answered needs { task.All } fails { base.Oops } {
+    me.call("GET", "/api/migrations/mover/mailbox", .None)?
+}
+
+pub fn Mover.commands(me: Mover) -> Vec<fragment.proto.migrations.Command> needs { task.All } fails { base.Oops } {
+    let a = me.mailbox()?
+    if !(a.status == 200) { fail base.oops("the mailbox: ${a.status} ${a.body.encode()}") }
+    let mail = js.read<fragment.proto.migrations.Mailbox>(a.body) catch { e => fail base.oops(js.says(e)) }
+    mail.commands
+}
+
+/// Reports `event` on `command` (its command and seq filled in), with the
+/// next `seq` this mover keeps for it.
+pub fn Mover.report(me: Mover, command: fragment.proto.migrations.Command, event: fragment.proto.migrations.Report) -> Answered needs { task.All } fails { base.Oops } {
+    let seq = me.state.with({ mut held =>
+        let next = (held.seqs.get(command.id) ?? 0) + 1
+        let _ = held.seqs.insert(command.id.clone(), next)
+        next
+    })
+    me.report_as(command.old, command.id, seq, event)?
+}
+
+/// Reports with a `seq` and command of the caller's: a replay, or a
+/// stale attempt's.
+pub fn Mover.report_as(me: Mover, old: str, command: str, seq: u64, event: fragment.proto.migrations.Report) -> Answered needs { task.All } fails { base.Oops } {
+    let r = fragment.proto.migrations.Report { command: command.clone(), seq, ..event.clone() }
+    me.call("POST", "/api/migrations/mover/agents/$old/report", .Some(js.of(r)))?
+}
+
+/// Hands `items` off for `command`, as the real mover does once it
+/// stopped the old agent (`POST …/agents/{old}/secrets`).
+pub fn Mover.hand_off(me: Mover, old: str, command: str, move items: Vec<fragment.proto.migrations.HandoffItem>) -> Answered needs { task.All } fails { base.Oops } {
+    let h = fragment.proto.migrations.Handoff { command: command.clone(), items }
+    me.call("POST", "/api/migrations/mover/agents/$old/secrets", .Some(js.of(h)))?
+}
+
+/// Part `n` of `stage`'s zip, its hash in its signed URL.
+pub fn Mover.put_part(me: Mover, stage: str, n: u32, bytes: [u8]) -> Answered needs { task.All } fails { base.Oops } {
+    let sha = std.enc.hex_str(std.crypto.sha256(bytes))
+    me.send("PUT", "/api/migrations/mover/stages/$stage/parts/$n?sha256=$sha", .Some(bytes.to_vec()), "application/octet-stream")?
+}
+
+/// Part `n` of `stage`, its URL naming `sha256` whatever its bytes are.
+pub fn Mover.put_part_claiming(me: Mover, stage: str, n: u32, bytes: [u8], sha256: str) -> Answered needs { task.All } fails { base.Oops } {
+    me.send("PUT", "/api/migrations/mover/stages/$stage/parts/$n?sha256=$sha256", .Some(bytes.to_vec()), "application/octet-stream")?
+}
+
+/// The parts of `stage` the platform has taken.
+pub fn Mover.parts(me: Mover, stage: str) -> Answered needs { task.All } fails { base.Oops } {
+    me.call("GET", "/api/migrations/mover/stages/$stage/parts", .None)?
+}
+
+pub fn Mover.complete(me: Mover, stage: str, manifest: fragment.proto.migrations.Manifest) -> Answered needs { task.All } fails { base.Oops } {
+    me.call("POST", "/api/migrations/mover/stages/$stage/complete", .Some(js.obj([("manifest", js.of(manifest))])))?
+}
+
+/// The manifest of the zip it uploads, for `c`.
+pub fn Mover.manifest(me: Mover, c: fragment.proto.migrations.Command) -> fragment.proto.migrations.Manifest fails { base.Oops } {
+    let phase: fragment.proto.migrations.Phase = c.phase.filter({ _ => c.kind == fragment.proto.migrations.CommandKind.StopAndStage }) ?? fail base.oops("${c.id} is no stage command")
+    let zip = me.zip_bytes()
+    let (files, bytes) = me.state.with({ mut held => held.counted }) ?? (3, 4096)
+    fragment.proto.migrations.Manifest {
+        format: fragment.proto.migrations.STAGE_FORMAT.clone(),
+        old: c.old.clone(),
+        phase,
+        attempt: c.attempt,
+        layout: "finite-computer",
+        zip_bytes: zip.len(),
+        zip_sha256: std.enc.hex_str(std.crypto.sha256(zip)),
+        bytes,
+        files,
+        left: [fragment.proto.migrations.LeftBehind { path: "agent/hermes-home/.env", bytes: 120, why: "secret" }],
+        left_more: .None,
+        simplex: me.state.with({ mut held => held.simplex }),
+        restricted_folders: [],
+    }
+}
+
+/// `c`'s stage uploaded, the parts the platform holds skipped (a
+/// resume), then completed: its manifest's SHA-256.
+pub fn Mover.stage(me: Mover, c: fragment.proto.migrations.Command) -> str needs { task.All } fails { base.Oops } {
+    let stage = c.stage.clone().filter({ _ => c.kind == fragment.proto.migrations.CommandKind.StopAndStage }) ?? fail base.oops("${c.id} is no stage command")
+    let (zip, part) = me.state.with({ mut held => (held.zip.clone(), held.part) })
+    let held = me.parts(stage)?
+    if !(held.status == 200) { fail base.oops("$stage's parts: ${held.status} ${held.body.encode()}") }
+    let taken = js.items(js.at(held.body, "parts"))
+    let (n, at) = (0u32, 0u64)
+    while at < zip.len() {
+        let chunk = zip[at..std.num.min(at + part, zip.len())]
+        n += 1
+        at += chunk.len()
+        if taken.any({ p => js.at(p, "n").as_u64() == .Some(n.to_u64()) && js.at(p, "bytes").as_u64() == .Some(chunk.len()) }) {
+            continue
+        }
+        let a = me.put_part(stage, n, chunk)?
+        if !(a.status == 200) { fail base.oops("$stage part $n: ${a.status} ${a.body.encode()}") }
+    }
+    let done = me.complete(stage, me.manifest(c)?)?
+    if !(done.status == 200) { fail base.oops("$stage's complete: ${done.status} ${done.body.encode()}") }
+    js.at(done.body, "manifest_sha256").as_str() ?? fail base.oops("a complete answers its manifest's sha256")
+}
+
+/// One poll: every command in the mailbox worked as the script says,
+/// each step's answer kept.
+pub fn Mover.run_once(me: Mover) -> Vec<Worked> needs { task.All } fails { base.Oops } {
+    let script = me.state.with({ mut held => held.script })
+    if script == Script.Down {
+        return []
+    }
+    let done: Vec<Worked> = []
+    for c in me.commands()? {
+        let answers: Vec<Answered> = []
+        match c.kind {
+            .StopAndStage => {
+                answers.push(me.report(c, event("stopped"))?)
+                answers.push(me.report(c, progress(1, 1))?)
+                match script {
+                    .Done => {
+                        let sha = me.stage(c)?
+                        answers.push(me.report(c, staged(sha))?)
+                    }
+                    .Fails => answers.push(me.report(c, failed("stream", "the fake mover's lever"))?),
+                    .Stalls => {
+                        // one part, then nothing: an upload cut off
+                        let stage = c.stage.clone() ?? fail base.oops("a stage command names its stage")
+                        let (zip, part) = me.state.with({ mut held => (held.zip.clone(), held.part) })
+                        answers.push(me.put_part(stage, 1, zip[..std.num.min(part, zip.len())])?)
+                    }
+                    .Down => {}
+                }
+            }
+            .Retire => answers.push(me.report(c, retired("fake-snapshot-${c.id}"))?),
+            .Restart => answers.push(me.report(c, event("restarted"))?),
+        }
+        done.push(Worked { command: c.clone(), answers })
+    }
+    done
+}
+
+/// A zip's stand-in, `len` bytes the platform never reads inside (the
+/// importer does), each byte known for a range's check.
+pub fn fixture_zip(len: u64) -> Vec<u8> {
+    seq.map(seq.range(0, len), { i => (i * 31 % 251).to_u8() })
+}
+
+/// A report of `kind` alone: what `Mover::report` fills its command and seq into.
+pub fn event(kind: str) -> fragment.proto.migrations.Report {
+    fragment.proto.migrations.Report.of("", 0, kind)
+}
+
+pub fn progress(bytes: u64, files: u64) -> fragment.proto.migrations.Report {
+    fragment.proto.migrations.Report { bytes: .Some(bytes), files: .Some(files), ..event("progress") }
+}
+
+/// Staged, its manifest's SHA-256 as complete answered it (4096 bytes in 3 files).
+pub fn staged(manifest_sha256: str) -> fragment.proto.migrations.Report {
+    fragment.proto.migrations.Report { manifest_sha256: .Some(manifest_sha256.clone()), bytes: .Some(4096), files: .Some(3), ..event("staged") }
+}
+
+pub fn failed(step: str, why: str) -> fragment.proto.migrations.Report {
+    fragment.proto.migrations.Report { step: .Some(step.clone()), why: .Some(why.clone()), ..event("failed") }
+}
+
+pub fn retired(receipt: str) -> fragment.proto.migrations.Report {
+    fragment.proto.migrations.Report { receipt: .Some(receipt.clone()), ..event("retired") }
+}

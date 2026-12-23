@@ -1,0 +1,9 @@
+{
+  "channels": { "activity": {} },
+  "operations": {
+    "write": { "kind": "mutation" }, "refuse": { "kind": "mutation" }, "undeclared": { "kind": "mutation" },
+    "overflow": { "kind": "mutation" }, "deep": { "kind": "mutation" }, "wait_in_mutation": { "kind": "mutation" },
+    "badly": { "kind": "mutation" }, "count": { "kind": "query" }, "read": { "kind": "query" }, "find": { "kind": "query" },
+    "publish_in_query": { "kind": "query" }, "slow": { "kind": "query" }, "walk": { "kind": "job" }, "caught": { "kind": "job" }, "sends": { "kind": "job" }
+  }
+}

@@ -1,0 +1,189 @@
+/// What one run of a program holds while its stack is up: the nodes it
+/// started, the work beside them, and whether the process is ending.
+namespace fragment.devstack
+
+/// What the Rust kept in statics (its live nodes, whether a signal has
+/// come, one removal of containers at a time) and in threads of its own.
+/// A program makes one, runs its work beside whatever uses it, and closes
+/// it once its nodes are gone:
+///
+///     let stack = fragment.devstack.Stack.new()
+///     scope {
+///         let work = fork { stack.run() }
+///         …
+///         stack.close()
+///         std.tasks.Task.join_ok(move work)
+///     }
+///     stack.free()
+pub struct Stack {
+    /// Held across a start: `kill_started` either finds what was started
+    /// or has already refused it.
+    live: chan.Lock<Live>,
+    /// One removal at a time in this process: a signal's (`on_termination`)
+    /// and the run's own end may meet.
+    removing: chan.Lock<bool>,
+    jobs: task.Jobs<Job>,
+    /// signals.blood's.
+    said: fragment.devstack.signals.Said,
+}
+
+/// The nodes this process started in process groups of their own and has
+/// not let go, which a terminal's Ctrl-C does not reach (it signals the
+/// terminal's group), and whether the process is ending (`kill_started`).
+struct Live {
+    ending: bool,
+    groups: Vec<proc.Kid>,
+}
+
+/// Nodes one process runs at once (the e2e runs one; `xtask dev` none in
+/// a group of its own).
+const LIVE_NODES_MAX: u64 = 8
+
+/// What the Rust gave threads of their own.
+enum Job {
+    /// A front door's accept loop, and one connection through it (front.blood).
+    Accept(fragment.devstack.front.Accepting),
+    Pass(fragment.devstack.front.Passing),
+    /// A node's output, into its log and to its front door.
+    Hear(Hearing),
+    /// Docker's events of a project's starts (containers.blood).
+    Drop(fragment.devstack.containers.Dropping),
+    /// The renewals of the cell's OpenBao token (openbao_run.blood).
+    Renew(fragment.devstack.openbao.Renewing),
+    /// The public inbox's accept loop, and one request of it (public_inbox.blood).
+    Accepting(fragment.devstack.public_inbox.Accepting),
+    Serving(fragment.devstack.public_inbox.Serving),
+}
+
+pub fn Stack.new() -> Stack {
+    Stack { live: chan.Lock.new(Live { ending: false, groups: [] }), removing: chan.Lock.new(false), jobs: task.Jobs.new<Job>(), said: fragment.devstack.signals.Said.new() }
+}
+
+/// Does the stack's work, until it is closed and all of it has ended, or
+/// this task is cancelled.
+pub fn Stack.run(stack: Stack) needs { task.All } {
+    stack.jobs.run({ move job => did(stack, move job) })
+}
+
+priv fn did(stack: Stack, move job: Job) needs { task.All } {
+    match move job {
+        .Accept(a) => fragment.devstack.front.accepts(stack, move a),
+        .Pass(p) => fragment.devstack.front.passes(move p),
+        .Hear(h) => hears(move h),
+        .Drop(d) => fragment.devstack.containers.drops(move d),
+        .Renew(r) => fragment.devstack.openbao.renews(move r),
+        .Accepting(a) => fragment.devstack.public_inbox.accepts(stack, move a),
+        .Serving(s) => fragment.devstack.public_inbox.serves(move s),
+    }
+}
+
+/// Ends `run` once what it does has ended: its nodes stopped first.
+pub fn Stack.close(stack: Stack) {
+    stack.jobs.close()
+}
+
+pub fn Stack.free(move stack: Stack) needs { task.All } {
+    let Stack { live, removing, jobs, said: _ } = move stack
+    live.free_with({ move l => {} })
+    removing.free_with({ move r => {} })
+    jobs.free_with({ move job => match move job {
+        .Accept(a) => (move a).free(),
+        .Pass(p) => (move p).free(),
+        .Hear(h) => (move h).free(),
+        .Drop(d) => (move d).free(),
+        .Renew(r) => (move r).free(),
+        .Accepting(a) => (move a).free(),
+        .Serving(s) => (move s).free(),
+    } })
+}
+
+/// SIGKILLs every process this process started and every one those
+/// started (tree.rs): its nodes, the Chromes they started detached, a
+/// lane's own Chrome, which nothing closes on the way out; and refuses
+/// to start another node: the process is ending (a signal, which
+/// `signals.on_termination` handles with this first), and a node started
+/// now would make containers after they were removed. The killed nodes'
+/// `Node`s are let go with the process.
+fn kill_started(stack: Stack) needs { os.All } {
+    let live = stack.live.lent()
+    live.ending = true
+    if (try fragment.devstack.tree.kill(os.pid())) is .Err(e) {
+        os.warn("could not kill the processes this run started: $e")
+    }
+    // each still unreaped: a node strikes its group under this lock before
+    // it reaps its leader (`Node.reap`); its group's process that outlived
+    // a leader already exited (workerd may) is no longer below this one
+    for kid in live.groups {
+        let _ = try kill_group(kid)
+    }
+    live.groups = []
+    stack.live.back(move live)
+}
+
+/// Starts `cmd`, a process this one stops itself (OpenBao): a termination
+/// signal's `kill_started` reaches it as it reaches every process below
+/// this one (tree.rs), so it needs no list of its own. Refused once the
+/// process is ending, when nothing would stop it.
+pub fn spawn(stack: Stack, cmd: proc.Command, how: child.How) -> child.Child needs { task.All } fails { os.Error } {
+    let live = stack.live.lent()
+    if live.ending {
+        stack.live.back(move live)
+        fail os.other("this process is ending (a signal): nothing more starts")
+    }
+    let started = try child.start(cmd, how)
+    stack.live.back(move live)
+    (move started)?
+}
+
+/// Whether `c`, a process this one started and stops itself, ends within
+/// `within` of a SIGTERM; past it, it is killed. Waited for by a cancelled
+/// task too.
+fn stopped(c: child.Child, within: u64) -> bool needs { task.All } {
+    if c.try_wait().is_some() {
+        return true
+    }
+    c.signal(child.TERM)
+    let t0 = os.Instant.now()
+    // bounded by `within`
+    while c.try_wait().is_none() {
+        if t0.elapsed() > within {
+            c.signal(child.KILL)
+            while c.try_wait().is_none() {
+                os.sleep_ms(1)
+            }
+            return false
+        }
+        os.sleep_ms(50)
+    }
+    true
+}
+
+/// SIGKILL to `leader`, every process below it (tree.rs: a Chrome
+/// miniflare started detached is in no group of its) and the process group
+/// it leads, only while `leader` is a child of this process not yet reaped
+/// (alive, or a zombie), so its pid and group id are still its own: a
+/// reaped one's may be another's by now, and its keeper asks nothing of it
+/// (`Node.reaped`).
+fn kill_group(leader: proc.Kid) needs { os.All } fails { base.Oops } {
+    // below it first: the group's SIGKILL would hand what it started to init
+    let below = try fragment.devstack.tree.kill(leader.pid.to_u32())
+    leader.signal(std.sys.SIGKILL, true)
+    let _ = (move below)?
+}
+
+/// Whether the child `kid` has exited, leaving it unreaped (a zombie, whose
+/// group id stays reserved), waiting `most_ms` for it at most: 0 asks, and
+/// -1 waits for its end. A cancelled task waits all the same: what a node
+/// leaves is cleared up on every way out.
+fn exited_unreaped(kid: proc.Kid, most_ms: i32) -> bool needs { os.All } {
+    loop {
+        // its pipe's other end closes as it ends
+        let batch = std.os.poll_batch(kid.ended, std.os.POLLIN)
+        match (try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), most_ms)) {
+            .Ok(n) => return n > 0,
+            .Err(std.os.Errno { code }) => if code != std.os.EINTR {
+                base.broken<()>("a child's end is asked after: ${os.of(code)}")
+            }
+        }
+    }
+}

@@ -1,0 +1,578 @@
+//! The router: which of the agents' chats is read, and when (driver.rs, "following").
+//!
+//! The Rust gives every channel known a task of its own (`read_chat`),
+//! which waits there for its pokes, its permit and its backoff. A task that
+//! waits costs it nothing; here each holds a thread, and std's pool has 254
+//! of them for all the bridge does, so an agent in 300 chats was deaf to
+//! the last of them. Here a channel holds a thread only while the platform
+//! is asked about it: what its reader knows between two reads is kept by
+//! the router (`Known`), which hands one look or one read at a time to a
+//! job (`Cx.reads_once`) when there is a place for it (`Places`), and is
+//! told what it came to (`Follow.Came`).
+namespace fragment.bridge.driver
+
+/// A look or a read under way this long gives its place to the next: its
+/// platform hangs, and no other channel waits for it. The Rust's permits
+/// (`SWEEP_READS_AT_ONCE`, `LOOKS_AT_ONCE`) are held until the platform
+/// answers or its request is out of time, so there eight chats that hang
+/// keep every other waiting for up to 15 s, and sixty for two minutes. A
+/// read that is answered takes a tenth of this.
+const SLOW_MS: u64 = 500
+
+/// Looks and reads that hang, at most, beside those the two bounds allow:
+/// with them all, `PULLS_MAX` jobs, and so threads, for all the reading.
+const SLOW_MAX: u64 = 64
+
+/// Looks and reads under way at once, at most.
+const PULLS_MAX: u64 = fragment.bridge.limits.SWEEP_READS_AT_ONCE + fragment.bridge.limits.LOOKS_AT_ONCE + SLOW_MAX
+
+/// What the router is told, in the order it comes (`Router::run`).
+enum Follow {
+    /// The computer's agents, as the engine runs them: one new is read and
+    /// listed (once the first sweep has begun), one gone followed no more.
+    Agents(Vec<fragment.bridge.runtime.Agent>),
+    /// Read every channel known once: the notices socket opened (at a
+    /// start, or again, when a notice may have been missed while it was
+    /// not), or it is refused (`notices`).
+    Sweep,
+    /// A chat has news for an agent of this computer, by its identity
+    /// (the platform's `posted`).
+    Notice { identity: str, frag: str, channel: str },
+    /// An agent of this computer joined `fragment` (`Effect::Joined`); none
+    /// named, its fragments are listed again.
+    Joined { agent: str, frag: Option<str> },
+    /// An agent's fragments, as listed; None, its listing gave up (an
+    /// answer asking again changes nothing).
+    Listed { agent: str, names: Option<Vec<str>> },
+    /// Its listing failed in a way asking again may pass: asked again after
+    /// a jittered backoff.
+    Unlisted { agent: str },
+    /// What a look or a read of a channel came to, and its reader back;
+    /// `read` none: looked at, and to be read.
+    Came { key: (str, str, str), life: u64, look: bool, reader: Reader, read: Option<Read> },
+}
+
+/// Where a channel is with its reads.
+@derive(Copy, Eq)
+enum Place {
+    /// Nothing is owed: the next poke has it read.
+    Rests,
+    /// Its look or its read waits for a place, or is under way.
+    Reads,
+    /// Its last read failed: it is read again then.
+    Waits(u64),
+}
+
+/// A channel known, and its reader between two reads.
+struct Known {
+    place: Place,
+    /// Poked since its read was asked for: one more read once that ends,
+    /// however many pokes came (the Rust's full slot).
+    owed: bool,
+    /// When it was last poked (`Router::pokes`): a sweep reads the latest
+    /// first.
+    poked: u64,
+    /// Changed when the agent's standing in its fragment may have changed:
+    /// an agent of this computer joined it, or the agent's listing no
+    /// longer names it. Its reader looks again (`Reader::look_again`).
+    again: chan.Watch<u64>,
+    reader: Reader,
+    backoff: fragment.bridge.net.Backoff,
+    /// Told apart from one known before under the same name (`Router.lives`):
+    /// what a read of that one comes to is not this one's.
+    life: u64,
+}
+
+/// Known no more.
+fn Known.free(move me: Known) {
+    let Known { again, .. } = move me
+    again.free()
+}
+
+/// Its reader made stale, if it was told to look again.
+priv fn Known.heard(mut me: Known) {
+    let _ = me.reader.look_again(me.again)
+}
+
+/// Looks, or reads: those that wait for a place, in the order asked (a
+/// sweep reads in the order it pokes), and when each under way began.
+struct Places {
+    at_once: u64,
+    waiting: Vec<((str, str, str), u64)>,
+    begun: Vec<((str, str, str), u64, u64)>,
+}
+
+fn Places.new(at_once: u64) -> Places {
+    Places { at_once, waiting: [], begun: [] }
+}
+
+/// Those that hold a place at `now`: under way, and not slow yet.
+priv fn Places.held(me: Places, now: u64) -> u64 {
+    me.begun.filter({ b => b.2.saturating_add(os.ms(SLOW_MS)) > now }).len()
+}
+
+/// When the next of them is slow and gives its place up, if one waits for it.
+priv fn Places.next_at(me: Places, now: u64) -> u64 {
+    let next = clock.NEVER
+    if !me.waiting.is_empty() {
+        for (_, _, at) in me.begun {
+            let slow = at.saturating_add(os.ms(SLOW_MS))
+            if slow > now {
+                next = std.num.min(next, slow)
+            }
+        }
+    }
+    next
+}
+
+/// One of them is over.
+priv fn Places.over(mut me: Places, key: (str, str, str), life: u64) {
+    if me.begun.find_index({ b => b.0 == key && b.1 == life }) is .Some(i) {
+        let _ = try me.begun.remove(i)
+    }
+}
+
+/// An agent's listing under way: it runs, or waits to be asked again.
+struct Listing { backoff: fragment.bridge.net.Backoff, until: Option<u64> }
+
+/// The one task that follows the agents' chats (FIN-1133). It
+/// owns every channel known and what its reader knows, and is told by one
+/// channel what changed: notices, sweeps, joins, listings, the agents, and
+/// what each read came to. Nothing it holds is shared, nor locked; and it
+/// waits for nothing it hands out, so a slow platform never holds it.
+struct Router {
+    agents: Vec<fragment.bridge.runtime.Agent>,
+    /// each by its key, once
+    known: Vec<((str, str, str), Known)>,
+    pokes: u64,
+    lives: u64,
+    /// First looks under way at once (`LOOKS_AT_ONCE`): apart from
+    /// `reads`, so a listing's looks at many fragments never hold up a
+    /// read of a chat followed.
+    looks: Places,
+    /// Reads under way at once (`SWEEP_READS_AT_ONCE`).
+    reads: Places,
+    /// `SLOW_MAX` hang, and more wait: said once, until one ends.
+    said_full: bool,
+    /// A sweep has begun this life: no agent is listed before, so no chat
+    /// is read before the notices that come after its read can reach here.
+    swept: bool,
+    /// The agents whose listing is under way: one at a time each.
+    listing: sorted.Map<str, Listing>,
+}
+
+fn Router.new() -> Router {
+    Router {
+        agents: [],
+        known: Vec.new_linear<((str, str, str), Known)>(),
+        pokes: 0,
+        lives: 0,
+        looks: Places.new(fragment.bridge.limits.LOOKS_AT_ONCE),
+        reads: Places.new(fragment.bridge.limits.SWEEP_READS_AT_ONCE),
+        said_full: false,
+        swept: false,
+        listing: sorted.Map.new(),
+    }
+}
+
+fn Router.free(move me: Router) {
+    let Router { known, .. } = move me
+    known.drain_with({ move pair => { let (_, k) = move pair; k.free() } })
+}
+
+/// What wakes the router.
+priv enum Routed { Stop, Relist, Due, Told { m: Option<Follow> } }
+
+/// The router's life. How often each agent's fragments are listed again:
+/// `Config::list_every`.
+fn Cx.routes(me: Cx) needs { bridge.All } {
+    let router = Router.new()
+    let relist = clock.Ticker.at(clock.after(me.cfg.list_every), me.cfg.list_every).delayed()
+    // bounded by the bridge's life: one message a pass, none awaited on
+    loop {
+        let due = router.next_at()
+        let what = task.select({ mut w =>
+            if me.stop.is(true, w) {
+                .Some(Routed.Stop)
+            } else if relist.poll(mut w) {
+                .Some(Routed.Relist)
+            } else if me.router.poll(w) is .Some(m) {
+                .Some(Routed.Told { m: m.clone() })
+            } else if due != clock.NEVER && w.at(due) {
+                .Some(Routed.Due)
+            } else {
+                .None
+            }
+        }) ?? .Stop
+        match what {
+            .Stop | .Told { m: .None } => break,
+            .Relist => if router.swept {
+                for a in router.agents.clone() {
+                    router.list(me, a)
+                }
+            },
+            .Due => router.due(me),
+            .Told { m: .Some(m) } => router.take(me, m),
+        }
+        router.hand_out(me)
+    }
+    router.free()
+}
+
+/// When it has something to do unasked: a backoff over, or a place given up.
+priv fn Router.next_at(me: Router) -> u64 needs { bridge.All } {
+    let now = clock.now()
+    let next = std.num.min(me.looks.next_at(now), me.reads.next_at(now))
+    for pair in me.known.view_linear() {
+        if pair.1.place is .Waits(until) {
+            next = std.num.min(next, until)
+        }
+    }
+    for l in me.listing.values() {
+        next = std.num.min(next, l.until ?? clock.NEVER)
+    }
+    next
+}
+
+/// What waited out its backoff: read again, or listed again.
+priv fn Router.due(mut me: Router, cx: Cx) needs { bridge.All } {
+    let now = clock.now()
+    for i in 0..me.known.len_linear() {
+        if me.known[i].1.place is .Waits(until) && until <= now {
+            me.asks(i)
+        }
+    }
+    for agent in seq.map(me.agents, { a => a.fragment.clone() }) {
+        if me.listing.get(agent) is .Some(l) && l.until is .Some(until) && until <= now {
+            let _ = me.listing.insert(agent.clone(), Listing { until: .None, ..l })
+            cx.jobs.go(.Lists { agent: agent.clone() })
+        }
+    }
+}
+
+/// Where the channel is among those known.
+priv fn Router.at(me: Router, key: (str, str, str)) -> Option<u64> {
+    for i in 0..me.known.len_linear() {
+        if me.known[i].0 == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Its agent, by its fragment.
+priv fn Router.agent(me: Router, named: str) -> Option<fragment.bridge.runtime.Agent> {
+    seq.find(me.agents, { a => a.fragment == named })
+}
+
+/// The channel known no more: what is still asked of it comes to nothing.
+priv fn Router.forget(mut me: Router, i: u64) {
+    match move (try me.known.swap_remove(i)) {
+        .Ok(pair) => {
+            let (_, k) = move pair
+            k.free()
+        }
+        .Err(_) => {}
+    }
+}
+
+fn Router.take(mut me: Router, cx: Cx, m: Follow) needs { bridge.All } {
+    match m {
+        .Agents(agents) => {
+            // one gone is followed no more: what a read of it still under
+            // way comes to is nobody's
+            let i = 0u64
+            while i < me.known.len_linear() {
+                let of = me.known[i].0.0.clone()
+                if agents.any({ a => a.fragment == of }) {
+                    i += 1
+                } else {
+                    me.forget(i)
+                }
+            }
+            let new = seq.keep(agents, { a => !me.agents.any({ b => b.fragment == a.fragment }) })
+            me.agents = agents.clone()
+            // its listing too, when it waits to be asked again (one under
+            // way comes back, and is let go then)
+            let idle = seq.keep(me.listing.keys(), { a => me.agent(a).is_none() && (me.listing.get(a) is .Some(l) && l.until.is_some()) })
+            for a in idle {
+                let _ = me.listing.remove(a)
+            }
+            if me.swept {
+                for a in new {
+                    me.start(cx, a)
+                }
+            }
+        }
+        .Sweep => {
+            // each agent's own `tasks` first, then the latest poked
+            let keys: Vec<(bool, u64, (str, str, str))> = []
+            for pair in me.known.view_linear() {
+                keys.push((pair.0.2 != fragment.bridge.records.TASKS, std.u64.MAX - pair.1.poked, pair.0.clone()))
+            }
+            keys.sort()
+            fragment.bridge.log.event("follow.sweep", js.obj([("channels", js.of(keys.len())), ("first", js.yes(!me.swept))]))
+            for (_, _, key) in keys {
+                me.poke(key)
+            }
+            if !me.swept {
+                me.swept = true
+                for a in me.agents.clone() {
+                    me.start(cx, a)
+                }
+            }
+        }
+        .Notice { identity, frag, channel } => {
+            let .Some(a) = seq.find(me.agents, { a => a.identity == identity }) else { return }
+            if followed(a, frag, channel) {
+                me.poke((a.fragment.clone(), frag.clone(), channel.clone()))
+            }
+        }
+        .Joined { agent, frag } => {
+            let .Some(a) = me.agent(agent) else { return }
+            match frag {
+                .Some(f) => {
+                    // its members changed: every view of it read before
+                    // is stale, so each of its readers reads its view
+                    // again before its next record, and looks at the
+                    // chat again at its next read; none is let go, so no
+                    // read owed is lost (and the new member is followed)
+                    for pair in me.known.view_linear() {
+                        if pair.0.1 == f {
+                            pair.1.again.update({ mut n => n += 1 })
+                        }
+                    }
+                    if followed(a, f, fragment.bridge.records.CHAT) {
+                        me.poke((a.fragment.clone(), f.clone(), fragment.bridge.records.CHAT))
+                    }
+                }
+                .None => me.list(cx, a),
+            }
+        }
+        .Listed { agent, names } => me.listed(agent, names),
+        .Unlisted { agent } => {
+            let its = me.listing.remove(agent)
+            if me.agent(agent).is_some() && its is .Some(l) {
+                let backoff = l.backoff
+                let until = clock.after(os.ms(backoff.next_ms()))
+                let _ = me.listing.insert(agent.clone(), Listing { backoff, until: .Some(until) })
+            }
+        }
+        .Came { key, life, look, reader, read } => me.came(key, life, look, reader, read),
+    }
+}
+
+/// An agent's fragments, as listed.
+priv fn Router.listed(mut me: Router, agent: str, names: Option<Vec<str>>) needs { bridge.All } {
+    let _ = me.listing.remove(agent)
+    let .Some(a) = me.agent(agent) else { return }
+    let .Some(names) = names else { return }
+    let listed: sorted.Set<(str, str, str)> = sorted.Set.new()
+    for name in names {
+        let channel = if name == a.fragment { fragment.bridge.records.TASKS } else { fragment.bridge.records.CHAT }
+        let _ = listed.insert((a.fragment.clone(), name.clone(), channel))
+    }
+    // one known and no longer listed is looked at again: its
+    // reader finds its agent gone from it (the engine lets its
+    // turns there go; a public chat still reads, but takes no
+    // wake subscription from a non-member), and it is forgotten
+    let unlisted: Vec<(str, str, str)> = []
+    let known: sorted.Set<(str, str, str)> = sorted.Set.new()
+    for pair in me.known.view_linear() {
+        let _ = known.insert(pair.0.clone())
+        if pair.0.0 == a.fragment && pair.0.1 != a.fragment && !listed.contains(pair.0) {
+            pair.1.again.update({ mut n => n += 1 })
+            unlisted.push(pair.0.clone())
+        }
+    }
+    // one new is read; one known is read at its notices
+    for key in listed.list() {
+        if !known.contains(key) {
+            me.poke(key)
+        }
+    }
+    for key in unlisted {
+        me.poke(key)
+    }
+}
+
+/// What a look or a read of a channel came to: what the Rust's `read_chat`
+/// does after each.
+priv fn Router.came(mut me: Router, key: (str, str, str), life: u64, look: bool, reader: Reader, read: Option<Read>) needs { bridge.All } {
+    if look { me.looks.over(key, life) } else { me.reads.over(key, life) }
+    // of one let go since (its agent was no longer the computer's), or of
+    // one known before it under its name
+    let .Some(i) = me.at(key) else { return }
+    if me.known[i].1.life != life {
+        return
+    }
+    me.known[i].1.reader = reader.clone()
+    match read {
+        // followed: read next
+        .None => me.reads.waiting.push((key.clone(), life)),
+        .Some(.Done { more }) => {
+            me.known[i].1.backoff.reset()
+            if more {
+                me.asks(i)
+            } else {
+                me.rests(i)
+            }
+        }
+        .Some(.Ended(.Stopped)) => me.known[i].1.place = .Rests,
+        .Some(.Passed) | .Some(.Ended(.Gone)) => {
+            if me.known[i].1.owed {
+                // poked since (a join, or a notice): looked at afresh. (The
+                // Rust's reader ends with that poke unread: the channel is
+                // followed again from the next listing.)
+                me.known[i].1.reader = Reader.new(me.known[i].1.again.version())
+                me.rests(i)
+            } else {
+                // known no more: a join, a notice or the next listing finds
+                // it again (so one that gains a chat is followed from that
+                // listing)
+                me.forget(i)
+            }
+        }
+        .Some(.Ended(.Again(why))) => {
+            fragment.bridge.log.event("follow.again", js.obj([
+                ("agent", js.of(key.0)),
+                ("fragment", js.of(key.1)),
+                ("channel", js.of(key.2)),
+                ("why", js.of(why)),
+            ]))
+            me.known[i].1.reader.last = .None
+            me.known[i].1.place = .Waits(clock.after(os.ms(me.known[i].1.backoff.next_ms())))
+        }
+    }
+}
+
+/// Its read is over: read again if it was poked since, else it rests.
+priv fn Router.rests(mut me: Router, i: u64) {
+    if me.known[i].1.owed {
+        me.known[i].1.owed = false
+        me.asks(i)
+    } else {
+        me.known[i].1.place = .Rests
+    }
+}
+
+/// Its next look (its first, or one again) or its next read, asked for.
+priv fn Router.asks(mut me: Router, i: u64) {
+    me.known[i].1.place = .Reads
+    me.known[i].1.heard()
+    let its = (me.known[i].0.clone(), me.known[i].1.life)
+    if me.known[i].1.reader.seen {
+        me.reads.waiting.push(its)
+    } else {
+        me.looks.waiting.push(its)
+    }
+}
+
+/// Each look and read that waits, while there is a place for it.
+priv fn Router.hand_out(mut me: Router, cx: Cx) needs { bridge.All } {
+    // bounded by those that wait: each pass takes one
+    while me.hands(cx, true) {}
+    while me.hands(cx, false) {}
+    let under_way = me.looks.begun.len() + me.reads.begun.len()
+    let waiting = me.looks.waiting.len() + me.reads.waiting.len()
+    if under_way < PULLS_MAX || waiting == 0 {
+        me.said_full = false
+    } else if !me.said_full {
+        me.said_full = true
+        fragment.bridge.log.event("follow.slow", js.obj([("under_way", js.of(under_way)), ("waiting", js.of(waiting))]))
+    }
+}
+
+/// One of them, if one waits and may begin.
+priv fn Router.hands(mut me: Router, cx: Cx, look: bool) -> bool needs { bridge.All } {
+    let now = clock.now()
+    if me.looks.begun.len() + me.reads.begun.len() >= PULLS_MAX {
+        return false
+    }
+    let next = if look { next_of_places(mut me.looks, now) } else { next_of_places(mut me.reads, now) }
+    let .Some((key, life)) = next else { return false }
+    // let go since, or known afresh
+    let .Some(i) = me.at(key) else { return true }
+    if me.known[i].1.life != life {
+        return true
+    }
+    let .Some(agent) = me.agent(key.0) else { return true }
+    if look {
+        me.looks.begun.push((key.clone(), life, now))
+    } else {
+        me.reads.begun.push((key.clone(), life, now))
+    }
+    cx.jobs.go(.Reads { key: key.clone(), agent, reader: me.known[i].1.reader.clone(), again: me.known[i].1.again.share(), look, life })
+    true
+}
+
+/// The first that waits for a place there is, but for one whose channel an
+/// earlier read still reads (of a life before): one read of a channel at a
+/// time.
+priv fn next_of_places(mut p: Places, now: u64) -> Option<((str, str, str), u64)> {
+    if p.held(now) >= p.at_once {
+        return .None
+    }
+    let i = p.waiting.find_index({ q => !p.begun.any({ b => b.0 == q.0 }) })?
+    (try p.waiting.remove(i)).ok()
+}
+
+/// An agent's own `tasks` read, and its fragments listed.
+fn Router.start(mut me: Router, cx: Cx, a: fragment.bridge.runtime.Agent) needs { bridge.All } {
+    me.poke((a.fragment.clone(), a.fragment.clone(), fragment.bridge.records.TASKS))
+    me.list(cx, a)
+}
+
+/// The channel read (again): at once if it rests, else once more after the
+/// read it waits for.
+fn Router.poke(mut me: Router, key: (str, str, str)) {
+    me.pokes += 1
+    if me.at(key).is_none() {
+        me.lives += 1
+        me.known.push_linear((key.clone(), Known {
+            place: .Rests,
+            owed: false,
+            poked: 0,
+            again: chan.Watch.new(0u64),
+            reader: Reader.new(0),
+            backoff: std.Default.default(),
+            life: me.lives,
+        }))
+        let last = me.known.len_linear() - 1
+        me.known[last].1.reader.told = me.known[last].1.again.version()
+    }
+    let i = me.at(key) ?? base.broken("known by now")
+    me.known[i].1.poked = me.pokes
+    if me.known[i].1.place == .Rests {
+        me.asks(i)
+    } else {
+        me.known[i].1.owed = true
+    }
+}
+
+/// Lists the agent's fragments in a task of its own (a slow listing
+/// never holds the router), one listing at a time each, asked again
+/// after a jittered backoff until it answers in a way asking again may
+/// pass. Every fragment listed is followed: bounded by the listing's
+/// answer (`ANSWER_MAX_BYTES`).
+fn Router.list(mut me: Router, cx: Cx, agent: fragment.bridge.runtime.Agent) needs { bridge.All } {
+    if me.listing.contains(agent.fragment) {
+        return
+    }
+    let _ = me.listing.insert(agent.fragment.clone(), Listing { backoff: std.Default.default(), until: .None })
+    cx.jobs.go(.Lists { agent: agent.fragment.clone() })
+}
+
+/// That task: one listing, the router told what it came to.
+fn Cx.lists(me: Cx, agent: str) needs { bridge.All } {
+    match (try me.api.fragments(agent)) {
+        .Ok(listed) => {
+            fragment.bridge.log.event("discover", js.obj([("agent", js.of(agent)), ("fragments", js.of(listed.len()))]))
+            let _ = me.router.send(.Listed { agent: agent.clone(), names: .Some(seq.map(listed, { f => f.name.clone() })) })
+        }
+        .Err(e) => {
+            fragment.bridge.log.event("discover.failed", js.obj([("agent", js.of(agent)), ("error", js.of("$e")), ("again", js.yes(e.retryable()))]))
+            let _ = me.router.send(if e.retryable() { .Unlisted { agent: agent.clone() } } else { .Listed { agent: agent.clone(), names: .None } })
+        }
+    }
+}

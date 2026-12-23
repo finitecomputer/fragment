@@ -1,0 +1,249 @@
+/// What a computer's owner is told of it, in words (FIN-458): each notice
+/// `notices` works out, as the `Notice` every client draws the same way,
+/// with its actions' routes. Short and calm, and a warning only where one
+/// is literally true.
+namespace fragment.core.computer.said
+
+/// What the words need of the computer beyond its notices.
+pub struct Facts {
+    pub computer: str,
+    /// The start its owner sees: what a Restart names (`RestartAsk`).
+    pub generation: u64,
+    pub always_on: bool,
+    /// Where its owner gets help when it won't start (`support_url_ok`).
+    pub support: Option<str>,
+    /// The deployment's changelog fragment URL (`changelog_fragment`), linked
+    /// from update notices as "What's new".
+    pub changelog: Option<str>,
+    pub now_ms: i64,
+    /// An agent's own computer (docs/computers.md, "What a computer is"):
+    /// its notices' ids name it, as its person's other computers tell the
+    /// same notices beside it (an update each, at a release), each read or
+    /// dismissed by its id.
+    pub agents_own: bool,
+}
+
+/// `told` (`notices`, in its order), in words. Their ids are their
+/// person's own computer's as they were (what they read and dismissed
+/// stays so), and an agent's own's with its id after them.
+pub fn said(told: [fragment.proto.computer.ComputerNotice], f: Facts) -> Vec<fragment.proto.notice.Notice> {
+    seq.map(told, { n =>
+        let n = one(n, f)
+        if f.agents_own {
+            n.id = "${n.id}@${f.computer}"
+        }
+        n
+    })
+}
+
+/// An action's body: `{key: value}`.
+priv fn body(key: str, move value: std.json.Value) -> std.json.Value {
+    js.obj([("$key", value)])
+}
+
+/// An awake notice's Stop: `{agent, since}` (`AwakeStop`), that hold's.
+priv fn stop_hold(agent: str, since: i64) -> std.json.Value {
+    let b = body("agent", js.text(agent))
+    js.put(mut b, "since", shape.of(since))
+    b
+}
+
+/// The OK of a notice that its newest save did not fit its disk:
+/// `{life, tooBig}` (`NoticeSeen`).
+priv fn seen_too_big(life: u64) -> std.json.Value {
+    js.obj([("life", shape.of(life)), ("tooBig", js.yes(true))])
+}
+
+priv fn notice(move id: str, kind: str, level: fragment.proto.notice.NoticeLevel, move title: str) -> fragment.proto.notice.Notice {
+    fragment.proto.notice.Notice {
+        id,
+        kind: kind.clone(),
+        level,
+        title,
+        text: .None,
+        detail: .None,
+        until: .None,
+        actions: [],
+        must_answer: false,
+        image: .None,
+        field: .None,
+        agent: .None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: .None,
+    }
+}
+
+/// A route of its computer's.
+priv fn at(f: Facts, path: str) -> str {
+    "/api/computers/${f.computer}/$path"
+}
+
+priv fn restart(f: Facts, label: str) -> fragment.proto.notice.NoticeAction {
+    fragment.proto.notice.NoticeAction.post(label, at(f, "restart"), body("generation", shape.of(f.generation)))
+}
+
+/// The actions there are of these.
+priv fn offered(actions: Vec<Option<fragment.proto.notice.NoticeAction>>) -> Vec<fragment.proto.notice.NoticeAction> {
+    seq.filter_map(actions, { a => a.clone() })
+}
+
+priv fn one(n: fragment.proto.computer.ComputerNotice, f: Facts) -> fragment.proto.notice.Notice {
+    match n {
+        .WontWake { why } => fragment.proto.notice.Notice {
+            text: .Some("${wont_start(why)} Your agents can't answer until it does."),
+            detail: .Some("${f.computer}: $why"),
+            actions: offered([.Some(restart(f, "Restart")), f.support.clone().map({ move url => fragment.proto.notice.NoticeAction.open("Get help", url) })]),
+            ..notice("wont_wake", "wont_wake", fragment.proto.notice.NoticeLevel.Warn, "Your computer won't start")
+        },
+        // its stop in words, never as `until`: a stop's own save may run on
+        // past that time, and the warning holds until the computer says so
+        .Unsaved { since, why, stops_at, .. } => fragment.proto.notice.Notice {
+            text: .Some("It hasn't saved for ${fragment.core.notice.span(f.now_ms - since)}, so what its agents did since isn't kept yet. It keeps trying, and Restart tries to save first.${match stops_at {
+                    .Some(at) if at > f.now_ms => " If it still can't, it stops in about ${fragment.core.notice.span(at - f.now_ms)}.",
+                    .Some(_) => " If it still can't, it stops soon.",
+                    .None => "",
+                }}"),
+            detail: .Some(why.clone()),
+            actions: [restart(f, "Restart now")],
+            ..notice("unsaved", "unsaved", fragment.proto.notice.NoticeLevel.Warn, "Your computer can't save right now")
+        },
+        .WentBack { life, pending, save, saved_at, ended_at, unchanged, too_big, .. } => {
+            // the span between the save it goes back to and its stop, which
+            // stays true however long the notice waits
+            let since: Option<str> = match (saved_at, ended_at) {
+                (.Some(saved), .Some(ended)) => .Some(fragment.core.notice.span(ended - saved)),
+                _ => .None,
+            }
+            let said = match (save, unchanged, since, pending) {
+                // its newest save did not fit its disk (Paul, 2026-11-20):
+                // where it went back to, and that the newer files are kept
+                (.Some(_), _, since, false) if too_big => {
+                    let back_to = since.map_or("an older save", { move since => "its save from $since before it stopped" })
+                    "It went back to $back_to. The newer files are kept for ${fragment.core.computer.limits.SET_ASIDE_KEPT_MS / (24 * 60 * 60_000)} days: you can still export them in Settings."
+                }
+                (.None, _, _, true) => "Nothing on it was saved yet, so it will start fresh. Your chats are all here.",
+                (.None, unchanged, _, false) => "Nothing on it was saved yet, so it started fresh. Your chats are all here.${ask_again(unchanged)}",
+                // nothing ran on it after that save that may change its
+                // files: where it went back to, and no loss (a warning only
+                // where one is literally true)
+                (.Some(_), true, since, pending) => {
+                    let back_to = since.map_or("its last save", { move since => "its save from $since before it stopped" })
+                    let goes = if pending { "When it starts again, it goes back to" } else { "It went back to" }
+                    "$goes $back_to. Your agents' work and chats are all here."
+                }
+                (.Some(_), false, since, pending) => {
+                    let lost = since.map_or("on it since its last save", { move since => "made in the $since before it stopped" })
+                    match pending {
+                        true => "When it starts again, changes $lost won't be there. Your chats are all here.",
+                        false => "Changes $lost weren't kept. Your chats are all here.${ask_again(false)}",
+                    }
+                }
+            }
+            let title = match (pending, too_big, save) {
+                (true, _, _) => "Your computer stopped",
+                (false, true, .Some(_)) => "Your computer's newest save didn't fit its disk",
+                (false, _, _) => "Your computer restarted",
+            }
+            fragment.proto.notice.Notice {
+                text: .Some(said),
+                // its OK names which notice of that life it is (`saw_notice`)
+                actions: [fragment.proto.notice.NoticeAction.post("OK", at(f, "notices/seen"), if too_big && !pending && save.is_some() { seen_too_big(life) } else { body("life", shape.of(life)) })],
+                ..notice("went_back:$life", "went_back", fragment.proto.notice.NoticeLevel.Info, title.clone())
+            }
+        }
+        // its save may not restore beside the new image: it stays on the
+        // one it has, and a restart (which would take the new one) is not
+        // offered until there is room (docs/computers.md, "An image's share
+        // of the disk")
+        .Update { version, room_first: true } => fragment.proto.notice.Notice {
+            text: .Some("Make room first: ask your agent to move big files to storage. Until then your computer stays as it is."),
+            actions: offered([
+                f.changelog.clone().map({ move base => fragment.proto.notice.NoticeAction.open("What's new", "$base#$version") }),
+                .Some(fragment.proto.notice.NoticeAction.post("Later", at(f, "notices/later"), body("version", js.text(version)))),
+            ]),
+            ..notice("update:$version:room", "update", fragment.proto.notice.NoticeLevel.Info, ("An update is ready for your computer"))
+        },
+        .Update { version, room_first: false } => fragment.proto.notice.Notice {
+            // never restarted behind their agents' backs; an always-on
+            // computer never sleeps, so never updates by itself
+            text: .Some("Restart to get it; your chats and work are kept.${if f.always_on { "" } else { " It also updates by itself the next time your computer sleeps." }}"),
+            actions: offered([
+                .Some(restart(f, "Restart")),
+                f.changelog.clone().map({ move base => fragment.proto.notice.NoticeAction.open("What's new", "$base#$version") }),
+                .Some(fragment.proto.notice.NoticeAction.post("Later", at(f, "notices/later"), body("version", js.text(version)))),
+            ]),
+            ..notice("update:$version", "update", fragment.proto.notice.NoticeLevel.Info, ("An update is ready for your computer"))
+        },
+        .DiskFilling { room, .. } => fragment.proto.notice.Notice {
+            // Paul, 2026-11-18: its agent makes room (`fragment offload`, the
+            // `disk-space-finite` skill). The room is what a restore of its
+            // save leaves (docs/computers.md, "Room to restore"), never what
+            // `df` says: at none, its next start may not restore it.
+            text: .Some((if room == 0 { "It may not start again until there is room. Ask your agent to move big files to storage." } else { "Ask your agent to move big files to storage." }).clone()),
+            ..notice("disk_filling", "disk_filling", fragment.proto.notice.NoticeLevel.Warn, if room == 0 { ("Your computer is full") } else { "Your computer is almost full (${fragment.core.notice.size(room)} left)" })
+        },
+        // Paul, 2026-12-05 (FIN-1108): show the owner first, as a trial's end
+        // is told; nothing of it is logged naming the computer
+        .Unreached { dns_since: .Some(since), .. } => fragment.proto.notice.Notice {
+            text: .Some("For ${fragment.core.notice.span(f.now_ms.saturating_sub(since))}, the name servers where it runs haven't answered, so your agents may not reach websites. Your chats and Finite itself still work."),
+            ..notice("unreached:dns", "unreached", fragment.proto.notice.NoticeLevel.Warn, "Your computer can't look up web addresses")
+        },
+        // what its agent asked, in its agent's open chat (FIN-1198): calm,
+        // its agent's own words, its countdown, and Stop, which ends the
+        // hold at once: it then sleeps as it would have with none (an open
+        // chat's wait still applies), so its words promise no "now"
+        .Awake { agent, reason, since, until } => fragment.proto.notice.Notice {
+            text: .Some("Your agent asked, for: $reason"),
+            until: .Some(fragment.proto.notice.Until { at: until, said: "It can sleep again" }),
+            actions: [fragment.proto.notice.NoticeAction.post("Stop", at(f, "awake/stop"), stop_hold(agent, since)).done("Stopped. Your computer will sleep once it's idle.")],
+            agent: .Some(agent.clone()),
+            ..notice("awake:$agent:$since", "awake", fragment.proto.notice.NoticeLevel.Info, ("Your computer is staying awake"))
+        },
+        .Unreached { from, to, .. } => {
+            let (from, to) = ((from ?? f.now_ms), (to ?? f.now_ms))
+            fragment.proto.notice.Notice {
+                text: .Some("For ${fragment.core.notice.span(to.saturating_sub(from))}, ending ${fragment.core.notice.span(f.now_ms.saturating_sub(to))} ago, your agents couldn't reach Finite, so they may have missed messages then. It's back now."),
+                ..notice("unreached:$to", "unreached", fragment.proto.notice.NoticeLevel.Info, "Your computer couldn't reach Finite")
+            }
+        }
+    }
+}
+
+/// What a lost life's notice adds once its computer is back (not
+/// `pending`) when a turn may have run on it after its save (not
+/// `unchanged`): a message its agent was answering then may never be
+/// answered, as its computer came back from before it (FIN-1097: a Mac's
+/// power cut on a box). Its bridge takes a cut turn up again by itself
+/// when it can (FIN-501), and a message sent again while it does runs
+/// after it, twice over, so it asks for one only with no reply and no
+/// work on one; never while it is still stopped.
+priv fn ask_again(unchanged: bool) -> str {
+    if unchanged {
+        ""
+    } else {
+        " If an agent was answering you when it stopped, it may carry on by itself. If a minute later its chat shows no reply and it isn't working on one, send your message again."
+    }
+}
+
+/// Why a computer won't start, in plain words; the platform's own stay in
+/// the notice's detail, for whoever helps. No time it may not keep: a big
+/// restore takes a start up to 15 minutes (#1001).
+priv fn wont_start(why: str) -> str {
+    let lower = std.text.ascii_lower_str(why)
+    if why.contains(fragment.core.computer.lifecycle.event.NO_ROOM) {
+        "There's no room on its server for another computer right now, so it can't start."
+    } else if why.contains("not ready within") {
+        "It didn't finish starting in time."
+    } else if why.contains("kept stopping") {
+        "It kept stopping as soon as it started."
+    } else if why.contains("check") {
+        "Its saved files didn't pass their check."
+    } else if ["restore", "archive", "backup"].any({ w => lower.contains(w) }) {
+        "Its save couldn't be restored."
+    } else {
+        "It couldn't start."
+    }
+}
+

@@ -1,0 +1,105 @@
+/// `app.Shape` against `std.Json`, for types that have both: the same text,
+/// and the same said of any text, whole or broken.
+namespace app
+
+@derive(std.Json, Shape)
+priv struct Leaf { a: i64, b: Option<str>, @std.Json(rename: "type") @Shape(rename: "type") kind: bool }
+
+@derive(std.Json, Shape)
+priv struct Tree {
+    name: str,
+    leaves: Vec<Leaf>,
+    @std.Json(omit_empty: true) @Shape(omit_empty: true) one: Option<Leaf>,
+    x: f64,
+    n: u64,
+    @std.Json(omit_empty: true, rename: "some-more") @Shape(omit_empty: true, rename: "some-more") more: Option<Vec<str>>,
+    any: std.json.Value,
+    by: std.Map<str, i64>,
+}
+
+@derive(std.Json, Shape)
+priv struct Bare {}
+
+/// What `std` makes of `text`, and what `app` does: text again, or "no".
+priv fn both<T: std.Json + Shape>(text: str) -> (str, str) {
+    let theirs = try { std.json.encode(std.json.decode<T>(text)?) } catch { _ => "no" }
+    let ours = try { json(from_json<T>(text)?) } catch { _ => "no" }
+    (theirs, ours)
+}
+
+priv const WHOLE: str = "{\"name\":\"a\\n\\u00e9é \\\"\",\"leaves\":[{\"a\":-1,\"b\":null,\"type\":true},{\"type\":false,\"b\":\"x\",\"a\":9223372036854775807}],\"one\":{\"a\":0,\"type\":true},\"x\":1.5e3,\"n\":18446744073709551615,\"some-more\":[\"\",\"y\"],\"any\":{\"k\":[1,2.50,null]},\"by\":{\"p\":1,\"q\":-2}}"
+
+test "a text is read and written as std.Json has it" {
+    for text in [WHOLE, " { \"any\" : null , \"name\":\"\",\"leaves\":[],\"x\":-0.0,\"n\":0,\"by\":{},\"unknown\":{\"deep\":[[]]}} "] {
+        let (theirs, ours) = both<Tree>(text)
+        assert theirs != "no"
+        assert ours == theirs
+    }
+    assert json(Bare {}) == "{}"
+    assert both<Bare>("{\"a\":1}") == ("{}", "{}")
+    assert both<Vec<Option<i64>>>("[1,null, 3 ]") == ("[1,null,3]", "[1,null,3]")
+}
+
+test "what std.Json refuses is refused" {
+    for text in ["", "{", "[]", "null", "{}", "{\"a\":1,\"type\":true,}", "{\"a\":1,\"a\":1,\"type\":true}", "{\"a\":1.0,\"type\":true}", "{\"a\":\"1\",\"type\":true}", "{\"a\":1,\"type\":true} x", "{\"a\":1 \"type\":true}", "{,\"a\":1,\"type\":true}", "{\"a\":9223372036854775808,\"type\":true}", "{\"a\":1,\"type\":null}"] {
+        let (theirs, ours) = both<Leaf>(text)
+        assert theirs == "no"
+        assert ours == "no"
+    }
+    let bad = try { let _ = from_json<Leaf>("{\"a\":1}")?; "" } catch { e => "${e.field ?? "-"}" }
+    assert bad == "type"
+}
+
+@overflow(wrap)
+priv fn next_seed(seed: u64) -> u64 { (seed ^ (seed >> 29)) * 0x9E3779B97F4A7C15 }
+
+test "why it was not read is said as js.says says it" {
+    for text in ["", "[", "{\"a\":1}", "{\"a\":1,\"a\":1}", "{\"a\":\"1\"}", "{\"a\":1,\"type\":null}", "{\"a\":1,\"type\":{}}", "{\"a\":x}", "{\"a\":1,\"b\":[]}", "{\"a\":1,\"b\":true}", "{\"a\":9223372036854775808}"] {
+        let same = try { let _ = from_json<Leaf>(text)?; false } catch { e => unread(e).says == js.says(e) }
+        assert same
+    }
+}
+
+test "any broken text is the same to both" {
+    let bytes = std.bytes.of_str("{}[],:\"0129-.eEnulltrue \\u/x")
+    let seed = 88172645463325252u64
+    let read = 0u64
+    for round in 0u64..6000 {
+        let text: Vec<u8> = []
+        text.append_copy(std.bytes.of_str(WHOLE))
+        for _ in 0u64..1 + round % 3 {
+            seed = next_seed(seed)
+            let at = (seed >> 7) % text.len()
+            // what is written is ASCII, and so must be what it replaces
+            if text[at] >= 128 { continue }
+            if seed % 3 == 0 { let _ = text.remove(at)? } else { text[at] = bytes[(seed >> 40) % bytes.len()] }
+        }
+        let said = std.text.from_utf8(text) catch { _ => continue }
+        let (theirs, ours) = both<Tree>(said)
+        assert ours == theirs
+        if ours != "no" { read += 1 }
+    }
+    // some of it still reads: the two were compared both ways
+    assert read > 300 && read < 5000
+}
+
+@derive(Shape) struct Deep { of: std.json.Value }
+
+fn nested(levels: u64) -> str {
+    let (open, shut) = ("", "")
+    for _ in 0..levels {
+        open.push("[")
+        shut.push("]")
+    }
+    "$open$shut"
+}
+
+// the platform reads an app's whole input with serde_json, which takes 127 levels
+test "an input as deep as the platform reads one is read" {
+    for text in ["{\"of\":${nested(126)}}", "{\"passed\":{\"record\":{\"body\":${nested(124)}}},\"of\":1}"] {
+        let it = try from_json<Deep>(text)
+        assert it is .Ok(_)
+    }
+    assert json(from_json<Deep>("{\"of\":${nested(126)}}")?) == "{\"of\":${nested(126)}}"
+    assert (try from_json<Deep>("{\"of\":${nested(400)}}")) is .Err(_)
+}

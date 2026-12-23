@@ -1,0 +1,415 @@
+/// The wire's shapes as JSON Schema (2020-12), made from proto's source as
+/// schemars makes them from the Rust's: the same document, byte for byte
+/// (wire_tests.blood holds it to docs/wire/openapi.json). A maker is for what
+/// the cell writes (`answers`), where a field is required that is always
+/// written, or for what it reads, where one is that has no default.
+namespace fragment.xtask.wire.source
+
+/// A field as it stands in its shape's schema.
+priv struct Slot {
+    priv field: Field,
+    priv wire: str,
+    /// Written whatever it holds.
+    priv always: bool,
+    /// What leaving it out reads as, where that is said.
+    priv filled: Option<std.json.Value>,
+}
+
+/// The components made so far, from the types met.
+pub struct Schemas {
+    pub answers: bool,
+    priv made: sorted.Map<str, std.json.Value>,
+    /// The type each component is of: two of one name are refused.
+    priv types: sorted.Map<str, str>,
+    /// The types whose fields stand in another's branch, no component.
+    priv within: sorted.Set<str>,
+    /// The entries of `HAND_WRITTEN` met.
+    pub hands: sorted.Set<str>,
+    /// The types marked open.
+    pub open: sorted.Set<str>,
+    /// `other <type> <value>`, the lock's.
+    pub facts: sorted.Set<str>,
+}
+
+pub fn Schemas.new(answers: bool) -> Schemas {
+    Schemas { answers, made: sorted.Map.new(), types: sorted.Map.new(), within: sorted.Set.new(), hands: sorted.Set.new(), open: sorted.Set.new(), facts: sorted.Set.new() }
+}
+
+/// The types met, by their paths.
+pub fn Schemas.reached(me: Schemas) -> Vec<str> {
+    seq.joined(seq.map(me.types.pairs(), { t => t.1.clone() }), me.within.list())
+}
+
+/// The components made, by name.
+pub fn Schemas.take(me: Schemas) -> std.json.Value {
+    js.obj(me.made.pairs())
+}
+
+/// A type's name as a component, met once: whether it is new.
+priv fn Schemas.meet(mut me: Schemas, def: Def) -> bool fails { base.Oops } {
+    if me.types.get(def.name) is .Some(was) {
+        if was != def.path { fail base.oops("$was and ${def.path} are one component's name: a client's generated type would be either") }
+        return false
+    }
+    let _ = me.types.insert(def.name.clone(), def.path.clone())
+    true
+}
+
+/// A type's schema where it is named: a scalar's own, a component's `$ref`.
+pub fn Schemas.of(mut me: Schemas, src: Source, space: str, typed: str) -> std.json.Value fails { base.Oops } {
+    if scalar(typed) is .Some(s) { return s }
+    if between(typed, "Vec<", ">") is .Some(item) {
+        return js.obj([("type", js.text("array")), ("items", me.of(src, space, item)?)])
+    }
+    if between(typed, "sorted.Map<str, ", ">") is .Some(value) {
+        return js.obj([("type", js.text("object")), ("additionalProperties", me.of(src, space, value)?)])
+    }
+    if between(typed, "Option<", ">") is .Some(held) {
+        if held.starts_with("Option<") { fail base.oops("`$typed`, named in $space: an `Option` of an `Option`, whose two nones are one null") }
+        return or_null(me.of(src, space, held)?)
+    }
+    let path = src.find(space, typed) ?? fail base.oops("`$typed`, named in $space, is no type of the wire's this reader knows (blood/xtask/wire/source.blood)")
+    let def = src.defs.at(path).clone()
+    if inline_by_hand(def.path) { fail base.oops("$path is a frame's, never a field's or a route's") }
+    if me.meet(def)? {
+        let schema = me.component(src, def)?
+        let _ = me.made.insert(def.name.clone(), schema)
+    }
+    js.obj([("$$ref", js.text("${fragment.xtask.wire.openapi.COMPONENTS}${def.name}"))])
+}
+
+priv fn int(format: str, more: [(str, std.json.Value)]) -> Option<std.json.Value> {
+    let said: Vec<(str, std.json.Value)> = [("type", js.text("integer")), ("format", js.text(format))]
+    .Some(js.obj(seq.joined(said, more)))
+}
+
+priv fn scalar(typed: str) -> Option<std.json.Value> {
+    match typed {
+        "str" => .Some(js.obj([("type", js.text("string"))])),
+        "bool" => .Some(js.obj([("type", js.text("boolean"))])),
+        "i64" => int("int64", []),
+        "u64" => int("uint64", [("minimum", js.of(0u64))]),
+        "u32" => int("uint32", [("minimum", js.of(0u64))]),
+        "u16" => int("uint16", [("minimum", js.of(0u64)), ("maximum", js.of(65535u64))]),
+        "f64" => .Some(js.obj([("type", js.text("number")), ("format", js.text("double"))])),
+        "std.json.Value" => .Some(js.yes(true)),
+        _ => .None,
+    }
+}
+
+priv fn or_null(schema: std.json.Value) -> std.json.Value {
+    if schema is .Bool { .. } { return schema.clone() }
+    if js.at(schema, "$$ref").as_str().is_some() {
+        return js.obj([("anyOf", js.list([schema.clone(), js.obj([("type", js.text("null"))])]))])
+    }
+    let out = schema.clone()
+    js.put(mut out, "type", js.list([js.at(schema, "type"), js.text("null")]))
+    out
+}
+
+/// A type's whole schema: refused, naming it, for anything of it this
+/// reader does not know.
+priv fn Schemas.component(mut me: Schemas, src: Source, def: Def) -> std.json.Value fails { base.Oops } {
+    let at = "${def.path} (${def.at})"
+    if !def.unread.is_empty() { fail base.oops("$at: `${def.unread[0]}`, which the wire does not support (blood/xtask/wire/source.blood)") }
+    if def.path == "fragment.proto.Reason" { return reason(mut me, def)? }
+    let derived = seq.has(def.derives, "std.Json")
+    if derived == src.codecs.contains(def.path) { fail base.oops("$at: its codec is a derive's or one by hand, one of them") }
+    // two readings of a default are compared by it (defaults.blood)
+    if src.compared.contains(def.path) { let _ = me.hands.insert("${def.name}: compared by hand") }
+    let schema = match (def.is_enum, def.said.tag.clone(), derived) {
+        (false, .None, _) => {
+            let (slots, closed) = me.slots(src, def)?
+            me.object(src, def, slots, closed, .None)?
+        }
+        (true, .Some(tag), true) => me.tagged(src, def, tag)?,
+        (true, .None, true) => names(def, seq.map(def.variants, { v => (v.name.clone(), renamed(v.name, def.said.rename_all, true) ?? v.name.clone()) }))?,
+        (true, .None, false) => {
+            if holds_values(def) { me.tagged_by_hand(src, def)? } else {
+                let (all, other) = src.names_by_hand(def)?
+                for (v, n) in all { if other == .Some(v.clone()) { let _ = me.facts.insert("other ${def.name} $n") } }
+                names(def, all)?
+            }
+        }
+        _ => fail base.oops("$at: a shape the wire does not support (blood/xtask/wire/source.blood)"),
+    }
+    said(mut schema, def.docs)
+    if def.docs.any({ d => d.contains("Open (`x-fragment-open`, docs/wire)") }) {
+        js.put(mut schema, "x-fragment-open", js.yes(true))
+        let _ = me.open.insert(def.name.clone())
+    }
+    schema
+}
+
+priv fn holds_values(def: Def) -> bool {
+    !def.variants.all({ v => v.held is .Nothing })
+}
+
+/// A doc comment as its shape's description.
+priv fn said(mut schema: std.json.Value, docs: [str]) {
+    if !docs.is_empty() { js.put(mut schema, "description", js.text(std.text.join(docs.to_vec(), "\n"))) }
+}
+
+/// A variant's name on the wire, of `all` its enum's.
+priv fn name_of(v: Variant, all: [(str, str)]) -> std.json.Value {
+    js.text(base.must(seq.find(all, { n => n.0 == v.name }), "every variant is named").1)
+}
+
+/// An enum of names: those no doc comment tells of together, then each that
+/// one does on its own.
+priv fn names(def: Def, all: [(str, str)]) -> std.json.Value fails { base.Oops } {
+    if holds_values(def) { fail base.oops("${def.path} (${def.at}): its variants hold values, and nothing tells them apart (`tag`)") }
+    let (told, plain) = seq.parted(def.variants, { v => !v.docs.is_empty() })
+    let branches: Vec<std.json.Value> = []
+    if !plain.is_empty() { branches.push(js.obj([("type", js.text("string")), ("enum", js.list(seq.map(plain, { v => name_of(v, all) })))])) }
+    if told.is_empty() { return base.must(seq.first(branches), "an enum has a variant") }
+    for v in told {
+        let b = js.obj([("type", js.text("string")), ("const", name_of(v, all))])
+        said(mut b, v.docs)
+        branches.push(b)
+    }
+    js.obj([("oneOf", js.list(branches))])
+}
+
+/// A struct's fields, and whether it is closed.
+priv fn Schemas.slots(mut me: Schemas, src: Source, def: Def) -> (Vec<Slot>, bool) fails { base.Oops } {
+    match src.codecs.get(def.path) {
+        .None => (derived_slots(src, def, def.fields, def.said.rename_all)?, def.said.closed),
+        .Some(lines) => {
+            let c = struct_codec(def.name, seq.map(def.fields, { f => f.name.clone() }), lines)
+            (me.hand_slots(src, def, def.fields, c)?, c.closed)
+        }
+    }
+}
+
+priv fn derived_slots(src: Source, def: Def, fields: [Field], rule: Option<str>) -> Vec<Slot> fails { base.Oops } {
+    let out: Vec<Slot> = []
+    for f in fields {
+        let wire = f.said.rename.clone() ?? renamed(f.name, rule, false) ?? fail base.oops("${def.path}: a `rename_all` this reader does not know")
+        let filled: Option<std.json.Value> = if f.said.omits || f.said.defaulted { .Some(default_of(src, def, f.typed)?) } else { .None }
+        out.push(Slot { field: f.clone(), wire, always: !f.said.omits, filled })
+    }
+    out
+}
+
+/// The fields of a codec by hand, each written and read once, by one name,
+/// and one left out only as what its reader fills in.
+priv fn Schemas.hand_slots(mut me: Schemas, src: Source, def: Def, fields: [Field], c: Codec) -> Vec<Slot> fails { base.Oops } {
+    let at = "${def.path} (${def.at})"
+    if !c.unread.is_empty() { fail base.oops("$at: its codec's `${c.unread[0]}` is a line this reader does not know (blood/xtask/wire/codec.blood)") }
+    if c.wrote.len() != fields.len() || c.reads.len() != fields.len() { fail base.oops("$at: its codec writes ${c.wrote.len()} and reads ${c.reads.len()} of its ${fields.len()} fields") }
+    let out: Vec<Slot> = []
+    for f in fields {
+        let w = seq.find(c.wrote, { w => w.field == f.name }) ?? fail base.oops("$at: its codec does not write ${f.name}")
+        let r = seq.find(c.reads, { r => r.field == f.name }) ?? fail base.oops("$at: its codec does not read ${f.name}")
+        if w.wire != r.wire { fail base.oops("$at: ${f.name} is written as ${w.wire} and read as ${r.wire}") }
+        let default = default_of(src, def, f.typed) catch { _ => js.yes(false) }
+        let optional = f.typed.starts_with("Option<")
+        let filled: Option<std.json.Value> = match r.how {
+            // the Option's own absence, which no default says; a field
+            // left out while it is none says so
+            .Need => if w.omits == Omits.Nothing { Option<std.json.Value>.None } else if optional { Option<std.json.Value>.Some(std.json.Value.Null) } else { fail base.oops("$at: ${f.name} is left out and must be there") },
+            .Or { filled } => match filled {
+                "std.Default.default()" => .Some(default_of(src, def, f.typed)?),
+                "[]" if f.typed.starts_with("Vec<") => .Some(js.list([])),
+                ".None" if optional => .None,
+                "default_true()" => {
+                    pinned(src, def, "default_true")?
+                    .Some(js.yes(true))
+                }
+                _ => fail base.oops("$at: ${f.name} is filled with `$filled`, which this reader does not know"),
+            },
+            .AnyOrNull => .Some(std.json.Value.Null),
+            .Through { name } => {
+                pinned(src, def, name)?
+                let _ = me.hands.insert("${def.name}.${f.name}: $name")
+                .Some(std.json.Value.Null)
+            }
+        }
+        // what it leaves out is what its reader fills in
+        let left_out: Option<std.json.Value> = match w.omits {
+            .Nothing => .None,
+            .Null => .Some(std.json.Value.Null),
+            .Empty => .Some(if f.typed.starts_with("Vec<") { js.list([]) } else { js.obj([]) }),
+            .Default => .Some(default),
+            .True => {
+                pinned(src, def, "is_true")?
+                .Some(js.yes(true))
+            }
+        }
+        if left_out is .Some(v) && !(filled is .Some(d) && js.same(d, v)) {
+            fail base.oops("$at: ${f.name} is left out as ${v.encode()}, and its reader fills in ${match filled { .Some(d) => d.encode(), .None => "nothing" }}")
+        }
+        out.push(Slot { field: f.clone(), wire: w.wire, always: w.omits == Omits.Nothing, filled })
+    }
+    out
+}
+
+/// That a function a type's codec names is the one pinned: the one its name
+/// means there, in its own namespace before those around it.
+priv fn pinned(src: Source, def: Def, name: str) fails { base.Oops } {
+    let path = around(def.space, name, { p => src.fns.contains(p) }) ?? fail base.oops("${def.path}: its codec names `$name`, which is none of proto's functions")
+    let want = seq.find(PINNED, { p => p.0 == path }) ?? fail base.oops("${def.path}: its codec names $path, which is not pinned (blood/xtask/wire/source.blood, PINNED)")
+    if src.body_of(path) != .Some(want.1.clone()) { fail base.oops("$path is not what PINNED says it is: a codec of the wire omits or fills in what its body says") }
+}
+
+/// `std.Default.default()` of a type, as JSON.
+priv fn default_of(src: Source, def: Def, typed: str) -> std.json.Value fails { base.Oops } {
+    if typed.starts_with("Option<") || typed == "std.json.Value" { return std.json.Value.Null }
+    if typed.starts_with("Vec<") { return js.list([]) }
+    if typed.starts_with("sorted.Map<") { return js.obj([]) }
+    match typed {
+        "bool" => return js.yes(false),
+        "str" => return js.text(""),
+        "u16" | "u32" | "u64" | "i64" => return js.of(0u64),
+        _ => {}
+    }
+    let path = src.find(def.space, typed) ?? fail base.oops("${def.path}: a default of `$typed`, which this reader does not know")
+    let of = src.defs.at(path)
+    if !seq.has(of.derives, "Default") { fail base.oops("${def.path}: a default of $path, whose own is not a derive's") }
+    if of.is_enum {
+        let v = seq.find(of.variants, { v => v.chosen }) ?? fail base.oops("$path: a default no variant is marked as")
+        let all: Vec<(str, str)> = if src.codecs.contains(path) { src.names_by_hand(of)?.0 } else { [(v.name.clone(), renamed(v.name, of.said.rename_all, true) ?? v.name.clone())] }
+        return js.text(base.must(seq.find(all, { n => n.0 == v.name }), "every variant is named").1)
+    }
+    let scratch = Schemas.new(true)
+    let (slots, _) = scratch.slots(src, of)?
+    let out = js.obj([])
+    for s in slots { if s.always { js.put(mut out, s.wire, default_of(src, of, s.field.typed)?) } }
+    out
+}
+
+/// An object of these fields, after its tag if it has one.
+priv fn Schemas.object(mut me: Schemas, src: Source, def: Def, slots: [Slot], closed: bool, tag: Option<(str, str)>) -> std.json.Value fails { base.Oops } {
+    let props = js.obj([])
+    let required: Vec<std.json.Value> = []
+    if tag is .Some((key, value)) {
+        js.put(mut props, key, js.obj([("type", js.text("string")), ("const", js.text(value))]))
+        required.push(js.text(key))
+    }
+    for s in slots {
+        let f = s.field
+        let any = js.obj([])
+        let schema = if f.said.raw { any } else {
+            let made = me.of(src, def.space, f.typed)?
+            if made is .Bool { .. } { any } else { made }
+        }
+        let optional = f.typed.starts_with("Option<")
+        let filled: Option<std.json.Value> = if s.filled.is_none() && !me.answers && optional { .Some(std.json.Value.Null) } else { s.filled.clone() }
+        if filled is .Some(d) { js.put(mut schema, "default", d) }
+        said(mut schema, f.docs)
+        if if me.answers { s.always } else { s.filled.is_none() && !optional } { required.push(js.text(s.wire)) }
+        // no word of it: any JSON
+        js.put(mut props, s.wire, if schema == js.obj([]) { js.yes(true) } else { schema })
+        if f.said.raw { let _ = me.hands.insert("${def.name}.${f.name}: raw") }
+    }
+    let out = js.obj([("type", js.text("object"))])
+    if !js.members(props).is_empty() { js.put(mut out, "properties", props) }
+    if !required.is_empty() { js.put(mut out, "required", js.list(required)) }
+    if closed { js.put(mut out, "additionalProperties", js.yes(false)) }
+    out
+}
+
+/// A derived enum told apart by `tag`.
+priv fn Schemas.tagged(mut me: Schemas, src: Source, def: Def, tag: str) -> std.json.Value fails { base.Oops } {
+    let branches: Vec<std.json.Value> = []
+    for v in def.variants {
+        let wire = renamed(v.name, def.said.rename_all, true) ?? fail base.oops("${def.path}: a `rename_all` this reader does not know")
+        let slots = match v.held {
+            .Nothing => [],
+            .Fields { fields } => derived_slots(src, def, fields, .None)?,
+            .One { .. } => fail base.oops("${def.path}.${v.name}: a derived variant of another type's fields, which the wire does not support"),
+        }
+        let b = me.object(src, def, slots, def.said.closed, .Some((tag.clone(), wire)))?
+        said(mut b, v.docs)
+        branches.push(b)
+    }
+    js.obj([("oneOf", js.list(branches))])
+}
+
+/// The tag every enum by hand is told apart by.
+priv const TAG: str = "type"
+
+/// An enum told apart by its `type`, its codec by hand: closed, if any of
+/// its variants refuses a field it does not know (as serde's
+/// `deny_unknown_fields` is the whole enum's).
+priv fn Schemas.tagged_by_hand(mut me: Schemas, src: Source, def: Def) -> std.json.Value fails { base.Oops } {
+    let (arms, unread) = tagged_codec(def.name, TAG, src.codec_of(def.path)?)
+    if !unread.is_empty() { fail base.oops("${def.path} (${def.at}): its codec's `${unread[0]}` is a line this reader does not know (blood/xtask/wire/codec.blood)") }
+    if arms.len() != def.variants.len() { fail base.oops("${def.path}: its codec has ${arms.len()} variants of its ${def.variants.len()}") }
+    let closed = arms.any({ a => a.codec.closed })
+    let branches: Vec<std.json.Value> = []
+    for v in def.variants {
+        let a = seq.find(arms, { a => a.variant == v.name }) ?? fail base.oops("${def.path}: its codec does not write ${v.name}")
+        let tag = (TAG, a.tag.clone())
+        if a.codec.flat != (v.held is .One { .. }) { fail base.oops("${def.path}.${v.name}: its codec does not hold what it does") }
+        if a.codec.through { let _ = me.hands.insert("${def.name}.${v.name}: read through a value") }
+        let b = match v.held {
+            .Nothing => me.object(src, def, [], closed, .Some(tag))?,
+            .Fields { fields } => {
+                let slots = me.hand_slots(src, def, fields, a.codec)?
+                if closed != a.codec.closed { fail base.oops("${def.path}.${v.name}: whether it refuses a field it does not know is not its enum's") }
+                me.object(src, def, slots, closed, .Some(tag))?
+            }
+            .One { typed } => me.newtype(src, def, typed, closed, tag)?,
+        }
+        said(mut b, v.docs)
+        branches.push(b)
+    }
+    js.obj([("oneOf", js.list(branches))])
+}
+
+/// A variant of another type's fields: that type's `$ref` beside the tag;
+/// its fields in place where the enum is closed (a closed shape cannot name
+/// another's), or where its frame's schema is written by hand.
+priv fn Schemas.newtype(mut me: Schemas, src: Source, def: Def, typed: str, closed: bool, tag: (str, str)) -> std.json.Value fails { base.Oops } {
+    let path = src.find(def.space, typed) ?? fail base.oops("${def.path}: `$typed` is no type of the wire's")
+    let of = src.defs.at(path).clone()
+    if inline_by_hand(path) || closed { let _ = me.within.insert(path.clone()) }
+    if inline_by_hand(path) {
+        let b = frame(mut me, src, of)?
+        let props = js.obj([(tag.0.clone(), js.obj([("type", js.text("string")), ("const", js.text(tag.1))]))])
+        for (k, v) in js.members(js.at(b, "properties")) { js.put(mut props, k, v.clone()) }
+        js.put(mut b, "properties", props)
+        js.put(mut b, "required", js.list(seq.joined([js.text(tag.0)], js.items(js.at(b, "required")))))
+        return b
+    }
+    if closed {
+        let (slots, its) = me.slots(src, of)?
+        if !its || !of.unread.is_empty() { fail base.oops("$path, a closed frame's, is open") }
+        return me.object(src, of, slots, true, .Some((tag.0.clone(), tag.1.clone())))?
+    }
+    let out = me.object(src, def, [], false, .Some((tag.0.clone(), tag.1.clone())))?
+    js.put(mut out, "$$ref", js.at(me.of(src, def.space, typed)?, "$$ref"))
+    out
+}
+
+priv fn both(a: sorted.Set<str>, b: sorted.Set<str>) -> sorted.Set<str> {
+    sorted.Set.of(seq.joined(a.list(), b.list()))
+}
+
+/// That what the makers met is what is listed: each codec that says more
+/// than a field at a time in `HAND_WRITTEN`, with a proto test of its name,
+/// and each open type in `OPEN`, and nothing listed that is no more. The
+/// facts the schemas cannot hold, for the lock.
+pub fn guard(out: Schemas, inn: Schemas, tests: sorted.Set<str>) -> Vec<str> fails { base.Oops } {
+    let wrong: Vec<str> = []
+    let hands: sorted.Set<str> = both(out.hands, inn.hands)
+    for h in hands.items_view() {
+        if !HAND_WRITTEN.any({ w => w.0 == h }) { wrong.push("$h: a codec of the wire's that says more than a field at a time: list it in HAND_WRITTEN with the proto test that holds it to its schema") }
+    }
+    for (h, held_by) in HAND_WRITTEN {
+        if !hands.contains(h) { wrong.push("$h: listed in HAND_WRITTEN, and no codec a route reaches has it") }
+        if !tests.contains(held_by) { wrong.push("$h: its test, `$held_by`, is none of proto's") }
+    }
+    let open: sorted.Set<str> = both(out.open, inn.open)
+    // a reason's is its schema's own, by hand
+    for t in open.items_view() {
+        if t != "Reason" && !OPEN.any({ o => o.0 == t }) { wrong.push("$t: marked open, and not listed in OPEN with what its readers do with a value they do not know") }
+    }
+    for (t, _) in OPEN {
+        if !open.contains(t) { wrong.push("$t: listed in OPEN, and marked open by no doc comment a route reaches") }
+    }
+    if !wrong.is_empty() { fail base.oops("the wire's types use what the wire does not support (blood/xtask/wire/source.blood):\n  ${std.text.join(wrong, "\n  ")}") }
+    both(out.facts, inn.facts).list()
+}

@@ -1,0 +1,110 @@
+/// A process and every process descended from it, killed as one (FIN-457).
+///
+/// A process group does not hold everything a node starts: miniflare's
+/// Browser Rendering binding starts Chrome detached (`setsid`, the default
+/// of @puppeteer/browsers off Windows), in a session and group of its own.
+/// A SIGKILL to the node's group leaves that Chrome, its zygotes and
+/// renderers running, handed to init, and only a graceful wrangler exit
+/// (its `exit` hook) ever closed it. Descent holds where groups do not:
+/// each process found is stopped (SIGSTOP) before its children are looked
+/// for, so none starts one unseen, then all of them are SIGKILLed.
+namespace fragment.devstack.tree
+
+/// Processes one tree may hold: a node (wrangler, workerd, a few Chromes
+/// with their zygotes and renderers) is a few dozen, a run a few hundred.
+priv const TREE_MAX: u64 = 4096
+
+/// Each running process and its parent, as `ps` lists them: the `ps` that
+/// lists them left out.
+priv fn parents() -> Vec<(u32, u32)> needs { os.All } fails { base.Oops } {
+    let (out, theirs) = proc.pipe() catch { e => fail base.oops("$e") }
+    let ps = proc.Command.new("ps").args(["-A", "-o", "pid=", "-o", "ppid="]).stdin(.Null).stdout(.To { fd: theirs }).stderr(.Null)
+    let started = try ps.spawn()
+    proc.shut(theirs)
+    let said: Vec<u8> = []
+    let buf = Vec.zeroed_u8(64 * 1024)
+    // waited for by a cancelled task too: what is stopped is killed after it
+    loop {
+        match (try std.os.Libc.read(out, mut buf)) {
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+                said.push_bytes(buf[0..n.to_u64()])
+            }
+            .Err(std.os.Errno { code }) => if code != std.os.EINTR {
+                break
+            }
+        }
+    }
+    proc.shut(out)
+    let lister = (move started)? catch { e => fail base.oops("$e") }
+    let id = lister.id()
+    let status = lister.wait() catch { e => fail base.oops("$e") }
+    if !status.success() {
+        fail base.oops("ps exited $status")
+    }
+    seq.filter_map(std.text.lines(std.text.from_utf8_lossy(said)), { line => {
+        let words = base.words(line)
+        if words.len() >= 2 && nums.read_u32(words[0]) is .Some(pid) && nums.read_u32(words[1]) is .Some(parent) && pid != id {
+            .Some((pid, parent))
+        } else {
+            .None
+        }
+    } })
+}
+
+/// SIGKILLs every process descended from `root`, and `root` too unless it
+/// is this process (which kills what it started, and goes on). The caller
+/// vouches that `root` is still its own: this process, or a child of it not
+/// yet reaped, whose pid the kernel cannot have given another. Returns how
+/// many it killed (`root` among them). A walk cut short (`ps` failed, or
+/// past `TREE_MAX`) still kills what it stopped: none is left stopped. Each
+/// is sent its SIGKILL after every process found below it is sent theirs,
+/// so none is left stopped below one already gone.
+pub fn kill(root: u32) -> u64 needs { os.All } fails { base.Oops } {
+    let me = os.pid()
+    let tree: sorted.Set<u32> = sorted.Set.new()
+    let _ = tree.insert(root)
+    // in the order stopped: a process before those below it
+    let stopped: Vec<u32> = []
+    let short: Option<base.Oops> = .None
+    // bounded: each round finds a process not yet in the tree, or ends
+    loop {
+        for pid in tree.list() {
+            if pid != me && !seq.has(stopped, pid) {
+                // kill(2) on a positive pid signals that process alone; one
+                // already gone answers ESRCH, which is what was wanted
+                proc.signal(pid, std.os.SIGSTOP)
+                stopped.push(pid)
+            }
+        }
+        let all = parents() catch { e => {
+            short = .Some(e)
+            break
+        } }
+        let grown = false
+        // against the tree as it was: a child's own children are the next round's
+        let was = tree.clone()
+        for (pid, parent) in all {
+            if was.contains(parent) && !was.contains(pid) {
+                let _ = tree.insert(pid)
+                grown = true
+            }
+        }
+        if !grown {
+            break
+        }
+        if tree.len() > TREE_MAX {
+            short = .Some(base.oops("more than $TREE_MAX processes below $root"))
+            break
+        }
+    }
+    for pid in seq.reversed(stopped) {
+        proc.signal(pid, std.sys.SIGKILL)
+    }
+    if short is .Some(e) {
+        fail e
+    }
+    stopped.len()
+}

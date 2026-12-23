@@ -1,0 +1,51 @@
+/// What the tests of the whole program share (xtask/tests/*.rs): the program
+/// itself, built once a run, and the ask for the tests the Rust ignores.
+namespace fragment.xtask.tests
+
+/// Where `fragment.xtask.main` is, built: whoever asks first builds it, and
+/// the others wait for it. `FRAGMENT_XTASK` names one built already.
+fn program() -> str needs { task.All } {
+    if os.env("FRAGMENT_XTASK") is .Some(at) {
+        return at
+    }
+    let dir = paths.join(os.temp_dir(), "xtask-tests-${system.parent()}")
+    base.sure((try files.create_dir_all(dir)), "the tests' folder")
+    let at = paths.join(dir, "xtask")
+    let lock = base.sure((try files.Open { read: true, append: true, create: true, ..files.how() }.open(paths.join(dir, "lock"))), "a lock")
+    base.sure((try lock.lock()), "locked")
+    if !files.exists(at) {
+        // (a test runs in blood/)
+        let made = base.sure((try proc.Command.new("blood").args(["build", "fragment.xtask.main", "-o", "$at.new", "--dev"]).output()), "blood runs")
+        if !made.status.success() {
+            base.broken<()>("blood builds xtask: ${std.text.from_utf8_lossy(made.stderr)}")
+        }
+        base.sure((try files.rename("$at.new", at)), "in its place")
+    }
+    lock.close()
+    at
+}
+
+/// Set (to anything) where the tests the Rust marks `#[ignore]` may run.
+priv const ASKED: str = "FRAGMENT_XTASK_WHOLE_TESTS"
+
+/// A test the Rust ignores: it goes on only where the run asks for it. Such
+/// a test is `@tag("whole")`, and `blood test xtask --skip-tag whole` is
+/// `cargo test`'s own choice.
+fn asked() needs { os.All } {
+    if os.env(ASKED).is_none() {
+        base.broken<()>("ignored: it builds the cell and runs a stack or the e2e. Run it as `$ASKED=1 blood test xtask --tag whole`")
+    }
+}
+
+/// `text` as an executable script at `path`.
+fn executable(path: str, text: str) needs { task.All } {
+    base.sure((try sh.write_text(path, text)), "written")
+    base.sure((try sh.set_mode(path, 0o755)), "executable")
+}
+
+/// A folder of its own under the temporary one, made.
+fn scratch(what: str) -> str needs { task.All } {
+    let dir = paths.join(os.temp_dir(), "$what-${fragment.devstack.random_hex(12)}")
+    base.sure((try sh.create_dir_all(dir)), "a folder")
+    dir
+}

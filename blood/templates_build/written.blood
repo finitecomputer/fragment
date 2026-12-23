@@ -1,0 +1,67 @@
+/// The Blood the build writes.
+namespace fragment.templates_build
+
+priv const HEAD: str = "/// Written by templates_build (its package.blood says how). Do not edit.\nnamespace fragment.templates\n\n"
+
+/// A folder's file of constants holds at most about this much, or one file.
+priv const PART_MAX_BYTES: u64 = 1_000_000
+
+/// One file's index entry.
+priv fn shown(e: Entry) -> str {
+    "File { path: ${base.quoted(e.path)}, sha256: ${base.quoted(e.sha256)}, size: ${e.size} }"
+}
+
+priv fn save(path: str, text: str) needs { os.All } {
+    // left alone when it is the same, so nothing is checked again
+    if (try files.read_to_string(path)).ok() == .Some(text.clone()) { return }
+    files.write_text(path, text) catch { e => base.broken("$path: $e") }
+}
+
+/// A package of `bytes`, by their hash: text as it is, anything else in
+/// base64, decoded as it is asked for (Blood has no `include_bytes!`).
+priv fn embeds(dir: str, namespace_: str, bytes: sorted.Map<str, Vec<u8>>) needs { os.All } {
+    files.create_dir_all(dir) catch { e => base.broken<()>("$dir: $e") }
+    let arms = ""
+    let part = ""
+    let parts = 0u64
+    for (sha256, held) in bytes.entries_view() {
+        let text = (try std.text.from_utf8_slice(held)).ok()
+        let name = "B${sha256[..16]}"
+        if text is .Some(t) && plain(t) {
+            arms.push("        ${base.quoted(sha256)} => .Some(std.bytes.of_str($name)),\n")
+            part.push("priv const $name: str = ${raw(t)}\n")
+        } else {
+            arms.push("        ${base.quoted(sha256)} => .Some(decoded($name)),\n")
+            part.push("priv const $name: str = \"${base64.encode(held)}\"\n")
+        }
+        if part.len() > PART_MAX_BYTES {
+            save(paths.join(dir, "bytes_$parts.blood"), headed(namespace_, part))
+            part = ""
+            parts += 1
+        }
+    }
+    save(paths.join(dir, "bytes_$parts.blood"), headed(namespace_, part))
+    let stale = parts + 1
+    while files.exists(paths.join(dir, "bytes_$stale.blood")) {
+        files.remove_file(paths.join(dir, "bytes_$stale.blood")) catch { e => base.broken<()>("$dir: $e") }
+        stale += 1
+    }
+    save(paths.join(dir, "bytes.blood"), headed(namespace_, "/// The bytes whose SHA-256 this is (a `File`'s `sha256`), when the package\n/// holds them: `File.bytes` of a Rust build with `embed`.\npub fn bytes(sha256: str) -> Option<Vec<u8>> {\n    match sha256 {\n$arms        _ => .None,\n    }\n}\n\npriv fn decoded(text: str) -> Vec<u8> {\n    base.sure(try base64.decode(text), \"the build wrote it\")\n}\n"))
+    save(paths.join(dir, "package.blood"), "/// Written by templates_build.\nPackage { name: ${base.quoted(namespace_)}, caps: [], deps: [Dep { name: \"fragment.base\", source: .Path { path: \"../base\" } }] }\n")
+}
+
+priv fn headed(namespace_: str, text: str) -> str {
+    "/// Written by templates_build (its package.blood says how). Do not edit.\nnamespace $namespace_\n\n$text"
+}
+
+/// Whether a raw string holds `text` as it is.
+priv fn plain(text: str) -> bool {
+    std.bytes.of_str(text).all({ b => b >= 0x20 && b != 0x7f || b == '\n' || b == '\t' })
+}
+
+/// `text` in a raw string, with as many `#` as it takes.
+priv fn raw(text: str) -> str {
+    let marks = "##"
+    while text.contains("\"$marks") { marks.push("#") }
+    "r$marks\"$text\"$marks"
+}

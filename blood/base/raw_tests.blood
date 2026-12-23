@@ -1,0 +1,21 @@
+namespace js
+
+@derive(std.Json)
+struct Rows {
+    rows: Option<Vec<js.Raw>>,
+    more: bool,
+}
+
+test "raw values of a list stay as they came, and are written so" {
+    let r = js.decode<Rows>(" {\"rows\": [ {\"b\" : 1.50, \"a\":[1, 2]} ,null, \"\\u00e9 ,]\",7 ] ,\"more\":true}")?
+    let rows = r.rows.clone() ?? []
+    assert rows.map({ x => x.text.clone() }) == ["{\"b\" : 1.50, \"a\":[1, 2]}", "null", "\"\\u00e9 ,]\"", "7"]
+    assert js.raw_of(r) == "{\"rows\":[{\"b\" : 1.50, \"a\":[1, 2]},null,\"\\u00e9 ,]\",7],\"more\":true}"
+    assert js.decode<Rows>("{\"rows\":null,\"more\":false}")?.rows.is_none()
+}
+
+test "a raw value is one whole value" {
+    for bad in ["{\"rows\":[{],\"more\":true}", "{\"rows\":[1 2],\"more\":true}", "{\"rows\":[],\"more\":true", "{\"rows\":[tru],\"more\":true}"] {
+        assert (try js.decode<Rows>(bad)).is_err()
+    }
+}

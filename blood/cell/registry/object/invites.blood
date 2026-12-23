@@ -1,0 +1,340 @@
+/// The Registry's object (registry/object.rs): its part of invites.rs, moved
+/// as it was, so the object can build into a Wasm module of its own
+/// (FIN-983, decision 72).
+namespace fragment.cell.registry.object.invites
+
+priv const DAY_MS: i64 = 24 * 3600 * 1000
+
+/// The invites waiting on a person's emails, each as the wire names it
+/// (`waiting_on`): bound to the time now, then the person.
+priv const WAITING_SELECT: str = "SELECT w.fragment, w.role, COALESCE(w.title, w.fragment) AS title, w.email, w.expires_at AS \"expiresAt\",
+       (SELECT s.email FROM subjects s WHERE s.identity = w.sharer ORDER BY s.signed_in_at DESC LIMIT 1) AS \"from\"
+     FROM invites_waiting w
+     WHERE w.role IN ('viewer', 'editor') AND w.expires_at > ? AND w.email IN (SELECT email FROM subjects WHERE identity = ?)"
+
+@derive(std.Json, shape.Serde)
+priv struct EmailRow {
+    priv email: str,
+}
+
+/// `/invite`: the invite kept against the email, for its person's yes,
+/// and mailed. The row is written before the mail goes, so a list read
+/// meanwhile shows it, and taken back when the mail is not sent. On a
+/// deployment that sends no mail it waits unmailed. Whoever holds the
+/// email now has their open pages told.
+pub fn fragment.cell.registry.object.RegistryCell.invite(me: fragment.cell.registry.object.RegistryCell, i: fragment.cell.registry.calls.InviteEmail) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.mail.valid_address(i.email) || i.email != std.text.ascii_lower_str(i.email) {
+        fail fragment.cell.error.CellError.invalid("${base.quoted(i.email)} is not a lower-case email")
+    }
+    // it goes in the mail's link as it is
+    if !fragment.proto.valid_fragment_name(i.fragment) {
+        fail fragment.cell.error.CellError.invalid("${base.quoted(i.fragment)} is not a fragment's name")
+    }
+    let now = fragment.cell.js.now_ms()
+    if i.expires_at <= now {
+        fail fragment.cell.error.CellError.invalid("an invite expires later than now")
+    }
+    let from = (me.email_of(i.sharer)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only a person who signs in shares by email"))
+    me.exec("DELETE FROM invites_waiting WHERE expires_at <= ?", [.Integer(now)])?
+    let waiting = me.count(
+        "SELECT COUNT(*) AS n FROM invites_waiting WHERE email = ? AND fragment != ?",
+        [i.email.bound(), i.fragment.bound()],
+    )?
+    if waiting >= fragment.proto.limits.INVITES_PER_EMAIL_MAX {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "${fragment.proto.limits.INVITES_PER_EMAIL_MAX} invites wait on ${i.email} already")
+    }
+    me.count_mail(i.sharer, now)?
+    me.exec(
+        "INSERT INTO invites_waiting (email, fragment, expires_at, role, title, sharer) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (email, fragment) DO UPDATE SET expires_at = excluded.expires_at, role = excluded.role, title = excluded.title, sharer = excluded.sharer",
+        [
+            i.email.bound(),
+            i.fragment.bound(),
+            .Integer(i.expires_at),
+            i.role.as_str().bound(),
+            i.title.bound(),
+            i.sharer.bound(),
+        ],
+    )?
+    // a deployment that sends no mail (a self-hosted box) still shares:
+    // the invite waits unmailed, and its person sees it among their
+    // notices (`NoticesOf`), as an org's offer is when its mail fails
+    if me.cfg.mailing().from.is_some() {
+        // the platform's own page, where its person accepts it, then
+        // opens the fragment (auth.rs `/auth/fragment`, FIN-502): never
+        // the fragment's address, which is no one's to open until they do
+        let link = "${me.cfg.platform()}/auth/fragment?name=${i.fragment}"
+        let days = fragment.proto.limits.INVITE_TTL_S / (24 * 3600)
+        let invite = fragment.core.mail.invite(i.email, from, i.title, i.role == fragment.proto.Role.Editor, link, days)
+        if (try fragment.cell.mail.send(me.env, me.cfg.mailing(), invite)) is .Err(e) {
+            me.exec(
+                "DELETE FROM invites_waiting WHERE email = ? AND fragment = ? AND expires_at = ?",
+                [i.email.bound(), i.fragment.bound(), .Integer(i.expires_at)],
+            )?
+            fail e
+        }
+    }
+    me.tell_invitee(i.email)
+    // a request for access from whoever signs in as the email is answered
+    me.asks_met(i.fragment, fragment.cell.registry.object.asks.Met.Invited(i.email.clone()))?
+}
+
+/// Counts an invite in `sharer`'s day, mailed or not (a deployment
+/// that sends no mail holds its invites to the same cap), or refuses it
+/// (429), counting nothing. Days before yesterday are forgotten.
+priv fn fragment.cell.registry.object.RegistryCell.count_mail(me: fragment.cell.registry.object.RegistryCell, sharer: str, now: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let day = now / DAY_MS
+    let mailed = me.count(
+        "SELECT COALESCE(SUM(mailed), 0) AS n FROM invite_mails WHERE sharer = ? AND day = ?",
+        [sharer.bound(), .Integer(day)],
+    )?
+    if mailed >= fragment.proto.limits.INVITE_MAILS_DAILY_MAX.to_u64() {
+        fail fragment.cell.error.CellError.new(
+            fragment.proto.ErrorCode.RateLimited,
+            "you have sent ${fragment.proto.limits.INVITE_MAILS_DAILY_MAX} invites today, the most a day: invite more tomorrow",
+        )
+    }
+    me.exec(
+        "INSERT INTO invite_mails (sharer, day, mailed) VALUES (?, ?, 1) ON CONFLICT (sharer, day) DO UPDATE SET mailed = mailed + 1",
+        [sharer.bound(), .Integer(day)],
+    )?
+    me.exec("DELETE FROM invite_mails WHERE day < ?", [.Integer(day - 1)])?
+}
+
+/// Tells the open pages of whoever signs in as `email` now that the
+/// invites waiting on it changed, so each reads them again. Best
+/// effort: a page that missed it reads them as it reconnects.
+/// A person's agents, the first made first, which come in with them
+/// where they accept (decision 64): at most `AGENTS_PER_OWNER_MAX`.
+priv fn fragment.cell.registry.object.RegistryCell.agents_of(me: fragment.cell.registry.object.RegistryCell, person: str) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows<fragment.cell.registry.object.IdRow>(
+        "SELECT id FROM identities WHERE owner = ? AND kind = 'agent' ORDER BY created_at, id LIMIT ?",
+        [person.bound(), .Integer(fragment.proto.limits.AGENTS_PER_OWNER_MAX.to_i64())],
+    )?
+    rows.map({ r => r.id.clone() })
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.tell_invitee(me: fragment.cell.registry.object.RegistryCell, email: str) needs { worker.Host } {
+    if (try me.person_by_email(email)) is .Ok(.Some(person)) {
+        me.tell_person(person)
+    }
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.tell_person(me: fragment.cell.registry.object.RegistryCell, person: str) needs { worker.Host } {
+    // their notices changed (the one frame: `GET /api/notices` again)
+    if (try fragment.cell.principal.ask<fragment.cell.error.Nothing, fragment.cell.principal.calls.Changed>(me.env, person, fragment.cell.principal.calls.Changed {})) is .Err(e) {
+        worker.console_error(shape.text(js.obj([("invites-told", shape.of(person)), ("code", shape.of(e.code))])))
+    }
+}
+
+/// The person whose invites a call reads or answers: a person, as
+/// themselves; or their own agent, acting `for` them and not held below
+/// them (Paul, 2026-10-22: "It can already publish for you and edit
+/// your own stuff! Why shouldn't it be able to handle 'skyler invited
+/// me to edit a fragment, do you see it?'"), as an agent shares for its
+/// owner (`permit::agent_shares`). Any other agent is 403; a person
+/// naming `for`, 400.
+pub fn fragment.cell.registry.object.RegistryCell.invitee_by(me: fragment.cell.registry.object.RegistryCell, by: fragment.cell.registry.calls.By, acting_for: Option<str>) -> fragment.proto.Identity needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.by(by)?
+    match (who.kind, who.owner) {
+        (.Person, _) if acting_for.is_none() => who,
+        (.Person, _) => fail fragment.cell.error.CellError.invalid("a person answers their own invites: `for` is an agent's, acting for its owner"),
+        (.Agent, owner) => {
+            if owner is .Some(owner) && (try fragment.core.permit.agent_may_ask(fragment.core.permit.Reserved.Sharing, fragment.core.permit.Sharer.of(.Some(owner.clone()), acting_for, who.held))).is_ok() {
+                return me.stored_identity(owner, "an agent's owner")?
+            }
+            fail fragment.cell.error.CellError.new(
+                fragment.proto.ErrorCode.Forbidden,
+                "an agent reads and answers its owner's invites only acting for them (`for` its owner), and not held below them",
+            )
+        }
+    }
+}
+
+/// The invites waiting for `by`'s yes: those on the emails they sign in
+/// with, the soonest to run out first, each with who shared it (their
+/// latest sign-in's email). Bounded: at most `INVITES_PER_EMAIL_MAX`
+/// (an email holds that many; a person has at most 8 emails, and sees
+/// the soonest of them).
+priv fn fragment.cell.registry.object.RegistryCell.waiting_for(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.invites.InvitesFor) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.invitee_by(b.by, b.acting_for)?
+    js.obj([("invites", shape.of(me.waiting_on(who.id)?))])
+}
+
+/// `InviteAtSite`: the person the fragment's session names, when an
+/// invite to it waits on their emails. A session that is not live, or
+/// another fragment's, names no one here.
+priv fn fragment.cell.registry.object.RegistryCell.invite_at_site(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.invites.InviteAtSite) -> Option<fragment.proto.Identity> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = match (try me.live_session(b.token, .Some(b.fragment.clone()), false)) {
+        .Ok(live) => live.session.identity.clone(),
+        .Err(e) if e.code == fragment.proto.ErrorCode.Unauthenticated => return .None,
+        .Err(e) => fail e,
+    }
+    if who.kind != fragment.proto.IdentityKind.Person {
+        return .None
+    }
+    base.then(me.waiting_to(who.id, b.fragment)?.is_some(), { => who.clone() })
+}
+
+/// The invites waiting on `person`'s emails, as the wire names them
+/// (proto's `WaitingInvite`; a row with a role has its title: they are
+/// written together), and passed on as read: the cell's Wasm carries no
+/// visitor of its own for them.
+priv fn fragment.cell.registry.object.RegistryCell.waiting_on(me: fragment.cell.registry.object.RegistryCell, person: str) -> Vec<std.json.Value> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.rows<std.json.Value>(
+        "$WAITING_SELECT ORDER BY w.expires_at, w.fragment LIMIT ?",
+        [.Integer(fragment.cell.js.now_ms()), person.bound(), .Integer(fragment.proto.limits.INVITES_PER_EMAIL_MAX.to_i64())],
+    )?.map({ v => js.sorted(v) })
+}
+
+/// The invite to `fragment` waiting on `person`'s emails, if one does,
+/// as `waiting_on` reads each (the one that runs out soonest, when two
+/// of their emails hold one): what a sign-in there asks them to accept
+/// first (signin.rs `mint`, FIN-502).
+pub fn fragment.cell.registry.object.RegistryCell.waiting_to(me: fragment.cell.registry.object.RegistryCell, person: str, frag: str) -> Option<std.json.Value> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.row<std.json.Value>(
+        "$WAITING_SELECT AND w.fragment = ? ORDER BY w.expires_at LIMIT 1",
+        [.Integer(fragment.cell.js.now_ms()), person.bound(), frag.bound()],
+    )?.map({ move v => js.sorted(v) }) // read as a value: its keys in order
+}
+
+/// What the registry tells `b.person` (`NoticesOf`), in words: their
+/// seat, lapsed or ending by itself soon (Pay again for its admin, and
+/// Payment and invoices for whoever pays, where seats are sold), then
+/// their invites; on a local fleet, one to a `must-answer…` fragment as
+/// one that must be answered (`fragment_core::levers::must_answer_invite`);
+/// then the requests for access to their fragments, the newest first.
+/// A seat's lapse and its return are told their pages by their ledger,
+/// whose standing follows the seat (`ledger.rs` `told`).
+priv fn fragment.cell.registry.object.RegistryCell.notices_of(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.invites.NoticesOf) -> fragment.cell.registry.invites.RegistryNotices needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let mine = me.my_seat(b.person)?
+    let sold = (try me.cfg.stripe()).is_ok()
+    let seat = mine.seat.clone().and_then({ move s => match (s.good, s.trial_ends) {
+        (false, _) => Option<fragment.proto.notice.Notice>.Some(fragment.core.registry.said.seat_lapsed(s.admin, s.admin && sold)),
+        (true, .Some(end)) => fragment.core.registry.said.seat_ends(fragment.core.registry.said.Ending.Trial, end * 1000, fragment.cell.js.now_ms(), mine.pays && sold),
+        (true, .None) => Option<fragment.proto.notice.Notice>.None,
+    }
+    })
+    let fleet = base.then(me.cfg.test_hooks, { => if me.cfg.levers_scoped { fragment.core.levers.Fleet.Branch } else { fragment.core.levers.Fleet.Local } })
+    let invites = me.waiting_on(b.person)?
+    let invites = invites.map({ i =>
+        let n = fragment.core.registry.said.invite(js.at(i, "fragment").as_str() ?? "", (js.at(i, "role").as_str() ?? "") == "editor", js.at(i, "title").as_str() ?? "", js.at(i, "from").as_str().map({ move t => "$t" }))
+        n.must_answer = fragment.core.levers.must_answer_invite(fleet, js.at(i, "fragment").as_str() ?? "")
+        n
+    })
+    // the requests for access to their fragments (asks.rs)
+    let asked = me.asked_of(b.person)?
+    let (announced, unseated_announcements) = match mine.seat {
+        .Some(s) => {
+            let recipient = fragment.core.notice.AnnouncementRecipient.classify(.Some(s.good), false)
+            (me.announcements_for(b.person, recipient, b.changelog)?, Vec<fragment.proto.notice.Announcement>.new())
+        }
+        .None => (Vec<fragment.proto.notice.Notice>.new(), me.announcements_unseated(b.person)?),
+    }
+    fragment.cell.registry.invites.RegistryNotices {
+        notices: fragment.proto.notice.NoticeList {
+            notices: seq.joined(seq.joined(seq.joined(seq.some(seat), invites), asked), announced),
+            changelog: .None,
+        },
+        unseated_announcements,
+    }
+}
+
+/// The email of `person`'s that `fragment`'s invite waits on for their
+/// yes, or 404.
+priv fn fragment.cell.registry.object.RegistryCell.invite_to(me: fragment.cell.registry.object.RegistryCell, person: str, frag: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let row = me.row<EmailRow>(
+        "SELECT email FROM invites_waiting WHERE fragment = ? AND expires_at > ?
+           AND email IN (SELECT email FROM subjects WHERE identity = ?) ORDER BY expires_at LIMIT 1",
+        [frag.bound(), .Integer(fragment.cell.js.now_ms()), person.bound()],
+    )?
+    (row.map({ move r => r.email }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no invite to $frag waits on you: it was taken back, answered, or ran out").because(fragment.proto.Reason.Gone))
+}
+
+/// Forgets `fragment`'s invite waiting on `email`: whether one went.
+priv fn fragment.cell.registry.object.RegistryCell.forget(me: fragment.cell.registry.object.RegistryCell, email: str, fragment: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let had = me.count("SELECT COUNT(*) AS n FROM invites_waiting WHERE email = ? AND fragment = ?", [email.bound(), fragment.bound()])? > 0
+    me.exec("DELETE FROM invites_waiting WHERE email = ? AND fragment = ?", [email.bound(), fragment.bound()])?
+    had
+}
+
+/// What the fragment answered `answer`; none when it holds no such invite.
+priv fn answered_to(env: worker.Env, id: str, answer: fragment.cell.fragment.calls.InviteAnswer) -> Option<Option<fragment.cell.fragment.calls.Claimed>> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match move (try fragment.cell.fragment.call<Option<fragment.cell.fragment.calls.Claimed>, fragment.cell.fragment.calls.InviteAnswer>(env, id, answer)) {
+        .Ok(met) => .Some(met),
+        .Err(e) => {
+            if e.code != fragment.proto.ErrorCode.NotFound {
+                fail e
+            }
+            .None
+        }
+    }
+}
+
+/// Their yes, or their no. A yes: the fragment makes them a member at
+/// the role its invite said (a stronger role they hold is kept), the
+/// role answered. A no: the fragment holds the invite no more (its
+/// owner's list counts it no more). Either way it waits no more here.
+/// One the fragment holds no more (taken back meanwhile, or the
+/// fragment deleted) is forgotten, a yes to it 404; one it cannot take
+/// or be told of now (full, or unreachable) is kept, and its refusal
+/// answered.
+priv fn fragment.cell.registry.object.RegistryCell.answer_invite(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.invites.AnswerInvite) -> fragment.cell.registry.invites.InviteAnswered needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.invitee_by(b.by, b.acting_for)?
+    let email = me.invite_to(who.id, b.fragment)?
+    let answer = fragment.cell.fragment.calls.InviteAnswer { email: email.clone(), identity: who.id.clone(), agents: me.agents_of(who.id)?, yes: b.yes }
+    let met = answered_to(me.env, b.fragment, answer)?
+    // answered, or none waiting there: it waits here no more either,
+    // and their open pages (another tab, their agent's answer) read
+    // their invites again
+    me.forget(email, b.fragment)?
+    me.tell_person(who.id)
+    if !b.yes {
+        return fragment.cell.registry.invites.InviteAnswered { role: .None, life: .None }
+    }
+    match met {
+        .Some(met) => {
+            let claimed = (met ?? fail fragment.cell.error.CellError.host("${b.fragment}'s claim named no role"))
+            fragment.cell.registry.invites.InviteAnswered { role: .Some(claimed.role), life: .Some(claimed.life) }
+        }
+        .None => fail (fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "the invite to ${b.fragment} is gone: it was taken back, or it was deleted")).because(fragment.proto.Reason.Gone),
+    }
+}
+
+/// Its owner took it back, or the fragment ended (every invite of its,
+/// `email` none): forgotten, and the pages of whoever holds each email
+/// told, at most `INVITES_MAX` (a fragment holds no more).
+priv fn fragment.cell.registry.object.RegistryCell.forget_invite(me: fragment.cell.registry.object.RegistryCell, f: fragment.cell.registry.invites.ForgetInvite) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let emails: Vec<str> = match f.email {
+        .Some(email) => if me.forget(email, f.fragment)? { [email.clone()] } else { [] },
+        .None => {
+            let gone = me.rows<EmailRow>("DELETE FROM invites_waiting WHERE fragment = ? RETURNING email", [f.fragment.bound()])?
+            // its life ended: no request for access to that life waits
+            // either (a newer life's stays: `fragment_core::registry::asks`)
+            if f.life is .Some(life) {
+                me.asks_met(f.fragment, fragment.cell.registry.object.asks.Met.Ended(life.clone()))?
+            }
+            seq.first_of(gone.map({ r => r.email.clone() }), fragment.proto.limits.INVITES_MAX)
+        }
+    }
+    let _ = worker.join_all(emails, { email => me.tell_invitee(email) })
+}
+
+/// The registry's routes for invites, or `None`.
+pub fn fragment.cell.registry.object.RegistryCell.invites_route(me: fragment.cell.registry.object.RegistryCell, path: str, bytes: [u8]) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    .Some(match path {
+        at if at == fragment.cell.registry.calls.InviteEmail.PATH => {
+            me.invite(fragment.cell.registry.object.body<fragment.cell.registry.calls.InviteEmail>(bytes)?)?
+            fragment.cell.registry.object.reply(fragment.cell.error.Nothing {})?
+        },
+        at if at == fragment.cell.registry.invites.InvitesFor.PATH => fragment.cell.registry.object.reply(me.waiting_for(fragment.cell.registry.object.body<fragment.cell.registry.invites.InvitesFor>(bytes)?)?)?,
+        at if at == fragment.cell.registry.invites.InviteAtSite.PATH => fragment.cell.registry.object.reply(me.invite_at_site(fragment.cell.registry.object.body<fragment.cell.registry.invites.InviteAtSite>(bytes)?)?)?,
+        at if at == fragment.cell.registry.invites.NoticesOf.PATH => fragment.cell.registry.object.reply(me.notices_of(fragment.cell.registry.object.body<fragment.cell.registry.invites.NoticesOf>(bytes)?)?)?,
+        at if at == fragment.cell.registry.invites.AnswerInvite.PATH => fragment.cell.registry.object.reply(me.answer_invite(fragment.cell.registry.object.body<fragment.cell.registry.invites.AnswerInvite>(bytes)?)?)?,
+        at if at == fragment.cell.registry.invites.ForgetInvite.PATH => {
+            me.forget_invite(fragment.cell.registry.object.body<fragment.cell.registry.invites.ForgetInvite>(bytes)?)?
+            fragment.cell.registry.object.reply(fragment.cell.error.Nothing {})?
+        },
+        _ => return .None,
+    })
+}

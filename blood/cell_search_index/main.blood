@@ -1,0 +1,10 @@
+/// SearchIndex's own Wasm module in the cell's Worker, which cell/entry.mjs
+/// imports at its first object. Rust's `--features search_index`, into
+/// cell/build/search-index.
+namespace cell_search_index
+
+@export("SearchIndexCell")
+pub fn search_index_cell(ctx: u32, env: u32) needs { worker.Host } {
+    let me = fragment.cell.search_index.object.SearchIndexCell.new(worker.State.given(ctx), worker.Env.given(env))
+    worker.serve(me, { me, move ev => try me.on(ev) })
+}

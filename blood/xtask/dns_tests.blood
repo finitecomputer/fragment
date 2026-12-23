@@ -1,0 +1,25 @@
+namespace fragment.xtask.dns
+
+priv fn rec(kind: str, proxied: bool) -> Existing {
+    Existing { kind: kind.clone(), proxied }
+}
+
+/// A missing host is made, a proxied one left, an unproxied one refused
+/// (never changed); records that route nothing do not count.
+test "plans" {
+    assert plan("*.finite.place", []) == Plan.Create
+    assert plan("*.finite.place", [rec("TXT", false)]) == Plan.Create
+    assert plan("*.finite.place", [rec("AAAA", true)]) == Plan.Ready
+    assert plan("x.dev", [rec("A", true), rec("AAAA", true)]) == Plan.Ready
+    let .Refuse(why) = plan("x.dev", [rec("A", true), rec("CNAME", false)]) else { fail base.oops("an unproxied record is refused") }
+    assert why.contains("x.dev") && why.contains("CNAME") // {why}
+}
+
+/// As Cloudflare writes them: a record that says nothing of a proxy (a TXT)
+/// is one without, never one taken for ready.
+test "a record is proxied only when it says so" {
+    let read = js.decode<Vec<Existing>>(r#"[{"type": "A"}, {"type": "A", "proxied": false}, {"type": "A", "proxied": true, "name": "x.dev"}]"#) catch { e => fail base.oops("$e") }
+    assert read.clone().map({ r => r.proxied }) == [false, false, true]
+    assert plan("x.dev", read) != Plan.Ready
+    assert plan("x.dev", [read[0].clone()]) != Plan.Ready
+}

@@ -1,0 +1,243 @@
+/// The node's front door (front.blood) against wrangler's own proxy, on a
+/// Worker of a few lines. A burst of requests, each on a connection of its
+/// own, has wrangler's proxy pool a connection to the runtime for each; a
+/// second burst, sent as the runtime closes those idle 5 s, finds the proxy
+/// writing onto connections that are closing, and the proxy answers 500
+/// ("Network connection lost"), which no client asks again. Through the
+/// front door each connection is the client's own to the runtime, nothing
+/// pooled: no request is lost.
+///
+/// The second burst is sent at an instant (its connections opened first):
+/// `GAPS_MS` after the first burst's last answer, about the runtime's 5 s.
+/// The front door must answer every request there 200 (a 500, any other
+/// status or a closed connection fails). What wrangler's proxy loses is
+/// printed, not held to: its window is a few milliseconds wide and moves
+/// with the machine. A node started from a shell lost 25 to 60 of 192
+/// PUTs in each such sweep (2026-10-30), and CI's nodes logged the loss
+/// ("Error inside ProxyWorker … Network connection lost", runs 40341674686
+/// and 40404853530); one this test starts has lost a few in some runs,
+/// none in others.
+///
+/// It boots wrangler dev on the pinned Node, so it runs by name
+/// (`fragment.devstack.asked`).
+namespace fragment.devstack.front_door
+
+/// Requests in a burst, each on a connection of its own.
+priv const BURST: u64 = 32
+/// The second burst's instant after the first burst's last answer, in
+/// milliseconds: wrangler's proxy loses requests sent just before the
+/// runtime's 5 s, before it has let the closing connections go.
+priv const GAPS_MS: [u64; 9] = [4_980, 4_985, 4_990, 4_995, 5_000, 5_005, 5_010, 5_015, 5_020]
+
+/// A Worker answering every request with a page's worth of body, a moment
+/// on (an `async` handler's answer, as a Worker's usually is).
+priv const WORKER: str = "export default { async fetch(req) { await null; return new Response('x'.repeat(4096)); } };\n"
+
+/// What one request came to.
+@derive(Eq)
+priv enum Answer {
+    Status(u16),
+    /// The connection closed with no answer: the client's to ask again.
+    Closed,
+}
+
+priv fn Answer.said(me: Answer) -> str {
+    match me {
+        .Status(code) => "Status($code)",
+        .Closed => "Closed",
+    }
+}
+
+/// One request on a connection of its own, written at `at` (at once when
+/// none) once `ready` says every request of its burst has its connection:
+/// kept alive, as a browser's (a `connection: close` would reach the
+/// runtime through wrangler's proxy too, which then pools nothing), and
+/// read to its length. Its answer, and when it came.
+priv fn ask(port: u16, method: str, ready: chan.Watch<u64>, at: Option<u64>) -> (Answer, u64) needs { task.All } {
+    let s = os.sure((try net.connect("127.0.0.1", port, clock.NEVER)), "connect")
+    ready.update({ mut n => n += 1 })
+    let _ = ready.wait_for({ n => n == BURST })
+    if at is .Some(at) {
+        let now = clock.now()
+        if at > now {
+            let _ = task.sleep(at - now)
+        }
+    }
+    s.deadline(clock.after(os.secs(20)))
+    let status = (try answered(s, port, method)).ok()
+    s.close()
+    (if status is .Some(.Some(code)) { Answer.Status(code) } else { Answer.Closed }, clock.now())
+}
+
+/// The status of the request's answer, read whole; none when it says none.
+/// A connection closed before that is a failure.
+priv fn answered(s: net.Stream, port: u16, method: str) -> Option<u16> needs { task.All } fails { os.Error } {
+    s.write_all(std.bytes.of_str("$method /x HTTP/1.1\r\nhost: 127.0.0.1:$port\r\naccept-encoding: identity\r\ncontent-length: 1\r\n\r\nx"))?
+    let all: Vec<u8> = []
+    let buf = Vec.zeroed_u8(8 * 1024)
+    let head: Option<(str, u64)> = .None
+    loop {
+        let n = s.read(mut buf)?
+        if n == 0 {
+            fail os.error(.UnexpectedEof, "closed before its answer ended")
+        }
+        all.push_bytes(buf[0..n])
+        if head is .None {
+            let end = std.bytes.find(all, 0, all.len(), std.bytes.of_str("\r\n\r\n"))
+            if end >= all.len() {
+                continue
+            }
+            head = .Some((std.text.from_utf8_lossy(all[0..end]), end + 4))
+        }
+        let .Some((text, len)) = head else { continue }
+        let length = 0u64
+        for line in std.text.lines(text) {
+            let line = std.text.lower(line)
+            if line.starts_with("content-length:") {
+                length = nums.read_u64(base.trimmed(line["content-length:".len()..line.len()])) ?? 0
+            }
+        }
+        if all.len() >= len + length {
+            let words = base.words(text)
+            return if words.len() > 1 { nums.read_u16(words[1]) } else { .None }
+        }
+    }
+}
+
+/// A burst of `method` requests through `port`, written at `at`: their
+/// answers, and when the last came.
+priv fn burst(port: u16, method: str, at: Option<u64>) -> (Vec<Answer>, u64) needs { task.All } {
+    let ready = chan.Watch.new(0u64)
+    let answers: Vec<Answer> = []
+    let last = 0u64
+    scope {
+        let asked = Vec.new_linear<std.tasks.Task<(Answer, u64), std.tasks.NoError>>()
+        for _ in 0..BURST {
+            asked.push_linear(fork { ask(port, method, ready, at) })
+        }
+        Vec.drain_with(move asked, { move t => {
+            let (answer, came) = std.tasks.Task.join_ok(move t)
+            answers.push(answer)
+            last = std.num.max(last, came)
+        } })
+    }
+    ready.free()
+    (answers, last)
+}
+
+/// Answers, counted by what they were.
+priv fn said(answers: [Answer]) -> str {
+    let counts: sorted.Map<str, u64> = sorted.Map.new<str, u64>()
+    for a in answers {
+        let what = a.said()
+        let _ = counts.insert(what.clone(), (counts.get(what) ?? 0) + 1)
+    }
+    let each: Vec<str> = []
+    for (what, n) in counts.entries_view() {
+        each.push("${base.quoted(what)}: $n")
+    }
+    "{${std.text.join(each, ", ")}}"
+}
+
+/// Requests not answered 200: a 500, another status, or a connection
+/// closed with no answer.
+priv fn lost(answers: [Answer]) -> u64 {
+    let n = 0u64
+    for a in answers {
+        if a != Answer.Status(200) {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn holds(ok: bool, why: str) fails { base.Oops } {
+    if !ok {
+        fail base.oops(why)
+    }
+}
+
+@tag("tools")
+test "the front door loses no request wranglers proxy does" {
+    provide { task.Host } {
+        fragment.devstack.asked()
+        fragment.devstack.staged({ stack => sweeps(stack) })
+    }
+}
+
+/// wrangler's own port, its proxy's, as `log` says it is ready.
+priv fn proxied_in(log: str) -> Option<u16> {
+    let (_, after) = base.split_once(log, "Ready on http://127.0.0.1:")?
+    let end = 0u64
+    let bytes = std.bytes.of_str(after)
+    while end < bytes.len() && std.text.is_ascii_digit(bytes[end]) {
+        end += 1
+    }
+    nums.read_u16(after[0..end])
+}
+
+priv fn sweeps(stack: fragment.devstack.Stack) -> Result<(), base.Oops> needs { task.All } {
+    let tools = os.sure((try fragment.devstack.Tools.locate()), "the pinned Node and wrangler")
+    let project = paths.join(fragment.devstack.repo_root(), "target/front-door/${fragment.devstack.random_hex(4)}")
+    os.sure((try files.create_dir_all(project)), "its project")
+    os.sure((try files.write_text(paths.join(project, "worker.js"), WORKER)), "its code")
+    os.sure((try files.write_text(fragment.devstack.local_config(project), r#"{ "name": "front-door", "main": "worker.js", "compatibility_date": "2026-01-01" }"#)), "its config")
+    fragment.devstack.programs.idle.write(project)
+    let opts = fragment.devstack.NodeOptions { project: project.clone(), listener: os.sure((try fragment.devstack.hold_port(0)), "a port"), log_dir: project.clone(), own_group: true }
+    let port = opts.port()
+    let begun = try fragment.devstack.Node.start(stack, tools, opts)
+    opts.free()
+    let (node, _) = os.sure(begun, "a node")
+    let log = node.log.clone()
+    let swept = try sweep(log, port)
+    // stopped before anything is said wrong: a trap would leave it running
+    // (the Rust's node ends with its test, panicking or not)
+    let stopped = try node.stop(stack)
+    let through_proxy = swept?
+    os.sure(stopped, "the node stops")
+    let _ = try files.remove_dir_all(project)
+    os.line("wrangler's proxy left $through_proxy PUTs unanswered 200 in ${GAPS_MS.len()} sweeps; the front door none")
+    .Ok(())
+}
+
+/// Every sweep through the front door (`port`) and wrangler's proxy: how many
+/// PUTs the proxy lost, or what the front door did wrong.
+priv fn sweep(log: str, port: u16) -> u64 needs { task.All } fails { base.Oops } {
+    let proxied = proxied_in(files.read_to_string(log) catch { e => fail base.oops("its log: $e") }) ?? fail base.oops("wrangler's port in its log")
+    holds(proxied != port, "wrangler's own port is the front door's")?
+    settles(log)
+    let through_proxy = 0u64
+    for gap in GAPS_MS {
+        // each path in turn, so neither's burst lands in the other's gap
+        for (through, port) in [("front door", port), ("wrangler's proxy", proxied)] {
+            let (warmed, last) = burst(port, "GET", .None)
+            holds(lost(warmed) == 0, "$through's first burst: ${said(warmed)}")?
+            let (answers, _) = burst(port, "PUT", .Some(last + os.ms(gap)))
+            os.line("${gap}ms on, $through: ${said(answers)}")
+            if through == "front door" {
+                holds(lost(answers) == 0, "every PUT through the front door is answered 200: ${said(answers)}")?
+            } else {
+                through_proxy += lost(answers)
+            }
+        }
+    }
+    through_proxy
+}
+
+/// Waits until wrangler has restarted nothing for 3 s (30 s at most; not in
+/// the Rust). It sometimes restarts the runtime once, a second after it is
+/// ready, when its code was written just before; that ends every connection
+/// open to it, which is not what the sweeps are of (one run in eight on Boat,
+/// 2026-12-23: all 32 closed in the first sweep, the log naming a new port).
+priv fn settles(log: str) needs { task.All } {
+    let (restarts, since) = (0u64, os.Instant.now())
+    let t0 = os.Instant.now()
+    while since.elapsed() < os.secs(3) && t0.elapsed() < os.secs(30) {
+        let now = std.text.split(fragment.devstack.read_log(log), "\"type\":\"reloadStart\"").len()
+        if now != restarts {
+            restarts = now
+            since = os.Instant.now()
+        }
+        let _ = task.sleep(os.ms(100))
+    }
+}

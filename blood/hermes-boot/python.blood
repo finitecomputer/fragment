@@ -1,0 +1,165 @@
+/// The computer's Python environment (docs/computers.md, "Python in our
+/// Hermes image"): one virtual environment its agents' `pip`, `python` and
+/// `uv pip` use, made by the boot and kept with their work.
+namespace fragment.hermes_boot.python
+
+/// Where it is: under the work, as what an agent installs is its tools'
+/// work, saved with the rest of it. One for the computer: its agents run as
+/// one user (decision 44). Its login shells' `VIRTUAL_ENV` (the image's
+/// `/etc/profile.d/fragment-python.sh`) names it.
+pub const DIR: str = "/data/work/python"
+
+/// The image's Python, by the name upstream links it at: the environment
+/// runs whichever Python the image holds there, so an image whose Python is
+/// a patch release newer keeps it, packages and all.
+pub const PYTHON: str = "/usr/local/bin/python3"
+
+/// Hermes' own uv, linked by the image (its Dockerfile).
+pub const UV: str = "/usr/local/bin/uv"
+
+/// The image's own Python packages (the document skills' libraries,
+/// Playwright), installed at its build apart from Hermes' store, whose
+/// Python it records a digest of. The environment reads them after its own
+/// (`image_pth`), so an agent's install of one wins.
+pub const IMAGE_PACKAGES: str = "/opt/fragment/python"
+
+/// The `.pth` that names `IMAGE_PACKAGES` in an environment of Python
+/// `minor`, written at each start.
+pub fn image_pth(dir: str, minor: str) -> str {
+    paths.join(dir, "lib/python$minor/site-packages/fragment-image.pth")
+}
+
+/// What a start does with the environment.
+@derive(Eq)
+pub enum Plan {
+    /// Whole, and of the image's Python: nothing.
+    Keep,
+    /// None yet (or an empty directory).
+    Make,
+    /// Made, but without its `pip` (a start cut while it was made).
+    AddPip,
+    /// Of another Python (`made_for`, `None` when unreadable): set aside
+    /// whole, and a new one made. Its packages were built for that Python.
+    SetAside(Option<str>),
+}
+
+/// Binds an environment of the image's Python (`image`, `major.minor`) to
+/// it by the name every image links it at: `bin/python` a link to
+/// `PYTHON`, and `pyvenv.cfg`'s `home` that link's directory. Whatever made
+/// it (uv keeps the name it is given; another may write the store's own
+/// path, which an image update of the same minor release removes), a start
+/// keeps it on that name before it plans. One of another Python, or none,
+/// is left as it is. True when it changed.
+pub fn rebind(dir: str, image: str) -> bool needs { bridge.All } fails { os.Error } {
+    let cfg_path = paths.join(dir, "pyvenv.cfg")
+    let .Ok(cfg) = (try files.read_to_string(cfg_path)) else { return false }
+    if made_for(cfg) != .Some(image.clone()) {
+        return false
+    }
+    let home = "${base.must(paths.parent(PYTHON), "PYTHON names a file in a directory")}"
+    let changed = false
+    let lines: Vec<str> = []
+    for line in cfg.lines() {
+        match base.split_once(line, "=") {
+            .Some((k, v)) if base.trimmed(k) == "home" && base.trimmed(v) != home => {
+                changed = true
+                lines.push("home = $home")
+            }
+            _ => lines.push("$line"),
+        }
+    }
+    if changed {
+        let next = paths.join(dir, "pyvenv.cfg.rebind")
+        files.write_text(next, "${std.text.join(lines, "\n")}\n")?
+        files.rename(next, cfg_path)?
+    }
+    let link = paths.join(dir, "bin/python")
+    if (files.read_link(link) ?? "") != PYTHON {
+        files.remove_file(link) catch { e => {
+            if !(e.kind is .NotFound) {
+                fail e
+            }
+        } }
+        files.create_dir_all(paths.join(dir, "bin"))?
+        files.symlink(PYTHON, link)?
+        changed = true
+    }
+    changed
+}
+
+/// What a start does with `dir`, the image's Python being `image`
+/// (`major.minor`), after `rebind`.
+pub fn plan(dir: str, image: str) -> Plan needs { bridge.All } {
+    let .Ok(m) = (try files.symlink_metadata(dir)) else { return .Make }
+    if m.is_dir() && (try files.read_dir(dir)) is .Ok(d) && d.is_empty() {
+        return .Make
+    }
+    let made: Option<str> = match (try files.read_to_string(paths.join(dir, "pyvenv.cfg"))) {
+        .Ok(cfg) => made_for(cfg),
+        .Err(_) => .None,
+    }
+    if made == .Some(image.clone()) && (try files.symlink_metadata(paths.join(dir, "bin/python"))).is_ok() {
+        return if files.exists(paths.join(dir, "bin/pip")) { .Keep } else { .AddPip }
+    }
+    .SetAside(made)
+}
+
+/// The Python an environment was made for (its `pyvenv.cfg`'s
+/// `version_info`), as `major.minor`.
+pub fn made_for(cfg: str) -> Option<str> {
+    for l in cfg.lines() {
+        if base.split_once(l, "=") is .Some((k, v)) && base.trimmed(k) == "version_info" {
+            return minor(base.trimmed(v))
+        }
+    }
+    .None
+}
+
+/// `3.14.7` as `3.14`.
+pub fn minor(version: str) -> Option<str> {
+    let parts = base.trimmed(version).split(".")
+    if parts.len() < 2 || !counted(parts[0]) || !counted(parts[1]) {
+        return .None
+    }
+    .Some("${parts[0]}.${parts[1]}")
+}
+
+/// Rust's `parse::<u32>()` takes it: digits, one `+` before them or none.
+priv fn counted(s: str) -> bool {
+    let n = std.text.parse_u64(if s.starts_with("+") { s[1..s.len()].clone() } else { s.clone() }) ?? 0x1_0000_0000
+    n < 0x1_0000_0000
+}
+
+/// The name an environment of another Python is set aside as, beside it:
+/// `python.3.13`, or `python.unknown` (the first of those, `-1`… after, not
+/// taken).
+pub fn aside(dir: str, made: Option<str>) -> Option<str> needs { bridge.All } {
+    let named = "$dir.${made ?? "unknown"}"
+    for n in 0..100 {
+        let p = if n == 0 { named.clone() } else { "$named-$n" }
+        if (try files.symlink_metadata(p)).is_err() {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+/// The packages an environment held (`name==version`, one a line, pip's
+/// own left out), from its `.dist-info` directories: its Python is gone, so
+/// none is asked. What `pip install -r` takes, to install them again.
+pub fn requirements(env: str) -> str needs { bridge.All } {
+    let found: Vec<str> = []
+    for lib in files.read_dir(paths.join(env, "lib")) ?? [] {
+        for entry in files.read_dir(paths.join(lib.path, "site-packages")) ?? [] {
+            let .Ok(dist) = (try entry.name.strip_suffix(".dist-info")) else { continue }
+            // `{name}-{version}`: a distribution's name has no `-` there
+            let .Some((name, version)) = base.split_once(dist, "-") else { continue }
+            if !std.text.eq_ignore_ascii_case(name, "pip") {
+                found.push("$name==$version")
+            }
+        }
+    }
+    found.sort()
+    std.text.join(found.map({ l => "$l\n" }), "")
+}
+

@@ -1,0 +1,36 @@
+namespace fragment.core.decide
+
+priv fn asked_by(t: str) -> Asker {
+    if t == "a" { .Agent } else { .Job }
+}
+
+priv fn bound_case(a: Vec<str>) -> str {
+    match (try bound(fragment.core.cmp.json(a[1]), asked_by(a[0]))) {
+        .Err(e) => "E ${e.message()}",
+        .Ok(c) => {
+            let blobs = seq.map(seq.numbered(c.blobs()), { ib =>
+                let b = std.bytes.of_str(ib.1)
+                b.push(nums.to_u8(ib.0) ?? 0)
+                b
+            })
+            "O ${c.model.name()} ${std.text.join(c.blobs(), ",")}\n${c.input(blobs).encode()}"
+        }
+    }
+}
+
+priv fn answer_case(a: Vec<str>) -> str {
+    let c = bound(fragment.core.cmp.json(a[1]), asked_by(a[0])) catch { e => return "refused: ${e.message()}" }
+    let v = fragment.core.cmp.json(a[3])
+    let out = match (try c.answer(v)) { .Ok(w) => "O ${w.encode()}", .Err(e) => "E ${e.message()}" }
+    let used = match c.usage(v) { .None => "none", .Some(u) => fragment.core.cmp.s(u) }
+    let sized = match (try c.sized(seq.repeat(fragment.core.cmp.count(a[2]), c.blobs().len()))) { .Ok(_) => "O ok", .Err(e) => "E ${e.message()}" }
+    "$out\n$used\n$sized"
+}
+
+priv fn type_case(a: Vec<str>) -> str {
+    match media_type(a[0]) { .None => "none", .Some(mk) => "${mk.0} ${mk.1.as_str()}" }
+}
+
+test "cmp decide" { provide { os.Host } { assert fragment.core.cmp.differ("decide", { a => bound_case(a) })? == "" } }
+test "cmp danswer" { provide { os.Host } { assert fragment.core.cmp.differ("danswer", { a => answer_case(a) })? == "" } }
+test "cmp mtype" { provide { os.Host } { assert fragment.core.cmp.differ("mtype", { a => type_case(a) })? == "" } }

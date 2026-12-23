@@ -1,0 +1,121 @@
+/// Moments and turns: `Instant` as a number, `interval`, and the texts of
+/// times.
+namespace clock
+
+/// The moment that does not come: a wait without a limit.
+pub const NEVER: u64 = std.u64.MAX
+
+/// The monotonic clock, in nanoseconds: `clock.now() + os.ms(20)` is
+/// `Instant::now() + Duration::from_millis(20)`.
+pub fn now() -> u64 needs { task.Waits } {
+    std.sys.Clock.now()
+}
+
+/// `now() + ns`, never past `NEVER`.
+pub fn after(ns: u64) -> u64 needs { task.Waits } {
+    now().saturating_add(ns)
+}
+
+/// What a `Ticker` does with the turns it was late for.
+@derive(Copy, Eq, Show)
+pub enum Missed {
+    /// tokio's default: each of them at once.
+    Burst,
+    /// `MissedTickBehavior::Delay`: the next is a whole turn from this one.
+    Delay,
+}
+
+/// `tokio::time::interval`: its first turn is at once.
+@derive(Copy)
+pub struct Ticker {
+    every: u64,
+    next: u64,
+    missed: Missed,
+}
+
+/// `interval(every)`, in nanoseconds.
+pub fn Ticker.new(every: u64) -> Ticker needs { task.Waits } {
+    assert every > 0
+    Ticker { every, next: now(), missed: .Burst }
+}
+
+/// `interval_at(first, every)`.
+pub fn Ticker.at(first: u64, every: u64) -> Ticker {
+    assert every > 0
+    Ticker { every, next: first, missed: .Burst }
+}
+
+/// `set_missed_tick_behavior(MissedTickBehavior::Delay)`.
+pub fn Ticker.delayed(t: Ticker) -> Ticker {
+    Ticker { missed: .Delay, ..t }
+}
+
+/// `reset()`: the next turn is a whole one from now.
+pub fn Ticker.reset(mut t: Ticker) needs { task.Waits } {
+    t.next = after(t.every)
+}
+
+/// `tick()` in a `select`: whether a turn has come, which it takes.
+pub fn Ticker.poll(mut t: Ticker, mut w: task.Wait) -> bool needs { task.Waits } {
+    if !w.at(t.next) {
+        return false
+    }
+    t.next = if t.missed is .Delay { after(t.every) } else { t.next.saturating_add(t.every) }
+    true
+}
+
+/// `tick().await`: false when the task is cancelled.
+pub fn Ticker.tick(mut t: Ticker) -> bool needs { task.Waits } {
+    task.select({ mut w => if t.poll(mut w) { .Some(()) } else { .None } }).is_some()
+}
+
+/// `httpdate::fmt_http_date(SystemTime::now())`: `Wed, 23 Dec 2026 08:15:30 GMT`.
+pub fn http_date() -> str needs { task.All } {
+    http_date_of(std.sys.Clock.wall())
+}
+
+pub fn http_date_of(t: std.time.Timestamp) -> str {
+    let u = std.time.utc(t)
+    "${std.time.weekday_short(std.time.weekday(u.date))}, ${base.fmt(u.date.day.to_u64(), "02")} ${std.time.month_short(u.date.month)} ${base.fmt(u.date.year.to_u64(), "04")} ${base.fmt(u.time.hour.to_u64(), "02")}:${base.fmt(u.time.minute.to_u64(), "02")}:${base.fmt(u.time.second.to_u64(), "02")} GMT"
+}
+
+/// Milliseconds since 1970: `SystemTime::now()`, `Timestamp::now().as_millisecond()`.
+pub fn wall_ms() -> i64 needs { task.All } {
+    std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000)
+}
+
+/// `strftime` and chrono's `format` of a time in UTC: `%Y %m %d %H %M %S %F
+/// %T %a %b`, all that the programs use. None past the years a time can hold
+/// (1677 to 2262).
+pub fn said(ms: i64, how: str) -> Option<str> {
+    if ms > std.i64.MAX / 1_000_000 || ms < std.i64.MIN / 1_000_000 {
+        return .None
+    }
+    .Some(std.time.format_civil(std.time.utc(std.time.Timestamp { ns: ms * 1_000_000 }), how))
+}
+
+/// `s.parse::<jiff::Timestamp>()`, in seconds since 1970: a time that says
+/// its offset.
+pub fn instant(s: str) -> Option<i64> {
+    let t = std.time.parse_rfc3339(t_between(s)) catch { _ => return .None }
+    .Some(t.ns / 1_000_000_000)
+}
+
+/// `s.parse::<jiff::civil::DateTime>()`: a date with a time or without one
+/// (then midnight), that says no offset.
+pub fn civil(s: str) -> Option<std.time.DateTime> {
+    let whole = if s.len() == 10 { "${s}T00:00:00Z" } else if s.len() == 16 { "${t_between(s)}:00Z" } else { "${t_between(s)}Z" }
+    let t = std.time.parse_rfc3339(whole) catch { _ => return .None }
+    .Some(std.time.utc(t))
+}
+
+/// RFC 3339's other way to part a date from its time, a space, as Python's
+/// `str(datetime)` writes it.
+priv fn t_between(s: str) -> str {
+    if s.len() > 10 && s.byte(10) == ' ' { "${s[..10]}T${s[11..]}" } else { "$s" }
+}
+
+/// A date and time read as UTC, in seconds since 1970.
+pub fn utc_seconds(at: std.time.DateTime) -> i64 {
+    std.time.days_from_civil(at.date) * 86_400 + at.time.hour.to_i64() * 3600 + at.time.minute.to_i64() * 60 + at.time.second.to_i64()
+}

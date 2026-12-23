@@ -1,0 +1,46 @@
+/// The flags a release before FIN-395 C kept beside a computer's phase,
+/// read (never written) to fill a phase that release stored and nothing
+/// has rewritten since. Debt: docs/technical-debt-ledger.md, "A computer's
+/// lifecycle reads its old flags".
+namespace fragment.core.computer.lifecycle.legacy
+
+/// What a release before FIN-395 C kept beside the phase, by its names.
+@derive(Default, std.Json, shape.Serde)
+priv struct Old {
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv wake_after_sleep: bool,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv retry_at_ms: Option<i64>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv failed_ms: i64,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv owner_sleep: bool,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv restarting: bool,
+}
+
+/// The phase stored in `text` (`phase`, as read) filled from the flags a
+/// release before FIN-395 C kept beside it; `None` when they add nothing
+/// (none kept, or a later release's, which agree with its phase).
+pub fn filled(text: str, phase: fragment.core.computer.lifecycle.Phase) -> Option<fragment.core.computer.lifecycle.Phase> fails { std.json.Bad } {
+    let old: Old = shape.decode(text)?
+    let filled = match phase.clone() {
+        .Asleep { retry } => fragment.core.computer.lifecycle.Phase.Asleep { retry: base.either(retry, old.retry_at_ms.map({ move at_ms => fragment.core.computer.lifecycle.Retry { at_ms, owed: old.wake_after_sleep } })) },
+        .Sleeping { generation, since_ms, owner, restarting, owes_start } => fragment.core.computer.lifecycle.Phase.Sleeping {
+            generation,
+            since_ms,
+            owner: owner || old.owner_sleep,
+            restarting: restarting || old.restarting,
+            owes_start: owes_start || old.wake_after_sleep,
+        },
+        .Failed { why, since_ms } => fragment.core.computer.lifecycle.Phase.Failed { why, since_ms: std.num.max(since_ms, old.failed_ms) },
+        phase => phase,
+    }
+    (if (filled != phase) { .Some(filled) } else { .None })
+}
+

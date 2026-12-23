@@ -1,0 +1,169 @@
+/// The JSON of an app's own types, `@derive(app.Shape)`, made to be small.
+///
+/// `std.Json` writes out three readers and a writer for every type, about
+/// 10 KB of Wasm each: right for a server's few hot types, and too much for
+/// an app of a hundred small ones that must fit in a module. Here a derived
+/// type only names its members, and the walking is done once, by the
+/// functions below; reading costs a second look at each value (once to find
+/// its end, once to read it).
+///
+/// What is written is `std.json`'s text byte for byte, and what is refused
+/// is refused with the same `std.json.Bad`. What a type may say of a member:
+/// `rename: "x"`, `omit_empty` (an `Option` that is left out when it is
+/// `.None`) and `flatten` (its members among these).
+namespace app
+
+pub struct ShapeAttrs {
+    pub rename: str = "",
+    pub omit_empty: bool = false,
+    pub flatten: bool = false,
+}
+
+@deriver(
+    derive_shape,
+    attrs: ShapeAttrs,
+    uses: [app.codec.Starts, app.codec.members, app.codec.member, app.codec.say, app.codec.say_some, app.codec.say_flat, app.codec.open, app.codec.close, app.codec.gone],
+)
+pub trait Shape {
+    /// Writes `x` after what is in `out`.
+    fn say(x: Self, mut out: str)
+    /// Reads the value at `at`, and moves past it.
+    fn read(bytes: [u8], mut at: u64, depth: u64) -> Self from {} fails { std.json.Bad }
+    /// What a member that is not there is, or `Missing`.
+    fn absent() -> Self from {} fails { std.json.Bad }
+}
+
+/// `x` as JSON.
+pub fn json<T: Shape>(x: T) -> str {
+    let out = ""
+    x.say(mut out)
+    out
+}
+
+/// `text`, all of it, as a `T`.
+pub fn from_json<T: Shape>(text: str) -> T fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let at = 0u64
+    let x = Shape.read<T>(bytes, mut at, 0)?
+    app.codec.ended(bytes, at)?
+    x
+}
+
+/// `text` as a value.
+@inline(never)
+pub fn value(text: str) -> std.json.Value fails { base.Oops } { from_json<std.json.Value>(text) catch { e => fail unread(e) } }
+
+@inline(never)
+priv fn missing(what: str) -> std.json.Bad { std.json.Bad { at: 0, expected: what.clone(), found: .Missing } }
+
+@inline(never)
+priv fn read_text(bytes: [u8], mut at: u64) -> str fails { std.json.Bad } { std.json.get_str(bytes, mut at)? }
+
+/// Text quoted: as it is where nothing in it needs an escape.
+@inline(never)
+priv fn say_text(x: str, mut out: str) {
+    if std.json.find_escape(std.bytes.of_str(x), 0) >= x.len() {
+        out.push("\"")
+        out.push(x)
+        out.push("\"")
+    } else { out.push(std.json.encode(x)) }
+}
+
+impl Shape for str {
+    fn say(x: str, mut out: str) { say_text(x, mut out) }
+    fn read(bytes: [u8], mut at: u64, _: u64) -> str fails { std.json.Bad } { read_text(bytes, mut at)? }
+    fn absent() -> str fails { std.json.Bad } { fail missing("str") }
+}
+
+impl Shape for bool {
+    fn say(x: bool, mut out: str) { out.push(if x { "true" } else { "false" }) }
+    @inline(never)
+    fn read(bytes: [u8], mut at: u64, _: u64) -> bool fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> bool fails { std.json.Bad } { fail missing("bool") }
+}
+
+impl Shape for i64 {
+    @inline(never)
+    fn say(x: i64, mut out: str) { std.text.push_i64(mut out, x) }
+    @inline(never)
+    fn read(bytes: [u8], mut at: u64, _: u64) -> i64 fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> i64 fails { std.json.Bad } { fail missing("i64") }
+}
+
+impl Shape for u64 {
+    @inline(never)
+    fn say(x: u64, mut out: str) { std.text.push_u64(mut out, x) }
+    @inline(never)
+    fn read(bytes: [u8], mut at: u64, _: u64) -> u64 fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> u64 fails { std.json.Bad } { fail missing("u64") }
+}
+
+impl Shape for f64 {
+    @inline(never)
+    fn say(x: f64, mut out: str) { out.push(std.json.encode(x)) }
+    @inline(never)
+    fn read(bytes: [u8], mut at: u64, _: u64) -> f64 fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> f64 fails { std.json.Bad } { fail missing("f64") }
+}
+
+/// Any value, as it is.
+impl Shape for std.json.Value {
+    @inline(never)
+    fn say(x: std.json.Value, mut out: str) { out.push(std.json.encode(x)) }
+    @inline(never)
+    fn read(bytes: [u8], mut at: u64, depth: u64) -> std.json.Value fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, depth)? }
+    fn absent() -> std.json.Value fails { std.json.Bad } { fail missing("a value") }
+}
+
+impl<T: Shape> Shape for Option<T> {
+    fn say(x: Option<T>, mut out: str) {
+        match x { .Some(v) => v.say(mut out), .None => out.push("null") }
+    }
+    fn read(bytes: [u8], mut at: u64, depth: u64) -> Option<T> fails { std.json.Bad } {
+        if app.codec.is_null(bytes, mut at) { return .None }
+        .Some(Shape.read<T>(bytes, mut at, depth)?)
+    }
+    fn absent() -> Option<T> fails { std.json.Bad } { .None }
+}
+
+impl<T: Shape> Shape for Vec<T> {
+    fn say(x: Vec<T>, mut out: str) {
+        out.push("[")
+        for i in 0..x.len() {
+            if i > 0 { out.push(",") }
+            x[i].say(mut out)
+        }
+        out.push("]")
+    }
+    fn read(bytes: [u8], mut at: u64, depth: u64) -> Vec<T> fails { std.json.Bad } {
+        let all: Vec<T> = []
+        app.codec.enter(bytes, mut at, depth, 91, "a list")?
+        while app.codec.another(bytes, mut at, all.is_empty(), 93)? { all.push(Shape.read<T>(bytes, mut at, depth + 1)?) }
+        all
+    }
+    fn absent() -> Vec<T> fails { std.json.Bad } { fail missing("a list") }
+}
+
+impl<T: Shape> Shape for std.Map<str, T> {
+    fn say(x: std.Map<str, T>, mut out: str) {
+        out.push("{")
+        let (keys, values) = (x.keys_view(), x.values_view())
+        for i in 0..keys.len {
+            app.codec.next(mut out)
+            say_text(keys[i], mut out)
+            out.push(":")
+            values[i].say(mut out)
+        }
+        out.push("}")
+    }
+    fn read(bytes: [u8], mut at: u64, depth: u64) -> std.Map<str, T> fails { std.json.Bad } {
+        let all: std.Map<str, T> = std.Map.new()
+        app.codec.enter(bytes, mut at, depth, 123, "an object")?
+        while app.codec.another(bytes, mut at, all.len() == 0, 125)? {
+            let key = app.codec.key(bytes, mut at)?
+            all.insert(key, Shape.read<T>(bytes, mut at, depth + 1)?)
+        }
+        all
+    }
+    fn absent() -> std.Map<str, T> fails { std.json.Bad } { fail missing("an object") }
+}

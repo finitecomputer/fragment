@@ -1,0 +1,168 @@
+/// Web Push (phase 2 slice F): payloads encrypted for one browser
+/// subscription (RFC 8291, the `aes128gcm` content coding of RFC 8188) and
+/// the VAPID token that identifies the sender to the push service (RFC
+/// 8292). The randomness comes from the caller (the cell has no getrandom),
+/// so encryption here is deterministic given its inputs. A key is drawn
+/// from that randomness once, and checked as it is drawn: encryption takes
+/// a key already known to be in range.
+namespace fragment.core.webpush
+
+/// A push service accepts records up to 4096 bytes; the payload is at most this.
+pub const PAYLOAD_MAX_BYTES: u64 = 3800
+priv const RECORD_SIZE: u32 = 4096
+/// Random draws a P-256 secret may take. A uniform 32-byte draw is out of
+/// range (zero, or at least the group order) with probability about
+/// 2^-128, so four in a row is a broken random source, not bad luck.
+pub const DRAWS_MAX: u64 = 4
+
+/// A P-256 secret from the caller's random draws: an out-of-range draw is
+/// drawn again, at most `DRAWS_MAX` times in all.
+priv fn drawn<T>(draw: () -> [u8; 32], make: ([u8; 32]) -> Option<T>) -> T {
+    for _ in 0..DRAWS_MAX {
+        if make(draw()) is .Some(key) {
+            return key
+        }
+    }
+    base.broken("$DRAWS_MAX random draws in a row were out of range for P-256: the random source is broken")
+}
+
+/// The sender's one-time key for a push (RFC 8291's application server
+/// key pair), in range by construction.
+pub struct Ephemeral { priv v0: fragment.crypto.SecretKey }
+
+pub fn Ephemeral.draw(draw: () -> [u8; 32]) -> Ephemeral {
+    Ephemeral { v0: drawn(draw, { bytes => (try fragment.crypto.SecretKey.from_slice(bytes)).ok() }) }
+}
+
+/// What a browser's `PushSubscription` gives the sender.
+pub struct Subscription {
+    pub endpoint: str,
+    /// The browser's public key (`keys.p256dh`, base64url of the uncompressed point).
+    pub p256dh: str,
+    /// The browser's auth secret (`keys.auth`, base64url, 16 bytes).
+    pub auth: str,
+}
+
+priv fn hkdf(salt: [u8], ikm: [u8], info: [u8], mut out: [u8]) {
+    base.sure((try fragment.crypto.Hkdf.new(salt, ikm).expand(info, mut out)), "HKDF output lengths here are within 255 blocks")
+}
+
+priv fn uncompressed(key: fragment.crypto.PublicKey) -> [u8; 65] {
+    key.to_sec1_bytes()
+}
+
+/// The content key and nonce both sides derive (RFC 8291 section 3.4).
+priv fn derive(ecdh: [u8], auth: [u8], ua_public: [u8], as_public: [u8], salt: [u8]) -> ([u8; 16], [u8; 12]) {
+    let info = b"WebPush: info\0"[..].to_vec()
+    info.append_copy(ua_public.to_vec())
+    info.append_copy(as_public.to_vec())
+    let ikm = [0u8; 32]
+    hkdf(auth, ecdh, info, mut ikm)
+    let cek = [0u8; 16]
+    hkdf(salt, ikm, b"Content-Encoding: aes128gcm\0", mut cek)
+    let nonce = [0u8; 12]
+    hkdf(salt, ikm, b"Content-Encoding: nonce\0", mut nonce)
+    (cek, nonce)
+}
+
+/// Checks a subscription's keys; answers the browser's public key and auth secret.
+pub fn subscription_keys(sub: Subscription) -> (fragment.crypto.PublicKey, Vec<u8>) fails { base.Oops } {
+    let ua = base64.decode_url(base.trim_end(sub.p256dh, "=")) catch { _ => fail base.oops("keys.p256dh is not base64url") }
+    let ua = fragment.crypto.PublicKey.from_sec1_bytes(ua) catch { _ => fail base.oops("keys.p256dh is not a P-256 point") }
+    let auth = base64.decode_url(base.trim_end(sub.auth, "=")) catch { _ => fail base.oops("keys.auth is not base64url") }
+    if auth.len() != 16 {
+        fail base.oops("keys.auth is not 16 bytes")
+    }
+    (ua, auth)
+}
+
+/// The request body for one push: `payload` encrypted for `sub`, with the
+/// one-time key `ephemeral` and a record salt `salt` (both random).
+pub fn encrypt(sub: Subscription, payload: [u8], ephemeral: Ephemeral, salt: [u8; 16]) -> Vec<u8> fails { base.Oops } {
+    if payload.len() > PAYLOAD_MAX_BYTES {
+        fail base.oops("a push payload is at most $PAYLOAD_MAX_BYTES bytes")
+    }
+    let (ua, auth) = subscription_keys(sub)?
+    let secret = ephemeral.v0
+    let as_public = uncompressed(secret.public_key())
+    let ecdh = secret.diffie_hellman(ua)
+    let (cek, nonce) = derive(ecdh, auth, uncompressed(ua), as_public, salt)
+    let record = payload.to_vec()
+    record.push(0x02) // the last (only) record's padding delimiter
+    let sealed = fragment.crypto.Aes128Gcm.new(cek).encrypt(nonce, record)
+    let body = salt[..].to_vec()
+    for shift in [24u32, 16, 8, 0] {
+        body.push(((RECORD_SIZE >> shift) & 0xff).to_u8())
+    }
+    body.push(as_public.len().to_u8())
+    body.append_copy(as_public[..].to_vec())
+    body.append_copy(sealed)
+    body
+}
+
+/// A VAPID key (the fragment's, sealed at rest by the cell).
+pub struct Vapid { priv v0: fragment.crypto.SigningKey }
+
+/// From 32 bytes; `None` when they are out of range (a stored key that
+/// does not load).
+pub fn Vapid.from_bytes(secret: [u8; 32]) -> Option<Vapid> {
+    .Some(Vapid { v0: (try fragment.crypto.SigningKey.from_slice(secret)).ok()? })
+}
+
+/// A new key from random draws (`DRAWS_MAX` at most).
+pub fn Vapid.draw(draw: () -> [u8; 32]) -> Vapid {
+    drawn(draw, { bytes => Vapid.from_bytes(bytes) })
+}
+
+pub fn Vapid.to_bytes(me: Vapid) -> [u8; 32] {
+    me.v0.to_bytes()
+}
+
+/// The application server key a browser subscribes with (base64url).
+pub fn Vapid.public_key(me: Vapid) -> str {
+    base64.encode_url(me.v0.verifying_key().to_sec1_bytes())
+}
+
+/// `Authorization` for every push to one push service (`audience`,
+/// its origin): `vapid t=<jwt>, k=<key>`.
+priv fn Vapid.authorization(me: Vapid, audience: str, subject: str, now_s: i64) -> str {
+    let header = base64.encode_url(b"{\"typ\":\"JWT\",\"alg\":\"ES256\"}")
+    let claims = base64.encode_url(base.bytes(js.obj([("aud", shape.of(audience)), ("exp", shape.of(now_s + TOKEN_TTL_S)), ("sub", shape.of(subject))]).encode()))
+    let signing_input = "$header.$claims"
+    let signature: fragment.crypto.Signature = me.v0.sign(base.bytes(signing_input))
+    "vapid t=$signing_input.${base64.encode_url(signature.to_bytes())}, k=${me.public_key()}"
+}
+
+/// How long a VAPID token is good for (RFC 8292 allows at most 24 hours).
+priv const TOKEN_TTL_S: i64 = 12 * 3600
+
+/// The VAPID tokens of one push, one per push service: a token names only
+/// the service's origin (its audience), never the subscription, so a push
+/// to thousands of browsers on three services signs three times. Made for
+/// one push and dropped with it, so it is not a cache: its tokens were all
+/// signed at `now_s`, and each is good for `TOKEN_TTL_S`, far longer than
+/// one push takes to queue.
+pub struct Tokens {
+    priv vapid: Vapid,
+    priv subject: str,
+    priv now_s: i64,
+    priv by_audience: sorted.Map<str, str>,
+}
+
+pub fn Tokens.new(vapid: Vapid, subject: str, now_s: i64) -> Tokens {
+    Tokens { vapid: vapid.clone(), subject: subject.clone(), now_s, by_audience: sorted.Map.new() }
+}
+
+/// `Authorization` for a push to `endpoint`: signed the first time its
+/// push service comes up, the same token after that.
+pub fn Tokens.authorization(mut me: Tokens, endpoint: str) -> str fails { base.Oops } {
+    let url = base.url(endpoint) catch { e => fail base.oops("endpoint: $e") }
+    let audience = base.origin(url)
+    if me.by_audience.get(audience) is .Some(token) {
+        return token
+    }
+    let token = me.vapid.authorization(audience, me.subject, me.now_s)
+    me.by_audience.insert(audience, token.clone())
+    token
+}
+

@@ -1,0 +1,493 @@
+/// The Docker tests (`docker_tests` says what they are): teammates, and a computer upgraded in place.
+namespace fragment.bridge.tests.docker
+
+/// The model calls made as `agent` whose messages hold `text`.
+fn calls_of(model: fragment.bridge.tests.support.model.Model, agent: str, text: str) -> Vec<fragment.bridge.tests.support.model.Call> {
+    seq.keep(model.calls(), { m => m.agent == .Some(agent.clone()) && std.json.encode(js.at(m.body, "messages")).contains(text) })
+}
+
+/// The model calls made as `agent` whose last user message holds `text`:
+/// the turns it was handed (each of their calls; never Hermes' title for a
+/// new chat, an auxiliary call of its own, with no tools).
+fn handed(model: fragment.bridge.tests.support.model.Model, agent: str, text: str) -> Vec<fragment.bridge.tests.support.model.Call> {
+    seq.keep(calls_of(model, agent, text), { m => js.pointer(m.body, "/tools").is_some() && std.json.encode(last_of_users(m)).contains(text) })
+}
+
+/// The last message of a person's that `call` carries, or null.
+fn last_of_users(call: fragment.bridge.tests.support.model.Call) -> std.json.Value {
+    let messages = js.items(js.at(call.body, "messages"))
+    match last_user(messages) {
+        .Some(at) => messages[at].clone(),
+        .None => .Null,
+    }
+}
+
+/// `text` said to `agent` in `chat`: its turn.
+fn say(fake: fragment.bridge.tests.support.fake.Fake, chat: str, agent: str, text: str) -> str needs { bridge.All } {
+    turn_of("$agent--k3x9", chat, says(fake, chat, text))
+}
+
+/// Every reply of the turn `turn`, one to a line.
+fn all_said(w: fragment.bridge.tests.support.fake.World, chat: str, turn: str) -> str {
+    std.text.join(seq.map(replies_of(w, chat, turn), { r => js.word(r, "text") }), "\n")
+}
+
+/// The system prompt `agent` had when its messages held `said`, or
+/// nothing.
+priv fn system_of(model: fragment.bridge.tests.support.model.Model, agent: str, said: str) -> str {
+    match seq.first(calls_of(model, agent, said)) {
+        .Some(m) => content_text(js.nth(js.at(m.body, "messages"), 0)),
+        .None => "",
+    }
+}
+
+/// `fragment`'s title is `title` from now on.
+fn renamed(fake: fragment.bridge.tests.support.fake.Fake, fragment: str, title: str) {
+    fake.with({ mut w =>
+        let spot = w.fragments.held(fragment, "it is there")
+        spot[0].1.title = title.clone()
+    })
+}
+
+/// The answers on juniper's or maple's own `tasks` that hold `text`.
+fn answers_of(w: fragment.bridge.tests.support.fake.World, agent: str, text: str) -> Vec<std.json.Value> {
+    seq.keep(w.records("$agent--k3x9", "tasks"), { r => js.word(js.at(r, "body"), "kind") == "answer" && std.json.encode(js.at(r, "body")).contains(text) })
+}
+
+/// The turn an answer (a record of `agent`'s `tasks`) woke.
+fn woke(agent: str, answer: std.json.Value) -> str {
+    let frag = "$agent--k3x9"
+    fragment.bridge.records.turn_id(frag, frag, "tasks", base.must(js.at(answer, "seq").as_u64(), "its seq"))
+}
+
+/// Whether the answer that holds `text` came to `agent`, and the turn it
+/// woke in `chat` has ended.
+priv fn said_on(w: fragment.bridge.tests.support.fake.World, chat: str, agent: str, text: str) -> bool {
+    match seq.first(answers_of(w, agent, text)) {
+        .Some(a) => ended_turn(w, chat, woke(agent, a)),
+        .None => false,
+    }
+}
+
+/// maple's clarify card in the pair's chat.
+priv fn colour_card(w: fragment.bridge.tests.support.fake.World, pair: str) -> Option<std.json.Value> {
+    w.bodies(pair, "work", "turn.prompt").find({ p => js.word(p, "text").contains("Which color?") })
+}
+
+/// The replies in `chat` that say an answer on, holding `says`.
+priv fn passed(w: fragment.bridge.tests.support.fake.World, chat: str, says: str) -> u64 {
+    seq.keep(w.bodies(chat, "chat", "reply"), { r => js.word(r, "text").contains("passed on:") && js.word(r, "text").contains(says) }).len()
+}
+
+/// Goal (route A, docs/chat-records.md "An ask"; in place of Hermes' Bot
+/// Mode, its `message_agent`, mailbox and keeper): Bot Mode's protocol is
+/// off, each agent is told its teammates at every turn and has the image's
+/// `fragment_ask`. Asked in its own chat, juniper asks maple in their chat
+/// (made the first time, maple added), maple answers there as a turn of the
+/// bridge's, and the answer comes back to juniper's own chat as a turn of
+/// her own, which says it on: what `bots_message_each_other` proved, with
+/// no mailbox, keeper or waiter. Then, on the real Hermes: a name two
+/// agents answer to asks no one; two agents asking each other at once are
+/// each answered once; a slow answer comes after the asking turn and its
+/// CLI are gone; a restart that cuts the answering turn answers it lost and
+/// never runs it again; and a rollback to a save from before an answer
+/// runs neither turn again. Besides: each agent's name, its routes after a
+/// restart, and `/new`.
+@tag("docker")
+test "teammates ask each other" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let tag = hermes_tag()
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", tag)
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper", "maple", "fern"])
+            let jchat = fake.chat_named("juniper-chat--h6j7", ["juniper"])
+            let mchat = fake.chat_named("maple-chat--z8w6", ["maple"])
+            let jchat2 = fake.chat_named("juniper-chat-2--m4q8", ["juniper"])
+            let garden = fake.chat_named("garden--r2d5", ["fern"])
+            let c = Container.run(tag, fake.addr.port(), model.addr.port(), [])
+            fake.until(180_000, "Hermes' bridge to follow the agents' chats", { w => w.follows() >= 7 })
+            let yaml = c.exec_out(["cat", "/data/hermes/profiles/maple--k3x9/profile.yaml"])
+            assert yaml.contains("display_name: \"Maple\"\n") && !yaml.contains("hermes-bots") // maple is named by her fragment's title, and no Bot Mode bot: {yaml}
+            assert c.exec_out(["cat", "/etc/hermes/config.yaml"]).contains("\n  bot_mode_protocol: false\n") // Bot Mode's protocol is off
+            assert !c.exec_out(["ps", "-eo", "args"]).contains("botmode.py") && !c.logs().contains("\"botmode.") // no keeper runs
+            // renamed while it runs, an agent's teammates are told its new name
+            // within seconds, nothing restarted
+            renamed(fake, "fern--k3x9", "Fernando")
+            let t = clock.now()
+            while !juniper_config(c).contains("Fernando (fern--k3x9)") {
+                holds(c, clock.now() - t < os.secs(40), "juniper is told fern's new name: ${juniper_config(c)}")
+                let _ = task.sleep(os.ms(500))
+            }
+            assert times_in(c.logs(), "\"boot.init\"") == 1 // nothing restarted for it
+
+            for (chat, agent) in [(jchat.clone(), "juniper"), (mchat.clone(), "maple")] {
+                let turn = say(fake, chat, agent, "hello")
+                within(fake, chat, c, 180_000, "a first reply", { w => ended_turn(w, chat, turn) })
+            }
+            // each turn told its teammates (never itself), with fragment_ask, and
+            // nothing of Bot Mode
+            let first = base.must(seq.first(calls_of(model, "juniper--k3x9", "hello")), "juniper's first turn")
+            let system = content_text(js.nth(js.at(first.body, "messages"), 0))
+            assert system.contains("Your teammates, your owner's other agents: ") && system.contains("Maple (maple--k3x9)") && system.contains("Fernando (fern--k3x9)") && !system.contains("(juniper--k3x9)") // {system}
+            assert !system.contains("## Messaging other agents") // no Bot Mode roster: {system}
+            let offered = std.json.encode(js.at(first.body, "tools"))
+            assert offered.contains("fragment_ask") && !offered.contains("message_agent") // fragment_ask offered (Hermes defers a plugin's tool behind tool_search), message_agent not: {offered}
+
+            // juniper, asked in her own chat, asks maple
+            let jturn = say(fake, jchat, "juniper", "ask: maple: ping from juniper")
+            within(fake, jchat, c, 180_000, "juniper's asking turn", { w => ended_turn(w, jchat, jturn) })
+            let ack = all_said(fake.seen(), jchat, jturn)
+            assert ack.contains("status") && ack.contains("asked") // fragment_ask asked, at once: {ack}
+            let pair = base.must(seq.first(fake.seen().made), "their chat, made for them")
+            assert pair.starts_with("juniper-maple-") // {pair}
+            let q = base.must(fake.seen().records(pair, "chat").find({ r => js.word(r, "principal") == "npub1juniper" && js.word(js.at(r, "body"), "text").contains("ping from juniper") }), "juniper's question in their chat")
+            assert js.at(js.at(q, "body"), "to") == js.list([js.text("npub1maple")]) && js.word(js.at(q, "body"), "return_to") == jchat // for maple, to come back to juniper's chat: {q}
+            let mturn = turn_of("maple--k3x9", pair, q)
+            within(fake, jchat, c, 180_000, "maple's answer said on in juniper's chat", { w => said_on(w, jchat, "juniper", "ping from juniper") })
+            // maple's reply goes to their chat in its own lane, her answer to
+            // juniper's tasks in juniper's: neither waits for the other
+            within(fake, pair, c, 30_000, "maple's reply in their chat", { w => !all_said(w, pair, mturn).is_empty() })
+            let manswer = all_said(fake.seen(), pair, mturn)
+            let a = answers_of(fake.seen(), "juniper", "ping from juniper")[0]
+            assert manswer.contains("ping from juniper") // maple answered in their chat: {manswer}
+            let b = js.at(a, "body")
+            assert js.word(a, "principal") == "npub1juniper" && js.word(b, "name") == "Maple" && js.word(b, "outcome") == "idle" && js.word(b, "turn") == mturn
+            let woken = base.must(seq.first(work_of(fake.seen(), jchat, "turn.start", woke("juniper", a))), "its start")
+            assert js.word(woken, "asker") == "npub1maple" // asked as the agent that answered
+            let told_as = match seq.first(handed(model, "juniper--k3x9", "Maple answered your question")) {
+                .Some(m) => content_text(last_of_users(m)),
+                .None => "",
+            }
+            assert told_as.starts_with("[Maple]") // Hermes is told it is from Maple: {told_as}
+            let said = all_said(fake.seen(), jchat, woke("juniper", a))
+            os.warn("teammates: juniper said on: $said")
+            assert said.contains("passed on: Maple answered your question in") && said.contains(manswer) // juniper says maple's answer in her own chat: {said}
+            assert handed(model, "maple--k3x9", "ping from juniper").len() == 1 // one turn of maple's answered it
+            assert handed(model, "juniper--k3x9", "Maple answered your question").len() == 1 // one turn of juniper's was woken by it
+
+            // a name two agents answer to (fern, renamed Maple) asks no one
+            renamed(fake, "fern--k3x9", "Maple")
+            let asked_before = fake.seen().records(pair, "chat").len()
+            let which = say(fake, jchat, "juniper", "ask: maple: which of you")
+            within(fake, jchat, c, 180_000, "the ask refused", { w => ended_turn(w, jchat, which) })
+            let refused = all_said(fake.seen(), jchat, which)
+            assert refused.contains("names 2 agents") && refused.contains("fern--k3x9") && refused.contains("maple--k3x9") // never a guess, the two named by their fragments: {refused}
+            assert fake.seen().records(pair, "chat").len() == asked_before && fake.seen().made.len() == 1 // nothing asked, no chat made
+            renamed(fake, "fern--k3x9", "Fernando")
+
+            // an ask whose answering turn clarifies, its owner pressing Other with
+            // no words: Hermes asks for words, which no agent can give, so the
+            // bridge tells it no answer is coming; it goes on, and answers back
+            let clar = say(fake, jchat, "juniper", "ask: maple: clarify: Which color? | red | blue")
+            within(fake, jchat, c, 180_000, "juniper's asking turn", { w => ended_turn(w, jchat, clar) })
+            within(fake, pair, c, 180_000, "maple's clarify card", { w => colour_card(w, pair).is_some() })
+            let p = base.must(colour_card(fake.seen(), pair), "it is there")
+            let _ = fake.say(pair, fragment.bridge.tests.support.fake.person("paul"), js.obj([("kind", js.text("prompt_response")), ("prompt", js.at(p, "prompt")), ("option", js.text("other"))]))
+            within(fake, jchat, c, 180_000, "maple's answer, gone on", { w => said_on(w, jchat, "juniper", "Which color?") })
+            {
+                let w = fake.seen()
+                let a = js.at(answers_of(w, "juniper", "Which color?")[0], "body")
+                assert js.word(a, "outcome") == "idle" // maple's turn went on and ended: {a}
+                assert js.word(a, "text").contains("No answer is coming") // Hermes' clarify took the bridge's words: {a}
+                assert w.bodies(pair, "work", "turn.asked").all({ q => js.at(q, "turn") != js.at(a, "turn") }) // waiting for no one
+            }
+
+            // two asking each other at once: each answered once, in its own chat
+            let ja = say(fake, jchat, "juniper", "ask: maple: one at once")
+            let mb = say(fake, mchat, "maple", "ask: juniper: two at once")
+            within(fake, jchat, c, 240_000, "both answered", { w => answers_of(w, "juniper", "one at once").len() == 1 && answers_of(w, "maple", "two at once").len() == 1 && said_on(w, jchat, "juniper", "one at once") && said_on(w, mchat, "maple", "two at once") })
+            {
+                let w = fake.seen()
+                assert ended_turn(w, jchat, ja) && ended_turn(w, mchat, mb)
+                assert w.made.len() == 1 // one chat of the two, whoever asked first
+                assert passed(w, jchat, "one at once") == 1 && passed(w, mchat, "two at once") == 1 // each says its answer once
+            }
+
+            // a slow answer: juniper's turn, and the CLI it ran, are gone long
+            // before it comes; nothing waits for it
+            let slow = say(fake, jchat, "juniper", "ask: maple: run: sleep 25 && echo slow-answer")
+            within(fake, jchat, c, 180_000, "juniper's asking turn", { w => ended_turn(w, jchat, slow) })
+            // a step is posted as its call ends (docs/chat-records.md, `turn.step`): its process, while it runs
+            within(fake, pair, c, 120_000, "maple at work on it", { _ => c.exec(["pgrep", "-f", "^sleep 25$"]) })
+            let running = c.exec_out(["ps", "-eo", "args"])
+            assert !running.contains("/usr/local/bin/fragment") // no CLI left waiting for it: {running}
+            within(fake, jchat, c, 180_000, "the slow answer said on", { w => said_on(w, jchat, "juniper", "slow-answer") })
+
+            // each agent is told its name at every turn (hermes.rs, `told_name`),
+            // in its own chat and any other; and a session in another chat, made
+            // before the restart below
+            assert system_of(model, "juniper--k3x9", "hello").contains("Your name is Juniper: your agent fragment's title")
+            for (chat, agent) in [(jchat2.clone(), "juniper"), (garden.clone(), "fern")] {
+                let turn = say(fake, chat, agent, "hello in another chat")
+                within(fake, chat, c, 180_000, "a first reply in another chat", { w => ended_turn(w, chat, turn) })
+            }
+            assert system_of(model, "fern--k3x9", "hello in another chat").contains("Your name is Fernando: ") // fern is told the name she was given
+
+            // a restart that cuts maple's answering turn: answered lost, never
+            // run again, and juniper told so in her own chat
+            let cut = say(fake, jchat, "juniper", "ask: maple: run: sleep 90 && echo cut-answer")
+            within(fake, jchat, c, 180_000, "juniper's asking turn", { w => ended_turn(w, jchat, cut) })
+            // a step is posted as its call ends (docs/chat-records.md, `turn.step`): its process, while it runs
+            within(fake, pair, c, 120_000, "maple at work on it", { _ => c.exec(["pgrep", "-f", "^sleep 90$"]) })
+            c.restart()
+            within(fake, jchat, c, 240_000, "the cut answer said on", { w => said_on(w, jchat, "juniper", "cut-answer") })
+            let a = answers_of(fake.seen(), "juniper", "cut-answer")[0]
+            let said = all_said(fake.seen(), jchat, woke("juniper", a))
+            assert js.word(js.at(a, "body"), "outcome") == "error" && js.word(js.at(a, "body"), "error") == fragment.bridge.engine.LOST
+            assert said.contains("could not answer") && said.contains("lost when the computer restarted") // {said}
+            assert handed(model, "maple--k3x9", "sleep 90 && echo cut-answer").len() == 1 // maple's cut turn never ran again
+            // after the restart, a job's completion in another chat comes back, a
+            // turn of its own there: each profile is routed (bots.rs,
+            // `profile_routes`), so Hermes reaches sessions it read back from disk
+            for (chat, agent) in [(jchat2.clone(), "juniper"), (garden.clone(), "fern")] {
+                let _ = say(fake, chat, agent, "notify: sleep 2 && echo the-job-ran")
+                within(fake, chat, c, 120_000, "$agent's job's completion after a restart", { w => w.bodies(chat, "chat", "reply").any({ r => js.word(r, "text").contains("[IMPORTANT: Background process") }) })
+            }
+
+            // `/new` in juniper's chat: a new session, whose first turn is told
+            // its teammates again, and holds none of the chat before
+            let fresh = fake.say(jchat, fragment.bridge.tests.support.fake.person("paul"), js.obj([("kind", js.text("command")), ("command", js.text("new"))]))
+            let tnew = turn_of("juniper--k3x9", jchat, fresh)
+            within(fake, jchat, c, 120_000, "/new's end", { w => ended_turn(w, jchat, tnew) })
+            let after_new = say(fake, jchat, "juniper", "a fresh start, juniper")
+            within(fake, jchat, c, 180_000, "the first turn after /new", { w => ended_turn(w, jchat, after_new) })
+            let first = base.must(seq.first(calls_of(model, "juniper--k3x9", "a fresh start, juniper")), "the first turn after /new")
+            assert content_text(js.nth(js.at(first.body, "messages"), 0)).contains("Maple (maple--k3x9)") && std.json.encode(js.at(first.body, "tools")).contains("fragment_ask") // told its teammates, with fragment_ask
+            assert !std.json.encode(js.at(first.body, "messages")).contains("ping from juniper") // a new session: none of the chat before
+
+            // a rollback: a save taken while maple answers, the answer then given
+            // and said on, and `/data` put back to that save in a new container:
+            // the next life reads both again (another life's claims) and runs
+            // neither, posting no second answer
+            let rolled = say(fake, jchat, "juniper", "ask: maple: run: sleep 15 && echo rolled-answer")
+            within(fake, jchat, c, 180_000, "juniper's asking turn", { w => ended_turn(w, jchat, rolled) })
+            // a step is posted as its call ends (docs/chat-records.md, `turn.step`): its process, while it runs
+            within(fake, pair, c, 120_000, "maple at work on it", { _ => c.exec(["pgrep", "-f", "^sleep 15$"]) })
+            let left_out = holding(c)
+            let dir = fresh_dir("teammates-rollback")
+            let save = paths.join(dir, "mid-answer.tar")
+            let _ = save_data(c, left_out, save)
+            unhold(c)
+            within(fake, jchat, c, 180_000, "the answer said on before the rollback", { w => said_on(w, jchat, "juniper", "rolled-answer") })
+            let calls_before = model.calls().len()
+            let _ = c.sigterm()
+            c.drop()
+            fake.until(30_000, "its sockets closed", { w => w.follows() == 0 })
+            let c = Container.run(tag, fake.addr.port(), model.addr.port(), [("RESTORE_PENDING", "1")])
+            c.restore(save)
+            let (code, checked) = c.exec_code(["/usr/local/bin/computer-check"])
+            assert code == 0 // the save checks: {checked}
+            assert c.exec(["touch", "/run/computer/restored"])
+            let t = clock.now()
+            // bounded: three minutes; juniper's woken turn read again, another life's
+            while !c.logs().contains("\"turn.lost\"") {
+                holds(c, clock.now() - t < os.secs(180), "the answer read again")
+                let _ = task.sleep(os.ms(500))
+            }
+            let _ = task.sleep(os.secs(5))
+            let again = seq.map(seq.keep(model.calls()[calls_before..], { m => std.json.encode(js.at(m.body, "messages")).contains("rolled-answer") }), { m => m.agent.clone() ?? "none" })
+            assert again.is_empty() // neither maple's turn nor juniper's woken one ran again: {again:?}
+            assert answers_of(fake.seen(), "juniper", "rolled-answer").len() == 1
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (route A's migration; docs/computers.md, "Teammates in our Hermes
+/// image"): an agent's Bot Chat made by an image before route A, its prompt
+/// stored with Bot Mode's roster and protocol, is rebuilt at its next turn
+/// on this image without them, its history kept: that turn is told its
+/// teammates and offered fragment_ask, not message_agent. Method: the
+/// older image (`FRAGMENT_DOCKER_OLD_HERMES_TAG`: master's before route A;
+/// skipped without it) makes juniper's Bot Chat; its `/data` is saved and
+/// restored into this image, as a deploy's wake from a save does.
+@tag("docker")
+test "an old bot chat is rebuilt without bot mode" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let .Some(old) = os.env("FRAGMENT_DOCKER_OLD_HERMES_TAG") else {
+            os.warn("skip: no FRAGMENT_DOCKER_OLD_HERMES_TAG (an image before route A) to migrate from")
+            return
+        }
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let tag = hermes_tag()
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", tag)
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper", "maple"])
+            let jchat = fake.chat_named("juniper-chat--h6j7", ["juniper"])
+            let _ = fake.chat_named("maple-chat--z8w6", ["maple"])
+
+            // the older image: juniper's own chat is her Bot Chat, its prompt Bot Mode's
+            let c = Container.run(old, fake.addr.port(), model.addr.port(), [])
+            fake.until(180_000, "the older image's bridge to follow", { w => w.followed_either() >= 4 })
+            let before = say(fake, jchat, "juniper", "hello from before")
+            within(fake, jchat, c, 180_000, "the turn before", { w => ended_turn(w, jchat, before) })
+            let old_call = turn_call(model, "juniper--k3x9", "hello from before")
+            assert content_text(js.nth(js.at(old_call.body, "messages"), 0)).contains("## Messaging other agents") && std.json.encode(js.at(old_call.body, "tools")).contains("message_agent") // the older image ran Bot Mode
+            let left_out = holding(c)
+            let dir = fresh_dir("bot-chat-migration")
+            let save = paths.join(dir, "before.tar")
+            let _ = save_data(c, left_out, save)
+            let _ = c.sigterm()
+            c.drop()
+            fake.until(30_000, "its sockets closed", { w => w.followed_either() == 0 })
+
+            // this image, from that save
+            let c = Container.run(tag, fake.addr.port(), model.addr.port(), [("RESTORE_PENDING", "1")])
+            c.restore(save)
+            let (code, checked) = c.exec_code(["/usr/local/bin/computer-check"])
+            assert code == 0 // the save checks: {checked}
+            assert c.exec(["touch", "/run/computer/restored"])
+            let after = say(fake, jchat, "juniper", "hello after the upgrade")
+            within(fake, jchat, c, 240_000, "the turn after", { w => ended_turn(w, jchat, after) })
+            let call = turn_call(model, "juniper--k3x9", "hello after the upgrade")
+            let system = content_text(js.nth(js.at(call.body, "messages"), 0))
+            os.warn("migration: the prompt after: ${base.first_chars(system, 600)}")
+            assert !system.contains("## Messaging other agents") // Bot Mode's protocol gone from the stored prompt: {system}
+            assert system.contains("Your teammates, your owner's other agents: Maple (maple--k3x9)") // told its teammates: {system}
+            let tools = std.json.encode(js.at(call.body, "tools"))
+            assert tools.contains("fragment_ask") && !tools.contains("message_agent") // fragment_ask, not message_agent: {tools}
+            assert std.json.encode(js.at(call.body, "messages")).contains("hello from before") // its history kept
+            assert !c.exec(["test", "-L", "/data/hermes/profiles/juniper--k3x9/hooks/fragment-bot-chat"]) // the older image's Bot Mode hook link is gone
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Every session and message in a computer's Hermes databases, read as root
+/// (Hermes keeps them owner-only).
+fn hermes_rows(c: Container) -> (u64, u64) needs { bridge.All } {
+    let out = c.exec_out(["/opt/hermes/.venv/bin/python", "-c", "import glob, sqlite3\ns = m = 0\nfor p in glob.glob('/data/hermes/state.db') + glob.glob('/data/hermes/profiles/*/state.db'):\n    c = sqlite3.connect('file:' + p + '?mode=ro', uri=True)\n    s += c.execute('SELECT COUNT(*) FROM sessions').fetchone()[0]\n    m += c.execute('SELECT COUNT(*) FROM messages').fetchone()[0]\nprint(s, m)"])
+    let n = seq.filter_map(base.words(out), { w => nums.read_u64(w) })
+    if n.len() < 2 { (seq.first(n) ?? 0, 0) } else { (n[0], n[1]) }
+}
+
+/// The first call with tools made as `agent` whose messages hold `said`:
+/// its turn's.
+priv fn turn_call(model: fragment.bridge.tests.support.model.Model, agent: str, said: str) -> fragment.bridge.tests.support.model.Call needs { bridge.All } {
+    base.must(calls_of(model, agent, said).find({ m => js.pointer(m.body, "/tools").is_some() }), "$agent's turn of ${base.quoted(said)}")
+}
+
+/// Goal (never break agents: a computer upgrades in place, Hermes and
+/// all): a computer an older image ran (`FRAGMENT_DOCKER_OLD_HERMES_TAG`:
+/// production's, its Hermes older; skipped without it) wakes on this image
+/// from a save taken under a deploy, one of juniper's commands still
+/// running, and goes on. Its `/data` checks; every session and message is
+/// kept (Hermes migrates its `state.db` forward, and an older Hermes may
+/// refuse it after: no rollback, docs/technical-debt-ledger.md); its
+/// agents' work is kept; the cut turn ends lost once, is closed before the
+/// next message (an older Hermes had no admissions: its open tail is
+/// closed all the same) and never runs again; and each agent answers on in
+/// its chat with its history, with no pause notice. Method: juniper runs a
+/// command that writes into her work and maple answers, on the older image;
+/// then juniper's long command runs while the computer is held and saved,
+/// and this image wakes from that save.
+@tag("docker")
+test "a computer upgrades hermes in place" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let .Some(old) = os.env("FRAGMENT_DOCKER_OLD_HERMES_TAG") else {
+            os.warn("skip: no FRAGMENT_DOCKER_OLD_HERMES_TAG (an older image) to upgrade from")
+            return
+        }
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let tag = hermes_tag()
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", tag)
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper", "maple"])
+            let jchat = fake.chat_named("juniper-chat--h6j7", ["juniper"])
+            let mchat = fake.chat_named("maple-chat--z8w6", ["maple"])
+
+            // the older image: a turn of each agent's, juniper's writing into her work
+            let c = Container.run(old, fake.addr.port(), model.addr.port(), [])
+            fake.until(180_000, "the older image's bridge to follow", { w => w.followed_either() >= 4 })
+            let wrote = say(fake, jchat, "juniper", "run: echo kept-before > /data/work/juniper--k3x9/before.txt && echo wrote-before")
+            within(fake, jchat, c, 180_000, "juniper's turn before", { w => !work_of(w, jchat, "turn.end", wrote).is_empty() })
+            let hello = say(fake, mchat, "maple", "hello maple from before")
+            within(fake, mchat, c, 180_000, "maple's turn before", { w => !work_of(w, mchat, "turn.end", hello).is_empty() })
+            let cut = say(fake, jchat, "juniper", "run: sleep 300 # the upgrade")
+            within(fake, jchat, c, 120_000, "the long command runs", { _ => c.exec(["pgrep", "-f", "^sleep 300$"]) })
+            let (sessions_before, messages_before) = hermes_rows(c)
+            let left_out = holding(c)
+            let dir = fresh_dir("hermes-upgrade")
+            let save = paths.join(dir, "deploy.tar")
+            let _ = save_data(c, left_out, save)
+            let _ = c.sigterm()
+            c.drop()
+            fake.until(30_000, "its sockets closed", { w => w.followed_either() == 0 })
+
+            // this image, from that save
+            let c = Container.run(tag, fake.addr.port(), model.addr.port(), [("RESTORE_PENDING", "1")])
+            c.restore(save)
+            let (code, checked) = c.exec_code(["/usr/local/bin/computer-check"])
+            assert code == 0 // the save checks on this image: {checked}
+            assert c.exec(["touch", "/run/computer/restored"])
+            let calls_before = model.calls().len()
+            let jnext = say(fake, jchat, "juniper", "hello juniper after the upgrade")
+            within(fake, jchat, c, 240_000, "juniper's turn after", { w => !work_of(w, jchat, "turn.end", jnext).is_empty() })
+            let mnext = say(fake, mchat, "maple", "hello maple after the upgrade")
+            within(fake, mchat, c, 240_000, "maple's turn after", { w => !work_of(w, mchat, "turn.end", mnext).is_empty() })
+
+            let logs = c.logs()
+            let settled = seq.last(cut_turns_said(logs)) ?? "no word from the boot's settler"
+            os.warn("upgrade: $settled")
+            assert settled.contains("boot.cut_turns_settled") // the boot settled the cut turns: {settled}
+            let calls = model.calls()[calls_before..].to_vec()
+            let redone = asked_to_run(calls, "sleep 300")
+            assert redone.is_empty() // the cut command is never called again: {redone:?}
+            assert !c.exec(["pgrep", "-f", "^sleep 300$"]) // nor run
+            {
+                let w = fake.seen()
+                assert work_of(w, jchat, "turn.end", cut).len() == 1 // the cut turn ends once
+                assert js.word(work_of(w, jchat, "turn.end", cut)[0], "error") == "lost when the computer restarted"
+                for (chat, turn) in [(jchat.clone(), jnext), (mchat.clone(), mnext)] {
+                    let said = all_said(w, chat, turn)
+                    assert said.contains("after the upgrade") && !said.contains("paused") && !said.contains("/discard") // answered, never paused: {said:?}
+                }
+            }
+            let (asked, (before_role, before)) = base.must(asked_with(calls, "hello juniper after the upgrade"), "juniper's request after")
+            assert before_role == "assistant" // the cut turn is closed before the next message: {before:?}
+            assert !asked.contains("[paul] run: sleep 300 # the upgrade\n") // the cut request is never joined to it: {asked:?}
+            let juniper = turn_call(model, "juniper--k3x9", "hello juniper after the upgrade")
+            assert std.json.encode(js.at(juniper.body, "messages")).contains("wrote-before") // juniper's history kept
+            let maple = turn_call(model, "maple--k3x9", "hello maple after the upgrade")
+            assert std.json.encode(js.at(maple.body, "messages")).contains("hello maple from before") // maple's history kept
+            assert base.trimmed(c.exec_out(["cat", "/data/work/juniper--k3x9/before.txt"])) == "kept-before" // juniper's work kept
+            let (sessions, messages) = hermes_rows(c)
+            assert sessions >= sessions_before && messages > messages_before // every session and message kept: {sessions_before} sessions and {messages_before} messages before, {sessions} and {messages} after
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}

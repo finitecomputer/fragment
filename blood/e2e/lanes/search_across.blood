@@ -1,0 +1,282 @@
+/// Search across fragments (docs/api.md, "Search across fragments"): one
+/// question asked of several fragments' indexes as one, as the signer.
+/// Two fragments written through the upsert API, a third with no index:
+/// the owner's question finds both indexes' sections merged, embedded
+/// once, and says the third has none; a viewer of one finds that one's
+/// alone, the other denied; a member removed finds nothing more; a source
+/// a push deleted never shows; words alone embed nothing; by words, the
+/// fragments' word statistics pool, so a word rare across them all ranks
+/// as one index would rank it, and one fragment's answer is its own; a
+/// question past its limits is refused before anything is embedded; an
+/// agent acting for
+/// someone (`for`) searches as them; and `fragment
+/// search --in` and `fragment mcp`'s `fragment-search` tool ask it as the
+/// signed-in person.
+namespace fragment.e2e.lanes.search_across
+
+priv const MODEL: str = fragment.core.embed.MODEL_DEFAULT
+
+/// How many texts the embeddings model was asked for since `from`.
+priv fn embedded(s: fragment.e2e.Suite, from: u64) -> u64 fails { base.Oops } {
+    let count = 0u64
+    for c in s.ai()?.calls()[from..] {
+        if c.model == MODEL { count += js.items(js.at(c.body, "text")).len() }
+    }
+    count
+}
+
+priv fn upsert(source: str, title: str, text: str) -> std.json.Value {
+    js.obj([
+        ("source", js.of(source)),
+        ("revision", js.text("r1")),
+        ("title", js.of(title)),
+        ("sections", js.list([js.obj([("id", js.text("s0")), ("text", js.of(text))])])),
+    ])
+}
+
+/// One source of several sections, each its text.
+priv fn sections(source: str, texts: [str]) -> std.json.Value {
+    let sections: Vec<std.json.Value> = seq.numbered(texts).map({ pair => let (i, t) = pair; js.obj([("id", js.of("s$i")), ("text", js.of(t))]) })
+    js.obj([
+        ("source", js.of(source)),
+        ("revision", js.text("r1")),
+        ("title", js.text("Log")),
+        ("sections", js.of(sections)),
+    ])
+}
+
+/// Each hit of an answer: its fragment and its section, best first.
+priv fn placed(answer: std.json.Value) -> Vec<(str, str)> {
+    (js.items(js.at(answer, "results")).map({ h => ("${(js.at(h, "fragment").as_str() ?? "")}", "${(js.at(h, "section").as_str() ?? "")}") }))
+}
+
+/// Each fragment's state in an answer, by name.
+priv fn states(answer: std.json.Value) -> Vec<(str, str)> {
+    (js.items(js.at(answer, "fragments")).map({ f => ("${(js.at(f, "name").as_str() ?? "")}", "${(js.at(f, "state").as_str() ?? "")}") }))
+}
+
+/// The fragments the hits of an answer are from, best first.
+priv fn from(answer: std.json.Value) -> Vec<str> {
+    (js.items(js.at(answer, "results")).map({ h => "${(js.at(h, "fragment").as_str() ?? "")}" }))
+}
+
+priv fn search_across_made(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, label: str) -> (std.json.Value, str) needs { e2e.All } fails { base.Oops } {
+    let created = s.create(api, owner, label)?
+    let name = "${(js.at(created, "name").as_str() ?? fail base.oops("its name"))}"
+    (created, name)
+}
+
+priv fn search_across_ask(api: fragment.e2e.api.Api, who: fragment.nip98.Keys, fragments: [str], extra: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let body = js.obj([("q", js.text("harbour lantern launch")), ("in", js.all(fragments))])
+    e2e.extend(mut body, extra, "an object")?
+    api.signed(who, "POST", "/api/search", .Some(body))?
+}
+
+priv fn search_across_sections_of(answer: std.json.Value) -> Vec<str> {
+    (js.items(js.at(answer, "results")).map({ h => "${(js.at(h, "section").as_str() ?? "")}" }))
+}
+
+priv fn search_across_no_scores(answer: std.json.Value) -> bool {
+    answer.get_view("words").is_none() && (js.array(js.at(answer, "results")) is .Some(h) && h.all({ h => h.get_view("words").is_none() }))
+}
+
+pub fn search_across(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("search-across", [fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Fakes]) {
+        return
+    }
+    let wait = os.secs(60)
+    let owner = api.person()?
+    let reader = api.person()?
+    let (research, alpha) = search_across_made(s, api, owner, "research")?
+    let (_, beta) = search_across_made(s, api, owner, "delivery")?
+    let (_, gamma) = search_across_made(s, api, owner, "unindexed")?
+    s.ai()?.clear_script()
+    for (name, body) in [
+        (alpha.clone(), upsert("wiki/launch.md", "Launch", "The harbour lantern launch moves to November, research says")),
+        (beta.clone(), upsert("wiki/launch.md", "Launch", "Delivery plans the harbour lantern launch for the second week of November")),
+    ] {
+        let w = api.signed(owner, "POST", "/api/f/$name/search/upsert", .Some(body.clone()))?
+        if !(w.status == 200) { fail base.oops("$name's write: $w") }
+    }
+    let r = api.share(alpha, api.identity(reader)?, "viewer")?
+    if !(r.status == 200) { fail base.oops("a viewer: $r") }
+
+    // ---- the owner's question: both indexes merged, the question embedded once
+    let calls = s.ai()?.calls().len()
+    let both = search_across_ask(api, owner, [alpha.clone(), beta.clone(), gamma.clone()], js.obj([]))?
+    let asked = embedded(s, calls)?
+    let ranks: Vec<u64> = seq.filter_map(js.items(js.at(both.body, "results")), { h => js.at(h, "rank").as_u64() })
+    let scores: Vec<f64> = seq.filter_map(js.items(js.at(both.body, "results")), { h => js.at(h, "score").as_f64() })
+    s.ok(
+        "a question across fragments finds each index's sections, merged best first and named by their fragment; the question is embedded once for all of them; a fragment with no index says so",
+        both.status == 200 && js.at(both.body, "semantic") == js.text("on") && asked == 1
+            && from(both.body).contains(alpha) && from(both.body).contains(beta)
+            && ranks == seq.range(1, ranks.len() + 1) && seq.windows(scores, 2).all({ w => w[0] >= w[1] })
+            && states(both.body) == [(alpha.clone(), "searched"), (beta.clone(), "searched"), (gamma.clone(), "no_index")],
+        js.obj([("answer", js.of(both.body)), ("embedded", js.of(asked))]),
+    )
+
+    // ---- by meaning alone: cosines compare across fragments, so the merge is by cosine
+    // nearer the second fragment's section than the first's, so an
+    // interleave by rank (cosines that did not compare) puts them wrong
+    let meaning = api.signed(owner, "POST", "/api/search", .Some(js.obj([
+        ("q", js.text("delivery plans the second week")),
+        ("in", js.list([js.of(alpha), js.of(beta)])),
+        ("mode", js.text("semantic")),
+    ])))?
+    let cosines: Vec<f64> = seq.filter_map(js.items(js.at(meaning.body, "results")), { h => js.at(js.at(h, "semantic"), "cosine").as_f64() })
+    s.ok(
+        "by meaning alone, the hits of both fragments merge by their cosines, nearest first: one space, one scheme",
+        meaning.status == 200 && from(meaning.body).contains(alpha) && from(meaning.body).contains(beta)
+            && cosines.len() == from(meaning.body).len() && seq.windows(cosines, 2).all({ w => w[0] >= w[1] }),
+        meaning.body,
+    )
+
+    // ---- a viewer of one: that one's alone, the others denied, a name that is no fragment missing
+    let missing = "nothere--k3x9"
+    let viewer = search_across_ask(api, reader, [alpha.clone(), beta.clone(), missing.clone()], js.obj([]))?
+    s.ok(
+        "a reader of one fragment finds its sections alone: the one they may not read is denied, a name that is no fragment missing, and none of their hits shows",
+        viewer.status == 200 && !from(viewer.body).is_empty() && from(viewer.body).all({ f => f == alpha })
+            && states(viewer.body) == [(alpha.clone(), "searched"), (beta.clone(), "denied"), ("$missing", "missing")],
+        viewer.body,
+    )
+
+    // ---- words alone embed nothing; a question past its limits is refused first
+    let calls = s.ai()?.calls().len()
+    let words = search_across_ask(api, owner, [alpha.clone(), beta.clone()], js.obj([("mode", js.text("lexical"))]))?
+    let many: Vec<str> = seq.range(0, fragment.proto.search.IN_MAX + 1).map({ i => "b$i--k3x9" })
+    let too_many = api.signed(owner, "POST", "/api/search", .Some(js.obj([("q", js.text("launch")), ("in", js.of(many))])))?
+    let bare = api.signed(owner, "POST", "/api/search", .Some(js.obj([("q", js.text("launch")), ("in", js.list([js.text("research")]))])))?
+    let twice = search_across_ask(api, owner, [alpha.clone(), alpha.clone()], js.obj([]))?
+    let unknown = search_across_ask(api, owner, [alpha.clone()], js.obj([("order", js.text("newest"))]))?
+    s.ok(
+        "words alone embed nothing (semantic off); more than 32 fragments, a bare label, a fragment named twice and a field the route does not know are refused (400), nothing embedded",
+        words.status == 200 && js.at(words.body, "semantic") == js.text("off") && from(words.body).len() >= 2
+            && [too_many.clone(), bare.clone(), twice.clone(), unknown.clone()].all({ r => r.status == 400 }) && embedded(s, calls)? == 0,
+        js.obj([
+            ("words", js.of(words.body)),
+            ("refused", js.list([js.of(too_many.status), js.of(bare.status), js.of(twice.status), js.of(unknown.status)])),
+        ]),
+    )
+
+    // ---- by words, statistics pool: "kelp" is rare in the first fragment and
+    // common in the second, small one, but rare across both; "tide" the other way
+    let big: Vec<str> = seq.range(0, 11).map({ i => "Tide table for morning $i" })
+    big.push("Kelp survey for the reef")
+    let small: Vec<str> = ["Tide table for the bay", "Kelp survey for the cove", "Kelp survey for the point"]
+    for (name, body) in [(alpha.clone(), sections("log/big.md", big)), (beta.clone(), sections("log/small.md", small))] {
+        let w = api.signed(owner, "POST", "/api/f/$name/search/upsert", .Some(body.clone()))?
+        if !(w.status == 200) { fail base.oops("$name's log: $w") }
+    }
+    let kelp = js.obj([("q", js.text("kelp tide")), ("mode", js.text("lexical"))])
+    let pooled = search_across_ask(api, owner, [alpha.clone(), beta.clone()], kelp.clone())?
+    let all = placed(pooled.body)
+    let first: Vec<(str, str)> = all[..std.num.min(3u64, all.len())].to_vec()
+    first.sort()
+    let rare: Vec<(str, str)> = [(alpha.clone(), "s11"), (beta.clone(), "s1"), (beta.clone(), "s2")]
+    rare.sort()
+    let one = search_across_ask(api, owner, [beta.clone()], kelp.clone())?
+    let own = api.signed(owner, "POST", "/api/f/$beta/search", .Some(kelp))?
+    s.ok(
+        "by words across fragments, their word statistics pool: the sections holding the word rare across both come first, though the small fragment holds it often; asked of one fragment, its own order; neither answer carries the statistics",
+        pooled.status == 200 && first == rare
+            && one.status == 200 && own.status == 200 && !search_across_sections_of(own.body).is_empty() && search_across_sections_of(one.body) == search_across_sections_of(own.body)
+            && seq.first(search_across_sections_of(own.body)) == .Some("s0")
+            && search_across_no_scores(pooled.body) && search_across_no_scores(one.body) && search_across_no_scores(own.body),
+        js.obj([("pooled", js.of(pooled.body)), ("one", js.of(one.body)), ("own", js.of(own.body))]),
+    )
+
+    // ---- a source a push deleted never shows
+    s.commit(research, [("wiki/old.md", .Some(b"# old"))])?
+    let w = api.signed(owner, "POST", "/api/f/$alpha/search/upsert", .Some(upsert("wiki/old.md", "Old", "The zebra crossing permit")))?
+    let held = api.signed(owner, "POST", "/api/search", .Some(js.obj([("q", js.text("zebra permit")), ("in", js.list([js.of(alpha), js.of(beta)])), ("mode", js.text("lexical"))])))?
+    s.commit(research, [("wiki/old.md", .None)])?
+    let gone = s.eventually(wait, { =>
+        ((try api.signed(owner, "POST", "/api/search", .Some(js.obj([("q", js.text("zebra permit")), ("in", js.list([js.of(alpha), js.of(beta)])), ("mode", js.text("lexical"))])))) is .Ok(r) && r.status == 200 && (js.array(js.at(r.body, "results")) is .Some(h) && h.all({ h => js.at(h, "source") != js.text("wiki/old.md") })))
+    })
+    s.ok(
+        "a source whose file a push deleted is left out of a search across fragments, as out of its own",
+        w.status == 200 && js.at(js.nth(js.at(held.body, "results"), 0), "source") == js.text("wiki/old.md") && gone,
+        held.body,
+    )
+
+    // ---- the CLI, and an MCP client through it, ask it as the signed-in person
+    let home = s.dir("search-across-cli")?
+    s.login(api, home)?
+    let cli = s.cli_keys(home) ?? fail base.oops("the CLI's key")
+    let shared = api.share(beta, api.identity(cli)?, "viewer")?
+    let found = s.cli_json(api, home, ["search", "harbour lantern launch", "--in", "$alpha,$beta", "--json"])?
+    let printed = std.text.from_utf8_lossy(s.cli(api, home, ["search", "harbour lantern launch", "--in", beta.clone(), "--limit", "1"])?.stdout)
+    s.ok(
+        "fragment search --in asks as the signed-in person: a fragment they may read searched, the other denied; printed, a hit a line with its fragment, its snippet under it",
+        shared.status == 200 && from(found).all({ f => f == beta }) && !from(found).is_empty()
+            && states(found) == [(alpha.clone(), "denied"), (beta.clone(), "searched")]
+            && printed.starts_with("1. $beta wiki/launch.md #s0") && printed.contains("November"),
+        js.obj([("json", js.of(found)), ("printed", js.of(printed))]),
+    )
+    let mcp = s.bare_cli().args(["mcp", beta.clone()]).env("HOME", home).env("FRAGMENT_HOST", api.base).stderr(proc.Stdio.Inherit)
+    let asked = ""
+    {
+        let init = js.obj([
+            ("protocolVersion", js.text("2025-06-18")),
+            ("capabilities", js.obj([])),
+            ("clientInfo", js.obj([("name", js.text("e2e")), ("version", js.text("1"))])),
+        ])
+        for line in [
+            js.obj([("jsonrpc", js.text("2.0")), ("id", js.of(0i64)), ("method", js.text("initialize")), ("params", js.of(init))]),
+            js.obj([("jsonrpc", js.text("2.0")), ("method", js.text("notifications/initialized"))]),
+            js.obj([("jsonrpc", js.text("2.0")), ("id", js.of(1i64)), ("method", js.text("tools/list"))]),
+            js.obj([
+                ("jsonrpc", js.text("2.0")),
+                ("id", js.of(2i64)),
+                ("method", js.text("tools/call")),
+                ("params", js.obj([("name", js.text("fragment-search")), ("arguments", js.obj([("q", js.text("second week of November"))]))])),
+            ]),
+        ] {
+            asked.push("${e2e.said(line)}\n")
+        }
+    }
+    let out = (child.output_of(mcp, std.bytes.of_str(asked), clock.NEVER) catch { e => fail base.oops("$e") }) ?? fail base.oops("fragment mcp ends with its input")
+    let answers: Vec<std.json.Value> = (std.text.from_utf8_lossy(out.stdout).lines().map({ l => (js.decode(l) catch { _ => js.obj([("not JSON-RPC", js.of(l))]) }) }))
+    let listed = (answers.get_view(1).and_then({ move a => js.array(js.at(js.at(a, "result"), "tools")) }) ?? std.Default.default())
+    let tool = (answers.get_view(2).map({ move a => js.at(js.at(a, "result"), "structuredContent").clone() }) ?? std.json.Value.Null)
+    s.ok(
+        "fragment mcp serves fragment-search to a reader, asking its own fragment's index unless told others",
+        listed.any({ t => js.at(t, "name") == js.text("fragment-search") }) && from(tool).get_view(0) == .Some(beta) && states(tool) == [(beta.clone(), "searched")],
+        js.obj([("mcp", js.of(answers))]),
+    )
+
+    // ---- an agent names only its own owner in `for` (permit::may_act_for):
+    // naming anyone else is refused before any fragment is asked
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let registered = api.signed(reader, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, reader)))])))?
+    let hand_id = "${(js.at(registered.body, "id").as_str() ?? fail base.oops("the agent's id"))}"
+    let asker = api.person()?
+    let asker_id = api.identity(asker)?
+    let r = api.share(alpha, asker_id, "viewer")?
+    if !(r.status == 200) { fail base.oops("the asker in $alpha: $r") }
+    // a membership of the agent's own where the asker has none (a lever makes it)
+    let own = api.share(beta, hand_id, "viewer")?
+    if !(own.status == 200) { fail base.oops("the agent on its own in $beta: $own") }
+    let body = js.obj([("q", js.text("harbour lantern launch")), ("in", js.list([js.of(alpha), js.of(beta)]))])
+    let for_asker = api.signed(hand, "POST", "/api/search?for=$asker_id", .Some(body.clone()))?
+    let as_itself = api.signed(hand, "POST", "/api/search", .Some(body))?
+    s.ok(
+        "an agent naming someone other than its owner (`for`) searches nothing, 403; as itself, it reads what it reads",
+        for_asker.status == 403 && for_asker.message().contains("its own owner")
+            && as_itself.status == 200 && states(as_itself.body).get_view(1) == .Some((beta.clone(), "searched")) && from(as_itself.body).contains(beta),
+        js.obj([("for", js.of(for_asker.body)), ("itself", js.of(as_itself.body))]),
+    )
+
+    // ---- a member removed finds nothing more
+    let gone = api.signed(owner, "DELETE", "/api/f/$alpha/members/${api.identity(reader)?}", .None)?
+    let after = search_across_ask(api, reader, [alpha.clone()], js.obj([]))?
+    s.ok(
+        "a member removed finds nothing more there: denied, no hits",
+        gone.status == 200 && after.status == 200 && from(after.body).is_empty() && states(after.body) == [(alpha.clone(), "denied")],
+        after.body,
+    )
+
+}

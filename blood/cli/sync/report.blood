@@ -1,0 +1,178 @@
+/// What a pass did: its report, and the exit code that says so.
+namespace fragment.cli.sync.report
+
+@derive(Default)
+pub struct Report {
+    pub pushed: Vec<str>,
+    pub pulled: Vec<str>,
+    pub deleted_remote: Vec<str>,
+    pub deleted_local: Vec<str>,
+    pub withheld_deletions: Vec<str>,
+    pub conflicts: Vec<str>,
+    /// the token only read (a viewer's): nothing was sent
+    pub read_only: bool,
+    /// what a writer's mirror would have sent, kept in the folder unsent
+    /// (a file deleted here is pulled back): its token only read
+    pub unsent: Vec<str>,
+    /// synced paths the scan no longer takes, though something is still
+    /// there (a `.gitignore`d file, what is not a regular file): kept as
+    /// they are, never sent, and the fragment keeps its copy
+    pub outside_sync: Vec<str>,
+    /// paths in the folder or the repo that are not repo paths
+    /// (`valid_repo_path`): never pushed, pulled, or deleted. One in the
+    /// repo was written past the cell (a storage token's commit); its
+    /// absolute or `..` path would have landed outside the folder.
+    pub refused: Vec<str>,
+    pub mass_delete_guard: Option<u64>,
+    pub scan: ScanStats,
+    pub mode: str,
+    /// main's head as the pass left it (its own commit, when one landed);
+    /// not in its JSON
+    pub head: Option<str>,
+    /// a commit of this pass landed (or may have: its answer was lost);
+    /// not in its JSON
+    pub landed: bool,
+}
+
+impl std.Json for Report {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("pushed", x.pushed)
+        o.field("pulled", x.pulled)
+        o.field("deleted_remote", x.deleted_remote)
+        o.field("deleted_local", x.deleted_local)
+        o.field("withheld_deletions", x.withheld_deletions)
+        o.field("conflicts", x.conflicts)
+        o.field("read_only", x.read_only)
+        o.field("unsent", x.unsent)
+        o.field("outside_sync", x.outside_sync)
+        o.field("refused", x.refused)
+        o.field("mass_delete_guard", x.mass_delete_guard)
+        o.field("scan", x.scan)
+        o.field("mode", x.mode)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Report.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        Report {
+            pushed: f.need("pushed")?,
+            pulled: f.need("pulled")?,
+            deleted_remote: f.need("deleted_remote")?,
+            deleted_local: f.need("deleted_local")?,
+            withheld_deletions: f.need("withheld_deletions")?,
+            conflicts: f.need("conflicts")?,
+            read_only: f.need("read_only")?,
+            unsent: f.need("unsent")?,
+            outside_sync: f.need("outside_sync")?,
+            refused: f.need("refused")?,
+            mass_delete_guard: f.need("mass_delete_guard")?,
+            scan: f.need("scan")?,
+            mode: f.need("mode")?,
+            head: .None,
+            landed: false,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a report")
+    }
+}
+
+@derive(Default, std.Json, Copy)
+pub struct ScanStats {
+    pub files: u64,
+    pub hashed: u64,
+}
+
+/// exit code: 0 clean, 3 conflicts present, 4 mass-deletion guard, 5
+/// changes not sent (the fragment only read)
+pub fn Report.exit_code(me: Report) -> i32 {
+    if me.mass_delete_guard.is_some() {
+        4
+    } else if !me.conflicts.is_empty() {
+        3
+    } else if !me.unsent.is_empty() {
+        5
+    } else {
+        0
+    }
+}
+
+priv fn listed(label: str, v: [str]) needs { fcli.All } {
+    if !v.is_empty() {
+        os.line("  $label: ${v.len()}")
+        for f in v {
+            os.line("    $f")
+        }
+    }
+}
+
+pub fn Report.print(me: Report) needs { fcli.All } {
+    listed("pushed", me.pushed)
+    listed("pulled", me.pulled)
+    listed("deleted remotely", me.deleted_remote)
+    listed("deleted locally", me.deleted_local)
+    if !me.withheld_deletions.is_empty() {
+        os.line("  deletions withheld (pull mode; --prune to apply): ${me.withheld_deletions.len()})")
+    }
+    if !me.refused.is_empty() {
+        os.line("  REFUSED (${me.refused.len()}): not repo paths, so nothing was written, pushed, or deleted for them")
+        for f in me.refused {
+            os.line("    $f")
+        }
+    }
+    if !me.conflicts.is_empty() {
+        os.line("  CONFLICTS (${me.conflicts.len()}): local keeps yours; the remote copy is saved beside it (.conflict-…)")
+        for f in me.conflicts {
+            os.line("    $f")
+        }
+    }
+    if !me.unsent.is_empty() {
+        os.line("  NOT SENT (${me.unsent.len()}): you may read this fragment, not change it. Your changes stay here, unsent; a file you deleted was pulled back")
+        for f in me.unsent {
+            os.line("    $f")
+        }
+    }
+    if !me.outside_sync.is_empty() {
+        os.line("  NO LONGER SYNCED (${me.outside_sync.len()}): ignored here now, or not a file; kept as they are, and the fragment keeps its copy")
+        for f in me.outside_sync {
+            os.line("    $f")
+        }
+    }
+    if me.mass_delete_guard is .Some(n) {
+        os.line("  REFUSING to propagate $n deletion(s) — folder looks unmounted/reset.")
+        os.line("  re-run with --apply-mass-delete if this is intended")
+    }
+    let clean = me.pushed.is_empty()
+        && me.pulled.is_empty()
+        && me.conflicts.is_empty()
+        && me.deleted_remote.is_empty()
+        && me.deleted_local.is_empty()
+        && me.unsent.is_empty()
+        && me.outside_sync.is_empty()
+    if clean {
+        os.line("all ${me.scan.files} files match the repo")
+    }
+}
+
+/// A one-line reminder after a clean pull-only pass that local edits do
+/// not reach `main` until another `fragment sync` (or `fragment write`).
+/// Omitted on pushes, read-only checkouts, conflicts, or no-op passes.
+pub fn Report.local_copy_note(me: Report, name: str, dir: str) -> Option<str> {
+    if me.exit_code() != 0 || me.read_only || me.pulled.is_empty() || !me.pushed.is_empty() || !me.deleted_remote.is_empty() {
+        return .None
+    }
+    let arg = shell_arg(dir)
+    .Some("note: $dir is a local copy — edits here do not update $name until you run `fragment sync $name --dir $arg` (or `fragment write`).")
+}
+
+priv fn shell_arg(s: str) -> str {
+    if !s.is_empty() && std.bytes.of_str(s).all({ b => std.text.is_ascii_alnum(b) || b == '/' || b == '.' || b == '_' || b == '-' || b == '~' }) {
+        s.clone()
+    } else {
+        "'${s.replace("'", "'\\''")}'"
+    }
+}
+

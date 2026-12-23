@@ -1,0 +1,307 @@
+/// `cargo xtask dev`: the stack under `wrangler dev` or `celld dev`, in the
+/// foreground, until it is stopped. (main.rs's `dev`, its parts here,
+/// dev_services.blood and dev_fleet.blood.)
+namespace fragment.xtask
+
+pub const DEV_PORT: u16 = 8790
+pub const DEV_CODESTORAGE_PORT: u16 = 8792
+pub const DEV_WORKOS_PORT: u16 = 8794
+/// The Workers AI fake behind the model route (`FRAGMENT_AI_URL`): dev
+/// never calls real models.
+pub const DEV_AI_PORT: u16 = 8796
+/// The mail fake (`FRAGMENT_MAIL_URL`): dev never sends real mail, and
+/// prints each message instead.
+pub const DEV_MAIL_PORT: u16 = 8798
+/// The Stripe fake (docs/billing.md): dev never charges a card; its
+/// Checkout is a page with a Pay button.
+pub const DEV_STRIPE_PORT: u16 = 8800
+/// OpenBao, on loopback, where the cell's secrets are (on celld, unless
+/// `FRAGMENT_SECRETS_BACKEND=vars`: `dev_openbao`).
+pub const DEV_OPENBAO_PORT: u16 = 8802
+pub const DEV_STRIPE_KEY: str = "sk_test_fragment_dev"
+pub const DEV_STRIPE_WEBHOOK: str = "whsec_fragment_dev"
+/// Where dev's mail says it comes from.
+pub const DEV_MAIL_FROM: str = "fragment <mail@fragment.localhost>"
+/// The WorkOS fake's environment in dev.
+pub const DEV_WORKOS_CLIENT: str = "client_fragment_dev"
+pub const DEV_WORKOS_KEY: str = "sk_test_fragment_dev"
+/// The identity door (crates/identity-door), dev's sign-in on celld, as a
+/// self-hosted box's (docs/self-host.md, seam 4): its port, the client the
+/// cell is bound as; and the OpenID Connect provider behind it (the fake,
+/// with its one-field form), its port and the door's client there.
+pub const DEV_DOOR_PORT: u16 = 8804
+pub const DEV_DOOR_CLIENT: str = "client_fragment_dev_door"
+pub const DEV_DOOR_KEY: str = "sk_door_fragment_dev"
+pub const DEV_OIDC_PORT: u16 = 8806
+pub const DEV_OIDC_CLIENT: str = "fragment-dev-door"
+pub const DEV_OIDC_SECRET: str = "fragment-dev-door-secret"
+pub const DEV_ORG: str = "fragment-dev"
+/// Dev's one connection: the WorkOS fake's stand-in OAuth provider (the
+/// e2e `connections` lane's `e2e-oauth`), so settings' Connections can be
+/// connected, seen connected and turned off locally. Its consent answers at
+/// once and nothing real is connected; its client secret is the fake's.
+pub const DEV_CONNECTION: str = "sample"
+/// Dev's stand-in operator keys (each its name, list price in micro-dollars
+/// a call, and a made-up key no host takes) and own key, beside
+/// `DEV_CONNECTION`, so settings' Connections shows each kind locally.
+/// Their hosts are `.test` names: a call to one goes nowhere.
+pub const DEV_OPERATOR_KEYS: [(str, i64, str); 2] = [("web-search", 5_000, "dev-web-search-key"), ("page-reader", 10_000, "dev-page-reader-key")]
+pub const DEV_OWN_KEY: str = "mailbox"
+/// Optional file holding a real Firecrawl API key for local dev / `--real-agent`
+/// runs (read from a file, like `FRAGMENT_DEV_MODEL_KEY_FILE`, never a CLI arg).
+pub const DEV_FIRECRAWL_KEY_FILE_ENV: str = "FRAGMENT_DEV_FIRECRAWL_KEY_FILE"
+
+/// What `cargo xtask dev` is asked for: `--clean`, `--real-agent`, and
+/// `--models <config>` with it; `--runtime celld` (docs/self-host.md, seam
+/// 1); `--codestore` (seam 5); `--sharing members`, a private home's
+/// (`FRAGMENT_SHARING`).
+pub struct DevArgs {
+    pub clean: bool,
+    pub real_agent: bool,
+    pub models: Option<str>,
+    pub celld: bool,
+    pub codestore: fragment.devstack.codestore.Kind,
+    pub shareable: fragment.core.permit.Shareable,
+}
+
+pub fn dev_args(args: [str]) -> DevArgs fails { base.Oops } {
+    let out = DevArgs { clean: false, real_agent: false, models: .None, celld: false, codestore: .Fake, shareable: .AsSet }
+    let it = sh.words(args)
+    while it.next() is .Some(a) {
+        match a {
+            "--clean" => out.clean = true,
+            "--real-agent" => out.real_agent = true,
+            "--models" => out.models = .Some(it.next() ?? fail base.oops("--models names a deployment's config")),
+            "--runtime" => {
+                let named = it.next() ?? "nothing"
+                out.celld = match named {
+                    "wrangler" => false,
+                    "celld" => true,
+                    _ => fail base.oops("--runtime is wrangler or celld, not $named"),
+                }
+            }
+            "--codestore" => out.codestore = fragment.devstack.codestore.Kind.parse(it.next() ?? "")?,
+            "--sharing" => {
+                let named = it.next() ?? ""
+                if base.trim(named).is_empty() { fail base.oops("--sharing names how far its fragments are shared: members") }
+                out.shareable = fragment.core.permit.Shareable.parse(.Some(named)) catch { e => fail base.oops("--sharing: $e") }
+            }
+            _ => fail base.oops("dev takes --clean, --real-agent, --models <config>, --runtime <wrangler|celld>, --codestore <fake|macrofiche|external> and --sharing members, not ${base.quoted(a)}"),
+        }
+    }
+    if out.models.is_some() && !out.real_agent {
+        fail base.oops("--models picks --real-agent's models: name --real-agent too")
+    }
+    out
+}
+
+/// What a run has settled before it builds or starts anything.
+struct Dev {
+    args: DevArgs,
+    /// The runtime when it is celld (docs/self-host.md, seam 1).
+    celld: Option<fragment.devstack.celld.CelldTools>,
+    /// `--real-agent`'s models and key.
+    real: Option<fragment.xtask.dev_agent.RealAgent>,
+    /// A self-hosted stack's own models (FRAGMENT_MODELS_FILE;
+    /// docs/self-host.md, seam 3).
+    file: Option<fragment.xtask.dev_agent.ModelsFile>,
+    tools: fragment.devstack.Tools,
+}
+
+pub fn dev(args: [str]) needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let args = dev_args(args)?
+    // the runtime: wrangler's local workerd, or celld (docs/self-host.md,
+    // seam 1), located first: a missing CELLD_BIN stops the run at once
+    let celld: Option<fragment.devstack.celld.CelldTools> = if args.celld { .Some(fragment.devstack.celld.CelldTools.locate()?) } else { .None }
+    if args.real_agent && (celld is .Some(c) && !c.engine.computers()) {
+        fail base.oops("--real-agent runs computers on our Hermes image, and this celld node runs none: set CELLD_CONTAINER_ENGINE=krun:<the engine's socket> (docs/self-host.md, seam 2)")
+    }
+    // its models and key are read before anything builds
+    let real: Option<fragment.xtask.dev_agent.RealAgent> = if args.real_agent { .Some(fragment.xtask.dev_agent.RealAgent.read(args.models)?) } else { .None }
+    // a self-hosted stack's own models (FRAGMENT_MODELS_FILE; docs/self-host.md, seam 3)
+    let file = fragment.xtask.dev_agent.ModelsFile.read()?
+    if real.is_some() && file.is_some() {
+        let var = fragment.xtask.dev_agent.MODELS_FILE_ENV
+        fail base.oops("--real-agent's models and $var's are one or the other: unset $var or drop --real-agent")
+    }
+    // the pinned Node and node_modules first: one that cannot be had stops
+    // the run before a build
+    let tools = fragment.devstack.Tools.locate()?
+    // dev's build, as wrangler's rebuild makes it (cell/wrangler.jsonc)
+    fragment.xtask.build.cell_as(.Dev)?
+    let dev = Dev { args, celld, real, file, tools }
+    if dev.args.clean { dev.cleaned()? }
+    let stack = fragment.devstack.Stack.new()
+    let ended = scope {
+        let work = fork { stack.run() }
+        let ended = try dev.on_stack(stack)
+        stack.close()
+        // the node has stopped: what is left waits on a client that keeps
+        // its connection (a browser's tab), which the Rust's threads did
+        // until the process ended
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move work)
+        ended
+    }
+    stack.free()
+    ended?
+}
+
+/// `--clean`: what a run before kept, gone.
+priv fn Dev.cleaned(me: Dev) needs { task.All } fails { base.Oops } {
+    // the fake's and dev's own macrofiche's repos, never an external
+    // store's, wherever it keeps them
+    if me.args.codestore.cleared_by_clean() {
+        let _ = try sh.remove_file(kept(STORE_STATE))
+        let macrofiche_dir = kept(MACROFICHE_DIR)
+        if files.exists(macrofiche_dir) {
+            sh.remove_dir_all(macrofiche_dir) catch { e => fail base.within(e, "clear $macrofiche_dir") }
+        }
+    }
+    let _ = try sh.remove_file(kept(WORKOS_USERS))
+    // the node's state too, before the fleet seeds its local store again
+    fragment.devstack.clear_state(fragment.devstack.cell_dir())?
+}
+
+/// A path under the checkout's target/devstack.
+fn kept(name: str) -> str needs { os.All } {
+    paths.join(paths.join(fragment.devstack.repo_root(), "target/devstack"), name)
+}
+
+/// What dev starts, the node on it, and all of it stopped.
+priv fn Dev.on_stack(me: Dev, stack: fragment.devstack.Stack) needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let services = Services.new()
+    let beside = Beside.new()
+    let ended: Result<(), base.Oops> = match (try services.start(mut beside, stack, me)) {
+        .Ok(facts) => try me.serving(stack, services, mut beside, facts),
+        .Err(e) => .Err(e.clone()),
+    }
+    beside.free()
+    services.free()
+    ended?
+}
+
+/// The node, while dev's fakes and door answer beside it.
+priv fn Dev.serving(me: Dev, stack: fragment.devstack.Stack, services: Services, mut beside: Beside, facts: Facts) needs { task.All } fails { base.Oops } {
+    let ended = scope {
+        let serving = fork { services.serves() }
+        let ended = try me.configured(stack, mut beside, facts)
+        services.stop()
+        std.tasks.Task.join_ok(move serving)
+        ended
+    }
+    ended?
+}
+
+/// The fleet's settings written, and its node, the cell's token renewed
+/// while it runs (each start renews it too).
+priv fn Dev.configured(me: Dev, stack: fragment.devstack.Stack, mut beside: Beside, facts: Facts) needs { task.All } fails { base.Oops } {
+    let fleet = me.fleet(beside, facts)?
+    fleet.configure(.Some(me.tools.clone()), fragment.devstack.cell_dir())?
+    let renewers = Vec.new_linear<fragment.devstack.openbao.Renewer>()
+    if beside.bao.len() == 1 {
+        renewers.push(fragment.devstack.openbao.Renewer.start(stack, beside.bao[0].target(), fragment.devstack.openbao.RENEW_EVERY))
+    }
+    let ended = try me.node(stack, mut beside, facts)
+    Vec.drain_with(move renewers, { move r => r.free() })
+    ended?
+}
+
+/// The node from its start to its end.
+priv fn Dev.node(me: Dev, stack: fragment.devstack.Stack, mut beside: Beside, facts: Facts) needs { task.All } fails { base.Oops } {
+    let opts = fragment.devstack.NodeOptions {
+        project: fragment.devstack.cell_dir(),
+        listener: fragment.devstack.hold_port(DEV_PORT)?,
+        log_dir: paths.join(fragment.devstack.repo_root(), "target/devstack"),
+        // in the terminal's group: Ctrl-C stops it with xtask
+        own_group: false,
+    }
+    let begun = match me.celld {
+        .None => try fragment.devstack.Node.start(stack, me.tools, opts),
+        .Some(celld) => try fragment.devstack.celld.start(stack, celld, opts),
+    }
+    opts.free()
+    match move begun {
+        .Err(e) => fail e,
+        .Ok((node, took)) => me.started(stack, move node, took, mut beside, facts)?,
+    }
+}
+
+/// The run once its node is ready.
+priv fn Dev.started(me: Dev, stack: fragment.devstack.Stack, move node: fragment.devstack.Node, took: u64, mut beside: Beside, facts: Facts) needs { task.All } fails { base.Oops } {
+    for line in me.banner(beside, facts, node.base, node.log, took) { os.line(line) }
+    // Ctrl-C stops the node, and xtask outlives it to remove the containers
+    // it left (wrangler's teardown removes its computers, not their
+    // sidecars), and notes it: a stop asked for
+    let heard = try fragment.devstack.signals.outlive_interrupt(stack)
+    if heard is .Err(e) {
+        node.free(stack)
+        fail e.clone()
+    }
+    let interrupt = base.sure(move heard, "refused above")
+    // SIGTERM or SIGHUP to xtask alone, which the node never hears: it would
+    // run on, orphaned, starting Chromes; so all xtask started dies with it
+    // (`on_termination`; Ctrl-C, outlived here, still reaches the node
+    // itself). A stop asked for, so it exits 0 (devstack's watch.rs)
+    match move (try fragment.devstack.signals.on_termination(stack)) {
+        .Err(e) => {
+            node.free(stack)
+            fail e
+        }
+        .Ok(termination) => {
+            let ended = scope {
+                let hears = fork { termination.run(stack, { signal => me.stopped_by(stack, signal) }) }
+                let ended = try me.until_end(stack, move node, mut beside, mut interrupt)
+                std.tasks.scope_token().cancel()
+                std.tasks.Task.join_ok(move hears)
+                ended
+            }
+            termination.free()
+            ended?
+        }
+    }
+}
+
+/// The containers the node left, removed: how many.
+priv fn Dev.swept(me: Dev, stack: fragment.devstack.Stack) -> u64 needs { task.All } fails { base.Oops } {
+    match me.celld {
+        // celld's VMs on its krun engine (a node that stops reaps its own)
+        .Some(c) => c.engine.remove(fragment.devstack.cell_dir())?.to_u64(),
+        // wrangler's in Docker
+        .None => fragment.devstack.containers.remove(stack, fragment.devstack.cell_dir())?.containers,
+    }
+}
+
+/// What a termination signal does, once what xtask started is killed.
+priv fn Dev.stopped_by(me: Dev, stack: fragment.devstack.Stack, signal: i32) -> Result<(), base.Oops> needs { task.All } {
+    // its terminal may be gone (SIGHUP): a print that fails is no reason
+    // to skip the sweep
+    let _ = try fragment.devstack.signals.print("\nsignal $signal: dev stopped its node and browsers, and removes its containers")
+    let said = match (try me.swept(stack)) {
+        .Ok(n) => "removed $n containers the dev node left",
+        .Err(e) => "could not remove the dev node's containers: $e",
+    }
+    let _ = try fragment.devstack.signals.print(said)
+    os.exit<()>(0)
+    .Ok(())
+}
+
+/// Until a stop is asked for, or the node or OpenBao ends by itself, which
+/// fails the run, so a supervisor starts it again (watch.rs); then what the
+/// run leaves behind, cleared.
+priv fn Dev.until_end(me: Dev, stack: fragment.devstack.Stack, move node: fragment.devstack.Node, mut beside: Beside, mut interrupt: fragment.devstack.signals.Interrupt) needs { task.All } fails { base.Oops } {
+    let end = fragment.devstack.watch.until_end(stack, move node, beside.bao[..], mut interrupt)?
+    os.line(end.line())
+    // dev's own macrofiche, stopped with the stack (a box's own store,
+    // `external`, is its own service)
+    if beside.macrofiche.len() == 1 {
+        match (try beside.macrofiche[0].stop()) {
+            .Ok(_) => os.line("stopped macrofiche"),
+            .Err(e) => os.line("macrofiche: $e"),
+        }
+    }
+    // the runtime's own containers
+    let removed = me.swept(stack)?
+    os.line("removed $removed containers the dev node left")
+    end.result()?
+}

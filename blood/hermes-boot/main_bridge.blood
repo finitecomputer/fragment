@@ -1,0 +1,222 @@
+namespace fragment.hermes_boot
+
+/// The bridge, which runs the agents the ready file names (its `ready.rs`)
+/// and shows the screen's socket, whichever agents come and go: nothing
+/// it is started with changes with them.
+pub fn spawn_bridge(card_timeout_s: u64) -> Option<proc.Child> needs { bridge.All } {
+    let c = proc.Command.new("$OPT/bin/fragment-bridge")
+    c = c.arg("run")
+        .env("BRIDGE_RUNTIME", "relay")
+        .env("BRIDGE_RELAY_LISTEN", RELAY_LISTEN)
+        .env("BRIDGE_RELAY_SECRET_FILE", "$RUN/relay.secret")
+        .env("GATEWAY_RELAY_ID", GATEWAY_ID)
+        .env("BRIDGE_STATE_DIR", "/data/bridge")
+        // each agent's profile is its memory of its chats, where the bridge
+        // keeps what it last handed it in each (the bridge's seen.rs)
+        .env("BRIDGE_RELAY_HOME", home())
+        // its answer to a hold is this image's to wait for: the platform's
+        // `held` comes once Hermes' databases are copied too (held.rs)
+        .env("BRIDGE_HELD", fragment.hermes_boot.held.BRIDGE_HELD)
+        // a card lives as long as Hermes waits on it
+        .env("BRIDGE_PROMPT_TTL_MS", "${(card_timeout_s * 1000)}")
+        .env("BRIDGE_AGENTS_FILE", "$RUN/$READY_FILE")
+        .env("BRIDGE_SCREEN_LISTEN", "0.0.0.0:6080")
+        .env("BRIDGE_SCREEN_DIR", "$OPT/screen")
+        // Each agent's screen is its own desktop (the screens file), started
+        // for its first viewer (the agent's fragment is the start's last word).
+        .env("BRIDGE_SCREENS_FILE", "$RUN/$SCREENS_FILE")
+        .env("BRIDGE_SCREEN_START", "$OPT/bin/hermes-boot screen-start")
+        // SimpleX, for the agents their owners link (the bridge's
+        // simplex/run.rs): the core the image carries. It runs only while
+        // the computer is always on, and only for a linked agent.
+        .env("BRIDGE_SIMPLEX_BIN", SIMPLEX_CHAT)
+        // The restore already happened: the bridge reads /data at once.
+        .env_remove("RESTORE_PENDING")
+    // Each coding agent's CLI (Claude Code, Codex, Antigravity), for the
+    // agents that name it, is the person's own (docs/computers.md, "Claude
+    // Code"): installed from its agent's chat, or in a terminal of an agent's
+    // desktop, whose home is Hermes' (its gateway's), so it lands in /data,
+    // on the image's PATH; run as Hermes' user, signed in with the person's
+    // own plan there. Until they install it, a turn offers to.
+    let ids = hermes_ids()
+    for (cli, _) in fragment.hermes_boot.agents.CLIS {
+        let var = std.text.upper(cli)
+        c = c.env("BRIDGE_${var}_BIN", cli_bin(cli)).env("BRIDGE_${var}_HOME", home())
+        if ids is .Some((uid, gid)) {
+            c = c.env("BRIDGE_${var}_USER", "$uid:$gid")
+        }
+    }
+    match (try c.spawn()) {
+        .Ok(child) => .Some(child),
+        .Err(e) => {
+            fragment.bridge.log.event("boot.bridge_failed", js.obj([("error", js.text("$e"))]))
+            .None
+        }
+    }
+}
+
+/// The ready file's contents, excluding any Hermes agent whose credentials or
+/// connections catalog failed to refresh so the bridge holds new turns and
+/// existing shells (`FRAGMENT_READY_FILE`) refuse explicit selection until a
+/// retry succeeds.
+pub fn ready_file_for(agents: [fragment.bridge.runtime.Agent], restored: sorted.Set<(str, str)>, failed_connections: sorted.Set<str>) -> str {
+    let effective = restored.clone()
+    for agent in failed_connections.list() {
+        let _ = effective.remove((agent.clone(), fragment.bridge.runtime.DEFAULT))
+    }
+    fragment.hermes_boot.agents.ready_file(agents, effective)
+}
+
+pub fn ready_needs_publish(agents: [fragment.bridge.runtime.Agent], restored: sorted.Set<(str, str)>, failed_connections: sorted.Set<str>, published_ready: Option<str>) -> bool {
+    published_ready != .Some(ready_file_for(agents, restored, failed_connections))
+}
+
+/// The bridge's screens file (each of Hermes' agents' own desktop), then its
+/// ready file (every agent it may run: agents.rs, `ready_file`): a screen is
+/// named before its agent runs, and goes with it. Returns `Some(ready)` only
+/// when the ready file was actually written to disk, so a failed publish is
+/// retried on the next poll even when nothing else changed.
+pub fn write_ready_in(run_dir: str, agents: [fragment.bridge.runtime.Agent], restored: sorted.Set<(str, str)>, failed_connections: sorted.Set<str>, home: str) -> Option<str> needs { bridge.All } {
+    write_whole(paths.join(run_dir, SCREENS_FILE), fragment.hermes_boot.desktop.screens_file(fragment.hermes_boot.agents.hermes(agents), home), .None)
+    publish_ready(run_dir, agents, restored, failed_connections)
+}
+
+/// The bridge's ready file alone, written whole: its text when it was.
+pub fn publish_ready(run_dir: str, agents: [fragment.bridge.runtime.Agent], restored: sorted.Set<(str, str)>, failed_connections: sorted.Set<str>) -> Option<str> needs { bridge.All } {
+    let ready = ready_file_for(agents, restored, failed_connections)
+    match (try write_whole_checked(ready_path_in(run_dir), ready, .None)) {
+        .Ok(_) => .Some(ready),
+        .Err(e) => {
+            fragment.bridge.log.event("agents.ready_failed", js.obj([("error", js.text("$e"))]))
+            .None
+        }
+    }
+}
+
+pub fn write_ready(agents: [fragment.bridge.runtime.Agent], restored: sorted.Set<(str, str)>, failed_connections: sorted.Set<str>, home: str) -> Option<str> needs { bridge.All } {
+    write_ready_in(RUN, agents, restored, failed_connections, home)
+}
+
+/// The chat each agent's route names (bots.rs, `profile_routes`): a chat
+/// it is in (`route_chat`, from its own list, as the bridge lists what it
+/// follows). Bounded: one list an agent, at most `AGENTS_MAX` of them,
+/// asked all at once.
+pub fn route_chats(api: fragment.bridge.api.Api, agents: [fragment.bridge.runtime.Agent]) -> sorted.Map<str, str> needs { bridge.All } {
+    let heard: Vec<(str, Result<Vec<fragment.bridge.api.FragmentEntry>, fragment.bridge.api.ApiError>)> = []
+    scope {
+        let lists = Vec.new_linear<std.tasks.Task<(str, Result<Vec<fragment.bridge.api.FragmentEntry>, fragment.bridge.api.ApiError>), std.tasks.NoError>>()
+        for i in seq.range(0, agents.len()) {
+            lists.push_linear(fork { (agents[i].fragment.clone(), try api.fragments(agents[i].fragment)) })
+        }
+        Vec.drain_with(move lists, { move t => heard.push(std.tasks.Task.join_ok(move t)) })
+    }
+    let routed: sorted.Map<str, str> = sorted.Map.new()
+    for (agent, list) in heard {
+        match list {
+            .Ok(list) => if fragment.hermes_boot.bots.route_chat(agent, list) is .Some(chat) {
+                routed.insert(agent.clone(), chat)
+            },
+            .Err(e) => fragment.bridge.log.event("boot.route_unread", js.obj([("agent", js.of(agent)), ("error", js.text("$e"))])),
+        }
+    }
+    routed
+}
+
+/// Hermes' own stop of `agent`'s desktop, which refuses while a person
+/// holds its lease, as the hermes user: its exit code and what it said.
+pub fn stop_desktop(agent: str, home: str) -> (i32, str) needs { bridge.All } fails { base.Oops } {
+    let profile = fragment.bridge.runtime.relay.wire.profile(agent)
+    let run = proc.Command.new("/command/s6-setuidgid")
+        .args(["hermes", "/opt/hermes/.venv/bin/hermes", "-p", profile, "computer-use", "screen", "stop"])
+        .env("HOME", home)
+        .env("HERMES_HOME", home)
+        .current_dir("/")
+    let out = (run.output_within(os.ms(fragment.hermes_boot.desktop.STOP_MS_MAX)) catch { e => fail base.oops("$e") }) ?? fail base.oops("no stop within ${fragment.hermes_boot.desktop.STOP_MS_MAX} ms")
+    (out.status.code() ?? -1, said_in(out.stdout, 300))
+}
+
+/// Each running agent's desktop up and unused for `idle_ms` (desktop.rs)
+/// stopped, one stop at a time per agent (`stopping`), off the boot's path.
+pub fn stop_idle_desktops(app: App, agents: [fragment.bridge.runtime.Agent], idle_ms: u64) needs { bridge.All } {
+    let now = os.now_ns()
+    for a in agents {
+        let profile = fragment.bridge.runtime.relay.wire.profile_dir(app.home, a.fragment)
+        let published = fragment.hermes_boot.desktop.mtime(profile, fragment.hermes_boot.desktop.PUBLISHED)
+        let activity = fragment.hermes_boot.desktop.mtime(profile, fragment.hermes_boot.desktop.ACTIVITY)
+        if !fragment.hermes_boot.desktop.due(published, activity, now, idle_ms) || !app.stopping.with({ mut s => s.insert(a.fragment.clone()) }) {
+            continue
+        }
+        let idle = match base.either(activity, published) {
+            .Some(t) => if now >= t { ((now - t) / 1_000_000).to_u64() } else { 0 },
+            .None => 0,
+        }
+        app.jobs.go(.StopIdle { agent: a.fragment.clone(), profile, idle })
+    }
+}
+
+/// One such stop.
+pub fn stop_idle(app: App, agent: str, profile: str, idle: u64) needs { bridge.All } {
+    let t = os.Instant.now()
+    // Its browser closes first, as a person closes it (its cookies
+    // written), unless a person holds the desktop: Hermes' stop then
+    // refuses, and the browser is theirs.
+    if !fragment.hermes_boot.desktop.held_by_a_person(profile) {
+        if fragment.hermes_boot.desktop.close_browser(profile, fragment.hermes_boot.hermes.browser_dir(agent), "/proc") is .Some(closed) {
+            fragment.bridge.log.event("screen.browser_closed", js.obj([("agent", js.of(agent)), ("closed", js.of(closed)), ("ms", js.of(t.elapsed_ms()))]))
+        }
+    }
+    match (try stop_desktop(agent, app.home)) {
+        .Ok((code, said)) => fragment.bridge.log.event("screen.idle_stopped", js.obj([("agent", js.of(agent)), ("idleMs", js.of(idle)), ("code", js.of(code)), ("said", js.of(said)), ("ms", js.of(t.elapsed_ms()))])),
+        .Err(e) => fragment.bridge.log.event("screen.idle_stop_failed", js.obj([("agent", js.of(agent)), ("idleMs", js.of(idle)), ("error", js.of(e.says))])),
+    }
+    let _ = app.stopping.with({ mut s => s.remove(agent) })
+}
+
+/// The control socket of the gateway serving `home`, if it has one.
+pub fn control_socket(home: str) -> Option<str> needs { bridge.All } {
+    let direct = paths.join(home, fragment.hermes_boot.hermes.CONTROL_SOCKET)
+    if files.exists(direct) {
+        return .Some(direct)
+    }
+    let pointed = files.read_to_string(paths.join(home, fragment.hermes_boot.hermes.CONTROL_POINTER)) ?? { return .None }
+    let pointed = base.trimmed(pointed)
+    if files.exists(pointed) { .Some(pointed) } else { .None }
+}
+
+/// Asks the gateway one control verb (Hermes' `gateway/control_socket.py`):
+/// its result, within `CONTROL_WAIT_MS`.
+pub fn ask_gateway(home: str, verb: str) -> std.json.Value needs { bridge.All } fails { base.Oops } {
+    let path = control_socket(home) ?? fail base.oops("the gateway has no control socket yet")
+    let late = "no answer to $verb within $CONTROL_WAIT_MS ms"
+    let until = clock.after(os.ms(CONTROL_WAIT_MS))
+    let s = net.connect_unix(path) catch { e => fail base.oops("${path}: $e") }
+    let answer = try asked(mut s, verb, until)
+    let over = clock.now() >= until
+    s.close()
+    let answer = match answer {
+        .Ok(a) => a,
+        .Err(e) => fail base.oops(if over { late } else { "$e" }),
+    }
+    let line = match seq.numbered(answer).find({ n => n.1 == 0x0a }) {
+        .Some((at, _)) => answer[0..at].to_vec(),
+        .None => answer.clone(),
+    }
+    fragment.hermes_boot.hermes.control_answer(line)?
+}
+
+/// The verb sent, and what came back, to its first line's end.
+priv fn asked(mut s: net.Stream, verb: str, until: u64) -> Vec<u8> needs { bridge.All } fails { os.Error } {
+    s.deadline(until)
+    s.write_all(std.bytes.of_str(fragment.hermes_boot.hermes.control_request(verb)))?
+    let answer: Vec<u8> = []
+    let chunk: Vec<u8> = seq.repeat(0u8, 8192)
+    // bounded by CONTROL_ANSWER_MAX_BYTES (and the deadline)
+    while !answer.contains(0x0a) && answer.len() <= fragment.hermes_boot.hermes.CONTROL_ANSWER_MAX_BYTES {
+        let n = s.read(mut chunk)?
+        if n == 0 {
+            break
+        }
+        answer.push_bytes(chunk[0..n])
+    }
+    answer
+}

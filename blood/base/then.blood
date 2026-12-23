@@ -1,0 +1,8 @@
+/// Rust's `c.then(|| x)`: a `?` in the closure leaves the function that
+/// wrote it, as one written in an `if` would.
+namespace base
+
+@inline
+pub fn then<T>(c: bool, f: || -> T) -> Option<T> {
+    if c { .Some(f()) } else { .None }
+}

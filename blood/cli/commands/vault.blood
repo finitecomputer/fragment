@@ -1,0 +1,72 @@
+/// The Vault. Each command's flags and its help, which `clap` prints
+/// (`commands/all.blood` has the list), and what the CLI reads of them.
+namespace commands
+
+pub enum VaultCmd {
+    Set { name: str, agents: Vec<str>, apps: Vec<fragment.proto.vault.AppUse>, connection: Option<str>, account: Option<str>, hosts: Vec<str>, header: Option<str>, format: Option<str>, query: Option<str>, basic: Option<str>, sign: Option<str>, keep_value: bool },
+    List,
+    Rm { name: str },
+    Ask { name: str, why: str, hosts: Vec<str>, no_wait: bool, replace: bool },
+    Wait { id: str },
+}
+
+/// The command named, with what it was given.
+pub fn VaultCmd.read(of: (str, clap.Matches)) -> VaultCmd {
+    let (name, m) = of
+    match name {
+        "set" => .Set { name: m.text("name"), agents: m.all("agents"), apps: app_uses(m.all("apps")), connection: m.maybe("connection"), account: m.maybe("account"), hosts: m.all("hosts"), header: m.maybe("header"), format: m.maybe("format"), query: m.maybe("query"), basic: m.maybe("basic"), sign: m.maybe("sign"), keep_value: m.flag("keep_value") },
+        "list" => .List,
+        "rm" => .Rm { name: m.text("name") },
+        "ask" => .Ask { name: m.text("name"), why: m.text("why"), hosts: m.all("hosts"), no_wait: m.flag("no_wait"), replace: m.flag("replace") },
+        "wait" => .Wait { id: m.text("id") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+fn vault() -> clap.Command {
+    clap.command("vault", "Your Vault: secrets your agents use without holding them (a token, a bot's, a Nostr key). A value is read from a hidden prompt or stdin, never the command line, and never shown again")
+        .sub(vault_set())
+        .sub(vault_list())
+        .sub(vault_rm())
+        .sub(vault_ask())
+        .sub(vault_wait())
+}
+
+fn vault_set() -> clap.Command {
+    clap.command("set", "Set a secret, whole: its value (from a hidden prompt, or stdin), the agents and apps that may use it, the hosts it may go to, and where it goes on an agent's request (`Authorization: Bearer` unless named; an app's code places it itself). With `--keep-value`, all but its value: one already in your Vault goes where this says, its value kept")
+        .arg(clap.word("name", "").read_as(.Own("vault_name")))
+        .arg(clap.value("agent", "AGENT", "An agent that may use it, by its fragment's name (repeat for more)").fills("agents").repeats().not_with(["connection"]).needed_without(["apps", "connection"]))
+        .arg(clap.value("app", "APP=KEY", "An app of yours that may use it, as `<fragment>=<KEY>`: its code fills it as `{{KEY}}` where it holds no secret of its own by that name (repeat for more)").fills("apps").repeats().read_as(.Own("app_use")))
+        .arg(clap.value("connection", "PROVIDER", "Lend one of your connected accounts (e.g. `google`, `linear`) to `--app` instead of saving a pasted secret value; its provider's catalog row sets the allowed hosts and placements").not_with(["agents", "hosts", "header", "format", "query", "basic", "sign", "keep_value"]).with(["apps"]))
+        .arg(clap.value("account", "ACCOUNT_ID", "Connected account id for a multi-account `--connection` provider (its `id` in `GET /api/connections`)").with(["connection"]))
+        .arg(clap.value("to", "HOST", "A host it may be sent to (repeat for more): `api.example.com`, no scheme, port, or path. None: kept, and sent nowhere").fills("hosts").repeats())
+        .arg(clap.value("header", "HEADER", "In this header, as `--format` says (`{}` the value)").not_with(["query", "basic", "sign"]))
+        .arg(clap.value("format", "FORMAT", "").with(["header"]))
+        .arg(clap.value("query", "QUERY", "In this query parameter").not_with(["basic", "sign"]))
+        .arg(clap.value("basic", "BASIC", "As basic auth's `user` or `password`").one_of(["user", "password"]).not_with(["sign"]))
+        .arg(clap.value("sign", "SIGN", "A Nostr key (64 hex) that signs each request (`nip98`), never sent").one_of(["nip98"]))
+        .arg(clap.flag("keep-value", "Read no value: keep the one this secret holds, and set only its agents, hosts and place (all of them, as for a new one). A signing key stays one: going between `--sign` and any other place needs a value"))
+}
+
+fn vault_list() -> clap.Command {
+    clap.command("list", "Your secrets, by name: never a value")
+}
+
+fn vault_rm() -> clap.Command {
+    clap.command("rm", "")
+        .arg(clap.word("name", "").read_as(.Own("vault_name")))
+}
+
+fn vault_ask() -> clap.Command {
+    clap.command("ask", "As an agent on a computer: ask your person for a secret. They get a card on their screen (a link only for Telegram, SimpleX) with a masked field for a new secret, or for one they already keep Allow, Replace (a new value) and Decline (ask by its name to add a host); you never see the value. If a provider refused the one they keep, ask again with `--replace` Waits for their answer (at most 10 minutes) unless `--no-wait` is given, then prints the stand-in to send in its place, toward the hosts it works with")
+        .arg(clap.word("name", "").read_as(.Own("vault_name")))
+        .arg(clap.value("why", "WHY", "Why you need it, in one line: the card shows it").needed())
+        .arg(clap.value("to", "HOST", "A host it would go to (repeat per host its API uses): `api.example.com`, no scheme, port, or path. None: kept, and sent nowhere").fills("hosts").repeats())
+        .arg(clap.flag("no-wait", "Return immediately after creating the ask, printing its id and link (for Telegram, SimpleX: never Finite's own chat, which shows the card); wait later with `fragment vault wait <id>`"))
+        .arg(clap.flag("replace", "Ask them to replace the value they keep (its provider refused it, say): the card leads with a field for the new one. For a name they don't keep yet, the same as any ask"))
+}
+
+fn vault_wait() -> clap.Command {
+    clap.command("wait", "As an agent on a computer: wait for a Vault ask you created with `fragment vault ask --no-wait` until your person answers or it expires, then print the stand-in")
+        .arg(clap.word("id", "").read_as(.Own("vault_ask_id")))
+}

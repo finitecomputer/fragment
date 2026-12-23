@@ -1,0 +1,39 @@
+/// The cell's own Worker: its router and queue consumers, and every object
+/// that has no module of its own. Rust's `--features cell`, into cell/build.
+namespace cell_main
+
+/// The Worker: it holds no state of its own.
+@export("cell_worker")
+pub fn cell_worker() needs { worker.Host } {
+    worker.serve((), { _me, move ev => try fragment.cell.on(ev) })
+}
+
+@export("FragmentCell")
+pub fn fragment_cell(ctx: u32, env: u32) needs { worker.Host } {
+    let me = fragment.cell.fragment.FragmentCell.new(worker.State.given(ctx), worker.Env.given(env))
+    worker.serve(me, { me, move ev => try me.on(ev) })
+}
+
+@export("PrincipalCell")
+pub fn principal_cell(ctx: u32, env: u32) needs { worker.Host } {
+    let me = fragment.cell.principal.PrincipalCell.new(worker.State.given(ctx), worker.Env.given(env))
+    worker.serve(me, { me, move ev => try me.on(ev) })
+}
+
+@export("LedgerCell")
+pub fn ledger_cell(ctx: u32, env: u32) needs { worker.Host } {
+    let me = fragment.cell.ledger.LedgerCell.new(worker.State.given(ctx), worker.Env.given(env))
+    worker.serve(me, { me, move ev => try me.on(ev) })
+}
+
+@export("VaultCell")
+pub fn vault_cell(ctx: u32, env: u32) needs { worker.Host } {
+    let me = fragment.cell.vault.VaultCell.new(worker.State.given(ctx), worker.Env.given(env))
+    worker.serve(me, { me, move ev => try me.on(ev) })
+}
+
+@export("MigrationsCell")
+pub fn migrations_cell(ctx: u32, env: u32) needs { worker.Host } {
+    let me = fragment.cell.migrations.MigrationsCell.new(worker.State.given(ctx), worker.Env.given(env))
+    worker.serve(me, { me, move ev => try me.on(ev) })
+}

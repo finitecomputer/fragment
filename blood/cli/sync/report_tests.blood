@@ -1,0 +1,57 @@
+namespace fragment.cli.sync.report
+
+priv fn names(ps: [str]) -> Vec<str> {
+    ps.to_vec()
+}
+
+/// Goal: a pass tells a script what happened by its exit code alone,
+/// as GUIDE.md says, and a tripped guard is the code a script sees even
+/// beside conflicts (it needs someone to look before anything more
+/// moves). Method: a report of each outcome, the codes written out.
+/// The e2e's sync section checks one of them through the process.
+test "a report exits with its outcome" {
+    let busy = Report {
+        pushed: names(["a.md"]),
+        pulled: names(["b.md"]),
+        deleted_remote: names(["c.md"]),
+        deleted_local: names(["d.md"]),
+        withheld_deletions: names(["e.md"]),
+        ..Report.default()
+    }
+    let conflicted = Report { conflicts: names(["f.md (remote copy: f.conflict-1-deadbeef.md)"]), ..Report.default() }
+    let guarded = Report { mass_delete_guard: .Some(15), ..Report.default() }
+    let both = Report { conflicts: names(["f.md"]), mass_delete_guard: .Some(15), ..Report.default() }
+    let unsent = Report { unsent: names(["g.md"]), read_only: true, ..Report.default() }
+    let unsent_and_conflicted = Report { conflicts: names(["f.md"]), ..unsent.clone() }
+    assert Report.default().exit_code() == 0
+    assert busy.exit_code() == 0 // work done, withheld deletions too, is a clean pass
+    assert conflicted.exit_code() == 3
+    assert guarded.exit_code() == 4
+    assert both.exit_code() == 4
+    assert unsent.exit_code() == 5
+    assert unsent_and_conflicted.exit_code() == 3 // a conflict is the code a script sees beside changes unsent
+    let guide = fragment.cli.GUIDE
+    assert guide.contains("**Exit codes**: 0 clean, 1 failure, 3 conflicts, 4 guard tripped, 5 changes not sent (you may only read it).") // GUIDE.md names the codes
+}
+
+test "pull only pass reminds that folder is a local copy" {
+    let dir = "brains/exec-meta-brain"
+    let pulled = Report { pulled: ["executive/wiki/commercial-summary.md"], ..Report.default() }
+    let note = base.must(pulled.local_copy_note("exec-meta-brain", dir), "pull-only pass emits note")
+    assert note.contains("local copy") && note.contains("fragment sync exec-meta-brain --dir brains/exec-meta-brain") && note.contains("fragment write") // {note}
+
+    let spaced = base.must(pulled.local_copy_note("exec-meta-brain", "my brains/exec"), "spaced path quoted")
+    assert spaced.contains("--dir 'my brains/exec'") // {spaced}
+
+    let pushed = Report { pushed: ["a.md"], pulled: ["b.md"], ..Report.default() }
+    assert pushed.local_copy_note("exec-meta-brain", dir).is_none() // no note when pass already pushed
+
+    let ro = Report { read_only: true, pulled: ["a.md"], ..Report.default() }
+    assert ro.local_copy_note("exec-meta-brain", dir).is_none() // no note on read-only checkout
+
+    let clean = Report.default()
+    assert clean.local_copy_note("exec-meta-brain", dir).is_none() // no note on no-op pass
+
+    let conflicted = Report { pulled: ["a.md"], conflicts: ["b.md"], ..Report.default() }
+    assert conflicted.local_copy_note("exec-meta-brain", dir).is_none() // no note on conflicted pass
+}

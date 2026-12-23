@@ -1,0 +1,47 @@
+namespace both
+
+pub fn both<T: shape.Serde>(how: str, bytes: [u8]) -> str {
+    try {
+        let x: T = match how {
+            "s" => shape.decode<T>(std.text.from_utf8_slice(bytes) catch { _ => return "no text" })?,
+            "b" => shape.decode_bytes<T>(bytes)?,
+            _ => {
+                let v = shape.decode_bytes<std.json.Value>(bytes) catch { _ => return "no value" }
+                shape.read<T>(v)?
+            }
+        }
+        "ok ${shape.text(x)}"
+    } catch { e => "no ${js.says(e)}" }
+}
+
+pub fn reads<T: shape.Serde>(how: str, bytes: [u8]) -> str {
+    let all = both<T>(how, bytes)
+    if all.starts_with("ok ") { "ok read" } else { all }
+}
+
+fn one(name: str, how: str, b: [u8]) -> str {
+    match name {
+        "Leaf" => both<Leaf>(how, b), "Tree" => both<Tree>(how, b), "Held" => both<Held>(how, b), "Step" => both<Step>(how, b),
+        "Shut" => both<Shut>(how, b), "Outer" => both<Outer>(how, b), "Loose" => both<Loose>(how, b), "Trigger" => both<Trigger>(how, b),
+        "Many" => both<Many>(how, b), "Value" => both<std.json.Value>(how, b), "Colour" => both<Colour>(how, b),
+        "Paired" => both<Paired>(how, b), "Sort" => both<Sort>(how, b), "Mixed" => both<Mixed>(how, b),
+        _ => wired(name, how, b),
+    }
+}
+
+fn hex(c: u8) -> u8 { if c <= '9' { c - '0' } else { c - 'a' + 10 } }
+
+fn main() needs { std.sys.Stdio } {
+    let r = std.io.StdinLineReader.new(std.io.Options.bounded(1 << 30))
+    let w = std.io.StdoutWriter.new()
+    while true {
+        let next = r.next_line() catch { _ => Option.None<str> }
+        let line = match next { .Some(x) => x, .None => break }
+        let p = line.split(" ")
+        let h = std.bytes.of_str(p[2])
+        let bytes: Vec<u8> = []
+        for i in 0..h.len() / 2 { bytes.push(hex(h[2 * i]) * 16 + hex(h[2 * i + 1])) }
+        base.sure(try w.write_str("${one(p[0], p[1], bytes).replace("\n", "⏎")}\n"), "written")
+    }
+    base.sure(try w.finish(), "written")
+}

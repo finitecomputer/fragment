@@ -1,0 +1,11 @@
+/// What an operator is shown of a computer: pure of the host (the Rust had
+/// no unit test of it).
+namespace fragment.cell.admin
+
+test "slice 4: an operator sees no sizes of a person's files" {
+    let view = js.parse(r#"{"state":"awake","sizes":{"/home":3},"agents":[{"identity":"npub1a","sizes":1}]}"#)?
+    let shown = for_operators(view)
+    // a serde_json Value keeps its keys in order
+    assert shape.text(shown) == r#"{"agents":[{"identity":"npub1a","sizes":1}],"state":"awake"}"#
+    assert shape.text(for_operators(js.parse(r#"{"state":"asleep"}"#)?)) == r#"{"state":"asleep"}"#
+}

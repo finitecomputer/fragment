@@ -1,0 +1,134 @@
+/// The Registry's object (`registry/object.rs`): sign-in email allowlist
+/// enforcement and operator guest management (`cell/src/registry/allowlist.rs`).
+namespace fragment.cell.registry.object.allowlist
+
+@derive(std.Json, shape.Serde)
+priv struct AllowlistRow {
+    priv email: str,
+    priv added_at: i64,
+    priv added_by: str,
+    priv note: Option<str>,
+}
+
+priv fn AllowlistRow.into_proto(move me: AllowlistRow) -> fragment.proto.org.AllowlistEntry {
+    fragment.proto.org.AllowlistEntry { email: me.email, added_at: me.added_at, added_by: me.added_by, note: me.note }
+}
+
+priv fn opt_str(v: Option<str>) -> worker.SqlStorageValue {
+    v.bound()
+}
+
+/// Enforce the deployment's sign-in allowlist (if configured via
+/// `FRAGMENT_ALLOWED_EMAILS`). Unrestricted deployments return `Ok(())`
+/// with no storage reads. Malformed config fails closed.
+pub fn fragment.cell.registry.object.RegistryCell.check_signin_allowed(me: fragment.cell.registry.object.RegistryCell, email: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(configured) = me.cfg.allowed_emails else {
+        return
+    }
+    let configured = match configured {
+        .Ok(list) => list,
+        .Err(why) => fail fragment.cell.error.CellError.host("FRAGMENT_ALLOWED_EMAILS is invalid: $why"),
+    }
+    if configured.any({ allowed => allowed == email }) {
+        return
+    }
+    let guest = me.row<std.json.Value>("SELECT 1 FROM signin_allowlist WHERE email = ?", [email.bound()])?
+    if guest.is_some() {
+        return
+    }
+    fail fragment.cell.error.CellError.new(
+        fragment.proto.ErrorCode.Forbidden,
+        "$email is not on this deployment's sign-in allowlist",
+    )
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.configured_allowlist(me: fragment.cell.registry.object.RegistryCell) -> Option<Vec<str>> fails { fragment.cell.error.CellError } {
+    match me.cfg.allowed_emails {
+        .None => .None,
+        .Some(.Ok(list)) => .Some(list.clone()),
+        .Some(.Err(why)) => fail fragment.cell.error.CellError.host("FRAGMENT_ALLOWED_EMAILS is invalid: $why"),
+    }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.allowlist_list(me: fragment.cell.registry.object.RegistryCell) -> fragment.proto.org.AllowlistView needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let configured_opt = me.configured_allowlist()?
+    let restricted = configured_opt.is_some()
+    let configured = (configured_opt ?? [])
+    let rows = me.rows<AllowlistRow>(
+        "SELECT email, added_at, added_by, note FROM signin_allowlist ORDER BY added_at DESC, email ASC LIMIT ?",
+        [.Integer(fragment.core.registry.allowlist.ALLOWLIST_MAX.to_i64())],
+    )?
+    fragment.proto.org.AllowlistView {
+        restricted,
+        configured,
+        added: rows.map({ x => x.clone().into_proto() }),
+    }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.allowlist_add(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.allowlist.AllowlistAddCall) -> fragment.proto.org.AllowlistEntry needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let email = (fragment.core.registry.allowlist.normalize_email(b.email) ?? fail fragment.cell.error.CellError.invalid("invalid email address ${base.quoted(b.email)}"))
+    let note = fragment.core.registry.allowlist.check_note(b.note) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+    let now = fragment.cell.js.now_ms()
+    let existing = me.row<std.json.Value>("SELECT 1 FROM signin_allowlist WHERE email = ?", [email.bound()])?
+    if existing.is_none() {
+        let count = me.count("SELECT COUNT(*) AS n FROM signin_allowlist", [])?
+        if count >= fragment.core.registry.allowlist.ALLOWLIST_MAX {
+            fail fragment.cell.error.CellError.invalid("at most ${fragment.core.registry.allowlist.ALLOWLIST_MAX} operator-added allowlist emails; remove an older entry first")
+        }
+    }
+    me.exec(
+        "INSERT INTO signin_allowlist (email, added_at, added_by, note) VALUES (?, ?, ?, ?)
+         ON CONFLICT(email) DO UPDATE SET added_at = excluded.added_at, added_by = excluded.added_by, note = excluded.note",
+        [email.bound(), .Integer(now), b.by.bound(), opt_str(note)],
+    )?
+    let detail = (note ?? "guest access")
+    me.log_admin(b.by, "allowlist-add", email, detail)?
+    fragment.proto.org.AllowlistEntry { email, added_at: now, added_by: b.by.clone(), note }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.allowlist_remove(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.allowlist.AllowlistRemoveCall) -> fragment.proto.org.AllowlistRemoved needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let email = (fragment.core.registry.allowlist.normalize_email(b.email) ?? fail fragment.cell.error.CellError.invalid("invalid email address ${base.quoted(b.email)}"))
+    let deleted = me.rows<std.json.Value>(
+        "DELETE FROM signin_allowlist WHERE email = ? RETURNING email",
+        [email.bound()],
+    )?
+    let removed = !deleted.is_empty()
+    let configured = me.configured_allowlist()?
+    let restricted = configured.is_some()
+    let in_configured = (configured is .Some(list) && list.any({ allowed => allowed == email }))
+    let sessions_revoked = if removed && restricted && !in_configured {
+        let now = fragment.cell.js.now_ms()
+        // Exclude key-owned parent sessions (`device_key IS NOT NULL`) so
+        // approved CLI/native device keys keep their separate lifecycle
+        // instead of leaving a revoked parent behind for `key_parent()`.
+        let revoked = me.rows<std.json.Value>(
+            "UPDATE sessions SET revoked_at = ?
+             WHERE revoked_at IS NULL
+               AND device_key IS NULL
+               AND identity IN (SELECT identity FROM subjects WHERE email = ?)
+             RETURNING hash",
+            [.Integer(now), email.bound()],
+        )?
+        revoked.len()
+    } else {
+        0
+    }
+    if removed {
+        let detail = if sessions_revoked > 0 {
+            "revoked $sessions_revoked session(s)"
+        } else {
+            "removed"
+        }
+        me.log_admin(b.by, "allowlist-remove", email, detail)?
+    }
+    fragment.proto.org.AllowlistRemoved { email, removed, sessions_revoked }
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.allowlist_route(me: fragment.cell.registry.object.RegistryCell, path: str, bytes: [u8]) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    .Some(match path {
+        at if at == fragment.cell.registry.allowlist.AllowlistListCall.PATH => fragment.cell.registry.object.reply(me.allowlist_list()?)?,
+        at if at == fragment.cell.registry.allowlist.AllowlistAddCall.PATH => fragment.cell.registry.object.reply(me.allowlist_add(fragment.cell.registry.object.body<fragment.cell.registry.allowlist.AllowlistAddCall>(bytes)?)?)?,
+        at if at == fragment.cell.registry.allowlist.AllowlistRemoveCall.PATH => fragment.cell.registry.object.reply(me.allowlist_remove(fragment.cell.registry.object.body<fragment.cell.registry.allowlist.AllowlistRemoveCall>(bytes)?)?)?,
+        _ => return .None,
+    })
+}

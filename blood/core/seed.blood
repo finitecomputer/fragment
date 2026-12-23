@@ -1,0 +1,493 @@
+/// A fragment's making, as one machine (FIN-395): from a create's claim
+/// on its name to its template landed, installed from its own live commit
+/// (cell fragment.rs `create`, publish.rs `seed`).
+///
+/// Its stage is read from the rows its making writes, and from nothing
+/// else (`stage`): `claimed_at`, `created_at`, `template_pending`, `repo`,
+/// the template's commit (`file_commits`, keyed by its life) and `blessed`.
+/// Nothing of it lives in memory, so a restart or an eviction finds it
+/// where its last step left it, and an older release reading the same rows
+/// (a rollback) agrees: a stage stored of its own would be a second truth.
+///
+/// The rows prove a step only when they are this life's own. Its template's
+/// commit is (its key names the life); live's pin and what was installed
+/// from it are not: a life made before each life had a repo of its own
+/// (`codestorage::repo_name`) may have found a deleted life's, with its
+/// `live`, and a refresh or a poll could pin and install that (#1072).
+/// So deployed and installed are a seed's own, in flight, known only from
+/// its own deploy's answer; read from rows, a template committed is at
+/// most `Committed`, and its next seed deploys again (live already at
+/// main's tip, that moves nothing) and lands it only once its own deploy
+/// is installed.
+///
+/// The stages, in order:
+///
+/// - **Free**: no life, and no create holds its name.
+/// - **Claimed**: a create holds its name while its making awaits (its
+///   maker's agent, its repo, its key, its template's manifest), until the
+///   claim lapses (`CLAIM_TTL_MS`: a create that crashed mid-flight).
+/// - **Pending**: made (its owner and its agent members, its facts), its
+///   template still to land, at one of its seed's steps (`Step`): made, its
+///   repo made, its template committed; and, within a seed, deployed and
+///   installed from live.
+///   Meanwhile a blessed template runs from the release
+///   (`release_installed`), whose code it is: its repo is made at its first
+///   file (`Event::Write`), and a fragment that never has one (a chat) never
+///   asks code.storage for anything.
+/// - **Landed**: its template is in, or it had none.
+/// - **Ended**: the life a step began in is over (deleted, and maybe made
+///   again): what that step does next is nothing.
+///
+/// `step` takes a stage and what happened (`Event`) to the next stage and
+/// what to do (`Effect`). The cell carries the effects out, then reads the
+/// rows again, which must say the stage `step` said, as far as rows can
+/// (`Stage::durable`). A template the release does not run (a copied one,
+/// or a blessed one whose release install failed) keeps the fragment busy,
+/// so its alarm is due within the poll interval (plane.rs `busy`), and each
+/// pass steps it on from the stage the rows say: what a restart cut short,
+/// the next pass does. One the release runs is stepped on by its writers
+/// alone, each from where the rows say, so it costs no alarm.
+namespace fragment.core.seed
+
+/// How long a create in progress holds its name: past it, a claim whose
+/// create crashed mid-flight lapses, and the name is free again.
+pub const CLAIM_TTL_MS: i64 = 120_000
+
+/// The most steps one seed takes (publish.rs `seed`): its repo, its
+/// commit, its deploy (its install with it), and its landing.
+pub const SEED_STEPS_MAX: u32 = 4
+
+/// The rows a fragment's stage is read from (cell publish.rs
+/// `seed_rows`): not live's pin, nor what was installed from it, which may
+/// be a deleted life's (the module's doc).
+@derive(Default, Eq)
+pub struct Rows {
+    pub now_ms: i64,
+    /// When a create claimed its name (`claimed_at`).
+    pub claimed_at: Option<i64>,
+    /// Its life (`created_at`): a fragment exists once it has one.
+    pub created_at: Option<i64>,
+    /// Its template is still to land (`template_pending`).
+    pub template_pending: bool,
+    /// Its repo is made (`repo`).
+    pub repo: bool,
+    /// This life's template is main's commit (`file_commits`,
+    /// `template:<life>`).
+    pub committed: bool,
+    /// A blessed template's install stands (`blessed`): the release's
+    /// manifest and code run it.
+    pub blessed: bool,
+}
+
+/// How far a fragment's making has got (the module's doc).
+@derive(Eq)
+pub enum Stage {
+    Free,
+    Claimed { at: i64 },
+    Pending { step: Step, release_installed: bool },
+    Landed,
+    Ended,
+}
+
+/// A pending template's seed, by the last step it took.
+@derive(Eq)
+pub enum Step {
+    /// Its facts are written; its repo is not made yet (a blessed
+    /// template's, made at its first file: `Making::SeedsLater`).
+    Made,
+    /// Its repo is made, its template not committed yet.
+    RepoMade,
+    /// Its template is main's commit, not deployed yet: the most rows say.
+    Committed,
+    /// This seed's deploy put live at `live`, and what follows it is not
+    /// installed from it yet: deployed is not installed. A seed's own.
+    Deployed { live: str },
+    /// Installed from this seed's deploy, `live`: all that is left is to
+    /// say it landed. A seed's own.
+    Installed { live: str },
+}
+
+/// Its place in the order the seed takes the steps.
+priv fn Step.rank(me: Step) -> u8 {
+    match me {
+        .Made => 0,
+        .RepoMade => 1,
+        .Committed => 2,
+        .Deployed { .. } => 3,
+        .Installed { .. } => 4,
+    }
+}
+
+/// How a create makes its fragment, by its template.
+@derive(Copy, Eq)
+pub enum Making {
+    /// No template: its repo is made before its facts are written, and
+    /// nothing is to land.
+    Plain,
+    /// A template that lands before its create answers: its repo made
+    /// before its facts, its seed in its create.
+    SeedsNow,
+    /// A blessed template, whose code is the release's: its create makes
+    /// no repo, it runs from the release, and its seed is its first
+    /// writer's (`Event::Write`): its repo is made at its first file. Its
+    /// alarm, due at once, seeds it only if the release did not install.
+    SeedsLater,
+}
+
+/// Whether its repo is made before its facts are written (a create
+/// that fails to make it makes nothing).
+pub fn Making.repo_first(move me: Making) -> bool {
+    match me {
+        .Plain | .SeedsNow => true,
+        .SeedsLater => false,
+    }
+}
+
+/// What happened to a fragment's making.
+@derive(Eq)
+pub enum Event {
+    /// A create asks for its name, at `at`.
+    Claim { at: i64 },
+    /// Its making is written, in one turn: its owner a member, its agent
+    /// (`agent`: one is named) an editor, its facts, its pending template.
+    Made { making: Making, agent: bool },
+    /// The release's install of its template (`InstallFromRelease`) stands.
+    ReleaseInstalled,
+    /// The release's install failed: it waits for its seed's.
+    ReleaseFailed,
+    RepoMade,
+    Committed,
+    Deployed { live: str },
+    /// What follows live is installed from `live`.
+    Installed { live: str },
+    /// Its pending template is cleared (`Land`).
+    Landed,
+    /// Its life ended.
+    Delete,
+    /// Its alarm's pass: the next step of a template the release does not
+    /// run (`Stage::alarm_seeds`).
+    Alarm,
+    /// A writer of its repo (a file, a storage token, a deploy, a
+    /// refresh: plane.rs `repo_ready`) needs its template in first: the
+    /// next step, whatever runs it.
+    Write,
+    /// A new activation of its object: whatever the last one held in memory
+    /// is gone.
+    Activation,
+}
+
+/// What the cell does next.
+@derive(Copy, Eq)
+pub enum Effect {
+    /// Installs its template from the release, as its seed will commit it
+    /// (plane.rs `install_pending`), under the plane's lock.
+    InstallFromRelease,
+    /// Makes its repo, or finds the one its owner's name made before.
+    EnsureRepo,
+    /// Commits its template to main, keyed by its life (so once).
+    Commit,
+    /// Moves live to main's tip, and installs from it.
+    Deploy,
+    /// Clears its pending template: it landed.
+    Land,
+    /// Sends its members' lists their rows.
+    FlushIndex,
+    /// Tells its agents' computers they joined (runs_on.rs `flush_joined`).
+    TellJoined,
+    /// Arms its alarm: `soon`, at once (its seed after its create's
+    /// answer); else for its earliest due work.
+    Arm { soon: bool },
+}
+
+/// Whether it is one of the seed's steps: taken one at a time, under
+/// its lock (publish.rs `seed`).
+pub fn Effect.is_seed_step(move me: Effect) -> bool {
+    (me is .EnsureRepo | .Commit | .Deploy | .Land)
+}
+
+/// Its name in an error (the cell formats none of these types: their
+/// `Debug` is the tests', and kept out of the Wasm).
+pub fn Effect.name(move me: Effect) -> str {
+    match me {
+        .InstallFromRelease => "install from the release",
+        .EnsureRepo => "repo",
+        .Commit => "commit",
+        .Deploy => "deploy",
+        .Land => "landing",
+        .FlushIndex => "list rows",
+        .TellJoined => "joined notices",
+        .Arm { .. } => "alarm",
+    }
+}
+
+/// Why `step` refused an event.
+@derive(Eq)
+pub enum Refused {
+    /// Its name is a life's, or a create's whose claim holds.
+    Taken,
+    /// There is no life to act on.
+    NoLife,
+    /// `event` cannot happen at `stage`: a step before the one it follows
+    /// (a commit before its repo, an install before its deploy), or a
+    /// making written twice.
+    OutOfOrder { stage: Stage, event: Event },
+}
+
+/// Why, in an error.
+pub fn Refused.why(me: Refused) -> str {
+    match me {
+        .Taken => "its name is taken",
+        .NoLife => "it has no life",
+        .OutOfOrder { .. } => "a step out of order",
+    }
+}
+
+/// Rows that no making leaves: their fragment's stage cannot be read.
+@derive(Eq)
+pub struct Contradiction { pub v0: str }
+
+impl Show for Contradiction {
+    fn show(me: Self, mut out: str) {
+        out.push(me.v0)
+    }
+}
+
+/// The stage its rows say.
+pub fn stage(rows: Rows) -> Stage fails { Contradiction } {
+    let .Some(_life) = rows.created_at else {
+        // a claim from the future (a clock that stepped back) holds, as a
+        // fresh one does, until it lapses
+        return match rows.claimed_at {
+            .Some(at) if rows.now_ms - at < CLAIM_TTL_MS => Stage.Claimed { at },
+            _ => Stage.Free,
+        }
+    }
+    if !rows.template_pending {
+        return Stage.Landed
+    }
+    // a commit is a repo's: the seed makes it first
+    if !rows.repo && rows.committed {
+        fail Contradiction { v0: "its template is committed, but it has no repo" }
+    }
+    // no further than this life's commit: live's pin, and what is installed
+    // from it, may be a deleted life's (the module's doc)
+    let step = match (rows.committed, rows.repo) {
+        (true, _) => Step.Committed,
+        (false, true) => Step.RepoMade,
+        (false, false) => Step.Made,
+    }
+    Stage.Pending { step, release_installed: rows.blessed }
+}
+
+/// The stage its rows say, for a step that began in `life`: `Ended` once
+/// that life is not the fragment's (a delete, and the name made again,
+/// between the step's awaits).
+pub fn stage_in(rows: Rows, life: i64) -> Stage fails { Contradiction } {
+    if rows.created_at == .Some(life) {
+        stage(rows)?
+    } else {
+        Stage.Ended
+    }
+}
+
+/// Its template is still to land: a writer of its repo lands it first
+/// (plane.rs `repo_ready`; its repo alone is not enough, a commit or a
+/// deploy after it may have failed), its pins move by its seed alone
+/// (`ensure_pins` asks code.storage nothing), and a platform deploy
+/// installs it from the release again (`blessed_current`).
+pub fn Stage.waits_template(me: Stage) -> bool {
+    (me is .Pending { .. })
+}
+
+/// Its alarm takes its seed's next step, so it is due within the poll
+/// interval (plane.rs `busy`): a template the release does not run.
+/// One the release runs waits for its first writer.
+pub fn Stage.alarm_seeds(me: Stage) -> bool {
+    (me is .Pending { release_installed: false, .. })
+}
+
+/// The release's install runs it until its template lands: its site is
+/// the release's, with no commit of its own (serve.rs, ref `""`),
+/// whether or not its repo is made, through a code.storage outage.
+pub fn Stage.runs_release(me: Stage) -> bool {
+    (me is .Pending { release_installed: true, .. })
+}
+
+/// The stage as its rows can say it: a seed's own deploy and install
+/// are, in rows, its template committed (`stage`).
+pub fn Stage.durable(me: Stage) -> Stage {
+    match me {
+        .Pending { step: .Deployed { .. } | .Installed { .. }, release_installed } => {
+            Stage.Pending { step: Step.Committed, release_installed: release_installed }
+        }
+        other => other.clone(),
+    }
+}
+
+/// Whether `self`, read from rows, is at the step `other` is, as far as
+/// rows can say (`durable`), whatever runs meanwhile:
+/// `release_installed` is an install's to say (the create's from the
+/// release, a live one of a blessed template), never a seed step's.
+pub fn Stage.same_step(me: Stage, other: Stage) -> bool {
+    match (me.durable(), other.durable()) {
+        (.Pending { step: mine, .. }, .Pending { step: theirs, .. }) => mine == theirs,
+        (mine, theirs) => mine == theirs,
+    }
+}
+
+/// Its name in an error (`Effect::name`).
+pub fn Stage.name(me: Stage) -> str {
+    match me {
+        .Free => "free",
+        .Claimed { .. } => "claimed",
+        .Pending { step: .Made, .. } => "made",
+        .Pending { step: .RepoMade, .. } => "its repo made",
+        .Pending { step: .Committed, .. } => "committed",
+        .Pending { step: .Deployed { .. }, .. } => "deployed",
+        .Pending { step: .Installed { .. }, .. } => "installed",
+        .Landed => "landed",
+        .Ended => "ended",
+    }
+}
+
+/// Its agents' joined notices wait: its template is still to land, and
+/// nothing is installed for them to follow. A computer told now would
+/// find no channel, take the notice as done, and look again only at
+/// its rediscovery. They stay in the outbox (a restart keeps them) and
+/// go once this ends.
+pub fn Stage.joins_wait(me: Stage) -> bool {
+    match me {
+        .Pending { step: .Installed { .. }, .. } => false,
+        .Pending { release_installed, .. } => !release_installed,
+        .Free | .Claimed { .. } | .Landed | .Ended => false,
+    }
+}
+
+/// The next stage after `event` at `stage`, and what the cell does.
+pub fn step(stage: Stage, event: Event) -> (Stage, Vec<Effect>) fails { Refused } {
+    let next: (Stage, Vec<Effect>) = match (stage.clone(), event.clone()) {
+        // nothing of a making is in memory: an activation finds it where
+        // the rows say
+        (_, .Activation) => (stage.clone(), []),
+        // what a step of a life that ended does next is nothing
+        (.Ended, _) => (Stage.Ended, []),
+        (.Free, .Claim { at }) => (Stage.Claimed { at: at }, []),
+        (_, .Claim { .. }) => fail Refused.Taken,
+        (.Claimed { .. }, .Made { making, agent }) => made(making, agent),
+        (.Free | .Claimed { .. }, .Delete) => fail Refused.NoLife,
+        (_, .Delete) => (Stage.Ended, []),
+        // a writer finds it at a step, and takes the next; a pass does
+        // only while the release does not run it
+        (.Pending { step, .. }, .Write) => (stage.clone(), [next_step(step)]),
+        (.Pending { step, .. }, .Alarm) => (stage.clone(), if stage.alarm_seeds() { [next_step(step)] } else { [] }),
+        (.Free | .Claimed { .. } | .Landed, .Alarm | .Write) => (stage.clone(), []),
+        (.Pending { step, release_installed }, event) => pending(step, release_installed, event) ?? fail Refused.OutOfOrder { stage: stage.clone(), event: event.clone() },
+        // a step's outcome after it landed (a second seed, its install
+        // again) changes nothing
+        (
+            .Landed,
+            .ReleaseInstalled
+            | .ReleaseFailed
+            | .RepoMade
+            | .Committed
+            | .Deployed { .. }
+            | .Installed { .. }
+            | .Landed,
+        ) => (Stage.Landed, []),
+        (.Free | .Claimed { .. } | .Landed, _) => fail Refused.OutOfOrder { stage: stage.clone(), event: event.clone() },
+    }
+    // what an effect of a step tells, it tells once nothing waits for it
+    assert !next.1.contains(Effect.TellJoined) || !next.0.joins_wait() // agents are told only once they have something to follow
+    assert next.1.filter({ e => e.is_seed_step() }).len() <= 1 // a step leads to one seed step at most
+    next
+}
+
+/// Its making written, by how it is made: the stage it is at, and the
+/// create's effects, in order. A list row goes only from here on, its
+/// owner's and its agent's rows both written (#1041).
+priv fn made(making: Making, agent: bool) -> (Stage, Vec<Effect>) {
+    match making {
+        .Plain => {
+            let effects: Vec<Effect> = [Effect.FlushIndex]
+            if agent {
+                effects.push(Effect.TellJoined)
+            }
+            effects.push(Effect.Arm { soon: false })
+            (Stage.Landed, effects)
+        }
+        // its seed from its commit on, in its create; its agents are told
+        // by the seed that lands it, whichever
+        .SeedsNow => (Stage.Pending { step: Step.RepoMade, release_installed: false }, [Effect.FlushIndex, Effect.Commit, Effect.Arm { soon: false }]),
+        // answered once it runs from the release; its seed is its first
+        // writer's, or its alarm's (due at once, which a restart keeps) if
+        // the release's install failed
+        .SeedsLater => (
+            Stage.Pending { step: Step.Made, release_installed: false },
+            [Effect.InstallFromRelease, Effect.FlushIndex, Effect.Arm { soon: true }],
+        ),
+    }
+}
+
+/// The seed step a pending template takes next.
+priv fn next_step(step: Step) -> Effect {
+    match step {
+        .Made => Effect.EnsureRepo,
+        .RepoMade => Effect.Commit,
+        .Committed => Effect.Deploy,
+        // deployed is not installed: the deploy again, from the same
+        // commit (live is main's tip), installs it
+        .Deployed { .. } => Effect.Deploy,
+        .Installed { .. } => Effect.Land,
+    }
+}
+
+/// `event` at a pending `step`; `None` when it cannot happen there.
+priv fn pending(step: Step, release_installed: bool, event: Event) -> Option<(Stage, Vec<Effect>)> {
+
+    match event {
+        // the release runs it until it deploys; over a live it installs nothing
+        .ReleaseInstalled => .Some(stay(step, release_installed || (step is .Made | .RepoMade | .Committed))),
+        .ReleaseFailed => .Some(stay(step, release_installed)),
+        .RepoMade => forward(step, Step.RepoMade, release_installed),
+        .Committed => forward(step, Step.Committed, release_installed),
+        .Deployed { live } => forward(step, Step.Deployed { live: live.clone() }, release_installed),
+        .Installed { live } => match step {
+            .Deployed { live: deployed } | .Installed { live: deployed } if deployed == live => forward(step, Step.Installed { live: live.clone() }, release_installed),
+            // an install of a live it is not at changes nothing
+            .Deployed { .. } | .Installed { .. } => .Some(stay(step, release_installed)),
+            .Made | .RepoMade | .Committed => .None,
+        },
+        .Landed => match step {
+            .Installed { .. } => .Some((Stage.Landed, [Effect.TellJoined])),
+            .Made | .RepoMade | .Committed | .Deployed { .. } => .None,
+        },
+        .Claim { .. } | .Made { .. } | .Delete | .Alarm | .Write | .Activation => .None,
+    }
+}
+
+/// The stage it is at, changed in nothing but whether the release runs it.
+priv fn stay(step: Step, release_installed: bool) -> (Stage, Vec<Effect>) {
+    (Stage.Pending { step: step.clone(), release_installed }, [])
+}
+
+/// From `from` to `to`: the step after it advances, one it took already
+/// changes nothing (a replay), and one that skips a step cannot happen.
+priv fn forward(from: Step, to: Step, release_installed: bool) -> Option<(Stage, Vec<Effect>)> {
+    let (from_rank, to_rank) = (from.rank(), to.rank())
+    if to_rank <= from_rank {
+        return .Some((Stage.Pending { step: from.clone(), release_installed }, []))
+    }
+    if to_rank > from_rank + 1 {
+        return .None
+    }
+    let effects: Vec<Effect> = match to {
+        .RepoMade => [Effect.Commit],
+        .Committed => [Effect.Deploy],
+        // its install comes with the deploy's pin, or with the next deploy
+        .Deployed { .. } => [],
+        .Installed { .. } => [Effect.Land],
+        .Made => base.broken("no step comes before Made"),
+    }
+    .Some((Stage.Pending { step: to.clone(), release_installed }, effects))
+}
+

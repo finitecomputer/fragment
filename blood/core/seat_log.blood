@@ -1,0 +1,270 @@
+/// An org's seat history (docs/billing.md, "Seat history"; FIN-855): every
+/// change to one of its seats, held or offered, is an entry in its
+/// governance log, written in the change's own turn by the registry's one
+/// writer of seats (cell/src/registry/object/seat_log.rs). An entry carries the
+/// seat as it was and as it became, so the seats held on each day of a
+/// month are worked out from the log alone (`held_by_day`); a seat whose
+/// first entry found it there already (made before its history began) was
+/// as it was since its row was made.
+///
+/// These are the rules, each a pure function of what was read: what a
+/// change is called (`action`), which statements write a seat
+/// (`writes_seats`, the registry's guard), and the rebuild.
+namespace fragment.core.seat_log
+
+/// The tables a seat's state is in: its row, and its org's standing (a
+/// paid seat is good while its org's subscription is).
+pub const SEAT_TABLES: [str; 2] = ["org_members", "orgs"]
+
+/// Seats an org's change reads, before and after: an org holds at most
+/// `org::SEATS_PER_ORG_MAX`, held or offered; past this, a change fails
+/// loudly rather than log part of it.
+pub const SEATS_READ_MAX: u64 = 2 * fragment.core.org.SEATS_PER_ORG_MAX
+
+/// A seat as its row and its org's standing say at one moment.
+@derive(Eq, std.Json, shape.Serde)
+pub struct Seat {
+    /// Its holder (an npub); `None`: offered, no one's until they accept it.
+    pub person: Option<str>,
+    pub kind: fragment.proto.org.SeatKind,
+    /// Outside Stripe: an operator's comp, or an invoiced org's seat.
+    pub comped: bool,
+    /// Comped, or its org's subscription in good standing (`org::Held::good`).
+    pub good: bool,
+}
+
+/// Held: someone's, and good. An offer is not held, nor a lapsed seat.
+pub fn Seat.held(me: Seat) -> bool {
+    me.person.is_some() && me.good
+}
+
+/// Who made a change, as its entry says; the entry's actor names them.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum By {
+    /// One of the org's admins (their npub).
+    Admin,
+    /// The seat's own person: accepting, declining, leaving, buying (their npub).
+    Person,
+    /// An operator (their name): a comp, its end, an invoiced mark, a wipe.
+    Staff,
+    /// Stripe: a subscription as fetched from it (`stripe`).
+    Stripe,
+    /// The registry itself: a comp's end come, a cancel landed (`system`).
+    System,
+}
+
+/// What a change did to a seat: its entry's action.
+@derive(Copy, Eq)
+pub enum Action {
+    /// Offered to an email: no one's until they accept it.
+    Offered,
+    /// Given at once: to one of the org's own (an admin's add, a comp, a
+    /// Checkout), or an offer taken for its person by staff (a comp for
+    /// someone signed in).
+    Added,
+    /// Its offer accepted, by its person's own yes.
+    Accepted,
+    /// Accepted by someone who came from another org (`Detail::org`).
+    MovedIn,
+    /// Its holder went to another org (`Detail::org`).
+    MovedOut,
+    /// Made a comp, outside Stripe.
+    Comped,
+    /// Made paid, on its org's subscription.
+    Paid,
+    /// Its kind changed: always-on, or a computer that sleeps.
+    Kind,
+    /// Its org's subscription stopped paying: not held until it pays again.
+    Lapsed,
+    /// Its org's subscription pays again.
+    Restored,
+    /// Gone: removed, declined, withdrawn, left, ended or wiped.
+    Removed,
+}
+
+pub const Action.ALL: [Action; 11] = [
+    Action.Offered,
+    Action.Added,
+    Action.Accepted,
+    Action.MovedIn,
+    Action.MovedOut,
+    Action.Comped,
+    Action.Paid,
+    Action.Kind,
+    Action.Lapsed,
+    Action.Restored,
+    Action.Removed,
+]
+
+pub fn Action.as_str(move me: Action) -> str {
+    match me {
+        .Offered => "seat-offered",
+        .Added => "seat-added",
+        .Accepted => "seat-accepted",
+        .MovedIn => "seat-moved-in",
+        .MovedOut => "seat-moved-out",
+        .Comped => "seat-comped",
+        .Paid => "seat-paid",
+        .Kind => "seat-kind",
+        .Lapsed => "seat-lapsed",
+        .Restored => "seat-restored",
+        .Removed => "seat-removed",
+    }
+}
+
+pub fn Action.parse(s: str) -> Option<Action> {
+    seq.find(Action.ALL, { a => a.as_str() == s })
+}
+
+/// A change that moves a person from one org (`from`) to another (`to`):
+/// their seat in `from` goes out, and the one they accept in `to` comes in.
+@derive(Eq)
+pub struct Move {
+    pub from: str,
+    pub to: str,
+}
+
+/// What a change to one of `org`'s seats from `from` to `to` (each `None`:
+/// no seat), made by `by`, is called, a move's (`moved`) as one; `None`: it
+/// did not change. An offer is accepted only by its person's own yes.
+pub fn action(org: str, from: Option<Seat>, to: Option<Seat>, moved: Option<Move>, by: By) -> Option<Action> {
+    let into = (moved is .Some(m) && m.to == org)
+    let out = (moved is .Some(m) && m.from == org)
+    match (from.clone(), to.clone()) {
+        (.None, .None) => .None,
+        (.None, .Some(t)) => .Some(if t.person.is_none() { Action.Offered } else if into { Action.MovedIn } else { Action.Added }),
+        (.Some(f), .None) => .Some(if out && f.person.is_some() { Action.MovedOut } else { Action.Removed }),
+        (.Some(f), .Some(t)) => if f == t { .None } else { .Some(changed(f, t, into, by)) },
+    }
+}
+
+/// What a seat's change from `f` to `t`, which differ, is called.
+priv fn changed(f: Seat, t: Seat, into: bool, by: By) -> Action {
+    if f.person.is_none() && t.person.is_some() {
+        return match (into, by) {
+            (true, _) => Action.MovedIn,
+            (false, .Person) => Action.Accepted,
+            (false, _) => Action.Added,
+        }
+    }
+    // a holder never changes but by their going: another is a new holder's
+    if f.person != t.person {
+        return Action.Added
+    }
+    if f.comped != t.comped {
+        return if t.comped { Action.Comped } else { Action.Paid }
+    }
+    if f.kind != t.kind {
+        return Action.Kind
+    }
+    assert f.good != t.good // a seat that changed and kept its holder, comp and kind changed its standing
+    if t.good { Action.Restored } else { Action.Lapsed }
+}
+
+/// A seat entry's detail, as the governance log keeps it (ids, never an
+/// email).
+@derive(Eq, std.Json, shape.Serde)
+pub struct Detail {
+    pub by: By,
+    /// Who holds it, or held it (`None`: an offer).
+    pub person: Option<str>,
+    /// The seat before the change (`None`: it was not).
+    pub from: Option<Seat>,
+    /// The seat after it (`None`: it went).
+    pub to: Option<Seat>,
+    /// When its row was made (ms): a seat whose first entry found it there
+    /// already was as `from` since then.
+    pub since: i64,
+    /// A move's other org: where it went, or came from.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub org: Option<str>,
+}
+
+/// One seat entry of an org's log as read back: when, which seat, and
+/// its detail.
+@derive(Eq)
+pub struct Entry {
+    pub at: i64,
+    pub seat: str,
+    pub detail: Detail,
+}
+
+/// The seats (by id) held on each day of `month` (UTC), worked out from an
+/// org's seat entries alone, oldest first, as far as `now` (a month under
+/// way counts nothing past it). A seat counts on a day it was held at any
+/// moment of: from the day it is accepted (an offer is not held) to the day
+/// it ends. A seat whose first entry found it there already counts as it
+/// was from its `since`.
+pub fn held_by_day(entries: [Entry], month: fragment.core.ledger.Month, now: i64) -> Vec<sorted.Set<str>> {
+    let days = month.days()
+    let (start, end) = (days.0 * fragment.core.ledger.DAY_MS, std.num.min(days.1 * fragment.core.ledger.DAY_MS, now))
+    let held: Vec<sorted.Set<str>> = []
+    for _ in 0..base.must(nums.to_u64(days.1 - days.0), "a month has days") {
+        held.push(sorted.Set.new())
+    }
+    // each seat's state since when: held or not
+    let state: sorted.Map<str, (i64, bool)> = sorted.Map.new()
+    for e in entries {
+        let first: Option<(i64, bool)> = match e.detail.from {
+            .Some(f) => .Some((e.detail.since, f.held())),
+            .None => .None,
+        }
+        if base.either(state.get(e.seat), first) is .Some((since, true)) {
+            mark(mut held, start, end, e.seat, since, e.at)
+        }
+        state.insert(e.seat.clone(), (e.at, (e.detail.to is .Some(t) && t.held())))
+    }
+    for (seat, (since, on)) in state.pairs() {
+        if on {
+            mark(mut held, start, end, seat, since, end)
+        }
+    }
+    held
+}
+
+/// Marks `seat` held over [from, to), of the days from `start` to `end`: a
+/// hold of no length (two changes in one millisecond, in the log's order)
+/// still holds its moment.
+priv fn mark(mut held: Vec<sorted.Set<str>>, start: i64, end: i64, seat: str, from: i64, to: i64) {
+    let (from, to) = (std.num.max(from, start), std.num.min(std.num.max(to, from + 1), end))
+    if from >= to {
+        return
+    }
+    for day in (from - start) / fragment.core.ledger.DAY_MS..=(to - 1 - start) / fragment.core.ledger.DAY_MS {
+        held[base.must(nums.to_u64(day), "a day of the month")].insert(seat.clone())
+    }
+}
+
+/// Whether `sql` writes a seat's state (a row of a `SEAT_TABLES` table):
+/// the registry refuses such a statement anywhere but its one writer of
+/// seats, which logs what it changed.
+pub fn writes_seats(sql: str) -> bool {
+    // most statements name neither table: nothing to split
+    if !std.text.ascii_lower_str(sql).contains("org") {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(sql)
+    // a name may be quoted ("orgs", `orgs`, [orgs])
+    let words: Vec<str> = base.split_where(lower, { c => std.text.is_whitespace(c) || c == '(' || c == ')' || c == ',' || c == ';' })
+        .map({ w => std.text.trim_matches(w, "\"`[]'") })
+        .filter({ w => !w.is_empty() })
+    for i in 1..std.num.max(words.len(), 1) {
+        if !seq.has(SEAT_TABLES, words[i]) {
+            continue
+        }
+        // INSERT [OR …] INTO, REPLACE INTO
+        let into = words[i - 1] == "into"
+        let update = words[i - 1] == "update"
+        // UPDATE OR <conflict> t
+        let update_or = i >= 3 && words[i - 2] == "or" && words[i - 3] == "update"
+        let delete = i >= 2 && words[i - 1] == "from" && words[i - 2] == "delete"
+        if into || update || update_or || delete {
+            return true
+        }
+    }
+    false
+}
+

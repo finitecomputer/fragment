@@ -1,0 +1,39 @@
+namespace fragment.cli.auth
+
+/// A key saved as hex before the CLI signed through crates/nip98 still
+/// loads as the same key (a known answer, from @noble/curves), and
+/// signs what the cell verifies.
+test "a stored hex key keeps working" {
+    provide { fcli.Host } {
+        let stored = std.enc.hex_str([1u8; 32])
+        let id = base.must(Identity.from_secret_hex(stored), "a secret")
+        assert id.pubkey_hex() == "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
+        // what this CLI saves loads back as the same key
+        let saved = base.must(Identity.from_secret_hex(id.secret_hex()), "a secret")
+        assert saved.pubkey_hex() == id.pubkey_hex()
+        let fresh = Identity.generate()
+        assert Identity.from_secret_hex(fresh.secret_hex()).map({ move k => k.npub() }) == .Some(fresh.npub())
+        let url = "http://x/api/fragments"
+        let h = id.nip98_header("POST", url, b"{}")
+        assert (try fragment.nip98.verify(.Some(h), "POST", url, b"{}", fcli.now_s(), 60)) == .Ok(id.pubkey_hex())
+        for bad in ["", "abc", std.text.repeat("0", 64), std.text.repeat("zz", 32), std.text.repeat("01", 33)] {
+            assert Identity.from_secret_hex(bad).is_none() // {bad:?}
+        }
+    }
+}
+
+/// Goal: decision 48's "anything shaped like an email is an email",
+/// and keys as their npubs. Method: each form, valid and not.
+test "a member is an email or an npub" {
+    let id = fixed(1)
+    assert member_of(id.npub())? == Member.Npub(id.npub())
+    assert member_of(" ${std.text.upper(id.pubkey_hex())} ")? == Member.Npub(id.npub())
+    assert member_of(" Bea@Example.com ")? == Member.Email("bea@example.com")
+    // pasted with a no-break space, as a page or a mail program leaves one
+    assert member_of("\u{a0}bea@example.com\u{a0}")? == Member.Email("bea@example.com")
+    assert member_of("\u{3000}${id.npub()}\u{2003}")? == Member.Npub(id.npub())
+    assert "${member_of("paul@finite.vip")?}" == "paul@finite.vip" // an email, never a NIP-05 name
+    for bad in ["npub1xyz", "@x", "bea@", "bea@example", "a b@example.com", ""] {
+        assert (try member_of(bad)).is_err() // {bad:?}
+    }
+}

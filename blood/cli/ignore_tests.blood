@@ -1,0 +1,190 @@
+/// The walk against made-up folders, each expectation the crate's own answer
+/// (`ignore` 0.4.25): it was compared with the crate on some thousands of
+/// random trees besides, on Linux and on macOS.
+namespace fragment.cli.ignore
+
+/// A folder of the test's own, and a home without a word of git's in it.
+priv fn made(what: str, tree: [(str, str)]) -> str needs { fcli.All } fails { fcli.Error } {
+    let dir = files.canonicalize(os.temp_dir()) catch { e => fail fcli.own(e) }
+    let root = paths.join(dir, "fragment-walk-$what-${fcli.random_hex(8)}")
+    put(root, [("home/", ""), ("d/", "")])?
+    fcli.set_env("HOME", .Some(paths.join(root, "home")))
+    fcli.set_env("XDG_CONFIG_HOME", .None)
+    put(paths.join(root, "d"), tree)?
+    root
+}
+
+/// Each file with its text; a name that ends in `/` is a folder.
+priv fn put(dir: str, tree: [(str, str)]) needs { fcli.All } fails { fcli.Error } {
+    for (name, text) in tree {
+        let at = paths.join(dir, name)
+        let folder = if name.ends_with("/") { at.clone() } else { base.must(paths.parent(at), "a parent") }
+        files.create_dir_all(folder) catch { e => fail fcli.own(e) }
+        if !name.ends_with("/") {
+            files.write_text(at, text) catch { e => fail fcli.own(e) }
+        }
+    }
+}
+
+/// What a walk of `root` gives, sorted: each path below it, a fault as `! `
+/// and its words.
+priv fn walked(how: How, root: str) -> Vec<str> needs { fcli.All } {
+    kept(how, root, { _ => true })
+}
+
+@inline priv fn kept(how: How, root: str, keeps: |DirEntry| -> bool) -> Vec<str> needs { fcli.All } {
+    let walk = how.walk(root)
+    let out: Vec<str> = []
+    while walk.next({ e => keeps(e) }) is .Some(met) {
+        match met {
+            .Ok(e) => if e.depth > 0 { out.push((try e.path.strip_prefix("$root/")).ok() ?? e.path.clone()) },
+            .Err(e) => out.push("! ${e.whole()}"),
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Hidden files are walked, `.git` too: what leaves them out is the caller's
+/// filter, which takes a folder's whole tree with it and is not asked of the
+/// root. A link is an entry, never followed, and says so.
+test "hidden files are walked and links are not followed" {
+    provide { fcli.Host } {
+        let root = made("plain", [(".env", "x"), (".git/HEAD", "x"), ("a/b/c.txt", "x"), ("e/", "")])?
+        defer { let _ = try files.remove_dir_all(root) }
+        let d = paths.join(root, "d")
+        files.symlink("a", paths.join(d, "l"))?
+        files.symlink("nowhere", paths.join(d, "gone"))?
+        assert walked(how(), d) == [".env", ".git", ".git/HEAD", "a", "a/b", "a/b/c.txt", "e", "gone", "l"]
+        assert kept(how(), d, { e => e.file_name() != ".git" && e.file_name() != "b" }) == [".env", "a", "e", "gone", "l"]
+        assert kept(how(), d, { e => e.is_file() || e.kind is .Symlink }) == [".env", "gone", "l"] // a folder said no to is not gone into
+        assert walked(How { max_depth: 1, ..how() }, d) == [".env", ".git", "a", "e", "gone", "l"]
+        // the root itself is followed, and a root that is a file is its own only entry
+        files.symlink("d", paths.join(root, "to"))?
+        assert walked(how(), paths.join(root, "to")).len() == 9
+        assert walked(how(), paths.join(d, ".env")).is_empty()
+        assert walked(how(), paths.join(root, "none"))[0].contains("No such file or directory")
+        // `-` is standard input to the crate: one entry of no kind, read from nowhere
+        let walk = how().walk("-")
+        let only = base.sure(base.must(walk.next({ _ => true }), "an entry"), "the dash")
+        assert only.path == "<stdin>" && only.depth == 0 && !only.is_file()
+        assert walk.next({ _ => true }).is_none()
+    }
+}
+
+/// `.gitignore` counts at every level of a repository, the nearest first,
+/// its `!` too, but nothing in a folder left out comes back; outside a
+/// repository it says nothing, and `.ignore` does everywhere, before it.
+test "the nearest ignore file goes first" {
+    provide { fcli.Host } {
+        let tree = [
+            (".gitignore", "*.log\n/build\ncache/\n"),
+            ("a.log", "x"),
+            ("build/out", "x"),
+            ("sub/build/out", "x"),
+            ("sub/cache/x", "x"),
+            ("sub/.gitignore", "!keep.log\n"),
+            ("sub/keep.log", "x"),
+            ("sub/other.log", "x"),
+            ("sub/cache/.gitignore", "!x\n"),
+            ("t/.ignore", "!a.log\nsecret\n"),
+            ("t/a.log", "x"),
+            ("t/secret", "x"),
+        ]
+        let root = made("nested", tree)?
+        defer { let _ = try files.remove_dir_all(root) }
+        let d = paths.join(root, "d")
+        let bare = walked(how(), d)
+        assert seq.has(bare, "a.log") && seq.has(bare, "build/out") && seq.has(bare, "sub/cache/x") // no repository: .gitignore says nothing
+        assert !seq.has(bare, "t/secret") // and .ignore does
+        files.create_dir_all(paths.join(d, ".git"))?
+        assert walked(how(), d) == [".git", ".gitignore", "sub", "sub/.gitignore", "sub/build", "sub/build/out", "sub/keep.log", "t", "t/.ignore", "t/a.log"]
+        assert walked(How { rules: false, ..how() }, d).len() == bare.len() + 2 // no rules: t/secret and .git as well
+    }
+}
+
+/// The folders over the root count too, up to their repository, by the
+/// paths they know: `sync` of a folder inside a repository leaves out what
+/// that ignores. A repository inside another hears nothing from outside.
+test "the folders over the root count up to their repository" {
+    provide { fcli.Host } {
+        let tree = [
+            (".gitignore", "no-more\n"),
+            ("r/.git/", ""),
+            ("r/.gitignore", "/in/out.txt\n*.tmp\n"),
+            ("r/in/out.txt", "x"),
+            ("r/in/a.tmp", "x"),
+            ("r/in/no-more", "x"),
+            ("r/in/deep/out.txt", "x"),
+            ("r/in/own/.git/", ""),
+            ("r/in/own/b.tmp", "x"),
+        ]
+        let root = made("over", tree)?
+        defer { let _ = try files.remove_dir_all(root) }
+        let d = paths.join(root, "d")
+        files.create_dir_all(paths.join(d, ".git"))?
+        assert walked(how(), paths.join(d, "r/in")) == ["deep", "deep/out.txt", "no-more", "own", "own/.git", "own/b.tmp"]
+    }
+}
+
+/// `info/exclude` of the repository, and of a worktree's, whose `.git` is a
+/// file that names it; and the person's own excludes, from git's config.
+test "a repository's excludes and the person's own" {
+    provide { fcli.Host } {
+        let tree = [
+            ("main/.git/info/exclude", "*.bak\n"),
+            ("main/a.bak", "x"),
+            ("main/a.own", "x"),
+            ("main/a", "x"),
+            ("main/.git/worktrees/w/commondir", "../..\n"),
+            ("w/a.bak", "x"),
+            ("w/b", "x"),
+            ("none/a.own", "x"),
+        ]
+        let root = made("excludes", tree)?
+        defer { let _ = try files.remove_dir_all(root) }
+        let d = paths.join(root, "d")
+        files.write_text(paths.join(d, "w/.git"), "gitdir: ${paths.join(d, "main/.git/worktrees/w")}\n")?
+        assert kept(how(), paths.join(d, "main"), { e => e.file_name() != ".git" }) == ["a", "a.own"]
+        assert walked(how(), paths.join(d, "w")) == [".git", "b"]
+        put(root, [("home/.gitconfig", "[core]\n\texcludesFile = ~/mine\n"), ("home/mine", "*.own\n")])?
+        assert kept(how(), paths.join(d, "main"), { e => e.file_name() != ".git" }) == ["a"]
+        assert walked(how(), paths.join(d, "none")) == ["a.own"] // no repository: not asked
+    }
+}
+
+/// A file from Windows, one with a mark at its start, one that is not
+/// UTF-8 further down, and a glob nobody can read: the lines that can be
+/// read count. What is wrong over the root is said, as the first entry.
+test "an ignore file is read as far as it can be" {
+    provide { fcli.Host } {
+        let root = made("odd", [(".git/", ""), (".gitignore", "\u{feff}a\r\n{x\r\nb\r\n"), ("a", "x"), ("b", "x"), ("c", "x"), ("in/a", "x"), ("in/c", "x")])?
+        defer { let _ = try files.remove_dir_all(root) }
+        let d = paths.join(root, "d")
+        assert kept(how(), d, { e => e.file_name() != ".git" }) == [".gitignore", "c", "in", "in/c"]
+        let said = walked(how(), paths.join(d, "in"))
+        assert said == ["! $d/.gitignore: line 2: error parsing glob '{x': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)", "c"]
+        files.write(paths.join(d, ".gitignore"), b"c\n\xff\na\n")?
+        assert kept(how(), d, { e => e.file_name() != ".git" }) == [".gitignore", "a", "b", "in", "in/a"]
+    }
+}
+
+/// What git's config says of the person's excludes, by the crate's own
+/// expression over the whole file.
+test "the setting is found as the crate finds it" {
+    for (config, file) in [
+        ("[core]\nexcludesfile = ~/x\n", "~/x"),
+        ("[core]\n\tEXCLUDESFILE=\"/a b\"\nexcludesFile = /c\n", "/c"),
+        ("excludesFile = \"/quoted\"  \n", "/quoted"),
+        ("excludesFile =\n/next\n", "/next"),
+        ("; excludesFile = /no\n", ""),
+        ("[core]\nexcludesFile = /a /b\n", ""),
+    ] {
+        let bytes = std.bytes.of_str(config)
+        let found = match fragment.cli.ignore.global.excludes_file(bytes) {
+            .Some(at) => std.text.from_utf8_lossy(bytes[at.0..at.1]),
+            .None => "",
+        }
+        assert found == file
+    }
+}

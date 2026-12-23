@@ -1,0 +1,39 @@
+namespace js
+
+/// `v["choices"][0]["deep"]["fallback"] = value`, for a value put deeper
+/// than its first key: `js.set(mut v, ["choices", "0", "deep", "fallback"],
+/// value)`. A number in the path is a place in a list (which must be
+/// there); a key that is not there is made, as serde_json's `[]` does.
+pub fn set(mut v: std.json.Value, path: [str], move value: std.json.Value) {
+    if path.len() == 0 {
+        v = value
+        return
+    }
+    let key = path[0].clone()
+    let rest = path[1..]
+    if v is .List { .. } {
+        let i = std.num.parse_u64(key) ?? { return base.broken("js.set: $key is no place in a list") }
+        let made: Vec<std.json.Value> = []
+        let n = 0
+        for item in js.items(v) {
+            let one = item.clone()
+            if n == i {
+                set(mut one, rest, value.clone())
+            }
+            made.push(one)
+            n += 1
+        }
+        if i >= n {
+            return base.broken("js.set: a list of $n has no place $i")
+        }
+        v = js.list(made)
+        return
+    }
+    if rest.len() == 0 {
+        js.put(mut v, key, value)
+        return
+    }
+    let child = js.at(v, key)
+    set(mut child, rest, value)
+    js.put(mut v, key, child)
+}

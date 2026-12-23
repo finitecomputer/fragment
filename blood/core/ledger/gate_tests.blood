@@ -1,0 +1,211 @@
+namespace fragment.core.ledger.gate
+
+priv const STOPPED: fragment.core.ledger.Refused = fragment.core.ledger.Refused.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit }
+
+priv fn allowed(heard: Option<Result<(), fragment.core.ledger.Refused>>) -> bool {
+    heard is .Some(answer) && answer.is_ok()
+}
+
+priv fn stopped(heard: Option<Result<(), fragment.core.ledger.Refused>>) -> bool {
+    match heard {
+        .Some(.Err(why)) => why == STOPPED,
+        _ => false,
+    }
+}
+
+/// The window: an answer heard at t is the answer until t + 60 s, asked
+/// again from then on; a refusal is kept as an allowance is, and an
+/// answer heard again replaces the one before. Method: a gate driven by
+/// a clock the test holds.
+test "an answer is trusted for at most a minute" {
+    let gate = Gate.new()
+    assert gate.fresh("p may", 1_000).is_none() // nothing heard, nothing kept
+    assert (try gate.heard("p may", .Some(.Ok(())), 1_000)).is_ok()
+    assert allowed(gate.fresh("p may", 1_000))
+    assert allowed(gate.fresh("p may", 1_000 + STANDING_CACHE_MS - 1)) // fresh until the minute is out
+    assert gate.fresh("p may", 1_000 + STANDING_CACHE_MS).is_none() // asked again once it is
+    assert gate.fresh("q may", 1_000).is_none() // each question is its own
+
+    // the person ran out: a refusal heard is the answer for its minute
+    assert base.refusal((try gate.heard("p may", .Some(.Err(STOPPED)), 1_000 + STANDING_CACHE_MS))) == STOPPED
+    assert stopped(gate.fresh("p may", 1_000 + 2 * STANDING_CACHE_MS - 1))
+    assert gate.fresh("p may", 1_000 + 2 * STANDING_CACHE_MS).is_none()
+}
+
+/// Fail open: a ledger that does not answer lets the spend start and is
+/// kept as nothing, so the next spend asks again, and what was heard
+/// before is not replaced by the silence.
+test "no answer lets the spend start and is not kept" {
+    let gate = Gate.new()
+    assert (try gate.heard("p may", .None, 1_000)).is_ok()
+    assert gate.fresh("p may", 1_000).is_none() // no answer is no answer: asked again
+    assert gate.is_empty()
+    assert base.refusal((try gate.heard("p may", .Some(.Err(STOPPED)), 1_000))) == STOPPED
+    assert (try gate.heard("p may", .None, 1_000 + STANDING_CACHE_MS)).is_ok() // a silence lets this one start
+    assert stopped(gate.fresh("p may", 2_000)) // and leaves the refusal heard before as it was
+}
+
+/// A clock that steps back (an isolate's clock is the request's) makes
+/// an answer stale: asked again, never trusted for longer.
+test "a clock that runs backwards asks again" {
+    let gate = Gate.new()
+    assert (try gate.heard("p may", .Some(.Ok(())), 50_000)).is_ok()
+    assert gate.fresh("p may", 49_999).is_none()
+    assert allowed(gate.fresh("p may", 50_000))
+}
+
+/// What a model call does, by what was last heard: a fresh allowance
+/// goes, a fresh refusal refuses, nothing heard or a stale allowance
+/// goes and asks beside, and only a stale refusal asks first. At the
+/// window's edge (60 s) an answer is stale; a clock run backwards makes
+/// it stale too. Method: a gate driven by a clock the test holds.
+test "only a question last refused waits on the ledger" {
+    let gate = Gate.new()
+    assert gate.step("p may", 1_000) == Step.GoAndAsk // nothing heard: it goes, and asks beside
+    assert (try gate.heard("p may", .Some(.Ok(())), 1_000)).is_ok()
+    assert gate.step("p may", 1_000 + STANDING_CACHE_MS - 1) == Step.Go
+    assert gate.step("p may", 1_000 + STANDING_CACHE_MS) == Step.GoAndAsk // an allowance gone stale asks beside again
+    assert gate.step("p may", 999) == Step.GoAndAsk // a clock run backwards: stale
+    assert base.refusal((try gate.heard("p may", .Some(.Err(STOPPED)), 2_000))) == STOPPED
+    assert gate.step("p may", 2_000) == Step.Refuse(STOPPED)
+    assert gate.step("p may", 2_000 + STANDING_CACHE_MS - 1) == Step.Refuse(STOPPED)
+    assert gate.step("p may", 2_000 + STANDING_CACHE_MS) == Step.AskFirst // a refusal gone stale asks first: it may have topped up
+    assert gate.step("p may", 1_999) == Step.AskFirst // and a clock run backwards asks first too
+    assert gate.step("q may", 2_000) == Step.GoAndAsk // each question is its own
+    // the ledger did not answer the ask first: the refusal is left as it was
+    assert (try gate.heard("p may", .None, 2_000 + STANDING_CACHE_MS)).is_ok()
+    assert gate.step("p may", 2_000 + STANDING_CACHE_MS) == Step.AskFirst
+    // it answered: topped up
+    assert (try gate.heard("p may", .Some(.Ok(())), 2_000 + STANDING_CACHE_MS)).is_ok()
+    assert gate.step("p may", 2_000 + STANDING_CACHE_MS) == Step.Go
+    gate.forget()
+    assert gate.step("p may", 2_000 + STANDING_CACHE_MS) == Step.GoAndAsk // forgotten (an isolate made anew): nothing heard
+}
+
+/// A burst on a cold gate (Codex, #1451): while a question is asked
+/// beside the call that found nothing heard, the next call on it waits
+/// for an answer (asks first, for at most the gate's wait) rather than
+/// starting too, so a person out of credit makes one call more an
+/// isolate, never a burst. The ask's answer, or its silence, ends the
+/// wait; so does `ASKING_MS` (an ask that never returns), and an
+/// isolate made anew. Method: a gate driven by a clock the test holds.
+test "one call goes while its question is asked" {
+    let gate = Gate.new()
+    assert gate.step("p may", 1_000) == Step.GoAndAsk // the first goes, asking beside it
+    assert gate.step("p may", 1_001) == Step.AskFirst // the next, while that is asked, waits for an answer
+    assert gate.step("p may", 1_000 + ASKING_MS - 1) == Step.AskFirst
+    assert gate.step("q may", 1_001) == Step.GoAndAsk // each question is its own
+    assert base.refusal((try gate.heard("p may", .Some(.Err(STOPPED)), 1_050))) == STOPPED
+    assert gate.step("p may", 1_051) == Step.Refuse(STOPPED) // answered: the refusal stops the rest
+    // a silence ends the wait too: the next goes and asks again
+    assert (try gate.heard("q may", .None, 1_060)).is_ok()
+    assert gate.step("q may", 1_061) == Step.GoAndAsk
+    // an ask that never returns waits on nothing past ASKING_MS
+    assert gate.step("r may", 5_000) == Step.GoAndAsk
+    assert gate.step("r may", 5_000 + ASKING_MS) == Step.GoAndAsk // a stale ask is asked again
+    gate.forget()
+    assert gate.step("r may", 5_000 + ASKING_MS) == Step.GoAndAsk // forgotten: nothing asked
+}
+
+/// A slow ledger (Codex, #1451, round 2): the question asked beside a
+/// call stays marked for as long as that ask may run (`ASKING_MS`, its
+/// whole wait), so a call well past the gate's own wait still waits on
+/// an answer rather than starting; and one whose own ask heard nothing
+/// takes the refusal the ask beside heard meanwhile, never going past
+/// it. A silence with nothing heard lets the spend start, as ever.
+test "a slow ledgers answer holds the calls that waited on it" {
+    let gate = Gate.new()
+    assert gate.step("p may", 1_000) == Step.GoAndAsk
+    assert gate.step("p may", 1_000 + 1_501) == Step.AskFirst // past the gate's own wait, the ask beside still runs
+    assert gate.step("p may", 1_000 + ASKING_MS - 1) == Step.AskFirst
+    // the ask beside hears the refusal while a follower's own ask is out
+    assert base.refusal((try gate.heard("p may", .Some(.Err(STOPPED)), 2_800))) == STOPPED
+    assert base.refusal((try gate.heard("p may", .None, 3_000))) == STOPPED // the follower whose ask heard nothing takes the refusal heard meanwhile
+    // a silence with nothing fresh heard lets the spend start
+    assert (try gate.heard("q may", .None, 3_000)).is_ok()
+    assert (try gate.heard("p may", .None, 2_800 + STANDING_CACHE_MS)).is_ok() // a refusal gone stale holds nothing
+}
+
+/// The lever's view: the fresh answers of one person's questions, and
+/// no one else's (a key is `<person> <question>`).
+test "heard for reads one persons fresh answers" {
+    let gate = Gate.new()
+    assert base.refusal((try gate.heard("p /may-spend {}", .Some(.Err(STOPPED)), 1_000))) == STOPPED
+    assert (try gate.heard("p /fragment-open {}", .Some(.Ok(())), 1_000)).is_ok()
+    assert (try gate.heard("pq /may-spend {}", .Some(.Ok(())), 1_000)).is_ok()
+    let heard = gate.heard_for("p", 1_000)
+    assert heard.len() == 2
+    assert base.refusal(heard[0].clone()) == STOPPED && heard[1].is_ok()
+    assert gate.heard_for("p", 1_000 + STANDING_CACHE_MS).is_empty() // stale answers are not heard
+    assert gate.heard_for("q", 1_000).is_empty()
+}
+
+/// Side by side: each ask in turn stays unanswered until the other has
+/// been asked, so asked one after the other in either order they never
+/// finish; asked together they finish. Method: two flags, an ask that
+/// waits for the other's (up to a minute, then it gives up refused).
+test "the two asks never wait on each other" {
+    // an ask that, if it `waits`, answers only once the other was asked
+    for payer_waits in [true, false] {
+        let payer_asked = std.sync.WaitFlag.new()
+        let owner_asked = std.sync.WaitFlag.new()
+        let answered = provide { std.tasks.PoolTasks } {
+            asked_together({ i =>
+                if i == ASK_PAYER { .Some(ask(payer_asked, owner_asked, payer_waits)) } else { .Some(ask(owner_asked, payer_asked, !payer_waits)) }
+            })
+        }
+        std.sync.WaitFlag.close(payer_asked)
+        std.sync.WaitFlag.close(owner_asked)
+        assert answered.is_ok() // the waiting ask answers once the other is asked: asked alone first, it never would
+    }
+}
+
+priv fn ask(mine: std.sync.WaitFlag, theirs: std.sync.WaitFlag, waits: bool) -> Result<(), fragment.core.ledger.Refused> {
+    mine.notify_all()
+    if waits && !theirs.wait_timeout(60_000_000_000) {
+        return .Err(STOPPED)
+    }
+    .Ok(())
+}
+
+/// The decision, and whose refusal is said: both must allow; either
+/// refusing refuses; both refusing, the payer's is said; with no owner
+/// to ask, the payer's answer is the whole answer.
+test "both must allow and the payers refusal comes first" {
+    let capped: fragment.core.ledger.Refused = fragment.core.ledger.Refused.CapReached { cap: 0, spent: 0 }
+    provide { std.tasks.PoolTasks } {
+        assert answer(.Ok(()), .Some(.Ok(()))).is_ok()
+        assert base.refusal(answer(.Err(STOPPED), .Some(.Ok(())))) == STOPPED
+        assert base.refusal(answer(.Ok(()), .Some(.Err(capped)))) == capped
+        assert base.refusal(answer(.Err(STOPPED), .Some(.Err(capped)))) == STOPPED // the payer's refusal is said
+        assert answer(.Ok(()), .None).is_ok()
+        assert base.refusal(answer(.Err(STOPPED), .None)) == STOPPED
+    }
+}
+
+priv fn answer(payer: Result<(), fragment.core.ledger.Refused>, owner: Option<Result<(), fragment.core.ledger.Refused>>) -> Result<(), fragment.core.ledger.Refused> needs { std.tasks.Tasks } {
+    asked_together({ i => if i == ASK_PAYER { .Some(payer) } else { owner } })
+}
+
+/// Bounded: at the bound the stale answers go first, then the oldest;
+/// an answer heard again for a question kept takes no room; and
+/// `forget` empties it.
+test "the gate keeps at most its bound" {
+    let gate = Gate.new()
+    for i in 0..GATE_ENTRIES_MAX {
+        assert (try gate.heard("p$i", .Some(.Ok(())), i.to_i64())).is_ok()
+    }
+    assert gate.len() == GATE_ENTRIES_MAX
+    assert base.refusal((try gate.heard("p0", .Some(.Err(STOPPED)), 2_000))) == STOPPED
+    assert gate.len() == GATE_ENTRIES_MAX // a question kept again takes no room
+    // all fresh: the oldest (p1, now that p0 was heard again) goes
+    assert (try gate.heard("new", .Some(.Ok(())), 2_000)).is_ok()
+    assert gate.len() == GATE_ENTRIES_MAX && gate.fresh("p1", 2_000).is_none() && stopped(gate.fresh("p0", 2_000))
+    // a minute on, every answer before 2_000 is stale: they all go
+    let later = 2 + STANDING_CACHE_MS + GATE_ENTRIES_MAX.to_i64()
+    assert (try gate.heard("newer", .Some(.Ok(())), later)).is_ok()
+    assert gate.len() == 3 && allowed(gate.fresh("newer", later)) // the stale went, the two heard at 2_000 and the new one stayed
+    gate.forget()
+    assert gate.is_empty()
+    assert gate.fresh("newer", later).is_none()
+}

@@ -1,0 +1,594 @@
+/// A fragment app's preview card (docs/cloudflare-v1.md, decision 31;
+/// docs/api.md, Cards). The schedule and every rule are pure, in
+/// `fragment_core::card`; this is the plumbing around them.
+///
+/// - **After live moves** (plane.rs `interpret`) the fragment wants a card
+///   of the new live, in the same turn, and nothing more: the deploy's
+///   request shoots nothing.
+/// - **After main moves** while live stays (the app's files: a brain's
+///   pages), its live is wanted again, the first time since its shot only
+///   (`card::Cards::content_moved`, FIN-368).
+/// - **Its alarm** takes the shot, after the rest of its work: it asks
+///   whether the live is shot at all (an app or a brain, not members-only,
+///   an owner who pays), then takes it with the `BROWSER` binding: a
+///   Browser Rendering session driven over CDP, the page opened as a
+///   visitor without an account sees it (a link fragment's with its share
+///   link, set as the origin's cookie, never in the URL the page reads),
+///   at 1280×800, as a JPEG; the session closed whatever happens.
+///   As it loads the page and in the second after, it hears the page's
+///   errors (`card::Heard`).
+///   One shot is out per fragment at a time (a Durable Object runs one
+///   alarm at a time); a deploy meanwhile is shot next, and the shot out
+///   lands stale (newest wins). A try counts as failed from when it
+///   begins, so one lost with the object (a restart) is tried again.
+/// - **As it lands** the browser time is metered to the fragment's owner
+///   (a `browser` row in the fragment's meter outbox: meter.rs), and the
+///   image is checked, stored as one of the fragment's blobs, and made the
+///   card; a failure is tried again from the alarm with a doubling wait,
+///   then given up with one `card.failed` event, the card before kept.
+///   The try that ends a live's tries, having opened the page, makes what
+///   it heard the page's report (status's `page`), and one `page.errors`
+///   event when the page reported any.
+/// - **An editor's asks** (`POST`, `PUT /api/f/{name}/card`): a shot of
+///   the live again, asked here and taken by the alarm as a deploy's is
+///   (`card::Cards::again`: at most one ask a minute, joining a shot
+///   already wanted); or an image of their own, checked as a shot is and
+///   stored as one of its blobs, which shots then leave until a shot is
+///   asked for again (`card::Cards::upload`).
+///
+/// Each read-modify-write of the schedule is one synchronous stretch: a
+/// deploy and the alarm interleave at their awaits, never inside one.
+namespace fragment.cell.card
+
+/// What the binding's routes are addressed under (any host: the binding
+/// answers them all).
+priv const BROWSER_HOST: str = "https://browser.binding"
+/// A card is the same bytes for its blob forever, but which blob is the
+/// card changes with each deploy: revalidated every time, by its tag.
+priv const CARD_CACHE: str = "private, no-cache"
+/// A page nothing serves (Chrome refuses the port), for the `fail-cards`
+/// lever: a shot of it fails as an unreachable page does.
+priv const TEST_UNREACHABLE: str = "http://127.0.0.1:9/"
+/// A session id from the binding: what goes into its routes' paths.
+priv const SESSION_ID_MAX: u64 = 128
+
+/// The card and its schedule, as kept (none yet: the default).
+pub fn fragment.cell.fragment.FragmentCell.cards(me: fragment.cell.fragment.FragmentCell) -> fragment.core.card.schedule.Cards needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.meta(fragment.cell.fragment.MetaKey.Cards)? {
+        .None => fragment.core.card.schedule.Cards.default(),
+        .Some(text) => fragment.cell.json_text(text) catch { e => fail fragment.cell.error.CellError.host("the kept cards do not decode: $e") },
+    }
+}
+
+priv fn fragment.cell.fragment.FragmentCell.keep_cards(me: fragment.cell.fragment.FragmentCell, cards: fragment.core.card.schedule.Cards) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.set_meta(fragment.cell.fragment.MetaKey.Cards, shape.text(cards))?
+}
+
+/// Failed tries wait as deliveries do (`delivery_retry_s`, doubling
+/// to `delivery_retry_max_s`: config.rs).
+priv fn fragment.cell.fragment.FragmentCell.card_pace(me: fragment.cell.fragment.FragmentCell) -> fragment.core.card.schedule.Pace {
+    fragment.core.card.schedule.Pace { first_ms: me.cfg.delivery_retry_s.to_i64() * 1000, max_ms: me.cfg.delivery_retry_max_s.to_i64() * 1000 }
+}
+
+/// `live` moved to `live` (plane.rs `interpret`): its card is wanted,
+/// the newest winning. The alarm takes the shot; nothing waits here.
+pub fn fragment.cell.fragment.FragmentCell.card_wanted(me: fragment.cell.fragment.FragmentCell, live: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cards = me.cards()?
+    let before = cards.clone()
+    cards.want(live, fragment.cell.js.now_ms()) catch { _ => fail fragment.cell.error.CellError.host("live moved to $live, which is no commit id") }
+    if cards != before {
+        me.keep_cards(cards)?
+    }
+
+}
+
+/// What its page is shot at: live's commit, or, a blessed fragment run
+/// from the release before its first file (`Stage::runs_release`), its
+/// template's release (`<template>@<release>`'s), which a platform
+/// deploy moves as a deploy moves live.
+pub fn fragment.cell.fragment.FragmentCell.page_version(me: fragment.cell.fragment.FragmentCell) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.meta(fragment.cell.fragment.MetaKey.PinLive)? is .Some(live) {
+        return .Some(live)
+    }
+    if !me.stage()?.runs_release() {
+        return .None
+    }
+    me.meta(fragment.cell.fragment.MetaKey.Blessed)?.and_then({ move b => base.split_once(b, "@").map({ move pair => pair.1 }) })
+}
+
+/// Main moved (plane.rs `interpret`): the card of live as it is is
+/// wanted again when this is its first change since live's shot
+/// (`card::Cards::content_moved`). The alarm takes the shot.
+pub fn fragment.cell.fragment.FragmentCell.card_content_moved(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(live) = me.meta(fragment.cell.fragment.MetaKey.PinLive)? else { return }
+    let cards = me.cards()?
+    if cards.content_moved(live, fragment.cell.js.now_ms()) catch { _ => fail fragment.cell.error.CellError.host("live is at $live, which is no commit id") } {
+        me.keep_cards(cards)?
+    }
+
+}
+
+/// When the alarm next has card work (fragment.rs `arm`).
+pub fn fragment.cell.fragment.FragmentCell.card_due_at(me: fragment.cell.fragment.FragmentCell) -> Option<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.cards()?.due_at()
+}
+
+/// From the alarm, after the rest of its work: a live due is let go
+/// (`Skip`) or shot, here, and the shot lands.
+pub fn fragment.cell.fragment.FragmentCell.drain_card(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let .Some(due) = me.cards()?.due(now).map({ move w => (w.live.clone(), w.since) }) else { return }
+    // asked between the reads: what it learns is applied to the schedule as it is then
+    let page = me.card_page()?
+    let cards = me.cards()?
+    if cards.due(now).map({ move w => (w.live.clone(), w.since) }) != .Some(due.clone()) {
+        // a deploy came meanwhile: the next look decides
+        return
+    }
+    let page = match page {
+        .Ok(page) => {
+            if (try me.test_countdown(fragment.cell.fragment.MetaKey.TestFailCards, "a card's shot")).is_err() {
+                fragment.core.card.visit.Visit { url: "$TEST_UNREACHABLE", ..page }
+            } else {
+                page
+            }
+        }
+        .Err(skip) => {
+            cards.skip()
+            me.keep_cards(cards)?
+            me.event("card.skipped", skip.message(), js.obj([("live", shape.of(due.0)), ("why", shape.of(skip))]))
+            return
+        }
+    }
+    // test fleets: gone members only between this look and the shot's
+    // page, as an owner restricting it while it is shot makes it
+    if (try me.test_countdown(fragment.cell.fragment.MetaKey.TestMembersWhileShot, "members only while shot")).is_err() {
+        me.set_meta(fragment.cell.fragment.MetaKey.Visibility, fragment.proto.Visibility.Members.as_str())?
+        me.sharing_changed()?
+    }
+    let shot = match cards.next(now, me.card_pace()) {
+        .Shoot(shot) => shot,
+        .GaveUp { failures } => {
+            me.keep_cards(cards)?
+            me.card_failed(failures, "its last try was lost with the fragment's object")
+            return
+        }
+        .Idle => base.broken("a live due is shot or let go"),
+    }
+    me.keep_cards(cards)?
+    // the life it is billed to and kept in: a delete meanwhile ends it
+    let (life, meter) = (me.must(fragment.cell.fragment.MetaKey.CreatedAt)?, fragment.core.card.meter.meter_ref(me.meter_key()?, shot))
+    let t0 = fragment.cell.js.now_ms()
+    let (closed, image, heard) = take(me.env, page)
+    // no session acquired: nothing to bill
+    let ms = match closed {
+        .Some(closed) => fragment.core.card.meter.billed_ms(nums.to_u64(fragment.cell.js.now_ms() - t0) ?? 0, closed),
+        .None => 0,
+    }
+    if me.meta(fragment.cell.fragment.MetaKey.CreatedAt)? != .Some(life) {
+        return
+    }
+    if ms > 0 {
+        me.outbox(meter, fragment.core.price.usage.Usage.Browser { ms }, fragment.cell.js.now_ms(), .None)?
+    }
+    let image = match move image {
+        .Ok(bytes) => match (try fragment.core.card.image.check_image(bytes)) {
+            .Ok(_) => Result<Vec<u8>, Failure>.Ok(bytes),
+            .Err(f) => Result<Vec<u8>, Failure>.Err(Failure { why: f.message(), retry: false }),
+        },
+        .Err(f) => Result<Vec<u8>, Failure>.Err(f),
+    }
+    let (outcome, why) = match move image {
+        .Ok(bytes) => {
+            let (blob, size) = (std.enc.hex_str(std.crypto.sha256(bytes)), bytes.len())
+            // stored before the schedule says it is the card: a shot
+            // that then lands stale, or leaves an upload (one may come,
+            // or be let go, meanwhile), leaves a blob the collection takes
+            if me.cards()?.current(shot) {
+                me.put_blob_typed(blob, bytes, .Some(fragment.core.card.limits.MEDIA_TYPE))?
+            }
+            (fragment.core.card.schedule.Outcome.Image { blob, size }, "")
+        }
+        .Err(f) => (fragment.core.card.schedule.Outcome.Failed { retry: f.retry }, f.why),
+    }
+    let (cards, now) = (me.cards()?, fragment.cell.js.now_ms())
+    let verdict = cards.landed(shot, outcome, now, me.card_pace()) catch { _ => fail fragment.cell.error.CellError.host("a card's blob is its SHA-256") }
+    let report = heard.and_then({ move heard => cards.report(verdict, shot.live, heard, now) })
+    me.keep_cards(cards)?
+    worker.console_log(shape.text(js.obj([
+        ("card", shape.of(me.name()?)),
+        ("attempt", shape.of(shot.attempt)),
+        ("ms", shape.of(ms)),
+        ("verdict", shape.of(verdict_shown(verdict))),
+    ])))
+    match verdict {
+        .Kept => {
+            let card = base.must(cards.card, "a kept shot is the card")
+            me.event("card.made", "a card of live ${card.live[..12]} (${card.size} bytes)", js.obj([("live", shape.of(card.live)), ("blob", shape.of(card.blob)), ("attempt", shape.of(card.attempt))]))
+        }
+        .GaveUp { failures } => me.card_failed(failures, why),
+        // a retry, a stale shot and one an upload kept the card from are quiet
+        .Retry { .. } | .Stale | .LeftUpload => {}
+    }
+    if report.filter({ r => !r.errors.is_empty() }) is .Some(report) {
+        me.event("page.errors", fragment.core.card.heard.summary(report), shape.of(report))
+    }
+
+}
+
+/// `{verdict:?}`, as the log says one.
+priv fn verdict_shown(v: fragment.core.card.schedule.Verdict) -> str {
+    match v {
+        .Kept => "Kept",
+        .LeftUpload => "LeftUpload",
+        .Stale => "Stale",
+        .Retry { at } => "Retry { at: $at }",
+        .GaveUp { failures } => "GaveUp { failures: $failures }",
+    }
+}
+
+/// The page a shot of this fragment opens now, or why it gets none: its
+/// kind and visibility (`card::visitor`), its own origin, and its
+/// owner's ledger, asked as a write is (a ledger with no plan pays for
+/// nothing; past the overdraft, nothing is written; a canceled seat's
+/// app, made before, still gets its card). A ledger that does not answer
+/// refuses none, as for writes.
+priv fn fragment.cell.fragment.FragmentCell.card_page(me: fragment.cell.fragment.FragmentCell) -> Result<fragment.core.card.visit.Visit, fragment.core.card.visit.Skip> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let visitor = match (try fragment.core.card.visit.visitor(me.kind()?, me.visibility()?)) {
+        .Ok(v) => v,
+        .Err(skip) => return .Err(skip),
+    }
+    let origin = me.cfg.outside_origin(me.name()?)
+    let owner = me.must(fragment.cell.fragment.MetaKey.Owner)?
+    match (try fragment.cell.ledger.ask<fragment.cell.ledger.Done, fragment.cell.ledger.MaySpend>(me.env, owner, fragment.cell.ledger.MaySpend { spend: fragment.core.ledger.Spend.Write, fragment: .None, by_owner: true })) {
+        .Ok(_) => {}
+        .Err(e) if (e.refused is .Some(.GuestPayer | .ReadOnly { .. })) => return .Err(fragment.core.card.visit.Skip.OwnerPays),
+        .Err(e) => worker.console_error(shape.text(js.obj([("event", js.text("card.standing-unknown")), ("error", shape.of(e.code))]))),
+    }
+    .Ok(fragment.core.card.visit.visit(origin, visitor, me.must(fragment.cell.fragment.MetaKey.ViewToken)?))
+}
+
+/// A live given up, said once in the fragment's event log.
+priv fn fragment.cell.fragment.FragmentCell.card_failed(me: fragment.cell.fragment.FragmentCell, failures: u32, why: str) needs { worker.Host } {
+    me.event("card.failed", "no card for this deploy after $failures tries: $why", js.obj([("failures", shape.of(failures))]))
+}
+
+/// `GET /api/f/{name}/card` (viewers and up): the card's JPEG, tagged by
+/// its blob, or 404 before the first is made. A shot names the live it
+/// shows; an upload shows none.
+pub fn fragment.cell.fragment.FragmentCell.card_api(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, req: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Viewer)?
+    let .Some(card) = me.cards()?.card else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no card yet: one is taken after each deploy")
+    }
+    let etag = "\"${card.blob}\""
+    let resp = match fragment.cell.serve.not_modified(req, etag, CARD_CACHE)? {
+        .Some(resp) => resp,
+        .None => {
+            let resp = me.stream_blob(card.blob, fragment.core.card.limits.MEDIA_TYPE, .None)?
+            let h = resp.headers_mut()
+            h.set("cache-control", CARD_CACHE) catch { e => fail e.cell() }
+            h.set("x-content-type-options", "nosniff") catch { e => fail e.cell() }
+            resp
+        }
+    }
+    if !card.uploaded() {
+        resp.headers_mut().set("x-fragment-ref", card.live) catch { e => fail e.cell() }
+    }
+    resp
+}
+
+/// `POST /api/f/{name}/card` (editors and up): a shot of the live
+/// again, which the alarm takes as it takes a deploy's, and which
+/// replaces the card, an upload too (`card::Cards::again`). Refused, with
+/// the reason the alarm would give, where no shot is taken: a chat or an
+/// agent, a members-only fragment, an owner who pays for nothing now;
+/// and with nothing deployed, or within a minute of the last ask.
+pub fn fragment.cell.fragment.FragmentCell.again_card(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Editor)?
+    if me.card_page()? is .Err(skip) {
+        let code = match skip {
+            .OwnerPays => fragment.proto.ErrorCode.BudgetUsedUp,
+            .NotAnApp | .MembersOnly => fragment.proto.ErrorCode.InvalidRequest,
+        }
+        fail fragment.cell.error.CellError.new(code, skip.message())
+    }
+    // read after the ledger's answer, as one stretch: a deploy meanwhile is the live asked of
+    let .Some(live) = me.page_version()? else {
+        fail fragment.cell.error.CellError.invalid("nothing is deployed yet: a card is a shot of the live page")
+    }
+    let cards = me.cards()?
+    let before = cards.clone()
+    let asked = cards.again(live, fragment.cell.js.now_ms()) catch { f => fail match f {
+        .TooSoon { wait_ms } => fragment.cell.error.CellError.new(
+            fragment.proto.ErrorCode.RateLimited,
+            "a shot was asked for again within the minute: ask in ${(wait_ms + 999) / 1000} s",
+        ),
+        .Live | .Blob => fragment.cell.error.CellError.host("live is at $live, which is no commit id"),
+    } }
+    if cards != before {
+        me.keep_cards(cards)?
+    }
+    me.schedule()?
+    fragment.cell.json_response.json_response(js.obj([
+        ("ok", js.yes(true)),
+        ("live", shape.of(asked.live)),
+        ("since", shape.of(asked.since)),
+        ("joined", shape.of(asked.joined)),
+    ]))?
+}
+
+/// `PUT /api/f/{name}/card` (editors and up): `bytes`, a JPEG of the
+/// card's size within its cap and whole (`card::check_upload`), is the card until a
+/// shot is asked for again or another is uploaded (`card::Cards::upload`).
+/// An app's alone, members-only or not: an upload needs no visitor.
+pub fn fragment.cell.fragment.FragmentCell.upload_card(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, move bytes: Vec<u8>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Editor)?
+    let kind = me.kind()?
+    fragment.core.card.visit.is_app(kind) catch { skip => fail fragment.cell.error.CellError.invalid(skip.message()) }
+    fragment.core.card.image.check_upload(bytes) catch { f => fail match f {
+        .TooLarge { .. } => fragment.cell.error.CellError.new(fragment.proto.ErrorCode.TooLarge, f.message()),
+        .Empty | .NotJpeg | .Size { .. } | .NotWhole => fragment.cell.error.CellError.invalid(f.message()),
+    } }
+    me.writable()?
+    let (blob, size) = (std.enc.hex_str(std.crypto.sha256(bytes)), bytes.len())
+    me.put_blob_typed(blob, bytes, .Some(fragment.core.card.limits.MEDIA_TYPE))?
+    let cards = me.cards()?
+    let changed = cards.upload(blob, size, fragment.cell.js.now_ms()) catch { _ => fail fragment.cell.error.CellError.host("a checked image's blob is its SHA-256") }
+    if changed {
+        me.keep_cards(cards)?
+        me.event("card.uploaded", "an uploaded card ($size bytes)", js.obj([("blob", shape.of(blob)), ("size", shape.of(size))]))
+    }
+    fragment.cell.json_response.json_response(js.obj([("ok", js.yes(true)), ("blob", shape.of(blob)), ("size", shape.of(size))]))?
+}
+
+/// Why a try got no image, and whether another may.
+pub struct Failure {
+    pub why: str,
+    pub retry: bool,
+}
+
+priv fn Failure.retry(why: str) -> Failure {
+    Failure { why: why.clone(), retry: true }
+}
+
+/// One shot: a Browser Rendering session (`POST /v1/devtools/browser`),
+/// CDP over its WebSocket (`GET /v1/devtools/browser/{id}`), then the
+/// session closed (`DELETE`), as `@cloudflare/puppeteer` speaks to the
+/// binding. Answers whether a session was acquired and then closed
+/// (`None`: none was), the image or why there is none, and what the page
+/// reported (`None` unless it was opened).
+priv fn take(env: worker.Env, page: fragment.core.card.visit.Visit) -> (Option<bool>, Result<Vec<u8>, Failure>, Option<fragment.core.card.heard.Heard>) needs { worker.Host } {
+    let deadline = fragment.cell.js.now_ms() + fragment.core.card.limits.SHOT_TIMEOUT_MS.to_i64()
+    let session = match worker.within(left_ms(deadline), { => try acquire(env) }) {
+        .Some(.Ok(s)) => s,
+        .Some(.Err(f)) => return (.None, .Err(f), .None),
+        // a session may have been made that no one will close: billed as one
+        .None => return (.Some(false), .Err(Failure.retry("Browser Rendering gave no session in time")), .None),
+    }
+    let (image, heard) = match worker.within(left_ms(deadline), { => drive(env, session, page, deadline) }) {
+        .Some(shot) => shot,
+        .None => (Result<Vec<u8>, Failure>.Err(Failure.retry("the shot did not finish in time")), Option<fragment.core.card.heard.Heard>.None),
+    }
+    let closed = (worker.within(left_ms(fragment.cell.js.now_ms() + RELEASE_TIMEOUT_MS), { => release(env, session) }) ?? false)
+    (.Some(closed), image, heard)
+}
+
+/// How long the session's close is waited for.
+priv const RELEASE_TIMEOUT_MS: i64 = 10_000
+
+/// How long `until` is away, or no time: what `worker.within` waits for a
+/// step (one it passes is dropped).
+priv fn left_ms(until: i64) -> u64 needs { worker.Host } {
+    nums.to_u64(until - fragment.cell.js.now_ms()) ?? 0
+}
+
+priv fn acquire(env: worker.Env) -> str needs { worker.Host } fails { Failure } {
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Post)
+    let url = "$BROWSER_HOST/v1/devtools/browser?keep_alive=${fragment.core.card.limits.KEEP_ALIVE_MS}"
+    let req = worker.Request.new_with_init(url, init) catch { e => fail Failure.retry("$e") }
+    let resp = fragment.cell.js.browser_fetch(env.raw(), req) catch { e => fail Failure.retry("no browser: ${e.message()}") }
+    let status = resp.status_code()
+    let text = (resp.text() ?? "")
+    if status != 200 {
+        // a 429 or 5xx passes; anything else is the binding's say, tried again all the same
+        fail Failure.retry("Browser Rendering answered $status to a new session")
+    }
+    let id = ((try js.parse(text)).ok().and_then({ move v => js.at(v, "sessionId").as_str().map({ move x => "$x" }) }) ?? "")
+    if id.is_empty() || id.len() > SESSION_ID_MAX || !base.bytes(id).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' }) {
+        fail Failure.retry("Browser Rendering named no session")
+    }
+    id
+}
+
+/// Closes the session: whether it is known closed (else it is billed to
+/// its inactivity timeout).
+priv fn release(env: worker.Env, session: str) -> bool needs { worker.Host } {
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Delete)
+    let .Ok(req) = try worker.Request.new_with_init("$BROWSER_HOST/v1/devtools/browser/$session", init) else { return false }
+    match (try fragment.cell.js.browser_fetch(env.raw(), req)) {
+        .Ok(resp) => ((resp.status_code()) >= 200 && (resp.status_code()) < 300),
+        .Err(_) => false,
+    }
+}
+
+/// The CDP half: a page target at the viewport, the page opened, its load
+/// waited for (at most `LOAD_TIMEOUT_MS`), `SETTLE_MS` more, then a JPEG
+/// at each of `QUALITIES` until one fits; and what the page reported
+/// meanwhile, once it was opened.
+priv fn drive(env: worker.Env, session: str, page: fragment.core.card.visit.Visit, deadline: i64) -> (Result<Vec<u8>, Failure>, Option<fragment.core.card.heard.Heard>) needs { worker.Host } {
+    let ws = match (try socket(env, session)) {
+        .Ok(ws) => ws,
+        .Err(f) => return (.Err(f), .None),
+    }
+    let events = match (try ws.events()) {
+        .Ok(events) => events,
+        .Err(e) => return (.Err(Failure.retry("$e")), .None),
+    }
+    let heard = fragment.core.card.heard.Heard.hiding(page.view_token)
+    let cdp = Cdp { ws: ws, events, next_id: 0, target_session: .None, loaded: false, opened: false, heard }
+    let out = try shoot(mut cdp, page, deadline)
+    let heard = if cdp.opened { Option.Some(cdp.heard.clone()) } else { Option<fragment.core.card.heard.Heard>.None }
+    let _closed = try ws.close(.Some(1000), .Some("shot"))
+    (out, heard)
+}
+
+/// The session's CDP socket, accepted.
+priv fn socket(env: worker.Env, session: str) -> worker.WebSocket needs { worker.Host } fails { Failure } {
+    let headers = worker.Headers.new()
+    headers.set("upgrade", "websocket") catch { e => fail Failure.retry("$e") }
+    let init = worker.RequestInit.new()
+    init.with_headers(headers)
+    let req = worker.Request.new_with_init("$BROWSER_HOST/v1/devtools/browser/$session", init) catch { e => fail Failure.retry("$e") }
+    let resp = fragment.cell.js.browser_fetch(env.raw(), req) catch { e => fail Failure.retry("no CDP socket: ${e.message()}") }
+    let status = resp.status_code()
+    let ws = (resp.websocket() ?? fail Failure.retry("Browser Rendering answered $status, not a CDP socket"))
+    ws.accept() catch { e => fail Failure.retry("$e") }
+    ws
+}
+
+priv fn shoot(mut cdp: Cdp, page: fragment.core.card.visit.Visit, deadline: i64) -> Vec<u8> needs { worker.Host } fails { Failure } {
+    let target = cdp.call("Target.createTarget", js.obj([("url", js.text("about:blank"))]), deadline)?
+    let target = "${(js.at(target, "targetId").as_str() ?? fail Failure.retry("no page target"))}"
+    let attached = cdp.call("Target.attachToTarget", js.obj([("targetId", shape.of(target)), ("flatten", js.yes(true))]), deadline)?
+    cdp.target_session = .Some("${(js.at(attached, "sessionId").as_str() ?? fail Failure.retry("no target session"))}")
+    let viewport = js.obj([
+        ("width", shape.of(fragment.core.card.limits.VIEWPORT_WIDTH)),
+        ("height", shape.of(fragment.core.card.limits.VIEWPORT_HEIGHT)),
+        ("deviceScaleFactor", shape.of(fragment.core.card.limits.SCALE)),
+        ("mobile", js.yes(false)),
+    ])
+    cdp.call("Emulation.setDeviceMetricsOverride", viewport, deadline)?
+    for domain in ["Page", "Runtime", "Log"] {
+        cdp.call("$domain.enable", js.obj([]), deadline)?
+    }
+    // a link holder's share link, as its `?view=` would have left it: the
+    // origin's HttpOnly cookie (`__Host-` over https, at the origin's
+    // root, as serve.rs sets it), so the page opens at a URL with no token.
+    // Setting a cookie needs no `Network.enable`, whose events would count
+    // toward the shot's messages (`CDP_MESSAGES_MAX`).
+    if page.view_token is .Some(token) {
+        let https = page.url.starts_with("https://")
+        let cookie = js.obj([
+            ("name", shape.of(fragment.core.site.cookie_name(fragment.core.site.VIEW_COOKIE, https, "/"))),
+            ("value", shape.of(token)),
+            ("url", shape.of(page.url)),
+            ("path", js.text("/")),
+            ("httpOnly", js.yes(true)),
+            ("secure", shape.of(https)),
+            ("sameSite", js.text("Lax")),
+        ])
+        let set = cdp.call("Network.setCookie", cookie, deadline)?
+        if js.at(set, "success").as_bool() == .Some(false) {
+            fail Failure.retry("the browser refused the share link's cookie")
+        }
+    }
+    assert !page.url.contains("view=") // a shot opens no URL with the share link in it
+    let opened = cdp.call("Page.navigate", js.obj([("url", shape.of(page.url))]), deadline)?
+    cdp.opened = true
+    if js.at(opened, "errorText").as_str() is .Some(e) {
+        // Chrome's net error names no URL
+        let why = "the page did not open: $e"
+        cdp.heard.keep(fragment.proto.PageErrorKind.Network, why, .None)
+        fail Failure.retry(why)
+    }
+    let load_by = std.num.min(deadline, fragment.cell.js.now_ms() + fragment.core.card.limits.LOAD_TIMEOUT_MS.to_i64())
+    cdp.loads(load_by)?
+    worker.sleep_ms(fragment.core.card.limits.SETTLE_MS)
+    // where it landed: the app's own origin, or a sign-in (gone members
+    // only meanwhile), whose shot is no card of it; tried again, the next
+    // look finds it members only and lets it go (FIN-359)
+    let tree = cdp.call("Page.getFrameTree", js.obj([]), deadline)?
+    fragment.core.card.visit.landed(page.url, (js.at(js.at(js.at(tree, "frameTree"), "frame"), "url").as_str() ?? "")) catch { e => fail Failure.retry(e.message()) }
+    let size = 0u64
+    for quality in fragment.core.card.limits.QUALITIES {
+        let shot = cdp.call("Page.captureScreenshot", js.obj([("format", js.text("jpeg")), ("quality", shape.of(quality)), ("fromSurface", js.yes(true))]), deadline)?
+        let data = (js.at(shot, "data").as_str() ?? fail Failure.retry("the capture held no image"))
+        let bytes = base64.decode(data) catch { _ => fail Failure.retry("the capture was not base64") }
+        if bytes.len() <= fragment.core.card.limits.BYTES_MAX {
+            return bytes
+        }
+        size = bytes.len()
+    }
+    fail Failure { why: (fragment.core.card.image.ImageFault.TooLarge { size }).message(), retry: false }
+}
+
+/// A CDP connection to one browser, flattened: commands to the page target
+/// carry its session.
+priv struct Cdp {
+    priv ws: worker.WebSocket,
+    priv events: worker.EventStream,
+    priv next_id: u64,
+    priv target_session: Option<str>,
+    /// The page target fired its load event.
+    priv loaded: bool,
+    /// The page target was sent to the page, and what it reported.
+    priv opened: bool,
+    priv heard: fragment.core.card.heard.Heard,
+}
+
+/// A CDP connection says at most this many things between a command and
+/// its answer (events of a busy page included): past it, something is off.
+priv const CDP_MESSAGES_MAX: u64 = 10_000
+
+/// The next message, or `None` once `until` passes.
+priv fn Cdp.recv(mut me: Cdp, until: i64) -> Option<std.json.Value> needs { worker.Host } fails { Failure } {
+    let left = until - fragment.cell.js.now_ms()
+    if left <= 0 {
+        return .None
+    }
+    let events = me.events
+    let .Some(next) = worker.within(left.to_u64(), { => try events.next() }) else { return .None }
+    match next {
+        .Ok(.Some(.Message(m))) => {
+            let text = match (m.text(), m.bytes()) {
+                (.Some(text), _) => text.clone(),
+                (.None, .Some(b)) => std.text.from_utf8_lossy(b),
+                (.None, .None) => "",
+            }
+            let v = js.parse(text) catch { _ => fail Failure.retry("CDP said something that is not JSON") }
+            if me.target_session is .Some(target) && js.at(v, "sessionId").as_str() == .Some(target.clone()) {
+                if js.at(v, "method").as_str() == .Some("Page.loadEventFired") { me.loaded = true }
+                me.heard.hear(v)
+            }
+            .Some(v)
+        }
+        .Ok(.Some(.Close(c))) => fail Failure.retry("the CDP socket closed (${c.code()})"),
+        .Err(e) => fail Failure.retry("the CDP socket failed: $e"),
+        .Ok(.None) => fail Failure.retry("the CDP socket ended"),
+    }
+}
+
+/// A command, to the page target once attached; its result.
+priv fn Cdp.call(mut me: Cdp, method: str, move params: std.json.Value, until: i64) -> std.json.Value needs { worker.Host } fails { Failure } {
+    me.next_id += 1
+    let id = me.next_id
+    let msg = js.obj([("id", shape.of(id)), ("method", shape.of(method)), ("params", shape.of(params))])
+    if me.target_session is .Some(s) {
+        js.put(mut msg, "sessionId", shape.of(s))
+    }
+    me.ws.send_with_str(shape.text(msg)) catch { e => fail Failure.retry("$method: $e") }
+    for _ in 0..CDP_MESSAGES_MAX {
+        let .Some(v) = me.recv(until)? else { fail Failure.retry("$method had no answer in time") }
+        if js.at(v, "id").as_u64() == .Some(id) {
+            if v.get_view("error") is .Some(e) {
+                fail Failure.retry("$method: ${(js.at(e, "message").as_str() ?? "refused")}")
+            }
+            return js.at(v, "result").clone()
+        }
+    }
+    fail Failure.retry("$method: no answer in $CDP_MESSAGES_MAX messages")
+}
+
+/// Waits for the page's load until `until`; a page that never loads is
+/// shot as it is then.
+priv fn Cdp.loads(mut me: Cdp, until: i64) needs { worker.Host } fails { Failure } {
+    for _ in 0..CDP_MESSAGES_MAX {
+        if me.loaded || me.recv(until)?.is_none() {
+            return
+        }
+    }
+
+}

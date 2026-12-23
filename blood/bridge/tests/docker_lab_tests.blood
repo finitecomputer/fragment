@@ -1,0 +1,727 @@
+/// What the Docker tests share (`docker_tests` says what they are): the
+/// images built, a container of one and what is asked of it, the platform's
+/// hold and saves, and the image's own events read back from its log.
+namespace fragment.bridge.tests.docker
+
+/// Holds when /var/lib/apt/lists has no package index (its `partial/` and
+/// `lock` may stay).
+const NO_APT_LISTS: str = "! find /var/lib/apt/lists -type f -name '*Packages*' | grep -q ."
+
+/// An install for the session, offline (as the e2e's hermes lane has it):
+/// a package Hermes builds and installs through apt as root, and a program
+/// it puts in /usr/local/bin as root; then both run, on one line.
+const INSTALL: str = r#"d=/tmp/fragment-hello && mkdir -p $d/DEBIAN $d/usr/bin && printf 'Package: fragment-hello\nVersion: 1.0\nArchitecture: all\nMaintainer: e2e <e2e@e2e.test>\nDescription: a package an agent installs\n' > $d/DEBIAN/control && printf '#!/bin/sh\necho hello-from-apt\n' > $d/usr/bin/fragment-hello && chmod 0755 $d $d/DEBIAN $d/usr/bin/fragment-hello && dpkg-deb --build --root-owner-group $d /tmp/fragment-hello.deb > /dev/null && sudo apt-get install -y /tmp/fragment-hello.deb > /dev/null 2>&1 && printf '#!/bin/sh\necho hello-from-usr-local\n' > /tmp/fragment-hi && sudo install -m 0755 /tmp/fragment-hi /usr/local/bin/fragment-hi && echo "$(fragment-hello) $(fragment-hi)""#
+
+fn docker() -> str needs { bridge.All } {
+    os.env("DOCKER") ?? if files.exists("/usr/local/bin/docker") { "/usr/local/bin/docker" } else { "docker" }
+}
+
+/// `docker`, run with `args`.
+fn dockered(args: [str]) -> proc.Output needs { bridge.All } {
+    base.sure((try proc.Command.new(docker()).args(args).output()), "docker runs")
+}
+
+/// What a run of it said on stderr, when it failed.
+fn failed(out: proc.Output, what: str) needs { bridge.All } {
+    if !out.status.success() {
+        fragment.bridge.tests.support.broken<()>("$what: ${std.text.from_utf8_lossy(out.stderr)}")
+    }
+}
+
+/// The repo's root: both images' build context (each carries the fragment
+/// CLI, of the root workspace).
+fn repo_dir() -> str needs { bridge.All } {
+    base.must(paths.parent(fragment.bridge.tests.support.images_dir()), "the repo")
+}
+
+/// Builds `dockerfile` (relative to `context`) as `tag`, once a run (the
+/// tests share it), and checks that `tag` names the image it built.
+/// `--load`: a docker-container builder (`BUILDX_BUILDER`) keeps a build's
+/// result in its own cache otherwise, and the tests would run whatever
+/// `tag` named before. Once: there, `--load` sends the whole image to
+/// Docker on every build, cached or not. How long it took.
+///
+/// The programs of its `build` stage are the ones Blood makes
+/// (`support::programs`).
+fn build(context: str, dockerfile: str, tag: str) -> u64 needs { bridge.All } {
+    if os.env("FRAGMENT_DOCKER_SKIP_BUILD").is_some() {
+        return 0u64
+    }
+    let name = tag.replace(":", "-").replace("/", "-")
+    let took = fragment.bridge.tests.support.once("built-$name", { => "${built(context, dockerfile, tag, name)}" })
+    base.must(nums.read_u64(took), "how long it took")
+}
+
+priv fn built(context: str, dockerfile: str, tag: str, name: str) -> u64 needs { bridge.All } {
+    let image = if dockerfile.contains("stub/") { "stub" } else { "hermes" }
+    let programs = "build=${fragment.bridge.tests.support.programs(image)}"
+    let t = clock.now()
+    let iid = paths.join(fragment.bridge.tests.support.target_tmp(), "$name.iid")
+    let _ = (try files.remove_file(iid))
+    let status = base.sure((try proc.Command.new(docker()).args(["build", "--load", "--platform", fragment.bridge.tests.support.platform(), "--build-context", programs, "-f", dockerfile.clone(), "-t", tag.clone(), "--iidfile", iid.clone(), "."]).current_dir(context).status()), "docker runs")
+    if !status.success() {
+        fragment.bridge.tests.support.broken<()>("docker build $dockerfile")
+    }
+    let made = base.trimmed((files.read_to_string(iid) catch { _ => "" }))
+    let named = dockered(["image", "inspect", tag.clone(), "--format", "{{.Id}}"])
+    if made.is_empty() || base.trimmed(std.text.from_utf8_lossy(named.stdout)) != made {
+        fragment.bridge.tests.support.broken<()>("$tag is not the image docker build $dockerfile made (${base.quoted(made)}): ${std.text.from_utf8_lossy(named.stderr)}")
+    }
+    clock.now() - t
+}
+
+/// The Hermes image's tag (`FRAGMENT_DOCKER_HERMES_TAG`, so two checkouts
+/// on one Docker never build over each other's).
+fn hermes_tag() -> str needs { bridge.All } {
+    os.env("FRAGMENT_DOCKER_HERMES_TAG") ?? "fragment-hermes:test"
+}
+
+fn size(tag: str) -> u64 needs { bridge.All } {
+    let out = dockered(["image", "inspect", tag.clone(), "--format", "{{.Size}}"])
+    nums.read_u64(base.trimmed(std.text.from_utf8_lossy(out.stdout))) ?? 0
+}
+
+struct Container {
+    id: str,
+}
+
+/// Rust runs this when the value goes; here its owner calls it.
+fn Container.drop(me: Container) needs { bridge.All } {
+    // Its log, kept for reading after the test (target/tmp/<id>.log).
+    let short = me.id[..std.num.min(12, me.id.len())]
+    let _ = (try files.write_text(paths.join(fragment.bridge.tests.support.target_tmp(), "container-$short.log"), me.logs()))
+    let _ = (try proc.Command.new(docker()).args(["rm", "-f", me.id.clone()]).output())
+}
+
+/// Where the container runs: Docker as it is, or as Cloudflare Containers
+/// runs an image, where Docker's defaults differ.
+@derive(Copy, Eq)
+enum Runtime {
+    Docker,
+    /// No `/dev/shm` (`--ipc=none`; Docker mounts a 64 MB one in every
+    /// container, Containers none), and no `/.dockerenv`, Docker's marker,
+    /// which Hermes reads as "in a container": to start Chromium with
+    /// `--no-sandbox --disable-dev-shm-usage` (p5, 2026-10-05: the agent's
+    /// browser died for want of `/dev/shm`), and for the rest of its
+    /// container guesses (`hermes::RUNTIME_ENV`). Without it Hermes takes this
+    /// for a host.
+    Hosted,
+}
+
+fn Container.run(tag: str, api: u16, model: u16, extra: [(str, str)]) -> Container needs { bridge.All } {
+    Container.run_on(Runtime.Docker, tag, api, model, extra)
+}
+
+fn Container.run_on(runtime: Runtime, tag: str, api: u16, model: u16, extra: [(str, str)]) -> Container needs { bridge.All } {
+    Container.run_with(runtime, tag, api, model, extra, [])
+}
+
+/// As `run_on`, with more of `docker run`'s own arguments (`--network`).
+fn Container.run_with(runtime: Runtime, tag: str, api: u16, model: u16, extra: [(str, str)], docker_args: [str]) -> Container needs { bridge.All } {
+    let args: Vec<str> = ["run", "-d", "--platform", fragment.bridge.tests.support.platform(), "--add-host", "api.fragment.internal:host-gateway", "--add-host", "model.fragment.internal:host-gateway"]
+    args.push(fragment.bridge.tests.support.marked())
+    args.append_cloned(docker_args.to_vec())
+    if runtime == Runtime.Hosted {
+        // the marker goes before the image's own entrypoint runs, as PID 1
+        args.append_cloned(["--ipc=none", "--entrypoint", "/bin/sh"])
+    }
+    let given: Vec<(str, str)> = [
+        ("FRAGMENT_API", "http://api.fragment.internal:$api"),
+        ("FRAGMENT_MODEL", "http://model.fragment.internal:$model"),
+        ("FRAGMENT_COMPUTER", "computer:00aa"),
+        ("FRAGMENT_IMAGE", tag.clone()),
+    ]
+    given.append_cloned(extra.to_vec())
+    for (k, v) in given {
+        args.push("-e")
+        args.push("$k=$v")
+    }
+    // its screen's port, on a port of this host's loopback (`port`)
+    args.append_cloned(["-p", "127.0.0.1::6080"])
+    args.push(tag.clone())
+    if runtime == Runtime.Hosted {
+        args.append_cloned(["-c", "rm -f /.dockerenv && exec /opt/fragment/bin/hermes-boot pre-init"])
+    }
+    fragment.bridge.tests.support.swept(docker())
+    let out = dockered(args)
+    failed(out, "docker run $tag")
+    Container { id: base.trimmed(std.text.from_utf8_lossy(out.stdout)) }
+}
+
+/// The host's port its `port` is published on.
+fn Container.port(me: Container, port: u16) -> u16 needs { bridge.All } {
+    let text = std.text.from_utf8_lossy(dockered(["port", me.id.clone(), "$port/tcp"]).stdout)
+    for l in text.lines() {
+        if base.rsplit_once(l, ":") is .Some(pair) && nums.read_u16(base.trimmed(pair.1)) is .Some(p) {
+            return p
+        }
+    }
+    fragment.bridge.tests.support.broken("$port is not published: $text")
+}
+
+fn Container.exec(me: Container, cmd: [str]) -> bool needs { bridge.All } {
+    match move (try proc.Command.new(docker()).args(["exec", me.id.clone()]).args(cmd).output()) {
+        .Ok(o) => o.status.success(),
+        .Err(_) => false,
+    }
+}
+
+fn Container.exec_out(me: Container, cmd: [str]) -> str needs { bridge.All } {
+    let out = base.sure((try proc.Command.new(docker()).args(["exec", me.id.clone()]).args(cmd).output()), "docker runs")
+    std.text.from_utf8_lossy(out.stdout)
+}
+
+/// `cmd`'s exit code and what it printed.
+fn Container.exec_code(me: Container, cmd: [str]) -> (i32, str) needs { bridge.All } {
+    let out = base.sure((try proc.Command.new(docker()).args(["exec", me.id.clone()]).args(cmd).output()), "docker runs")
+    (out.status.code() ?? -1, "${std.text.from_utf8_lossy(out.stdout)}${std.text.from_utf8_lossy(out.stderr)}")
+}
+
+/// `save` (a tar of `/data`'s contents) restored as the platform's
+/// restore does before the gate opens: into a `/data` it makes, as the
+/// platform's does. The image has none (a directory of an image layer
+/// cannot be swapped for a restored one, EXDEV under overlayfs), and a
+/// started image's boot makes one only once its pre-init runs, so a
+/// copy that counted on it raced the start.
+fn Container.restore(me: Container, save: str) needs { bridge.All } {
+    if !me.exec(["mkdir", "-p", "/data"]) {
+        fragment.bridge.tests.support.broken<()>("the restore's target")
+    }
+    let from = base.sure((try files.open(save)), "the save")
+    let cp = base.sure((try proc.Command.new(docker()).args(["cp", "-a", "-", "${me.id}:/data"]).stdin(.To { fd: from.raw_fd() }).output()), "docker runs")
+    from.close()
+    failed(cp, "the restore")
+}
+
+/// A container of `tag` that runs nothing but a sleep: a disk to restore
+/// into and check, as a fresh start's is before its gate opens.
+fn Container.idle(tag: str) -> Container needs { bridge.All } {
+    let out = dockered(["run", "-d", fragment.bridge.tests.support.marked(), "--platform", fragment.bridge.tests.support.platform(), "--entrypoint", "/bin/sleep", tag.clone(), "infinity"])
+    failed(out, "docker run $tag")
+    Container { id: base.trimmed(std.text.from_utf8_lossy(out.stdout)) }
+}
+
+fn Container.logs(me: Container) -> str needs { bridge.All } {
+    let out = dockered(["logs", me.id.clone()])
+    "${std.text.from_utf8_lossy(out.stdout)}${std.text.from_utf8_lossy(out.stderr)}"
+}
+
+/// Restarted, its disk kept: as a computer's next start after a deploy
+/// or a sleep finds its `/data`.
+fn Container.restart(me: Container) needs { bridge.All } {
+    failed(dockered(["restart", "-t", "20", me.id.clone()]), "docker restart")
+}
+
+/// Started again after it exited, its filesystem as it was.
+fn Container.start(me: Container) needs { bridge.All } {
+    failed(dockered(["start", me.id.clone()]), "docker start")
+}
+
+/// SIGTERM, as the Computer DO's sleep sends it: how long until it is
+/// gone, and its exit code.
+fn Container.sigterm(me: Container) -> (u64, i64) needs { bridge.All } {
+    let t = clock.now()
+    failed(dockered(["kill", "--signal", "TERM", me.id.clone()]), "docker kill")
+    let out = dockered(["wait", me.id.clone()])
+    (clock.now() - t, nums.read_i64(base.trimmed(std.text.from_utf8_lossy(out.stdout))) ?? -1)
+}
+
+// ---- saves under the hold (docs/computers.md, "The hold") ----
+
+/// The platform's hold of `/data`, as the Computer DO makes it, in a
+/// running container: its answer (`held`, within 20 s) and what it names
+/// as left out.
+fn hold(c: Container) -> Option<Vec<str>> needs { bridge.All } {
+    if !c.exec(["sh", "-c", "rm -f /run/computer/held && mkdir -p /run/computer && touch /run/computer/hold"]) {
+        fragment.bridge.tests.support.broken<()>("the hold")
+    }
+    let t = clock.now()
+    // bounded by the DO's 20 s
+    while clock.now() - t < os.secs(20) {
+        if c.exec(["test", "-e", "/run/computer/held"]) {
+            let said = seq.map(c.exec_out(["cat", "/run/computer/held"]).lines(), { l => base.trimmed(l) })
+            return .Some(seq.keep(said, { l => !l.is_empty() }))
+        }
+        let _ = task.sleep(os.ms(100))
+    }
+    .None
+}
+
+fn unhold(c: Container) needs { bridge.All } {
+    if !c.exec(["rm", "-f", "/run/computer/hold", "/run/computer/held"]) {
+        fragment.bridge.tests.support.broken<()>("the hold let go")
+    }
+}
+
+/// One save, as the Computer DO takes it: `/data` read out whole as a tar
+/// (the DirectoryBackup's archive, on this rung), leaving out what `left_out`
+/// names (anchored patterns, `/` being `/data`, as gitignore reads them).
+/// Its bytes.
+fn save_data(c: Container, left_out: [str], to: str) -> u64 needs { bridge.All } {
+    let args: Vec<str> = ["exec", c.id.clone(), "tar", "-C", "/data", "-cf", "-", "--anchored"]
+    for p in left_out {
+        if !p.starts_with("/") {
+            fragment.bridge.tests.support.broken<()>("our image names exactly what it copied: $p")
+        }
+        args.push("--exclude=.$p")
+    }
+    args.push(".")
+    let out = dockered(args)
+    // 1: a file changed as it was read, which a hot save is
+    if !out.status.success() && out.status.code() != .Some(1) {
+        fragment.bridge.tests.support.broken<()>("tar: ${std.text.from_utf8_lossy(out.stderr)}")
+    }
+    base.sure((try files.write(to, out.stdout)), "the save written")
+    out.stdout.len()
+}
+
+/// A save restored into a fresh container of `tag`, as a wake from the
+/// image and the save does, before its gate: the image's check (its exit
+/// code and what it said), then every SQLite file under `/data` with its
+/// `quick_check`, as the hermes user.
+fn restore_and_check(tag: str, save: str) -> (i32, str, Vec<std.json.Value>) needs { bridge.All } {
+    let c = Container.idle(tag)
+    c.restore(save)
+    let (code, said) = c.exec_code(["/usr/local/bin/computer-check"])
+    let report = c.exec_out(["/command/s6-setuidgid", "hermes", "/opt/fragment/bin/hermes-boot", "sqlite-report", "/data"])
+    c.drop()
+    (code, said, read_lines(report))
+}
+
+/// Each line that is JSON, read.
+fn read_lines(text: str) -> Vec<std.json.Value> {
+    seq.filter_map(text.lines(), { l => (try js.parse(base.trimmed(l))).ok() })
+}
+
+/// The image's events logged since `from` (ms since the epoch), in order.
+fn events_since(logs: str, from: u64) -> Vec<std.json.Value> {
+    seq.keep(read_lines(logs), { e => (js.at(e, "at").as_u64() is .Some(at) && at >= from) })
+}
+
+/// Where the first `name` event in `events` is (and of `agent`, if given).
+fn at_event(events: [std.json.Value], name: str, agent: Option<str>) -> Option<u64> {
+    for (i, e) in seq.numbered(events) {
+        if js.at(e, "event") == js.of(name) && (agent.is_none() || js.at(e, "agent").as_str() == agent) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether `events` hold one named `name`.
+fn has_event(events: [std.json.Value], name: str) -> bool {
+    at_event(events, name, .None).is_some()
+}
+
+/// The turn a message's record asks of `agent` (its `<label>--k3x9`) on its chat.
+fn turn_of(agent: str, chat: str, message: std.json.Value) -> str {
+    fragment.bridge.records.turn_id(agent, chat, "chat", base.must(js.at(message, "seq").as_u64(), "it is there"))
+}
+
+/// Words said by paul on `chat`: the record.
+fn says(fake: fragment.bridge.tests.support.fake.Fake, chat: str, text: str) -> std.json.Value needs { bridge.All } {
+    fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([("text", js.of(text))]))
+}
+
+/// JSON values, as a message prints them.
+fn listed(xs: [std.json.Value]) -> str {
+    std.json.encode(js.list(xs.to_vec()))
+}
+
+/// The Hermes image, running against the fake API and the scripted model,
+/// its agent answering in its chat.
+fn hermes_running(ground: fragment.bridge.tests.support.Stage, model: fragment.bridge.tests.support.model.Model) -> (fragment.bridge.tests.support.fake.Fake, str, Container) needs { bridge.All } {
+    hermes_running_with_modes(ground, model, .None)
+}
+
+fn hermes_running_with_modes(ground: fragment.bridge.tests.support.Stage, model: fragment.bridge.tests.support.model.Model, tier: Option<str>) -> (fragment.bridge.tests.support.fake.Fake, str, Container) needs { bridge.All } {
+    let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+    let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+    if tier is .Some(tier) {
+        fake.with({ mut w =>
+            js.put(mut w.computer, "models", with_modes(js.at(w.computer, "models")))
+            w.put_file("juniper--k3x9", "agent.json", std.bytes.of_str(std.json.encode(js.obj([("tier", js.of(tier)), ("reasoning", js.text("low"))]))))
+        })
+    }
+    let chat = fake.chat("talk", ["juniper"])
+    let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [])
+    within(fake, chat, c, 120_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+    let first = says(fake, chat, "hello")
+    let t = turn_of("juniper--k3x9", chat, first)
+    within(fake, chat, c, 180_000, "Hermes' first reply", { w => ended_turn(w, chat, t) })
+    (move fake, chat, c)
+}
+
+/// The view's models, each listed route with a deep one behind it.
+priv fn with_modes(models: std.json.Value) -> std.json.Value {
+    let models = models.clone()
+    js.put(mut models, "images", js.list([js.text(fragment.bridge.tests.support.model.CHEAP_ID), js.text(fragment.bridge.tests.support.model.ROUTE_FALLBACK_ID), js.text(fragment.bridge.tests.support.model.FALLBACK_ID), js.text("deepseek/deepseek-v4.1-flash")]))
+    let choices = js.items(js.at(models, "choices"))
+    for (tier, deep, fallback) in [("cheap", fragment.bridge.tests.support.model.ROUTE_FALLBACK_ID.clone(), fragment.bridge.tests.support.model.CHEAP_ID.clone()), ("medium", "deepseek/deepseek-v4.1-flash", fragment.bridge.tests.support.model.FALLBACK_ID.clone())] {
+        let at = base.must(choices.find_index({ r => js.word(r, "name") == tier }), "a listed route")
+        let route = choices[at].clone()
+        js.put(mut route, "reasoning", js.text("high"))
+        js.put(mut route, "deep", js.obj([("id", js.of(deep)), ("reasoning", js.text("max")), ("fallback", js.of(fallback))]))
+        choices[at] = route
+    }
+    // a third route, by a name no code knows (FIN-1185)
+    choices.push(js.obj([
+        ("name", js.text(THIRD_ROUTE)),
+        ("private", js.yes(false)),
+        ("id", js.text(THIRD_ID)),
+        ("fallback", js.text(fragment.bridge.tests.support.model.FALLBACK_ID)),
+        ("vision", js.text(fragment.bridge.tests.support.model.FALLBACK_ID)),
+        ("reasoning", js.text("high")),
+    ]))
+    js.put(mut models, "choices", js.list(choices))
+    models
+}
+
+/// The route a third agent.json picks (`hermes_running_with_modes`): a
+/// name no code knows, and its model's id.
+const THIRD_ROUTE: str = "inkling"
+
+const THIRD_ID: str = "inkling-2-small"
+
+/// Says `text` and waits until `done` holds of its turn, which asks its
+/// owner nothing: the turn.
+fn asked(fake: fragment.bridge.tests.support.fake.Fake, chat: str, c: Container, text: str, done: |fragment.bridge.tests.support.fake.World, str| -> bool) -> str needs { bridge.All } {
+    let said = says(fake, chat, text)
+    let turn = turn_of("juniper--k3x9", chat, said)
+    let t = clock.now()
+    // bounded: four minutes
+    loop {
+        if fake.with({ mut w => done(w, turn) }) {
+            return turn
+        }
+        if card_of(fake.seen(), chat, turn).is_some() {
+            lost(c, "${base.quoted(text)} asks its owner nothing; ${told(fake, chat, c)}")
+        }
+        if clock.now() - t >= os.secs(240) {
+            lost(c, "${base.quoted(text)} not done in 240 s; ${told(fake, chat, c)}")
+        }
+        let _ = task.sleep(os.ms(250))
+    }
+}
+
+/// What the tool of `text`'s turn said, as the scripted model quotes it
+/// (`scripted: the tool said: …`).
+fn tool_said(fake: fragment.bridge.tests.support.fake.Fake, chat: str, c: Container, text: str) -> str needs { bridge.All } {
+    let turn = asked(fake, chat, c, text, { w, turn => reply_of(w, chat, turn).is_some() })
+    reply_text(fake.seen(), chat, turn) ?? ""
+}
+
+/// What `chat`'s `work` holds of the turn `t` of that `kind`, in order.
+fn work_of(w: fragment.bridge.tests.support.fake.World, chat: str, kind: str, t: str) -> Vec<std.json.Value> {
+    seq.keep(w.bodies(chat, "work", kind), { b => js.word(b, "turn") == t })
+}
+
+/// The end of the turn `t` of `chat`, once it has ended.
+fn end_of(w: fragment.bridge.tests.support.fake.World, chat: str, t: str) -> Option<std.json.Value> {
+    seq.first(work_of(w, chat, "turn.end", t))
+}
+
+/// The first `name` event of `events`, which `c`'s log must hold.
+fn the_event(c: Container, events: [std.json.Value], name: str) -> std.json.Value needs { bridge.All } {
+    if at_event(events, name, .None) is .Some(i) {
+        return events[i].clone()
+    }
+    lost(c, "no $name; the container said:\n${c.logs()}")
+    .Null
+}
+
+/// Whether the event at `a` came before the one at `b`, both there.
+fn earlier(a: Option<u64>, b: Option<u64>) -> bool {
+    if a is .Some(x) && b is .Some(y) { x < y } else { false }
+}
+
+/// Which agents the bridge runs now, and by which runtime each.
+fn ready_file(c: Container) -> str needs { bridge.All } {
+    c.exec_out(["cat", "/var/lib/fragment-run/agents.json"])
+}
+
+/// Waits for the ready file to say `named`, at most `ms`.
+fn ready_with(c: Container, named: str, ms: u64, why: str) needs { bridge.All } {
+    let t = clock.now()
+    while !ready_file(c).contains(named) {
+        if clock.now() - t >= os.ms(ms) {
+            lost(c, "$why: ${last_lines(c.logs(), 80)}")
+        }
+        let _ = task.sleep(os.ms(200))
+    }
+}
+
+/// Whether `fragment` holds a file at `path`.
+fn is_committed(fake: fragment.bridge.tests.support.fake.Fake, fragment: str, path: str) -> bool {
+    fake.with({ mut w => w.fragments.at(fragment).files.contains(path) })
+}
+
+/// How many times `text` says `words`.
+fn times_in(text: str, words: str) -> u64 {
+    text.split(words).len() - 1
+}
+
+/// Each file `fragment` holds, by path.
+fn files_kept(fake: fragment.bridge.tests.support.fake.Fake, fragment: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (p, _) in fake.seen().fragments.at(fragment).files.entries_view() {
+        out.push(p.clone())
+    }
+    out
+}
+
+/// `bytes` among `chat`'s blobs, by their SHA-256: it.
+fn put_blob(fake: fragment.bridge.tests.support.fake.Fake, chat: str, mime: str, bytes: [u8]) -> str {
+    let sha = fragment.bridge.records.hex(std.crypto.sha256(bytes))
+    fake.with({ mut w =>
+        let spot = w.fragments.held(chat, "it is there")
+        let _ = spot[0].1.blobs.insert(sha.clone(), (mime.clone(), bytes.to_vec()))
+    })
+    sha
+}
+
+/// The images the owner's view says each of `models` reads itself.
+fn sees_images(fake: fragment.bridge.tests.support.fake.Fake, models: [str]) {
+    let ids = js.list(seq.map(models, { m => js.of(m) }))
+    fake.with({ mut w =>
+        let its = js.at(w.computer, "models")
+        js.put(mut its, "images", ids.clone())
+        js.put(mut w.computer, "models", its)
+    })
+}
+
+/// The first message of a person's, of these calls', that says `said`.
+fn heard_in(calls: [fragment.bridge.tests.support.model.Call], said: str) -> Option<std.json.Value> {
+    for call in calls {
+        for m in js.items(js.at(call.body, "messages")) {
+            if js.word(m, "role") == "user" && content_text(m).contains(said) {
+                return .Some(m.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// `hold`, which must answer: what its save leaves out.
+fn holding(c: Container) -> Vec<str> needs { bridge.All } {
+    let answer = hold(c)
+    if answer.is_none() {
+        lost(c, "no answer to the hold; the container said:\n${last_lines(c.logs(), 120)}")
+    }
+    answer ?? []
+}
+
+/// A folder of the tests' own, made anew.
+fn fresh_dir(name: str) -> str needs { bridge.All } {
+    let dir = paths.join(fragment.bridge.tests.support.target_tmp(), name)
+    let _ = (try files.remove_dir_all(dir))
+    base.sure((try files.create_dir_all(dir)), "a folder of its own")
+    dir
+}
+
+/// The model's calls since `from`: each one's last few messages (role,
+/// and the start of its text or its tool calls).
+fn model_saw(model: fragment.bridge.tests.support.model.Model, from: u64) -> str {
+    let calls = model.calls()
+    let out: Vec<str> = []
+    for c in calls[std.num.min(from, calls.len())..] {
+        if c.path.ends_with("/chat/completions") {
+            let messages = js.items(js.at(c.body, "messages"))
+            let last = messages[messages.len().saturating_sub(5)..]
+            let told = seq.map(last, { m => "${js.word(m, "role")}: ${base.first_chars(std.json.encode(js.at(m, "content")), 140)} ${base.first_chars(std.json.encode(js.at(m, "tool_calls")), 140)}" })
+            out.push(std.text.join(told, "\n  "))
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The credentials juniper's computer is given: one, or none; and the
+/// names of the variables they come in.
+fn given_credentials(fake: fragment.bridge.tests.support.fake.Fake, env: [str], credentials: [std.json.Value]) {
+    fake.with({ mut w =>
+        let agents = js.items(js.at(w.computer, "agents"))
+        js.put(mut agents[0], "credentials", js.list(credentials.to_vec()))
+        js.put(mut w.computer, "agents", js.list(agents))
+        if !env.is_empty() {
+            js.put(mut w.computer, "credentialEnv", js.list(seq.map(env, { e => js.of(e) })))
+        }
+    })
+}
+
+/// Which agents have a desktop.
+fn screens_file(c: Container) -> str needs { bridge.All } {
+    c.exec_out(["cat", "/var/lib/fragment-run/screens.json"])
+}
+
+/// Whether the agent `label` has a Hermes profile.
+fn has_profile(c: Container, label: str) -> bool needs { bridge.All } {
+    c.exec(["test", "-d", "/data/hermes/profiles/$label--k3x9"])
+}
+
+/// How often juniper's runtime was read as `runtime`: the boot and the
+/// bridge each say so when it changes (driver.rs, `with_runtimes`).
+fn read_as(c: Container, runtime: str) -> u64 needs { bridge.All } {
+    seq.keep(read_lines(c.logs()), { e => js.word(e, "event") == "agent.runtime" && js.word(e, "agent") == "juniper--k3x9" && js.word(e, "runtime") == runtime }).len()
+}
+
+/// `label`'s SOUL.md in its fragment.
+fn soul(fake: fragment.bridge.tests.support.fake.Fake, label: str, text: str) needs { bridge.All } {
+    fake.with({ mut w => w.put_file("$label--k3x9", "SOUL.md", std.bytes.of_str(text)) })
+}
+
+/// `file` put in `fragment` with no word of it to its followers.
+fn put_quietly(fake: fragment.bridge.tests.support.fake.Fake, fragment: str, file: str, bytes: [u8]) {
+    fake.with({ mut w =>
+        let spot = w.fragments.held(fragment, "it is there")
+        let _ = spot[0].1.files.insert(file.clone(), bytes.to_vec())
+    })
+}
+
+/// Whether the turn `t` of `chat` asks its person to install its runtime.
+fn asks_install(w: fragment.bridge.tests.support.fake.World, chat: str, t: str) -> bool {
+    work_of(w, chat, "turn.prompt", t).any({ p => js.word(p, "prompt") == "install" })
+}
+
+/// Whether the turn `t` of `chat` has ended.
+fn ended_turn(w: fragment.bridge.tests.support.fake.World, chat: str, t: str) -> bool {
+    end_of(w, chat, t).is_some()
+}
+
+/// The first card the turn `t` of `chat` asks with.
+fn card_of(w: fragment.bridge.tests.support.fake.World, chat: str, t: str) -> Option<std.json.Value> {
+    seq.first(work_of(w, chat, "turn.prompt", t))
+}
+
+/// Every reply of the turn `t` of `chat`, in order.
+fn replies_of(w: fragment.bridge.tests.support.fake.World, chat: str, t: str) -> Vec<std.json.Value> {
+    seq.keep(w.bodies(chat, "chat", "reply"), { r => js.word(r, "turn") == t })
+}
+
+/// The first reply of the turn `t` of `chat`.
+fn reply_of(w: fragment.bridge.tests.support.fake.World, chat: str, t: str) -> Option<std.json.Value> {
+    seq.first(replies_of(w, chat, t))
+}
+
+/// Its words.
+fn reply_text(w: fragment.bridge.tests.support.fake.World, chat: str, t: str) -> Option<str> {
+    js.at(reply_of(w, chat, t)?, "text").as_str()
+}
+
+/// What the chat and its `work` hold, and the container's last lines: a
+/// failure's detail.
+fn told(fake: fragment.bridge.tests.support.fake.Fake, chat: str, c: Container) -> str needs { bridge.All } {
+    let w = fake.seen()
+    let records = "chat: ${bodies_listed(w, chat, "chat")}\nwork: ${bodies_listed(w, chat, "work")}"
+    let logs = c.logs()
+    let short = c.id[..std.num.min(12, c.id.len())]
+    let _ = (try files.write_text(paths.join(fragment.bridge.tests.support.target_tmp(), "expired-$short.log"), logs))
+    "the fake holds\n$records\nthe container said:\n${last_lines(logs, 80)}"
+}
+
+priv fn bodies_listed(w: fragment.bridge.tests.support.fake.World, chat: str, channel: str) -> str {
+    listed(seq.map(w.records(chat, channel), { r => js.at(r, "body") }))
+}
+
+/// The last `n` lines of a log.
+fn last_lines(log: str, n: u64) -> str {
+    let lines = log.lines()
+    let from = lines.len() - std.num.min(n, lines.len())
+    std.text.join(lines[from..].to_vec(), "\n")
+}
+
+/// A failure while `c` runs: its log kept and it removed, as Rust's drop
+/// does while a panic unwinds.
+fn lost(c: Container, why: str) needs { bridge.All } {
+    c.drop()
+    fragment.bridge.tests.support.broken<()>(why)
+}
+
+/// An assertion in a function the tests share (an `assert` is a test's
+/// own): a failure while `c` runs, unless `ok`.
+fn holds(c: Container, ok: bool, why: str) needs { bridge.All } {
+    if !ok {
+        lost(c, "$why; the container said:\n${last_lines(c.logs(), 80)}")
+    }
+}
+
+/// Waits up to `ms` for `cond`, failing with what the chat and the
+/// container say.
+fn within(fake: fragment.bridge.tests.support.fake.Fake, chat: str, c: Container, ms: u64, what: str, cond: |fragment.bridge.tests.support.fake.World| -> bool) needs { bridge.All } {
+    let t = clock.now()
+    // bounded by `ms`
+    while !fake.with({ mut w => cond(w) }) {
+        if clock.now() - t >= os.ms(ms) {
+            lost(c, "waited $ms ms for $what; ${told(fake, chat, c)}")
+        }
+        let _ = task.sleep(os.ms(15))
+    }
+}
+
+/// Whether `cond` came to hold within `ms` (Rust: a `timeout` around a
+/// longer `until`, asked whether it ended).
+fn came(fake: fragment.bridge.tests.support.fake.Fake, ms: u64, cond: |fragment.bridge.tests.support.fake.World| -> bool) -> bool needs { bridge.All } {
+    let t = clock.now()
+    // bounded by `ms`
+    while !fake.with({ mut w => cond(w) }) {
+        if clock.now() - t >= os.ms(ms) {
+            return false
+        }
+        let _ = task.sleep(os.ms(15))
+    }
+    true
+}
+
+/// Who wrote the reply of the turn `t` on `chat`.
+fn sayer(w: fragment.bridge.tests.support.fake.World, chat: str, t: str) -> str {
+    let its = seq.keep(w.records(chat, "chat"), { r => js.word(js.at(r, "body"), "turn") == t })
+    js.word(base.must(seq.first(its), "it is there"), "principal")
+}
+
+/// What `fragment`'s `path` holds as committed, or nothing.
+fn committed(w: fragment.bridge.tests.support.fake.World, fragment: str, path: str) -> str {
+    match w.fragments.at(fragment).files.get_view(path) {
+        .Some(b) => std.text.from_utf8_lossy(b[..]),
+        .None => "",
+    }
+}
+
+/// The text of each system message those calls carried.
+fn system_prompts(calls: [fragment.bridge.tests.support.model.Call]) -> Vec<str> {
+    seq.flat_map(calls, { c => seq.map(seq.keep(js.items(js.at(c.body, "messages")), { m => js.word(m, "role") == "system" }), { m => content_text(m) }) })
+}
+
+/// Python in Hermes' own environment, as its gateway runs it (the hermes
+/// user, its home), with `env` added: the JSON of its last line.
+fn hermes_python(c: Container, env: [str], code: str) -> std.json.Value needs { bridge.All } {
+    let cmd: Vec<str> = ["/command/s6-setuidgid", "hermes", "env", "HOME=/data/hermes", "HERMES_HOME=/data/hermes"]
+    cmd.append_cloned(env.to_vec())
+    cmd.append_cloned(["/opt/hermes/.venv/bin/python", "-c", code.clone()])
+    let (code, said) = c.exec_code(cmd)
+    if code != 0 {
+        lost(c, "Hermes' Python: $said")
+    }
+    let last = seq.last(seq.keep(said.lines(), { l => l.starts_with("{") }))
+    if last.is_none() {
+        lost(c, "no JSON from Hermes' Python: $said")
+    }
+    let last = last ?? ""
+    match move (try js.parse(last)) {
+        .Ok(v) => v,
+        .Err(e) => fragment.bridge.tests.support.broken("$e: $last"),
+    }
+}
+
+/// What `c`'s screen port answers `method path` (with `body`, JSON) with:
+/// its status and JSON.
+fn screen_call(c: Container, method: str, path: str, body: Option<std.json.Value>) -> (u16, std.json.Value) needs { bridge.All } {
+    let url = "http://127.0.0.1:${c.port(6080)}$path"
+    let args: Vec<str> = ["-s", "-X", method.clone(), "-w", "\n%{http_code}", url]
+    if body is .Some(b) {
+        args.append_cloned(["-H", "content-type: application/json", "--data-binary", std.json.encode(b)])
+    }
+    let out = base.sure((try proc.Command.new("curl").args(args).output()), "curl runs")
+    let text = std.text.from_utf8_lossy(out.stdout)
+    let (body, code) = base.rsplit_once(text, "\n") ?? ("", "0")
+    let v: std.json.Value = js.parse(body) catch { _ => .Null }
+    (nums.read_u16(base.trimmed(code)) ?? 0, v)
+}

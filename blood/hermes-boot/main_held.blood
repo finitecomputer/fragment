@@ -1,0 +1,301 @@
+namespace fragment.hermes_boot
+
+/// `copy <staging> <db>…`, as the hermes user, under a hold: each database
+/// copied by SQLite's online backup, then the manifest. Prints what it
+/// copied (`{copies, bytes}`).
+pub fn copy(args: Vec<str>) needs { bridge.All } {
+    let staging = first_of(args) ?? fail_boot("copy <staging> <db>…")
+    match (try fragment.hermes_boot.held.copy_all(args[1..args.len()], staging)) {
+        .Ok(m) => {
+            os.line(js.raw_of(js.obj([
+                ("copies", js.of(m.copies.len())),
+                ("bytes", js.of(bytes_of(m))),
+            ])))
+            os.exit<()>(0)
+        }
+        .Err(e) => {
+            os.line("$e")
+            os.exit<()>(1)
+        }
+    }
+}
+
+priv fn bytes_of(m: fragment.hermes_boot.held.Manifest) -> u64 {
+    let sum = 0u64
+    for c in m.copies {
+        sum += c.bytes
+    }
+    sum
+}
+
+/// `move copy|check --ms <bound>`, the image's `/usr/local/bin/computer-move`
+/// (fragment_bridge::moving): run by the platform as root at a sleep that
+/// moves the computer onto a disk. The last hold's copies of its databases
+/// go where `check-restore` would put them back (each live file and its
+/// sidecars, which the save left out, never copied), and the staging
+/// itself never moves: the disk starts as a restore of that save would.
+pub fn move_step(args: Vec<str>) needs { bridge.All } {
+    match (try fragment.hermes_boot.held.move_puts(fragment.hermes_boot.held.DATA, fragment.hermes_boot.held.STAGING)) {
+        .Ok((puts, skip)) => fragment.bridge.moving.step(args, skip, puts),
+        .Err(e) => {
+            // a database kept live this hold: a later sleep's hold copies it
+            if e is .Copy { .. } && first_of(args) == .Some("copy") {
+                fragment.bridge.moving.waits("$e")
+            }
+            os.line(js.raw_of(js.obj([("move", js.text("failed")), ("why", js.of("the held copies: $e"))])))
+            os.exit<()>(1)
+        }
+    }
+}
+
+/// `check-restore`, the image's `/usr/local/bin/computer-check`: run by the
+/// platform as root after it restores `/data`, before the gate opens. The
+/// last hold's copies go back in place, then every database is checked as
+/// the hermes user. Exits 0 when all is whole, `UNUSABLE` when the save is
+/// not, 1 when the check itself failed.
+pub fn check_restore() needs { bridge.All } {
+    let t = os.Instant.now()
+    let put = fragment.hermes_boot.held.put_back(fragment.hermes_boot.held.DATA, fragment.hermes_boot.held.STAGING) catch { e => {
+        os.line("$e")
+        os.exit(if e is .Manifest(_) { UNUSABLE } else { 1 })
+    } }
+    let dbs = fragment.hermes_boot.held.databases(fragment.hermes_boot.held.DATA, [fragment.hermes_boot.held.STAGING, fragment.hermes_boot.hermes.WORK, fragment.hermes_boot.held.SIMPLEX]) catch { e => {
+        os.line("$e")
+        os.exit(1)
+    } }
+    let code: i32 = if dbs.is_empty() {
+        0
+    } else {
+        // as the hermes user: opening a database makes its -wal and -shm as the opener's
+        match (try proc.Command.new("/command/s6-setuidgid").args(["hermes", "$OPT/bin/hermes-boot", "quick-check"]).args(dbs).status()) {
+            .Ok(s) => s.code() ?? 1,
+            .Err(e) => {
+                os.line("quick-check: $e")
+                1
+            }
+        }
+    }
+    fragment.bridge.log.event("restore.checked", js.obj([("putBack", js.of(put.len())), ("databases", js.of(dbs.len())), ("code", js.of(code)), ("ms", js.of(t.elapsed_ms()))]))
+    os.exit<()>(code.to_u8())
+}
+
+/// `quick-check <db>…`: `PRAGMA quick_check` on each; `UNUSABLE` and why
+/// for the first that fails.
+pub fn quick_check(args: Vec<str>) needs { bridge.All } {
+    match (try fragment.hermes_boot.held.quick_check(args)) {
+        .Ok(_) => os.exit<()>(0),
+        .Err(e) => {
+            os.line("$e")
+            os.exit<()>(UNUSABLE)
+        }
+    }
+}
+
+/// `sqlite-report <root>`: every SQLite file under `root` (by its first
+/// bytes), each with its `quick_check`, one JSON line each (the Docker
+/// rung's measure of what a save tore).
+pub fn sqlite_report(args: Vec<str>) needs { bridge.All } {
+    let root = first_of(args) ?? fail_boot("sqlite-report <root>")
+    let files = fragment.hermes_boot.held.sqlite_files(root) catch { e => fail_boot("$e") }
+    for f in files {
+        let checked = try fragment.hermes_boot.held.quick_check([f.clone()])
+        os.line(js.raw_of(js.obj([
+            ("path", js.of(f)),
+            ("ok", js.of(checked.is_ok())),
+            ("why", js.of(checked.err().map({ move e => "$e" }))),
+        ])))
+    }
+    os.exit<()>(0)
+}
+
+/// What pauses while the platform holds the computer: no new round of the
+/// repo sync, the skills install or the agents' reads starts (`paused`),
+/// and the hold's answer waits, a bounded while, for those under way
+/// (`busy`).
+pub struct Quiet {
+    pub paused: std.sync.Atomic<bool>,
+    pub busy: std.sync.Atomic<u64>,
+    /// The holds begun, counted at each one's start: a round that writes
+    /// what a hold copies tells by it whether one began while it ran.
+    pub holds: std.sync.Atomic<u64>,
+}
+
+pub fn Quiet.new() -> Quiet {
+    Quiet { paused: std.sync.Atomic.new(false), busy: std.sync.Atomic.new(0u64), holds: std.sync.Atomic.new(0u64) }
+}
+
+pub fn Quiet.paused(me: Quiet) -> bool {
+    me.paused.load(.SeqCst)
+}
+
+pub fn Quiet.holds(me: Quiet) -> u64 {
+    me.holds.load(.SeqCst)
+}
+
+/// Paused for a hold (each poll of it says so again): a hold begun.
+pub fn Quiet.pause(me: Quiet) {
+    if !me.paused.swap(true, .SeqCst) {
+        let _ = me.holds.fetch_add(1, .SeqCst)
+    }
+}
+
+/// One round under way, counted from here until its `done` (the Rust's
+/// `Busy`, counted while it lives).
+pub fn Quiet.begin(me: Quiet) {
+    let _ = me.busy.fetch_add(1, .SeqCst)
+}
+
+pub fn Quiet.done(me: Quiet) {
+    let before = me.busy.fetch_sub(1, .SeqCst)
+    assert before > 0 // a round is counted once
+}
+
+/// The hold is looked at this often.
+pub const HOLD_POLL_MS: u64 = 100
+/// Rounds under way are waited for this long at most: none writes a
+/// database once the hold is asked (a skills round's prompt refresh,
+/// which does, is skipped under a hold: `spawn_skills`), so the copy goes
+/// on after it.
+pub const QUIET_WAIT_MS: u64 = 8_000
+/// A copy is given this long (the platform waits 20 s for the answer).
+pub const COPY_MS_MAX: u64 = 15_000
+/// A copy that failed is tried again no sooner (within the same hold).
+pub const COPY_RETRY_MS: u64 = 5_000
+
+/// The image's answer to the platform's hold (held.rs): once its bridge
+/// claims nothing (`BRIDGE_HELD`) and the rounds under way are done, each
+/// database under `/data` is copied by SQLite's online backup into the
+/// staging, as the hermes user, and `held` names the live files as what
+/// the save leaves out. A copy that fails answers nothing: the platform
+/// then saves the guest whole, not held. Until it answers, `unheld` says
+/// what it waits on or why its copy failed, which the platform logs with
+/// a hold that goes unanswered (docs/computers.md, "The hold"). Once the
+/// hold goes (the save is done, or the sleep called off) the copies go
+/// too. Looked at every `HOLD_POLL_MS`, for the boot's life.
+pub fn answer_holds(quiet: Quiet, ids: Option<(u32, u32)>) needs { bridge.All } {
+    let since: Option<os.Instant> = .None
+    let failed_at: Option<os.Instant> = .None
+    let said = Unheld { v0: .None }
+    // bounded by the boot's life: one look per HOLD_POLL_MS
+    loop {
+        if !task.sleep(os.ms(HOLD_POLL_MS)) {
+            return
+        }
+        // to its end, as the bridge reads it: one whose removal was lost
+        // holds no longer
+        if !fragment.bridge.marker.held(fragment.hermes_boot.held.HOLD) {
+            if since.is_some() {
+                since = .None
+                quiet.paused.store(false, .SeqCst)
+                failed_at = .None
+                said.say(.None)
+                if (try fragment.hermes_boot.held.clear_staging(fragment.hermes_boot.held.STAGING)) is .Err(e) {
+                    fragment.bridge.log.event("held.staging_failed", js.obj([("error", js.text("$e"))]))
+                }
+            }
+            continue
+        }
+        let first = since ?? os.Instant.now()
+        since = .Some(first)
+        quiet.pause()
+        // answered: the platform clears the answer before it holds again
+        if files.exists(fragment.hermes_boot.held.HELD) || (failed_at is .Some(t) && t.elapsed() < os.ms(COPY_RETRY_MS)) {
+            continue
+        }
+        if !files.exists(fragment.hermes_boot.held.BRIDGE_HELD) {
+            said.say(.Some("waiting for the bridge's answer: a claim of a turn is in flight"))
+            continue
+        }
+        let busy = quiet.busy.load(.SeqCst)
+        if busy > 0 && first.elapsed() <= os.ms(QUIET_WAIT_MS) {
+            said.say(.Some("waiting for $busy rounds under way (the repo sync, the skills install, the agents' read), at most $QUIET_WAIT_MS ms"))
+            continue
+        }
+        said.say(.Some("copying the databases"))
+        let t = os.Instant.now()
+        match (try copy_databases(ids)) {
+            .Ok(Copies { manifest, unnamed, locked }) => {
+                said.say(.None)
+                match (try write_answer(manifest)) {
+                    .Ok(()) => fragment.bridge.log.event("held", js.obj([("copied", js.of(manifest.copies.len())), ("bytes", js.of(bytes_of(manifest))), ("unnamed", js.of(unnamed)), ("locked", js.of(locked)), ("ms", js.of(t.elapsed_ms())), ("sinceHoldMs", js.of(first.elapsed_ms()))])),
+                    .Err(e) => {
+                        failed_at = .Some(os.Instant.now())
+                        said.say(.Some("its answer was not written: $e"))
+                        fragment.bridge.log.event("held.failed", js.obj([("error", js.text("$e"))]))
+                    }
+                }
+            }
+            .Err(why) => {
+                failed_at = .Some(os.Instant.now())
+                said.say(.Some("the copy failed, so no answer (tried again in $COPY_RETRY_MS ms): $why"))
+                fragment.bridge.log.event("held.refused", js.obj([("why", js.of(why.says)), ("ms", js.of(t.elapsed_ms()))]))
+            }
+        }
+    }
+}
+
+/// What `unheld` says now (held.rs `UNHELD`): written whole when it
+/// changes, at most `held::UNHELD_MAX_BYTES`, removed when there is
+/// nothing to say.
+pub struct Unheld { pub v0: Option<str> }
+
+pub fn Unheld.say(mut me: Unheld, move why: Option<str>) needs { bridge.All } {
+    let why = why.map({ move w => fragment.hermes_boot.held.cut(w, fragment.hermes_boot.held.UNHELD_MAX_BYTES) })
+    // said already, unless a new hold's mark cleared it meanwhile
+    if why == me.v0 && (why.is_none() || files.exists(fragment.hermes_boot.held.UNHELD)) {
+        return
+    }
+    let tmp = "${fragment.hermes_boot.held.UNHELD}.tmp"
+    let done = match why {
+        .Some(w) => try {
+            files.write_text(tmp, w)?
+            files.rename(tmp, fragment.hermes_boot.held.UNHELD)?
+        },
+        .None => try files.remove_file(fragment.hermes_boot.held.UNHELD),
+    }
+    if done is .Err(e) && !(why.is_none() && e.kind is .NotFound) {
+        fragment.bridge.log.event("held.unheld_failed", js.obj([("error", js.text("$e"))]))
+    }
+    me.v0 = why
+}
+
+/// What a child said, trimmed, its first `chars` characters.
+pub fn said_in(bytes: [u8], chars: u64) -> str {
+    fragment.hermes_boot.bots.first_chars(base.trimmed(std.text.from_utf8_lossy(bytes)), chars)
+}
+
+/// What one hold copied: the manifest, and the databases it kept hot, as
+/// the save keeps any other file (`unnamed`: named by no pattern the
+/// platform takes; `locked`: held locked by their owner through the copy).
+pub struct Copies {
+    pub manifest: fragment.hermes_boot.held.Manifest,
+    pub unnamed: Vec<str>,
+    pub locked: Vec<str>,
+}
+
+/// Every database under `/data` the answer can name, copied into a
+/// staging made anew, as the hermes user.
+pub fn copy_databases(ids: Option<(u32, u32)>) -> Copies needs { bridge.All } fails { base.Oops } {
+    let (data, staging) = (fragment.hermes_boot.held.DATA, fragment.hermes_boot.held.STAGING)
+    let found = fragment.hermes_boot.held.databases(data, [staging.clone(), fragment.hermes_boot.hermes.WORK, fragment.hermes_boot.held.SIMPLEX]) catch { e => fail base.oops("$e") }
+    let (dbs, unnamed): (Vec<str>, Vec<str>) = seq.parted(found, { db => fragment.hermes_boot.held.nameable(data, db) })
+    fragment.hermes_boot.held.make_staging(staging, ids) catch { e => fail base.oops("$e") }
+    let run = proc.Command.new("/command/s6-setuidgid").args(["hermes", "$OPT/bin/hermes-boot", "copy"]).arg(staging).args(dbs)
+    let out = (run.output_within(os.ms(COPY_MS_MAX)) catch { e => fail base.oops("$e") }) ?? fail base.oops("no copy within $COPY_MS_MAX ms")
+    if !out.status.success() {
+        fail base.oops(said_in(out.stdout, 300))
+    }
+    let manifest = (fragment.hermes_boot.held.read_manifest(data, staging) catch { e => fail base.oops("$e") }) ?? fail base.oops("the copy wrote no manifest")
+    let copied = sorted.Set.of(seq.map(manifest.copies, { c => c.path.clone() }))
+    assert copied.len() == manifest.copies.len() && manifest.copies.all({ c => dbs.any({ d => d == c.path }) }) // a manifest names each database it was asked for at most once
+    let locked = seq.keep(dbs, { d => !copied.contains(d) })
+    Copies { manifest, unnamed, locked }
+}
+
+/// `held`, whole: exactly what was copied, which the save leaves out.
+pub fn write_answer(manifest: fragment.hermes_boot.held.Manifest) needs { bridge.All } fails { base.Oops } {
+    let tmp = "${fragment.hermes_boot.held.HELD}.tmp"
+    files.write_text(tmp, fragment.hermes_boot.held.answer_with_caches(fragment.hermes_boot.held.DATA, manifest.copies)) catch { e => fail base.oops("$e") }
+    files.rename(tmp, fragment.hermes_boot.held.HELD) catch { e => fail base.oops("$e") }
+}
+

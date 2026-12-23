@@ -1,0 +1,2 @@
+/// Written by templates_build.
+Package { name: "fragment.templates_embed_platform", caps: [], deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }] }

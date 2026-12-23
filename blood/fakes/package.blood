@@ -1,0 +1,4 @@
+/// Local stand-ins for the services the platform calls: code.storage,
+/// Workers AI, WorkOS, an OpenID Connect provider, a web push service, and a
+/// computer swap's provider APIs. Ported from `crates/fakes`.
+Package { name: "fragment.fakes", deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }, Dep { name: "fragment.os", source: .Path { path: "../os" }, allow_ffi: true }, Dep { name: "fragment.native", source: .Path { path: "../native" }, allow_ffi: true }, Dep { name: "fragment.proto", source: .Path { path: "../proto" } }, Dep { name: "fragment.core", source: .Path { path: "../core" }, allow_ffi: true }, Dep { name: "fragment.nip98", source: .Path { path: "../nip98" } }, Dep { name: "fragment.crypto", source: .Path { path: "../crypto" } }, Dep { name: "fragment.formats", source: .Path { path: "../formats" } }], ffi: Ffi {} }

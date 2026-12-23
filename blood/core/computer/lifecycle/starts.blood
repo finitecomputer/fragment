@@ -1,0 +1,273 @@
+/// Its starts and lives: a start made or owed, one that fails (tried again
+/// after a pause, then "won't wake" until its owner asks or the pause
+/// passes), a life's beginning and end, and whether a start's guest is alive.
+namespace fragment.core.computer.lifecycle.starts
+
+/// Starts of this wake that failed in a row.
+pub fn fragment.core.computer.lifecycle.Lifecycle.failures(me: fragment.core.computer.lifecycle.Lifecycle) -> u32 {
+    me.failures
+}
+
+/// Whether its owner's restart of start `asked` (0: whatever runs) is
+/// one to make: it names its newest start, the one that runs, starts,
+/// sleeps, slept or would not start, or a life the platform took
+/// since it slept (`mint`), which a page may have read instead. A
+/// restart of an earlier one was made already (the same press, asked
+/// again): nothing now.
+pub fn fragment.core.computer.lifecycle.Lifecycle.restarts(me: fragment.core.computer.lifecycle.Lifecycle, asked: u64) -> bool {
+    asked == 0 || asked == me.generation || (me.minted_past is .Some(slept) && (asked >= slept && asked < me.generation))
+}
+
+pub fn fragment.core.computer.lifecycle.Lifecycle.start(mut me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    me.minted_past = .None
+    me.generation += 1
+    // whatever started it, a start owed or a retry is made (`Asleep`'s
+    // `retry` goes with the phase)
+    me.ready = false
+    me.phase = fragment.core.computer.lifecycle.Phase.Starting { generation: me.generation, since_ms: now_ms, destroying: false }
+    step.actions.push(fragment.core.computer.lifecycle.event.Action.Start { generation: me.generation })
+}
+
+/// A start came up: a life begins, saved from here on.
+pub fn fragment.core.computer.lifecycle.Lifecycle.begin_life(mut me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64) {
+    me.saving = .None
+    me.save_due_ms = .None
+    me.busy_since_ms = (if (me.keepalives > 0) { .Some(now_ms) } else { .None })
+    me.save_asked_ms = now_ms
+    me.save_failures = 0
+    me.unsaved_since_ms = .None
+    me.unmetered = .None
+    me.restore_fallbacks = 0
+    me.failing = .None
+    // its /data is the save it came up from; a socket open as it came
+    // up is work under way
+    me.kept_ms = now_ms
+    me.worked_ms = if me.open() { now_ms } else { 0 }
+    me.changed_ms = .Some(me.worked_ms)
+    // a tab's use is its life's: none of an earlier one counts here
+    me.tab_used_ms = 0
+    me.used_since_ms = .None
+}
+
+/// Something was done on this life: a keepalive or a port tab opened or
+/// closed, or a record or a join woke it. A socket that stays open across
+/// a save is not: the lifecycle can count one open that its guest let go
+/// of (a close lost across a deploy kept a keepalive counted open for 14
+/// hours on the preview, 2026-10-23), and a turn really running at a
+/// stop is ended as lost in its own chat.
+pub fn fragment.core.computer.lifecycle.Lifecycle.worked(mut me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64) {
+    if me.ready {
+        me.worked_ms = std.num.max(me.worked_ms, now_ms)
+    }
+}
+
+/// This life ran something that may change its files: a keepalive
+/// opened or closed (a turn), or a person used a port tab. Always work
+/// too (`worked`), never the other way: a tab's opening, or a record's
+/// wake, changes nothing by itself.
+pub fn fragment.core.computer.lifecycle.Lifecycle.changed(mut me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64) {
+    if me.ready {
+        me.changed_ms = .Some(std.num.max(me.changed_ms(), now_ms))
+    }
+}
+
+/// When this life last ran something that may change its files (its
+/// work's time, in a lifecycle stored before that was kept).
+priv fn fragment.core.computer.lifecycle.Lifecycle.changed_ms(me: fragment.core.computer.lifecycle.Lifecycle) -> i64 {
+    (me.changed_ms ?? me.worked_ms)
+}
+
+/// The running start's container is gone: if it came up, that was a
+/// life, and it ended `by` this. A sleep's container that went before
+/// the sleep stopped it (it died as it was held or saved) stopped on its
+/// own: an exit.
+pub fn fragment.core.computer.lifecycle.Lifecycle.end_life(mut me: fragment.core.computer.lifecycle.Lifecycle, by: fragment.proto.computer.LifeEnd, now_ms: i64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    let stopped = (me.saving is .Some(.Stop { .. }))
+    let by = if by == fragment.proto.computer.LifeEnd.Sleep && !stopped { fragment.proto.computer.LifeEnd.Exit } else { by }
+    let saved = by == fragment.proto.computer.LifeEnd.Sleep && (me.saving is .Some(.Stop { saved: true, .. }))
+    me.life_ended(by, saved, now_ms, mut step)
+}
+
+/// The running start, if it came up, was a life that ended `by` this
+/// (`saved`: a sleep whose newest save holds all it did).
+priv fn fragment.core.computer.lifecycle.Lifecycle.life_ended(mut me: fragment.core.computer.lifecycle.Lifecycle, by: fragment.proto.computer.LifeEnd, saved: bool, now_ms: i64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    if std.mem.take(mut me.ready) {
+        assert step.ended.is_none() // one event ends one life
+        let restarting = (me.phase is .Sleeping { restarting: true, .. })
+        let unheard = me.tab_unheard_ms(now_ms)
+        let (quiet, unchanged) = (me.quiet(now_ms), me.kept_ms > 0 && std.num.max(me.changed_ms(), unheard) < me.kept_ms)
+        assert !quiet || unchanged // a life nothing was done on changed nothing
+        step.ended = .Some(fragment.core.computer.lifecycle.event.Ended { generation: me.generation, by, saved, at_ms: now_ms, restart: restarting && by == fragment.proto.computer.LifeEnd.Sleep, quiet, unchanged })
+    }
+}
+
+/// Nothing was done on this life since its newest save that worked, or
+/// since it came up when it has none, as far as was heard by `now`:
+/// what it ran is in that save.
+priv fn fragment.core.computer.lifecycle.Lifecycle.quiet(me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64) -> bool {
+    me.kept_ms > 0 && std.num.max(me.worked_ms, me.tab_unheard_ms(now_ms)) < me.kept_ms
+}
+
+/// The latest a person's use of an open port tab, not heard yet, may
+/// have reached its container by `now`: a use is heard
+/// `TAB_USED_EVERY_MS` after the last one heard at most (cell/entry.mjs),
+/// or with its tab's close, and one its container took with it as it
+/// stopped never is. 0 with no tab open, or none used.
+priv fn fragment.core.computer.lifecycle.Lifecycle.tab_unheard_ms(me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64) -> i64 {
+    if me.tabs > 0 && me.tab_used_ms > 0 {
+        std.num.min(now_ms, me.tab_used_ms + fragment.core.computer.limits.TAB_USED_EVERY_MS)
+    } else {
+        0
+    }
+}
+
+/// Whether its container, stopped now though nothing asked, ends a sleep
+/// and not a crash: a life that came up, awake, no keepalive open (a
+/// port tab open holds nothing: its use since its save is work), no save
+/// under way, a save it made since it was last awake (`Awake`'s
+/// `since_ms`) holds all it did (`quiet`, a tab's use not heard yet
+/// counted done), and no record or join woke
+/// it that its guest has not taken up (`owed_ms`). A host stops
+/// containers for its own reasons (its maintenance, a node short of
+/// memory); stopped so, such a computer loses nothing and leaves nothing
+/// it was asked to do undone. A wake not taken up is work no save holds
+/// (a message that came between a turn's end and its save), and a life
+/// with no save of its own may have been woken for work it has not
+/// begun, so either stop stays a crash, started again while that wake
+/// holds it.
+pub fn fragment.core.computer.lifecycle.Lifecycle.idle_and_kept(me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64) -> bool {
+    let .Awake { since_ms, .. } = me.phase else { return false }
+    me.ready && !me.open() && me.saving.is_none() && me.quiet(now_ms) && me.kept_ms > since_ms && me.owed_ms.is_none()
+}
+
+/// Its container stopped unasked while it was idle and kept
+/// (`idle_and_kept`): a sleep its newest save made, no strike, and
+/// nothing holds it awake (the hold after its last work, or a wake's, is
+/// let go as its own idle sleep would have let it go), so its next want
+/// wakes it from that save. Always on, it is wanted still: it starts
+/// again, as after its owner's sleep of it.
+pub fn fragment.core.computer.lifecycle.Lifecycle.slept_unasked(mut me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    assert me.idle_and_kept(now_ms) // only an idle computer whose work is kept sleeps unasked
+    me.held_until_ms = now_ms
+    me.life_ended(fragment.proto.computer.LifeEnd.Sleep, true, now_ms, mut step)
+    me.gone(now_ms, mut step)
+}
+
+/// A start that did not come up: tried again after a pause, or given
+/// up on.
+pub fn fragment.core.computer.lifecycle.Lifecycle.failed(mut me: fragment.core.computer.lifecycle.Lifecycle, move why: str, now_ms: i64) {
+    me.failures += 1
+    me.phase = if me.failures >= fragment.core.computer.limits.STARTS_FAILED_MAX {
+        fragment.core.computer.lifecycle.Phase.Failed { why, since_ms: now_ms }
+    } else {
+        fragment.core.computer.lifecycle.Phase.Asleep { retry: .Some(fragment.core.computer.lifecycle.Retry { at_ms: now_ms + (fragment.core.computer.limits.RETRY_PAUSE_MS << (me.failures - 1).to_i64()), owed: false }) }
+    }
+}
+
+/// The container is gone: meter what it was awake, and start it again
+/// if something still wants it. Every socket into it went with it (a
+/// tab that comes back opens again, and wakes it), and so did any save
+/// under way.
+pub fn fragment.core.computer.lifecycle.Lifecycle.gone(mut me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64, mut step: fragment.core.computer.lifecycle.event.Step) {
+    me.meter(now_ms, mut step)
+    let owed = (me.phase is .Sleeping { owes_start: true, .. })
+    me.phase = fragment.core.computer.lifecycle.Phase.ASLEEP
+    me.keepalives = 0
+    me.tabs = 0
+    me.saving = .None
+    me.save_due_ms = .None
+    me.busy_since_ms = .None
+    // metered above, its unsaved window passed over: it ends here
+    me.unsaved_since_ms = .None
+    me.unmetered = .None
+    me.failing = .None
+    me.save_failures = 0
+    // a start owed is due now, made by the alarm that asks for it (or
+    // by a wake that comes first: `start_due`), never in what is left
+    // of the invocation that saw it go, a request's or an alarm's: a
+    // Durable Object's alarm runs for 15 minutes at most, and a sleep's
+    // steps take most of one, as a failed restore's start does
+    // (`limits::ALARM_WALL_MS`)
+    if owed || me.wanted(now_ms) {
+        me.phase = fragment.core.computer.lifecycle.Phase.Asleep { retry: .Some(fragment.core.computer.lifecycle.Retry { at_ms: now_ms, owed: true }) }
+    }
+}
+
+/// Whether a start is due at `now_ms` (asleep, its retry's pause or a
+/// start owed come): an alarm makes it, or a wake that comes first.
+pub fn fragment.core.computer.lifecycle.Lifecycle.start_due(me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64) -> bool {
+    (me.phase is .Asleep { retry: .Some(r) } && now_ms >= r.at_ms)
+}
+
+/// The start due while asleep, if one is: made by the alarm (or a
+/// request) once due, if owed or something still wants it.
+pub fn fragment.core.computer.lifecycle.Lifecycle.retry(me: fragment.core.computer.lifecycle.Lifecycle) -> Option<fragment.core.computer.lifecycle.Retry> {
+    match me.phase {
+        .Asleep { retry } => retry,
+        _ => .None,
+    }
+}
+
+/// Whether its owner is told it is starting at `now_ms`: a start under
+/// way, or one owed and due (`start_due`), which its alarm makes at once
+/// (or a request before it). An owner's restart answers once its save is
+/// done or failed and its start is owed: `starting`, on every path, its
+/// generation the start it restarted until the alarm's start is made.
+pub fn fragment.core.computer.lifecycle.Lifecycle.starting(me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64) -> bool {
+    (me.phase is .Starting { .. }) || (me.start_due(now_ms) && (me.retry() is .Some(r) && (r.owed || me.wanted(now_ms))))
+}
+
+/// The phase its owner's view says at `now_ms` (`ComputerView::phase`);
+/// its owner's open pages are told each time it changes, as a start
+/// under way is what a chat waiting on its agent says.
+pub fn fragment.core.computer.lifecycle.Lifecycle.shown(me: fragment.core.computer.lifecycle.Lifecycle, now_ms: i64) -> fragment.proto.computer.ComputerPhase {
+    match me.phase {
+        _ if me.starting(now_ms) => fragment.proto.computer.ComputerPhase.Starting,
+        .Asleep { .. } => fragment.proto.computer.ComputerPhase.Asleep,
+        .Starting { .. } => fragment.proto.computer.ComputerPhase.Starting,
+        .Awake { .. } => fragment.proto.computer.ComputerPhase.Awake,
+        .Sleeping { .. } => fragment.proto.computer.ComputerPhase.Sleeping,
+        .Failed { .. } => fragment.proto.computer.ComputerPhase.WontWake,
+    }
+}
+
+/// The start under way that has planned nothing yet (`Saves::start_from`
+/// names none for it): it is still making sure the container before it is
+/// gone (the cell's `earlier_runs`, its first step), so a container that
+/// runs now is that one, never its own. A new isolate reports such a start
+/// held up (`Event::StartBlocked`) rather than take that container over as
+/// its own, and a port's request is not passed to it.
+pub fn unplanned_start(life: fragment.core.computer.lifecycle.Lifecycle, saves: fragment.core.computer.saves.Saves) -> Option<u64> {
+    match life.phase {
+        .Starting { generation, destroying: false, .. } if saves.start_from(generation).is_none() => .Some(generation),
+        _ => .None,
+    }
+}
+
+/// What a start knows of its guest as it waits for it (`alive`).
+@derive(Copy, Eq)
+pub enum Alive {
+    /// Its guest read its view since the container started: it is up.
+    Heard,
+    /// Not yet, and its wait has time left.
+    Waiting,
+    /// Its wait ran out unheard: a container that came up dead (#362).
+    Dead,
+}
+
+/// Whether the guest of a start is alive at `now_ms`: the container started
+/// at `started_ms`; the guest last read its own view at `heard_ms` (whose
+/// guest it was: a read before the start was a container before it); and
+/// the start's wait for it, `bound_ms` long, began at `waiting_ms`, once the
+/// DO had done its own steps. A read after the start counts however early,
+/// one before the wait included: the guest reads its view as it starts.
+pub fn alive(heard_ms: Option<i64>, started_ms: i64, waiting_ms: i64, now_ms: i64, bound_ms: i64) -> Alive {
+    assert started_ms <= waiting_ms && waiting_ms <= now_ms // a start waits after it started, and time runs forward
+    assert bound_ms > 0 // a wait is bounded
+    match heard_ms {
+        .Some(at) if at >= started_ms => Alive.Heard,
+        _ if now_ms - waiting_ms >= bound_ms => Alive.Dead,
+        _ => Alive.Waiting,
+    }
+}
+

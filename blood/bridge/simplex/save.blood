@@ -1,0 +1,390 @@
+/// A door's save: SimpleX's two databases and the runner's own state, as
+/// one packed file its door keeps (docs/computers.md, "F: messengers
+/// outside the computer"). The core never stops for one: each database is
+/// copied by SQLite's online backup while it runs, which is why both run in
+/// WAL mode (`wal`). Its format is shared: a door's runner makes and
+/// restores its saves with it (images/simplex-door), and a computer's
+/// bridge makes a door's first save of a link it hands over. When a door's
+/// save is due is the door's own (images/simplex-door save.rs `Due`).
+namespace fragment.bridge.simplex.save
+
+/// The core's databases under `-d <dir>/sx`, the chat's first.
+pub const DBS: [str; 2] = ["sx_chat.db", "sx_agent.db"]
+/// The runner's own state, in the same save: rolled back with them.
+pub const STATE: str = "door.json"
+priv const MAGIC: str = "SXD1"
+/// A save's files together, at most: a restore unpacks no more (a save is
+/// the door's, but a gzip bomb fills a 256 MiB container all the same), and
+/// a save is not made of more. Measured: 1.7–2.8 MB with a day's messages
+/// (the core's own expiry, `wire::Cmd::ExpireDay`, keeps them to a day).
+pub const UNPACKED_MAX_BYTES: u64 = 64 * 1024 * 1024
+/// gzip's fastest level: on a `lite` container (1/16 vCPU) level 6 took
+/// 1.3 s a save during a burst and level 1 0.2 s (measured, preview,
+/// 2026-11-18), and the core needs that CPU for the messages themselves.
+priv const GZIP_LEVEL: u8 = 1
+/// How long a copy waits for the core's writer (WAL: only at a checkpoint).
+pub const BUSY_MS: u64 = 10_000
+
+@derive(Eq)
+pub enum SaveError {
+    /// The databases or the save's file, as SQLite or the disk said.
+    Io(str),
+    /// Past `UNPACKED_MAX_BYTES`: never made, never unpacked.
+    TooLarge(u64),
+    /// Not a save this runner made: no gzip, no `SXD1`, cut short, or a
+    /// file it never packs.
+    Corrupt(str),
+}
+
+impl Show for SaveError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Io(e) => out.push("$e"),
+            .TooLarge(n) => out.push("$n bytes, past the save's $UNPACKED_MAX_BYTES"),
+            .Corrupt(e) => out.push("not a door's save: $e"),
+        }
+    }
+}
+
+priv fn io<E: Show>(e: E) -> SaveError {
+    SaveError.Io("$e")
+}
+
+/// Each database in WAL mode before the core opens it; one that is not
+/// there yet is made empty with `auto_vacuum = FULL`, so what the core's
+/// expiry deletes leaves the file (and every save) smaller.
+///
+/// Why WAL: the core sets no journal mode, so SQLite's rollback journal,
+/// in which a reader's lock (a save's copy) fails the core's COMMIT. Its
+/// store's busy loop then begins again inside the failed transaction
+/// ("cannot start a transaction within a transaction") on every later
+/// command, for good (simplexmq's `withImmediateTransaction`, its
+/// `busy_timeout` 100 ms; seen in the spike's first local kill and
+/// restore). In WAL mode a reader never blocks the writer.
+pub fn wal(dir: str) needs { bridge.All } fails { SaveError } {
+    for db in DBS {
+        let mode = walled(paths.join(dir, db)) catch { e => fail io(e) }
+        assert mode == "wal" // {db} is in WAL mode before the core opens it
+    }
+}
+
+priv fn walled(path: str) -> str needs { bridge.All } fails { rusqlite.Error } {
+    let fresh = !files.exists(path)
+    let c = rusqlite.Connection.open(path)?
+    defer { let _ = try c.close() }
+    if fresh {
+        c.execute_batch("PRAGMA auto_vacuum = FULL;")?
+    }
+    let mode: str = c.query_row("PRAGMA journal_mode = WAL", [])?.get(0)?
+    if fresh {
+        // a page written, so the new file says WAL before the core reads it
+        c.execute_batch("CREATE TABLE door_wal (x); DROP TABLE door_wal;")?
+    }
+    mode
+}
+
+/// A consistent copy of `source` at `target`, by SQLite's online backup: its
+/// pages copied as they are, in one step, in a read transaction the core's
+/// writer goes on beside. `VACUUM INTO` rebuilt every b-tree, about 4x the
+/// CPU at 1/16 of a vCPU (measured locally: 150–200 ms against 40 ms for
+/// both databases).
+pub fn copy(source: str, target: str) needs { bridge.All } fails { SaveError } {
+    let _ = try files.remove_file(target)
+    copied(source, target) catch { e => fail io(e) }
+}
+
+priv fn copied(source: str, target: str) needs { bridge.All } fails { rusqlite.Error } {
+    let c = rusqlite.Connection.open_with_flags(source, rusqlite.OpenFlags.SQLITE_OPEN_READ_ONLY.with(rusqlite.OpenFlags.SQLITE_OPEN_NO_MUTEX))?
+    defer { let _ = try c.close() }
+    c.busy_timeout(os.ms(BUSY_MS))?
+    c.backup(rusqlite.MAIN_DB, target)?
+}
+
+/// Each database in `dir` whole, as a stopped core left it: opened for
+/// writing, so a journal its last transaction left is rolled back, and
+/// checked (`quick_check`). A handover's first step (a computer's link
+/// handed to its door): `copy` reads them read-only.
+pub fn settle(dir: str) needs { bridge.All } fails { SaveError } {
+    for db in DBS {
+        let path = paths.join(dir, db)
+        if !files.is_file(path) {
+            fail SaveError.Corrupt("no $db")
+        }
+        match (try quick_checked(path)) {
+            .Ok(ok) if ok == "ok" => {}
+            .Ok(said) => fail SaveError.Corrupt("$db: $said"),
+            .Err(e) => fail sqlite(e).within(db),
+        }
+    }
+}
+
+priv fn quick_checked(path: str) -> str needs { bridge.All } fails { rusqlite.Error } {
+    let c = rusqlite.Connection.open_with_flags(path, rusqlite.OpenFlags.SQLITE_OPEN_READ_WRITE)?
+    defer { let _ = try c.close() }
+    c.busy_timeout(os.ms(BUSY_MS))?
+    c.query_row("PRAGMA quick_check(1)", [])?.get(0)?
+}
+
+/// The order a save copies the databases in: the agent's, then the chat's.
+/// The core commits a message to its chat database before its agent
+/// acknowledges it to the server (and lets it go), so a chat copy made
+/// after the agent's holds every message that copy has let go. The other
+/// way round, a message taken between the two copies is in neither.
+priv const COPY_ORDER: [str; 2] = ["sx_agent.db", "sx_chat.db"]
+
+/// The bytes a save's files take unpacked: its magic, then each file's
+/// name and length framing and its bytes. One measure for `make`, `pack`
+/// and `unpack`, so a save that packs always unpacks.
+priv fn framed(of: [(u64, u64)]) -> u64 {
+    let n = MAGIC.len()
+    for (name, len) in of {
+        n += 2 + name + 8 + len
+    }
+    n
+}
+
+/// The save: `state` first, then each database copied into `work`
+/// (`COPY_ORDER`) and packed. The state is read before the copies, so what
+/// it says (its cursor, its mark) the databases after it already hold.
+pub fn make(dir: str, work: str, state: [u8]) -> Vec<u8> needs { bridge.All } fails { SaveError } {
+    make_within(dir, work, state, UNPACKED_MAX_BYTES)?
+}
+
+priv fn make_within(dir: str, work: str, state: [u8], max: u64) -> Vec<u8> needs { bridge.All } fails { SaveError } {
+    files.create_dir_all(work) catch { e => fail io(e) }
+    let held: Vec<(str, Vec<u8>)> = [(STATE, state.to_vec())]
+    for db in COPY_ORDER {
+        let target = paths.join(work, db)
+        copy(paths.join(dir, db), target)?
+        // measured before it is read: a database past the bound is never
+        // held in memory
+        let len = (files.metadata(target) catch { e => fail io(e) }).len
+        let sizes = held.map({ pair => (pair.0.len(), pair.1.len()) })
+        sizes.push((db.len(), len))
+        let total = framed(sizes)
+        if total > max {
+            let _ = try files.remove_file(target)
+            fail SaveError.TooLarge(total)
+        }
+        let bytes = files.read(target) catch { e => fail io(e) }
+        let _ = try files.remove_file(target)
+        held.push((db.clone(), bytes))
+    }
+    pack_within(held, max)?
+}
+
+priv fn pack(of: [(str, Vec<u8>)]) -> Vec<u8> fails { SaveError } {
+    pack_within(of, UNPACKED_MAX_BYTES)?
+}
+
+priv fn pack_within(of: [(str, Vec<u8>)], max: u64) -> Vec<u8> fails { SaveError } {
+    let total = framed(seq.map(of, { pair => (pair.0.len(), pair.1.len()) }))
+    if total > max {
+        fail SaveError.TooLarge(total)
+    }
+    let raw: Vec<u8> = std.bytes.of_str(MAGIC)
+    for (name, bytes) in of {
+        assert name == STATE || seq.has(DBS, name) // a save packs only its own files
+        raw.append_cloned(framing(name, bytes.len()))
+        raw.append_cloned(bytes)
+    }
+    fragment.formats.flate.gz_encode(raw, GZIP_LEVEL)
+}
+
+/// What stands before a file's bytes: its name and length.
+priv fn framing(name: str, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push((name.len() >> 8 & 0xFF).to_u8())
+    out.push((name.len() & 0xFF).to_u8())
+    out.append_cloned(std.bytes.of_str(name))
+    for i in 0..8u64 {
+        out.push((len >> (56 - 8 * i) & 0xFF).to_u8())
+    }
+    out
+}
+
+/// A save's files, by name: the state and both databases, each once, and
+/// nothing else.
+pub fn unpack(packed: [u8]) -> Vec<(str, Vec<u8>)> fails { SaveError } {
+    let raw = fragment.formats.flate.gz_decode(packed, UNPACKED_MAX_BYTES + 1) catch { e => fail SaveError.Corrupt("no gzip: ${e.says}") }
+    if raw.len() > UNPACKED_MAX_BYTES {
+        fail SaveError.TooLarge(raw.len())
+    }
+    if raw.len() < MAGIC.len() || raw[..MAGIC.len()] != std.bytes.of_str(MAGIC) {
+        fail SaveError.Corrupt("no SXD1")
+    }
+    let at = MAGIC.len()
+    let out: Vec<(str, Vec<u8>)> = []
+    // bounded: each pass takes a file of its own name, of which there are 3
+    while out.len() < 1 + DBS.len() {
+        if raw.len() - at < 2 {
+            break
+        }
+        let n = std.bytes.load_u16_be(taken(raw, mut at, 2)?, 0).to_u64()
+        let named = taken(raw, mut at, n)?
+        let name = std.text.from_utf8_slice(named) catch { _ => fail SaveError.Corrupt("a name that is not text") }
+        let known = name == STATE || seq.has(DBS, name)
+        if !known || out.any({ pair => pair.0 == name }) {
+            fail SaveError.Corrupt("it names ${base.quoted(name)}")
+        }
+        let len = std.bytes.load_u64_be(taken(raw, mut at, 8)?, 0)
+        out.push((name, taken(raw, mut at, len)?))
+    }
+    if at < raw.len() && out.len() == 1 + DBS.len() {
+        fail SaveError.Corrupt("more after its files")
+    }
+    if out.len() != 1 + DBS.len() {
+        fail SaveError.Corrupt("${out.len()} of its 3 files")
+    }
+    out
+}
+
+/// The next `n` of `raw` past `at`, which moves over them.
+priv fn taken(raw: [u8], mut at: u64, n: u64) -> Vec<u8> fails { SaveError } {
+    if n > raw.len() - at {
+        fail SaveError.Corrupt("cut short")
+    }
+    let from = at
+    at += n
+    raw[from..from + n].to_vec()
+}
+
+/// Where a restore puts a save's databases before they are the core's.
+priv const STAGE: str = "restoring"
+/// Tables each database must hold to be the core's own: a file of no
+/// tables (an empty one passes `quick_check`) is none (the core would make
+/// a new profile of it, its link pointing at no one).
+priv const TABLES: [(str, [str; 2]); 2] = [("sx_chat.db", ["contacts", "chat_items"]), ("sx_agent.db", ["connections", "ratchets"])]
+
+/// A save unpacked into `dir`'s stage, each database opened and checked
+/// there (`quick_check`), nothing of the core's touched: its state's bytes,
+/// for the caller to read before `place` makes them the core's.
+pub fn stage(packed: [u8], dir: str) -> Vec<u8> needs { bridge.All } fails { SaveError } {
+    let stage = paths.join(dir, STAGE)
+    let _ = try files.remove_dir_all(stage)
+    files.create_dir_all(stage) catch { e => fail io(e) }
+    let state: Option<Vec<u8>> = .None
+    for (name, bytes) in unpack(packed)? {
+        if name == STATE {
+            state = .Some(bytes.clone())
+            continue
+        }
+        let path = paths.join(stage, name)
+        files.write(path, bytes) catch { e => fail io(e) }
+        let tables = base.must(tables_of(name), "each database has its tables")
+        match (try holds(path, tables)) {
+            .Ok((said, held)) => if said != "ok" || held != tables.len().to_i64() {
+                let named = tables.map({ t => base.quoted(t) })
+                fail SaveError.Corrupt("$name: $said, $held of its tables [${std.text.join(named, ", ")}]")
+            }
+            .Err(e) => fail sqlite(e).within(name),
+        }
+    }
+    base.must(state, "unpack holds the state")
+}
+
+priv fn tables_of(name: str) -> Option<Vec<str>> {
+    for (db, tables) in TABLES {
+        if db == name {
+            return .Some(tables.to_vec())
+        }
+    }
+    .None
+}
+
+/// What a check of the database at `path` says, and how many of `tables`
+/// it holds.
+priv fn holds(path: str, tables: Vec<str>) -> (str, i64) needs { bridge.All } fails { rusqlite.Error } {
+    let c = rusqlite.Connection.open(path)?
+    defer { let _ = try c.close() }
+    let ok: str = c.query_row("PRAGMA quick_check(1)", [])?.get(0)?
+    let held = 0i64
+    for t in tables {
+        let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1", [sql.of(t)])?.get(0)?
+        held += n
+    }
+    (ok, held)
+}
+
+/// Whether the staged chat database holds contact `contact`: a save whose
+/// link is bound to one it lacks is no save of that link.
+pub fn staged_contact(dir: str, contact: i64) -> bool needs { bridge.All } fails { SaveError } {
+    let n = contacts(paths.join(paths.join(dir, STAGE), DBS[0]), contact) catch { e => fail sqlite(e) }
+    n == 1
+}
+
+priv fn contacts(path: str, contact: i64) -> i64 needs { bridge.All } fails { rusqlite.Error } {
+    let c = rusqlite.Connection.open(path)?
+    defer { let _ = try c.close() }
+    c.query_row("SELECT count(*) FROM contacts WHERE contact_id = ?1", [sql.of(contact)])?.get(0)?
+}
+
+/// The messages its core received from `contact` past item `after` (what
+/// its chat confirmed), oldest first, each by its item, its sender's id as
+/// the core's JSON names it (`wire::shared_id`), and whether its file is
+/// here still (its post not made: a posted message's file is let go):
+/// read from a stopped core's chat database in `dir`, at most `max` and one
+/// more, so a caller sees it went past.
+pub fn received_past(dir: str, contact: i64, after: i64, max: u64) -> Vec<(i64, str, bool)> needs { bridge.All } fails { SaveError } {
+    let rows = received_rows(paths.join(dir, DBS[0]), contact, after, max) catch { e => fail sqlite(e) }
+    let out: Vec<(i64, str, bool)> = []
+    for (item, id, path) in rows {
+        let here = (path is .Some(p) && fragment.bridge.simplex.wire.file_path_ok(p)) && files.is_file(paths.join(paths.join(dir, "files"), path ?? ""))
+        out.push((item, fragment.bridge.simplex.wire.shared_id(id), here))
+    }
+    out
+}
+
+/// Each row as SQLite has it: the item, its sender's id's bytes, its file.
+priv fn received_rows(path: str, contact: i64, after: i64, max: u64) -> Vec<(i64, Vec<u8>, Option<str>)> needs { bridge.All } fails { rusqlite.Error } {
+    let c = rusqlite.Connection.open(path)?
+    defer { let _ = try c.close() }
+    let rows = c.query("SELECT i.chat_item_id, i.shared_msg_id, (SELECT f.file_path FROM files f WHERE f.chat_item_id = i.chat_item_id LIMIT 1) FROM chat_items i WHERE i.contact_id = ?1 AND i.item_sent = 0 AND i.chat_item_id > ?2 AND i.shared_msg_id IS NOT NULL ORDER BY i.chat_item_id LIMIT ?3", sql.row([sql.of(contact), sql.of(after), sql.of(max.to_i64() + 1)]))?
+    let out: Vec<(i64, Vec<u8>, Option<str>)> = []
+    for r in rows {
+        let id: Vec<u8> = match r.values[1] {
+            .Blob(b) => b.clone(),
+            .Text(t) => std.bytes.of_str(t),
+            _ => [],
+        }
+        let item: i64 = r.get(0)?
+        let file: Option<str> = r.get(2)?
+        out.push((item, id, file))
+    }
+    out
+}
+
+/// What SQLite said of a staged database: this container's own failure
+/// (its disk full or failing, a file it could not open or lock, its
+/// memory: `Io`, never held against the save), or else the save's (no
+/// database, a corrupt one, one without the tables or columns a save
+/// holds: told so, so its runner never ends on it again and again).
+priv fn sqlite(e: rusqlite.Error) -> SaveError {
+    let local = (e.code() is .CannotOpen | .SystemIoFailure | .DiskFull | .DatabaseBusy | .DatabaseLocked | .OutOfMemory | .ReadOnly | .PermissionDenied | .FileLockingProtocolFailed | .NoLargeFileSupport | .OperationInterrupted)
+    if local {
+        SaveError.Io("$e")
+    } else {
+        SaveError.Corrupt("$e")
+    }
+}
+
+priv fn SaveError.within(move me: SaveError, name: str) -> SaveError {
+    match me {
+        .Io(e) => SaveError.Io("$name: $e"),
+        .Corrupt(e) => SaveError.Corrupt("$name: $e"),
+        .TooLarge(n) => SaveError.TooLarge(n),
+    }
+}
+
+/// The staged databases made the core's, in place of whatever was there.
+pub fn place(dir: str) needs { bridge.All } fails { SaveError } {
+    let stage = paths.join(dir, STAGE)
+    for db in DBS {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = try files.remove_file(paths.join(dir, "$db$suffix"))
+        }
+        files.rename(paths.join(stage, db), paths.join(dir, db)) catch { e => fail io(e) }
+    }
+    files.remove_dir_all(stage) catch { e => fail io(e) }
+}
+

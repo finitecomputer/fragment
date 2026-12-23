@@ -1,0 +1,86 @@
+namespace fragment.cli.home.skills
+
+priv fn put(root: str, the_files: [(str, str)]) needs { fcli.All } {
+    for (p, b) in the_files {
+        let path = paths.join(root, p)
+        base.sure((try files.create_dir_all(base.must(paths.parent(path), "a folder"))), "making a folder")
+        base.sure((try files.write_text(path, b)), "writing a file")
+    }
+}
+
+/// The hashes as Hermes computes them: Python's own `_dir_hash` (MD5,
+/// in `pathlib`'s order, folder by folder) and the hub's
+/// `_content_digest` (SHA-256, in the paths' text order), run on these
+/// files with python3, are these.
+test "hashes as hermes computes them" {
+    provide { fcli.Host } {
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        put(t.v0, [("skill/a/b", "one"), ("skill/a.b", "two"), ("skill/a-b", "three"), ("skill/SKILL.md", "---\nname: s\n---\n"), ("skill/__pycache__/x.pyc", "pyc"), ("skill/refs/Z.md", "four")])
+        let src = fragment.cli.home.source.Source.open(t.v0)?
+        defer { src.free() }
+        assert dir_hash(src, "skill", false)? == "6da99e4082eaf7a8bc176b92694b23d0"
+        assert dir_hash(src, "skill", true)? == "26ca2f102e7fa0c2a3256d7fd8ef65f6"
+        assert hub_hash(src, "skill", false)? == "ceb637ef95c00793859883734ce39c67025b6e0b0a96f21f806c5cd5d593938e"
+        assert hub_hash(src, "skill", true)? == "9b8f87a49a7f370b78d468d38d1984eded9f4d3201a2bcb9b36ea027247f0f2d"
+    }
+}
+
+priv fn skill(n: str) -> str {
+    "---\nname: $n\ndescription: does $n\n---\nbody\n"
+}
+
+test "each skill by its content" {
+    provide { fcli.Host } {
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        let (shipped, edited, own, made, copy, changed_copy, hubbed, hub_edited) =
+            (skill("arxiv"), skill("arxiv2"), skill("recipes"), skill("helper"), skill("apps"), skill("brains"), skill("weather"), skill("news"))
+        put(t.v0, [
+            ("home/skills/research/arxiv/SKILL.md", shipped),
+            ("home/skills/research/arxiv2/SKILL.md", edited),
+            ("home/skills/recipes/SKILL.md", own),
+            ("home/skills/recipes/references/inner/SKILL.md", "a reference, not a skill"),
+            ("home/skills/helper/SKILL.md", made),
+            ("home/skills/sw/apps/SKILL.md", copy.clone()),
+            ("home/skills/sw/brains/SKILL.md", changed_copy.clone()),
+            ("home/skills/sw/brains/extra.md", "mine: run fsite deploy"),
+            ("home/skills/weather/SKILL.md", hubbed),
+            ("home/skills/news/SKILL.md", hub_edited),
+            ("home/skills/.usage.json", r#"{"helper": {"created_by": "agent"}}"#),
+            ("home/skills/node_modules/x/SKILL.md", "a dependency's"),
+            ("managed/sw/apps/SKILL.md", copy),
+            ("managed/sw/brains/SKILL.md", changed_copy),
+        ])
+        let before = fragment.cli.home.source.Source.open(t.v0)?
+        defer { before.free() }
+        // what Hermes and its hub recorded, as they compute it
+        let arxiv_hash = dir_hash(before, "home/skills/research/arxiv", false)?
+        let weather_hash = hub_hash(before, "home/skills/weather", false)?
+        put(t.v0, [
+            ("home/skills/.bundled_manifest", "arxiv:$arxiv_hash\narxiv2:0123456789abcdef0123456789abcdef\n"),
+            ("home/skills/.hub/lock.json", "{\"installed\": {\"weather\": {\"content_hash\": \"sha256:${weather_hash[..20]}\"}, \"news\": {\"content_hash\": \"sha256:${std.text.repeat("f", 64)}\"}, \"old\": {}}}"),
+        ])
+        let src = fragment.cli.home.source.Source.open(t.v0)?
+        defer { src.free() }
+        let s = skills(src, "home/skills", .Some("managed"), ["fsite"])?
+        let got: Vec<(str, Provenance, bool)> = seq.map(s.listed, { k => (k.path.clone(), k.provenance, k.comes_over) })
+        assert got == [
+            ("helper", Provenance.AgentCreated, true),
+            ("news", Provenance.ModifiedHub, false),
+            ("recipes", Provenance.Custom, true),
+            ("research/arxiv2", Provenance.ModifiedBundled, false),
+            ("sw/apps", Provenance.Managed, false),
+            ("sw/brains", Provenance.ModifiedManaged, false),
+            ("weather", Provenance.Hub, false),
+        ]
+        assert s.bundled_as_shipped == 1 // arxiv, as shipped, is not listed
+        let brains = s.listed[5].clone()
+        assert brains.changed == ["extra.md"]
+        assert brains.attention.len() == 1
+        assert (brains.attention[0].file.clone(), brains.attention[0].line) == ("extra.md", 1)
+        assert s.listed[2].description == .Some("does recipes")
+        assert s.listed[2].files == 2 // its reference is its own file
+        assert s.listed[0].reason.is_none() && s.listed[1].reason.is_some()
+    }
+}

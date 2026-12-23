@@ -1,0 +1,827 @@
+/// Agents acting for people (docs/cloudflare-v1.md, decision 36): sharing
+/// with a person shares with their agents, never above that person, unless
+/// the agent is held below its owner. A share is the person's and their
+/// agents' (Paul, 2026-10-13: "giving all the pubkeys under the umbrella of
+/// this email" access): no share says otherwise.
+///
+/// Paul shares a fragment with Skyler as an editor; Skyler's agent edits it
+/// acting for Skyler, and alone (as itself, no member) reaches nothing.
+/// Held at viewer by Skyler, it reads and never edits. No one else holds
+/// Skyler's agent.
+///
+/// Then an agent shares for its owner (Paul, 2026-10-04): `sharing`.
+namespace fragment.e2e.lanes.delegation
+
+priv const TODO_APP: [u8; 1162] = EMBED_TODO_MJS
+priv const TODO_JSON: [u8; 268] = EMBED_TODO_JSON
+priv const CHAT_APP: [u8; 3516] = EMBED_CHAT_MJS
+priv const CHAT_JSON: [u8; 1169] = EMBED_CHAT_JSON
+priv const FORMAT_MJS: [u8; 61] = EMBED_FORMAT_MJS
+
+priv fn delegation_add(mut n: i32, name: str, skyler_id: str, api: fragment.e2e.api.Api, juniper: fragment.nip98.Keys, for_skyler: bool) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    n += 1
+    let path = match for_skyler {
+        true => "/api/f/$name/ops/add_todo?for=$skyler_id",
+        false => "/api/f/$name/ops/add_todo",
+    }
+    api.signed(juniper, "POST", path, .Some(js.obj([("id", js.of("j$n")), ("input", js.obj([("text", js.text("from Skyler's agent"))]))])))?
+}
+
+priv fn delegation_row_of(members: fragment.e2e.api.Reply, id: str) -> std.json.Value {
+    (js.array(js.at(members.body, "members")).and_then({ move m => m.find({ m => js.at(m, "principal") == js.of(id) }) }) ?? std.json.Value.Null)
+}
+
+priv fn delegation_held(api: fragment.e2e.api.Api, juniper_id: str, by: fragment.nip98.Keys, held: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(by, "PUT", "/api/identities/$juniper_id/held", .Some(js.obj([("held", js.of(held))])))?
+}
+
+// leaving, and removing, are the whole entity's
+priv fn delegation_in_now(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, name: str, id: str) -> bool needs { e2e.All } fails { base.Oops } {
+    !delegation_row_of(api.signed(paul, "GET", "/api/f/$name/members", .None)?, id).is_null()
+}
+
+pub fn delegation(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("delegation", []) {
+        return
+    }
+    let (paul, skyler) = (api.person()?, api.person()?)
+    let skyler_id = api.identity(skyler)?
+    // Skyler's agent, registered by Skyler
+    let juniper = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(skyler, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(juniper, "POST", reg, skyler)))])))?
+    let juniper_id = "${(js.at(r.body, "id").as_str() ?? "")}"
+    s.ok("Skyler registers an agent", r.status == 200 && js.at(r.body, "owner") == js.of(skyler_id), r)
+
+    let name = s.named(api, paul, "shared")?
+    let c = s.create(api, paul, name)?
+    fragment.e2e.lanes.app.ship(s, c, TODO_APP, TODO_JSON)?
+    api.signed(paul, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    let r = api.signed(paul, "PUT", "/api/f/$name/members/$skyler_id", .Some(js.obj([("role", js.text("editor")), ("peopleOnly", js.yes(true))])))?
+    s.ok("a share is the person's and their agents': one that asks otherwise is refused (400)", r.status == 400, r)
+    // an invite is to a person and their agents (decision 63): Skyler's yes
+    // reaches Skyler's agent, acting for them, unnamed
+    let invited = api.signed(paul, "POST", "/api/f/$name/invites", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(skyler))), ("role", js.text("editor"))])))?
+    let r = api.signed(skyler, "POST", "/api/invites/$name/accept", .Some(js.obj([])))?
+    s.ok("Paul invites Skyler as an editor, and Skyler accepts", invited.status == 200 && r.status == 200 && js.at(r.body, "role") == js.text("editor"), "$invited $r")
+    let n = 0
+    let r = delegation_add(mut n, name, skyler_id, api, juniper, true)?
+    s.ok("Skyler's agent edits it, acting for Skyler", r.status == 200, r)
+    // a person's membership is their agents' (decision 64: "when they
+    // accept they add their agent... treat them as one entity")
+    let r = delegation_add(mut n, name, skyler_id, api, juniper, false)?
+    let members = api.signed(paul, "GET", "/api/f/$name/members", .None)?
+    let junipers = delegation_row_of(members, juniper_id)
+    let their_list = api.signed(juniper, "GET", "/api/fragments", .None)?
+    let listed_there = (js.array(js.at(their_list.body, "fragments")) is .Some(l) && l.any({ f => js.at(f, "name") == js.of(name) && js.at(f, "role") == js.text("editor") }))
+    s.ok(
+        "Skyler's yes brought Skyler's agent in with them, at their role: it edits as itself, is a member (an agent, Skyler's), and its own list names the fragment",
+        r.status == 200 && js.at(junipers, "kind") == js.text("agent") && js.at(junipers, "owner") == js.of(skyler_id) && js.at(junipers, "role") == js.text("editor") && listed_there,
+        "$r ${std.json.encode(junipers)} $their_list",
+    )
+
+    let r = api.op(skyler, name, "add_todo", "s1", js.obj([("text", js.text("from Skyler"))]))?
+    s.ok("as Skyler does", r.status == 200, r)
+    // Paul shared with Skyler and his agents, not "Skyler and his agent
+    // Juniper": none of Paul's views names it (the API's members list, the
+    // fragment's truth, has its row)
+    let access = api.signed(paul, "GET", "/api/access", .None)?
+    let paul_session = api.sign_in(fragment.e2e.api.Api.email_of(paul))?
+    let sheet = fragment.e2e.lanes.signin.with_session(api, "GET", "/share/$name", paul_session)?
+    let row = (js.array(js.at(access.body, "fragments")).and_then({ move l => l.find({ f => js.at(f, "name") == js.of(name) }) }) ?? std.json.Value.Null)
+    s.ok(
+        "Paul sees Skyler, never Skyler's agent: the access view and the share sheet show Skyler as one entry, \"with their agents\", and neither names it",
+        access.status == 200
+            && sheet.status == 200
+            && sheet.text.contains(fragment.e2e.api.Api.email_of(skyler))
+            && sheet.text.contains("With their agents")
+            && (js.array(js.at(row, "members")) is .Some(m) && m.len() == 1)
+            && js.at(js.at(row, "sharing"), "guests") == js.of(1i64)
+            && [access.text, sheet.text].all({ t => !t.contains(juniper_id) }),
+        "${std.json.encode(row)} ${sheet.status}",
+    )
+    // its role is its person's: it follows theirs, and is set no other way
+    let own_role = api.signed(paul, "PUT", "/api/f/$name/members/$juniper_id", .Some(js.obj([("role", js.text("viewer"))])))?
+    let lowered = api.signed(paul, "PUT", "/api/f/$name/members/$skyler_id", .Some(js.obj([("role", js.text("viewer"))])))?
+    let after = delegation_row_of(api.signed(paul, "GET", "/api/f/$name/members", .None)?, juniper_id)
+    let raised = api.signed(paul, "PUT", "/api/f/$name/members/$skyler_id", .Some(js.obj([("role", js.text("editor"))])))?
+    s.ok(
+        "an agent in with its person holds their role: set on its own it is 400, saying so; Skyler lowered to viewer, it follows",
+        own_role.status == 400 && own_role.message().contains("its person") && lowered.status == 200 && js.at(after, "role") == js.text("viewer") && raised.status == 200,
+        "$own_role $lowered ${std.json.encode(after)}",
+    )
+
+    let r = delegation_held(api, juniper_id, paul, js.text("viewer"))?
+    s.ok("no one but its owner holds an agent", r.status == 403, r)
+    let r = delegation_held(api, juniper_id, skyler, js.text("owner"))?
+    s.ok("an agent is held at viewer or editor, never owner", r.status == 400, r)
+    // a membership of its own elsewhere (one of before decision 64, no
+    // person of its in there: a lever makes it), which a hold never caps
+    let solo = s.named(api, paul, "solo")?
+    s.create(api, paul, solo)?
+    let r = api.share(solo, juniper_id, "editor")?
+    if !(r.status == 200) { fail base.oops("Skyler's agent on its own in $solo: $r") }
+    let r = delegation_held(api, juniper_id, skyler, js.text("viewer"))?
+    s.ok("Skyler holds the agent at viewer", r.status == 200, r)
+    let r = delegation_add(mut n, name, skyler_id, api, juniper, true)?
+    let alone = delegation_add(mut n, name, skyler_id, api, juniper, false)?
+    s.ok("held below Skyler, it no longer edits: acting for them, nor as itself, in with them (the hold secures the whole entity)", r.status == 403 && alone.status == 403, "$r $alone")
+    let (with_person, on_its_own) = (api.status(juniper, name)?, api.status(juniper, solo)?)
+    s.ok(
+        "the hold caps it only where it is in with Skyler (a viewer there), never a membership of its own (an editor still, where Skyler is not)",
+        js.at(with_person.body, "role") == js.text("viewer") && js.at(on_its_own.body, "role") == js.text("editor"),
+        "${std.json.encode(js.at(with_person.body, "role"))} / ${std.json.encode(js.at(on_its_own.body, "role"))}",
+    )
+    let q = api.signed(juniper, "POST", "/api/f/$name/ops/count?for=$skyler_id", .Some(js.obj([("id", js.text("q1")), ("input", js.obj([]))])))?
+    s.ok("and still reads", q.status == 200, q)
+    delegation_held(api, juniper_id, skyler, std.json.Value.Null)?
+    let r = delegation_add(mut n, name, skyler_id, api, juniper, true)?
+    s.ok("let go, it edits again", r.status == 200, r)
+
+    // an agent Skyler makes after their yes comes in beside them
+    let (later, later_id) = agent_of(api, skyler)?
+    let row = delegation_row_of(api.signed(paul, "GET", "/api/f/$name/members", .None)?, later_id)
+    let r = api.signed(later, "POST", "/api/f/$name/ops/add_todo", .Some(js.obj([("id", js.text("later1")), ("input", js.obj([("text", js.text("from Skyler's newer agent"))]))])))?
+    s.ok(
+        "an agent Skyler makes after their yes comes in beside them, at their role, and edits as itself",
+        js.at(row, "kind") == js.text("agent") && js.at(row, "owner") == js.of(skyler_id) && js.at(row, "role") == js.text("editor") && r.status == 200,
+        "${std.json.encode(row)} $r",
+    )
+    let left = api.signed(juniper, "DELETE", "/api/f/$name/members/me", .None)?
+    let (skyler_in, juniper_in, later_in) = (delegation_in_now(api, paul, name, skyler_id)?, delegation_in_now(api, paul, name, juniper_id)?, delegation_in_now(api, paul, name, later_id)?)
+    let alone = delegation_add(mut n, name, skyler_id, api, juniper, false)?
+    let theirs = api.op(skyler, name, "add_todo", "s2", js.obj([("text", js.text("from Skyler, gone"))]))?
+    s.ok(
+        "one agent of Skyler's leaving takes the whole entity out: Skyler, it and their other agent; none edits now",
+        left.status == 200 && !skyler_in && !juniper_in && !later_in && alone.status == 403 && theirs.status == 403,
+        "$left $alone $theirs",
+    )
+    let invited = api.signed(paul, "POST", "/api/f/$name/invites", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(skyler))), ("role", js.text("viewer"))])))?
+    let yes = api.signed(skyler, "POST", "/api/invites/$name/accept", .Some(js.obj([])))?
+    let back = (delegation_in_now(api, paul, name, skyler_id)?, delegation_in_now(api, paul, name, juniper_id)?, delegation_in_now(api, paul, name, later_id)?)
+    let removed = api.signed(paul, "DELETE", "/api/f/$name/members/$skyler_id", .None)?
+    let out = (delegation_in_now(api, paul, name, skyler_id)?, delegation_in_now(api, paul, name, juniper_id)?, delegation_in_now(api, paul, name, later_id)?)
+    s.ok(
+        "invited again, Skyler's yes brings every agent of theirs back; Paul removing Skyler removes them all",
+        invited.status == 200 && yes.status == 200 && back == (true, true, true) && removed.status == 200 && out == (false, false, false),
+        "$yes $removed ${e2e.debug(back)} ${e2e.debug(out)}",
+    )
+    sharing(mut s, api)?
+    own_membership(mut s, api)?
+    mandates(mut s, api)?
+    carried_asks(mut s, api)?
+}
+
+priv fn mandates_read(api: fragment.e2e.api.Api, room: str, keys: fragment.nip98.Keys) -> Vec<std.json.Value> needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(keys, "GET", "/api/f/$room/channels/chat?after=0", .None)?
+    if !(r.status == 200) { fail base.oops("reading the room: $r") }
+    (js.items(js.at(r.body, "records")))
+}
+
+// who wrote each record a reader is given a mandate beside
+priv fn mandates_mandated(records: [std.json.Value]) -> Vec<str> {
+    seq.keep(records, { r => (js.at(r, "mandate").as_str() is .Some(m) && m.starts_with("fm1.")) }).map({ r => js.at(r, "principal").as_str() ?? "" })
+}
+
+priv fn mandates_mandate_of(records: [std.json.Value], by: str) -> str {
+    "${(seq.find(records, { r => js.at(r, "principal") == js.of(by) }).and_then({ move r => js.at(r, "mandate").as_str() }) ?? "")}"
+}
+
+priv fn mandates_carrying(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, mandate: str, method: str, path: str, body: Option<std.json.Value>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call {
+        method: method.clone(),
+        url: "${api.base}$path",
+        body: body.clone().map({ move b => std.bytes.of_str("${std.json.encode(b)}") }),
+        content_type: .Some("application/json"),
+        keys: .Some(keys.clone()),
+        extra: [("x-fragment-mandate", "$mandate")],
+        ..fragment.e2e.api.Call.default()
+    })?
+}
+
+priv fn mandates_whoami(private: str, api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, mandate: str, id: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    mandates_carrying(api, keys, mandate, "POST", "/api/f/$private/ops/whoami", .Some(js.obj([("id", js.of(id)), ("input", js.obj([]))])))?
+}
+
+priv fn mandates_asked(juniper: fragment.nip98.Keys, shared: str, api: fragment.e2e.api.Api, mandate: str, id: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    mandates_carrying(api, juniper, mandate, "POST", "/api/f/$shared/ops/whoami", .Some(js.obj([("id", js.of(id)), ("input", js.obj([]))])))?
+}
+
+/// Goal: proof of who asked (FIN-615, FIN-720; docs/api.md, "Who asked:
+/// mandates"). A place gives its agent members, reading it as themselves,
+/// a mandate beside each person's own words there to them; with its
+/// owner's, the agent's calls act for its owner exactly as `for` does, now
+/// proven; with anyone
+/// else's, for them, held to their role. Method: Ana's room, where Ana's
+/// agent Juniper and Ben's agent Fred are members with Ben, and Ana, Ben
+/// and Juniper each say something. Valid: each agent's read gives a
+/// mandate beside Ana's and Ben's records and none beside Juniper's, a
+/// person's read none; with Ana's, Juniper acts for
+/// Ana in Ana's private app (the app told Ana, at Juniper's editor cap) and
+/// in the list, as `for` would; the same mandate again acts the same (a
+/// replay). With Ben's, Juniper acts as Ben in Ana's shared app, at Ben's
+/// viewer role, the same op id as Ana's another run of his own. Invalid:
+/// an altered mandate, another agent carrying Juniper's, one beside `for`,
+/// and one where `for` is not honored are refused; with Ben's, Juniper
+/// reaches nothing of Ana's he cannot, makes no fragment, and never leaves.
+priv fn mandates(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let (ana, ben) = (api.person()?, api.person()?)
+    let (ana_id, ben_id) = (api.identity(ana)?, api.identity(ben)?)
+    let (juniper, juniper_id) = agent_of(api, ana)?
+    let (fred, fred_id) = agent_of(api, ben)?
+    let room = s.named(api, ana, "room")?
+    let c = s.create(api, ana, room)?
+    s.commit(c, [("fragment.json", .Some(b"{\"channels\":{\"chat\":{\"read\":\"viewer\",\"post\":\"viewer\"}}}"))])?
+    s.deploy(c)?
+    for (who, role) in [(ben_id.clone(), "viewer"), (juniper_id.clone(), "editor"), (fred_id, "editor")] {
+        let r = api.share(room, who, role)?
+        if !(r.status == 200) { fail base.oops("$who in the room: $r") }
+    }
+    for (keys, id, text) in [(ben.clone(), "b1", "Fred, Juniper: hello"), (ana.clone(), "a1", "Juniper, note this in my app"), (juniper.clone(), "j1", "on it")] {
+        let r = api.signed(keys, "POST", "/api/f/$room/channels/chat", .Some(js.obj([("id", js.of(id)), ("body", js.obj([("text", js.of(text))]))])))?
+        if !(r.status == 200) { fail base.oops("$id in the room: $r") }
+    }
+    let (juniper_reads, fred_reads, ben_reads) = (mandates_read(api, room, juniper)?, mandates_read(api, room, fred)?, mandates_read(api, room, ben)?)
+    let both = [ben_id.clone(), ana_id.clone()]
+    s.ok(
+        "an agent member reading its place as itself is given a mandate beside each person's own words to it, its owner's and anyone else's, and none beside an agent's; a person's read carries none",
+        juniper_reads.len() == 3 && mandates_mandated(juniper_reads) == both && mandates_mandated(fred_reads) == both && mandates_mandated(ben_reads).is_empty() && ben_reads.all({ r => r.get_view("mandate").is_none() }),
+        js.obj([
+            ("juniper", js.of(mandates_mandated(juniper_reads))),
+            ("fred", js.of(mandates_mandated(fred_reads))),
+            ("ben", js.of(mandates_mandated(ben_reads))),
+        ]),
+    )
+    let (anas, bens) = (mandates_mandate_of(juniper_reads, ana_id), mandates_mandate_of(juniper_reads, ben_id))
+
+    let private = s.named(api, ana, "private")?
+    let c = s.create(api, ana, private)?
+    s.commit(c, [("applib/format.mjs", .Some(FORMAT_MJS.to_vec()))])?
+    fragment.e2e.lanes.app.ship(s, c, CHAT_APP, CHAT_JSON)?
+    api.signed(ana, "PUT", "/api/f/$private/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    let r = api.share(private, juniper_id, "editor")?
+    if !(r.status == 200) { fail base.oops("Juniper in Ana's private app: $r") }
+    let (who, again) = (mandates_whoami(private, api, juniper, anas, "w1")?, mandates_whoami(private, api, juniper, anas, "w1")?)
+    let listed = mandates_carrying(api, juniper, anas, "GET", "/api/fragments", .None)?
+    s.ok(
+        "with Ana's mandate, Juniper acts for Ana as `for` would: in her private app the app is told Ana, at Juniper's editor cap, the same again the same; and it lists her fragments",
+        who.status == 200 && js.at(who.body, "result") == js.obj([("principal", js.of(ana_id)), ("role", js.text("editor"))]) && js.at(again.body, "result") == js.at(who.body, "result")
+            && listed.status == 200 && (js.array(js.at(listed.body, "fragments")) is .Some(l) && l.any({ f => js.at(f, "name") == js.of(private) })),
+        "$who $again ${listed.status}",
+    )
+
+    // its last letter another (a mandate's are ASCII; with no mandate, `1`)
+    let altered = if anas.is_empty() { "1" } else { "${anas[..anas.len() - 1]}${if anas.ends_with("0") { "1" } else { "0" }}" }
+    let forged = mandates_whoami(private, api, juniper, altered, "w2")?
+    let freds = mandates_whoami(private, api, fred, anas, "w3")?
+    let both = mandates_carrying(api, juniper, anas, "POST", "/api/f/$private/ops/whoami?for=$ana_id", .Some(js.obj([("id", js.text("w4")), ("input", js.obj([]))])))?
+    // where `for` is refused, a mandate is too, never dropped: a route
+    // acting as its signer alone, the registry's own, and the invites
+    let unhonored: Vec<fragment.e2e.api.Reply> = [mandates_carrying(api, juniper, anas, "GET", path, .None)? for path in ["/api/notices", "/api/identities/me", "/api/invites"]]
+    // nor on a fragment's site, which takes its signer's word alone
+    let site = api.call(fragment.e2e.api.Call {
+        method: "POST",
+        url: api.site_url(private, "__op/whoami"),
+        body: .Some(js.bytes_of(js.obj([("id", js.text("w5")), ("input", js.obj([]))]))),
+        content_type: .Some("application/json"),
+        keys: .Some(juniper.clone()),
+        extra: [("x-fragment-mandate", anas.clone())],
+        ..fragment.e2e.api.Call.default()
+    })?
+    s.ok(
+        "an altered mandate (403), another agent carrying Juniper's (403), one beside `for` (400), and one where `for` is not honored (400, the identities, the invites and a fragment's site too) are refused",
+        forged.status == 403 && freds.status == 403 && freds.message().contains("only by the agent it names") && both.status == 400 && unhonored.all({ r => r.status == 400 }) && site.status == 400,
+        "$forged $freds $both ${e2e.debug(unhonored.map({ r => r.status }))} site ${site.status}",
+    )
+
+    // ---- someone else's ask: Juniper for Ben
+    let shared = s.named(api, ana, "shared")?
+    let c = s.create(api, ana, shared)?
+    s.commit(c, [("applib/format.mjs", .Some(FORMAT_MJS.to_vec()))])?
+    fragment.e2e.lanes.app.ship(s, c, CHAT_APP, CHAT_JSON)?
+    api.signed(ana, "PUT", "/api/f/$shared/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    for (who, role) in [(juniper_id.clone(), "editor"), (ben_id.clone(), "viewer")] {
+        let r = api.share(shared, who, role)?
+        if !(r.status == 200) { fail base.oops("$who in Ana's shared app: $r") }
+    }
+    let (anas_run, bens_run, bens_again) = (mandates_asked(juniper, shared, api, anas, "s1")?, mandates_asked(juniper, shared, api, bens, "s1")?, mandates_asked(juniper, shared, api, bens, "s1")?)
+    s.ok(
+        "with Ben's mandate, Juniper acts as Ben in Ana's shared app: the app is told Ben, at his viewer role (below Juniper's editor cap); the op id Ana's ask used is another run, his own, the same again the same",
+        js.at(anas_run.body, "result") == js.obj([("principal", js.of(ana_id)), ("role", js.text("editor"))])
+            && bens_run.status == 200
+            && js.at(bens_run.body, "result") == js.obj([("principal", js.of(ben_id)), ("role", js.text("viewer"))])
+            && js.at(bens_again.body, "result") == js.at(bens_run.body, "result"),
+        "$anas_run $bens_run $bens_again",
+    )
+    let unreached = mandates_whoami(private, api, juniper, bens, "w5")?
+    let made = mandates_carrying(api, juniper, bens, "POST", "/api/fragments", .Some(js.obj([("name", js.of(s.named(api, ben, "made")?)), ("template", js.text("blank"))])))?
+    let left = mandates_carrying(api, juniper, bens, "DELETE", "/api/f/$shared/members/me", .None)?
+    let still = api.signed(ana, "GET", "/api/f/$shared/members", .None)?
+    let stays = (js.array(js.at(still.body, "members")) is .Some(l) && l.any({ m => js.at(m, "principal") == js.of(juniper_id) }))
+    s.ok(
+        "with Ben's, Juniper reaches nothing of Ana's that Ben can't (her private app, 403), makes no fragment for him (403), and never leaves on his word (403)",
+        unreached.status == 403 && made.status == 403 && left.status == 403 && stays,
+        "$unreached $made $left $stays",
+    )
+
+}
+
+priv fn carried_asks_carrying(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, mandate: Option<str>, method: str, path: str, body: Option<std.json.Value>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call {
+        method: method.clone(),
+        url: "${api.base}$path",
+        body: body.clone().map({ move b => std.bytes.of_str("${std.json.encode(b)}") }),
+        content_type: .Some("application/json"),
+        keys: .Some(keys.clone()),
+        extra: match mandate {
+            .Some(m) => [("x-fragment-mandate", m.clone())],
+            .None => [],
+        },
+        ..fragment.e2e.api.Call.default()
+    })?
+}
+
+priv fn carried_asks_say(room: str, api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, mandate: Option<str>, id: str, body: std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let r = carried_asks_carrying(api, keys, mandate, "POST", "/api/f/$room/channels/chat", .Some(js.obj([("id", js.of(id)), ("body", js.of(body))])))?
+    if !(r.status == 200) { fail base.oops("$id in the room: $r") }
+}
+
+priv fn carried_asks_read(api: fragment.e2e.api.Api, room: str, keys: fragment.nip98.Keys) -> Vec<std.json.Value> needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(keys, "GET", "/api/f/$room/channels/chat?after=0", .None)?
+    if !(r.status == 200) { fail base.oops("reading the room: $r") }
+    (js.items(js.at(r.body, "records")))
+}
+
+priv fn carried_asks_beside(records: [std.json.Value], text: str) -> Option<str> {
+    seq.find(records, { r => js.at(js.at(r, "body"), "text") == js.of(text) }).and_then({ move r => js.at(r, "mandate").as_str() }).map({ move x => "$x" })
+}
+
+// fm1.<asker>.<agent>.<place>.<channel>.<seq>.<until>.<mark>
+priv fn carried_asks_fields(m: str) -> Vec<str> {
+    m.split(".").map({ x => "$x" })
+}
+
+priv fn carried_asks_none(records: [std.json.Value], text: str) -> bool {
+    carried_asks_beside(records, text).is_none()
+}
+
+priv fn carried_asks_whoami(rowans: str, private: str, api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, id: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    carried_asks_carrying(api, keys, .Some(rowans.clone()), "POST", "/api/f/$private/ops/whoami", .Some(js.obj([("id", js.of(id)), ("input", js.obj([]))])))?
+}
+
+/// Goal (FIN-615, PR 16a; `fragment ask`, a hand-off): an agent on its
+/// owner's own proven ask that asks another agent of its owner's carries
+/// that ask on: the agent asked is given a mandate beside the words naming
+/// the same asker, place, record and day, and with it acts for its owner,
+/// proven. Anyone else's ask is carried to no one (it is lent and capped per
+/// agent: SHIP IT, 2026-11-26), and no other owner's agent is given one.
+/// Method: Ana's room, Ben a viewer, Ana's agents Juniper and Rowan and
+/// Carl's agent Fred its editors; Ana asks Juniper, and so does Ben;
+/// Juniper says "over to you" to Rowan and Fred on each of their mandates,
+/// and once on none. Valid: Rowan's read gives a mandate beside Juniper's
+/// words on Ana's ask: hers, the same place, record and day, for Rowan; with
+/// it Rowan acts for Ana in her private app, at its editor role. Invalid:
+/// Juniper's words on Ben's ask carry nothing to Rowan; Fred, another
+/// owner's agent, is given none; words on no mandate carry nothing; Juniper
+/// carrying the mandate made for Rowan is refused (403).
+priv fn carried_asks(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let (ana, ben, carl) = (api.person()?, api.person()?, api.person()?)
+    let (ana_id, ben_id) = (api.identity(ana)?, api.identity(ben)?)
+    let ((juniper, juniper_id), (rowan, rowan_id), (fred, fred_id)) = (agent_of(api, ana)?, agent_of(api, ana)?, agent_of(api, carl)?)
+    let room = s.named(api, ana, "carry")?
+    let c = s.create(api, ana, room)?
+    s.commit(c, [("fragment.json", .Some(b"{\"channels\":{\"chat\":{\"read\":\"viewer\",\"post\":\"viewer\"}}}"))])?
+    s.deploy(c)?
+    for (who, role) in [(ben_id, "viewer"), (juniper_id.clone(), "editor"), (rowan_id.clone(), "editor"), (fred_id.clone(), "editor")] {
+        let r = api.share(room, who, role)?
+        if !(r.status == 200) { fail base.oops("$who in the room: $r") }
+    }
+    carried_asks_say(room, api, ana, .None, "a1", js.obj([("text", js.text("Juniper, ask Rowan for me")), ("to", js.list([js.of(juniper_id)]))]))?
+    carried_asks_say(room, api, ben, .None, "b1", js.obj([("text", js.text("Juniper, have Rowan look")), ("to", js.list([js.of(juniper_id)]))]))?
+    let juniper_reads = carried_asks_read(api, room, juniper)?
+    let (anas, bens) = ((carried_asks_beside(juniper_reads, "Juniper, ask Rowan for me") ?? ""), (carried_asks_beside(juniper_reads, "Juniper, have Rowan look") ?? ""))
+    if !(!anas.is_empty() && !bens.is_empty()) { fail base.oops("Juniper's mandates: ${e2e.debug(juniper_reads)}") }
+    let (on_ana, on_ben, on_none) = ("Rowan, Fred: this, for Ana", "Rowan, Fred: over to you", "Rowan, Fred: just me")
+    carried_asks_say(room, api, juniper, .Some(anas.clone()), "j1", js.obj([("text", js.of(on_ana)), ("to", js.list([js.of(rowan_id), js.of(fred_id)]))]))?
+    carried_asks_say(room, api, juniper, .Some(bens), "j2", js.obj([("text", js.of(on_ben)), ("to", js.list([js.of(rowan_id), js.of(fred_id)]))]))?
+    carried_asks_say(room, api, juniper, .None, "j3", js.obj([("text", js.of(on_none)), ("to", js.list([js.of(rowan_id), js.of(fred_id)]))]))?
+    let (rowan_reads, fred_reads) = (carried_asks_read(api, room, rowan)?, carried_asks_read(api, room, fred)?)
+    let (first, carried) = (carried_asks_fields(anas), carried_asks_fields((carried_asks_beside(rowan_reads, on_ana) ?? "")))
+    s.ok(
+        "an agent asked by another of its owner's, on their owner's own proven ask, is given that ask carried on beside the words: the same asker, place, record and day, for itself",
+        carried.len() == 8 && carried[1] == ana_id && carried[2] == rowan_id && carried[3] == first[3] && carried[4..7] == first[4..7] && carried[7] != first[7],
+        js.obj([("first", js.of(first)), ("carried", js.of(carried))]),
+    )
+    s.ok(
+        "anyone else's ask is carried to no one, another owner's agent is given none, and words on no mandate carry nothing",
+        carried_asks_none(rowan_reads, on_ben) && carried_asks_none(fred_reads, on_ana) && carried_asks_none(fred_reads, on_ben) && carried_asks_none(rowan_reads, on_none) && carried_asks_none(fred_reads, on_none),
+        js.obj([
+            ("rowan", js.list(rowan_reads.map({ r => js.list([js.at(js.at(r, "body"), "text"), js.at(r, "mandate")]) }))),
+            ("fred", js.list(fred_reads.map({ r => js.list([js.at(js.at(r, "body"), "text"), js.at(r, "mandate")]) }))),
+        ]),
+    )
+
+    // Ana's private app, Rowan its editor
+    let private = s.named(api, ana, "carry-private")?
+    let c = s.create(api, ana, private)?
+    s.commit(c, [("applib/format.mjs", .Some(FORMAT_MJS.to_vec()))])?
+    fragment.e2e.lanes.app.ship(s, c, CHAT_APP, CHAT_JSON)?
+    api.signed(ana, "PUT", "/api/f/$private/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    let r = api.share(private, rowan_id, "editor")?
+    if !(r.status == 200) { fail base.oops("Rowan in Ana's private app: $r") }
+    let rowans = (carried_asks_beside(rowan_reads, on_ana) ?? "")
+    let (for_ana, by_juniper) = (carried_asks_whoami(rowans, private, api, rowan, "r1")?, carried_asks_whoami(rowans, private, api, juniper, "r2")?)
+    s.ok(
+        "with its owner's ask carried to it, Rowan acts for Ana, proven, in her private app at its editor role; Juniper carrying the mandate made for Rowan is refused (403)",
+        for_ana.status == 200 && js.at(for_ana.body, "result") == js.obj([("principal", js.of(ana_id)), ("role", js.text("editor"))]) && by_juniper.status == 403 && by_juniper.message().contains("only by the agent it names"),
+        "$for_ana $by_juniper",
+    )
+
+}
+
+// Juniper signs `method /api/f/<app>[/<rest>]` for Ana, as its terminal does (`FRAGMENT_FOR`)
+priv fn own_membership_for_ana(app: str, ana_id: str, api: fragment.e2e.api.Api, juniper: fragment.nip98.Keys, method: str, rest: str, body: Option<std.json.Value>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let path = match rest {
+        "" => "/api/f/$app?for=$ana_id",
+        rest => "/api/f/$app/$rest?for=$ana_id",
+    }
+    api.signed(juniper, method, path, body)?
+}
+
+// `note` is an editor's: it posts to the editors' channel
+priv fn own_membership_note(app: str, ana_id: str, api: fragment.e2e.api.Api, juniper: fragment.nip98.Keys, id: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    own_membership_for_ana(app, ana_id, api, juniper, "POST", "ops/note", .Some(js.obj([("id", js.of(id)), ("input", js.obj([("text", js.text("Ben asked Juniper"))]))])))?
+}
+
+priv fn own_membership_notes(api: fragment.e2e.api.Api, ben: fragment.nip98.Keys, app: str) -> Vec<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.jobs.records(api, ben, app, "staff")
+}
+
+priv fn own_membership_whoami(app: str, ana_id: str, api: fragment.e2e.api.Api, juniper: fragment.nip98.Keys, id: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    own_membership_for_ana(app, ana_id, api, juniper, "POST", "ops/whoami", .Some(js.obj([("id", js.of(id)), ("input", js.obj([]))])))?
+}
+
+priv fn own_membership_held(api: fragment.e2e.api.Api, ana: fragment.nip98.Keys, juniper_id: str, held: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(ana, "PUT", "/api/identities/$juniper_id/held", .Some(js.obj([("held", js.of(held))])))?
+}
+
+/// Goal: Paul's obvious case (2026-11-21: "if ben is talking to my agent
+/// and he asks it to do something with a fragment he's shared as an editor
+/// on"): where an agent's owner is not in and it is, a request it signs for
+/// its owner is its own (FIN-615, `permit::acts_as_itself`): it acts with
+/// its own membership, under its own name, and no further. Method: Ben's
+/// chat app, Ana's agent Juniper an editor there on its own (a membership
+/// from before decision 64: today an agent comes in only with its person,
+/// so a lever makes it), Ana not in it. Valid: Juniper, signing for Ana as
+/// its terminal does, edits it, the app told Juniper with its own role,
+/// never Ana with a role she does not hold, and its record Juniper's; the
+/// same call again (a replay) writes nothing more; it mints a storage token
+/// that writes; held at viewer by Ana, it still edits (a hold never caps
+/// its own memberships, decision 36). Invalid: Ana herself still only reads
+/// it (FIN-11); Juniper for Ana never shares it, deletes it or sets its
+/// cap; once Ben removes it, for Ana it reaches nothing; and once Ana is
+/// in, it acts for her again, at her role (R17).
+priv fn own_membership(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let (ana, ben) = (api.person()?, api.person()?)
+    let ana_id = api.identity(ana)?
+    let (juniper, juniper_id) = agent_of(api, ana)?
+    let app = s.named(api, ben, "bens")?
+    let c = s.create(api, ben, app)?
+    s.commit(c, [("applib/format.mjs", .Some(FORMAT_MJS.to_vec()))])?
+    fragment.e2e.lanes.app.ship(s, c, CHAT_APP, CHAT_JSON)?
+    api.signed(ben, "PUT", "/api/f/$app/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    let r = api.share(app, juniper_id, "editor")?
+    if !(r.status == 200) { fail base.oops("Juniper in Ben's app on its own: $r") }
+
+    let (first, again) = (own_membership_note(app, ana_id, api, juniper, "for-ana-1")?, own_membership_note(app, ana_id, api, juniper, "for-ana-1")?)
+    let posted = own_membership_notes(api, ben, app)
+    s.ok(
+        "Ana's agent, signing for Ana, edits Ben's app it is an editor of, where Ana is not: its record is its own; the same call again writes nothing more",
+        first.status == 200 && again.status == 200 && posted.len() == 1 && js.at(posted[0], "principal") == js.of(juniper_id),
+        "$first $again ${e2e.debug(posted)}",
+    )
+    let who = own_membership_whoami(app, ana_id, api, juniper, "w1")?
+    s.ok(
+        "the app is told the agent, with its own role: never Ana, with a role she does not hold there",
+        who.status == 200 && js.at(who.body, "result") == js.obj([("principal", js.of(juniper_id)), ("role", js.text("editor"))]),
+        who,
+    )
+    let token = own_membership_for_ana(app, ana_id, api, juniper, "GET", "storage-token", .None)?
+    s.ok("for Ana, it mints a storage token that writes: its membership is a member's", token.status == 200 && js.at(token.body, "write") == js.yes(true), token)
+    let hold = own_membership_held(api, ana, juniper_id, js.text("viewer"))?
+    let r = own_membership_note(app, ana_id, api, juniper, "for-ana-2")?
+    let freed = own_membership_held(api, ana, juniper_id, std.json.Value.Null)?
+    s.ok(
+        "held at viewer by Ana, it still edits there for her: a hold caps what it does with her access, never its own memberships",
+        hold.status == 200 && r.status == 200 && freed.status == 200 && own_membership_notes(api, ben, app).len() == 2,
+        "$hold $r $freed",
+    )
+
+    let hers = api.op(ana, app, "note", "ana-1", js.obj([("text", js.text("Ana herself"))]))?
+    let reads = api.status(ana, app)?
+    s.ok(
+        "Ana herself reads Ben's app through Juniper, and acts there never (403)",
+        hers.status == 403 && hers.message().contains("acting here needs your own") && reads.status == 200 && js.at(reads.body, "role") == js.text("viewer"),
+        "$hers ${std.json.encode(js.at(reads.body, "role"))}",
+    )
+    let (_, bens_agent) = agent_of(api, ben)?
+    let shares = own_membership_for_ana(app, ana_id, api, juniper, "PUT", "members/$bens_agent", .Some(js.obj([("role", js.text("viewer"))])))?
+    let deletes = own_membership_for_ana(app, ana_id, api, juniper, "DELETE", "", .None)?
+    let caps = own_membership_for_ana(app, ana_id, api, juniper, "PUT", "cap", .Some(js.obj([("id", js.text("c1")), ("micros", js.of(1i64))])))?
+    s.ok(
+        "for Ana it shares nothing of Ben's, and never deletes it or sets its cap (403 each)",
+        shares.status == 403 && shares.message().contains("an agent shares only") && deletes.status == 403 && caps.status == 403 && api.status(ben, app)?.status == 200,
+        "$shares $deletes $caps",
+    )
+
+    let removed = api.signed(ben, "DELETE", "/api/f/$app/members/$juniper_id", .None)?
+    let r = own_membership_note(app, ana_id, api, juniper, "for-ana-3")?
+    s.ok("once Ben removes it, for Ana it reaches nothing (403), and nothing was written", removed.status == 200 && r.status == 403 && own_membership_notes(api, ben, app).len() == 2, "$removed $r")
+    // Ana in, at viewer: her yes brings her agents in beside her, at her role
+    let invited = api.signed(ben, "POST", "/api/f/$app/invites", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(ana))), ("role", js.text("viewer"))])))?
+    let yes = api.signed(ana, "POST", "/api/invites/$app/accept", .Some(js.obj([])))?
+    let (who, r) = (own_membership_whoami(app, ana_id, api, juniper, "w2")?, own_membership_note(app, ana_id, api, juniper, "for-ana-4")?)
+    s.ok(
+        "once Ana is in, a viewer, it acts for her again: the app is told Ana at her role, and it edits nothing (403)",
+        invited.status == 200 && yes.status == 200 && js.at(who.body, "result") == js.obj([("principal", js.of(ana_id)), ("role", js.text("viewer"))]) && r.status == 403,
+        "$yes $who $r",
+    )
+
+}
+
+/// An agent `owner` registers, signing with a key of its own: its keys and
+/// its identity.
+pub fn agent_of(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) -> (fragment.nip98.Keys, str) needs { e2e.All } fails { base.Oops } {
+    let keys = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(keys, "POST", reg, owner)))])))?
+    if !(r.status == 200 && js.at(r.body, "kind") == js.text("agent")) { fail base.oops("registering an agent: $r") }
+    let id = "${(js.at(r.body, "id").as_str() ?? "")}"
+    (keys, id)
+}
+
+/// The role `keys`' list gives `name`, if it lists it.
+priv fn listed(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> Option<str> needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(keys, "GET", "/api/fragments", .None)?
+    js.array(js.at(r.body, "fragments")).and_then({ move a => a.find({ f => js.at(f, "name") == js.of(name) }) }).and_then({ move f => js.at(f, "role").as_str().map({ move x => "$x" }) })
+}
+
+// `keys` signs `method /api/f/<name>[/<rest>]`, for `asker` when one is named
+priv fn sharing_ask(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, asker: Option<str>, method: str, name: str, rest: str, body: Option<std.json.Value>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let path = match rest {
+        "" => "/api/f/$name",
+        rest => "/api/f/$name/$rest",
+    }
+    let path = match asker {
+        .Some(asker) => "$path?for=$asker",
+        .None => path,
+    }
+    api.signed(keys, method, path, body)?
+}
+
+priv fn sharing_hand_for_paul(hand: fragment.nip98.Keys, paul_id: str, app: str, api: fragment.e2e.api.Api, method: str, rest: str, body: Option<std.json.Value>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    sharing_ask(api, hand, .Some(paul_id.clone()), method, app, rest, body)?
+}
+
+priv fn sharing_refused(r: fragment.e2e.api.Reply) -> bool {
+    r.status == 403
+}
+
+priv fn sharing_hold(api: fragment.e2e.api.Api, paul: fragment.nip98.Keys, hand_id: str, held: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(paul, "PUT", "/api/identities/$hand_id/held", .Some(js.obj([("held", js.of(held))])))?
+}
+
+priv fn sharing_waiting(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, asker: Option<str>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "GET", asker.clone().map_or("/api/invites", { move a => "/api/invites?for=$a" }), .None)?
+}
+
+priv fn sharing_row_in(joined: fragment.e2e.api.Reply, id: str) -> std.json.Value {
+    (js.items(js.at(joined.body, "members")).find({ m => js.at(m, "principal") == js.of(id) }) ?? std.json.Value.Null)
+}
+
+priv fn sharing_asks(r: fragment.e2e.api.Reply) -> bool {
+    sharing_refused(r) && r.message().contains("to confirm it in a chat")
+}
+
+/// Goal: Paul's decision of 2026-10-04, "your agent can share on your
+/// behalf", over the API with a signed agent. Method: Hand, a key Paul
+/// registered as his agent, signs `for=<Paul>` on Paul's app and does each
+/// sharing action Paul could, checked as the people it reaches see it and
+/// as Paul's events and members record it; then each case it must not
+/// share in: for someone else, as itself, another person's agent, a
+/// fragment Paul only edits, held, deleting, the cap, and a path spelled
+/// so the router cannot tell what it is (the fragment decides again).
+priv fn sharing(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let (paul, skyler, bob) = (api.person()?, api.person()?, api.person()?)
+    let (paul_id, skyler_id, bob_id) = (api.identity(paul)?, api.identity(skyler)?, api.identity(bob)?)
+    let (hand, hand_id) = agent_of(api, paul)?
+    let (juniper, _) = agent_of(api, skyler)?
+    let app = s.named(api, paul, "shares")?
+    let c = s.create(api, paul, app)?
+    s.commit(c, [("site/index.html", .Some(b"<h1>Paul's app</h1>"))])?
+    s.deploy(c)?
+    api.signed(paul, "PUT", "/api/f/$app/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    let viewer = js.obj([("role", js.text("viewer"))])
+
+    // valid: Paul's agent, for Paul, shares Paul's app as Paul would
+    let direct = sharing_hand_for_paul(hand, paul_id, app, api, "PUT", "members/$bob_id", .Some(viewer.clone()))?
+    s.ok(
+        "Paul's agent, for Paul, adding Bob directly is refused (403), as Paul's own would be, saying to invite him by email",
+        direct.status == 403 && direct.message().contains("invite them by email") && listed(api, bob, app)?.is_none(),
+        direct,
+    )
+    let (_, spare_id) = agent_of(api, paul)?
+    let added = sharing_hand_for_paul(hand, paul_id, app, api, "PUT", "members/$spare_id", .Some(viewer.clone()))?
+    s.ok(
+        "it adds another agent of Paul's at once, and the member names the agent as who added it",
+        added.status == 200 && js.at(added.body, "role") == js.text("viewer") && js.at(added.body, "addedBy") == js.of(hand_id),
+        added,
+    )
+    let again = sharing_hand_for_paul(hand, paul_id, app, api, "PUT", "members/$spare_id", .Some(viewer.clone()))?
+    s.ok("the same PUT again is the same member (a replay)", again.status == 200 && again.body == added.body, js.obj([("first", js.of(added.body)), ("again", js.of(again.body))]))
+    let shared = api.share(app, bob_id, "viewer")?
+    let bobs = listed(api, bob, app)?
+    if !(shared.status == 200 && bobs == .Some("viewer")) { fail base.oops("Bob shared with by a lever: $shared") }
+    let r = sharing_hand_for_paul(hand, paul_id, app, api, "PUT", "members/$bob_id", .Some(js.obj([("role", js.text("editor"))])))?
+    s.ok("it changes Bob's role", r.status == 200 && js.at(r.body, "role") == js.text("editor"), r)
+    let invited = "d-${e2e.key().pubkey_hex()[..12]}@e2e.test"
+    let r = sharing_hand_for_paul(hand, paul_id, app, api, "POST", "invites", .Some(js.obj([("email", js.of(invited)), ("role", js.text("viewer"))])))?
+    s.ok(
+        "it invites by email someone who has never signed in: the invite waits, naming the agent as its maker",
+        r.status == 200 && js.at(js.at(r.body, "invited"), "email") == js.of(invited) && js.at(js.at(r.body, "invited"), "createdBy") == js.of(hand_id),
+        r,
+    )
+    let r = sharing_hand_for_paul(hand, paul_id, app, api, "GET", "invites", .None)?
+    s.ok("lists the invites waiting", r.status == 200 && (js.array(js.at(r.body, "invites")) is .Some(a) && a.any({ i => js.at(i, "email") == js.of(invited) })), r)
+    let r = sharing_hand_for_paul(hand, paul_id, app, api, "DELETE", "invites/$invited", .None)?
+    s.ok("and revokes one", r.status == 200 && js.at(r.body, "revoked") == js.of(invited), r)
+    // an agent's invite to someone who signs in already waits for their
+    // yes too (decision 63): from Paul, as they see it; made by the agent
+    let cleo = api.person()?
+    let r = sharing_hand_for_paul(hand, paul_id, app, api, "POST", "invites", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(cleo))), ("role", js.text("editor"))])))?
+    let theirs = api.signed(cleo, "GET", "/api/invites", .None)?
+    let shown = (js.array(js.at(theirs.body, "invites")).and_then({ move l => l.find({ i => js.at(i, "fragment") == js.of(app) }) }) ?? std.json.Value.Null)
+    let yes = api.signed(cleo, "POST", "/api/invites/$app/accept", .Some(js.obj([])))?
+    let cleo_id = api.identity(cleo)?
+    let members = api.signed(paul, "GET", "/api/f/$app/members", .None)?
+    let row = (js.array(js.at(members.body, "members")).and_then({ move m => m.find({ m => js.at(m, "principal") == js.of(cleo_id) }) }) ?? std.json.Value.Null)
+    s.ok(
+        "it invites someone who signs in already: the invite waits for their yes, theirs to see as from Paul; accepted, they are a member the agent added",
+        r.status == 200
+            && js.at(js.at(r.body, "invited"), "createdBy") == js.of(hand_id)
+            && js.at(shown, "from") == js.of(fragment.e2e.api.Api.email_of(paul))
+            && js.at(shown, "role") == js.text("editor")
+            && yes.status == 200
+            && js.at(row, "role") == js.text("editor")
+            && js.at(row, "addedBy") == js.of(hand_id),
+        js.list([js.of(r.body), js.of(shown), js.of(yes.body), js.of(row)]),
+    )
+    let r = sharing_hand_for_paul(hand, paul_id, app, api, "POST", "invites", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(paul))), ("role", js.text("viewer"))])))?
+    s.ok("an invite to Paul's own email is 400: Paul owns it", r.status == 400 && r.message().contains("owns it"), r)
+    let closed = api.page(app, "", .None)?
+    let r = sharing_hand_for_paul(hand, paul_id, app, api, "PUT", "visibility", .Some(js.obj([("visibility", js.text("public"))])))?
+    let open: Option<fragment.e2e.api.Reply> = .None
+    // the deploy lands: the page is asked again until it has
+    s.eventually(os.secs(20), { =>
+        open = (try api.page(app, "", .None)).ok()
+        (open is .Some(p) && p.status == 200 && p.text.contains("Paul's app"))
+    })
+    s.ok(
+        "it makes the app public: an anonymous visitor it refused before opens it",
+        r.status == 200 && closed.status == 401 && (open is .Some(p) && p.status == 200 && p.text.contains("Paul's app")),
+        js.obj([("set", js.of(r.body)), ("before", js.of(closed.status)), ("after", js.of(open.map({ move p => p.status })))]),
+    )
+    let before = "${(js.at(api.status(paul, app)?.body, "viewToken").as_str() ?? "")}"
+    let r = sharing_hand_for_paul(hand, paul_id, app, api, "POST", "rotate", .Some(js.obj([("scopes", js.list([js.text("view")]))])))?
+    let after = "${(js.at(api.status(paul, app)?.body, "viewToken").as_str() ?? "")}"
+    s.ok(
+        "it rotates the share link",
+        r.status == 200 && js.at(r.body, "rotated") == js.list([js.text("view")]) && js.at(r.body, "viewToken") == js.of(after) && !before.is_empty() && after != before,
+        r,
+    )
+    let defaults = sharing_hand_for_paul(hand, paul_id, app, api, "POST", "rotate", .Some(js.obj([])))?
+    s.ok("and a rotate that names nothing renews both links", defaults.status == 200 && js.at(defaults.body, "rotated") == js.list([js.text("inbox"), js.text("view")]), defaults)
+    let r = sharing_hand_for_paul(hand, paul_id, app, api, "DELETE", "members/$bob_id", .None)?
+    let bobs = listed(api, bob, app)?
+    s.ok("and removes Bob, whose list no longer has it", r.status == 200 && bobs.is_none(), js.obj([("removed", js.of(r.body)), ("listed", js.of(bobs))]))
+    let r = api.signed(paul, "GET", "/api/f/$app/events?tail=50", .None)?
+    let by_hand: Vec<str> = (seq.filter_map((js.items(js.at(r.body, "events"))
+        .filter({ e => js.at(js.at(e, "data"), "by") == js.of(hand_id) && js.at(js.at(e, "data"), "for") == js.of(paul_id) && (js.at(e, "summary").as_str() is .Some(t) && t.contains("(an agent, for ")) })), { e => js.at(e, "kind").as_str() }))
+    s.ok(
+        "Paul's events say his agent did each, for him",
+        ["member.set", "invite.created", "invite.revoked", "visibility", "tokens.rotated", "member.removed"].all({ k => by_hand.contains(k) }),
+        js.of(by_hand),
+    )
+    let itself = sharing_hand_for_paul(hand, paul_id, app, api, "PUT", "members/$hand_id", .Some(js.obj([("role", js.text("owner"))])))?
+    let paul_row = sharing_hand_for_paul(hand, paul_id, app, api, "PUT", "members/$paul_id", .Some(viewer.clone()))?
+    let paul_out = sharing_hand_for_paul(hand, paul_id, app, api, "DELETE", "members/$paul_id", .None)?
+    s.ok(
+        "the role rules hold: it makes no one owner, itself included, and neither changes nor removes Paul",
+        itself.status == 400 && paul_row.status == 400 && paul_out.status == 400,
+        js.obj([("itself", js.of(itself.body)), ("paulsRole", js.of(paul_row.body)), ("paulOut", js.of(paul_out.body))]),
+    )
+    let r = sharing_hand_for_paul(hand, paul_id, app, api, "POST", "invites", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(skyler))), ("role", js.text("editor"))])))?
+    let yes = api.signed(skyler, "POST", "/api/invites/$app/accept", .Some(js.obj([])))?
+    sharing_hand_for_paul(hand, paul_id, app, api, "PUT", "visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    let junipers = sharing_ask(api, juniper, .Some(skyler_id.clone()), "GET", app, "status", .None)?
+    let skylers = api.status(skyler, app)?
+    s.ok(
+        "an invite it makes is Skyler's and their agents': accepted, Skyler edits, and Skyler's agent, acting for them, reaches it too",
+        r.status == 200 && yes.status == 200 && junipers.status == 200 && js.at(junipers.body, "role") == js.text("editor") && skylers.status == 200 && js.at(skylers.body, "role") == js.text("editor"),
+        js.obj([
+            ("invite", js.of(r.body)),
+            ("yes", js.of(yes.body)),
+            ("agent", js.of(junipers.status)),
+            ("skyler", js.of(js.at(skylers.body, "role"))),
+        ]),
+    )
+
+    // invalid: no one else's authority, and nothing that is the owner's own
+    let r = sharing_ask(api, hand, .Some(skyler_id.clone()), "PUT", app, "members/$bob_id", .Some(viewer.clone()))?
+    s.ok("acting for someone else, it shares nothing of Paul's, though Paul owns it", sharing_refused(r) && r.message().contains("its own owner"), r)
+    let r = sharing_ask(api, hand, .None, "PUT", app, "members/$bob_id", .Some(viewer.clone()))?
+    s.ok("nor as itself", sharing_refused(r), r)
+    let for_skyler = sharing_ask(api, juniper, .Some(skyler_id.clone()), "PUT", app, "members/$bob_id", .Some(viewer.clone()))?
+    let for_paul = sharing_ask(api, juniper, .Some(paul_id.clone()), "PUT", app, "members/$bob_id", .Some(viewer.clone()))?
+    s.ok(
+        "another person's agent shares nothing: Skyler's, for Skyler, who edits Paul's app, nor naming Paul",
+        sharing_refused(for_skyler) && for_skyler.message().contains("owner owns") && sharing_refused(for_paul),
+        js.obj([("forSkyler", js.of(for_skyler.body)), ("forPaul", js.of(for_paul.body))]),
+    )
+    let theirs = s.named(api, skyler, "shares-theirs")?
+    s.create(api, skyler, theirs)?
+    api.share(theirs, paul_id, "editor")?
+    let add = sharing_ask(api, hand, .Some(paul_id.clone()), "PUT", theirs, "members/$bob_id", .Some(viewer.clone()))?
+    let open = sharing_ask(api, hand, .Some(paul_id.clone()), "PUT", theirs, "visibility", .Some(js.obj([("visibility", js.text("public"))])))?
+    s.ok("on a fragment Paul only edits (Skyler's), Paul's agent shares nothing", sharing_refused(add) && sharing_refused(open), js.obj([("add", js.of(add.body)), ("visibility", js.of(open.body))]))
+    let r = sharing_hold(api, paul, hand_id, js.text("editor"))?
+    let add = sharing_hand_for_paul(hand, paul_id, app, api, "PUT", "members/$bob_id", .Some(viewer.clone()))?
+    let rotate = sharing_hand_for_paul(hand, paul_id, app, api, "POST", "rotate", .Some(js.obj([("scopes", js.list([js.text("view")]))])))?
+    s.ok(
+        "held below Paul, even at editor, it shares nothing",
+        r.status == 200 && sharing_refused(add) && add.message().contains("holds") && sharing_refused(rotate),
+        js.obj([("add", js.of(add.body)), ("rotate", js.of(rotate.body))]),
+    )
+    sharing_hold(api, paul, hand_id, std.json.Value.Null)?
+    let r = sharing_hand_for_paul(hand, paul_id, app, api, "PUT", "members/$spare_id", .Some(js.obj([("role", js.text("editor"))])))?
+    s.ok("let go, it shares again", r.status == 200, r)
+
+    // it reads and answers the invites waiting for Paul's yes, acting for
+    // him (Paul, 2026-10-22: "skyler invited me to edit a fragment, do you
+    // see it?"), and no other agent does, nor it as itself, nor held
+    let (yes_to, no_to) = (s.named(api, skyler, "asks-paul")?, s.named(api, skyler, "asks-paul-too")?)
+    for f in [yes_to.clone(), no_to.clone()] {
+        s.create(api, skyler, f)?
+        let r = api.signed(skyler, "POST", "/api/f/$f/invites", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(paul))), ("role", js.text("editor"))])))?
+        if !(r.status == 200) { fail base.oops("Skyler invites Paul to $f: $r") }
+    }
+    let seen = sharing_waiting(api, hand, .Some(paul_id.clone()))?
+    let names: Vec<str> = seq.filter_map(js.items(js.at(seen.body, "invites")).filter({ i => js.at(i, "from") == js.of(fragment.e2e.api.Api.email_of(skyler)) }), { i => js.at(i, "fragment").as_str() })
+    let (alone, theirs, as_person) = (sharing_waiting(api, hand, .None)?, sharing_waiting(api, juniper, .Some(paul_id.clone()))?, sharing_waiting(api, paul, .Some(paul_id.clone()))?)
+    s.ok(
+        "acting for Paul, it lists the invites waiting for his yes (from Skyler, to his email); as itself it is 403, so is Skyler's agent naming Paul, and a person naming `for` is 400",
+        seen.status == 200 && names.contains(yes_to) && names.contains(no_to) && alone.status == 403 && theirs.status == 403 && as_person.status == 400,
+        "$seen $alone $theirs $as_person",
+    )
+    sharing_hold(api, paul, hand_id, js.text("editor"))?
+    let held_seen = sharing_waiting(api, hand, .Some(paul_id.clone()))?
+    let held_yes = api.signed(hand, "POST", "/api/invites/$yes_to/accept?for=$paul_id", .Some(js.obj([])))?
+    sharing_hold(api, paul, hand_id, std.json.Value.Null)?
+    s.ok("held below Paul, it neither reads nor answers them (403)", held_seen.status == 403 && held_yes.status == 403 && listed(api, paul, yes_to)?.is_none(), "$held_seen $held_yes")
+    let yes = api.signed(hand, "POST", "/api/invites/$yes_to/accept?for=$paul_id", .Some(js.obj([])))?
+    let no = api.signed(hand, "POST", "/api/invites/$no_to/decline?for=$paul_id", .Some(js.obj([])))?
+    let after = sharing_waiting(api, paul, .None)?
+    let left = js.items(js.at(after.body, "invites")).filter({ i => js.at(i, "from") == js.of(fragment.e2e.api.Api.email_of(skyler)) }).len()
+    let joined = api.signed(skyler, "GET", "/api/f/$yes_to/members", .None)?
+    let (paul_row, hand_row) = (sharing_row_in(joined, paul_id), sharing_row_in(joined, hand_id))
+    s.ok(
+        "its yes makes Paul a member, in his list, and his agents with him (decision 64), it among them; its no takes the other back; neither waits for him now",
+        yes.status == 200
+            && js.at(yes.body, "role") == js.text("editor")
+            && no.status == 200
+            && listed(api, paul, yes_to)? == .Some("editor")
+            && listed(api, paul, no_to)?.is_none()
+            && left == 0
+            && js.at(paul_row, "kind") == js.text("person")
+            && js.at(hand_row, "kind") == js.text("agent")
+            && js.at(hand_row, "owner") == js.of(paul_id),
+        "$yes $no $after $joined",
+    )
+    let deleted = sharing_hand_for_paul(hand, paul_id, app, api, "DELETE", "", .None)?
+    let capped = sharing_hand_for_paul(hand, paul_id, app, api, "PUT", "cap", .Some(js.obj([("id", js.text("agent-cap")), ("micros", js.of(1i64))])))?
+    let still = api.status(paul, app)?
+    s.ok(
+        "for Paul, it deletes his app or sets its cap only on his confirm, on a card in a chat: a key with no chat to ask in is refused, saying so",
+        sharing_asks(deleted) && sharing_asks(capped) && still.status == 200,
+        js.obj([("delete", js.of(deleted.body)), ("cap", js.of(capped.body)), ("status", js.of(still.status))]),
+    )
+    let vis = sharing_ask(api, hand, .Some(skyler_id), "PUT", app, "%76isibility", .Some(js.obj([("visibility", js.text("public"))])))?
+    let cap = sharing_hand_for_paul(hand, paul_id, app, api, "PUT", "%63ap", .Some(js.obj([("id", js.text("agent-cap-2")), ("micros", js.of(1i64))])))?
+    let st = api.status(paul, app)?
+    s.ok(
+        "spelled so the router cannot tell, the fragment refuses alike: visibility for someone else, the cap for Paul",
+        sharing_refused(vis) && sharing_refused(cap) && js.at(st.body, "visibility") == js.text("members"),
+        js.obj([("visibility", js.of(vis.body)), ("cap", js.of(cap.body)), ("now", js.of(js.at(st.body, "visibility")))]),
+    )
+
+}

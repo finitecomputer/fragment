@@ -1,0 +1,557 @@
+/// The public inbox (FIN-1068): the one route a self-hosted box may open to
+/// the internet, so a webhook's sender (Slack's Events API, GitHub, Linear)
+/// reaches an app's inbox. Tailscale Funnel, on a tailnet node of the box's
+/// own, ends the public's TLS and hands each request to this proxy's Unix
+/// socket; the proxy forwards a delivery to an app's inbox (`POST
+/// /api/f/<name>/inbox`, docs/api.md) to the node's front door, and answers
+/// everything else itself, so the platform's pages, sign-in, API and apps
+/// never see the public. What it forwards is checked by the platform as any
+/// delivery is, before any app code runs: the app's inbox token, or its
+/// sender's HMAC (fragment_core::inbox).
+///
+/// It forwards a request only when it is all of these:
+/// - `POST`, HTTP/1.1, to `/api/f/<a fragment's full name>/inbox`, its
+///   query none or `t=<token>` (the inbox token, as `?t=` carries it).
+///   `/inbox/quiet` is not: it is the platform's own SimpleX doors'
+///   question, and a box runs none;
+/// - a body of `Content-Length` bytes, at most `BODY_MAX` (the inbox's own
+///   bound); never chunked, upgraded, or more than one request a
+///   connection (bytes past the body are never read as a request);
+/// - from the sender its peer names in `X-Forwarded-For`, within that
+///   sender's share (`Limits`): requests a second, and requests open at
+///   once, so no one sender's slow uploads hold every place. tailscaled
+///   sets that header to the address it heard from, replacing any the
+///   sender sent (its serve proxy's `addProxyForwardedHeaders`), and
+///   nothing but tailscaled is pointed at the socket.
+///
+/// It passes on the headers an inbox may read its secret from
+/// (`manifest::inbox_header_ok`), the inbox token's and the content type:
+/// never a cookie, credentials, or a forwarding, hop-by-hop or Tailscale
+/// header. It sets the platform's host and scheme, and the sender's address
+/// as nginx does for the tailnet (`CF-Connecting-IP`).
+///
+/// Its answers: a delivery the platform took passes back (its status,
+/// content type and body: a webhook's handshake, such as Slack's URL check);
+/// a refusal is uniform (`answer`), so a stranger learns only taken or not,
+/// never whether an app of that name exists. Its log: a line for each
+/// delivery forwarded, and refusals counted, said once a minute at most.
+namespace fragment.devstack.public_inbox
+
+/// A delivery's body, at most: the inbox's own bound, past which the
+/// platform refuses it (413).
+pub const BODY_MAX: u64 = fragment.proto.limits.RECORD_BODY_MAX_BYTES
+/// A request's head (its line and headers), at most.
+pub const HEAD_MAX: u64 = 16 * 1024
+/// A request's headers, at most.
+pub const HEADERS_MAX: u64 = 64
+/// An answer the platform gives a delivery, at most: its `answer` query's
+/// result is bounded by `RESULT_MAX_BYTES`; past this the answer is the
+/// proxy's 502.
+pub const ANSWER_MAX: u64 = 2 * fragment.proto.limits.RESULT_MAX_BYTES
+/// How long a sender has to send its head, and then its body.
+pub const READ_WAIT: u64 = 10_000_000_000
+/// How long the platform has to answer a delivery.
+pub const UPSTREAM_WAIT: u64 = 30_000_000_000
+/// How long a sender has to take its answer.
+pub const WRITE_WAIT: u64 = 10_000_000_000
+/// A Unix socket's path, at most, in bytes (`sun_path` is 108, its NUL
+/// included, on Linux).
+pub const SOCKET_PATH_MAX: u64 = 107
+
+/// Headers never passed on, whatever `inbox_header_ok` says: hop-by-hop,
+/// forwarding and proxy headers (the proxy sets its own), and what would
+/// change how the platform answers. Lower case.
+priv const DROPPED: [str; 18] = [
+    "connection",
+    "keep-alive",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+    "expect",
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-real-ip",
+    "via",
+    "accept-encoding",
+    "range",
+    "if-none-match",
+]
+/// The inbox token's header, where the platform reads it as it reads
+/// `?t=` (docs/api.md, `POST /api/f/{name}/inbox`).
+priv const TOKEN_HEADER: str = "x-fragment-inbox-token"
+
+/// Header prefixes never passed on: Cloudflare's (the platform reads the
+/// sender's address from `cf-connecting-ip`), Tailscale's, and proxies'.
+priv const DROPPED_PREFIXES: [str; 3] = ["cf-", "tailscale-", "proxy-"]
+
+/// What each sender may send, and how much at once.
+@derive(Copy, Eq)
+pub struct Limits {
+    /// Requests a second, each sender, sustained.
+    pub per_second: f64,
+    /// Requests a sender may send at once, from rest.
+    pub burst: f64,
+    /// Requests the proxy handles at once; past it, 503.
+    pub in_flight: u64,
+    /// Requests one sender may have open at once (its body still coming,
+    /// or the platform's answer); past it, 429.
+    pub per_sender_open: u64,
+    /// Senders it remembers; past it, the one idle longest is forgotten.
+    pub senders: u64,
+}
+
+/// A box's: room for a busy Slack workspace's events from each of
+/// Slack's addresses, a flood from any one sender cut to a trickle, and
+/// no one sender holding more than a sixteenth of the places.
+pub const Limits.BOX: Limits = Limits { per_second: 10.0, burst: 60.0, in_flight: 128, per_sender_open: 8, senders: 4096 }
+
+/// Where it listens, and what it forwards to.
+pub struct Options {
+    /// Its Unix socket: Funnel's target (`unix:<path>`), made 0600.
+    pub socket: str,
+    /// The node's front door, on this machine's loopback.
+    pub upstream_port: u16,
+    /// The platform's URL (`FRAGMENT_PLATFORM_URL`): the host and scheme
+    /// each forwarded request names, as nginx sets them for the tailnet.
+    pub platform_url: str,
+    pub limits: Limits,
+}
+
+/// The proxy, listening until it is freed; then its socket is removed,
+/// if it is still its own (`made`: the file's device and inode).
+pub struct PublicInbox {
+    at: str,
+    made: (u64, u64),
+    stop: chan.Watch<bool>,
+    accepting: chan.Asked<()>,
+}
+
+/// What every connection's handler shares.
+struct Common {
+    upstream: str,
+    host: str,
+    scheme: str,
+    http: http.Client,
+    limits: Limits,
+    counts: std.sync.Shared<std.sync.Mutex<Counts>>,
+}
+
+/// What of it changes.
+struct Counts {
+    senders: Senders,
+    in_flight: u64,
+    /// Each sender's requests open now (`share_key`): at most `in_flight`
+    /// entries, each one's while it is open.
+    open: sorted.Map<std.sys.IpAddr, u64>,
+    /// Requests refused since the last line said so: said at most once a
+    /// minute, never once each, so the public's scans flood no log.
+    quiet: Quiet,
+}
+
+fn Common.new(upstream_port: u16, host: str, scheme: str, limits: Limits) -> Common {
+    // the front door alone: native's client asks no proxy the environment names
+    let client = http.Client.new(http.Options { connect_ns: .Some(5_000_000_000), limit_ns: .Some(UPSTREAM_WAIT), redirects: 0 })
+    let counts = Counts { senders: Senders.new(), in_flight: 0, open: sorted.Map.new<std.sys.IpAddr, u64>(), quiet: Quiet.new() }
+    Common { upstream: "http://127.0.0.1:$upstream_port", host: host.clone(), scheme: scheme.clone(), http: move client, limits, counts: std.sync.Shared.new_mutex(move counts) }
+}
+
+fn Common.share(me: Common) -> Common {
+    Common { upstream: me.upstream.clone(), host: me.host.clone(), scheme: me.scheme.clone(), http: me.http.share(), limits: me.limits, counts: me.counts.share() }
+}
+
+fn Common.free(move me: Common) needs { task.All } {
+    let Common { http: client, counts, .. } = move me
+    client.free()
+    std.sync.Shared.release_mutex(move counts)
+}
+
+/// What the proxy's accept loop holds.
+struct Accepting {
+    listener: net.Listener,
+    common: Common,
+    stop: chan.Watch<bool>,
+    done: chan.Answer<()>,
+}
+
+/// One connection, and its place among the requests held at once: let go
+/// as its handler ends.
+struct Serving {
+    conn: net.Stream,
+    common: Common,
+}
+
+/// Listens on `opts.socket`, replacing a socket an earlier run left
+/// there. A socket something still answers on (another run, live) is
+/// refused and left be, and so is any other kind of file.
+pub fn PublicInbox.start(stack: fragment.devstack.Stack, opts: Options) -> PublicInbox needs { task.All } fails { base.Oops } {
+    let path = opts.socket.clone()
+    if !paths.is_absolute(path) {
+        fail base.oops("the public inbox's socket is an absolute path, not $path")
+    }
+    if path.len() > SOCKET_PATH_MAX {
+        fail base.oops("the public inbox's socket, $path, is longer than a Unix socket's path may be ($SOCKET_PATH_MAX bytes)")
+    }
+    let platform = base.url(opts.platform_url) catch { e => fail base.within(e, "the platform's URL, ${base.quoted(opts.platform_url)}") }
+    let host = match (platform.host.is_empty(), platform.port) {
+        (false, .Some(p)) => "${platform.host}:$p",
+        (false, .None) => platform.host.clone(),
+        (true, _) => fail base.oops("the platform's URL, ${opts.platform_url}, names no host"),
+    }
+    match (try files.symlink_metadata(path)) {
+        .Ok(m) => {
+            if !(m.kind is .Other && is_socket(path)) {
+                fail base.oops("$path is there and is no socket: the public inbox listens there")
+            }
+            if answered(path) {
+                fail base.oops("$path is answered, or held by something that won't take a connection: another fragment-box serves the public inbox there")
+            }
+            files.remove_file(path) catch { e => fail base.within(e, "remove the old socket $path") }
+        }
+        .Err(e) => if !(e.kind is .NotFound) {
+            fail base.within(e, "read $path")
+        },
+    }
+    let listener = net.listen_unix(path) catch { e => fail base.within(e, "listen on $path") }
+    let meta = match (try private(path)) {
+        .Ok(m) => m,
+        .Err(e) => {
+            listener.close()
+            fail e
+        }
+    }
+    let common = Common.new(opts.upstream_port, host, platform.scheme, opts.limits)
+    // its accept waits for a stop beside each connection, so a stop never
+    // depends on reaching the socket by its path
+    let stop = chan.Watch.new(false)
+    let (done, accepting) = chan.once<()>()
+    stack.jobs.go(.Accepting(Accepting { listener: move listener, common: move common, stop: stop.share(), done: move done }))
+    PublicInbox { at: path, made: (meta.dev, meta.ino), stop: move stop, accepting: move accepting }
+}
+
+/// `file_type().is_socket()` of what is at `path` itself.
+priv fn is_socket(path: str) -> bool needs { os.All } {
+    let .Ok(st) = try std.os.lstat_bytes(path) else { return false }
+    (std.sys.stat_mode(st).to_u32() & 0xf000) == 0xc000
+}
+
+/// The socket at `path`, its owner's alone from here.
+priv fn private(path: str) -> files.Meta needs { os.All } fails { base.Oops } {
+    files.set_mode(path, 0o600) catch { e => fail base.within(e, "chmod 600 $path") }
+    files.symlink_metadata(path) catch { e => fail base.within(e, "read $path") }
+}
+
+pub fn PublicInbox.socket(me: PublicInbox) -> str {
+    me.at.clone()
+}
+
+/// How long a start waits on the socket already there to answer.
+priv const PROBE_WAIT: u64 = 1_000_000_000
+
+/// Whether something holds the socket at `path` (a live run's): it takes a
+/// connection, or never refuses one within `PROBE_WAIT` (a run that stopped
+/// taking them, its queue full). Only a socket that refuses at once is an
+/// earlier run's, left by a crash.
+priv fn answered(path: str) -> bool needs { task.All } {
+    let until = clock.after(PROBE_WAIT)
+    // bounded: PROBE_WAIT
+    loop {
+        match (try std.os.unix_connect_nonblocking(path)) {
+            .Ok(fd) => {
+                std.os.close_quiet(move fd)
+                return true
+            }
+            // its queue is full: Rust's connect waits there
+            .Err(std.os.Errno { code }) => if code != std.os.EAGAIN && code != std.os.EINPROGRESS {
+                return false
+            },
+        }
+        if clock.now() >= until || !task.sleep(os.ms(20)) {
+            return true
+        }
+    }
+}
+
+pub fn PublicInbox.free(move me: PublicInbox) needs { task.All } {
+    let PublicInbox { at, made, stop, accepting } = move me
+    let _ = stop.set(true)
+    // its accept sees the stop at once
+    let _ = accepting.recv()
+    stop.free()
+    // its own socket alone: one put there since is another's
+    if (try files.symlink_metadata(at)) is .Ok(m) && (m.dev, m.ino) == made {
+        let _ = try files.remove_file(at)
+    }
+}
+
+/// A line of its log. Said without a trap where nobody reads it: a
+/// delivery goes on.
+priv fn says(line: str) needs { os.All } {
+    let _ = try fragment.devstack.signals.print(line)
+}
+
+/// Its accept loop.
+fn accepts(stack: fragment.devstack.Stack, move a: Accepting) needs { task.All } {
+    // bounded: one turn a connection, until the stop
+    loop {
+        let next = task.select<Option<Result<net.Stream, os.Error>>>({ mut w => {
+            if a.stop.is(true, w) {
+                .Some(.None)
+            } else {
+                match a.listener.poll(mut w) {
+                    .Some(got) => .Some(.Some(move got)),
+                    .None => .None,
+                }
+            }
+        } })
+        let conn = match move next {
+            .Some(.Some(.Ok(conn))) => conn,
+            .Some(.Some(.Err(e))) => {
+                says("public inbox: accept failed: $e")
+                let _ = task.sleep(os.ms(100))
+                continue
+            }
+            .Some(.None) | .None => break,
+        }
+        let held = a.common.counts.with_mutex({ mut n => {
+            n.in_flight += 1
+            n.in_flight - 1
+        } })
+        let s = Serving { conn: move conn, common: a.common.share() }
+        if held >= a.common.limits.in_flight {
+            a.common.refused_quietly("past the requests at once")
+            let _ = try respond(s.conn, Answer.refused(503, "busy"))
+            s.free()
+            continue
+        }
+        stack.jobs.go(.Serving(move s))
+    }
+    a.free()
+}
+
+fn Accepting.free(move a: Accepting) needs { task.All } {
+    let Accepting { listener, common, stop, done } = move a
+    listener.close()
+    common.free()
+    stop.free()
+    let _ = done.send(())
+}
+
+fn Serving.free(move s: Serving) needs { task.All } {
+    let Serving { conn, common } = move s
+    common.counts.with_mutex({ mut n => n.in_flight -= 1 })
+    conn.close()
+    common.free()
+}
+
+/// What the proxy says back: a status, and a body of its own or the
+/// platform's.
+@derive(Eq)
+pub struct Answer {
+    pub status: u16,
+    pub content_type: str,
+    pub body: Vec<u8>,
+    pub retry_after: Option<u64>,
+}
+
+fn Answer.refused(status: u16, error: str) -> Answer {
+    let retry_after = if status == 429 || status == 503 { Option.Some(1u64) } else { Option<u64>.None }
+    Answer { status, content_type: "application/json", body: bytes("{\"error\":\"$error\"}"), retry_after }
+}
+
+fn bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(s)
+    out
+}
+
+/// What the platform answered a delivery, as the public is told it: a
+/// delivery taken passes back whole; a refusal says only that it was
+/// refused (401, 403 and 404 alike: no app of that name, a wrong token and
+/// a wrong signature are one answer), too large, or to come back later;
+/// anything else is the proxy's 502.
+pub fn answer(status: u16, content_type: Option<str>, move body: Vec<u8>, retry_after: Option<str>) -> Answer {
+    if status >= 200 && status <= 299 {
+        let plain = "application/octet-stream"
+        let content_type = match content_type {
+            .Some(t) => if t.len() <= 200 && std.bytes.of_str(t).all({ b => b >= 0x20 && b < 0x7f }) { t.clone() } else { plain },
+            .None => plain,
+        }
+        return Answer { status, content_type, body, retry_after: .None }
+    }
+    if status == 413 {
+        return Answer.refused(413, "too_large")
+    }
+    if status == 429 {
+        let asked = match retry_after {
+            .Some(r) => nums.read_u64(base.trimmed(r)),
+            .None => Option<u64>.None,
+        }
+        let wait = asked.filter({ s => s <= 3600 }) ?? 60
+        return Answer { retry_after: .Some(wait), ..Answer.refused(429, "busy") }
+    }
+    if status >= 400 && status <= 499 {
+        return Answer.refused(403, "refused")
+    }
+    Answer.refused(502, "unavailable")
+}
+
+/// Why a request went no further than the proxy.
+@derive(Eq)
+pub enum Refusal {
+    /// Not a delivery to an app's inbox: 404.
+    NoRoute(str),
+    /// Not HTTP the proxy reads: 400.
+    Malformed(str),
+    /// No `Content-Length`: 411.
+    NoLength,
+    /// An `Expect` other than `100-continue`: 417.
+    Expectation,
+    /// A body past `BODY_MAX`: 413.
+    TooLarge,
+    /// A head past `HEAD_MAX` or `HEADERS_MAX`: 431.
+    HeadTooLarge,
+    /// Its head or body not sent within `READ_WAIT`: 408.
+    Slow,
+    /// Past its sender's share: 429.
+    OverShare,
+}
+
+priv fn Refusal.answer(me: Refusal) -> Answer {
+    match me {
+        .NoRoute(_) => Answer.refused(404, "not_found"),
+        .Malformed(_) => Answer.refused(400, "malformed"),
+        .NoLength => Answer.refused(411, "length_required"),
+        .Expectation => Answer.refused(417, "expectation_failed"),
+        .TooLarge => Answer.refused(413, "too_large"),
+        .HeadTooLarge => Answer.refused(431, "head_too_large"),
+        .Slow => Answer.refused(408, "timeout"),
+        .OverShare => Answer.refused(429, "busy"),
+    }
+}
+
+priv fn Refusal.why(me: Refusal) -> str {
+    match me {
+        .NoRoute(why) => why.clone(),
+        .Malformed(why) => why.clone(),
+        .NoLength => "no Content-Length",
+        .Expectation => "an Expect other than 100-continue",
+        .TooLarge => "a body past the inbox's bound",
+        .HeadTooLarge => "a head past its bound",
+        .Slow => "not sent in time",
+        .OverShare => "past its sender's share",
+    }
+}
+
+/// Forwards `d` to the node's front door: its answer, as the public is
+/// told it (`answer`).
+fn forward(d: Delivery, common: Common) -> Answer needs { task.All } fails { base.Oops } {
+    // the token a query carried goes on in its header, so no URL past here
+    // (the node's front door logs its requests' targets) holds it
+    let sender = d.sender.text()
+    let req = http.ask("POST", "${common.upstream}/api/f/${d.fragment}/inbox")
+        .header("host", common.host)
+        .header("x-forwarded-host", common.host)
+        .header("x-forwarded-proto", common.scheme)
+        .header("x-forwarded-for", sender)
+        .header("cf-connecting-ip", sender)
+    for (name, value) in d.headers {
+        // (native's headers are text: bytes that are none go on as U+FFFD)
+        req = req.header(name, std.text.from_utf8_lossy(value))
+    }
+    if d.token is .Some(t) {
+        req = req.header(TOKEN_HEADER, t)
+    }
+    // its errors are said without their URL, which names the app
+    let resp = common.http.send(req.with(d.body)) catch { e => fail base.oops("the platform did not answer: ${without_url(e.says)}") }
+    let (status, content_type, retry_after) = (resp.status, resp.headers.get("content-type"), resp.headers.get("retry-after"))
+    let body = try resp.body(ANSWER_MAX)
+    resp.free()
+    match move body {
+        .Ok(body) => answer(status, content_type, body, retry_after),
+        .Err(e) => if e.why is .TooLarge {
+            fail base.oops("the platform's answer is past $ANSWER_MAX bytes")
+        } else {
+            // (reqwest's kind for whatever ends a body early)
+            fail base.oops("the platform's answer was cut off (Other)")
+        },
+    }
+}
+
+/// reqwest's `without_url()`: what it says before ` for url (…)`.
+priv fn without_url(says: str) -> str {
+    match base.split_once(says, " for url (") {
+        .Some((what, _)) => what,
+        .None => says.clone(),
+    }
+}
+
+/// One connection's request, from its head to its answer.
+fn serves(move s: Serving) needs { task.All } {
+    let t0 = os.Instant.now()
+    match (try read_request(s.conn, s.common)) {
+        .Ok((d, key)) => {
+            let a = forward(d, s.common) catch { why => {
+                says("public inbox: ${d.fragment}: $why")
+                Answer.refused(502, "unavailable")
+            } }
+            says("public inbox: POST ${d.fragment} ${a.status} (${t0.elapsed() / 1_000_000}ms) from ${d.sender.text()}")
+            // a sender's place is held until its answer is written, as long
+            // as the connection is
+            let _ = try respond(s.conn, a)
+            s.common.closes(key)
+        }
+        .Err(r) => {
+            let a = r.answer()
+            s.common.refused_quietly("${a.status} (${r.why()})")
+            let _ = try respond(s.conn, a)
+        }
+    }
+    s.free()
+}
+
+/// Writes `a` as an HTTP/1.1 answer, and closes the connection.
+fn respond(conn: net.Stream, a: Answer) needs { task.All } fails { os.Error } {
+    let reason = match a.status {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        417 => "Expectation Failed",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        _ => "",
+    }
+    let head = "HTTP/1.1 ${a.status} $reason\r\ncontent-type: ${a.content_type}\r\ncontent-length: ${a.body.len()}\r\ncache-control: no-store\r\nx-content-type-options: nosniff\r\nconnection: close\r\n"
+    if a.retry_after is .Some(s) {
+        head.push("retry-after: $s\r\n")
+    }
+    head.push("\r\n")
+    written(conn, std.bytes.of_str(head))?
+    written(conn, a.body)?
+    conn.shutdown()
+}
+
+/// Rust's `set_write_timeout`, of each write alone: a sender that takes some
+/// of its answer within `WRITE_WAIT` is given as long for the next.
+priv fn written(conn: net.Stream, bytes: [u8]) needs { task.All } fails { os.Error } {
+    let at = 0u64
+    while at < bytes.len() {
+        let end = std.num.min(at + 16 * 1024, bytes.len())
+        conn.deadline(clock.after(WRITE_WAIT))
+        conn.write_all(bytes[at..end])?
+        at = end
+    }
+}

@@ -1,0 +1,384 @@
+/// A self-hosted box's connections (FIN-883; docs/self-host/connections.md):
+/// the node started again as a box (`Shape::Door`: people sign in through
+/// the identity door, and the deployment keeps their connection tokens in
+/// their own Vaults, `FRAGMENT_CONNECTION_TOKENS=vault`), with no WorkOS
+/// Pipes anywhere. A person connects through the same sign-in as hosted's
+/// (the stand-in OAuth provider's consent, the platform's callback), and
+/// their agent uses it through its computer's swap, past its access
+/// token's life, because the Vault refreshes it.
+///
+/// Goal: a connection held in its person's Vault works as one at Pipes
+/// does: listed, swapped, and refreshed before its token lapses, once a
+/// token, never while one is fresh; a rotating refresh token (Slack's)
+/// stored as it rotates, so a second refresh works; a provider's failure
+/// keeps a live token in use and marks nothing; its refusal for good
+/// marks the account for reconnecting, which a reconnect clears; a
+/// Salesforce-shaped account's token goes to its own org's host alone,
+/// through a refresh too; several accounts, the agent's pick; a disconnect
+/// revokes the grant with its refresh token where the row names a
+/// revocation; an operator's wipe of a person revokes each of their grants
+/// before it deletes them; and Pipes is never asked a thing.
+/// Method: the stub agent's `fetch … with <placeholder>` to each row's
+/// host, which the swap sends to the upstream fake; the computer's
+/// `expire-held` lever moves a held token's life to its end (the clock
+/// gate: never waited out); the fake provider's refresh levers.
+namespace fragment.e2e.lanes.box_connections
+
+priv const SECTION: str = "box-connections"
+/// The plain connection: the stand-in provider's, with a revocation.
+priv const PLAIN: str = "e2e-oauth"
+priv const PLAIN_HOST: str = "oauth.test"
+/// A start of the stub, on either runtime.
+priv const WAKE: u64 = os.secs(120)
+
+/// The placeholder `agent` on computer `id` is given for the connection
+/// `provider` (a local run holds the node's host secret, so it makes one
+/// as the platform does).
+priv fn placeholder(s: fragment.e2e.Suite, id: str, agent: str, provider: str) -> str {
+    let tag = fragment.core.swap.TagKey.derive(s.host_secret).tag(id, agent, provider)
+    fragment.core.swap.Placeholder.new(fragment.proto.computer.ProviderKind.Connection, provider, tag).text()
+}
+
+/// The upstream fake's last request's bearer token, after `before` of them.
+priv fn sent_after(s: fragment.e2e.Suite, before: u64) -> Option<(str, str)> needs { e2e.All } fails { base.Oops } {
+    let seen = s.upstream()?.seen()
+    let last = seq.last(e2e.reach(seen, before, .None)?)?.clone()
+    let token = "${(try js.at(js.at(last, "auth"), "authorization").as_str()?.strip_prefix("Bearer ")).ok()?}"
+    .Some(("${(js.at(last, "host").as_str() ?? "")}", token))
+}
+
+pub fn box_connections(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section(SECTION, [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Computers, fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Operator]) {
+        return
+    }
+    let provider = fragment.fakes.oidc.Oidc.start(fragment.e2e.lanes.door.PROVIDER_CLIENT, fragment.e2e.lanes.door.PROVIDER_SECRET) catch { e => fail base.oops("$e") }
+    let callback = "${api.base}/auth/callback"
+    let told = e2e.beside<Result<(), base.Oops>>({ => provider.serves() }, { => provider.stop() }, { => try at_door(mut s, provider, callback) })
+    provider.free()
+    told?
+}
+
+/// The node, stopped, and started again as a box behind the door at `url`.
+priv fn started_behind(mut s: fragment.e2e.Suite, url: str) -> fragment.e2e.api.Api needs { e2e.All } fails { base.Oops } {
+    s.stop()?
+    s.start_through_door(url)?
+}
+
+/// The node behind a door of its own, its provider answering.
+priv fn at_door(mut s: fragment.e2e.Suite, provider: fragment.fakes.oidc.Oidc, callback: str) needs { e2e.All } fails { base.Oops } {
+    let door = fragment.e2e.lanes.door.door_on(provider, fragment.devstack.free_port()?, callback)?
+    let url = door.url.clone()
+    let boxed = started_behind(mut s, url) catch { e => {
+        door.free()
+        fail e
+    } }
+    let checked = fragment.e2e.lanes.door.behind(move door, { => try cases(mut s, boxed) })
+    // the node as the sections after expect it, whatever the cases did
+    s.stop()?
+    s.start(false)?
+    checked?
+}
+
+priv fn cases_fetched(mut n: u32, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat_name: str, agent_name: str, identity: str, s: fragment.e2e.Suite, text: str) -> str needs { e2e.All } fails { base.Oops } {
+    n += 1
+    let r = api.signed(owner, "POST", "/api/f/$chat_name/channels/chat", .Some(js.obj([("id", js.of("box$n")), ("body", js.obj([("text", js.of(text))]))])))?
+    let turn = fragment.e2e.lanes.computers.turn_of(agent_name, chat_name, "chat", (js.at(js.at(r.body, "record"), "seq").as_i64() ?? 0))
+    s.eventually(WAKE, { => cases_reply(api, owner, chat_name, identity, turn).is_some() })
+    (cases_reply(api, owner, chat_name, identity, turn).and_then({ move r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) }) ?? std.Default.default())
+}
+
+priv fn cases_reply(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat_name: str, identity: str, turn: str) -> Option<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, owner, chat_name, "chat"), identity).find({ r => js.at(js.at(r, "body"), "turn") == js.of(turn) })
+}
+
+priv fn cases_fetch(id: str, agent_name: str, s: fragment.e2e.Suite, host: str, provider: str) -> str {
+    "fetch https://$host/v1/me with ${placeholder(s, id, agent_name, provider)}"
+}
+
+priv fn cases_expire(api: fragment.e2e.api.Api, id: str, provider: str, ms: Option<u32>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.lanes.computers.lever_with(api, id, js.obj([("op", js.text("expire-held")), ("provider", js.of(provider)), ("ms", js.of(ms))]))?
+}
+
+// the person's own read of their connections: what settings shows, and
+// what tells their computer at once
+priv fn cases_listed(api: fragment.e2e.api.Api, session: str, provider: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.lanes.connections.row(api, session, provider)?
+}
+
+// connected through the same sign-in as hosted's: the provider's
+// consent, then the platform's callback in the same browser, then
+// settings, which reads the list (and so tells the computer at once)
+priv fn cases_connect(api: fragment.e2e.api.Api, session: str, provider: str, account: str, access: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let (to, cookie, _) = fragment.e2e.lanes.connections.granting_at(api, session, provider, account, .None, access)?
+    let r = fragment.e2e.lanes.connections.back(api, to, .Some(session.clone()), .Some(cookie))?
+    cases_listed(api, session, provider)?
+    r
+}
+
+priv fn cases_pipes(n: (u64, u64, u64, u64, u64)) -> std.json.Value {
+    js.list([js.of(n.0), js.of(n.1), js.of(n.2), js.of(n.3), js.of(n.4)])
+}
+
+priv fn cases_id_of(accounts: Vec<(str, str)>, label: str) -> str {
+    (accounts.find({ pair => let (_, l) = pair; l == label }).map({ move pair => let (id, _) = pair; id.clone() }) ?? std.Default.default())
+}
+
+priv fn cases(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    // nothing below asks Pipes: these stay as they are, start to end
+    let pipes_before = (s.workos()?.import_attempts(), s.workos()?.tokens(PLAIN).len(), s.workos()?.tokens(fragment.e2e.SEVERAL).len(), s.workos()?.tokens(fragment.e2e.SLACK_SHAPED).len(), s.workos()?.tokens(fragment.e2e.ORG_CONNECTION).len())
+
+    // a person of the box, signed in through its door, with a key
+    let owner = e2e.key()
+    let trip = fragment.e2e.lanes.door.sign_in(api, "box-${owner.pubkey_hex()[..10]}@corp.e2e.test")?
+    let session = trip.session() ?? fail base.oops("signed in through the door")
+    let me = api.approve(session, owner)?
+    if !(me.status == 200) { fail base.oops("the box's person approves a key: $me") }
+
+    // their computer, an agent on it, and a chat it is in, awake
+    let r = api.signed(owner, "POST", "/api/computers", .Some(js.obj([])))?
+    let id = "${(js.at(r.body, "computer").as_str() ?? fail base.oops("a computer"))}"
+    let agent_name = s.named(api, owner, "box-agent")?
+    let agent = s.create(api, owner, agent_name)?
+    s.commit(agent, [("fragment.json", .Some(fragment.e2e.lanes.computers.AGENT_JSON.to_vec()))])?
+    s.deploy(agent)?
+    fragment.e2e.lanes.computers.members_only(api, owner, agent_name)?
+    let r = api.signed(owner, "PUT", "/api/computers/$id/agents/$agent_name", .Some(js.obj([])))?
+    let identity = "${(js.at(js.nth(js.at(r.body, "agents"), 0), "identity").as_str() ?? fail base.oops("the agent's identity"))}"
+    let chat_name = s.named(api, owner, "box-chat")?
+    let chat = s.create(api, owner, chat_name)?
+    s.commit(chat, [("fragment.json", .Some(fragment.e2e.lanes.computers.CHAT_JSON.to_vec()))])?
+    s.deploy(chat)?
+    let r = api.signed(owner, "PUT", "/api/f/$chat_name/members/$identity", .Some(js.obj([("role", js.text("editor"))])))?
+    if !(r.status == 200) { fail base.oops("the agent joins the chat: $r") }
+    let awake = s.eventually(WAKE, { => fragment.e2e.lanes.computers.phase(api, owner, id) == "awake" })
+    if !(awake) { fail base.oops("the box's computer wakes: ${fragment.e2e.lanes.computers.phase(api, owner, id)}") }
+    let subscribed = s.eventually(WAKE, { =>
+        ((try api.signed(owner, "GET", "/api/f/$chat_name/subscriptions", .None)).ok() is .Some(r) && (js.array(js.at(r.body, "subscriptions")) is .Some(l) && l.any({ x => js.at(x, "wake") == js.yes(true) && js.at(x, "channel") == js.text("chat") })))
+    })
+    if !(subscribed) { fail base.oops("the agent follows its chat") }
+    let n = 0u32
+
+    let r = cases_connect(api, session, PLAIN, "ada", "read")?
+    let plain = cases_listed(api, session, PLAIN)?
+    s.ok(
+        "a box's person connects through the provider's consent and the platform's callback; their Vault keeps it, and settings lists it connected, its account and its grant",
+        r.status == 200 && js.at(plain, "state") == js.text("connected") && js.at(plain, "account") == js.text("ada@oauth.test") && js.at(plain, "access") == js.text("read") && s.workos()?.import_attempts() == pipes_before.0,
+        js.obj([("callback", js.of(r.status)), ("row", js.of(plain))]),
+    )
+
+    // its agent uses it: the token its grant was given, swapped in
+    let seen = s.upstream()?.seen().len()
+    let said = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, PLAIN_HOST, PLAIN))?
+    let first = sent_after(s, seen)?
+    let given = (first is .Some((host, token)) && host == PLAIN_HOST && s.workos()?.refresh_of(token).is_some() && !s.workos()?.refreshed().contains(token))
+    s.ok("its agent's request to the row's host is swapped the access token its sign-in was given, refreshed by no one", said.starts_with("fetched 200") && given, js.obj([("said", js.of(said)), ("sent", js.maybe_two(first))]))
+    let first = (first.map({ move pair => let (_, t) = pair; t }) ?? std.Default.default())
+
+    // past its life: refreshed once, then that one used while it is fresh
+    let refreshed_before = s.workos()?.refreshed().len()
+    let r = cases_expire(api, id, PLAIN, .None)?
+    let seen = s.upstream()?.seen().len()
+    let said = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, PLAIN_HOST, PLAIN))?
+    let second = (sent_after(s, seen)?.map({ move pair => let (_, t) = pair; t }) ?? std.Default.default())
+    let renewed = s.workos()?.refreshed()
+    s.ok(
+        "past its access token's life, the next request is swapped a token the box refreshed, once, with its refresh token",
+        r.status == 200 && js.at(r.body, "expired") == js.of(1i64) && said.starts_with("fetched 200") && renewed.len() == refreshed_before + 1 && seq.last(renewed) == .Some(second.clone()) && second != first && s.workos()?.refresh_of(second) == s.workos()?.refresh_of(first),
+        js.obj([("lever", js.of(r.body)), ("said", js.of(said)), ("renewed", js.of(renewed.len() - refreshed_before))]),
+    )
+    let seen = s.upstream()?.seen().len()
+    let said = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, PLAIN_HOST, PLAIN))?
+    let third = (sent_after(s, seen)?.map({ move pair => let (_, t) = pair; t }) ?? std.Default.default())
+    s.ok("while it is fresh, the next request uses it again: no refresh", said.starts_with("fetched 200") && third == second && s.workos()?.refreshed().len() == renewed.len(), said)
+
+    // the provider fails a refresh: a token still alive is used, nothing
+    // marked, and the provider not asked again for a while
+    s.workos()?.fail_next_refresh()
+    cases_expire(api, id, PLAIN, .Some(60_000))?
+    let asks = s.workos()?.refresh_asks()
+    let seen = s.upstream()?.seen().len()
+    let said = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, PLAIN_HOST, PLAIN))?
+    let kept = (sent_after(s, seen)?.map({ move pair => let (_, t) = pair; t }) ?? std.Default.default())
+    let state = js.at(cases_listed(api, session, PLAIN)?, "state").clone()
+    s.ok("a refresh the provider fails keeps its token in use while it is alive, and marks nothing", said.starts_with("fetched 200") && kept == second && state == js.text("connected") && s.workos()?.refresh_asks() == asks + 1, js.obj([("said", js.of(said)), ("state", js.of(state))]))
+    let seen = s.upstream()?.seen().len()
+    let said = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, PLAIN_HOST, PLAIN))?
+    let again = (sent_after(s, seen)?.map({ move pair => let (_, t) = pair; t }) ?? std.Default.default())
+    s.ok("and right after, the next request uses it too without asking the provider again (no burst queues behind a failing provider)", said.starts_with("fetched 200") && again == second && s.workos()?.refresh_asks() == asks + 1, said)
+    // the pause over (the lever moves time on): the next request refreshes
+    cases_expire(api, id, PLAIN, .Some(60_000))?
+    let seen = s.upstream()?.seen().len()
+    let said = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, PLAIN_HOST, PLAIN))?
+    let fourth = (sent_after(s, seen)?.map({ move pair => let (_, t) = pair; t }) ?? std.Default.default())
+    s.ok("and once the pause is over, the next request refreshes it", said.starts_with("fetched 200") && seq.last(s.workos()?.refreshed()) == .Some(fourth.clone()) && fourth != second, said)
+    s.workos()?.fail_next_refresh()
+    cases_expire(api, id, PLAIN, .None)?
+    let asks = s.workos()?.refresh_asks()
+    let seen = s.upstream()?.seen().len()
+    let said = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, PLAIN_HOST, PLAIN))?
+    let again = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, PLAIN_HOST, PLAIN))?
+    let state = js.at(cases_listed(api, session, PLAIN)?, "state").clone()
+    s.ok(
+        "one past its life that the provider fails to refresh is refused, saying to try again, and reaches no provider; the next refused at once without asking the provider; still connected",
+        !said.starts_with("fetched 200") && said.contains("try again") && !again.starts_with("fetched 200") && again.contains("try again") && s.upstream()?.seen().len() == seen && s.workos()?.refresh_asks() == asks + 1 && state == js.text("connected"),
+        js.obj([("said", js.of(said)), ("again", js.of(again)), ("state", js.of(state))]),
+    )
+    // the pause over: the next refresh is asked, and refused for good below
+    cases_expire(api, id, PLAIN, .None)?
+
+    // the provider refuses the grant for good: the person reconnects
+    s.workos()?.refuse_next_refresh()
+    let seen = s.upstream()?.seen().len()
+    let said = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, PLAIN_HOST, PLAIN))?
+    let gone = cases_listed(api, session, PLAIN)?
+    s.ok(
+        "a grant the provider refuses for good (invalid_grant) is marked for reconnecting: the request refused, reaching no provider, and settings says so",
+        said.starts_with("fetched 403") && said.contains("authorizing again") && s.upstream()?.seen().len() == seen && js.at(gone, "state") == js.text("needs_reauthorization"),
+        js.obj([("said", js.of(said)), ("row", js.of(gone))]),
+    )
+    let r = cases_connect(api, session, PLAIN, "ada", "read")?
+    let again = cases_listed(api, session, PLAIN)?
+    let seen = s.upstream()?.seen().len()
+    let said = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, PLAIN_HOST, PLAIN))?
+    let fresh = (sent_after(s, seen)?.map({ move pair => let (_, t) = pair; t }) ?? std.Default.default())
+    s.ok("reconnected, it is connected again, one account, and its agent's next request is swapped the new grant's token", r.status == 200 && js.at(again, "state") == js.text("connected") && said.starts_with("fetched 200") && s.workos()?.refresh_of(fresh).is_some() && fresh != fourth, js.obj([("row", js.of(again)), ("said", js.of(said))]))
+
+    // Slack's: its refresh token rotates, each new one kept
+    let r = cases_connect(api, session, fragment.e2e.SLACK_SHAPED, "ada", "read")?
+    let seen = s.upstream()?.seen().len()
+    let said = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, fragment.e2e.SLACK_SHAPED_HOST, fragment.e2e.SLACK_SHAPED))?
+    let given = (sent_after(s, seen)?.map({ move pair => let (_, t) = pair; t }) ?? std.Default.default())
+    let rotated_from = (s.workos()?.refresh_of(given) ?? std.Default.default())
+    let renewed: Vec<(bool, str)> = []
+    for _ in 0..2 {
+        cases_expire(api, id, fragment.e2e.SLACK_SHAPED, .None)?
+        let seen = s.upstream()?.seen().len()
+        let said = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, fragment.e2e.SLACK_SHAPED_HOST, fragment.e2e.SLACK_SHAPED))?
+        renewed.push((said.starts_with("fetched 200"), (sent_after(s, seen)?.map({ move pair => let (_, t) = pair; t }) ?? std.Default.default())))
+    }
+    // (looked at before the check, which borrows the suite)
+    let provider = s.workos()?
+    let rotations: Vec<Option<str>> = renewed.map({ pair => let (_, t) = pair; provider.refresh_of(t) })
+    let all_refreshed = renewed.all({ pair => let (ok, t) = pair; ok && provider.refreshed().contains(t) })
+    let rotated_from_spent = !provider.refreshes_with(rotated_from)
+    s.ok(
+        "a Slack-shaped grant's refresh token rotates at each refresh, and the box keeps each new one: two refreshes in a row both work, the first refresh token spent",
+        r.status == 200 && said.starts_with("fetched 200") && all_refreshed && rotated_from_spent && rotations[0] != rotations[1] && rotations.all({ r => r != .Some(rotated_from.clone()) }),
+        js.obj([("renewed", js.of(renewed.map({ pair => let (ok, _) = pair; ok })))]),
+    )
+
+    // Salesforce's shape: no life named, its org's own host
+    s.workos()?.omit_next_expires_in()
+    let r = cases_connect(api, session, fragment.e2e.ORG_CONNECTION, "acme", "read")?
+    let own = "acme.${fragment.fakes.workos.ACCOUNT_HOSTS_UNDER}"
+    let seen = s.upstream()?.seen().len()
+    let at_own = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, own, fragment.e2e.ORG_CONNECTION))?
+    let to_own = sent_after(s, seen)?
+    let seen = s.upstream()?.seen().len()
+    let elsewhere = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, "rival.${fragment.fakes.workos.ACCOUNT_HOSTS_UNDER}", fragment.e2e.ORG_CONNECTION))?
+    s.ok(
+        "a Salesforce-shaped account's token goes to its own org's host, as its grant named it, and to no other org's",
+        r.status == 200 && at_own.starts_with("fetched 200") && (to_own is .Some((h, _)) && h == own) && elsewhere.starts_with("fetched 403") && elsewhere.contains("is at $own") && s.upstream()?.seen().len() == seen,
+        js.obj([("own", js.of(at_own)), ("elsewhere", js.of(elsewhere))]),
+    )
+    cases_expire(api, id, fragment.e2e.ORG_CONNECTION, .None)?
+    let seen = s.upstream()?.seen().len()
+    let at_own = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, own, fragment.e2e.ORG_CONNECTION))?
+    let renewed = sent_after(s, seen)?
+    let seen = s.upstream()?.seen().len()
+    let at_login = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, fragment.e2e.ORG_CONNECTION_HOST, fragment.e2e.ORG_CONNECTION))?
+    let at_login_sent = sent_after(s, seen)?
+    s.ok(
+        "refreshed (its answers name no life), it still goes to its own org's host, and to the row's named host",
+        at_own.starts_with("fetched 200") && (renewed is .Some((h, t)) && h == own && s.workos()?.refreshed().contains(t)) && at_login.starts_with("fetched 200") && (at_login_sent is .Some((h, _)) && h == fragment.e2e.ORG_CONNECTION_HOST),
+        js.obj([("own", js.of(at_own)), ("login", js.of(at_login))]),
+    )
+
+    // several accounts: the oldest is the agent's, unless it picks another
+    let (first_add, second_add) = (cases_connect(api, session, fragment.e2e.SEVERAL, "work", "write")?, {
+        let r = fragment.e2e.lanes.connections.begin_as(api, session, fragment.e2e.SEVERAL, js.obj([("access", js.text("write")), ("add", js.yes(true))]))?
+        if !(r.status == 200) { fail base.oops("begin another account: $r") }
+        let cookie = r.cookies().find({ c => c.starts_with("fragment_connection=") }) ?? fail base.oops("connection cookie")
+        let to = base.url(js.at(r.body, "url").as_str() ?? fail base.oops("authorize URL"))?
+        e2e.and_query(mut to, "account", "home")?
+        let consent = api.external(to.href())?
+        let r = fragment.e2e.lanes.connections.back(api, consent.header("location"), .Some(session.clone()), .Some(cookie))?
+        cases_listed(api, session, fragment.e2e.SEVERAL)?
+        r
+    })
+    let several = cases_listed(api, session, fragment.e2e.SEVERAL)?
+    let accounts: Vec<(str, str)> = ((js.array(js.at(several, "accounts")).map({ move l => (l.map({ a => ("${(js.at(a, "id").as_str() ?? "")}", "${(js.at(a, "account").as_str() ?? "")}") })) })) ?? std.Default.default())
+    let (work, home) = (cases_id_of(accounts, "work@oauth.test"), cases_id_of(accounts, "home@oauth.test"))
+    let seen = s.upstream()?.seen().len()
+    let said = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, fragment.e2e.SEVERAL_HOST, fragment.e2e.SEVERAL))?
+    let default_token = (sent_after(s, seen)?.map({ move pair => let (_, t) = pair; t }) ?? std.Default.default())
+    let picked = api.signed(owner, "PUT", "/api/computers/$id/agents/$agent_name/accounts/${fragment.e2e.SEVERAL}", .Some(js.obj([("account", js.of(home))])))?
+    let seen = s.upstream()?.seen().len()
+    let said_picked = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, fragment.e2e.SEVERAL_HOST, fragment.e2e.SEVERAL))?
+    let picked_token = (sent_after(s, seen)?.map({ move pair => let (_, t) = pair; t }) ?? std.Default.default())
+    s.ok(
+        "several accounts at one connection, each its own grant: the agent's requests use the oldest, and the one its owner picks after",
+        first_add.status == 200 && second_add.status == 200 && accounts.len() == 2 && work.starts_with("held_") && home.starts_with("held_")
+            && said.starts_with("fetched 200") && said_picked.starts_with("fetched 200") && picked.status == 200
+            && s.workos()?.refresh_of(default_token).is_some() && s.workos()?.refresh_of(picked_token).is_some() && s.workos()?.refresh_of(default_token) != s.workos()?.refresh_of(picked_token),
+        js.obj([("accounts", js.twos(accounts)), ("said", js.of(said)), ("picked", js.of(said_picked))]),
+    )
+    let home_refresh = (s.workos()?.refresh_of(picked_token) ?? std.Default.default())
+    let off = api.signed(owner, "DELETE", "/api/connections/${fragment.e2e.SEVERAL}?account=$home", .None)?
+    let left = cases_listed(api, session, fragment.e2e.SEVERAL)?
+    s.ok(
+        "disconnecting one of them revokes that grant with its refresh token at the provider, and leaves the other connected",
+        off.status == 200 && js.at(off.body, "revoked") == js.yes(true) && s.workos()?.revoked().contains(home_refresh) && !s.workos()?.refreshes_with(home_refresh)
+            && js.at(left, "state") == js.text("connected") && (js.array(js.at(left, "accounts")) is .Some(l) && l.len() == 1 && js.at(l[0], "id") == js.of(work)),
+        js.obj([("off", js.of(off.body)), ("left", js.of(left))]),
+    )
+
+    // a disconnect revokes where its row says, and ends every swap of it
+    let plain_refresh = (s.workos()?.refresh_of(fresh) ?? std.Default.default())
+    let off = api.signed(owner, "DELETE", "/api/connections/$PLAIN", .None)?
+    let seen = s.upstream()?.seen().len()
+    let said = cases_fetched(mut n, api, owner, chat_name, agent_name, identity, s, cases_fetch(id, agent_name, s, PLAIN_HOST, PLAIN))?
+    s.ok(
+        "a disconnect revokes the grant with its refresh token, deletes it from the Vault, and its agent's next request is refused, reaching no provider",
+        off.status == 200 && js.at(off.body, "revoked") == js.yes(true) && js.at(off.body, "state") == js.text("not_connected") && s.workos()?.revoked().contains(plain_refresh) && said.starts_with("fetched 403") && s.upstream()?.seen().len() == seen,
+        js.obj([("off", js.of(off.body)), ("said", js.of(said))]),
+    )
+    let off = api.signed(owner, "DELETE", "/api/connections/${fragment.e2e.SLACK_SHAPED}", .None)?
+    s.ok("one whose row names no revocation (Slack's) is deleted, said unrevoked, so settings tells its person to remove the app at the provider", off.status == 200 && js.at(off.body, "revoked") == js.yes(false) && js.at(off.body, "state") == js.text("not_connected"), off.body)
+
+    // an operator's wipe of a box person: each grant revoked at its
+    // provider, with its refresh token, before it is deleted
+    let wiper = s.wiper.clone() ?? fail base.oops("Need::Operator lends an operator key")
+    let cy = e2e.key()
+    let email = "box-wiped-${cy.pubkey_hex()[..10]}@corp.e2e.test"
+    let cy_session = fragment.e2e.lanes.door.sign_in(api, email)?.session() ?? fail base.oops("signed in through the door")
+    if !(api.approve(cy_session, cy)?.status == 200) { fail base.oops("the wiped person's key") }
+    let cy_id = api.identity(cy)?
+    let (to, cookie, _) = fragment.e2e.lanes.connections.granting_at(api, cy_session, PLAIN, "cy-wiped", .None, "read")?
+    let r = fragment.e2e.lanes.connections.back(api, to, .Some(cy_session.clone()), .Some(cookie))?
+    let connected = js.at(fragment.e2e.lanes.connections.row(api, cy_session, PLAIN)?, "state") == js.text("connected")
+    let grants = s.workos()?.refresh_tokens_of("cy-wiped")
+    let wiped = std.json.Value.Null
+    for _ in 0..30 {
+        let w = api.signed(wiper, "POST", "/api/people/$email/wipe", .Some(js.obj([("confirm", js.of(cy_id))])))?
+        wiped = w.body.clone()
+        if w.status != 200 || js.at(w.body, "state") == js.text("wiped") {
+            break
+        }
+    }
+    api.wiped(cy_id)
+    let provider = s.workos()?
+    let all_revoked = grants.all({ g => provider.revoked().contains(g) && !provider.refreshes_with(g) })
+    let ran_connections = (js.array(js.at(wiped, "ran")) is .Some(l) && l.any({ x => js.at(x, "step") == js.text("connections") && js.at(x, "done") == js.yes(true) }))
+    s.ok(
+        "an operator's wipe of a box person revokes each of their held grants at its provider, with its refresh token, then finishes",
+        r.status == 200 && connected && grants.len() == 1 && js.at(wiped, "state") == js.text("wiped") && all_revoked,
+        js.obj([("wipe", js.of(wiped)), ("connections_step_seen", js.of(ran_connections))]),
+    )
+
+    // and Pipes was never asked a thing
+    let pipes_after = (s.workos()?.import_attempts(), s.workos()?.tokens(PLAIN).len(), s.workos()?.tokens(fragment.e2e.SEVERAL).len(), s.workos()?.tokens(fragment.e2e.SLACK_SHAPED).len(), s.workos()?.tokens(fragment.e2e.ORG_CONNECTION).len())
+    s.ok("no import reached Pipes, and Pipes minted no token for any of them: the box holds and refreshes them itself", cases_pipes(pipes_after) == cases_pipes(pipes_before), js.obj([("before", cases_pipes(pipes_before)), ("after", cases_pipes(pipes_after))]))
+
+}
+

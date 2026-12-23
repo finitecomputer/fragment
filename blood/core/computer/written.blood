@@ -1,0 +1,249 @@
+/// A computer's disk writes, charged to its owner (docs/ledger.md, "A
+/// computer's disk writes"; FIN-783): what its guest put in the platform's
+/// bucket through the platform's route, as its daily count lists its disk
+/// (`Stored`): each life's objects, under its epoch (`e<epoch>/…`, written
+/// once), their bytes and their number. Priced as two keys every book
+/// carries (`price::DEFAULT_DISK_WRITES`: egress for the bytes, R2's Class
+/// A for the puts), so the release before, whose book lacks them, charges
+/// nothing rather than reading a usage kind it does not know. Its own meta
+/// row (`written`), which that release never reads.
+///
+/// A life is charged what reached the bucket at each count, then again its
+/// growth, until it is settled: `SETTLE_MS` after a count first saw a newer
+/// life (a put in flight as its life ended, or its sleep's last, lands
+/// within minutes of that newer life's start, so before it; Codex on this
+/// change's first heads), at a count that charged its growth first. Lives
+/// settled are never counted again, so a cleaner's deletes are no credit.
+///
+/// What the platform writes by itself is never its owner's: a disk's first
+/// count starts from what is there (a release before this one counted
+/// nothing; a move's copy lands before its computer is on a disk, so before
+/// its first count).
+namespace fragment.core.computer.written
+
+/// A life is settled this long after a count first saw a newer one: never
+/// counted again.
+pub const SETTLE_MS: i64 = 24 * 3_600_000
+/// Lives kept open at most (a computer started this many times in a day):
+/// past them, the oldest are settled as they stand.
+pub const OPEN_MAX: u64 = 256
+/// The latest time a count keeps (Unix ms, the year 9999).
+priv const TIME_MAX_MS: i64 = 253_402_300_799_999
+
+/// What a count's listing found of one life (its epoch's objects): their
+/// bytes and their number.
+@derive(Copy, Default, Eq)
+pub struct Life {
+    pub bytes: u64,
+    pub objects: u64,
+}
+
+/// One object of `size` bytes listed under life `epoch`, added to
+/// `lives` (by epoch, oldest first: a sorted list, which costs the
+/// cell's Wasm less than a map).
+pub fn Life.add(mut lives: Vec<(u64, Life)>, epoch: u64, size: u64) {
+    let i = place(mut lives, epoch, Life.default())
+    lives[i].1.bytes = lives[i].1.bytes.saturating_add(size)
+    lives[i].1.objects += 1
+}
+
+/// Where `epoch` stands in `list` (by epoch, oldest first), put there as
+/// `first` when it was not.
+priv fn place<T: Copy>(mut list: Vec<(u64, T)>, epoch: u64, first: T) -> u64 {
+    let i = list.view_of().partition_point({ pair => pair.0 < epoch })
+    if i == list.len() || list[i].0 != epoch {
+        base.sure((try list.insert(i, (epoch, first))), "a place in the list")
+    }
+    i
+}
+
+/// An open life: what of it was charged, and when a count first saw a
+/// newer life (none yet: it may be the one writing).
+@derive(Copy, Default, Eq)
+pub struct Open {
+    pub bytes: u64,
+    pub objects: u64,
+    pub newer_at: Option<i64>,
+}
+
+/// A count's row still owed to its owner's ledger: its number (its
+/// references'), what it charges, and when it was counted. Made again the
+/// same until the ledger takes it.
+@derive(Copy, Eq)
+pub struct Owed {
+    pub n: u64,
+    pub bytes: u64,
+    pub objects: u64,
+    pub at_ms: i64,
+}
+
+/// What a disk's writes were charged: every life up to `settled` whole and
+/// settled; the lives after it (`open`), what of each was charged; the
+/// number its next row takes (`n`); and its row still owed. `open` is by
+/// epoch, oldest first, each once.
+@derive(Default, Eq)
+pub struct Written {
+    pub settled: u64,
+    pub open: Vec<(u64, Open)>,
+    pub n: u64,
+    pub owed: Option<Owed>,
+}
+
+/// A time a count could have, as its row writes it.
+priv fn time(s: str) -> Option<i64> {
+    nums.read_i64(s).filter({ at => at >= 0 && at <= TIME_MAX_MS })
+}
+
+/// What its meta row says (`text`'s form); none for any other (its next
+/// count then starts afresh, charging nothing).
+pub fn Written.read(text: str) -> Option<Written> {
+    let parts = text.split(" ")
+    let settled = nums.read_u64(parts.get_cloned(0)?)?
+    let n = nums.read_u64(parts.get_cloned(1)?)?
+    let owed: Option<Owed> = match parts.get_cloned(2)? {
+        "-" => .None,
+        o => {
+            let f: Vec<str> = o.split(":")
+            if f.len() != 3 {
+                return .None
+            }
+            let at_ms = time(f[2])?
+            .Some(Owed { n, bytes: nums.read_u64(f[0])?, objects: nums.read_u64(f[1])?, at_ms })
+        }
+    }
+    let open: Vec<(u64, Open)> = []
+    for life in seq.after(parts, 3) {
+        let f: Vec<str> = life.split(":")
+        if f.len() != 4 || open.len() >= OPEN_MAX {
+            return .None
+        }
+        let epoch: u64 = nums.read_u64(f[0])?
+        let newer_at: Option<i64> = if f[3] == "-" { .None } else { .Some(time(f[3])?) }
+        // each after the one before, as `text` writes them
+        if epoch <= seq.last(open).map_or(settled, { move pair => pair.0 }) {
+            return .None
+        }
+        open.push((epoch, Open { bytes: nums.read_u64(f[1])?, objects: nums.read_u64(f[2])?, newer_at }))
+    }
+    .Some(Written { settled, open, n, owed })
+}
+
+/// Its meta row: `<settled> <n> <owed: bytes:objects:at, or ->
+/// <epoch:bytes:objects:newer_at, or ->…`.
+pub fn Written.text(me: Written) -> str {
+    let owed = me.owed.map_or("-", { move o => "${o.bytes}:${o.objects}:${o.at_ms}" })
+    let t = "${me.settled} ${me.n} $owed"
+    for (epoch, o) in me.open {
+        let newer = o.newer_at.map_or("-", { move at => "$at" })
+        t.push(" $epoch:${o.bytes}:${o.objects}:$newer")
+    }
+    t
+}
+
+/// A count at `now_ms` of what its disk holds, by life (`lives`: FPAC's
+/// names alone), from what was charged (`before`). Its first count
+/// (none before) starts from what is there now and charges nothing:
+/// every life listed opens at what it holds, so what any goes on
+/// writing (a late put too) is charged. A row still owed is kept as it
+/// is and sent first: nothing is counted over it. Otherwise, owed: what
+/// each life after the settled ones holds past what was charged of it;
+/// then each settled that may be, oldest first.
+pub fn Written.count(before: Option<Written>, lives: [(u64, Life)], now_ms: i64) -> Written {
+    Written.count_settling(before, lives, now_ms, SETTLE_MS, 0)
+}
+
+/// `count`, a life settled `settle_ms` after a newer one was first seen
+/// (`SETTLE_MS`; a test fleet's lever, less: its disk has nothing a day
+/// old); each life before `began` (its Durable Object's newest start,
+/// whether or not that life wrote) or before the newest listed is one a
+/// newer life followed. `lives` by epoch, oldest first (`Life::add`).
+pub fn Written.count_settling(before: Option<Written>, lives: [(u64, Life)], now_ms: i64, settle_ms: i64, began: u64) -> Written {
+    assert seq.windows(lives, 2).all({ p => p[0].0 < p[1].0 }) // lives are listed by epoch, each once
+    let top = std.num.max(seq.last(lives).map_or(0, { move pair => pair.0 }), began)
+    let b = match before {
+        .Some(b) if b.owed.is_some() => return b.clone(),
+        .Some(b) => b.clone(),
+        .None => {
+            let open = seq.map(lives, { pair => let (e, l) = pair; (e, Open { bytes: l.bytes, objects: l.objects, newer_at: .None }) })
+            Written { settled: if lives.is_empty() { 0 } else { lives[0].0 - 1 }, open, n: 0, owed: .None }
+        }
+    }
+    let w = Written { settled: b.settled, open: b.open.clone(), n: b.n, owed: .None }
+    let (bytes, objects) = (0u64, 0u64)
+    for (epoch, life) in seq.keep(lives, { pair => pair.0 > b.settled }) {
+        let i = place(mut w.open, epoch, Open.default())
+        let charged = w.open[i].1
+        bytes = bytes.saturating_add(life.bytes.saturating_sub(charged.bytes))
+        objects = objects.saturating_add(life.objects.saturating_sub(charged.objects))
+        w.open[i].1.bytes = std.num.max(charged.bytes, life.bytes)
+        w.open[i].1.objects = std.num.max(charged.objects, life.objects)
+    }
+    // a newer life seen: each before it starts toward settling now
+    for pair in mut w.open {
+        if pair.0 < top {
+            pair.1.newer_at = .Some(pair.1.newer_at ?? now_ms)
+        }
+    }
+    // settled, oldest first, its growth charged above: SETTLE_MS after
+    // a count first saw a newer life
+    let gone = 0u64
+    for i in 0..w.open.len() { let (epoch, open) = w.open[i];
+        let due = (open.newer_at is .Some(at) && now_ms.saturating_sub(at) >= settle_ms)
+        if !due && w.open.len() - i <= OPEN_MAX {
+            break
+        }
+        w.settled = epoch
+        gone = i + 1
+    }
+    w.open.drop_front(gone)
+    w.owed = (if (bytes > 0 || objects > 0) { .Some(Owed { n: w.n, bytes, objects, at_ms: now_ms }) } else { .None })
+    w
+}
+
+/// Whether it holds room for one more open life (`OPEN_MAX`): a row
+/// past it would not read back (`read`), so no life of the platform's
+/// is added to a full one (Codex on PR 5).
+pub fn Written.has_room(me: Written) -> bool {
+    me.open.len() < OPEN_MAX
+}
+
+/// Life `epoch`, the platform's own (its disk's compaction,
+/// `computer::compact`), newer than any it holds, with room for it
+/// (`has_room`): open at the most there could be, so nothing it writes
+/// is ever charged; it settles as any life does.
+pub fn Written.platform(mut me: Written, epoch: u64) {
+    assert me.has_room() // a row with room for the platform's life
+    assert epoch > seq.last(me.open).map_or(me.settled, { move pair => pair.0 }) // the platform's life is the newest
+    me.open.push((epoch, Open { bytes: u64.MAX, objects: u64.MAX, newer_at: .None }))
+}
+
+/// One row of what `o` owes for `computer`.
+priv fn row(o: Owed, computer: str, what: str, key: str, units: u64) -> fragment.core.ledger.MeterRow {
+    fragment.core.ledger.MeterRow {
+        reference: "$what:$computer:${o.n}",
+        usage: fragment.core.price.usage.Usage.Key { key: "$key", units },
+        fragment: .None,
+        agent: .None,
+        computer: .Some("$computer"),
+        at_ms: o.at_ms,
+    }
+}
+
+/// The batch that sends its row owed for computer `computer`: its bytes
+/// and its puts, under its row's number, so the same each time it is
+/// made; none with none owed.
+pub fn Written.owed_batch(me: Written, computer: str) -> Option<fragment.core.ledger.Meter> {
+    let o = me.owed?
+    let rows: Vec<fragment.core.ledger.MeterRow> = (seq.keep([row(o, computer, "written", fragment.core.price.defaults.DISK_WRITE_BYTES, o.bytes), row(o, computer, "puts", fragment.core.price.defaults.DISK_WRITE_PUTS, o.objects)],
+        { r => (r.usage is .Key { units, .. } && units > 0) }))
+    (if (!rows.is_empty()) { .Some(fragment.core.ledger.Meter { batch: "written:$computer:${o.n}", rows }) } else { .None })
+}
+
+/// The owner's ledger has its row (charged now, before, or refused for
+/// good): owed no more, and its next row takes the next number.
+pub fn Written.took(mut me: Written) {
+    if me.owed.take().is_some() {
+        me.n += 1
+    }
+}
+

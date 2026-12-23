@@ -1,0 +1,260 @@
+namespace fragment.bridge.simplex.save
+
+/// Goal: a stopped core's messages past its cursor, from its contact
+/// alone, received alone, by their senders' ids as its JSON names them
+/// (standard base64 of the id stored), oldest first, at most `max` and
+/// one more. Method: a chat database of its tables' columns.
+test "what a core received past its cursor reads" {
+    provide { bridge.Host } {
+        let d = paths.join(os.temp_dir(), "save-past-${os.pid()}")
+        let _ = try files.remove_dir_all(d)
+        files.create_dir_all(d)?
+        let c = rusqlite.Connection.open(paths.join(d, DBS[0]))?
+        c.execute_batch("CREATE TABLE chat_items (chat_item_id INTEGER PRIMARY KEY, contact_id INTEGER, item_sent INTEGER, shared_msg_id BLOB); CREATE TABLE files (file_id INTEGER PRIMARY KEY, chat_item_id INTEGER, file_path TEXT);")?
+        let items: Vec<(i64, i64, i64, Vec<u8>)> = [(40, 3, 0, std.bytes.of_str("qPWF0qhirOeixjgu")), (41, 3, 0, std.bytes.of_str("nQNYc3pBg4jmiYFy")), (42, 3, 1, std.bytes.of_str("kYJfQnlsuwOuM4Z0")), (43, 4, 0, std.bytes.of_str("FPE9+iqQrsUk42re")), (44, 3, 0, std.bytes.of_str("E/VvTgrNBEB0kqgB")), (45, 3, 0, [0xfb, 0xff, 0xbf])]
+        for (id, contact, sent, shared) in items {
+            c.execute("INSERT INTO chat_items VALUES (?1, ?2, ?3, ?4)", sql.row([sql.of(id), sql.of(contact), sql.of(sent), sql.blob(shared)]))?
+        }
+        // 41's file still here (its post not made); 44's let go once posted
+        c.execute_batch("INSERT INTO files VALUES (1, 41, 'kept.m4a'), (2, 44, 'posted.m4a');")?
+        c.close()?
+        files.create_dir_all(paths.join(d, "files"))?
+        files.write(paths.join(paths.join(d, "files"), "kept.m4a"), std.bytes.of_str("voice"))?
+        // as the core's own JSON names them (images/bridge's fixtures;
+        // simplexmq's `strEncode`, URL-safe: 45's bytes are where it differs)
+        let want: Vec<(i64, str, bool)> = [(41, "blFOWWMzcEJnNGptaVlGeQ==", true), (44, "RS9WdlRnck5CRUIwa3FnQg==", false), (45, "-_-_", false)]
+        assert received_past(d, 3, 40, 10)? == want
+        assert received_past(d, 3, 0, 1)?.len() == 2 // one past its bound, so it is seen
+        let _ = try files.remove_dir_all(d)
+    }
+}
+
+priv fn dir(name: str) -> str needs { bridge.All } {
+    let d = paths.join(os.temp_dir(), "door-save-$name-${os.pid()}")
+    let _ = (try files.remove_dir_all(d))
+    base.sure((try files.create_dir_all(d)), "it is there")
+    d
+}
+
+/// The core's own way of writing (simplexmq: `busy_timeout` 100 ms,
+/// `BEGIN IMMEDIATE`), on a database a save is copying.
+priv fn core_writer(path: str) -> rusqlite.Connection needs { bridge.All } {
+    let c = base.sure((try rusqlite.Connection.open(path)), "it is there")
+    base.sure((try c.busy_timeout(os.ms(100))), "it is there")
+    base.sure((try c.execute_batch("CREATE TABLE IF NOT EXISTS msgs (id INTEGER PRIMARY KEY, body BLOB)")), "it is there")
+    c
+}
+
+/// Goal: a save's copy never fails the core's commit (the spike's first
+/// fix). Method: a reader holds a read transaction, as a copy does,
+/// while the core's writer commits; in the rollback journal the commit
+/// is BUSY, in WAL mode (`wal`) it commits.
+test "a save reading never fails the cores commit" {
+    provide { bridge.Host } {
+        for (wal_first, commits) in [(false, false), (true, true)] {
+            let d = dir("wal-$wal_first")
+            if wal_first {
+                wal(d)?
+            }
+            let writer = core_writer(paths.join(d, DBS[0]))
+            writer.execute("INSERT INTO msgs (body) VALUES (x'00')", [])?
+            let reader = rusqlite.Connection.open(paths.join(d, DBS[0]))?
+            reader.execute_batch("BEGIN; SELECT count(*) FROM msgs;")?
+            writer.execute_batch("BEGIN IMMEDIATE; INSERT INTO msgs (body) VALUES (x'01');")?
+            let commit = try writer.execute_batch("COMMIT")
+            assert commit.is_ok() == commits // WAL first: {wal_first}, the commit: {commit:?}
+            reader.close()?
+            writer.close()?
+        }
+    }
+}
+
+/// Goal: `wal` leaves both databases in WAL mode for the core, a new one
+/// made with `auto_vacuum = FULL`, an existing one (an adopted link's)
+/// switched in place with its rows. Method: each case, read back.
+test "both databases are left in wal mode" {
+    provide { bridge.Host } {
+        let d = dir("modes")
+        let old = core_writer(paths.join(d, DBS[1]))
+        old.execute("INSERT INTO msgs (body) VALUES (x'07')", [])?
+        old.close()?
+        wal(d)?
+        for (db, vacuum) in [(DBS[0], 1i64), (DBS[1], 0)] {
+            let c = rusqlite.Connection.open(paths.join(d, db))?
+            let mode: str = c.query_row("PRAGMA journal_mode", [])?.get(0)?
+            let auto: i64 = c.query_row("PRAGMA auto_vacuum", [])?.get(0)?
+            assert mode == "wal" && auto == vacuum // {db}
+            c.close()?
+        }
+        let n: i64 = count(paths.join(d, DBS[1]), "SELECT count(*) FROM msgs")
+        assert n == 1 // the adopted database keeps its rows
+    }
+}
+
+/// What `sql` counts in the database at `path`.
+priv fn count(path: str, sql: str) -> i64 needs { bridge.All } {
+    let c = base.sure((try rusqlite.Connection.open(path)), "it is there")
+    let n = base.sure((try c.query_row(sql, [])), "it is there").int(0)
+    base.sure((try c.close()), "it closes")
+    n
+}
+
+priv fn pages(p: str) -> (i64, i64) needs { bridge.All } {
+    (count(p, "PRAGMA page_count"), count(p, "PRAGMA freelist_count"))
+}
+
+/// Goal: a save is a page copy, never a rebuild (the spike's second
+/// fix: `VACUUM INTO` rebuilt every b-tree, 4x the CPU on `lite`), and
+/// it holds what was committed, not what the core is still writing.
+/// Method: a database with free pages (a rebuild drops them) and an
+/// open write transaction, copied: the copy has the source's pages,
+/// its committed rows, and none of the open one's.
+test "a save copies pages and only what was committed" {
+    provide { bridge.Host } {
+        let d = dir("copy")
+        // an adopted link's database: made without `auto_vacuum`, so what
+        // it deleted stays as free pages
+        let w = rusqlite.Connection.open(paths.join(d, DBS[1]))?
+        w.execute_batch("CREATE TABLE msgs (id INTEGER PRIMARY KEY, body BLOB)")?
+        for _ in 0..200 {
+            w.execute("INSERT INTO msgs (body) VALUES (zeroblob(1000))", [])?
+        }
+        w.execute("DELETE FROM msgs WHERE id > 20", [])?
+        w.close()?
+        wal(d)?
+        let w = rusqlite.Connection.open(paths.join(d, DBS[1]))?
+        let source = pages(paths.join(d, DBS[1]))
+        assert source.1 > 0 // the source has free pages: {source:?}
+        w.execute_batch("BEGIN IMMEDIATE; INSERT INTO msgs (body) VALUES (x'ff');")?
+        copy(paths.join(d, DBS[1]), paths.join(d, "copy.db"))?
+        assert pages(paths.join(d, "copy.db")) == source // the copy's pages are the source's
+        let n: i64 = count(paths.join(d, "copy.db"), "SELECT count(*) FROM msgs")
+        assert n == 20 // only committed rows
+        w.close()?
+    }
+}
+
+/// A save of these files, whatever they are, and `tail` after them.
+priv fn raw(parts: [(str, Vec<u8>)], tail: str) -> Vec<u8> {
+    let out = std.bytes.of_str(MAGIC)
+    for (n, b) in parts {
+        out.append_cloned(framing(n, b.len()))
+        out.append_cloned(b)
+    }
+    out.append_cloned(std.bytes.of_str(tail))
+    fragment.formats.flate.gz_encode(out, 1)
+}
+
+/// Goal: a save packs at gzip's fastest level (the spike's measure), and
+/// unpacks as it was packed; one cut short, one with a stranger's file,
+/// a file twice, or bytes after its files is refused, as is one past
+/// the size bound either way. Method: each case.
+test "a save unpacks whole or not at all" {
+    let of: Vec<(str, Vec<u8>)> = [(STATE, std.bytes.of_str("{}")), (DBS[0], Vec.filled(100_000, 7u8)), (DBS[1], Vec.filled(10, 9u8))]
+    // a save missing a database is no save (review of #1430)
+    assert ((try unpack(pack(of[..2])?)) is .Err(.Corrupt(_))) // two of three files
+    let packed = pack(of)?
+    // the gzip header's XFL: 4, "compressor used fastest algorithm"
+    assert packed[8] == 4 // level {GZIP_LEVEL} is gzip's fastest
+    assert unpack(packed)? == of
+    assert ((try unpack(packed[..packed.len() / 2])) is .Err(.Corrupt(_)))
+    assert ((try unpack(raw([("../etc/passwd", std.bytes.of_str("x"))], ""))) is .Err(.Corrupt(_)))
+    assert ((try unpack(raw([(DBS[0], std.bytes.of_str("a")), (DBS[0], std.bytes.of_str("b"))], ""))) is .Err(.Corrupt(_)))
+    assert ((try unpack(raw([(STATE, std.bytes.of_str("{}")), (DBS[0], std.bytes.of_str("a")), (DBS[1], std.bytes.of_str("b"))], "!"))) is .Err(.Corrupt(_)))
+    let bomb = raw([(DBS[0], Vec.zeroed_u8(UNPACKED_MAX_BYTES + 1))], "")
+    assert ((try unpack(bomb)) is .Err(.TooLarge(_)))
+}
+
+/// Of the port's own (no such test in the Rust): why a save is no save is
+/// told to its door in the crate's words, which the binaries' comparison
+/// found it was not.
+test "what is no gzip is said in the crates words" {
+    let why = base.refusal((try unpack(std.bytes.of_str("no save at all"))))
+    assert "$why" == "not a door's save: no gzip: invalid gzip header"
+}
+
+/// Of the port's own: a save whose file name is cut off says it is cut
+/// short, not that the name is no text.
+test "a save cut inside a name is cut short" {
+    let bytes: Vec<u8> = std.bytes.of_str(MAGIC)
+    bytes.push_bytes([0u8, 9, 115, 116])
+    let why = base.refusal((try unpack(fragment.formats.flate.gz_encode(bytes, 1))))
+    assert "$why" == "not a door's save: cut short"
+}
+
+/// Goal: one bound, framing and all, for making a save and for reading
+/// it back: a save exactly at it packs and unpacks, one byte past it is
+/// refused both ways (review of #1430: `pack` counted the files alone),
+/// and a database past it is refused before it is read. Method: files
+/// sized to the bound's edge; a make under a small bound.
+test "a save at its bound restores" {
+    provide { bridge.Host } {
+        let frame = framed([(STATE.len(), 2), (DBS[0].len(), 0), (DBS[1].len(), 0)])
+        let fill = (UNPACKED_MAX_BYTES - frame)
+        let at: Vec<(str, Vec<u8>)> = [(STATE, std.bytes.of_str("{}")), (DBS[0], Vec.zeroed_u8(fill)), (DBS[1], [])]
+        let back = unpack(pack(at)?)?
+        assert back[1].1.len() == fill
+        let past: Vec<(str, Vec<u8>)> = [(STATE, std.bytes.of_str("{}")), (DBS[0], Vec.zeroed_u8(fill + 1)), (DBS[1], [])]
+        assert ((try pack(past)) is .Err(.TooLarge(_)))
+        let d = dir("bound")
+        wal(d)?
+        assert ((try make_within(d, paths.join(d, "save"), std.bytes.of_str("{}"), 1_000)) is .Err(.TooLarge(_))) // a database past the bound
+        assert (try make_within(d, paths.join(d, "save"), std.bytes.of_str("{}"), UNPACKED_MAX_BYTES)).is_ok()
+    }
+}
+
+/// Goal: a save that will not restore never reaches the core: a
+/// database of bytes that are no SQLite is refused in the stage, the
+/// core's own files untouched; a good one is staged, then placed.
+/// Method: both, against a directory holding a database already.
+test "a bad database never reaches the core" {
+    provide { bridge.Host } {
+        let d = dir("stage")
+        wal(d)?
+        // the core's own tables, as its first start makes them
+        for (db, tables) in TABLES {
+            let c = rusqlite.Connection.open(paths.join(d, db))?
+            for t in tables {
+                c.execute_batch("CREATE TABLE $t (contact_id INTEGER)")?
+            }
+        }
+        rusqlite.Connection.open(paths.join(d, DBS[0]))?.execute("INSERT INTO contacts VALUES (3)", [])?
+        let good = make(d, paths.join(d, "save"), std.bytes.of_str("{}"))?
+        // a database of no tables (an empty file passes `quick_check`:
+        // the review of #1430), and one of bytes that are no SQLite
+        let empty = pack([(STATE, std.bytes.of_str("{}")), (DBS[0], []), (DBS[1], [])])?
+        assert ((try stage(empty, d)) is .Err(.Corrupt(_))) // an empty database
+        let before = files.read(paths.join(d, DBS[0]))?
+        let bad = pack([(STATE, std.bytes.of_str("{}")), (DBS[0], std.bytes.of_str(std.text.repeat("not a database at all, not even close", 200))), (DBS[1], [])])?
+        assert ((try stage(bad, d)) is .Err(.Corrupt(_))) // bytes that are no SQLite
+        assert files.read(paths.join(d, DBS[0]))? == before // the core's database untouched
+        // this container's disk failing (its stage no folder it can make) is
+        // its own failure, never held against the save (review of #1435)
+        let _ = try files.remove_dir_all(paths.join(d, STAGE))
+        files.write(paths.join(d, STAGE), std.bytes.of_str("a file where the stage goes"))?
+        assert ((try stage(good, d)) is .Err(.Io(_))) // a local failure is Io
+        files.remove_file(paths.join(d, STAGE))?
+        assert (sqlite(base.refusal((try rusqlite.Connection.open(paths.join(d, "nowhere/x.db"))))) is .Io(_)) // a database it cannot open is Io
+        // a save whose tables lack the column its link is read by is the
+        // save's fault: told so, never its runner ended again and again on
+        // it (round 2 of the review of #1435)
+        let odd = dir("stage-odd")
+        wal(odd)?
+        for (db, tables) in TABLES {
+            let c = rusqlite.Connection.open(paths.join(odd, db))?
+            for t in tables {
+                c.execute_batch("CREATE TABLE $t (other INTEGER)")?
+            }
+        }
+        let lacking = make(odd, paths.join(odd, "save"), std.bytes.of_str("{}"))?
+        assert stage(lacking, d)? == std.bytes.of_str("{}") // its tables are there
+        assert ((try staged_contact(d, 3)) is .Err(.Corrupt(_))) // a column it lacks: {:?}
+        assert stage(good, d)? == std.bytes.of_str("{}")
+        assert (try staged_contact(d, 3)) == .Ok(true)
+        assert (try staged_contact(d, 4)) == .Ok(false) // a contact it lacks
+        place(d)?
+        assert !files.exists(paths.join(d, STAGE))
+        let n: i64 = count(paths.join(d, DBS[1]), "SELECT count(*) FROM sqlite_master")
+        assert n >= 0
+    }
+}

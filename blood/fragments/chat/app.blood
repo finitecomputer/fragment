@@ -1,0 +1,85 @@
+/// The chat template's code (docs/chat-records.md, "Push"; docs/cloudflare-v1.md,
+/// decisions 9 and 40). It runs from the platform's release, like the page,
+/// on one trigger (fragment.json): each record an agent of the chat posts on
+/// `chat` (its replies: `rp:<turn>:<n>`, each whole, never a draft) starts
+/// `notify_reply`, which pushes the reply to the chat's people who are not
+/// looking at it, unless it is interim (`interim: true`: the agent's words
+/// before a tool call, said while it works). A person's page subscribes for
+/// its person (`fragment.push.register(<their identity>)`), and says in its
+/// presence whether the chat is on screen (`looking`).
+namespace chat
+
+/// A push's body: the reply's first characters.
+const BODY_CHARS: u64 = 120
+/// The chat's people one reply is pushed to, at most (a step each: a chat
+/// is you and your agents, decision 8).
+const PEOPLE_MAX: u64 = 32
+
+@export("app")
+pub fn main() needs { app.Host } {
+    app.serve({ mut ops => ops.job("notify_reply", { it, job => try notify_reply(it, job) }) })
+}
+
+@derive(app.Shape) struct Pushed { pushed: i64, @app.Shape(omit_empty) why: Option<str>, @app.Shape(omit_empty) to: Option<u64> }
+@derive(app.Shape) struct Member { principal: str, kind: Option<str> }
+@derive(app.Shape) struct Note { title: str, body: str, tag: str, url: str, @app.Shape(omit_empty) icon: Option<str> }
+
+fn none(why: str) -> Pushed { Pushed { pushed: 0, why: .Some(why.clone()), to: .None } }
+
+fn notify_reply(input: std.json.Value, job: app.Job) -> Pushed needs { app.Host } fails { base.Oops } {
+    // its trigger's runs alone (as the chat itself): a member who calls it pushes nothing
+    if job.via != "channel" { return none("only the chat's trigger pushes") }
+    let record = js.at(input, "record")
+    let body = js.at(record, "body")
+    if !is_reply(body) { return none("not a reply") }
+    // the agent's words before a tool call, said while it works: its
+    // answer, a question or the words before a card are pushed, not these
+    if js.at(body, "interim").as_bool() == .Some(true) { return none("an interim reply") }
+    let members = job.members<Member>()?
+    let agent = js.at(record, "principal").as_str() ?? ""
+    // the trigger takes only an agent's records; asked again of who it is now
+    if !members.any({ m => m.principal == agent && m.kind == .Some("agent") }) { return none("not an agent's") }
+    let looking = job.presence<std.json.Value>()?.filter({ p => js.at(js.at(p, "data"), "looking").as_bool() == .Some(true) })
+    let away = members.filter({ m => m.kind == .Some("person") && !looking.any({ p => js.at(p, "principal").as_str() == .Some(m.principal.clone()) }) })
+    let people = seq.first_of(away, PEOPLE_MAX)
+    if people.is_empty() { return none("no one away to tell") }
+    // the agent as every page shows it: its agent fragment's title and
+    // picture (docs/api.md, "An agent's name and picture"), else its label
+    let who = js.at(job.people([agent.clone()])?, agent)
+    let note = Note { title: name_of(who), body: summary(body), tag: job.fragment.clone(), url: "./", icon: said(who, "picture") }
+    let pushed = 0i64
+    // bounded: at most PEOPLE_MAX, one step each
+    for person in people { pushed += job.push(person.principal, note)?.queued }
+    Pushed { pushed, why: .None, to: .Some(people.len()) }
+}
+
+/// The words at `key`, if there are any.
+fn said(of: std.json.Value, key: str) -> Option<str> {
+    let text = js.at(of, key).as_str() ?? return .None
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+fn name_of(who: std.json.Value) -> str {
+    if said(who, "title") is .Some(title) { return title.clone() }
+    if said(who, "name") is .Some(name) { return app.upper_first(name) }
+    "Your agent"
+}
+
+/// The reply's text as a notification shows it: one line, its first
+/// characters; a reply with no words says what it carries.
+fn summary(body: std.json.Value) -> str {
+    let text = app.one_line(js.at(body, "text").as_str() ?? "")
+    if app.points(text) > BODY_CHARS { return "${app.first_points(text, BODY_CHARS - 1)}…" }
+    if !text.is_empty() { return text }
+    let files = js.items(js.at(body, "attachments"))
+    if files.any({ f => (js.at(f, "type").as_str() ?? "").starts_with("audio/") }) { return "Sent a voice memo" }
+    match files.len() { 0 => "Replied", 1 => "Sent a file", n => "Sent $n files" }
+}
+
+/// An agent's reply, as docs/chat-records.md shapes it: `{text, turn,
+/// attachments?}` (any other `kind` on `chat` is a page's own).
+fn is_reply(body: std.json.Value) -> bool {
+    if !body.is_object() || !js.at(body, "turn").is_str() { return false }
+    let kind = app.held(body, "kind") ?? return true
+    kind.as_str() == .Some("message")
+}

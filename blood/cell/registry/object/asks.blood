@@ -1,0 +1,189 @@
+/// The Registry's object (registry/object.rs): its part of asks.rs, moved
+/// as it was, so the object can build into a Wasm module of its own
+/// (FIN-983, decision 72).
+namespace fragment.cell.registry.object.asks
+
+@derive(std.Json, shape.Serde)
+priv struct LifeRow {
+    priv life: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct OwnerRow {
+    priv owner: str,
+}
+
+/// How a request is met (`asks_met`).
+pub enum Met {
+    /// An invite went to this email.
+    Invited(str),
+    /// The life with this npub ended.
+    Ended(str),
+}
+
+@derive(std.Json, shape.Serde)
+priv struct NoticedRow {
+    priv fragment: str,
+    priv requester: str,
+    priv title: str,
+    priv email: Option<str>,
+}
+
+/// Requests that ran out, dismissed ones past their quiet, and counts
+/// before yesterday, gone.
+priv fn fragment.cell.registry.object.RegistryCell.sweep_asks(me: fragment.cell.registry.object.RegistryCell, now: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec(fragment.core.registry.asks.SWEEP_ASKS, [.Integer(now)])?
+    me.exec(fragment.core.registry.asks.SWEEP_DAYS, [.Integer(fragment.core.registry.asks.day(now) - 1)])?
+}
+
+/// `/asks/ask`: the request kept against its owner, who is told (their
+/// pages, and a mail while their day allows), unless one is kept
+/// already (asked again, or dismissed a while ago: nothing told). Every
+/// check comes before any write.
+priv fn fragment.cell.registry.object.RegistryCell.ask_access(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.asks.AskAccess) -> fragment.cell.registry.asks.Asked needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.proto.valid_fragment_name(b.fragment) || !fragment.core.npub.is_identity(b.life) || !fragment.core.npub.is_identity(b.owner) || seq.chars(b.title).len() > fragment.proto.limits.TITLE_MAX_CHARS {
+        fail fragment.cell.error.CellError.invalid("a request names a fragment, its life, its owner's identity, and its title")
+    }
+    let who = me.by(b.by)?
+    if who.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a person asks for access, on the platform's page: an agent asks its owner")
+    }
+    if who.id == b.owner {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "${b.fragment} is yours")
+    }
+    let owner = me.stored_identity(b.owner, "a fragment's owner")?
+    if owner.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.host("${b.fragment} names ${b.owner} its owner, who is no person")
+    }
+    let email = (me.email_of(who.id)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "sign in with an email to ask for access: its owner sees you by it"))
+    // an invite to it waits on them (sent while their page was open):
+    // nothing kept, no one told, and their page shows them the invite
+    if me.waiting_to(who.id, b.fragment)?.is_some() {
+        return fragment.cell.registry.asks.Asked { again: false, email, invited: true }
+    }
+    let now = fragment.cell.js.now_ms()
+    me.sweep_asks(now)?
+    // the name's earlier lives ended: what they were asked goes, their
+    // owners told (their ends may never have reached here)
+    let earlier = me.rows<OwnerRow>(fragment.core.registry.asks.EARLIER, [b.fragment.bound(), b.life.bound()])?
+    assert earlier.len() <= fragment.proto.limits.ACCESS_ASKS_PER_FRAGMENT_MAX // a fragment holds a bounded number of requests
+    if me.row<LifeRow>(fragment.core.registry.asks.KEPT, [b.fragment.bound(), who.id.bound()])? is .Some(kept) {
+        assert kept.life == b.life // a request of an earlier life went just now
+        // asked again, or dismissed a while ago: its owner is told nothing
+        me.tell_owners(earlier)
+        return fragment.cell.registry.asks.Asked { again: true, email, invited: false }
+    }
+    let today = worker.SqlStorageValue.Integer(fragment.core.registry.asks.day(now))
+    let waiting = me.count(fragment.core.registry.asks.WAITING, [b.fragment.bound()])?
+    let asked = me.count(fragment.core.registry.asks.ASKED_ON, [who.id.bound(), today.clone()])?
+    let full = match (try fragment.core.registry.asks.may_keep(waiting, asked)) {
+        .Ok(()) => Option<fragment.cell.error.CellError>.None,
+        .Err(.Fragment) => Option.Some(fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "its owner has many requests waiting: ask again later")),
+        .Err(.Person) => Option.Some(fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "a person asks for access ${fragment.proto.limits.ACCESS_ASKS_DAILY_MAX} times a day at most: ask again tomorrow")),
+    }
+    if full is .Some(refused) {
+        me.tell_owners(earlier)
+        fail refused
+    }
+    me.exec(
+        fragment.core.registry.asks.KEEP,
+        [
+            b.fragment.bound(),
+            who.id.bound(),
+            b.life.bound(),
+            owner.id.bound(),
+            b.title.bound(),
+            .Integer(now),
+            .Integer(fragment.core.registry.asks.expires(now)),
+        ],
+    )?
+    me.exec(fragment.core.registry.asks.COUNT_ASKED, [who.id.bound(), today])?
+    me.mail_owner(owner.id, email, b.title, now)?
+    me.tell_person(owner.id)
+    me.tell_owners(earlier)
+    fragment.cell.registry.asks.Asked { again: false, email, invited: false }
+}
+
+/// Mails `owner` about a request, while their day allows and they have
+/// an email. Its place in their day is taken before it goes, the check
+/// and the count one statement (`rules::TAKE_MAIL`): two requests at
+/// once never both take the last place, and nothing is written after
+/// the send, so a wipe of the owner meanwhile leaves no row naming
+/// them. The request stands whether its mail went or not (their notice
+/// is the request), so a mail not sent is logged, not refused, and
+/// still counted.
+priv fn fragment.cell.registry.object.RegistryCell.mail_owner(me: fragment.cell.registry.object.RegistryCell, owner: str, from: str, title: str, now: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(to) = me.email_of(owner)? else { return }
+    // its answer read, or the request's transaction cannot commit
+    // (RETURNING: a statement still in progress)
+    let taken = me.rows<std.json.Value>(fragment.core.registry.asks.TAKE_MAIL, [owner.bound(), .Integer(fragment.core.registry.asks.day(now)), .Integer(fragment.proto.limits.ACCESS_ASK_MAILS_DAILY_MAX.to_i64())])?
+    if taken.is_empty() {
+        return
+    }
+    let asked = fragment.core.mail.access_asked(to, from, title, "${me.cfg.platform()}/")
+    if (try fragment.cell.mail.send(me.env, me.cfg.mailing(), asked)) is .Err(e) {
+        worker.console_error(shape.text(js.obj([("event", js.text("asks.mail-failed")), ("owner", shape.of(owner)), ("code", shape.of(e.code))])))
+    }
+
+}
+
+/// `/asks/dismiss`: its owner's no. It stays, dismissed, a while
+/// (`ACCESS_ASK_QUIET_S`), and is in their notices no more.
+priv fn fragment.cell.registry.object.RegistryCell.dismiss_ask(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.asks.DismissAsk) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.invitee_by(b.by, b.acting_for)?
+    let now = fragment.cell.js.now_ms()
+    me.sweep_asks(now)?
+    if me.count(fragment.core.registry.asks.WAITS, [b.fragment.bound(), b.requester.bound(), who.id.bound()])? == 0 {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no request for ${b.fragment} from ${b.requester} waits on you").because(fragment.proto.Reason.Gone)
+    }
+    let binds: Vec<worker.SqlStorageValue> = [worker.SqlStorageValue.Integer(now), worker.SqlStorageValue.Integer(fragment.core.registry.asks.quiet_until(now))]
+    binds.append_cloned([b.fragment.bound(), b.requester.bound(), who.id.bound()])
+    me.exec(fragment.core.registry.asks.DISMISS, binds)?
+    me.tell_person(who.id)
+
+}
+
+/// The requests waiting on `owner`, as their notices say them, the
+/// newest first, at most `ACCESS_ASKS_NOTICED_MAX`. One whose
+/// requester no one signs in as now (wiped meanwhile) is not told.
+pub fn fragment.cell.registry.object.RegistryCell.asked_of(me: fragment.cell.registry.object.RegistryCell, owner: str) -> Vec<fragment.proto.notice.Notice> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows<NoticedRow>(fragment.core.registry.asks.NOTICED, [owner.bound(), .Integer(fragment.cell.js.now_ms()), .Integer(fragment.proto.limits.ACCESS_ASKS_NOTICED_MAX.to_i64())])?
+    assert rows.len() <= fragment.proto.limits.ACCESS_ASKS_NOTICED_MAX // an owner's notices hold a bounded number of requests
+    seq.filter_map(rows, { r => r.email.clone().map({ move email => fragment.core.registry.said.access_asked(r.fragment, r.requester, email, r.title) }) })
+}
+
+/// The requests met: `fragment`'s from whoever signs in as an email an
+/// invite went to (registry/invites.rs `invite`), or every one of the
+/// life that ended (`ForgetInvite::life`), never a newer life's; gone,
+/// dismissed ones too, and their owners' pages told.
+pub fn fragment.cell.registry.object.RegistryCell.asks_met(me: fragment.cell.registry.object.RegistryCell, frag: str, met: Met) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let owners = match met {
+        .Invited(email) => me.rows<OwnerRow>(fragment.core.registry.asks.MET_BY, [frag.bound(), email.bound()])?,
+        .Ended(life) => me.rows<OwnerRow>(fragment.core.registry.asks.ENDED, [frag.bound(), life.bound()])?,
+    }
+    assert owners.len() <= fragment.proto.limits.ACCESS_ASKS_PER_FRAGMENT_MAX // a fragment holds a bounded number of requests
+    me.tell_owners(owners)
+
+}
+
+/// The pages of each owner of `owners` told, once each.
+priv fn fragment.cell.registry.object.RegistryCell.tell_owners(me: fragment.cell.registry.object.RegistryCell, move owners: Vec<OwnerRow>) needs { worker.Host } {
+    let told: Vec<str> = owners.map({ o => o.owner.clone() })
+    told.sort()
+    told.dedup()
+    for owner in told {
+        me.tell_person(owner)
+    }
+}
+
+/// The registry's routes for requests for access, or `None`.
+pub fn fragment.cell.registry.object.RegistryCell.asks_route(me: fragment.cell.registry.object.RegistryCell, path: str, bytes: [u8]) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    .Some(match path {
+        at if at == fragment.cell.registry.asks.AskAccess.PATH => fragment.cell.registry.object.reply(me.ask_access(fragment.cell.registry.object.body<fragment.cell.registry.asks.AskAccess>(bytes)?)?)?,
+        at if at == fragment.cell.registry.asks.DismissAsk.PATH => {
+            me.dismiss_ask(fragment.cell.registry.object.body<fragment.cell.registry.asks.DismissAsk>(bytes)?)?
+            fragment.cell.registry.object.reply(fragment.cell.error.Nothing {})?
+        },
+        _ => return .None,
+    })
+}

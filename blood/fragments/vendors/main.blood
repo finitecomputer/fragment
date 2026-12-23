@@ -1,0 +1,65 @@
+/// Slack and Telegram as `fragment.fakes` has them, and a server to set
+/// their worlds up and to read what a bot did there: it prints their URLs
+/// as one line of JSON, and serves until it is killed.
+///
+///     POST /slack/person    {"id", "name"}
+///     POST /slack/channel   {"id", "name", "messages"}
+///     GET  /slack           {"sent", "reactions"}
+///     POST /telegram/file   {"id", "path", "text"}, or no text: too big
+///     GET  /telegram        all it keeps
+namespace vendors
+
+pub const SLACK_TOKEN: str = "xoxb-fake"
+pub const TELEGRAM_TOKEN: str = "7001000:fake"
+
+pub fn main() {
+    provide { task.Host } {
+        let slack = os.sure((try fragment.fakes.slack.Slack.start(SLACK_TOKEN)), "Slack's port")
+        let tg = os.sure((try fragment.fakes.telegram.Telegram.start(TELEGRAM_TOKEN)), "Telegram's port")
+        let control = os.sure((try fragment.fakes.http.Server.start(0)), "this program's port")
+        os.line(js.obj([("slack", js.text(slack.url)), ("telegram", js.text(tg.url)), ("control", js.text(control.url))]).encode())
+        scope {
+            let first = fork { slack.serves() }
+            let second = fork { tg.serves() }
+            control.serves({ req => controlled(slack, tg, req) })
+            std.tasks.Task.join_ok(move first)
+            std.tasks.Task.join_ok(move second)
+        }
+        slack.free()
+        tg.free()
+        control.free()
+    }
+}
+
+priv fn controlled(slack: fragment.fakes.slack.Slack, tg: fragment.fakes.telegram.Telegram, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let body = js.parse_bytes(req.body) ?? std.json.Value.Null
+    let done = js.yes(true)
+    match req.path {
+        "/slack/person" => slack.person(word(body, "id"), word(body, "name")),
+        "/slack/channel" => slack.channel(word(body, "id"), word(body, "name"), js.items(js.at(body, "messages"))),
+        "/slack" => { done = js.obj([("sent", js.list(slack.sent())), ("reactions", js.list(slack.reactions()))]) }
+        "/telegram/file" => if js.at(body, "text").as_str() is .Some(text) { tg.file(word(body, "id"), word(body, "path"), std.bytes.of_str(text)) } else { tg.too_big(word(body, "id")) },
+        "/telegram" => { done = telegram(tg) }
+        _ => return fragment.fakes.http.Response.json(404, js.yes(false)),
+    }
+    fragment.fakes.http.Response.json(200, done)
+}
+
+priv fn telegram(tg: fragment.fakes.telegram.Telegram) -> std.json.Value {
+    let (hook, secret) = tg.webhook() ?? ("", "")
+    let uploads = tg.uploads().map({ u => js.obj([("method", js.text(u.method)), ("chat_id", js.text(u.chat_id)), ("name", js.of(u.name)), ("content_type", js.of(u.content_type)), ("size", js.of(u.bytes.len()))]) })
+    js.obj([
+        ("webhook", js.text(hook)),
+        ("secret", js.text(secret)),
+        ("hooks", js.of(tg.hooks())),
+        ("allowed", tg.allowed() ?? std.json.Value.Null),
+        ("commands", tg.commands() ?? std.json.Value.Null),
+        ("sent", js.list(tg.sent())),
+        ("actions", js.list(tg.actions())),
+        ("answers", js.list(tg.answers())),
+        ("unbuttoned", js.list(tg.unbuttoned())),
+        ("uploads", js.list(uploads)),
+    ])
+}
+
+priv fn word(body: std.json.Value, k: str) -> str { js.at(body, k).as_str() ?? "" }

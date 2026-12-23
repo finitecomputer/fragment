@@ -1,0 +1,105 @@
+/// A node started from VS Code's JavaScript Debug Terminal, as
+/// tests/debug_terminal_tests.blood starts it: the variable that terminal
+/// sets is this program's for all its life (programs/child.blood,
+/// `debug-terminal`). A wrong turn is said, and ends it with a failure.
+namespace fragment.devstack.programs.debug_terminal
+
+/// How long an edit may take to answer through the front door: wrangler
+/// sees the file change, rebuilds and restarts its runtime.
+priv const RELOAD_WAIT: u64 = 60_000_000_000
+/// Between asks while the reload is on its way.
+priv const ASK_EVERY: u64 = 100_000_000
+
+priv fn worker(says: str) -> str {
+    "export default { fetch() { return new Response(${base.quoted(says)}); } };\n"
+}
+
+/// One GET through `port`, read to the connection's close: its status and
+/// what followed its head; none when nothing answered.
+priv fn get(port: u16) -> Option<(u16, str)> needs { task.All } {
+    let s = (try net.connect("127.0.0.1", port, clock.after(os.secs(20)))).ok()?
+    s.deadline(clock.after(os.secs(20)))
+    let answered = try got(s, port)
+    s.close()
+    let text = answered.ok()?
+    let words = base.words(text)
+    if words.len() < 2 {
+        return .None
+    }
+    let status = nums.read_u16(words[1])?
+    let (_, body) = base.split_once(text, "\r\n\r\n")?
+    .Some((status, body))
+}
+
+priv fn got(s: net.Stream, port: u16) -> str needs { task.All } fails { os.Error } {
+    s.write_all(std.bytes.of_str("GET / HTTP/1.1\r\nhost: 127.0.0.1:$port\r\nconnection: close\r\n\r\n"))?
+    let all: Vec<u8> = []
+    let buf = Vec.zeroed_u8(16 * 1024)
+    loop {
+        let n = s.read(mut buf)?
+        if n == 0 {
+            return std.text.from_utf8_lossy(all)
+        }
+        all.push_bytes(buf[0..n])
+    }
+}
+
+priv fn says(answer: Option<(u16, str)>, code: str) -> bool {
+    match answer {
+        .Some((status, body)) => status == 200 && body.contains(code),
+        .None => false,
+    }
+}
+
+priv fn shown(answer: Option<(u16, str)>) -> str {
+    match answer {
+        .Some((status, body)) => "$status ${base.quoted(body)}",
+        .None => "no answer",
+    }
+}
+
+/// Starts the node, sees its first code, edits it, and sees the second.
+pub fn reloads(stack: fragment.devstack.Stack) needs { task.All } {
+    let tools = os.sure((try fragment.devstack.Tools.locate()), "the pinned Node and wrangler")
+    let project = paths.join(fragment.devstack.repo_root(), "target/debug-terminal/${fragment.devstack.random_hex(4)}")
+    os.sure((try files.create_dir_all(project)), "its project")
+    os.sure((try files.write_text(paths.join(project, "worker.js"), worker("first code"))), "its code")
+    os.sure((try files.write_text(fragment.devstack.local_config(project), "{ \"name\": \"debug-terminal\", \"main\": \"worker.js\", \"compatibility_date\": \"2026-01-01\" }")), "its config")
+    fragment.devstack.programs.idle.write(project)
+    let opts = fragment.devstack.NodeOptions { project: project.clone(), listener: os.sure((try fragment.devstack.hold_port(0)), "a port"), log_dir: project.clone(), own_group: true }
+    let port = opts.port()
+    let begun = try fragment.devstack.Node.start(stack, tools, opts)
+    opts.free()
+    let (node, _) = os.sure(begun, "a node starts with VSCODE_INSPECTOR_OPTIONS set")
+    let wrong = edited(node, port, project)
+    let stopped = try node.stop(stack)
+    if wrong is .Some(why) {
+        os.broken<()>(why)
+    }
+    os.sure(stopped, "the node stops")
+    let _ = try files.remove_dir_all(project)
+}
+
+/// What went wrong, if anything did.
+priv fn edited(node: fragment.devstack.Node, port: u16, project: str) -> Option<str> needs { task.All } {
+    let first = get(port)
+    if !says(first, "first code") {
+        return .Some("the first code answers through the front door: ${shown(first)}")
+    }
+
+    os.sure((try files.write_text(paths.join(project, "worker.js"), worker("second code"))), "its second code")
+    let t0 = os.Instant.now()
+    let answer = get(port)
+    while !says(answer, "second code") {
+        if t0.elapsed() >= RELOAD_WAIT {
+            return .Some("the reloaded code did not answer through the front door in ${RELOAD_WAIT / 1_000_000_000}s: ${shown(answer)}\n${fragment.devstack.read_log(node.log)}")
+        }
+        let _ = task.sleep(ASK_EVERY)
+        answer = get(port)
+    }
+    let log = os.sure((try files.read_to_string(node.log)), "its log")
+    if std.text.split(log, "\"type\":\"reloadComplete\"").len() < 3 {
+        return .Some("wrangler named its runtime again after the reload:\n$log")
+    }
+    .None
+}

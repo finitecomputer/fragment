@@ -1,0 +1,30 @@
+namespace ints
+
+test "a number goes only where it fits" {
+    assert u8(255u64)? == 255
+    assert (try u8(256u64)).is_err()
+    assert (try u64(-1i64)).is_err()
+    assert u64(7i32)? == 7
+    assert i64(9223372036854775807u64)? == std.i64.MAX
+    assert (try i64(9223372036854775808u64)).is_err()
+    assert i64(std.i64.MIN)? == std.i64.MIN
+    assert i32(-2147483648i64)? == -2147483648
+    assert (try i32(2147483648u64)).is_err()
+    assert (try i32(-2147483649i64)).is_err()
+    assert (try u16(65536u32)).is_err()
+    assert u32(4294967295u64)? == 4294967295
+}
+
+test "a number is read in another base as Rust reads it" {
+    assert u8_radix("fF", 16)? == 255
+    assert u8_radix("+a", 16)? == 10
+    assert base.refusal(try u8_radix("100", 16)).says == "number too large to fit in target type"
+    assert base.refusal(try u8_radix("", 16)).says == "cannot parse integer from empty string"
+    assert (try u8_radix("+", 16)).is_err()
+    assert (try u8_radix("-1", 16)).is_err()
+    assert base.refusal(try u8_radix("g", 16)).says == "invalid digit found in string"
+    assert u64_radix("ffffffffffffffff", 16)? == std.u64.MAX
+    assert (try u64_radix("10000000000000000", 16)).is_err()
+    assert u16_radix("1F90", 16)? == 8080
+    assert u64_radix("777", 8)? == 511
+}

@@ -1,0 +1,670 @@
+/// The images, built and run in Docker (linux/amd64, or the platform
+/// `FRAGMENT_DOCKER_PLATFORM` names: `support::platform`) against the fake
+/// fragment API and a scripted model on this host, reached from the
+/// container as `api.fragment.internal` and `model.fragment.internal`
+/// (`--add-host …:host-gateway`), as the Computer DO's intercepts would be.
+///
+/// Lower rung, labeled so: the real
+/// images and the real Hermes, but local Docker in place of Containers, and
+/// fakes at the platform's boundary.
+///
+/// Run: `cargo test -p fragment-bridge --test docker -- --ignored --nocapture`
+/// (`FRAGMENT_DOCKER_SKIP_BUILD=1` reuses images already built;
+/// `FRAGMENT_DOCKER_HERMES_TAG` names the Hermes image's tag). CI runs it
+/// (.github/workflows/images.yml, `docker`) on pull requests and master's
+/// pushes that touch images/hermes, images/bridge or images/stub: the images
+/// built first, then this with `FRAGMENT_DOCKER_SKIP_BUILD=1`.
+namespace fragment.bridge.tests.docker
+
+/// Goal: the stub image starts in well under a second, answers a chat
+/// message through its bridge, holds at its restore gate until the marker,
+/// and exits within 5 s of SIGTERM.
+@tag("docker")
+test "the stub image" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let built = build(repo_dir(), "images/stub/Dockerfile", "fragment-stub:test")
+            os.warn("stub: built in ${base.tenths(built.to_f64() / 1000000000.0)} s, ${size("fragment-stub:test") / 1_000_000} MB")
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+
+            let t = clock.now()
+            let c = Container.run("fragment-stub:test", fake.addr.port(), model.addr.port(), [])
+            fake.until(30_000, "the stub's bridge to follow its chat", { w => w.follows() >= 2 })
+            let ready = (clock.now() - t)
+            os.warn("stub: docker run to following its chat: ${ready / os.ms(1)} ms")
+            // no SimpleX core in it: its reads never say SimpleX
+            assert fake.with({ mut w => w.simplex_said == 0 && w.simplex_unsaid >= 1 }) // the stub's reads of its computer say no SimpleX
+            let _ = says(fake, chat, "hello stub")
+            let asked = clock.now()
+            fake.until(20_000, "the stub's reply", { w => w.bodies(chat, "chat", "reply").len() == 1 })
+            os.warn("stub: message to reply: ${(clock.now() - asked) / os.ms(1)} ms")
+            assert js.at(fake.seen().bodies(chat, "chat", "reply")[0], "text") == js.of("echo: [paul] hello stub")
+            // Its turn's last posts (its end, then its draft stopped) answered, so
+            // none is still in flight when the gate's count below begins (the
+            // blocking `docker` calls hold this runtime, and the fake with it).
+            fake.until(20_000, "the stub's turn to end and its draft to stop", { w =>
+                draft_stopped(w, chat)
+            })
+            // Its screen port serves its page.
+            assert c.exec_out(["wget", "-qO-", "http://127.0.0.1:6080/"]).contains("This computer has no screen")
+            let (took, code) = c.sigterm()
+            os.warn("stub: SIGTERM to exit: ${took / os.ms(1)} ms (code $code)")
+            assert took < os.secs(5) // {took:?} {}
+            assert code == 0
+
+            // The restore gate: nothing is asked of the platform until the marker.
+            let calls_before = fake.seen().calls.len()
+            let gated = Container.run("fragment-stub:test", fake.addr.port(), model.addr.port(), [("RESTORE_PENDING", "1")])
+            let _ = task.sleep(os.secs(2))
+            assert fake.seen().calls.len() == calls_before // the gate holds: {:?} {}
+            let opened = clock.now()
+            assert gated.exec(["touch", "/run/computer/restored"]) // the marker, as the DO touches it
+            fake.until(30_000, "the gated stub to follow", { w => w.follows() >= 2 })
+            os.warn("stub: marker to following: ${(clock.now() - opened) / os.ms(1)} ms")
+            gated.drop()
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Whether the first turn that ended on `chat` was followed by its draft's
+/// stop.
+priv fn draft_stopped(w: fragment.bridge.tests.support.fake.World, chat: str) -> bool {
+    let ends = seq.keep(w.records(chat, "work"), { r => js.word(js.at(r, "body"), "kind") == "turn.end" })
+    if ends.is_empty() {
+        return false
+    }
+    let n = js.at(ends[0], "seq").as_u64() ?? 0
+    match w.log.find_index({ l => l == "record $chat work $n" }) {
+        .Some(i) => w.log[i + 1..].any({ l => l.starts_with("draft $chat ") && l.ends_with(" null") }),
+        .None => false,
+    }
+}
+
+/// Goal (FIN-1065; docs/computers.md, "The platform's names"; named
+/// `the_stub_image…`, as the stub image's Docker job runs them): where the
+/// runtime mounts the hosts file read-only and gives PID 1 CAP_SYS_ADMIN,
+/// as Cloudflare's does (measured on preview, 2026-12-04), the stub still
+/// pins the platform's names, its copy bound over the file, and reaches
+/// the platform by them alone: no `--add-host` reaches a hosts file the
+/// container mounts itself, and no DNS knows the names. Run without
+/// AppArmor: Docker's default profile, on a host that has it (GitHub's
+/// Ubuntu runners), denies every mount whatever the capabilities, so the
+/// bind would fail there and nowhere else.
+@tag("docker")
+test "the stub image pins the platforms names on a read only hosts file" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/stub/Dockerfile", "fragment-stub:test")
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let _chat = fake.chat("talk", ["juniper"])
+            let gateway = base.trimmed(std.text.from_utf8_lossy(dockered(["network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"]).stdout))
+            assert (try std.sys.Ipv4Addr.parse(gateway)).is_ok() // the bridge network's gateway: {gateway:?}
+            let dir = paths.join(os.temp_dir(), "stub-hosts-${os.pid()}")
+            base.sure((try files.create_dir_all(dir)), "made")
+            let hosts = paths.join(dir, "hosts")
+            base.sure((try files.write_text(hosts, "127.0.0.1\tlocalhost\n")), "written")
+            let mount = "$hosts:/etc/hosts:ro"
+            let c = Container.run_with(Runtime.Docker, "fragment-stub:test", fake.addr.port(), model.addr.port(), [("FRAGMENT_INTERNAL_PIN", gateway.clone())], ["--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined", "-v", mount])
+            fake.until(30_000, "the stub's bridge to reach the platform by its pinned names", { w => w.follows() >= 2 })
+            let seen = c.exec_out(["cat", "/etc/hosts"])
+            assert seen.starts_with("127.0.0.1\tlocalhost\n") && seen.contains("$gateway api.fragment.internal model.fragment.internal") // {seen} {}
+            assert base.sure((try files.read_to_string(hosts)), "read") == "127.0.0.1\tlocalhost\n" // the runtime's own file is left as it was
+            c.drop()
+            let _ = (try files.remove_dir_all(dir))
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (Paul, 2026-11-20: "our image update either never goes up in size,
+/// or that it's safe for all existing users somehow"): the Hermes image's
+/// share of a computer's disk, as a fresh computer reads it, is within the
+/// budget every computer's room counts (fragment_core's `IMAGE_DISK_MAX`),
+/// so no update leaves a save that restored before unable to restore.
+/// Measured as every push of an image is held to it, by the one measure
+/// (`cargo xtask image disk`, xtask/src/image/disk.rs). Valid: today's
+/// image; invalid is any image past it, which fails here. Raising the
+/// budget is Paul's word, recorded beside it.
+@tag("docker")
+test "the hermes image fits its disk budget" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let tag = hermes_tag()
+        let _ = build(repo_dir(), "images/hermes/Dockerfile", tag)
+        let cargo = (os.env("CARGO") ?? "cargo")
+        let measured = base.sure((try proc.Command.new(cargo).args(["xtask", "image", "disk", tag.clone(), "--platform", fragment.bridge.tests.support.platform()]).current_dir(repo_dir()).output()), "xtask runs")
+        let said = "${std.text.from_utf8_lossy(measured.stdout)}${std.text.from_utf8_lossy(measured.stderr)}"
+        let told = seq.keep(said.lines(), { l => l.starts_with("image disk:") || l.starts_with("Error") || l.contains("budget") })
+        os.warn("hermes: ${std.text.join(told, "\n")}")
+        assert measured.status.success() // the Hermes image is held to its disk budget: {said}
+        let share = base.must(share_in(said), "its share, in bytes")
+        assert share > 1_000_000_000 // a measure of the image: {share}
+    }
+}
+
+/// The first `image disk: <bytes> …` of what the measure said.
+priv fn share_in(said: str) -> Option<u64> {
+    for l in said.lines() {
+        if l.starts_with("image disk: ") {
+            let its = base.words(base.cut_start(l, "image disk: "))
+            if !its.is_empty() && nums.read_u64(its[0]) is .Some(n) {
+                return .Some(n)
+            }
+        }
+    }
+    .None
+}
+
+/// Goal: the real Hermes image answers a chat message through its bridge
+/// with the scripted model, as the agent's profile, with every model call
+/// naming its agent; it holds at its restore gate; and SIGTERM ends it in
+/// under 5 s.
+@tag("docker")
+test "the hermes image" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let tag = hermes_tag()
+            let built = build(repo_dir(), "images/hermes/Dockerfile", tag)
+            os.warn("hermes: built in ${base.tenths(built.to_f64() / 1000000000.0)} s, ${size(tag) / 1_000_000} MB")
+            // A changed Hermes pin must update the boot's sandbox policy too.
+            let policy = dockered(["run", "--rm", "--entrypoint", "/opt/hermes/.venv/bin/python", tag.clone(), "-c", "from tools.environments.local_env_policy import _HERMES_PROVIDER_ENV_BLOCKLIST; print('\\n'.join(sorted(_HERMES_PROVIDER_ENV_BLOCKLIST)))"])
+            failed(policy, "the pinned Hermes' policy")
+            assert std.text.from_utf8_lossy(policy.stdout) == EMBED_PROVIDER_ENV_BLOCKLIST_TXT // the boot's policy is the pinned Hermes' own
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            fake.with({ mut w =>
+                let f = w.fragments.held("juniper--k3x9", "it is there")
+                f[0].1.files.insert("SOUL.md", b"You are Juniper, a careful gardener.\n".to_vec())
+                f[0].1.files.insert("memories/MEMORY.md", b"Paul likes tomatoes.\n".to_vec())
+                f[0].1.files.insert("agent.json", b"{\"tier\":\"cheap\"}".to_vec())
+                // its own skills: one of its own, and one a managed skill also names
+                f[0].1.files.insert("skills/garden-notes/SKILL.md", b"---\nname: garden-notes\ndescription: Juniper's own notes on the garden.\n---\n# Garden notes\n".to_vec())
+                f[0].1.files.insert("skills/systematic-debugging/SKILL.md", b"---\nname: systematic-debugging\ndescription: Juniper's own debugging, which wins.\n---\n".to_vec())
+                f[0].1.files.insert("skills/grill-me/SKILL.md", b"---\nname: grill-me\ndescription: Juniper's own grilling, which wins.\n---\n# Grill\n".to_vec())
+            })
+            // paul's skills fragment: the managed set (the blessed template's release, served as its files)
+            let skills = fake.skills(
+                "skills",
+                [
+                    ("fragment.json", r#"{"template":"skills"}"#),
+                    ("skills/research/model-council-finite/SKILL.md", EMBED_MODEL_COUNCIL_SKILL_MD),
+                    ("skills/research/model-council-finite/scripts/model_council.py", EMBED_MODEL_COUNCIL_PY),
+                    ("skills/grill-me/SKILL.md", "---\nname: grill-me\ndescription: The managed grilling.\n---\n# Grill\n"),
+                    ("skills/software-development/apps-finite/SKILL.md", EMBED_APPS_SKILL_MD),
+                    ("skills/software-development/git-finite/SKILL.md", EMBED_GIT_SKILL_MD),
+                    ("skills/research/brain-finite/SKILL.md", EMBED_BRAIN_SKILL_MD),
+                    ("skills/productivity/google-workspace-finite/SKILL.md", EMBED_GOOGLE_WORKSPACE_SKILL_MD),
+                    ("skills/image-editing/image-generation-finite/SKILL.md", EMBED_IMAGE_GENERATION_SKILL_MD),
+                    ("skills/finance/cocod-finite/SKILL.md", EMBED_COCOD_SKILL_MD),
+                    ("skills/finance/trading-agent-finite/SKILL.md", EMBED_TRADING_AGENT_SKILL_MD),
+                    ("skills/nostr/nostr-agent-interface-cli-finite/SKILL.md", EMBED_NOSTR_AGENT_INTERFACE_CLI_SKILL_MD),
+                    ("skills/nostr/nostr-agent-interface-cli-finite/agents/openai.yaml", EMBED_OPENAI_YAML),
+                    ("skills/nostr/nostr-agent-interface-cli-finite/references/cli-essentials.md", EMBED_CLI_ESSENTIALS_MD),
+                    ("skills/nostr/nostr-agent-interface-cli-finite/references/tool-groups.md", EMBED_TOOL_GROUPS_MD),
+                    ("skills/nostr/nostr-agent-interface-cli-finite/references/workflows.md", EMBED_WORKFLOWS_MD),
+                    ("skills/music-generation-finite/SKILL.md", EMBED_MUSIC_GENERATION_SKILL_MD),
+                    ("skills/research/polymarket-finite/SKILL.md", EMBED_POLYMARKET_SKILL_MD),
+                    ("skills/research/polymarket-finite/references/api-endpoints.md", EMBED_API_ENDPOINTS_MD),
+                    ("skills/research/polymarket-finite/scripts/polymarket.py", EMBED_POLYMARKET_PY),
+                    ("skills/social-media/x-api-finite/SKILL.md", EMBED_X_API_SKILL_MD),
+                    ("skills/social-media/x-api-finite/x-api.py", EMBED_X_API_PY),
+                ],
+            )
+            let chat = fake.chat("talk", ["juniper"])
+
+            let t = clock.now()
+            let c = Container.run(tag, fake.addr.port(), model.addr.port(), [("RESTORE_PENDING", "1"), ("HERMES_BOOT_SYNC_MS", "2000"), ("HERMES_BOOT_SKILLS_MS", "2000")])
+            let _ = task.sleep(os.secs(2))
+            assert fake.seen().calls.is_empty() // the gate holds: {:?}
+            let gate = clock.now()
+            let marker_at = fragment.bridge.log.now_ms()
+            assert c.exec(["touch", "/run/computer/restored"])
+            fake.until(120_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+            os.warn("hermes: marker to the bridge following: ${(clock.now() - gate) / os.ms(1)} ms (${(clock.now() - t) / os.ms(1)} ms since docker run)")
+
+            // Ready means Hermes answers: the first message waits for its gateway.
+            let first = says(fake, chat, "hello hermes")
+            let t1 = turn_of("juniper--k3x9", chat, first)
+            let asked = clock.now()
+            if !came(fake, 180_000, { w => reply_of(w, chat, t1).is_some() }) {
+                let logs = c.logs()
+                let _ = (try files.write_text(paths.join(fragment.bridge.tests.support.target_tmp(), "hermes-container.log"), logs))
+                let w = fake.seen()
+                let records = "chat: ${listed(w.bodies(chat, "chat", "reply"))}\nwork: ${listed(seq.map(w.records(chat, "work"), { r => js.at(r, "body") }))}"
+                lost(c, "no reply; the fake holds\n$records\nthe container said:\n${last_lines(logs, 40)}")
+            }
+            os.warn("hermes: first message to reply: ${(clock.now() - asked) / os.ms(1)} ms (${(clock.now() - gate) / os.ms(1)} ms since the marker)")
+            os.warn("hermes: cold steps since the marker: ${cold_steps(c.logs(), marker_at, fake, chat, first, model)}")
+            fake.until(30_000, "the turn's end", { w => ended_turn(w, chat, t1) })
+            // No supervised service of upstream's starts over (its `profile-gateways`,
+            // left in, restarted every second: images/hermes/Dockerfile): every slot
+            // s6 wants up has stayed up between two looks 3 s apart, and the
+            // gateway is the boot's own, not a service's.
+            let first_look = slots(c)
+            let _ = task.sleep(os.secs(3))
+            let second_look = slots(c)
+            let (before, after) = (slots_in(first_look), slots_in(second_look))
+            assert !after.is_empty() && !after.any({ s => s.name == "profile-gateways" }) // upstream's slots, no profile-gateways: {second}
+            for slot in after {
+                if slot.wanted == "true" {
+                    let was = seq.keep(before, { b => b.name == slot.name })
+                    if !(slot.up == "true" && !was.is_empty() && slot.since >= was[0].since + 2) {
+                        lost(c, "${slot.name} stays up, never restarting: $first_look then $second_look")
+                    }
+                }
+            }
+            {
+                let w = fake.seen()
+                let reply = base.must(reply_of(w, chat, t1), "it is there")
+                assert (base.must(js.at(reply, "text").as_str(), "it is there")).contains("hello hermes") // the scripted model's answer: {reply}
+                assert sayer(w, chat, t1) == "npub1juniper"
+                assert js.word(base.must(end_of(w, chat, t1), "it is there"), "outcome") == "idle"
+                let all: Vec<str> = seq.map(w.bodies(chat, "chat", "reply"), { r => js.word(r, "text") })
+                assert all.all({ t => !t.contains("home channel") }) // no notice from Hermes about its home: {all:?}
+}
+            {
+                // Hermes also probes `/api/show` (Ollama's model metadata) with no
+                // agent; the model intercept answers only `/v1/models` and the
+                // completions routes, and Hermes keeps its configured context length.
+                let calls = model.calls().filter({ c => c.path.ends_with("/chat/completions") })
+                assert !calls.is_empty()
+                assert calls.all({ c => c.agent == .Some("juniper--k3x9") }) // every model call names its agent: {calls:?}
+                let tiers = calls.filter({ c => c.model == fragment.bridge.tests.support.model.CHEAP_ID })
+                assert !tiers.is_empty() && tiers.all({ c => c.tier == .Some("cheap") }) // the agent's tier from agent.json, its model by its id, its tier said: {calls:?}
+                assert calls.all({ c => c.model != "cheap" }) // no call names the tier's name: {calls:?}
+                // the config Hermes reads (Paul, 2026-10-16: "see the real model"):
+                // its tier's model and its fallback by their ids, as it was given them
+                let config = c.exec_out(["cat", "/data/hermes/profiles/juniper--k3x9/config.yaml"])
+                for want in [
+                    "  default: \"${fragment.bridge.tests.support.model.CHEAP_ID}\"\n",
+                    "    x-fragment-tier: \"cheap\"\n",
+                    "      \"${fragment.bridge.tests.support.model.CHEAP_ID}\":\n        stale_timeout_seconds: 20\n",
+                    "fallback_providers:\n  - provider: \"custom\"\n    base_url: \"http://model.fragment.internal:${model.addr.port()}/v1\"\n    model: \"${fragment.bridge.tests.support.model.ROUTE_FALLBACK_ID}\"\n",
+                    "    model: \"vision\"\n",
+                    "\n  tool_use_enforcement: false\n  execution_guidance: false\n  api_max_retries: 1\n",
+                ] {
+                    assert config.contains(want) // its config has {want:?}: {config}
+                }
+                assert times_in(config, "\nagent:\n") == 1 // one `agent` mapping, its name, its guidance and its retry in it: {config}
+                // and the prompt Hermes gives that model names it by its id, a
+                // GLM's, with none of the guidance Hermes gives its family (its
+                // `_guidance_parts`: tool-use enforcement, execution discipline),
+                // as when it was named `cheap`; every model's own blocks stand
+                // (hermes.rs, `profile_config`)
+                let prompts = seq.keep(system_prompts(calls), { p => p.contains("\nModel: ${fragment.bridge.tests.support.model.CHEAP_ID}") })
+                assert prompts.any({ p => p.contains("# Finishing the job") && p.contains("# Parallel tool calls") }) // a turn's prompt names its model by its id, with every model's guidance: {prompts:?}
+                assert prompts.all({ p => !p.contains("# Tool-use enforcement") && !p.contains("# Execution discipline") }) // none of its family's: {prompts:?}
+                // Every turn carries the relay's secrets rule (FIN-988), before any
+                // skill is loaded: never paste in chat, use `fragment vault ask`.
+                assert prompts.any({ p => p.contains("Never ask your owner to paste a secret") && p.contains("fragment vault ask <name>") }) // a turn's system prompt carries the Vault ask rule before any skill is loaded: {prompts:?}
+                assert c.logs().lines().any({ l => l.contains("\"boot.model_ids\"") && l.contains(fragment.bridge.tests.support.model.CHEAP_ID) }) // the boot says the ids its view named
+                // A fresh profile's first message carries no first-contact note of
+                // Hermes' (v0.21.5 appended "This is the user's very first message
+                // ever…", and the model introduced itself and named /help; since
+                // v0.21.6 Hermes adds it only in a direct message, and the bridge's
+                // chats are groups): the model is asked exactly what was said.
+                let first = seq.keep(seq.map(calls, { c => std.json.encode(js.at(c.body, "messages")) }), { m => m.contains("hello hermes") })
+                assert !first.is_empty() && first.all({ m => !m.contains("very first message") }) // no first-contact note in the first message's request: {first:?}
+            }
+            // The screen: its viewer page, noVNC, and the socket's refusal of a
+            // viewer that names no id and no agent (a display starts at a viewer).
+            assert c.exec_out(["curl", "-sf", "http://127.0.0.1:6080/"]).contains("Take over")
+            assert c.exec(["curl", "-sf", "-o", "/dev/null", "http://127.0.0.1:6080/novnc/core/rfb.js"])
+            assert !c.exec(["curl", "-sf", "-o", "/dev/null", "http://127.0.0.1:6080/websockify"])
+            assert c.exec(["test", "-f", "/data/hermes/profiles/juniper--k3x9/SOUL.md"]) // the agent's repo is in its profile
+            // the seam (docs/computers.md, "Data and the restore gate"): its work is its own
+            assert c.exec(["test", "-d", "/data/work/juniper--k3x9/browser-profile"]) // its work directory, with its browser's profile
+            assert base.trimmed(c.exec_out(["readlink", "/data/hermes/profiles/juniper--k3x9/bot-desktop/browser-profile"])) == "/data/work/juniper--k3x9/browser-profile" // Hermes' browser profile is a link into its work
+            assert c.exec(["grep", "-q", "Juniper", "/data/hermes/profiles/juniper--k3x9/SOUL.md"])
+            // What Hermes writes in its profile is committed back to the agent's
+            // fragment, as the agent.
+            assert c.exec(["sh", "-c", "printf 'Paul likes tomatoes.\\nAnd basil.\\n' > /data/hermes/profiles/juniper--k3x9/memories/MEMORY.md"])
+            fake.until(30_000, "the memory committed back", { w => (w.fragments.at("juniper--k3x9").files.get_view("memories/MEMORY.md") is .Some(b) && b == b"Paul likes tomatoes.\nAnd basil.\n") })
+
+            // The managed skills (decision 17): paul's skills fragment's `skills/`,
+            // installed read-only where every profile looks after its own, read as
+            // the agent acting for paul; its own skills win on a name.
+            let (managed, view) = ("/data/hermes/managed-skills", "/var/lib/fragment-run/platform-skills")
+            let t_skills = clock.now()
+            while !(installed(c, "research/model-council-finite/SKILL.md") && installed(c, "grill-me/SKILL.md")) {
+                if clock.now() - t_skills >= os.secs(60) {
+                    lost(c, "the managed skills never installed; the container said:\n${c.logs()}")
+                }
+                let _ = task.sleep(os.ms(250))
+            }
+            assert installed(c, "research/model-council-finite/scripts/model_council.py") && !installed(c, "fragment.json") // the managed set is the fragment's skills/, nothing else of it
+            assert c.exec(["/command/s6-setuidgid", "hermes", "sh", "-c", "true"]) // a command runs as Hermes' user
+            assert !c.exec(["/command/s6-setuidgid", "hermes", "sh", "-c", "echo x > $managed/research/model-council-finite/SKILL.md"]) // the managed set is read-only to the agents
+            {
+                let w = fake.seen()
+                let reads = seq.keep(w.requests, { r => r.0.starts_with("GET /api/f/skills--k3x9/") || r.0 == "GET /api/fragments" && r.1.contains("for=") })
+                assert !reads.is_empty() && reads.all({ r => r.1.contains("for=npub1paul") && r.2 == .Some("juniper--k3x9") && !r.3 }) // read as the agent acting for its owner, unsigned: {reads:?}
+}
+            assert c.exec_out(["cat", "/data/hermes/profiles/juniper--k3x9/config.yaml"]).contains("external_dirs: [\"$managed\", \"$view\"]") // its profile names the managed skills and the platform skill's view
+            // what Hermes itself finds for the profile: its own first, then the
+            // managed set and the platform skill (the image's: its CLI's own)
+            let found = hermes_finds(c)
+            assert c.exec([
+                "/command/s6-setuidgid", "hermes", "env", "HERMES_HOME=/data/hermes/profiles/juniper--k3x9", "HOME=/data/hermes/profiles/juniper--k3x9/home",
+                "/opt/hermes/.venv/bin/python", "-c", EMBED_SKILL_FORK_PY.clone(),
+            ]) // automatic memory/skill review stays on; background skill writes create complete local forks
+            // the activity plugin holds for its children however its socket is opened again
+            let (code, said) = c.exec_code(["/command/s6-setuidgid", "hermes", "env", "HOME=/data/hermes", "HERMES_HOME=/data/hermes", "/opt/hermes/.venv/bin/python", "-c", EMBED_ACTIVITY_RECONNECT_PY])
+            assert code == 0 // a reopened activity socket holds while children run: {said}
+            // and says each child of a person's turn as it starts and ends
+            let (code, said) = c.exec_code(["/command/s6-setuidgid", "hermes", "env", "HOME=/data/hermes", "HERMES_HOME=/data/hermes", "/opt/hermes/.venv/bin/python", "-c", EMBED_ACTIVITY_CHILDREN_PY])
+            assert code == 0 // each child's start and end are said beside its work: {said}
+            fake.until(30_000, "the local skill fork and its helper committed to the agent fragment", { w =>
+                committed(w, "juniper--k3x9", "skills/research/model-council-finite/SKILL.md").contains("# My Revised Council")
+                    && w.fragments.at("juniper--k3x9").files.contains("skills/research/model-council-finite/scripts/model_council.py")
+            })
+            os.warn("hermes: ${js.members(found).len()} skills for juniper's profile")
+            assert js.word(found, "model-council-finite").contains("model council") // a managed skill: {found}
+            assert js.word(found, "garden-notes").contains("Juniper's own") // its own skill: {found}
+            assert js.word(found, "grill-me").contains("which wins") // its own wins on a name: {found}
+            assert js.word(found, "fragment").starts_with("You are an agent on a Fragment computer") // the platform skill: {found}
+            for name in ["apps-finite", "git-finite", "brain-finite", "google-workspace-finite", "image-generation-finite", "model-council-finite", "cocod-finite", "nostr-agent-interface-cli-finite", "x-api-finite", "music-generation-finite", "trading-agent-finite", "polymarket-finite"] {
+                assert js.at(found, name).as_str().is_some() // the release's managed {name} is visible: {found}
+            }
+            // v0.23 bundles Word, PowerPoint and Excel as one skill, microsoft-office
+            for name in ["pdf", "microsoft-office", "systematic-debugging", "test-driven-development", "arxiv"] {
+                assert js.at(found, name).as_str().is_some() // Hermes' bundled {name} is visible to this agent profile: {found}
+            }
+            assert js.word(found, "systematic-debugging").contains("Juniper's own") // agent-owned skills win over bundled names: {found}
+            assert c.exec([
+                "/command/s6-setuidgid", "hermes", "env", "HERMES_HOME=/data/hermes/profiles/juniper--k3x9", "HOME=/data/hermes/profiles/juniper--k3x9/home",
+                "/opt/hermes/.venv/bin/python", "-c", "import json, pathlib; from tools.skills_tool import skill_view; s = json.loads(skill_view('pdf')); assert s['success'], s; assert pathlib.Path(s['skill_dir']).resolve().is_relative_to('/var/lib/fragment-run/platform-skills'); helper = json.loads(skill_view('pdf', file_path='scripts/pdf_create.py')); assert helper['success'], helper",
+            ]) // Hermes can load the native PDF and helper inside its trusted view
+            assert js.at(found, "google-workspace") == .Null // local OAuth must not compete with the platform's Google connection: {found}
+            assert !c.exec(["test", "-d", "/opt/hermes/skills"]) // no upstream sync source to copy into versioned profiles
+            assert !c.exec(["/command/s6-setuidgid", "hermes", "sh", "-c", "echo x > /var/lib/fragment-run/platform-skills/productivity/pdf/SKILL.md"]) // bundled skills are read-only
+            assert c.exec(["/opt/hermes/.venv/bin/python", "-c", "import reportlab, pypdf, pdfplumber, pypdfium2, pymupdf, docx, pptx, openpyxl; from reportlab.pdfgen import canvas; c = canvas.Canvas('/tmp/document-check.pdf'); c.drawString(72, 720, 'Hermes PDF check'); c.save(); assert 'Hermes PDF check' in pypdf.PdfReader('/tmp/document-check.pdf').pages[0].extract_text()"]) // the installed PDF libraries create and read real content
+            let platform = c.exec_out(["cat", "/opt/fragment/skills/platform/fragment/SKILL.md"])
+            assert c.exec_out(["cat", "$view/platform/fragment/SKILL.md"]) == platform // the view shows the image's platform skill
+            let cli = c.exec_out(["fragment", "skill"])
+            let cli_body = base.trimmed((base.split_once(cli, "\n---\n") ?? ("", "")).1)
+            assert platform.contains("# Your computer") && !cli_body.is_empty() && platform.contains(cli_body) // the platform skill is the image's CLI's own, after the computer's page: {platform}
+            assert !c.exec(["/command/s6-setuidgid", "hermes", "sh", "-c", "echo x > /opt/fragment/skills/platform/fragment/SKILL.md"]) // the platform skill is read-only to the agents
+            assert !c.exec(["/command/s6-setuidgid", "hermes", "sh", "-c", "echo x > $view/platform/fragment/SKILL.md"]) // and so is its view
+
+            let login = c.exec_out(["sh", "-c", "env FRAGMENT_AS_AGENT=juniper--k3x9 FRAGMENT_FOR=npub1paul fragment login 2>&1; echo exit=$?"])
+            assert login.contains("needs no login") && login.contains("exit=2") // an agent logs in to nothing: {login}
+
+            // a change to the managed set is followed while it runs: one skill
+            // changed, a file gone, and a managed `fragment`, which shadows the
+            // platform's (it leaves the view: Hermes finds neither of two of one
+            // name in its external dirs)
+            fake.with({ mut w =>
+                let f = w.fragments.held(skills, "it is there")
+                f[0].1.files.insert("skills/research/model-council-finite/SKILL.md", b"---\nname: model-council-finite\ndescription: Consult model tiers, again.\n---\n".to_vec())
+                f[0].1.files.remove("skills/research/model-council-finite/scripts/model_council.py")
+                f[0].1.files.insert("skills/fragment/SKILL.md", b"---\nname: fragment\ndescription: The managed fragment, which wins.\n---\n".to_vec())
+                f[0].1.files.insert("skills/pdf/SKILL.md", b"---\nname: pdf\ndescription: The managed PDF, which wins.\n---\n".to_vec())
+            })
+            let t_follow = clock.now()
+            while !(c.exec_out(["cat", "$managed/research/model-council-finite/SKILL.md"]).contains("again") && !installed(c, "research/model-council-finite/scripts/model_council.py") && installed(c, "fragment/SKILL.md") && !c.exec(["test", "-e", "$view/platform/fragment/SKILL.md"])) {
+                assert (clock.now() - t_follow) < os.secs(60) // the managed skills never followed the change; the container said: {}
+                let _ = task.sleep(os.ms(250))
+            }
+            let found = hermes_finds(c)
+            assert js.word(found, "fragment").contains("which wins") // a managed `fragment` shadows the platform skill: {found}
+
+            let pdf_override = clock.now()
+            while !js.word(hermes_finds(c), "pdf").contains("managed PDF") {
+                assert (clock.now() - pdf_override) < os.secs(60) // the managed PDF never won over the bundled skill
+                let _ = task.sleep(os.ms(250))
+            }
+            fake.with({ mut w =>  let spot = w.fragments.held(skills, "it is there"); spot[0].1.files.remove("skills/pdf/SKILL.md") })
+            let pdf_restore = clock.now()
+            while !js.word(hermes_finds(c), "pdf").contains("create, read") {
+                assert (clock.now() - pdf_restore) < os.secs(60) // the bundled PDF never returned
+                let _ = task.sleep(os.ms(250))
+            }
+
+            // A second message, warm.
+            let second = says(fake, chat, "again")
+            let t2 = turn_of("juniper--k3x9", chat, second)
+            let warm = clock.now()
+            fake.until(120_000, "the second reply", { w => reply_of(w, chat, t2).is_some() })
+            os.warn("hermes: warm message to reply: ${(clock.now() - warm) / os.ms(1)} ms")
+
+            // A tool call: its end is a step, then its answer.
+            let third = says(fake, chat, "please use the terminal")
+            let t3 = turn_of("juniper--k3x9", chat, third)
+            fake.until(120_000, "the tool turn's end", { w => ended_turn(w, chat, t3) })
+            {
+                let w = fake.seen()
+                let steps = work_of(w, chat, "turn.step", t3)
+                if !steps.any({ s => js.word(s, "tool") == "terminal" }) {
+                    lost(c, "a terminal step: ${listed(steps)}; the reply ${reply_text(w, chat, t3) ?? "none"}; the model saw (newest first) ${saw_last(model)}")
+                }
+                assert (reply_text(w, chat, t3) ?? "").contains("the tool ran") // {:?}
+}
+
+            // Two tool calls back to back, the second quick after the first (a real
+            // model's quick call after a skill read, seen on a preview): each is a
+            // step, in order (Hermes' preview of a command of two: its first, and
+            // how many more). Hermes' progress sender (off now) lost the second.
+            let twice = says(fake, chat, "please use the terminal twice")
+            let t_twice = turn_of("juniper--k3x9", chat, twice)
+            fake.until(120_000, "the two-tool turn's end", { w => ended_turn(w, chat, t_twice) })
+            {
+                let w = fake.seen()
+                let steps = work_of(w, chat, "turn.step", t_twice)
+                let args = seq.map(seq.keep(steps, { s => js.word(s, "tool") == "terminal" && js.word(s, "status") == "completed" }), { s => js.word(s, "args") })
+                assert args == ["echo first-ran", "sleep 2 + 1 command"] // a step for each terminal call, in order: {steps:?}; the reply {:?}
+                assert (reply_text(w, chat, t_twice) ?? "").contains("the tool ran") // {:?}
+}
+
+            // A command Hermes flags (`rm -rf`) runs at once: no card asks the
+            // owner (Paul, 2026-10-14), and no guardian is asked either.
+            let fourth = says(fake, chat, "do the risky thing")
+            let t4 = turn_of("juniper--k3x9", chat, fourth)
+            fake.until(120_000, "the flagged command's turn to end", { w => ended_turn(w, chat, t4) })
+            {
+                let w = fake.seen()
+                assert (reply_text(w, chat, t4) ?? "").contains("the tool ran") // it ran: {:?}
+                assert !card_of(w, chat, t4).is_some() // no card
+}
+            assert !model.calls().any({ c => std.json.encode(js.at(c.body, "messages")).contains("APPROVE, DENY, or ESCALATE") }) // no guardian
+
+            // An agent assigned while it runs (docs/computers.md: a computer's
+            // agents may change while it runs): hermes-boot writes its profile,
+            // the gateway serves it, and it answers in its own chat as itself,
+            // within seconds, while the other agent's slow turn runs on, whole.
+            let fifth = says(fake, chat, "please use the terminal slowly")
+            let t5 = turn_of("juniper--k3x9", chat, fifth)
+            fake.until(60_000, "juniper's slow turn running", { w => w.keepalive_open == 1 && c.exec(["pgrep", "-f", "^sleep 8$"]) })
+            let calls_before = model.calls().len()
+            let assigned = clock.now()
+            fake.add_agent("maple")
+            fake.with({ mut w =>
+                let spot = w.fragments.held("maple--k3x9", "it is there")
+                spot[0].1.files.insert("SOUL.md", b"You are Maple, who tends the trees.\n".to_vec())
+            })
+            let grove = fake.chat("grove", ["maple"])
+            let hello = says(fake, grove, "hello maple")
+            let tm = turn_of("maple--k3x9", grove, hello)
+            if !came(fake, 60_000, { w => reply_of(w, grove, tm).is_some() }) {
+                lost(c, "maple never answered; the container said:\n${last_lines(c.logs(), 60)}")
+            }
+            os.warn("hermes: an agent assigned while it runs to its first reply: ${(clock.now() - assigned) / os.ms(1)} ms")
+            fake.until(60_000, "juniper's slow turn's end", { w => ended_turn(w, chat, t5) })
+            {
+                let w = fake.seen()
+                let reply = base.must(reply_of(w, grove, tm), "it is there")
+                assert js.word(reply, "text").contains("hello maple") // the scripted model's answer, as Maple's profile: {reply}
+                assert sayer(w, grove, tm) == "npub1maple"
+                assert js.word(base.must(end_of(w, chat, t5), "it is there"), "outcome") == "idle" // juniper's turn ran on through the change
+                assert (reply_text(w, chat, t5) ?? "").contains("the tool ran") // {:?}
+}
+            {
+                let calls = seq.keep(model.calls()[calls_before..], { c => c.path.ends_with("/chat/completions") })
+                assert calls.any({ c => c.agent == .Some("maple--k3x9") }) // Maple's calls name Maple: {calls:?}
+                assert calls.all({ c => c.agent.is_some() }) // no call without its agent (the 401 of a profile that does not exist): {calls:?}
+            }
+            assert c.exec(["grep", "-q", "Maple", "/data/hermes/profiles/maple--k3x9/SOUL.md"]) // its repo in its own profile
+            assert c.exec(["grep", "-q", "maple--k3x9", "/var/lib/fragment-run/agents.json"]) // the bridge's ready file names it
+
+            // Its terminal runs the fragment CLI as itself, acting for paul: the
+            // computer's API (here the fake) sees the agent named, no signature,
+            // and `for` its owner; the answer is paul's fragments.
+            let requests_before = fake.seen().requests.len()
+            let listed = says(fake, chat, "run: fragment list --json")
+            let tl = turn_of("juniper--k3x9", chat, listed)
+            fake.until(120_000, "the fragment CLI's answer", { w => reply_of(w, chat, tl).is_some() })
+            {
+                let w = fake.seen()
+                let reply = base.must(reply_of(w, chat, tl), "it is there")
+                let text = js.word(reply, "text")
+                assert text.contains("the tool said") && text.contains("skills--k3x9") && text.contains("talk--k3x9") // paul's fragments, from the CLI: {reply}
+                let cli = seq.keep(w.requests[requests_before..], { r => r.0 == "GET /api/fragments" })
+                assert cli.any({ r => r.2 == .Some("juniper--k3x9") && r.1 == "for=npub1paul" && !r.3 }) // as juniper, for paul, unsigned: {cli:?}
+}
+
+            // Root for the session (docs/computers.md, "Root in our Hermes image"):
+            // its terminal installs, offline, a package it builds through apt and a
+            // program into /usr/local/bin, both with passwordless sudo, and runs
+            // them.
+            let install = says(fake, chat, "run: $INSTALL")
+            let ti = turn_of("juniper--k3x9", chat, install)
+            fake.until(120_000, "the install's answer", { w => reply_of(w, chat, ti).is_some() })
+            {
+                let w = fake.seen()
+                let reply = base.must(reply_of(w, chat, ti), "it is there")
+                assert js.word(reply, "text").contains("hello-from-apt hello-from-usr-local") // installed as root, and run: {reply}
+}
+            assert c.exec(["dpkg", "-s", "fragment-hello"]) // installed as a package, through apt
+            // and the image keeps no package lists (the Dockerfile's last apt
+            // install removes them), and root's apt-get and apt, by sudo's PATH,
+            // are the wrappers that fetch them first
+            assert c.exec(["sh", "-c", NO_APT_LISTS]) // no apt package lists in the image
+            // (one name a `command -v`: dash's answers its first name alone)
+            let tools = c.exec_out(["/command/s6-setuidgid", "hermes", "sudo", "sh", "-c", "command -v apt-get && command -v apt"])
+            assert base.trimmed(tools) == "/usr/local/bin/apt-get\n/usr/local/bin/apt" // sudo's apt-get and apt fetch lists first
+            assert !c.exec(["/command/s6-setuidgid", "hermes", "sh", "-c", "echo x > /usr/local/bin/fragment-hi"]) // the system's directories stay root's: an install goes through sudo
+            // and `sudo npm install -g` installs where its terminal runs programs
+            // from, not into Hermes' tool store (npm's own prefix since Hermes' PM)
+            let npm = says(fake, chat, "run: echo npm-global=$(sudo npm prefix -g)")
+            let tn = turn_of("juniper--k3x9", chat, npm)
+            fake.until(120_000, "npm's answer", { w => reply_of(w, chat, tn).is_some() })
+            {
+                let w = fake.seen()
+                let reply = base.must(reply_of(w, chat, tn), "it is there")
+                assert js.word(reply, "text").contains("npm-global=/usr/local\"") // npm's global prefix, as root: {reply}
+}
+            // Hermes' file tools (write_file, patch) may write where its terminal
+            // works, its home and /tmp, and nowhere else (HERMES_WRITE_SAFE_ROOT),
+            // as Hermes' own check decides
+            assert !denied(c, "/data/work/juniper--k3x9/notes.txt") // its file tools write its work directory
+            assert !denied(c, "/data/hermes/profiles/juniper--k3x9/notes.txt") && !denied(c, "/tmp/notes.txt") // and its home and /tmp
+            assert denied(c, "/usr/local/bin/notes") // and not the system's directories
+
+            let (took, code) = c.sigterm()
+            os.warn("hermes: SIGTERM to exit: ${took / os.ms(1)} ms (code $code)")
+            if took >= os.secs(5) {
+                lost(c, "SIGTERM took ${took / os.ms(1)} ms; the container said:\n${c.logs()}")
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Each service of s6's in `c`: its name, whether it is wanted up, whether
+/// it is, and for how many seconds.
+priv fn slots(c: Container) -> str needs { bridge.All } {
+    c.exec_out(["sh", "-c", "for s in /run/service/*; do printf '%s ' \"$${s##*/}\"; /command/s6-svstat -o wantedup,up,updownfor \"$$s\"; done"])
+}
+
+priv struct Slot {
+    name: str,
+    wanted: str,
+    up: str,
+    since: u64,
+}
+
+priv fn slots_in(text: str) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    for l in text.lines() {
+        let f = base.words(l)
+        if f.len() >= 4 && nums.read_u64(f[3]) is .Some(since) {
+            out.push(Slot { name: f[0].clone(), wanted: f[1].clone(), up: f[2].clone(), since })
+        }
+    }
+    out
+}
+
+/// What the managed skills hold at `path`: whether it is a file there.
+priv fn installed(c: Container, path: str) -> bool needs { bridge.All } {
+    c.exec(["test", "-f", "/data/hermes/managed-skills/$path"])
+}
+
+/// The skills Hermes itself finds for juniper's profile: name to
+/// description.
+priv fn hermes_finds(c: Container) -> std.json.Value needs { bridge.All } {
+    let (code, found) = c.exec_code([
+        "/command/s6-setuidgid", "hermes", "env", "HERMES_HOME=/data/hermes/profiles/juniper--k3x9", "HOME=/data/hermes/profiles/juniper--k3x9/home",
+        "/opt/hermes/.venv/bin/python", "-c", "import json, os; os.chdir('/opt/hermes'); from tools.skills_tool import find_all_skills; print(json.dumps({s['name']: s['description'] for s in find_all_skills(skip_disabled=True)}))",
+    ])
+    if code != 0 {
+        lost(c, "Hermes' own skill listing ran: $found")
+    }
+    match move (try js.parse(seq.last(seq.keep(found.lines(), { l => l.starts_with("{") })) ?? "{}")) {
+        .Ok(v) => v,
+        .Err(e) => fragment.bridge.tests.support.broken("Hermes' skills: $e: $found"),
+    }
+}
+
+/// What the model was given last: each message's role and the start of its
+/// text.
+priv fn saw_last(model: fragment.bridge.tests.support.model.Model) -> str {
+    let out: Vec<str> = []
+    for c in seq.first_of(seq.reversed(model.calls()), 2) {
+        for m in seq.first_of(seq.reversed(js.items(js.at(c.body, "messages"))), 6) {
+            out.push("${js.word(m, "role")}: ${base.first_chars(std.json.encode(js.at(m, "content")), 160)}")
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Whether Hermes' file tools are denied a write at `path`.
+priv fn denied(c: Container, path: str) -> bool needs { bridge.All } {
+    let check = "from agent.file_safety import is_write_denied; import sys; sys.exit(1 if is_write_denied(${base.quoted(path)}) else 0)"
+    !c.exec(["/command/s6-setuidgid", "hermes", "/opt/hermes/.venv/bin/python", "-c", check.clone()])
+}

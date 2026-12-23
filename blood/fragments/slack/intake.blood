@@ -1,0 +1,154 @@
+/// What Slack sends, taken in.
+namespace slack
+
+// What a DM may be to be looked at for a pairing code: its 21 characters
+// and the marks a paste keeps around them (`pair …`, *pair …*). A longer
+// one is never a code, and its marks are never scanned (a pasted log's long
+// separator cost the trim a scan per character).
+const PAIRING_TEXT_MAX: u64 = 64
+// What one message's text is cut to, in: 4,000 characters (at most 16 KB
+// of UTF-8, with its context's CONTEXT_MAX_BYTES well within a record's
+// RECORD_BODY_MAX_BYTES, 64 KiB, and the bridge's MESSAGE_TEXT_MAX_BYTES,
+// 32 KiB).
+const TEXT_IN_MAX: u64 = 4000
+// Characters of a context's line.
+const CONTEXT_TEXT_MAX: u64 = 600
+// A room's context in all, at most (the oldest lines let go first).
+const CONTEXT_MAX_BYTES: u64 = 16 * 1024
+
+/// What a run took a delivery for.
+@derive(app.Shape)
+struct Outcome {
+    @app.Shape(omit_empty) ignored: Option<str> = .None,
+    @app.Shape(omit_empty) proposed: Option<bool> = .None,
+    @app.Shape(omit_empty) conflict: Option<bool> = .None,
+    @app.Shape(omit_empty) relayed: Option<bool> = .None,
+    @app.Shape(omit_empty) heard: Option<bool> = .None,
+    @app.Shape(omit_empty) room: Option<std.json.Value> = .None,
+    @app.Shape(omit_empty) turn: Option<str> = .None,
+}
+
+fn ignored(why: str) -> Outcome { Outcome { ignored: .Some(why.clone()) } }
+
+@derive(app.Shape) struct Speaker { via: str, from: str, name: str }
+@derive(app.Shape) struct Inside { id: str, name: str, @app.Shape(omit_empty) thread: Option<str> }
+@derive(app.Shape) struct Line { name: str, text: str, at: std.json.Value }
+@derive(app.Shape)
+struct Body {
+    text: str,
+    to: Vec<str>,
+    @app.Shape(omit_empty) relayed: Option<std.json.Value> = .None,
+    @app.Shape(omit_empty) heard: Option<Speaker> = .None,
+    @app.Shape(omit_empty) ownerDm: Option<bool> = .None,
+    @app.Shape(omit_empty) room: Option<Inside> = .None,
+    @app.Shape(omit_empty) context: Option<Vec<Line>> = .None,
+}
+
+/// A time as JSON: whole, as JavaScript writes it.
+fn time(at: f64) -> std.json.Value {
+    let text = if at.abs() < 9e15 { "${at.to_i64()}" } else { std.json.encode(at) }
+    .Number { value: std.json.Number { text } }
+}
+
+fn intake(input: std.json.Value, job: app.Job) -> Outcome needs { app.Host } fails { base.Oops } {
+    // its inbox's trigger alone: a member who calls it relays nothing
+    if job.via != "channel" { return ignored("only its inbox's trigger") }
+    let p = js.at(js.at(js.at(input, "record"), "body"), "payload")
+    let r = job.call<Nothing, Route>("route", Nothing {})?
+    // signed by its secret (the inbox checked it): Slack sends here
+    if !r.verified { job.tell("verified", Nothing {})? }
+    if !applib.is_word(p, "type", "event_callback") { return ignored("not an event") }
+    if r.bot.is_null() { return ignored("not connected") }
+    if !app.same(app.held(p, "team_id"), app.held(r.bot, "team")) { return ignored("another workspace's") }
+    let m = taken(js.at(p, "event"), r.bot) ?? return ignored("not a message to the agent")
+    if !job.call<Seen, Fresh>("seen", Seen { key: "${m.channel}:${m.ts}", channel: .Some(m.channel.clone()) })?.fresh { return ignored("taken already") }
+    // a reply in the thread of a channel's message; in a DM, in its thread
+    // if it has one
+    let thread: Option<str> = if m.dm || m.thread.is_some() { m.thread.clone() } else { .Some(m.ts.clone()) }
+    if m.dm && app.units(m.text) <= PAIRING_TEXT_MAX {
+        if pairing_code(m.text) is .Some(code) { return proposing(job, r.api, m, code)? }
+    }
+    // its binding, as the platform tells it: no guess at which agent
+    let door = job.door.clone() ?? {
+        if m.dm { tell(job, r.api, m.channel, .None, "This app isn't linked to an agent.") }
+        return ignored("not linked")
+    }
+    let owner = match r.paired { .Some(theirs) => theirs.user == m.user, .None => false }
+    if !owner {
+        let room = job.call<Room, Rested>("room", Room { room: m.channel.clone() })?
+        if !room.ok {
+            if room.rest == .Some(true) { tell(job, r.api, m.channel, thread, "${app.string(r.bot, "name")} has answered a lot here this hour, and is resting. Try again later.") }
+            return ignored("resting")
+        }
+    }
+    // 👀 on it while the agent works (its turn's end takes it off,
+    // `mirror_work`); a room that refuses it is no failure
+    eyes(job, r.api, "reactions.add", m.channel, m.ts)
+    // its owner's DM is the chat's own conversation; any other place, a room
+    let owner_dm = owner && m.dm && match r.paired { .Some(theirs) => theirs.dm == m.channel, .None => false }
+    let lines: Vec<Said> = if m.dm { [] } else { (try context_of(job, r.api, m, r.bot)).ok() ?? [] }
+    let known = known_in(job, r, m, lines)?
+    let text = heard_text(m, r.bot, known)
+    if text.is_empty() { return ignored("no text") }
+    let body = Body { text, to: [door.to.clone()] }
+    if owner { body.relayed = .Some(door.relayed.clone()) } else { body.heard = .Some(Speaker { via: "slack", from: m.user.clone(), name: name_of(known, m.user) ?? "someone" }) }
+    if owner_dm { body.ownerDm = .Some(true) } else {
+        body.room = .Some(Inside { id: m.channel.clone(), name: if m.dm { "DM" } else { "#${name_of(known, m.channel) ?? m.channel}" }, thread: if thread == .Some("") { .None } else { thread.clone() } })
+        let context = context_lines(lines, known)
+        if !context.is_empty() { body.context = .Some(context) }
+    }
+    let seq = job.publish("chat", body, "message")?.seq
+    // where its turn's replies go, known as soon as its record is
+    let turn = applib.turn_of(app.string(door.relayed, "agent"), job.fragment, seq)
+    let all: Vec<str> = [turn.clone()]
+    for t in applib.continuations(turn) { all.push(t.clone()) }
+    for t in all { job.tell("took", Took { turn: t.clone(), channel: m.channel.clone(), thread: thread.clone(), ts: m.ts.clone() })? }
+    Outcome { relayed: .Some(owner), heard: .Some(!owner), room: .Some(if owner_dm { std.json.Value.Null } else { js.text(m.channel) }), turn: .Some(turn) }
+}
+
+/// A DM that carried a pairing code.
+fn proposing(job: app.Job, api: str, m: Message, code: str) -> Outcome needs { app.Host } fails { base.Oops } {
+    let who = names(job, api, [m.user.clone()])?
+    let said = job.call<Proposal, Proposed>("propose", Proposal { code: code.clone(), user: m.user.clone(), dm: m.channel.clone(), name: name_of(who, m.user) ?? "someone" })?
+    let conflict = said.conflict ?? false
+    if said.proposed { tell(job, api, m.channel, .None, "Almost there: confirm it's you on the page where you started.") }
+    if conflict { tell(job, api, m.channel, .None, "Two accounts sent that code, so it was cancelled. Start again from the page.") }
+    Outcome { proposed: .Some(said.proposed), conflict: .Some(conflict) }
+}
+
+/// The names a message and its context need, its bot's too.
+fn known_in(job: app.Job, r: Route, m: Message, lines: [Said]) -> Vec<(str, str)> needs { app.Host } fails { base.Oops } {
+    let ids: Vec<str> = [m.user.clone()]
+    if !m.dm { ids.push(m.channel.clone()) }
+    for id in mentioned(m.text) { ids.push(id.clone()) }
+    for x in lines {
+        ids.push(x.user.clone())
+        for id in mentioned(x.text) { ids.push(id.clone()) }
+    }
+    let once: Vec<str> = []
+    for id in ids { if !applib.is_word(r.bot, "user", id) && !seq.has(once, id) { once.push(id.clone()) } }
+    let known: Vec<(str, str)> = [(app.string(r.bot, "user"), app.string(r.bot, "name"))]
+    for n in names(job, r.api, once)? { known.push((n.0.clone(), n.1.clone())) }
+    known
+}
+
+/// A message's words, as the agent reads them.
+fn heard_text(m: Message, bot: std.json.Value, known: [(str, str)]) -> str {
+    // a mention of the bot that leads a channel's message only routes it
+    // here (Slack sends nothing else of a channel): its words are the rest
+    let said = if m.dm { m.text.clone() } else { past_mention(m.text, app.string(bot, "user")) }
+    // a mention alone is still something said to it
+    if app.trim(said).is_empty() { said = m.text.clone() }
+    app.first_points(app.trim(readable(said, known)), TEXT_IN_MAX)
+}
+
+/// The room's lines as the record carries them, the oldest let go until
+/// they fit.
+fn context_lines(lines: [Said], known: [(str, str)]) -> Vec<Line> {
+    let context: Vec<Line> = []
+    for x in lines {
+        context.push(Line { name: name_of(known, x.user) ?? "someone", text: app.first_points(app.trim(readable(x.text, known)), CONTEXT_TEXT_MAX), at: time(x.at) })
+    }
+    while !context.is_empty() && app.json(context).len() > CONTEXT_MAX_BYTES { let _ = try context.remove(0) }
+    context
+}

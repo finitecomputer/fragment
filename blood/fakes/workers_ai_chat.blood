@@ -1,0 +1,452 @@
+/// The Workers AI fake's chats: a transcript's reply, and an answer whole,
+/// streamed, or streamed slowly.
+namespace fragment.fakes.workers_ai
+
+/// A tool's result came since the transcript's last user message.
+fn follows_a_tool(body: std.json.Value) -> bool {
+    tool_result(js.items(js.at(body, "messages"))).is_some()
+}
+
+/// The newest tool's result since the transcript's last user message.
+fn tool_result(messages: [std.json.Value]) -> Option<std.json.Value> {
+    for m in seq.reversed(messages) {
+        let role = js.word(m, "role")
+        if role == "user" {
+            return .None
+        }
+        if role == "tool" {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+/// A tool call's arguments stream in pieces of at most this many characters.
+const ARGS_PIECE_CHARS: u64 = 1024
+
+fn text_of(content: std.json.Value) -> str {
+    if content.as_str() is .Some(s) {
+        return s.clone()
+    }
+    std.text.join(seq.filter_map(js.items(content), { p => js.at(p, "text").as_str() }), " ")
+}
+
+/// Whether a call offers a tool of this name.
+fn offers(body: std.json.Value, name: str) -> bool {
+    for t in js.items(js.at(body, "tools")) {
+        if js.at(js.at(t, "function"), "name").as_str() == .Some(name.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+/// A person's line, `[name] text`, the name one word: its text.
+fn named(l: str) -> Option<str> {
+    let .Ok(rest) = try l.strip_prefix("[") else { return .None }
+    let (n, t) = base.split_once(rest, "] ")?
+    if n.is_empty() || n.contains(" ") { .None } else { .Some(t) }
+}
+
+/// What follows `word` at the start of `line`.
+fn after_word(line: str, word: str) -> Option<str> {
+    (try line.strip_prefix(word)).ok().map({ move rest => "$rest" })
+}
+
+/// A text's lines, trimmed, but its empty ones.
+fn lines_of(said: str) -> Vec<str> {
+    seq.keep(seq.map(said.split("\n"), { l => base.trimmed(l) }), { l => !l.is_empty() })
+}
+
+/// The answer for a transcript, as an agent runtime's lane needs it:
+///
+/// - after a tool's result (since the last user message):
+///   `scripted: the tool ran: <its first line>`;
+/// - a user message whose newest line is `run: <command>`, when the call
+///   offers a `terminal` tool: that tool, called with the rest of the line;
+/// - `clarify: <question> | <choice> | …`, when the call offers Hermes'
+///   `clarify`: that question asked with those choices (a card);
+/// - one saying `look at your screen`: a `computer_use` capture of the
+///   screen, called directly or through Hermes' `tool_call` bridge (Hermes
+///   defers the tool behind `tool_search`), and once its result is in, an
+///   answer quoting what the vision model said of the screenshot
+///   (`scripted: the screen: I see an image, …`);
+///   The newest line is the last a person said (Hermes puts `[name] ` before
+///   each, and merges two user messages a restart left side by side into
+///   one), else the first (a runtime appends its own notes after it, which
+///   may quote an earlier command);
+/// - `narrate: <command>`, as `run:`: the same call, with `NARRATION` as
+///   its text in the same answer (`Reply::Narrated`);
+/// - a line `call: <tool> <its arguments' JSON>`, when the call offers that
+///   tool (the platform's agent's, which puts its turn's context before a
+///   person's words): it, called with them;
+/// - a user message with an image: what is seen of it (`describe_image`):
+///   `scripted: I see an image, a 1456x816 PNG`;
+/// - otherwise `scripted: <the message's first line> [<user messages in
+///   the transcript>]`, so a restored conversation shows in its count.
+pub fn transcript_reply(body: std.json.Value) -> Reply {
+    let messages = js.items(js.at(body, "messages"))
+    let users = seq.keep(messages, { m => js.word(m, "role") == "user" })
+    let last = match seq.last(users) { .Some(m) => js.at(m, "content"), .None => std.json.Value.Null }
+    let said = text_of(last)
+    if tool_result(messages) is .Some(ran) {
+        let result = text_of(js.at(ran, "content"))
+        // a screenshot's description, as the vision model gave it (in the
+        // tool's JSON, maybe inside the bridge's): up to its first quote
+        if base.split_once(result, SEEN) is .Some((_, rest)) {
+            let seen = seq.take_while(seq.chars("$SEEN$rest"), { c => c != '"' && c != '\\' })
+            return .Text("scripted: the screen: ${base.first_chars(seq.text(seen), 200)}")
+        }
+        let first = seq.first_of(lines_of(result), 1)
+        return .Text("scripted: the tool ran: ${base.first_chars(if first.is_empty() { "" } else { first[0].clone() }, 200)}")
+    }
+    let has_terminal = offers(body, "terminal")
+    let lines = lines_of(said)
+    let newest = seq.find_map(seq.reversed(lines), { l => named(l) }) ?? (if lines.is_empty() { "" } else { lines[0].clone() })
+    if has_terminal && after_word(newest, "run: ") is .Some(command) {
+        return .Tools([("terminal", js.obj([("command", js.text(base.trimmed(command)))]))])
+    }
+    if has_terminal && after_word(newest, "narrate: ") is .Some(command) {
+        return .Narrated("$NARRATION", [("terminal", js.obj([("command", js.text(base.trimmed(command)))]))])
+    }
+    if offers(body, "clarify") && after_word(newest, "clarify: ") is .Some(asked) {
+        let parts = seq.map(asked.split("|"), { p => js.text(base.trimmed(p)) })
+        return .Tools([("clarify", js.obj([("questions", js.list([js.obj([("question", parts[0].clone()), ("choices", js.list(seq.after(parts, 1)))])]))]))])
+    }
+    let called = seq.find_map(seq.joined([newest.clone()], seq.reversed(lines)), { l => after_word(l, "call: ") })
+    if called is .Some(call) && base.split_once(call, " ") is .Some((tool, args)) && offers(body, tool) && (try js.parse(args)) is .Ok(args) {
+        return .Tools([(tool.clone(), args)])
+    }
+    if newest.contains("look at your screen") {
+        let capture = js.obj([("action", js.text("capture")), ("mode", js.text("vision")), ("app", js.text("screen"))])
+        if offers(body, "computer_use") {
+            return .Tools([("computer_use", capture)])
+        }
+        if lists_computer_use(body) && offers(body, "tool_call") {
+            return .Tools([("tool_call", js.obj([("calls", js.list([js.obj([("name", js.text("computer_use")), ("arguments", capture)])]))]))])
+        }
+        return .Text("scripted: no computer_use among my tools")
+    }
+    let shown = match seq.find(js.items(last), { p => js.word(p, "type") == "image_url" }) { .Some(p) => js.at(js.at(p, "image_url"), "url").as_str(), .None => Option<str>.None }
+    if shown is .Some(url) {
+        return .Text("scripted: ${describe_image(url)}")
+    }
+    .Text("scripted: $newest [${users.len()}]")
+}
+
+/// Whether a call's `tool_search` says it can find `computer_use`.
+fn lists_computer_use(body: std.json.Value) -> bool {
+    for t in js.items(js.at(body, "tools")) {
+        let f = js.at(t, "function")
+        if js.word(f, "name") == "tool_search" && js.word(f, "description").contains("computer_use") {
+            return true
+        }
+    }
+    false
+}
+
+/// The usage of an answer: a test's, or the request's bytes in and the
+/// reply's characters out, as a model would count them.
+fn usage_of(scripted: Option<Used>, body: std.json.Value, written: u64) -> Used {
+    scripted ?? Used { prompt: std.num.max(body.encode().len() / CHARS_PER_TOKEN, 1), cached: 0, completion: std.num.max(written / CHARS_PER_TOKEN, 1) }
+}
+
+fn usage_json(u: Used) -> std.json.Value {
+    // neurons as S4 found them for Flash: tokens × the catalog price ÷ $0.000011
+    let neurons = ((u.prompt - u.cached).to_f64() * 0.15 + u.cached.to_f64() * 0.03 + u.completion.to_f64() * 0.5) / 11.0
+    js.obj([
+        ("prompt_tokens", js.of(u.prompt)),
+        ("completion_tokens", js.of(u.completion)),
+        ("total_tokens", js.of(u.prompt + u.completion)),
+        ("prompt_tokens_details", js.obj([("cached_tokens", js.of(u.cached))])),
+        ("neurons", js.of(neurons)),
+    ])
+}
+
+fn delta_usage(prompt: u64, completion: u64) -> std.json.Value {
+    js.obj([
+        ("prompt_tokens", js.of(prompt)),
+        ("completion_tokens", js.of(completion)),
+        ("total_tokens", js.of(prompt + completion)),
+        ("prompt_tokens_details", js.obj([("cached_tokens", js.of(0u64))])),
+    ])
+}
+
+/// A call's usage on the OpenAI-compatible face: as SGLang reports it
+/// behind Finite Private's limiter, no cached tokens told (a test's
+/// `cached` is counted as prompt); as OpenRouter reports it, its cached
+/// tokens and what it cost in credits; as Tinfoil's vLLM reports it, its
+/// cached tokens (Tinfoil bills them at a price of their own).
+fn openai_usage(model: str, u: Used) -> std.json.Value {
+    let usage = js.obj([
+        ("prompt_tokens", js.of(u.prompt)),
+        ("completion_tokens", js.of(u.completion)),
+        ("total_tokens", js.of(u.prompt + u.completion)),
+    ])
+    if on_openrouter(model) {
+        js.put(mut usage, "cost", js.of(0.0f64))
+        js.put(mut usage, "prompt_tokens_details", js.obj([("cached_tokens", js.of(u.cached)), ("cache_write_tokens", js.of(0u64))]))
+    } else if model == TINFOIL_FLASH {
+        js.put(mut usage, "prompt_tokens_details", js.obj([("cached_tokens", js.of(u.cached))]))
+    } else {
+        js.put(mut usage, "prompt_tokens_details", .Null)
+    }
+    usage
+}
+
+fn chunk(id: str, model: str, move delta: std.json.Value, finish: Option<str>, move usage: std.json.Value) -> str {
+    let finish = match finish { .Some(why) => js.text(why), .None => std.json.Value.Null }
+    let c = js.obj([
+        ("id", js.text(id)),
+        ("object", js.text("chat.completion.chunk")),
+        ("created", js.of(0u64)),
+        ("model", js.text(model)),
+        ("choices", js.list([js.obj([("index", js.of(0u64)), ("delta", delta), ("finish_reason", finish), ("logprobs", std.json.Value.Null)])])),
+        ("usage", usage),
+    ])
+    "data: ${c.encode()}\n\n"
+}
+
+/// At most `budget` characters of `text` (all of it with no budget), and
+/// whether it was cut.
+fn within(text: str, mut budget: Option<u64>) -> (str, bool) {
+    let .Some(left) = budget else { return ("$text", false) }
+    let kept = base.first_chars(text, left)
+    let n = std.text.char_count(kept)
+    budget = .Some(left - n)
+    (kept, n < std.text.char_count(text))
+}
+
+/// Workers AI's per-chunk deltas of usage; OpenAI's none.
+fn delta_on(face: Face, prompt: u64, completion: u64) -> std.json.Value {
+    match face {
+        .WorkersAi => delta_usage(prompt, completion),
+        .OpenAi => .Null,
+    }
+}
+
+/// A text's deltas, in pieces, so a client's draft grows; whether its
+/// budget cut it.
+fn text_parts(text: str, pieces: u64, mut parts: Vec<std.json.Value>, mut budget: Option<u64>) -> bool {
+    let (text, was_cut) = within(text, mut budget)
+    let chars = seq.chars(text)
+    for piece in seq.chunks(chars, std.num.max(nums.div_ceil(chars.len(), std.num.max(pieces, 1)), 1)) {
+        parts.push(js.obj([("content", js.text(seq.text(piece)))]))
+    }
+    if chars.is_empty() {
+        parts.push(js.obj([("content", js.text(""))]))
+    }
+    was_cut
+}
+
+/// Tool calls' deltas, each's arguments in pieces; whether the budget cut one.
+fn call_parts(calls: [(str, std.json.Value)], mut parts: Vec<std.json.Value>, mut budget: Option<u64>, mut ids: u64, cut: bool) -> bool {
+    let cut = cut
+    for (i, (name, args)) in seq.numbered(calls) {
+        if cut {
+            break
+        }
+        ids += 1
+        let (args, was_cut) = within(args.encode(), mut budget)
+        cut = was_cut
+        let pieces = seq.map(seq.chunks(seq.chars(args), ARGS_PIECE_CHARS), { c => seq.text(c) })
+        if pieces.is_empty() {
+            pieces.push("")
+        }
+        for (n, piece) in seq.numbered(pieces) {
+            let call = if n == 0 {
+                js.obj([
+                    ("index", js.of(i)),
+                    ("id", js.text("call_$ids")),
+                    ("type", js.text("function")),
+                    ("function", js.obj([("name", js.text(name)), ("arguments", js.text(piece))])),
+                ])
+            } else {
+                js.obj([("index", js.of(i)), ("id", std.json.Value.Null), ("function", js.obj([("arguments", js.text(piece))]))])
+            }
+            parts.push(js.obj([("tool_calls", js.list([call]))]))
+        }
+    }
+    cut
+}
+
+/// A reply streamed as Workers AI streams it (S4's shapes), or, on the
+/// OpenAI-compatible face, as OpenAI does (each chunk's usage null, the
+/// whole call's on a last chunk with no choices; OpenRouter's on its
+/// accounting frame, which keeps a choice), after `thinking` deltas of
+/// reasoning; `broken` ends it before the usage and `[DONE]`, as a dropped
+/// stream does.
+fn stream(face: Face, model: str, reply: Reply, mut ids: u64, used: Used, budget: Option<u64>, broken: bool, pieces: u64, thinking: u64) -> str {
+    ids += 1
+    let id = "fake${base.fmt(ids, "08x")}"
+    let budget = budget
+    let out = chunk(id, model, js.obj([("role", js.text("assistant")), ("content", js.text(""))]), .None, delta_on(face, used.prompt, 0))
+    // GLM's reasoning first (`reasoning_content`), when the test paces it so
+    let parts: Vec<std.json.Value> = seq.repeat(js.obj([("reasoning_content", js.text(THOUGHT))]), thinking)
+    let (finish, cut) = match reply {
+        .Text(text) => ("stop", text_parts(text, pieces, mut parts, mut budget)),
+        .Tools(calls) => ("tool_calls", call_parts(calls, mut parts, mut budget, mut ids, false)),
+        // the text's deltas first, then the calls', as a model streams a
+        // narrated call
+        .Narrated(text, calls) => {
+            let cut = text_parts(text, pieces, mut parts, mut budget)
+            ("tool_calls", call_parts(calls, mut parts, mut budget, mut ids, cut))
+        }
+    }
+    // the completion's tokens, spread over its chunks as deltas
+    let n = std.num.max(parts.len(), 1)
+    for (i, part) in seq.numbered(parts) {
+        let share = used.completion / n + (if i < used.completion % n { 1 } else { 0 })
+        out.push(chunk(id, model, part.clone(), .None, delta_on(face, 0, share)))
+    }
+    if broken {
+        return out
+    }
+    let finish = if cut { "length" } else { finish }
+    out.push(chunk(id, model, js.obj([]), .Some("$finish"), delta_on(face, 0, 0)))
+    if face == .OpenAi && on_openrouter(model) {
+        out.push(chunk(id, model, js.obj([("role", js.text("assistant")), ("content", js.text(""))]), .Some(finish), openai_usage(model, used)))
+        out.push("data: [DONE]\n\n")
+        return out
+    }
+    let last = js.obj([
+        ("id", js.text(id)),
+        ("object", js.text("chat.completion.chunk")),
+        ("created", js.of(0u64)),
+        ("model", js.text(model)),
+        ("choices", js.list([])),
+        ("usage", match face { .WorkersAi => delta_usage(0, 0), .OpenAi => openai_usage(model, used) }),
+    ])
+    out.push("data: ${last.encode()}\n\n")
+    if face == .WorkersAi {
+        out.push("data: ${js.obj([("response", js.text("")), ("usage", usage_json(used))]).encode()}\n\n")
+    }
+    out.push("data: [DONE]\n\n")
+    out
+}
+
+/// The bytes tool calls take: their names' and their arguments'.
+fn called(calls: [(str, std.json.Value)]) -> u64 {
+    let sum = 0u64
+    for (n, a) in calls {
+        sum += n.len() + a.encode().len()
+    }
+    sum
+}
+
+/// Tool calls as an answer's message carries them, the `answers`th.
+fn tool_calls(calls: [(str, std.json.Value)], answers: u64) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for (i, (name, args)) in seq.numbered(calls) {
+        out.push(js.obj([
+            ("id", js.text("call_${answers}_$i")),
+            ("type", js.text("function")),
+            ("function", js.obj([("name", js.text(name)), ("arguments", js.text(args.encode()))])),
+        ]))
+    }
+    js.list(out)
+}
+
+/// A chat call's answer on `face`, from the test's levers or as it would.
+fn chat_answer(mut s: State, face: Face, model: str, body: std.json.Value) -> fragment.fakes.http.Response {
+    let last = match seq.last(js.items(js.at(body, "messages"))) { .Some(m) => js.at(m, "content"), .None => std.json.Value.Null }
+    let said = next_of(mut s.said)
+    let used = next_of(mut s.usage)
+    s.sleep_ms = next_of(mut s.delays) ?? 0
+    if s.transcripts && said.is_none() && follows_a_tool(body) {
+        s.sleep_ms = std.num.max(s.sleep_ms, FOLLOW_UP_MS)
+    }
+    let broken = next_of(mut s.breaks) ?? false
+    let reply = match (said, icon_subject(body)) {
+        (.Some(reply), _) => reply,
+        (.None, .Some(subject)) => Reply.Text(subject),
+        (.None, .None) => if s.transcripts { transcript_reply(body) } else { Reply.Text("echo: ${last.as_str() ?? ""}") },
+    }
+    if js.is_true(body, "stream") {
+        let written = match reply {
+            .Text(t) => std.text.char_count(t),
+            .Tools(calls) => called(calls),
+            .Narrated(t, calls) => std.text.char_count(t) + called(calls),
+        }
+        let budget = match js.at(body, "max_tokens").as_u64() { .Some(t) => Option<u64>.Some(t * CHARS_PER_TOKEN), .None => Option<u64>.None }
+        let pace = next_of(mut s.paces)
+        let pieces = if pace.is_some() { TEXT_PIECES_PACED } else if s.transcripts { 3 } else { 1 }
+        let thinking = match pace { .Some(p) => p.thinking, .None => 0 }
+        let events = stream(face, model, reply, mut s.tool_calls, usage_of(used, body, written), budget, broken, pieces, thinking)
+        return match pace {
+            .Some(pace) => paced(mut s, events, pace),
+            .None => fragment.fakes.http.Response.bytes(200, "text/event-stream", std.bytes.of_str(events)),
+        }
+    }
+    let (message, finish, written) = match reply {
+        .Tools(calls) => (js.obj([("role", js.text("assistant")), ("content", std.json.Value.Null), ("tool_calls", tool_calls(calls, s.answers))]), "tool_calls", 16u64),
+        .Narrated(text, calls) => (js.obj([("role", js.text("assistant")), ("content", js.text(text)), ("tool_calls", tool_calls(calls, s.answers))]), "tool_calls", std.text.char_count(text) + 16),
+        .Text(text) => (js.obj([("role", js.text("assistant")), ("content", js.text(text))]), "stop", std.text.char_count(text)),
+    }
+    let used = usage_of(used, body, written)
+    let answer = js.obj([
+        ("id", js.text("fake${base.fmt(s.answers, "08x")}")),
+        ("object", js.text("chat.completion")),
+        ("created", js.of(0u64)),
+        ("model", js.text(model)),
+        ("choices", js.list([js.obj([("index", js.of(0u64)), ("finish_reason", js.text(finish)), ("logprobs", std.json.Value.Null), ("message", message)])])),
+        ("usage", match face { .WorkersAi => usage_json(used), .OpenAi => openai_usage(model, used) }),
+    ])
+    fragment.fakes.http.Response.json(200, answer)
+}
+
+/// A streamed answer written as `pace` says: chunked, an event at a time,
+/// `every_ms` apart, then its connection held `hold_ms` past its `[DONE]`
+/// with nothing more sent, as the gateway held one; a reader that drops it
+/// meanwhile is counted in `hung_up`. Held (`hold_streams`), it waits
+/// after its first event until released.
+fn paced(mut s: State, events: str, pace: Pace) -> fragment.fakes.http.Response {
+    let whole = seq.keep(seq.map(events.split("\n\n"), { e => "$e" }), { e => !e.is_empty() })
+    s.paced_ever += 1
+    s.paced.push((s.paced_ever, seq.map(whole, { e => "$e\n\n" }), pace))
+    let headers: Vec<(str, str)> = [("content-type", "text/event-stream"), ("transfer-encoding", "chunked")]
+    fragment.fakes.http.Response { status: 200, headers, body: [], unanswered: false, upgrade: .Some(.Handed { n: s.paced_ever }) }
+}
+
+/// Writes the paced answer `n` to its connection, its head sent.
+fn WorkersAi.writes_paced(me: WorkersAi, n: u64, stream: net.Stream) needs { task.All } {
+    let taken = me.state.with({ mut s =>
+        let mine = seq.find(s.paced, { held => held.0 == n })
+        s.paced = seq.keep(s.paced, { held => held.0 != n })
+        mine
+    })
+    let .Some((_, events, pace)) = taken else { return }
+    for (i, e) in seq.numbered(events) {
+        // bounded by `release_streams`, which a test always calls
+        if i == 1 && !me.streams_held.wait_for({ held => !held }) {
+            return
+        }
+        if i > 0 && !task.sleep(os.ms(pace.every_ms)) {
+            return
+        }
+        if (try stream.write_all(std.bytes.of_str("${base.fmt(e.len(), "x")}\r\n$e\r\n"))).is_err() {
+            return
+        }
+    }
+    // held open: a reader that hangs up reads as the socket's end here
+    let until = clock.after(os.ms(pace.hold_ms))
+    let buf: Vec<u8> = seq.repeat(0u8, 64)
+    loop {
+        let read = task.select<Option<Result<u64, os.Error>>>({ mut w => match stream.poll_read(mut w, mut buf) {
+            .Some(got) => .Some(.Some(got)),
+            .None => if w.at(until) { .Some(.None) } else { .None },
+        } })
+        match read {
+            // stopped
+            .None => return,
+            // the hold is over
+            .Some(.None) => break,
+            .Some(.Some(.Ok(0))) | .Some(.Some(.Err(_))) => {
+                me.state.with({ mut s => s.hung_up += 1 })
+                return
+            }
+            .Some(.Some(.Ok(_))) => {}
+        }
+    }
+    let _ = try stream.write_all(b"0\r\n\r\n")
+}

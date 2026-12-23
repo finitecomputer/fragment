@@ -1,0 +1,208 @@
+/// Packs, and what a cleaner may delete.
+namespace fpac_format
+
+/// A pack's header: its extents in the order they will be read, each with
+/// the sum64 its bytes had. An entry is used at a wake only where the map
+/// still names that sum; otherwise its extent changed since and is read
+/// as a miss.
+@derive(Eq)
+pub struct PackHeader {
+    /// Each extent and where the map placed it when the pack was made
+    /// (its sum is its bytes'), in the pack's order.
+    pub entries: Vec<(u64, Loc)>,
+}
+
+pub fn PackHeader.len(me: PackHeader) -> u64 {
+    pack_header_len(me.entries.len())
+}
+pub fn PackHeader.is_empty(me: PackHeader) -> bool {
+    me.entries.is_empty()
+}
+
+pub fn pack_header_len(count: u64) -> u64 {
+    fpac_format.limits.PACK_FIXED_BYTES + count * fpac_format.limits.PACK_ENTRY_BYTES + 32
+}
+
+/// A pack's object: its header (each extent and its place in the map),
+/// then each extent's bytes in order. Each place's sum is its bytes'.
+pub fn encode_pack(extents: [(u64, Loc, Vec<u8>)]) -> Vec<u8> {
+    assert extents.all({ x => x.1.sum == sum64(x.2) })
+    let entries: Vec<(u64, Loc)> = seq.map(extents, { x => (x.0, x.1) })
+    let w = fpac_format.wire.W { out: Vec.with_capacity(pack_header_len(extents.len()) + extents.len() * fpac_format.limits.EXTENT_BYTES.to_u64()) }
+    write_pack_header(mut w, entries)
+    for x in extents {
+        w.bytes(x.2)
+    }
+    w.out
+}
+
+/// A pack's header alone, sealed (the fuzz targets' round trip).
+pub fn encode_pack_header(h: PackHeader) -> Vec<u8> {
+    let w = fpac_format.wire.W { out: Vec.with_capacity(h.len()) }
+    write_pack_header(mut w, h.entries)
+    w.out
+}
+
+/// A sealed pack's header bytes: its clear prefix, its plain header, the
+/// header's tag. Its first extent follows.
+pub fn sealed_pack_header_len(count: u64) -> u64 {
+    fpac_format.seal.SEALED_PREFIX_BYTES.to_u64() + pack_header_len(count) + fpac_format.seal.TAG_BYTES.to_u64()
+}
+
+/// A pack's object, sealed (seal.rs), named `name`: the header sealed
+/// under the name, each extent at its place in the pack. Answers the
+/// object and its plain header's SHA-256 (what its PackRef names).
+pub fn encode_pack_sealed(s: fpac_format.seal.Sealer, name: str, extents: [(u64, Loc, Vec<u8>)]) -> (Vec<u8>, [u8; 32]) {
+    assert extents.len() <= fpac_format.seal.PACK_EXTENTS_SEALED_MAX.to_u64() // a sealed pack's extents within their limit
+    let entries: Vec<(u64, Loc)> = seq.map(extents, { x => (x.0, x.1) })
+    let w = fpac_format.wire.W { out: Vec.with_capacity(sealed_pack_header_len(extents.len()) + extents.len() * fpac_format.seal.SEALED_EXTENT_BYTES.to_u64()) }
+    w.bytes(fpac_format.seal.PACK_SEALED_MAGIC)
+    w.u32(extents.len().to_u32())
+    w.u32(0)
+    let plain = fpac_format.wire.W { out: Vec.with_capacity(pack_header_len(entries.len())) }
+    write_pack_header(mut plain, entries)
+    let header_sum = sha256(plain.out)
+    let tag = s.seal_detached(fpac_format.seal.Place.Object(name.clone()), mut plain.out)
+    w.bytes(plain.out)
+    w.bytes(tag)
+    for i in 0..extents.len() {
+        let e = extents[i].0
+        assert extents[i].2.len() == fpac_format.limits.EXTENT_BYTES.to_u64()
+        let c = std.slice.to_vec(extents[i].2)
+        let tag = s.seal_detached(fpac_format.seal.Place.Packed { pack: name.clone(), index: i.to_u32(), extent: e }, mut c)
+        w.bytes(c)
+        w.bytes(tag)
+    }
+    (w.out, header_sum)
+}
+
+/// A sealed pack's header from a prefix of its object, with its plain
+/// header's SHA-256; its extents start at `sealed_pack_header_len`.
+pub fn decode_pack_header_sealed(s: fpac_format.seal.Sealer, name: str, b: [u8]) -> (PackHeader, [u8; 32]) fails { FormatError } {
+    let r = fpac_format.wire.R { b, at: 0, what: "a sealed pack" }
+    if r.take(8)? != fpac_format.seal.PACK_SEALED_MAGIC {
+        fail FormatError.Magic("a sealed pack")
+    }
+    let count = r.u32()?
+    if r.u32()? != 0 {
+        fail FormatError.Layout("a sealed pack's reserved field")
+    }
+    if count == 0 || count > fpac_format.seal.PACK_EXTENTS_SEALED_MAX {
+        fail FormatError.Limit("a pack's extents")
+    }
+    let plain = std.slice.to_vec(r.take(pack_header_len(count.to_u64()))?)
+    let tag: [u8; 16] = tag_of(r.take(fpac_format.seal.TAG_BYTES.to_u64())?)
+    s.open_detached(fpac_format.seal.Place.Object(name.clone()), mut plain, tag)?
+    let h = decode_pack_header(plain)?
+    if h.entries.len() != count.to_u64() || h.len() != plain.len() {
+        fail FormatError.Layout("a sealed pack's count")
+    }
+    (h, sha256(plain))
+}
+
+pub fn write_pack_header(mut w: fpac_format.wire.W, entries: [(u64, Loc)]) {
+    assert w.out.is_empty() // a header's SHA-256 covers it alone
+    assert !entries.is_empty() && entries.len() <= fpac_format.limits.PACK_EXTENTS_MAX.to_u64()
+    w.bytes(PACK_MAGIC)
+    w.u32(VERSION)
+    w.u32(0)
+    w.u32(entries.len().to_u32())
+    w.u32(0)
+    for (e, l) in entries {
+        assert e < fpac_format.limits.EXTENTS_MAX && l.len == fpac_format.limits.EXTENT_BYTES && l.seg.epoch > 0 && l.seg.seq > 0 && l.offset >= fpac_format.limits.SEGMENT_FIXED_BYTES // a packed extent has a segment's place
+        w.u64(e)
+        w.u32(l.len)
+        w.u64(l.seg.epoch)
+        w.u64(l.seg.seq)
+        w.u32(l.offset)
+        w.u64(l.sum)
+    }
+    w.seal()
+}
+
+/// A pack's header from a prefix of its object.
+pub fn decode_pack_header(b: [u8]) -> PackHeader fails { FormatError } {
+    let r = fpac_format.wire.R { b, at: 0, what: "a pack" }
+    r.magic(PACK_MAGIC, VERSION)?
+    let flags = r.u32()?
+    let count = r.u32()?
+    if flags != 0 || r.u32()? != 0 {
+        fail FormatError.Layout("a pack's reserved fields")
+    }
+    if count == 0 || count > fpac_format.limits.PACK_EXTENTS_MAX {
+        fail FormatError.Limit("a pack's extents")
+    }
+    let entries: Vec<(u64, Loc)> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count {
+        let e = r.u64()?
+        let len = r.u32()?
+        let seg = SegId { epoch: r.u64()?, seq: r.u64()? }
+        let offset = r.u32()?
+        let sum = r.u64()?
+        if e >= fpac_format.limits.EXTENTS_MAX {
+            fail FormatError.Limit("an extent's number")
+        }
+        // a packed extent is one the map placed in a segment, as a page's
+        if len != fpac_format.limits.EXTENT_BYTES || seg.epoch == 0 || seg.seq == 0 || offset < fpac_format.limits.SEGMENT_FIXED_BYTES {
+            fail FormatError.Layout("a packed extent's place")
+        }
+        entries.push((e, Loc { seg, offset, len, sum }))
+    }
+    r.sealed()?
+    PackHeader { entries }
+}
+
+/// What a cleaner may delete (docs/design.md: the platform deletes at its
+/// own pace, from its own state, never on a guest's call). An object is
+/// kept if a kept checkpoint names it (itself, its pages, its live
+/// segments, its pack and crash pack), if it is a segment a replay from a
+/// kept checkpoint may read (its chain's life, after its end), if it
+/// belongs to the head's life or a later one (a life still writing, or
+/// one a replay reads), or if it is younger than `age_ms_min`. Everything
+/// else of ours is deleted. `objects` is (name, age in ms); names that are
+/// not FPAC's are kept.
+pub fn plan_deletes(kept: [Checkpoint], head_epoch: u64, objects: [(str, u64)], age_ms_min: u64) -> Vec<str> {
+    assert !kept.is_empty() // a cleaner keeps at least the head's checkpoint
+    let keep: Set<str> = Set.new()
+    // a replay from a kept checkpoint reads its chain's life after its end
+    let replay_after: sorted.Map<u64, u64> = sorted.Map.new()
+    for c in kept {
+        keep.insert(checkpoint_name(c.epoch, c.seq))
+        for p in c.pages {
+            keep.insert(page_name(p.epoch, p.seq, p.page))
+        }
+        for s in c.segments {
+            keep.insert(segment_name(s.0))
+        }
+        // its pack and its crash pack (a wake after a crash reads it)
+        if c.pack is .Some(p) {
+            keep.insert(pack_name(p.epoch, p.seq))
+        }
+        if c.crash_pack is .Some(p) {
+            keep.insert(pack_name(p.epoch, p.seq))
+        }
+        let after = replay_after.get(c.end.epoch) ?? u64.MAX
+        replay_after.insert(c.end.epoch, std.num.min(after, c.end.seq))
+    }
+    let out: Vec<str> = []
+    for o in objects {
+        let e = epoch_of(o.0) ?? continue
+        let recent = o.1 < age_ms_min
+        let live_life = e >= head_epoch
+        let replayed = segment_seq(o.0) is .Some(q) && replay_after.get(e) is .Some(end) && q > end
+        if !recent && !live_life && !replayed && !keep.contains(o.0) {
+            out.push(o.0.clone())
+        }
+    }
+    out
+}
+
+priv fn epoch_of(n: str) -> Option<u64> {
+    let (e, _) = base.split_once((try std.text.strip_prefix(n, "e")).ok()?, "/")?
+    nums.read_u64(e)
+}
+
+priv fn segment_seq(n: str) -> Option<u64> {
+    let (_, r) = base.split_once(n, "/")?
+    nums.read_u64((try std.text.strip_prefix(r, "s")).ok()?)
+}

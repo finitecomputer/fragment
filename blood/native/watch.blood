@@ -1,0 +1,186 @@
+/// The changes in a folder: notify's watcher under its debouncer
+/// (`notify_debouncer_full::new_debouncer(quiet, …)`, `watch(dir,
+/// Recursive)`), asked in a `select` rather than calling back.
+namespace watch
+
+/// c/watch.c.
+pub shareable extern service Raw {
+    fn open(root: std.ffi.CStr, mut fd: std.sys.SpawnStatus) -> u64 = "native_watch_open";
+    fn take(at: u64, mut out: [u8]) -> i64 = "native_watch_take";
+    fn close(at: u64) = "native_watch_close";
+}
+
+/// `provide { task.Host, watch.Raw }` in the root of a program that watches.
+pub bundle All = { task.All, Raw }
+
+/// The changes in one folder and all below it.
+pub struct Watch {
+    at: u64,
+    /// C's own: read while records wait.
+    fd: std.os.Fd,
+    root: str,
+    /// The folder as the system names it (/private/var for a Mac's /var).
+    real: str,
+    quiet: u64,
+    waiting: sorted.Map<str, Seen>,
+    /// On a Mac, what is there: its records say "made" of what is long there
+    /// and changes or goes.
+    known: sorted.Set<str>,
+    lost: bool,
+}
+
+@derive(Copy)
+struct Seen {
+    /// Its first event, since it was last told of.
+    since: u64,
+    /// That event was its making.
+    made: bool,
+}
+
+const MADE: u8 = 1
+const GONE: u8 = 2
+const RENAMED: u8 = 8
+const RESCAN: u8 = 16
+
+/// Watches `root` from here on; each change is told of `quiet` nanoseconds
+/// after it, with all that came to the same path meanwhile.
+pub fn open(root: str, quiet: u64) -> Watch needs { All } fails { os.Error } {
+    let real = files.canonicalize(root)?
+    let fd = std.sys.SpawnStatus { value: 0 }
+    let at = provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(root) catch { std.Malformed { .. } => fail os.error(.InvalidInput, "nul byte found in provided data") }
+        Raw.open(path, mut fd)
+    }
+    if at == 0 {
+        fail os.of(-fd.value)
+    }
+    let known = sorted.Set.new<str>()
+    if std.os.target() is .MacOs {
+        let all: Vec<str> = []
+        below(root, mut all)
+        known = sorted.Set.of(all)
+    }
+    Watch { at, fd: std.os.from_raw(fd.value), root: root.clone(), real, quiet, waiting: sorted.Map.new<str, Seen>(), known, lost: false }
+}
+
+/// Everything below `dir` that can be listed.
+priv fn below(dir: str, mut all: Vec<str>) needs { All } {
+    for e in files.read_dir(dir) ?? [] {
+        all.push(e.path.clone())
+        if e.kind is .Dir {
+            below(e.path, mut all)
+        }
+    }
+}
+
+/// The paths that changed (made, written, renamed, gone), under `root` as it
+/// was given; none yet, or no path at all when more changed than could be
+/// told: then look at everything. What was made and is gone again within
+/// `quiet` is not told of, nor is a file that is only read.
+pub fn Watch.poll(mut me: Watch, mut w: task.Wait) -> Option<Vec<str>> needs { All } {
+    me.takes()
+    if me.lost {
+        me.lost = false
+        me.waiting.clear()
+        return .Some([])
+    }
+    let now = clock.now()
+    let due: Vec<str> = []
+    let next = clock.NEVER
+    for (path, seen) in me.waiting.entries_view() {
+        let ends = seen.since.saturating_add(me.quiet)
+        if ends <= now {
+            due.push(path.clone())
+        } else {
+            next = std.num.min(next, ends)
+        }
+    }
+    if !due.is_empty() {
+        for path in due {
+            let _ = me.waiting.remove(path)
+            me.knows(path)
+        }
+        return .Some(due)
+    }
+    if next != clock.NEVER {
+        let _ = w.at(next)
+    }
+    w.readable(me.fd.borrow().raw_fd())
+    .None
+}
+
+/// The next of them; none when this task is cancelled.
+pub fn Watch.next(mut me: Watch) -> Option<Vec<str>> needs { All } {
+    task.select({ mut w => me.poll(mut w) })
+}
+
+pub fn Watch.free(move me: Watch) needs { All } {
+    let Watch { at, fd, .. } = move me
+    let _ = std.os.into_raw(move fd)
+    Raw.close(at)
+}
+
+/// A Mac tells of what it knows by looking.
+priv fn Watch.knows(mut me: Watch, path: str) needs { All } {
+    if std.os.target() is .MacOs {
+        if there(path) {
+            let _ = me.known.insert(path.clone())
+        } else {
+            let _ = me.known.remove(path)
+        }
+    }
+}
+
+priv fn there(path: str) -> bool needs { All } {
+    (try files.symlink_metadata(path)).is_ok()
+}
+
+/// What has come by now.
+priv fn Watch.takes(mut me: Watch) needs { All } {
+    let buf = Vec.filled<u8>(65_536, 0)
+    // bounded, for a folder that never rests
+    for _ in 0..64 {
+        let n = Raw.take(me.at, mut buf).to_u64()
+        if n == 0 {
+            return
+        }
+        let now = clock.now()
+        let from = 0u64
+        while from < n {
+            let end = std.bytes.find_byte(buf, from + 1, n, 0)
+            me.hears(buf[from], std.text.from_utf8_lossy(buf[from + 1..end]), now)
+            from = end + 1
+        }
+    }
+}
+
+priv fn Watch.hears(mut me: Watch, what: u8, path: str, now: u64) needs { All } {
+    if what & RESCAN != 0 {
+        me.lost = true
+        return
+    }
+    let path = if me.real != me.root && paths.starts_with(path, me.real) {
+        "${me.root}${path[me.real.len()..path.len()]}"
+    } else {
+        path.clone()
+    }
+    let (made, gone) = (what & MADE != 0, what & GONE != 0)
+    if what & RENAMED != 0 || (made && gone) {
+        // a Mac says this of the old name and of the new, and says all that
+        // happened to a path in one record: how it is now tells
+        made = there(path)
+        gone = !made
+    }
+    if gone {
+        me.waiting.retain({ p, _ => p == path || !paths.starts_with(p, path) })
+        let new = if me.waiting.get(path) is .Some(seen) { seen.made } else { what & MADE != 0 }
+        if new && !me.known.contains(path) {
+            let _ = me.waiting.remove(path)
+            return
+        }
+    }
+    if !me.waiting.contains(path) {
+        let new = made && !me.known.contains(path)
+        let _ = me.waiting.insert(path, Seen { since: now, made: new })
+    }
+}

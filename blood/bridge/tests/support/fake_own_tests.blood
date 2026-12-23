@@ -1,0 +1,55 @@
+//! The fake platform and the stage by themselves, before any bridge stands
+//! on them: the bridge's own client (api.blood) against `Fake`. The Rust has
+//! none of this: there, tokio and axum are what hold the fake up.
+
+namespace fragment.bridge.tests.support.fake
+
+/// Goal: what the bridge asks of the platform is answered, and what the
+/// platform pushes comes. Valid: the view, a chat's records either way, a
+/// blob whole and from where it stopped, a notice on its socket, the
+/// keepalive counted while it is open. Invalid: an agent the computer does
+/// not run.
+test "the fake answers the bridge's own client" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let api = base.sure((try fragment.bridge.api.Api.new(fake.url())), "a client")
+            let chat = fake.chat("lunch", ["juniper"])
+            assert chat == "lunch--k3x9"
+            let view = base.sure((try api.computer(false)), "the view")
+            assert seq.map(view.agents, { a => a.fragment.clone() }) == ["juniper--k3x9"]
+            let mine = base.sure((try api.fragments("juniper--k3x9")), "its fragments")
+            assert mine.any({ f => f.name == chat }) // it is in the chat
+            assert (try api.fragments("maple--k3x9")).is_err() // not an agent of this computer
+            // its records, a person's and its own
+            let said = fake.say(chat, "npub1paul", js.obj([("kind", js.text("text")), ("text", js.text("hello"))]))
+            assert js.at(said, "seq").as_u64() == .Some(1)
+            let page = base.sure((try api.records("juniper--k3x9", chat, "chat", 0, 50)), "a page")
+            assert page.records.len() == 1
+            let _ = base.sure((try api.post("juniper--k3x9", chat, "chat", "an-id", js.obj([("kind", js.text("text")), ("text", js.text("hi"))]))), "posted")
+            let again = base.sure((try api.post("juniper--k3x9", chat, "chat", "an-id", js.obj([("kind", js.text("text")), ("text", js.text("hi"))]))), "posted once")
+            let _ = again
+            assert fake.with({ mut w => w.records(chat, "chat").len() }) == 2
+            // its sockets
+            let alive = base.sure((try api.keepalive()), "a keepalive")
+            fake.until(2_000, "the keepalive is counted", { w => w.keepalive_open == 1 })
+            let told = base.sure((try api.notices()), "the notices")
+            told.deadline(clock.after(os.secs(5)))
+            let first: Option<str> = if told.recv() is .Some(.Ok(.Text { text })) { .Some(text) } else { .None }
+            assert (first ?? "").contains("computer") // it opens saying the view changed
+            fake.add_agent("maple")
+            let next: Option<str> = if told.recv() is .Some(.Ok(.Text { text })) { .Some(text) } else { .None }
+            assert (next ?? "").contains("computer") // and says so when it does
+            alive.free()
+            fake.until(2_000, "it is counted closed", { w => w.keepalive_open == 0 })
+            told.free()
+            api.free()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}

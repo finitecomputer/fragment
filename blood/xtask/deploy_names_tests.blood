@@ -1,0 +1,318 @@
+namespace fragment.xtask.deploy
+
+/// The hosted e2e reads its preview from the deployment's config: its
+/// zone, the secret's file (named, not read), and what it offers. A
+/// deployment of its own is refused.
+/// The arguments of a hosted run of p5, a preview that offers nothing,
+/// and these after them.
+priv fn p5_with(more: [str]) -> Vec<str> {
+    seq.joined(["--hosted", "--zone", "finite.place", "--branch", "p5", "--secret-file", "/run/secrets/p5-test"], more)
+}
+
+/// The arguments of p5's upgrade from `image`, on the config `v`.
+priv fn upgrade_from(v: std.json.Value, name: str, image: str) -> Vec<str> needs { task.All } fails { base.Oops } {
+    let path = config_file(name, v)?
+    hosted_e2e_args(["--hosted", "--config", path, "--branch", "p5", "--upgrade-from", image.clone(), "--only", "agent-restart"])?
+}
+
+test "the hosted e2e reads its preview from the config" {
+    provide { task.Host } {
+        let v = example("deploy/example.jsonc")?
+        js.set(mut v, ["zone"], js.text("finite.place"))
+        js.set(mut v, ["ai_gateway"], js.text("fragment-dev"))
+        js.set(mut v, ["test_secret_file"], js.text("/run/secrets/p5-test"))
+        let path = config_file("hosted-args", v)?
+        let got = hosted_e2e_args(["--hosted", "--config", path.clone(), "--branch", "p5", "--dry-run", "--only", "computers,templates"])?
+        assert got == ["--hosted", "--zone", "finite.place", "--branch", "p5", "--secret-file", "/run/secrets/p5-test", "--offers", "computers,models", "--dry-run", "--only", "computers,templates"]
+        // doors too, where it names them
+        let doors = v.clone()
+        js.set(mut doors, ["doors"], js.obj([
+            ("image", js.obj([("dockerfile", js.text("images/simplex-door/Dockerfile")), ("build_context", js.text("."))])),
+        ]))
+        let path = config_file("hosted-args-doors", doors)?
+        let got = hosted_e2e_args(["--hosted", "--config", path.clone(), "--branch", "p5", "--only", "simplex-door"])?
+        assert got == ["--hosted", "--zone", "finite.place", "--branch", "p5", "--secret-file", "/run/secrets/p5-test", "--offers", "computers,doors,models", "--only", "simplex-door"]
+        // no gateway, no computers: it offers neither
+        js.drop(mut v, "ai_gateway")
+        js.drop(mut v, "computers")
+        let path = config_file("hosted-args-bare", v)?
+        let got = hosted_e2e_args(["--hosted", "--config", path.clone(), "--branch", "p5"])?
+        assert got == ["--hosted", "--zone", "finite.place", "--branch", "p5", "--secret-file", "/run/secrets/p5-test"]
+        // a sweep: one run's (named, or the last that finished here), or all
+        let bare = ["--hosted", "--config", path.clone(), "--branch", "p5"]
+        for more in [
+            ["--sweep", "c58b2a"][..],
+            ["--sweep"],
+            ["--sweep", "--max-paid-calls", "0"], // a flag after it is not its run
+            ["--sweep-all"],
+        ] {
+            assert hosted_e2e_args(seq.joined(bare, more))? == p5_with(more)
+        }
+        // an operator key's file (named, not read) and the operators it is among
+        let npub = fragment.core.npub.encode(std.text.repeat("ab", 32))
+        js.set(mut v, ["operators"], js.list([js.of(npub)]))
+        let path = config_file("hosted-args-operator", v)?
+        let got = hosted_e2e_args(["--hosted", "--config", path.clone(), "--branch", "p5", "--operator-key-file", "/run/secrets/p5-operator"])?
+        assert got == p5_with(["--operator-key-file", "/run/secrets/p5-operator", "--operators", npub])
+        js.set(mut v, ["operators"], js.list([]))
+        let path = config_file("hosted-args-operator-unlisted", v)?
+        assert (try hosted_e2e_args(["--hosted", "--config", path.clone(), "--branch", "p5", "--operator-key-file", "/k"])).is_err() // a key among no operators
+        // an upgrade's starting image: one of the config's images, not its default
+        assert (try upgrade_from(v, "hosted-args-upgrade-no-computers", "production")).is_err() // a deployment that makes no computers
+        let build = js.obj([("dockerfile", js.text("images/hermes/Dockerfile")), ("build_context", js.text("."))])
+        js.set(mut v, ["computers"], js.obj([
+            ("default_image", js.text("hermes")),
+            ("images", js.obj([("hermes", build.clone()), ("production", build.clone())])),
+        ]))
+        assert upgrade_from(v, "hosted-args-upgrade", "production")? == p5_with(["--offers", "computers", "--upgrade-from", "production", "--only", "agent-restart"])
+        assert (try upgrade_from(v, "hosted-args-upgrade-default", "hermes")).is_err() // the default is what an upgrade goes to
+        assert (try upgrade_from(v, "hosted-args-upgrade-unknown", "stub-next")).is_err() // an image the config does not name
+        // production: a deployment of its own runs no hosted lane
+        js.set(mut v, ["platform_host"], js.text("fragment.club"))
+        js.set(mut v, ["fragment_suffix"], js.text("fragment.boats"))
+        let path = config_file("hosted-args-production", v)?
+        assert (try hosted_e2e_args(["--hosted", "--config", path.clone(), "--branch", "p5"])).is_err()
+        assert (try hosted_e2e_args(["--hosted", "--config", path.clone()])).is_err() // a branch is named
+        assert (try hosted_e2e_args(["--hosted", "--branch", "p5"])).is_err() // a config is named
+    }
+}
+
+/// The move's stage bucket is private only with its r2.dev URL off and
+/// no custom domain, as Cloudflare says them; anything else, or an
+/// answer that says neither, is not.
+test "the stage bucket is private only when cloudflare says so" {
+    let off = js.obj([("bucketId", js.text("b")), ("domain", js.text("pub-x.r2.dev")), ("enabled", js.yes(false))])
+    let none = js.obj([("domains", js.list([]))])
+    assert private(off, none).is_ok()
+    assert private(js.obj([("enabled", js.yes(true))]), none).is_err() // r2.dev on
+    assert private(js.obj([]), none).is_err() // r2.dev unsaid
+    assert base.refusal(private(off, js.obj([("domains", js.list([js.obj([("domain", js.text("stage.example.com")), ("enabled", js.yes(true))])]))]))).contains("stage.example.com")
+    assert private(off, js.obj([])).is_err() // no list
+}
+
+/// The move's stage bucket is bound, and its settings written, only on a
+/// deployment whose config names `migrations`; a mover that is no npub
+/// is refused before anything is made; and the bucket's rules expire
+/// what the move's own deletion misses (docs/migrations.md, "Deletion").
+test "the move is bound only where configured" {
+    provide { task.Host, rusqlite.Raw } {
+        let n = names(deployment(.None, .None), .Some("dev"))?
+        let plain = cell_of(deployment(.None, .None), n)?
+        assert js.at(plain, "r2_buckets") == js.list([js.obj([("binding", js.text("BLOBS")), ("bucket_name", js.text("fragment-blobs-dev"))])])
+        assert js.at(js.at(plain, "vars"), "FRAGMENT_MIGRATIONS_MOVER").is_null()
+        let npub = fragment.core.npub.encode(std.text.repeat("ab", 32))
+        let d = deployment(.None, .None)
+        d.migrations = .Some(Migrations { mover: npub.clone(), cutoff_ms: .Some(4_102_444_800_000) })
+        let cell = cell_of(d, n)?
+        assert js.at(cell, "r2_buckets") == js.list([js.obj([("binding", js.text("BLOBS")), ("bucket_name", js.text("fragment-blobs-dev"))]), js.obj([("binding", js.text("STAGE")), ("bucket_name", js.text("fragment-migrations-stage-dev"))])])
+        assert js.at(js.at(cell, "vars"), "FRAGMENT_MIGRATIONS_MOVER") == js.of(npub)
+        assert js.at(js.at(cell, "vars"), "FRAGMENT_MIGRATIONS_CUTOFF_MS") == js.text("4102444800000")
+        d.migrations = .Some(Migrations { mover: "npub1nope", cutoff_ms: .None })
+        assert (try cell_of(d, n)).is_err() // a mover that is no npub
+        let rules = stage_lifecycle()
+        let ages: Vec<(str, u64)> = []
+        for r in js.items(js.at(rules, "rules")) {
+let kept = js.pointer(r, "/deleteObjectsTransition/condition/maxAge")
+            let seconds = if kept.is_some() { kept } else { js.pointer(r, "/abortMultipartUploadsTransition/condition/maxAge") }
+            ages.push((js.word(js.at(r, "conditions"), "prefix"), js.read<u64>(base.must(seconds, "a rule has its age"))? / 86_400))
+        }
+        assert ages == [("p1/", 16), ("p2/", 100), ("", 1)]
+    }
+}
+
+/// Goal: a deployment's admin Worker is its own, never another's: the
+/// cell's binding names it, it binds the cell's own classes in the
+/// cell's script (a branch's in the branch's, never the main one's),
+/// with the cell's variables and so its release, and it has no route
+/// or public URL. Its first upload binds no object (`admin_bare`).
+/// Method: a branch's and a deployment of its own's, rendered.
+test "a deployments admin worker is its own" {
+    provide { task.Host, rusqlite.Raw } {
+        for (d, branch, cell_name, admin_name) in [(deployment(.None, .None), Option<str>.Some("p5"), "fragment-p5", "fragment-p5--admin"), (deployment(.Some("finite.chat"), .Some("finite.place")), .None, "fragment", "fragment--admin")] {
+            let n = names(d, branch)?
+            assert n.cell == cell_name
+            assert n.admin == admin_name
+            let root = fragment.devstack.repo_root()
+            let cell = cell_of(d, n)?
+            let cleaner_name = "$cell_name--cleaner"
+            assert js.at(cell, "services") == js.list([js.obj([("binding", js.text("ADMIN")), ("service", js.of(admin_name))]), js.obj([("binding", js.text("CLEANER")), ("service", js.of(cleaner_name))])]) // the cell hands its admin's routes, and its disks' passes, to this deployment's
+            let cleaner = cleaner_config(cell, n, root)?
+            assert js.at(cleaner, "name") == js.of(cleaner_name)
+            assert js.at(cleaner, "main") == js.of(paths.join(root, "cell/build/cleaner/index.js"))
+            let bucket = if branch.is_some() { "fragment-blobs-p5" } else { "fragment-blobs" }
+            assert js.at(cleaner, "r2_buckets") == js.list([js.obj([("binding", js.text("BLOBS")), ("bucket_name", js.of(bucket))])]) // this deployment's blobs, alone
+            assert js.at(cleaner, "workers_dev") == js.yes(false)
+            assert js.at(cleaner, "preview_urls") == js.yes(false)
+            assert js.at(cleaner, "compatibility_date") == js.at(cell, "compatibility_date")
+            for absent in ["routes", "vars", "durable_objects", "secrets_store_secrets", "services", "containers", "queues", "assets"] {
+                assert js.at(cleaner, absent).is_null() // the cleaner has no {absent}
+            }
+            let admin = admin_config(d, cell, n, "0f0e0d0c", root)?
+            assert js.word(admin, "name") == admin_name
+            assert js.at(admin, "main") == js.of(paths.join(root, "cell/build/admin/index.js"))
+            assert js.at(admin, "vars") == js.at(cell, "vars") // the cell's variables whole: its release, its settings
+            assert js.at(js.at(admin, "vars"), "FRAGMENT_DEPLOY_ID") == js.of("abc123")
+            assert js.at(admin, "compatibility_date") == js.at(cell, "compatibility_date")
+            assert js.at(admin, "workers_dev") == js.yes(false)
+            assert js.at(admin, "preview_urls") == js.yes(false)
+            assert js.at(admin, "observability") == js.at(cell, "observability") // our logs, no request's record, never traces, as the cell's
+            for absent in ["routes", "migrations", "secrets_store_secrets", "services", "containers", "queues", "workflows", "ai", "images", "browser"] {
+                assert js.at(admin, absent).is_null() // the admin has no {absent}
+            }
+            let bindings = js.items(js.at(js.at(admin, "durable_objects"), "bindings"))
+            assert bindings.len() == js.items(js.at(js.at(cell, "durable_objects"), "bindings")).len()
+            assert bindings.all({ b => js.word(b, "script_name") == cell_name }) // the cell's classes, in this deployment's cell: {bindings:?}
+            assert js.at(js.at(admin, "assets"), "directory") == js.of(paths.join(root, "cell/build/assets")) // the release's files, as the cell's
+            assert js.at(admin, "r2_buckets").is_null() // no bucket: this deployment makes no move's stages
+            let bare = admin_bare(admin)
+            assert js.at(bare, "durable_objects").is_null() && js.word(bare, "name") == admin_name && js.at(bare, "vars") == js.at(admin, "vars") // a first upload binds no object, and is otherwise the same
+        }
+        // the logs' read key: bound to the admin Worker, and the cell's no more
+        let d = deployment(.None, .None)
+        d.observability_read = .Some("fragment-observability-read")
+        let n = names(d, .Some("p5"))?
+        let cell = cell_of(d, n)?
+        let admin = admin_config(d, cell, n, "0f0e0d0c", fragment.devstack.repo_root())?
+        assert js.at(admin, "secrets_store_secrets") == js.list([js.obj([
+            ("binding", js.text("OBSERVABILITY_READ")),
+            ("store_id", js.text("0f0e0d0c")),
+            ("secret_name", js.text("fragment-observability-read")),
+        ])])
+        assert !js.items(js.at(cell, "secrets_store_secrets")).any({ b => js.word(b, "binding") == "OBSERVABILITY_READ" }) // no fragment's isolate holds it
+        assert js.at(js.at(admin, "vars"), "FRAGMENT_ACCOUNT_ID") == js.text("acct") // the account it reads, and the cell's lines alone
+        assert js.at(js.at(admin, "vars"), "FRAGMENT_WORKER_NAME") == js.text("fragment-p5") // the account it reads, and the cell's lines alone
+        // the private homes' key: the admin Worker's alone; whose home is where, a var of both
+        let h = deployment(.None, .None)
+        let ada = fragment.core.npub.encode(std.text.repeat("a", 64))
+        h.private_homes = .Some(PrivateHomes { key: "fragment-private-home-key", homes: [js.obj([("npub", js.of(ada)), ("door", js.text("https://h1.example.com/__door"))])] })
+        let cell = cell_of(h, n)?
+        let admin = admin_config(h, cell, n, "0f0e0d0c", fragment.devstack.repo_root())?
+        assert js.at(admin, "secrets_store_secrets") == js.list([js.obj([
+            ("binding", js.text("PRIVATE_HOME_KEY")),
+            ("store_id", js.text("0f0e0d0c")),
+            ("secret_name", js.text("fragment-private-home-key")),
+        ])])
+        assert !js.items(js.at(cell, "secrets_store_secrets")).any({ b => js.word(b, "binding") == "PRIVATE_HOME_KEY" }) // no fragment's isolate holds it
+        let listed = js.text(std.json.encode(js.list([js.obj([("npub", js.of(ada)), ("door", js.text("https://h1.example.com/__door"))])])))
+        assert js.at(js.at(cell, "vars"), "FRAGMENT_PRIVATE_HOMES") == listed
+        assert js.at(js.at(admin, "vars"), "FRAGMENT_PRIVATE_HOMES") == listed
+        h.private_homes = .Some(PrivateHomes { key: "k", homes: [js.obj([("npub", js.of(ada)), ("door", js.text("http://h1.example.com/__door/"))])] })
+        assert (try cell_of(h, n)).is_err() // a door on https, no trailing slash
+        // the move's stages, when the deployment makes them: staff read a move there
+        d.migrations = .Some(Migrations { mover: fragment.core.npub.encode(std.text.repeat("a", 64)), cutoff_ms: .None })
+        let cell = cell_of(d, n)?
+        let admin = admin_config(d, cell, n, "0f0e0d0c", fragment.devstack.repo_root())?
+        assert js.at(admin, "r2_buckets") == js.list([js.obj([("binding", js.text("STAGE")), ("bucket_name", js.text("fragment-migrations-stage-p5"))])])
+    }
+}
+
+/// Goal: a preview's admin Worker knows it is a test fleet, as its cell
+/// does, so its trial and comp mail to an e2e person's address never
+/// reaches the real provider (review of #1436), and holds no secret its
+/// routes don't read. Method: the cell's Worker secrets, each kind.
+test "the admin gets the test secret and no other" {
+    let cell = js.obj([])
+    assert js.members(admin_worker_secrets(cell)).is_empty() // none: none
+    js.put(mut cell, "FRAGMENT_STRIPE_WEBHOOK", js.text("whsec_x"))
+    assert js.members(admin_worker_secrets(cell)).is_empty() // the webhook's is the cell's alone
+    js.put(mut cell, "FRAGMENT_TEST_SECRET", js.text("t"))
+    let admin = admin_worker_secrets(cell)
+    assert admin == js.obj([("FRAGMENT_TEST_SECRET", js.text("t"))])
+}
+
+/// Goal: no deployment's admin Worker is ever another deployment's cell
+/// in the same account, which a deploy would upload over and a
+/// teardown delete (review of #1433: branch `preview`'s admin was
+/// branch `admin-preview`'s cell, and the unbranched admin branch
+/// `admin`'s). Method: the names of branches made to collide, and of a
+/// deployment of its own, each admin against every cell.
+test "no admin worker is another deployments cell" {
+    let branches = ["preview", "admin-preview", "admin", "p5", "admin-p5", "a", "admin-a", "a-admin"]
+    let all: Vec<Names> = []
+    for b in branches { all.push(names(deployment(.None, .None), .Some(b.clone()))?) }
+    all.push(names(deployment(.Some("finite.chat"), .Some("finite.place")), .None)?)
+    for n in all {
+        assert n.admin.ends_with("--admin") && n.admin.contains("--") // {}
+        for other in all {
+            assert n.admin != other.cell // {}'s admin is {}'s cell
+        }
+    }
+    let admins = sorted.Set.of(all.map({ n => n.admin.clone() }))
+    assert admins.len() == all.len() // each deployment's admin is its own
+    provide { std.test.TrapChild } { std.test.expect_trap_kind(.AssertionFailed, { => let _ = admin_of("fragment-a--b") }) } // a cell's name never holds `--`
+}
+
+/// A branch is a copy of its own beside the others: every name is
+/// marked, and its hosts are single labels under the zone.
+test "a branch names everything for itself" {
+    provide { task.Host, rusqlite.Raw } {
+        let n = names(deployment(.None, .None), .Some("dev"))?
+        assert n.cell == "fragment-dev"
+        assert n.admin == "fragment-dev--admin"
+        assert n.bucket == "fragment-blobs-dev"
+        assert n.stage == "fragment-migrations-stage-dev"
+        assert n.deliveries == "fragment-deliveries-dev"
+        assert n.dead == "fragment-deliveries-dead-dev"
+        assert n.ledger == "fragment-ledger-dev"
+
+        assert n.platform_host == "dev.finite.place"
+        // both routes in the one zone, as the Worker's config renders them
+        let cell = cell_of(deployment(.None, .None), n)?
+        assert js.at(cell, "routes") == js.list([js.obj([("pattern", js.text("dev.finite.place/*")), ("zone_name", js.text("finite.place"))]), js.obj([("pattern", js.text("*--dev.finite.place/*")), ("zone_name", js.text("finite.place"))])])
+        // one wildcard in the zone covers the platform and every fragment
+        assert n.dns == [fragment.xtask.dns.Wanted { zone: "finite.place", name: "*.finite.place" }]
+        assert n.label_suffix == .Some("--dev")
+        assert n.repo_prefix == .Some("dev--")
+        for bad in ["", "Dev", "a--b", "-a", "a-", "a.b", "seventeen-letters"] {
+            assert (try names(deployment(.None, .None), .Some(bad.clone()))).is_err() // {bad:?}
+        }
+        // a branch is at <branch>.<zone>: a config without a zone has none
+        let zoneless = deployment(.None, .None)
+        zoneless.zone = .None
+        let refused = said(try names(zoneless, .Some("dev")))
+        assert refused.contains("names its zone") // {refused}
+    }
+}
+
+/// A deployment of its own is on two zones: the platform's route and
+/// record in the platform's, the fragments' in the suffix's, with the
+/// suffix's own name (a wildcard never matches its apex) routed and
+/// proxied too, so its redirect to the platform answers. It names no
+/// zone of its own, takes no branch, and names both hosts.
+test "a deployment of its own routes each host in its zone" {
+    provide { task.Host, rusqlite.Raw } {
+        let d = deployment(.Some("finite.chat"), .Some("finite.place"))
+        let n = names(d, .None)?
+        assert n.platform_host == "finite.chat"
+        assert n.suffix == "finite.place"
+        let cell = cell_of(d, n)?
+        assert js.at(cell, "routes") == js.list([js.obj([("pattern", js.text("finite.chat/*")), ("zone_name", js.text("finite.chat"))]), js.obj([("pattern", js.text("finite.place/*")), ("zone_name", js.text("finite.place"))]), js.obj([("pattern", js.text("*.finite.place/*")), ("zone_name", js.text("finite.place"))])])
+        assert js.at(js.at(cell, "vars"), "FRAGMENT_PLATFORM_URL") == js.text("https://finite.chat")
+        assert js.at(js.at(cell, "vars"), "FRAGMENT_HOST_SUFFIX") == js.text("finite.place")
+        assert js.at(js.at(cell, "vars"), "FRAGMENT_HOST_LABEL_SUFFIX").is_null() && js.at(js.at(cell, "vars"), "CODESTORAGE_REPO_PREFIX").is_null()
+        assert n.dns == [
+                fragment.xtask.dns.Wanted { zone: "finite.chat", name: "finite.chat" },
+                fragment.xtask.dns.Wanted { zone: "finite.place", name: "finite.place" },
+                fragment.xtask.dns.Wanted { zone: "finite.place", name: "*.finite.place" },
+            ]
+        assert n.label_suffix == .None
+        assert n.repo_prefix == .None
+        // one zone for both: its apex is the platform's, routed once
+        let one = deployment(.Some("example.dev"), .Some("example.dev"))
+        let n = names(one, .None)?
+        assert n.dns == [fragment.xtask.dns.Wanted { zone: "example.dev", name: "example.dev" }, fragment.xtask.dns.Wanted { zone: "example.dev", name: "*.example.dev" }]
+        assert n.routes == [Route { pattern: "example.dev/*", zone: "example.dev" }, Route { pattern: "*.example.dev/*", zone: "example.dev" }]
+        // a zone beside its hosts is a branch config's: refused, never ignored
+        let zoned = deployment(.Some("finite.chat"), .Some("finite.place"))
+        zoned.zone = .Some("finite.place")
+        let refused = said(try names(zoned, .None))
+        assert refused.contains("zone (finite.place) is a branch deployment's") // {refused}
+        assert (try names(d, .Some("b"))).is_err()
+        assert (try names(deployment(.None, .None), .None)).is_err()
+        // one host alone is neither kind, with a branch or without
+        for half in [deployment(.Some("finite.chat"), .None), deployment(.None, .Some("finite.place"))] {
+            assert said(try names(half, .None)).contains("both platform_host and fragment_suffix")
+            assert said(try names(half, .Some("b"))).contains("no --branch")
+        }
+    }
+}

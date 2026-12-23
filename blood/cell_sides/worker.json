@@ -1,0 +1,6 @@
+{
+  "worker": "cell_worker",
+  "events": ["fetch"],
+  "objects": { "LedgerCell": "LedgerCell", "SearchIndexCell": "SearchIndexCell" },
+  "calls": {}
+}

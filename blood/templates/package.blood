@@ -1,0 +1,5 @@
+/// `ffi` and the `test_` lines are for the tests alone, which read the repo
+/// and run its scripts through `fragment.os`; the package itself reaches
+/// nothing. A package that depends on it says `allow_ffi: true`, or the
+/// checker refuses these tests in its workspace.
+Package { name: "fragment.templates", caps: [], test_caps: [.Fs, .Env, .Process, .Clock, .Stdio, .Random], deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }, Dep { name: "fragment.proto", source: .Path { path: "../proto" } }, Dep { name: "fragment.core", source: .Path { path: "../core" }, allow_ffi: true }], test_deps: [Dep { name: "fragment.os", source: .Path { path: "../os" }, allow_ffi: true }, Dep { name: "fragment.templates_embed", source: .Path { path: "../templates_embed" } }, Dep { name: "fragment.templates_embed_platform", source: .Path { path: "../templates_embed_platform" } }], ffi: Ffi {} }

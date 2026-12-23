@@ -1,0 +1,296 @@
+/// A turn of the agent, on oi-kit's state machine (`oi_kit.step`) and its
+/// model call (`oi_kit.Inference`): its system prompt, its memory's view, and
+/// the model's reply streamed as it comes (`DraftSink`), bounded in model
+/// calls and cancellable. Its tools are its host's (`tools.ToolProvider`),
+/// run by oi-kit's `run_tools` within the turn's bounds (`ToolLimits`); one
+/// the model names that the turn does not offer is answered as unknown by
+/// the model call that named it, and the turn goes on. A turn offered none
+/// sends what it did before tools.
+namespace fragment.finite_agent.turn
+
+/// Where the reply's text so far goes as it streams (the host's draft).
+pub service DraftSink {
+    fn on_draft(accumulated_text: str);
+}
+
+pub layer NoopDraftSink(): DraftSink {
+    fn on_draft(_accumulated_text: str) {}
+}
+
+@derive(Eq, Show)
+pub struct TurnConfig {
+    /// The model the host's route knows it by.
+    pub model_id: str,
+    pub max_tokens: Option<i32>,
+    /// Model calls a turn offered no tools may make (an unknown tool's
+    /// answer costs one).
+    pub max_model_calls: u64,
+    /// The bounds on a turn offered tools, its model calls among them.
+    pub tools: fragment.finite_agent.tools.ToolLimits,
+}
+
+pub fn TurnConfig.new(model_id: str) -> TurnConfig {
+    TurnConfig { model_id: model_id.clone(), max_tokens: .Some(4096), max_model_calls: 4, tools: fragment.finite_agent.tools.ToolLimits.default() }
+}
+
+impl std.Json for TurnConfig {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("model_id", x.model_id)
+        o.field("max_tokens", x.max_tokens)
+        o.field("max_model_calls", x.max_model_calls)
+        o.field("tools", x.tools)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        TurnConfig.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        TurnConfig {
+            model_id: f.need("model_id")?,
+            max_tokens: f.need("max_tokens")?,
+            max_model_calls: f.need("max_model_calls")?,
+            tools: f.or("tools", fragment.finite_agent.tools.ToolLimits.default())?,
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("struct TurnConfig")
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TurnResult {
+    pub answer: str,
+    pub model_calls: u64,
+    pub stream_chunks: u64,
+    pub stopped: bool,
+    pub bounded: bool,
+}
+
+/// The turn as it runs: its conversation, what it has spent, and what its
+/// operations go by.
+struct TurnRuntime {
+    conversation: oi_kit.Conversation,
+    model_calls: u64,
+    stream_chunks: u64,
+    model_config: oi_kit.ModelConfig,
+    system_prompt: str,
+    max_calls: u64,
+    offered: Option<fragment.finite_agent.tools.BoundedTools>,
+}
+
+priv fn TurnRuntime.final_answer(me: TurnRuntime) -> str {
+    for m in seq.reversed(me.conversation.messages) {
+        if m.role != .Assistant { continue }
+        let words = m.as_concat_text()
+        if !base.trimmed(words).is_empty() { return base.trimmed(words) }
+    }
+    ""
+}
+
+/// Adds what a step came to; an answer of the model's is a model call.
+priv fn TurnRuntime.apply(mut me: TurnRuntime, effects: Vec<oi_kit.Message>) {
+    let saw_assistant = false
+    for msg in effects {
+        if msg.role == .Assistant { saw_assistant = true }
+        me.conversation.push(msg.clone())
+    }
+    if saw_assistant { me.model_calls += 1 }
+}
+
+/// What a step says as it goes: the text so far of the model's words.
+struct Draft { acc: str, chunks: u64 }
+
+priv fn Draft.heard(mut d: Draft, msg: oi_kit.Message) needs { DraftSink } {
+    if msg.role != .Assistant { return }
+    let delta = msg.as_concat_text()
+    if delta.is_empty() { return }
+    d.chunks += 1
+    d.acc.push(delta)
+    DraftSink.on_draft(d.acc)
+}
+
+priv const LIMITS_OP: str = "limits"
+
+/// The turn's operations, in the order each step asks them.
+priv fn TurnRuntime.steps(me: TurnRuntime) -> Vec<str> {
+    [LIMITS_OP, if me.offered.is_some() { "tools" } else { "unknown_tools" }, "llm"]
+}
+
+priv fn TurnRuntime.run(mut me: TurnRuntime, index: u64, mut provider: fragment.finite_agent.provider.StreamingOpenAiProvider, mut draft: Draft) -> oi_kit.OperationResult needs { fragment.finite_agent.provider.StreamTransport, fragment.finite_agent.tools.ToolProvider, DraftSink, oi_kit.Cancel } fails { base.Oops } {
+    match index {
+        0 => me.limits(mut draft)?,
+        1 => if me.offered.is_some() { me.tools()? } else { me.unknown_tools()? },
+        _ => me.infer(mut provider, mut draft)?,
+    }
+}
+
+priv fn TurnRuntime.limits(me: TurnRuntime, mut draft: Draft) -> oi_kit.OperationResult needs { DraftSink } fails { base.Oops } {
+    let messages = oi_kit.messages_since_kickoff(me.conversation)?
+    if oi_kit.trailing_error(me.conversation).is_some() { return .NotApplicable }
+    let would_infer = oi_kit.last_effective_role(messages)? is .User | .Tool
+    if !would_infer { return .NotApplicable }
+    if me.model_calls >= me.max_calls {
+        let msg = oi_kit.Message.assistant().with_text("I stopped after reaching the turn limit of ${me.max_calls} model calls.")
+        draft.heard(msg)
+        return oi_kit.yielded_with([msg])
+    }
+    .NotApplicable
+}
+
+/// oi-kit's `run_tools`, which runs nothing after a model answer that
+/// broke (an error after its calls): the turn ends on the error, as one
+/// with no tools does.
+priv fn TurnRuntime.tools(mut me: TurnRuntime) -> oi_kit.OperationResult needs { fragment.finite_agent.tools.ToolProvider, oi_kit.Cancel } fails { base.Oops } {
+    if oi_kit.trailing_error(me.conversation).is_some() { return .NotApplicable }
+    let turn = oi_kit.messages_since_kickoff(me.conversation)?
+    let .Some(bounded) = me.offered.clone() else { return .NotApplicable }
+    let responses = oi_kit.run_tools(turn, bounded.offered.clone(), { call => bounded.call(call) })
+    me.offered = .Some(bounded)
+    match responses {
+        .Some(message) => oi_kit.applied([message]),
+        .None => .NotApplicable,
+    }
+}
+
+/// A turn offered no tools: a call the model sent malformed, which the
+/// model call leaves (it answers a name not offered), answered as
+/// unknown so the model answers in words. Offered tools, `run_tools`
+/// answers it in its place.
+priv fn TurnRuntime.unknown_tools(me: TurnRuntime) -> oi_kit.OperationResult fails { base.Oops } {
+    let turn = oi_kit.messages_since_kickoff(me.conversation)?
+    let response = oi_kit.Message.user()
+    let answered = sorted.Set.of(seq.flat_map(turn, { m => m.tool_response_ids() }))
+    // hidden messages' calls too, which `run_tools` would leave
+    for req in seq.filter_map(seq.flat_map(turn, { m => m.content.clone() }), { c => c.as_tool_request() }) {
+        if answered.contains(req.id) { continue }
+        let name = match req.tool_call {
+            .Ok(call) => call.name.clone(),
+            .Err(_) => "",
+        }
+        response.add_tool_response(req.id, .Ok(oi_kit.ToolAnswer.error("There is no tool ${base.quoted(name)}: no tools exist here. Answer in words.")))
+    }
+    if response.content.is_empty() { return .NotApplicable }
+    oi_kit.applied([response])
+}
+
+/// The model call, its answer heard as it comes; a stop drops it where it
+/// stands.
+priv fn TurnRuntime.infer(me: TurnRuntime, mut provider: fragment.finite_agent.provider.StreamingOpenAiProvider, mut draft: Draft) -> oi_kit.OperationResult needs { fragment.finite_agent.provider.StreamTransport, DraftSink, oi_kit.Cancel } fails { base.Oops } {
+    if !oi_kit.applies(me.conversation) { return .NotApplicable }
+    let messages = oi_kit.messages_to_send(me.conversation)?
+    let tools: Vec<oi_kit.Tool> = match me.offered {
+        .Some(bounded) => bounded.offered.clone(),
+        .None => [],
+    }
+    let inference = oi_kit.Inference.new(provider.get_name(), me.model_config.model_name, tools)
+    let failed: Option<oi_kit.ProviderError> = .None
+    let ended = oi_kit.Cancel.until({ => failed = me.answer(mut provider, messages, tools, mut inference, mut draft) })
+    if !ended {
+        fragment.finite_agent.provider.StreamTransport.close_stream()
+        return .Interrupted
+    }
+    oi_kit.applied(inference.end(failed, { message => draft.heard(message) }))
+}
+
+/// One answer of the model's, taken as it streams; what broke it, if
+/// something did.
+priv fn TurnRuntime.answer(me: TurnRuntime, mut provider: fragment.finite_agent.provider.StreamingOpenAiProvider, messages: Vec<oi_kit.Message>, tools: Vec<oi_kit.Tool>, mut inference: oi_kit.Inference, mut draft: Draft) -> Option<oi_kit.ProviderError> needs { fragment.finite_agent.provider.StreamTransport, DraftSink } {
+    let streamed = try provider.stream(me.model_config, me.system_prompt, messages, tools, { chunk =>
+        inference.take(chunk, { message => draft.heard(message) })
+    })
+    match streamed {
+        .Ok(()) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+pub struct TurnInput {
+    /// The agent's own words, as its host gives them: who it is and the
+    /// place's rules (the system prompt's stable start).
+    pub system: str,
+    pub scope: fragment.finite_agent.memory.AccessScope,
+    pub chat_id: str,
+    pub chat_title: str,
+    pub now_iso: str,
+    pub user_message: str,
+}
+
+/// Drives one turn as steps: the reply's text so far goes to `DraftSink` as
+/// it streams, `ToolProvider` is what the model may call, and `Cancel`
+/// stops it. (`memory` reads through `Sql`.) What the calls used is in
+/// `provider.recorded_usage`.
+pub fn run_turn(input: TurnInput, config: TurnConfig, memory: fragment.finite_agent.memory.MemoryEngine, mut provider: fragment.finite_agent.provider.StreamingOpenAiProvider) -> TurnResult needs { fragment.finite_agent.sql.Sql, fragment.finite_agent.provider.StreamTransport, fragment.finite_agent.tools.ToolProvider, DraftSink, oi_kit.Cancel } fails { base.Oops } {
+    let (stable_mem, dynamic_ctx) = memory.render_prompt_blocks(
+        input.scope,
+        input.chat_id,
+        input.chat_title,
+        input.now_iso,
+    )?
+    let system_prompt = fragment.finite_agent.prompt.build_system_prompt(input.system, stable_mem)
+    let user_text = "$dynamic_ctx\n\n${input.user_message}"
+
+    let model_config = oi_kit.ModelConfig.new(config.model_id)
+    model_config.max_tokens = config.max_tokens
+
+    // a stop while the host lists its tools ends the turn before it
+    // starts, whatever the listing came to
+    let listed: Result<Option<fragment.finite_agent.tools.BoundedTools>, base.Oops> = .Ok(.None)
+    let _ = oi_kit.Cancel.until({ => listed = try fragment.finite_agent.tools.BoundedTools.offered(config.tools) })
+    if oi_kit.Cancel.stopped() {
+        return TurnResult { answer: "", model_calls: 0, stream_chunks: 0, stopped: true, bounded: false }
+    }
+    let offered = listed?
+    let (max_calls, passes_max) = if offered.is_some() {
+        // each pass is one step of the machine: a model call, or its tool
+        // calls' answers, so two a model call and a few to end on
+        (config.tools.model_calls, 2 * config.tools.model_calls + 8)
+    } else {
+        // as before tools: a turn of words takes one or two
+        (config.max_model_calls, 16u64)
+    }
+    let runtime = TurnRuntime {
+        conversation: oi_kit.Conversation.new_unvalidated([oi_kit.Message.user().with_id(.Some("turn-user-0")).with_text(user_text)]),
+        model_calls: 0,
+        stream_chunks: 0,
+        model_config,
+        system_prompt,
+        max_calls,
+        offered,
+    }
+
+    let stopped = false
+    let bounded = false
+
+    for pass in 0..passes_max {
+        let draft = Draft { acc: "", chunks: 0 }
+        let step = oi_kit.step(runtime.steps(), { index => try runtime.run(index, mut provider, mut draft) })?
+        runtime.stream_chunks += draft.chunks
+        runtime.apply(step.effects)
+
+        match step.status {
+            .Continuing => {
+                if pass == passes_max - 1 {
+                    fail base.oops("turn exceeded $passes_max state-machine passes")
+                }
+            }
+            .Yielded => {
+                bounded = step.applied_step == .Some(LIMITS_OP)
+                break
+            }
+            .Cancelled => {
+                stopped = true
+                break
+            }
+        }
+    }
+
+    TurnResult {
+        answer: runtime.final_answer(),
+        model_calls: runtime.model_calls,
+        stream_chunks: runtime.stream_chunks,
+        stopped,
+        bounded,
+    }
+}

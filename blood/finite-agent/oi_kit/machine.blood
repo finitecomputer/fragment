@@ -1,0 +1,113 @@
+/// A turn as steps: at each, the first operation that has something to do
+/// does it, and what it adds to the conversation is the step's.
+///
+/// goose gives a message with no id one of its own, a random one, so that no
+/// two of them are ever taken for one; here such a message stays without,
+/// and `Conversation.push` takes none without an id for another.
+namespace oi_kit
+
+/// The host's word that a turn is to stop.
+pub service Cancel {
+    fn stopped() -> bool;
+    /// Runs `work` to its end, or until the turn is stopped, which drops it
+    /// where it stands; whether it came to its end. A `work` that is ready
+    /// to go on goes before a stop.
+    fn until(work: () -> ()) -> bool;
+}
+
+@derive(Copy, Eq, Show)
+pub enum RunStatus {
+    Continuing,
+    Yielded,
+    Cancelled,
+}
+
+pub struct StepResult {
+    /// What it adds to the conversation.
+    pub effects: Vec<Message>,
+    pub applied_step: Option<str>,
+    pub status: RunStatus,
+}
+
+pub enum OperationResult {
+    NotApplicable,
+    Applied(StepResult),
+    /// Stopped where it stood: what it had done is dropped.
+    Interrupted,
+}
+
+pub fn applied(move effects: Vec<Message>) -> OperationResult {
+    .Applied(StepResult { effects, applied_step: .None, status: .Continuing })
+}
+
+pub fn yielded_with(move effects: Vec<Message>) -> OperationResult {
+    .Applied(StepResult { effects, applied_step: .None, status: .Yielded })
+}
+
+priv fn empty_result(status: RunStatus) -> StepResult {
+    StepResult { effects: [], applied_step: .None, status }
+}
+
+/// One step of the operations `names`: `run` runs the one of an index.
+pub fn step(names: Vec<str>, run: |u64| -> Result<OperationResult, base.Oops>) -> StepResult needs { Cancel } fails { base.Oops } {
+    for (index, name) in seq.numbered(names) {
+        if Cancel.stopped() { return empty_result(.Cancelled) }
+        match run(index) {
+            .Ok(.NotApplicable) => {}
+            .Ok(.Applied(result)) => {
+                let status = if Cancel.stopped() { RunStatus.Cancelled } else { result.status }
+                return StepResult { effects: result.effects, applied_step: .Some(name.clone()), status }
+            }
+            .Ok(.Interrupted) => return empty_result(.Cancelled),
+            .Err(error) => {
+                if Cancel.stopped() { return empty_result(.Cancelled) }
+                fail error
+            }
+        }
+    }
+
+    empty_result(.Yielded)
+}
+
+priv fn is_kickoff(m: Message) -> bool {
+    m.role == .User && !m.is_tool_response()
+}
+
+/// Where the messages since the person last spoke start.
+pub fn kickoff(conversation: Conversation) -> u64 fails { base.Oops } {
+    let numbered = seq.numbered(conversation.messages)
+    let seen = seq.last(numbered.filter({ m => is_kickoff(m.1) && m.1.metadata.user_visible }))
+    let found = base.either(seen, seq.last(numbered.filter({ m => is_kickoff(m.1) && m.1.metadata.agent_visible })))
+    let .Some((at, _)) = found else { fail base.oops("state machine conversation has no kickoff message") }
+    at
+}
+
+pub fn messages_since_kickoff(conversation: Conversation) -> Vec<Message> fails { base.Oops } {
+    let start = kickoff(conversation)?
+    seq.after(conversation.messages, start)
+}
+
+pub fn trailing_error(conversation: Conversation) -> Option<MessageErrorKind> {
+    conversation.last().and_then({ move m => m.error_kind() })
+}
+
+pub fn last_effective_role(messages: Vec<Message>) -> EffectiveRole fails { base.Oops } {
+    let .Some(last) = seq.last(messages) else { fail base.oops("cannot determine the role of an empty conversation") }
+    effective_role(last)
+}
+
+/// goose's `ToolOperation` with one provider, `call`: the calls of the turn
+/// that nothing has answered, each run in turn, one of a name not `offered`
+/// left alone; their answers as one message, none when there was none.
+pub fn run_tools(turn: Vec<Message>, offered: Vec<Tool>, call: |ToolCall| -> ToolAnswer) -> Option<Message> {
+    let responses = Message.user()
+    for request in pending_tool_requests(turn) {
+        match request.tool_call {
+            .Ok(asked) => if offered.any({ tool => tool.name == asked.name }) {
+                responses.add_tool_response(request.id, .Ok(call(asked)))
+            },
+            .Err(error) => responses.add_tool_response(request.id, .Err(error.clone())),
+        }
+    }
+    if responses.content.is_empty() { .None } else { .Some(responses) }
+}

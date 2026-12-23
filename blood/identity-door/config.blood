@@ -1,0 +1,446 @@
+/// The door's configuration: one JSON file of its operator's, checked
+/// whole at start (`Config::read`), so a door that runs meets nothing
+/// malformed later. Its two secrets are files of their own, owner-only
+/// (refused otherwise): the door's own (`secret_file`, 32 bytes or more,
+/// which seals its state and derives each sign-in's PKCE verifier and
+/// nonce) and its client secret at the provider. Each platform it signs
+/// people in for is kept as its secret's SHA-256 alone: that secret stays
+/// in the platform's secrets backend, its `WORKOS_KEY`.
+///
+/// ```json
+/// {
+///   "listen": "127.0.0.1:8803",
+///   "public_url": "https://door.example.ts.net",
+///   "secret_file": "/etc/fragment-door/door.secret",
+///   "provider": {
+///     "issuer": "https://idp.example.ts.net",
+///     "client_id": "…",
+///     "client_secret_file": "/etc/fragment-door/provider.secret"
+///   },
+///   "vouched_domains": ["example.com"],
+///   "clients": [{
+///     "client_id": "client_fragment",
+///     "client_secret_sha256": "<64 hex: printf %s \"$secret\" | sha256sum>",
+///     "redirect_uris": ["https://fragment.example.ts.net/auth/callback"]
+///   }]
+/// }
+/// ```
+///
+/// Or, in place of `provider`, the door signs people in itself, with
+/// passkeys (passkeys.rs): `"passkeys": {"rp_id": "home.example.com",
+/// "origin": "https://home.example.com", "state_dir": "/var/lib/door"}`,
+/// its `public_url` under that origin (the platform's), `rp_name`
+/// optional (default `Fragment`), no `vouched_domains`. `inviter`
+/// (optional: an npub or 64 hex) is the one key whose signed asks make
+/// invites for new accounts (`passkeys::INVITES_PATH`) until the home has
+/// its owner, its first account; from then on the owner alone invites.
+/// `embedded_by` (optional: an origin) is the one other site's page that
+/// may show the sign-in page in a frame (a private home's door, which
+/// finite.chat frames).
+///
+/// `provider` also takes `scopes` (default `openid email profile`),
+/// `email_claim` (default `email`), `auth` (`client_secret_basic` or
+/// `client_secret_post`; default: what the provider lists) and `ca_file`
+/// (a PEM CA the provider's certificate chains to, beside Mozilla's roots).
+namespace fragment.identity_door.config
+
+/// The most clients (platforms) one door signs people in for.
+pub const CLIENTS_MAX: u64 = 16
+/// The most callbacks one client registers (its index fits the state's byte).
+pub const REDIRECT_URIS_MAX: u64 = 16
+// a callback's index is a byte of the state
+priv const HOLDS_1: () = { assert REDIRECT_URIS_MAX <= u8.MAX.to_u64() }
+/// A client id at most: WorkOS's are `client_` and 26 characters.
+pub const CLIENT_ID_BYTES_MAX: u64 = 128
+/// A registered callback, or the door's public URL, at most.
+pub const URL_BYTES_MAX: u64 = 2048
+/// The config file, and each file it names, at most.
+pub const FILE_BYTES_MAX: u64 = 1 << 20
+/// Where the provider sends the browser back to the door, under its public URL.
+pub const CALLBACK_PATH: str = "/oidc/callback"
+
+/// Where the door listens, as the file writes it: `127.0.0.1:8803`.
+priv struct Listen { priv addr: std.sys.SocketAddr }
+
+impl std.Json for Listen {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.write(std.json.encode(x.addr.text()), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Listen.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        Listen { addr: std.sys.SocketAddr.parse(text) catch { _ => fail js.refused(start, "invalid socket address syntax") } }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a socket address")
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RawConfig {
+    priv listen: Listen,
+    priv public_url: str,
+    priv secret_file: str,
+    @std.Json(default: true)
+    priv provider: Option<ProviderFile>,
+    @std.Json(default: true)
+    priv passkeys: Option<RawPasskeys>,
+    @std.Json(default: true)
+    priv vouched_domains: Vec<str>,
+    priv clients: Vec<RawClient>,
+}
+
+/// A config's `provider`, as its operator writes it: the door's own file's,
+/// and a self-hosted box's (crates/box), which runs a door of its own and
+/// takes this same block. `read` checks it and reads the files it names.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct ProviderFile {
+    pub issuer: str,
+    pub client_id: str,
+    pub client_secret_file: str,
+    @std.Json(default: true)
+    pub scopes: Option<str>,
+    @std.Json(default: true)
+    pub email_claim: Option<str>,
+    @std.Json(default: true)
+    pub auth: Option<str>,
+    @std.Json(default: true)
+    pub ca_file: Option<str>,
+}
+
+/// The provider, checked, its secret read (owner-only: refused
+/// otherwise) and its CA read; `vouched` says whether the config
+/// vouches for any domain (a claim other than `email` is taken only so).
+pub fn ProviderFile.read(me: ProviderFile, vouched: fragment.identity_door.person.Vouched) -> ProviderConfig needs { os.All } fails { ConfigError } {
+    let settings = fragment.identity_door.oidc.Settings.parse(fragment.identity_door.oidc.Vars {
+        issuer: me.issuer.clone(),
+        client_id: me.client_id.clone(),
+        scopes: me.scopes.clone(),
+        email_claim: me.email_claim.clone(),
+        auth: me.auth.clone(),
+        vouches: vouched.any(),
+    }) catch { e => fail ConfigError.Provider(e) }
+    let client_secret = read_secret(me.client_secret_file, "provider.client_secret_file")?
+    let ca_pem: Option<Vec<u8>> = match me.ca_file {
+        .Some(f) => .Some(read_file(f, false)?),
+        .None => .None,
+    }
+    ProviderConfig { settings, client_secret, ca_pem }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RawPasskeys {
+    priv rp_id: str,
+    priv origin: str,
+    priv state_dir: str,
+    @std.Json(default: true)
+    priv rp_name: Option<str>,
+    @std.Json(default: true)
+    priv inviter: Option<str>,
+    @std.Json(default: true)
+    priv embedded_by: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct RawClient {
+    priv client_id: str,
+    priv client_secret_sha256: str,
+    priv redirect_uris: Vec<str>,
+}
+
+/// Why a config is refused.
+pub enum ConfigError {
+    Read { path: str, source: os.Error },
+    TooLarge { path: str },
+    Exposed { path: str },
+    Shape(std.json.Bad),
+    Invalid { field: str, why: str },
+    Provider(fragment.identity_door.oidc.OidcError),
+    Domains(fragment.identity_door.person.DomainError),
+}
+
+impl Show for ConfigError {
+    fn show(e: ConfigError, mut out: str) {
+        out.push(match e {
+            .Read { path, source } => "read $path: $source",
+            .TooLarge { path } => "$path is past $FILE_BYTES_MAX bytes",
+            .Exposed { path } => "$path holds a secret, and others may read it: make it owner-only (chmod 600)",
+            .Shape(bad) => "not the door's config: ${js.says(bad)}",
+            .Invalid { field, why } => "$field: $why",
+            .Provider(why) => "$why",
+            .Domains(why) => "vouched_domains: $why",
+        })
+    }
+}
+
+priv fn invalid(field: str, why: str) -> ConfigError {
+    ConfigError.Invalid { field: field.clone(), why: why.clone() }
+}
+
+/// A platform the door signs people in for: its id, its secret's SHA-256
+/// (compared alone, never shown), and the callbacks it may be sent back to.
+pub struct Client {
+    pub id: str,
+    priv secret_sha256: [u8; 32],
+    pub redirect_uris: Vec<std.url.Url>,
+}
+
+
+/// A client whose secret is `secret` (dev, the e2e and tests: a box's
+/// config names its SHA-256 alone).
+pub fn Client.with_secret(id: str, secret: str, redirect_uris: [str]) -> Client fails { ConfigError } {
+    let raw = RawClient {
+        client_id: id.clone(),
+        client_secret_sha256: std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(secret))),
+        redirect_uris: redirect_uris.to_vec(),
+    }
+    client_of(raw)?
+}
+
+priv fn client_of(raw: RawClient) -> Client fails { ConfigError } {
+    let id_ok = !raw.client_id.is_empty() && raw.client_id.len() <= CLIENT_ID_BYTES_MAX && std.bytes.of_str(raw.client_id).all({ b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' })
+    if !id_ok {
+        fail invalid("clients.client_id", "${base.quoted(raw.client_id)}: 1 to $CLIENT_ID_BYTES_MAX letters, digits, _ or -")
+    }
+    let .Some(secret_sha256) = fragment.identity_door.hex_32(base.trim(raw.client_secret_sha256)) else {
+        fail invalid("clients.client_secret_sha256", "the secret's SHA-256, 64 hex digits")
+    }
+    if raw.redirect_uris.is_empty() || raw.redirect_uris.len() > REDIRECT_URIS_MAX {
+        fail invalid("clients.redirect_uris", "1 to $REDIRECT_URIS_MAX callbacks")
+    }
+    let redirect_uris: Vec<std.url.Url> = []
+    for raw_uri in raw.redirect_uris {
+        redirect_uris.push(web_url(raw_uri) catch { why => fail invalid("clients.redirect_uris", why.says) })
+    }
+    Client { id: raw.client_id.clone(), secret_sha256, redirect_uris }
+}
+
+/// Whether `given` is this client's secret: its SHA-256 compared in
+/// constant time.
+pub fn Client.secret_is(me: Client, given: str) -> bool {
+    fragment.crypto.ct_eq(std.crypto.sha256(std.bytes.of_str(given)), me.secret_sha256)
+}
+
+/// The registered callback `given` names, exactly (as a URL parses and
+/// prints it), and its index: never one merely like it.
+pub fn Client.redirect(me: Client, given: str) -> Option<(u8, std.url.Url)> {
+    let parsed = (try base.url(given)).ok()?.href()
+    let i = me.redirect_uris.find_index({ u => u.href() == parsed })?
+    // at most REDIRECT_URIS_MAX callbacks, so an index is a byte
+    .Some((i.to_u8(), me.redirect_uris[i].clone()))
+}
+
+/// An http(s) URL with a host, and no fragment or credentials.
+priv fn web_url(raw: str) -> std.url.Url fails { base.Oops } {
+    let u = base.url(raw) catch { e => fail base.oops("${base.quoted(raw)}: $e") }
+    // no userinfo at all: `http://@host/` has an empty name, which the
+    // parser drops
+    let bare = u.userinfo.is_empty()
+    let ok = (u.scheme == "http" || u.scheme == "https") && base.host(u).is_some() && u.fragment.is_none() && bare && raw.len() <= URL_BYTES_MAX
+    if !ok {
+        fail base.oops("${base.quoted(raw)}: an http(s) URL with a host, no fragment or credentials, at most $URL_BYTES_MAX bytes")
+    }
+    u
+}
+
+/// The provider part of the config, checked, its secret read.
+pub struct ProviderConfig {
+    pub settings: fragment.identity_door.oidc.Settings,
+    pub client_secret: str,
+    pub ca_pem: Option<Vec<u8>>,
+}
+
+/// Who vouches for a person: an OpenID Connect provider, or their own
+/// passkey, checked by the door (passkeys.rs).
+pub enum SignIn {
+    Provider(ProviderConfig),
+    Passkeys(fragment.identity_door.passkeys.PasskeysConfig),
+}
+
+/// The door's configuration, checked, its secrets read.
+pub struct Config {
+    pub listen: std.sys.SocketAddr,
+    /// Where browsers reach the door: the platform's `WORKOS_API_URL`, and
+    /// the root of its callback at the provider (`callback_url`).
+    pub public_url: std.url.Url,
+    /// The door's own secret, 32 bytes or more.
+    pub secret: Vec<u8>,
+    pub signin: SignIn,
+    pub vouched: fragment.identity_door.person.Vouched,
+    pub clients: Vec<Client>,
+}
+
+/// A file of the operator's: bounded, and, holding a secret, owner-only.
+priv fn read_file(path: str, secret: bool) -> Vec<u8> needs { os.All } fails { ConfigError } {
+    let meta = files.metadata(path) catch { source => fail ConfigError.Read { path: path.clone(), source } }
+    if meta.len > FILE_BYTES_MAX {
+        fail ConfigError.TooLarge { path: path.clone() }
+    }
+    if secret && meta.mode & 0o077 != 0 {
+        fail ConfigError.Exposed { path: path.clone() }
+    }
+    files.read(path) catch { source => fail ConfigError.Read { path: path.clone(), source } }
+}
+
+/// A secret file's value: its text, trimmed.
+priv fn read_secret(path: str, field: str) -> str needs { os.All } fails { ConfigError } {
+    let bytes = read_file(path, true)?
+    let text = files.text(bytes) catch { _ => fail invalid(field, "a secret file holds text") }
+    let value = "${base.trim(text)}"
+    if value.is_empty() {
+        fail invalid(field, "the file is empty")
+    }
+    value
+}
+
+/// The config in the file at `path`, and the secrets it names.
+pub fn Config.read(path: str) -> Config needs { os.All } fails { ConfigError } {
+    let bytes = read_file(path, false)?
+    let raw = js.decode_bytes<RawConfig>(bytes) catch { e => fail ConfigError.Shape(e) }
+    let vouched = fragment.identity_door.person.Vouched.new(raw.vouched_domains) catch { e => fail ConfigError.Domains(e) }
+    match (raw.provider, raw.passkeys) {
+        (.Some(p), .None) => {
+            let provider = p.read(vouched)?
+            let secret = std.bytes.of_str(read_secret(raw.secret_file, "secret_file")?).clone()
+            let clients = clients_of(raw.clients)?
+            Config.new(raw.listen.addr, raw.public_url, secret, provider, vouched, clients)?
+        }
+        (.None, .Some(k)) => {
+            if vouched.any() {
+                fail invalid("vouched_domains", "a passkey's account is the door's own: nothing to vouch for")
+            }
+            let secret = std.bytes.of_str(read_secret(raw.secret_file, "secret_file")?).clone()
+            let clients = clients_of(raw.clients)?
+            Config.with_passkeys(raw.listen.addr, raw.public_url, secret, passkeys_of(k)?, clients)?
+        }
+        _ => fail invalid("provider", "exactly one of provider and passkeys"),
+    }
+}
+
+/// The file's clients, checked, at most `CLIENTS_MAX`.
+priv fn clients_of(raw: Vec<RawClient>) -> Vec<Client> fails { ConfigError } {
+    if raw.len() > CLIENTS_MAX {
+        fail invalid("clients", "1 to $CLIENTS_MAX clients")
+    }
+    let clients: Vec<Client> = []
+    for c in raw {
+        clients.push(client_of(c)?)
+    }
+    clients
+}
+
+/// The file's `passkeys`, its origin, inviter and embedder checked.
+priv fn passkeys_of(k: RawPasskeys) -> fragment.identity_door.passkeys.PasskeysConfig fails { ConfigError } {
+    let origin = web_url(k.origin) catch { why => fail invalid("passkeys.origin", why.says) }
+    let inviter: Option<str> = match k.inviter {
+        .Some(i) => .Some(fragment.core.npub.parse(i) ?? fail invalid("passkeys.inviter", "an npub or 64 hex: the one key whose signed asks make invites")),
+        .None => .None,
+    }
+    if k.embedded_by is .Some(e) {
+        if !fragment.core.frames.is_origin(e) {
+            fail invalid("passkeys.embedded_by", "an origin (scheme://host[:port], lower case, no path): the one page that may frame the sign-in")
+        }
+        if fragment.core.frames.embedder_refused(e, base.origin(origin)) is .Some(why) {
+            fail invalid("passkeys.embedded_by", why)
+        }
+    }
+    let rp_name = k.rp_name.clone() ?? "Fragment"
+    fragment.identity_door.passkeys.PasskeysConfig { rp_id: k.rp_id.clone(), origin, rp_name, state_dir: k.state_dir.clone(), inviter, embedded_by: k.embedded_by.clone() }
+}
+
+/// What every config is held to: a public URL with no query, a secret of
+/// `SECRET_MIN_BYTES` or more.
+priv fn root_of(public_url: str, secret: [u8]) -> std.url.Url fails { ConfigError } {
+    let root = web_url(public_url) catch { why => fail invalid("public_url", why.says) }
+    if root.query.is_some() {
+        fail invalid("public_url", "the door's root: no query")
+    }
+    if secret.len() < fragment.identity_door.oidc.SECRET_MIN_BYTES {
+        fail invalid("secret_file", "at least ${fragment.identity_door.oidc.SECRET_MIN_BYTES} bytes (head -c 32 /dev/urandom | base64)")
+    }
+    root
+}
+
+/// One client to `CLIENTS_MAX`, each id once.
+priv fn each_once(clients: [Client]) fails { ConfigError } {
+    if clients.is_empty() || clients.len() > CLIENTS_MAX {
+        fail invalid("clients", "1 to $CLIENTS_MAX clients")
+    }
+    for i in 0..clients.len() {
+        if clients[..i].any({ d => d.id == clients[i].id }) {
+            fail invalid("clients.client_id", "${base.quoted(clients[i].id)} is named twice")
+        }
+    }
+}
+
+/// A config of checked parts (dev, the e2e and tests build one so).
+pub fn Config.new(listen: std.sys.SocketAddr, public_url: str, move secret: Vec<u8>, move provider: ProviderConfig, move vouched: fragment.identity_door.person.Vouched, move clients: Vec<Client>) -> Config fails { ConfigError } {
+    let public_url = root_of(public_url, secret)?
+    if provider.client_secret.is_empty() {
+        fail invalid("provider.client_secret_file", "the door is a confidential client: its secret at the provider")
+    }
+    each_once(clients)?
+    if provider.settings.email_claim != "email" && !vouched.any() {
+        fail invalid("provider.email_claim", "a claim email_verified does not speak for is taken only beside vouched_domains")
+    }
+    Config { listen, public_url, secret, signin: SignIn.Provider(provider), vouched, clients }
+}
+
+/// A passkey door's config of checked parts: its relying party a host
+/// name, its origin https on that name or one under it (http only on
+/// loopback: tests), and its public URL on that origin, where its
+/// pages run their ceremonies.
+pub fn Config.with_passkeys(listen: std.sys.SocketAddr, public_url: str, move secret: Vec<u8>, move passkeys: fragment.identity_door.passkeys.PasskeysConfig, move clients: Vec<Client>) -> Config fails { ConfigError } {
+    let public_url = root_of(public_url, secret)?
+    let rp = passkeys.rp_id
+    let rp_ok = !rp.is_empty() && rp.len() <= 253 && std.bytes.of_str(rp).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '.' || b == '-' }) && !rp.starts_with(".") && !rp.ends_with(".")
+    if !rp_ok {
+        fail invalid("passkeys.rp_id", "a host name, lower case")
+    }
+    let o = passkeys.origin
+    let host = o.host
+    let loopback = host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+    if !(o.scheme == "https" || (o.scheme == "http" && loopback)) || o.path != "/" {
+        fail invalid("passkeys.origin", "https://<host>, the platform's origin (http only on loopback)")
+    }
+    if !loopback && host != rp && !host.ends_with(".$rp") {
+        fail invalid("passkeys.origin", "on the relying party's name or one under it")
+    }
+    if base.origin(public_url) != base.origin(o) {
+        fail invalid("public_url", "on the passkeys' origin: the door's pages run its ceremonies there")
+    }
+    each_once(clients)?
+    let vouched = fragment.identity_door.person.Vouched.new([]) catch { e => fail ConfigError.Domains(e) }
+    Config { listen, public_url, secret, signin: SignIn.Passkeys(passkeys), vouched, clients }
+}
+
+/// The provider, when the door signs people in through one.
+pub fn Config.provider(me: Config) -> Option<ProviderConfig> {
+    match me.signin {
+        .Provider(p) => .Some(p.clone()),
+        .Passkeys(_) => .None,
+    }
+}
+
+pub fn Config.client(me: Config, id: str) -> Option<Client> {
+    me.clients.find({ c => c.id == id })
+}
+
+/// The public URL with no `/` at its end: what the door's own links stand on.
+pub fn Config.root(me: Config) -> str {
+    base.trim_end(me.public_url.href(), "/").clone()
+}
+
+/// The door's callback at the provider: registered there as the
+/// client's redirect URI.
+pub fn Config.callback_url(me: Config) -> str {
+    "${me.root()}$CALLBACK_PATH"
+}
+

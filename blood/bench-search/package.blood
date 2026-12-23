@@ -1,0 +1,18 @@
+/// `search-bench`: the search benchmark (bench/search/README.md), ported
+/// from `bench/search`. It reads its fixtures from there. LanceDB, which the
+/// Rust also measures, has no way into Blood (`lance.blood`).
+Package {
+    name: "fragment.bench_search",
+    entry: "fragment.bench_search.main",
+    deps: [
+        Dep { name: "fragment.base", source: .Path { path: "../base" } },
+        Dep { name: "fragment.os", source: .Path { path: "../os" }, allow_ffi: true },
+        Dep { name: "fragment.native", source: .Path { path: "../native" }, allow_ffi: true },
+        Dep { name: "fragment.formats", source: .Path { path: "../formats" } },
+        Dep { name: "fragment.proto", source: .Path { path: "../proto" } },
+        Dep { name: "fragment.core", source: .Path { path: "../core" }, allow_ffi: true },
+        Dep { name: "fragment.sqlite", source: .Path { path: "../sqlite" }, allow_ffi: true },
+    ],
+    ffi: Ffi {},
+    test_caps: [.Fs, .Process, .Env, .Clock, .Scheduler, .Stdio, .Random],
+}

@@ -1,0 +1,139 @@
+namespace fragment.cli.home.globset
+
+/// What the crate `globset` 0.4.20 answered (printed by it): a glob, paths it
+/// matches, and paths it does not.
+priv const MATCHED: [(str, Vec<str>, Vec<str>); 65] = [
+    ("**/..", [], ["", "&", "\\", "a", "{"]),
+    ("a*..", ["a..", "aab..", "a^{ab.."], ["", ",", "/", ".", "\\"]),
+    ("*..", ["..", "a..", "b..", "...", "/.."], ["", "/", "\\", "☃", ","]),
+    ("*.", [".", "c.", " .", "ab.", "b.."], ["", ",", "&", "[", "é"]),
+    ("**/*.", [".", "^.", "a..", "b..", "c.."], ["", "{", "/", "b", "["]),
+    ("[ab]..", ["a..", "b.."], ["", "☃", "!", "/", " "]),
+    ("**", ["", "/", "{", "é", "☃"], []),
+    ("**/", ["", " ", "/", ".", "-"], []),
+    ("*/", ["/", "!/", "[/", "a/", " /"], ["", "c", ".", "{", "-"]),
+    ("/**", ["/", "/a", "/-", "//", "/{"], ["", "☃", "é", "\\", "."]),
+    ("**/a/b", ["a/b", "a/b/a/b"], ["", "/", "[", ".", " "]),
+    ("agent/keys/**", ["agent/keys/a/b", "agent/keys/a/b.json"], ["", "é", "[", "/", "."]),
+    ("a{}", ["a"], ["", "☃", "^", "[", "{"]),
+    ("{}", [""], ["a", "/", ".", "é", ","]),
+    ("[]a]", ["a", "]"], ["", "☃", ".", "/", "é"]),
+    ("[^]]", ["/", "}", ".", "-", "["], ["", "é", "☃", "]", ".."]),
+    ("**/{a,b}..", ["a..", "b..", "x/a.."], ["", "!", "\\", ".", "/"]),
+    ("**/a..", ["a..", "x/a..", "a/b/a.."], ["", "!", "~", "[", "."]),
+    ("?..", ["c..", "a..", "[..", "b..", "&.."], ["", "é", "b", ".", "}"]),
+    ("", [""], ["~", "/", "b", "!", "."]),
+    ("{,}", [""], ["..", "{,}", ".~"]),
+    ("[!]a]", ["}", "/", "b"], ["..", "[!]a]", "*☃c[,\\"]),
+    ("[!é]", ["!", "/", "["], ["..", "[!é]", ""]),
+    ("{**/a,b}", ["b", "/a", "é/a"], ["a/..", "{a/b/a,b}", ""]),
+    ("[/]", ["/"], ["a/..", "[/]", ""]),
+    ("[a-é]", ["}", "b", "c"], ["a/..", "[a-é]", "é/ab."]),
+    ("[!/]{a,**}", ["a/..", "[!/]{a,a/b}", "ab/-"], ["", "/"]),
+    ("\\[a-c]", ["[a-c]"], ["a/..", "b.c*..-/", "\\/}"]),
+    ("{a,**}", ["a/..", "{a,a/b}", "/}.env"], []),
+    ("[ab]", ["b"], ["a/..", "[ab]", "&..."]),
+    (".{a,**}", [".{a,a/b}", "..é", ".env&"], ["/..", "-", ""]),
+    ("{a,b}/", ["a/"], ["", "{a,b}/", "[☃aba."]),
+    ("{a,b}", ["a", "b"], ["", "{a,b}", "}/"]),
+    ("[!a]", ["/", "}", "-"], ["[!a]", "*]!", "[}"]),
+    ("{a/**,b}", ["a//b", "b", "a/b"], ["/", "{a/a/b,b}", ","]),
+    ("..a\\[", ["..a["], ["a/", "/^a{éé", "a"]),
+    ("/**{}", ["/a/b{}", "/", "/-*"], ["a/", "[c&[b/", ""]),
+    ("**/{a,b}{}", ["/a"], ["a/b/{a,b}{}", "*]{&", ""]),
+    ("[-a]", ["-", "a"], ["/a", "[-a]", "[../**~"]),
+    ("{**/a,b}*,", ["{a/b/a,b}ab,"], [".", "!", "}*!"]),
+    ("/**[!é]", ["/a/b[!é]", "/,{}!"], [".", "&[", "b~"]),
+    ("^{}{}*", ["^{}{}ab"], [".", "&ab☃]", "&..![\\/"]),
+    ("{a/**,b}**", ["a/b/c", "b^"], ["{a/a/b,b}a/b", " ]ab", "!"]),
+    ("ab*\\[", ["abab["], ["agent/keys/a/b.json", "cb\\", "!/"]),
+    ("{a,{b,c}}", ["a", "c", "b"], ["agent/keys/a/b.json", "{a,{b,c}}", ".env]][ /"]),
+    (".{}", ["."], ["//", ".{}", ""]),
+    ("cab^c\\[&", ["cab^c[&"], ["//", "{\\a/.env", "~"]),
+    ("[-a]**", ["a//b"], ["[-a]a/b", "", " }[.[\\"]),
+    ("*..[!é]*", ["ab..[!é]ab"], ["a//b", "", "b-]-/.env"]),
+    ("{a/**,b}*", ["a//b"], ["{a/a/b,b}ab", "!]c/c!", "éb"]),
+    ("[a-]", ["-", "a"], ["b..", "[a-]", "}"]),
+    ("é^[!/]*.c*", ["é^[!/]ab.cab"], ["b..", "-*ab", ","]),
+    ("**{a/**,b}", ["a/b{a/a/b,b}", "a/"], ["b..", "^.c,", "[☃["]),
+    ("^-{a,**}\\[", ["^-{a,a/b}["], ["x/a..", "", " }c^/"]),
+    (".envé.", [".envé."], ["x/a..", "b", "[\\,"]),
+    ("b\\[", ["b["], ["x/a..", ".", "{...!b^"]),
+    ("[!/]", [".", "c", "b"], ["x/a..", "[!/]", ".ca/.b"]),
+    ("/**{**/a,b}", ["/-~b"], ["x/a..", "/a/b{a/b/a,b}", "~ba"]),
+    ("~éé**,", ["~ééa/b,"], [".a", "}", "-{é* "]),
+    ("\\[&", ["[&"], [".a", ".ca", ""]),
+    ("{,a}", ["a"], [".a", "{,a}", "ab☃/-!"]),
+    ("/**/[!/]", ["/a/b/[!/]"], ["é/a", "é/\\//", "]éb"]),
+    ("\\[à-é]", ["[à-é]"], ["é/a", "☃bab{", ""]),
+    ("{a,**}-", ["{a,a/b}-"], ["..", "[ ", "☃ab]/"]),
+    ("[^b]", [".", "-", "c"], ["..", "[^b]", ""]),
+]
+
+/// What it refused, and its words.
+priv const REFUSED: [(str, str); 25] = [
+    ("[]", "error parsing glob '[]': unclosed character class; missing ']'"),
+    ("☃[", "error parsing glob '☃[': unclosed character class; missing ']'"),
+    ("[/", "error parsing glob '[/': unclosed character class; missing ']'"),
+    ("![", "error parsing glob '![': unclosed character class; missing ']'"),
+    ("[*", "error parsing glob '[*': unclosed character class; missing ']'"),
+    ("a\\", "error parsing glob 'a\\': dangling '\\'"),
+    (".\\", "error parsing glob '.\\': dangling '\\'"),
+    ("*\\", "error parsing glob '*\\': dangling '\\'"),
+    ("?\\", "error parsing glob '?\\': dangling '\\'"),
+    ("^\\", "error parsing glob '^\\': dangling '\\'"),
+    ("]}", "error parsing glob ']}': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"),
+    ("}{", "error parsing glob '}{': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"),
+    ("}/", "error parsing glob '}/': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"),
+    ("!}", "error parsing glob '!}': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"),
+    ("}^", "error parsing glob '}^': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"),
+    ("{a", "error parsing glob '{a': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"),
+    ("]{", "error parsing glob ']{': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"),
+    ("b{", "error parsing glob 'b{': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"),
+    ("c{", "error parsing glob 'c{': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"),
+    ("{~", "error parsing glob '{~': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"),
+    ("![c-a]", "error parsing glob '![c-a]': invalid range; 'c' > 'a'"),
+    ("[c-a]*", "error parsing glob '[c-a]*': invalid range; 'c' > 'a'"),
+    (",[c-a]", "error parsing glob ',[c-a]': invalid range; 'c' > 'a'"),
+    (".[c-a]", "error parsing glob '.[c-a]': invalid range; 'c' > 'a'"),
+    ("[c-a]^", "error parsing glob '[c-a]^': invalid range; 'c' > 'a'"),
+]
+
+test "globs match as the crate's do" {
+    for (glob, hits, misses) in MATCHED {
+        let set = GlobSet.new()
+        set.add(glob)?
+        for p in hits {
+            assert set.is_match(p) // the crate matches it
+        }
+        for p in misses {
+            assert !set.is_match(p) // the crate does not
+        }
+    }
+}
+
+test "a glob is refused in the crate's words" {
+    for (glob, says) in REFUSED {
+        let set = GlobSet.new()
+        assert "${base.refusal(try set.add(glob))}" == says
+    }
+}
+
+/// The crate looks some globs up by a path's last name, and `..` is none.
+test "a glob asked by name matches no path that ends in two dots" {
+    for (glob, path, matches) in [("**/..", "a/..", false), ("**/..", "..", false), ("*.", "..", false), ("*..", "a/..", true), ("*..", "..", true), ("**/*.", "x/a..", true)] {
+        let set = GlobSet.new()
+        set.add(glob)?
+        assert set.is_match(path) == matches
+    }
+}
+
+test "a set matches what any of its globs does, and an empty one nothing" {
+    let set = GlobSet.new()
+    assert !set.is_match("") && !set.is_match("a") && set.len() == 0
+    set.add("agent/keys/**")?
+    set.add("**/*.pem")?
+    assert set.len() == 2
+    assert set.is_match("agent/keys/a/b.json") && set.is_match("x/server.pem")
+    assert !set.is_match("agent/keys") && !set.is_match("notes.md")
+}

@@ -1,0 +1,18 @@
+namespace bridge
+
+test "what the process keeps is one for every task" {
+    provide { bridge.Host } {
+        scope {
+            let t = fork { quiets() }
+            std.tasks.Task.join_ok(move t)
+        }
+        assert bridge.look({ s => s.quiet.load(.Acquire) })
+    }
+    provide { bridge.Host } {
+        assert !bridge.look({ s => s.quiet.load(.Acquire) }) // each root has its own
+    }
+}
+
+priv fn quiets() needs { bridge.All } {
+    bridge.look({ s => s.quiet.store(true, .Release) })
+}

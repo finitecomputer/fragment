@@ -1,0 +1,44 @@
+/// A JSON answer, made as worker 0.8.5's `Response::from_json` makes one:
+/// the same body, `content-type: application/json`, status 200, and the
+/// same error when serializing fails. Only the serializing is generic; the
+/// rest is one function rather than a copy for each type the cell answers,
+/// which keeps the cell's Wasm about 28 KB smaller (its budget:
+/// `CELL_WASM_MAX_BYTES`, xtask/src/build.rs). Moving the worker pin means
+/// checking `ResponseBuilder::from_json` against this again.
+///
+/// Blood's `std.json.encode` cannot fail, so neither can the serializing.
+namespace fragment.cell.json_response
+
+pub fn json_answer<T: shape.Serde>(value: T) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    json_encoded(shape.text(value))?
+}
+
+priv fn json_encoded(encoded: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (worker.Response.from_bytes(std.bytes.of_str(encoded))?.with_header("content-type", "application/json")) catch { e => fail e.cell() }
+}
+
+/// JSON another object answered, passed on as its bytes, unread.
+pub fn json_passed(move bytes: Vec<u8>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    json_encoded(std.text.from_utf8(bytes) catch { _ => fail failed_to_encode() })?
+}
+
+/// What workers-rs says of an answer that is no JSON (`Error::Json`).
+priv fn failed_to_encode() -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.host("Failed to encode data to json (status: 500)")
+}
+
+pub fn json_response<T: shape.Serde>(value: T) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    json_answer(value)?.with_headers(no_store())
+}
+
+/// `json_response` of JSON another object wrote, passed on as it came.
+pub fn json_bytes(move bytes: Vec<u8>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (worker.Response.from_bytes(bytes) catch { e => fail e.cell() }).with_headers(no_store())
+}
+
+priv fn no_store() -> worker.Headers needs { worker.Host } {
+    let headers = worker.Headers.new()
+    base.sure((try headers.set("content-type", "application/json")), "static header")
+    base.sure((try headers.set("cache-control", "no-store")), "static header")
+    headers
+}

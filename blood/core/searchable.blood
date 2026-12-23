@@ -1,0 +1,269 @@
+/// A fragment's search (docs/api.md, A fragment's search), as the cell
+/// makes it. Pure: the cell checks who asks, embeds and calls its index.
+///
+/// A fragment life's index is a `SearchIndex` object named by its scope
+/// (`scope`): its identity and incarnation, and its read scope
+/// (`members`: whatever its readers may read). An app writes sources (fragment_proto::search), each
+/// a set of sections; the cell cuts each section into chunks its embedding
+/// model reads whole (`chunks`, at most the slot's window: nothing is cut
+/// away), and names each chunk's embedding input by its sha256 (`Chunk`),
+/// so a vector the index already holds is reused, not bought again.
+namespace fragment.core.searchable
+
+/// The read scope every index has today: what a fragment's readers read.
+pub const READ_SCOPE: str = "members"
+pub const FIELDS_MAX: u64 = 4
+pub const FIELD_KEY_MAX_BYTES: u64 = 32
+pub const FIELD_VALUE_MAX_BYTES: u64 = 64
+pub const TITLE_MAX_BYTES: u64 = 512
+pub const HEADING_MAX_BYTES: u64 = 512
+pub const CONTEXT_MAX: u64 = 8
+pub const CONTEXT_ITEM_MAX_BYTES: u64 = 256
+pub const AT_MAX_BYTES: u64 = 40
+/// A chunk's embedding input's header (title, context, heading), at most
+/// this share of the window: the chunk's text keeps the rest.
+priv const HEADER_MAX_SHARE: u64 = 4
+
+/// The service's table for a fragment: `f<id>-<incarnation>-members`.
+pub fn scope(fragment_id: str, incarnation: i64) -> str {
+    assert base.bytes(fragment_id).all({ b => std.text.is_ascii_hexdigit(b) }) && !fragment_id.is_empty() // a Durable Object's id is hex
+    assert incarnation >= 0 // an incarnation is a creation time
+    "f${std.text.ascii_lower_str(fragment_id)}-$incarnation-$READ_SCOPE"
+}
+
+priv fn bounded(what: str, s: str, max: u64) fails { base.Oops } {
+    if s.len() > max {
+        fail base.oops("$what is at most $max bytes")
+    }
+    if base.any_char(s, { c => base.is_control(c) && c != std.text.Char('\n') && c != std.text.Char('\t') }) {
+        fail base.oops("$what holds a control character")
+    }
+
+}
+
+priv fn named(what: str, s: str, max: u64) fails { base.Oops } {
+    if base.trimmed(s).is_empty() {
+        fail base.oops("$what is named")
+    }
+    if base.any_char(s, { c => base.is_control(c) }) {
+        fail base.oops("$what holds a control character")
+    }
+    bounded(what, s, max)?
+}
+
+/// An upsert, checked: every limit (fragment_proto::search), before
+/// anything is embedded or sent.
+pub fn check(up: fragment.proto.search.Upsert) fails { base.Oops } {
+    named("source", up.source, fragment.proto.search.SOURCE_MAX_BYTES)?
+    named("revision", up.revision, fragment.proto.search.REVISION_MAX_BYTES)?
+    if up.replaces.clone().filter({ r => !r.is_empty() }) is .Some(r) {
+        named("replaces", r, fragment.proto.search.REVISION_MAX_BYTES)?
+    }
+    if up.title is .Some(t) {
+        bounded("title", t, TITLE_MAX_BYTES)?
+    }
+    if up.at is .Some(a) {
+        named("at", a, AT_MAX_BYTES)?
+    }
+    check_fields(up.fields)?
+    check_fence(up.fence)?
+    if up.sections.len() > fragment.proto.search.SECTIONS_MAX {
+        fail base.oops("a source is at most ${fragment.proto.search.SECTIONS_MAX} sections, not ${up.sections.len()}")
+    }
+    let ids = sorted.Set.new<str>()
+    for s in up.sections {
+        named("a section's id", s.id, fragment.proto.search.SECTION_ID_MAX_BYTES)?
+        if !ids.insert(s.id.clone()) {
+            fail base.oops("section ${base.quoted(s.id)} is named twice")
+        }
+        if base.trimmed(s.text).is_empty() {
+            fail base.oops("section ${base.quoted(s.id)} has no text")
+        }
+        let chars = seq.chars(s.text).len()
+        if chars > fragment.proto.search.TEXT_MAX_CHARS {
+            fail base.oops("section ${base.quoted(s.id)} is $chars characters, past ${fragment.proto.search.TEXT_MAX_CHARS}")
+        }
+        bounded("a section's text", s.text, u64.MAX)?
+        if s.heading is .Some(h) {
+            bounded("a heading", h, HEADING_MAX_BYTES)?
+        }
+        if s.context.len() > CONTEXT_MAX {
+            fail base.oops("a section's context is at most $CONTEXT_MAX")
+        }
+        for c in s.context {
+            bounded("a context", c, CONTEXT_ITEM_MAX_BYTES)?
+        }
+        if s.at is .Some(a) {
+            named("a section's at", a, AT_MAX_BYTES)?
+        }
+        if s.location is .Some(l) {
+            if l.from > l.to {
+                fail base.oops("section ${base.quoted(s.id)}'s location runs from ${l.from} back to ${l.to}")
+            }
+        }
+    }
+
+}
+
+pub fn check_fields(fields: sorted.Map<str, str>) fails { base.Oops } {
+    if fields.len() > FIELDS_MAX {
+        fail base.oops("fields are at most $FIELDS_MAX")
+    }
+    for (k, v) in fields.entries_view() {
+        if k.is_empty() || k.len() > FIELD_KEY_MAX_BYTES || !base.bytes(k).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' }) {
+            fail base.oops("a field's name is 1 to $FIELD_KEY_MAX_BYTES of a-z, 0-9 and _, not ${base.quoted(k)}")
+        }
+        named("fields.$k", v, FIELD_VALUE_MAX_BYTES)?
+        if v.contains("=") || v.contains("\u{1f}") {
+            fail base.oops("fields.$k holds =")
+        }
+    }
+
+}
+
+/// A fence, if any: at most `search_index::FENCE_MAX` (JavaScript sends it).
+pub fn check_fence(fence: Option<u64>) fails { base.Oops } {
+    match fence {
+        .Some(f) if f > fragment.core.search_index.FENCE_MAX => fail base.oops("a fence is 0 to ${fragment.core.search_index.FENCE_MAX}"),
+        _ => {},
+    }
+}
+
+/// A query, checked.
+pub fn check_query(q: fragment.proto.search.Query) fails { base.Oops } {
+    bounded("q", q.q, fragment.proto.search.QUERY_MAX_BYTES)?
+    if base.trimmed(q.q).is_empty() {
+        fail base.oops("a search names some words")
+    }
+    if q.limit is .Some(l) {
+        if !(l >= 1 && l <= fragment.proto.search.RESULTS_MAX) {
+            fail base.oops("limit is 1 to ${fragment.proto.search.RESULTS_MAX}")
+        }
+    }
+    check_fields(q.fields)?
+    for (what, t) in [("after", q.after.clone()), ("before", q.before.clone())] {
+        if t is .Some(t) {
+            named(what, t, AT_MAX_BYTES)?
+        }
+    }
+
+}
+
+/// The largest index at or below `i` that is a character boundary.
+priv fn floor(s: str, i: u64) -> u64 {
+    let i = std.num.min(i, s.len())
+    while !s.is_char_boundary(i) {
+        i -= 1
+    }
+    i
+}
+
+/// The most tokens `s` is read as, its model's own not counted
+/// (`embed::char_tokens_max`).
+priv fn tokens(s: str) -> u64 {
+    seq.chars(s).map({ c => fragment.core.embed.char_tokens_max(c).to_u64() }).fold(0, { sum, x => sum + x })
+}
+
+/// The end of `s`'s longest start of at most `max` tokens (`tokens`).
+priv fn fit(s: str, max: u64) -> u64 {
+    let used = 0
+    for (i, c) in s.char_indices() {
+        used += fragment.core.embed.char_tokens_max(c).to_u64()
+        if used > max {
+            return i
+        }
+    }
+    s.len()
+}
+
+/// The end of the last of `seps` in `window`, past its first quarter.
+priv fn last_cut(window: str, seps: [str]) -> Option<u64> {
+    let last: Option<u64> = .None
+    for sep in seps {
+        if (try window.rfind(sep)).ok() is .Some(i) && i + sep.len() >= window.len() / 4 {
+            last = .Some(std.num.max(last ?? 0, i + sep.len()))
+        }
+    }
+    last
+}
+
+/// `text` cut into pieces of at most `max` tokens (`tokens`: a bound for
+/// any tokenizer, as the embeddings route's own), none of it left out: at
+/// paragraphs, else sentences, else words, else characters.
+pub fn chunks(text: str, max: u64) -> Vec<str> {
+    assert max >= 2 * fragment.core.embed.CHAR_TOKENS_MAX.to_u64() // a window holds any character, and some words
+    let out = []
+    let rest = base.trimmed(text)
+    while !rest.is_empty() {
+        let end = fit(rest, max)
+        if end == rest.len() {
+            out.push("$rest")
+            break
+        }
+        let window = rest[..end]
+        let cut = (base.either(last_cut(window, ["\n\n"]), base.either(last_cut(window, [". ", "! ", "? ", ".\n", "\n"]), last_cut(window, [" ", "\t"]))) ?? window.len())
+        let cut = std.num.max(floor(rest, cut), base.first_chars(rest, 1).len())
+        out.push(base.trimmed(rest[..cut]))
+        rest = base.trimmed_start(rest[cut..])
+    }
+    out.retain({ c => !c.is_empty() })
+    out
+}
+
+/// A chunk, as it is embedded and stored: its text, the input its model
+/// reads (the section's title, context and heading, then the text), and
+/// that input's sha256, by which its vector is reused.
+@derive(Eq)
+pub struct Chunk {
+    pub section: u64,
+    pub text: str,
+    pub input: str,
+    pub hash: str,
+}
+
+/// The section's header, at most `max` tokens.
+priv fn header(title: str, context: [str], heading: Option<str>, max: u64) -> str {
+    let trail: Vec<str> = seq.map(context, { s: str => s.clone() })
+    if heading is .Some(h) { trail.push(h.clone()) }
+    let h = if trail.is_empty() { "$title" } else { "$title\n${std.text.join(trail, " > ")}" }
+    let h = base.trimmed(h)
+    base.trimmed_end(h[..fit(h, max)])
+}
+
+/// `up`'s sections in chunks, each input at most `window` tokens as the
+/// embeddings route bounds them (`embed::tokens_max`), its model's own
+/// tokens included: a slot's `max_input_tokens`. Each input begins with
+/// `prefix` (the slot's `document_prefix`), which its hash covers.
+pub fn chunked(up: fragment.proto.search.Upsert, window: u32, prefix: Option<str>) -> Vec<Chunk> {
+    assert window >= fragment.core.embed.MAX_INPUT_TOKENS_MIN // a slot's window is at least MAX_INPUT_TOKENS_MIN
+    let prefix = (prefix ?? "")
+    assert tokens(prefix) <= fragment.core.embed.PREFIX_TOKENS_MAX // a slot's prefix is checked as it is parsed
+    let room = (window - fragment.core.embed.OVERHEAD_TOKENS).to_u64() - tokens(prefix)
+    let title = (up.title ?? "")
+    let out = []
+    for i in 0..up.sections.len() { let s = up.sections[i];
+        let head = header(title, s.context, s.heading, room / HEADER_MAX_SHARE)
+        let budget = room - if head.is_empty() { 0 } else { tokens(head) + 2 }
+        for text in chunks(s.text, budget) {
+            let input = if head.is_empty() { "$prefix$text" } else { "$prefix$head\n\n$text" }
+            assert fragment.core.embed.tokens_max(input) <= window.to_u64() // a chunk's input fits its window
+            let hash = std.enc.hex_str(std.crypto.sha256(base.bytes(input)))
+            out.push(Chunk { section: i, text: text.clone(), input, hash })
+        }
+    }
+    out
+}
+
+/// A vector as a question carries it to the index: little-endian
+/// float32s, base64.
+pub fn vector_b64(v: [f32]) -> str {
+    let bytes: Vec<u8> = []
+    for x in v {
+        let bits = x.to_bits()
+        for i in 0u32..4 {
+            bytes.push(((bits >> (8 * i)) & 0xff).to_u8())
+        }
+    }
+    base64.encode(bytes)
+}
+

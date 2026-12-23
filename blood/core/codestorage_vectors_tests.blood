@@ -1,0 +1,44 @@
+namespace fragment.core.codestorage
+
+/// The PEM of the P-256 key whose 32 bytes are all 9.
+priv fn nines_pem() -> str {
+    let bytes: [u8; 32] = [9u8; 32]
+    base.sure((try fragment.crypto.SigningKey.from_slice(bytes)), "a key").to_pkcs8_pem()
+}
+
+/// Blood's own: the bytes code.storage gets, as crates/core/src/codestorage.rs
+/// makes them (printed by it on 2026-12-23): tokens (signed as RFC 6979
+/// has it, so the same each time), commit packs and repo names.
+test "a token is the Rusts to the byte" {
+    let key = OrgKey.from_pem(nines_pem())?
+    assert key.token(Claims { iss: "org", sub: "editor:ab", repo: "r-1", scopes: ["git:read", "git:write"], iat: 100, exp: 1000 }) == "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjEwMDAsImlhdCI6MTAwLCJpc3MiOiJvcmciLCJyZXBvIjoici0xIiwic2NvcGVzIjpbImdpdDpyZWFkIiwiZ2l0OndyaXRlIl0sInN1YiI6ImVkaXRvcjphYiJ9.UEvfKj4dpz4dLKoecZFm46NVCYEiBsaG__EhVF-UA25Ahdui2--1YWsvn_qfOhWH7_Q3XCthbZP8JIPxvnMXoQ"
+    assert key.token(Claims { iss: "org", sub: "editor:ab", repo: "r-1", scopes: ["git:read", "git:write"], iat: 1800000000, exp: 1800003600 }) == "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwiaXNzIjoib3JnIiwicmVwbyI6InItMSIsInNjb3BlcyI6WyJnaXQ6cmVhZCIsImdpdDp3cml0ZSJdLCJzdWIiOiJlZGl0b3I6YWIifQ.Ph-dGVNk2KdUKObgDjrZLz3HSVnF5VEzyQIDqRgSVs2stvRsypn1AjxDdLBBvdvOzYD8Hzs-bK8gqgWOuZpbzg"
+    assert key.token(Claims { iss: "o", sub: "fragment-runtime", repo: "é\"\u{2028}/", scopes: [], iat: 100, exp: 1000 }) == "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjEwMDAsImlhdCI6MTAwLCJpc3MiOiJvIiwicmVwbyI6IsOpXCLigKgvIiwic2NvcGVzIjpbXSwic3ViIjoiZnJhZ21lbnQtcnVudGltZSJ9.yni3CWwrkYRpjzo4-UDIX1UwQqtXwOnmF_ncvNFsvCY_rj2c_j84vtMFXBFasVxxt9RJpdv_y8seoEjC0C0xww"
+    assert key.token(Claims { iss: "o", sub: "fragment-runtime", repo: "é\"\u{2028}/", scopes: [], iat: 1800000000, exp: 1800003600 }) == "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJleHAiOjE4MDAwMDM2MDAsImlhdCI6MTgwMDAwMDAwMCwiaXNzIjoibyIsInJlcG8iOiLDqVwi4oCoLyIsInNjb3BlcyI6W10sInN1YiI6ImZyYWdtZW50LXJ1bnRpbWUifQ.-d79jaDCAyepxv6Duci-AXkmQcNMsm5kpJeDtxyvj-FtL7vePk8VGcGLVyPkXBipHv0CSMr9rSlrfAZhxwkoXg"
+}
+
+test "a commit pack is the Rusts to the byte" {
+    assert commit_pack("main", .None, "Save", ("Ada \"é\"", "a@b.c"), []) == "{\"metadata\":{\"author\":{\"email\":\"a@b.c\",\"name\":\"Ada \\\"é\\\"\"},\"commit_message\":\"Save\",\"files\":[],\"target_branch\":\"main\"}}\n"
+    assert commit_pack("main", .None, "Save", ("Ada \"é\"", "a@b.c"), [FileChange.Upsert { path: "a.md", bytes: std.bytes.of_str("hi") }, FileChange.Delete { path: "b" }]) == "{\"metadata\":{\"author\":{\"email\":\"a@b.c\",\"name\":\"Ada \\\"é\\\"\"},\"commit_message\":\"Save\",\"files\":[{\"content_id\":\"c0\",\"mode\":\"100644\",\"operation\":\"upsert\",\"path\":\"a.md\"},{\"content_id\":\"c1\",\"operation\":\"delete\",\"path\":\"b\"}],\"target_branch\":\"main\"}}\n{\"blob_chunk\":{\"content_id\":\"c0\",\"data\":\"aGk=\",\"eof\":true}}\n"
+    assert commit_pack("main", .None, "Save", ("Ada \"é\"", "a@b.c"), [FileChange.Upsert { path: "dir/é.txt", bytes: std.bytes.of_str("") }, FileChange.Upsert { path: "x", bytes: std.bytes.of_str("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") }, FileChange.Upsert { path: "é", bytes: std.bytes.of_str("ééééééé") }]) == "{\"metadata\":{\"author\":{\"email\":\"a@b.c\",\"name\":\"Ada \\\"é\\\"\"},\"commit_message\":\"Save\",\"files\":[{\"content_id\":\"c0\",\"mode\":\"100644\",\"operation\":\"upsert\",\"path\":\"dir/é.txt\"},{\"content_id\":\"c1\",\"mode\":\"100644\",\"operation\":\"upsert\",\"path\":\"x\"},{\"content_id\":\"c2\",\"mode\":\"100644\",\"operation\":\"upsert\",\"path\":\"é\"}],\"target_branch\":\"main\"}}\n{\"blob_chunk\":{\"content_id\":\"c0\",\"data\":\"\",\"eof\":true}}\n{\"blob_chunk\":{\"content_id\":\"c1\",\"data\":\"QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==\",\"eof\":true}}\n{\"blob_chunk\":{\"content_id\":\"c2\",\"data\":\"w6nDqcOpw6nDqcOpw6k=\",\"eof\":true}}\n"
+    assert commit_pack("main", .None, "é \"q\"\n\u{0001} \u{2028} </script> \u{007f}", ("Ada \"é\"", "a@b.c"), []) == "{\"metadata\":{\"author\":{\"email\":\"a@b.c\",\"name\":\"Ada \\\"é\\\"\"},\"commit_message\":\"é \\\"q\\\"\\n\\u0001 \u{2028} </script> \u{007f}\",\"files\":[],\"target_branch\":\"main\"}}\n"
+    assert commit_pack("main", .None, "é \"q\"\n\u{0001} \u{2028} </script> \u{007f}", ("Ada \"é\"", "a@b.c"), [FileChange.Upsert { path: "a.md", bytes: std.bytes.of_str("hi") }, FileChange.Delete { path: "b" }]) == "{\"metadata\":{\"author\":{\"email\":\"a@b.c\",\"name\":\"Ada \\\"é\\\"\"},\"commit_message\":\"é \\\"q\\\"\\n\\u0001 \u{2028} </script> \u{007f}\",\"files\":[{\"content_id\":\"c0\",\"mode\":\"100644\",\"operation\":\"upsert\",\"path\":\"a.md\"},{\"content_id\":\"c1\",\"operation\":\"delete\",\"path\":\"b\"}],\"target_branch\":\"main\"}}\n{\"blob_chunk\":{\"content_id\":\"c0\",\"data\":\"aGk=\",\"eof\":true}}\n"
+    assert commit_pack("main", .None, "é \"q\"\n\u{0001} \u{2028} </script> \u{007f}", ("Ada \"é\"", "a@b.c"), [FileChange.Upsert { path: "dir/é.txt", bytes: std.bytes.of_str("") }, FileChange.Upsert { path: "x", bytes: std.bytes.of_str("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA") }, FileChange.Upsert { path: "é", bytes: std.bytes.of_str("ééééééé") }]) == "{\"metadata\":{\"author\":{\"email\":\"a@b.c\",\"name\":\"Ada \\\"é\\\"\"},\"commit_message\":\"é \\\"q\\\"\\n\\u0001 \u{2028} </script> \u{007f}\",\"files\":[{\"content_id\":\"c0\",\"mode\":\"100644\",\"operation\":\"upsert\",\"path\":\"dir/é.txt\"},{\"content_id\":\"c1\",\"mode\":\"100644\",\"operation\":\"upsert\",\"path\":\"x\"},{\"content_id\":\"c2\",\"mode\":\"100644\",\"operation\":\"upsert\",\"path\":\"é\"}],\"target_branch\":\"main\"}}\n{\"blob_chunk\":{\"content_id\":\"c0\",\"data\":\"\",\"eof\":true}}\n{\"blob_chunk\":{\"content_id\":\"c1\",\"data\":\"QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQQ==\",\"eof\":true}}\n{\"blob_chunk\":{\"content_id\":\"c2\",\"data\":\"w6nDqcOpw6nDqcOpw6k=\",\"eof\":true}}\n"
+    assert commit_pack("main", .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "Save", ("Ada \"é\"", "a@b.c"), []) == "{\"metadata\":{\"author\":{\"email\":\"a@b.c\",\"name\":\"Ada \\\"é\\\"\"},\"commit_message\":\"Save\",\"expected_target_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"files\":[],\"target_branch\":\"main\"}}\n"
+    assert commit_pack("main", .Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), "Save", ("Ada \"é\"", "a@b.c"), [FileChange.Upsert { path: "a.md", bytes: std.bytes.of_str("hi") }, FileChange.Delete { path: "b" }]) == "{\"metadata\":{\"author\":{\"email\":\"a@b.c\",\"name\":\"Ada \\\"é\\\"\"},\"commit_message\":\"Save\",\"expected_target_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"files\":[{\"content_id\":\"c0\",\"mode\":\"100644\",\"operation\":\"upsert\",\"path\":\"a.md\"},{\"content_id\":\"c1\",\"operation\":\"delete\",\"path\":\"b\"}],\"target_branch\":\"main\"}}\n{\"blob_chunk\":{\"content_id\":\"c0\",\"data\":\"aGk=\",\"eof\":true}}\n"
+    assert restore_commit("main", "b", "e", "back \"é\"", ("Ada", "a@b.c")) == "{\"metadata\":{\"author\":{\"email\":\"a@b.c\",\"name\":\"Ada\"},\"base_ref\":\"b\",\"commit_message\":\"back \\\"é\\\"\",\"expected_target_sha\":\"e\",\"target_branch\":\"main\"}}\n"
+}
+
+test "a repos name is the Rusts" {
+    for (prefix, name, life, repo) in [
+        ("", "bees--k3x9", "npub1qynykuy4ht0sg22wwwvtmcs893ghdx7qu59z74renmp7srfj2a7qnfedqd", "bees--k3x9--69507d61de01"),
+        ("", "a--b2c4", "npub1qgn5cuvkh0sq22j0wjvmaccg94f808xpuc9nq4t6nlzwjr3ntp7stej68u", "a--b2c4--4243fc6788e0"),
+        ("", "field-notes--7qmw", "npub1qv5y6u5hhnssv26swkdtleqf9efh38wzuuxrz4nm5rz75re5t9lq90jnds", "field-notes--7qmw--1110e80f74f5"),
+        ("fragment--", "a--b2c4", "npub1qynykuy4ht0sg22wwwvtmcs893ghdx7qu59z74renmp7srfj2a7qnfedqd", "fragment--a--b2c4--69507d61de01"),
+        ("fragment--", "field-notes--7qmw", "npub1qgn5cuvkh0sq22j0wjvmaccg94f808xpuc9nq4t6nlzwjr3ntp7stej68u", "fragment--field-notes--7qmw--4243fc6788e0"),
+        ("preview--x--", "bees--k3x9", "npub1qv5y6u5hhnssv26swkdtleqf9efh38wzuuxrz4nm5rz75re5t9lq90jnds", "preview--x--bees--k3x9--1110e80f74f5"),
+        ("preview--x--", "field-notes--7qmw", "npub1qynykuy4ht0sg22wwwvtmcs893ghdx7qu59z74renmp7srfj2a7qnfedqd", "preview--x--field-notes--7qmw--69507d61de01"),
+    ] {
+        assert repo_name(prefix, name, life) == .Some(repo.clone()) // {prefix} {name}
+    }
+}

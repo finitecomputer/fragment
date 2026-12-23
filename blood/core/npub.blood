@@ -1,0 +1,83 @@
+/// Principals on the wire. Grants name an identity: the npub (NIP-19
+/// bech32) of the key it was made with, its name for good, even once that
+/// key is retired (docs/cloudflare-v1.md, decision 45). A person's is a
+/// key the registry makes and keeps at their first sign-in; an agent's,
+/// its fragment's. A key is 64 lowercase hex characters inside the
+/// platform and an npub in answers; requests may use either, and an npub
+/// a request names is an identity or the key of one (the registry tells
+/// which). An anonymous visitor is `anon:` plus 32 hex characters.
+namespace fragment.core.npub
+
+pub const ANON_PREFIX: str = "anon:"
+
+/// Whether `s` is an identity: an npub as `encode` writes one.
+pub fn is_identity(s: str) -> bool {
+    s.starts_with("npub1") && (parse(s) is .Some(hex) && encode(hex) == s)
+}
+
+/// The identity a new key makes: its npub.
+pub fn identity_of(hex_key: str) -> str {
+    encode(hex_key)
+}
+
+pub fn is_hex_key(s: str) -> bool {
+    s.len() == 64 && base.bytes(s).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// The npub of a 64-hex key.
+pub fn encode(hex_key: str) -> str {
+    assert is_hex_key(hex_key) // npub::encode takes a 64-hex key
+    let bytes = base.sure(try std.enc.hex_decode_vec(hex_key), "checked hex")
+    base.sure((try fragment.bech32.encode("npub", fragment.bech32.to_base32(bytes), .Bech32)), "npub is a valid hrp")
+}
+
+/// A principal as a request names it (npub or 64 hex) → 64 lowercase hex.
+pub fn parse(s: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(s)
+    if is_hex_key(lower) {
+        return .Some(lower)
+    }
+    let (hrp, data, variant) = (try fragment.bech32.decode(s)).ok()?
+    if hrp != "npub" || variant != fragment.bech32.Variant.Bech32 {
+        return .None
+    }
+    let bytes = (try fragment.bech32.from_base32(data)).ok()?
+    (if (bytes.len() == 32) { .Some(std.enc.hex_str(bytes)) } else { .None })
+}
+
+/// A Nostr secret key as an `nsec` (NIP-19) or 64 hex → 64 lowercase hex.
+pub fn secret_hex(s: str) -> Option<str> {
+    if is_hex_key(s) {
+        return .Some("$s")
+    }
+    let (hrp, data, variant) = (try fragment.bech32.decode(s)).ok()?
+    if hrp != "nsec" || variant != fragment.bech32.Variant.Bech32 {
+        return .None
+    }
+    let bytes = (try fragment.bech32.from_base32(data)).ok()?
+    (if (bytes.len() == 32) { .Some(std.enc.hex_str(bytes)) } else { .None })
+}
+
+/// A list as configuration names people (npubs or 64 hex, separated by
+/// commas or whitespace) → each as 64 lowercase hex: a key, or the key an
+/// identity was made with. The first entry that is neither is the error.
+pub fn parse_list(s: str) -> Vec<str> fails { base.Oops } {
+    let keys = Vec<str>.new()
+    for e in base.split_where(s, { c => c == ',' || std.text.is_whitespace(c) }) {
+        if !e.is_empty() {
+            keys.push(parse(e) ?? fail base.oops("${base.quoted(e)} is not an npub or a 64-hex key"))
+        }
+    }
+    keys
+}
+
+/// How a principal appears in answers: an npub for a key, and an
+/// identity or an anonymous visitor as it is.
+pub fn display(principal: str) -> str {
+    if is_hex_key(principal) {
+        encode(principal)
+    } else {
+        "$principal"
+    }
+}
+

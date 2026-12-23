@@ -1,0 +1,181 @@
+/// Vectors for gzip and raw deflate. The rows are streams the Rust crate
+/// `flate2` 1.1.11 wrote or that were broken afterwards, each with what that
+/// crate read from it: a length and a CRC-32, or its words.
+///
+/// The larger comparison these rows were picked from ran outside this
+/// repository: 43,000 members and as many raw streams.
+namespace fragment.formats.flate.flate_tests
+
+priv struct Row { bytes: str, bound: u64, says: str }
+
+priv fn read_as(got: [u8]) -> str {
+    let crc = std.hash.crc32(got)
+    "${got.len()} ${std.enc.hex_str([(crc >> 24).to_u8(), (crc >> 16 & 255).to_u8(), (crc >> 8 & 255).to_u8(), (crc & 255).to_u8()])}"
+}
+
+priv fn hex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) catch { _ => [] } }
+
+/// Members, each with the bound it is read under.
+priv const MEMBERS: [Row; 58] = [
+    Row { bytes: "1f8b44180000000000ff61206e616d652e74787400736169640003000000000000000000", bound: 1048576, says: "invalid gzip header" },
+    Row { bytes: "1f8b08140000000000ff1600fa79e86d7f3f81baf28454a32a945c829e6155d6dc45736169640003000000000000000000", bound: 0, says: "0 00000000" },
+    Row { bytes: "1f8b08020000000002ff12abcbd365db50e499fc38772500ca2219090a000000", bound: 1048576, says: "corrupt gzip stream does not have a matching checksum" },
+    Row { bytes: "1f8b080400000000008f02005e4103000000000000000000", bound: 0, says: "0 00000000" },
+    Row { bytes: "1f8b080a0000000000ff61206e616d652e74787400310a03000000000000000000", bound: 2, says: "0 00000000" },
+    Row { bytes: "1f8b08000000000000ff03000000010000000000", bound: 1048576, says: "corrupt gzip stream does not have a matching checksum" },
+    Row { bytes: "1f8b08000008000000ff63600003007edf6c9d07000000", bound: 1048576, says: "7 9d6cdf7e" },
+    Row { bytes: "1f8b08020000000000ff91c903000000", bound: 1, says: "corrupt gzip stream does not have a matching checksum" },
+    Row { bytes: "1f8b08040000000004ff210097693fcf9364c280caac794a0fbab2c9ac6cd8964f222a8b60a4802d8f1a7d722c03000000000000000000", bound: 1048576, says: "0 00000000" },
+    Row { bytes: "1f8b08080000000000ff61206e616d652e74787400b3f908001c99978f02000000", bound: 2, says: "2 f890a98a" },
+    Row { bytes: "1f8b08180000000000ff61206e616d652e7478740073616964006362606060020051c5ec5205000000a84cb437999560f1676c8ff19c37bc104502", bound: 1048576, says: "5 52ecc551" },
+    Row { bytes: "1f8b08060000000000ff010069bada03000100000000000000", bound: 2, says: "corrupt gzip stream does not have a matching checksum" },
+    Row { bytes: "1f8b08100000000000ff7361696400636000034600ffef251208000000", bound: 2, says: "2 41d912ff" },
+    Row { bytes: "1f8b08080000000000ff61206e616d652e7478740063646260610422002d99acf108000000", bound: 1048576, says: "corrupt gzip stream does not have a matching checksum" },
+    Row { bytes: "1f8b08100000000004ff7361696400010a00f5ff8c5e3764a74f68675fe4f2a226a20a000000", bound: 1048576, says: "10 a226a2f2" },
+    Row { bytes: "1f8b080c0000000000ff0c005d57b98b506aaff197af128861206e616d652e747874000b7afaecc3f79afeb40e0088d42fe509004000", bound: 6, says: "6 542e67a9" },
+    Row { bytes: "1f8b08180000000000ff61206e616d652e74", bound: 1048576, says: "unexpected end of file" },
+    Row { bytes: "1f8b08180000000000ff61206e616d252e74787400736169640003000000000000000000", bound: 0, says: "0 00000000" },
+    Row { bytes: "1f8b08000000000000ff03000000000000", bound: 1048576, says: "unexpected end of file" },
+    Row { bytes: "1f8b08100000000002ff7361696400cb778deaec997d4375fb64a96f3f6b0fefe06e13003d2ca32212000000", bound: 1048576, says: "corrupt deflate stream" },
+    Row { bytes: "1f8b08100000000000ff736169640025c003b242010000c0be6ddb36b26dd7bbff519a6937149a9a619639e659", bound: 1048576, says: "incomplete deflate stream" },
+    Row { bytes: "1f8bc1140000000004ff1a008eb4b4ffa534c260e26b040700d439c170558e6d89caac80e94e736169640003000000000000000000", bound: 1048576, says: "invalid gzip header" },
+    Row { bytes: "1f8b08140000000000ff11004a5e20d9ce1ed050b692e46a960d14eba07361696400fbce112aab7ee6c05cdf0b3d995701bd02ce3f0d0000003f7c", bound: 1048576, says: "13 3fce02bd" },
+    Row { bytes: "1f8b080800000000fdff61206e616d652e7478740003000000000000000000", bound: 1048576, says: "0 00000000" },
+    Row { bytes: "1f8b08100000000000ff7361696400358cc10d004008c228fb0f", bound: 90, says: "incomplete deflate stream" },
+    Row { bytes: "1f8b08000000000000ff030000000000000000001421d25d679875b77f81db6f9064e3b6c731fc863b0fdc57b0f1", bound: 0, says: "0 00000000" },
+    Row { bytes: "1f8b08050000000000ff0e006335cc2856b3a3e765ed9f7342a503000000000000000000", bound: 1048576, says: "0 00000000" },
+    Row { bytes: "1f8b08040000000002ff3d001fe58c797aa8aa5cb65b41319498889caa03000000000000000000", bound: 1048576, says: "unexpected end of file" },
+    Row { bytes: "1f8b08020000000004ff940c63c86260646202128c0c0c4c8c8c0c4c4c00f74e126412000000", bound: 18, says: "18 30ebfa70" },
+    Row { bytes: "1f8b60100000000004ff7361696400010000ffff0000000000000000", bound: 2, says: "invalid gzip header" },
+    Row { bytes: "1f8b08000000000000ff030000000000000000", bound: 1048576, says: "unexpected end of file" },
+    Row { bytes: "1f8b081c0000000002ff000061206e616d652e74787400736169640003000000000000000001", bound: 0, says: "0 00000000" },
+    Row { bytes: "1f8b08420000000000ff1a0042b389a4b8e7eb9a3b9db14b2c58da77bfa8865bfb7394d4f0047361696400d73d636000034646007915158809000000", bound: 1048576, says: "invalid gzip header" },
+    Row { bytes: "", bound: 1319, says: "unexpected end of file" },
+    Row { bytes: "1f9308080000000000ff61206e616d652e7478740003000000000000000000", bound: 1048576, says: "invalid gzip header" },
+    Row { bytes: "1f8b08000000000004ff34000000000000000000", bound: 1048576, says: "corrupt deflate stream" },
+    Row { bytes: "1f8b08000000000004ff011100e6ffb0a058d8dca9ffb3a66f72ebbd77d42a2a833c73c711000000", bound: 1048576, says: "corrupt deflate stream" },
+    Row { bytes: "1f8b08000000000000ff6364626062646464606062006246064626262002b2199980082c0166", bound: 1048576, says: "incomplete deflate stream" },
+    Row { bytes: "1f8b08140000000000ff0500cb0e594c3b7361696400015d03a2fc347fe667eb098b6add0e", bound: 1048576, says: "incomplete deflate stream" },
+    Row { bytes: "1f8b081a0000000004ff61206e616d652e747874007361696400464b010e00f1ff0000000000000001010101010101e38492560e000000", bound: 1048576, says: "14 569284e3" },
+    Row { bytes: "1f8b08020000000002ff12ab03000000000000000000", bound: 1048576, says: "0 00000000" },
+    Row { bytes: "1f8b080c0000000000ff0400cf2e87cf61206e616d652e747874000300000000000000000053ea29cd5572", bound: 1048576, says: "0 00000000" },
+    Row { bytes: "1f8b08040000000002ff0000636462606404", bound: 1048576, says: "incomplete deflate stream" },
+    Row { bytes: "1f8b08060000000002ff13002ef5d856b0691dc3cf05f1326244a4530fed1f2e9c03000000000000000000", bound: 1, says: "0 00000000" },
+    Row { bytes: "1f8b080a0000000000ff61206e616d652e74787400310a636000034630000012b02a2e0d0000002567d8", bound: 1048576, says: "13 2e2ab012" },
+    Row { bytes: "1f8b08060000000004ff2400d5b66cf04722816522e7cf45c6dead8597b585df0c19802940367e59d9b944a9740c057ed51303000000000000000000", bound: 1048576, says: "0 00000000" },
+    Row { bytes: "1f8b08120000000002ff7361696400a4c503000000000000000000a16823cc01b72cd33d5624dd", bound: 1048576, says: "0 00000000" },
+    Row { bytes: "1f8b08120000000000ff73617964008dd463600003460860620200d5a0670210000000", bound: 0, says: "0 00000000" },
+    Row { bytes: "1f8b081e0000000000ff150048fc52d6785f4b9094e0fcce7c1164a7d404afca4b61206e616d652e7478740073616964008a1503000000000000000000", bound: 1048576, says: "0 00000000" },
+    Row { bytes: "1f8b08160000000000ff0b00459362d57d88e84674bb2473616964002fdc03000000000000000000", bound: 1048576, says: "0 00000000" },
+    Row { bytes: "1f8b081c0024000000ff110099fe44e7c5d1401dadaaf142fb678a0b3c61206e616d652e74787400736169640063600002001df722c605000000", bound: 1048576, says: "5 c622f71d" },
+    Row { bytes: "1f8b08100000000000ff73616964002dac810d00400c01efec3ff4d37c23120ae805c424c422d3f15b966d689a454a73ec83e1ba5c7b3b5ccd07aa104f7459000000", bound: 1048576, says: "corrupt deflate stream" },
+    Row { bytes: "1f8b081a0000000000ff61206e616d652e747874007361696400409c03000000000000000000", bound: 0, says: "0 00000000" },
+    Row { bytes: "1f8b08000000000004ff950c010000ffff0000000000000000", bound: 1048576, says: "corrupt deflate stream" },
+    Row { bytes: "1f8b08160000000000ff2700735aa67fd1debfc524c8a32b7efbd5cee244bdfb102a2c988d66cc8320c05993f83f3a86ff", bound: 0, says: "0 00000000" },
+    Row { bytes: "1f8b080e0000000004ff0800b3a47940b5e68f6661206e616d652e74787400aef8010000ffff0000000000000000b2d9ef10dbb87798105e700a1b58a724c821", bound: 1, says: "0 00000000" },
+    Row { bytes: "1f8b081e0000000002ff1c00da1547dc49991de155ed9128bee6363fa6622463bc3bb61b88cfe61761206e616d652e747874007361696400eb", bound: 0, says: "0 00000000" },
+    Row { bytes: "1f8b080e0000000002ff02002ad761206e616d652e74787400d6d003000000000000000000", bound: 1048576, says: "0 00000000" },
+]
+
+/// Raw streams, each with the size of the pieces it comes in.
+priv const STREAMS: [Row; 20] = [
+    Row { bytes: "33ceee6adc79d0e3bcd6e6eb13acd801", bound: 4969, says: "14 c2d6b7d7" },
+    Row { bytes: "03", bound: 1458, says: "incomplete deflate stream" },
+    Row { bytes: "0300", bound: 4293, says: "0 00000000" },
+    Row { bytes: "0304", bound: 1358, says: "0 00000000" },
+    Row { bytes: "030000571e8f04232e1f36af9cfed9819cff92b78a8c02f8066ec0f0837a", bound: 400, says: "failed to write whole buffer" },
+    Row { bytes: "0b00", bound: 4080, says: "incomplete deflate stream" },
+    Row { bytes: "2300", bound: 3325, says: "incomplete deflate stream" },
+    Row { bytes: "015500aaff11a4e208b15f2aff2872badbe6ab87a8d83ad22fb6223aee88b8202f68ab0b43ffb8c4fddd6d2caf8a06ca0c5458c63720f2d39b09ea4df9bbcf9bbb1d27de528fbbf9bcca07a1ca4ceb6413784aa01693629e6621", bound: 777, says: "85 5e1c45ac" },
+    Row { bytes: "01", bound: 2541, says: "incomplete deflate stream" },
+    Row { bytes: "0300", bound: 532, says: "0 00000000" },
+    Row { bytes: "0300", bound: 2577, says: "0 00000000" },
+    Row { bytes: "0700", bound: 189, says: "corrupt deflate stream" },
+    Row { bytes: "0300fd2c8f773e58fe2344fd3e7366fb29879c87313de7188e2d681c6c", bound: 2193, says: "failed to write whole buffer" },
+    Row { bytes: "0300", bound: 3406, says: "0 00000000" },
+    Row { bytes: "636060626060600200", bound: 2700, says: "7 09a2ed32" },
+    Row { bytes: "335fbb7a7a2c00e858052bcd5e5ce9e4c9fb1403cc80520859", bound: 2584, says: "failed to write whole buffer" },
+    Row { bytes: "010000ffff79417766c0d1b228dd57c0fabb5985b9dd1fac3b51e8b4f370f22b3d", bound: 1660, says: "failed to write whole buffer" },
+    Row { bytes: "010200ffff", bound: 1511, says: "corrupt deflate stream" },
+    Row { bytes: "25c0850d8030000030dcdd65ffdf49421b45bf9884948c9c82928ada86968e9e8191899985958d9d83938b9b879710c207", bound: 3855, says: "corrupt deflate stream" },
+    Row { bytes: "25c0070d0130080030f6877fc324b4116d30596c0e97c72729", bound: 4910, says: "corrupt deflate stream" },
+]
+
+test "members read, and are refused, as the crate does" {
+    for row in MEMBERS {
+        let said = try { read_as(fragment.formats.flate.gz_decode(hex(row.bytes), row.bound)?) } catch { e => e.says.clone() }
+        assert said == row.says
+    }
+}
+
+/// Whether an answer is why nothing was read, and not a length and a checksum.
+priv fn refusal(said: str) -> bool { said.byte(0) > '9' }
+
+priv fn unpacked(packed: [u8], piece: u64, max: u64) -> Vec<u8> fails { fragment.formats.flate.Error } {
+    let out: Vec<u8> = []
+    let d = fragment.formats.flate.Inflate.new(max)
+    let at: u64 = 0
+    while at < packed.len() {
+        let end = std.num.min(at + piece, packed.len())
+        d.write(packed[at..end], mut out)?
+        at = end
+    }
+    d.finish(mut out)?
+    out
+}
+
+test "raw streams read, or are refused, as by the crate, whole and a byte at a time" {
+    let wrong = ""
+    for row in STREAMS {
+        for piece in [row.bound, 1u64, 7] {
+            let said = try { read_as(unpacked(hex(row.bytes), piece, 1_048_576)?) } catch { e => e.says.clone() }
+            // both refuse a cut or a broken stream, not always in the same words
+            if refusal(said) && refusal(row.says) { continue }
+            if said != row.says { wrong.push("${row.bytes} by ${piece}: ${said}, not ${row.says}
+") }
+        }
+    }
+    assert wrong == ""
+}
+
+priv fn sample(n: u64, spread: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let seed: u32 = 3
+    for _ in 0..n {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345)
+        out.push((seed >> 16 & spread).to_u8())
+    }
+    out
+}
+
+test "what is packed unpacks, at every level and in any pieces" {
+    for n in [0u64, 1, 300, 70_000, 200_000] {
+        for spread in [3u32, 255] {
+            let data = sample(n, spread)
+            for level in [0u8, 1, 6, 9] {
+                let gz = fragment.formats.flate.gz_encode(data, level)
+                assert try { fragment.formats.flate.gz_decode(gz, 1_048_576)? == data } catch { _ => false }
+                let raw = fragment.formats.flate.deflate(data, level)
+                for piece in [4_194_304u64, 1_000] {
+                    assert try { unpacked(raw, piece, n)? == data } catch { _ => false }
+                }
+            }
+        }
+    }
+}
+
+test "a member's header and trailer are the crate's" {
+    let gz = fragment.formats.flate.gz_encode(b"abc", fragment.formats.flate.FAST)
+    assert gz[..10] == [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 255]
+    assert gz[gz.len() - 8..] == [0xc2, 0x41, 0x24, 0x35, 3, 0, 0, 0]
+    assert fragment.formats.flate.gz_encode(b"abc", fragment.formats.flate.DEFAULT)[8] == 0
+    assert fragment.formats.flate.gz_encode(b"abc", fragment.formats.flate.BEST)[8] == 2
+}
+
+test "no more than the bound is unpacked" {
+    let data = sample(5_000, 3)
+    let gz = fragment.formats.flate.gz_encode(data, 6)
+    assert try { fragment.formats.flate.gz_decode(gz, 4_999)? == data[..4_999] } catch { _ => false }
+    let said = try { let _ = unpacked(fragment.formats.flate.deflate(data, 6), 100, 4_999)?; "read" } catch { e => e.says.clone() }
+    assert said == "more than 4999 bytes"
+}

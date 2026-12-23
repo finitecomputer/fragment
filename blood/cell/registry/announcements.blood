@@ -1,0 +1,41 @@
+/// Operator-published broadcast announcements (`/api/admin/notifications`),
+/// stored once in the Registry and merged into `GET /api/notices` per person
+/// (filtered by audience and join time, with per-person read/dismiss acks kept
+/// in each person's `PrincipalCell`).
+namespace fragment.cell.registry.announcements
+
+/// `POST /announcements/new`: an operator creates a broadcast announcement.
+@derive(std.Json, shape.Serde)
+pub struct AnnouncementNew {
+    pub by: str,
+    pub announcement: fragment.proto.notice.AnnouncementCreate,
+}
+
+pub const AnnouncementNew.PATH: str = "/announcements/new"
+impl fragment.cell.registry.calls.Call<fragment.proto.notice.Announcement> for AnnouncementNew {
+    fn path(_c: Self) -> str { AnnouncementNew.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.notice.Announcement) -> fragment.proto.notice.Announcement fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /announcements/list`: newest announcements (active and retracted).
+@derive(std.Json, shape.Serde)
+pub struct AnnouncementListCall {}
+
+pub const AnnouncementListCall.PATH: str = "/announcements/list"
+impl fragment.cell.registry.calls.Call<fragment.proto.notice.AnnouncementList> for AnnouncementListCall {
+    fn path(_c: Self) -> str { AnnouncementListCall.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.notice.AnnouncementList) -> fragment.proto.notice.AnnouncementList fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /announcements/retract`: retract an announcement so no one sees it.
+@derive(std.Json, shape.Serde)
+pub struct AnnouncementRetract {
+    pub by: str,
+    pub id: str,
+}
+
+pub const AnnouncementRetract.PATH: str = "/announcements/retract"
+impl fragment.cell.registry.calls.Call<fragment.proto.notice.Announcement> for AnnouncementRetract {
+    fn path(_c: Self) -> str { AnnouncementRetract.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.notice.Announcement) -> fragment.proto.notice.Announcement fails { fragment.cell.error.CellError } { answer }
+}

@@ -1,0 +1,1971 @@
+/// What every coding agent's CLI runtime shares (FIN-1224): the person's
+/// own unmodified CLI (Claude Code, Codex, Antigravity), installed by its
+/// maker's own installer into their `/data` when they press Install on a
+/// turn's card, signed in with their own plan, and driven over its own
+/// wire. The bridge never sits between it and its maker: no proxy, no
+/// base URL, no key. What differs between them is each one's `Wire`: how
+/// it is started, what it is told and what it says, how it is stopped, and
+/// how it signs in.
+///
+/// - **A session per agent and chat**, and per room of a chat
+///   (`TurnStart::conversation`), each its own process, started for its
+///   first turn, resuming the session its CLI kept (in `/data`, so a save
+///   carries it), and stopped once idle. A chat's `/new` starts its next.
+/// - **A turn** is one user message. Its text streams as drafts, each text
+///   block is a reply part, each tool call's result a step with its call's
+///   id, and its end its end.
+/// - **No technical approvals** (Paul, 2026-10-14): tools run with
+///   permissions bypassed. A question the CLI asks its person is a card.
+/// - **Stop** is the CLI's own interrupt, which stops the running tool
+///   too; never a lone kill (its tools run in process groups of their own,
+///   and would outlive it).
+namespace fragment.bridge.runtime.cli
+
+/// The sessions a computer keeps a CLI running for at once, at most: each
+/// is a process of a few hundred MB; past this a turn is refused saying
+/// so, and an idle one frees its place within `CliConfig::idle`.
+pub const SESSIONS_MAX: u64 = 8
+
+/// What a line of the CLI's stderr keeps, at most, for a turn's error.
+priv const STDERR_TAIL_MAX_BYTES: u64 = 2 * 1024
+
+/// How long a session's process is given to exit once its input closes,
+/// before it is killed (its tools are stopped by its interrupt first).
+priv const EXIT_GRACE_MS: u64 = 1_000
+
+/// How long a turn the bridge let go of is given to end on its process
+/// once interrupted (`retire_turn`), before the process is replaced: an
+/// interrupt answers within a second or two (the spike), and the next turn
+/// waits on it.
+pub const DRAIN_MS_DEFAULT: u64 = 10_000
+
+/// An install runs at most this long; past it, it is stopped and the turn
+/// says so. Each maker's takes about a minute.
+pub const INSTALL_MS_MAX: u64 = 600_000
+
+/// The card a turn asks with when its CLI is not installed: its id on the
+/// turn, and its two options.
+pub const INSTALL_CARD: str = "install"
+pub const INSTALL_YES: str = "install"
+pub const INSTALL_NO: str = "not-now"
+
+pub struct CliConfig {
+    /// The unmodified CLI, as its maker publishes it: the person's own
+    /// install, which this image does not ship (docs/computers.md).
+    pub bin: str,
+    /// Its `HOME`: the person's, where its maker's installer put it and
+    /// what it writes beside it (its versions as it updates), so the agent
+    /// runs the same CLI its person installed.
+    pub home: str,
+    /// Its own folder (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, Antigravity's
+    /// `~/.gemini`): the person's login and settings, and the sessions it
+    /// keeps, under `/data` (the person's own, in `home`, so a sign-in in
+    /// their terminal signs the agent in).
+    pub config_dir: str,
+    /// Each agent's working directory is `<work_dir>/<agent fragment>`.
+    pub work_dir: str,
+    /// Where the runtime keeps each chat's `/new` count (`sessions.json`),
+    /// and what else its wire keeps of its sessions.
+    pub state_dir: str,
+    /// Its model; none: the account's own default.
+    pub model: Option<str>,
+    /// A session's process stops after this long with no turn.
+    pub idle: u64,
+    /// How long a turn let go of is given to end on its process before the
+    /// process is replaced (`retire_turn`; `DRAIN_MS_DEFAULT`).
+    pub drain: u64,
+    /// The user and group it runs as (`uid`, `gid`): the agents' own, never
+    /// root. None: the bridge's.
+    pub run_as: Option<(u32, u32)>,
+    /// What installs it, run by `sh -c` when its person presses Install on
+    /// a turn's card, as `run_as` with `home` its home: its maker's own
+    /// installer. None: a turn says it is not installed
+    /// (`Words::not_installed`), and offers nothing.
+    pub installer: Option<str>,
+}
+
+/// What a CLI's runtime says, in its own words.
+pub struct Words {
+    /// What its person calls it ("Claude Code").
+    pub product: str,
+    /// Its sessions, as "too many … conversations" names them.
+    pub conversations: str,
+    /// Its environment variable naming its own folder
+    /// (`CliConfig::config_dir`); none: it finds it in its `HOME`.
+    pub config_env: Option<str>,
+    /// What a turn says when its computer has no CLI and nothing installs it.
+    pub not_installed: str,
+    /// The install card's words.
+    pub install_ask: str,
+    /// A late Install's reply when its card's turn was asked nothing in
+    /// words (a file alone, a routine): installed, it asks what to do.
+    pub installed_ready: str,
+    /// The turn's reply when its person says not now (or lets the card expire).
+    pub not_now: str,
+    /// Its installer's maker, as the install's step names it ("Anthropic").
+    pub maker: str,
+    /// The step a sign-in done adds ("Signed in to Claude").
+    pub signed_in: str,
+}
+
+/// How a sign-in ended, or was cut.
+pub enum SignIn {
+    Done,
+    /// The turn ends so.
+    Ended(fragment.bridge.records.Outcome),
+    /// The turn was let go of: it says nothing more.
+    LetGo,
+}
+
+/// What differs between the CLIs: how each is started, told a turn, read,
+/// stopped, asked and signed in. What it keeps of a running process
+/// (Codex's thread, say) is its part of `Wired`. Rust's was a trait; a
+/// trait's method may use no service here, so it is the three wires there
+/// are, and each function below asks the one it is.
+pub enum Wire {
+    Claude,
+    Codex { it: fragment.bridge.runtime.codex.CodexWire },
+    Antigravity { it: fragment.bridge.runtime.antigravity.AntigravityWire },
+}
+
+/// What each wire keeps of a running process: its own part, the others'
+/// empty.
+@derive(Default)
+pub struct Wired {
+    pub codex: fragment.bridge.runtime.codex.Live,
+    pub antigravity: fragment.bridge.runtime.antigravity.Live,
+}
+
+/// Lets go what it holds.
+pub fn Wire.free(move me: Wire) {
+    match move me {
+        .Claude => {}
+        .Codex { it } => it.free(),
+        .Antigravity { it } => it.free(),
+    }
+}
+
+/// Its runtime's name, as `agent.json` names it; its log events' prefix.
+pub fn Wire.name(me: Wire) -> str {
+    match me {
+        .Claude => fragment.bridge.runtime.claude.NAME,
+        .Codex { it: _ } => fragment.bridge.runtime.codex.NAME,
+        .Antigravity { it: _ } => fragment.bridge.runtime.antigravity.NAME,
+    }
+}
+
+pub fn Wire.words(me: Wire) -> Words {
+    match me {
+        .Claude => fragment.bridge.runtime.claude.words(),
+        .Codex { it: _ } => fragment.bridge.runtime.codex.words(),
+        .Antigravity { it: _ } => fragment.bridge.runtime.antigravity.words(),
+    }
+}
+
+/// The variables of the bridge's own environment it never gets: any that
+/// would change whom it signs in as, where it calls, or what it does
+/// (the person's own plan, unmodified), and the bridge's.
+pub fn Wire.withheld(me: Wire, name: str) -> bool {
+    match me {
+        .Claude => fragment.bridge.runtime.claude.withheld(name),
+        .Codex { it: _ } => fragment.bridge.runtime.codex.withheld(name),
+        .Antigravity { it: _ } => fragment.bridge.runtime.antigravity.withheld(name),
+    }
+}
+
+/// A session's id and whether it resumes one its CLI kept: of the
+/// agent, its chat and the chat's `/new` count (`generation`).
+priv fn Wire.session(me: Wire, cfg: CliConfig, cwd: str, agent: str, chat: str, generation: u64) -> (str, bool) needs { bridge.All } {
+    match me {
+        .Claude => fragment.bridge.runtime.claude.session(cfg, cwd, agent, chat, generation),
+        .Codex { it } => it.session(agent, chat, generation),
+        .Antigravity { it } => it.session(agent, chat, generation),
+    }
+}
+
+/// What an agent's sessions start with (its model and effort).
+priv fn Wire.flags(me: Wire, cfg: CliConfig, agent: fragment.bridge.runtime.Agent) -> fragment.bridge.runtime.ClaudeSettings {
+    match me {
+        .Claude => fragment.bridge.runtime.claude.flags(cfg, agent),
+        .Codex { it: _ } | .Antigravity { it: _ } => fragment.bridge.runtime.ClaudeSettings { model: cfg.model.clone(), effort: .None },
+    }
+}
+
+/// The agent's working directory, made ready for its CLI.
+priv fn Wire.prepare(me: Wire, cwd: str, agent: fragment.bridge.runtime.Agent, run_as: Option<(u32, u32)>) needs { bridge.All } fails { os.Error } {
+    match me {
+        .Claude => fragment.bridge.runtime.claude.prepare(cwd, agent, run_as)?,
+        .Codex { it: _ } | .Antigravity { it: _ } => prepare_agents_md(cwd, agent, run_as)?,
+    }
+}
+
+/// The CLI's arguments for session `id`, resuming it or naming it new.
+priv fn Wire.args(me: Wire, cfg: CliConfig, id: str, resume: bool, flags: fragment.bridge.runtime.ClaudeSettings) -> Vec<str> {
+    match me {
+        .Claude => fragment.bridge.runtime.claude.args(cfg, id, resume, flags),
+        .Codex { it: _ } => fragment.bridge.runtime.codex.args(),
+        .Antigravity { it: _ } => fragment.bridge.runtime.antigravity.args(),
+    }
+}
+
+/// What it keeps of a process started for session `id`.
+priv fn Wire.opened(me: Wire, cwd: str, id: str, resume: bool, flags: fragment.bridge.runtime.ClaudeSettings) -> Wired {
+    match me {
+        .Claude => Wired.default(),
+        .Codex { it } => Wired { codex: it.opened(cwd, id, resume, flags), ..Wired.default() },
+        .Antigravity { it } => Wired { antigravity: it.opened(cwd, id, resume, flags), ..Wired.default() },
+    }
+}
+
+/// What it is told as it starts, before any turn (a handshake): why
+/// it will not run, if it will not (its process is killed, and the
+/// turn ends saying so).
+priv fn Wire.hello(me: Wire, mut p: Proc) needs { bridge.All } fails { base.Oops } {
+    match me {
+        .Claude => {}
+        .Codex { it } => it.hello(mut p)?,
+        .Antigravity { it } => it.hello(mut p)?,
+    }
+}
+
+/// A turn's message, told.
+priv fn Wire.tell(me: Wire, mut p: Proc, message: str) needs { bridge.All } fails { os.Error } {
+    match me {
+        .Claude => fragment.bridge.runtime.claude.tell(mut p, message)?,
+        .Codex { it: _ } => fragment.bridge.runtime.codex.start_turn(mut p, message)?,
+        .Antigravity { it: _ } => fragment.bridge.runtime.antigravity.start_turn(mut p, message)?,
+    }
+}
+
+/// One line of its output, for its running turn if any (`t` holds one, or
+/// none): what it means to the bridge, sent; true once the turn ended. A
+/// line that says it started sets `Proc.started` (and clears the turn's
+/// kept message).
+priv fn Wire.on_line(me: Wire, mut t: Vec<Turn>, v: std.json.Value, mut p: Proc, events: chan.Queue<fragment.bridge.runtime.Event>) -> bool needs { bridge.All } {
+    match me {
+        .Claude => fragment.bridge.runtime.claude.on_line(mut t, v, mut p, events),
+        .Codex { it: _ } => fragment.bridge.runtime.codex.on_line(mut t, v, mut p, events),
+        .Antigravity { it: _ } => fragment.bridge.runtime.antigravity.on_line(mut t, v, mut p, events),
+    }
+}
+
+/// Its interrupt, the `n`th this session asked for.
+priv fn Wire.interrupt(me: Wire, mut p: Proc, n: u64) needs { bridge.All } {
+    match me {
+        .Claude => fragment.bridge.runtime.claude.interrupt(mut p, n),
+        .Codex { it: _ } => fragment.bridge.runtime.codex.interrupt(mut p),
+        .Antigravity { it: _ } => fragment.bridge.runtime.antigravity.send_cancel(mut p),
+    }
+}
+
+/// A line of its output while a turn let go of drains (`retire_turn`):
+/// true once it ends that turn. Nothing of it is the bridge's.
+priv fn Wire.drained(me: Wire, mut p: Proc, v: std.json.Value) -> bool needs { bridge.All } {
+    match me {
+        .Claude => fragment.bridge.runtime.claude.drained(v),
+        .Codex { it: _ } => fragment.bridge.runtime.codex.drained(mut p, v),
+        .Antigravity { it: _ } => fragment.bridge.runtime.antigravity.drained(mut p, v),
+    }
+}
+
+/// A card's answer (none: it expired), for its running turn.
+priv fn Wire.answer(me: Wire, mut t: Turn, mut p: Proc, prompt: str, option: Option<str>, words: Option<str>) needs { bridge.All } {
+    match me {
+        .Claude => fragment.bridge.runtime.claude.answer(mut t, mut p, prompt, option, words),
+        .Codex { it: _ } => fragment.bridge.runtime.codex.answer(mut t, mut p, prompt, option, words),
+        // it asks its person nothing on a card (the bridge offers it no forms)
+        .Antigravity { it: _ } => {}
+    }
+}
+
+/// Whether it is signed in, asked as its person.
+pub fn Wire.signed_in(me: Wire, cfg: CliConfig) -> bool needs { bridge.All } {
+    match me {
+        .Claude => fragment.bridge.runtime.claude.signed_in(me, cfg),
+        .Codex { it: _ } => fragment.bridge.runtime.codex.signed_in(me, cfg),
+        .Antigravity { it: _ } => fragment.bridge.runtime.antigravity.signed_in(me, cfg),
+    }
+}
+
+/// Its person signs it in from the turn's card.
+priv fn Wire.sign_in(me: Wire, cfg: CliConfig, turn: str, rx: chan.Queue<ToSession>, events: chan.Queue<fragment.bridge.runtime.Event>) -> SignIn needs { bridge.All } {
+    match me {
+        .Claude => fragment.bridge.runtime.claude.sign_in(me, cfg, turn, rx, events),
+        .Codex { it: _ } => fragment.bridge.runtime.codex.sign_in(me, cfg, turn, rx, events),
+        .Antigravity { it: _ } => fragment.bridge.runtime.antigravity.sign_in(me, cfg, turn, rx, events),
+    }
+}
+
+/// Its version, from what its `--version` said: a word of it (Claude Code's
+/// first, the others' last), at most 32 characters.
+priv fn Wire.version(me: Wire, said: str) -> str {
+    let words = base.words(said)
+    if words.is_empty() {
+        return ""
+    }
+    let i = match me {
+        .Claude => 0,
+        .Codex { it: _ } | .Antigravity { it: _ } => words.len() - 1,
+    }
+    base.first_chars(words[i], 32)
+}
+
+/// Each chat's `/new` count, by `agent|chat` (none: 0), kept in
+/// `<state_dir>/sessions.json`, written whole and renamed into place. A
+/// rollback takes it back with the sessions it names.
+priv struct Generations {
+    kept: Kept<u64>,
+}
+
+priv fn Generations.load(state_dir: str) -> Generations needs { bridge.All } {
+    Generations { kept: Kept.load<u64>(state_dir, "sessions.json") }
+}
+
+priv fn Generations.free(move me: Generations) {
+    let Generations { kept } = move me
+    kept.free()
+}
+
+priv fn Generations.of(me: Generations, key: str) -> u64 {
+    me.kept.get(key) ?? 0
+}
+
+priv fn Generations.bump(me: Generations, key: str) -> u64 needs { bridge.All } fails { os.Error } {
+    me.kept.change(key, { n => (n ?? 0) + 1 })?
+}
+
+/// A map the runtime keeps as JSON: none or unread, empty.
+priv fn kept_map<V: std.Json>(path: str) -> sorted.Map<str, V> needs { bridge.All } {
+    let .Ok(bytes) = try files.read(path) else { return sorted.Map.new() }
+    (try js.decode_bytes<sorted.Map<str, V>>(bytes)).ok() ?? sorted.Map.new()
+}
+
+/// Written whole, renamed into place.
+priv fn keep_map(path: str, bytes: [u8]) needs { bridge.All } fails { os.Error } {
+    let tmp = paths.with_extension(path, "json.tmp")
+    if paths.parent(path) is .Some(dir) {
+        files.create_dir_all(dir)?
+    }
+    files.write(tmp, bytes)?
+    files.rename(tmp, path)?
+}
+
+/// How many turns each session holds, by its number: Rust's counter of each
+/// (`Arc<AtomicUsize>`), in one place, so a `Lease` is a plain value.
+pub struct Leases { priv of: std.sync.Mutex<sorted.Map<u64, u64>> }
+
+pub fn Leases.new() -> Leases {
+    Leases { of: std.sync.Mutex.new(sorted.Map.new()) }
+}
+
+pub fn Leases.free(move me: Leases) {
+    let Leases { of } = move me
+    let _ = of.into_inner()
+}
+
+/// The turns the session `n` holds.
+priv fn Leases.held(me: Leases, n: u64) -> u64 {
+    me.of.with({ mut of => of.get(n) ?? 0 })
+}
+
+/// A session's hold on a turn sent to it, from its sending until the turn
+/// ends (its `Turn`, or the card asking to install the CLI, drops it): a
+/// session with none is idle, and may be stopped for another (`run`),
+/// never one a turn is on its way to.
+@derive(Copy)
+pub struct Lease { priv session: u64 }
+
+pub fn Lease.take(of: Leases, session: u64) -> Lease {
+    of.of.with({ mut of =>
+        let held = of.get(session) ?? 0
+        let _ = of.insert(session, held + 1)
+    })
+    Lease { session }
+}
+
+/// Rust runs this when the value goes; here its owner calls it, once.
+pub fn Lease.drop(me: Lease, of: Leases) {
+    of.of.with({ mut of =>
+        let left = (of.get(me.session) ?? 0).saturating_sub(1)
+        if left == 0 { let _ = of.remove(me.session) } else { let _ = of.insert(me.session, left) }
+    })
+}
+
+/// A session's task, as the bridge holds it: whose it is (its agent and
+/// chat), its sender, its number (its turns' leases: `Lease`), when it was
+/// last sent something, and whether the task ended.
+priv struct Session {
+    priv key: (str, str),
+    priv tx: chan.Queue<ToSession>,
+    priv n: u64,
+    priv used: u64,
+    priv ended: chan.Watch<bool>,
+}
+
+/// Its sender dropped: it stops its process and ends.
+priv fn Session.free(move s: Session) {
+    let Session { tx, ended, .. } = move s
+    tx.close()
+    tx.free()
+    ended.free()
+}
+
+/// What the bridge tells a session's task.
+pub enum ToSession {
+    Start(fragment.bridge.runtime.TurnStart, Lease),
+    Stop(str),
+    Answer { turn: str, prompt: str, option: Option<str>, words: Option<str> },
+    Forget(str),
+}
+
+/// What a run's sessions share (Rust cloned each into each of them).
+priv struct App {
+    wire: Wire,
+    cfg: CliConfig,
+    io: fragment.bridge.runtime.RuntimeIo,
+    generations: Generations,
+    leases: Leases,
+    jobs: task.Jobs<Job>,
+}
+
+priv fn App.free(move app: App) needs { bridge.All } {
+    let App { wire, io, generations, leases, jobs, .. } = move app
+    wire.free()
+    // its events' last sender is gone
+    io.events.close()
+    io.free()
+    generations.free()
+    leases.free()
+    jobs.free_with({ move j => drop_job(move j) })
+}
+
+/// Each place the Rust said `tokio::spawn`, with what its future captured.
+priv enum Job {
+    /// The session `n` of an agent in a chat, `ended` as it ends.
+    Session { agent: str, chat: str, n: u64, rx: chan.Queue<ToSession>, ended: chan.Watch<bool> },
+    /// A process's output, a line at a time, and the end of what it says of
+    /// its errors: one job for the two (the Rust has a task for each), since
+    /// a job here holds a thread for as long as the process idles, and the
+    /// pool has 254 of them for all the bridge does (driver_errands.blood).
+    Reads { out: child.Pipe, err: child.Pipe, to: chan.Queue<str>, tail: chan.Watch<str>, gone: chan.Watch<bool> },
+}
+
+priv fn did(app: App, move j: Job) needs { bridge.All } {
+    match move j {
+        .Session { agent, chat, n, rx, ended } => {
+            session(app, agent, chat, rx)
+            // what waited in it goes with it, its turns' leases too
+            app.leases.of.with({ mut of => let _ = of.remove(n) })
+            rx.close()
+            rx.free()
+            let _ = ended.set(true)
+            ended.free()
+        }
+        .Reads { out, err, to, tail, gone } => {
+            read_both(move out, err, to, tail, gone)
+            err.close()
+            to.free()
+            tail.free()
+            gone.free()
+        }
+    }
+}
+
+/// One never begun.
+priv fn drop_job(move j: Job) needs { bridge.All } {
+    match move j {
+        .Session { rx, ended, .. } => {
+            rx.free()
+            ended.free()
+        }
+        .Reads { out, err, to, tail, gone } => {
+            out.close()
+            err.close()
+            to.free()
+            tail.free()
+            gone.free()
+        }
+    }
+}
+
+/// The runtime's task: each command to its conversation's session.
+pub fn run(move wire: Wire, move cfg: CliConfig, move io: fragment.bridge.runtime.RuntimeIo) needs { bridge.All } fails { fragment.bridge.runtime.RuntimeError } {
+    let generations = Generations.load(cfg.state_dir)
+    let app = App { wire: move wire, cfg: move cfg, io: move io, generations: move generations, leases: Leases.new(), jobs: task.Jobs.new<Job>() }
+    scope {
+        let work = fork { app.jobs.run({ move j => did(app, move j) }) }
+        let sessions = Vec.new_linear<Session>()
+        take_commands(app, mut sessions)
+        // their senders dropped, they stop their processes and end; one
+        // still busy past a grace is cut, as the bridge's own end cuts it
+        for s in sessions {
+            s.tx.close()
+        }
+        app.jobs.close()
+        let until = clock.after(os.ms(EXIT_GRACE_MS + 1_000))
+        for s in sessions {
+            let _ = task.select({ mut w => if s.ended.is(true, w) || w.at(until) { .Some(()) } else { .None } })
+        }
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move work)
+        Vec.drain_with(move sessions, { move s => s.free() })
+    }
+    app.free()
+}
+
+priv fn take_commands(app: App, mut sessions: Vec<Session>) needs { bridge.All } {
+    let name = app.wire.name()
+    let turns: sorted.Map<str, (str, str)> = sorted.Map.new()
+    let sent = 0u64
+    // It can take a turn from its start: one it cannot run (no CLI, not
+    // signed in) ends saying why, never waits unclaimed.
+    let _ = app.io.events.send(.Connected(true))
+    // bounded by the bridge's life: one command per pass
+    loop {
+        let c: Option<fragment.bridge.runtime.Command> = task.select({ mut w =>
+            if app.io.shutdown.is(true, w) || app.io.shutdown.is_closed() { .Some(Option<fragment.bridge.runtime.Command>.None) } else { app.io.commands.poll(w) }
+        }) ?? break
+        let .Some(c) = c else { break }
+        let_go_ended(mut sessions)
+        turns.retain({ _, key => seat(sessions, key).is_some() })
+        let (key, said): ((str, str), Result<ToSession, fragment.bridge.runtime.TurnStart>) = match move c {
+            .Start(ts) => {
+                // a session per conversation: its chat, or a room of it
+                let key = (ts.agent.fragment.clone(), ts.conversation())
+                if seat(sessions, key).is_none() && sessions.len_linear() >= SESSIONS_MAX {
+                    // the least lately used of the idle ones stops for it (a
+                    // door's rooms are many, each a session): what its CLI
+                    // kept stays on disk, and its next turn resumes it. None
+                    // idle: refused, saying so.
+                    let .Some(old) = idlest(app.leases, sessions) else {
+                        let turn = ts.turn.clone()
+                        let why = "too many ${app.wire.words().conversations} conversations are open on this computer; try again in a few minutes"
+                        let _ = app.io.events.send(.End { turn, outcome: .Error(why) })
+                        continue
+                    }
+                    fragment.bridge.log.event("$name.evicted", js.obj([("for", js.of(ts.turn))]))
+                    evict(mut sessions, old)
+                }
+                let _ = turns.insert(ts.turn.clone(), key.clone())
+                (key, .Err(ts))
+            }
+            .Stop { turn } => match turns.get(turn) {
+                .Some(key) => (key, .Ok(ToSession.Stop(turn))),
+                .None => continue,
+            },
+            .Answer { turn, prompt, option, words, .. } => match turns.get(turn) {
+                .Some(key) => (key, .Ok(ToSession.Answer { turn, prompt, option, words })),
+                .None => continue,
+            },
+            .Forget { turn } => match turns.remove(turn) {
+                .Some(key) => (key, .Ok(ToSession.Forget(turn))),
+                .None => continue,
+            },
+            // the CLI never waits on words mid-turn (it asks in a reply, and
+            // the answer is the next turn), and its menu has no aside.
+            .Tell { .. } | .Aside { .. } => continue,
+        }
+        sent += 1
+        let i = match seat(sessions, key) {
+            .Some(i) => i,
+            .None => {
+                sessions.push_linear(opened(app, key, sent))
+                sessions.len_linear() - 1
+            }
+        }
+        sessions[i].used = sent
+        // a turn's lease is taken as it is sent, before its session can
+        // read it: no idle session has one on its way
+        let m = match move said {
+            .Ok(m) => m,
+            .Err(ts) => ToSession.Start(ts, Lease.take(app.leases, sessions[i].n)),
+        }
+        let _ = sessions[i].tx.send(m)
+    }
+}
+
+/// Where the session of `key` is among them.
+priv fn seat(sessions: Vec<Session>, key: (str, str)) -> Option<u64> {
+    for i in 0..sessions.len_linear() {
+        if sessions[i].key.0 == key.0 && sessions[i].key.1 == key.1 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Those whose task ended, dropped.
+priv fn let_go_ended(mut sessions: Vec<Session>) {
+    let i = 0u64
+    while i < sessions.len_linear() {
+        if !sessions[i].tx.is_closed() {
+            i += 1
+            continue
+        }
+        match (try sessions.swap_remove(i)) {
+            .Ok(s) => s.free(),
+            .Err(_) => {}
+        }
+    }
+}
+
+/// The least lately used of those with no turn.
+priv fn idlest(leases: Leases, sessions: Vec<Session>) -> Option<u64> {
+    let found: Option<(u64, u64)> = .None
+    for i in 0..sessions.len_linear() {
+        let used = sessions[i].used
+        if leases.held(sessions[i].n) == 0 && (found is .None || (found is .Some(f) && used < f.0)) {
+            found = .Some((used, i))
+        }
+    }
+    found.map({ move f => f.1 })
+}
+
+/// Its sender dropped, it stops its process and ends.
+priv fn evict(mut sessions: Vec<Session>, i: u64) needs { bridge.All } {
+    match (try sessions.swap_remove(i)) {
+        .Ok(old) => {
+            old.tx.close()
+            let until = clock.after(os.ms(EXIT_GRACE_MS + 1_000))
+            let _ = task.select({ mut w => if old.ended.is(true, w) || w.at(until) { .Some(()) } else { .None } })
+            old.free()
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn opened(app: App, key: (str, str), n: u64) -> Session {
+    let tx = chan.Queue.new<ToSession>(16)
+    let ended = chan.Watch.new(false)
+    app.jobs.go(.Session { agent: key.0.clone(), chat: key.1.clone(), n, rx: tx.share(), ended: ended.share() })
+    Session { key: key.clone(), tx: move tx, n, used: n, ended: move ended }
+}
+
+/// A session's CLI, while it runs, and what its wire keeps of it (`wire`).
+pub struct Proc {
+    pub child: child.Child,
+    pub stdin: child.Pipe,
+    priv lines: chan.Queue<str>,
+    priv stderr: chan.Watch<str>,
+    /// Set as it is let go: what reads its output ends, whoever still
+    /// holds it open.
+    priv gone: chan.Watch<bool>,
+    /// It was started resuming its session (else naming it new).
+    pub resumed: bool,
+    /// It said it started (`Wire.on_line`).
+    pub started: bool,
+    /// What it was started with (its model and effort: `Wire.flags`).
+    pub flags: fragment.bridge.runtime.ClaudeSettings,
+    /// Credential environment variables it was started with.
+    priv env_vars: Vec<(str, str)>,
+    pub wire: Wired,
+}
+
+/// The next line of its output (none once it ended), for a wire that
+/// waits on its CLI outside a turn (`Wire.hello`), until the moment
+/// `until` at most.
+pub fn Proc.next_line(me: Proc, until: u64) -> Next needs { bridge.All } {
+    task.select({ mut w =>
+        if me.lines.poll(w) is .Some(line) {
+            match line {
+                .Some(line) => .Some(Next.Line(line)),
+                .None => .Some(Next.Ended),
+            }
+        } else if w.at(until) {
+            .Some(Next.Late)
+        } else {
+            .None
+        }
+    }) ?? .Ended
+}
+
+/// What a wait for a line came to.
+pub enum Next {
+    Line(str),
+    /// Its output ended.
+    Ended,
+    /// Not within its bound.
+    Late,
+}
+
+/// One question the CLI asked its person, shown as cards.
+pub struct Asked {
+    /// The request it waits on the answer to.
+    pub request: str,
+    /// Its call's id.
+    pub tool_use_id: str,
+    pub input: std.json.Value,
+    /// Per question: its card, its text, its options' labels, its answer.
+    pub cards: Vec<(str, str, Vec<str>, Option<str>)>,
+}
+
+/// A turn of the session's, while it runs.
+pub struct Turn {
+    pub id: str,
+    /// Its agent, as the bridge handed it (its credentials).
+    pub agent: fragment.bridge.runtime.Agent,
+    /// Its message, kept until its process has started, so a start that
+    /// failed for its session's flag is tried once the other way.
+    pub message: Option<str>,
+    pub retried: bool,
+    pub part: u32,
+    pub draft: str,
+    /// When its draft was last said (`due_draft`), and whether it grew since.
+    pub drafted_at: Option<u64>,
+    pub draft_due: bool,
+    /// Tool calls made and not answered: name, what it shows, when, and
+    /// the model response that asked for it.
+    pub calls: sorted.Map<str, (str, (str, fragment.bridge.records.Category), u64, str)>,
+    /// The response whose calls were said last, and the place its next
+    /// takes (`place`).
+    pub said: Option<(str, u32)>,
+    pub asked: Vec<Asked>,
+    pub stopping: bool,
+    /// Its session's hold on it, let go as it ends.
+    pub lease: Lease,
+}
+
+/// A session counted while its process runs with no turn on it: what a
+/// hold waits on (`RuntimeIo.unquiet`), uncounted as it stops or the
+/// session ends.
+priv struct Idle {
+    priv counted: bool,
+}
+
+priv fn Idle.set(mut me: Idle, unquiet: std.sync.Shared<std.sync.Atomic<u64>>, idle: bool) {
+    if idle != me.counted {
+        unquiet.with({ n =>
+            let _ = if idle { n.fetch_add(1, .SeqCst) } else { n.fetch_sub(1, .SeqCst) }
+        })
+        me.counted = idle
+    }
+}
+
+/// What a session keeps between its passes.
+priv struct Here {
+    agent: str,
+    chat: str,
+    gen_key: str,
+    cwd: str,
+    /// Its CLI's process: one, or none. What is changed where it is held is
+    /// held in a list here, never in an Option (a pattern binds a copy).
+    procs: Vec<Proc>,
+    /// Its running turn: one, or none, likewise.
+    turns: Vec<Turn>,
+    idle_since: u64,
+    requests: u64,
+    idle: Idle,
+    /// a turn asking its person to install the CLI (`INSTALL_CARD`)
+    asking: Option<(fragment.bridge.runtime.TurnStart, Lease)>,
+}
+
+priv fn session(app: App, agent: str, chat: str, rx: chan.Queue<ToSession>) needs { bridge.All } {
+    let me = Here { agent: agent.clone(), chat: chat.clone(), gen_key: "$agent|$chat", cwd: paths.join(app.cfg.work_dir, agent), procs: Vec.new_linear<Proc>(), turns: [], idle_since: clock.now(), requests: 0, idle: Idle { counted: false }, asking: .None }
+    // bounded by its idle stop, or the bridge dropping its sender
+    while pass(app, mut me, rx) {}
+    me.stop_running()
+    me.idle.set(app.io.unquiet, false)
+    let Here { procs, .. } = move me
+    Vec.drain_with(move procs, { move p => stop(move p) })
+}
+
+/// What a pass of a session's loop woke for.
+priv enum Woke {
+    Told { m: Option<ToSession> },
+    Draft,
+    Held,
+    Idle,
+    Line { line: Option<str> },
+}
+
+/// One pass of a session's loop: false once it ends.
+priv fn pass(app: App, mut me: Here, rx: chan.Queue<ToSession>) -> bool needs { bridge.All } {
+    let name = app.wire.name()
+    let runs = me.procs.len_linear() > 0
+    let quiet = me.turns.is_empty()
+    me.idle.set(app.io.unquiet, runs && quiet)
+    let idle_at = me.idle_since.saturating_add(app.cfg.idle)
+    // the words a draft said since are said once its interval is out
+    let draft_at: Option<u64> = if quiet { .None } else { draft_due(me.turns[0]) }
+    let woke = task.select({ mut w =>
+        if rx.poll(w) is .Some(m) {
+            .Some(Woke.Told { m })
+        } else if draft_at is .Some(at) && w.at(at) {
+            .Some(Woke.Draft)
+        } else if quiet && runs && app.io.held.is(true, w) {
+            .Some(Woke.Held)
+        } else if quiet && me.asking.is_none() && w.at(idle_at) {
+            .Some(Woke.Idle)
+        } else if runs && me.procs[0].lines.poll(w) is .Some(line) {
+            .Some(Woke.Line { line })
+        } else {
+            .None
+        }
+    })
+    match move woke {
+        // the bridge is ending
+        .None => return false,
+        .Some(.Told { m: .None }) => return false,
+        .Some(.Told { m: .Some(m) }) => told(app, mut me, rx, m),
+        .Some(.Line { line: .Some(line) }) => {
+            let .Ok(v) = try js.parse(line) else {
+                fragment.bridge.log.event("$name.unread", js.obj([("agent", js.of(me.agent)), ("line", js.of(fragment.bridge.records.cut(line, 200)))]))
+                return true
+            }
+            let ended = app.wire.on_line(mut me.turns, v, mut me.procs[0], app.io.events)
+            if ended {
+                me.let_go(app.leases)
+                me.idle_since = clock.now()
+            }
+        }
+        .Some(.Line { line: .None }) => process_ended(app, mut me),
+        .Some(.Held) => {
+            // held for a save: its process stops now, as at its idle
+            // bound, so nothing of it (an update its CLI makes on its
+            // own, among others) writes under /data while it is copied; a
+            // turn running at the hold runs on, its process stopped as it
+            // ends. The session stays, for a turn handed as the hold came,
+            // and its next turn resumes it.
+            fragment.bridge.log.event("$name.held", js.obj([("agent", js.of(me.agent)), ("chat", js.of(me.chat))]))
+            me.stop_running()
+        }
+        .Some(.Draft) => {
+            if due_draft(mut me.turns[0], clock.now()) is .Some(text) {
+                let _ = app.io.events.send(.Draft { turn: me.turns[0].id.clone(), text })
+            }
+        }
+        // idle: its process stops, and so does this task
+        .Some(.Idle) => return false,
+    }
+    true
+}
+
+/// Its process stopped, if one runs.
+priv fn Here.stop_running(mut me: Here) needs { bridge.All } {
+    match move me.procs.try_pop() {
+        .Some(p) => stop(move p),
+        .None => {}
+    }
+}
+
+/// Its turn over, with its lease.
+priv fn Here.let_go(mut me: Here, leases: Leases) {
+    if me.turns.try_pop() is .Some(t) {
+        t.lease.drop(leases)
+    }
+}
+
+/// The install card answered, or gone, with its turn's lease.
+priv fn Here.asked_no_more(mut me: Here, leases: Leases) {
+    if me.asking.take() is .Some(a) {
+        a.1.drop(leases)
+    }
+}
+
+/// Whether the turn asking to install the CLI is `id`.
+priv fn Here.asks(me: Here, id: str) -> bool {
+    me.asking is .Some(a) && a.0.turn == id
+}
+
+/// Whether its running turn is `id`.
+priv fn Here.is_on(me: Here, id: str) -> bool {
+    !me.turns.is_empty() && me.turns[0].id == id
+}
+
+/// Its session's id now, and whether it resumes one.
+priv fn session_of(app: App, me: Here) -> (str, bool) needs { bridge.All } {
+    let generation = app.generations.of(me.gen_key)
+    app.wire.session(app.cfg, me.cwd, me.agent, me.chat, generation)
+}
+
+priv fn told(app: App, mut me: Here, rx: chan.Queue<ToSession>, move m: ToSession) needs { bridge.All } {
+    match move m {
+        .Start(ts, lease) => start(app, mut me, rx, ts, lease),
+        .Answer { turn: id, prompt, option, words } => {
+            if prompt == INSTALL_CARD && me.asks(id) {
+                install_answered(app, mut me, rx, option)
+            } else if me.is_on(id) && me.procs.len_linear() > 0 {
+                app.wire.answer(mut me.turns[0], mut me.procs[0], prompt, option, words)
+            }
+        }
+        .Stop(id) => {
+            if me.asks(id) {
+                me.asked_no_more(app.leases)
+                let _ = app.io.events.send(.End { turn: id, outcome: .Stopped })
+                me.idle_since = clock.now()
+            } else if me.is_on(id) {
+                // interrupted, it ends stopped at its own end
+                me.turns[0].stopping = true
+                if me.procs.len_linear() > 0 {
+                    me.requests += 1
+                    app.wire.interrupt(mut me.procs[0], me.requests)
+                }
+            }
+        }
+        .Forget(id) => {
+            if me.asks(id) {
+                me.asked_no_more(app.leases)
+                me.idle_since = clock.now()
+            } else if me.is_on(id) {
+                // the bridge ended it: it says nothing more, and ends
+                // on its process before the next turn starts there
+                retire_turn(app, mut me, id)
+                me.let_go(app.leases)
+                me.idle_since = clock.now()
+            }
+        }
+    }
+}
+
+priv fn start(app: App, mut me: Here, rx: chan.Queue<ToSession>, ts: fragment.bridge.runtime.TurnStart, lease: Lease) needs { bridge.All } {
+    let name = app.wire.name()
+    // the bridge runs one turn of an agent in a chat at a
+    // time, so one still here was let go of: it ends on its
+    // process before this one starts there
+    if !me.turns.is_empty() {
+        let running = me.turns[0].id.clone()
+        fragment.bridge.log.event("$name.overlap", js.obj([("turn", js.of(ts.turn)), ("running", js.of(running))]))
+        retire_turn(app, mut me, running)
+        me.let_go(app.leases)
+    }
+    if ts.command {
+        let outcome = command(app, mut me, ts)
+        let _ = app.io.events.send(.End { turn: ts.turn.clone(), outcome })
+        me.idle_since = clock.now()
+        lease.drop(app.leases)
+        return
+    }
+    me.asked_no_more(app.leases)
+    turn_begins(app, mut me, rx, ts, lease)
+    // its turn runs, or its install card waits; else it ended
+    if me.turns.is_empty() && me.asking.is_none() {
+        lease.drop(app.leases)
+    }
+}
+
+/// A turn to begin: from its late install card, by asking to install the
+/// CLI, by signing in, or at once.
+priv fn turn_begins(app: App, mut me: Here, rx: chan.Queue<ToSession>, ts: fragment.bridge.runtime.TurnStart, lease: Lease) needs { bridge.All } {
+    let (name, words) = (app.wire.name(), app.wire.words())
+    // its install card answered after its turn was gone
+    // (a sleep, a restart: cards.rs): the answer, as the
+    // fresh turn carries it, never read from its words
+    if ts.late is .Some(late) && late.prompt == INSTALL_CARD {
+        me.idle_since = clock.now()
+        fragment.bridge.log.event("$name.install_late", js.obj([("turn", js.of(ts.turn)), ("option", js.of(late.option))]))
+        if late.option != INSTALL_YES {
+            let _ = app.io.events.send(.Reply { turn: ts.turn.clone(), part: 1, text: words.not_now.clone() })
+            let _ = app.io.events.send(.End { turn: ts.turn.clone(), outcome: .Idle })
+            return
+        }
+        me.idle.set(app.io.unquiet, true)
+        let installed = ensure_installed(app, ts.turn, rx)
+        // a sign-in waits on its person: no hold waits on it
+        me.idle.set(app.io.unquiet, false)
+        if !installed {
+            return
+        }
+        // then what its card's turn was asked
+        let .Some(request) = late.request else {
+            let _ = app.io.events.send(.Reply { turn: ts.turn.clone(), part: 1, text: words.installed_ready.clone() })
+            let _ = app.io.events.send(.End { turn: ts.turn.clone(), outcome: .Idle })
+            return
+        }
+        let asked = fragment.bridge.runtime.TurnStart { text: request.clone(), note: .None, late: .None, ..ts.clone() }
+        if me.procs.len_linear() == 0 && !ensure_signed_in(app, asked, rx) {
+            return
+        }
+        begin(app, mut me, asked, lease)
+        return
+    }
+    // not installed: its person may install it from here,
+    // the turn waiting on their answer (Paul, FIN-233)
+    if me.procs.len_linear() == 0 && app.cfg.installer.is_some() && !files.is_file(app.cfg.bin) {
+        fragment.bridge.log.event("$name.not_installed", js.obj([("turn", js.of(ts.turn)), ("bin", js.of(app.cfg.bin))]))
+        let options: Vec<fragment.bridge.records.PromptOption> = [
+            fragment.bridge.records.PromptOption { id: INSTALL_YES.clone(), label: "Install", style: .Some("primary"), words: false, computer: false },
+            fragment.bridge.records.PromptOption { id: INSTALL_NO.clone(), label: "Not now", style: .None, words: false, computer: false },
+        ]
+        let _ = app.io.events.send(.Prompt { turn: ts.turn.clone(), prompt: INSTALL_CARD.clone(), text: words.install_ask.clone(), options, ttl_ms: .None })
+        me.asking = .Some((ts.clone(), lease))
+        return
+    }
+    // signed out: its person signs in from the turn's card
+    if me.procs.len_linear() == 0 && !ensure_signed_in(app, ts, rx) {
+        return
+    }
+    begin(app, mut me, ts, lease)
+}
+
+/// The install card's answer (none: it expired).
+priv fn install_answered(app: App, mut me: Here, rx: chan.Queue<ToSession>, option: Option<str>) needs { bridge.All } {
+    let words = app.wire.words()
+    let .Some((ts, lease)) = me.asking.take() else { return }
+    me.idle_since = clock.now()
+    // not now, or the card expired: it says so, and ends
+    if !(option is .Some(o) && o == INSTALL_YES) {
+        let _ = app.io.events.send(.Reply { turn: ts.turn.clone(), part: 1, text: words.not_now.clone() })
+        let _ = app.io.events.send(.End { turn: ts.turn.clone(), outcome: .Idle })
+        lease.drop(app.leases)
+        return
+    }
+    // an install writes under /data: a hold waits on it
+    // as on an idle process (FIN-348)
+    me.idle.set(app.io.unquiet, true)
+    let installed = ensure_installed(app, ts.turn, rx)
+    // a sign-in waits on its person: no hold waits on it
+    me.idle.set(app.io.unquiet, false)
+    if installed && ensure_signed_in(app, ts, rx) {
+        begin(app, mut me, ts, lease)
+    }
+    if me.turns.is_empty() {
+        lease.drop(app.leases)
+    }
+}
+
+/// Its process ended: a start that failed for its session's flag is tried
+/// once the other way.
+priv fn process_ended(app: App, mut me: Here) needs { bridge.All } {
+    let (name, words) = (app.wire.name(), app.wire.words())
+    let p = base.must(me.procs.try_pop(), "a process ended")
+    let stderr = p.stderr.get()
+    let resumed = p.resumed
+    let started = p.started
+    p.down(0)
+    if !me.turns.is_empty() {
+        if !started && !me.turns[0].retried && me.turns[0].message is .Some(m) {
+            let m = m.clone()
+            me.turns[0].retried = true
+            let (id, _) = session_of(app, me)
+            fragment.bridge.log.event("$name.restart", js.obj([
+                ("turn", js.of(me.turns[0].id)),
+                ("resumed", js.of(!resumed)),
+                ("stderr", js.of(fragment.bridge.records.cut(stderr, 300))),
+            ]))
+            match move (try spawn(app, me.turns[0].agent, me.cwd, id, !resumed)) {
+                .Ok(q) => {
+                    let _ = try app.wire.tell(mut q, m)
+                    me.procs.push_linear(q)
+                    return
+                }
+                .Err(_) => {}
+            }
+        }
+        let t = me.turns[0].clone()
+        let said = base.trim(stderr)
+        let why = if said.is_empty() { "${words.product} stopped unexpectedly" } else { "${words.product} stopped: ${fragment.bridge.records.cut(said, 300)}" }
+        let _ = app.io.events.send(.End { turn: t.id, outcome: if t.stopping { .Stopped } else { .Error(why) } })
+        me.let_go(app.leases)
+    }
+    me.idle_since = clock.now()
+}
+
+/// A command of the menu said as a turn: `/new` starts the chat's next
+/// session (its count one on, its process stopped), and says so.
+priv fn command(app: App, mut me: Here, ts: fragment.bridge.runtime.TurnStart) -> fragment.bridge.records.Outcome needs { bridge.All } {
+    let said = base.words(base.trim_start(base.trim(ts.text), "/"))
+    let name = if said.is_empty() { "" } else { said[0].clone() }
+    if name != "new" {
+        return .Error("/$name is not one of this agent's commands")
+    }
+    me.stop_running()
+    match (try app.generations.bump(me.gen_key)) {
+        .Ok(_) => {
+            let _ = app.io.events.send(.Reply { turn: ts.turn.clone(), part: 1, text: "Started a new conversation." })
+            .Idle
+        }
+        .Err(e) => .Error("could not start a new conversation: $e"),
+    }
+}
+
+/// What a turn's message says to the CLI: what it should know first (the
+/// note), the message it quotes, who said it, and the files sent with it.
+///
+/// The CLI reads who said what from the `[name]` that starts a line (it has
+/// no field for the speaker, as Hermes has), so only the bridge starts
+/// one: a name keeps to one label (`speaker`), a file's name and type keep
+/// to their line (`one_line`), and the lines after the first of a message,
+/// a quote or the note (the bridge's own words, but carrying names and
+/// words of others) are indented (`indented`), as the recap's are
+/// (note.rs). A one-line message under a plain name reads as it always did.
+pub fn message(ts: fragment.bridge.runtime.TurnStart) -> str {
+    let out = ""
+    if ts.note is .Some(note) {
+        out.push("[Recent channel messages]\n${indented(note)}\n\n[New message]\n")
+    }
+    if ts.quote is .Some(q) {
+        let whose = if q.own { "your previous message" } else { "" }
+        let quoted = indented(q.text)
+        if whose.is_empty() {
+            out.push("[Replying to: \"$quoted\"]\n")
+        } else {
+            out.push("[Replying to $whose: \"$quoted\"]\n")
+        }
+    }
+    let who = speaker(ts.asker_name)
+    out.push("[$who] ${indented(ts.text)}")
+    for f in ts.files {
+        out.push("\n[$who sent a file: '${one_line(f.name)}' (${one_line(f.media_type)}). It is on your computer at: ${f.path}]")
+    }
+    let unread = ts.attachments.len().saturating_sub(ts.files.len())
+    if unread > 0 {
+        out.push("\n[$who also sent $unread file${if unread == 1 { "" } else { "s" }} that could not be read]")
+    }
+    out
+}
+
+/// A speaker's name as one label: no brackets (which would close it or
+/// open another) and no line breaks; nothing left is "someone".
+pub fn speaker(name: str) -> str {
+    let name = base.trim(base.keep_chars(one_line(name), { c => c != '[' && c != ']' }))
+    if name.is_empty() {
+        "someone"
+    } else {
+        name
+    }
+}
+
+/// `text` on one line: each line break a space.
+pub fn one_line(text: str) -> str {
+    base.map_chars(text, { c => if c == '\n' || fragment.bridge.note.breaks_line(c) { std.text.Char(' ') } else { c } })
+}
+
+/// `text` with every line after its first indented two spaces, each kind
+/// of line break read as one, so no line of it starts as a label does.
+pub fn indented(text: str) -> str {
+    let text = base.map_chars(text.replace("\r\n", "\n"), { c => if fragment.bridge.note.breaks_line(c) { std.text.Char('\n') } else { c } })
+    text.replace("\n", "\n  ")
+}
+
+/// How an install ended.
+@derive(Eq)
+pub enum Installed {
+    /// The CLI, its version as it says it.
+    Done(str),
+    /// Why not, in words.
+    Failed(str),
+    /// Its turn was stopped while it ran.
+    Stopped,
+    /// Its turn was let go of while it ran (the bridge ended it).
+    LetGo,
+}
+
+/// `program` as its person runs it: as `run_as`, with their home and the
+/// CLI's own folder in it (their sign-in), none of the bridge's or anyone's
+/// settings of it (`Wire.withheld`).
+pub fn as_person(wire: Wire, cfg: CliConfig, program: str) -> proc.Command needs { bridge.All } {
+    let c = unsettled(wire, proc.Command.new(program)).env("HOME", cfg.home)
+    if wire.words().config_env is .Some(name) {
+        c = c.env(name, cfg.config_dir)
+    }
+    as_user(c, cfg.run_as)
+}
+
+/// `c` without the variables `wire` withholds.
+priv fn unsettled(wire: Wire, move c: proc.Command) -> proc.Command needs { bridge.All } {
+    for held in std.sys.inherited_env() {
+        let name = if base.split_once(held, "=") is .Some(kv) { kv.0.clone() } else { held.clone() }
+        if wire.withheld(name) {
+            c = c.env_remove(name)
+        }
+    }
+    c
+}
+
+/// `c` run as the user and group `run_as` (none: the bridge's).
+priv fn as_user(move c: proc.Command, run_as: Option<(u32, u32)>) -> proc.Command {
+    match run_as {
+        .Some(who) => c.uid(who.0).gid(who.1),
+        .None => c,
+    }
+}
+
+/// A Stop or a let-go of `turn` waiting on `rx` (or the session's end), for
+/// a `select` that asks it first: it wins over whatever else is ready. Only
+/// the turn's own messages come meanwhile (the bridge runs one turn of a
+/// chat at a time, and tells a let-go first); any other is dropped.
+pub fn cut_of(turn: str, rx: chan.Queue<ToSession>, w: task.Wait) -> Option<SignIn> {
+    // bounded by what waits: each pass takes one message
+    while rx.poll(w) is .Some(m) {
+        match m {
+            .Some(.Stop(t)) => if t == turn { return .Some(.Ended(.Stopped)) },
+            .Some(.Forget(t)) => if t == turn { return .Some(.LetGo) },
+            .None => return .Some(.LetGo),
+            .Some(_) => {}
+        }
+    }
+    .None
+}
+
+/// `work`, unless its turn is cut first: a Stop ends it stopped, a let-go
+/// (or the session's end) lets it go; one already waiting wins over `work`
+/// done (`cut_of`). `work` is cancelled with it, and lets go itself of what
+/// it held.
+pub fn uncut<T: std.Portable + std.Storable>(turn: str, rx: chan.Queue<ToSession>, work: || -> T from {}) -> T needs { bridge.All } fails { SignIn } {
+    let answer = chan.Queue.new<T>(1)
+    let came: Result<T, SignIn> = .Err(.LetGo)
+    scope {
+        let doing = fork {
+            let _ = answer.send(work())
+        }
+        came = watched(turn, rx, answer)
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move doing)
+    }
+    answer.free()
+    came?
+}
+
+priv fn watched<T: std.Portable + std.Storable>(turn: str, rx: chan.Queue<ToSession>, answer: chan.Queue<T>) -> Result<T, SignIn> needs { bridge.All } {
+    let came = task.select<Result<T, SignIn>>({ mut w =>
+        if cut_of(turn, rx, w) is .Some(cut) {
+            .Some(.Err(cut))
+        } else if answer.poll(w) is .Some(.Some(v)) {
+            .Some(.Ok(v))
+        } else {
+            .None
+        }
+    })
+    came ?? .Err(.LetGo)
+}
+
+/// Before a session's CLI starts: signed in already, or its person signs
+/// in from the turn's card (`Wire.sign_in`). True once signed in; else
+/// the turn ended saying why, or, let go of, saying nothing. A Stop or a
+/// let-go while it looks is honoured: no session begins.
+priv fn ensure_signed_in(app: App, ts: fragment.bridge.runtime.TurnStart, rx: chan.Queue<ToSession>) -> bool needs { bridge.All } {
+    let events = app.io.events
+    let signed = match (try uncut<bool>(ts.turn, rx, { => app.wire.signed_in(app.cfg) })) {
+        .Ok(true) => return true,
+        .Ok(false) => {
+            fragment.bridge.log.event("${app.wire.name()}.signed_out", js.obj([("turn", js.of(ts.turn))]))
+            app.wire.sign_in(app.cfg, ts.turn, rx, app.io.events)
+        }
+        .Err(cut) => cut,
+    }
+    match signed {
+        .Done => {
+            let step = fragment.bridge.records.Step { tool: "sign-in", args: app.wire.words().signed_in, ok: true, excerpt: "", category: .Shell, evidence: .None }
+            let _ = app.io.events.send(.Step { turn: ts.turn.clone(), step })
+            true
+        }
+        .Ended(outcome) => {
+            let _ = app.io.events.send(.End { turn: ts.turn.clone(), outcome })
+            false
+        }
+        .LetGo => false,
+    }
+}
+
+/// Its person said Install (on its card, or late: `LateCard`): its maker's
+/// installer, unless the CLI is there by now (an answer delivered twice
+/// installs once), the turn told it ran. True once it is installed; else
+/// the turn (`turn`) ended saying why, or, let go of, saying nothing.
+priv fn ensure_installed(app: App, turn: str, rx: chan.Queue<ToSession>) -> bool needs { bridge.All } {
+    if files.is_file(app.cfg.bin) {
+        return true
+    }
+    let words = app.wire.words()
+    let .Some(command) = app.cfg.installer else {
+        let _ = app.io.events.send(.End { turn: turn.clone(), outcome: .Error(words.not_installed) })
+        return false
+    }
+    let outcome: fragment.bridge.records.Outcome = match install(app.wire, app.cfg, command, rx, turn) {
+        .Done(version) => {
+            let step = fragment.bridge.records.Step { tool: "installer", args: "${words.maker}'s installer (${words.product} $version)", ok: true, excerpt: "", category: .Shell, evidence: .None }
+            let _ = app.io.events.send(.Step { turn: turn.clone(), step })
+            return true
+        }
+        .Failed(why) => .Error(why),
+        .Stopped => .Stopped,
+        // the bridge ended it: it says nothing more
+        .LetGo => return false,
+    }
+    let _ = app.io.events.send(.End { turn: turn.clone(), outcome })
+    false
+}
+
+/// A child this runtime started, let go: `kill_on_drop`. Killed unless it
+/// `ended` (it was waited for), with its whole process group when it leads
+/// one (Rust's `Group`), and waited for, in a task that was cancelled too.
+pub fn let_down(move c: child.Child, ended: bool, group: bool) needs { bridge.All } {
+    if !ended {
+        if group {
+            c.signal_group(child.KILL)
+        }
+        c.signal(child.KILL)
+        // bounded: a killed process ends at once
+        for _ in 0..REAP_TRIES {
+            if c.try_wait().is_some() {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(REAP_MS))
+        }
+    }
+    c.free()
+}
+
+/// How often, and how far apart, a killed process is looked for.
+priv const REAP_TRIES: u64 = 500
+priv const REAP_MS: i64 = 2
+
+/// What a child said on its streams and how it ended, a step at a time:
+/// `wait_with_output` in a `select`.
+priv struct Heard {
+    /// Its streams still open: what each says goes to `said[i]`.
+    from: Vec<(u64, child.Pipe)>,
+    said: Vec<Vec<u8>>,
+    status: Option<proc.Status>,
+}
+
+priv fn Heard.of(mut c: child.Child) -> Heard {
+    let from = Vec.new_linear<(u64, child.Pipe)>()
+    match move c.take_stdout() {
+        .Some(p) => from.push_linear((0u64, move p)),
+        .None => {}
+    }
+    match move c.take_stderr() {
+        .Some(p) => from.push_linear((1u64, move p)),
+        .None => {}
+    }
+    Heard { from: move from, said: [[], []], status: .None }
+}
+
+/// How it ended, once it did and both its streams with it.
+priv fn Heard.poll(mut h: Heard, c: child.Child, mut w: task.Wait) -> Option<proc.Status> needs { bridge.All } {
+    let i = 0u64
+    // bounded by what its streams hold: a piece of one per pass
+    while i < h.from.len_linear() {
+        let buf = [0u8; 4096]
+        match h.from[i].1.poll_read(mut w, mut buf) {
+            .None => i += 1,
+            .Some(.Ok(n)) if n > 0 => h.said[h.from[i].0].append_cloned(buf[..n].to_vec()),
+            .Some(_) => {
+                match move (try h.from.swap_remove(i)) {
+                    .Ok(p) => {
+                        let (_, pipe) = move p
+                        pipe.close()
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    if h.status.is_none() {
+        h.status = c.poll(mut w)
+    }
+    if h.from.len_linear() == 0 { h.status } else { .None }
+}
+
+priv fn Heard.free(move h: Heard) needs { bridge.All } {
+    let Heard { from, .. } = move h
+    Vec.drain_with(move from, { move p => p.1.close() })
+}
+
+/// `c` run to its end within `ns`, what it said on its stdout: none when it
+/// did not end well, or in time, and it is killed (`kill_on_drop`).
+priv fn says(move c: proc.Command, ns: u64) -> Option<str> needs { bridge.All } {
+    let until = clock.after(ns)
+    let .Ok(kid) = try child.start(c, child.How { stdout: true }) else { return .None }
+    let heard = Heard.of(mut kid)
+    let status = task.select({ mut w => if heard.poll(kid, mut w) is .Some(s) { .Some(Option.Some(s)) } else if w.at(until) { .Some(.None) } else { .None } }) ?? .None
+    let said = std.text.from_utf8_lossy(heard.said[0])
+    heard.free()
+    let_down(kid, status.is_some(), false)
+    if status is .Some(s) && s.success() { .Some(said) } else { .None }
+}
+
+/// `c.kill_on_drop(true).output()` within `ns`: none when it had not ended
+/// by then (or this task was cancelled), and it is killed.
+pub fn output_within(move c: proc.Command, ns: u64) -> Option<proc.Output> needs { bridge.All } fails { os.Error } {
+    let until = clock.after(ns)
+    let kid = child.start(c, child.How { stdout: true, stderr: true })?
+    let heard = Heard.of(mut kid)
+    let status = task.select({ mut w => if heard.poll(kid, mut w) is .Some(s) { .Some(Option.Some(s)) } else if w.at(until) { .Some(.None) } else { .None } }) ?? .None
+    let (stdout, stderr) = (heard.said[0].clone(), heard.said[1].clone())
+    heard.free()
+    let_down(kid, status.is_some(), false)
+    status.map({ move status => proc.Output { status, stdout, stderr } })
+}
+
+/// Whether `c`, its streams null, ended well within `ns`; killed past it
+/// (`kill_on_drop`), or when this task is cancelled.
+pub fn ends_well(move c: proc.Command, ns: u64) -> bool needs { bridge.All } {
+    let until = clock.after(ns)
+    let c = c.stdin(.Null).stdout(.Null).stderr(.Null)
+    let .Ok(kid) = try child.start(c, child.How {}) else { return false }
+    let status = task.select({ mut w => if kid.poll(mut w) is .Some(s) { .Some(Option.Some(s)) } else if w.at(until) { .Some(.None) } else { .None } }) ?? .None
+    let_down(kid, status.is_some(), false)
+    status is .Some(s) && s.success()
+}
+
+/// What a wait on the installer came to.
+priv enum Awaited {
+    Ended { status: proc.Status },
+    Late,
+    Cut { how: SignIn },
+}
+
+/// Its maker's installer (`command`, by `sh -c`), run as the agents' user
+/// (`run_as`) with its person's home (`home`, its data in that home's
+/// `.local/share`, as its desktop's), for at most `INSTALL_MS_MAX`; then
+/// its `--version`. A Stop or a let-go of its turn (`turn`) cuts it, its
+/// whole process group killed.
+priv fn install(wire: Wire, cfg: CliConfig, command: str, rx: chan.Queue<ToSession>, turn: str) -> Installed needs { bridge.All } {
+    let product = wire.words().product
+    if (try files.create_dir_all(cfg.home)) is .Err(e) {
+        return failed(product, "${cfg.home}: $e")
+    }
+    let c = proc.Command.new("sh").arg("-c").arg(command).current_dir(cfg.home)
+    c = unsettled(wire, c).env("HOME", cfg.home).env("XDG_DATA_HOME", paths.join(cfg.home, ".local/share"))
+    c = as_user(c, cfg.run_as).stdin(.Null)
+    let kid = match move (try child.start(c, child.How { stdout: true, stderr: true, group: true })) {
+        .Ok(kid) => move kid,
+        .Err(e) => return failed(product, "$e"),
+    }
+    fragment.bridge.log.event("${wire.name()}.install", js.obj([("turn", js.of(turn))]))
+    let deadline = clock.after(os.ms(INSTALL_MS_MAX))
+    let heard = Heard.of(mut kid)
+    // bounded by `INSTALL_MS_MAX`, or its turn's end
+    let came = task.select({ mut w =>
+        if cut_of(turn, rx, w) is .Some(how) {
+            .Some(Awaited.Cut { how })
+        } else if heard.poll(kid, mut w) is .Some(status) {
+            .Some(Awaited.Ended { status })
+        } else if w.at(deadline) {
+            .Some(Awaited.Late)
+        } else {
+            .None
+        }
+    }) ?? .Cut { how: .LetGo }
+    let said = "${std.text.from_utf8_lossy(heard.said[0])}${std.text.from_utf8_lossy(heard.said[1])}"
+    heard.free()
+    let_down(kid, came is .Ended { .. }, true)
+    match came {
+        .Late => return failed(product, "the installer took too long"),
+        .Cut { how: .LetGo } => return .LetGo,
+        .Cut { .. } => return .Stopped,
+        .Ended { status } => if !status.success() {
+            let tail = seq.filter_map(said.lines(), { l => Option.Some(base.trim(l)).filter({ l => !l.is_empty() }) })
+            return failed(product, fragment.bridge.records.cut(std.text.join(seq.after(tail, tail.len().saturating_sub(3)), " "), 300))
+        },
+    }
+    // as its person would find it: the launcher it put where this computer looks
+    let v = as_user(proc.Command.new(cfg.bin).arg("--version").env("HOME", cfg.home).stdin(.Null).stderr(.Null), cfg.run_as)
+    match says(v, os.secs(30)) {
+        .Some(said) => {
+            let version = wire.version(said)
+            fragment.bridge.log.event("${wire.name()}.installed", js.obj([("turn", js.of(turn)), ("version", js.of(version))]))
+            .Done(version)
+        }
+        .None => failed(product, "the installer finished, but $product isn't where this computer looks for it"),
+    }
+}
+
+priv fn failed(product: str, why: str) -> Installed {
+    .Failed("$product didn't install: $why")
+}
+
+/// The credential environment variables a CLI process is started with
+/// (first occurrence per variable name wins, matching Hermes' `credential_vars`).
+pub fn credential_env_vars(wire: Wire, agent: fragment.bridge.runtime.Agent) -> Vec<(str, str)> {
+    let vars: Vec<(str, str)> = []
+    for cred in agent.credentials {
+        for e in cred.env {
+            if !wire.withheld(e) && !vars.any({ pair => pair.0 == e }) {
+                vars.push((e.clone(), cred.placeholder.clone()))
+            }
+        }
+    }
+    vars
+}
+
+/// Where an agent's multi-account connections catalog is stored, under
+/// `config_dir` (outside the agent's working repository so `git add`
+/// never picks it up).
+pub fn connections_file(config_dir: str, frag: str) -> str {
+    paths.join(paths.join(config_dir, fragment.bridge.runtime.CLAUDE_CONNECTIONS_DIR), "$frag.json")
+}
+
+/// Writes the agent's multi-account connections catalog (`FRAGMENT_CONNECTIONS_FILE`)
+/// atomically under `config_dir` when its contents changed, without following
+/// any guest-controlled symlinks: opens `<config_dir>/fragment-connections`
+/// with `O_DIRECTORY | O_NOFOLLOW` (never calling path-based `chown` on the
+/// directory) and creates/fchowns/renames the file strictly through that
+/// directory descriptor (`openat` `O_CREAT | O_EXCL | O_NOFOLLOW` + `fchown`
+/// + `renameat`).
+pub fn write_connections_file(config_dir: str, agent: fragment.bridge.runtime.Agent, run_as: Option<(u32, u32)>) -> str needs { bridge.All } fails { os.Error } {
+    files.create_dir_all(config_dir)?
+    let dir = paths.join(config_dir, fragment.bridge.runtime.CLAUDE_CONNECTIONS_DIR)
+    // Create the subdirectory if absent; never chown it (root-owned 0755 is
+    // traversable by the agent user and cannot be abused via a planted symlink).
+    if (try files.create_dir_mode(dir, 0x1ed)) is .Err(e) && e.kind != .AlreadyExists {
+        fail e.clone()
+    }
+    // Open the directory without following symlinks so all subsequent operations
+    // stay pinned to this real directory inode.
+    let held = files.open_dir_at(.None, dir)?
+    let kept = try keep_connections(held, agent, run_as)
+    held.close()
+    kept?
+    connections_file(config_dir, agent.fragment)
+}
+
+/// The agent's catalog written in `dir`, unless it holds it already.
+priv fn keep_connections(dir: files.Dir, agent: fragment.bridge.runtime.Agent, run_as: Option<(u32, u32)>) needs { bridge.All } fails { os.Error } {
+    let file_name = "${agent.fragment}.json"
+    let text = fragment.bridge.runtime.connections_json(agent)
+    if holds(dir, file_name, text) {
+        return
+    }
+    let seq = bridge.look({ s => s.tmp_seq.fetch_add(1, .Relaxed) })
+    let nonce = ((try ints.u64(os.now_ns())).ok() ?? 0) ^ std.u64.wrapping_mul(seq, 0x9e37_79b9_7f4a_7c15)
+    let tmp_name = "${agent.fragment}.${os.pid()}-${base.fmt(nonce, "016x")}.tmp"
+    // O_CREAT|O_EXCL|O_NOFOLLOW never follows symlinks
+    let f = dir.open_file(tmp_name, files.Open { write: true, create_new: true, mode: 0x1a4, ..files.how() })?
+    let wrote = try written(f, text, run_as)
+    f.close()
+    let moved: Result<(), os.Error> = if wrote is .Ok(_) { try dir.rename(tmp_name, file_name) } else { wrote }
+    if moved is .Err(_) {
+        // best-effort cleanup of the temp file made in it
+        let _ = try dir.unlink(tmp_name)
+    }
+    moved?
+}
+
+priv fn written(f: files.File, text: str, run_as: Option<(u32, u32)>) needs { bridge.All } fails { os.Error } {
+    f.write_all(std.bytes.of_str(text))?
+    if run_as is .Some(who) {
+        f.chown(who.0, who.1)?
+    }
+}
+
+/// Whether the file `name` in `dir` is one, and says `text`. A link is
+/// refused, and O_NONBLOCK keeps a planted FIFO from blocking before the
+/// regular-file check.
+priv fn holds(dir: files.Dir, name: str, text: str) -> bool needs { bridge.All } {
+    let .Ok(f) = try dir.open_file(name, files.Open { read: true, flags: std.os.O_NONBLOCK, ..files.how() }) else { return false }
+    let same = (try f.metadata()) is .Ok(m) && m.is_file() && (try f.read_all()) is .Ok(cur) && cur == std.bytes.of_str(text)
+    f.close()
+    same
+}
+
+/// Removes an agent's connection catalog without following symlinks on its
+/// directory, so a failed catalog refresh never leaves a stale nickname map
+/// behind for explicit account selection.
+pub fn remove_connections_file(config_dir: str, frag: str) needs { bridge.All } fails { os.Error } {
+    let dir = match (try files.open_dir_at(.None, paths.join(config_dir, fragment.bridge.runtime.CLAUDE_CONNECTIONS_DIR))) {
+        .Ok(d) => d,
+        .Err(e) => if e.kind == .NotFound { return } else { fail e },
+    }
+    let gone = try dir.unlink("$frag.json")
+    dir.close()
+    if gone is .Err(e) && e.kind != .NotFound {
+        fail e.clone()
+    }
+}
+
+/// `text`, written as `path` unless it holds it already, owned by
+/// `run_as`: how an agent's folder gets the files its runtime writes.
+pub fn keep(path: str, text: str, run_as: Option<(u32, u32)>) needs { bridge.All } fails { os.Error } {
+    if !((try files.read_to_string(path)) is .Ok(cur) && cur == text) {
+        files.write_text(path, text)?
+        if run_as is .Some(who) {
+            files.chown(path, who.0, who.1)?
+        }
+    }
+}
+
+/// A turn's message to its session's CLI (its session: `session_of`),
+/// started for it, resuming the session if its CLI kept it, when none runs;
+/// one that will not start ends saying why.
+priv fn begin(app: App, mut me: Here, ts: fragment.bridge.runtime.TurnStart, lease: Lease) needs { bridge.All } {
+    let (id, resume) = session_of(app, me)
+    let name = app.wire.name()
+    let cfg = app.cfg
+    let message = message(ts)
+    if (try write_connections_file(cfg.config_dir, ts.agent, cfg.run_as)) is .Err(e) {
+        fragment.bridge.log.event("$name.connections_failed", js.obj([("agent", js.of(ts.agent.fragment)), ("turn", js.of(ts.turn)), ("error", js.of("$e"))]))
+        let _ = try remove_connections_file(cfg.config_dir, ts.agent.fragment)
+        me.stop_running()
+        let _ = app.io.events.send(.End { turn: ts.turn.clone(), outcome: .Error("could not refresh connections catalog: $e") })
+        return
+    }
+    // its agent asks another model or effort now (`agent.json`), or its
+    // credential env vars changed (e.g. default account switched): the
+    // process it idles in stops between turns, and this turn resumes the
+    // session on the new ones
+    let flags = app.wire.flags(cfg, ts.agent)
+    let env_vars = credential_env_vars(app.wire, ts.agent)
+    if me.procs.len_linear() > 0 && !me.procs[0].is_as(flags, env_vars) {
+        fragment.bridge.log.event("$name.flags_changed", js.obj([("turn", js.of(ts.turn)), ("from", js.of(me.procs[0].flags)), ("to", js.of(flags))]))
+        me.stop_running()
+    }
+    if me.procs.len_linear() == 0 {
+        match move (try spawn(app, ts.agent, me.cwd, id, resume)) {
+            .Ok(p) => me.procs.push_linear(p),
+            .Err(e) => {
+                let _ = app.io.events.send(.End { turn: ts.turn.clone(), outcome: .Error(e.says) })
+                return
+            }
+        }
+    }
+    let started = me.procs[0].started
+    match (try app.wire.tell(mut me.procs[0], message)) {
+        .Ok(_) => {
+            let _ = app.io.events.send(.Taken { turn: ts.turn.clone() })
+        }
+        .Err(e) => fragment.bridge.log.event("$name.write", js.obj([("turn", js.of(ts.turn)), ("error", js.of("$e"))])),
+    }
+    me.turns.push(Turn { id: ts.turn.clone(), agent: ts.agent.clone(), message: if started { .None } else { .Some(message) }, retried: false, part: 1, draft: "", drafted_at: .None, draft_due: false, calls: sorted.Map.new(), said: .None, asked: [], stopping: false, lease })
+}
+
+/// Whether it was started with these.
+priv fn Proc.is_as(p: Proc, flags: fragment.bridge.runtime.ClaudeSettings, env_vars: [(str, str)]) -> bool {
+    p.flags == flags && p.env_vars == env_vars
+}
+
+/// Starts the session's CLI: resuming it, or naming it new.
+priv fn spawn(app: App, agent: fragment.bridge.runtime.Agent, cwd: str, id: str, resume: bool) -> Proc needs { bridge.All } fails { base.Oops } {
+    let words = app.wire.words()
+    app.wire.prepare(cwd, agent, app.cfg.run_as) catch { e => fail base.oops("$cwd: $e") }
+    let conn_path = write_connections_file(app.cfg.config_dir, agent, app.cfg.run_as) catch { e => {
+        let _ = try remove_connections_file(app.cfg.config_dir, agent.fragment)
+        fail base.oops("${app.cfg.config_dir}: $e")
+    } }
+    let flags = app.wire.flags(app.cfg, agent)
+    let c = as_person(app.wire, app.cfg, app.cfg.bin).args(app.wire.args(app.cfg, id, resume, flags)).current_dir(cwd)
+    // its terminal's `fragment` acts as the agent, for its owner, as a
+    // Hermes agent's does (its profile's environment)
+    c = c.env("FRAGMENT_AS_AGENT", agent.fragment)
+        .env("FRAGMENT_FOR", agent.owner)
+        .env("FRAGMENT_CONNECTIONS_FILE", conn_path)
+    // the agent's connections, as every runtime's tools get them: a
+    // placeholder its computer's egress swaps (never a model's key)
+    let env_vars = credential_env_vars(app.wire, agent)
+    for v in env_vars {
+        c = c.env(v.0, v.1)
+    }
+    let kid = child.start(c, child.How { stdin: true, stdout: true, stderr: true }) catch { e =>
+        fail base.oops(if e.kind == .NotFound { words.not_installed.clone() } else { "${words.product} did not start: $e" })
+    }
+    let stdin = base.must(kid.take_stdin(), "piped")
+    let stdout = base.must(kid.take_stdout(), "piped")
+    let err = base.must(kid.take_stderr(), "piped")
+    let lines = chan.Queue.new<str>(256)
+    let gone = chan.Watch.new(false)
+    let stderr = chan.Watch.new<str>("")
+    app.jobs.go(.Reads { out: move stdout, err: move err, to: lines.share(), tail: stderr.share(), gone: gone.share() })
+    let name = app.wire.name()
+    fragment.bridge.log.event("$name.start", js.obj([("agent", js.of(agent.fragment)), ("session", js.of(id)), ("resume", js.of(resume))]))
+    let p = Proc { child: move kid, stdin: move stdin, lines: move lines, stderr: move stderr, gone: move gone, resumed: resume, started: false, wire: app.wire.opened(cwd, id, resume, flags), flags, env_vars }
+    if (try app.wire.hello(mut p)) is .Err(why) {
+        fragment.bridge.log.event("$name.hello_failed", js.obj([
+            ("agent", js.of(agent.fragment)),
+            ("session", js.of(id)),
+            ("error", js.of(fragment.bridge.records.cut(why.says, 300))),
+        ]))
+        p.down(0)
+        fail why.clone()
+    }
+    p
+}
+
+/// What a process said next.
+priv enum Said {
+    /// Nobody waits on it any more.
+    Gone,
+    /// A line of its output; none at its end.
+    Line { line: Option<str> },
+    /// So many bytes of its errors; none at their end.
+    Error { n: u64 },
+    /// A line that found no room is offered again.
+    Room,
+}
+
+/// How long a line that found no room for it waits to be offered again.
+priv const ROOM_NS: u64 = 5_000_000
+
+/// A process's output handed on a line at a time, until it ends (nothing
+/// more comes on `to` then), and the last `STDERR_TAIL_MAX_BYTES` of what
+/// it says of its errors, until those end, or nobody waits on it. A session
+/// slow to take its lines holds up the lines alone, never the errors.
+priv fn read_both(move out: child.Pipe, err: child.Pipe, to: chan.Queue<str>, tail: chan.Watch<str>, gone: chan.Watch<bool>) needs { bridge.All } {
+    let lines = out.lines()
+    let buf = [0u8; 1024]
+    let (speaks, errs) = (true, true)
+    let line: Option<str> = .None
+    // bounded by the process: ends with its output and its errors
+    while speaks || errs {
+        let next = clock.after(ROOM_NS)
+        let said = task.select<Said>({ mut w =>
+            if gone.is(true, w) {
+                return .Some(.Gone)
+            }
+            if errs && err.poll_read(mut w, mut buf) is .Some(read) {
+                return .Some(.Error { n: (read.ok() ?? 0) })
+            }
+            if line.is_some() {
+                return if w.at(next) { .Some(.Room) } else { .None }
+            }
+            if speaks && lines.poll(std.u64.MAX, mut w) is .Some(came) {
+                return .Some(.Line { line: came.clone() })
+            }
+            .None
+        }) ?? .Gone
+        match said {
+            .Gone => break,
+            .Error { n: 0 } => errs = false,
+            .Error { n } => {
+                let more = std.text.from_utf8_lossy(buf[..n])
+                let _ = tail.set(the_end_of("${tail.get()}$more", STDERR_TAIL_MAX_BYTES))
+            }
+            .Line { line: .None } => {
+                speaks = false
+                to.close()
+            }
+            .Line { line: .Some(l) } => line = .Some(l.clone()),
+            .Room => {}
+        }
+        if line is .Some(l) {
+            match to.try_send(l.clone()) {
+                .Ok(_) => line = .None,
+                .Err(.Full { .. }) => {}
+                .Err(.Closed { .. }) => break,
+            }
+        }
+    }
+    to.close()
+    lines.close()
+}
+
+/// The last `max` bytes of `s` at most, whole characters.
+priv fn the_end_of(s: str, max: u64) -> str {
+    if s.len() <= max {
+        return s.clone()
+    }
+    let at = s.len() - max
+    while at < s.len() && !s.is_char_boundary(at) {
+        at += 1
+    }
+    s[at..].clone()
+}
+
+/// One JSON line to the CLI's input.
+pub fn write(stdin: child.Pipe, v: std.json.Value) needs { bridge.All } fails { os.Error } {
+    let line = js.bytes_of(v)
+    line.push('\n')
+    stdin.write_all(line)?
+}
+
+/// A turn the bridge let go of (`Forget`: it went quiet past its bound, or
+/// its agent left), or one a Start found still running, ends on its
+/// process before any other turn starts there: interrupted, its remaining
+/// output read and dropped until its end (`Wire.drained`). One that
+/// gives none within `drain` (an interrupt unanswered, a process hung) has
+/// its process replaced, stopped and killed past a grace, and the next turn
+/// resumes the session in a new one. So one turn's words and end are never
+/// another's (Alex's review of #812). Holds the session's other commands
+/// meanwhile, as the next turn's start must wait.
+priv fn retire_turn(app: App, mut me: Here, turn: str) needs { bridge.All } {
+    if me.procs.len_linear() == 0 {
+        return
+    }
+    me.requests += 1
+    app.wire.interrupt(mut me.procs[0], me.requests)
+    let until = clock.after(app.cfg.drain)
+    let ended = false
+    // bounded by the drain's moment, or the process's output ending
+    while !ended && me.procs[0].next_line(until) is .Line(line) {
+        let .Ok(v) = try js.parse(line) else { continue }
+        ended = app.wire.drained(mut me.procs[0], v)
+    }
+    fragment.bridge.log.event("${app.wire.name()}.retired", js.obj([("turn", js.of(turn)), ("ended", js.of(ended))]))
+    if !ended {
+        me.stop_running()
+    }
+}
+
+/// A session's process stops: its input closes (it finishes and exits),
+/// and past a grace it is killed.
+priv fn stop(move p: Proc) needs { bridge.All } {
+    p.down(EXIT_GRACE_MS)
+}
+
+/// Its input closed, and killed past `grace_ms` (0: at once, as Rust's
+/// `kill_on_drop` does when it is dropped); what read its output ends.
+priv fn Proc.down(move p: Proc, grace_ms: u64) needs { bridge.All } {
+    let Proc { child: kid, stdin, lines, stderr, gone, .. } = move p
+    stdin.close()
+    let until = clock.after(os.ms(grace_ms))
+    let ended = grace_ms > 0 && (task.select({ mut w => if kid.poll(mut w).is_some() { .Some(true) } else if w.at(until) { .Some(false) } else { .None } }) ?? false)
+    let_down(kid, ended, false)
+    let _ = gone.set(true)
+    gone.free()
+    lines.close()
+    lines.free()
+    stderr.free()
+}
+
+/// When a draft that grew since it was said is to be said again: its
+/// interval out.
+pub fn draft_due(t: Turn) -> Option<u64> {
+    if !t.draft_due {
+        return .None
+    }
+    t.drafted_at.map({ move at => at + os.ms(fragment.bridge.limits.DRAFT_INTERVAL_MS) })
+}
+
+/// The draft so far, when it grew and its interval is out (a turn's first
+/// at once).
+pub fn due_draft(mut t: Turn, now: u64) -> Option<str> {
+    if !t.draft_due || (draft_due(t) is .Some(due) && now < due) {
+        return .None
+    }
+    t.draft_due = false
+    t.drafted_at = .Some(now)
+    .Some(fragment.bridge.records.cut_bytes(t.draft, fragment.bridge.limits.DRAFT_TEXT_MAX_BYTES))
+}
+
+/// A call's place in its response: one after the last call said, when that
+/// was the same response's, else the first.
+pub fn place(mut said: Option<(str, u32)>, response: str) -> u32 {
+    let at = if said is .Some(s) && s.0 == response { s.1 } else { 0u32 }
+    said = .Some((response.clone(), at + 1))
+    at
+}
+
+/// The cards of a question the CLI asked (`questions`, each with its
+/// `question` and `options[].label`), each by its call's id and its place
+/// (so a call asked again is the same card), its options, and "Other" in
+/// words, answered on the computer alone (`PromptOption.computer`, never
+/// in a record) when the question says it is secret (`isSecret`); kept as
+/// the turn's (`Turn.asked`), the call's answer waiting on them all
+/// (`answered`).
+pub fn ask_cards(mut t: Turn, request: str, tool_use_id: str, move input: std.json.Value, questions: [std.json.Value], events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    let cards: Vec<(str, str, Vec<str>, Option<str>)> = []
+    for i in 0..questions.len() {
+        let q = questions[i]
+        let card = "${fragment.bridge.records.cut(tool_use_id, 56)}-q$i"
+        let text = js.at(q, "question").as_str() ?? ""
+        let labels: Vec<str> = seq.filter_map(js.items(js.at(q, "options")), { o => js.at(o, "label").as_str() })
+        let options: Vec<fragment.bridge.records.PromptOption> = []
+        for j in 0..labels.len() {
+            options.push(fragment.bridge.records.PromptOption { id: "o$j", label: labels[j].clone(), style: .None, words: false, computer: false })
+        }
+        let secret = js.at(q, "isSecret") is .Bool { value: true }
+        options.push(fragment.bridge.records.PromptOption { id: "other", label: if secret { "Your answer" } else { "Other" }, style: .None, words: true, computer: secret })
+        let _ = events.send(.Prompt { turn: t.id.clone(), prompt: card.clone(), text: text.clone(), options, ttl_ms: .None })
+        cards.push((card, text, labels, .None))
+    }
+    t.asked.push(Asked { request: request.clone(), tool_use_id: tool_use_id.clone(), input, cards })
+}
+
+/// A card's answer (none: it expired), kept on its question: the question
+/// whole once each of its cards is answered (`Ok`), refused once one is not
+/// (`Err`), or neither yet (`None`). Its cards are the turn's no more once
+/// it is whole or refused.
+pub fn answered(mut t: Turn, prompt: str, option: Option<str>, words: Option<str>) -> Option<Result<Asked, Asked>> {
+    let i = t.asked.find_index({ a => a.cards.any({ c => c.0 == prompt }) })?
+    let j = t.asked[i].cards.find_index({ c => c.0 == prompt })?
+    let labels = t.asked[i].cards[j].2.clone()
+    let said: Option<str> = match option {
+        .None => .None,
+        .Some(o) => if o == "other" { .Some(words.clone() ?? "") } else { base.either(labelled(labels, o), words.clone()) },
+    }
+    let .Some(said) = said else {
+        return .Some(.Err(base.must((try t.asked.remove(i)).ok(), "found")))
+    }
+    t.asked[i].cards[j].3 = .Some(said)
+    if t.asked[i].cards.all({ c => c.3.is_some() }) {
+        return .Some(.Ok(base.must((try t.asked.remove(i)).ok(), "found")))
+    }
+    .None
+}
+
+/// The label of the option `o<n>`.
+priv fn labelled(labels: [str], option: str) -> Option<str> {
+    if !option.starts_with("o") {
+        return .None
+    }
+    let n = nums.read_u64(option[1..])?
+    if n < labels.len() { .Some(labels[n].clone()) } else { .None }
+}
+
+/// Its sessions' folder of what the runtime keeps of its own, as JSON:
+/// `<state_dir>/<file>`, read whole (none or unread: empty) and written
+/// whole, renamed into place. Its sessions share it: Rust's callers held a
+/// lock over the write too, and a guard here may not wait, so a change goes
+/// through `writing`, one at a time, and a look needs only the map's lock.
+pub struct Kept<V> {
+    path: str,
+    of: chan.Watch<sorted.Map<str, V>>,
+    writing: chan.Gate,
+}
+
+pub fn Kept.load<V: std.Json + std.Clone + std.Portable + std.Storable>(state_dir: str, file: str) -> Kept<V> needs { bridge.All } {
+    let path = paths.join(state_dir, file)
+    let of = kept_map<V>(path)
+    Kept { path, of: chan.Watch.new<sorted.Map<str, V>>(of), writing: chan.Gate.new(1) }
+}
+
+pub fn Kept.free<V: std.Json + std.Clone + std.Portable + std.Storable>(move me: Kept<V>) {
+    let Kept { of, writing, .. } = move me
+    of.free()
+    writing.free()
+}
+
+pub fn Kept.get<V: std.Json + std.Clone + std.Portable + std.Storable>(me: Kept<V>, key: str) -> Option<V> {
+    me.of.get().get(key)
+}
+
+pub fn Kept.set<V: std.Json + std.Clone + std.Portable + std.Storable>(me: Kept<V>, key: str, value: V) needs { bridge.All } fails { os.Error } {
+    let _ = me.change(key, { _ => value.clone() })?
+}
+
+/// What `change` makes of what it keeps for `key`, kept.
+priv fn Kept.change<V: std.Json + std.Clone + std.Portable + std.Storable>(me: Kept<V>, key: str, change: |Option<V>| -> V) -> V needs { bridge.All } fails { os.Error } {
+    if !me.writing.acquire() {
+        fail os.other("it was let go")
+    }
+    let of = me.of.get()
+    let value = change(of.get(key))
+    let _ = of.insert(key.clone(), value.clone())
+    let _ = me.of.set(of.clone())
+    let kept = try keep_map(me.path, js.bytes_of(of))
+    me.writing.release()
+    kept?
+    value
+}
+
+/// What of `SOUL.md` an agent's `AGENTS.md` carries, at most: well within
+/// the project instructions Codex reads (32 KiB by default).
+pub const SOUL_MAX_BYTES: u64 = 16 * 1024
+
+/// The agent's `AGENTS.md`, which Codex and Antigravity each read in its
+/// working folder as a conversation starts (and nothing above it): who it
+/// is, the `fragment` CLI that acts as it, and its soul (`soul`: its
+/// `SOUL.md`, none if it has none), carried whole, as Claude Code's
+/// `@SOUL.md` imports it (neither imports a file, and a read of it would be
+/// a step of every conversation's first turn).
+pub fn agents_md(agent: fragment.bridge.runtime.Agent, soul: Option<str>) -> str {
+    let soul = base.trim(soul ?? "")
+    if soul.is_empty() {
+        soul = "Your owner hasn't written it yet."
+    } else if soul.len() > SOUL_MAX_BYTES {
+        soul = "${fragment.bridge.records.cut_bytes(soul, SOUL_MAX_BYTES)}\n\n(The rest is in `SOUL.md`.)"
+    }
+    "# This computer\n\nYou are ${agent.name}, an agent fragment (`${agent.fragment}`) on its owner's computer, working for `${agent.owner}`. Each chat you are in is a fragment; what you write in your turn is your reply there.\n\nThe `fragment` CLI acts as you here: the computer signs each request as you, so it needs no login or keys, and it acts for your owner where they may. Run `fragment skill` for its guide: making, deploying and sharing apps, reading and writing fragments, routines, and search.\n\nYour computer writes this file again when it changes. Keep your own notes in `NOTES.md` in this folder, and read them when you need them. Your agent fragment keeps them and `SOUL.md`, so they outlast this computer.\n\n# Who you are and your job\n\nThis is your `SOUL.md`, in this folder, which your owner edits too.\n\n$soul\n"
+}
+
+/// The agent's working directory, made ready for a CLI that reads
+/// `AGENTS.md`: its own (`run_as`'s), with its `AGENTS.md` as it is now
+/// (its soul as it is now).
+pub fn prepare_agents_md(cwd: str, agent: fragment.bridge.runtime.Agent, run_as: Option<(u32, u32)>) needs { bridge.All } fails { os.Error } {
+    files.create_dir_all(cwd)?
+    if run_as is .Some(who) {
+        files.chown(cwd, who.0, who.1)?
+    }
+    let soul = (try files.read_to_string(paths.join(cwd, "SOUL.md"))).ok()
+    keep(paths.join(cwd, "AGENTS.md"), agents_md(agent, soul), run_as)?
+}

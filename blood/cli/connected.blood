@@ -1,0 +1,800 @@
+/// `fragment connection call`: one call to a connected service's API,
+/// as the agent.
+///
+/// On a computer an agent holds no credential: each connection it may use
+/// is a placeholder in an environment variable (`fcx_<provider>_<tag>`,
+/// docs/computers.md, "Connections and operator keys"), and the computer's
+/// intercept swaps in a short-lived token on the way to that provider's own
+/// hosts. This command is the one caller every connection's skill shares
+/// (FIN-509): it finds the provider's placeholder, sends it as a bearer
+/// token, prints the answer or saves it whole, and says a refusal one way,
+/// with what the provider answered and what to tell the owner. A skill is
+/// then its provider's paths and quirks, and no code.
+///
+/// It knows no provider: a name, a URL and a body are all it is given, and
+/// what a provider answers is passed on as it came, read by no rule of ours.
+namespace fragment.cli.connected
+
+/// A connection's placeholder begins so, a key's so (`fragment_core::swap`).
+priv const PLACEHOLDER_PREFIXES: [str; 2] = [fragment.core.swap.CONNECTION_PREFIX, fragment.core.swap.KEY_PREFIX]
+/// How long one call may take, unless it says (`--timeout`, for a large
+/// file), and the longest it may say.
+priv const TIMEOUT_S: u64 = 120
+priv const TIMEOUT_MAX_S: u64 = 3600
+/// The most of an answer printed: a longer one is saved to a file, and the
+/// file named, so one call never fills an agent's context (64 KiB of JSON
+/// is some sixteen thousand tokens).
+pub const PRINT_MAX_BYTES: u64 = 64 << 10
+/// The most of an answer taken at all. It goes to its file as it comes, so
+/// this bounds the disk, never memory.
+priv const ANSWER_MAX_BYTES: u64 = 512 << 20
+/// The most of a GraphQL answer, which is held whole to read its `errors`.
+priv const GRAPHQL_MAX_BYTES: u64 = 16 << 20
+/// The most of a refusal's body read, and said back.
+priv const REFUSAL_MAX_BYTES: u64 = 16 << 10
+/// What a header's name may hold.
+const NAME_BYTES: [u8] = b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+/// The most redirects one call follows.
+priv const REDIRECTS_MAX: u64 = 10
+
+/// Environment variable pointing to the computer's multi-account connections
+/// catalog (`connections.json`), containing placeholders and metadata.
+pub const CONNECTIONS_FILE_ENV: str = "FRAGMENT_CONNECTIONS_FILE"
+/// Optional environment variable pointing to the runtime readiness file
+/// (`ready.json`) written outside `/data` by hermes-boot. When set, explicit
+/// account selection refuses while the agent is not listed as ready (e.g.
+/// when a read-only profile filesystem prevented replacing or unlinking a
+/// stale connections catalog).
+pub const READY_FILE_ENV: str = "FRAGMENT_READY_FILE"
+/// Environment variable selecting a specific account for `fragment connection call`.
+pub const CONNECTION_ACCOUNT_ENV: str = "FRAGMENT_CONNECTION_ACCOUNT"
+
+/// One entry in `FRAGMENT_CONNECTIONS_FILE` for a multi-account provider.
+@derive(Eq, std.Json)
+pub struct CatalogAccount {
+    pub id: str,
+    @std.Json(default: true)
+    pub account: Option<str>,
+    @std.Json(default: true)
+    pub nickname: Option<str>,
+    @std.Json(default: true)
+    pub default: bool,
+    @std.Json(default: true)
+    pub access: Option<str>,
+    @std.Json(default: true)
+    pub granted: Vec<str>,
+    @std.Json(default: true)
+    pub placeholder: str,
+}
+
+priv fn CatalogAccount.label(me: CatalogAccount) -> str {
+    let (n, a) = (me.nickname.clone() ?? "", me.account.clone() ?? "")
+    if !n.is_empty() && !a.is_empty() {
+        "$n ($a)"
+    } else if !n.is_empty() {
+        "$n"
+    } else if !a.is_empty() {
+        "$a"
+    } else {
+        me.id.clone()
+    }
+}
+
+/// What `fragment connection call` was asked.
+@derive(Default)
+pub struct Call {
+    pub provider: str,
+    pub method: str,
+    pub url: str,
+    /// `name=value`, each added to the URL's query, encoded.
+    pub params: Vec<str>,
+    /// The body: JSON as written, `@file`, or `-` (stdin).
+    pub body: Option<str>,
+    /// A GraphQL document: the body is `{query, variables}`, and an answer
+    /// that names `errors` is a failure.
+    pub query: Option<str>,
+    pub variables: Option<str>,
+    pub content_type: Option<str>,
+    /// `Name: value`, each sent as written.
+    pub headers: Vec<str>,
+    /// Where the answer's body is saved whole, instead of printed.
+    pub out: Option<str>,
+    /// The environment variable that holds the token, over the provider's
+    /// placeholder (off a computer: any token of the provider's).
+    pub env: Option<str>,
+    /// Select a specific account by email, nickname, or account id when the
+    /// agent has access to several accounts for `provider`.
+    pub account: Option<str>,
+    /// Seconds the call may take, over `TIMEOUT_S`.
+    pub timeout: Option<u64>,
+}
+
+/// A call that did not answer as asked: what `fragment connection call`
+/// says on stderr, one line of JSON, and exits 1.
+@derive(Eq)
+pub struct Refused {
+    pub status: u16,
+    pub code: str,
+    pub message: str,
+    /// What the provider answered, as it came: its JSON, or its text. None
+    /// where it said nothing, or the refusal is this command's own.
+    pub body: Option<std.json.Value>,
+}
+
+fn Refused.new(status: u16, code: str, message: str) -> Refused {
+    Refused { status, code: code.clone(), message: message.clone(), body: .None }
+}
+
+/// The line an agent reads: the refusal, what to do about it, and what
+/// the provider answered.
+pub fn Refused.said(me: Refused, provider: str) -> std.json.Value {
+    let said = js.obj([
+        ("error", js.of(me.code)),
+        ("status", js.of(me.status)),
+        ("message", js.of(me.message)),
+        ("hint", js.of(hint(me.code, me.status, provider))),
+    ])
+    if me.body is .Some(body) {
+        js.put(mut said, "body", body.clone())
+    }
+    said
+}
+
+/// What to do about a refusal: the computer's own (`not_connected`,
+/// `forbidden`), or the provider's by its status.
+priv fn hint(code: str, status: u16, provider: str) -> str {
+    match (code, status) {
+        ("not_connected", _) => "your owner has not connected $provider (or must again), or left it out of what you may use: ask them to connect it in Settings, under Connections",
+        ("unknown_account", _) => "run `fragment connection accounts $provider` to see the accounts you may use, or ask your owner in Settings, under Connections",
+        ("ambiguous_account", _) => "run `fragment connection accounts $provider` and pass the exact email address or account id",
+        ("forbidden", _) => "your owner narrowed your connections and left $provider out, connected it read only (a change refused while reads work: they allow changes in Settings, under Connections), or the call went to a host that is not $provider's",
+        ("redirected", _) => "the address answered a redirect that is not followed: more than ten in a row, or one to plain http, which a token that is no placeholder never goes over",
+        ("insufficient_scope", _) => "the connection lacks this permission: your owner connected $provider read only, or left this part out (they allow it in Settings, under Connections)",
+        (_, 401) => "$provider refused the connection's token: ask your owner to reconnect $provider in Settings, under Connections",
+        (_, 403) => "$provider refused it: the connected account may not do this, or your owner left this permission out (they add it in Settings, under Connections, with a reconnect)",
+        (_, 429) => "the provider's rate limit: wait, then ask for less at a time",
+        _ => "",
+    }
+}
+
+priv fn is_placeholder(provider: str, v: str) -> bool {
+    PLACEHOLDER_PREFIXES.any({ p => match (try v.strip_prefix("$p${provider}_")) {
+        .Ok(tag) => !tag.is_empty() && std.bytes.of_str(tag).all({ b => std.text.is_ascii_hexdigit(b) }),
+        .Err(_) => false,
+    } })
+}
+
+/// The first of `vars` named so, as it is.
+priv fn var_of(vars: [(str, str)], name: str) -> Option<str> {
+    for (n, v) in vars {
+        if n == name {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// The first of `vars` named so, trimmed; none where it is empty.
+priv fn held_in(vars: [(str, str)], name: str) -> Option<str> {
+    let v = base.trimmed(var_of(vars, name) ?? "")
+    if v.is_empty() { .None } else { .Some(v) }
+}
+
+/// Reads the multi-account connection catalog (`FRAGMENT_CONNECTIONS_FILE`)
+/// for `provider`. Returns empty when no catalog file is present.
+pub fn catalog_accounts(provider: str, vars: [(str, str)]) -> Vec<CatalogAccount> needs { fcli.All } fails { Refused } {
+    if held_in(vars, READY_FILE_ENV) is .Some(ready_path) {
+        let ready = held_in(vars, "FRAGMENT_AS_AGENT") is .Some(frag) && is_ready(ready_path, frag)
+        if !ready {
+            fail Refused.new(0, "not_connected", "$provider's connections catalog is refreshing; retry in a moment")
+        }
+    }
+    let path = held_in(vars, CONNECTIONS_FILE_ENV) ?? return []
+    let text = match (try files.read_to_string(path)) {
+        .Ok(t) => t,
+        .Err(e) => if e.kind is .NotFound {
+            return []
+        } else {
+            fail Refused.new(0, "not_connected", "cannot read $CONNECTIONS_FILE_ENV: $e")
+        }
+    }
+    let v = js.parse(text) catch { e => fail Refused.new(0, "not_connected", "invalid $CONNECTIONS_FILE_ENV: ${js.says(e)}") }
+    let out: Vec<CatalogAccount> = []
+    for item in js.items(js.at(js.at(v, "providers"), provider)) {
+        if (try js.read<CatalogAccount>(item)) is .Ok(a) {
+            out.push(a)
+        }
+    }
+    out
+}
+
+/// Whether the runtime readiness file lists the agent `frag`.
+priv fn is_ready(path: str, frag: str) -> bool needs { fcli.All } {
+    let text = files.read_to_string(path) catch { _ => return false }
+    let v = js.parse(text) catch { _ => return false }
+    !js.word(js.at(v, "runtimes"), frag).is_empty()
+}
+
+/// JSON output for `fragment connection accounts <provider>` (never includes
+/// raw placeholders).
+pub fn accounts_json(provider: str, vars: [(str, str)]) -> std.json.Value needs { fcli.All } fails { Refused } {
+    let accounts: Vec<std.json.Value> = []
+    for a in catalog_accounts(provider, vars)? {
+        let o = js.obj([("id", js.of(a.id)), ("default", js.of(a.default))])
+        if a.account is .Some(account) {
+            js.put(mut o, "account", js.text(account))
+        }
+        if a.nickname is .Some(nickname) {
+            js.put(mut o, "nickname", js.text(nickname))
+        }
+        if a.access is .Some(access) {
+            js.put(mut o, "access", js.text(access))
+        }
+        if !a.granted.is_empty() {
+            js.put(mut o, "granted", js.of(a.granted))
+        }
+        accounts.push(o)
+    }
+    js.obj([("provider", js.text(provider)), ("accounts", js.list(accounts))])
+}
+
+/// Resolves an explicit account selector (email, nickname, or account id)
+/// against `FRAGMENT_CONNECTIONS_FILE`. Never silently falls back to the
+/// default account on a miss or ambiguity.
+pub fn select_account(provider: str, selector: str, vars: [(str, str)]) -> (str, bool) needs { fcli.All } fails { Refused } {
+    let sel = base.trimmed(selector)
+    if sel.is_empty() {
+        fail Refused.new(0, "unknown_account", "--account for $provider cannot be empty")
+    }
+    let accts = catalog_accounts(provider, vars)?
+    let sel_low = base.lower(sel)
+    let by_id = seq.keep(accts, { a => base.lower(base.trimmed(a.id)) == sel_low })
+    let by_email = seq.keep(accts, { a => named_so(a.account, sel_low) })
+    let exact = if !by_id.is_empty() {
+        by_id
+    } else if !by_email.is_empty() {
+        by_email
+    } else {
+        seq.keep(accts, { a => named_so(a.nickname, sel_low) })
+    }
+    if exact.len() == 1 {
+        let p = base.trimmed(exact[0].placeholder)
+        if !is_placeholder(provider, p) {
+            fail Refused.new(0, "not_connected", "account ${base.quoted(sel)} for $provider has no valid placeholder")
+        }
+        return (p, true)
+    }
+    if exact.len() > 1 {
+        fail Refused.new(0, "ambiguous_account", "account ${base.quoted(sel)} for $provider matches several accounts: ${labels(exact)}; pass the exact email or account id")
+    }
+    let avail = if accts.is_empty() { "none" } else { labels(accts) }
+    fail Refused.new(0, "unknown_account", "account ${base.quoted(sel)} matched no allowed $provider account (available: $avail)")
+}
+
+priv fn named_so(name: Option<str>, low: str) -> bool {
+    name is .Some(n) && base.lower(base.trimmed(n)) == low
+}
+
+priv fn labels(accts: [CatalogAccount]) -> str {
+    std.text.join(seq.map(accts, { a => a.label() }), ", ")
+}
+
+/// The provider's token for this agent: the variable `env` names, else the
+/// one whose value is the provider's placeholder. The second is whether it
+/// is a placeholder (worthless anywhere but this computer's egress).
+pub fn token(provider: str, env: Option<str>, vars: [(str, str)]) -> (str, bool) fails { Refused } {
+    if env is .Some(name) {
+        let v = held_in(vars, name) ?? fail Refused.new(0, "not_connected", "$name is not set")
+        let placeholder = is_placeholder(provider, v)
+        return (v, placeholder)
+    }
+    // sorted, so two variables of one provider answer the same each time,
+    // and a connection's placeholder first: a person's Vault secret may
+    // share its name (`vault::name_ok`), and is never sent in its place
+    let held: Vec<(str, str)> = seq.keep(vars, { pair => is_placeholder(provider, base.trimmed(pair.1)) })
+    held.sort()
+    for (_, v) in held {
+        if base.trimmed(v).starts_with(fragment.core.swap.CONNECTION_PREFIX) {
+            return (base.trimmed(v), true)
+        }
+    }
+    if held.is_empty() {
+        fail Refused.new(0, "not_connected", "no variable here holds $provider's placeholder: it is not connected for you")
+    }
+    (base.trimmed(held[0].1), true)
+}
+
+/// The address called: `url` with each of `params` added to its query.
+/// HTTPS, or (a placeholder alone, which is no secret off this computer)
+/// HTTP; never one that carries a user or a password.
+pub fn address(url: str, params: [str], placeholder: bool) -> str fails { fcli.Error } {
+    let u = base.url(url) catch { e => fail fcli.oops("${base.quoted(url)} is no URL ($e): name it whole, https://<the provider's host>/<path>") }
+    if u.scheme != "https" && !(placeholder && u.scheme == "http") {
+        fail fcli.oops("${base.quoted(url)}: a token goes over https alone")
+    }
+    if u.host.is_empty() || !u.username().is_empty() || !u.password().is_empty() {
+        fail fcli.oops("${base.quoted(url)}: a host, and no user or password in the address")
+    }
+    if params.is_empty() {
+        return u.href()
+    }
+    let more = forms.new()
+    for p in params {
+        let (name, value) = base.split_once(p, "=") ?? ("", "")
+        if name.is_empty() {
+            fail fcli.oops("--param ${base.quoted(p)}: name=value")
+        }
+        more.add(name, value)
+    }
+    more.onto(u)
+}
+
+/// Where a body of `-` is read from (Rust's `stdin: &mut dyn Read`).
+pub enum Piped {
+    Stdin,
+    Given(Vec<u8>),
+}
+
+/// The body sent and its content type: none, `--body`'s (JSON unless
+/// `--content-type` says otherwise, and then held to be JSON), or a GraphQL
+/// document's `{query, variables}`.
+pub fn body(call: Call, stdin: Piped) -> Option<(Vec<u8>, str)> needs { fcli.All } fails { fcli.Error } {
+    if call.query is .Some(document) {
+        if call.body.is_some() {
+            fail fcli.oops("--query makes the body: name it or --body, not both")
+        }
+        let variables = js.obj([])
+        if call.variables is .Some(v) {
+            variables = js.parse(v) catch { _ => fail fcli.oops("--variables is a JSON object") }
+            if js.object(variables).is_none() {
+                fail fcli.oops("--variables is a JSON object")
+            }
+        }
+        return .Some((js.bytes_of(js.obj([("query", js.text(document)), ("variables", variables)])), "application/json"))
+    }
+    if call.variables.is_some() {
+        fail fcli.oops("--variables go with --query")
+    }
+    let given = call.body.clone() ?? return .None
+    let bytes: Vec<u8> = if given == "-" {
+        match stdin {
+            .Stdin => fcli.stdin_bytes()?,
+            .Given(b) => b.clone(),
+        }
+    } else if (try given.strip_prefix("@")) is .Ok(file) {
+        files.read(file) catch { e => fail fcli.oops("--body @$file: $e") }
+    } else {
+        std.bytes.of_str(given)
+    }
+    let content_type = call.content_type.clone() ?? "application/json"
+    if content_type.starts_with("application/json") && (try js.parse_bytes(bytes)).is_err() {
+        fail fcli.oops("--body is not JSON (another kind of body names its --content-type)")
+    }
+    .Some((bytes, content_type))
+}
+
+/// `--header`'s, each `Name: value`: never the token's own.
+priv fn headers(given: [str]) -> Vec<(str, str)> fails { fcli.Error } {
+    let out: Vec<(str, str)> = []
+    for h in given {
+        let (name, value) = base.split_once(h, ":") ?? ("", "")
+        let name = base.trimmed(name)
+        if name.is_empty() {
+            fail fcli.oops("--header ${base.quoted(h)}: Name: value")
+        }
+        if name.eq_ignore_ascii_case("authorization") {
+            fail fcli.oops("--header: the token is sent for you, as Authorization")
+        }
+        out.push((name, base.trimmed(value)))
+    }
+    out
+}
+
+/// A refusal, from its answer's body. Its code is the body's own `error`
+/// where that is a word, as the computer's is (`{error: "not_connected" |
+/// "forbidden", message}`) and OAuth's (`{error, error_description}`, RFC
+/// 6749); its words are the body's `message` or `error_description`, else
+/// its status. No provider's own shape is read for either: the body is
+/// passed on as it came (its JSON, else its text, cut at
+/// `REFUSAL_MAX_BYTES`), for the agent to read.
+pub fn refusal(status: u16, text: str) -> Refused {
+    let parsed: Option<std.json.Value> = (try js.parse(text)).ok()
+    let code = said_as(parsed, "error") ?? ""
+    let message = said_as(parsed, "message") ?? said_as(parsed, "error_description") ?? "HTTP $status"
+    let body: Option<std.json.Value> = if base.trimmed(text).is_empty() {
+        .None
+    } else if text.len() > REFUSAL_MAX_BYTES {
+        let end = REFUSAL_MAX_BYTES
+        while !text.is_char_boundary(end) {
+            end -= 1
+        }
+        .Some(js.text("${text[..end]}… (cut: ${text.len()} bytes in all)"))
+    } else {
+        .Some(parsed ?? js.text(text))
+    }
+    Refused { status, code, message, body }
+}
+
+/// The word an answer's body holds under `key`, if it holds one there.
+priv fn said_as(parsed: Option<std.json.Value>, key: str) -> Option<str> {
+    if parsed is .Some(v) && js.at(v, key).as_str() is .Some(s) && !s.is_empty() { .Some("$s") } else { .None }
+}
+
+/// A good answer, and where its body went.
+@derive(Eq)
+pub struct Answer {
+    pub status: u16,
+    pub content_type: Option<str>,
+    pub body: Body,
+}
+
+/// An answer's body: short enough to print, or saved whole to a file.
+@derive(Eq)
+pub enum Body {
+    Printed(Vec<u8>),
+    /// `--out`'s file, or (`spilled`) one made for an answer too long to
+    /// print.
+    Saved { path: str, bytes: u64, spilled: bool },
+}
+
+/// What a body that is not as long as it stated (or is over the most taken)
+/// says.
+priv fn short(bytes: u64, stated: Option<u64>) -> str {
+    "the answer is $bytes bytes of the ${(stated.map({ move n => "$n" }) ?? "?")} it states (or over $ANSWER_MAX_BYTES): nothing was kept"
+}
+
+/// The client one call is made with. It follows a redirect, and the token
+/// goes to the host it was sent to alone:
+///
+/// - reqwest drops Authorization when a redirect leaves the host or the
+///   port (redirect.rs, `remove_sensitive_headers`), so a download that
+///   answers a signed address on a storage host is fetched there without it;
+/// - but it keeps it while both stay the same, whatever the scheme. So a
+///   token that is no placeholder is sent by a client that makes no plain
+///   HTTP request at all (`https_only`): not its first, which `address`
+///   refuses with better words, and not a redirect's, where the same host
+///   and port over http would carry it in the clear. A placeholder may go
+///   over http (the computer's intercept takes it either way), and is worth
+///   nothing off this computer's egress.
+fn client(placeholder: bool, timeout: u64) -> http.Client {
+    http.Client.new(http.Options {
+        user_agent: .Some("fragment-cli/${fragment.cli.VERSION}"),
+        redirects: REDIRECTS_MAX,
+        https_only: !placeholder,
+        call_ns: .Some(os.secs(timeout)),
+    })
+}
+
+/// Sends the call and takes its answer whole. A good answer short enough
+/// to print is held; a longer one, or one a file was asked for, goes to its
+/// file as it comes (`save`), held nowhere. A body cut short of its stated
+/// length is no answer (`incomplete`), so half a file is never taken for
+/// one. A redirect is followed, and the token stays with the host it was
+/// sent to. `spill` is where an answer too long to print is saved.
+pub fn send(call: Call, vars: [(str, str)], stdin: Piped, spill: str) -> Result<Answer, Refused> needs { fcli.All } fails { fcli.Error } {
+    let method = std.text.ascii_upper_str(call.method)
+    if !seq.has(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"], method) {
+        fail fcli.oops("${base.quoted(call.method)} is no method: GET, POST, PUT, PATCH, DELETE or HEAD")
+    }
+    if call.query.is_some() && method != "POST" {
+        fail fcli.oops("a GraphQL --query is a POST")
+    }
+    let more = headers(call.headers)?
+    let sent = body(call, stdin)?
+    if call.env.is_some() && call.account.is_some() {
+        fail fcli.oops("--account and --env cannot be used together")
+    }
+    let (token, placeholder) = match (try resolved(call, vars)) {
+        .Ok(t) => t,
+        .Err(refused) => return .Err(refused),
+    }
+    let url = address(call.url, call.params, placeholder)?
+    let timeout = call.timeout ?? TIMEOUT_S
+    if timeout < 1 || timeout > TIMEOUT_MAX_S {
+        fail fcli.oops("--timeout is 1 to $TIMEOUT_MAX_S seconds")
+    }
+    let request = http.ask(method, url).bearer(token)
+    // JSON is asked for unless the call says what it takes (a download)
+    if !more.any({ pair => pair.0.eq_ignore_ascii_case("accept") }) {
+        request = request.header("accept", "application/json")
+    }
+    for (name, value) in more {
+        // reqwest says what is wrong with the first that is: its name, or (as native does) its value
+        if !std.slice.all(std.bytes.of_str(name), { c => std.slice.any(NAME_BYTES, { b => b == c }) }) {
+            return .Err(Refused.new(0, "unreachable", "builder error: invalid HTTP header name"))
+        }
+        request = request.header(name, value)
+        if !std.slice.all(std.bytes.of_str(value), { c => c == 9 || c >= 32 && c != 127 }) { break }
+    }
+    if sent is .Some(what) {
+        request = request.header("content-type", what.1).with(what.0)
+        // reqwest's blocking client says the length of whatever it is given
+        request.headers.set("content-length", "${what.0.len()}")
+    }
+    let client = client(placeholder, timeout)
+    defer { client.free() }
+    let rest = match move (try client.send(request)) {
+        .Ok(r) => Rest { stated: stated_by(method, r), answer: move r, left: ANSWER_MAX_BYTES + 1 },
+        .Err(e) => return .Err(unsent(e)),
+    }
+    defer { rest.free() }
+    answered(call, mut rest, spill)?
+}
+
+/// The token the call goes with: the variable it names, the account it
+/// names, the account this agent's environment names, or the provider's.
+priv fn resolved(call: Call, vars: [(str, str)]) -> (str, bool) needs { fcli.All } fails { Refused } {
+    if call.env.is_some() {
+        return token(call.provider, call.env, vars)?
+    }
+    if call.account is .Some(sel) {
+        return select_account(call.provider, sel, vars)?
+    }
+    if var_of(vars, CONNECTION_ACCOUNT_ENV) is .Some(sel) {
+        return select_account(call.provider, sel, vars)?
+    }
+    token(call.provider, .None, vars)?
+}
+
+/// A call no answer came to.
+priv fn unsent(e: http.Error) -> Refused {
+    let code = match e.why {
+        .Timeout => "timed_out",
+        .Redirect => "redirected",
+        _ => "unreachable",
+    }
+    // without its URL (`without_url`), and why, where reqwest says (a
+    // redirect it would not follow): the first of its sources
+    let (said, _) = base.split_once(e.says, " for url (") ?? (e.says.clone(), "")
+    let (source, _) = base.split_once(e.cause, ": ") ?? (e.cause.clone(), "")
+    let why = if source.is_empty() { "" } else { ": $source" }
+    Refused.new(0, code, "$said$why")
+}
+
+/// How long the answer says its body is (`content_length`): what it is, of
+/// one with no body, whatever its head says.
+priv fn stated_by(method: str, answer: http.Answer) -> Option<u64> {
+    if method == "HEAD" || answer.status == 204 || answer.status == 304 {
+        return .Some(0)
+    }
+    if answer.headers.has("transfer-encoding") {
+        return .None
+    }
+    let n = answer.headers.get("content-length") ?? return .None
+    (try ints.u64_radix(n, 10)).ok()
+}
+
+/// What is still to be read of an answer, `left` bytes of it at most
+/// (`response.take(…)`).
+priv struct Rest {
+    answer: http.Answer,
+    stated: Option<u64>,
+    left: u64,
+}
+
+priv fn Rest.free(move me: Rest) needs { fcli.All } {
+    let Rest { answer, .. } = move me
+    answer.free()
+}
+
+/// The next bytes, 0 at its end; or why it stopped, in reqwest's words.
+priv fn Rest.read(mut me: Rest, mut buf: [u8]) -> u64 needs { fcli.All } fails { base.Oops } {
+    let want = std.num.min(me.left, buf.len())
+    if want == 0 {
+        return 0
+    }
+    let n = me.answer.read(mut buf[..want]) catch { e => fail base.oops(if e.why is .Timeout { "error decoding response body" } else { "request or response body error" }) }
+    me.left -= n
+    n
+}
+
+/// `take(most).read_to_end(into)`: what came is in `into`, also when it fails.
+priv fn Rest.fill(mut me: Rest, most: u64, mut into: Vec<u8>) needs { fcli.All } fails { base.Oops } {
+    let piece = Vec.filled(BUFFER_BYTES, 0u8)
+    let left = most
+    while left > 0 {
+        let n = me.read(mut piece[..std.num.min(left, BUFFER_BYTES)])?
+        if n == 0 {
+            return
+        }
+        into.push_bytes(piece[..n])
+        left -= n
+    }
+}
+
+priv const BUFFER_BYTES: u64 = 64 << 10
+
+/// `send`, once the answer's head is here.
+priv fn answered(call: Call, mut rest: Rest, spill: str) -> Result<Answer, Refused> needs { fcli.All } fails { fcli.Error } {
+    let status = rest.answer.status
+    if status < 200 || status >= 300 {
+        return .Err(refused_by(mut rest))
+    }
+    let content_type = rest.answer.headers.get("content-type")
+    let stated = rest.stated
+    let graphql = call.query.is_some()
+    // What is held: enough to print, or a GraphQL answer whole, to read its
+    // errors. A file asked for is written as it comes, nothing of it held.
+    let hold = if graphql {
+        GRAPHQL_MAX_BYTES
+    } else if call.out.is_some() {
+        0
+    } else {
+        PRINT_MAX_BYTES
+    }
+    let held: Vec<u8> = []
+    if (try rest.fill(hold + 1, mut held)) is .Err(e) {
+        return .Err(Refused.new(status, "incomplete", "the answer stopped after ${held.len()} bytes: $e"))
+    }
+    // the body ended within what is held
+    let whole = held.len() <= hold
+    if graphql {
+        if !whole {
+            return .Err(Refused.new(status, "too_long", "a GraphQL answer over $GRAPHQL_MAX_BYTES bytes: ask for fewer fields, or fewer at a time"))
+        }
+        if graphql_errors(status, held) is .Some(refused) {
+            return .Err(refused)
+        }
+    }
+    let (path, spilled) = if call.out is .Some(out) {
+        (out.clone(), false)
+    } else if whole && held.len() <= PRINT_MAX_BYTES {
+        if stated is .Some(n) && n != held.len() {
+            return .Err(Refused.new(status, "incomplete", short(held.len(), stated)))
+        }
+        return .Ok(Answer { status, content_type, body: Body.Printed(held) })
+    } else {
+        (spill.clone(), true)
+    }
+    match save(path, held, mut rest)? {
+        .Ok(bytes) => .Ok(Answer { status, content_type, body: Body.Saved { path, bytes, spilled } }),
+        .Err(why) => .Err(Refused.new(status, "incomplete", why)),
+    }
+}
+
+/// An answer that is no good one.
+priv fn refused_by(mut rest: Rest) -> Refused needs { fcli.All } {
+    let status = rest.answer.status
+    // a refusal's code where its body has none (RFC 6750: `WWW-Authenticate:
+    // Bearer error="insufficient_scope"`), and how long to wait
+    let challenge = rest.answer.headers.get("www-authenticate") ?? ""
+    let retry_after = rest.answer.headers.get("retry-after")
+    // a refusal is short: no more of it is read than is said back
+    let bytes: Vec<u8> = []
+    let _ = try rest.fill(REFUSAL_MAX_BYTES + 1, mut bytes)
+    let refused = refusal(status, std.text.from_utf8_lossy(bytes))
+    if refused.code.is_empty() && challenged(challenge, "error") is .Some(code) {
+        if bytes.is_empty() && challenged(challenge, "error_description") is .Some(described) {
+            refused.message = described
+        }
+        refused.code = code
+    }
+    if status == 429 && retry_after is .Some(wait) {
+        refused.message = "${refused.message} (Retry-After: $wait)"
+    }
+    refused
+}
+
+/// What a challenge says of `key`, between its quotes.
+priv fn challenged(challenge: str, key: str) -> Option<str> {
+    let (_, rest) = base.split_once(challenge, "$key=\"") ?? return .None
+    let (said, _) = base.split_once(rest, "\"") ?? return .None
+    .Some(said)
+}
+
+/// GraphQL answers 200 with what it refused: `errors`, each with a
+/// `message` (the GraphQL specification, 7.1.2)
+priv fn graphql_errors(status: u16, held: [u8]) -> Option<Refused> {
+    let v = js.parse_bytes(held) catch { _ => return .None }
+    let errors = js.items(js.at(v, "errors"))
+    if errors.is_empty() {
+        return .None
+    }
+    let message = "${js.at(errors[0], "message").as_str() ?? "the answer names errors"}"
+    .Some(Refused { status, code: "graphql_errors", message, body: refusal(status, std.text.from_utf8_lossy(held)).body })
+}
+
+/// Saves an answer to `path` whole or not at all: `head` (what is already
+/// read of it), then all `rest` gives, written beside `path` first and
+/// renamed over it only when the body ended as long as it stated. So a file
+/// already at `path` is kept unless the whole answer came, and half a file
+/// is never left for one. Its bytes; or, where the body was cut short, why.
+/// An error is the file's own (a folder that is not there): the caller's
+/// mistake.
+///
+/// The file beside it is this call's own: a name no other call has, made
+/// anew, as `home::extract` makes its own. A file or a link already there
+/// under a name one could guess is never opened, so nothing is written
+/// through it; and only what this call made is removed.
+priv fn save(path: str, head: [u8], mut rest: Rest) -> Result<u64, str> needs { fcli.All } fails { fcli.Error } {
+    let name = paths.file_name(path) ?? fail fcli.oops("--out names a file, not $path")
+    let part = paths.with_file_name(path, ".$name.fragment-${fcli.random_hex(16)}")
+    let file = fcli.create_new(part, 0o666) catch { e => fail fcli.oops("$path: $e") }
+    defer { file.close() }
+    let written = try saved(path, part, mut file, head, mut rest)
+    if !(written is .Ok(.Ok(_))) {
+        let _ = try files.remove_file(part)
+    }
+    match written {
+        .Ok(went) => went.clone(),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn saved(path: str, part: str, mut file: files.File, head: [u8], mut rest: Rest) -> Result<u64, str> needs { fcli.All } fails { fcli.Error } {
+    file.write_all(head) catch { e => fail fcli.oops("$path: $e") }
+    let bytes = head.len()
+    let buffer = Vec.filled(BUFFER_BYTES, 0u8)
+    loop {
+        let n = match (try rest.read(mut buffer)) {
+            .Ok(n) => n,
+            .Err(e) => return .Err("the answer stopped after $bytes bytes: $e"),
+        }
+        if n == 0 {
+            break
+        }
+        file.write_all(buffer[..n]) catch { e => fail fcli.oops("$path: $e") }
+        bytes += n
+    }
+    if bytes > ANSWER_MAX_BYTES || (rest.stated is .Some(n) && n != bytes) {
+        return .Err(short(bytes, rest.stated))
+    }
+    file.sync_all() catch { e => fail fcli.oops("$path: $e") }
+    files.rename(part, path) catch { e => fail fcli.oops("$path: $e") }
+    .Ok(bytes)
+}
+
+/// What a good answer says on stdout: its body byte for byte (so `> file`
+/// keeps a download whole), or, saved, one line naming the file.
+pub fn deliver(answer: Answer) -> Vec<u8> {
+    match answer.body {
+        .Printed(body) => body.clone(),
+        .Saved { path, bytes, spilled } => {
+            let line = js.obj([
+                ("status", js.of(answer.status)),
+                ("saved", js.of("$path")),
+                ("bytes", js.of(bytes)),
+                ("contentType", js.of(answer.content_type)),
+            ])
+            if spilled {
+                js.put(mut line, "note", js.text("the answer is too long to print, so it is saved: read the part you need, or ask the provider for less (fields, a page size)"))
+            }
+            std.bytes.of_str("${std.json.encode(line)}\n")
+        }
+    }
+}
+
+/// `fragment connection accounts`: prints the JSON catalog of allowed
+/// accounts for `provider` (without raw placeholders).
+pub fn run_accounts(provider: str) -> i32 needs { fcli.All } fails { fcli.Error } {
+    let vars: Vec<(str, str)> = fcli.vars()
+    match (try accounts_json(provider, vars)) {
+        .Ok(v) => {
+            os.line(fcli.pretty(v))
+            0
+        }
+        .Err(refused) => {
+            os.warn(std.json.encode(refused.said(provider)))
+            1
+        }
+    }
+}
+
+/// `fragment connection call`: the answer on stdout and 0, or a refusal
+/// on stderr and 1. A mistake in how it was called is the caller's error
+/// (exit 2).
+pub fn run(call: Call) -> i32 needs { fcli.All } fails { fcli.Error } {
+    let vars: Vec<(str, str)> = fcli.vars()
+    let spill = paths.join(os.temp_dir(), "fragment-connection-call-${fcli.random_hex(8)}")
+    match send(call, vars, Piped.Stdin, spill)? {
+        .Ok(answer) => {
+            fcli.print_bytes(deliver(answer))?
+            0
+        }
+        .Err(refused) => {
+            os.warn(std.json.encode(refused.said(call.provider)))
+            1
+        }
+    }
+}
+

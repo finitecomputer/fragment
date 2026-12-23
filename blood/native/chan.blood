@@ -1,0 +1,179 @@
+/// What tasks tell each other through, as `tokio::sync` has it: `Queue`
+/// (`mpsc`), `once` (`oneshot`), `Watch`, `Bell` (`Notify`), `Gate`
+/// (`Semaphore`) and `News` (`broadcast`). Each is a handle: lend it to a
+/// forked task, or give one of its own with `share()` (an `Arc`'s or a
+/// sender's clone), and `free` each. Nothing closes by itself, for nothing
+/// is dropped by itself: whoever ends calls `close()`.
+///
+/// Every wait answers at once in a cancelled task, with the word that also
+/// means closed; and every source has a `poll(w)`, for `task.select`.
+namespace chan
+
+struct QueueIn<T> {
+    items: std.sync.Channel<T>,
+    takers: std.sync.Mutex<task.Waiters>,
+    givers: std.sync.Mutex<task.Waiters>,
+}
+
+/// `tokio::sync::mpsc`, both of its ends.
+pub struct Queue<T> {
+    at: std.sync.Shared<QueueIn<T>>,
+    /// Its room; an unbounded one's is never out.
+    cap: u64,
+}
+
+/// `mpsc::channel(cap)`; with 0, `mpsc::unbounded_channel()`.
+pub fn Queue.new<T: ?Discard + std.Portable + std.Storable>(cap: u64) -> Queue<T> {
+    Queue { at: std.sync.Shared.new(QueueIn { items: std.sync.Channel.new<T>(cap), takers: std.sync.Mutex.new(task.Waiters.new()), givers: std.sync.Mutex.new(task.Waiters.new()) }), cap: if cap == 0 { std.u64.MAX } else { cap } }
+}
+
+/// `tx.clone()`: one more handle of the same queue.
+pub fn Queue.share<T: ?Discard + std.Portable + std.Storable>(q: Queue<T>) -> Queue<T> {
+    Queue { at: q.at.share(), cap: q.cap }
+}
+
+/// Lets this handle go, and with the last of them what is still queued.
+pub fn Queue.free<T: std.Portable + std.Storable>(move q: Queue<T>) {
+    q.free_with({ move x => {} })
+}
+
+/// The same where what is queued must be let go by hand.
+pub fn Queue.free_with<T: ?Discard + std.Portable + std.Storable>(move q: Queue<T>, drop_item: |move T| -> ()) {
+    let Queue { at, .. } = move q
+    std.sync.Shared.release_with(move at, { move x => {
+        let QueueIn { items, takers, givers } = move x
+        std.sync.Channel.close_drain(move items, { move i => drop_item(move i) })
+        std.sync.Mutex.into_inner(move takers).wake()
+        std.sync.Mutex.into_inner(move givers).wake()
+    } })
+}
+
+priv fn wake(m: std.sync.Mutex<task.Waiters>) {
+    m.with({ mut ws => ws.take() }).wake()
+}
+
+/// Says that nothing more comes (the last sender dropped), or that nothing
+/// more is taken (the receiver): what is queued is still answered.
+pub fn Queue.close<T: ?Discard + std.Portable + std.Storable>(q: Queue<T>) {
+    q.at.with({ x => {
+        std.sync.Channel.close(x.items)
+        wake(x.takers)
+        wake(x.givers)
+    } })
+}
+
+pub fn Queue.is_closed<T: ?Discard + std.Portable + std.Storable>(q: Queue<T>) -> bool {
+    q.at.with({ x => x.items.is_closed() })
+}
+
+pub fn Queue.len<T: ?Discard + std.Portable + std.Storable>(q: Queue<T>) -> u64 {
+    q.at.with({ x => x.items.len() })
+}
+
+/// `rx.recv()` in a `select`: none while there is nothing, `.Some(none)`
+/// once closed and empty.
+pub fn Queue.poll<T: ?Discard + std.Portable + std.Storable>(q: Queue<T>, w: task.Wait) -> Option<Option<T>> {
+    // listed before it looks, so nothing comes in between unseen
+    q.at.with({ x => list(x.takers, w) })
+    match q.try_recv() {
+        .Ok(item) => .Some(.Some(move item)),
+        .Err(.Closed) => .Some(.None),
+        .Err(.Empty) => .None,
+    }
+}
+
+priv fn list(m: std.sync.Mutex<task.Waiters>, w: task.Wait) {
+    m.with({ mut ws => ws.add(w) })
+}
+
+/// `rx.recv().await`: none when closed and empty, or when this task is
+/// cancelled.
+pub fn Queue.recv<T: ?Discard + std.Portable + std.Storable>(q: Queue<T>) -> Option<T> needs { task.Waits } {
+    match task.select({ mut w => q.poll(w) }) {
+        .Some(got) => move got,
+        .None => .None,
+    }
+}
+
+/// `timeout(ns, rx.recv())`: none too when nothing came within it, so ask
+/// `is_closed()` where that differs.
+pub fn Queue.recv_within<T: ?Discard + std.Portable + std.Storable>(q: Queue<T>, ns: u64) -> Option<T> needs { task.Waits } {
+    let until = clock.now() + ns
+    match task.select({ mut w => match q.poll(w) {
+        .Some(got) => .Some(move got),
+        .None => if w.at(until) { .Some(.None) } else { .None }
+    } }) {
+        .Some(got) => move got,
+        .None => .None,
+    }
+}
+
+/// `rx.try_recv()`: what is there now, `.Empty` or `.Closed`.
+pub fn Queue.try_recv<T: ?Discard + std.Portable + std.Storable>(q: Queue<T>) -> Result<T, std.sync.TryRecvError> {
+    let got = q.at.with({ x => x.items.try_recv() })
+    match move got {
+        .Ok(item) => {
+            q.at.with({ x => wake(x.givers) })
+            .Ok(move item)
+        }
+        .Err(why) => .Err(why),
+    }
+}
+
+/// `tx.send(x).await` (or an unbounded one's `send`): waits for room; false
+/// when closed, or when this task is cancelled first. What was not taken is
+/// dropped, as `let _ = tx.send(x).await` does.
+pub fn Queue.send<T: std.Portable + std.Storable>(q: Queue<T>, move item: T) -> bool needs { task.Waits } {
+    q.put(move item).is_none()
+}
+
+/// The same, answering what was not taken.
+pub fn Queue.put<T: ?Discard + std.Portable + std.Storable>(q: Queue<T>, move item: T) -> Option<T> needs { task.Waits } {
+    let left = move item
+    loop {
+        match q.try_send(move left) {
+            .Ok(_) => return .None,
+            .Err(.Closed { item: back }) => return .Some(move back),
+            .Err(.Full { item: back }) => left = move back,
+        }
+        if task.select({ mut w => q.room(w) }) is .None {
+            return .Some(move left)
+        }
+    }
+}
+
+priv fn Queue.room<T: ?Discard + std.Portable + std.Storable>(q: Queue<T>, w: task.Wait) -> Option<()> {
+    q.at.with({ x => list(x.givers, w) })
+    if q.is_closed() || q.len() < q.cap { .Some(()) } else { .None }
+}
+
+/// `tx.try_send(x)`: `.Err(.Full { item })` or `.Err(.Closed { item })` when
+/// it is not taken now.
+pub fn Queue.try_send<T: ?Discard + std.Portable + std.Storable>(q: Queue<T>, move item: T) -> Result<(), std.sync.SendError<T>> {
+    // a closure takes nothing linear with it: the item is fetched from here
+    let place: Option<T> = .Some(move item)
+    let sent = q.at.with({ x => offered(x.items, mut place) })
+    nothing(move place)
+    match move sent {
+        .Ok(_) => {
+            q.at.with({ x => wake(x.takers) })
+            .Ok(())
+        }
+        .Err(back) => .Err(move back),
+    }
+}
+
+priv fn offered<T: ?Discard + std.Portable + std.Storable>(items: std.sync.Channel<T>, mut place: Option<T>) -> Result<(), std.sync.SendError<T>> {
+    match std.mem.replace(mut place, .None) {
+        .None => .Ok(()),
+        .Some(item) => items.try_send(move item),
+    }
+}
+
+/// Ends an emptied place.
+priv fn nothing<T: ?Discard>(move place: Option<T>) {
+    match move place {
+        .None => {}
+        .Some(x) => nothing(.Some(move x)),
+    }
+}

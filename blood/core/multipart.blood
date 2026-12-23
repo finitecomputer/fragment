@@ -1,0 +1,279 @@
+/// `multipart/form-data` (RFC 7578), read as OpenAI's SDKs write it: the
+/// body of the model route's transcriptions (crate::transcribe), a file and
+/// a few fields. Pure and bounded: each part is a slice of the body, never
+/// a copy, and a body out of shape is refused whole, saying where. A form
+/// is written the same way (`form`): a transcription sent on to an
+/// OpenAI-compatible API; or around a file too big to hold (`around`), its
+/// bytes streamed between the two halves written: a job's fetch carrying
+/// one of its blobs as a form's file (`steps::Form`).
+///
+/// Ours rather than the runtime's `Request::form_data()`: the route's
+/// NIP-98 signature binds the body's hash, so the cell reads the bytes
+/// into its Wasm whatever parses them (`read_body`, bounded as it
+/// streams). The runtime's parser would need them copied back out to
+/// JavaScript and the audio copied in again, up to 10 MiB each way, and
+/// would refuse a malformed form without saying how.
+namespace fragment.core.multipart
+
+/// Parts one body holds at most: OpenAI's transcription form has six.
+pub const PARTS_MAX: u64 = 16
+/// One part's headers, at most.
+pub const HEADERS_MAX_BYTES: u64 = 4 * 1024
+/// A boundary is 1 to 70 characters (RFC 2046).
+pub const BOUNDARY_MAX: u64 = 70
+
+/// One part: its field's name, its file's name and type when it is a
+/// file, and where its bytes are in the body (`data` reads them there: a
+/// list cannot hold views of a body, and a copy is what this never makes).
+@derive(Eq)
+pub struct Part {
+    pub name: str,
+    pub filename: Option<str>,
+    pub content_type: Option<str>,
+    priv from: u64,
+    priv to: u64,
+}
+
+/// The part's bytes, in the `body` it was read from.
+pub fn Part.data(me: Part, body: [u8]) -> [u8] from { body } {
+    body[me.from..me.to]
+}
+
+/// Why a body is not one.
+@derive(Eq)
+pub enum Malformed {
+    /// The content type is not `multipart/form-data` with a boundary.
+    ContentType,
+    /// No opening boundary, or no closing one.
+    Boundary,
+    /// A part's headers are out of shape (no blank line, too long, not text).
+    Headers,
+    /// A part names no field (`Content-Disposition: form-data; name=…`).
+    Disposition,
+    /// More than `PARTS_MAX` parts.
+    TooMany,
+}
+
+pub fn Malformed.message(me: Malformed) -> str {
+    match me {
+        .ContentType => "the body is multipart/form-data, with its boundary",
+        .Boundary => "the multipart body opens and closes with its boundary",
+        .Headers => "a part's headers end with a blank line, in at most 4 KiB of text",
+        .Disposition => "each part is a form field: Content-Disposition: form-data; name=\"…\"",
+        .TooMany => "a multipart body has at most 16 parts",
+    }
+}
+
+/// The boundary a `multipart/form-data` content type names.
+pub fn boundary(content_type: str) -> str fails { Malformed } {
+    let params = content_type.split(";")
+    let kind = base.trimmed(params[0])
+    if !std.text.eq_ignore_ascii_case(kind, "multipart/form-data") {
+        fail Malformed.ContentType
+    }
+    for i in 1..params.len() {
+        let .Some((k, v)) = base.split_once(params[i], "=") else { continue }
+        if std.text.eq_ignore_ascii_case(base.trimmed(k), "boundary") {
+            let v = base.trimmed(v)
+            let v = (unquoted(v) ?? v)
+            if v.is_empty() || v.len() > BOUNDARY_MAX || !base.bytes(v).all({ b => (b >= 0x20 && b < 0x7f) }) {
+                fail Malformed.ContentType
+            }
+            return v
+        }
+    }
+    fail Malformed.ContentType
+}
+
+/// What `v` holds between its quotes, where it is in some.
+priv fn unquoted(v: str) -> Option<str> {
+    (try (try v.strip_prefix("\"")).ok()?.strip_suffix("\"")).ok()
+}
+
+priv fn find(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.is_empty() || from > hay.len() || needle.len() > hay.len() - from {
+        return .None
+    }
+    for i in from..=hay.len() - needle.len() {
+        if hay[i] == needle[0] && hay[i..i + needle.len()] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// A `Content-Disposition` parameter's value (`name="file"`), quoted or not.
+priv fn param(value: str, key: str) -> Option<str> {
+    let rest = value.clone()
+    // bounded by the value: each pass takes one parameter off it
+    while base.split_once(rest, ";") is .Some((_, after)) {
+        let (k, v) = base.split_once(base.trimmed_start(after), "=")?
+        let (v, next) = match (try v.strip_prefix("\"")).ok() {
+            .Some(q) => base.split_once(q, "\"")?,
+            .None => {
+                let end = ((try v.find(";")).ok() ?? v.len())
+                (base.trimmed(v[..end]), v[end..].clone())
+            }
+        }
+        if std.text.eq_ignore_ascii_case(base.trimmed(k), key) {
+            return .Some(v)
+        }
+        rest = next
+    }
+    .None
+}
+
+/// One field of a form `form` writes: its name, its file's name and type
+/// when it is a file, and its bytes. Its name, file name and type are
+/// written into its headers as they are, so each is `header_safe`: a quote
+/// or a line break in a client's file name would write a field of its own.
+@derive(Eq)
+pub struct Field {
+    pub name: str,
+    pub filename: Option<str>,
+    pub content_type: Option<str>,
+    pub data: [u8],
+}
+
+/// A header value's most bytes as `form` writes it.
+pub const HEADER_VALUE_MAX_BYTES: u64 = 128
+
+/// Whether `s` may be written into a part's headers as it is: 1 to
+/// `HEADER_VALUE_MAX_BYTES` of printable ASCII, no quote, backslash or
+/// `;` (none ends its parameter early).
+pub fn header_safe(s: str) -> bool {
+    ((s.len()) >= 1 && (s.len()) <= HEADER_VALUE_MAX_BYTES) && base.bytes(s).all({ b => (b >= 0x20 && b < 0x7f) && !(b is '"' | '\\' | ';') })
+}
+
+/// A file's name, in UTF-8 bytes, as `file_name` writes it at most.
+pub const FILE_NAME_MAX_BYTES: u64 = 256
+
+/// A file's name from anyone (a job's, its agent's) as a form's
+/// `filename` carries it, quoted: a quote and a backslash percent-encoded
+/// (`%22`, `%5C`), as a browser writes a quote (HTML's form encoding), so
+/// neither ends its parameter, and the rest as it is, UTF-8 included, as
+/// a browser sends it. `None` for an empty one, one past
+/// `FILE_NAME_MAX_BYTES` written, or one with a control character (a line
+/// break would end its header).
+pub fn file_name(s: str) -> Option<str> {
+    let written = s.replace("\"", "%22").replace("\\", "%5C")
+    (if (!written.is_empty() && written.len() <= FILE_NAME_MAX_BYTES && !base.any_char(written, base.is_control)) { .Some(written) } else { .None })
+}
+
+/// Whether a file's name may be written in its quotes as it is: as
+/// `file_name` writes one.
+priv fn quotable(s: str) -> bool {
+    ((s.len()) >= 1 && (s.len()) <= FILE_NAME_MAX_BYTES) && !base.any_char(s, { c => base.is_control(c) || c == '"' || c == '\\' })
+}
+
+/// Writes `f`'s boundary line and headers, through the blank line its
+/// bytes follow.
+priv fn head(mut out: Vec<u8>, open: str, f: Field) {
+    let fits = (match f.filename { .Some(name) => quotable(name), .None => true }) && (match f.content_type { .Some(kind) => header_safe(kind), .None => true })
+    assert header_safe(f.name) && fits // a form's fields are its writer's own, header-safe
+    out.append_cloned(std.bytes.of_str("$open\r\nContent-Disposition: form-data; name=\"${f.name}\""))
+    if f.filename is .Some(file) {
+        out.append_cloned(std.bytes.of_str("; filename=\"$file\""))
+    }
+    if f.content_type is .Some(kind) {
+        out.append_cloned(std.bytes.of_str("\r\nContent-Type: $kind"))
+    }
+    out.append_copy(b"\r\n\r\n"[..].to_vec())
+}
+
+/// `fields`, each whole, after the boundary line their caller wrote:
+/// `None` when the boundary occurs in a field's bytes.
+priv fn fields_of(boundary: str, fields: [Field], room: u64) -> Option<(str, Vec<u8>)> {
+    assert ((boundary.len()) >= 1 && (boundary.len()) <= BOUNDARY_MAX) && base.bytes(boundary).all({ b => std.text.is_ascii_alnum(b) || b == '-' }) // a form's boundary is the writer's own: {boundary:?}
+    assert fields.len() <= PARTS_MAX // a form has at most {PARTS_MAX} parts
+    let open = "--$boundary"
+    if fields.any({ f => find(f.data, base.bytes(open), 0).is_some() }) {
+        return .None
+    }
+    let size = room
+    for f in fields {
+        size += f.data.len() + 256
+    }
+    let out: Vec<u8> = Vec.with_capacity(size)
+    for f in fields {
+        head(mut out, open, f)
+        out.append_copy(f.data.to_vec())
+        out.append_copy(b"\r\n"[..].to_vec())
+    }
+    .Some((open, out))
+}
+
+/// `fields` as a `multipart/form-data` body with `boundary`, 1 to
+/// `BOUNDARY_MAX` letters, digits and `-`; `None` when the boundary occurs
+/// in a field's bytes (a random one does not: its caller picks another).
+pub fn form(boundary: str, fields: [Field]) -> Option<Vec<u8>> {
+    let (open, out) = fields_of(boundary, fields, boundary.len() + 6)?
+    out.append_cloned(std.bytes.of_str("$open--\r\n"))
+    .Some(out)
+}
+
+/// A form around a file its writer does not hold: `fields`, then `file`'s
+/// part (its name, file name and type; it carries no bytes here), whose
+/// bytes its caller sends between the two halves answered: what comes
+/// before them, through the blank line after the file's headers, and what
+/// comes after, from the line break before the closing boundary. `None`
+/// when the boundary occurs in a field's bytes. The file's own bytes are
+/// not looked at: a random boundary (its caller's) is in them only by a
+/// chance of one in 2^128.
+pub fn around(boundary: str, fields: [Field], file: Field) -> Option<(Vec<u8>, Vec<u8>)> {
+    assert file.data.is_empty() && file.filename.is_some() // the file a form goes around is named, and carries no bytes
+    assert fields.len() < PARTS_MAX // a form has at most {PARTS_MAX} parts, its file one
+    let (open, before) = fields_of(boundary, fields, 512)?
+    head(mut before, open, file)
+    .Some((before, std.bytes.of_str("\r\n$open--\r\n")))
+}
+
+/// The parts of `body`, a `multipart/form-data` body with `boundary`.
+pub fn parts(body: [u8], boundary: str) -> Vec<Part> fails { Malformed } {
+    let open = "--$boundary"
+    let delimiter = "\r\n--$boundary"
+    let start = (find(body, base.bytes(open), 0) ?? fail Malformed.Boundary)
+    // a preamble before the first boundary is allowed (and ignored)
+    if start != 0 && !body[..start].ends_with(b"\r\n") {
+        fail Malformed.Boundary
+    }
+    let at = start + open.len()
+    let out: Vec<Part> = []
+    // bounded by PARTS_MAX
+    loop {
+        if body[at..].starts_with(b"--") {
+            return out
+        }
+        if !body[at..].starts_with(b"\r\n") {
+            fail Malformed.Boundary
+        }
+        at += 2
+        if out.len() == PARTS_MAX {
+            fail Malformed.TooMany
+        }
+        let end_of_headers = (find(body, b"\r\n\r\n", at).filter({ e => e - at <= HEADERS_MAX_BYTES }) ?? fail Malformed.Headers)
+        let headers = std.text.from_utf8_slice(body[at..end_of_headers]) catch { _ => fail Malformed.Headers }
+        let data_start = end_of_headers + 4
+        let data_end = (find(body, base.bytes(delimiter), data_start) ?? fail Malformed.Boundary)
+        let name = Option<str>.None
+        let filename = Option<str>.None
+        let content_type = Option<str>.None
+        for line in headers.split("\r\n") {
+            let .Some((k, v)) = base.split_once(line, ":") else { fail Malformed.Headers }
+            let (k, v) = (base.trimmed(k), base.trimmed(v))
+            if std.text.eq_ignore_ascii_case(k, "content-disposition") {
+                if !std.text.eq_ignore_ascii_case(base.trimmed(v.split(";")[0]), "form-data") {
+                    fail Malformed.Disposition
+                }
+                name = param(v, "name")
+                filename = param(v, "filename")
+            } else if std.text.eq_ignore_ascii_case(k, "content-type") {
+                content_type = .Some(v)
+            }
+        }
+        let name = (name.filter({ n => !n.is_empty() }) ?? fail Malformed.Disposition)
+        out.push(Part { name, filename, content_type, from: data_start, to: data_end })
+        at = data_end + delimiter.len()
+    }
+}
+

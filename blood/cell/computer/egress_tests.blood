@@ -1,0 +1,36 @@
+/// What of a guest's way out is reckoned without the runtime:
+/// `blood test cell -k "egress:"`.
+namespace fragment.cell.computer.egress
+
+priv fn asked(query: str) -> std.url.Url {
+    std.url.parse("http://platform.internal/x$query") catch { _ => base.broken<std.url.Url>("a test's URL") }
+}
+
+test "egress: the fragment a guest's path names" {
+    assert target_fragment("/f/juniper--k3x9/api/x") == .Some("juniper--k3x9")
+    assert target_fragment("/api/f/juniper--k3x9") == .Some("juniper--k3x9")
+    for path in ["/f/", "/f//x", "/api/juniper--k3x9", "/f/Juniper--k3x9/", "/x/f/juniper--k3x9", "f/juniper--k3x9", "/f/..%2Fx/"] {
+        assert target_fragment(path).is_none()
+    }
+}
+
+test "egress: a query's first value counts" {
+    assert asked_of(asked("?a=1&a=2&b=x%20y+z"), "a") == .Some("1")
+    assert asked_of(asked("?a=1&a=2&b=x%20y+z"), "b") == .Some("x y z")
+    assert asked_of(asked(""), "a").is_none()
+    assert number_of(asked("?n=12"), "n") == .Some(12)
+    assert number_of(asked("?n=-1&n=3"), "n").is_none()
+    assert number_of(asked("?n="), "n").is_none()
+    assert word_of(asked("?sort=new"), "sort", ["old", "new"]) == .Some("new")
+    assert word_of(asked("?sort=New"), "sort", ["old", "new"]).is_none()
+}
+
+test "egress: an object's epoch is its name's, and no other name has one" {
+    assert ComputerEgress.fpac_name_epoch("e7/c1") == .Some(7.0)
+    assert ComputerEgress.fpac_name_epoch("e12/m1-40") == .Some(12.0)
+    for name in ["", "e7", "e7/", "e07/c1", "7/c1", "e7/../e8/c1", "e7/c1/x", "E7/c1"] {
+        assert ComputerEgress.fpac_name_epoch(name.clone()).is_none()
+    }
+    assert ComputerEgress.fpac_object_bytes_max() == 100_663_296.0
+    assert ComputerEgress.fpac_head_line_max() == 200.0
+}

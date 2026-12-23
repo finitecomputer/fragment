@@ -1,0 +1,91 @@
+namespace js
+
+test "an object is sorted and its last value wins" {
+    let v = obj([("b", of(2u64)), ("a", of(1u64)), ("b", of("x"))])
+    assert v.encode() == "{\"a\":1,\"b\":\"x\"}"
+}
+
+test "what is read is sorted all the way down" {
+    let v = parse("{\"z\":[{\"y\":1,\"x\":null}],\"a\":true}")?
+    assert v.encode() == "{\"a\":true,\"z\":[{\"x\":null,\"y\":1}]}"
+}
+
+test "a key is put in its place" {
+    let v = obj([("a", text("1")), ("c", yes(false))])
+    put(mut v, "b", .Null)
+    assert v.encode() == "{\"a\":\"1\",\"b\":null,\"c\":false}"
+}
+
+test "a missing key reads as null" {
+    let v = parse("{\"a\":[1,2]}")?
+    assert at(v, "b").is_null()
+    assert nth(at(v, "a"), 1) == of(2u64)
+    assert nth(at(v, "a"), 2).is_null()
+    assert items(at(v, "a")).len() == 2
+    assert members(v).len() == 1
+    assert drop(mut v, "a") && !drop(mut v, "a")
+    assert v.encode() == "{}"
+}
+
+test "raw text is kept as it came or refused" {
+    assert raw("{ \"n\": 2 }")? == "{ \"n\": 2 }"
+    assert (try raw("{\"n\":")).is_err()
+    assert (try raw("1 2")).is_err()
+    assert read<Vec<u64>>(list([of(1u64), of(2u64)]))? == [1, 2]
+}
+
+test "an object is its members, sorted; nothing else is one" {
+    let m = base.must(object(parse("{\"b\":1,\"a\":[]}")?), "it is one")
+    assert std.text.join(m.keys(), ",") == "a,b"
+    assert object(parse("[1]")?).is_none()
+}
+
+test "bytes are the text's, and pretty as serde_json's" {
+    assert bytes_of(parse("{\"b\":1,\"a\":\"é\"}")?) == std.bytes.of_str("{\"a\":\"é\",\"b\":1}")
+    assert pretty_bytes(parse("{\"b\":{},\"a\":[1,{\"c\":[]}]}")?) == std.bytes.of_str("{\n  \"a\": [\n    1,\n    {\n      \"c\": []\n    }\n  ],\n  \"b\": {}\n}")
+}
+
+test "half a surrogate pair is refused, a whole one and an escaped backslash read" {
+    for bad in ["\"\\ud83d\"", "\"a\\uD83D\\u0041\"", "\"\\udc00\"", "\"\\ud83d\\ud83d\"", "{\"a\":\"\\\\\\ud83d\"}", "{\"\\udfff\":1}"] {
+        assert (try decode<std.json.Value>(bad)).is_err()
+        assert (try parse(bad)).is_err()
+    }
+    assert decode<str>("\"\\ud83d\\ude00\\uD83D\\uDE00\"")? == "😀😀"
+    assert decode<str>("\"\\\\ud83d\\ud7ff\\ue000\"")? == "\\ud83d\u{d7ff}\u{e000}"
+}
+
+test "an array's items, and nothing else's" {
+    assert js.array(js.list([js.text("a")])) == .Some([js.text("a")])
+    assert js.array(js.list([])) == .Some([])
+    assert js.array(js.text("a")).is_none() && js.array(js.obj([])).is_none()
+}
+
+test "a pointer reads at its place" {
+    let v = obj([("a", list([obj([("b", of(1u64))]), text("x")])), ("s/t", yes(true))])
+    assert pointer(v, "/a/0/b") == .Some(of(1u64)) && pointer(v, "/a/1") == .Some(text("x"))
+    assert pointer(v, "") == .Some(v.clone()) && pointer(v, "/s~1t") == .Some(yes(true))
+    assert pointer(v, "/a/2").is_none() && pointer(v, "/a/00").is_none() && pointer(v, "/a/+1").is_none() && pointer(v, "/c").is_none() && pointer(v, "/a/1/x").is_none()
+    assert pointer(v, "a").is_none() && pointer(v, "a/0/b").is_none() // one that starts nowhere names nothing
+}
+
+test "a slice's json" {
+    assert std.json.encode(js.all(["a", "b"])) == "[\"a\",\"b\"]"
+    let xs: Vec<u64> = [3, 4, 5]
+    assert std.json.encode(js.all(xs[1..])) == "[4,5]"
+}
+
+/// Goal: a double made here is the same double once it is a `Value`
+/// (`to_value`), though serde_json reads its text from outside a bit off.
+/// Method: doubles that are f32s, whose text `settled` reads as another.
+test "a double is the same double as a value" {
+    for text in ["0.46129855513572693", "0.23512984812259674", "0.9627659320831299", "0.43657082319259644", "-0.9082233309745789"] {
+        let x = std.num.parse_f64(text)?
+        assert of(x).encode() == text
+        let one: Vec<f64> = [x]
+        assert of(one).encode() == "[$text]"
+        assert parse(text)?.encode() != text // as serde_json reads it
+    }
+    assert of(1e21f64).encode() == "1e+21"
+    assert of(100.0f64).encode() == "100.0"
+    assert of(18_446_744_073_709_551_615u64).encode() == "18446744073709551615"
+}

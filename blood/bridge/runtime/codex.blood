@@ -1,0 +1,1019 @@
+/// The `codex` runtime: Codex, the person's own unmodified `codex`, signed
+/// in with their own ChatGPT plan (docs/bridge.md, "The Codex runtime"),
+/// on the coding agents' shared core (`cli`). The bridge drives it over its
+/// app server (`codex app-server`: JSON-RPC, a message a line), as OpenAI's
+/// own editors do, and never sits between it and OpenAI: no proxy, no base
+/// URL, no key, and no `OPENAI_*` or `CODEX_*` setting of anyone's reaches
+/// it.
+///
+/// - **A session per agent and chat**, and per room of a chat: a Codex
+///   thread, its id kept by the chat's `/new` count (`THREADS_FILE`, in
+///   Codex's own folder, beside the threads it keeps). A process started for
+///   its first turn resumes it (`thread/resume`), or starts one
+///   (`thread/start`) when there is none or Codex no longer has it, before
+///   it is told the turn; any other refusal ends the turn, saying to send
+///   `/new`.
+/// - **A turn** is one `turn/start`: each agent message is a reply part,
+///   its words stream as drafts, each tool item is a call as it starts and
+///   a step as it completes, and `turn/completed` is its end.
+/// - **No technical approvals** (Paul, 2026-10-14): it runs with approvals
+///   off and no sandbox (`approvalPolicy: never`, `danger-full-access`: the
+///   computer is the agent's own). A question it asks its person
+///   (`item/tool/requestUserInput`) is cards; anything else it asks of its
+///   client is declined.
+/// - **Stop** is its own `turn/interrupt`.
+namespace fragment.bridge.runtime.codex
+
+/// The runtime's name, as an agent's `agent.json` names it.
+pub const NAME: str = "codex"
+
+// Its configuration: the coding agents' own (`cli::CliConfig`), its
+// `config_dir` Codex's `CODEX_HOME` (`config_dir`), and its `model` its
+// threads' (none: the account's own default).
+// pub type CodexConfig = CliConfig;
+
+pub struct Codex {
+    pub config: fragment.bridge.runtime.cli.CliConfig,
+}
+
+pub fn Codex.memory(me: Codex) -> Option<fragment.bridge.runtime.Memory> {
+    .Some(.In { dir: paths.join(me.config.config_dir, "fragment-memory") })
+}
+
+pub fn Codex.run(move me: Codex, move io: fragment.bridge.runtime.RuntimeIo) needs { bridge.All } fails { fragment.bridge.runtime.RuntimeError } {
+    let Codex { config } = move me
+    let it = CodexWire { threads: fragment.bridge.runtime.cli.Kept.load<str>(config.config_dir, THREADS_FILE) }
+    fragment.bridge.runtime.cli.run(.Codex { it: move it }, move config, move io)?
+}
+
+/// The person's `CODEX_HOME` in their home (`CodexConfig::config_dir`).
+pub fn config_dir(home: str) -> str {
+    paths.join(home, ".codex")
+}
+
+/// Where the bridge keeps what it last handed an agent (`Runtime::memory`):
+/// beside the threads Codex keeps, in its own folder, so a loss of that
+/// folder takes both, and the turn after is told the chat.
+pub fn memory_dir(config_dir: str, agent: str) -> str {
+    paths.join(paths.join(config_dir, "fragment-memory"), agent)
+}
+
+/// Each session's thread, by `agent|chat|count`, in `CODEX_HOME`.
+pub const THREADS_FILE: str = "fragment-threads.json"
+
+/// What a turn of an agent says when its computer has no Codex: what its
+/// person does about it, in a terminal of the computer.
+pub const NOT_INSTALLED: str = "Codex isn't installed on this computer yet. Install it in a terminal on one of your agents' desktops, then sign in there with `codex login --device-auth`"
+
+/// OpenAI's own installer, as its setup page gives it: Codex alone, in
+/// its home, with no Node, asking nothing (Paul, 2026-12-16: the person
+/// installs it, as Claude Code; this runs only when they press Install).
+pub const INSTALLER: str = "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh"
+
+pub const INSTALL_ASK: str = "Codex isn't installed on your computer yet. Install it? It's OpenAI's own installer, and takes about a minute."
+pub const INSTALLED_READY: str = "Codex is installed. What would you like me to do?"
+pub const NOT_NOW: str = "Okay, not now. Ask me anything when you'd like to install Codex."
+
+/// The sign-in's cards, as Claude Code's (FIN-353): each try's id on the
+/// turn (`sign-in-<n>`), and its one option, the address its person's
+/// browser ended on, answered on the computer alone
+/// (`PromptOption::computer`: docs/bridge.md, "An answer for the
+/// computer"), never in a record.
+pub const SIGN_IN_CARD: str = "sign-in"
+pub const SIGN_IN_OPTION: str = "address"
+/// A sign-in takes at most this many addresses before it gives up.
+pub const SIGN_IN_TRIES_MAX: u32 = 3
+/// Its app server says its sign-in's address, its login answers an
+/// address, and `codex login status` answers, each within this long.
+pub const SIGN_IN_SAYS_MS: u64 = 30_000
+/// A pasted address longer than this is none its login gave.
+pub const SIGN_IN_ADDRESS_MAX_BYTES: u64 = 8 * 1024
+/// A sign-in its person let expire, or answered otherwise, ends its turn so.
+pub const SIGN_IN_ENDED: str = "The sign-in wasn't finished. Send a message when you're ready to sign in."
+/// A sign-in whose addresses all failed ends its turn so.
+pub const SIGN_IN_GAVE_UP: str = "That address didn't work three times. Send a message to sign in again."
+
+/// What a sign-in's card says: OpenAI's sign-in (`url`) to open in its
+/// person's own browser, and the address it ends on to paste back; `again`
+/// once an address didn't work.
+pub fn sign_in_ask(url: str, again: bool) -> str {
+    let first = if again { "That address didn't work." } else { "Codex needs you to sign in to your ChatGPT account." }
+    "$first [Open the sign-in]($url) in your own browser. Once you've signed in, it goes to a page that won't load: copy that page's whole address from the address bar, and paste it here."
+}
+
+/// Its app server opens a session's thread within this long as it starts
+/// (a resumed one read back from its own folder).
+pub const START_MS_MAX: u64 = 30_000
+
+/// What Codex says of a thread it no longer has, refusing to resume it:
+/// the one refusal that starts a new one.
+pub const NO_ROLLOUT: str = "no rollout found"
+
+pub fn words() -> fragment.bridge.runtime.cli.Words {
+    fragment.bridge.runtime.cli.Words {
+        product: "Codex",
+        conversations: "Codex",
+        config_env: .Some("CODEX_HOME"),
+        not_installed: NOT_INSTALLED,
+        install_ask: INSTALL_ASK,
+        installed_ready: INSTALLED_READY,
+        not_now: NOT_NOW,
+        maker: "OpenAI",
+        signed_in: "Signed in to ChatGPT",
+    }
+}
+
+/// The variables of the bridge's own environment `codex` never gets: any
+/// that would change whom it signs in as, where it calls, or what it does
+/// (the person's own plan, unmodified), and the bridge's.
+pub fn withheld(name: str) -> bool {
+    name.starts_with("OPENAI_") || name.starts_with("CODEX_") || name.starts_with("BRIDGE_") || name.starts_with("AZURE_OPENAI_")
+}
+
+/// Codex's app server wire (`cli.Wire.Codex`), and the thread each session's is.
+pub struct CodexWire {
+    threads: fragment.bridge.runtime.cli.Kept<str>,
+}
+
+pub fn CodexWire.free(move me: CodexWire) {
+    let CodexWire { threads } = move me
+    threads.free()
+}
+
+/// What it keeps of a running app server.
+@derive(Default)
+pub struct Live {
+    /// Its session's key in `THREADS_FILE`.
+    key: str,
+    cwd: str,
+    model: Option<str>,
+    /// Its thread, open before any turn is told (`CodexWire.hello`).
+    thread: Option<str>,
+    /// The thread its session keeps, to resume as it starts.
+    resuming: Option<str>,
+    /// Its requests' next id, and what each of a turn's asked.
+    next: u64,
+    asked: sorted.Map<u64, Asking>,
+    /// The running turn's id, once it says it.
+    turn: Option<str>,
+    /// An interrupt waiting on the running turn's id.
+    interrupt: bool,
+}
+
+@derive(Copy, Eq)
+priv enum Asking {
+    Turn,
+    Other,
+}
+
+priv fn Live.id(mut me: Live) -> u64 {
+    me.next += 1
+    me.next
+}
+
+priv fn Live.ask(mut me: Live, what: Asking) -> u64 {
+    let id = me.id()
+    let _ = me.asked.insert(id, what)
+    id
+}
+
+/// A request of its, `method` with `params`, asking `what`.
+priv fn request(mut p: fragment.bridge.runtime.cli.Proc, what: Asking, method: str, move params: std.json.Value) needs { bridge.All } fails { os.Error } {
+    let id = p.wire.codex.ask(what)
+    fragment.bridge.runtime.cli.write(p.stdin, js.obj([("id", js.of(id)), ("method", js.text(method)), ("params", params)]))?
+}
+
+/// Its session's thread, asked for: the one it keeps resumed, else a new
+/// one; each with approvals off, no sandbox, and its working folder. Its
+/// request's id.
+priv fn ask_thread(mut p: fragment.bridge.runtime.cli.Proc) -> u64 needs { bridge.All } fails { os.Error } {
+    let params = js.obj([("cwd", js.text(p.wire.codex.cwd)), ("approvalPolicy", js.text("never")), ("sandbox", js.text("danger-full-access"))])
+    if p.wire.codex.model is .Some(m) {
+        js.put(mut params, "model", js.text(m))
+    }
+    let method = "thread/start"
+    if p.wire.codex.resuming is .Some(thread) {
+        js.put(mut params, "threadId", js.text(thread))
+        method = "thread/resume"
+    }
+    let id = p.wire.codex.id()
+    fragment.bridge.runtime.cli.write(p.stdin, js.obj([("id", js.of(id)), ("method", js.text(method)), ("params", params)]))?
+    id
+}
+
+/// A turn's message, told on its thread: no interrupt waits on it yet.
+pub fn start_turn(mut p: fragment.bridge.runtime.cli.Proc, message: str) needs { bridge.All } fails { os.Error } {
+    let .Some(thread) = p.wire.codex.thread.clone() else { fail os.other("its conversation isn't open") }
+    p.wire.codex.turn = .None
+    p.wire.codex.interrupt = false
+    request(mut p, .Turn, "turn/start", js.obj([
+        ("threadId", js.text(thread)),
+        ("input", js.list([js.obj([("type", js.text("text")), ("text", js.text(message)), ("text_elements", js.list([]))])])),
+    ]))?
+}
+
+/// The running turn's interrupt, once its id is known.
+priv fn send_interrupt(mut p: fragment.bridge.runtime.cli.Proc) needs { bridge.All } {
+    let .Some(thread) = p.wire.codex.thread.clone() else { return }
+    let .Some(turn) = p.wire.codex.turn.clone() else { return }
+    p.wire.codex.interrupt = false
+    let _ = try request(mut p, .Other, "turn/interrupt", js.obj([("threadId", js.text(thread)), ("turnId", js.text(turn))]))
+}
+
+/// The running turn's id, said: an interrupt waiting on it sent.
+priv fn turn_is(mut p: fragment.bridge.runtime.cli.Proc, id: Option<str>) needs { bridge.All } {
+    p.wire.codex.turn = id.clone()
+    if p.wire.codex.interrupt {
+        send_interrupt(mut p)
+    }
+}
+
+/// A response to a request of a turn's: the turn's id (an interrupt
+/// waiting on it sent), or why Codex refused the turn (and no interrupt
+/// waits on it then).
+priv fn answered(mut p: fragment.bridge.runtime.cli.Proc, v: std.json.Value) -> Option<str> needs { bridge.All } {
+    let id = js.at(v, "id").as_u64()?
+    let what = p.wire.codex.asked.remove(id)?
+    match (what, error_of(v)) {
+        (.Turn, .None) => {
+            turn_is(mut p, js.at(js.at(js.at(v, "result"), "turn"), "id").as_str())
+            .None
+        }
+        (.Turn, .Some(why)) => {
+            p.wire.codex.interrupt = false
+            .Some("Codex didn't take the message: ${fragment.bridge.records.cut(why, 300)}")
+        }
+        (.Other, _) => .None,
+    }
+}
+
+/// What a response says went wrong, if it is an error.
+priv fn error_of(v: std.json.Value) -> Option<str> {
+    let .Some(e) = v.get_view("error") else { return .None }
+    .Some(js.at(e, "message").as_str() ?? "an error")
+}
+
+/// `v` has the field `key`, whatever it holds.
+priv fn has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+/// The handshake each app server starts with.
+priv fn initialize(id: u64) -> std.json.Value {
+    js.obj([
+        ("id", js.of(id)),
+        ("method", js.text("initialize")),
+        ("params", js.obj([("clientInfo", js.obj([("name", js.text("fragment")), ("version", js.text(fragment.bridge.VERSION))]))])),
+    ])
+}
+
+priv fn stopped() -> base.Oops {
+    base.oops("Codex stopped before its conversation opened")
+}
+
+/// Its app server as it starts, before any turn: told who the bridge
+/// is, and its session's thread opened: the one it keeps, resumed, else
+/// a new one (none kept, or Codex no longer has it: `NO_ROLLOUT`). Any
+/// other refusal keeps the thread for the next turn to try, and the turn
+/// says how to start anew. Nothing else it says meanwhile is a turn's (a
+/// request of its, declined). Its requests go as they always went (the
+/// handshake, then the thread, unanswered), so its recordings replay.
+priv fn CodexWire.open(me: CodexWire, mut p: fragment.bridge.runtime.cli.Proc, until: u64) needs { bridge.All } fails { base.Oops } {
+    let init = p.wire.codex.id()
+    fragment.bridge.runtime.cli.write(p.stdin, initialize(init)) catch { _ => fail stopped() }
+    fragment.bridge.runtime.cli.write(p.stdin, js.obj([("method", js.text("initialized"))])) catch { _ => fail stopped() }
+    let opening = ask_thread(mut p) catch { _ => fail stopped() }
+    // bounded by `START_MS_MAX` (`hello`), or its output ending: a line per pass
+    loop {
+        let line = match p.next_line(until) {
+            .Line(line) => line,
+            .Ended => fail stopped(),
+            .Late => fail base.oops("Codex didn't open its conversation within ${START_MS_MAX / 1000} seconds"),
+        }
+        let .Ok(v) = try js.parse(line) else { continue }
+        if has(v, "method") {
+            if has(v, "id") {
+                declined(v, p)
+            }
+            continue
+        }
+        let error = error_of(v).map({ move e => fragment.bridge.records.cut(e, 300) })
+        if is_id(v, init) {
+            if error is .Some(why) {
+                fail base.oops("Codex didn't start: $why")
+            }
+            continue
+        }
+        if !is_id(v, opening) {
+            continue
+        }
+        let resuming = p.wire.codex.resuming.clone()
+        let .Some(why) = error else { return me.ready(mut p, js.at(v, "result"), resuming)? }
+        let .Some(thread) = resuming else { fail base.oops("Codex didn't start a conversation: $why") }
+        if !why.contains(NO_ROLLOUT) {
+            fragment.bridge.log.event("codex.resume_failed", js.obj([("thread", js.text(thread)), ("error", js.text(why))]))
+            fail base.oops("Codex couldn't open this chat's conversation: $why. Send /new to start a new one.")
+        }
+        // Codex no longer has it (its folder restored without it): a new one
+        fragment.bridge.log.event("codex.resume_missing", js.obj([("thread", js.text(thread))]))
+        p.wire.codex.resuming = .None
+        opening = ask_thread(mut p) catch { _ => fail stopped() }
+    }
+}
+
+/// `v["id"] == id`.
+priv fn is_id(v: std.json.Value, id: u64) -> bool {
+    js.at(v, "id").as_u64() == .Some(id)
+}
+
+/// Its thread opened (`result`), kept for its session unless it is the
+/// one it resumed (`resumed`): its turns are told now.
+priv fn CodexWire.ready(me: CodexWire, mut p: fragment.bridge.runtime.cli.Proc, result: std.json.Value, resumed: Option<str>) needs { bridge.All } fails { base.Oops } {
+    let thread = js.word(js.at(result, "thread"), "id")
+    if thread.is_empty() {
+        fail base.oops("Codex opened no conversation")
+    }
+    if resumed != .Some(thread.clone()) {
+        me.threads.set(p.wire.codex.key, thread.clone()) catch { e => fragment.bridge.log.event("codex.thread_unkept", js.obj([("error", js.text("$e"))])) }
+    }
+    fragment.bridge.log.event("codex.thread", js.obj([("thread", js.text(thread))]))
+    p.wire.codex.resuming = .None
+    p.wire.codex.thread = .Some(thread)
+    p.started = true
+}
+
+/// A request of its to the bridge (`id` and `method`), for its running turn
+/// (`t` holds one, or none): a question for its person is cards on the turn;
+/// anything else, declined.
+priv fn requested(mut t: Vec<fragment.bridge.runtime.cli.Turn>, v: std.json.Value, p: fragment.bridge.runtime.cli.Proc, events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    if js.word(v, "method") == "item/tool/requestUserInput" && !t.is_empty() {
+        let params = js.at(v, "params")
+        let questions = js.items(js.at(params, "questions"))
+        let item = js.at(params, "itemId").as_str() ?? "ask"
+        fragment.bridge.runtime.cli.ask_cards(mut t[0], js.raw_of(js.at(v, "id")), item, js.list(questions.clone()), questions, events)
+        return
+    }
+    declined(v, p)
+}
+
+/// A request of its to the bridge that is no question of a turn's: declined.
+priv fn declined(v: std.json.Value, p: fragment.bridge.runtime.cli.Proc) needs { bridge.All } {
+    let id = js.at(v, "id")
+    let method = js.word(v, "method")
+    let answer = match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            fragment.bridge.log.event("codex.declined", js.obj([("method", js.text(method))]))
+            js.obj([("id", id), ("result", js.obj([("decision", js.text("decline"))]))])
+        }
+        "execCommandApproval" | "applyPatchApproval" => {
+            fragment.bridge.log.event("codex.declined", js.obj([("method", js.text(method))]))
+            js.obj([("id", id), ("result", js.obj([("decision", js.text("denied"))]))])
+        }
+        "mcpServer/elicitation/request" => js.obj([("id", id), ("result", js.obj([("action", js.text("decline"))]))]),
+        _ => {
+            fragment.bridge.log.event("codex.declined", js.obj([("method", js.text(fragment.bridge.records.cut(method, 64)))]))
+            js.obj([("id", id), ("error", js.obj([("code", js.of(-32601i64)), ("message", js.text("Not available here."))]))])
+        }
+    }
+    let _ = try fragment.bridge.runtime.cli.write(p.stdin, answer)
+}
+
+/// A tool item as a step shows it: its tool's name, what it was called
+/// with, and what kind of step it is. None: no tool's (a message, its
+/// reasoning, its plan).
+priv fn shown(item: std.json.Value) -> Option<(str, str, fragment.bridge.records.Category)> {
+    match js.word(item, "type") {
+        "commandExecution" => {
+            let action = js.nth(js.at(item, "commandActions"), 0)
+            let said = js.at(action, "command").as_str() ?? js.word(item, "command")
+            let category: fragment.bridge.records.Category = match js.word(action, "type") {
+                "read" | "listFiles" | "search" => .Read,
+                _ => .Shell,
+            }
+            .Some(("shell", fragment.bridge.records.cut(said, 400), category))
+        }
+        "fileChange" => {
+            let changed = seq.filter_map(js.items(js.at(item, "changes")), { c => js.at(c, "path").as_str() })
+            .Some(("apply_patch", fragment.bridge.records.cut(std.text.join(changed, ", "), 400), .Write))
+        }
+        "mcpToolCall" => .Some(("${js.word(item, "server")}.${js.word(item, "tool")}", fragment.bridge.records.cut(js.raw_of(js.at(item, "arguments")), 140), .Other)),
+        "dynamicToolCall" => .Some((js.word(item, "tool"), fragment.bridge.records.cut(js.raw_of(js.at(item, "arguments")), 140), .Other)),
+        "webSearch" => .Some(("web_search", js.word(item, "query"), .Web)),
+        "imageView" => .Some(("view_image", js.word(item, "path"), .Read)),
+        "collabAgentToolCall" => .Some((js.word(item, "tool"), fragment.bridge.records.cut(js.raw_of(js.at(item, "receiverThreadIds")), 140), .Delegate)),
+        _ => .None,
+    }
+}
+
+/// One line of the app server's, for its running turn: what it means to
+/// the bridge, sent; true once the turn ended.
+priv fn on_turn(mut t: fragment.bridge.runtime.cli.Turn, v: std.json.Value, mut p: fragment.bridge.runtime.cli.Proc, events: chan.Queue<fragment.bridge.runtime.Event>) -> bool needs { bridge.All } {
+    let params = js.at(v, "params")
+    match js.word(v, "method") {
+        "turn/started" => turn_is(mut p, js.at(js.at(params, "turn"), "id").as_str()),
+        "item/agentMessage/delta" => {
+            t.draft.push(js.word(params, "delta"))
+            t.draft_due = true
+            if fragment.bridge.runtime.cli.due_draft(mut t, clock.now()) is .Some(text) {
+                let _ = events.send(.Draft { turn: t.id.clone(), text })
+            }
+        }
+        "item/started" => {
+            let item = js.at(params, "item")
+            if js.word(item, "type") == "agentMessage" {
+                t.draft.clear()
+                t.draft_due = false
+            } else if shown(item) is .Some(it) {
+                called(mut t, item, it, js.word(params, "turnId"), events)
+            }
+        }
+        "item/completed" => item_completed(mut t, params, events),
+        "turn/completed" => {
+            p.wire.codex.turn = .None
+            let turn = js.at(params, "turn")
+            let outcome: fragment.bridge.records.Outcome = match js.word(turn, "status") {
+                _ if t.stopping => .Stopped,
+                "completed" => .Idle,
+                "interrupted" => .Stopped,
+                _ => .Error(turn_error(turn)),
+            }
+            let _ = events.send(.End { turn: t.id.clone(), outcome })
+            return true
+        }
+        _ => {}
+    }
+    false
+}
+
+/// What a failed turn says of itself, else its status.
+priv fn turn_error(turn: std.json.Value) -> str {
+    let said = base.trim(js.word(js.at(turn, "error"), "message"))
+    if said.is_empty() { "Codex ended the turn: ${js.at(turn, "status").as_str() ?? "an error"}" } else { fragment.bridge.records.cut(said, 300) }
+}
+
+/// An item it completed: a message is a reply part, a tool's a step.
+priv fn item_completed(mut t: fragment.bridge.runtime.cli.Turn, params: std.json.Value, events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    let item = js.at(params, "item")
+    if js.word(item, "type") == "agentMessage" {
+        let text = js.word(item, "text")
+        t.draft.clear()
+        t.draft_due = false
+        if !base.trim(text).is_empty() {
+            let _ = events.send(.Reply { turn: t.id.clone(), part: t.part, text })
+            t.part += 1
+        }
+        return
+    }
+    let .Some(it) = shown(item) else { return }
+    let id = js.word(item, "id")
+    if !t.calls.contains(id) {
+        // said only done: its call, then its step
+        called(mut t, item, it, js.word(params, "turnId"), events)
+    }
+    let .Some(call) = t.calls.remove(id) else { return }
+    let (name, (args, category), at, response) = call
+    let failed = failed(item)
+    let status: fragment.bridge.records.ToolStatus = if failed && t.stopping { .Cancelled } else if failed { .Failed } else { .Completed }
+    let duration_ms = clock.now().saturating_sub(at) / 1_000_000
+    let response = if fragment.bridge.records.valid_post_id(response) { Option.Some(response) } else { Option<str>.None }
+    let evidence = fragment.bridge.records.ToolEvidence { tool_call_id: id, status, duration_ms, response }
+    let step = fragment.bridge.records.Step { tool: name, args, ok: !failed, excerpt: "", category, evidence: .Some(evidence) }
+    let _ = events.send(.Step { turn: t.id.clone(), step })
+}
+
+/// Whether a completed tool item failed: it says so (its status there and
+/// not completed, or a command's exit code not 0); one that says neither
+/// (a kind with no status) completed.
+priv fn failed(item: std.json.Value) -> bool {
+    (js.at(item, "status").as_str() is .Some(st) && st != "completed") || (js.at(item, "exitCode").as_i64() is .Some(c) && c != 0)
+}
+
+/// A tool item started (`it`, as `shown` shows it): its call, placed among
+/// its turn's (Codex says no model response of its own: the turn is the
+/// response).
+priv fn called(mut t: fragment.bridge.runtime.cli.Turn, item: std.json.Value, it: (str, str, fragment.bridge.records.Category), response: str, events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    let id = js.word(item, "id")
+    if t.calls.contains(id) {
+        return
+    }
+    let (tool, args, category) = it
+    let position = fragment.bridge.runtime.cli.place(mut t.said, response)
+    if fragment.bridge.records.valid_post_id(response) && fragment.bridge.records.valid_post_id(id) {
+        let call = fragment.bridge.records.Call { response: response.clone(), position, tool_call_id: id.clone(), tool: tool.clone(), args: args.clone(), category }
+        let _ = events.send(.Called { turn: t.id.clone(), call })
+    }
+    let _ = t.calls.insert(id, (tool.clone(), (args.clone(), category), clock.now(), response.clone()))
+}
+
+/// Its key of the chat's count, resumed when it keeps a thread for it.
+pub fn CodexWire.session(me: CodexWire, agent: str, chat: str, generation: u64) -> (str, bool) {
+    let key = "$agent|$chat|$generation"
+    let resume = me.threads.get(key).is_some()
+    (key, resume)
+}
+
+pub fn args() -> Vec<str> {
+    ["app-server"]
+}
+
+pub fn CodexWire.opened(me: CodexWire, cwd: str, id: str, resume: bool, flags: fragment.bridge.runtime.ClaudeSettings) -> Live {
+    let resuming: Option<str> = if resume { me.threads.get(id) } else { .None }
+    Live { key: id.clone(), cwd: cwd.clone(), model: flags.model.clone(), resuming, ..Live.default() }
+}
+
+/// Its thread opened, within `START_MS_MAX` (`CodexWire.open`).
+pub fn CodexWire.hello(me: CodexWire, mut p: fragment.bridge.runtime.cli.Proc) needs { bridge.All } fails { base.Oops } {
+    me.open(mut p, clock.after(os.ms(START_MS_MAX)))?
+}
+
+pub fn on_line(mut t: Vec<fragment.bridge.runtime.cli.Turn>, v: std.json.Value, mut p: fragment.bridge.runtime.cli.Proc, events: chan.Queue<fragment.bridge.runtime.Event>) -> bool needs { bridge.All } {
+    if !has(v, "method") {
+        let .Some(why) = answered(mut p, v) else { return false }
+        // its process is of no use: it ends, and the next turn starts another
+        p.child.signal(child.KILL)
+        if t.is_empty() {
+            return false
+        }
+        let outcome: fragment.bridge.records.Outcome = if t[0].stopping { .Stopped } else { .Error(why) }
+        let _ = events.send(.End { turn: t[0].id.clone(), outcome })
+        return true
+    }
+    if has(v, "id") {
+        requested(mut t, v, p, events)
+        return false
+    }
+    if t.is_empty() { false } else { on_turn(mut t[0], v, mut p, events) }
+}
+
+pub fn interrupt(mut p: fragment.bridge.runtime.cli.Proc) needs { bridge.All } {
+    if p.wire.codex.turn.is_some() {
+        send_interrupt(mut p)
+    } else {
+        p.wire.codex.interrupt = true
+    }
+}
+
+pub fn drained(mut p: fragment.bridge.runtime.cli.Proc, v: std.json.Value) -> bool needs { bridge.All } {
+    if !has(v, "method") {
+        // the turn let go of never began, if Codex refused it
+        return answered(mut p, v).is_some()
+    }
+    if has(v, "id") {
+        declined(v, p)
+        return false
+    }
+    let method = js.word(v, "method")
+    if method == "turn/started" {
+        turn_is(mut p, js.at(js.at(js.at(v, "params"), "turn"), "id").as_str())
+    }
+    method == "turn/completed"
+}
+
+pub fn answer(mut t: fragment.bridge.runtime.cli.Turn, mut p: fragment.bridge.runtime.cli.Proc, prompt: str, option: Option<str>, words: Option<str>) needs { bridge.All } {
+    let .Some(asked) = fragment.bridge.runtime.cli.answered(mut t, prompt, option, words) else { return }
+    let said = match asked {
+        .Err(a) => js.obj([("id", (try js.parse(a.request)).ok() ?? .Null), ("error", js.obj([("code", js.of(-32000i64)), ("message", js.text("No one answered in time."))]))]),
+        .Ok(a) => {
+            let questions = js.items(a.input)
+            let answers: Vec<(str, std.json.Value)> = []
+            for i in 0..std.num.min(questions.len(), a.cards.len()) {
+                let said = base.must(a.cards[i].3.clone(), "all answered")
+                answers.push((js.word(questions[i], "id"), js.obj([("answers", js.list([js.text(said)]))])))
+            }
+            js.obj([("id", (try js.parse(a.request)).ok() ?? .Null), ("result", js.obj([("answers", js.obj(answers))]))])
+        }
+    }
+    let _ = try fragment.bridge.runtime.cli.write(p.stdin, said)
+}
+
+/// Whether it is signed in: `codex login status`, as its person.
+pub fn signed_in(wire: fragment.bridge.runtime.cli.Wire, cfg: fragment.bridge.runtime.cli.CliConfig) -> bool needs { bridge.All } {
+    let c = fragment.bridge.runtime.cli.as_person(wire, cfg, cfg.bin).args(["login", "status"])
+    fragment.bridge.runtime.cli.ends_well(c, os.ms(SIGN_IN_SAYS_MS))
+}
+
+/// What came of a sign-in's address.
+priv enum Came {
+    SignedIn,
+    /// Its login refused it as no address of this sign-in's: asked again.
+    Invalid,
+    Failed(str),
+}
+
+/// An app server started for a sign-in.
+priv struct Login {
+    kid: child.Child,
+    stdin: Vec<child.Pipe>,
+    lines: Vec<child.Lines>,
+    /// Its sign-in's id (`loginId`).
+    id: str,
+}
+
+priv fn Login.of(move kid: child.Child) -> Login {
+    let stdin = Vec.new_linear<child.Pipe>()
+    match move kid.take_stdin() {
+        .Some(p) => stdin.push_linear(move p),
+        .None => {}
+    }
+    let lines = Vec.new_linear<child.Lines>()
+    match move kid.take_stdout() {
+        .Some(p) => lines.push_linear(p.lines()),
+        .None => {}
+    }
+    Login { kid: move kid, stdin: move stdin, lines: move lines, id: "" }
+}
+
+/// Its process group killed.
+priv fn Login.let_down(move me: Login) needs { bridge.All } {
+    let Login { kid, stdin, lines, .. } = move me
+    Vec.drain_with(move stdin, { move p => p.close() })
+    Vec.drain_with(move lines, { move l => l.close() })
+    fragment.bridge.runtime.cli.let_down(move kid, false, true)
+}
+
+/// What a wait on the login came to.
+priv enum Turned {
+    Told(Option<fragment.bridge.runtime.cli.ToSession>),
+    Cut(fragment.bridge.runtime.cli.SignIn),
+    Line(str),
+    /// Its output ended.
+    Ended,
+    Late,
+}
+
+priv fn line_of(move got: Option<str>) -> Turned {
+    match got {
+        .Some(line) => .Line(line),
+        .None => .Ended,
+    }
+}
+
+/// Its next line, unless its turn is cut first, or the moment `until` comes.
+priv fn Login.line(mut me: Login, turn: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>, until: u64) -> Turned needs { bridge.All } {
+    task.select<Turned>({ mut w =>
+        if fragment.bridge.runtime.cli.cut_of(turn, rx, w) is .Some(cut) {
+            .Some(.Cut(cut))
+        } else if me.lines[0].poll(std.u64.MAX, mut w) is .Some(got) {
+            .Some(line_of(got))
+        } else if w.at(until) {
+            .Some(.Late)
+        } else {
+            .None
+        }
+    }) ?? .Cut(.LetGo)
+}
+
+/// The next message to its session, or its next line.
+priv fn Login.heard(mut me: Login, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>) -> Turned needs { bridge.All } {
+    task.select<Turned>({ mut w =>
+        if rx.poll(w) is .Some(m) {
+            .Some(.Told(m))
+        } else if me.lines[0].poll(std.u64.MAX, mut w) is .Some(got) {
+            .Some(line_of(got))
+        } else {
+            .None
+        }
+    }) ?? .Cut(.LetGo)
+}
+
+/// Asked for its sign-in: the handshake, then it.
+priv fn Login.asks(me: Login) needs { bridge.All } fails { os.Error } {
+    fragment.bridge.runtime.cli.write(me.stdin[0], initialize(1))?
+    fragment.bridge.runtime.cli.write(me.stdin[0], js.obj([("method", js.text("initialized"))]))?
+    fragment.bridge.runtime.cli.write(me.stdin[0], js.obj([("id", js.of(2u64)), ("method", js.text("account/login/start")), ("params", js.obj([("type", js.text("chatgpt"))]))]))?
+}
+
+/// Its answer to that: none when it gave none in time.
+priv fn Login.offered(mut me: Login, turn: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>) -> Option<std.json.Value> needs { bridge.All } fails { fragment.bridge.runtime.cli.SignIn } {
+    let until = clock.after(os.ms(SIGN_IN_SAYS_MS))
+    // bounded by its timeout: one line per pass
+    loop {
+        match me.line(turn, rx, until) {
+            .Cut(cut) => fail cut,
+            .Line(line) => {
+                let .Ok(v) = try js.parse(line) else { continue }
+                if is_id(v, 2) && !has(v, "method") {
+                    return .Some(v)
+                }
+            }
+            _ => return .None,
+        }
+    }
+}
+
+priv fn didnt(why: str) -> fragment.bridge.runtime.cli.SignIn {
+    .Ended(.Error("Codex didn't sign in: $why"))
+}
+
+/// Its person signs Codex in from the turn's card, with their ChatGPT
+/// account, as Claude Code's (FIN-353): its app server starts OpenAI's
+/// sign-in in a browser, whose page the card links for its person's own
+/// browser on any device. Signed in there, their browser goes back to its
+/// login on this computer (`127.0.0.1`), which theirs can't reach: that
+/// address goes back on the card, to this computer alone
+/// (`SIGN_IN_OPTION`), and to its login here, as their browser would have
+/// taken it (`ask_login`), then on to the page its login sends it to, where
+/// its login ends. Signed in once its app server says the sign-in
+/// completed and `codex login status` agrees; an address its login refuses
+/// (another sign-in's) is asked again, at most `SIGN_IN_TRIES_MAX` times.
+/// Its verifier never leaves its login (PKCE), no key or token passes the
+/// bridge (Codex keeps its own, in `CODEX_HOME`), and the address is never
+/// logged or kept. A Stop, a let-go or the card's expiry, at any point
+/// (`cut_of`), ends it, its process group killed.
+pub fn sign_in(wire: fragment.bridge.runtime.cli.Wire, cfg: fragment.bridge.runtime.cli.CliConfig, turn: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>, events: chan.Queue<fragment.bridge.runtime.Event>) -> fragment.bridge.runtime.cli.SignIn needs { bridge.All } {
+    let c = fragment.bridge.runtime.cli.as_person(wire, cfg, cfg.bin)
+    c = c.arg("app-server").env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY").env_remove("BROWSER").stderr(.Null)
+    let kid = match move (try child.start(c, child.How { stdin: true, stdout: true, group: true })) {
+        .Ok(kid) => move kid,
+        .Err(e) => return didnt("$e"),
+    }
+    let login = Login.of(move kid)
+    let came = match (try login.signs_in(wire, cfg, turn, rx, events)) {
+        .Ok(came) => came,
+        .Err(cut) => cut,
+    }
+    login.let_down()
+    came
+}
+
+priv fn Login.signs_in(mut me: Login, wire: fragment.bridge.runtime.cli.Wire, cfg: fragment.bridge.runtime.cli.CliConfig, turn: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>, events: chan.Queue<fragment.bridge.runtime.Event>) -> fragment.bridge.runtime.cli.SignIn needs { bridge.All } fails { fragment.bridge.runtime.cli.SignIn } {
+    if (try me.asks()) is .Err(e) {
+        return didnt("$e")
+    }
+    // its sign-in's address, or why not
+    let .Some(v) = me.offered(turn, rx)? else { return didnt("it said no sign-in to open") }
+    let r = js.at(v, "result")
+    let (.Some(url), .Some(id)) = (js.at(r, "authUrl").as_str(), js.at(r, "loginId").as_str()) else {
+        return didnt(fragment.bridge.records.cut(js.at(js.at(v, "error"), "message").as_str() ?? "it said no sign-in to open", 300))
+    }
+    me.id = id
+    let .Some(back) = callback_of(url) else { return didnt("its sign-in goes back to no address on this computer") }
+    fragment.bridge.log.event("codex.sign_in", js.obj([("turn", js.text(turn))]))
+    for attempt in 1u32..=SIGN_IN_TRIES_MAX {
+        let prompt = "$SIGN_IN_CARD-$attempt"
+        let options: Vec<fragment.bridge.records.PromptOption> = [fragment.bridge.records.PromptOption { id: SIGN_IN_OPTION, label: "Paste the address", style: .None, words: true, computer: true }]
+        let _ = events.send(.Prompt { turn: turn.clone(), prompt: prompt.clone(), text: sign_in_ask(url, attempt > 1), options, ttl_ms: .None })
+        let pasted = match me.pasted(turn, prompt, rx)? {
+            .Address(address) => address,
+            // its login's end came first
+            .Done(done) => return match came_of(wire, cfg, done) {
+                .SignedIn => signed(turn),
+                .Failed(why) => didnt(why),
+                .Invalid => didnt("its login refused it"),
+            },
+            .Ended => return didnt("it stopped before the sign-in completed"),
+        }
+        let .Some(query) = callback_query(pasted) else {
+            fragment.bridge.log.event("codex.sign_in_invalid", js.obj([("turn", js.text(turn)), ("attempt", js.of(attempt)), ("why", js.text("no sign-in's address"))]))
+            continue
+        }
+        match me.came(wire, cfg, turn, rx, back, query)? {
+            .SignedIn => return signed(turn),
+            .Invalid => fragment.bridge.log.event("codex.sign_in_invalid", js.obj([("turn", js.text(turn)), ("attempt", js.of(attempt)), ("why", js.text("refused"))])),
+            .Failed(why) => return didnt(why),
+        }
+    }
+    .Ended(.Error(SIGN_IN_GAVE_UP))
+}
+
+/// What a card's wait came to: its person's address, or its login's end.
+priv enum Pasted {
+    Address(str),
+    Done(Result<(), str>),
+    Ended,
+}
+
+/// Its person's address, from their computer (or a Stop, a let-go,
+/// the card's expiry, or its login's end first).
+priv fn Login.pasted(mut me: Login, turn: str, prompt: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>) -> Pasted needs { bridge.All } fails { fragment.bridge.runtime.cli.SignIn } {
+    loop {
+        match me.heard(rx) {
+            .Told(.Some(.Answer { turn: t, prompt: p, option, words, .. })) if t == turn && p == prompt => {
+                if option == .Some(SIGN_IN_OPTION) && words is .Some(address) {
+                    return .Address(address)
+                }
+                fail .Ended(.Error(SIGN_IN_ENDED))
+            }
+            .Told(.Some(.Stop(t))) if t == turn => fail .Ended(.Stopped),
+            .Told(.Some(.Forget(t))) if t == turn => fail .LetGo,
+            .Told(.None) | .Cut(_) => fail .LetGo,
+            .Line(line) => if completed(line, me.id) is .Some(done) { return .Done(done) },
+            .Ended => return .Ended,
+            _ => {}
+        }
+    }
+}
+
+/// What came of an address (its `query`): its login (at `back`) takes it,
+/// and says the sign-in completed, or refuses it.
+priv fn Login.came(mut me: Login, wire: fragment.bridge.runtime.cli.Wire, cfg: fragment.bridge.runtime.cli.CliConfig, turn: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>, back: (str, u16), query: str) -> Came needs { bridge.All } fails { fragment.bridge.runtime.cli.SignIn } {
+    let until = clock.after(os.ms(SIGN_IN_SAYS_MS))
+    let (authority, port) = back
+    let took = fragment.bridge.runtime.cli.uncut<Took>(turn, rx, { => took_by(authority, port, query, until) })?
+    match took {
+        .Refused => return .Invalid,
+        .Late => return .Failed("it didn't finish the sign-in"),
+        .Failed(why) => return .Failed("its sign-in on this computer didn't answer: $why"),
+        .Taken => {}
+    }
+    // bounded by its timeout, or its output ending: a line per pass
+    loop {
+        match me.line(turn, rx, until) {
+            .Cut(cut) => fail cut,
+            .Line(line) => if completed(line, me.id) is .Some(done) {
+                // `codex login status` has its own bound, and this one's end
+                let came = fragment.bridge.runtime.cli.uncut<Came>(turn, rx, { => came_of(wire, cfg, done) })?
+                return came
+            },
+            .Late => return .Failed("it didn't finish the sign-in"),
+            _ => return .Failed("it stopped before the sign-in completed"),
+        }
+    }
+}
+
+/// What its login did with an address.
+priv enum Took {
+    Taken,
+    Refused,
+    Late,
+    Failed(str),
+}
+
+/// An address's `query` given to its login, until the moment `until`.
+priv fn took_by(authority: str, port: u16, query: str, until: u64) -> Took needs { bridge.All } {
+    match (try ask_login(authority, port, "/auth/callback?$query", until)) {
+        .Ok((status, _)) if status >= 400 && status < 500 => .Refused,
+        // signed in, it sends the browser on to its own page on
+        // this computer, where its login ends: that page, as the
+        // browser would go on to it (its query no part: the
+        // page asks only for its path)
+        .Ok((_, .Some(next))) => {
+            if success_path(next, port) is .Some(path) {
+                let _ = try ask_login(authority, port, path, until)
+            }
+            .Taken
+        }
+        .Ok(_) => .Taken,
+        .Err(e) => if clock.now() >= until { .Late } else { .Failed("$e") },
+    }
+}
+
+priv fn signed(turn: str) -> fragment.bridge.runtime.cli.SignIn needs { bridge.All } {
+    fragment.bridge.log.event("codex.signed_in", js.obj([("turn", js.text(turn))]))
+    .Done
+}
+
+/// Its login's end, if `line` says it (`account/login/completed`, of
+/// `login`): signed in, or why not.
+priv fn completed(line: str, login: str) -> Option<Result<(), str>> {
+    let v = (try js.parse(line)).ok()?
+    let params = js.at(v, "params")
+    if js.word(v, "method") != "account/login/completed" || (js.at(params, "loginId").as_str() is .Some(l) && l != login) {
+        return .None
+    }
+    if js.is_true(params, "success") {
+        return .Some(.Ok(()))
+    }
+    .Some(.Err(fragment.bridge.records.cut(js.at(params, "error").as_str() ?? "it didn't complete", 300)))
+}
+
+/// What its login's end came to: signed in once `codex login status`
+/// agrees.
+priv fn came_of(wire: fragment.bridge.runtime.cli.Wire, cfg: fragment.bridge.runtime.cli.CliConfig, done: Result<(), str>) -> Came needs { bridge.All } {
+    if done is .Err(why) {
+        return .Failed(why.clone())
+    }
+    if wire.signed_in(cfg) { .SignedIn } else { .Failed("it says it isn't signed in") }
+}
+
+/// Where its login waits on this computer for its person's browser, from
+/// its sign-in's address (`redirect_uri`, `http://localhost:<port>/auth/callback`):
+/// the host their browser names (its `Host`), and its port. None unless
+/// it is on this computer.
+pub fn callback_of(auth_url: str) -> Option<(str, u16)> {
+    let (_, query) = base.split_once(auth_url, "?")?
+    let uri = unescape(seq.find_map(query.split("&"), { kv => (try kv.strip_prefix("redirect_uri=")).ok() })?)?
+    let (authority, path) = base.split_once((try uri.strip_prefix("http://")).ok()?, "/")?
+    let (host, port) = base.rsplit_once(authority, ":")?
+    let port = (try ints.u16_radix(port, 10)).ok()?
+    if port != 0 && (host is "localhost" | "127.0.0.1") && path == "auth/callback" { .Some((authority.clone(), port)) } else { .None }
+}
+
+/// A query value's `%XX` escapes (and `+`) undone; none if one is no
+/// escape. The images' workspace has no URL crate, and this reads one
+/// value its own login wrote.
+priv fn unescape(s: str) -> Option<str> {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i = 0u64
+    // bounded by its length: a byte or an escape per pass
+    while i < b.len() {
+        match b[i] {
+            '%' => {
+                if i + 3 > b.len() {
+                    return .None
+                }
+                out.push(hex_of(b[i + 1])? * 16 + hex_of(b[i + 2])?)
+                i += 3
+            }
+            '+' => {
+                out.push(' ')
+                i += 1
+            }
+            c => {
+                out.push(c)
+                i += 1
+            }
+        }
+    }
+    (try std.text.from_utf8(out)).ok()
+}
+
+priv fn hex_of(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None }
+}
+
+/// Printable ASCII but the space, all of it: `is_ascii_graphic`.
+priv fn graphic(s: str) -> bool {
+    std.bytes.of_str(s).all({ b => b > 0x20 && b < 0x7f })
+}
+
+/// What of a pasted address its login takes: the query of the address its
+/// person's browser ended on (`…/auth/callback?code=…&state=…`), as their
+/// browser would send it. None unless it holds a code and a state, in an
+/// address's characters alone, within `SIGN_IN_ADDRESS_MAX_BYTES`.
+pub fn callback_query(pasted: str) -> Option<str> {
+    let pasted = base.trim(pasted)
+    if pasted.len() > SIGN_IN_ADDRESS_MAX_BYTES {
+        return .None
+    }
+    let (_, rest) = base.split_once(pasted, "/auth/callback?")?
+    let query = if base.split_once(rest, "#") is .Some(cut) { cut.0.clone() } else { rest.clone() }
+    if query.is_empty() || !graphic(query) {
+        return .None
+    }
+    if holds(query, "code") && holds(query, "state") { .Some(query) } else { .None }
+}
+
+/// The query names `k`, and not as nothing.
+priv fn holds(query: str, k: str) -> bool {
+    query.split("&").any({ kv => base.split_once(kv, "=") is .Some(nv) && nv.0 == k && !nv.1.is_empty() })
+}
+
+/// The page its login sends its person's browser on to (`next`, its
+/// `Location`), if one of its own on this computer (`port`): its path,
+/// with no query.
+pub fn success_path(next: str, port: u16) -> Option<str> {
+    let rest = seq.find_map(["http://127.0.0.1", "http://localhost"], { h => (try next.strip_prefix("$h:$port")).ok() })?
+    let path = base.split_where(rest, { c => c == '?' || c == '#' })[0]
+    if path.starts_with("/") && path.len() <= 256 && graphic(path) { .Some(path.clone()) } else { .None }
+}
+
+/// One request of its person's browser's, made to its login on this
+/// computer as their browser would make it (`GET target`, named by their
+/// `Host`), until the moment `until`: the status it answered, and where it
+/// sends the browser next (its `Location`), if anywhere. Of its answer, its
+/// head alone is read.
+priv fn ask_login(authority: str, port: u16, target: str, until: u64) -> (u16, Option<str>) needs { bridge.All } fails { os.Error } {
+    let s = net.connect("127.0.0.1", port, until)?
+    s.deadline(until)
+    let head = try asked_of(s, "GET $target HTTP/1.1\r\nHost: $authority\r\nConnection: close\r\n\r\n")
+    s.close()
+    read_head(std.text.from_utf8_lossy(head?))?
+}
+
+/// The head it answers `request` with.
+priv fn asked_of(s: net.Stream, request: str) -> Vec<u8> needs { bridge.All } fails { os.Error } {
+    s.write_all(std.bytes.of_str(request))?
+    let head: Vec<u8> = []
+    let buf = [0u8; 1024]
+    // bounded by its head's bound, or its answer's end
+    while !std.text.from_utf8_lossy(head).contains("\r\n\r\n") && head.len() < LOGIN_HEAD_MAX_BYTES {
+        let n = s.read(mut buf)?
+        if n == 0 {
+            break
+        }
+        head.append_cloned(buf[..n].to_vec())
+    }
+    head
+}
+
+priv fn read_head(head: str) -> (u16, Option<str>) fails { os.Error } {
+    let words = base.words(head)
+    let status: Option<u16> = if words.len() > 1 { (try ints.u16_radix(words[1], 10)).ok() } else { .None }
+    let next: Option<str> = .None
+    for l in seq.after(head.lines(), 1) {
+        if l.is_empty() || next.is_some() {
+            break
+        }
+        if base.split_once(l, ":") is .Some(kv) && std.text.eq_ignore_ascii_case(base.trim(kv.0), "location") {
+            next = .Some(base.trim(kv.1))
+        }
+    }
+    let .Some(status) = status else { fail os.other("it gave no status") }
+    (status, next)
+}
+
+/// The most of its login's answer's head read: its success page's address
+/// carries its sign-in's id token.
+priv const LOGIN_HEAD_MAX_BYTES: u64 = 32 * 1024

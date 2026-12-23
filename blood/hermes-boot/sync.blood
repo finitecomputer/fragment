@@ -1,0 +1,502 @@
+/// An agent's own files on its computer (decision 15): the agent
+/// fragment's `SOUL.md`, `memories/` and `skills/` checked out where its
+/// runtime keeps them (a `Place`: a Hermes profile; a Claude agent's
+/// working folder and Claude Code's memory; a Codex or Antigravity agent's
+/// working folder: agents.rs `places`), and what
+/// the agent changes there committed back through the files route, as the
+/// agent. Three ways: main, the place, and what both agreed on at the last
+/// sync (the place's `MANIFEST`: it goes where the place's files go, so a
+/// place made again starts from nothing), so neither side's change is lost
+/// to the other's silence. When both changed a file, main wins (its owner
+/// edited it) and the place's copy is kept beside it as
+/// `<file>.local-<ms>`, never pushed.
+///
+/// A file is deleted on one side only when the other side was read whole
+/// and lacks it. A file either side has but does not sync (past
+/// `FILE_MAX_BYTES`, or not a regular file) is left as it is on both sides.
+/// A side past `FILES_MAX` files, or a profile not read or written whole,
+/// fails the round, which deletes nothing for it.
+///
+/// The plan is a pure function (`plan`, `resolve`); `round` carries it out.
+namespace fragment.hermes_boot.sync
+
+/// A synced file is at most this large; one past it is left as it is. The
+/// files route (`POST /api/f/{name}/files`, cell/src/publish.rs) commits 16
+/// files and 1 MiB of content at once, in a body of at most 2 MiB.
+pub const FILE_MAX_BYTES: u64 = 192 * 1024
+/// Files one agent's sync takes, at most, on each side; past it, none.
+pub const FILES_MAX: u64 = 500
+/// What was agreed at the last sync, in the place's `root`.
+pub const MANIFEST: str = ".fragment-sync.json"
+/// One commit carries at most this many files (the route's 16), and is cut
+/// before its text and base64 pass this many bytes unless it carries a
+/// single file (at most 256 KiB as base64): well within the route's 1 MiB.
+pub const COMMIT_FILES_MAX: u64 = 16
+pub const COMMIT_BYTES_MAX: u64 = 180 * 1024
+
+/// What both sides agreed on for one file at the last sync: main's last
+/// commit of it (empty once the bridge pushed it, until main is read
+/// again), and its content's hash.
+@derive(Eq, std.Json)
+pub struct Known {
+    pub commit: str,
+    pub hash: str,
+}
+
+
+@derive(Eq)
+pub struct MainFile {
+    pub path: str,
+    pub commit: str,
+}
+
+@derive(Eq)
+pub struct Local {
+    pub path: str,
+    pub hash: str,
+}
+
+/// One step of a sync.
+@derive(Eq)
+pub enum Action {
+    /// Main changed it (or it is new there): read it, then `resolve`.
+    Fetch(str),
+    /// The profile changed it (or it is new there): commit it.
+    Push(str),
+    /// The profile deleted it, main did not change it: delete it on main.
+    PushDelete(str),
+    /// Main deleted it, the profile did not change it: delete it here.
+    DeleteLocal(str),
+    /// Gone on both sides: forget it.
+    Forget(str),
+}
+
+/// Where an agent's own files are kept on its computer: each entry a file,
+/// or a folder (ending in `/`), of the agent's repo, and where it is here.
+/// What was agreed is kept in `root`, beside its files; what a pull makes
+/// below `base` is the agent's (`own`). A file deleted here is deleted on
+/// main only where `deletes`; elsewhere main's comes back.
+@derive(Eq)
+pub struct Place {
+    pub entries: Vec<(str, str)>,
+    pub root: str,
+    pub base: str,
+    pub deletes: bool,
+}
+
+/// A Hermes profile: the repo's `SOUL.md`, `memories/` and `skills/`,
+/// at the same paths.
+pub fn Place.hermes(profile: str) -> Place {
+    Place { entries: seq.map(["SOUL.md", "memories/", "skills/"], { e => (e.clone(), paths.join(profile, unslashed(e))) }), root: profile.clone(), base: profile.clone(), deletes: true }
+}
+
+/// `trim_end_matches('/')`.
+priv fn unslashed(e: str) -> str {
+    let end = e.len()
+    while end > 0 && e.byte(end - 1) == '/' {
+        end -= 1
+    }
+    e[0..end].clone()
+}
+
+/// A Claude agent's (FIN-542): its `SOUL.md`, which its `AGENTS.md`
+/// imports, and its own `CLAUDE.md`, in its working folder `work`; and
+/// Claude Code's auto memory folder `memory` as the repo's
+/// `memories/claude/` (its index is a `MEMORY.md` too). Two places, each
+/// agreeing beside its own files: one lost alone (the work is saved as
+/// a record of its own) starts from nothing, deleting nothing on main.
+/// The working folder is where the agent works, so a file deleted there
+/// (a cleanup of its folder) comes back, never deleting its soul.
+pub fn Place.claude(work: str, memory: str, home: str) -> Vec<Place> {
+    let above = base.must(paths.parent(work), "a working folder in the work directory")
+    [
+        Place { entries: [("SOUL.md", paths.join(work, "SOUL.md")), ("CLAUDE.md", paths.join(work, "CLAUDE.md"))], root: work.clone(), base: above.clone(), deletes: false },
+        Place { entries: [("memories/claude/", memory.clone())], root: memory.clone(), base: home.clone(), deletes: true },
+    ]
+}
+
+/// A Codex or Antigravity agent's: its `SOUL.md`, which its `AGENTS.md`
+/// carries, and its own `NOTES.md`, in its working folder `work`, which
+/// is where it works: a file deleted there comes back, as a Claude
+/// agent's does. Neither CLI keeps a memory of its own in files.
+pub fn Place.work(work: str) -> Place {
+    let above = base.must(paths.parent(work), "a working folder in the work directory")
+    Place { entries: [("SOUL.md", paths.join(work, "SOUL.md")), ("NOTES.md", paths.join(work, "NOTES.md"))], root: work.clone(), base: above.clone(), deletes: false }
+}
+
+/// Where the repo's path `p` is here, if this place keeps it.
+pub fn Place.local(me: Place, p: str) -> Option<str> {
+    for (e, at) in me.entries {
+        if !e.ends_with("/") {
+            if p == e {
+                return .Some(at.clone())
+            }
+        } else if p.starts_with(e) {
+            return .Some(paths.join(at, p[e.len()..p.len()].clone()))
+        }
+    }
+    .None
+}
+
+/// Whether this place keeps the repo's path `p`.
+pub fn Place.takes(me: Place, p: str) -> bool {
+    let parts_ok = p.split("/").all({ p => !p.is_empty() && !p.starts_with(".") && p != "__pycache__" && !p.contains(".local-") })
+    parts_ok && p.len() <= 300 && me.local(p).is_some()
+}
+
+/// Whether the scan reads the folder at the repo's path `p`: an entry's
+/// own, or one this place keeps files under.
+priv fn Place.reads(me: Place, p: str) -> bool {
+    for (e, _) in me.entries {
+        if e.ends_with("/") && e[0..e.len() - 1] == p {
+            return true
+        }
+    }
+    me.takes(p)
+}
+
+/// The sync's steps, given main, what was agreed, the place, the paths
+/// either side has but does not sync (left as they are), and whether a
+/// file deleted here is deleted on main (`Place::deletes`).
+pub fn plan(main: [MainFile], known: sorted.Map<str, Known>, local: [Local], unsynced: sorted.Set<str>, deletes: bool) -> Vec<Action> {
+    let mains: sorted.Map<str, str> = sorted.Map.of(seq.map(main, { m => (m.path.clone(), m.commit.clone()) }))
+    let locals: sorted.Map<str, str> = sorted.Map.of(seq.map(local, { l => (l.path.clone(), l.hash.clone()) }))
+    let every: Vec<str> = mains.keys()
+    every.append_move(locals.keys())
+    every.append_move(known.keys())
+    let out: Vec<Action> = []
+    for p in sorted.Set.of(every).list() {
+        if unsynced.contains(p) {
+            continue
+        }
+        match (mains.get(p), known.get(p), locals.get(p)) {
+            (.Some(commit), .Some(k), .Some(hash)) if commit == k.commit => {
+                if hash != k.hash {
+                    out.push(.Push(p.clone()))
+                }
+            }
+            (.Some(commit), .Some(k), .None) if commit == k.commit && deletes => out.push(.PushDelete(p.clone())),
+            (.Some(_), _, _) => out.push(.Fetch(p.clone())),
+            (.None, .Some(k), .Some(hash)) if hash == k.hash => out.push(.DeleteLocal(p.clone())),
+            (.None, .Some(_), .Some(_)) => out.push(.Push(p.clone())),
+            (.None, .Some(_), .None) => out.push(.Forget(p.clone())),
+            (.None, .None, .Some(_)) => out.push(.Push(p.clone())),
+            (.None, .None, .None) => base.broken<Action>("a path comes from one of the three"),
+        }
+    }
+    out
+}
+
+/// What to do with a file main changed, now that its content is read.
+@derive(Copy, Eq)
+pub enum Resolution {
+    /// Both sides hold it already: remember it.
+    Same,
+    /// Write main's into the profile (the profile did not change it).
+    Pull,
+    /// Push the profile's (main's is what both agreed on: its commit moved,
+    /// as after this profile's own push, its content did not).
+    Push,
+    /// Both changed it: main's wins, the profile's is kept beside it.
+    Conflict,
+}
+
+pub fn resolve(known: Option<Known>, local: Option<Local>, main_hash: str) -> Resolution {
+    match (known, local) {
+        (_, .None) => Resolution.Pull,
+        (_, .Some(l)) if l.hash == main_hash => Resolution.Same,
+        (.Some(k), .Some(l)) if l.hash == k.hash => Resolution.Pull,
+        (.Some(k), .Some(_)) if k.hash == main_hash => Resolution.Push,
+        _ => Resolution.Conflict,
+    }
+}
+
+priv fn both(move a: Vec<str>, move b: Vec<str>) -> Vec<str> {
+    a.append_move(b)
+    a
+}
+
+pub fn hash(bytes: [u8]) -> str {
+    fragment.bridge.records.hex(std.crypto.sha256(bytes))
+}
+
+/// What one side has: the files it syncs, and the paths it has but does
+/// not sync.
+pub struct Side<F> {
+    pub files: Vec<F>,
+    pub unsynced: sorted.Set<str>,
+}
+
+/// Main's files `place` keeps, from its whole listing (the files route
+/// answers every file or fails).
+pub fn listed(listing: [fragment.bridge.api.FileEntry], place: Place) -> Side<MainFile> fails { SyncError } {
+    let out: Side<MainFile> = Side { files: [], unsynced: sorted.Set.new() }
+    for f in listing {
+        if !place.takes(f.path) {
+            continue
+        }
+        if f.size > FILE_MAX_BYTES {
+            out.unsynced.insert(f.path.clone())
+        } else {
+            out.files.push(MainFile { path: f.path.clone(), commit: f.last_commit_sha.clone() })
+        }
+    }
+    if out.files.len() + out.unsynced.len() > FILES_MAX {
+        fail SyncError.TooMany("main")
+    }
+    out
+}
+
+/// The files `place` keeps here and their hashes, by their paths in the
+/// repo, read whole: what cannot be read fails it, and so do more than
+/// `FILES_MAX` files.
+pub fn scan(place: Place) -> Side<Local> needs { bridge.All } fails { SyncError } {
+    let out: Side<Local> = Side { files: [], unsynced: sorted.Set.new() }
+    let stack: Vec<(str, str)> = place.entries.map({ pair => (unslashed(pair.0), pair.1.clone()) })
+    // bounded by the place's tree, and FILES_MAX files in it
+    while stack.try_pop() is .Some((rel, p)) {
+        let meta = match (try files.symlink_metadata(p)) {
+            .Ok(meta) => meta,
+            // never there, or gone since its directory was read
+            .Err(e) if e.kind is .NotFound => continue,
+            .Err(e) => fail unread(p, e),
+        }
+        if meta.is_dir() {
+            // a directory no synced file is under is not read
+            if place.reads(rel) {
+                let below = files.read_dir(p) catch { e => fail unread(p, e) }
+                for e in below {
+                    stack.push(("$rel/${e.name}", e.path.clone()))
+                }
+            }
+            continue
+        }
+        if !place.takes(rel) {
+            continue
+        }
+        if out.files.len() + out.unsynced.len() == FILES_MAX {
+            fail SyncError.TooMany("this computer")
+        }
+        if !meta.is_file() || meta.len > FILE_MAX_BYTES {
+            out.unsynced.insert(rel)
+            continue
+        }
+        match (try files.read(p)) {
+            .Ok(bytes) => out.files.push(Local { path: rel, hash: hash(bytes) }),
+            .Err(e) if e.kind is .NotFound => {}
+            .Err(e) => fail unread(p, e),
+        }
+    }
+    out.files.sort_by({ a, b => std.text.cmp(a.path, b.path) })
+    out
+}
+
+priv fn unread(p: str, e: os.Error) -> SyncError {
+    .Profile("reading $p: $e")
+}
+
+/// What was agreed at the last sync: nothing, when there is none to read
+/// (the safe side: with nothing agreed, nothing is deleted).
+pub fn load_manifest(root: str) -> sorted.Map<str, Known> needs { bridge.All } {
+    let b = files.read(paths.join(root, MANIFEST)) ?? []
+    std.json.decode_bytes<sorted.Map<str, Known>>(b) ?? sorted.Map.new()
+}
+
+priv fn save_manifest(root: str, m: sorted.Map<str, Known>) needs { bridge.All } fails { os.Error } {
+    let tmp = paths.join(root, "$MANIFEST.tmp")
+    files.write_text(tmp, std.json.encode(m))?
+    files.rename(tmp, paths.join(root, MANIFEST))?
+}
+
+/// Why a round stopped: the platform did not answer as it should, a place
+/// was not read or written whole, or a side (`main`, `this computer`) has
+/// more than `FILES_MAX` files. What was agreed is saved only
+/// by a round that ends, so the next starts again from both sides.
+pub enum SyncError {
+    Api(fragment.bridge.api.ApiError),
+    Profile(str),
+    TooMany(str),
+}
+
+impl Show for SyncError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Api(e) => out.push("$e"),
+            .Profile(e) => out.push("this computer's copy: $e"),
+            .TooMany(side) => out.push("$side has more than $FILES_MAX synced files: none synced"),
+        }
+    }
+}
+
+pub fn SyncError.from_api_error(move e: fragment.bridge.api.ApiError) -> SyncError {
+    SyncError.Api(e)
+}
+
+/// What one round did, for the log.
+@derive(Default, Eq)
+pub struct Done {
+    pub pulled: u32,
+    pub pushed: u32,
+    pub conflicts: u32,
+    pub deleted: u32,
+}
+
+/// One sync of an agent's repo and each place it keeps its files in, from
+/// one listing of main. `own` makes a written file the agent's (Hermes'
+/// uid and gid).
+pub fn round(api: fragment.bridge.api.Api, agent: fragment.bridge.runtime.Agent, places: [Place], own: |str| -> ()) -> Done needs { bridge.All } fails { SyncError } {
+    let listing = api.files(agent.fragment, agent.fragment) catch { e => fail .Api(e) }
+    let done = Done.default()
+    for place in places {
+        settle(api, agent, place, listing, own, mut done)?
+    }
+    done
+}
+
+/// One place's sync with main as `listing` says it is.
+priv fn settle(api: fragment.bridge.api.Api, agent: fragment.bridge.runtime.Agent, place: Place, listing: [fragment.bridge.api.FileEntry], own: |str| -> (), mut done: Done) needs { bridge.All } fails { SyncError } {
+    let agreed = load_manifest(place.root)
+    let known = agreed.clone()
+    let main = listed(listing, place)?
+    let local = scan(place)?
+    let unsynced: sorted.Set<str> = sorted.Set.of(both(main.unsynced.list(), local.unsynced.list()))
+    let main_commit: sorted.Map<str, str> = sorted.Map.of(main.files.map({ m => (m.path.clone(), m.commit.clone()) }))
+    let local_by: sorted.Map<str, Local> = sorted.Map.of(local.files.map({ l => (l.path.clone(), l.clone()) }))
+    let push: Vec<fragment.bridge.api.FileChange> = []
+    let pushed: Vec<(str, Option<str>)> = []
+    for action in plan(main.files, known, local.files, unsynced, place.deletes) {
+        match action {
+            .Fetch(p) => {
+                let bytes = api.file(agent.fragment, agent.fragment, p, FILE_MAX_BYTES) catch { e => fail .Api(e) }
+                let h = hash(bytes)
+                let target = base.must(place.local(p), "a path the place keeps")
+                match resolve(known.get(p), local_by.get(p), h) {
+                    .Same => {}
+                    .Pull => {
+                        write(place.base, target, bytes, own) catch { e => fail unwritten(p, e) }
+                        done.pulled += 1
+                    }
+                    .Push => {
+                        if change_of(place, p, mut pushed) is .Some(change) {
+                            push.push(change)
+                        }
+                    }
+                    .Conflict => {
+                        let keep = paths.with_file_name(target, "${paths.file_name(target) ?? "file"}.local-${fragment.bridge.log.now_ms()}")
+                        files.rename(target, keep) catch { e => fail unwritten(p, e) }
+                        write(place.base, target, bytes, own) catch { e => fail unwritten(p, e) }
+                        done.conflicts += 1
+                        fragment.bridge.log.event("sync.conflict", js.obj([("agent", js.of(agent.fragment)), ("path", js.of(p)), ("kept", js.of(keep))]))
+                    }
+                }
+                known.insert(p.clone(), Known { commit: base.must(main_commit.get(p), "a path main has"), hash: h })
+            }
+            .Push(p) => {
+                if change_of(place, p, mut pushed) is .Some(change) {
+                    push.push(change)
+                }
+            }
+            .PushDelete(p) => {
+                push.push(fragment.bridge.api.FileChange.Delete { path: p.clone(), delete: true })
+                pushed.push((p.clone(), .None))
+            }
+            .DeleteLocal(p) => {
+                files.remove_file(base.must(place.local(p), "a path the place keeps")) catch { e => fail SyncError.Profile("deleting $p: $e") }
+                known.remove(p)
+                done.deleted += 1
+            }
+            .Forget(p) => {
+                known.remove(p)
+            }
+        }
+    }
+    // Commit what changed here, in batches the route takes; each batch's key
+    // is its content's hash, so a retried round commits nothing twice.
+    let batch: Vec<fragment.bridge.api.FileChange> = []
+    let batch_paths: Vec<(str, Option<str>)> = []
+    let bytes = 0u64
+    for (change, path) in seq.zip(push, pushed) {
+        let size = match change {
+            .Text { text, .. } => text.len(),
+            .Base64 { base64, .. } => base64.len(),
+            .Delete { .. } => 0,
+        }
+        if !batch.is_empty() && (batch.len() >= COMMIT_FILES_MAX || bytes + size > COMMIT_BYTES_MAX) {
+            commit(api, agent, batch, batch_paths, mut known, mut done) catch { e => fail .Api(e) }
+            batch.clear()
+            batch_paths.clear()
+            bytes = 0
+        }
+        bytes += size
+        batch.push(change.clone())
+        batch_paths.push(path.clone())
+    }
+    commit(api, agent, batch, batch_paths, mut known, mut done) catch { e => fail .Api(e) }
+    // a place not made yet, with nothing agreed, is left unmade
+    if known != agreed {
+        if (try save_manifest(place.root, known)) is .Err(e) {
+            fragment.bridge.log.event("sync.unsaved", js.obj([("agent", js.of(agent.fragment)), ("error", js.text("$e"))]))
+        }
+    }
+
+}
+
+priv fn unwritten(p: str, e: os.Error) -> SyncError {
+    .Profile("writing $p: $e")
+}
+
+/// The place's file `p` as a change to push, noting its hash in `pushed`;
+/// None when it can't be read now (the next round sees it again).
+priv fn change_of(place: Place, p: str, mut pushed: Vec<(str, Option<str>)>) -> Option<fragment.bridge.api.FileChange> needs { bridge.All } {
+    let at = place.local(p)?
+    let bytes = files.read(at) ?? return .None
+    pushed.push(("$p", .Some(hash(bytes))))
+    .Some(match (try std.text.from_utf8(bytes)) {
+        .Ok(text) => fragment.bridge.api.FileChange.Text { path: "$p", text },
+        .Err(_) => fragment.bridge.api.FileChange.Base64 { path: "$p", base64: std.enc.base64_str(bytes, .Standard) },
+    })
+}
+
+/// One commit of the profile's changes; its key is its content's hash, so
+/// a retried round commits nothing twice.
+priv fn commit(api: fragment.bridge.api.Api, agent: fragment.bridge.runtime.Agent, batch: [fragment.bridge.api.FileChange], committed: [(str, Option<str>)], mut known: sorted.Map<str, Known>, mut done: Done) needs { bridge.All } fails { fragment.bridge.api.ApiError } {
+    if batch.is_empty() {
+        return
+    }
+    assert batch.len() <= COMMIT_FILES_MAX // a commit carries at most {COMMIT_FILES_MAX} files
+    let key = "hermes-${hash(std.bytes.of_str(js.raw_of(seq.keep(batch, { _ => true }))))[0..32]}"
+    let commit = api.commit(agent.fragment, agent.fragment, batch, "${agent.name}: memories and skills, from its computer", key)?
+    fragment.bridge.log.event("sync.pushed", js.obj([("agent", js.of(agent.fragment)), ("files", js.of(batch.len())), ("commit", js.of(commit))]))
+    for (path, h) in committed {
+        done.pushed += 1
+        match h {
+            .Some(h) => {
+                known.insert(path.clone(), Known { commit: "", hash: h.clone() })
+            }
+            .None => {
+                known.remove(path)
+            }
+        }
+    }
+
+}
+
+/// Writes a file of a place. It and each directory made for it below
+/// `base` are the agent's (`own`): its runtime writes beside what is pulled.
+priv fn write(under: str, target: str, bytes: [u8], own: |str| -> ()) needs { bridge.All } fails { os.Error } {
+    let dir = base.must(paths.parent(target), "a file under the place")
+    let made: Vec<str> = []
+    let at = dir.clone()
+    while paths.starts_with(at, under) && !paths.same(at, under) && !files.exists(at) {
+        made.push(at.clone())
+        at = paths.parent(at) ?? { break }
+    }
+    files.create_dir_all(dir)?
+    for d in seq.reversed(made) {
+        own(d)
+    }
+    files.write(target, bytes)?
+    own(target)
+
+}
+

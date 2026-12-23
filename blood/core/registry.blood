@@ -1,0 +1,26 @@
+/// The identity registry's rules (docs/cloudflare-v1.md, R15;
+/// the cell is `cell/src/registry.rs`). Who may change an identity's keys,
+/// and who may look at it.
+namespace fragment.core.registry
+
+/// Who manages an identity's keys (rule 4): a person manages their own; an
+/// agent's are managed by its owner, never by itself.
+pub fn may_manage_keys(by: str, identity: str, kind: fragment.proto.IdentityKind, owner: Option<str>) -> bool {
+    match kind {
+        .Person => by == identity,
+        .Agent => owner == .Some(by.clone()),
+    }
+}
+
+/// Who sees an identity's keys and agents: itself and its owner.
+pub fn may_view(by: str, identity: str, owner: Option<str>) -> bool {
+    by == identity || owner == .Some(by.clone())
+}
+
+/// Who may ask whether a key is one of `identity`'s: the identity itself,
+/// or an agent it owns (an agent's runtime checks that a request comes
+/// from its owner, whose keys may change).
+pub fn may_check_key(by: str, by_owner: Option<str>, identity: str) -> bool {
+    by == identity || by_owner == .Some(identity.clone())
+}
+

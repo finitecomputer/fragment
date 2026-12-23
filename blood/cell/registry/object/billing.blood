@@ -1,0 +1,527 @@
+/// The Registry's object (registry/object.rs): its part of billing.rs, moved
+/// as it was, so the object can build into a Wasm module of its own
+/// (FIN-983, decision 72).
+namespace fragment.cell.registry.object.billing
+
+/// Orgs one run of the alarm reconciles.
+priv const RECONCILE_BATCH: u32 = 20
+
+/// How old an org's copy of its subscription is let get.
+priv const RECONCILE_EVERY_MS: i64 = 24 * 3600 * 1000
+
+/// How long an orphan subscription's cancel waits: its Checkout's
+/// completion, or the return, may still make its org.
+pub const ORPHAN_GRACE_MS: i64 = 3600 * 1000
+
+/// An org's billing columns.
+@derive(std.Json, shape.Serde)
+priv struct BillingRow {
+    priv customer: Option<str>,
+    priv subscription: Option<str>,
+    priv status: Option<str>,
+    priv trial_end: Option<i64>,
+    priv event_at: Option<i64>,
+}
+
+priv fn good(status: Option<str>) -> bool {
+    status.clone().and_then({ move x => fragment.core.org.Status.parse(x) }).map_or(false, { move x => x.is_good() })
+}
+
+/// `orgs.items`: `[[kind, item, quantity]]`.
+priv fn items_text(items: [(fragment.proto.org.SeatKind, str, u64)]) -> str {
+    js.threes(items).encode()
+}
+
+pub fn items_of(text: str) -> Vec<(fragment.proto.org.SeatKind, str, u64)> fails { std.json.Bad } {
+    js.read_threes(js.parse(text)?)?
+}
+
+/// An org's billing columns; `None`: no such org (one that ended).
+priv fn fragment.cell.registry.object.RegistryCell.billing_row(me: fragment.cell.registry.object.RegistryCell, org: str) -> Option<BillingRow> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.row<BillingRow>("SELECT customer, subscription, status, trial_end, event_at FROM orgs WHERE id = ?", [org.bound()])?
+}
+
+/// Who pays for `org`: the buyer whose Checkout made the subscription
+/// it has now, if one did (`None`: never paid, comped only, or paid by
+/// invoice: no card pays for it, so its old buyer opens nothing of its
+/// billing, nor takes a payer's place in it).
+pub fn fragment.cell.registry.object.RegistryCell.payer_of(me: fragment.cell.registry.object.RegistryCell, org: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.invoiced(org)?.is_some() {
+        return .None
+    }
+    let q = "SELECT p.person FROM org_payers p JOIN orgs o ON o.id = p.org AND o.subscription = p.subscription WHERE p.org = ?"
+    me.row<PayerOfRow>(q, [org.bound()])?.map({ move r => r.person })
+}
+
+/// Whether `person` pays for `org`: their Checkout made its
+/// subscription, and that has not ended, so their card may still be
+/// charged (one set to cancel at its period's end may be renewed in the
+/// portal: it counts).
+pub fn fragment.cell.registry.object.RegistryCell.pays_for(me: fragment.cell.registry.object.RegistryCell, org: str, person: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.payer_of(org)? != .Some(person.clone()) {
+        return false
+    }
+    let sub = (me.org_sub(org)? ?? fail fragment.cell.error.CellError.host("$person pays for an org that is gone: $org"))
+    let status = (sub.status.clone().and_then({ move x => fragment.core.org.Status.parse(x) }) ?? fail fragment.cell.error.CellError.host("orgs.status of $org is ${base.quoted_some(sub.status)}"))
+    !status.is_ended()
+}
+
+/// The person whose Checkout bought `org`'s last subscription, whether
+/// or not it still has one (`None`: never, or forgotten once its payer
+/// went: seats.rs `forget_payer`). Only they buy again on its customer.
+priv fn fragment.cell.registry.object.RegistryCell.last_payer(me: fragment.cell.registry.object.RegistryCell, org: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.row<LastPayerRow>("SELECT person FROM org_payers WHERE org = ?", [org.bound()])?.map({ move r => r.person })
+}
+
+/// The customer `buyer`'s Checkout for `org` is made on: the org's
+/// own only for its last payer (`fragment_core::stripe::checkout_customer`).
+priv fn fragment.cell.registry.object.RegistryCell.payers_customer(me: fragment.cell.registry.object.RegistryCell, org: str, buyer: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let payer = me.last_payer(org)?
+    let customer = me.billing_row(org)?.and_then({ move r => r.customer })
+    let chosen = fragment.core.stripe.checkout_customer(buyer, payer, customer).map({ move x => x.clone() })
+    assert chosen.is_none() || payer == .Some(buyer.clone()) // only the org's last payer buys on its customer
+    chosen
+}
+
+/// `person`'s Checkout made `org`'s subscription: they pay for it.
+priv fn fragment.cell.registry.object.RegistryCell.set_payer(me: fragment.cell.registry.object.RegistryCell, org: str, person: str, subscription: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec(
+        "INSERT INTO org_payers (org, person, subscription) VALUES (?, ?, ?)
+         ON CONFLICT (org) DO UPDATE SET person = excluded.person, subscription = excluded.subscription",
+        [org.bound(), person.bound(), subscription.bound()],
+    )?
+    assert me.payer_of(org)? == .Some(person.clone()) // who pays is the org's subscription's buyer
+
+}
+
+/// The email a person signed in with last.
+priv fn fragment.cell.registry.object.RegistryCell.latest_email(me: fragment.cell.registry.object.RegistryCell, person: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.row<LatestEmailRow>("SELECT email FROM subjects WHERE identity = ? ORDER BY signed_in_at DESC LIMIT 1", [person.bound()])?.map({ move r => r.email })
+}
+
+/// A person's Checkout, before it is paid: everything checked, nothing
+/// written but a trial's place (no org, no customer: the audit's H1).
+/// Someone in no org buys a new org of one, named in the session and
+/// made once it is paid; an admin of their org that pays for nothing
+/// buys again in it, on its own customer, for its paid seats.
+priv fn fragment.cell.registry.object.RegistryCell.checkout_begin(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.billing.CheckoutBegin) -> fragment.cell.registry.billing.CheckoutPlan needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let kind = fragment.core.stripe.for_sale(b.kind) catch { e => fail e.cell() }
+    let who = me.person_by(b.by)?
+    let email = (me.latest_email(who.id)? ?? fail fragment.cell.error.CellError.invalid("a seat is bought by someone who signs in, with their email"))
+    let again = match me.member_of(who.id)? {
+        .Some(m) if m.comped != 0 => fail fragment.cell.registry.object.conflict("you hold a seat already").because(fragment.proto.Reason.HoldsSeat),
+        .Some(m) => {
+            let o = me.stored_org(m.org)?
+            // an org paid by invoice pays for its seats: no card starts paying for it
+            let paying = good(me.billing_row(o.id)?.and_then({ move r => r.status })) || me.invoiced(o.id)?.is_some()
+            match (paying, m.admins(.None)) {
+                (true, _) if m.seat.is_some() => fail fragment.cell.registry.object.conflict("you hold a seat already").because(fragment.proto.Reason.HoldsSeat),
+                (true, true) => fail fragment.cell.registry.object.conflict("${o.name} pays for its seats already: add yours on its page").because(fragment.proto.Reason.OrgPays),
+                (true, false) | (false, false) => fail fragment.cell.registry.object.conflict("you are in ${o.name}: its admins give you a seat"),
+                // an admin of their org that pays for nothing (lapsed, or
+                // comped and ended) buys again: their seat, if they had one
+                (false, true) => Option.Some((o, m)),
+            }
+        }
+        .None => Option<(fragment.cell.registry.object.orgs.OrgRow, fragment.cell.registry.object.orgs.MemberRow)>.None,
+    }
+    let within = match again {
+        .Some((o, _)) => Option.Some(o.id.clone()),
+        .None => Option<str>.None,
+    }
+    let trial = b.trial.clone().map({ move raw => me.trial_offer(who.id, raw, within)? })
+    let plan = match again {
+        .None => fragment.cell.registry.billing.CheckoutPlan { person: who.id.clone(), email: email.clone(), org: fragment.cell.registry.object.orgs.fresh_id("org-"), org_name: email, customer: .None, kind, quantity: 1, trial, hold: .None },
+        .Some((o, mine)) => {
+            // their own lapsed paid seat is counted; a seatless admin buys one
+            let quantity = me.paid_seats(o.id)? + if mine.seat.is_none() { 1 } else { 0 }
+            if trial.is_some() && quantity != 1 {
+                fail (fragment.cell.registry.object.conflict("a trial is for a seat of one")).because(fragment.proto.Reason.TrialNotHere)
+            }
+            // the org's customer is its last payer's: anyone else buys on
+            // one of their own, which the org then keeps
+            let customer = me.payers_customer(o.id, who.id)?
+            fragment.cell.registry.billing.CheckoutPlan { person: who.id.clone(), email, org: o.id, org_name: o.name, customer, kind, quantity, trial, hold: .None }
+        }
+    }
+    assert plan.quantity >= 1 && plan.quantity <= fragment.core.org.SEATS_PER_ORG_MAX // a Checkout bills one seat at least, an org's at most
+    if plan.trial is .Some(t) {
+        plan.hold = .Some(me.hold_trial_place(t.id, who.id, b.until_ms)?)
+    }
+    plan
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.pack_begin(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.billing.PackBegin) -> fragment.cell.registry.billing.PackPlan needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.person_by(b.by)?
+    let email = (me.latest_email(who.id)? ?? fail fragment.cell.error.CellError.invalid("a pack is bought by someone who signs in, with their email"))
+    let mine = me.member_of(who.id)?
+    let (org, person) = match (b.member, mine) {
+        (.None, .Some(m)) if m.seat.is_some() => (m.org, who.id.clone()),
+        (.None, _) => fail fragment.cell.error.CellError.invalid("credit packs are for a seat's holder: you hold none").because(fragment.proto.Reason.NoSeat),
+        (.Some(id), .Some(m)) if m.admins(.None) => {
+            let member = me.member(id)?
+            match (member.org == m.org, member.person, member.seat) {
+                (true, .Some(p), .Some(_)) => (m.org, p),
+                (true, .None, .Some(_)) => fail fragment.cell.error.CellError.invalid("that seat waits on its email: credit is bought once someone holds it"),
+                _ => fail fragment.cell.registry.object.orgs.not_found("no seat $id in your org"),
+            }
+        }
+        (.Some(_), _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only an org's admins buy credit for its members"),
+    }
+    let o = me.stored_org(org)?
+    // as a seat's Checkout: the org's customer is its last payer's,
+    // and anyone else's pack is made on a customer of their own (the
+    // credit is the metadata's person's either way: billing.rs `pack_paid`)
+    let customer = me.payers_customer(org, who.id)?
+    fragment.cell.registry.billing.PackPlan { buyer: who.id, person, email, org, org_name: o.name, customer }
+}
+
+/// The customer whose portal the asker opens: only who pays for their
+/// org opens its billing (Paul's to reverse: the review of #367), since
+/// the portal renews a subscription and changes its card and email.
+/// Its other admins manage its seats in the shell, never its billing.
+priv fn fragment.cell.registry.object.RegistryCell.customer_of(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.billing.CustomerOf) -> fragment.cell.registry.billing.Customer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.person_by(b.by)?
+    let m = (me.member_of(who.id)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only who pays for an org opens its billing").because(fragment.proto.Reason.NotPayer))
+    if me.payer_of(m.org)? != .Some(who.id.clone()) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only who pays for your org opens its billing: its admins manage its seats here").because(fragment.proto.Reason.NotPayer)
+    }
+    let customer = (me.billing_row(m.org)?.and_then({ move r => r.customer }) ?? fail fragment.cell.error.CellError.host("${who.id} pays for ${m.org} and it has no customer"))
+    fragment.cell.registry.billing.Customer { customer }
+}
+
+/// Writes `s` as `org`'s subscription, when it may (module docs). A
+/// change in whether the org pays queues a push for each paid seat's
+/// holder. Answers whether it was written: an org that is gone (it
+/// ended, its subscription canceled) takes nothing.
+pub fn fragment.cell.registry.object.RegistryCell.apply_subscription_copy(me: fragment.cell.registry.object.RegistryCell, org: str, s: fragment.cell.registry.billing.SubscriptionCopy, at: Option<i64>) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(row) = me.billing_row(org)? else { return false }
+    let status = (fragment.core.org.Status.parse(s.status) ?? fail fragment.cell.error.CellError.invalid("a subscription's status is Stripe's, not ${base.quoted(s.status)}"))
+    // an org paid by invoice takes no card's subscription, not even one
+    // a Checkout opened before its mark made: that Checkout is a stray,
+    // canceled at once (`apply_checkout`); its own, ended, is still kept
+    if row.subscription != .Some(s.id.clone()) && me.invoiced(org)?.is_some() {
+        return false
+    }
+    match row.subscription {
+        // an org with none takes only one that pays: a late event of one
+        // canceled and forgotten (its payer went) never comes back
+        .None => {
+            if !status.is_good() {
+                return false
+            }
+        }
+        .Some(current) => {
+            if current != s.id {
+                // a newer subscription replaces one that ended, never one that
+                // pays; its customer (its buyer's) becomes the org's
+                if good(row.status) || !status.is_good() {
+                    return false
+                }
+            } else if at is .Some(at) && row.event_at is .Some(last) && at < last {
+                return false
+            } else if row.customer is .Some(c) && c != s.customer {
+                // its own subscription: of the customer it has, or a contradiction
+                fail fragment.cell.error.CellError.host("$org's subscription ${s.id} is another customer's (${s.customer})")
+            }
+        }
+    }
+    let was = good(row.status)
+    let items = items_text(s.items)
+    let event_at = match (at, row.event_at) {
+        (.Some(at), .Some(last)) => Option.Some(std.num.max(at, last)),
+        (at, last) => base.either(at, last),
+    }
+    me.seat_exec(
+        org,
+        "UPDATE orgs SET customer = ?, subscription = ?, status = ?, items = ?, period_end = ?, trial_end = ?, cancel_at_end = ?, event_at = ?, synced_at = ? WHERE id = ?",
+        [
+            s.customer.bound(),
+            s.id.bound(),
+            status.as_str().bound(),
+            items.bound(),
+            s.period_end.bound(),
+            s.trial_end.bound(),
+            .Integer(if s.cancel_at_end { 1 } else { 0 }),
+            event_at.bound(),
+            .Integer(fragment.cell.js.now_ms()),
+            org.bound(),
+        ],
+    )?
+    if was != status.is_good() {
+        // bounded: an org holds at most SEATS_PER_ORG_MAX seats
+        let paid = me.rows<fragment.cell.registry.object.orgs.MemberRow>(
+            "SELECT ${fragment.cell.registry.object.orgs.MEMBER_COLUMNS} FROM org_members m WHERE m.org = ? AND m.seat IS NOT NULL AND m.comped = 0 AND m.person IS NOT NULL",
+            [org.bound()],
+        )?
+        for m in paid {
+            me.queue_sync(base.must(m.person.clone(), "selected for its person"))?
+        }
+    }
+    // what its seats' holders are told of their seat (a trial's end, a
+    // lapse: `notices_of`) changed: their pages read it again (FIN-458)
+    if row.status != .Some(status.as_str()) || row.trial_end != s.trial_end {
+        me.tell_holders(org)?
+    }
+    // the seats are the truth: counts Stripe holds otherwise are pushed
+    me.queue_quantities_if_drifted(org, s)?
+    true
+}
+
+/// `org`'s seats' holders told their notices changed: bounded, an org
+/// holds at most `SEATS_PER_ORG_MAX`.
+priv fn fragment.cell.registry.object.RegistryCell.tell_holders(me: fragment.cell.registry.object.RegistryCell, org: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let holders = me.rows<fragment.cell.registry.object.orgs.MemberRow>("SELECT ${fragment.cell.registry.object.orgs.MEMBER_COLUMNS} FROM org_members m WHERE m.org = ? AND m.seat IS NOT NULL AND m.person IS NOT NULL", [org.bound()])?
+    me.tell_after(seq.filter_map(holders, { m => m.person.clone() }))
+
+}
+
+/// `people`'s pages told their notices changed (FIN-458: their seat is
+/// the registry's to tell), after the answer (`wait_until`).
+pub fn fragment.cell.registry.object.RegistryCell.tell_after(me: fragment.cell.registry.object.RegistryCell, move people: Vec<str>) needs { worker.Host } {
+    fragment.cell.principal.tell_later(.Registry(me.state), me.env, people, "seat.told-failed")
+}
+
+/// An orphan subscription's cancel, after its grace (`CancelOrphan`).
+priv fn fragment.cell.registry.object.RegistryCell.cancel_orphan(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.billing.CancelOrphan) -> fragment.cell.registry.billing.Applied needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.org.valid_org_id(b.org) || !b.subscription.starts_with("sub_") {
+        fail fragment.cell.error.CellError.invalid("an orphan is a subscription naming an org")
+    }
+    // an org took it meanwhile: it is that org's
+    if me.billing_row(b.org)?.and_then({ move r => r.subscription }) == .Some(b.subscription.clone()) {
+        return fragment.cell.registry.billing.Applied { applied: false, orphan: false }
+    }
+    me.queue_cancel_after(b.subscription, b.org, fragment.cell.registry.object.seats.WHY_ORPHAN, ORPHAN_GRACE_MS)?
+    fragment.cell.registry.billing.Applied { applied: true, orphan: true }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.apply_subscription(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.billing.ApplySubscription) -> fragment.cell.registry.billing.Applied needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Stripe, fragment.cell.registry.object.seat_log.STRIPE)?
+    let orphan = fragment.core.org.valid_org_id(b.org) && me.org_row(b.org)?.is_none()
+    let applied = me.apply_subscription_copy(b.org, b.subscription, b.at)?
+    // a card's an org paid by invoice refused (a Checkout opened before
+    // its mark) is an orphan's too: its Checkout is found and applied, a
+    // stray, so it is canceled though its completion never comes
+    let refused = !applied && !orphan && (me.billing_row(b.org)? is .Some(r) && r.subscription != .Some(b.subscription.id.clone())) && me.invoiced(b.org)?.is_some()
+    fragment.cell.registry.billing.Applied { applied, orphan: orphan || refused }
+}
+
+/// `TrialEnd`: Stripe's subscription, not the registry's copy, says
+/// whether the org is in a trial and when it ends. A second ask of the
+/// end it has asks Stripe nothing. Each ask has an idempotency key of
+/// its own: setting an end is the same however often it lands, and a
+/// key shared with an earlier move (A to B, back, then B again) would
+/// be answered by Stripe's saved reply and change nothing. Each ask
+/// that passes the checks is in the operators' log before Stripe is
+/// asked, so a move whose answer was lost is still someone's.
+///
+/// Stripe's answer is not written here: one that arrives late would
+/// overwrite whatever its webhooks wrote meanwhile (a cancel), out of
+/// their order. The `customer.subscription.updated` this change sends
+/// fetches it again and writes it in order (docs/billing.md, "Stripe").
+priv fn fragment.cell.registry.object.RegistryCell.trial_end(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.billing.TrialEnd) -> fragment.proto.org.OrgView needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let row = (me.billing_row(b.org)? ?? fail fragment.cell.registry.object.orgs.not_found("no org ${b.org}"))
+    let id = (row.subscription ?? fail fragment.cell.error.CellError.invalid("${b.org} has no subscription: it is in no trial"))
+    let path = "/v1/subscriptions/$id"
+    let stripe = fragment.cell.stripe.client(me.env, me.cfg.stripe)?
+    let sub: fragment.core.stripe.Subscription = stripe.get(path)?
+    if !fragment.core.stripe.ours(sub.metadata, me.cfg.stripe_deployment()) {
+        fail fragment.cell.error.CellError.host("${b.org}'s subscription $id is not this deployment's")
+    }
+    let was = sub.snapshot() catch { e => fail fragment.cell.error.CellError.host("$e") }
+    let at = b.set.trial_end
+    let now = fragment.cell.js.now_ms()
+    let form = fragment.core.stripe.trial_end_form(was, sub.cancel_at, at, now / 1000) catch { e => fail fragment.cell.error.CellError.invalid(e.message()) }
+    let detail = match form {
+        .None => "$at (seconds), as it was already",
+        .Some(_) => "from ${(was.trial_end ?? 0)} to $at (seconds)",
+    }
+    me.log_admin(b.operator, "trial-end", b.org, detail)?
+    let trial_end = match form {
+        .None => was.trial_end,
+        .Some(form) => stripe.post<fragment.core.stripe.Subscription>(path, form, "trial-end:$id:$at:$now")?.trial_end,
+    }
+    if trial_end != .Some(at) {
+        fail fragment.cell.error.CellError.host("Stripe answered $id's trial end $at with ${trial_end.map_or("None", { move t => "Some($t)" })}")
+    }
+    fragment.proto.org.OrgView { trial_end, ..me.org_of(fragment.cell.registry.orgs.OrgOf { by: .None, org: .Some(b.org.clone()) })? }
+}
+
+/// The seat a completed Checkout bought its buyer, once by its session:
+/// a new org it names made, its buyer its admin and its paid seat's
+/// holder (`Yes::Bought`), or their org that bought again paying, their
+/// seat the kind bought. A Checkout whose buyer can no longer take it
+/// (in another org now, no longer their org's admin, being wiped, or
+/// another subscription pays already) seats no one, and its
+/// subscription is canceled at once.
+priv fn fragment.cell.registry.object.RegistryCell.apply_checkout(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.billing.ApplyCheckout) -> fragment.cell.registry.billing.Applied needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // the buyer's own yes: Stripe's copy of what they bought comes with it
+    fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Person, b.person)?
+    if me.count("SELECT COUNT(*) AS n FROM checkouts WHERE session = ?", [b.session.bound()])? > 0 {
+        return fragment.cell.registry.billing.Applied { applied: false, orphan: false }
+    }
+    if !fragment.core.org.valid_org_id(b.org) {
+        fail fragment.cell.registry.object.orgs.not_found("no org ${b.org}")
+    }
+    let applied = match me.seat_bought(b)? {
+        true => {
+            if b.trial is .Some(code) {
+                me.trial_bought(code, b.person, b.subscription.id)?
+            }
+            true
+        }
+        false => {
+            worker.console_log(shape.text(js.obj([("checkout-stray", shape.of(b.session)), ("org", shape.of(b.org)), ("subscription", shape.of(b.subscription.id))])))
+            me.queue_cancel(b.subscription.id, b.org, fragment.cell.registry.object.seats.WHY_STRAY)?
+            false
+        }
+    }
+    me.exec(
+        "INSERT INTO checkouts (session, org, person, kind, at) VALUES (?, ?, ?, ?, ?)",
+        [b.session.bound(), b.org.bound(), b.person.bound(), b.kind.as_str().bound(), .Integer(fragment.cell.js.now_ms())],
+    )?
+    fragment.cell.registry.billing.Applied { applied, orphan: false }
+}
+
+/// `b`'s seat, its buyer's, when they can take it: answers whether they did.
+priv fn fragment.cell.registry.object.RegistryCell.seat_bought(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.billing.ApplyCheckout) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let buyer = me.identity(b.person)?
+    if !(buyer is .Some(i) && i.kind == fragment.proto.IdentityKind.Person) || me.wiping(b.person)? {
+        return false
+    }
+    let mine = me.member_of(b.person)?
+    match me.org_row(b.org)? {
+        // a new org: its buyer's alone, once paid
+        .None => {
+            if mine.is_some() {
+                return false
+            }
+            let email = (me.latest_email(b.person)? ?? fail fragment.cell.error.CellError.host("${b.person} bought a seat and signs in with no email"))
+            me.new_org(b.org, email, b.person)?
+            let offer = me.insert_offer(b.org, email, true, .Some(b.kind), false, b.person)?
+            me.enroll(offer, fragment.cell.registry.object.offers.Yes.Bought(b.person.clone()))?
+            if !me.apply_subscription_copy(b.org, b.subscription, .None)? {
+                fail fragment.cell.error.CellError.host("a new org ${b.org} refused its first subscription ${b.subscription.id}")
+            }
+        }
+        // their org buying again: its admin still, and nothing else pays,
+        // by card or by invoice (an org marked since its Checkout opened,
+        // its subscription's event come first, takes it no more: a stray)
+        .Some(_) => {
+            let .Some(m) = mine.filter({ m => m.admins(.Some(b.org.clone())) }) else { return false }
+            if me.invoiced(b.org)?.is_some() {
+                return false
+            }
+            me.apply_subscription_copy(b.org, b.subscription, .None)?
+            if me.billing_row(b.org)?.and_then({ move r => r.subscription }) != .Some(b.subscription.id.clone()) {
+                return false
+            }
+            // their seat is the kind bought (a lapsed paid one of theirs,
+            // or none), unless they came to hold a comped one meanwhile
+            if m.comped == 0 {
+                me.seat_exec(b.org, "UPDATE org_members SET seat = ?, comped = 0 WHERE id = ?", [b.kind.as_str().bound(), m.id.bound()])?
+                me.queue_sync(b.person)?
+                me.queue_quantities(b.org)?
+            }
+        }
+    }
+    me.set_payer(b.org, b.person, b.subscription.id)?
+    assert (me.member_of(b.person)? is .Some(m) && m.org == b.org) // a buyer seated is in the org they bought in
+    true
+}
+
+/// The reconcile: orgs whose copy of their subscription is a day old
+/// or more, fetched from Stripe again and written (a webhook lost, or
+/// one never sent). Run by the alarm; a failure is logged and the org
+/// tried at the next run.
+pub fn fragment.cell.registry.object.RegistryCell.reconcile_alarm(me: fragment.cell.registry.object.RegistryCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if (try me.cfg.stripe()).is_err() {
+        return
+    }
+    let due = me.rows<Due>(
+        "SELECT id, subscription FROM orgs WHERE subscription IS NOT NULL AND (synced_at IS NULL OR synced_at <= ?) ORDER BY synced_at LIMIT ?",
+        [.Integer(fragment.cell.js.now_ms() - RECONCILE_EVERY_MS), .Integer(RECONCILE_BATCH.to_i64())],
+    )?
+    if due.is_empty() {
+        return
+    }
+    let stripe = fragment.cell.stripe.client(me.env, me.cfg.stripe)?
+    // bounded: at most RECONCILE_BATCH orgs a run
+    for d in due {
+
+        let applied = try {
+            let fetched = stripe.get<fragment.core.stripe.Subscription>("/v1/subscriptions/${d.subscription}")?
+            let c = fragment.cell.registry.billing.SubscriptionCopy.from_snapshot(fetched.snapshot() catch { e => fail fragment.cell.error.CellError.host("$e") })
+            me.seats_changed({ => try {
+                fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.Stripe, fragment.cell.registry.object.seat_log.STRIPE)?
+                me.apply_subscription_copy(d.id, c, .None)?
+            } })?
+        }
+        if applied is .Err(e) {
+            worker.console_error(shape.text(js.obj([("reconcile", shape.of(d.id)), ("failed", shape.of(e.code))])))
+            // tried again at the next run, not at once
+            me.seats_changed({ => try {
+                fragment.cell.registry.object.seat_log.by(fragment.core.seat_log.By.System, fragment.cell.registry.object.seat_log.SYSTEM)?
+                me.seat_exec(d.id, "UPDATE orgs SET synced_at = ? WHERE id = ?", [.Integer(fragment.cell.js.now_ms() - RECONCILE_EVERY_MS + 3600 * 1000), d.id.bound()])?
+            } })?
+        }
+    }
+
+}
+
+/// The registry's billing routes, or `None` for a path that is not one.
+pub fn fragment.cell.registry.object.RegistryCell.billing_route(me: fragment.cell.registry.object.RegistryCell, path: str, bytes: [u8]) -> Option<worker.Response> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    .Some(match path {
+        at if at == fragment.cell.registry.billing.CheckoutBegin.PATH => fragment.cell.registry.object.reply(me.checkout_begin(fragment.cell.registry.object.body<fragment.cell.registry.billing.CheckoutBegin>(bytes)?)?)?,
+        at if at == fragment.cell.registry.billing.PackBegin.PATH => fragment.cell.registry.object.reply(me.pack_begin(fragment.cell.registry.object.body<fragment.cell.registry.billing.PackBegin>(bytes)?)?)?,
+        at if at == fragment.cell.registry.billing.CustomerOf.PATH => fragment.cell.registry.object.reply(me.customer_of(fragment.cell.registry.object.body<fragment.cell.registry.billing.CustomerOf>(bytes)?)?)?,
+        at if at == fragment.cell.registry.billing.ApplyCheckout.PATH => fragment.cell.registry.object.reply(me.armed_billing({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.billing.ApplyCheckout>(bytes)) { .Ok(b) => try me.apply_checkout(b), .Err(e) => .Err(e) } })?)?,
+        at if at == fragment.cell.registry.billing.ApplySubscription.PATH => fragment.cell.registry.object.reply(me.armed_billing({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.billing.ApplySubscription>(bytes)) { .Ok(b) => try me.apply_subscription(b), .Err(e) => .Err(e) } })?)?,
+        at if at == fragment.cell.registry.billing.CancelOrphan.PATH => fragment.cell.registry.object.reply(me.armed_billing({ => match (try fragment.cell.registry.object.body<fragment.cell.registry.billing.CancelOrphan>(bytes)) { .Ok(b) => try me.cancel_orphan(b), .Err(e) => .Err(e) } })?)?,
+        at if at == fragment.cell.registry.billing.TrialEnd.PATH => fragment.cell.registry.object.reply(me.trial_end(fragment.cell.registry.object.body<fragment.cell.registry.billing.TrialEnd>(bytes)?)?)?,
+        _ => return .None,
+    })
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.armed_billing<T>(me: fragment.cell.registry.object.RegistryCell, change: () -> Result<T, fragment.cell.error.CellError> from {}) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let answer = me.seats_changed(change)?
+    me.arm_syncs()?
+    me.arm_quantities()?
+    me.arm_reconcile()?
+    answer
+}
+
+/// Arms the alarm for the next org whose copy turns a day old.
+pub fn fragment.cell.registry.object.RegistryCell.arm_reconcile(me: fragment.cell.registry.object.RegistryCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let oldest = me.row<Oldest>("SELECT MIN(synced_at) AS at FROM orgs WHERE subscription IS NOT NULL", [])?.and_then({ move r => r.at })
+    match oldest {
+        .Some(at) => me.arm_at(std.num.max((at + RECONCILE_EVERY_MS), fragment.cell.js.now_ms() + 1000))?,
+        .None => {},
+    }
+}
+
+@derive(std.Json, shape.Serde)
+priv struct PayerOfRow {
+    priv person: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct LastPayerRow {
+    priv person: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct LatestEmailRow {
+    priv email: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Due {
+    priv id: str,
+    priv subscription: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Oldest {
+    priv at: Option<i64>,
+}

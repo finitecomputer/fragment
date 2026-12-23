@@ -1,0 +1,1232 @@
+/// Frames (docs/api.md, Frame sessions):
+/// the platform's own page, the shell, frames fragments signed in, as its
+/// tabs do, through its mint (`/auth/frame`), and nothing else mints. The
+/// lane loads the shell at `/` and adds the frames with a script of its
+/// own over DevTools, as the shell's code does (so each frame is one the
+/// lane chose, whatever the shell opens itself).
+///
+/// Over HTTP, as a browser sends it: the mint answers only a frame of the
+/// platform's own page; its token works once, for its fragment only, and
+/// only in a frame; the frame's cookie opens no top-level page; a public
+/// fragment answers a frame with no session as it answers a stranger. In
+/// the browser: the owner's members-only fragment frames signed in as them
+/// (its page's `me()`, and whom its operation call acts as), its cookie
+/// partitioned under the platform's page; a fragment shared with the
+/// person frames signed in as them; a stranger's members-only fragment
+/// does not (the frame says a tab must ask, and the page around it hears
+/// why); a fragment's page framed there cannot mint for another; a public
+/// fragment frames for someone signed out; an app's window, the shell's
+/// own frame of it, is lent no microphone.
+///
+/// It runs on the node as the lanes start it (the platform on 127.0.0.1,
+/// cross-site from the fragments), in a Chrome of its own that blocks
+/// third-party cookies, as Safari does, so a frame signs in only through
+/// its partitioned cookie, and that keeps frames in the page's process,
+/// so the lane can read them.
+namespace fragment.e2e.lanes.frames
+
+/// A page that shows who it is to its fragment (`me({ email: true })`,
+/// with its email, or `email:none`; a plain `me()`, the hello alone) and whom an operation it calls acts as, once each
+/// answers.
+priv const WHO_PAGE: str = r#"<p>inside TEXT</p><p id="me">me?</p><p id="plain">plain?</p><p id="op">op?</p>
+<script type="module">
+import * as fragment from "./__fragment.js";
+const show = (id, text) => { document.getElementById(id).textContent = text; };
+fragment.me({ email: true }).then((m) => show("me", "me:" + m.principal + " email:" + (m.email ?? "none")));
+fragment.me().then((m) => show("plain", "plain-email:" + (m.email ?? "none")));
+fragment.call("whoami", {}).then((r) => show("op", "op:" + r.principal), (e) => show("op", "op refused " + e.status));
+</script>"#
+priv const WHO_APP: str = r#"import { DurableObject } from "cloudflare:workers";
+export class App extends DurableObject {
+  whoami(input, call) {
+    return { principal: call.principal };
+  }
+}
+"#
+priv const WHO_JSON: str = r#"{ "operations": { "whoami": { "kind": "mutation", "role": "viewer", "input": { "type": "object", "additionalProperties": false } } } }"#
+
+/// A page that asks for the microphone as it loads, and says what the
+/// browser answered; asks the shell for it as it loads (`loaded`), from its
+/// button (`asked`), and when told to (`{askNow: nonce}`, a message of its
+/// own window's), saying each answer by its nonce.
+priv const MIC_PAGE: str = r#"<p id="mic">mic?</p><p id="loaded">loaded?</p><p id="again">again?</p><p id="asked">asked?</p>
+<button id="ask-mic" type="button" style="font-size:32px;padding:16px">Use the microphone</button>
+<script>
+const say = (id, text) => { const e = document.getElementById(id); if (e) e.textContent = text; };
+if (!navigator.mediaDevices?.getUserMedia) say("mic", "mic:none");
+else navigator.mediaDevices.getUserMedia({ audio: true }).then(
+  (stream) => say("mic", "mic:live " + stream.getAudioTracks().map((t) => t.readyState).join()),
+  (e) => say("mic", "mic:refused " + e.name),
+);
+const ask = (nonce) => parent.postMessage({ fragment: "microphone?", nonce }, "*");
+addEventListener("message", (e) => {
+  if (e.data?.fragment === "microphone") say(e.data.nonce, "answer " + JSON.stringify({ ok: e.data.ok, error: e.data.error ?? null }));
+  if (typeof e.data?.askNow === "string") ask(e.data.askNow);
+});
+ask("loaded");
+document.getElementById("ask-mic").onclick = () => ask("asked");
+</script>"#
+/// `MIC_PAGE`'s ask as it loads: a page without it asks only when told.
+priv const MIC_LOAD_ASK: str = "ask(\"loaded\");"
+
+/// The shell at `/settings`, once it has asked who is signed in and shows
+/// them their settings (which a person with no chat yet sees too: `/`
+/// would make their first agent).
+pub const SIGNED_IN: str = "!document.getElementById('layout').hidden && !document.getElementById('settings-page').hidden"
+/// The shell signed out: it asks them to sign in.
+priv const SIGNED_OUT: str = "!!document.querySelector('#first-run-card a[href^=\"/auth/login\"]')"
+
+/// What a page around frames hears from them: every message, with its origin.
+priv const LISTEN: str = "(() => { window.heard = []; addEventListener('message', (e) => heard.push({ origin: e.origin, data: e.data })); return true; })()"
+
+priv fn who(text: str) -> std.json.Value {
+    js.list([js.obj([("path", js.text("site/index.html")), ("text", js.of(WHO_PAGE.replace("TEXT", text)))]), js.obj([("path", js.text("app.mjs")), ("text", js.of(WHO_APP))]), js.obj([("path", js.text("fragment.json")), ("text", js.of(WHO_JSON))])])
+}
+
+/// The Set-Cookie line for `name`, whole.
+priv fn cookie_line(r: fragment.e2e.api.Reply, name: str) -> str needs { e2e.All } {
+    "${(r.headers.all_of("set-cookie").find({ c => c.starts_with("$name=") }) ?? "")}"
+}
+
+/// A `?token=` from a redirect to `__signin`.
+priv fn token_of(location: str) -> str {
+    "${(seq.first((seq.first(seq.after(location.split("token="), 1)) ?? "").split("&")) ?? "")}"
+}
+
+priv fn frames_flip(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, flipped: str) needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "PUT", "/api/f/$flipped/visibility", .Some(js.obj([("visibility", js.text("public"))])))?
+    if !(r.status == 200) { fail base.oops("$flipped made public: $r") }
+}
+
+pub fn frames(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("frames", [fragment.e2e.needs.Need.Chrome, fragment.e2e.needs.Need.TwoSites]) {
+        return
+    }
+    let (owner, owner_session) = fragment.e2e.lanes.templates.person(api)?
+    let (guest, guest_session) = fragment.e2e.lanes.templates.person(api)?
+    let (stranger, stranger_session) = fragment.e2e.lanes.templates.person(api)?
+    let (owner_id, guest_id) = (api.identity(owner)?, api.identity(guest)?)
+    let own = fragment.e2e.lanes.isolation.made(api, owner, s.name("fown"), "blank", who("own"), "members")?
+    let shared = fragment.e2e.lanes.isolation.made(api, owner, s.name("fshared"), "blank", who("shared"), "members")?
+    let r = api.share(shared, guest_id, "viewer")?
+    if !(r.status == 200) { fail base.oops("sharing $shared: $r") }
+    let theirs = fragment.e2e.lanes.isolation.made(api, stranger, s.name("ftheirs"), "blank", who("theirs"), "members")?
+    let open = fragment.e2e.lanes.isolation.made(api, stranger, s.name("fopen"), "blank", who("open"), "public")?
+    // the owner's app, members-only until the shell has listed it
+    let flipped = fragment.e2e.lanes.isolation.made(api, owner, s.name("fflip"), "blank", who("flipped"), "members")?
+    // the owner's chat, shared with the guest (members-only, as a chat is made)
+    let chat = api.qualified(owner, s.name("fchat"))?
+    let r = api.create_with(owner, js.obj([("name", js.of(chat)), ("template", js.text("chat"))]))?
+    if !(r.status == 200) { fail base.oops("making $chat: $r") }
+    let r = api.share(chat, guest_id, "editor")?
+    if !(r.status == 200) { fail base.oops("sharing $chat: $r") }
+    let names = Names { own: own, shared: shared, theirs: theirs, open: open, flipped: flipped.clone(), chat: chat }
+    over_http(mut s, api, (owner_session.clone(), guest_session.clone(), stranger_session), names)?
+    let (owner_email, guest_email) = (fragment.e2e.lanes.templates.email_of(owner), fragment.e2e.lanes.templates.email_of(guest))
+    in_chrome(mut s, api, names, (owner_id, owner_session.clone(), owner_email), (guest_id.clone(), guest_session.clone(), guest_email), { => (try frames_flip(api, owner, flipped)) })?
+    app_microphone(mut s, api, (owner, owner_session.clone()), guest_id, guest_session)?
+}
+
+priv fn app_microphone_frame_of(name: str) -> str {
+    std.json.encode("iframe[data-fragment=\"$name\"]")
+}
+
+// `name`'s window opened from the dock of `shell`, its page up
+// a shell of its own, at a desktop's width
+// what `name`'s page heard for its ask `nonce`, once it heard
+priv fn app_microphone_told(v: std.json.Value, error: str) -> bool {
+    (v.as_str() is .Some(t) && t.contains("\"ok\":false") && t.contains("\"error\":\"$error\""))
+}
+
+priv fn app_microphone_asking_for(dialog: str, name: str) -> str {
+    "$dialog.open && $dialog.dataset.ask === ${std.json.encode("mic:$name")}"
+}
+
+priv fn app_microphone_pane_action(name: str, action: str) -> str {
+    "document.querySelector(${app_microphone_frame_of(name)})?.closest('.pane')?.querySelector('.pane-action[aria-label=\"$action\"]')"
+}
+
+priv fn app_microphone_allow_now(name: str) -> str {
+    "document.querySelector(${app_microphone_frame_of(name)})?.allow ?? null"
+}
+
+priv fn app_microphone_row_of(api: fragment.e2e.api.Api, guest_session: str, name: str) -> std.json.Value needs { e2e.All } {
+    ((try fragment.e2e.lanes.shell.shell(api, guest_session, "GET", "/api/fragments", .None, [])).ok().and_then({ move r => js.array(js.at(r.body, "fragments")).and_then({ move a => a.find({ f => js.at(f, "name") == js.of(name) }) }) }) ?? std.json.Value.Null)
+}
+
+// the policy of `name`'s frame in `scope` (the middle column's, a window's)
+priv fn app_microphone_allow_of(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, scope: str, name: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let frame = std.json.encode("$scope iframe[data-fragment=\"$name\"]")
+    chrome.eval(page, "document.querySelector($frame)?.allow ?? null")?
+}
+
+priv fn app_microphone_lent(api: fragment.e2e.api.Api, owner_session: str, name: str) -> bool needs { e2e.All } {
+    (try fragment.e2e.lanes.shell.shell(api, owner_session, "GET", "/api/fragments", .None, [])).ok().and_then({ move r => js.array(js.at(r.body, "fragments")).and_then({ move a => a.find({ f => js.at(f, "name") == js.of(name) }).map({ move f => js.at(f, "microphone") == js.yes(true) }) }) }) == .Some(true)
+}
+
+/// The microphone, the person's to lend once per app (FIN-615 PR 11): an
+/// app's frame names its origin for it (`allow="… microphone <origin>"`)
+/// only once their yes is on their row; the shell's one ask dialog asks it,
+/// one ask at a time, and a frame told Not now asks nothing more until the
+/// shell loads it again. Valid: an app shared with a person, opened from
+/// their dock: its frame's policy names none and its page's request is
+/// refused (in this Chrome, whose fake media UI would answer a prompt yes);
+/// its ask as it loads opens the dialog, saying it is shared with them; Not
+/// now keeps nothing, and its ask again opens nothing; its window's Reload
+/// lets it ask again, and while that dialog is open another app's ask opens
+/// nothing ("busy"); Allow keeps the yes and makes its frame again, lent it.
+/// Its window in another tab, made before the yes, is not made again under
+/// their hand, but its Reload takes the yes; the window's ⋯ in the first
+/// tab takes it back, and the other tab's frame is made again, lent none.
+/// The same app at a chat's address (`/?chat=`, an alert's), framed in the
+/// middle column, is lent none either. A chat is lent none until its
+/// person's one yes for every chat (the shell's `PUT …/microphone`, as
+/// their Allow), which lends every chat of theirs.
+priv fn app_microphone(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, pair2: (fragment.nip98.Keys, str), guest_id: str, guest_session: str) needs { e2e.All } fails { base.Oops } {
+    let (owner, owner_session) = pair2
+    let wait = os.secs(20)
+    let app = fragment.e2e.lanes.isolation.made(api, owner, s.name("fmic"), "blank", js.list([js.obj([("path", js.text("site/index.html")), ("text", js.of(MIC_PAGE))])]), "members")?
+    let quiet = fragment.e2e.lanes.isolation.made(api, owner, s.name("fmicquiet"), "blank", js.list([js.obj([("path", js.text("site/index.html")), ("text", js.of(MIC_PAGE.replace(MIC_LOAD_ASK, "")))])]), "members")?
+    for name in [app.clone(), quiet.clone()] {
+        let r = api.share(name, guest_id, "viewer")?
+        if !(r.status == 200) { fail base.oops("sharing $name: $r") }
+    }
+    let .Some(chrome) = safari_like(s)? else {
+        s.ok("Chrome is installed for the frames lane (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer chrome.end()
+    chrome.set_cookie("${api.base}/", "fragment_session", guest_session)?
+    let shots = s.dir("frames-mic")?
+    let dialog = "document.getElementById('ask-dialog')"
+
+    // opened: lent none, and its ask as it loads opens the dialog
+    let shell = a_shell(mut chrome, api)?
+    let up = open_in(s, mut chrome, shell, app, wait)?
+    let allow = chrome.eval(shell, app_microphone_allow_now(app))?
+    let said = (((try chrome.eval_in_frame(shell, app, "document.getElementById('mic')?.textContent ?? null"))).ok() ?? std.json.Value.Null)
+    let asked = chrome.until(shell, app_microphone_asking_for(dialog, app), wait)
+    let title = chrome.eval(shell, "document.getElementById('ask-title').textContent")?
+    let buttons = chrome.eval(shell, "[document.getElementById('ask-cancel').textContent, document.getElementById('ask-go').textContent]")?
+    s.ok(
+        "an app's window is lent no microphone (its policy names none, and its page's request is refused); its ask as it loads opens the shell's one dialog, saying the app is shared with them",
+        up && js.of(allow) == js.of("clipboard-write ${api.site_origin(app)}") && (said.as_str() is .Some(t) && t.starts_with("mic:refused")) && asked && (title.as_str() is .Some(t) && t.starts_with("Let ") && t.ends_with(", an app shared with you, use your microphone?")) && js.of(buttons) == js.list([js.text("Not now"), js.text("Allow")]),
+        js.obj([
+            ("up", js.of(up)),
+            ("allow", js.of(allow)),
+            ("said", js.of(said)),
+            ("asked", js.of(asked)),
+            ("title", js.of(title)),
+            ("buttons", js.of(buttons)),
+        ]),
+    )
+    let armed = chrome.until(shell, "!document.getElementById('ask-go').disabled", wait)
+    fragment.e2e.lanes.chat.shell_shots(mut chrome, shell, shots, "mic-ask-app", (1280, 860))?
+    // Not now, then its ask again
+    chrome.click(shell, "#ask-cancel")?
+    let loaded = heard(s, mut chrome, shell, app, "loaded", wait)
+    chrome.eval_in_frame(shell, app, "(window.postMessage({ askNow: 'again' }, '*'), true)")?
+    let again = heard(s, mut chrome, shell, app, "again", wait)
+    let shut = chrome.eval(shell, "!$dialog.open")? == js.yes(true)
+    let kept_none = js.at(app_microphone_row_of(api, guest_session, app), "microphone").is_null()
+    s.ok(
+        "Not now keeps nothing, and the frame told it asks nothing more: its ask again opens no dialog, and it is told so",
+        armed && app_microphone_told(loaded, "declined") && app_microphone_told(again, "declined") && shut && kept_none,
+        js.obj([
+            ("loaded", js.of(loaded)),
+            ("again", js.of(again)),
+            ("no dialog", js.of(shut)),
+            ("kept none", js.of(kept_none)),
+        ]),
+    )
+    // another app open beside it, which asks only when told
+    let quiet_up = open_in(s, mut chrome, shell, quiet, wait)?
+    // its window's Reload: loaded again by the shell, it asks again as it loads
+    chrome.eval(shell, "(${app_microphone_pane_action(app, "Reload")}?.click(), true)")?
+    let reasked = chrome.until(shell, app_microphone_asking_for(dialog, app), wait)
+    // the other app asks while that dialog is open
+    chrome.eval_in_frame(shell, quiet, "(window.postMessage({ askNow: 'asked' }, '*'), true)")?
+    let busy = heard(s, mut chrome, shell, quiet, "asked", wait)
+    let still = chrome.eval(shell, app_microphone_asking_for(dialog, app))? == js.yes(true)
+    s.ok(
+        "loaded again by the shell (its window's Reload), it asks again; while that dialog is open, another frame's ask opens nothing, and it is told the shell is busy",
+        quiet_up && reasked && app_microphone_told(busy, "busy") && still,
+        js.obj([
+            ("quiet up", js.of(quiet_up)),
+            ("reasked", js.of(reasked)),
+            ("busy", js.of(busy)),
+            ("still its own", js.of(still)),
+        ]),
+    )
+    // its window in another tab, made before the yes (its own dialog let go)
+    let other = a_shell(mut chrome, api)?
+    let other_up = open_in(s, mut chrome, other, app, wait)?
+    let other_asked = chrome.until(other, app_microphone_asking_for(dialog, app), wait)
+    chrome.click(other, "#ask-cancel")?
+    // back to the first tab: Allow, once armed (its timer held while the tab was behind)
+    chrome.front(shell)?
+    let armed_again = chrome.until(shell, "!document.getElementById('ask-go').disabled", wait)
+    chrome.click(shell, "#ask-go")?
+    let lent_allow = std.json.encode("clipboard-write ${api.site_origin(app)}; microphone ${api.site_origin(app)}")
+    let clipboard_only = "clipboard-write ${api.site_origin(app)}"
+    let relent = chrome.until(shell, "document.querySelector(${app_microphone_frame_of(app)})?.allow === $lent_allow", wait)
+    let live = s.eventually(wait, { => (try chrome.eval_in_frame(shell, app, "document.getElementById('mic').textContent.startsWith('mic:live')")).ok() == .Some(js.yes(true)) })
+    let kept = js.at(app_microphone_row_of(api, guest_session, app), "microphone") == js.yes(true)
+    s.ok(
+        "Allow keeps the yes on their row and makes its frame again, lent it: its page records",
+        armed_again && relent && live && kept,
+        js.obj([("armed", js.of(armed_again)), ("relent", js.of(relent)), ("live", js.of(live)), ("kept", js.of(kept))]),
+    )
+    // the other tab: not made again under their hand; its Reload takes the yes
+    e2e.sleep(os.secs(1))
+    chrome.front(other)?
+    let untouched = chrome.eval(other, app_microphone_allow_now(app))?
+    chrome.eval(other, "(${app_microphone_pane_action(app, "Reload")}?.click(), true)")?
+    let reloaded = chrome.until(other, "document.querySelector(${app_microphone_frame_of(app)})?.allow === $lent_allow", wait)
+    s.ok(
+        "its window in another tab, made before the yes, is not made again under their hand, and its Reload makes it with the yes",
+        other_up && other_asked && js.of(untouched) == js.text(clipboard_only) && reloaded,
+        js.obj([
+            ("up", js.of(other_up)),
+            ("asked there", js.of(other_asked)),
+            ("untouched", js.of(untouched)),
+            ("reloaded", js.of(reloaded)),
+        ]),
+    )
+    // its window's More: the microphone taken back, in both tabs
+    chrome.front(shell)?
+    let more = app_microphone_pane_action(app, "More")
+    chrome.eval(shell, "($more?.click(), true)")?
+    let item = "[...document.querySelectorAll('[role=menuitem]')].find((b) => b.textContent.includes('Turn off microphone'))"
+    let offered = chrome.until(shell, "!!$item", wait)
+    fragment.e2e.lanes.chat.shell_shots(mut chrome, shell, shots, "mic-off-app", (1280, 860))?
+    // its item pressed in the same turn its menu is (re)opened: the shell
+    // closes a menu on resize or blur, and the shots' viewport change
+    // delivers its resize late, so a press in a later turn could find the
+    // menu gone and do nothing (#1580's CI, twice)
+    let pressed = chrome.eval(shell, "(() => { let i = $item; if (!i || i.closest('[inert]')) { $more?.click(); i = $item; } i?.click(); return !!i; })()")? == js.yes(true)
+    let unlent = chrome.until(shell, "document.querySelector(${app_microphone_frame_of(app)})?.allow === ${std.json.encode(clipboard_only)}", wait)
+    let taken = s.eventually(wait, { => js.at(app_microphone_row_of(api, guest_session, app), "microphone").is_null() })
+    let elsewhere = chrome.until(other, "document.querySelector(${app_microphone_frame_of(app)})?.allow === ${std.json.encode(clipboard_only)}", wait)
+    let refused_again = elsewhere && s.eventually(wait, { => (try chrome.eval_in_frame(other, app, "document.getElementById('mic').textContent.startsWith('mic:refused')")).ok() == .Some(js.yes(true)) })
+    s.ok(
+        "its window's ⋯ offers Turn off microphone while it is lent, which takes the yes back and makes its frame again, lent none, in this tab and the other",
+        offered && pressed && unlent && taken && elsewhere && refused_again,
+        js.obj([
+            ("offered", js.of(offered)),
+            ("pressed", js.of(pressed)),
+            ("unlent", js.of(unlent)),
+            ("taken", js.of(taken)),
+            ("elsewhere", js.of(elsewhere)),
+            ("refused again", js.of(refused_again)),
+        ]),
+    )
+    chrome.close(other)?
+    chrome.close(shell)?
+
+    // the app at a chat's address: framed in the middle column, as a chat is
+    let shell = chrome.open("${api.base}/?chat=$app")?
+    let framed = chrome.until(shell, "!!document.querySelector(${std.json.encode("#frames iframe[data-fragment=\"$app\"]")})", wait)
+    let allow = app_microphone_allow_of(mut chrome, shell, "#frames", app)?
+    s.ok(
+        "an app at a chat's address (`/?chat=`), framed in the middle column, is lent no microphone either",
+        framed && js.of(allow) == js.of("clipboard-write ${api.site_origin(app)}"),
+        js.obj([("framed", js.of(framed)), ("allow", js.of(allow))]),
+    )
+    chrome.close(shell)?
+
+    // a chat of the release's that reaches its owner's accounts, opened from Apps
+    let chat = api.qualified(owner, s.name("fmicchat"))?
+    let r = api.create_with(owner, js.obj([("name", js.of(chat)), ("template", js.text("chat"))]))?
+    if !(r.status == 200) { fail base.oops("making $chat: $r") }
+    let key = js.obj([("value", js.text("sk-e2e-frames-never-shown")), ("hosts", js.list([js.text("api.example.com")]))])
+    let r = api.signed(owner, "PUT", "/api/f/$chat/secrets/API_KEY", .Some(key))?
+    if !(r.status == 200) { fail base.oops("a key on $chat: $r") }
+    let reaches = s.eventually(wait, { =>
+        let r = (try api.signed(owner, "GET", "/api/fragments", .None)).ok()
+        r.and_then({ move r => js.array(js.at(r.body, "fragments")).and_then({ move a => a.find({ f => js.at(f, "name") == js.of(chat) }).map({ move f => js.at(js.at(f, "sharing"), "reach") == js.yes(true) && js.at(f, "chatRelease") == js.yes(true) }) }) }) == .Some(true)
+    })
+    chrome.set_cookie("${api.base}/", "fragment_session", owner_session)?
+    let apps = chrome.open("${api.base}/apps")?
+    let row = "document.querySelector(${std.json.encode("article.app-row[data-key=\"$chat\"] .app-row-art")})"
+    let listed = reaches && chrome.until(apps, "!!$row", wait)
+    chrome.eval(apps, "($row?.click(), true)")?
+    let window = listed && chrome.until(apps, "!!document.querySelector(${std.json.encode("#stack iframe[data-fragment=\"$chat\"]")})", wait)
+    let before = app_microphone_allow_of(mut chrome, apps, "#stack", chat)?
+    chrome.close(apps)?
+    // their one yes for every chat (the shell's Allow), from this chat
+    let other = api.qualified(owner, s.name("fmicother"))?
+    let r = api.create_with(owner, js.obj([("name", js.of(other)), ("template", js.text("chat"))]))?
+    if !(r.status == 200) { fail base.oops("making $other: $r") }
+    let yes = fragment.e2e.lanes.shell.shell(api, owner_session, "PUT", "/api/fragments/$chat/microphone", .Some(js.obj([("microphone", js.yes(true))])), [])?
+    let both = s.eventually(wait, { => app_microphone_lent(api, owner_session, chat) && app_microphone_lent(api, owner_session, other) })
+    let apps = chrome.open("${api.base}/apps")?
+    let listed_again = chrome.until(apps, "!!$row", wait)
+    chrome.eval(apps, "($row?.click(), true)")?
+    let window_again = listed_again && chrome.until(apps, "!!document.querySelector(${std.json.encode("#stack iframe[data-fragment=\"$chat\"]")})", wait)
+    let after = app_microphone_allow_of(mut chrome, apps, "#stack", chat)?
+    s.ok(
+        "a chat of the release's (its row says so) is lent no microphone until its person's yes; their one yes for chats lends every chat of theirs, and its window then names the chat's own origin",
+        window && js.of(before) == js.of("clipboard-write ${api.site_origin(chat)}") && yes.status == 200 && both && window_again && js.of(after) == js.of("clipboard-write ${api.site_origin(chat)}; microphone ${api.site_origin(chat)}"),
+        js.obj([
+            ("reaches", js.of(reaches)),
+            ("before", js.of(before)),
+            ("yes", js.of(yes.status)),
+            ("both", js.of(both)),
+            ("after", js.of(after)),
+        ]),
+    )
+    chrome.close(apps)?
+
+}
+
+priv fn open_in(s: fragment.e2e.Suite, mut chrome: fragment.e2e.browser.Browser, shell: fragment.e2e.browser.Page, name: str, wait: u64) -> bool needs { e2e.All } fails { base.Oops } {
+    let icon = "document.querySelector(${std.json.encode("#apps [data-key=\"app:$name\"]")})"
+    let up = chrome.until(shell, "!document.getElementById('layout').hidden && !!$icon", wait)
+    chrome.eval(shell, "($icon?.click(), true)")?
+    up && s.eventually(wait, { => (try chrome.eval_in_frame(shell, name, "document.getElementById('mic')?.textContent.startsWith('mic:') === true")).ok() == .Some(js.yes(true)) })
+}
+
+priv fn a_shell(mut chrome: fragment.e2e.browser.Browser, api: fragment.e2e.api.Api) -> fragment.e2e.browser.Page needs { e2e.All } fails { base.Oops } {
+    let shell = chrome.open("${api.base}/")?
+    chrome.viewport(shell, 1280, 860, false)?
+    shell
+}
+
+priv fn heard(s: fragment.e2e.Suite, mut chrome: fragment.e2e.browser.Browser, shell: fragment.e2e.browser.Page, name: str, nonce: str, wait: u64) -> std.json.Value needs { e2e.All } {
+    let read = "document.getElementById(${std.json.encode(nonce)}).textContent"
+    let came = s.eventually(wait, { => (try chrome.eval_in_frame(shell, name, "$read.startsWith('answer')")).ok() == .Some(js.yes(true)) })
+    if came { (chrome.eval_in_frame(shell, name, read) ?? std.json.Value.Null) } else { std.json.Value.Null }
+}
+
+priv struct Names {
+    priv own: str,
+    priv shared: str,
+    priv theirs: str,
+    priv open: str,
+    /// the owner's app, members-only until made public under a shell's list
+    priv flipped: str,
+    /// the owner's chat, shared with the guest
+    priv chat: str,
+}
+
+priv fn over_http_mint_url(platform: str, name: str) -> str {
+    "$platform/auth/frame?name=$name&return=/x"
+}
+
+priv fn over_http_mint(api: fragment.e2e.api.Api, session: str, platform: str, name: str, dest: str, site: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.lanes.isolation.as_browser(api, "GET", over_http_mint_url(platform, name), dest, site, session)?
+}
+
+// ---- one hop, or the check hop: the fragment's own visibility, asked
+// as its token is redeemed, decides; nothing in a URL does
+priv fn over_http_minted_by(api: fragment.e2e.api.Api, platform: str, name: str, who: str, extra: str) -> str needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.lanes.isolation.as_browser(api, "GET", "${over_http_mint_url(platform, name)}$extra", "iframe", "same-origin", "fragment_session=$who")?.header("location")
+}
+
+priv fn over_http_redeem(api: fragment.e2e.api.Api, to: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.lanes.isolation.as_browser(api, "GET", to.clone(), "iframe", "cross-site", "")?
+}
+
+priv fn over_http_hop(api: fragment.e2e.api.Api, name: str) -> str needs { e2e.All } {
+    api.site_url(name, "__signin?check=frame&return=%2Fx")
+}
+
+// a page's navigation, as a browser asks for one (`Accept: text/html`)
+priv fn over_http_navigated(api: fragment.e2e.api.Api, landing: str, dest: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let extra = [("sec-fetch-dest", "$dest"), ("sec-fetch-site", "cross-site"), ("sec-fetch-mode", "navigate"), ("accept", "text/html")]
+    api.call(fragment.e2e.api.Call { method: "GET", url: landing.clone(), cookie: .Some(""), extra: extra.to_vec(), ..fragment.e2e.api.Call.default() })?
+}
+
+priv fn over_http_told(n: Names, api: fragment.e2e.api.Api, r: fragment.e2e.api.Reply) -> bool needs { e2e.All } {
+    r.text.contains("fragment: \"signin-blocked\", name: ${base.quoted(n.own)}, why: \"refused\"") && r.text.contains("${base.quoted(api.base)})")
+}
+
+priv fn over_http_note(platform: str, r: fragment.e2e.api.Reply, why: str) -> bool {
+    r.status == 200
+        && r.header("content-security-policy").ends_with("frame-ancestors 'self'")
+        && r.header("x-frame-options") == "SAMEORIGIN"
+        && r.text.contains("why: \"$why\"")
+        && r.text.contains("${base.quoted(platform)})")
+        && !r.text.contains("__signin?token=")
+}
+
+// ---- with no Fetch Metadata (a browser from before 2023, a scan)
+priv fn over_http_bare(api: fragment.e2e.api.Api, n: Names, path: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(n.open, path), cookie: .Some(""), ..fragment.e2e.api.Call.default() })?
+}
+
+priv fn over_http_policies(r: fragment.e2e.api.Reply) -> Vec<str> {
+    (r.headers.all_of("content-security-policy").map({ v => "${(Option.Some(v.clone()) ?? "?")}" }))
+}
+
+priv fn over_http(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, pair2: (str, str, str), n: Names) needs { e2e.All } fails { base.Oops } {
+    let (owner_session, guest_session, stranger_session) = pair2
+    let platform = api.base.clone()
+    let session = "fragment_session=$owner_session"
+
+    // ---- only a frame of the platform's own page mints
+    let refused: Vec<str> = []
+    for (dest, site) in [("document", "same-origin"), ("document", "none"), ("empty", "same-origin"), ("object", "same-origin"), ("iframe", "same-site"), ("iframe", "cross-site"), ("iframe", "none")] {
+        let r = over_http_mint(api, session, platform, n.own, dest, site)?
+        if r.status != 403 || r.header("location").contains("__signin") {
+            refused.push("$dest from $site: $r")
+        }
+    }
+    let bare = api.call(fragment.e2e.api.Call { method: "GET", url: over_http_mint_url(platform, n.own), cookie: .Some(session.clone()), ..fragment.e2e.api.Call.default() })?
+    if bare.status != 403 {
+        refused.push("no Fetch Metadata: $bare")
+    }
+    s.ok(
+        "the mint answers only a frame of the platform's own page: a top-level visit, a fetch, an object, a frame of another site's page or of a fragment's (one site with the rest), and a request with no Fetch Metadata are refused (403), signed in or not",
+        refused.is_empty(),
+        e2e.debug(refused),
+    )
+
+    // ---- its token: once, for its fragment, in a frame
+    let r = over_http_mint(api, session, platform, n.own, "iframe", "same-origin")?
+    let to = r.header("location")
+    s.ok(
+        "a frame of the platform's own page, signed in, is sent to its fragment's __signin with a token, cached nowhere, its referrer dropped",
+        r.status == 302 && to.starts_with(api.site_url(n.own, "__signin?token=")) && r.header("cache-control") == "no-store" && r.header("referrer-policy") == "no-referrer",
+        "$r → $to",
+    )
+    let top = fragment.e2e.lanes.isolation.as_browser(api, "GET", to.clone(), "document", "cross-site", "")?
+    let after = fragment.e2e.lanes.isolation.as_browser(api, "GET", to.clone(), "iframe", "cross-site", "")?
+    s.ok(
+        "a top-level navigation with it is refused (401) and spends it: a frame cannot redeem it after",
+        top.status == 401 && top.cookies().is_empty() && after.status == 401 && after.cookies().is_empty(),
+        "$top / $after",
+    )
+    let to = over_http_mint(api, session, platform, n.own, "iframe", "same-origin")?.header("location")
+    let elsewhere = fragment.e2e.lanes.isolation.as_browser(api, "GET", api.site_url(n.shared, "__signin?token=${token_of(to)}"), "iframe", "cross-site", "")?
+    let redeemed = fragment.e2e.lanes.isolation.as_browser(api, "GET", to.clone(), "iframe", "cross-site", "")?
+    let line = cookie_line(redeemed, "fragment_frame")
+    s.ok(
+        "another fragment refuses it (401) and leaves it unspent; its own fragment's frame redeems it into a partitioned frame cookie, and goes straight on to its page, as it was asked (no mark in its URL)",
+        elsewhere.status == 401
+            && redeemed.status == 302
+            // the page it was asked for (`return=/x`), as it was asked
+            && redeemed.header("location") == api.site_url(n.own, "x")
+            && ["HttpOnly", "Secure", "SameSite=None", "Partitioned"].all({ a => line.contains(a) })
+            && cookie_line(redeemed, "fragment_site").is_empty()
+            // what the redemption waited on (Server-Timing): the registry's
+            && fragment.e2e.api.timing_parts(redeemed.header("server-timing")).any({ p => p == "redeem" }),
+        "$elsewhere / $redeemed → ${redeemed.header("location")} ${base.quoted(line)}",
+    )
+    let again = fragment.e2e.lanes.isolation.as_browser(api, "GET", to.clone(), "iframe", "cross-site", "")?
+    s.ok("and it works once (401 again)", again.status == 401 && again.cookies().is_empty(), again)
+    let timings = []
+    // a hand-edited mint and redemption: the old hint, asked for on a members-only app
+    let edited = over_http_minted_by(api, platform, n.own, owner_session, "&check=frame")?
+    let straight = over_http_redeem(api, "$edited&check=frame")?
+    timings.push("members-only: ${straight.header("server-timing")}")
+    s.ok(
+        "a hand-edited URL changes nothing: a mint asked with check=frame carries no mark, and a members-only app's redemption with one goes straight on to its page",
+        !edited.contains("check") && straight.status == 302 && straight.header("location") == api.site_url(n.own, "x") && !cookie_line(straight, "fragment_frame").is_empty(),
+        "$edited / $straight → ${straight.header("location")}",
+    )
+    // a public app (its owner's frame): the check hop, with nothing asked
+    let public = over_http_redeem(api, over_http_minted_by(api, platform, n.open, stranger_session, "")?)?
+    timings.push("public: ${public.header("server-timing")}")
+    s.ok(
+        "a public app's redemption sets the frame cookie and goes through the check hop before its page, its URL asking nothing",
+        public.status == 302 && public.header("location") == over_http_hop(api, n.open) && !cookie_line(public, "fragment_frame").is_empty(),
+        "$public → ${public.header("location")}",
+    )
+    // a chat shared with someone else: members-only, one hop for its member too
+    let chat = over_http_redeem(api, over_http_minted_by(api, platform, n.chat, guest_session, "")?)?
+    timings.push("shared chat: ${chat.header("server-timing")}")
+    s.ok(
+        "a members-only chat shared with someone: their frame's redemption goes straight on to its page, one hop, no mark in its URL",
+        chat.status == 302 && chat.header("location") == api.site_url(n.chat, "x"),
+        "$chat → ${chat.header("location")}",
+    )
+    // a blessed chat's root (`/`): direct-served in the same round trip with its frame cookie and bootstrap
+    let root_mint = fragment.e2e.lanes.isolation.as_browser(api, "GET", "$platform/auth/frame?name=${n.chat}&return=%2F", "iframe", "same-origin", "fragment_session=$guest_session")?.header("location")
+    let direct = over_http_redeem(api, root_mint)?
+    s.ok(
+        "a blessed chat's framed root redemption serves the bootstrapped page in the same round trip with its frame cookie, no-store, frame-ancestors, and replaceState",
+        direct.status == 200
+            && direct.header("content-type").starts_with("text/html")
+            && direct.header("cache-control") == "no-store"
+            && direct.header("content-security-policy") == "frame-ancestors 'self' $platform"
+            && !cookie_line(direct, "fragment_frame").is_empty()
+            && direct.text.contains("chat-bootstrap")
+            && direct.text.contains("history.replaceState"),
+        "$direct csp=${base.quoted(direct.header("content-security-policy"))} cc=${base.quoted(direct.header("cache-control"))}",
+    )
+    // its fragment's visibility not read: the check hop, never one on doubt
+    let r = fragment.e2e.lanes.ledger.lever(api, n.own, "fail-signin-visibility", js.obj([("times", js.of(1i64))]))?
+    if !(r.status == 200) { fail base.oops("the fail-signin-visibility lever: $r") }
+    let unread = over_http_redeem(api, over_http_minted_by(api, platform, n.own, owner_session, "")?)?
+    let read = over_http_redeem(api, over_http_minted_by(api, platform, n.own, owner_session, "")?)?
+    s.ok(
+        "a members-only app whose visibility was not read (a test lever) takes the check hop; read again, one hop",
+        unread.status == 302 && unread.header("location") == over_http_hop(api, n.own) && read.status == 302 && read.header("location") == api.site_url(n.own, "x"),
+        "$unread → ${unread.header("location")} / $read → ${read.header("location")}",
+    )
+    os.line("      (redemption Server-Timing: ${std.text.join(timings, "; ")})")
+
+    // ---- the frame's cookie
+    let value = "${(seq.first(line.split(";")) ?? "")}"
+    // where it lands: with its cookie, the page; without one (a browser
+    // that keeps no cookie in a frame), refused as signed out, and that
+    // page tells the platform's page around it (`why: "refused"`, its
+    // origin alone), whose frame came through the mint (shell.js); the old
+    // check's hop still answers
+    let landing = api.site_url(n.own, "")
+    let landed = fragment.e2e.lanes.isolation.as_browser(api, "GET", landing.clone(), "iframe", "cross-site", value)?
+    let (dropped, top_dropped) = (over_http_navigated(api, landing, "iframe")?, over_http_navigated(api, landing, "document")?)
+    let checked = fragment.e2e.lanes.isolation.as_browser(api, "GET", api.site_url(n.own, "__signin?check=frame&return=/"), "iframe", "cross-site", value)?
+    s.ok(
+        "where it lands, the page shows with its cookie; without one it is refused as signed out (401), and says so to the platform's page alone (why: refused); a top-level page says nothing; the old check's hop still goes on",
+        landed.status == 200
+            && landed.text.contains("inside own")
+            && dropped.status == 401
+            && over_http_told(n, api, dropped)
+            && !dropped.text.contains("inside own")
+            && !top_dropped.text.contains("signin-blocked")
+            && checked.status == 302
+            && checked.header("location") == api.site_url(n.own, ""),
+        "$landed / $dropped / $top_dropped / $checked",
+    )
+    let framed = fragment.e2e.lanes.isolation.as_browser(api, "GET", api.site_url(n.own, ""), "iframe", "cross-site", value)?
+    let top = fragment.e2e.lanes.isolation.as_browser(api, "GET", api.site_url(n.own, ""), "document", "cross-site", value)?
+    let fetched = fragment.e2e.lanes.isolation.as_browser(api, "GET", api.site_url(n.own, ""), "empty", "same-site", value)?
+    s.ok(
+        "its cookie signs the fragment's frames in, shown in the platform's page and the fragment's own frames there alone (frame-ancestors names its exact origin and 'self'); it opens no top-level page, nor counts on another page's fetch (401)",
+        framed.status == 200
+            && framed.text.contains("inside own")
+            && framed.header("content-security-policy") == "frame-ancestors 'self' $platform"
+            && top.status == 401
+            && fetched.status == 401,
+        "$framed ${base.quoted(framed.header("content-security-policy"))} / $top / $fetched",
+    )
+
+    // ---- signed out, or not known: a note in the frame, nothing minted
+    let consent = over_http_mint(api, session, platform, n.theirs, "iframe", "same-origin")?
+    let out = fragment.e2e.lanes.isolation.as_browser(api, "GET", over_http_mint_url(platform, n.open), "iframe", "same-origin", "")?
+    s.ok(
+        "a stranger's members-only fragment mints nothing for the owner's frame, nor does any fragment for someone signed out: a note only the platform's page may frame, which tells that page why, and no other",
+        over_http_note(platform, consent, "consent") && over_http_note(platform, out, "signed-out"),
+        "$consent / $out",
+    )
+    let public = fragment.e2e.lanes.isolation.as_browser(api, "GET", api.site_url(n.open, ""), "iframe", "cross-site", "")?
+    s.ok(
+        "a public fragment answers a frame with no session as it answers a stranger, shown in its own pages and the platform's",
+        public.status == 200 && public.text.contains("inside open") && public.header("content-security-policy") == "frame-ancestors 'self' $platform",
+        "$public ${base.quoted(public.header("content-security-policy"))}",
+    )
+    let (embedded, refused) = (over_http_bare(api, n, "")?, over_http_bare(api, n, "__signin?token=0")?)
+    s.ok(
+        "with no Fetch Metadata, a published fragment's own page names no frame-ancestors, so a publisher's page may still embed it, while the platform's own answer on its host (a refused redemption) may be framed by its own pages and the platform's alone",
+        embedded.status == 200
+            && embedded.text.contains("inside open")
+            && !embedded.header("content-security-policy").contains("frame-ancestors")
+            && refused.status >= 400
+            && refused.header("content-security-policy") == "frame-ancestors 'self' $platform",
+        "$embedded ${base.quoted(embedded.header("content-security-policy"))} / $refused ${base.quoted(refused.header("content-security-policy"))}",
+    )
+    let (files, preview) = (over_http_bare(api, n, "__files")?, over_http_bare(api, n, "__preview.svg")?)
+    s.ok(
+        "with no Fetch Metadata, the platform's own answers on a fragment's host (its files view, its preview image) may be framed by its own pages and the platform's alone, each in the one policy it sends",
+        files.status == 200
+            && over_http_policies(files) == ["frame-ancestors 'self' $platform"]
+            && preview.status == 200
+            && over_http_policies(preview) == ["sandbox; frame-ancestors 'self' $platform"],
+        "$files ${e2e.debug(over_http_policies(files))} / $preview ${e2e.debug(over_http_policies(preview))}",
+    )
+
+}
+
+/// A Chrome of a lane's own that blocks third-party cookies (Chrome's own
+/// switch and setting), as Safari blocks them, and keeps frames in the
+/// page's process, so a lane reads them where they are (`None`: no Chrome
+/// is installed).
+pub fn safari_like(s: fragment.e2e.Suite) -> Option<fragment.e2e.browser.Browser> needs { e2e.All } fails { base.Oops } {
+    let args = ["--test-third-party-cookie-phaseout", "--disable-site-isolation-trials"]
+    let blocking = js.obj([("profile", js.obj([("cookie_controls_mode", js.of(1i64)), ("block_third_party_cookies", js.yes(true))]))])
+    fragment.e2e.browser.Browser.launch_with(s.scratch, args, .Some(blocking))?
+}
+
+/// The shell's page at `/settings`, loaded (`ready`: `SIGNED_IN` or `SIGNED_OUT`),
+/// listening to its frames.
+pub fn platform_page(mut chrome: fragment.e2e.browser.Browser, api: fragment.e2e.api.Api, ready: str) -> fragment.e2e.browser.Page needs { e2e.All } fails { base.Oops } {
+    let page = chrome.open("${api.base}/settings")?
+    let loaded = chrome.until(page, "document.readyState === 'complete' && ($ready)", os.secs(20))
+    if !(loaded) { fail base.oops("the shell did not open ($ready): ${std.json.encode(chrome.eval(page, "document.body.innerText.slice(0, 300)")?)}") }
+    chrome.eval(page, LISTEN)?
+    page
+}
+
+priv fn computer_ports_at(origin: str, path: str) -> str {
+    "$origin$path"
+}
+
+priv fn computer_ports_ticket(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, id: str) -> str needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "POST", "/api/computers/$id/ports/6080/ticket", .Some(js.obj([])))?
+    if !(r.status == 200) { fail base.oops("a ticket: $r") }
+    "${(js.at(r.body, "url").as_str() ?? "")}"
+}
+
+priv fn computer_ports_plain(api: fragment.e2e.api.Api, url: str, cookie: Option<str>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "GET", url: url.clone(), cookie: cookie.clone(), ..fragment.e2e.api.Call.default() })?
+}
+
+priv fn computer_ports_screen(api: fragment.e2e.api.Api, origin: str, dest: str, from: str, cookie: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.lanes.isolation.as_browser(api, "GET", computer_ports_at(origin, "/p/6080/"), dest, from, cookie)?
+}
+
+/// A computer's ports in a frame of the platform's page (decisions 11 and
+/// 41: the shell's tab onto its screen), from the computers section, which
+/// has one awake: every answer on its origin may be framed by the
+/// platform's page alone; a ticket redeemed in a frame signs that frame in
+/// with a partitioned cookie of its own, which opens no top-level page;
+/// the top-level cookie counts on no other page's frame, fetch, or socket
+/// (every fragment's page is one site with the computer's origin); and in
+/// a Chrome that blocks third-party cookies, the owner's platform page
+/// shows the screen through a ticket while a fragment's page shows nothing.
+/// `site` is the top-level cookie the section's own ticket set.
+pub fn computer_ports(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, id: str, origin: str, site: str) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(20)
+    let platform = api.base.clone()
+    let ancestors = "frame-ancestors $platform"
+    let answers = [computer_ports_plain(api, computer_ports_at(origin, "/p/6080/"), .Some(site.clone()))?, computer_ports_plain(api, computer_ports_at(origin, "/p/6080/"), .None)?, computer_ports_plain(api, computer_ports_at(origin, "/elsewhere"), .None)?, computer_ports_plain(api, computer_ports_ticket(api, owner, id)?, .None)?]
+    s.ok(
+        "every answer on its origin (its screen, a refusal, a ticket's redirect) may be framed by the platform's page alone",
+        answers.all({ r => r.header("content-security-policy") == ancestors }) && answers[0].status == 200 && answers[3].status == 303,
+        std.text.join(seq.map(answers, { r => "${r.status} ${base.quoted(r.header("content-security-policy"))}" }), " / "),
+    )
+    let framed = fragment.e2e.lanes.isolation.as_browser(api, "GET", computer_ports_ticket(api, owner, id)?, "iframe", "cross-site", "")?
+    let line = cookie_line(framed, "fragment_computer_frame")
+    s.ok(
+        "a ticket redeemed in a frame (the platform's tab) signs that frame in with a partitioned cookie of its own, never the top-level one",
+        framed.status == 303
+            && framed.header("location") == "/p/6080/"
+            && ["HttpOnly", "Secure", "SameSite=None", "Partitioned"].all({ a => line.contains(a) })
+            && cookie_line(framed, "fragment_computer").is_empty(),
+        "$framed ${base.quoted(line)}",
+    )
+    let frame_cookie = "${(seq.first(line.split(";")) ?? "")}"
+    let (in_frame, at_top, bare) = (computer_ports_screen(api, origin, "iframe", "cross-site", frame_cookie)?, computer_ports_screen(api, origin, "document", "cross-site", frame_cookie)?, computer_ports_screen(api, origin, "iframe", "cross-site", "")?)
+    s.ok(
+        "its frame cookie opens the screen in a frame, which only the platform's page may show; it opens no top-level page, and a frame without it is no one's (401)",
+        in_frame.status == 200 && in_frame.header("content-security-policy") == ancestors && at_top.status == 401 && bare.status == 401,
+        "$in_frame / $at_top / $bare",
+    )
+    let fragments_page = api.site_origin(api.qualified(owner, "page")?)
+    let (framed, fetched, own) = (
+        computer_ports_screen(api, origin, "iframe", "same-site", site)?,
+        fragment.e2e.lanes.isolation.as_browser(api, "GET", computer_ports_at(origin, "/p/6080/version.txt"), "empty", "same-site", site)?,
+        fragment.e2e.lanes.isolation.as_browser(api, "GET", computer_ports_at(origin, "/p/6080/version.txt"), "empty", "same-origin", site)?,
+    )
+    let socket = match move (try fragment.e2e.api.Socket.connect(api, computer_ports_at(origin, "/p/6080/websockify"), .None, .Some(site.clone()), .Some(fragments_page))) {
+        .Ok((open, _)) => {
+            open.free()
+            "opened"
+        }
+        .Err(e) => "$e",
+    }
+    s.ok(
+        "its top-level cookie counts only on its own page's requests and a visit of its own: a fragment's page, one site with it, framing or fetching the screen with it is a stranger (401), and its socket is refused (403)",
+        framed.status == 401 && fetched.status == 401 && own.status == 200 && socket.contains("403"),
+        "$framed / $fetched / $own / $socket",
+    )
+
+    // ---- in a browser, as the owner
+    let .Some(chrome) = safari_like(s)? else {
+        s.ok("Chrome is installed for the computer's frames (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer chrome.end()
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(owner))?
+    chrome.set_cookie("$platform/", "fragment_session", session)?
+    let shell = platform_page(mut chrome, api, SIGNED_IN)?
+    fragment.e2e.lanes.isolation.frame(mut chrome, shell, computer_ports_ticket(api, owner, id)?)?
+    let computer = "${(seq.first(seq.after(origin.split("//"), 1)) ?? "")}"
+    let shown = fragment.e2e.lanes.isolation.frame_says(s, mut chrome, shell, computer, "This computer has no screen", wait)
+    s.ok("the owner's platform page shows the computer's screen in a frame, through a ticket, with third-party cookies blocked", shown, (chrome.eval(shell, "document.body.innerText.slice(0, 200)") ?? std.json.Value.Null))
+    let label = s.name("fscreen")
+    let page = fragment.e2e.lanes.isolation.made(api, owner, label, "blank", js.list([js.obj([("path", js.text("site/index.html")), ("text", js.text("<p>a fragment's page</p>"))])]), "public")?
+    let host_page = chrome.open(api.site_url(page, ""))?
+    if !(chrome.until(host_page, "(document.body?.innerText ?? '').includes(\"a fragment's page\")", wait)) { fail base.oops("the fragment's page did not open") }
+    fragment.e2e.lanes.isolation.frame(mut chrome, host_page, computer_ports_ticket(api, owner, id)?)?
+    let seen = s.eventually(os.secs(5), { => (try chrome.eval_in_frame(host_page, computer, "(document.body?.innerText ?? '').includes('no screen')")).ok() == .Some(js.yes(true)) })
+    s.ok("a fragment's page that frames the screen, even through a ticket, shows nothing", !seen, "")
+
+}
+
+priv fn updating_platform_frames_skew(api: fragment.e2e.api.Api, skew_path: str, times: u64) needs { e2e.All } fails { base.Oops } {
+    let r = api.unsigned("POST", "/api/test/registry", .Some(js.obj([("skewFor", js.obj([("path", js.of(skew_path)), ("times", js.of(times))]))])))?
+    if !(r.status == 200) { fail base.oops("setting release skew: $r") }
+}
+
+/// Both entry points start on the platform's origin inside the shell.
+/// A notice that refuses same-origin framing cannot refresh or recover.
+priv fn updating_platform_frames(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, mut chrome: fragment.e2e.browser.Browser, shell: fragment.e2e.browser.Page, name: str, owner_id: str) needs { e2e.All } fails { base.Oops } {
+    if api.signs_in_by_levers() {
+        return // the registry skew hook is local only
+    }
+    let wait = os.secs(20)
+    chrome.eval(shell, "(window.__updatingShellStays = true, true)")?
+    for (path, skew_path, recovered) in [
+        ("/auth/frame?name=$name&return=/", "/redeem/mint", "document.body?.innerText.includes('me:$owner_id')"),
+        ("/share/$name", "/session", "!!document.querySelector('button[data-done]')"),
+    ] {
+        updating_platform_frames_skew(api, skew_path, 100)?
+        let src = "${api.base}$path"
+        chrome.eval(shell, "(() => { const f = document.createElement('iframe'); f.id = 'updating-frame'; f.src = ${base.quoted(src)}; document.body.append(f); return true; })()")?
+        let shown = chrome.until(shell, "(() => { const d = document.getElementById('updating-frame')?.contentDocument; return d?.body?.innerText.trim() === 'Updating — back in a moment' && d.defaultView.getComputedStyle(d.body).display === 'flex'; })()", wait)
+        updating_platform_frames_skew(api, skew_path, 0)?
+        let target = if skew_path == "/redeem/mint" { name } else { "/share/" }
+        let back = s.eventually(wait, { => (try chrome.eval_in_frame(shell, target, recovered)).ok() == .Some(js.yes(true)) })
+        let stayed = chrome.eval(shell, "window.__updatingShellStays === true")?
+        s.ok("$path initially refused during a deploy shows a styled notice in the shell's frame, then refreshes and recovers",
+            shown && back && js.of(stayed) == js.yes(true), js.obj([("shown", js.of(shown)), ("recovered", js.of(back)), ("shellStayed", js.of(stayed))]))
+        chrome.eval(shell, "(document.getElementById('updating-frame').remove(), true)")?
+    }
+
+}
+
+/// A browser that keeps no cookie from a frame's sign-in (Safari from
+/// 18.5 to 26.1 keeps none from a cross-site frame, partitioned or not):
+/// in a browser of its own, the shell's own window of the owner's app,
+/// the frame cookie its redemption set dropped as it reaches `landing`
+/// (`*` at its end: any query after), `then` done once the shell has
+/// listed the app, before it is opened. Valid: a members-only app's page
+/// refuses it as signed out, and an app made public under the shell's
+/// list (which said members-only) goes through the check hop, which finds
+/// no cookie (its page would admit anyone); either says so to the shell,
+/// which says this browser keeps a window's own sign-in from it, in the
+/// frame's place, and signs it in no more (no loop: no mint after).
+priv fn dropped_cookie(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, own: str, session: str, landing: str, then: || -> Result<(), base.Oops>) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(20)
+    // a browser of its own, as the lane's blocks third-party cookies: no
+    // frame cookie of the owner's from before
+    let .Some(fresh) = safari_like(s)? else {
+        s.ok("Chrome is installed for the frames lane (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    let chrome = fresh
+    defer chrome.end()
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let shell = chrome.open("${api.base}/")?
+    chrome.eval(shell, LISTEN)?
+    // its page, where the sign-in lands, held: the redemption has set its
+    // frame cookie by then, which is dropped there, as such a browser drops it
+    chrome.block(shell, [])?
+    chrome.hold(shell, [landing.clone()])?
+    let icon = "document.querySelector(${std.json.encode("#apps [data-key=\"app:$own\"]")})"
+    let up = chrome.until(shell, "!document.getElementById('layout').hidden && !!$icon", wait)
+    then()?
+    chrome.eval(shell, "($icon?.click(), true)")?
+    let prefix = base.trim_end(landing, "*")
+    let landed = s.eventually(wait, { => ((try chrome.held(shell)) is .Ok(h) && h.any({ u => u.starts_with(prefix) })) })
+    let site = api.site_url(own, "")
+    let host = "${(seq.first(seq.after(site.split("//"), 1)).and_then({ move h => seq.first(h.split(":")) }) ?? "")}"
+    let set = chrome.cookies()?.find({ c => js.at(c, "name") == js.text("fragment_frame") && js.at(c, "domain") == js.of(host) })
+    if set is .Some(cookie) {
+        chrome.delete_cookie(shell, cookie)?
+    }
+    let dropped = chrome.cookies()?.all({ c => !(js.at(c, "name") == js.text("fragment_frame") && js.at(c, "domain") == js.of(host)) })
+    chrome.release(shell, false)?
+    let note = "[...document.querySelectorAll('.frame-note')].some((n) => n.innerText.includes(\"can't sign in here\"))"
+    let told = chrome.until(shell, note, wait)
+    let blocked = chrome.eval(shell, "document.querySelector(${std.json.encode("iframe[data-fragment=\"$own\"]")})?.dataset.blocked ?? null")?
+    // signed in no more: no other sign-in of the app's frame asked for
+    chrome.hold(shell, ["*/auth/frame?name=$own*"])?
+    let more = chrome.held(shell)?
+    let _ = (try chrome.screenshot(shell, paths.join(s.scratch, "frames-dropped-cookie.png")))
+    // what it saw, if it says nothing: the frame's page, and what the shell heard
+    let shown = (chrome.eval_in_frame(shell, own, "({ href: location.href, text: document.body?.innerText?.slice(0, 200) })") ?? std.json.Value.Null)
+    let heard = (chrome.eval(shell, "JSON.stringify(heard)") ?? std.json.Value.Null)
+    s.ok(
+        "a browser that keeps no cookie from the frame's sign-in (${if landing.ends_with("*") { "an app made public under the shell's list: its check hop finds none" } else { "members' only: its page refuses it" }}): the shell says this browser keeps a window's own sign-in from it, in its place, signing it in no more",
+        up && landed && set.is_some() && dropped && told && js.of(blocked) == js.text("cookies") && more.is_empty(),
+        js.obj([
+            ("up", js.of(up)),
+            ("landed", js.of(landed)),
+            ("set", js.of(set.is_some())),
+            ("dropped", js.of(dropped)),
+            ("told", js.of(told)),
+            ("blocked", js.of(blocked)),
+            ("more", js.of(more)),
+            ("shown", js.of(shown)),
+            ("heard", js.of(heard)),
+        ]),
+    )
+    chrome.release(shell, false)?
+    chrome.close(shell)?
+
+}
+
+/// Direct-served blessed chat whose frame cookie is dropped before its live
+/// socket and scripts load: the inline `<head>` close check detects 401 on
+/// `__members` and hands off to `__signin?check=frame`, showing the shell's
+/// blocked-cookies notice even though `__fragment.js` also failed with 401.
+priv fn dropped_chat_cookie(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, chat: str, session: str) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(20)
+    let .Some(fresh) = safari_like(s)? else {
+        s.ok("Chrome is installed for the frames lane (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    let chrome = fresh
+    defer chrome.end()
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let shell = chrome.open("${api.base}/settings")?
+    let row = "document.querySelector(${std.json.encode("#chats [data-key=\"chat:$chat\"] .chat-open")})"
+    let up = chrome.until(shell, "!document.getElementById('layout').hidden && !!$row", wait)
+    // Hold both the chat's early WebSocket (before it dials) and __fragment.js
+    // so we can delete the frame cookie set by DirectServe before either
+    // reaches the server — matching a browser that discarded Set-Cookie.
+    chrome.before(
+        shell,
+        r#"(() => {
+            if (window === window.top) return;
+            const Real = window.WebSocket;
+            let held = false;
+            window.WebSocket = function(url, protocols) {
+                if (!held && String(url).includes("__live")) {
+                    held = true;
+                    const proxy = new EventTarget();
+                    proxy.readyState = 0;
+                    proxy.close = () => { proxy.readyState = 3; };
+                    let real = null;
+                    document.addEventListener("e2e-release-live", () => {
+                        real = protocols !== undefined ? new Real(url, protocols) : new Real(url);
+                        real.addEventListener("message", (e) => proxy.dispatchEvent(new MessageEvent("message", { data: e.data })));
+                        real.addEventListener("close", (e) => { proxy.readyState = 3; proxy.dispatchEvent(new CloseEvent("close", { code: e.code, reason: e.reason, wasClean: e.wasClean })); });
+                    }, { once: true });
+                    return proxy;
+                }
+                return protocols !== undefined ? new Real(url, protocols) : new Real(url);
+            };
+            Object.assign(window.WebSocket, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 });
+        })();"#,
+    )?
+    let lib_pat = api.site_url(chat, "__fragment.js*")
+    chrome.hold(shell, [lib_pat])?
+    chrome.eval(shell, "($row?.click(), true)")?
+    let site = api.site_url(chat, "")
+    let host = "${(seq.first(seq.after(site.split("//"), 1)).and_then({ move h => seq.first(h.split(":")) }) ?? "")}"
+    let held = s.eventually(wait, { => ((try chrome.held(shell)) is .Ok(h) && !h.is_empty()) })
+    let set = chrome.cookies()?.find({ c => js.at(c, "name") == js.text("fragment_frame") && js.at(c, "domain") == js.of(host) })
+    if set is .Some(cookie) {
+        chrome.delete_cookie(shell, cookie)?
+    }
+    let dropped = chrome.cookies()?.all({ c => !(js.at(c, "name") == js.text("fragment_frame") && js.at(c, "domain") == js.of(host)) })
+    let _ = (try chrome.eval_in_frame(shell, chat, "(document.dispatchEvent(new CustomEvent('e2e-release-live')), true)"))
+    chrome.release(shell, false)?
+    let note = "[...document.querySelectorAll('.frame-note')].some((n) => n.innerText.includes(\"can't sign in here\"))"
+    let told = chrome.until(shell, note, wait)
+    let blocked = chrome.eval(shell, "document.querySelector(${std.json.encode("iframe[data-fragment=\"$chat\"]")})?.dataset.blocked ?? null")?
+    s.ok(
+        "a browser that drops the frame cookie on a direct-served blessed chat still triggers the shell's blocked-cookies notice",
+        up && held && set.is_some() && dropped && told && js.of(blocked) == js.text("cookies"),
+        js.obj([
+            ("up", js.of(up)),
+            ("held", js.of(held)),
+            ("set", js.of(set.is_some())),
+            ("dropped", js.of(dropped)),
+            ("told", js.of(told)),
+            ("blocked", js.of(blocked)),
+        ]),
+    )
+    chrome.close(shell)?
+
+}
+
+/// A warm chat opened directly after its frame cookie expired or was cleared
+/// falls back once through `/auth/frame` and opens signed in (never throwing
+/// or staying blocked). It is warmed at its own address (`?chat=`, as an
+/// alert opens it): the owner has no agent of their own, so `/` with
+/// nothing asked is their first agent's making (FIN-1287); reloaded, and
+/// back from another account, the page opens the chat it was on, never
+/// the first run in its place.
+priv fn warm_chat_fallback(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, chat: str, session: str, other_session: str) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(20)
+    let .Some(fresh) = safari_like(s)? else {
+        s.ok("Chrome is installed for the frames lane (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    let chrome = fresh
+    defer chrome.end()
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let shell = chrome.open("${api.base}/?chat=$chat")?
+    let ready = s.eventually(wait, { =>
+        (try chrome.eval_in_frame(shell, chat, "document.getElementById('say')?.dataset.ready === '1'")).ok() == .Some(js.yes(true))
+    })
+    let warmed = chrome.until(
+        shell,
+        "localStorage.getItem('shell.framed.v1')?.includes(${std.json.encode(chat)})",
+        wait,
+    )
+    let site = api.site_url(chat, "")
+    let host = "${(seq.first(seq.after(site.split("//"), 1)).and_then({ move h => seq.first(h.split(":")) }) ?? "")}"
+    let cookie = chrome.cookies()?.find({ c => js.at(c, "name") == js.text("fragment_frame") && js.at(c, "domain") == js.of(host) })
+    if cookie is .Some(c) {
+        chrome.delete_cookie(shell, c)?
+    }
+    let cleared = chrome.cookies()?.all({ c => !(js.at(c, "name") == js.text("fragment_frame") && js.at(c, "domain") == js.of(host)) })
+    let reloaded = chrome.open("${api.base}/")?
+    let recovered = s.eventually(wait, { =>
+        (try chrome.eval_in_frame(reloaded, chat, "document.getElementById('say')?.dataset.ready === '1'")).ok() == .Some(js.yes(true))
+    })
+    let no_note = chrome.eval(reloaded, "document.querySelectorAll('.frame-note').length === 0")?
+    let reissued = chrome.cookies()?.any({ c => js.at(c, "name") == js.text("fragment_frame") && js.at(c, "domain") == js.of(host) })
+    s.ok(
+        "a warm chat whose frame cookie was cleared falls back once through /auth/frame and opens signed in",
+        ready && warmed && cookie.is_some() && cleared && recovered && js.of(no_note) == js.yes(true) && reissued,
+        js.obj([
+            ("ready", js.of(ready)),
+            ("warmed", js.of(warmed)),
+            ("cookie", js.of(cookie.is_some())),
+            ("cleared", js.of(cleared)),
+            ("recovered", js.of(recovered)),
+            ("noNote", js.of(no_note)),
+            ("reissued", js.of(reissued)),
+        ]),
+    )
+    // Switching accounts in the same browser clears the prior account's warm
+    // hints so a shared chat's cookie jar is never reused across accounts.
+    chrome.set_cookie("${api.base}/", "fragment_session", other_session)?
+    let switched = chrome.open("${api.base}/")?
+    let cleared_on_switch = chrome.until(
+        switched,
+        "(() => { const v = localStorage.getItem('shell.framed.v1'); return !v || !v.includes(${std.json.encode(chat)}); })()",
+        wait,
+    )
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let back = chrome.open("${api.base}/")?
+    let back_ready = s.eventually(wait, { =>
+        (try chrome.eval_in_frame(back, chat, "document.getElementById('say')?.dataset.ready === '1'")).ok() == .Some(js.yes(true))
+    })
+    s.ok(
+        "switching accounts in the same browser clears warm-frame hints and reopens the owner's chat signed in",
+        cleared_on_switch && back_ready,
+        js.obj([("clearedOnSwitch", js.of(cleared_on_switch)), ("backReady", js.of(back_ready))]),
+    )
+    chrome.close(back)?
+    chrome.close(switched)?
+    chrome.close(reloaded)?
+    chrome.close(shell)?
+
+}
+
+
+priv fn in_chrome_mint(platform: str, name: str) -> str {
+    "$platform/auth/frame?name=$name&return=/"
+}
+
+priv fn in_chrome_heard(platform: str, wait: u64, mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, name: str, why: str) -> bool needs { e2e.All } {
+    let expr = "heard.some((m) => m.origin === ${base.quoted(platform)} && m.data.fragment === 'signin-blocked' && m.data.name === ${base.quoted(name)} && m.data.why === ${base.quoted(why)})"
+    chrome.until(page, expr, wait)
+}
+
+priv fn in_chrome_host(name: str) -> str {
+    "$name"
+}
+
+priv fn in_chrome_partitioned(api: fragment.e2e.api.Api, mut chrome: fragment.e2e.browser.Browser, name: str) -> Option<std.json.Value> needs { e2e.All } {
+    let own_host = "${(seq.first(seq.after(api.site_url(name, "").split("//"), 1)).and_then({ move h => seq.first(h.split(":")) }) ?? "")}"
+    ((try chrome.cookies()).ok() ?? []).find({ c => js.at(c, "name") == js.text("fragment_frame") && js.at(c, "domain") == js.of(own_host) })
+}
+
+// ---- its page there frames a page of its own (a chat's PDF in a frame
+// of the chat's page: Paul, 2026-10-23, whose PDF showed the browser's
+// refused frame)
+priv fn in_chrome_nest(src: str) -> str {
+    "(() => { const f = document.createElement('iframe'); f.src = ${base.quoted(src)}; document.body.append(f); return true; })()"
+}
+
+priv fn in_chrome_inner(mark: str) -> str {
+    "(() => { const f = document.querySelector('iframe[src$=\"?$mark\"]'); if (!f) return 'none'; const d = f.contentDocument; return d ? d.body?.innerText ?? '' : 'refused'; })()"
+}
+
+// ---- the deployment's changelog read as the shell reads it in a browser
+// with credentialless frames (Chromium's: `openPublicFragment`; any other
+// opens a tab of its own): a frame that sends none of the person's
+// cookies, so it reads as a stranger, and changes none, so a signed-in
+// frame of the same fragment stays signed in, whichever opened first
+// (FIN-1111). Frames are told apart by a mark in their URL.
+priv fn in_chrome_pane(platform: str, n: Names, mark: str) -> str {
+    "$platform/auth/frame?name=${n.flipped}&return=%2F%3F$mark"
+}
+
+priv fn in_chrome_plain(api: fragment.e2e.api.Api, n: Names, mark: str) -> str needs { e2e.All } {
+    api.site_url(n.flipped, "?$mark")
+}
+
+priv fn in_chrome_changelog(api: fragment.e2e.api.Api, n: Names, shell: fragment.e2e.browser.Page, mut chrome: fragment.e2e.browser.Browser, mark: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let src = api.site_url(n.flipped, "?$mark")
+    chrome.eval(shell, "(() => { const f = document.createElement('iframe'); f.credentialless = true; f.src = ${base.quoted(src)}; document.body.append(f); return true; })()")?
+}
+
+priv fn in_chrome_stranger(shell: fragment.e2e.browser.Page, wait: u64, owner_id: str, s: fragment.e2e.Suite, mut chrome: fragment.e2e.browser.Browser, mark: str) -> (bool, str) needs { e2e.All } {
+    let shown = fragment.e2e.lanes.isolation.frame_says(s, mut chrome, shell, mark, "me:anon:", wait) && fragment.e2e.lanes.isolation.frame_says(s, mut chrome, shell, mark, "email:none", wait)
+    let op = if s.eventually(wait, { => in_chrome_answered(shell, mark, mut chrome) != "op?" }) { in_chrome_answered(shell, mark, mut chrome) } else { "" }
+    (shown && !op.is_empty() && !op.contains(owner_id), op)
+}
+
+priv fn in_chrome_answered(shell: fragment.e2e.browser.Page, mark: str, mut chrome: fragment.e2e.browser.Browser) -> str needs { e2e.All } {
+    ((try chrome.eval_in_frame(shell, mark, "document.getElementById('op')?.textContent ?? ''")).ok().and_then({ move v => v.as_str().map({ move x => "$x" }) }) ?? std.Default.default())
+}
+
+/// `owner` and `guest`: each one's identity, platform session and email.
+priv fn in_chrome(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, n: Names, pair3: (str, str, str), pair4: (str, str, str), flip: || -> Result<(), base.Oops>) needs { e2e.All } fails { base.Oops } {
+    let (owner_id, owner_session, owner_email) = pair3
+    let (guest_id, guest_session, guest_email) = pair4
+    let wait = os.secs(20)
+    let platform = api.base.clone()
+    let .Some(chrome) = safari_like(s)? else {
+        s.ok("Chrome is installed for the frames lane (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer chrome.end()
+
+    // ---- the owner's page frames their own members-only fragment
+    chrome.set_cookie("$platform/", "fragment_session", owner_session)?
+    let shell = platform_page(mut chrome, api, SIGNED_IN)?
+    updating_platform_frames(mut s, api, mut chrome, shell, n.own, owner_id)?
+    fragment.e2e.lanes.isolation.frame(mut chrome, shell, in_chrome_mint(platform, n.own))?
+    let me = fragment.e2e.lanes.isolation.frame_says(s, mut chrome, shell, in_chrome_host(n.own), "me:$owner_id", wait)
+    let op = me && fragment.e2e.lanes.isolation.frame_says(s, mut chrome, shell, in_chrome_host(n.own), "op:$owner_id", wait)
+    let text = (chrome.eval_in_frame(shell, in_chrome_host(n.own), "document.body.innerText") ?? std.json.Value.Null)
+    s.ok("the platform's page frames the owner's members-only fragment signed in through its mint: its page's me() is the owner, and so is whom its operation call acts as", me && op, text)
+    let email = fragment.e2e.lanes.isolation.frame_says(s, mut chrome, shell, in_chrome_host(n.own), "me:$owner_id email:$owner_email", wait)
+    let plain = fragment.e2e.lanes.isolation.frame_says(s, mut chrome, shell, in_chrome_host(n.own), "plain-email:none", wait)
+    s.ok("and its me({ email: true }) carries the owner's email, as `__people` gives it to a member (decision 48); a plain me() answers with the hello alone", email && plain, text)
+    let top_site = ((try base.url(platform)).ok().map({ move u => u.host }).filter({ h => !h.is_empty() }).map({ move h => "http://$h" }) ?? std.Default.default())
+    let kept = in_chrome_partitioned(api, mut chrome, n.own)
+    let under_platform = (kept is .Some(c) && js.at(js.at(c, "partitionKey"), "topLevelSite") == js.of(top_site))
+    s.ok(
+        "its session is the frame's own cookie, partitioned under the platform's page; the fragment's top-level cookie is never set",
+        under_platform && fragment.e2e.lanes.isolation.cookie_of(mut chrome, api, n.own, "fragment_site").is_none(),
+        js.obj([("frame", js.of(kept))]),
+    )
+    let access = (chrome.eval_in_frame(shell, in_chrome_host(n.own), "document.hasStorageAccess()") ?? std.json.Value.Null)
+    s.ok("(this Chrome blocks third-party cookies, as Safari does: the frame has no storage access of its own)", js.of(access) == js.yes(false), access)
+
+    chrome.eval_in_frame(shell, in_chrome_host(n.own), in_chrome_nest(api.site_url(n.own, "?nested")))?
+    let mine = "me:$owner_id"
+    let shown = s.eventually(wait, { => ((try chrome.eval_in_frame(shell, in_chrome_host(n.own), in_chrome_inner("nested"))).ok().and_then({ move v => v.as_str().map({ move t => t.contains(mine) }) }) ?? false) })
+    s.ok(
+        "its page there frames a page of its own, shown signed in as the owner (a frame session's answer names 'self' beside the platform)",
+        shown,
+        (chrome.eval_in_frame(shell, in_chrome_host(n.own), in_chrome_inner("nested")) ?? std.json.Value.Null),
+    )
+
+    // members-only: one hop, the page refuses; made public under the shell's list: the check hop's note
+    dropped_cookie(mut s, api, n.own, owner_session, api.site_url(n.own, ""), { => .Ok(()) })?
+    dropped_cookie(mut s, api, n.flipped, owner_session, "${api.site_url(n.flipped, "__signin?check=frame")}*", flip)?
+    // direct-served blessed chat whose frame cookie is dropped before subresources/live:
+    // inline live-close check detects 401 and hands off to __signin?check=frame -> blocked notice
+    dropped_chat_cookie(mut s, api, n.chat, owner_session)?
+    // warm chat direct open whose frame cookie is later cleared: falls back once to /auth/frame and opens
+    warm_chat_fallback(mut s, api, n.chat, owner_session, guest_session)?
+
+    // ---- a stranger's members-only fragment: a tab must ask first
+    fragment.e2e.lanes.isolation.frame(mut chrome, shell, in_chrome_mint(platform, n.theirs))?
+    let told = fragment.e2e.lanes.isolation.frame_says(s, mut chrome, shell, "auth/frame?name=${n.theirs}", "in a tab", wait)
+    let why = in_chrome_heard(platform, wait, mut chrome, shell, n.theirs, "consent")
+    s.ok(
+        "a stranger's members-only fragment does not sign in: the frame says a tab must ask first, and the page around it hears why, from the platform's origin",
+        told && why && in_chrome_partitioned(api, mut chrome, n.theirs).is_none(),
+        (chrome.eval(shell, "JSON.stringify(heard)") ?? std.json.Value.Null),
+    )
+
+    // ---- the fragment's page, framed there, frames the mint for another
+    let nested = "(() => { const f = document.createElement('iframe'); f.src = ${base.quoted(in_chrome_mint(platform, n.shared))}; document.body.append(f); return true; })()"
+    chrome.eval_in_frame(shell, in_chrome_host(n.own), nested)?
+    e2e.sleep(os.secs(2))
+    let any_partition = chrome.cookies()?.find({ c => js.at(c, "name") == js.text("fragment_frame") && (js.at(c, "domain").as_str() is .Some(d) && d.starts_with(in_chrome_host(n.shared))) })
+    s.ok(
+        "a fragment's page framed there that frames the mint for another of the owner's fragments signs nothing in (its frame is another site's page's, which the mint refuses: above)",
+        any_partition.is_none(),
+        js.of(any_partition),
+    )
+
+    // ---- another of the owner's fragments, framed signed in beside it,
+    // cannot show it: its frame is an ancestor of the one inside it
+    // (its frame found by its origin: the refused mint above names it too)
+    let beside = api.site_url(n.shared, "")
+    fragment.e2e.lanes.isolation.frame(mut chrome, shell, in_chrome_mint(platform, n.shared))?
+    if !(fragment.e2e.lanes.isolation.frame_says(s, mut chrome, shell, beside, mine, wait)) { fail base.oops("the owner's other fragment frames signed in beside it") }
+    chrome.eval_in_frame(shell, beside, in_chrome_nest(api.site_url(n.own, "?by-another")))?
+    let elsewhere = s.eventually(os.secs(5), { => (try chrome.eval_in_frame(shell, "?by-another", "(document.body?.innerText ?? '').includes('me:')")).ok() == .Some(js.yes(true)) })
+    s.ok("another of the owner's fragments, framed signed in beside it, frames it and shows nothing of it", !elsewhere, "")
+
+    // a signed-in frame first, then the changelog: it stays signed in
+    fragment.e2e.lanes.isolation.frame(mut chrome, shell, in_chrome_pane(platform, n, "pa1"))?
+    let live = fragment.e2e.lanes.isolation.frame_says(s, mut chrome, shell, "?pa1", "me:$owner_id", wait)
+    in_chrome_changelog(api, n, shell, mut chrome, "ca1")?
+    let (anonymous, op) = in_chrome_stranger(shell, wait, owner_id, s, mut chrome, "?ca1")
+    fragment.e2e.lanes.isolation.frame(mut chrome, shell, in_chrome_plain(api, n, "pa2"))?
+    let kept = fragment.e2e.lanes.isolation.frame_says(s, mut chrome, shell, "?pa2", "me:$owner_id", wait) && in_chrome_partitioned(api, mut chrome, n.flipped).is_some()
+    s.ok(
+        "the changelog read as the shell reads it (a credentialless frame) after a signed-in frame of the same fragment: it reads as a stranger (me(), and its operation call not the person's), and their frame session is untouched: a frame opened after still signs in on it",
+        live && anonymous && kept,
+        js.obj([("live", js.of(live)), ("op", js.of(op)), ("kept", js.of(kept))]),
+    )
+    // the changelog first, then a signed-in frame: the changelog opened
+    // after it is still a stranger's, handed nothing of theirs
+    if in_chrome_partitioned(api, mut chrome, n.flipped) is .Some(cookie) {
+        chrome.delete_cookie(shell, cookie)?
+    }
+    in_chrome_changelog(api, n, shell, mut chrome, "cb1")?
+    let (before, _) = in_chrome_stranger(shell, wait, owner_id, s, mut chrome, "?cb1")
+    fragment.e2e.lanes.isolation.frame(mut chrome, shell, in_chrome_pane(platform, n, "pb1"))?
+    let signed = fragment.e2e.lanes.isolation.frame_says(s, mut chrome, shell, "?pb1", "me:$owner_id", wait)
+    in_chrome_changelog(api, n, shell, mut chrome, "cb2")?
+    let (after, op) = in_chrome_stranger(shell, wait, owner_id, s, mut chrome, "?cb2")
+    s.ok(
+        "the changelog first, then a signed-in frame of the same fragment: that frame signs in, and the changelog opened after it still reads as a stranger, handed nothing of theirs",
+        before && signed && after && in_chrome_partitioned(api, mut chrome, n.flipped).is_some(),
+        js.obj([("before", js.of(before)), ("signed", js.of(signed)), ("op", js.of(op))]),
+    )
+    // and nothing at the fragment's origin expires a frame session for a
+    // view as a stranger: the changelog changes no cookie of anyone's
+    let asked = fragment.e2e.lanes.isolation.as_browser(api, "GET", api.site_url(n.flipped, "__anonymous?return=%2F"), "iframe", "cross-site", "")?
+    let expires = cookie_line(asked, "fragment_frame")
+    s.ok(
+        "no answer of a fragment's origin expires a frame session to show it as a stranger (no `__anonymous`): the changelog changes no cookie of the person's",
+        expires.is_empty(),
+        js.obj([("status", js.of(asked.status)), ("expires", js.of(!expires.is_empty()))]),
+    )
+
+    // ---- a fragment shared with the guest, in the guest's page
+    chrome.set_cookie("$platform/", "fragment_session", guest_session)?
+    let theirs_page = platform_page(mut chrome, api, SIGNED_IN)?
+    fragment.e2e.lanes.isolation.frame(mut chrome, theirs_page, in_chrome_mint(platform, n.shared))?
+    let me = fragment.e2e.lanes.isolation.frame_says(s, mut chrome, theirs_page, in_chrome_host(n.shared), "me:$guest_id", wait)
+    let op = me && fragment.e2e.lanes.isolation.frame_says(s, mut chrome, theirs_page, in_chrome_host(n.shared), "op:$guest_id", wait)
+    s.ok(
+        "a fragment shared with the person frames signed in as them, asking nothing",
+        me && op,
+        (chrome.eval_in_frame(theirs_page, in_chrome_host(n.shared), "document.body.innerText") ?? std.json.Value.Null),
+    )
+    s.ok(
+        "a member shared in (a viewer) gets their own email from me({ email: true })",
+        fragment.e2e.lanes.isolation.frame_says(s, mut chrome, theirs_page, in_chrome_host(n.shared), "me:$guest_id email:$guest_email", wait),
+        (chrome.eval_in_frame(theirs_page, in_chrome_host(n.shared), "document.body.innerText") ?? std.json.Value.Null),
+    )
+
+    // ---- signed out: a public fragment frames as a stranger sees it
+    chrome.set_cookie("$platform/", "fragment_session", "signed-out")?
+    let home = platform_page(mut chrome, api, SIGNED_OUT)?
+    fragment.e2e.lanes.isolation.frame(mut chrome, home, api.site_url(n.open, ""))?
+    let shown = fragment.e2e.lanes.isolation.frame_says(s, mut chrome, home, in_chrome_host(n.open), "inside open", wait) && fragment.e2e.lanes.isolation.frame_says(s, mut chrome, home, in_chrome_host(n.open), "me:anon:", wait)
+    let shown = shown && fragment.e2e.lanes.isolation.frame_says(s, mut chrome, home, in_chrome_host(n.open), "email:none", wait)
+    s.ok(
+        "a public fragment frames for someone signed out, as a stranger sees it, with no mint (and me({ email: true }) no email)",
+        shown,
+        (chrome.eval_in_frame(home, in_chrome_host(n.open), "document.body.innerText") ?? std.json.Value.Null),
+    )
+    fragment.e2e.lanes.isolation.frame(mut chrome, home, in_chrome_mint(platform, n.open))?
+    let told = fragment.e2e.lanes.isolation.frame_says(s, mut chrome, home, "auth/frame?name=${n.open}", "signed out", wait)
+    let why = in_chrome_heard(platform, wait, mut chrome, home, n.open, "signed-out")
+    s.ok("signed out, the mint's frame asks them to sign in, and the page around it hears why", told && why, (chrome.eval(home, "JSON.stringify(heard)") ?? std.json.Value.Null))
+    chrome.screenshot(home, paths.join(s.scratch, "frames-signed-out.png"))?
+
+}

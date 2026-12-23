@@ -1,0 +1,508 @@
+/// The usage ledger's public wire types (docs/ledger.md): what the shell
+/// and the CLI read (`LedgerStatus`, an org's `OrgLedgerStatus`) and what
+/// operators, Stripe's hooks, fragment owners and an org's billing admins
+/// send (credit, plans, seats, overdrafts, caps, an org's budget).
+/// Money is integer micro-dollars. The ledger's state machine is
+/// `fragment_core::ledger`; the platform's own inner routes (meter, the
+/// gate's questions) are its types, not these.
+namespace fragment.proto.ledger
+
+/// A person's plan (docs/cloudflare-v1.md, decision 25). A guest signs in
+/// free and uses what is shared with them: no agents, no AI, no computer,
+/// and nothing billed to them. A seat includes credit each month; the
+/// $200 seat's computer is always on, its awake time not metered.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum Plan {
+    Guest,
+    /// $50 of credit included, a computer that sleeps: an operator's comp,
+    /// or a deployment's default plan; not sold (Paul, 2026-10-15).
+    Seat,
+    /// $200 a month, $100 of credit included, an always-on computer: the
+    /// one seat sold.
+    SeatAlwaysOn,
+}
+
+/// A seat's state, as its payment provider reports it (Stripe, later).
+/// It means nothing on a guest's ledger.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum SeatState {
+    Active,
+    /// A payment failed and is being retried: the seat keeps this month's
+    /// credit, and next month's waits until it is active again.
+    PastDue,
+    /// The seat ended: agents stop; fragments keep serving on credit.
+    Canceled,
+}
+
+/// What a person's money still lets happen (decision 27).
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(tag: "standing", rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case", tag: "standing")
+pub enum Standing {
+    /// Agents run, AI steps run, fragments take writes.
+    Ok,
+    /// No agent turns, no wakes, no AI steps; fragments still take writes.
+    AgentsStopped { why: Why },
+    /// The person's fragments serve but take no writes, and agents stop.
+    ReadOnly { why: Why },
+}
+
+/// Why a standing is short of `Ok`, for the shell to say.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum Why {
+    /// A guest has no agents.
+    Guest,
+    /// The seat was canceled.
+    SeatCanceled,
+    /// The balance is zero or less.
+    NoCredit,
+    /// The balance reached the overdraft, and has not been above zero since.
+    Overdrawn,
+}
+
+/// One fragment's spend this month on its owner's ledger, and its cap.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct FragmentSpend {
+    pub fragment: str,
+    pub spent_micros: i64,
+    pub cap_micros: i64,
+}
+
+/// A person's ledger now (`GET /api/ledger`). The balance is the included
+/// credit left this month plus the purchased credit left (negative while
+/// the person owes). Its fields are the wire a shipped CLI parses: none
+/// goes, and none changes its type.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct LedgerStatus {
+    pub plan: Plan,
+    pub seat: SeatState,
+    /// The UTC month, `YYYY-MM`.
+    pub month: str,
+    pub balance_micros: i64,
+    pub included_micros: i64,
+    /// This month's included credit, as granted (it expires at the month's end).
+    pub included_granted_micros: i64,
+    pub purchased_micros: i64,
+    /// What calls running now hold: always 0 since nothing is held before
+    /// a call (decision 62); kept for the CLIs and pages that read it.
+    pub reserved_micros: i64,
+    /// What may still be charged before the person's fragments go
+    /// read-only: the balance plus the overdraft's room (0 once
+    /// read-only). Agents stop at zero, before it.
+    pub available_micros: i64,
+    pub overdraft_micros: i64,
+    pub standing: Standing,
+    /// The price book's version this ledger charges with.
+    pub price_book: u32,
+    /// This month's spend by fragment, the largest first (a bounded list).
+    pub fragments: Vec<FragmentSpend>,
+}
+
+/// Credit granted: bought (Stripe's hook), or given by an operator. Once
+/// per `id` (Stripe's payment id, or the operator's command id).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct GrantCredit {
+    pub id: str,
+    pub micros: i64,
+    /// Who granted it: an operator's identity, or `stripe`.
+    pub by: str,
+    /// Why, for people reading the ledger later.
+    pub why: str,
+}
+
+/// A person's plan, set by an operator (and by Stripe's hook, later).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct SetPlan {
+    pub id: str,
+    pub plan: Plan,
+}
+
+/// A seat's state, from its payment provider's hook. Hooks arrive out of
+/// order, so each names its place in the seat's own order (`seq`, from 1:
+/// Stripe's event time in ms, later), and a change older than the last
+/// one applied changes nothing.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct SetSeat {
+    pub id: str,
+    pub seat: SeatState,
+    pub seq: u64,
+}
+
+/// How far below zero a person's fragments keep taking writes (an
+/// operator's; $2 until set).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct SetOverdraft {
+    pub id: str,
+    pub micros: i64,
+}
+
+/// A fragment's monthly cap, set by its owner on the owner's ledger
+/// (decision 26). `None` goes back to the default ($5).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct SetFragmentCap {
+    pub id: str,
+    pub fragment: str,
+    pub micros: Option<i64>,
+}
+
+/// `PUT /api/f/<name>/cap` (the fragment's owner): its monthly cap, in
+/// micro-dollars, or `None` for the default. The path names the fragment;
+/// `id` makes the change once (the same id again changes nothing).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct PutCap {
+    pub id: str,
+    pub micros: Option<i64>,
+}
+
+/// `POST /api/ledger/org:<org>/budget` (an operator's): what the org's
+/// fragments may spend a month before their AI steps stop (decision 68),
+/// in micro-dollars; zero until set. `id` makes the change once.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct OrgBudget {
+    pub id: str,
+    pub micros: i64,
+}
+
+/// An org's ledger now (`GET /api/orgs/<org>/ledger`; decision 66): the
+/// credit operators gave it, with no plan, seat, included credit or
+/// overdraft, and the month's budget beside what its fragments spent.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct OrgLedgerStatus {
+    pub org: str,
+    /// The UTC month, `YYYY-MM`.
+    pub month: str,
+    pub balance_micros: i64,
+    pub budget_micros: i64,
+    /// What its fragments were charged this month, all of them.
+    pub spent_micros: i64,
+    pub standing: Standing,
+    pub price_book: u32,
+    /// This month's spend by fragment, the largest first (a bounded list).
+    pub fragments: Vec<FragmentSpend>,
+}
+
+/// The most items one quote prices, and the most calls one item counts:
+/// a plan an agent describes in one sentence, and a loop's whole run. Its
+/// total is bounded below `i64::MAX` with the price book's largest row
+/// (`fragment_core::price::CHARGE_MAX`; held there).
+pub const QUOTE_ITEMS_MAX: u64 = 64
+pub const QUOTE_CALLS_MAX: u64 = 1_000_000
+
+/// `POST /api/ledger/quote` (FIN-448): what a job plans to use, each item
+/// priced as the ledger would charge it, and the payer's ledger beside it.
+/// It reads and changes nothing.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct QuoteAsk {
+    pub items: Vec<Planned>,
+}
+
+/// One planned use: `calls` calls (absent, one), each using what it says.
+/// Told apart by the field it names: `key`, `model` or `usage`. Read as
+/// its fields (`PlannedFields`), not as serde's untagged reading, which
+/// buffers each item to try every kind: about 6 KB more of the cell's Wasm.
+@derive(Eq)
+pub enum Planned {
+    Key(PlannedKey),
+    Model(PlannedModel),
+    Usage(PlannedUsage),
+}
+
+impl std.Json for Planned {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Key(p) => PlannedKey.to_json(p, mut out, mut at),
+            .Model(p) => PlannedModel.to_json(p, mut out, mut at),
+            .Usage(p) => PlannedUsage.to_json(p, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Planned.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let fields = PlannedFields.from_json_at(bytes, mut at, depth)?
+        Planned.from_planned_fields(fields) catch { e => fail js.refused(start, e.says) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an item")
+    }
+}
+
+impl shape.Serde for Planned {
+    fn write_json(x: Self, mut w: shape.Writer) {
+        match x {
+            .Key(p) => p.write_json(mut w),
+            .Model(p) => p.write_json(mut w),
+            .Usage(p) => p.write_json(mut w),
+        }
+    }
+    fn read_json(mut r: shape.Reader) -> Self {
+        let fields: PlannedFields = shape.Serde.read_json(mut r)
+        Planned.from_planned_fields(fields) catch { e => {
+            r.refuse(e.says)
+            Planned.Key(PlannedKey { key: "", units: .None, calls: .None })
+        } }
+    }
+}
+
+/// A `Planned` as it is read: every kind's fields, flat, none unknown.
+@derive(shape.Serde)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct PlannedFields {
+    priv key: Option<str>,
+    priv units: Option<u64>,
+    priv model: Option<str>,
+    priv input: Option<u64>,
+    priv cached_input: Option<u64>,
+    priv cache_write: Option<u64>,
+    priv output: Option<u64>,
+    priv usage: Option<std.json.Value>,
+    priv calls: Option<u64>,
+}
+
+impl std.Json for PlannedFields {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("key", x.key)
+        o.field("units", x.units)
+        o.field("model", x.model)
+        o.field("input", x.input)
+        o.field("cachedInput", x.cached_input)
+        o.field("cacheWrite", x.cache_write)
+        o.field("output", x.output)
+        o.field("usage", x.usage)
+        o.field("calls", x.calls)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        PlannedFields.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = PlannedFields {
+            key: f.need("key")?,
+            units: f.need("units")?,
+            model: f.need("model")?,
+            input: f.need("input")?,
+            cached_input: f.need("cachedInput")?,
+            cache_write: f.need("cacheWrite")?,
+            output: f.need("output")?,
+            usage: f.maybe_value("usage")?,
+            calls: f.need("calls")?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("PlannedFields")
+    }
+}
+
+/// The kind its one name says, with that kind's fields alone.
+priv fn Planned.from_planned_fields(move f: PlannedFields) -> Planned fails { base.Oops } {
+    let PlannedFields { key, units, model, input, cached_input, cache_write, output, usage, calls } = f
+    let no_tokens = input.is_none() && cached_input.is_none() && cache_write.is_none() && output.is_none()
+    let no_units = units.is_none()
+    match move (key, model, usage) {
+        (.Some(key), .None, .None) if no_tokens => Planned.Key(PlannedKey { key, units, calls }),
+        (.None, .Some(model), .None) if no_units => {
+            let (input, cached_input, cache_write, output) = (input ?? 0, cached_input ?? 0, cache_write ?? 0, output ?? 0)
+            Planned.Model(PlannedModel { model, input, cached_input, cache_write, output, calls })
+        }
+        (.None, .None, .Some(usage)) if no_units && no_tokens => Planned.Usage(PlannedUsage { usage, calls }),
+        _ => fail base.oops("an item names one of `key` (with `units`), `model` (with its tokens) or `usage`, and `calls`"),
+    }
+}
+
+/// Calls on a vendor's unit, by the book's name for it (`elevenlabs:character`,
+/// `perplexity:call`: `fragment_core::catalog::Charge`). `units` are each
+/// call's, in that unit: what its vendor's answer counts (speech's
+/// characters, Grok's ticks), which its item must say; a call's one
+/// (absent, one). They are not cut to one call's most, so a job's whole
+/// count may be one item.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct PlannedKey {
+    pub key: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub units: Option<u64>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub calls: Option<u64>,
+}
+
+/// Calls on a model, by a name the model route takes (`cheap`, `medium`,
+/// `vision`, `fallback`, or a slot's model's id) or the book's id for it
+/// (a decision's `@cf/…/clef-flash`), each with these tokens (absent,
+/// none).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct PlannedModel {
+    pub model: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub input: u64,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub cached_input: u64,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub cache_write: u64,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub output: u64,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub calls: Option<u64>,
+}
+
+/// Anything else the book prices, as a meter counts it: one ledger row's
+/// usage (`fragment_core::price::Usage`, as the ledger queue carries it:
+/// `{"kind": "awake", "instance": "2vcpu-6gib", "ms": 3600000}`).
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct PlannedUsage {
+    pub usage: std.json.Value,
+    @shape.Serde(default: true, omit_empty: true)
+    pub calls: Option<u64>,
+}
+
+impl std.Json for PlannedUsage {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("usage", x.usage)
+        o.field_if(x.calls.is_some(), "calls", x.calls)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        PlannedUsage.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = PlannedUsage {
+            usage: f.value("usage")?,
+            calls: f.need("calls")?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("PlannedUsage")
+    }
+}
+
+/// The answer: each item's charge, in the order asked, their total, and
+/// the payer's ledger as `GET /api/ledger` reads it.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Quote {
+    pub items: Vec<Quoted>,
+    /// The priced items' charges together; an unknown item adds nothing.
+    pub total_micros: i64,
+    /// What may still be spent before the payer's agents stop (decision
+    /// 27): the balance (this month's included credit left and the
+    /// purchased credit left), never below zero.
+    pub left_micros: i64,
+    pub ledger: LedgerStatus,
+}
+
+/// One item's quote: its charge, or why it has none (never a guess).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Quoted {
+    /// What the book names it: a key's or a part's name, a model's id (a
+    /// route's name resolved), or a usage's kind.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub priced_as: Option<str>,
+    /// One call's charge, as the ledger charges its row: list × (1 + fee)
+    /// × (1 + margin), rounded up once.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub each_micros: Option<i64>,
+    pub calls: u64,
+    /// `calls` × `eachMicros`.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub charge_micros: Option<i64>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub unknown: Option<Unquoted>,
+}
+
+/// Why an item has no charge.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum Unquoted {
+    /// The book prices nothing of its name here (a key the deployment does
+    /// not offer, a model no slot runs), or the route refuses it (`high`).
+    NoPrice,
+    /// A part's calls, whose units (more than one a call) its item does
+    /// not say.
+    NoUnits,
+    /// No usage a meter counts (a misspelt kind, a name not printable, a
+    /// count past any one row's).
+    Invalid,
+    /// One call's charge past any one row's (`CHARGE_MAX`).
+    TooLarge,
+}
+
+/// One agent's use of one provider in a month: its calls the provider
+/// answered through a computer's swap, and what they were charged (an
+/// operator key's, as the swap priced it; zero for a connection or an own
+/// key, which are counted, never charged).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct ProviderUse {
+    pub provider: str,
+    /// The agent fragment.
+    pub agent: str,
+    pub calls: u64,
+    pub micros: i64,
+}
+
+/// `GET /api/ledger/uses[/{YYYY-MM}]`: a month's uses of the deployment's
+/// providers by a person's agents (docs/ledger.md, "Usage").
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct LedgerUses {
+    /// `YYYY-MM`, UTC.
+    pub month: str,
+    pub uses: Vec<ProviderUse>,
+}

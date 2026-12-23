@@ -1,0 +1,239 @@
+/// A message's files: those its owner sends, kept as this chat's blobs, and
+/// a reply's, sent as Telegram shows each.
+namespace telegram
+
+// The most of a file the Bot API hands a bot (`getFile`): Telegram's own
+// bound, below what a person may attach in the chat
+// (docs/chat-records.md, "Attachments").
+const FILE_MAX: i64 = 20 * 1024 * 1024
+// A file's name and type, in UTF-8 bytes: the most an agent's bridge
+// takes of an attachment's (images/bridge records.rs `attachment`), past
+// which it drops the whole message.
+const FILE_NAME_MAX_BYTES: u64 = 200
+const FILE_TYPE_MAX_BYTES: u64 = 100
+// What a bot may send (Bot API): a file of at most 50 MB, a photo of at
+// most 10 MB; a photo is a JPEG, PNG or WebP, which Telegram shows in the
+// chat (compressed, as it shows every photo). A voice message is Ogg Opus,
+// played in the chat as one. MP3 and M4A, all Telegram's player takes
+// (`sendAudio`), go to it, as Hermes' own Telegram adapter sends them
+// (its `send_voice`), since an MP3 "renders broken" as a voice message
+// (its tools/tts_tool.py, `OPUS_VOICE_PLATFORMS`). Other audio (a WAV, a
+// FLAC: Telegram plays neither), and anything else, goes as a document,
+// its name and type kept.
+const SEND_MAX: i64 = 50 * 1024 * 1024
+const PHOTO_MAX: i64 = 10 * 1024 * 1024
+
+/// `s` cut to at most `max` UTF-8 bytes, whole characters only.
+fn within(s: str, max: u64) -> str {
+    let to = 0u64
+    // bounded: one pass over `s`, stopping at `max`
+    while to < s.len() {
+        let n = std.text.decode_char(s, to).len
+        if to + n > max { break }
+        to += n
+    }
+    s[..to].clone()
+}
+
+/// A size in Telegram's own unit (its bound is "20 MB").
+fn mb(bytes: i64) -> str { "${(bytes + 1024 * 1024 - 1) / (1024 * 1024)} MB" }
+
+// What its owner is told of a file that did not reach their agent, and
+// what to do instead.
+const NOT_TAKEN: str = "That file didn't reach your agent. Try sending it again, or attach it in your agent's chat in Finite."
+
+fn too_big(size: Option<i64>) -> str {
+    "That file is ${match size { .Some(n) => mb(n), .None => "too big" }}: your agent takes files up to ${mb(FILE_MAX)} from Telegram. Send a smaller one, or attach it in your agent's chat in Finite."
+}
+
+/// A file as Telegram describes it.
+struct Sending { id: str, size: Option<i64>, name: str, kind: str }
+
+fn valid(f: std.json.Value) -> bool {
+    let id = applib.word(f, "file_id") ?? return false
+    !id.is_empty() && app.units(id) <= 256
+}
+
+/// A media type, as it is written before its parameters.
+fn bare_type(f: std.json.Value, key: str) -> str {
+    let said = applib.word(f, key) ?? return ""
+    let to = app.find(said, ";") ?? said.len()
+    std.text.ascii_lower_str(app.trim(said[..to]))
+}
+
+/// The file a message carries, as Telegram describes it, or none: a photo
+/// (the largest of its sizes, which Telegram lists smallest first, that a
+/// bot may fetch; all of them JPEGs), a voice message (Ogg Opus by default,
+/// typed within the audio types the chat serves and transcribes), or a
+/// document, video or audio file (an animation comes as a document too). A
+/// video message, a sticker and the rest are no file here.
+fn file_of(m: std.json.Value) -> Option<Sending> {
+    let (best, least): (std.json.Value, std.json.Value) = (.Null, .Null)
+    for p in js.items(js.at(m, "photo")) {
+        if !valid(p) { continue }
+        least = p.clone()
+        if !((js.at(p, "file_size").as_f64() ?? 0.0) > FILE_MAX.to_f64()) { best = p.clone() }
+    }
+    if best.is_null() { best = least }
+    if !best.is_null() { return .Some(sending(best, "photo.jpg", "image/jpeg")) }
+    let voice = js.at(m, "voice")
+    if valid(voice) {
+        let (ext, kind) = match bare_type(voice, "mime_type") {
+            "audio/mp4" => ("m4a", "audio/mp4"),
+            "audio/mpeg" => ("mp3", "audio/mpeg"),
+            "audio/webm" => ("webm", "audio/webm"),
+            "audio/wav" => ("wav", "audio/wav"),
+            _ => ("ogg", "audio/ogg"),
+        }
+        return .Some(sending(voice, "voice.$ext", kind))
+    }
+    for (key, name, kind) in [("document", "file", "application/octet-stream"), ("video", "video.mp4", "video/mp4"), ("audio", "audio.mp3", "audio/mpeg")] {
+        let f = js.at(m, key)
+        if !valid(f) { continue }
+        // a name cut to its bound, never mid-character; a type past its bound
+        // is no type Telegram should send, so the kind's own stands
+        let said = std.text.ascii_lower_str(app.trim(applib.word(f, "mime_type") ?? ""))
+        let its = within(app.trim(applib.word(f, "file_name") ?? ""), FILE_NAME_MAX_BYTES)
+        return .Some(sending(f, if its.is_empty() { name } else { its }, if said.is_empty() || said.len() > FILE_TYPE_MAX_BYTES { kind } else { said }))
+    }
+    .None
+}
+
+fn sending(f: std.json.Value, name: str, kind: str) -> Sending {
+    Sending { id: applib.word(f, "file_id") ?? "", size: whole(f, "file_size"), name: name.clone(), kind: kind.clone() }
+}
+
+@derive(app.Shape) struct Attached { sha256: str, size: i64, @app.Shape(rename: "type") kind: str, name: str }
+@derive(app.Shape) struct FileId { file_id: str }
+
+/// Telegram's own path for a file (`getFile`'s `file_path`): a few
+/// segments of plain characters, nothing that climbs out.
+fn path_ok(path: str) -> bool {
+    let (slashes, run, before) = (0u64, 0u64, 0u8)
+    for c in std.bytes.of_str(path) {
+        if c == 46 && before == 46 { return false }
+        before = c
+        if c == 47 {
+            if run == 0 { return false }
+            slashes += 1
+            run = 0
+            continue
+        }
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 46 || c == 45) { return false }
+        run += 1
+    }
+    run > 0 && slashes <= 3
+}
+
+/// Why a file did not come: Telegram's bound, or anything else, said so.
+enum Missed { Big, Lost }
+
+/// Its owner's file, kept as one of this chat's blobs, as a file attached
+/// in the chat is (`job.fetch`'s `keep`: the platform hashes and stores
+/// it, at most what a person may attach).
+fn keep(job: app.Job, api: str, f: Sending) -> Attached needs { app.Host } fails { Missed } {
+    let got = (try telegram(job, api, "getFile", .Body(app.json(FileId { file_id: f.id.clone() })))).ok() ?? fail .Lost
+    if !got.ok {
+        if got.says(["too big"]) { fail .Big }
+        fail .Lost
+    }
+    let path = applib.word(got.result, "file_path") ?? fail .Lost
+    if !path_ok(path) { fail .Lost }
+    // past what a person may attach here, or Telegram never answered whole
+    let r = (try job.fetch(app.Fetch { url: "$api/file/bot{{TELEGRAM_BOT_TOKEN}}/$path", keep: true, kind: .Some(f.kind.clone()) })).ok() ?? fail .Lost
+    if !r.ok() { fail .Lost }
+    let blob = r.blob.clone() ?? fail .Lost
+    Attached { sha256: blob.sha256, size: blob.size, kind: f.kind.clone(), name: f.name.clone() }
+}
+
+/// A type a form carries as it is (the platform's `multipart::header_safe`):
+/// one with parameters goes as its type alone.
+fn media_type(s: str) -> bool {
+    let (run, halves) = (0u64, 1u64)
+    for c in std.bytes.of_str(s) {
+        if c == 47 {
+            if run == 0 { return false }
+            halves += 1
+            run = 0
+            continue
+        }
+        let plain = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || std.bytes.of_str("!#$$&^_.+-").any({ k => k == c })
+        if !plain { return false }
+        run += 1
+    }
+    run > 0 && halves == 2
+}
+
+/// A reply's file as `send_file` sends it.
+struct Outgoing { sha256: str, size: i64, name: str, kind: str }
+
+/// A reply's file as it goes, or none: one of this chat's blobs (the agent
+/// uploaded it here), named within what a form carries (no control
+/// characters, at most FILE_NAME_MAX_BYTES), typed as a form carries a type,
+/// else as bytes.
+fn outgoing(a: std.json.Value) -> Option<Outgoing> {
+    let sha256 = applib.word(a, "sha256") ?? return .None
+    let size = whole(a, "size") ?? return .None
+    if sha256.len() != 64 || size < 0 { return .None }
+    for c in std.bytes.of_str(sha256) { if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return .None } }
+    let name = within(app.trim(applib.seen_only(applib.word(a, "name") ?? "")), FILE_NAME_MAX_BYTES)
+    let said = bare_type(a, "type")
+    .Some(Outgoing { sha256, size, name: if name.is_empty() { "file" } else { name }, kind: if media_type(said) && said.len() <= FILE_TYPE_MAX_BYTES { said } else { "application/octet-stream" } })
+}
+
+/// How a reply's file goes (Bot API): its method and its form's field.
+fn sends_as(f: Outgoing) -> (str, str) {
+    match f.kind {
+        "image/jpeg" | "image/png" | "image/webp" => if f.size <= PHOTO_MAX { ("sendPhoto", "photo") } else { ("sendDocument", "document") },
+        "audio/ogg" | "audio/opus" => ("sendVoice", "voice"),
+        "audio/mpeg" | "audio/mp3" | "audio/mp4" | "audio/m4a" | "audio/x-m4a" => ("sendAudio", "audio"),
+        _ => ("sendDocument", "document"),
+    }
+}
+
+/// What became of a reply's file: `Sent` (its message's id, or none), or
+/// why it did not go (`Big`: past what a bot sends; `Unpaired`: its account
+/// no longer the one paired; `Lost`: anything else, Telegram's refusal or a
+/// step that failed).
+enum Carried { Sent(Option<i64>), Big, Unpaired, Lost }
+
+/// One of a reply's files, sent to the paired chat from this chat's blobs:
+/// an image within a photo's bound as a photo, Ogg Opus as a voice
+/// message, MP3 and M4A as an audio file, anything else as a document;
+/// one Telegram will not take as its kind (a photo too wide, a voice
+/// message its account takes from no bot) goes as a document, its name
+/// and type kept. Each send comes after a look that its account is still
+/// paired; no chat action ("sending a voice message…") comes before it,
+/// since a fetch answered 429 or 5xx is retried and would hold the file
+/// back. A reply's first message (no words before it) answers `message`.
+fn send_file(job: app.Job, api: str, paired: Theirs, f: Outgoing, message: Option<i64>) -> Carried needs { app.Host } fails { base.Oops } {
+    if f.size > SEND_MAX { return .Big }
+    let fields: Vec<(str, str)> = [("chat_id", "${paired.chat}")]
+    // a form's fields are text: its answer's, as JSON
+    if answering(message) is .Some(a) { fields.push(("reply_parameters", app.json(a))) }
+    let (method, field) = sends_as(f)
+    // bounded: at most its kind's send, then a document's
+    for _ in 0..2 {
+        if !still_paired(job, paired)? { return .Unpaired }
+        let form = app.Form { fields: fields.clone(), field: field.clone(), blob: f.sha256.clone(), name: f.name.clone(), kind: .Some(f.kind.clone()) }
+        let sent = (try telegram(job, api, method, .Form(form))).ok() ?? return .Lost
+        if sent.ok { return .Sent(sent.id()) }
+        if sent.status == 413 || sent.says(["too big", "too large"]) { return .Big }
+        // a file Telegram will not take as its kind goes as a document; any
+        // other refusal (the chat unreachable, the bot refused) ends it
+        if method == "sendDocument" || sent.status != 400 || sent.no_fallback() { return .Lost }
+        method = "sendDocument"
+        field = "document"
+    }
+    .Lost
+}
+
+/// What its owner is told of a reply's file that did not reach Telegram:
+/// where it is.
+fn not_sent(f: Option<Outgoing>, big: bool) -> str {
+    let place = "it's in your agent's chat in Finite."
+    let .Some(file) = f else { return "A file didn't come through here: $place" }
+    let it = "“${file.name}”"
+    if !big { return "$it didn't come through here: $place" }
+    if file.size > SEND_MAX { "$it is ${mb(file.size)}, more than a Telegram bot can send (${mb(SEND_MAX)}): $place" } else { "$it is too big for Telegram: $place" }
+}

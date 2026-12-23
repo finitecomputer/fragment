@@ -1,0 +1,142 @@
+/// A quote (FIN-448; docs/ledger.md, "A quote"): what a planned job would
+/// be charged, so an agent can say "about $4.80, and you have $95 left this
+/// month" before it starts. Each item is priced as the ledger prices a row
+/// (`row_charge`, the one function both call) with the book the answering
+/// release charges with (`Config::book`), so a quote reads whatever keys and
+/// units the book has (`Catalog::key_prices`) and copies no price. A name the
+/// book does not price is said to be unknown, never guessed. A quote holds
+/// and keeps nothing.
+namespace fragment.core.ledger.quote
+
+// a quote's total fits an i64: its items, each at most its calls of the largest row
+priv const HOLDS_1: () = { assert fragment.proto.ledger.QUOTE_ITEMS_MAX.to_i64() <= i64.MAX / fragment.core.price.limits.CHARGE_MAX / fragment.proto.ledger.QUOTE_CALLS_MAX.to_i64() }
+
+/// Why a quote is refused whole (400): its items are not one a person
+/// plans.
+@derive(Copy, Eq)
+pub enum QuoteFault {
+    /// More than `QUOTE_ITEMS_MAX` items.
+    TooMany,
+    /// An item's `calls` is 0 or more than `QUOTE_CALLS_MAX`.
+    Calls,
+}
+
+impl Show for QuoteFault {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .TooMany => out.push("a quote prices at most ${fragment.proto.ledger.QUOTE_ITEMS_MAX} items"),
+            .Calls => out.push("an item's calls are 1 to ${fragment.proto.ledger.QUOTE_CALLS_MAX} (absent, one)"),
+        }
+    }
+}
+
+/// An item's calls: absent, one.
+priv fn calls_of(item: fragment.proto.ledger.Planned) -> Option<u64> {
+    match item {
+        .Key(k) => k.calls,
+        .Model(m) => m.calls,
+        .Usage(u) => u.calls,
+    }
+}
+
+/// Whether `items` are a quote's: at most `QUOTE_ITEMS_MAX`, each of 1 to
+/// `QUOTE_CALLS_MAX` calls. Checked before the payer's ledger is asked.
+pub fn check(items: [fragment.proto.ledger.Planned]) fails { QuoteFault } {
+    if items.len() > fragment.proto.ledger.QUOTE_ITEMS_MAX {
+        fail QuoteFault.TooMany
+    }
+    if !items.all({ i => calls_of(i).map_or(true, { move c => c >= 1 && c <= fragment.proto.ledger.QUOTE_CALLS_MAX }) }) {
+        fail QuoteFault.Calls
+    }
+}
+
+/// What `items` would be charged on a ledger of `plan`, priced with `book`,
+/// a model named by the route's names resolved by `models` as the model
+/// route resolves them, a key's units said where they are `counted`
+/// (`Catalog::counted`: a vendor's number, its ticks or characters): each
+/// item's quote, in order, and the priced ones' total. `items` pass
+/// `check` first.
+pub fn quote(items: [fragment.proto.ledger.Planned], book: fragment.core.price.book.PriceBook, models: fragment.core.models.Models, plan: fragment.proto.ledger.Plan, counted: [str]) -> (Vec<fragment.proto.ledger.Quoted>, i64) {
+    assert (try check(items)).is_ok() // a quote's items are checked before they are priced
+    let quoted: Vec<fragment.proto.ledger.Quoted> = seq.map(items, { item => quote_one(item, book, models, plan, counted) })
+    let total = 0i64
+    for q in quoted {
+        total += q.charge_micros ?? 0
+    }
+    (quoted, total)
+}
+
+priv fn quote_one(item: fragment.proto.ledger.Planned, book: fragment.core.price.book.PriceBook, models: fragment.core.models.Models, plan: fragment.proto.ledger.Plan, counted: [str]) -> fragment.proto.ledger.Quoted {
+    let calls = (calls_of(item) ?? 1)
+    let usage = match (try usage_of(item, models, counted)) {
+        .Ok(usage) => usage,
+        .Err(none) => return unknown(none.priced_as, calls, none.why),
+    }
+    let priced_as = Option<str>.Some(name_of(usage))
+    // a quote names no computer: none a $200 seat covers (`super::covers`)
+    match (try fragment.core.ledger.row_charge(usage, false, book, plan)) {
+        .Ok((_, each)) => {
+            // QUOTE_CALLS_MAX × CHARGE_MAX fits an i64
+            let charge = each * base.must(nums.to_i64(calls), "a quote's calls fit an i64")
+            fragment.proto.ledger.Quoted { priced_as, each_micros: .Some(each), calls, charge_micros: .Some(charge), unknown: .None }
+        }
+        .Err(.NoPrice) => unknown(priced_as, calls, fragment.proto.ledger.Unquoted.NoPrice),
+        .Err(.Invalid(_)) => unknown(priced_as, calls, fragment.proto.ledger.Unquoted.Invalid),
+        .Err(.TooLarge) => unknown(priced_as, calls, fragment.proto.ledger.Unquoted.TooLarge),
+    }
+}
+
+/// The quote of an item that has no price, and why.
+priv fn unknown(move priced_as: Option<str>, calls: u64, why: fragment.proto.ledger.Unquoted) -> fragment.proto.ledger.Quoted {
+    fragment.proto.ledger.Quoted { priced_as, each_micros: .None, calls, charge_micros: .None, unknown: .Some(why) }
+}
+
+/// Why an item is no usage, and the name it would be priced by.
+priv struct NoUsage {
+    priv priced_as: Option<str>,
+    priv why: fragment.proto.ledger.Unquoted,
+}
+
+/// One call of `item` as the ledger's row of it: a key's or a part's
+/// units, a model's tokens on the id its name runs (a route's name, as the
+/// model route reads it; else the book's id), or a usage as a meter counts
+/// it. Else why it is none.
+priv fn usage_of(item: fragment.proto.ledger.Planned, models: fragment.core.models.Models, counted: [str]) -> fragment.core.price.usage.Usage fails { NoUsage } {
+    match item {
+        .Key(k) => {
+            // a unit a vendor's answer counts (ticks, characters, credits)
+            // is quoted at the units said; a call, a call's one
+            let counted = seq.has(counted, k.key)
+            match (k.units, counted) {
+                (.None, true) => fail NoUsage { priced_as: .Some(k.key.clone()), why: fragment.proto.ledger.Unquoted.NoUnits },
+                (units, _) => fragment.core.price.usage.Usage.Key { key: k.key.clone(), units: (units ?? 1) },
+            }
+        }
+        .Model(m) => {
+            let id = match (try models.named(.Some(m.model.clone()), .None)) {
+                .Ok(named) => models.route(named).id(),
+                .Err(_) => m.model.clone(),
+            }
+            fragment.core.price.usage.Usage.Tokens { model: id, input: m.input, cached_input: m.cached_input, cache_write: m.cache_write, output: m.output }
+        }
+        // proto holds it as JSON (it cannot name a `Usage`, and the CLI's
+        // MCP tool reads a quote from a `Value`): read as text through the
+        // one decoder a usage has, not a second one over a `Value`
+        .Usage(u) => shape.decode<fragment.core.price.usage.Usage>(u.usage.encode()) catch { _ => fail NoUsage { priced_as: .None, why: fragment.proto.ledger.Unquoted.Invalid } },
+    }
+}
+
+/// What the book names a usage by: its key's or model's or instance's
+/// name, else its kind.
+priv fn name_of(usage: fragment.core.price.usage.Usage) -> str {
+    match usage {
+        .Key { key, .. } => key.clone(),
+        .Tokens { model, .. } => model.clone(),
+        .Awake { instance, .. } => instance.clone(),
+        other => {
+            let kind = js.at(shape.of(other), "kind")
+            base.must(kind.as_str(), "a usage has its kind").clone()
+        }
+    }
+}
+

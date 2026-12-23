@@ -1,0 +1,239 @@
+/// What a central directory's record says of its file: `ZipFileData`, its
+/// extra fields, and the ways a name is read.
+namespace fragment.formats.zip
+
+/// A central directory record's fixed part, at `at`.
+@derive(Copy)
+priv struct Central {
+    at: u64,
+    made_by: u16,
+    flags: u16,
+    method: u16,
+    time: u16,
+    date: u16,
+    crc32: u32,
+    compressed_size: u32,
+    size: u32,
+    name: u16,
+    extra: u16,
+    comment: u16,
+    external: u32,
+    offset: u32,
+}
+
+priv fn central_at(at: u64, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> Central fails { Error } {
+    let b = block(CENTRAL, at, read)?
+    Central {
+        at,
+        made_by: std.bytes.load_u16_le(b, 4),
+        flags: std.bytes.load_u16_le(b, 8),
+        method: std.bytes.load_u16_le(b, 10),
+        time: std.bytes.load_u16_le(b, 12),
+        date: std.bytes.load_u16_le(b, 14),
+        crc32: std.bytes.load_u32_le(b, 16),
+        compressed_size: std.bytes.load_u32_le(b, 20),
+        size: std.bytes.load_u32_le(b, 24),
+        name: std.bytes.load_u16_le(b, 28),
+        extra: std.bytes.load_u16_le(b, 30),
+        comment: std.bytes.load_u16_le(b, 32),
+        external: std.bytes.load_u32_le(b, 38),
+        offset: std.bytes.load_u32_le(b, 42),
+    }
+}
+
+/// The length of what follows the fixed part.
+priv fn fields_len(c: Central) -> u64 { c.name.to_u64() + c.extra.to_u64() + c.comment.to_u64() }
+
+/// The file it lists, its extra fields read.
+priv fn entry_of(c: Central, read: |u64, u64| -> Result<Vec<u8>, base.Oops>) -> Entry fails { Error } {
+    let fields: Vec<u8> = if fields_len(c) == 0 { [] } else {
+        exact(c.at + 46, fields_len(c), read)? ?? fail invalid("Variable-length field extends beyond file boundary")
+    }
+    let name = c.name.to_u64()
+    let entry = Entry {
+        name_raw: std.slice.to_vec(fields[..name]),
+        method: method_of(c.method),
+        modified: dos_time(c.date, c.time),
+        encrypted: c.flags & 1 != 0,
+        crc32: c.crc32,
+        compressed_size: c.compressed_size.to_u64(),
+        size: c.size.to_u64(),
+        system: (c.made_by >> 8).to_u8(),
+        external: c.external,
+        header_start: c.offset.to_u64(),
+    }
+    entry.apply_extra_fields(c, fields[name..name + c.extra.to_u64()])?
+    entry
+}
+
+/// The next `n` bytes of an extra field: past its end is an error of reading.
+priv fn need(x: [u8], at: u64, n: u64) fails { Error } {
+    if x.len() - at < n { fail Error { says: "i/o error: failed to fill whole buffer" } }
+}
+
+/// `ExtraFields::parse` and `apply_extra_fields`: the fields the crate knows
+/// are read, and any that is broken refuses the archive; only the zip64 sizes
+/// and the Unicode name say something here.
+priv fn Entry.apply_extra_fields(mut e: Entry, c: Central, x: [u8]) fails { Error } {
+    let at: u64 = 0
+    // the checksum a Unicode name must hold: the first name's
+    let name_crc: Option<u32> = .None
+    while x.len() - at >= 2 {
+        let id = std.bytes.load_u16_le(x, at)
+        if x.len() - at < 4 {
+            // padding, unless it is a field that is known
+            if known(id) is .Some(id) { fail invalid("Extra field $id header truncated") }
+            break
+        }
+        let n = std.bytes.load_u16_le(x, at + 2).to_u64()
+        at += 4
+        match id {
+            0x0001 => at = e.zip64(c, x, at, n)?,
+            0x000a => {
+                ntfs(x, at, n)?
+                at += 32
+            }
+            0x5455 => {
+                if n == 0 { fail invalid("Extended timestamp field is empty") }
+                need(x, at, std.num.min(n, 5) / 5 * 4 + 1)?
+                if x.len() - at < n { fail invalid("unexpected EOF in central header of Extended Timestamp extra field") }
+                at += n
+            }
+            0x6375 | 0x7075 => {
+                need(x, at, 5)?
+                if n < 5 { fail invalid("Unicode extra field is too small") }
+                need(x, at, n)?
+                if id == 0x7075 {
+                    let crc = name_crc ?? std.hash.crc32(e.name_raw)
+                    name_crc = .Some(crc)
+                    let text = x[at + 5..at + n]
+                    let is_text = (try std.bytes.validate_utf8(text)) is .Ok(_)
+                    // one made for another name, or that is no text, is left out
+                    if std.bytes.load_u32_le(x, at + 1) == crc && is_text { e.name_raw = std.slice.to_vec(text) }
+                }
+                at += n
+            }
+            _ => {
+                if x.len() - at < n { fail invalid("Extra field content truncated") }
+                at += n
+            }
+        }
+    }
+}
+
+/// The fields the crate knows, as it writes their numbers.
+priv fn known(id: u16) -> Option<str> {
+    match id {
+        0x0001 => .Some("0x0001"), // zip64
+        0x000a => .Some("0x000A"), // NTFS
+        0x5455 => .Some("0x5455"), // a timestamp
+        0x6375 => .Some("0x6375"), // a Unicode comment
+        0x7075 => .Some("0x7075"), // a Unicode path
+        0x9901 => .Some("0x9901"), // AES
+        0xa11e => .Some("0xA11E"), // an alignment
+        _ => .None,
+    }
+}
+
+/// The zip64 sizes and offset: each is there only when the record's own field
+/// is full. Answers where the field ends.
+priv fn Entry.zip64(mut e: Entry, c: Central, x: [u8], from: u64, n: u64) -> u64 fails { Error } {
+    let at = from
+    let got: [Option<u64>; 3] = [.None, .None, .None]
+    let fields = [c.size, c.compressed_size, c.offset]
+    for i in 0..3u64 {
+        if fields[i] != 0xffff_ffff { continue }
+        if at + 8 > from + n || at + 8 > x.len() { fail invalid("ZIP64 extra field truncated") }
+        got[i] = .Some(std.bytes.load_u64_le(x, at))
+        at += 8
+    }
+    if got[0] is .Some(_) || got[1] is .Some(_) {
+        e.size = got[0] ?? c.size.to_u64()
+        e.compressed_size = got[1] ?? c.compressed_size.to_u64()
+    }
+    if got[2] is .Some(start) { e.header_start = start }
+    // a field that says it is longer than what is there is let pass
+    std.num.min(from + n, x.len())
+}
+
+priv fn ntfs(x: [u8], at: u64, n: u64) fails { Error } {
+    if n != 32 { fail unsupported("NTFS extra field has an unsupported length") }
+    need(x, at, 6)?
+    if std.bytes.load_u16_le(x, at + 4) != 1 { fail unsupported("NTFS extra field has an unsupported attribute tag") }
+    need(x, at, 8)?
+    if std.bytes.load_u16_le(x, at + 6) != 24 { fail unsupported("NTFS extra field has an unsupported attribute size") }
+    need(x, at, 32)?
+}
+
+/// Code page 437's upper half.
+priv const CP437: str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}"
+
+priv fn from_cp437(name: [u8]) -> str {
+    let upper: Vec<std.text.Char> = []
+    for c in CP437.chars() { upper.push(c) }
+    let out = ""
+    for b in name { out.push_char(if b < 128 { std.text.Char(b.to_u32()) } else { upper[b.to_u64() - 128] }) }
+    out
+}
+
+/// The crate's `enclosed_name`, with `typed-path`'s reading of a Windows path.
+priv fn enclosed(name: str) -> Option<str> {
+    let b = std.bytes.of_str(name)
+    if std.bytes.find_byte(b, 0, b.len(), 0) < b.len() { return .None }
+    // after exactly `\\?\` a `/` is a letter like any other
+    let verbatim = name.starts_with("\\\\?\\")
+    let parts: Vec<str> = []
+    let at = prefix_len(b, !verbatim)
+    while at < b.len() {
+        let end = part_end(b, at, !verbatim)
+        let part = name[at..end]
+        at = end + 1
+        if part == ".." {
+            let _ = parts.pop() ?? return .None
+        } else if part != "" && part != "." {
+            if part.contains("/") { return .None }
+            parts.push(part.clone())
+        }
+    }
+    let out = ""
+    for part in parts {
+        if out != "" { out.push("/") }
+        out.push(part)
+    }
+    .Some(out)
+}
+
+priv fn is_separator(c: u8, slash: bool) -> bool { c == '\\' || slash && c == '/' }
+
+/// Where the part from `at` ends: at a separator, or the name's end.
+priv fn part_end(b: [u8], at: u64, slash: bool) -> u64 {
+    let i = at
+    while i < b.len() && !is_separator(b[i], slash) { i += 1 }
+    i
+}
+
+/// `C:` and its like, at `at`.
+priv fn has_disk(b: [u8], at: u64) -> bool {
+    b.len() >= at + 2 && b[at + 1] == ':' && (b[at] >= 'a' && b[at] <= 'z' || b[at] >= 'A' && b[at] <= 'Z')
+}
+
+/// How much of a path names a disk, a share or a device.
+priv fn prefix_len(b: [u8], slash: bool) -> u64 {
+    if has_disk(b, 0) { return 2 }
+    if b.len() < 3 || !is_separator(b[0], true) || !is_separator(b[1], true) { return 0 }
+    if b.len() >= 4 && is_separator(b[3], true) {
+        if b[2] == '?' {
+            if b.len() >= 8 && b[4..7] == b"UNC" && is_separator(b[7], slash) && part_end(b, 8, slash) > 8 { return share_end(b, 8, slash) }
+            if has_disk(b, 4) { return 6 }
+            if b.len() > 4 { return part_end(b, 4, slash) }
+        }
+        if b[2] == '.' && part_end(b, 4, true) > 4 { return part_end(b, 4, true) }
+    }
+    if part_end(b, 2, true) > 2 { share_end(b, 2, true) } else { 0 }
+}
+
+/// Past a server's name from `at`, and its share's.
+priv fn share_end(b: [u8], at: u64, slash: bool) -> u64 {
+    let end = part_end(b, at, slash)
+    if end < b.len() { part_end(b, end + 1, slash) } else { end }
+}

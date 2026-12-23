@@ -1,0 +1,77 @@
+namespace fragment.e2e.lanes.slides
+
+/// Each file under `dir` at `names` (a file, or a folder whole), by
+/// `/`-separated path, sorted: scripts/build.mjs `filesOf`.
+priv fn files_of(dir: str, names: [str]) -> Vec<str> needs { e2e.All } {
+    let out: Vec<str> = []
+    for name in names {
+        walk(dir, name, mut out)
+    }
+    out.sort()
+    out
+}
+
+priv fn walk(dir: str, rel: str, mut out: Vec<str>) needs { e2e.All } {
+    let at = paths.join(dir, rel)
+    if files.is_dir(at) {
+        for entry in base.sure((try files.read_dir(at)), at) {
+            walk(dir, "$rel/${entry.name}", mut out)
+        }
+    } else if files.is_file(at) {
+        out.push("$rel")
+    }
+}
+
+/// scripts/build.mjs `hashOf`: `path \0 bytes \0`, in path order.
+priv fn hash_of(dir: str, made: [str]) -> str needs { e2e.All } {
+    let h = std.crypto.Sha256.new()
+    for rel in made {
+        h.update(std.bytes.of_str(rel))
+        h.update([0])
+        let bytes: Vec<u8> = files.read(paths.join(dir, rel)) catch { e => base.broken("$rel: $e") }
+        h.update(bytes)
+        h.update([0])
+    }
+    std.enc.hex_str(h.finish())
+}
+
+/// Goal: the e2e's prebuilt deck is the slides template's build as the
+/// template is now. Method: its `build.json` names the hash of every
+/// input scripts/build.mjs read (`INPUTS`: the deck, its config,
+/// package.json, the lockfile, the build script, the live layer) and of
+/// every file it made; both are recomputed here, from the template and
+/// the fixture. That those inputs make this output is
+/// `node scripts/build.mjs --check`'s to say, with npm (the Hermes
+/// image's Docker test, by name). Invalid: an input edited and not built
+/// again; a built file edited by hand; a live file copied stale.
+test "the slides fixture is the templates build" {
+    provide { e2e.Host } {
+        let template = paths.join(fragment.devstack.repo_root(), "templates/slides")
+        let site = fragment.e2e.lanes.slides.fixture()
+        let inputs: Vec<str> = ["live", "open-slide.config.ts", "package-lock.json", "package.json", "scripts", "slides"]
+        let stamp: std.json.Value = js.parse_bytes(files.read(paths.join(site, "build.json"))?)?
+        assert js.at(stamp, "inputs") == js.of(hash_of(template, files_of(template, inputs))) // the fixture was built from templates/slides as it is: build it again (scripts/build.mjs) and copy its site/ here
+        let top: Vec<str> = files.read_dir(site)?.map({ e => e.name.clone() })
+        let made: Vec<str> = files_of(site, top).filter({ f => f != "build.json" })
+        assert js.at(stamp, "output") == js.of(hash_of(site, made)) // the fixture is as its build made it: never edit it by hand
+        let pkg: std.json.Value = js.parse_bytes(files.read(paths.join(template, "package.json"))?)?
+        assert js.at(stamp, "openSlide") == js.at(js.at(pkg, "dependencies"), "@open-slide/core")
+        for live in ["slides-live.css", "slides-live.js", "slides-present.js", "slides-route.js"] {
+            assert (try files.read(paths.join(site, live))).ok() == (try files.read(paths.join(paths.join(template, "live"), live))).ok() // {live} is live/'s
+        }
+        let page = files.read_to_string(paths.join(site, "index.html"))?
+        for at in ["s/deck/index.html", "s/deck/presenter/index.html"] {
+            assert (try files.read_to_string(paths.join(site, at))).ok() == .Some(page.clone()) // {at} is the deck's page
+        }
+        let route = base.must((try page.find("/slides-route.js")).ok(), "the route")
+        let app = base.must((try page.find("/assets/index-")).ok(), "the app")
+        assert route < app && page.contains("/slides-live.js") // the route runs before the app, and the live layer is on the page
+        let from = 0u64
+        // bounded by the page: each round starts past the last
+        while (try std.text.find_from(page, "\"/assets/", from)) is .Ok(at) {
+            let asset = base.must(seq.first("${page[at + 2..]}".split("\"")), "a quoted path")
+            assert files.is_file(paths.join(site, asset)) // the page's {asset} is in the fixture
+            from = at + "\"/assets/".len()
+        }
+    }
+}

@@ -1,0 +1,782 @@
+/// The door's HTTP: native's server, one request a connection, every
+/// connection bounded (`CONNECTIONS_MAX` at once, each `CONNECTION_TIMEOUT`,
+/// its head within `HEAD_TIMEOUT`, a body `BODY_BYTES_MAX`).
+///
+/// It answers the three WorkOS paths the platform calls and the provider's
+/// callback (`config::CALLBACK_PATH`), or, a passkey door, its own pages
+/// and their ceremonies (passkeys.rs), and 404 to every other (WorkOS
+/// Pipes among them: a self-hosted platform has none).
+namespace fragment.identity_door.serve
+
+/// Connections served at once; one past it is closed unanswered. (The
+/// Rust's 256: here each is a thread, and a process has 254.)
+pub const CONNECTIONS_MAX: u64 = 240
+/// A connection's whole life: a callback's calls to the provider (its
+/// metadata, the token, its keys and one refetch of them, each within
+/// `oidc::FETCH_TIMEOUT_MS`) fit inside.
+pub const CONNECTION_TIMEOUT: u64 = 75 * 1_000_000_000
+/// A request's head, from the connection's start.
+pub const HEAD_TIMEOUT: u64 = 10 * 1_000_000_000
+/// A request's head at most, in bytes: hyper's own bound.
+priv const HEAD_BYTES_MAX: u64 = 417_792
+/// An exchange's body at most (the platform's is about 200 bytes).
+pub const BODY_BYTES_MAX: u64 = 16 * 1024
+/// A query at most: a state, a callback, a client id and a hint or two.
+pub const QUERY_BYTES_MAX: u64 = 8 * 1024
+/// The platform's state at most (its own is 64 hex digits).
+pub const STATE_BYTES_MAX: u64 = 1024
+// a callback's four calls to the provider fit in its connection
+priv const HOLDS_1: () = { assert CONNECTION_TIMEOUT / 1_000_000 > 4 * fragment.identity_door.oidc.FETCH_TIMEOUT_MS.to_u64() }
+/// A passkey ceremony's body at most (a credential with its attestation,
+/// and a flow's token).
+pub const PASSKEY_BODY_BYTES_MAX: u64 = 128 * 1024
+// a step's flow leaves half its body to the credential
+priv const HOLDS_2: () = { assert fragment.identity_door.passkeys.FLOW_BYTES_MAX * 2 <= PASSKEY_BODY_BYTES_MAX }
+/// An inviter's ask at most (`{"email": …}`).
+pub const ASK_BODY_BYTES_MAX: u64 = 4 * 1024
+/// An invite's link token: 64 hex digits.
+priv const INVITE_BYTES: u64 = 64
+/// A login hint passed on to the provider at most (an email's).
+priv const LOGIN_HINT_BYTES_MAX: u64 = fragment.identity_door.person.EMAIL_BYTES_MAX
+/// The provider's own error code, passed on, at most.
+priv const PROVIDER_ERROR_BYTES_MAX: u64 = 64
+
+priv const AUTHORIZE: str = "/user_management/authorize"
+priv const AUTHENTICATE: str = "/user_management/authenticate"
+priv const LOGOUT: str = "/user_management/sessions/logout"
+
+priv struct Shared {
+    priv config: fragment.identity_door.config.Config,
+    priv codes: std.sync.Mutex<fragment.identity_door.codes.Codes>,
+    /// The provider's client (one, or none), or the door's passkeys: one of
+    /// the two.
+    priv provider: Vec<fragment.identity_door.provider.ProviderClient>,
+    priv passkeys: Option<fragment.identity_door.passkeys.Passkeys>,
+    priv state_key: fragment.identity_door.state.StateKey,
+}
+
+/// A door, its port held. Fork `serves`, which answers until `stop`, and
+/// give the door back with `free` once it has ended: that lets the port go
+/// for the next door's, and forgets every code this one issued, as a
+/// restart does. (The Rust's serves on a thread of its own until dropped.)
+pub struct Door {
+    pub url: str,
+    pub addr: std.sys.SocketAddr,
+    priv listener: net.Listener,
+    priv stops: chan.Watch<bool>,
+    priv shared: Shared,
+}
+
+pub enum StartError {
+    Bind { addr: std.sys.SocketAddr, source: os.Error },
+    Client(fragment.identity_door.provider.ClientError),
+    Passkeys(fragment.identity_door.passkeys.PasskeyError),
+}
+
+impl Show for StartError {
+    fn show(e: StartError, mut out: str) {
+        out.push(match e {
+            .Bind { addr, source } => "bind ${addr.text()}: $source",
+            .Client(e) => "$e",
+            .Passkeys(e) => "the door's passkeys: $e",
+        })
+    }
+}
+
+/// Binds `config.listen` (port 0 picks one).
+pub fn Door.start(move config: fragment.identity_door.config.Config) -> Door needs { task.All } fails { StartError } {
+    let (listener, addr) = bound(config.listen)?
+    Door.on(move listener, addr, move config, chan.Watch.new(false))?
+}
+
+priv fn bound(listen: std.sys.SocketAddr) -> (net.Listener, std.sys.SocketAddr) needs { task.All } fails { StartError } {
+    let listener = net.listen(listen) catch { source => fail StartError.Bind { addr: listen, source } }
+    match (try listener.port()) {
+        .Ok(port) => (listener, listen.with_port(port)),
+        .Err(source) => {
+            listener.close()
+            fail StartError.Bind { addr: listen, source }
+        }
+    }
+}
+
+priv fn Door.on(move listener: net.Listener, addr: std.sys.SocketAddr, move config: fragment.identity_door.config.Config, move stops: chan.Watch<bool>) -> Door needs { task.All } fails { StartError } {
+    match move (try Shared.new(move config)) {
+        .Ok(shared) => Door { url: "http://${addr.text()}", addr, listener, stops, shared },
+        .Err(e) => {
+            listener.close()
+            stops.free()
+            fail e
+        }
+    }
+}
+
+/// Answers until `stop`: fork it.
+pub fn Door.serves(me: Door) needs { task.All } {
+    let limits = http.Limits {
+        head_bytes: HEAD_BYTES_MAX,
+        wait_ns: HEAD_TIMEOUT,
+        connection_ns: CONNECTION_TIMEOUT,
+        connections: CONNECTIONS_MAX,
+        keep_alive: false,
+        // a stop drops its connections, each cut
+        grace_ns: 0,
+    }
+    http.serve(me.listener, me.stops, limits, { mut call => answer(me.shared, mut call) })
+}
+
+/// Ends `serves`, every connection with it.
+pub fn Door.stop(me: Door) {
+    let _ = me.stops.set(true)
+}
+
+/// Lets its port go; `serves` has ended.
+pub fn Door.free(move me: Door) needs { task.All } {
+    let Door { listener, stops, shared, .. } = move me
+    listener.close()
+    stops.free()
+    shared.free()
+}
+
+/// Serves in this task until `until` is true (the binary's: a signal).
+pub fn Door.run(move config: fragment.identity_door.config.Config, until: chan.Watch<bool>) needs { task.All } fails { StartError } {
+    let (listener, addr) = bound(config.listen)?
+    let by = match config.signin {
+        .Provider(p) => "signing people in at ${p.settings.issuer}",
+        .Passkeys(k) => "signing people in by their passkeys for ${k.rp_id}",
+    }
+    os.warn("identity-door: serving on http://${addr.text()} as ${config.public_url.href()}, $by")
+    let door = Door.on(move listener, addr, move config, until.share())?
+    door.serves()
+    door.free()
+}
+
+priv fn Shared.new(move config: fragment.identity_door.config.Config) -> Shared needs { task.All } fails { StartError } {
+    let state_key = fragment.identity_door.state.StateKey.of(config.secret)
+    let passkeys: Option<fragment.identity_door.passkeys.Passkeys> = match config.signin {
+        .Provider(_) => .None,
+        .Passkeys(k) => .Some(fragment.identity_door.passkeys.Passkeys.new(k, config.secret) catch { e => fail StartError.Passkeys(e) }),
+    }
+    let provider = Vec.new_linear<fragment.identity_door.provider.ProviderClient>()
+    if config.signin is .Provider(p) {
+        match move (try fragment.identity_door.provider.ProviderClient.new(p.settings, p.client_secret.clone(), p.ca_pem)) {
+            .Ok(client) => provider.push_linear(move client),
+            .Err(e) => {
+                freed(move provider)
+                fail StartError.Client(e)
+            }
+        }
+    }
+    Shared { config, codes: std.sync.Mutex.new(fragment.identity_door.codes.Codes.new()), provider, passkeys, state_key }
+}
+
+priv fn freed(move provider: Vec<fragment.identity_door.provider.ProviderClient>) needs { task.All } {
+    Vec.drain_with(move provider, { move client => client.free() })
+}
+
+priv fn Shared.free(move me: Shared) needs { task.All } {
+    let Shared { codes, provider, .. } = move me
+    let _ = std.sync.Mutex.into_inner(move codes)
+    freed(move provider)
+}
+
+/// A code of the door's own for `person`, for this client.
+priv fn issued(shared: Shared, client_id: str, move person: fragment.identity_door.person.Person) -> str needs { task.All } {
+    let fresh = fragment.identity_door.codes.random_code()
+    let now = clock.now()
+    shared.codes.with({ mut codes => codes.issue(fresh, client_id, person.clone(), now) })
+}
+
+priv fn answer(shared: Shared, mut call: http.Call) -> http.Response needs { task.All } {
+    let path = call.request.path()
+    let method = call.request.method.clone()
+    if shared.passkeys is .Some(passkeys) {
+        if method == "GET" {
+            if passkey_page(shared, passkeys, path) is .Some(answered) {
+                return answered
+            }
+        }
+        if path == fragment.identity_door.passkeys.INVITES_PATH && method == "POST" {
+            return asked_invite(shared, passkeys, mut call)
+        }
+        if path.starts_with("/passkeys/") && method == "POST" {
+            return ceremony(shared, passkeys, path, mut call)
+        }
+    }
+    if method == "GET" && path == AUTHORIZE {
+        authorize(shared, call.request)
+    } else if method == "GET" && path == fragment.identity_door.config.CALLBACK_PATH {
+        callback(shared, call.request)
+    } else if method == "POST" && path == AUTHENTICATE {
+        authenticate(shared, mut call)
+    } else if method == "GET" && path == LOGOUT {
+        logout(shared, call.request)
+    } else if seq.has([AUTHORIZE, AUTHENTICATE, LOGOUT, fragment.identity_door.config.CALLBACK_PATH], path) {
+        json(405, js.obj([("error", js.text("method_not_allowed")), ("message", js.text("not with this method"))]))
+    } else {
+        json(
+            404,
+            js.obj([
+                ("error", js.text("not_found")),
+                ("message", js.text("this door answers sign-in alone (authorize, authenticate, logout): no other WorkOS API, Pipes among them, is here")),
+            ]),
+        )
+    }
+}
+
+
+/// A header's text, as `HeaderValue::to_str` gives it: none when it holds
+/// more than visible ASCII, spaces and tabs.
+priv fn header(req: http.Request, name: str) -> Option<str> {
+    let value = req.header(name)?
+    if std.bytes.of_str(value).all({ b => (b >= 32 && b < 127) || b == '\t' }) { .Some(value) } else { .None }
+}
+
+/// Whether its body says it is JSON.
+priv fn is_json(req: http.Request) -> bool {
+    let content_type = header(req, "content-type") ?? ""
+    let kind = match base.split_once(content_type, ";") { .Some((kind, _)) => kind, .None => content_type }
+    std.text.eq_ignore_ascii_case(base.trim(kind), "application/json")
+}
+
+/// A request's query, each name at most once.
+priv fn query(req: http.Request) -> Vec<(str, str)> fails { base.Oops } {
+    let raw = req.query() ?? ""
+    if raw.len() > QUERY_BYTES_MAX {
+        fail base.oops("the query is too long")
+    }
+    let pairs = forms.pairs(std.bytes.of_str(raw))
+    for i in 0..pairs.len() {
+        if pairs[..i].any({ seen => seen.0 == pairs[i].0 }) {
+            fail base.oops("a parameter is given twice")
+        }
+    }
+    pairs
+}
+
+priv fn param(pairs: [(str, str)], name: str) -> Option<str> {
+    seq.find(pairs, { pair => pair.0 == name }).map({ move pair => pair.1.clone() })
+}
+
+/// A state the platform's callback can be handed back: printable, bounded.
+priv fn state_ok(state: str) -> bool {
+    !state.is_empty() && state.len() <= STATE_BYTES_MAX && std.bytes.of_str(state).all({ b => base.is_graphic(b) })
+}
+
+priv fn now_s() -> i64 needs { task.All } {
+    os.now_ms().to_i64() / 1000
+}
+
+/// `GET /user_management/authorize`: the platform's sign-in, sent on to
+/// the provider with PKCE and a nonce, the door's state sealed (`state.rs`)
+/// holding the platform's client, callback and state.
+priv fn authorize(shared: Shared, req: http.Request) -> http.Response needs { task.All } {
+    let pairs = match (try query(req)) {
+        .Ok(pairs) => pairs,
+        .Err(why) => return page(400, "Sign-in did not start", why.says),
+    }
+    // before the client and its callback are known, a refusal is a page
+    // here: never a redirect to a URL no client registered
+    let .Some(client) = param(pairs, "client_id").and_then({ move id => shared.config.client(id) }) else {
+        return page(400, "Sign-in did not start", "This door signs no one in for that client.")
+    }
+    let .Some((index, callback)) = param(pairs, "redirect_uri").and_then({ move u => client.redirect(u) }) else {
+        return page(400, "Sign-in did not start", "That callback is not one its client registered.")
+    }
+    let state = param(pairs, "state")
+    if state is .Some(state) && !state_ok(state) {
+        return back(callback, .None, .Err(("invalid_request", "the state is empty, unprintable, or past 1024 bytes")))
+    }
+    if param(pairs, "response_type") != .Some("code") {
+        return back(callback, state, .Err(("unsupported_response_type", "this door answers response_type=code alone")))
+    }
+    let begun = fragment.identity_door.state.Begun { client_id: client.id.clone(), callback: index, client_state: state.clone(), at_s: now_s(), salt: std.enc.hex_str(fragment.identity_door.codes.random_code()[..16]) }
+    let sealed = match (try shared.state_key.seal(begun)) {
+        .Ok(sealed) => sealed,
+        .Err(refusal) => return back(callback, .None, .Err(("invalid_request", "$refusal"))),
+    }
+    let hint = param(pairs, "login_hint").filter({ h => !h.is_empty() && h.len() <= LOGIN_HINT_BYTES_MAX && std.bytes.of_str(h).all({ b => base.is_graphic(b) }) })
+    if shared.passkeys is .Some(passkeys) {
+        // a passkey door: its own page signs the person in, in its
+        // embedder's frame too
+        return html(200, fragment.identity_door.passkeys.pages.signin(base_path(shared), sealed, hint), passkeys.embedded_by())
+    }
+    to_provider(shared, shared.provider[0], client, callback, state, sealed, hint)
+}
+
+/// `authorize`'s end at a door with a provider: the browser sent there.
+priv fn to_provider(shared: Shared, client_of_provider: fragment.identity_door.provider.ProviderClient, client: fragment.identity_door.config.Client, callback: std.url.Url, state: Option<str>, sealed: str, hint: Option<str>) -> http.Response needs { task.All } {
+    let provider = match (try client_of_provider.provider()) {
+        .Ok(provider) => provider,
+        .Err(refusal) => {
+            os.warn("identity-door: authorize for ${client.id}: $refusal")
+            return back(callback, state, .Err(("temporarily_unavailable", "the door could not reach its sign-in provider: $refusal")))
+        }
+    }
+    let secrets = fragment.identity_door.oidc.SignInSecrets.of(shared.config.secret, sealed)
+    let redirect_uri = shared.config.callback_url()
+    let to = fragment.identity_door.oidc.authorize_url(fragment.identity_door.oidc.Authorize { endpoint: provider.authorization_endpoint.clone(), settings: client_of_provider.settings.clone(), redirect_uri, state: sealed.clone(), secrets, login_hint: hint.clone() })
+    found(to)
+}
+
+/// An OAuth error code from the provider, passed on when it is one (a
+/// short word of lower case and `_`), else `access_denied`.
+priv fn provider_error(code: str) -> str {
+    let word = !code.is_empty() && code.len() <= PROVIDER_ERROR_BYTES_MAX && std.bytes.of_str(code).all({ b => std.text.is_ascii_lower(b) || b == '_' })
+    if word { code.clone() } else { "access_denied" }
+}
+
+/// `GET /oidc/callback`: the provider's answer. Its state opened (else a
+/// page: the door cannot know where to send the browser), its code redeemed
+/// and its id_token verified (`ProviderClient::redeem`), the person read
+/// (`person::person_of`), and the browser sent back to the platform with a
+/// code of the door's own and the platform's state, or with why not.
+priv fn callback(shared: Shared, req: http.Request) -> http.Response needs { task.All } {
+    if shared.provider.is_empty() {
+        return page(404, "Sign-in did not finish", "This door signs people in by their passkeys: it has no provider to come back from.")
+    }
+    came_back(shared, shared.provider[0], req)
+}
+
+/// `callback`'s, at a door with a provider.
+priv fn came_back(shared: Shared, provider: fragment.identity_door.provider.ProviderClient, req: http.Request) -> http.Response needs { task.All } {
+    let pairs = match (try query(req)) {
+        .Ok(pairs) => pairs,
+        .Err(why) => return page(400, "Sign-in did not finish", why.says),
+    }
+    let sealed = (param(pairs, "state") ?? "")
+    let begun = match (try shared.state_key.open(sealed, now_s())) {
+        .Ok(begun) => begun,
+        .Err(why) => return page(400, "Sign-in did not finish", "$why. Start the sign-in again where you began it."),
+    }
+    let .Some((client, to)) = began_at(shared, begun) else {
+        return page(400, "Sign-in did not finish", "This sign-in's client is no longer the door's. Start again where you began.")
+    }
+    let state = begun.client_state
+    if param(pairs, "error") is .Some(error) {
+        let said = param(pairs, "error_description").map({ move d => fragment.identity_door.oidc.cut(d) }) ?? ""
+        os.warn("identity-door: the provider refused a sign-in for ${client.id}: $error: $said")
+        return back(to, state, .Err((provider_error(error), "the sign-in provider said: $said")))
+    }
+    let .Some(code) = param(pairs, "code").filter({ c => !c.is_empty() && c.len() <= fragment.identity_door.oidc.CODE_MAX }) else {
+        return back(to, state, .Err(("invalid_request", "the sign-in provider answered no code")))
+    }
+    let secrets = fragment.identity_door.oidc.SignInSecrets.of(shared.config.secret, sealed)
+    let now = now_s()
+    let verified = match (try provider.redeem(code, shared.config.callback_url(), secrets, now)) {
+        .Ok(verified) => verified,
+        .Err(refusal) => {
+            os.warn("identity-door: a sign-in for ${client.id} refused: $refusal")
+            let error = match refusal {
+                .Code(.Refused { status, .. }) if (status >= 400 && status < 500) => "access_denied",
+                .IdToken(_) => "access_denied",
+                .Code(_) | .Provider(_) => "temporarily_unavailable",
+            }
+            return back(to, state, .Err((error, "$refusal; start the sign-in again")))
+        }
+    }
+    let person = match (try fragment.identity_door.person.person_of(provider.settings.issuer, verified, provider.settings.email_claim, shared.config.vouched)) {
+        .Ok(person) => person,
+        .Err(refused) => {
+            os.warn("identity-door: a sign-in for ${client.id} refused: $refused")
+            return back(to, state, .Err(("access_denied", "$refused")))
+        }
+    }
+    os.warn("identity-door: ${person.email} signed in for ${client.id}")
+    let code = issued(shared, client.id, person)
+    back(to, state, .Ok(code))
+}
+
+/// The client a sign-in began for, and the callback of its own it goes
+/// back to: none when either is no longer the door's.
+priv fn began_at(shared: Shared, begun: fragment.identity_door.state.Begun) -> Option<(fragment.identity_door.config.Client, std.url.Url)> {
+    let client = shared.config.client(begun.client_id)?
+    let at = begun.callback.to_u64()
+    if at >= client.redirect_uris.len() {
+        return .None
+    }
+    let to = client.redirect_uris[at].clone()
+    .Some((client, to))
+}
+
+/// The door's root path on its public URL (`/__door`, or empty): where
+/// its pages find its script and ceremonies.
+priv fn base_path(shared: Shared) -> str {
+    base.trim_end(shared.config.public_url.path, "/").clone()
+}
+
+/// A passkey door's pages and script: `GET /passkeys.js`, `GET
+/// /passkeys` (add one, or new backup words), `GET /passkeys/recover` (a
+/// lost passkey, by the backup key), `GET /invite/<token>`.
+priv fn passkey_page(shared: Shared, passkeys: fragment.identity_door.passkeys.Passkeys, path: str) -> Option<http.Response> needs { task.All } {
+    let home = base_path(shared)
+    match path {
+        "/passkeys.js" => .Some(bare(200, fragment.identity_door.passkeys.pages.script()).header("content-type", "text/javascript; charset=utf-8")),
+        "/passkeys" => .Some(html(200, fragment.identity_door.passkeys.pages.manage(home), .None)),
+        "/passkeys/recover" => .Some(html(200, fragment.identity_door.passkeys.pages.recover(home), .None)),
+        _ => {
+            if !path.starts_with("/invite/") {
+                return .None
+            }
+            let invite = path["/invite/".len()..]
+            if invite.len() != INVITE_BYTES || !std.bytes.of_str(invite).all({ b => std.text.is_ascii_hexdigit(b) }) {
+                return .Some(page(404, "No such invite", "This invite is used, expired, or not this home's."))
+            }
+            .Some(match (try passkeys.invite_email(invite, now_s())) {
+                .Ok(email) => html(200, fragment.identity_door.passkeys.pages.enroll(home, invite, email), .None),
+                .Err(_) => page(404, "No such invite", "This invite is used, expired, or not this home's."),
+            })
+        }
+    }
+}
+
+/// What a ceremony's step is sent.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct Step {
+    @std.Json(default: true)
+    priv state: Option<str>,
+    @std.Json(default: true)
+    priv email: Option<str>,
+    @std.Json(default: true)
+    priv invite: Option<str>,
+    @std.Json(default: true)
+    priv flow: Option<str>,
+    @std.Json(default: true)
+    priv credential: Option<std.json.Value>,
+    /// The backup key's part (passkeys/backup.rs `Offered`).
+    @std.Json(default: true)
+    priv backup: Option<std.json.Value>,
+    /// Whom the home's owner invites.
+    @std.Json(default: true)
+    priv invitee: Option<str>,
+    /// Whom the home's owner removes: their account's id, as the owner's
+    /// list showed it.
+    @std.Json(default: true)
+    priv person: Option<str>,
+}
+
+priv fn refused(e: fragment.identity_door.passkeys.PasskeyError) -> http.Response needs { task.All } {
+    if e.is_refusal() {
+        json(400, js.obj([("error", js.text("$e"))]))
+    } else {
+        os.warn("identity-door: a passkey step failed: $e")
+        json(500, js.obj([("error", js.text("the door failed: try again"))]))
+    }
+}
+
+priv fn need(v: Option<str>, what: str) -> str fails { fragment.identity_door.passkeys.PasskeyError } {
+    v.clone().filter({ s => !s.is_empty() && s.len() <= STATE_BYTES_MAX * 2 }) ?? fail .Refused(what.clone())
+}
+
+/// A step's flow: its token, as long as its account's passkeys make it
+/// (passkeys.rs `FLOW_BYTES_MAX`).
+priv fn flow(v: Option<str>) -> str fails { fragment.identity_door.passkeys.PasskeyError } {
+    v.clone().filter({ s => !s.is_empty() && s.len() <= fragment.identity_door.passkeys.FLOW_BYTES_MAX }) ?? fail .Refused("no flow")
+}
+
+priv fn offered(v: Option<std.json.Value>) -> fragment.identity_door.passkeys.backup.Offered fails { fragment.identity_door.passkeys.PasskeyError } {
+    let v = v.clone() ?? fail .Refused("no backup key: save your words first")
+    js.read<fragment.identity_door.passkeys.backup.Offered>(v) catch { _ => fail .Refused("that is not a backup key's answer") }
+}
+
+priv fn credential<T: std.Json>(v: Option<std.json.Value>) -> T fails { fragment.identity_door.passkeys.PasskeyError } {
+    let v = v.clone() ?? fail .Refused("no credential")
+    js.read<T>(v) catch { _ => fail .Refused("that is not a passkey's answer") }
+}
+
+/// `POST /passkeys/invites` (`INVITES_PATH`): an invite the door's inviter
+/// asks for (passkeys.rs `asked_invite`), signed by NIP-98 for the door's
+/// public URL of this path, its body `{"email": …, "nonce"?: …}`. A new email's answer is its invite's link
+/// (`invite`), an email with an account's the platform to sign in at
+/// (`signIn`); an ask not the inviter's, fresh and first is a 401, and a
+/// door with no inviter has no such route.
+priv fn asked_invite(shared: Shared, passkeys: fragment.identity_door.passkeys.Passkeys, mut call: http.Call) -> http.Response needs { task.All } {
+    if passkeys.config.inviter.is_none() {
+        return json(404, js.obj([("error", js.text("not_found")), ("message", js.text("this door takes no asks for invites"))]))
+    }
+    if !is_json(call.request) {
+        return json(415, js.obj([("error", js.text("an ask is JSON"))]))
+    }
+    let authorization = header(call.request, "authorization")
+    let .Ok(body) = (try call.body(ASK_BODY_BYTES_MAX)) else {
+        return json(413, js.obj([("error", js.text("an ask is at most 4 KiB"))]))
+    }
+    let url = "${shared.config.root()}${fragment.identity_door.passkeys.INVITES_PATH}"
+    match (try passkeys.asked_invite(authorization, url, body, now_s())) {
+        .Ok(.New(token)) => {
+            os.warn("identity-door: an invite for a new account, asked by the inviter")
+            json(200, js.obj([("invite", js.text(invite_link(shared, token)))]))
+        }
+        .Ok(.HasAccount) => json(200, js.obj([("signIn", js.text(passkeys.config.origin.href()))])),
+        .Err(.NotAsked(why)) => {
+            os.warn("identity-door: an ask for an invite refused: $why")
+            json(401, js.obj([("error", js.text(why))]))
+        }
+        .Err(e) => refused(e),
+    }
+}
+
+/// `POST /passkeys/<step>`: one step of a ceremony, JSON in and out.
+priv fn ceremony(shared: Shared, passkeys: fragment.identity_door.passkeys.Passkeys, path: str, mut call: http.Call) -> http.Response needs { task.All } {
+    if !is_json(call.request) {
+        return json(415, js.obj([("error", js.text("a step is JSON"))]))
+    }
+    let .Ok(body) = (try call.body(PASSKEY_BODY_BYTES_MAX)) else {
+        return json(413, js.obj([("error", js.text("a step is at most 128 KiB"))]))
+    }
+    let .Ok(asked) = (try js.decode_bytes<Step>(body)) else {
+        return json(400, js.obj([("error", js.text("not a step of this door's"))]))
+    }
+    match (try step(shared, passkeys, path, asked, now_s())) {
+        .Ok(v) => json(200, v),
+        .Err(e) => refused(e),
+    }
+}
+
+/// A begun flow's answer: its token, and what the browser is asked.
+priv fn begun(move at: (str, std.json.Value)) -> std.json.Value {
+    let (flow, options) = move at
+    js.obj([("flow", js.text(flow)), ("options", options)])
+}
+
+priv fn done() -> std.json.Value {
+    js.obj([("ok", js.yes(true))])
+}
+
+/// What the step at `path` answers, or why it is refused.
+priv fn step(shared: Shared, passkeys: fragment.identity_door.passkeys.Passkeys, path: str, step: Step, now: i64) -> std.json.Value needs { task.All } fails { fragment.identity_door.passkeys.PasskeyError } {
+    match path {
+        "/passkeys/signin/begin" => {
+            let sealed = need(step.state, "no sign-in to finish: start again where you began")?
+            let from = shared.state_key.open(sealed, now) catch { _ => fail .Refused("this sign-in is too old: start again where you began") }
+            begun(passkeys.signin_begin(from, need(step.email, "an email")?, now)?)
+        }
+        "/passkeys/signin/finish" => {
+            let (from, person) = passkeys.signin_finish(flow(step.flow)?, credential(step.credential)?, now)?
+            let .Some((client, to)) = began_at(shared, from) else {
+                fail .Refused("this sign-in's client is no longer the door's: start again")
+            }
+            // the account's subject, never its email: the door's log names no one
+            os.warn("identity-door: ${person.subject} signed in by a passkey for ${client.id}")
+            let code = issued(shared, client.id, person)
+            js.obj([("redirect", js.text(back_to(to, from.client_state, .Ok(code))))])
+        }
+        "/passkeys/enroll/begin" => {
+            begun(passkeys.enroll_begin(need(step.invite, "no invite")?, now)?)
+        }
+        "/passkeys/enroll/finish" => {
+            passkeys.enroll_finish(flow(step.flow)?, credential(step.credential)?, offered(step.backup)?, now)?
+            js.obj([("continue", js.text(platform(shared)))])
+        }
+        "/passkeys/recover/begin" => {
+            begun(passkeys.recover_begin(need(step.email, "an email")?, now)?)
+        }
+        "/passkeys/recover/check" => {
+            passkeys.recover_check(flow(step.flow)?, offered(step.backup)?.signature, now)?
+            done()
+        }
+        "/passkeys/recover/finish" => {
+            passkeys.recover_finish(flow(step.flow)?, credential(step.credential)?, offered(step.backup)?.signature, now)?
+            js.obj([("continue", js.text(platform(shared)))])
+        }
+        "/passkeys/backup/begin" => {
+            begun(passkeys.replace_begin(need(step.email, "an email")?, now)?)
+        }
+        "/passkeys/backup/finish" => {
+            passkeys.replace_finish(flow(step.flow)?, credential(step.credential)?, offered(step.backup)?, now)?
+            done()
+        }
+        "/passkeys/add/begin" => {
+            begun(passkeys.add_begin(need(step.email, "an email")?, now)?)
+        }
+        "/passkeys/add/prove" => {
+            begun(passkeys.add_prove(flow(step.flow)?, credential(step.credential)?, now)?)
+        }
+        "/passkeys/add/finish" => {
+            passkeys.add_finish(flow(step.flow)?, credential(step.credential)?, now)?
+            done()
+        }
+        "/passkeys/invite/begin" | "/passkeys/people/begin" | "/passkeys/remove/begin" => {
+            let act = match path {
+                "/passkeys/invite/begin" => fragment.identity_door.passkeys.Act.Invite { invitee: need(step.invitee, "whom to invite")? },
+                "/passkeys/people/begin" => fragment.identity_door.passkeys.Act.People,
+                _ => fragment.identity_door.passkeys.Act.Remove { account: fragment.identity_door.Uuid.parse(need(step.person, "whom to remove")?) ?? fail .Refused("whom to remove is not one of the home's people") },
+            }
+            begun(passkeys.owner_begin(need(step.email, "your email")?, act, now)?)
+        }
+        "/passkeys/owner/finish" => match passkeys.owner_finish(flow(step.flow)?, credential(step.credential)?, now)? {
+            .Invited(token) => js.obj([("invite", js.text(invite_link(shared, token)))]),
+            .Back(person) => js.obj([("back", js.text(person.email))]),
+            .People(people) => js.obj([("people", js.of(people))]),
+            .Removed(person) => js.obj([("removed", js.text(person.email))]),
+        },
+        _ => fail .Refused("no such step"),
+    }
+}
+
+/// An invite's link: its page at the door.
+priv fn invite_link(shared: Shared, token: str) -> str {
+    "${shared.config.root()}/invite/$token"
+}
+
+/// The platform a person goes on to: its first client's origin.
+priv fn platform(shared: Shared) -> str {
+    // a config has a client, and a client a callback (`Config::new`)
+    "${base.origin(shared.config.clients[0].redirect_uris[0])}/"
+}
+
+/// A redirect to `to`.
+priv fn found(to: str) -> http.Response {
+    assert std.bytes.of_str(to).all({ b => b >= 32 && b < 127 }) // a URL is a header value (serve_tests)
+    bare(302, "").header("location", to)
+}
+
+/// The client's callback with a code, or an OAuth error, and its state.
+priv fn back(callback: std.url.Url, state: Option<str>, outcome: Result<str, (str, str)>) -> http.Response {
+    found(back_to(callback, state, outcome))
+}
+
+/// Where `back` sends the browser.
+priv fn back_to(callback: std.url.Url, state: Option<str>, outcome: Result<str, (str, str)>) -> str {
+    let q = match outcome {
+        .Ok(code) => forms.new().pair("code", code),
+        .Err((error, why)) => forms.new().pair("error", error).pair("error_description", why),
+    }
+    if state is .Some(state) {
+        q = q.pair("state", state)
+    }
+    q.onto(callback)
+}
+
+/// What the platform sends to exchange a code (as WorkOS's
+/// `authenticate` takes it). Other fields WorkOS takes are ignored.
+@derive(std.Json)
+priv struct Exchange {
+    priv client_id: str,
+    priv client_secret: str,
+    priv grant_type: str,
+    priv code: str,
+}
+
+priv fn oauth_error(status: u16, error: str, why: str) -> http.Response {
+    json(status, js.obj([("error", js.text(error)), ("error_description", js.text(why))]))
+}
+
+/// `POST /user_management/authenticate`: a code, with its client's secret,
+/// for the person it stands for, once.
+priv fn authenticate(shared: Shared, mut call: http.Call) -> http.Response needs { task.All } {
+    if !is_json(call.request) {
+        return oauth_error(415, "invalid_request", "an exchange is JSON")
+    }
+    let .Ok(body) = (try call.body(BODY_BYTES_MAX)) else {
+        return oauth_error(413, "invalid_request", "an exchange is at most 16 KiB")
+    }
+    let .Ok(asked) = (try js.decode_bytes<Exchange>(body)) else {
+        return oauth_error(400, "invalid_request", "an exchange names client_id, client_secret, grant_type and code")
+    }
+    // the client first: a code is never touched by a caller without its
+    // secret, so a stolen code cannot be burnt by guessing
+    let .Some(client) = shared.config.client(asked.client_id).filter({ c => c.secret_is(asked.client_secret) }) else {
+        os.warn("identity-door: an exchange refused: no client ${base.quoted(asked.client_id)} with that secret")
+        return oauth_error(401, "invalid_client", "this client and secret are not the door's")
+    }
+    if asked.grant_type != "authorization_code" {
+        return oauth_error(400, "unsupported_grant_type", "this door exchanges authorization codes alone")
+    }
+    let now = clock.now()
+    let taken = shared.codes.with({ mut codes => try codes.take(asked.code, client.id, now) })
+    match taken {
+        .Ok(person) => {
+            assert !person.subject.is_empty() && !person.email.is_empty() // a code stands for someone
+            // someone removed since their code was issued signs in no more
+            if shared.passkeys is .Some(passkeys) {
+                match (try passkeys.holds(person)) {
+                    .Ok(false) => {
+                        os.warn("identity-door: an exchange for ${client.id} refused: ${person.subject} was removed since")
+                        return oauth_error(400, "invalid_grant", "this person is no longer here")
+                    }
+                    .Err(e) => {
+                        os.warn("identity-door: an exchange for ${client.id} failed: $e")
+                        return oauth_error(500, "server_error", "the door could not read its accounts")
+                    }
+                    .Ok(true) => {}
+                }
+            }
+            json(200, js.obj([
+                ("user", js.obj([
+                    ("object", js.text("user")),
+                    ("id", js.text(person.subject)),
+                    ("email", js.text(person.email)),
+                    ("email_verified", js.yes(true)),
+                ])),
+            ]))
+        }
+        .Err(refusal) => {
+            os.warn("identity-door: an exchange for ${client.id} refused: $refusal")
+            oauth_error(400, "invalid_grant", "$refusal")
+        }
+    }
+}
+
+/// `GET /user_management/sessions/logout`: the door keeps no session (its
+/// exchange answers no access token, so the platform names none), so this
+/// only sends the browser back, to a client's own origin alone.
+priv fn logout(shared: Shared, req: http.Request) -> http.Response needs { task.All } {
+    let pairs = match (try query(req)) {
+        .Ok(pairs) => pairs,
+        .Err(why) => return page(400, "Signed out", why.says),
+    }
+    if param(pairs, "return_to").and_then({ move r => (try base.url(r)).ok() }) is .Some(to) {
+        if of_a_client(shared, to) {
+            return found(to.href())
+        }
+    }
+    page(400, "Signed out", "This door keeps no session, and that return is not a client's.")
+}
+
+/// Whether `to` is at a callback's origin. (A callback is http or https,
+/// so its origin is never `null`, which is no origin's equal.)
+priv fn of_a_client(shared: Shared, to: std.url.Url) -> bool {
+    let origin = base.origin(to)
+    shared.config.clients.any({ c => c.redirect_uris.any({ r => base.origin(r) == origin }) })
+}
+
+/// An answer with the headers every answer carries: never cached, never
+/// sniffed, never referred on.
+priv fn bare(status: u16, body: str) -> http.Response {
+    http.response(status)
+        .header("cache-control", "no-store")
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .with(std.bytes.of_str(body))
+}
+
+priv fn json(status: u16, move value: std.json.Value) -> http.Response {
+    bare(status, value.encode()).header("content-type", "application/json")
+}
+
+/// A passkey page: the door's own script alone, its ceremonies to the
+/// door's own origin alone. Shown in no frame, or in `embedder`'s page
+/// alone (`PasskeysConfig::embedded_by`), which `X-Frame-Options` cannot
+/// name.
+priv fn html(status: u16, move html: str, embedder: Option<str>) -> http.Response {
+    if embedder is .Some(origin) {
+        assert fragment.core.frames.is_origin(origin) // an embedder is an origin
+    }
+    let policy = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors ${embedder ?? "'none'"}"
+    let resp = bare(status, html).header("content-type", "text/html; charset=utf-8").header("content-security-policy", policy)
+    if embedder.is_none() { resp.header("x-frame-options", "DENY") } else { resp }
+}
+
+priv fn page(status: u16, title: str, text: str) -> http.Response {
+    let html = "<!doctype html><meta charset=\"utf-8\"><title>${esc(title)}</title><h1>${esc(title)}</h1><p>${esc(text)}</p>"
+    bare(status, html)
+        .header("content-type", "text/html; charset=utf-8")
+        .header("content-security-policy", "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        .header("x-frame-options", "DENY")
+}
+
+priv fn esc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}

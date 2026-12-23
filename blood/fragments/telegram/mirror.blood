@@ -1,0 +1,183 @@
+/// What the agent says here, sent to Telegram.
+namespace telegram
+
+// A reply's files sent at most: as many as one message carries
+// (limits::FILES_PER_MESSAGE); past them, said so.
+const FILES_OUT_MAX: u64 = 8
+
+/// What a run sent, or why nothing.
+@derive(app.Shape)
+struct Mirrored {
+    sent: i64,
+    @app.Shape(omit_empty) started: Option<bool> = .None,
+    @app.Shape(omit_empty) typing: Option<bool> = .None,
+    @app.Shape(omit_empty) ended: Option<bool> = .None,
+    @app.Shape(omit_empty) unbuttoned: Option<bool> = .None,
+    @app.Shape(omit_empty) menu: Option<u64> = .None,
+    @app.Shape(omit_empty) set: Option<bool> = .None,
+    @app.Shape(omit_empty) files: Option<i64> = .None,
+    @app.Shape(omit_empty) why: Option<str> = .None,
+}
+
+fn unsent(why: str) -> Mirrored { Mirrored { sent: 0, why: .Some(why.clone()) } }
+
+/// Its run, a refusal of Telegram's no retry mends ending it.
+fn mirror(input: std.json.Value, job: app.Job) -> std.json.Value needs { app.Host } fails { base.Oops } {
+    let said = try { app.json(answered_by(js.at(input, "record"), job)?) } catch {
+        applib.Refused { says, at } => app.json(applib.refusing(job, applib.Refused { says, at })?),
+        _ => ?,
+    }
+    app.value(said)?
+}
+
+/// The message turn `turn`'s words answer: the one it was relayed from
+/// (`took`), if that came from the chat paired now, else none.
+fn answers_to(job: app.Job, turn: str, paired: Theirs) -> Option<i64> needs { app.Host } fails { base.Oops } {
+    let to = job.call<Turn, Place>("answers", Turn { turn: turn.clone() })?
+    if to.chat == .Some(paired.chat) { to.message } else { .None }
+}
+
+fn answered_by(record: std.json.Value, job: app.Job) -> Mirrored needs { app.Host } fails { base.Oops, applib.Refused } {
+    // its triggers' runs alone: each reply an agent posts here, and what
+    // of its turns its owner hears
+    if job.via != "channel" { return unsent("only its triggers send") }
+    // unlinked, or its door shut: the agent's words stay in the chat; and
+    // only the bound agent's replies reach Telegram, never another's here
+    let door = job.door.clone() ?? return unsent("not linked")
+    if applib.is_word(record, "channel", "work") { return mirror_work(record, door, job)? }
+    if !applib.is_word(record, "principal", door.to) { return unsent("not its bound agent's") }
+    let b = js.at(record, "body")
+    let turn = applib.word(b, "turn") ?? return unsent("not a reply")
+    if applib.is_yes(b, "interim") || (app.held(b, "kind").is_some() && !applib.is_word(b, "kind", "message")) { return unsent("not a reply") }
+    let text = app.trim(applib.word(b, "text") ?? "")
+    let files = js.items(js.at(b, "attachments"))
+    if text.is_empty() && files.is_empty() { return unsent("nothing said") }
+    let r = routed(job)?
+    let paired = r.paired ?? return unsent("no account paired")
+    // its answer: "typing…" stops, before it goes
+    job.tell("answered", InTurn { turn: .Some(turn.clone()) })?
+    let message = answers_to(job, turn, paired)?
+    // its words, then its files, each as Telegram shows it; those that
+    // did not go are said so after them, where they are instead
+    let words = if text.is_empty() { Spoken { ids: [], unpaired: false } } else { say(job, r.api, paired, text, message)? }
+    kept_as(job, paired, words.ids, whole(record, "seq"))?
+    let sent = words.ids.len().to_i64()
+    if files.is_empty() { return Mirrored { sent, why: if words.unpaired { .Some("no longer paired") } else { .None } } }
+    let carried = 0i64
+    // its account unpaired, or another paired, meanwhile: nothing more goes
+    if words.unpaired { return gone(sent, carried) }
+    let missed: Vec<str> = []
+    // bounded: FILES_OUT_MAX files, each at most two sends
+    for a in seq.first_of(files, FILES_OUT_MAX) {
+        let f = outgoing(a)
+        let out: Carried = match f { .Some(file) => send_file(job, r.api, paired, file, if sent + carried == 0 { message } else { .None })?, .None => .Lost }
+        match out {
+            .Unpaired => return gone(sent, carried),
+            .Big => missed.push(not_sent(f, true)),
+            .Lost => missed.push(not_sent(f, false)),
+            .Sent(id) => {
+                carried += 1
+                kept_as(job, paired, [id], whole(record, "seq"))?
+            }
+        }
+    }
+    if files.len() > FILES_OUT_MAX {
+        let n = files.len() - FILES_OUT_MAX
+        missed.push("$n more ${if n == 1 { "file is" } else { "files are" }} in your agent's chat in Finite.")
+    }
+    if !missed.is_empty() {
+        if !still_paired(job, paired)? { return gone(sent, carried) }
+        let _ = send(job, r.api, Message { chat_id: paired.chat, text: app.joined(missed, "\n") })?
+        sent += 1
+    }
+    Mirrored { sent: sent + carried, files: .Some(carried) }
+}
+
+fn gone(sent: i64, carried: i64) -> Mirrored { Mirrored { sent: sent + carried, files: .Some(carried), why: .Some("no longer paired") } }
+
+/// The messages its reply went in are its record as soon as each went,
+/// so a reply to one of them in Telegram quotes it, even while the rest
+/// of it is still going.
+fn kept_as(job: app.Job, paired: Theirs, ids: [Option<i64>], at: Option<i64>) needs { app.Host } fails { base.Oops } {
+    let messages: Vec<Relayed> = []
+    for id in ids { if id is .Some(n) { messages.push(Relayed { id: n }) } }
+    if messages.is_empty() { return }
+    job.tell("said", Said { chat: paired.chat, messages, seq: at ?? return })?
+}
+
+/// What of its agent's turns on `work` its owner hears in Telegram, as
+/// applib/turn_status.blood takes and words it: a question (its typing
+/// stopped: the turn waits on them), with buttons while its webhook takes
+/// their taps (`ask`), and their closure, which takes them off
+/// (`card_closed`); a turn's start (it works: typing that stopped for the
+/// turn before shows again) and end (its typing stopped, a failure said);
+/// the platform's card asking them (its turn goes on, so its typing does);
+/// and its agent's menu (`menu_synced`).
+fn mirror_work(record: std.json.Value, door: app.Door, job: app.Job) -> Mirrored needs { app.Host } fails { base.Oops, applib.Refused } {
+    let seq = app.held(record, "seq")
+    match applib.on_work(record, door, job.principal) {
+        .Not(why) => unsent(why),
+        .Menu => menu_synced(job, door, record)?,
+        .Closed(_) => card_closed(job, record)?,
+        .Start(turn) => {
+            let again = job.call<Heard, Again>("started", Heard { turn, seq })?.again
+            if again is .Some(shown) { job.tell("typing", shown)? }
+            Mirrored { sent: 0, started: .Some(true), typing: .Some(again.is_some()) }
+        }
+        .End { turn, text } => {
+            job.tell("ended", Heard { turn, seq })?
+            let ended: Option<bool> = .Some(true)
+            let words = text ?? ""
+            if words.is_empty() { return Mirrored { sent: 0, ended } }
+            let m = plainly(job, words)?
+            // with no account paired, only that
+            if m.why == .Some("no account paired") { return m }
+            m.ended = ended
+            m
+        }
+        .Ask(text) => plainly(job, text)?,
+        .Question { turn, text } => question(job, door, record, turn, text)?,
+    }
+}
+
+/// A turn that failed, or the platform's card: in plain words.
+fn plainly(job: app.Job, text: str) -> Mirrored needs { app.Host } fails { base.Oops, applib.Refused } {
+    let r = routed(job)?
+    let said = say(job, r.api, r.paired ?? return unsent("no account paired"), text, .None, true)?
+    Mirrored { sent: said.ids.len().to_i64(), why: if said.unpaired { .Some("no longer paired") } else { .None } }
+}
+
+/// Its agent's question: an answer to the message its turn answers, as a
+/// reply is: with buttons while its webhook takes their taps and its
+/// agent's bridge their answers, else as words, in Telegram's Markdown,
+/// whole.
+fn question(job: app.Job, door: app.Door, record: std.json.Value, turn: str, text: str) -> Mirrored needs { app.Host } fails { base.Oops, applib.Refused } {
+    let r = routed(job)?
+    let paired = r.paired ?? return unsent("no account paired")
+    job.tell("answered", InTurn { turn: .Some(turn.clone()) })?
+    let message = answers_to(job, turn, paired)?
+    let b = js.at(record, "body")
+    if r.buttons && takes(r.menu, door, "prompt_response") && applib.word(b, "prompt") is .Some(prompt) && applib.buttoned(b) is .Some(q) {
+        if !q.buttons.is_empty() { return Mirrored { sent: ask(job, r.api, paired, record, turn, prompt, q, message)? } }
+    }
+    let said = say(job, r.api, paired, text, message)?
+    Mirrored { sent: said.ids.len().to_i64(), why: if said.unpaired { .Some("no longer paired") } else { .None } }
+}
+
+/// The agent's menu, as it posted it here (`commands`): kept, so its
+/// owner's `/name` is that command, and set as the bot's `/` menu, while
+/// its bridge takes commands through a door (else the bot's menu is
+/// none: they would go as words).
+fn menu_synced(job: app.Job, door: app.Door, record: std.json.Value) -> Mirrored needs { app.Host } fails { base.Oops } {
+    let b = js.at(record, "body")
+    let menu = applib.menu_of(b, door.to) ?? return unsent("not its menu")
+    let relays = applib.relays_of(b)
+    let takes_commands = seq.has(relays, "command")
+    let n = menu.len()
+    if !job.call<Posted, Kept>("menu", Posted { agent: door.to.clone(), commands: app.value(app.json(menu))?, relays: .Some(app.value(app.json(relays))?), seq: app.held(record, "seq") })?.kept { return unsent("an older menu") }
+    let r = route_of(job)?
+    if r.bot.is_none() { return Mirrored { sent: 0, menu: .Some(n), why: .Some("no bot connected") } }
+    let shown: Vec<applib.Command> = if takes_commands { menu } else { [] }
+    let set = set_menu(job, r.api, shown)
+    Mirrored { sent: 0, menu: .Some(shown.len()), set: .Some(set) }
+}

@@ -1,0 +1,43 @@
+namespace fragment.fakes.mail
+
+priv fn send(mailer: Mailer, body: std.json.Value) -> u16 needs { task.All } {
+    base.sure(try fragment.fakes.http.post("${mailer.url}/send", [("content-type", "application/json")], std.bytes.of_str(body.encode())), "the mail fake answers")
+}
+
+/// Goal: the fake answers as the binding does: a message id for a
+/// whole message, kept for the test; a missing field refused; a lever's
+/// code once. Method: posts to it as the cell does.
+test "it keeps what it is sent" {
+    provide { task.Host } {
+        let mailer = Mailer.start(0, false)?
+        scope {
+            let served = fork { mailer.serves() }
+            let from = js.obj([("email", js.text("mail@fragment.localhost")), ("name", js.text("Fragment"))])
+            let whole = js.obj([("to", js.text("bob@example.com")), ("from", js.of(from)), ("subject", js.text("s")), ("text", js.text("t"))])
+            assert send(mailer, whole.clone()) == 200
+            assert mailer.sent_to("bob@example.com") == [Sent { to: "bob@example.com", from, subject: "s", text: "t" }]
+            let bare = js.obj([
+                ("to", js.text("bob@example.com")),
+                ("from", js.text("mail@fragment.localhost")),
+                ("subject", js.text("s")),
+                ("text", js.text("t")),
+            ])
+            assert send(mailer, bare.clone()) == 200
+            assert mailer.sent()[1].from == js.at(bare, "from")
+            assert send(mailer, js.obj([
+                ("to", js.text("bob@example.com")),
+                ("from", js.obj([("name", js.text("Fragment"))])),
+                ("subject", js.text("s")),
+                ("text", js.text("t")),
+            ])) == 400
+            assert send(mailer, js.obj([("to", js.text("bob@example.com")), ("from", js.text("f")), ("subject", js.text("s"))])) == 400
+            mailer.fail_next("E_RATE_LIMIT_EXCEEDED")
+            assert send(mailer, whole.clone()) == 500
+            assert send(mailer, whole) == 200
+            assert mailer.sent().len() == 3 // a refused message is not kept
+            mailer.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        mailer.free()
+    }
+}

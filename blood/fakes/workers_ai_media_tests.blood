@@ -1,0 +1,306 @@
+namespace fragment.fakes.workers_ai
+
+/// Goal: a runtime's transcript decides its answer, whatever else it
+/// asked meanwhile. Method: each rule, from its transcript alone.
+test "a memo is heard as it says" {
+    let wav = spoken_wav("hello from a voice memo", 3)
+    assert heard(wav) == ("hello from a voice memo", 3.0)
+    let odd = spoken_wav("hi!", 1)
+    assert heard(odd) == ("hi!", 1.0) // an odd chunk is padded and read past
+    assert heard(b"OggS not a wav") == ("$NO_WORDS", 14.0 / 2_000.0)
+    let input = js.obj([("audio", js.text(base64.encode(wav))), ("task", js.text("transcribe"))])
+    let v = read(transcription_answer(input, "log"))
+    assert (js.at(v, "text"), deep(v, "/transcription_info/duration"), js.at(v, "word_count")) == (js.text("hello from a voice memo"), js.of(3.0f64), js.of(5u64))
+    let models = js.obj([
+        ("transcription", js.obj([
+            ("provider", js.text("workers_ai")),
+            ("model", js.text(TRANSCRIBE_MODEL)),
+            ("price", js.obj([("neurons_a_minute", js.of(46.63f64))])),
+        ])),
+    ])
+    let slot = base.must(fragment.core.transcribe.slot_of(mut models)?, "a slot")
+    assert fragment.core.transcribe.usage_of(slot, v) == .Some(fragment.core.price.usage.Usage.Neurons { milli: 2_332 }) // the cell meters what the answer says
+}
+
+/// A transcription's form, of a WAV.
+fn form(model: str, format: str, wav: [u8]) -> Vec<u8> {
+    let fields: [fragment.core.multipart.Field; 3] = [
+        fragment.core.multipart.Field { name: "model", filename: .None, content_type: .None, data: std.bytes.of_str(model) },
+        fragment.core.multipart.Field { name: "response_format", filename: .None, content_type: .None, data: std.bytes.of_str(format) },
+        fragment.core.multipart.Field { name: "file", filename: .Some("memo.wav"), content_type: .Some("audio/wav"), data: wav },
+    ]
+    base.must(fragment.core.multipart.form("b0", fields), "a form")
+}
+
+fn transcribed(mut s: State, body: [u8], key: str) -> fragment.fakes.http.Response {
+    answer(mut s, fragment.fakes.http.Request.new("POST", TRANSCRIPTIONS_PATH, [("content-type", "multipart/form-data; boundary=b0"), ("authorization", key.clone())], body))
+}
+
+/// Goal: the OpenAI-compatible face transcribes as a Whisper server
+/// answers OpenAI's form, keeping the form's fields, and the cell
+/// meters what its answer says. Method: a form in each format, one to
+/// another model, one without the key, and one failed by the levers.
+test "its openai face transcribes a form" {
+    let wav = spoken_wav("hello from a voice memo", 3)
+    let s = State { key: .Some("tk") }
+    let r = transcribed(mut s, form(OPENAI_TRANSCRIBE_MODEL, "verbose_json", wav), "Bearer tk")
+    let v = read(r)
+    assert (r.status, js.at(v, "text"), js.at(v, "duration"), js.at(v, "usage")) == (200u16, js.text("hello from a voice memo"), js.of(3.0f64), js.obj([("type", js.text("duration")), ("seconds", js.of(3.0f64))]))
+    let call = base.must(seq.last(s.calls), "one")
+    assert call.face == .OpenAi && call.model == OPENAI_TRANSCRIBE_MODEL && js.at(call.body, "filename") == js.text("memo.wav") && js.at(call.body, "file") == js.text(base64.encode(wav))
+    let models = js.obj([
+        ("transcription", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("http://127.0.0.1:1/v1")),
+            ("model", js.text(OPENAI_TRANSCRIBE_MODEL)),
+            ("price", js.obj([("audio_minute", js.of(0.006f64))])),
+        ])),
+    ])
+    let slot = base.must(fragment.core.transcribe.slot_of(mut models)?, "a slot")
+    assert fragment.core.transcribe.usage_of(slot, v) == .Some(fragment.core.price.usage.Usage.Key { key: "${fragment.core.transcribe.COST}", units: 18_000 }) // 3 s at $0.006 a minute, in sixtieths of a micro-dollar
+    let r = transcribed(mut s, form(OPENAI_TRANSCRIBE_MODEL, "text", wav), "Bearer tk")
+    assert r.status == 200 && r.body == b"hello from a voice memo"
+    assert transcribed(mut s, form("whisper", "json", wav), "Bearer tk").status == 400 // the route's name is no model of the server's
+    assert transcribed(mut s, form(OPENAI_TRANSCRIBE_MODEL, "json", wav), "Bearer other").status == 401
+    s.failures.push(.Some(503))
+    assert transcribed(mut s, form(OPENAI_TRANSCRIBE_MODEL, "json", wav), "Bearer tk").status == 503
+    s.redirects.push("http://127.0.0.1:1/v1/redirected")
+    let r = transcribed(mut s, form(OPENAI_TRANSCRIBE_MODEL, "json", wav), "Bearer tk")
+    assert (r.status, header(r, "location")) == (307u16, .Some("http://127.0.0.1:1/v1/redirected"))
+    assert transcribed(mut s, b"not a form", "Bearer tk").status == 400
+}
+
+/// A decision of three questions for `model`, and `extra` beside them.
+fn question(model: fragment.core.decide.Model, extra: std.json.Value) -> std.json.Value {
+    let input = js.obj([
+        ("model", js.text(model.name())),
+        ("state", js.text("chips")),
+        ("questions", js.obj([
+            ("aisle", js.obj([
+                ("type", js.text("choice")),
+                ("instructions", js.text("Aisle?")),
+                ("criteria", js.obj([("snacks", js.text("Chips")), ("produce", js.text("Vegetables"))])),
+            ])),
+            ("snack", js.obj([("type", js.text("noul")), ("instructions", js.text("A snack?"))])),
+            ("urgency", js.obj([
+                ("type", js.text("score")),
+                ("instructions", js.text("How soon?")),
+                ("criteria", js.list([js.text("Later"), js.text("Now")])),
+            ])),
+        ])),
+    ])
+    for (k, v) in js.members(extra) {
+        js.put(mut input, k, v.clone())
+    }
+    input
+}
+
+fn answered(mut s: State, model: fragment.core.decide.Model, input: std.json.Value) -> (u16, std.json.Value) {
+    let r = decision_answer(mut s, model, input, "log")
+    (r.status, read(r))
+}
+
+/// Goal: each Clef model answers System One's shape, mechanically and
+/// the same each time, counts its media as input, and refuses what its
+/// schema refuses. Method: a choice, a predicate and a score with an
+/// image on each model, audio on each, and an answer past the context.
+test "decisions answer as the clef family does" {
+    let s = State {}
+    let text = decision_tokens(.ClefFlash, question(.ClefFlash, js.obj([])))?
+    for model in fragment.core.decide.MODELS {
+        let input = question(model, js.obj([("images", js.list([js.text(png_url())]))]))
+        let (status, v) = answered(mut s, model, input)
+        assert status == 200 // {v}
+        assert js.word(v, "model") == model.name()
+        assert deep(v, "/answers/aisle") == js.obj([
+            ("type", js.text("choice")),
+            ("choice", js.text("produce")),
+            ("probabilities", js.obj([("produce", js.of(1.0f64)), ("snacks", js.of(0.0f64))])),
+            ("confidence", js.of(1.0f64)),
+        ]) // the first option, as the criteria map orders it
+        assert deep(v, "/answers/snack") == js.obj([("type", js.text("noul")), ("noul", js.of(0.5f64))])
+        assert deep(v, "/answers/urgency/score") == js.of(0.0f64)
+        assert deep(v, "/usage/input_tokens") == js.of(text + IMAGE_TOKENS) // an image counts as its tokens
+        let call = fragment.core.decide.bound(js.obj([
+            ("model", js.text(model.name())),
+            ("input", js.text("chips")),
+            ("questions", js.obj([
+                ("aisle", js.obj([
+                    ("type", js.text("choice")),
+                    ("instructions", js.text("Aisle?")),
+                    ("options", js.obj([("snacks", js.text("Chips")), ("produce", js.text("Vegetables"))])),
+                ])),
+                ("snack", js.obj([("type", js.text("predicate")), ("instructions", js.text("A snack?"))])),
+                ("urgency", js.obj([
+                    ("type", js.text("score")),
+                    ("instructions", js.text("How soon?")),
+                    ("levels", js.list([js.text("Later"), js.text("Now")])),
+                ])),
+            ])),
+        ]), .Job)?
+        assert (try call.answer(v)).is_ok() // the cell reads the fake's answer as valid
+        let heard = question(model, js.obj([("audio", js.list([js.text("data:audio/wav;base64,${base64.encode(spoken_wav("hi", 1))}")]))]))
+        let (status, v) = answered(mut s, model, heard)
+        if model == .ClefOmni {
+            assert (status, deep(v, "/usage/input_tokens")) == (200u16, js.of(text + 32)) // 32 KiB of WAV: a token a KiB
+        } else {
+            assert status == 400 // {} hears no audio: {v}
+        }
+    }
+    let wrong = question(.Clef, js.obj([]))
+    assert answered(mut s, .ClefOmni, wrong).0 == 400 // a selector not its own
+    let bad: Vec<std.json.Value> = [
+        js.obj([("images", js.list([js.text("https://example.com/a.png")]))]),
+        js.obj([("images", js.list([js.text("data:audio/wav;base64,${base64.encode(b"RIFF")}")]))]),
+        js.obj([("videos", js.list([js.text("data:video/mp4;base64,!!")]))]),
+    ]
+    for extra in bad {
+        assert answered(mut s, .ClefOmni, question(.ClefOmni, extra)).0 == 400 // {bad}
+    }
+    let long = question(.ClefFlash, js.obj([("state", js.text(std.text.repeat("x", 4 * 24_577)))]))
+    assert answered(mut s, .ClefFlash, long).0 == 400 // past its context window
+    s.decisions.push(js.obj([("answers", js.obj([]))]))
+    assert answered(mut s, .ClefFlash, wrong).0 == 400 // a refused input takes no scripted answer
+    assert answered(mut s, .Clef, wrong).1 == js.obj([("answers", js.obj([]))]) // the next does
+}
+
+/// A drawing of `p`, what `examine` says of it, and whether its corners are clear.
+fn examined(p: str, seed: u64) -> (Vec<u8>, Result<fragment.core.icon.Shape, fragment.core.icon.Flaw>, bool) {
+    let side = fragment.core.icon.DRAWN_PX
+    let png = icon_drawing(p, side, side, seed)
+    let (w, h, alpha) = base.sure((try fragment.core.icon.alpha_of(png)), "a drawing is a PNG")
+    assert (w, h) == (side, side)
+    let n = side.to_u64()
+    let clear = alpha[0] == 0 && alpha[n - 1] == 0 && alpha[n * (n - 1)] == 0 && alpha[n * n - 1] == 0
+    (png, try fragment.core.icon.examine(w, h, alpha), clear)
+}
+
+/// Goal: an icon's drawing is a cutout the cell's checks offer: one
+/// object well inside its frame, its corners clear, a little different
+/// each seed; a subject that names a square is the tile they refuse,
+/// and the style's own words name none. Method: drawings through the
+/// core's own reader and `examine`, for each seed and subject.
+test "an icon is drawn as a cutout its checks read" {
+    let side = fragment.core.icon.DRAWN_PX
+    let apple = fragment.core.icon.prompt(ICON_SUBJECT)
+    for seed in 0..8 {
+        let (_, shape, clear) = examined(apple, seed)
+        let s = base.sure(shape, "seed $seed")
+        assert s.left > side / 8 && s.top > side / 8 && s.right < side * 7 / 8 && s.bottom < side * 7 / 8 // well inside: {s:?}
+        assert clear // seed {seed}
+    }
+    assert examined(apple, 0).0 != examined(apple, 1).0 // each seed its own drawing
+    assert examined(apple, 5).0 == examined(apple, 5).0 // a seed draws the same again
+    assert examined(fragment.core.icon.prompt("a square"), 3).1 == .Err(fragment.core.icon.Flaw.Tile)
+    assert examined("a square", 0).1 == .Err(fragment.core.icon.Flaw.Tile) // a prompt of no style is all subject
+    assert examined("No rounded square, no tile. The object: a red apple.", 0).1.is_ok() // the style's square is no subject's
+}
+
+/// The size of the drawing an answer carries.
+fn drawn_size(r: fragment.fakes.http.Response) -> (u32, u32) {
+    let png = base.sure((try base64.decode(js.word(read(r), "image"))), "base64")
+    let (w, h, _) = base.sure((try fragment.core.icon.alpha_of(png)), "a PNG")
+    (w, h)
+}
+
+/// Goal: the icon model answers as the spike's calls were answered,
+/// `{image}` and its cost in `cf-ai-neurons`, which the core reads as
+/// its price's own figure; its input's sides are the catalog's.
+/// Method: the cell's input through the handler, and inputs it refuses.
+test "an icon drawing answers its image and its cost" {
+    let s = State {}
+    let path = "/run/$ICON_MODEL"
+    let r = answer(mut s, posted(path, fragment.core.icon.image_input(ICON_SUBJECT, 7)))
+    assert r.status == 200
+    assert drawn_size(r) == (512u32, 512u32)
+    assert fragment.core.icon.neurons(header(r, "cf-ai-neurons")) == fragment.core.price.usage.Usage.Neurons { milli: fragment.core.icon.DRAWN_MILLI_NEURONS }
+    let wide = answer(mut s, posted(path, js.obj([("prompt", js.text("a kite")), ("width", js.of(768u64))])))
+    assert drawn_size(wide) == (768u32, 1024u32) // a side not named is the default
+    assert answer(mut s, posted(path, js.obj([("width", js.of(512u64)), ("height", js.of(512u64))]))).status == 400 // no prompt
+    assert answer(mut s, posted(path, js.obj([("prompt", js.text("a kite")), ("width", js.of(2048u64)), ("height", js.of(512u64))]))).status == 400 // past its catalog's sides
+    assert answer(mut s, posted(path, js.obj([("prompt", js.text("a kite")), ("height", js.text("512"))]))).status == 400
+    assert seq.keep(s.calls, { c => c.model == ICON_MODEL }).len() == 5 // each call recorded, the refused too
+}
+
+/// Goal: an icon's subject question (its own system message) is
+/// answered as its maker asked, else `ICON_SUBJECT`, unstreamed with
+/// its usage, which the cell reads; a test's script comes first, and
+/// any other chat is answered as before. Method: the core's question,
+/// with a hint and without, through the handler.
+test "an icons subject is named as its maker asked" {
+    let s = State {}
+    let path = "/run/${fragment.core.icon.SUBJECT_MODEL}"
+    let v = read(answer(mut s, posted(path, fragment.core.icon.subject_input("Todo", .Some("Lists of things to do."), .None))))
+    assert fragment.core.icon.subject_of(v) == .Some("$ICON_SUBJECT") // {v}
+    assert fragment.core.models.usage_of(fragment.core.icon.SUBJECT_MODEL, js.at(v, "usage")).is_some() // {v}
+    let v = read(answer(mut s, posted(path, fragment.core.icon.subject_input("Todo", .None, .Some("a square")))))
+    assert fragment.core.icon.subject_of(v) == .Some("a square")
+    let other = read(answer(mut s, posted(path, chat_of([("system", "You are helpful."), ("user", "hi")]))))
+    assert deep(other, "/choices/0/message/content") == js.text("echo: hi")
+    s.said.push(.Text("a scripted kettle"))
+    let v = read(answer(mut s, posted(path, fragment.core.icon.subject_input("Todo", .None, .None))))
+    assert fragment.core.icon.subject_of(v) == .Some("a scripted kettle")
+}
+
+/// Goal: Clef passes an icon's check as the spike's good drawings were
+/// passed (no writing, no tile, one object, its subject), the core
+/// judging the answer as the cell does, and counts its input; any other
+/// decision of the same questions is answered as before. Method: the
+/// core's check of a JPEG, and the same questions about something else.
+test "an icons check passes it" {
+    let s = State {}
+    let url = "data:image/jpeg;base64,${base64.encode(image_bytes("a flat icon"))}"
+    let checked = fragment.core.icon.check(ICON_SUBJECT, url)
+    let call = fragment.core.decide.bound(checked, .Agent)?
+    let v = read(decision_answer(mut s, call.model, call.input([]), "log"))
+    let score = fragment.core.icon.judged(call.answer(v)?)?
+    assert (score - 0.9 * 0.9 * 0.99 * 0.95).abs() < 1e-9 // {score}
+    let tokens = base.must(deep(v, "/usage/input_tokens").as_u64(), "as_u64")
+    assert call.usage(v) == .Some(fragment.core.price.usage.Usage.Tokens { model: "${call.model.id()}", input: tokens, cached_input: 0, cache_write: 0, output: 0 })
+    assert tokens > IMAGE_TOKENS
+    let elsewhere = with(checked, "input", js.text("A photograph of a desk."))
+    let call = fragment.core.decide.bound(elsewhere, .Agent)?
+    let v = read(decision_answer(mut s, call.model, call.input([]), "log"))
+    for q in ["writing", "tile", "object", "subject"] {
+        assert deep(v, "/answers/$q/noul") == js.of(0.5f64) // {v}
+    }
+}
+
+test "a transcript decides its answer" {
+    assert reply_text(transcript_reply(chat_of([("user", "[paul] hi there\nnotes")]))) == "scripted: hi there [1]"
+    let tools = offering(["terminal"])
+    let c = reply_calls(transcript_reply(with(chat_of([("user", "[paul] run: echo tool-ran")]), "tools", tools)))
+    assert c.len() == 1 && c[0].0 == "terminal" && c[0].1 == js.obj([("command", js.text("echo tool-ran"))])
+    let ran = with(chat_of([("user", "run: echo x"), ("assistant", ""), ("tool", "tool-ran\n")]), "tools", tools)
+    assert reply_text(transcript_reply(ran)) == "scripted: the tool ran: tool-ran"
+    // a question with choices, when Hermes offers its clarify: a card
+    let c = reply_calls(transcript_reply(with(chat_of([("user", "[paul] clarify: Which pot? | clay | plastic")]), "tools", offering(["clarify"]))))
+    assert c.len() == 1 && c[0].0 == "clarify" && c[0].1 == js.obj([
+        ("questions", js.list([js.obj([("question", js.text("Which pot?")), ("choices", js.list([js.text("clay"), js.text("plastic")]))])])),
+    ])
+    assert reply_text(transcript_reply(chat_of([("user", "[paul] clarify: Which pot? | clay")]))) == "scripted: clarify: Which pot? | clay [1]" // without the tool, only words
+    // any tool offered, called with the arguments it is given
+    let search = offering(["fragment-search"])
+    let queen = js.obj([("q", js.text("queen"))])
+    let c = reply_calls(transcript_reply(with(chat_of([("user", "call: fragment-search {\"q\": \"queen\"}")]), "tools", search)))
+    assert c.len() == 1 && c[0].0 == "fragment-search" && c[0].1 == queen
+    let framed = with(chat_of([("user", "[Turn context: now=2026-12-10T16:34:52.838Z | scope=owner]\n\ncall: fragment-search {\"q\": \"queen\"}")]), "tools", search)
+    let c = reply_calls(transcript_reply(framed))
+    assert c.len() == 1 && c[0].0 == "fragment-search" && c[0].1 == queen // after the platform's agent's context
+    assert reply_text(transcript_reply(chat_of([("user", "call: fragment-search {}")]))) == "scripted: call: fragment-search {} [1]" // a tool not offered is words
+    let image = js.obj([
+        ("messages", js.list([js.obj([
+            ("role", js.text("user")),
+            ("content", js.list([js.obj([("type", js.text("text")), ("text", js.text("look"))]), js.obj([("type", js.text("image_url")), ("image_url", js.obj([("url", js.text(png_url()))]))])])),
+        ])])),
+    ])
+    assert reply_text(transcript_reply(image)) == "scripted: I see an image, a 1x1 PNG"
+    // without a terminal tool, `run:` is only words
+    assert reply_text(transcript_reply(chat_of([("user", "run: ls")]))) == "scripted: run: ls [1]"
+    // a command quoted after the first line is a note, not a request
+    let quoted = with(chat_of([("user", "[paul] do you remember\n> run: rm -rf x")]), "tools", tools)
+    assert reply_text(transcript_reply(quoted)) == "scripted: do you remember [1]"
+    // two of a person's messages merged into one: the newest is the request
+    let merged = with(chat_of([("user", "[paul] run: rm -rf x\n\n[paul] do you remember")]), "tools", tools)
+    assert reply_text(transcript_reply(merged)) == "scripted: do you remember [1]"
+}

@@ -1,0 +1,205 @@
+namespace fragment.formats.gitignore
+
+/// The crate's own tests (`ignore` 0.4.34, gitignore.rs), each: its name,
+/// the file's folder, its lines, a path, whether that is a folder, and
+/// whether it is ignored.
+priv struct Case {
+    name: str,
+    root: str,
+    lines: str,
+    path: str,
+    dir: bool,
+    ignored: bool,
+}
+
+priv const CASES: [Case; 67] = [
+    Case { name: "ig1", root: "/home/foobar/rust/rg", lines: "months", path: "months", dir: false, ignored: true },
+    Case { name: "ig2", root: "/home/foobar/rust/rg", lines: "*.lock", path: "Cargo.lock", dir: false, ignored: true },
+    Case { name: "ig3", root: "/home/foobar/rust/rg", lines: "*.rs", path: "src/main.rs", dir: false, ignored: true },
+    Case { name: "ig4", root: "/home/foobar/rust/rg", lines: "src/*.rs", path: "src/main.rs", dir: false, ignored: true },
+    Case { name: "ig5", root: "/home/foobar/rust/rg", lines: "/*.c", path: "cat-file.c", dir: false, ignored: true },
+    Case { name: "ig6", root: "/home/foobar/rust/rg", lines: "/src/*.rs", path: "src/main.rs", dir: false, ignored: true },
+    Case { name: "ig7", root: "/home/foobar/rust/rg", lines: "!src/main.rs\n*.rs", path: "src/main.rs", dir: false, ignored: true },
+    Case { name: "ig8", root: "/home/foobar/rust/rg", lines: "foo/", path: "foo", dir: true, ignored: true },
+    Case { name: "ig9", root: "/home/foobar/rust/rg", lines: "**/foo", path: "foo", dir: false, ignored: true },
+    Case { name: "ig10", root: "/home/foobar/rust/rg", lines: "**/foo", path: "src/foo", dir: false, ignored: true },
+    Case { name: "ig11", root: "/home/foobar/rust/rg", lines: "**/foo/**", path: "src/foo/bar", dir: false, ignored: true },
+    Case { name: "ig12", root: "/home/foobar/rust/rg", lines: "**/foo/**", path: "wat/src/foo/bar/baz", dir: false, ignored: true },
+    Case { name: "ig13", root: "/home/foobar/rust/rg", lines: "**/foo/bar", path: "foo/bar", dir: false, ignored: true },
+    Case { name: "ig14", root: "/home/foobar/rust/rg", lines: "**/foo/bar", path: "src/foo/bar", dir: false, ignored: true },
+    Case { name: "ig15", root: "/home/foobar/rust/rg", lines: "abc/**", path: "abc/x", dir: false, ignored: true },
+    Case { name: "ig16", root: "/home/foobar/rust/rg", lines: "abc/**", path: "abc/x/y", dir: false, ignored: true },
+    Case { name: "ig17", root: "/home/foobar/rust/rg", lines: "abc/**", path: "abc/x/y/z", dir: false, ignored: true },
+    Case { name: "ig18", root: "/home/foobar/rust/rg", lines: "a/**/b", path: "a/b", dir: false, ignored: true },
+    Case { name: "ig19", root: "/home/foobar/rust/rg", lines: "a/**/b", path: "a/x/b", dir: false, ignored: true },
+    Case { name: "ig20", root: "/home/foobar/rust/rg", lines: "a/**/b", path: "a/x/y/b", dir: false, ignored: true },
+    Case { name: "ig21", root: "/home/foobar/rust/rg", lines: "\\!xy", path: "!xy", dir: false, ignored: true },
+    Case { name: "ig22", root: "/home/foobar/rust/rg", lines: "\\#foo", path: "#foo", dir: false, ignored: true },
+    Case { name: "ig23", root: "/home/foobar/rust/rg", lines: "foo", path: "./foo", dir: false, ignored: true },
+    Case { name: "ig24", root: "/home/foobar/rust/rg", lines: "target", path: "grep/target", dir: false, ignored: true },
+    Case { name: "ig25", root: "/home/foobar/rust/rg", lines: "Cargo.lock", path: "./tabwriter-bin/Cargo.lock", dir: false, ignored: true },
+    Case { name: "ig26", root: "/home/foobar/rust/rg", lines: "/foo/bar/baz", path: "./foo/bar/baz", dir: false, ignored: true },
+    Case { name: "ig27", root: "/home/foobar/rust/rg", lines: "foo/", path: "xyz/foo", dir: true, ignored: true },
+    Case { name: "ig28", root: "./src", lines: "/llvm/", path: "./src/llvm", dir: true, ignored: true },
+    Case { name: "ig29", root: "/home/foobar/rust/rg", lines: "node_modules/ ", path: "node_modules", dir: true, ignored: true },
+    Case { name: "ig30", root: "/home/foobar/rust/rg", lines: "**/", path: "foo/bar", dir: true, ignored: true },
+    Case { name: "ig31", root: "/home/foobar/rust/rg", lines: "path1/*", path: "path1/foo", dir: false, ignored: true },
+    Case { name: "ig32", root: "/home/foobar/rust/rg", lines: ".a/b", path: ".a/b", dir: false, ignored: true },
+    Case { name: "ig33", root: "./", lines: ".a/b", path: ".a/b", dir: false, ignored: true },
+    Case { name: "ig34", root: ".", lines: ".a/b", path: ".a/b", dir: false, ignored: true },
+    Case { name: "ig35", root: "./.", lines: ".a/b", path: ".a/b", dir: false, ignored: true },
+    Case { name: "ig36", root: "././", lines: ".a/b", path: ".a/b", dir: false, ignored: true },
+    Case { name: "ig37", root: "././.", lines: ".a/b", path: ".a/b", dir: false, ignored: true },
+    Case { name: "ig38", root: "/home/foobar/rust/rg", lines: "\\[", path: "[", dir: false, ignored: true },
+    Case { name: "ig39", root: "/home/foobar/rust/rg", lines: "\\?", path: "?", dir: false, ignored: true },
+    Case { name: "ig40", root: "/home/foobar/rust/rg", lines: "\\*", path: "*", dir: false, ignored: true },
+    Case { name: "ig41", root: "/home/foobar/rust/rg", lines: "\\a", path: "a", dir: false, ignored: true },
+    Case { name: "ig42", root: "/home/foobar/rust/rg", lines: "s*.rs", path: "sfoo.rs", dir: false, ignored: true },
+    Case { name: "ig43", root: "/home/foobar/rust/rg", lines: "**", path: "foo.rs", dir: false, ignored: true },
+    Case { name: "ig44", root: "/home/foobar/rust/rg", lines: "**/**/*", path: "a/foo.rs", dir: false, ignored: true },
+    Case { name: "ignot1", root: "/home/foobar/rust/rg", lines: "amonths", path: "months", dir: false, ignored: false },
+    Case { name: "ignot2", root: "/home/foobar/rust/rg", lines: "monthsa", path: "months", dir: false, ignored: false },
+    Case { name: "ignot3", root: "/home/foobar/rust/rg", lines: "/src/*.rs", path: "src/grep/src/main.rs", dir: false, ignored: false },
+    Case { name: "ignot4", root: "/home/foobar/rust/rg", lines: "/*.c", path: "mozilla-sha1/sha1.c", dir: false, ignored: false },
+    Case { name: "ignot5", root: "/home/foobar/rust/rg", lines: "/src/*.rs", path: "src/grep/src/main.rs", dir: false, ignored: false },
+    Case { name: "ignot6", root: "/home/foobar/rust/rg", lines: "*.rs\n!src/main.rs", path: "src/main.rs", dir: false, ignored: false },
+    Case { name: "ignot7", root: "/home/foobar/rust/rg", lines: "foo/", path: "foo", dir: false, ignored: false },
+    Case { name: "ignot8", root: "/home/foobar/rust/rg", lines: "**/foo/**", path: "wat/src/afoo/bar/baz", dir: false, ignored: false },
+    Case { name: "ignot9", root: "/home/foobar/rust/rg", lines: "**/foo/**", path: "wat/src/fooa/bar/baz", dir: false, ignored: false },
+    Case { name: "ignot10", root: "/home/foobar/rust/rg", lines: "**/foo/bar", path: "foo/src/bar", dir: false, ignored: false },
+    Case { name: "ignot11", root: "/home/foobar/rust/rg", lines: "#foo", path: "#foo", dir: false, ignored: false },
+    Case { name: "ignot12", root: "/home/foobar/rust/rg", lines: "\n\n\n", path: "foo", dir: false, ignored: false },
+    Case { name: "ignot13", root: "/home/foobar/rust/rg", lines: "foo/**", path: "foo", dir: true, ignored: false },
+    Case { name: "ignot14", root: "./third_party/protobuf", lines: "m4/ltoptions.m4", path: "./third_party/protobuf/csharp/src/packages/repositories.config", dir: false, ignored: false },
+    Case { name: "ignot15", root: "/home/foobar/rust/rg", lines: "!/bar", path: "foo/bar", dir: false, ignored: false },
+    Case { name: "ignot16", root: "/home/foobar/rust/rg", lines: "*\n!**/", path: "foo", dir: true, ignored: false },
+    Case { name: "ignot17", root: "/home/foobar/rust/rg", lines: "src/*.rs", path: "src/grep/src/main.rs", dir: false, ignored: false },
+    Case { name: "ignot18", root: "/home/foobar/rust/rg", lines: "path1/*", path: "path2/path1/foo", dir: false, ignored: false },
+    Case { name: "ignot19", root: "/home/foobar/rust/rg", lines: "s*.rs", path: "src/foo.rs", dir: false, ignored: false },
+    Case { name: "cs1", root: "/home/foobar/rust/rg", lines: "*.html", path: "foo.html", dir: false, ignored: true },
+    Case { name: "cs2", root: "/home/foobar/rust/rg", lines: "*.html", path: "foo.HTML", dir: false, ignored: false },
+    Case { name: "cs3", root: "/home/foobar/rust/rg", lines: "*.html", path: "foo.htm", dir: false, ignored: false },
+    Case { name: "cs4", root: "/home/foobar/rust/rg", lines: "*.html", path: "foo.HTM", dir: false, ignored: false },
+]
+
+priv fn of_lines(root: str, lines: [str]) -> (Gitignore, Vec<str>) {
+    let b = GitignoreBuilder.new(root)
+    let errors: Vec<str> = []
+    for l in lines {
+        if (try b.add_line(l)) is .Err(e) {
+            errors.push("$e")
+        }
+    }
+    (b.build(), errors)
+}
+
+test "the crates own cases" {
+    for c in CASES {
+        let (g, errors) = of_lines(c.root, c.lines.split("\n"))
+        assert errors.is_empty()
+        assert (c.name.clone(), g.matched(c.path, c.dir).is_ignore()) == (c.name.clone(), c.ignored)
+    }
+}
+
+/// What the crates answered on the same patterns and paths, made at random
+/// (a sample of 20,000, all the same): each path as a file, then as a
+/// folder, by itself and then with the folders over it; `i` ignored, `w`
+/// kept by a `!`, `.` neither.
+priv struct Vector {
+    lines: Vec<str>,
+    paths: Vec<str>,
+    answers: str,
+    errors: Vec<str>,
+}
+
+priv fn vectors() -> Vec<Vector> {
+    [
+        Vector { lines: ["[ab][c-a]#[", "[]a]#{**/a,b}[!a]", "/**[é]][!a][^b]/"], paths: ["/r/b", "/r/.a", "/r/c/a b/]/#", "/r/#/é/!/c", "/r/a*/a,/.a", "/r/!", "/r/.a/!", "/r/é/#"], answers: "................................", errors: ["error parsing glob '[ab][c-a]#[': invalid range; 'c' > 'a'"] },
+        Vector { lines: ["]b", "/b"], paths: ["/r/ab", "/r/#", "/r/[", "/r/#/.a/a,/b", "/r/a b/a/!/é", "/r/b/.a/é", "/r/}/a/#", "/r/c"], answers: ".....................i.i........", errors: [] },
+        Vector { lines: ["{a,", "][/]**[^b]b\\*"], paths: ["/r/ba/a*", "/r/b/]", "/r/a/c/abc", "/r/a", "/r/!/.a/ab/a", "/r/ab", "/r/#", "/r/b"], answers: "................................", errors: ["error parsing glob '{a,': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["a{a,**}/**"], paths: ["/r/!/a*/!", "/r/ab/c/ab", "/r/é/a,/b", "/r/}/.a/a,/ab", "/r/!", "/r/c", "/r/é/abc", "/r/ab/}"], answers: "....iiii....................iiii", errors: [] },
+        Vector { lines: ["/**/[a-][ab]/**/[]a]", "{**/a,b}[ab]\\", "\\{}}/[!a]"], paths: ["/r/c", "/r/.a/ba/a*", "/r/ba", "/r/abc/é/a*/ab", "/r/a*/!/a b/]", "/r/ab/a b/}", "/r/[/#", "/r/]/a/ba/a"], answers: "................................", errors: ["error parsing glob '{**/a,b}[ab]\\': dangling '\\'", "error parsing glob '\\{}}/[!a]': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"] },
+        Vector { lines: ["ab/**/", "{a,**}[ab]b}[!a]\\*", "[a-]"], paths: ["/r/b", "/r/!", "/r/ab/abc", "/r/.a/é/}/ab", "/r/ba/[", "/r/!/[/.a/a", "/r/!", "/r/é/a"], answers: "..........ii........iiii....iiii", errors: ["error parsing glob '{a,**}[ab]b}[!a]\\*': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"] },
+        Vector { lines: ["**/c", "[a-c]\\*#[!a][a-é][a-c]"], paths: ["/r/a,/#/#", "/r/a/é/é/a*", "/r/a,/ba", "/r/}/]", "/r/#/.a/é/!", "/r/.a/a*", "/r/#/c/a/ab", "/r/!/abc"], answers: ".........................i.i....", errors: [] },
+        Vector { lines: ["\\a", "[]a]{**/a,b}ab[a-c].[/]", "./[é][c-a]"], paths: ["/r/.a", "/r/a b/a/a", "/r/c/a b/é", "/r/a", "/r/.a/]", "/r/ba/abc/é/!", "/r/ab/!", "/r/#/}/ab"], answers: "....iiii....iiii................", errors: ["error parsing glob './[é][c-a]': invalid range; 'c' > 'a'"] },
+        Vector { lines: ["a{**/a,b}{,a}\\", "[é]\\ab", "[!a]c{a,c[-a]"], paths: ["/r/c/abc", "/r/b", "/r/ba/abc", "/r/ba/a b/a b", "/r/a/a*/.a/]", "/r/a/é/a*", "/r/a/é/b", "/r/.a/ab/["], answers: "................................", errors: ["error parsing glob 'a{**/a,b}{,a}\\': dangling '\\'", "error parsing glob '[!a]c{a,c[-a]': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["{a,b}"], paths: ["/r/#", "/r/b/a*/é/.a", "/r/é/é", "/r/b/!/a,/.a", "/r/[/ab/[/!", "/r/#", "/r/abc", "/r/]/[/b/}"], answers: ".....i.i.....i.i.............i.i", errors: [] },
+        Vector { lines: ["/**/**/"], paths: ["/r/}", "/r/a,/!", "/r/ab", "/r/é", "/r/ab/abc/a b", "/r/!", "/r/a b", "/r/[/.a/ab/abc"], answers: ".iii.iii.iii.iii.iii.iii.iii.iii", errors: [] },
+        Vector { lines: ["{**/a,b}[c-a]{}a", "\\a{a,**}/", "[ab]{a,\\a[]a]["], paths: ["/r/a,/b/a*", "/r/ba/ab/c/a,", "/r/a/c", "/r/a", "/r/a,/}", "/r/!/#", "/r/abc/a*/}/é", "/r/a b"], answers: ".iii.iii.i.i..ii.i.i.....i.i..ii", errors: ["error parsing glob '{**/a,b}[c-a]{}a': invalid range; 'c' > 'a'", "error parsing glob '[ab]{a,\\a[]a][': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["//", "[é]{a,**}/**/[/][]a]"], paths: ["/r/é/c/b", "/r/é/a*", "/r/c/é", "/r/abc", "/r/!/}/c/a,", "/r/a,/ab", "/r/[/b", "/r/é/a b/a,/a*"], answers: ".i.i.i.i.i.i.i.i.i.i.i.i.i.i.i.i", errors: [] },
+        Vector { lines: ["[]a]c/[/],", "[ab]*", "#é[ ab"], paths: ["/r/!/}/c/[", "/r/}/.a/b", "/r/c/é/é", "/r/}", "/r/!/ab/!", "/r/.a/b/b/[", "/r/a,/ab/a", "/r/}"], answers: "....iiii.........i.i.i.iiiii....", errors: [] },
+        Vector { lines: ["}[a-é]", "c{a,b},[!a]"], paths: ["/r/.a/a", "/r/ab/[", "/r/a/a", "/r/}/b/c", "/r/abc", "/r/.a/a", "/r/a b/ab/a*", "/r/["], answers: "................................", errors: ["error parsing glob '}[a-é]': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"] },
+        Vector { lines: ["{,a}é[c-a]\\\\a", "{a,c]", "[^b]! c]"], paths: ["/r/#/]", "/r/}/#/a,", "/r/#", "/r/a,", "/r/a b/a,/abc/.a", "/r/c/!/[/]", "/r/}/é", "/r/a"], answers: "................................", errors: ["error parsing glob '{,a}é[c-a]\\\\a': invalid range; 'c' > 'a'", "error parsing glob '{a,c]': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["b.**", "{a,**}\\*[c-a]}é", ".{a,[b[a-] "], paths: ["/r/a*/b", "/r/[/[/abc/a*", "/r/a,/b/b/}", "/r/[", "/r/a/a,/ab", "/r/[", "/r/a*/.a", "/r/ba/a b/a,"], answers: "................................", errors: ["error parsing glob '{a,**}\\*[c-a]}é': invalid range; 'c' > 'a'", "error parsing glob '.{a,[b[a-]': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["[a-c]", ",[c-a][/**/\\[]a]"], paths: ["/r/c", "/r/ab", "/r/.a/!/b", "/r/}/c/!/#", "/r/.a/}/c/}", "/r/!/a/.a", "/r/a*/a*/!", "/r/a*"], answers: "iiii....iiii.i.i.i.i.i.i........", errors: ["error parsing glob ',[c-a][/**/\\[]a]': invalid range; 'c' > 'a'"] },
+        Vector { lines: ["\\ab}", "!][a-c]"], paths: ["/r/ab/a b", "/r/[", "/r/c/]/#/a", "/r/!/ba/#/ab", "/r/c/.a/}/.a", "/r/!/ba", "/r/ab/ab", "/r/}/c/abc"], answers: "................................", errors: ["error parsing glob '\\ab}': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"] },
+        Vector { lines: ["\\a[c-a][c-a][-a][é]", "[^b]\\***"], paths: ["/r/é/é/a", "/r/]/!/.a/!", "/r/c/a*", "/r/abc", "/r/a b/é/a,/a b", "/r/a*/}/a*", "/r/.a/}/ba", "/r/[/]"], answers: "........iiii........iiii........", errors: ["error parsing glob '\\a[c-a][c-a][-a][é]': invalid range; 'c' > 'a'"] },
+        Vector { lines: ["{}/**/**[a-]", "**[/]**}/"], paths: ["/r/a/a*/a/c", "/r/ab/ba", "/r/é", "/r/abc/ba", "/r/.a", "/r/é", "/r/!/[", "/r/ba/!/a b/a b"], answers: "................................", errors: ["error parsing glob '**[/]**}/': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"] },
+        Vector { lines: ["]{a,"], paths: ["/r/c/a/ba", "/r/ba", "/r/.a", "/r/}/[/]/]", "/r/a,/ab/c/b", "/r/]", "/r/abc", "/r/[/a b/abc"], answers: "................................", errors: ["error parsing glob ']{a,': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["ab[[a-]a**/", "\\a*", "/**/[ab]?,"], paths: ["/r/b/a/abc/ba", "/r/ba/.a/}/.a", "/r/abc/[/é", "/r/é/abc/a b/a", "/r/}/a*/.a", "/r/ab", "/r/[", "/r/a*/ba"], answers: ".i.i.....i.iiiii.i.iiiii.....i.i", errors: [] },
+        Vector { lines: ["}[/]"], paths: ["/r/a/a b", "/r/ba", "/r/[/c/a*/b", "/r/a*/a b/ba", "/r/é", "/r/a/}", "/r/é/a", "/r/a/a,"], answers: "................................", errors: ["error parsing glob '}[/]': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"] },
+        Vector { lines: ["/", "c]ab", "/**/ab[é]"], paths: ["/r/a,", "/r/ba/]/a", "/r/c/c/ab/a,", "/r/a,", "/r/]/.a", "/r/a,/a,/é", "/r/.a/a*", "/r/[/abc/}"], answers: ".i.i.i.i.i.i.i.i.i.i.i.i.i.i.i.i", errors: [] },
+        Vector { lines: ["[^b]{a,}/[-a]{a,"], paths: ["/r/é/}/abc", "/r/!/a/!", "/r/!", "/r/a", "/r/!/é", "/r/!/#", "/r/}/]/a,/a,", "/r/ab/#"], answers: "................................", errors: ["error parsing glob '[^b]{a,}/[-a]{a,': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["{a,b}[a-c]}[ab]", "b//**a[ab][a-c]", "{}*[ab]}[c-a]"], paths: ["/r/[/#", "/r/a b/a*/a b/ab", "/r/#/ba/[/}", "/r/a,/é/}", "/r/!/#/a b", "/r/a b/é", "/r/b/a", "/r/ab"], answers: "................................", errors: ["error parsing glob '{a,b}[a-c]}[ab]': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)", "error parsing glob '{}*[ab]}[c-a]': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"] },
+        Vector { lines: ["![][a-]**/"], paths: ["/r/[/a b/!", "/r/ba/a,/.a", "/r/}/a*", "/r/#/]/.a", "/r/ba/c", "/r/a,", "/r/c", "/r/!/}"], answers: ".w.w.w.w..ww.w.w......ww........", errors: [] },
+        Vector { lines: ["[\\", " {a,**}", "[é]{**/a,b}{},{a,"], paths: ["/r/é/.a/#/b", "/r/[", "/r/}/.a", "/r/abc", "/r/c/abc", "/r/b", "/r/c/!", "/r/}/}/ba/é"], answers: "................................", errors: ["error parsing glob '[\\': dangling '\\'", "error parsing glob '[é]{**/a,b}{},{a,': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["\\*c\\*]/**", "[^b]}[^b][a-é]", "[^b] {a,#[a-]"], paths: ["/r/b", "/r/]", "/r/.a/a/a", "/r/ba/.a/abc", "/r/}/}/a b", "/r/.a", "/r/}/b/a*/ba", "/r/ba"], answers: "................................", errors: ["error parsing glob '[^b]}[^b][a-é]': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)", "error parsing glob '[^b] {a,#[a-]': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["[ab][]a]", "#}é", "[c-a][]a]\\/**/,["], paths: ["/r/]/c/a b", "/r/a/ba/é", "/r/ba/b", "/r/.a/é/a b", "/r/a/ab/abc", "/r/a,", "/r/#", "/r/a b"], answers: ".....i.i.i.i....................", errors: ["error parsing glob '[c-a][]a]\\/**/,[': invalid range; 'c' > 'a'"] },
+        Vector { lines: ["c}/**/ ", "*[é],.", "ab,#"], paths: ["/r/#", "/r/ba", "/r/c/b", "/r/a b/a,/.a/a,", "/r/c", "/r/.a/.a/ba", "/r/]/}/b", "/r/#/abc/c/a*"], answers: "................................", errors: ["error parsing glob 'c}/**/': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"] },
+        Vector { lines: ["[^b]/**[é][a-]", ",[!a]\\", "[!a]abaab/**/!"], paths: ["/r/b/]", "/r/#/ba/#/}", "/r/.a", "/r/é/.a/!", "/r/b", "/r/[", "/r/ba/ba/b", "/r/}/a/#/!"], answers: "................................", errors: ["error parsing glob ',[!a]\\': dangling '\\'"] },
+        Vector { lines: ["[!a]{a,/[]a]{}**"], paths: ["/r/abc/#", "/r/.a/a", "/r/ab/!", "/r/a/ba", "/r/!/ab/.a", "/r/a,/a b/a,/[", "/r/[/ba", "/r/b/a*/a b"], answers: "................................", errors: ["error parsing glob '[!a]{a,/[]a]{}**': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["{,a}[c-a]"], paths: ["/r/é/a*/!", "/r/]/é/}/]", "/r/c/b/}", "/r/]", "/r/]/}/b/a,", "/r/abc/a b/a b", "/r/[/abc/a,", "/r/ba"], answers: "................................", errors: ["error parsing glob '{,a}[c-a]': invalid range; 'c' > 'a'"] },
+        Vector { lines: ["ab/\\", " **/[]a]"], paths: ["/r/ba", "/r/#/c/a*/b", "/r/!", "/r/a", "/r/.a", "/r/é/]", "/r/b", "/r/a/a b/ba/!"], answers: "................................", errors: ["error parsing glob 'ab/\\': dangling '\\'"] },
+        Vector { lines: ["é][c-a]"], paths: ["/r/.a", "/r/!", "/r/}/a b", "/r/]/.a", "/r/abc", "/r/b/a,/[", "/r/a,/}", "/r/a,/c"], answers: "................................", errors: ["error parsing glob 'é][c-a]': invalid range; 'c' > 'a'"] },
+        Vector { lines: ["[c-a]", "{a,**}[ab]"], paths: ["/r/a*", "/r/é/!", "/r/a*/a/ab", "/r/a/a,", "/r/[/.a/abc", "/r/é/abc", "/r/a/c", "/r/a/a"], answers: "........iiii.i.i.i.i.....i.iiiii", errors: ["error parsing glob '[c-a]': invalid range; 'c' > 'a'"] },
+        Vector { lines: ["\\*{a,b}/[a-é]\\"], paths: ["/r/.a/a*", "/r/a b", "/r/abc/]", "/r/é/ab/.a", "/r/!/#", "/r/[/a,/}/a*", "/r/a", "/r/c/b"], answers: "................................", errors: ["error parsing glob '\\*{a,b}/[a-é]\\': dangling '\\'"] },
+        Vector { lines: ["[ab]ab}"], paths: ["/r/]/#", "/r/a", "/r/a/ab", "/r/ab/[", "/r/[/abc", "/r/.a/abc", "/r/a/abc/ba", "/r/abc/b/#/a,"], answers: "................................", errors: ["error parsing glob '[ab]ab}': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"] },
+        Vector { lines: ["}}[-a]**ab[/]", "[a-é]**/", "[c-a][]a][\\"], paths: ["/r/ab/a b/#/a b", "/r/abc/]/]", "/r/]/a/é/}", "/r/c/}/a*", "/r/a", "/r/}/!/]/[", "/r/!", "/r/}"], answers: ".iii.i.i.iii.iii..ii.i.i......ii", errors: ["error parsing glob '}}[-a]**ab[/]': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)", "error parsing glob '[c-a][]a][\\': invalid range; 'c' > 'a'"] },
+        Vector { lines: ["[^b]{,a}{**/a,b}\\"], paths: ["/r/c", "/r/a", "/r/a,/}/ba/}", "/r/a b/abc/a b", "/r/abc/}/ab/#", "/r/#", "/r/abc/é", "/r/abc/}"], answers: "................................", errors: ["error parsing glob '[^b]{,a}{**/a,b}\\': dangling '\\'"] },
+        Vector { lines: ["**[a-é][!a]é", "**/ {a,", "*{}{**/a,b}"], paths: ["/r/abc/ab/a", "/r/#/!/#/abc", "/r/#/]/b/]", "/r/}/]/é/a b", "/r/#/#", "/r/}/#/c", "/r/ab/a,/ab/a", "/r/ba/abc/é"], answers: "iiii....................iiiiiiii", errors: ["error parsing glob '**/ {a,': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["}{,a}{,a}{a,\\a[^b]"], paths: ["/r/}", "/r/abc/]/b", "/r/}/[/b", "/r/ab/a,/ba/c", "/r/ab", "/r/é/]/ab", "/r/[", "/r/}/a b/!"], answers: "................................", errors: ["error parsing glob '}{,a}{,a}{a,\\a[^b]': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"] },
+        Vector { lines: ["[a-é][a-c]{a,[/]#é", "a/**/[a-é][a-é][a-é]", "#{a,**}{}"], paths: ["/r/ab/a/}", "/r/é/[/a,/a,", "/r/}/}/a b/b", "/r/a,/c/a", "/r/b/c/b", "/r/}/}/a b/c", "/r/ba/ba/a/}", "/r/a*"], answers: "................................", errors: ["error parsing glob '[a-é][a-c]{a,[/]#é': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["{a,", "[]a]{}{**/a,b}[", "[ab]#][]a][]a]"], paths: ["/r/ba", "/r/ba/a*", "/r/a/a/abc", "/r/ab", "/r/é", "/r/abc/]/!", "/r/a b", "/r/a,/ab"], answers: "................................", errors: ["error parsing glob '{a,': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["[c-a]{**/a,b}**/"], paths: ["/r/a,", "/r/a/abc/é/!", "/r/b/[/.a", "/r/é", "/r/]", "/r/b/}/a*/#", "/r/a b/a/[", "/r/}"], answers: "................................", errors: ["error parsing glob '[c-a]{**/a,b}**/': invalid range; 'c' > 'a'"] },
+        Vector { lines: ["/**,\\*]b\\", "}[]a]", "é"], paths: ["/r/a/c/]/ba", "/r/!/ba/é", "/r/ba/é/abc", "/r/]", "/r/ab/a*/]/}", "/r/a*", "/r/a/abc/a", "/r/!/a b/a/abc"], answers: "....iiii.i.i....................", errors: ["error parsing glob '/**,\\*]b\\': dangling '\\'", "error parsing glob '}[]a]': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"] },
+        Vector { lines: ["?", "[a-]}****/,/", "{a,b}{}#\\a[a-c]{a,**}"], paths: ["/r/.a", "/r/#", "/r/#/ba", "/r/é/}/a*/[", "/r/c/a/}", "/r/c/é/b", "/r/abc/#", "/r/a"], answers: "....iiii.i.iiiiiiiiiiiiiiiiiiiii", errors: ["error parsing glob '[a-]}****/,/': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"] },
+        Vector { lines: ["[c-a][é]/**//]é", "\\*\\/**/#{a,**}[a-c]"], paths: ["/r/[/b", "/r/a b/#", "/r/!/a", "/r/abc/a b", "/r/a,/.a/!", "/r/é/a b", "/r/}/c/a b", "/r/[/]/é/#"], answers: "................................", errors: ["error parsing glob '[c-a][é]/**//]é': invalid range; 'c' > 'a'"] },
+        Vector { lines: ["[^b]{**/a,b}{a,**}", "[/]}"], paths: ["/r/ab/b/b", "/r/ba/ab/}", "/r/a*", "/r/#/b/a,/a", "/r/a", "/r/c/ab/!", "/r/a,/é", "/r/abc"], answers: ".i.i........iiii.....i.i....iiii", errors: ["error parsing glob '[/]}': unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"] },
+        Vector { lines: ["?\\*/,[]a]a", "/{}[a-c]", "{a,["], paths: ["/r/}/]/!/[", "/r/!/!/[/é", "/r/ba", "/r/!/.a", "/r/a b/c/a,/!", "/r/a,/a/ba/a", "/r/.a/c/a b", "/r/}/]"], answers: "................................", errors: ["error parsing glob '{a,[': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["{a,**}**{a,", "[a-é]/", "[a-c][!a]#[c-a][]a]\\*"], paths: ["/r/a,/c/abc/b", "/r/b/ab/.a/b", "/r/a,/!/a*/a,", "/r/ba", "/r/!/a/#/ba", "/r/é/b/ab/é", "/r/!/a,", "/r/abc/]/}/abc"], answers: ".iii.iii.........i.i.i.i.....i.i", errors: ["error parsing glob '{a,**}**{a,': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)", "error parsing glob '[a-c][!a]#[c-a][]a]\\*': invalid range; 'c' > 'a'"] },
+        Vector { lines: ["/**/\\é", "[^b]babb{a,"], paths: ["/r/]/ab/.a", "/r/a,/abc", "/r/#/}/[/a b", "/r/ab/abc/]", "/r/a*/a b/é/]", "/r/a b/a*/.a", "/r/c/}", "/r/a*"], answers: ".................i.i............", errors: ["error parsing glob '[^b]babb{a,': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["a", "{a,[]a]\\*ab", "**//[a-é][!a][a-c],"], paths: ["/r/a*/é", "/r/[/a*/abc", "/r/a/a/ab", "/r/!/b", "/r/!", "/r/é/#/[/ab", "/r/}/a,", "/r/b/}"], answers: ".........i.i....................", errors: ["error parsing glob '{a,[]a]\\*ab': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["![a-c]", "{,a}[^b]\\."], paths: ["/r/a*/}", "/r/abc/abc/}/c", "/r/[/a/a b/c", "/r/!/a b/#", "/r/#/}", "/r/b/ab", "/r/.a/a b/a,/b", "/r/ba/a,"], answers: "....wwwwwwww.........w.wwwww....", errors: [] },
+        Vector { lines: ["![c-a] {a,**}b", "[]a]"], paths: ["/r/c/#/a*/a b", "/r/}/ab/!", "/r/a b/a,/b", "/r/#/ab", "/r/a,/a b", "/r/a*/ab", "/r/é/#", "/r/.a/a*/}"], answers: "................................", errors: ["error parsing glob '![c-a] {a,**}b': invalid range; 'c' > 'a'"] },
+        Vector { lines: ["[/],{a,**}a{a,**}*", "{a,[a-c]"], paths: ["/r/abc/a b/a,/#", "/r/a*/é", "/r/c/a,/a*", "/r/abc/]/.a", "/r/}/[", "/r/a/]", "/r/#/]", "/r/abc/a,"], answers: "................................", errors: ["error parsing glob '{a,[a-c]': unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"] },
+        Vector { lines: ["[]a]/[a-c][]a]", "\\"], paths: ["/r/a*/b", "/r/é", "/r/}/a*/]/abc", "/r/ab/[/a,/a b", "/r/!/a*", "/r/a,", "/r/abc/b/a b/ba", "/r/[/a*/.a"], answers: "................................", errors: ["error parsing glob '\\': dangling '\\'"] },
+        Vector { lines: ["{}/**", "\\"], paths: ["/r/b", "/r/é/#/a b/abc", "/r/}", "/r/b", "/r/é", "/r/a*", "/r/a", "/r/}/a/#/a"], answers: "................................", errors: ["error parsing glob '\\': dangling '\\'"] },
+    ]
+}
+
+priv fn letter(m: Match) -> str {
+    if m.is_ignore() { "i" } else if m.is_whitelist() { "w" } else { "." }
+}
+
+test "the crates answers on patterns made at random" {
+    for v in vectors() {
+        let (g, errors) = of_lines("/r", v.lines)
+        let out = ""
+        for p in v.paths {
+            for dir in [false, true] {
+                out.push(letter(g.matched(p, dir)))
+                out.push(letter(g.matched_path_or_any_parents(p, dir)))
+            }
+        }
+        assert (v.lines.clone(), out) == (v.lines.clone(), v.answers.clone())
+        assert (v.lines.clone(), errors) == (v.lines.clone(), v.errors.clone())
+    }
+}
+
+/// No path makes a pattern slow: a program over its places, never a search
+/// of all the ways to split it.
+test "a long name on many stars ends" {
+    let (g, _) = of_lines("/r", [std.text.repeat("*a", 40)])
+    assert g.matched("/r/${std.text.repeat("a", 4000)}b", false).is_none()
+    assert g.matched("/r/${std.text.repeat("a", 4000)}", false).is_ignore()
+}

@@ -1,0 +1,210 @@
+namespace fragment.xtask.image
+
+pub const ACCOUNT: str = "0123456789abcdef0123456789abcdef"
+pub const PREVIEW: str = "fedcba9876543210fedcba9876543210"
+
+pub fn args(list: [str]) -> Vec<str> {
+    seq.map(list, { s => "$s" })
+}
+
+/// The environment a run reads, asked for one variable: `set`'s names,
+/// each with a value.
+pub fn env(set: [(str, str)], name: str) -> Option<str> {
+    for (k, v) in set {
+        if k == name { return .Some(v.clone()) }
+    }
+    .None
+}
+
+/// `parse` in that environment.
+priv fn parsed(list: [str], set: [(str, str)]) -> Request fails { base.Oops } {
+    parse(list, { name => env(set, name) })?
+}
+
+priv fn refusal_of(list: [str], set: [(str, str)]) -> str {
+    "${base.refusal((try parsed(list, set)))}"
+}
+
+priv fn refused(list: [str], account: str) -> str {
+    refusal_of(list, [("CLOUDFLARE_ACCOUNT_ID", account.clone())])
+}
+
+priv fn copy_of(image: str, from: str, repository: str) -> Vec<str> {
+    args(["copy", image.clone(), "--from", from.clone(), "--repository", repository.clone(), "--tag", "r9"])
+}
+
+/// Goal: a push is checked whole before anything is built (a build is
+/// minutes). Valid: the image, its repository and tag, the account
+/// from the environment, and the summary file. Invalid: an image xtask
+/// does not build, a repository or tag Docker or the deploy would
+/// refuse, a missing or malformed account, a flag without its value, a
+/// source given to a push.
+test "a push is checked before it builds" {
+    let p = parsed(args(["push", "hermes", "--repository", "fragment-preview-computer-hermes-canary", "--tag", "0123456789ab", "--summary", "/tmp/s.md"]), [("CLOUDFLARE_ACCOUNT_ID", ACCOUNT)])?
+    assert (p.image.clone(), p.dockerfile.clone(), p.context.clone(), p.from.clone()) == ("hermes", "images/hermes/Dockerfile", ".", .None)
+    assert p.tagged() == "registry.cloudflare.com/$ACCOUNT/fragment-preview-computer-hermes-canary:0123456789ab"
+    assert p.summary == .Some("/tmp/s.md")
+    let ok = ["push", "hermes", "--repository", "fragment-computer-hermes", "--tag", "r9"]
+    assert (try parsed(args(ok), [("CLOUDFLARE_ACCOUNT_ID", ACCOUNT)])).is_ok()
+    assert refused(["push", "stub", "--repository", "r", "--tag", "t"], ACCOUNT).contains("no image \"stub\"")
+    assert refused(["push", "hermes", "--repository", "Hermes", "--tag", "t"], ACCOUNT).contains("is no repository")
+    assert refused(["push", "hermes", "--repository", "a/-b", "--tag", "t"], ACCOUNT).contains("is no repository")
+    let long = std.text.repeat("a", 129)
+    for bad in ["-r9", ".r9", "r9:x", "r/9", long] {
+        assert refused(["push", "hermes", "--repository", "r", "--tag", bad.clone()], ACCOUNT).contains("is no tag") // {bad}
+    }
+    assert refusal_of(ok, []).contains("CLOUDFLARE_ACCOUNT_ID is not set")
+    assert refused(ok, "").contains("CLOUDFLARE_ACCOUNT_ID is not set")
+    assert refused(ok, std.text.upper(ACCOUNT)).contains("no account id")
+    assert refused(ok, ACCOUNT[1..]).contains("no account id")
+    let wrong: Vec<Vec<str>> = [["push", "hermes", "--repository", "r"], ["push", "hermes", "--tag"], ["pull", "hermes", "--repository", "r", "--tag", "t"], [], ["push", "hermes", "hermes", "--repository", "r", "--tag", "t"], ["push", "hermes", "--from", "x", "--repository", "r", "--tag", "t"]]
+    for list in wrong {
+        assert refused(list, ACCOUNT).starts_with("usage:") // {list:?}
+    }
+}
+
+priv fn hermes_copy(from: str) -> Vec<str> { copy_of("hermes", from, "fragment-computer-hermes") }
+priv fn door_copy(from: str) -> Vec<str> { copy_of("door", from, "fragment-door") }
+
+/// Goal: a copy reads only a reference the source account's registry
+/// pins, and is checked whole before anything is minted. Valid: the
+/// source with its account written out, as `<account>` (a summary's)
+/// or as `***` (a masked log's). Invalid: no source, a tag rather than
+/// a digest, another account's reference, a missing source account or
+/// token.
+test "a copy reads a pinned reference of the source account" {
+    let digest = std.text.repeat("9f", 32)
+    let whole = "registry.cloudflare.com/$PREVIEW/fragment-preview-computer-hermes-canary@sha256:$digest"
+    let all = [("CLOUDFLARE_ACCOUNT_ID", ACCOUNT), ("FROM_CLOUDFLARE_ACCOUNT_ID", PREVIEW), ("FROM_CLOUDFLARE_API_TOKEN", "t")]
+    for given in [whole.clone(), whole.replace(PREVIEW, "<account>"), whole.replace(PREVIEW, "***"), " $whole\n"] {
+        let req = parsed(hermes_copy(given), all)?
+        assert req.from == .Some(Source { reference: whole.clone(), account: PREVIEW.clone() }) // {given}
+        assert base.must(req.from.clone(), "a copy names its source").digest() == "sha256:$digest"
+        assert req.tagged() == "registry.cloudflare.com/$ACCOUNT/fragment-computer-hermes:r9"
+    }
+    assert refusal_of(args(["copy", "hermes", "--repository", "fragment-computer-hermes", "--tag", "r9"]), all).starts_with("usage:")
+    for bad in [whole.replace("@sha256:$digest", ":r8"), whole.replace(PREVIEW, ACCOUNT), whole.replace(PREVIEW, "<other>"), whole.replace(digest, digest[..12])] {
+        assert refusal_of(hermes_copy(bad), all).contains("is no reference pinned by digest") // {bad}
+    }
+    // a copy reads the chosen image's own preview repository: Hermes's
+    // reference given for the door (or the door's for Hermes) is refused
+    // before anything is minted (Codex on #1534)
+    let door = whole.replace("fragment-preview-computer-hermes-canary", "fragment-preview-door")
+    assert base.must(parsed(door_copy(door), all)?.from.clone(), "a copy names its source").reference == door
+    assert refusal_of(door_copy(whole), all).contains("not the door's") // Hermes copied as the door
+    assert refusal_of(hermes_copy(door), all).contains("not the hermes's") // the door copied as Hermes
+    assert refusal_of(hermes_copy(whole.replace("-canary", "")), all).contains("not the hermes's") // another repository
+    assert refusal_of(hermes_copy(whole), [("CLOUDFLARE_ACCOUNT_ID", ACCOUNT), ("FROM_CLOUDFLARE_API_TOKEN", "t")]).contains("FROM_CLOUDFLARE_ACCOUNT_ID is not set")
+    assert refusal_of(hermes_copy(whole), [("CLOUDFLARE_ACCOUNT_ID", ACCOUNT), ("FROM_CLOUDFLARE_ACCOUNT_ID", "x"), ("FROM_CLOUDFLARE_API_TOKEN", "t")]).contains("no account id")
+    assert refusal_of(hermes_copy(whole), [("CLOUDFLARE_ACCOUNT_ID", ACCOUNT), ("FROM_CLOUDFLARE_ACCOUNT_ID", PREVIEW), ("FROM_CLOUDFLARE_API_TOKEN", "")]).contains("FROM_CLOUDFLARE_API_TOKEN is not set")
+}
+
+priv fn metadata(d: str) -> str {
+    "${std.json.encode(js.obj([("containerimage.digest", js.of(d)), ("image.name", js.text("x"))]))}"
+}
+
+/// Goal: the reference named is the one BuildKit pushed, and one a
+/// deploy pins. Valid: its metadata's digest, in the request's account
+/// and repository. Invalid: no digest, a digest cut short or of another
+/// kind, metadata that is no JSON.
+test "the reference is the one buildkit pushed" {
+    let digest = "sha256:${std.text.repeat("9f", 32)}"
+    let found = pushed(metadata(digest), ACCOUNT, "fragment-computer-hermes")?
+    assert found == "registry.cloudflare.com/$ACCOUNT/fragment-computer-hermes@$digest"
+    assert fragment.xtask.deploy.pinned_ok(found, ACCOUNT)
+    assert "${base.refusal((try pushed("{}", ACCOUNT, "fragment-computer-hermes")))}".contains("names no digest")
+    assert "${base.refusal((try pushed(metadata(digest[..19]), ACCOUNT, "fragment-computer-hermes")))}".contains("not a reference a deploy pins")
+    assert (try pushed(metadata(digest.replace("sha256", "sha512")), ACCOUNT, "fragment-computer-hermes")).is_err()
+    assert "${base.refusal((try pushed("registry.cloudflare.com/x", ACCOUNT, "fragment-computer-hermes")))}".contains("no JSON")
+}
+
+/// Goal: the credentials wrangler mints are read from its answer, and
+/// nothing else passes for them. Valid: its JSON, pretty or not, after
+/// a line of its own. Invalid: no JSON, a username without a password,
+/// an empty password.
+test "credentials are read from wrangler s answer" {
+    let answer = js.obj([
+        ("account_id", js.of(PREVIEW)),
+        ("registry_host", js.text("registry.cloudflare.com")),
+        ("username", js.text("v1")),
+        ("password", js.text("p")),
+    ])
+    let want: Option<(str, str)> = .Some(("v1", "p"))
+    assert credentials_of(sh.pretty(answer)) == want
+    assert credentials_of("a line first\n${std.json.encode(answer)}\n") == want
+    assert credentials_of("p") == .None
+    assert credentials_of("${std.json.encode(js.obj([("username", js.text("v1"))]))}") == .None
+    assert credentials_of("${std.json.encode(js.obj([("username", js.text("v1")), ("password", js.text(""))]))}") == .None
+    assert credentials_of("} {") == .None
+}
+
+/// Goal: a push or copy that times out is tried again, a bounded number
+/// of times. Valid: two failures, then success, tried three times.
+/// Invalid: failing every time, tried exactly `tries` times, and the
+/// last failure is the error, saying how many.
+test "a push is tried again and no more than its tries" {
+    provide { task.Host } {
+        let asked: Vec<u64> = []
+        tried(4, 0u64, { n =>
+            asked.push(n)
+            if n < 3 { .Err(base.oops("timed out $n")) } else { .Ok(()) }
+        })?
+        assert asked == [1, 2, 3]
+        let calls = 0u64
+        let e = base.refusal((try tried(4, 0u64, { n =>
+            calls += 1
+            .Err(base.oops("timed out $n"))
+        })))
+        assert calls == 4
+        assert "$e" == "it failed 4 times: timed out 4"
+    }
+}
+
+/// The line of `name` in a summary, as the JSON it is part of.
+priv fn line_of(text: str, name: str) -> std.json.Value {
+    let line = std.text.lines(text).find({ l => l.starts_with("\"$name\"") }) ?? base.broken("$name's line in $text")
+    base.sure(try sh.parse("{${base.trim_end(line, ",")}}"), "the line is JSON")
+}
+
+/// The summary names the reference readably and whole, in the line a
+/// deploy config takes (one `deploy.rs` parses as a pinned image), under
+/// the image's own name, a copy's saying where it came from.
+test "the summary is the line a config takes" {
+    let all = [("CLOUDFLARE_ACCOUNT_ID", ACCOUNT), ("FROM_CLOUDFLARE_ACCOUNT_ID", PREVIEW), ("FROM_CLOUDFLARE_API_TOKEN", "t")]
+    let digest = std.text.repeat("9f", 32)
+    let p = parsed(args(["push", "hermes", "--repository", "fragment-preview-computer-hermes-canary", "--tag", "r9"]), all)?
+    let reference = "registry.cloudflare.com/$ACCOUNT/fragment-preview-computer-hermes-canary@sha256:$digest"
+    let text = summary(p, reference)
+    assert text.starts_with("### hermes pushed as fragment-preview-computer-hermes-canary:r9") && text.contains("`registry.cloudflare.com/<account>/fragment-preview-computer-hermes-canary@sha256:$digest`") // {text}
+    assert js.at(js.at(line_of(text, "hermes"), "hermes"), "image").as_str() == .Some(reference)
+    let from = "registry.cloudflare.com/$PREVIEW/fragment-preview-computer-hermes-canary@sha256:$digest"
+    let c = parsed(args(["copy", "hermes", "--from", from, "--repository", "fragment-computer-hermes", "--tag", "r9"]), all)?
+    let reference = "registry.cloudflare.com/$ACCOUNT/fragment-computer-hermes@sha256:$digest"
+    let text = summary(c, reference)
+    assert text.starts_with("### hermes copied as fragment-computer-hermes:r9") && text.contains("From `registry.cloudflare.com/<account>/fragment-preview-computer-hermes-canary@sha256:$digest`, its digest unchanged") // {text}
+    assert !text.contains(PREVIEW) // {text}
+    assert js.at(js.at(line_of(text, "hermes"), "hermes"), "image").as_str() == .Some(reference)
+    // the door's line is the config's `doors`, its image whole
+    let from = "registry.cloudflare.com/$PREVIEW/fragment-preview-door@sha256:$digest"
+    let c = parsed(args(["copy", "door", "--from", from, "--repository", "fragment-door", "--tag", "r9"]), all)?
+    assert (c.dockerfile.clone(), c.context.clone()) == ("images/simplex-door/Dockerfile", ".")
+    let reference = "registry.cloudflare.com/$ACCOUNT/fragment-door@sha256:$digest"
+    let text = summary(c, reference)
+    assert text.starts_with("### door copied as fragment-door:r9") && !text.contains(PREVIEW) && !text.contains("\"door\":") // {text}
+    assert js.at(js.at(js.at(line_of(text, "doors"), "doors"), "image"), "image").as_str() == .Some(reference)
+}
+
+/// Goal: one list of images. The Image workflow offers each image xtask
+/// builds, and only those; one is the computers' default, which
+/// preview's deploy pins `hermes` as (deploy.rs, `preview_image`).
+test "the image workflow offers each image" {
+    provide { task.Host } {
+        let workflow = sh.read_text(paths.join(fragment.devstack.repo_root(), ".github/workflows/image.yml"))?
+        let lines = std.text.lines(workflow)
+        let at = base.must(lines.find_index({ l => base.trim(l) == "image:" }), "the workflow asks for an image")
+        let options = base.must(seq.find_map(lines[at..], { l => (try base.trim(l).strip_prefix("options: [")).ok() }), "its options").strip_suffix("]")?
+        assert options.split(", ") == images().map({ i => i.name.clone() })
+        let computers = images().filter({ i => i.runs == Runs.Computers }).map({ i => i.name.clone() })
+        assert computers == ["hermes"]
+    }
+}

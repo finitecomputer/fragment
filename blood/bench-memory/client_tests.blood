@@ -1,0 +1,135 @@
+namespace fragment.bench_memory.client
+
+test "pagination continues when next equals last record seq" {
+    // Fragment sets `next` to the page's last returned seq (cell/src/channels.rs:1143).
+    let page1 = [js.obj([("seq", js.of(1i64))]), js.obj([("seq", js.of(1000i64))])]
+    let (c1, more1) = next_page_cursor(0, page1, .Some(1000), true)
+    assert c1 == 1000
+    assert more1 // must continue to page 2 when more=true and cursor advanced
+
+    let page2 = [js.obj([("seq", js.of(1001i64))]), js.obj([("seq", js.of(1042i64))])]
+    let (c2, more2) = next_page_cursor(c1, page2, .Some(1042), false)
+    assert c2 == 1042
+    assert !more2 // must stop when more=false
+}
+
+test "interactive wait detects open prompt and asked" {
+    let p1 = js.obj([
+        ("body", js.obj([("kind", js.text("turn.prompt")), ("prompt", js.text("p1")), ("text", js.text("Continue?"))])),
+    ])
+    let p1_closed = js.obj([
+        ("body", js.obj([("kind", js.text("turn.prompt.closed")), ("prompt", js.text("p1")), ("outcome", js.text("answered"))])),
+    ])
+    let p2 = js.obj([("body", js.obj([("kind", js.text("turn.prompt")), ("prompt", js.text("p2")), ("text", js.text("Confirm?"))]))])
+    let asked = js.obj([("body", js.obj([("kind", js.text("turn.asked")), ("asks", js.text("npub1..."))]))])
+    let step = js.obj([("body", js.obj([("kind", js.text("turn.step")), ("tool", js.text("search"))]))])
+    let end = js.obj([("body", js.obj([("kind", js.text("turn.end")), ("outcome", js.text("idle"))]))])
+
+    assert interactive_wait_kind([p1.clone()]) == .Some("prompt")
+    assert interactive_wait_kind([p1.clone(), p1_closed.clone()]) == .None
+    assert interactive_wait_kind([p1.clone(), p1_closed.clone(), p2.clone()]) == .Some("prompt")
+    assert interactive_wait_kind([p1.clone(), end.clone()]) == .None
+    assert interactive_wait_kind([asked.clone()]) == .Some("asked")
+    assert interactive_wait_kind([asked.clone(), step.clone()]) == .None
+}
+
+/// Drain the complete HTTP request (headers + declared Content-Length body) so closing or
+/// replying on the socket never races unread request bytes and triggers TCP RST.
+priv fn read_full_request(stream: net.Stream) needs { task.All } {
+    let data: Vec<u8> = []
+    let buf = Vec.zeroed_u8(4096)
+    loop {
+        let n = stream.read(mut buf[0..4096]) catch { _ => return }
+        if n == 0 {
+            return
+        }
+        data.push_bytes(buf[0..n])
+        let got = std.text.from_utf8_lossy(data)
+        if (try got.find("\r\n\r\n")).ok() is .Some(h) {
+            let head = base.lower(got[..h])
+            let len = seq.find_map(std.text.lines(head), { l =>
+                (try l.strip_prefix("content-length:")).ok().map({ move v => nums.read_u64(base.trim(v)) ?? 0 })
+            }) ?? 0
+            if data.len() >= h + 4 + len {
+                return
+            }
+        }
+    }
+}
+
+/// Takes a connection for each of `answers`, reads its request whole and says that ("" nothing), then hangs up.
+priv fn serve(l: net.Listener, answers: [str]) needs { task.All } {
+    for answer in answers {
+        let stream = match l.accept() {
+            .Some(.Ok(s)) => move s,
+            .Some(.Err(_)) => return,
+            .None => return,
+        }
+        read_full_request(stream)
+        if !answer.is_empty() {
+            let _ = try stream.write_all(std.bytes.of_str(answer))
+        }
+        stream.close()
+    }
+}
+
+/// An answer whole, after which its connection is closed.
+priv fn whole(status: str, payload: str) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${payload.len()}\r\nConnection: close\r\n\r\n$payload"
+}
+
+/// What a client gets for `body` posted to a server that gives `answers`.
+priv fn posted(keys: fragment.nip98.Keys, body: std.json.Value, answers: [str]) -> (Result<HttpReply, base.Oops>, bool) needs { task.All } fails { os.Error } {
+    let listener = net.listen(std.sys.SocketAddr.localhost(0))?
+    let client = FragmentClient.new("http://127.0.0.1:${listener.port() ?? 0}")
+    let got = scope {
+        let server = fork { serve(listener, answers) }
+        let got = client.signed_idempotent_with_ambiguity(keys, "POST", "/api/f/c/channels/chat", .Some(body.clone()))
+        std.tasks.Task.join_ok(move server)
+        got
+    }
+    client.free()
+    listener.close()
+    got
+}
+
+test "idempotent post retries transport drop and preserves ambiguity" {
+    provide { task.Host } {
+        let keys = fragment.nip98.Keys.generate()?
+        let body = js.obj([("id", js.text("msg-1")), ("body", js.obj([("text", js.text("hi"))]))])
+
+        // Case 1: dropped TCP connection before headers on attempt 1 -> 200 idempotent replay on attempt 2.
+        let (res, ambig) = posted(keys, body, [
+            "", // simulate lost ACK / TCP drop before headers
+            whole("200 OK", "{\"record\":{\"seq\":7},\"replayed\":true}"),
+        ])?
+        let reply = res?
+        assert reply.status == 200
+        assert js.at(js.at(reply.body, "record"), "seq").as_i64() == .Some(7)
+        assert ambig // first attempt dropped connection so ambiguity flag stays true
+
+        // Case 2: dropped TCP connection on attempt 1 -> 429 on attempt 2 keeps saw_ambiguous=true.
+        let (res2, ambig2) = posted(keys, body, ["", whole("429 Too Many Requests", "{\"error\":\"rate limited\"}")])?
+        let reply2 = res2?
+        assert reply2.status == 429
+        assert ambig2 // 429 after transport drop must stay ambiguous
+
+        // Case 3: HTTP 200 headers sent, then connection drops mid-body -> retries and recovers 200 replay!
+        let (res3, ambig3) = posted(keys, body, [
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 40\r\nConnection: close\r\n\r\n{\"rec",
+            whole("200 OK", "{\"record\":{\"seq\":9},\"replayed\":true}"),
+        ])?
+        let reply3 = res3?
+        assert reply3.status == 200
+        assert js.at(js.at(reply3.body, "record"), "seq").as_i64() == .Some(9)
+        assert ambig3 // truncated body on attempt 1 must preserve ambiguity flag
+
+        // Case 4: HTTP 403 headers sent, then connection drops mid-body -> preserves definitive 403 (0 retries, ambig=false)!
+        let (res4, ambig4) = posted(keys, body, [
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"er",
+        ])?
+        let reply4 = res4?
+        assert reply4.status == 403
+        assert !ambig4 // definitive 403 with truncated diagnostic body must stay unambiguous
+    }
+}

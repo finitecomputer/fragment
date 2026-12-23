@@ -1,0 +1,204 @@
+namespace fragment.core.wipe
+
+priv fn id(c: str) -> str {
+    fragment.core.npub.identity_of(std.text.repeat(c, 64))
+}
+
+/// Goal: an operator names a person by email or identity, and
+/// anything else is refused before anything is read. Method: each form.
+test "whom a wipe names" {
+    assert (try named(id("a"))) == .Ok(Named.Identity(id("a")))
+    assert (try named("Paul@Example.com")) == .Ok(Named.Email("paul@example.com"))
+    for bad in ["", "paul", "id:short", "me", "a@b", "paul@example.com, eve@example.com", std.text.repeat("x", 200)] {
+        assert ((try named(bad)) is .Err(.Malformed(_))) // {bad:?}
+    }
+    // the message quotes at most a bounded piece of what it was given
+    assert Refusal.Malformed(std.text.repeat("x", 80)).message().len() < 200
+}
+
+/// Goal: a wipe changes nothing unless it names the identity its dry
+/// run answered; an email that changed hands between the two is
+/// refused, not followed. Method: valid, missing, empty and another.
+test "a wipe is confirmed by identity" {
+    assert (try confirmed(id("a"), .Some(id("a")))).is_ok()
+    assert base.refusal((try confirmed(id("a"), .None))) == Refusal.Unconfirmed
+    assert base.refusal((try confirmed(id("a"), .Some("")))) == Refusal.Unconfirmed
+    assert base.refusal((try confirmed(id("a"), .Some(id("b"))))) == Refusal.Mismatch { named: id("a"), confirmed: id("b") }
+    assert (Refusal.Mismatch { named: id("a"), confirmed: id("b") }).message().contains("dry run")
+}
+
+/// Goal: an operator key no one holds wipes anyone; an operator known by
+/// their identity wipes anyone but themselves. Method: both kinds.
+test "an operator by identity never wipes themselves" {
+    assert (try may_wipe(.None, id("a"))).is_ok()
+    assert (try may_wipe(.Some(id("b")), id("a"))).is_ok()
+    assert base.refusal((try may_wipe(.Some(id("a")), id("a")))) == Refusal.Themselves
+}
+
+/// Goal: a whole wipe runs every step once, in order, and is then
+/// finished. Method: complete each step as `next` names it.
+test "a wipe runs every step in order" {
+    let p = Progress.new()
+    let ran: Vec<Step> = []
+    // bounded: one step a pass, STEPS of them
+    while p.next() is .Some(step) {
+        assert !p.has_done(step)
+        assert (try p.complete(step)) == .Ok(Completed.Advanced)
+        ran.push(step)
+        assert ran.len() <= STEPS.len()
+    }
+    assert ran == STEPS
+    assert p.finished()
+    assert p.done() == STEPS.len().to_u32()
+    assert STEPS.all({ s => p.has_done(s) })
+    let names: Vec<str> = seq.map(STEPS, { s => s.name() })
+    assert names == ["computer", "fragments", "memberships", "cleanup", "ledger", "lists", "pictures", "billing", "connections", "registry"]
+    assert seq.numbered(STEPS).all({ pair => let (i, s) = pair; s.index().to_u64() == i })
+}
+
+/// Goal: a step reported twice (two wipes at once, a report sent again)
+/// changes nothing; one reported before the steps ahead of it is
+/// refused and changes nothing. Method: replay each step done; report
+/// a later one early.
+test "a replayed step changes nothing and a skipped one is refused" {
+    let p = Progress.new()
+    assert base.refusal((try p.complete(Step.Fragments))) == OutOfOrder { step: Step.Fragments, next: .Some(Step.Computer) }
+    assert p == Progress.new() // a refused step changes nothing
+    p.complete(Step.Computer)?
+    p.complete(Step.Fragments)?
+    for step in [Step.Computer, Step.Fragments] {
+        assert (try p.complete(step)) == .Ok(Completed.Replayed)
+    }
+    assert p.next() == .Some(Step.Memberships)
+    assert base.refusal((try p.complete(Step.Registry))) == OutOfOrder { step: Step.Registry, next: .Some(Step.Memberships) }
+    assert p.next() == .Some(Step.Memberships)
+    // finished: every report is a replay
+    let done = Progress.stored(STEPS.len().to_i64())?
+    for step in STEPS {
+        assert (try done.complete(step)) == .Ok(Completed.Replayed)
+    }
+    assert done.finished()
+}
+
+/// Goal: a wipe cut at any step picks up there once its progress is read
+/// back (a node's restart between two calls), and a count no wipe makes
+/// is refused as corrupt. Method: store and read back at every count.
+test "a wipe cut anywhere picks up where it stopped" {
+    let p = Progress.new()
+    for i in 0..STEPS.len() { let step = STEPS[i];
+        assert p.done().to_u64() == i // one step done a pass
+        let back = Progress.stored(p.done().to_i64())?
+        assert back == p // read back as it was stored
+        assert back.next() == .Some(step) // it goes on at the step it stopped before
+        p.complete(step)?
+    }
+    assert Progress.stored(p.done().to_i64())?.finished()
+    for bad in [-1i64, STEPS.len().to_i64() + 1, i64.MAX] {
+        assert base.refusal((try Progress.stored(bad))) == Corrupt { v0: bad }
+    }
+}
+
+/// Goal: the registry's row reads back as the wipe it records: an
+/// unfinished one at the step it stopped before, a finished one
+/// finished, also one that finished before `billing` or `connections`
+/// was a step (eight or nine steps done of ten now); a count no wipe
+/// makes is corrupt. A wipe begun before then, stopped before
+/// `registry`, runs the steps added first. Method: each count, finished
+/// and not.
+test "a wipe finished before a step was added stays finished" {
+    for n in 0..STEPS.len().to_i64() {
+        let p = Progress.recorded(n, false)?
+        assert p == Progress.stored(n)? // unfinished: as counted
+        assert !p.finished()
+    }
+    for n in [8i64, 9] {
+        let old = Progress.recorded(n, true)?
+        assert old.finished() && old.next().is_none() // {n} steps done, all there were then: finished
+    }
+    assert Progress.recorded(STEPS.len().to_i64(), true)?.finished()
+    assert Progress.recorded(7, false)?.next() == .Some(Step.Billing) // stopped before registry with seven steps (2026-10-17), billing runs first
+    let bads: Vec<(i64, bool)> = [(STEPS.len().to_i64(), false), (STEPS.len().to_i64() + 1, true), (-1, true), (-1, false)]
+    for (bad, finished) in bads {
+        assert base.refusal((try Progress.recorded(bad, finished))) == Corrupt { v0: bad } // {bad} {finished}
+    }
+}
+
+/// Goal: a wipe the release before `connections` (FIN-588) left
+/// unfinished, at any step, still ends the person's connections before
+/// the registry forgets their WorkOS user: one past `computer`, or one
+/// stopped just before `registry` (eight of the nine steps then done),
+/// reaches `connections` next or later, never past it. Method: every
+/// count that release stored, unfinished, read and run to the end.
+test "a wipe begun before connections was a step still runs it" {
+    // that release's steps: these, then `registry`
+    let then = [Step.Computer, Step.Fragments, Step.Memberships, Step.Cleanup, Step.Ledger, Step.Lists, Step.Pictures, Step.Billing]
+    for n in 0..=then.len().to_i64() {
+        let p = Progress.recorded(n, false)?
+        assert seq.first_of(then, n.to_u64()).all({ s => p.has_done(s) }) // {n}: what it did stays done
+        assert !p.has_done(Step.Connections) // {n}: not done yet
+        let ran: Vec<Step> = []
+        // bounded: at most STEPS steps
+        while p.next() is .Some(step) {
+            p.complete(step)?
+            ran.push(step)
+            assert ran.len() <= STEPS.len()
+        }
+        let at = base.must(ran.find_index({ s => s == Step.Connections }), "it ran")
+        assert ran[at + 1..] == [Step.Registry] // {n}: and then the registry's rows
+    }
+    assert Progress.recorded(8, false)?.next() == .Some(Step.Connections) // stopped before registry then: connections now
+}
+
+/// Goal: what a fragment's ended lives have left reads as one line of a
+/// report: lists summed, any stored or repo part, the most tries, held
+/// past `TRIES_MAX`, and the latest life's error first, bounded.
+/// Method: two lives, one failing; one held; one with nothing failed.
+test "a fragments lives read as one cleaning" {
+    let old = LifeLeft { incarnation: 1, lists: 2, stored: false, repo: false, tries: 3, error: .Some("lists: id:a: its list answered 500") }
+    let new = LifeLeft { incarnation: 2, lists: 4, stored: true, repo: true, tries: 1, error: .Some("repo: ${std.text.repeat("x", 900)}") }
+    let c = cleaning("chat--k3x9", [old.clone(), new])
+    assert c.fragment == "chat--k3x9" && c.lists == 6 && c.stored && c.repo && c.tries == 3 && !c.held
+    let error = base.must(c.error.clone(), "it has one")
+    assert error.starts_with("repo: ") && std.text.char_count(error) <= fragment.core.ended.ERROR_MAX_CHARS // the latest life's, bounded
+    let held = cleaning("todo--k3x9", [LifeLeft { tries: fragment.core.ended.TRIES_MAX.to_u64(), ..old.clone() }])
+    assert held.held && held.error == old.error
+    let clean = cleaning("x--k3x9", [LifeLeft { incarnation: 3, lists: 1, ..LifeLeft.default() }])
+    assert !clean.held && clean.error.is_none() && clean.tries == 0
+    // a fragment with more lives than a report names counts the newest few
+    let many = seq.map(seq.range(0, 20), { i => LifeLeft { incarnation: i.to_i64(), lists: 1, ..LifeLeft.default() } })
+    assert cleaning("m--k3x9", many).lists == LIVES_SHOWN_MAX
+}
+
+priv fn going(n: str) -> fragment.proto.wipe.Cleaning {
+    fragment.proto.wipe.Cleaning { fragment: n.clone(), lists: 3, tries: 1, error: .Some("lists: id:b: its list answered 503"), ..std.Default.default() }
+}
+
+priv fn held(n: str) -> fragment.proto.wipe.Cleaning {
+    fragment.proto.wipe.Cleaning { fragment: n.clone(), repo: true, tries: 10, held: true, error: .Some("repo: code.storage delete repo x: 403 {}"), ..std.Default.default() }
+}
+
+/// Goal: a cleanup's note says why it waits: the held fragments first,
+/// named with their errors (`failed: …`), else what is still going
+/// (`still cleaning …`); never more than `NOTE_FRAGMENTS_MAX` named.
+/// Method: going only, held only, both, and many.
+test "a cleanups note names the held first" {
+    let note = cleanup_note([going("a.p")])
+    assert note.starts_with("still cleaning 1 fragment(s): a.p (3 lists, 1 failed tries; last: lists: id:b") // {note}
+    let note = cleanup_note([held("b.p")])
+    assert note.starts_with("failed: 1 fragment(s) held") && note.contains("b.p (repo, 10 failed tries; last: repo: code.storage delete repo x: 403") // {note}
+    let note = cleanup_note([going("a.p"), held("b.p")])
+    assert note.starts_with("failed:") && note.contains("b.p (repo") && note.contains("Still cleaning 1: a.p") // {note}
+    let many = seq.map(seq.range(0, 12), { i => held("f$i.p") })
+    let note = cleanup_note(many)
+    assert note.contains("and 7 more") && !note.contains("f5.p") // {note}
+}
+
+/// Goal: a report counts every name and lists a bounded, sorted few.
+/// Method: fewer than the bound, duplicates, and more than it.
+test "a report lists a bounded few" {
+    let few = listed(["b.x", "a.x", "b.x"])
+    assert few == fragment.proto.wipe.Listed { count: 2, names: ["a.x", "b.x"], more: false }
+    let many = listed(seq.range(0, NAMES_SHOWN_MAX + 5).map({ i => "f${base.fmt(i, "03")}.x" }))
+    assert (many.count, many.names.len(), many.more) == ((NAMES_SHOWN_MAX + 5), NAMES_SHOWN_MAX, true)
+    assert listed([]) == fragment.proto.wipe.Listed.default()
+}

@@ -1,0 +1,63 @@
+/// What reqwest 0.12.28 itself sent and said of these asks, with the same
+/// peer (recorded by a Rust program): every byte sent, one connection after
+/// another, and its answer or its error and sources.
+namespace http
+
+test "each request is sent and answered as reqwest does it" {
+    provide { task.Host } {
+        let vectors = reqwest_did()
+        let names: Vec<str> = []
+        for (name, _, _) in vectors {
+            names.push(name.clone())
+        }
+        let got = asked_of_peer(names)?
+        for i in 0..got.len() {
+            let (name, sent, says) = vectors[i].clone()
+            assert "$name ${got[i].0}" == "$name $sent"
+            assert "$name ${got[i].1}" == "$name $says"
+        }
+        assert got.len() == 37
+    }
+}
+
+priv fn reqwest_did() -> Vec<(str, str, str)> {
+    [
+        ("get", "<GET /a?b=c HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 http://127.0.0.1:PORT/a?b=c ok"),
+        ("plain", "<GET / HTTP/1.1\r\naccept: */*\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 http://127.0.0.1:PORT/ ok"),
+        ("post", "<POST /p HTTP/1.1\r\nx-a: 1\r\nauthorization: Bearer t\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\ncontent-length: 5\r\n\r\nhello>", "200 http://127.0.0.1:PORT/p ok"),
+        ("postnone", "<POST /p HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 http://127.0.0.1:PORT/p ok"),
+        ("postempty", "<POST /p HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 http://127.0.0.1:PORT/p ok"),
+        ("accept", "<GET /a HTTP/1.1\r\naccept: x/y\r\nuser-agent: me\r\nhost: h.x\r\n\r\n>", "200 http://127.0.0.1:PORT/a ok"),
+        ("stream", "<POST /p HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\ntransfer-encoding: chunked\r\n\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n>", "200 http://127.0.0.1:PORT/p ok"),
+        ("streamlen", "<PUT /p HTTP/1.1\r\ncontent-length: 5\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\nabcde>", "200 http://127.0.0.1:PORT/p ok"),
+        ("space", "<GET /a%20b/%C3%A9?q=a%20b%22&x=%27%3C%3E HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 http://127.0.0.1:PORT/a%20b/%C3%A9?q=a%20b%22&x=%27%3C%3E ok"),
+        ("dots", "<GET /b/c HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 http://127.0.0.1:PORT/b/c ok"),
+        ("userinfo", "<GET /a HTTP/1.1\r\nauthorization: Basic YWw6cCB3\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 http://127.0.0.1:PORT/a ok"),
+        ("r301post", "<POST /r301 HTTP/1.1\r\ncontent-type: t/x\r\nauthorization: s\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\ncontent-length: 2\r\n\r\nhi><GET /end HTTP/1.1\r\nuser-agent: ua/1\r\nauthorization: s\r\naccept: */*\r\nreferer: http://127.0.0.1:PORT/r301\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 http://127.0.0.1:PORT/end ok"),
+        ("r302post", "<POST /dir/r302 HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\ncontent-length: 2\r\n\r\nhi>", "200 http://127.0.0.1:PORT/dir/r302 ok"),
+        ("r302", "<POST /r302 HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\ncontent-length: 2\r\n\r\nhi><GET /end?x=1 HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nreferer: http://127.0.0.1:PORT/r302\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 http://127.0.0.1:PORT/end?x=1 ok"),
+        ("r303put", "<PUT /r303 HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\ncontent-length: 2\r\n\r\nhi><GET /end HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nreferer: http://127.0.0.1:PORT/r303\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 http://127.0.0.1:PORT/end ok"),
+        ("r303head", "<HEAD /r303 HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n><HEAD /end HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nreferer: http://127.0.0.1:PORT/r303\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 http://127.0.0.1:PORT/end "),
+        ("r307post", "<POST /r307 HTTP/1.1\r\ncontent-type: t/x\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\ncontent-length: 2\r\n\r\nhi><POST /end HTTP/1.1\r\ncontent-type: t/x\r\naccept: */*\r\nuser-agent: ua/1\r\nreferer: http://127.0.0.1:PORT/r307\r\nhost: 127.0.0.1:PORT\r\ncontent-length: 2\r\n\r\nhi>", "200 http://127.0.0.1:PORT/end ok"),
+        ("r307stream", "<POST /r307 HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\ntransfer-encoding: chunked\r\n\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n>", "307 http://127.0.0.1:PORT/r307 "),
+        ("rhost", "<GET /rhost HTTP/1.1\r\nauthorization: s\r\ncookie: c\r\nx-a: 1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n><GET /end HTTP/1.1\r\nuser-agent: ua/1\r\naccept: */*\r\nx-a: 1\r\nreferer: http://127.0.0.1:PORT/rhost\r\nhost: localhost:PORT\r\n\r\n>", "200 http://localhost:PORT/end ok"),
+        ("rnone", "<GET /rnone HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "302 http://127.0.0.1:PORT/rnone "),
+        ("rbad", "<GET /rbad HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "302 http://127.0.0.1:PORT/rbad "),
+        ("rftp", "<GET /rftp HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "ERR builder error for url (ftp://x/) <- URL scheme is not allowed t=false c=false"),
+        ("nored", "<GET /r301 HTTP/1.1\r\naccept: */*\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "301 http://127.0.0.1:PORT/r301 "),
+        ("loop", "<GET /loop HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n><GET /loop HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nreferer: http://127.0.0.1:PORT/loop\r\nhost: 127.0.0.1:PORT\r\n\r\n><GET /loop HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nreferer: http://127.0.0.1:PORT/loop\r\nhost: 127.0.0.1:PORT\r\n\r\n><GET /loop HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nreferer: http://127.0.0.1:PORT/loop\r\nhost: 127.0.0.1:PORT\r\n\r\n><GET /loop HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nreferer: http://127.0.0.1:PORT/loop\r\nhost: 127.0.0.1:PORT\r\n\r\n><GET /loop HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nreferer: http://127.0.0.1:PORT/loop\r\nhost: 127.0.0.1:PORT\r\n\r\n><GET /loop HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nreferer: http://127.0.0.1:PORT/loop\r\nhost: 127.0.0.1:PORT\r\n\r\n><GET /loop HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nreferer: http://127.0.0.1:PORT/loop\r\nhost: 127.0.0.1:PORT\r\n\r\n><GET /loop HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nreferer: http://127.0.0.1:PORT/loop\r\nhost: 127.0.0.1:PORT\r\n\r\n><GET /loop HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nreferer: http://127.0.0.1:PORT/loop\r\nhost: 127.0.0.1:PORT\r\n\r\n><GET /loop HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nreferer: http://127.0.0.1:PORT/loop\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "ERR error following redirect for url (http://127.0.0.1:PORT/loop) <- too many redirects t=false c=false"),
+        ("half", "<GET /half HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 BODY error decoding response body <- error reading a body from connection: end of file before message length reached t=false"),
+        ("chunkbad", "<GET /chunkbad HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 BODY error decoding response body <- error reading a body from connection: Invalid chunk size line: missing size digit t=false"),
+        ("none", "<GET /none HTTP/1.1\r\naccept: */*\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "ERR error sending request for url (http://127.0.0.1:PORT/none) <- client error (SendRequest): connection closed before message completed t=false c=false"),
+        ("junk", "<GET /junk HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "ERR error sending request for url (http://127.0.0.1:PORT/junk) <- client error (SendRequest): invalid HTTP version parsed t=false c=false"),
+        ("hang", "<GET /hang HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "ERR error sending request for url (http://127.0.0.1:PORT/hang) <- operation timed out t=true c=false"),
+        ("hangbody", "<GET /hangbody HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 BODY error decoding response body <- request or response body error: operation timed out t=true"),
+        ("close", "<GET /close HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 http://127.0.0.1:PORT/close abc"),
+        ("h100", "<GET /h100 HTTP/1.1\r\naccept: */*\r\nuser-agent: ua/1\r\nhost: 127.0.0.1:PORT\r\n\r\n>", "200 http://127.0.0.1:PORT/h100 ok"),
+        ("https", "", "ERR builder error for url (http://127.0.0.1:PORT/a) <- URL scheme is not allowed t=false c=false"),
+        ("badurl", "", "ERR builder error <- relative URL without a base t=false c=false"),
+        ("ftp", "", "ERR builder error for url (ftp://x/y) <- URL scheme is not allowed t=false c=false"),
+        ("tls", "", "ERR error sending request for url (https://127.0.0.1:PORT/x) <- operation timed out t=true c=false"),
+        ("badheader", "", "ERR builder error <- failed to parse header value t=false c=false"),
+    ]
+}

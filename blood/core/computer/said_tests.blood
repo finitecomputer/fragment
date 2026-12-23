@@ -1,0 +1,186 @@
+namespace fragment.core.computer.said
+
+priv const MIN: i64 = 60_000
+
+priv fn facts() -> Facts {
+    Facts { computer: "computer:0123456789abcdef01234567", generation: 7, always_on: false, support: .Some("mailto:help@example.com"), changelog: .None, now_ms: 100 * MIN, agents_own: false }
+}
+
+/// Goal: a person's computers never tell two notices by one id, so a
+/// read or a dismiss of one is never another's: their own computer's ids
+/// as they were, an agent's own's naming it. Invalid: an update ready on
+/// both told as one `update:<version>`.
+test "an agents own computers notices name it" {
+    let told = [fragment.proto.computer.ComputerNotice.Update { version: "0123456789ab", room_first: false }, fragment.proto.computer.ComputerNotice.WontWake { why: "x" }]
+    let theirs: Vec<str> = said(told, facts()).map({ n => n.id.clone() })
+    let agents = Facts { computer: "computer:fedcba9876543210fedcba98", agents_own: true, ..facts() }
+    let its: Vec<str> = said(told, agents).map({ n => n.id.clone() })
+    assert theirs == ["update:0123456789ab", "wont_wake"] // their own computer's ids are as they were
+    assert its == ["update:0123456789ab@computer:fedcba9876543210fedcba98", "wont_wake@computer:fedcba9876543210fedcba98"]
+    assert its.all({ id => fragment.core.notice.valid_notice_id(id) }) // a notice id still: {its:?}
+}
+
+priv fn post(n: fragment.proto.notice.Notice) -> Vec<(str, str, std.json.Value)> {
+    (n.actions.map({ a => (a.label.clone(), (a.post.clone() ?? ""), (a.body.clone() ?? .Null)) }))
+}
+
+priv fn told_back(f: Facts, pending: bool, save: Option<u64>, ended_at: Option<i64>) -> fragment.proto.notice.Notice {
+    let told = said([fragment.proto.computer.ComputerNotice.WentBack { life: 6, cause: fragment.proto.computer.LossCause.Crash, ended_at, pending, save, saved_at: if save.is_some() { .Some(20 * MIN) } else { .None }, at: .None, unchanged: false, too_big: false }], f)
+    told[0].clone()
+}
+
+priv fn told_unchanged(f: Facts, pending: bool, ended_at: Option<i64>) -> fragment.proto.notice.Notice {
+    let told = said([fragment.proto.computer.ComputerNotice.WentBack { life: 6, cause: fragment.proto.computer.LossCause.Crash, ended_at, pending, save: .Some(2), saved_at: .Some(20 * MIN), at: .None, unchanged: true, too_big: false }], f)
+    told[0].clone()
+}
+
+priv fn told_too_big(f: Facts, ended_at: Option<i64>) -> fragment.proto.notice.Notice {
+    let told = said([fragment.proto.computer.ComputerNotice.WentBack { life: 6, cause: fragment.proto.computer.LossCause.Unusable, ended_at, pending: false, save: .Some(2), saved_at: .Some(20 * MIN), at: .Some(90 * MIN), unchanged: false, too_big: true }], f)
+    told[0].clone()
+}
+
+/// Goal: each kind says what is so, calmly, and carries the route that
+/// answers it, so a client draws it with no code of its own.
+test "each kind in words with its routes" {
+    let f = facts()
+    let at = "/api/computers/computer:0123456789abcdef01234567"
+    let wont = said([fragment.proto.computer.ComputerNotice.WontWake { why: "the container was not ready within 600 s" }], f)[0]
+    assert (wont.level, wont.title.clone()) == (fragment.proto.notice.NoticeLevel.Warn, "Your computer won't start")
+    assert wont.text == .Some("It didn't finish starting in time. Your agents can't answer until it does.")
+    assert wont.detail == .Some("computer:0123456789abcdef01234567: the container was not ready within 600 s")
+    assert post(wont)[0] == ("Restart", "$at/restart", js.obj([("generation", shape.of(7i64))]))
+    assert wont.actions[1].open == .Some("mailto:help@example.com")
+    let no_help = said([fragment.proto.computer.ComputerNotice.WontWake { why: "x" }], Facts { support: .None, ..facts() })
+    assert no_help[0].actions.len() == 1 // no support link, no Get help
+
+    let unsaved = said([fragment.proto.computer.ComputerNotice.Unsaved { since: 88 * MIN, save: .Some(3), failing_since: 90 * MIN, failures: 3, why: ("R2 is down"), stops_at: .Some(130 * MIN) }], f)[0]
+    assert unsaved.text == .Some("It hasn't saved for 12 minutes, so what its agents did since isn't kept yet. It keeps trying, and Restart tries to save first. If it still can't, it stops in about 30 minutes.")
+    // its stop is no end of what it tells: a stop's own save may run on
+    // past it, so the notice keeps no expiry (`until`: ends by the clock)
+    assert unsaved.until == .None
+    let past = said([fragment.proto.computer.ComputerNotice.Unsaved { since: 88 * MIN, save: .Some(3), failing_since: 90 * MIN, failures: 3, why: ("R2 is down"), stops_at: .Some(99 * MIN) }], f)[0]
+    assert (past.text is .Some(t) && t.ends_with("If it still can't, it stops soon.")) // {:?}
+    assert post(unsaved) == [("Restart now", "$at/restart", js.obj([("generation", shape.of(7i64))]))]
+
+    let told = told_back(f, false, .Some(2), .Some(60 * MIN))
+    assert (told.level, told.title.clone(), told.id.clone()) == (fragment.proto.notice.NoticeLevel.Info, "Your computer restarted", "went_back:6")
+    assert told.text == .Some("Changes made in the 40 minutes before it stopped weren't kept. Your chats are all here. If an agent was answering you when it stopped, it may carry on by itself. If a minute later its chat shows no reply and it isn't working on one, send your message again.")
+    assert post(told) == [("OK", "$at/notices/seen", js.obj([("life", shape.of(6i64))]))]
+    assert told_back(f, true, .Some(2), .Some(60 * MIN)).text == .Some("When it starts again, changes made in the 40 minutes before it stopped won't be there. Your chats are all here.")
+    assert told_back(f, true, .Some(2), .None).text == .Some("When it starts again, changes on it since its last save won't be there. Your chats are all here.")
+    // a turn may have run after its save, and its message may never be
+    // answered (FIN-1097): once it's back, its owner is asked to send it
+    // again if no reply and no work on one shows; while it's still
+    // stopped, not yet (its bridge may take the turn up when it starts)
+    assert told_back(f, false, .None, .None).text == .Some("Nothing on it was saved yet, so it started fresh. Your chats are all here. If an agent was answering you when it stopped, it may carry on by itself. If a minute later its chat shows no reply and it isn't working on one, send your message again.")
+    assert told_back(f, true, .None, .None).text == .Some("Nothing on it was saved yet, so it will start fresh. Your chats are all here.")
+    // a loss within a minute of its save reads as words too (the e2e's shot: "in the a minute")
+    let quick = said([fragment.proto.computer.ComputerNotice.WentBack { life: 6, cause: fragment.proto.computer.LossCause.Crash, ended_at: .Some(20 * MIN + 30_000), pending: false, save: .Some(2), saved_at: .Some(20 * MIN), at: .None, unchanged: false, too_big: false }], f)
+    assert quick[0].text == .Some("Changes made in the 1 minute before it stopped weren't kept. Your chats are all here. If an agent was answering you when it stopped, it may carry on by itself. If a minute later its chat shows no reply and it isn't working on one, send your message again.")
+    assert told_back(f, true, .None, .Some(60 * MIN)).title == "Your computer stopped"
+    // no turn ran and no port tab was used after its save (11-18: a
+    // tab left open overnight was told as 11 hours of changes lost):
+    // it says what it went back to, and no loss
+    let told = told_unchanged(f, false, .Some(20 * MIN + 11 * 60 * MIN))
+    assert (told.level, told.title) == (fragment.proto.notice.NoticeLevel.Info, "Your computer restarted")
+    assert told.text == .Some("It went back to its save from 11 hours before it stopped. Your agents' work and chats are all here.")
+    assert told_unchanged(f, true, .Some(60 * MIN)).text == .Some("When it starts again, it goes back to its save from 40 minutes before it stopped. Your agents' work and chats are all here.")
+    assert told_unchanged(f, false, .None).text == .Some("It went back to its last save. Your agents' work and chats are all here.")
+    assert told_unchanged(f, true, .None).text == .Some("When it starts again, it goes back to its last save. Your agents' work and chats are all here.")
+    let fresh = said([fragment.proto.computer.ComputerNotice.WentBack { life: 6, cause: fragment.proto.computer.LossCause.Crash, ended_at: .None, pending: false, save: .None, saved_at: .None, at: .None, unchanged: true, too_big: false }], f)
+    assert fresh[0].text == .Some("Nothing on it was saved yet, so it started fresh. Your chats are all here.") // no save: as ever
+    // its newest save did not fit its disk (Paul, 2026-11-20): plainly
+    // so, where it went back to, and that the newer files are kept
+    let told = told_too_big(f, .Some(20 * MIN + 8 * 60 * MIN))
+    assert (told.level, told.title.clone(), told.id.clone()) == (fragment.proto.notice.NoticeLevel.Info, "Your computer's newest save didn't fit its disk", "went_back:6")
+    assert told.text == .Some("It went back to its save from 8 hours before it stopped. The newer files are kept for 30 days: you can still export them in Settings.")
+    assert post(told) == [("OK", "$at/notices/seen", js.obj([("life", shape.of(6i64)), ("tooBig", js.yes(true))]))]
+    assert told_too_big(f, .None).text == .Some("It went back to an older save. The newer files are kept for 30 days: you can still export them in Settings.")
+
+    let update = said([fragment.proto.computer.ComputerNotice.Update { version: "0123456789ab", room_first: false }], f)[0]
+    assert update.text == .Some("Restart to get it; your chats and work are kept. It also updates by itself the next time your computer sleeps.")
+    assert post(update)[1] == ("Later", "$at/notices/later", js.obj([("version", js.text("0123456789ab"))]))
+    let always = said([fragment.proto.computer.ComputerNotice.Update { version: "0123456789ab", room_first: false }], Facts { always_on: true, ..facts() })
+    assert always[0].text == .Some("Restart to get it; your chats and work are kept.") // an always-on computer never sleeps
+    let with_changelog = said([fragment.proto.computer.ComputerNotice.Update { version: "0123456789ab", room_first: false }], Facts { changelog: .Some("https://changelog--k3x9.finite.place"), ..facts() })
+    assert with_changelog[0].actions.len() == 3
+    assert with_changelog[0].actions[1].label == "What's new"
+    assert with_changelog[0].actions[1].open == .Some("https://changelog--k3x9.finite.place#0123456789ab")
+    // its save may not restore beside the new image: room first, no restart
+    let waits = said([fragment.proto.computer.ComputerNotice.Update { version: "0123456789ab", room_first: true }], f)[0]
+    assert waits.text == .Some("Make room first: ask your agent to move big files to storage. Until then your computer stays as it is.")
+    assert post(waits) == [("Later", "$at/notices/later", js.obj([("version", js.text("0123456789ab"))]))] // Later alone: no Restart
+    assert waits.id != update.id // another thing told: another id
+
+    // its room, never df's free (2026-11-20: 2.1 GB free, and no room to restore)
+    let disk = said([fragment.proto.computer.ComputerNotice.DiskFilling { total: 20_000_002_048, free: 9_000_000_000, room: 2_972_226_560 }], f)[0]
+    assert disk.title == "Your computer is almost full (3.0 GB left)"
+    assert disk.text == .Some("Ask your agent to move big files to storage.")
+    assert disk.actions.is_empty()
+    let full = said([fragment.proto.computer.ComputerNotice.DiskFilling { total: 20_000_002_048, free: 2_100_000_000, room: 0 }], f)[0]
+    assert full.title == "Your computer is full"
+    assert full.text == .Some("It may not start again until there is room. Ask your agent to move big files to storage.")
+}
+
+/// Goal (FIN-1108): its owner is told, in plain words, that public DNS
+/// isn't answering where it runs (a warning: true while it lasts), and
+/// of a long run its agents couldn't reach Finite (an info, after it).
+test "an unreached computer is told in plain words" {
+    let f = facts()
+    let dns = said([fragment.proto.computer.ComputerNotice.Unreached { dns_since: .Some(f.now_ms - 12 * MIN), from: .None, to: .None }], f)[0]
+    assert (dns.level, dns.title, dns.id) == (fragment.proto.notice.NoticeLevel.Warn, "Your computer can't look up web addresses", "unreached:dns")
+    assert dns.text == .Some("For 12 minutes, the name servers where it runs haven't answered, so your agents may not reach websites. Your chats and Finite itself still work.")
+    assert dns.actions.is_empty() && dns.detail.is_none() // nothing to press, and nothing of the platform's
+    let run = said([fragment.proto.computer.ComputerNotice.Unreached { dns_since: .None, from: .Some(f.now_ms - 90 * MIN), to: .Some(f.now_ms - 41 * MIN) }], f)[0]
+    assert (run.level, run.title) == (fragment.proto.notice.NoticeLevel.Info, "Your computer couldn't reach Finite")
+    assert run.text == .Some("For 49 minutes, ending 41 minutes ago, your agents couldn't reach Finite, so they may have missed messages then. It's back now.")
+}
+
+/// Goal: a client keys its rows by id: unique among one computer's
+/// notices, the same across reads while each tells the same thing.
+test "ids are unique and stable" {
+    let told = [
+        fragment.proto.computer.ComputerNotice.WontWake { why: "x" },
+        fragment.proto.computer.ComputerNotice.Update { version: "0123456789ab", room_first: false },
+        fragment.proto.computer.ComputerNotice.Update { version: "0123456789ab", room_first: true },
+        fragment.proto.computer.ComputerNotice.DiskFilling { total: 2, free: 1, room: 0 },
+        fragment.proto.computer.ComputerNotice.Unreached { dns_since: .Some(1), from: .None, to: .None },
+        fragment.proto.computer.ComputerNotice.Unreached { dns_since: .None, from: .Some(1), to: .Some(2) },
+    ]
+    let ids: Vec<str> = said(told, facts()).map({ n => n.id.clone() })
+    let unique = sorted.Set.of(ids.clone())
+    assert unique.len() == ids.len() // {ids:?}
+    let later = said(told, Facts { now_ms: facts().now_ms + 10 * MIN, ..facts() })
+    assert later.map({ n => n.id.clone() }) == ids
+}
+
+test "why a start failed in plain words" {
+    assert wont_start("the guest kept stopping") == "It kept stopping as soon as it started."
+    assert wont_start("the image's check of the save failed") == "Its saved files didn't pass their check."
+    assert wont_start("Restore of archive 4 failed") == "Its save couldn't be restored."
+    assert wont_start("the image would not pull") == "It couldn't start."
+    // a box out of room for it, as the lifecycle keeps the runtime's
+    // refusal (FIN-1237), never a computer that kept stopping
+    let refused = "its container kept stopping: start 4 stopped before it was ready: ${fragment.core.computer.lifecycle.event.NO_ROOM}"
+    assert wont_start(refused) == "There's no room on its server for another computer right now, so it can't start."
+}
+
+priv fn opened(configured: str) -> (str, str) {
+    let changelog = base.must(fragment.core.notice.ChangelogTarget.parse(configured), "a changelog").resolve({ _ => base.broken("not a fragment") })
+    let update = said([fragment.proto.computer.ComputerNotice.Update { version: "0123456789ab", room_first: false }], Facts { changelog: .Some(changelog.clone()), ..facts() })
+    let whats_new = update[0].actions.find({ a => a.label == "What's new" }).and_then({ move a => a.open.clone() })
+    (changelog, base.must(whats_new, "it says what's new"))
+}
+
+/// Goal: a changelog configured at a path of its own
+/// (`https://docs.example.com/releases/`) is opened at that path, as
+/// written: the inbox's View full changelog at it (`NoticeList.changelog`,
+/// the target resolved), an update's What's new at it with the version as
+/// its anchor. A host that serves only `/releases/` answers both. One at
+/// a path with no slash is kept as written too, and one at its root is
+/// its origin.
+test "a changelog at a path is opened at that exact path" {
+    assert opened("https://docs.example.com/releases/") == ("https://docs.example.com/releases/", "https://docs.example.com/releases/#0123456789ab")
+    assert opened("https://docs.example.com/releases") == ("https://docs.example.com/releases", "https://docs.example.com/releases#0123456789ab")
+    assert opened("https://changelog.example.com/") == ("https://changelog.example.com", "https://changelog.example.com#0123456789ab")
+}

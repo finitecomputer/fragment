@@ -1,0 +1,504 @@
+/// Stripe as fragment uses it (docs/billing.md, "Stripe"), the parts with
+/// no network: what it sells (one seat, `seat_always_on`, and the credit
+/// pack), a webhook's signature, the form bodies Stripe takes, what
+/// fragment reads of a subscription and a Checkout Session, and the
+/// quantity that brings a subscription to an org's paid seats. The cell's
+/// client is `cell/src/stripe.rs`; the fake is `crates/fakes`'.
+///
+/// The account is shared with finite-mono: everything fragment makes
+/// carries `fragment_deployment` in its metadata, and anything without
+/// this deployment's is not fragment's to touch (`ours`).
+namespace fragment.core.stripe
+
+/// The API version every request pins (finite-mono's: items carry their
+/// own `current_period_end`).
+pub const API_VERSION: str = "2026-04-22.dahlia"
+/// How far a webhook's signed time may be from now.
+pub const SIGNATURE_TOLERANCE_S: i64 = 300
+/// A webhook's body, at most.
+pub const WEBHOOK_BODY_MAX_BYTES: u64 = 256 * 1024
+/// The events a deployment's endpoint takes (and `xtask stripe check`
+/// expects it to take exactly).
+pub const EVENTS: [str; 4] = ["checkout.session.completed", "customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted"]
+
+/// Metadata keys on what fragment makes: the deployment (its platform's
+/// origin), the org, and on a Checkout Session the person it seats and
+/// their seat's kind.
+pub const META_DEPLOYMENT: str = "fragment_deployment"
+pub const META_ORG: str = "fragment_org"
+pub const META_PERSON: str = "fragment_person"
+pub const META_KIND: str = "fragment_kind"
+/// A pack's Checkout: who bought it (whose return it is), and the pack;
+/// `META_PERSON` is whose ledger it grants.
+pub const META_BUYER: str = "fragment_buyer"
+pub const META_PACK: str = "fragment_pack"
+
+/// The one seat Stripe sells (`SeatKind::SOLD`; Paul, 2026-10-15: "the
+/// $200 plan and the $25 credit pack"): its monthly price, found by its
+/// lookup key, and its amount in cents, the price's truth: Checkout refuses
+/// a Price of another amount (cell/src/billing.rs), and `xtask stripe
+/// check` expects this one (decision 25). A price change is a change here,
+/// and a new Price with the key moved to it (`transfer_lookup_key`). A
+/// `seat` is an operator's comp only.
+pub const SEAT_LOOKUP_KEY: str = "fragment_seat_always_on_month"
+pub const SEAT_CENTS: i64 = 20_000
+pub const SEAT_MICROS: i64 = SEAT_CENTS * CENT_MICROS
+/// A cent, in the ledger's micro-dollars.
+priv const CENT_MICROS: i64 = 10_000
+
+/// A seat of a kind Stripe does not sell, asked for.
+@derive(Copy, Eq)
+pub struct NotSold { pub v0: fragment.proto.org.SeatKind }
+
+pub fn NotSold.message(move me: NotSold) -> str {
+    "a ${me.v0.as_str()} seat is not sold: the one seat is seat_always_on, $$${SEAT_CENTS / 100} a month, always on"
+}
+
+/// `kind`, when it is the seat Stripe sells.
+pub fn for_sale(kind: fragment.proto.org.SeatKind) -> fragment.proto.org.SeatKind fails { NotSold } {
+    match kind == fragment.proto.org.SeatKind.SOLD {
+        true => kind,
+        false => fail NotSold { v0: kind },
+    }
+}
+
+/// The credit pack (decision 55): one, $25, a one-time price by its
+/// lookup key, granted on a ledger by its Checkout's id and kept until
+/// spent.
+pub const PACK_LOOKUP_KEY: str = "fragment_credit_pack"
+pub const PACK_CENTS: i64 = 2_500
+pub const PACK_MICROS: i64 = PACK_CENTS * CENT_MICROS
+
+/// What is sold, as a page shows it (`GET /api/seat`'s `offer`): the one
+/// seat, its price and the credit it includes each month (the ledger's,
+/// `ledger::included`), and a pack's price. Pages read these, never their
+/// own copies.
+pub fn offer() -> fragment.proto.org.Offer {
+    fragment.proto.org.Offer { kind: fragment.proto.org.SeatKind.SOLD, seat_micros: SEAT_MICROS, included_micros: fragment.core.ledger.included(fragment.proto.org.SeatKind.SOLD.plan(), fragment.proto.ledger.SeatState.Active), pack_micros: PACK_MICROS }
+}
+
+/// Whether metadata names this deployment: fragment's, and this one's.
+pub fn ours(metadata: sorted.Map<str, str>, deployment: str) -> bool {
+    (metadata.get_view(META_DEPLOYMENT) is .Some(d) && d == deployment)
+}
+
+/// The Stripe customer a Checkout `buyer` opens for their org is made on,
+/// a seat's or a credit pack's: the org's own (`org_customer`) only when
+/// the buyer is the person whose Checkout bought its last subscription
+/// (`last_payer`), else none, and Checkout makes the buyer one of their
+/// own from their email. The org's customer is its payer's: its address,
+/// which Stripe's tax keeps current from what a Checkout on it is given,
+/// and its email, which its invoices and receipts go to, are theirs
+/// (docs/billing.md). Which ledger a pack credits is its metadata's,
+/// whoever's customer it is made on.
+pub fn checkout_customer(buyer: str, last_payer: Option<str>, org_customer: Option<str>) -> Option<str> {
+    match last_payer {
+        .Some(payer) if payer == buyer => org_customer,
+        .Some(_) | .None => .None,
+    }
+}
+
+// ------------------------------------------------------------- signatures
+
+@derive(Copy, Eq)
+pub enum SignatureError {
+    /// No `Stripe-Signature` header.
+    Missing,
+    /// A header with no time, or no `v1`.
+    Malformed,
+    /// Signed more than `SIGNATURE_TOLERANCE_S` from now.
+    Stale,
+    /// No `v1` matches the body under the secret.
+    Mismatch,
+}
+
+pub fn SignatureError.message(move me: SignatureError) -> str {
+    match me {
+        .Missing => "no Stripe-Signature header",
+        .Malformed => "a Stripe-Signature names its time (t=) and a v1 signature",
+        .Stale => "a Stripe-Signature older (or newer) than five minutes",
+        .Mismatch => "no Stripe-Signature matches the body",
+    }
+}
+
+priv fn mac(secret: str, t: i64, body: [u8]) -> fragment.crypto.Hmac {
+    let h = fragment.crypto.Hmac.new(base.bytes(secret))
+    h.update(base.bytes("$t"))
+    h.update(b"."[..])
+    h.update(body)
+    h
+}
+
+/// Checks a webhook's `Stripe-Signature` (`t=<s>,v1=<hex>[,v1=…]`): HMAC-
+/// SHA256 of `<t>.<body>` under the endpoint's secret, compared in constant
+/// time; any `v1` may match (a secret rolling over signs with both). Answers
+/// the signed time.
+pub fn verify(header: Option<str>, body: [u8], secret: str, now_s: i64) -> i64 fails { SignatureError } {
+    let header = (header ?? fail SignatureError.Missing)
+    let signed = Option<i64>.None
+    let sigs: Vec<str> = []
+    // bounded: a header's parts, each read once
+    for part in header.split(",") {
+        let .Some((name, value)) = base.split_once(base.trim(part), "=") else { continue }
+        if name == "t" {
+            signed = try std.num.parse_i64(value)
+        } else if name == "v1" {
+            sigs.push(value)
+        }
+    }
+    let t = (signed ?? fail SignatureError.Malformed)
+    if sigs.is_empty() {
+        fail SignatureError.Malformed
+    }
+    // its distance from now, at most: a time no clock says does not overflow
+    if t < now_s.saturating_sub(SIGNATURE_TOLERANCE_S) || t > now_s.saturating_add(SIGNATURE_TOLERANCE_S) {
+        fail SignatureError.Stale
+    }
+    for s in sigs {
+        let sig: Option<Vec<u8>> = try std.enc.hex_decode_vec(s)
+        if sig is .Some(sig) && mac(secret, t, body).verify_slice(sig) {
+            return t
+        }
+    }
+    fail SignatureError.Mismatch
+}
+
+/// A `Stripe-Signature` for `body` at `t` (the fake's, and tests').
+pub fn sign(secret: str, t: i64, body: [u8]) -> str {
+    "t=$t,v1=${std.enc.hex_str(mac(secret, t, body).finalize())}"
+}
+
+// ------------------------------------------------------------- forms
+
+/// A form body as Stripe takes it: `a[b][0][c]=v`, in the order pushed.
+@derive(Default, Eq)
+pub struct Form { priv v0: Vec<(str, str)> }
+
+pub fn Form.new() -> Form {
+    Form.default()
+}
+
+pub fn Form.push(move me: Form, key: str, value: str) -> Form {
+    me.v0.push((key.clone(), value.clone()))
+    me
+}
+
+pub fn Form.pairs(me: Form) -> [(str, str)] from { me } {
+    me.v0
+}
+
+pub fn Form.encode(me: Form) -> str {
+    let s = forms.new()
+    for (k, v) in me.v0 {
+        s.add(k, v)
+    }
+    s.finish()
+}
+
+// ------------------------------------------------------------- what is read
+
+/// A list as Stripe answers one.
+@derive(std.Json, shape.Serde)
+pub struct List<T> {
+    pub data: Vec<T>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub has_more: bool,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Price {
+    pub id: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub lookup_key: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub unit_amount: Option<i64>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub currency: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub active: Option<bool>,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Item {
+    pub id: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub quantity: Option<u64>,
+    pub price: Price,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub current_period_end: Option<i64>,
+}
+
+/// What fragment reads of a subscription.
+@derive(std.Json, shape.Serde)
+pub struct Subscription {
+    pub id: str,
+    pub status: str,
+    pub customer: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub metadata: sorted.Map<str, str>,
+    pub items: List<Item>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub trial_end: Option<i64>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub cancel_at_period_end: bool,
+    /// When it is set to cancel, at a time (Stripe's flexible billing
+    /// mode keeps this fixed when its trial's end moves).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub cancel_at: Option<i64>,
+}
+
+/// What a Checkout Session says of itself.
+@derive(std.Json, shape.Serde)
+pub struct CheckoutSession {
+    pub id: str,
+    pub mode: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub status: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub payment_status: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub customer: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub subscription: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub client_reference_id: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub metadata: sorted.Map<str, str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub url: Option<str>,
+}
+
+/// A pending invoice item: a quantity change's proration, waiting for its
+/// customer's next invoice. A canceled subscription's are deleted, so its
+/// card is charged nothing more (Paul, 2026-10-17).
+@derive(std.Json, shape.Serde)
+pub struct InvoiceItem {
+    pub id: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub parent: Option<InvoiceItemParent>,
+}
+
+/// Where an invoice item came from (API versions since 2025-03-31.basil:
+/// `parent.subscription_details.subscription`, its `type` saying so).
+@derive(std.Json, shape.Serde)
+pub struct InvoiceItemParent {
+    @std.Json(rename: "type", default: true)
+    @shape.Serde(rename: "type", default: true)
+    pub kind: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub subscription_details: Option<SubscriptionDetails>,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct SubscriptionDetails {
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub subscription: Option<str>,
+}
+
+/// The subscription it is a proration of, when it is one.
+pub fn InvoiceItem.subscription(me: InvoiceItem) -> Option<str> {
+    let parent = me.parent.clone()?
+    if parent.kind != .Some("subscription_details") {
+        return .None
+    }
+    parent.subscription_details?.subscription
+}
+
+/// Invoice items one cancel deletes at most (each page is 100; a
+/// subscription's prorations are a few a seat change).
+pub const PENDING_ITEMS_MAX: u64 = 1_000
+
+/// An event: its object is read by its type, from its own text (`RawValue`:
+/// the event's read skips it, and the type's reads it once).
+@derive(std.Json, shape.Serde)
+pub struct Event {
+    pub id: str,
+    @std.Json(rename: "type")
+    @shape.Serde(rename: "type")
+    pub kind: str,
+    pub created: i64,
+    pub data: EventData,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct EventData {
+    @std.Json(raw: true)
+    @shape.Serde(raw: true)
+    pub object: str,
+}
+
+/// A subscription as the registry keeps it: fragment's has one item, on
+/// the seat's price, its quantity the org's paid seats.
+@derive(Eq)
+pub struct Snapshot {
+    pub id: str,
+    pub customer: str,
+    pub status: fragment.core.org.Status,
+    /// Its one item's id, and the seats it bills.
+    pub item: str,
+    pub seats: u64,
+    /// When the paid period (or the trial) ends, in seconds.
+    pub period_end: Option<i64>,
+    pub trial_end: Option<i64>,
+    pub cancel_at_period_end: bool,
+}
+
+/// The subscription as the registry keeps it. A status Stripe does not
+/// name, or anything but one item on the seat's price (`SEAT_LOOKUP_KEY`),
+/// is refused: not a subscription fragment made.
+pub fn Subscription.snapshot(me: Subscription) -> Snapshot fails { base.Oops } {
+    let status = (fragment.core.org.Status.parse(me.status) ?? fail base.oops("${me.id} has a status fragment does not know: ${base.quoted(me.status)}"))
+    if me.items.data.len() != 1 {
+        fail base.oops("${me.id} has ${me.items.data.len()} items: fragment's has one, the seat's")
+    }
+    let it = me.items.data[0].clone()
+    if me.items.has_more {
+        fail base.oops("${me.id} has more items than a page")
+    }
+    let key = (it.price.lookup_key ?? "")
+    if key != SEAT_LOOKUP_KEY {
+        fail base.oops("${me.id}'s item ${it.id} is on a price that is no seat's (${base.quoted(key)})")
+    }
+    let period_end = match status {
+        .Trialing => me.trial_end,
+        _ => it.current_period_end,
+    }
+    Snapshot {
+        id: me.id.clone(),
+        customer: me.customer.clone(),
+        status,
+        item: it.id.clone(),
+        seats: (it.quantity ?? 0),
+        period_end,
+        trial_end: me.trial_end,
+        cancel_at_period_end: me.cancel_at_period_end,
+    }
+}
+
+/// The form for `POST /v1/subscriptions/<id>` that brings its seat item to
+/// `want` seats, prorated onto the next invoice (decision 52); none when it
+/// bills them already. No paid seat left is a cancel (`push`), never a
+/// quantity of zero, so `want` is one at least.
+pub fn quantity_form(snapshot: Snapshot, want: u64) -> Option<Form> {
+    assert want >= 1 // a subscription keeps a seat: with none left it is canceled
+    if snapshot.seats == want {
+        return .None
+    }
+    .Some(Form.new().push("items[0][id]", snapshot.item).push("items[0][quantity]", "$want").push("proration_behavior", "create_prorations"))
+}
+
+/// What an org's paid seats ask of its subscription.
+@derive(Eq)
+pub enum Push {
+    /// It bills them already, or it bills nothing and need not.
+    Nothing,
+    /// Its item's quantity, to the seats' count.
+    Quantity(Form),
+    /// No paid seat is left and it may still bill: it is canceled at once
+    /// (`DELETE /v1/subscriptions/<id>`, no proration: what is owed back is
+    /// a refund by hand in Stripe's dashboard). Its customer is kept.
+    Cancel,
+}
+
+/// The push that brings `snapshot` to `want` paid seats: a quantity while
+/// it is good, a cancel when none is left and it has not ended (an
+/// `unpaid` one too: it would charge again were its invoice paid).
+pub fn push(snapshot: Snapshot, want: u64) -> Push {
+    if want == 0 {
+        return if snapshot.status.is_ended() { Push.Nothing } else { Push.Cancel }
+    }
+    if !snapshot.status.is_good() {
+        return Push.Nothing
+    }
+    match quantity_form(snapshot, want) {
+        .Some(form) => Push.Quantity(form),
+        .None => Push.Nothing,
+    }
+}
+
+/// A day, in Stripe's seconds.
+pub const DAY_S: i64 = 24 * 3600
+/// How far from now an operator may set a running trial's end (FIN-898):
+/// a few more weeks, never a seat given for good by a slip of the date.
+/// Stripe's own limit is two years.
+pub const TRIAL_END_AHEAD_MAX_S: i64 = 90 * DAY_S
+/// How near its end a trial is left alone: Stripe may be ending it (a
+/// charge, or a cancel), and a move landing after that would start a
+/// second trial on a subscription just paid.
+pub const TRIAL_END_SETTLING_S: i64 = 3600
+
+/// Why a running trial's end is not moved.
+@derive(Copy, Eq)
+pub enum TrialEndRefused {
+    /// The subscription is in no trial: it pays, lapsed or ended.
+    NotTrialing(fragment.core.org.Status),
+    /// Its payer canceled it (in the portal): it ends then however its
+    /// trial moves.
+    Canceling,
+    /// It ends within `TRIAL_END_SETTLING_S`, or ended and Stripe is not
+    /// done with it.
+    Ending,
+    /// The end asked is not in the future.
+    Past,
+    /// The end asked is more than `TRIAL_END_AHEAD_MAX_S` from now.
+    TooFar,
+}
+
+pub fn TrialEndRefused.message(move me: TrialEndRefused) -> str {
+    match me {
+        .NotTrialing(s) => "its subscription is ${s.as_str()}, not in a trial: only a running trial's end moves",
+        .Canceling => ("it is set to cancel (its payer canceled it in the portal): they resume it there first, or comp them a seat"),
+        .Ending => "its trial ends within the hour, and Stripe may be ending it now: once it has, comp them a seat instead",
+        .Past => ("a trial's end is in the future"),
+        .TooFar => "a trial's end is at most ${TRIAL_END_AHEAD_MAX_S / DAY_S} days from now",
+    }
+}
+
+/// The form for `POST /v1/subscriptions/<id>` that ends `snapshot`'s
+/// running trial at `at` (seconds) instead, earlier or later, charging
+/// nothing now: at its new end Stripe charges a card added meanwhile, or
+/// cancels it, as at any trial's end. None when it ends then already.
+/// `cancel_at` is the subscription's own (`Subscription::cancel_at`).
+pub fn trial_end_form(snapshot: Snapshot, cancel_at: Option<i64>, at: i64, now_s: i64) -> Option<Form> fails { TrialEndRefused } {
+    if snapshot.status != fragment.core.org.Status.Trialing {
+        fail TrialEndRefused.NotTrialing(snapshot.status)
+    }
+    if snapshot.trial_end == .Some(at) {
+        return .None
+    }
+    if snapshot.cancel_at_period_end || cancel_at.is_some() {
+        fail TrialEndRefused.Canceling
+    }
+    if !(snapshot.trial_end is .Some(end) && !(end <= now_s + TRIAL_END_SETTLING_S)) {
+        fail TrialEndRefused.Ending
+    }
+    if at <= now_s {
+        fail TrialEndRefused.Past
+    }
+    if at > now_s + TRIAL_END_AHEAD_MAX_S {
+        fail TrialEndRefused.TooFar
+    }
+    .Some(Form.new().push("trial_end", "$at").push("proration_behavior", "none"))
+}
+

@@ -1,0 +1,103 @@
+/// Secrets at rest (docs/secrets.md). A value is sealed with AES-256-GCM
+/// under a key derived per Durable Object: HKDF-SHA256 of the deployment's
+/// host secret (a Secrets Store secret), salted with the object's scope (its class
+/// and id), so a value opens only in the object that sealed it. A sealed
+/// value names which host secret sealed it (`w2.<kid>.<base64
+/// nonce‖ciphertext>`), so a deployment can rotate: configure the new
+/// secret as current and the old one as previous; values sealed under the
+/// previous one open and are resealed.
+namespace fragment.core.seal
+
+priv const INFO: [u8; 21] = b"fragment/keys seal v2"
+/// A host secret shorter than this is a configuration mistake.
+pub const HOST_SECRET_MIN_BYTES: u64 = 32
+/// The largest value sealed (a fragment secret is at most 64 KiB).
+pub const PLAINTEXT_MAX_BYTES: u64 = 64 * 1024
+
+@derive(Eq)
+pub enum SealError {
+    /// No host secret is configured.
+    NoHostSecret,
+    WeakHostSecret,
+    TooLarge(u64),
+    Malformed,
+    /// No configured host secret has this key id.
+    UnknownKey(str),
+    /// The key matched but the value does not decrypt: corrupt, or another object's.
+    Corrupt,
+}
+
+impl Show for SealError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .NoHostSecret => out.push("no host secret is bound (HOST_SECRET, a Secrets Store binding)"),
+            .WeakHostSecret => out.push("the host secret must be at least $HOST_SECRET_MIN_BYTES bytes"),
+            .TooLarge(n) => out.push("a sealed value is at most $PLAINTEXT_MAX_BYTES bytes, not $n"),
+            .Malformed => out.push("a sealed value is not in the w2 format"),
+            .UnknownKey(kid) => out.push("no configured host secret has key id $kid"),
+            .Corrupt => out.push("this cell cannot open that value (corrupt, or sealed for another cell)"),
+        }
+    }
+}
+
+/// The short id a sealed value carries to name its host secret.
+pub fn key_id(host_secret: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(base.bytes("fragment host secret\0$host_secret"))[..4])
+}
+
+priv fn cipher(host_secret: str, scope: str) -> fragment.crypto.Aes256Gcm fails { SealError } {
+    if host_secret.len() < HOST_SECRET_MIN_BYTES {
+        fail SealError.WeakHostSecret
+    }
+    let key = [0u8; 32]
+    let salt = "cell:$scope"
+    base.sure((try fragment.crypto.Hkdf.new(base.bytes(salt), base.bytes(host_secret)).expand(INFO, mut key)), "32 bytes is a valid HKDF-SHA256 length")
+    fragment.crypto.Aes256Gcm.new(key.clone())
+}
+
+/// Seals `plaintext` for `scope` under `host_secrets[0]` (the current
+/// secret) with a fresh `nonce`.
+pub fn seal(host_secrets: [str], scope: str, plaintext: [u8], nonce: [u8; 12]) -> str fails { SealError } {
+    if host_secrets.is_empty() {
+        fail SealError.NoHostSecret
+    }
+    let current = host_secrets[0].clone()
+    if plaintext.len() > PLAINTEXT_MAX_BYTES {
+        fail SealError.TooLarge(plaintext.len())
+    }
+    let ct = cipher(current, scope)?.encrypt(nonce, plaintext)
+    let blob = nonce[..].to_vec()
+    blob.append_cloned(ct)
+    "w2.${key_id(current)}.${base64.encode(blob)}"
+}
+
+pub struct Opened {
+    pub plaintext: Vec<u8>,
+    /// Sealed under a previous host secret: reseal it.
+    pub stale: bool,
+}
+
+/// Opens a value sealed for `scope`. `host_secrets[0]` is the current
+/// secret; the rest are previous ones still accepted during a rotation.
+pub fn open(host_secrets: [str], scope: str, sealed: str) -> Opened fails { SealError } {
+    if host_secrets.is_empty() {
+        fail SealError.NoHostSecret
+    }
+    let (format, rest) = base.split_once(sealed, ".") ?? fail SealError.Malformed
+    let (kid, b64) = base.split_once(rest, ".") ?? fail SealError.Malformed
+    if format != "w2" {
+        fail SealError.Malformed
+    }
+    let blob = base64.decode(b64) catch { _ => fail SealError.Malformed }
+    if blob.len() < 12 + 16 {
+        fail SealError.Malformed
+    }
+    let i = host_secrets.find_index({ s => key_id(s) == kid }) ?? fail SealError.UnknownKey(kid)
+    let nonce = [0u8; 12]
+    for at in 0..12 {
+        nonce[at] = blob[at]
+    }
+    let plaintext = cipher(host_secrets[i], scope)?.decrypt(nonce, blob[12..]) catch { _ => fail SealError.Corrupt }
+    Opened { plaintext, stale: i != 0 }
+}
+

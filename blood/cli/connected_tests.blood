@@ -1,0 +1,619 @@
+namespace fragment.cli.connected
+
+priv const TAG: str = "0123456789abcdef0123456789abcdef"
+
+priv fn vars(pairs: [(str, str)]) -> Vec<(str, str)> {
+    pairs.to_vec()
+}
+
+priv fn held() -> Vec<(str, str)> {
+    vars([("PATH", "/bin"), ("LINEAR_OAUTH_ACCESS_TOKEN", "fcx_linear_$TAG"), ("GOOGLE_PLACES_API_KEY", "fck_google-places_$TAG")])
+}
+
+/// What a provider was asked: the parts a test reads.
+priv struct Seen {
+    method: str,
+    path: str,
+    pairs: Vec<(str, str)>,
+    headers: Vec<(str, Option<str>)>,
+    body: Vec<u8>,
+}
+
+priv fn Seen.header(me: Seen, name: str) -> Option<str> {
+    seq.find_map(me.headers, { pair => if pair.0 == name { pair.1.clone() } else { .None } })
+}
+
+priv fn Seen.query(me: Seen, name: str) -> Option<str> {
+    seq.find_map(me.pairs, { pair => if pair.0 == name { .Some(pair.1.clone()) } else { .None } })
+}
+
+priv fn Seen.note(seen: std.sync.Mutex<Vec<Seen>>, r: fragment.fakes.http.Request) {
+    let headers: Vec<(str, Option<str>)> = []
+    for n in ["authorization", "content-type", "x-version", "accept", "content-length"] {
+        headers.push((n.clone(), r.header(n)))
+    }
+    seen.with({ mut s => s.push(Seen { method: r.method.clone(), path: r.path.clone(), pairs: r.pairs.clone(), headers: headers.clone(), body: r.body.clone() }) })
+}
+
+/// What a provider answers a request of this path with (or one whose body
+/// holds this word; `""` is every other).
+priv struct Says {
+    to: str,
+    answer: fragment.fakes.http.Response,
+}
+
+priv fn says(to: str, move answer: fragment.fakes.http.Response) -> Says {
+    Says { to: to.clone(), answer }
+}
+
+/// Every request answered alike.
+priv fn always(move answer: fragment.fakes.http.Response) -> Vec<Says> {
+    [says("", answer)]
+}
+
+priv fn answers(all: [Says], r: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let body = std.text.from_utf8_lossy(r.body)
+    for one in all {
+        if one.to.is_empty() || one.to == r.path || (!one.to.starts_with("/") && body.contains(one.to)) {
+            return one.answer.clone()
+        }
+    }
+    base.broken("a request no answer is for")
+}
+
+/// `f` with the address of a provider that keeps what it was asked and
+/// answers as `all` says; then what it was asked.
+@inline priv fn provider(all: [Says], f: |str| -> ()) -> Vec<Seen> needs { fcli.All } {
+    let seen: std.sync.Mutex<Vec<Seen>> = std.sync.Mutex.new([])
+    defer { let _ = seen.into_inner() }
+    let server = base.sure((try fragment.fakes.http.Server.start(0)), "start the provider")
+    defer { server.free() }
+    scope {
+        let served = fork {
+            server.serves({ r => {
+                Seen.note(seen, r)
+                answers(all, r)
+            } })
+        }
+        defer { server.stop(); std.tasks.Task.join_ok(move served) }
+        f(server.url)
+    }
+    seen.with({ mut s => s.clone() })
+}
+
+priv fn call(url: str) -> Call {
+    Call { provider: "linear", method: "GET", url: url.clone(), ..Call.default() }
+}
+
+/// Asked with nowhere to spill: an answer too long to print is a test's
+/// own to ask for (`send`, with a file).
+priv fn asked(c: Call) -> Result<Answer, Refused> needs { fcli.All } {
+    base.sure(try send(c, held(), Piped.Given([]), "/nonexistent/fragment-connection-call/never"), "a call written rightly")
+}
+
+/// The same, answered.
+priv fn told(c: Call) -> Answer needs { fcli.All } {
+    base.sure(asked(c), "an answer")
+}
+
+priv fn printed(answer: Answer) -> Vec<u8> {
+    match answer.body {
+        .Printed(body) => body.clone(),
+        .Saved { .. } => base.broken("saved, not printed"),
+    }
+}
+
+/// What `deliver` prints of a saved answer, read back.
+priv fn line(answer: Answer) -> std.json.Value {
+    base.sure(try js.parse_bytes(deliver(answer)), "a line of JSON")
+}
+
+/// A folder of one test's own.
+priv fn folder(what: str) -> str needs { fcli.All } {
+    let dir = paths.join(os.temp_dir(), "fragment-connection-call-test-$what-${fcli.random_u64()}")
+    base.sure((try files.create_dir_all(dir)), "make the folder")
+    dir
+}
+
+/// The names in a folder, sorted: what a save left there.
+priv fn names(dir: str) -> Vec<str> needs { fcli.All } {
+    let names = seq.map(base.sure((try files.read_dir(dir)), "read the folder"), { e => e.name.clone() })
+    names.sort()
+    names
+}
+
+/// A person's Vault secret may share a connection's name
+/// (`vault::name_ok`): its placeholder (`fck_linear_…`) is never sent
+/// where the connection's (`fcx_linear_…`) is held, whatever their
+/// variables are called; alone, it is still the provider's.
+test "a connections placeholder comes before a secrets of its name" {
+    let both = vars([("LINEAR_API_KEY", "fck_linear_$TAG"), ("LINEAR_OAUTH_ACCESS_TOKEN", "fcx_linear_$TAG")])
+    assert token("linear", .None, both)? == ("fcx_linear_$TAG", true)
+    let secret = vars([("LINEAR_API_KEY", "fck_linear_$TAG")])
+    assert token("linear", .None, secret)? == ("fck_linear_$TAG", true)
+}
+
+/// An answer short enough to print is printed byte for byte, as it
+/// came: `> file` keeps a download whole (a binary one included).
+test "a printed answer is its bytes as they came" {
+    provide { fcli.Host } {
+        let bytes: Vec<u8> = [0x89, 'P', 'N', 'G', 0, 0xff, '\r']
+        let _ = provider(always(fragment.fakes.http.Response.bytes(200, "application/octet-stream", bytes.clone())), { url =>
+            assert deliver(told(call("$url/file"))) == bytes
+        })
+    }
+}
+
+/// The token is the provider's own placeholder, found by its shape: a
+/// variable of another provider's, or one that only begins like it, is
+/// never sent; none is `not_connected`; `--env` names any variable.
+test "the token is the providers placeholder" {
+    assert token("linear", .None, held())? == ("fcx_linear_$TAG", true)
+    assert token("google-places", .None, held())? == ("fck_google-places_$TAG", true) // a key's, and a name with a hyphen
+    for other in ["google", "line", "linear-app"] {
+        assert base.refusal((try token(other, .None, held()))).code == "not_connected"
+    }
+    let near = vars([("A", "fcx_linear_"), ("B", "fcx_linear_nothex"), ("C", "xfcx_linear_00")])
+    assert base.refusal((try token("linear", .None, near))).code == "not_connected"
+    let own = vars([("MY_TOKEN", " lin_oauth_abc \n")])
+    assert token("linear", .Some("MY_TOKEN"), own)? == ("lin_oauth_abc", false) // any token, trimmed
+    assert base.refusal((try token("linear", .Some("NOPE"), own))).message == "NOPE is not set"
+}
+
+/// A call is sent as asked: the placeholder as a bearer token, its
+/// parameters encoded into the query, its JSON body and headers as
+/// written, and the answer's body printed as it came.
+test "a call reaches the provider as the agent" {
+    provide { fcli.Host } {
+        let seen = provider(always(fragment.fakes.http.Response.json(200, js.obj([("ok", js.yes(true))]))), { url =>
+            let c = call("$url/v1/issues?team=ENG")
+            c.method = "post"
+            c.params = ["q=SELECT Id FROM Account", "n=5"]
+            c.body = .Some(r#"{"title": "A"}"#)
+            c.headers = ["X-Version: 2"]
+            let answer = told(c)
+            assert answer.status == 200 && printed(answer) == b"{\"ok\":true}"
+            assert deliver(answer) == b"{\"ok\":true}"
+        })
+        let r = seen[0].clone()
+        assert (r.method.clone(), r.path.clone()) == ("POST", "/v1/issues")
+        assert r.header("authorization") == .Some("Bearer fcx_linear_$TAG")
+        assert (r.header("content-type"), r.header("x-version"), r.header("accept")) == (.Some("application/json"), .Some("2"), .Some("application/json"))
+        assert (r.query("team"), r.query("q"), r.query("n")) == (.Some("ENG"), .Some("SELECT Id FROM Account"), .Some("5"))
+        assert r.body == b"{\"title\": \"A\"}"
+    }
+}
+
+/// A body given as empty is a body: its length is said (some hosts refuse a
+/// POST that says none), and a length the call names itself is not believed.
+/// No body says nothing.
+test "an empty body says its length and no body says none" {
+    provide { fcli.Host } {
+        let seen = provider(always(fragment.fakes.http.Response.json(200, js.obj([]))), { url =>
+            let c = call("$url/v1/ping")
+            c.method = "POST"
+            assert told(c).status == 200
+            c.body = .Some("")
+            c.content_type = .Some("text/plain")
+            assert told(c).status == 200
+            c.body = .Some("abc")
+            c.headers = ["Content-Length: 1"]
+            assert told(c).status == 200
+        })
+        assert seen[0].header("content-length").is_none()
+        assert seen[1].header("content-length") == .Some("0")
+        assert (seen[2].header("content-length"), seen[2].body.clone()) == (.Some("3"), b"abc")
+    }
+}
+
+/// A GraphQL document is a POST of `{query, variables}`, and an answer
+/// of 200 that names errors is a refusal: its first error's message,
+/// and the whole answer as the provider wrote it.
+test "a graphql document is sent and its errors are a refusal" {
+    provide { fcli.Host } {
+        let refusal = js.obj([
+            ("errors", js.list([js.obj([
+                ("message", js.text("Cannot query field")),
+                ("extensions", js.obj([("code", js.text("GRAPHQL_VALIDATION_FAILED")), ("userPresentableMessage", js.text("No such field."))])),
+            ])])),
+        ])
+        let seen = provider([
+            says("viewer", fragment.fakes.http.Response.json(200, js.obj([("data", js.obj([("viewer", js.obj([("id", js.text("u1"))]))]))]))),
+            says("", fragment.fakes.http.Response.json(200, refusal)),
+        ], { url =>
+            let c = call("$url/graphql")
+            c.method = "POST"
+            c.query = .Some("query($$n: Int) { viewer { id } }")
+            c.variables = .Some(r#"{"n": 1}"#)
+            assert told(c).status == 200
+            c.query = .Some("query { nope }")
+            let refused = base.refusal(asked(c))
+            assert (refused.status, refused.code.clone(), refused.message.clone()) == (200, "graphql_errors", "Cannot query field")
+            let first = js.at(js.nth(js.at(refused.body ?? std.json.Value.Null, "errors"), 0), "extensions")
+            assert (js.word(first, "code"), js.word(first, "userPresentableMessage")) == ("GRAPHQL_VALIDATION_FAILED", "No such field.")
+            c.method = "GET"
+            assert (try send(c, held(), Piped.Given([]), "/nonexistent/never")).is_err() // a query is a POST
+        })
+        assert js.parse_bytes(seen[0].body)? == js.obj([("query", js.text("query($$n: Int) { viewer { id } }")), ("variables", js.obj([("n", js.of(1i64))]))])
+    }
+}
+
+/// A redirect is followed, and the token stays with the host it was
+/// sent to: a download's signed address on another host is fetched
+/// without it, and saved whole; the same host is asked with it.
+test "a redirect is followed and the token stays with its host" {
+    provide { fcli.Host } {
+        let sevens: Vec<u8> = seq.repeat(7u8, 1000)
+        let bearer = "Bearer fcx_linear_$TAG"
+        let dir = folder("redirect")
+        let there = provider(always(fragment.fakes.http.Response.bytes(200, "application/pdf", sevens.clone())), { elsewhere =>
+            let seen = provider([
+                says("/file", fragment.fakes.http.Response.bytes(302, "text/plain", []).with_header("location", "$elsewhere/signed?sig=abc")),
+                says("/moved", fragment.fakes.http.Response.bytes(301, "text/plain", []).with_header("location", "/here")),
+                says("", fragment.fakes.http.Response.json(200, js.obj([("here", js.yes(true))]))),
+            ], { url =>
+                let out = paths.join(dir, "plan.pdf")
+                let saved = told(Call { out: .Some(out.clone()), ..call("$url/file") })
+                assert saved.body == Body.Saved { path: out.clone(), bytes: 1000, spilled: false }
+                assert base.sure(try files.read(out), "the file") == sevens // a download through its redirect, whole
+                assert printed(told(call("$url/moved"))) == b"{\"here\":true}"
+            })
+            assert seen[0].header("authorization") == .Some(bearer.clone())
+            assert seen[2].path == "/here" && seen[2].header("authorization") == .Some(bearer.clone()) // its own host is asked with it
+        })
+        assert there.len() == 1 && there[0].path == "/signed" && there[0].header("authorization").is_none() // the token went to no other host
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// A token that is no placeholder never goes over plain HTTP, at any
+/// hop: its client makes no such request, its first or a redirect's
+/// (reqwest keeps Authorization on a redirect while the host and the
+/// port stay the same, so `https://host:port` answering a redirect to
+/// `http://host:port` would carry it in the clear). A placeholder's
+/// client may.
+test "a real tokens client makes no plain http request" {
+    provide { fcli.Host } {
+        let seen = provider(always(fragment.fakes.http.Response.json(200, js.obj([]))), { url =>
+            let real = client(false, 5)
+            defer { real.free() }
+            let refused = base.refusal(try got(real, url, "real-token"))
+            assert refused.why == http.Why.Malformed && refused.says.starts_with("builder error") // refused before any request is made
+        })
+        assert seen.is_empty() // and the token reached no one
+        let seen = provider(always(fragment.fakes.http.Response.json(200, js.obj([]))), { url =>
+            let placeholder = client(true, 5)
+            defer { placeholder.free() }
+            assert base.sure(try got(placeholder, url, "fcx_linear_$TAG"), "an answer") == 200 // a placeholder is no secret off this computer
+        })
+        assert seen.len() == 1
+        assert js.word(Refused.new(0, "redirected", "x").said("linear"), "hint").contains("plain http")
+    }
+}
+
+/// The status `client` is answered at `url` with this token.
+priv fn got(client: http.Client, url: str, token: str) -> u16 needs { fcli.All } fails { http.Error } {
+    let answer = client.send(http.ask("GET", url).bearer(token))?
+    defer { answer.free() }
+    answer.status
+}
+
+/// Each refusal is said one way. The computer's own and OAuth's are
+/// known by their `error`, and say what to tell the owner. Whatever
+/// else a provider answers is read by no rule of ours: no code is
+/// guessed from its shape, and its body is passed on whole.
+test "a refusal is said one way and a providers answer is passed on" {
+    provide { fcli.Host } {
+        let cases: [(u16, std.json.Value, str, str); 7] = [
+            (403, js.obj([("error", js.text("not_connected")), ("message", js.text("linear is not connected"))]), "not_connected", "linear is not connected"),
+            (403, js.obj([("error", js.text("forbidden")), ("message", js.text("read only"))]), "forbidden", "read only"),
+            (400, js.obj([("error", js.text("invalid_grant")), ("error_description", js.text("expired"))]), "invalid_grant", "expired"),
+            (422, js.obj([
+                ("message", js.text("Validation Failed")),
+                ("errors", js.list([js.obj([("resource", js.text("Issue")), ("field", js.text("title")), ("code", js.text("missing_field"))])])),
+            ]), "", "Validation Failed"),
+            (400, js.list([js.obj([("errorCode", js.text("MALFORMED_QUERY")), ("message", js.text("unexpected token"))])]), "", "HTTP 400"),
+            (404, js.obj([("error", js.obj([("code", js.text("itemNotFound")), ("message", js.text("No such item"))]))]), "", "HTTP 404"),
+            (409, js.obj([("error_summary", js.text("path/not_found/..")), ("error", js.obj([(".tag", js.text("path"))]))]), "", "HTTP 409"),
+        ]
+        for (status, body, code, message) in cases {
+            let _ = provider(always(fragment.fakes.http.Response.bytes(status, "application/json", std.bytes.of_str(std.json.encode(body)))), { url =>
+                assert base.refusal(asked(call("$url/x"))) == Refused { status, code: code.clone(), message: message.clone(), body: .Some(body.clone()) }
+            })
+        }
+        // what the agent reads of a provider's refusal: all of it
+        let github = refusal(422, r#"{"message": "Validation Failed", "errors": [{"resource": "Issue", "field": "title", "code": "missing_field"}]}"#).said("github")
+        assert (js.word(github, "message"), js.word(js.nth(js.at(js.at(github, "body"), "errors"), 0), "field"), js.at(github, "error")) == ("Validation Failed", "title", js.text(""))
+        // no JSON: its text; nothing: its status alone; too long to say back: cut, on a character
+        assert refusal(502, "<html>Bad Gateway</html>") == Refused { status: 502, code: "", message: "HTTP 502", body: .Some(js.text("<html>Bad Gateway</html>")) }
+        assert refusal(500, "") == Refused.new(500, "", "HTTP 500")
+        let long = refusal(500, "a${std.text.repeat("é", REFUSAL_MAX_BYTES)}")
+        let cut = (long.body ?? std.json.Value.Null).as_str() ?? ""
+        assert !cut.is_empty() && cut.len() < REFUSAL_MAX_BYTES + 64 && cut.ends_with("bytes in all)")
+        let said = Refused.new(403, "not_connected", "x").said("linear")
+        assert js.word(said, "hint").contains("Settings, under Connections")
+        assert js.members(said).all({ m => m.0 != "body" }) // no body where the provider said nothing
+        assert js.word(Refused.new(401, "", "x").said("linear"), "hint").contains("reconnect linear")
+        assert js.at(Refused.new(404, "", "x").said("linear"), "hint") == js.text("")
+        // a refusal with no body: its code from the challenge (RFC 6750), and how long to wait
+        let seen = provider([
+            says("/scope", fragment.fakes.http.Response.bytes(403, "text/plain", []).with_header("www-authenticate", "Bearer realm=\"api\", error=\"insufficient_scope\", error_description=\"needs root_readwrite\"")),
+            says("/slow", fragment.fakes.http.Response.json(429, js.obj([("message", js.text("Too many"))])).with_header("retry-after", "30")),
+            says("", fragment.fakes.http.Response.bytes(200, "application/pdf", [1])),
+        ], { url =>
+            let scoped = base.refusal(asked(call("$url/scope")))
+            assert scoped == Refused.new(403, "insufficient_scope", "needs root_readwrite")
+            assert js.word(scoped.said("box"), "hint").contains("read only")
+            assert base.refusal(asked(call("$url/slow"))).message == "Too many (Retry-After: 30)"
+            // JSON is asked for, unless the call says what it takes; and a call may take only so long
+            let _ = told(Call { headers: ["Accept: */*"], ..call("$url/file") })
+        })
+        assert seen[seen.len() - 1].header("accept") == .Some("*/*")
+        for timeout in [0u64, TIMEOUT_MAX_S + 1] {
+            assert (try send(Call { timeout: .Some(timeout), ..call("https://api.example/x") }, held(), Piped.Given([]), "/nonexistent/never")).is_err()
+        }
+    }
+}
+
+/// Not connected reaches no one; a token that is no placeholder goes
+/// over HTTPS alone; and a call written wrongly is the caller's mistake.
+test "what is never sent" {
+    provide { fcli.Host } {
+        let nowhere = "/nonexistent/never"
+        let seen = provider(always(fragment.fakes.http.Response.json(200, js.obj([]))), { url =>
+            let c = call("$url/x")
+            c.provider = "salesforce"
+            assert base.refusal(asked(c)).code == "not_connected"
+            // the first header that is wrong is named, by its name or its value
+            for (given, why) in [(["X A: 1", "X-A: a\u{1}b"], "invalid HTTP header name"), (["X-A: a\u{1}b", "X A: 1"], "failed to parse header value")] {
+                assert base.refusal(asked(Call { headers: given.to_vec(), ..call("$url/x") })).message == "builder error: $why"
+            }
+            let own = vars([("T", "real-token")])
+            c.env = .Some("T")
+            assert "${base.refusal(try send(c, own, Piped.Given([]), nowhere))}".contains("https alone")
+            for wrong in [
+                Call { method: "FETCH", ..call("https://api.example/x") },
+                Call { headers: ["Authorization: Bearer mine"], ..call("https://api.example/x") },
+                Call { body: .Some("not json"), ..call("https://api.example/x") },
+                Call { params: ["novalue"], ..call("https://api.example/x") },
+                Call { variables: .Some("{}"), ..call("https://api.example/x") },
+                call("https://user:pass@api.example/x"),
+                call("api.example/x"),
+            ] {
+                assert (try send(wrong, held(), Piped.Given([]), nowhere)).is_err()
+            }
+        })
+        assert seen.is_empty() // none of them reached the provider
+        let text = Call { body: .Some("a,b\n1,2\n"), content_type: .Some("text/csv"), ..call("https://api.example/x") }
+        assert body(text, Piped.Given([]))? == .Some((b"a,b\n1,2\n".to_vec(), "text/csv")) // another kind of body, as written
+        let piped = Call { body: .Some("-"), ..call("https://api.example/x") }
+        assert body(piped, Piped.Given(b"{\"a\":1}".to_vec()))?.map({ move b => b.0 }) == .Some(b"{\"a\":1}".to_vec())
+    }
+}
+
+/// An answer is saved whole or not at all: `--out` writes the file as
+/// the answer comes and names it; one too long to print is saved
+/// beside, and said; and one cut short of its stated length keeps
+/// nothing, and leaves a file already there as it was.
+test "an answer is saved whole or not at all" {
+    provide { fcli.Host } {
+        let dir = folder("saved")
+        let out = paths.join(dir, "report.pdf")
+        let spill = paths.join(dir, "spill")
+        let _ = provider([
+            says("/file", fragment.fakes.http.Response.bytes(200, "application/pdf", seq.repeat(7u8, 1000))),
+            says("/empty", fragment.fakes.http.Response.bytes(200, "text/plain", [])),
+            says("/most", fragment.fakes.http.Response.bytes(200, "application/json", seq.repeat('1', PRINT_MAX_BYTES))),
+            says("", fragment.fakes.http.Response.bytes(200, "application/json", seq.repeat('1', PRINT_MAX_BYTES + 1))),
+        ], { url =>
+            let answer = told(Call { out: .Some(out.clone()), ..call("$url/file") })
+            assert line(answer) == js.obj([("status", js.of(200i64)), ("saved", js.text(out)), ("bytes", js.of(1000i64)), ("contentType", js.text("application/pdf"))])
+            assert base.sure(try files.read(out), "the file") == seq.repeat(7u8, 1000)
+            assert names(dir) == ["report.pdf"] // nothing left beside it
+            // the most printed is printed; a byte more is saved beside, and said
+            assert printed(told(call("$url/most"))).len() == PRINT_MAX_BYTES
+            let long = base.sure(base.sure(try send(call("$url/long"), held(), Piped.Given([]), spill), "sent"), "an answer")
+            let said = line(long)
+            assert (js.word(said, "saved"), js.at(said, "bytes").as_u64()) == (spill.clone(), .Some(PRINT_MAX_BYTES + 1))
+            assert js.word(said, "note").contains("too long to print")
+            assert base.sure(try files.read(spill), "the spill").len() == PRINT_MAX_BYTES + 1
+            // an answer of nothing is an empty file
+            let empty = paths.join(dir, "empty")
+            let _ = told(Call { out: .Some(empty.clone()), ..call("$url/empty") })
+            assert base.sure(try files.read(empty), "the empty file").is_empty()
+            // a file that can't be written is the caller's mistake, said
+            assert (try send(Call { out: .Some(paths.join(dir, "no-such-dir/x")), ..call("$url/file") }, held(), Piped.Given([]), spill)).is_err()
+        })
+
+        // a body that stops short of its content-length, to a file and to print
+        files.write(out, b"the one before")?
+        for to in [Option<str>.Some(out.clone()), .None] {
+            assert cut_short(to).code == "incomplete"
+        }
+        assert files.read(out)? == b"the one before" // the file already there is kept
+        assert names(dir) == ["empty", "report.pdf", "spill"] // and nothing is left beside it
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// How a call to a provider that states 1,000 bytes and sends nine is
+/// refused, its answer for `to`.
+priv fn cut_short(to: Option<str>) -> Refused needs { fcli.All } {
+    let listener = base.sure(try net.listen(std.sys.SocketAddr.localhost(0)), "listen")
+    let url = "http://127.0.0.1:${base.sure(try listener.port(), "a port")}/cut"
+    let cut = scope {
+        let served = fork { cuts(listener) }
+        defer { std.tasks.Task.join_ok(move served) }
+        base.refusal(asked(Call { out: to.clone(), ..call(url) }))
+    }
+    listener.close()
+    cut
+}
+
+priv fn cuts(listener: net.Listener) needs { fcli.All } {
+    if listener.accept() is .Some(came) {
+        let conn = base.sure(move came, "a connection")
+        let request = Vec.filled(2048, 0u8)
+        let _ = try conn.read(mut request)
+        let _ = try conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\nconnection: close\r\n\r\nonly this")
+        conn.close()
+    }
+}
+
+/// A save writes through nothing that is already beside its file: a
+/// link left there under a name a save might be guessed to use (an
+/// untrusted folder's) still points at what it did, untouched, and a
+/// link at the file's own path is replaced, never written into.
+test "a save writes through no link left beside it" {
+    provide { fcli.Host } {
+        let dir = folder("links")
+        let victim = paths.join(dir, "victim")
+        files.write(victim, b"keep this unrelated file")?
+        let out = paths.join(dir, "report.pdf")
+        for beside in [".report.pdf.part", ".report.pdf.fragment-0000000000000000"] {
+            files.symlink(victim, paths.join(dir, beside))?
+        }
+        files.symlink(victim, out)?
+        let _ = provider(always(fragment.fakes.http.Response.bytes(200, "application/pdf", b"downloaded bytes".to_vec())), { url =>
+            let _ = told(Call { out: .Some(out.clone()), ..call("$url/file") })
+        })
+        assert files.read(victim)? == b"keep this unrelated file" // nothing was written through a link
+        assert !files.is_symlink(out) // the link at its path is replaced by the file
+        assert files.read(out)? == b"downloaded bytes"
+        assert names(dir) == [".report.pdf.fragment-0000000000000000", ".report.pdf.part", "report.pdf", "victim"] // and what was beside it is as it was
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+priv const TAG_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const TAG_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+/// An account of google's in the catalog: its id, address and nickname.
+priv fn account(named: (str, str, str), default: bool, tag: str) -> std.json.Value {
+    js.obj([
+        ("id", js.text(named.0)),
+        ("account", js.text(named.1)),
+        ("nickname", js.text(named.2)),
+        ("default", js.yes(default)),
+        ("placeholder", js.text("fcx_google_$tag")),
+    ])
+}
+
+/// A computer's catalog of two accounts of google's, the first its default.
+priv fn catalog(file: str, a: (str, str, str), b: (str, str, str)) needs { fcli.All } fails { os.Error } {
+    let google = js.list([account(a, true, TAG_A), account(b, false, TAG_B)])
+    files.write_text(file, std.json.encode(js.obj([("providers", js.obj([("google", google)]))])))?
+}
+
+/// The placeholder of the account `selector` names.
+priv fn picked(selector: str, env: [(str, str)]) -> str needs { fcli.All } {
+    base.sure(try select_account("google", selector, env), "an account").0
+}
+
+test "multi account catalog lists accounts and selects without silent fallback" {
+    provide { fcli.Host } {
+        let dir = folder("accounts")
+        let file = paths.join(dir, "connections.json")
+        let first = account(("data_1", "work@acme.com", "Work"), true, TAG_A)
+        js.put(mut first, "access", js.text("write"))
+        js.put(mut first, "granted", js.list([js.text("gmail")]))
+        let second = account(("data_2", "me@gmail.com", "Personal"), false, TAG_B)
+        js.put(mut second, "access", js.text("read"))
+        js.put(mut second, "granted", js.list([]))
+        files.write_text(file, std.json.encode(js.obj([("providers", js.obj([("google", js.list([first, second]))]))])))?
+        let env = vars([(CONNECTIONS_FILE_ENV, file.clone()), ("GOOGLE_OAUTH_ACCESS_TOKEN", "fcx_google_$TAG_A")])
+        // accounts_json lists metadata and NEVER exposes placeholders
+        let listed = js.at(accounts_json("google", env)?, "accounts")
+        assert js.items(listed).len() == 2
+        assert js.members(js.nth(listed, 0)).all({ m => m.0 != "placeholder" })
+        assert !std.json.encode(listed).contains("fcx_")
+        assert js.word(js.nth(listed, 0), "nickname") == "Work"
+        assert js.word(js.nth(listed, 1), "account") == "me@gmail.com"
+
+        // select by nickname, email, or id (case-insensitive)
+        assert picked("personal", env) == "fcx_google_$TAG_B"
+        assert picked("WORK@ACME.COM", env) == "fcx_google_$TAG_A"
+        assert picked("data_2", env) == "fcx_google_$TAG_B"
+
+        // unknown or empty explicit selector fails cleanly and never falls back to default
+        let err = base.refusal((try select_account("google", "bogus", env)))
+        assert err.code == "unknown_account"
+        assert err.message.contains("Work (work@acme.com)")
+        let spill = paths.join(dir, "spill")
+        let empty_call = Call { provider: "google", method: "GET", url: "https://www.googleapis.com/oauth2/v2/userinfo", account: .Some("   "), ..Call.default() }
+        assert base.refusal(send(empty_call, env, Piped.Given([]), spill)?).code == "unknown_account"
+
+        // duplicate nicknames are flagged as ambiguous
+        catalog(file, ("data_1", "a@acme.com", "Team"), ("data_2", "b@acme.com", "Team"))?
+        assert base.refusal((try select_account("google", "team", env))).code == "ambiguous_account"
+
+        // exact id and email take precedence over another account's nickname
+        catalog(file, ("data_1", "a@acme.com", "Work"), ("data_2", "b@acme.com", "data_1"))?
+        assert picked("data_1", env) == "fcx_google_$TAG_A"
+
+        // send() sends the selected account's placeholder
+        let seen = provider(always(fragment.fakes.http.Response.json(200, js.obj([("ok", js.yes(true))]))), { url =>
+            let call = Call { provider: "google", method: "GET", url: "$url/me", account: .Some("b@acme.com"), ..Call.default() }
+            let _ = base.sure(base.sure(try send(call, env, Piped.Given([]), spill), "sent"), "an answer")
+        })
+        assert seen[0].header("authorization") == .Some("Bearer fcx_google_$TAG_B")
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+test "unicode case matching and collision ambiguity" {
+    provide { fcli.Host } {
+        let dir = folder("unicode-accounts")
+        let file = paths.join(dir, "connections.json")
+        catalog(file, ("data_1", "equipe@acme.fr", "Équipe"), ("data_2", "muenchen@acme.de", "MÜNCHEN"))?
+        let env = vars([(CONNECTIONS_FILE_ENV, file.clone())])
+
+        // Unicode case-insensitive matching for accented nicknames
+        assert picked("équipe", env) == "fcx_google_$TAG_A"
+        assert picked("ÉQUIPE", env) == "fcx_google_$TAG_A"
+        assert picked("münchen", env) == "fcx_google_$TAG_B"
+
+        // Unicode case collision between two nicknames must report ambiguous_account,
+        // while exact email or account id still disambiguates cleanly.
+        catalog(file, ("data_1", "a@acme.fr", "Équipe"), ("data_2", "b@acme.fr", "équipe"))?
+        assert base.refusal((try select_account("google", "équipe", env))).code == "ambiguous_account"
+        assert base.refusal((try select_account("google", "Équipe", env))).code == "ambiguous_account"
+        assert picked("a@acme.fr", env) == "fcx_google_$TAG_A"
+        assert picked("data_2", env) == "fcx_google_$TAG_B"
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// The computer's list of agents it is ready for, juniper's runtime in it
+/// or not.
+priv fn ready_with(file: str, running: bool) needs { fcli.All } fails { os.Error } {
+    let runtimes = if running { js.obj([("juniper--k3x9", js.text("hermes"))]) } else { js.obj([]) }
+    files.write_text(file, std.json.encode(js.obj([("agents", js.list([js.text("juniper--k3x9")])), ("runtimes", runtimes)])))?
+}
+
+test "ready file gate blocks stale catalog until recovery" {
+    provide { fcli.Host } {
+        let dir = folder("ready-gate")
+        let conn = paths.join(dir, "connections.json")
+        let ready = paths.join(dir, "ready.json")
+        catalog(conn, ("data_a", "a@acme.com", "Work"), ("data_b", "b@acme.com", "Personal"))?
+        ready_with(ready, true)?
+
+        let env = vars([("FRAGMENT_AS_AGENT", "juniper--k3x9"), (CONNECTIONS_FILE_ENV, conn.clone()), (READY_FILE_ENV, ready.clone())])
+        assert picked("Work", env) == "fcx_google_$TAG_A"
+
+        // Stale connections.json (Work -> A) remains completely readable on disk,
+        // while ready.json drops the agent during a failed catalog refresh.
+        ready_with(ready, false)?
+        let err = base.refusal((try select_account("google", "Work", env)))
+        assert err.code == "not_connected"
+        assert err.message.contains("refreshing")
+        assert base.refusal((try accounts_json("google", env))).code == "not_connected"
+
+        // After retry writes fresh Work -> B and restores ready.json, selection resolves B.
+        catalog(conn, ("data_a", "a@acme.com", "Archive"), ("data_b", "b@acme.com", "Work"))?
+        ready_with(ready, true)?
+        assert picked("Work", env) == "fcx_google_$TAG_B"
+        let _ = try files.remove_dir_all(dir)
+    }
+}

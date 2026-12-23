@@ -1,0 +1,2198 @@
+/// The usage ledger (docs/ledger.md),
+/// end to end on workerd: plans and guests (who make no fragments, and
+/// still edit a seat's), a seat's included credit, operators' commands, AI
+/// steps' charges, once whatever retries (bug 2), zero credit and the
+/// overdraft (past it, no new fragments, and cron and triggers start no
+/// runs until a top-up), a fragment's cap, the meters that reach the
+/// ledger through the queue, and the model route, streamed and not,
+/// charged after its answer, waiting on no ledger in the common case
+/// (decision 62). The model is the Workers AI fake behind the model route (a lower
+/// rung at the vendor boundary, labeled so); a test sets the usage each
+/// answer reports, so every charge is checked against the price book.
+namespace fragment.e2e.lanes.ledger
+
+priv const LEDGER_APP: [u8; 1477] = EMBED_LEDGER_MJS
+priv const LEDGER_JSON: [u8; 447] = EMBED_LEDGER_JSON
+/// A fragment whose cron (due next new year, unless a test makes it due)
+/// and file trigger each run a mutation, and a read `landed` asks; and a
+/// channel its scheduled record appends to.
+priv const TRIGGERS_APP: [u8; 206] = b"import { DurableObject } from \"cloudflare:workers\";\nexport class App extends DurableObject {\n  tick() { return { ok: true }; }\n  filed({ paths }) { return { paths }; }\n  notes() { return { notes: [] }; }\n}\n"
+priv const TRIGGERS_JSON: [u8; 299] = b"{\n  \"operations\": { \"tick\": { \"kind\": \"mutation\" }, \"filed\": { \"kind\": \"mutation\" }, \"notes\": { \"kind\": \"query\", \"role\": \"viewer\" } },\n  \"channels\": { \"pings\": { \"read\": \"viewer\", \"post\": \"editor\" } },\n  \"triggers\": [{ \"cron\": \"0 0 1 1 *\", \"run\": \"tick\" }, { \"files\": \"notes/**\", \"run\": \"filed\" }]\n}"
+/// DeepSeek V4.1 Flash: the cheap tier's model and the route's vision model
+/// (fragment_core::models::CHEAP_MODEL, VISION_MODEL_DEFAULT).
+pub const CHEAP: str = "@cf/deepseek-ai/deepseek-v4.1-flash-1017"
+priv const VISION: str = CHEAP
+/// The route's fallback, Inkling 2 Small
+/// (fragment_core::models::FALLBACK_MODEL_DEFAULT).
+priv const FALLBACK: str = "@cf/thinkingmachines/inkling-2-small"
+/// The model route, as an agent calls it (its computer's model intercept).
+pub const MODEL_ROUTE: str = "/api/models/v1/chat/completions"
+/// The ids the model route takes (`fragment_core::models::Models::listed`).
+priv const MODELS_ROUTE: str = "/api/models/v1/models"
+/// Its transcriptions (decision 9).
+priv const TRANSCRIBE_ROUTE: str = "/api/models/v1/audio/transcriptions"
+/// The model route's embeddings (fragment_core::embed).
+priv const EMBEDDINGS_ROUTE: str = "/api/models/v1/embeddings"
+/// A voice memo as each browser's recorder makes it (the chat template's
+/// `MEMO_TYPES`, WebM first; docs/chat-records.md, "A voice memo"):
+/// Chrome's and Firefox's (and Safari's since 18.4) WebM/Opus with no
+/// duration in its header, an older Safari's fragmented MP4/AAC, and
+/// Ogg/Opus, the recorder's next choice and other apps' voice notes; and a
+/// messenger's (SimpleX's: MP4/AAC as Android's and iOS's recorders write
+/// it, at 16 kHz, its index after its samples). Each is 2 s of a quiet
+/// 440 Hz tone, made with FFmpeg 9 (`-f lavfi -i
+/// sine=frequency=440:duration=2:sample_rate=48000 -af volume=-30dB -ac 1
+/// -b:a 32k`, then `-c:a libopus -f webm -live 1`, `-c:a aac -movflags
+/// frag_keyframe+empty_moov+default_base_moof -f mp4`, and `-c:a libopus
+/// -f ogg`; SimpleX's at `sample_rate=16000`, `-c:a aac -f mp4`).
+fn browser_memos() -> Vec<(str, Vec<u8>)> {
+    [
+        ("WebM/Opus (Chrome, Firefox, Safari 18.4+)", EMBED_MEMO_CHROME_WEBM.to_vec()),
+        ("MP4/AAC (an older Safari)", EMBED_MEMO_SAFARI_M4A.to_vec()),
+        ("Ogg/Opus", EMBED_MEMO_OPUS_OGG.to_vec()),
+        ("MP4/AAC (SimpleX's voice message)", EMBED_MEMO_SIMPLEX_M4A.to_vec()),
+    ]
+}
+/// How long Whisper hears each of `BROWSER_MEMOS`, in seconds: its 2 s of
+/// tone, and its codec's padding (FFprobe: 2.000 s the WebM and the Ogg,
+/// 2.027 s the fragmented MP4, 2.048 s the plain one), as the WAV's
+/// 1,400 to 1,700 thousandths of a neuron allow its 2 s.
+priv const MEMO_SECONDS: (f64, f64) = (1.9, 2.2)
+
+fn charged_for_at(seconds: f64) -> Option<fragment.core.price.usage.Usage> fails { base.Oops } {
+    fragment.core.transcribe.usage_of(whisper()?, js.obj([("text", js.text("")), ("transcription_info", js.obj([("duration", js.of(seconds))]))]))
+}
+
+/// Whether `milli` thousandths of a neuron is what the route charges for
+/// `lo..=hi` seconds of audio (fragment_core::transcribe::usage_of), on
+/// Workers AI's Whisper at its price (`crate::whisper_slot`).
+fn charged_for(milli: u64, pair1: (f64, f64)) -> bool fails { base.Oops } {
+    let (lo, hi) = pair1
+    match (charged_for_at(lo)?, charged_for_at(hi)?) {
+        (.Some(.Neurons { milli: lo }), .Some(.Neurons { milli: hi })) => (milli >= lo && milli <= hi),
+        _ => false,
+    }
+}
+/// The transcription slot the node names, and a deployment the hosted lane
+/// meets: Workers AI's Whisper at its price (`crate::whisper_slot`).
+pub fn whisper() -> fragment.core.transcribe.Slot fails { base.Oops } {
+    let models = js.obj([("transcription", js.of(fragment.e2e.whisper_slot()))])
+    e2e.must(e2e.sure((try fragment.core.transcribe.slot_of(mut models)), "the e2e's slot is a deployment's")?, "named")?
+}
+
+/// Its decisions (fragment_core::decide).
+priv const DECIDE_ROUTE: str = "/api/models/v1/decide"
+priv const GLM: str = "@cf/zai-org/glm-5.3"
+pub const USD: i64 = 1_000_000
+
+priv fn tokens(model: str, input: u64, cached: u64, output: u64) -> fragment.core.price.usage.Usage {
+    fragment.core.price.usage.Usage.Tokens { model: model.clone(), input, cached_input: cached, cache_write: 0, output }
+}
+
+/// A model call's body as an agent sends it: the cheap tier, one message.
+priv fn hello() -> std.json.Value {
+    js.obj([
+        ("model", js.text("cheap")),
+        ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hello"))])])),
+    ])
+}
+
+/// What the default book charges for `usage`.
+/// A stream's text with the fake's ids masked (`fake` and 8 hex digits,
+/// `call_` and digits): they count the fake's answers, so they move with
+/// the lanes' order.
+pub fn ids_masked(text: str) -> str {
+    let out = ""
+    let rest: str = text.clone()
+    // bounded by the text: each pass takes at least one byte of it
+    while !rest.is_empty() {
+        // the id's own digits: hex, or decimal alone
+        let (prefix, hex) = if rest.starts_with("\"fake") {
+            ("\"fake", true)
+        } else if rest.starts_with("\"call_") {
+            ("\"call_", false)
+        } else {
+            let c = std.text.decode_char(rest, 0)
+            out.push(rest[..c.len])
+            rest = rest[c.len..].clone()
+            continue
+        }
+        let n = seq.take_while(std.bytes.of_str(rest[prefix.len()..]), { b => if hex { std.enc.hex_nibble(b).is_some() } else { std.text.is_ascii_digit(b) } }).len()
+        out.push(prefix)
+        out.push("#")
+        rest = rest[prefix.len() + n..].clone()
+    }
+    out
+}
+
+/// The client's bytes of the Workers AI fake's streamed answer to "hello"
+/// (prompt 40, cached 10, completion 30), ids masked: usage dropped from
+/// each chunk with choices, its last line OpenAI's last chunk.
+priv const STREAMED_WORKERS_AI: str = "data: {\"choices\":[{\"delta\":{\"content\":\"\",\"role\":\"assistant\"},\"finish_reason\":null,\"index\":0,\"logprobs\":null}],\"created\":0,\"id\":\"fake#\",\"model\":\"@cf/deepseek-ai/deepseek-v4.1-flash-1017\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"echo: hello\"},\"finish_reason\":null,\"index\":0,\"logprobs\":null}],\"created\":0,\"id\":\"fake#\",\"model\":\"@cf/deepseek-ai/deepseek-v4.1-flash-1017\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\",\"index\":0,\"logprobs\":null}],\"created\":0,\"id\":\"fake#\",\"model\":\"@cf/deepseek-ai/deepseek-v4.1-flash-1017\",\"object\":\"chat.completion.chunk\"}\n\ndata: {\"choices\":[],\"created\":0,\"id\":\"fake#\",\"model\":\"@cf/deepseek-ai/deepseek-v4.1-flash-1017\",\"object\":\"chat.completion.chunk\",\"usage\":{\"completion_tokens\":0,\"prompt_tokens\":0,\"prompt_tokens_details\":{\"cached_tokens\":0},\"total_tokens\":0}}\n\ndata: {\"choices\":[],\"id\":\"fake#\",\"object\":\"chat.completion.chunk\",\"usage\":{\"completion_tokens\":30,\"neurons\":1.8,\"prompt_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":10},\"total_tokens\":70}}\n\ndata: [DONE]\n\n"
+
+pub fn charge(usage: fragment.core.price.usage.Usage) -> i64 fails { base.Oops } {
+    e2e.priced(fragment.core.price.book.PriceBook.defaults(), usage, "the book prices the tiers' models")?.charge
+}
+
+priv fn tokens_costing_costs(model: str, prompt: u64, n: u64) -> i64 fails { base.Oops } {
+    charge(tokens(model, prompt, 0, n))?
+}
+
+/// The fewest output tokens on `model`, after `prompt` in, that charge at
+/// least `micros` (a call a test sizes to move a balance where it wants).
+pub fn tokens_costing(model: str, prompt: u64, micros: i64) -> u64 fails { base.Oops } {
+    let hi = 1u64
+    // bounded: doubling past any charge a ledger takes ($100,000 a row)
+    for _ in 0..64 {
+        if tokens_costing_costs(model, prompt, hi)? >= micros {
+            break
+        }
+        hi *= 2
+    }
+    let lo = 0u64
+    // bounded: a binary search over 64 bits
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if tokens_costing_costs(model, prompt, mid)? < micros {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+pub fn ledger(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(keys, "GET", "/api/ledger", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+priv fn m(v: std.json.Value, k: str) -> i64 {
+    (js.at(v, k).as_i64() ?? i64.MIN)
+}
+
+/// A ledger's references under `prefix` (a test hook); one that does not
+/// answer says why, and lists none.
+pub fn entries(api: fragment.e2e.api.Api, identity: str, prefix: str) -> Vec<std.json.Value> needs { e2e.All } {
+    match (try api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(identity)), ("op", js.text("entries")), ("prefix", js.of(prefix))])))) {
+        .Ok(r) if r.status == 200 => (js.items(js.at(r.body, "entries"))),
+        .Ok(r) => {
+            os.line("      (the ledger's entries under $prefix: $r)")
+            []
+        }
+        .Err(e) => {
+            os.line("      (the ledger's entries under $prefix: $e)")
+            []
+        }
+    }
+}
+
+/// The charges of one run's steps (one a step, whatever attempt made it).
+priv fn run_steps(api: fragment.e2e.api.Api, identity: str, name: str, run: std.json.Value) -> Vec<std.json.Value> needs { e2e.All } {
+    let marker = "/run/${std.json.encode(js.at(run, "id"))}/step/"
+    (entries(api, identity, "step:$name@").filter({ e => (js.at(e, "ref").as_str() is .Some(r) && r.contains(marker)) }))
+}
+
+/// What a run's steps were charged on the ledger, together.
+priv fn run_charged(api: fragment.e2e.api.Api, identity: str, name: str, run: std.json.Value) -> i64 needs { e2e.All } {
+    seq.filter_map(run_steps(api, identity, name, run), charged).fold(0, { sum, x => sum + x })
+}
+
+/// What moved a ledger's balance, ever (a test hook).
+priv fn totals(api: fragment.e2e.api.Api, identity: str) -> std.json.Value needs { e2e.All } {
+    ((try api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(identity)), ("op", js.text("totals"))])))).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+pub fn lever(api: fragment.e2e.api.Api, fragment: str, op: str, move extra: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let body = js.obj([("fragment", js.of(fragment)), ("op", js.of(op))])
+    if body.is_object() {
+        for (key, x) in js.members(extra) { js.put(mut body, key, x.clone()) }
+    }
+    api.unsigned("POST", "/api/test/fragment", .Some(body))?
+}
+
+/// A person's page watching their list, past its hello, or why it did not
+/// open: Rust's `Socket::connect(…).map(|(w, _)| w).and_then(|mut w|
+/// w.expect("hello").map(|_| w))`, kept and asked by a lane.
+pub struct Tab {
+    priv ws: Option<fragment.e2e.api.Socket>,
+    priv why: str,
+}
+
+pub fn Tab.open(api: fragment.e2e.api.Api, url: str, keys: fragment.nip98.Keys) -> Tab needs { e2e.All } {
+    match move (try fragment.e2e.api.Socket.connect(api, url, .Some(keys.clone()), .None, .None)) {
+        .Err(e) => Tab { ws: .None, why: "$e" },
+        .Ok(pair) => {
+            let (w, _) = move pair
+            match (try w.expect("hello")) {
+                .Ok(_) => Tab { ws: .Some(move w), why: "" },
+                .Err(e) => {
+                    w.free()
+                    Tab { ws: .None, why: "$e" }
+                }
+            }
+        }
+    }
+}
+
+pub fn Tab.free(move me: Tab) needs { e2e.All } {
+    let Tab { ws, .. } = move me
+    match move ws {
+        .Some(w) => w.free(),
+        .None => {}
+    }
+}
+
+/// The next frame it is sent, or why none came.
+pub fn Tab.next(mut me: Tab) -> std.json.Value needs { e2e.All } {
+    match (try me.reads()) {
+        .Ok(v) => v,
+        .Err(e) => js.text("$e"),
+    }
+}
+
+priv fn Tab.reads(mut me: Tab) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    match std.mem.replace(mut me.ws, .None) {
+        .None => fail base.oops(me.why),
+        .Some(w) => {
+            let ws = move w
+            let read = (try ws.next())
+            match std.mem.replace(mut me.ws, .Some(move ws)) {
+                .Some(was) => was.free(),
+                .None => {}
+            }
+            read?
+        }
+    }
+}
+
+/// Whether it opened, and a read of it waits for nothing within ten.
+pub fn Tab.quiet(mut me: Tab) -> bool needs { e2e.All } {
+    if me.ws.is_none() { return false }
+    for _ in 0..10 {
+        if (try me.reads()).is_err() { return true }
+    }
+    false
+}
+
+/// Waits for a deploy to land: a query answers once it has.
+priv fn landed(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, wait: u64) needs { e2e.All } {
+    let _ = s.eventually(wait, { => ((try api.op(keys, name, "notes", "q", js.obj([]))) is .Ok(r) && r.status == 200) })
+}
+
+/// What a row the ledger charged was charged (a paid call's, charged after
+/// its answer); none for any other entry.
+pub fn charged(entry: std.json.Value) -> Option<i64> {
+    if js.at(js.at(entry, "entry"), "entry") != js.text("row") {
+        return .None
+    }
+    js.at(js.at(entry, "entry"), "charge").as_i64()
+}
+
+/// The usage a charged row was priced from.
+pub fn usage(entry: std.json.Value) -> std.json.Value {
+    js.at(js.at(js.at(entry, "entry"), "row"), "usage")
+}
+
+/// How many references are under `prefix` once none has landed for a
+/// second, within 20 s: a paid call is charged just after its answer, so a
+/// count to compare later calls against waits for the rows of calls made
+/// before it.
+pub fn quiet(api: fragment.e2e.api.Api, identity: str, prefix: str) -> u64 needs { e2e.All } {
+    let t0 = clock.now()
+    let last = entries(api, identity, prefix).len()
+    // bounded: a read a second for 20 s
+    while e2e.since(t0) < os.secs(20) {
+        e2e.sleep(os.secs(1))
+        let now = entries(api, identity, prefix).len()
+        if now == last {
+            return now
+        }
+        last = now
+    }
+    last
+}
+
+/// Makes the gate forget what it heard (`forget-gate` on `identity`'s
+/// ledger: the router's isolate's gate and the ledger's; locally one
+/// isolate runs them all), so the next paid call asks the ledger.
+pub fn forget_gate(api: fragment.e2e.api.Api, identity: str) needs { e2e.All } fails { base.Oops } {
+    let r = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(identity)), ("op", js.text("forget-gate"))])))?
+    if !(r.status == 200) { fail base.oops("the gate forgets: $r") }
+
+}
+
+/// What the router's gate holds for `identity` within the window
+/// (`gate-heard`): `{refused, allowed}`.
+pub fn gate_heard(api: fragment.e2e.api.Api, identity: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(identity)), ("op", js.text("gate-heard"))])))?
+    if !(r.status == 200) { fail base.oops("what the gate heard: $r") }
+    r.body
+}
+
+/// Waits until the router's gate holds `identity`'s `answer` (`"refused"`
+/// or `"allowed"`): what an ask beside a call heard, kept for the next
+/// call. A barrier on the gate's own state, not a timer.
+pub fn gate_hears(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, identity: str, answer: str) -> bool needs { e2e.All } {
+    s.eventually(os.secs(30), { => ((try gate_heard(api, identity)) is .Ok(h) && js.at(h, answer) == js.of(true)) })
+}
+
+/// Pins `identity`'s ledger to this month for the lane: its test clock
+/// (`clock {offsetMs}`) runs on from the 15th, its now and the rows it
+/// hears alike, so the lane's spends and the checks against its caps are
+/// in one month however late in a month it runs (one run over midnight on
+/// the 31st checked October's spend against November's: CI run
+/// 41254067181). Before anything the lane spends.
+priv fn pin_month(api: fragment.e2e.api.Api, identity: str) needs { e2e.All } fails { base.Oops } {
+    let r = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(identity)), ("op", js.text("clock")), ("offsetMs", js.of(mid_month_offset_ms()))])))?
+    if !(r.status == 200) { fail base.oops("the ledger's clock moves: $r") }
+
+}
+
+priv const DAY_MS: i64 = 24 * 3600 * 1000
+
+/// How far a test clock moves to run on from the 15th of this month (UTC):
+/// a lane pinned so has two weeks before its month ends, however late in a
+/// month it starts.
+pub fn mid_month_offset_ms() -> i64 needs { e2e.All } {
+    let now = fragment.e2e.api.now_ms()
+    let (_, _, day) = fragment.core.cron.civil(std.i64.div_floor(now, DAY_MS))
+    (15 - day.to_i64()) * DAY_MS - std.i64.rem_floor(now, DAY_MS)
+}
+
+/// How many of the node's log lines name `event`: what the cell said aloud.
+pub fn logged(s: fragment.e2e.Suite, event: str) -> u64 needs { e2e.All } {
+    let log = s.node_log() ?? ""
+    std.text.count(log, "\"event\":\"$event\"")
+}
+
+priv fn ledger_lane_command(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, who: str, what: str, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(operator, "POST", "/api/ledger/$who/$what", .Some(body.clone()))?
+}
+
+priv fn ledger_lane_refused(r: fragment.e2e.api.Reply) -> bool {
+    r.status == 403 && r.error() == "forbidden" && r.message().starts_with("guests can't create fragments")
+}
+
+// its ledger slowed past the gate's wait: had a call asked it, the call
+// would have gone on once the wait ran out
+priv fn ledger_lane_slow(api: fragment.e2e.api.Api, guest_id: str, ms: u64) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(guest_id)), ("op", js.text("slow")), ("ms", js.of(ms))])))?
+}
+
+// a guest pays for nothing, so a deploy of theirs is not shot (decision
+// 31): this deploy's own skip, after any its first deploy had, and no
+// card wanted once the alarm has decided (a deploy's answer comes
+// before the alarm looks)
+priv fn ledger_lane_skips(api: fragment.e2e.api.Api, guest: fragment.nip98.Keys, guest_app: str) -> u64 needs { e2e.All } {
+    fragment.e2e.lanes.site.event_kinds(api, guest, guest_app).filter({ k => k == "card.skipped" }).len()
+}
+
+priv fn ledger_lane_unshot(api: fragment.e2e.api.Api, guest_app: str) -> bool needs { e2e.All } {
+    js.at(js.at(fragment.e2e.lanes.site.cards(api, guest_app), "cards"), "wanted").is_null()
+}
+
+priv fn ledger_lane_images(s: fragment.e2e.Suite) -> u64 needs { e2e.All } fails { base.Oops } {
+    s.ai()?.calls().filter({ c => c.model == fragment.core.media.IMAGE_MODEL }).len()
+}
+
+// Workers AI's price: 4.80 neurons a 512×512 tile, 9.60 a step (fragment_core::media)
+priv fn ledger_lane_image(tiles: u64, steps: u64) -> i64 fails { base.Oops } {
+    charge(fragment.core.price.usage.Usage.Neurons { milli: tiles * 4_800 + steps * 9_600 })?
+}
+
+priv fn ledger_lane_step(rows: Vec<std.json.Value>, i: u32) -> Option<i64> {
+    (rows.find({ e => (js.at(e, "ref").as_str() is .Some(r) && r.ends_with("/step/$i")) })).and_then({ move e => charged(e) })
+}
+
+priv fn ledger_lane_low_of(r: fragment.e2e.api.Reply) -> std.json.Value {
+    (js.items(js.at(r.body, "notices")).find({ n => js.at(n, "kind") == js.text("credit_low") }) ?? std.json.Value.Null)
+}
+
+// each read answered with its list: an error has none, and would pass
+// an absence check by saying nothing
+priv fn ledger_lane_listed(r: fragment.e2e.api.Reply) -> bool {
+    r.status == 200 && js.at(r.body, "notices").is_array()
+}
+
+// what they are told (FIN-458): their ledger's words for it, first, with
+// a pack to buy where packs are sold (a seat's holder, as they are)
+priv fn ledger_lane_notices_now(api: fragment.e2e.api.Api, k: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(k, "GET", "/api/notices", .None)?
+    if !(r.status == 200) { fail base.oops("their notices: $r") }
+    js.at(r.body, "notices").clone()
+}
+
+priv fn ledger_lane_credit(notices: std.json.Value) -> Option<std.json.Value> {
+    js.items(notices).find({ n => js.at(n, "id") == js.text("credit") })
+}
+
+priv fn ledger_lane_runs(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, trig: str, op: str) -> Vec<std.json.Value> needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/f/$trig/runs?op=$op", .None)).ok().and_then({ move r => js.array(js.at(r.body, "runs")) }) ?? [])
+}
+
+priv fn ledger_lane_blocked(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, trig: str, op: str, via: str) -> Option<std.json.Value> needs { e2e.All } {
+    ledger_lane_runs(api, owner, trig, op).find({ r => js.at(r, "via") == js.of(via) && js.at(r, "status") == js.text("blocked") && (js.at(r, "error").as_str() is .Some(e) && e.contains("read-only")) })
+}
+
+priv fn ledger_lane_succeeded(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, trig: str, op: str, via: str) -> u64 needs { e2e.All } {
+    ledger_lane_runs(api, owner, trig, op).filter({ r => js.at(r, "via") == js.of(via) && js.at(r, "status") == js.text("succeeded") }).len()
+}
+
+// and a scheduled record (docs/api.md, "Scheduled records"), due next new year too
+priv fn ledger_lane_pings(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, trig: str) -> u64 needs { e2e.All } {
+    fragment.e2e.lanes.jobs.records(api, owner, trig, "pings").len()
+}
+
+priv fn ledger_lane_said(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, trig: str) -> Option<std.json.Value> needs { e2e.All } {
+    (try api.signed(owner, "GET", "/api/f/$trig/events?tail=50", .None)).ok()
+        .and_then({ move r => js.array(js.at(r.body, "events")).and_then({ move l => l.find({ e => js.at(e, "kind") == js.text("schedules.blocked") }) }) })
+}
+
+priv fn ledger_lane_chat(stream: bool) -> std.json.Value {
+    js.obj([
+    ("model", js.text("cheap")),
+    ("stream", js.of(stream)),
+    ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hello"))])])),
+])
+}
+
+priv fn ledger_lane_aig(api: fragment.e2e.api.Api, owner_id: str) -> Vec<std.json.Value> needs { e2e.All } {
+    entries(api, owner_id, "aig:")
+}
+
+pub fn ledger_lane(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("ledger", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Deployment, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let wait = os.secs(40)
+    s.ai()?.clear_script()
+    let op_session = api.sign_in("operator@e2e.test")?
+    let op_id = "${(js.at(api.approve(op_session, s.operator)?.body, "id").as_str() ?? "")}"
+    let operator = s.operator.clone()
+
+    // ---- plans: a new person is the deployment's default (a seat here)
+    let owner = api.person()?
+    let owner_id = api.identity(owner)?
+    pin_month(api, owner_id)?
+    let v = ledger(api, owner)
+    s.ok(
+        "a new person is a seat here (FRAGMENT_DEFAULT_PLAN), with the month's included credit",
+        js.at(v, "plan") == js.text("seat") && js.at(v, "seat") == js.text("active") && m(v, "includedGrantedMicros") == 50 * USD && m(v, "balanceMicros") == 50 * USD && js.at(js.at(v, "standing"), "standing") == js.text("ok"),
+        v,
+    )
+
+    // ---- operators' commands: valid, refused, replayed, conflicting
+    let grant = js.obj([("id", js.text("g1")), ("micros", js.of(USD)), ("by", js.of(op_id)), ("why", js.text("the ledger lane"))])
+    let r = api.signed(owner, "POST", "/api/ledger/$owner_id/grant", .Some(grant.clone()))?
+    s.ok("only the deployment's operators grant credit", r.status == 403, r)
+    let r = ledger_lane_command(api, operator, owner_id, "grant", grant.clone())?
+    let after = ledger(api, owner)
+    s.ok("an operator's grant is purchased credit", r.status == 200 && m(after, "purchasedMicros") == USD && m(after, "balanceMicros") == 51 * USD, after)
+    let r = ledger_lane_command(api, operator, owner_id, "grant", grant.clone())?
+    s.ok("the same grant again changes nothing", r.status == 200 && ledger(api, owner) == after, r)
+    let r = ledger_lane_command(api, operator, owner_id, "grant", js.obj([("id", js.text("g1")), ("micros", js.of(2 * USD)), ("by", js.of(op_id)), ("why", js.text("the ledger lane"))]))?
+    s.ok("its id with another body is refused (409)", r.status == 409 && r.error() == "conflicting_body", r)
+    let r = ledger_lane_command(api, operator, owner_id, "grant", js.obj([("id", js.text("g0")), ("micros", js.of(0i64)), ("by", js.of(op_id)), ("why", js.text("nothing"))]))?
+    s.ok("a grant of nothing is refused (400)", r.status == 400, r)
+    let r = ledger_lane_command(api, operator, owner_id, "grant", js.obj([("id", js.text("g2")), ("micro", js.of(5i64)), ("by", js.of(op_id)), ("why", js.text(""))]))?
+    s.ok("a misspelt field is refused, not read as nothing", r.status == 400, r)
+    let r = ledger_lane_command(api, operator, owner_id, "grant", js.obj([("id", js.text("g3")), ("micros", js.of(5i64)), ("by", js.of(owner_id)), ("why", js.text(""))]))?
+    s.ok("a grant names the operator who signs it", r.status == 400, r)
+    let email = fragment.e2e.api.Api.email_of(owner)
+    let r = ledger_lane_command(api, operator, email, "overdraft", js.obj([("id", js.text("o1")), ("micros", js.of(2 * USD))]))?
+    let again = ledger_lane_command(api, operator, email, "overdraft", js.obj([("id", js.text("o1")), ("micros", js.of(2 * USD))]))?
+    let bad = ledger_lane_command(api, operator, email, "overdraft", js.obj([("id", js.text("o2")), ("micros", js.of(2_000 * USD))]))?
+    s.ok("an operator names a person by email too; an overdraft past its limit is refused", r.status == 200 && again.status == 200 && bad.status == 400, js.list([js.of(r.status), js.of(again.status), js.of(bad.status)]))
+    let r = ledger_lane_command(api, operator, owner_id, "plan", js.obj([("id", js.text("p1")), ("plan", js.text("emperor"))]))?
+    s.ok("a plan that is none is refused", r.status == 400, r)
+    // a seat's state has one writer, the registry (docs/billing.md): an
+    // operator comps or ends a seat there (the orgs section), and the
+    // ledger's own `seat` command is no route, whatever order it names
+    let seated = api.person()?
+    let seated_id = api.identity(seated)?
+    let ahead = ledger_lane_command(api, operator, seated_id, "seat", js.obj([("id", js.text("s-ahead")), ("seat", js.text("canceled")), ("seq", js.of(u64.MAX / 2))]))?
+    let sv = ledger(api, seated)
+    s.ok(
+        "an operator's ledger `seat` command is no route (404), saying where seats are: their seat is as the registry left it",
+        ahead.status == 404 && ahead.message().contains("/api/admin/seats") && js.at(sv, "seat") == js.text("active") && js.at(js.at(sv, "standing"), "standing") == js.text("ok"),
+        js.list([js.of(ahead.body), js.of(sv)]),
+    )
+
+    // ---- a guest: no agents, no AI steps, no fragments of their own
+    // (decision 25; Paul, 2026-10-03). Their fragment was made while they
+    // were a seat (the default here), so it is one a guest owns.
+    let guest = api.person()?
+    let guest_id = api.identity(guest)?
+    let guest_app = s.named(api, guest, "ledger-guest")?
+    let c = s.create(api, guest, guest_app)?
+    fragment.e2e.lanes.app.ship(s, c, LEDGER_APP, LEDGER_JSON)?
+    landed(s, api, guest, guest_app, wait)
+    let r = ledger_lane_command(api, operator, guest_id, "plan", js.obj([("id", js.text("to-guest")), ("plan", js.text("guest"))]))?
+    let gv = ledger(api, guest)
+    s.ok(
+        "an operator sets a plan: a guest's standing stops agents, whatever its credit",
+        r.status == 200 && js.at(gv, "plan") == js.text("guest") && js.at(gv, "standing") == js.obj([("standing", js.text("agents_stopped")), ("why", js.text("guest"))]),
+        gv,
+    )
+    let made = s.named(api, guest, "ledger-guest-new")?
+    let r = api.create(guest, made)?
+    s.ok("a guest's create is refused, 403, saying why", ledger_lane_refused(r), r)
+    let again = api.create(guest, made)?
+    let none = api.status(guest, made)?
+    s.ok("asked again it is refused again (a refusal is not remembered), and nothing was made", ledger_lane_refused(again) && none.status == 404, "$again | $none")
+    let r = api.signed(guest, "POST", "/api/fragments", .Some(js.obj([("label", js.of(s.name("ledger-guest-todo"))), ("template", js.text("todo"))])))?
+    s.ok("nor does a guest make one from a template", ledger_lane_refused(r), r)
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(guest, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, guest)))])))?
+    if !(r.status == 200) { fail base.oops("a guest's agent key: $r") }
+    let r = api.signed(hand, "POST", "/api/fragments", .Some(js.obj([("label", js.of(s.name("ledger-guest-agent")))])))?
+    s.ok("nor does an agent make one for a guest", ledger_lane_refused(r), r)
+    let calls = s.ai()?.calls().len()
+    let r = api.op(guest, guest_app, "summarize", "g-1", js.obj([("text", js.text("a guest's step"))]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, guest, guest_app, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    s.ok(
+        "a guest's AI step is refused, saying why, and never reaches the model",
+        js.at(run, "status") == js.text("held") && (js.at(run, "error").as_str() is .Some(e) && e.contains("a guest pays for nothing")) && s.ai()?.calls().len() == calls,
+        run,
+    )
+    // the gate forgets what it heard, as an isolate made anew holds nothing
+    forget_gate(api, guest_id)?
+    let first = api.signed(hand, "POST", MODEL_ROUTE, .Some(hello()))?
+    let taught = gate_hears(s, api, guest_id, "refused")
+    let calls = s.ai()?.calls().len()
+    let r = api.signed(hand, "POST", MODEL_ROUTE, .Some(hello()))?
+    s.ok(
+        "a guest's agent's model call: the first, its gate cold, goes on (the ledger asked beside it); the next is refused, 403, saying why, and never reaches the model",
+        first.status == 200 && taught && r.status == 403 && r.message().contains("a guest pays for nothing") && s.ai()?.calls().len() == calls,
+        js.obj([("first", js.of(first.status)), ("taught", js.of(taught)), ("next", js.of(r.body))]),
+    )
+    let slowed = ledger_lane_slow(api, guest_id, 10_000)?
+    let again = api.signed(hand, "POST", MODEL_ROUTE, .Some(hello()))?
+    let restored = ledger_lane_slow(api, guest_id, 0)?
+    s.ok(
+        "and the calls after, within the minute, are refused from what the gate heard, asking the ledger nothing (slowed to 10 s, it would have let one go on)",
+        slowed.status == 200 && again.status == 403 && again.message().contains("a guest pays for nothing") && s.ai()?.calls().len() == calls && restored.status == 200,
+        js.obj([("again", js.of(again.body))]),
+    )
+    let r = api.op(guest, guest_app, "note", "gn-1", js.obj([("text", js.text("a guest writes"))]))?
+    s.ok("a guest's fragment still takes writes (it is billed nothing)", r.status == 200, r)
+    let skips_before = ledger_lane_skips(api, guest, guest_app)
+    s.commit(c, [("notes/guest.md", .Some(b"a guest deploys"))])?
+    s.deploy(c)?
+    let skipped = s.eventually(wait, { => ledger_lane_skips(api, guest, guest_app) > skips_before && ledger_lane_unshot(api, guest_app) })
+    s.ok(
+        "a guest's deploy gets no preview card: its ledger takes no shot",
+        skipped,
+        js.obj([
+            ("cards", js.of(fragment.e2e.lanes.site.cards(api, guest_app))),
+            ("events", js.of(fragment.e2e.lanes.site.event_kinds(api, guest, guest_app))),
+            ("skipsBefore", js.of(skips_before)),
+        ]),
+    )
+    // a canceled seat makes no new fragment (`permit::guest`), but an app
+    // made before is written to and shot as before: its card is a write's
+    if s.shoots_cards() {
+        let lapsed = api.person()?
+        let comped = api.signed(s.operator, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(lapsed))), ("kind", js.text("seat"))])))?
+        let seat = "${(js.at(js.at(comped.body, "seat"), "id").as_str() ?? "")}"
+        if !(comped.status == 200 && s.eventually(wait, { => js.at(ledger(api, lapsed), "seat") == js.text("active") })) { fail base.oops("a comped seat: $comped") }
+        let app = s.named(api, lapsed, "ledger-lapsed")?
+        let c = s.create(api, lapsed, app)?
+        fragment.e2e.lanes.app.ship(s, c, LEDGER_APP, LEDGER_JSON)?
+        landed(s, api, lapsed, app, wait)
+        let ended = api.signed(s.operator, "DELETE", "/api/admin/seats/$seat", .None)?
+        if !(ended.status == 200 && s.eventually(wait, { => js.at(ledger(api, lapsed), "seat") == js.text("canceled") })) { fail base.oops("its comp ended: $ended") }
+        s.commit(c, [("notes/lapsed.md", .Some(b"a canceled seat deploys"))])?
+        let live = s.deploy(c)?
+        let card = fragment.e2e.lanes.site.card_showing(s, api, lapsed, app, live)
+        s.ok(
+            "a canceled seat's app, made before, still gets its deploy's preview card (a write's, not a new fragment's)",
+            card.is_some(),
+            js.obj([
+                ("ledger", js.of(ledger(api, lapsed))),
+                ("events", js.of(fragment.e2e.lanes.site.event_kinds(api, lapsed, app))),
+            ]),
+        )
+    }
+
+    // ---- an AI step: gated, then charged after it from the usage it reported
+    let name = s.named(api, owner, "ledger")?
+    let c = s.create(api, owner, name)?
+    fragment.e2e.lanes.app.ship(s, c, LEDGER_APP, LEDGER_JSON)?
+    landed(s, api, owner, name, wait)
+
+    // a guest editor of a seat's fragment still writes there: its owner pays (decision 26)
+    api.share(name, guest_id, "editor")?
+    let w = api.op(guest, name, "note", "gn-seat", js.obj([("text", js.text("a guest edits a seat's fragment"))]))?
+    let post = api.signed(guest, "POST", "/api/f/$name/channels/talk", .Some(js.obj([("id", js.text("g-talk")), ("body", js.obj([("text", js.text("a guest posts"))]))])))?
+    s.ok("a guest editor still writes to a seat's fragment, and posts there", w.status == 200 && post.status == 200, "$w | $post")
+    let r = ledger_lane_command(api, operator, guest_id, "plan", js.obj([("id", js.text("to-seat")), ("plan", js.text("seat"))]))?
+    let made_now = api.create(guest, made)?
+    s.ok("an operator moves the guest to a seat, and the same create makes the fragment", r.status == 200 && made_now.status == 200 && js.at(made_now.body, "name") == js.of(made), made_now)
+    let before = ledger(api, owner)
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 1000, cached: 200, completion: 500 }])
+    let r = api.op(owner, name, "summarize", "t-1", js.obj([("text", js.text("the notes")), ("tier", js.text("cheap"))]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    let paid = charge(tokens(CHEAP, 800, 200, 500))?
+    s.ok(
+        "an AI step runs on its tier's model through the model route",
+        js.at(run, "status") == js.text("succeeded") && js.at(js.at(run, "output"), "text") == js.text("echo: the notes") && js.at(js.at(run, "output"), "model") == js.of(CHEAP) && js.at(js.at(run, "output"), "tier") == js.text("cheap"),
+        run,
+    )
+    // its row goes with the fragment's meters, from its outbox, just after the step
+    let billed = s.eventually(wait, { => entries(api, owner_id, "step:$name@").any({ e => charged(e) == .Some(paid) }) })
+    let step = entries(api, owner_id, "step:$name@")
+    s.ok(
+        "it is charged after its call, from its usage (input less what was cached), once",
+        billed && step.len() == 1 && charged(step[0]) == .Some(paid) && js.at(js.at(js.at(step[0], "entry"), "row"), "fragment") == js.of(name),
+        js.of(step),
+    )
+    // (the fragment's own meters bill the owner too, a few micro-dollars at a time)
+    let after = ledger(api, owner)
+    s.ok(
+        "the owner's balance moved by the charge, nothing is held, and the run shows its cost",
+        m(before, "balanceMicros") - m(after, "balanceMicros") >= paid && m(after, "reservedMicros") == 0 && js.at(run, "costMicros") == js.of(paid) && run_charged(api, owner_id, name, run) == paid,
+        js.obj([("before", js.of(before)), ("after", js.of(after)), ("charge", js.of(paid))]),
+    )
+    let call = seq.last(s.ai()?.calls())
+    s.ok(
+        "the gateway's metadata names the payer by an opaque id, never a name",
+        (call is .Some(c) && (js.at(c.metadata, "user_id").as_str() is .Some(u) && u.len() == 16 && std.bytes.of_str(u).all({ b => std.text.is_ascii_hexdigit(b) }) && !owner_id.contains(u)) && js.at(c.body, "reasoning_effort") == js.text("low")),
+        "${e2e.debug(call.map({ move c => c.metadata }))}",
+    )
+
+    // ---- a call that fails for good is charged nothing (nothing was held)
+    s.ai()?.fail_next([400])
+    let r = api.op(owner, name, "summarize", "t-400", js.obj([("text", js.text("refused")), ("tier", js.text("cheap"))]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    let v = ledger(api, owner)
+    s.ok(
+        "a step the model refuses for good is held, and charged nothing",
+        js.at(run, "status") == js.text("held") && m(v, "reservedMicros") == 0 && (js.at(run, "costMicros").as_i64() ?? 0) == 0 && run_steps(api, owner_id, name, run).is_empty(),
+        js.obj([("run", js.of(run)), ("ledger", js.of(v))]),
+    )
+    // its model and the fallback both down: every try fails
+    s.ai()?.down([CHEAP, FALLBACK])
+    let r = api.op(owner, name, "summarize", "t-503", js.obj([("text", js.text("flaky")), ("tier", js.text("cheap"))]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], os.secs(90))
+    s.ai()?.down([])
+    let v = ledger(api, owner)
+    s.ok(
+        "a step whose retries run out is charged nothing too",
+        js.at(run, "status") == js.text("held") && m(v, "reservedMicros") == 0 && (js.at(run, "costMicros").as_i64() ?? 0) == 0 && run_steps(api, owner_id, name, run).is_empty(),
+        js.obj([("run", js.of(run)), ("ledger", js.of(v))]),
+    )
+
+    // ---- bug 2: a step tried again after its call was paid never buys again
+    lever(api, name, "fail-after-paid", js.obj([("times", js.of(1i64))]))?
+    let calls = s.ai()?.calls().len()
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 100, cached: 0, completion: 10 }])
+    let r = api.op(owner, name, "summarize", "t-retried", js.obj([("text", js.text("paid once")), ("tier", js.text("cheap"))]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    let once = charge(tokens(CHEAP, 100, 0, 10))?
+    let billed = s.eventually(wait, { => run_charged(api, owner_id, name, run) == once })
+    s.ok(
+        "a text step that failed after its paid call is tried again from what it kept: one call, one charge (bug 2)",
+        js.at(run, "status") == js.text("succeeded") && js.at(js.at(run, "output"), "text") == js.text("echo: paid once") && s.ai()?.calls().len() == calls + 1 && billed && run_steps(api, owner_id, name, run).len() == 1 && js.at(run, "costMicros") == js.of(once),
+        js.obj([("run", js.of(run)), ("calls", js.of(s.ai()?.calls().len() - calls))]),
+    )
+    lever(api, name, "fail-after-paid", js.obj([("times", js.of(1i64))]))?
+    let drawn = ledger_lane_images(s)?
+    let r = api.op(owner, name, "draw", "d-1", js.obj([("prompt", js.text("a lighthouse")), ("path", js.text("art/lighthouse.jpg"))]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    let billed = s.eventually(wait, { => run_charged(api, owner_id, name, run) == ledger_lane_image(4, 4)? })
+    s.ok(
+        "an image step whose commit failed after it was paid commits from its kept bytes: one image bought (bug 2), charged its 4 tiles and 4 steps in neurons",
+        js.at(run, "status") == js.text("succeeded")
+            && s.file_at((js.at(c, "repo").as_str() ?? ""), "main", "art/lighthouse.jpg")? == .Some(fragment.fakes.workers_ai.image_bytes("a lighthouse"))
+            && ledger_lane_images(s)? == drawn + 1
+            && billed,
+        js.obj([("run", js.of(run)), ("images", js.of(ledger_lane_images(s)? - drawn))]),
+    )
+    let r = api.op(owner, name, "draw", "d-wide", js.obj([("prompt", js.text("a wide shore")), ("path", js.text("art/shore.jpg")), ("steps", js.of(8i64))]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    let billed = s.eventually(wait, { => run_charged(api, owner_id, name, run) == ledger_lane_image(6, 8)? })
+    let step = run_steps(api, owner_id, name, run)
+    s.ok(
+        "an image is charged the tiles it covers (1536×1024: 6) and the steps it took, from its usage",
+        js.at(run, "status") == js.text("succeeded") && step.len() == 1 && billed && js.at(run, "costMicros") == js.of(ledger_lane_image(6, 8)?) && m(ledger(api, owner), "reservedMicros") == 0,
+        js.obj([("run", js.of(run)), ("step", js.of(step))]),
+    )
+    // a replay pays only for the step it had not paid for: the first call
+    // answers, the second is refused for good
+    let calls = s.ai()?.calls().len()
+    s.ai()?.pass_next(1)
+    s.ai()?.fail_next([400])
+    let r = api.op(owner, name, "twice", "w-1", js.obj([("a", js.text("first")), ("b", js.text("second"))]))?
+    let held = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    // its paid step's receipt as the release before decision 62 left it:
+    // kept, not marked charged, charged under an attempt's reference
+    let before = lever(api, name, "receipt-before", js.obj([("run", js.of(js.at(held, "id")))]))?
+    api.signed(owner, "POST", "/api/f/$name/replay", .Some(js.obj([("run", js.of(js.at(held, "id")))])))?
+    let done = fragment.e2e.lanes.jobs.settle(api, owner, name, (js.at(held, "id").as_i64() ?? 0), ["succeeded"], wait)
+    s.ok(
+        "a replayed run reuses the step it paid for: the model is asked for the other alone",
+        js.at(held, "status") == js.text("held") && js.at(done, "status") == js.text("succeeded") && js.at(done, "output") == js.obj([("one", js.text("echo: first")), ("two", js.text("echo: second"))]) && s.ai()?.calls().len() - calls == 3,
+        js.obj([("held", js.of(held)), ("done", js.of(done)), ("calls", js.of(s.ai()?.calls().len() - calls))]),
+    )
+    let second = s.eventually(wait, { => run_steps(api, owner_id, name, done).len() == 2 })
+    let rows = run_steps(api, owner_id, name, done)
+    s.ok(
+        "a receipt the release before kept is never charged again: the replay charges the other step alone, and the run's cost counts the first once",
+        before.status == 200 && js.at(before.body, "receipts") == js.of(1i64) && second && (ledger_lane_step(rows, 1) is .Some(two) && js.at(done, "costMicros").as_i64() == js.at(held, "costMicros").as_i64().map({ move one => one + two })),
+        js.obj([("held", js.of(js.at(held, "costMicros"))), ("done", js.of(js.at(done, "costMicros"))), ("rows", js.of(rows))]),
+    )
+
+    // ---- FIN-1112: quiet 20% low-credit warning (every client is told it, its own `quiet: true` keeping it to an inbox; clears on top-up)
+    let v = ledger(api, owner)
+    let included = m(v, "includedGrantedMicros")
+    let target_spend = std.num.max((m(v, "balanceMicros") - included / 10), USD)
+    let n_low = tokens_costing(GLM, 10, target_spend)?
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 10, cached: 0, completion: n_low }])
+    let r = api.op(owner, name, "summarize", "t-low-credit", js.obj([("text", js.text("near twenty percent")), ("tier", js.text("medium"))]))?
+    let run_low = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    s.eventually(wait, { =>
+        let b = m(ledger(api, owner), "balanceMicros")
+        b > 0 && b <= included / 5
+    })
+    // the shell's read, and a client's that asks nothing more (iOS's): one
+    // answer, the quiet notice in both (`?inbox=1` gated it until 2026-12-08)
+    let shell_low = api.signed(owner, "GET", "/api/notices?field=1", .None)?
+    let plain_low = api.signed(owner, "GET", "/api/notices", .None)?
+    let low_hit = ledger_lane_low_of(shell_low)
+    let plain_hit = ledger_lane_low_of(plain_low)
+    let low_billing_ok = js.items(js.at(low_hit, "actions"))
+        .any({ a => js.at(a, "label") == js.text("Billing") && (js.at(a, "open").as_str() is .Some(u) && u.ends_with("/settings#settings-billing")) })
+    ledger_lane_command(api, operator, owner_id, "grant", js.obj([
+        ("id", js.text("g-low-clear")),
+        ("micros", js.of(included / 2)),
+        ("by", js.of(op_id)),
+        ("why", js.text("above 20% again")),
+    ]))?
+    let after_topup = api.signed(owner, "GET", "/api/notices?field=1", .None)?
+    let cleared_after_topup = !js.items(js.at(after_topup.body, "notices"))
+        .any({ n => js.at(n, "kind") == js.text("credit_low") })
+    s.ok(
+        "crossing at or below 20% of monthly credit surfaces a quiet, dismissible credit_low notice with a #settings-billing link, the same to a client that asks with no parameter, and clears after top-up",
+        js.at(run_low, "status") == js.text("succeeded")
+            && (js.at(low_hit, "id").as_str() is .Some(id) && id.starts_with("credit_low:"))
+            && js.at(low_hit, "level") == js.text("warn")
+            && js.at(low_hit, "quiet") == js.yes(true)
+            && js.at(low_hit, "dismissible") == js.yes(true)
+            && !(js.at(low_hit, "read").as_bool() ?? false)
+            && low_billing_ok
+            && ledger_lane_listed(shell_low)
+            && ledger_lane_listed(plain_low)
+            && plain_hit == low_hit
+            && ledger_lane_listed(after_topup)
+            && cleared_after_topup,
+        js.obj([
+            ("low_hit", js.of(low_hit)),
+            ("plain_hit", js.of(plain_hit)),
+            ("statuses", js.list([js.of(shell_low.status), js.of(plain_low.status), js.of(after_topup.status)])),
+            ("after_topup", js.of(after_topup.body)),
+        ]),
+    )
+
+    ledger_spent(api, owner, mut s, name, wait, owner_id, operator, op_id)?
+}
+
+/// The ledger section once its credit is spent.
+priv fn ledger_spent(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, mut s: fragment.e2e.Suite, name: str, wait: u64, owner_id: str, operator: fragment.nip98.Keys, op_id: str) needs { e2e.All } fails { base.Oops } {
+    // ---- zero credit: agents and AI steps stop; fragments keep taking writes
+    let v = ledger(api, owner)
+    let n = tokens_costing(GLM, 10, m(v, "balanceMicros") + USD / 2)?
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 10, cached: 0, completion: n }])
+    let r = api.op(owner, name, "summarize", "t-big", js.obj([("text", js.text("a long answer")), ("tier", js.text("medium"))]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    s.eventually(wait, { => m(ledger(api, owner), "balanceMicros") < 0 })
+    let v = ledger(api, owner)
+    s.ok(
+        "usage that happened is charged in full, past zero: the balance is below it",
+        js.at(run, "status") == js.text("succeeded") && m(v, "balanceMicros") < 0 && m(v, "balanceMicros") > -2 * USD && js.at(v, "standing") == js.obj([("standing", js.text("agents_stopped")), ("why", js.text("no_credit"))]),
+        v,
+    )
+    // a pack is for a seat the registry gave them (`PackBegin`): this lane's
+    // person is a seat by the deployment's default plan, which is none
+    let mine = api.signed(owner, "GET", "/api/seat", .None)?.body
+    let sold = !js.at(mine, "offer").is_null() && !js.at(mine, "seat").is_null()
+    let buy = if sold { js.list([js.obj([("label", js.text("Buy $25 of credit")), ("post", js.text("/api/billing/packs")), ("body", js.obj([]))])]) } else { std.json.Value.Null }
+    let notices = ledger_lane_notices_now(api, owner)?
+    s.ok(
+        "out of credit, they are told so first, in Settings' words, with a pack to buy only where they may buy one (sold, and a seat the registry gave them)",
+        js.at(js.nth(notices, 0), "id") == js.text("credit")
+            && js.at(js.nth(notices, 0), "kind") == js.text("credit")
+            && js.at(js.nth(notices, 0), "level") == js.text("warn")
+            && js.at(js.nth(notices, 0), "title") == js.text("Your agents are stopped")
+            && js.at(js.nth(notices, 0), "text") == js.text("The credit is used up; adding credit starts them again.")
+            && (if sold { js.at(js.nth(notices, 0), "actions") == js.of(buy) } else { !(js.array(js.at(js.nth(notices, 0), "actions")) is .Some(a) && !(a.is_empty())) }),
+        js.obj([("notices", js.of(notices)), ("sold", js.of(sold)), ("seat", js.of(mine))]),
+    )
+    let calls = s.ai()?.calls().len()
+    // the gate heard the owner within the minute, when they had credit: it
+    // asks afresh, where the lever reaches the isolate a step's object runs in
+    let decision = js.obj([
+        ("input", js.text("chips")),
+        ("questions", js.obj([("snack", js.obj([("type", js.text("predicate")), ("instructions", js.text("Is it a snack?"))]))])),
+    ])
+    if s.one_isolate() {
+        forget_gate(api, owner_id)?
+        let r = api.op(owner, name, "summarize", "t-zero", js.obj([("text", js.text("at zero")), ("tier", js.text("cheap"))]))?
+        let run = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+        s.ok(
+            "at zero an AI step is refused, saying why",
+            js.at(run, "status") == js.text("held") && (js.at(run, "error").as_str() is .Some(e) && e.contains("agents are stopped: the credit is used up")) && s.ai()?.calls().len() == calls,
+            run,
+        )
+        let r = api.op(owner, name, "decide", "decision-zero", decision.clone())?
+        let run = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+        s.ok("at zero a decision is refused before its vendor call", js.at(run, "status") == js.text("held") && (js.at(run, "error").as_str() is .Some(e) && e.contains("credit is used up")) && s.ai()?.calls().len() == calls, run)
+    } else {
+        s.skip("at zero an AI step and a decision are refused at once, the gate forgotten", "the lever forgets the router's isolate's gate, and celld runs the step's object in an isolate of its own, whose gate heard the owner within the minute")
+    }
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, owner)))])))?
+    if !(r.status == 200) { fail base.oops("an agent of the owner's: $r") }
+    // the gate forgets what it heard, as an isolate made anew holds nothing
+    forget_gate(api, owner_id)?
+    let first = api.signed(hand, "POST", MODEL_ROUTE, .Some(hello()))?
+    let taught = gate_hears(s, api, owner_id, "refused")
+    let calls = s.ai()?.calls().len()
+    let r = api.signed(hand, "POST", MODEL_ROUTE, .Some(hello()))?
+    s.ok(
+        "and so is their agent's model call: a gate that heard nothing lets the first start at once, asking the ledger beside it, and refuses the next (402) before its vendor call",
+        first.status == 200 && taught && r.status == 402 && r.message().contains("agents are stopped") && s.ai()?.calls().len() == calls,
+        js.obj([("first", js.of(first.status)), ("taught", js.of(taught)), ("next", js.of(r.body))]),
+    )
+    let w = api.op(owner, name, "note", "n-zero", js.obj([("text", js.text("at zero"))]))?
+    let q = api.op(owner, name, "notes", "q", js.obj([]))?
+    s.ok("while its fragments keep taking writes and serving reads", w.status == 200 && q.status == 200, js.list([js.of(w.status), js.of(q.status)]))
+
+    // ---- past the overdraft: read-only until a top-up brings it above zero
+    // A fragment of the owner's whose cron and file triggers run mutations,
+    // made at zero credit (a person makes fragments there, as they write).
+    // Its cron is due next new year; the `cron-now` lever makes it due at once.
+    let trig = s.named(api, owner, "ledger-triggers")?
+    let tc = s.create(api, owner, trig)?
+    fragment.e2e.lanes.app.ship(s, tc, TRIGGERS_APP, TRIGGERS_JSON)?
+    landed(s, api, owner, trig, wait)
+    let scheduled = api.signed(owner, "POST", "/api/f/$trig/schedules", .Some(js.obj([("cron", js.text("0 0 1 1 *")), ("channel", js.text("pings")), ("record", js.obj([("ping", js.yes(true))]))])))?
+    lever(api, trig, "cron-now", js.obj([]))?
+    let ran = s.eventually(wait, { => ledger_lane_succeeded(api, owner, trig, "tick", "cron") == 1 })
+    let pinged = s.eventually(wait, { => ledger_lane_pings(api, owner, trig) == 1 })
+    s.ok("before, its cron runs (a mutation, as the fragment), and its scheduled record appends", ran && scheduled.status == 200 && pinged, js.obj([("tick", js.of(ledger_lane_runs(api, owner, trig, "tick"))), ("scheduled", js.of(scheduled.body))]))
+    let back = m(ledger(api, owner), "balanceMicros").unsigned_abs().to_i64() + USD
+    // their pages watch their list: told when the standing changes, and not before
+    let url = "${api.base}/api/fragments/watch"
+    let tab = Tab.open(api, url, owner)
+    defer tab.free()
+    // (what the lane did before, its cron's runs, told first: read until a read waits 5 s for nothing)
+    let quiet = tab.quiet()
+    ledger_lane_command(api, operator, owner_id, "grant", js.obj([("id", js.text("g-back")), ("micros", js.of(back)), ("by", js.of(op_id)), ("why", js.text("back above zero"))]))?
+    let lifted = tab.next()
+    let notices = ledger_lane_notices_now(api, owner)?
+    s.ok(
+        "credit back above zero: their pages, quiet before, are told it changed, and they are told of credit no more",
+        quiet && js.of(lifted) == js.obj([("type", js.text("changed"))]) && ledger_lane_credit(notices).is_none(),
+        js.obj([("quiet", js.of(quiet)), ("lifted", js.of(lifted)), ("notices", js.of(notices))]),
+    )
+    let v = ledger(api, owner)
+    let n = tokens_costing(GLM, 10, m(v, "balanceMicros") + 3 * USD)?
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 10, cached: 0, completion: n }])
+    // the gate heard the owner at zero: it asks afresh, now they have credit again
+    forget_gate(api, owner_id)?
+    let r = api.op(owner, name, "summarize", "t-over", js.obj([("text", js.text("past the overdraft")), ("tier", js.text("medium"))]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    s.eventually(wait, { => js.at(js.at(ledger(api, owner), "standing"), "standing") == js.text("read_only") })
+    let v = ledger(api, owner)
+    s.ok(
+        "a charge past the $2 overdraft makes the person's fragments read-only",
+        js.at(run, "status") == js.text("succeeded") && m(v, "balanceMicros") <= -2 * USD && js.at(v, "standing") == js.obj([("standing", js.text("read_only")), ("why", js.text("overdrawn"))]),
+        v,
+    )
+    let notices = ledger_lane_notices_now(api, owner)?
+    let said = (ledger_lane_credit(notices) ?? std.json.Value.Null)
+    s.ok(
+        "past the overdraft, they are told that too, in Settings' words",
+        js.at(said, "title") == js.text("Your fragments are read-only, and your agents are stopped") && js.at(said, "text") == js.text("The balance reached the overdraft; credit that brings it above zero ends it.") && (if sold { js.at(said, "actions") == js.of(buy) } else { true }),
+        notices,
+    )
+    // the fragment trusts what it heard of its owner's standing for up to a minute
+    lever(api, name, "forget-standing", js.obj([]))?
+    let w = api.op(owner, name, "note", "n-over", js.obj([("text", js.text("past the overdraft"))]))?
+    let post = api.signed(owner, "POST", "/api/f/$name/channels/talk", .Some(js.obj([("id", js.text("p-over")), ("body", js.obj([("text", js.text("hi"))]))])))?
+    let files = api.signed(owner, "POST", "/api/f/$name/files", .Some(js.obj([("files", js.list([js.obj([("path", js.text("a.txt")), ("text", js.text("a"))])]))])))?
+    let deploy = api.signed(owner, "POST", "/api/f/$name/deploy", .Some(js.obj([])))?
+    let refused = [w.clone(), post.clone(), files.clone(), deploy.clone()].all({ r => r.status == 402 && r.error() == "budget_used_up" && r.message().contains("read-only") })
+    s.ok("then its mutations, posts, file writes and deploys are refused, 402, saying why", refused, "$w | $post | $files | $deploy")
+    let q = api.op(owner, name, "notes", "q", js.obj([]))?
+    let st = api.status(owner, name)?
+    s.ok(
+        "while its reads still serve",
+        q.status == 200 && (js.array(js.at(js.at(q.body, "result"), "notes")) is .Some(n) && n.any({ t => t == js.text("at zero") })) && st.status == 200,
+        "$q | $st",
+    )
+    let over = api.create(owner, s.named(api, owner, "ledger-over")?)?
+    s.ok("nor do they make a new fragment, 402, saying why", over.status == 402 && over.error() == "budget_used_up" && over.message().contains("read-only"), over)
+
+    // its cron and its triggers start no runs: each is a blocked run, saying why (Paul, 2026-10-03)
+    lever(api, trig, "forget-standing", js.obj([]))?
+    lever(api, trig, "cron-now", js.obj([]))?
+    let cron = s.eventually(wait, { => ledger_lane_blocked(api, owner, trig, "tick", "cron").is_some() })
+    s.ok("past the overdraft its cron starts no run: the tick is a blocked run, saying why", cron && ledger_lane_succeeded(api, owner, trig, "tick", "cron") == 1, js.of(ledger_lane_runs(api, owner, trig, "tick")))
+    let told = s.eventually(wait, { => ledger_lane_said(api, owner, trig).is_some() })
+    s.ok(
+        "nor does its scheduled record append: one event says why",
+        told && ledger_lane_pings(api, owner, trig) == 1 && (ledger_lane_said(api, owner, trig) is .Some(e) && (js.at(e, "summary").as_str() is .Some(t) && t.contains("did not fire") && t.contains("read-only"))),
+        js.obj([("event", js.of(ledger_lane_said(api, owner, trig))), ("pings", js.of(ledger_lane_pings(api, owner, trig)))]),
+    )
+    s.commit(tc, [("notes/past.md", .Some(b"past the overdraft"))])?
+    let filed = s.eventually(wait, { => ledger_lane_blocked(api, owner, trig, "filed", "files").is_some() })
+    s.ok("nor does a file trigger, for a commit to main from outside", filed && ledger_lane_succeeded(api, owner, trig, "filed", "files") == 0, js.of(ledger_lane_runs(api, owner, trig, "filed")))
+    let held = (ledger_lane_blocked(api, owner, trig, "tick", "cron").map({ move r => js.at(r, "id").clone() }) ?? std.json.Value.Null)
+    let r = api.signed(owner, "POST", "/api/f/$trig/replay", .Some(js.obj([("run", js.of(held))])))?
+    s.ok("and a replay of the blocked run is refused, 402, saying why", r.status == 402 && r.error() == "budget_used_up" && r.message().contains("read-only"), r)
+
+    let top = m(ledger(api, owner), "balanceMicros").unsigned_abs().to_i64() + USD
+    ledger_lane_command(api, operator, owner_id, "grant", js.obj([("id", js.text("g-top")), ("micros", js.of(top)), ("by", js.of(op_id)), ("why", js.text("a top-up"))]))?
+    lever(api, name, "forget-standing", js.obj([]))?
+    let w = api.op(owner, name, "note", "n-top", js.obj([("text", js.text("after the top-up"))]))?
+    let v = ledger(api, owner)
+    s.ok("a top-up above zero restores writes", w.status == 200 && js.at(js.at(v, "standing"), "standing") == js.text("ok"), "$w | ${e2e.said(v)}")
+    let notices = ledger_lane_notices_now(api, owner)?
+    s.ok("and they are told of credit no more", ledger_lane_credit(notices).is_none(), notices)
+    lever(api, trig, "forget-standing", js.obj([]))?
+    lever(api, trig, "cron-now", js.obj([]))?
+    let cron = s.eventually(wait, { => ledger_lane_succeeded(api, owner, trig, "tick", "cron") == 2 })
+    s.commit(tc, [("notes/after.md", .Some(b"after the top-up"))])?
+    let filed = s.eventually(wait, { => ledger_lane_succeeded(api, owner, trig, "filed", "files") == 1 })
+    let pinged = s.eventually(wait, { => ledger_lane_pings(api, owner, trig) == 2 })
+    s.ok("and its cron and file triggers start runs again, and its scheduled record appends", cron && filed && pinged, js.obj([("tick", js.of(ledger_lane_runs(api, owner, trig, "tick"))), ("filed", js.of(ledger_lane_runs(api, owner, trig, "filed"))), ("pings", js.of(ledger_lane_pings(api, owner, trig)))]))
+    let r = api.signed(owner, "POST", "/api/f/$trig/replay", .Some(js.obj([("run", js.of(held))])))?
+    let replayed = s.eventually(wait, { =>
+        ((try api.signed(owner, "GET", "/api/f/$trig/runs/${std.json.encode(held)}", .None)) is .Ok(r) && js.at(r.body, "status") == js.text("succeeded") && js.at(r.body, "attempt") == js.of(2i64))
+    })
+    s.ok("and the run blocked past the overdraft replays", r.status == 200 && replayed, r)
+
+    // ---- a fragment's cap stops everyone but its owner (decision 26)
+    let visitor = api.person()?
+    let visitor_id = api.identity(visitor)?
+    api.share(name, visitor_id, "viewer")?
+    let r = api.signed(visitor, "PUT", "/api/f/$name/cap", .Some(js.obj([("id", js.text("c0")), ("micros", js.of(1i64))])))?
+    s.ok("only a fragment's owner sets its cap", r.status == 403, r)
+    let cap = js.obj([("id", js.text("c1")), ("micros", js.of(1_000i64))])
+    let r = api.signed(owner, "PUT", "/api/f/$name/cap", .Some(cap.clone()))?
+    let again = api.signed(owner, "PUT", "/api/f/$name/cap", .Some(cap))?
+    let conflict = api.signed(owner, "PUT", "/api/f/$name/cap", .Some(js.obj([("id", js.text("c1")), ("micros", js.of(2_000i64))])))?
+    let bad = api.signed(owner, "PUT", "/api/f/$name/cap", .Some(js.obj([("id", js.text("c2")), ("micros", js.of(-1i64))])))?
+    s.ok(
+        "the owner sets it ($0.001 here), once by its id; another body is 409, a negative cap 400",
+        r.status == 200 && js.at(r.body, "capMicros") == js.of(1_000i64) && again.status == 200 && conflict.status == 409 && bad.status == 400,
+        "$r | $again | $conflict | $bad",
+    )
+    let v = ledger(api, owner)
+    let spent = (js.array(js.at(v, "fragments")).and_then({ move f => f.find({ f => js.at(f, "fragment") == js.of(name) }) }) ?? std.json.Value.Null)
+    s.ok("the owner's ledger shows the fragment's month against its cap", js.at(spent, "capMicros") == js.of(1_000i64) && m(spent, "spentMicros") > 1_000, spent)
+    let calls = s.ai()?.calls().len()
+    let r = api.op(visitor, name, "ask", "v-1", js.obj([("text", js.text("from a visitor"))]))?
+    let theirs = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    s.ok(
+        "past its cap, a visitor's AI step is refused, saying why",
+        js.at(theirs, "status") == js.text("held") && (js.at(theirs, "error").as_str() is .Some(e) && e.contains("cap this month")) && s.ai()?.calls().len() == calls,
+        theirs,
+    )
+    let r = api.op(visitor, name, "decide", "decision-visitor-cap", decision.clone())?
+    let theirs = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    s.ok("past its cap, a visitor's decision is refused before its vendor call", js.at(theirs, "status") == js.text("held") && (js.at(theirs, "error").as_str() is .Some(e) && e.contains("cap this month")) && s.ai()?.calls().len() == calls, theirs)
+    let r = api.op(owner, name, "decide", "decision-owner-cap", decision.clone())?
+    let ours = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    s.ok("the owner's decision can still run past their fragment's cap", js.at(ours, "status") == js.text("succeeded"), ours)
+    let r = api.op(owner, name, "ask", "o-1", js.obj([("text", js.text("from its owner"))]))?
+    let ours = fragment.e2e.lanes.jobs.settle(api, owner, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], wait)
+    s.ok("while its owner's goes on", js.at(ours, "status") == js.text("succeeded") && js.at(js.at(ours, "output"), "text") == js.text("echo: from its owner"), ours)
+    let r = api.signed(owner, "PUT", "/api/f/$name/cap", .Some(js.obj([("id", js.text("c3")), ("micros", .Null)])))?
+    s.ok("a cap goes back to the default ($5)", r.status == 200 && js.at(r.body, "capMicros") == js.of(5i64 * USD) && js.at(r.body, "default") == js.yes(true), r)
+
+    ledger_route(api, owner, owner_id, mut s, wait, operator, visitor, name, visitor_id)?
+}
+
+/// The ledger section's model route, and its meters.
+priv fn ledger_route(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, owner_id: str, mut s: fragment.e2e.Suite, wait: u64, operator: fragment.nip98.Keys, visitor: fragment.nip98.Keys, name: str, visitor_id: str) needs { e2e.All } fails { base.Oops } {
+    // ---- the model route, called as an agent: metered from the final usage
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, owner)))])))?
+    if !(r.status == 200) { fail base.oops("an agent of the owner's: $r") }
+    let route = MODEL_ROUTE
+    let before = ledger_lane_aig(api, owner_id).len()
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 50, cached: 0, completion: 20 }])
+    let r = api.signed(hand, "POST", route, .Some(ledger_lane_chat(false)))?
+    let paid = charge(tokens(CHEAP, 50, 0, 20))?
+    let landed = s.eventually(wait, { => ledger_lane_aig(api, owner_id).len() == before + 1 && ledger_lane_aig(api, owner_id).any({ e => charged(e) == .Some(paid) }) })
+    s.ok(
+        "an unstreamed call answers OpenAI's shape, and is charged after it, from its usage",
+        r.status == 200 && js.at(js.at(js.nth(js.at(r.body, "choices"), 0), "message"), "content") == js.text("echo: hello") && landed,
+        js.obj([("answer", js.of(r.body)), ("entries", js.of(ledger_lane_aig(api, owner_id)))]),
+    )
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 40, cached: 10, completion: 30 }])
+    let r = api.signed(hand, "POST", route, .Some(ledger_lane_chat(true)))?
+    let lines: Vec<std.json.Value> = seq.filter_map(seq.filter_map(r.text.lines(), { l => (try l.strip_prefix("data: ")).ok() }).filter({ d => d != "[DONE]" }), { d => (try js.parse(d)).ok() })
+    let last = (seq.last(lines) ?? std.json.Value.Null)
+    let shaped = (lines.filter({ l => (js.array(js.at(l, "choices")) is .Some(c) && !c.is_empty()) })).all({ l => l.get_view("usage").is_none() })
+        && js.at(last, "choices") == js.list([]) && js.at(js.at(last, "usage"), "completion_tokens") == js.of(30i64)
+    let streamed = charge(tokens(CHEAP, 30, 10, 30))?
+    let landed = s.eventually(wait, { => ledger_lane_aig(api, owner_id).any({ e => charged(e) == .Some(streamed) }) })
+    s.ok("a streamed call reaches the client in OpenAI's shape (usage once, last)", r.status == 200 && shaped, r.text)
+    s.ok("its bytes are the ones pinned", ids_masked(r.text) == STREAMED_WORKERS_AI, ids_masked(r.text))
+    s.ok("and is charged from its last, cumulative usage only", landed, js.of(ledger_lane_aig(api, owner_id)))
+    // a client that goes away mid-answer: the call is read on, and charged
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 41, cached: 0, completion: 7 }])
+    s.ai()?.pace_next([fragment.fakes.workers_ai.Pace { every_ms: 0, thinking: 0, hold_ms: 0 }])
+    s.ai()?.hold_streams()
+    let before = ledger_lane_aig(api, owner_id).len()
+    let hung = (try api.signed_hung_up(hand, route, ledger_lane_chat(true)))
+    s.ai()?.release_streams()
+    let (status, read) = hung?
+    let gone = charge(tokens(CHEAP, 41, 0, 7))?
+    let landed = s.eventually(wait, { => ledger_lane_aig(api, owner_id).len() == before + 1 && ledger_lane_aig(api, owner_id).any({ e => charged(e) == .Some(gone) }) })
+    s.ok(
+        "a client that hangs up after the answer's first event leaves the call read on to its usage, and charged from it",
+        status == 200 && read.starts_with("data: ") && !read.contains("[DONE]") && landed,
+        js.obj([("status", js.of(status)), ("read", js.of(read)), ("entries", js.of(ledger_lane_aig(api, owner_id)))]),
+    )
+    quote(mut s, api, hand, owner, owner_id, wait)?
+    let (before, said) = (ledger_lane_aig(api, owner_id).len(), logged(s, "ledger.unknown-usage"))
+    s.ai()?.break_next()
+    let r = api.signed(hand, "POST", route, .Some(ledger_lane_chat(true)))?
+    let loud = s.eventually(wait, { => logged(s, "ledger.unknown-usage") > said })
+    s.ok(
+        "a stream that broke before its usage is charged nothing, said aloud (ledger.unknown-usage): billing never stops an agent",
+        r.status == 200 && loud && ledger_lane_aig(api, owner_id).len() == before,
+        js.obj([("loud", js.of(loud)), ("entries", js.of(ledger_lane_aig(api, owner_id).len() - before))]),
+    )
+    gate_waits_on_no_ledger(mut s, api, hand, owner_id)?
+    cap_mid_stream(mut s, api, wait)?
+    reads_write_nothing(mut s, api, operator)?
+    racing_calls(mut s, api, wait)?
+    fallback(mut s, api, hand, owner_id, wait)?
+    let r = api.signed(hand, "POST", route, .Some(js.obj([
+        ("model", js.text("high")),
+        ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hi"))])])),
+    ])))?
+    s.ok("a model that is no route's and no model's id (high) is refused, naming those it may (400)", r.status == 400 && r.message().contains("GET /v1/models lists them"), r)
+    by_id(mut s, api, hand, owner, owner_id, wait)?
+    vision(mut s, api, wait)?
+    transcription(mut s, api, wait)?
+    decisions_route(mut s, api, wait)?
+    embeddings_route(mut s, api, wait)?
+    let r = api.signed(owner, "POST", route, .Some(ledger_lane_chat(false)))?
+    s.ok("a person does not call the model route (an agent does, for whom its owner pays)", r.status == 403, r)
+    let elsewhere = s.named(api, visitor, "ledger-elsewhere")?
+    s.create(api, visitor, elsewhere)?
+    let r = api.signed(hand, "POST", "$route?fragment=${fragment.e2e.api.url_enc(elsewhere)}", .Some(ledger_lane_chat(false)))?
+    s.ok("a call names only a fragment its agent is in", r.status == 403, r)
+    api.signed(owner, "PUT", "/api/f/$name/members/${fragment.core.npub.encode(hand.pubkey_hex())}", .Some(js.obj([("role", js.text("editor"))])))?
+    api.signed(owner, "PUT", "/api/f/$name/cap", .Some(js.obj([("id", js.text("c4")), ("micros", js.of(1_000i64))])))?
+    // `for` names only the agent's own owner (permit::may_act_for): a turn
+    // naming anyone else is refused as it is signed, before any fragment
+    let r = api.signed(hand, "POST", "$route?fragment=${fragment.e2e.api.url_enc(name)}&for=${fragment.e2e.api.url_enc(visitor_id)}", .Some(ledger_lane_chat(false)))?
+    s.ok(
+        "an agent turn naming someone other than its owner (`for`) is refused, 403",
+        r.status == 403 && r.message().contains("its own owner"),
+        r,
+    )
+    let r = api.signed(hand, "POST", "$route?fragment=${fragment.e2e.api.url_enc(name)}&for=${fragment.e2e.api.url_enc(owner_id)}", .Some(ledger_lane_chat(false)))?
+    s.ok("and one for its owner goes on", r.status == 200, r)
+
+    // ---- the meters: requests, dynamic workers and storage, once each
+    s.ai()?.clear_script()
+    meters(mut s, api, wait)?
+}
+
+priv const QUOTE: str = "/api/ledger/quote"
+
+// the job, made: three calls of those tokens
+priv fn quote_rows(api: fragment.e2e.api.Api, owner_id: str, input: u64, output: u64) -> Vec<i64> needs { e2e.All } {
+    seq.filter_map(entries(api, owner_id, "aig:").filter({ e => js.of(usage(e)) == js.of(tokens(CHEAP, input, 0, output)) }), { e => charged(e) })
+}
+
+/// A quote (FIN-448; docs/ledger.md, A quote): an agent quotes a job of
+/// model calls for its owner, by the tier's name and by its model's id,
+/// beside names the book does not price; the answer is the owner's ledger
+/// beside each item's charge, and the calls, made, are charged what it
+/// said.
+priv fn quote(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, hand: fragment.nip98.Keys, owner: fragment.nip98.Keys, owner_id: str, wait: u64) needs { e2e.All } fails { base.Oops } {
+    // tokens no other call of the lane's reports
+    let (input, output) = (321u64, 47u64)
+    let ask = js.obj([
+        ("items", js.list([js.obj([("model", js.text("cheap")), ("input", js.of(input)), ("output", js.of(output)), ("calls", js.of(2i64))]), js.obj([("model", js.of(CHEAP)), ("input", js.of(input)), ("output", js.of(output))]), js.obj([("key", js.text("e2e-no-such-key")), ("calls", js.of(3i64))]), js.obj([("model", js.text("e2e-no-such-model")), ("input", js.of(1i64))])])),
+    ])
+    let each = charge(tokens(CHEAP, input, 0, output))?
+    // the owner's ledger read beside it: a meter landing between the two
+    // reads moves one, so they are read again until both are one moment's
+    let (status, quoted, theirs) = (0u16, std.json.Value.Null, std.json.Value.Null)
+    let same = s.eventually(wait, { =>
+        let r = (try api.signed(hand, "POST", QUOTE, .Some(ask.clone())))
+        status = if r is .Ok(r) { r.status } else { 0 }
+        quoted = if r is .Ok(r) { r.body.clone() } else { std.json.Value.Null }
+        theirs = ledger(api, owner)
+        status == 200 && js.at(quoted, "ledger") == js.of(theirs)
+    })
+    let items = js.at(quoted, "items")
+    s.ok(
+        "an agent's quote is its owner's: its owner's ledger beside each item priced as the ledger charges it, a tier by the model it runs, and what is left",
+        same
+            && js.nth(items, 0) == js.obj([
+                ("pricedAs", js.of(CHEAP)),
+                ("eachMicros", js.of(each)),
+                ("calls", js.of(2i64)),
+                ("chargeMicros", js.of(2 * each)),
+            ])
+            && js.nth(items, 1) == js.obj([("pricedAs", js.of(CHEAP)), ("eachMicros", js.of(each)), ("calls", js.of(1i64)), ("chargeMicros", js.of(each))])
+            && m(quoted, "totalMicros") == 3 * each
+            && m(quoted, "leftMicros") == std.num.max(m(theirs, "balanceMicros"), 0),
+        quoted,
+    )
+    s.ok(
+        "a name the book does not price is said so, never guessed, and adds nothing",
+        js.nth(items, 2) == js.obj([("pricedAs", js.text("e2e-no-such-key")), ("calls", js.of(3i64)), ("unknown", js.text("no_price"))]) && js.nth(items, 3) == js.obj([("pricedAs", js.text("e2e-no-such-model")), ("calls", js.of(1i64)), ("unknown", js.text("no_price"))]),
+        quoted,
+    )
+    let theirs_too = api.signed(owner, "POST", QUOTE, .Some(js.obj([("items", js.list([]))])))?
+    let bad = api.signed(hand, "POST", QUOTE, .Some(js.obj([("items", js.list([js.obj([("key", js.text("fal")), ("calls", js.of(0i64))])]))])))?
+    let misspelt = api.signed(hand, "POST", QUOTE, .Some(js.obj([("items", js.list([js.obj([("model", js.text("cheap")), ("inputs", js.of(5i64))])]))])))?
+    let unsigned = api.unsigned("POST", QUOTE, .Some(ask.clone()))?
+    s.ok(
+        "a person quotes nothing to read what is left; calls out of bounds and a misspelt field are refused (400), and no one unsigned is quoted",
+        theirs_too.status == 200 && js.at(theirs_too.body, "items") == js.list([]) && js.at(theirs_too.body, "totalMicros") == js.of(0i64) && bad.status == 400 && misspelt.status == 400 && unsigned.status == 401,
+        "$theirs_too | $bad | $misspelt | $unsigned",
+    )
+    let before = quote_rows(api, owner_id, input, output)
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: input, cached: 0, completion: output }; 3])
+    let answered: Vec<u16> = []
+    for _ in 0..3 {
+        answered.push(api.signed(hand, "POST", MODEL_ROUTE, .Some(hello()))?.status)
+    }
+    let landed = s.eventually(wait, { => quote_rows(api, owner_id, input, output).len() == before.len() + 3 })
+    let after = quote_rows(api, owner_id, input, output)
+    let charged_total: i64 = after.fold(0, { sum, x => sum + x }) - before.fold(0, { sum, x => sum + x })
+    s.ok(
+        "the calls quoted, made, are charged what the quote said",
+        answered == [200u16, 200, 200] && landed && charged_total == m(quoted, "totalMicros"),
+        js.obj([
+            ("quoted", js.of(js.at(quoted, "totalMicros"))),
+            ("charged", js.of(charged_total)),
+            ("rows", js.of(after)),
+            ("answered", js.of(answered)),
+        ]),
+    )
+
+}
+
+priv fn by_id_aig(api: fragment.e2e.api.Api, owner_id: str) -> Vec<std.json.Value> needs { e2e.All } {
+    entries(api, owner_id, "aig:")
+}
+
+priv fn by_id_say(model: str) -> std.json.Value {
+    js.obj([
+    ("model", js.of(model)),
+    ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hi"))])])),
+])
+}
+
+priv fn by_id_tried(s: fragment.e2e.Suite, from: u64) -> Vec<str> needs { e2e.All } fails { base.Oops } {
+    seq.map(s.ai()?.calls()[from..], { c => c.model.clone() })
+}
+
+priv fn by_id_settled_at(api: fragment.e2e.api.Api, owner_id: str, micros: i64, model: str) -> bool needs { e2e.All } {
+    by_id_aig(api, owner_id).any({ e => charged(e) == .Some(micros) && js.at(usage(e), "model") == js.of(model) })
+}
+
+/// A model by its own id (Paul, 2026-10-16: "be able to run `/model` with
+/// hermes and see the real model"): an agent's call naming one runs on its
+/// slot, metered at its price, falling back as that slot does; one no slot
+/// runs is refused, naming the ids the route takes; and the route lists
+/// them, to an agent alone.
+priv fn by_id(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, hand: fragment.nip98.Keys, owner: fragment.nip98.Keys, owner_id: str, wait: u64) needs { e2e.All } fails { base.Oops } {
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 30, cached: 0, completion: 11 }])
+    let r = api.signed(hand, "POST", MODEL_ROUTE, .Some(by_id_say(GLM)))?
+    let priced = charge(tokens(GLM, 30, 0, 11))?
+    let settled = s.eventually(wait, { => by_id_aig(api, owner_id).len() == before + 1 && by_id_settled_at(api, owner_id, priced, GLM) })
+    s.ok(
+        "a call naming a model by its own id (GLM-5.3, the medium tier's) runs on it, charged at its price",
+        r.status == 200 && js.at(js.at(js.nth(js.at(r.body, "choices"), 0), "message"), "content") == js.text("echo: hi") && by_id_tried(s, calls)? == [GLM] && settled,
+        js.obj([("status", js.of(r.status)), ("tried", js.of(by_id_tried(s, calls)?)), ("entries", js.of(by_id_aig(api, owner_id).len() - before))]),
+    )
+    // the cheap tier's id, its caller's tier said: the cheap slot's, which falls back
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    s.ai()?.fail_next([429])
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 20, cached: 0, completion: 7 }])
+    let r = api.call(fragment.e2e.api.Call { method: "POST", url: "${api.base}$MODEL_ROUTE", body: .Some(std.bytes.of_str("${e2e.said(by_id_say(CHEAP))}")), content_type: .Some("application/json"), keys: .Some(hand.clone()), extra: [("x-fragment-tier", "cheap")], ..fragment.e2e.api.Call.default() })?
+    let priced = charge(tokens(FALLBACK, 20, 0, 7))?
+    let settled = s.eventually(wait, { => by_id_aig(api, owner_id).len() == before + 1 && by_id_settled_at(api, owner_id, priced, FALLBACK) })
+    s.ok(
+        "one naming the cheap tier's model by its id, its tier said, is the cheap tier's call: its 429 is made once more on the fallback model, charged once",
+        r.status == 200 && by_id_tried(s, calls)? == [CHEAP, FALLBACK] && settled,
+        js.obj([("status", js.of(r.status)), ("tried", js.of(by_id_tried(s, calls)?)), ("entries", js.of(by_id_aig(api, owner_id).len() - before))]),
+    )
+    // a third route (FIN-1185), by its name, a name no code knows, its route said: its slot's model, at its price
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 12, cached: 0, completion: 5 }])
+    let r = api.call(fragment.e2e.api.Call { method: "POST", url: "${api.base}$MODEL_ROUTE", body: .Some(std.bytes.of_str("${e2e.said(by_id_say(fragment.e2e.THIRD_ROUTE))}")), content_type: .Some("application/json"), keys: .Some(hand.clone()), extra: [("x-fragment-tier", fragment.e2e.THIRD_ROUTE.clone())], ..fragment.e2e.api.Call.default() })?
+    let priced = charge(tokens(FALLBACK, 12, 0, 5))?
+    let settled = s.eventually(wait, { => by_id_aig(api, owner_id).len() == before + 1 && by_id_settled_at(api, owner_id, priced, FALLBACK) })
+    s.ok(
+        "a call naming a third route by its name, its route said, runs on that route's model, charged at its price",
+        r.status == 200 && by_id_tried(s, calls)? == [FALLBACK] && settled,
+        js.obj([("status", js.of(r.status)), ("tried", js.of(by_id_tried(s, calls)?)), ("entries", js.of(by_id_aig(api, owner_id).len() - before))]),
+    )
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    let r = api.signed(hand, "POST", MODEL_ROUTE, .Some(by_id_say("gpt-4o")))?
+    let said = "${r.message()}"
+    s.ok(
+        "an id no slot runs is refused (400), nothing charged or sent, naming the ids the route takes and none of its names",
+        r.status == 400 && [CHEAP, GLM, FALLBACK].all({ id => said.contains(id) }) && !said.contains("cheap") && by_id_tried(s, calls)?.is_empty() && by_id_aig(api, owner_id).len() == before,
+        r,
+    )
+    let r = api.call(fragment.e2e.api.Call { method: "POST", url: "${api.base}$MODEL_ROUTE", body: .Some(std.bytes.of_str("${e2e.said(by_id_say(GLM))}")), content_type: .Some("application/json"), keys: .Some(hand.clone()), extra: [("x-fragment-tier", "cheapest")], ..fragment.e2e.api.Call.default() })?
+    s.ok("a route said that is none is refused, naming the routes (400)", r.status == 400 && r.message().contains("x-fragment-tier names one of this deployment's routes: cheap, medium, ${fragment.e2e.THIRD_ROUTE}"), r)
+    let r = api.signed(hand, "GET", MODELS_ROUTE, .None)?
+    let listed: Vec<str> = seq.filter_map(js.items(js.at(r.body, "data")), { m => js.at(m, "id").as_str() })
+    s.ok(
+        "the route lists the ids it takes (GET /api/models/v1/models), OpenAI's list, each once, and nothing of where each runs",
+        r.status == 200 && js.at(r.body, "object") == js.text("list") && listed == [CHEAP, GLM, FALLBACK] && (js.array(js.at(r.body, "data")) is .Some(d) && d.all({ m => js.at(m, "object") == js.text("model") })) && !r.text.contains("workers_ai"),
+        r,
+    )
+    let r = api.signed(owner, "GET", MODELS_ROUTE, .None)?
+    s.ok("a person lists none: the route is an agent's", r.status == 403, r)
+
+}
+
+priv fn gate_waits_on_no_ledger_call(api: fragment.e2e.api.Api, hand: fragment.nip98.Keys) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(hand, "POST", MODEL_ROUTE, .Some(js.obj([
+    ("model", js.text("cheap")),
+    ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("quick"))])])),
+])))?
+}
+
+priv fn gate_waits_on_no_ledger_slow(api: fragment.e2e.api.Api, owner_id: str, ms: u64) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(owner_id)), ("op", js.text("slow")), ("ms", js.of(ms))])))?
+}
+
+priv fn gate_waits_on_no_ledger_aig(api: fragment.e2e.api.Api, owner_id: str) -> Vec<std.json.Value> needs { e2e.All } {
+    entries(api, owner_id, "aig:")
+}
+
+/// The gate (decision 62; docs/ledger.md, "The gate"): a paid call waits
+/// on no ledger in the common case. With the payer's ledger slowed to 10 s
+/// an answer (the `slow` lever), a call whose gate heard the payer within
+/// the minute answers at once; one whose gate must ask waits at most the
+/// gate's 1.5 s, then goes on (a ledger that does not answer refuses
+/// nothing); and both are charged once the ledger answers the queue.
+priv fn gate_waits_on_no_ledger(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, hand: fragment.nip98.Keys, owner_id: str) needs { e2e.All } fails { base.Oops } {
+    let before = gate_waits_on_no_ledger_aig(api, owner_id).len()
+    // the gate hears the owner now
+    let warm = gate_waits_on_no_ledger_call(api, hand)?
+    let slowed = gate_waits_on_no_ledger_slow(api, owner_id, 10_000)?
+    let quick = gate_waits_on_no_ledger_call(api, hand)?
+    forget_gate(api, owner_id)?
+    let cold = gate_waits_on_no_ledger_call(api, hand)?
+    // the ask beside it waits longer than the gate once did: kept when the slowed ledger answers
+    let learned = gate_hears(s, api, owner_id, "allowed")
+    // the queue's consumer waits on the slowed ledger, and its rows land after
+    let all = s.eventually(os.secs(90), { => gate_waits_on_no_ledger_aig(api, owner_id).len() == before + 3 })
+    let restored = gate_waits_on_no_ledger_slow(api, owner_id, 0)?
+    s.ok(
+        "with its payer's ledger slowed to 10 s an answer, a call whose gate heard the payer within the minute answers, asking nothing",
+        warm.status == 200 && slowed.status == 200 && quick.status == 200 && js.at(js.at(js.nth(js.at(quick.body, "choices"), 0), "message"), "content") == js.text("echo: quick"),
+        quick,
+    )
+    s.ok(
+        "one whose gate heard nothing answers, its ledger asked beside it, and that ledger's answer, 10 s late, is kept for the next call; every call is charged once the ledger answers",
+        cold.status == 200 && (learned || !s.one_isolate()) && all && restored.status == 200,
+        js.obj([("cold", js.of(cold.status)), ("learned", js.of(learned)), ("rows", js.of(gate_waits_on_no_ledger_aig(api, owner_id).len() - before))]),
+    )
+
+}
+
+priv fn cap_mid_stream_aig(api: fragment.e2e.api.Api, payer_id: str) -> Vec<std.json.Value> needs { e2e.All } {
+    entries(api, payer_id, "aig:")
+}
+
+/// A cap reached mid-stream (FIN-320: the gate off the call path): a
+/// payer's ledger refuses (its lending used up) while their agent's
+/// streamed call is held after its first delta, the gate cold. The stream
+/// still ends whole and is charged once at its usage; the refusal, heard
+/// beside it, stops the next call before its vendor call.
+priv fn cap_mid_stream(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, wait: u64) needs { e2e.All } fails { base.Oops } {
+    let payer = api.person()?
+    let payer_id = api.identity(payer)?
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(payer, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, payer)))])))?
+    if !(r.status == 200) { fail base.oops("an agent of the payer's: $r") }
+    let lent = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(payer_id)), ("op", js.text("paid-calls")), ("max", js.of(0i64))])))?
+    if !(lent.status == 200) { fail base.oops("the payer's lending: $lent") }
+    let before = cap_mid_stream_aig(api, payer_id).len()
+    forget_gate(api, payer_id)?
+    s.ai()?.pace_next([fragment.fakes.workers_ai.Pace { every_ms: 0, thinking: 0, hold_ms: 0 }])
+    s.ai()?.hold_streams()
+    let chat = js.obj([
+        ("model", js.text("cheap")),
+        ("stream", js.yes(true)),
+        ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("a long one"))])])),
+    ])
+    let ai = s.ai()?
+    let (streamed, taught) = scope {
+        let streaming = fork { api.signed(hand, "POST", MODEL_ROUTE, .Some(chat.clone()))? }
+        // the stream is held mid-way while the gate hears the refusal
+        let taught = gate_hears(s, api, payer_id, "refused")
+        ai.release_streams()
+        (std.tasks.Task.join(move streaming), taught)
+    }
+    let streamed = streamed?
+    let charged = s.eventually(wait, { => cap_mid_stream_aig(api, payer_id).len() == before + 1 })
+    let calls = s.ai()?.calls().len()
+    let next = api.signed(hand, "POST", MODEL_ROUTE, .Some(hello()))?
+    s.ok(
+        "a cap reached mid-stream: the stream, begun with its gate cold, ends whole ([DONE]) and is charged once; the refusal heard beside it stops the next call (402) before its vendor call",
+        streamed.status == 200 && streamed.text.contains("data: [DONE]") && taught && charged && next.status == 402 && s.ai()?.calls().len() == calls,
+        js.obj([("taught", js.of(taught)), ("charged", js.of(cap_mid_stream_aig(api, payer_id).len() - before)), ("next", js.of(next.body))]),
+    )
+
+}
+
+/// What a ledger has written (the `writes` lever): its rows since its
+/// activation began, as SQLite counts them, and whether it holds a head.
+priv fn writes(api: fragment.e2e.api.Api, identity: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(identity)), ("op", js.text("writes"))])))?
+    if !(r.status == 200 && js.at(r.body, "rows").as_u64().is_some()) { fail base.oops("the writes lever on $identity: $r") }
+    r.body
+}
+
+/// A read writes nothing (F14): a ledger's first call makes it, writing
+/// its head; after that its gate (`may-spend`) and its status read the
+/// head as last written and answer, writing no row, head or alarm. Its
+/// person has no fragment, so nothing of theirs is metered while it is
+/// counted, and is a guest, whose creates their ledger's gate refuses,
+/// asked each time (a create's gate keeps no answer).
+priv fn reads_write_nothing(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, operator: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let reader = api.person()?
+    let reader_id = api.identity(reader)?
+    let unmade = writes(api, reader_id)?
+    let first = ledger(api, reader)
+    let made = writes(api, reader_id)?
+    s.ok(
+        "a ledger's first call, a read of its status, makes it: its head written, a new person's default plan (a seat here)",
+        js.at(unmade, "head") == js.yes(false) && js.at(made, "head") == js.yes(true) && js.at(made, "rows").as_u64() > js.at(unmade, "rows").as_u64() && js.at(first, "plan") == js.text("seat"),
+        js.obj([("unmade", js.of(unmade)), ("made", js.of(made)), ("first", js.of(first))]),
+    )
+    let guest = api.signed(operator, "POST", "/api/ledger/$reader_id/plan", .Some(js.obj([("id", js.text("reader-guest")), ("plan", js.text("guest"))])))?
+    if !(guest.status == 200) { fail base.oops("the reader made a guest: $guest") }
+    let name = s.named(api, reader, "ledger-reader")?
+    let before = writes(api, reader_id)?
+    let answers: Vec<(u16, str, std.json.Value)> = []
+    // bounded: three of each
+    for _ in 0..3 {
+        let create = api.create(reader, name)?
+        answers.push((create.status, "${create.error()}", ledger(api, reader)))
+    }
+    let after = writes(api, reader_id)?
+    let refused = answers.all({ pair => let (status, error, _) = pair; status == 403 && error == "forbidden" })
+    let same = answers.all({ pair => let (_, _, read) = pair; read == answers[0].2 }) && js.at(answers[0].2, "plan") == js.text("guest")
+    s.ok(
+        "then its reads write nothing: three creates its gate refuses (`may-spend`) and three reads of its status leave every row as it was, each answering as the first",
+        refused && same && js.at(after, "rows") == js.at(before, "rows") && js.at(after, "head") == js.yes(true),
+        js.obj([
+            ("before", js.of(before)),
+            ("after", js.of(after)),
+            ("answers", js.of(answers.map({ pair => let (status, _, read) = pair; js.list([js.of(status), js.of(read)]) }))),
+        ]),
+    )
+    // its alarm lost (a sweep that failed, its retry unset too): the sweep
+    // rolls each month, and a month's credit pays a debt, so a read sets it
+    // again, as a change would
+    let lost = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(reader_id)), ("op", js.text("lose-alarm"))])))?
+    let without = writes(api, reader_id)?
+    let read = ledger(api, reader)
+    let with = writes(api, reader_id)?
+    s.ok(
+        "a ledger whose alarm was lost has it set again by its next read, so its sweep still rolls each month; the read answers as before",
+        lost.status == 200 && js.at(without, "alarm") == js.yes(false) && js.at(with, "alarm") == js.yes(true) && read == answers[0].2,
+        js.obj([("without", js.of(without)), ("with", js.of(with)), ("read", js.of(read))]),
+    )
+
+}
+
+priv fn racing_calls_call(api: fragment.e2e.api.Api, hand: fragment.nip98.Keys) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(hand, "POST", MODEL_ROUTE, .Some(hello()))?
+}
+
+priv fn racing_calls_aig(api: fragment.e2e.api.Api, payer_id: str) -> Vec<std.json.Value> needs { e2e.All } {
+    entries(api, payer_id, "aig:")
+}
+
+/// Two paid calls racing (F14: the gate reads, writing nothing): a
+/// payer's agent's two model calls at once, the gate cold, the payer's
+/// ledger asked beside each, are each charged once, and the balance moves
+/// by both charges and nothing else.
+priv fn racing_calls(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, wait: u64) needs { e2e.All } fails { base.Oops } {
+    let payer = api.person()?
+    let payer_id = api.identity(payer)?
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(payer, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, payer)))])))?
+    if !(r.status == 200) { fail base.oops("an agent of the payer's: $r") }
+    let before = ledger(api, payer)
+    forget_gate(api, payer_id)?
+    let (a, b) = scope {
+        let a = fork { racing_calls_call(api, hand)? }
+        let b = fork { racing_calls_call(api, hand)? }
+        (std.tasks.Task.join(move a), std.tasks.Task.join(move b))
+    }
+    let (a, b) = (a?, b?)
+    let both = s.eventually(wait, { => racing_calls_aig(api, payer_id).len() == 2 })
+    let charges: Vec<i64> = seq.filter_map(racing_calls_aig(api, payer_id), charged)
+    let after = ledger(api, payer)
+    s.ok(
+        "two paid calls racing, the gate cold and the payer's ledger asked beside each: each is charged once, and the balance moves by both charges and nothing else",
+        a.status == 200
+            && b.status == 200
+            && both
+            && charges.len() == 2
+            && charges.all({ c => c > 0 })
+            && m(before, "balanceMicros") - m(after, "balanceMicros") == charges.fold(0, { sum, x => sum + x }),
+        js.obj([
+            ("calls", js.list([js.of(a.status), js.of(b.status)])),
+            ("charges", js.of(charges)),
+            ("before", js.of(before)),
+            ("after", js.of(after)),
+        ]),
+    )
+
+}
+
+priv fn fallback_chat(stream: bool) -> std.json.Value {
+    js.obj([
+    ("model", js.text("cheap")),
+    ("stream", js.of(stream)),
+    ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hello"))])])),
+])
+}
+
+priv fn fallback_aig(api: fragment.e2e.api.Api, owner_id: str) -> Vec<std.json.Value> needs { e2e.All } {
+    entries(api, owner_id, "aig:")
+}
+
+priv fn fallback_tried(s: fragment.e2e.Suite, from: u64) -> Vec<str> needs { e2e.All } fails { base.Oops } {
+    seq.map(s.ai()?.calls()[from..], { c => c.model.clone() })
+}
+
+// a runtime's own switch when its model stalls (Hermes' `fallback_providers`): the route's `fallback`
+priv fn fallback_named(stream: bool) -> std.json.Value {
+    js.obj([
+    ("model", js.text("fallback")),
+    ("stream", js.of(stream)),
+    ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hello"))])])),
+])
+}
+
+/// The route's fallback (Paul, 2026-10-08): a call whose model fails before
+/// answering (Workers AI's 502 "could not route request to AI model", as
+/// GLM-5.3 Flash answered every call for five minutes on 2026-10-09) is
+/// made once more, the same, on the fallback model, Inkling 2 Small, and
+/// charged once at the fallback's prices; when the fallback fails too, its
+/// failure is the call's, after two tries and no more, and nothing is
+/// charged; a refusal of the request is never tried again.
+priv fn fallback(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, hand: fragment.nip98.Keys, owner_id: str, wait: u64) needs { e2e.All } fails { base.Oops } {
+    s.ai()?.down([CHEAP])
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 60, cached: 0, completion: 25 }])
+    let r = api.signed(hand, "POST", MODEL_ROUTE, .Some(fallback_chat(false)))?
+    let made = s.ai()?.calls()[calls..].to_vec()
+    let fell = charge(tokens(FALLBACK, 60, 0, 25))?
+    let settled = s.eventually(wait, { =>
+        let new = fallback_aig(api, owner_id)
+        new.len() == before + 1 && new.filter({ e => charged(e) == .Some(fell) }).len() == 1
+    })
+    s.ok(
+        "a call whose model is down is made once more, the same, on the fallback model (Inkling 2 Small), which answers it",
+        r.status == 200
+            && js.at(js.at(js.nth(js.at(r.body, "choices"), 0), "message"), "content") == js.text("echo: hello")
+            && fallback_tried(s, calls)? == [CHEAP, FALLBACK]
+            && made.len() == 2
+            && made[0].body == made[1].body
+            && made[0].metadata == made[1].metadata,
+        js.obj([("status", js.of(r.status)), ("answer", js.of(r.body)), ("tried", js.of(fallback_tried(s, calls)?))]),
+    )
+    s.ok("charged once, from the fallback's usage, at its prices", settled, js.obj([("charge", js.of(fell)), ("entries", js.of(fallback_aig(api, owner_id)))]))
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 40, cached: 10, completion: 30 }])
+    let r = api.signed(hand, "POST", MODEL_ROUTE, .Some(fallback_chat(true)))?
+    let last = (seq.last(seq.filter_map(seq.filter_map(r.text.lines(), { l => (try l.strip_prefix("data: ")).ok() }).filter({ d => d != "[DONE]" }), { d => (try js.parse(d)).ok() })) ?? std.json.Value.Null)
+    let streamed = charge(tokens(FALLBACK, 30, 10, 30))?
+    let settled = s.eventually(wait, { => fallback_aig(api, owner_id).len() == before + 1 && fallback_aig(api, owner_id).any({ e => charged(e) == .Some(streamed) }) })
+    s.ok(
+        "a streamed call falls back the same, streams the fallback's answer in OpenAI's shape, and is charged from its last usage at its prices",
+        r.status == 200 && js.at(last, "choices") == js.list([]) && js.at(js.at(last, "usage"), "completion_tokens") == js.of(30i64) && fallback_tried(s, calls)? == [CHEAP, FALLBACK] && settled,
+        js.obj([("status", js.of(r.status)), ("tried", js.of(fallback_tried(s, calls)?)), ("entries", js.of(fallback_aig(api, owner_id).len() - before))]),
+    )
+    s.ai()?.down([CHEAP, FALLBACK])
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    let r = api.signed(hand, "POST", MODEL_ROUTE, .Some(fallback_chat(false)))?
+    s.ai()?.down([])
+    s.ok(
+        "when the fallback is down too, its 502 is the call's, after two tries and no more, and nothing is charged",
+        r.status == 502 && r.text.contains("could not route request to AI model") && fallback_tried(s, calls)? == [CHEAP, FALLBACK] && fallback_aig(api, owner_id).len() == before,
+        js.obj([("status", js.of(r.status)), ("answer", js.of(r.text)), ("tried", js.of(fallback_tried(s, calls)?))]),
+    )
+    let calls = s.ai()?.calls().len()
+    s.ai()?.fail_next([400])
+    let r = api.signed(hand, "POST", MODEL_ROUTE, .Some(fallback_chat(false)))?
+    s.ok("a refusal of the request (400) is the call's: the fallback is not asked", r.status == 400 && fallback_tried(s, calls)? == [CHEAP], js.obj([("status", js.of(r.status)), ("tried", js.of(fallback_tried(s, calls)?))]))
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 30, cached: 0, completion: 10 }])
+    let r = api.signed(hand, "POST", MODEL_ROUTE, .Some(fallback_named(false)))?
+    let priced = charge(tokens(FALLBACK, 30, 0, 10))?
+    let settled = s.eventually(wait, { => fallback_aig(api, owner_id).len() == before + 1 && fallback_aig(api, owner_id).any({ e => charged(e) == .Some(priced) }) })
+    s.ok(
+        "`fallback` names the deployment's fallback model (a runtime's switch when its model stalls), and is charged at its prices",
+        r.status == 200 && js.at(js.at(js.nth(js.at(r.body, "choices"), 0), "message"), "content") == js.text("echo: hello") && fallback_tried(s, calls)? == [FALLBACK] && settled,
+        js.obj([("status", js.of(r.status)), ("tried", js.of(fallback_tried(s, calls)?)), ("entries", js.of(fallback_aig(api, owner_id).len() - before))]),
+    )
+    s.ai()?.down([FALLBACK])
+    let calls = s.ai()?.calls().len()
+    let r = api.signed(hand, "POST", MODEL_ROUTE, .Some(fallback_named(false)))?
+    s.ai()?.down([])
+    s.ok("and has no fallback of its own: its model's 502 is the call's, after one try", r.status == 502 && fallback_tried(s, calls)? == [FALLBACK], js.obj([("status", js.of(r.status)), ("tried", js.of(fallback_tried(s, calls)?))]))
+
+}
+
+/// An image of about `bytes` as a `data:` URL: a PNG's head (1×1), then
+/// filler, as the Workers AI fake reads it.
+priv fn png_url(bytes: u64) -> str {
+    let png: Vec<u8> = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15,
+        0xc4, 0x89,
+    ]
+    let head = "data:image/png;base64,"
+    // base64 is 4 characters for every 3 bytes
+    let raw = std.num.max((bytes.saturating_sub(head.len()) / 4 * 3), png.len())
+    // bounded by `raw`, never under its head
+    while png.len() < raw { png.push(0) }
+    "$head${base64.encode(png)}"
+}
+
+priv fn vision_look(url: str) -> std.json.Value {
+    js.obj([
+    ("model", js.text("vision")),
+    ("messages", js.list([js.obj([
+        ("role", js.text("user")),
+        ("content", js.list([js.obj([("type", js.text("text")), ("text", js.text("what is on this screen?"))]), js.obj([("type", js.text("image_url")), ("image_url", js.obj([("url", js.of(url))]))])])),
+    ])])),
+])
+}
+
+priv fn vision_aig(api: fragment.e2e.api.Api, owner_id: str) -> Vec<std.json.Value> needs { e2e.All } {
+    entries(api, owner_id, "aig:")
+}
+
+/// The model route's `vision` (Paul, 2026-10-05): the deployment's vision
+/// model, DeepSeek V4.1 Flash unless its config names another, for a runtime's
+/// calls about an image (Hermes' screenshots: the hermes lane drives one),
+/// metered on the payer's ledger as any call; and a call as large as
+/// Hermes' shrunk screenshot fits the route, one past its cap refused
+/// before anything is reserved or sent. Its payer is a person of its own,
+/// whose credit covers the large call's worst case (its bytes as tokens).
+priv fn vision(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, wait: u64) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let owner_id = api.identity(owner)?
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, owner)))])))?
+    if !(r.status == 200) { fail base.oops("an agent of the owner's: $r") }
+    let owner_id = owner_id
+    let route = MODEL_ROUTE
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    let small = png_url(256)
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 1_200, cached: 0, completion: 40 }])
+    let r = api.signed(hand, "POST", route, .Some(vision_look(small)))?
+    let call = s.ai()?.calls().get_view(calls)
+    let shown = (call is .Some(c) && c.model == VISION && c.body.get_view("model").is_none() && js.at(js.at(js.nth(js.at(js.nth(js.at(c.body, "messages"), 0), "content"), 1), "image_url"), "url") == js.of(small))
+    let priced = charge(tokens(VISION, 1_200, 0, 40))?
+    let settled = s.eventually(wait, { => vision_aig(api, owner_id).len() == before + 1 && vision_aig(api, owner_id).any({ e => charged(e) == .Some(priced) }) })
+    s.ok(
+        "`vision` runs the deployment's vision model (DeepSeek V4.1 Flash by default), the image as it was sent, and is charged on its payer's ledger",
+        r.status == 200 && shown && settled,
+        js.obj([
+            ("status", js.of(r.status)),
+            ("model", js.of(call.map({ move c => c.model.clone() }))),
+            ("entries", js.of(vision_aig(api, owner_id).len() - before)),
+        ]),
+    )
+    let r = api.signed(hand, "POST", route, .Some(js.obj([("model", js.text("medium")), ("messages", js.of(js.at(vision_look(small), "messages")))])))?
+    s.ok("an image sent to the medium tier is the model's refusal (GLM-5.3 reads none), passed through", r.status == 400 && r.text.contains("takes no image input"), r)
+    s.ai()?.down([VISION])
+    let calls = s.ai()?.calls().len()
+    let r = api.signed(hand, "POST", route, .Some(vision_look(small)))?
+    s.ai()?.down([])
+    s.ok(
+        "`vision` has no fallback (DeepSeek reads no images): its model's 502 is the call's, after one try",
+        r.status == 502 && s.ai()?.calls().len() == calls + 1,
+        js.obj([("status", js.of(r.status)), ("calls", js.of(s.ai()?.calls().len() - calls))]),
+    )
+
+    // Hermes shrinks a screenshot a call refused as too large to 5 MiB of
+    // data URL and tries once more: that call fits
+    let (calls, charged) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    let shrunk = png_url(fragment.core.models.IMAGE_DATA_URL_MAX_BYTES)
+    let r = api.signed(hand, "POST", route, .Some(vision_look(shrunk)))?
+    let made = s.ai()?.calls()
+    let sent: Option<u64> = match made.get_view(calls) {
+        .Some(c) => .Some(js.at(js.at(js.nth(js.at(js.nth(js.at(c.body, "messages"), 0), "content"), 1), "image_url"), "url").as_str().map_or(0u64, { move x => x.len() })),
+        .None => .None,
+    }
+    s.ok(
+        "a call carrying Hermes' shrunk screenshot (${shrunk.len()} bytes of image) fits the route and reaches the model whole",
+        r.status == 200 && sent == .Some(shrunk.len()),
+        js.obj([("status", js.of(r.status)), ("sent", js.of(sent)), ("message", js.of(r.message()))]),
+    )
+    // its charge lands through the ledger's queue after its answer (on celld
+    // more than a second after): the count the next call is held to is
+    // taken once it has landed
+    let landed = s.eventually(wait, { => vision_aig(api, owner_id).len() == charged + 1 })
+    let (calls, before) = (s.ai()?.calls().len(), vision_aig(api, owner_id).len())
+    if !(landed) { fail base.oops("the shrunk call's charge lands: $before rows, $charged before it") }
+    let over = png_url(fragment.core.models.MODEL_BODY_MAX_BYTES + 1024)
+    let sent = (try api.signed(hand, "POST", route, .Some(vision_look(over))))
+    let untouched = s.ai()?.calls().len() == calls && vision_aig(api, owner_id).len() == before
+    over_cap(mut s, "one past the route's cap is refused, 413, nothing charged or sent", sent, untouched)?
+}
+
+/// A body past a route's cap: refused, 413, with nothing charged or sent
+/// (`untouched`). celld answers the 413 from the declared length at once
+/// and closes the connection on the body it never read, so this client's
+/// upload breaks before it reads the answer (docs/self-host.md, found 31):
+/// there, the 413 is a skip, and nothing charged or sent still a check.
+priv fn over_cap(mut s: fragment.e2e.Suite, label: str, sent: Result<fragment.e2e.api.Reply, base.Oops>, untouched: bool) needs { e2e.All } fails { base.Oops } {
+    match sent {
+        .Ok(r) => s.ok(label, r.status == 413 && untouched, js.obj([("status", js.of(r.status)), ("message", js.of(r.message()))])),
+        .Err(e) if s.on_celld() => {
+            s.skip(label, "celld closes the connection under the upload it refused, so this client never reads its 413 (docs/self-host.md, found 31)")
+            s.ok("$label: nothing charged or sent", untouched, "$e")
+        }
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// A transcription's form, as OpenAI's SDKs write it: each field, then the
+/// audio as `file`.
+priv fn transcription_form(fields: [(str, str)], audio: [u8]) -> Vec<u8> {
+    let b = "e2e-form-77aa"
+    let body: Vec<u8> = []
+    for (name, value) in fields {
+        body.append_cloned(std.bytes.of_str("--$b\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n"))
+    }
+    body.append_cloned(std.bytes.of_str("--$b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"memo.wav\"\r\nContent-Type: audio/wav\r\n\r\n"))
+    body.append_cloned(audio.to_vec())
+    body.append_cloned(std.bytes.of_str("\r\n--$b--\r\n"))
+    body
+}
+
+/// A transcription, signed by `keys`: the form's fields and its audio.
+pub fn transcription_call(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, fields: [(str, str)], audio: [u8]) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call {
+        method: "POST",
+        url: "${api.base}$TRANSCRIBE_ROUTE",
+        body: .Some(transcription_form(fields, audio)),
+        content_type: .Some("multipart/form-data; boundary=e2e-form-77aa"),
+        keys: .Some(keys.clone()),
+        ..fragment.e2e.api.Call.default()
+    })?
+}
+
+priv fn decisions_route_aig(api: fragment.e2e.api.Api, owner_id: str) -> Vec<std.json.Value> needs { e2e.All } {
+    entries(api, owner_id, "aig:")
+}
+
+priv fn decisions_route_settled_at(api: fragment.e2e.api.Api, owner_id: str, charge: i64) -> bool needs { e2e.All } {
+    decisions_route_aig(api, owner_id).any({ e => charged(e) == .Some(charge) })
+}
+
+/// The model route's decisions (docs/api.md, Models): an agent's `POST
+/// /api/models/v1/decide`, a job's `ai.decide` input with its media
+/// inline, on the Clef family, its owner paying: charged after it at the
+/// input tokens it counted, answered as the step is; refused before
+/// anything is sent when it is no decision the route takes; the model's
+/// refusal passed through and charged nothing; a malformed answer charged,
+/// and 502; never a person's. Its payer is a person of its own.
+priv fn decisions_route(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, wait: u64) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let owner_id = api.identity(owner)?
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, owner)))])))?
+    if !(r.status == 200) { fail base.oops("an agent of the owner's: $r") }
+    let owner_id = owner_id
+    let snack = js.obj([("snack", js.obj([("type", js.text("predicate")), ("instructions", js.text("Is it a snack?"))]))])
+    let asked = js.obj([("input", js.text("kale chips")), ("questions", js.of(snack))])
+    s.ai()?.clear_script()
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 400, cached: 0, completion: 0 }])
+    let r = api.signed(hand, "POST", DECIDE_ROUTE, .Some(asked.clone()))?
+    let call = s.ai()?.calls().get_view(calls)
+    let priced = charge(tokens(fragment.core.decide.Model.ClefFlash.id(), 400, 0, 0))?
+    let settled = s.eventually(wait, { => decisions_route_aig(api, owner_id).len() == before + 1 && decisions_route_settled_at(api, owner_id, priced) })
+    s.ok(
+        "an agent's decision runs clef-flash unless named, answers as the step does ({model, answers, usage}), and is charged on its owner's ledger at its input tokens",
+        r.status == 200 && js.at(r.body, "model") == js.of(fragment.core.decide.Model.ClefFlash.id()) && js.at(js.at(r.body, "answers"), "snack") == js.obj([("type", js.text("predicate")), ("probability", std.json.Value.from_f64(0.5))])
+            && (call is .Some(c) && c.model == fragment.core.decide.Model.ClefFlash.id() && js.at(c.body, "state") == js.text("kale chips") && c.authorization.is_none()) && settled,
+        js.obj([("status", js.of(r.status)), ("answer", js.of(r.body)), ("entries", js.of(decisions_route_aig(api, owner_id)))]),
+    )
+    let memo = "data:audio/wav;base64,${base64.encode(fragment.fakes.workers_ai.spoken_wav("is this a snack", 1))}"
+    let heard = js.obj([
+        ("model", js.text("clef-omni")),
+        ("input", js.text("a voice memo")),
+        ("questions", js.of(snack)),
+        ("media", js.list([js.obj([("data", js.of(memo))])])),
+    ])
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    s.ai()?.set_usage([fragment.fakes.workers_ai.Used { prompt: 900, cached: 0, completion: 0 }])
+    let r = api.signed(hand, "POST", DECIDE_ROUTE, .Some(heard))?
+    let call = s.ai()?.calls().get_view(calls)
+    let priced = charge(tokens(fragment.core.decide.Model.ClefOmni.id(), 900, 0, 0))?
+    let settled = s.eventually(wait, { => decisions_route_aig(api, owner_id).len() == before + 1 && decisions_route_settled_at(api, owner_id, priced) })
+    s.ok(
+        "a voice memo inline is heard on clef-omni, at its price",
+        r.status == 200 && js.at(r.body, "model") == js.of(fragment.core.decide.Model.ClefOmni.id()) && (call is .Some(c) && c.model == fragment.core.decide.Model.ClefOmni.id() && js.at(c.body, "audio") == js.list([js.of(memo)])) && settled,
+        js.obj([("status", js.of(r.status)), ("answer", js.of(r.body))]),
+    )
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    let refused: Vec<(bool, u16, str)> = []
+    for (body, why) in [
+        (js.obj([
+            ("input", js.text("a voice memo")),
+            ("questions", js.of(snack)),
+            ("media", js.list([js.obj([("data", js.of(memo))])])),
+        ]), "clef-omni alone"),
+        (js.obj([
+            ("input", js.text("chips")),
+            ("questions", js.of(snack)),
+            ("media", js.list([js.obj([("sha256", js.of(std.text.repeat("a", 64))), ("type", js.text("image/png"))])])),
+        ]), "carries its media inline"),
+        (js.obj([("model", js.text("cheap")), ("input", js.text("chips")), ("questions", js.of(snack))]), "model is one of"),
+        (js.obj([("state", js.text("chips")), ("questions", js.of(snack))]), "and nothing else"),
+    ] {
+        let r = api.signed(hand, "POST", DECIDE_ROUTE, .Some(body.clone()))?
+        refused.push((r.status == 400 && r.message().contains(why), r.status, "${r.message()}"))
+    }
+    s.ok(
+        "audio for clef-flash, a blob (an agent's media is inline), a model no Clef's, and the provider's own names are refused, 400, saying why, nothing charged or sent",
+        refused.all({ pair => let (ok, _, _) = pair; ok }) && s.ai()?.calls().len() == calls && decisions_route_aig(api, owner_id).len() == before,
+        "${e2e.debug(refused)}",
+    )
+    s.ai()?.fail_next([400])
+    let r = api.signed(hand, "POST", DECIDE_ROUTE, .Some(asked.clone()))?
+    s.ok("the model's refusal is passed through, and nothing is charged", r.status == 400 && decisions_route_aig(api, owner_id).len() == before, js.obj([("status", js.of(r.status)), ("entries", js.of(decisions_route_aig(api, owner_id)))]))
+    s.ai()?.decide_next([js.obj([("answers", js.obj([])), ("usage", js.obj([("input_tokens", js.of(300i64))]))])])
+    let r = api.signed(hand, "POST", DECIDE_ROUTE, .Some(asked.clone()))?
+    let priced = charge(tokens(fragment.core.decide.Model.ClefFlash.id(), 300, 0, 0))?
+    let settled = s.eventually(wait, { => decisions_route_aig(api, owner_id).len() == before + 1 && decisions_route_settled_at(api, owner_id, priced) })
+    s.ok("an answer that does not answer what was asked is 502, and charged: it was paid for", r.status == 502 && r.message().contains("question set") && settled, js.obj([("status", js.of(r.status)), ("message", js.of(r.message()))]))
+    let r = api.signed(owner, "POST", DECIDE_ROUTE, .Some(asked))?
+    s.ok("a person does not call it (an agent does, for whom its owner pays)", r.status == 403, r)
+
+}
+
+priv fn embeddings_route_aig(api: fragment.e2e.api.Api, owner_id: str) -> Vec<std.json.Value> needs { e2e.All } {
+    entries(api, owner_id, "aig:")
+}
+
+priv fn embeddings_route_settled_at(api: fragment.e2e.api.Api, owner_id: str, charge: i64) -> bool needs { e2e.All } {
+    embeddings_route_aig(api, owner_id).any({ e => charged(e) == .Some(charge) })
+}
+
+priv fn embeddings_route_dot(a: [f32], b: [f32]) -> f32 {
+    seq.zip(a, b).map({ pair => let (x, y) = pair; x * y }).fold(-0.0, { sum, x => sum + x })
+}
+
+/// The model route's embeddings (fragment_core::embed): OpenAI's shape on
+/// the deployment's embeddings slot, BGE-M3 on Workers AI unnamed (the
+/// fake's vectors: words hashed), each unit length, its answer naming its
+/// space; charged on the agent's owner's ledger after it, at the input
+/// tokens counted from what it sent (Workers AI reports none); refused
+/// past its bounds before anything is sent or charged, its model's own
+/// refusal passed through uncharged, and refused for a person.
+priv fn embeddings_route(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, wait: u64) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let owner_id = api.identity(owner)?
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, owner)))])))?
+    if !(r.status == 200) { fail base.oops("an agent of the owner's: $r") }
+    let owner_id = owner_id
+    let texts = ["the harbour lantern audit", "an audit of the harbour lantern", "quarterly tax forms"]
+    s.ai()?.clear_script()
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    let r = api.signed(hand, "POST", EMBEDDINGS_ROUTE, .Some(js.obj([("input", js.all(texts)), ("model", js.text("embeddings"))])))?
+    let call = s.ai()?.calls().get_view(calls)
+    let vectors: Vec<Vec<f32>> = js.items(js.at(r.body, "data")).map({ d => seq.filter_map(js.items(js.at(d, "embedding")), { v => v.as_f64() }).map({ x => x.to_f32() }) })
+    let theirs = vectors.len() == texts.len() && seq.zip(vectors, texts).all({ pair => let (v, t) = pair; v.len() == fragment.fakes.workers_ai.EMBEDDING_DIMENSIONS && embeddings_route_dot(v, fragment.fakes.workers_ai.embedding(t, fragment.fakes.workers_ai.EMBEDDING_DIMENSIONS)) > 0.9999 })
+    let near = theirs && embeddings_route_dot(vectors[0], vectors[1]) > embeddings_route_dot(vectors[0], vectors[2])
+    let counted = fragment.core.embed.estimated_tokens(texts)
+    let priced = charge(tokens(fragment.core.embed.MODEL_DEFAULT, counted, 0, 0))?
+    let settled = s.eventually(wait, { => embeddings_route_aig(api, owner_id).len() == before + 1 && embeddings_route_settled_at(api, owner_id, priced) })
+    s.ok(
+        "an agent's embeddings run on BGE-M3 unless the deployment names another, come back unit length in order, named by their space, and are charged on its owner's ledger at the tokens counted from what it sent",
+        r.status == 200 && theirs && near && js.at(r.body, "space") == js.obj([("model", js.of(fragment.core.embed.MODEL_DEFAULT)), ("dimensions", js.of(1024i64)), ("version", .Null)]) && js.at(js.at(r.body, "usage"), "prompt_tokens") == js.of(counted)
+            && (call is .Some(c) && c.model == fragment.core.embed.MODEL_DEFAULT && js.of(c.body) == js.obj([("text", js.all(texts))]) && c.authorization.is_none()) && settled,
+        js.obj([
+            ("status", js.of(r.status)),
+            ("space", js.of(js.at(r.body, "space"))),
+            ("usage", js.of(js.at(r.body, "usage"))),
+            ("entries", js.of(embeddings_route_aig(api, owner_id))),
+        ]),
+    )
+    let r = api.signed(hand, "POST", EMBEDDINGS_ROUTE, .Some(js.obj([("input", js.text("the harbour lantern audit")), ("encoding_format", js.text("base64"))])))?
+    let bytes = (js.at(js.nth(js.at(r.body, "data"), 0), "embedding").as_str().and_then({ move b => (try base64.decode(b)).ok() }) ?? [])
+    let decoded: Vec<f32> = seq.map(seq.range(0, bytes.len() / 4), { i => f32.from_bits(nums.from_be([bytes[i * 4 + 3], bytes[i * 4 + 2], bytes[i * 4 + 1], bytes[i * 4]]).to_u32()) })
+    s.ok(
+        "base64, as OpenAI's SDKs ask, is each vector's little-endian float32s",
+        r.status == 200 && decoded.len() == fragment.fakes.workers_ai.EMBEDDING_DIMENSIONS && embeddings_route_dot(decoded, fragment.fakes.workers_ai.embedding(texts[0], fragment.fakes.workers_ai.EMBEDDING_DIMENSIONS)) > 0.9999,
+        js.obj([("status", js.of(r.status)), ("bytes", js.of(bytes.len()))]),
+    )
+    // its charge lands before the refusals are counted: a ledger's queue
+    // may take longer than `quiet`'s second to deliver it (celld's does)
+    s.eventually(wait, { => embeddings_route_aig(api, owner_id).len() == before + 2 })
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    let refused: Vec<(bool, u16, str)> = []
+    for (body, why) in [
+        (js.obj([("input", js.of(seq.repeat("x", fragment.core.embed.INPUTS_MAX + 1)))]), "1 to 100 inputs"),
+        // 1,400 bytes of numbers: BGE-M3 reads 773 tokens, the bound 1,403
+        (js.obj([("input", js.list([js.text("ok"), js.of(std.text.repeat("1,2,3,4,5,6,7,8,9,0\n", 70))]))]), "input 1 may be 1403 tokens, past the embeddings slot's 512"),
+        (js.obj([("input", js.list([js.text(" ")]))]), "has no embedding"),
+        (js.obj([("input", js.list([js.of(1i64), js.of(2i64)]))]), "token arrays are not taken"),
+        (js.obj([("input", js.text("x")), ("dimensions", js.of(256i64))]), "not cut to 256"),
+        (js.obj([("input", js.text("x")), ("model", js.text("cheap"))]), "model is embeddings"),
+    ] {
+        let r = api.signed(hand, "POST", EMBEDDINGS_ROUTE, .Some(body.clone()))?
+        refused.push((r.status == 400 && r.message().contains(why), r.status, "${r.message()}"))
+    }
+    s.ok(
+        "too many inputs, one past the slot's window (nothing is cut), an empty one, tokens for text, another length and a chat model are refused, 400, saying why, nothing sent or charged",
+        refused.all({ pair => let (ok, _, _) = pair; ok }) && s.ai()?.calls().len() == calls && embeddings_route_aig(api, owner_id).len() == before,
+        "${e2e.debug(refused)}",
+    )
+    s.ai()?.fail_next([429])
+    let r = api.signed(hand, "POST", EMBEDDINGS_ROUTE, .Some(js.obj([("input", js.text("x"))])))?
+    s.ok("the model's refusal is passed through, and nothing is charged", r.status == 429 && embeddings_route_aig(api, owner_id).len() == before, js.obj([("status", js.of(r.status)), ("entries", js.of(embeddings_route_aig(api, owner_id)))]))
+    let r = api.signed(owner, "POST", EMBEDDINGS_ROUTE, .Some(js.obj([("input", js.text("x"))])))?
+    s.ok("a person does not call it (an agent does, for whom its owner pays)", r.status == 403, r)
+
+}
+
+priv fn transcription_aig(api: fragment.e2e.api.Api, owner_id: str) -> Vec<std.json.Value> needs { e2e.All } {
+    entries(api, owner_id, "aig:")
+}
+
+// Workers AI short of capacity a moment: asked once more, the memo is heard, and charged once
+priv fn transcription_heard_n(heard: i64, api: fragment.e2e.api.Api, owner_id: str) -> u64 needs { e2e.All } {
+    transcription_aig(api, owner_id).filter({ e => charged(e) == .Some(heard) }).len()
+}
+
+/// The model route's transcriptions (decision 9: a voice memo is one the
+/// agent transcribes itself): OpenAI's multipart shape, `model` `whisper`,
+/// Workers AI's Whisper (the fake reads a memo's words from it), metered on
+/// the agent's owner's ledger at Workers AI's 46.63 neurons a minute of
+/// audio, charged after it at what it heard; refused past its 10 MiB,
+/// nothing charged or sent, and for a person. Its payer is a person of its
+/// own.
+priv fn transcription(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, wait: u64) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let owner_id = api.identity(owner)?
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, owner)))])))?
+    if !(r.status == 200) { fail base.oops("an agent of the owner's: $r") }
+    let owner_id = owner_id
+    let memo = fragment.fakes.workers_ai.spoken_wav("hello from a voice memo", 3)
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    let r = transcription_call(api, hand, [("model", "whisper"), ("response_format", "json")], memo)?
+    let call = s.ai()?.calls().get_view(calls)
+    let sent = (call is .Some(c) &&
+        c.model == fragment.fakes.workers_ai.TRANSCRIBE_MODEL && js.at(c.body, "audio") == js.of(base64.encode(memo)) && js.at(c.body, "task") == js.text("transcribe") && js.at(c.body, "vad_filter") == js.yes(true) && c.body.get_view("language").is_none() && c.authorization.is_none())
+    let heard = charge(fragment.core.price.usage.Usage.Neurons { milli: 2_332 })?
+    let settled = s.eventually(wait, { => transcription_aig(api, owner_id).len() == before + 1 && transcription_aig(api, owner_id).any({ e => charged(e) == .Some(heard) }) })
+    s.ok(
+        "a transcription is OpenAI's shape on Workers AI's Whisper (the audio as it came, its voice-activity filter on, no language: Whisper detects it), charged at the 3 s it heard",
+        r.status == 200 && js.of(r.body) == js.obj([("text", js.text("hello from a voice memo"))]) && sent && settled,
+        js.obj([
+            ("status", js.of(r.status)),
+            ("answer", js.of(r.text)),
+            ("model", js.of(call.map({ move c => c.model.clone() }))),
+            ("entries", js.of(transcription_aig(api, owner_id))),
+        ]),
+    )
+    let r = transcription_call(api, hand, [("model", "whisper"), ("response_format", "text"), ("language", "de")], memo)?
+    let asked = seq.last(s.ai()?.calls()).map({ move c => js.at(c.body, "language").clone() })
+    s.ok(
+        "asked for text, it answers the text alone; a language it was told reaches Whisper",
+        r.status == 200 && r.text == "hello from a voice memo" && asked == .Some(js.text("de")) && (r.headers.get("content-type") is .Some(t) && t.starts_with("text/plain")),
+        js.obj([("status", js.of(r.status)), ("answer", js.of(r.text)), ("language", js.of(asked))]),
+    )
+    // its charge lands before the refusals are counted: a ledger's queue
+    // may take longer than `quiet`'s second to deliver it (celld's does)
+    s.eventually(wait, { => transcription_aig(api, owner_id).len() == before + 2 })
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    let over = Vec.zeroed_u8(fragment.core.transcribe.AUDIO_MAX_BYTES + 1)
+    let sent = (try transcription_call(api, hand, [("model", "whisper")], over))
+    let untouched = s.ai()?.calls().len() == calls && transcription_aig(api, owner_id).len() == before
+    over_cap(mut s, "audio past 10 MiB is refused, 413, nothing charged or sent", sent, untouched)?
+    let r = transcription_call(api, hand, [("model", "whisper-1")], memo)?
+    let r2 = api.signed(hand, "POST", TRANSCRIBE_ROUTE, .Some(js.obj([("model", js.text("whisper"))])))?
+    s.ok(
+        "a model other than `whisper`, or a body that is no form, is refused, saying why, nothing charged",
+        r.status == 400 && r.message().contains("whisper") && r2.status == 400 && r2.message().contains("multipart") && s.ai()?.calls().len() == calls && transcription_aig(api, owner_id).len() == before,
+        js.obj([("model", js.of(r.message())), ("json", js.of(r2.message()))]),
+    )
+    s.ai()?.fail_next([400])
+    let r = transcription_call(api, hand, [("model", "whisper")], memo)?
+    s.ok(
+        "Whisper's refusal is passed through, sent once, and nothing is charged",
+        r.status == 400 && s.ai()?.calls().len() == calls + 1 && transcription_aig(api, owner_id).len() == before,
+        js.obj([("status", js.of(r.status)), ("calls", js.of(s.ai()?.calls().len() - calls)), ("entries", js.of(transcription_aig(api, owner_id)))]),
+    )
+    let (calls, before, was) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"), transcription_heard_n(heard, api, owner_id))
+    s.ai()?.fail_next([429])
+    let r = transcription_call(api, hand, [("model", "whisper"), ("response_format", "json")], memo)?
+    let settled = s.eventually(wait, { => transcription_aig(api, owner_id).len() == before + 1 && transcription_heard_n(heard, api, owner_id) == was + 1 })
+    s.ok(
+        "a transcription Workers AI refuses for capacity (429) is asked once more, heard, and charged once",
+        r.status == 200 && js.of(r.body) == js.obj([("text", js.text("hello from a voice memo"))]) && s.ai()?.calls().len() == calls + 2 && settled,
+        js.obj([
+            ("status", js.of(r.status)),
+            ("answer", js.of(r.text)),
+            ("calls", js.of(s.ai()?.calls().len() - calls)),
+            ("entries", js.of(transcription_aig(api, owner_id))),
+        ]),
+    )
+    let (calls, before) = (s.ai()?.calls().len(), quiet(api, owner_id, "aig:"))
+    s.ai()?.fail_next([503, 429])
+    let r = transcription_call(api, hand, [("model", "whisper")], memo)?
+    let after = r.headers.get("retry-after").map({ move x => "$x" })
+    s.ok(
+        "refused twice, the second refusal is passed on with a retry-after, and nothing is charged",
+        r.status == 429 && after == .Some("5") && s.ai()?.calls().len() == calls + 2 && transcription_aig(api, owner_id).len() == before,
+        js.obj([
+            ("status", js.of(r.status)),
+            ("retry_after", js.of(after)),
+            ("calls", js.of(s.ai()?.calls().len() - calls)),
+            ("entries", js.of(transcription_aig(api, owner_id))),
+        ]),
+    )
+    let r = transcription_call(api, owner, [("model", "whisper")], memo)?
+    s.ok("a person does not call it (an agent does, for whom its owner pays)", r.status == 403, r)
+
+}
+
+priv fn meters_rows(api: fragment.e2e.api.Api, owner_id: str, key: str, prefix: str) -> Vec<std.json.Value> needs { e2e.All } {
+    entries(api, owner_id, "$prefix:$key:")
+}
+
+priv fn meters_landed(carried: Vec<(str, std.json.Value)>, api: fragment.e2e.api.Api, owner_id: str, key: str, prefix: str) -> bool needs { e2e.All } {
+    let ledger = meters_rows(api, owner_id, key, prefix)
+    let sent: Vec<(str, std.json.Value)> = carried.filter({ pair => let (r, _) = pair; r.starts_with("$prefix:") })
+    !sent.is_empty() && sent.all({ pair => let (r, usage) = pair; ledger.filter({ e => js.at(e, "ref") == js.of(r) }).map({ e => js.at(js.at(js.at(e, "entry"), "row"), "usage") }) == [usage.clone()] })
+}
+
+// its card's shot: the browser time it took, at the book's browser-hour price
+priv fn meters_shot(name: str, e: std.json.Value) -> bool needs { e2e.All } fails { base.Oops } {
+    let usage: Option<fragment.core.price.usage.Usage> = (try js.read(js.at(js.at(js.at(e, "entry"), "row"), "usage").clone())).ok()
+    (usage is .Some(.Browser { ms }) && ms > 0) && (usage is .Some(u) && js.at(js.at(e, "entry"), "charge") == js.of(charge(u)?)) && js.at(js.at(js.at(e, "entry"), "row"), "fragment") == js.of(name)
+}
+
+priv fn meters_shots(api: fragment.e2e.api.Api, owner_id: str, key: str) -> Vec<std.json.Value> needs { e2e.All } {
+    meters_rows(api, owner_id, key, "card")
+}
+
+priv fn meters_counted(state: std.json.Value) -> i64 {
+    let open: i64 = seq.filter_map(js.items(js.at(state, "counted")), { m => js.at(m, "count").as_i64() }).fold(0, { sum, x => sum + x })
+    let closed: i64 = (seq.filter_map((js.items(js.at(state, "rows")).filter({ r => (js.at(r, "ref").as_str() is .Some(r) && r.starts_with("req:")) })), { r => js.at(js.at(r, "usage"), "count").as_i64() })).fold(0, { sum, x => sum + x })
+    open + closed
+}
+
+/// A fragment's meters reach its owner's ledger through the queue, each
+/// row once by its reference, a resent batch answered as before. Its owner
+/// is a person of its own, so nothing else bills their ledger meanwhile.
+priv fn meters(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, wait: u64) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let owner_id = api.identity(owner)?
+    let name = s.named(api, owner, "ledger-meters")?
+    let c = s.create(api, owner, name)?
+    let live = fragment.e2e.lanes.app.ship(s, c, LEDGER_APP, LEDGER_JSON)?
+    landed(s, api, owner, name, wait)
+    // the deploy's preview card, whose browser time is metered too (none
+    // on celld, which has no Browser Rendering)
+    let card = match s.shoots_cards() {
+        true => fragment.e2e.lanes.site.card_showing(s, api, owner, name, live),
+        false => Option<fragment.e2e.api.Reply>.None,
+    }
+    for _ in 0..5 {
+        api.op(owner, name, "notes", "q", js.obj([]))?
+    }
+    let sent = lever(api, name, "meter-now", js.obj([]))?.body
+    let key = "${(js.at(sent, "key").as_str() ?? "")}"
+    // every row the outbox held (one batch at a time: those after the first follow its acknowledgement)
+    let carried: Vec<(str, std.json.Value)> = (js.items(js.at(sent, "rows")).map({ r => ("${(js.at(r, "ref").as_str() ?? "")}", js.at(r, "usage").clone()) }))
+    let acked = s.eventually(wait, { => ((try lever(api, name, "meter", js.obj([]))) is .Ok(r) && js.at(r.body, "batches") == js.list([]) && js.at(r.body, "rows") == js.list([])) })
+    let counted: i64 = seq.filter_map(carried.filter({ pair => let (r, _) = pair; r.starts_with("req:") }), { pair => let (_, u) = pair; js.at(u, "count").as_i64() }).fold(0, { sum, x => sum + x })
+    s.ok(
+        "a fragment's requests reach its owner's ledger, counted per minute, each row once as it was sent",
+        acked && counted >= 6 && meters_landed(carried, api, owner_id, key, "req") && meters_rows(api, owner_id, key, "req").all({ e => js.at(js.at(js.at(e, "entry"), "row"), "fragment") == js.of(name) }),
+        js.obj([("sent", js.of(sent)), ("ledger", js.of(meters_rows(api, owner_id, key, "req")))]),
+    )
+    s.ok("its code version is one dynamic worker today, once however often it ran", meters_rows(api, owner_id, key, "dw").len() == 1 && js.at(js.at(meters_rows(api, owner_id, key, "dw")[0], "entry"), "charge") == js.of(3_000i64), js.of(meters_rows(api, owner_id, key, "dw")))
+    if s.shoots_cards() {
+        let metered = s.eventually(wait, { =>
+            let _ = (try lever(api, name, "meter-now", js.obj([("sample", js.yes(false))])))
+            meters_shots(api, owner_id, key).any({ e => meters_shot(name, e)? })
+        })
+        s.ok(
+            "its preview card's shot reaches the owner's ledger: its browser time, priced at Browser Rendering's hour",
+            card.is_some() && metered && meters_shots(api, owner_id, key).all({ e => meters_shot(name, e)? }),
+            js.obj([("card", js.of(fragment.e2e.lanes.site.card_detail(card))), ("ledger", js.of(meters_shots(api, owner_id, key)))]),
+        )
+    } else {
+        s.skip_card("its preview card's shot reaches the owner's ledger")
+    }
+    s.ok(
+        "a storage sample bills its SQLite as byte-hours",
+        meters_rows(api, owner_id, key, "store").any({ e => js.at(js.at(js.at(js.at(e, "entry"), "row"), "usage"), "class") == js.text("sqlite") && (js.at(js.at(js.at(js.at(e, "entry"), "row"), "usage"), "byte_hours").as_u64() is .Some(b) && b > 0) }),
+        js.of(meters_rows(api, owner_id, key, "store")),
+    )
+    // a batch applied whose acknowledgement is lost is sent again, and answered as before
+    let before = totals(api, owner_id)
+    let had: Vec<std.json.Value> = meters_rows(api, owner_id, key, "req")
+    lever(api, name, "fail-meter-acks", js.obj([("times", js.of(2i64))]))?
+    for _ in 0..3 {
+        api.op(owner, name, "notes", "q", js.obj([]))?
+    }
+    lever(api, name, "meter-now", js.obj([("sample", js.yes(false))]))?
+    lever(api, name, "meter-now", js.obj([("sample", js.yes(false)), ("resend", js.yes(true))]))?
+    let acked = s.eventually(os.secs(60), { => ((try lever(api, name, "meter", js.obj([]))) is .Ok(r) && js.at(r.body, "batches") == js.list([]) && js.at(r.body, "rows") == js.list([])) })
+    let after = totals(api, owner_id)
+
+    let new: Vec<std.json.Value> = meters_rows(api, owner_id, key, "req").filter({ e => !had.contains(e) })
+    let charged: i64 = seq.filter_map(new, { e => js.at(js.at(e, "entry"), "charge").as_i64() }).fold(0, { sum, x => sum + x })
+    s.ok(
+        "a batch sent again after its acknowledgement was lost charges its rows once",
+        acked && new.len() == 1 && js.at(js.at(js.at(js.at(new[0], "entry"), "row"), "usage"), "count").as_i64() >= .Some(3) && m(after, "charged") - m(before, "charged") == charged,
+        js.obj([("before", js.of(before)), ("after", js.of(after)), ("new", js.of(new))]),
+    )
+    // a life's end takes its open minute's count with it: the name made
+    // again counts only its own requests, never the deleted life's
+    let held = 10i64
+    for _ in 0..held {
+        api.op(owner, name, "notes", "q", js.obj([]))?
+    }
+    let open = lever(api, name, "meter", js.obj([]))?.body
+    let deleted = api.signed(owner, "DELETE", "/api/f/$name", .None)?
+    s.create(api, owner, name)?
+    let again = lever(api, name, "meter", js.obj([]))?.body
+    s.ok(
+        "a fragment deleted with its minute's requests still counting: the name made again counts none of them",
+        meters_counted(open) >= held && deleted.status == 200 && meters_counted(again) < held,
+        js.obj([("before the delete", js.of(open)), ("deleted", js.of(deleted.status)), ("made again", js.of(again))]),
+    )
+    let _ = c
+
+}
+
+// Workers AI's Whisper at its neurons a minute, or an
+// OpenAI-compatible slot at its own price
+priv fn transcribe_lane_own_price(e: std.json.Value) -> bool {
+    (charged(e) is .Some(c) && c > 0) && js.at(usage(e), "kind") == js.text("key") && js.at(usage(e), "key") == js.of(fragment.core.transcribe.COST)
+}
+
+priv fn transcribe_lane_heard(e: std.json.Value) -> bool {
+    transcribe_lane_own_price(e) || (charged(e).is_some() && js.at(usage(e), "kind") == js.text("neurons") && (js.at(usage(e), "milli").as_u64() is .Some(m) && (m >= 1_400 && m <= 1_700)))
+}
+
+/// The model route's transcription on the deployment's own Whisper
+/// (decision 9), a section of its own so it runs alone on a preview
+/// (`--only transcribe`): an agent of a person's sends a two seconds' memo
+/// (words, to the fake; silence, to Workers AI's Whisper), and is answered
+/// in OpenAI's shape, settled at the length Whisper heard (46.63 neurons a
+/// minute: about 1,555 thousandths for 2 s), never at its reservation.
+/// Hosted, it is the proof that Workers AI's own answer reads as the route
+/// reads it: it prints that answer's shape (the route's
+/// `x-fragment-answer-shape`: its keys, and its `usage`) and the settle,
+/// pass or fail; and that Whisper reads each browser's own recording
+/// (`BROWSER_MEMOS`: WebM/Opus, MP4/AAC fragmented and plain, Ogg/Opus),
+/// which the route sends on as it came, printing what it heard, each
+/// charged at its length (`MEMO_SECONDS`; on the fakes, which decode no
+/// audio, its bytes at 16 kbps). Five paid calls. A deployment whose slot
+/// is an OpenAI-compatible API's (preview's, Tinfoil's Whisper) is charged
+/// at that slot's own price (`transcribe::COST`), which the lane does not
+/// know: it checks the charge was made, and prints it.
+pub fn transcribe_lane(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("transcribe", [fragment.e2e.needs.Need.Models, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    // its memo, then each browser's
+    let owner = api.person_paying(1 + browser_memos().len())?
+    let owner_id = api.identity(owner)?
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, owner)))])))?
+    if !(r.status == 200) { fail base.oops("an agent of the owner's: $r") }
+    let memo = fragment.fakes.workers_ai.spoken_wav("a memo for the record", 2)
+    let r = transcription_call(api, hand, [("model", "whisper"), ("response_format", "json")], memo)?
+    let shape = "${(r.headers.get("x-fragment-answer-shape") ?? "(none)")}"
+    os.line("      (transcribed: ${r.status} ${base.first_chars(r.text, 200)}; Whisper's answer: $shape)")
+    s.eventually(os.secs(60), { => !entries(api, owner_id, "aig:").is_empty() })
+    let aig = entries(api, owner_id, "aig:")
+    for e in aig {
+        os.line("      (its charge: usage ${e2e.said(usage(e))} charge ${e2e.debug(charged(e))})")
+    }
+    s.ok(
+        "the model route transcribes a memo on the deployment's Whisper, answered in OpenAI's shape and charged at the 2 s it heard in neurons, or at its slot's own price",
+        r.status == 200 && js.at(r.body, "text").is_str() && aig.len() == 1 && aig.all({ e => transcribe_lane_heard(e) }),
+        js.obj([
+            ("status", js.of(r.status)),
+            ("answer", js.of(base.first_chars(r.text, 300))),
+            ("shape", js.of(shape)),
+            ("entries", js.of(aig)),
+        ]),
+    )
+    // the containers a person's browser records in, sent on as they came:
+    // Whisper must read each itself
+    for (browser, memo) in browser_memos() {
+        let earlier = entries(api, owner_id, "aig:")
+        let before = earlier.len()
+        let r = transcription_call(api, hand, [("model", "whisper"), ("response_format", "json")], memo)?
+        os.line("      ($browser: ${r.status} ${base.first_chars(r.text, 200)})")
+        if r.status == 200 {
+            s.eventually(os.secs(60), { => entries(api, owner_id, "aig:").len() > before })
+        }
+        let aig = entries(api, owner_id, "aig:")
+        // its length as Whisper hears it; the fake decodes no audio, and
+        // hears its bytes at 16 kbps
+        let seconds = match s.on_fakes() {
+            true => (fragment.fakes.workers_ai.heard(memo).1, fragment.fakes.workers_ai.heard(memo).1),
+            false => MEMO_SECONDS,
+        }
+        let newest = aig.find({ e => !earlier.contains(e) })
+        let charged_its_length = (newest is .Some(e) && (transcribe_lane_own_price(e) || (charged(e).is_some() && js.at(usage(e), "kind") == js.text("neurons") && (js.at(usage(e), "milli").as_u64() is .Some(m) && charged_for(m, seconds)?))))
+        s.ok(
+            "a memo in $browser is heard on the deployment's Whisper, and charged at its length (${base.decimals(seconds.0, 2)} to ${base.decimals(seconds.1, 2)} s)",
+            r.status == 200 && js.at(r.body, "text").is_str() && aig.len() == before + 1 && charged_its_length,
+            js.obj([("status", js.of(r.status)), ("answer", js.of(base.first_chars(r.text, 300))), ("entries", js.of(aig))]),
+        )
+    }
+
+}
+

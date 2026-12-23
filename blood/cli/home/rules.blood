@@ -1,0 +1,164 @@
+/// What an import brings of an agent's files, and what it never does
+/// (FIN-463 §4, "The files cap"), by name alone: the same rules for any
+/// agent's home, wherever it ran. A layout adds the paths that hold
+/// secrets on its platform (`layout.rs`); nothing here knows one.
+namespace fragment.cli.home.rules
+
+/// Files that hold, or may hold, a credential, by name. A source holding
+/// one is refused (`survey`): the import never reads a secret, and what
+/// staged it should have left it out.
+priv const SECRET_NAMES: [str; 22] = [
+    ".env", ".envrc", "auth.json", "google_token.json", "google_client_secret.json", "google_oauth_pending.json", "git-credentials", ".git-credentials", ".netrc",
+    ".npmrc", ".pypirc", ".pgpass", "id_rsa", "id_dsa", "id_ed25519", "id_ecdsa", "credentials.json", "client_secret.json", "token.json", "secrets.yaml", "secrets.yml",
+    "secrets.json",
+]
+priv const SECRET_SUFFIXES: [str; 6] = [".pem", ".key", ".p12", ".pfx", ".keystore", ".env"]
+
+/// Whether a file's name says it may hold a secret.
+pub fn secret_name(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    let json_shape = lower.ends_with(".json")
+        && (lower.starts_with("client_secret") || ((try lower.strip_prefix("service")).ok() is .Some(r) && past_dashes(r).starts_with("account")))
+    seq.has(SECRET_NAMES, name) || name.starts_with(".env.") || SECRET_SUFFIXES.any({ s => lower.ends_with(s) }) || json_shape
+}
+
+/// `s.trim_start_matches(['-', '_'])`.
+priv fn past_dashes(s: str) -> str {
+    let from = 0u64
+    while from < s.len() && (s.byte(from) == '-' || s.byte(from) == '_') {
+        from += 1
+    }
+    s[from..].clone()
+}
+
+/// Folders of dependencies and caches, anywhere: made again by the tools
+/// that made them, never a person's own.
+priv const DEPENDENCY_DIRS: [str; 16] = [
+    ".git", "node_modules", ".venv", "venv", "__pycache__", ".cache", ".next", ".mypy_cache", ".pytest_cache", ".tox", ".gradle", "bower_components", "site-packages", "Pods",
+    "DerivedData", "elm-stuff",
+]
+/// What a tool builds beside a project file, made again from the source
+/// around it: left out only beside such a file, since a folder of notes
+/// may be called `build` too.
+priv const BUILD_DIRS: [str; 9] = ["dist", "build", "out", "target", "_build", "obj", "deps", "vendor", "coverage"]
+priv const PROJECT_FILES: [str; 18] = [
+    "package.json", "deno.json", "Cargo.toml", "go.mod", "pyproject.toml", "setup.py", "pom.xml", "build.gradle", "build.gradle.kts", "Makefile", "CMakeLists.txt",
+    "mix.exs", "Gemfile", "composer.json", "pubspec.yaml", "Package.swift", "build.zig", "stack.yaml",
+]
+priv const PROJECT_SUFFIXES: [str; 4] = [".csproj", ".fsproj", ".sln", ".cabal"]
+
+pub fn dependency_dir(name: str) -> bool {
+    seq.has(DEPENDENCY_DIRS, name)
+}
+
+pub fn build_dir(name: str) -> bool {
+    seq.has(BUILD_DIRS, name)
+}
+
+pub fn project_file(name: str) -> bool {
+    seq.has(PROJECT_FILES, name) || PROJECT_SUFFIXES.any({ s => name.ends_with(s) })
+}
+
+/// What a file is, by its extension: what the cap brings first (media
+/// and documents), what it brings after (everything else: source and
+/// data), and what it never brings (`Kind::never`).
+@derive(Copy, Eq, Ord, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Kind {
+    Photo,
+    Video,
+    Audio,
+    Document,
+    /// Source and data: anything else.
+    Other,
+    Archive,
+    Installer,
+    ModelWeights,
+    Compiled,
+}
+
+priv const PHOTO: [str; 21] = ["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "tif", "tiff", "bmp", "svg", "dng", "raw", "cr2", "cr3", "nef", "arw", "orf", "rw2", "psd"]
+priv const VIDEO: [str; 11] = ["mp4", "mov", "m4v", "avi", "mkv", "webm", "wmv", "flv", "mpg", "mpeg", "3gp"]
+priv const AUDIO: [str; 11] = ["mp3", "wav", "flac", "aac", "m4a", "ogg", "oga", "opus", "aif", "aiff", "wma"]
+priv const DOCUMENT: [str; 18] = [
+    "pdf", "doc", "docx", "odt", "rtf", "txt", "md", "markdown", "pages", "xls", "xlsx", "ods", "numbers", "ppt", "pptx", "odp", "key", "epub",
+]
+priv const ARCHIVE: [str; 9] = ["zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar"]
+priv const INSTALLER: [str; 13] = ["dmg", "iso", "img", "pkg", "deb", "rpm", "apk", "ipa", "msi", "exe", "jar", "war", "whl"]
+priv const MODEL_WEIGHTS: [str; 13] = ["safetensors", "ckpt", "pt", "pth", "onnx", "gguf", "ggml", "bin", "h5", "npy", "npz", "pkl", "tflite"]
+priv const COMPILED: [str; 10] = ["o", "so", "dylib", "dll", "a", "lib", "class", "pyc", "wasm", "map"]
+
+pub fn Kind.of(name: str) -> Kind {
+    let .Some((_, ext)) = base.rsplit_once(name, ".") else { return Kind.Other }
+    let ext = std.text.ascii_lower_str(ext)
+    // `.key` is a Keynote deck and a private key's name: a secret's
+    // name is refused before any kind is asked (`secret_name`)
+    if seq.has(PHOTO, ext) {
+        Kind.Photo
+    } else if seq.has(VIDEO, ext) {
+        Kind.Video
+    } else if seq.has(AUDIO, ext) {
+        Kind.Audio
+    } else if seq.has(DOCUMENT, ext) {
+        Kind.Document
+    } else if seq.has(ARCHIVE, ext) {
+        Kind.Archive
+    } else if seq.has(INSTALLER, ext) {
+        Kind.Installer
+    } else if seq.has(MODEL_WEIGHTS, ext) {
+        Kind.ModelWeights
+    } else if seq.has(COMPILED, ext) {
+        Kind.Compiled
+    } else {
+        Kind.Other
+    }
+}
+
+/// Never brought, at any size: made again, or not a person's to read.
+pub fn Kind.never(move me: Kind) -> bool {
+    (me is .Archive | .Installer | .ModelWeights | .Compiled)
+}
+
+/// A kind as an object's key, spelled as its value is.
+impl sorted.Key for Kind {
+    fn spell(k: Self) -> str {
+        match k {
+            .Photo => "photo",
+            .Video => "video",
+            .Audio => "audio",
+            .Document => "document",
+            .Other => "other",
+            .Archive => "archive",
+            .Installer => "installer",
+            .ModelWeights => "model_weights",
+            .Compiled => "compiled",
+        }
+    }
+    fn read(s: str) -> Option<Self> {
+        (try js.decode<Kind>("\"$s\"")).ok()
+    }
+}
+
+/// `bytes` as JSON; null when they are none.
+pub fn parsed(bytes: [u8]) -> std.json.Value {
+    let text = std.bytes.to_str(bytes) ?? return std.json.Value.Null
+    (try js.parse(text)).ok() ?? std.json.Value.Null
+}
+
+/// Rust's `str::lines`: `std.text.lines` drops a `\r` that ends the last
+/// line with no `\n` behind it, and Rust keeps it.
+pub fn lines(text: str) -> Vec<str> {
+    let all = std.text.lines(text)
+    if text.ends_with("\r") {
+        if all.try_pop() is .Some(last) {
+            all.push("$last\r")
+        }
+    }
+    all
+}
+
+/// Brought before the rest: what a person keeps.
+pub fn Kind.first(move me: Kind) -> bool {
+    (me is .Photo | .Video | .Audio | .Document)
+}
+

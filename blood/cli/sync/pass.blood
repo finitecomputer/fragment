@@ -1,0 +1,361 @@
+/// One pass: the world binding, a push with expected-parent CAS, the pull, the journal saved.
+namespace fragment.cli.sync.pass
+
+/// The fragment `name` names, in full (`Client::fragment`): a folder's
+/// journal names it so, whether a command was given its label (`todo`)
+/// or its full name (`todo--k3x9`).
+pub fn full_name(client: fragment.cli.api.Client, name: str) -> str needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    client.fragment(name) catch { e => fail match e.coded {
+        .Some(refused) => fragment.cli.sync.SyncError.Host(refused.clone()),
+        .None => fragment.cli.sync.SyncError.Io("naming $name: ${e.whole()}"),
+    } }
+}
+
+/// `fragment sync` (and a deploy's): connects, runs one pass, and nudges
+/// the cell's pins when a commit landed.
+pub fn sync_once(client: fragment.cli.api.Client, name: str, dir: str, opts: fragment.cli.sync.SyncOptions) -> fragment.cli.sync.report.Report needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    let name = full_name(client, name)?
+    let storage = fragment.cli.codestorage.CodeStorage.connect(client, name, opts.mode.wants()) catch { e => fail fragment.cli.sync.SyncError.Cs(e) }
+    let report = pass_over(client, storage, name, dir, opts, fragment.cli.sync.scan.read_local(dir, name)?)?
+    if report.landed {
+        refresh_pins(client, name, fragment.cli.codestorage.MAIN)
+    }
+    report
+}
+
+/// One pass over a folder already read (`read_local`: a watcher reads it
+/// first to learn whether it needs a pass at all), with a connected
+/// `storage`: a command's own, or a watcher's held one. It does not nudge
+/// the cell's pins: a caller whose pass `landed` calls `refresh_pins`.
+///
+/// The invariant every phase keeps (pull, push, mirror, a folder with no
+/// journal, a viewer made an editor, a pass again): **a pass changes only
+/// what its scan accounted for.**
+/// - In the folder, a write or a deletion lands only where the scan saw
+///   the bytes the journal says git holds, or where nothing at all is
+///   (`vacant`). Anything else there (an edit, a file never synced, one
+///   outside sync, a pipe) stays, and the fragment's bytes land beside it
+///   under a name nothing holds (`save_copy`).
+/// - On main, a push sends only bytes the scan read, and deletes a path
+///   only where the folder has nothing at all. A synced path the scan no
+///   longer takes, with something still there (a `.gitignore`d file, what
+///   is not a regular file, a path through a symlinked folder), is outside
+///   sync: its journal row is dropped before any plan reads it, nothing is
+///   sent or deleted for it, and the report names it (`drop_outside_sync`).
+/// - A journal row's hash is always bytes git holds, so a conflict records
+///   the fragment's bytes, never the folder's unsent ones
+///   (`record_conflicts`): a folder's own bytes are never "in sync" until
+///   sent.
+///
+/// It holds for the folder as scanned; a save during the pass's own
+/// requests is a race this does not close.
+/// Tested as a matrix: `every_pass_changes_only_what_its_scan_accounted_for`.
+pub fn pass_over(client: fragment.cli.api.Client, storage: fragment.cli.codestorage.CodeStorage, name: str, dir: str, opts: fragment.cli.sync.SyncOptions, move local: fragment.cli.sync.scan.Local) -> fragment.cli.sync.report.Report needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    let fragment.cli.sync.scan.Local { state, journal, files: local, stats, refused } = move local
+    // World binding (`SyncState::host`): refuse before any read or write.
+    let bound_host = fcli.unslashed(client.host)
+    if state.host is .Some(h) && state.repo is .Some(r) && (h != bound_host || r != storage.repo()) {
+        fail fragment.cli.sync.SyncError.Repo("this folder is bound to $h repo $r, but fragment '$name' is $bound_host repo ${storage.repo()} — the fragment was likely recreated or this folder synced a different host.\n  to sync here anyway: rm $dir/.fragment/state.json (rebinds; remote content survives in git history)")
+    }
+    state.host = .Some(bound_host)
+    state.repo = .Some(storage.repo().clone())
+    let outside_sync = fragment.cli.sync.outside.drop_outside_sync(dir, local, mut state)?
+    // a token that only reads (a viewer's): the pass pulls alone, and what
+    // a mirror would have sent stays in the folder (`unsent`)
+    let read_only = !storage.writes()
+    if read_only && opts.mode == fragment.cli.sync.Mode.Push {
+        fail fragment.cli.sync.SyncError.Host(fragment.cli.api.CodedError { code: fragment.cli.api.Code.Forbidden, msg: "you may read $name, not change it: a push is an editor's (`--mode pull` reads it)" })
+    }
+    let mode = if read_only { fragment.cli.sync.Mode.Pull } else { opts.mode }
+    let author = fragment.cli.codestorage.Author.writer(opts.writer_id)
+    let outside_sync = outside_sync.map({ p => "$p" })
+    let report = fragment.cli.sync.report.Report { scan: stats, mode: opts.mode.word(), read_only, outside_sync, ..std.Default.default() }
+    let ctx = fragment.cli.sync.conflicts.ConflictCtx { storage: storage.clone(), blobs: fragment.cli.blobs.Blobs.new(client, name), dir: dir.clone(), writer_id: opts.writer_id.clone() }
+    let recorded: Set<fragment.proto.RepoPath> = Set.new()
+
+    // main as this pass sees it: read once, reused by the push's first
+    // attempt and by the pull, and after our own commit derived rather than
+    // listed again
+    assert !opts.live || opts.mode == fragment.cli.sync.Mode.Pull // live is only pulled
+    let listing = fragment.cli.sync.listing.list_branch(storage, if opts.live { fragment.cli.codestorage.LIVE } else { fragment.cli.codestorage.MAIN })?
+    report.refused = seq.map(refused, { not => "$not" })
+    for not in listing.refused {
+        report.refused.push("$not")
+    }
+    for not in listing.refused {
+        os.warn("warning: refusing the repo's $not: nothing is written for it")
+    }
+    fragment.cli.sync.adopt.adopt_identical(storage, local, listing, mut state)?
+    // candidate local deletions: known remotely before, gone from the
+    // listing now, local copy untouched since we saw it
+    let local_delete_candidates: Vec<fragment.proto.RepoPath> = []
+    for (p, st) in state.files.entries_view() {
+        if !listing.files.contains(p) && local.get_view(p) is .Some(lf) && lf.sha256 == st.sha256 {
+            local_delete_candidates.push(p.clone())
+        }
+    }
+    let pre = fragment.cli.sync.plan.push_plan(local, listing.files, state)
+    if read_only && opts.mode == fragment.cli.sync.Mode.Mirror {
+        for p in pre.upserts {
+            report.unsent.push("$p")
+        }
+        for p in pre.deletes {
+            report.unsent.push("$p")
+        }
+        for p in pre.conflicts {
+            report.unsent.push("$p")
+        }
+        report.unsent.sort()
+    }
+    // pull mode never deletes remotely, so would-be push deletions must not
+    // trip the guard there (a wiped folder in pull mode just re-downloads)
+    let push_side: u64 = if mode == fragment.cli.sync.Mode.Pull { 0 } else { pre.deletes.len() }
+    if fragment.cli.sync.plan.mass_delete_trips(push_side, local_delete_candidates.len(), state.files.len(), opts.apply_mass_delete) is .Some(n) {
+        report.mass_delete_guard = .Some(n)
+        // dropping stale rows keeps the guard from re-tripping forever on
+        // state that no longer matches either side
+        for p in local_delete_candidates {
+            let _ = state.files.remove(p)
+        }
+        fragment.cli.sync.journal.save_state(dir, state, journal) catch { e => fail fragment.cli.sync.SyncError.Io("$e") }
+        report.head = listing.head
+        return report
+    }
+
+    // ---- push: one commit with expected-parent CAS, bounded rebuilds ----
+    if mode != fragment.cli.sync.Mode.Pull {
+        let attempt: u32 = 0
+        loop {
+            attempt += 1
+            if attempt > 1 {
+                listing = fragment.cli.sync.listing.list_main(storage)?
+                // a commit whose answer was lost may have landed: what it
+                // wrote now equals the folder, and adopting it (here and in
+                // record_conflicts) is what keeps it from reading as a new
+                // file to push again or as a conflict with our own bytes
+                fragment.cli.sync.adopt.adopt_identical(storage, local, listing, mut state)?
+            }
+            let plan = fragment.cli.sync.plan.push_plan(local, listing.files, state)
+            fragment.cli.sync.conflicts.record_conflicts(
+                ctx,
+                local,
+                listing,
+                mut state,
+                mut report,
+                mut recorded,
+                plan.conflicts,
+            )?
+            if plan.upserts.is_empty() && plan.deletes.is_empty() {
+                break // nothing to commit (clean, or a replay absorbed)
+            }
+            let changes: Vec<fragment.cli.codestorage.Change> = Vec.with_capacity(plan.upserts.len() + plan.deletes.len())
+            // read BLOB_TRANSFERS_AT_ONCE at a time: a file is its bytes, a
+            // blob its pointer once uploaded (a HEAD, and the PUT the store
+            // lacks). Nothing is committed if one fails.
+            let stored = fragment.cli.sync.at_once.at_once(plan.upserts, fragment.cli.sync.at_once.BLOB_TRANSFERS_AT_ONCE, { p => try stores(ctx.blobs, dir, p) })
+            let failure: Option<fragment.cli.sync.SyncError> = .None
+            let i: u64 = 0
+            for got in move stored {
+                let p = plan.upserts[i]
+                i += 1
+                match move got {
+                    .Some(.Ok(bytes)) => changes.push(fragment.cli.codestorage.Change.Upsert { path: p.clone(), bytes }),
+                    .Some(.Err(e)) => if failure.is_none() {
+                        failure = .Some(e)
+                    }
+                    .None => {}
+                }
+            }
+            if failure is .Some(e) {
+                fail e.clone()
+            }
+            for p in plan.deletes {
+                changes.push(fragment.cli.codestorage.Change.Delete { path: p.clone() })
+            }
+            let msg = "fragment sync $name: +${plan.upserts.len()} -${plan.deletes.len()}"
+            match (try storage.commit(listing.head, msg, author, changes)) {
+                .Ok(tip) => {
+                    for p in plan.upserts {
+                        if local.get_view(p) is .Some(lf) {
+                            let _ = state.files.insert(
+                                p.clone(),
+                                fragment.cli.sync.journal.FileState { sha256: lf.sha256.clone(), size: lf.size, mtime_ns: lf.mtime_ns, commit: tip.clone() },
+                            )
+                        }
+                        report.pushed.push("$p")
+                    }
+                    for p in plan.deletes {
+                        let _ = state.files.remove(p)
+                        report.deleted_remote.push("$p")
+                    }
+                    listing = listing.landed(tip, changes)
+                    report.landed = true
+                    break
+                }
+                .Err(.CasRejected { .. }) if attempt < fragment.cli.codestorage.MAX_CAS_ATTEMPTS => {
+                    os.warn("  branch moved under us — refetching head and rebuilding the diff (attempt $attempt/${fragment.cli.codestorage.MAX_CAS_ATTEMPTS})")
+                    continue
+                }
+                .Err(.OutcomeUnknown(detail)) if attempt < fragment.cli.codestorage.MAX_CAS_ATTEMPTS => {
+                    // never resent blind: the rebuilt diff is empty if it
+                    // landed, and the same commit on a fresh head if not
+                    os.warn("  the commit's answer was lost ($detail) — re-reading the branch to see whether it landed (attempt $attempt/${fragment.cli.codestorage.MAX_CAS_ATTEMPTS})")
+                    report.landed = true // perhaps: the refresh nudge is harmless either way
+                    continue
+                }
+                .Err(.CasRejected { detail }) => {
+                    fail fragment.cli.sync.SyncError.Cs(fragment.cli.codestorage.CsError.CasRejected {
+                        detail: "branch kept moving after ${fragment.cli.codestorage.MAX_CAS_ATTEMPTS} attempts ($detail); re-run fragment sync",
+                    })
+                }
+                .Err(e) => fail fragment.cli.sync.SyncError.Cs(e.clone()),
+            }
+        }
+    }
+
+    // ---- pull: make the folder match main (fetch new/changed; propagate
+    // remote deletions per mode) ----
+    if mode != fragment.cli.sync.Mode.Push {
+        let fetches: Vec<fragment.core.codestorage.TreeEntry> = []
+        for (_, rf) in listing.files.entries() {
+            let l = local.get_view(rf.path)
+            let s = state.files.get_view(rf.path)
+            // what the scan did not take, at a path the fragment has: none,
+            // or something outside sync (`keep_unscanned`)
+            let occupied: Option<str> = match l {
+                .None => match fragment.cli.sync.folder.place(dir, rf.path)? {
+                    .Some(at) => if fragment.cli.sync.folder.vacant(at)? { .None } else { .Some(at) },
+                    .None => .None,
+                },
+                .Some(_) => .None,
+            }
+            let fetch = match (l, s) {
+                (.None, _) => match occupied {
+                    .Some(target) => {
+                        fragment.cli.sync.outside.keep_unscanned(ctx, listing, mut state, mut report, mut recorded, rf.path, target)?
+                        false
+                    }
+                    // nothing there: fetch it
+                    .None => true,
+                },
+                // journal-absent but present locally, and content-different
+                // (the bootstrap pass adopted every match): the folder's own
+                // bytes, never sent, stay, and the remote's land beside them.
+                // A writer's mirror pushed them already, so this is a pass
+                // that only reads.
+                (.Some(_), .None) => {
+                    fragment.cli.sync.conflicts.record_conflicts(
+                        ctx,
+                        local,
+                        listing,
+                        mut state,
+                        mut report,
+                        mut recorded,
+                        [rf.path.clone()],
+                    )?
+                    false
+                }
+                (.Some(lf), .Some(st)) => {
+                    let local_changed = st.sha256 != lf.sha256
+                    let remote_changed = st.commit != rf.last_commit_sha
+                    if local_changed && remote_changed {
+                        // both changed and push didn't resolve it (push
+                        // modes off, or a race) — same conflict treatment
+                        fragment.cli.sync.conflicts.record_conflicts(
+                            ctx,
+                            local,
+                            listing,
+                            mut state,
+                            mut report,
+                            mut recorded,
+                            [rf.path.clone()],
+                        )?
+                        false
+                    } else {
+                        remote_changed && !local_changed
+                    }
+                }
+            }
+            if fetch {
+                fetches.push(rf.clone())
+            }
+        }
+        // read READS_AT_ONCE at a time; the journal takes them only if
+        // every one landed (it is not saved on a failure, so a partial
+        // pull never reads as a complete one: the next pass adopts what
+        // was written by content and fetches the rest)
+        fetches.sort_by({ a, b => a.path.cmp(b.path) })
+        let rev = listing.rev()
+        let blob_gate = fragment.cli.sync.at_once.Gate.new(fragment.cli.sync.at_once.BLOB_TRANSFERS_AT_ONCE)
+        let fetched = fragment.cli.sync.at_once.at_once(fetches, fragment.cli.sync.at_once.READS_AT_ONCE, { rf => try fragment.cli.sync.folder.pull_file(storage, ctx.blobs, blob_gate, dir, rev, rf) })
+        blob_gate.free()
+        let failure: Option<fragment.cli.sync.SyncError> = .None
+        let i: u64 = 0
+        for got in move fetched {
+            let rf = fetches[i]
+            i += 1
+            match move got {
+                .Some(.Ok(.Some(row))) => {
+                    let _ = state.files.insert(rf.path.clone(), row)
+                    report.pulled.push("${rf.path}")
+                }
+                .Some(.Ok(.None)) => report.refused.push(fragment.cli.sync.folder.through_link(rf.path)),
+                .Some(.Err(e)) => if failure.is_none() {
+                    failure = .Some(e)
+                }
+                .None => {}
+            }
+        }
+        if failure is .Some(e) {
+            fail e.clone()
+        }
+        // remote deletions: known before, gone now, local copy untouched
+        for p in state.files.keys() {
+            if listing.files.contains(p) {
+                continue
+            }
+            let untouched = local.get_view(p) is .Some(lf) && state.files.get_view(p) is .Some(s) && lf.sha256 == s.sha256
+            if !untouched {
+                continue
+            }
+            if opts.mode == fragment.cli.sync.Mode.Pull && !opts.prune {
+                // keep the state row: dropping it here made the deletion
+                // unknowable, so a later --prune pass could never apply it.
+                // Re-reporting each pass is honest — it is still pending.
+                report.withheld_deletions.push("$p")
+                continue
+            }
+            let target = fragment.cli.sync.folder.place(dir, p)? ?? {
+                report.refused.push(fragment.cli.sync.folder.through_link(p))
+                continue
+            }
+            files.remove_file(target) catch { e => fail fragment.cli.sync.SyncError.Io("delete $p: $e") }
+            let _ = state.files.remove(p)
+            report.deleted_local.push("$p")
+        }
+    }
+
+    fragment.cli.sync.journal.save_state(dir, state, journal) catch { e => fail fragment.cli.sync.SyncError.Io("$e") }
+    report.head = listing.head
+    report
+}
+
+/// The bytes git takes for the folder's file at `p`: the file's own, or a
+/// blob's pointer once it is stored.
+priv fn stores(blobs: fragment.cli.blobs.Blobs, dir: str, p: fragment.proto.RepoPath) -> Vec<u8> needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    let bytes = files.read(p.under(dir)) catch { e => fail fragment.cli.sync.SyncError.Io("read $p: $e") }
+    blobs.store(bytes) catch { e => fail fragment.cli.sync.SyncError.blob(p.as_str(), e) }
+}
+
+/// Tells the cell its fragment's `moved` ref moved. Our commits and ref moves are
+/// EXTERNAL pushes from the cell's perspective: without this nudge its
+/// pins wait out the 5-minute poll backstop before app reads and serving
+/// see them. Best-effort: the poll covers a missed nudge.
+pub fn refresh_pins(client: fragment.cli.api.Client, name: str, moved: str) needs { fcli.All } {
+    // the cell reads again only the ref we moved (a cell before that reads both)
+    let asked = fragment.proto.Refresh { moved: .Some(moved.clone()) }
+    if (try client.post_json("/api/f/$name/refresh", asked)) is .Err(e) {
+        os.warn("warning: cell pin refresh failed (${e.whole()}); the poll backstop will catch up")
+    }
+}
+

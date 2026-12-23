@@ -1,0 +1,353 @@
+namespace fragment.templates_build.bundle
+
+// The shell and the blessed pages listed in build.rs (PAGES).
+// esbuild bundles each entry script into one minified module. Its source
+// map stays in the build directory. The build names scripts and stylesheets
+// by their content hash (`chat.3f9a2c1b4d5e.js`), so a browser keeps them and
+// never asks again: a hashed name is immutable (crates/core/src/site.rs
+// `cache_control`, cell/src/shell.rs `asset`). The page is rewritten to
+// name them, and preloads its bundles and the platform's own modules they
+// import (`./__fragment.js`, `./__markdown.js`), which keep their fixed
+// names and caching: people's own pages import them
+// (docs/published-fragments.md).
+//
+// Why a build step (AGENTS.md welcomes one that buys a simplification): a
+// cold open fetched a page's modules a wave of imports at a time, and every
+// reload asked again for each of them; bundled and hashed, a shell reload
+// asks the network 23 times, not 70 (the bench in the pull request that
+// made this, 2026-11-04). It replaced a hand-kept preload list.
+//
+// esbuild is the one package.json pins, installed by the pinned pnpm
+// (docs/pinned-node.md): this build fetches the pinned Node and pnpm and
+// installs node_modules when it is missing or stale, as xtask does
+// (fragment_devstack::pnpm), so a fresh clone builds with no step first.
+// Its native binary runs directly, its version checked against the pin.
+
+/// A page the build makes: its scripts and stylesheets are the files of
+/// its own it names, each as `"{link}<name>.js"` or `"{link}<name>.css"`
+/// (a module it imports or loads, a stylesheet it links), read from the
+/// page, so a page is built by naming it alone (build.rs `PAGES`). The
+/// platform's modules (`__*`) are not its own: they keep their names.
+pub struct Page {
+    /// Where it and its files sit (cell/shell, templates/chat/site).
+    pub dir: str,
+    /// How the page names a file beside it (`/__shell/`, `./`).
+    pub link: str,
+}
+
+/// A file a page's build made, or names anew: its path beside the page,
+/// and where its bytes are.
+pub struct Built {
+    pub rel: str,
+    pub path: str,
+}
+
+/// What a page's build made.
+pub struct Made {
+    /// Its public files only. Source maps stay outside the release index.
+    pub files: Vec<Built>,
+    /// Each script it names, and its bundle's name.
+    priv bundles: Vec<(str, str)>,
+    /// Every source its bundles hold, by its real path.
+    pub inputs: sorted.Set<str>,
+}
+
+/// esbuild, as the pinned pnpm installed it from package.json's pin.
+pub struct Esbuild {
+    priv bin: str,
+}
+
+/// The most a page's bundles may weigh, all of them, raw: the shell's was
+/// 240 KB when this was made. Past it, the build fails, and a bigger page
+/// is a choice made here.
+priv const PAGE_BUNDLES_MAX_BYTES: u64 = 512 * 1024
+
+/// esbuild's native binary for the machine this build runs on, as the
+/// pinned pnpm installed it (node_modules), its version package.json's.
+pub fn Esbuild.installed(repo: str) -> Esbuild needs { os.All, std.sys.Env } {
+    let platform = match (std.os.target(), std.os.host_arch() ?? base.broken("no esbuild for this processor")) {
+        (.Linux, .X86_64) => "linux-x64",
+        (.Linux, .Aarch64) => "linux-arm64",
+        (.MacOs, .Aarch64) => "darwin-arm64",
+        (.MacOs, .X86_64) => "darwin-x64",
+        (_, _) => base.broken("no esbuild for this machine: the platform's pages are built with it"),
+    }
+    // The Rust fetches the pinned Node and pnpm and installs node_modules
+    // when it is missing or stale (fragment_devstack::node::locate,
+    // pnpm::ensure_modules): devstack's to port.
+    if !files.exists(paths.join(repo, "node_modules/esbuild")) {
+        base.broken<()>("not ported: installing node_modules (fragment_devstack::pnpm::ensure_modules); any `cargo xtask` build of this checkout does")
+    }
+    // beside esbuild's package where pnpm keeps it (node_modules/.pnpm),
+    // not at the top: only package.json's own packages are there
+    let esbuild = files.canonicalize(paths.join(repo, "node_modules/esbuild")) catch { e => base.broken("node_modules/esbuild: $e") }
+    let bin = paths.join(base.must(paths.parent(esbuild), "a package is in a directory"), "@esbuild/$platform/bin/esbuild")
+    let package = files.read_to_string(paths.join(repo, "package.json")) catch { e => base.broken("package.json: $e") }
+    let (_, pinned) = base.must(base.split_once(package, "\"esbuild\": \""), "package.json pins esbuild")
+    let (pin, _) = base.must(base.split_once(pinned, "\""), "package.json pins esbuild")
+    let out = proc.Command.new(bin).arg("--version").output() catch { e => base.broken("run $bin ($e)") }
+    let version = std.text.from_utf8_lossy(out.stdout).trim()
+    if version != pin {
+        base.broken<()>("$bin is esbuild $version, not package.json's $pin")
+    }
+    Esbuild { bin }
+}
+
+/// A name with its bytes' hash in it: `shell.js` → `shell.<12 hex>.js`,
+/// more digits only where the 12 lack a digit or a letter: the platform's
+/// own form, which crates/core/src/site.rs `hashed` keeps for good.
+priv fn hashed_name(name: str, bytes: [u8]) -> str {
+    let hex = std.enc.hex_str(std.crypto.sha256(bytes))
+    let n = 12u64
+    while !fits(hex[..n]) { n += 1 }
+    let hash = hex[..n].clone()
+    match base.split_once(name, ".") {
+        .Some((stem, ext)) => "$stem.$hash.$ext",
+        .None => "$name.$hash",
+    }
+}
+
+priv fn fits(h: str) -> bool {
+    let b = std.bytes.of_str(h)
+    b.any({ c => std.text.is_ascii_digit(c) }) && b.any({ c => std.text.is_ascii_alpha(c) })
+}
+
+/// A path esbuild names, relative to the repo (its working directory),
+/// as its real path.
+priv fn real(repo: str, path: str) -> str needs { os.All } {
+    files.canonicalize(paths.join(repo, path)) catch { e => base.broken("$path: $e") }
+}
+
+/// A source map's sources named by their path in the repo
+/// (`cell/shell/shell.js`), independent of the build directory.
+priv fn repo_sources(map: str, at: str, repo: str) -> str needs { os.All } {
+    let read = base.sure(try js.parse(map), "esbuild's source map is JSON")
+    let sources: Vec<std.json.Value> = []
+    for s in js.items(js.at(read, "sources")) {
+        let path = files.canonicalize(paths.join(at, base.must(s.as_str(), "a source is a path"))) catch { e => base.broken("a source of the map: $e") }
+        let rel = paths.strip_prefix(path, repo) ?? base.broken("$path is outside the repo")
+        sources.push(js.text(rel.replace("\\", "/")))
+    }
+    assert !sources.is_empty() // a source map names its sources
+    js.put(mut read, "sources", js.list(sources))
+    read.encode()
+}
+
+/// A file beside the page, excluding the platform's own names.
+priv fn local_name(name: str) -> bool {
+    !name.starts_with("__") && std.bytes.of_str(name).all({ b => std.text.is_ascii_alnum(b) || seq.has(b"-_.", b) })
+}
+
+/// The files of its own `page` names, each once, in the order it first
+/// names them: `"{link}<name>"`, a name of no folder ending in `.js`,
+/// `.css` or `.png`, not the platform's (`__*`).
+priv fn own_files(text: str, link: str) -> (Vec<str>, Vec<str>, Vec<str>) {
+    let scripts: Vec<str> = []
+    let styles: Vec<str> = []
+    let images: Vec<str> = []
+    for name in named(text, "\"$link") {
+        if !local_name(name) {
+            continue
+        }
+        if name.ends_with(".js") {
+            once(mut scripts, name)
+        } else if name.ends_with(".css") {
+            once(mut styles, name)
+        } else if name.ends_with(".png") && link == "./" {
+            once(mut images, name)
+        }
+    }
+    (scripts, styles, images)
+}
+
+/// What stands between each `open` of `text` and the next `"`, in order.
+priv fn named(text: str, open: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let rest = text.clone()
+    while base.split_once(rest, open) is .Some(pair) {
+        let (_, after) = pair
+        if base.split_once(after, "\"") is .Some(closed) {
+            out.push(closed.0.clone())
+        }
+        rest = after.clone()
+    }
+    out
+}
+
+priv fn once(mut list: Vec<str>, name: str) {
+    if !list.any({ n => n == name }) {
+        list.push(name.clone())
+    }
+}
+
+/// Stamps `./__fonts/<font>` references in a built blessed page or stylesheet
+/// with `?v=<sha256[..20]>` so `fragment_font_asset` serves them immutable.
+priv fn version_fonts(move text: str, shell_dir: str) -> str needs { os.All } {
+    let prefix = "\"./__fonts/"
+    let names: sorted.Set<str> = sorted.Set.new()
+    for name in named(text, prefix) {
+        if (name.ends_with(".ttf") || name.ends_with(".woff2")) && !name.contains("/") && !name.contains("?") {
+            let _ = names.insert(name.clone())
+        }
+    }
+    for name in names.list() {
+        let bytes = files.read(paths.join(shell_dir, name)) catch { e => base.broken("font $name: $e") }
+        let ver = std.enc.hex_str(std.crypto.sha256(bytes))[..20].clone()
+        text = text.replace("$prefix$name\"", "$prefix$name?v=$ver\"")
+    }
+    text
+}
+
+/// Builds `page` into `out`: a bundle and its map for each script it
+/// names, its stylesheets and images by their hashed names, and its page
+/// naming them.
+pub fn build(esbuild: Esbuild, page: Page, repo: str, out: str) -> Made needs { os.All } {
+    let what = paths.join(page.dir, "index.html")
+    let text = read_text(what)
+    let (entries, styles, images) = own_files(text, page.link)
+    if entries.is_empty() {
+        base.broken<()>("$what names no script of its own to bundle")
+    }
+    let _ = try files.remove_dir_all(out)
+    files.create_dir_all(out) catch { e => base.broken<()>("the build's directory: $e") }
+    let raw = paths.join(out, "raw")
+    let meta = bundle(esbuild, page, entries, repo, out)
+    let made = Made { files: [], bundles: [], inputs: sorted.Set.new() }
+    let externals: sorted.Set<str> = sorted.Set.new()
+    let weight = 0u64
+    for entry in entries {
+        let stem = base.sure(try entry.strip_suffix(".js"), "an entry is a .js file")
+        let output = output_of(meta, repo, entry, files.canonicalize(paths.join(raw, "$stem.js")) catch { e => base.broken("esbuild's bundle: $e") })
+        let inputs: Vec<str> = []
+        for (p, _) in js.members(js.at(output, "inputs")) {
+            inputs.push(real(repo, p))
+        }
+        if inputs.find({ p => made.inputs.contains(p) }) is .Some(shared) {
+            base.broken<()>("$what's scripts both hold $shared: each bundle would run its own copy (one entry, importing both, runs one)")
+        }
+        for p in inputs {
+            let _ = made.inputs.insert(p.clone())
+        }
+        for import in js.items(js.at(output, "imports")) {
+            if js.at(import, "external") == js.yes(true) {
+                let _ = externals.insert(base.must(js.at(import, "path").as_str(), "an import names its path"))
+            }
+        }
+        let map = repo_sources(read_text(paths.join(raw, "$stem.js.map")), raw, repo)
+        let script = files.read(paths.join(raw, "$stem.js")) catch { e => base.broken("esbuild's bundle: $e") }
+        weight += script.len()
+        let js_name = hashed_name(entry, script)
+        // --sourcemap=external emits no link. Keep the map keyed by its
+        // exact bundle for debugging, outside the files served by the cell.
+        put(paths.join(out, "$js_name.map"), std.bytes.of_str(map))
+        let path = paths.join(out, js_name)
+        put(path, script)
+        made.files.push(Built { rel: js_name.clone(), path })
+        made.bundles.push((entry.clone(), js_name))
+    }
+    let _ = try files.remove_dir_all(raw)
+    if weight > PAGE_BUNDLES_MAX_BYTES {
+        base.broken<()>("$what's bundles are $weight bytes, past $PAGE_BUNDLES_MAX_BYTES")
+    }
+    if !externals.list().all({ e => e.starts_with("./__") && !e[2..].contains("/") }) {
+        base.broken<()>("a bundle imports nothing of its own outside it: ${std.text.join(externals.list(), ", ")}")
+    }
+    let renamed = rename_beside(page, mut made, styles, images, paths.join(repo, "cell/shell"), out)
+    for (from, to) in renamed {
+        text = text.replace("\"${page.link}$from\"", "\"${page.link}$to\"")
+    }
+    text = version_fonts(text, paths.join(repo, "cell/shell"))
+    // its bundles first, then the platform's modules they import, all asked at once
+    let preloads = ""
+    for (_, name) in made.bundles {
+        preloads.push("  <link rel=\"modulepreload\" href=\"${page.link}$name\">\n")
+    }
+    for e in externals.list() {
+        preloads.push("  <link rel=\"modulepreload\" href=\"${page.link}${e[2..]}\">\n")
+    }
+    if text.count("</head>") != 1 {
+        base.broken<()>("$what has one head")
+    }
+    let page_out = paths.join(out, "index.html")
+    put(page_out, std.bytes.of_str(text.replace("</head>", "$preloads</head>")))
+    made.files.push(Built { rel: "index.html", path: page_out })
+    made.files.sort_by({ a, b => a.rel.cmp(b.rel) })
+    made
+}
+
+/// Runs esbuild over `entries` into `out`'s `raw`: its metafile.
+priv fn bundle(esbuild: Esbuild, page: Page, entries: [str], repo: str, out: str) -> std.json.Value needs { os.All } {
+    let meta_path = paths.join(out, "meta.json")
+    let scripts = seq.map(entries, { e => paths.join(page.dir, e) })
+    let status = proc.Command.new(esbuild.bin)
+        .current_dir(repo)
+        .args(scripts)
+        .args(["--bundle", "--format=esm", "--minify", "--sourcemap=external", "--charset=utf8", "--log-level=warning", "--external:./__*", "--entry-names=[name]"])
+        .arg("--outdir=${paths.join(out, "raw")}")
+        .arg("--metafile=$meta_path")
+        .status() catch { e => base.broken("run ${esbuild.bin}: $e") }
+    if !status.success() {
+        base.broken<()>("esbuild, ${page.dir}'s scripts: $status")
+    }
+    base.sure(try js.parse(read_text(meta_path)), "its metafile is JSON")
+}
+
+/// What the metafile says of the bundle at `raw`.
+priv fn output_of(meta: std.json.Value, repo: str, entry: str, raw: str) -> std.json.Value needs { os.All } {
+    for (path, output) in js.members(js.at(meta, "outputs")) {
+        if real(repo, path) == raw {
+            return output.clone()
+        }
+    }
+    base.broken("esbuild's metafile names $entry's bundle")
+}
+
+/// Names `page`'s images and stylesheets by their hashes, into `made`:
+/// every file of it that is named anew, its bundles first, and its name.
+priv fn rename_beside(page: Page, mut made: Made, styles: [str], move images: Vec<str>, shell_dir: str, out: str) -> Vec<(str, str)> needs { os.All } {
+    let renamed: Vec<(str, str)> = made.bundles.clone()
+    // A template's stylesheet can be the only place an image is named.
+    // Discover those URLs before hashing the images and then the sheets.
+    let sheets: Vec<(str, str)> = []
+    for style in styles {
+        let raw = read_text(paths.join(page.dir, style))
+        if page.link == "./" {
+            for url in seq.after(raw.split("url(\""), 1) {
+                let .Some((name, _)) = base.split_once(url, "\")") else { continue }
+                if name.ends_with(".png") && local_name(name) {
+                    once(mut images, name)
+                }
+            }
+        }
+        sheets.push((style.clone(), raw))
+    }
+    let hashed_images: Vec<(str, str)> = []
+    for image in images {
+        let source = paths.join(page.dir, image)
+        let held = files.read(source) catch { e => base.broken("$source: $e") }
+        let name = hashed_name(image, held)
+        made.files.push(Built { rel: name.clone(), path: source })
+        hashed_images.push((image.clone(), name.clone()))
+        renamed.push((image.clone(), name))
+    }
+    for (style, raw) in sheets {
+        let rewritten = version_fonts(raw.clone(), shell_dir)
+        for (from, to) in hashed_images {
+            rewritten = rewritten.replace("url(\"$from\")", "url(\"$to\")")
+        }
+        let name = hashed_name(style, std.bytes.of_str(rewritten))
+        let path = paths.join(out, name)
+        put(path, std.bytes.of_str(rewritten))
+        made.files.push(Built { rel: name.clone(), path })
+        renamed.push((style.clone(), name))
+    }
+    renamed
+}
+
+priv fn read_text(path: str) -> str needs { os.All } {
+    files.read_to_string(path) catch { e => base.broken("$path: $e") }
+}
+
+priv fn put(path: str, bytes: [u8]) needs { os.All } {
+    files.write(path, bytes) catch { e => base.broken("$path: $e") }
+}

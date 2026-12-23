@@ -1,0 +1,267 @@
+/// A guest buys a seat on Stripe's own Checkout and their first agent
+/// answers (docs/billing.md), in Chrome on a branch preview with Stripe's
+/// sandbox: a new person's path, as a person takes it. The `billing` and
+/// `billing-page` sections pay on the Stripe fake; this one pays on
+/// Stripe's hosted page with its test card. The hosted lane runs it by name
+/// (`cargo xtask e2e --hosted … --only checkout --operator-key-file …`).
+///
+/// An e2e person signs in as a seat, so the deployment's operator makes
+/// them a guest. They land on the welcome; its $200 always-on seat (the
+/// one sold) goes to Stripe's Checkout, paid with 4242 4242 4242 4242;
+/// Checkout's return comes back to
+/// the welcome, which seats them and makes their first agent as the
+/// shell's first run does, never through settings; "hello" is answered,
+/// and the answer is in the chat the shell shows. Then its computer sleeps and
+/// what the shell made is deleted (its labels are the shell's, not the
+/// run's, so `--sweep` would not find them). The subscription stays in the
+/// sandbox: canceling it is the portal's, a person's.
+///
+/// A check that depends on what the model chooses to do says so in its text.
+namespace fragment.e2e.lanes.checkout
+
+pub const SECTION: str = "checkout"
+
+/// The paid calls the run lends the person: their agent's first turn (its
+/// reply, Hermes' title).
+priv const PAID_CALLS: u64 = 10
+/// Stripe's sandbox card that pays at once, without 3-D Secure, and what
+/// else Checkout asks of it (each by its field's id): any future date, any
+/// CVC, any ZIP.
+priv const CARD: [(str, str); 5] = [("cardNumber", "4242424242424242"), ("cardExpiry", "1234"), ("cardCvc", "123"), ("billingName", "E2E Checkout"), ("billingPostalCode", "94110")]
+/// Where Stripe's hosted Checkout is.
+priv const STRIPE: str = "https://checkout.stripe.com/"
+/// The shell's pages, and Stripe's, to load and answer.
+priv const PAGE: u64 = os.secs(60)
+/// A payment, to Checkout's return to the platform.
+priv const PAID: u64 = os.secs(90)
+/// A new computer's first start on a preview, to its agent following its
+/// chat (the shell's first run waits for it).
+priv const FIRST_START: u64 = os.secs(10 * 60)
+/// A turn that answers in words.
+priv const REPLY: u64 = os.secs(5 * 60)
+/// Its owner's sleep, asked until it is asleep.
+priv const SLEEP: u64 = os.secs(3 * 60)
+priv const POLL: u64 = os.secs(3)
+
+/// Asks `f` every `POLL` until it answers, or `bound` passes.
+priv fn within<T>(bound: u64, f: || -> Option<T>) -> Option<T> needs { e2e.All } {
+    let at = "(its place is not known here)"
+    let t0 = clock.now()
+    loop {
+        if f() is .Some(v) {
+            return .Some(v)
+        }
+        if e2e.since(t0) >= bound {
+            os.line("      (a wait ran out its ${e2e.took(bound)} $at)")
+            return .None
+        }
+        e2e.sleep(POLL)
+    }
+}
+
+/// The person's own fragment of `kind`, by its list.
+priv fn own(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, kind: str) -> Option<str> needs { e2e.All } {
+    let listed = (try api.signed(keys, "GET", "/api/fragments", .None)).ok()?
+    js.at(js.array(js.at(listed.body, "fragments"))?.find({ f => js.at(f, "kind") == js.of(kind) && js.at(f, "role") == js.text("owner") })?, "name").as_str().map({ move x => "$x" })
+}
+
+priv fn pay_digits(t: str) -> str {
+    base.keep_chars(t, { c => c >= '0' && c <= '9' })
+}
+
+/// Stripe's Checkout, paid with the test card: the card's form opened (an
+/// accordion of payment methods shows it at a click), each field it asks
+/// for focused and typed as a person types it, and read back (a click
+/// could land on the field above as the form grows under it), Link's
+/// opt-in turned off (on, it asks for a phone number), and Pay pressed.
+/// The filled form is shot beside its Pay button.
+priv fn pay(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, shot: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let form = "(() => { if (!document.querySelector('#cardNumber')) document.querySelector('[data-testid=\"card-accordion-item-button\"]')?.click(); return !!document.querySelector('#cardNumber'); })()"
+    if !(b.until(page, form, PAGE)) { fail base.oops("Stripe's Checkout showed no card form") }
+    let filled = sorted.Map.new()
+    for (id, text) in CARD {
+        // bounded: three tries a field
+        for _ in 0..3 {
+            let state = b.eval(page, "(() => { const e = document.getElementById(${base.quoted(id)}); if (!e || e.offsetParent === null) return 'absent'; if (e.value) return 'filled'; e.scrollIntoView({ block: 'center' }); e.focus(); return document.activeElement === e ? 'focused' : 'unfocused'; })()")?
+            if js.of(state) == js.text("focused") {
+                b.type_text(page, text)?
+            }
+            e2e.sleep(os.ms(300))
+            let value = b.eval(page, "document.getElementById(${base.quoted(id)})?.value ?? null")?
+            let typed = (value.as_str() is .Some(v) && (v == text || (!pay_digits(v).is_empty() && pay_digits(v) == pay_digits(text))))
+            filled.insert(id.clone(), js.obj([("state", js.of(state)), ("value", js.of(value))]))
+            if js.of(state) == js.text("absent") || typed {
+                break
+            }
+            // a wrong value is cleared and typed again
+            b.eval(page, "(() => { const e = document.getElementById(${base.quoted(id)}); if (e) { e.select(); document.execCommand('delete'); } return true; })()")?
+        }
+    }
+    b.eval(page, "(() => { const link = document.getElementById('enableStripePass'); if (link?.checked) link.click(); return true; })()")?
+    e2e.sleep(os.ms(800))
+    let link = b.eval(page, "document.getElementById('enableStripePass')?.checked ?? null")?
+    b.eval(page, "(document.querySelector(${base.quoted(SUBMIT)})?.scrollIntoView({ block: 'center' }), true)")?
+    let _ = (try b.screenshot(page, shot))
+    b.click(page, SUBMIT)?
+    js.obj([("filled", js.of(filled)), ("linkOptIn", js.of(link))])
+}
+
+/// Checkout's Pay button.
+priv const SUBMIT: str = "[data-testid=\"hosted-payment-submit-button\"]"
+
+/// What Stripe's page shows, when it does not pay: its errors, the frames
+/// it opened (a challenge's), the end of its text, and who it was told
+/// the browser is.
+priv fn stripe_state(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page) -> std.json.Value needs { e2e.All } {
+    let state = "({ url: location.href, errors: [...document.querySelectorAll('.FieldError, [role=alert], .ConfirmPaymentButton--error, .Notice')].map((e) => e.textContent.trim()).filter(Boolean), frames: [...document.querySelectorAll('iframe')].map((f) => (f.src || f.name || '').slice(0, 100)), text: document.body.innerText.slice(-1200), agent: navigator.userAgent })"
+    (b.eval(page, state) ?? std.json.Value.Null)
+}
+
+// the agent's first reply of `turn` with a word in it
+priv fn checkout_reply(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, chat: str, identity: str, turn: str) -> Option<str> needs { e2e.All } {
+    let replies = fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, keys, chat, "chat"), identity).filter({ r => js.at(js.at(r, "body"), "turn") == js.of(turn) })
+    seq.find_map(replies, { r => js.at(js.at(r, "body"), "text").as_str().filter({ t => !base.trim(t).is_empty() }).map({ move x => "$x" }) })
+}
+
+pub fn checkout(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let why = "it buys a $200 always-on seat on Stripe's sandbox Checkout in Chrome and starts a real agent for it, and spends up to $PAID_CALLS of the run's paid calls"
+    if !s.section_by_name(SECTION, [fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Operator, fragment.e2e.needs.Need.Chrome, fragment.e2e.needs.Need.Computers, fragment.e2e.needs.Need.Models, fragment.e2e.needs.Need.RealAgent], why) {
+        return
+    }
+    if !(api.signs_in_by_levers()) { fail base.oops("a real agent's person signs in through a preview's levers") }
+    let operator = s.wiper.clone() ?? fail base.oops("Need::Operator lends an operator key")
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for Stripe's Checkout (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let shots = s.dir(SECTION)?
+
+    // ---- a guest: e2e people sign in as seats, so the operator makes one a guest
+    let keys = e2e.key()
+    let email = fragment.e2e.api.Api.email_of(keys)
+    let (session, who) = api.e2e_sign_in(email, PAID_CALLS)?
+    api.approve(session, keys)?
+    os.line("      ($email, lent $PAID_CALLS paid calls)")
+    let made_guest = api.signed(operator, "POST", "/api/ledger/$who/plan", .Some(js.obj([("id", js.of("checkout-${keys.pubkey_hex()[..12]}")), ("plan", js.text("guest"))])))?
+    if !(made_guest.status == 200) { fail base.oops("making a guest: $made_guest") }
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let page = b.open("${api.base}/")?
+    b.viewport(page, 1280, 800, false)?
+    let welcome = b.until(page, "location.pathname === '/welcome' && !!document.querySelector('#first-run-card [data-plan=seat_always_on]')", PAGE)
+    let _ = (try b.screenshot(page, paths.join(shots, "1-welcome.png")))
+    s.ok("a new guest lands on the welcome, its $200 always-on seat offered", welcome, b.eval(page, "document.getElementById('first-run-card')?.innerText ?? ''")?)
+
+    // ---- Stripe's own Checkout, paid with the test card
+    b.eval(page, "(document.querySelector('#first-run-card [data-plan=seat_always_on]')?.click(), true)")?
+    let at_stripe = b.until(page, "location.href.startsWith(${base.quoted(STRIPE)})", PAGE)
+    s.ok("its $200 always-on seat goes to Stripe's hosted Checkout", at_stripe, b.eval(page, "location.href")?)
+    if !at_stripe {
+        let _ = (try b.screenshot(page, paths.join(shots, "2-no-checkout.png")))
+        return
+    }
+    let t_pay = clock.now()
+    let paid = (try pay(mut b, page, paths.join(shots, "2-checkout.png")))
+    // back at the welcome's return: its seat step done, the first run in its chat, at home's address
+    let seated = "document.getElementById('first-run').hidden && !document.getElementById('layout').hidden && !!document.querySelector('#frames iframe[data-fragment]')"
+    let back = paid.is_ok() && b.until(page, "location.href === ${base.quoted("${api.base}/")} && $seated", PAID)
+    let stripe = if back { std.json.Value.Null } else { stripe_state(mut b, page) }
+    if !back {
+        let _ = (try b.eval(page, "(document.querySelector(${base.quoted(SUBMIT)})?.scrollIntoView({ block: 'center' }), true)"))
+    }
+    let _ = (try b.screenshot(page, paths.join(shots, "3-paid.png")))
+    os.line("      (Pay pressed to their seat: ${e2e.took_to(e2e.since(t_pay), 1)})")
+    let seat = ((try api.signed(keys, "GET", "/api/seat", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+    s.ok(
+        "paid with 4242 4242 4242 4242, Checkout's return comes back to the welcome, which seats them: a $200 always-on seat, paid, in good standing",
+        back && js.at(js.at(seat, "seat"), "kind") == js.text("seat_always_on") && js.at(js.at(seat, "seat"), "comped") == js.yes(false) && js.at(js.at(seat, "seat"), "good") == js.yes(true),
+        js.obj([
+            ("paid", match paid {
+                .Ok(v) => js.obj([("Ok", js.of(v))]),
+                .Err(e) => js.obj([("Err", js.of("$e"))]),
+            }),
+            ("stripe", js.of(stripe)),
+            ("seat", js.of(seat)),
+        ]),
+    )
+    if !back {
+        return
+    }
+
+    // ---- their first agent, as the shell's first run makes it, at once,
+    // in its chat: its card goes once the agent follows the chat
+    let t_agent = clock.now()
+    let creating = b.until(page, "location.pathname === '/' && !document.getElementById('layout').hidden && !!document.querySelector('#frames iframe[data-fragment]')", PAGE)
+    let first_chat = (own(api, keys, "chat") ?? std.Default.default())
+    let ready = creating
+        && !first_chat.is_empty()
+        && s.eventually(FIRST_START, { => (try b.eval_in_frame(page, first_chat, "!document.querySelector('.setup-card') && !!document.querySelector('.msg.agent')")).ok() == .Some(js.yes(true)) })
+    let _ = (try b.screenshot(page, paths.join(shots, "4-chat.png")))
+    os.line("      (their seat to its chat open, its computer's first start: ${e2e.took_to(e2e.since(t_agent), 1)})")
+    let (agent, chat) = ((own(api, keys, "agent") ?? std.Default.default()), (own(api, keys, "chat") ?? std.Default.default()))
+    let computer = ((try api.signed(keys, "GET", "/api/computers", .None)).ok().and_then({ move r => js.object(js.nth(js.at(r.body, "computers"), 0).clone()) }).map({ move m => js.obj(m.pairs()) }) ?? std.json.Value.Null)
+    let id = "${(js.at(computer, "computer").as_str() ?? "")}"
+    let identity = "${(js.array(js.at(computer, "agents")).and_then({ move l => l.find({ a => js.at(a, "fragment") == js.of(agent) }) }).and_then({ move a => js.at(a, "identity").as_str() }) ?? "")}"
+    s.ok(
+        "the first run makes their agent, its chat and its computer, and opens its chat once it is up, within ${e2e.took(FIRST_START)}",
+        ready && !agent.is_empty() && !chat.is_empty() && !identity.is_empty(),
+        js.obj([
+            ("creating", js.of(creating)),
+            ("agent", js.of(agent)),
+            ("chat", js.of(chat)),
+            ("computer", js.of(computer)),
+            ("firstRun", js.of(b.eval(page, "document.getElementById('first-run')?.innerText ?? ''")?)),
+        ]),
+    )
+
+    if ready && !identity.is_empty() {
+        // ---- "hello", answered, in the chat the shell shows
+        let t_hello = clock.now()
+        let said = api.signed(keys, "POST", "/api/f/$chat/channels/chat", .Some(js.obj([("id", js.text("checkout-hello")), ("body", js.obj([("text", js.text("hello"))]))])))?
+        let turn = fragment.e2e.lanes.computers.turn_of(agent, chat, "chat", (js.at(js.at(said.body, "record"), "seq").as_i64() ?? 0))
+        let reply = within(REPLY, { => checkout_reply(api, keys, chat, identity, turn) })
+        os.line("      (hello to its first reply: ${e2e.took_to(e2e.since(t_hello), 1)})")
+        s.ok("\"hello\" is answered within ${e2e.took(REPLY)} (model-dependent)", said.status == 200 && reply.is_some(), js.obj([("said", js.of(said.body)), ("reply", js.of(reply))]))
+        // a word of its answer, as the chat's page draws it (markdown aside)
+        let word = ""
+        for w in base.split_where((reply.clone() ?? ""), { c => !std.text.is_alphabetic(c) }) {
+            // the last of the longest, as `max_by_key` has it
+            if w.len() >= word.len() {
+                word = w.clone()
+            }
+        }
+        let shown = !word.is_empty() && b.until(page, "!!document.querySelector('#frames iframe[data-fragment=${base.quoted(chat)}]')", PAGE) && {
+            let t0 = clock.now()
+            // bounded: PAGE
+            loop {
+                let text = ((try b.eval_in_frame(page, chat, "document.body.innerText")).ok().and_then({ move v => v.as_str().map({ move x => "$x" }) }) ?? std.Default.default())
+                if text.contains(word) || e2e.since(t0) > PAGE {
+                    break text.contains(word)
+                }
+                e2e.sleep(POLL)
+            }
+        }
+        let _ = (try b.screenshot(page, paths.join(shots, "5-reply.png")))
+        s.ok("its answer shows in the chat the shell has open", shown, js.obj([("word", js.of(word))]))
+    }
+
+    // ---- what it spent; then asleep, and what the shell made deleted
+    let used = fragment.e2e.lanes.ledger.entries(api, who, "aig:").len() + fragment.e2e.lanes.ledger.entries(api, who, "step:").len()
+    os.line("      ($used of the $PAID_CALLS paid calls lent)")
+    s.ok("its paid calls stayed within the $PAID_CALLS the run lent it", used <= PAID_CALLS, used)
+    b.close(page)?
+    if !id.is_empty() {
+        e2e.sleep(fragment.e2e.lanes.computers.QUEUE_DRAIN)
+        let slept = within(SLEEP, { =>
+            let _ = (try api.signed(keys, "POST", "/api/computers/$id/sleep", .Some(js.obj([]))))
+            (if (fragment.e2e.lanes.computers.phase(api, keys, id) == "asleep") { .Some(()) } else { .None })
+        })
+        s.ok("its computer sleeps at the end", slept.is_some(), fragment.e2e.lanes.computers.phase(api, keys, id))
+    }
+    let names: Vec<str> = seq.filter_map(js.items(js.at(api.signed(keys, "GET", "/api/fragments", .None)?.body, "fragments"))
+        .filter({ f => js.at(f, "role") == js.text("owner") }), { f => js.at(f, "name").as_str().map({ move x => "$x" }) })
+    let deleted: Vec<u16> = (names.map({ n => ((try api.signed(keys, "DELETE", "/api/f/$n", .None)).map({ move r => r.status }).ok() ?? 0) }))
+    s.ok("what the shell made for them is deleted", deleted.all({ s => s == 200 }), js.obj([("names", js.of(names)), ("deleted", js.of(deleted))]))
+    os.line("      (screenshots: ${shots})")
+
+}

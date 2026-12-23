@@ -1,0 +1,147 @@
+/// The debt ledger's retirement dates (docs/technical-debt-ledger.md, "Retire
+/// by"). An entry that is a retirement (a second way to do one job, a path
+/// kept for older releases or clients, a move's leftovers) says by when it
+/// goes, as a date or as after another entry. `cargo xtask check` warns of
+/// each date passed, and of each entry still waiting on one the ledger no
+/// longer holds. A warning, never a failure: a day passing never stops a
+/// merge (a new gate warns first). The date lives in the ledger alone; the
+/// Linear issue that does the work links the entry.
+namespace fragment.xtask.retire
+
+pub const LEDGER: str = "docs/technical-debt-ledger.md"
+/// An entry's line, a bullet of its own (an empty one is read, and warns).
+priv const MARK: str = "- **Retire by:**"
+
+/// Why one entry is due.
+@derive(Eq)
+pub enum Why {
+    /// Its date (YYYY-MM-DD) is before today.
+    Passed(str),
+    /// It retires after an entry the ledger no longer holds.
+    Gone(str),
+    /// Its line names neither a date nor `after "<an entry's title>"`.
+    Unread(str),
+    /// It has more than one line.
+    Twice,
+}
+
+@derive(Eq)
+pub struct Due {
+    /// Its `Retire by` line, from 1.
+    pub line: u64,
+    pub title: str,
+    pub why: Why,
+}
+
+impl Show for Due {
+    fn show(me: Due, mut out: str) {
+        let line = me.line
+        let title = me.title.clone()
+        match me.why {
+            .Passed(date) => out.push("$LEDGER:$line: \"$title\" was to retire by $date: retire it, or move its date in a PR that says why"),
+            .Gone(after) => out.push("$LEDGER:$line: \"$title\" retires after \"$after\", which the ledger no longer holds: give it a date of its own"),
+            .Unread(value) => out.push("$LEDGER:$line: \"$title\" says Retire by ${base.quoted(value)}: name a date (YYYY-MM-DD) or after \"<another entry's title>\""),
+            .Twice => out.push("$LEDGER:$line: \"$title\" has a second Retire by line: keep one"),
+        }
+    }
+}
+
+/// What a line names: a date, or another entry's title.
+priv enum By {
+    Date(str),
+    After(str),
+}
+
+priv fn by(value: str) -> Option<By> {
+    if (try value.strip_prefix("after \"")).ok() is .Some(rest) {
+        let (title, _) = base.split_once(rest, "\"")?
+        return if title.is_empty() { .None } else { .Some(By.After(title)) }
+    }
+    let date = base.part(value, 0, 10)?
+    let b = std.bytes.of_str(date)
+    if !(digits(b, 0, 4) && b[4] == '-' && digits(b, 5, 7) && b[7] == '-' && digits(b, 8, 10)) || (value.len() > 10 && (std.text.is_ascii_alnum(value.byte(10)) || value.byte(10) == '-')) {
+        return .None
+    }
+    let year = nums.read_u32(date[0..4])?
+    let month = nums.read_u32(date[5..7])?
+    let day = nums.read_u32(date[8..10])?
+    // a day its month has, February's in a leap year too
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    let days = match month {
+        2 if leap => 29u32,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        n if n >= 1 && n <= 12 => 31,
+        _ => return .None,
+    }
+    (if (day >= 1 && day <= days) { .Some(By.Date(date)) } else { .None })
+}
+
+priv fn digits(b: [u8], from: u64, to: u64) -> bool {
+    b[from..to].to_vec().all({ c => std.text.is_ascii_digit(c) })
+}
+
+/// Every entry of `ledger` due on `today` (YYYY-MM-DD).
+pub fn due(ledger: str, today: str) -> Vec<Due> {
+    let titles: Vec<str> = []
+    // (its line, its entry, what it says, its entry's earlier lines)
+    let said: Vec<(u64, str, str, u64)> = []
+    let lines = ledger.lines()
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        let at = i
+        i += 1
+        if (try line.strip_prefix("## ")).ok() is .Some(title) {
+            titles.push(base.trim(title))
+        } else if (try line.strip_prefix(MARK)).ok() is .Some(value) {
+            let title = (seq.last(titles) ?? "")
+            let value = base.trim(value)
+            // its bullet's wrapped lines
+            while i < lines.len() && lines[i].starts_with("  ") && !base.trim(lines[i]).is_empty() {
+                value.push(" ")
+                value.push(base.trim(lines[i]))
+                i += 1
+            }
+            let earlier = said.clone().filter({ pair => pair.1 == title }).len()
+            said.push((at + 1, title, value, earlier))
+        }
+    }
+    let due: Vec<Due> = []
+    for (line, title, value, earlier) in said {
+        let why: Option<Why> = if earlier > 0 {
+            .Some(Why.Twice)
+        } else {
+            match by(value) {
+                .Some(.Date(date)) => (if (date < today) { .Some(Why.Passed("$date")) } else { .None }),
+                .Some(.After(after)) if after == title => .Some(Why.Unread(value.clone())),
+                .Some(.After(after)) => (if (!titles.contains(after)) { .Some(Why.Gone("$after")) } else { .None }),
+                .None => .Some(Why.Unread(value.clone())),
+            }
+        }
+        if why is .Some(why) {
+            due.push(Due { line, title: title.clone(), why: why.clone() })
+        }
+    }
+    due
+}
+
+/// Today, UTC, as the ledger writes a date.
+priv fn today() -> str needs { task.All } {
+    let secs = os.now_ms() / 1000
+    let (y, m, d) = fragment.core.cron.civil((secs / 86_400).to_i64())
+    "${base.fmt(y, "04")}-${base.fmt(m, "02")}-${base.fmt(d, "02")}"
+}
+
+/// Each entry due, said on stderr as a warning; nothing fails.
+pub fn warn(root: str) needs { task.All } {
+    match (try sh.read_text(paths.join(root, LEDGER))) {
+        .Ok(text) => {
+            for d in due(text, today()) {
+                os.warn("warning: $d")
+            }
+        }
+        .Err(e) => os.warn("warning: $LEDGER not read, so no retirement was checked: $e"),
+    }
+}
+

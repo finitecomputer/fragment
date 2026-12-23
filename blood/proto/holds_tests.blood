@@ -1,0 +1,27 @@
+/// What the Rust asserts as it compiles (`const _: () = assert!(…)`) is a const
+/// here, `HOLDS_1` on, beside what it is about. Blood looks at a const only when
+/// something names it: these tests do, and are refused when one does not hold.
+/// Written by core/port/holds.py.
+namespace fragment.proto
+
+test "its limits hold together" {
+    let _ = HOLDS_10
+    let _ = HOLDS_11
+    let _ = HOLDS_12
+    let _ = HOLDS_13
+    let _ = HOLDS_14
+    let _ = HOLDS_4
+    let _ = HOLDS_5
+    let _ = HOLDS_6
+    let _ = HOLDS_7
+    let _ = HOLDS_8
+    let _ = HOLDS_9
+}
+
+namespace fragment.proto.limits
+
+test "its limits hold together" {
+    let _ = HOLDS_1
+    let _ = HOLDS_2
+    let _ = HOLDS_3
+}

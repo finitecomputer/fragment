@@ -1,0 +1,762 @@
+/// The board template (templates/board): an agent's designs side by side
+/// on one canvas, scaffolded and deployed with the CLI, each frame one file
+/// written as an agent writes it (at main by `fragment sync` and `fragment
+/// write`, never deployed, then `put_frame`). Valid: the manifest lists each
+/// frame; a page at each named width renders its content at that width, a
+/// picture shows, and a page past the blob threshold (1 MiB, a picture
+/// inline) runs its scripts as one under it does; when the agent changes one
+/// frame, that frame alone loads again, in the owner's page and in a second
+/// viewer's (by the share link), and each keeps its own pan and zoom; a
+/// removed frame goes; Done leaves a page in use whose keys stay inside it,
+/// on a desktop and a phone; Fit shows frames at the board's far corners; at
+/// a phone's width it fits and pinches. Invalid: a frame's scripts reach
+/// neither the board nor the viewer's session, cookies or storage, and can't
+/// navigate the board (the sandbox); a frame is one file on every board, its
+/// sibling stylesheet never loads; the operations' refusals: each field's
+/// bounds (the schema), what the app checks, an added viewer's change, the
+/// 49th frame. Failure: a load that fails (before its headers, after them,
+/// or past 16 MiB, stopped as it streams) keeps the page shown, says why on
+/// the frame and is tried again; a file not written yet loads at the same
+/// rev once it is; a superseded or removed pending load shows nothing.
+/// Replay and restart: a retried put_frame answers its first result and
+/// redraws nothing, its id with another input refused; a page that missed a
+/// removal (frozen meanwhile) loads the frame put again, with a changed file
+/// and with the same; after a deploy drops the pages' sockets, they follow
+/// the next change. With `FRAGMENT_E2E_KEEP`, the run keeps its screenshots
+/// in `board-media/`.
+namespace fragment.e2e.lanes.board
+
+priv const WAIT: u64 = os.secs(20)
+/// The board's frames (templates/board/app.mjs `FRAMES_MAX`).
+priv const FRAMES_MAX: u64 = 48
+/// The size from which a file is a blob (`blobMinBytes`).
+priv const BLOB_MIN_BYTES: u64 = 1024 * 1024
+/// The screenshot frame's picture, and the width it is shown at.
+priv const SHOT: (u32, u32) = (320, 200)
+priv const SHOT_SHOWN: u32 = 640
+
+/// Frame `id`'s page: its title, an input to type in, and a probe of what
+/// its scripts reach (a top navigation tried among them), sent to the
+/// board's page at each load (the board's test listener keeps it: `HEARD`).
+priv fn frame_page(id: str, title: str, extra_head: str, extra_body: str) -> str {
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>$title</title>\n<style>body { margin: 0; font: 16px system-ui; } h1 { margin: 40px; color: rgb(10, 20, 30); } input { margin: 0 40px; }</style>\n$extra_head\n</head>\n<body>\n<h1>$title</h1>\n<input id=\"field\" placeholder=\"Type here\">\n$extra_body\n<script>\naddEventListener(\"load\", async () => {\n  // its width as its scripts see it at load, before anything waits\n  const width = innerWidth;\n  const tried = (f) => { try { f(); return \"reached\"; } catch { return \"blocked\"; } };\n  let fetched;\n  try {\n    const r = await fetch(\"/__op/frames\", { method: \"POST\", credentials: \"include\", headers: { \"content-type\": \"application/json\" }, body: '{\"id\":\"probe\",\"input\":{}}' });\n    fetched = \"status \" + r.status;\n  } catch {\n    fetched = \"blocked\";\n  }\n  let navigated;\n  try {\n    top.location.href = \"about:blank#escaped\";\n    navigated = \"tried\";\n  } catch {\n    navigated = \"blocked\";\n  }\n  parent.postMessage({\n    board_e2e: ${base.quoted(id)},\n    text: document.querySelector(\"h1\").innerText,\n    width,\n    origin: self.origin,\n    color: getComputedStyle(document.querySelector(\"h1\")).color,\n    inline: document.getElementById(\"inline\")?.naturalWidth ?? null,\n    parent: tried(() => parent.document.title),\n    top: tried(() => top.location.href),\n    navigated,\n    cookie: tried(() => document.cookie),\n    storage: tried(() => localStorage.length),\n    fetched,\n  }, \"*\");\n});\n</script>\n</body>\n</html>\n"
+}
+
+/// The board page's own listener of its frames' probes, set before its
+/// scripts run (`open_with_script`).
+priv const HEARD: str = "window.__heard = []; addEventListener('message', (e) => { if (e.data && e.data.board_e2e) window.__heard.push(e.data); });"
+
+/// The probes heard from frame `id`, in order.
+priv fn heard(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, id: str) -> Vec<std.json.Value> needs { e2e.All } {
+    let v = (((try chrome.eval(page, "JSON.stringify((window.__heard ?? []).filter((m) => m.board_e2e === ${base.quoted(id)}))"))).ok() ?? std.json.Value.Null)
+    js.items(v.as_str().and_then({ move t => (try js.parse(t)).ok() }) ?? std.json.Value.Null)
+}
+
+/// Waits until frame `id` has sent `n` probes, then answers them.
+priv fn heard_n(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, id: str, n: u64) -> Vec<std.json.Value> needs { e2e.All } {
+    chrome.until(page, "(window.__heard ?? []).filter((m) => m.board_e2e === ${base.quoted(id)}).length >= $n", WAIT)
+    heard(mut chrome, page, id)
+}
+
+/// A PNG of `w` × `h`, a gradient, stored without compression (deflate's
+/// stored blocks): a screenshot's stand-in that needs no image crate.
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let raw: Vec<u8> = []
+    for y in 0..h {
+        raw.push(0)
+        for x in 0..w {
+            raw.append_cloned([(x * 255 / w).to_u8(), (y * 255 / h).to_u8(), 160])
+        }
+    }
+    let z: Vec<u8> = [0x78, 0x01]
+    let blocks: Vec<Vec<u8>> = seq.chunks(raw, 65535)
+    for i in 0..blocks.len() {
+        let block = blocks[i]
+        z.push(if i + 1 == blocks.len() { 1 } else { 0 })
+        let n = block.len().to_u16()
+        z.append_cloned(le16(n))
+        z.append_cloned(le16(0xffffu16 ^ n))
+        z.append_cloned(block)
+    }
+    let (a, b) = (1u32, 0u32)
+    for byte in raw {
+        a = (a + byte.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    z.append_cloned(nums.be32((b << 16) | a))
+    let ihdr: Vec<u8> = []
+    ihdr.append_cloned(nums.be32(w))
+    ihdr.append_cloned(nums.be32(h))
+    ihdr.append_cloned([8, 2, 0, 0, 0])
+    let out = b"\x89PNG\r\n\x1a\n".to_vec()
+    chunk(mut out, b"IHDR", ihdr)
+    chunk(mut out, b"IDAT", z)
+    chunk(mut out, b"IEND", [])
+    out
+}
+
+/// Rust's `u16::to_le_bytes`.
+priv fn le16(n: u16) -> Vec<u8> {
+    [(n & 0xff).to_u8(), (n >> 8).to_u8()]
+}
+
+priv fn crc(bytes: [u8]) -> u32 {
+    let c = 0xffff_ffffu32
+    for b in bytes {
+        c ^= b.to_u32()
+        for _ in 0..8 {
+            c = if c & 1 == 1 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 }
+        }
+    }
+    0xffff_ffffu32 ^ c
+}
+
+priv fn chunk(mut out: Vec<u8>, kind: [u8], data: [u8]) {
+    out.append_cloned(nums.be32((data.len().to_u32())))
+    let body = kind.to_vec()
+    body.append_cloned(data.to_vec())
+    out.append_cloned(body)
+    out.append_cloned(nums.be32(crc(body)))
+}
+
+priv fn write(dir: str, rel: str, bytes: [u8]) needs { e2e.All } fails { base.Oops } {
+    let at = paths.join(dir, rel)
+    let dir_ = e2e.must(paths.parent(at), "a file in a folder")?
+    files.create_dir_all(dir_) catch { e => fail base.oops("$e") }
+    files.write(at, bytes) catch { e => fail base.within(e, "writing ${at}") }
+}
+
+/// The board's camera, as its page set it.
+priv fn camera(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page) -> str needs { e2e.All } {
+    ((try chrome.eval(page, "document.getElementById('world').style.transform")).ok().and_then({ move v => v.as_str().map({ move x => "$x" }) }) ?? std.Default.default())
+}
+
+/// Every frame the page shows: its rev, the rev it shows, a failed rev and
+/// why, whether its iframe is the element marked before (`kept`), and how
+/// many iframes or pictures it holds (one, unless a load is under way).
+priv fn shown(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page) -> std.json.Value needs { e2e.All } {
+    let v = ((chrome
+        .eval(page, "JSON.stringify([...document.querySelectorAll('.bd-frame')].map((f) => ({ id: f.dataset.id, rev: f.dataset.rev, loaded: f.dataset.loaded ?? null, failed: f.dataset.failed ?? null, note: f.querySelector('.bd-note').hidden ? null : f.querySelector('.bd-note').textContent, label: f.querySelector('.bd-label b')?.textContent, kept: f.querySelector('iframe')?.dataset.e2e === 'kept', parts: f.querySelectorAll('iframe, img').length })))")) ?? std.json.Value.Null)
+    (v.as_str().and_then({ move t => (try js.parse(t)).ok() }) ?? std.json.Value.Null)
+}
+
+/// One frame's row of `shown`.
+priv fn one(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, id: str) -> std.json.Value needs { e2e.All } {
+    (js.array(shown(mut chrome, page)).and_then({ move f => f.find({ f => js.at(f, "id") == js.of(id) }) }) ?? std.json.Value.Null)
+}
+
+priv fn shot(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, dir: str, name: str) needs { e2e.All } {
+    let _ = (try chrome.screenshot(page, paths.join(dir, name)))
+}
+
+/// Whether every frame in `ids` shows its rev.
+priv fn loaded(ids: [str]) -> str {
+    let ids = std.json.encode(js.of(ids.to_vec()))
+    "$ids.every((id) => { const f = document.querySelector(`.bd-frame[data-id=\"$${id}\"]`); return !!f && f.dataset.loaded === f.dataset.rev; })"
+}
+
+/// Whether frame `id` shows `rev`, from one iframe or picture, with no
+/// failure noted.
+priv fn shows(id: str, rev: std.json.Value) -> str {
+    "(() => { const f = document.querySelector('.bd-frame[data-id=\"$id\"]'); return !!f && f.dataset.rev === '${std.json.encode(rev)}' && f.dataset.loaded === '${std.json.encode(rev)}' && !f.dataset.failed && f.querySelectorAll('iframe, img').length === 1; })()"
+}
+
+/// Whether a rev the page holds as text (`shown`'s) is `rev`.
+priv fn same_rev(text: std.json.Value, rev: std.json.Value) -> bool needs { e2e.All } {
+    (text.as_str().and_then({ move t => nums.read_i64(t) }) is .Some(t) && rev.as_i64() == .Some(t))
+}
+
+/// Marks every iframe the page shows (`kept` in `shown`).
+priv const MARK: str = "document.querySelectorAll('.bd-frame iframe').forEach((i) => { i.dataset.e2e = 'kept'; })"
+
+/// Waits until `n` of the page's requests are held, then answers them.
+priv fn held_n(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, n: u64) -> Vec<str> needs { e2e.All } {
+    let until = clock.now() + WAIT
+    loop {
+        let held = (chrome.held(page) ?? std.Default.default())
+        if held.len() >= n || clock.now() > until {
+            return held
+        }
+        // a round trip to the page lets its requests reach the hold
+        let _ = chrome.until(page, "true", WAIT)
+    }
+}
+
+/// Taps the middle of `selector` with one finger.
+priv fn tap(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, selector: str) needs { e2e.All } fails { base.Oops } {
+    let at = chrome.eval(page, "(() => { const r = document.querySelector(${base.quoted(selector)}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()")?
+    let (x, y) = ((js.nth(at, 0).as_f64() ?? 0.0), (js.nth(at, 1).as_f64() ?? 0.0))
+    chrome.touches(page, "touchStart", [(x, y)])?
+    chrome.touches(page, "touchEnd", [])?
+}
+
+priv fn board_put(api: fragment.e2e.api.Api, home: str, name: str, mut s: fragment.e2e.Suite, input: std.json.Value) -> std.json.Value needs { e2e.All } {
+    (s.cli_json(api, home, ["call", name.clone(), "put_frame", "--input", "${std.json.encode(input)}", "--json"]) catch { e => js.obj([("error", js.of("$e"))]) })
+}
+
+priv fn board_row(rows: Vec<std.json.Value>, id: str) -> std.json.Value {
+    (rows.find({ f => js.at(f, "id") == js.of(id) }) ?? std.json.Value.Null)
+}
+
+// refusals: each field's bounds (the schema), what the app checks, who
+/// Each of `inputs` asked of put_frame, in order.
+priv fn board_all_refused(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, inputs: Vec<std.json.Value>) -> Vec<(u16, str)> needs { e2e.All } fails { base.Oops } {
+    let out: Vec<(u16, str)> = []
+    for input in inputs { out.push(board_refused(api, owner, name, input)?) }
+    out
+}
+
+priv fn board_refused(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, input: std.json.Value) -> (u16, str) needs { e2e.All } fails { base.Oops } {
+    let r = api.op(owner, name, "put_frame", "bad-${fragment.e2e.api.now_ms()}", input.clone())?
+    (r.status, "${r.message()}")
+}
+
+priv fn board_untouched(before: std.json.Value, after: std.json.Value) -> bool {
+    let (before, after) = (board_pick(before), board_pick(after))
+    before == after && after.filter({ f => js.at(f, "id") != js.text("shot") }).all({ f => js.at(f, "kept") == js.yes(true) })
+}
+
+priv fn board_pick(v: std.json.Value) -> Vec<std.json.Value> {
+    (js.array(v).map({ move f => f.filter({ f => js.at(f, "id") != js.text("home") }) }) ?? std.Default.default())
+}
+
+priv fn board_srcdoc(id: str, text: str) -> str {
+    "(document.querySelector('.bd-frame[data-id=\"$id\"] iframe')?.srcdoc ?? '').includes(${base.quoted(text)})"
+}
+
+pub fn board(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("board", [fragment.e2e.needs.Need.Chrome, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let home = s.dir("board-home")?
+    s.login(api, home)?
+    let owner = s.cli_keys(home) ?? fail base.oops("the CLI logged in")
+    // a board as made: shared by link, not public
+    let made = s.cli_json(api, home, ["create", s.name("board"), "--json"])?
+    let name = "${(js.at(made, "name").as_str() ?? "")}"
+    if !(!name.is_empty()) { fail base.oops("no board to test: ${std.json.encode(made)}") }
+    let dir = paths.join(s.dir("board")?, "designs")
+    let dir_s = "${dir}"
+    let edits = s.dir("board-edits")?
+    let out = s.cli(api, home, ["new", dir_s.clone(), "--template", "board"])?
+    s.ok(
+        "fragment new scaffolds the board template: its page, its app and its manifest, and no frame",
+        out.status.success() && files.is_file(paths.join(dir, "site/board.js")) && files.is_file(paths.join(dir, "app.mjs")) && files.is_file(paths.join(dir, "fragment.json")) && !files.exists(paths.join(dir, "frames")) && !files.exists(paths.join(dir, "package.json")),
+        std.text.from_utf8_lossy(out.stderr),
+    )
+    let out = s.cli(api, home, ["deploy", name.clone(), "--dir", dir_s.clone()])?
+    s.ok("it deploys as it is", out.status.success(), std.text.from_utf8_lossy(out.stderr))
+    let st = api.status(owner, name)?
+    let ops: Vec<str> = (js.object(js.at(js.at(st.body, "code"), "operations")).map({ move o => o.keys() }) ?? [])
+    s.ok("its code installs the board's three operations", js.at(js.at(st.body, "code"), "error").is_null() && ops == ["frames", "put_frame", "remove_frame"], js.at(st.body, "code"))
+    let live = js.at(js.at(st.body, "pins"), "live").clone()
+    let token = "${(js.at(st.body, "viewToken").as_str() ?? "")}"
+
+    // frames, as an agent makes them: each one file, synced to main (a
+    // picture, and pages either side of the blob threshold among them),
+    // then put on the board; nothing deployed
+    for (id, title) in [("home", "Home, first draft"), ("home-tablet", "Home on a tablet"), ("home-phone", "Home on a phone")] {
+        write(dir, "frames/$id/index.html", std.bytes.of_str(frame_page(id, title, "", "")))?
+    }
+    write(dir, "frames/kit/index.html", std.bytes.of_str(frame_page("kit", "A kit of parts", r#"<link rel="stylesheet" href="kit.css">"#, "")))?
+    write(dir, "frames/kit/kit.css", b"h1 { color: rgb(200, 30, 60); }\n")?
+    write(dir, "frames/shot/shot.png", png(SHOT.0, SHOT.1))?
+    let small = frame_page("under", "Just under a blob", "", "")
+    let under = frame_page("under", "Just under a blob", "", "<!-- ${std.text.repeat("x", BLOB_MIN_BYTES - 4096 - small.len())} -->")
+    let inline = base64.encode(png(600, 600))
+    let over = frame_page("over", "A picture inline", "", "<img id=\"inline\" alt=\"\" src=\"data:image/png;base64,$inline\">")
+    write(dir, "frames/under/index.html", std.bytes.of_str(under))?
+    write(dir, "frames/over/index.html", std.bytes.of_str(over))?
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", dir_s.clone()])?
+    let st = api.status(owner, name)?
+    s.ok(
+        "the frames' files sync to main, one of them past the blob threshold, and nothing goes live",
+        out.status.success() && js.at(js.at(st.body, "pins"), "live") == js.of(live) && js.at(js.at(st.body, "pins"), "main") != js.of(live) && under.len() < BLOB_MIN_BYTES && over.len() > BLOB_MIN_BYTES,
+        js.obj([
+            ("stderr", js.of(std.text.from_utf8_lossy(out.stderr))),
+            ("pins", js.of(js.at(st.body, "pins"))),
+            ("under", js.of(under.len())),
+            ("over", js.of(over.len())),
+        ]),
+    )
+    let puts = [
+        js.obj([("id", js.text("home")), ("kind", js.text("html")), ("label", js.text("Home")), ("size", js.text("desktop"))]),
+        js.obj([
+            ("id", js.text("home-tablet")),
+            ("kind", js.text("html")),
+            ("label", js.text("Home")),
+            ("size", js.text("tablet")),
+        ]),
+        js.obj([
+            ("id", js.text("home-phone")),
+            ("kind", js.text("html")),
+            ("label", js.text("Home")),
+            ("size", js.text("mobile")),
+        ]),
+        js.obj([
+            ("id", js.text("kit")),
+            ("kind", js.text("html")),
+            ("label", js.text("Kit")),
+            ("size", js.text("custom")),
+            ("width", js.of(1000i64)),
+            ("height", js.of(600i64)),
+        ]),
+        js.obj([
+            ("id", js.text("shot")),
+            ("kind", js.text("image")),
+            ("label", js.text("Home today")),
+            ("file", js.text("shot.png")),
+            ("width", js.of(SHOT_SHOWN)),
+        ]),
+        js.obj([
+            ("id", js.text("under")),
+            ("kind", js.text("html")),
+            ("label", js.text("Under 1 MiB")),
+            ("size", js.text("custom")),
+            ("width", js.of(800i64)),
+            ("height", js.of(400i64)),
+        ]),
+        js.obj([
+            ("id", js.text("over")),
+            ("kind", js.text("html")),
+            ("label", js.text("Over 1 MiB")),
+            ("size", js.text("custom")),
+            ("width", js.of(800i64)),
+            ("height", js.of(800i64)),
+        ]),
+    ]
+    let answers: Vec<std.json.Value> = seq.map(puts, { p => board_put(api, home, name, mut s, p) })
+    let revs: Vec<i64> = (answers.map({ a => (js.at(js.at(a, "result"), "rev").as_i64() ?? 0) }))
+    s.ok(
+        "put_frame puts each on the board, each at the board's next rev",
+        seq.zip(answers, puts).all({ pair => let (a, p) = pair; js.at(js.at(a, "result"), "id") == js.at(p, "id") && js.at(js.at(a, "result"), "created") == js.yes(true) && js.at(a, "replayed") == js.yes(false) }) && seq.windows(revs, 2).all({ w => w[1] > w[0] }) && revs[0] > 0,
+        js.of(answers),
+    )
+    let ids: Vec<str> = seq.map(puts, { p => (js.at(p, "id").as_str() ?? "") })
+    let listed = s.cli_json(api, home, ["call", name.clone(), "frames", "--json"])?
+    let rows: Vec<std.json.Value> = (js.items(js.at(js.at(listed, "result"), "frames")))
+    s.ok(
+        "the manifest lists them in the order put, each named size at its width",
+        (rows.map({ f => (js.at(f, "id").as_str() ?? "") })) == ids
+            && [("home", 1440u64, 900u64), ("home-tablet", 768, 1024), ("home-phone", 390, 844), ("kit", 1000, 600)].all({ pair => let (id, w, h) = pair; js.at(board_row(rows, id), "width") == js.of(w) && js.at(board_row(rows, id), "height") == js.of(h) })
+            && js.at(board_row(rows, "shot"), "width") == js.of(SHOT_SHOWN)
+            && js.at(board_row(rows, "shot"), "height").is_null()
+            && js.at(js.at(listed, "result"), "max") == js.of(FRAMES_MAX),
+        listed,
+    )
+
+    let schema = board_all_refused(api, owner, name, [
+        js.obj([("id", js.text("a")), ("kind", js.text("video")), ("label", js.text("x"))]),
+        js.obj([("id", js.text("a")), ("kind", js.text("html")), ("label", js.of(std.text.repeat("x", 81)))]),
+        js.obj([
+            ("id", js.text("a")),
+            ("kind", js.text("html")),
+            ("label", js.text("x")),
+            ("size", js.text("custom")),
+            ("width", js.of(100i64)),
+        ]),
+        js.obj([("id", js.text("a")), ("kind", js.text("html")), ("label", js.text("x")), ("height", js.of(20000i64))]),
+        js.obj([("id", js.text("a")), ("kind", js.text("html")), ("label", js.text("x")), ("colour", js.text("red"))]),
+        js.obj([("id", js.text("a")), ("kind", js.text("html"))]),
+    ])?
+    s.ok("each field's bounds are the input schema's: refused before the app runs", schema.all({ pair => let (status, _) = pair; status == 400 }), js.twos(schema))
+    let app = board_all_refused(api, owner, name, [
+        js.obj([("id", js.text("Home")), ("kind", js.text("html")), ("label", js.text("x"))]),
+        js.obj([("id", js.text("a")), ("kind", js.text("html")), ("label", js.text("x")), ("file", js.text("../app.mjs"))]),
+        js.obj([("id", js.text("a")), ("kind", js.text("html")), ("label", js.text("x")), ("file", js.text("app.js"))]),
+        js.obj([("id", js.text("a")), ("kind", js.text("image")), ("label", js.text("x"))]),
+        js.obj([("id", js.text("a")), ("kind", js.text("html")), ("label", js.text("x")), ("x", js.of(10i64))]),
+        js.obj([
+            ("id", js.text("a")),
+            ("kind", js.text("html")),
+            ("label", js.text("x")),
+            ("size", js.text("tablet")),
+            ("width", js.of(800i64)),
+        ]),
+    ])?
+    let says = ["a-z, 0-9 and -", "none starting with a dot", "one .html file, everything it needs inline", "names its file", "both x and y", "768 wide"]
+    s.ok(
+        "what a schema can't say the app refuses, saying why: a frame is one HTML file or a picture",
+        seq.zip(app, says).all({ pair => let ((status, message), why) = pair; status == 422 && message.contains(why) }),
+        js.twos(app),
+    )
+    let viewer = api.person()?
+    let shared = api.share(name, fragment.core.npub.encode(viewer.pubkey_hex()), "viewer")?
+    let reads = api.op(viewer, name, "frames", "viewer-0", js.obj([]))?
+    let r = api.op(viewer, name, "put_frame", "viewer-1", js.obj([("id", js.text("mine")), ("kind", js.text("html")), ("label", js.text("Mine"))]))?
+    let r2 = api.op(viewer, name, "remove_frame", "viewer-2", js.obj([("id", js.text("home"))]))?
+    s.ok(
+        "a viewer of the board reads its frames and changes none of them",
+        shared.status == 200 && reads.status == 200 && (js.array(js.at(js.at(reads.body, "result"), "frames")) is .Some(f) && f.len() == ids.len()) && r.status == 403 && r2.status == 403,
+        "$shared / $reads / $r / $r2",
+    )
+
+    // the 49th frame
+    for i in 0..FRAMES_MAX - ids.len() {
+        api.op(owner, name, "put_frame", "fill-$i", js.obj([("id", js.of("fill-$i")), ("kind", js.text("html")), ("label", js.text("Filler"))]))?
+    }
+    let over_max = api.op(owner, name, "put_frame", "fill-over", js.obj([("id", js.text("one-more")), ("kind", js.text("html")), ("label", js.text("One more"))]))?
+    s.ok("a board holds $FRAMES_MAX frames: one more is refused, saying so", over_max.status == 422 && over_max.message().contains("holds $FRAMES_MAX frames"), over_max)
+    let removed: Vec<std.json.Value> = []
+    for i in 0..FRAMES_MAX - ids.len() {
+        removed.push(js.at(js.at(api.op(owner, name, "remove_frame", "unfill-$i", js.obj([("id", js.of("fill-$i"))]))?.body, "result"), "removed").clone())
+    }
+    let again = api.op(owner, name, "remove_frame", "unfill-again", js.obj([("id", js.text("fill-0"))]))?
+    s.ok("removed, each goes; removed again, nothing changes", removed.all({ r => r == js.of(1i64) }) && js.at(js.at(again.body, "result"), "removed") == js.of(0i64), js.obj([("removed", js.of(removed)), ("again", js.of(again.body))]))
+
+    // the board in Chrome: the owner's page, signed in, and a second
+    // viewer's, by the share link
+    let .Some(chrome) = s.browser()? else {
+        s.ok("Chrome is installed for the board's pages (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer chrome.end()
+    let media = s.dir("board-media")?
+    let session = api.sign_in(fragment.e2e.cli_email(fragment.core.npub.encode(owner.pubkey_hex()))?)?
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let a = chrome.open_with_script(api.site_url(name, "__signin?return=%2F"), HEARD)?
+    chrome.viewport(a, 1400, 900, false)?
+    let drawn = chrome.until(a, "location.pathname === '/' && document.querySelectorAll('.bd-frame').length === ${ids.len()} && ${loaded(ids)}", WAIT)
+    s.ok("the owner's board shows every frame of the manifest, each loaded", drawn, js.obj([("at", js.of(chrome.eval(a, "location.href")?)), ("frames", js.of(shown(mut chrome, a)))]))
+    let labels = chrome.eval(a, "[...document.querySelectorAll('.bd-label')].map((l) => l.innerText.replace(/\\s+/g, ' ')).join(' | ')")?
+    s.ok(
+        "each frame has its label, and its size",
+        (labels.as_str() is .Some(l) && l.contains("Home Desktop 1440") && l.contains("Home Tablet 768") && l.contains("Home Mobile 390") && l.contains("Kit 1000 wide") && l.contains("Home today Image")),
+        labels,
+    )
+    shot(mut chrome, a, media, "1-board.png")
+
+    let probes: Vec<(str, u64, str, Vec<std.json.Value>)> = []
+    for (id, w, text) in [("home", 1440u64, "Home, first draft"), ("home-tablet", 768u64, "Home on a tablet"), ("home-phone", 390u64, "Home on a phone")] {
+        probes.push((id.clone(), w, text.clone(), heard_n(mut chrome, a, id, 1)))
+    }
+    s.ok(
+        "a page at each named width renders its content at that width",
+        probes.all({ pair => let (_, w, text, h) = pair; h.len() == 1 && js.at(h[0], "width") == js.of(w) && js.at(h[0], "text") == js.of(text) }),
+        js.of(probes.map({ pair => let (id, _, _, h) = pair; js.obj([("$id", js.of(h))]) })),
+    )
+    let sandbox = probes[0].3[0]
+    let still = chrome.eval(a, "location.pathname === '/' && location.hash === '' && document.querySelectorAll('.bd-frame').length === ${ids.len()}")?
+    s.ok(
+        "a frame's scripts run in an opaque origin: they reach neither the board, nor its top, nor this origin's cookies, storage or operations, and navigating the board fails",
+        js.at(sandbox, "origin") == js.text("null") && js.at(sandbox, "parent") == js.text("blocked") && js.at(sandbox, "top") == js.text("blocked") && js.at(sandbox, "cookie") == js.text("blocked") && js.at(sandbox, "storage") == js.text("blocked") && js.at(sandbox, "fetched") == js.text("blocked") && still == js.yes(true),
+        js.obj([("probe", js.of(sandbox)), ("board_unmoved", js.of(still))]),
+    )
+    let picture = chrome.eval(a, "(() => { const i = document.querySelector('.bd-frame[data-id=\"shot\"] img'); return i ? { complete: i.complete, w: i.naturalWidth, h: i.naturalHeight, shown: i.parentElement.parentElement.offsetWidth, tall: i.parentElement.parentElement.offsetHeight } : null; })()")?
+    s.ok(
+        "the screenshot shows, at the width it was given and its own shape",
+        js.at(picture, "complete") == js.yes(true) && js.at(picture, "w") == js.of(SHOT.0) && js.at(picture, "h") == js.of(SHOT.1) && js.at(picture, "shown") == js.of(SHOT_SHOWN) && js.at(picture, "tall") == js.of(SHOT_SHOWN * SHOT.1 / SHOT.0),
+        picture,
+    )
+    let (small, big) = (heard_n(mut chrome, a, "under", 1), heard_n(mut chrome, a, "over", 1))
+    s.ok(
+        "pages either side of the blob threshold run their scripts alike, the larger's picture inline",
+        small.len() == 1 && js.at(small[0], "text") == js.text("Just under a blob") && big.len() == 1 && js.at(big[0], "text") == js.text("A picture inline") && js.at(big[0], "inline") == js.of(600i64) && js.at(big[0], "origin") == js.text("null"),
+        js.obj([("under", js.of(small)), ("over", js.of(big))]),
+    )
+    let kit = heard_n(mut chrome, a, "kit", 1)
+    s.ok("a frame is one file: its sibling stylesheet never loads", kit.len() == 1 && js.at(kit[0], "text") == js.text("A kit of parts") && js.at(kit[0], "color") == js.text("rgb(10, 20, 30)"), js.of(kit))
+
+    // the second viewer, by the share link: a camera of its own
+    let other = chrome.another_context()?
+    let b = chrome.open_in(other, api.site_url(name, "?view=$token"))?
+    chrome.viewport(b, 1100, 760, false)?
+    let b_drawn = chrome.until(b, "location.search === '' && document.querySelectorAll('.bd-frame').length === ${ids.len()} && ${loaded(ids)}", WAIT)
+    s.ok("a viewer with the share link sees the same board", b_drawn, js.obj([("at", js.of(chrome.eval(b, "location.href")?)), ("frames", js.of(shown(mut chrome, b)))]))
+
+    // the owner moves and zooms; then the agent changes one frame
+    chrome.eval(
+        a,
+        "(() => { const v = document.getElementById('viewport'); v.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, ctrlKey: true, clientX: 500, clientY: 400, bubbles: true, cancelable: true })); v.dispatchEvent(new WheelEvent('wheel', { deltaX: 80, deltaY: 40, clientX: 500, clientY: 400, bubbles: true, cancelable: true })); })()",
+    )?
+    let a_camera = camera(mut chrome, a)
+    let b_camera = camera(mut chrome, b)
+    chrome.eval(a, MARK)?
+    chrome.eval(b, MARK)?
+    let (a_before, b_before) = (shown(mut chrome, a), shown(mut chrome, b))
+    shot(mut chrome, b, media, "2a-viewer-before.png")
+    let changed = paths.join(edits, "home.html")
+    files.write_text(changed, frame_page("home", "Home, second draft", "", "")) catch { e => fail base.oops("$e") }
+    let changed_s = "${changed}"
+    let out = s.cli(api, home, ["write", name.clone(), "frames/home/index.html", "--from", changed_s])?
+    let again = board_put(api, home, name, mut s, puts[0])
+    let rev = js.at(js.at(again, "result"), "rev").clone()
+    s.ok("the agent writes the frame's page again and puts it again, at a new rev", out.status.success() && rev.as_i64() > seq.last(revs), js.obj([("write", js.of(std.text.from_utf8_lossy(out.stderr))), ("put", js.of(again))]))
+    let a_redrawn = chrome.until(a, shows("home", rev), WAIT)
+    let b_redrawn = chrome.until(b, shows("home", rev), WAIT)
+    let second = heard_n(mut chrome, a, "home", 2)
+    let others: Vec<(str, u64)> = seq.map(["home-tablet", "home-phone", "kit", "under", "over"], { id => ("$id", heard(mut chrome, a, id).len()) })
+    let (a_frames, b_frames) = (shown(mut chrome, a), shown(mut chrome, b))
+    s.ok(
+        "that frame alone loads again, in both pages, showing the new page",
+        a_redrawn && b_redrawn && second.len() == 2 && js.at(second[1], "text") == js.text("Home, second draft") && others.all({ pair => let (_, n) = pair; n == 1 }) && board_untouched(a_before, a_frames) && board_untouched(b_before, b_frames),
+        js.obj([("home", js.of(second)), ("others", js.twos(others)), ("a", js.of(a_frames)), ("b", js.of(b_frames))]),
+    )
+    s.ok(
+        "and each page keeps its own pan and zoom",
+        camera(mut chrome, a) == a_camera && camera(mut chrome, b) == b_camera && a_camera != b_camera && !a_camera.ends_with("scale(1)"),
+        js.obj([
+            ("a", js.list([js.of(a_camera), js.of(camera(mut chrome, a))])),
+            ("b", js.list([js.of(b_camera), js.of(camera(mut chrome, b))])),
+        ]),
+    )
+    shot(mut chrome, a, media, "2-home-updated.png")
+    shot(mut chrome, b, media, "2b-viewer-after.png")
+
+    // replay: the same call id answers its first result and redraws nothing
+    let id = "replay-home"
+    let first = s.cli_json(api, home, ["call", name.clone(), "put_frame", "--id", id.clone(), "--input", "${std.json.encode(puts[0])}", "--json"])?
+    let replay = s.cli_json(api, home, ["call", name.clone(), "put_frame", "--id", id.clone(), "--input", "${std.json.encode(puts[0])}", "--json"])?
+    let other_input = api.op(owner, name, "put_frame", id, js.obj([("id", js.text("home")), ("kind", js.text("html")), ("label", js.text("Elsewhere"))]))?
+    let rev = js.at(js.at(first, "result"), "rev").clone()
+    let stored = js.array(js.at(js.at(s.cli_json(api, home, ["call", name.clone(), "frames", "--json"])?, "result"), "frames")).and_then({ move f => f.find({ f => js.at(f, "id") == js.text("home") }).map({ move f => js.at(f, "rev").clone() }) })
+    let back = chrome.until(a, shows("home", rev), WAIT)
+    s.ok(
+        "a retried put_frame is a replay: its first answer, no second write; its id with another input is refused",
+        js.at(replay, "replayed") == js.yes(true) && js.at(replay, "result") == js.at(first, "result") && other_input.status == 409 && stored == .Some(rev.clone()) && back,
+        js.obj([
+            ("first", js.of(first)),
+            ("replay", js.of(replay)),
+            ("other", js.of(other_input.body)),
+            ("stored", js.of(stored)),
+        ]),
+    )
+
+    // a load that fails keeps the page shown, says so, and is tried again
+    // (the board fitted first, so its screenshot shows the frame whole)
+    chrome.click(a, "#fit")?
+    chrome.eval(a, MARK)?
+    chrome.hold(a, ["*/frames/home?r=*"])?
+    let again = board_put(api, home, name, mut s, puts[0])
+    let rev = js.at(js.at(again, "result"), "rev").clone()
+    let held = held_n(mut chrome, a, 1)
+    let waiting = one(mut chrome, a, "home")
+    chrome.release(a, true)?
+    let noted = chrome.until(a, "document.querySelector('.bd-frame[data-id=\"home\"]').dataset.failed === '${std.json.encode(rev)}'", WAIT)
+    let failed = one(mut chrome, a, "home")
+    shot(mut chrome, a, media, "5-failed-load.png")
+    let recovered = chrome.until(a, shows("home", rev), WAIT)
+    s.ok(
+        "a load that fails keeps the page shown, says so on the frame, and is tried again until it loads",
+        held.len() == 1 && js.at(waiting, "kept") == js.yes(true) && same_rev(js.at(waiting, "rev"), rev) && noted && js.at(failed, "kept") == js.yes(true) && js.at(failed, "note") == js.text("The board couldn't reach it.") && recovered,
+        js.obj([
+            ("held", js.of(held)),
+            ("waiting", js.of(waiting)),
+            ("failed", js.of(failed)),
+            ("after", js.of(one(mut chrome, a, "home"))),
+        ]),
+    )
+    // a body that breaks after its headers, and one that never ends: the
+    // page's next load of a frame answered so, once (the page's fetch
+    // wrapped, as a connection that drops mid-body, or a file that grew
+    // past the limit after the route measured it, would answer)
+    chrome.eval(
+        a,
+        "(() => { window.__pulled = 0; const real = window.fetch; window.fetch = async (url, init) => { const plan = window.__plan; const r = await real(url, init); if (!plan || !String(url).startsWith(`/frames/$${plan.id}?`)) return r; window.__plan = null; if (plan.kind === 'drop') { const reader = r.body.getReader(); let sent = false; return new Response(new ReadableStream({ async pull(c) { if (sent) return c.error(new TypeError('the connection dropped')); const { value } = await reader.read(); c.enqueue(value.slice(0, 16)); sent = true; } }), { status: r.status, headers: r.headers }); } r.body.cancel(); return new Response(new ReadableStream({ pull(c) { window.__pulled += 1; c.enqueue(new Uint8Array(1 << 20)); } }), { status: 200, headers: r.headers }); }; })()",
+    )?
+    let broken: Vec<std.json.Value> = []
+    for (kind, why) in [("drop", "The board couldn't reach it."), ("endless", "It is over 16 MiB, a frame's most.")] {
+        chrome.eval(a, MARK)?
+        chrome.eval(a, "window.__plan = { id: 'home', kind: '$kind' }")?
+        let again = board_put(api, home, name, mut s, puts[0])
+        let rev = js.at(js.at(again, "result"), "rev").clone()
+        let noted = chrome.until(a, "(() => { const f = document.querySelector('.bd-frame[data-id=\"home\"]'); return f.dataset.failed === '${std.json.encode(rev)}' && f.querySelector('.bd-note').textContent === ${base.quoted(why)}; })()", WAIT)
+        let failed = one(mut chrome, a, "home")
+        let pulled = chrome.eval(a, "window.__pulled")?
+        let recovered = chrome.until(a, shows("home", rev), WAIT)
+        broken.push(js.obj([
+            ("kind", js.of(kind)),
+            ("noted", js.of(noted)),
+            ("kept", js.of(js.at(failed, "kept"))),
+            ("pulled", js.of(pulled)),
+            ("recovered", js.of(recovered)),
+            ("failed", js.of(failed)),
+        ]))
+    }
+    s.ok(
+        "a body that breaks after its headers, or runs past 16 MiB (stopped as it streams), keeps the page shown, says why, and is tried again",
+        broken.all({ b => js.at(b, "noted") == js.yes(true) && js.at(b, "kept") == js.yes(true) && js.at(b, "recovered") == js.yes(true) }) && (js.at(broken[1], "pulled").as_u64() is .Some(n) && (n >= 16 && n <= 18)),
+        js.of(broken),
+    )
+    let later = js.obj([("id", js.text("later")), ("kind", js.text("html")), ("label", js.text("Later"))])
+    let later_put = board_put(api, home, name, mut s, later)
+    let later_rev = js.at(js.at(later_put, "result"), "rev").clone()
+    let waits = chrome.until(a, "document.querySelector('.bd-frame[data-id=\"later\"]')?.querySelector('.bd-note')?.textContent === 'No frames/later/index.html yet.'", WAIT)
+    let before_file = one(mut chrome, a, "later")
+    files.write_text(paths.join(edits, "later.html"), frame_page("later", "Written after", "", "")) catch { e => fail base.oops("$e") }
+    let out = s.cli(api, home, ["write", name.clone(), "frames/later/index.html", "--from", paths.join(edits, "later.html")])?
+    let came = chrome.until(a, shows("later", later_rev), WAIT)
+    s.ok(
+        "a frame put before its file says so, and loads at the same rev once the file is written",
+        waits && same_rev(js.at(before_file, "failed"), later_rev) && js.at(before_file, "parts") == js.of(0i64) && out.status.success() && came && (heard_n(mut chrome, a, "later", 1).get_view(0) is .Some(p) && js.at(p, "text") == js.text("Written after")),
+        js.obj([("before", js.of(before_file)), ("after", js.of(one(mut chrome, a, "later")))]),
+    )
+
+    // public, still one file: the sibling stylesheet never loads
+    let out = s.cli(api, home, ["visibility", name.clone(), "public"])?
+    let kit_put = board_put(api, home, name, mut s, puts[3])
+    let kit = heard_n(mut chrome, a, "kit", 2)
+    s.ok(
+        "on a public board too, a frame is one file",
+        out.status.success() && js.at(js.at(kit_put, "result"), "created") == js.yes(false) && kit.len() == 2 && js.at(kit[1], "color") == js.text("rgb(10, 20, 30)"),
+        js.obj([("visibility", js.of(std.text.from_utf8_lossy(out.stderr))), ("kit", js.of(kit))]),
+    )
+
+    // pending loads: a superseded one shows nothing, nor one whose frame went
+    chrome.hold(a, ["*/frames/kit?r=*"])?
+    let first = board_put(api, home, name, mut s, puts[3])
+    let held_one = held_n(mut chrome, a, 1)
+    let second = board_put(api, home, name, mut s, puts[3])
+    let held_two = held_n(mut chrome, a, 2)
+    chrome.release(a, false)?
+    let newest = js.at(js.at(second, "result"), "rev").clone()
+    let settled = chrome.until(a, "${shows("kit", newest)} && !document.querySelector('.bd-frame[data-id=\"kit\"] .next')", WAIT)
+    s.ok(
+        "of two pending loads of a frame, the newer alone is shown",
+        held_one.len() == 1 && held_two.len() == 2 && js.at(js.at(first, "result"), "rev") != js.of(newest) && settled,
+        js.obj([("held", js.of(held_two)), ("kit", js.of(one(mut chrome, a, "kit")))]),
+    )
+    // the page's loads of kit, counted as each settles (before the board's
+    // own handler of it runs)
+    chrome.eval(a, "(() => { window.__kitSettled = 0; const real = window.fetch; window.fetch = (url, init) => { const p = real(url, init); if (String(url).startsWith('/frames/kit?')) p.finally(() => { window.__kitSettled += 1; }).catch(() => {}); return p; }; })()")?
+    chrome.hold(a, ["*/frames/kit?r=*"])?
+    board_put(api, home, name, mut s, puts[3])
+    let held = held_n(mut chrome, a, 1)
+    let gone = s.cli_json(api, home, ["call", name.clone(), "remove_frame", "--input", r#"{"id": "kit"}"#, "--json"])?
+    let left = chrome.until(a, "!document.querySelector('.bd-frame[data-id=\"kit\"]')", WAIT)
+    chrome.release(a, false)?
+    // the released load answered, in full
+    let answered = chrome.until(a, "window.__kitSettled === 1", WAIT)
+    let after = shown(mut chrome, a)
+    let strays = chrome.eval(a, "document.querySelectorAll('.bd-world > :not(.bd-frame)').length")?
+    s.ok(
+        "a pending load of a frame removed meanwhile shows nothing",
+        held.len() == 1 && js.at(js.at(gone, "result"), "removed") == js.of(1i64) && left && answered && (js.array(after) is .Some(f) && f.all({ f => js.at(f, "id") != js.text("kit") })) && strays == js.of(0i64),
+        after,
+    )
+
+    // a page that missed a removal: frozen while a frame goes and comes
+    // back, with a changed file and with the same; thawed, it loads both
+    chrome.freeze(b, true)?
+    let moved_to = js.obj([
+        ("id", js.text("home-tablet")),
+        ("kind", js.text("html")),
+        ("label", js.text("Home")),
+        ("size", js.text("tablet")),
+        ("file", js.text("v2.html")),
+    ])
+    s.cli_json(api, home, ["call", name.clone(), "remove_frame", "--input", r#"{"id": "home-tablet"}"#, "--json"])?
+    files.write_text(paths.join(edits, "v2.html"), frame_page("home-tablet", "Tablet, version 2", "", "")) catch { e => fail base.oops("$e") }
+    let w1 = s.cli(api, home, ["write", name.clone(), "frames/home-tablet/v2.html", "--from", paths.join(edits, "v2.html")])?
+    let tablet = board_put(api, home, name, mut s, moved_to)
+    s.cli_json(api, home, ["call", name.clone(), "remove_frame", "--input", r#"{"id": "home-phone"}"#, "--json"])?
+    files.write_text(paths.join(edits, "phone.html"), frame_page("home-phone", "Phone, version 2", "", "")) catch { e => fail base.oops("$e") }
+    let w2 = s.cli(api, home, ["write", name.clone(), "frames/home-phone/index.html", "--from", paths.join(edits, "phone.html")])?
+    let phone_put = board_put(api, home, name, mut s, puts[2])
+    chrome.freeze(b, false)?
+    let caught = chrome.until(b, "${shows("home-tablet", js.at(js.at(tablet, "result"), "rev"))} && ${board_srcdoc("home-tablet", "Tablet, version 2")} && ${shows("home-phone", js.at(js.at(phone_put, "result"), "rev"))} && ${board_srcdoc("home-phone", "Phone, version 2")}", WAIT)
+    s.ok(
+        "a page that missed a frame's removal loads it put again, with a changed file and with the same",
+        w1.status.success() && w2.status.success() && js.at(js.at(tablet, "result"), "created") == js.yes(true) && js.at(js.at(phone_put, "result"), "created") == js.yes(true) && caught,
+        js.obj([("b", js.of(shown(mut chrome, b)))]),
+    )
+
+    // a removed frame goes, from both pages
+    let gone = s.cli_json(api, home, ["call", name.clone(), "remove_frame", "--input", r#"{"id": "shot"}"#, "--json"])?
+    let none = "!document.querySelector('.bd-frame[data-id=\"shot\"]')"
+    s.ok("a removed frame disappears from every open board", js.at(js.at(gone, "result"), "removed") == js.of(1i64) && chrome.until(a, none, WAIT) && chrome.until(b, none, WAIT), gone)
+
+    // restart: a deploy drops every page's socket; the pages follow on
+    let readme: str = files.read_to_string(paths.join(dir, "README.md")) catch { e => fail base.oops("$e") }
+    files.write_text(paths.join(dir, "README.md"), "$readme\nDeployed again.\n") catch { e => fail base.oops("$e") }
+    let out = s.cli(api, home, ["deploy", name.clone(), "--dir", dir_s.clone()])?
+    let a_camera = camera(mut chrome, a)
+    let renamed = js.obj([
+        ("id", js.text("home-phone")),
+        ("kind", js.text("html")),
+        ("label", js.text("Home, small")),
+        ("size", js.text("mobile")),
+    ])
+    let renamed_put = board_put(api, home, name, mut s, renamed)
+    let label = "document.querySelector('.bd-frame[data-id=\"home-phone\"] .bd-label b')?.textContent === 'Home, small'"
+    s.ok(
+        "after a deploy, open boards follow the next change, the camera where it was",
+        out.status.success() && js.at(js.at(renamed_put, "result"), "created") == js.yes(false) && chrome.until(a, label, WAIT) && chrome.until(b, label, WAIT) && camera(mut chrome, a) == a_camera,
+        js.obj([
+            ("deploy", js.of(std.text.from_utf8_lossy(out.stderr))),
+            ("put", js.of(renamed_put)),
+            ("frames", js.of(shown(mut chrome, a))),
+        ]),
+    )
+
+    // Done: a page in use keeps its keys, Escape included; Done gives the
+    // board back
+    chrome.click(a, "#fit")?
+    chrome.click(a, ".bd-frame[data-id=\"home\"] .bd-shield")?
+    let using = chrome.until(a, "document.querySelector('.bd-frame[data-id=\"home\"]').classList.contains('on') && !document.getElementById('done').hidden", WAIT)
+    let inside = chrome.eval(a, "(() => { const r = document.querySelector('.bd-frame[data-id=\"home\"] iframe').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()")?
+    chrome.click_at(a, ((js.nth(inside, 0).as_f64() ?? 0.0), (js.nth(inside, 1).as_f64() ?? 0.0)))?
+    let focused = chrome.until(a, "document.activeElement?.tagName === 'IFRAME' && document.activeElement.closest('.bd-frame')?.dataset.id === 'home'", WAIT)
+    chrome.press(a, "Escape", false)?
+    let kept = chrome.until(a, "document.querySelector('.bd-frame[data-id=\"home\"]').classList.contains('on')", WAIT)
+    shot(mut chrome, a, media, "6-in-use-done.png")
+    chrome.click(a, "#done")?
+    let out_again = chrome.until(a, "!document.querySelector('.bd-frame.on') && document.getElementById('done').hidden", WAIT)
+    s.ok("a page in use keeps its keys, Escape among them; Done gives the board back", using && focused && kept && out_again, js.obj([("using", js.of(using)), ("focused", js.of(focused)), ("kept", js.of(kept)), ("done", js.of(out_again))]))
+
+    // a phone: the board fits, nothing overflows, Done by touch, a pinch zooms it
+    let phone = chrome.another_context()?
+    let c = chrome.open_in(phone, api.site_url(name, ""))?
+    chrome.viewport(c, 390, 844, true)?
+    chrome.touch(c, true)?
+    let now: Vec<str> = (js.array(js.at(js.at(s.cli_json(api, home, ["call", name.clone(), "frames", "--json"])?, "result"), "frames")).map({ move f => seq.filter_map(f, { f => js.at(f, "id").as_str().map({ move x => "$x" }) }) }) ?? std.Default.default())
+    let now: Vec<str> = now.map({ x => x.clone() })
+    let fitted = chrome.until(c, "document.querySelectorAll('.bd-frame').length === ${now.len()} && ${loaded(now)}", WAIT)
+    chrome.eval(c, "document.getElementById('fit').click()")?
+    let fits_js = "(() => { const r = [...document.querySelectorAll('.bd-body')].map((b) => b.getBoundingClientRect()); const z = document.querySelector('.bd-zoom').getBoundingClientRect(); const labels = [...document.querySelectorAll('.bd-label')].every((l) => l.getBoundingClientRect().right <= l.parentElement.getBoundingClientRect().right + 0.5); return { labels, inside: r.every((b) => b.left >= 0 && b.right <= innerWidth && b.top >= 0 && b.bottom <= innerHeight), overflow: document.documentElement.scrollWidth > innerWidth || document.documentElement.scrollHeight > innerHeight, controls: z.left >= 0 && z.right <= innerWidth && z.bottom <= innerHeight }; })()"
+    let fits = chrome.eval(c, fits_js)?
+    shot(mut chrome, c, media, "3-phone.png")
+    s.ok("at a phone's width the board fits every frame on screen, each label within its frame, with nothing overflowing", fitted && js.at(fits, "labels") == js.yes(true) && js.at(fits, "inside") == js.yes(true) && js.at(fits, "overflow") == js.yes(false) && js.at(fits, "controls") == js.yes(true), fits)
+    tap(mut chrome, c, ".bd-frame[data-id=\"home\"] .bd-shield")?
+    let using = chrome.until(c, "document.querySelector('.bd-frame[data-id=\"home\"]').classList.contains('on') && !document.getElementById('done').hidden", WAIT)
+    let done_box = chrome.eval(c, "(() => { const r = document.getElementById('done').getBoundingClientRect(); return r.right <= innerWidth && r.top >= 0 && r.height >= 44; })()")?
+    shot(mut chrome, c, media, "7-phone-done.png")
+    tap(mut chrome, c, "#done")?
+    let back = chrome.until(c, "!document.querySelector('.bd-frame.on') && document.getElementById('done').hidden", WAIT)
+    s.ok("on a phone, a tapped page is in use, and a tap on Done (in reach, finger-sized) gives the board back", using && done_box == js.yes(true) && back, js.obj([("using", js.of(using)), ("done", js.of(done_box)), ("back", js.of(back))]))
+    let before = camera(mut chrome, c)
+    chrome.touches(c, "touchStart", [(150.0, 400.0), (240.0, 400.0)])?
+    for step in 1..=6 {
+        let d = 15.0 * step.to_f64()
+        chrome.touches(c, "touchMove", [(150.0 - d, 400.0), (240.0 + d, 400.0)])?
+    }
+    chrome.touches(c, "touchEnd", [])?
+    let pinched = chrome.eval(c, "Number(/scale\\(([\\d.e-]+)\\)/.exec(document.getElementById('world').style.transform)?.[1] ?? 0)")?
+    let z_before = (try std.num.parse_f64(base.trim_end(base.last_part(before, "scale("), ")"))).ok() ?? 0.0
+    s.ok("two fingers apart zoom it in", (pinched.as_f64() is .Some(z) && z > z_before * 2.5), js.obj([("before", js.of(before)), ("after", js.of(pinched))]))
+    shot(mut chrome, c, media, "4-phone-pinched.png")
+
+    // Fit shows the board's far corners, on a phone and a desktop
+    for (id, at) in [("far-a", -100_000i64), ("far-b", 100_000i64)] {
+        files.write_text(paths.join(edits, "$id.html"), frame_page(id, "Far away", "", "")) catch { e => fail base.oops("$e") }
+        s.cli(api, home, ["write", name.clone(), "frames/$id/index.html", "--from", paths.join(edits, "$id.html")])?
+        board_put(api, home, name, mut s, js.obj([
+            ("id", js.of(id)),
+            ("kind", js.text("html")),
+            ("label", js.text("Far")),
+            ("size", js.text("desktop")),
+            ("height", js.of(16000i64)),
+            ("x", js.of(at)),
+            ("y", js.of(at)),
+        ]))
+    }
+    let far: Vec<std.json.Value> = []
+    for page in [c, a] {
+        let both = chrome.until(page, loaded(["far-a", "far-b"]), WAIT)
+        chrome.eval(page, "document.getElementById('fit').click()")?
+        far.push(js.obj([("loaded", js.of(both)), ("fits", js.of(chrome.eval(page, fits_js)?))]))
+    }
+    s.ok("Fit shows frames at the board's opposite corners, as tall as a frame may be", far.all({ f => js.at(f, "loaded") == js.yes(true) && js.at(js.at(f, "fits"), "inside") == js.yes(true) && js.at(js.at(f, "fits"), "overflow") == js.yes(false) }), js.of(far))
+
+}
+

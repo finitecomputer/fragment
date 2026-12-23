@@ -1,0 +1,391 @@
+/// Scheduled records (docs/api.md, "Scheduled records"): a fragment's data
+/// schedules, which its editors add at run time (not its `fragment.json`),
+/// each appending one record to one of its own channels, as the fragment
+/// itself, at each minute its cron names. A record is what everything
+/// already follows: an app's channel triggers run its jobs from it, its
+/// pages show it live, and a computer that follows the channel wakes for it
+/// (an agent's routine is one on its agent fragment's `tasks`:
+/// docs/chat-records.md). The same alarm pass fires them as the installed
+/// code's cron triggers (cell/src/jobs.rs `fire_cron`), by the same rule
+/// for their next minute (`Cron::next_fire`).
+///
+/// Here: what a schedule may be, checked once for every way one is added
+/// (`check`, `admit_channel`), and what may append at its fire (`fires`:
+/// a record that relays no one); the key that makes each fire append once
+/// (`fire_key`); and a schedule in words (`said`).
+namespace fragment.core.schedule
+
+/// Why a schedule is refused.
+@derive(Eq)
+pub enum Refusal {
+    /// Its cron does not parse: the parser's why.
+    Cron(str),
+    /// It fires closer than `RECORD_SCHEDULE_EVERY_MIN_MINUTES`: its
+    /// closest, in minutes.
+    TooOften(i64),
+    /// Its record's bytes, as JSON, past `RECORD_SCHEDULE_BODY_MAX_BYTES`.
+    RecordTooLarge(u64),
+    /// The fragment declares no channel of that name.
+    NoChannel(str),
+    /// The channel takes no posts (or is the platform's own: `events`,
+    /// `ops`, `inbox`), so nothing appends to it as its fragment.
+    TakesNoPosts(str),
+    /// Only its members of one kind post there (`from`), and the fragment
+    /// is no member: its record would be a forgery of theirs.
+    FromMembers(str),
+    /// The one adding it may not post there: the channel's post role.
+    BelowPostRole { channel: str, post: fragment.proto.Role },
+    /// Its record says it relays someone (`relayed`, `door::relays`): a
+    /// scheduled record is the fragment's own, and only a door its agent's
+    /// owner opened carries their words (docs/chat-records.md).
+    Relays,
+    /// Its record answers a question (`answers`, `permit::answers`): a
+    /// scheduled record is the fragment's own, and only whom a question
+    /// asks answers it, in their own post.
+    Answers,
+    /// Whose ask it is (FIN-720) is no longer in the fragment: as if they
+    /// asked now, they could not post there.
+    AskerGone,
+    /// Its pre-fire `when` guard is invalid (bad fragment name, op name, field
+    /// path, or non-object input).
+    When(str),
+    /// Its pre-fire `when.input` exceeds `SCHEDULE_WHEN_INPUT_MAX_BYTES`.
+    WhenInputTooLarge(u64),
+    /// Its record, as kept, is JSON serde_json will not keep as raw JSON
+    /// (`fragment_proto::kept_raw`): its fire's append would refuse it.
+    Unkept(str),
+}
+
+/// What the platform answers it with.
+pub fn Refusal.code(me: Refusal) -> fragment.proto.ErrorCode {
+    match me {
+        .RecordTooLarge(_) | .WhenInputTooLarge(_) => fragment.proto.ErrorCode.TooLarge,
+        .BelowPostRole { .. } | .Relays | .Answers | .AskerGone => fragment.proto.ErrorCode.Forbidden,
+        .Cron(_) | .TooOften(_) | .NoChannel(_) | .TakesNoPosts(_) | .FromMembers(_) | .When(_) | .Unkept(_) => fragment.proto.ErrorCode.InvalidRequest,
+    }
+}
+
+impl Show for Refusal {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Cron(why) => out.push("a schedule's cron is five fields in UTC (minute hour day month weekday; weekdays by name: `mon-fri`): $why"),
+            .TooOften(closest) => out.push("this schedule fires $closest minute${if closest == 1 { "" } else { "s" }} apart at its closest; a scheduled record fires at most every ${fragment.proto.limits.RECORD_SCHEDULE_EVERY_MIN_MINUTES} minutes (an app's cron trigger runs more often)"),
+            .RecordTooLarge(bytes) => out.push("a scheduled record is $bytes bytes as JSON; at most ${fragment.proto.limits.RECORD_SCHEDULE_BODY_MAX_BYTES}"),
+            .NoChannel(c) => out.push("this fragment declares no channel ${base.quoted(c)}"),
+            .TakesNoPosts(c) => out.push("channel $c takes no posts, so nothing is appended to it on a schedule"),
+            .FromMembers(c) => out.push("only its members of one kind post on channel $c, and a scheduled record is the fragment's own"),
+            .BelowPostRole { channel, post } => out.push("posting on channel $channel needs the ${post.as_str()} role, so scheduling a record there does too"),
+            .Relays => out.push("a scheduled record is the fragment's own, and relays no one (`relayed`): an agent's owner's words come only through a door its owner opened"),
+            .Answers => out.push("a scheduled record is the fragment's own, and answers no question (`answers`): only whom a question asks answers it, in their own post"),
+            .AskerGone => out.push("whoever asked for this schedule is no longer in this fragment, so it fires no more for them"),
+            .When(why) => out.push("a schedule's `when` guard is invalid: $why"),
+            .WhenInputTooLarge(bytes) => out.push("a schedule's `when.input` is $bytes bytes as JSON; at most ${fragment.proto.limits.SCHEDULE_WHEN_INPUT_MAX_BYTES}"),
+            .Unkept(why) => out.push("a scheduled record: $why"),
+        }
+    }
+}
+
+/// A schedule to add, as it is kept: its cron's fields one space apart, its
+/// record as canonical JSON, and its optional `when` guard as canonical JSON,
+/// so the same one added again is found.
+@derive(Eq)
+pub struct Checked {
+    pub cron: fragment.core.cron.Cron,
+    pub expr: str,
+    pub channel: str,
+    pub body: str,
+    pub when: Option<fragment.proto.ScheduleWhen>,
+    pub when_json: Option<str>,
+}
+
+/// Validates a dotted JSON field path for `ScheduleWhen.field`: 1..=`SCHEDULE_WHEN_FIELD_SEGMENTS_MAX`
+/// safe identifier segments, at most `SCHEDULE_WHEN_FIELD_MAX_BYTES` bytes.
+pub fn valid_when_field(field: str) -> bool {
+    if field.is_empty() || field.len() > fragment.proto.limits.SCHEDULE_WHEN_FIELD_MAX_BYTES {
+        return false
+    }
+    let segs: Vec<str> = field.split(".")
+    if segs.is_empty() || segs.len() > fragment.proto.limits.SCHEDULE_WHEN_FIELD_SEGMENTS_MAX {
+        return false
+    }
+    segs.all({ s =>
+        !s.is_empty()
+            && (std.text.is_ascii_alpha(s.byte(0)) || s.byte(0) == '_')
+            && base.bytes(s).all({ b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' })
+    })
+}
+
+/// Evaluates whether a query's JSON result satisfies `when.field`:
+/// resolves the dotted object path and returns true for boolean `true`,
+/// finite numbers `> 0`, or non-empty strings/arrays/objects.
+pub fn when_matches(result: std.json.Value, field: str) -> bool {
+    let cur = result.clone()
+    for seg in field.split(".") {
+        if !cur.is_object() { return false }
+        cur = cur.get(seg) ?? return false
+    }
+    match cur {
+        .Null => false,
+        .Bool { value: b } => b,
+        .Number { .. } => (cur.as_f64() is .Some(x) && x.is_finite() && x > 0.0),
+        .Str { value: s } => !s.is_empty(),
+        .List { items: a } => a.len() > 0,
+        .Object { keys, .. } => keys.len() > 0,
+    }
+}
+
+priv fn check_when(when: fragment.proto.ScheduleWhen) -> (fragment.proto.ScheduleWhen, str) fails { Refusal } {
+    if when.fragment is .Some(f) {
+        if !fragment.proto.valid_fragment_name(f) {
+            fail Refusal.When("fragment ${base.quoted(f)} must be a full fragment name (<label>--<suffix>)")
+        }
+    }
+    if !fragment.proto.valid_op_name(when.op) {
+        fail Refusal.When("op ${base.quoted(when.op)} must be a valid operation name")
+    }
+    if !valid_when_field(when.field) {
+        fail Refusal.When("field ${base.quoted(when.field)} must be 1 to ${fragment.proto.limits.SCHEDULE_WHEN_FIELD_SEGMENTS_MAX} dot-separated identifier segments")
+    }
+    let normalized_input: Option<std.json.Value> = match when.input {
+        .None => .None,
+        .Some(v) => {
+            if !v.is_object() {
+                fail Refusal.When("input must be a JSON object")
+            }
+            let encoded = fragment.proto.canonical_json(v)
+            if encoded.len() > fragment.proto.limits.SCHEDULE_WHEN_INPUT_MAX_BYTES {
+                fail Refusal.WhenInputTooLarge(encoded.len())
+            }
+            if v.len() == 0 {
+                .None
+            } else {
+                .Some(v.clone())
+            }
+        }
+    }
+    let normalized = fragment.proto.ScheduleWhen {
+        fragment: when.fragment.clone(),
+        op: when.op.clone(),
+        input: normalized_input,
+        field: when.field.clone(),
+    }
+    let json = fragment.proto.canonical_json(shape.of(normalized))
+    (normalized, json)
+}
+
+/// `add`, checked: its cron parses and fires at most every
+/// `RECORD_SCHEDULE_EVERY_MIN_MINUTES`, its record is within
+/// `RECORD_SCHEDULE_BODY_MAX_BYTES` and relays no one (`fires`): the fire
+/// appends it as the fragment's own key, no member's, which a computer's
+/// bridge would take as its agent's owner's words. Its channel is its
+/// fragment's to admit (`admit_channel`).
+pub fn check(add: fragment.proto.AddSchedule) -> Checked fails { Refusal } {
+    let expr = std.text.join(base.words(add.cron), " ")
+    let cron = fragment.core.cron.Cron.parse(expr) catch { e => fail Refusal.Cron(e.says) }
+    let closest = cron.closest_minutes()
+    if closest < fragment.proto.limits.RECORD_SCHEDULE_EVERY_MIN_MINUTES {
+        fail Refusal.TooOften(closest)
+    }
+    let body = fragment.proto.canonical_json(add.record)
+    if body.len() > fragment.proto.limits.RECORD_SCHEDULE_BODY_MAX_BYTES {
+        fail Refusal.RecordTooLarge(body.len())
+    }
+    fragment.proto.kept_raw(body) catch { e => fail Refusal.Unkept(e.says) }
+    assert fragment.proto.limits.RECORD_SCHEDULE_BODY_MAX_BYTES < fragment.proto.limits.RECORD_BODY_MAX_BYTES
+    fires(add.record)?
+    let (when, when_json): (Option<fragment.proto.ScheduleWhen>, Option<str>) = match add.when {
+        .Some(w) => {
+            let (w, j) = check_when(w)?
+            (.Some(w), .Some(j))
+        }
+        .None => (.None, .None),
+    }
+    Checked { cron, expr, channel: add.channel.clone(), body, when, when_json }
+}
+
+/// Whether a kept schedule's record may append at its fire: one that
+/// relays someone does not (`Refusal::Relays`). `check` refuses such a
+/// record at its add; a release before that kept some, and stored rows stay
+/// readable (docs/MODEL.md), so its fire is refused too.
+pub fn fires(record: std.json.Value) fails { Refusal } {
+    if fragment.core.door.relays(record) {
+        fail Refusal.Relays
+    }
+    if fragment.core.permit.answers(record).is_some() {
+        fail Refusal.Answers
+    }
+
+}
+
+/// Whether a record may be scheduled on `channel` (its fragment's
+/// declaration, `None` when it declares none; `builtin`, one of the
+/// platform's own) by someone holding `role`: a channel that takes posts,
+/// from whoever holds its post role (not only its members of one kind),
+/// that role theirs. The fire appends as the fragment, so no schedule
+/// writes where its maker could not post.
+pub fn admit_channel(channel: str, decl: Option<fragment.proto.ChannelDecl>, builtin: bool, role: fragment.proto.Role) fails { Refusal } {
+    if builtin {
+        fail Refusal.TakesNoPosts("$channel")
+    }
+    let decl = (decl ?? fail Refusal.NoChannel("$channel"))
+    let post = (decl.post ?? fail Refusal.TakesNoPosts("$channel"))
+    if decl.from.is_some() {
+        fail Refusal.FromMembers("$channel")
+    }
+    if role < post {
+        fail Refusal.BelowPostRole { channel: "$channel", post }
+    }
+
+}
+
+/// Whether someone holding `role` sees a schedule on a channel whose read
+/// role is `read` (`None`: the fragment declares it no longer). A schedule
+/// carries the body each fire appends, so it is shown as that record is:
+/// to a role that may read its channel (cell/src/channels.rs
+/// `channel_read_role`, the one read check). One on a channel no longer
+/// declared has no reader but its owner, who may still see and remove it.
+pub fn shown(role: fragment.proto.Role, read: Option<fragment.proto.Role>) -> bool {
+    role >= (read ?? fragment.proto.Role.Owner)
+}
+
+/// Which kept schedule an add is the same as, its replay (FIN-720): the
+/// same cron, channel, record, `when` guard, and bound target life (`when_life`),
+/// asked by the same one. Including `when_life` guarantees that recreating a
+/// target fragment under the same name creates a fresh schedule bound to the
+/// new incarnation rather than replaying a permanently refused old-life row.
+/// `record_schedules`' WHERE clause; binds cron, channel, record, when_spec
+/// (empty string for none), when_life (empty string for none), asker, maker.
+pub const SAME_SCHEDULE: str = "cron = ? AND channel = ? AND body = ? AND COALESCE(when_spec, '') = ? AND COALESCE(when_life, '') = ? AND (asker = ? OR (asker IS NULL AND created_by = ?))"
+
+/// The key a fire appends under: the schedule and the minute it was due,
+/// so an alarm that fires it again (a retry, a pass cut short) appends
+/// nothing twice (docs/cloudflare-v1.md, lesson 2).
+pub fn fire_key(id: i64, due: i64) -> str {
+    assert id > 0 && due > 0 // a fire names its schedule and its minute
+    "schedule:$id:$due"
+}
+
+/// The key a manual fire (`POST /api/f/{name}/schedules/{id}/fire`) appends
+/// under: unique per trigger so it never collides with a scheduled tick's key.
+pub fn manual_fire_key(id: i64, now_ms: i64, nonce: u64) -> str {
+    assert id > 0 && now_ms >= 0 // a manual fire names its schedule and time
+    "schedule:$id:manual:$now_ms:${base.fmt(nonce, "08x")}"
+}
+
+/// The schedule id that a fire key names, a tick's (`schedule:<id>:<due>`,
+/// `fire_key`) or a manual fire's (`manual_fire_key`), or `None` for any
+/// other record key.
+pub fn id_of_fire_key(key: str) -> Option<i64> {
+    let rest = (try key.strip_prefix("schedule:")).ok()?
+    let (id, due) = base.split_once(rest, ":")?
+    let id = whole(id).filter({ n => n > 0 })?
+    match (try due.strip_prefix("manual:")).ok() {
+        .Some(manual) => {
+            let (at, nonce) = base.split_once(manual, ":")?
+            let _ = whole(at).filter({ n => n >= 0 })?
+            if nonce.is_empty() || nonce.len() > 16 || !base.bytes(nonce).all({ b => std.text.is_ascii_hexdigit(b) }) { return .None }
+        }
+        .None => {
+            let _ = whole(due).filter({ n => n > 0 })?
+        }
+    }
+    .Some(id)
+}
+
+/// `s.parse::<i64>().ok()`.
+priv fn whole(s: str) -> Option<i64> {
+    try std.num.parse_i64(s)
+}
+
+priv const DAY_NAMES: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+priv const DAY_SHORT: [str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+pub const MONTH_NAMES: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+priv const MONTH_SHORT: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+/// A field that is one number within `lo..=hi`.
+priv fn number(field: str, lo: u32, hi: u32) -> Option<u32> {
+    if !base.bytes(field).all({ b => std.text.is_ascii_digit(b) }) { return .None }
+    let n: Option<u64> = try std.num.parse_u64(field)
+    nums.to_u32(n?).filter({ n => n >= lo && n <= hi })
+}
+
+/// A weekday as the parser takes it (1 = Sunday … 7 = Saturday, or a name).
+priv fn day(token: str) -> Option<str> {
+    let i = match number(token, 1, 7) {
+        .Some(n) => n.to_u64() - 1,
+        .None => place(DAY_SHORT, token)?,
+    }
+    .Some(DAY_NAMES[i])
+}
+
+priv fn month(token: str) -> Option<str> {
+    let i = match number(token, 1, 12) {
+        .Some(n) => n.to_u64() - 1,
+        .None => place(MONTH_SHORT, token)?,
+    }
+    .Some(MONTH_NAMES[i])
+}
+
+/// Where `token` is among these, in any case.
+priv fn place(names: [str], token: str) -> Option<u64> {
+    seq.find(seq.range(0, names.len()), { i => std.text.eq_ignore_ascii_case(names[i], token) })
+}
+
+/// `a, b and c`.
+priv fn listed(parts: [str]) -> str {
+    match parts.len() {
+        0 => "",
+        1 => parts[0].clone(),
+        n => "${std.text.join(seq.first_of(parts, n - 1), ", ")} and ${parts[n - 1]}",
+    }
+}
+
+/// A weekday field in words (`mon-fri`: "Monday to Friday"), or none for
+/// one with a step.
+priv fn days(field: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for part in field.split(",") {
+        parts.push(match base.split_once(part, "-") {
+            .Some((a, b)) => "${day(a)?} to ${day(b)?}",
+            .None => day(part)?,
+        })
+    }
+    .Some(listed(parts))
+}
+
+priv fn at(h: u32, m: u32) -> str {
+    "${base.fmt(h.to_u64(), "02")}:${base.fmt(m.to_u64(), "02")} UTC"
+}
+
+/// A schedule in words, as a fragment's page and the CLI list it: the
+/// common shapes said plainly (every N minutes, every hour, every day,
+/// some weekdays, a day of the month, a day of the year), any other as the
+/// cron itself. Every time is UTC, and says so.
+pub fn said(expr: str) -> str {
+    let fields = base.words(expr)
+    if fields.len() != 5 {
+        return "at the times `$expr` names (UTC)"
+    }
+    let (minute, hour, dom, month_field, dow) = (fields[0].clone(), fields[1].clone(), fields[2].clone(), fields[3].clone(), fields[4].clone())
+    let shown: Option<str> = match (number(minute, 0, 59), number(hour, 0, 23), dom, month_field, dow) {
+        (.None, .None, "*", "*", "*") if hour == "*" => match (try minute.strip_prefix("*/")).ok().and_then({ move n => number(n, 1, 59) }) {
+            .Some(n) if 60 % n == 0 => .Some("every $n minutes"),
+            _ => .None,
+        },
+        (.Some(m), .None, "*", "*", "*") if hour == "*" => .Some("every hour at :${base.fmt(m.to_u64(), "02")}"),
+        (.Some(m), .None, "*", "*", "*") => match (try hour.strip_prefix("*/")).ok().and_then({ move n => number(n, 1, 23) }) {
+            .Some(n) if 24 % n == 0 => .Some("every $n hours at :${base.fmt(m.to_u64(), "02")} (from midnight UTC)"),
+            _ => .None,
+        },
+        (.Some(m), .Some(h), "*", "*", "*") => .Some("every day at ${at(h, m)}"),
+        (.Some(m), .Some(h), "*", "*", d) => days(d).map({ move d => "every $d at ${at(h, m)}" }),
+        (.Some(m), .Some(h), d, "*", "*") => number(d, 1, 31).map({ move d => "on day $d of every month at ${at(h, m)}" }),
+        (.Some(m), .Some(h), d, mo, "*") => match (number(d, 1, 31), month(mo)) {
+            (.Some(d), .Some(mo)) => .Some("every year on $mo $d at ${at(h, m)}"),
+            _ => .None,
+        },
+        _ => .None,
+    }
+    (shown ?? "at the times `$expr` names (UTC)")
+}
+

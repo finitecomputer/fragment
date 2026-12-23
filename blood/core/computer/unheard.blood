@@ -1,0 +1,50 @@
+/// The wake notices a computer's guest had no notices socket open to hear
+/// (docs/computers.md, `GET /api/computer/notices`): the record that woke
+/// a computer asleep is posted before its guest is up. Held, they are said
+/// as its running start's socket opens, after its `computer`, so its
+/// bridge reads the chat that woke it at once, not after every chat its
+/// agents follow (FIN-1203: 9 to 11 s behind 200 chats, the platform
+/// 100 ms away, against 1.4 s held). A hint, never a delivery: the bridge
+/// still reads every chat once at each opening, so one lost costs only
+/// that wait.
+namespace fragment.core.computer.unheard
+
+/// Chats held at once: past it, the oldest goes first. More than a
+/// computer's agents' chats have news in one wake's few seconds; each
+/// frame is a few hundred bytes.
+pub const UNHEARD_MAX: u64 = 64
+
+/// Notices held, the newest last, one per agent's chat: the bridge reads
+/// a chat from its cursor, so a second notice of it says nothing more.
+@derive(Default)
+pub struct Unheard {
+    priv held: Vec<(Chat, str)>,
+}
+
+/// An agent (its identity, as the notice names it) and its fragment's channel.
+@derive(Eq)
+priv struct Chat {
+    priv agent: str,
+    priv fragment: str,
+    priv channel: str,
+}
+
+/// Holds `frame`, the notice of `channel` of `fragment` for `agent`:
+/// an older one of the same chat is dropped, and past `UNHEARD_MAX`
+/// the oldest.
+pub fn Unheard.hold(mut me: Unheard, agent: str, fragment: str, channel: str, frame: str) {
+    let chat = Chat { agent: "$agent", fragment: "$fragment", channel: "$channel" }
+    me.held.retain({ pair => pair.0 != chat })
+    if me.held.len() == UNHEARD_MAX {
+        me.held.drop_front(1)
+    }
+    me.held.push((chat, "$frame"))
+    assert me.held.len() <= UNHEARD_MAX
+}
+
+/// Every notice held, oldest first, each with its agent: none is held
+/// after. The caller says only those of an agent its computer still runs.
+pub fn Unheard.take(mut me: Unheard) -> Vec<(str, str)> {
+    std.mem.take(mut me.held).map({ pair => (pair.0.agent.clone(), pair.1.clone()) })
+}
+

@@ -1,0 +1,97 @@
+/// A fragment's sign-in rows belong to its life, named by the life's npub
+/// (its key: fragment.rs `life_key`), as a Vault grant and a request for
+/// access are (docs/MODEL.md: a life's one identity). The registry keeps
+/// a fragment's site sessions (top-level and frame), the redemptions
+/// minted for them, and each person's remembered yes to it (`consents`)
+/// by its name and that life (`life`, registry step 20), and a name is
+/// free the moment its fragment is deleted. A row acts only for the life
+/// it names, so a name's new life begins with none of the old one's, and
+/// a person signed in to, or saying yes to, one life of a name is asked
+/// again by the next:
+///
+/// - **Who names the life**: the fragment, always. A member's mint names
+///   the life the fragment answered as it said it knows them; a yes names
+///   the life its page asked about; an invite's names the life its claim
+///   was made in. A redemption carries its mint's life to the session it
+///   makes.
+/// - **Who checks it**: whoever acts on a row, against the life asking
+///   (`its_life`): the fragment, for a site session the registry resolved
+///   (its own ask, or the router's for a frame), and the router, for a
+///   remembered yes, against the life the fragment answered beside the
+///   mint. A row of another life is nobody's there.
+/// - **A delete forgets its own life's rows** (`FORGETS_LIFE`), by the
+///   life's npub, never a newer life's.
+///
+/// **Rows from before lives were kept** name none. Each was its name's
+/// life's then, and every create since forgot the name's rows (`FORGETS`),
+/// so one is its name's life's now. The registry binds each to that life
+/// once (`UNBOUND`, then `BINDS`, or `FORGETS_UNBOUND` for a name no
+/// fragment holds), on its alarm; until then such a row is taken for the
+/// life asking (`its_life` with none). docs/technical-debt-ledger.md,
+/// "Sign-in rows from before lives were kept", ends that window.
+///
+/// Each forget is one `DELETE` on an index of its own (registry step 16),
+/// bounded by the people the name's lives knew: a person's site sessions
+/// on a name are at most `SITE_SESSIONS_PER_FRAGMENT_MAX` of each kind a
+/// platform session, their redemptions `REDEMPTIONS_PER_SESSION_MAX` a
+/// platform session, and their yeses one a name.
+namespace fragment.core.site_signin
+
+/// A create's: nothing of the name's earlier lives is kept. Each statement
+/// binds the fragment's name and answers one row per row it forgot: the
+/// unspent redemptions for it, its site and frame sessions, and the yeses
+/// given to it, in that order (a redemption names a platform session,
+/// never a site one, so the order is the reader's only).
+pub const FORGETS: [str; 3] = [
+    "DELETE FROM redemptions WHERE fragment = ?1 RETURNING fragment",
+    "DELETE FROM sessions WHERE fragment = ?1 RETURNING fragment",
+    "DELETE FROM consents WHERE fragment = ?1 RETURNING fragment",
+]
+
+/// A delete's: the rows of the life it ended (binds the name, then the
+/// life's npub), and the name's rows from before lives were kept, which
+/// are its (a life made since forgot them as it was made). In `FORGETS`'
+/// order, each answering a row per row it forgot.
+pub const FORGETS_LIFE: [str; 3] = [
+    "DELETE FROM redemptions WHERE fragment = ?1 AND (life = ?2 OR life IS NULL) RETURNING fragment",
+    "DELETE FROM sessions WHERE fragment = ?1 AND (life = ?2 OR life IS NULL) RETURNING fragment",
+    "DELETE FROM consents WHERE fragment = ?1 AND (life = ?2 OR life IS NULL) RETURNING fragment",
+]
+
+/// The most names one pass of the binding asks their life (`UNBOUND`): a
+/// fragment's call each, side by side.
+pub const BIND_BATCH: i64 = 16
+
+/// Names whose rows from before lives were kept are not yet bound to their
+/// life (binds `BIND_BATCH`): each read from an index of unbound rows alone
+/// (registry step 20), which empties as the binding goes.
+pub const UNBOUND: str = "SELECT fragment FROM (
+    SELECT fragment FROM sessions WHERE fragment IS NOT NULL AND life IS NULL
+    UNION SELECT fragment FROM redemptions WHERE life IS NULL
+    UNION SELECT fragment FROM consents WHERE life IS NULL
+  ) ORDER BY fragment LIMIT ?1"
+
+/// A name's rows from before lives were kept, bound to the life that holds
+/// it (binds the name, then the life's npub).
+pub const BINDS: [str; 3] = [
+    "UPDATE redemptions SET life = ?2 WHERE fragment = ?1 AND life IS NULL",
+    "UPDATE sessions SET life = ?2 WHERE fragment = ?1 AND life IS NULL",
+    "UPDATE consents SET life = ?2 WHERE fragment = ?1 AND life IS NULL",
+]
+
+/// A name no fragment holds: its rows from before lives were kept are no
+/// one's (binds the name). In `FORGETS`' order.
+pub const FORGETS_UNBOUND: [str; 3] = [
+    "DELETE FROM redemptions WHERE fragment = ?1 AND life IS NULL RETURNING fragment",
+    "DELETE FROM sessions WHERE fragment = ?1 AND life IS NULL RETURNING fragment",
+    "DELETE FROM consents WHERE fragment = ?1 AND life IS NULL RETURNING fragment",
+]
+
+/// Whether a row naming the life `row` (a session, a redemption, a yes)
+/// acts for the life `asking`, the fragment's own: only its own life's. A
+/// row from before lives were kept (none) is its name's life's until the
+/// registry binds it, so it acts for the life asking.
+pub fn its_life(row: Option<str>, asking: str) -> bool {
+    !(row is .Some(life) && !(life == asking))
+}
+

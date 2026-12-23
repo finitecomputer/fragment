@@ -1,0 +1,176 @@
+namespace fragment.bridge.hosts
+
+priv const DOCKERS: str = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n172.17.0.5\tabc123\n"
+
+test "a pin names every platform name after the files own lines" {
+    let a = std.sys.Ipv4Addr.from_octets([11, 9, 0, 1])
+    let text = pinned(DOCKERS, a)
+    assert text.starts_with(DOCKERS) // its own lines kept, first: {text}
+    let line = "11.9.0.1 ${std.text.join(seq.map(NAMES, { n => n.clone() }), " ")}"
+    assert text.lines().any({ l => l == line }) // {text}
+    // a start again replaces it, never stacks another
+    assert pinned(text, a) == text
+    let moved = pinned(text, std.sys.Ipv4Addr.from_octets([11, 0, 0, 1]))
+    assert moved.split(BEGIN).len() == 2
+    assert moved.contains("11.0.0.1 api.fragment.internal") && !moved.contains("11.9.0.1") // {moved}
+    assert unpinned(moved) == DOCKERS
+}
+
+test "a file that names one itself is left as it is" {
+    provide { bridge.Host } {
+        // the bridge's Docker tests (`--add-host api.fragment.internal:host-gateway`)
+        let theirs = "${DOCKERS}172.17.0.1\tapi.fragment.internal\n"
+        assert named(theirs) == .Some("api.fragment.internal")
+        assert named(DOCKERS) == .None
+        // a comment or a pin of ours names none
+        assert named("$DOCKERS# 1.2.3.4 api.fragment.internal\n") == .None
+        assert named(unpinned(pinned(DOCKERS, std.sys.Ipv4Addr.from_octets([127, 0, 0, 1])))) == .None
+        let dir = paths.join(os.temp_dir(), "hosts-test-${os.pid()}")
+        files.create_dir_all(dir)?
+        let path = paths.join(dir, "hosts")
+        files.write_text(path, theirs)?
+        assert pin_at(path, .Some(std.sys.Ipv4Addr.from_octets([11, 9, 0, 1])))? == Pin.Theirs("api.fragment.internal")
+        assert files.read_to_string(path)? == theirs
+        // pinned, then a start that names no address takes it out
+        files.write_text(path, DOCKERS)?
+        assert pin_at(path, .Some(std.sys.Ipv4Addr.from_octets([11, 9, 0, 1])))? == Pin.Pinned(std.sys.Ipv4Addr.from_octets([11, 9, 0, 1]))
+        assert files.read_to_string(path)?.contains("11.9.0.1 api.fragment.internal")
+        assert pin_at(path, .None)? == Pin.Unasked
+        assert files.read_to_string(path)? == DOCKERS
+        // a re-pin to a shorter address leaves nothing of the longer one
+        pin_at(path, .Some(std.sys.Ipv4Addr.from_octets([111, 111, 111, 111])))?
+        pin_at(path, .Some(std.sys.Ipv4Addr.from_octets([1, 1, 1, 1])))?
+        assert files.read_to_string(path)? == pinned(DOCKERS, std.sys.Ipv4Addr.from_octets([1, 1, 1, 1]))
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+test "a bind that cannot be made says why and changes nothing" {
+    provide { bridge.Host } {
+        // run unprivileged: mount(2) refuses, the copy written, the target as it was
+        let dir = paths.join(os.temp_dir(), "hosts-bind-${os.pid()}")
+        files.create_dir_all(dir)?
+        let (target, copy) = (paths.join(dir, "hosts"), paths.join(dir, "copy"))
+        files.write_text(target, DOCKERS)?
+        let text = pinned(DOCKERS, std.sys.Ipv4Addr.from_octets([11, 9, 0, 1]))
+        match (try bind_over(target, text, copy)) {
+            .Err(e) => assert e.code == .Some(1) || e.code == .Some(13) || !std.os.linux(), // EPERM or EACCES; a Mac has no such mount
+            // a root test run may bind: the target reads the copy, then undo it
+            .Ok(_) => {
+                assert files.read_to_string(target)? == text
+                system.unmount(target)?
+            }
+        }
+        assert files.read_to_string(copy)? == text
+        assert files.read_to_string(target)? == DOCKERS
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+test "the start names an ipv4 address" {
+    assert (try address(" 11.9.0.1 ")).ok() == .Some(std.sys.Ipv4Addr.from_octets([11, 9, 0, 1]))
+    for bad in ["", "fd00::119:1", "api.fragment.internal", "11.9.0"] {
+        assert (try address(bad)).is_err() // {bad:?}
+    }
+}
+
+test "the resolvers are resolv confs first three" {
+    let text = "# Generated\nnameserver 1.1.1.1\nnameserver 9.9.9.9\noptions edns0\nnameserver 2606:4700:4700::1111\nnameserver 8.8.8.8\nnameserver nonsense\n"
+    assert resolvers(text) == [std.sys.IpAddr.parse("1.1.1.1")?, std.sys.IpAddr.parse("9.9.9.9")?, std.sys.IpAddr.parse("2606:4700:4700::1111")?]
+    assert resolvers("").is_empty()
+}
+
+/// `query`'s reply, with `answers` (type, data) after it, each named
+/// by a pointer to the question.
+priv fn reply(q: [u8], rcode: u8, answers: [(u16, Vec<u8>)]) -> Vec<u8> {
+    let r = q.to_vec()
+    r[2] = 0x81
+    r[3] = 0x80 | rcode
+    r[6] = 0
+    r[7] = answers.len().to_u8()
+    for (kind, data) in answers {
+        r.append_cloned([0xc0, 0x0c])
+        r.append_cloned(be16(kind))
+        r.append_cloned([0, 1, 0, 0, 0, 1])
+        r.append_cloned(be16(data.len().to_u16()))
+        r.append_cloned(data)
+    }
+    r
+}
+
+/// Answers another id first, then the A record.
+priv fn answers(fake: net.Udp) needs { bridge.All } {
+    let buf = Vec.zeroed_u8(512)
+    let (n, from) = base.sure((try fake.recv_from(mut buf, clock.after(os.secs(10)))), "it is there")
+    let q = buf[..n].to_vec()
+    let stale = reply(q, 0, [(1, [6, 6, 6, 6])])
+    stale[0] ^= 0xff
+    base.sure((try fake.send_to(stale, from)), "it is there")
+    base.sure((try fake.send_to(reply(q, 0, [(1, [11, 9, 0, 1])]), from)), "it is there")
+}
+
+test "a round takes the first resolver that answers" {
+    provide { bridge.Host } {
+        // one resolver never answers (public DNS down from a location), one
+        // answers another id first, then the A record
+        let silent = base.sure((try net.udp(std.sys.SocketAddr.localhost(0))), "it is there")
+        let fake = base.sure((try net.udp(std.sys.SocketAddr.localhost(0))), "it is there")
+        let silent_at = std.sys.SocketAddr.localhost(base.sure((try silent.port()), "it is bound"))
+        let fake_at = std.sys.SocketAddr.localhost(base.sure((try fake.port()), "it is bound"))
+        let t0 = std.sys.Clock.now()
+        let (_, answer) = all { answers(fake), ask([silent_at, fake_at]) }
+        assert answer == .Some(std.sys.Ipv4Addr.from_octets([11, 9, 0, 1]))
+        assert std.sys.Clock.now().saturating_sub(t0) < os.ms(ASK_MS) // the first answer, not the round's bound
+        // none answering: the round's bound, then none
+        let t0 = std.sys.Clock.now()
+        assert ask([silent_at]) == .None
+        assert std.sys.Clock.now().saturating_sub(t0) >= os.ms(ASK_MS)
+        silent.close()
+        fake.close()
+    }
+}
+
+/// `q`'s reply with one A record, 6.6.6.6, of `owner`.
+priv fn another(q: [u8], owner: [u8]) -> Vec<u8> {
+    let r = reply(q, 0, [])
+    r[6] = 0
+    r[7] = 1
+    r.append_cloned(owner.to_vec())
+    r.append_cloned([0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 6, 6, 6, 6])
+    r
+}
+
+test "an a record is read from its own reply alone" {
+    let q = query(0x1234, ASKED)
+    assert q[..2] == [0x12, 0x34]
+    assert q.len() == 12 + ASKED.len() + 2 + 4
+    // a CNAME's record first, then the A record (11.9.0.1, as preview's)
+    let ok = reply(q, 0, [(5, [3, 'a', 'b', 'c', 0]), (1, [11, 9, 0, 1])])
+    assert a_record(q, ok) == .Some(std.sys.Ipv4Addr.from_octets([11, 9, 0, 1]))
+    // NXDOMAIN, no answer, another id, another question: none
+    assert a_record(q, reply(q, 3, [])) == .None
+    assert a_record(q, reply(q, 0, [])) == .None
+    let other = ok.clone()
+    other[1] ^= 1
+    assert a_record(q, other) == .None
+    assert a_record(q, reply(query(0x1234, "model.fragment.internal"), 0, [(1, [1, 2, 3, 4])])) == .None
+    // an A record of another name: a CNAME's target (a pointer past the
+    // question), another name spelled out, or labels then a pointer
+    assert a_record(q, another(q, [0xc0, 0x20])) == .None
+    assert a_record(q, another(q, b"\x04evil\x07example\x00")) == .None
+    assert a_record(q, another(q, [3, 'a', 'p', 'i', 0xc0, 0x10])) == .None
+    // its own name spelled out, in any case, is its own
+    let spelled: Vec<u8> = seq.map(q[12..q.len() - 4], { b => if b >= 97 && b <= 122 { b - 32 } else { b } })
+    assert a_record(q, another(q, spelled)) == .Some(std.sys.Ipv4Addr.from_octets([6, 6, 6, 6]))
+    // a reserved label type: malformed
+    assert a_record(q, another(q, [0x40, 0])) == .None
+    // cut anywhere, or a length past its end: none, never a panic
+    for n in 0..ok.len() {
+        assert a_record(q, ok[..n]) == .None // cut at {n}
+    }
+    let long = ok.clone()
+    let at = long.len() - 6
+    long[at] = 0xff
+    long[at + 1] = 0xff
+    assert a_record(q, long) == .None
+}

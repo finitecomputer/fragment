@@ -1,0 +1,114 @@
+/// Whole numbers from one type to another, checked as Rust's `try_from`
+/// is, and read in a base other than ten.
+namespace ints
+
+/// A whole number: whether it is below zero, and how far from it.
+pub trait Whole {
+    fn parts(x: Self) -> (bool, u64);
+}
+
+impl Whole for u8 { fn parts(x: Self) -> (bool, u64) { (false, x.to_u64()) } }
+impl Whole for u16 { fn parts(x: Self) -> (bool, u64) { (false, x.to_u64()) } }
+impl Whole for u32 { fn parts(x: Self) -> (bool, u64) { (false, x.to_u64()) } }
+impl Whole for u64 { fn parts(x: Self) -> (bool, u64) { (false, x) } }
+impl Whole for i32 { fn parts(x: Self) -> (bool, u64) { (x < 0, x.to_i64().unsigned_abs()) } }
+impl Whole for i64 { fn parts(x: Self) -> (bool, u64) { (x < 0, x.unsigned_abs()) } }
+
+/// `x` when it is from zero to `most`.
+priv fn within<T: Whole>(x: T, most: u64) -> u64 fails { std.Overflow } {
+    let (below, n) = Whole.parts(x)
+    if below || n > most {
+        fail std.Overflow {}
+    }
+    n
+}
+
+/// `u8::try_from(x)`.
+pub fn u8<T: Whole>(x: T) -> u8 fails { std.Overflow } {
+    within(x, 255)?.to_u8()
+}
+
+pub fn u16<T: Whole>(x: T) -> u16 fails { std.Overflow } {
+    within(x, 65535)?.to_u16()
+}
+
+pub fn u32<T: Whole>(x: T) -> u32 fails { std.Overflow } {
+    within(x, 4294967295)?.to_u32()
+}
+
+pub fn u64<T: Whole>(x: T) -> u64 fails { std.Overflow } {
+    within(x, std.u64.MAX)?
+}
+
+pub fn i32<T: Whole>(x: T) -> i32 fails { std.Overflow } {
+    let n = i64(x)?
+    if n < -2147483648 || n > 2147483647 {
+        fail std.Overflow {}
+    }
+    n.to_i32()
+}
+
+pub fn i64<T: Whole>(x: T) -> i64 fails { std.Overflow } {
+    let (below, n) = Whole.parts(x)
+    if below {
+        if n > 9223372036854775808 {
+            fail std.Overflow {}
+        }
+        if n == 9223372036854775808 { std.i64.MIN } else { -n.to_i64() }
+    } else {
+        if n > 9223372036854775807 {
+            fail std.Overflow {}
+        }
+        n.to_i64()
+    }
+}
+
+/// `ParseIntError`'s words.
+priv const BAD_DIGIT: str = "invalid digit found in string"
+priv const TOO_LARGE: str = "number too large to fit in target type"
+
+/// `u64::from_str_radix(s, radix)`: a `+` may lead, nothing is no number.
+pub fn u64_radix(s: str, radix: u64) -> u64 fails { base.Oops } requires radix >= 2 && radix <= 36 {
+    let b = std.bytes.of_str(s)
+    let from = if b.len() > 0 && b[0] == '+' { 1u64 } else { 0u64 }
+    if b.len() == 0 {
+        fail base.oops("cannot parse integer from empty string")
+    }
+    if b.len() == from {
+        fail base.oops(BAD_DIGIT)
+    }
+    let out = 0u64
+    for i in from..b.len() {
+        let c = b[i]
+        let digit = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'z' {
+            (c - 'a').to_u64() + 10
+        } else if c >= 'A' && c <= 'Z' {
+            (c - 'A').to_u64() + 10
+        } else {
+            36
+        }
+        if digit >= radix {
+            fail base.oops(BAD_DIGIT)
+        }
+        out = out.checked_mul(radix) catch { std.Overflow {} => fail base.oops(TOO_LARGE) }
+        out = out.checked_add(digit) catch { std.Overflow {} => fail base.oops(TOO_LARGE) }
+    }
+    out
+}
+
+pub fn u32_radix(s: str, radix: u64) -> u32 fails { base.Oops } requires radix >= 2 && radix <= 36 {
+    let n = u64_radix(s, radix)?
+    u32(n) catch { std.Overflow {} => fail base.oops(TOO_LARGE) }
+}
+
+pub fn u16_radix(s: str, radix: u64) -> u16 fails { base.Oops } requires radix >= 2 && radix <= 36 {
+    let n = u64_radix(s, radix)?
+    u16(n) catch { std.Overflow {} => fail base.oops(TOO_LARGE) }
+}
+
+pub fn u8_radix(s: str, radix: u64) -> u8 fails { base.Oops } requires radix >= 2 && radix <= 36 {
+    let n = u64_radix(s, radix)?
+    u8(n) catch { std.Overflow {} => fail base.oops(TOO_LARGE) }
+}

@@ -1,0 +1,340 @@
+/// The guard on the Hermes image's own builds (own-builds.txt, beside its
+/// Rust, .github/secret-scan/own_builds_guard.rs): the files it compiles
+/// from this repository in its own stages of images/hermes/Dockerfile, whose
+/// matches the secret scan lets through whatever their value (scan.sh). That
+/// is true only while each stage takes no secret input, so this fails the
+/// moment one does, or the moment its file can reach the image another way.
+///
+/// One source, two uses: xtask's host test includes it (`cargo xtask check`,
+/// on every pull request), and each Docker-lane leg compiles it with rustc
+/// and runs it before its scan, so a failing guard stops the publish too
+/// (Codex on #1708). std alone, so rustc builds it in a second.
+///
+///   own_builds_guard <Dockerfile> <own-builds.txt>   prints each problem, exits 1 on any
+///
+/// It reads instructions, not shells: a RUN that later rewrites a file, or
+/// the order of whole-tree copies (`COPY --from=ours / /`), it cannot see.
+/// The image's Dockerfile copies each own build once, from its stage, into
+/// the tree it carries last.
+namespace fragment.xtask.image.own_builds.guard
+
+/// A file the image builds here: where it lands in the image, its stage, and
+/// where the stage leaves it.
+@derive(Eq)
+pub struct Own {
+    pub image: str,
+    pub stage: str,
+    pub built: str,
+}
+
+/// own-builds.txt: `<the file in the image> <its stage> <the file in the
+/// stage>` a line, `#` comments and blank lines aside.
+pub fn listed(text: str) -> Vec<Own> fails { base.Oops } {
+    let own = []
+    for (n, line) in seq.numbered(text.lines()) {
+        let line = base.trim(line)
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let w = base.words(line)
+        if w.len() == 3 && w[0].starts_with("/") && w[2].starts_with("/") && !w[0].ends_with("/") && !w[2].ends_with("/") {
+            own.push(Own { image: w[0].clone(), stage: base.lower(w[1]), built: w[2].clone() })
+        } else {
+            fail base.oops("line ${n + 1}: `<the file in the image> <its stage> <the file in the stage>`, absolute files")
+        }
+    }
+    own
+}
+
+/// One instruction: its stage (the name a FROM gives it, lowercased as
+/// BuildKit does, or its index), its keyword in capitals, its text
+/// (continuations joined), and the stage's WORKDIR where it stands.
+pub struct Step {
+    pub stage: str,
+    pub keyword: str,
+    pub text: str,
+    pub workdir: str,
+}
+
+/// `path` against `from`, normalized; "$" when either holds a variable,
+/// which this cannot resolve (Codex's second round on #1708).
+priv fn joined(from: str, path: str) -> str {
+    if path.contains("$") || (from.contains("$") && !path.starts_with("/")) {
+        return "$"
+    }
+    let full = if path.starts_with("/") { path.clone() } else { "${base.cut_end(from, "/")}/$path" }
+    let parts: Vec<str> = []
+    for p in full.split("/") {
+        if p.is_empty() || p == "." {
+            continue
+        } else if p == ".." {
+            let _ = parts.try_pop()
+        } else {
+            parts.push(p.clone())
+        }
+    }
+    let out = "/${std.text.join(parts, "/")}"
+    if (path.ends_with("/") || path == "." || path.ends_with("/.")) && out != "/" {
+        out = "$out/"
+    }
+    out
+}
+
+/// `trim_matches(|c| c == '\'' || c == '"')`.
+priv fn unquoted(s: str) -> str {
+    let (from, to) = (0u64, s.len())
+    while from < to && (s.byte(from) == '"' || s.byte(from) == '\'') { from += 1 }
+    while to > from && (s.byte(to - 1) == '"' || s.byte(to - 1) == '\'') { to -= 1 }
+    s[from..to].clone()
+}
+
+pub fn steps(dockerfile: str) -> Vec<Step> {
+    let out = []
+    let stage = "(before any FROM)"
+    let stages = 0u64
+    let workdir = "/"
+    let lines = dockerfile.lines()
+    let at = 0u64
+    // bounded: each line is read once
+    while at < lines.len() {
+        let trimmed = base.trim(lines[at])
+        at += 1
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let text = base.cut_end(trimmed, "\\")
+        let open = trimmed.ends_with("\\")
+        while open {
+            if at >= lines.len() { break }
+            let next = base.trim(lines[at])
+            at += 1
+            if next.starts_with("#") {
+                continue
+            }
+            text = "$text ${base.cut_end(next, "\\")}"
+            open = next.ends_with("\\")
+        }
+        // a heredoc's body runs to its delimiter's own line, and is no instruction
+        for w in base.words(text) {
+            if w.starts_with("<<") {
+                let delimiter = unquoted(base.cut_start(w[2..], "-"))
+                if !delimiter.is_empty() {
+                    while at < lines.len() {
+                        let body = lines[at]
+                        at += 1
+                        if base.trim(body) == delimiter {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        let words = base.words(text)
+        let keyword = if words.is_empty() { "" } else { upper(words[0]) }
+        if keyword == "FROM" {
+            stages += 1
+            stage = match words.find_index({ w => std.text.eq_ignore_ascii_case(w, "AS") }) {
+                .Some(i) if i + 1 < words.len() => base.lower(words[i + 1]),
+                _ => "${stages - 1}",
+            }
+            workdir = "/"
+        }
+        if keyword == "WORKDIR" {
+            let to = if words.len() > 1 { base.trim_start(base.trim_end(words[1], "\""), "\"") } else { "/" }
+            workdir = joined(workdir, to)
+        }
+        out.push(Step { stage: stage.clone(), keyword: keyword.clone(), text: text.clone(), workdir: workdir.clone() })
+    }
+    out
+}
+
+priv fn upper(s: str) -> str {
+    std.text.ascii_upper_str(s)
+}
+
+/// A COPY's or an ADD's flags, sources and destination (JSON form too), the
+/// destination made absolute against its WORKDIR.
+priv fn copy_parts(step: Step) -> (Vec<str>, Vec<str>, str) {
+    let words = base.words(step.text)
+    let flags: Vec<str> = seq.take_while(seq.after(words, 1), { w => w.starts_with("--") }).map({ w => base.lower(w) })
+    let rest = std.text.join(seq.after(words, 1 + flags.len()), " ")
+    let args: Vec<str> = if rest.starts_with("[") && rest.ends_with("]") && rest.len() > 1 {
+        "${rest[1..rest.len() - 1]}".split(",").map({ a => base.trim_start(base.trim_end(base.trim(a), "\""), "\"") }).filter({ a => !a.is_empty() })
+    } else {
+        base.words(rest)
+    }
+    if args.is_empty() { return (flags, [], "") }
+    let last = args[args.len() - 1].clone()
+    let sources = seq.first_of(args, args.len() - 1)
+    let dir = last.ends_with("/") || last == "." || sources.len() > 1
+    let dest = joined(step.workdir, last)
+    if dir && dest != "$" && !dest.ends_with("/") {
+        dest = "$dest/"
+    }
+    (flags, sources, dest)
+}
+
+priv fn from_of(flags: [str]) -> Option<str> {
+    seq.find(flags, { f => f.starts_with("--from=") }).map({ move f => base.lower(unquoted(f["--from=".len()..])) })
+}
+
+/// Whether copying `source` to `dest` puts the stage's `built` at `image`.
+priv fn lands(source: str, dest: str, built: str, image: str) -> bool {
+    if source == built && (dest == image || (dest.ends_with("/") && "$dest${name(source)}" == image)) {
+        return true
+    }
+    // a directory's contents into a directory
+    if source.ends_with("/") && dest.ends_with("/") {
+        return built.starts_with(source) && "$dest${built[source.len()..]}" == image
+    }
+    false
+}
+
+priv fn name(path: str) -> str {
+    base.last_part(base.cut_end(path, "/"), "/")
+}
+
+/// The problems a stage's mounts make: only an explicit cache mount, from
+/// nowhere, is no input (a mount's type is bind when unnamed).
+priv fn mount_problems(step: Step) -> Vec<str> {
+    // quotes off, and an option's continuation (`type=cache,\` then `id=…`) rejoined
+    let flat = step.text.replace("\"", "").replace("'", "")
+    while flat.contains(", ") {
+        flat = flat.replace(", ", ",")
+    }
+    let found = []
+    for w in base.words(flat) {
+        let lower = base.lower(w)
+        if lower == "--mount" {
+            found.push("a mount in a form it does not read: ${step.text}")
+        } else if lower.starts_with("--mount=") {
+            let pairs: Vec<(str, str)> = base.cut_start(lower, "--mount=").split(",").filter({ p => !p.is_empty() }).map({ p => base.split_once(p, "=") ?? (p.clone(), "") })
+            // BuildKit takes an option's last value: one given twice is refused
+            // (Codex's second round on #1708)
+            let twice = seq.find_map(seq.numbered(pairs), { entry =>
+                let (i, (k, _)) = entry
+                if pairs[..i].any({ p => p.0 == k }) { .Some(k.clone()) } else { .None }
+            })
+            if twice is .Some(k) {
+                found.push("a mount with its option `$k` twice: ${step.text}")
+                continue
+            }
+            let kind = seq.find(pairs, { p => p.0 == "type" }).map({ move p => p.1.clone() }) ?? "bind"
+            let from = pairs.any({ p => p.0 == "from" || p.0 == "source" || p.0 == "src" })
+            if kind != "cache" || from {
+                found.push("a mount not a cache of its own (type=$kind${if from { ", from elsewhere" } else { "" }}): ${step.text}")
+            }
+        }
+    }
+    found
+}
+
+/// What breaks the exemption, each in a sentence; none when it holds.
+pub fn problems(dockerfile: str, own: [Own]) -> Vec<str> {
+    let all = steps(dockerfile)
+    let found = []
+    for o in own {
+        found.append_cloned(stage_problems(all, o))
+        found.append_cloned(copied_problems(all, o))
+    }
+    found
+}
+
+/// What its stage takes in that could be a secret; that its stage is there.
+priv fn stage_problems(all: [Step], o: Own) -> Vec<str> {
+    let found = []
+    let stage = seq.keep(all, { s => s.stage == o.stage })
+    if stage.is_empty() || stage[0].keyword != "FROM" {
+        return ["${o.image}: its stage `${o.stage}` is not in the Dockerfile"]
+    }
+    let from = base.lower(seq.find(seq.after(base.words(stage[0].text), 1), { w => !w.starts_with("--") }) ?? "")
+    if from.contains("$") || all.any({ s => s.keyword == "FROM" && s.stage == from }) {
+        found.push("${o.image}: stage `${o.stage}` FROM `$from`, not a fixed public image")
+    }
+    for s in stage[1..] {
+        if s.keyword == "ARG" {
+            found.push("${o.image}: stage `${o.stage}` takes a build argument: ${s.text}")
+        } else if s.keyword == "ENV" && s.text.contains("$") {
+            found.push("${o.image}: stage `${o.stage}` sets an ENV from a variable: ${s.text}")
+        } else if s.keyword == "ADD" {
+            found.push("${o.image}: stage `${o.stage}` ADDs (a URL, or from outside the repository): ${s.text}")
+        } else if s.keyword == "COPY" && from_of(copy_parts(s).0).is_some() {
+            found.push("${o.image}: stage `${o.stage}` COPYs --from another stage or image: ${s.text}")
+        } else if s.keyword == "ONBUILD" {
+            found.push("${o.image}: stage `${o.stage}` has an ONBUILD: ${s.text}")
+        }
+        for p in mount_problems(s) {
+            found.push("${o.image}: stage `${o.stage}` mounts a secret, ssh, or another stage's files ($p)")
+        }
+    }
+    found
+}
+
+/// That it is copied into the image from its stage, and by nothing else.
+priv fn copied_problems(all: [Step], o: Own) -> Vec<str> {
+    let found = []
+    if !all.any({ s => s.stage == o.stage && s.keyword == "FROM" }) { return found }
+    let from_its_stage = false
+    for s in seq.keep(all, { s => s.keyword == "COPY" || s.keyword == "ADD" }) {
+        let (flags, sources, dest) = copy_parts(s)
+        if dest == "$" {
+            found.push("${o.image}: a copy whose destination depends on a variable, which could be it: ${s.text}")
+            continue
+        }
+        if dest == "/" {
+            continue // a whole tree's carry (`COPY --from=ours / /`): what was copied into it is checked
+        }
+        let from = from_of(flags)
+        for source in sources {
+            if s.keyword == "COPY" && from == .Some(o.stage.clone()) && lands(source, dest, o.built, o.image) {
+                from_its_stage = true
+                continue
+            }
+            let rest: Option<str> = if dest.ends_with("/") && o.image.starts_with(dest) { .Some(o.image[dest.len()..].clone()) } else { .None }
+            let into = match rest { .Some(r) => r == name(source) || (source.ends_with("/") && !r.is_empty()), .None => false }
+            if dest == o.image || into {
+                found.push("${o.image}: written by another copy too: ${s.text}")
+            }
+        }
+    }
+    if !from_its_stage {
+        found.push("${o.image}: is not copied into the image from stage `${o.stage}` (${o.built})")
+    }
+    found
+}
+
+/// The program (`blood build fragment.xtask.image.own_builds.guard.main`),
+/// for a Docker-lane leg.
+pub fn main() {
+    provide { task.Host } {
+        os.exit<()>(ran(std.os.args()))
+    }
+}
+
+/// What the program does: its exit code.
+priv fn ran(args: [str]) -> u8 needs { task.All } {
+    if args.len() < 2 {
+        os.warn("usage: own_builds_guard <Dockerfile> <own-builds.txt>")
+        return 2
+    }
+    let texts: Vec<str> = []
+    for p in args[..2] {
+        match (try files.read_to_string(p)) {
+            .Ok(text) => texts.push(text.clone()),
+            .Err(e) => { os.warn("$p: $e"); return 2 },
+        }
+    }
+    let own = match (try listed(texts[1])) {
+        .Ok(own) => own,
+        .Err(e) => { os.warn("${args[1]}: $e"); return 2 },
+    }
+    let found = problems(texts[0], own)
+    for f in found {
+        os.line("::error title=own builds::$f")
+    }
+    if !found.is_empty() {
+        return 1
+    }
+    os.line("own builds: ${own.len()} files, each from a stage with no secret input")
+    0
+}

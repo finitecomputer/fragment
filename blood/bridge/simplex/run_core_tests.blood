@@ -1,0 +1,198 @@
+/// The cores' processes.
+namespace fragment.bridge.simplex.run
+
+/// Goal: a core is dialed on its own listener, read from `/proc`.
+/// Valid: the one loopback listener among its sockets. Invalid: another
+/// process's listener, one of its own not on loopback, a connection
+/// (no listener), and two loopback listeners of its own (not told
+/// apart): none of them dialed.
+test "a core is dialed on its own listener" {
+    let (lo, any, none) = ([127u8, 0, 0, 1], [0u8, 0, 0, 0], at_port([0, 0, 0, 0], 0))
+    let table = std.text.join(["  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode", row(0, at_port(lo, 46531), none, "0A", 41), row(1, at_port(lo, 8080), none, "0A", 42), row(2, at_port(any, 8081), none, "0A", 43), row(3, at_port(lo, 8082), at_port(lo, 46531), "01", 44)], "\n")
+    assert loopback_listener(table, sorted.Set.of([41u64])) == .Some(46531)
+    assert loopback_listener(table, sorted.Set.of([41u64, 43, 44])) == .Some(46531) // its own loopback listener, among its other sockets
+    assert loopback_listener(table, sorted.Set.of([43u64, 44])) == .None // not on loopback, or no listener
+    assert loopback_listener(table, sorted.Set.new()) == .None // another's listener is never its
+    assert loopback_listener(table, sorted.Set.of([41u64, 42])) == .None // two of its own: neither
+    assert loopback_listener(base.must(base.split_once(table, "\n"), "a header").0, sorted.Set.of([41u64])) == .None // an empty table
+}
+
+/// An address as the kernel writes it: its u32 in host order.
+fn at_port(a: [u8; 4], port: u16) -> str {
+    "${base.fmt(std.bytes.load_u32_le(a, 0), "08X")}:${base.fmt(port, "04X")}"
+}
+
+/// A row of `/proc/net/tcp`.
+fn row(sl: u32, local: str, remote: str, state: str, inode: u64) -> str {
+    "${base.fmt(sl, "4")}: $local $remote $state 00000000:00000000 00:00000000 00000000  1000        0 $inode 1 0000000000000000 100 0 0 10 0"
+}
+
+/// Goal: two cores started together each get their own bridge: each
+/// is dialed on the port its own process listens on, never the
+/// other's, as `/proc` says, and one not listening yet on none.
+/// Linux's alone: it reads `/proc`.
+test "two cores started together are each dialed on their own" {
+    provide { bridge.Host } {
+        if std.os.linux() {
+            let a = a_port()
+            let b = a_port()
+            let ports = (port_of(a), port_of(b))
+            // a core's stand-in: a process whose listener is its own (handed
+            // to it, the parent's copy closed after), or that has none yet
+            let one = stand_in(proc.Command.new("sleep").arg("30").keep_fd(a.borrow().raw_fd()))
+            let two = stand_in(proc.Command.new("sleep").arg("30").keep_fd(b.borrow().raw_fd()))
+            let three = stand_in(proc.Command.new("sleep").arg("30"))
+            std.os.close_quiet(move a)
+            std.os.close_quiet(move b)
+            let dialed = [listening_port(one.id()), listening_port(two.id()), listening_port(three.id())]
+            one.free()
+            two.free()
+            three.free()
+            assert dialed == [.Some(ports.0), .Some(ports.1), .None]
+        }
+    }
+}
+
+/// `TcpListener::bind("127.0.0.1:0")`.
+fn a_port() -> std.os.Fd needs { bridge.All } {
+    base.sure(move (try std.os.tcp_listen_with(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128 })), "a port")
+}
+
+fn port_of(l: std.os.Fd) -> u16 needs { bridge.All } {
+    base.sure((try std.os.port_of(l)), "its port")
+}
+
+/// A core's stand-in, killed as it is freed.
+fn stand_in(move cmd: proc.Command) -> child.Child needs { bridge.All } {
+    base.sure(move (try child.start(cmd.kill_on_drop(true), child.How {})), "a stand-in core")
+}
+
+/// A child as a core is one: registered from its spawn, reaped and
+/// let go by its own task (`reaps`, forked by its test); `sh -c script`.
+struct FakeCore {
+    child: child.Child,
+    ended: chan.Watch<bool>,
+}
+
+fn fake_core(cmd: proc.Command) -> FakeCore needs { bridge.All } {
+    let kid = base.sure(move (try child.start(cmd, child.How {})), "sh runs")
+    let pid = kid.id()
+    bridge.look({ s => s.cores.with({ mut c => { let _ = c.insert(pid) } }) })
+    FakeCore { child: move kid, ended: chan.Watch.new(false) }
+}
+
+fn FakeCore.reaps(me: FakeCore) needs { bridge.All } {
+    let _ = me.child.wait()
+    let pid = me.child.id()
+    bridge.look({ s => s.cores.with({ mut c => { let _ = c.remove(pid) } }) })
+    let _ = me.ended.set(true)
+}
+
+fn FakeCore.free(move me: FakeCore) needs { bridge.All } {
+    let FakeCore { child, ended } = move me
+    child.free()
+    ended.free()
+}
+
+/// `sh -c script`.
+fn sh(script: str) -> proc.Command {
+    proc.Command.new("sh").args(["-c", script.clone()])
+}
+
+/// Whether no process has this pid: signal 0 only asks.
+fn gone(pid: u32) -> bool needs { bridge.All } {
+    std.sys.ProcSys.kill(pid.to_i32(), 0) != 0
+}
+
+/// Goal (Alex's review of #546): no core outlives the bridge: one that
+/// ignores SIGTERM is killed past the grace, and reaped, before
+/// `stop_cores` returns (main.rs calls it before it exits).
+test "no core outlives the bridge" {
+    provide { bridge.Host } {
+        let stubborn = fake_core(sh("trap '' TERM; sleep 30"))
+        let willing = fake_core(sh("sleep 30"))
+        scope {
+            let one = fork { stubborn.reaps() }
+            let two = fork { willing.reaps() }
+            let _ = task.sleep(os.ms(100))
+            let t0 = clock.now()
+            stop_cores(os.ms(300))
+            assert clock.now().saturating_sub(t0) < os.ms(1_500) // within the grace and a second: {:?}
+            assert stubborn.ended.get() // the stubborn one ended
+            for pid in [stubborn.child.id(), willing.child.id()] {
+                assert !cores_alive().contains(pid) // {pid} reaped
+                assert gone(pid) // {pid} is gone
+            }
+            std.tasks.Task.join_ok(move one)
+            std.tasks.Task.join_ok(move two)
+        }
+        stubborn.free()
+        willing.free()
+    }
+}
+
+/// Goal (Alex's review of #546): a core whose bot API closed while its
+/// process lives on is stopped and counted as an exit, so it is started
+/// again within the bound, not left running unheard.
+test "a core whose api closed is stopped and tried again" {
+    provide { bridge.Host } {
+        let core = fake_core(sh("sleep 30"))
+        let s = slot("/nowhere", fragment.bridge.simplex.link.Phase.Linked { contact: 3, name: "paul" })
+        s.epoch = 4
+        s.put_core(Core { pid: core.child.id(), writer: chan.Queue.new<str>(1), room: 1, exited: core.ended.share(), planned: false })
+        s.up = true
+        s.started = true
+        let m = of_slot("/nowhere", move s)
+        scope {
+            let work = fork { core.reaps() }
+            m.lost(JUNIPER, 3)
+            assert m.slots[0].core.is_some() // another life's word: nothing
+            m.lost(JUNIPER, 4)
+            assert m.slots[0].core.is_none() && !m.slots[0].up // stopped
+            assert core.ended.get() // its process ended
+            assert m.slots[0].exits.len() == 1 // an exit of its own
+            assert m.slots[0].retry_at.is_some() && m.slots[0].broken.is_none() // started again after a while
+            std.tasks.Task.join_ok(move work)
+        }
+        m.free()
+        core.free()
+    }
+}
+
+/// Goal (Alex's re-review of #546): a core a bridge before this one left
+/// running (one whose death it outlived) is killed before this bridge
+/// answers a hold or starts its own; a process that is not this
+/// computer's core is left alone. Linux's alone: it reads `/proc`.
+test "a core left by a bridge before is killed first" {
+    provide { bridge.Host } {
+        if std.os.linux() {
+            let root = paths.join(os.temp_dir(), "simplex-strays-${bridge.unique()}")
+            let _ = try files.remove_dir_all(root)
+            base.sure((try files.create_dir_all(root)), "a directory")
+            let bin = paths.join(root, "simplex-chat")
+            base.sure((try files.write_text(bin, "#!/bin/sh\nsleep 30\n")), "a fake core")
+            base.sure((try files.set_mode(bin, 0o755)), "runnable")
+            let dir = paths.join(root, "data")
+            // by `sh`, never exec'ing the file just written (another test's fork may hold it open: ETXTBSY)
+            let stray = stand_in(proc.Command.new("sh").arg(bin).args(["-d", paths.join(dir, "juniper--k3x9/sx")]))
+            let other = stand_in(proc.Command.new("sh").arg(bin).args(["-d", "/elsewhere/sx"]))
+            // a sibling directory sharing its prefix is no part of it
+            let sibling = stand_in(proc.Command.new("sh").arg(bin).args(["-d", paths.join(root, "data-other/juniper--k3x9/sx")]))
+            scope {
+                // reaped as the container's init would
+                let reaped = fork { let _ = stray.wait() }
+                let _ = task.sleep(os.ms(200))
+                kill_strays(Config { bin: bin.clone(), dir: dir.clone(), smp: .None, xftp: .None })
+                let _ = task.sleep(os.ms(100))
+                assert gone(stray.id()) // the stray core is gone
+                assert !gone(other.id()) // another directory's left alone
+                assert !gone(sibling.id()) // a prefix sibling's left alone
+                std.tasks.Task.join_ok(move reaped)
+            }
+            stray.free()
+            other.free()
+            sibling.free()
+            let _ = try files.remove_dir_all(root)
+        }
+    }
+}

@@ -1,0 +1,93 @@
+namespace fragment.core.computer.awake
+
+/// A row as the cell made it before the guard: the one shape a charged
+/// row still has.
+priv fn row(from: i64, to: i64) -> fragment.core.ledger.MeterRow {
+    fragment.core.ledger.MeterRow { reference: "awake:cmp:$from", usage: fragment.core.price.usage.Usage.Awake { instance: fragment.core.price.defaults.INSTANCE.clone(), ms: (to - from).to_u64() }, fragment: .None, agent: .None, computer: .Some("cmp"), at_ms: to }
+}
+
+/// A seat holder's ledger, which charges awake time.
+priv fn ledger() -> (fragment.core.ledger.Ledger, fragment.core.ledger.Memory) {
+    let (l, s) = (fragment.core.ledger.Ledger.new(fragment.core.computer.testing.T), fragment.core.ledger.Memory.default())
+    let _ = base.sure((try s.set_plan(mut l, fragment.proto.ledger.SetPlan { id: "plan", plan: fragment.proto.ledger.Plan.Seat }, fragment.core.computer.testing.T)), "its plan is taken")
+    (l, s)
+}
+
+/// Goal (FIN-511's guard): an awake row longer than `AWAKE_ROW_MAX_MS`
+/// is charged nothing, and is answered once, for its log line; a meter's
+/// five minutes and a sleep's last twenty are charged exactly as before,
+/// and so is one of exactly the bound, in a batch named apart. Invalid:
+/// an empty interval is neither. Method: the DO's intervals, as its
+/// flush reads them.
+test "an awake row past the guard is charged nothing" {
+    let days = 3 * 24 * 3_600_000
+    let last = fragment.core.computer.testing.T + fragment.core.computer.limits.METER_EVERY_MS + 20 * 60_000
+    let intervals: Vec<(i64, i64)> = [(fragment.core.computer.testing.T, fragment.core.computer.testing.T + fragment.core.computer.limits.METER_EVERY_MS), (fragment.core.computer.testing.T + fragment.core.computer.limits.METER_EVERY_MS, last), (last, last + days), (last + days, last + days), (fragment.core.computer.testing.T + 2 * days, fragment.core.computer.testing.T + 2 * days + fragment.core.computer.limits.AWAKE_ROW_MAX_MS), (fragment.core.computer.testing.T + 3 * days, fragment.core.computer.testing.T + 3 * days + fragment.core.computer.limits.AWAKE_ROW_MAX_MS + 1)]
+    let (batch, too_long) = awake_batch("cmp", intervals)
+    let batch = base.must(batch, "it is there")
+    assert batch.rows == [row(fragment.core.computer.testing.T, fragment.core.computer.testing.T + fragment.core.computer.limits.METER_EVERY_MS), row(fragment.core.computer.testing.T + fragment.core.computer.limits.METER_EVERY_MS, last), row(fragment.core.computer.testing.T + 2 * days, fragment.core.computer.testing.T + 2 * days + fragment.core.computer.limits.AWAKE_ROW_MAX_MS)] // five minutes, a sleep's last twenty, and the bound: as before
+    assert batch.batch == "awake:cmp:${fragment.core.computer.testing.T}-${fragment.core.computer.testing.T + 3 * days}:guarded"
+    assert too_long == [(last, last + days), (fragment.core.computer.testing.T + 3 * days, fragment.core.computer.testing.T + 3 * days + fragment.core.computer.limits.AWAKE_ROW_MAX_MS + 1)] // three days, and a millisecond past the bound: nothing, each once
+    // charged: the rows within it, and nothing for the rest
+    let (l, s) = ledger()
+    let charged = base.sure((try s.meter(mut l, fragment.core.computer.testing.owners(), batch, fragment.core.computer.testing.T + 4 * days, fragment.core.price.book.PriceBook.defaults())), "it is metered")
+    assert (charged.rows_new, charged.refused.len()) == (3, 0)
+    // a batch the guard left nothing out of: named as it always was
+    let (plain, none) = awake_batch("cmp", intervals[..2])
+    assert (plain.map({ move m => m.batch }), none) == (.Some("awake:cmp:${fragment.core.computer.testing.T}-${fragment.core.computer.testing.T + fragment.core.computer.limits.METER_EVERY_MS}"), [])
+    assert awake_batch("cmp", []) == (.None, [])
+    assert awake_batch("cmp", [(last, last + days)]).0 == .None // all of it past the guard: no batch
+}
+
+/// Goal (#1302's review): a full batch a release before the guard sent
+/// (an hour and a millisecond, then 63 five-minute rows), charged but
+/// its answer lost, its intervals still kept, replays through this
+/// release: accepted, never refused as another body under its id
+/// (which would hold every later flush behind it), and its rows not
+/// charged twice. Method: that release's batch, then this one's of the
+/// same intervals, on one ledger.
+test "a batch sent before the guard replays through it" {
+    let intervals: Vec<(i64, i64)> = [(fragment.core.computer.testing.T, fragment.core.computer.testing.T + fragment.core.computer.limits.AWAKE_ROW_MAX_MS + 1)]
+    let at = fragment.core.computer.testing.T + fragment.core.computer.limits.AWAKE_ROW_MAX_MS + 1
+    for _ in 0..63 {
+        intervals.push((at, at + fragment.core.computer.limits.METER_EVERY_MS))
+        at += fragment.core.computer.limits.METER_EVERY_MS
+    }
+    let first_last = "awake:cmp:${intervals[0].0}-${intervals[63].0}"
+    let before = fragment.core.ledger.Meter { batch: first_last, rows: intervals.map({ pair => row(pair.0, pair.1) }) }
+    let (l, s) = ledger()
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let sent = base.sure((try s.meter(mut l, fragment.core.computer.testing.owners(), before, at, book)), "it is metered")
+    assert sent.rows_new == 64
+    let (now, too_long) = awake_batch("cmp", intervals)
+    let replayed = base.sure((try s.meter(mut l, fragment.core.computer.testing.owners(), base.must(now, "it is there"), at + 60_000, book)), "it is metered")
+    assert (replayed.charged, replayed.rows_new, replayed.rows_before, too_long.len()) == (0, 0, 63, 1) // charged once, by its references
+}
+
+priv fn charged_for(paul: str, hour: [(i64, i64)], book: fragment.core.price.book.PriceBook, plan: fragment.proto.ledger.Plan, computer: str) -> i64 {
+    let (l, s) = (fragment.core.ledger.Ledger.new(fragment.core.computer.testing.T), fragment.core.ledger.Memory.default())
+    let _ = base.sure((try s.set_plan(mut l, fragment.proto.ledger.SetPlan { id: "plan", plan }, fragment.core.computer.testing.T)), "its plan is taken")
+    let (batch, _) = awake_batch(computer, hour)
+    let batch = base.must(batch, "it is there")
+    let m = base.sure((try s.meter(mut l, fragment.core.ledger.org.Payer.Person(paul.clone()), batch, fragment.core.computer.testing.T + 3_600_000, book)), "it is metered")
+    assert (m.rows_new, m.refused.len()) == (1, 0) // {plan:?} {computer}: kept, priced
+    m.charged
+}
+
+/// Goal (decision 25; Paul, 2026-12-16: "$200 seat cover one always on
+/// computer"): a $200 seat's person is not charged their own computer's
+/// awake time, and is charged their agent's own computer's, as any
+/// computer's that sleeps; a $100 seat's person is charged both.
+/// Method: the batches each computer sends for the same hour, on each
+/// seat's ledger.
+test "a 200 seat covers its own computers awake time alone" {
+    let (paul, juniper) = ("npub1paul", "npub1juniper")
+    let (own, agents) = (fragment.core.computer.which.default_computer_of(paul), fragment.core.computer.which.default_computer_of(juniper))
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let hour = [(fragment.core.computer.testing.T, fragment.core.computer.testing.T + 3_600_000)]
+    let price = charged_for(paul, hour, book, fragment.proto.ledger.Plan.Seat, own)
+    assert price > 0 // an hour awake costs something
+    assert charged_for(paul, hour, book, fragment.proto.ledger.Plan.SeatAlwaysOn, own) == 0 // a $200 seat: their own computer's awake time is covered
+    assert charged_for(paul, hour, book, fragment.proto.ledger.Plan.SeatAlwaysOn, agents) == price // a $200 seat: their agent's own computer's is charged
+    assert charged_for(paul, hour, book, fragment.proto.ledger.Plan.Seat, agents) == price // a $100 seat: their agent's own computer's is charged too
+}

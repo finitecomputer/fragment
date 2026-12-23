@@ -1,0 +1,404 @@
+/// `@derive(shape.Serde)`: a type's names as one text, and a call for each of
+/// its members.
+namespace shape
+
+/// What a member is, from its attributes.
+struct Part { field: std.meta.Field, name: str, marks: str, flat: bool, raw: bool, absent: Absent, omits: bool, skip: bool, unsaid: bool }
+
+/// What a member that is left out is.
+enum Absent {
+    /// Nothing, or a refusal: the reader sees to it.
+    Read,
+    /// Its type's `std.Default`.
+    Default,
+    /// This.
+    Is { value: std.meta.Literal },
+    /// This variant.
+    Variant { name: str },
+}
+
+fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+/// A name as the tables hold one.
+fn plain_name(name: str, field: str) -> str fails { std.meta.Refused } {
+    for c in base.bytes(name) {
+        if c < 33 || c > 126 || c == '"' || c == ',' || c == '\\' || is_mark(c) {
+            fail refuse(field, "shape.Serde's names are plain ASCII, without `\"`, `,`, `\\`, `?`, `=`, `!` and `~`")
+        }
+    }
+    name.clone()
+}
+
+/// The name a member or variant is written as.
+fn name_of(attrs: Vec<std.meta.AttrArg>, born: str, form: str) -> str fails { std.meta.Refused } {
+    let given = std.meta.attr_str(attrs, "rename", "")?
+    let name = if given != "" { given } else { cased(born, form) ?? fail refuse(born, "`rename_all: \"$form\"` is no form of serde's") }
+    plain_name(name, born)?
+}
+
+/// Whether `Default` of this type is what the reader gives for nothing: `""`,
+/// 0, false, none, an empty list or map, null.
+fn is_plain(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    match std.meta.ty_node(s, ty) {
+        .Bool | .Str | .Scalar { .. } => true,
+        .Named { def, .. } => {
+            let d = std.meta.def_info(s, def)
+            let path = if d.generic_path == "" { d.path } else { d.generic_path }
+            path == "std.Option" || path == "std.Vec" || path == "std.Map" || path == "std.json.Value" || path == "sorted.Map" || path == "sorted.Set"
+        }
+        _ => false,
+    }
+}
+
+fn is_option(s: std.meta.Schema, ty: std.meta.Ty) -> bool {
+    match std.meta.ty_node(s, ty) {
+        .Named { def, .. } => {
+            let d = std.meta.def_info(s, def)
+            d.path == "std.Option" || d.generic_path == "std.Option"
+        }
+        _ => false,
+    }
+}
+
+/// Whether a literal is what the reader gives for nothing.
+fn is_nothing(l: std.meta.Literal) -> bool {
+    match l {
+        .Bool { value } => !value,
+        .Str { value } => value == "",
+        .Int { high, low } => high == 0 && low == 0,
+        .U8 { value } => value == 0,
+        .U16 { value } => value == 0,
+        .U32 { value } => value == 0,
+        .U64 { value } => value == 0,
+        .I32 { value } => value == 0,
+        .I64 { value } => value == 0,
+        _ => false,
+    }
+}
+
+fn part_of(s: std.meta.Schema, f: std.meta.Field, form: str) -> Part fails { std.meta.Refused } {
+    let plain = is_plain(s, f.ty)
+    let marks = ""
+    let absent = Absent.Read
+    if std.meta.attr_bool(f.attrs, "default")? {
+        if plain { marks.push("=") } else { absent = .Default }
+    }
+    if std.meta.attr_bool(f.attrs, "yes")? { absent = .Is { value: .Bool { value: true } } }
+    let or = std.meta.attr_str(f.attrs, "or", "")?
+    if or != "" { absent = .Variant { name: or } }
+    match f.default {
+        .Required => {}
+        .Computed => fail refuse(f.name, "shape.Serde reads no default that is worked out: say `default`, or `yes`"),
+        .Literal { value } => if is_nothing(value) { marks.push("=") } else { absent = .Is { value: value.clone() } },
+    }
+    if std.meta.attr_bool(f.attrs, "given")? { marks.push("~") }
+    if std.meta.attr_bool(f.attrs, "needed")? { marks.push("!") }
+    let omits = std.meta.attr_bool(f.attrs, "omit_empty")?
+    let by_value = omits && (!plain || !(absent is .Read))
+    if omits && !by_value { marks.push("?") }
+    Part {
+        field: f.clone(), name: name_of(f.attrs, f.name, form)?, marks,
+        flat: std.meta.attr_bool(f.attrs, "flatten")?, raw: std.meta.attr_bool(f.attrs, "raw")?, absent, omits: by_value, skip: std.meta.attr_bool(f.attrs, "skip")?, unsaid: std.meta.attr_bool(f.attrs, "unsaid")?,
+    }
+}
+
+fn parts_of(s: std.meta.Schema, fields: Vec<std.meta.Field>, form: str) -> Vec<Part> fails { std.meta.Refused } {
+    let all: Vec<Part> = []
+    for f in fields { all.push(part_of(s, f, form)?) }
+    all
+}
+
+/// `Name:a,b?`, less what is flattened.
+fn table_of(name: str, parts: Vec<Part>, closed: bool) -> str {
+    let names: Vec<str> = []
+    let flat = false
+    for p in parts {
+        if p.skip { continue }
+        if p.flat { flat = true } else { names.push("${p.name}${p.marks}") }
+    }
+    "$name${if flat { "*" } else if closed { "^" } else { "" }}:${std.text.join(names, ",")}"
+}
+
+fn use_of(s: std.meta.Schema, name: str) -> std.meta.Def fails { std.meta.Refused } { std.meta.declared_use(s, "shape.$name")? }
+
+/// `T.write_json(value, mut w)`.
+fn write_call(mut b: std.meta.Builder, s: std.meta.Schema, value: std.meta.Expr) -> std.meta.Expr {
+    let w = std.meta.param(mut b, 1)
+    std.meta.trait_call(mut b, s.trait_def, "write_json", [std.meta.read_arg(value), std.meta.inout_arg(w)])
+}
+
+/// `ty.read_json(mut r)`.
+fn read_call(mut b: std.meta.Builder, s: std.meta.Schema, ty: std.meta.Ty) -> std.meta.Expr {
+    let r = std.meta.param(mut b, 0)
+    std.meta.trait_call_typed(mut b, s.trait_def, "read_json", [ty], [std.meta.inout_arg(r)])
+}
+
+/// The writing of these members, `value` being each one's.
+fn write_parts(mut b: std.meta.Builder, s: std.meta.Schema, table: str, parts: Vec<Part>, side: str) -> Vec<std.meta.Expr> fails { std.meta.Refused } {
+    let (open, close, flat, raw, skip) = (use_of(s, "Writer.open")?, use_of(s, "Writer.close")?, use_of(s, "Writer.flat")?, use_of(s, "Writer.raw")?, use_of(s, "Writer.skip")?)
+    let (x, w) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let names = std.meta.str_lit(mut b, table)
+    let stmts: Vec<std.meta.Expr> = [quote { $open(mut $w, $names) }]
+    for p in parts {
+        if p.skip { continue }
+        let value = if side == "" { std.meta.field_expr(mut b, x, p.field.name) } else { std.meta.local(mut b, "$side${p.field.name}") }
+        if p.flat { stmts.push(quote { $flat(mut $w) }) }
+        let put = if p.raw { quote { $raw(mut $w, $value) } } else { write_call(mut b, s, value) }
+        if p.unsaid {
+            stmts.push(quote { $skip(mut $w) })
+            continue
+        }
+        if !p.omits {
+            stmts.push(put)
+            continue
+        }
+        let other = other_of(mut b, s, p)?
+        let eq = std.meta.declared_use(s, "std.Eq")?
+        let same = std.meta.trait_call(mut b, eq, "eq", [std.meta.read_arg(value), std.meta.read_arg(other)])
+        let left_out = quote { $skip(mut $w) }
+        stmts.push(std.meta.if_expr(mut b, same, left_out, put))
+    }
+    stmts.push(quote { $close(mut $w) })
+    stmts
+}
+
+/// What a member is where it is left out.
+fn other_of(mut b: std.meta.Builder, s: std.meta.Schema, p: Part) -> std.meta.Expr fails { std.meta.Refused } {
+    match p.absent {
+        .Is { value } => std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: value.clone() }),
+        .Variant { name } => match std.meta.ty_node(s, p.field.ty) {
+            .Named { def, .. } => std.meta.enum_unit(mut b, def, name),
+            _ => fail refuse(p.field.name, "`or` names a variant of an enum"),
+        },
+        _ => std.meta.trait_call_typed(mut b, std.meta.declared_use(s, "std.Default")?, "default", [p.field.ty], []),
+    }
+}
+
+/// A member read.
+fn read_part(mut b: std.meta.Builder, s: std.meta.Schema, p: Part) -> std.meta.Expr fails { std.meta.Refused } {
+    let r = std.meta.param(mut b, 0)
+    if p.skip { return other_of(mut b, s, p)? }
+    if p.raw {
+        let raw = use_of(s, "Reader.raw")?
+        return quote { $raw(mut $r) }
+    }
+    let read = read_call(mut b, s, p.field.ty)
+    if p.flat {
+        let flat = use_of(s, "Reader.flat")?
+        return std.meta.block_tail(mut b, [quote { $flat(mut $r) }], read)
+    }
+    if p.absent is .Read { return read }
+    let is_absent = use_of(s, "Reader.is_absent")?
+    let absent = quote { $is_absent(mut $r) }
+    let other = other_of(mut b, s, p)?
+    std.meta.if_expr(mut b, absent, other, read)
+}
+
+/// Members read between `open` and `close`, into `variant` of the type (or
+/// the type itself).
+fn read_parts(mut b: std.meta.Builder, s: std.meta.Schema, table: str, parts: Vec<Part>, variant: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let (open, close) = (use_of(s, "Reader.open")?, use_of(s, "Reader.close")?)
+    let r = std.meta.param(mut b, 0)
+    let names = std.meta.str_lit(mut b, table)
+    let inits: Vec<std.meta.FieldInit> = []
+    for p in parts { inits.push(std.meta.FieldInit { name: p.field.name.clone(), value: read_part(mut b, s, p)? }) }
+    let made = std.meta.push_expr(mut b, if variant == "" { std.meta.ExprNode.StructInit { ty: s.target, type_args: [], fields: inits } } else { std.meta.ExprNode.EnumInit { ty: s.target, type_args: [], variant: variant.clone(), fields: inits } })
+    let begun = quote { $open(mut $r, $names) }
+    let ended = quote { $close(mut $r) }
+    let read = kept(mut b, made, ended)
+    std.meta.block_tail(mut b, [begun], read)
+}
+
+/// `{ let made = value; after; made }`.
+fn kept(mut b: std.meta.Builder, value: std.meta.Expr, after: std.meta.Expr) -> std.meta.Expr {
+    let ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+    let made = std.meta.local(mut b, "made")
+    let moved = std.meta.push_expr(mut b, std.meta.ExprNode.Move { value: made })
+    let tail = std.meta.block_tail(mut b, [after], moved)
+    std.meta.let_expr(mut b, "made", ty, value, tail)
+}
+
+struct Bodies { write: std.meta.Expr, read: std.meta.Expr }
+
+fn struct_bodies(mut b: std.meta.Builder, s: std.meta.Schema, name: str, fields: Vec<std.meta.Field>, attrs: Vec<std.meta.AttrArg>) -> Bodies fails { std.meta.Refused } {
+    if std.meta.attr_bool(attrs, "transparent")? {
+        if fields.len() != 1 { fail refuse("", "`transparent` is of a struct of one member") }
+        let x = std.meta.param(mut b, 0)
+        let value = std.meta.field_expr(mut b, x, fields[0].name)
+        let read = read_call(mut b, s, fields[0].ty)
+        let made = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: s.target, type_args: [], fields: [std.meta.FieldInit { name: fields[0].name.clone(), value: read }] })
+        return Bodies { write: write_call(mut b, s, value), read: made }
+    }
+    if std.meta.attr_bool(attrs, "list")? { return list_bodies(mut b, s, name, fields)? }
+    let parts = parts_of(s, fields, std.meta.attr_str(attrs, "rename_all", "")?)?
+    let table = table_of(name, parts, std.meta.attr_bool(attrs, "deny_unknown_fields")?)
+    let stmts = write_parts(mut b, s, table, parts, "")?
+    Bodies { write: std.meta.block_stmts(mut b, stmts), read: read_parts(mut b, s, table, parts, "")? }
+}
+
+/// A struct that is a list of its members.
+fn list_bodies(mut b: std.meta.Builder, s: std.meta.Schema, name: str, fields: Vec<std.meta.Field>) -> Bodies fails { std.meta.Refused } {
+    let (list, close, tuple, end) = (use_of(s, "Writer.tuple")?, use_of(s, "Writer.close")?, use_of(s, "Reader.tuple")?, use_of(s, "Reader.close")?)
+    let (x, r, w) = (std.meta.param(mut b, 0), std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let stmts: Vec<std.meta.Expr> = [quote { $list(mut $w) }]
+    let inits: Vec<std.meta.FieldInit> = []
+    for f in fields {
+        let value = std.meta.field_expr(mut b, x, f.name)
+        stmts.push(write_call(mut b, s, value))
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: read_call(mut b, s, f.ty) })
+    }
+    stmts.push(quote { $close(mut $w) })
+    let (n, expected) = (std.meta.u64_lit(mut b, fields.len()), std.meta.str_lit(mut b, "tuple struct $name"))
+    let made = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: s.target, type_args: [], fields: inits })
+    let begun = quote { $tuple(mut $r, $n, $expected) }
+    let ended = quote { $end(mut $r) }
+    let read = kept(mut b, made, ended)
+    Bodies { write: std.meta.block_stmts(mut b, stmts), read: std.meta.block_tail(mut b, [begun], read) }
+}
+
+/// What an enum says of all its variants.
+struct Told { name: str, table: str, tag: str, content: str, form: str, closed: bool, units: bool }
+
+fn enum_bodies(mut b: std.meta.Builder, s: std.meta.Schema, name: str, variants: Vec<std.meta.Variant>, attrs: Vec<std.meta.AttrArg>) -> Bodies fails { std.meta.Refused } {
+    if variants.is_empty() { fail refuse("", "an enum of no variants has no JSON") }
+    let form = std.meta.attr_str(attrs, "rename_all", "")?
+    let names: Vec<str> = []
+    let units = true
+    for v in variants {
+        let name = name_of(v.attrs, v.name, form)?
+        names.push(if std.meta.attr_bool(v.attrs, "other")? { "$name~" } else { name })
+        units = units && holds_nothing(v)?
+    }
+    let all = Told {
+        name: name.clone(), table: "$name:${std.text.join(names, ",")}", tag: std.meta.attr_str(attrs, "tag", "")?, content: std.meta.attr_str(attrs, "content", "")?,
+        form: std.meta.attr_str(attrs, "rename_all_fields", "")?, closed: std.meta.attr_bool(attrs, "deny_unknown_fields")?, units,
+    }
+    let (writes, reads): (Vec<std.meta.MatchArm>, Vec<std.meta.MatchArm>) = ([], [])
+    for i in 0..variants.len() {
+        let v = variants[i]
+        let write = write_variant(mut b, s, all, v, i)?
+        let bound = std.meta.variant_bind_pat(mut b, s.target, v.name, "f_", v.fields)
+        writes.push(std.meta.arm(mut b, bound, write))
+        let read = read_variant(mut b, s, all, v)?
+        // the last arm is the first variant's: what an enum refused is read as
+        if i > 0 {
+            let nth = std.meta.push_pat(mut b, std.meta.PatNode.U64 { value: i })
+            reads.push(std.meta.arm(mut b, nth, read))
+        }
+    }
+    let first = read_variant(mut b, s, all, variants[0])?
+    let rest = std.meta.wild_pat(mut b)
+    reads.push(std.meta.arm(mut b, rest, first))
+    let x = std.meta.param(mut b, 0)
+    Bodies { write: std.meta.match_expr(mut b, x, writes), read: read_enum(mut b, s, all, reads)? }
+}
+
+fn read_enum(mut b: std.meta.Builder, s: std.meta.Schema, all: Told, move arms: Vec<std.meta.MatchArm>) -> std.meta.Expr fails { std.meta.Refused } {
+    let r = std.meta.param(mut b, 0)
+    let table = std.meta.str_lit(mut b, all.table)
+    if all.tag == "" && all.units {
+        let name = use_of(s, "Reader.name")?
+        let which = quote { $name(mut $r, $table) }
+        return std.meta.match_expr(mut b, which, arms)
+    }
+    let which = if all.tag == "" {
+        let variant = use_of(s, "Reader.variant")?
+        quote { $variant(mut $r, $table) }
+    } else if all.content == "" {
+        let (tagged, tag) = (use_of(s, "Reader.tagged")?, std.meta.str_lit(mut b, all.tag))
+        quote { $tagged(mut $r, $tag, $table) }
+    } else {
+        let (beside, tag, content) = (use_of(s, "Reader.beside")?, std.meta.str_lit(mut b, all.tag), std.meta.str_lit(mut b, all.content))
+        quote { $beside(mut $r, $tag, $content, $table) }
+    }
+    let close = use_of(s, "Reader.close")?
+    let value = std.meta.match_expr(mut b, which, arms)
+    let ended = quote { $close(mut $r) }
+    kept(mut b, value, ended)
+}
+
+/// Whether it is a name alone (`Two`, not `Two {}`: `braced`).
+fn holds_nothing(v: std.meta.Variant) -> bool fails { std.meta.Refused } {
+    v.fields.is_empty() && !std.meta.attr_bool(v.attrs, "braced")?
+}
+
+/// `Name.Variant`, whose members have names.
+fn variant_table(s: std.meta.Schema, all: Told, v: std.meta.Variant) -> (str, Vec<Part>) fails { std.meta.Refused } {
+    let own = std.meta.attr_str(v.attrs, "rename_all", "")?
+    let parts = parts_of(s, v.fields, if own == "" { all.form } else { own })?
+    (table_of("${all.name}.${v.name}", parts, all.closed), parts)
+}
+
+fn write_variant(mut b: std.meta.Builder, s: std.meta.Schema, all: Told, v: std.meta.Variant, i: u64) -> std.meta.Expr fails { std.meta.Refused } {
+    let w = std.meta.param(mut b, 1)
+    let (table, nth) = (std.meta.str_lit(mut b, all.table), std.meta.u64_lit(mut b, i))
+    if all.tag == "" && holds_nothing(v)? {
+        let name = use_of(s, "Writer.name")?
+        return quote { $name(mut $w, $table, $nth) }
+    }
+    let stmts: Vec<std.meta.Expr> = []
+    if all.tag == "" {
+        let held = use_of(s, "Writer.held")?
+        stmts.push(quote { $held(mut $w, $table, $nth) })
+    } else if all.content != "" {
+        let (beside, tag, content) = (use_of(s, "Writer.beside")?, std.meta.str_lit(mut b, all.tag), std.meta.str_lit(mut b, all.content))
+        stmts.push(quote { $beside(mut $w, $tag, $content, $table, $nth) })
+    } else {
+        let (tagged, tag) = (use_of(s, "Writer.tagged")?, std.meta.str_lit(mut b, all.tag))
+        stmts.push(quote { $tagged(mut $w, $tag, $table, $nth) })
+    }
+    if v.positional {
+        if v.fields.len() != 1 { fail refuse(v.name, "shape.Serde writes no variant of several unnamed values") }
+        let value = std.meta.local(mut b, "f_${v.fields[0].name}")
+        stmts.push(write_call(mut b, s, value))
+    } else if !holds_nothing(v)? {
+        let (names, parts) = variant_table(s, all, v)?
+        for stmt in write_parts(mut b, s, names, parts, "f_")? { stmts.push(stmt) }
+    }
+    let close = use_of(s, if all.tag == "" || all.content != "" { "Writer.close" } else { "Writer.untagged" })?
+    stmts.push(quote { $close(mut $w) })
+    std.meta.block_stmts(mut b, stmts)
+}
+
+fn read_variant(mut b: std.meta.Builder, s: std.meta.Schema, all: Told, v: std.meta.Variant) -> std.meta.Expr fails { std.meta.Refused } {
+    let r = std.meta.param(mut b, 0)
+    if holds_nothing(v)? {
+        let unit = std.meta.enum_unit(mut b, s.target, v.name)
+        if all.units && all.tag == "" || all.tag != "" && all.content == "" { return unit }
+        let bare = use_of(s, "Reader.bare")?
+        return std.meta.block_tail(mut b, [quote { $bare(mut $r) }], unit)
+    }
+    let read = if v.positional {
+        if v.fields.len() != 1 { fail refuse(v.name, "shape.Serde reads no variant of several unnamed values") }
+        let value = read_call(mut b, s, v.fields[0].ty)
+        std.meta.positional_variant(mut b, s.target, v.name, [std.meta.FieldInit { name: v.fields[0].name.clone(), value }])
+    } else {
+        let (names, parts) = variant_table(s, all, v)?
+        read_parts(mut b, s, names, parts, v.name)?
+    }
+    if all.tag != "" && all.content == "" { return read }
+    if all.content != "" && v.positional && is_option(s, v.fields[0].ty) { return read }
+    let (full, kind) = (use_of(s, "Reader.full")?, std.meta.str_lit(mut b, if v.positional { "newtype variant" } else { "struct variant" }))
+    std.meta.block_tail(mut b, [quote { $full(mut $r, $kind) }], read)
+}
+
+@budget(max_steps: 8000000)
+pub fn derive_shape(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let info = std.meta.def_info(s, s.target)
+        let attrs = std.meta.def_attrs(s, s.target)
+        let b = std.meta.builder(s)
+        let bodies = match info.shape {
+            .Struct { fields, .. } => struct_bodies(mut b, s, info.name, fields, attrs)?,
+            .Enum { variants, .. } => enum_bodies(mut b, s, info.name, variants, attrs)?,
+            _ => fail refuse("", "shape.Serde is derived for a struct or an enum"),
+        }
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "write_json", overflow: .Default, body: bodies.write },
+            std.meta.ImplFn { name: "read_json", overflow: .Default, body: bodies.read },
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

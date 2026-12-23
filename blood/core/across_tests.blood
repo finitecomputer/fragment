@@ -1,0 +1,302 @@
+namespace fragment.core.across
+
+/// `reached`, of an answer's JSON text.
+priv fn reached_v(status: u16, move answer: std.json.Value, space: Option<fragment.proto.search.Space>) -> Reply {
+    reached(status, shape.bytes(answer), space)
+}
+
+priv fn words(rank: u64) -> Legs {
+    Legs { rank, lexical: .Some(rank), cosine: .None }
+}
+
+priv fn meaning(rank: u64, cosine: f64) -> Legs {
+    Legs { rank, lexical: .None, cosine: .Some(cosine) }
+}
+
+priv fn places(merged: [Placed]) -> Vec<(u64, u64)> {
+    seq.map(merged, { p => (p.fragment, p.hit) })
+}
+
+priv fn across(fragments: [str]) -> fragment.proto.search.Across {
+    fragment.proto.search.Across { q: "launch", fragments: seq.map(fragments, { f => "$f" }), limit: .None, mode: fragment.proto.search.Mode.Hybrid, fields: std.Default.default(), after: .None, before: .None }
+}
+
+priv fn bare_leg(rank: u64) -> Legs {
+    Legs { rank, lexical: .None, cosine: .None }
+}
+
+/// Goal: one fragment's answer comes back as it was; several with no
+/// legs interleave by their own ranks, in the order asked among equals.
+test "answers without legs interleave by rank" {
+    assert places(merge([[bare_leg(1), bare_leg(2), bare_leg(3)]], 10)) == [(0, 0), (0, 1), (0, 2)]
+    assert places(merge([[bare_leg(1), bare_leg(2)], [bare_leg(1), bare_leg(2)]], 10)) == [(0, 0), (1, 0), (0, 1), (1, 1)]
+    assert merge([[bare_leg(1), bare_leg(2)], [bare_leg(1)]], 2).len() == 2 // the best `limit`
+    assert merge([[], []], 10).is_empty()
+}
+
+priv fn tie_leg(cosine: f64) -> Legs {
+    Legs { rank: 1, lexical: .Some(1), cosine: .Some(cosine) }
+}
+
+/// Goal: cosines compare across fragments, so a nearer hit wins
+/// whatever its own rank; BM25 does not, so between two fragments'
+/// first hits by words the nearer meaning decides.
+test "meaning compares across fragments and words do not" {
+    let merged = merge([[meaning(1, 0.5)], [meaning(1, 0.6), meaning(2, 0.9)]], 10)
+    assert places(merged) == [(1, 1), (1, 0), (0, 0)]
+    assert places(merge([[tie_leg(0.2)], [tie_leg(0.8)]], 10)) == [(1, 0), (0, 0)]
+}
+
+/// Goal: a section both legs find rises above one either leg found
+/// first, as within one fragment.
+test "found by both legs rises" {
+    let both = Legs { rank: 2, lexical: .Some(2), cosine: .Some(0.7) }
+    let merged = merge([[words(1), both], [meaning(1, 0.9)]], 10)
+    assert merged[0].fragment == 0
+    assert merged[0].hit == 1
+    assert (merged[0].score - (1.0 / 62.0 + 1.0 / 62.0)).abs() < 1e-12 // {merged:?}
+}
+
+test "a question across fragments is checked whole" {
+    assert (try check(across(["research--k3x9", "delivery--m4p7"]))).is_ok()
+    assert base.refusal((try check(across([])))).says.contains("1 to 32")
+    let many: Vec<str> = seq.range(0, fragment.proto.search.IN_MAX + 1).map({ i => "b$i--k3x9" })
+    assert base.refusal((try check(across(many.clone())))).says.contains("1 to 32")
+    assert base.refusal((try check(across(["research"])))).says.contains("in full")
+    assert base.refusal((try check(across(["research--k3x9", "research--k3x9"])))).says.contains("twice")
+    let blank = across(["research--k3x9"])
+    blank.q = "  "
+    assert (try check(blank)).is_err() // the question as one fragment takes it
+    blank.q = "launch"
+    blank.limit = .Some(fragment.proto.search.RESULTS_MAX + 1)
+    assert (try check(blank)).is_err()
+}
+
+test "each fragment is asked for depth" {
+    assert asked_limit(1) == fragment.proto.search.ASKED_MIN
+    assert asked_limit(15) == 30
+    assert asked_limit(fragment.proto.search.RESULTS_MAX) == fragment.proto.search.RESULTS_MAX
+    let a = across(["research--k3x9"])
+    assert query(a, .Some(20)).limit == .Some(20)
+    assert query(a, .Some(20)).q == "launch"
+}
+
+priv fn answer_of(hit: std.json.Value, space: std.json.Value, scheme: str) -> std.json.Value {
+    js.obj([
+    ("results", js.list([hit.clone()])),
+    ("semantic", js.text("on")),
+    ("indexed", js.yes(true)),
+    ("space", space.clone()),
+    ("scheme", shape.of(scheme)),
+])
+}
+
+test "each answer says how its fragment was reached v" {
+    let space = fragment.proto.search.Space { model: "@cf/baai/bge-m3", dimensions: 1024, version: .None, document_prefix: .None, query_prefix: .None }
+    let named = js.obj([("model", js.text("@cf/baai/bge-m3")), ("dimensions", shape.of(1024i64))])
+    let hit = js.obj([("rank", shape.of(1i64)), ("source", js.text("s")), ("section", js.text("t0"))])
+    let searched = reached_v(200, answer_of(hit, named, fragment.proto.search.SCHEME), .Some(space.clone()))
+    assert (searched.state, searched.hits.len(), searched.cosines) == (fragment.proto.search.Reached.Searched, 1, true)
+    let null_version = js.obj([("model", js.text("@cf/baai/bge-m3")), ("dimensions", shape.of(1024i64)), ("version", .Null)])
+    assert reached_v(200, answer_of(hit, null_version, fragment.proto.search.SCHEME), .Some(space.clone())).cosines // a space is compared as one, not as its JSON
+    let other = js.obj([("model", js.text("@cf/baai/bge-m3")), ("dimensions", shape.of(1024i64)), ("version", js.text("2"))])
+    assert !reached_v(200, answer_of(hit, other, fragment.proto.search.SCHEME), .Some(space.clone())).cosines // another space's cosines
+    assert !reached_v(200, answer_of(hit, named, "f32"), .Some(space.clone())).cosines // another scheme's
+    assert !reached_v(200, answer_of(hit, named, fragment.proto.search.SCHEME), .None).cosines // a question not embedded
+    assert !reached_v(200, js.obj([("results", js.list([hit.clone()])), ("semantic", js.text("on")), ("indexed", js.yes(true))]), .Some(space.clone())).cosines // an answer naming no space
+    assert reached_v(200, js.obj([("results", js.list([])), ("semantic", js.text("on")), ("indexed", js.yes(false))]), .Some(space.clone())).state == fragment.proto.search.Reached.NoIndex
+    let indexed_empty = reached_v(200, js.obj([("results", js.list([])), ("semantic", js.text("on")), ("indexed", js.yes(true))]), .Some(space.clone()))
+    assert (indexed_empty.state, indexed_empty.hits.len()) == (fragment.proto.search.Reached.Searched, 0) // an index whose only write failed
+    let denied = reached_v(403, js.obj([("error", js.text("forbidden")), ("message", js.text("viewers and up"))]), .None)
+    assert (denied.state, denied.message) == (fragment.proto.search.Reached.Denied, .Some("viewers and up"))
+    assert reached_v(404, js.obj([("error", js.text("not_found")), ("message", js.text("no fragment"))]), .None).state == fragment.proto.search.Reached.Missing
+    assert reached_v(502, .Null, .None).message == .Some("it answered 502")
+    assert reached_v(200, .Null, .None).hits.is_empty()
+}
+
+/// The question's words in these tests.
+priv const Q: [str; 2] = ["harbour", "lantern"]
+
+priv fn q() -> Vec<str> {
+    seq.map(Q, { w => "$w" })
+}
+
+/// A fragment's answer by words alone: its chunks, how many hold each
+/// word, and each hit's score for each word.
+priv fn said_answer(chunks: u64, with: [u64; 2], hits: [[f64; 2]]) -> std.json.Value {
+    let results: Vec<std.json.Value> = seq.numbered(hits).map({ pair => let (i, s) = pair; js.obj([
+        ("rank", shape.of(i + 1)),
+        ("lexical", js.obj([("rank", shape.of(i + 1)), ("bm25", shape.of(s[0] + s[1]))])),
+        ("words", shape.all(s)),
+    ])
+    })
+    js.obj([
+        ("results", shape.all(results)),
+        ("semantic", js.text("off")),
+        ("indexed", js.yes(true)),
+        ("words", js.obj([("words", shape.all(Q)), ("chunks", shape.of(chunks)), ("with", shape.all(with))])),
+    ])
+}
+
+/// Answers read as the route reads them, each hit's legs with them.
+priv fn read(move answers: Vec<std.json.Value>) -> (Vec<Reply>, Vec<Vec<Legs>>) {
+    let replies: Vec<Reply> = answers.map({ a => reached_v(200, a.clone(), .None) })
+    let all = replies.map({ r => seq.numbered(r.hits).map({ pair => legs(pair.1, pair.0, r.cosines) }) })
+    (replies, all)
+}
+
+priv fn by_words(all: [Vec<Legs>]) -> Vec<Vec<Option<u64>>> {
+    seq.map(all, { hits => hits.map({ l => l.lexical }) })
+}
+
+/// A big fragment where "harbour" is rare and "lantern" common, and a
+/// small one the other way round. Its own statistics make "lantern"
+/// the small one's best word; across both, "harbour" is the rare one.
+priv fn harbour_and_lantern() -> Vec<std.json.Value> {
+    [said_answer(1000, [10, 900], [[2.0, 0.0], [0.0, 1.5e-6]]), said_answer(10, [9, 1], [[0.0, 3.0], [2e-6, 0.0]])]
+}
+
+test "idf is fts5s" {
+    assert (idf(1000.0, 10.0) - (990.5f64 / 10.5).ln()).abs() < 1e-12
+    assert idf(10.0, 9.0) == 1e-6 // a word most chunks hold weighs at least 1e-6
+    assert idf(0.0, 0.0) == 1e-6
+}
+
+/// Goal: the hits found by words rank as one index over every fragment
+/// that said would rank them: a word rare across them all decides,
+/// not one rare in a small fragment alone.
+test "pooled words rank as one index" {
+    let (replies, all) = read(harbour_and_lantern())
+    let today = merge(all, 10)
+    assert places(today) == [(0, 0), (1, 0), (0, 1), (1, 1)] // each fragment's own ranks interleave
+    pool_words(q(), replies, mut all)
+    // pooled: 1010 chunks, 19 hold "harbour" (IDF 3.93), 901 "lantern" (1e-6)
+    assert by_words(all) == [[.Some(2), .Some(4)], [.Some(3), .Some(1)]]
+    assert places(merge(all, 10)) == [(1, 1), (0, 0), (1, 0), (0, 1)]
+    assert all[0][0].rank == 1 // a hit's own rank stays its fragment's
+}
+
+/// Goal: one fragment's answer is exactly its own, whatever it says:
+/// fewer than two fragments that said leave every rank as it was.
+test "one fragment is merged as today" {
+    let answers = harbour_and_lantern()
+    let each: Vec<Vec<std.json.Value>> = [[answers[0].clone()], [answers[1].clone()], [answers[0].clone(), json_bare_answer()]]
+    for answers in each {
+        let (replies, all) = read(answers.clone())
+        let before = all.clone()
+        pool_words(q(), replies, mut all)
+        assert all == before
+    }
+}
+
+/// An answer of a release before pooled words: hits found by words,
+/// no word scores, no statistics.
+priv fn json_bare_answer() -> std.json.Value {
+    js.obj([
+        ("results", js.list([js.obj([("rank", shape.of(1i64)), ("lexical", js.obj([("rank", shape.of(1i64)), ("bm25", shape.of(9.0f64))]))]), js.obj([("rank", shape.of(2i64)), ("lexical", js.obj([("rank", shape.of(2i64)), ("bm25", shape.of(4.0f64))]))])])),
+        ("semantic", js.text("off")),
+        ("indexed", js.yes(true)),
+    ])
+}
+
+/// Goal: during a release, a fragment that does not say interleaves by
+/// its own ranks, as today, with the ones that do ranked as one.
+test "a fragment that does not say interleaves as today" {
+    let answers = harbour_and_lantern()
+    answers.insert(1, json_bare_answer())?
+    let (replies, all) = read(answers)
+    assert replies[1].words.is_none()
+    pool_words(q(), replies, mut all)
+    assert by_words(all) == [[.Some(2), .Some(4)], [.Some(1), .Some(2)], [.Some(3), .Some(1)]]
+    // by words, each rank once of the pooled and once of the other, in the order asked
+    assert places(merge(all, 10)) == [(1, 0), (2, 1), (0, 0), (1, 1), (2, 0), (0, 1)]
+    // a later release's statistics, with a field this one does not know, still pool
+    let later = harbour_and_lantern()
+    js.set(mut later[0], ["words", "more"], shape.of(1i64))
+    let (replies, all) = read(later)
+    pool_words(q(), replies, mut all)
+    assert by_words(all) == [[.Some(2), .Some(4)], [.Some(3), .Some(1)]]
+}
+
+/// Breaks an answer in the way `why` names.
+priv fn break_it(why: str, mut a: std.json.Value) {
+    match why {
+        "other words" => js.set(mut a, ["words", "words"], js.list([js.text("harbor"), js.text("lantern")])),
+        "words in another order" => js.set(mut a, ["words", "words"], js.list([js.text("lantern"), js.text("harbour")])),
+        "a count short" => js.set(mut a, ["words", "with"], js.list([shape.of(1i64)])),
+        "more chunks hold a word than it has" => js.set(mut a, ["words", "with"], js.list([shape.of(3i64), shape.of(1i64)])),
+        "statistics of another shape" => js.set(mut a, ["words", "chunks"], js.text("two")),
+        "a hit by words with no scores" => {
+            let hit = js.nth(js.at(a, "results"), 0)
+            let _ = js.drop(mut hit, "words")
+            js.set(mut a, ["results", "0"], hit)
+        },
+        "a score short" => js.set(mut a, ["results", "1", "words"], js.list([shape.of(1.0f64)])),
+        "a negative score" => js.set(mut a, ["results", "1", "words"], js.list([shape.of(1.0f64), shape.of(-0.5f64)])),
+        "a score not a number" => js.set(mut a, ["results", "1", "words"], js.list([shape.of(1.0f64), js.text("x")])),
+        "scores that do not sum to its BM25" => js.set(mut a, ["results", "1", "words"], js.list([shape.of(0.25f64), shape.of(0.0f64)])),
+        "a hit by words with no BM25" => js.set(mut a, ["results", "1", "lexical"], js.obj([("rank", shape.of(2i64))])),
+        _ => base.broken("a way to break it"),
+    }
+}
+
+/// Goal: an answer whose word statistics do not hold together is read
+/// as one that did not say, and the others still pool.
+test "statistics that do not hold together are not pooled" {
+    // each a way to break the third fragment's answer
+    let broken: Vec<str> = [
+        "other words",
+        "words in another order",
+        "a count short",
+        "more chunks hold a word than it has",
+        "statistics of another shape",
+        "a hit by words with no scores",
+        "a score short",
+        "a negative score",
+        "a score not a number",
+        "scores that do not sum to its BM25",
+        "a hit by words with no BM25",
+    ]
+    for why in broken {
+        let answers = harbour_and_lantern()
+        let third = said_answer(2, [1, 1], [[1.0, 1.0], [0.5, 0.0]])
+        break_it(why, mut third)
+        answers.push(third)
+        let (replies, all) = read(answers)
+        pool_words(q(), replies, mut all)
+        assert by_words(all) == [[.Some(2), .Some(4)], [.Some(3), .Some(1)], [.Some(1), .Some(2)]] // {why}
+    }
+    // a hit the meaning leg alone found needs no scores
+    let answers = harbour_and_lantern()
+    js.set(mut answers[1], ["results", "0"], js.obj([("rank", shape.of(1i64)), ("semantic", js.obj([("rank", shape.of(1i64)), ("cosine", shape.of(0.5f64))]))]))
+    let (replies, all) = read(answers)
+    pool_words(q(), replies, mut all)
+    assert by_words(all) == [[.Some(2), .Some(3)], [.None, .Some(1)]]
+}
+
+
+/// Goal: the same answers merge the same, however often: pooling reads
+/// no rank it wrote, so pooled again is pooled once.
+test "pooled again is pooled once" {
+    let (replies, all) = read(harbour_and_lantern())
+    pool_words(q(), replies, mut all)
+    let once = all.clone()
+    pool_words(q(), replies, mut all)
+    assert all == once
+    let (replies, again) = read(harbour_and_lantern())
+    pool_words(q(), replies, mut again)
+    assert merge(again, 10) == merge(once, 10)
+}
+
+test "a hit names its legs" {
+    let hit = js.obj([
+        ("rank", shape.of(3i64)),
+        ("lexical", js.obj([("rank", shape.of(2i64)), ("bm25", shape.of(7.5f64))])),
+        ("semantic", js.obj([("rank", shape.of(4i64)), ("cosine", shape.of(0.61f64))])),
+    ])
+    let l = legs(hit, 0, true)
+    assert (l.rank, l.lexical, l.cosine) == (3, .Some(2), .Some(0.61))
+    assert legs(hit, 0, false).cosine == .None // a cosine that does not compare is none
+    let bare = legs(js.obj([("source", js.text("s")), ("rank", shape.of(0i64))]), 4, true)
+    assert (bare.rank, bare.lexical, bare.cosine) == (5, .None, .None)
+}

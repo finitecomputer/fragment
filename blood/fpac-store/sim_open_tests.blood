@@ -1,0 +1,480 @@
+/// The simulator's opens: what each asks the remote for, and the cut,
+/// the fence and the head's rules.
+namespace fpac_store.sim
+
+/// A gate that keeps what an open asked for at once, and every read it
+/// made before and after.
+pub struct Recording {
+    pub inner: SimRemote,
+    /// Each round of asks, and how many reads came before it.
+    pub rounds: Vec<(u64, Vec<fpac_store.Ask>)>,
+    pub reads: Vec<fpac_store.Ask>,
+}
+
+impl fpac_store.RemoteGate for Recording {
+    fn get_range(mut me: Recording, name: str, offset: u64, mut buf: [u8]) -> Option<u64> fails { fpac_remote.RemoteError } {
+        me.reads.push(fpac_store.Ask.Range { name: name.clone(), offset, len: buf.len() })
+        me.inner.get_range(name, offset, mut buf)?
+    }
+    fn get(mut me: Recording, name: str, sink: ([u8]) -> ()) -> Option<u64> fails { fpac_remote.RemoteError } {
+        me.reads.push(fpac_store.Ask.Whole(name.clone()))
+        me.inner.get(name, { b => sink(b) })?
+    }
+    fn put(mut me: Recording, name: str, body: [u8]) -> fpac_remote.Put fails { fpac_remote.RemoteError } {
+        me.inner.put(name, body)?
+    }
+    fn prefetch(mut me: Recording, asks: [fpac_store.Ask]) {
+        me.rounds.push((me.reads.len(), std.slice.to_vec(asks)))
+    }
+}
+
+// Goal: an open's work does not grow with the data. A checkpoint that
+// lists more than half LIVE_SEGMENTS_MAX segments (a disk past about
+// 64 GiB of 8 MiB segments) opens with no page fetched but the boot's and
+// its pack's;
+// the life's first checkpoint loads every page instead, off the wake's
+// path, and then lists exactly the segments the map names; a sleep loads
+// none (it has 4 s). Method: a disk with pages 0, 1 and 3, its last
+// checkpoint made again by hand listing 9,000 segments more; open it
+// through a gate that records; a life that writes and sleeps; a life that
+// writes, lands and checkpoints.
+test "an open past half the live list fetches no page" {
+    let w = World.new(SimRemote.new(13, CALM))
+    let life = open(mut w, 1, sorted.Map.new(), u64.MAX)
+    life.post_head(mut w)?
+    life.store.stop_boot()
+    for e in [0u64, 1, 4096, 12_288] {
+        let b = content(400 + e)
+        life.store.write(mut w.remote, mut life.cache, e, 0, b)?
+        let _ = life.model.live.insert(e, b)
+    }
+    // they land, and those off page 0 leave the cache (as a bounded cache
+    // drops them): the pack holds page 0's extents alone, and a pack's
+    // pages are the next open's too
+    life.flush()?
+    life.land_all(mut w, mut Rng { v: 3 })?
+    for e in [4096u64, 12_288] {
+        assert life.store.evict(mut life.cache, e)?
+    }
+    life.store.record_boot()
+    let buf = Vec.zeroed_u8(EXT)
+    life.store.read(mut w.remote, mut life.cache, 0, mut buf)?
+    life.sleep(mut w, mut Rng { v: 3 })?
+    let exp = life.model.after_crash(w.remote)
+    // the same checkpoint, listing segments a larger disk would
+    let cr = checkpoint_of(w)
+    let c = base.sure(try fpac_format.decode_checkpoint(object(w.remote, fpac_format.checkpoint_name(cr.epoch, cr.seq))), "the checkpoint")
+    let extra = fpac_format.limits.LIVE_SEGMENTS_MAX.to_u64() / 2 + 808
+    for i in 0..extra {
+        c.segments.push((fpac_format.SegId { epoch: 1, seq: 100_000 + i }, [7u8; 32]))
+    }
+    c.seq += 1
+    let body = fpac_format.encode_checkpoint(c)
+    let sum = fpac_format.sha256(body)
+    let _ = w.remote.objects.insert(fpac_format.checkpoint_name(c.epoch, c.seq), body)
+    w.platform.head = .Some(fpac_remote.Head { epoch: 1, checkpoint: .Some(fpac_remote.CheckpointRef { epoch: 1, seq: c.seq, sum }), clean: true })
+    w.platform.running = 2
+    let gate = Recording { inner: w.remote.clone(), rounds: [], reads: [] }
+    let s = fpac_store.Store.open(mut gate, fpac_store.OpenInfo { epoch: 2, volume_bytes: VOLUME, head: w.platform.head, seal: .None })?
+    assert s.opened().pages == 3
+    let pages = seq.keep(gate.reads, { a => (a is .Whole(n) && n.contains("/m")) })
+    assert pages.len() == 1 && (pages[0] is .Whole(n) && n.ends_with("-0")) // the boot's and its pack's page only: {pages:?}
+    assert s.pages_unloaded() == 2
+    w.remote = gate.inner.clone()
+    // a write and a sleep: the sleep loads no page (its list fits the
+    // limit) and keeps the long list
+    let life = open(mut w, 2, exp, u64.MAX)
+    life.post_head(mut w)?
+    let b = content(500)
+    life.store.write(mut w.remote, mut life.cache, 1, 0, b)?
+    let _ = life.model.live.insert(1, b)
+    life.sleep(mut w, mut Rng { v: 3 })?
+    assert life.store.pages_unloaded() == 2 // the sleep loaded no page
+    let cr = checkpoint_of(w)
+    let c = base.sure(try fpac_format.decode_checkpoint(object(w.remote, fpac_format.checkpoint_name(cr.epoch, cr.seq))), "the checkpoint")
+    assert c.segments.len() > extra // {} segments
+    let exp = life.model.after_crash(w.remote)
+    // the next life's first checkpoint, in the flusher
+    w.platform.running = 3
+    let life = open(mut w, 3, exp, u64.MAX)
+    life.post_head(mut w)?
+    assert life.store.pages_unloaded() == 2
+    let b = content(501)
+    life.store.write(mut w.remote, mut life.cache, 1, 0, b)?
+    let _ = life.model.live.insert(1, b)
+    life.flush()?
+    life.land_all(mut w, mut Rng { v: 3 })?
+    life.checkpoint(mut w)?
+    assert life.store.pages_unloaded() == 0 // the first checkpoint loaded every page
+    let cr = checkpoint_of(w)
+    let c = base.sure(try fpac_format.decode_checkpoint(object(w.remote, fpac_format.checkpoint_name(cr.epoch, cr.seq))), "the checkpoint")
+    assert c.segments.len() <= 4 // the list is exact again: {} segments
+    for e in [0u64, 1, 4096, 12_288] {
+        life.read_check(mut w, e)?
+    }
+}
+
+// Goal: an open reads no map page, however many the disk has, but those
+// the last boot touched and its pack's extents are on (in its one round)
+// and those its replay changed (a wake after a crash); any other page
+// comes when an extent of it is first read. Two rounds after a sleep: the
+// checkpoint, then the pack's head and the boot's pages at once. Method: a
+// disk with pages 0, 1 and 3 whose boot and pack touched 0 only, and a
+// crashed life's segments on page 0; open it through a gate that records,
+// then read an extent of page 3.
+test "an open reads no page but those its replay changed" {
+    let w = World.new(SimRemote.new(12, CALM))
+    let life = open(mut w, 1, sorted.Map.new(), u64.MAX)
+    life.post_head(mut w)?
+    // extents across the pages, as ext4's metadata is spread; the boot
+    // (recording) touches page 0 only
+    life.store.stop_boot()
+    for e in [0u64, 1, 2, 4095, 4096, 8191, 12_288] {
+        let b = content(200 + e)
+        life.store.write(mut w.remote, mut life.cache, e, 0, b)?
+        let _ = life.model.live.insert(e, b)
+    }
+    // they land, and those off page 0 leave the cache (as a bounded cache
+    // drops them): the pack holds page 0's extents alone, and a pack's
+    // pages are the next open's too
+    life.flush()?
+    life.land_all(mut w, mut Rng { v: 3 })?
+    for e in [4096u64, 8191, 12_288] {
+        assert life.store.evict(mut life.cache, e)?
+    }
+    life.store.record_boot()
+    let buf = Vec.zeroed_u8(EXT)
+    life.store.read(mut w.remote, mut life.cache, 0, mut buf)?
+    life.sleep(mut w, mut Rng { v: 3 })?
+    let exp = life.model.after_crash(w.remote)
+    // after a sleep: two rounds, no page
+    w.platform.running = 2
+    let gate = Recording { inner: w.remote.clone(), rounds: [], reads: [] }
+    let s = fpac_store.Store.open(mut gate, fpac_store.OpenInfo { epoch: 2, volume_bytes: VOLUME, head: w.platform.head, seal: .None })?
+    assert s.opened().pages == 3
+    assert gate.rounds.len() == 1 // one round after the checkpoint
+    assert gate.rounds[0].0 == 1 && (gate.reads[0] is .Whole(n) && n.starts_with("e1/c")) // {:?}
+    let pages_asked = seq.keep(gate.rounds[0].1, { a => (a is .Whole(n) && n.contains("/m")) })
+    assert pages_asked.len() == 1 && (pages_asked[0] is .Whole(n) && n.ends_with("-0")) // the boot's and its pack's page only: {:?}
+    assert s.pages_unloaded() == 2 // the boot's page is loaded, the others not
+    assert gate.rounds[0].1.any({ a => (a is .Range { name, len, .. } && name.starts_with("e1/p") && len == fpac_store.PACK_HEAD_FETCH_BYTES) }) // the pack's head
+    assert !seq.joined(gate.reads, gate.rounds[0].1).any({ a => (a is .Range { name, .. } && name.contains("/s")) }) // a clean sleep: no segment asked for: {:?}
+    for r in gate.reads[gate.rounds[0].0..] {
+        assert seq.has(gate.rounds[0].1, r) // {r:?} was not asked for in the round
+    }
+    w.remote = gate.inner.clone()
+    let life = open(mut w, 2, exp, u64.MAX)
+    life.post_head(mut w)?
+    for i in 0..3 {
+        let b = content(300 + i)
+        life.store.write(mut w.remote, mut life.cache, 1, 0, b)?
+        let _ = life.model.live.insert(1, b)
+        life.flush()?
+        life.land_all(mut w, mut Rng { v: 3 })?
+    }
+    // a crash: no checkpoint of this life; its replay changes page 0 only
+    let exp = life.model.after_crash(w.remote)
+    w.platform.running = 3
+    let gate = Recording { inner: w.remote.clone(), rounds: [], reads: [] }
+    let s = fpac_store.Store.open(mut gate, fpac_store.OpenInfo { epoch: 3, volume_bytes: VOLUME, head: w.platform.head, seal: .None })?
+    assert s.opened().replayed == 3
+    let pages = seq.keep(gate.reads, { a => (a is .Whole(n) && n.contains("/m")) })
+    assert pages.len() == 1 && (pages[0] is .Whole(n) && n.ends_with("-0")) // page 0 only: {pages:?}
+    assert s.pages_unloaded() == 2
+    w.remote = gate.inner.clone()
+    let life = open(mut w, 3, exp, u64.MAX)
+    life.read_check(mut w, 1)?
+    let pages_before = life.store.pages_unloaded()
+    life.read_check(mut w, 12_288)?
+    assert life.store.pages_unloaded() == pages_before - 1 // the read loaded page 3
+    life.read_check(mut w, 4096)?
+    life.read_check(mut w, 4095)?
+}
+
+// Goal: a wake after a crash finds what its life rewrote (ext4's journal,
+// a database's pages) in the last periodic checkpoint's crash pack, and
+// a clean sleep drops the crash pack. Method: write one extent several
+// times and others once, checkpoint, crash; then sleep and look again.
+test "a crash wake finds the rewritten in its crash pack" {
+    let w = World.new(SimRemote.new(15, CALM))
+    let life = open(mut w, 1, sorted.Map.new(), u64.MAX)
+    life.post_head(mut w)?
+    for i in 0..3 {
+        // extent 7 rewritten each flush, as a journal is; 100+i once
+        for (e, seed) in [(7u64, 600 + i), (100 + i, 700 + i)] {
+            let b = content(seed)
+            life.store.write(mut w.remote, mut life.cache, e, 0, b)?
+            let _ = life.model.live.insert(e, b)
+        }
+        life.flush()?
+        life.land_all(mut w, mut Rng { v: 9 })?
+    }
+    life.checkpoint(mut w)?
+    // a crash: the next open's checkpoint names a crash pack
+    let exp = life.model.after_crash(w.remote)
+    let life = open(mut w, 2, exp, u64.MAX)
+    let (name, pr) = base.must(life.store.crash_pack_to_fetch(), "a pack")
+    let head = Vec.zeroed_u8(fpac_store.PACK_HEAD_FETCH_BYTES)
+    let n = base.must(w.remote.get_range(name, 0, mut head)?, "its bytes")
+    let v = life.store.pack_header(name, pr, head[..n])?
+    assert seq.map(v.header.entries, { x => x.0 }) == [7] // only what was rewritten
+    let at = v.images_at
+    let installed = life.store.pack_install(mut life.cache, v, v.images_at, head[at..n - (n - at) % v.stride])?
+    assert installed == 1
+    let gets = w.remote.gets
+    life.read_check(mut w, 7)?
+    assert w.remote.gets == gets // the rewritten extent came with the crash pack
+    life.read_check(mut w, 101)?
+    // a clean sleep: no crash pack after it
+    life.post_head(mut w)?
+    life.sleep(mut w, mut Rng { v: 9 })?
+    let exp = life.model.after_crash(w.remote)
+    let life = open(mut w, 3, exp, u64.MAX)
+    assert life.store.crash_pack_to_fetch().is_none() // a sleep drops the crash pack
+}
+
+// Goal: a wake after a crash fetches what its replay brought back (the
+// crashed life's writes since its checkpoint) in a few ranged gets, and
+// reads them without a miss. Method: write extents in two flushes, crash,
+// open, install each of replay_fetches, read with the remote counted.
+test "a crash wake fetches what its replay brought back" {
+    let w = World.new(SimRemote.new(17, CALM))
+    let life = open(mut w, 1, sorted.Map.new(), u64.MAX)
+    life.post_head(mut w)?
+    for (i, e) in [(0u64, 30u64), (1, 31), (2, 32), (3, 900)] {
+        let b = content(950 + i)
+        life.store.write(mut w.remote, mut life.cache, e, 0, b)?
+        let _ = life.model.live.insert(e, b)
+        if i == 1 {
+            life.flush()?
+            life.land_all(mut w, mut Rng { v: 2 })?
+        }
+    }
+    life.flush()?
+    life.land_all(mut w, mut Rng { v: 2 })?
+    // a crash: no checkpoint since the head's
+    let exp = life.model.after_crash(w.remote)
+    let life = open(mut w, 2, exp, u64.MAX)
+    assert life.store.opened().replayed == 2
+    let fetches = life.store.replay_fetches()
+    let named = sorted.Set.of(seq.flat_map(fetches, { f => f.extents() }))
+    assert named.list() == [30u64, 31, 32, 900] // every extent the replay brought back
+    assert fetches.len() <= 3 // in runs, not one by one: {}
+    for f in fetches {
+        let window = Vec.zeroed_u8(f.len)
+        let n = base.must(w.remote.get_range(f.name, f.offset, mut window)?, "its bytes")
+        let buf = Vec.zeroed_u8(EXT)
+        let _ = life.store.install(mut life.cache, f, window[..n], mut buf)?
+    }
+    let gets = w.remote.gets
+    for e in [30u64, 31, 32, 900] {
+        life.read_check(mut w, e)?
+    }
+    assert w.remote.gets == gets // no miss after the replay's fetch
+    // a clean sleep's next wake fetches nothing so
+    life.post_head(mut w)?
+    life.sleep(mut w, mut Rng { v: 2 })?
+    let exp = life.model.after_crash(w.remote)
+    let life = open(mut w, 3, exp, u64.MAX)
+    assert life.store.replay_fetches().is_empty()
+}
+
+// Goal: a new disk's first wake has its boot's files in its pack: the
+// first life's boot wrote them, and a big fill after them does not push
+// them out. Method: write the boot's files, then more than a pack holds,
+// sleep, and look at the pack's first entries.
+test "a new disks first pack holds its boots files" {
+    let w = World.new(SimRemote.new(16, CALM))
+    let life = open(mut w, 1, sorted.Map.new(), u64.MAX)
+    life.store.record_boot()
+    life.post_head(mut w)?
+    let boot_files = [11u64, 12, 13]
+    for e in boot_files {
+        let b = content(800 + e)
+        life.store.write(mut w.remote, mut life.cache, e, 0, b)?
+        let _ = life.model.live.insert(e, b)
+    }
+    for e in 2000..2000 + fpac_format.limits.PACK_EXTENTS_MAX.to_u64() + 50 {
+        let b = content(e)
+        life.store.write(mut w.remote, mut life.cache, e, 0, b)?
+        let _ = life.model.live.insert(e, b)
+        if e % 1000 == 0 {
+            life.flush()?
+            life.land_all(mut w, mut Rng { v: 4 })?
+        }
+    }
+    life.sleep(mut w, mut Rng { v: 4 })?
+    let exp = life.model.after_crash(w.remote)
+    let life = open(mut w, 2, exp, u64.MAX)
+    let (name, pr) = base.must(life.store.pack_to_fetch(), "a pack")
+    let head = Vec.zeroed_u8(fpac_store.PACK_HEAD_FETCH_BYTES)
+    let n = base.must(w.remote.get_range(name, 0, mut head)?, "its bytes")
+    let v = life.store.pack_header(name, pr, head[..n])?
+    assert seq.map(seq.first_of(v.header.entries, 3), { x => x.0 }) == boot_files // the boot's files first
+}
+
+// Goal: a sequential read's window is planned as few gets of whole runs:
+// each extent of it the map places and the cache lacks, once, in runs
+// within a segment of at most the piece's length; installed, the window
+// reads with no further get. Method: 300 consecutive extents written in
+// one cut (three segments), a new life, extents 0..10 read first, then the
+// window 0..300 in pieces of 64.
+test "a read ahead window is planned in whole runs" {
+    let w = World.new(SimRemote.new(15, CALM))
+    let life = open(mut w, 1, sorted.Map.new(), u64.MAX)
+    life.post_head(mut w)?
+    for e in 0..300 {
+        let b = content(700 + e)
+        life.store.write(mut w.remote, mut life.cache, e, 0, b)?
+        let _ = life.model.live.insert(e, b)
+    }
+    life.sleep(mut w, mut Rng { v: 6 })?
+    let exp = life.model.after_crash(w.remote)
+    let life = open(mut w, 2, exp, u64.MAX)
+    for e in 0..10 {
+        life.read_check(mut w, e)?
+    }
+    let fetches = life.store.ahead(0, 300, 64)
+    let planned = seq.flat_map(fetches, { f => f.extents() })
+    assert sorted.Set.of(planned.clone()).len() == planned.len() // each extent once
+    assert planned.all({ e => e >= 10 }) // what the cache holds is not fetched again
+    assert fetches.all({ f => f.extents().len() <= 64 }) // pieces of at most 64
+    assert fetches.len() <= (290 + 63) / 64 + 3 // {} gets for 290 extents in three segments
+    for f in fetches {
+        let window = Vec.zeroed_u8(f.len)
+        let n = base.must(w.remote.get_range(f.name, f.offset, mut window)?, "its bytes")
+        let buf = Vec.zeroed_u8(EXT)
+        let _ = life.store.install(mut life.cache, f, window[..n], mut buf)?
+    }
+    let gets = w.remote.gets
+    for e in 0..300 {
+        life.read_check(mut w, e)?
+    }
+    assert w.remote.gets == gets // the window read with no miss
+    assert life.store.ahead(0, 300, 64).is_empty() // nothing left to fetch
+}
+
+// Goal: a bounded cache drops only what the store holds: a clean extent
+// leaves and reads back right (fetched again); a dirty one stays, since
+// the cache is its only copy. Method: write, flush and land one extent,
+// write another, evict both.
+test "only clean extents leave the cache" {
+    let w = World.new(SimRemote.new(13, CALM))
+    let life = open(mut w, 1, sorted.Map.new(), u64.MAX)
+    life.post_head(mut w)?
+    let (a, b) = (content(400), content(401))
+    life.store.write(mut w.remote, mut life.cache, 7, 0, a)?
+    let _ = life.model.live.insert(7, a)
+    life.flush()?
+    life.land_all(mut w, mut Rng { v: 3 })?
+    life.store.write(mut w.remote, mut life.cache, 8, 0, b)?
+    let _ = life.model.live.insert(8, b)
+    let gets = w.remote.gets
+    assert life.store.evict(mut life.cache, 7)? // clean: dropped
+    assert !life.store.is_cached(7)
+    assert !life.store.evict(mut life.cache, 8)? // dirty: kept
+    assert life.store.is_cached(8)
+    life.read_check(mut w, 7)?
+    assert w.remote.gets > gets // the dropped extent was fetched again
+    life.read_check(mut w, 8)?
+}
+
+// Goal: a put that meets another writer's bytes fences the life: it
+// ships nothing more. Method: plant other bytes at the name of the
+// life's next segment, then flush.
+test "another writer fences the life" {
+    let w = World.new(SimRemote.new(10, CALM))
+    let life = open(mut w, 1, sorted.Map.new(), u64.MAX)
+    life.post_head(mut w)?
+    life.store.write(mut w.remote, mut life.cache, 1, 0, content(3))?
+    let _ = w.remote.objects.insert("e1/s1", std.slice.to_vec(b"another writer"))
+    let _ = life.store.cut()?
+    let out = base.must(life.store.build_next(mut life.cache)?, "a segment")
+    let r = try fpac_store.ship(mut w.remote, out, 3)
+    assert (r is .Err(.Fenced(_))) // {r:?}
+    life.store.fence()
+    assert (try life.store.write(mut w.remote, mut life.cache, 1, 0, content(4))) is .Err(.Fenced(_))
+    assert (try life.store.cut()) is .Err(.Fenced(_))
+}
+
+// Goal: a cut is the disk at its instant, however long its segment waits
+// to be built: a write after the cut, whole or partial, or a discard,
+// reaches the next cut and not that one. Method: write, cut, write again
+// before the build, crash with only the first cut landed, and reopen.
+test "a write after its cut stays out of that cut" {
+    let w = World.new(SimRemote.new(14, CALM))
+    let life = open(mut w, 1, sorted.Map.new(), u64.MAX)
+    life.post_head(mut w)?
+    let (a, b) = (content(500), content(501))
+    for e in [3u64, 4, 5] {
+        let bytes = a.clone()
+        life.store.write(mut w.remote, mut life.cache, e, 0, bytes)?
+        let _ = life.model.live.insert(e, bytes.clone())
+    }
+    life.flush()?
+    // before the cut's segment is built: a whole write, a partial write, a discard
+    life.store.write(mut w.remote, mut life.cache, 3, 0, b)?
+    life.store.write(mut w.remote, mut life.cache, 4, 100, b[..50])?
+    life.store.punch(mut life.cache, 5)?
+    let four = a.clone()
+    let _ = std.slice.copy_bytes(mut four[100..150], b[..50])
+    // reads see the newest bytes meanwhile
+    let buf = Vec.zeroed_u8(EXT)
+    life.store.read(mut w.remote, mut life.cache, 3, mut buf)?
+    assert buf == b
+    life.land_all(mut w, mut Rng { v: 5 })?
+    assert life.cache.shadows.is_empty() // every copy kept apart was used
+    // a crash now: the second cut never happened
+    let exp = life.model.after_crash(w.remote)
+    assert exp.get(3) == .Some(a)
+    let life = open(mut w, 2, exp, u64.MAX)
+    for e in [3u64, 4, 5] {
+        life.read_check(mut w, e)?
+    }
+    // and the writes after the cut, cut and landed in the next life's
+    // terms, are what a later open sees
+    life.post_head(mut w)?
+    life.store.write(mut w.remote, mut life.cache, 3, 0, b)?
+    let _ = life.model.live.insert(3, b.clone())
+    life.store.write(mut w.remote, mut life.cache, 4, 0, four)?
+    let _ = life.model.live.insert(4, four)
+    life.flush()?
+    life.land_all(mut w, mut Rng { v: 5 })?
+    let exp = life.model.after_crash(w.remote)
+    let life = open(mut w, 3, exp, u64.MAX)
+    for e in [3u64, 4, 5] {
+        life.read_check(mut w, e)?
+    }
+}
+
+priv fn ck(epoch: u64, seq: u64, b: u8) -> Option<fpac_remote.CheckpointRef> {
+    .Some(fpac_remote.CheckpointRef { epoch, seq, sum: [b; 32] })
+}
+priv fn h(epoch: u64, checkpoint: Option<fpac_remote.CheckpointRef>) -> fpac_remote.Head {
+    fpac_remote.Head { epoch, checkpoint, clean: false }
+}
+priv fn c(epoch: u64, checkpoint: Option<fpac_remote.CheckpointRef>) -> fpac_remote.Head {
+    fpac_remote.Head { epoch, checkpoint, clean: true }
+}
+
+// Goal: the head's rules, each case: a new disk, a new life, a later
+// checkpoint, the same post again, an older or conflicting one, a post
+// from a life that isn't running. Method: one assertion per case.
+test "the heads rules" {
+    assert fpac_store.head.decide(.None, 1, h(1, .None)) == fpac_store.head.Decision.Take
+    assert fpac_store.head.decide(.Some(h(1, .None)), 2, h(2, .None)) == fpac_store.head.Decision.Take // a new life of a new disk
+    assert fpac_store.head.decide(.Some(h(1, ck(1, 4, 1))), 2, h(2, ck(1, 4, 1))) == fpac_store.head.Decision.Take // a new life, nothing replayed
+    assert fpac_store.head.decide(.Some(h(2, ck(1, 4, 1))), 2, h(2, ck(2, 3, 2))) == fpac_store.head.Decision.Take // its own later checkpoint
+    assert fpac_store.head.decide(.Some(h(2, ck(2, 3, 2))), 2, h(2, ck(2, 3, 2))) == fpac_store.head.Decision.Same // the same again
+    assert (fpac_store.head.decide(.Some(h(2, ck(2, 3, 2))), 2, h(2, ck(2, 3, 9))) is .Refuse(_)) // the same checkpoint, another body
+    assert (fpac_store.head.decide(.Some(h(2, ck(2, 5, 2))), 2, h(2, ck(2, 3, 2))) is .Refuse(_)) // an older checkpoint
+    assert (fpac_store.head.decide(.Some(h(3, .None)), 3, h(2, .None)) is .Refuse(_)) // a life that isn't running
+    assert (fpac_store.head.decide(.Some(h(3, .None)), 2, h(2, .None)) is .Refuse(_)) // an earlier life's
+    assert (fpac_store.head.decide(.Some(h(2, ck(2, 3, 2))), 2, h(2, .None)) is .Refuse(_)) // losing the checkpoint
+    assert (fpac_store.head.decide(.None, 2, h(2, ck(3, 1, 1))) is .Refuse(_)) // a later life's checkpoint
+    assert fpac_store.head.decide(.Some(h(2, ck(2, 3, 2))), 2, c(2, ck(2, 3, 2))) == fpac_store.head.Decision.Take // a sleep marks its checkpoint clean
+    assert fpac_store.head.decide(.Some(c(2, ck(2, 3, 2))), 2, c(2, ck(2, 3, 2))) == fpac_store.head.Decision.Same // the clean post again
+    assert (fpac_store.head.decide(.Some(c(2, ck(2, 3, 2))), 2, h(2, ck(2, 3, 2))) is .Refuse(_)) // a clean head loses its mark
+    assert fpac_store.head.decide(.Some(h(2, .None)), 2, c(2, .None)) == fpac_store.head.Decision.Take // a life that shipped nothing sleeps cleanly
+    assert fpac_store.head.decide(.Some(c(2, ck(2, 3, 2))), 3, h(3, ck(2, 3, 2))) == fpac_store.head.Decision.Take // a new life after a clean sleep
+}

@@ -1,0 +1,336 @@
+/// The default book, at list price, each price with its source.
+namespace fragment.core.price.defaults
+
+// The default book, at list price on 2026-10-02, each with its source.
+
+/// The tiers' models (decision 23), the route's vision and fallback model
+/// (`fragment_core::models`). Sources: Workers AI's
+/// catalog (`GET /ai/models/search`, `properties.price`) for both GLMs and
+/// DeepSeek V4 Flash (read 2026-10-09; its neurons on two calls that day
+/// matched these to the micro-dollar), and the AI model catalog page for
+/// Opus 5.5, Anthropic's list price passed through Unified Billing (spike
+/// S4; the gateway's own `cost` matched these on every call). Workers AI's
+/// models have no cache writes: a write price is the input price, so a
+/// write one reported would never be free.
+///
+/// Finite Private's GLM-5.3 Flash (decision 61), which publishes no price
+/// (finite-mono meters a key in weighted tokens against its window, never
+/// in dollars), is at Workers AI's GLM-5.3 Flash's list price, the credits
+/// fee and the margin with it, so a person pays the same for a call
+/// whichever of the two answers it (decision for Paul). Its SGLang reports
+/// no cached tokens, so its prompts are all priced uncached.
+///
+/// A model through OpenRouter (Finite's tiers' since 2026-10-15; decision
+/// 61) is priced at its slot's ceiling (`crate::models::Upstream::ceiling`,
+/// laid over these by `Models::priced`), so the model a tier runs there is
+/// the deployment's config alone (Paul, 2026-10-22). GLM-5.3 Flash's row
+/// stays, at the ceiling its slots have named since 2026-10-15 ($0.15 in,
+/// cached and written too, $0.50 out per million, with OpenRouter's fee):
+/// usage queued under those tiers (a model call's charge on its queue, an
+/// AI step's in its fragment's outbox) is priced by the release that
+/// takes it, which may run the tiers on another model by then. Any other
+/// model swapped out is not kept so: its queued usage charges nothing and
+/// logs `ledger.unpriced` (decision 62: billing is best effort).
+///
+/// The Clef family's (decisions: crate::decide) from Workers AI's pricing
+/// page and each model's own (developers.cloudflare.com/workers-ai/models/
+/// clef-flash, clef and clef-omni, read 2026-10-14): input tokens only,
+/// media counted as input, no output charge and no cache, so a cached or
+/// written token is an input token's price.
+///
+/// The video model's (crate::media::VIDEO_MODEL), from its catalog entry
+/// (developers.cloudflare.com/ai/models/alibaba/hh1-t2v, read 2026-10-31):
+/// $0.14 a second at 720P and $0.28 at 1080P, through Unified Billing as
+/// the gateway's credits pay, so with the credits fee. A row per
+/// resolution (`media::Resolution::priced_as`), its output one millisecond
+/// of video, priced per million: $140 and $280.
+///
+/// Workers AI's models from its pricing page (developers.cloudflare.com/
+/// workers-ai/platform/pricing/, read 2026-11-16), as each model's page
+/// lists them: a model with no cached price has none, so its cached or
+/// written token is an input token's price. GLM-5.3 Flash's and DeepSeek V4
+/// Flash's rows stay past their retirement on 2026-11-20 (410 Gone from
+/// then): the usage stored and queued under them is priced by them still.
+pub const DEFAULT_MODELS: [(str, fragment.core.price.book.TokenPrices); 15] = [
+    // $0.30 in, $0.006 cached, $1.20 out per million tokens (the cheap tier's, and vision)
+    (fragment.core.models.DEEPSEEK_FLASH, fragment.core.price.book.TokenPrices { input: 300_000, cached_input: 6_000, cache_write: 300_000, output: 1_200_000 }),
+    // $0.30 in, $0.10 cached, $1.00 out (the fallback)
+    (fragment.core.models.INKLING_SMALL, fragment.core.price.book.TokenPrices { input: 300_000, cached_input: 100_000, cache_write: 300_000, output: 1_000_000 }),
+    // $0.10 in, $0.30 out, no cache (an icon's subject: crate::icon::SUBJECT_MODEL)
+    (fragment.core.icon.SUBJECT_MODEL, fragment.core.price.book.TokenPrices { input: 100_000, cached_input: 100_000, cache_write: 100_000, output: 300_000 }),
+    // retired 2026-11-20: $0.15 in, $0.03 cached, $0.50 out (the cheap tier's and vision until then)
+    ("@cf/zai-org/glm-5.3-flash", fragment.core.price.book.TokenPrices { input: 150_000, cached_input: 30_000, cache_write: 150_000, output: 500_000 }),
+    // Finite Private's (Finite's tiers' by config), at Workers AI's GLM-5.3 Flash's
+    ("glm-5-3-flash", fragment.core.price.book.TokenPrices { input: 150_000, cached_input: 30_000, cache_write: 150_000, output: 500_000 }),
+    // OpenRouter's (Finite's tiers' from 2026-10-15), for its usage queued
+    // past a switch: its ceiling, $0.15 in (cached and written too) and
+    // $0.50 out, with OpenRouter's 5.5% for the book's 5%
+    (fragment.core.models.OPENROUTER_FLASH, fragment.core.price.book.TokenPrices { input: or_hosted(150_000), cached_input: or_hosted(150_000), cache_write: or_hosted(150_000), output: or_hosted(500_000) }),
+    // $1.40 in, $0.26 cached, $4.40 out
+    ("@cf/zai-org/glm-5.3", fragment.core.price.book.TokenPrices { input: 1_400_000, cached_input: 260_000, cache_write: 1_400_000, output: 4_400_000 }),
+    // $4 in, $0.20 cache read, $5 cache write, $20 out (the high tier, off for now)
+    ("anthropic/claude-opus-5.5", fragment.core.price.book.TokenPrices { input: 4_000_000, cached_input: 200_000, cache_write: 5_000_000, output: 20_000_000 }),
+    // retired 2026-11-20: $0.44 in, $0.014 cached, $1.32 out (the fallback until then)
+    ("@cf/deepseek-ai/deepseek-v4-flash-0731", fragment.core.price.book.TokenPrices { input: 440_000, cached_input: 14_000, cache_write: 440_000, output: 1_320_000 }),
+    // Clef-flash, $0.038 in; Clef, $0.24; Clef-omni, $0.15; nothing out
+    clef(fragment.core.decide.Model.ClefFlash),
+    clef(fragment.core.decide.Model.Clef),
+    clef(fragment.core.decide.Model.ClefOmni),
+    // BGE-M3's embeddings (the route's embeddings slot unnamed, crate::embed),
+    // $0.012 a million input tokens, nothing out
+    (fragment.core.embed.MODEL_DEFAULT, fragment.core.price.book.TokenPrices { input: 12_000, cached_input: 12_000, cache_write: 12_000, output: 0 }),
+    // HappyHorse 1.0's videos: a millisecond its output, $0.14 a second at 720P, $0.28 at 1080P
+    ("alibaba/hh1-t2v@720P", fragment.core.price.book.TokenPrices { input: 0, cached_input: 0, cache_write: 0, output: 140_000_000 }),
+    ("alibaba/hh1-t2v@1080P", fragment.core.price.book.TokenPrices { input: 0, cached_input: 0, cache_write: 0, output: 280_000_000 }),
+]
+
+/// OpenRouter's fee on the credits that pay for its calls: 5.5% of a card
+/// purchase, at least $0.80 (5% in crypto); it marks up no provider's
+/// price (openrouter.ai/docs/faq, read 2026-10-15).
+pub const OPENROUTER_FEE_BP: u32 = 550
+
+/// A price OpenRouter bills at `list` as a row of a book whose credits fee
+/// (AI Gateway's) is `credits_fee_bp`: grossed up so that the row with
+/// that fee is at least `list` with OpenRouter's, rounded up once. A hosted
+/// book's fee is `CREDITS_FEE_BP_DEFAULT`; a self-hosted box's is none
+/// (`Prices::List`), so its row carries OpenRouter's whole fee (FIN-1238).
+/// A fee past OpenRouter's leaves the row at `list`.
+pub fn openrouter(list: i64, credits_fee_bp: u32) -> i64 {
+    let fee = if credits_fee_bp < OPENROUTER_FEE_BP { credits_fee_bp } else { OPENROUTER_FEE_BP }
+    let n = std.bigint.BigInt.from_i64(list).mul(std.bigint.BigInt.from_u64((fragment.core.price.limits.BP + OPENROUTER_FEE_BP).to_u64()))
+    let d = std.bigint.BigInt.from_u64((fragment.core.price.limits.BP + fee).to_u64())
+    let up = base.sure((try n.add(d).sub(std.bigint.BigInt.one()).div(d)), "a fee is never minus the whole")
+    base.sure((try up.to_i64_checked()), "a price grossed up by a fee fits an i64")
+}
+// a gross-up never lowers a price
+priv const HOLDS_1: () = { assert OPENROUTER_FEE_BP >= fragment.core.price.limits.CREDITS_FEE_BP_DEFAULT }
+/// `openrouter` against the hosted book's credits fee: the defaults' row.
+priv fn or_hosted(list: i64) -> i64 {
+    openrouter(list, fragment.core.price.limits.CREDITS_FEE_BP_DEFAULT)
+}
+
+/// A Clef model's row: its input price for every input token, none out.
+priv fn clef(m: fragment.core.decide.Model) -> (str, fragment.core.price.book.TokenPrices) {
+    let input = m.input_price()
+    (m.id(), fragment.core.price.book.TokenPrices { input, cached_input: input, cache_write: input, output: 0 })
+}
+/// The default book's version, informational since a ledger takes any book
+/// whose contents differ from its own (docs/ledger.md; #451). Before, a
+/// ledger took only a newer version, so each change to the defaults
+/// raised it, and each still does: 16 for a computer's disk writes
+/// (2026-12-02, FIN-783: `DEFAULT_DISK_WRITES`), after 15 for the operator
+/// keys' charges by their vendors' own numbers (2026-11-21, FIN-616), after 14 for Workers
+/// AI's DeepSeek V4.1 Flash, Inkling 2 Small and Gemma 4 26B (2026-11-16),
+/// after 13 for
+/// Firecrawl's credits by the call (2026-11-07), after 12 for Google Places' photos apart from its
+/// searches (2026-11-07), after 11 for
+/// xAI's chat and images apart
+/// from its X searches (2026-11-07), after 10 for fal's images by their
+/// pixels (2026-11-07), after 9 for ElevenLabs' speech by its characters
+/// (2026-11-07), after 8 for HappyHorse's videos (2026-10-31),
+/// after 7 for OpenRouter's GLM-5.3 Flash (2026-10-15), after 6 for the Clef family (2026-10-14), 5
+/// for Finite Private's GLM-5.3 Flash (2026-10-14), 4 for Hermes' tool
+/// keys (2026-10-09) and 3 for
+/// DeepSeek V4 Flash, past the 2 that finite.place's preview configs
+/// already carried. A deployment's `price_book_version` raises it further (its
+/// operator keys' prices); the book is the higher of the two.
+pub const DEFAULT_BOOK_VERSION: u32 = 16
+/// Workers AI: $0.011 per thousand neurons (spike S4: neurons × $0.000011
+/// matched tokens × the catalog price on every call). Images are priced
+/// in neurons too (crate::media).
+pub const DEFAULT_NEURONS: i64 = 11_000
+/// The default computer (decision 13: 2 vCPU, 6 GiB; a 12 GB disk
+/// assumed, where it runs on `DISK_MB`: the 8 GB more, $0.002016 an hour,
+/// is not charged yet), from Containers' pricing (Workers Paid, 2026-08-28):
+/// - memory, provisioned: 6 GiB × $0.0000025 a GiB-second = $0.054 an hour;
+/// - disk, provisioned: 12 GB × $0.00000007 a GB-second = $0.003024 an hour;
+/// - CPU, billed on active use only, which the Computer DO cannot see:
+///   5% of 2 vCPU (an idle guest) × $0.000020 a vCPU-second = $0.0072 an hour.
+///
+/// $0.064224 an awake hour, about $46 for an always-on month.
+pub const DEFAULT_INSTANCES: [(str, i64); 1] = [(INSTANCE, 64_224)]
+/// The instance every computer runs on: its container starts at its size
+/// (`instance_size`), and its awake time is priced by the book's row for it.
+pub const INSTANCE: str = "2vcpu-6gib"
+
+/// R2 Standard $0.015, Durable Objects' SQL storage $0.20 per GB-month.
+/// code.storage publishes no price to us: git is at R2's until the
+/// operator sets its own.
+pub const DEFAULT_STORAGE: fragment.core.price.book.StoragePrices = fragment.core.price.book.StoragePrices { r2: 15_000, sqlite: 200_000, git: 15_000 }
+/// Workers Standard $0.30 per million requests, plus Durable Objects'
+/// $0.15 per million for the request each one makes of a fragment.
+pub const DEFAULT_REQUESTS: i64 = 450_000
+/// What a computer's disk writes (docs/ledger.md, "A computer's disk
+/// writes"; FIN-783): each object its guest puts through the platform's
+/// route to R2, as two keys every book prices (`platform_keys`), so a
+/// release whose book lacks them charges nothing rather than reading a
+/// usage kind it does not know. Their list prices, before the margin
+/// (finitecomputer/fpac docs/costs.md, Cloudflare's prices read
+/// 2026-11-19):
+/// - `disk-writes/byte`: Containers' egress, $0.025 a GB in North America
+///   and Europe (developers.cloudflare.com/containers/pricing): every byte
+///   it ships leaves its container. The 1 TB a month the account includes
+///   is not passed on, nor the dearer regions ($0.04, $0.05).
+/// - `disk-writes/put`: R2 Standard's Class A operations, $4.50 a million
+///   (developers.cloudflare.com/r2/pricing): one for each object it puts,
+///   about 128 a GB in bulk (8 MiB segments), many more for a write a
+///   second.
+///
+/// A GB in 128 objects: $0.025576 at list, $0.038364 charged.
+pub const DEFAULT_DISK_WRITES: [(str, i64, u64); 2] = [(DISK_WRITE_BYTES, 25_000, 1_000_000_000), (DISK_WRITE_PUTS, 4_500_000, 1_000_000)]
+/// The key a disk's written bytes are charged under (`DEFAULT_DISK_WRITES`).
+pub const DISK_WRITE_BYTES: str = "disk-writes/byte"
+/// The key a disk's written objects are charged under (`DEFAULT_DISK_WRITES`).
+pub const DISK_WRITE_PUTS: str = "disk-writes/put"
+
+/// Keys a book carries beyond its catalog's: the model slots' cost keys
+/// (`Models::cost_keys`: OpenRouter's, a transcription's) and the
+/// platform's own (`platform_keys`). A catalog leaves room for them
+/// (`Catalog::priced_once`), so its book stays within `PRICES_MAX`.
+pub const KEYS_RESERVED: u64 = 4
+
+/// The keys the platform prices itself, in every book whatever its
+/// operator keys: a computer's disk writes (`DEFAULT_DISK_WRITES`).
+pub fn platform_keys() -> Vec<fragment.core.price.book.KeyPrice> {
+    seq.map(DEFAULT_DISK_WRITES, { pair => let (key, micros, per) = pair; fragment.core.price.book.KeyPrice { key: "$key", micros: micros, per: per } })
+}
+/// Dynamic Workers: $0.002 per unique dynamic worker per day.
+pub const DEFAULT_DYNAMIC_WORKERS: i64 = 2_000
+/// Browser Rendering (now "Browser Run"): $0.09 per browser hour on
+/// Workers Paid, past the 10 hours a month the plan includes. Source:
+/// developers.cloudflare.com/browser-run/pricing (last updated 2026-04-21,
+/// read 2026-10-03); its time is totalled per day in seconds, and the
+/// month's total rounded to the nearest hour. A card's shot is a Browser
+/// Session (CDP over the binding: crate::card), which also bills
+/// concurrent browsers, $2.00 each a month past 10 (the month's average of
+/// each day's peak): a deployment-wide charge that no one shot causes, so
+/// it is not metered per person.
+pub const DEFAULT_BROWSER: i64 = 90_000
+/// Cloudflare Images: $0.50 per thousand unique transformations.
+pub const DEFAULT_IMAGES: i64 = 500_000
+
+/// One of the price book's charges for an operator key, as a catalog row
+/// names one (`catalog::Charge`, which says how each is read): the calls
+/// it is for, where its answer says the call's units (a header, or a JSON
+/// pointer), their unit, and the unit's list price, `micros` per `per`.
+pub struct DefaultCharge {
+    pub calls: Vec<str>,
+    pub header: Option<str>,
+    pub json: Option<str>,
+    pub unit: str,
+    pub micros: i64,
+    pub per: u64,
+}
+
+priv const NO_READ: DefaultCharge = DefaultCharge { calls: [], header: .None, json: .None, unit: "", micros: 0, per: 1 }
+
+/// The operator keys' charges by their vendors' own numbers (FIN-616),
+/// each vendor's answers read as its docs say (read 2026-11-21), a row of
+/// the operator kind taking its name's unless it names its own. A vendor
+/// whose answers say nothing is charged by the call, at an estimate where
+/// it bills something else. Google Places' answers say nothing, and its
+/// calls are charged nothing (2026-11-20: kept uncharged, with a rate
+/// limit of its own).
+pub const DEFAULT_CHARGES: [(str, Vec<DefaultCharge>); 7] = [
+    // xAI: every inference answer says what it cost, its tools' calls and
+    // images included, as `usage.cost_in_usd_ticks`, 10^10 ticks a dollar,
+    // a stream on its last chunk (docs.x.ai/developers/cost-tracking); a
+    // Responses stream in its last event's `response`
+    // (docs.x.ai/developers/model-capabilities/text/best-practices). Only
+    // a POST's is read: a stored response read again, a deferred image's
+    // or a video's poll says its cost again each time.
+    (
+        "xai",
+        [
+            DefaultCharge { calls: ["POST /**"], json: .Some("/usage/cost_in_usd_ticks"), unit: "tick", micros: 1, per: 10_000, ..NO_READ },
+            DefaultCharge { calls: ["POST /v1/responses"], json: .Some("/response/usage/cost_in_usd_ticks"), unit: "tick", micros: 1, per: 10_000, ..NO_READ },
+        ],
+    ),
+    // ElevenLabs: text to speech and sound effects say the characters
+    // they billed, `character-cost` (elevenlabs.io/docs/api-reference/
+    // introduction; its own skills read `x-character-count`), priced at
+    // the multilingual models' $0.08 per 1,000 (elevenlabs.io/pricing/api,
+    // read 2026-11-07), which the header does not tell from Flash's and
+    // Turbo's $0.04. Music says nothing: a call is taken as a minute of
+    // music, $0.15; the music skill's jingles are 15 s, its longest 5 min.
+    (
+        "elevenlabs",
+        [
+            DefaultCharge { calls: ["* /**"], header: .Some("character-cost"), unit: "character", micros: 80_000, per: 1_000, ..NO_READ },
+            DefaultCharge { calls: ["* /**"], header: .Some("x-character-count"), unit: "character", micros: 80_000, per: 1_000, ..NO_READ },
+            DefaultCharge { calls: ["POST /v1/music", "POST /v1/music/stream", "POST /v1/music/detailed"], unit: "music", micros: 150_000, per: 1, ..NO_READ },
+        ],
+    ),
+    // Firecrawl: a web scrape or v2 parse says its credits in
+    // `data.metadata.creditsUsed` (v1 and v2); an Alexandria scrape says them
+    // in `data.creditsCost`; a v2 search (and fallback scrape/parse shapes)
+    // says them in top-level `creditsUsed`, with a parse falling back to
+    // `data.metadata.numPages` when absent
+    // (docs.firecrawl.dev/api-reference/v2-openapi.json; verified live against
+    // api.firecrawl.dev scrape, parse and Alexandria responses); a map says
+    // none and costs 1. Hobby's pay-as-you-go: $5 per 1,000 credits
+    // (firecrawl.dev/pricing). A crawl's, a batch scrape's and an extract's
+    // polls say the credits used so far, again each poll, so are not read.
+    (
+        "firecrawl",
+        [
+            DefaultCharge { calls: ["POST /*/scrape", "POST /*/parse"], json: .Some("/data/metadata/creditsUsed"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
+            DefaultCharge { calls: ["POST /*/scrape"], json: .Some("/data/creditsCost"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
+            DefaultCharge { calls: ["POST /*/scrape"], json: .Some("/data/alexandria/0/creditsCost"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
+            DefaultCharge { calls: ["POST /*/scrape", "POST /*/parse", "POST /v2/search"], json: .Some("/creditsUsed"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
+            DefaultCharge { calls: ["POST /*/parse"], json: .Some("/data/metadata/numPages"), unit: "credit", micros: 5_000, per: 1, ..NO_READ },
+            DefaultCharge { calls: ["POST /*/map"], unit: "credit", micros: 5_000, per: 1, ..NO_READ },
+        ],
+    ),
+    // fal: each answer says its billing units, `x-fal-billable-units`, in
+    // its model's own unit (fal.ai/docs/documentation/model-apis/
+    // common-parameters), so each model is priced apart: FLUX.2 Klein 9B's
+    // "$0.006 per megapixel" (fal.ai/models/fal-ai/flux-2/klein/9b, read
+    // 2026-11-07). Another model's units are priced by no charge here.
+    ("fal", [DefaultCharge { calls: ["POST /fal-ai/flux-2/klein/9b"], header: .Some("x-fal-billable-units"), unit: "flux-2-klein-9b", micros: 6_000, per: 1, ..NO_READ }]),
+    // X API: a read is billed by the resources it returns, $0.005 a post
+    // (docs.x.com/x-api/getting-started/pricing), which a posts read's
+    // `meta.result_count` counts (a search, a timeline, a user's posts or
+    // mentions, a post's quotes): X bills a post read again within 24
+    // hours nothing. A read of users ($0.010: a post's likers or
+    // reposters, a follower list) is for no charge here.
+    (
+        "x",
+        [DefaultCharge {
+            calls: ["GET /2/tweets/search/**", "GET /2/tweets", "GET /2/tweets/*/quote_tweets", "GET /2/users/*/tweets", "GET /2/users/*/mentions", "GET /2/users/*/timelines/**"],
+            json: .Some("/meta/result_count"),
+            unit: "post",
+            micros: 5_000,
+            per: 1,
+            ..NO_READ
+        }],
+    ),
+    // Perplexity's Search API: $5.00 per 1,000 requests
+    // (docs.perplexity.ai/getting-started/pricing); its answer says no cost.
+    ("perplexity", [DefaultCharge { calls: ["* /**"], unit: "call", micros: 5_000_000, per: 1_000, ..NO_READ }]),
+    // Browser Use: $0.02 a browser-hour (browser-use.com/pricing); its
+    // answers say a session's cost only on its reads and its stop, so a
+    // session's or a task's start is taken as five minutes.
+    ("browser-use", [DefaultCharge { calls: ["POST /api/*/sessions", "POST /api/*/tasks", "POST /api/*/runs", "POST /api/*/browsers"], unit: "session", micros: 20_000, per: 12, ..NO_READ }]),
+]
+
+/// The names an older release's queued key rows carry, priced as it
+/// priced them (its estimates a call, and the parts it read from a
+/// request), so a row it sent just before a deploy is charged as it would
+/// have been (the debt ledger, "An older release's key rows").
+pub const LEGACY_KEYS: [(str, i64, u64); 13] = [
+    ("x", 50_000, 1),
+    ("firecrawl", 10_000, 1),
+    ("firecrawl:credit", 5_000, 1),
+    ("fal", 6_000, 1),
+    ("fal:image", 6_000, 1_048_576),
+    ("browser-use", 20_000, 12),
+    ("perplexity", 5_000_000, 1_000),
+    ("google-places", 35_000_000, 1_000),
+    ("google-places:photo", 7_000_000, 1_000),
+    ("xai", 120_000, 1),
+    ("xai:image", 20_000, 1),
+    ("elevenlabs", 150_000, 1),
+    ("elevenlabs:speech", 80_000, 1_000),
+]
+

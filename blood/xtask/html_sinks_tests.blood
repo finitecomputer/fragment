@@ -1,0 +1,92 @@
+namespace fragment.xtask.html_sinks
+
+priv fn source(path: str, text: str) -> Source {
+    Source { path: "$path", text: "$text", first_line: 1 }
+}
+
+/// Where each sink found is, and its name.
+priv fn places(found: [Sink]) -> Vec<(str, u64, str)> {
+    seq.map(found, { s => (s.path.clone(), s.line, s.name.clone()) })
+}
+
+/// Goal: a planted sink fails the check, named by its file, line and
+/// name, and what it does. Method: each refused name and shape in code,
+/// in a string and in a comment, beside clean code and names that only
+/// contain one.
+test "a planted sink fails the check naming its line" {
+    let clean = source(
+        "site/clean.js",
+        "const p = document.createElement(\"p\");\np.textContent = text;\nconst innerHTMLish = 1;\np.setAttribute(\"aria-label\", text);\ndocument.createElement(\"scripts-list\");\np.setAttribute(\"styles\", x);\np.style.setProperty(\"--x\", \"1px\");\nif (p.hasAttribute(\"style\")) p.getAttribute(\"style\");\n",
+    )
+    check([source("site/clean.js", clean.text)], [])?
+    assert sinks(clean).is_empty() // {:?}
+    let planted: Vec<(str, str, u64, str)> = [
+        ("a.js", "ok();\nnode.innerHTML = text;\n", 2, "innerHTML"),
+        ("b.mjs", "node[\"outerHTML\"] = text;\n", 1, "outerHTML"),
+        ("c.js", "x.insertAdjacentHTML(\"beforeend\", text);\n", 1, "insertAdjacentHTML"),
+        ("d.js", "\n\ndocument.write(text);\n", 3, "document.write"),
+        ("e.js", "document.writeln(text);\n", 1, "document.writeln"),
+        ("f.js", "frame.srcdoc = page;\n", 1, "srcdoc"),
+        ("g.js", "new DOMParser().parseFromString(text, \"text/html\");\n", 1, "DOMParser"),
+        ("h.js", "range.createContextualFragment(text);\n", 1, "createContextualFragment"),
+        ("i.js", "el.setHTMLUnsafe(text);\n", 1, "setHTMLUnsafe"),
+        ("l.js", "// one must never write el.innerHTML here\n", 1, "innerHTML"),
+        ("n.js", "frame.setAttribute(\"srcDoc\", page);\n", 1, "srcdoc"),
+        ("o.js", "Document.parseHTMLUnsafe(text);\n", 1, "parseHTMLUnsafe"),
+        ("p.js", "el.setAttribute(\"onclick\", code);\n", 1, "setAttribute"),
+        ("q.js", "el.setAttribute( 'OnLoad', code);\n", 1, "setAttribute"),
+        ("t.js", "const s = document.createElement(\"SCRIPT\");\n", 1, "createElement"),
+        ("u.js", "row.setAttribute(\"style\", was.getAttribute(\"style\"));\n", 1, "setAttribute"),
+        ("v.js", "el.setAttribute( 'Style', css);\n", 1, "setAttribute"),
+    ]
+    for (path, text, line, name) in planted {
+        let s = source(path, text)
+        assert places(sinks(s)) == [("$path", line, name.clone())] // {path}
+        let err = "${base.refusal((try check([source("site/clean.js", clean.text), s], [])))}"
+        assert err.contains("$path:$line: $name") // {err}
+        assert !err.contains("site/clean.js") // only the planted file is named: {err}
+    }
+    // each shape of one name says its own why: a style is not an event handler
+    let style = "${base.refusal((try check([source("u.js", "row.setAttribute(\"style\", s);\n")], [])))}"
+    assert style.contains("u.js:1: setAttribute (sets an inline style from a string, which the shell's CSP refuses: set it by the CSSOM (el.style.setProperty))") // {style}
+    let handler = "${base.refusal((try check([source("p.js", "el.setAttribute(\"onclick\", code);\n")], [])))}"
+    assert handler.contains("p.js:1: setAttribute (sets an event handler (on…) from a string)") // {handler}
+}
+
+/// Goal: a page's inline scripts are scanned, at their own lines, and
+/// nothing else of the page is. Method: a page with an inline script, a
+/// script by `src`, and the words in its markup.
+test "a pages inline script is scanned at its line" {
+    let page = "<!doctype html>\n<p>innerHTML is a word here</p>\n<script src=\"./app.js\"></script>\n<SCRIPT type=\"module\">\n  const a = 1;\n  b.innerHTML = a;\n</script>\n"
+    let scripts = inline_scripts("site/index.html", page)?
+    assert scripts.len() == 1 // the inline one alone
+    assert scripts[0].first_line == 4
+    assert places(sinks(scripts[0])) == [("site/index.html", 6, "innerHTML")]
+    assert (try inline_scripts("x.html", "<script>never closed")).is_err() // a script with no end is an error, not a pass
+    let data_src = inline_scripts("y.html", "<script data-src=\"x.js\">a.innerHTML = b;</script><script defer src=x.js></script>")?
+    assert data_src.len() == 1 // a data-src is no src: its body is scanned, and a real src's is not
+}
+
+/// Goal: an exception exempts its file's name and nothing else, and a
+/// stale one fails. Method: the same sink allowed, allowed in another
+/// file, and an entry that matches nothing.
+test "an exception is exact and never stale" {
+    let probe = source("fixtures/probe.mjs", "el.innerHTML = \"<b>1</b>\";\n")
+    check([source("fixtures/probe.mjs", probe.text)], [("fixtures/probe.mjs", "innerHTML", "a probe")])?
+    assert (try check([probe], [("fixtures/other.mjs", "innerHTML", "elsewhere")])).is_err() // another file's entry exempts nothing
+    let err = "${base.refusal((try check([source("a.js", "ok();\n")], [("fixtures/probe.mjs", "innerHTML", "a probe")])))}"
+    assert err.contains("ALLOWED names innerHTML in fixtures/probe.mjs") // {err}
+}
+
+/// Goal: the repo itself holds no sink but its listed exceptions, and
+/// the walk reaches the renderer, the shell, the templates and pages.
+test "the repo holds no html sink" {
+    provide { task.Host } {
+        let root = fragment.devstack.repo_root()
+        let found = sources(root)?
+        for path in ["cell/markdown.mjs", "cell/files.mjs", "cell/shell/shell.js", "templates/chat/site/chat.js", "templates/sessions/site/sessions.js", "templates/todo/site/index.html"] {
+            assert found.any({ s => s.path == path }) // {path} is scanned
+        }
+        check(found, ALLOWED)?
+    }
+}

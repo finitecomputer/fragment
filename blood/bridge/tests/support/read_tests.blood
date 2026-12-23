@@ -1,0 +1,122 @@
+/// What the runtimes' end-to-end tests read and say with: a value deep in a
+/// record as its text, a turn's records, a message's body. (In Rust
+/// `json!`, `v["a"][0]["b"]` and closures over the test's own fake: a
+/// closure is no value here, and `assert` stands in a test's own body.)
+namespace fragment.bridge.tests.support.read
+
+/// What a JSON pointer names in `v`, as text: words as they are, a number
+/// or a truth as JSON has it, and "" where there is nothing.
+pub fn at(v: std.json.Value, path: str) -> str {
+    match js.pointer(v, path) {
+        .None | .Some(.Null) => "",
+        .Some(.Str { value }) => value.clone(),
+        .Some(x) => js.raw_of(x),
+    }
+}
+
+/// Whether `v` has `key` at all: `v.get(key).is_some()`.
+pub fn has(v: std.json.Value, key: str) -> bool {
+    js.members(v).any({ m => m.0 == key })
+}
+
+/// What text of JSON says: `json!`.
+pub fn json(text: str) -> std.json.Value {
+    base.sure((try js.parse(text)), "a test's own JSON")
+}
+
+/// A message in words.
+pub fn words(text: str) -> std.json.Value {
+    js.obj([("text", js.text(text))])
+}
+
+/// A card's option pressed.
+pub fn pressed(card: std.json.Value, option: str) -> std.json.Value {
+    js.obj([("kind", js.text("prompt_response")), ("prompt", js.at(card, "prompt")), ("option", js.text(option))])
+}
+
+/// Stop pressed on a turn.
+pub fn stop(turn: str) -> std.json.Value {
+    js.obj([("kind", js.text("stop")), ("turn", js.text(turn))])
+}
+
+pub fn seq_of(said: std.json.Value) -> u64 {
+    base.sure((try js.read<u64>(js.at(said, "seq"))), "a seq")
+}
+
+/// The turn of juniper's a message in `chat` starts.
+pub fn turn_of(chat: str, said: std.json.Value) -> str {
+    turn_of_agent("juniper--k3x9", chat, said)
+}
+
+pub fn turn_of_agent(agent: str, chat: str, said: std.json.Value) -> str {
+    fragment.bridge.records.turn_id(agent, chat, "chat", seq_of(said))
+}
+
+/// The world as it stands, to read in the test's own body.
+pub fn world(fake: fragment.bridge.tests.support.fake.Fake) -> fragment.bridge.tests.support.fake.World {
+    fake.with({ mut w => w.clone() })
+}
+
+/// Paul says so in `chat`: the record.
+pub fn paul(fake: fragment.bridge.tests.support.fake.Fake, chat: str, body: std.json.Value) -> std.json.Value needs { bridge.All } {
+    fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), body)
+}
+
+/// Paul says these words in `chat`: the turn of juniper's they start.
+pub fn asked(fake: fragment.bridge.tests.support.fake.Fake, chat: str, text: str) -> str needs { bridge.All } {
+    turn_of(chat, paul(fake, chat, words(text)))
+}
+
+/// The records of `turn` on `chat`'s `work` of `kind`.
+pub fn work_of(w: fragment.bridge.tests.support.fake.World, chat: str, turn: str, kind: str) -> Vec<std.json.Value> {
+    seq.keep(w.bodies(chat, "work", kind), { b => js.word(b, "turn") == turn })
+}
+
+pub fn replies(w: fragment.bridge.tests.support.fake.World, chat: str) -> Vec<std.json.Value> {
+    w.bodies(chat, "chat", "reply")
+}
+
+/// The replies of one turn.
+pub fn replies_of(w: fragment.bridge.tests.support.fake.World, chat: str, turn: str) -> Vec<std.json.Value> {
+    seq.keep(replies(w, chat), { r => js.word(r, "turn") == turn })
+}
+
+/// Their words.
+pub fn said_of(w: fragment.bridge.tests.support.fake.World, chat: str, turn: str) -> Vec<str> {
+    seq.map(replies_of(w, chat, turn), { r => js.word(r, "text") })
+}
+
+/// Until `turn` has a record of `kind` in `chat`'s work.
+pub fn until_work(fake: fragment.bridge.tests.support.fake.Fake, ms: u64, what: str, chat: str, turn: str, kind: str) needs { bridge.All } {
+    fake.until(ms, what, { w => !work_of(w, chat, turn, kind).is_empty() })
+}
+
+/// A file in `chat`'s blobs: its hash.
+pub fn blob(fake: fragment.bridge.tests.support.fake.Fake, chat: str, kind: str, bytes: [u8]) -> str {
+    let sha = fragment.bridge.records.hex(std.crypto.sha256(bytes))
+    fake.with({ mut w =>
+        let f = w.fragments.held(chat, "a chat of the fake's")
+        let _ = f[0].1.blobs.insert(sha.clone(), (kind.clone(), bytes.to_vec()))
+    })
+    sha
+}
+
+/// The bytes of `chat`'s blob, if it has it.
+pub fn blob_of(w: fragment.bridge.tests.support.fake.World, chat: str, sha: str) -> Option<Vec<u8>> {
+    let f = w.fragments.at(chat)
+    f.blobs.get(sha).map({ move b => b.1.clone() })
+}
+
+/// An attachment, as a message names it.
+pub fn attached(sha: str, size: u64, kind: str, name: str) -> std.json.Value {
+    js.obj([("sha256", js.text(sha)), ("size", js.of(size)), ("type", js.text(kind)), ("name", js.text(name))])
+}
+
+/// A message with files.
+pub fn with_files(text: Option<str>, files: Vec<std.json.Value>) -> std.json.Value {
+    let o = js.obj([("attachments", js.list(files.clone()))])
+    if text is .Some(t) {
+        js.put(mut o, "text", js.text(t))
+    }
+    o
+}

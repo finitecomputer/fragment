@@ -1,0 +1,190 @@
+/// Slack's own forms, read: an event, its message's text, its names and
+/// its times.
+namespace slack
+
+// Names, one line, as the bridge cuts them.
+const NAME_MAX: u64 = 60
+
+/// Someone's words from Slack, as one line: no control or format
+/// characters, at most NAME_MAX characters.
+fn one_line(s: Option<str>) -> str { applib.one_line(s ?? "", NAME_MAX) }
+
+/// What `at` a name was found: none where it is not there.
+fn name_of(names: [(str, str)], id: str) -> Option<str> {
+    for n in names { if n.0 == id { return .Some(n.1.clone()) } }
+    .None
+}
+
+/// Slack's message text, as a person reads it: its mentions by name (as
+/// `names` has them: `U…` people, `C…` rooms), its links' labels and its
+/// three escapes undone (Slack escapes `&`, `<` and `>`).
+fn readable(text: str, names: [(str, str)] = []) -> str {
+    let (out, at) = ("", 0u64)
+    let b = std.bytes.of_str(text)
+    while at < b.len() {
+        if b[at] == 60 {
+            let to = until_mark(b, at + 1)
+            if to < b.len() && b[to] == 62 {
+                out.push(reference(text[at + 1..to], names))
+                at = to + 1
+                continue
+            }
+        }
+        let c = std.text.decode_char(text, at)
+        out.push(text[at..at + c.len])
+        at += c.len
+    }
+    unescaped(out)
+}
+
+/// Where the next `<` or `>` is, or the end.
+fn until_mark(b: [u8], from: u64) -> u64 {
+    let to = from
+    while to < b.len && b[to] != 60 && b[to] != 62 { to += 1 }
+    to
+}
+
+/// What `<…>` says, its own text `inner`.
+fn reference(inner: str, names: [(str, str)]) -> str {
+    let bar = app.find(inner, "|") ?? inner.len()
+    let ref = inner[..bar].clone()
+    let label: Option<str> = .None
+    if bar < inner.len() {
+        let rest = inner[bar + 1..].clone()
+        let end = app.find(rest, "|") ?? rest.len()
+        label = .Some(rest[..end].clone())
+    }
+    if ref.starts_with("@") { return "@${name_of(names, ref[1..]) ?? label ?? "someone"}" }
+    if ref.starts_with("#") { return "#${label ?? name_of(names, ref[1..]) ?? "a channel"}" }
+    if ref.starts_with("!") {
+        let end = app.find(ref, "^") ?? ref.len()
+        return label ?? "@${ref[1..end]}"
+    }
+    let said = label ?? ""
+    if said.is_empty() || said == ref { return ref }
+    "$said ($ref)"
+}
+
+fn unescaped(s: str) -> str {
+    let (out, at) = ("", 0u64)
+    while at < s.len() {
+        let rest = s[at..]
+        let (mark, plain): (str, str) = if rest.starts_with("&lt;") { ("&lt;", "<") } else if rest.starts_with("&gt;") { ("&gt;", ">") } else if rest.starts_with("&amp;") { ("&amp;", "&") } else { ("", "") }
+        if !mark.is_empty() {
+            out.push(plain)
+            at += mark.len()
+            continue
+        }
+        let c = std.text.decode_char(s, at)
+        out.push(s[at..at + c.len])
+        at += c.len
+    }
+    out
+}
+
+/// The people and rooms `text` mentions (`<@U…>`, `<#C…>`), each once.
+fn mentioned(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b = std.bytes.of_str(text)
+    let at = 0u64
+    while at + 1 < b.len() {
+        if b[at] != 60 || (b[at + 1] != 64 && b[at + 1] != 35) { at += 1; continue }
+        let from = at + 2
+        let to = from
+        while to < b.len() && to - from < 32 && ((b[to] >= 65 && b[to] <= 90) || (b[to] >= 48 && b[to] <= 57)) { to += 1 }
+        let end = if to < b.len() && b[to] == 124 { until_mark(b, to + 1) } else { to }
+        if to - from < 2 || end >= b.len() || b[end] != 62 { at += 1; continue }
+        let id = text[from..to].clone()
+        if !seq.has(out, id) { out.push(id) }
+        at = end + 1
+    }
+    out
+}
+
+/// A message the connector takes.
+struct Message { user: str, channel: str, ts: str, thread: Option<str>, dm: bool, text: str }
+
+/// What an event is to the connector: a message it takes, or nothing. A
+/// mention of the bot in a channel (`app_mention`), or a message in a DM
+/// with it (`message`, `channel_type: im`); never a bot's (its own
+/// included), an edit, a deletion or any other subtype, nor a DM's
+/// mention, which Slack sends as both.
+fn taken(e: std.json.Value, bot: std.json.Value) -> Option<Message> {
+    if app.truthy(js.at(e, "bot_id")) || app.held(e, "subtype").is_some() { return .None }
+    let user = applib.word(e, "user") ?? return .None
+    let channel = applib.word(e, "channel") ?? return .None
+    let ts = applib.word(e, "ts") ?? return .None
+    if !applib.token(user, 128) || applib.is_word(bot, "user", user) || !applib.token(channel, 64) { return .None }
+    let dm = applib.is_word(e, "channel_type", "im") || channel.starts_with("D")
+    let mention = applib.is_word(e, "type", "app_mention")
+    if mention && dm { return .None }
+    if !mention && !(applib.is_word(e, "type", "message") && dm) { return .None }
+    let thread = applib.word(e, "thread_ts")
+    if thread == .Some(ts.clone()) { thread = .None }
+    .Some(Message { user, channel, ts, thread, dm, text: applib.word(e, "text") ?? "" })
+}
+
+/// A context line's or a record's time, from Slack's `ts` (Unix seconds).
+fn at_of(ts: str) -> Option<f64> {
+    let ms = (app.parse_float(ts) ?? return .None) * 1000.0
+    let whole = ms.floor()
+    .Some(if ms - whole >= 0.5 { whole + 1.0 } else { whole })
+}
+
+/// A pairing code: what its owner sends the bot, alone, in a DM
+/// (`pair` and its sixteen digits). Pasted into Slack, the code keeps the
+/// page's formatting (inline code, `pair …`): its marks around the line are
+/// not the code's.
+fn pairing_code(text: str) -> Option<str> {
+    let b = std.bytes.of_str(text)
+    let from = 0u64
+    while from < b.len() {
+        let c = std.text.decode_char(text, from)
+        if !around(c.c) { break }
+        from += c.len
+    }
+    let (to, at) = (from, from)
+    while at < b.len() {
+        let c = std.text.decode_char(text, at)
+        at += c.len
+        if !around(c.c) { to = at }
+    }
+    let line = text[from..to].clone()
+    if !std.text.ascii_lower_str(line).starts_with("pair") { return .None }
+    let code = app.trim_start(line[4..])
+    if code.len() != 16 || code.len() == line.len() - 4 { return .None }
+    for c in std.bytes.of_str(code) {
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)) { return .None }
+    }
+    .Some(code)
+}
+
+fn around(c: u32) -> bool { c == 96 || c == 42 || c == 95 || c == 126 || app.white(c) }
+
+/// `text` past a mention of the bot that leads it, and what sets the
+/// mention off from the rest.
+fn past_mention(text: str, bot: str) -> str {
+    let at = text.len() - app.trim_start(text).len()
+    if !text[at..].starts_with("<@") { return text.clone() }
+    at += 2
+    for c in bot.chars() {
+        if at >= text.len() { return text.clone() }
+        let d = std.text.decode_char(text, at)
+        // the id is a pattern in the JavaScript: its dot is any character
+        let any = c == 46 && d.c != 10 && d.c != 13 && d.c != 0x2028 && d.c != 0x2029 && d.c <= 0xFFFF
+        if d.c != c && !any { return text.clone() }
+        at += d.len
+    }
+    let b = std.bytes.of_str(text)
+    if at < b.len() && b[at] == 124 {
+        while at < b.len() && b[at] != 62 { at += 1 }
+    }
+    if at >= b.len() || b[at] != 62 { return text.clone() }
+    at += 1
+    while at < b.len() {
+        let c = std.text.decode_char(text, at)
+        if c.c != 44 && c.c != 58 && !app.white(c.c) { break }
+        at += c.len
+    }
+    text[at..].clone()
+}

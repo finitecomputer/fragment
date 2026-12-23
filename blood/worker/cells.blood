@@ -1,0 +1,114 @@
+/// Values that outlive a call and change through a shared borrow: Rust's
+/// `RefCell` and `thread_local!`. Blood has no globals and no destructors, so
+/// the values sit in one slab a type, and the host remembers which slab is
+/// whose, which slot is free, and who made it.
+namespace worker
+
+priv struct Slab<T> { items: Vec<Option<T>> }
+
+/// A value changed through a shared borrow, checked as it runs: `with`
+/// inside a `with` of the same cell stops the program, as `borrow_mut` does,
+/// also when the first is still waiting. The value is moved out for the
+/// time of the call.
+///
+/// A cell made with its object, before `serve`, lives as long as the object
+/// does; one made in an event is dropped when the event is over, its
+/// background work included, unless it is `keep`ed. A `.clone()` is the same
+/// cell, as an `Rc<RefCell<…>>`'s is.
+pub struct RefCell<T> { slab: u64, at: u32 }
+
+pub fn RefCell.new<T: std.Storable>(move value: T) -> RefCell<T> needs { Host } {
+    // one instantiation a type, so its address names the type
+    let slab = Host.slab(|raw: u64, at: u32, _c: std.ffi.Ctx| -> () { slab_forget<T>(raw, at) }, std.ffi.Ctx.null())
+    if slab == 0 {
+        slab = std.hot.box_new<Slab<T>>(Slab<T> { items: [] })
+        Host.slab_set(slab)
+    }
+    let held = std.hot.box_take<Slab<T>>(slab)
+    let at = Host.slab_slot(slab, held.items.len().to_u32())
+    if at.to_u64() == held.items.len() {
+        held.items.push(.Some(value))
+    } else {
+        held.items[at.to_u64()] = .Some(value)
+    }
+    std.hot.box_put(slab, held)
+    RefCell<T> { slab, at }
+}
+
+priv fn slab_forget<T: std.Storable>(raw: u64, at: u32) {
+    let _gone = slab_swap<T>(raw, at, .None)
+}
+
+priv fn slab_put<T: std.Storable>(raw: u64, at: u32, move value: T) {
+    let _none = slab_swap<T>(raw, at, .Some(value))
+}
+
+priv fn slab_swap<T: std.Storable>(raw: u64, at: u32, move value: Option<T>) -> Option<T> {
+    let held = std.hot.box_take<Slab<T>>(raw)
+    let old = std.mem.replace(mut held.items[at.to_u64()], value)
+    std.hot.box_put(raw, held)
+    old
+}
+
+/// Runs `f` on the value. `f` may wait; nothing else has the value then.
+pub fn RefCell.with<T: std.Storable, R>(c: RefCell<T>, f: |mut T| -> R from {} fails E) -> R needs { Host } fails E {
+    let value = c.take_out()
+    defer slab_put<T>(c.slab, c.at, move value)
+    f(mut value)?
+}
+
+/// The value, taken for a moment: `put_back` follows with nothing between
+/// that may fail or wait. `with`, for code of this package that would need
+/// a closure to move what it captures.
+fn RefCell.take_out<T: std.Storable>(c: RefCell<T>) -> T needs { Host } {
+    slab_swap<T>(c.slab, c.at, .None) ?? broken("a RefCell borrowed twice, or released")
+}
+
+fn RefCell.put_back<T: std.Storable>(c: RefCell<T>, move value: T) {
+    slab_put<T>(c.slab, c.at, value)
+}
+
+/// Puts a value in its place; the one that was there.
+pub fn RefCell.replace<T: std.Storable>(c: RefCell<T>, move value: T) -> T needs { Host } {
+    slab_swap<T>(c.slab, c.at, .Some(value)) ?? broken("a RefCell borrowed twice, or released")
+}
+
+/// `replace`, letting the old value go.
+pub fn RefCell.set<T: std.Storable>(c: RefCell<T>, move value: T) needs { Host } {
+    let _old = c.replace(value)
+}
+
+/// A copy of the value.
+pub fn RefCell.get<T: std.Storable + std.Clone>(c: RefCell<T>) -> T needs { Host } {
+    let value = c.take_out()
+    let copy = value.clone()
+    slab_put<T>(c.slab, c.at, value)
+    copy
+}
+
+/// The same cell, to live as long as the object does (the isolate, for one
+/// made outside of an object): for one made in an event and kept past it.
+pub fn RefCell.keep<T: std.Storable>(move c: RefCell<T>) -> RefCell<T> needs { Host } {
+    Host.slab_keep(c.slab, c.at)
+    c
+}
+
+/// Lets the value and its slot go before their time.
+pub fn RefCell.release<T: std.Storable>(c: RefCell<T>) -> T needs { Host } {
+    let value = c.take_out()
+    Host.slab_drop(c.slab, c.at)
+    value
+}
+
+/// Rust's `thread_local!`: the isolate's cell of this name, made by `init`
+/// the first time. `worker.local("TOKENS", { => TokenCache.new(…) }).with({
+/// mut t => … })`. A name has one type.
+pub fn local<T: std.Storable>(name: str, init: () -> T from {}) -> RefCell<T> needs { Host } {
+    let slab = Host.local(base.bytes(name))
+    if slab == 0 {
+        let made = RefCell.new<T>(init())
+        Host.local_set(base.bytes(name), made.slab, made.at)
+        return made
+    }
+    RefCell<T> { slab, at: Host.local_at(base.bytes(name)) }
+}

@@ -1,0 +1,518 @@
+/// The door's own sign-in: passkeys (WebAuthn), in place of an OpenID
+/// Connect provider. The door still answers the platform as WorkOS's
+/// endpoints do (serve.rs); only who vouches for the person changes: their
+/// own passkey, checked by `webauthn` beside this (a port of what the Rust
+/// door has from webauthn-rs, UNAUDITED).
+///
+/// **Who may come in:**
+///
+/// - *A first passkey* comes only with an invite: a one-time link for one
+///   email, good for `INVITE_TTL_S`. It makes a new account and nothing
+///   else: an invite for an email that already has an account is refused,
+///   so no invite reaches into an existing one.
+/// - *The home's owner* is its first account (`owner`). From the door's
+///   passkeys page the owner invites someone, sees the home's people, and
+///   removes one, each approved by one of the owner's own passkeys
+///   (`owner_begin`, `owner_finish`); no other account can. A removed
+///   account goes whole to those removed (store.rs `State::left`): it
+///   signs in no more, and a code issued to it before is refused at its
+///   exchange (`holds`). The owner's invite for its email brings that same
+///   account back, and its person in by their own passkey or backup words:
+///   no invite makes a new account under a removed email, so no one else
+///   becomes them (the platform holds an email for one person alone). The
+///   owner's own is never removed, so the first account stays the owner.
+///   The operator's `fragment-identity-door invite` needs a shell on the
+///   door's machine, which a home gives no one.
+/// - *An invite asked for* by the door's inviter (`passkeys.inviter`: one
+///   key, a platform's, that starts a home for one of its signed-in
+///   people): its NIP-98 signed ask at `INVITES_PATH` names an email (and a
+///   nonce, so two asks in one second are two events). Before the home has
+///   an owner, a new email gets an invite good for `INVITE_ASKED_TTL_S`
+///   (`asked_invite`). The first account made withdraws every other open
+///   invite, so nothing the inviter asked for makes a second: once a home
+///   has its owner, only an invite made since opens (store.rs
+///   `Invite::owned`), so none an earlier door left, nor an enrollment it
+///   began on one, makes an account either. From then on
+///   the owner alone invites: an ask for the owner's email gets "sign in",
+///   and one for any other email is refused, account or not, so the ask
+///   tells the inviter nothing of who else is here (a sign-in's first
+///   step, anyone's, answers whether an email has an account here). So
+///   the inviter can start a home's owner and get into no account. An ask
+///   is answered once, within `ASK_WINDOW_S` of its signing: its id is
+///   kept on the state's disk (store.rs `asked`), so a replay is refused
+///   across restarts.
+/// - *A sign-in* names the account's email, and only that account's
+///   passkeys can answer its challenge (user verification required).
+/// - *Another passkey* (a person's next device) is approved by one of the
+///   account's own first, as a sign-in is, then made; an account holds at
+///   most `PASSKEYS_MAX`.
+///
+/// - *A lost passkey* comes back by the account's backup key (backup.rs):
+///   twelve words the person saved when the account was made, from which
+///   their browser makes the key that signs the recovery. The new passkey
+///   replaces all of the account's, so a lost device signs no one in.
+///   New words come as another passkey does, approved by one of the
+///   account's own, and the old words stop working.
+///
+/// There is no other way in, and no reset by an operator: lose both the
+/// passkeys and the words, and no one can get in, the operator included.
+///
+/// **What the browser and the door share:** nothing but the page's flow.
+/// Each flow (a ceremony in progress: its challenge, and what it is for)
+/// rides sealed in its token (state.rs, under a key of its own), so a
+/// ceremony begun costs the door nothing, and a door restarted in the
+/// middle finishes it. A token opens for `FLOW_TTL_S`, and answers once.
+/// An enrollment's spends its invite. A sign-in's is spent into its account
+/// (store.rs `Account::spent`) as its passkey's answer is checked, and kept
+/// there until the token could no longer open, so a replay is refused
+/// across restarts too. Only an account's own passkey spends into its
+/// list, so a full one holds back that account's next sign-in, and no one
+/// else's. The platform's own state rides sealed in the sign-in page and
+/// back out to its callback, as with a provider. No cookie is set.
+///
+/// **What WebAuthn checks for us:** the relying party id (the box's
+/// domain) and the one origin allowed (the platform's own: an app's
+/// subdomain is refused), the challenge, user verification, the
+/// signature by the passkey's public key, and its counter.
+namespace fragment.identity_door.passkeys
+
+/// A ceremony in progress, at most this long.
+pub const FLOW_TTL_S: i64 = 300
+/// A flow's token at most, sealed: a sign-in's carries its account's
+/// passkeys (public keys, at most `PASSKEYS_MAX`): some 12 KB at that, and
+/// some 40 KB when each has the longest credential id WebAuthn allows.
+pub const FLOW_BYTES_MAX: u64 = 48 * 1024
+/// An invite is good this long, unless its maker says less.
+pub const INVITE_TTL_S: i64 = 24 * 3600
+/// An invite's own life, at most.
+pub const INVITE_TTL_MAX_S: i64 = 7 * 24 * 3600
+/// Where the inviter asks for an invite, under the door's public URL.
+pub const INVITES_PATH: str = "/passkeys/invites"
+/// An asked invite's life: its person's browser goes to it at once.
+pub const INVITE_ASKED_TTL_S: i64 = 3600
+/// How far an ask's signing (NIP-98's `created_at`) may be from the door's
+/// clock, either way.
+pub const ASK_WINDOW_S: i64 = 60
+/// Asks remembered at once, each for `2 * ASK_WINDOW_S` (as long as its
+/// replay could pass the clock), at most.
+pub const ASKS_MAX: u64 = 256
+/// An ask's nonce at most: NIP-98 signs with no randomness and to the
+/// second, so an inviter makes two asks in one second distinct by one.
+pub const NONCE_CHARS_MAX: u64 = 64
+/// The issuer a passkey account's subject is made under: the door's own
+/// for its relying party (person.rs), never a provider's.
+pub fn issuer_of(rp_id: str) -> str {
+    "passkeys:$rp_id"
+}
+
+/// The passkey door's configuration, checked.
+pub struct PasskeysConfig {
+    /// The relying party: the box's domain (`nitro.example.com`).
+    pub rp_id: str,
+    /// The one origin a passkey is used from: the platform's.
+    pub origin: std.url.Url,
+    pub rp_name: str,
+    /// The state's directory (the box's encrypted disk).
+    pub state_dir: str,
+    /// The one key (64 hex) whose signed asks make invites, if any.
+    pub inviter: Option<str>,
+    /// The one other site's page that may show the sign-in page in a
+    /// frame (finite.chat's, framing a private home: the cell's
+    /// `FRAGMENT_EMBEDDED_BY`), as an origin, if any. Only signing in
+    /// shows there: enrolling, adding a passkey and recovery stay pages
+    /// of their own.
+    pub embedded_by: Option<str>,
+}
+
+/// What an inviter's ask gets.
+@derive(Eq)
+pub enum Invited {
+    /// A new account's invite: its link's token.
+    New(str),
+    /// The email has an account here: its person signs in.
+    HasAccount,
+}
+
+pub enum PasskeyError {
+    /// What the person is told; nothing more is said to them.
+    Refused(str),
+    Store(fragment.identity_door.passkeys.store.StoreError),
+    WebAuthn(str),
+    /// An ask for an invite that is not the inviter's, fresh and first.
+    NotAsked(str),
+}
+
+impl Show for PasskeyError {
+    fn show(e: PasskeyError, mut out: str) {
+        out.push(match e {
+            .Refused(why) => why.clone(),
+            .Store(e) => "$e",
+            .WebAuthn(why) => "WebAuthn: $why",
+            .NotAsked(why) => why.clone(),
+        })
+    }
+}
+
+/// A refusal the person can act on (a 4xx), or the door's own failure.
+pub fn PasskeyError.is_refusal(me: PasskeyError) -> bool {
+    me is .Refused(_)
+}
+
+priv fn webauthn_error(e: fragment.identity_door.webauthn.Error) -> PasskeyError {
+    PasskeyError.WebAuthn("$e")
+}
+
+/// What a flow is waiting for.
+@derive(std.Json)
+pub enum Flow {
+    /// A sign-in for the platform: its sealed round trip, and the account.
+    SignIn { begun: fragment.identity_door.state.Begun, account: fragment.identity_door.Uuid, auth: fragment.identity_door.webauthn.PasskeyAuthentication },
+    /// An invite's new account, its first passkey being made.
+    Enroll { invite_sha256: str, email: str, account: fragment.identity_door.Uuid, reg: fragment.identity_door.webauthn.PasskeyRegistration },
+    /// Another passkey for an account: first its own passkey's assertion…
+    AddProve { account: fragment.identity_door.Uuid, auth: fragment.identity_door.webauthn.PasskeyAuthentication },
+    /// …then the new passkey, and which of the account's approved it: a
+    /// passkey taken away since (a recovery) approves nothing.
+    AddMake { account: fragment.identity_door.Uuid, by: fragment.identity_door.webauthn.B64, reg: fragment.identity_door.webauthn.PasskeyRegistration },
+    /// A lost passkey's account: a new passkey, signed for by its backup
+    /// key, to replace all of its passkeys.
+    Recover { account: fragment.identity_door.Uuid, reg: fragment.identity_door.webauthn.PasskeyRegistration },
+    /// New backup words for an account, approved by its own passkey.
+    Replace { account: fragment.identity_door.Uuid, auth: fragment.identity_door.webauthn.PasskeyAuthentication },
+    /// What the home's owner asked for, approved by the account's own
+    /// passkey: done only if that account is the owner.
+    Owner { account: fragment.identity_door.Uuid, auth: fragment.identity_door.webauthn.PasskeyAuthentication, act: Act },
+}
+
+/// What the home's owner does, each approved by one of their passkeys.
+@derive(std.Json, Eq)
+pub enum Act {
+    /// An invite for this email, good for `INVITE_TTL_S`; or, for someone
+    /// removed, their own account back.
+    Invite { invitee: str },
+    /// The home's people, listed.
+    People,
+    /// The account taken away to those removed, by its id: one person's
+    /// for good, since an account brought back is the same one.
+    Remove { account: fragment.identity_door.Uuid },
+}
+
+/// What an owner's act gave.
+pub enum Done {
+    /// The invite's link's token.
+    Invited(str),
+    /// Someone removed, back: they sign in with their own passkey or
+    /// backup words, as the person their sign-ins named before.
+    Back(fragment.identity_door.person.Person),
+    /// Every account, in the order made: the owner first.
+    People(Vec<Listed>),
+    /// The person removed, as their sign-ins named them.
+    Removed(fragment.identity_door.person.Person),
+}
+
+/// One of the home's people, as its owner sees them.
+@derive(std.Json, Eq)
+pub struct Listed {
+    pub id: fragment.identity_door.Uuid,
+    pub email: str,
+    pub owner: bool,
+}
+
+/// A flow as its token holds it: its own id (what spending it keeps), and
+/// when it began.
+@derive(std.Json)
+pub struct Sealed {
+    pub id: str,
+    pub at_s: i64,
+    pub flow: Flow,
+}
+
+pub struct Passkeys {
+    pub config: PasskeysConfig,
+    pub webauthn: fragment.identity_door.webauthn.Webauthn,
+    pub store: fragment.identity_door.passkeys.store.Store,
+    /// What flows are sealed with (`StateKey::of_flows`).
+    pub key: fragment.identity_door.state.StateKey,
+}
+
+/// An email as an account takes it: trimmed and lower-cased, and one an
+/// HTML `type=email` field takes (the WHATWG rule), with a dot in its
+/// domain: so every form of the door's takes every account's email.
+pub fn email_ok(email: str) -> Option<str> {
+    let e = std.text.ascii_lower_str(base.trim(email))
+    let (local, domain) = base.split_once(e, "@")?
+    let local_ok = !local.is_empty() && std.bytes.of_str(local).all({ b => std.text.is_ascii_alnum(b) || seq.has(LOCAL_MARKS, b) })
+    let domain_ok = domain.contains(".") && domain.split(".").all({ l => label_ok(l) })
+    if local_ok && domain_ok && e.len() <= fragment.identity_door.passkeys.store.EMAIL_BYTES_MAX { .Some(e) } else { .None }
+}
+
+/// What an email's first part may hold besides letters and digits.
+priv const LOCAL_MARKS: [u8; 20] = b".!#$%&'*+/=?^_`{|}~-"
+
+/// A label of an email's domain.
+priv fn label_ok(l: str) -> bool {
+    l.len() >= 1 && l.len() <= 63 && std.bytes.of_str(l).all({ b => std.text.is_ascii_alnum(b) || b == '-' }) && !l.starts_with("-") && !l.ends_with("-")
+}
+
+/// A verified NIP-98 header's event id (checked against its content by
+/// the verifier, so the same ask always has it): 64 hex.
+pub fn ask_id(authorization: Option<str>) -> Option<str> {
+    let b64 = base.trim((try authorization?.strip_prefix("Nostr ")).ok()?)
+    let raw = (try base64.decode(b64)).ok()?
+    let s = (try js.decode_bytes<Signed>(raw)).ok()?
+    if s.id.len() == 64 && std.bytes.of_str(s.id).all({ b => std.text.is_ascii_hexdigit(b) }) { .Some(s.id) } else { .None }
+}
+
+@derive(std.Json)
+priv struct Signed {
+    priv id: str,
+}
+
+pub fn sha256_hex(s: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s)))
+}
+
+/// A token for a link or a flow: 32 random bytes, hex.
+pub fn token() -> str needs { os.All } {
+    std.enc.hex_str(fragment.identity_door.random_32())
+}
+
+/// What an account at `PASSKEYS_MAX` is told.
+pub const FULL: str = "this account holds as many passkeys as it may"
+/// What an account whose spent list is full is told (`SPENT_MAX`).
+pub const BUSY: str = "this account signed in many times just now: try again in a few minutes"
+
+/// What a backup key that did not sign is told.
+pub const UNSIGNED: str = "those words are not this account's backup key"
+
+/// The key a browser offers to keep, checked: its public key signed
+/// `purpose` for `flow`.
+pub fn offered_key(offered: fragment.identity_door.passkeys.backup.Offered, purpose: fragment.identity_door.passkeys.backup.Purpose, flow: str, now_s: i64) -> fragment.identity_door.passkeys.backup.Backup fails { PasskeyError } {
+    let public_key = offered.public_key.clone() ?? fail .Refused("no backup key: save your words first")
+    let key = fragment.identity_door.passkeys.backup.public_key_of(public_key) ?? fail .Refused("that is not a backup key")
+    if !fragment.identity_door.passkeys.backup.verify(key, purpose, flow, offered.signature) {
+        fail .Refused("the backup key did not sign this step: start again")
+    }
+    fragment.identity_door.passkeys.backup.Backup { public_key: std.text.ascii_lower_str(public_key), made_at_s: now_s }
+}
+
+/// What a flow's token says once it is spent, or past its life.
+pub const GONE: str = "this sign-in expired or was already answered: start again"
+
+/// Spends `flow` for `a`, its proof checked: a flow answers once, kept in
+/// its account until its token could no longer open (`FLOW_TTL_S` from its
+/// beginning). Only the account's own passkey spends into its list, so a
+/// full one holds back that account's next sign-in alone.
+pub fn spend(mut a: fragment.identity_door.passkeys.store.Account, flow: fragment.identity_door.passkeys.store.Spent, now_s: i64) fails { PasskeyError } {
+    a.spent.retain({ s => is_open(s, now_s) })
+    if a.spent.any({ s => s.id == flow.id }) {
+        fail .Refused(GONE)
+    }
+    if a.spent.len() >= fragment.identity_door.passkeys.store.SPENT_MAX {
+        fail .Refused(BUSY)
+    }
+    a.spent.push(flow.clone())
+}
+
+/// Whether a spent flow's token could still open.
+priv fn is_open(s: fragment.identity_door.passkeys.store.Spent, now_s: i64) -> bool {
+    now_s.saturating_sub(s.at_s) < FLOW_TTL_S
+}
+
+/// Whether an account's spent list has no room for another flow now.
+priv fn is_busy(a: fragment.identity_door.passkeys.store.Account, now_s: i64) -> bool {
+    a.spent.count({ s => is_open(s, now_s) }) >= fragment.identity_door.passkeys.store.SPENT_MAX
+}
+
+/// Whether `a` could keep another passkey now: under `PASSKEYS_MAX`, with
+/// room in its spent list for the new passkey's own flow. `keep` decides
+/// under the lock; this refuses first, so a device is never asked to make
+/// a passkey the door would refuse.
+pub fn add_room(a: fragment.identity_door.passkeys.store.Account, now_s: i64) fails { PasskeyError } {
+    if a.passkeys.len() >= fragment.identity_door.passkeys.store.PASSKEYS_MAX {
+        fail .Refused(FULL)
+    }
+    if is_busy(a, now_s) {
+        fail .Refused(BUSY)
+    }
+}
+
+/// The door's passkeys, on its state's directory; `secret` is the
+/// door's own (its flows are sealed with a key derived from it).
+pub fn Passkeys.new(config: PasskeysConfig, secret: [u8]) -> Passkeys needs { os.All } fails { PasskeyError } {
+    let webauthn = fragment.identity_door.webauthn.Webauthn.new(config.rp_id, config.origin, config.rp_name) catch { e => fail webauthn_error(e) }
+    let store = fragment.identity_door.passkeys.store.Store.open(config.state_dir) catch { e => fail .Store(e) }
+    Passkeys { config: config.clone(), webauthn, store, key: fragment.identity_door.state.StateKey.of_flows(secret) }
+}
+
+/// The state as it is now.
+pub fn Passkeys.state(me: Passkeys) -> fragment.identity_door.passkeys.store.State needs { os.All } fails { PasskeyError } {
+    me.store.read() catch { e => fail .Store(e) }
+}
+
+/// `Store.change`, by a change that refuses in this door's words.
+pub fn Passkeys.change<T>(me: Passkeys, change: |mut fragment.identity_door.passkeys.store.State| -> T fails E) -> T needs { os.All } fails { PasskeyError, E } {
+    let lock = me.store.lock(true) catch { e => fail PasskeyError.Store(e) }
+    defer lock.close()
+    let held = me.store.held() catch { e => fail PasskeyError.Store(e) }
+    let out = change(mut held.state)?
+    me.store.keep(held) catch { e => fail PasskeyError.Store(e) }
+    out
+}
+
+/// `flow`, begun at `now_s`, sealed into its token: the door keeps
+/// nothing of it.
+pub fn Passkeys.seal(me: Passkeys, move flow: Flow, now_s: i64) -> str needs { os.All } fails { PasskeyError } {
+    let sealed = Sealed { id: token(), at_s: now_s, flow }
+    // PASSKEYS_MAX passkeys seal well inside it (a host test measures)
+    me.key.seal_value(sealed, FLOW_BYTES_MAX) ?? fail .Refused("this account's passkeys are too many to ask at once")
+}
+
+/// The flow a token holds, if this door sealed it within `FLOW_TTL_S`
+/// of `now_s`: what spending it keeps (`spend`), and the flow.
+pub fn Passkeys.open(me: Passkeys, token: str, now_s: i64) -> (fragment.identity_door.passkeys.store.Spent, Flow) fails { PasskeyError } {
+    let s = me.key.open_value<Sealed>(token, FLOW_BYTES_MAX) catch { _ => fail .Refused(GONE) }
+    let age = now_s.saturating_sub(s.at_s)
+    if !(age >= 0 && age < FLOW_TTL_S) {
+        fail .Refused(GONE)
+    }
+    (fragment.identity_door.passkeys.store.Spent { id: s.id, at_s: s.at_s }, s.flow)
+}
+
+pub fn Passkeys.account(me: Passkeys, state: fragment.identity_door.passkeys.store.State, email: str) -> fragment.identity_door.passkeys.store.Account fails { PasskeyError } {
+    let email = email_ok(email) ?? fail .Refused("that is not an email")
+    state.by_email(email) ?? fail .Refused("no account here has that email: ask for an invite")
+}
+
+/// The page that may frame the sign-in page, if any (`PasskeysConfig`).
+pub fn Passkeys.embedded_by(me: Passkeys) -> Option<str> {
+    me.config.embedded_by.clone()
+}
+
+/// Whether `person` (as a sign-in named them) still has an account
+/// here: a code issued before their removal signs no one in.
+pub fn Passkeys.holds(me: Passkeys, person: fragment.identity_door.person.Person) -> bool needs { os.All } fails { PasskeyError } {
+    me.state()?.accounts.any({ a => me.person(a).subject == person.subject })
+}
+
+pub fn Passkeys.person(me: Passkeys, a: fragment.identity_door.passkeys.store.Account) -> fragment.identity_door.person.Person {
+    fragment.identity_door.person.Person { subject: fragment.identity_door.person.subject_of(issuer_of(me.config.rp_id), "${a.id}"), email: a.email.clone() }
+}
+
+// ---- invites
+
+/// Makes an invite for `email`, good for `ttl_s`: its link's token (the
+/// door keeps its SHA-256 alone). Refused when `email` has an account.
+/// The operator's (`fragment-identity-door invite`), on the door's own
+/// machine.
+pub fn Passkeys.invite(me: Passkeys, email: str, ttl_s: i64, now_s: i64) -> str needs { os.All } fails { PasskeyError } {
+    me.change({ mut st => invited(mut st, email, ttl_s, now_s)? })?
+}
+
+/// An invite the inviter asked for, at `url` (the door's own for
+/// `INVITES_PATH`) with `body` (`{"email": …}`) and its
+/// `authorization` (NIP-98): checked as the inviter's, fresh, and
+/// answered once (across restarts); then a new email's invite, or
+/// `HasAccount` for an email with one, nothing made.
+pub fn Passkeys.asked_invite(me: Passkeys, authorization: Option<str>, url: str, body: [u8], now_s: i64) -> Invited needs { os.All } fails { PasskeyError } {
+    let inviter = me.config.inviter.clone() ?? fail .NotAsked("this door takes no asks for invites")
+    let signer = fragment.nip98.verify(authorization, "POST", url, body, now_s, ASK_WINDOW_S) catch { e => fail .NotAsked(e.message()) }
+    if signer != inviter {
+        fail .NotAsked("not signed by this door's inviter")
+    }
+    let id = ask_id(authorization) ?? fail .NotAsked("not a NIP-98 event")
+    let first = me.store.asked(id, now_s, 2 * ASK_WINDOW_S, ASKS_MAX) catch { e => match e {
+        .Full(_) => fail .Refused("too many invites asked at once: try again in a minute"),
+        _ => fail .Store(e),
+    } }
+    if first == fragment.identity_door.passkeys.store.Ask.Again {
+        fail .NotAsked("this ask was answered already")
+    }
+    let ask = js.decode_bytes<Ask>(body) catch { _ => fail .Refused("an ask is {\"email\": …, \"nonce\"?: …}") }
+    if ask.nonce is .Some(n) {
+        if n.len() > NONCE_CHARS_MAX || !std.bytes.of_str(n).all({ b => std.text.is_ascii_alnum(b) }) {
+            fail .Refused("a nonce is at most 64 letters and digits")
+        }
+    }
+    let email = email_ok(ask.email) ?? fail .Refused("that is not an email")
+    // once the home has its owner, the owner alone invites: the
+    // owner's own email signs in, and every other gets one answer,
+    // account or not. Checked in the change that makes the invite, so
+    // none is made after the owner's account withdrew the others.
+    me.change({ mut st =>
+        match owner(st) {
+            .Some(o) => {
+                if o.email != email {
+                    fail .Refused(OWNERS)
+                }
+                Invited.HasAccount
+            }
+            .None => Invited.New(invited(mut st, email, INVITE_ASKED_TTL_S, now_s)?),
+        }
+    })?
+}
+
+/// The email an open invite is for.
+pub fn Passkeys.invite_email(me: Passkeys, invite: str, now_s: i64) -> str needs { os.All } fails { PasskeyError } {
+    let sha = sha256_hex(invite)
+    for i in me.state()?.invites {
+        // in constant time: how much of a guess was right shows nowhere
+        if fragment.crypto.ct_eq(std.bytes.of_str(i.token_sha256), std.bytes.of_str(sha)) && i.expires_at_s > now_s {
+            return i.email.clone()
+        }
+    }
+    fail .Refused("this invite is used, expired, or not this home's")
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Ask {
+    pub email: str,
+    @std.Json(default: true)
+    pub nonce: Option<str>,
+}
+
+/// What anyone but the home's owner gets for an owner's act, once their
+/// passkey has answered.
+pub const NOT_OWNER: str = "only this home's owner invites, lists or removes its people: ask them"
+
+/// What the inviter's ask gets once the home has its owner, for any email
+/// but the owner's.
+pub const OWNERS: str = "this home's owner invites its people"
+
+/// The home's owner: its first account (the owner removes others, never
+/// their own).
+pub fn owner(st: fragment.identity_door.passkeys.store.State) -> Option<fragment.identity_door.passkeys.store.Account> {
+    if st.accounts.is_empty() { .None } else { .Some(st.accounts[0].clone()) }
+}
+
+/// What an invite for someone removed gets: the owner brings them back.
+pub const REMOVED: str = "they were removed from this home: its owner brings them back from the door's passkeys page"
+
+/// Whether `email`'s account is among those removed.
+pub fn removed(st: fragment.identity_door.passkeys.store.State, email: str) -> bool {
+    st.left.any({ a => std.text.eq_ignore_ascii_case(a.email, email) })
+}
+
+/// An invite for `email`, good for `ttl_s`, made in `st`: its link's token
+/// (the door keeps its SHA-256 alone). Refused when `email` has an account.
+pub fn invited(mut st: fragment.identity_door.passkeys.store.State, email: str, ttl_s: i64, now_s: i64) -> str needs { os.All } fails { PasskeyError } {
+    let email = email_ok(email) ?? fail .Refused("that is not an email")
+    if !(ttl_s >= 60 && ttl_s <= INVITE_TTL_MAX_S) {
+        fail .Refused("an invite is good for a minute to a week")
+    }
+    st.prune(now_s)
+    if st.by_email(email).is_some() {
+        fail .Refused("that email already has an account: sign in with its passkey")
+    }
+    if removed(st, email) {
+        fail .Refused(REMOVED)
+    }
+    let t = token()
+
+    st.invites.retain({ i => i.email != email })
+    let owned = owner(st).is_some()
+    st.invites.push(fragment.identity_door.passkeys.store.Invite { token_sha256: sha256_hex(t), email, expires_at_s: now_s + ttl_s, owned })
+    t
+}
+

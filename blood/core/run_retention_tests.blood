@@ -1,0 +1,186 @@
+namespace fragment.core.run_retention
+
+priv const KEPT: i64 = 5
+priv const HELD_KEPT: i64 = 3
+priv const DAY: i64 = 24 * 3600 * 1000
+priv const NOW: i64 = 100 * DAY
+priv const AGE_CUTOFF: i64 = NOW - 30 * DAY
+priv const WINDOW_START: i64 = NOW - 2 * DAY
+priv const INPUT: str = "{\"record\":\"a long body\"}"
+
+/// The replay statement of the release before this module (cell
+/// jobs.rs `replay` at 9094a72c5), verbatim: a release a rollback
+/// returns to reads these rows with it.
+priv const OLDER_REPLAY_SQL: str = "UPDATE runs SET status = 'queued', attempt = attempt + 1, error = NULL, output = NULL, finished_at = NULL, launched_at = NULL
+             WHERE id = ? AND status IN ('held', 'blocked') RETURNING op, attempt"
+
+priv fn fragment() -> rusqlite.Connection needs { rusqlite.Raw } {
+    let db = base.sure((try rusqlite.Connection.open_in_memory()), "a database")
+    for step in fragment.core.migrate.FRAGMENT.steps {
+        base.sure((try db.execute_batch(step.sql)), "a step")
+    }
+    db
+}
+
+/// A finished run: `call` its call id, if any, created and finished at `at`.
+priv fn run(db: rusqlite.Connection, call: Option<str>, status: str, at: i64) -> i64 needs { rusqlite.Raw } {
+    let error: Option<str> = if status != "succeeded" { .Some("its reason") } else { .None }
+    let output: Option<str> = if status == "succeeded" { .Some("{\"big\":true}") } else { .None }
+    let sha: Option<str> = if call.is_some() { .Some("sha") } else { .None }
+    let row = base.sure((try db.row(
+        "INSERT INTO runs (op, via, principal, role, depth, call_id, input_sha, input, status, attempt, output, error, created_at, finished_at)
+             VALUES ('work', 'channel', 'p', 'editor', 1, ?, ?, ?, ?, 1, ?, ?, ?, ?) RETURNING id",
+        [sql.of(call), sql.of(sha), sql.of(INPUT), sql.of(status), sql.of(output), sql.of(error), sql.of(at), sql.of(at)],
+    )), "a run")
+    row.int(0)
+}
+
+/// `n` newer runs of `status`, each with a call id of its own.
+priv fn newer(db: rusqlite.Connection, status: str, n: i64) needs { rusqlite.Raw } {
+    for i in 0..n {
+        let _ = run(db, .Some("newer:$status:$i:${ids(db).len()}"), status, NOW)
+    }
+}
+
+priv fn trim(db: rusqlite.Connection) needs { rusqlite.Raw } {
+    let _ = base.sure((try db.execute(RUNS_TRIM_SQL, [sql.of(AGE_CUTOFF), sql.of(KEPT), sql.of(WINDOW_START), sql.of(HELD_KEPT)])), "the trim")
+    let _ = base.sure((try db.execute(RUNS_SHED_SQL, [sql.of(WINDOW_START), sql.of(KEPT)])), "the trim")
+}
+
+priv fn ids(db: rusqlite.Connection) -> Vec<i64> needs { rusqlite.Raw } {
+    base.sure((try db.rows("SELECT id FROM runs ORDER BY id", [])), "the runs").map({ r => r.int(0) })
+}
+
+priv fn kept(db: rusqlite.Connection, id: i64) -> (str, Option<str>, Option<str>, Option<str>) needs { rusqlite.Raw } {
+    let r = base.sure((try db.row("SELECT input, output, error, input_sha FROM runs WHERE id = ?", [sql.of(id)])), "a run")
+    (r.text(0), r.text_or(1), r.text_or(2), r.text_or(3))
+}
+
+/// A replay by `replay` of run `id`: `None` when it queues nothing, else
+/// the input the queued run will run on.
+priv fn replayed(db: rusqlite.Connection, replay: str, id: i64) -> Option<str> needs { rusqlite.Raw } {
+    let queued = (try db.row(replay, [sql.of(id)])).ok().map({ move r => r.int(1) })
+    if queued.is_none() { return .None }
+    .Some(base.sure((try db.row("SELECT input FROM runs WHERE id = ?", [sql.of(id)])), "a run").text(0))
+}
+
+/// Goal: a run that ran, and keeps its call from starting twice,
+/// outlives the count for the whole retry window, whatever runs come
+/// after it. Method: a succeeded and a held guard run inside the
+/// window, a blocked one, and one without a call id, then more than
+/// the count of newer blocked runs, then the trim.
+test "a guard run outlives the count for the window" {
+    provide { rusqlite.Raw } {
+        let db = fragment()
+        let succeeded = run(db, .Some("record:inbox:1:work"), "succeeded", NOW - DAY)
+        let held = run(db, .Some("record:inbox:2:work"), "held", NOW - DAY)
+        let blocked = run(db, .Some("record:inbox:3:work"), "blocked", NOW - DAY)
+        let plain = run(db, .None, "succeeded", NOW - DAY)
+        newer(db, "blocked", KEPT * 3)
+        trim(db)
+        let left = ids(db)
+        assert left.contains(succeeded) // the succeeded guard run is kept: {left:?}
+        assert left.contains(held) // the held guard run is kept: {left:?}
+        assert !left.contains(blocked) // a blocked run, which never ran, goes with the count: {left:?}
+        assert !left.contains(plain) // a run without a call id goes with the count: {left:?}
+        assert left.len().to_i64() == KEPT + 2 // the count, and the two guards past it
+        db.close()?
+    }
+}
+
+/// Goal: what keeps spared runs small, and what they keep. Method: a
+/// succeeded guard run past the count keeps its call id and hash but
+/// sheds its input and output; a held one keeps all of it; the newest
+/// `KEPT` keep theirs; the trim again changes nothing.
+test "a spared run keeps what its readers need" {
+    provide { rusqlite.Raw } {
+        let db = fragment()
+        let succeeded = run(db, .Some("c1"), "succeeded", NOW - DAY)
+        let held = run(db, .Some("c2"), "held", NOW - DAY)
+        newer(db, "succeeded", KEPT)
+        trim(db)
+        let shed: (str, Option<str>, Option<str>, Option<str>) = ("null", .None, .None, .Some("sha"))
+        assert kept(db, succeeded) == shed // a succeeded run keeps its guard alone
+        let whole: (str, Option<str>, Option<str>, Option<str>) = ("$INPUT", .None, .Some("its reason"), .Some("sha"))
+        assert kept(db, held) == whole // a held run is kept whole
+        let newest = base.must(seq.last(ids(db)), "a run")
+        assert kept(db, newest).0 == INPUT // the newest runs keep their input
+        assert kept(db, newest).1.is_some() // the newest runs keep their output
+        trim(db)
+        assert (kept(db, succeeded), kept(db, held)) == (shed, whole) // a second pass changes nothing
+        db.close()?
+    }
+}
+
+/// Goal: held runs kept past the count are bounded. Method: more held
+/// guard runs inside the window than `HELD_KEPT`, pushed past the
+/// count: the newest `HELD_KEPT` of them stay.
+test "held guards past the count are bounded" {
+    provide { rusqlite.Raw } {
+        let db = fragment()
+        let held: Vec<i64> = seq.range(0, (HELD_KEPT + 2).to_u64()).map({ i => run(db, .Some("h$i"), "held", NOW - DAY) })
+        newer(db, "succeeded", KEPT)
+        trim(db)
+        let left = ids(db)
+        assert held[..2].all({ id => !left.contains(id) }) // the oldest held guards past the bound go: {left:?}
+        assert held[2..].all({ id => left.contains(id) }) // the newest {HELD_KEPT} held guards stay: {left:?}
+        db.close()?
+    }
+}
+
+/// Goal: the window is the bound. Method: a guard run older than the
+/// window, past the count, goes; one past the age cutoff goes even
+/// within the count.
+test "a guard run goes after its window" {
+    provide { rusqlite.Raw } {
+        for status in ["succeeded", "held"] {
+            let db = fragment()
+            let old = run(db, .Some("c-old"), status, WINDOW_START - 1)
+            newer(db, "succeeded", KEPT)
+            trim(db)
+            assert !ids(db).contains(old) // a {status} guard run past its window goes with the count
+            db.close()?
+
+            let db = fragment()
+            let ancient = run(db, .Some("c-ancient"), status, AGE_CUTOFF - 1)
+            trim(db)
+            assert !ids(db).contains(ancient) // a {status} run past its age goes, guard or not
+            db.close()?
+        }
+    }
+}
+
+/// Goal: whatever the trim leaves, neither this release's replay nor
+/// the one before it queues a run on an input other than its own (a
+/// rollback admits the older one). Method: a held and a blocked guard
+/// run inside the window pushed past the count, the trim, then each
+/// replay statement; and a run of each within the count, which both
+/// replay as it was.
+test "every release replays a trimmed run on its own input or not at all" {
+    provide { rusqlite.Raw } {
+        assert RUN_REPLAY_SQL == OLDER_REPLAY_SQL // this release replays as the one before it does
+        for (status, replay, _reader) in [
+            ("held", OLDER_REPLAY_SQL, "the older release"),
+            ("blocked", OLDER_REPLAY_SQL, "the older release"),
+            ("held", RUN_REPLAY_SQL, "this release"),
+            ("blocked", RUN_REPLAY_SQL, "this release"),
+        ] {
+            let db = fragment()
+            let past = run(db, .Some("c1"), status, NOW - DAY)
+            newer(db, status, KEPT)
+            trim(db)
+            let newest = base.must(seq.last(ids(db)), "it is there")
+            if replayed(db, replay, past) is .Some(input) {
+                assert input == INPUT // {reader} replays a {status} run past the count on its own input
+            }
+            assert replayed(db, replay, newest) == .Some(INPUT) // {reader} replays a {status} run within the count
+        }
+        // a held guard past the count is still there to replay, and replays
+        let db = fragment()
+        let held = run(db, .Some("c1"), "held", NOW - DAY)
+        newer(db, "blocked", KEPT)
+        trim(db)
+        assert replayed(db, OLDER_REPLAY_SQL, held) == .Some(INPUT) // a kept held guard replays on its input
+        db.close()?
+    }
+}

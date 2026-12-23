@@ -1,0 +1,28 @@
+/// What of a scheduled record is reckoned without the runtime:
+/// `blood test cell -k "schedules:"`.
+namespace fragment.cell.schedules
+
+test "schedules: a schedule's id is a number above none" {
+    assert schedule_id("7")? == 7 && schedule_id("+7")? == 7
+    for not in ["0", "-3", "", "seven", "7 ", "9223372036854775808"] {
+        let e = match (try schedule_id(not)) { .Err(e) => e, .Ok(_) => return assert false }
+        assert e.message() == "a schedule's id is a number (`fragment schedule list`), not ${base.quoted(not)}"
+    }
+}
+
+test "schedules: eight bytes, the least first" {
+    assert le_u64([1, 0, 0, 0, 0, 0, 0, 0]) == 1
+    assert le_u64([0, 0, 0, 0, 0, 0, 0, 128]) == 9_223_372_036_854_775_808
+    assert le_u64([255, 255, 255, 255, 255, 255, 255, 255]) == 18_446_744_073_709_551_615
+}
+
+test "schedules: a row as its readers see it" {
+    let row = Row {
+        id: 3, cron: "0 9 * * 1", channel: "chat", body: r#"{"text":"hi","kind":"note"}"#, created_by: "npub1m", created_at: 10,
+        next_at: .None, last_at: .Some(9), asker: .None, when_spec: .None, when_life: .None,
+    }
+    assert row.asker() == "npub1m" && row.when().is_none()
+    let seen = row.view()
+    assert seen.paused && seen.next_at.is_none() && seen.last_at == .Some(9)
+    assert shape.text(seen.record) == r#"{"kind":"note","text":"hi"}"#
+}

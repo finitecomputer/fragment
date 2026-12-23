@@ -1,0 +1,522 @@
+/// Sockets: TCP and Unix, listening and dialing, with a limit on every wait.
+/// What `tokio::net` and `std::net` are here. Every call ends at once in a
+/// cancelled task (`is_cancelled(e)`), and one stream may be read by one
+/// task while another writes it.
+namespace net
+
+/// A connected socket: `TcpStream` or `UnixStream`.
+pub struct Stream {
+    fd: std.os.Fd,
+    /// The moment its reads and writes end at, whoever calls them.
+    until: std.sync.Atomic<u64>,
+    peer: str,
+    /// One once it is encrypted.
+    secured: Vec<std.sync.Mutex<Secured>>,
+}
+
+/// `TcpListener` or `UnixListener`.
+pub struct Listener {
+    fd: std.os.Fd,
+    unix: bool,
+}
+
+/// What a wait fails with when its task is cancelled.
+pub fn cancelled() -> os.Error {
+    os.error(.Interrupted, "the task was cancelled")
+}
+
+pub fn is_cancelled(e: os.Error) -> bool {
+    e.kind is .Interrupted && e.code is .None
+}
+
+/// Waits for `fd`, or says why not.
+fn ready(fd: i32, writing: bool, until: u64) needs { task.All } fails { os.Error } {
+    match task.fd_ready(fd, writing, until) {
+        .Ready => (),
+        .Late => fail os.of(std.os.ETIMEDOUT),
+        .Cancelled => fail cancelled(),
+    }
+}
+
+/// `TcpListener::bind(addr)`: `net.listen(std.sys.SocketAddr.localhost(0))`.
+pub fn listen(addr: std.sys.SocketAddr) -> Listener needs { task.All } fails { os.Error } {
+    let fd = std.os.tcp_listen_with(addr, std.sys.ListenOptions { backlog: 1024 }) catch { std.os.Errno { code } => fail os.of(code) }
+    listening(move fd, false)?
+}
+
+/// `UnixListener::bind(path)`: the path must not be there yet.
+pub fn listen_unix(path: str) -> Listener needs { task.All } fails { os.Error } {
+    let fd = std.os.unix_listen(path, 1024) catch { std.os.Errno { code } => fail os.of(code) }
+    listening(move fd, true)?
+}
+
+priv fn listening(move fd: std.os.Fd, unix: bool) -> Listener needs { task.All } fails { os.Error } {
+    match (try std.os.set_nonblocking(fd)) {
+        .Ok(_) => Listener { fd, unix },
+        .Err(std.os.Errno { code }) => {
+            std.os.close_quiet(move fd)
+            fail os.of(code)
+        }
+    }
+}
+
+/// `local_addr()?.port()`.
+pub fn Listener.port(l: Listener) -> u16 needs { task.All } fails { os.Error } {
+    std.os.port_of(l.fd) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// `F_DUPFD_CLOEXEC`, not named by std.
+priv const DUPLICATE: i32 = if std.os.linux() { 1030 } else { 67 }
+
+/// `try_clone()`: the same port or path once more, to be closed on its own.
+/// It listens until the last of them is closed, and a caller goes to one.
+pub fn Listener.share(l: Listener) -> Listener needs { task.All } fails { os.Error } {
+    let fd = std.os.Libc.fcntl(l.fd.borrow().raw_fd(), DUPLICATE, 3) catch { std.os.Errno { code } => fail os.of(code) }
+    Listener { fd: std.os.from_raw(fd), unix: l.unix }
+}
+
+pub fn Listener.close(move l: Listener) needs { task.All } {
+    let Listener { fd, .. } = move l
+    std.os.close_quiet(move fd)
+}
+
+/// Who has come by now: `WouldBlock` when nobody has.
+pub fn Listener.try_accept(l: Listener) -> Stream needs { task.All } fails { os.Error } {
+    if l.unix {
+        let fd = std.os.unix_accept(l.fd) catch { std.os.Errno { code } => fail os.of(code) }
+        return opened(move fd, "")?
+    }
+    let fd = std.os.accept_nonblocking(l.fd) catch { std.os.Errno { code } => fail os.of(code) }
+    let peer = peer_of(fd)
+    opened(move fd, peer)?
+}
+
+/// `listener.accept()` in a `select`.
+pub fn Listener.poll(l: Listener, mut w: task.Wait) -> Option<Result<Stream, os.Error>> needs { task.All } {
+    match (try l.try_accept()) {
+        .Ok(s) => .Some(.Ok(move s)),
+        .Err(e) => if e.kind is .WouldBlock {
+            w.readable(l.fd.borrow().raw_fd())
+            .None
+        } else {
+            .Some(.Err(move e))
+        }
+    }
+}
+
+/// `listener.accept().await`: none when this task is cancelled.
+pub fn Listener.accept(l: Listener) -> Option<Result<Stream, os.Error>> needs { task.All } {
+    task.select({ mut w => l.poll(mut w) })
+}
+
+/// A connected socket, made one of these.
+priv fn opened(move fd: std.os.Fd, peer: str) -> Stream needs { task.All } fails { os.Error } {
+    let set = try {
+        std.os.set_nonblocking(fd)?
+        if std.os.target() is .MacOs {
+            // else a write to a peer that has gone ends the process
+            std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1)?
+        }
+    }
+    match set {
+        .Ok(_) => Stream { fd, until: std.sync.Atomic.new(clock.NEVER), peer: peer.clone(), secured: Vec.new_linear<std.sync.Mutex<Secured>>() },
+        .Err(std.os.Errno { code }) => {
+            std.os.close_quiet(move fd)
+            fail os.of(code)
+        }
+    }
+}
+
+/// `peer_addr()` as text, or nothing when it has gone already.
+priv fn peer_of(fd: std.os.Fd) -> str needs { task.All } {
+    let at = std.os.sockaddr_in(0, 0)
+    let len = std.os.SockLen { len: 128 }
+    let _ = std.os.Libc.getpeername(fd.borrow().raw_fd(), mut at, mut len) catch { _ => return "" }
+    let port = std.os.htons(at.port)
+    if len.len == 16 {
+        let a = at.addr
+        "${a & 255}.${(a >> 8) & 255}.${(a >> 16) & 255}.${a >> 24}:$port"
+    } else {
+        "[::]:$port"
+    }
+}
+
+/// `(host, port).to_socket_addrs()`: each address `host` has.
+pub fn resolve(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { task.All } fails { os.Error } {
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(one) {
+        return [one]
+    }
+    let names = std.sys.Dns.resolve(host) catch { e => fail os.other("failed to lookup address information: ${lookup_says(e)}") }
+    std.sys.SocketAddr.from_dns(names, port) catch { _ => fail os.other("failed to lookup address information") }
+}
+
+/// `getaddrinfo`'s own words, as Rust's error shows them on Linux.
+priv fn lookup_says(e: std.sys.DnsError) -> str {
+    match e {
+        .TemporaryFailure { .. } => "Temporary failure in name resolution",
+        .ServerFailure { .. } => "Non-recoverable failure in name resolution",
+        .OutOfMemory { .. } => "Memory allocation failure",
+        .Platform { code, .. } => "error $code",
+        .InvalidHost { .. } => "Name or service not known",
+        .NotFound { .. } => "Name or service not known",
+    }
+}
+
+/// `TcpStream::connect((host, port))`, and hyper-util's connector: the first
+/// of `host`'s addresses that answers. The next is tried when one fails, or
+/// beside it once it has said nothing for 300 ms; the last one's error if
+/// none does; `until` bounds them all.
+pub fn connect(host: str, port: u16, until: u64) -> Stream needs { task.All } fails { os.Error } {
+    connect_any(resolve(host, port)?, until)?
+}
+
+pub fn connect_any(addrs: Vec<std.sys.SocketAddr>, until: u64) -> Stream needs { task.All } fails { os.Error } {
+    let last = os.error(.InvalidInput, "could not resolve to any addresses")
+    let dials = Vec.new_linear<Dial>()
+    let next = 0u64
+    let beside = 0u64
+    loop {
+        if next < addrs.len() && (dials.is_empty() || clock.now() >= beside) {
+            let addr = addrs[next]
+            next += 1
+            beside = clock.after(BESIDE_NS)
+            match (try std.os.tcp_connect_start(addr)) {
+                .Ok(.Connected { fd }) => return won(move fd, addr.text(), move dials)?,
+                .Ok(.InProgress { fd }) => dials.push_linear(Dial { fd, to: addr.text() }),
+                .Err(std.os.Errno { code }) => last = os.of(code),
+            }
+            continue
+        }
+        if dials.is_empty() {
+            give_up(move dials)
+            fail last
+        }
+        let more = next < addrs.len()
+        let went = task.select({ mut w => {
+            if first_done(dials, mut w) is .Some((at, code)) {
+                .Some(Went.Done { at, code })
+            } else if w.at(until) {
+                .Some(Went.Late)
+            } else if more && w.at(beside) {
+                .Some(Went.Beside)
+            } else {
+                .None
+            }
+        } })
+        match went {
+            .Some(.Done { at, code }) => match (try dials.swap_remove(at)) {
+                .Ok(d) => {
+                    let Dial { fd, to } = move d
+                    if code == 0 {
+                        return won(move fd, to, move dials)?
+                    }
+                    std.os.close_quiet(move fd)
+                    last = os.of(code)
+                }
+                .Err(_) => {}
+            }
+            .Some(.Beside) => {}
+            .Some(.Late) => {
+                give_up(move dials)
+                fail os.of(std.os.ETIMEDOUT)
+            }
+            .None => {
+                give_up(move dials)
+                fail cancelled()
+            }
+        }
+    }
+}
+
+priv const BESIDE_NS: u64 = 300_000_000
+
+/// A connection on its way.
+struct Dial {
+    fd: std.os.Fd,
+    to: str,
+}
+
+@derive(Copy)
+enum Went {
+    /// With no error if `code` is 0.
+    Done { at: u64, code: i32 },
+    Beside,
+    Late,
+}
+
+/// Whether `fd` can be written now: of one on its way, that it has come to
+/// something.
+priv fn settled(fd: i32) -> bool needs { task.All } {
+    is_now(fd, std.os.POLLOUT)
+}
+
+/// Whether `fd` can be read at this moment, or its other end has gone.
+fn readable_now(fd: i32) -> bool needs { task.All } {
+    is_now(fd, std.os.POLLIN)
+}
+
+priv fn is_now(fd: i32, what: i16) -> bool needs { task.All } {
+    let look = std.os.poll_batch(fd, what)
+    (std.os.Libc.poll(mut look, std.ffi.CNfds.from_u64(1), 0) catch { _ => 0 }) > 0
+}
+
+/// The first that connected or failed, and its error: a socket tells that
+/// only once, and before that it takes no options on macOS.
+priv fn first_done(dials: Vec<Dial>, mut w: task.Wait) -> Option<(u64, i32)> needs { task.All } {
+    for i in 0..dials.len() {
+        if settled(dials[i].fd.borrow().raw_fd()) {
+            return match (try std.os.tcp_connect_finish(dials[i].fd)) {
+                .Ok(_) => .Some((i, 0)),
+                .Err(std.os.Errno { code }) => .Some((i, code)),
+            }
+        }
+        w.writable(dials[i].fd.borrow().raw_fd())
+    }
+    .None
+}
+
+priv fn won(move fd: std.os.Fd, to: str, move others: Vec<Dial>) -> Stream needs { task.All } fails { os.Error } {
+    give_up(move others)
+    opened(move fd, to)?
+}
+
+priv fn give_up(move dials: Vec<Dial>) needs { task.All } {
+    Vec.drain_with(move dials, { move d => {
+        let Dial { fd, .. } = move d
+        std.os.close_quiet(move fd)
+    } })
+}
+
+/// `TcpStream::connect(addr)` of an address already known.
+pub fn connect_to(addr: std.sys.SocketAddr, until: u64) -> Stream needs { task.All } fails { os.Error } {
+    connect_any([addr], until)?
+}
+
+/// `UnixStream::connect(path)`.
+pub fn connect_unix(path: str) -> Stream needs { task.All } fails { os.Error } {
+    let fd = std.os.unix_connect(path) catch { std.os.Errno { code } => fail os.of(code) }
+    opened(move fd, "")?
+}
+
+/// `UnixStream::pair()`, and `tokio::io::duplex` where a test wants two ends
+/// of one stream.
+pub fn pair() -> (Stream, Stream) needs { task.All } fails { os.Error } {
+    let (a, b) = std.os.unix_pair() catch { std.os.Errno { code } => fail os.of(code) }
+    match (try opened(move a, "")) {
+        .Err(e) => {
+            std.os.close_quiet(move b)
+            fail e
+        }
+        .Ok(one) => match (try opened(move b, "")) {
+            .Ok(two) => (move one, move two),
+            .Err(e) => {
+                one.close()
+                fail e
+            }
+        }
+    }
+}
+
+/// `peer_addr()` as text; nothing for a Unix socket's.
+pub fn Stream.peer(s: Stream) -> str {
+    s.peer.clone()
+}
+
+/// The moment its reads and writes end at from now on, those already
+/// waiting excepted: `s.deadline(clock.after(os.secs(30)))`, or
+/// `clock.NEVER`. Before each read, it is `set_read_timeout`.
+pub fn Stream.deadline(s: Stream, until: u64) {
+    s.until.store(until, .Release)
+}
+
+/// `tcp.set_nodelay(on)`. std turns it on for whatever connects or is taken,
+/// where the system and tokio leave it off: off again, a small write waits
+/// until the peer has what was written before it.
+pub fn Stream.set_nodelay(s: Stream, on: bool) needs { task.All } fails { os.Error } {
+    std.os.set_option(s.fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, if on { 1 } else { 0 }) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+pub fn Stream.raw_fd(s: Stream) -> i32 {
+    s.fd.borrow().raw_fd()
+}
+
+/// What is there now, 0 at its end; `WouldBlock` when nothing is.
+pub fn Stream.try_read(s: Stream, mut buf: [u8]) -> u64 needs { task.All } fails { os.Error } {
+    if s.secured.is_empty() {
+        return std.os.recv(s.fd, mut buf) catch { std.os.Errno { code } => fail os.of(code) }
+    }
+    // (the lock's closure may not fill `buf` itself)
+    let most = buf.len()
+    let got = s.secured[0].with({ mut t => try t.read(s.fd, most) })
+    std.slice.copy_bytes(mut buf, got?)
+}
+
+/// `read` in a `select`.
+pub fn Stream.poll_read(s: Stream, mut w: task.Wait, mut buf: [u8]) -> Option<Result<u64, os.Error>> needs { task.All } {
+    match (try s.try_read(mut buf)) {
+        .Ok(n) => .Some(.Ok(n)),
+        .Err(e) => if e.kind is .WouldBlock {
+            w.readable(s.raw_fd())
+            .None
+        } else {
+            .Some(.Err(e))
+        }
+    }
+}
+
+/// `read(&mut buf).await`: at least one byte, or 0 at its end.
+pub fn Stream.read(s: Stream, mut buf: [u8]) -> u64 needs { task.All } fails { os.Error } {
+    loop {
+        match (try s.try_read(mut buf)) {
+            .Ok(n) => return n,
+            .Err(e) => if !(e.kind is .WouldBlock) {
+                fail e
+            }
+        }
+        ready(s.raw_fd(), false, s.until.load(.Acquire))?
+    }
+}
+
+/// `read_exact(&mut buf).await`.
+pub fn Stream.read_exact(s: Stream, mut buf: [u8]) needs { task.All } fails { os.Error } {
+    let at = 0u64
+    let end = buf.len()
+    while at < end {
+        let n = s.read(mut buf[at..end])?
+        if n == 0 {
+            fail os.error(.UnexpectedEof, "failed to fill whole buffer")
+        }
+        at += n
+    }
+}
+
+/// What goes out at once, maybe none of it (`WouldBlock`).
+pub fn Stream.try_write(s: Stream, bytes: [u8]) -> u64 needs { task.All } fails { os.Error } {
+    if s.secured.is_empty() {
+        return std.os.send(s.fd, bytes) catch { std.os.Errno { code } => fail os.of(code) }
+    }
+    let sent = s.secured[0].with({ mut t => try t.write(s.fd, bytes) })
+    sent?
+}
+
+/// Nothing sealed waits any more: false while some does.
+fn Stream.flushed(s: Stream) -> bool needs { task.All } fails { os.Error } {
+    if s.secured.is_empty() {
+        return true
+    }
+    let went = s.secured[0].with({ mut t => try t.done(s.fd) })
+    went?
+}
+
+/// `write_all(bytes).await`.
+pub fn Stream.write_all(s: Stream, bytes: [u8]) needs { task.All } fails { os.Error } {
+    let at = 0u64
+    while at < bytes.len() {
+        match (try s.try_write(bytes[at..bytes.len()])) {
+            .Ok(n) => at += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    fail e
+                }
+                ready(s.raw_fd(), true, s.until.load(.Acquire))?
+            }
+        }
+    }
+    while !s.flushed()? {
+        ready(s.raw_fd(), true, s.until.load(.Acquire))?
+    }
+}
+
+/// Both ways at once, for a peer that answers before it has all: sends
+/// `out` from `at` on, as far as it goes, until something was read (how
+/// much, 0 at its end) or, with `sending`, until all is sent (None). A peer
+/// that takes no more is no error here: `at` is then past `out`'s end.
+pub fn Stream.exchange(s: Stream, mut buf: [u8], out: [u8], mut at: u64, sending: bool) -> Option<u64> needs { task.All } fails { os.Error } {
+    let taken = true
+    loop {
+        while taken && at < out.len() {
+            match (try s.try_write(out[at..out.len()])) {
+                .Ok(n) => at += n,
+                .Err(e) => if e.kind is .WouldBlock {
+                    break
+                } else {
+                    taken = false
+                }
+            }
+        }
+        let more = taken && at < out.len()
+        if taken && !more {
+            match (try s.flushed()) {
+                .Ok(all) => more = !all,
+                .Err(_) => taken = false,
+            }
+        }
+        if !taken {
+            at = out.len() + 1
+        }
+        if sending && !more {
+            return .None
+        }
+        match (try s.try_read(mut buf)) {
+            .Ok(n) => return .Some(n),
+            .Err(e) => if !(e.kind is .WouldBlock) {
+                fail e
+            }
+        }
+        let fds = [(s.raw_fd(), false)].to_vec()
+        if more {
+            fds.push((s.raw_fd(), true))
+        }
+        match task.any_ready(fds, s.until.load(.Acquire)) {
+            .Ready => {}
+            .Late => fail os.of(std.os.ETIMEDOUT),
+            .Cancelled => fail cancelled(),
+        }
+    }
+}
+
+/// The socket's own bytes, whatever it carries: for its handshake.
+fn Stream.read_raw(s: Stream, mut buf: [u8]) -> u64 needs { task.All } fails { os.Error } {
+    loop {
+        match (try std.os.recv(s.fd, mut buf)) {
+            .Ok(n) => return n,
+            .Err(std.os.Errno { code }) => if !(os.of(code).kind is .WouldBlock) {
+                fail os.of(code)
+            }
+        }
+        ready(s.raw_fd(), false, s.until.load(.Acquire))?
+    }
+}
+
+fn Stream.write_raw(s: Stream, bytes: [u8]) needs { task.All } fails { os.Error } {
+    let at = 0u64
+    while at < bytes.len() {
+        match (try std.os.send(s.fd, bytes[at..bytes.len()])) {
+            .Ok(n) => at += n,
+            .Err(std.os.Errno { code }) => {
+                if !(os.of(code).kind is .WouldBlock) {
+                    fail os.of(code)
+                }
+                ready(s.raw_fd(), true, s.until.load(.Acquire))?
+            }
+        }
+    }
+}
+
+/// `shutdown().await`: its peer reads the end; it may still be read. (Of an
+/// encrypted one only the socket's: TLS' own end comes with `close`.)
+pub fn Stream.shutdown_write(s: Stream) needs { task.All } fails { os.Error } {
+    std.os.shutdown_write(s.fd) catch { std.os.Errno { code } => fail os.of(code) }
+}
+
+/// `shutdown(Shutdown::Both)`: ends it for whoever still reads or writes it.
+pub fn Stream.shutdown(s: Stream) needs { task.All } {
+    let _ = try std.os.Libc.shutdown(s.raw_fd(), 2)
+}
+
+/// `drop(s)`.
+pub fn Stream.close(move s: Stream) needs { task.All } {
+    let Stream { fd, secured, .. } = move s
+    Vec.drain_with(move secured, { move m => std.sync.Mutex.into_inner(move m).free(fd) })
+    std.os.close_quiet(move fd)
+}

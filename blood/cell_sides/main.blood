@@ -1,0 +1,24 @@
+/// The ledger and the search index of the cell, whole, for a test that asks
+/// them and the Rust's own objects the same calls and compares every answer
+/// and every stored row (`test/sides.test.mjs`). Rust has no such build.
+namespace cell_sides
+
+fn on(move ev: worker.Event) -> worker.Answer needs { worker.Host } fails { base.Oops } {
+    let .Fetch { req: _, env: _, ctx: _ } = move ev else { fail base.oops("an event this build does not know") }
+    .Response(worker.Response.error("not found", 404)?)
+}
+
+@export("cell_worker")
+pub fn cell_worker() needs { worker.Host } {
+    worker.serve((), { _me, move ev => try on(ev) })
+}
+
+@export("LedgerCell")
+pub fn ledger_cell(ctx: u32, env: u32) needs { worker.Host } {
+    worker.serve(fragment.cell.ledger.LedgerCell.new(worker.State.given(ctx), worker.Env.given(env)), { me, move ev => try me.on(ev) })
+}
+
+@export("SearchIndexCell")
+pub fn search_index_cell(ctx: u32, env: u32) needs { worker.Host } {
+    worker.serve(fragment.cell.search_index.object.SearchIndexCell.new(worker.State.given(ctx), worker.Env.given(env)), { me, move ev => try me.on(ev) })
+}

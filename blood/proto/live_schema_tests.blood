@@ -1,0 +1,962 @@
+/// The two frames whose schemas are written by hand in the Rust (its
+/// `live::schema`), held to their decoders frame by frame. Blood has no
+/// schema generator, so `docs/wire/openapi.json`'s own schemas, which the
+/// Rust wrote (`cargo xtask wire`), are held here.
+namespace fragment.proto.live
+
+/// `docs/wire/openapi.json`'s `LiveIn` and `LiveOut` and what they name,
+/// less their descriptions.
+priv const SCHEMAS: str = r##"{
+ "Author": {
+  "oneOf": [
+   {
+    "const": "person",
+    "type": "string"
+   },
+   {
+    "const": "agent",
+    "type": "string"
+   },
+   {
+    "const": "code",
+    "type": "string"
+   },
+   {
+    "const": "platform",
+    "type": "string"
+   },
+   {
+    "const": "door",
+    "type": "string"
+   },
+   {
+    "const": "other",
+    "type": "string"
+   }
+  ],
+  "x-fragment-direction": "out",
+  "x-fragment-open": true
+ },
+ "ChannelRecord": {
+  "properties": {
+   "asker": {
+    "default": null,
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "at": {
+    "format": "int64",
+    "type": "integer"
+   },
+   "author": {
+    "anyOf": [
+     {
+      "$ref": "#/components/schemas/Author"
+     },
+     {
+      "type": "null"
+     }
+    ],
+    "default": null
+   },
+   "body": {},
+   "channel": {
+    "type": "string"
+   },
+   "kind": {
+    "type": "string"
+   },
+   "mandate": {
+    "default": null,
+    "type": [
+     "string",
+     "null"
+    ]
+   },
+   "principal": {
+    "type": "string"
+   },
+   "schedule": {
+    "default": null,
+    "format": "int64",
+    "type": [
+     "integer",
+     "null"
+    ]
+   },
+   "seq": {
+    "format": "int64",
+    "type": "integer"
+   }
+  },
+  "required": [
+   "channel",
+   "seq",
+   "at",
+   "principal",
+   "kind",
+   "body"
+  ],
+  "type": "object",
+  "x-fragment-direction": "out"
+ },
+ "ErrorCode": {
+  "oneOf": [
+   {
+    "const": "invalid_request",
+    "type": "string"
+   },
+   {
+    "const": "unauthenticated",
+    "type": "string"
+   },
+   {
+    "const": "forbidden",
+    "type": "string"
+   },
+   {
+    "const": "not_found",
+    "type": "string"
+   },
+   {
+    "const": "unknown_operation",
+    "type": "string"
+   },
+   {
+    "const": "no_code",
+    "type": "string"
+   },
+   {
+    "const": "already_exists",
+    "type": "string"
+   },
+   {
+    "const": "conflicting_body",
+    "type": "string"
+   },
+   {
+    "const": "conflict",
+    "type": "string"
+   },
+   {
+    "const": "too_large",
+    "type": "string"
+   },
+   {
+    "const": "app_failed",
+    "type": "string"
+   },
+   {
+    "const": "rate_limited",
+    "type": "string"
+   },
+   {
+    "const": "host_failed",
+    "type": "string"
+   },
+   {
+    "const": "upstream_failed",
+    "type": "string"
+   },
+   {
+    "const": "registry_unavailable",
+    "type": "string"
+   },
+   {
+    "const": "budget_used_up",
+    "type": "string"
+   },
+   {
+    "const": "storage_full",
+    "type": "string"
+   },
+   {
+    "const": "node_full",
+    "type": "string"
+   },
+   {
+    "const": "wont_wake",
+    "type": "string"
+   },
+   {
+    "const": "not_connected",
+    "type": "string"
+   },
+   {
+    "const": "schema_refused",
+    "type": "string"
+   },
+   {
+    "const": "deploying",
+    "type": "string"
+   }
+  ],
+  "x-fragment-direction": "out",
+  "x-fragment-open": true
+ },
+ "LiveIn": {
+  "oneOf": [
+   {
+    "additionalProperties": false,
+    "oneOf": [
+     {
+      "properties": {
+       "after": {
+        "type": "integer"
+       },
+       "last": {
+        "type": "null"
+       }
+      },
+      "required": [
+       "after"
+      ]
+     },
+     {
+      "properties": {
+       "after": {
+        "type": "null"
+       },
+       "last": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "last"
+      ]
+     }
+    ],
+    "properties": {
+     "after": {
+      "default": null,
+      "format": "int64",
+      "maximum": 9223372036854775807,
+      "minimum": -9223372036854775808,
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "channel": {
+      "type": "string"
+     },
+     "last": {
+      "default": null,
+      "format": "int64",
+      "maximum": 9223372036854775807,
+      "minimum": -9223372036854775808,
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "type": {
+      "const": "subscribe",
+      "type": "string"
+     }
+    },
+    "required": [
+     "type",
+     "channel"
+    ],
+    "type": "object"
+   },
+   {
+    "additionalProperties": false,
+    "properties": {
+     "channel": {
+      "type": "string"
+     },
+     "type": {
+      "const": "unsubscribe",
+      "type": "string"
+     }
+    },
+    "required": [
+     "type",
+     "channel"
+    ],
+    "type": "object"
+   },
+   {
+    "additionalProperties": false,
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "input": {
+      "default": null
+     },
+     "op": {
+      "type": "string"
+     },
+     "type": {
+      "const": "query",
+      "type": "string"
+     }
+    },
+    "required": [
+     "type",
+     "id",
+     "op"
+    ],
+    "type": "object"
+   },
+   {
+    "additionalProperties": false,
+    "properties": {
+     "data": {
+      "default": null
+     },
+     "type": {
+      "const": "presence",
+      "type": "string"
+     }
+    },
+    "required": [
+     "type"
+    ],
+    "type": "object"
+   },
+   {
+    "additionalProperties": false,
+    "properties": {
+     "type": {
+      "const": "ping",
+      "type": "string"
+     }
+    },
+    "required": [
+     "type"
+    ],
+    "type": "object"
+   }
+  ],
+  "x-fragment-direction": "in"
+ },
+ "LiveOut": {
+  "oneOf": [
+   {
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "inbox": {
+      "default": null,
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "limits": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/UploadLimits"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null
+     },
+     "platform": {
+      "type": "string"
+     },
+     "presence": {
+      "items": {
+       "$ref": "#/components/schemas/Present"
+      },
+      "type": "array"
+     },
+     "principal": {
+      "type": "string"
+     },
+     "role": {
+      "$ref": "#/components/schemas/Role"
+     },
+     "type": {
+      "const": "hello",
+      "type": "string"
+     }
+    },
+    "required": [
+     "type",
+     "id",
+     "principal",
+     "role",
+     "platform",
+     "presence"
+    ],
+    "type": "object"
+   },
+   {
+    "$ref": "#/components/schemas/ChannelRecord",
+    "properties": {
+     "type": {
+      "const": "record",
+      "type": "string"
+     }
+    },
+    "required": [
+     "type"
+    ],
+    "type": "object"
+   },
+   {
+    "properties": {
+     "channel": {
+      "type": "string"
+     },
+     "more": {
+      "type": "boolean"
+     },
+     "next": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "type": {
+      "const": "subscribed",
+      "type": "string"
+     }
+    },
+    "required": [
+     "type",
+     "channel",
+     "next",
+     "more"
+    ],
+    "type": "object"
+   },
+   {
+    "$ref": "#/components/schemas/Present",
+    "properties": {
+     "type": {
+      "const": "presence",
+      "type": "string"
+     }
+    },
+    "required": [
+     "type"
+    ],
+    "type": "object"
+   },
+   {
+    "properties": {
+     "at": {
+      "format": "int64",
+      "type": "integer"
+     },
+     "channel": {
+      "type": "string"
+     },
+     "principal": {
+      "type": "string"
+     },
+     "text": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "thinking": {
+      "default": null,
+      "format": "uint64",
+      "minimum": 0,
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "turn": {
+      "type": "string"
+     },
+     "type": {
+      "const": "draft",
+      "type": "string"
+     }
+    },
+    "required": [
+     "type",
+     "channel",
+     "principal",
+     "turn",
+     "text",
+     "at"
+    ],
+    "type": "object"
+   },
+   {
+    "properties": {
+     "op": {
+      "type": "string"
+     },
+     "type": {
+      "const": "changed",
+      "type": "string"
+     }
+    },
+    "required": [
+     "type",
+     "op"
+    ],
+    "type": "object"
+   },
+   {
+    "additionalProperties": false,
+    "oneOf": [
+     {
+      "properties": {
+       "error": {
+        "type": "null"
+       },
+       "message": {
+        "type": "null"
+       },
+       "status": {
+        "type": "null"
+       }
+      },
+      "required": [
+       "result"
+      ]
+     },
+     {
+      "anyOf": [
+       {
+        "properties": {
+         "error": {
+          "enum": [
+           "invalid_request"
+          ],
+          "x-fragment-open": true
+         },
+         "status": {
+          "const": 400
+         }
+        }
+       },
+       {
+        "properties": {
+         "error": {
+          "enum": [
+           "unauthenticated"
+          ],
+          "x-fragment-open": true
+         },
+         "status": {
+          "const": 401
+         }
+        }
+       },
+       {
+        "properties": {
+         "error": {
+          "enum": [
+           "budget_used_up"
+          ],
+          "x-fragment-open": true
+         },
+         "status": {
+          "const": 402
+         }
+        }
+       },
+       {
+        "properties": {
+         "error": {
+          "enum": [
+           "forbidden",
+           "not_connected"
+          ],
+          "x-fragment-open": true
+         },
+         "status": {
+          "const": 403
+         }
+        }
+       },
+       {
+        "properties": {
+         "error": {
+          "enum": [
+           "not_found",
+           "unknown_operation",
+           "no_code"
+          ],
+          "x-fragment-open": true
+         },
+         "status": {
+          "const": 404
+         }
+        }
+       },
+       {
+        "properties": {
+         "error": {
+          "enum": [
+           "already_exists",
+           "conflicting_body",
+           "conflict"
+          ],
+          "x-fragment-open": true
+         },
+         "status": {
+          "const": 409
+         }
+        }
+       },
+       {
+        "properties": {
+         "error": {
+          "enum": [
+           "too_large"
+          ],
+          "x-fragment-open": true
+         },
+         "status": {
+          "const": 413
+         }
+        }
+       },
+       {
+        "properties": {
+         "error": {
+          "enum": [
+           "app_failed"
+          ],
+          "x-fragment-open": true
+         },
+         "status": {
+          "const": 422
+         }
+        }
+       },
+       {
+        "properties": {
+         "error": {
+          "enum": [
+           "rate_limited"
+          ],
+          "x-fragment-open": true
+         },
+         "status": {
+          "const": 429
+         }
+        }
+       },
+       {
+        "properties": {
+         "error": {
+          "enum": [
+           "host_failed",
+           "schema_refused"
+          ],
+          "x-fragment-open": true
+         },
+         "status": {
+          "const": 500
+         }
+        }
+       },
+       {
+        "properties": {
+         "error": {
+          "enum": [
+           "upstream_failed"
+          ],
+          "x-fragment-open": true
+         },
+         "status": {
+          "const": 502
+         }
+        }
+       },
+       {
+        "properties": {
+         "error": {
+          "enum": [
+           "registry_unavailable",
+           "node_full",
+           "wont_wake",
+           "deploying"
+          ],
+          "x-fragment-open": true
+         },
+         "status": {
+          "const": 503
+         }
+        }
+       },
+       {
+        "properties": {
+         "error": {
+          "enum": [
+           "storage_full"
+          ],
+          "x-fragment-open": true
+         },
+         "status": {
+          "const": 507
+         }
+        }
+       }
+      ],
+      "properties": {
+       "message": {
+        "type": "string"
+       },
+       "result": false
+      },
+      "required": [
+       "error",
+       "message",
+       "status"
+      ],
+      "x-fragment-open": true
+     }
+    ],
+    "properties": {
+     "error": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/ErrorCode"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null
+     },
+     "id": {
+      "type": "string"
+     },
+     "message": {
+      "default": null,
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "result": {},
+     "status": {
+      "default": null,
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": [
+       "integer",
+       "null"
+      ]
+     },
+     "type": {
+      "const": "result",
+      "type": "string"
+     }
+    },
+    "required": [
+     "type",
+     "id"
+    ],
+    "type": "object"
+   },
+   {
+    "properties": {
+     "message": {
+      "type": "string"
+     },
+     "type": {
+      "const": "error",
+      "type": "string"
+     }
+    },
+    "required": [
+     "type",
+     "message"
+    ],
+    "type": "object"
+   },
+   {
+    "properties": {
+     "type": {
+      "const": "pong",
+      "type": "string"
+     }
+    },
+    "required": [
+     "type"
+    ],
+    "type": "object"
+   }
+  ],
+  "x-fragment-direction": "out",
+  "x-fragment-open": true
+ },
+ "Present": {
+  "properties": {
+   "data": true,
+   "id": {
+    "type": "string"
+   },
+   "principal": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "id",
+   "principal",
+   "data"
+  ],
+  "type": "object",
+  "x-fragment-direction": "out"
+ },
+ "Role": {
+  "enum": [
+   "public",
+   "viewer",
+   "editor",
+   "owner"
+  ],
+  "type": "string",
+  "x-fragment-direction": "out"
+ },
+ "UploadLimits": {
+  "properties": {
+   "filesPerMessage": {
+    "format": "uint32",
+    "minimum": 0,
+    "type": "integer"
+   },
+   "storePartBytes": {
+    "default": null,
+    "format": "uint64",
+    "minimum": 0,
+    "type": [
+     "integer",
+     "null"
+    ]
+   },
+   "uploadMaxBytes": {
+    "format": "uint64",
+    "minimum": 0,
+    "type": "integer"
+   }
+  },
+  "required": [
+   "uploadMaxBytes",
+   "filesPerMessage"
+  ],
+  "type": "object",
+  "x-fragment-direction": "out"
+ }
+}"##
+
+/// Whether `v` holds to `s`, as JSON Schema says, for the keywords
+/// these frames' schemas use: `$ref`, `type`, `const`, `enum`,
+/// `properties`, `required`, `additionalProperties`, `items`,
+/// `oneOf`, `anyOf` and the `true`/`false` schemas. Bounds (`format`,
+/// `minimum`, `maximum`) are not held here.
+priv fn holds(s: std.json.Value, v: std.json.Value, defs: std.json.Value) -> bool {
+    match s {
+        .Bool { value } => return value,
+        .Object { keys: _, values: _ } => {}
+        _ => base.broken<()>("${s.encode()} is no schema"),
+    }
+    if js.at(s, "$$ref") is .Str { value } {
+        let (_, name) = base.must(base.rsplit_once(value, "/"), "a ref names its schema")
+        if !holds(js.at(defs, name), v, defs) { return false }
+    }
+    let named = js.at(s, "type")
+    let typed = match named {
+        .Null => true,
+        .Str { value } => is_a(v, value),
+        _ => js.items(named).any({ t => is_a(v, text_of(t)) }),
+    }
+    if !typed { return false }
+    let fixed = js.at(s, "const")
+    if !fixed.is_null() && fixed != v { return false }
+    let listed = js.at(s, "enum")
+    if !listed.is_null() && !js.items(listed).any({ e => e == v }) { return false }
+    if v is .Object { keys: _, values: _ } {
+        for r in js.items(js.at(s, "required")) {
+            if v.get_view(text_of(r)).is_none() { return false }
+        }
+        let extra = js.at(s, "additionalProperties")
+        for (k, x) in js.members(v) {
+            let own = js.at(js.at(s, "properties"), k)
+            let held = if !own.is_null() { holds(own, x, defs) } else { extra.is_null() || holds(extra, x, defs) }
+            if !held { return false }
+        }
+    }
+    let items = js.at(s, "items")
+    if !items.is_null() && !js.items(v).all({ x => holds(items, x, defs) }) { return false }
+    let one = js.at(s, "oneOf")
+    if !one.is_null() && js.items(one).count({ b => holds(b, v, defs) }) != 1 { return false }
+    let any = js.at(s, "anyOf")
+    any.is_null() || js.items(any).any({ b => holds(b, v, defs) })
+}
+
+priv fn text_of(v: std.json.Value) -> str {
+    match v { .Str { value } => value.clone(), _ => base.broken("a name") }
+}
+
+priv fn is_a(v: std.json.Value, named: str) -> bool {
+    match (named, v) {
+        ("null", .Null) => true,
+        ("string", .Str { value: _ }) => true,
+        ("integer", .Number { value }) => !value.text.contains(".") && !value.text.contains("e"),
+        ("number", .Number { value: _ }) => true,
+        ("boolean", .Bool { value: _ }) => true,
+        ("object", .Object { keys: _, values: _ }) => true,
+        ("array", .List { items: _ }) => true,
+        _ => false,
+    }
+}
+
+/// Each frame holds to the schema exactly when its decoder takes it;
+/// both kinds are among them.
+priv fn agree<T: shape.Serde>(named: str, frames: [str]) {
+    let defs = base.sure(try js.parse(SCHEMAS), "the schemas are JSON")
+    let schema = js.at(defs, named)
+    let taken = 0u64
+    for text in frames {
+        let frame = base.sure(try js.parse(text), "a frame is JSON")
+        let decoded = (try shape.read<T>(frame)).is_ok()
+        assert holds(schema, frame, defs) == decoded // {frame}: its decoder takes or refuses it
+        if decoded { taken += 1 }
+    }
+    assert taken > 0 && taken < frames.len() // taken {taken} of {}
+}
+
+test "a subscribe names exactly one cursor as its decoder reads it" {
+    agree<LiveIn>("LiveIn", [
+        r#"{"type":"subscribe","channel":"chat","after":0}"#,
+        r#"{"type":"subscribe","channel":"chat","last":5}"#,
+        r#"{"type":"subscribe","channel":"chat","after":7,"last":null}"#,
+        r#"{"type":"subscribe","channel":"chat","after":null,"last":5}"#,
+        r#"{"type":"subscribe","channel":"chat"}"#,
+        r#"{"type":"subscribe","channel":"chat","after":7,"last":5}"#,
+        r#"{"type":"subscribe","channel":"chat","after":null}"#,
+        r#"{"type":"subscribe","channel":"chat","after":null,"last":null}"#,
+        r#"{"type":"subscribe","channel":"chat","after":7,"more":true}"#,
+        r#"{"type":"subscribe","after":7}"#,
+    ])
+}
+
+test "a result is a result or a refusal as its decoder reads it" {
+    agree<LiveOut>("LiveOut", [
+        r#"{"type":"result","id":"q1","result":{"n":1}}"#,
+        r#"{"type":"result","id":"q1","result":null}"#,
+        r#"{"type":"result","id":"q1","result":1,"error":null,"status":null}"#,
+        r#"{"type":"result","id":"q1","error":"not_found","message":"none","status":404}"#,
+        r#"{"type":"result","id":"q1","error":"deploying","message":"soon","status":503}"#,
+        r#"{"type":"result","id":"q1"}"#,
+        r#"{"type":"result","id":"q1","result":1,"error":"not_found","message":"none","status":404}"#,
+        r#"{"type":"result","id":"q1","error":"not_found","message":"none"}"#,
+        r#"{"type":"result","id":"q1","error":"not_found","message":"none","status":500}"#,
+        r#"{"type":"result","id":"q1","error":"not_found","message":"none","status":404,"result":null}"#,
+        r#"{"type":"result","id":"q1","error":"not_found","message":null,"status":404}"#,
+        r#"{"type":"result","id":"q1","result":1,"more":true}"#,
+    ])
+}

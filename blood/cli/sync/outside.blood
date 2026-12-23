@@ -1,0 +1,82 @@
+/// Paths outside sync: kept as they are, never sent, and never pulled over.
+namespace fragment.cli.sync.outside
+
+/// Something the scan did not take sits where the fragment has a file: a
+/// file outside sync (its .gitignore's), or what is not a regular file.
+/// Pulled over, it was lost (nothing of it is in git), so it stays as it
+/// is and outside sync: no journal row, so it is never sent nor its
+/// absence a deletion. The remote's bytes land beside it once per version
+/// (a copy of the same bytes there already is not written again): a
+/// conflict, reported each pass while both are there. The same bytes on
+/// both sides are nothing to report. Only a regular file is ever read,
+/// never through a link: a pipe waits forever for a writer, a device
+/// never ends.
+pub fn keep_unscanned(
+    ctx: fragment.cli.sync.conflicts.ConflictCtx,
+    listing: fragment.cli.sync.listing.Listing,
+    mut state: fragment.cli.sync.journal.SyncState,
+    mut report: fragment.cli.sync.report.Report,
+    mut recorded: Set<fragment.proto.RepoPath>,
+    path: fragment.proto.RepoPath,
+    target: str,
+) needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    if !recorded.insert(path.clone()) {
+        return
+    }
+    let _ = state.files.remove(path)
+    let git = ctx.storage.read_file(path.as_str(), listing.rev()) catch { e => fail fragment.cli.sync.SyncError.Cs(e) }
+    let bytes = ctx.blobs.resolve(git) catch { e => fail fragment.cli.sync.SyncError.blob(path.as_str(), e) }
+    if (try files.symlink_metadata(target)) is .Ok(md) && md.is_file() && holds(target, bytes) {
+        return
+    }
+    // a copy of these bytes beside it already: this version's was saved
+    let (stem, ext) = fragment.cli.sync.conflicts.parted(paths.file_name(target) ?? "", 1)
+    let (prefix, suffix) = ("$stem.conflict-", "-${ctx.writer_id}$ext")
+    let beside = match paths.parent(target) {
+        .Some(at) => files.read_dir(at) catch { _ => [] },
+        .None => [],
+    }
+    let saved = beside.any({ e => e.name.starts_with(prefix) && e.name.ends_with(suffix) && e.kind is .File && holds(e.path, bytes) })
+    let kept = "a file outside sync is here, kept"
+    if saved {
+        report.conflicts.push("$path ($kept; remote copy beside it: $stem.conflict-…$ext)")
+        return
+    }
+    match fragment.cli.sync.conflicts.save_copy(ctx.dir, path, ctx.writer_id, fragment.cli.sync.conflicts.epoch_s(), bytes)? {
+        .Ok(copy) => report.conflicts.push("$path ($kept; remote copy: $copy)"),
+        .Err(why) => report.conflicts.push("$path ($kept; remote copy not saved, $why; it is in git history)"),
+    }
+}
+
+/// Whether the file at `path` can be read and is these bytes.
+priv fn holds(path: str, bytes: [u8]) -> bool needs { fcli.All } {
+    (try files.read(path)) is .Ok(here) && here == bytes
+}
+
+/// A synced path the scan no longer takes stands for a deletion only when
+/// nothing at all is there. Anything else (a `.gitignore`d file, what is
+/// not a regular file, a path through a symlinked folder, which the scan
+/// never follows) is outside sync: its journal row is dropped here, before
+/// any plan reads it, so it is never sent, its absence never deletes the
+/// fragment's copy, and a pull keeps it (`keep_unscanned`). The paths, for
+/// the report.
+pub fn drop_outside_sync(dir: str, local: sorted.Map<fragment.proto.RepoPath, fragment.cli.sync.scan.LocalFile>, mut state: fragment.cli.sync.journal.SyncState) -> Vec<fragment.proto.RepoPath> needs { fcli.All } fails { fragment.cli.sync.SyncError } {
+    let outside: Vec<fragment.proto.RepoPath> = []
+    for path in state.files.keys() {
+        if local.contains(path) {
+            continue
+        }
+        let gone = match fragment.cli.sync.folder.place(dir, path)? {
+            .Some(at) => fragment.cli.sync.folder.vacant(at)?,
+            .None => false,
+        }
+        if !gone {
+            outside.push(path.clone())
+        }
+    }
+    for path in outside {
+        let _ = state.files.remove(path)
+    }
+    outside
+}
+

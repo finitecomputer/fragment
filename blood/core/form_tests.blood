@@ -1,0 +1,46 @@
+namespace fragment.core.form
+
+priv const SESSION: str = "5f2a3a8e0f4c1d9b7a6e5d4c3b2a19087f6e5d4c3b2a19087f6e5d4c3b2a1908"
+priv const T: i64 = 1_790_000_000_000
+
+test "a token is good from the delay until it is stale" {
+    let token = issue(SESSION, "share:chat.paul", T)
+    assert (try check(SESSION, "share:chat.paul", token, T + DELAY_MS)).is_ok()
+    assert (try check(SESSION, "share:chat.paul", token, T + MAX_AGE_MS)).is_ok()
+    assert base.refusal((try check(SESSION, "share:chat.paul", token, T + DELAY_MS - 1))) == Refused.TooSoon
+    assert base.refusal((try check(SESSION, "share:chat.paul", token, T))) == Refused.TooSoon
+    assert base.refusal((try check(SESSION, "share:chat.paul", token, T + MAX_AGE_MS + 1))) == Refused.Stale
+}
+
+test "another session purpose or time is refused" {
+    let token = issue(SESSION, "share:chat.paul", T)
+    let later = T + DELAY_MS
+    let other = SESSION.replace("5", "6")
+    assert base.refusal((try check(other, "share:chat.paul", token, later))) == Refused.NotThisForm
+    assert base.refusal((try check(SESSION, "consent:chat.paul", token, later))) == Refused.NotThisForm
+    assert base.refusal((try check(SESSION, "share:todo.paul", token, later))) == Refused.NotThisForm
+    // an earlier time, to skip the delay, breaks the MAC
+    let sig = base.must(base.split_once(token, "."), "it is there").1
+    assert base.refusal((try check(SESSION, "share:chat.paul", "${T - DELAY_MS}.$sig", T))) == Refused.NotThisForm
+}
+
+test "a malformed token is refused never a panic" {
+    let good = issue(SESSION, "p", T)
+    let sig = base.must(base.split_once(good, "."), "it is there").1
+    for bad in ["", ".", "x", "123", "123.", ".abc", "-5.$sig", "+5.$sig", "1e3.$sig", "$T.${sig[..63]}", "$T.${sig[..63]}g", "99999999999999999999.$sig"] {
+        assert base.refusal((try check(SESSION, "p", bad, T + DELAY_MS))) == Refused.Malformed // {bad:?}
+    }
+}
+
+/// Blood's own: the tokens as crates/core/src/form.rs makes them (printed
+/// by it on 2026-12-23): a page drawn by one is good at the other.
+test "a token is the Rusts to the byte" {
+    assert issue("5f2a", "share:bees", 1800000000000) == "1800000000000.adeedef184a04c53326fe141a9c8d58a419f6911047d57e17e0220421e6622ef"
+    assert issue("5f2a", "share:bees", 0) == "0.8bdf51e99a499580a49795eee420473008d82b7e2f4b171b52ef90699c9f7370"
+    assert issue("5f2a", "é\n1", 1800000000000) == "1800000000000.2c5db96077c61e40685963c0b390514c2410238922f30be3539c19ce167e1eef"
+    assert issue("5f2a", "é\n1", 0) == "0.adc9e9c3ed75621a20597a180e4d8b33f886328f0062e523dde2003aa205629a"
+    assert issue("é", "share:bees", 1800000000000) == "1800000000000.0a52970a5029f9592be9846b4ef015965fd059782e7f03689307386004823094"
+    assert issue("é", "share:bees", 0) == "0.a7f0849529e8c1ad2cb21ab649b289067f96da6d98dc208bfa41050f193c9c26"
+    assert issue("é", "é\n1", 1800000000000) == "1800000000000.473e47c748ba92df2ab52f2b35c84b4bd3c093698b7d21f551efc3cb276e8973"
+    assert issue("é", "é\n1", 0) == "0.4eca5cc16ec5cbeef761589ce89bcb671e5742498e6ad7d9d6f49ecd7be79d0a"
+}

@@ -1,0 +1,929 @@
+/// A deleted fragment's end (docs/api.md, `DELETE /api/f/{name}`). The
+/// delete ends the life in one synchronous step and answers once one round
+/// of its members' lists has been told (`INDEX_FLUSH_MAX`, its owner's
+/// first). What it leaves (the rest of those lists, the app facet's
+/// database, the blobs) the alarm cleans after, each part idempotent and
+/// retried with a backoff, so a delete answers as soon at `MEMBERS_MAX`
+/// members as at one. Telling 1000 lists in turn before answering took
+/// 300 s on the e2e preview (2026-10-06), and the delete then wiped the
+/// outbox that held any it failed to tell.
+///
+/// The ended life's rows live in tables of their own: the ended lives
+/// (one row each, until all is cleaned), the lists each has still to
+/// tell, its repo, and an agent fragment's agent (its `host` none
+/// once that runs it no more), `migrate::FRAGMENT.kept` (crates/core/
+/// migrations/fragment). The delete keeps them while it drops the life's
+/// own and makes them again empty, as the life's steps made them
+/// (`migrate::remake`): the name is free at once, and a life made again
+/// meanwhile is untouched by the old one's cleanup (each list's change
+/// names its incarnation, and a list keeps the newer life's row). Once nothing is
+/// left to clean, with no life or claim, the object's storage goes whole
+/// (`deleteAll`).
+///
+/// **An agent fragment's agent goes with it.** Its life's end records its
+/// agent (`ended_agents`): the alarm has its host run it no more (its
+/// computer's `computer/unassign`, naming that agent, so a life made again
+/// under the name and assigned meanwhile keeps its place, the owner's pages
+/// told; the platform's runtime object deletes what it kept of it) and the
+/// registry name it by the fragment no more (`ForgetAgent`). Until
+/// then a deleted agent stayed on its computer: in its owner's agents, a
+/// chat's @ roster and Settings, counted in the computer's cap, its guest
+/// still running it. A computer gone (its owner's wipe) is done, as an
+/// agent unassigned already is (`fragment_core::ended::agent_left`).
+///
+/// **Its code.storage repo goes with it** (Paul, 2026-11-18: a delete is
+/// when the files are really gone). Its end records the repo beside it
+/// (`ended_repos`), which the alarm deletes with the rest, retried as the
+/// rest are: the life is cleaned up only once its repo is gone too. A name made again before that delete gets a
+/// fresh repo of its own (`fragment_core::codestorage::repo_name`), so
+/// the delete never reaches it. A blessed fragment's repo is made at its
+/// first file (`seed::Making::SeedsLater`): one whose life ended while
+/// code.storage made it is recorded by that seed (`end_repo_of_no_life`).
+///
+/// A repo named by its owner (a life made before repos were named by its
+/// key, 2026-11-18) goes as one named by its life's key does: no release
+/// that names repos so can be rolled back to, so nothing makes that name
+/// again (FIN-538). One a delete left before this release waits for a sweep
+/// (FIN-540; docs/technical-debt-ledger.md). Nor does a delete reach copies
+/// an agent's computer synced, or exports people downloaded.
+///
+/// **A SimpleX connector's door goes with it.** Its end records its door
+/// (`ended_doors`, Fragment step 13), which the alarm ends (cell/door.mjs
+/// `/door/end`: its container, its saves in the bucket, its object's
+/// storage), retried as the rest are. A life that installs other code is
+/// no door from then on and records its door the same way (plane.rs). A
+/// name made again is another life, so another door, never this one.
+///
+/// A wipe's end of a life (`end_life_wiped`: docs/api.md, Operators) is the
+/// same end, its repo recorded however it is named (a wiped person never
+/// makes the name again), and no agent recorded: the wipe empties the
+/// computer before (its `computer` step) and the registry's rows after
+/// (`registry`). An agent on the platform is recorded all the same: its
+/// runtime object is no step of the wipe's.
+///
+/// **A try that fails** is told apart (`fragment_core::ended`): a part
+/// already gone is done (a repo code.storage says is gone, or was never
+/// there); a refusal the same call cannot pass is held at once; anything
+/// else is tried again, backing off, until `TRIES_MAX` failed tries hold
+/// it. A held part is tried daily, and by each wipe call. Each part's last
+/// error is kept (`ended_errors`) and named: the `ended` lever and a
+/// wipe's report say what is left of each life and why, so a cleanup that
+/// cannot finish says so instead of "still cleaning" (p5, 2026-10-08: a
+/// wipe waited on its person's own lists, which refused every change, and
+/// nothing said so).
+///
+/// **A wipe never waits on the lists it empties.** A wipe's `wipe/end`
+/// names the wiped person and their agents; their lists are emptied by the
+/// wipe's `lists` step, after this one, and take nothing after (principal.rs,
+/// wiped). Their rows here are dropped once tried: a list of theirs that
+/// refuses every change (one from before its table had a column master
+/// writes) holds no wipe.
+namespace fragment.cell.ended
+
+/// The parts of an ended life whose last error `ended_errors` keeps.
+priv const PART_LISTS: str = "lists"
+priv const PART_STORED: str = "stored"
+priv const PART_REPO: str = "repo"
+priv const PART_AGENT: str = "agent"
+priv const PART_DOOR: str = "door"
+
+/// Each ended life, oldest first, and what it has left: its lists still to
+/// tell, its app's database or blobs (`stored`), its repo (`repos`), its
+/// agent (`agents`), its door (`doors`; none where `ended_doors` is not,
+/// `doors_table`), the most failed tries of a part left (`tries`), and the
+/// last error of a part left (`part: error`). `attempts` is the stored
+/// part's own count.
+priv fn lives_left(doors_table: bool) -> str {
+    let (doors, door_tries, door_error) = match doors_table {
+        true => (
+            "(SELECT COUNT(*) FROM ended_doors d WHERE d.incarnation = e.incarnation)",
+            "(SELECT COALESCE(MAX(d.attempts), 0) FROM ended_doors d WHERE d.incarnation = e.incarnation)",
+            "OR (x.part = 'door' AND EXISTS (SELECT 1 FROM ended_doors d WHERE d.incarnation = e.incarnation))",
+        ),
+        false => ("0", "0", ""),
+    }
+    "SELECT e.incarnation, e.name, e.stored, e.attempts,
+  (SELECT COUNT(*) FROM ended_index i WHERE i.incarnation = e.incarnation) AS lists,
+  (SELECT COUNT(*) FROM ended_repos r WHERE r.incarnation = e.incarnation) AS repos,
+  (SELECT COUNT(*) FROM ended_agents a WHERE a.incarnation = e.incarnation) AS agents,
+  $doors AS doors,
+  MAX(CASE WHEN e.stored = 1 THEN e.attempts ELSE 0 END,
+      (SELECT COALESCE(MAX(i.attempts), 0) FROM ended_index i WHERE i.incarnation = e.incarnation),
+      (SELECT COALESCE(MAX(r.attempts), 0) FROM ended_repos r WHERE r.incarnation = e.incarnation),
+      (SELECT COALESCE(MAX(a.attempts), 0) FROM ended_agents a WHERE a.incarnation = e.incarnation),
+      $door_tries) AS tries,
+  (SELECT x.part || ': ' || x.error FROM ended_errors x WHERE x.incarnation = e.incarnation AND (
+      (x.part = 'stored' AND e.stored = 1)
+      OR (x.part = 'lists' AND EXISTS (SELECT 1 FROM ended_index i WHERE i.incarnation = e.incarnation))
+      OR (x.part = 'repo' AND EXISTS (SELECT 1 FROM ended_repos r WHERE r.incarnation = e.incarnation))
+      OR (x.part = 'agent' AND EXISTS (SELECT 1 FROM ended_agents a WHERE a.incarnation = e.incarnation))
+      $door_error)
+    ORDER BY x.at DESC LIMIT 1) AS error
+FROM ended e ORDER BY e.incarnation"
+}
+
+/// Ended lives one pass clears the storage of.
+priv const CLEARED_PER_PASS: i64 = 4
+/// Pages of blobs (R2's, up to 1000 keys each) one pass deletes of one life.
+priv const BLOB_PAGES_PER_PASS: u64 = 10
+/// Ended lives' repos one pass deletes (one code.storage call each).
+priv const REPOS_PER_PASS: i64 = 4
+/// Ended lives' agents one pass takes off their computers and out of the
+/// registry's names (two calls each, at most).
+priv const AGENTS_PER_PASS: i64 = 4
+/// Ended connectors' doors one pass ends (one call each).
+priv const DOORS_PER_PASS: i64 = 4
+
+/// A life a delete ended: whose list it tells first, and its npub (what
+/// the registry's rows of it name: its requests for access).
+pub struct Ended {
+    pub owner: str,
+    pub life: str,
+}
+
+/// A list an ended life has still to tell.
+@derive(std.Json, shape.Serde)
+priv struct Untold {
+    priv incarnation: i64,
+    priv principal: str,
+    priv version: i64,
+    priv attempts: i64,
+    priv name: str,
+}
+
+/// An ended life's repo, still to delete.
+@derive(std.Json, shape.Serde)
+priv struct EndedRepo {
+    priv incarnation: i64,
+    priv repo: str,
+    priv attempts: i64,
+}
+
+/// An ended connector's door, still to end.
+@derive(std.Json, shape.Serde)
+priv struct EndedDoor {
+    priv incarnation: i64,
+    priv door: str,
+    priv attempts: i64,
+}
+
+/// An ended life's agent, still to leave its host (`host`, none once it
+/// has) and the registry's names.
+@derive(std.Json, shape.Serde)
+priv struct EndedAgent {
+    priv incarnation: i64,
+    priv identity: str,
+    priv host: Option<str>,
+    priv attempts: i64,
+    priv name: str,
+}
+
+/// An ended life whose facet's database or blobs are still to go.
+@derive(std.Json, shape.Serde)
+priv struct Stored {
+    priv incarnation: i64,
+    priv name: str,
+    priv npub: str,
+    priv facet: str,
+    priv attempts: i64,
+    /// It may have written its search index (searchable.rs).
+    priv search: i64,
+}
+
+/// Ends this life in one synchronous step, with no await: a crash
+/// leaves the life whole, or ended with all its cleanup recorded, and
+/// a delete asked again after an error records nothing twice.
+/// Records what the alarm cleans after (its repo, and an agent
+/// fragment's agent, among it), stops the app, closes the sockets, and
+/// drops the life's tables, made again empty.
+pub fn fragment.cell.fragment.FragmentCell.end_life(me: fragment.cell.fragment.FragmentCell) -> Ended needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.end(fragment.core.ended.End.Delete)?
+}
+
+/// A wipe's end of this life (docs/api.md, Operators): `end_life`, with
+/// no agent recorded, as the wipe empties its computer and the
+/// registry's names itself; but one on the platform, whose runtime
+/// object the wipe does not reach.
+pub fn fragment.cell.fragment.FragmentCell.end_life_wiped(me: fragment.cell.fragment.FragmentCell) -> Ended needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.end(fragment.core.ended.End.Wipe)?
+}
+
+/// `end_life`, its agent recorded to leave its computer and the
+/// registry's names (a delete's), or not (a wipe's, which empties
+/// both), and its repo recorded.
+priv fn fragment.cell.fragment.FragmentCell.end(me: fragment.cell.fragment.FragmentCell, by: fragment.core.ended.End) -> Ended needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let got = me.metas([
+        fragment.cell.fragment.MetaKey.Name,
+        fragment.cell.fragment.MetaKey.CreatedAt,
+        fragment.cell.fragment.MetaKey.Owner,
+        fragment.cell.fragment.MetaKey.Npub,
+        fragment.cell.fragment.MetaKey.IndexVersion,
+        fragment.cell.fragment.MetaKey.AgentIdentity,
+        fragment.cell.fragment.MetaKey.Host,
+        fragment.cell.fragment.MetaKey.Search,
+        fragment.cell.fragment.MetaKey.Repo,
+        fragment.cell.fragment.MetaKey.DoorTemplate,
+    ])?
+    let name = got[0].clone() ?? fail fragment.cell.fragment.missing(fragment.cell.fragment.MetaKey.Name)
+    let incarnation = got[1].clone().and_then({ move c => nums.read_i64(c) }) ?? fail fragment.cell.fragment.missing(fragment.cell.fragment.MetaKey.CreatedAt)
+    let owner = got[2].clone() ?? fail fragment.cell.fragment.missing(fragment.cell.fragment.MetaKey.Owner)
+    let npub = got[3].clone() ?? fail fragment.cell.fragment.missing(fragment.cell.fragment.MetaKey.Npub)
+    let (host, search, repo) = (got[6].clone(), got[7].clone(), got[8].clone())
+    // a SimpleX connector's door, ended by the alarm (`clear_doors`)
+    let door: Option<str> = if got[9] == .Some(fragment.core.door.SIMPLEX) { fragment.core.door.door_id(name, npub) } else { .None }
+    // newer than every change this life sent: each list takes it
+    let version = (got[4].clone().and_then({ move v => nums.read_i64(v) }) ?? 0) + 1
+    let facet = me.app_facet()?
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    me.exec(
+        "INSERT INTO ended (incarnation, name, npub, facet, ended_at, next_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (incarnation) DO NOTHING",
+        [.Integer(incarnation), name.bound(), npub.bound(), facet.bound(), now.clone(), now.clone()],
+    )?
+    // its search index, if it may have written one, ends with it
+    // (searchable.rs); recorded where step 5 made the column (an object
+    // that refuses its schema still ends, its tables as they are)
+    if search.is_some() && me.ended_records_search()? {
+        me.exec("UPDATE ended SET search = 1 WHERE incarnation = ?", [.Integer(incarnation)])?
+    }
+    if door is .Some(door) {
+        me.door_ends(incarnation, door)?
+    }
+    // every member's list, and any a change still waits for (a member
+    // removed whose list was not told yet)
+    me.exec(
+        "INSERT INTO ended_index (incarnation, principal, version, next_at)
+         SELECT ?, principal, ?, ? FROM (SELECT principal FROM members UNION SELECT principal FROM index_outbox) WHERE true
+         ON CONFLICT (incarnation, principal) DO NOTHING",
+        [.Integer(incarnation), .Integer(version), now],
+    )?
+    // its repo, deleted by the alarm, however it is named; a life whose
+    // repo was not made (a blessed fragment's, made at its first file:
+    // `seed::Making::SeedsLater`) records none here, and its seed
+    // records one it makes after (`end_repo_of_no_life`)
+    if repo is .Some(repo) {
+        assert !repo.is_empty() // a made repo has a name
+        me.exec(
+            "INSERT INTO ended_repos (incarnation, repo, next_at) VALUES (?, ?, ?) ON CONFLICT (incarnation) DO NOTHING",
+            [.Integer(incarnation), repo.bound(), .Integer(fragment.cell.js.now_ms())],
+        )?
+    }
+    // an agent fragment's agent, whose key was this life's alone: it
+    // ran on its host, its owner's computer (decision 13), its own, or
+    // the platform, named while it is assigned. Unassigned since, that
+    // computer is asked all the same (a no-op): nothing else reaches
+    // its row once this life is gone. A wipe empties its computer and
+    // the registry's names itself, never what the platform kept
+    let platform = host == .Some(fragment.core.host.PLATFORM)
+    // Its own computer, named its host from its making (runs_on.rs
+    // `own`), ends with it on a delete and a wipe alike (Paul,
+    // 2026-11-23: a delete deletes its computer and its files at once),
+    // though its making stopped short of the assign that named its agent
+    // (whose identity is its key's): a wipe's computer step knows only
+    // the agents the registry names
+    let own = host == .Some(fragment.core.computer.which.default_computer_of(npub))
+    let named = got[5].clone()
+    let identity: Option<str> = match by {
+        .Delete => if named.is_none() && own { .Some(npub.clone()) } else { named },
+        .Wipe => if own { .Some(npub.clone()) } else if platform { named } else { .None },
+    }
+    if identity is .Some(identity) {
+        let host = host ?? fragment.core.computer.which.default_computer_of(owner)
+        me.exec(
+            "INSERT INTO ended_agents (incarnation, identity, host, next_at) VALUES (?, ?, ?, ?) ON CONFLICT (incarnation) DO NOTHING",
+            [.Integer(incarnation), identity.bound(), host.bound(), .Integer(fragment.cell.js.now_ms())],
+        )?
+    }
+    // its database goes with the alarm; nothing runs in it from now
+    if (try fragment.cell.js.abort_app_facet(me.raw, facet, "the fragment was deleted")) is .Err(e) {
+        worker.console_warn("$name: stopping the app facet $facet: ${fragment.cell.error.named(e.code)}")
+    }
+    for ws in me.state.get_websockets() {
+        let _ = try ws.close(.Some(4004), .Some("the fragment was deleted"))
+    }
+    fragment.cell.schema.remake(me.sql(), fragment.core.migrate.FRAGMENT)?
+    // its open request count, held in memory, ends with it (the stored
+    // one names its life, which no later life counts: meter.rs)
+    me.meter_open.set(.Some(.None))
+    assert me.meta(fragment.cell.fragment.MetaKey.CreatedAt)?.is_none() // an ended life leaves no fragment
+    assert me.ended_repo_rows(incarnation)? == (if repo.is_some() { 1 } else { 0 }) // the ended life's repo, if it goes, is recorded beside it
+    Ended { owner, life: npub }
+}
+
+priv fn fragment.cell.fragment.FragmentCell.ended_repo_rows(me: fragment.cell.fragment.FragmentCell, incarnation: i64) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT COUNT(*) AS n FROM ended_repos WHERE incarnation = ?", [.Integer(incarnation)])?
+    let .Some(row) = seq.first(rows) else { fail fragment.cell.error.CellError.host("COUNT answered no row") }
+    js.at(row, "n").as_u64() ?? fail fragment.cell.error.CellError.host("COUNT answered no row")
+}
+
+/// A repo a seed made for the life `life`, which ended while
+/// code.storage made it (publish.rs `seed_step`): its end recorded no
+/// repo, so this records it for the alarm to delete, as an end records
+/// one (`ended.repo-of-no-life`), in one synchronous step. The repo is
+/// that life's alone (named by its key): no life made since has it.
+/// Its life's row, if already cleaned up and forgotten, is made again
+/// with nothing left but the repo, so the object's storage is kept
+/// (`forget_ended`) and a wipe waits for it.
+pub fn fragment.cell.fragment.FragmentCell.end_repo_of_no_life(me: fragment.cell.fragment.FragmentCell, life: i64, name: str, repo: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert !repo.is_empty() // a made repo has a name
+    assert me.meta(fragment.cell.fragment.MetaKey.CreatedAt)?.and_then({ move at => nums.read_i64(at) }) != .Some(life) // only an ended life's repo is recorded as one of no life
+    let (inc, now) = (worker.SqlStorageValue.Integer(life), worker.SqlStorageValue.Integer(fragment.cell.js.now_ms()))
+    me.exec(
+        "INSERT INTO ended (incarnation, name, npub, facet, ended_at, stored, next_at) VALUES (?, ?, '', '', ?, 0, ?) ON CONFLICT (incarnation) DO NOTHING",
+        [inc.clone(), name.bound(), now.clone(), now.clone()],
+    )?
+    me.exec("INSERT INTO ended_repos (incarnation, repo, next_at) VALUES (?, ?, ?) ON CONFLICT (incarnation) DO NOTHING", [inc, repo.bound(), now])?
+    assert me.ended_repo_rows(life)? == 1 // the ended life's repo is recorded
+    worker.console_log(shape.text(js.obj([
+        ("event", js.text("ended.repo-of-no-life")),
+        ("fragment", shape.of(name)),
+        ("repo", shape.of(repo)),
+        ("incarnation", shape.of(life)),
+    ])))
+    me.schedule()?
+}
+
+/// How many ended lives this object has still to clean up (a wipe asks:
+/// its fragments are cleaned once none is left).
+pub fn fragment.cell.fragment.FragmentCell.ended_left(me: fragment.cell.fragment.FragmentCell) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.count("SELECT COUNT(*) AS n FROM ended")?
+}
+
+/// When an ended life's cleanup is next due, if one has any left.
+pub fn fragment.cell.fragment.FragmentCell.ended_due_at(me: fragment.cell.fragment.FragmentCell) -> Option<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let doors = if me.ended_records_doors()? { " UNION ALL SELECT MIN(next_at) FROM ended_doors" } else { "" }
+    let rows = me.rows(
+        "SELECT MIN(at) AS at FROM (SELECT MIN(next_at) AS at FROM ended_index UNION ALL SELECT MIN(next_at) FROM ended WHERE stored = 1
+           UNION ALL SELECT MIN(next_at) FROM ended_repos UNION ALL SELECT MIN(next_at) FROM ended_agents$doors)",
+        [],
+    )?
+    match seq.first(rows) {
+        .Some(r) => js.at(r, "at").as_i64(),
+        .None => .None,
+    }
+}
+
+/// The alarm's part: tells a batch of lists, clears what storage is
+/// due, takes the agents off their computers, and forgets each life
+/// with nothing left. Nothing here fails the alarm: what fails waits,
+/// doubling, and is tried again, until it is held
+/// (`fragment_core::ended`).
+pub fn fragment.cell.fragment.FragmentCell.drain_ended(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    me.tell_ended(.None)
+    me.clear_ended()
+    me.clear_repos()
+    me.clear_agents()
+    me.clear_doors()
+    me.forget_ended()
+}
+
+/// A part's try failed: it waits (or is held) as `fragment_core::ended`
+/// says, by `update` (its `attempts = ?, next_at = ?` first, then
+/// `key`), and its error is kept as the life's last for `part`.
+priv fn fragment.cell.fragment.FragmentCell.failed_part(me: fragment.cell.fragment.FragmentCell, incarnation: i64, part: str, attempts: i64, failure: fragment.core.ended.Failure, update: str, move key: Vec<worker.SqlStorageValue>) -> fragment.core.ended.Retry needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let r = fragment.core.ended.after_failure(attempts, failure, now)
+    let binds: Vec<worker.SqlStorageValue> = [.Integer(r.attempts), .Integer(r.next_at)]
+    for bind in key {
+        binds.push(bind.clone())
+    }
+    me.exec(update, binds)?
+    me.exec(
+        "INSERT INTO ended_errors (incarnation, part, error, at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (incarnation, part) DO UPDATE SET error = excluded.error, at = excluded.at",
+        [.Integer(incarnation), part.bound(), fragment.core.ended.kept_error(failure.message()).bound(), .Integer(now)],
+    )?
+    r
+}
+
+/// Tells due lists their ended life is gone, at most `INDEX_FLUSH_MAX`,
+/// all at once, `first`'s list first.
+pub fn fragment.cell.fragment.FragmentCell.tell_ended(me: fragment.cell.fragment.FragmentCell, first: Option<str>) needs { worker.Host } {
+    let now = fragment.cell.js.now_ms()
+    let due: Vec<Untold> = match (try me.typed<Untold>(
+        "SELECT i.incarnation, i.principal, i.version, i.attempts, e.name FROM ended_index i JOIN ended e USING (incarnation)
+         WHERE i.next_at <= ? ORDER BY i.principal = ? DESC, i.next_at LIMIT ?",
+        [.Integer(now), (first ?? "").bound(), .Integer(fragment.cell.members.INDEX_FLUSH_MAX)],
+    )) {
+        .Ok(due) => due,
+        .Err(e) => {
+            worker.console_error("the ended lives' lists did not read (${fragment.cell.error.named(e.code)})")
+            return
+        }
+    }
+    assert due.len().to_i64() <= fragment.cell.members.INDEX_FLUSH_MAX // a flush tells a bounded batch
+    let told = worker.join_all(due, { u => try me.tell_index(u.principal, fragment.cell.principal.calls.IndexChange.gone(u.name.clone(), u.incarnation, u.version)) })
+    let failed: u64 = 0
+    // the first's kind, never its words: those its row keeps (FIN-1108)
+    let first: Option<str> = .None
+    for (u, told) in seq.zip(due, told) {
+        if told is .Err(failure) {
+            failed += 1
+            if first.is_none() {
+                first = .Some(if failure is .Refused(_) { "refused" } else { "transient" })
+            }
+        }
+        if (try me.list_told(u, told)) is .Err(e) {
+            worker.console_error("${u.name}: the ended life's row for ${u.principal} did not write (${fragment.cell.error.named(e.code)})")
+        }
+    }
+    if first is .Some(why) {
+        // one line a pass, however many failed: the first says why
+        worker.console_error(shape.text(js.obj([
+            ("event", js.text("ended.lists-untold")),
+            ("fragment", shape.of(due[0].name)),
+            ("asked", shape.of(due.len())),
+            ("failed", shape.of(failed)),
+            ("first", shape.of(why)),
+        ])))
+    }
+}
+
+/// One list's row after its try: gone, or waiting (or held).
+priv fn fragment.cell.fragment.FragmentCell.list_told(me: fragment.cell.fragment.FragmentCell, u: Untold, told: Result<(), fragment.core.ended.Failure>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let key: Vec<worker.SqlStorageValue> = [.Integer(u.incarnation), u.principal.bound()]
+    match told {
+        .Ok(_) => me.exec("DELETE FROM ended_index WHERE incarnation = ? AND principal = ?", key)?,
+        .Err(failure) => {
+            // the error names whose list it was
+            let failure = match failure {
+                .Transient(m) => fragment.core.ended.Failure.Transient("${u.principal}: $m"),
+                .Refused(m) => fragment.core.ended.Failure.Refused("${u.principal}: $m"),
+            }
+            let update = "UPDATE ended_index SET attempts = ?, next_at = ? WHERE incarnation = ? AND principal = ?"
+            let _ = me.failed_part(u.incarnation, PART_LISTS, u.attempts, failure, update, key)?
+        }
+    }
+}
+
+/// Whether its ended lives record their search indexes (`ended.search`,
+/// Fragment step 5): an object that refuses its schema may hold step
+/// 1's `ended`, and ends all the same.
+priv fn fragment.cell.fragment.FragmentCell.ended_records_search(me: fragment.cell.fragment.FragmentCell) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    !me.rows("SELECT 1 FROM pragma_table_info('ended') WHERE name = 'search'", [])?.is_empty()
+}
+
+/// Whether it records its connectors' doors to end (`ended_doors`,
+/// Fragment step 13): an object that refuses its schema may not.
+priv fn fragment.cell.fragment.FragmentCell.ended_records_doors(me: fragment.cell.fragment.FragmentCell) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    !me.rows("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ended_doors'", [])?.is_empty()
+}
+
+/// Records the door of this connector's life `incarnation` for the
+/// alarm to end (`clear_doors`): its life's end, or other code
+/// installed (no door again). Once a life: recorded again, nothing.
+pub fn fragment.cell.fragment.FragmentCell.door_ends(me: fragment.cell.fragment.FragmentCell, incarnation: i64, door: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !me.ended_records_doors()? {
+        return
+    }
+    me.exec(
+        "INSERT INTO ended_doors (incarnation, door, next_at) VALUES (?, ?, ?) ON CONFLICT (incarnation) DO NOTHING",
+        [.Integer(incarnation), door.bound(), .Integer(fragment.cell.js.now_ms())],
+    )?
+}
+
+/// Deletes the app facet's database and the blobs of each ended life
+/// due, at most `BLOB_PAGES_PER_PASS` pages of blobs each: one with
+/// more is due again at once.
+priv fn fragment.cell.fragment.FragmentCell.clear_ended(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    let search = match (try me.ended_records_search()) {
+        .Ok(true) => "search",
+        .Ok(false) => "0 AS search",
+        .Err(e) => {
+            worker.console_error("the ended lives did not read (${fragment.cell.error.named(e.code)})")
+            return
+        }
+    }
+    let due: Vec<Stored> = match (try me.typed<Stored>(
+        "SELECT incarnation, name, npub, facet, attempts, $search FROM ended WHERE stored = 1 AND next_at <= ? ORDER BY next_at LIMIT ?",
+        [.Integer(fragment.cell.js.now_ms()), .Integer(CLEARED_PER_PASS)],
+    )) {
+        .Ok(due) => due,
+        .Err(e) => {
+            worker.console_error("the ended lives did not read (${fragment.cell.error.named(e.code)})")
+            return
+        }
+    }
+    for s in due {
+        if (try me.stored_tried(s)) is .Err(e) {
+            worker.console_error("${s.name}: the ended life's row did not write (${fragment.cell.error.named(e.code)})")
+        }
+    }
+}
+
+/// One try of an ended life's stored part, and its row after it.
+priv fn fragment.cell.fragment.FragmentCell.stored_tried(me: fragment.cell.fragment.FragmentCell, s: Stored) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match (try me.stored_goes(s)) {
+        .Ok(true) => me.exec("UPDATE ended SET stored = 0 WHERE incarnation = ?", [.Integer(s.incarnation)])?,
+        .Ok(false) => {}
+        .Err(e) => {
+            // the runtime's or R2's: a later try may pass
+            let failure = fragment.core.ended.Failure.Transient("its app's database or blobs (${fragment.cell.error.named(e.code)}): ${e.message()}")
+            let update = "UPDATE ended SET attempts = ?, next_at = ? WHERE incarnation = ?"
+            let after = me.failed_part(s.incarnation, PART_STORED, s.attempts, failure, update, [.Integer(s.incarnation)])?
+            worker.console_error("${s.name}: the ended life's facet or blobs did not go (try ${after.attempts})")
+        }
+    }
+}
+
+/// An ended life's database, search index and blobs, deleted: whether none
+/// of its blobs is left.
+priv fn fragment.cell.fragment.FragmentCell.stored_goes(me: fragment.cell.fragment.FragmentCell, s: Stored) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.js.delete_app_facet(me.raw, s.facet)?
+    // its search index, with its database, if it wrote one
+    // (searchable.rs): a life that never did wakes none
+    if s.search == 1 {
+        me.search_drop(s.incarnation)?
+    }
+    me.delete_blobs_under("${s.npub}/", BLOB_PAGES_PER_PASS)?
+}
+
+/// Deletes the repos of the ended lives due, at most
+/// `REPOS_PER_PASS`, and forgets each one code.storage says is gone
+/// (deleted now, before, or never there).
+priv fn fragment.cell.fragment.FragmentCell.clear_repos(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    let due: Vec<EndedRepo> = match (try me.typed<EndedRepo>(
+        "SELECT incarnation, repo, attempts FROM ended_repos WHERE next_at <= ? ORDER BY next_at LIMIT ?",
+        [.Integer(fragment.cell.js.now_ms()), .Integer(REPOS_PER_PASS)],
+    )) {
+        .Ok(due) => due,
+        .Err(e) => {
+            worker.console_error("the ended lives' repos did not read (${fragment.cell.error.named(e.code)})")
+            return
+        }
+    }
+    assert due.len().to_i64() <= REPOS_PER_PASS // a pass deletes a bounded batch of repos
+    let cs = match (try me.cs()) {
+        .Ok(cs) => cs,
+        .Err(e) => {
+            worker.console_error("no code.storage to delete the ended lives' repos (${fragment.cell.error.named(e.code)})")
+            return
+        }
+    }
+    for r in due {
+        if (try me.repo_tried(cs, r)) is .Err(e) {
+            worker.console_error("the ended life ${r.incarnation}'s repo row did not write (${fragment.cell.error.named(e.code)})")
+        }
+    }
+}
+
+/// One try of an ended life's repo's delete, and its row after it.
+priv fn fragment.cell.fragment.FragmentCell.repo_tried(me: fragment.cell.fragment.FragmentCell, cs: fragment.cell.cs.Cs, r: EndedRepo) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match (try cs.delete_repo(r.repo)) {
+        .Ok(gone) => {
+            let how = match gone {
+                .Now => "Now",
+                .Already => "Already",
+                .Transient => "Transient",
+                .Refused => "Refused",
+            }
+            worker.console_log(shape.text(js.obj([
+                ("event", js.text("ended.repo-deleted")),
+                ("repo", shape.of(r.repo)),
+                ("incarnation", shape.of(r.incarnation)),
+                ("gone", js.text(how)),
+            ])))
+            me.exec("DELETE FROM ended_repos WHERE incarnation = ?", [.Integer(r.incarnation)])?
+        }
+        .Err(failure) => {
+            let update = "UPDATE ended_repos SET attempts = ?, next_at = ? WHERE incarnation = ?"
+            let after = me.failed_part(r.incarnation, PART_REPO, r.attempts, failure, update, [.Integer(r.incarnation)])?
+            worker.console_error("the ended life ${r.incarnation}'s repo ${r.repo} did not go (try ${after.attempts}, held: ${fragment.core.ended.held(after.attempts)})")
+        }
+    }
+}
+
+/// The connectors' doors due to end, at most `DOORS_PER_PASS`: each
+/// one's container, saves and storage (cell/door.mjs `/door/end`); its
+/// row goes once its door answers it has ended. An end asked again
+/// ends it again, so a try cut after the door ended is harmless.
+priv fn fragment.cell.fragment.FragmentCell.clear_doors(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    match (try me.ended_records_doors()) {
+        .Ok(true) => {}
+        .Ok(false) => return,
+        .Err(e) => {
+            worker.console_error("the ended doors did not read (${fragment.cell.error.named(e.code)})")
+            return
+        }
+    }
+    let due: Vec<EndedDoor> = match (try me.typed<EndedDoor>(
+        "SELECT incarnation, door, attempts FROM ended_doors WHERE next_at <= ? ORDER BY next_at LIMIT ?",
+        [.Integer(fragment.cell.js.now_ms()), .Integer(DOORS_PER_PASS)],
+    )) {
+        .Ok(due) => due,
+        .Err(e) => {
+            worker.console_error("the ended doors did not read (${fragment.cell.error.named(e.code)})")
+            return
+        }
+    }
+    assert due.len().to_i64() <= DOORS_PER_PASS // a pass ends a bounded batch of doors
+    for d in due {
+        if (try me.door_tried(d)) is .Err(e) {
+            worker.console_error("the ended life ${d.incarnation}'s door row did not write (${fragment.cell.error.named(e.code)})")
+        }
+    }
+}
+
+/// One try of a door's end, and its row after it: its connector's life
+/// over (or other code installed: a door no more, for good), its last end.
+priv fn fragment.cell.fragment.FragmentCell.door_tried(me: fragment.cell.fragment.FragmentCell, d: EndedDoor) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match (try fragment.cell.doors.end_door(me.env, d.door, true)) {
+        .Ok(_) => {
+            worker.console_log(shape.text(js.obj([("event", js.text("ended.door-ended")), ("door", shape.of(d.door)), ("incarnation", shape.of(d.incarnation))])))
+            me.exec("DELETE FROM ended_doors WHERE incarnation = ?", [.Integer(d.incarnation)])?
+        }
+        .Err(failure) => {
+            let update = "UPDATE ended_doors SET attempts = ?, next_at = ? WHERE incarnation = ?"
+            let after = me.failed_part(d.incarnation, PART_DOOR, d.attempts, failure, update, [.Integer(d.incarnation)])?
+            worker.console_error("the ended life ${d.incarnation}'s door ${d.door} did not end (try ${after.attempts}, held: ${fragment.core.ended.held(after.attempts)})")
+        }
+    }
+}
+
+/// The ended lives' agents due, at most `AGENTS_PER_PASS`: each one's
+/// computer runs it no more (that agent's row alone: a life made again
+/// under the name keeps its own), then the registry names it by its
+/// fragment no more; its row goes once both are done. Each call is
+/// idempotent, so a try cut between them, or made twice, is harmless;
+/// a computer done is not asked again.
+priv fn fragment.cell.fragment.FragmentCell.clear_agents(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    let due: Vec<EndedAgent> = match (try me.typed<EndedAgent>(
+        "SELECT a.incarnation, a.identity, a.host, a.attempts, e.name FROM ended_agents a JOIN ended e USING (incarnation)
+         WHERE a.next_at <= ? ORDER BY a.next_at LIMIT ?",
+        [.Integer(fragment.cell.js.now_ms()), .Integer(AGENTS_PER_PASS)],
+    )) {
+        .Ok(due) => due,
+        .Err(e) => {
+            worker.console_error("the ended lives' agents did not read (${fragment.cell.error.named(e.code)})")
+            return
+        }
+    }
+    assert due.len().to_i64() <= AGENTS_PER_PASS // a pass takes a bounded batch of agents
+    for a in due {
+        if (try me.agent_tried(a)) is .Err(e) {
+            worker.console_error("${a.name}: the ended life's agent row did not write (${fragment.cell.error.named(e.code)})")
+        }
+    }
+}
+
+/// `agent_leaves`, and the agent's row after it.
+priv fn fragment.cell.fragment.FragmentCell.agent_tried(me: fragment.cell.fragment.FragmentCell, a: EndedAgent) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match (try me.agent_leaves(a)) {
+        .Ok(_) => {
+            worker.console_log(shape.text(js.obj([
+                ("event", js.text("ended.agent-left")),
+                ("fragment", shape.of(a.name)),
+                ("agent", shape.of(a.identity)),
+                ("incarnation", shape.of(a.incarnation)),
+            ])))
+            me.exec("DELETE FROM ended_agents WHERE incarnation = ?", [.Integer(a.incarnation)])?
+        }
+        .Err(failure) => {
+            let update = "UPDATE ended_agents SET attempts = ?, next_at = ? WHERE incarnation = ?"
+            let after = me.failed_part(a.incarnation, PART_AGENT, a.attempts, failure, update, [.Integer(a.incarnation)])?
+            worker.console_error("${a.name}: the ended life's agent ${a.identity} did not leave (try ${after.attempts}, held: ${fragment.core.ended.held(after.attempts)})")
+        }
+    }
+}
+
+/// One try of an ended agent's leaving: its host's (its computer runs
+/// it no more; the platform deletes what it kept of it), then the
+/// registry's (`fragment_core::ended::agent_left` tells their refusals
+/// apart: none found is done).
+priv fn fragment.cell.fragment.FragmentCell.agent_leaves(me: fragment.cell.fragment.FragmentCell, a: EndedAgent) needs { worker.Host } fails { fragment.core.ended.Failure } {
+    if a.host is .Some(host) {
+        if (try me.host_leaves(host, a)) is .Err(e) {
+            fragment.core.ended.agent_left(e.code, "its host $host: ${e.message()}")?
+        }
+        // its own computer ends with it: its container, its saves and
+        // its storage, as a wipe ends one, a call's pages at a time, the
+        // rest the next pass's
+        if host == fragment.core.computer.which.default_computer_of(a.identity) {
+            match (try fragment.cell.computer.call<fragment.cell.computer.calls.Wiped, fragment.cell.computer.calls.Wipe>(me.env, host, fragment.cell.computer.calls.Wipe {})) {
+                .Ok(w) if w.more => fail fragment.core.ended.Failure.Transient("its computer $host's saves hold more: the next pass deletes on"),
+                .Ok(_) => {}
+                .Err(e) => fragment.core.ended.agent_left(e.code, "its computer $host's end: ${e.message()}")?,
+            }
+        }
+        me.exec("UPDATE ended_agents SET host = NULL WHERE incarnation = ?", [.Integer(a.incarnation)]) catch { e => fail fragment.core.ended.Failure.Transient("its row (${fragment.cell.error.named(e.code)}): ${e.message()}") }
+    }
+    let forget = fragment.cell.registry.calls.ForgetAgent { identity: a.identity.clone(), fragment: a.name.clone() }
+    match (try fragment.cell.ask_registry<fragment.cell.registry.calls.AgentForgotten, fragment.cell.registry.calls.ForgetAgent>(me.env, forget)) {
+        .Ok(_) => {},
+        .Err(e) => fragment.core.ended.agent_left(e.code, "the registry: ${e.message()}")?,
+    }
+}
+
+/// Its host runs an ended agent no more.
+priv fn fragment.cell.fragment.FragmentCell.host_leaves(me: fragment.cell.fragment.FragmentCell, host: str, a: EndedAgent) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match fragment.core.host.Host.parse(host) {
+        .Some(.Computer(computer)) => fragment.cell.computer.tell(me.env, computer, fragment.cell.computer.calls.Unassign { fragment: a.name.clone(), identity: .Some(a.identity.clone()) })?,
+        .Some(.Platform) => fragment.cell.finite_agent.tell(me.env, a.identity, fragment.cell.finite_agent.Forget {})?,
+        .None => fail fragment.cell.error.CellError.host("an ended agent's host ${base.quoted(host)} is none"),
+    }
+}
+
+/// Forgets each ended life with nothing left to clean. The last one
+/// forgotten, with no life made since and no create claiming the name,
+/// lets the object's storage go whole, as a delete's did before it
+/// answered.
+priv fn fragment.cell.fragment.FragmentCell.forget_ended(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    let doors = match (try me.ended_records_doors()) {
+        .Ok(true) => "AND NOT EXISTS (SELECT 1 FROM ended_doors d WHERE d.incarnation = ended.incarnation)",
+        .Ok(false) => "",
+        .Err(e) => {
+            worker.console_error("the ended lives were not forgotten (${fragment.cell.error.named(e.code)})")
+            return
+        }
+    }
+    let forgot = match (try me.rows(
+        "DELETE FROM ended WHERE stored = 0 AND NOT EXISTS (SELECT 1 FROM ended_index i WHERE i.incarnation = ended.incarnation)
+           AND NOT EXISTS (SELECT 1 FROM ended_repos r WHERE r.incarnation = ended.incarnation)
+           AND NOT EXISTS (SELECT 1 FROM ended_agents a WHERE a.incarnation = ended.incarnation)
+           $doors
+         RETURNING name, incarnation, ended_at",
+        [],
+    )) {
+        .Ok(f) => f,
+        .Err(e) => {
+            worker.console_error("the ended lives were not forgotten (${fragment.cell.error.named(e.code)})")
+            return
+        }
+    }
+    let now = fragment.cell.js.now_ms()
+    for f in forgot {
+        let name = js.at(f, "name").as_str() ?? "?"
+        let ended_at = js.at(f, "ended_at").as_i64() ?? now
+        worker.console_log("$name: its life ended at ${shape.text(js.at(f, "incarnation"))} is cleaned up, ${now - ended_at} ms after its delete")
+    }
+    if forgot.is_empty() {
+        return
+    }
+    // their errors with them
+    if (try me.exec("DELETE FROM ended_errors WHERE incarnation NOT IN (SELECT incarnation FROM ended)", [])) is .Err(e) {
+        worker.console_error("the ended lives' errors were not forgotten (${fragment.cell.error.named(e.code)})")
+    }
+    if (try me.released()) is .Err(e) {
+        worker.console_error("an ended fragment's storage was not released (${fragment.cell.error.named(e.code)})")
+    }
+}
+
+/// The object's storage, gone whole: whether it went (a life, or a
+/// create's claim that holds, keeps it).
+priv fn fragment.cell.fragment.FragmentCell.released(me: fragment.cell.fragment.FragmentCell) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.stage()? != fragment.core.seed.Stage.Free || !me.rows("SELECT 1 FROM ended LIMIT 1", [])?.is_empty() {
+        return false
+    }
+    me.state.storage().delete_all() catch { e => fail e.cell() }
+    // its storage gone whole, `_schema` with it: every step again
+    // (current from now, if it refused its schema: schema.rs)
+    me.schema.made_again(me.raw, me.sql(), fragment.core.migrate.FRAGMENT, "${me.state.id()}")?
+    true
+}
+
+/// The test lever `ended` (ops.rs): each ended life, and what is left
+/// of its cleanup (`lists`, `stored`, `repos`, `agents`, `doors`, the most failed `tries`
+/// of a part left, whether one is `held`, and its last `error`). It
+/// answers on an object with no life.
+pub fn fragment.cell.fragment.FragmentCell.ended_view(me: fragment.cell.fragment.FragmentCell) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let lives = me.rows("${lives_left(me.ended_records_doors()?)} LIMIT ?", [.Integer(fragment.core.wipe.LIVES_SHOWN_MAX.to_i64())])?
+    let shown: Vec<std.json.Value> = []
+    for life in lives {
+        let one = js.sorted(life)
+        js.put(mut one, "held", shape.of(fragment.core.ended.held(js.at(life, "tries").as_i64() ?? 0)))
+        shown.push(one)
+    }
+    js.obj([("ended", js.list(shown)), ("dueAt", shape.of(me.ended_due_at()?))])
+}
+
+/// What each ended life has left (at most `LIVES_SHOWN_MAX`), as a
+/// wipe's report says it.
+priv fn fragment.cell.fragment.FragmentCell.ended_lives(me: fragment.cell.fragment.FragmentCell) -> Vec<fragment.core.wipe.LifeLeft> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows: Vec<Row> = me.typed("${lives_left(me.ended_records_doors()?)} LIMIT ?", [.Integer(fragment.core.wipe.LIVES_SHOWN_MAX.to_i64())])?
+    assert rows.len() <= fragment.core.wipe.LIVES_SHOWN_MAX // a bounded few lives
+    rows.map({ r => fragment.core.wipe.LifeLeft {
+        incarnation: r.incarnation,
+        lists: ints.u64(r.lists) ?? 0,
+        stored: r.stored == 1,
+        repo: r.repos > 0,
+        tries: ints.u64(r.tries) ?? 0,
+        error: r.error.clone(),
+    } })
+}
+
+/// A wipe empties the lists of the person it wipes and of their agents
+/// (its `lists` step, after its cleanup): this object's ended lives do
+/// not wait to tell them, once tried.
+priv fn fragment.cell.fragment.FragmentCell.forget_wiped_lists(me: fragment.cell.fragment.FragmentCell, owner: str, agents: [str]) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let whom: Vec<str> = [owner.clone()]
+    for agent in agents {
+        whom.push(agent.clone())
+    }
+    me.exec("DELETE FROM ended_index WHERE principal IN (SELECT value FROM json_each(?))", [shape.text(whom).bound()])?
+}
+
+/// A wipe's call is the retry: every part of every ended life here is
+/// due now, held ones too (`fragment_core::ended`), one try a call.
+pub fn fragment.cell.fragment.FragmentCell.ended_due_now(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    me.exec("UPDATE ended_index SET next_at = ?1 WHERE next_at > ?1", [now.clone()])?
+    me.exec("UPDATE ended SET next_at = ?1 WHERE stored = 1 AND next_at > ?1", [now.clone()])?
+    me.exec("UPDATE ended_repos SET next_at = ?1 WHERE next_at > ?1", [now.clone()])?
+    if me.ended_records_doors()? {
+        me.exec("UPDATE ended_doors SET next_at = ?1 WHERE next_at > ?1", [now.clone()])?
+    }
+    me.exec("UPDATE ended_agents SET next_at = ?1 WHERE next_at > ?1", [now])?
+}
+
+/// A wipe's end of a fragment its person owns (`calls::WipeOwned`;
+/// docs/api.md, Operators): its life ended for them (`end_life_wiped`),
+/// and what one pass of its alarm would clean, cleaned now, every part
+/// due at once (a wipe's call is the retry). Again, with no life, it
+/// only cleans: a wipe asks until nothing is left. A fragment someone
+/// else owns is refused (403), and nothing of it changes.
+pub fn fragment.cell.fragment.FragmentCell.wipe_owned(me: fragment.cell.fragment.FragmentCell, b: fragment.cell.fragment.calls.WipeOwned) -> fragment.cell.fragment.calls.OwnedEnded needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.npub.is_identity(b.owner) || !b.agents.all({ a => fragment.core.npub.is_identity(a) }) {
+        fail fragment.cell.error.CellError.invalid("a wipe names the owner and their agents by identity")
+    }
+    if b.agents.len() > fragment.proto.limits.AGENTS_PER_OWNER_MAX {
+        fail fragment.cell.error.CellError.invalid("a wipe names at most ${fragment.proto.limits.AGENTS_PER_OWNER_MAX} agents")
+    }
+    let (ended_now, name) = me.ends_wiped(b.owner)?
+    let ended = ended_now.is_some()
+    if ended_now is .Some(life) {
+        worker.console_log(shape.text(js.obj([("event", js.text("wipe.fragment-ended")), ("fragment", shape.of(name)), ("owner", shape.of(life.1))])))
+        me.tell_ended(.Some(life.0.owner))
+        if name is .Some(name) {
+            me.forget_invites(name, life.0.life)
+        }
+    }
+    // the lists the wipe empties itself: tried once (just now, or
+    // by an earlier call or pass), never waited on
+    me.forget_wiped_lists(b.owner, b.agents)?
+    if !ended {
+        // a wipe's call is the retry: every part due now
+        me.ended_due_now()?
+    }
+    // what one pass of the alarm cleans, now; the rest is its
+    me.drain_ended()
+    me.schedule()?
+    let left = me.ended_left()?
+    let lives = if left > 0 { me.ended_lives()? } else { [] }
+    assert !ended || me.meta(fragment.cell.fragment.MetaKey.CreatedAt)?.is_none() // an ended life leaves no fragment
+    assert lives.len() <= left // each life named is one left
+    fragment.cell.fragment.calls.OwnedEnded { ended, left, lives }
+}
+
+/// `wipe_owned`'s end of the life here, if there is one and it is
+/// `person`'s: the life, and its owner as its row names them; and the name
+/// here. A life ends between the plane's steps, never inside one
+/// (fragment.rs `delete`): held until it has ended.
+priv fn fragment.cell.fragment.FragmentCell.ends_wiped(me: fragment.cell.fragment.FragmentCell, person: str) -> (Option<(Ended, str)>, Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let held = me.plane.lock()
+    defer held.release()
+    let got = me.metas([fragment.cell.fragment.MetaKey.CreatedAt, fragment.cell.fragment.MetaKey.Owner, fragment.cell.fragment.MetaKey.Name])?
+    let name = got[2].clone()
+    if got[0].is_none() {
+        return (.None, name)
+    }
+    let owner = got[1].clone() ?? fail fragment.cell.fragment.missing(fragment.cell.fragment.MetaKey.Owner)
+    if !fragment.core.permit.owner_is(person, owner) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "${name ?? ""} is someone else's: a wipe ends only its person's")
+    }
+    (.Some((me.end_life_wiped()?, owner)), name)
+}
+
+/// A wipe's leave (`calls::WipeMembership`): who leaves, as a member
+/// leaves (their membership, subscriptions and the browsers' pushes
+/// they asked for go). Whether they were a member (false when it is gone).
+pub fn fragment.cell.fragment.FragmentCell.wipe_membership(me: fragment.cell.fragment.FragmentCell, b: fragment.cell.fragment.calls.WipeMembership) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.npub.is_identity(b.principal) {
+        fail fragment.cell.error.CellError.invalid("a wipe's leave names who leaves by identity")
+    }
+    if me.meta(fragment.cell.fragment.MetaKey.CreatedAt)?.is_none() {
+        return false
+    }
+    // the browsers they asked pushes for here, member or not
+    me.exec("DELETE FROM push_subs WHERE principal = ?", [b.principal.bound()])?
+    // as themselves: leaving is any member's own (members.rs)
+    let identity = fragment.proto.Identity { id: b.principal.clone(), kind: b.kind, owner: .None, held: .None }
+    let url = base.sure((try std.url.parse("https://fragment.internal/wipe/leave")), "a constant URL parses")
+    let caller = fragment.cell.fragment.Caller { signed: .Some(fragment.cell.routed.Signed.new(identity, .None)), unresolved: .None, url, site: false }
+    let left = match (try me.remove_member(caller, "me")) {
+        .Ok(_) => true,
+        .Err(e) if e.code == fragment.proto.ErrorCode.NotFound => false,
+        .Err(e) => fail e,
+    }
+    assert me.member_role(b.principal)?.is_none() // who left is no member
+    left
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Row {
+    priv incarnation: i64,
+    priv stored: i64,
+    priv lists: i64,
+    priv repos: i64,
+    priv tries: i64,
+    priv error: Option<str>,
+}

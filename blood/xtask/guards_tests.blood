@@ -1,0 +1,483 @@
+/// Guards over the cell's source that its types alone cannot state.
+namespace fragment.xtask.guards
+
+/// Every `.rs` file under `cell/src`, by its path there, with its text.
+priv fn cell_sources() -> sorted.Map<str, str> needs { task.All } {
+    let root = paths.join(fragment.devstack.repo_root(), "cell/src")
+    let found: sorted.Map<str, str> = sorted.Map.new()
+    let dirs: Vec<str> = [root.clone()]
+    // bounded: the cell's own tree
+    while dirs.try_pop() is .Some(dir) {
+        for entry in base.sure(try sh.read_dir(dir), "listed") {
+            if files.is_dir(entry.path) {
+                dirs.push(entry.path.clone())
+            } else if paths.extension(entry.path) == .Some("rs") {
+                let _ = found.insert(base.must(paths.strip_prefix(entry.path, root), "under it"), base.sure(try sh.read_text(entry.path), "read"))
+            }
+        }
+    }
+    assert found.len() > 20 && found.contains("auth.rs") // the cell's sources were found
+    found
+}
+
+priv fn counts(xs: [(str, u64)]) -> sorted.Map<str, u64> {
+    let m: sorted.Map<str, u64> = sorted.Map.new()
+    for (path, n) in xs { let _ = m.insert(path.clone(), n) }
+    m
+}
+
+/// Where `needle` occurs in the cell, by file, ignoring comments.
+priv fn uses(sources: sorted.Map<str, str>, needle: str) -> sorted.Map<str, u64> {
+    let found: sorted.Map<str, u64> = sorted.Map.new()
+    for (path, text) in sources.entries_view() {
+        let n = text.lines().filter({ l => !base.trim_left(l).starts_with("//") }).filter({ l => l.contains(needle) }).len()
+        if n > 0 {
+            let _ = found.insert(path.clone(), n)
+        }
+    }
+    found
+}
+
+/// Those of `sources` whose path starts with `prefix`.
+priv fn under(sources: sorted.Map<str, str>, prefix: str) -> sorted.Map<str, str> {
+    sorted.Map.of(sources.pairs().filter({ pair => pair.0.starts_with(prefix) }))
+}
+
+priv fn only(file: str, n: u64) -> sorted.Map<str, u64> {
+    sorted.Map.of([("$file", n)])
+}
+
+/// Goal: a browser round trip finishes only in the browser that began
+/// it (docs/api.md, Sign-in; audit H3), and the cell's types say so:
+/// `auth::Bound` has private fields, so no other module can make one,
+/// and what finishes a round trip takes one. This holds what the types
+/// cannot: that `auth.rs` makes a `Bound` in `trip_bound` alone, from
+/// the request's own cookie; that its fields stay private; that no
+/// other file reads a round trip's cookie or compares states; and that
+/// the finished round trips (`Exchange`, `computer::SignedIn`) are made
+/// only from a `Bound` and are never `Deserialize`. Method: the cell's
+/// source, read.
+test "a round trip is bound only by its request" {
+    provide { task.Host } {
+        let sources = cell_sources()
+        let auth = sources.at("auth.rs")
+        assert auth.contains("pub(crate) struct Bound {\n    trip: Trip,\n    state: String,\n}") // Bound's fields are private to auth.rs, and it derives nothing (no Clone, no Deserialize)
+        assert !auth.contains("#[derive(Clone)]\npub(crate) struct Bound") && !auth.contains("Deserialize)]\npub(crate) struct Bound") // Bound derives nothing
+        assert uses(sources, "Bound { trip") == only("auth.rs", 1) // a Bound is made once, in trip_bound
+        let made_at = auth.find("Bound { trip")?
+        let trip_bound = auth.find("pub(crate) fn trip_bound(req: &Request")?
+        let rest = auth[trip_bound + 1..]
+        let next_fn = match base.either((try rest.find("\nfn ")).ok(), (try rest.find("\npub")).ok()) { .Some(i) => i + trip_bound + 1, .None => auth.len() }
+        assert (made_at >= trip_bound && made_at < next_fn) // inside trip_bound
+        assert uses(sources, "same_state(") == only("auth.rs", 1) // states are compared in trip_bound alone
+        assert uses(sources, ".cookie()") == only("auth.rs", 3) // a round trip's cookie is set, spent and read in auth.rs alone
+        for cookie in ["\"fragment_login\"", "\"fragment_switch\"", "\"fragment_own_key\"", "\"fragment_connection\""] {
+            assert uses(sources, cookie).is_empty() // {cookie} is named by fragment_core::roundtrip alone
+        }
+        // the finished round trips: made from a Bound, never decoded
+        let calls = sources.at("registry/calls.rs")
+        assert calls.contains("#[derive(Serialize)]\n#[serde(rename_all = \"camelCase\")]\npub(crate) struct Exchange {\n    state: String,") // Exchange is Serialize only, its fields private
+        assert uses(sources, "Exchange { state") == only("registry/calls.rs", 1) // an Exchange is made in Exchange::of alone
+        assert calls.contains("pub(crate) fn of(bound: crate::auth::Bound,") // from a Bound
+        assert calls.contains("#[derive(Serialize)]\npub(crate) struct FinishConnection {\n    state: String,") // connection completion is Serialize only with private fields
+        assert uses(sources, "FinishConnection::of(") == only("connections.rs", 1)
+        assert uses(sources, "keys::connection_exchange(") == only("registry/object/connection_signin.rs", 1)
+        assert uses(sources, "keys::pipes_import(") == only("registry/object/connection_signin.rs", 1)
+        assert uses(sources, "pipes_authorize(").is_empty() // no legacy authorization bypass
+        // an own key's sign-in is its person's Vault's (M16): a SignedIn derives nothing
+        let vault = sources.at("vault.rs")
+        assert vault.contains("makes one, from its `Bound`: its fields are private.\npub(crate) struct SignedIn {\n    person: String,") // SignedIn derives nothing, its fields private
+        assert uses(sources, "SignedIn { person") == only("vault.rs", 1) // a SignedIn is made in SignedIn::of alone
+        assert vault.contains("pub(crate) fn of(bound: crate::auth::Bound,") // from a Bound
+        // one begun before the move is its computer's, asked through vault.rs `signed_in` alone
+        // (its route defined once, with the computer's calls: computer/calls.rs)
+        assert uses(sources, "\"/computer/signed-in\"") == only("computer/calls.rs", 1) // the computer's signed-in route is defined once
+        assert uses(sources, "calls::SignedIn {") == only("computer.rs", 1) // the computer's signed-in is asked through signed_in alone (and answered by the computer)
+        assert uses(sources, "computer::signed_in(") == only("vault.rs", 1) // the computer's signed-in is asked for a sign-in its person's Vault holds none of
+        assert files.exists(paths.join(fragment.devstack.repo_root(), "crates/core/src/roundtrip.rs"))
+    }
+}
+
+/// Goal: the Computer's object and the Registry's, which each build
+/// into a Wasm module of its own (cell/src/lib.rs, "One Worker, several
+/// Wasm modules"), read their deployment through their own settings (`config::Computer`, `config::Registry`) and their
+/// calls' release through `config::Release`: never the cell's whole
+/// `Config`, whose build parses every setting the router needs, and
+/// never the router. Method: each object's files, read.
+test "objects read their own settings" {
+    provide { task.Host } {
+        let sources = cell_sources()
+        for (prefix, main, reads) in [("computer/object", "computer/object.rs", "crate::config::Computer::from_env(&env)"), ("registry/object", "registry/object.rs", "crate::config::Registry::from_env(&env)")] {
+            let object: sorted.Map<str, str> = under(sources, prefix)
+            assert object.contains(main) // the object is {main}
+            for needle in ["Config::from_env", "config::Config", "crate::route(", "platform_answer("] {
+                assert uses(object, needle).is_empty() // {main}'s object names no {needle}
+            }
+            assert uses(object, reads) == sorted.Map.of([("$main", 1)]) // {main} reads its settings once, as it starts
+        }
+    }
+}
+
+/// Goal: the platform's runtime is a module of its own (cell/src/lib.rs,
+/// "One Worker, several Wasm modules"): its object reads its release
+/// (`config::Release`), never the cell's whole `Config` or its router,
+/// and its engine (crates/finite-agent) depends on no crate of
+/// Fragment's or of Workers', so it runs in host tests. Method: the
+/// sources and the engine's manifest, read.
+test "the platform runtime stays its own" {
+    provide { task.Host } {
+        let sources = cell_sources()
+        let object: sorted.Map<str, str> = under(sources, "finite_agent/object")
+        assert object.contains("finite_agent/object.rs") // FiniteAgent's object is finite_agent/object.rs
+        for needle in ["Config::from_env", "config::Config", "crate::route(", "platform_answer("] {
+            assert uses(object, needle).is_empty() // FiniteAgent's object names no {needle}
+        }
+        let manifest = sh.read_text(paths.join(fragment.devstack.repo_root(), "crates/finite-agent/Cargo.toml"))?
+        let deps: Vec<str> = manifest.lines().map({ x => base.trim(x) }).filter({ l => !l.starts_with("#") && l.contains("=") })
+        for dep in deps {
+            assert !dep.starts_with("fragment") && !dep.starts_with("worker") // the engine depends on no crate of Fragment's or Workers': {dep}
+        }
+    }
+}
+
+/// Goal: a platform object's schema changes only through its class's
+/// steps (crates/core/migrations, run by fragment_core::migrate), which
+/// the schema lock holds: no statement of the cell's makes, alters or
+/// drops a table, an index or a trigger, but the test levers that plant
+/// the shapes the runner must tell apart (schema.rs, its
+/// `schema-unversion` dropping what later steps made, columns too, and
+/// putting back step 1's index a later step replaced, and a list's
+/// `before-searched`). A `CREATE TABLE IF NOT EXISTS` in a module, as
+/// every object's schema was until 2026-10-19, never reaches an object
+/// made before it. Method: the cell's source, read.
+test "the cell changes no schema outside its steps" {
+    provide { task.Host } {
+        let sources = cell_sources()
+        let found: sorted.Map<str, u64> = sorted.Map.new()
+        for needle in ["CREATE TABLE", "CREATE INDEX", "CREATE UNIQUE INDEX", "CREATE VIRTUAL TABLE", "CREATE TRIGGER", "ALTER TABLE", "DROP TABLE", "DROP INDEX", "DROP TRIGGER"] {
+            for (file, n) in uses(sources, needle).pairs() {
+                found.edit(file.clone(), 0, { mut sum => sum += n })
+            }
+        }
+        // Step 24 adds triggers to the baseline members table. Only
+        // schema-unversion removes those to reproduce an older database.
+        assert uses(sources, "DROP TRIGGER IF EXISTS {}") == only("schema.rs", 1)
+        let levers = counts([("principal.rs", 2), ("schema.rs", 10)])
+        assert found == levers // a schema changes by a step of its class's (crates/core/src/migrate.rs says how), not in the cell
+    }
+}
+
+/// Goal: a type is written as JSON once (FIN-453 M7): an answer as
+/// `Response::from_json`, a call's body as `routed::call`'s,
+/// JavaScript's as `js::to_js`, never made a `serde_json::Value` first
+/// only to be written out again. What may make one is what edits it or
+/// hands it on as one: a computer's saves and a job's trigger, fields
+/// added (computer/object/levers.rs, jobs.rs); a job step's results and a file's
+/// content, the facet's arguments and a step's answer (jobs.rs,
+/// files.rs); the queues' messages, whose JSON stays `to_value`'s, keys
+/// sorted, byte for byte across releases (meter.rs, pipe.rs,
+/// deliveries.rs). clippy cannot hold this:
+/// `json!` writes through `to_value`. A `from_value` is clippy's
+/// (cell/clippy.toml). Method: the cell's source, read.
+test "a type is made a value only to be edited" {
+    provide { task.Host } {
+        // the name alone: `to_value::<T>(…)` is one too
+        let made = uses(cell_sources(), "to_value")
+        let edited = counts([("computer/object/levers.rs", 1), ("deliveries.rs", 1), ("files.rs", 1), ("jobs.rs", 2), ("meter.rs", 1), ("pipe.rs", 1)])
+        assert made == edited // write the type as JSON once (Response::from_json, routed::ask_object, js::to_js), not as a Value written out again
+    }
+}
+
+/// Goal: a change to a call's shape between the Worker and a platform
+/// object, or between two objects, ships safely across a deploy
+/// (fragment_core::release; docs/MODEL.md, "Calls between releases"):
+/// every call into an object goes out through routed.rs, which stamps
+/// it with its caller's release, and every object's `fetch` checks
+/// that first, so another release's call is refused before it acts
+/// (2026-10-20: an old Registry exchanged a sign-in's WorkOS code for a
+/// new Worker that could not read its answer). The JavaScript calls
+/// the supervisor only with requests `InternalRoute.request` makes from
+/// its env, which stamps them too. Method: the cell's source, read.
+test "every call into an object carries its release" {
+    provide { task.Host } {
+        let sources = cell_sources()
+        assert uses(sources, "durable_object(") == only("routed.rs", 1) // an object is reached through routed::send alone
+        assert uses(sources, "fetch_with_request(") == only("routed.rs", 1) // and called there alone, stamped
+        // each class with the build that exports it (cell/src/lib.rs, "Two
+        // Workers, one crate"): the cell's, or a Wasm module of its own; the
+        // admin's and the cleaner's Workers export none
+        let objects = [
+            ("fragment.rs", "FragmentCell", "cell"),
+            ("registry/object.rs", "RegistryCell", "registry"),
+            ("principal.rs", "PrincipalCell", "cell"),
+            ("ledger.rs", "LedgerCell", "cell"),
+            ("computer/object.rs", "ComputerCell", "computer"),
+            ("search_index/object.rs", "SearchIndexCell", "search_index"),
+            ("finite_agent/object.rs", "FiniteAgentCell", "finite_agent"),
+            ("vault.rs", "VaultCell", "cell"),
+            ("migrations.rs", "MigrationsCell", "cell"),
+        ]
+        assert uses(sources, "#[durable_object").is_empty() // every class's macro is cfg'd to its build
+        for (file, class, build) in objects {
+            let text = sources.at(file)
+            assert text.contains("#[cfg_attr(feature = \"$build\", durable_object)]\npub struct $class {") // {class} is exported by its build ({build}) alone
+            assert text.contains("#[cfg(feature = \"$build\")]\nimpl DurableObject for $class {") // {class} is an object in its build ({build}) alone
+            let at = (try text.find("impl DurableObject for $class {")).ok() ?? base.broken("$class is a Durable Object")
+            let fetch = ((try text[at..].find("    async fn fetch(&self, req: Request) -> Result<Response> {\n")).ok() ?? base.broken("$class answers fetch")) + at
+            let first = text[fetch..].lines().get_cloned(1) ?? ""
+            assert base.trim_left(first).starts_with("if let Some(refused) = crate::routed::refused(&req, ") // {class}'s fetch checks its caller's release before anything else, not: {first}
+            // then a deploy's probe (`/healthz/objects`), before its own routes
+            let body = text[fetch..]
+            let (probe, route) = ((try body.find("crate::routed::probed(&req, &self.schema)?")).ok(), (try body.find("self.route(req)")).ok())
+            assert probe is .Some(p) && (route is .Some(r) && p < r) // {class}'s fetch answers a deploy's probe after its release check and before its routes
+        }
+        let checked: sorted.Map<str, u64> = sorted.Map.of(seq.map(objects, { o => (o.0.clone(), 1u64) }))
+        assert uses(sources, "routed::refused(&req, ") == checked // each object checks once, in its fetch
+        assert uses(sources, "routed::probed(&req, ") == checked // and answers a probe once, there
+        let entry = sh.read_text(paths.join(fragment.devstack.repo_root(), "cell/entry.mjs"))?
+        let code: Vec<str> = entry.lines().filter({ l => !base.trim_left(l).starts_with("//") })
+        assert code.filter({ l => l.contains(" extends DurableObject {") }).len() == objects.len() // the platform's objects are the seven checked above
+        let made: Vec<str> = code.filter({ l => l.contains("InternalRoute.request(") })
+        assert made.len() >= 3 && made.all({ l => l.contains("InternalRoute.request(this.env, ") || l.contains("InternalRoute.request(env, ") }) // the JavaScript's internal calls are stamped from its env: {made:?}
+        let called: Vec<str> = code.filter({ l => l.contains("getByName(") })
+        assert !called.is_empty() && called.all({ l => l.contains(".fetch(rs.InternalRoute.request(this.env, ") }) // the JavaScript calls an object with a stamped request alone: {called:?}
+    }
+}
+
+/// The value of a constant whose expression is integer literals
+/// multiplied (`15 * 60_000`, `60 * 60 * 1000`): `name` declared once in
+/// `text`, as `<head> <name><sep>` up to its `;`.
+priv fn constant(text: str, head: str, name: str, sep: str) -> i64 {
+    let at = "$head $name$sep"
+    let lines: Vec<str> = text.lines().filter({ l => base.trim_left(l).starts_with(at) })
+    assert lines.len() == 1 // {name} is declared once
+    let expr = base.trim_end(base.trim_right(base.trim_left(lines[0])[at.len()..]), ";")
+    let product = 1i64
+    for n in expr.split("*") {
+        product *= std.num.parse_i64(base.trim(n).replace("_", "")) ?? base.broken("$name's `$expr` is integer literals multiplied")
+    }
+    product
+}
+
+/// Goal: the limits the shell copies (it reads no config of the cell's
+/// that carries them) say what their sources say, so the sidebar never
+/// drifts from them silently: proto's `LISTED_FRESH_MS` and
+/// `LISTED_UNREAD_MAX`, and the bridge's `TURN_IDLE_MS_MAX` and
+/// `PROMPT_TTL_MS_DEFAULT` (images/bridge/src/limits.rs: images/ is a
+/// workspace of its own, so its file is read); Settings' proto's
+/// `ROLE_MAX_CHARS` and the cell's computer's `AGENTS_MAX`; and the
+/// launcher's knowledge question's proto `search::IN_MAX` and
+/// `QUERY_MAX_BYTES`. Method: each copy and each Rust source, read and
+/// evaluated.
+test "the shell copies its limits" {
+    provide { task.Host } {
+        let root = fragment.devstack.repo_root()
+        let shell = sh.read_text(paths.join(root, "cell/shell/chat-list.js"))?
+        let bridge = sh.read_text(paths.join(root, "images/bridge/src/limits.rs"))?
+        assert constant(shell, "const", "LISTED_FRESH_MS", " = ") == fragment.proto.limits.LISTED_FRESH_MS
+        assert constant(shell, "const", "UNREAD_MAX", " = ") == fragment.proto.limits.LISTED_UNREAD_MAX.to_i64()
+        for name in ["TURN_IDLE_MS_MAX", "PROMPT_TTL_MS_DEFAULT"] {
+            assert constant(shell, "const", name, " = ") == constant(bridge, "pub const", name, ": u64 = ") // the shell's {name} is the bridge's
+        }
+        // and the cell's, whose inbox says whether a member is at work in it
+        let jobs = sh.read_text(paths.join(root, "cell/src/jobs.rs"))?
+        assert constant(jobs, "const", "TURN_IDLE_MS_MAX", ": i64 = ") == constant(bridge, "pub const", "TURN_IDLE_MS_MAX", ": u64 = ") // the cell's TURN_IDLE_MS_MAX is the bridge's
+        let settings = sh.read_text(paths.join(root, "cell/shell/agent-settings.js"))?
+        let computer = sh.read_text(paths.join(root, "cell/src/computer/object.rs"))?
+        assert constant(settings, "const", "ROLE_MAX_CHARS", " = ") == fragment.proto.limits.ROLE_MAX_CHARS.to_i64()
+        assert constant(settings, "const", "AGENTS_MAX", " = ") == constant(computer, "const", "AGENTS_MAX", ": u64 = ") // the shell's AGENTS_MAX is a computer's
+        let launcher = sh.read_text(paths.join(root, "cell/shell/launcher.js"))?
+        assert constant(launcher, "const", "KNOWLEDGE_IN_MAX", " = ") == fragment.proto.search.IN_MAX.to_i64()
+        assert constant(launcher, "const", "KNOWLEDGE_Q_MAX_BYTES", " = ") == fragment.proto.search.QUERY_MAX_BYTES.to_i64()
+    }
+}
+
+/// Goal: the bridge, which cannot depend on proto yet (images/ is a
+/// workspace of its own), takes a message's files as the platform
+/// bounds them: its `ATTACHMENT_MAX_BYTES` is proto's `BLOB_MAX_BYTES`
+/// (a computer's files never meet a zone's limit) and its
+/// `ATTACHMENTS_MAX` is `FILES_PER_MESSAGE`; it asks a chat of at most
+/// `HELD_IDS_MAX` post ids at once, as the platform answers; and it
+/// reads a page of a channel cut where the platform cuts one
+/// (`CHANNEL_PAGE_MAX_BYTES`: `CHANNEL_HTTP_PAGE_MAX_BYTES`). Its
+/// `HERMES_MEDIA_MAX_BYTES` is Hermes' own, and no platform limit.
+/// Method: its file, read and evaluated.
+test "the bridge takes files as the platform bounds them" {
+    provide { task.Host } {
+        let bridge = sh.read_text(paths.join(fragment.devstack.repo_root(), "images/bridge/src/limits.rs"))?
+        assert constant(bridge, "pub const", "ATTACHMENT_MAX_BYTES", ": u64 = ") == fragment.proto.limits.BLOB_MAX_BYTES.to_i64()
+        assert constant(bridge, "pub const", "ATTACHMENTS_MAX", ": usize = ") == fragment.proto.limits.FILES_PER_MESSAGE.to_i64()
+        assert constant(bridge, "pub const", "HELD_IDS_MAX", ": usize = ") == fragment.proto.limits.HELD_IDS_MAX.to_i64()
+        assert constant(bridge, "pub const", "CHANNEL_PAGE_MAX_BYTES", ": usize = ") == fragment.proto.limits.CHANNEL_HTTP_PAGE_MAX_BYTES.to_i64()
+    }
+}
+
+priv fn source_of(root: str, p: str) -> str needs { task.All } {
+    sh.read_text(paths.join(root, p)) catch { e => base.broken("$p: $e") }
+}
+
+/// Goal: a SimpleX door carries a reply's files as the platform bounds a
+/// message's (cell/door-rules.mjs `REPLY_FILES_MAX`, templates/simplex
+/// `FILES_MAX`: `FILES_PER_MESSAGE`), and its runner opens as many XFTP
+/// relays at once as a computer may (images/simplex-door `RELAYS_MAX`:
+/// `fragment_core::relay::OPEN_MAX`; images/ is a workspace of its own).
+/// Method: each copy, read and evaluated.
+test "a door carries files as the platform bounds them" {
+    provide { task.Host } {
+        let root = fragment.devstack.repo_root()
+        let most = fragment.proto.limits.FILES_PER_MESSAGE.to_i64()
+        assert constant(source_of(root, "cell/door-rules.mjs"), "export const", "REPLY_FILES_MAX", " = ") == most
+        assert constant(source_of(root, "templates/simplex/app.mjs"), "const", "FILES_MAX", " = ") == most
+        assert constant(source_of(root, "images/simplex-door/src/files.rs"), "pub const", "RELAYS_MAX", ": usize = ") == fragment.core.relay.OPEN_MAX.to_i64()
+    }
+}
+
+/// The sizes a file bound has been written as: 25 MiB (the old bound,
+/// copied by hand into every client until 2026-11), 100 MB (a zone's)
+/// and 256 MiB (a blob's), as integer expressions with their spaces,
+/// parentheses and digit separators taken out. `100000000` is a common
+/// number besides (a hundred megapixels, a ledger's neurons), so it
+/// counts only where its own clause speaks of what a file bound bounds.
+priv const FILE_BOUNDS: [str; 12] = ["25*1024*1024", "25<<20", "26214400", "100*1024*1024", "100<<20", "104857600", "100*1000*1000", "100e6", "1e8", "256*1024*1024", "256<<20", "268435456"]
+priv const ZONE_BOUND: str = "100000000"
+priv const ZONE_WORDS: [str; 6] = ["byte", "size", "upload", "file", "attach", "blob"]
+/// What ends a clause: an item of a list, an object or a statement.
+priv const CLAUSE_ENDS: [u8; 6] = b",;{}[]"
+
+/// How many times `line` writes a file bound (`FILE_BOUNDS`): each
+/// whole, no digit, letter or point before it, and no digit after it
+/// (nor a letter, after an exponent's: `1e8` in a hash is none). A bare
+/// `100000000` counts when the clause that holds it (`const UPLOAD_MOST
+/// = …`, `"uploadMaxBytes": …`, `let size = …`) names a file's bound;
+/// not for another clause of the line (a ledger row's neurons beside a
+/// storage row's byte-hours, 2026-11-07).
+priv fn file_bounds(line: str) -> u64 {
+    let squeezed = base.keep_chars(line, { c => !std.text.is_whitespace(c) && c != '_' && c != '(' && c != ')' })
+    let bytes = std.bytes.of_str(squeezed)
+    let zone = found_at(squeezed, ZONE_BOUND).filter({ i =>
+        let within = clause(squeezed, bytes, i)
+        seq.find(ZONE_WORDS, { w => within.contains(w) }).is_some()
+    }).len()
+    let whole = 0u64
+    for b in FILE_BOUNDS { whole += found_at(squeezed, b).len() }
+    whole + zone
+}
+
+/// Where `squeezed` writes `needle` whole.
+priv fn found_at(squeezed: str, needle: str) -> Vec<u64> {
+    let bytes = std.bytes.of_str(squeezed)
+    let found: Vec<u64> = []
+    let from = 0u64
+    while (try squeezed[from..].find(needle)).ok() is .Some(at) {
+        let i = from + at
+        let end = i + needle.len()
+        let before_ok = i == 0 || !(std.text.is_ascii_alnum(bytes[i - 1]) || bytes[i - 1] == '.')
+        let after_ok = end >= bytes.len() || !(std.text.is_ascii_digit(bytes[end]) || (needle.contains("e") && std.text.is_ascii_alnum(bytes[end])))
+        if before_ok && after_ok { found.push(i) }
+        from = end
+    }
+    found
+}
+
+/// The clause that holds the byte at `i`, in lower case.
+priv fn clause(squeezed: str, bytes: [u8], i: u64) -> str {
+    let (start, end) = (i, i)
+    while start > 0 && !seq.has(CLAUSE_ENDS, bytes[start - 1]) { start -= 1 }
+    while end < bytes.len && !seq.has(CLAUSE_ENDS, bytes[end]) { end += 1 }
+    base.lower("${squeezed[start..end]}")
+}
+
+/// Goal: a file bound is stated once (Paul, 2026-11-06: the chat's
+/// composer still refused 25 MB after the platform took 256 MiB, as
+/// the limit was copied into every client): proto's `limits`
+/// (`BLOB_MAX_BYTES`, `UPLOAD_MAX_BYTES_DEFAULT`), which the platform
+/// serves its clients (`UploadLimits`), and the app's fallback for a
+/// platform older than that, alone. images/ keeps its own bounds (the
+/// bridge's, held to proto above; Hermes' and SimpleX's own). Method:
+/// every Rust, JavaScript and Swift source of the platform, its
+/// clients and its tests, read.
+test "a file bound is written once" {
+    provide { task.Host } {
+        let root = fragment.devstack.repo_root()
+        let found: sorted.Map<str, u64> = sorted.Map.new()
+        let dirs: Vec<str> = seq.map(["cell", "cli", "crates", "templates", "applib", "ios", "xtask"], { d => paths.join(root, d) })
+        let read = 0u64
+        // bounded: the repository's own sources
+        while dirs.try_pop() is .Some(dir) {
+            let entries = sh.read_dir(dir) catch { _ => continue }
+            for entry in entries {
+                let path = entry.path.clone()
+                let name = entry.name.clone()
+                if files.is_dir(path) {
+                    // built output, third-party bundles and installs
+                    if !seq.has(["target", "build", "node_modules", "fixtures"], name) && !name.starts_with(".") {
+                        dirs.push(path)
+                    }
+                } else if paths.extension(path) is .Some(x) && seq.has(["rs", "js", "mjs", "ts", "swift"], x) {
+                    let rel = base.must(paths.strip_prefix(path, root), "under it")
+                    if rel == "xtask/src/guards.rs" {
+                        continue
+                    }
+                    read += 1
+                    let n = 0u64
+                    for l in (sh.read_text(path) catch { _ => "" }).lines() { n += file_bounds(l) }
+                    if n > 0 {
+                        let _ = found.insert(rel, n)
+                    }
+                }
+            }
+        }
+        assert read > 300 // the sources were found ({read})
+        let once = counts([("crates/proto/src/lib.rs", 2), ("ios/Sources/ChatMedia.swift", 1)])
+        assert found == once // a file bound is proto's `limits` (which clients read from the platform: `UploadLimits`), not a copy
+        assert file_bounds("const FILE_MAX_BYTES = 25 * 1024 * 1024;") == 1
+        assert file_bounds("static let bytesMax = 25 * 1_024 * 1_024") == 1
+        assert file_bounds("pub const UPLOAD_MAX_BYTES_DEFAULT: u64 = 100_000_000;") == 1
+        assert file_bounds("static let pixelsMax = 100_000_000") == 0 // not a byte count
+        assert file_bounds("let size = 1_268_435_456; // bytes") == 0 // within a longer number
+        assert file_bounds("const FILE_MAX = 100e6;") == 1
+        assert file_bounds("let most = 25 * (1024 * 1024);") == 1
+        assert file_bounds("const UPLOAD_MOST = 100000000;") == 1 // a bare count, named for what it bounds
+        assert file_bounds("Usage::Neurons { milli: 100_000_000 }") == 0 // not a file's
+        assert file_bounds(r#"{"rows":[{"usage":{"kind":"neurons","milli":100000000}},{"usage":{"byte_hours":9,"kind":"storage"}}]}"#) == 0 // a ledger's neurons beside another row's bytes
+        assert file_bounds(r#"{"limits":{"uploadMaxBytes":100000000,"filesPerMessage":8}}"#) == 1 // a key that names it
+        assert file_bounds("let size = 100_000_000; // bytes") == 1
+        assert file_bounds("let sha = \"9f1e8a\"; let x = \"1e8ab\";") == 0 // an exponent's spelling inside a hash
+    }
+}
+
+/// A function's code, from its signature to its closing brace at its indent,
+/// without its line comments.
+priv fn body(sources: sorted.Map<str, str>, file: str, sig: str) -> str {
+    let text = std.text.join(sources.at(file).lines().filter({ l => !base.trim_left(l).starts_with("//") }), "\n")
+    let at = (try text.find(sig)).ok() ?? base.broken("$file has $sig")
+    let end = (try text[at..].find("\n    }\n")).ok() ?? base.broken("$sig ends")
+    text[at..at + end].clone()
+}
+
+priv fn before_first_await(f: str) -> str {
+    f[..base.must((try f.find(".await")).ok(), "it awaits")].clone()
+}
+
+/// Goal: a run's Workflow is made with a fresh subrequest budget (the
+/// D2b depth spike on Cloudflare: a Workflow keeps the budget of the
+/// call that made it, and a call a busy object makes after it awaited
+/// may take another request's deeper one; runs started behind other
+/// calls lost 2 hops a generation, until a run's call into another
+/// object failed or `createBatch` made nothing). So queued runs start
+/// from the alarm alone, its first call out, all in one `createBatch`:
+/// `launch_queued` is called once, by the alarm, as its first await,
+/// and its own first await is that batch. Method: the cell's source,
+/// read; a line comment is not code.
+test "queued runs start first in the alarm" {
+    provide { task.Host } {
+        let sources = cell_sources()
+        assert uses(sources, "launch_queued(") == sorted.Map.of([("fragment.rs", 1u64), ("jobs.rs", 1)]) // made in jobs.rs, called by the alarm alone: a request arms the alarm (`arm_launch`)
+        let alarm = before_first_await(body(sources, "fragment.rs", "async fn alarm(&self) -> Result<Response> {"))
+        assert base.trim_right(alarm).ends_with("self.launch_queued()") // the alarm's first await is the launch: {alarm}
+        let launch = before_first_await(body(sources, "jobs.rs", "pub(crate) async fn launch_queued(&self) -> usize {"))
+        let last = seq.last(launch.lines()) ?? ""
+        assert last.contains("js::jobs_create_batch(") // the launch's first await is its one createBatch: {launch}
+        assert uses(sources, "js::jobs_create_batch(") == only("jobs.rs", 1) // and no other Workflow is made
+    }
+}

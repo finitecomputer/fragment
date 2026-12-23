@@ -1,0 +1,138 @@
+/// Bodies that come and go piece by piece.
+namespace worker
+
+/// A `ReadableStream`: a body to hand on as it is, or to read here
+/// (`ByteStream.from`).
+@derive(Copy)
+pub struct ReadableStream { js: JsValue }
+
+pub fn ReadableStream.at(js: JsValue) -> ReadableStream { ReadableStream { js } }
+pub fn ReadableStream.raw(s: ReadableStream) -> JsValue { s.js }
+
+/// Whether something reads it already.
+pub fn ReadableStream.locked(s: ReadableStream) -> bool needs { Host } {
+    s.js.field("locked").same(JsValue.TRUE)
+}
+
+/// Pipes it into a `WritableStream`; waits for the end.
+pub fn ReadableStream.pipe_to(s: ReadableStream, sink: JsValue) needs { Host } fails { base.Oops } {
+    s.js.tell_wait("pipeTo", [sink])?
+}
+
+/// Reads it to its end, keeping nothing.
+pub fn ReadableStream.drain(s: ReadableStream) needs { Host } fails { base.Oops } {
+    let sink = JsValue.construct("WritableStream", []) catch { e => fail e.oops() }
+    s.pipe_to(sink)?
+}
+
+/// The same bytes through a `TransformStream` of its own.
+pub fn ReadableStream.passed_on(s: ReadableStream) -> ReadableStream needs { Host } fails { base.Oops } {
+    let through = JsValue.construct("TransformStream", []) catch { e => fail e.oops() }
+    ReadableStream { js: s.js.call("pipeThrough", [through]) catch { e => fail e.oops() } }
+}
+
+/// What reads a stream here. It holds the stream's lock.
+@derive(Copy)
+pub struct ByteStream { js: JsValue }
+
+pub fn ByteStream.from(s: ReadableStream) -> ByteStream needs { Host } fails { base.Oops } {
+    ByteStream { js: given(Host.reader(s.js.id))? }
+}
+
+/// The next piece, waiting for it; none at the end, or once its sender is
+/// gone (`Error: aborted`, as workers-rs reads it).
+pub fn ByteStream.next(s: ByteStream) -> Option<Vec<u8>> needs { Host } fails { base.Oops } {
+    maybe_bytes(Host.resumed(Host.read_wait(s.js.id)))?
+}
+
+/// Lets the rest go: its sender is told nobody reads on.
+pub fn ByteStream.cancel(s: ByteStream) needs { Host } {
+    let _ = try s.js.call_wait("cancel", [])
+}
+
+/// What writes to a `WritableStream`.
+@derive(Copy)
+pub struct StreamWriter { js: JsValue }
+
+pub fn StreamWriter.new(sink: JsValue) -> StreamWriter needs { Host } fails { base.Oops } {
+    StreamWriter { js: sink.call("getWriter", []) catch { e => fail e.oops() } }
+}
+
+/// Waits until the stream has taken these.
+pub fn StreamWriter.write(w: StreamWriter, bytes: [u8]) needs { Host } fails { base.Oops } {
+    let piece = JsValue.from_bytes(bytes)
+    defer piece.free()
+    w.js.tell_wait("write", [piece])?
+}
+
+pub fn StreamWriter.close(w: StreamWriter) needs { Host } fails { base.Oops } {
+    w.js.tell_wait("close", [])?
+}
+
+pub fn StreamWriter.abort(w: StreamWriter) needs { Host } {
+    let _ = try w.js.call_wait("abort", [])
+}
+
+/// A body written here while something else reads it: `Response.from_stream`
+/// takes `body`, and a task (`wait_until`) writes to `writer`. What Rust
+/// makes with `stream::unfold` or an `mpsc` receiver is this.
+@derive(Copy)
+pub struct Pipe { pub writer: PipeWriter, pub body: ReadableStream }
+
+@derive(Copy)
+pub struct PipeWriter { js: JsValue }
+
+/// Of no known length.
+pub fn Pipe.new() -> Pipe needs { Host } { Pipe.made(-1.0) }
+
+/// Of exactly this many bytes, which a fetch then sends as its
+/// `content-length`: another length fails who reads it.
+pub fn Pipe.fixed(length: u64) -> Pipe needs { Host } { Pipe.made(length.to_f64()) }
+
+priv fn Pipe.made(length: f64) -> Pipe needs { Host } {
+    let js = given(Host.pipe(length)) catch { e => broken("a pipe: $e") }
+    Pipe { writer: PipeWriter { js }, body: ReadableStream { js: js.field("readable") } }
+}
+
+/// Hands a piece on without waiting: false once nobody reads any more.
+/// What is not read yet is held, without a bound: `ready` waits for that.
+pub fn PipeWriter.send(w: PipeWriter, bytes: [u8]) -> bool needs { Host } {
+    Host.pipe_send(w.js.id, bytes) == 0
+}
+
+/// Waits until the reader wants more: false once nobody reads any more.
+pub fn PipeWriter.ready(w: PipeWriter) -> bool needs { Host } {
+    Host.resumed(Host.pipe_ready_wait(w.js.id)) == 1
+}
+
+/// `ready`, then `send`: writes no faster than the reader reads.
+pub fn PipeWriter.write(w: PipeWriter, bytes: [u8]) -> bool needs { Host } {
+    w.ready() && w.send(bytes)
+}
+
+/// The end.
+pub fn PipeWriter.close(w: PipeWriter) needs { Host } {
+    let _ = Host.pipe_end(w.js.id, [], 0)
+}
+
+/// The end, broken: who reads it gets this error.
+pub fn PipeWriter.fail_with(w: PipeWriter, e: base.Oops) needs { Host } {
+    let _ = Host.pipe_end(w.js.id, base.bytes(e.says), 1)
+}
+
+/// A piece of `joined`.
+pub enum BodyPart { Bytes(Vec<u8>), Stream(ReadableStream) }
+
+/// These one after the other, as one body of `length` bytes
+/// (`FixedLengthStream`): another length fails who reads it. The host
+/// pumps; nothing here waits for it.
+pub fn joined(parts: [BodyPart], length: u64) -> ReadableStream needs { Host } fails { base.Oops } {
+    let list = JsValue.array([])
+    for part in parts {
+        match part {
+            .Bytes(b) => list.push(JsValue.from_bytes(b)),
+            .Stream(s) => list.push(s.js),
+        }
+    }
+    ReadableStream { js: given(Host.joined(list.id, length.to_f64()))? }
+}

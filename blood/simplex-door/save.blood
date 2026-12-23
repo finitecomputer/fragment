@@ -1,0 +1,108 @@
+/// When a door's save is due (`Due`, pure) and what moved since (`Watch`):
+/// its runner's own. The save's format (pack, unpack, stage, place) is
+/// the bridge's (`fragment_bridge::simplex::save`), which a computer's
+/// bridge shares to make a door's first save of a link it hands over.
+namespace fragment.simplex_door.save
+
+/// Each database's `data_version`, on connections of the watcher's own: it
+/// moves when another connection (the core's) commits.
+pub struct Watch {
+    /// The chat database's, then the agent database's.
+    priv chat: rusqlite.Connection,
+    priv agent: rusqlite.Connection,
+}
+
+pub fn Watch.open(dir: str) -> Watch needs { bridge.All } fails { fragment.bridge.simplex.save.SaveError } {
+    let chat = watched(paths.join(dir, fragment.bridge.simplex.save.DBS[0]))?
+    let agent = watched(paths.join(dir, fragment.bridge.simplex.save.DBS[1])) catch { e =>
+        {
+            let _ = try chat.close()
+            fail e
+        }
+    }
+    Watch { chat, agent }
+}
+
+priv fn watched(path: str) -> rusqlite.Connection needs { bridge.All } fails { fragment.bridge.simplex.save.SaveError } {
+    let c = rusqlite.Connection.open_with_flags(path, rusqlite.OpenFlags.SQLITE_OPEN_READ_ONLY.with(rusqlite.OpenFlags.SQLITE_OPEN_NO_MUTEX)) catch { e => fail fragment.bridge.simplex.save.SaveError.Io("$e") }
+    c.busy_timeout(os.ms(fragment.bridge.simplex.save.BUSY_MS)) catch { e =>
+        {
+            let _ = try c.close()
+            fail fragment.bridge.simplex.save.SaveError.Io("$e")
+        }
+    }
+    c
+}
+
+/// The chat database's version, then the agent database's.
+pub fn Watch.versions(me: Watch) -> [i64; 2] needs { bridge.All } {
+    [version(me.chat), version(me.agent)]
+}
+
+priv fn version(c: rusqlite.Connection) -> i64 needs { bridge.All } {
+    let row = c.query_row("PRAGMA data_version", []) catch { _ => return -1 }
+    row.int(0)
+}
+
+pub fn Watch.free(move me: Watch) needs { bridge.All } {
+    let Watch { chat, agent } = move me
+    let _ = try chat.close()
+    let _ = try agent.close()
+}
+
+/// A change is saved this long after it is seen (more meanwhile go in the
+/// same save).
+pub const DEBOUNCE_MS: u64 = 1_000
+/// Saves are at least this far apart: each takes CPU the core needs for
+/// the messages themselves (measured on `lite`, 2026-11-18: 53 saves of
+/// 3.4 s each during a burst of 100 each way, the burst itself slowed).
+pub const GAP_MS_MIN: u64 = 3_000
+/// A change of the agent database alone, with nothing said by the core
+/// meanwhile, is its server statistics (`servers_stats`, rewritten every
+/// 10 s while idle: measured): saved this late at most.
+pub const SLOW_MS: u64 = 10 * 60_000
+// a change waits less than the gap, the gap less than idle statistics
+priv const HOLDS_1: () = { assert DEBOUNCE_MS < GAP_MS_MIN && GAP_MS_MIN < SLOW_MS }
+
+/// When the next save is due, from what changed: the rule alone, its clock
+/// the caller's (ms since the runner started), so it is tested on its own.
+@derive(Default)
+pub struct Due {
+    /// A change that matters (a message, a contact, the runner's own
+    /// state), first seen at.
+    priv fast: Option<u64>,
+    /// The core's idle statistics alone, first seen at.
+    priv slow: Option<u64>,
+    /// When the last save began.
+    priv last: Option<u64>,
+}
+
+/// A change that matters, seen at `now`.
+pub fn Due.changed(mut me: Due, now: u64) {
+    let _ = base.get_or_insert(mut me.fast, now)
+}
+
+/// The agent database alone changed at `now`, the core silent.
+pub fn Due.idle_stats(mut me: Due, now: u64) {
+    let _ = base.get_or_insert(mut me.slow, now)
+}
+
+/// Whether a save begins at `now`: a change `DEBOUNCE_MS` old and the
+/// last save `GAP_MS_MIN` ago, or idle statistics `SLOW_MS` old.
+pub fn Due.take(mut me: Due, now: u64) -> bool {
+    let gap = !(me.last is .Some(l) && !(now.saturating_sub(l) >= GAP_MS_MIN))
+    let fast = (me.fast is .Some(t) && now.saturating_sub(t) >= DEBOUNCE_MS) && gap
+    let slow = (me.slow is .Some(t) && now.saturating_sub(t) >= SLOW_MS)
+    if fast || slow {
+        me.fast = .None
+        me.slow = .None
+        me.last = .Some(now)
+    }
+    fast || slow
+}
+
+/// A save that failed: what it held is due again (after the gap).
+pub fn Due.failed(mut me: Due, at: u64) {
+    let _ = base.get_or_insert(mut me.fast, at)
+}
+

@@ -1,0 +1,455 @@
+namespace fragment.devstack.front
+
+priv const NAMED: str = r#"[InspectorProxyWorker] handleProxyControllerIncomingMessage {"type":"reloadComplete","proxyData":{"userWorkerUrl":{"protocol":"http:","hostname":"127.0.0.1","port":"43765"},"userWorkerInspectorUrl":{"protocol":"ws:","hostname":"127.0.0.1","port":"43153","pathname":"/core:user:fragment"},"headers":{"MF-Proxy-Shared-Secret":"05346fd5"},"liveReload":false}}"#
+
+/// Valid: a `reloadComplete` line names the runtime's port. Invalid: a
+/// line naming none, another host, port 0, or junk names nothing.
+test "the runtime is named by wranglers restart line" {
+    assert runtime_port(NAMED) == .Some(43765)
+    assert runtime_port(NAMED.replace("127.0.0.1\",\"port\":\"43765", "0.0.0.0\",\"port\":\"43765")) == .None
+    assert runtime_port(NAMED.replace("\"port\":\"43765\"", "\"port\":\"0\"")) == .None
+    assert runtime_port(NAMED.replace("\"port\":\"43765\"", "\"port\":\"x\"")) == .None
+    assert runtime_port(r#"{"type":"reloadComplete","proxyData":{}}"#) == .None
+    assert runtime_port("[wrangler:info] Ready on http://127.0.0.1:8790") == .None
+}
+
+priv fn holds(ok: bool, why: str) needs { os.All } {
+    fragment.devstack.holds(ok, why)
+}
+
+/// A start, a restart that moves the port, and wrangler's end: a
+/// connection waits through the restart and meets the new port; once
+/// wrangler is gone, none waits.
+test "a connection waits through a restart" {
+    provide { task.Host } {
+        let heard = Heard.new()
+        holds(heard.named(os.ms(10)) == .None, "nothing named yet")
+        heard.line(std.bytes.of_str(NAMED))
+        holds(heard.named(0) == .Some(43765), "named")
+        heard.line(std.bytes.of_str(r#"[InspectorProxyWorker] handleProxyControllerIncomingMessage {"type":"reloadStart"}"#))
+        holds(heard.running(.None, os.ms(10)) == .None, "restarting: no port")
+        heard.line(std.bytes.of_str(NAMED.replace("43765", "39825")))
+        holds(heard.running(.None, 0) == .Some(39825), "restarted")
+        // replay: the same line again changes nothing
+        heard.line(std.bytes.of_str(NAMED.replace("43765", "39825")))
+        holds(heard.running(.Some(43765), 0) == .Some(39825), "the new port")
+        holds(heard.running(.Some(39825), os.ms(10)) == .None, "refused there, and nothing newer")
+        heard.ended()
+        let t0 = os.Instant.now()
+        holds(heard.running(.None, os.secs(5)) == .None && t0.elapsed() < os.secs(4), "gone: no wait")
+        heard.free()
+    }
+}
+
+/// A listener on a free port of this machine, and the port.
+priv fn listening() -> (net.Listener, u16) needs { task.All } {
+    let l = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a listener")
+    let port = base.sure((try l.port()), "its port")
+    (move l, port)
+}
+
+priv fn dialed(port: u16) -> net.Stream needs { task.All } {
+    base.sure((try net.connect("127.0.0.1", port, clock.NEVER)), "a connection")
+}
+
+priv fn accepted(l: net.Listener) -> net.Stream needs { task.All } {
+    base.sure(base.must(l.accept(), "a client"), "accepted")
+}
+
+/// Two ends of one connection on this machine.
+priv fn pair() -> (net.Stream, net.Stream) needs { task.All } {
+    let (l, port) = listening()
+    let near = dialed(port)
+    let far = accepted(l)
+    l.close()
+    (move near, move far)
+}
+
+/// What `s` has for us now, without waiting: how many bytes.
+priv fn drain(s: net.Stream) -> u64 needs { task.All } {
+    let buf = Vec.zeroed_u8(64 * 1024)
+    let got = 0u64
+    loop {
+        match (try s.try_read(mut buf)) {
+            .Ok(0) => return got,
+            .Ok(n) => got += n,
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    return got
+                }
+                base.broken<()>("the far end reads: $e")
+            }
+        }
+    }
+}
+
+/// `from` copied to `to`, with a look at its `far` end at each read: how many
+/// bytes were passed on, how many arrived, and what arrived early.
+priv fn copied(from: net.Stream, to: net.Stream, far: net.Stream) -> (u64, u64, Vec<(u64, u64)>) needs { task.All } {
+    let (passed, arrived) = (0u64, 0u64)
+    let early: Vec<(u64, u64)> = []
+    copy(from, to, { bytes => {
+        arrived += drain(far)
+        if arrived > passed {
+            early.push((passed, arrived))
+        }
+        passed += bytes.len()
+    } })
+    let buf = Vec.zeroed_u8(64 * 1024)
+    loop {
+        let n = base.sure((try far.read(mut buf)), "the rest")
+        if n == 0 {
+            break
+        }
+        arrived += n
+    }
+    (passed, arrived, early)
+}
+
+/// Each read is seen before it is passed on: whenever `seen` runs, the
+/// far end has none of that read. So a request is recorded before the
+/// runtime can answer it (Alex's review of #748: a fast answer to a
+/// request not yet recorded was dropped, the next answers each said as
+/// the request before's). Bytes passed on before may still be on their
+/// way (the sender holds small writes while an ACK is out: CI's runners
+/// held 36 KB once), so only bytes past those seen are early.
+test "a read is seen before it is passed on" {
+    provide { task.Host } {
+        let (client, from) = pair()
+        let (to, far) = pair()
+        let sent = 0u64
+        let got: (u64, u64, Vec<(u64, u64)>) = (0, 0, [])
+        scope {
+            let copying = fork { copied(from, to, far) }
+            for i in 0..500u64 {
+                let text = std.text.repeat("GET /$i HTTP/1.1\r\nhost: x\r\n\r\n", 1 + i % 7)
+                base.sure((try client.write_all(std.bytes.of_str(text))), "sent")
+                sent += text.len()
+            }
+            base.sure((try client.shutdown_write()), "its end")
+            got = std.tasks.Task.join_ok(move copying)
+        }
+        client.close()
+        from.close()
+        to.close()
+        far.close()
+        let (passed, arrived, early) = got
+        assert early.is_empty() // bytes reached the far end before they were seen (passed, arrived): {early:?}
+        assert (passed, arrived) == (sent, sent) // every byte passed on
+    }
+}
+
+/// A line of `s`, its end included, or what is left at its end (nothing);
+/// `held` is what was read past it.
+priv fn line_of(s: net.Stream, mut held: Vec<u8>) -> str needs { task.All } {
+    let buf = Vec.zeroed_u8(8 * 1024)
+    loop {
+        let lf = std.bytes.find_byte(held, 0, held.len(), '\n')
+        if lf < held.len() {
+            let line = std.text.from_utf8_lossy(held[0..lf + 1])
+            held = seq.after(held, lf + 1)
+            return line
+        }
+        // a connection cut is its end
+        let n = (try s.read(mut buf)).ok() ?? 0
+        if n == 0 {
+            let line = std.text.from_utf8_lossy(held)
+            held = []
+            return line
+        }
+        held.push_bytes(buf[0..n])
+    }
+}
+
+/// A runtime of a few lines: each request answered at once, its status
+/// the path's last part; a 200's or 404's body is 5 bytes (none to a
+/// HEAD, though its length says 5), a 204's or 304's none.
+priv fn serve(s: net.Stream) needs { task.All } {
+    let held: Vec<u8> = []
+    loop {
+        let line = line_of(s, mut held)
+        if line.is_empty() {
+            return
+        }
+        while line_of(s, mut held).len() > 2 {}
+        let parts = std.text.split(line, " ")
+        let (method, path) = (parts[0].clone(), parts[1].clone())
+        let named = std.text.split(path, "/")
+        let status = base.must(nums.read_u16(named[named.len() - 1]), "a status")
+        let said = if status == 204 || status == 304 {
+            "HTTP/1.1 $status X\r\n\r\n"
+        } else if method == "HEAD" {
+            "HTTP/1.1 $status X\r\ncontent-length: 5\r\n\r\n"
+        } else {
+            "HTTP/1.1 $status X\r\ncontent-length: 5\r\n\r\nhello"
+        }
+        if (try s.write_all(std.bytes.of_str(said))).is_err() {
+            return
+        }
+    }
+}
+
+/// `serve` for the next `times` clients, one after the other.
+priv fn serves(runtime: net.Listener, times: u64) needs { task.All } {
+    for _ in 0..times {
+        let s = accepted(runtime)
+        serve(s)
+        s.close()
+    }
+}
+
+/// An answer read whole, as a client reads it: its status.
+priv fn answer(s: net.Stream, mut held: Vec<u8>, method: str) -> u16 needs { task.All } {
+    let line = line_of(s, mut held)
+    let status = base.must(nums.read_u16(std.text.split(line, " ")[1]), "a status")
+    let length = 0u64
+    loop {
+        let h = line_of(s, mut held)
+        if h == "\r\n" || h.is_empty() {
+            break
+        }
+        if (try std.text.ascii_lower_str(h).strip_prefix("content-length:")).ok() is .Some(v) {
+            length = base.must(nums.read_u64(base.trimmed(v)), "a length")
+        }
+    }
+    if method != "HEAD" && status != 204 && status != 304 {
+        let buf = Vec.zeroed_u8(1024)
+        while held.len() < length {
+            let n = base.sure((try s.read(mut buf)), "its body")
+            base.must(if n > 0 { Option.Some(()) } else { .None }, "its body whole")
+            held.push_bytes(buf[0..n])
+        }
+        held = seq.after(held, length)
+    }
+    status
+}
+
+/// A request to `port`, to be answered.
+priv fn asked(port: u16) -> net.Stream needs { task.All } {
+    let client = dialed(port)
+    base.sure((try client.write_all(b"GET /a/200 HTTP/1.1\r\nhost: x\r\n\r\n")), "asked")
+    client
+}
+
+/// A log of a test's own, and its path.
+priv fn a_log() -> (Log, str) needs { os.All } {
+    let path = paths.join(os.temp_dir(), "front-log-${fragment.devstack.random_hex(4)}")
+    (Log.new(base.sure((try files.create(path)), "a log")), path)
+}
+
+/// Goal: the node's port is its maker's across the node's lives. With a
+/// life's front door gone, no other socket can bind the port, and a
+/// client that dials then is answered once the next life's door is
+/// open, as one dialing during a boot is.
+test "a held port outlives each front door" {
+    provide { task.Host } {
+        fragment.devstack.staged({ stack => {
+            let (runtime, its_port) = listening()
+            let heard = Heard.new()
+            heard.line(std.bytes.of_str(NAMED.replace("43765", "$its_port")))
+            let (door, port) = listening()
+            let held = Held.new(move door)
+            let (log, path) = a_log()
+            scope {
+                let serving = fork { serves(runtime, 2) }
+                let first = Front.serve(stack, held, heard, log)
+                let client = asked(port)
+                let kept: Vec<u8> = []
+                holds(answer(client, mut kept, "GET") == 200, "through the first life's door")
+                client.close()
+                first.free()
+                holds((try fragment.devstack.hold_port(port)).map({ move h => h.free() }).is_err(), "no other socket binds the port between lives")
+                let waiting = asked(port)
+                let second = Front.serve(stack, held, heard, log)
+                kept = []
+                holds(answer(waiting, mut kept, "GET") == 200, "a client that dialed between lives, answered through the next")
+                waiting.close()
+                second.free()
+                std.tasks.Task.join_ok(move serving)
+            }
+            runtime.close()
+            heard.free()
+            held.free()
+            log.free()
+            let _ = try files.remove_file(path)
+            .Ok(())
+        } })
+    }
+}
+
+/// `pass` for the next client.
+priv fn passes_one(front: net.Listener, heard: Heard, log: Log) needs { task.All } {
+    let client = accepted(front)
+    pass(client, heard, log)
+    client.close()
+}
+
+/// Through `pass`, to a runtime that answers each request at once: 1,000
+/// requests kept alive on one connection, each with a 4 KiB header, HEAD
+/// then GET in turn, their paths and statuses mixed. Every answer
+/// reaches the client, and the log says each request with its own
+/// answer, in order, none unanswered (Alex's review of #748: one in a
+/// thousand was dropped and another said unanswered).
+test "each request is logged with its own answer" {
+    provide { task.Host } {
+        a_thousand_asked()
+    }
+}
+
+/// How many requests, and the statuses asked for in turn.
+priv const ASKED: u64 = 1_000
+priv const STATUSES: [u16; 4] = [200, 204, 304, 404]
+
+priv fn a_thousand_asked() needs { task.All } {
+    let (runtime, its_port) = listening()
+    let heard = Heard.new()
+    heard.line(std.bytes.of_str(NAMED.replace("43765", "$its_port")))
+    let (front, at) = listening()
+    let (log, path) = a_log()
+    let cookie = std.text.repeat("c", 4096)
+    let expected: Vec<str> = []
+    scope {
+        let serving = fork { serves(runtime, 1) }
+        let passing = fork { passes_one(front, heard, log) }
+        let client = dialed(at)
+        let kept: Vec<u8> = []
+        for i in 0..ASKED {
+            let method = if i % 2 == 0 { "HEAD" } else { "GET" }
+            let status = STATUSES[i / 2 % STATUSES.len()]
+            let path = "/r$i/$status"
+            base.sure((try client.write_all(std.bytes.of_str("$method $path HTTP/1.1\r\nhost: x\r\ncookie: $cookie\r\n\r\n"))), "asked")
+            holds(answer(client, mut kept, method) == status, "$method $path's answer reaches the client")
+            expected.push("[front] $method $path $status")
+        }
+        client.close()
+        std.tasks.Task.join_ok(move passing)
+        std.tasks.Task.join_ok(move serving)
+    }
+    runtime.close()
+    front.close()
+    heard.free()
+    log.free()
+    let text = base.sure((try files.read_to_string(path)), "its log")
+    let _ = try files.remove_file(path)
+    let said = seq.map(std.text.lines(text), { l => base.rsplit_once(l, " (").map({ move p => p.0.clone() }) ?? l.clone() })
+    let first_wrong: Option<u64> = .None
+    for i in 0..std.num.min(said.len(), expected.len()) {
+        if first_wrong.is_none() && said[i] != expected[i] {
+            first_wrong = .Some(i)
+        }
+    }
+    if said.len() != ASKED || first_wrong.is_some() {
+        base.broken<()>("${said.len()} lines for $ASKED requests; the first wrong: ${first_wrong.map({ move i => "${expected[i]}: ${said[i]}" }) ?? "none"}")
+    }
+}
+
+/// A runtime that keeps its one connection open and silent once its client
+/// went, until `stay` says otherwise.
+priv fn stays(runtime: net.Listener, stay: chan.Watch<bool>) needs { task.All } {
+    let s = accepted(runtime)
+    let buf = Vec.zeroed_u8(1024)
+    let n = base.sure((try s.read(mut buf)), "a request")
+    holds(std.text.from_utf8_lossy(buf[0..n]).ends_with("\r\n\r\n"), "a request")
+    base.sure((try s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\r\n")), "upgraded")
+    // the client's end seen, the connection kept, and nothing said
+    while ((try s.read(mut buf)).ok() ?? 0) > 0 {}
+    let _ = task.select<()>({ mut w => if stay.is(true, w) { .Some(()) } else { .None } })
+    s.close()
+}
+
+/// `passes_one`, and `passed` told once it has ended.
+priv fn passes_and_says(front: net.Listener, heard: Heard, log: Log, passed: chan.Watch<bool>) needs { task.All } {
+    passes_one(front, heard, log)
+    let _ = passed.set(true)
+}
+
+/// A client that goes, from a runtime that keeps the connection open and
+/// silent after it (workerd does so for a WebSocket whose client closed,
+/// half-closed or not): the pass ends, and lets the connection go. Before,
+/// each such pass waited on the runtime for good, a thread and two sockets
+/// a closed socket: a repro of reloads, each closing two WebSockets, held
+/// 28,000 in ten minutes, until connections were reset.
+test "a client that goes ends its pass though the runtime stays" {
+    provide { task.Host } {
+        let (runtime, its_port) = listening()
+        let heard = Heard.new()
+        heard.line(std.bytes.of_str(NAMED.replace("43765", "$its_port")))
+        let (front, at) = listening()
+        let (log, path) = a_log()
+        let (stay, passed) = (chan.Watch.new(false), chan.Watch.new(false))
+        scope {
+            let staying = fork { stays(runtime, stay) }
+            let passing = fork { passes_and_says(front, heard, log, passed) }
+            let client = dialed(at)
+            base.sure((try client.write_all(b"GET /ws HTTP/1.1\r\nhost: x\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\r\n")), "asked")
+            let answer = Vec.zeroed_u8(12)
+            base.sure((try client.read_exact(mut answer)), "answered")
+            holds(answer == std.bytes.of_str("HTTP/1.1 101"), "upgraded")
+            client.close()
+            // bounded only so a failure says so rather than hanging the suite
+            let until = clock.after(os.secs(10))
+            let ended = task.select<bool>({ mut w => if passed.is(true, w) { .Some(true) } else if w.at(until) { .Some(false) } else { .None } })
+            holds(ended == .Some(true), "the pass ended")
+            let _ = stay.set(true)
+            std.tasks.Task.join_ok(move passing)
+            std.tasks.Task.join_ok(move staying)
+        }
+        runtime.close()
+        front.close()
+        heard.free()
+        log.free()
+        stay.free()
+        passed.free()
+        let _ = try files.remove_file(path)
+    }
+}
+
+/// Goal: a client that keeps its connection once the runtime has closed it
+/// is let go: `Stack.run` waits for the pass, and a node that stopped with a
+/// browser on it left `dev` running for good (Boat, 2026-12-23). What the
+/// runtime said last is read first.
+test "a client that stays is let go once its runtime is gone" {
+    provide { task.Host } {
+        let (runtime, its_port) = listening()
+        let heard = Heard.new()
+        heard.line(std.bytes.of_str(NAMED.replace("43765", "$its_port")))
+        let (front, at) = listening()
+        let (log, path) = a_log()
+        let passed = chan.Watch.new(false)
+        scope {
+            let going = fork { answers_and_goes(runtime) }
+            let passing = fork { passes_and_says(front, heard, log, passed) }
+            let client = dialed(at)
+            base.sure((try client.write_all(b"GET /last HTTP/1.1\r\nhost: x\r\n\r\n")), "asked")
+            let until = clock.after(os.secs(10))
+            let ended = task.select<bool>({ mut w => if passed.is(true, w) { .Some(true) } else if w.at(until) { .Some(false) } else { .None } })
+            holds(ended == .Some(true), "the pass ended")
+            let answer: Vec<u8> = []
+            let buf = Vec.zeroed_u8(1024)
+            loop {
+                let n = (try client.read(mut buf)).ok() ?? 0
+                if n == 0 { break }
+                answer.push_bytes(buf[0..n])
+            }
+            holds(std.text.from_utf8_lossy(answer[..]) == "HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nlast", "its last answer is read whole")
+            client.close()
+            std.tasks.Task.join_ok(move passing)
+            std.tasks.Task.join_ok(move going)
+        }
+        runtime.close()
+        front.close()
+        heard.free()
+        log.free()
+        passed.free()
+        let _ = try files.remove_file(path)
+    }
+}
+
+/// A runtime that answers one request and closes.
+priv fn answers_and_goes(runtime: net.Listener) needs { task.All } {
+    let s = accepted(runtime)
+    let buf = Vec.zeroed_u8(1024)
+    let _ = base.sure((try s.read(mut buf)), "a request")
+    base.sure((try s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nlast")), "answered")
+    s.close()
+}

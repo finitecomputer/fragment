@@ -1,0 +1,722 @@
+/// The run itself: every case once a trial, streamed as it goes.
+namespace fragment.bench_memory
+
+/// `PASS` or `FAIL`, or what it is instead of scored.
+priv fn outcome_word(rec: fragment.bench_memory.report.CaseRunResult) -> str {
+    if rec.status != "scored" {
+        std.text.upper(rec.status)
+    } else if rec.grade.passed {
+        "PASS"
+    } else {
+        "FAIL"
+    }
+}
+
+/// Whether the eval's owner can read this Brain here.
+priv fn readable(seeded: fragment.bench_memory.client.SeedState, brain: str) -> bool {
+    seeded.brains.contains(brain) && !brain.contains("restricted")
+}
+
+/// Whether both know `brain`'s HEAD, and not as the same.
+priv fn differ(a: sorted.Map<str, str>, b: sorted.Map<str, str>, brain: str) -> bool {
+    a.get(brain) is .Some(x) && b.get(brain) is .Some(y) && x != y
+}
+
+/// A pending row's state checks, looked at again: what it is scored if every one could be.
+priv fn resumed_state_checks(client: fragment.bench_memory.client.FragmentClient, keys: fragment.nip98.Keys, seeded: fragment.bench_memory.client.SeedState, f: fragment.bench_memory.fixture.Fixture, case: fragment.bench_memory.fixture.EvalCase, pending: fragment.bench_memory.report.CaseRunResult, judge: Option<fragment.bench_memory.grade.JudgeConfig>) -> fragment.bench_memory.report.CaseRunResult needs { task.All } fails { base.Oops } {
+    let g = fragment.bench_memory.grade.grade_case(case, pending.answer, pending.visible_reply_count, judge)?
+    let sc = evaluate_state_checks(
+        client,
+        keys,
+        seeded,
+        f,
+        case,
+        pending.answer,
+        pending.pre_turn_pins,
+        pending.pre_turn_writes,
+    )?
+    apply_state_checks_to_grade(mut g, sc)
+    let finished = pending.clone()
+    finished.status = "scored"
+    finished.grade = g
+    finished.state_checks = sc
+    finished.infra_error = .None
+    finished.state_check_pending = false
+    finished.terminal = false
+    finished.is_regrade_update = true
+    finished.post_turn_pins.clear()
+    finished.pre_turn_pins.clear()
+    finished.pre_turn_writes.clear()
+    finished.observed_post_turn_pins.clear()
+    finished
+}
+
+/// One of a case's `pre_turn_commits`: written, and its index waited for.
+priv fn pre_turn_commit(client: fragment.bench_memory.client.FragmentClient, keys: fragment.nip98.Keys, seeded: fragment.bench_memory.client.SeedState, case: fragment.bench_memory.fixture.EvalCase, trial: u64, idx: u64, commit: fragment.bench_memory.fixture.PreTurnCommit, mut expected_pins: sorted.Map<str, str>, mut turn_pin_updates: sorted.Map<str, str>) needs { task.All } fails { base.Oops } {
+    let full_brain = seeded.brains.get(commit.brain) ?? fail base.oops("pre_turn_commit missing seeded brain '${commit.brain}'")
+    let prev_writes: Option<u64> = if commit.index_probe.is_none() {
+        .Some(client.read_brain_index_writes(keys, full_brain)?)
+    } else {
+        .None
+    }
+    let ops: Vec<fragment.bench_memory.fixture.FileOp> = []
+    for (p, t) in commit.files.entries_view() {
+        ops.push(fragment.bench_memory.fixture.FileOp.Put { path: p.clone(), text: t.clone() })
+    }
+    for del in commit.deletes {
+        ops.push(fragment.bench_memory.fixture.FileOp.Delete { path: del.clone() })
+    }
+    let sha = client.commit_ops(
+        keys,
+        full_brain,
+        "pre-${seeded.seed_id}-${case.id}-$trial-$idx",
+        commit.message,
+        ops,
+    )?
+    let _ = expected_pins.insert(commit.brain.clone(), sha.clone())
+    let _ = turn_pin_updates.insert(commit.brain.clone(), sha)
+    let rev_refs: Vec<(str, str)> = []
+    for (p, text) in commit.files.entries_view() {
+        if is_indexable_brain_path(p) {
+            rev_refs.push((p.clone(), sha256_hex(std.bytes.of_str(text))))
+        }
+    }
+    if commit.index_probe is .Some(probe) {
+        let _ = client.wait_brain_indexed_with_revisions(
+            keys,
+            full_brain,
+            1,
+            [(probe.query.clone(), probe.path.clone(), probe.snippet_regex.clone())],
+            rev_refs,
+            .None,
+            os.secs(90),
+        )?
+    } else {
+        let _ = client.wait_brain_indexed_with_revisions(
+            keys,
+            full_brain,
+            1,
+            [],
+            rev_refs,
+            prev_writes,
+            os.secs(90),
+        )?
+    }
+}
+
+pub fn run_eval_cases(client: fragment.bench_memory.client.FragmentClient, keys: fragment.nip98.Keys, seeded: fragment.bench_memory.client.SeedState, f: fragment.bench_memory.fixture.Fixture, selected: [fragment.bench_memory.fixture.EvalCase], stream_path: str, resume: bool, trials: u64, order_seed: Option<u64>, partial: bool, timeout: u64, judge: Option<fragment.bench_memory.grade.JudgeConfig>, grader_info: fragment.bench_memory.report.GraderInfo) -> fragment.bench_memory.report.EvalReport needs { task.All } fails { base.Oops } {
+    under(stream_path)?
+
+    let selected_ids: sorted.Set<str> = sorted.Set.of(seq.map(selected, { c => c.id.clone() }))
+    let selected_case_order: Vec<str> = seq.map(selected, { c => c.id.clone() })
+    let expected_header = fragment.bench_memory.report.StreamHeader {
+        kind: "header",
+        run_id: .None,
+        seed_id: seeded.seed_id.clone(),
+        world_hash: seeded.world_hash.clone(),
+        cases_hash: f.cases_hash.clone(),
+        grader: grader_info.clone(),
+        order_seed,
+        trials,
+        selected_cases: selected_case_order,
+    }
+    let loaded = if resume && files.exists(stream_path) {
+        let l = load_and_repair_sidecar(stream_path, expected_header, selected_ids, trials)?
+        fragment.bench_memory.report.say("Resumed ${l.prior_by_key.len()} verified completed rows (${l.pending_dispatches.len()} pending dispatches, run_id=${l.run_id}) from $stream_path")
+        l
+    } else {
+        let run_id = generate_run_id()?
+        let new_header = expected_header.clone()
+        new_header.run_id = .Some(run_id.clone())
+        write_stream_header(stream_path, new_header)?
+        empty_sidecar(run_id)
+    }
+    let run_id = loaded.run_id.clone()
+    let prior_by_key = loaded.prior_by_key.clone()
+    let pending_state_checks = loaded.pending_state_checks.clone()
+    let pending_dispatches = loaded.pending_dispatches.clone()
+    let dispatch_attempts = loaded.dispatch_attempts.clone()
+    let prior_world_drifted = loaded.prior_world_drifted
+    let observed_order = loaded.observed_order.clone()
+    let dispatched_keys = loaded.dispatched_keys.clone()
+    let mutating_keys = loaded.mutating_keys.clone()
+
+    // If a judge is configured, retry grading any resumed rows that fell back due to a transient judge error
+    // (re-grading the stored answer without re-running the agent turn, preserving recorded state-check failures!).
+    if judge is .Some(judge_cfg) {
+        let case_by_id: sorted.Map<str, fragment.bench_memory.fixture.EvalCase> = sorted.Map.of(seq.map(selected, { c => (c.id.clone(), c.clone()) }))
+        for (key, held) in prior_by_key.pairs() {
+            if held.status != "scored" || held.grade.judge_error.is_none() {
+                continue
+            }
+            if case_by_id.get(key.id) is .Some(case) {
+                let rec = held.clone()
+                let new_grade = fragment.bench_memory.grade.grade_case(case, rec.answer, rec.visible_reply_count, .Some(judge_cfg.clone()))?
+                if new_grade.judge_error.is_none() {
+                    apply_state_checks_to_grade(mut new_grade, rec.state_checks)
+                    fragment.bench_memory.report.say("  Re-graded ${rec.id} (t${rec.trial}) with restored judge -> ${if new_grade.passed { "PASS" } else { "FAIL" }}")
+                    rec.grade = new_grade
+                    rec.is_regrade_update = true
+                    rec.post_turn_pins.clear()
+                    append_jsonl(stream_path, rec)?
+                    let _ = prior_by_key.insert(key.clone(), rec)
+                }
+            }
+        }
+    }
+
+    let expected_pins = expected_accessible_pins(seeded)
+    // Replay authorized post-turn pin transitions from EVERY valid in-scope sidecar row in file order
+    // (including retriable `infra_error`/`timeout` rows and pending `DispatchIntent` pre-turn commits).
+    for (brain, sha) in loaded.replayed_pins.entries_view() {
+        let _ = expected_pins.insert(brain.clone(), sha.clone())
+    }
+    // Exclude authorized `allowed_writes` of any pending pre-dispatch intent from startup drift
+    // detection: if the runner crashed AFTER the server accepted a mutating turn and its edit
+    // already landed, reconciling that turn below will advance `expected_pins` cleanly.
+    let pending_allowed: sorted.Set<str> = sorted.Set.new()
+    for k in pending_dispatches.keys() {
+        if seq.find(selected, { c => c.id == k.id }) is .Some(c) {
+            for wb in c.allowed_writes {
+                let _ = pending_allowed.insert(wb.clone())
+            }
+        }
+    }
+    let pins_before = read_accessible_pins(client, keys, seeded)
+    let drift_marker_written = prior_world_drifted
+    if pins_drifted_excluding_allowed(expected_pins, pins_before, pending_allowed) && !drift_marker_written {
+        append_drift_marker(stream_path)?
+        drift_marker_written = true
+    }
+    let run_tag = now_epoch_s()
+
+    for trial in 1..=trials {
+        // Track whether the immediately preceding step in each sequence passed (not sticky across
+        // independent `depends_on_prev: false` steps that later run and succeed).
+        let seq_prev_passed: sorted.Map<str, bool> = sorted.Map.new()
+        for case_idx in 0..selected.len() {
+            let case = selected[case_idx]
+            let key = Key { id: case.id.clone(), trial }
+
+            // Enforce dependency gating BEFORE reusing a cached dependent row, so if a resumed
+            // judge retry flips a prerequisite from PASS -> FAIL, dependent rows become BLOCKED!
+            if case.sequence is .Some(steps_of) {
+                if case.depends_on_prev && seq_prev_passed.get(steps_of) != .Some(true) {
+                    let rec = make_blocked_result(case, trial, "preceding step in sequence '$steps_of' did not pass")
+                    fragment.bench_memory.report.say("Blocking ${fragment.bench_memory.report.left(case.id, 7)} (t$trial) [${fragment.bench_memory.report.left(case.bucket, 10)}] ... BLOCKED ($steps_of)")
+                    let _ = seq_prev_passed.insert(steps_of.clone(), false)
+                    append_jsonl(stream_path, rec)?
+                    let _ = prior_by_key.insert(key, rec)
+                    continue
+                }
+            }
+
+            if prior_by_key.get(key) is .Some(existing) {
+                if case.sequence is .Some(steps_of) {
+                    let _ = seq_prev_passed.insert(
+                        steps_of.clone(),
+                        existing.status == "scored" && existing.grade.passed,
+                    )
+                }
+                continue
+            }
+
+            // If a previous attempt completed the agent turn cleanly and only remote state observation
+            // failed transiently (`state_check_pending`), re-evaluate state checks against the preserved
+            // `pre_turn_pins` and saved answer WITHOUT re-dispatching the agent — ONLY if EVERY
+            // referenced accessible Brain has a recorded `observed_post_turn_pins` entry matching
+            // current remote HEAD and no later mutations invalidated the observed post-turn world!
+            if pending_state_checks.remove(key) is .Some(pending) {
+                fragment.bench_memory.report.say_part("Resuming state checks ${fragment.bench_memory.report.left(case.id, 7)} (t$trial) [${fragment.bench_memory.report.left(case.bucket, 10)}] ... ")
+                let current_pins = read_accessible_pins(client, keys, seeded)
+                let ref_brains = state_check_all_brains(case).list()
+                let later_mutated = retried_case_sees_later_mutations(
+                    selected,
+                    mutating_keys,
+                    dispatched_keys,
+                    trial,
+                    case_idx,
+                    false,
+                )
+                let observed = pending.observed_post_turn_pins
+                let missing_observed_pin = ref_brains.any({ b => readable(seeded, b) && !observed.contains(b) })
+                let pin_moved = ref_brains.any({ b => readable(seeded, b) && differ(observed, current_pins, b) })
+                let missing_cur_pin = ref_brains.any({ b => readable(seeded, b) && !current_pins.contains(b) })
+                let rec = if later_mutated || pin_moved || missing_observed_pin {
+                    let unexplained_drift = pins_have_observed_mismatch(expected_pins, current_pins)
+                        || (pin_moved && !later_mutated)
+                    if unexplained_drift && !drift_marker_written {
+                        append_drift_marker(stream_path)?
+                        drift_marker_written = true
+                    }
+                    let invalidated = pending.clone()
+                    invalidated.status = "infra_error"
+                    invalidated.state_check_pending = false
+                    invalidated.terminal = true
+                    invalidated.world_drifted_at_turn =
+                        invalidated.world_drifted_at_turn || unexplained_drift
+                    invalidated.is_regrade_update = true
+                    invalidated.post_turn_pins.clear()
+                    invalidated.infra_error = .Some(if missing_observed_pin {
+                        "cannot resolve pending state_checks: missing recorded post-turn HEAD pin evidence"
+                    } else {
+                        "cannot resolve pending state_checks: remote Brain state moved or later mutations already occurred"
+                    })
+                    invalidated
+                } else if missing_cur_pin {
+                    let still_pending = pending.clone()
+                    still_pending.is_regrade_update = true
+                    still_pending.post_turn_pins.clear()
+                    still_pending.infra_error = .Some("state_check observation failed: could not read current Brain HEAD pins on resume")
+                    still_pending
+                } else {
+                    let resumed_res = try resumed_state_checks(client, keys, seeded, f, case, pending, judge)
+                    match resumed_res {
+                        .Ok(r) => {
+                            let post_eval_pins = read_accessible_pins(client, keys, seeded)
+                            let missing_post_pin = ref_brains.any({ b =>
+                                readable(seeded, b) && (!observed.contains(b) || !post_eval_pins.contains(b))
+                            })
+                            let raced_moved = ref_brains.any({ b => readable(seeded, b) && differ(observed, post_eval_pins, b) })
+                            if raced_moved {
+                                let unexplained_drift = pins_have_observed_mismatch(expected_pins, post_eval_pins)
+                                    || ref_brains.any({ b => differ(observed, post_eval_pins, b) })
+                                if unexplained_drift && !drift_marker_written {
+                                    append_drift_marker(stream_path)?
+                                    drift_marker_written = true
+                                }
+                                let invalidated = pending.clone()
+                                invalidated.status = "infra_error"
+                                invalidated.state_check_pending = false
+                                invalidated.terminal = true
+                                invalidated.world_drifted_at_turn =
+                                    invalidated.world_drifted_at_turn || unexplained_drift
+                                invalidated.is_regrade_update = true
+                                invalidated.post_turn_pins.clear()
+                                invalidated.infra_error = .Some("cannot resolve pending state_checks: remote Brain HEAD moved during state observation")
+                                invalidated
+                            } else if missing_post_pin {
+                                let still_pending = pending.clone()
+                                still_pending.is_regrade_update = true
+                                still_pending.post_turn_pins.clear()
+                                still_pending.infra_error = .Some("state_check post-verification failed: missing remote Brain HEAD observation (retry with --resume)")
+                                still_pending
+                            } else {
+                                for wb in case.allowed_writes {
+                                    if post_eval_pins.get(wb) is .Some(cur_sha) {
+                                        let _ = expected_pins.insert(wb.clone(), cur_sha)
+                                    }
+                                }
+                                r.clone()
+                            }
+                        }
+                        .Err(e) => {
+                            let still_pending = pending.clone()
+                            still_pending.is_regrade_update = true
+                            still_pending.post_turn_pins.clear()
+                            still_pending.infra_error = .Some("state_check observation failed: ${e.says}")
+                            still_pending
+                        }
+                    }
+                }
+                if case.sequence is .Some(steps_of) {
+                    let _ = seq_prev_passed.insert(steps_of.clone(), rec.status == "scored" && rec.grade.passed)
+                }
+                fragment.bench_memory.report.say("${outcome_word(rec)} (resumed state check)")
+                append_jsonl(stream_path, rec)?
+                let _ = prior_by_key.insert(key, rec)
+                continue
+            }
+
+            // If a previous run persisted a pre-dispatch `DispatchIntent` and crashed before
+            // checkpointing its `CaseRunResult`, reconcile that EXACT target chat + stable `msg_id`
+            // against the live server BEFORE ever sending another request!
+            if pending_dispatches.remove(key) is .Some(intent) {
+                fragment.bench_memory.report.say_part("Reconciling ${fragment.bench_memory.report.left(case.id, 7)} (t$trial) [${fragment.bench_memory.report.left(case.bucket, 10)}] ... ")
+                let later_mutated = retried_case_sees_later_mutations(
+                    selected,
+                    mutating_keys,
+                    dispatched_keys,
+                    trial,
+                    case_idx,
+                    false,
+                )
+                let intent_matches = intent.trigger == case.trigger
+                    && intent.dispatched_text == expected_dispatched_text(case)
+                let turn_pin_updates = intent.pre_turn_commit_pins.clone()
+                let from_reconciled_accepted = false
+                let res: Result<fragment.bench_memory.report.CaseRunResult, base.Oops> = if later_mutated || !intent_matches {
+                    let why = if !intent_matches {
+                        "pending dispatch intent '${intent.msg_id}' does not match current case trigger/text"
+                    } else {
+                        "cannot reconcile pending dispatch intent: later mutations already occurred"
+                    }
+                    .Ok(make_unknown_dispatch_result(case, trial, why))
+                } else {
+                    match client.reconcile_dispatched_turn(keys, seeded.owner_id, intent) {
+                        .Accepted { seq: record_seq } => {
+                            from_reconciled_accepted = true
+                            let turn = client.wait_for_turn_outcome(
+                                keys,
+                                keys,
+                                intent.target_chat,
+                                seeded.agent_fragment,
+                                seeded.agent_identity,
+                                intent.target_fragment,
+                                intent.target_channel,
+                                record_seq,
+                                intent.work_cursor_start,
+                                intent.chat_cursor_start,
+                                intent.ledger_before,
+                                clock.now(),
+                                timeout,
+                            )
+                            try score_turn_outcome(
+                                client,
+                                keys,
+                                seeded,
+                                f,
+                                case,
+                                trial,
+                                turn,
+                                judge,
+                                intent.pre_turn_pins,
+                                intent.pre_turn_writes,
+                            )
+                        }
+                        .NotAccepted => {
+                            let cur_pins = read_accessible_pins(client, keys, seeded)
+                            let allowed_already_moved = case.allowed_writes.any({ wb => differ(intent.pre_turn_pins, cur_pins, wb) })
+                            if allowed_already_moved {
+                                .Ok(make_unknown_dispatch_result(
+                                    case,
+                                    trial,
+                                    "pending dispatch '${intent.msg_id}' not found on ${intent.target_fragment}/${intent.target_channel}, yet an authorized Brain HEAD already moved",
+                                ))
+                            } else {
+                                // Server positively does not hold `intent.msg_id`: reuse the persisted
+                                // `target_chat` and EXACT same `intent.msg_id` so even a racing network
+                                // delivery deduplicates idempotently on the server.
+                                try execute_dispatch_post_and_wait(
+                                    client,
+                                    keys,
+                                    seeded,
+                                    f,
+                                    case,
+                                    trial,
+                                    intent,
+                                    timeout,
+                                    judge,
+                                )
+                            }
+                        }
+                        .Unknown(reason) => {
+                            .Ok(make_unknown_dispatch_result(case, trial, reason.clone()))
+                        }
+                    }
+                }
+                let rec = finalize_dispatched_case(
+                    client,
+                    keys,
+                    seeded,
+                    case,
+                    trial,
+                    res,
+                    intent.pre_turn_pins,
+                    intent.pre_pin_mismatch,
+                    intent.retried_after_later_mutation || later_mutated,
+                    from_reconciled_accepted,
+                    mut turn_pin_updates,
+                    mut expected_pins,
+                    mut drift_marker_written,
+                    stream_path,
+                )?
+                if !rec.post_turn_pins.is_empty() {
+                    let _ = mutating_keys.insert(key.clone())
+                }
+                if rec.dispatched {
+                    let _ = dispatched_keys.insert(key.clone())
+                    observed_order.push("${rec.id}#t$trial")
+                }
+                if case.sequence is .Some(steps_of) {
+                    let _ = seq_prev_passed.insert(steps_of.clone(), rec.status == "scored" && rec.grade.passed)
+                }
+                print_case_outcome(rec)
+                append_jsonl(stream_path, rec)?
+                let _ = prior_by_key.insert(key, rec)
+                continue
+            }
+
+            // In `history-import` mode, `kind:"history"` only loads on first turn in THAT chat,
+            // so fresh-chat cases needing live cross-chat memory are explicitly `not_applicable`.
+            // By contrast, `--ablate chats` STILL RUNS these cases so we empirically verify no provenance leak!
+            if seeded.seed_mode == "history-import"
+                && seeded.ablate != .Some("chats")
+                && case.requires_live_memory
+                && case.chat == "fresh"
+            {
+                let rec = make_na_result(case, trial, "history-import mode does not deliver unvisited chat history into fresh chats")
+                if case.sequence is .Some(steps_of) {
+                    let _ = seq_prev_passed.insert(steps_of.clone(), false)
+                }
+                append_jsonl(stream_path, rec)?
+                let _ = prior_by_key.insert(key, rec)
+                continue
+            }
+
+            // Detect mid-run resume retrying an earlier case AFTER later cases already mutated
+            // remote Brain state or advanced the same sequence / shared chat (or after a prior
+            // failed attempt of this same case already mutated remote state)!
+            let retried_after_later_mutation = retried_case_sees_later_mutations(
+                selected,
+                mutating_keys,
+                dispatched_keys,
+                trial,
+                case_idx,
+                true,
+            )
+            if retried_after_later_mutation && !drift_marker_written {
+                append_drift_marker(stream_path)?
+                drift_marker_written = true
+            }
+
+            // Apply any deterministic harness-driven pre-turn Brain commits (e.g. inventory breach
+            // between routine firings) and advance expected_pins before measuring drift.
+            // Uses a deterministic per-(seed, case, trial, idx) key so Fragment deduplicates on retry.
+            let turn_pin_updates: sorted.Map<str, str> = sorted.Map.new()
+            if !case.pre_turn_commits.is_empty() {
+                let pre_err: Option<base.Oops> = .None
+                for idx in 0..case.pre_turn_commits.len() {
+                    let commit = case.pre_turn_commits[idx]
+                    let step_res = try pre_turn_commit(client, keys, seeded, case, trial, idx, commit, mut expected_pins, mut turn_pin_updates)
+                    if step_res is .Err(e) {
+                        pre_err = .Some(e.clone())
+                        break
+                    }
+                }
+                if pre_err is .Some(e) {
+                    fragment.bench_memory.report.say("Running ${fragment.bench_memory.report.left(case.id, 7)} (t$trial) [${fragment.bench_memory.report.left(case.bucket, 10)}] ... INFRA_ERROR (pre_turn_commit)")
+                    fragment.bench_memory.report.say("    infra_error: ${e.says}")
+                    let rec = make_infra_error_result(
+                        case,
+                        trial,
+                        "pre_turn_commit failed: ${e.says}",
+                        retried_after_later_mutation,
+                    )
+                    rec.post_turn_pins = turn_pin_updates.clone()
+                    if !rec.post_turn_pins.is_empty() {
+                        let _ = mutating_keys.insert(key.clone())
+                    }
+                    if case.sequence is .Some(steps_of) {
+                        let _ = seq_prev_passed.insert(steps_of.clone(), false)
+                    }
+                    append_jsonl(stream_path, rec)?
+                    let _ = prior_by_key.insert(key, rec)
+                    continue
+                }
+            }
+
+            fragment.bench_memory.report.say_part("Running ${fragment.bench_memory.report.left(case.id, 7)} (t$trial) [${fragment.bench_memory.report.left(case.bucket, 10)}] ... ")
+            let turn_pins_before = read_accessible_pins(client, keys, seeded)
+            let pre_pin_mismatch = pins_have_observed_mismatch(expected_pins, turn_pins_before)
+            if pre_pin_mismatch && !drift_marker_written {
+                append_drift_marker(stream_path)?
+                drift_marker_written = true
+            }
+            // Verify pre-dispatch HEAD pin and index-writes observations for every present brain
+            // required by this case's state_checks BEFORE dispatching the agent, so a transient
+            // pre-turn read failure never strands a stateful case in unrecoverable `state_check_pending`,
+            // never marks a clean retry drifted, and never silently disables indexing freshness!
+            let pre_obs_err: Option<str> = .None
+            for brain in state_check_head_brains(case) {
+                if seeded.brains.contains(brain)
+                    && !brain.contains("restricted")
+                    && !turn_pins_before.contains(brain)
+                {
+                    pre_obs_err = .Some("pre-turn HEAD pin observation failed for seeded brain '$brain'")
+                    break
+                }
+            }
+            let writes_before: sorted.Map<str, u64> = sorted.Map.new()
+            if pre_obs_err.is_none() {
+                for sc in case.state_checks {
+                    if sc is .WaitBrainIndexed { brain, probe } && probe.is_none() && seeded.brains.get(brain) is .Some(full) {
+                        let seen = try client.read_brain_index_writes(keys, full)
+                        match seen {
+                            .Ok(w) => {
+                                let _ = writes_before.insert(brain.clone(), w)
+                            }
+                            .Err(e) => {
+                                pre_obs_err = .Some("pre-turn index_status observation failed for '$brain': ${e.says}")
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if pre_obs_err is .Some(err_msg) {
+                fragment.bench_memory.report.say("INFRA_ERROR (pre-turn observation)")
+                fragment.bench_memory.report.say("    infra_error: $err_msg")
+                let drifted = retried_after_later_mutation || pre_pin_mismatch
+                let rec = make_infra_error_result(case, trial, err_msg.clone(), drifted)
+                rec.post_turn_pins = turn_pin_updates.clone()
+                if !rec.post_turn_pins.is_empty() {
+                    let _ = mutating_keys.insert(key.clone())
+                }
+                if case.sequence is .Some(steps_of) {
+                    let _ = seq_prev_passed.insert(steps_of.clone(), false)
+                }
+                append_jsonl(stream_path, rec)?
+                let _ = prior_by_key.insert(key, rec)
+                continue
+            }
+
+            let attempt = (dispatch_attempts.get(key) ?? 0) + 1
+            let prepared = try prepare_dispatch_intent(
+                client,
+                keys,
+                seeded,
+                run_id,
+                case,
+                trial,
+                attempt,
+                turn_pins_before,
+                writes_before,
+                turn_pin_updates,
+                pre_pin_mismatch,
+                retried_after_later_mutation,
+            )
+            let intent = match prepared {
+                .Ok(i) => i.clone(),
+                .Err(e) => {
+                    fragment.bench_memory.report.say("INFRA_ERROR (pre-dispatch setup)")
+                    fragment.bench_memory.report.say("    infra_error: ${e.says}")
+                    let drifted = retried_after_later_mutation || pre_pin_mismatch
+                    let rec = make_infra_error_result(case, trial, e.says.clone(), drifted)
+                    rec.post_turn_pins = turn_pin_updates.clone()
+                    if !rec.post_turn_pins.is_empty() {
+                        let _ = mutating_keys.insert(key.clone())
+                    }
+                    if case.sequence is .Some(steps_of) {
+                        let _ = seq_prev_passed.insert(steps_of.clone(), false)
+                    }
+                    append_jsonl(stream_path, rec)?
+                    let _ = prior_by_key.insert(key, rec)
+                    continue
+                }
+            }
+            // Persist the pre-dispatch intent durably to the sidecar BEFORE posting the turn!
+            append_dispatch_intent(stream_path, intent)?
+            let _ = dispatch_attempts.insert(key.clone(), attempt)
+
+            let res = try execute_dispatch_post_and_wait(
+                client,
+                keys,
+                seeded,
+                f,
+                case,
+                trial,
+                intent,
+                timeout,
+                judge,
+            )
+            let rec = finalize_dispatched_case(
+                client,
+                keys,
+                seeded,
+                case,
+                trial,
+                res,
+                turn_pins_before,
+                pre_pin_mismatch,
+                retried_after_later_mutation,
+                false,
+                mut turn_pin_updates,
+                mut expected_pins,
+                mut drift_marker_written,
+                stream_path,
+            )?
+            if !rec.post_turn_pins.is_empty() {
+                let _ = mutating_keys.insert(key.clone())
+            }
+            if rec.dispatched {
+                let _ = dispatched_keys.insert(key.clone())
+                observed_order.push("${rec.id}#t$trial")
+            }
+            if case.sequence is .Some(steps_of) {
+                let _ = seq_prev_passed.insert(steps_of.clone(), rec.status == "scored" && rec.grade.passed)
+            }
+            print_case_outcome(rec)
+            append_jsonl(stream_path, rec)?
+            let _ = prior_by_key.insert(key, rec)
+        }
+    }
+
+    // Preserve planned order in `results` while stamping actual chronological dispatch order
+    // in `report.execution_order` so strict `compare` catches out-of-order resume retries!
+    let results: Vec<fragment.bench_memory.report.CaseRunResult> = []
+    for trial in 1..=trials {
+        for case in selected {
+            if prior_by_key.remove(Key { id: case.id.clone(), trial }) is .Some(rec) {
+                results.push(rec)
+            }
+        }
+    }
+    let pins_after = read_accessible_pins(client, keys, seeded)
+    let has_declared_mutations = seq.find(selected, { c => !c.allowed_writes.is_empty() || !c.pre_turn_commits.is_empty() }).is_some()
+    // Distinguish genuinely observed SHA mismatches (which persist a sticky `DriftMarker`)
+    // from transient `/status` read failures (unobserved final pins mark THIS report
+    // fail-closed `world_drifted: true`, but do NOT write a sticky `DriftMarker` so a
+    // healthy `--resume` can re-verify cleanly!).
+    let observed_drift = drift_marker_written
+        || if has_declared_mutations {
+            pins_have_observed_mismatch(expected_pins, pins_after)
+                || results.any({ r => r.world_drifted_at_turn })
+        } else {
+            compute_world_drifted(pins_before, pins_after, expected_pins, results)
+        }
+    if observed_drift && !drift_marker_written {
+        append_drift_marker(stream_path)?
+    }
+    let unobserved_final_pin = expected_pins.keys().any({ k => !pins_after.contains(k) })
+    let world_drifted = observed_drift || unobserved_final_pin
+
+    let (overall, by_bucket, by_ticket, tool_histogram) = fragment.bench_memory.report.EvalReport.summarize(results)
+    fragment.bench_memory.report.EvalReport {
+        schema_version: 3,
+        timestamp_utc: "$run_tag",
+        seed_id: seeded.seed_id.clone(),
+        harness_version: fragment.bench_memory.report.GitVersion.detect(fragment.bench_memory.fixture.bench_dir()),
+        stack_version: fragment.bench_memory.report.GitVersion {
+            git_commit: seeded.stack_git_commit.clone(),
+            git_branch: seeded.stack_git_branch.clone(),
+            git_dirty: seeded.stack_git_dirty,
+        },
+        fixture_name: f.meta.name.clone(),
+        as_of_date: f.meta.as_of_date.clone(),
+        world_hash: f.world_hash.clone(),
+        cases_hash: f.cases_hash.clone(),
+        scale: seeded.scale,
+        noise_seed: seeded.noise_seed,
+        ablate: seeded.ablate.clone(),
+        principal_mode: seeded.principal_mode.clone(),
+        target_url: seeded.base_url.clone(),
+        computer_image: seeded.computer_image.clone(),
+        computer_models: seeded.computer_models.clone(),
+        configured_runtime: seeded.configured_runtime.clone(),
+        configured_tier: seeded.configured_tier.clone(),
+        model_label: seeded.model_label.clone(),
+        seed_mode: seeded.seed_mode.clone(),
+        grader: grader_info.clone(),
+        trials,
+        order_seed,
+        execution_order: observed_order,
+        partial,
+        world_drifted,
+        tool_histogram,
+        overall,
+        by_bucket,
+        by_ticket,
+        cases: results,
+    }
+}

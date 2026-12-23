@@ -1,0 +1,112 @@
+/// What a computer's owner is told of it now (`notices`), and where they get
+/// help when it won't start (`support_url_ok`).
+namespace fragment.core.computer.notices
+
+/// A support link is at most this long.
+pub const SUPPORT_URL_MAX_BYTES: u64 = 512
+
+/// Whether `url` may be the deployment's support link (`FRAGMENT_SUPPORT_URL`,
+/// the deploy config's `support_url`): where a person whose computer will
+/// not start gets help, an `https:` page or a `mailto:` address, of visible
+/// ASCII, at most `SUPPORT_URL_MAX_BYTES`. The shell links to it as given.
+pub fn support_url_ok(url: str) -> bool {
+    let visible = base.bytes(url).all({ b => (b >= 0x21 && b <= 0x7e) && b != '"' && b != '<' && b != '>' && b != '\\' })
+    let scheme = ((try url.strip_prefix("https://")).ok() is .Some(rest) && rest.len() > 1) || ((try url.strip_prefix("mailto:")).ok() is .Some(rest) && rest.contains("@"))
+    url.len() <= SUPPORT_URL_MAX_BYTES && visible && scheme
+}
+
+/// What a computer's owner is told of it now (docs/computers.md, "What its
+/// owner is told"), the most pressing first, from what its Computer DO
+/// knows alone (no clock: the same state tells the same, so a change of
+/// what it tells is a change of state, which the DO tells its owner's open
+/// pages of):
+///
+/// - `wont_wake`: its starts kept failing, and it starts again only when
+///   its owner asks;
+/// - `unsaved`: this life's saves are failing (a sleep's at once, awake
+///   ones once `UNSAVED_NOTICE_FAILURES` failed in a row): since when its
+///   work is in no save, the save a stop goes back to, and when the bound
+///   stops it if no save works first and nothing uses it;
+/// - `went_back`: a start went back to an older save, or will as it next
+///   starts (asleep after a crash or an unsaved stop), until its owner says
+///   they saw it (`Saves::saw`); the newest loss only, and none for a life
+///   on which nothing was done since that save (`Ended::quiet`): it lost
+///   nothing;
+/// - `update`: it is awake on another version than its next start runs
+///   (`Images`), with no turn running (no keepalive: never in the middle of
+///   its agents' work), until its owner puts that version off
+///   (`Images::later`). Never while it sleeps or starts: its next start
+///   takes the new version anyway;
+/// - `disk_filling`: a read found its disk with at most `ROOM_TOLD_MAX` of
+///   room (`disk::room`: what a restore of its save leaves), and none since
+///   found clearly more (`disk_clear`);
+/// - `awake`: each of its agents' awake holds, while it is awake (FIN-1198):
+///   why, and until when, with Stop. Its alarm comes at each one's end,
+///   which drops it.
+pub fn notices(life: fragment.core.computer.lifecycle.Lifecycle, saves: fragment.core.computer.saves.Saves, images: fragment.core.computer.images.Images, rules: fragment.core.computer.lifecycle.event.Rules) -> Vec<fragment.proto.computer.ComputerNotice> {
+    let out: Vec<fragment.proto.computer.ComputerNotice> = Vec.with_capacity(5)
+    if life.phase is .Failed { why, .. } {
+        out.push(fragment.proto.computer.ComputerNotice.WontWake { why: why.clone() })
+    }
+    if life.running() is .Some(running) && life.unsaved(rules) is .Some(u) {
+        if u.failures >= fragment.core.computer.limits.UNSAVED_NOTICE_FAILURES || u.sleep_failed_since_ms.is_some() {
+            // its work is in no save since this life's newest save, or, with
+            // none of its own, since it came up (its /data was that save)
+            let own = saves.all().to_vec().get_cloned(0).filter({ s => s.generation == running }).map({ move s => s.at_ms })
+            let began = saves.restored().filter({ r => r.generation == running }).map({ move r => r.at })
+            out.push(fragment.proto.computer.ComputerNotice.Unsaved {
+                since: (base.either(own, began) ?? u.failing.since_ms),
+                save: saves.current().map({ move s => s.number }),
+                failing_since: u.failing.since_ms,
+                failures: u.failures,
+                why: u.failing.why,
+                stops_at: u.stops_at_ms,
+            })
+        }
+    }
+    // a loss its next start goes back for is newer than any it went back for
+    let pending = saves.pending_loss().filter({ _ => life.running().is_none() || (life.phase is .Starting { .. }) })
+    match (pending, saves.went_back()) {
+        (.Some(e), _) if e.generation > saves.seen => {
+            let back_to = saves.current()
+            out.push(fragment.proto.computer.ComputerNotice.WentBack {
+                life: e.generation,
+                cause: fragment.core.computer.saves.loss_cause(e),
+                ended_at: (if (e.at_ms > 0) { .Some(e.at_ms) } else { .None }),
+                pending: true,
+                save: back_to.clone().map({ move s => s.number }),
+                saved_at: back_to.clone().map({ move s => s.at_ms }),
+                at: .None,
+                unchanged: saves.unchanged(e, back_to),
+                too_big: false,
+            })
+        }
+        (.Some(_), _) => {}
+        (.None, .Some(w)) if w.life > saves.seen => out.push(fragment.proto.computer.ComputerNotice.WentBack {
+            life: w.life,
+            cause: w.cause,
+            ended_at: (if (w.ended_at_ms > 0) { .Some(w.ended_at_ms) } else { .None }),
+            pending: false,
+            save: w.save,
+            saved_at: w.restored.saved_at,
+            at: .Some(w.restored.at),
+            unchanged: w.unchanged,
+            too_big: w.too_big,
+        }),
+        (.None, _) => {}
+    }
+    let awake = (life.phase is .Awake { .. })
+    if awake && fragment.core.computer.images.version_running(life, saves) is .Some(running) && images.latest() is .Some(latest) {
+        if running != latest && life.keepalives() == 0 && images.later != .Some(latest.clone()) {
+            out.push(fragment.proto.computer.ComputerNotice.Update { version: latest, room_first: saves.update_waits() })
+        }
+    }
+    if saves.disk.filter({ _ => saves.disk_told }) is .Some(d) {
+        out.push(fragment.proto.computer.ComputerNotice.DiskFilling { total: d.total, free: d.free, room: fragment.core.computer.disk.room(d) })
+    }
+    assert out.len() <= 5 // one notice of each kind at most
+    // what it does for its agents, after what is wrong: at most one an agent
+    out.append_cloned(life.awake_holds().map({ h => fragment.proto.computer.ComputerNotice.Awake { agent: h.agent.clone(), reason: h.reason.clone(), since: h.since_ms, until: h.until_ms } }))
+    out
+}
+

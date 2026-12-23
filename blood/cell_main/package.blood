@@ -1,0 +1,14 @@
+/// The cell's own Worker: its router and queue consumers, and every object
+/// that has no module of its own. Rust's `--features cell`, into cell/build.
+/// Only exports are here: the code is `cell`'s, and a module holds what its
+/// exports reach.
+Package {
+    name: "fragment.cell_main",
+    caps: [],
+    ffi: Ffi { symbols: ["cell_worker", "FragmentCell", "PrincipalCell", "LedgerCell", "VaultCell", "MigrationsCell", "w_*"] },
+    deps: [
+        Dep { name: "fragment.base", source: .Path { path: "../base" } },
+        Dep { name: "fragment.cell", source: .Path { path: "../cell" }, allow_ffi: true },
+        Dep { name: "fragment.worker", source: .Path { path: "../worker" }, allow_ffi: true },
+    ],
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "slides",
+    deps: [
+        Dep { name: "fragment.base", source: .Path { path: "../../base" } },
+        Dep { name: "fragment.app", source: .Path { path: "../../app" }, allow_ffi: true },
+        Dep { name: "fragment.notes", source: .Path { path: "../notes" }, allow_ffi: true },
+    ],
+    ffi: Ffi { symbols: ["app"] },
+}

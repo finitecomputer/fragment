@@ -1,0 +1,179 @@
+/// Web push (phase 2 slice F; the old runtime's contract, on the queue).
+/// A page subscribes through the browser library (`fragment.push.register
+/// (who)`), which registers `__sw.js`, reads the fragment's VAPID key
+/// (`__push-key`), and stores the subscription (`__push-sub`), tagged with
+/// a `who` of the page's choosing. `call.push(who, payload)` in a mutation
+/// and `job.push(who, payload)` in a job send to that tag's subscriptions
+/// (`*`: all): the push is written to the delivery outbox as it is
+/// accepted, and as the outbox drains, each payload is encrypted for its
+/// browser here and carries a token signed with the fragment's VAPID key
+/// (one per push service a push reaches), then is queued (`deliveries.rs`).
+namespace fragment.cell.push
+
+/// How long a push service keeps a message for an offline browser.
+priv const PUSH_TTL_S: str = "86400"
+priv const ENDPOINT_MAX_BYTES: u64 = 1024
+
+/// The fragment's VAPID key, made on first use and sealed like a secret
+/// (it opens in this cell alone).
+pub fn fragment.cell.fragment.FragmentCell.vapid(me: fragment.cell.fragment.FragmentCell) -> fragment.core.webpush.Vapid needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.meta(fragment.cell.fragment.MetaKey.Vapid)?.is_none() {
+        let key = fragment.core.webpush.Vapid.draw({ => fragment.cell.js.random_32() })
+        let sealed = fragment.cell.keys.seal(me.env, me.scope(), key.to_bytes())?
+        // two first uses at once: the first stored wins, and both use it
+        me.exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", [fragment.cell.fragment.MetaKey.Vapid.key().bound(), sealed.bound()])?
+    }
+    let sealed = me.must(fragment.cell.fragment.MetaKey.Vapid)?
+    let opened = fragment.cell.keys.open(me.env, me.scope(), sealed) catch { e => fail fragment.cell.error.CellError.host("the VAPID key: ${e.message()}") }
+    if opened.resealed is .Some(fresh) {
+        me.exec("UPDATE meta SET value = ? WHERE key = ? AND value = ?", [fresh.bound(), fragment.cell.fragment.MetaKey.Vapid.key().bound(), sealed.bound()])?
+    }
+    if opened.plaintext.len() != 32 {
+        fail fragment.cell.error.CellError.host("a stored VAPID key is not 32 bytes")
+    }
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..32 { bytes[i] = opened.plaintext[i] }
+    (fragment.core.webpush.Vapid.from_bytes(bytes) ?? fail fragment.cell.error.CellError.host("a stored VAPID key is out of range"))
+}
+
+/// `GET __push-key`: the key a browser subscribes with.
+pub fn fragment.cell.fragment.FragmentCell.push_key(me: fragment.cell.fragment.FragmentCell) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    js.obj([("key", shape.of(me.vapid()?.public_key()))])
+}
+
+/// `POST __push-sub` `{who, endpoint, p256dh, auth}`: anyone who can see
+/// the fragment (the old runtime's body); a `who` that is an identity
+/// only by that identity.
+pub fn fragment.cell.fragment.FragmentCell.push_subscribe(me: fragment.cell.fragment.FragmentCell, body: std.json.Value, principal: str) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let endpoint = (js.at(body, "endpoint").as_str() ?? "")
+    let who = (js.at(body, "who").as_str() ?? "")
+    if endpoint.len() > ENDPOINT_MAX_BYTES || seq.chars(who).len() > fragment.proto.limits.PUSH_WHO_MAX_CHARS {
+        fail fragment.cell.error.CellError.invalid("an endpoint is at most $ENDPOINT_MAX_BYTES bytes, a who at most ${fragment.proto.limits.PUSH_WHO_MAX_CHARS} characters")
+    }
+    // a who that names an identity is that identity's own browser: what
+    // is pushed to a person (a chat's reply) reaches them alone
+    if fragment.core.npub.is_identity(who) && !fragment.core.permit.owner_is(who, principal) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a who that is an identity (an npub) is the subscriber's own: sign in as them to subscribe for them")
+    }
+    let url = fragment.core.egress.check(endpoint, me.cfg.egress_local, me.cfg.egress_allow) catch { e => fail fragment.cell.error.CellError.invalid("endpoint: $e") }
+    if url.scheme != "https" && !me.cfg.egress_local {
+        fail fragment.cell.error.CellError.invalid("a push endpoint is https")
+    }
+    let (p256dh, auth) = ((js.at(body, "p256dh").as_str() ?? ""), (js.at(body, "auth").as_str() ?? ""))
+    let _ = fragment.core.webpush.subscription_keys(fragment.core.webpush.Subscription { endpoint: endpoint.clone(), p256dh: p256dh.clone(), auth: auth.clone() }) catch { e => fail fragment.cell.error.CellError.invalid("$e") }
+    let exists = !me.rows("SELECT id FROM push_subs WHERE endpoint = ?", [endpoint.bound()])?.is_empty()
+    if !exists && me.count("SELECT COUNT(*) AS n FROM push_subs")? >= fragment.proto.limits.PUSH_SUBS_MAX {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "a fragment holds at most ${fragment.proto.limits.PUSH_SUBS_MAX} push subscriptions")
+    }
+    me.exec(
+        "INSERT INTO push_subs (endpoint, p256dh, auth, who, principal, created_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, who = excluded.who, principal = excluded.principal",
+        [endpoint.bound(), p256dh.bound(), auth.bound(), who.bound(), principal.bound(), .Integer(fragment.cell.js.now_ms())],
+    )?
+    js.obj([("ok", js.yes(true)), ("who", shape.of(who))])
+}
+
+/// `POST __push-unsub` `{endpoint}`: the browser drops its own subscription.
+pub fn fragment.cell.fragment.FragmentCell.push_unsubscribe(me: fragment.cell.fragment.FragmentCell, body: std.json.Value) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let endpoint = (js.at(body, "endpoint").as_str() ?? "")
+    let gone = me.rows("DELETE FROM push_subs WHERE endpoint = ? RETURNING id", [endpoint.bound()])?
+    js.obj([("ok", js.yes(true)), ("removed", shape.of(gone.len()))])
+}
+
+/// The browsers' pushes `principal` asked for here end with its
+/// standing, as its channel subscriptions do (`drop_subscriptions`): a
+/// member removed, or an agent's owner who read through it alone. A
+/// push tagged `*` or with their npub goes only to who may still see
+/// the fragment; let in again, a page subscribes again.
+pub fn fragment.cell.fragment.FragmentCell.drop_pushes(me: fragment.cell.fragment.FragmentCell, principal: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec("DELETE FROM push_subs WHERE principal = ?", [principal.bound()])?
+}
+
+/// Made members only, the pushes of everyone who is no member go: link
+/// holders and visitors (`anon:…`, `anonymous`) and anyone signed in
+/// who is not in. An owner who reads through their agent in here keeps
+/// theirs, as their sockets stay open (members.rs `remove_member`).
+/// Answers how many went.
+pub fn fragment.cell.fragment.FragmentCell.drop_outsiders_pushes(me: fragment.cell.fragment.FragmentCell) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let gone = me.rows(
+        "DELETE FROM push_subs WHERE principal NOT IN (SELECT principal FROM members) AND principal NOT IN (SELECT owner FROM members WHERE owner IS NOT NULL) RETURNING id",
+        [],
+    )?
+    assert gone.len() <= fragment.proto.limits.PUSH_SUBS_MAX // a fragment holds at most PUSH_SUBS_MAX push subscriptions
+    gone.len()
+}
+
+/// Accepts a push to every subscription tagged `who` (`*`: all), once
+/// per `key` (a mutation's effect or a job's step): written to the
+/// delivery outbox, then sent after the answer (deliveries.rs). Answers
+/// how many subscriptions it goes to.
+pub fn fragment.cell.fragment.FragmentCell.send_push(me: fragment.cell.fragment.FragmentCell, key: str, who: str, payload: std.json.Value) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let n = me.outbox_push(key, who, payload)?
+    if n > 0 {
+        me.later()
+    }
+    n
+}
+
+/// The push's outbox row, in this turn: the subscriptions tagged `who`
+/// now (up to the newest id), each sent once however the sending goes.
+priv fn fragment.cell.fragment.FragmentCell.outbox_push(me: fragment.cell.fragment.FragmentCell, key: str, who: str, payload: std.json.Value) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let text = fragment.proto.canonical_json(payload)
+    if text.len() > fragment.core.webpush.PAYLOAD_MAX_BYTES {
+        fail fragment.cell.error.CellError.too_large("a push payload", text.len(), fragment.core.webpush.PAYLOAD_MAX_BYTES)
+    }
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    let accepted = me.rows("INSERT INTO sent (key, at) VALUES (?, ?) ON CONFLICT (key) DO NOTHING RETURNING key", [key.bound(), now.clone()])?
+    if accepted.is_empty() {
+        return 0
+    }
+    let rows = me.rows(
+        "SELECT COUNT(*) AS n, COALESCE(MAX(id), 0) AS upto FROM push_subs WHERE ? = '*' OR who = ?",
+        [who.bound(), who.bound()],
+    )?
+    let (n, upto) = match seq.first(rows) {
+        .Some(r) => (base.must(js.at(r, "n").as_u64(), "COUNT is an integer"), base.must(js.at(r, "upto").as_i64(), "MAX(id) is an integer")),
+        .None => (0u64, 0i64),
+    }
+    if n > 0 {
+        me.exec(
+            "INSERT INTO delivery_outbox (kind, who, body, after_sub, upto_sub, next_at) VALUES ('push', ?, ?, 0, ?, ?)",
+            [who.bound(), text.bound(), .Integer(upto), now],
+        )?
+    }
+    n
+}
+
+/// The deliveries of one push to `subs` (rows of `push_subs`), each
+/// encrypted for its browser and carrying the push's token for its push
+/// service (`tokens`, one push's). A subscription that no longer checks
+/// out is skipped, not fatal.
+pub fn fragment.cell.fragment.FragmentCell.push_deliveries(me: fragment.cell.fragment.FragmentCell, mut tokens: fragment.core.webpush.Tokens, subs: [std.json.Value], payload: str, frag: str, incarnation: str) -> Vec<fragment.cell.deliveries.Delivery> needs { worker.Host } {
+    let deliveries = Vec<fragment.cell.deliveries.Delivery>.with_capacity(subs.len())
+    for s in subs {
+        let sub = fragment.core.webpush.Subscription {
+            endpoint: (js.at(s, "endpoint").as_str() ?? ""),
+            p256dh: (js.at(s, "p256dh").as_str() ?? ""),
+            auth: (js.at(s, "auth").as_str() ?? ""),
+        }
+        let .Ok(auth) = (try tokens.authorization(sub.endpoint)) else { continue }
+        let ephemeral = fragment.core.webpush.Ephemeral.draw({ => fragment.cell.js.random_32() })
+        let .Ok(body) = (try fragment.core.webpush.encrypt(sub, base.bytes(payload), ephemeral, fragment.cell.js.random_16())) else { continue }
+        deliveries.push(fragment.cell.deliveries.Delivery {
+            fragment: "$frag",
+            incarnation: "$incarnation",
+            kind: fragment.cell.deliveries.DeliveryKind.Push,
+            url: "${sub.endpoint}",
+            headers: [
+                ("content-type", "application/octet-stream"),
+                ("content-encoding", "aes128gcm"),
+                ("ttl", PUSH_TTL_S.clone()),
+                ("urgency", "normal"),
+                ("authorization", auth),
+            ],
+            body: base64.encode(body),
+            sub: js.at(s, "id").as_i64(),
+        })
+    }
+    deliveries
+}

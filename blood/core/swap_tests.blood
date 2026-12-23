@@ -1,0 +1,718 @@
+namespace fragment.core.swap
+
+priv const COMPUTER: str = "computer:0123456789abcdef01234567"
+priv const SECRET: str = "a host secret of thirty-two bytes or more, for tests"
+
+priv fn key() -> TagKey {
+    TagKey.derive(SECRET)
+}
+
+priv fn catalog() -> fragment.core.catalog.Catalog {
+    base.sure((try fragment.core.catalog.Catalog.parse(
+        js.list([js.obj([
+            ("name", js.text("google")),
+            ("kind", js.text("connection")),
+            ("hosts", js.list([js.text("gmail.googleapis.com"), js.text("www.googleapis.com")])),
+            ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+            ("env", js.list([js.text("GOOGLE_OAUTH_ACCESS_TOKEN")])),
+        ]), js.obj([
+            ("name", js.text("perplexity")),
+            ("kind", js.text("operator")),
+            ("hosts", js.list([js.text("api.perplexity.ai")])),
+            ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+            ("env", js.list([js.text("PERPLEXITY_API_KEY")])),
+        ]), js.obj([
+            ("name", js.text("google-places")),
+            ("kind", js.text("operator")),
+            ("hosts", js.list([js.text("places.googleapis.com")])),
+            ("placements", js.list([js.obj([("header", js.text("x-goog-api-key"))]), js.obj([("query", js.text("key"))])])),
+            ("env", js.list([js.text("GOOGLE_PLACES_API_KEY")])),
+        ]), js.obj([
+            ("name", js.text("mail")),
+            ("kind", js.text("own")),
+            ("hosts", js.list([js.text("api.mail.test")])),
+            ("placements", js.list([js.obj([("basic", js.text("password"))])])),
+            ("env", js.list([js.text("MAIL_API_KEY")])),
+        ])]).encode(),
+    )), "a test's catalog")
+}
+
+priv fn ph(kind: fragment.proto.computer.ProviderKind, provider: str, agent: str) -> Placeholder {
+    Placeholder.new(kind, provider, key().tag(COMPUTER, agent, provider))
+}
+
+priv fn h(pairs: [(str, str)]) -> Vec<(str, str)> {
+    pairs.to_vec()
+}
+
+/// `Authorization: Basic`'s value for `user:password`.
+priv fn basic(halves: str) -> str {
+    "Basic ${base64.encode(std.bytes.of_str(halves))}"
+}
+
+priv fn secrets(pairs: [(Placeholder, str)]) -> sorted.Map<Placeholder, str> {
+    sorted.Map.of(pairs.to_vec())
+}
+
+/// Goal (a platform agent's vendor call): the platform places the
+/// operator key of the one row that takes the host, where that row
+/// takes it, and plans it as a guest's: placed, hidden, and refused
+/// on a call the row denies. A host no operator key is for has none.
+test "the platform places the key of the row its host is for" {
+    let c = catalog()
+    let (row, p, (name, value)) = platform_call(c, "api.perplexity.ai")?
+    assert (row.name.clone(), name.clone()) == ("perplexity", "authorization")
+    assert value == "Bearer ${p.text()}"
+    let headers = h([("content-type", "application/json"), (name.clone(), value.clone())])
+    let plan = Plan.of("POST", headers, .None, "/chat/completions", c, "api.perplexity.ai")?
+    let keyed = secrets([(p.clone(), "pplx-op")])
+    let out = plan.apply(headers, .None, c, keyed)
+    assert out.headers == h([("content-type", "application/json"), ("authorization", "Bearer pplx-op")])
+    assert plan.operator_keys(c, keyed, out) == [("perplexity", "pplx-op")] // hidden in its answer
+    let (_, _, (name, _)) = platform_call(c, "places.googleapis.com")?
+    assert name == "x-goog-api-key"
+    assert base.refusal((try platform_call(c, "gmail.googleapis.com"))) == base.oops("no operator key is for gmail.googleapis.com") // a connection's host
+    assert base.refusal((try platform_call(c, "example.com"))) == base.oops("no operator key is for example.com")
+    let only_basic = fragment.core.catalog.Catalog.parse(js.list([js.obj([
+        ("name", js.text("search")),
+        ("kind", js.text("operator")),
+        ("hosts", js.list([js.text("api.search.test")])),
+        ("placements", js.list([js.obj([("basic", js.text("user"))])])),
+        ("env", js.list([js.text("SEARCH_API_KEY")])),
+    ])]).encode())?
+    assert base.refusal((try platform_call(only_basic, "api.search.test"))) == base.oops("search's key goes in no header")
+    let denying = fragment.core.catalog.Catalog.parse(
+        js.list([js.obj([
+            ("name", js.text("crawl")),
+            ("kind", js.text("operator")),
+            ("hosts", js.list([js.text("api.crawl.test")])),
+            ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+            ("env", js.list([js.text("CRAWL_API_KEY")])),
+            ("deny", js.list([js.text("* /*/team/**")])),
+        ])]).encode(),
+    )?
+    let (_, _, (name, value)) = platform_call(denying, "api.crawl.test")?
+    let headers = h([(name, value)])
+    assert (try Plan.of("POST", headers, .None, "/v2/search", denying, "api.crawl.test")).is_ok()
+    assert ((try Plan.of("GET", headers, .None, "/v2/team/credit-usage", denying, "api.crawl.test")) is .Err(.Denied { .. })) // a call its row denies
+}
+
+/// Valid: a tag names its agent on its computer for its provider, and
+/// reads back as that agent among the computer's.
+test "a tag names its agent" {
+    let agents = ["juniper--k3x9", "maple--k3x9"]
+    let t = key().tag(COMPUTER, "juniper--k3x9", "google")
+    assert t.len() == TAG_HEX
+    assert t == key().tag(COMPUTER, "juniper--k3x9", "google") // deterministic: a placeholder is stable across reads and restarts
+    assert key().verifies(COMPUTER, "juniper--k3x9", "google", t)
+    assert agent_of([key()], COMPUTER, agents, "google", t) == .Some("juniper--k3x9")
+    let m = key().tag(COMPUTER, "maple--k3x9", "google")
+    assert m != t
+    assert agent_of([key()], COMPUTER, agents, "google", m) == .Some("maple--k3x9") // each agent's own
+    // account-bound tags are domain-separated from provider-only tags and resolve to (agent, Some(account))
+    let accounts = ["data_installation_1", "data_installation_2"]
+    let a1 = key().account_tag(COMPUTER, "juniper--k3x9", "google", "data_installation_1")
+    let a2 = key().account_tag(COMPUTER, "juniper--k3x9", "google", "data_installation_2")
+    assert a1 != t // domain-separated from 3-part tag
+    assert a1 != a2 // distinct per account
+    assert target_of([key()], COMPUTER, agents, "google", accounts, t) == .Some(("juniper--k3x9", .None))
+    assert target_of([key()], COMPUTER, agents, "google", accounts, a1) == .Some(("juniper--k3x9", .Some("data_installation_1")))
+    assert target_of([key()], COMPUTER, agents, "google", accounts, a2) == .Some(("juniper--k3x9", .Some("data_installation_2")))
+    assert target_of([key()], COMPUTER, agents, "google", ["data_installation_2"], a1) == .None // disconnected account's tag no longer verifies
+    let p = ph(fragment.proto.computer.ProviderKind.Operator, "perplexity", "juniper--k3x9")
+    assert p.text().starts_with("fck_perplexity_") && p.text().len() == "fck_perplexity_".len() + TAG_HEX
+    assert ph(fragment.proto.computer.ProviderKind.Connection, "google", "juniper--k3x9").text().starts_with("fcx_google_")
+    assert "${key()}" == "TagKey(…)" // the key is never printed
+}
+
+/// Invalid: a forged tag, another computer's agent's, another
+/// provider's, and one under another host secret verify as no agent.
+test "a forged or anothers tag names no agent" {
+    let agents = ["juniper--k3x9"]
+    let forged = std.text.repeat("0", TAG_HEX)
+    assert agent_of([key()], COMPUTER, agents, "google", forged) == .None
+    let elsewhere = key().tag("computer:ffffffffffffffffffffffff", "juniper--k3x9", "google")
+    assert agent_of([key()], COMPUTER, agents, "google", elsewhere) == .None // the same agent name on another computer
+    let skyler = key().tag(COMPUTER, "juniper.skyler", "google")
+    assert agent_of([key()], COMPUTER, agents, "google", skyler) == .None // an agent not on this computer
+    let other = key().tag(COMPUTER, "juniper--k3x9", "perplexity")
+    assert agent_of([key()], COMPUTER, agents, "google", other) == .None // another provider's tag
+    let rekeyed = TagKey.derive("another host secret of thirty-two bytes, for tests").tag(COMPUTER, "juniper--k3x9", "google")
+    assert agent_of([key()], COMPUTER, agents, "google", rekeyed) == .None
+    for bad in ["", "zz", std.text.repeat("A", TAG_HEX), std.text.repeat("0", TAG_HEX - 2)] {
+        assert agent_of([key()], COMPUTER, agents, "google", bad) == .None // {bad}
+    }
+}
+
+/// Revoked: an agent no longer on the computer has no tag that
+/// verifies; a rotation keeps the previous secret's tags until it ends.
+test "removing an agent revokes its tags" {
+    let t = key().tag(COMPUTER, "juniper--k3x9", "google")
+    let before = ["juniper--k3x9", "maple--k3x9"]
+    let after = ["maple--k3x9"]
+    assert agent_of([key()], COMPUTER, before, "google", t) == .Some("juniper--k3x9")
+    assert agent_of([key()], COMPUTER, after, "google", t) == .None
+    let next = TagKey.derive("the next host secret, thirty-two bytes or more")
+    assert agent_of([next.clone(), key()], COMPUTER, before, "google", t) == .Some("juniper--k3x9") // during a rotation
+    assert agent_of([next], COMPUTER, before, "google", t) == .None // after it
+}
+
+/// Header, valid: the placeholder's header becomes its format around
+/// the secret, whatever scheme word the guest wrote; other headers go
+/// as they came.
+test "a header placement" {
+    let c = catalog()
+    let p = ph(fragment.proto.computer.ProviderKind.Operator, "perplexity", "juniper--k3x9")
+    let headers = h([("authorization", "Bearer ${p.text()}"), ("accept", "application/json")])
+    let plan = Plan.of("GET", headers, .None, "/search", c, "api.perplexity.ai")?
+    assert plan.wanted == [p.clone()]
+    let out = plan.apply(headers, .None, c, secrets([(p.clone(), "pplx-real")]))
+    assert out.headers == h([("authorization", "Bearer pplx-real"), ("accept", "application/json")])
+    let bare = h([("authorization", p.text())])
+    let out = Plan.of("GET", bare, .None, "/", c, "api.perplexity.ai")?.apply(bare, .None, c, secrets([(p.clone(), "pplx-real")]))
+    assert out.headers == h([("authorization", "Bearer pplx-real")]) // the format is the catalog's
+    let gp = ph(fragment.proto.computer.ProviderKind.Operator, "google-places", "juniper--k3x9")
+    let headers = h([("x-goog-api-key", gp.text())])
+    let out = Plan.of("GET", headers, .None, "/v1/places:searchText", c, "places.googleapis.com")?.apply(headers, .None, c, secrets([(gp.clone(), "AIzaReal")]))
+    assert out.headers == h([("x-goog-api-key", "AIzaReal")])
+    // nothing to swap: as it came
+    let plain = h([("authorization", "Bearer sk-own"), ("x-request-id", "a.fck_x")])
+    let plan = Plan.of("GET", plain, .Some("q=1"), "/", c, "api.perplexity.ai")?
+    assert plan.is_empty()
+    assert plan.apply(plain, .Some("q=1"), c, sorted.Map.new()) == Outgoing { headers: plain.clone(), query: .Some("q=1") }
+    // a JWT holding `fck_` inside a token is no placeholder
+    let jwt = h([("authorization", "Bearer eyJhbGciOi.xfck_perplexity_abc.sig")])
+    assert Plan.of("GET", jwt, .None, "/", c, "api.perplexity.ai")?.is_empty()
+}
+
+priv fn planned(c: fragment.core.catalog.Catalog, headers: [(str, str)], host: str) -> Plan fails { SwapError } {
+    Plan.of("GET", headers, .None, "/", c, host)?
+}
+
+/// Header, invalid: a malformed placeholder, another provider's host,
+/// the wrong header, the wrong prefix, two in one header, an offer
+/// the deployment has not.
+test "a header placement refused" {
+    let c = catalog()
+    let p = ph(fragment.proto.computer.ProviderKind.Operator, "perplexity", "juniper--k3x9")
+    let text = p.text()
+    let short = "${text[..text.len() - 1]}"
+    let long = "${p.text()}0"
+    let run_on = "${p.text()}Z"
+    for bad in ["Bearer fck_perplexity_", "Bearer fck_perplexity_abc", short, long, run_on] {
+        assert ((try planned(c, h([("authorization", bad.clone())]), "api.perplexity.ai")) is .Err(.Malformed { .. })) // {bad}
+    }
+    // no provider's name and `_` after the prefix: no placeholder at all
+    for none in ["fck_Perplexity_00000000000000000000000000000000", "fcx__00000000000000000000000000000000", "a.fck_x.b"] {
+        assert planned(c, h([("x-request-id", none.clone())]), "api.perplexity.ai")?.is_empty() // {none}
+    }
+    let e = base.refusal((try planned(c, h([("authorization", "Bearer ${p.text()}")]), "www.googleapis.com")))
+    assert (e is .WrongHost { .. }) && e.code() == fragment.proto.ErrorCode.Forbidden // {e}
+    assert "$e".contains("is for api.perplexity.ai, not www.googleapis.com") && !"$e".contains(p.tag) // a refusal never names the tag: {e}
+    let e = base.refusal((try planned(c, h([("x-api-key", p.text())]), "api.perplexity.ai")))
+    assert (e is .WrongPlace { .. }) && "$e".contains("goes in authorization: Bearer {}") // {e}
+    let wrong = Placeholder { connection: true, ..p.clone() }
+    assert ((try planned(c, h([("authorization", wrong.text())]), "api.perplexity.ai")) is .Err(.WrongKind { .. }))
+    let twice = "${p.text()} ${p.text()}"
+    assert ((try planned(c, h([("authorization", twice)]), "api.perplexity.ai")) is .Err(.NotAlone { .. }))
+    let notion = Placeholder.new(fragment.proto.computer.ProviderKind.Connection, "notion", std.text.repeat("0", TAG_HEX))
+    assert ((try planned(c, h([("authorization", notion.text())]), "api.notion.com")) is .Err(.NotOffered { .. }))
+    // inside a path's token it is no placeholder: sent as it came, which
+    // carries nothing (a key in a URL is a place the catalog cannot name)
+    assert Plan.of("GET", [], .None, "/bot${p.text()}/send", c, "api.perplexity.ai")?.is_empty()
+    let path = try Plan.of("GET", [], .None, "/${p.text()}/send", c, "api.perplexity.ai")
+    assert (path is .Err(.WrongPlace { .. })) // no credential goes in a path: {path:?}
+}
+
+/// A connection's account host: a request to one of its named hosts, or
+/// to a host under its suffix, is planned (the computer then holds the
+/// latter to the account's own host); one to a host beside the suffix
+/// is refused, naming where the placeholder goes, the glob among them.
+test "an account hosts suffix is planned and nothing beside it" {
+    let c = fragment.core.catalog.Catalog.parse(
+        js.list([js.obj([
+            ("name", js.text("salesforce")),
+            ("kind", js.text("connection")),
+            ("hosts", js.list([js.text("login.salesforce.com")])),
+            ("account_host", js.obj([("metadata", js.text("instance_url")), ("under", js.text("my.salesforce.com"))])),
+            ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+            ("env", js.list([js.text("SALESFORCE_ACCESS_TOKEN")])),
+        ])]).encode(),
+    )?
+    let p = ph(fragment.proto.computer.ProviderKind.Connection, "salesforce", "juniper--k3x9")
+    let headers = h([("authorization", "Bearer ${p.text()}")])
+    for host in ["login.salesforce.com", "acme.my.salesforce.com", "acme--uat.sandbox.my.salesforce.com"] {
+        assert Plan.of("GET", headers, .None, "/services/data", c, host)?.wanted == [p.clone()] // {host}
+    }
+    for host in ["my.salesforce.com", "acme.my.salesforce.com.evil.test", "evil.test", "acmemy.salesforce.com"] {
+        let e = base.refusal((try Plan.of("GET", headers, .None, "/", c, host)))
+        assert (e is .WrongHost { .. }) && "$e".contains("is for login.salesforce.com, *.my.salesforce.com, not") // {host}: {e}
+    }
+}
+
+/// Query, valid and invalid: the parameter's value is the secret,
+/// percent-encoded, the rest of the query as it came; the placeholder
+/// must be the value alone, in a parameter its provider takes.
+test "a query placement" {
+    let c = catalog()
+    let gp = ph(fragment.proto.computer.ProviderKind.Operator, "google-places", "juniper--k3x9")
+    let q = "input=caf%C3%A9+near+me&key=${gp.text()}&fields=name"
+    let plan = Plan.of("GET", [], .Some(q.clone()), "/maps/api/place", c, "places.googleapis.com")?
+    let out = plan.apply([], .Some(q.clone()), c, secrets([(gp.clone(), "AIza/real+key")]))
+    assert out.query == .Some("input=caf%C3%A9+near+me&key=AIza%2Freal%2Bkey&fields=name")
+    let other = "q=${gp.text()}"
+    assert ((try Plan.of("GET", [], .Some(other.clone()), "/", c, "places.googleapis.com")) is .Err(.WrongPlace { .. }))
+    let prefixed = "key=x${gp.text()}"
+    assert Plan.of("GET", [], .Some(prefixed.clone()), "/", c, "places.googleapis.com")?.is_empty() // inside a token: none
+    let spaced = "key=my+${gp.text()}"
+    assert ((try Plan.of("GET", [], .Some(spaced.clone()), "/", c, "places.googleapis.com")) is .Err(.NotAlone { .. }))
+    let both = "key=${gp.text()}&key=${gp.text()}"
+    assert ((try Plan.of("GET", [], .Some(both.clone()), "/", c, "places.googleapis.com")) is .Err(.NotAlone { .. }))
+}
+
+/// Basic auth, valid and invalid: the half its provider names is the
+/// secret, the other as it came, encoded again.
+test "a basic placement" {
+    let c = catalog()
+    let mail = ph(fragment.proto.computer.ProviderKind.Own, "mail", "juniper--k3x9")
+    let headers = h([("authorization", basic("api:${mail.text()}"))])
+    let plan = Plan.of("GET", headers, .None, "/v3/send", c, "api.mail.test")?
+    assert plan.wanted == [mail.clone()]
+    let out = plan.apply(headers, .None, c, secrets([(mail.clone(), "key-real")]))
+    assert out.headers == h([("authorization", basic("api:key-real"))])
+    let user = h([("authorization", basic("${mail.text()}:"))])
+    assert ((try Plan.of("GET", user, .None, "/", c, "api.mail.test")) is .Err(.WrongPlace { .. })) // the user half is not the one it takes
+    let not_basic = h([("authorization", "Bearer ${mail.text()}")])
+    assert ((try Plan.of("GET", not_basic, .None, "/", c, "api.mail.test")) is .Err(.WrongPlace { .. }))
+    let plain = h([("authorization", basic("api:own-key"))])
+    assert Plan.of("GET", plain, .None, "/", c, "api.mail.test")?.is_empty()
+}
+
+/// Replay: planning and applying the same request twice gives the same
+/// request; a swapped request carries no placeholder, so it plans
+/// nothing again.
+test "a swap replayed is the same swap" {
+    let c = catalog()
+    let gp = ph(fragment.proto.computer.ProviderKind.Operator, "google-places", "juniper--k3x9")
+    let mail = ph(fragment.proto.computer.ProviderKind.Own, "mail", "juniper--k3x9")
+    let headers = h([("x-goog-api-key", gp.text())])
+    let q = "key=${gp.text()}"
+    let s = secrets([(gp.clone(), "AIzaReal")])
+    let once = Plan.of("GET", headers, .Some(q.clone()), "/", c, "places.googleapis.com")?
+    assert once.wanted == [gp.clone()] // one placeholder in two places is wanted once
+    let first = once.apply(headers, .Some(q.clone()), c, s)
+    let again = Plan.of("GET", headers, .Some(q.clone()), "/", c, "places.googleapis.com")?.apply(headers, .Some(q.clone()), c, s)
+    assert first == again
+    assert Plan.of("GET", first.headers, first.query, "/", c, "places.googleapis.com")?.is_empty()
+    let basic = h([("authorization", basic("api:${mail.text()}"))])
+    let out = Plan.of("GET", basic, .None, "/", c, "api.mail.test")?.apply(basic, .None, c, secrets([(mail.clone(), "key-real")]))
+    assert Plan.of("GET", out.headers, .None, "/", c, "api.mail.test")?.is_empty()
+}
+
+test "at most four placeholders a request" {
+    let c = fragment.core.catalog.Catalog.parse(
+        js.list([js.obj([
+            ("name", js.text("p")),
+            ("kind", js.text("operator")),
+            ("hosts", js.list([js.text("a.test")])),
+            ("placements", js.list([js.obj([("header", js.text("x-a"))]), js.obj([("header", js.text("x-b"))]), js.obj([("header", js.text("x-c"))]), js.obj([("header", js.text("x-d"))])])),
+            ("env", js.list([js.text("P_KEY")])),
+            ("price", js.obj([("micros", shape.of(1i64)), ("per", shape.of(1i64))])),
+        ]), js.obj([
+            ("name", js.text("q")),
+            ("kind", js.text("operator")),
+            ("hosts", js.list([js.text("a.test")])),
+            ("placements", js.list([js.obj([("header", js.text("x-e"))])])),
+            ("env", js.list([js.text("Q_KEY")])),
+            ("price", js.obj([("micros", shape.of(1i64)), ("per", shape.of(1i64))])),
+        ])]).encode(),
+    )?
+    let agents = ["a.paul", "b.paul", "c.paul", "d.paul", "e.paul"]
+    let headers: Vec<(str, str)> = []
+    for (i, header) in seq.numbered(["x-a", "x-b", "x-c", "x-d"]) {
+        headers.push(("$header", ph(fragment.proto.computer.ProviderKind.Operator, "p", agents[i]).text()))
+    }
+    assert Plan.of("GET", headers, .None, "/", c, "a.test")?.wanted.len() == 4
+    headers.push(("x-e", ph(fragment.proto.computer.ProviderKind.Operator, "q", agents[4]).text()))
+    assert base.refusal((try Plan.of("GET", headers, .None, "/", c, "a.test"))) == SwapError.TooMany(5)
+}
+
+test "applying an unresolved placeholder is a bug" {
+    let c = catalog()
+    let p = ph(fragment.proto.computer.ProviderKind.Operator, "perplexity", "juniper--k3x9")
+    let headers = h([("authorization", p.text())])
+    let plan = Plan.of("GET", headers, .None, "/", c, "api.perplexity.ai")?
+    provide { std.test.TrapChild } { std.test.expect_trap({ => let _ = plan.apply(headers, .None, c, sorted.Map.new()) }) }
+}
+
+test "a secret with a line break is a bug" {
+    let c = catalog()
+    let p = ph(fragment.proto.computer.ProviderKind.Operator, "perplexity", "juniper--k3x9")
+    let headers = h([("authorization", p.text())])
+    let plan = Plan.of("GET", headers, .None, "/", c, "api.perplexity.ai")?
+    provide { std.test.TrapChild } { std.test.expect_trap({ => let _ = plan.apply(headers, .None, c, secrets([(p.clone(), "a\r\nx-evil: 1")])) }) }
+}
+
+test "a secret with a space at an end is a bug" {
+    let c = catalog()
+    let p = ph(fragment.proto.computer.ProviderKind.Operator, "perplexity", "juniper--k3x9")
+    let headers = h([("authorization", p.text())])
+    let plan = Plan.of("GET", headers, .None, "/", c, "api.perplexity.ai")?
+    provide { std.test.TrapChild } { std.test.expect_trap({ => let _ = plan.apply(headers, .None, c, secrets([(p.clone(), "token ")])) }) }
+}
+
+/// Valid (FIN-1144): a Vault value with a space inside, as its person
+/// may keep one for a header or basic auth (`vault::check`), goes whole
+/// in its header's format, and whole in basic auth's base64, the other
+/// half as it came; in a query parameter (one kept before its place
+/// moved there) it goes encoded, never splitting the query.
+test "a vault value with a space inside goes whole" {
+    let key = ph(fragment.proto.computer.ProviderKind.Own, "acme", "ada--k3x9")
+    let spaced = "ab12 cd34"
+    let with = catalog().with([fragment.core.vault.row("acme", ["api.acme.test"], fragment.core.catalog.Placement.Header { name: "authorization", format: "Token {}" })])
+    let headers = h([("authorization", "Token ${key.text()}")])
+    let out = Plan.of("GET", headers, .None, "/", with, "api.acme.test")?.apply(headers, .None, with, secrets([(key.clone(), spaced.clone())]))
+    assert out.headers == h([("authorization", "Token ab12 cd34")])
+    let with = catalog().with([fragment.core.vault.row("acme", ["api.acme.test"], fragment.core.catalog.Placement.Basic { half: fragment.core.catalog.Half.Password })])
+    let given = "Basic ${base64.encode(std.bytes.of_str("ada:${key.text()}"))}"
+    let headers = h([("authorization", given)])
+    let out = Plan.of("GET", headers, .None, "/", with, "api.acme.test")?.apply(headers, .None, with, secrets([(key.clone(), spaced.clone())]))
+    let sent = (try out.headers[0].1.strip_prefix("Basic ")).ok()
+    assert base64.decode(base.must(sent, "basic auth"))? == b"ada:ab12 cd34"
+    let with = catalog().with([fragment.core.vault.row("acme", ["api.acme.test"], fragment.core.catalog.Placement.Query { name: "key" })])
+    let query = "key=${key.text()}&q=1"
+    let out = Plan.of("GET", [], .Some(query.clone()), "/", with, "api.acme.test")?.apply([], .Some(query.clone()), with, secrets([(key.clone(), spaced.clone())]))
+    assert out.query == .Some("key=ab12+cd34&q=1")
+}
+
+/// Valid: a request's placeholders are found before any catalog is
+/// read, a Vault's name among them, each once, in order; and a Vault's
+/// row beside the catalog plans and swaps as a catalog row does, its
+/// signature's header (`Nostr {}`) in place of the guest's.
+test "a vault s secret is found first and planned beside the catalog" {
+    let linear = ph(fragment.proto.computer.ProviderKind.Own, "linear", "ada--k3x9")
+    let nostr = ph(fragment.proto.computer.ProviderKind.Own, "nostr-ada", "ada--k3x9")
+    let mail = ph(fragment.proto.computer.ProviderKind.Own, "mail", "ada--k3x9")
+    let headers = h([("authorization", "Bearer ${linear.text()}"), ("x-other", linear.text())])
+    let all = found(headers, .Some("k=${mail.text()}"), "/v1")?
+    assert all == [linear.clone(), mail.clone()]
+    // not offered by the catalog alone, planned once the Vault's row is beside it
+    assert ((try Plan.of("GET", h([("authorization", "Bearer ${linear.text()}")]), .None, "/", catalog(), "api.linear.app")) is .Err(.NotOffered { .. }))
+    let row = fragment.core.vault.row("linear", ["api.linear.app"], fragment.core.catalog.Placement.Header { name: "authorization", format: "Bearer {}" })
+    let with = catalog().with([row])
+    let headers = h([("authorization", "Bearer ${linear.text()}")])
+    let plan = Plan.of("GET", headers, .None, "/", with, "api.linear.app")?
+    assert plan.wanted == [linear.clone()]
+    let out = plan.apply(headers, .None, with, secrets([(linear.clone(), "lin_api_x")]))
+    assert out.headers == h([("authorization", "Bearer lin_api_x")])
+    // toward another host it is refused, as a catalog row's is
+    assert ((try Plan.of("GET", headers, .None, "/", with, "evil.example")) is .Err(.WrongHost { .. }))
+    // a signature replaces the guest's header whole
+    let signing = fragment.core.vault.Placing.Nip98.placement()
+    let with = catalog().with([fragment.core.vault.row("nostr-ada", ["finite.site"], signing)])
+    let headers = h([("authorization", "Bearer ${nostr.text()}")])
+    let plan = Plan.of("GET", headers, .None, "/", with, "finite.site")?
+    let out = plan.apply(headers, .None, with, secrets([(nostr.clone(), "eyJldmVudCI6MX0")]))
+    assert out.headers == h([("authorization", "Nostr eyJldmVudCI6MX0")])
+    // a request to that host carrying no placeholder (git's own basic
+    // auth, as finite.site mints it) plans nothing and goes as it came
+    let git = h([("authorization", "Basic Z2l0OmZzX21pbnRlZA=="), ("git-protocol", "version=2")])
+    let plan = Plan.of("GET", git, .Some("service=git-upload-pack"), "/a/b.git/info/refs", with, "finite.site")?
+    assert plan.is_empty()
+    let out = plan.apply(git, .Some("service=git-upload-pack"), with, sorted.Map.new())
+    assert (out.headers, out.query) == (git, .Some("service=git-upload-pack"))
+}
+
+/// A person's Vault secret named `linear` before the deployment offered
+/// a `linear` connection stays theirs once it does: its placeholder
+/// (`fck_`) is planned as the Vault's row, toward the Vault's host, and
+/// the connection's (`fcx_`) as the connection's, each refused at the
+/// other's host. With no Vault row beside it, a key's placeholder of a
+/// connection's name is the wrong kind, as before.
+test "a vault secret named as a connection stays its persons" {
+    let c = fragment.core.catalog.Catalog.parse(
+        js.list([js.obj([
+            ("name", js.text("linear")),
+            ("kind", js.text("connection")),
+            ("hosts", js.list([js.text("api.linear.app")])),
+            ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+            ("env", js.list([js.text("LINEAR_OAUTH_ACCESS_TOKEN")])),
+        ])]).encode(),
+    )?
+    let vaulted = ph(fragment.proto.computer.ProviderKind.Own, "linear", "ada--k3x9")
+    let connected = ph(fragment.proto.computer.ProviderKind.Connection, "linear", "ada--k3x9")
+    let with = c.with([fragment.core.vault.row("linear", ["linear.example"], fragment.core.catalog.Placement.Header { name: "x-linear-key", format: "{}" })])
+    let mine = h([("x-linear-key", vaulted.text())])
+    let plan = Plan.of("GET", mine, .None, "/", with, "linear.example")?
+    assert plan.apply(mine, .None, with, secrets([(vaulted.clone(), "lin_api_x")])).headers == h([("x-linear-key", "lin_api_x")]) // in the Vault's place
+    let theirs = h([("authorization", "Bearer ${connected.text()}")])
+    let plan = Plan.of("GET", theirs, .None, "/", with, "api.linear.app")?
+    assert plan.apply(theirs, .None, with, secrets([(connected.clone(), "pipes-token")])).headers == h([("authorization", "Bearer pipes-token")])
+    assert ((try Plan.of("GET", mine, .None, "/", with, "api.linear.app")) is .Err(.WrongHost { .. })) // the Vault's toward the connection's host
+    assert ((try Plan.of("GET", theirs, .None, "/", with, "linear.example")) is .Err(.WrongHost { .. })) // the connection's toward the Vault's host
+    assert ((try Plan.of("GET", mine, .None, "/", c, "linear.example")) is .Err(.WrongKind { .. })) // no Vault row beside it: the wrong kind, as before
+}
+
+/// One request carrying a connection's placeholder and a Vault
+/// secret's of the same name (one tag: it names computer, agent and
+/// name, not kind), each where its row takes it: each is filled with its
+/// own secret, never the other's, whichever answered first.
+test "a connections and a vault secrets placeholder in one request each get their own" {
+    let c = fragment.core.catalog.Catalog.parse(js.list([js.obj([
+        ("name", js.text("google")),
+        ("kind", js.text("connection")),
+        ("hosts", js.list([js.text("www.googleapis.com")])),
+        ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+        ("env", js.list([js.text("GOOGLE_OAUTH_ACCESS_TOKEN")])),
+    ])]).encode())?
+    let connected = ph(fragment.proto.computer.ProviderKind.Connection, "google", "ada--k3x9")
+    let vaulted = ph(fragment.proto.computer.ProviderKind.Own, "google", "ada--k3x9")
+    assert connected.tag == vaulted.tag // one tag
+    let with = c.with([fragment.core.vault.row("google", ["www.googleapis.com"], fragment.core.catalog.Placement.Query { name: "key" })])
+    let headers = h([("authorization", "Bearer ${connected.text()}")])
+    let query = "key=${vaulted.text()}"
+    let plan = Plan.of("GET", headers, .Some(query.clone()), "/drive/v3/files", with, "www.googleapis.com")?
+    assert plan.wanted.len() == 2
+    // matched by name and tag alone (#1206's first cut), the Computer's
+    // answer, first, filled the Vault's placeholder with the connection's token
+    let first: Vec<(Placeholder, str)> = [(connected.clone(), "ya29.oauth"), (vaulted.clone(), "AIza-vault")]
+    let by_name_and_tag = seq.find(first, { pair => pair.0.provider == vaulted.provider && pair.0.tag == vaulted.tag }).map({ move pair => pair.1 })
+    assert by_name_and_tag == .Some("ya29.oauth") // the bug this resolves
+    let either: Vec<Vec<(Placeholder, str)>> = [first.clone(), seq.reversed(first)]
+    for answered in either {
+        let each = resolved(plan.wanted, answered)
+        assert (each.get(connected), each.get(vaulted)) == (.Some("ya29.oauth"), .Some("AIza-vault"))
+        let out = plan.apply(headers, .Some(query.clone()), with, each)
+        assert (out.headers, out.query) == (h([("authorization", "Bearer ya29.oauth")]), .Some("key=AIza-vault"))
+    }
+    assert resolved(plan.wanted, [(connected.clone(), "ya29.oauth")]).len() == 1 // the Vault's unanswered is left out, never filled with the connection's
+    assert resolved([connected.clone()], [(connected.clone(), "")]).is_empty() // an empty secret is none
+}
+
+/// An operator key whose row denies calls (`catalog::Deny`). Valid:
+/// every other call on the same key goes, the same path by another
+/// method among them, and an own key or no key on a denied call goes
+/// as before. Invalid: a denied call is refused (403), naming the
+/// call and never the tag, however its path is spelled; a path it
+/// can't read plainly is refused too. A row that denies nothing
+/// refuses neither.
+test "an operator key is never sent on a call its row denies" {
+    let c = fragment.core.catalog.Catalog.parse(
+        js.list([js.obj([
+            ("name", js.text("elevenlabs")),
+            ("kind", js.text("operator")),
+            ("hosts", js.list([js.text("api.elevenlabs.io")])),
+            ("placements", js.list([js.obj([("header", js.text("xi-api-key"))])])),
+            ("env", js.list([js.text("ELEVENLABS_API_KEY")])),
+            ("deny", js.list([js.text("GET /v1/history"), js.text("POST /v1/workspaces/api-keys/disable"), js.text("* /*/team/**"), js.text("GET /api/*/browsers"), js.text("GET /v2/agent")])),
+        ]), js.obj([
+            ("name", js.text("xai")),
+            ("kind", js.text("operator")),
+            ("hosts", js.list([js.text("api.x.ai")])),
+            ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+            ("env", js.list([js.text("XAI_API_KEY")])),
+        ]), js.obj([
+            ("name", js.text("google-places")),
+            ("kind", js.text("operator")),
+            ("hosts", js.list([js.text("places.googleapis.com")])),
+            ("placements", js.list([js.obj([("header", js.text("x-goog-api-key"))])])),
+            ("env", js.list([js.text("GOOGLE_PLACES_API_KEY")])),
+        ])]).encode(),
+    )?
+    let p = ph(fragment.proto.computer.ProviderKind.Operator, "elevenlabs", "juniper--k3x9")
+    let headers = h([("xi-api-key", p.text())])
+    for (method, path) in [
+        ("POST", "/v1/text-to-speech/e2e-voice"),
+        ("GET", "/v2/voices"),
+        ("GET", "/v1/shared-voices"),
+        ("POST", "/v1/music"),
+        ("POST", "/api/v3/browsers"),
+        ("PATCH", "/api/v3/browsers/abc"),
+        ("GET", "/v2/agent/abc"),
+        ("GET", "/v1/history-of-art"),
+        ("GET", "/"),
+    ] {
+        assert Plan.of(method, headers, .None, path, c, "api.elevenlabs.io")?.wanted == [p.clone()] // {method} {path}
+    }
+    for (method, path, call) in [
+        ("GET", "/v1/history", "GET /v1/history"),
+        ("HEAD", "/v1/history", "GET /v1/history"),
+        ("GET", "/V1/History", "GET /v1/history"),
+        ("GET", "//v1//history/", "GET /v1/history"),
+        ("GET", "/v1/%68istory", "GET /v1/history"),
+        ("GET", "/v1/history.json", "GET /v1/history"),
+        ("POST", "/v1/workspaces/api-keys/disable", "POST /v1/workspaces/api-keys/disable"),
+        ("GET", "/v2/team", "* /*/team/**"),
+        ("DELETE", "/v2/team/activity", "* /*/team/**"),
+        ("POST", "/v1/Team/a/b/c", "* /*/team/**"),
+        ("GET", "/api/v4/browsers", "GET /api/*/browsers"),
+        ("GET", "/v2/agent/", "GET /v2/agent"),
+    ] {
+        let e = base.refusal((try Plan.of(method, headers, .None, path, c, "api.elevenlabs.io")))
+        assert e == SwapError.Denied { placeholder: p.named(), call: call.clone() } // {method} {path}
+        assert e.code() == fragment.proto.ErrorCode.Forbidden
+        assert "$e".contains("never sent on $call") && !"$e".contains(p.tag) // {e}
+    }
+    for path in ["/v1%2Fhistory", "/v1/%2fhistory", "/v1/%5Chistory", "/v1/history;x", "/v1/./history", "/v1/../v1/history", "/v1/%2e%2e/history", "/v1/%2568istory", "/v1/history%00", "/v1/history%20"] {
+        let e = base.refusal((try Plan.of("GET", headers, .None, path, c, "api.elevenlabs.io")))
+        assert e == SwapError.Unplain { placeholder: p.named() } && e.code() == fragment.proto.ErrorCode.Forbidden && !"$e".contains(p.tag) // {path}: {e}
+    }
+    // a method a header overrides it with is read too
+    for header in METHOD_OVERRIDES {
+        let overridden = h([("xi-api-key", p.text()), ("$header", "get")])
+        let e = base.refusal((try Plan.of("POST", overridden, .None, "/api/v3/browsers", c, "api.elevenlabs.io")))
+        assert e == SwapError.Denied { placeholder: p.named(), call: "GET /api/*/browsers" } // {header}
+    }
+    // no key, or a person's own on the very call: as before
+    assert Plan.of("GET", h([("xi-api-key", "sk-own")]), .None, "/v1/history", c, "api.elevenlabs.io")?.is_empty()
+    let mine = ph(fragment.proto.computer.ProviderKind.Own, "mine", "juniper--k3x9")
+    let with = c.with([fragment.core.vault.row("mine", ["api.elevenlabs.io"], fragment.core.catalog.Placement.Header { name: "xi-api-key", format: "{}" })])
+    let own = h([("xi-api-key", mine.text())])
+    assert Plan.of("GET", own, .None, "/v1/history", with, "api.elevenlabs.io")?.wanted == [mine]
+    // a row that denies nothing but charges (FIN-616) reads its path
+    // plainly too, so no spelling of a call goes uncharged; one that
+    // does neither refuses neither
+    let x = ph(fragment.proto.computer.ProviderKind.Operator, "xai", "juniper--k3x9")
+    let bearer = h([("authorization", "Bearer ${x.text()}")])
+    assert Plan.of("GET", bearer, .None, "/v1/history", c, "api.x.ai")?.wanted == [x.clone()]
+    for path in ["/v1/%2e%2e/files", "/v1/a;b", "/v1/responses%2F"] {
+        assert base.refusal((try Plan.of("POST", bearer, .None, path, c, "api.x.ai"))) == SwapError.Unplain { placeholder: x.named() } // {path}
+    }
+    let gp = ph(fragment.proto.computer.ProviderKind.Operator, "google-places", "juniper--k3x9")
+    let key = h([("x-goog-api-key", gp.text())])
+    for path in ["/v1/history", "/v1/%2e%2e/files", "/v1/a;b"] {
+        assert Plan.of("GET", key, .None, path, c, "places.googleapis.com")?.wanted == [gp.clone()] // {path}
+    }
+}
+
+/// Invalid: what the scan refuses, before any secret is asked for.
+test "the scan refuses a malformed placeholder and more than four" {
+    assert ((try found(h([("authorization", "Bearer fck_linear_abc")]), .None, "/")) is .Err(.Malformed { .. }))
+    let headers: Vec<(str, str)> = seq.map(seq.range(0, 5), { i => ("x-k$i", ph(fragment.proto.computer.ProviderKind.Own, "k$i", "ada--k3x9").text()) })
+    assert base.refusal((try found(headers, .None, "/"))) == SwapError.TooMany(5)
+    assert found(h([("accept", "*/*")]), .None, "/")? == []
+}
+
+/// What an answer to a request to `host` hides, once `pairs` went on it.
+priv fn hides(c: fragment.core.catalog.Catalog, headers: [(str, str)], query: Option<str>, host: str, pairs: [(Placeholder, str)]) -> Vec<(str, str)> fails { SwapError } {
+    let plan = Plan.of("GET", headers, query, "/", c, host)?
+    let given = secrets(pairs)
+    plan.operator_keys(c, given, plan.apply(headers, query, c, given))
+}
+
+/// Valid and invalid: an answer hides each operator key the swap put on
+/// its request, by its provider's name, a basic auth half's header
+/// whole too; a connection's token and an own key, the agent's owner's,
+/// are not the operator's to hide, and a request with no placeholder
+/// hides nothing.
+test "an answer hides the operator keys its request carried" {
+    let c = fragment.core.catalog.Catalog.parse(
+        js.list([js.obj([
+            ("name", js.text("google")),
+            ("kind", js.text("connection")),
+            ("hosts", js.list([js.text("www.googleapis.com")])),
+            ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+            ("env", js.list([js.text("GOOGLE_OAUTH_ACCESS_TOKEN")])),
+        ]), js.obj([
+            ("name", js.text("perplexity")),
+            ("kind", js.text("operator")),
+            ("hosts", js.list([js.text("api.perplexity.ai")])),
+            ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+            ("env", js.list([js.text("PERPLEXITY_API_KEY")])),
+        ]), js.obj([
+            ("name", js.text("google-places")),
+            ("kind", js.text("operator")),
+            ("hosts", js.list([js.text("places.googleapis.com")])),
+            ("placements", js.list([js.obj([("header", js.text("x-goog-api-key"))]), js.obj([("query", js.text("key"))])])),
+            ("env", js.list([js.text("GOOGLE_PLACES_API_KEY")])),
+        ]), js.obj([
+            ("name", js.text("twilio")),
+            ("kind", js.text("operator")),
+            ("hosts", js.list([js.text("api.twilio.test")])),
+            ("placements", js.list([js.obj([("basic", js.text("password"))])])),
+            ("env", js.list([js.text("TWILIO_KEY")])),
+            ("price", js.obj([("micros", shape.of(1i64)), ("per", shape.of(1i64))])),
+        ]), js.obj([
+            ("name", js.text("mail")),
+            ("kind", js.text("own")),
+            ("hosts", js.list([js.text("api.mail.test")])),
+            ("placements", js.list([js.obj([("basic", js.text("password"))])])),
+            ("env", js.list([js.text("MAIL_API_KEY")])),
+        ])]).encode(),
+    )?
+    let p = ph(fragment.proto.computer.ProviderKind.Operator, "perplexity", "juniper--k3x9")
+    let headers = h([("authorization", "Bearer ${p.text()}")])
+    assert hides(c, headers, .None, "api.perplexity.ai", [(p, "pplx-real")])? == [("perplexity", "pplx-real")]
+    // a query parameter's key, and the same key twice named once
+    let gp = ph(fragment.proto.computer.ProviderKind.Operator, "google-places", "juniper--k3x9")
+    let headers = h([("x-goog-api-key", gp.text())])
+    let q = "key=${gp.text()}"
+    assert hides(c, headers, .Some(q.clone()), "places.googleapis.com", [(gp, "AIzaReal")])? == [("google-places", "AIzaReal")]
+    // a half of basic auth: the key, and the header's base64 it went in
+    let t = ph(fragment.proto.computer.ProviderKind.Operator, "twilio", "juniper--k3x9")
+    let auth = "Basic ${base64.encode(std.bytes.of_str("AC1:${t.text()}"))}"
+    let headers = h([("authorization", auth)])
+    let sent = base64.encode(std.bytes.of_str("AC1:tw-real"))
+    assert hides(c, headers, .None, "api.twilio.test", [(t, "tw-real")])? == [("twilio", "tw-real"), ("twilio", sent)]
+    // the owner's own: not the operator's
+    let g = ph(fragment.proto.computer.ProviderKind.Connection, "google", "juniper--k3x9")
+    let headers = h([("authorization", "Bearer ${g.text()}")])
+    assert hides(c, headers, .None, "www.googleapis.com", [(g, "ya29.token")])? == []
+    let m = ph(fragment.proto.computer.ProviderKind.Own, "mail", "juniper--k3x9")
+    let auth = "Basic ${base64.encode(std.bytes.of_str("api:${m.text()}"))}"
+    assert hides(c, h([("authorization", auth)]), .None, "api.mail.test", [(m, "mail-real")])? == []
+    // nothing swapped, nothing hidden
+    assert hides(c, h([("authorization", "Bearer sk-own")]), .None, "api.perplexity.ai", [])? == []
+}
+
+test "app connections share plan of for headers basic query and path refusal" {
+    let c = fragment.core.catalog.Catalog.parse(
+        js.list([js.obj([
+            ("name", js.text("google")),
+            ("kind", js.text("connection")),
+            ("hosts", js.list([js.text("gmail.googleapis.com")])),
+            ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+            ("env", js.list([js.text("GOOGLE_TOKEN")])),
+        ]), js.obj([
+            ("name", js.text("caldav")),
+            ("kind", js.text("connection")),
+            ("hosts", js.list([js.text("dav.example.test")])),
+            ("placements", js.list([js.obj([("basic", js.text("password"))])])),
+            ("env", js.list([js.text("CALDAV_PASS")])),
+        ]), js.obj([
+            ("name", js.text("qconn")),
+            ("kind", js.text("connection")),
+            ("hosts", js.list([js.text("api.q.test")])),
+            ("placements", js.list([js.obj([("query", js.text("access_token"))])])),
+            ("env", js.list([js.text("Q_TOKEN")])),
+        ])]).encode(),
+    )?
+    // Header placement renders canonical catalog format (ignores arbitrary surrounding text)
+    let headers = h([("authorization", "Bearer {{GOOGLE_TOKEN}}")])
+    let plan = AppPlan.of("GET", headers, .None, "/gmail/v1/users/me/messages", c, "gmail.googleapis.com", sorted.Map.of([("GOOGLE_TOKEN", "google")]))?
+    let (out, hidden) = plan.apply(c, sorted.Map.of([("GOOGLE_TOKEN", "ya29.real")]))
+    assert out.headers == h([("authorization", "Bearer ya29.real")])
+    assert hidden == [("GOOGLE_TOKEN", "ya29.real")]
+
+    // Wrong host, wrong header, path, and mixed placeholders refused
+    assert ((try AppPlan.of("GET", headers, .None, "/", c, "evil.example.com", sorted.Map.of([("GOOGLE_TOKEN", "google")]))) is .Err(.WrongHost { .. }))
+    assert ((try AppPlan.of("GET", h([("x-token", "{{GOOGLE_TOKEN}}")]), .None, "/", c, "gmail.googleapis.com", sorted.Map.of([("GOOGLE_TOKEN", "google")]))) is .Err(.WrongPlace { .. }))
+    assert ((try AppPlan.of("GET", [], .None, "/v1/%7B%7BGOOGLE_TOKEN%7D%7D", c, "gmail.googleapis.com", sorted.Map.of([("GOOGLE_TOKEN", "google")]))) is .Err(.WrongPlace { .. }))
+    assert ((try AppPlan.of("GET", h([("authorization", "Bearer {{GOOGLE_TOKEN}} {{OTHER}}")]), .None, "/", c, "gmail.googleapis.com", sorted.Map.of([("GOOGLE_TOKEN", "google")]))) is .Err(.NotAlone { .. }))
+
+    // Basic auth half placement + Basic base64 redaction
+    let raw_basic = "Basic ${base64.encode(std.bytes.of_str("alice:{{CALDAV_PASS}}"))}"
+    let bheaders = h([("authorization", raw_basic)])
+    assert basic_placeholders(sorted.Map.of(bheaders.clone())) == ["CALDAV_PASS"]
+    let bplan = AppPlan.of("GET", bheaders, .None, "/dav", c, "dav.example.test", sorted.Map.of([("CALDAV_PASS", "caldav")]))?
+    let (bout, bhidden) = bplan.apply(c, sorted.Map.of([("CALDAV_PASS", "secret-pass")]))
+    let expected_b64 = base64.encode(std.bytes.of_str("alice:secret-pass"))
+    assert bout.headers == h([("authorization", "Basic $expected_b64")])
+    assert bhidden.contains(("CALDAV_PASS", "secret-pass"))
+    assert bhidden.contains(("CALDAV_PASS", expected_b64.clone()))
+
+    // Query placement
+    let qplan = AppPlan.of("GET", [], .Some("foo=1&access_token=%7B%7BQ_TOKEN%7D%7D"), "/items", c, "api.q.test", sorted.Map.of([("Q_TOKEN", "qconn")]))?
+    let (qout, _) = qplan.apply(c, sorted.Map.of([("Q_TOKEN", "q+tok")]))
+    assert qout.query == .Some("foo=1&access_token=q%2Btok")
+}

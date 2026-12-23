@@ -1,0 +1,348 @@
+/// What everything of the lanes needs, what the program provides for it, and
+/// the few words the lanes say everywhere: one short name, `e2e`.
+namespace e2e
+
+/// The machine, tasks, SQLite, and what the process keeps (its Rust statics).
+pub bundle All = { task.All, Kept, rusqlite.Raw }
+
+pub layer Host = { task.Host, Kept.Live, rusqlite.Raw }
+
+/// Rust's statics, and what its `Arc`s shared between clones: Blood has
+/// neither, so one value holds them all, made with the program's services
+/// (a test has its own). Read it with `e2e.look`.
+pub struct State {
+    /// api.rs: what each `Run`'s calls change, by its number.
+    pub runs: std.sync.Mutex<Vec<fragment.e2e.api.Held>>,
+    /// api.rs: the clients every `Api` sends with (`Pool::Fresh`, and
+    /// `Pool::Idle` at `POOL_IDLE`).
+    pub fresh: http.Client,
+    pub kept: http.Client,
+    /// lanes/members_only.rs `CALLS`.
+    pub calls: std.sync.Atomic<u32>,
+}
+
+pub shareable service Kept {
+    fn state() -> std.sync.Shared<State>
+}
+
+pub layer Kept.Live: Kept needs { task.All } {
+    let s: std.sync.Shared<State> = State.new()
+    defer State.free(move s)
+    fn state() -> std.sync.Shared<State> { s.share() }
+}
+
+pub fn State.new() -> std.sync.Shared<State> needs { task.All } {
+    std.sync.Shared.new(State {
+        runs: std.sync.Mutex.new([]),
+        fresh: fragment.e2e.api.client(fragment.e2e.api.Pool.Fresh),
+        kept: fragment.e2e.api.client(fragment.e2e.api.Pool.Idle(fragment.e2e.api.POOL_IDLE)),
+        calls: std.sync.Atomic.new(0u32),
+    })
+}
+
+pub fn State.free(move s: std.sync.Shared<State>) needs { task.All } {
+    s.release_with({ move x =>
+        let State { runs, fresh, kept, calls: _ } = move x
+        let _ = runs.into_inner()
+        fresh.free()
+        kept.free()
+    })
+}
+
+/// The process's state, for one look.
+@inline pub fn look<R: ?Discard>(f: |State| -> R) -> R needs { task.All, Kept } {
+    let s = Kept.state()
+    let r = s.with({ x => f(x) })
+    State.free(move s)
+    r
+}
+
+/// `panic!`, `expect`, `unwrap` and `assert!` in a lane. Rust's `run_one`
+/// caught a lane's panic and went on to the next; a Blood trap ends the
+/// program, so what would panic there fails here, with the words `run_one`
+/// reported it in.
+pub fn broke(why: str) -> base.Oops {
+    base.oops("it panicked: $why")
+}
+
+/// `x.expect(why)` of an `Option`.
+pub fn must<T: ?Discard>(move x: Option<T>, why: str) -> T fails { base.Oops } {
+    match move x {
+        .Some(v) => v,
+        .None => fail broke(why),
+    }
+}
+
+/// `x.expect(why)` of a `Result`: `expect` says the error after it.
+pub fn sure<T: ?Discard, E: Show>(move x: Result<T, E>, why: str) -> T fails { base.Oops } {
+    match move x {
+        .Ok(v) => v,
+        .Err(e) => fail broke("$why: $e"),
+    }
+}
+
+/// `book.price(usage).expect(why)`: a price's refusal shows itself as JSON.
+pub fn priced(book: fragment.core.price.book.PriceBook, usage: fragment.core.price.usage.Usage, why: str) -> fragment.core.price.book.Priced fails { base.Oops } {
+    book.price(usage) catch { e => fail broke("$why: ${std.json.encode(e)}") }
+}
+
+/// `v.as_object_mut().expect(why).extend(more's members)`: a `more` that is
+/// no object adds none.
+pub fn extend(mut v: std.json.Value, more: std.json.Value, why: str) fails { base.Oops } {
+    hold(v.is_object(), why)?
+    for (key, x) in js.members(more) { js.put(mut v, key, x.clone()) }
+}
+
+/// `to.query_pairs_mut().append_pair(key, value)`.
+pub fn and_query(mut to: std.url.Url, key: str, value: str) fails { base.Oops } {
+    to = base.url(forms.new().pair(key, value).onto(to))?
+}
+
+/// `a.zip(b)` of two `Option`s.
+pub fn both<A, B>(move a: Option<A>, move b: Option<B>) -> Option<(A, B)> {
+    let .Some(x) = move a else { return .None }
+    let .Some(y) = move b else { return .None }
+    .Some((x, y))
+}
+
+/// `assert!(cond, why)`.
+pub fn hold(cond: bool, why: str) fails { base.Oops } {
+    if !cond { fail broke(why) }
+}
+
+/// What a check says of what it saw, when it fails (Rust's `impl Display`):
+/// JSON as serde_json writes it, the rest as it shows itself.
+pub trait Detail {
+    fn said(x: Self) -> str
+}
+
+impl Detail for std.json.Value {
+    fn said(x: std.json.Value) -> str { std.json.encode(x) }
+}
+
+impl Detail for str {
+    fn said(x: str) -> str { "$x" }
+}
+
+impl Detail for bool {
+    fn said(x: bool) -> str { "$x" }
+}
+
+impl Detail for u16 {
+    fn said(x: u16) -> str { "$x" }
+}
+
+impl Detail for u32 {
+    fn said(x: u32) -> str { "$x" }
+}
+
+impl Detail for u64 {
+    fn said(x: u64) -> str { "$x" }
+}
+
+impl Detail for i64 {
+    fn said(x: i64) -> str { "$x" }
+}
+
+impl Detail for f64 {
+    fn said(x: f64) -> str { "$x" }
+}
+
+impl Detail for base.Oops {
+    fn said(x: base.Oops) -> str { "$x" }
+}
+
+impl Detail for fragment.e2e.api.Reply {
+    fn said(x: fragment.e2e.api.Reply) -> str { "$x" }
+}
+
+impl Detail for fragment.e2e.browser.Came {
+    fn said(x: fragment.e2e.browser.Came) -> str { "$x" }
+}
+
+impl Detail for fragment.e2e.lanes.credentials.Landed {
+    fn said(x: fragment.e2e.lanes.credentials.Landed) -> str { "$x" }
+}
+
+/// `x` in words, as a check's detail says it: `"${e2e.said(v)}"` is Rust's
+/// `format!("{v}")` of a JSON value, which has no `$v` here.
+pub fn said<T: Detail>(x: T) -> str { Detail.said(x) }
+
+/// A new key: the machine has randomness, or nothing here can run.
+pub fn key() -> fragment.nip98.Keys needs { e2e.All } {
+    base.sure((try fragment.nip98.Keys.generate()), "a key")
+}
+
+/// `std::thread::sleep`, in nanoseconds (`os.ms`, `os.secs`).
+pub fn sleep(ns: u64) needs { task.Waits } {
+    let _ = task.sleep(ns)
+}
+
+/// `Instant::elapsed`: the nanoseconds since `t0` (`clock.now()`).
+pub fn since(t0: u64) -> u64 needs { task.Waits } {
+    let now = clock.now()
+    if now > t0 { now - t0 } else { 0 }
+}
+
+/// `SystemTime::now()` since 1970, in nanoseconds.
+pub fn wall() -> u64 needs { task.All } {
+    os.now_ns().to_u64()
+}
+
+/// `Duration::as_millis`, `as_secs`, `as_micros`, `subsec_millis`, `as_secs_f64`.
+pub fn millis(ns: u64) -> u64 { ns / 1_000_000 }
+pub fn micros(ns: u64) -> u64 { ns / 1_000 }
+pub fn seconds(ns: u64) -> u64 { ns / 1_000_000_000 }
+pub fn subsec_millis(ns: u64) -> u64 { ns % 1_000_000_000 / 1_000_000 }
+pub fn seconds_f64(ns: u64) -> f64 { ns.to_f64() / 1_000_000_000.0 }
+
+/// Whether this runs on macOS (`cfg!(target_os = "macos")`): the port runs
+/// there and on Linux, and only Linux has `/proc`.
+pub fn on_macos() -> bool needs { task.All } {
+    !files.exists("/proc/self/stat")
+}
+
+/// `print!`: no newline of its own.
+pub fn print(text: str) needs { task.All } {
+    let _ = try std.sys.Stdio.write_out(text)
+}
+
+/// `drop(x)` of a plain value.
+pub fn dropped<T>(move _x: T) {}
+
+/// `serde_json::to_string_pretty`.
+pub fn pretty(v: std.json.Value) -> str {
+    std.text.from_utf8_lossy(js.pretty_bytes(v))
+}
+
+/// Rust's `{:?}` of an `Option` of what `{:?}` and `{}` say alike (a
+/// number, a bool): `Some(3)`, `None`. Of texts: `base.quoted_some`.
+pub fn maybe<T: Show>(o: Option<T>) -> str {
+    match o {
+        .Some(x) => "Some($x)",
+        .None => "None",
+    }
+}
+
+/// The JSON value a text starts with (serde_json's `Deserializer::from_str(…)`,
+/// its first), whatever follows it.
+pub fn first_json(text: str) -> Option<std.json.Value> needs { e2e.All } {
+    first_json_to(text).map({ move pair => let (v, _) = pair; v })
+}
+
+/// `first_json`, and where the text goes on after it (`byte_offset`).
+pub fn first_json_to(text: str) -> Option<(std.json.Value, u64)> needs { e2e.All } {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let raw = cursor.raw() catch { _ => return .None }
+    let said = std.text.from_utf8_lossy(raw)
+    let v = (try js.parse(said)).ok()?
+    if (try cursor.skip_value()).is_err() { return .None }
+    .Some((v, cursor.offset()))
+}
+
+/// A span as Rust's `{:?}` writes a `Duration` ("1.5s", "250ms", "3µs").
+pub fn took(ns: u64) -> str {
+    let (whole, part, unit, digits) = scale(ns)
+    let tail = base.trim_end(zeros(part, digits), "0")
+    if tail.is_empty() { "$whole$unit" } else { "$whole.$tail$unit" }
+}
+
+/// The same with `places` digits after the point (`{:.1?}`, `{:.0?}`), rounded
+/// half up as `Duration`'s own.
+pub fn took_to(ns: u64, places: u64) -> str {
+    let (whole, part, unit, digits) = scale(ns)
+    if digits <= places {
+        let pad = std.text.repeat("0", places - digits)
+        return if places == 0 { "$whole$unit" } else { "$whole.${zeros(part, digits)}$pad$unit" }
+    }
+    let cut = power(digits - places)
+    let (w, p) = (whole, (part + cut / 2) / cut)
+    let (w, p) = if p >= power(places) { (w + 1, p - power(places)) } else { (w, p) }
+    if places == 0 { "$w$unit" } else { "$w.${zeros(p, places)}$unit" }
+}
+
+/// Its whole part, the rest, its unit, and how many digits the rest has.
+priv fn scale(ns: u64) -> (u64, u64, str, u64) {
+    if ns >= 1_000_000_000 { return (ns / 1_000_000_000, ns % 1_000_000_000, "s", 9) }
+    if ns >= 1_000_000 { return (ns / 1_000_000, ns % 1_000_000, "ms", 6) }
+    if ns >= 1_000 { return (ns / 1_000, ns % 1_000, "µs", 3) }
+    (ns, 0, "ns", 0)
+}
+
+priv fn power(n: u64) -> u64 {
+    let out: u64 = 1
+    for _ in 0..n { out *= 10 }
+    out
+}
+
+/// `n` in `width` digits, zeros first.
+priv fn zeros(n: u64, width: u64) -> str {
+    if width == 0 { return "" }
+    let said = "$n"
+    if said.len() >= width { return said }
+    "${std.text.repeat("0", width - said.len())}$said"
+}
+
+/// `.get(a..b)` of a list, and `.get(a..)` with no `b`: none past its end.
+pub fn reach<T: Clone>(xs: [T], a: u64, b: Option<u64>) -> Option<Vec<T>> {
+    let to = b ?? xs.len()
+    if a > to || to > xs.len() { return .None }
+    .Some(xs[a..to].to_vec())
+}
+
+/// Rust's `s.replacen(from, to, 1)`.
+pub fn replace_first(s: str, from: str, to: str) -> str {
+    let i = std.text.find(s, from) ?? s.len()
+    if i + from.len() > s.len() { return "$s" }
+    "${s[..i]}$to${s[i + from.len()..]}"
+}
+
+/// `reach` of a text's bytes: none too where a letter would be cut.
+pub fn reach_text(s: str, a: u64, b: Option<u64>) -> Option<str> {
+    let to = b ?? s.len()
+    if a > to || to > s.len() || !s.is_char_boundary(a) || !s.is_char_boundary(to) { return .None }
+    .Some(s[a..to].clone())
+}
+
+/// A tar's entries in its order, each path with its bytes (the tar crate's
+/// `Archive::entries`, each read to its end).
+pub fn untarred(archive: [u8]) -> Vec<(str, Vec<u8>)> fails { base.Oops } {
+    let entries = fragment.formats.tar.Entries.new()
+    let out: Vec<(str, Vec<u8>)> = []
+    while (entries.next(archive) catch { e => fail base.oops("$e") }) is .Some(e) {
+        out.push((e.path(), e.data(archive).to_vec()))
+    }
+    out
+}
+
+/// One call by a client of its own, which goes with it: reqwest's blocking
+/// `Client::new()`, `wait` its `timeout` (its own is 30 s).
+pub fn asked(ask: http.Ask, wait: u64) -> http.Whole needs { e2e.All } fails { base.Oops } {
+    let client = http.Client.new(http.Options { call_ns: .Some(wait) })
+    defer client.free()
+    client.whole(ask, 1 << 30) catch { e => fail base.oops(chained(e)) }
+}
+
+/// A call's error as anyhow's `{:#}` prints reqwest's: with its source
+/// (`: operation timed out`, `: client error (Connect): …`).
+pub fn chained(e: http.Error) -> str {
+    if e.cause.is_empty() { "$e" } else { "$e: ${e.cause}" }
+}
+
+/// What a lane asks while a server of its own answers beside it: `serves`
+/// goes on until `stop`, and `stop` is called once `asks` has its answer,
+/// a failure of it included. (Rust's servers had a thread of their own
+/// until they were dropped.)
+///
+///     let told = e2e.beside({ => host.serves({ req => … }) }, { => host.stop() }, { => try asked(mut s, api, host) })
+///     host.free()
+///     told?
+pub fn beside<T: std.Portable>(serves: || -> (), stop: || -> (), asks: || -> T) -> T needs { e2e.All } {
+    scope {
+        let serving = fork { serves() }
+        let told = asks()
+        stop()
+        std.tasks.Task.join_ok(move serving)
+        told
+    }
+}

@@ -1,0 +1,51 @@
+/// The cell's Worker: what the runtime asks it (`#[event(…)]` in Rust), and
+/// what goes on after its answers. The classes entry.mjs calls by name
+/// (`InternalRoute`, `ComputerEgress`, `DoorRelay`) come here too, as `.Call`.
+namespace fragment.cell
+
+/// The Worker's work past an answer (`ctx.wait_until`).
+pub enum Job {
+    /// The mail that a key was added (`auth.mail_key_added`).
+    KeyMail { env: worker.Env, mail: fragment.core.mail.Mail, npub: str },
+    /// What a swap's keys used, charged (`computer.egress`).
+    Charged(fragment.cell.computer.egress.Charged),
+    Shared(fragment.cell.later.Work),
+}
+
+pub fn Job.run(move job: Job) needs { worker.Host } {
+    match move job {
+        .KeyMail { env, mail, npub } => fragment.cell.auth.key_mail(env, mail, npub),
+        .Charged(charged) => charged.run(),
+        .Shared(work) => work.run(),
+    }
+}
+
+/// The one place the cell's Worker hears its events.
+pub fn on(move ev: worker.Event) -> worker.Answer needs { worker.Host } fails { base.Oops } {
+    match move ev {
+        .Fetch { req, env, ctx } => .Response(fetch(req, env, ctx)?),
+        .Queue { batch, env, ctx } => { queue(batch, env, ctx)?; .Done }
+        .Task(t) => { t.take<Job>().run(); .Done }
+        .Call { name, args } => .Value(called(name, args)?),
+        _ => fail base.oops("an event the cell's Worker does not know"),
+    }
+}
+
+/// The admin Worker's (`cell_admin`), which hears requests alone, and begins
+/// no work past an answer: a `Task` here would bring every job of the cell's
+/// into its module.
+pub fn admin_on(move ev: worker.Event) -> worker.Answer needs { worker.Host } fails { base.Oops } {
+    match move ev {
+        .Fetch { req, env, ctx } => .Response(admin_fetch(req, env, ctx)?),
+        _ => fail base.oops("an event the admin Worker does not know"),
+    }
+}
+
+/// The cleaner Worker's (`cell_cleaner`), which hears requests alone, as the
+/// admin's does.
+pub fn cleaner_on(move ev: worker.Event) -> worker.Answer needs { worker.Host } fails { base.Oops } {
+    match move ev {
+        .Fetch { req, env, ctx } => .Response(cleaner_fetch(req, env, ctx)?),
+        _ => fail base.oops("an event the cleaner Worker does not know"),
+    }
+}

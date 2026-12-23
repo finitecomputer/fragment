@@ -1,0 +1,40 @@
+namespace seq
+
+test "a run ends at the first the test refuses" {
+    let xs: Vec<u64> = [1, 2, 5, 1]
+    let none: Vec<u64> = []
+    assert take_while(xs, { x => x < 3 }) == [1, 2]
+    assert skip_while(xs, { x => x < 3 }) == [5, 1]
+    assert take_while(xs, { x => x < 9 }) == xs
+    assert skip_while(xs, { x => x < 9 }) == none
+    assert take_while(xs, { x => x > 9 }) == none
+    assert skip_while(xs, { x => x > 9 }) == xs
+}
+
+test "a list is cut in two, in its order" {
+    let xs: Vec<str> = ["a", "b", "c"]
+    let off = split_off(mut xs, 1)
+    assert xs == ["a"] && off == ["b", "c"]
+    assert split_off(mut xs, 1).is_empty() && xs == ["a"]
+    assert drain_first(mut off, 1) == ["b"] && off == ["c"]
+    assert drain_first(mut off, 0).is_empty() && off == ["c"]
+}
+
+namespace base
+
+test "an edit changes what is held" {
+    let o: Option<str> = .Some("a")
+    edit(mut o, { mut s => s.push("b") })
+    assert o == .Some("ab")
+    let none: Option<str> = .None
+    edit(mut none, { mut s => s.push("b") })
+    assert none.is_none()
+    assert flat<u64>(.Some(.Some(1))) == .Some(1)
+    assert flat<u64>(.Some(.None)).is_none() && flat<u64>(.None).is_none()
+}
+
+test "the first value kept stands" {
+    let o: Option<u64> = .None
+    assert get_or_insert(mut o, 3) == 3 && o == .Some(3)
+    assert get_or_insert(mut o, 4) == 3 && o == .Some(3)
+}

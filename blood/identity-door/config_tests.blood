@@ -1,0 +1,160 @@
+namespace fragment.identity_door.config
+
+priv const SECRET_SHA256: str = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b" // "secret"
+
+/// A scratch directory of the test's own: `files.remove_dir_all` at its end.
+priv fn dir(name: str) -> str needs { task.All } {
+    let d = paths.join(os.temp_dir(), "identity-door-$name-${os.pid()}")
+    let _ = try files.remove_dir_all(d)
+    base.sure((try files.create_dir_all(d)), "a scratch directory")
+    d
+}
+
+priv fn secret_file(d: str, name: str, value: str, mode: u32) -> str needs { task.All } {
+    let p = paths.join(d, name)
+    base.sure((try files.write_text(p, value)), "a secret's file")
+    base.sure((try files.set_mode(p, mode)), "its mode")
+    p
+}
+
+/// The field an invalid config is refused for, "" when it is not.
+priv fn field(x: Result<Config, ConfigError>) -> str {
+    match x {
+        .Err(.Invalid { field, .. }) => field.clone(),
+        _ => "",
+    }
+}
+
+priv fn config(d: str, extra: str, mode: u32) -> str needs { task.All } {
+    let door = secret_file(d, "door.secret", std.text.repeat("d", 32), mode)
+    let provider = secret_file(d, "provider.secret", "s3cret\n", 0o600)
+    let json = "{\"listen\":\"127.0.0.1:0\",\"public_url\":\"https://door.example.com/\",\"secret_file\":${base.quoted(door)},\"provider\":{\"issuer\":\"https://idp.example.com\",\"client_id\":\"door\",\"client_secret_file\":${base.quoted(provider)}},\"clients\":[{\"client_id\":\"client_a\",\"client_secret_sha256\":\"$SECRET_SHA256\",\"redirect_uris\":[\"https://fragment.example.com/auth/callback\"]}]$extra}"
+    let p = paths.join(d, "door.json")
+    base.sure((try files.write_text(p, json)), "a config's file")
+    p
+}
+
+/// Goal: a config of the door's shape is read with its secrets; a
+/// client's secret is matched by hash, its callback exactly.
+test "reads a config" {
+    provide { task.Host } {
+        let d = dir("reads")
+        let c = Config.read(config(d, ",\"vouched_domains\":[\"example.com\"]", 0o600))?
+        assert base.must(c.provider(), "a provider").client_secret == "s3cret" // trimmed
+        assert c.callback_url() == "https://door.example.com/oidc/callback"
+        let client = base.must(c.client("client_a"), "the client")
+        assert client.secret_is("secret")
+        assert !client.secret_is("secret ") // the secret exactly
+        assert client.redirect("https://fragment.example.com/auth/callback") is .Some((0, _))
+        assert client.redirect("https://fragment.example.com/auth/callback?x=1").is_none()
+        assert client.redirect("https://evil.example/auth/callback").is_none()
+        // (no hash in a debug print: `Client` has no `Show` at all here)
+        files.remove_dir_all(d)?
+    }
+}
+
+/// Goal: what is not the door's config is refused at start, saying
+/// why: a secret others may read, unknown fields, a GitHub "domain",
+/// a short secret, a client twice, malformed callbacks.
+test "refuses a bad config" {
+    provide { task.Host } {
+        let d = dir("refuses")
+        assert (try Config.read(config(d, "", 0o644))) is .Err(.Exposed { .. })
+        assert (try Config.read(config(d, ",\"extra\":1", 0o600))) is .Err(.Shape(_))
+        assert (try Config.read(config(d, ",\"vouched_domains\":[\"github\"]", 0o600))) is .Err(.Domains(_))
+        let short = config(d, "", 0o600)
+        let _ = secret_file(d, "door.secret", "short", 0o600)
+        assert field((try Config.read(short))) == "secret_file"
+        assert client_field((try Client.with_secret("a b", "s", ["https://x.example/cb"]))) == "clients.client_id"
+        assert client_field((try Client.with_secret("a", "s", ["javascript:alert(1)"]))) == "clients.redirect_uris"
+        assert client_field((try Client.with_secret("a", "s", ["https://x.example/cb#f"]))) == "clients.redirect_uris"
+        assert client_field((try Client.with_secret("a", "s", []))) == "clients.redirect_uris"
+        let a = Client.with_secret("a", "s", ["https://x.example/cb"])?
+        let settings = fragment.identity_door.oidc.Settings.parse(fragment.identity_door.oidc.Vars { issuer: "https://idp.example.com", client_id: "door", ..std.Default.default() })?
+        let provider = ProviderConfig { settings, client_secret: "s", ca_pem: .None }
+        let twice = try Config.new(std.sys.SocketAddr.localhost(0), "https://door.example", seq.repeat(7u8, 32), provider.clone(), std.Default.default(), [a.clone(), a.clone()])
+        assert field(twice) == "clients.client_id"
+        let query = try Config.new(std.sys.SocketAddr.localhost(0), "https://door.example/?x", seq.repeat(7u8, 32), provider, std.Default.default(), [a])
+        assert field(query) == "public_url"
+        files.remove_dir_all(d)?
+    }
+}
+
+/// Goal: a `listen` that is no address is refused for that, not as a field
+/// left out. (Not in the Rust's tests: this port said the second.)
+test "a listen that is no address is refused as one" {
+    provide { task.Host } {
+        let d = dir("listen")
+        for bad in ["", "x", "127.0.0.1", ":8803", "localhost:8803", "127.0.0.1:70000"] {
+            let p = config(d, "", 0o600)
+            files.write_text(p, files.read_to_string(p)?.replace("127.0.0.1:0", bad))?
+            assert "${base.refusal(try Config.read(p))}" == "not the door's config: invalid socket address syntax"
+        }
+        let p = config(d, "", 0o600)
+        files.write_text(p, files.read_to_string(p)?.replace("\"listen\"", "\"listens\""))?
+        assert (try Config.read(p)) is .Err(.Shape(_))
+        files.remove_dir_all(d)?
+    }
+}
+
+priv fn client_field(x: Result<Client, ConfigError>) -> str {
+    match x {
+        .Err(.Invalid { field, .. }) => field.clone(),
+        _ => "",
+    }
+}
+
+/// A passkey door's config, `inviter` given as `extra`.
+priv fn passkeys_config(d: str, extra: str) -> str needs { task.All } {
+    let door = secret_file(d, "door.secret", std.text.repeat("d", 32), 0o600)
+    let state = paths.join(d, "state")
+    let json = "{\"listen\":\"127.0.0.1:0\",\"public_url\":\"https://home.example.com/__door\",\"secret_file\":${base.quoted(door)},\"passkeys\":{\"rp_id\":\"home.example.com\",\"origin\":\"https://home.example.com\",\"state_dir\":${base.quoted(state)}$extra},\"clients\":[{\"client_id\":\"client_a\",\"client_secret_sha256\":\"$SECRET_SHA256\",\"redirect_uris\":[\"https://home.example.com/auth/callback\"]}]}"
+    let p = paths.join(d, "door.json")
+    base.sure((try files.write_text(p, json)), "a config's file")
+    p
+}
+
+/// A passkey door's part of the config `extra` is added to.
+priv fn passkeys_with(d: str, extra: str) -> fragment.identity_door.passkeys.PasskeysConfig needs { task.All } fails { ConfigError } {
+    let c = Config.read(passkeys_config(d, extra))?
+    match c.signin {
+        .Passkeys(k) => k.clone(),
+        .Provider(_) => base.broken("a passkey door"),
+    }
+}
+
+/// Goal: a passkey door's inviter is one key, as the platform names
+/// keys (an npub or 64 hex), held as hex; none means no asks; anything
+/// else is refused at start.
+test "an inviter is one key" {
+    provide { task.Host } {
+        let d = dir("inviter")
+        let hex = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        let npub = fragment.core.npub.encode(hex)
+        assert passkeys_with(d, "")?.inviter == .None
+        assert passkeys_with(d, ",\"inviter\":\"$npub\"")?.inviter == .Some(hex.clone())
+        assert passkeys_with(d, ",\"inviter\":\"${std.text.upper(hex)}\"")?.inviter == .Some(hex.clone())
+        for bad in [",\"inviter\":\"npub1nope\"", ",\"inviter\":\"\"", ",\"inviter\":[\"a\",\"b\"]"] {
+            assert (try passkeys_with(d, bad)).is_err() // {bad}
+        }
+        files.remove_dir_all(d)?
+    }
+}
+
+/// Goal: the page that may frame the sign-in is one origin, as a
+/// browser names it, or none; anything that could widen
+/// `frame-ancestors` (a path, a wildcard, a second source) is refused
+/// at start. Method: none, an origin, and each near miss.
+test "an embedder is one origin" {
+    provide { task.Host } {
+        let d = dir("embedder")
+        assert passkeys_with(d, "")?.embedded_by == .None
+        assert passkeys_with(d, ",\"embedded_by\":\"https://finite.chat\"")?.embedded_by == .Some("https://finite.chat")
+        // and over https, another site than the platform's (frames.rs `embedder_refused`)
+        for bad in ["https://finite.chat/", "https://*.finite.chat", "https://finite.chat https://evil.example", "https://Finite.chat", "'self'", "", "http://finite.chat", "https://portal.example.com"] {
+            let refused = try Config.read(passkeys_config(d, ",\"embedded_by\":${base.quoted(bad)}"))
+            assert field(refused) == "passkeys.embedded_by" // {bad}
+        }
+        files.remove_dir_all(d)?
+    }
+}

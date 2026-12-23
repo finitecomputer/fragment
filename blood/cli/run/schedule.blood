@@ -1,0 +1,311 @@
+/// Scheduled records and routines.
+namespace fragment.cli
+
+fn run_schedule(c: fragment.cli.api.Client, j: bool, sub: commands.ScheduleCmd) needs { fcli.All } fails { fcli.Error } {
+    match sub {
+        .Add(args) => {
+            let agent = schedule_fragment(c.agent(), args.fragment, "add")?
+            let when: Option<fragment.proto.ScheduleWhen> = match (args.when_op, args.when_field) {
+                (.Some(op), .Some(field)) => {
+                    let input: Option<std.json.Value> = match args.when_input {
+                        .Some(raw) => .Some(js.parse(raw) catch { e => fail usage("--when-input must be JSON: ${js.says(e)}") }),
+                        .None => .None,
+                    }
+                    .Some(fragment.proto.ScheduleWhen { fragment: in_full(c, args.when_fragment)?, op: op.clone(), input, field: field.clone() })
+                }
+                _ => .None,
+            }
+            let existing_chat = in_full(c, args.chat)?
+            // Validate cron/channel/record before creating any `--new-chat`
+            // fragment so invalid arguments never leave orphan chats behind.
+            let preview_chat = base.either(existing_chat.clone(), args.new_chat.clone().map({ move _ => "routine-chat--a2b3" }))
+            let (preview_ch, preview_rec) = scheduled_record(args.channel, args.record, args.routine, preview_chat)?
+            let _ = fragment.core.schedule.check(fragment.proto.AddSchedule {
+                cron: args.cron.clone(),
+                channel: preview_ch,
+                record: preview_rec,
+                when: when.clone(),
+            }) catch { e => fail schedule_refusal(e) }
+            let created_chat: Option<str> = match args.new_chat {
+                .Some(title) => .Some(create_routine_chat(c, agent, title)?),
+                .None => .None,
+            }
+            let resolved_chat = base.either(existing_chat, created_chat.clone())
+            let (channel, record) = scheduled_record(args.channel, args.record, args.routine, resolved_chat)?
+            let v = added(c, agent, fragment.proto.AddSchedule { cron: args.cron.clone(), channel, record, when }) catch { e => fail after_chat(e, created_chat) }
+            json_exit(j, v)?
+            os.line("${if v.replayed { "already had" } else { "added" }} schedule #${v.schedule.id} on $agent: ${v.schedule.said}, on ${v.schedule.channel}")
+            if resolved_chat is .Some(ch) {
+                os.line("chat $ch")
+            }
+            if v.schedule.next_at is .Some(at) {
+                os.line("next ${chrono_like(std.num.max(at, 0).to_u64() / 1000)}")
+            }
+        }
+        .Edit { args, cron, channel, record, routine, chat, new_chat, home } => {
+            let (agent, id) = fragment_and(c.agent(), args.clone(), "edit")?
+            let routine_edit = routine.is_some() || chat.is_some() || new_chat.is_some() || home
+            if !routine_edit && cron.is_none() && channel.is_none() && record.is_none() {
+                fail usage("say what to change: --cron, --routine, --chat, --new-chat, --home, --channel, or --record")
+            }
+            let resolved_existing_chat = in_full(c, chat)?
+            let v = if routine_edit {
+                let created_chat: Option<str> = .None
+                let change = RoutineChange { agent: agent.clone(), id: id.clone(), cron: cron.clone(), routine: routine.clone(), chat: resolved_existing_chat, new_chat: new_chat.clone(), home }
+                let numeric_id = (try std.num.parse_i64(id)).ok() ?? fail usage("a schedule's id is a number, not ${base.quoted(id)}")
+                edit_routine(c, change, numeric_id, mut created_chat) catch { e => fail after_chat(e, created_chat) }
+            } else {
+                let parsed_record: Option<std.json.Value> = match record {
+                    .Some(raw) => .Some(js.parse(raw) catch { e => fail usage("--record is the record's body as JSON: ${js.says(e)}") }),
+                    .None => .None,
+                }
+                let body = fragment.proto.SetSchedule { paused: .None, cron: cron.clone(), channel: channel.clone(), record: parsed_record, if_record: .None }
+                c.call(c.put_json("/api/f/$agent/schedules/${fragment.cli.api.encode_q(id)}", body)?)?
+            }
+            json_exit(j, v)?
+            let s = js.read<fragment.proto.Schedule>(js.at(v, "schedule")) catch { e => fail fcli.oops("the platform's schedule: ${js.says(e)}") }
+            print_schedule(s)
+        }
+        .List { fragment } => {
+            let agent = schedule_fragment(c.agent(), fragment, "list")?
+            let v: fragment.proto.ScheduleList = c.call_as(c.get("/api/f/$agent/schedules")?)?
+            json_exit(j, v)?
+            for s in v.schedules {
+                print_schedule(s)
+            }
+            if v.schedules.is_empty() {
+                os.line("(no schedules)")
+            }
+        }
+        .Fire { args, force } => {
+            let (agent, id) = fragment_and(c.agent(), args.clone(), "fire")?
+            let v: fragment.proto.ScheduleFired =
+                c.call_as(c.post_json("/api/f/$agent/schedules/${fragment.cli.api.encode_q(id)}/fire", fragment.proto.FireSchedule { force })?)?
+            json_exit(j, v)?
+            if v.fired {
+                os.line("fired schedule #$id on $agent")
+            } else {
+                os.line("skipped schedule #$id on $agent: ${(v.reason ?? "guard not met")}")
+            }
+        }
+        .Rm { args } => {
+            let (agent, id) = fragment_and(c.agent(), args.clone(), "rm")?
+            let v = c.call(c.delete("/api/f/$agent/schedules/${fragment.cli.api.encode_q(id)}")?)?
+            json_exit(j, v)?
+            os.line("removed schedule #$id from $agent")
+        }
+        .Pause { args } => set_schedule(c, j, args.clone(), true)?,
+        .Resume { args } => set_schedule(c, j, args.clone(), false)?,
+    }
+}
+
+/// The name in full of the fragment named, if one is.
+priv fn in_full(c: fragment.cli.api.Client, named: Option<str>) -> Option<str> needs { fcli.All } fails { fcli.Error } {
+    if named is .Some(f) { .Some(c.fragment(f)?) } else { .None }
+}
+
+priv fn added(c: fragment.cli.api.Client, agent: str, add: fragment.proto.AddSchedule) -> fragment.proto.ScheduleAdded needs { fcli.All } fails { fcli.Error } {
+    c.call_as<fragment.proto.ScheduleAdded>(c.post_json("/api/f/$agent/schedules", add)?)?
+}
+
+/// `e`, naming the chat made before it, so a retry makes no second one.
+priv fn after_chat(move e: fcli.Error, created_chat: Option<str>) -> fcli.Error {
+    match created_chat {
+        .Some(ch) => (move e).context("created chat $ch; retry with --chat $ch"),
+        .None => e,
+    }
+}
+
+/// What `fragment schedule edit` changes of a routine.
+priv struct RoutineChange {
+    agent: str,
+    id: str,
+    cron: Option<str>,
+    routine: Option<str>,
+    /// `--chat`, in full.
+    chat: Option<str>,
+    new_chat: Option<str>,
+    home: bool,
+}
+
+/// A routine's edit: read, merged and put back guarded by what was read,
+/// again twice when somebody else changed it between. `created_chat`: the
+/// chat `--new-chat` made, whatever comes after.
+priv fn edit_routine(c: fragment.cli.api.Client, change: RoutineChange, numeric_id: i64, mut created_chat: Option<str>) -> std.json.Value needs { fcli.All } fails { fcli.Error } {
+    let attempts = 0u32
+    loop {
+        let list: fragment.proto.ScheduleList = c.call_as(c.get("/api/f/${change.agent}/schedules")?)?
+        let current = seq.find(list.schedules, { s => s.id == numeric_id }) ?? fail fcli.oops("no schedule #${change.id} on ${change.agent}")
+        let obj = if js.at(current.record, "kind").as_str() == .Some("routine") {
+            current.record.clone()
+        } else if change.routine.is_some() {
+            js.obj([("kind", js.text("routine"))])
+        } else {
+            fail usage("schedule #${change.id} is not a routine; pass --routine or --record instead")
+        }
+        if change.routine is .Some(text) {
+            js.put(mut obj, "text", js.text(text))
+        }
+        let target_channel: Option<str> = if current.channel == "tasks" { .None } else { .Some("tasks") }
+        // Validate merged schedule before creating `--new-chat`.
+        let preview = obj.clone()
+        if change.home {
+            let _ = js.drop(mut preview, "chat")
+        } else if change.chat is .Some(ch) {
+            js.put(mut preview, "chat", js.text(ch))
+        } else if created_chat is .Some(ch) {
+            js.put(mut preview, "chat", js.text(ch))
+        } else if change.new_chat.is_some() {
+            js.put(mut preview, "chat", js.text("routine-chat--a2b3"))
+        }
+        let _ = fragment.core.schedule.check(fragment.proto.AddSchedule {
+            cron: base.either(change.cron.clone(), .Some(current.cron.clone())) ?? "",
+            channel: base.either(target_channel.clone(), .Some(current.channel.clone())) ?? "",
+            record: preview,
+            when: .None,
+        }) catch { e => fail schedule_refusal(e) }
+        if change.home {
+            let _ = js.drop(mut obj, "chat")
+        } else if change.chat is .Some(ch) {
+            js.put(mut obj, "chat", js.text(ch))
+        } else if change.new_chat is .Some(title) {
+            if created_chat.is_none() {
+                created_chat = .Some(create_routine_chat(c, change.agent, title)?)
+            }
+            js.put(mut obj, "chat", js.of(created_chat))
+        }
+        let body = fragment.proto.SetSchedule {
+            paused: .None,
+            cron: change.cron.clone(),
+            channel: target_channel,
+            record: .Some(obj),
+            if_record: .Some(current.record.clone()),
+        }
+        match (try put_schedule(c, change.agent, change.id, body)) {
+            .Ok(v) => return v,
+            .Err(e) => {
+                let conflict = e.coded is .Some(ce) && ce.code == fragment.cli.api.Code.Conflict
+                if attempts >= 2 || !conflict {
+                    fail e
+                }
+                attempts += 1
+            }
+        }
+    }
+}
+
+priv fn put_schedule(c: fragment.cli.api.Client, agent: str, id: str, body: fragment.proto.SetSchedule) -> std.json.Value needs { fcli.All } fails { fcli.Error } {
+    c.call(c.put_json("/api/f/$agent/schedules/${fragment.cli.api.encode_q(id)}", body)?)?
+}
+
+/// The fragment `fragment schedule` acts on: the one named, else the agent
+/// this CLI acts as on a computer (its own agent fragment).
+pub fn schedule_fragment(agent: Option<fragment.cli.api.AgentMode>, named: Option<str>, verb: str) -> str fails { fcli.Error } {
+    if named is .Some(name) {
+        return name.clone()
+    }
+    if agent is .Some(mode) {
+        return mode.agent.clone()
+    }
+    fail usage("name the fragment: `fragment schedule $verb my-app …` (on an agent's computer, the agent's own unless named)")
+}
+
+/// `[FRAGMENT] X` (`fragment schedule rm|pause|resume`): the fragment
+/// (`schedule_fragment`), and X.
+pub fn fragment_and(agent: Option<fragment.cli.api.AgentMode>, move args: Vec<str>, verb: str) -> (str, str) fails { fcli.Error } {
+    let last = (seq.last(args) ?? fail usage("fragment schedule $verb needs a schedule's id"))
+    let before = seq.first_of(args, args.len() - 1)
+    if before.len() > 1 {
+        fail usage("fragment schedule $verb takes a fragment and a schedule's id")
+    }
+    (schedule_fragment(agent, seq.last(before), verb)?, last)
+}
+
+/// What `fragment schedule add` appends, and where: `--channel` and
+/// `--record` as given, or an agent's routine (`--routine`, and `--chat`
+/// or none: its owner's home's, read by its computer as it fires) on its
+/// `tasks` (docs/chat-records.md).
+pub fn scheduled_record(channel: Option<str>, record: Option<str>, routine: Option<str>, chat: Option<str>) -> (str, std.json.Value) fails { fcli.Error } {
+    match (channel, record, routine, chat) {
+        (.Some(channel), .Some(record), .None, .None) => {
+            let record = js.parse(record) catch { e => fail usage("--record is the record's body as JSON: ${js.says(e)}") }
+            (channel.clone(), record)
+        }
+        (.None, .None, .Some(text), .Some(chat)) => ("tasks", js.obj([("kind", js.text("routine")), ("text", js.of(text)), ("chat", js.of(chat))])),
+        (.None, .None, .Some(text), .None) => ("tasks", js.obj([("kind", js.text("routine")), ("text", js.of(text))])),
+        _ => fail usage("say what to append: --channel <channel> --record '<json>', or an agent's --routine '<what to do>' [--chat <chat>]"),
+    }
+}
+
+/// `fragment schedule pause|resume [FRAGMENT] ID`.
+pub fn set_schedule(c: fragment.cli.api.Client, j: bool, move args: Vec<str>, paused: bool) needs { fcli.All } fails { fcli.Error } {
+    let (agent, id) = fragment_and(c.agent(), args.clone(), if paused { "pause" } else { "resume" })?
+    let body = fragment.proto.SetSchedule { paused: .Some(paused), ..fragment.proto.SetSchedule.default() }
+    let v = c.call(c.put_json("/api/f/$agent/schedules/${fragment.cli.api.encode_q(id)}", body)?)?
+    json_exit(j, v)?
+    let s = js.read<fragment.proto.Schedule>(js.at(v, "schedule")) catch { e => fail fcli.oops("the platform's schedule: ${js.says(e)}") }
+    print_schedule(s)
+}
+
+/// Derives a valid fragment label from a dedicated routine chat title.
+pub fn routine_chat_label(title: str) -> str {
+    let slug = ""
+    let prev_dash = true
+    for ch in seq.chars(title) {
+        let one = seq.text([ch])
+        if std.bytes.of_str(one).all({ b => std.text.is_ascii_alnum(b) }) {
+            slug.push(std.text.ascii_lower_str(one))
+            prev_dash = false
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push("-")
+            prev_dash = true
+        }
+        if slug.len() >= 28 {
+            break
+        }
+    }
+    let trimmed = base.trim_start(base.trim_end(slug, "-"), "-")
+    if trimmed.is_empty() { "routine" } else { trimmed }
+}
+
+/// Creates a dedicated private chat fragment titled `title` with `agent_fragment`'s
+/// identity already added as editor, returning its full fragment name.
+pub fn create_routine_chat(c: fragment.cli.api.Client, agent_fragment: str, title: str) -> str needs { fcli.All } fails { fcli.Error } {
+    let title = base.trim(title)
+    if title.is_empty() {
+        fail usage("--new-chat needs a non-empty title")
+    }
+    let status: fragment.proto.FragmentStatus = c.call_as(c.get("/api/f/$agent_fragment/status")?)?
+    let label = routine_chat_label(title)
+    let req = fragment.proto.CreateFragment {
+        name: "",
+        label: .Some(label),
+        visibility: .Some(fragment.proto.Visibility.Members),
+        template: .Some("chat"),
+        title: .Some(title),
+        agent: .Some(status.npub.clone()),
+    }
+    let created: fragment.proto.Created = c.call_as(c.post_json("/api/fragments", req)?)?
+    created.name.clone()
+}
+
+/// A schedule as `fragment schedule` prints it.
+pub fn print_schedule(s: fragment.proto.Schedule) needs { fcli.All } {
+    let when = match s.next_at {
+        .Some(at) => "next ${chrono_like(std.num.max(at, 0).to_u64() / 1000)}",
+        .None => "paused",
+    }
+    os.line("#${s.id}\t${s.said}\ton ${s.channel}\t$when")
+    if s.when is .Some(g) {
+        let target = (g.fragment ?? "(self)")
+        os.line("  when $target/${g.op}.${g.field}")
+    }
+    os.line("  ${base.first_chars(std.json.encode(s.record), 200)}")
+}
+
+/// Preserves a `fragment_core::schedule::check` refusal's platform error code
+/// (`invalid_request`, `too_large`, `forbidden`, exit 1) instead of turning it
+/// into `invalid_usage` (exit 2).
+pub fn schedule_refusal(e: fragment.core.schedule.Refusal) -> fcli.Error {
+    fcli.coded(fragment.cli.api.Code.of(e.code()), "$e")
+}

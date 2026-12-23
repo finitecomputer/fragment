@@ -1,0 +1,1563 @@
+/// A headless Chrome driven over the DevTools protocol: enough to open
+/// pages, evaluate JavaScript in them, and wait for what they show. Chrome
+/// resolves `*.localhost` to the loopback address, so pages open on each
+/// fragment's own origin exactly as a person's browser would.
+///
+/// Why direct CDP (tooling review, 2026-10-30): chromiumoxide 0.9.1 has
+/// 117 normal transitive packages, headless_chrome 1.0.22 without default
+/// features 91, and fantoccini 0.22.1 with rustls only 108 (isolated cargo
+/// tree -e normal, unique package/version pairs, excluding the named crate).
+/// All have upstream activity, but none is a small replacement for send's
+/// synchronous request/answer loop over the tungstenite we already use.
+/// Context leases, bounded event evidence, held requests, third-party-cookie
+/// blocking and teardown would still belong here; fantoccini also needs a
+/// WebDriver server. Keep this adapter until a leaner transport removes more
+/// machinery than it adds while preserving those contracts.
+namespace fragment.e2e.browser
+
+/// How long a starting Chrome's browser main thread, where its start runs,
+/// may do nothing (no CPU time, no page fault) before its DevTools port is
+/// up: one idle that long is stuck. One still working is waited on,
+/// however slow: a CI runner's first Chrome is 7 to 19 s on half of shard
+/// 1's runs and was past 30 s once, alive and starting (FIN-496). Where
+/// its thread can't be read (no `/proc`), the bound runs from its start.
+priv const CHROME_IDLE_MAX: u64 = os.secs(30)
+/// How long a reloaded page has to load its new document, resources and
+/// all (`reload`), and how many reloads it is given.
+priv const RELOAD_LOAD: u64 = os.secs(30)
+priv const RELOADS_MAX: u32 = 2
+/// How long one read of Chrome's socket waits, and one write.
+priv const CHROME_ANSWERS: u64 = os.secs(30)
+/// A page `open` asks for has its document within this, or the open fails:
+/// the browser reports its commit and its default context
+/// (`Browser::navigate`); one that never comes is the stack's to explain.
+priv const NAVIGATED_MAX: u64 = os.secs(60)
+/// A watched page keeps at most this many of its events; past it, they are
+/// counted (`Watched::dropped`). A small app's page says a few hundred.
+pub const WATCHED_EVENTS_MAX: u64 = 20_000
+
+/// A lane's hold on a Chrome: Rust's `Browser`, and its `Lease` of the
+/// run's. Whoever has one gives it back: `defer chrome.end()` on the line
+/// after, a lane that stopped early included (Rust's drop), or
+/// `chrome.give_back()` before the lane's end (`drop(chrome)`).
+pub struct Browser {
+    /// None once it was given back (a `Vec`: what holds an Atomic cannot
+    /// be looked at inside an Option).
+    priv chrome: Vec<Chrome>,
+    /// Where a leased one goes back to (`Shared`); none of a lane's own.
+    priv idle: Option<std.sync.Shared<std.sync.Mutex<Option<Chrome>>>>,
+    /// The browser context pages open in (`None`: Chrome's default one).
+    priv context: Option<str>,
+    /// More contexts the lease made (`another_context`), ended with it.
+    priv others: Vec<str>,
+    /// The events of each watched page (`open_watched`), by its session.
+    priv watched: sorted.Map<str, Watched>,
+    /// Each holding page's held requests (`hold`), by its session: their
+    /// ids and URLs.
+    priv held: sorted.Map<str, Vec<(str, str)>>,
+}
+
+/// One Chrome, up: its process and its DevTools socket.
+priv struct Chrome {
+    priv child: proc.Child,
+    priv ws: wsock.Socket,
+    priv next: u64,
+    /// Chrome's own state for this launch, removed when it stops: never
+    /// evidence, and tens of megabytes once a page has loaded.
+    priv profile: str,
+}
+
+/// Its drop: Chrome stops.
+fn Chrome.free(move me: Chrome) needs { e2e.All } {
+    let Chrome { child, ws, profile, .. } = move me
+    ws.free()
+    let _ = try child.kill()
+    let _ = try child.wait()
+    let _ = try files.remove_dir_all(profile)
+}
+
+/// What a watched page's target said as it loaded and ran (its `Runtime`,
+/// `Log` and `Network` events, as Chrome sent them, in order).
+@derive(Default)
+pub struct Watched {
+    pub events: Vec<std.json.Value>,
+    /// Events past `WATCHED_EVENTS_MAX`, counted and not kept.
+    pub dropped: u64,
+}
+
+/// One more of its events: kept while it holds fewer than
+/// `WATCHED_EVENTS_MAX`, counted past it (the first ones kept, so what
+/// it did after them is unread: `dropped` says so).
+pub fn Watched.keep(mut me: Watched, move event: std.json.Value) {
+    match me.events.len() < WATCHED_EVENTS_MAX {
+        true => me.events.push(event),
+        false => me.dropped += 1,
+    }
+}
+
+/// One Chrome for a whole run, started when a lane first asks for it.
+/// Each lane leases it with a browser context of its own: its own cookies,
+/// storage, cache, and service workers, as a fresh profile has, so no lane
+/// sees another's session. The lease's pages close when it ends.
+pub struct Shared {
+    priv scratch: str,
+    /// The browser between leases (`None`: not started, or out on a lease).
+    priv idle: std.sync.Shared<std.sync.Mutex<Option<Chrome>>>,
+}
+
+pub fn Shared.new(scratch: str) -> Shared {
+    Shared { scratch: scratch.clone(), idle: std.sync.Shared.new_mutex<Option<Chrome>>(.None) }
+}
+
+/// The one between leases, taken.
+priv fn idle_taken(idle: std.sync.Shared<std.sync.Mutex<Option<Chrome>>>) -> Option<Chrome> {
+    idle.with_mutex({ mut held => std.mem.replace(mut held, .None) })
+}
+
+/// The browser in a fresh context (`None` when no Chrome is installed).
+pub fn Shared.lease(me: Shared) -> Option<Browser> needs { e2e.All } fails { base.Oops } {
+    let chrome = match idle_taken(me.idle) {
+        .Some(chrome) => chrome,
+        .None => match Chrome.launch(me.scratch, [], .None, true)? {
+            .Some(chrome) => chrome,
+            .None => return .None,
+        },
+    }
+    // on an error the browser is dropped (Chrome stops); the next lease starts another
+    let browser = Browser.of(move chrome, .None)
+    browser.begin_context() catch { e => {
+        browser.end()
+        fail e
+    } }
+    browser.lent_from(me.idle.share())
+    .Some(move browser)
+}
+
+/// Where it goes back to when its lease ends.
+priv fn Browser.lent_from(mut me: Browser, move idle: std.sync.Shared<std.sync.Mutex<Option<Chrome>>>) needs { e2e.All } {
+    if std.mem.replace(mut me.idle, .Some(move idle)) is .Some(old) {
+        old.release_mutex_with({ move held => if move held is .Some(chrome) { chrome.free() } })
+    }
+}
+
+/// Stops Chrome (a lease still out stops it when it ends).
+pub fn Shared.close(me: Shared) needs { e2e.All } {
+    if idle_taken(me.idle) is .Some(chrome) { chrome.free() }
+}
+
+pub fn Shared.free(move me: Shared) needs { e2e.All } {
+    me.close()
+    let Shared { idle, .. } = move me
+    idle.release_mutex_with({ move held => if move held is .Some(chrome) { chrome.free() } })
+}
+
+fn Browser.of(move chrome: Chrome, move idle: Option<std.sync.Shared<std.sync.Mutex<Option<Chrome>>>>) -> Browser {
+    let one = Vec.new_linear<Chrome>()
+    one.push(move chrome)
+    Browser { chrome: move one, idle, context: .None, others: [], watched: sorted.Map.new(), held: sorted.Map.new() }
+}
+
+/// `drop(chrome)`: a leased one goes back to the run, a lane's own stops.
+/// Nothing the second time.
+pub fn Browser.give_back(mut me: Browser) needs { e2e.All } {
+    // a browser whose context does not close is not lent again: it stops
+    // here, and the next lease starts another
+    let lent = me.idle.is_some() && !me.chrome.is_empty()
+    let whole = lent && (try me.end_context()).is_ok()
+    let chromes = std.mem.replace(mut me.chrome, Vec.new_linear<Chrome>())
+    for chrome in move chromes {
+        match me.idle {
+            .Some(idle) if whole => {
+                let before = idle.with_mutex({ mut held => std.mem.replace(mut held, .Some(move chrome)) })
+                if move before is .Some(other) { other.free() }
+            }
+            _ => chrome.free(),
+        }
+    }
+}
+
+/// Rust's drop.
+pub fn Browser.end(move me: Browser) needs { e2e.All } {
+    me.give_back()
+    let Browser { chrome, idle, .. } = move me
+    for chrome in move chrome { chrome.free() }
+    if move idle is .Some(idle) {
+        idle.release_mutex_with({ move held => if move held is .Some(chrome) { chrome.free() } })
+    }
+}
+
+/// One tab, addressed by its DevTools session.
+pub struct Page {
+    priv session: str,
+    priv target: str,
+}
+
+/// How a page's document came back (`Browser::back`).
+@derive(Eq)
+pub enum Came {
+    /// The document that left, as the back/forward cache kept it.
+    Restored,
+    /// A new document, loaded: the browser's reasons the cache had none
+    /// to give (`notRestoredExplanations`).
+    Loaded(std.json.Value),
+}
+
+impl Show for Came {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Restored => out.push("restored from the back/forward cache"),
+            .Loaded(why) => out.push("loaded again, the cache unused: ${std.json.encode(why)}"),
+        }
+    }
+}
+
+/// A page's fetch held where a test says, then let go: a script for a
+/// page's `eval`. `window.__hold`, a RegExp, holds each fetch whose URL it
+/// matches (`window.__held` its releases: `window.__held.splice(0).forEach((go) => go())`);
+/// each held answer's body, once read (`json`, `arrayBuffer`, `text`),
+/// counts `window.__consumed`. The page's continuation after that read
+/// runs in the same turn, so an evaluation that sees the count sees all it
+/// did: a test waits on the count, never a clock (FIN-372's review).
+pub const HOLD_FETCH: str = "(() => { window.__held = []; window.__consumed = 0; const real = window.fetch; const counted = (r) => { for (const m of ['json', 'arrayBuffer', 'text']) { const read = r[m].bind(r); r[m] = () => read().finally(() => window.__consumed++); } return r; }; window.fetch = (u, o) => window.__hold?.test(String(u)) ? new Promise((done, fail) => window.__held.push(() => real(u, o).then((r) => done(counted(r)), fail))) : real(u, o); return true; })()"
+
+/// For `open_with_script`: the page's first WebSocket whose URL holds
+/// `part`, held as an upgrade never answered is (a dropped connection, a
+/// phone's network changing under it): it stays connecting, never opening
+/// or closing by itself, until the page closes it, which closes it as a
+/// browser's does (code 1006, not clean). `window.__heldSockets` counts
+/// those held, `__heldClosed` those the page closed. Its top window's alone.
+pub fn hold_first_socket(part: str) -> str {
+    let part = std.json.encode(part)
+    "(() => { if (window !== window.top) return; const part = $part; const Real = window.WebSocket; let held = false; Object.assign(window, { __heldSockets: 0, __heldClosed: 0 }); class Held extends EventTarget { constructor(url) { super(); Object.assign(this, { url: String(url), readyState: 0, protocol: '', extensions: '', binaryType: 'blob', bufferedAmount: 0 }); window.__heldSockets++; } send() { throw new DOMException('the socket is not open', 'InvalidStateError'); } close() { if (this.readyState >= 2) return; this.readyState = 3; window.__heldClosed++; setTimeout(() => { const e = new CloseEvent('close', { code: 1006, reason: '', wasClean: false }); this.onclose?.(e); this.dispatchEvent(e); }, 0); } } window.WebSocket = new Proxy(Real, { construct(target, args) { if (!held && String(args[0]).includes(part)) { held = true; return new Held(args[0]); } return new target(...args); } }); })();"
+}
+
+/// A second person's browser beside the lease's own: a browser context of
+/// its own in the same Chrome (its own cookies, storage, and cache), which
+/// ends with the lease. Its pages open with `Browser::open_in`.
+pub struct BrowserContext { priv v0: str }
+
+/// A cookie as a response from `url` sets it: over https (a preview), one
+/// of the cell's host cookies under its `__Host-` name, Secure at the
+/// host's root, as the cell itself names it there (api.rs `https_cookies`).
+pub fn cookie(url: str, name: str, value: str) -> std.json.Value {
+    let https = url.starts_with("https://")
+    match https && seq.has(fragment.e2e.api.HOST_COOKIES, name) {
+        true => js.obj([
+            ("name", js.of("${fragment.e2e.api.HOST_PREFIX}$name")),
+            ("value", js.of(value)),
+            ("url", js.of(url)),
+            ("path", js.text("/")),
+            ("secure", js.yes(true)),
+            ("httpOnly", js.yes(true)),
+            ("sameSite", js.text("Lax")),
+        ]),
+        false => js.obj([
+            ("name", js.of(name)),
+            ("value", js.of(value)),
+            ("url", js.of(url)),
+            ("httpOnly", js.yes(true)),
+            ("sameSite", js.text("Lax")),
+        ]),
+    }
+}
+
+/// One of Chrome's DevTools messages, read. A request's body in an event
+/// (`Fetch.requestPaused`'s `postData`, a held upload's image) is its bytes
+/// as text, each byte that is no UTF-8 a lone UTF-16 surrogate's `\u`
+/// escape, which serde_json refuses: such a message is read again with
+/// each surrogate's escape as U+FFFD's.
+fn message(t: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    match (try js.parse(t)) {
+        .Ok(v) => v,
+        .Err(_) => (js.parse(without_surrogates(t)) catch { e => fail base.oops("$e") }),
+    }
+}
+
+/// JSON text with each `\uD800`…`\uDFFF` escape made `\ufffd`; every other
+/// escape, and every other byte, as it was.
+priv fn without_surrogates(t: str) -> str needs { e2e.All } {
+    let b = std.bytes.of_str(t)
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < b.len() {
+        if b[i] != '\\' {
+            out.push(b[i])
+            i += 1
+            continue
+        }
+        let code: Option<u16> = if i + 6 <= b.len() && b[i + 1] == 'u' {
+            (try ints.u16_radix(std.text.from_utf8_lossy(b[i + 2..i + 6]), 16)).ok()
+        } else {
+            .None
+        }
+        match code {
+            .Some(c) if (c >= 0xD800 && c <= 0xDFFF) => {
+                out.append_cloned(b"\\ufffd")
+                i += 6
+            }
+            // an escape is two bytes, both ASCII (`\\` among them, so the
+            // backslash it escapes starts nothing)
+            _ => {
+                out.append_cloned(b[i..std.num.min(i + 2, b.len())].to_vec())
+                i += 2
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The DevTools port a Chrome started with `--remote-debugging-port=0`
+/// bound, as it writes it in its profile (`DevToolsActivePort`: the port,
+/// then its browser's path); none until it has.
+fn devtools_port(profile: str) -> Option<u16> needs { e2e.All } {
+    let text = (try files.read_to_string(paths.join(profile, "DevToolsActivePort"))).ok()?
+    let lines: Vec<str> = text.lines()
+    // both lines, so a file read as it was written is not taken
+    if lines.len() < 2 || !lines[1].starts_with("/devtools/browser/") { return .None }
+    let port = nums.read_u16(base.trim(lines[0]))?
+    if port == 0 { return .None }
+    .Some(port)
+}
+
+/// One process, as its `/proc/<pid>/stat` says.
+@derive(Eq)
+struct Process {
+    priv pid: u32,
+    priv ppid: u32,
+    priv name: str,
+    /// R running, S sleeping, D waiting on a disk, T stopped, Z exited.
+    priv state: std.text.Char,
+    /// CPU time in clock ticks, its reaped children's included.
+    priv ticks: u64,
+    /// Page faults, its reaped children's included.
+    priv faults: u64,
+    /// Those of them that read a disk.
+    priv reads: u64,
+}
+
+/// A process's (or one thread's) `stat` file, read.
+fn Process.read(path: str) -> Option<Process> needs { e2e.All } {
+    Process.parse((try files.read_to_string(path)).ok()?)
+}
+
+/// `pid (name) state ppid …`: the name may hold spaces and parentheses,
+/// so the fields are counted from its last `)`.
+fn Process.parse(stat: str) -> Option<Process> {
+    let (head, tail) = base.rsplit_once(base.trim_right(stat), ") ")?
+    let (pid, name) = base.split_once(head, " (")?
+    let f: Vec<str> = tail.split(" ")
+    if f.len() < 2 { return .None }
+    .Some(Process {
+        pid: nums.read_u32(base.trim(pid))?,
+        ppid: nums.read_u32(f[1])?,
+        name: "$name",
+        state: seq.first(seq.chars(f[0]))?,
+        // minflt cminflt majflt cmajflt utime stime cutime cstime
+        faults: field(f, 7)? + field(f, 8)?,
+        reads: field(f, 9)? + field(f, 10)?,
+        ticks: field(f, 11)? + field(f, 12)? + field(f, 13)? + field(f, 14)?,
+    })
+}
+
+priv fn field(f: [str], i: u64) -> Option<u64> {
+    if i >= f.len() { return .None }
+    nums.read_u64(f[i])
+}
+
+/// A process and every process under it.
+struct Tree { priv v0: Vec<Process> }
+
+/// What a tree's processes have done so far. Any change is work: a tree
+/// that stays the same did nothing.
+@derive(Copy, Eq)
+struct Work {
+    priv processes: u64,
+    priv ticks: u64,
+    priv faults: u64,
+    priv reads: u64,
+}
+
+impl Show for Work {
+    fn show(me: Self, mut out: str) {
+        // /proc counts in USER_HZ, 100 a second on Linux
+        out.push("${me.processes} processes, ${base.fixed(me.ticks.to_f64() / 100.0, 2)}s of CPU, ${me.faults} page faults, ${me.reads} of them read from disk")
+    }
+}
+
+/// `root`'s tree as `/proc` has it now (`None`: no `/proc`, or no such process).
+fn Tree.read(root: u32) -> Option<Tree> needs { e2e.All } {
+    let all: Vec<Process> = []
+    for e in (try files.read_dir("/proc")).ok()? {
+        if nums.read_u32(e.name).is_none() { continue }
+        if Process.read(paths.join(e.path, "stat")) is .Some(p) { all.push(p) }
+    }
+    Tree.of(root, all.clone())
+}
+
+fn Tree.of(root: u32, move all: Vec<Process>) -> Option<Tree> {
+    let (inside, rest) = seq.parted(all, { p => p.pid == root })
+    if inside.is_empty() {
+        return .None
+    }
+    loop {
+        let (under, left) = seq.parted(rest, { p => inside.any({ q => q.pid == p.ppid }) })
+        rest = left
+        if under.is_empty() {
+            return .Some(Tree { v0: inside })
+        }
+        inside.append_cloned(under)
+    }
+}
+
+fn Tree.work(me: Tree) -> Work {
+    let work = Work { processes: me.v0.len(), ticks: 0, faults: 0, reads: 0 }
+    for p in me.v0 {
+        work.ticks += p.ticks
+        work.faults += p.faults
+        work.reads += p.reads
+    }
+    work
+}
+
+/// Its `Display`: each process, its state, and what it waits in (`wchan`).
+priv fn Tree.said(me: Tree) -> str needs { e2e.All } {
+    let out = "${me.work()}:"
+    for p in me.v0 {
+        let wchan = files.read_to_string("/proc/${p.pid}/wchan") ?? ""
+        out.push(" ${p.pid} ${p.name} ${std.text.from_scalar(p.state)} (in ${if wchan.is_empty() { "-" } else { wchan }})")
+    }
+    out
+}
+
+/// What a profile holds, for a start's report: its files and directories
+/// two levels down, by path, with each file's size (at most 40).
+priv fn held(profile: str) -> str needs { e2e.All } {
+    let found: Vec<str> = []
+    let dirs: Vec<(str, u64)> = [(profile.clone(), 0)]
+    while dirs.try_pop() is .Some((dir, depth)) {
+        for e in files.read_dir(dir) ?? [] {
+            let name = paths.strip_prefix(e.path, profile) ?? e.path.clone()
+            let meta = (try files.symlink_metadata(e.path)).ok()
+            match (meta is .Some(m) && m.is_dir()) {
+                true if depth == 0 => {
+                    found.push("$name/")
+                    dirs.push((e.path.clone(), depth + 1))
+                }
+                true => found.push("$name/"),
+                false => found.push("$name (${meta.map({ move m => m.len }) ?? 0} B)"),
+            }
+        }
+    }
+    found.sort()
+    let more = found.len() - std.num.min(found.len(), 40)
+    let found = seq.first_of(found, 40)
+    match (found.is_empty(), more) {
+        (true, _) => "nothing",
+        (false, 0) => std.text.join(found, ", "),
+        (false, more) => "${std.text.join(found, ", ")} and $more more",
+    }
+}
+
+pub fn chrome() -> Option<str> needs { e2e.All } {
+    if os.env("CHROME_BIN") is .Some(p) {
+        return .Some(p)
+    }
+    seq.find(["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/google-chrome", "/usr/bin/chromium"], { p => files.is_file(p) })
+}
+
+/// `None` when no Chrome is installed (the section says so and skips).
+pub fn Browser.launch(scratch: str) -> Option<Browser> needs { e2e.All } fails { base.Oops } {
+    Browser.launch_with(scratch, [], .None)?
+}
+
+/// A Chrome of a lane's own: `args` added to its command line, and
+/// `preferences` (Chrome's own settings file) in its profile first.
+pub fn Browser.launch_with(scratch: str, args: [str], preferences: Option<std.json.Value>) -> Option<Browser> needs { e2e.All } fails { base.Oops } {
+    Browser.launch_mode(scratch, args, preferences, true)?
+}
+
+pub fn Browser.launch_mode(scratch: str, args: [str], preferences: Option<std.json.Value>, headless: bool) -> Option<Browser> needs { e2e.All } fails { base.Oops } {
+    match Chrome.launch(scratch, args, preferences, headless)? {
+        .Some(chrome) => .Some(Browser.of(move chrome, .None)),
+        .None => .None,
+    }
+}
+
+fn Chrome.launch(scratch: str, args: [str], preferences: Option<std.json.Value>, headless: bool) -> Option<Chrome> needs { e2e.All } fails { base.Oops } {
+    let .Some(bin) = chrome() else { return .None }
+    let (child, url, profile) = Browser.start(bin, scratch, args, preferences, headless)?
+    let ws = (wsock.connect(url, http.headers(), wsock.Limits {}, clock.now() + CHROME_ANSWERS) catch { e => fail base.oops("$e") })
+    .Some(Chrome { child, ws, next: 0, profile })
+}
+
+/// One Chrome, up: its process, its DevTools socket's URL, and its
+/// profile, whose `chrome.log` keeps what it said (a start that fails
+/// says why).
+priv fn Browser.start(bin: str, scratch: str, args: [str], preferences: Option<std.json.Value>, headless: bool) -> (proc.Child, str, str) needs { e2e.All } fails { base.Oops } {
+    let profile = paths.join(scratch, "chrome-${fragment.devstack.random_hex(4)}")
+    files.create_dir_all(paths.join(profile, "Default")) catch { e => fail base.oops("$e") }
+    if preferences is .Some(p) {
+        files.write_text(paths.join(profile, "Default/Preferences"), "${std.json.encode(p)}") catch { e => fail base.oops("$e") }
+    }
+    let log = files.create(paths.join(profile, "chrome.log")) catch { e => fail base.oops("$e") }
+    let mode: Vec<str> = if headless { ["--headless=new"] } else { [] }
+    let started = try proc.Command.new(bin)
+        .args(args)
+        .args(mode)
+        .args([
+            // a port of its own picking, which it writes in its profile
+            // (`DevToolsActivePort`): one picked for it and let go
+            // before it bound could be another socket's by then
+            "--remote-debugging-port=0",
+            "--user-data-dir=${profile}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "--disable-extensions",
+            // two people's windows at once (the phase7 section): one
+            // that covers another must not hide it, or the hidden page
+            // stops drawing (no requestAnimationFrame) and pausing its timers
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--disable-background-timer-throttling",
+            // a microphone that plays a tone, granted without a prompt:
+            // a chat's voice memo (the chat section) records from it
+            "--use-fake-device-for-media-stream",
+            "--use-fake-ui-for-media-stream",
+            "about:blank",
+        ])
+        .stdin(proc.Stdio.Null)
+        .stdout(proc.Stdio.Null)
+        .stderr(proc.Stdio.To { fd: log.raw_fd() })
+        .spawn()
+    log.close()
+    let child = match move started {
+        .Ok(x) => x,
+        .Err(e) => fail base.within(e, "start Chrome"),
+    }
+    let t0 = clock.now()
+    let pid = child.id()
+    let done = main_thread(pid)
+    let since = clock.now()
+    loop {
+        let found = devtools_port(profile).and_then({ move port =>
+            (try http.get("http://127.0.0.1:$port/json/version", 1 << 20)).ok()
+                .and_then({ move r => (try js.parse(r.text())).ok() })
+                .and_then({ move v => js.at(v, "webSocketDebuggerUrl").as_str().map({ move x => "$x" }) })
+        })
+        if found is .Some(u) {
+            // how each start went: a slow one's disk reads say whether it waited on the disk
+            let work = (Tree.read(pid).map({ move t => ": ${t.work()}" }) ?? "")
+            os.line("      (Chrome started in ${e2e.took_to(e2e.since(t0), 1)}$work)")
+            return (child, u, profile)
+        }
+        if (try child.try_wait()) is .Ok(.Some(status)) {
+            fail base.oops("Chrome exited ($status) ${e2e.took_to(e2e.since(t0), 1)} after it started, before its DevTools endpoint came up: it said: ${chrome_said(profile)}; its profile held: ${held(profile)}")
+        }
+        let now = main_thread(pid)
+        if now != done {
+            done = now
+            since = clock.now()
+        }
+        if e2e.since(since) > CHROME_IDLE_MAX {
+            // read while they still are: what each waits in goes when it is killed
+            let processes = match Tree.read(pid) {
+                .None => "unread (no /proc)",
+                .Some(t) => t.said(),
+            }
+            let _ = try child.kill()
+            let _ = try child.wait()
+            fail base.oops("Chrome's main thread did nothing for ${e2e.took(CHROME_IDLE_MAX)} (${e2e.took_to(e2e.since(t0), 1)} after it started) and its DevTools endpoint is not up (its port: ${e2e.maybe(devtools_port(profile))}): its processes: $processes; it said: ${chrome_said(profile)}; its profile held: ${held(profile)}")
+        }
+        e2e.sleep(os.ms(100))
+    }
+}
+
+/// The last of what Chrome said.
+priv fn chrome_said(profile: str) -> str needs { e2e.All } {
+    let log: Vec<str> = (files.read_to_string(paths.join(profile, "chrome.log")) ?? "").lines()
+    std.text.join(seq.first_of(seq.reversed(log), 5), " | ")
+}
+
+/// Its browser's main thread, where its start runs (its other threads and
+/// processes may stay busy while that is stuck): what it had done when it
+/// last did more.
+priv fn main_thread(pid: u32) -> Option<(u64, u64, u64)> needs { e2e.All } {
+    Process.read("/proc/$pid/task/$pid/stat").map({ move p => (p.ticks, p.faults, p.reads) })
+}
+
+/// Pages open in a new browser context from here on.
+priv fn Browser.begin_context(mut me: Browser) needs { e2e.All } fails { base.Oops } {
+    assert me.context.is_none() // one browser context at a time
+    let made = me.send("Target.createBrowserContext", js.obj([]), .None)?
+    let id = js.at(made, "browserContextId").as_str() ?? fail base.oops("Target.createBrowserContext answers its id")
+    me.context = .Some("$id")
+}
+
+/// Disposes of the context, and any more the lease made, closing their pages.
+priv fn Browser.end_context(mut me: Browser) needs { e2e.All } fails { base.Oops } {
+    let id = me.context.take() ?? fail base.oops("a browser context to end")
+    // its pages close with it
+    me.watched.clear()
+    for other in std.mem.take(mut me.others) {
+        me.send("Target.disposeBrowserContext", js.obj([("browserContextId", js.of(other))]), .None)?
+    }
+    let _ = me.send("Target.disposeBrowserContext", js.obj([("browserContextId", js.of(id))]), .None)?
+}
+
+/// Another browser context for this lease: a second person's browser,
+/// signed in to nothing, ended with the lease.
+pub fn Browser.another_context(mut me: Browser) -> BrowserContext needs { e2e.All } fails { base.Oops } {
+    assert me.context.is_some() // a leased browser makes more contexts
+    let made = me.send("Target.createBrowserContext", js.obj([]), .None)?
+    let id = "${(js.at(made, "browserContextId").as_str() ?? fail base.oops("Target.createBrowserContext answers its id"))}"
+    me.others.push(id.clone())
+    BrowserContext { v0: id }
+}
+
+/// Its Chrome's socket, one read or write of it given `CHROME_ANSWERS`.
+priv fn Browser.on(me: Browser) -> view wsock.Socket from { me } needs { e2e.All } fails { base.Oops } {
+    if me.chrome.is_empty() { fail base.oops("the browser was given back") }
+    me.chrome[0].ws.deadline(clock.now() + CHROME_ANSWERS)
+    me.chrome[0].ws
+}
+
+/// One command said to Chrome.
+priv fn Browser.says(me: Browser, msg: std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let ws = me.on()?
+    ws.send(.Text { text: std.json.encode(msg) }) catch { e => fail base.oops("$e") }
+}
+
+/// The next command's number.
+priv fn Browser.next(mut me: Browser) -> u64 {
+    if me.chrome.is_empty() { return 0 }
+    me.chrome[0].next += 1
+    me.chrome[0].next
+}
+
+/// The next of Chrome's messages; one that is not text is passed over.
+fn Browser.read(me: Browser) -> Option<std.json.Value> needs { e2e.All } fails { base.Oops } {
+    match me.on()?.recv() {
+        .Some(.Ok(.Text { text })) => .Some(message(text)?),
+        .Some(.Ok(_)) => .None,
+        .Some(.Err(e)) => fail base.oops("$e"),
+        .None => fail base.oops("Connection closed normally"),
+    }
+}
+
+/// Sends one command and waits for its answer (events are skipped, but
+/// a watched page's, which are kept).
+priv fn Browser.send(mut me: Browser, method: str, move params: std.json.Value, session: Option<str>) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let id = me.next()
+    let msg = js.obj([("id", js.of(id)), ("method", js.of(method)), ("params", params)])
+    if session is .Some(s) {
+        js.put(mut msg, "sessionId", js.of(s))
+    }
+    me.says(msg)?
+    loop {
+        let .Some(v) = me.read()? else { continue }
+        if js.at(v, "id").as_u64() == .Some(id) {
+            if !js.at(v, "error").is_null() {
+                fail base.oops("$method: ${std.json.encode(js.at(v, "error"))}")
+            }
+            return js.at(v, "result")
+        }
+        me.keep(v)
+    }
+}
+
+/// An event of a watched page's, kept (bounded); a request a holding
+/// page's `hold` paused, held.
+priv fn Browser.keep(mut me: Browser, move event: std.json.Value) {
+    if !js.at(event, "method").is_str() {
+        return
+    }
+    let .Some(session) = js.at(event, "sessionId").as_str() else { return }
+    if js.at(event, "method") == js.text("Fetch.requestPaused") {
+        if me.held.contains(session) {
+            let paused = js.at(event, "params")
+            let one = (js.at(paused, "requestId").as_str() ?? "", js.at(js.at(paused, "request"), "url").as_str() ?? "")
+            me.held.edit(session.clone(), [], { mut held => held.push(one.clone()) })
+        }
+    }
+    if me.watched.contains(session) {
+        me.watched.edit(session.clone(), Watched.default(), { mut w => w.keep(event.clone()) })
+    }
+}
+
+/// Opens `url` in a page whose events are kept from before its first
+/// document: its uncaught exceptions and console (`Runtime`), what the
+/// browser logged (`Log`), and its requests and sockets, their frames
+/// included (`Network`), as a preview card's shot hears a page and more.
+pub fn Browser.open_watched(mut me: Browser, url: str) -> Page needs { e2e.All } fails { base.Oops } {
+    let page = me.open("about:blank")?
+    me.watched.insert(page.session.clone(), Watched.default())
+    for domain in ["Runtime", "Log", "Network"] {
+        me.send("$domain.enable", js.obj([]), .Some(page.session.clone()))?
+    }
+    me.send("Page.navigate", js.obj([("url", js.of(url))]), .Some(page.session.clone()))?
+    page
+}
+
+/// What a watched page has said so far: every event Chrome sent before
+/// a command asked now answers.
+pub fn Browser.watched(mut me: Browser, page: Page) -> Watched needs { e2e.All } fails { base.Oops } {
+    if !(me.watched.contains(page.session)) { fail base.oops("the page was opened watched") }
+    me.send("Runtime.evaluate", js.obj([("expression", js.text("0"))]), .Some(page.session.clone()))?
+    match me.watched.get_view(page.session) {
+        .Some(w) => Watched { events: w.events.clone(), dropped: w.dropped },
+        .None => Watched.default(),
+    }
+}
+
+/// What a watched page has said, and no more kept from it: its `Network`
+/// events stop (an open page's socket may stream a great deal, every
+/// frame one), and the rest are no longer kept.
+pub fn Browser.unwatch(mut me: Browser, page: Page) -> Watched needs { e2e.All } fails { base.Oops } {
+    let said = me.watched(page)?
+    me.send("Network.disable", js.obj([]), .Some(page.session.clone()))?
+    me.watched.remove(page.session)
+    said
+}
+
+/// The body of a response a watched page had (its request's id, from its
+/// `Network` events), as text; while the page is open.
+pub fn Browser.response_body(mut me: Browser, page: Page, request: str) -> str needs { e2e.All } fails { base.Oops } {
+    let r = me.send("Network.getResponseBody", js.obj([("requestId", js.of(request))]), .Some(page.session.clone()))?
+    let body = (js.at(r, "body").as_str() ?? "")
+    match js.at(r, "base64Encoded").as_bool() {
+        .Some(true) => std.text.from_utf8_lossy(base64.decode(body)?),
+        _ => "$body",
+    }
+}
+
+pub fn Browser.open(mut me: Browser, url: str) -> Page needs { e2e.All } fails { base.Oops } {
+    let context = me.context.clone()
+    me.open_at(context, url)?
+}
+
+/// A browser-only transport fault installed before the page starts.
+pub fn Browser.open_with_script(mut me: Browser, url: str, script: str) -> Page needs { e2e.All } fails { base.Oops } {
+    let page = me.blank_at(me.context.clone())?
+    me.send("Page.enable", js.obj([]), .Some(page.session.clone()))?
+    me.send("Page.addScriptToEvaluateOnNewDocument", js.obj([("source", js.of(script))]), .Some(page.session.clone()))?
+    me.navigate(page, url)?
+    page
+}
+
+/// Opens a page in another of the lease's contexts (`another_context`).
+pub fn Browser.open_in(mut me: Browser, context: BrowserContext, url: str) -> Page needs { e2e.All } fails { base.Oops } {
+    me.open_at(.Some(context.v0.clone()), url)?
+}
+
+/// A page whose requests to URLs matching `patterns` (`*` any run of
+/// characters) are refused from its first document, as a resource that
+/// never comes; `unblock` lets them through again.
+pub fn Browser.open_blocking(mut me: Browser, url: str, patterns: [str]) -> Page needs { e2e.All } fails { base.Oops } {
+    let page = me.blank_at(me.context.clone())?
+    me.send("Network.enable", js.obj([]), .Some(page.session.clone()))?
+    me.send("Network.setBlockedURLs", js.obj([("urls", js.all(patterns))]), .Some(page.session.clone()))?
+    me.navigate(page, url)?
+    page
+}
+
+pub fn Browser.unblock(mut me: Browser, page: Page) needs { e2e.All } fails { base.Oops } {
+    let _ = me.send("Network.setBlockedURLs", js.obj([("urls", js.list([]))]), .Some(page.session.clone()))?
+}
+
+/// A page at `url`, its document there by the time it is answered
+/// (`navigate`): a first `eval` runs in it.
+priv fn Browser.open_at(mut me: Browser, context: Option<str>, url: str) -> Page needs { e2e.All } fails { base.Oops } {
+    let page = me.blank_at(context)?
+    if url != "about:blank" {
+        me.navigate(page, url)?
+    }
+    page
+}
+
+/// A new blank page in `context` (the lease's when `None`), attached.
+priv fn Browser.blank_at(mut me: Browser, context: Option<str>) -> Page needs { e2e.All } fails { base.Oops } {
+    let params = js.obj([("url", js.text("about:blank"))])
+    if context is .Some(context) {
+        js.put(mut params, "browserContextId", js.of(context))
+    }
+    let target = "${(js.at(me.send("Target.createTarget", params, .None)?, "targetId").as_str() ?? "")}"
+    let page = me.attach(target)?
+    // its click guard first on each document's window (`CLICK_GUARD`)
+    me.send("Page.enable", js.obj([]), .Some(page.session.clone()))?
+    me.send("Page.addScriptToEvaluateOnNewDocument", js.obj([("source", js.of("($CLICK_GUARD)()"))]), .Some(page.session.clone()))?
+    page
+}
+
+/// Navigates `page` to `url` and waits for its new document's default
+/// execution context, as the browser reports them: the main frame
+/// committed to this navigation (`Page.frameNavigated`, its loader),
+/// then that frame's default context made after it
+/// (`Runtime.executionContextCreated`). So a first `eval` runs in the
+/// page asked for, never in the blank one before it, nor between the
+/// two ("Cannot find default execution context"). A navigation that
+/// failed (`errorText`) answers at once, the browser's error page shown.
+/// Its frame's events may come before the navigation's answer, so the
+/// command is sent and read here, every other message kept as `send`
+/// keeps it.
+pub fn Browser.navigate(mut me: Browser, page: Page, url: str) needs { e2e.All } fails { base.Oops } {
+    me.send("Page.enable", js.obj([]), .Some(page.session.clone()))?
+    me.send("Runtime.enable", js.obj([]), .Some(page.session.clone()))?
+    let id = me.next()
+    let msg = js.obj([
+        ("id", js.of(id)),
+        ("method", js.text("Page.navigate")),
+        ("params", js.obj([("url", js.of(url))])),
+        ("sessionId", js.of(page.session)),
+    ])
+    me.says(msg)?
+    // the main frame's id is its target's; its default context made
+    // since the command was sent, while no later event ended it
+    let (loader, committed): (Option<str>, Option<str>) = (.None, .None)
+    let context: Option<std.json.Value> = .None
+    let t0 = clock.now()
+    while e2e.since(t0) < NAVIGATED_MAX {
+        let .Some(v) = me.read()? else { continue }
+        if js.at(v, "id").as_u64() == .Some(id) {
+            if !js.at(v, "error").is_null() {
+                fail base.oops("Page.navigate $url: ${std.json.encode(js.at(v, "error"))}")
+            }
+            if (js.at(js.at(v, "result"), "errorText").as_str() is .Some(e) && !e.is_empty()) {
+                return
+            }
+            loader = js.at(js.at(v, "result"), "loaderId").as_str().map({ move x => "$x" })
+        } else if js.at(v, "sessionId") == js.of(page.session) {
+            let p = js.at(v, "params")
+            match js.at(v, "method").as_str() {
+                .Some("Page.frameNavigated") if js.at(js.at(p, "frame"), "id") == js.of(page.target) => committed = js.at(js.at(p, "frame"), "loaderId").as_str().map({ move x => "$x" }),
+                .Some("Runtime.executionContextCreated") if js.at(js.at(js.at(p, "context"), "auxData"), "isDefault") == js.yes(true) && js.at(js.at(js.at(p, "context"), "auxData"), "frameId") == js.of(page.target) => context = .Some(js.at(js.at(p, "context"), "id").clone()),
+                .Some("Runtime.executionContextDestroyed") if context == .Some(js.at(p, "executionContextId")) => context = .None,
+                .Some("Runtime.executionContextsCleared") => context = .None,
+                _ => {}
+            }
+        }
+        if loader.is_some() && loader == committed && context.is_some() {
+            return
+        }
+        me.keep(v)
+    }
+    fail base.oops("$url: its document did not come in ${e2e.took_to(NAVIGATED_MAX, 0)} (committed: ${e2e.debug(committed)}, navigation: ${e2e.debug(loader)})")
+}
+
+/// A page `pages` listed (a popup a page opened), to drive as one `open` answered.
+pub fn Browser.attach(mut me: Browser, target: str) -> Page needs { e2e.All } fails { base.Oops } {
+    let session = "${(js.at(me.send("Target.attachToTarget", js.obj([("targetId", js.of(target)), ("flatten", js.yes(true))]), .None)?, "sessionId").as_str() ?? "")}"
+    Page { session, target: "$target" }
+}
+
+pub fn Browser.close(mut me: Browser, page: Page) needs { e2e.All } fails { base.Oops } {
+    me.watched.remove(page.session)
+    let _ = me.send("Target.closeTarget", js.obj([("targetId", js.of(page.target))]), .None)?
+}
+
+/// Whether the browser context `id` is one of this lease's.
+priv fn Browser.ours(me: Browser, id: std.json.Value) -> bool {
+    match me.context {
+        .Some(c) => id == js.of(c) || me.others.any({ o => id == js.of(o) }),
+        .None => true,
+    }
+}
+
+/// The pages open in this lease's contexts, popups a page opened
+/// included: (target id, URL).
+pub fn Browser.pages(mut me: Browser) -> Vec<(str, str)> needs { e2e.All } fails { base.Oops } {
+    let v = me.send("Target.getTargets", js.obj([]), .None)?
+    (js.items(js.at(v, "targetInfos"))
+        .filter({ t => js.at(t, "type") == js.text("page") && me.ours(js.at(t, "browserContextId")) })
+        .map({ t => ("${(js.at(t, "targetId").as_str() ?? "")}", "${(js.at(t, "url").as_str() ?? "")}") }))
+}
+
+/// Evaluates `expr` in the page (awaiting a promise) and returns its value.
+pub fn Browser.eval(mut me: Browser, page: Page, expr: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = me.send("Runtime.evaluate", js.obj([("expression", js.of(expr)), ("awaitPromise", js.yes(true)), ("returnByValue", js.yes(true))]), .Some(page.session.clone()))?
+    if r.get_view("exceptionDetails") is .Some(e) {
+        fail base.oops("the page threw: ${(js.at(js.at(e, "exception"), "description").as_str() ?? "${e2e.said(e)}")}")
+    }
+    js.at(js.at(r, "result"), "value").clone()
+}
+
+/// Waits until `expr` is truthy in the page, a promise once it settles
+/// (`navigator.serviceWorker.getRegistration(…).then(…)`): a promise
+/// itself is truthy, and `!!` of one held at once, before it said.
+pub fn Browser.until(mut me: Browser, page: Page, expr: str, timeout: u64) -> bool needs { e2e.All } {
+    let t0 = clock.now()
+    while e2e.since(t0) < timeout {
+        if (try me.eval(page, "(async () => !!(await ($expr)))()")).ok() == .Some(js.yes(true)) {
+            return true
+        }
+        e2e.sleep(os.ms(100))
+    }
+    // as `Suite::eventually` says it: a wait that ran out, and where
+    os.line("      (a wait ran out its ${e2e.took_to(timeout, 0)}; its place is not known here)")
+    false
+}
+
+/// Brings the page's window to the front, as a person looks at the
+/// window they are using: shown, it draws.
+pub fn Browser.front(mut me: Browser, page: Page) needs { e2e.All } fails { base.Oops } {
+    let _ = me.send("Page.bringToFront", js.obj([]), .Some(page.session.clone()))?
+}
+
+/// Reloads the page and waits until its new document has loaded
+/// (`readyState` complete; the old one, marked, is not taken for it).
+/// One still loading after RELOAD_LOAD is reloaded once more, said in
+/// the run's output: the local node can leave a request of a page's
+/// unanswered, and a module script that never arrives leaves a page
+/// whose script never runs (run 39632307934: two of the shell's
+/// modules never reached the node, and its page stayed blank). A page
+/// still loading after that is the caller's checks' to find.
+pub fn Browser.reload(mut me: Browser, page: Page) needs { e2e.All } fails { base.Oops } {
+    for tried in 1..=RELOADS_MAX {
+        // (a page between documents answers once it has its new one)
+        let _ = (try me.eval(page, "(window.__e2eBeforeReload = true, true)"))
+        me.send("Page.reload", js.obj([]), .Some(page.session.clone()))?
+        if me.until(page, "!window.__e2eBeforeReload && document.readyState === 'complete'", RELOAD_LOAD) {
+            return
+        }
+        let left = (me.eval(page, "document.readyState") ?? std.json.Value.Null)
+        os.line("      (reload $tried of $RELOADS_MAX: the page did not load in ${e2e.took_to(RELOAD_LOAD, 0)}, its document ${std.json.encode(left)})")
+    }
+}
+
+/// The page as it looks now, a PNG at `path` (evidence for a person).
+pub fn Browser.screenshot(mut me: Browser, page: Page, path: str) needs { e2e.All } fails { base.Oops } {
+    let shot = me.send("Page.captureScreenshot", js.obj([("format", js.text("png"))]), .Some(page.session.clone()))?
+    let bytes = base64.decode((js.at(shot, "data").as_str() ?? ""))?
+    files.write(path, bytes) catch { e => fail base.oops("$e") }
+}
+
+/// Changes reachability while keeping the page's origin and identity.
+/// Every request of the page's own (its frames of other sites aside)
+/// answered `ms` late, a navigation's too, as a slow phone's are; 0 as
+/// they come.
+pub fn Browser.latency(mut me: Browser, page: Page, ms: u64) needs { e2e.All } fails { base.Oops } {
+    me.send("Network.enable", js.obj([]), .Some(page.session.clone()))?
+    let _ = me.send("Network.emulateNetworkConditions", js.obj([
+        ("offline", js.yes(false)),
+        ("latency", js.of(ms)),
+        ("downloadThroughput", js.of(-1i64)),
+        ("uploadThroughput", js.of(-1i64)),
+    ]), .Some(page.session.clone()))?
+}
+
+pub fn Browser.offline(mut me: Browser, page: Page, offline: bool) needs { e2e.All } fails { base.Oops } {
+    me.send("Network.enable", js.obj([]), .Some(page.session.clone()))?
+    let _ = me.send("Network.emulateNetworkConditions", js.obj([
+        ("offline", js.of(offline)),
+        ("latency", js.of(0i64)),
+        ("downloadThroughput", js.of(-1i64)),
+        ("uploadThroughput", js.of(-1i64)),
+    ]), .Some(page.session.clone()))?
+}
+
+/// A cookie the browser holds for `url`, as if a response had set it.
+pub fn Browser.set_cookie(mut me: Browser, url: str, name: str, value: str) needs { e2e.All } fails { base.Oops } {
+    let params = js.obj([("cookies", js.list([js.of(cookie(url, name, value))]))])
+    if me.context is .Some(context) {
+        js.put(mut params, "browserContextId", js.of(context))
+    }
+    let _ = me.send("Storage.setCookies", params, .None)?
+}
+
+/// The id DevTools knows the service worker registration at `scope` by,
+/// as `page`'s origin's registrations are reported once asked
+/// (`ServiceWorker.workerRegistrationUpdated`, after `enable`).
+pub fn Browser.registration_id(mut me: Browser, page: Page, scope: str) -> str needs { e2e.All } fails { base.Oops } {
+    let asked = js.obj([
+        ("id", js.of(me.next())),
+        ("method", js.text("ServiceWorker.enable")),
+        ("params", js.obj([])),
+        ("sessionId", js.of(page.session)),
+    ])
+    me.says(asked)?
+    let t0 = clock.now()
+    let found: Option<str> = .None
+    while found.is_none() && e2e.since(t0) < os.secs(30) {
+        let .Some(v) = me.read()? else { continue }
+        if js.at(v, "method") == js.text("ServiceWorker.workerRegistrationUpdated") {
+            let registrations = (js.items(js.at(js.at(v, "params"), "registrations")))
+            found = registrations.find({ r => js.at(r, "scopeURL") == js.of(scope) && js.at(r, "isDeleted") != js.yes(true) }).and_then({ move r => js.at(r, "registrationId").as_str().map({ move x => "$x" }) })
+        }
+    }
+    found ?? fail base.oops("no service worker registration at $scope")
+}
+
+/// A running service worker of this lease's contexts whose script's URL
+/// contains `url_part`, attached (as `frame` attaches a frame), so its
+/// own requests can be refused (`block`).
+pub fn Browser.worker(mut me: Browser, url_part: str) -> Page needs { e2e.All } fails { base.Oops } {
+    let v = me.send("Target.getTargets", js.obj([]), .None)?
+    let target = (js.items(js.at(v, "targetInfos"))
+        .find({ t => js.at(t, "type") == js.text("service_worker") && (js.at(t, "url").as_str() is .Some(u) && u.contains(url_part)) }))
+        .and_then({ move t => js.at(t, "targetId").as_str().map({ move x => "$x" }) }) ?? fail base.oops("no running service worker at $url_part")
+    me.attach(target)?
+}
+
+/// A push message delivered to the registration DevTools knows as
+/// `registration` (`registration_id`), as a push service would deliver
+/// one: its worker's `push` event, with `data`.
+pub fn Browser.deliver_push(mut me: Browser, page: Page, origin: str, registration: str, data: str) needs { e2e.All } fails { base.Oops } {
+    me.send("ServiceWorker.enable", js.obj([]), .Some(page.session.clone()))?
+    let _ = me.send("ServiceWorker.deliverPushMessage", js.obj([("origin", js.of(origin)), ("registrationId", js.of(registration)), ("data", js.of(data))]), .Some(page.session.clone()))?
+}
+
+/// Lets the lease's context save what it downloads into `dir` (a click
+/// on a link that answers an attachment).
+pub fn Browser.allow_downloads(mut me: Browser, dir: str) needs { e2e.All } fails { base.Oops } {
+    let params = js.obj([("behavior", js.text("allow")), ("downloadPath", js.of(dir.clone()))])
+    if me.context is .Some(context) {
+        js.put(mut params, "browserContextId", js.of(context))
+    }
+    let _ = me.send("Browser.setDownloadBehavior", params, .None)?
+}
+
+/// What the lease's context tells pages of `origin` of the web
+/// permission `name` (`navigator.permissions`: "microphone") from here
+/// on: "granted", "denied" or "prompt", as a person's choice in the
+/// browser's settings. Chrome's fake media UI (its command line) still
+/// answers a page's request for the microphone yes.
+pub fn Browser.set_permission(mut me: Browser, origin: str, name: str, setting: str) needs { e2e.All } fails { base.Oops } {
+    let params = js.obj([("permission", js.obj([("name", js.of(name))])), ("setting", js.of(setting)), ("origin", js.of(origin))])
+    if me.context is .Some(context) {
+        js.put(mut params, "browserContextId", js.of(context))
+    }
+    let _ = me.send("Browser.setPermission", params, .None)?
+}
+
+/// `set_cookie` in another of the lease's contexts (a second person's browser).
+pub fn Browser.set_cookie_in(mut me: Browser, context: BrowserContext, url: str, name: str, value: str) needs { e2e.All } fails { base.Oops } {
+    let params = js.obj([("cookies", js.list([js.of(cookie(url, name, value))])), ("browserContextId", js.of(context.v0))])
+    let _ = me.send("Storage.setCookies", params, .None)?
+}
+
+/// Text typed into the focused element, as a keyboard's input (the
+/// page hears `input`, never a key it could tell from a person's).
+pub fn Browser.type_text(mut me: Browser, page: Page, text: str) needs { e2e.All } fails { base.Oops } {
+    let _ = me.send("Input.insertText", js.obj([("text", js.of(text))]), .Some(page.session.clone()))?
+}
+
+/// One key pressed and let go on the focused element (`Enter`, `Escape`,
+/// `Tab`, the arrows), with Shift held when `shift`.
+pub fn Browser.press(mut me: Browser, page: Page, key: str, shift: bool) needs { e2e.All } fails { base.Oops } {
+    let code: u32 = match key {
+        "Enter" => 13,
+        "Escape" => 27,
+        "Tab" => 9,
+        " " => 32,
+        "ArrowLeft" => 37,
+        "ArrowUp" => 38,
+        "ArrowRight" => 39,
+        "ArrowDown" => 40,
+        _ => fail base.oops("no key code for $key"),
+    }
+    for kind in ["keyDown", "keyUp"] {
+        let named = if key == " " { "Space" } else { key }
+        let event = js.obj([
+            ("type", js.of(kind)),
+            ("key", js.of(key)),
+            ("code", js.of(named)),
+            ("windowsVirtualKeyCode", js.of(code)),
+            ("modifiers", js.of(if shift { 8u32 } else { 0u32 })),
+        ])
+        // a key that types: Enter's and Space's keydown carry their character
+        if kind == "keyDown" && (key == "Enter" || key == " ") {
+            js.put(mut event, "text", js.of(if key == "Enter" { "\r" } else { " " }))
+        }
+        me.send("Input.dispatchKeyEvent", event, .Some(page.session.clone()))?
+    }
+}
+
+/// Files chosen in the first file input `selector` matches, as a
+/// person picks them (the page hears `change`).
+pub fn Browser.choose_files(mut me: Browser, page: Page, selector: str, the_files: [str]) needs { e2e.All } fails { base.Oops } {
+    let doc = me.send("DOM.getDocument", js.obj([("depth", js.of(0i64))]), .Some(page.session.clone()))?
+    let found = me.send("DOM.querySelector", js.obj([("nodeId", js.of(js.at(js.at(doc, "root"), "nodeId"))), ("selector", js.of(selector))]), .Some(page.session.clone()))?
+    let node = js.at(found, "nodeId").as_u64().filter({ n => n != 0 }) ?? fail base.oops("nothing on the page matches $selector")
+    let the_files: Vec<str> = seq.map(the_files, { p => "${p}" })
+    let _ = me.send("DOM.setFileInputFiles", js.obj([("nodeId", js.of(node)), ("files", js.of(the_files))]), .Some(page.session.clone()))?
+}
+
+/// Every cookie the browser holds (in this lease's context): a
+/// partitioned one with its `partitionKey`.
+pub fn Browser.cookies(mut me: Browser) -> Vec<std.json.Value> needs { e2e.All } fails { base.Oops } {
+    let params = js.obj([])
+    if me.context is .Some(context) {
+        js.put(mut params, "browserContextId", js.of(context))
+    }
+    (js.items(js.at(me.send("Storage.getCookies", params, .None)?, "cookies")))
+}
+
+/// Every cookie of this browser's context gone (a person signed out of
+/// everything, their passkeys kept).
+pub fn Browser.clear_cookies(mut me: Browser) needs { e2e.All } fails { base.Oops } {
+    let params = js.obj([])
+    if me.context is .Some(context) {
+        js.put(mut params, "browserContextId", js.of(context))
+    }
+    let _ = me.send("Storage.clearCookies", params, .None)?
+}
+
+/// A touch screen's pointer (`on`): coarse, five touch points, as a
+/// phone's; off, the page's own again (headless: none at all).
+pub fn Browser.touch(mut me: Browser, page: Page, on: bool) needs { e2e.All } fails { base.Oops } {
+    let params = if on { js.obj([("enabled", js.yes(true)), ("maxTouchPoints", js.of(5i64))]) } else { js.obj([("enabled", js.yes(false))]) }
+    let _ = me.send("Emulation.setTouchEmulationEnabled", params, .Some(page.session.clone()))?
+}
+
+/// The browser `page` says it is (its user agent), from its next document.
+pub fn Browser.user_agent(mut me: Browser, page: Page, agent: str) needs { e2e.All } fails { base.Oops } {
+    let _ = me.send("Emulation.setUserAgentOverride", js.obj([("userAgent", js.of(agent))]), .Some(page.session.clone()))?
+}
+
+/// A passkey device for `page`'s browser (CDP's WebAuthn domain): a
+/// platform authenticator that verifies its user by itself, its id
+/// back. Its passkeys live as long as it does.
+pub fn Browser.authenticator(mut me: Browser, page: Page) -> str needs { e2e.All } fails { base.Oops } {
+    me.send("WebAuthn.enable", js.obj([]), .Some(page.session.clone()))?
+    let options = js.obj([
+        ("protocol", js.text("ctap2")),
+        ("transport", js.text("internal")),
+        ("hasResidentKey", js.yes(true)),
+        ("hasUserVerification", js.yes(true)),
+        ("isUserVerified", js.yes(true)),
+        ("automaticPresenceSimulation", js.yes(true)),
+    ])
+    let r = me.send("WebAuthn.addVirtualAuthenticator", js.obj([("options", js.of(options))]), .Some(page.session.clone()))?
+    (js.at(r, "authenticatorId").as_str().map({ move x => "$x" }) ?? fail base.oops("WebAuthn.addVirtualAuthenticator named no authenticator"))
+}
+
+/// The device gone, its passkeys with it (a lost phone).
+pub fn Browser.lose_authenticator(mut me: Browser, page: Page, id: str) needs { e2e.All } fails { base.Oops } {
+    let _ = me.send("WebAuthn.removeVirtualAuthenticator", js.obj([("authenticatorId", js.of(id))]), .Some(page.session.clone()))?
+}
+
+/// How many passkeys the device holds.
+pub fn Browser.passkeys_on(mut me: Browser, page: Page, id: str) -> u64 needs { e2e.All } fails { base.Oops } {
+    me.passkey_ids(page, id)?.len()
+}
+
+/// The ids of the passkeys the device holds, sorted.
+pub fn Browser.passkey_ids(mut me: Browser, page: Page, id: str) -> Vec<str> needs { e2e.All } fails { base.Oops } {
+    let r = me.send("WebAuthn.getCredentials", js.obj([("authenticatorId", js.of(id))]), .Some(page.session.clone()))?
+    let ids: Vec<str> = seq.filter_map(js.items(js.at(r, "credentials")), { c => js.at(c, "credentialId").as_str().map({ move x => "$x" }) })
+    ids.sort()
+    ids
+}
+
+/// A script run in each of `page`'s next documents, before their own.
+pub fn Browser.before(mut me: Browser, page: Page, script: str) needs { e2e.All } fails { base.Oops } {
+    let _ = me.send("Page.addScriptToEvaluateOnNewDocument", js.obj([("source", js.of(script))]), .Some(page.session.clone()))?
+}
+
+/// Fingers on a touch screen (`touch` on): `touchStart`, `touchMove` or
+/// `touchEnd` with every finger down at its point (none for an end), as
+/// a phone sends them; the page hears them as pointers.
+pub fn Browser.touches(mut me: Browser, page: Page, kind: str, points: [(f64, f64)]) needs { e2e.All } fails { base.Oops } {
+    let points: Vec<std.json.Value> = seq.numbered(points).map({ pair => let (id, (x, y)) = pair; js.obj([("x", js.of(x)), ("y", js.of(y)), ("id", js.of(id))]) })
+    let _ = me.send("Input.dispatchTouchEvent", js.obj([("type", js.of(kind)), ("touchPoints", js.of(points))]), .Some(page.session.clone()))?
+}
+
+/// The page frozen (`true`: its scripts and tasks wait, as a phone's
+/// background tab's do) or running again (`false`), when it hears what
+/// it missed meanwhile, or reconnects.
+pub fn Browser.freeze(mut me: Browser, page: Page, frozen: bool) needs { e2e.All } fails { base.Oops } {
+    let state = if frozen { "frozen" } else { "active" }
+    let _ = me.send("Page.setWebLifecycleState", js.obj([("state", js.of(state))]), .Some(page.session.clone()))?
+}
+
+/// The page's viewport, as a phone's (`mobile`) or a desktop's.
+pub fn Browser.viewport(mut me: Browser, page: Page, width: u32, height: u32, mobile: bool) needs { e2e.All } fails { base.Oops } {
+    let params = js.obj([
+        ("width", js.of(width)),
+        ("height", js.of(height)),
+        ("deviceScaleFactor", js.of(1i64)),
+        ("mobile", js.of(mobile)),
+    ])
+    let _ = me.send("Emulation.setDeviceMetricsOverride", params, .Some(page.session.clone()))?
+}
+
+/// The page's `prefers-color-scheme`: `dark` or `light`.
+pub fn Browser.color_scheme(mut me: Browser, page: Page, scheme: str) needs { e2e.All } fails { base.Oops } {
+    let params = js.obj([("features", js.list([js.obj([("name", js.text("prefers-color-scheme")), ("value", js.of(scheme))])]))])
+    let _ = me.send("Emulation.setEmulatedMedia", params, .Some(page.session.clone()))?
+}
+
+/// Evaluates `expr` inside the page's first frame whose URL contains
+/// `url_part` (a same-site frame shares the page's process), in a world
+/// of its own that shares the frame's DOM. A frame of another site has
+/// a process of its own (site isolation), so it is a target of its own:
+/// it is evaluated there (`eval_in_isolated_frame`).
+pub fn Browser.eval_in_frame(mut me: Browser, page: Page, url_part: str, expr: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let tree = me.send("Page.getFrameTree", js.obj([]), .Some(page.session.clone()))?
+    let .Some(frame) = find(js.at(tree, "frameTree"), url_part) else { return me.eval_in_isolated_frame(url_part, expr)? }
+    let world = me.send("Page.createIsolatedWorld", js.obj([("frameId", js.of(frame))]), .Some(page.session.clone()))?
+    let r = me.send(
+        "Runtime.evaluate",
+        js.obj([
+            ("expression", js.of(expr)),
+            ("contextId", js.of(js.at(world, "executionContextId"))),
+            ("awaitPromise", js.yes(true)),
+            ("returnByValue", js.yes(true)),
+        ]),
+        .Some(page.session.clone()),
+    )?
+    if r.get_view("exceptionDetails") is .Some(e) {
+        fail base.oops("the frame threw: ${(js.at(js.at(e, "exception"), "description").as_str() ?? "${e2e.said(e)}")}")
+    }
+    js.at(js.at(r, "result"), "value").clone()
+}
+
+/// `eval_in_frame` in a frame of another site than the page's: the
+/// first frame target of this lease's contexts whose URL contains
+/// `url_part`, attached for the evaluation. Called alone, it reaches
+/// the frame while its page is between documents (a navigation under
+/// way, which holds the page's own session back until it commits).
+pub fn Browser.eval_in_isolated_frame(mut me: Browser, url_part: str, expr: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let frame = me.frame(url_part)?
+    let r = try me.eval(frame, expr)
+    me.detach(frame)?
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail base.within(e, "the frame threw"),
+    }
+}
+
+/// The first frame target of this lease's contexts whose URL contains
+/// `url_part` (a page of another site than its parent's: a process of
+/// its own), attached until `detach`: driven as a page, its own
+/// requests (`block`) and its loads its own.
+pub fn Browser.frame(mut me: Browser, url_part: str) -> Page needs { e2e.All } fails { base.Oops } {
+    let v = me.send("Target.getTargets", js.obj([]), .None)?
+    let target = (js.items(js.at(v, "targetInfos"))
+        .find({ t => js.at(t, "type") == js.text("iframe") && me.ours(js.at(t, "browserContextId")) && (js.at(t, "url").as_str() is .Some(u) && u.contains(url_part)) }))
+        .and_then({ move t => js.at(t, "targetId").as_str().map({ move x => "$x" }) }) ?? fail base.oops("no frame at $url_part")
+    me.attach(target)?
+}
+
+/// The page's (or frame's) requests to URLs matching `patterns` (`*`
+/// any run of characters) refused from now on, as a resource that
+/// never comes; none (`&[]`) lets them through again.
+pub fn Browser.block(mut me: Browser, page: Page, patterns: [str]) needs { e2e.All } fails { base.Oops } {
+    me.send("Network.enable", js.obj([]), .Some(page.session.clone()))?
+    let _ = me.send("Network.setBlockedURLs", js.obj([("urls", js.all(patterns))]), .Some(page.session.clone()))?
+}
+
+/// The page's requests to URLs matching `patterns` (`*` any run of
+/// characters, `?` any one) held from now on, unsent, as a server that
+/// has not answered yet holds them, until `release`.
+pub fn Browser.hold(mut me: Browser, page: Page, patterns: [str]) needs { e2e.All } fails { base.Oops } {
+    let patterns: Vec<std.json.Value> = seq.map(patterns, { p => js.obj([("urlPattern", js.of(p)), ("requestStage", js.text("Request"))]) })
+    me.held.insert(page.session.clone(), [])
+    let _ = me.send("Fetch.enable", js.obj([("patterns", js.of(patterns))]), .Some(page.session.clone()))?
+}
+
+/// The URLs of the requests `hold` holds now.
+pub fn Browser.held(mut me: Browser, page: Page) -> Vec<str> needs { e2e.All } fails { base.Oops } {
+    // what Chrome said before this answer is read
+    me.send("Runtime.evaluate", js.obj([("expression", js.text("0"))]), .Some(page.session.clone()))?
+    let held: Vec<(str, str)> = (me.held.get(page.session) ?? [])
+    held.map({ pair => pair.1.clone() })
+}
+
+/// A cookie of `cookies`' (its name, domain, path, and partition key,
+/// if it has one) deleted, as a browser that keeps none drops it.
+pub fn Browser.delete_cookie(mut me: Browser, page: Page, cookie: std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let params = js.obj([
+        ("name", js.of(js.at(cookie, "name"))),
+        ("domain", js.of(js.at(cookie, "domain"))),
+        ("path", js.of(js.at(cookie, "path"))),
+    ])
+    // (an object in newer Chrome's protocol, a site's string in older)
+    if !js.at(cookie, "partitionKey").is_null() {
+        js.put(mut params, "partitionKey", js.at(cookie, "partitionKey").clone())
+    }
+    let _ = me.send("Network.deleteCookies", params, .Some(page.session.clone()))?
+}
+
+/// Every held request sent on, or (`fail`) failed as a dropped
+/// connection fails one; none held from now on.
+pub fn Browser.release(mut me: Browser, page: Page, failing: bool) needs { e2e.All } fails { base.Oops } {
+    me.held(page)?
+    for (id, _) in (me.held.remove(page.session) ?? []) {
+        match failing {
+            true => me.send("Fetch.failRequest", js.obj([("requestId", js.of(id)), ("errorReason", js.text("ConnectionClosed"))]), .Some(page.session.clone()))?,
+            false => me.send("Fetch.continueRequest", js.obj([("requestId", js.of(id))]), .Some(page.session.clone()))?,
+        }
+    }
+    let _ = me.send("Fetch.disable", js.obj([]), .Some(page.session.clone()))?
+}
+
+pub fn Browser.detach(mut me: Browser, frame: Page) needs { e2e.All } fails { base.Oops } {
+    let _ = me.send("Target.detachFromTarget", js.obj([("sessionId", js.of(frame.session))]), .None)?
+}
+
+/// A click at a point, as a hand makes it: a user gesture, so a popup
+/// it opens is allowed (a script's `click()` is not one).
+pub fn Browser.click_at(mut me: Browser, page: Page, at: (f64, f64)) needs { e2e.All } fails { base.Oops } {
+    me.click_at_with(page, at, "left", 0)?
+}
+
+/// `click_at` with `button` ("left" or "middle") and the modifier keys
+/// `modifiers` held (DevTools' bits: 1 Alt, 2 Ctrl, 4 Meta, 8 Shift),
+/// as a hand's Ctrl-click or middle click.
+pub fn Browser.click_at_with(mut me: Browser, page: Page, pair2: (f64, f64), button: str, modifiers: u8) needs { e2e.All } fails { base.Oops } {
+    let held: u8 = if button == "middle" { 4 } else { 1 }
+    for (kind, buttons) in [("mouseMoved", 0u8), ("mousePressed", held), ("mouseReleased", 0u8)] {
+        let event = mouse(kind, pair2, button, buttons)
+        js.put(mut event, "modifiers", js.of(modifiers))
+        me.send("Input.dispatchMouseEvent", event, .Some(page.session.clone()))?
+    }
+}
+
+/// One of the mouse's events at a point, one click its count.
+priv fn mouse(kind: str, at: (f64, f64), button: str, buttons: u8) -> std.json.Value {
+    js.obj([
+        ("type", js.of(kind)),
+        ("x", js.of(at.0)),
+        ("y", js.of(at.1)),
+        ("button", js.of(button)),
+        ("buttons", js.of(buttons)),
+        ("clickCount", js.of(1i64)),
+    ])
+}
+
+/// A press at `from` held to `to` and let go there, as a hand selects
+/// words past the field they are in: the click it ends with goes to
+/// what holds both points.
+pub fn Browser.drag(mut me: Browser, page: Page, from: (f64, f64), to: (f64, f64)) needs { e2e.All } fails { base.Oops } {
+    for (kind, at, buttons) in [("mouseMoved", from, 0u8), ("mousePressed", from, 1u8), ("mouseMoved", to, 1u8), ("mouseReleased", to, 0u8)] {
+        me.send("Input.dispatchMouseEvent", mouse(kind, at, "left", buttons), .Some(page.session.clone()))?
+    }
+}
+
+/// `click_at` the middle of the first element `selector` matches, as a
+/// hand presses what it sees. Its aim and its press are separate calls,
+/// and a page draws again between them on its own (the shell's list
+/// reads itself again a moment after any change, and a row comes or
+/// folds away), so the page's click guard (`CLICK_GUARD`, its scope and
+/// limits there) holds each press to the element: one that would start
+/// on another element of the page is stopped before the page hears it,
+/// and aimed again where the element is now (Playwright's hit-target
+/// check, its way). A press that starts on it goes through whole, as any
+/// press does: a pointer the page captures, a label's click, a disabled
+/// button's none. One that never reaches it in CLICK_AIMS (the element
+/// covered) is an error naming what it hit. A frame is pressed with
+/// `click_at`, or from its own page.
+pub fn Browser.click(mut me: Browser, page: Page, selector: str) needs { e2e.All } fails { base.Oops } {
+    me.click_aimed(page, selector, CLICK_AIMS, .None)?
+}
+
+/// `click` aimed once: an element that moves on approach (the page
+/// drawn again between the aim and the press) is an error, for a check
+/// that says it holds still.
+pub fn Browser.click_strict(mut me: Browser, page: Page, selector: str) needs { e2e.All } fails { base.Oops } {
+    me.click_aimed(page, selector, 1, .None)?
+}
+
+/// `click`'s aims, at most `aims`, each pressed by `click_at` (or, where
+/// `refused` says why, by a press that fails in those words): armed in the
+/// page (`arm`, the element scrolled into view and its middle the one
+/// thing at that point), pressed, then settled (`settle`) whatever the
+/// press came to, so no guard is left armed past it. A settle that finds
+/// no aim of its own is a document the press replaced, so long as the
+/// frame's document changed (its loader); anything else is an error.
+pub fn Browser.click_aimed(mut me: Browser, page: Page, selector: str, aims: u32, refused: Option<str>) needs { e2e.All } fails { base.Oops } {
+    let sel = std.json.encode(selector)
+    let hit: Vec<str> = []
+    for _ in 0..aims {
+        let document = me.document_of(page)?
+        let token = me.next()
+        let armed = me.eval(page, "($CLICK_GUARD)(), window.__clickGuard.arm($sel, $token)")?
+        let (.Some(x), .Some(y)) = (js.nth(js.at(armed, "at"), 0).as_f64(), js.nth(js.at(armed, "at"), 1).as_f64()) else { fail base.oops("nothing on the page matches $selector") }
+        let missed = match js.at(armed, "covered").as_str() {
+            .Some(cover) => "found $cover, and pressed nothing",
+            .None => {
+                let pressed: Result<(), base.Oops> = match refused {
+                    .None => try me.click_at(page, (x, y)),
+                    .Some(why) => .Err(base.oops(why)),
+                }
+                let settled = try me.eval(page, "window.__clickGuard?.settle($token) ?? { \"replaced\": true }")
+                pressed?
+                let settled = match settled {
+                    .Ok(v) => v,
+                    .Err(e) => {
+                        if !me.replaced(page, document) { fail e }
+                        js.obj([("replaced", js.yes(true)), ("error", js.of("$e"))])
+                    }
+                }
+                if js.at(settled, "replaced") == js.yes(true) {
+                    if !me.replaced(page, document) { fail base.oops("a click aimed at $selector lost its aim, its document the same: ${std.json.encode(settled)}") }
+                    return
+                }
+                let .Some(missed) = js.at(settled, "missed").as_str() else { return }
+                match js.at(settled, "stopped") == js.yes(true) {
+                    true => "would have pressed $missed, and was stopped",
+                    false => "pressed $missed: no listener here heard it (a frame over the point, the guard's limit)",
+                }
+            }
+        }
+        os.line("      (a click aimed at $selector $missed)")
+        hit.push(missed)
+    }
+    fail base.oops("a click aimed at $selector never reached it: ${std.text.join(hit, "; then ")}")
+}
+
+/// Whether `page` holds another document than `document` now.
+priv fn Browser.replaced(mut me: Browser, page: Page, document: str) -> bool needs { e2e.All } {
+    match (try me.document_of(page)) {
+        .Ok(now) => now != document,
+        .Err(_) => false,
+    }
+}
+
+/// The page's history entry before this one, as Back takes it, and how
+/// its document came, as the browser reports it: the one the
+/// back/forward cache kept (`Page.frameNavigated`'s `type`), or a new
+/// one, answered once its default context is there (as `navigate`'s)
+/// with the browser's reasons it kept none (`Page.backForwardCacheNotUsed`,
+/// in either order with the commit). A page left before it finished
+/// loading is not kept while it still parses (`Loading`), and once
+/// parsed is kept and finishes that load after it is restored, its
+/// first `load` and `pageshow` then (FIN-460).
+pub fn Browser.back(mut me: Browser, page: Page) -> Came needs { e2e.All } fails { base.Oops } {
+    let history = me.send("Page.getNavigationHistory", js.obj([]), .Some(page.session.clone()))?
+    let at = js.at(history, "currentIndex").as_u64() ?? fail base.oops("a page's history names its entry")
+    if !(at > 0) { fail base.oops("no history entry before this one") }
+    let entry = js.at(js.nth(js.at(history, "entries"), at - 1), "id").clone()
+    me.send("Page.enable", js.obj([]), .Some(page.session.clone()))?
+    me.send("Runtime.enable", js.obj([]), .Some(page.session.clone()))?
+    let id = me.next()
+    let msg = js.obj([
+        ("id", js.of(id)),
+        ("method", js.text("Page.navigateToHistoryEntry")),
+        ("params", js.obj([("entryId", js.of(entry))])),
+        ("sessionId", js.of(page.session)),
+    ])
+    me.says(msg)?
+    let answered = false
+    let kind: Option<str> = .None
+    let (why, context): (Option<std.json.Value>, Option<std.json.Value>) = (.None, .None)
+    let t0 = clock.now()
+    while e2e.since(t0) < NAVIGATED_MAX {
+        let .Some(v) = me.read()? else { continue }
+        if js.at(v, "id").as_u64() == .Some(id) {
+            if !js.at(v, "error").is_null() {
+                fail base.oops("Page.navigateToHistoryEntry: ${std.json.encode(js.at(v, "error"))}")
+            }
+            answered = true
+        } else if js.at(v, "sessionId") == js.of(page.session) {
+            let p = js.at(v, "params")
+            match js.at(v, "method").as_str() {
+                .Some("Page.frameNavigated") if js.at(js.at(p, "frame"), "id") == js.of(page.target) => kind = js.at(p, "type").as_str().map({ move x => "$x" }),
+                .Some("Page.backForwardCacheNotUsed") if js.at(p, "frameId") == js.of(page.target) => why = .Some(js.at(p, "notRestoredExplanations").clone()),
+                .Some("Runtime.executionContextCreated") if js.at(js.at(js.at(p, "context"), "auxData"), "isDefault") == js.yes(true) && js.at(js.at(js.at(p, "context"), "auxData"), "frameId") == js.of(page.target) => context = .Some(js.at(js.at(p, "context"), "id").clone()),
+                .Some("Runtime.executionContextDestroyed") if context == .Some(js.at(p, "executionContextId")) => context = .None,
+                .Some("Runtime.executionContextsCleared") => context = .None,
+                _ => {}
+            }
+        }
+        match kind {
+            .Some("BackForwardCacheRestore") if answered => return Came.Restored,
+            .Some(_) if answered && context.is_some() && why.is_some() => return Came.Loaded(why ?? std.json.Value.Null),
+            _ => {}
+        }
+        me.keep(v)
+    }
+    fail base.oops("back: its document did not come in ${e2e.took_to(NAVIGATED_MAX, 0)} (answered: $answered, committed as: ${e2e.debug(kind)}, the cache's reasons: ${e2e.debug(why)})")
+}
+
+/// The page's (or frame's) document now, as its loader names it: a new
+/// one for each document a navigation brings.
+priv fn Browser.document_of(mut me: Browser, page: Page) -> str needs { e2e.All } fails { base.Oops } {
+    let tree = me.send("Page.getFrameTree", js.obj([]), .Some(page.session.clone()))?
+    (js.at(js.at(js.at(tree, "frameTree"), "frame"), "loaderId").as_str().map({ move x => "$x" }) ?? fail base.oops("a frame tree names its document's loader"))
+}
+
+/// The mouse moved to the middle of the first element `selector`
+/// matches, and no click: the page hears `pointermove`, as a hand's.
+pub fn Browser.hover(mut me: Browser, page: Page, selector: str) needs { e2e.All } fails { base.Oops } {
+    let at = me.middle_of(page, selector)?
+    me.pointer_at(page, at)?
+}
+
+/// The pointer moved to a point, nothing pressed: what is under it is
+/// hovered.
+pub fn Browser.pointer_at(mut me: Browser, page: Page, pair2: (f64, f64)) needs { e2e.All } fails { base.Oops } {
+    let (x, y) = pair2
+    let moved = js.obj([
+        ("type", js.text("mouseMoved")),
+        ("x", js.of(x)),
+        ("y", js.of(y)),
+        ("button", js.text("none")),
+        ("buttons", js.of(0i64)),
+    ])
+    let _ = me.send("Input.dispatchMouseEvent", moved, .Some(page.session.clone()))?
+}
+
+/// A press at a point held until `held` (a page expression) is true or
+/// `timeout` passes, then let go at the same point, as a hand rests on
+/// a button while the page draws it pressed: the click goes to what
+/// holds both the press and the release. Whether `held` came true.
+pub fn Browser.press_held(mut me: Browser, page: Page, pair2: (f64, f64), held: str, timeout: u64) -> bool needs { e2e.All } fails { base.Oops } {
+    me.send("Input.dispatchMouseEvent", mouse("mousePressed", pair2, "left", 1), .Some(page.session.clone()))?
+    let came = me.until(page, held, timeout)
+    me.send("Input.dispatchMouseEvent", mouse("mouseReleased", pair2, "left", 0), .Some(page.session.clone()))?
+    came
+}
+
+/// The middle of the first element `selector` matches, in the
+/// viewport's coordinates, scrolled into view first.
+priv fn Browser.middle_of(mut me: Browser, page: Page, selector: str) -> (f64, f64) needs { e2e.All } fails { base.Oops } {
+    let at = me.eval(
+        page,
+        "(() => { const e = document.querySelector(${base.quoted(selector)}); if (!e) return null; e.scrollIntoView({ block: 'nearest' }); const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()",
+    )?
+    let (.Some(x), .Some(y)) = (js.nth(at, 0).as_f64(), js.nth(at, 1).as_f64()) else { fail base.oops("nothing on the page matches $selector") }
+    (x, y)
+}
+
+priv fn find(tree: std.json.Value, part: str) -> Option<str> {
+    if (js.at(js.at(tree, "frame"), "url").as_str() is .Some(u) && u.contains(part)) {
+        return js.at(js.at(tree, "frame"), "id").as_str().map({ move x => "$x" })
+    }
+    seq.find_map(js.array(js.at(tree, "childFrames"))?, { c => find(c, part) })
+}
+
+/// How many presses `click` makes at its element, each stopped that would
+/// have started on another: a page drawn again between an aim and its
+/// press moves once, not on every aim; one that never reaches it is covered.
+priv const CLICK_AIMS: u32 = 3
+
+/// A page's click guard (`window.__clickGuard`), for `click`. Its scope:
+/// a press lands on the element it was aimed at, never on another element
+/// of the same document that the page, drawing again between the aim and
+/// the press, moved under the point.
+///
+/// Installed by each page `open` makes before its first document's scripts
+/// (`Page.addScriptToEvaluateOnNewDocument`), so its listeners are the
+/// first of the window's to hear a press. Dormant until `arm(selector,
+/// token)`, which scrolls the element into view and answers its middle
+/// (`at`), or what is there instead (`covered`: another element, or any
+/// frame, the element's own included, or nothing, the element having no
+/// box; no press is made). The first trusted
+/// `pointerdown` decides: inside the element (the same one, or the one
+/// drawn in its place) it is accepted, and the press is the page's, whole;
+/// outside, it and the rest of that press are stopped before any other
+/// listener. `settle(token)` disarms, whatever came, and answers `reached`
+/// (a pointerdown accepted), `missed` (what it pressed instead, `stopped`;
+/// or nothing here, a press no listener of this document heard), or
+/// `replaced` (no aim of its own: another document). An outgoing document
+/// (`pagehide`, into the back/forward cache among them) keeps no aim.
+///
+/// Its limits, which no lane meets: a frame drawn over the point between
+/// the aim and the press takes the press, in a document this guard never
+/// reaches (the click then reports a miss, as any press with no pointerdown
+/// accepted here, and aims again); and a document attached once loaded (a
+/// popup, a frame's own page) gets the guard at its first click, after the
+/// listeners it had already put on its window.
+priv const CLICK_GUARD: str = "() => { if (window.__clickGuard) return; const kinds = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']; const named = (n) => n?.nodeType === 1 ? `<$${n.localName}$${n.id ? '#' + n.id : ''}$${n.dataset?.key ? ` data-key=\"$${n.dataset.key}\"` : ''}>` : String(n); const frames = /^(iframe|frame|object|embed)$/; let aim = null; const check = (ev) => { if (!aim || !ev.isTrusted) return; if (aim.state === 'armed' && ev.type === 'pointerdown') { if (document.querySelector(aim.sel)?.contains(ev.target)) { aim.state = 'reached'; return; } aim.state = 'missed'; aim.missed = named(ev.target); } if (aim.state === 'missed') { ev.preventDefault(); ev.stopImmediatePropagation(); } }; for (const k of kinds) addEventListener(k, check, true); addEventListener('pagehide', () => { aim = null; }); Object.defineProperty(window, '__clickGuard', { value: Object.freeze({ arm(sel, token) { aim = null; const e = document.querySelector(sel); if (!e) return null; e.scrollIntoView({ block: 'nearest' }); const r = e.getBoundingClientRect(); const at = [r.x + r.width / 2, r.y + r.height / 2]; if (!r.width || !r.height) return { at, covered: 'it with no box (hidden, or not drawn)' }; const hit = document.elementFromPoint(...at); if (!hit || !e.contains(hit) || frames.test(hit.localName)) return { at, covered: `$${named(hit)} over it` }; aim = { sel, token, state: 'armed', missed: null }; return { at }; }, settle(token) { const a = aim; aim = null; if (a?.token !== token) return { replaced: true }; if (a.state === 'reached') return { reached: true }; return a.state === 'missed' ? { missed: a.missed, stopped: true } : { missed: 'nothing on this page', stopped: false }; }, armed() { return aim !== null; }, }) }); }"

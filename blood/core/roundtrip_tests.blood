@@ -1,0 +1,32 @@
+namespace fragment.core.roundtrip
+
+priv fn state(c: str) -> str {
+    std.text.repeat(c, STATE_HEX_LEN)
+}
+
+/// Valid: the state the URL brings is the one the cookie holds.
+test "a state the browser holds is the same" {
+    let s = state("a")
+    assert same_state(s, s.clone())
+}
+
+/// Invalid: another state (another round trip, an attacker's sent to
+/// someone else), one that differs in its last place, or anything that
+/// is not a state, even when both sides are alike.
+test "another state or none is never the same" {
+    let (a, b) = (state("a"), state("b"))
+    assert !same_state(a, b)
+    let one_off = "${a[..63]}b"
+    assert !same_state(a, one_off)
+    for bad in ["", "a", "${a[..63]}", "${a}0", std.text.upper(a), "${a[..63]}g"] {
+        assert !same_state(bad, bad) // {bad:?}
+        assert !valid_state(bad) // {bad:?}
+    }
+}
+
+/// Each kind of round trip has a cookie of its own.
+test "each trip has its own cookie" {
+    let names = sorted.Set.of(seq.map(Trip.ALL, { t => t.cookie() }))
+    assert names.len() == Trip.ALL.len()
+    assert names.items_view().all({ n => n.starts_with("fragment_") })
+}

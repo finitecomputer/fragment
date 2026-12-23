@@ -1,0 +1,629 @@
+namespace fragment.core.computer.lifecycle.saving
+
+/// Goal: awake, a computer is saved when its work ends: its
+/// last keepalive closes and `SAVE_SETTLE_MS` pass with none opened
+/// again; a keepalive that opens first cancels that save, so turns back
+/// to back save once; the save is a hold, the save, the hold let go.
+/// Method: the alarms the lifecycle asks for, around one turn and two.
+test "it is saved when work ends" {
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 4_000)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 10_000)
+    assert s.alarm_ms == .Some(fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.SAVE_SETTLE_MS) // the settle is what it waits for
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.SAVE_SETTLE_MS - 1)
+    assert !s.actions.any({ a => (a is .Hold { .. }) }) // not before it settles: {s:?}
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.SAVE_SETTLE_MS)
+    assert seq.last(s.actions) == .Some(fragment.core.computer.lifecycle.event.Action.Hold { generation: g }) // {s:?}
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }, fragment.core.computer.testing.T + 41_000)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Save { generation: g, held: true, seq: 1 }]
+    // a late or repeated answer to the hold asks nothing twice
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }, fragment.core.computer.testing.T + 41_500).actions.is_empty()
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq: 1 }, fragment.core.computer.testing.T + 42_000)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Unhold { generation: g }]
+    assert (l.phase is .Awake { .. }) && l.saving().is_none() // awake, held no more
+    assert s.alarm_ms == .Some(std.num.min((fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.SAVE_SETTLE_MS + fragment.core.computer.limits.METER_EVERY_MS), fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.IDLE_MS)) // nothing more to save until more work
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq: 1 }, fragment.core.computer.testing.T + 43_000).actions.is_empty() // a save is answered once
+
+    // two turns back to back: the first's settle is cancelled by the
+    // second's keepalive, and its end saves once
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 4_000)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 10_000)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 20_000)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.SAVE_SETTLE_MS)
+    assert !s.actions.any({ a => (a is .Hold { .. }) }) // a keepalive that opened first cancelled it: {s:?}
+    l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 50_000)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, fragment.core.computer.testing.T + 50_000 + fragment.core.computer.limits.SAVE_SETTLE_MS)
+    assert (s.actions.filter({ a => (a is .Hold { .. }) })).len() == 1 // {s:?}
+    assert seq.last(s.actions) == .Some(fragment.core.computer.lifecycle.event.Action.Hold { generation: g })
+    // a socket that closes when none is open ends no work
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 10_000)
+    assert s.alarm_ms == .Some(std.num.min((fragment.core.computer.testing.T + 3_000 + fragment.core.computer.limits.METER_EVERY_MS), fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.IDLE_MS)) // {s:?}
+}
+
+priv fn awake_save() -> (fragment.core.computer.lifecycle.Lifecycle, u64, u64, i64) {
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 4_000)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 10_000)
+    let at = fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.SAVE_SETTLE_MS
+    assert seq.last(l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, at).actions) == .Some(fragment.core.computer.lifecycle.event.Action.Hold { generation: g })
+    let (_, _, save_seq) = fragment.core.computer.testing.save_asked(l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }, at + 500))
+    (l, g, save_seq, at)
+}
+
+/// Goal (P9): an awake save holds its guest only while its home's
+/// record is taken: once that is in (`HomeSaved`) it lets go, once (its
+/// end lets go again, in case that exec failed); a sleep keeps its hold
+/// to its stop, and the DO may unmark only while `lets_go` says so.
+/// Method: the
+/// events as the DO reports them, valid, invalid (another save's,
+/// another start's, before its save began, a sleep's), replayed, and
+/// across a store and read back.
+test "an awake save holds its home only" {
+    // a save asked once a turn's work settles, its hold answered
+    // valid: its home in, it lets go; its end lets go of nothing more
+    let (l, g, save_seq, at) = awake_save()
+    let alarm = l.next_alarm()
+    assert !l.lets_go(g) // its home is not in yet
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.HomeSaved { generation: g, seq: save_seq }, at + 2_000)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Unhold { generation: g }]
+    assert l.lets_go(g) && !l.lets_go(g + 1) // its own start's guest, its home in
+    assert (s.alarm_ms, l.saving().map(Saving.deadline_ms)) == (alarm, .Some(at + 500 + fragment.core.computer.limits.SAVE_DEADLINE_MS)) // its work's record is still the save's, under its deadline
+    // replay: once only
+    let before = l.clone()
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.HomeSaved { generation: g, seq: save_seq }, at + 2_100).actions.is_empty()
+    assert l.saving() == before.saving()
+    // restart: stored and read back between its home and its end
+    let l = fragment.core.computer.lifecycle.Lifecycle.read(shape.text(l))?.0
+    assert l.saving() == before.saving()
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq: save_seq }, at + 60_000)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Unhold { generation: g }] // let go again (its first unhold's exec may have failed)
+    assert l.saving().is_none() && l.lets_go(g)
+    assert s.note == fragment.core.computer.lifecycle.event.SaveNote.Clear
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.HomeSaved { generation: g, seq: save_seq }, at + 60_100).actions.is_empty() // a late one, once it is done
+    // its work's record failing after it let go: tried again, its
+    // unhold asked again (nothing holds it: an unhold is a no-op)
+    let (l, g, save_seq, at) = awake_save()
+    l.apply(fragment.core.computer.lifecycle.event.Event.HomeSaved { generation: g, seq: save_seq }, at + 2_000)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.SaveFailed { generation: g, seq: save_seq, why: ("R2 is down") }, at + 9_000)
+    assert (s.actions, s.alarm_ms.is_some()) == ([fragment.core.computer.lifecycle.event.Action.Unhold { generation: g }], true)
+    // a save whose isolate went with its report, after its home: failed
+    // at its deadline, as any
+    let (l, g, save_seq, at) = awake_save()
+    l.apply(fragment.core.computer.lifecycle.event.Event.HomeSaved { generation: g, seq: save_seq }, at + 2_000)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, at + 500 + fragment.core.computer.limits.SAVE_DEADLINE_MS)
+    assert seq.last(s.actions) == .Some(fragment.core.computer.lifecycle.event.Action.Unhold { generation: g }) // {s:?}
+    assert l.saving().is_none()
+    // invalid: another save's, another start's, before its save began
+    let (l, g, save_seq, at) = awake_save()
+    let before = l.clone()
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.HomeSaved { generation: g, seq: save_seq + 1 }, at + 2_000).actions.is_empty()
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.HomeSaved { generation: g + 1, seq: save_seq }, at + 2_000).actions.is_empty()
+    assert l.saving() == before.saving()
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq: save_seq }, at + 3_000).actions == [fragment.core.computer.lifecycle.event.Action.Unhold { generation: g }] // never let go: held to its end, as before
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 4_000)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 10_000)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.SAVE_SETTLE_MS)
+    assert !l.lets_go(g) // held: a hold under way is never let go of
+    // a start (from a snapshot its sleep held) lets go of its guest,
+    // unless its owner's sleep held it meanwhile
+    let st = fragment.core.computer.lifecycle.Lifecycle.new()
+    let s = st.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Owner }, fragment.core.computer.testing.T)
+    let .Some(.Start { generation: sg }) = s.actions.get_view(0) else { return base.broken("${shape.text(s.actions)}") }
+    assert st.lets_go(sg) && !st.lets_go(sg + 1)
+    st.apply(fragment.core.computer.lifecycle.event.Event.Sleep, fragment.core.computer.testing.T + 100)
+    assert !st.lets_go(sg) // its owner's sleep holds it
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.HomeSaved { generation: g, seq: 1 }, fragment.core.computer.testing.T + 41_000).actions.is_empty() // at its hold, no save is under way
+    // a sleep's save keeps its hold to its stop
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS)
+    let (_, _, save_seq) = fragment.core.computer.testing.save_asked(l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 500))
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.HomeSaved { generation: g, seq: save_seq }, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 2_000).actions.is_empty()
+    assert !l.lets_go(g) // a sleep's save holds its guest
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq: save_seq }, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 4_000).actions == [fragment.core.computer.lifecycle.event.Action.Stop { generation: g, saved: true }]
+    // its owner's sleep while an awake save copies its work: the sleep's
+    // hold is never let go by the awake save's late reports
+    let (l, g, save_seq, at) = awake_save()
+    l.apply(fragment.core.computer.lifecycle.event.Event.HomeSaved { generation: g, seq: save_seq }, at + 2_000)
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Sleep, at + 3_000).actions == [fragment.core.computer.lifecycle.event.Action.Sleep { generation: g }]
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.HomeSaved { generation: g, seq: save_seq }, at + 3_100).actions.is_empty()
+    assert !l.lets_go(g) // the sleep's hold
+    assert (l.saving() is .Some(.Hold { .. })) // the sleep's own hold: {:?}
+    // the sleep's save asked as the awake one copies its work: the awake
+    // one's late report changes nothing (`Saves::overtaken` says whether
+    // the DO keeps it)
+    let (_, _, newer) = fragment.core.computer.testing.save_asked(l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }, at + 3_150))
+    assert newer > save_seq
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq: save_seq }, at + 3_200).actions.is_empty()
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.SaveFailed { generation: g, seq: save_seq, why: "overtaken" }, at + 3_250).actions.is_empty()
+    assert !l.lets_go(g)
+    // a lifecycle stored before `unheld` was kept reads it unset: held to
+    // its end, as that release would have
+    let (l, g, save_seq, at) = awake_save()
+    let v = shape.of(l)
+    assert js.at(v, "saving").get_view("unheld").is_none() // unset, not stored: {v}
+    let saving = js.at(v, "saving")
+    let _ = js.drop(mut saving, "unheld")
+    js.put(mut v, "saving", saving)
+    let (old, _) = fragment.core.computer.lifecycle.Lifecycle.read(v.encode())?
+    assert old.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq: save_seq }, at + 3_000).actions == [fragment.core.computer.lifecycle.event.Action.Unhold { generation: g }]
+}
+
+priv fn newest(saves: fragment.core.computer.saves.Saves) -> Option<str> {
+    let kept = saves.all()
+    if kept.is_empty() { .None } else { .Some(kept[0].id.clone()) }
+}
+
+priv fn reload(saves: fragment.core.computer.saves.Saves) -> fragment.core.computer.saves.Saves fails { std.json.Bad } {
+    shape.decode<fragment.core.computer.saves.Saves>(shape.text(saves))?
+}
+
+priv fn overlap(owner: fragment.core.computer.lifecycle.event.Event) -> (fragment.core.computer.lifecycle.Lifecycle, u64, u64, u64, i64) {
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 4_000)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 10_000)
+    let at = fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.SAVE_SETTLE_MS
+    l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, at)
+    let (_, _, a) = fragment.core.computer.testing.save_asked(l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }, at + 500))
+    l.apply(fragment.core.computer.lifecycle.event.Event.HomeSaved { generation: g, seq: a }, at + 1_500)
+    l.apply(owner.clone(), at + 3_000)
+    let (_, _, b) = fragment.core.computer.testing.save_asked(l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }, at + 4_000))
+    assert b > a
+    (l, g, a, b, at)
+}
+
+priv fn stops(s: fragment.core.computer.lifecycle.event.Step, g: u64) -> bool {
+    s.actions == [fragment.core.computer.lifecycle.event.Action.Stop { generation: g, saved: true }]
+}
+
+/// Goal (P9, alexlwn123 on #1378): an awake save past its home and its
+/// owner's sleep's or restart's save, asked as it copies its work, are
+/// kept in the order they began, whichever ends first: the newer
+/// capture is the newest kept, and the restart or sleep goes on saved.
+/// An older one ending last is let go; one ending first is kept until
+/// the newer is (and stays the newest if the newer fails), by their
+/// numbers, never their clocks, which two may share (Codex on #1378).
+/// Method: the lifecycle's events, each
+/// save kept or let go as the DO's `save` does (`Saves::overtaken` with
+/// its `seq`), valid (both orders), the newer failing, and the saves
+/// stored and read back between the two ends (a restart of the DO).
+test "overlapping saves are kept in the order they began" {
+    // the DO's `save`, ending at `at`: kept unless a newer one was
+    for owner in [fragment.core.computer.lifecycle.event.Event.Sleep, fragment.core.computer.lifecycle.event.Event.Restart { generation: 0 }] {
+        let restart = (owner is .Restart { .. })
+        // an awake save (A) lets go past its home; its owner's sleep or
+        // restart holds, and its save (B) begins as A copies its work
+        // A ends first (it has only its work left): kept, then B is, the newest
+        let (l, g, a, b, at) = overlap(owner)
+        let saves = fragment.core.computer.saves.Saves.default()
+        assert end(mut l, mut saves, g, a, "a", at + 6_000).actions.is_empty() // {owner:?}
+        let saves = reload(saves)?
+        let s = end(mut l, mut saves, g, b, "b", at + 9_000)
+        assert newest(saves) == .Some("b") // the newer capture is the newest kept: {owner:?}
+        assert stops(s, g) // its sleep goes on, saved: {owner:?}: {s:?}
+        assert saves.all().len() == 2 // A, older, still kept behind it: {owner:?}
+        // B ends first: kept; A, ending after it, is let go
+        let (l, g, a, b, at) = overlap(owner)
+        let saves = fragment.core.computer.saves.Saves.default()
+        assert stops(end(mut l, mut saves, g, b, "b", at + 6_000), g) // {owner:?}
+        let saves = reload(saves)?
+        assert end(mut l, mut saves, g, a, "a", at + 9_000).actions.is_empty() // {owner:?}
+        assert (newest(saves), saves.all().len()) == (.Some("b"), 1) // A let go, never kept ahead of B: {owner:?}
+        assert saves.forgetting().len() == 2 // its records to delete: {owner:?}
+        // B fails: A, ending before or after it, is the newest kept
+        for a_first in [true, false] {
+            let (l, g, a, b, at) = overlap(owner)
+            let saves = fragment.core.computer.saves.Saves.default()
+            if a_first {
+                end(mut l, mut saves, g, a, "a", at + 6_000)
+            }
+            let failed = l.apply(fragment.core.computer.lifecycle.event.Event.SaveFailed { generation: g, seq: b, why: ("R2 is down") }, at + 8_000)
+            if !a_first {
+                end(mut l, mut saves, g, a, "a", at + 9_000)
+            }
+            assert newest(saves) == .Some("a") // a capture kept for a newer one only asked: {owner:?} {a_first}
+            if restart {
+                assert failed.actions == [fragment.core.computer.lifecycle.event.Action.Stop { generation: g, saved: false }] // a restart stops whether or not it saved: {owner:?}
+            }
+        }
+    }
+}
+
+priv fn end(mut l: fragment.core.computer.lifecycle.Lifecycle, mut saves: fragment.core.computer.saves.Saves, g: u64, seq: u64, id: str, at: i64) -> fragment.core.computer.lifecycle.event.Step {
+    let records: Vec<std.json.Value> = [js.obj([("id", js.text(id)), ("dir", js.text("/data"))]), js.obj([("id", js.text("$id-work")), ("dir", js.text("/data/work"))])]
+    if saves.overtaken(g, seq) {
+        assert saves.let_go(records).is_empty()
+        return l.apply(fragment.core.computer.lifecycle.event.Event.SaveFailed { generation: g, seq, why: "a newer save was kept as it ran" }, at)
+    }
+    saves.saved(g, records, seq, at, true)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq }, at)
+}
+
+/// The saves the lifecycle asks for, firing the alarm it asks for each
+/// time (from `alarm`) up to `until`, each hold answered and its save
+/// kept as the DO does: when each was asked.
+priv fn saves_until(mut l: fragment.core.computer.lifecycle.Lifecycle, first: Option<i64>, until: i64) -> Vec<i64> {
+    let alarm = first
+    let asked: Vec<i64> = []
+    while alarm.filter({ at => at <= until }) is .Some(at) {
+        let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, at)
+        assert !s.actions.any({ a => (a is .Sleep { .. }) }) // no sleep within the run: {s:?}
+        alarm = s.alarm_ms
+        if seq.last(s.actions) is .Some(.Hold { generation }) {
+            asked.push(at)
+            let (_, _, save_seq) = fragment.core.computer.testing.save_asked(l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation, held: true }, at + 100))
+            alarm = l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation, seq: save_seq }, at + 200).alarm_ms
+        }
+    }
+    asked
+}
+
+/// Goal: what its owner does through its ports is saved as a turn's
+/// work is: the last port tab's close asks a save once it settles
+/// (`SAVE_SETTLE_MS`), so a host's stop after it loses nothing. Tabs
+/// opened and closed fast save once, after the last close (each close
+/// puts the settle off); one tab of two closing asks none; a keepalive
+/// open keeps the save for its own close, one save. Replay: a close
+/// with no tab counted asks nothing. Restart: a lifecycle stored and
+/// read back between the close and its settle still saves. Method: the
+/// alarms the lifecycle asks for, fired and answered as the DO does,
+/// the saves asked counted.
+test "closing the last port tab saves once it settles" {
+    let until = fragment.core.computer.testing.T + 4 * 60_000
+    // valid: one tab, its close saved once it settles
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Tab }, fragment.core.computer.testing.T + 10_000)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Tab }, fragment.core.computer.testing.T + 70_000)
+    assert s.alarm_ms == .Some(fragment.core.computer.testing.T + 70_000 + fragment.core.computer.limits.SAVE_SETTLE_MS) // the settle is what it waits for
+    assert saves_until(mut l, s.alarm_ms, until) == [fragment.core.computer.testing.T + 70_000 + fragment.core.computer.limits.SAVE_SETTLE_MS]
+    // replay: a close with no tab counted asks nothing
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Tab }, fragment.core.computer.testing.T + 130_000)
+    assert saves_until(mut l, s.alarm_ms, until) == []
+    // ten tabs opened and closed a second apart: one save, after the last
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    let s = fragment.core.computer.lifecycle.event.Step.default()
+    for i in 0..10i64 {
+        l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Tab }, fragment.core.computer.testing.T + 10_000 + i * 1_000)
+        s = l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Tab }, fragment.core.computer.testing.T + 10_500 + i * 1_000)
+    }
+    assert saves_until(mut l, s.alarm_ms, until) == [fragment.core.computer.testing.T + 19_500 + fragment.core.computer.limits.SAVE_SETTLE_MS] // ten closes, one save
+    // one tab of two closing asks none; the last one's close does
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Tab }, fragment.core.computer.testing.T + 10_000)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Tab }, fragment.core.computer.testing.T + 11_000)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Tab }, fragment.core.computer.testing.T + 20_000)
+    assert saves_until(mut l, s.alarm_ms, fragment.core.computer.testing.T + 90_000) == [] // a tab still open
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Tab }, fragment.core.computer.testing.T + 100_000)
+    assert saves_until(mut l, s.alarm_ms, until) == [fragment.core.computer.testing.T + 100_000 + fragment.core.computer.limits.SAVE_SETTLE_MS]
+    // a keepalive open across the tab's close: the save waits for the
+    // keepalive's close, and is one
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 5_000)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Tab }, fragment.core.computer.testing.T + 10_000)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Tab }, fragment.core.computer.testing.T + 20_000)
+    assert saves_until(mut l, s.alarm_ms, fragment.core.computer.testing.T + 90_000) == [] // busy: its turn's end saves
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 100_000)
+    assert saves_until(mut l, s.alarm_ms, until) == [fragment.core.computer.testing.T + 100_000 + fragment.core.computer.limits.SAVE_SETTLE_MS]
+    // restart: stored and read back between the close and its settle
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Tab }, fragment.core.computer.testing.T + 10_000)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Tab }, fragment.core.computer.testing.T + 20_000)
+    let l = fragment.core.computer.lifecycle.Lifecycle.read(shape.text(l))?.0
+    assert saves_until(mut l, s.alarm_ms, until) == [fragment.core.computer.testing.T + 20_000 + fragment.core.computer.limits.SAVE_SETTLE_MS]
+}
+
+/// Goal : an always-on computer, which never sleeps, is saved when
+/// its work ends and every `SAVE_EVERY_MS` while it stays busy, its
+/// awake time never metered. On master it was never saved. Method: a
+/// day of 40-minute turns, an hour apart, every alarm it asks for
+/// answered as the DO would.
+test "always on is saved without sleeping" {
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.AlwaysOn { on: true }, fragment.core.computer.testing.T)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Start { generation: 1 }]
+    l.apply(fragment.core.computer.lifecycle.event.Event.Ready { generation: 1 }, fragment.core.computer.testing.T + 3_000)
+    let saves = 0u32
+    for hour in 0..24i64 {
+        let turn = fragment.core.computer.testing.T + hour * 3_600_000 + 10_000
+        assert l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, turn).actions.is_empty()
+        saves += alarms_until(mut l, turn + 40 * 60_000)
+        l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, turn + 40 * 60_000)
+        saves += alarms_until(mut l, turn + 3_600_000)
+        assert saves == 3 * (hour.to_u32() + 1) // two while busy (its timer), one as its work ended, hour {hour}
+    }
+    assert (l.phase is .Awake { generation: 1, .. })
+}
+
+/// Every alarm `l` asks for before `until`, each save answered:
+/// the saves made.
+priv fn alarms_until(mut l: fragment.core.computer.lifecycle.Lifecycle, until: i64) -> u32 {
+let saves = 0u32
+for _ in 0..64 {
+    let .Some(at) = l.next_alarm().filter({ at => at < until }) else { return saves }
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, at)
+    assert !s.actions.any({ a => (a is .Sleep { .. } | .Meter { .. }) }) // it never sleeps, nor is metered: {s:?}
+    if s.actions.contains(fragment.core.computer.lifecycle.event.Action.Hold { generation: 1 }) {
+        let (_, _, seq) = fragment.core.computer.testing.save_asked(l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: 1, held: true }, at + 500))
+        assert l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: 1, seq }, at + 1_000).actions == [fragment.core.computer.lifecycle.event.Action.Unhold { generation: 1 }]
+        saves += 1
+    }
+}
+base.broken("an hour asks for fewer than 64 alarms")
+}
+
+/// Goal: a sleep holds the guest, then saves (held, or not when
+/// the guest never answered), then stops; its life's end says it saved.
+/// A hold or a stop that never reports is asked for again at its
+/// deadline; a save that never reports failed
+/// (`a_save_that_never_answers_fails_at_its_deadline`).
+/// Goal (Codex on #1375): a stop's deadline is minutes, for its
+/// snapshot, yet one whose end its isolate lost is found within a minute,
+/// as when the deadline was one: its alarm looks every `STOP_LOOK_MS`
+/// whether its container is gone (`Action::Look`), even once a new
+/// isolate adopted it as it went down, whose exit no report ends (Codex's
+/// second round). A wake that came during the stop starts then, and the
+/// sleep is metered to that look, no later. Valid (a look finds it gone),
+/// replay (a look that finds it still stopping changes nothing, and looks
+/// again), the bound (asked again at its deadline). Method: the
+/// lifecycle's steps, as the DO hears them, its report lost.
+test "a stop whose end was lost is found within a minute" {
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    let slept = fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS
+    l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, slept)
+    let (_, _, seq) = fragment.core.computer.testing.save_asked(l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }, slept + 500))
+    let stop = slept + 4_000
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq }, stop)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Stop { generation: g, saved: true }]
+    assert s.alarm_ms == .Some(stop + fragment.core.computer.limits.STOP_LOOK_MS) // looked at within a minute, its deadline minutes away
+    // a wake as it stops: a start once it ends
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Record }, stop + 2_000)
+    assert s.actions.is_empty() && s.alarm_ms == .Some(stop + fragment.core.computer.limits.STOP_LOOK_MS) // {s:?}
+    // a look that finds it still stopping (its snapshot runs on, or a
+    // new isolate adopted it as it went down): nothing more
+    let before = l.clone()
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, stop + fragment.core.computer.limits.STOP_LOOK_MS)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Look { generation: g }] && l == before // a look, nothing else: {s:?}
+    assert s.alarm_ms == .Some(stop + 2 * fragment.core.computer.limits.STOP_LOOK_MS) // it looks again
+    // its end lost with its isolate: the next look finds its container
+    // gone and reports it asleep (`Action::Look`)
+    let found = stop + 2 * fragment.core.computer.limits.STOP_LOOK_MS
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, found).actions == [fragment.core.computer.lifecycle.event.Action.Look { generation: g }]
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Asleep { generation: g }, found)
+    assert s.actions.any({ a => (a is .Meter { to_ms, .. } && to_ms == found) }) // metered to the look: {s:?}
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, found).actions == [fragment.core.computer.lifecycle.event.Action.Start { generation: g + 1 }] // the wake's start
+    // the bound: never found, its stop is asked again at its deadline
+    let l = before
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, stop + fragment.core.computer.limits.SLEEP_DEADLINE_MS - 1)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Look { generation: g }] && s.alarm_ms == .Some(stop + fragment.core.computer.limits.SLEEP_DEADLINE_MS) // its last look is its deadline: {s:?}
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, stop + fragment.core.computer.limits.SLEEP_DEADLINE_MS).actions == [fragment.core.computer.lifecycle.event.Action.Stop { generation: g, saved: true }]
+}
+
+test "a sleep holds then saves then stops" {
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS)
+    assert seq.last(s.actions) == .Some(fragment.core.computer.lifecycle.event.Action.Sleep { generation: g }) // first its hold
+    assert s.alarm_ms == .Some(fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + fragment.core.computer.limits.HOLD_DEADLINE_MS)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 500)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Save { generation: g, held: true, seq: 1 }] // then its save
+    assert s.alarm_ms == .Some(fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 500 + fragment.core.computer.limits.SAVE_DEADLINE_MS)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq: 1 }, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 4_000)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Stop { generation: g, saved: true }] // then its stop, a snapshot of the save first
+    assert s.alarm_ms == .Some(fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 4_000 + fragment.core.computer.limits.STOP_LOOK_MS) // looked at in a minute (its deadline is `SLEEP_DEADLINE_MS`)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Asleep { generation: g }, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 12_000)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Meter { from_ms: fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS, to_ms: fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 12_000 }]
+    assert s.ended == .Some(fragment.core.computer.lifecycle.event.Ended { generation: g, by: fragment.proto.computer.LifeEnd.Sleep, saved: true, at_ms: fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 12_000, restart: false, quiet: true, unchanged: true })
+    assert (l.phase.clone(), s.alarm_ms) == (fragment.core.computer.lifecycle.Phase.ASLEEP, .None)
+
+    // an image that never answers is saved anyway, recorded as not held;
+    // a hold or a stop that never reports is asked for again at its deadline
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Sleep, fragment.core.computer.testing.T + 10_000)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.HOLD_DEADLINE_MS)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Sleep { generation: g }] // its hold, again
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: false }, fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.HOLD_DEADLINE_MS + fragment.core.computer.limits.HOLD_WAIT_MS)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Save { generation: g, held: false, seq: 1 }]
+    let at = fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.HOLD_DEADLINE_MS + fragment.core.computer.limits.HOLD_WAIT_MS
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq: 1 }, at + 4_000)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Stop { generation: g, saved: true }]
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, at + 4_000 + fragment.core.computer.limits.SLEEP_DEADLINE_MS)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Stop { generation: g, saved: true }] // its stop, again
+    // its container exits as it is signalled: the stop reports that
+    // itself, and its end is the sleep's, saved
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Exited { generation: g, no_room: false }, at + 5_000 + fragment.core.computer.limits.SLEEP_DEADLINE_MS).actions.is_empty()
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Asleep { generation: g }, at + 5_100 + fragment.core.computer.limits.SLEEP_DEADLINE_MS)
+    assert s.ended == .Some(fragment.core.computer.lifecycle.event.Ended { generation: g, by: fragment.proto.computer.LifeEnd.Sleep, saved: true, at_ms: at + 5_100 + fragment.core.computer.limits.SLEEP_DEADLINE_MS, restart: false, quiet: true, unchanged: true })
+    // a lifecycle stored mid-sleep before saves were its own reads as in
+    // its stop: its deadline asks for the stop, unsaved
+    let v = shape.of(fragment.core.computer.lifecycle.Lifecycle { phase: fragment.core.computer.lifecycle.Phase.Sleeping { generation: 1, since_ms: fragment.core.computer.testing.T, owner: false, restarting: false, owes_start: false }, generation: 1, ..fragment.core.computer.lifecycle.Lifecycle.new() })
+    assert js.drop(mut v, "saving")
+    let (old, _) = fragment.core.computer.lifecycle.Lifecycle.read(v.encode())?
+    assert old.apply(fragment.core.computer.lifecycle.event.Event.Alarm, fragment.core.computer.testing.T + fragment.core.computer.limits.SLEEP_DEADLINE_MS).actions == [fragment.core.computer.lifecycle.event.Action.Stop { generation: 1, saved: false }]
+}
+
+/// Goal (the hold race): a keepalive that opens while an idle sleep holds
+/// its guest (it took work as it was held) cancels the sleep: it stays
+/// awake, held no more, and is saved when that work ends. Once its save
+/// is under way, or for its owner's sleep, it does not: the sleep goes
+/// on, and the next life runs what it had not claimed.
+test "a keepalive during the hold cancels the sleep" {
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 200)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Unhold { generation: g }]
+    assert l.phase == fragment.core.computer.lifecycle.Phase.Awake { generation: g, since_ms: fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS - 1 } // awake as before its sleep
+    assert l.saving().is_none() // awake, held no more
+    // its hold's late answer changes nothing, but lets go again (its
+    // touch may have landed after the cancel let go of it)
+    let before = l.clone()
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 300).actions == [fragment.core.computer.lifecycle.event.Action.Unhold { generation: g }]
+    assert l == before
+    // the work ends: saved as any work is, then idle it sleeps again
+    l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 60_000)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 60_000 + fragment.core.computer.limits.SAVE_SETTLE_MS)
+    assert seq.last(s.actions) == .Some(fragment.core.computer.lifecycle.event.Action.Hold { generation: g })
+    // once the sleep saves, the keepalive dies with its container
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 100)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 200)
+    assert s.actions.is_empty() && (l.phase is .Sleeping { .. }) // {s:?}
+    // and its owner's sleep is never cancelled
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Sleep, fragment.core.computer.testing.T + 10_000)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 10_100)
+    assert s.actions.is_empty() && (l.phase is .Sleeping { .. }) // {s:?}
+    // nor an idle sleep its owner asked for again as it held
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Sleep, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 50)
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS + 100)
+    assert s.actions.is_empty() && (l.phase is .Sleeping { .. }) // {s:?}
+}
+
+/// Goal (FIN-1176): a save's end asks its let-go once, and owes nothing
+/// after it: the marker that let-go removes carries its own end, so one
+/// that failed is over then, never retried. Restart: a lifecycle the
+/// release before stored with a let-go owed and its retry due (FIN-1134)
+/// reads as nothing owed, is written back without them, and its alarm at
+/// that due asks no let-go and no save. Rollback: what it writes lacks
+/// them, as that release's own did with nothing owed (each defaulted).
+test "a saves end lets go once and owes nothing" {
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 4_000)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 10_000)
+    let at = fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.SAVE_SETTLE_MS
+    assert seq.last(l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, at).actions) == .Some(fragment.core.computer.lifecycle.event.Action.Hold { generation: g })
+    let (_, _, save_seq) = fragment.core.computer.testing.save_asked(l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }, at + 500))
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.HomeSaved { generation: g, seq: save_seq }, at + 2_000).actions == [fragment.core.computer.lifecycle.event.Action.Unhold { generation: g }] // the claim let go past its home
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq: save_seq }, at + 5_000)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Unhold { generation: g }] // its end's one let-go
+    let row = shape.of(l)
+    assert js.members(row).all({ pair => let (k, _) = pair; !k.starts_with("unmark") }) // {row}
+    // as the release before kept one whose let-go failed twice
+    js.put(mut row, "unmark_owed", js.yes(true))
+    js.put(mut row, "unmark_due_ms", shape.of(at + 15_000))
+    js.put(mut row, "unmark_failures", shape.of(2i64))
+    let (read, legacy) = fragment.core.computer.lifecycle.Lifecycle.read(row.encode())?
+    assert !legacy
+    assert read == l // read as nothing owed
+    assert !shape.text(read).contains("unmark") // never written again
+    let s = read.apply(fragment.core.computer.lifecycle.event.Event.Alarm, at + 15_000)
+    assert s.actions.all({ a => (a is .Meter { .. }) }) // its old retry's due asks no let-go and no save: {s:?}
+    assert s.alarm_ms > .Some(at + 15_000) // {s:?}
+}
+
+priv fn asks_again(mut l: fragment.core.computer.lifecycle.Lifecycle, first: Option<i64>, to: i64) -> bool {
+    let due = first
+    while due.filter({ at => at <= to }) is .Some(at) {
+        let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, at)
+        if s.actions.any({ a => (a is .Unhold { .. }) }) {
+            return true
+        }
+        if s.actions.any({ a => (a is .Hold { .. } | .Sleep { .. }) }) {
+            return false
+        }
+        due = s.alarm_ms
+    }
+    false
+}
+
+/// Goal (FIN-1176; the findings and the test of #1801, whose
+/// `an_owed_unmark_that_never_reports_is_retried` this was): a lost
+/// cleanup can't keep a marker in force past its end. A let-go that is
+/// lost (its `rm` failed, or its isolate went before it ran) is never
+/// asked again, so no alarm waits on one: the markers it would have
+/// removed end on their own, `MARKED_MS` after their hold's touch
+/// (`hold_mark`). On both paths #1801 found: an awake save's end, its
+/// let-gos past its home and at its end lost, and an idle sleep
+/// cancelled at its hold. And none ends early: the slowest hold the
+/// lifecycle lets run (each step reporting at its deadline, or never)
+/// has let go, or asked its stop again, by then.
+test "a lost cleanup cant keep a marker past its end" {
+    // its alarms, each at its due, up to `to`: whether one asks a let-go
+    // before a newer hold's touch (which marks anew)
+    // an awake save's end
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 4_000)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 10_000)
+    let touched = fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.SAVE_SETTLE_MS
+    assert seq.last(l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, touched).actions) == .Some(fragment.core.computer.lifecycle.event.Action.Hold { generation: g })
+    let (_, _, save_seq) = fragment.core.computer.testing.save_asked(l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }, touched + 500))
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.HomeSaved { generation: g, seq: save_seq }, touched + 2_000).actions == [fragment.core.computer.lifecycle.event.Action.Unhold { generation: g }]
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq: save_seq }, touched + 5_000)
+    assert s.actions == [fragment.core.computer.lifecycle.event.Action.Unhold { generation: g }]
+    // stored as it is, both let-gos lost: nothing owed
+    let l = fragment.core.computer.lifecycle.Lifecycle.read(shape.text(l))?.0
+    assert !asks_again(mut l, s.alarm_ms, touched + fragment.core.computer.limits.MARKED_MS) // its markers end on their own
+
+    // an idle sleep cancelled at its hold
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    let touched = fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS
+    assert seq.last(l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, touched).actions) == .Some(fragment.core.computer.lifecycle.event.Action.Sleep { generation: g })
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Record }, touched + 1_000)
+    assert (l.phase is .Awake { .. }) && s.actions.contains(fragment.core.computer.lifecycle.event.Action.Unhold { generation: g }) // {s:?}
+    assert !asks_again(mut l, s.alarm_ms, touched + fragment.core.computer.limits.MARKED_MS) // its markers end on their own
+
+    // the slowest awake save: held at its hold's deadline, its save
+    // never reporting, let go at that one's
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Opened { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 4_000)
+    l.apply(fragment.core.computer.lifecycle.event.Event.Closed { socket: fragment.core.computer.lifecycle.event.Socket.Keepalive }, fragment.core.computer.testing.T + 10_000)
+    let touched = fragment.core.computer.testing.T + 10_000 + fragment.core.computer.limits.SAVE_SETTLE_MS
+    l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, touched)
+    let due = l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }, touched + fragment.core.computer.limits.HOLD_DEADLINE_MS - 1).alarm_ms
+    let failed = loop {
+        let at = base.must(due, "an alarm is due")
+        let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, at)
+        if s.actions.contains(fragment.core.computer.lifecycle.event.Action.Unhold { generation: g }) {
+            break at
+        }
+        due = s.alarm_ms
+    }
+    assert l.saving().is_none() && failed <= touched + fragment.core.computer.limits.MARKED_MS // let go by its markers' end: {failed} vs {}
+
+    // the slowest sleep: each step reporting just before its deadline,
+    // its stop asked again at its own
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    let g = fragment.core.computer.testing.started(mut l, fragment.core.computer.testing.T)
+    let touched = fragment.core.computer.testing.T + fragment.core.computer.limits.IDLE_MS
+    l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, touched)
+    let held = touched + fragment.core.computer.limits.HOLD_DEADLINE_MS - 1
+    let (_, _, save_seq) = fragment.core.computer.testing.save_asked(l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: true }, held))
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq: save_seq }, held + fragment.core.computer.limits.SAVE_DEADLINE_MS - 1)
+    assert s.actions.any({ a => (a is .Stop { .. }) }) // {s:?}
+    let due = s.alarm_ms
+    let again = loop {
+        let at = base.must(due, "an alarm is due")
+        let s = l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, at)
+        if s.actions.any({ a => (a is .Stop { .. }) }) {
+            break at
+        }
+        due = s.alarm_ms
+    }
+    assert again <= touched + fragment.core.computer.limits.MARKED_MS // its stop asked again by its markers' end: {again} vs {}
+}

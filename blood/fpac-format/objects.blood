@@ -1,0 +1,242 @@
+/// Map pages and checkpoints.
+namespace fpac_format
+
+/// A map page: the locations of the extents of page `page` that are
+/// written, by their index in the page, ascending.
+pub fn encode_page(page: u32, entries: [(u32, Loc)]) -> Vec<u8> {
+    assert page < fpac_format.limits.PAGES_MAX && entries.len() <= fpac_format.limits.PAGE_EXTENTS.to_u64()
+    assert rising(entries.len(), { a, b => entries[a].0 < entries[b].0 })
+    let w = fpac_format.wire.W { out: Vec.with_capacity(24 + entries.len() * 40 + 32) }
+    w.bytes(PAGE_MAGIC)
+    w.u32(VERSION)
+    w.u32(page)
+    w.u32(entries.len().to_u32())
+    for (i, l) in entries {
+        assert i < fpac_format.limits.PAGE_EXTENTS
+        w.u32(i)
+        w.u32(l.len)
+        w.u64(l.seg.epoch)
+        w.u64(l.seg.seq)
+        w.u32(l.offset)
+        w.u32(0)
+        w.u64(l.sum)
+    }
+    w.seal()
+    w.out
+}
+
+pub fn decode_page(b: [u8]) -> (u32, Vec<(u32, Loc)>) fails { FormatError } {
+    let r = fpac_format.wire.R { b, at: 0, what: "a map page" }
+    r.magic(PAGE_MAGIC, VERSION)?
+    let page = r.u32()?
+    let count = r.u32()?
+    if page >= fpac_format.limits.PAGES_MAX {
+        fail FormatError.Limit("a page's number")
+    }
+    if count > fpac_format.limits.PAGE_EXTENTS {
+        fail FormatError.Limit("a page's entries")
+    }
+    let out: Vec<(u32, Loc)> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count {
+        let i = r.u32()?
+        let len = r.u32()?
+        let seg = SegId { epoch: r.u64()?, seq: r.u64()? }
+        let offset = r.u32()?
+        let reserved = r.u32()?
+        let sum = r.u64()?
+        if reserved != 0 {
+            fail FormatError.Layout("a page's reserved field")
+        }
+        if i >= fpac_format.limits.PAGE_EXTENTS {
+            fail FormatError.Limit("an entry's index")
+        }
+        if out.len() > 0 && out[out.len() - 1].0 >= i {
+            fail FormatError.Order("a page's entries")
+        }
+        let shaped = if len == 0 { offset == 0 && sum == 0 } else { len == fpac_format.limits.EXTENT_BYTES && seg.epoch > 0 && seg.seq > 0 && offset >= fpac_format.limits.SEGMENT_FIXED_BYTES }
+        if !shaped {
+            fail FormatError.Layout("a page's entry")
+        }
+        out.push((i, Loc { seg, offset, len, sum }))
+    }
+    r.sealed()?
+    if r.at != b.len() {
+        fail FormatError.Layout("bytes past a page")
+    }
+    (page, out)
+}
+
+/// Where a page's current object is.
+@derive(Copy, Eq)
+pub struct PageRef {
+    pub page: u32,
+    /// The checkpoint that wrote it: `e<epoch>/m<seq>-<page>`.
+    pub epoch: u64,
+    pub seq: u64,
+    pub sum: [u8; 32],
+}
+
+/// A pack: `e<epoch>/p<seq>`, with the SHA-256 of its header.
+@derive(Copy, Eq)
+pub struct PackRef {
+    pub epoch: u64,
+    pub seq: u64,
+    pub header_sum: [u8; 32],
+}
+
+@derive(Eq)
+pub struct Checkpoint {
+    /// It is `e<epoch>/c<seq>`: the life that wrote it, and its number in
+    /// that life (from 1). What it covers is `end`.
+    pub epoch: u64,
+    pub seq: u64,
+    /// The chain's end it covers: a life's next segment follows this.
+    pub end: Link,
+    pub volume_bytes: u64,
+    /// The boot pack: what the last sleep's boot read and its life wrote.
+    pub pack: Option<PackRef>,
+    /// A periodic checkpoint's crash pack: the extents its life rewrote,
+    /// newest first (ext4's journal and metadata, a database's pages),
+    /// what a wake after a crash reads. None after a clean sleep.
+    pub crash_pack: Option<PackRef>,
+    /// Every page that has an entry, ascending.
+    pub pages: Vec<PageRef>,
+    /// The map pages the last boot touched, ascending (at most
+    /// BOOT_PAGES_MAX), each one of `pages`: the next open fetches them
+    /// in its one round, so the boot's path needs no page.
+    pub boot_pages: Vec<u32>,
+    /// Every segment the map refers to, ascending, with its object's
+    /// SHA-256: what a cleaner must keep.
+    pub segments: Vec<(SegId, [u8; 32])>,
+}
+
+pub fn encode_checkpoint(c: Checkpoint) -> Vec<u8> {
+    assert c.epoch > 0 && c.seq > 0 && c.volume_bytes > 0 && c.volume_bytes <= fpac_format.limits.VOLUME_BYTES_MAX
+    assert c.pages.len() <= fpac_format.limits.PAGES_MAX.to_u64() && c.segments.len() <= fpac_format.limits.LIVE_SEGMENTS_MAX.to_u64()
+    assert rising(c.pages.len(), { a, b => c.pages[a].page < c.pages[b].page })
+    assert rising(c.segments.len(), { a, b => c.segments[a].0 < c.segments[b].0 })
+    let w = fpac_format.wire.W { out: [] }
+    w.bytes(CHECKPOINT_MAGIC)
+    w.u32(VERSION)
+    w.u32((if c.pack.is_some() { 1 } else { 0 }) | (if c.crash_pack.is_some() { 2 } else { 0 }))
+    w.u64(c.epoch)
+    w.u64(c.seq)
+    w.u64(c.end.epoch)
+    w.u64(c.end.seq)
+    w.bytes(c.end.sum)
+    w.u64(c.volume_bytes)
+    for p in [c.pack, c.crash_pack] {
+        let p = (p ?? PackRef { epoch: 0, seq: 0, header_sum: [0; 32] })
+        w.u64(p.epoch)
+        w.u64(p.seq)
+        w.bytes(p.header_sum)
+    }
+    w.u32(c.pages.len().to_u32())
+    w.u32(c.segments.len().to_u32())
+    for pr in c.pages {
+        w.u32(pr.page)
+        w.u32(0)
+        w.u64(pr.epoch)
+        w.u64(pr.seq)
+        w.bytes(pr.sum)
+    }
+    for (id, s) in c.segments {
+        w.u64(id.epoch)
+        w.u64(id.seq)
+        w.bytes(s)
+    }
+    assert c.boot_pages.len() <= fpac_format.limits.BOOT_PAGES_MAX.to_u64() && rising(c.boot_pages.len(), { a, b => c.boot_pages[a] < c.boot_pages[b] })
+    w.u32(c.boot_pages.len().to_u32())
+    for p in c.boot_pages {
+        w.u32(p)
+    }
+    w.seal()
+    assert w.out.len() <= fpac_format.limits.CHECKPOINT_BYTES_MAX
+    w.out
+}
+
+/// A checkpoint as the platform's cleaner reads it: plain, or a sealed
+/// disk's authenticated one (its tag not checked: the cleaner has no key).
+pub fn decode_checkpoint_unverified(b: [u8]) -> Checkpoint fails { FormatError } {
+    match (try fpac_format.seal.authenticated_contents(b)) {
+        .Ok(plain) => decode_checkpoint(plain)?,
+        .Err(.Magic(_)) => decode_checkpoint(b)?,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn decode_checkpoint(b: [u8]) -> Checkpoint fails { FormatError } {
+    if b.len() > fpac_format.limits.CHECKPOINT_BYTES_MAX {
+        fail FormatError.Limit("a checkpoint's size")
+    }
+    let r = fpac_format.wire.R { b, at: 0, what: "a checkpoint" }
+    r.magic(CHECKPOINT_MAGIC, VERSION)?
+    let flags = r.u32()?
+    if flags > 3 {
+        fail FormatError.Layout("a checkpoint's flags")
+    }
+    let (epoch, seq) = (r.u64()?, r.u64()?)
+    let end = Link { epoch: r.u64()?, seq: r.u64()?, sum: r.sum()? }
+    let volume_bytes = r.u64()?
+    let pack = PackRef { epoch: r.u64()?, seq: r.u64()?, header_sum: r.sum()? }
+    let crash_pack = PackRef { epoch: r.u64()?, seq: r.u64()?, header_sum: r.sum()? }
+    let (pages_n, segs_n) = (r.u32()?, r.u32()?)
+    if epoch == 0 || seq == 0 || volume_bytes == 0 || volume_bytes > fpac_format.limits.VOLUME_BYTES_MAX || volume_bytes % fpac_format.limits.EXTENT_BYTES.to_u64() != 0 {
+        fail FormatError.Layout("a checkpoint's identity or volume")
+    }
+    if pages_n > fpac_format.limits.PAGES_MAX || segs_n > fpac_format.limits.LIVE_SEGMENTS_MAX {
+        fail FormatError.Limit("a checkpoint's lists")
+    }
+    // a pack named is a pack's; one not named is all zeros
+    for (named, p) in [(flags & 1 == 1, pack), (flags & 2 == 2, crash_pack)] {
+        let shaped = if named { p.epoch > 0 && p.seq > 0 } else { p == PackRef { epoch: 0, seq: 0, header_sum: [0; 32] } }
+        if !shaped {
+            fail FormatError.Layout("a checkpoint's pack")
+        }
+    }
+    let pages: Vec<PageRef> = Vec.with_capacity(pages_n.to_u64())
+    for _ in 0..pages_n {
+        let page = r.u32()?
+        let reserved = r.u32()?
+        let pr = PageRef { page, epoch: r.u64()?, seq: r.u64()?, sum: r.sum()? }
+        if pr.page >= fpac_format.limits.PAGES_MAX || pr.epoch == 0 || reserved != 0 {
+            fail FormatError.Layout("a checkpoint's page")
+        }
+        if pages.len() > 0 && pages[pages.len() - 1].page >= pr.page {
+            fail FormatError.Order("a checkpoint's pages")
+        }
+        pages.push(pr)
+    }
+    let segments: Vec<(SegId, [u8; 32])> = Vec.with_capacity(segs_n.to_u64())
+    for _ in 0..segs_n {
+        let id = SegId { epoch: r.u64()?, seq: r.u64()? }
+        let s = r.sum()?
+        if id.epoch == 0 || id.seq == 0 {
+            fail FormatError.Layout("a checkpoint's segment")
+        }
+        if segments.len() > 0 && segments[segments.len() - 1].0 >= id {
+            fail FormatError.Order("a checkpoint's segments")
+        }
+        segments.push((id, s))
+    }
+    let boot_n = r.u32()?
+    if boot_n > fpac_format.limits.BOOT_PAGES_MAX {
+        fail FormatError.Limit("a checkpoint's boot pages")
+    }
+    let boot_pages: Vec<u32> = Vec.with_capacity(boot_n.to_u64())
+    for _ in 0..boot_n {
+        let p = r.u32()?
+        if (boot_pages.len() > 0 && boot_pages[boot_pages.len() - 1] >= p) || !pages.any({ pr => pr.page == p }) {
+            fail FormatError.Layout("a checkpoint's boot page")
+        }
+        boot_pages.push(p)
+    }
+    r.sealed()?
+    if r.at != b.len() {
+        fail FormatError.Layout("bytes past a checkpoint")
+    }
+    let pack: Option<PackRef> = if flags & 1 == 1 { .Some(pack) } else { .None }
+    let crash_pack: Option<PackRef> = if flags & 2 == 2 { .Some(crash_pack) } else { .None }
+    Checkpoint { epoch, seq, end, volume_bytes, pack, crash_pack, pages, boot_pages, segments }
+}
+

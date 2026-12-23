@@ -1,0 +1,106 @@
+namespace fragment.cli.sync.folder
+
+/// Goal: a repo file that does not sync is left alone both ways: never
+/// pulled, and never deleted for being absent from the folder (the
+/// scan skips it). Method: a repo with a dotfile and a node_modules
+/// file; a mirror pass, then another.
+test "repo files that do not sync are left alone" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.md", b"a".to_vec()), (".env.example", b"X=1".to_vec()), ("node_modules/x.js", b"x".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("left-alone")
+            let first = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert first.pulled == ["a.md"]
+            let second = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert second.deleted_remote.is_empty() && second.pushed.is_empty() // {second:?}
+            assert mock.paths("t--k3x9", "main") == [".env.example", "a.md", "node_modules/x.js"]
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+/// Goal: a listing's path that is not a repo path writes nothing,
+/// anywhere (the audit's M5: an absolute path joined onto the folder
+/// replaced it). Method: a repo seeded past the cell, as a storage
+/// token's commit is, with an absolute path to a file outside the
+/// folder, a `..` path, and a good file; a mirror pass, then another.
+/// A file in the folder whose name is no repo path is not pushed.
+test "a listing path that is not a repo path writes nothing" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let outside = fragment.cli.sync.tests.tmpdir("escape-target")
+            let planted = paths.join(outside, "planted.txt")
+            let planted_path = "${planted}"
+            assert planted_path.starts_with("/")
+            mock.seed_repo("t--k3x9", [("a.md", b"a".to_vec()), (planted_path.clone(), b"owned".to_vec()), ("../escaped.txt", b"owned".to_vec()), ("sub/../../up.txt", b"owned".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("escape")
+            files.write(paths.join(dir, "back\\slash.md"), b"local")?
+            let first = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert first.pulled == ["a.md"]
+            assert first.pushed.is_empty() // a name that is no repo path is not pushed: {first:?}
+            assert !files.exists(planted) // nothing is written at an absolute path
+            assert !files.exists(paths.join(dir, "../escaped.txt")) && !files.exists(paths.join(dir, "../up.txt")) // nothing is written above the folder
+            let refused = first.refused.clone()
+            refused.sort()
+            assert refused.len() == 4 // {refused:?}
+            for (named, path) in seq.zip(refused, ["\"../escaped.txt\"", "${base.quoted(planted_path)}", "\"back\\\\slash.md\"", "\"sub/../../up.txt\""]) {
+                assert named.starts_with(path) // {named} names {path}
+            }
+            let second = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert second.pulled.is_empty() && second.pushed.is_empty() && second.deleted_remote.is_empty() // {second:?}
+            assert second.refused.len() == 4 // refused again, each pass
+            assert mock.paths("t--k3x9", "main").len() == 4 // the repo is left as it was
+            let _ = try files.remove_dir_all(dir)
+            let _ = try files.remove_dir_all(outside)
+        })
+    }
+}
+
+/// Goal: a repo path is never written through a symlinked folder in
+/// the sync folder (a folder `cfg` linked to `~/.config`: the path is
+/// under the folder as a string, its bytes would not be). Method: a
+/// link to a folder outside, a repo file beneath it and one beside it;
+/// a mirror pass, then another.
+test "nothing is written through a symlinked folder" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.md", b"a".to_vec()), ("cfg/fish/config.fish", b"owned".to_vec()), ("cfg/top.txt", b"owned".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("through-link")
+            let outside = fragment.cli.sync.tests.tmpdir("through-link-target")
+            files.symlink(outside, paths.join(dir, "cfg"))?
+            let first = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert first.pulled == ["a.md"] // {first:?}
+            assert !files.exists(paths.join(outside, "fish/config.fish")) && !files.exists(paths.join(outside, "top.txt")) // nothing is written through the link
+            assert files.read_dir(outside)?.len() == 0 // the folder outside is left as it was
+            assert first.refused.len() == 2 // {:?}
+            assert first.refused.all({ r => r.contains("is a symlink") }) // {:?}
+            let second = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert second.pushed.is_empty() && second.deleted_remote.is_empty() && second.pulled.is_empty() // the repo's files are left alone: {second:?}
+            assert mock.paths("t--k3x9", "main").len() == 3
+            let _ = try files.remove_dir_all(dir)
+            let _ = try files.remove_dir_all(outside)
+        })
+    }
+}
+
+/// Goal: a blob's bytes keep their place at the gate until they are
+/// written and dropped, however many files a pull fetches at once.
+/// Method: land a pointer's bytes and a plain file's, reading the
+/// gate from inside the write. (With the place let go once the bytes
+/// arrived, as a317d948 did, the write sees none: checked.)
+test "a blobs gate is held until its bytes are written" {
+    provide { fcli.Host } {
+        let gate = fragment.cli.sync.at_once.Gate.new(fragment.cli.sync.at_once.BLOB_TRANSFERS_AT_ONCE)
+        defer { gate.free() }
+        let pointer = std.bytes.of_str(fragment.core.blob.pointer(std.text.repeat("a", 64), 2 * 1024 * 1024))
+        let (sha, (len, held)) = land(gate, pointer, { move _ => .Ok(seq.repeat(7u8, 16)) }, { bytes => .Ok((bytes.len(), gate.held())) })?
+        assert (len, held) == (16, 1) // a place is held through a blob's write
+        assert sha == fragment.core.blob.sha256_hex([7u8; 16]) // the hash is the blob's bytes'
+        assert gate.held() == 0 // and let go after
+        let (_, held) = land(gate, b"plain".to_vec(), { move git => .Ok(git) }, { _ => .Ok(gate.held()) })?
+        assert held == 0 // a plain file takes no place
+    }
+}

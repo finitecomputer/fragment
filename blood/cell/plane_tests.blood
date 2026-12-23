@@ -1,0 +1,27 @@
+/// What of the installed code's rows is read without its runtime: `blood test cell -k "plane:"`.
+namespace fragment.cell.plane
+
+priv fn a_channel(read: str, post: Option<str>, from: Option<str>, listed: (Option<str>, Option<str>), newest: Option<str>) -> ChannelRow {
+    ChannelRow { channel: "chat", read: read.clone(), post: post.clone(), signed_in: 1, from_kind: from.clone(), listed_kinds: listed.0.clone(), listed_fields: listed.1.clone(), newest_kinds: newest.clone() }
+}
+
+test "plane: an installed channel is read back whole, or is corruption" {
+    let (name, decl) = channel_decl(a_channel("viewer", .Some("editor"), .Some("person"), (.Some(r#"["message"]"#), .Some(r#"["title"]"#)), .Some(r#"["status"]"#)))?
+    assert name == "chat" && decl.read == fragment.proto.Role.Viewer && decl.post == .Some(fragment.proto.Role.Editor) && decl.signed_in
+    assert decl.from == .Some(fragment.proto.IdentityKind.Person) && decl.newest == ["status"]
+    assert decl.listed is .Some(l) && l.kinds == ["message"] && l.fields == ["title"]
+    let plain = channel_decl(a_channel("public", .None, .None, (.None, .None), .None))?.1
+    assert plain.post.is_none() && plain.listed.is_none() && plain.newest.is_empty()
+    let bad = [
+        a_channel("wat", .None, .None, (.None, .None), .None),
+        a_channel("public", .Some("wat"), .None, (.None, .None), .None),
+        a_channel("public", .None, .Some("wat"), (.None, .None), .None),
+        a_channel("public", .None, .None, (.Some(r#"["message"]"#), .None), .None),
+        a_channel("public", .None, .None, (.Some("[]"), .Some("[]")), .None),
+        a_channel("public", .None, .None, (.None, .None), .Some("[]")),
+        a_channel("public", .None, .None, (.None, .None), .Some("x")),
+    ]
+    for row in bad {
+        assert (try channel_decl(row)) is .Err(e) && e.message().starts_with("the installed code's channel chat does not decode: ")
+    }
+}

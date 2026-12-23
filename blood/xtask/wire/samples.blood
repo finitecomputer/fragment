@@ -1,0 +1,377 @@
+/// The samples the default checker reads: the least instance of a schema,
+/// and each field with a default or a forbidding, as a probe of it.
+namespace fragment.xtask.wire.defaults
+
+fn has(v: std.json.Value, key: str) -> bool {
+    js.members(v).any({ m => m.0 == key })
+}
+
+/// `o` with one member more, or another value for it.
+fn with(o: std.json.Value, key: str, v: std.json.Value) -> std.json.Value {
+    let out = o.clone()
+    js.put(mut out, key, v.clone())
+    out
+}
+
+fn without(o: std.json.Value, key: str) -> std.json.Value {
+    js.obj(seq.keep(js.members(o), { m => m.0 != key }))
+}
+
+/// `a`, and `b`'s members over it.
+fn over(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let out = if a is .Object { .. } { a.clone() } else { js.obj([]) }
+    for (k, v) in js.members(b) { js.put(mut out, k, v.clone()) }
+    out
+}
+
+fn is_false(s: std.json.Value) -> bool {
+    s is .Bool { value: false }
+}
+
+/// A component's name, as `$ref` names it.
+priv fn component(r: str) -> str fails { base.Oops } {
+    (try r.strip_prefix(fragment.xtask.wire.openapi.COMPONENTS)).ok() ?? fail base.oops("$r names a component")
+}
+
+priv fn target(r: str, defs: std.json.Value) -> std.json.Value fails { base.Oops } {
+    let name = component(r)?
+    if !has(defs, name) { fail base.oops("$name is a component") }
+    js.at(defs, name)
+}
+
+priv fn types(m: std.json.Value) -> Vec<str> {
+    match js.at(m, "type") {
+        .Str { value: t } => [t],
+        .List { .. } => seq.filter_map(js.items(js.at(m, "type")), { t => t.as_str() }),
+        _ => [],
+    }
+}
+
+fn branches(m: std.json.Value) -> Option<Vec<std.json.Value>> {
+    js.array(if has(m, "oneOf") { js.at(m, "oneOf") } else { js.at(m, "anyOf") })
+}
+
+fn is_null(s: std.json.Value) -> bool {
+    js.word(s, "type") == "null"
+}
+
+fn required(m: std.json.Value) -> Vec<str> {
+    seq.filter_map(js.items(js.at(m, "required")), { r => r.as_str() })
+}
+
+/// An object schema: one with fields, or a condition's requirements.
+fn objectish(m: std.json.Value) -> bool {
+    has(m, "properties") || has(m, "required") || (seq.has(types(m), "object") && !(js.at(m, "additionalProperties") is .Object { .. }))
+}
+
+priv fn deep(depth: u64) fails { base.Oops } {
+    if depth > DEPTH_MAX { fail base.oops("a sample nested past $DEPTH_MAX") }
+}
+
+/// The least instance `s` asks for.
+fn sample(s: std.json.Value, defs: std.json.Value, depth: u64) -> std.json.Value fails { base.Oops } {
+    deep(depth)?
+    if !(s is .Object { .. }) { return std.json.Value.Null }
+    if seq.first(js.items(js.at(s, "examples"))) is .Some(example) { return example }
+    if has(s, "const") { return js.at(s, "const") }
+    if seq.first(js.items(js.at(s, "enum"))) is .Some(first) { return first }
+    if seq.has(types(s), "null") { return std.json.Value.Null }
+    if objectish(s) { return sample_object(s, defs, depth)? }
+    if js.at(s, "$$ref").as_str() is .Some(r) { return sample(target(r, defs)?, defs, depth + 1)? }
+    if branches(s) is .Some(bs) {
+        if bs.any({ b => is_null(b) }) { return std.json.Value.Null }
+        return sample(seq.first(bs) ?? fail base.oops("a union has a branch"), defs, depth + 1)?
+    }
+    match seq.first(types(s)) ?? "" {
+        "array" => js.list([]),
+        "object" => js.obj([]),
+        "string" => js.text("x"),
+        "integer" => {
+            let lo = js.at(s, "minimum").as_i64() ?? 0
+            let least = if lo < 0 { 0i64 } else { lo }
+            js.of(match js.at(s, "maximum").as_i64() { .Some(hi) if hi < least => hi, _ => least })
+        }
+        "number" => js.of(0.0f64),
+        "boolean" => js.yes(false),
+        _ => std.json.Value.Null,
+    }
+}
+
+fn sample_object(m: std.json.Value, defs: std.json.Value, depth: u64) -> std.json.Value fails { base.Oops } {
+    let obj = js.obj([])
+    if js.at(m, "$$ref").as_str() is .Some(r) {
+        let s = sample(target(r, defs)?, defs, depth + 1)?
+        if s is .Object { .. } { obj = s }
+    }
+    let props = js.at(m, "properties")
+    for name in required(m) {
+        let s = if has(props, name) { js.at(props, name) } else { js.yes(true) }
+        js.put(mut obj, name, sample(s, defs, depth + 1)?)
+    }
+    if (branches(m) ?? []).len() > 0 {
+        let first = (branches(m) ?? [])[0]
+        return leaves(obj, first, props, defs, depth + 1)?[0].clone()
+    }
+    obj
+}
+
+/// A condition branch's requirements laid on a sample of its object, once
+/// for each branch nested in it, to its leaves: a sample per context, one at
+/// the least.
+fn leaves(base_obj: std.json.Value, b: std.json.Value, parent: std.json.Value, defs: std.json.Value, depth: u64) -> Vec<std.json.Value> fails { base.Oops } {
+    deep(depth)?
+    let obj = base_obj.clone()
+    let own = js.at(b, "properties")
+    for name in required(b) {
+        let s = if has(own, name) && !is_false(js.at(own, name)) { js.at(own, name) } else if has(parent, name) { js.at(parent, name) } else { js.yes(true) }
+        js.put(mut obj, name, sample(s, defs, depth + 1)?)
+    }
+    for (name, s) in js.members(own) {
+        if has(s, "const") || has(s, "enum") { js.put(mut obj, name, sample(s, defs, depth + 1)?) }
+    }
+    let .Some(inner) = branches(b) else { return [obj] }
+    let merged = over(parent, own)
+    let all: Vec<std.json.Value> = []
+    for i in inner { all.append_move(leaves(obj, i, merged, defs, depth + 1)?) }
+    if all.is_empty() { fail base.oops("a union has a branch") }
+    all
+}
+
+/// The kinds of JSON value a schema admits: none for any JSON.
+fn admitted(s: std.json.Value, defs: std.json.Value, depth: u64) -> Option<Vec<str>> fails { base.Oops } {
+    if depth > DEPTH_MAX { fail base.oops("a schema nested past $DEPTH_MAX") }
+    if !(s is .Object { .. }) { return if is_false(s) { .Some([]) } else { .None } }
+    if js.at(s, "$$ref").as_str() is .Some(r) && !has(s, "properties") { return admitted(target(r, defs)?, defs, depth + 1)? }
+    let one: Vec<std.json.Value> = if has(s, "const") { [js.at(s, "const")] } else { [] }
+    let values = seq.joined(one, js.items(js.at(s, "enum")))
+    if !values.is_empty() { return .Some(seq.map(values, { v => kind_of(v) })) }
+    if !has(s, "properties") && !has(s, "type") && branches(s) is .Some(bs) {
+        let all: Vec<str> = []
+        for b in bs {
+            match admitted(b, defs, depth + 1)? {
+                .Some(k) => all.append_cloned(k),
+                .None => return .None,
+            }
+        }
+        return .Some(all)
+    }
+    let kinds: sorted.Set<str> = sorted.Set.new()
+    for t in types(s) {
+        if t is "null" | "boolean" | "integer" | "number" | "string" | "array" | "object" { let _ = kinds.insert(t.clone()) }
+        if t == "number" { let _ = kinds.insert("integer") }
+    }
+    if has(s, "properties") || has(s, "required") || has(s, "additionalProperties") { let _ = kinds.insert("object") }
+    if has(s, "items") { let _ = kinds.insert("array") }
+    if kinds.is_empty() || kinds.len() >= 7 { .None } else { .Some(kinds.list()) }
+}
+
+fn kind_of(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => if v.as_i64().is_some() || v.as_u64().is_some() { "integer" } else { "number" },
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+/// One value of each kind of JSON.
+fn every_kind() -> Vec<std.json.Value> {
+    [std.json.Value.Null, js.yes(true), js.of(0u64), js.of(1.5f64), js.text("x"), js.list([]), js.obj([])]
+}
+
+/// Whether a sample reads a field it sets to these: a value of a kind the
+/// field's schema does not admit, else, any JSON, one of each kind.
+priv fn reach_of(ctx: std.json.Value, name: str, field: std.json.Value, defs: std.json.Value) -> Reach fails { base.Oops } {
+    let any = Reach.Apart { samples: seq.map(every_kind(), { v => with(ctx, name, v) }) }
+    let .Some(kinds) = admitted(field, defs, 0)? else { return any }
+    let tried: Vec<std.json.Value> = [js.of(1.5f64), js.text("~a value of another kind~"), js.yes(true), js.list([]), js.obj([]), std.json.Value.Null]
+    match seq.find(tried, { v => !seq.has(kinds, kind_of(v)) }) {
+        .Some(v) => Reach.Refused { sample: with(ctx, name, v) },
+        .None => any,
+    }
+}
+
+/// Where a walk of probes is: how deep, the components on its path, and
+/// the controls it makes probes for.
+priv struct Walk {
+    priv depth: u64,
+    priv components: Vec<str>,
+    priv controls: Controls,
+    priv defs: std.json.Value,
+}
+
+/// Each optional field with a default, and each a condition forbids,
+/// under `s`, as a probe of a sample of `s`; `site` is the lock's name of
+/// the shape `s` is (a component, a branch `X.<tag>` or `X.#<i>`, a
+/// field's inline shape `X.f`), so each probe names the lock's field.
+fn probes(mut me: Walk, s: std.json.Value, site: str) -> Vec<Probe> fails { base.Oops } {
+    if !(s is .Object { .. }) { return [] }
+    if me.depth >= DEPTH_MAX {
+        fail base.oops("$site: nested past $DEPTH_MAX, deeper than the default checker reads (xtask/src/wire/defaults.rs)")
+    }
+    me.depth += 1
+    let found = try me.probes_of(s, site)
+    me.depth -= 1
+    found?
+}
+
+/// `probes` of a component by its reference, unless it is already on the
+/// path (a recursive type, held where first met).
+priv fn Walk.probes_ref(mut me: Walk, r: str) -> Vec<Probe> fails { base.Oops } {
+    let name = component(r)?
+    if seq.has(me.components, name) { return [] }
+    let schema = target(r, me.defs)?
+    me.components.push(name)
+    let found = try probes(mut me, schema, component(r)?)
+    let _ = me.components.try_pop()
+    found?
+}
+
+/// Whether a condition branch lets `field` be left out: it does not
+/// require it (one that forbids it is held as a forbidding).
+priv fn permits_absence(b: std.json.Value, field: str) -> bool {
+    !seq.has(required(b), field)
+}
+
+/// A branch's key in the lock: its tag's value, else its place.
+priv fn branch_key(b: std.json.Value, tag: Option<str>, i: u64) -> str {
+    match tag { .Some(t) => fragment.xtask.wire.lock.tag_value(b, t) ?? "#$i", .None => "#$i" }
+}
+
+priv fn Walk.probes_of(mut me: Walk, m: std.json.Value, site: str) -> Vec<Probe> fails { base.Oops } {
+    if objectish(m) { return me.object(m, site)? }
+    if js.at(m, "$$ref").as_str() is .Some(r) { return me.probes_ref(r)? }
+    let out: Vec<Probe> = []
+    if branches(m) is .Some(bs) {
+        let nullable = bs.len() == 2 && bs.any({ b => is_null(b) })
+        let tag = fragment.xtask.wire.lock.tag_of(bs)
+        for i in 0..bs.len() {
+            if is_null(bs[i]) { continue }
+            let at = if nullable { site.clone() } else { "$site.${branch_key(bs[i], tag, i)}" }
+            out.append_move(probes(mut me, bs[i], at)?)
+        }
+        return out
+    }
+    if has(m, "items") {
+        for p in probes(mut me, js.at(m, "items"), "$site.item")? { out.push(lifted(p, "[].${p.path}", { v => js.list([v.clone()]) })) }
+    }
+    if js.at(m, "additionalProperties") is .Object { .. } {
+        for p in probes(mut me, js.at(m, "additionalProperties"), "$site.value")? { out.push(lifted(p, "{}.${p.path}", { v => js.obj([("k", v.clone())]) })) }
+    }
+    out
+}
+
+/// An object being probed: its schema, the lock's name of it, and a sample.
+priv struct Shape {
+    priv m: std.json.Value,
+    priv site: str,
+    priv sample: std.json.Value,
+    priv props: std.json.Value,
+}
+
+/// A sample of the object as a condition branch beside it has it, in each
+/// context nested in it.
+priv fn Walk.in_branch(me: Walk, o: Shape, b: std.json.Value) -> Vec<std.json.Value> fails { base.Oops } {
+    let asked = required(o.m)
+    let least = js.obj(seq.keep(js.members(o.sample), { f => seq.has(asked, f.0) }))
+    leaves(least, b, o.props, me.defs, me.depth + 1)?
+}
+
+priv fn Walk.object(mut me: Walk, m: std.json.Value, site: str) -> Vec<Probe> fails { base.Oops } {
+    let o = Shape { m: m.clone(), site: site.clone(), sample: sample_object(m, me.defs, me.depth)?, props: js.at(m, "properties") }
+    let out: Vec<Probe> = []
+    for (name, ps) in js.members(o.props) {
+        out.append_move(me.own_default(o, name, ps)?)
+        for p in probes(mut me, ps, "$site.$name")? { out.push(lifted(p, "$name.${p.path}", { v => with(o.sample, name, v) })) }
+    }
+    // what it extends, its own fields beside each probe of it
+    if js.at(m, "$$ref").as_str() is .Some(r) {
+        let own = js.obj(seq.keep(js.members(o.sample), { f => has(o.props, f.0) }))
+        for p in me.probes_ref(r)? { out.push(lifted(p, p.path, { v => over(v, own) })) }
+    }
+    if branches(m) is .Some(bs) { out.append_move(me.conditions(o, bs)?) }
+    out
+}
+
+/// An object's own field with a default: a probe of each context it may be
+/// left out in.
+priv fn Walk.own_default(mut me: Walk, o: Shape, name: str, ps: std.json.Value) -> Vec<Probe> fails { base.Oops } {
+    if seq.has(required(o.m), name) || !has(ps, "default") { return [] }
+    let default = js.at(ps, "default")
+    // left out wherever a branch lets it be (D4), whether the branch
+    // names it or tells instances apart by another field: each such
+    // branch's sample, for each may read it its own way
+    let contexts: Vec<std.json.Value> = []
+    match branches(o.m) {
+        .Some(bs) => for b in bs {
+            if !permits_absence(b, name) { continue }
+            // N1: a branch with branches of its own has contexts its first
+            // nested one does not stand for
+            if me.controls.flat_conditions && branches(b).is_some() {
+                fail base.oops("${o.site}.$name: a default its object states once, beside a condition branch with branches of its own: the checker reads it in each branch's context, not in each nested one's, so it is refused; state it in each branch's own fields (xtask/src/wire/defaults.rs)")
+            }
+            contexts.push(me.in_branch(o, b)?[0].clone())
+        },
+        .None => contexts.push(o.sample.clone()),
+    }
+    if !me.controls.every_branch { contexts = seq.first_of(contexts, 1) }
+    let out: Vec<Probe> = []
+    for ctx in contexts {
+        out.push(Probe {
+            claim: Claim.Default { default: default.clone(), without: without(ctx, name), with: with(ctx, name, default), reach: reach_of(ctx, name, ps, me.defs)? },
+            path: name.clone(),
+            site: "${o.site}.$name",
+        })
+    }
+    out
+}
+
+/// Each condition branch's own data, nested shapes and all: each probe
+/// of the branch, read beside the fields of the object it stands in; and
+/// each field it forbids of those its object describes.
+priv fn Walk.conditions(mut me: Walk, o: Shape, bs: [std.json.Value]) -> Vec<Probe> fails { base.Oops } {
+    let out: Vec<Probe> = []
+    let tag = fragment.xtask.wire.lock.tag_of(bs)
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let key = branch_key(b, tag, i)
+        let contexts = me.in_branch(o, b)?
+        let first = contexts[0].clone()
+        for p in probes(mut me, b, "${o.site}.$key")? {
+            let field = match base.split_once(p.path, ".") { .Some((f, _)) => f, .None => p.path.clone() }
+            // a predicate on a field its object describes is no data of its own
+            if has(o.props, field) { continue }
+            out.push(lifted(p, "$key.${p.path}", { v => over(if has(v, field) { first.clone() } else { without(first, field) }, v) }))
+        }
+        for (name, ps) in js.members(js.at(b, "properties")) {
+            if is_false(ps) { out.push(me.forbidding(o, bs, contexts, key, name)?) }
+        }
+    }
+    out
+}
+
+/// A forbidding's probe (F): at a listed site, of a field any JSON, its
+/// branch's every context with the field set to each kind, and a branch
+/// that allows it with the same.
+priv fn Walk.forbidding(me: Walk, o: Shape, bs: [std.json.Value], contexts: [std.json.Value], key: str, name: str) -> Probe fails { base.Oops } {
+    let at = "${o.site}.$key.$name"
+    if me.controls.forbidding_listed && !seq.has(me.controls.forbiddings, at) {
+        fail base.oops("$at: a condition branch forbids it, and the wire holds a forbidding at FORBIDDINGS' sites alone, each a field a reader takes as any JSON and its branch refuses whatever it holds (xtask/src/wire/defaults.rs)")
+    }
+    if !has(o.props, name) { fail base.oops("$at: forbidden, though its object does not describe it") }
+    let described = js.at(o.props, name)
+    if me.controls.field_any_json && admitted(described, me.defs, 0)?.is_some() {
+        fail base.oops("$at: forbidden, though its field is not any JSON (${described.encode()}): a refusal of values tried is no evidence that the branch refuses every value its own reader takes, so only a field any JSON may be forbidden (xtask/src/wire/defaults.rs)")
+    }
+    let allowing = seq.find(bs, { b => !is_false(js.at(js.at(b, "properties"), name)) }) ?? fail base.oops("$at: every branch forbids it, so it cannot be shown read anywhere: give each branch its own fields (xtask/src/wire/defaults.rs)")
+    let allowed = base.must(seq.first(me.in_branch(o, allowing)?), "a branch is made at least once")
+    let held = if me.controls.every_leaf { contexts.to_vec() } else { seq.first_of(contexts, 1) }
+    let trials = seq.flat_map(held, { c => seq.map(every_kind(), { v => with(c, name, v) }) })
+    Probe {
+        claim: Claim.Forbidden { contexts: held, trials, allowing: seq.map(every_kind(), { v => with(allowed, name, v) }) },
+        path: "$key.$name",
+        site: at,
+    }
+}

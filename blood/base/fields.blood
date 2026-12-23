@@ -1,0 +1,335 @@
+/// An object's JSON by hand, a line a field, where `@derive(std.Json)`
+/// cannot say it (a field left out while it is false, a default that is
+/// not its type's):
+///
+///     impl std.Json for Row {
+///         fn to_json(x: Self, mut out: [u8], mut at: u64) {
+///             let o = js.Out.new()
+///             o.field("name", x.name)
+///             o.field_if(x.live, "live", x.live)
+///             o.put(mut out, mut at)
+///         }
+///         fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+///             Row.from_json_at(bytes, mut at, 0)?
+///         }
+///         fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+///             let f = js.fields(bytes, mut at, depth)?
+///             let x = Row { name: f.need("name")?, live: f.or("live", false)? }
+///             f.done()? // only with deny_unknown_fields
+///             x
+///         }
+///         fn absent() -> Self fails { std.json.Bad } {
+///             fail js.missing("an object")
+///         }
+///     }
+namespace js
+
+/// An object being written.
+pub struct Out {
+    priv text: str,
+}
+
+pub fn Out.new() -> Out {
+    Out { text: "" }
+}
+
+pub fn Out.field<T: std.Json>(mut o: Out, key: str, x: T) {
+    o.text.push(if o.text.is_empty() { "{" } else { "," })
+    o.text.push(std.json.encode(key))
+    o.text.push(":")
+    o.text.push(std.json.encode(x))
+}
+
+/// The field only while `when`: `skip_serializing_if`, the other way up.
+pub fn Out.field_if<T: std.Json>(mut o: Out, when: bool, key: str, x: T) {
+    if when {
+        o.field(key, x)
+    }
+}
+
+/// A field whose `text` is already JSON.
+pub fn Out.raw(mut o: Out, key: str, text: str) {
+    o.text.push(if o.text.is_empty() { "{" } else { "," })
+    o.text.push(std.json.encode(key))
+    o.text.push(":")
+    o.text.push(text)
+}
+
+/// The members of another object, after these: `flatten`.
+pub fn Out.flat<T: std.Json>(mut o: Out, x: T) {
+    let whole = std.json.encode(x)
+    base.sure(try whole.strip_prefix("{"), "what is flattened is an object")
+    if whole != "{}" {
+        o.text.push(if o.text.is_empty() { "{" } else { "," })
+        o.text.push(whole[1..whole.len() - 1])
+    }
+}
+
+/// The object's text.
+pub fn Out.text(o: Out) -> str {
+    if o.text.is_empty() { "{}" } else { "${o.text}}" }
+}
+
+/// Writes the object where `to_json` is asked to.
+pub fn Out.put(o: Out, mut out: [u8], mut at: u64) {
+    write(o.text(), mut out, mut at)
+}
+
+/// Puts JSON text into `to_json`'s buffer: what does not fit is counted,
+/// not written, as the trait asks.
+pub fn write(text: str, mut out: [u8], mut at: u64) {
+    for i in 0..text.len() {
+        if at < out.len() {
+            out[at] = text.byte(i)
+        }
+        at += 1
+    }
+}
+
+/// An object being read: each key and its value's text, as it came.
+pub struct In {
+    priv keys: Vec<str>,
+    priv texts: Vec<str>,
+    priv start: u64,
+}
+
+/// Reads the object at `at`, and moves past it.
+pub fn fields(bytes: [u8], mut at: u64, depth: u64) -> In fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    if start >= bytes.len() || bytes[start] != '{' {
+        let here = start
+        fail std.json.Bad { at: start, field: .None, expected: "an object", found: std.json.lex(bytes, mut here) }
+    }
+    if depth >= std.json.MAX_DEPTH {
+        fail std.json.Bad { at: start, field: .None, expected: "JSON nested less deeply", found: .Open }
+    }
+    let keys: Vec<str> = []
+    let texts: Vec<str> = []
+    let i = std.json.skip_ws(bytes, start + 1)
+    let more = !(i < bytes.len() && bytes[i] == '}')
+    while more {
+        i = std.json.skip_ws(bytes, i)
+        keys.push(std.json.get_str(bytes, mut i)?)
+        i = std.json.skip_ws(bytes, i)
+        punct(bytes, i, ':', "a colon")?
+        i += 1
+        texts.push(std.json.raw_value_at(bytes, mut i, depth + 1)?)
+        i = std.json.skip_ws(bytes, i)
+        more = i < bytes.len() && bytes[i] == ','
+        if more {
+            i += 1
+        }
+    }
+    punct(bytes, i, '}', "a comma or the object's end")?
+    at = i + 1
+    In { keys, texts, start }
+}
+
+priv fn punct(bytes: [u8], i: u64, wanted: u8, named: str) fails { std.json.Bad } {
+    if i >= bytes.len() || bytes[i] != wanted {
+        let here = i
+        fail std.json.Bad { at: i, field: .None, expected: named.clone(), found: std.json.lex(bytes, mut here) }
+    }
+}
+
+/// Takes `key`'s text; a repeated key's last, as a map reads it.
+pub fn In.take(mut f: In, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    let i = 0u64
+    while i < f.keys.len() {
+        if f.keys[i] == key {
+            let _ = f.keys.try_remove(i)
+            found = f.texts.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
+    found
+}
+
+/// Takes a field's text. A field given twice is refused, as serde's
+/// structs do.
+pub fn In.once(mut f: In, key: str) -> Option<str> fails { std.json.Bad } {
+    if f.keys.count({ k => k == key }) > 1 {
+        fail std.json.Bad { at: f.start, field: .Some(key.clone()), expected: "duplicate field `$key`", found: .Str }
+    }
+    f.take(key)
+}
+
+/// The value at `key`. Left out, an `Option` is none and the rest is
+/// refused. (A `Value` is `value`'s to read, below.)
+pub fn In.need<T: std.Json>(mut f: In, key: str) -> T fails { std.json.Bad } {
+    match f.once(key)? {
+        .Some(text) => read_at(text, key, f.start)?,
+        .None => std.json.decode<T>("null") catch { _ => fail f.lacks(key) },
+    }
+}
+
+/// The value at `key`, which is there even where its type is an `Option`:
+/// a field with a `deserialize_with` and no `default`.
+pub fn In.said<T: std.Json>(mut f: In, key: str) -> T fails { std.json.Bad } {
+    match f.once(key)? {
+        .Some(text) => read_at(text, key, f.start)?,
+        .None => fail f.lacks(key),
+    }
+}
+
+/// The value at `key`, or `other` where it is left out.
+pub fn In.or<T: std.Json>(mut f: In, key: str, move other: T) -> T fails { std.json.Bad } {
+    match f.once(key)? {
+        .Some(text) => read_at(text, key, f.start)?,
+        .None => other,
+    }
+}
+
+/// The value at `key`, or none where it is left out; a `null` there is
+/// read as a `T` reads it (so refused, or `Some(None)`), never as none.
+pub fn In.given<T: std.Json>(mut f: In, key: str) -> Option<T> fails { std.json.Bad } {
+    match f.once(key)? {
+        .Some(text) => .Some(read_at(text, key, f.start)?),
+        .None => .None,
+    }
+}
+
+/// A `Value` at `key`, as serde_json reads one (`parse`: sorted, its
+/// numbers settled). `value`: refused where it is left out.
+pub fn In.value(mut f: In, key: str) -> std.json.Value fails { std.json.Bad } {
+    f.given_value(key)? ?? fail f.lacks(key)
+}
+
+/// An `Option<Value>`: none where it is left out or null.
+pub fn In.maybe_value(mut f: In, key: str) -> Option<std.json.Value> fails { std.json.Bad } {
+    f.given_value(key)?.filter({ v => !v.is_null() })
+}
+
+/// An `Option<Value>` that keeps a null apart from a field left out.
+pub fn In.given_value(mut f: In, key: str) -> Option<std.json.Value> fails { std.json.Bad } {
+    match f.once(key)? {
+        .Some(text) => .Some(parse(text) catch { e => fail within_field(e, key, f.start) }),
+        .None => .None,
+    }
+}
+
+priv fn In.lacks(f: In, key: str) -> std.json.Bad {
+    std.json.Bad { at: f.start, field: .Some(key.clone()), expected: "missing field `$key`", found: .Missing }
+}
+
+/// Takes the first member named by one of these, as an object of its own:
+/// an enum flattened into the object it is a part of.
+pub fn In.first(mut f: In, keys: [str]) -> Option<str> {
+    let i = f.keys.find_index({ k => seq.has(keys, k) })?
+    let key = f.keys.try_remove(i)?
+    let text = f.texts.try_remove(i)?
+    .Some("{${std.json.encode(key)}:$text}")
+}
+
+/// The one key of an object that has one: the variant an enum's object
+/// names (`{"cron": "0 9 * * *"}`).
+pub fn In.sole(f: In, start: u64) -> str fails { std.json.Bad } {
+    if f.keys.len() != 1 {
+        fail refused(start, "expected an object of one variant")
+    }
+    f.keys[0].clone()
+}
+
+/// What the members no field took read as: a struct flattened into this
+/// object.
+pub fn In.rest<T: std.Json>(f: In) -> T fails { std.json.Bad } {
+    std.json.decode<T>(f.left())?
+}
+
+/// `rest` as serde_json's `Value`.
+pub fn In.rest_value(f: In) -> std.json.Value fails { std.json.Bad } {
+    parse(f.left())?
+}
+
+priv fn In.left(f: In) -> str {
+    let o = Out.new()
+    for i in 0..f.keys.len() {
+        o.raw(f.keys[i], f.texts[i])
+    }
+    o.text()
+}
+
+/// Every member left, its value read as a `T`.
+pub fn In.each<T: std.Json>(f: In) -> Vec<(str, T)> fails { std.json.Bad } {
+    let out: Vec<(str, T)> = []
+    for i in 0..f.keys.len() {
+        out.push((f.keys[i].clone(), read_at<T>(f.texts[i], f.keys[i], f.start)?))
+    }
+    out
+}
+
+/// Refuses what no field took: `deny_unknown_fields`.
+pub fn In.done(f: In) fails { std.json.Bad } {
+    if !f.keys.is_empty() {
+        fail std.json.Bad { at: f.start, field: .Some(f.keys[0].clone()), expected: "unknown field `${f.keys[0]}`", found: .Str }
+    }
+}
+
+priv fn read_at<T: std.Json>(text: str, key: str, start: u64) -> T fails { std.json.Bad } {
+    std.json.decode<T>(text) catch { e => fail within_field(out_of_range(e, text), key, start) }
+}
+
+/// An integer that is none of its field's, in serde's words: "invalid
+/// value: integer `-1`, expected u32".
+priv fn out_of_range(move e: std.json.Bad, text: str) -> std.json.Bad {
+    let digits = (try text.strip_prefix("-")).ok() ?? text.clone()
+    let whole = !digits.is_empty() && std.bytes.of_str(digits).all({ b => std.text.is_ascii_digit(b) })
+    let int = seq.has(["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"], e.expected)
+    if !(e.found is .Number && e.field.is_none() && whole && int) {
+        return e
+    }
+    std.json.Bad { at: e.at, field: .None, expected: "invalid value: integer `$text`, expected ${e.expected}", found: .Str }
+}
+
+priv fn within_field(move e: std.json.Bad, key: str, start: u64) -> std.json.Bad {
+    let named = e.field.is_some() || e.found is .Missing
+    std.json.Bad { at: start, field: if named { e.field } else { .Some(key.clone()) }, expected: e.expected, found: e.found }
+}
+
+/// The field a refusal in words of its own names: none, said so that the
+/// struct it stands in doesn't write its field's name there, which would
+/// read as that field missing.
+priv const OWN_WORDS: str = ""
+
+/// A refusal in words of its own: serde's `Error::custom`.
+pub fn refused(at: u64, says: str) -> std.json.Bad {
+    std.json.Bad { at, field: .Some(OWN_WORDS.clone()), expected: says.clone(), found: .Missing }
+}
+
+/// Why some JSON was refused, in words near serde's: "missing field `a`",
+/// "unknown field `b`", "invalid type: string, expected i64 at `c`", or
+/// `refused`'s own. (serde's name the line and column, an enum's variants
+/// and a type's Rust name; these cannot.)
+pub fn says(e: std.json.Bad) -> str {
+    if e.field == .Some(OWN_WORDS.clone()) {
+        return e.expected.clone()
+    }
+    let at = match e.field { .Some(name) => " at `$name`", .None => "" }
+    let named = match e.field { .Some(name) => " `$name`", .None => "" }
+    match e.expected {
+        "a known field" => return "unknown field$named",
+        "a unique field" => return "duplicate field$named",
+        _ => {}
+    }
+    if e.expected.starts_with("missing field") || e.expected.starts_with("unknown field") || e.expected.starts_with("duplicate field") || e.expected.starts_with("unknown variant") || e.expected.starts_with("invalid value") {
+        return e.expected.clone()
+    }
+    match e.found {
+        .Missing => if e.field.is_some() { "missing field$named" } else { e.expected.clone() },
+        .End => "the JSON ends early: expected ${e.expected}$at",
+        .Other | .Close | .CloseList | .Comma | .Colon => "not JSON: expected ${e.expected}$at",
+        .Open => "invalid type: map, expected ${e.expected}$at",
+        .OpenList => "invalid type: sequence, expected ${e.expected}$at",
+        .Str => "invalid type: string, expected ${e.expected}$at",
+        .Number => "invalid type: number, expected ${e.expected}$at",
+        .True | .False => "invalid type: boolean, expected ${e.expected}$at",
+        .Null => "invalid type: null, expected ${e.expected}$at",
+    }
+}
+
+/// What `absent()` fails with for a value that has no default.
+pub fn missing(what: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: what.clone(), found: .Missing }
+}

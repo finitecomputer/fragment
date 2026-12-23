@@ -1,0 +1,1722 @@
+/// Membership is live cell state (docs/MODEL.md): members, invites,
+/// visibility, and the share link's token live in the supervisor, change in
+/// one transaction, and take effect on the next request. Only the owner
+/// changes them, or their own agent sharing for them (Paul, 2026-10-04:
+/// `permit::agent_shares`, decided here from the owner's share whatever
+/// the router let through); a member may leave. Every change names who
+/// made it (`Actor`): an agent's names the agent and the owner it acted
+/// for, in the events, and the agent in members' `added_by` and invites'
+/// `created_by`, so its owner sees what it shared.
+///
+/// Members are identities (npubs); a request may name one by a key, which
+/// the registry resolves to the identity holding it. An agent member's
+/// owner is recorded beside it: the owner reads what the agent reads
+/// (fragment.rs, `standing`). Kinds and owners never change once
+/// registered, so the copy here cannot go stale. A new agent member's
+/// computer is told it joined, through an outbox of its own (runs_on.rs):
+/// nothing that adds an agent need post `joined` itself.
+///
+/// Each identity's list of fragments is an index in its `Principal` cell.
+/// The fragment is the authority: a change is written here with an outbox
+/// row in the same turn, then delivered (and retried from the alarm). The
+/// owner's row also carries the fragment's sharing (`Sharing`: who may
+/// open it, its members and guests, and the invites waiting), made when
+/// the row is sent: a change to members, invites or visibility sends it
+/// again (`sharing_changed`), so the
+/// platform's page reads the owner's list alone. Every row carries the
+/// fragment's face (its kind and title) and its agents, the first added
+/// first: an install that changes the face, or an agent joining or
+/// leaving, sends every row again (`reindex`). A person's search cursor
+/// (search.rs) follows their row: made with a role, gone without one.
+///
+/// An invite waits on an email (decisions 48 and 63): the registry keeps
+/// it against the email and mails them, and whoever signs in as it
+/// accepts it, which makes them a member here (`claim_invite`), or
+/// declines it (`decline_invite`): an invite makes no one a member without
+/// their yes (`PUT members` adds an identity at once: the API's, by its
+/// key, an agent's above all). A forwarded mail admits no one else: only
+/// someone signed in with the verified email answers it. There are no
+/// bearer invites: an unguessable link is `link` visibility.
+namespace fragment.cell.members
+
+/// What a request for access names (`POST /signin/ask`'s body): the life
+/// its page showed (`FragmentCell::ask_access`).
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct AskedOf {
+    pub life: str,
+}
+
+/// Index changes one flush sends at most, all at once (and a delete, of
+/// its ended life's: ended.rs). Sent one at a time, a fragment of
+/// `MEMBERS_MAX` members took 300 s to tell their lists it was deleted on
+/// the e2e preview (2026-10-06): about 0.3 s a list, each a Principal made
+/// on the spot.
+pub const INDEX_FLUSH_MAX: i64 = 32
+
+/// `agent`, just made by `person` (registered: lib.rs `identities`; or
+/// taken by their computer: computer.rs, once both its agent fragment and
+/// the computer hold it, so its computer hears each join), comes in
+/// beside them wherever they are a member of
+/// someone else's fragment (decision 64: their membership is their
+/// agents'), each fragment asked once, `INDEX_FLUSH_MAX` at a time. Best
+/// effort: one not told keeps it out until its person's next yes there,
+/// said in the log.
+pub fn agent_made(env: worker.Env, person: str, agent: str) needs { worker.Host } {
+    let theirs: Vec<str> = match (try fragment.cell.principal.ask<fragment.proto.FragmentList, fragment.cell.principal.calls.List>(env, person, fragment.cell.principal.calls.List.default())) {
+        .Ok(list) => (list.fragments.filter({ f => (f.role is .Viewer | .Editor) })).map({ f => f.name.clone() }),
+        .Err(e) => return worker.console_error(shape.text(js.obj([("agent-made", shape.of(agent)), ("list", shape.of(person)), ("failed", shape.of(e.code))]))),
+    }
+    let made = fragment.cell.fragment.calls.AgentMade { person: "$person", agent: "$agent" }
+    for round in seq.chunks(theirs, INDEX_FLUSH_MAX.to_u64()) {
+        let told = worker.join_all(round, { f => try fragment.cell.fragment.call<fragment.cell.error.Nothing, fragment.cell.fragment.calls.AgentMade>(env, f, made) })
+        for (f, told) in seq.zip(round, told) {
+            if told is .Err(e) {
+                worker.console_error(shape.text(js.obj([("agent-made", shape.of(agent)), ("fragment", shape.of(f)), ("code", shape.of(e.code))])))
+            }
+        }
+    }
+}
+
+/// Why a chat's own agent (`chat_agent`) keeps its place: the chat is its
+/// conversation, and its replies and steps post there as an editor.
+priv const CHAT_AGENT_STAYS: str = "it is this chat's own agent, whose replies and steps make the chat: it is not removed (archive or delete the chat instead)"
+priv const CHAT_AGENT_STAYS_EDITOR: str = "it is this chat's own agent, whose replies and steps post there as an editor: it stays one (archive or delete the chat instead)"
+
+/// An invite to someone in it already is refused: their role changes with
+/// `PUT members` (the share sheet's list, `fragment members role`).
+priv fn already_in(email: str, role: fragment.proto.Role) -> str {
+    match role {
+        .Owner => "$email owns it",
+        _ => "$email is in it already, as ${if role == fragment.proto.Role.Editor { "an editor" } else { "a viewer" }}: a role changes with PUT members/$email (`fragment members role`), not an invite",
+    }
+}
+
+priv fn refusal(actor_is_owner: bool, why: str) -> fragment.cell.error.CellError {
+    if actor_is_owner {
+        fragment.cell.error.CellError.invalid(why)
+    } else {
+        fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, why)
+    }
+}
+
+priv const MEMBER_COLUMNS: str = "principal, role, added_by, added_at, kind, owner"
+
+priv fn member_json(r: std.json.Value) -> fragment.proto.Member fails { fragment.cell.error.CellError } {
+    fragment.proto.Member {
+        principal: fragment.core.npub.display((js.at(r, "principal").as_str().map({ move x => x.clone() }) ?? fail fragment.cell.error.CellError.host("members.principal"))),
+        role: (fragment.proto.Role.parse((js.at(r, "role").as_str().map({ move x => x.clone() }) ?? fail fragment.cell.error.CellError.host("members.role"))) ?? fail fragment.cell.error.CellError.host("members.role")),
+        added_by: fragment.core.npub.display((js.at(r, "added_by").as_str().map({ move x => x.clone() }) ?? fail fragment.cell.error.CellError.host("members.added_by"))),
+        added_at: (js.at(r, "added_at").as_i64() ?? 0),
+        kind: js.at(r, "kind").as_str().and_then({ move x => fragment.proto.IdentityKind.parse(x) }),
+        owner: js.at(r, "owner").as_str().map({ move x => x.clone() }),
+        email: .None,
+        door: .None,
+        lend: .None,
+    }
+}
+
+priv fn opt(v: Option<str>) -> worker.SqlStorageValue {
+    v.bound()
+}
+
+/// Who changes a fragment's sharing in one request, and with what role.
+pub struct Actor {
+    /// A person's `owner` role, as `permit::decide` gives it, or none (a
+    /// member leaving: their own membership); an agent sharing for its
+    /// owner, its owner's role, lent (`permit::agent_shares`).
+    pub role: Option<fragment.proto.Role>,
+    /// Who made the change: members' `added_by`, invites' `created_by`,
+    /// the events' `by`.
+    pub by: str,
+    /// The owner an agent shared for: the events' `for`.
+    pub for_owner: Option<str>,
+}
+
+/// The words a change's summary ends with: an agent's names it and the
+/// owner it acted for; a person's, nothing (the owner made it).
+priv fn Actor.said(me: Actor) -> str {
+    match me.for_owner {
+        .Some(owner) => ", by ${me.by} (an agent, for $owner)",
+        .None => "",
+    }
+}
+
+/// A change's event data, naming who made it (`by`), and the owner an
+/// agent made it for (`for`).
+priv fn Actor.noted(me: Actor, move data: std.json.Value) -> std.json.Value {
+    assert data.is_object() // an event's data is an object
+    js.put(mut data, "by", shape.of(me.by))
+    if me.for_owner is .Some(owner) {
+        js.put(mut data, "for", shape.of(owner))
+    }
+    data
+}
+
+priv fn invite_json(r: std.json.Value) -> fragment.proto.Invite {
+    fragment.proto.Invite {
+        email: "${(js.at(r, "email").as_str() ?? "")}",
+        role: (js.at(r, "role").as_str().and_then({ move x => fragment.proto.Role.parse(x) }) ?? fragment.proto.Role.Viewer),
+        expires_at: (js.at(r, "expires_at").as_i64() ?? 0),
+        created_by: fragment.core.npub.display((js.at(r, "created_by").as_str() ?? "")),
+    }
+}
+
+/// Records an index change for `principal` (`None` removes them). Runs
+/// in the caller's turn, beside the membership write it mirrors. Their
+/// search cursor follows it (search.rs).
+pub fn fragment.cell.fragment.FragmentCell.index_change(me: fragment.cell.fragment.FragmentCell, principal: str, role: Option<fragment.proto.Role>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let stored = role.map({ move r => r.as_str() }).bound()
+    me.index_rows("SELECT ? AS principal, ? AS role", [principal.bound(), stored])?
+    me.search_follows(principal, role)?
+}
+
+/// Records an index change for each (`principal`, `role`) row that
+/// `rows` selects, all of them at one new version: one statement,
+/// however many (a list orders the changes it takes of one fragment by
+/// version, and each of these is newer than any sent it before).
+priv fn fragment.cell.fragment.FragmentCell.index_rows(me: fragment.cell.fragment.FragmentCell, rows: str, move binds: Vec<worker.SqlStorageValue>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let version: i64 = (me.meta(fragment.cell.fragment.MetaKey.IndexVersion)?.and_then({ move v => nums.read_i64(v) }) ?? 0) + 1
+    me.set_meta(fragment.cell.fragment.MetaKey.IndexVersion, "$version")?
+    let all: Vec<worker.SqlStorageValue> = [worker.SqlStorageValue.Integer(version), worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())]
+    for b in move binds {
+        all.push(b)
+    }
+    me.exec(
+        "INSERT INTO index_outbox (principal, role, version, attempts, next_at) SELECT principal, role, ?, 0, ? FROM ($rows) WHERE true
+             ON CONFLICT (principal) DO UPDATE SET role = excluded.role, version = excluded.version, attempts = 0, next_at = excluded.next_at",
+        all,
+    )?
+    // it goes after the answer (`after_answer`), never left for the
+    // alarm's next pass, which may be a poll away; a request that must
+    // see it taken before it answers flushes in its own turn as well
+    me.listed_moved.set(true)
+    me.later()
+}
+
+/// Its face as kept (`MetaKey::Face`): an untitled app's before any.
+pub fn fragment.cell.fragment.FragmentCell.face_now(me: fragment.cell.fragment.FragmentCell) -> fragment.cell.principal.calls.Face needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (me.meta(fragment.cell.fragment.MetaKey.Face)?.and_then({ move f => (try fragment.cell.json_text<fragment.cell.principal.calls.Face>(f)).ok() }) ?? std.Default.default())
+}
+
+/// What its members' lists show of it (and its agents, read as each
+/// row is sent): its kind, as live's manifest last said; its title and
+/// an agent's role, its own (its making's, its face route's: docs/api.md,
+/// "An agent's name and picture"); an agent's picture, its `avatar.png`
+/// at main (plane.rs `read_picture`), any other's its icon. A change is
+/// sent to every member's list (at most `MEMBERS_MAX`) and its owner's,
+/// as an agent's joining or leaving is.
+pub fn fragment.cell.fragment.FragmentCell.face_is(me: fragment.cell.fragment.FragmentCell, kind: fragment.proto.FragmentKind, title: Option<str>, role: Option<str>, picture: Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // a chat of the release's chat template (its page the platform's
+    // code), whose microphone one yes of its person's lends (principal.rs)
+    let chat_release = (me.meta(fragment.cell.fragment.MetaKey.Blessed)? is .Some(b) && b.starts_with("chat@"))
+    let face = face(kind, title, role, picture, chat_release)
+    if me.meta(fragment.cell.fragment.MetaKey.Face)? == .Some(face.clone()) {
+        return
+    }
+    me.set_meta(fragment.cell.fragment.MetaKey.Face, face)?
+    me.reindex()?
+}
+
+/// `PUT /api/f/{name}/face` (editors and up; a connector's owner
+/// alone): its title, an agent's role, or both (`face::change`), kept
+/// here alone, with no deploy. Each change is an `events` row
+/// (`face.changed`), its history; its lists follow in this request.
+/// With `was`, only while its title is that, or is already the one
+/// asked (a retry whose answer was lost, its role then left as it is):
+/// 409 otherwise. An agent's new title is said in its job first
+/// (`job_says`): a rename refused there changes neither. A write:
+/// refused while its owner's fragments are read-only.
+pub fn fragment.cell.fragment.FragmentCell.face_put(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, body: fragment.proto.FaceChange) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Editor)?
+    // the life it was let in to: a delete, or the name made again,
+    // while it waits ends it (404), never renaming another life
+    let life = me.life()?
+    me.writable()?
+    if body.picture.is_some() {
+        fail fragment.cell.error.CellError.invalid("an agent's picture is its avatar.png")
+    }
+    // one at a time: each reads the job and face the last one left
+    let renaming = me.renaming.lock()
+    defer renaming.release()
+    me.same_life(life, "while it waited to be renamed")?
+    let now = me.face_now()?
+    let (title, role) = fragment.core.face.change(body.title, body.role, now.kind == fragment.proto.FragmentKind.Agent) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+    if body.was is .Some(was) && now.title != .Some(was.clone()) {
+        match title.is_some() && now.title == title {
+            true => role = .None,
+            false => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "its title is no longer ${base.quoted(was)}: nothing was changed"),
+        }
+    }
+    let by = me.caller_id(caller)?
+    let job = now.kind == fragment.proto.FragmentKind.Agent && title.is_some()
+    if job && title is .Some(asked) {
+        me.job_says(by, life, now.title, asked)?
+        me.same_life(life, "while it was renamed")?
+    }
+    let now = me.face_now()?
+    let title: Option<str> = base.either(title, now.title.clone())
+    let role: Option<str> = role ?? now.role.clone()
+    if title != now.title || role != now.role {
+        me.face_is(now.kind, title, role, now.picture)?
+        me.event("face.changed", "its name is ${base.quoted((title ?? ""))}${(role.clone().map({ move r => ", its role ${base.quoted(r)}" }) ?? "")}", js.obj([("title", shape.of(title)), ("role", shape.of(role)), ("by", shape.of(by))]))
+    }
+    // its job says what its face does: no rename of it is in doubt
+    if job {
+        me.del_meta(fragment.cell.fragment.MetaKey.Renaming)?
+    }
+    let shown = me.face_now()?
+    me.flush_index()
+    fragment.cell.json_response.json_response(fragment.proto.FaceChange { title: shown.title, role: shown.role, picture: shown.picture, was: .None })?
+}
+
+/// An agent's job (its `SOUL.md` at main's head, where its computer
+/// reads it) says `asked` where it said its title now, the name its
+/// first job gave it, or that of a rename whose commit's answer was lost
+/// while the job is the one that rename wrote (`MetaKey::Renaming`:
+/// each attempt's name and its job's SHA-256, kept before its commit;
+/// a job that is not what it wrote never says its name for it).
+/// Committed to the repo it read, over the job it read (an edit
+/// meanwhile: 409, nothing renamed). A commit whose answer is lost is
+/// looked for at main's head: there, the rename goes on; not there, it
+/// fails, its attempt kept for the next rename, whatever it asks.
+priv fn fragment.cell.fragment.FragmentCell.job_says(me: fragment.cell.fragment.FragmentCell, by: str, life: i64, title: Option<str>, asked: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(repo) = me.meta(fragment.cell.fragment.MetaKey.Repo)?.filter({ r => !r.is_empty() }) else { return }
+    let cs = me.cs()?
+    let .Some(head) = cs.branch_head(repo, "main")? else { return }
+    // none, or one past what a rename rewrites (or not text): nothing to say
+    let .Some(file) = cs.head(repo, head, fragment.core.face.JOB)?.filter({ f => f.size <= fragment.core.face.JOB_RENAME_MAX_BYTES }) else { return }
+    let .Some(job) = cs.read(repo, head, fragment.core.face.JOB, fragment.core.face.JOB_RENAME_MAX_BYTES)?.and_then({ move b => (try std.text.from_utf8(b)).ok() }) else { return }
+    me.same_life(life, "while it was renamed")?
+    let kept = me.meta(fragment.cell.fragment.MetaKey.Renaming)?
+    // the attempts whose job is the one here: any of them may have landed
+    let tried: Vec<std.json.Value> = (kept.clone().and_then({ move r => (try js.parse(r)).ok() }).and_then({ move v => js.array(v) }) ?? Vec<std.json.Value>.new())
+    let said = std.enc.hex_str(std.crypto.sha256(base.bytes(job)))
+    tried.retain({ t => js.nth(t, 1) == js.text(said) })
+    // its job is the one a lost rename wrote: that rename landed, so its
+    // name is the job's, never the title its face still says; one to
+    // the name asked is done already
+    let landed: Vec<str> = seq.filter_map(tried, { t => js.nth(t, 0).as_str() })
+    let first = seq.some(fragment.core.face.job_first_name(job))
+    let olds: Vec<str> = match landed.is_empty() {
+        true => seq.joined(seq.some(title.clone()), first),
+        false => seq.joined(landed, first),
+    }
+    let done = landed.contains(asked)
+    let .Some(renamed) = fragment.core.face.job_renamed(job, olds, asked).filter({ _ => !done }) else {
+        // nothing to say (a retry's job says it already): served as main
+        // has it, its pin following a commit whose answer was lost
+        if me.pin("main")? != .Some(head) {
+            me.follow_main()?
+        }
+        return
+    }
+    tried.push(js.list([shape.of(asked), shape.of(std.enc.hex_str(std.crypto.sha256(base.bytes(renamed))))]))
+    me.set_meta(fragment.cell.fragment.MetaKey.Renaming, shape.text(js.list(tried)))?
+    let path = base.sure((try fragment.proto.RepoPath.parse(fragment.core.face.JOB)), "its job's path is a repo path")
+    let expect: sorted.Map<str, Option<str>> = sorted.Map.of([(fragment.core.face.JOB.clone(), Option<str>.Some(file.blob_sha.clone()))])
+    let key = "face:$by:${fragment.cell.js.random_hex(16)}"
+    let write = fragment.cell.files.FileWrite { path, bytes: .Some(std.bytes.of_str(renamed.clone())) }
+    match (try me.commit_in(repo, key, [write], expect, "its job, renamed $asked", by, .None, 0)) {
+        .Ok(.Commit(_)) => {},
+        // not written: the attempts it may hold are the ones before
+        .Ok(.Conflict(why)) => {
+            me.same_life(life, "while it was renamed")?
+            match kept {
+                .Some(k) => me.set_meta(fragment.cell.fragment.MetaKey.Renaming, k)?,
+                .None => me.del_meta(fragment.cell.fragment.MetaKey.Renaming)?,
+            }
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "its job changed while it was renamed ($why): nothing was renamed")
+        }
+        .Err(lost) => {
+            let head = base.flat((try cs.branch_head(repo, "main")).ok())
+            let now = match head {
+                .Some(h) => base.flat((try cs.read(repo, h, fragment.core.face.JOB, fragment.core.face.JOB_RENAME_MAX_BYTES)).ok()),
+                .None => Option<Vec<u8>>.None,
+            }
+            if now != .Some(std.bytes.of_str(renamed)) {
+                fail lost
+            }
+            me.same_life(life, "while it was renamed")?
+            me.follow_main()?
+        }
+    }
+}
+
+/// Its `main` pin follows the branch now (a commit whose answer was
+/// lost moved it), else the poll backstop does.
+priv fn fragment.cell.fragment.FragmentCell.follow_main(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if (try me.interpret(["main"])) is .Err(e) {
+        me.event("files.refresh-failed", e.message(), js.obj([]))
+        me.may_lag()?
+    }
+}
+
+/// Every list's row is sent again: its owner's and each member's.
+pub fn fragment.cell.fragment.FragmentCell.reindex(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.reindex_readers(fragment.proto.Role.Public)?
+}
+
+/// The rows of everyone whose role is at least `read` are sent again:
+/// its owner's, and each such member's (a listed record of a channel
+/// they read moved: listed.rs). The others' rows carry nothing of it.
+pub fn fragment.cell.fragment.FragmentCell.reindex_readers(me: fragment.cell.fragment.FragmentCell, read: fragment.proto.Role) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let owner = me.must(fragment.cell.fragment.MetaKey.Owner)?
+    // the roles at least `read`, as rows store them
+    let roles: Vec<str> = seq.keep([fragment.proto.Role.Public, fragment.proto.Role.Viewer, fragment.proto.Role.Editor, fragment.proto.Role.Owner], { r => r >= read }).map({ x => x.as_str() })
+    let roles = shape.text(roles)
+    // its owner's row and each such member's (at most MEMBERS_MAX): one
+    // statement for their changes, one for their search cursors
+    me.index_rows(
+        "SELECT ? AS principal, ? AS role UNION ALL
+         SELECT principal, role FROM members WHERE principal != ? AND role IN (SELECT value FROM json_each(?))",
+        [owner.bound(), fragment.proto.Role.Owner.as_str().bound(), owner.bound(), roles.bound()],
+    )?
+    me.search_follow_rows("principal = ? OR role IN (SELECT value FROM json_each(?))", [owner.bound(), roles.bound()])?
+}
+
+/// Who is in, or who may open it, changed: the owner's row in their
+/// list is sent again, with the sharing as it is when it goes.
+pub fn fragment.cell.fragment.FragmentCell.sharing_changed(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let owner = me.must(fragment.cell.fragment.MetaKey.Owner)?
+    me.index_change(owner, .Some(fragment.proto.Role.Owner))?
+}
+
+/// One index change of a flush: whose, its version, its tries so far, and
+/// what it says (none: a role this release does not know, which waits).
+priv struct Flushed {
+    principal: str,
+    version: i64,
+    attempts: i64,
+    change: Option<fragment.cell.principal.calls.IndexChange>,
+}
+
+/// The sharing now, its visibility as its owner set it.
+priv fn fragment.cell.fragment.FragmentCell.sharing_now(me: fragment.cell.fragment.FragmentCell) -> fragment.proto.Sharing needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let s = me.sharing_counts()?
+    let visibility = me.visibility_as_set()?
+    fragment.proto.Sharing { visibility, ..s }
+}
+
+/// Sends one index change to `principal`'s list, and tells apart why
+/// it was not taken (`fragment_core::ended::list_told`): the list's
+/// refusal, or a failure a later try may pass.
+pub fn fragment.cell.fragment.FragmentCell.tell_index(me: fragment.cell.fragment.FragmentCell, principal: str, change: fragment.cell.principal.calls.IndexChange) needs { worker.Host } fails { fragment.core.ended.Failure } {
+    match (try fragment.cell.principal.ask<fragment.cell.error.Nothing, fragment.cell.principal.calls.IndexChange>(me.env, principal, change)) {
+        .Ok(_) => {},
+        // a list of another release refused it unread (a deploy going out): a later try's
+        .Err(e) if e.release_refused().is_some() => fragment.core.ended.list_told(.None, e.message())?,
+        .Err(e) => fragment.core.ended.list_told(.Some(e.code.status()), e.message())?,
+    }
+}
+
+/// Delivers due index changes to the people's `Principal` cells, at
+/// most `INDEX_FLUSH_MAX` of them, all at once, the newest first: a
+/// request that flushes sends its own change and waits one round,
+/// whatever its members; the alarm sends the rest, a batch a pass. A
+/// failure stays in the outbox with a backoff; the alarm retries it.
+pub fn fragment.cell.fragment.FragmentCell.flush_index(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    let (.Ok(name), .Ok(.Some(incarnation)), .Ok(owner)) = (try me.must(fragment.cell.fragment.MetaKey.Name), try me.meta(fragment.cell.fragment.MetaKey.CreatedAt), try me.must(fragment.cell.fragment.MetaKey.Owner)) else { return }
+    if (try me.search_fence()) is .Err(e) {
+        worker.console_error("$name: its search was not fenced to the channels searched now (${fragment.cell.error.named(e.code)})")
+    }
+    let searched = match (try me.searched_channels()) {
+        .Ok(searched) => searched,
+        .Err(e) => return worker.console_error("$name: its searched channels did not read (${fragment.cell.error.named(e.code)})"),
+    }
+    let agents = match (try me.listed_agents()) {
+        .Ok(agents) => agents,
+        .Err(e) => return worker.console_error("$name: its agents did not read (${fragment.cell.error.named(e.code)})"),
+    }
+    if (try me.listed_fence()) is .Err(e) {
+        worker.console_error("$name: its listed records were not fenced to what its channels list now (${fragment.cell.error.named(e.code)})")
+    }
+    let listed = match (try me.listed_records()) {
+        .Ok(listed) => listed,
+        .Err(e) => return worker.console_error("$name: its listed records did not read (${fragment.cell.error.named(e.code)})"),
+    }
+    let due = (me
+        .rows(
+            "SELECT i.principal, i.role, i.version, i.attempts, j.version AS chat_grant,
+                    (SELECT grant_id FROM chat_departures WHERE principal = i.principal ORDER BY grant_id LIMIT 1) AS departure
+             FROM index_outbox i LEFT JOIN channel_joins j USING (principal) WHERE i.next_at <= ? ORDER BY i.version DESC LIMIT ?",
+            [.Integer(fragment.cell.js.now_ms()), .Integer(INDEX_FLUSH_MAX)],
+        ) ?? Vec<std.json.Value>.new())
+    assert due.len().to_i64() <= INDEX_FLUSH_MAX // a flush sends a bounded batch
+    let incarnation = (nums.read_i64(incarnation) ?? 0)
+    let batch = Vec<Flushed>.with_capacity(due.len())
+    // Across the parallel calls hold at most one search batch of text.
+    // Send the membership change even when its words must wait a turn.
+    let remaining = fragment.proto.limits.SEARCH_BATCH_MAX
+    for row in due {
+        let principal = js.at(row, "principal").as_str() ?? ""
+        let version = (js.at(row, "version").as_i64() ?? 0)
+        let attempts = (js.at(row, "attempts").as_i64() ?? 0)
+        let named = js.at(row, "role").as_str()
+        let role = named.clone().and_then({ move r => fragment.proto.Role.parse(r) })
+        if named is .Some(r) && role.is_none() {
+            // a role this release does not know (a newer one's, read
+            // after a rollback) is never sent as none, which takes the
+            // row away: it waits, as a change its list refused does
+            worker.console_error("$name: $principal's change names a role this release does not know: $r")
+            batch.push(Flushed { principal, version, attempts, change: .None })
+            continue
+        }
+        let change = fragment.cell.principal.calls.IndexChange { role, left: role.is_none(), ..fragment.cell.principal.calls.IndexChange.gone(name.clone(), incarnation, version) }
+        // every row a role names: the channels searched, the
+        // fragment's face and its agents, and the listed records of the
+        // channels its role reads, as they are now
+        if role is .Some(role) {
+            change.searched = .Some(searched.clone())
+            change.listed = fragment.core.listed.for_role(listed, role)
+            // none stored yet (no template, one not blessed, a release
+            // read at its making that failed, nothing installed): the
+            // face a list reads a row without one as, an untitled app,
+            // so its agents are in every row from the first
+            match (try me.meta(fragment.cell.fragment.MetaKey.Face)) {
+                .Ok(stored) => {
+                    let shown = stored.and_then({ move f => (try fragment.cell.json_text<fragment.cell.principal.calls.Face>(f)).ok() }) ?? fragment.cell.principal.calls.Face.default()
+                    if shown.chat_release {
+                        change.chat_grant = js.at(row, "chat_grant").as_i64()
+                    }
+                    shown.agents = agents.clone()
+                    change.face = .Some(shown)
+                }
+                .Err(e) => worker.console_error("$name: its face did not read (${fragment.cell.error.named(e.code)})"),
+            }
+            // the owner's row: the sharing now, which no later change
+            // undoes (a later one sends a newer version, made after it),
+            // its visibility as its owner set it, which the list serves
+            // as the deployment does (principal.rs `listed`): a row sent
+            // while a home's FRAGMENT_SHARING held stays right once it is
+            // unset
+            if fragment.core.permit.owner_is(principal, owner) {
+                match (try me.sharing_now()) {
+                    .Ok(sharing) => change.sharing = .Some(sharing),
+                    .Err(e) => worker.console_error("$name: its sharing did not read (${fragment.cell.error.named(e.code)})"),
+                }
+            }
+        }
+        if js.at(row, "departure").as_i64() is .Some(grant) && remaining > 0 {
+            match (try me.typed<fragment.cell.principal.calls.SearchEntry>(
+                "SELECT n, channel, seq, at, text, subject FROM chat_departures d JOIN search_log l ON l.n BETWEEN d.first_n AND d.last_n
+                 WHERE d.grant_id = ? AND l.channel = 'chat' ORDER BY l.n LIMIT ?",
+                [.Integer(grant), .Integer(remaining.to_i64())],
+            )) {
+                .Ok(entries) => {
+                    remaining -= entries.len()
+                    change.departure = .Some(fragment.cell.principal.calls.ChatDeparture { grant, entries })
+                }
+                .Err(e) => worker.console_error("$name: pending chat messages did not read (${fragment.cell.error.named(e.code)})"),
+            }
+        }
+        batch.push(Flushed { principal, version, attempts, change: .Some(change) })
+    }
+    let delivered = worker.join_all(batch, { row => match row.change {
+        .Some(change) => (try me.tell_index(row.principal, change)).is_ok(),
+        .None => false,
+    } })
+    if base.flat((try me.meta(fragment.cell.fragment.MetaKey.CreatedAt)).ok()).and_then({ move v => nums.read_i64(v) }) != .Some(incarnation) {
+        return
+    }
+    for (row, delivered) in seq.zip(batch, delivered) {
+        let Flushed { principal, version, attempts, change } = row.clone()
+        if delivered {
+            if change.and_then({ move c => c.departure }) is .Some(page) {
+                // A newer index change can already have won at the
+                // recipient. Only advance the version we still own.
+                // No entries means the bounded log aged past this range.
+                let through = seq.last(page.entries).map({ move e => e.n }).bound()
+                let _ = try me.exec(
+                    "UPDATE chat_departures SET first_n = MAX(first_n, COALESCE(?, last_n) + 1)
+                     WHERE grant_id = ? AND EXISTS (SELECT 1 FROM index_outbox WHERE principal = ? AND version = ?)",
+                    [through, .Integer(page.grant), principal.bound(), .Integer(version)],
+                )
+                let _ = try me.exec("DELETE FROM chat_departures WHERE grant_id = ? AND first_n > last_n", [.Integer(page.grant)])
+            }
+            let _ = try me.exec(
+                "DELETE FROM index_outbox WHERE principal = ? AND version = ? AND NOT EXISTS
+                   (SELECT 1 FROM chat_departures WHERE principal = index_outbox.principal)",
+                [principal.bound(), .Integer(version)],
+            )
+        } else {
+            let attempts = attempts + 1
+            let _ = try me.exec(
+                "UPDATE index_outbox SET attempts = ?, next_at = ? WHERE principal = ? AND version = ?",
+                [
+                    .Integer(attempts),
+                    .Integer(fragment.cell.js.now_ms() + fragment.core.backoff.outbox_retry_ms(attempts)),
+                    principal.bound(),
+                    .Integer(version),
+                ],
+            )
+        }
+    }
+    // what the batch left, or did not deliver, is the alarm's; and a
+    // cursor made with a role is due at once: the alarm sends it
+    // (search.rs), after the row it follows is delivered here
+    let left = ((try me.rows("SELECT 1 FROM index_outbox LIMIT 1", [])) is .Ok(r) && !r.is_empty())
+    if left || (base.flat((try me.search_due_at()).ok()) is .Some(at) && at <= fragment.cell.js.now_ms()) {
+        if (try me.schedule()) is .Err(e) {
+            worker.console_error("$name: the alarm was not armed for its index or search outbox (${fragment.cell.error.named(e.code)})")
+        }
+    }
+}
+
+/// Who shares in this request (Paul, 2026-10-04): a person, with the
+/// role `permit::decide` gives them; an agent, with its owner's role when
+/// `permit::agent_shares` lends it, and refused with why (403) when it
+/// does not, and on a connector always (`agents_share`). An agent's own
+/// membership never shares (it is at most `AGENT_ROLE_MAX`). The router refused what it could tell from who
+/// the agent is; this decides again, so a path it read otherwise
+/// gains nothing.
+priv fn fragment.cell.fragment.FragmentCell.sharer(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> Actor needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.name()?
+    let .Some(signed) = caller.signed else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "sign the request")
+    }
+    match signed.identity.kind {
+        .Person => {
+            assert signed.acting_for.is_none() // a person acts as themselves (the router refuses `for` from one)
+            // the owner's role, as `decide` gives it: only an owner shares
+            let (visibility, standing) = (me.visibility()?, me.standing(caller, false)?)
+            let owns = (try fragment.cell.fragment.decide(visibility, standing, fragment.core.permit.Action.Act(fragment.proto.Role.Owner))).ok()
+            Actor { role: owns, by: signed.identity.id.clone(), for_owner: .None }
+        }
+        .Agent => {
+            me.agents_share()?
+            let owner = signed.identity.owner
+            let sharer = fragment.core.permit.Sharer.of(owner, signed.acting_for, signed.identity.held)
+            let share = match owner {
+                .Some(owner) => me.member_role(owner)?,
+                .None => Option<fragment.proto.Role>.None,
+            }
+            match (try fragment.core.permit.agent_shares(sharer, share)) {
+                .Ok(role) => {
+                    assert role == fragment.proto.Role.Owner // an agent shares with its owner's ownership
+                    let owner = base.must(owner.clone(), "an agent that shares acts for its owner")
+                    Actor { role: .Some(role), by: signed.identity.id.clone(), for_owner: .Some(owner) }
+                }
+                .Err(refusal) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, refusal.message()),
+            }
+        }
+    }
+}
+
+/// The owner, or their agent sharing for them: who they are, or 403.
+priv fn fragment.cell.fragment.FragmentCell.require_owner(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> Actor needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let actor = me.sharer(caller)?
+    if actor.role != .Some(fragment.proto.Role.Owner) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the owner does this")
+    }
+    actor
+}
+
+/// Whether `caller` shares it: its owner, or their agent sharing for
+/// them. Only they hold its share link (a member asks its owner).
+pub fn fragment.cell.fragment.FragmentCell.shares(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> bool needs { worker.Host } {
+    ((try me.sharer(caller)) is .Ok(actor) && actor.role == .Some(fragment.proto.Role.Owner))
+}
+
+/// What it is, as its live `fragment.json` last said (an app until it
+/// has; `Other` for a kind a newer release stored, read after a
+/// rollback).
+pub fn fragment.cell.fragment.FragmentCell.kind(me: fragment.cell.fragment.FragmentCell) -> fragment.proto.FragmentKind needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let face: Option<std.json.Value> = me.meta(fragment.cell.fragment.MetaKey.Face)?.and_then({ move f => (try js.parse(f)).ok() })
+    face.map({ move f => face_kind(f) }) ?? fragment.proto.FragmentKind.default()
+}
+
+/// A chat's own agent: its lead, the first agent added, which answers
+/// when no one is named (docs/chat-records.md) and posts its turns and
+/// steps to `work`, which takes editors only. None for anything else.
+priv fn fragment.cell.fragment.FragmentCell.chat_agent(me: fragment.cell.fragment.FragmentCell) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.kind()? != fragment.proto.FragmentKind.Chat {
+        return .None
+    }
+    seq.first(me.listed_agents()?)
+}
+
+/// The identity `who` (an npub or 64 hex: an identity, or a key of
+/// one; or an email: the person who signs in as it) names.
+priv fn fragment.cell.fragment.FragmentCell.named(me: fragment.cell.fragment.FragmentCell, who: str) -> fragment.proto.Identity needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if fragment.core.npub.parse(who).is_none() && !fragment.core.mail.valid_address(who) {
+        fail fragment.cell.error.CellError.invalid("${base.quoted(who)} is not an email, an npub, or a 64-hex key")
+    }
+    fragment.cell.ask_registry<fragment.proto.Identity, fragment.cell.registry.calls.Lookup>(me.env, fragment.cell.registry.calls.Lookup { who: "$who" })?
+}
+
+/// Names for identities, as this fragment's page and code show them
+/// (`__people`, `job.people`): the registry's profiles (a person's
+/// email only for those `emails_of` names), each agent by its agent
+/// fragment's face (share.rs `name_agents`), and each picture an
+/// address on the platform's origin, which a fragment's page loads from
+/// its own.
+pub fn fragment.cell.fragment.FragmentCell.people(me: fragment.cell.fragment.FragmentCell, move ids: Vec<str>, move emails_of: Vec<str>) -> fragment.cell.registry.calls.ProfilesAnswer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let answer = fragment.cell.ask_registry<fragment.cell.registry.calls.ProfilesAnswer, fragment.cell.registry.calls.Profiles>(me.env, fragment.cell.registry.calls.Profiles { ids, emails_of })?
+    fragment.cell.share.name_agents(me.env, mut answer.profiles)
+    let platform = me.cfg.platform()
+    // bounded: the registry answers at most 64 profiles
+    let profiles = answer.profiles.entries_mut()
+    for p in mut profiles {
+        p.1.picture = p.1.picture.clone().map({ move path => "$platform$path" })
+    }
+    answer
+}
+
+/// Which of `ids` are members here: those whose emails a member may
+/// see (docs/cloudflare-v1.md, decision 48). Bounded by the caller's
+/// list (a profile ask is at most `PROFILES_MAX`).
+pub fn fragment.cell.fragment.FragmentCell.members_among(me: fragment.cell.fragment.FragmentCell, ids: [str]) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert ids.len() <= fragment.cell.registry.PROFILES_MAX * 2 // a profile ask is bounded before it reaches here
+    let out = Vec<str>.new()
+    for id in ids {
+        if me.member_role(id)?.is_some() {
+            out.push(id.clone())
+        }
+    }
+    out
+}
+
+/// The API's list (`fragment members list`): to the owner, and their
+/// agent for them, each person by their email too, as the share sheet
+/// shows them (decision 48). A page's (`__members`) and a job's name no
+/// one: they ask `__people` (`job.people`), which decides by who asks.
+pub fn fragment.cell.fragment.FragmentCell.members(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Viewer)?
+    let list = me.member_list()?
+    if me.shares(caller) {
+        // bounded: at most MEMBERS_MAX, asked PROFILES_MAX at a time
+        let people = seq.keep(list.members, { m => m.kind != .Some(fragment.proto.IdentityKind.Agent) }).map({ m => m.principal.clone() })
+        let profiles = fragment.cell.share.profiles(me.env, people)
+        for m in mut list.members {
+            m.email = profiles.get(m.principal).and_then({ move p => p.email })
+        }
+    }
+    // each agent's lend here, to its owner alone (the lend card)
+    if caller.signed is .Some(asker) && asker.identity.kind == fragment.proto.IdentityKind.Person {
+        for m in mut list.members {
+            if m.owner is .Some(o) && fragment.core.permit.owner_is(asker.identity.id, o) {
+                m.lend = .Some(me.lend_of(m.principal)?)
+            }
+        }
+    }
+    fragment.cell.json_response.json_response(list)?
+}
+
+/// What `agent`'s owner lends it here for someone else's ask (its row's
+/// `lend`; one never set, `Lend::DEFAULT`).
+pub fn fragment.cell.fragment.FragmentCell.lend_of(me: fragment.cell.fragment.FragmentCell, agent: str) -> fragment.proto.Lend needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT lend FROM members WHERE principal = ?", [agent.bound()])?
+    match seq.first(rows).and_then({ move r => js.at(r, "lend").as_i64() }) {
+        .None => fragment.proto.Lend.DEFAULT,
+        .Some(bits) => ((try ints.u8(bits)).ok().and_then({ move x => fragment.proto.Lend.from_bits(x) }) ?? fail fragment.cell.error.CellError.host("member $agent's stored lend $bits does not decode")),
+    }
+}
+
+/// `LendOf`: what `agent`'s owner lends it here, for its own fragment
+/// at each use on someone else's ask, with what they allowed that
+/// request once (owner_ask.rs `lent_once`): nothing where `place` is not
+/// this life's own key, or the agent is no member.
+pub fn fragment.cell.fragment.FragmentCell.lend_here(me: fragment.cell.fragment.FragmentCell, asked: fragment.cell.fragment.calls.LendOf) -> fragment.proto.Lend needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.meta(fragment.cell.fragment.MetaKey.Npub)? != .Some(asked.place.clone()) || me.member_role(asked.agent)?.is_none() {
+        return fragment.proto.Lend.NONE
+    }
+    me.lent_once(asked, me.lend_of(asked.agent)?)?
+}
+
+/// `PUT /api/f/<name>/members/<agent>/lend` (the lend card): what of
+/// theirs an agent member's owner lets it use here for someone else's
+/// ask. Its owner's alone, in person: an agent never sets its own (its
+/// grants are its owner's). Answers the lend, as kept.
+pub fn fragment.cell.fragment.FragmentCell.set_lend(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, agent: str, lend: fragment.proto.Lend) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Viewer)?
+    let .Some(asker) = caller.signed.clone().filter({ s => s.in_person() }) else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "an agent's lend is its owner's to set, in person")
+    }
+    let agent = (fragment.core.npub.parse(agent).map({ move k => fragment.core.npub.identity_of(k) }) ?? fail fragment.cell.error.CellError.invalid("${base.quoted(agent)} names no agent (an npub)"))
+    let rows: Vec<Row> = me.typed("SELECT kind, owner FROM members WHERE principal = ?", [agent.bound()])?
+    let .Some(row) = seq.first(rows).filter({ r => r.kind == .Some(fragment.proto.IdentityKind.Agent.as_str()) }) else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "that agent is not in here")
+    }
+    if !(row.owner is .Some(o) && fragment.core.permit.owner_is(asker.identity.id, o)) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "an agent's lend is its owner's to set")
+    }
+    me.writable()?
+    me.exec("UPDATE members SET lend = ? WHERE principal = ?", [.Integer(lend.bits().to_i64()), agent.bound()])?
+    me.event("member.lend", "$agent lent spend ${lend.spend}, accounts ${lend.accounts}", js.obj([("agent", shape.of(agent)), ("spend", shape.of(lend.spend)), ("accounts", shape.of(lend.accounts))]))
+    fragment.cell.json_response.json_response(lend)?
+}
+
+/// Every member, the first added first (a chat's lead is its first
+/// agent): the API's list, and a page's (`__members`, serve.rs). On a
+/// connector bound as an agent's door, that agent's row says which
+/// door, while it is open (`door_member`).
+pub fn fragment.cell.fragment.FragmentCell.member_list(me: fragment.cell.fragment.FragmentCell) -> fragment.proto.MemberList needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT $MEMBER_COLUMNS FROM members ORDER BY added_at, principal", [])?
+    let members = rows.map({ x => member_json(x)? })
+    if me.door_member()? is .Some((identity, door)) {
+        // `find`: the first of them (a principal is one row)
+        if members.find_index({ m => m.principal == identity }) is .Some(i) {
+            members[i].door = .Some(door)
+        }
+    }
+    fragment.proto.MemberList { members }
+}
+
+/// Its agent members as every list's row names them: the first added
+/// first, at most `LISTED_AGENTS_MAX`.
+priv fn fragment.cell.fragment.FragmentCell.listed_agents(me: fragment.cell.fragment.FragmentCell) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows(
+        "SELECT principal FROM members WHERE kind = 'agent' ORDER BY added_at, principal LIMIT ?",
+        [.Integer(fragment.proto.limits.LISTED_AGENTS_MAX.to_i64())],
+    )?
+    seq.filter_map(rows, { r => js.at(r, "principal").as_str() })
+}
+
+/// `adding` new members (a person, and the agents in with them) need
+/// room under `MEMBERS_MAX`; a role change needs none.
+priv fn fragment.cell.fragment.FragmentCell.room_for(me: fragment.cell.fragment.FragmentCell, adding: u64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if adding > 0 && me.count("SELECT COUNT(*) AS n FROM members")? + adding > fragment.proto.limits.MEMBERS_MAX {
+        fail fragment.cell.error.CellError.invalid("a fragment has at most ${fragment.proto.limits.MEMBERS_MAX} members (a person's agents count, in with them)")
+    }
+}
+
+/// A test hook (`ops::test_fragment`): placeholder members until there are
+/// `fill`, so the e2e reaches the member cap without a thousand sign-ins.
+pub fn fragment.cell.fragment.FragmentCell.fill_members(me: fragment.cell.fragment.FragmentCell, fill: u64) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if fill > fragment.proto.limits.MEMBERS_MAX {
+        fail fragment.cell.error.CellError.invalid("fill is at most ${fragment.proto.limits.MEMBERS_MAX}")
+    }
+    let have = me.count("SELECT COUNT(*) AS n FROM members")?
+    // Bounded by MEMBERS_MAX, just checked.
+    for _ in have..fill {
+        me.exec(
+            "INSERT INTO members (principal, role, added_by, added_at, kind) VALUES (?, 'viewer', 'test', ?, 'person')",
+            ["id:e2e-filler-${fragment.cell.js.random_hex(8)}".bound(), .Integer(fragment.cell.js.now_ms())],
+        )?
+    }
+    let now = me.count("SELECT COUNT(*) AS n FROM members")?
+    assert now >= fill && now <= fragment.proto.limits.MEMBERS_MAX // filled to the count asked, within the cap
+    now
+}
+
+pub fn fragment.cell.fragment.FragmentCell.set_member(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, who: str, body: fragment.proto.SetRole) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let actor = me.sharer(caller)?
+    // only the owner (or their agent sharing for them) learns whom a key names
+    if actor.role != .Some(fragment.proto.Role.Owner) {
+        let why = base.must(fragment.core.permit.refuse_set_role(actor.role, .None, body.role), "only the owner manages members")
+        fail refusal(false, why)
+    }
+    // what it waited on, for its client (`Server-Timing`)
+    let laps = fragment.cell.js.Laps.start()
+    let target = me.named(who)?
+    laps.lap("identity")
+    let member = me.put_member(actor, target, body, false, mut laps)?
+    let res = fragment.cell.json_response.json_response(member)?
+    laps.stamp(res) catch { e => fail e.cell() }
+}
+
+/// `who`, one of `owner`'s own agents, or why not (403): what a create
+/// that names its agent asks before it makes anything (fragment.rs
+/// `create`), as `put_member` would refuse anyone else's.
+pub fn fragment.cell.fragment.FragmentCell.own_agent(me: fragment.cell.fragment.FragmentCell, who: str, owner: str) -> fragment.proto.Identity needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let target = me.named(who)?
+    if target.kind != fragment.proto.IdentityKind.Agent || !(target.owner is .Some(o) && fragment.core.permit.owner_is(owner, o)) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a fragment's agent at its making is one of its maker's own: anyone else's joins with its owner, invited once it is made")
+    }
+    target
+}
+
+/// `target`, its owner's own agent (`own_agent`), made an editor as
+/// the fragment is made, in the create's turn: written with its
+/// owner's row and before any await, so no list row of it (the
+/// request's flush, `after_answer`'s, the alarm's) names no agent. Its
+/// rows and its computer's notice are sent as its owner's `PUT
+/// members/{agent}` sends them (`write_member`), the notice once its
+/// template is in (`fragment_core::seed::Stage::joins_wait`).
+pub fn fragment.cell.fragment.FragmentCell.join_own_agent(me: fragment.cell.fragment.FragmentCell, target: fragment.proto.Identity) -> fragment.proto.Member needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let owner = me.must(fragment.cell.fragment.MetaKey.Owner)?
+    let actor = Actor { role: .Some(fragment.proto.Role.Owner), by: owner, for_owner: .None }
+    me.write_member(actor, target, fragment.proto.SetRole { role: fragment.proto.Role.Editor }, false)?
+}
+
+/// A test hook (`ops::test_fragment`'s `member`): `who` made a member,
+/// or their role changed, as its owner would, with no one's yes, so the
+/// e2e shares with people without mailing each an invite to accept.
+pub fn fragment.cell.fragment.FragmentCell.lever_member(me: fragment.cell.fragment.FragmentCell, who: str, role: fragment.proto.Role) -> fragment.proto.Member needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let owner = me.must(fragment.cell.fragment.MetaKey.Owner)?
+    let actor = Actor { role: .Some(fragment.proto.Role.Owner), by: owner, for_owner: .None }
+    let target = me.named(who)?
+    let laps = fragment.cell.js.Laps.start()
+    me.put_member(actor, target, fragment.proto.SetRole { role }, true, mut laps)?
+}
+
+/// `target` made a member at `body`'s role, or their role changed, by
+/// `actor`, the owner or their agent sharing for them. A new member
+/// this way is one of its owner's own agents (decision 63: "I shouldn't
+/// be able to add someone to something and then it just shows up for
+/// them"): anyone else joins by their own yes to an invite, but for a
+/// test's `lever`.
+priv fn fragment.cell.fragment.FragmentCell.put_member(me: fragment.cell.fragment.FragmentCell, actor: Actor, target: fragment.proto.Identity, body: fragment.proto.SetRole, lever: bool, mut laps: fragment.cell.js.Laps) -> fragment.proto.Member needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let member = me.write_member(actor, target, body, lever)?
+    // the agent's list holds this fragment before its computer is told
+    me.flush_index()
+    laps.lap("list")
+    me.flush_joined()
+    laps.lap("joined")
+    member
+}
+
+/// [`Self::put_member`]'s writes, in one turn with no await: the
+/// member's row, its list changes, and an agent's notice queued. Their
+/// sends are the caller's (`put_member`, or a create's own).
+priv fn fragment.cell.fragment.FragmentCell.write_member(me: fragment.cell.fragment.FragmentCell, actor: Actor, target: fragment.proto.Identity, body: fragment.proto.SetRole, lever: bool) -> fragment.proto.Member needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let current = me.member_role(target.id)?
+    if fragment.core.permit.refuse_set_role(actor.role, current, body.role) is .Some(why) {
+        fail refusal(true, why)
+    }
+    let owner = me.must(fragment.cell.fragment.MetaKey.Owner)?
+    let theirs = (target.owner is .Some(o) && fragment.core.permit.owner_is(o, owner))
+    // on an agent's own, no one but its owner's agents comes in or is
+    // raised (alone.rs)
+    if !theirs && !(current is .Some(was) && !(body.role > was)) {
+        me.share_while_alone()?
+    }
+    if current.is_none() && !lever && !theirs {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, match target.kind {
+            .Person => "a person joins by their own yes: invite them by email instead (the share sheet's Add, `fragment members add <name> <email>`), and they are in once they accept it",
+            .Agent => "someone else's agent joins with its owner: invite its owner by email instead (the share sheet's Add, `fragment members add <name> <email>`); once they accept, their agents act there for them",
+        })
+    }
+    me.connector_role(body.role)?
+    if current.is_some() && body.role < fragment.proto.Role.Editor && me.chat_agent()? == .Some(target.id.clone()) {
+        fail refusal(true, CHAT_AGENT_STAYS_EDITOR)
+    }
+    // an agent in with its person holds their role (decision 64)
+    if target.kind == fragment.proto.IdentityKind.Agent && me.entity_of(target.id)?.is_some() {
+        fail refusal(true, "it is in with its person, at their role: change theirs, and it follows")
+    }
+    me.room_for(if current.is_none() { 1u64 } else { 0u64 })?
+    let by = actor.by.clone()
+    let now = fragment.cell.js.now_ms()
+    me.exec(
+        "INSERT INTO members (principal, role, added_by, added_at, kind, owner) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (principal) DO UPDATE SET role = excluded.role",
+        [
+            target.id.bound(),
+            body.role.as_str().bound(),
+            by.bound(),
+            .Integer(now),
+            target.kind.as_str().bound(),
+            opt(target.owner),
+        ],
+    )?
+    let row = me.rows("SELECT $MEMBER_COLUMNS FROM members WHERE principal = ?", [target.id.bound()])?
+    let member = member_json(seq.first(row) ?? fail fragment.cell.error.CellError.host("a member just written is not there"))?
+    me.index_change(target.id, .Some(body.role))?
+    me.sharing_changed()?
+    // a new agent member's computer hears it joined (runs_on.rs), and
+    // every list's row names it; a role change is no join
+    if current.is_none() && target.kind == fragment.proto.IdentityKind.Agent {
+        me.agent_added(target.id, target.owner, now)?
+        me.reindex()?
+    }
+    // sharing with an agent says so: its owner reads what it reads (FIN-11)
+    let summary = match target.owner {
+        .Some(owner) => "${target.id} (an agent) is now ${body.role.as_str()}; its owner $owner reads what it reads",
+        .None => "${target.id} is now ${body.role.as_str()}",
+    }
+    let data = js.obj([
+        ("principal", shape.of(target.id)),
+        ("role", shape.of(body.role)),
+        ("kind", shape.of(target.kind)),
+        ("owner", shape.of(target.owner)),
+    ])
+    me.event("member.set", "$summary${actor.said()}", actor.noted(data))
+    // A socket's role is fixed when it opens, and it answers queries at
+    // that role: a changed role reopens the member's sockets (and their
+    // owner's, who reads through an agent), at the new one.
+    if (current is .Some(was) && was != body.role) {
+        me.reopen_sockets("p:${target.id}", "your role changed")
+        if target.owner is .Some(owner) {
+            me.reopen_sockets("p:$owner", "your agent's role changed")
+        }
+        // a person's agents in with them take their role (decision 64)
+        if target.kind == fragment.proto.IdentityKind.Person && me.entity_of(target.id)?.is_some() {
+            let agents = me.entity_agents(target.id)?
+            me.agents_join(target.id, agents, body.role)?
+        }
+    }
+    member
+}
+
+pub fn fragment.cell.fragment.FragmentCell.remove_member(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, who: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.name()?
+    let mine = me.caller_id(caller)?
+    // a member is removed as it is (`me` is the caller), even one the
+    // registry no longer holds; a key names the identity holding it
+    let target = if who == "me" { mine.clone() } else { me.removed_one(who)? }
+    let is_self = mine == target
+    // an agent leaves on its owner's word alone: someone else who asked
+    // it is not its owner (FIN-720)
+    if is_self && (caller.signed is .Some(s) && s.other_asker().is_some()) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "an agent leaves only on its owner's word, never on someone else's ask")
+    }
+    // leaving is any member's own (a membership, not a role `decide`
+    // gives); removing anyone else is sharing
+    let actor = match is_self {
+        true => Actor { role: me.member_role(mine)?, by: mine.clone(), for_owner: .None },
+        false => me.sharer(caller)?,
+    }
+    let current = me.member_role(target)?
+    if fragment.core.permit.refuse_remove(actor.role, is_self, current) is .Some(why) {
+        fail match current {
+            .None => fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, why),
+            .Some(_) => refusal(actor.role == .Some(fragment.proto.Role.Owner), why),
+        }
+    }
+    // the whole entity goes (decision 64): a person with the agents in
+    // with them, or such an agent with its person and theirs
+    let entity = me.entity_of(target)?
+    let gone: Vec<str> = match entity {
+        .Some(person) => seq.joined([person.clone()], me.entity_agents(person)?),
+        .None => [target.clone()],
+    }
+    // a chat's own agent is not removed by anyone else (it may leave:
+    // its owner's wipe does so, ended.rs)
+    let lead = me.chat_agent()?
+    if !is_self && (lead is .Some(lead) && gone.contains(lead)) {
+        fail refusal(actor.role == .Some(fragment.proto.Role.Owner), CHAT_AGENT_STAYS)
+    }
+    let agents_left = false
+    // bounded: one person and their agents
+    for who in gone {
+        let removed = me.rows("DELETE FROM members WHERE principal = ? RETURNING owner, kind", [who.bound()])?
+        let was = seq.first(removed)
+        if was is .Some(r) && js.at(r, "kind").as_str() == .Some("agent") {
+            agents_left = true
+        }
+        me.listed_left(who)?
+        me.drop_subscriptions(who)?
+        me.drop_pushes(who)?
+        me.agent_removed(who)?
+        me.index_change(who, .None)?
+        me.close_sockets("p:$who", "membership revoked")
+        // an agent's owner who read through it, and has no standing of their own now
+        if was.and_then({ move r => js.at(r, "owner").as_str() }) is .Some(owner) {
+            let still = me.member_role(owner)?.is_some() || !me.rows("SELECT principal FROM members WHERE owner = ? LIMIT 1", [owner.bound()])?.is_empty()
+            if !still {
+                me.close_sockets("p:$owner", "their agent's membership was revoked")
+                me.drop_pushes(owner)?
+            }
+        }
+    }
+    me.sharing_changed()?
+    // every list's row names the agents left
+    if agents_left {
+        me.reindex()?
+    }
+    let principal = fragment.core.npub.display(entity.clone() ?? target.clone())
+    let how = match (is_self, gone.len() > 1) {
+        (true, true) => "left, with their agents",
+        (true, false) => "left",
+        (false, true) => "was removed, with their agents",
+        (false, false) => "was removed",
+    }
+    me.event("member.removed", "$principal $how${actor.said()}", actor.noted(js.obj([("principal", shape.of(principal))])))
+    me.flush_index()
+    fragment.cell.json_response.json_response(js.obj([("ok", js.yes(true)), ("removed", shape.of(fragment.core.npub.display(target)))]))?
+}
+
+/// Drops the invites that ran out: the alarm does at each one's expiry
+/// (`invites_due_at` arms it; fragment.rs `on_alarm`), and every call
+/// that reads them does first. When any went, the owner's list counts
+/// them no more: its row is sent again, the alarm armed to send it (a
+/// call's own flush may send it first). Until then an invite that ran
+/// out was counted on its owner's list, and shown waiting, until some
+/// other change to its sharing.
+pub fn fragment.cell.fragment.FragmentCell.drop_spent_invites(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let gone = me.rows("DELETE FROM invites WHERE expires_at <= ? RETURNING email", [.Integer(now)])?
+    assert gone.len() <= fragment.proto.limits.INVITES_MAX // a fragment holds at most INVITES_MAX invites
+    assert !(me.invites_due_at()? is .Some(at) && !(at > now)) // no invite left has run out
+    if !gone.is_empty() {
+        me.sharing_changed()?
+        me.schedule()?
+    }
+}
+
+/// When the next invite waiting runs out, if one waits (for the alarm).
+pub fn fragment.cell.fragment.FragmentCell.invites_due_at(me: fragment.cell.fragment.FragmentCell) -> Option<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    seq.first(me.rows("SELECT MIN(expires_at) AS at FROM invites", [])?).and_then({ move r => js.at(r, "at").as_i64() })
+}
+
+/// Whether someone signed in may ask for access to it: not in it, nor
+/// is an agent of theirs (they read what it reads), which is 409,
+/// saying so. Their identity.
+priv fn fragment.cell.fragment.FragmentCell.may_ask(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.name()?
+    let .Some(principal) = caller.principal() else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "sign in to ask for access")
+    }
+    let standing = me.standing(caller, false)?
+    if standing.member is .Some(role) {
+        let what = match role {
+            .Owner => "its owner",
+            .Editor => "an editor",
+            .Viewer | .Public => "a viewer",
+        }
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "you are in it already, as $what")
+    }
+    if standing.owns_member_agent {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "an agent of yours is in it: you read what it reads")
+    }
+    principal
+}
+
+/// `GET /signin/asking` (the router's alone: auth/ask.rs, FIN-502):
+/// whether the caller may ask for access to it (`may_ask`), and its
+/// life (its npub), which their request names (`ask_access`).
+pub fn fragment.cell.fragment.FragmentCell.may_ask_route(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.may_ask(caller)?
+    let _ = me.created() catch { _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no such fragment") }
+    fragment.cell.json_response.json_response(js.obj([("may", js.yes(true)), ("life", shape.of(me.must(fragment.cell.fragment.MetaKey.Npub)?))]))?
+}
+
+/// `POST /signin/ask` (the router's alone: auth/ask.rs, FIN-502): the
+/// caller's request for access, sent to the registry from here, while
+/// this life is the fragment's own (its npub, its owner and its title:
+/// registry/asks.rs), so no request names a life that ended before it
+/// went. The registry's answer, as it was. The requester never sees the
+/// owner's identity.
+/// `asked.life` is the life their page showed them (`may_ask_route`): a
+/// name made again since is another fragment, maybe another person's,
+/// and is asked nothing (404), so no one is told their email but the
+/// owner of the life they asked.
+///
+/// It holds the plane's lock until the registry answers, as a step of
+/// its plane does: a delete waits for it, so a request is kept while
+/// its life is the name's, before that life's end forgets its requests
+/// and before any later life's request (registry/asks.rs, `EARLIER`
+/// and `ENDED`: Codex on #1287), however long the registry takes.
+pub fn fragment.cell.fragment.FragmentCell.ask_access(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, asked: AskedOf) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let held = me.plane.lock()
+    defer held.release()
+    let requester = me.may_ask(caller)?
+    let _ = me.created() catch { _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no such fragment") }
+    let got = me.metas([fragment.cell.fragment.MetaKey.Name, fragment.cell.fragment.MetaKey.Npub, fragment.cell.fragment.MetaKey.Owner])?
+    let (name, life, owner) = (got[0].clone(), got[1].clone(), got[2].clone())
+    let (name, life, owner) = match (name, life, owner) {
+        (.Some(name), .Some(life), .Some(owner)) => (name, life, owner),
+        _ => fail fragment.cell.error.CellError.host("a fragment's life names no name, npub or owner"),
+    }
+    if asked.life != life {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "$name was deleted and made again since you opened this page: nothing was asked. Open it again to ask its owner now").because(fragment.proto.Reason.Gone)
+    }
+    let title = me.title()? ?? fragment.cell.share.label(name)
+    let ask = fragment.cell.registry.asks.AskAccess {
+        by: fragment.cell.registry.calls.By.Identity(requester),
+        fragment: name,
+        life,
+        owner: fragment.core.npub.display(owner),
+        title,
+    }
+    fragment.cell.json_response.json_response(fragment.cell.ask_registry<fragment.cell.registry.asks.Asked, fragment.cell.registry.asks.AskAccess>(me.env, ask)?)?
+}
+
+/// Its title as its members' lists show it, if it has one.
+pub fn fragment.cell.fragment.FragmentCell.title(me: fragment.cell.fragment.FragmentCell) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let face: Option<std.json.Value> = me.meta(fragment.cell.fragment.MetaKey.Face)?.and_then({ move f => (try js.parse(f)).ok() })
+    face.and_then({ move f => js.at(f, "title").as_str() }).filter({ t => !t.is_empty() })
+}
+
+/// An agent fragment's role, as its face keeps it (`face`): none for
+/// any other fragment.
+pub fn fragment.cell.fragment.FragmentCell.agent_role(me: fragment.cell.fragment.FragmentCell) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let face: Option<std.json.Value> = me.meta(fragment.cell.fragment.MetaKey.Face)?.and_then({ move f => (try js.parse(f)).ok() })
+    face.and_then({ move f => js.at(f, "role").as_str() })
+}
+
+/// Shares it with whoever signs in as `body.email` (decisions 48 and
+/// 63): the invite waits on the email here, and the registry keeps it
+/// against the email and mails them, for their yes, which makes them a
+/// member (`claim_invite`), whether they sign in as it already or not
+/// yet. Someone in it already is not invited (a role changes with `PUT
+/// members`). It is written before the registry is asked, so a yes
+/// meanwhile meets it, and taken back when the registry refuses (a
+/// day's mails spent, a mail not sent). No event names the email: a
+/// link's viewers read the events.
+pub fn fragment.cell.fragment.FragmentCell.create_invite(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, body: fragment.proto.CreateInvite) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let actor = me.require_owner(caller)?
+    if !(body.role is .Viewer | .Editor) {
+        fail fragment.cell.error.CellError.invalid("an invite grants viewer or editor")
+    }
+    me.connector_role(body.role)?
+    let email = std.text.ascii_lower_str(base.trim(body.email))
+    if !fragment.core.mail.valid_address(email) {
+        fail fragment.cell.error.CellError.invalid("${base.quoted(email)} is not an email")
+    }
+    let name = me.name()?
+    // an invite adds someone; it never changes a member's role
+    match (try me.named(email)) {
+        .Ok(person) => {
+            if me.member_role(person.id)? is .Some(role) {
+                fail fragment.cell.error.CellError.invalid(already_in(email, role))
+            }
+        }
+        .Err(e) if e.code == fragment.proto.ErrorCode.NotFound => {}
+        .Err(e) => fail e,
+    }
+    me.drop_spent_invites()?
+    // none on an agent's own (alone.rs), decided in the write's turn
+    me.share_while_alone()?
+    let before = me.rows("SELECT email, role, expires_at, created_by, created_at FROM invites WHERE email = ?", [email.bound()])?
+    if before.is_empty() && me.count("SELECT COUNT(*) AS n FROM invites")? >= fragment.proto.limits.INVITES_MAX {
+        fail fragment.cell.error.CellError.invalid("a fragment has at most ${fragment.proto.limits.INVITES_MAX} invites waiting")
+    }
+    let now = fragment.cell.js.now_ms()
+    let expires_at = now + fragment.proto.limits.INVITE_TTL_S * 1000
+    me.invite_written(email, body.role.as_str(), expires_at, actor.by, now)?
+    let asked = fragment.cell.registry.calls.InviteEmail {
+        email: email.clone(),
+        fragment: name.clone(),
+        // an agent's mail counts in its owner's day
+        sharer: (actor.for_owner.clone() ?? actor.by.clone()),
+        role: body.role,
+        title: me.title()? ?? fragment.cell.share.label(name),
+        expires_at,
+    }
+    let answer = try fragment.cell.ask_registry<fragment.cell.error.Nothing, fragment.cell.registry.calls.InviteEmail>(me.env, asked)
+    match answer {
+        .Ok(_) => {
+            // the owner's list counts the invites waiting
+            me.sharing_changed()?
+            me.event(
+                "invite.created",
+                "an invite waits on an email, as ${body.role.as_str()}${actor.said()}",
+                actor.noted(js.obj([("role", shape.of(body.role)), ("expiresAt", shape.of(expires_at))])),
+            )
+            me.flush_index()
+            let invite = fragment.proto.Invite { email, role: body.role, expires_at, created_by: actor.by.clone() }
+            fragment.cell.json_response.json_response(fragment.proto.Shared.Invited(invite))?
+        }
+        .Err(e) => {
+            // what this call wrote, unless a yes met it meanwhile
+            me.exec("DELETE FROM invites WHERE email = ? AND created_at = ?", [email.bound(), .Integer(now)])?
+            if seq.first(before) is .Some(was) {
+                me.invite_written(email, js.at(was, "role").as_str() ?? "", js.at(was, "expires_at").as_i64() ?? 0, js.at(was, "created_by").as_str() ?? "", js.at(was, "created_at").as_i64() ?? 0)?
+            }
+            fail e
+        }
+    }
+}
+
+pub fn fragment.cell.fragment.FragmentCell.invites(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.require_owner(caller)?
+    me.drop_spent_invites()?
+    let rows = me.rows("SELECT email, role, expires_at, created_by FROM invites ORDER BY created_at, email", [])?
+    fragment.cell.json_response.json_response(fragment.proto.InviteList { invites: rows.map({ r => invite_json(r) }) })?
+}
+
+pub fn fragment.cell.fragment.FragmentCell.revoke_invite(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, email: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let actor = me.require_owner(caller)?
+    let email = std.text.ascii_lower_str(base.trim(email))
+    me.drop_spent_invites()?
+    if me.rows("SELECT email FROM invites WHERE email = ?", [email.bound()])?.is_empty() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no invite waits on $email")
+    }
+    me.exec("DELETE FROM invites WHERE email = ?", [email.bound()])?
+    // the owner's list counts the invites waiting
+    me.sharing_changed()?
+    me.event("invite.revoked", "an invite was revoked${actor.said()}", actor.noted(js.obj([])))
+    me.flush_index()
+    // and its person sees it no more: a registry that does not hear it
+    // keeps showing it to them until it runs out, or they answer it
+    // (their yes then finds none waiting here, and says it is gone)
+    let forget = fragment.cell.registry.invites.ForgetInvite { email: .Some(email.clone()), fragment: me.name()?, life: .None }
+    if (try fragment.cell.ask_registry<fragment.cell.error.Nothing, fragment.cell.registry.invites.ForgetInvite>(me.env, forget)) is .Err(e) {
+        worker.console_error("${forget.fragment}: its revoked invite was not forgotten by the registry (${fragment.cell.error.named(e.code)})")
+    }
+    fragment.cell.json_response.json_response(js.obj([("ok", js.yes(true)), ("revoked", shape.of(email))]))?
+}
+
+/// An ended life's invites waiting go from their people's sidebars with
+/// it (the registry's, told at its end: delete or wipe), and the
+/// requests for access to that life (`life`, its npub), never a newer
+/// one's. Best effort: a registry that does not hear it shows them
+/// until they run out or are answered (a yes then finds no fragment,
+/// says it is gone, and forgets it), and its requests until they run
+/// out, or the name's next life is asked (registry/asks.rs).
+pub fn fragment.cell.fragment.FragmentCell.forget_invites(me: fragment.cell.fragment.FragmentCell, name: str, life: str) needs { worker.Host } {
+    let forget = fragment.cell.registry.invites.ForgetInvite { email: .None, fragment: name.clone(), life: .Some(life.clone()) }
+    if (try fragment.cell.ask_registry<fragment.cell.error.Nothing, fragment.cell.registry.invites.ForgetInvite>(me.env, forget)) is .Err(e) {
+        worker.console_error("$name: its ended life's invites were not forgotten by the registry (${fragment.cell.error.named(e.code)})")
+    }
+}
+
+/// The invite waiting on `email`, declined by the person who signs in
+/// as it (the registry's `AnswerInvite`, a no): it waits no more, and its
+/// owner's list counts it no more. 404 when none waits. Its event
+/// names no one: they are not in it.
+pub fn fragment.cell.fragment.FragmentCell.decline_invite(me: fragment.cell.fragment.FragmentCell, claim: fragment.cell.fragment.calls.InviteAnswer) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.name()?
+    assert fragment.core.npub.is_identity(claim.identity) // the registry names a person by their npub
+    me.drop_spent_invites()?
+    let gone = me.rows("DELETE FROM invites WHERE email = ? RETURNING role", [claim.email.bound()])?
+    if gone.is_empty() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no invite waits on that email")
+    }
+    me.sharing_changed()?
+    me.event("invite.declined", "an invite was declined", js.obj([]))
+    me.flush_index()
+}
+
+/// The invite waiting on `email`, met by `identity`, a person who signs
+/// in as it and accepted it (the registry's `AnswerInvite`, a yes):
+/// a member at the role it said, added by its maker, and a stronger
+/// role they hold kept; either way it is spent, and its owner's list
+/// counts it no more. 404 when none waits (revoked, expired, or met
+/// already), and the registry forgets it. A full fragment keeps it.
+/// Their agents (`claim.agents`, the registry's) come in with them
+/// (decision 64: `agents_join`), or the claim is refused whole. Answers
+/// the role it left them with, and the life (its key) whose member it
+/// made them, read in the turn that writes it.
+pub fn fragment.cell.fragment.FragmentCell.claim_invite(me: fragment.cell.fragment.FragmentCell, claim: fragment.cell.fragment.calls.InviteAnswer) -> fragment.cell.fragment.calls.Claimed needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.name()?
+    assert fragment.core.npub.is_identity(claim.identity) // the registry names a person by their npub
+    me.drop_spent_invites()?
+    let rows = me.rows("SELECT role, created_by FROM invites WHERE email = ?", [claim.email.bound()])?
+    let .Some(row) = seq.first(rows) else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no invite waits on that email")
+    }
+    let role = (js.at(row, "role").as_str().and_then({ move x => fragment.proto.Role.parse(x) }) ?? fail fragment.cell.error.CellError.host("invites.role"))
+    let by = js.at(row, "created_by").as_str() ?? ""
+    let who = claim.identity
+    let current = me.member_role(who)?
+    let kept = (current is .Some(c) && c >= role)
+    // a yes kept waiting on an agent's own lets no one in (alone.rs)
+    if !kept {
+        me.share_while_alone()?
+    }
+    // the owner is in already, with their agents as they chose them
+    let owner = current == .Some(fragment.proto.Role.Owner)
+    let agents: Vec<str> = if owner { Vec<str>.new() } else { claim.agents.clone() }
+    me.room_for((if current.is_none() { 1u64 } else { 0u64 }) + me.not_members(agents)?)?
+    me.exec("DELETE FROM invites WHERE email = ?", [claim.email.bound()])?
+    // met, whatever it grants: the owner's list counts it no more
+    me.sharing_changed()?
+    let now = if kept { base.must(current, "kept is a role held") } else { role }
+    let life = me.life_key()?
+    if !kept {
+        me.exec(
+            "INSERT INTO members (principal, role, added_by, added_at, kind) VALUES (?, ?, ?, ?, 'person')
+             ON CONFLICT (principal) DO UPDATE SET role = excluded.role",
+            [who.bound(), role.as_str().bound(), by.bound(), .Integer(fragment.cell.js.now_ms())],
+        )?
+        me.index_change(who, .Some(role))?
+        me.event("member.joined", "$who joined as ${role.as_str()}, invited by email, with their agents", js.obj([("principal", shape.of(who)), ("role", shape.of(role)), ("by", shape.of(by))]))
+        if current.is_some() {
+            me.reopen_sockets("p:$who", "your role changed")
+        }
+    }
+    if !owner {
+        me.agents_join(who, agents, now)?
+    }
+    me.flush_index()
+    me.flush_joined()
+    fragment.cell.fragment.calls.Claimed { role: now, life }
+}
+
+/// How many of `ids` are no members here.
+priv fn fragment.cell.fragment.FragmentCell.not_members(me: fragment.cell.fragment.FragmentCell, ids: [str]) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let n = 0u64
+    // bounded by the caller's list (a person's agents)
+    for id in ids {
+        if me.member_role(id)?.is_none() {
+            n += 1
+        }
+    }
+    n
+}
+
+/// `person`'s agents in with them, at their role (decision 64; Paul,
+/// 2026-10-23: "If I invite a member to a fragment, when they accept
+/// they add their agent... We have to treat them as one entity and work
+/// to secure the whole entity"): each a member as itself, so its own
+/// list names the fragment, a chat's roster has it and its computer
+/// hears it joined; one in already takes the role. No event names
+/// them (the person's says "with their agents"), nor does the sheet
+/// (share.rs `with_their_person`). The caller made the room. Bounded:
+/// a person has at most `AGENTS_PER_OWNER_MAX` agents.
+priv fn fragment.cell.fragment.FragmentCell.agents_join(me: fragment.cell.fragment.FragmentCell, person: str, agents: [str], role: fragment.proto.Role) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert agents.len() <= fragment.proto.limits.AGENTS_PER_OWNER_MAX // a person has a bounded number of agents
+    assert (role is .Viewer | .Editor) // an agent is in at its person's role, never owner (R17)
+    let now = fragment.cell.js.now_ms()
+    let joined = false
+    for agent in agents {
+        let current = me.member_role(agent)?
+        if current == .Some(role) {
+            // in already at that role, its person beside it here now: what
+            // its owner holds it at may apply where it did not (permit.rs
+            // `beside_person`), so its sockets are decided again
+            me.reopen_sockets("p:$agent", "your person is in here with you now")
+            continue
+        }
+        me.exec(
+            "INSERT INTO members (principal, role, added_by, added_at, kind, owner) VALUES (?, ?, ?, ?, 'agent', ?)
+             ON CONFLICT (principal) DO UPDATE SET role = excluded.role",
+            [agent.bound(), role.as_str().bound(), person.bound(), .Integer(now), person.bound()],
+        )?
+        me.index_change(agent, .Some(role))?
+        match current {
+            .None => {
+                me.agent_added(agent, .Some("$person"), now)?
+                joined = true
+            }
+            .Some(_) => me.reopen_sockets("p:$agent", "your role changed"),
+        }
+    }
+    // every list's row names its agents
+    if joined {
+        me.reindex()?
+    }
+}
+
+/// The person whose entity `principal` is part of here (decision 64):
+/// themselves, a member who is not the owner; or, for an agent, its
+/// person, such a member. None for the owner and their own agents
+/// (each in as its owner chose), and for anyone not in.
+priv fn fragment.cell.fragment.FragmentCell.entity_of(me: fragment.cell.fragment.FragmentCell, principal: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows(
+        "SELECT m.kind, m.owner, (SELECT role FROM members WHERE principal = m.owner) AS owner_role, m.role FROM members m WHERE m.principal = ?",
+        [principal.bound()],
+    )?
+    let .Some(r) = seq.first(rows) else { return .None }
+    match (js.at(r, "kind").as_str() == .Some("agent"), js.at(r, "owner").as_str()) {
+        (true, .Some(person)) if in_with(js.at(r, "owner_role")) => .Some(person.clone()),
+        (true, _) => .None,
+        (false, _) if in_with(js.at(r, "role")) => .Some(principal.clone()),
+        _ => .None,
+    }
+}
+
+/// `person`'s agents in with them.
+priv fn fragment.cell.fragment.FragmentCell.entity_agents(me: fragment.cell.fragment.FragmentCell, person: str) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows(
+        "SELECT principal FROM members WHERE owner = ? AND kind = 'agent' ORDER BY added_at, principal LIMIT ?",
+        [person.bound(), .Integer(fragment.proto.limits.AGENTS_PER_OWNER_MAX.to_i64())],
+    )?
+    seq.filter_map(rows, { r => js.at(r, "principal").as_str() })
+}
+
+/// An agent just made, in beside its person (`calls::AgentMade`).
+pub fn fragment.cell.fragment.FragmentCell.agent_with_person(me: fragment.cell.fragment.FragmentCell, pair1: fragment.cell.fragment.calls.AgentMade) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let fragment.cell.fragment.calls.AgentMade { person, agent } = pair1.clone()
+    let _ = me.name()?
+    if !fragment.core.npub.is_identity(person) || !fragment.core.npub.is_identity(agent) {
+        fail fragment.cell.error.CellError.invalid("an agent made names identities")
+    }
+    if me.entity_of(person)? != .Some(person.clone()) {
+        return
+    }
+    let role = base.must(me.member_role(person)?, "a person in is a member")
+    let agents: Vec<str> = [agent.clone()]
+    me.room_for(me.not_members(agents)?)?
+    me.agents_join(person, agents, role)?
+    me.flush_index()
+    me.flush_joined()
+}
+
+/// The fragment's sharing, as its owner's list carries it: `guests`
+/// counts the members who are neither the owner nor an agent of theirs,
+/// nor an agent in with its person (decision 64: one entity, counted
+/// once), and `invites` those waiting on an email (as of this change: one
+/// that runs out later is counted until the alarm drops it at its
+/// expiry, which sends the row again: `drop_spent_invites`).
+pub fn fragment.cell.fragment.FragmentCell.sharing_counts(me: fragment.cell.fragment.FragmentCell) -> fragment.proto.Sharing needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let visibility = me.visibility()?
+    let owner = me.must(fragment.cell.fragment.MetaKey.Owner)?
+    let counts: Vec<Counts> = me.typed(
+        "SELECT (SELECT COUNT(*) FROM members) AS members,
+                (SELECT COUNT(*) FROM members m WHERE principal != ? AND (owner IS NULL OR owner != ?)
+                   AND NOT EXISTS (SELECT 1 FROM members p WHERE p.principal = m.owner)) AS guests,
+                (SELECT COUNT(*) FROM invites WHERE expires_at > ?) AS invites",
+        [owner.bound(), owner.bound(), .Integer(fragment.cell.js.now_ms())],
+    )?
+    let counts = base.must(seq.first(counts), "a SELECT without FROM answers one row")
+    assert counts.guests <= counts.members // guests are members
+    assert counts.invites <= fragment.proto.limits.INVITES_MAX // a fragment holds at most INVITES_MAX invites
+    fragment.proto.Sharing { visibility, members: counts.members, guests: counts.guests, invites: .Some(counts.invites), reach: me.reaches()? }
+}
+
+pub fn fragment.cell.fragment.FragmentCell.set_visibility(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, body: fragment.proto.SetVisibility) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let actor = me.require_owner(caller)?
+    // members only narrows it; its link or public, only while they may
+    // open it (reach.rs `link_shut`)
+    if body.visibility != fragment.proto.Visibility.Members {
+        me.link_refused(body.visibility)?
+    }
+    let before = me.visibility()?
+    me.set_meta(fragment.cell.fragment.MetaKey.Visibility, body.visibility.as_str())?
+    // opened again from members only, it gets a new share link: one
+    // that stopped working when it was restricted stays dead
+    let renewed = before == fragment.proto.Visibility.Members && body.visibility != fragment.proto.Visibility.Members
+    if renewed {
+        me.set_meta(fragment.cell.fragment.MetaKey.ViewToken, fragment.cell.js.random_hex(12))?
+    }
+    me.sharing_changed()?
+    if body.visibility != fragment.proto.Visibility.Public {
+        me.close_sockets("anon", "the fragment is no longer public")
+    }
+    if body.visibility == fragment.proto.Visibility.Members {
+        me.close_sockets("view", "the fragment is now members only")
+        // and what is pushed reaches its members alone (push.rs)
+        me.drop_outsiders_pushes()?
+    }
+    me.event(
+        "visibility",
+        "visibility ${before.as_str()} → ${body.visibility.as_str()}${if renewed { ", with a new share link" } else { "" }}${actor.said()}",
+        actor.noted(js.obj([("from", shape.of(before)), ("to", shape.of(body.visibility)), ("newLink", shape.of(renewed))])),
+    )
+    me.flush_index()
+    fragment.cell.json_response.json_response(js.obj([("ok", js.yes(true)), ("visibility", shape.of(body.visibility))]))?
+}
+
+/// New share-link token or inbox token (default: both). An agent
+/// shares for its owner: it renews them as its owner does.
+pub fn fragment.cell.fragment.FragmentCell.rotate(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, move body: std.json.Value) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let actor = me.require_owner(caller)?
+    let all: Vec<str> = ["inbox", "view"]
+    let want: Vec<str> = match js.at(body, "scopes") {
+        .List { items: a } if a.len() > 0 => js.items(js.at(body, "scopes")).map({ v => v.as_str() ?? "" }),
+        .Null | .List { .. } => all.clone(),
+        _ => fail fragment.cell.error.CellError.invalid("scopes must be an array of inbox, view"),
+    }
+    if seq.find(want, { s => !all.contains(s) }) is .Some(bad) {
+        fail fragment.cell.error.CellError.invalid("unknown scope ${base.quoted(bad)} (inbox, view)")
+    }
+    // a new share link that opens an agent's own is new sharing (alone.rs)
+    if want.contains("view") && me.visibility()? != fragment.proto.Visibility.Members {
+        me.share_while_alone()?
+    }
+    for (scope, key, fresh) in [("inbox", fragment.cell.fragment.MetaKey.InboxToken, fragment.cell.js.random_hex(16)), ("view", fragment.cell.fragment.MetaKey.ViewToken, fragment.cell.js.random_hex(12))] {
+        if want.contains(scope) {
+            me.set_meta(key, fresh)?
+        }
+    }
+    if want.contains("view") {
+        me.close_sockets("view", "the share link changed")
+    }
+    let rotated: Vec<str> = seq.keep(all, { s => want.contains(s) })
+    me.event("tokens.rotated", "${std.text.join(rotated, "+")}${actor.said()}", actor.noted(js.obj([("scopes", shape.of(rotated))])))
+    fragment.cell.json_response.json_response(fragment.proto.Rotated {
+        inbox_token: me.must(fragment.cell.fragment.MetaKey.InboxToken)?,
+        view_token: me.must(fragment.cell.fragment.MetaKey.ViewToken)?,
+        rotated,
+    })?
+}
+
+/// `PUT secrets/<KEY>` `{value, hosts}`: the value sealed, and the
+/// hosts it may go to put in place of the ones before (`may_fill`).
+/// Both come together, so the hosts of a value change only with it.
+pub fn fragment.cell.fragment.FragmentCell.put_secret(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, key: str, move body: Vec<u8>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Editor)?
+    if !fragment.proto.valid_secret_name(key) {
+        fail fragment.cell.error.CellError.invalid("a secret's name must match ^[A-Z][A-Z0-9_]{0,63}$")
+    }
+    // a person's secret stays in their Vault, which lends it (FIN-615,
+    // option B): no move brings one here, and a client from before the
+    // move went (`--from-vault`) is told what to do instead
+    let put: fragment.proto.PutSecret = shape.decode_bytes<fragment.proto.PutSecret>(body) catch { e => fail match js.says(e).contains("unknown field `fromVault`") {
+        true => fragment.cell.error.CellError.invalid(MOVED_TO_LEND),
+        false => fragment.cell.error.CellError.invalid("a secret is {value, hosts}: ${js.says(e)}"),
+    } }
+    let hosts = secret_hosts(put.hosts)?
+    if put.value.is_empty() {
+        fail fragment.cell.error.CellError.invalid("a secret's value is empty")
+    }
+    if put.value.len() > fragment.proto.limits.SECRET_MAX_BYTES {
+        fail fragment.cell.error.CellError.too_large("a secret", put.value.len(), fragment.proto.limits.SECRET_MAX_BYTES)
+    }
+    // sealed first (reading the host secret may yield): the checks and
+    // the write below share one turn
+    let sealed = fragment.cell.keys.seal(me.env, me.scope(), base.bytes(put.value))?
+    me.require(caller, false, fragment.proto.Role.Editor)?
+    // a key is reach: none while its link opens it (reach.rs), decided
+    // in the write's own turn
+    me.reach_while_private()?
+    let exists = me.secret_room(key)?
+    let by = me.caller_id(caller)?
+    me.exec(
+        "INSERT INTO secrets (name, sealed, set_by, set_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (name) DO UPDATE SET sealed = excluded.sealed, set_by = excluded.set_by, set_at = excluded.set_at",
+        [key.bound(), sealed.bound(), by.bound(), .Integer(fragment.cell.js.now_ms())],
+    )?
+    me.exec("DELETE FROM secret_hosts WHERE name = ?", [key.bound()])?
+    for host in hosts {
+        me.exec("INSERT INTO secret_hosts (name, host) VALUES (?, ?)", [key.bound(), host.bound()])?
+    }
+    let stored = me.stored_secret(key)?.map({ move s => s.hosts })
+    assert stored == Option<Vec<str>>.Some(hosts.clone()) // a secret's hosts are the ones just set
+    // its hosts are its editors' to know (`GET secrets`), never the
+    // event log's, which every viewer reads
+    me.event("secret.set", "secret $key set by ${fragment.core.npub.display(by)}", js.obj([("name", shape.of(key))]))
+    // its owner's row says it has reach (`Sharing::reach`)
+    if !exists {
+        me.sharing_changed()?
+    }
+    fragment.cell.json_response.json_response(js.obj([("ok", js.yes(true)), ("name", shape.of(key)), ("hosts", shape.of(hosts))]))?
+}
+
+/// Whether `key` is held already; a new one refused at
+/// `SECRETS_MAX`.
+priv fn fragment.cell.fragment.FragmentCell.secret_room(me: fragment.cell.fragment.FragmentCell, key: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let exists = !me.rows("SELECT name FROM secrets WHERE name = ?", [key.bound()])?.is_empty()
+    if !exists && me.count("SELECT COUNT(*) AS n FROM secrets")? >= fragment.proto.limits.SECRETS_MAX {
+        fail fragment.cell.error.CellError.invalid("a fragment has at most ${fragment.proto.limits.SECRETS_MAX} secrets")
+    }
+    exists
+}
+
+pub fn fragment.cell.fragment.FragmentCell.list_secrets(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Editor)?
+    let secrets = Vec<fragment.proto.SecretInfo>.new()
+    // at most SECRETS_MAX secrets of SECRET_HOSTS_MAX hosts each
+    for r in me.rows("SELECT s.name, h.host FROM secrets s LEFT JOIN secret_hosts h ON h.name = s.name ORDER BY s.name, h.host", [])? {
+        let name = base.must(js.at(r, "name").as_str(), "secrets.name is TEXT NOT NULL")
+        if secrets.is_empty() || secrets[secrets.len() - 1].name != name {
+            secrets.push(fragment.proto.SecretInfo { name, hosts: Vec<str>.new() })
+        }
+        if js.at(r, "host").as_str() is .Some(host) {
+            let last = secrets.len() - 1 // pushed above
+            secrets[last].hosts.push(host.clone())
+        }
+    }
+    fragment.cell.json_response.json_response(fragment.proto.SecretList { secrets })?
+}
+
+pub fn fragment.cell.fragment.FragmentCell.delete_secret(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, key: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Editor)?
+    let removed = !me.rows("SELECT name FROM secrets WHERE name = ?", [key.bound()])?.is_empty()
+    me.exec("DELETE FROM secrets WHERE name = ?", [key.bound()])?
+    me.exec("DELETE FROM secret_hosts WHERE name = ?", [key.bound()])?
+    if removed {
+        me.event("secret.removed", "secret $key removed", js.obj([("name", shape.of(key))]))
+        me.sharing_changed()?
+    }
+    fragment.cell.json_response.json_response(js.obj([("ok", js.yes(true)), ("removed", shape.of(removed))]))?
+}
+
+/// Every secret it holds let go, their names answered: a connector's,
+/// as it is unmade (plane.rs), since what its owner set there (a bot's
+/// token, a webhook's secret) is not the new code's to use.
+pub fn fragment.cell.fragment.FragmentCell.drop_secrets(me: fragment.cell.fragment.FragmentCell) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let names: Vec<str> = seq.filter_map(me.rows("SELECT name FROM secrets ORDER BY name", [])?, { r => js.at(r, "name").as_str() })
+    me.exec("DELETE FROM secrets", [])?
+    me.exec("DELETE FROM secret_hosts", [])?
+    names
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Row {
+    priv kind: Option<str>,
+    priv owner: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Counts {
+    priv members: u64,
+    priv guests: u64,
+    priv invites: u64,
+}
+
+/// Whether a stored role lets someone in with their person: any but its
+/// owner's (`entity_of`).
+priv fn in_with(role: std.json.Value) -> bool {
+    role.as_str() is .Some(r) && r != fragment.proto.Role.Owner.as_str()
+}
+
+/// Whom `remove_member` names, the caller's own `me` aside.
+priv fn fragment.cell.fragment.FragmentCell.removed_one(me: fragment.cell.fragment.FragmentCell, who: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match fragment.core.npub.parse(who) {
+        .Some(key) => {
+            let id = fragment.core.npub.identity_of(key)
+            if me.member_role(id)?.is_some() { id } else { me.named(who)?.id }
+        }
+        .None => {
+            if !fragment.core.mail.valid_address(who) {
+                fail fragment.cell.error.CellError.invalid("${base.quoted(who)} is not an email, an npub, or a 64-hex key")
+            }
+            me.named(std.text.ascii_lower_str(who))?.id
+        }
+    }
+}
+
+/// An invite's row, as `create_invite` writes it, and puts back the one
+/// before when its mail was refused.
+priv fn fragment.cell.fragment.FragmentCell.invite_written(me: fragment.cell.fragment.FragmentCell, email: str, role: str, expires_at: i64, by: str, at: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec(
+        "INSERT INTO invites (email, role, expires_at, created_by, created_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (email) DO UPDATE SET role = excluded.role, expires_at = excluded.expires_at,
+           created_by = excluded.created_by, created_at = excluded.created_at",
+        [email.bound(), role.bound(), .Integer(expires_at), by.bound(), .Integer(at)],
+    )?
+}
+
+/// Why a body naming `fromVault` is refused: the move is gone (FIN-615,
+/// PR 13), and a person's secret is lent from their Vault instead.
+priv const MOVED_TO_LEND: str = "Vault secrets are lent now, not moved: `fragment vault set <secret> --app <app>=<KEY>`"
+
+/// The hosts a `PUT secrets` names, each as a URL names it, without
+/// repeats: at least one (a secret that may go nowhere is no use), and at
+/// most `SECRET_HOSTS_MAX`.
+priv fn secret_hosts(given: [str]) -> Vec<str> fails { fragment.cell.error.CellError } {
+    if given.is_empty() {
+        fail fragment.cell.error.CellError.invalid("a secret names the hosts it may go to (hosts: [\"api.example.com\"]; the CLI's --to)")
+    }
+    if given.len() > fragment.proto.limits.SECRET_HOSTS_MAX {
+        fail fragment.cell.error.CellError.invalid("a secret goes to at most ${fragment.proto.limits.SECRET_HOSTS_MAX} hosts")
+    }
+    let hosts = Vec<str>.with_capacity(given.len())
+    for g in given {
+        let host = fragment.core.secrets.secret_host(g) catch { why => fail fragment.cell.error.CellError.invalid("$why") }
+        if !hosts.contains(host) {
+            hosts.push(host)
+        }
+    }
+    hosts.sort_unstable()
+    assert !hosts.is_empty() && hosts.len() <= fragment.proto.limits.SECRET_HOSTS_MAX // a secret's hosts are within their bounds
+    hosts
+}
+
+/// A fragment's face as its members' lists keep it (`MetaKey::Face`): its
+/// picture's address when it has one, and an agent's role. Its kind is a
+/// manifest's, which names only kinds this release knows: the fallback a
+/// newer platform's kind reads as is never stored as one.
+pub fn face(kind: fragment.proto.FragmentKind, title: Option<str>, role: Option<str>, picture: Option<str>, chat_release: bool) -> str {
+    assert kind != fragment.proto.FragmentKind.Other // a face's kind is its manifest's, one this release knows
+    // a title of nothing but spaces is none: every reader then falls back alike
+    let face = js.obj([("kind", shape.of(kind)), ("title", shape.of(fragment.core.face.title(title)))])
+    // a role is an agent's alone: the tag beside its name
+    if fragment.core.face.role(role).filter({ _ => kind == fragment.proto.FragmentKind.Agent }) is .Some(r) {
+        js.put(mut face, "role", shape.of(r))
+    }
+    if picture is .Some(p) {
+        js.put(mut face, "picture", shape.of(p))
+    }
+    if chat_release && kind == fragment.proto.FragmentKind.Chat {
+        js.put(mut face, "chatRelease", js.yes(true))
+    }
+    shape.text(face)
+}
+
+/// A kept face's kind (`face`), as serde reads a `FragmentKind`: one this
+/// release knows, `Other` for one a newer release kept (read after a
+/// rollback), an app's when it names none.
+pub fn face_kind(face: std.json.Value) -> fragment.proto.FragmentKind {
+    match js.at(face, "kind").as_str() {
+        .None => fragment.proto.FragmentKind.default(),
+        .Some(k) => fragment.proto.FragmentKind.parse(k) ?? fragment.proto.FragmentKind.Other,
+    }
+}

@@ -1,0 +1,74 @@
+/// The Slack connector (docs/api.md, "An agent's doors": a hosted door). A
+/// chat of its owner's that is also their agent's Slack app, one app an
+/// agent (FIN-508, Paul's decisions of 2026-11-16):
+///
+/// - Its owner, in person, makes the app from a link its setup page fills
+///   in, then gives its bot token and signing secret from the page
+///   (`__secrets`, never this code's); `connect` checks the token
+///   (`auth.test`) and keeps its workspace and bot. The inbox takes a
+///   delivery only signed by that secret (fragment.json `inbox`), and
+///   answers Slack's URL check (`handshake`).
+/// - `pair` makes a single-use code (ten minutes); the account that sends
+///   it to the bot in a DM is proposed, and its owner confirms it on the
+///   page (`confirm`). From then on that account's words are its owner's.
+/// - `intake` (the inbox's trigger alone) takes a message that mentions
+///   the bot in a channel, or a DM, and publishes it here to the agent:
+///   its owner's as theirs (`job.door`'s `relayed`), anyone else's as
+///   someone heard (`heard`); said in a channel, or in someone else's DM,
+///   it names its room (`room`) and, in a channel, what was said there just
+///   before (`context`). docs/chat-records.md, "A message heard in a room".
+///   The platform stamps what it publishes the door's only while its owner
+///   has bound this chat as that agent's `slack` door.
+/// - `mirror` (each reply the agent posts here, and what of its turns on
+///   `work` Slack hears, as applib/turn_status.blood takes and words each)
+///   sends it to Slack: in the thread of the message its turn answers, or,
+///   with none known, in its room or its owner's DM. A question for its
+///   owner goes only to their paired DM, even for a turn asked in a room,
+///   and with no account paired stays in Finite. A turn's end takes its
+///   message's 👀 off, and one that failed says so in its thread; the
+///   platform's own card asking its owner goes to their DM, saying to
+///   answer it in Finite. A refusal Slack would give again however often
+///   it is asked (its token, or a room that will not take it) ends its
+///   run, which returns saying so and keeps it as this door's trouble
+///   (`refused`, applib/refusals.blood), never thrown, so its trigger is
+///   never paused for it; a connect mends a token, and what Slack delivers
+///   next from that room a room's.
+///
+/// Anyone in a room the bot was added to, and anyone who DMs it, may ask
+/// (decision 5), on its owner's computer and credits: a room takes at most
+/// ROOM_TURNS_PER_HOUR of others' messages an hour. Past them it says once
+/// that the agent is resting, and takes none until the hour turns.
+///
+/// No one but its owner edits this chat: its secrets, its code, its pages
+/// and the operations here that are an editor's are theirs alone, the
+/// platform's rule for a connector (docs/api.md, "An agent's doors").
+///
+/// Slack carries it all as plain text to and from its servers, and every
+/// member of a room reads what the agent says there. Text only, for now.
+namespace slack
+
+@export("app")
+pub fn main() needs { app.Host } {
+    app.serve({ mut ops =>
+        ops.start({ => try start() })
+        ops.query("state", { it, call => try state(it, call) })
+        ops.job("connect", { it, job => try connect(it, job) })
+        ops.mutation("pair", { it, call => try pair(it, call) })
+        ops.mutation("confirm", { it, call => try confirm(it, call) })
+        ops.mutation("unpair", { it, call => try unpair(it, call) })
+        ops.mutation("refused", { it, call => try refused(it, call) })
+        ops.mutation("known", { it, call => try known(it, call) })
+        ops.mutation("propose", { it, call => try propose(it, call) })
+        ops.mutation("seen", { it, call => try seen(it, call) })
+        ops.mutation("verified", { it, call => try verified(it, call) })
+        ops.query("named", { it, call => try named(it, call) })
+        ops.mutation("remember", { it, call => try remember(it, call) })
+        ops.mutation("room", { it, call => try room(it, call) })
+        ops.mutation("took", { it, call => try took(it, call) })
+        ops.query("thread", { it, call => try thread(it, call) })
+        ops.query("route", { it, call => try route(it, call) })
+        ops.query("handshake", { it, call => .Ok(handshake(it, call)) })
+        ops.job("intake", { it, job => try intake(it, job) })
+        ops.job("mirror", { it, job => try mirror(it, job) })
+    })
+}

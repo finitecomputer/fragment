@@ -1,0 +1,3039 @@
+namespace fragment.core.models
+
+pub fn defaults() -> Models {
+    Models.defaults()
+}
+
+/// The two routes of a config of the shape before routes were a list,
+/// by their place (`legacy`): `cheap`, then `medium`.
+pub const CHEAP: Named = Named.Route(0)
+pub const MEDIUM: Named = Named.Route(1)
+
+pub fn tier(n: Named) -> Capped {
+    defaults().capped(n)
+}
+
+/// The view as an image older than its list reads it (`ids_by_name`):
+/// without `choices` and `default`.
+pub fn older(models: Models) -> std.json.Value {
+    let view = shape.of(models.ids_by_name())
+    let had = js.drop(mut view, "choices")
+    assert js.drop(mut view, "default") && had // the view lists its routes
+    view
+}
+
+/// A config of the shape before routes were a list, read as xtask
+/// reads it (`legacy`).
+pub fn old_parse(text: str, book: fragment.core.price.book.PriceBook, loopback: bool) -> Models fails { base.Oops } {
+    let v = js.parse(text) catch { e => fail base.oops("models: ${js.says(e)}") }
+    Models.parse(.Some(legacy(v)?.encode()), book, loopback)?
+}
+
+/// `old_parse` of a config, on the default book, no loopback: the tests'
+/// `parse`.
+priv fn parsed(models: std.json.Value) -> Models fails { base.Oops } {
+    old_parse(models.encode(), fragment.core.price.book.PriceBook.defaults(), false)?
+}
+
+/// The config is refused, its words having `says` in them.
+priv fn refused_saying(models: std.json.Value, says: str) {
+    let e = base.refusal((try parsed(models)))
+    assert e.says.contains(says) // {models}: {e}
+}
+
+/// The config is refused in just these words.
+priv fn refused_with(models: std.json.Value, says: str) {
+    let e = base.refusal((try parsed(models)))
+    assert e.says == says // {models}
+}
+
+/// The slot a model runs as, and its id.
+priv fn at(model: Model) -> (str, str) {
+    (model.slot.clone(), model.id())
+}
+
+/// The row a book prices `model` by.
+priv fn row(book: fragment.core.price.book.PriceBook, model: str) -> Option<fragment.core.price.book.TokenPrices> {
+    book.models.find({ m => m.model == model }).map({ move m => m.price })
+}
+
+/// `v` with `edit` made to it.
+priv fn edited(move v: std.json.Value, edit: (mut std.json.Value) -> ()) -> std.json.Value {
+    edit(mut v)
+    v
+}
+
+/// Where the slot named `name` runs.
+pub fn up(m: Models, name: str) -> Upstream {
+    m.slots[(m.slot_at(name) ?? base.broken("no slot $name"))].upstream.clone()
+}
+
+pub fn workers_ai(model: str) -> Upstream {
+    Upstream.WorkersAi { model: "$model" }
+}
+
+/// The slots that say their model reads images, and those that say it
+/// is private.
+pub fn images_of(m: Models) -> Vec<str> {
+    seq.map(seq.keep(m.slots, { s => s.images }), { s => s.name.clone() })
+}
+pub fn private_(m: Models) -> Vec<str> {
+    seq.map(seq.keep(m.slots, { s => s.private }), { s => s.name.clone() })
+}
+
+/// How a call naming the slot `name` by its id names it, when no route
+/// runs on it.
+pub fn slot(m: Models, name: str) -> Named {
+    Named.Slot(base.must(nums.to_u8(base.must(m.slot_at(name), "a slot of the name")), "at most SLOTS_MAX slots"))
+}
+
+/// Finite's own deployment's models (deploy/example.jsonc; decision
+/// 61): its tiers on Finite Private, its fallback and vision on
+/// Workers AI's DeepSeek V4.1 Flash.
+pub const FINITE: str = r#"{
+        "cheap": { "provider": "openai", "base_url": "https://finite-private.finite.containers.tinfoil.dev/v1", "model": "glm-5-3-flash" },
+        "medium": { "provider": "openai", "base_url": "https://finite-private.finite.containers.tinfoil.dev/v1", "model": "glm-5-3-flash" },
+        "fallback": { "provider": "workers_ai", "model": "@cf/deepseek-ai/deepseek-v4.1-flash-1017" },
+        "vision": { "provider": "workers_ai", "model": "@cf/deepseek-ai/deepseek-v4.1-flash-1017" }
+}"#
+
+pub fn finite() -> Models {
+    base.sure((try old_parse(FINITE, fragment.core.price.book.PriceBook.defaults(), false)), "Finite's config parses")
+}
+
+pub fn openai(base_url: str, model: str) -> Upstream {
+    Upstream.Openai { base_url: base_url.clone(), model: model.clone(), body: .None, price: .None }
+}
+
+/// OpenRouter's provider routing, as Finite's slots name it
+/// (deploy/example.jsonc; decision 61).
+pub fn routing() -> std.json.Value {
+    js.obj([
+        ("provider", js.obj([
+            ("zdr", js.yes(true)),
+            ("sort", js.text("throughput")),
+            ("require_parameters", js.yes(true)),
+            ("quantizations", js.list([js.text("fp8"), js.text("bf16")])),
+            ("max_price", js.obj([("prompt", std.json.Value.from_f64(0.15)), ("completion", std.json.Value.from_f64(0.5))])),
+        ])),
+    ])
+}
+
+/// Finite's own deployment's models since 2026-10-15 (deploy/example.jsonc):
+/// its tiers on GLM-5.3 Flash through OpenRouter, routed by its `body`.
+pub fn openrouter() -> Models {
+    let tier = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://openrouter.ai/api/v1")),
+        ("model", shape.of(OPENROUTER_FLASH)),
+        ("body", shape.of(routing())),
+    ])
+    let flash = js.obj([("provider", js.text("workers_ai")), ("model", shape.of(DEEPSEEK_FLASH))])
+    let models = js.obj([("cheap", shape.of(tier)), ("medium", shape.of(tier)), ("fallback", shape.of(flash)), ("vision", shape.of(flash))])
+    base.sure((try parsed(models)), "OpenRouter's config parses")
+}
+
+priv fn default_named(n: Option<str>) -> Named fails { UnknownModel } {
+    defaults().named(n, .None)?
+}
+
+/// Goal: the route's `vision` runs the caller's route's vision model
+/// (the default route's when it says none), at the routes' cap, and is
+/// no route (an agent, a job's step and a manifest name only routes).
+/// Method: the route's names, the routes' names, and a call bounded on
+/// it.
+test "vision is the routes and no tier" {
+    assert (try default_named(.Some("vision"))) == .Ok(Named.Vision)
+    assert (try default_named(.Some("medium"))) == .Ok(MEDIUM)
+    assert (try default_named(.None)) == .Ok(CHEAP) // none named: the default route
+    assert base.refusal((try default_named(.Some("Vision")))) == defaults().unknown()
+    assert base.refusal((try default_named(.Some("high")))) == defaults().unknown() // high is no route of the default config's, nor any model's id
+    assert base.refusal((try defaults().step_route(.Some("vision")))) == defaults().unknown_route() // vision is no route
+    assert (defaults().name_of(Named.Vision), defaults().name_of(CHEAP)) == ("vision", "cheap")
+    let seeing = Models.defaults()
+    let at = base.must(seeing.slot_at("vision"), "it is there")
+    seeing.slots[at].upstream = workers_ai("@cf/example/seeing")
+    let v = seeing.capped(Named.Vision)
+    assert v == Capped { model: Model { named: Named.Vision, upstream: workers_ai("@cf/example/seeing"), slot: "vision" }, max_tokens: MAX_TOKENS }
+    assert seeing.capped(MEDIUM).model.id() == MEDIUM_MODEL // a tier's call is the tier's
+    // an image part reaches the model as it came
+    let image = js.list([js.obj([("type", js.text("text")), ("text", js.text("what is on the screen?"))]), js.obj([
+        ("type", js.text("image_url")),
+        ("image_url", js.obj([("url", js.text("data:image/png;base64,iVBORw0KGgo="))])),
+    ])])
+    let b = bound(v, js.obj([
+        ("model", js.text("vision")),
+        ("messages", js.list([js.obj([("role", js.text("user")), ("content", shape.of(image))])])),
+    ]), false)?
+    assert (b.model.id(), js.at(js.nth(js.at(b.input, "messages"), 0), "content").clone(), b.input.get_view("model")) == ("@cf/example/seeing", image, .None)
+}
+
+/// Goal: the route's `fallback` runs the deployment's fallback model, at
+/// the tiers' cap, for a runtime's own switch when its model stalls
+/// (Hermes' `fallback_providers`), and is no tier. Method: the route's
+/// names, the tiers' names, and the model each is capped to, by
+/// default and on Finite's own deployment.
+test "fallback is the routes and no tier" {
+    assert (try defaults().named(.Some("fallback"), .None)) == .Ok(Named.Fallback)
+    assert defaults().name_of(Named.Fallback) == "fallback"
+    assert base.refusal((try defaults().named(.Some("Fallback"), .None))) == defaults().unknown()
+    assert base.refusal((try defaults().step_route(.Some("fallback")))) == defaults().unknown_route() // fallback is no route: no agent, step or manifest names it
+    let f = defaults().capped(Named.Fallback)
+    assert (f.model.named, f.model.id(), f.max_tokens) == (Named.Fallback, "@cf/thinkingmachines/inkling-2-small", MAX_TOKENS)
+    assert defaults().route(Named.Fallback) == f.model
+    // Hermes' stale switch on Finite's deployment: Workers AI's DeepSeek V4.1 Flash
+    let finite = finite()
+    assert finite.route(Named.Fallback).upstream == workers_ai(DEEPSEEK_FLASH) // the deployment's, whatever it names
+}
+
+/// Goal (Paul, 2026-10-16): an agent's call may name its model by the
+/// model's own id, which runs on the slot of the caller's tier when that
+/// slot runs it, else on the first slot that does, so its key, its body,
+/// its fallback and its price are that slot's; the route's names still
+/// name their slots, whatever tier the caller says. Method: every id of
+/// the defaults, of Finite's OpenRouter tiers (both tiers one id) and of
+/// its Finite Private ones, with and without the caller's tier.
+test "a call names a model by its id" {
+    let (cheap, medium) = (CHEAP, MEDIUM)
+    let d = defaults()
+    assert (try d.named(.Some(DEEPSEEK_FLASH), .None)) == .Ok(cheap) // cheap's and vision's id: the first slot's, a tier's
+    assert (try d.named(.Some(DEEPSEEK_FLASH), .Some(1))) == .Ok(cheap) // a tier whose slot does not run it is passed over
+    assert (try d.named(.Some(MEDIUM_MODEL), .Some(0))) == .Ok(medium)
+    assert (try d.named(.Some(INKLING_SMALL), .Some(0))) == .Ok(slot(d, "fallback")) // the fallback's id, its slot exactly: no fallback of its own
+    let routed = openrouter()
+    assert (try routed.named(.Some(OPENROUTER_FLASH), .None)) == .Ok(cheap)
+    assert (try routed.named(.Some(OPENROUTER_FLASH), .Some(0))) == .Ok(cheap)
+    assert (try routed.named(.Some(OPENROUTER_FLASH), .Some(1))) == .Ok(medium) // both tiers run it: the caller's tier's
+    assert (try routed.named(.Some(DEEPSEEK_FLASH), .Some(0))) == .Ok(slot(routed, "fallback")) // fallback's and vision's: the first, fallback
+    assert (routed.name_of(slot(routed, "fallback")), routed.name_of(slot(routed, "vision"))) == ("fallback", "vision")
+    let m = routed.capped(medium).model
+    assert (routed.name_of(m.named), m.id(), m.upstream) == ("medium", OPENROUTER_FLASH, up(routed, "medium")) // the medium slot's model, key and body
+    assert (try finite().named(.Some(FINITE_PRIVATE_FLASH), .Some(1))) == .Ok(medium)
+    // the route's names are names, whatever the caller's tier
+    for (name, slot) in [("cheap", cheap), ("medium", medium), ("vision", Named.Vision), ("fallback", Named.Fallback)] {
+        assert (try routed.named(.Some(name.clone()), .Some(1))) == .Ok(slot) // {name}
+    }
+    assert (try routed.named(.None, .Some(1))) == .Ok(cheap) // none named is the default tier, as before
+}
+
+priv fn public_route(fallback: str, vision: str) -> std.json.Value {
+    js.obj([("private", js.yes(false)), ("fallback", shape.of(fallback)), ("vision", shape.of(vision))])
+}
+
+/// Goal: an id no slot runs is refused before anything is sent, the
+/// refusal listing the ids the route takes (`GET /v1/models`'s), never
+/// the route's names; the list is OpenAI's, the ids alone, nothing of
+/// where each runs; and a guest reads each slot's id by its name.
+/// Invalid: an unknown id, one off by a letter, a name off by its case,
+/// an empty one.
+test "a model no slot runs is refused naming those it may" {
+    let d = defaults()
+    let allowed: Vec<str> = [DEEPSEEK_FLASH.clone(), MEDIUM_MODEL.clone(), INKLING_SMALL.clone()]
+    for bad in ["gpt-4o", "@cf/deepseek-ai/deepseek-v4.1-flash-1017x", "Cheap", "", OPENROUTER_FLASH] {
+        assert base.refusal((try d.named(.Some(bad.clone()), .Some(0)))) == UnknownModel { allowed: allowed.clone() } // {bad:?}
+    }
+    let said = d.unknown().message()
+    assert allowed.all({ id => said.contains(id) }) && !said.contains("cheap") && said.contains("GET /v1/models") // {said}
+    let routed = openrouter()
+    assert routed.ids() == [OPENROUTER_FLASH, DEEPSEEK_FLASH] // each id once
+    assert base.refusal((try routed.named(.Some(MEDIUM_MODEL), .None))) == UnknownModel { allowed: [OPENROUTER_FLASH.clone(), DEEPSEEK_FLASH.clone()] } // a model the deployment does not run
+    let listed = routed.listed()
+    assert listed == js.obj([
+            ("object", js.text("list")),
+            ("data", js.list([js.obj([
+                ("id", shape.of(OPENROUTER_FLASH)),
+                ("object", js.text("model")),
+                ("created", shape.of(0i64)),
+                ("owned_by", js.text("fragment")),
+            ]), js.obj([
+                ("id", shape.of(DEEPSEEK_FLASH)),
+                ("object", js.text("model")),
+                ("created", shape.of(0i64)),
+                ("owned_by", js.text("fragment")),
+            ])])),
+        ])
+    let text = listed.encode()
+    assert ["openrouter.ai", "zdr", "cheap", "fallback", "vision", "workers_ai"].all({ w => !text.contains(w) }) // ids alone: {text}
+    assert older(routed) == js.obj([
+            ("cheap", shape.of(OPENROUTER_FLASH)),
+            ("medium", shape.of(OPENROUTER_FLASH)),
+            ("fallback", shape.of(DEEPSEEK_FLASH)),
+            ("vision", shape.of(DEEPSEEK_FLASH)),
+            ("images", js.list([])),
+            ("routes", js.obj([
+                ("cheap", shape.of(public_route(DEEPSEEK_FLASH, DEEPSEEK_FLASH))),
+                ("medium", shape.of(public_route(DEEPSEEK_FLASH, DEEPSEEK_FLASH))),
+            ])),
+        ])
+    assert older(d) == js.obj([
+            ("cheap", shape.of(DEEPSEEK_FLASH)),
+            ("medium", shape.of(MEDIUM_MODEL)),
+            ("fallback", shape.of(INKLING_SMALL)),
+            ("vision", shape.of(DEEPSEEK_FLASH)),
+            ("images", js.list([])),
+            ("routes", js.obj([
+                ("cheap", shape.of(public_route(INKLING_SMALL, DEEPSEEK_FLASH))),
+                ("medium", shape.of(public_route(INKLING_SMALL, DEEPSEEK_FLASH))),
+            ])),
+        ])
+    // a reader of the view before its routes (a pinned image's) reads it still
+    let before: fragment.proto.computer.ModelIds = shape.read(js.obj([
+        ("cheap", shape.of(DEEPSEEK_FLASH)),
+        ("medium", shape.of(MEDIUM_MODEL)),
+        ("fallback", shape.of(INKLING_SMALL)),
+        ("vision", shape.of(DEEPSEEK_FLASH)),
+    ]))?
+    assert before.routes == .None
+}
+
+/// Each slot's name, its model's id and its fallback's name.
+priv fn slots_of_it(m: Models) -> Vec<(str, str, Option<str>)> {
+    let out: Vec<(str, str, Option<str>)> = []
+    for s in m.slots {
+        let fallback = match s.fallback { .Some(f) => Option<str>.Some(m.slots[f].name.clone()), .None => Option<str>.None }
+        out.push((s.name.clone(), s.upstream.model(), fallback))
+    }
+    out
+}
+
+priv fn slot_named_so(n: str, id: str, fallback: Option<str>) -> (str, str, Option<str>) {
+    (n.clone(), id.clone(), fallback.clone())
+}
+
+/// Each route's name and label, and its slot's, vision's and Deep's names.
+priv fn routes_of_it(m: Models) -> Vec<((str, Option<str>), (str, str, Option<str>))> {
+    let out: Vec<((str, Option<str>), (str, str, Option<str>))> = []
+    for r in m.routes {
+        let deep = match r.deep { .Some(d) => Option<str>.Some(m.slots[d].name.clone()), .None => Option<str>.None }
+        out.push(((r.name.clone(), r.label.clone()), (m.slots[r.slot].name.clone(), m.slots[r.vision].name.clone(), deep)))
+    }
+    out
+}
+
+priv fn plain_route(n: str) -> ((str, Option<str>), (str, str, Option<str>)) {
+    ((n.clone(), .None), (n.clone(), "vision", .None))
+}
+
+/// Goal: a deployment's `models` name where each slot runs and which
+/// routes people pick; a config of the shape before routes were a list
+/// means what it did, each of the four slots it does not name as
+/// before; Finite's own (decision 61) puts its tiers on Finite Private
+/// and its fallback and vision on Workers AI's DeepSeek V4.1 Flash.
+/// Method: none named, an empty old config (the default config, to the
+/// letter), Finite's, and each slot alone.
+test "a deployments models name where each runs" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    assert (try Models.parse(.None, book, false)) == .Ok(Models.defaults())
+    assert (try legacy(js.obj([]))) == .Ok(default_config()) // an empty old config names none: the default config
+    assert (try old_parse("{}", book, false)) == .Ok(Models.defaults())
+    let d = Models.defaults()
+    assert slots_of_it(d) == [slot_named_so("cheap", DEEPSEEK_FLASH, .Some("fallback")), slot_named_so("fallback", INKLING_SMALL, .None), slot_named_so("medium", MEDIUM_MODEL, .Some("fallback")), slot_named_so("vision", DEEPSEEK_FLASH, .None)] // every slot on Workers AI, as before
+    assert d.slots.all({ s => (s.upstream is .WorkersAi { .. }) && !s.images && !s.private })
+    assert (routes_of_it(d), d.default) == ([plain_route("cheap"), plain_route("medium")], 0) // cheap and medium, cheap the default, as the tiers were
+    let finite = finite()
+    let private = openai("https://finite-private.finite.containers.tinfoil.dev/v1", FINITE_PRIVATE_FLASH)
+    assert (up(finite, "cheap"), up(finite, "medium"), up(finite, "fallback"), up(finite, "vision")) == (private.clone(), private.clone(), workers_ai(DEEPSEEK_FLASH), workers_ai(DEEPSEEK_FLASH))
+    assert routes_of_it(finite) == routes_of_it(d)
+    assert finite.route(CHEAP) == Model { named: CHEAP, upstream: private.clone(), slot: "cheap" }
+    assert finite.route(MEDIUM).id() == "glm-5-3-flash"
+    // one slot alone: the rest as before
+    let medium = old_parse(r#"{"medium": {"provider": "workers_ai", "model": "@cf/deepseek-ai/deepseek-v4.1-flash-1017"}}"#, book, false)?
+    let expected = Models.defaults()
+    let at = base.must(expected.slot_at("medium"), "it is there")
+    expected.slots[at].upstream = workers_ai(DEEPSEEK_FLASH)
+    assert medium == expected
+    // its wire form is the config's, less the key (the deploy's)
+    assert shape.of(private) == js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://finite-private.finite.containers.tinfoil.dev/v1")),
+        ("model", js.text("glm-5-3-flash")),
+    ])
+    assert shape.of(workers_ai(DEEPSEEK_FLASH)) == js.obj([("provider", js.text("workers_ai")), ("model", shape.of(DEEPSEEK_FLASH))])
+    // OpenRouter's (Finite's since 2026-10-15): its tiers routed by their body, the rest on Workers AI
+    let routed = Upstream.Openai { base_url: "https://openrouter.ai/api/v1", model: OPENROUTER_FLASH.clone(), body: js.object(routing()), price: .None }
+    let or = openrouter()
+    assert (up(or, "cheap"), up(or, "medium"), up(or, "fallback"), up(or, "vision")) == (routed.clone(), routed.clone(), workers_ai(DEEPSEEK_FLASH), workers_ai(DEEPSEEK_FLASH))
+    assert shape.of(routed) == js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://openrouter.ai/api/v1")),
+        ("model", js.text("z-ai/glm-5.3-flash")),
+        ("body", shape.of(routing())),
+    ])
+    let empty = parsed(js.obj([
+        ("cheap", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://a.example/v1")),
+            ("model", shape.of(FINITE_PRIVATE_FLASH)),
+            ("body", js.obj([])),
+        ])),
+    ]))?
+    assert up(empty, "cheap") == Upstream.Openai { base_url: "https://a.example/v1", model: FINITE_PRIVATE_FLASH.clone(), body: .Some(sorted.Map.new<str, std.json.Value>()), price: .None } // an empty body adds nothing
+}
+
+priv fn on_book(text: str, loopback: bool) -> Models fails { base.Oops } {
+    old_parse(text, fragment.core.price.book.PriceBook.defaults(), loopback)?
+}
+
+/// A config of one slot, `cheap`.
+priv fn cheap_only(row: std.json.Value) -> str {
+    js.obj([("cheap", row.clone())]).encode()
+}
+
+priv fn text_refused(text: str, says: str) {
+    let e = base.refusal((try on_book(text, false)))
+    assert e.says.contains(says) // {text}: {e}
+}
+
+priv fn with_body(body: std.json.Value) -> str {
+    cheap_only(js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://a.example/v1")),
+        ("model", shape.of(FINITE_PRIVATE_FLASH)),
+        ("body", body.clone()),
+    ]))
+}
+
+priv fn pad(n: u64) -> std.json.Value {
+    js.obj([("x", shape.of(std.text.repeat("a", n)))])
+}
+
+/// Goal: a deployment's `models` that the route could not serve is
+/// refused, saying which slot and why, before the deploy and at the
+/// cell's first request. Invalid: an unknown slot (`high` among them),
+/// an unknown provider, a missing or extra field (a key is the deploy's,
+/// never the cell's), a model the book does not price, and a base URL
+/// that is no https on a host name, names a query or a trailing /, or is
+/// a local fleet's fake where none may be, and an id two slots run at two
+/// places. Valid: a local fleet's fake, and one id at one place twice.
+test "a deployments models out of shape are refused" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    text_refused(cheap_only(js.obj([("provider", js.text("anthropic")), ("model", js.text("glm-5-3-flash"))])), "unknown variant `anthropic`")
+    // a provider is its name, a string, as the tagged reading's tag was
+    text_refused(cheap_only(js.obj([("provider", js.obj([("workers_ai", .Null)])), ("model", shape.of(DEEPSEEK_FLASH))])), "invalid type: map")
+    text_refused(cheap_only(js.obj([
+        ("provider", js.obj([("openai", .Null)])),
+        ("base_url", js.text("https://a.example/v1")),
+        ("model", js.text("glm-5-3-flash")),
+    ])), "invalid type: map")
+    text_refused(cheap_only(js.obj([("model", js.text("glm-5-3-flash"))])), "missing field `provider`")
+    text_refused(cheap_only(js.obj([("provider", js.text("openai")), ("model", js.text("glm-5-3-flash"))])), "missing field `base_url`")
+    text_refused(cheap_only(js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://a.example/v1")),
+        ("model", js.text("glm-5-3-flash")),
+        ("key", js.text("fragment-finite-private-key")),
+    ])), "unknown field `key`")
+    text_refused(cheap_only(js.obj([
+        ("provider", js.text("workers_ai")),
+        ("base_url", js.text("https://a.example/v1")),
+        ("model", shape.of(DEEPSEEK_FLASH)),
+    ])), "unknown field `base_url`")
+    text_refused(cheap_only(js.obj([("provider", js.text("openai")), ("base_url", js.text("https://a.example/v1")), ("model", js.text("glm-6"))])), "models.slots.cheap: the model \"glm-6\" is not in the price book")
+    text_refused(cheap_only(js.obj([("provider", js.text("workers_ai")), ("model", js.text("@cf/meta/llama-4-scout-17b-16e-instruct"))])), "not in the price book")
+    text_refused(r#"{"vision": {"provider": "workers_ai", "model": ""}}"#, "models.slots.vision: the model \"\" is not in the price book")
+    for bad in ["http://a.example/v1", "https://a.example:8443/v1", "https://user@a.example/v1", "ftp://a.example/v1", "a.example/v1", "http://127.0.0.1:4810/v1"] {
+        text_refused(cheap_only(js.obj([("provider", js.text("openai")), ("base_url", shape.of(bad)), ("model", js.text("glm-5-3-flash"))])), "models.slots.cheap: base_url:")
+    }
+    for bad in ["https://a.example/v1/", "https://a.example/v1?x=1"] {
+        text_refused(cheap_only(js.obj([("provider", js.text("openai")), ("base_url", shape.of(bad)), ("model", js.text("glm-5-3-flash"))])), "without a query or a trailing /")
+    }
+    text_refused("[]", "models is an object")
+    // a body: an object of the API's own fields, within its bound, naming none of the route's
+    for bad in [js.text("zdr"), js.list([shape.of(routing())]), .Null, shape.of(7i64)] {
+        text_refused(with_body(bad.clone()), "models.slots.cheap: body is a JSON object of the fields every call to this API carries")
+    }
+    for key in ROUTE_KEYS {
+        text_refused(with_body(js.obj([(key.clone(), shape.of(1i64)), ("provider", js.obj([("zdr", js.yes(true))]))])), "models.slots.cheap: body names $key, which the route writes itself")
+    }
+    let two = base.refusal((try on_book(with_body(js.obj([("model", js.text("anthropic/claude-opus-5.5")), ("messages", js.list([]))])), false)))
+    assert two.says.contains("messages") && two.says.contains("model,") && two.says.contains("which the route writes itself") // {two}
+    let at = UPSTREAM_BODY_MAX_BYTES - shape.bytes(pad(0)).len()
+    assert (try on_book(with_body(pad(at)), false)).is_ok() // {UPSTREAM_BODY_MAX_BYTES} bytes of JSON at most
+    text_refused(with_body(pad(at + 1)), "models.slots.cheap: body is ${UPSTREAM_BODY_MAX_BYTES + 1} bytes of JSON, past $UPSTREAM_BODY_MAX_BYTES")
+    text_refused(cheap_only(js.obj([("provider", js.text("workers_ai")), ("model", shape.of(DEEPSEEK_FLASH)), ("body", shape.of(routing()))])), "unknown field `body`")
+    // a local fleet's fake, where its egress may reach local addresses
+    let local = cheap_only(js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("http://127.0.0.1:4810/v1")),
+        ("model", js.text("glm-5-3-flash")),
+    ]))
+    assert up(on_book(local, true)?, "cheap") == openai("http://127.0.0.1:4810/v1", FINITE_PRIVATE_FLASH)
+    assert (try on_book(local, false)).is_err() // a deployment never names one
+    // an id is one model: two slots naming it name one place (a call names it by its id)
+    let elsewhere = js.obj([
+        ("cheap", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://a.example/v1")),
+            ("model", shape.of(DEEPSEEK_FLASH)),
+        ])),
+    ]).encode()
+    text_refused(elsewhere, "models.slots.vision: \"@cf/deepseek-ai/deepseek-v4.1-flash-1017\" is models.slots.cheap's model too, where it runs elsewhere")
+    let two_apis = js.obj([
+        ("cheap", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://a.example/v1")),
+            ("model", shape.of(FINITE_PRIVATE_FLASH)),
+        ])),
+        ("medium", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://b.example/v1")),
+            ("model", shape.of(FINITE_PRIVATE_FLASH)),
+        ])),
+    ])
+    text_refused(two_apis.encode(), "models.slots.medium: \"glm-5-3-flash\" is models.slots.cheap's model too")
+    let one_api = js.obj([
+        ("cheap", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://openrouter.ai/api/v1")),
+            ("model", shape.of(OPENROUTER_FLASH)),
+            ("body", shape.of(routing())),
+        ])),
+        ("medium", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://openrouter.ai/api/v1")),
+            ("model", shape.of(OPENROUTER_FLASH)),
+            ("body", js.obj([
+                ("provider", js.obj([("sort", js.text("price")), ("max_price", shape.of(js.at(js.at(routing(), "provider"), "max_price")))])),
+            ])),
+        ])),
+    ])
+    assert (try on_book(one_api.encode(), false)).is_ok() // one id at one place, its bodies its slots' own, at one ceiling
+    // a model the book prices, whichever slot names it
+    let other = book.clone()
+    other.models.retain({ m => m.model != FINITE_PRIVATE_FLASH })
+    assert base.refusal((try old_parse(FINITE, other, false))).says.contains("models.slots.cheap: the model \"glm-5-3-flash\" is not in the price book")
+}
+
+/// Goal: a model on OpenRouter is priced at the ceiling its slot routes
+/// under (`body.provider.max_price`), from the config alone, whatever
+/// its id (Paul, 2026-10-22): every input token, cached and written
+/// ones too, at `prompt`, output at `completion`, its cost basis that
+/// ceiling with OpenRouter's 5.5% fee, not AI Gateway's 5% (a decision
+/// for Paul). Valid: Finite's GLM-5.3 Flash config charged to the
+/// micro-dollar as its hand-kept row (150,715 / 502,381 µ$ a million),
+/// which stays for its usage queued past a switch; another id at that
+/// ceiling priced the same; a ceiling over a row of the book's; a
+/// ceiling on another API (the e2e's fake). Invalid: a slot on
+/// OpenRouter, however its URL is spelled (case, port 443, a
+/// subdomain), with no ceiling, half a ceiling, or one that is not
+/// dollars from 0 to `CEILING_MAX_USD`; one id at two ceilings.
+test "an openrouter call is charged its own cost" {
+    // FIN-616: an OpenRouter slot's call is charged what OpenRouter said
+    // it cost (`usage.cost`), with its credits' fee and the margin, not
+    // its ceiling; with no cost, or one that is no dollars, its tokens at
+    // the ceiling, as before; another API's `cost` is not read. Method:
+    // the Flash config's call S3 measured, a turn mostly cached.
+    let models = openrouter()
+    let defaults = fragment.core.price.book.PriceBook.defaults()
+    let book = models.priced(defaults.clone())
+    book.keys.append_cloned(models.cost_keys())
+    assert (try book.validate()).is_ok()
+    let slot = models.route(models.named(.Some("cheap"), .None)?)
+    let usage = js.obj([
+        ("prompt_tokens", shape.of(30_000i64)),
+        ("completion_tokens", shape.of(600i64)),
+        ("prompt_tokens_details", js.obj([("cached_tokens", shape.of(25_000i64))])),
+        ("cost", std.json.Value.from_f64(0.001234567)),
+    ])
+    let used = base.must(slot.upstream.used(slot.id(), usage), "it is there")
+    assert used == fragment.core.price.usage.Usage.Key { key: OPENROUTER_COST.clone(), units: 1_234_567 }
+    // $0.001234567 with the 5.5% fee and the 50% margin, rounded up once
+    let paid = book.price(used)?
+    assert (paid.list, paid.charge) == (1_303, 1_954)
+    let ceiling = book.price(base.must(usage_of(slot.id(), usage), "it is there"))?.charge
+    assert paid.charge < ceiling // less than its ceiling: {} < {ceiling}
+    for none in [std.json.Value.Null, std.json.Value.from_f64(-0.01), js.text("0.01"), std.json.Value.from_f64(1e12)] {
+        let u = usage.clone()
+        js.put(mut u, "cost", none.clone())
+        assert slot.upstream.used(slot.id(), u) == usage_of(slot.id(), u) // {none}: its tokens
+    }
+    let no_cost = usage.clone()
+    let _ = js.drop(mut no_cost, "cost")
+    assert (slot.upstream.used(slot.id(), no_cost) is .Some(.Tokens { .. }))
+    let workers = Models.defaults()
+    let cf = workers.route(workers.named(.Some("cheap"), .None)?)
+    assert (cf.upstream.used(cf.id(), usage) is .Some(.Tokens { .. })) // Workers AI's answer names no cost of OpenRouter's
+    assert workers.cost_keys() == models.cost_keys() // the row whatever the slots: a row queued before a slot moved is priced
+}
+
+/// Goal (FIN-1238): on a self-hosted box, whose book has no credits fee
+/// and no margin (`Prices::List`), an OpenRouter slot's ceiling row
+/// carries OpenRouter's whole 5.5%, so a quote, or a call whose answer
+/// names no cost, is charged no less than OpenRouter could bill the
+/// client; hosted, the row is the one it was. Method: a ceiling of $0.15
+/// in and $0.50 out a million, and 10,000 tokens in and 100 out: 1,550
+/// µ$ at the ceiling, 1,635.25 with OpenRouter's fee.
+test "a boxs openrouter ceiling carries openrouters whole fee" {
+    let defaults = fragment.core.price.book.PriceBook.defaults()
+    let model = "deepseek/deepseek-v4.1-flash"
+    let tier = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://openrouter.ai/api/v1")),
+        ("model", shape.of(model)),
+        ("body", js.obj([
+            ("provider", js.obj([
+                ("zdr", js.yes(true)),
+                ("max_price", js.obj([("prompt", std.json.Value.from_f64(0.15)), ("completion", std.json.Value.from_f64(0.5))])),
+            ])),
+        ])),
+    ])
+    let models = parsed(js.obj([("cheap", shape.of(tier)), ("medium", shape.of(tier))]))?
+    let call = fragment.core.price.usage.Usage.Tokens { model: model.clone(), input: 10_000, cached_input: 0, cache_write: 0, output: 100 }
+    let at_box = models.priced(fragment.core.price.book.Prices.List.book(defaults.clone()))
+    assert row(at_box, model) == .Some(fragment.core.price.book.TokenPrices { input: 158_250, cached_input: 158_250, cache_write: 158_250, output: 527_500 }) // the ceiling with OpenRouter's 5.5%
+    assert at_box.price(call)?.charge == 1_636
+    let hosted = models.priced(defaults)
+    assert row(hosted, model) == .Some(fragment.core.price.book.TokenPrices { input: 150_715, cached_input: 150_715, cache_write: 150_715, output: 502_381 }) // hosted, the row it was
+    assert hosted.price(call)?.cost == 1_636 // a box charges what the hosted platform counts as its cost
+}
+
+priv fn tokens_of(model: str, input: u64, cached_input: u64, cache_write: u64, output: u64) -> fragment.core.price.usage.Usage {
+    fragment.core.price.usage.Usage.Tokens { model: model.clone(), input, cached_input, cache_write, output }
+}
+
+/// Both tiers on `model` through OpenRouter, at a ceiling.
+priv fn at_ceiling(model: str, max_price: std.json.Value) -> Models fails { base.Oops } {
+    let tier = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://openrouter.ai/api/v1")),
+        ("model", shape.of(model)),
+        ("body", js.obj([("provider", js.obj([("zdr", js.yes(true)), ("max_price", max_price.clone())]))])),
+    ])
+    parsed(js.obj([("cheap", tier.clone()), ("medium", tier)]))?
+}
+
+priv fn charged(book: fragment.core.price.book.PriceBook, usage: fragment.core.price.usage.Usage) -> fragment.core.price.book.Priced {
+    base.sure((try book.price(usage)), "the book prices it")
+}
+
+/// An agent's call, most of its prompt cached.
+priv fn agents_call(book: fragment.core.price.book.PriceBook, model: str) -> i64 {
+    charged(book, tokens_of(model, 5_000, 25_000, 0, 600)).charge
+}
+
+/// A local fleet's fake as the medium tier.
+priv fn fake(body: std.json.Value) -> str {
+    js.obj([
+        ("medium", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("http://127.0.0.1:4810/v1")),
+            ("model", js.text("deepseek/deepseek-v4.1-flash")),
+            ("body", body.clone()),
+        ])),
+    ]).encode()
+}
+
+priv fn is_refused(move r: Result<Models, base.Oops>, says: str) {
+    let e = base.refusal(r)
+    assert e.says.contains(says) // {e}
+}
+
+/// The cheap tier on OpenRouter, with this `body` or none.
+priv fn routed_with(body: Option<std.json.Value>) -> Models fails { base.Oops } {
+    let tier = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://openrouter.ai/api/v1")),
+        ("model", shape.of(OPENROUTER_FLASH)),
+    ])
+    if body is .Some(body) {
+        js.put(mut tier, "body", body.clone())
+    }
+    parsed(js.obj([("cheap", tier)]))?
+}
+
+priv fn spelled(base_url: str, model: str) -> Models fails { base.Oops } {
+    parsed(js.obj([("cheap", js.obj([("provider", js.text("openai")), ("base_url", shape.of(base_url)), ("model", shape.of(model))]))]))?
+}
+
+test "an openrouter slot is priced at its ceiling" {
+    let defaults = fragment.core.price.book.PriceBook.defaults()
+    let kept = defaults.models.find({ m => m.model == OPENROUTER_FLASH }).map({ move m => m.price })
+    let glm = openrouter().priced(defaults.clone())
+    assert row(glm, OPENROUTER_FLASH) == .Some(fragment.core.price.book.TokenPrices { input: 150_715, cached_input: 150_715, cache_write: 150_715, output: 502_381 }) // today's GLM-5.3 Flash, unchanged
+    assert (glm.models.len(), kept) == (defaults.models.len(), row(glm, OPENROUTER_FLASH)) // the config's ceiling over the code's row, the same: one row for the two tiers that run it
+    assert (try glm.validate()).is_ok()
+    let deepseek = at_ceiling("deepseek/deepseek-v4.1-flash", js.obj([("prompt", std.json.Value.from_f64(0.15)), ("completion", std.json.Value.from_f64(0.5))]))?.priced(defaults.clone())
+    for (book, model) in [(glm.clone(), OPENROUTER_FLASH), (deepseek.clone(), "deepseek/deepseek-v4.1-flash")] {
+        let m = 1_000_000u64
+        for (p, ceiling) in [(charged(book, tokens_of(model, m, 0, 0, 0)), 150_000i64), (charged(book, tokens_of(model, 0, m, 0, 0)), 150_000), (charged(book, tokens_of(model, 0, 0, m, 0)), 150_000), (charged(book, tokens_of(model, 0, 0, 0, m)), 500_000)] {
+            let with_fee = ceiling * (fragment.core.price.limits.BP + fragment.core.price.defaults.OPENROUTER_FEE_BP).to_i64() / fragment.core.price.limits.BP.to_i64()
+            assert ((p.cost) >= with_fee && (p.cost) <= with_fee + 1) // {model} {p:?}: OpenRouter bills at most {with_fee} µ$ with its fee
+            assert p.charge >= p.cost * 3 / 2 // {model} {p:?}: the margin on top
+        }
+        assert charged(book, tokens_of(model, m, 0, 0, 0)) == fragment.core.price.book.Priced { list: 150_715, cost: 158_251, charge: 237_377 } // {model}
+        assert charged(book, tokens_of(model, 0, 0, 0, m)) == fragment.core.price.book.Priced { list: 502_381, cost: 527_501, charge: 791_251 } // {model}
+        assert book.price(tokens_of(model, 26_000, 0, 0, 200))? == fragment.core.price.book.Priced { list: 4_020, cost: 4_221, charge: 6_331 } // {model}: S3's turn
+        // an agent's call, most of its prompt cached: dearer than on Workers AI, which priced a cached
+        // token at a fifth (GLM-5.3 Flash there, retired 2026-11-20, its row kept)
+        assert (agents_call(book, model), agents_call(book, "@cf/zai-org/glm-5.3-flash")) == (7_597, 2_835) // {model}
+    }
+    // after the switch, GLM's usage still queued is priced as it was: the code keeps its row
+    assert row(deepseek, OPENROUTER_FLASH) == kept
+    assert deepseek.models.len() == defaults.models.len() + 1
+    assert deepseek.price(tokens_of(OPENROUTER_FLASH, 26_000, 0, 0, 200))? == glm.price(tokens_of(OPENROUTER_FLASH, 26_000, 0, 0, 200))?
+    // a ceiling's cents, rounded up to a micro-dollar a million, never down
+    let odd = base.must((up(at_ceiling("deepseek/deepseek-v4.1-flash", js.obj([("prompt", std.json.Value.from_f64(0.1234567)), ("completion", shape.of(0i64))]))?, "cheap").ceiling(fragment.core.price.limits.CREDITS_FEE_BP_DEFAULT)?), "it is there")
+    assert (odd.input, odd.output) == (fragment.core.price.defaults.openrouter(123_457, fragment.core.price.limits.CREDITS_FEE_BP_DEFAULT), 0)
+    // a ceiling over the book's own row of that id
+    let opus = at_ceiling("anthropic/claude-opus-5.5", js.obj([("prompt", shape.of(5i64)), ("completion", shape.of(25i64))]))?.priced(defaults.clone())
+    assert row(opus, "anthropic/claude-opus-5.5").map({ move p => (p.input, p.cached_input, p.output) }) == .Some((fragment.core.price.defaults.openrouter(5_000_000, fragment.core.price.limits.CREDITS_FEE_BP_DEFAULT), fragment.core.price.defaults.openrouter(5_000_000, fragment.core.price.limits.CREDITS_FEE_BP_DEFAULT), fragment.core.price.defaults.openrouter(25_000_000, fragment.core.price.limits.CREDITS_FEE_BP_DEFAULT)))
+    assert opus.models.len() == defaults.models.len()
+    // on another API (the e2e's fake), a ceiling prices it too; without one, the book must
+    let local = old_parse(fake(routing()), defaults, true)?.priced(defaults.clone())
+    assert row(local, "deepseek/deepseek-v4.1-flash") == row(glm, OPENROUTER_FLASH)
+    assert base.refusal((try old_parse(fake(js.obj([("provider", js.obj([("zdr", js.yes(true))]))])), defaults, true))).says.contains("models.slots.medium: the model \"deepseek/deepseek-v4.1-flash\" is not in the price book")
+    // refused, saying why
+    let no_ceiling = "models.slots.cheap: a model on OpenRouter is priced at the ceiling its calls route under: name it in body.provider.max_price"
+    is_refused((try routed_with(.None)), no_ceiling)
+    is_refused((try routed_with(.Some(js.obj([("provider", js.obj([("zdr", js.yes(true)), ("sort", js.text("throughput"))]))])))), no_ceiling)
+    is_refused((try routed_with(.Some(js.obj([("transforms", js.list([]))])))), no_ceiling)
+    // OpenRouter by its host as the URL parses, however it is spelled, even for a model the book prices
+    for base_url in ["https://OPENROUTER.AI/api/v1", "https://openrouter.ai:443/api/v1", "https://OpenRouter.ai:443/api/v1", "https://eu.openrouter.ai/api/v1", "https://EU.OpenRouter.AI/api/v1"] {
+        for model in ["anthropic/claude-opus-5.5", OPENROUTER_FLASH] {
+            is_refused((try spelled(base_url, model)), no_ceiling)
+        }
+    }
+    for elsewhere in ["https://notopenrouter.ai/api/v1", "https://openrouter.ai.example/api/v1"] {
+        assert (try spelled(elsewhere, "anthropic/claude-opus-5.5")).is_ok() // {elsewhere} is another API, the book's row its price
+    }
+    is_refused((try at_ceiling(OPENROUTER_FLASH, js.obj([("prompt", std.json.Value.from_f64(0.15))]))), "models.slots.cheap: body.provider.max_price.completion is the dollars a million tokens its calls are priced at, from 0 to 1000, not nothing")
+    is_refused((try at_ceiling(OPENROUTER_FLASH, js.obj([("completion", std.json.Value.from_f64(0.5))]))), "body.provider.max_price.prompt is the dollars a million tokens")
+    for bad in [std.json.Value.from_f64(-0.01), js.text("0.15"), std.json.Value.from_f64(1000.5), std.json.Value.Null, js.obj([("usd", std.json.Value.from_f64(0.15))])] {
+        is_refused((try at_ceiling(OPENROUTER_FLASH, js.obj([("prompt", bad.clone()), ("completion", std.json.Value.from_f64(0.5))]))), "body.provider.max_price.prompt is the dollars a million tokens its calls are priced at, from 0 to 1000, not ${bad.encode()}")
+    }
+    is_refused((try at_ceiling(OPENROUTER_FLASH, std.json.Value.from_f64(0.15))), "body.provider.max_price.prompt is the dollars a million tokens")
+    assert (try at_ceiling(OPENROUTER_FLASH, js.obj([("prompt", shape.of(1000i64)), ("completion", shape.of(0i64))]))).is_ok() // {CEILING_MAX_USD} at most
+    let two = js.obj([
+        ("cheap", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://openrouter.ai/api/v1")),
+            ("model", shape.of(OPENROUTER_FLASH)),
+            ("body", shape.of(routing())),
+        ])),
+        ("medium", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://openrouter.ai/api/v1")),
+            ("model", shape.of(OPENROUTER_FLASH)),
+            ("body", js.obj([
+                ("provider", js.obj([
+                    ("max_price", js.obj([("prompt", std.json.Value.from_f64(0.2)), ("completion", std.json.Value.from_f64(0.5))])),
+                ])),
+            ])),
+        ])),
+    ])
+    is_refused((try old_parse(two.encode(), defaults, false)), "models.slots.medium: \"z-ai/glm-5.3-flash\" is models.slots.cheap's model too, at another price")
+}
+
+/// Tinfoil's DeepSeek V4.1 Flash as a slot names it: its list on
+/// 2026-10-22 (`GET https://inference.tinfoil.sh/v1/models`), $0.65 in,
+/// $0.13 cached, $1.45 out a million tokens.
+pub fn tinfoil(move price: std.json.Value) -> std.json.Value {
+    js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://inference.tinfoil.sh/v1")),
+        ("model", js.text("deepseek-v4-1-flash")),
+        ("price", shape.of(price)),
+    ])
+}
+
+priv fn list_tokens(input: u64, cached_input: u64, output: u64) -> fragment.core.price.usage.Usage {
+    fragment.core.price.usage.Usage.Tokens { model: "deepseek-v4-1-flash", input, cached_input, cache_write: 0, output }
+}
+
+/// Goal: a model on an API that is not OpenRouter is priced at the list
+/// price its slot names (`price`), from the config alone, whatever its
+/// id (Paul, 2026-10-22: a model is a config's choice): input at
+/// `input`, cached input at `cached_input` (else `input`), a cache write
+/// at `input`, output at `output`, then the book's fee and margin as on
+/// any row. Valid: Tinfoil's DeepSeek V4.1 Flash as the fallback,
+/// charged to the micro-dollar; its cached price left out; a price over
+/// a row of the book's (Finite Private's); one id at one price in two
+/// slots; a price of 0. Invalid: a price on OpenRouter (its ceiling is
+/// its price), beside a ceiling, out of 0 to `CEILING_MAX_USD`, a field
+/// it does not take, one missing, one not a number; one id at two prices.
+test "a slot names its models list price" {
+    let defaults = fragment.core.price.book.PriceBook.defaults()
+    let listed = js.obj([
+        ("input", std.json.Value.from_f64(0.65)),
+        ("cached_input", std.json.Value.from_f64(0.13)),
+        ("output", std.json.Value.from_f64(1.45)),
+    ])
+    let models = parsed(js.obj([("fallback", shape.of(tinfoil(listed.clone())))]))?
+    assert (up(models, "fallback") is .Openai { price: .Some(p), .. } && shape.of(p.clone()) == listed) // the fallback names its price: {:?}
+    assert shape.of(up(models, "fallback")) == tinfoil(listed.clone()) // its wire form is the config's
+    let book = models.priced(defaults.clone())
+    assert row(book, "deepseek-v4-1-flash") == .Some(fragment.core.price.book.TokenPrices { input: 650_000, cached_input: 130_000, cache_write: 650_000, output: 1_450_000 })
+    assert book.models.len() == defaults.models.len() + 1
+    assert (try book.validate()).is_ok()
+    // the list, the book's 5% fee on it, then its 50% margin
+    assert book.price(list_tokens(1_000_000, 0, 0))? == fragment.core.price.book.Priced { list: 650_000, cost: 682_500, charge: 1_023_750 }
+    assert book.price(list_tokens(0, 1_000_000, 0))? == fragment.core.price.book.Priced { list: 130_000, cost: 136_500, charge: 204_750 }
+    assert book.price(list_tokens(0, 0, 1_000_000))? == fragment.core.price.book.Priced { list: 1_450_000, cost: 1_522_500, charge: 2_283_750 }
+    // an agent's call, most of its prompt cached
+    assert book.price(list_tokens(5_000, 25_000, 600))?.charge == 11_608
+    // its cached price left out: its input's, never cheaper than it could be
+    let uncached = parsed(js.obj([
+        ("fallback", shape.of(tinfoil(js.obj([("input", std.json.Value.from_f64(0.65)), ("output", std.json.Value.from_f64(1.45))])))),
+    ]))?.priced(defaults.clone())
+    assert row(uncached, "deepseek-v4-1-flash").map({ move p => p.cached_input }) == .Some(650_000)
+    // over the book's own row of that id: Finite Private's, named by the config
+    let private = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://finite-private.finite.containers.tinfoil.dev/v1")),
+        ("model", shape.of(FINITE_PRIVATE_FLASH)),
+        ("price", js.obj([
+            ("input", std.json.Value.from_f64(0.2)),
+            ("cached_input", std.json.Value.from_f64(0.04)),
+            ("output", std.json.Value.from_f64(0.6)),
+        ])),
+    ])
+    let book = parsed(js.obj([("cheap", shape.of(private)), ("medium", shape.of(private)), ("vision", shape.of(private))]))?.priced(defaults.clone())
+    assert row(book, FINITE_PRIVATE_FLASH) == .Some(fragment.core.price.book.TokenPrices { input: 200_000, cached_input: 40_000, cache_write: 200_000, output: 600_000 })
+    assert book.models.len() == defaults.models.len() // one row, the config's over the code's
+    assert (try parsed(js.obj([("fallback", shape.of(tinfoil(js.obj([("input", shape.of(0i64)), ("output", shape.of(0i64))]))))]))).is_ok() // a free model is priced at nothing
+    assert (try parsed(js.obj([("fallback", shape.of(tinfoil(js.obj([("input", shape.of(1000i64)), ("output", shape.of(1000i64))]))))]))).is_ok() // {CEILING_MAX_USD} at most
+    // refused, saying why
+    let routed = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://openrouter.ai/api/v1")),
+        ("model", shape.of(OPENROUTER_FLASH)),
+        ("body", shape.of(routing())),
+        ("price", shape.of(listed)),
+    ])
+    refused_saying(js.obj([("cheap", shape.of(routed))]), "models.slots.cheap: a model on OpenRouter is priced at its ceiling (body.provider.max_price), not a price of its own")
+    let both = tinfoil(listed.clone())
+    js.put(mut both, "body", js.obj([("provider", js.obj([("max_price", js.obj([("prompt", shape.of(1i64)), ("completion", shape.of(2i64))]))]))]))
+    refused_saying(js.obj([("fallback", shape.of(both))]), "models.slots.fallback: name its price, or a ceiling (body.provider.max_price), not both")
+    for (field, bad) in [("input", std.json.Value.from_f64(-0.01)), ("output", std.json.Value.from_f64(1000.5)), ("cached_input", shape.of(-1i64))] {
+        let p = listed.clone()
+        js.put(mut p, field, bad.clone())
+        refused_saying(js.obj([("fallback", shape.of(tinfoil(p)))]), "models.slots.fallback: price.$field is the dollars a million tokens its API lists, from 0 to 1000, not ${bad.encode()}")
+    }
+    refused_saying(js.obj([
+        ("fallback", shape.of(tinfoil(js.obj([
+        ("input", std.json.Value.from_f64(0.65)),
+        ("output", std.json.Value.from_f64(1.45)),
+        ("cache_write", std.json.Value.from_f64(0.65)),
+    ])))),
+    ]), "models.slots.fallback: price names \"cache_write\": it names input, cached_input (optional) and output")
+    refused_saying(js.obj([("fallback", shape.of(tinfoil(js.obj([("input", std.json.Value.from_f64(0.65))]))))]), "models.slots.fallback: price.output is the dollars a million tokens its API lists, from 0 to 1000, not nothing")
+    refused_saying(js.obj([("fallback", shape.of(tinfoil(js.obj([("input", js.text("0.65")), ("output", std.json.Value.from_f64(1.45))]))))]), "models.slots.fallback: price.input is the dollars a million tokens its API lists, from 0 to 1000, not \"0.65\"")
+    refused_saying(js.obj([("fallback", shape.of(tinfoil(std.json.Value.from_f64(0.65))))]), "models.slots.fallback: price is a JSON object, {\"input\": <$>, \"cached_input\"?: <$>, \"output\": <$>} a million tokens, not 0.65")
+    refused_saying(js.obj([
+        ("fallback", js.obj([("provider", js.text("workers_ai")), ("model", shape.of(DEEPSEEK_FLASH)), ("price", shape.of(listed))])),
+    ]), "unknown field `price`")
+    // one id is one row: two slots running it name one price
+    let dearer = tinfoil(js.obj([("input", std.json.Value.from_f64(0.7)), ("output", std.json.Value.from_f64(1.45))]))
+    refused_saying(js.obj([("fallback", shape.of(tinfoil(listed.clone()))), ("vision", shape.of(dearer))]), "models.slots.vision: \"deepseek-v4-1-flash\" is models.slots.fallback's model too, at another price")
+    assert (try parsed(js.obj([("fallback", shape.of(tinfoil(listed.clone()))), ("vision", shape.of(tinfoil(listed.clone())))]))).is_ok() // one id at one price, twice
+    // without one, a model the book does not price is refused, saying what to name
+    let bare = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://inference.tinfoil.sh/v1")),
+        ("model", js.text("deepseek-v4-1-flash")),
+    ])
+    refused_saying(js.obj([("fallback", shape.of(bare))]), "models.slots.fallback: the model \"deepseek-v4-1-flash\" is not in the price book, which prices")
+    refused_saying(js.obj([("fallback", shape.of(bare))]), "name its list price at its API (price: {\"input\": <$>, \"cached_input\"?: <$>, \"output\": <$>} a million tokens)")
+}
+
+/// Goal: a `vision` call falls back to the deployment's fallback only
+/// when the fallback's slot says its model reads images (`"images":
+/// true`), on either kind of upstream; a tier's call falls back as
+/// before, whatever its fallback reads; the fallback running the vision
+/// model's own call is none. Invalid: an `images` that is no boolean.
+/// Method: the defaults (DeepSeek reads no images), the private tier's
+/// (Finite Private's vision, Tinfoil's fallback reading images), and
+/// `Tries` over each.
+test "vision falls back only to a model that reads images" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    assert defaults().fallback_of(VISION) == .None // Inkling 2 Small, the default fallback, is not said to read images
+    assert images_of(defaults()).is_empty() // unsaid, no slot reads images
+    let private = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://finite-private.finite.containers.tinfoil.dev/v1")),
+        ("model", shape.of(FINITE_PRIVATE_FLASH)),
+    ])
+    let listed = js.obj([
+        ("input", std.json.Value.from_f64(0.65)),
+        ("cached_input", std.json.Value.from_f64(0.13)),
+        ("output", std.json.Value.from_f64(1.45)),
+    ])
+    let seeing = tinfoil(listed.clone())
+    js.put(mut seeing, "images", js.yes(true))
+    let tier = parsed(js.obj([("cheap", shape.of(private)), ("medium", shape.of(private)), ("fallback", shape.of(seeing)), ("vision", shape.of(private))]))?
+    assert images_of(tier) == ["fallback"]
+    assert up(tier, "fallback") == up(parsed(js.obj([("fallback", shape.of(tinfoil(listed.clone())))]))?, "fallback") // where it runs is as before: images is the slot's
+    assert tier.fallback_of(VISION) == .Some(tier.route(Named.Fallback))
+    // a vision call on Finite Private, failed before answering: once more on Tinfoil
+    let tries = Tries.new(tier.route(Named.Vision), tier.fallback_of(VISION))
+    assert tries.after(Tried.Answered(503)).map({ move m => m.id() }) == .Some("deepseek-v4-1-flash")
+    assert tries.after(Tried.Answered(503)) == .None // and no third try
+    // a fallback that says nothing: a vision call has none, a tier's call falls back as ever
+    let unsaid = parsed(js.obj([
+        ("cheap", shape.of(private)),
+        ("medium", shape.of(private)),
+        ("fallback", shape.of(tinfoil(listed.clone()))),
+        ("vision", shape.of(private)),
+    ]))?
+    assert unsaid.fallback_of(VISION) == .None
+    let tries = Tries.new(unsaid.route(Named.Vision), unsaid.fallback_of(VISION))
+    assert tries.after(Tried.Answered(503)) == .None // its failure is the call's
+    let tries = Tries.new(unsaid.route(CHEAP), .Some(unsaid.route(Named.Fallback)))
+    assert tries.after(Tried.Answered(503)).is_some()
+    let false_said = parsed(js.obj([
+        ("fallback", js.obj([("provider", js.text("workers_ai")), ("model", shape.of(DEEPSEEK_FLASH)), ("images", js.yes(false))])),
+    ]))?
+    assert false_said.fallback_of(VISION) == .None // false is unsaid
+    // on Workers AI too; and DeepSeek V4.1 Flash behind its own vision call is no fallback
+    let both = parsed(js.obj([
+        ("fallback", js.obj([("provider", js.text("workers_ai")), ("model", shape.of(DEEPSEEK_FLASH)), ("images", js.yes(true))])),
+    ]))?
+    assert (up(both, "fallback").clone(), both.fallback_of(VISION).map({ move m => m.id() })) == (workers_ai(DEEPSEEK_FLASH), .Some(DEEPSEEK_FLASH))
+    let tries = Tries.new(both.route(Named.Vision), both.fallback_of(VISION))
+    assert tries.after(Tried.Answered(503)) == .None // the same model again is no fallback
+    // refused, saying why
+    for bad in [js.text("yes"), shape.of(1i64), .Null] {
+        let e = base.refusal((try parsed(js.obj([
+            ("fallback", js.obj([("provider", js.text("workers_ai")), ("model", shape.of(DEEPSEEK_FLASH)), ("images", shape.of(bad))])),
+        ]))))
+        assert e.says == "models.slots.fallback: images is true (its model reads images) or false, not ${bad.encode()}"
+    }
+    assert base.refusal((try parsed(js.obj([
+        ("fallback", js.obj([("provider", js.text("workers_ai")), ("model", shape.of(DEEPSEEK_FLASH)), ("seeing", js.yes(true))])),
+    ])))).says.contains("unknown field `seeing`") // the rest is the upstream's, as before
+    assert base.refusal((try parsed(js.list([])))).says.starts_with("models is an object") // no object: refused
+}
+
+priv fn slots_place(m: Models, name: str) -> u64 {
+    base.must(m.slot_at(name), "a slot of the name")
+}
+
+test "native images keep their capability and never fall back to text only" {
+    let models = Models.defaults()
+    let cheap = slots_place(models, "cheap")
+    models.slots[cheap].images = true
+    let user = js.obj([
+        ("messages", js.list([js.obj([
+            ("role", js.text("user")),
+            ("content", js.list([js.obj([("type", js.text("image_url")), ("image_url", js.obj([("url", js.text("data:image/png;base64,eA=="))]))])])),
+        ])])),
+    ])
+    let tool = js.obj([
+        ("messages", js.list([js.obj([("role", js.text("tool")), ("content", shape.of(js.at(js.nth(js.at(user, "messages"), 0), "content")))])])),
+    ])
+    let text = js.obj([("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hello"))])]))])
+    assert models.fallback_for_input("cheap", text).is_some() // existing text fallback
+    assert models.fallback_for_input("cheap", user).is_none()
+    assert models.fallback_for_input("cheap", tool).is_none()
+    let fallback = slots_place(models, "fallback")
+    models.slots[fallback].images = true
+    assert models.fallback_for_input("cheap", user).is_some()
+    assert models.fallback_for_input("cheap", tool).is_some()
+    let ids = models.ids_by_name()
+    assert base.must(ids.images.clone(), "it is there") == ["$DEEPSEEK_FLASH", "$INKLING_SMALL"]
+    let replay = shape.read<fragment.proto.computer.ModelIds>(shape.of(ids))?
+    assert ids == replay
+    let old: fragment.proto.computer.ModelIds = shape.read(js.obj([("cheap", js.text("a")), ("medium", js.text("b")), ("fallback", js.text("c")), ("vision", js.text("d"))]))?
+    assert old.images.is_none() // old cell metadata remains readable
+}
+
+priv fn mark(move slot: std.json.Value) -> std.json.Value {
+    js.put(mut slot, "private", js.yes(true))
+    slot
+}
+
+priv fn routed_slot() -> std.json.Value {
+    js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://openrouter.ai/api/v1")),
+        ("model", shape.of(OPENROUTER_FLASH)),
+        ("body", shape.of(routing())),
+    ])
+}
+
+priv fn open_to(tier: str, slot: str, why: str) -> str {
+    "models.slots.$slot: the route $tier is private, and its agents' $why reach $slot, so mark a private model there (\"private\": true)"
+}
+
+priv fn not_private(slot: str) -> str {
+    "models.slots.$slot: Workers AI and OpenRouter are not private: only a confidential API (Finite Private's, Tinfoil's) is marked private"
+}
+
+priv fn slots_reached(m: Models, route: u64) -> Vec<str> {
+    seq.map(m.reached(route), { pair => pair.0.clone() })
+}
+
+/// Goal (Paul, 2026-10-22: "When a user has private selected, it's not
+/// appropriate to fall back to a non-private model"): a deployment whose
+/// tiers are private keeps every slot their calls reach private, their
+/// images' (`vision`) and their fallback's, and a private vision model's
+/// fallback too; Workers AI and OpenRouter are never private. Valid: the
+/// private tier (all four private), a private fallback behind tiers that
+/// are not, nothing private (today's configs, unchanged). Invalid: a
+/// private tier with vision or the fallback on Workers AI, a private
+/// vision model with a fallback that is not, a slot on Workers AI or
+/// OpenRouter marked private, a mark that is no boolean.
+test "a private slots calls reach only private models" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let private = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://finite-private.finite.containers.tinfoil.dev/v1")),
+        ("model", shape.of(FINITE_PRIVATE_FLASH)),
+    ])
+    let seeing = tinfoil(js.obj([
+        ("input", std.json.Value.from_f64(0.65)),
+        ("cached_input", std.json.Value.from_f64(0.13)),
+        ("output", std.json.Value.from_f64(1.45)),
+    ]))
+    js.put(mut seeing, "images", js.yes(true))
+    let flash = js.obj([("provider", js.text("workers_ai")), ("model", shape.of(DEEPSEEK_FLASH))])
+    let tier = parsed(js.obj([
+        ("cheap", shape.of(mark(private.clone()))),
+        ("medium", shape.of(mark(private.clone()))),
+        ("fallback", shape.of(mark(seeing.clone()))),
+        ("vision", shape.of(mark(private.clone()))),
+    ]))?
+    assert (private_(tier), images_of(tier)) == (["cheap", "fallback", "medium", "vision"], ["fallback"])
+    assert up(tier, "cheap") == up(parsed(js.obj([("cheap", shape.of(private))]))?, "cheap") // where it runs is as before: private is the slot's
+    assert private_(defaults()).is_empty()
+    assert (try parsed(js.obj([("fallback", shape.of(mark(seeing.clone())))]))).is_ok() // a private fallback behind tiers that are not
+    assert private_(openrouter()).is_empty() // today's configs say nothing, and parse as before
+    // a private tier's agents reach only private slots: their turns, failures, stalls, images, and
+    // Hermes' recovery of a failed vision call to their main model, which is the tier itself
+    for (t, name) in [(0u64, "cheap"), (1, "medium")] {
+        assert slots_reached(tier, t) == [name.clone(), FALLBACK, VISION]
+        assert tier.reached(t).all({ pair => tier.slot_private(pair.0) }) // {name}
+    }
+    // a private tier beside one that is not (Private and Standard): each route its own
+    let mixed = parsed(js.obj([
+        ("cheap", shape.of(mark(private.clone()))),
+        ("medium", shape.of(routed_slot())),
+        ("fallback", shape.of(mark(seeing.clone()))),
+        ("vision", shape.of(mark(private.clone()))),
+    ]))?
+    assert private_(mixed) == ["cheap", "fallback", "vision"]
+    assert mixed.reached(0).all({ pair => mixed.slot_private(pair.0) }) // Private's chain is private
+    assert !mixed.slot_private("medium") // Standard's agents recover to Standard: theirs, and promised nothing
+    // a private vision and fallback behind tiers that are not (#540's review): parsed, and no route
+    // is private, so nothing is promised: a vision call whose fallback fails too may be recovered by
+    // Hermes to the agent's own main model, a Workers AI tier, which is that agent's route
+    let behind = parsed(js.obj([("fallback", shape.of(mark(seeing.clone()))), ("vision", shape.of(mark(private.clone())))]))?
+    assert private_(behind) == ["fallback", "vision"]
+    let recovered: Vec<str> = slots_reached(behind, 0)
+    assert recovered == ["cheap", FALLBACK, VISION]
+    assert !behind.slot_private("cheap") && !behind.slot_private("medium") // no private route: its agents chose none
+    let tries = Tries.new(behind.route(Named.Vision), behind.fallback_of(VISION))
+    assert tries.after(Tried.Answered(429)).map({ move m => m.id() }) == .Some("deepseek-v4-1-flash") // vision's 429: its fallback
+    assert tries.after(Tried.Answered(429)) == .None // the fallback's 429 too: the call's, for Hermes to recover to the main model
+    // refused, saying which slot to change and why the private tier reaches it
+    refused_with(js.obj([("cheap", shape.of(mark(private.clone()))), ("fallback", shape.of(mark(seeing.clone())))]), open_to("cheap", VISION, "images"))
+    refused_with(js.obj([
+        ("medium", shape.of(mark(private.clone()))),
+        ("fallback", shape.of(mark(seeing.clone()))),
+        ("vision", shape.of(private.clone())),
+    ]), open_to("medium", VISION, "images"))
+    refused_with(js.obj([
+        ("cheap", shape.of(mark(private.clone()))),
+        ("medium", shape.of(mark(private.clone()))),
+        ("fallback", shape.of(seeing.clone())),
+        ("vision", shape.of(mark(private.clone()))),
+    ]), open_to("cheap", FALLBACK, "failures and stalls"))
+    refused_with(js.obj([("medium", shape.of(mark(private.clone()))), ("vision", shape.of(mark(private.clone())))]), open_to("medium", FALLBACK, "failures and stalls"))
+    refused_with(js.obj([
+        ("cheap", shape.of(mark(private.clone()))),
+        ("fallback", shape.of(mark(flash.clone()))),
+        ("vision", shape.of(mark(private.clone()))),
+    ]), not_private("fallback"))
+    let routed = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://openrouter.ai/api/v1")),
+        ("model", shape.of(OPENROUTER_FLASH)),
+        ("body", shape.of(routing())),
+    ])
+    refused_with(js.obj([
+        ("cheap", shape.of(mark(routed))),
+        ("fallback", shape.of(mark(seeing.clone()))),
+        ("vision", shape.of(mark(private.clone()))),
+    ]), not_private("cheap"))
+    for bad in [js.text("yes"), shape.of(1i64)] {
+        let slot = private.clone()
+        js.put(mut slot, "private", bad.clone())
+        refused_with(js.obj([("cheap", shape.of(slot))]), "models.slots.cheap: private is true (its model is private: confidential inference that keeps nothing) or false, not ${bad.encode()}")
+    }
+}
+
+priv fn labels(m: Models) -> Vec<Option<str>> {
+    seq.map(m.routes, { r => r.label.clone() })
+}
+
+priv fn flash_labelled(label: std.json.Value) -> std.json.Value {
+    js.obj([("provider", js.text("workers_ai")), ("model", shape.of(DEEPSEEK_FLASH)), ("label", label.clone())])
+}
+
+/// Goal: the routes Settings offers are the deployment's (Paul,
+/// 2026-10-24: "Private (recommended)" and "Standard"): a tier slot's
+/// `label` names its route, carried in the computer's view with whether
+/// it is private and its fallback's and vision model's ids; where the
+/// slot runs is as before. Invalid: a label on `fallback` or `vision`
+/// (no one picks those), an empty, overlong, multi-line or non-text one.
+test "a tiers label names the route settings offers" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let private = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://finite-private.finite.containers.tinfoil.dev/v1")),
+        ("model", shape.of(FINITE_PRIVATE_FLASH)),
+        ("private", js.yes(true)),
+    ])
+    let labelled = private.clone()
+    js.put(mut labelled, "label", js.text("  Private (recommended) "))
+    let standard = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://openrouter.ai/api/v1")),
+        ("model", shape.of(OPENROUTER_FLASH)),
+        ("body", shape.of(routing())),
+        ("label", js.text("Standard")),
+    ])
+    let fallback = tinfoil(js.obj([
+        ("input", std.json.Value.from_f64(0.65)),
+        ("cached_input", std.json.Value.from_f64(0.13)),
+        ("output", std.json.Value.from_f64(1.45)),
+    ]))
+    js.put(mut fallback, "private", js.yes(true))
+    let routes = parsed(js.obj([
+        ("cheap", shape.of(labelled)),
+        ("medium", shape.of(standard)),
+        ("fallback", shape.of(fallback)),
+        ("vision", shape.of(private)),
+    ]))?
+    assert labels(routes) == [.Some("Private (recommended)"), .Some("Standard")] // trimmed
+    let bare = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://finite-private.finite.containers.tinfoil.dev/v1")),
+        ("model", shape.of(FINITE_PRIVATE_FLASH)),
+    ])
+    assert up(routes, "cheap") == up(parsed(js.obj([("cheap", shape.of(bare))]))?, "cheap") // where it runs is as before: the label is the route's
+    let view = shape.of(routes.ids_by_name())
+    assert js.at(js.at(view, "routes"), "cheap") == js.obj([
+        ("label", js.text("Private (recommended)")),
+        ("private", js.yes(true)),
+        ("fallback", js.text("deepseek-v4-1-flash")),
+        ("vision", shape.of(FINITE_PRIVATE_FLASH)),
+    ])
+    assert js.at(js.at(view, "routes"), "medium") == js.obj([
+        ("label", js.text("Standard")),
+        ("private", js.yes(false)),
+        ("fallback", js.text("deepseek-v4-1-flash")),
+        ("vision", shape.of(FINITE_PRIVATE_FLASH)),
+    ])
+    assert labels(defaults()) == [.None, .None] // unnamed, none: Settings offers the routes by their names, as before
+    assert js.at(js.at(shape.of(defaults().ids_by_name()), "routes"), "cheap").get_view("label").is_none()
+    // refused, saying why
+    for slot in ["fallback", "vision"] {
+        let e = base.refusal((try parsed(js.obj([(slot.clone(), shape.of(flash_labelled(js.text("Backup"))))]))))
+        assert e.says.starts_with("models.slots.$slot: unknown field `label`") // a label is a route's: {e}
+    }
+    let long = std.text.repeat("x", LABEL_MAX_CHARS + 1)
+    for bad in [js.text(""), js.text("   "), shape.of(long), js.text("two\nlines"), shape.of(7i64), .Null] {
+        refused_with(js.obj([("cheap", shape.of(flash_labelled(bad.clone())))]), "models.routes.cheap: label is 1 to $LABEL_MAX_CHARS characters of plain text, not ${bad.encode()}")
+    }
+    assert (try parsed(js.obj([("cheap", shape.of(flash_labelled(shape.of(std.text.repeat("x", LABEL_MAX_CHARS)))))]))).is_ok() // {LABEL_MAX_CHARS} at most
+}
+
+/// Private and Standard as a deployment names them per route (Paul,
+/// 2026-10-24): Private the cheap tier on Finite Private, the route's
+/// four's Tinfoil fallback and Finite Private vision behind it; Standard
+/// the medium tier on OpenRouter, a slot of its own (`cloudflare`, Workers
+/// AI's DeepSeek V4.1 Flash, reading images) its fallback and its vision.
+pub fn per_route() -> std.json.Value {
+    js.obj([
+        ("cheap", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://finite-private.finite.containers.tinfoil.dev/v1")),
+            ("model", shape.of(FINITE_PRIVATE_FLASH)),
+            ("private", js.yes(true)),
+            ("label", js.text("Private (recommended)")),
+        ])),
+        ("medium", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://openrouter.ai/api/v1")),
+            ("model", shape.of(OPENROUTER_FLASH)),
+            ("body", shape.of(routing())),
+            ("label", js.text("Standard")),
+            ("fallback", js.text("cloudflare")),
+            ("vision", js.text("cloudflare")),
+        ])),
+        ("fallback", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://inference.tinfoil.sh/v1")),
+            ("model", js.text("deepseek-v4-1-flash")),
+            ("price", js.obj([
+                ("input", std.json.Value.from_f64(0.65)),
+                ("cached_input", std.json.Value.from_f64(0.13)),
+                ("output", std.json.Value.from_f64(1.45)),
+            ])),
+            ("images", js.yes(true)),
+            ("private", js.yes(true)),
+        ])),
+        ("vision", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://finite-private.finite.containers.tinfoil.dev/v1")),
+            ("model", shape.of(FINITE_PRIVATE_FLASH)),
+            ("private", js.yes(true)),
+        ])),
+        ("cloudflare", js.obj([("provider", js.text("workers_ai")), ("model", shape.of(DEEPSEEK_FLASH)), ("images", js.yes(true))])),
+    ])
+}
+
+/// Goal (Paul, 2026-10-24: "A fallback on private should fall back to
+/// something private, a fallback on normal should fall back to something
+/// normal"): each tier names its route, the slot its calls fall back to
+/// and the slot its images go to, among the route's four and slots of
+/// the deployment's own; a caller's `vision` and `fallback` are its
+/// route's, a caller that says no tier the route's four's; a tier's call
+/// falls back within its route; an extra slot is named by its model's
+/// id; the private guard walks each route. Valid: Private and Standard
+/// per route; today's configs (no routes named) as before. Invalid: a
+/// route naming a slot that is not there, an extra no route names, one
+/// past `EXTRA_SLOTS_MAX`, one named as no slot may be, `high`, an extra
+/// with a label or a route of its own, a private tier whose route
+/// reaches a slot that is not private. And a fallback that makes the
+/// call its model makes, whatever price each names, is none (#526's
+/// review, P3).
+test "each route falls back within itself" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let m = parsed(per_route())?
+    let cf = base.must(m.slot_at("cloudflare"), "it is there")
+    assert m.slots[cf] == ModelSlot { name: "cloudflare", upstream: workers_ai(DEEPSEEK_FLASH), images: true, private: false, fallback: .None, opts: SlotOpts.default() }
+    assert m.routes[1] == Route { name: "medium", label: .Some("Standard"), slot: base.must(m.slot_at("medium"), "it is there"), vision: cf, deep: .None }
+    assert m.routes[0].vision == base.must(m.slot_at("vision"), "it is there") // Private's images to the old config's vision slot
+    let (cheap, medium) = (Option<u64>.Some(0), Option<u64>.Some(1))
+    // each tier's call falls back within its route
+    assert m.fallback_of("cheap").map({ move m => at(m) }) == .Some(("fallback", "deepseek-v4-1-flash"))
+    assert m.fallback_of("medium").map({ move m => at(m) }) == .Some(("cloudflare", DEEPSEEK_FLASH.clone()))
+    assert m.fallback_of("high") == .None // no slot is named high
+    let private = Tries.new(m.route(CHEAP), m.fallback_of("cheap"))
+    assert private.after(Tried.Answered(429)).map({ move m => at(m) }) == .Some(("fallback", "deepseek-v4-1-flash"))
+    let standard = Tries.new(m.route(MEDIUM), m.fallback_of("medium"))
+    assert standard.after(Tried.Answered(502)).map({ move m => at(m) }) == .Some(("cloudflare", DEEPSEEK_FLASH.clone())) // Standard's to Cloudflare, never Tinfoil
+    // a caller's vision and fallback are its route's; one that says no tier, the four's
+    assert at(m.route_for(Named.Vision, cheap)) == ("vision", FINITE_PRIVATE_FLASH.clone())
+    assert at(m.route_for(Named.Vision, medium)) == ("cloudflare", DEEPSEEK_FLASH.clone())
+    assert at(m.route_for(Named.Vision, .None)) == ("vision", FINITE_PRIVATE_FLASH.clone())
+    assert at(m.route_for(Named.Fallback, medium)) == ("cloudflare", DEEPSEEK_FLASH.clone())
+    assert at(m.route_for(Named.Fallback, .None)) == ("fallback", "deepseek-v4-1-flash")
+    assert m.capped_for(Named.Vision, medium).model.slot == "cloudflare"
+    // a vision call falls back as its slot does: the four's vision to the fallback that reads images;
+    // Standard's, an extra naming none, has none
+    assert m.fallback_of(m.route_for(Named.Vision, cheap).slot).map({ move m => at(m) }) == .Some(("fallback", "deepseek-v4-1-flash"))
+    let seen = m.route_for(Named.Vision, medium)
+    assert m.fallback_of(seen.slot) == .None // Standard's vision, cloudflare, names no fallback
+    // an extra is named by its model's id, and listed
+    assert (try m.named(.Some(DEEPSEEK_FLASH), .None)) == .Ok(slot(m, "cloudflare"))
+    assert at(m.route(slot(m, "cloudflare"))) == ("cloudflare", DEEPSEEK_FLASH.clone())
+    // an id runs its model, whatever the caller's route; only the aliases follow it (#589's review, P2)
+    for (id, slot) in [("deepseek-v4-1-flash", "fallback"), (DEEPSEEK_FLASH, "cloudflare")] {
+        let named = m.named(.Some(id.clone()), medium)?
+        assert at(m.route_for(named, medium)) == ("$slot", "$id") // {id}, asked by a Standard caller
+        assert at(m.route_for(m.named(.Some(id.clone()), cheap)?, cheap)) == ("$slot", id.clone()) // {id}, by a Private one
+    }
+    let seeing = per_route()
+    js.put(mut seeing, "vision", js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://inference.tinfoil.sh/v1")),
+        ("model", js.text("gemma4-31b")),
+        ("price", js.obj([("input", std.json.Value.from_f64(0.4)), ("output", shape.of(1i64))])),
+        ("private", js.yes(true)),
+    ]))
+    let seeing = parsed(seeing)?
+    let named = seeing.named(.Some("gemma4-31b"), medium)?
+    assert (named, at(seeing.route_for(named, medium))) == (slot(seeing, "vision"), ("vision", "gemma4-31b")) // the vision model's own id, from a Standard caller: that model, not Standard's vision
+    for (alias, slot, id) in [("fallback", "cloudflare", DEEPSEEK_FLASH), ("vision", "cloudflare", DEEPSEEK_FLASH)] {
+        let named = m.named(.Some(alias.clone()), medium)?
+        assert at(m.route_for(named, medium)) == ("$slot", "$id") // the alias {alias} follows Standard's route
+    }
+    assert m.ids() == [FINITE_PRIVATE_FLASH, OPENROUTER_FLASH, DEEPSEEK_FLASH, "deepseek-v4-1-flash"] // the routes' own first, then by slot
+    assert m.name_of(slot(m, "cloudflare")) == "cloudflare" // a slot's call is named by its slot in its log line
+    // the view: each tier's route by its slots' ids
+    let view = shape.of(m.ids_by_name())
+    assert js.at(js.at(view, "routes"), "cheap") == js.obj([
+        ("label", js.text("Private (recommended)")),
+        ("private", js.yes(true)),
+        ("fallback", js.text("deepseek-v4-1-flash")),
+        ("vision", shape.of(FINITE_PRIVATE_FLASH)),
+    ])
+    assert js.at(js.at(view, "routes"), "medium") == js.obj([
+        ("label", js.text("Standard")),
+        ("private", js.yes(false)),
+        ("fallback", shape.of(DEEPSEEK_FLASH)),
+        ("vision", shape.of(DEEPSEEK_FLASH)),
+    ])
+    // the guard walks each route: Private's is private, Standard's its own
+    assert slots_reached(m, 1) == ["medium", "cloudflare", "fallback"]
+    assert m.reached(0).all({ pair => m.slot_private(pair.0) })
+    assert !m.slot_private("cloudflare") && m.slot_private("fallback")
+    // today's configs name no routes, and run as before
+    assert (openrouter().routes, openrouter().slots.len()) == (defaults().routes, 4)
+    assert openrouter().fallback_of("medium") == .Some(openrouter().route(Named.Fallback))
+    // refused, saying why
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["medium", "fallback"], js.text("cloudflair")) }), "models.slots.medium: its fallback is \"cloudflair\", which is no other slot of the deployment's")
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["medium", "vision"], js.text("nowhere")) }), "models.routes.medium: its vision is \"nowhere\", which is no slot of the deployment's")
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["medium", "fallback"], shape.of(7i64)) }), "models.slots.medium: fallback names the slot its calls fall back to, not 7")
+    // a slot no route names is the deployment's to keep, run by its id; `high` is a name like any
+    for name in ["spare", "high"] {
+        let kept = parsed(edited(per_route(), { mut v => js.put(mut v, name, js.obj([("provider", js.text("workers_ai")), ("model", shape.of(INKLING_SMALL))])) }))?
+        assert kept.route(kept.named(.Some(INKLING_SMALL), .None)?).slot == name
+    }
+    assert (try parsed(edited(per_route(), { mut v => js.set(mut v, ["medium", "vision"], js.text("cheap")) }))).is_ok() // a route's vision is any slot, its own route's included
+    refused_saying(edited(per_route(), { mut v => js.put(mut v, "Cloud", js.obj([("provider", js.text("workers_ai")), ("model", shape.of(DEEPSEEK_FLASH))])) }), "models.slots: \"Cloud\" is no slot's name")
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["cloudflare", "label"], js.text("Cloudflare")) }), "models.slots.cloudflare: unknown field `label`")
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["cloudflare", "vision"], js.text("fallback")) }), "models.slots.cloudflare: unknown field `vision`")
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["cloudflare", "images"], js.text("yes")) }), "models.slots.cloudflare: images is true (its model reads images) or false, not \"yes\"")
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["cloudflare", "private"], js.yes(true)) }), "models.slots.cloudflare: Workers AI and OpenRouter are not private")
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["cloudflare", "provider"], js.text("anthropic")) }), "models.slots.cloudflare: unknown variant `anthropic`")
+    refused_saying(edited(per_route(), { mut v => for n in 1..=8 { js.put(mut v, "a$n", js.obj([("provider", js.text("workers_ai")), ("model", shape.of(DEEPSEEK_FLASH))])) } }), "models.slots: 1 to $SLOTS_MAX slots, each where a model runs, not 13")
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["cheap", "fallback"], js.text("cloudflare")) }), "models.slots.cloudflare: the route cheap is private, and its agents' failures and stalls reach cloudflare")
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["cheap", "vision"], js.text("cloudflare")) }), "models.slots.cloudflare: the route cheap is private, and its agents' images reach cloudflare")
+    // P1 (#589's review): a private route of its own slots, the old config's fallback public. The
+    // view's fallback is the default route's (`view_fallback`), private here, so an older image's
+    // stall, its route unsaid, names a private model's id and runs it
+    let own = edited(per_route(), { mut v =>
+        js.set(mut v, ["cheap", "fallback"], js.text("private_fallback"))
+        js.set(mut v, ["cheap", "vision"], js.text("private_vision"))
+        js.put(mut v, "private_fallback", js.at(v, "fallback").clone())
+        js.put(mut v, "private_vision", js.at(v, "vision").clone())
+        js.put(mut v, "fallback", js.obj([("provider", js.text("workers_ai")), ("model", shape.of(INKLING_SMALL))]))
+        js.put(mut v, "vision", js.obj([("provider", js.text("workers_ai")), ("model", js.text("@cf/zai-org/glm-5.3"))]))
+    })
+    let of_own = parsed(own.clone())?
+    let stall = of_own.named(.Some(of_own.ids_by_name().fallback), .None)?
+    assert of_own.route_for(stall, .None).slot == "private_fallback" // an older image's stall: the default route's private fallback
+    // and a public default route's fallback is refused behind a private route
+    let public_default = own.clone()
+    let cheap_open = js.at(public_default, "cheap")
+    assert js.drop(mut cheap_open, "private")
+    js.put(mut public_default, "cheap", cheap_open)
+    js.put(mut public_default, "medium", js.at(own, "cheap").clone())
+    for slot in ["private_fallback", "private_vision"] {
+        js.set(mut public_default, [slot.clone(), "private"], js.yes(true))
+    }
+    js.set(mut public_default, ["cheap", "fallback"], js.text("fallback"))
+    refused_saying(public_default, "models.slots.fallback: the route medium is private, and its agents' stalls on an older image (its route unsaid) reach fallback")
+    let kept_was = own
+    js.put(mut kept_was, "fallback", js.at(kept_was, "private_fallback").clone())
+    js.set(mut kept_was, ["cheap", "fallback"], js.text("fallback"))
+    let _ = js.drop(mut kept_was, "private_fallback")
+    let kept = parsed(kept_was)?
+    let stall = kept.named(.Some("deepseek-v4-1-flash"), .None)?
+    assert kept.slot_private(kept.route_for(stall, .None).slot) // an older image's stall, its tier unsaid: the built-in fallback, private
+    // P3: one endpoint, model and body, its price spelled two ways, is one call: no second try
+    let twice = parsed(js.obj([
+        ("cheap", shape.of(tinfoil(js.obj([("input", std.json.Value.from_f64(0.65)), ("output", std.json.Value.from_f64(1.45))])))),
+        ("fallback", shape.of(tinfoil(js.obj([
+        ("input", std.json.Value.from_f64(0.65)),
+        ("cached_input", std.json.Value.from_f64(0.65)),
+        ("output", std.json.Value.from_f64(1.45)),
+    ])))),
+    ]))?
+    assert up(twice, "cheap") != up(twice, "fallback") // spelled two ways
+    let tries = Tries.new(twice.route(CHEAP), twice.fallback_of("cheap"))
+    assert tries.after(Tried.Answered(429)) == .None // the same call again is no fallback
+}
+
+/// Goal (#589's review, P2): a call falls back as the slot it runs does,
+/// whether it named the slot by its name, an alias or its model's id;
+/// and any slot may name its own fallback (`"fallback"`), which the
+/// private guard follows. Valid: the four's `vision` named by its own id
+/// falls back as the alias does, to a fallback that reads images, and
+/// neither does when that fallback reads none; an extra naming its
+/// fallback, by its name and by its id; the four's `fallback` and
+/// `vision` naming theirs. Invalid: a fallback that is the slot itself,
+/// no slot, no name, or reads no images behind a slot images go to; a
+/// private tier whose slots' own fallbacks, or whose stall's id, reach a
+/// slot that is not private.
+test "each slot falls back as itself however named" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let gemma = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://inference.tinfoil.sh/v1")),
+        ("model", js.text("gemma4-31b")),
+        ("price", js.obj([("input", std.json.Value.from_f64(0.4)), ("output", shape.of(1i64))])),
+    ])
+    let listed = js.obj([
+        ("input", std.json.Value.from_f64(0.65)),
+        ("cached_input", std.json.Value.from_f64(0.13)),
+        ("output", std.json.Value.from_f64(1.45)),
+    ])
+    let seeing = tinfoil(listed.clone())
+    js.put(mut seeing, "images", js.yes(true))
+    // the four's vision on a model of its own, a fallback that reads images behind it
+    let m = parsed(js.obj([("vision", shape.of(gemma)), ("fallback", shape.of(seeing))]))?
+    let by_id = m.named(.Some("gemma4-31b"), .None)?
+    assert by_id == slot(m, "vision") // its id names its slot
+    for named in [by_id, Named.Vision] {
+        let model = m.route(named)
+        assert m.fallback_of(model.slot).map({ move m => at(m) }) == .Some(("fallback", "deepseek-v4-1-flash")) // {named:?}
+        let tries = Tries.new(model.clone(), m.fallback_of(model.slot))
+        assert tries.after(Tried.Answered(429)).map({ move f => f.id() }) == .Some("deepseek-v4-1-flash") // {named:?}: a 429, once more on the fallback
+        assert tries.after(Tried.Answered(429)) == .None // and no third try
+    }
+    // control: a fallback that reads no images is neither's
+    let blind = parsed(js.obj([("vision", shape.of(gemma)), ("fallback", shape.of(tinfoil(listed.clone())))]))?
+    for named in [blind.named(.Some("gemma4-31b"), .None)?, Named.Vision] {
+        assert blind.fallback_of(blind.route(named).slot) == .None // {named:?}
+    }
+    // the four's fallback has none, by its alias or its id; a tier's, its route's
+    assert m.fallback_of(m.route(Named.Fallback).slot) == .None
+    assert m.fallback_of(m.route(m.named(.Some("deepseek-v4-1-flash"), .None)?).slot) == .None
+    assert m.fallback_of("cheap").map({ move m => at(m) }) == .Some(("fallback", "deepseek-v4-1-flash"))
+    // an extra names its own: Standard's vision, Cloudflare, behind it the fallback, which reads images
+    let own = per_route()
+    js.set(mut own, ["cloudflare", "fallback"], js.text("fallback"))
+    let own = parsed(own)?
+    assert own.fallback_of("cloudflare").map({ move f => f.slot }) == .Some("fallback")
+    for named in [Named.Vision, own.named(.Some(DEEPSEEK_FLASH), .None)?] {
+        let model = own.route_for(named, .Some(1))
+        assert (model.slot, own.fallback_of(model.slot).map({ move m => at(m) })) == ("cloudflare", .Some(("fallback", "deepseek-v4-1-flash"))) // {named:?}
+    }
+    assert own.fallback_of("medium").map({ move m => at(m) }) == .Some(("cloudflare", DEEPSEEK_FLASH.clone())) // a tier's call is made once more on its route's fallback, and no third time
+    // the four's fallback and vision name theirs
+    let named = parsed(js.obj([
+        ("fallback", js.obj([("provider", js.text("workers_ai")), ("model", shape.of(INKLING_SMALL)), ("fallback", js.text("medium"))])),
+        ("vision", js.obj([("provider", js.text("workers_ai")), ("model", shape.of(DEEPSEEK_FLASH)), ("fallback", js.text("spare"))])),
+        ("spare", js.obj([("provider", js.text("workers_ai")), ("model", js.text("@cf/zai-org/glm-5.3")), ("images", js.yes(true))])),
+    ]))?
+    assert (named.fallback_of(FALLBACK).map({ move m => at(m) }), named.fallback_of(VISION).map({ move m => at(m) })) == (.Some(("medium", MEDIUM_MODEL.clone())), .Some(("spare", MEDIUM_MODEL.clone())))
+    assert (defaults().fallback_of(FALLBACK), defaults().fallback_of(VISION)) == (.None, .None) // unnamed, as before
+    // refused, saying why
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["cloudflare", "fallback"], js.text("cloudflare")) }), "models.slots.cloudflare: its fallback is \"cloudflare\", which is no other slot of the deployment's")
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["vision", "fallback"], js.text("nowhere")) }), "models.slots.vision: its fallback is \"nowhere\", which is no other slot of the deployment's")
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["fallback", "fallback"], shape.of(3i64)) }), "models.slots.fallback: fallback names the slot its calls fall back to, not 3")
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["cloudflare", "fallback"], js.text("medium")) }), "models.slots.cloudflare: a route's images go to cloudflare, so its fallback reads them too: medium says no \"images\": true")
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["vision", "fallback"], js.text("cheap")) }), "models.slots.vision: a route's images go to vision, so its fallback reads them too: cheap says no \"images\": true")
+    // the private guard follows a slot's own fallback: Private's fallback, Tinfoil, behind it Cloudflare
+    refused_saying(edited(per_route(), { mut v => js.set(mut v, ["fallback", "fallback"], js.text("cloudflare")) }), "models.slots.cloudflare: the route cheap is private, and its agents' failures reach cloudflare")
+    // and a stall's call, by its fallback's id with its route unsaid, to the first slot running that id
+    // (by slots' order, their names'): here `vision`, which is not private, before `z_fallback`
+    let stalled = js.obj([
+        ("cheap", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://finite-private.finite.containers.tinfoil.dev/v1")),
+            ("model", shape.of(FINITE_PRIVATE_FLASH)),
+            ("private", js.yes(true)),
+            ("fallback", js.text("z_fallback")),
+            ("vision", js.text("private_vision")),
+        ])),
+        ("fallback", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://finite-private.finite.containers.tinfoil.dev/v1")),
+            ("model", shape.of(FINITE_PRIVATE_FLASH)),
+            ("private", js.yes(true)),
+        ])),
+        ("vision", shape.of(tinfoil(listed.clone()))),
+        ("z_fallback", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://inference.tinfoil.sh/v1")),
+            ("model", js.text("deepseek-v4-1-flash")),
+            ("price", shape.of(listed)),
+            ("private", js.yes(true)),
+        ])),
+        ("private_vision", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://finite-private.finite.containers.tinfoil.dev/v1")),
+            ("model", shape.of(FINITE_PRIVATE_FLASH)),
+            ("private", js.yes(true)),
+        ])),
+    ])
+    refused_saying(stalled, "models.slots.vision: the route cheap is private, and its agents' stalls on an older image (its route unsaid) reach vision")
+}
+
+/// Tinfoil's DeepSeek V4.1 Flash as a private slot that reads images, with
+/// what else it says.
+priv fn tinfoil_with(extra: std.json.Value) -> std.json.Value {
+    let slot = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://inference.tinfoil.sh/v1")),
+        ("model", js.text("deepseek-v4-1-flash")),
+        ("price", js.obj([
+            ("input", std.json.Value.from_f64(0.65)),
+            ("cached_input", std.json.Value.from_f64(0.13)),
+            ("output", std.json.Value.from_f64(1.45)),
+        ])),
+        ("images", js.yes(true)),
+        ("private", js.yes(true)),
+    ])
+    laid_over(mut slot, extra)
+    slot
+}
+
+/// Puts `extra`'s members over `v`'s: a map's `extend`.
+priv fn laid_over(mut v: std.json.Value, extra: std.json.Value) {
+    for (k, x) in js.members(extra) {
+        js.put(mut v, k, x.clone())
+    }
+}
+
+/// Private and Standard as Fast and Deep (Paul, 2026-10-27): each tier's
+/// own slot its Fast (GLM-5.3 Flash at `high`), the slot its `"deep"`
+/// names its Deep (DeepSeek V4.1 Flash at `max`, 32,768 tokens a call);
+/// within Private the two fall back to each other, Standard's both to
+/// Cloudflare's DeepSeek V4.1 Flash.
+pub fn fast_and_deep() -> std.json.Value {
+    let deep_routing = js.obj([
+        ("provider", js.obj([
+            ("zdr", js.yes(true)),
+            ("sort", js.text("throughput")),
+            ("require_parameters", js.yes(true)),
+            ("quantizations", js.list([js.text("fp8"), js.text("bf16")])),
+            ("max_price", js.obj([("prompt", std.json.Value.from_f64(0.3)), ("completion", std.json.Value.from_f64(1.2))])),
+        ])),
+    ])
+    js.obj([
+        ("cheap", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://finite-private.finite.containers.tinfoil.dev/v1")),
+            ("model", shape.of(FINITE_PRIVATE_FLASH)),
+            ("private", js.yes(true)),
+            ("label", js.text("Private (recommended)")),
+            ("reasoning", js.text("high")),
+            ("deep", js.text("private_deep")),
+            ("fallback", js.text("private_deep")),
+        ])),
+        ("private_deep", shape.of(tinfoil_with(js.obj([("reasoning", js.text("max")), ("max_tokens", shape.of(32_768i64)), ("fallback", js.text("cheap"))])))),
+        ("fallback", shape.of(tinfoil_with(js.obj([])))),
+        ("vision", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://finite-private.finite.containers.tinfoil.dev/v1")),
+            ("model", shape.of(FINITE_PRIVATE_FLASH)),
+            ("private", js.yes(true)),
+        ])),
+        ("medium", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://openrouter.ai/api/v1")),
+            ("model", shape.of(OPENROUTER_FLASH)),
+            ("body", shape.of(routing())),
+            ("label", js.text("Standard")),
+            ("reasoning", js.text("high")),
+            ("deep", js.text("standard_deep")),
+            ("fallback", js.text("cloudflare")),
+            ("vision", js.text("cloudflare")),
+        ])),
+        ("standard_deep", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://openrouter.ai/api/v1")),
+            ("model", js.text("deepseek/deepseek-v4.1-flash")),
+            ("body", shape.of(deep_routing)),
+            ("reasoning", js.text("max")),
+            ("max_tokens", shape.of(32_768i64)),
+            ("fallback", js.text("cloudflare")),
+        ])),
+        ("cloudflare", js.obj([("provider", js.text("workers_ai")), ("model", shape.of(DEEPSEEK_FLASH)), ("images", js.yes(true))])),
+    ])
+}
+
+/// Goal (Paul, 2026-10-27: two modes, Fast and Deep, the same models
+/// and thinking in both tiers): a tier's own slot is its Fast and the
+/// slot its `"deep"` names its Deep, each with its effort
+/// (`"reasoning"`), its cap (`"max_tokens"`) and its own fallback; a
+/// caller on a tier naming its Deep's id runs its Deep, a caller that
+/// says none the first slot running it; the view carries each tier's
+/// modes; the private guard walks Deep, its fallback and its stall.
+/// Valid: Private and Standard as Fast and Deep; today's configs, no
+/// modes. Invalid: a deep that is no other slot or no name, an effort
+/// the route does not pass, an effort on a slot that is no mode, a cap
+/// out of 1 to `MAX_TOKENS_MAX`, a private tier whose Deep (or its
+/// fallback) is not private.
+test "each tier runs fast and deep" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let m = parsed(fast_and_deep())?
+    let (cheap, medium) = (Option<u64>.Some(0), Option<u64>.Some(1))
+    // each tier's Deep, and the effort each mode thinks at
+    assert (m.deep_of(0).map({ move m => at(m) }), m.deep_of(1).map({ move m => at(m) })) == (.Some(("private_deep", "deepseek-v4-1-flash")), .Some(("standard_deep", "deepseek/deepseek-v4.1-flash")))
+    assert (m.opts("cheap"), m.opts("private_deep")) == (SlotOpts { reasoning: .Some("high"), max_tokens: .None }, SlotOpts { reasoning: .Some("max"), max_tokens: .Some(32_768) })
+    // a delegate on Private names its Deep's id: its Deep, at its cap, falling back to Private's Fast
+    let named = m.named(.Some("deepseek-v4-1-flash"), cheap)?
+    let capped = m.capped_for(named, cheap)
+    assert (at(capped.model), capped.max_tokens) == (("private_deep", "deepseek-v4-1-flash"), 32_768)
+    assert m.fallback_of(capped.model.slot).map({ move m => at(m) }) == .Some(("cheap", FINITE_PRIVATE_FLASH.clone())) // Deep falls back to Fast
+    assert m.fallback_of("cheap").map({ move m => at(m) }) == .Some(("private_deep", "deepseek-v4-1-flash")) // and Fast to Deep
+    let b = bound(capped, js.obj([
+        ("model", js.text("deepseek-v4-1-flash")),
+        ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("build it"))])])),
+        ("reasoning_effort", js.text("max")),
+        ("max_tokens", shape.of(60_000i64)),
+    ]), true)?
+    assert (js.at(b.input, "reasoning_effort").clone(), b.max_tokens) == (js.text("max"), 32_768) // max as sent, at Deep's cap
+    let tries = Tries.new(capped.model.clone(), m.fallback_of(capped.model.slot))
+    assert tries.after(Tried.Answered(503)).map({ move m => at(m) }) == .Some(("cheap", FINITE_PRIVATE_FLASH.clone()))
+    // the same id, tier unsaid (an older image's stall): the first slot running it, the four's fallback
+    assert (try m.named(.Some("deepseek-v4-1-flash"), .None)) == .Ok(slot(m, "fallback"))
+    // a delegate on Standard: its Deep on OpenRouter, falling back to Cloudflare
+    let named = m.named(.Some("deepseek/deepseek-v4.1-flash"), medium)?
+    let capped = m.capped_for(named, medium)
+    assert (at(capped.model), capped.max_tokens, m.fallback_of(capped.model.slot).map({ move m => at(m) })) == (("standard_deep", "deepseek/deepseek-v4.1-flash"), 32_768, .Some(("cloudflare", DEEPSEEK_FLASH.clone())))
+    // Fast's turns as before: the tier, at the cap of every call
+    assert m.capped_for(MEDIUM, medium).max_tokens == MAX_TOKENS
+    assert m.ids().contains("deepseek/deepseek-v4.1-flash")
+    // the view: each tier's modes
+    let view = shape.of(m.ids_by_name())
+    assert js.at(js.at(view, "routes"), "cheap") == js.obj([
+        ("label", js.text("Private (recommended)")),
+        ("private", js.yes(true)),
+        ("fallback", js.text("deepseek-v4-1-flash")),
+        ("vision", shape.of(FINITE_PRIVATE_FLASH)),
+        ("reasoning", js.text("high")),
+        ("deep", js.obj([
+            ("id", js.text("deepseek-v4-1-flash")),
+            ("reasoning", js.text("max")),
+            ("fallback", shape.of(FINITE_PRIVATE_FLASH)),
+        ])),
+    ])
+    assert js.at(js.at(view, "routes"), "medium") == js.obj([
+        ("label", js.text("Standard")),
+        ("private", js.yes(false)),
+        ("fallback", shape.of(DEEPSEEK_FLASH)),
+        ("vision", shape.of(DEEPSEEK_FLASH)),
+        ("reasoning", js.text("high")),
+        ("deep", js.obj([
+            ("id", js.text("deepseek/deepseek-v4.1-flash")),
+            ("reasoning", js.text("max")),
+            ("fallback", shape.of(DEEPSEEK_FLASH)),
+        ])),
+    ])
+    // today's configs: no modes, nothing new in the view
+    assert (defaults().deep_of(0), defaults().opts("cheap")) == (.None, SlotOpts.default())
+    let plain = shape.of(defaults().ids_by_name())
+    assert js.at(js.at(plain, "routes"), "cheap").get_view("deep").is_none() && js.at(js.at(plain, "routes"), "cheap").get_view("reasoning").is_none()
+    // the guard walks Private's Deep
+    assert m.reached(0).any({ pair => pair.0 == "private_deep" }) // its Deep, which is its fallback too
+    assert m.reached(0).all({ pair => m.slot_private(pair.0) })
+    // refused, saying why
+    refused_saying(edited(fast_and_deep(), { mut v => js.set(mut v, ["medium", "deep"], js.text("nowhere")) }), "models.routes.medium: its deep is \"nowhere\", which is no slot of the deployment's")
+    refused_saying(edited(fast_and_deep(), { mut v => js.set(mut v, ["medium", "deep"], js.text("medium")) }), "models.routes.medium: its deep is its own slot")
+    refused_saying(edited(fast_and_deep(), { mut v => js.set(mut v, ["medium", "deep"], js.yes(true)) }), "models.routes.medium: deep names a slot, not true")
+    refused_saying(edited(fast_and_deep(), { mut v => js.set(mut v, ["cheap", "reasoning"], js.text("medium")) }), "models.slots.cheap: reasoning is low, high, max, not \"medium\"")
+    refused_saying(edited(fast_and_deep(), { mut v => js.set(mut v, ["vision", "reasoning"], js.text("high")) }), "models.slots.vision: reasoning is a mode's, a route's own slot's or its deep's")
+    refused_saying(edited(fast_and_deep(), { mut v => js.set(mut v, ["cloudflare", "reasoning"], js.text("max")) }), "models.slots.cloudflare: reasoning is a mode's")
+    for bad in [shape.of(0i64), shape.of(MAX_TOKENS_MAX + 1), js.text("lots"), shape.of(-1i64)] {
+        refused_saying(edited(fast_and_deep(), { mut v => js.set(mut v, ["standard_deep", "max_tokens"], bad.clone()) }), "models.slots.standard_deep: max_tokens is the most one call of it writes, 1 to $MAX_TOKENS_MAX, not ${bad.encode()}")
+    }
+    refused_saying(edited(fast_and_deep(), { mut v => js.set(mut v, ["private_deep", "private"], js.yes(false)) }), "models.slots.private_deep: the route cheap is private, and its agents' failures and stalls reach private_deep")
+    refused_saying(edited(fast_and_deep(), { mut v => js.set(mut v, ["private_deep", "fallback"], js.text("cloudflare")) }), "the route cheap is private, and its agents' stalls (by its model's id) reach cloudflare")
+    refused_saying(
+        edited(fast_and_deep(), { mut v =>
+            js.set(mut v, ["cheap", "deep"], js.text("standard_deep"))
+            let deep = js.at(v, "private_deep")
+            let _ = js.drop(mut deep, "reasoning")
+            js.put(mut v, "private_deep", deep)
+        }),
+        "models.slots.standard_deep: the route cheap is private, and its agents' delegates reach standard_deep",
+    )
+    assert (try parsed(edited(fast_and_deep(), { mut v => js.set(mut v, ["cheap", "max_tokens"], shape.of(MAX_TOKENS_MAX)) }))).is_ok() // a cap of {MAX_TOKENS_MAX} at most, on any slot
+}
+
+/// Three routes as a deployment lists them (Paul, 2026-11-17): Private
+/// and Standard as production runs them (`fast_and_deep`'s slots), and
+/// American on Workers AI's Inkling 2 Small, its images to itself, its
+/// Deep Inkling at `max`, both falling back to Inkling through
+/// OpenRouter, on its US providers alone, at a ceiling.
+pub fn three_routes() -> std.json.Value {
+    let listed = base.sure((try legacy(fast_and_deep())), "an old config is read")
+    let slots = js.at(listed, "slots")
+    let or_inkling = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://openrouter.ai/api/v1")),
+        ("model", js.text("thinkingmachines/inkling-2-small")),
+        ("images", js.yes(true)),
+        ("body", js.obj([
+            ("provider", js.obj([
+                ("zdr", js.yes(true)),
+                ("only", js.list([js.text("primeintellect"), js.text("deepinfra"), js.text("modal"), js.text("together")])),
+                ("max_price", js.obj([("prompt", std.json.Value.from_f64(0.3)), ("completion", shape.of(1i64))])),
+            ])),
+        ])),
+    ])
+    js.put(mut slots, "inkling", js.obj([
+        ("provider", js.text("workers_ai")),
+        ("model", shape.of(INKLING_SMALL)),
+        ("images", js.yes(true)),
+        ("reasoning", js.text("high")),
+        ("fallback", js.text("inkling_or")),
+    ]))
+    js.put(mut slots, "inkling_deep", js.obj([
+        ("provider", js.text("workers_ai")),
+        ("model", shape.of(INKLING_SMALL)),
+        ("images", js.yes(true)),
+        ("reasoning", js.text("max")),
+        ("max_tokens", shape.of(32_768i64)),
+        ("fallback", js.text("inkling_or")),
+    ]))
+    js.put(mut slots, "inkling_or", or_inkling)
+    for old in ["vision", "fallback"] {
+        let _ = js.drop(mut slots, old)
+    }
+    js.set(mut listed, ["routes", "0", "vision"], js.text("cheap"))
+    let routes = js.items(js.at(listed, "routes"))
+    routes.push(js.obj([
+        ("name", js.text("american")),
+        ("label", js.text("American")),
+        ("slot", js.text("inkling")),
+        ("deep", js.text("inkling_deep")),
+    ]))
+    js.obj([("default", js.text("cheap")), ("routes", js.list(routes)), ("slots", slots)])
+}
+
+priv fn or_price(list: i64) -> i64 {
+    fragment.core.price.defaults.openrouter(list, fragment.core.price.limits.CREDITS_FEE_BP_DEFAULT)
+}
+
+priv fn deep_view(id: str, fallback: str) -> std.json.Value {
+    js.obj([("id", shape.of(id)), ("reasoning", js.text("max")), ("fallback", shape.of(fallback))])
+}
+
+/// Goal: a deployment lists the routes people pick, any number up to
+/// `ROUTES_MAX` under any names, and each does what its config says and
+/// nothing its name says (Paul, 2026-11-17): a third route is offered
+/// in its order, with its own fallback, vision and Deep; an agent on it
+/// runs its model, its calls priced as that model's row (Inkling's on
+/// Workers AI, its fallback's at its ceiling); a call saying it falls
+/// back within it. The view lists every route and names the default
+/// (FIN-1185), and its two routes beside the list stay what an older
+/// image reads. Method: `three_routes`, and the route named by its
+/// name, by its model's id with it said, and the aliases.
+test "a deployment lists its routes" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let m = Models.parse(.Some(three_routes().encode()), book, false)?
+    let names: Vec<(str, Option<str>)> = seq.map(m.routes, { r => (r.name.clone(), r.label.clone()) })
+    assert names == [("cheap", .Some("Private (recommended)")), ("medium", .Some("Standard")), ("american", .Some("American"))] // in the config's order
+    let american = base.must(m.route_named("american"), "it is there")
+    assert (american, m.default, m.step_route(.Some("american"))?) == (2, 0, 2)
+    // an agent on it: its turns on Inkling, at the route's cap, falling back to Inkling elsewhere
+    let named = m.named(.Some("american"), .None)?
+    let turn = m.capped_for(named, .Some(american))
+    assert (at(turn.model), turn.max_tokens, m.name_of(named)) == (("inkling", INKLING_SMALL.clone()), MAX_TOKENS, "american")
+    assert m.fallback_of(turn.model.slot).map({ move m => at(m) }) == .Some(("inkling_or", "thinkingmachines/inkling-2-small"))
+    // its runtime names its model by its id, saying its route: the route's own slot, not the Deep's
+    assert (try m.named(.Some(INKLING_SMALL), .Some(american))) == .Ok(Named.Route(2))
+    // its images, its Deep and its aliases are its own
+    assert at(m.route_for(Named.Vision, .Some(american))) == ("inkling", INKLING_SMALL.clone()) // Inkling reads its own images
+    assert at(m.route_for(Named.Fallback, .Some(american))) == ("inkling_or", "thinkingmachines/inkling-2-small")
+    let deep = base.must(m.deep_of(american), "it is there")
+    assert (at(deep), m.opts(deep.slot)) == (("inkling_deep", INKLING_SMALL.clone()), SlotOpts { reasoning: .Some("max"), max_tokens: .Some(32_768) })
+    assert m.fallback_for_input(deep.slot, js.obj([
+        ("messages", js.list([js.obj([
+            ("role", js.text("user")),
+            ("content", js.list([js.obj([("type", js.text("image_url")), ("image_url", js.obj([("url", js.text("data:,"))]))])])),
+        ])])),
+    ])).map({ move m => at(m) }) == .Some(("inkling_or", "thinkingmachines/inkling-2-small")) // an image falls back to a model that reads it
+    // its calls priced as Inkling's row; its fallback's at its ceiling, every input token at it
+    let priced = m.priced(book.clone())
+    assert row(priced, INKLING_SMALL) == .Some(fragment.core.price.book.TokenPrices { input: 300_000, cached_input: 100_000, cache_write: 300_000, output: 1_000_000 }) // the book's row: Workers AI's list
+    let ceiling = Option<fragment.core.price.book.TokenPrices>.Some(fragment.core.price.book.TokenPrices { input: or_price(300_000), cached_input: or_price(300_000), cache_write: or_price(300_000), output: or_price(1_000_000) })
+    assert row(priced, "thinkingmachines/inkling-2-small") == ceiling // cached input at the ceiling's prompt price on a fallback
+    // the American route promises no privacy and reaches only its own models
+    let reached: Vec<str> = slots_reached(m, american)
+    assert !m.slots[m.routes[american].slot].private
+    assert reached == ["inkling", "inkling_or", "inkling_deep", "private_deep", "cheap"] // Inkling, its fallback, its Deep; and an older image's stall, which names the view's fallback (Private's) and falls back as it does
+    // an id two routes run is the caller's route's; a caller on another route runs the first that does
+    assert (try m.named(.Some(INKLING_SMALL), .Some(0))) == .Ok(Named.Route(2))
+    // the view lists every route in the config's order, each as itself, and names the default
+    let view = shape.of(m.ids_by_name())
+    assert (js.at(view, "default").clone(), js.at(view, "choices").clone()) == (
+            js.text("cheap"),
+            js.list([js.obj([
+                ("name", js.text("cheap")),
+                ("label", js.text("Private (recommended)")),
+                ("private", js.yes(true)),
+                ("id", shape.of(FINITE_PRIVATE_FLASH)),
+                ("fallback", js.text("deepseek-v4-1-flash")),
+                ("vision", shape.of(FINITE_PRIVATE_FLASH)),
+                ("reasoning", js.text("high")),
+                ("deep", shape.of(deep_view("deepseek-v4-1-flash", FINITE_PRIVATE_FLASH))),
+            ]), js.obj([
+                ("name", js.text("medium")),
+                ("label", js.text("Standard")),
+                ("private", js.yes(false)),
+                ("id", shape.of(OPENROUTER_FLASH)),
+                ("fallback", shape.of(DEEPSEEK_FLASH)),
+                ("vision", shape.of(DEEPSEEK_FLASH)),
+                ("reasoning", js.text("high")),
+                ("deep", shape.of(deep_view("deepseek/deepseek-v4.1-flash", DEEPSEEK_FLASH))),
+            ]), js.obj([
+                ("name", js.text("american")),
+                ("label", js.text("American")),
+                ("private", js.yes(false)),
+                ("id", shape.of(INKLING_SMALL)),
+                ("fallback", js.text("thinkingmachines/inkling-2-small")),
+                ("vision", shape.of(INKLING_SMALL)),
+                ("reasoning", js.text("high")),
+                ("deep", shape.of(deep_view(INKLING_SMALL, "thinkingmachines/inkling-2-small"))),
+            ])])
+        )
+    // beside it, the two routes an older image reads, as they were: each the list's route of that name
+    assert (js.at(view, "cheap").clone(), js.at(view, "medium").clone()) == (shape.of(FINITE_PRIVATE_FLASH), shape.of(OPENROUTER_FLASH))
+    for (at, name) in [(0u64, "cheap"), (1u64, "medium")] {
+        let listed = js.nth(js.at(view, "choices"), at)
+        assert js.drop(mut listed, "name") && js.drop(mut listed, "id")
+        assert js.at(js.at(view, "routes"), name) == listed // {name}
+    }
+    assert js.at(view, "routes").get_view("american").is_none() // an older image reads no third route
+    // a list of routes passes `legacy` as it is
+    assert (try legacy(three_routes())) == .Ok(three_routes())
+}
+
+priv fn routes_refused(edit: (mut std.json.Value) -> (), says: str) {
+    let v = edited(three_routes(), edit)
+    let e = base.refusal((try Models.parse(.Some(v.encode()), fragment.core.price.book.PriceBook.defaults(), false)))
+    assert e.says == says // {v}
+}
+
+/// Invalid: a deployment's routes out of shape, each refused saying why:
+/// none, past `ROUTES_MAX`, one named twice, named as an alias or as no
+/// route may be, naming a slot that is not there, a Deep that is its own
+/// slot, a key a route does not take, a default that is no route's, a
+/// key `models` does not take, no slots.
+test "a deployments routes out of shape are refused" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    routes_refused({ mut v => js.put(mut v, "routes", js.list([])) }, "models.routes: 1 to 8 routes, the ones people pick, not 0")
+    routes_refused({ mut v =>
+        let routes = js.items(js.at(v, "routes"))
+        for n in 0..6 {
+            let x = routes[2].clone()
+            js.put(mut x, "name", js.text("more$n"))
+            routes.push(x)
+        }
+        js.put(mut v, "routes", js.list(routes))
+    }, "models.routes: 1 to $ROUTES_MAX routes, the ones people pick, not 9")
+    routes_refused({ mut v => js.set(mut v, ["routes", "2", "name"], js.text("cheap")) }, "models.routes.cheap: a route is named once")
+    for bad in ["vision", "fallback", "Cheap", "", "two words"] {
+        routes_refused({ mut v => js.set(mut v, ["routes", "2", "name"], shape.of(bad)) }, "models.routes: a route's name is 1 to 24 of a-z, 0-9 and _, a letter first, and neither vision nor fallback, not \"$bad\"")
+    }
+    routes_refused({ mut v => js.set(mut v, ["routes", "2", "slot"], js.text("nowhere")) }, "models.routes.american: its slot is \"nowhere\", which is no slot of the deployment's")
+    routes_refused({ mut v =>
+        let american = js.nth(js.at(v, "routes"), 2)
+        let _ = js.drop(mut american, "slot")
+        js.set(mut v, ["routes", "2"], american)
+    }, "models.routes.american: slot names the slot its turns run on")
+    routes_refused({ mut v => js.set(mut v, ["routes", "2", "deep"], js.text("inkling")) }, "models.routes.american: its deep is its own slot: name another, or none")
+    routes_refused({ mut v => js.set(mut v, ["routes", "2", "private"], js.yes(true)) }, "models.routes.american: private is none of name, label, slot, vision, deep")
+    routes_refused({ mut v => js.set(mut v, ["routes", "2"], js.text("american")) }, "models.routes: each is {name, label?, slot, vision?, deep?}")
+    routes_refused({ mut v => js.put(mut v, "default", js.text("american_typo")) }, "models.default is \"american_typo\", which is none of its routes")
+    routes_refused({ mut v => let _ = js.drop(mut v, "default") }, "models.default names the route agents run on unless they name another, not null")
+    routes_refused({ mut v => js.put(mut v, "tiers", js.obj([])) }, "models: tiers is none of default, routes, slots, embeddings, transcription")
+    routes_refused({ mut v => js.put(mut v, "slots", js.obj([])) }, "models.slots: 1 to $SLOTS_MAX slots, each where a model runs, not 0")
+    // a private route reaching the American slots is refused: privacy is a slot's, never a name's
+    routes_refused({ mut v => js.set(mut v, ["slots", "cheap", "fallback"], js.text("inkling")) }, "models.slots.inkling: the route cheap is private, and its agents' failures and stalls reach inkling, so mark a private model there (\"private\": true)")
+}
+
+/// Goal: one rule names the agent a guest's model call is for, chat and
+/// transcription alike: the header, or a key `agent:<name>` from a
+/// client that sends no header of its own (OpenAI's SDKs); any other
+/// key is the guest's placeholder. Invalid: none, a malformed name
+/// either way, and two that disagree are refused.
+test "the header or the key names the agent" {
+    assert (try agent_named(.Some("juniper--k3x9"), .None)) == .Ok("juniper--k3x9")
+    assert (try agent_named(.Some("juniper--k3x9"), .Some("Bearer fragment-model"))) == .Ok("juniper--k3x9") // Hermes' chat calls: the header, its key a placeholder
+    assert (try agent_named(.None, .Some("Bearer agent:juniper--k3x9"))) == .Ok("juniper--k3x9") // an OpenAI SDK's call: the key
+    assert (try agent_named(.None, .Some("bearer   agent:juniper--k3x9 "))) == .Ok("juniper--k3x9")
+    assert (try agent_named(.Some("juniper--k3x9"), .Some("Bearer agent:juniper--k3x9"))) == .Ok("juniper--k3x9") // both, agreeing
+    assert base.refusal((try agent_named(.None, .None))) == Unnamed.Missing
+    assert base.refusal((try agent_named(.None, .Some("Bearer fragment-model")))) == Unnamed.Missing // a placeholder names no one
+    assert base.refusal((try agent_named(.None, .Some("Basic agent:juniper--k3x9")))) == Unnamed.Missing // only a bearer key names
+    for bad in ["Bearer agent:", "Bearer agent:juniper", "Bearer agent:Juniper--K3X9", "Bearer agent:a b--k3x9", "Bearer agent:juniper--k3x9--x"] {
+        assert base.refusal((try agent_named(.None, .Some(bad.clone())))) == Unnamed.Malformed // {bad}
+    }
+    assert base.refusal((try agent_named(.Some("not a name"), .None))) == Unnamed.Malformed
+    assert base.refusal((try agent_named(.Some("juniper--k3x9"), .Some("Bearer agent:willow--k3x9")))) == Unnamed.Disagree
+    assert base.refusal((try agent_named(.Some("juniper--k3x9"), .Some("Bearer agent:nope")))) == Unnamed.Malformed // a malformed key is refused whatever the header says
+    assert Unnamed.Missing.message().contains("agent:<label>--<suffix>")
+}
+
+priv fn visions_model(models: std.json.Value) -> str fails { base.Oops } {
+    up(parsed(models)?, "vision").model()
+}
+
+/// Goal: the deployment's vision model is DeepSeek V4.1 Flash unless it names
+/// another, and one the price book does not price is refused (a ledger
+/// would charge none of its calls). Method: the default, a priced
+/// model named, and unpriced ones.
+test "the vision model is one the book prices" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    assert up(Models.defaults(), "vision") == workers_ai(DEEPSEEK_FLASH)
+    assert VISION_MODEL_DEFAULT == "@cf/deepseek-ai/deepseek-v4.1-flash-1017"
+    assert VISION_MODEL_DEFAULT != FALLBACK_MODEL_DEFAULT // vision and the fallback, two models
+    assert (try visions_model(js.obj([("vision", js.obj([("provider", js.text("workers_ai")), ("model", shape.of(MEDIUM_MODEL))]))]))) == .Ok(MEDIUM_MODEL)
+    let unpriced = base.refusal((try visions_model(js.obj([
+        ("vision", js.obj([("provider", js.text("workers_ai")), ("model", js.text("@cf/meta/llama-4-scout-17b-16e-instruct"))])),
+    ]))))
+    assert unpriced.says.contains("models.slots.vision") && unpriced.says.contains("not in the price book") && unpriced.says.contains(DEEPSEEK_FLASH) // {unpriced}
+    assert up(finite(), "vision") == workers_ai(DEEPSEEK_FLASH) // Finite's deployment keeps vision on Workers AI (decision 61)
+    // priced at DeepSeek V4.1 Flash's prices, as Workers AI lists them
+    let flash = base.must(book.models.find({ m => m.model == VISION_MODEL_DEFAULT }), "it is there")
+    assert (flash.price.input, flash.price.cached_input, flash.price.output) == (300_000, 6_000, 1_200_000)
+    let other = book.clone()
+    other.models.retain({ m => m.model != VISION_MODEL_DEFAULT })
+    assert (try Models.parse(.None, other, false)).is_err() // the default too, were it unpriced
+}
+
+/// Goal: Hermes' vision call fits the route at the size Hermes shrinks
+/// an image to after a 413 (its `_RESIZE_TARGET_BYTES`), so its one
+/// retry is answered. Method: the body of such a call, with a long
+/// prompt about a screen, against the cap.
+test "hermes shrunk image fits a call" {
+    let url = "data:image/jpeg;base64,${std.text.repeat("A", IMAGE_DATA_URL_MAX_BYTES - "data:image/jpeg;base64,".len())}"
+    assert url.len() == IMAGE_DATA_URL_MAX_BYTES
+    let prompt = std.text.repeat("  [12] AXButton 'Save' (100, 200, 80, 24)\n", 2_000)
+    let body = js.obj([
+        ("model", js.text("vision")),
+        ("max_tokens", shape.of(4096i64)),
+        ("temperature", std.json.Value.from_f64(0.1)),
+        ("messages", js.list([js.obj([
+            ("role", js.text("user")),
+            ("content", js.list([js.obj([("type", js.text("text")), ("text", shape.of(prompt))]), js.obj([("type", js.text("image_url")), ("image_url", js.obj([("url", shape.of(url))]))])])),
+        ])])),
+    ])
+    let bytes = shape.bytes(body).len()
+    assert bytes > 5 * 1024 * 1024 && bytes <= MODEL_BODY_MAX_BYTES // {bytes} bytes against {MODEL_BODY_MAX_BYTES}
+}
+
+/// Goal: a route picks its model; a job's step naming no route of the
+/// deployment's (`high` among them, a model's id) is refused naming the
+/// routes (Paul, 2026-11-17). Method: every route of the default
+/// config, and names that are not.
+test "routes pick models" {
+    assert tier(CHEAP).model.id() == "@cf/deepseek-ai/deepseek-v4.1-flash-1017" // DeepSeek V4.1 Flash, Inkling its fallback, since GLM-5.3 Flash's retirement on 2026-11-20
+    assert tier(CHEAP).model.id() == CHEAP_MODEL
+    assert tier(MEDIUM).model.id() == MEDIUM_MODEL
+    assert (defaults().step_route(.None)?, defaults().step_route(.Some("medium"))?) == (0, 1) // none named: the default
+    for bad in ["high", "@cf/zai-org/glm-5.3", "z-ai/glm-5.3-flashx", "Cheap", ""] {
+        assert base.refusal((try defaults().step_route(.Some(bad.clone())))) == UnknownRoute { allowed: ["cheap", "medium"] } // {bad:?}
+    }
+    assert defaults().unknown_route().message() == "one of this deployment's routes: cheap, medium (a model id is never one)"
+    // the book prices every model a route runs
+    let book = fragment.core.price.book.PriceBook.defaults()
+    for model in [CHEAP_MODEL, MEDIUM_MODEL] {
+        assert book.models.any({ m => m.model == model }) // {model}
+    }
+}
+
+/// Goal: what reaches the vendor is the client's request bounded (lesson
+/// 7). Method: a request with a model, a large max_tokens in both names,
+/// GLM's dearest effort, and a client's own stream options.
+test "a request is bounded" {
+    let body = js.obj([
+        ("model", js.text("medium")),
+        ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hi"))])])),
+        ("tools", js.list([js.obj([("type", js.text("function"))])])),
+        ("max_tokens", shape.of(100_000i64)),
+        ("max_completion_tokens", shape.of(50_000i64)),
+        ("reasoning_effort", js.text("medium")),
+        ("stream_options", js.obj([("x", shape.of(1i64))])),
+    ])
+    let b = bound(tier(MEDIUM), body, false)?
+    assert (b.model.id(), b.max_tokens, b.stream) == (MEDIUM_MODEL, MAX_TOKENS, false)
+    assert b.input == js.obj([
+            ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hi"))])])),
+            ("tools", js.list([js.obj([("type", js.text("function"))])])),
+            ("max_tokens", shape.of(MAX_TOKENS)),
+            ("reasoning_effort", js.text("low")),
+            ("stream", js.yes(false)),
+        ]) // no model, the cap, the effort clamped, no stream options when not streaming
+    let b = bound(tier(CHEAP), js.obj([("messages", js.list([js.obj([])])), ("max_tokens", shape.of(64i64)), ("reasoning_effort", js.text("high"))]), true)?
+    assert (b.model.id(), b.max_tokens) == (CHEAP_MODEL, 64) // what it asked for, under the cap
+    assert js.at(b.input, "reasoning_effort") == shape.of("high")
+    assert (js.at(b.input, "stream").clone(), js.at(b.input, "stream_options").clone()) == (js.yes(true), js.obj([("include_usage", js.yes(true))]))
+    let b = bound(tier(CHEAP), js.obj([("messages", js.list([js.obj([])])), ("max_completion_tokens", shape.of(32i64))]), false)?
+    assert (b.max_tokens, b.input.get_view("max_completion_tokens")) == (32, .None) // either name, sent as max_tokens
+    assert bound(tier(CHEAP), js.obj([("messages", js.list([js.obj([])]))]), false)?.max_tokens == MAX_TOKENS // none asked: the cap
+}
+
+/// A streamed chat asking for this effort, or none.
+priv fn asking(effort: Option<str>) -> std.json.Value {
+    let body = js.obj([
+        ("model", js.text("cheap")),
+        ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hi"))])])),
+        ("stream", js.yes(true)),
+    ])
+    if effort is .Some(e) {
+        js.put(mut body, "reasoning_effort", shape.of(e))
+    }
+    body
+}
+
+/// Goal (Paul, 2026-10-22): how hard an agent thinks, as its owner
+/// picks it (agent.json's `reasoning`, which its Hermes sends as each
+/// call's `reasoning_effort`), reaches its model as picked, on Workers
+/// AI and on an OpenAI-compatible API alike; any other effort, Hermes'
+/// own default (`medium`) among them, is GLM's cheapest, `low`.
+test "an agents reasoning reaches its model" {
+    let routed = openrouter()
+    for (asked, sent) in [(Option<str>.Some("low"), "low"), (.Some("high"), "high"), (.Some("max"), "max"), (.None, "low"), (.Some("medium"), "low"), (.Some("xhigh"), "low"), (.Some("none"), "low"), (.Some("MAX"), "low")] {
+        let workers_ai = bound(tier(CHEAP), asking(asked), true)?
+        assert js.at(workers_ai.input, "reasoning_effort") == js.text(sent) // Workers AI, asked {asked:?}
+        let capped = routed.capped(CHEAP)
+        let .Openai { model, body, .. } = capped.model.upstream.clone() else { return base.broken("OpenRouter's tier is an OpenAI-compatible API's") }
+        let b = bound(capped, asking(asked), true)?
+        assert js.at(sent_json(b.input, model, body), "reasoning_effort") == js.text(sent) // OpenRouter, asked {asked:?}
+    }
+}
+
+priv fn msgs() -> std.json.Value {
+    js.list([js.obj([("role", js.text("user")), ("content", js.text("hi"))])])
+}
+
+test "a request out of shape is refused" {
+    assert base.refusal((try bound(tier(CHEAP), js.list([shape.of(1i64)]), false))) == Refusal.NotAnObject
+    assert base.refusal((try bound(tier(CHEAP), js.obj([]), false))) == Refusal.NoMessages
+    assert base.refusal((try bound(tier(CHEAP), js.obj([("messages", js.list([]))]), false))) == Refusal.NoMessages
+    assert base.refusal((try bound(tier(CHEAP), js.obj([("messages", js.text("hi"))]), false))) == Refusal.NoMessages
+    assert base.refusal((try bound(tier(CHEAP), js.obj([("messages", shape.of(msgs())), ("max_tokens", shape.of(0i64))]), false))) == Refusal.MaxTokens
+    assert base.refusal((try bound(tier(CHEAP), js.obj([("messages", shape.of(msgs())), ("max_tokens", js.text("9"))]), false))) == Refusal.MaxTokens
+    assert base.refusal((try bound(tier(CHEAP), js.obj([("messages", shape.of(msgs())), ("max_completion_tokens", shape.of(-1i64))]), false))) == Refusal.MaxTokens
+    assert base.refusal((try bound(tier(CHEAP), js.obj([("messages", shape.of(msgs())), ("stream", js.text("yes"))]), false))) == Refusal.Stream
+}
+
+priv fn mediums_usage(v: std.json.Value) -> Option<fragment.core.price.usage.Usage> {
+    usage_of(MEDIUM_MODEL, v)
+}
+
+priv fn mediums_tokens(input: u64, cached_input: u64, cache_write: u64, output: u64) -> Option<fragment.core.price.usage.Usage> {
+    .Some(fragment.core.price.usage.Usage.Tokens { model: MEDIUM_MODEL.clone(), input, cached_input, cache_write, output })
+}
+
+/// Goal: usage reads as the ledger meters it (S4's shapes). Method: an
+/// uncached call, a cached one, an Anthropic-style cache write, and
+/// usages that do not read.
+test "usage reads as the ledger meters it" {
+    assert mediums_usage(js.obj([
+            ("prompt_tokens", shape.of(187i64)),
+            ("completion_tokens", shape.of(12i64)),
+            ("total_tokens", shape.of(199i64)),
+            ("prompt_tokens_details", js.obj([("cached_tokens", shape.of(0i64))])),
+            ("neurons", std.json.Value.from_f64(3.09)),
+        ])) == mediums_tokens(187, 0, 0, 12)
+    assert mediums_usage(js.obj([
+        ("prompt_tokens", shape.of(187i64)),
+        ("completion_tokens", shape.of(12i64)),
+        ("prompt_tokens_details", js.obj([("cached_tokens", shape.of(128i64))])),
+    ])) == mediums_tokens(59, 128, 0, 12)
+    assert mediums_usage(js.obj([
+        ("prompt_tokens", shape.of(100i64)),
+        ("completion_tokens", shape.of(5i64)),
+        ("cache_creation_input_tokens", shape.of(40i64)),
+    ])) == mediums_tokens(60, 0, 40, 5)
+    assert mediums_usage(js.obj([
+        ("prompt_tokens", shape.of(100i64)),
+        ("completion_tokens", shape.of(5i64)),
+        ("prompt_tokens_details", js.obj([("cache_write_tokens", shape.of(30i64))])),
+    ])) == mediums_tokens(70, 0, 30, 5)
+    assert mediums_usage(js.obj([("prompt_tokens", shape.of(10i64))])) == .None // no completion count
+    assert mediums_usage(js.obj([("prompt_tokens", shape.of(-1i64)), ("completion_tokens", shape.of(1i64))])) == .None
+    assert mediums_usage(js.obj([
+        ("prompt_tokens", shape.of(10i64)),
+        ("completion_tokens", shape.of(1i64)),
+        ("prompt_tokens_details", js.obj([("cached_tokens", shape.of(11i64))])),
+    ])) == .None // more cached than prompted
+    assert mediums_usage(js.obj([
+        ("prompt_tokens", shape.of(10i64)),
+        ("completion_tokens", shape.of(1i64)),
+        ("prompt_tokens_details", js.obj([("cached_tokens", js.text("x"))])),
+    ])) == .None
+}
+
+/// S4's streamed answer (logs/raw-sse-cheap.txt), its per-chunk usage
+/// deltas and Workers AI's last line.
+pub const S4_STREAM: str = "data: {\"choices\":[{\"delta\":{\"content\":\"\",\"role\":\"assistant\"},\"finish_reason\":null,\"index\":0}],\"id\":\"153\",\"object\":\"chat.completion.chunk\",\"usage\":{\"prompt_tokens\":23,\"completion_tokens\":0,\"total_tokens\":23}}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"1, 2, 3,\"},\"finish_reason\":null,\"index\":0}],\"id\":\"153\",\"object\":\"chat.completion.chunk\",\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":9,\"total_tokens\":9}}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\",\"index\":0}],\"id\":\"153\",\"object\":\"chat.completion.chunk\",\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":6,\"total_tokens\":6}}\n\ndata: {\"choices\":[],\"id\":\"153\",\"object\":\"chat.completion.chunk\",\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0}}\n\ndata: {\"response\":\"\",\"usage\":{\"prompt_tokens\":23,\"completion_tokens\":15,\"total_tokens\":38,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\ndata: [DONE]\n\n"
+
+pub fn data_lines(out: [u8]) -> Vec<std.json.Value> {
+    let text = base.sure((try std.text.from_utf8_slice(out)), "a stream is text")
+    let found: Vec<std.json.Value> = []
+    for l in text.lines() {
+        if (try l.strip_prefix("data: ")) is .Ok(d) && d != "[DONE]" {
+            found.push(base.sure((try js.parse(d)), "a line's data is JSON"))
+        }
+    }
+    found
+}
+
+/// Goal: only the last, cumulative usage is metered, and the client
+/// reads OpenAI's shape (S4's two quirks). Method: S4's stream, fed in
+/// pieces that split lines, and fed whole: the same either way.
+test "a stream meters its last cumulative usage" {
+    let unsent: Option<Vec<u8>> = .None
+    for piece in [1u64, 7, 64, S4_STREAM.len()] {
+        let s = Stream.default()
+        let out: Option<Vec<u8>> = .Some([])
+        for chunk in seq.chunks(std.bytes.of_str(S4_STREAM), piece) {
+            s.push(chunk, mut out)
+        }
+        s.finish(mut out)
+        let out = base.must(out, "a client's lines")
+        let usage = base.must(s.usage(), "it is there")
+        assert usage_of(CHEAP_MODEL, usage) == .Some(fragment.core.price.usage.Usage.Tokens { model: CHEAP_MODEL.clone(), input: 23, cached_input: 0, cache_write: 0, output: 15 }) // pieces of {piece}
+        let lines = data_lines(out)
+        assert lines.len() == 5
+        assert lines[..3].all({ l => l.get_view("usage").is_none() && !js.items(js.at(l, "choices")).is_empty() }) // no deltas reach the client
+        assert lines[4] == js.obj([
+            ("id", js.text("153")),
+            ("object", js.text("chat.completion.chunk")),
+            ("choices", js.list([])),
+            ("usage", shape.of(usage)),
+        ]) // Workers AI's last line, as OpenAI's
+        assert std.text.from_utf8(out.clone())?.ends_with("data: [DONE]\n\n")
+    }
+    // metering only, with no client: the same usage
+    let s = Stream.default()
+    s.push(std.bytes.of_str(S4_STREAM), mut unsent)
+    s.finish(mut unsent)
+    assert s.usage().and_then({ move u => js.at(u, "completion_tokens").as_u64() }) == .Some(15)
+}
+
+/// Goal: a reader stops at `[DONE]` with the answer and its usage whole
+/// (the gateway held a stream open ~150 s after it, 2026-10-07), and
+/// what follows it is none of the answer's: not metered, not sent.
+/// Method: S4's stream, then bytes after its `[DONE]` that would change
+/// its usage and its text, fed in pieces.
+test "a stream is done at its done line" {
+    let unsent: Option<Vec<u8>> = .None
+    let after = "data: {\"response\":\"\",\"usage\":{\"prompt_tokens\":9999,\"completion_tokens\":9999}}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n"
+    let whole = "$S4_STREAM$after"
+    for piece in [1u64, 9, whole.len()] {
+        let s = Stream.answering()
+        let out: Option<Vec<u8>> = .Some([])
+        // a reader stops at done; one that feeds on reads nothing more
+        for chunk in seq.chunks(std.bytes.of_str(whole), piece) {
+            s.push(chunk, mut out)
+        }
+        s.finish(mut out)
+        let out = base.must(out, "a client's lines")
+        assert s.done() && s.began() // pieces of {piece}
+        assert s.usage().and_then({ move u => js.at(u, "completion_tokens").as_u64() }) == .Some(15) // the usage before [DONE]
+        assert s.answer().map({ move a => (a.content, a.finish_reason) }) == .Some(("1, 2, 3,", .Some("stop")))
+        let text = std.text.from_utf8(out)?
+        assert text.ends_with("data: [DONE]\n\n") && !text.contains("late") && !text.contains("9999") // the client's stream ends at [DONE]: {text}
+    }
+    let body = S4_STREAM[..S4_STREAM.len() - "data: [DONE]\n\n".len()]
+    let s = Stream.default()
+    assert !s.began()
+    s.push(std.bytes.of_str(body), mut unsent)
+    assert s.began() && !s.done() // not done before [DONE]
+    // a [DONE] with no blank line after it still ends its event for the client
+    let out: Option<Vec<u8>> = .Some([])
+    s.push(b"data: [DONE]", mut out)
+    s.finish(mut out)
+    let out = base.must(out, "a client's lines")
+    assert s.done() && out == b"data: [DONE]\n\n"
+}
+
+pub fn text(move args: std.json.Value) -> fragment.core.steps.AiText {
+    match (try fragment.core.steps.Step.from_parts("ai.text", args)) {
+        .Ok(.AiText(t)) => t,
+        .Ok(_) => base.broken("another step"),
+        .Err(e) => base.broken(e.says),
+    }
+}
+
+pub fn lookup(name: str) -> std.json.Value {
+    js.obj([
+        ("type", js.text("function")),
+        ("function", js.obj([
+            ("name", shape.of(name)),
+            ("description", js.text("Looks a word up.")),
+            ("parameters", js.obj([("type", js.text("object")), ("properties", js.obj([("word", js.obj([("type", js.text("string"))]))]))])),
+        ])),
+    ])
+}
+
+/// Goal: a text step asks for what it named, its tools and tool choice
+/// as OpenAI's, and a conversation carrying an assistant's tool calls
+/// and their results reaches the model as it came. Method: a prompt, a
+/// tool turn's messages, through `bound`.
+test "a text step asks for what it named" {
+    let body = text_body(text(js.obj([("prompt", js.text("hi")), ("max_tokens", shape.of(10i64))])))?
+    assert body == js.obj([
+        ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hi"))])])),
+        ("max_tokens", shape.of(10i64)),
+    ])
+    let messages = js.list([js.obj([("role", js.text("system")), ("content", js.text("be brief"))]), js.obj([("role", js.text("user")), ("content", js.text("what is a shard?"))]), js.obj([
+        ("role", js.text("assistant")),
+        ("content", js.text("")),
+        ("tool_calls", js.list([js.obj([
+            ("id", js.text("call_1")),
+            ("type", js.text("function")),
+            ("function", js.obj([("name", js.text("lookup")), ("arguments", js.text("{\"word\":\"shard\"}"))])),
+        ])])),
+    ]), js.obj([("role", js.text("tool")), ("tool_call_id", js.text("call_1")), ("content", js.text("a small fragment"))])])
+    let t = text(js.obj([
+        ("messages", shape.of(messages)),
+        ("tools", js.list([shape.of(lookup("lookup"))])),
+        ("tool_choice", js.text("auto")),
+        ("reasoning_effort", js.text("high")),
+        ("draft", js.obj([("channel", js.text("log")), ("turn", js.text("turn:t_0123456789abcdef"))])),
+    ]))
+    let b = bound(tier(MEDIUM), text_body(t)?, true)?
+    assert js.at(b.input, "messages") == messages // tool calls and their results pass through
+    assert (js.at(b.input, "tools").clone(), js.at(b.input, "tool_choice").clone()) == (js.list([shape.of(lookup("lookup"))]), js.text("auto"))
+    assert (js.at(b.input, "stream").clone(), js.at(b.input, "reasoning_effort").clone()) == (js.yes(true), js.text("high"))
+    assert b.input.get_view("draft").is_none() // a draft is the platform's, never the model's
+    let named = text(js.obj([
+        ("prompt", js.text("p")),
+        ("tools", js.list([shape.of(lookup("lookup"))])),
+        ("tool_choice", js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("lookup"))]))])),
+    ]))
+    assert js.at(text_body(named)?, "tool_choice") == js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("lookup"))]))])
+    assert text_body(text(js.obj([("prompt", js.text("p")), ("tools", js.list([]))])))?.get_view("tools").is_none() // no tools is none sent
+    let bare = js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("now"))]))])
+    assert js.nth(js.at(text_body(text(js.obj([("prompt", js.text("p")), ("tools", js.list([shape.of(bare)]))])))?, "tools"), 0) == bare // a function of no arguments names no schema
+}
+
+priv fn body_of(args: std.json.Value) -> std.json.Value fails { Refusal } {
+    text_body(text(args.clone()))?
+}
+
+priv fn tools_of(n: u64) -> std.json.Value {
+    js.list(seq.map(seq.range(0, n), { i => lookup("t$i") }))
+}
+
+priv fn choosing(choice: std.json.Value) -> std.json.Value fails { Refusal } {
+    body_of(js.obj([("prompt", js.text("p")), ("tools", js.list([shape.of(lookup("lookup"))])), ("tool_choice", choice.clone())]))?
+}
+
+/// Goal: a text step's tools, tool choice, draft and size are bounded,
+/// and refused typed past them, before anything is sent. Method:
+/// each bound at and past its edge.
+test "a text steps tools and draft are bounded" {
+    assert base.refusal((try body_of(js.obj([])))) == Refusal.NoMessages
+    assert (try body_of(js.obj([("prompt", js.text("p")), ("tools", shape.of(tools_of(TOOLS_MAX)))]))).is_ok()
+    assert base.refusal((try body_of(js.obj([("prompt", js.text("p")), ("tools", shape.of(tools_of(TOOLS_MAX + 1)))])))) == Refusal.Tools
+    let long = js.obj([
+        ("type", js.text("function")),
+        ("function", js.obj([("name", js.text("big")), ("description", shape.of(std.text.repeat("d", TOOLS_MAX_BYTES)))])),
+    ])
+    assert base.refusal((try body_of(js.obj([("prompt", js.text("p")), ("tools", js.list([shape.of(long)]))])))) == Refusal.Tools // past the bytes
+    assert base.refusal((try body_of(js.obj([("prompt", js.text("p")), ("tools", js.list([shape.of(lookup("a")), shape.of(lookup("a"))]))])))) == Refusal.Tools // a name twice
+    assert base.refusal((try body_of(js.obj([("prompt", js.text("p")), ("tools", js.list([shape.of(lookup("look up"))]))])))) == Refusal.Tools
+    assert base.refusal((try body_of(js.obj([("prompt", js.text("p")), ("tools", js.list([shape.of(lookup(std.text.repeat("x", TOOL_NAME_MAX_BYTES + 1)))]))])))) == Refusal.Tools
+    assert (try body_of(js.obj([("prompt", js.text("p")), ("tools", js.list([shape.of(lookup(std.text.repeat("x", TOOL_NAME_MAX_BYTES)))]))]))).is_ok()
+    for schema in [js.text("a word"), js.obj([("type", js.text("string"))]), js.obj([("properties", js.obj([]))]), js.list([])] {
+        let bad = js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("f")), ("parameters", shape.of(schema))]))])
+        assert base.refusal((try body_of(js.obj([("prompt", js.text("p")), ("tools", js.list([shape.of(bad)]))])))) == Refusal.ToolSchema // {schema}
+    }
+    // not OpenAI's function: another type, no function, a key it does not take, a field of another type
+    for bad in [
+        js.obj([("type", js.text("retrieval")), ("function", js.obj([("name", js.text("f"))]))]),
+        js.obj([("type", js.text("function"))]),
+        js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("f")), ("code", js.text("rm -rf /"))]))]),
+        js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("f"))])), ("cache", js.yes(true))]),
+        js.obj([("type", js.text("function")), ("function", js.obj([("name", shape.of(7i64))]))]),
+        js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("f")), ("description", shape.of(7i64))]))]),
+        js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("f")), ("strict", js.text("yes"))]))]),
+        js.text("lookup"),
+    ] {
+        assert base.refusal((try body_of(js.obj([("prompt", js.text("p")), ("tools", js.list([shape.of(bad)]))])))) == Refusal.Tools // {bad}
+    }
+    assert base.refusal((try body_of(js.obj([("prompt", js.text("p")), ("tool_choice", js.text("auto"))])))) == Refusal.ToolChoice // a choice with no tools
+    for good in [js.text("none"), js.text("auto"), js.text("required"), js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("lookup"))]))])] {
+        assert js.at(choosing(good)?, "tool_choice") == good
+    }
+    for bad in [js.text("sometimes"), js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("other"))]))]), js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("lookup")), ("x", shape.of(1i64))]))]), js.obj([("function", js.obj([("name", js.text("lookup"))]))]), js.yes(true)] {
+        assert base.refusal((try choosing(bad.clone()))) == Refusal.ToolChoice // {bad}
+    }
+    assert base.refusal((try body_of(js.obj([("prompt", js.text("p")), ("draft", js.obj([("channel", js.text("events")), ("turn", js.text("t"))]))])))) == Refusal.Draft // a built-in channel is no app's
+    assert base.refusal((try body_of(js.obj([("prompt", js.text("p")), ("draft", js.obj([("channel", js.text("Log")), ("turn", js.text("t"))]))])))) == Refusal.Draft
+    assert base.refusal((try body_of(js.obj([("prompt", js.text("p")), ("draft", js.obj([("channel", js.text("log")), ("turn", js.text("a turn"))]))])))) == Refusal.Draft
+    assert base.refusal((try body_of(js.obj([
+        ("prompt", js.text("p")),
+        ("draft", js.obj([("channel", js.text("log")), ("turn", shape.of(std.text.repeat("t", 129)))])),
+    ])))) == Refusal.Draft
+    assert (try body_of(js.obj([
+        ("prompt", js.text("p")),
+        ("draft", js.obj([("channel", js.text("log")), ("turn", shape.of(std.text.repeat("t", 128)))])),
+    ]))).is_ok()
+    for bad in [js.obj([("channel", js.text("log"))]), js.obj([("channel", js.text("log")), ("turn", js.text("t")), ("text", js.text("x"))]), js.text("log"), js.obj([("channel", shape.of(7i64)), ("turn", js.text("t"))])] {
+        assert base.refusal((try body_of(js.obj([("prompt", js.text("p")), ("draft", shape.of(bad))])))) == Refusal.Draft // {bad}
+    }
+    assert draft_of(text(js.obj([("prompt", js.text("p")), ("draft", js.obj([("channel", js.text("log")), ("turn", js.text("t:1"))]))]))) == .Some(("log", "t:1"))
+    // the request it makes (within what platform.mjs counts: the step's arguments)
+    let room = AI_TEXT_MAX_BYTES - js.obj([("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text(""))])]))]).encode().len()
+    assert (try body_of(js.obj([("prompt", shape.of(std.text.repeat("x", room)))]))).is_ok() // at the bound
+    assert base.refusal((try body_of(js.obj([("prompt", shape.of(std.text.repeat("x", room + 1)))])))) == Refusal.TextTooLarge
+    assert Refusal.Tools.message().contains("at most 64 tools") && Refusal.TextTooLarge.message().contains("524288 bytes")
+}
+
+/// A streamed tool turn as Workers AI streams one: reasoning, text,
+/// then two calls whose arguments come in pieces, one past the bound,
+/// and its usage.
+pub const TOOL_STREAM: str = "data: {\"id\":\"9\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":0}}\n\ndata: {\"id\":\"9\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"hidden\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":3}}\n\ndata: {\"id\":\"9\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Let me \"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":2}}\n\ndata: {\"id\":\"9\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"look.\"},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":2}}\n\ndata: {\"id\":\"9\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"wo\"}}]},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":4}}\n\ndata: {\"id\":\"9\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":null,\"function\":{\"arguments\":\"rd\\\":\\\"a\\\"}\"}}]},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":4}}\n\ndata: {\"id\":\"9\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"zoom\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":2}}\n\ndata: {\"id\":\"9\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":9999999999,\"id\":\"call_x\",\"function\":{\"name\":\"x\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"9\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0}}\n\ndata: {\"response\":\"\",\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":17,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\ndata: [DONE]\n\n"
+
+/// Goal: a streamed answer is read into one message: its reasoning
+/// counted and dropped, a call's arguments joined from their pieces, a
+/// delta past `TOOL_CALLS_MAX` dropped, its last usage metered, and the
+/// message as the next call's messages take it back. Method: the tool
+/// stream, fed in pieces that split lines; a stream only metered.
+test "a stream is read into its answer" {
+    let unsent: Option<Vec<u8>> = .None
+    for piece in [1u64, 5, 64, TOOL_STREAM.len()] {
+        let s = Stream.answering()
+        for chunk in seq.chunks(std.bytes.of_str(TOOL_STREAM), piece) {
+            s.push(chunk, mut unsent)
+        }
+        s.finish(mut unsent)
+        let a = base.must(s.answer(), "it is there")
+        assert a.content == "Let me look." && a.finish_reason == .Some("tool_calls") && s.thought() == 6 && s.done() // pieces of {piece}
+        assert a.tool_calls.len() == 2 // the call past the bound is dropped
+        assert a.tool_calls[0] == ToolCall { id: "call_1", name: "lookup", arguments: "{\"word\":\"a\"}" }
+        let m = a.message()
+        assert js.nth(js.at(m, "tool_calls"), 1) == js.obj([
+            ("id", js.text("call_2")),
+            ("type", js.text("function")),
+            ("function", js.obj([("name", js.text("zoom")), ("arguments", js.text("{}"))])),
+        ])
+        assert !m.encode().contains("hidden") // no reasoning: {m}
+        assert s.usage().and_then({ move u => usage_of(CHEAP_MODEL, u) }) == .Some(fragment.core.price.usage.Usage.Tokens { model: CHEAP_MODEL.clone(), input: 40, cached_input: 0, cache_write: 0, output: 17 })
+    }
+    let metered = Stream.default()
+    metered.push(std.bytes.of_str(TOOL_STREAM), mut unsent)
+    assert metered.answer().is_none() && metered.thought() == 0 // a stream only metered keeps no answer
+    let plain = Stream.answering()
+    plain.push(std.bytes.of_str(S4_STREAM), mut unsent)
+    let a = base.must(plain.answer(), "it is there")
+    assert a.message() == js.obj([("role", js.text("assistant")), ("content", js.text("1, 2, 3,"))]) // no calls: no tool_calls key
+}
+
+/// Goal: an OpenAI-style stream (usage once, on a last chunk with no
+/// choices) passes as it came and meters that usage; a stream that
+/// broke before its usage, or ran a line past the limit, meters none.
+test "other streams" {
+    let unsent: Option<Vec<u8>> = .None
+    let openai = "data: {\"id\":\"a\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"id\":\"a\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n"
+    let s = Stream.default()
+    let out: Option<Vec<u8>> = .Some([])
+    s.push(std.bytes.of_str(openai), mut out)
+    s.finish(mut out)
+    let out = base.must(out, "a client's lines")
+    assert out == std.bytes.of_str(openai) // nothing to rewrite
+    assert s.usage().and_then({ move u => js.at(u, "prompt_tokens").as_u64() }) == .Some(3)
+    let broken = Stream.default()
+    broken.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"h", mut unsent)
+    broken.finish(mut unsent)
+    assert broken.usage() == .None // it broke before its usage: none reported
+    let long = Stream.default()
+    long.push(b"data: {\"response\":\"\",\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1}}\n", mut unsent)
+    let out: Option<Vec<u8>> = .Some([])
+    long.push(seq.repeat<u8>('x', SSE_LINE_MAX + 1), mut out)
+    long.finish(mut unsent)
+    let out = base.must(out, "a client's lines")
+    assert out.len() == SSE_LINE_MAX + 1 // an overlong line passes through unread
+    assert long.usage() == .None // and the call reports none
+}
+
+pub const FALLBACK_MODEL: str = FALLBACK_MODEL_DEFAULT
+
+priv fn fallbacks_model(models: std.json.Value) -> str fails { base.Oops } {
+    up(parsed(models)?, "fallback").model()
+}
+
+/// Goal: the deployment's fallback model is Inkling 2 Small unless it
+/// names another, another model than the cheap tier's, priced at Workers
+/// AI's list price; one the book does not price is refused, as a vision
+/// model is. Method: the default, a priced model named, and unpriced
+/// ones.
+test "the fallback model is one the book prices" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    assert up(Models.defaults(), "fallback") == workers_ai("@cf/thinkingmachines/inkling-2-small")
+    assert FALLBACK_MODEL != CHEAP_MODEL // a fallback is another model
+    assert (try fallbacks_model(js.obj([("fallback", js.obj([("provider", js.text("workers_ai")), ("model", shape.of(MEDIUM_MODEL))]))]))) == .Ok(MEDIUM_MODEL)
+    let unpriced = base.refusal((try fallbacks_model(js.obj([("fallback", js.obj([("provider", js.text("workers_ai")), ("model", js.text("anthropic/claude-haiku-4.5"))]))]))))
+    assert unpriced.says.contains("models.slots.fallback: the model \"anthropic/claude-haiku-4.5\" is not in the price book") && unpriced.says.contains(FALLBACK_MODEL) // {unpriced}
+    // both priced already: the cheap tier's DeepSeek, its Inkling fallback
+    let (i, d) = (base.must(row(book, FALLBACK_MODEL), "the book prices it"), base.must(row(book, CHEAP_MODEL), "the book prices it"))
+    assert (i.input, i.cached_input, i.cache_write, i.output) == (300_000, 100_000, 300_000, 1_000_000)
+    assert (d.input, d.cached_input, d.cache_write, d.output) == (300_000, 6_000, 300_000, 1_200_000)
+}
+
+/// Goal: what falls back is the vendor failing before it answered
+/// anything: its rate limit (429) or its own failure (5xx), and, on an
+/// OpenAI-compatible API, the platform's own key and account there
+/// (401, 402, 403, 404), each of which a 401 and a 402 also say aloud.
+/// A refusal of the request (400, any other 4xx) would be the
+/// fallback's too, and an answer that began (2xx) is final. Method:
+/// every class of status, on each kind of upstream.
+test "a rate limit or a failure falls back" {
+    let routed = up(openrouter(), "cheap").clone()
+    let flash = workers_ai(DEEPSEEK_FLASH)
+    for upstream in [flash.clone(), routed.clone()] {
+        for status in [429u16, 500, 502, 503, 504, 520, 599] {
+            assert falls_back(upstream, status) // {status}
+        }
+        for status in [100u16, 200, 204, 301, 400, 408, 413, 422, 428, 430, 499, 600, 0] {
+            assert !falls_back(upstream, status) // {status}
+        }
+    }
+    for status in PLATFORM_KEY_REFUSALS {
+        assert falls_back(routed, status) // the platform's key or account: {status}
+        assert !falls_back(flash, status) // Workers AI's binding has no key of ours: {status}
+    }
+    assert PLATFORM_KEY_REFUSALS == [401, 402, 403, 404]
+    assert (key_alarm(routed, 401) is .Some(w) && w.contains("refused")) && (key_alarm(routed, 402) is .Some(w) && w.contains("out of credit"))
+    for status in [403u16, 404, 429, 502] {
+        assert key_alarm(routed, status) == .None // {status}
+    }
+    assert key_alarm(flash, 401) == .None
+}
+
+/// Goal: a call is tried on its model, then, when that one failed
+/// before answering, on the fallback model once (no race, no ladder):
+/// the fallback's answer, or its failure, is the call's, and the model
+/// that answered is the one whose usage is priced. Method: each path
+/// through `Tries`, valid and invalid, on the default models and on
+/// Finite's (its tiers on Finite Private, Workers AI its fallback), and
+/// each again (a replay decides the same).
+test "a failed call falls back once" {
+    let (finite, routed) = (finite(), openrouter())
+    for models in [defaults(), finite, routed] {
+        let cheap = models.route(CHEAP)
+        let medium = models.route(MEDIUM)
+        let fallback = models.route(Named.Fallback)
+        for _replay in 0..2 {
+            // the model is not reached: the fallback answers
+            let t = Tries.new(cheap.clone(), .Some(fallback.clone()))
+            assert t.model() == cheap && !t.fell()
+            assert t.after(Tried.Unreached) == .Some(fallback.clone())
+            assert t.model() == fallback && t.fell()
+            assert t.after(Tried.Answered(200)) == .None // its answer is the call's
+            assert t.model().id() == fallback.id() // priced as the fallback's
+            // the model fails (tonight's 502), and so does the fallback: one fallback, never a third try
+            let t = Tries.new(cheap.clone(), .Some(fallback.clone()))
+            assert t.after(Tried.Answered(502)) == .Some(fallback.clone())
+            assert t.after(Tried.Answered(502)) == .None // the fallback's failure is the call's
+            assert t.after(Tried.Unreached) == .None
+            assert t.model() == fallback && t.fell()
+            // a rate limit falls back too (Finite Private's key's window spent)
+            let t = Tries.new(medium.clone(), .Some(fallback.clone()))
+            assert t.after(Tried.Answered(429)) == .Some(fallback.clone())
+            // an answer that began is final: a stream that breaks after it is no try
+            let t = Tries.new(cheap.clone(), .Some(fallback.clone()))
+            assert t.after(Tried.Answered(200)) == .None
+            assert t.after(Tried.Unreached) == .None // a stream that began never falls back
+            assert t.after(Tried.Answered(502)) == .None
+            assert t.model() == cheap && !t.fell()
+            // a refusal of the request is the call's: the fallback would refuse it too
+            let t = Tries.new(cheap.clone(), .Some(fallback.clone()))
+            assert t.after(Tried.Answered(400)) == .None
+            assert t.after(Tried.Answered(502)) == .None // the tries are over
+            assert t.model() == cheap
+            // the platform's key refused, or its credit spent: the call's on Workers AI, a fallback on an OpenAI-compatible API
+            for status in [401u16, 402, 403, 404] {
+                let t = Tries.new(cheap.clone(), .Some(fallback.clone()))
+                let on_openai = (cheap.upstream is .Openai { .. })
+                assert t.after(Tried.Answered(status)) == (if on_openai { .Some(fallback.clone()) } else { .None }) // {status}
+                assert t.after(Tried.Answered(status)) == .None // the fallback's {status} is the call's
+            }
+            // no fallback, or one that runs where the call's own model does: the failure is the call's
+            let same = Model { named: Named.Fallback, upstream: cheap.upstream.clone(), slot: "fallback" }
+            for fallback in [Option<Model>.None, .Some(same)] {
+                let t = Tries.new(cheap.clone(), fallback.clone())
+                assert t.after(Tried.Answered(503)) == .None // {fallback:?}
+                assert t.model() == cheap && !t.fell()
+            }
+        }
+    }
+    // the same model id on another provider is another model
+    let private = openai("https://finite-private.finite.containers.tinfoil.dev/v1", FINITE_PRIVATE_FLASH)
+    let other = openai("https://other.example/v1", FINITE_PRIVATE_FLASH)
+    let t = Tries.new(Model { named: CHEAP, upstream: private, slot: "cheap" }, .Some(Model { named: Named.Fallback, upstream: other.clone(), slot: "fallback" }))
+    assert t.after(Tried.Answered(503)).map({ move m => m.upstream }) == .Some(other)
+}
+
+/// Goal: a call that fell back is charged from the usage the fallback
+/// reported, priced as the fallback's. Method: the fallback's usage for
+/// a 30,000-token turn, priced with the default book, then Finite's.
+test "a fallen back call is charged as the fallbacks" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let b = bound(tier(CHEAP), js.obj([("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hi"))])]))]), true)?
+    let t = Tries.new(b.model, .Some(defaults().route(Named.Fallback)))
+    assert t.after(Tried.Answered(502)).map({ move m => m.id() }) == .Some(FALLBACK_MODEL)
+    let used = base.must(usage_of(t.model().id(), js.obj([
+        ("prompt_tokens", shape.of(30_000i64)),
+        ("completion_tokens", shape.of(400i64)),
+        ("prompt_tokens_details", js.obj([("cached_tokens", shape.of(0i64))])),
+    ])), "it is there")
+    assert used == fragment.core.price.usage.Usage.Tokens { model: FALLBACK_MODEL.clone(), input: 30_000, cached_input: 0, cache_write: 0, output: 400 }
+    // 30,000 in and 400 out at $0.30 and $1.00 a million: $0.0094
+    assert book.price(used)?.list == 9_400
+
+    // Finite's: Finite Private's call, fallen back to Workers AI's DeepSeek V4.1 Flash, at the fallback's price
+    let finite = finite()
+    let b = bound(finite.capped(CHEAP), js.obj([("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hi"))])]))]), true)?
+    let t = Tries.new(b.model.clone(), .Some(finite.route(Named.Fallback)))
+    assert t.after(Tried.Answered(429)).map({ move m => m.id() }) == .Some(DEEPSEEK_FLASH)
+    let usage = js.obj([("prompt_tokens", shape.of(30_000i64)), ("completion_tokens", shape.of(400i64))])
+    let (on_private, fell) = (base.must(usage_of(b.model.id(), usage), "it is there"), base.must(usage_of(t.model().id(), usage), "it is there"))
+    // $0.15 and $0.50 a million on Finite Private, $0.30 and $1.20 on DeepSeek: $0.0047 and $0.00948
+    assert (book.price(on_private)?.list, book.price(fell)?.list) == (4_700, 9_480) // each priced as the model that answered
+}
+
+/// Goal: Finite Private's answers meter as Workers AI's do: SGLang's
+/// usage (no cached tokens told, its details null) reads with all its
+/// prompt uncached, and its stream (OpenAI's: each chunk's usage null,
+/// the whole call's on a last chunk with no choices, as its limiter
+/// asks for it) meters that last usage and reaches the client with
+/// no usage on a chunk with choices. Method: both shapes, fed in pieces.
+test "finite privates answers meter as any" {
+    let u = base.must(usage_of(FINITE_PRIVATE_FLASH, js.obj([
+        ("prompt_tokens", shape.of(1_200i64)),
+        ("completion_tokens", shape.of(80i64)),
+        ("total_tokens", shape.of(1_280i64)),
+        ("prompt_tokens_details", .Null),
+    ])), "it is there")
+    assert u == fragment.core.price.usage.Usage.Tokens { model: FINITE_PRIVATE_FLASH.clone(), input: 1_200, cached_input: 0, cache_write: 0, output: 80 }
+    let sglang = "data: {\"id\":\"fp1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}],\"usage\":null}\n\ndata: {\"id\":\"fp1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"terminal\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}]}}],\"usage\":null}\n\ndata: {\"id\":\"fp1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":null}\n\ndata: {\"id\":\"fp1\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":900,\"completion_tokens\":21,\"total_tokens\":921}}\n\ndata: [DONE]\n\n"
+    let private = openai("https://finite-private.finite.containers.tinfoil.dev/v1", FINITE_PRIVATE_FLASH)
+    for piece in [1u64, 9, sglang.len()] {
+        let s = Stream.default().on(private)
+        let out: Option<Vec<u8>> = .Some([])
+        for chunk in seq.chunks(std.bytes.of_str(sglang), piece) {
+            s.push(chunk, mut out)
+        }
+        s.finish(mut out)
+        let out = base.must(out, "a client's lines")
+        assert s.usage().and_then({ move v => usage_of(FINITE_PRIVATE_FLASH, v) }) == .Some(fragment.core.price.usage.Usage.Tokens { model: FINITE_PRIVATE_FLASH.clone(), input: 900, cached_input: 0, cache_write: 0, output: 21 }) // pieces of {piece}
+        let lines = data_lines(out)
+        assert lines.len() == 4
+        assert lines[..3].all({ l => l.get_view("usage").is_none() }) // no chunk with choices carries usage
+        assert js.at(js.at(js.nth(js.at(js.at(js.nth(js.at(lines[1], "choices"), 0), "delta"), "tool_calls"), 0), "function"), "name") == shape.of("terminal") // a tool call's delta as it came
+        assert lines[3] == js.obj([
+            ("id", js.text("fp1")),
+            ("object", js.text("chat.completion.chunk")),
+            ("choices", js.list([])),
+            ("usage", js.obj([("prompt_tokens", shape.of(900i64)), ("completion_tokens", shape.of(21i64)), ("total_tokens", shape.of(921i64))])),
+        ]) // the last chunk as it came
+    }
+}
+
+/// Goal: a call to an OpenAI-compatible API carries the client's chat
+/// completion fields of `CLIENT_KEYS` and no other (a paid extra, a
+/// route to another model, a client's own `provider` dropped), its
+/// slot's `body` over them, the route's bounded fields as they were,
+/// and its model's id; a slot without a body sends the same fields; a
+/// job's text step the same. Method: an agent's call with every field
+/// it may send and many it may not, bounded on OpenRouter's tier, with
+/// its body and without, and a step's.
+test "a call carries the clients chat fields and the slots body" {
+    let models = openrouter()
+    let tier = models.capped(CHEAP)
+    let .Openai { model, body, .. } = tier.model.upstream else { return base.broken("OpenRouter's tier is an OpenAI-compatible API's") }
+    let tools = js.list([js.obj([
+        ("type", js.text("function")),
+        ("function", js.obj([("name", js.text("terminal")), ("parameters", js.obj([("type", js.text("object"))]))])),
+    ])])
+    let kept = js.obj([
+        ("messages", js.list([js.obj([("role", js.text("user")), ("content", js.text("hi"))])])),
+        ("tools", shape.of(tools)),
+        ("tool_choice", js.text("auto")),
+        ("temperature", std.json.Value.from_f64(0.2)),
+        ("top_p", std.json.Value.from_f64(0.9)),
+        ("stop", js.list([js.text("\n\n")])),
+        ("response_format", js.obj([("type", js.text("text"))])),
+        ("seed", shape.of(7i64)),
+        ("parallel_tool_calls", js.yes(false)),
+    ])
+    let dropped = js.obj([
+        ("provider", js.obj([("zdr", js.yes(false)), ("order", js.list([js.text("somewhere-dear")]))])),
+        ("plugins", js.list([js.obj([("id", js.text("web"))])])),
+        ("web_search_options", js.obj([("search_context_size", js.text("high"))])),
+        ("transforms", js.list([js.text("middle-out")])),
+        ("models", js.list([js.text("anthropic/claude-opus-5.5")])),
+        ("route", js.text("fallback")),
+        ("n", shape.of(4i64)),
+        ("user", js.text("paul@example.com")),
+        ("reasoning", js.obj([("effort", js.text("high"))])),
+        ("prompt_cache_key", js.text("k")),
+        ("metadata", js.obj([("a", js.text("b"))])),
+        ("service_tier", js.text("priority")),
+        ("logprobs", js.yes(true)),
+    ])
+    let asked = js.obj([
+        ("model", js.text("cheap")),
+        ("max_tokens", shape.of(99i64)),
+        ("max_completion_tokens", shape.of(120i64)),
+        ("reasoning_effort", js.text("xhigh")),
+    ])
+    for part in [kept.clone(), dropped.clone()] {
+        laid_over(mut asked, part)
+    }
+    let b = bound(tier, asked, true)?
+    let sent = sent_json(b.input, model, body)
+    let want = kept.clone()
+    laid_over(mut want, js.obj([("max_tokens", shape.of(99i64)), ("reasoning_effort", js.text("low")), ("stream", js.yes(true)), ("stream_options", js.obj([("include_usage", js.yes(true))]))]))
+    js.put(mut want, "provider", js.at(routing(), "provider"))
+    js.put(mut want, "model", shape.of(OPENROUTER_FLASH))
+    assert sent == want // the client's chat fields, the route's bounds, the deployment's routing
+    assert js.at(js.at(sent, "provider"), "max_price") == js.obj([("prompt", std.json.Value.from_f64(0.15)), ("completion", std.json.Value.from_f64(0.5))])
+    // no body: the same fields, no routing, and still none of the client's extras
+    let plain = sent_json(b.input, FINITE_PRIVATE_FLASH, .None)
+    let _ = js.drop(mut want, "provider")
+    js.put(mut want, "model", shape.of(FINITE_PRIVATE_FLASH))
+    assert plain == want
+    for (key, _) in js.members(dropped) {
+        assert b.input.get_view(key).is_some() && (sent.get_view(key).is_none() || key == "provider") && plain.get_view(key).is_none() // {key}: dropped
+    }
+    // what the route writes is among what the client may send (its model the route's own)
+    assert ROUTE_KEYS.all({ k => k == "model" || seq.has(CLIENT_KEYS, k) })
+    // a job's text step, through the same bound and request
+    let t: fragment.core.steps.AiText = shape.read(js.obj([("prompt", js.text("the notes")), ("tier", js.text("medium"))]))?
+    let step = bound(models.capped(MEDIUM), text_body(t)?, true)?
+    let sent = sent_json(step.input, OPENROUTER_FLASH, body)
+    assert (js.at(sent, "provider").clone(), js.at(js.nth(js.at(sent, "messages"), 0), "content").clone(), js.at(sent, "model").clone()) == (js.at(routing(), "provider").clone(), js.text("the notes"), shape.of(OPENROUTER_FLASH))
+    assert js.members(sent).len() == js.members(step.input).len() + 2 // a step sends nothing the allowlist drops
+}
+
+/// What `openai_request` sends, read back.
+pub fn sent_json(input: std.json.Value, id: str, body: Option<sorted.Map<str, std.json.Value>>) -> std.json.Value {
+    base.sure((try js.parse(openai_request(input, id, body))), "a request is JSON")
+}
+
+/// Goal: the bytes a call to an OpenAI-compatible API sends are pinned:
+/// its fields in their order, numbers, escapes and other scripts as
+/// they are written. Method: a call with a picture, a float, a newline
+/// and a quote in its words, bounded on OpenRouter's tier, with its
+/// slot's body and without.
+test "a calls request bytes are pinned" {
+    let models = openrouter()
+    let tier = models.capped(CHEAP)
+    let .Openai { model, body, .. } = tier.model.upstream else { return base.broken("OpenRouter's tier is an OpenAI-compatible API's") }
+    let asked = js.obj([
+        ("model", js.text("cheap")),
+        ("temperature", std.json.Value.from_f64(0.7)),
+        ("seed", shape.of(7i64)),
+        ("provider", js.obj([("order", js.list([js.text("dear")]))])),
+        ("messages", js.list([js.obj([("role", js.text("system")), ("content", js.text("say \"hi\"\nthen stop"))]), js.obj([
+            ("role", js.text("user")),
+            ("content", js.list([js.obj([("type", js.text("text")), ("text", js.text("héllo, 世界 \u{1F600}"))]), js.obj([
+                ("type", js.text("image_url")),
+                ("image_url", js.obj([("url", js.text("data:image/png;base64,iVBORw0KGgo="))])),
+            ])])),
+        ])])),
+        ("tools", js.list([js.obj([
+            ("type", js.text("function")),
+            ("function", js.obj([
+                ("name", js.text("terminal")),
+                ("parameters", js.obj([("type", js.text("object")), ("properties", js.obj([("command", js.obj([("type", js.text("string"))]))]))])),
+            ])),
+        ])])),
+    ])
+    let b = bound(tier, asked, true)?
+    let routed = r#"{"max_tokens":16384,"messages":[{"content":"say \"hi\"\nthen stop","role":"system"},{"content":[{"text":"héllo, 世界 😀","type":"text"},{"image_url":{"url":"data:image/png;base64,iVBORw0KGgo="},"type":"image_url"}],"role":"user"}],"model":"z-ai/glm-5.3-flash","provider":{"max_price":{"completion":0.5,"prompt":0.15},"quantizations":["fp8","bf16"],"require_parameters":true,"sort":"throughput","zdr":true},"reasoning_effort":"low","seed":7,"stream":true,"stream_options":{"include_usage":true},"temperature":0.7,"tools":[{"function":{"name":"terminal","parameters":{"properties":{"command":{"type":"string"}},"type":"object"}},"type":"function"}]}"#
+    assert openai_request(b.input, model, body) == routed
+    let plain = openai_request(b.input, FINITE_PRIVATE_FLASH, .None)
+    assert plain.contains("\"model\":${shape.text(FINITE_PRIVATE_FLASH)}") && !plain.contains("provider") // {plain}
+}
+
+/// The usage a stream of this text reports on Workers AI.
+priv fn reported_on_workers_ai(text: str) -> Option<std.json.Value> {
+    let unsent: Option<Vec<u8>> = .None
+    let s = Stream.default().on(workers_ai(DEEPSEEK_FLASH))
+    s.push(std.bytes.of_str(text), mut unsent)
+    s.usage()
+}
+
+/// Goal: OpenRouter's stream meters as any OpenAI-compatible API's: its
+/// usage comes on a last chunk that keeps a content-free choice (its
+/// accounting frame), which is metered, and which the client gets as
+/// that chunk without usage and then OpenAI's last chunk; Workers AI's
+/// per-chunk deltas on chunks with choices are never metered. Method:
+/// OpenRouter's documented stream (a comment line, a tool call, its
+/// frame, `[DONE]`), fed whole and in pieces, read on OpenRouter's
+/// upstream and on Workers AI's.
+test "openrouters accounting frame is metered" {
+    let or = openrouter()
+    let routed = up(or, "cheap")
+    let usage = js.obj([
+        ("prompt_tokens", shape.of(1_000i64)),
+        ("completion_tokens", shape.of(30i64)),
+        ("total_tokens", shape.of(1_030i64)),
+        ("cost", std.json.Value.from_f64(0.0001)),
+        ("prompt_tokens_details", js.obj([("cached_tokens", shape.of(600i64))])),
+        ("completion_tokens_details", js.obj([("reasoning_tokens", shape.of(10i64))])),
+    ])
+    let frame = js.obj([
+        ("id", js.text("gen-1")),
+        ("object", js.text("chat.completion.chunk")),
+        ("choices", js.list([js.obj([
+            ("index", shape.of(0i64)),
+            ("delta", js.obj([("content", js.text("")), ("role", js.text("assistant"))])),
+            ("finish_reason", js.text("tool_calls")),
+            ("native_finish_reason", js.text("tool_calls")),
+        ])])),
+        ("usage", shape.of(usage)),
+    ])
+    let call = js.obj([
+        ("id", js.text("gen-1")),
+        ("object", js.text("chat.completion.chunk")),
+        ("choices", js.list([js.obj([
+            ("index", shape.of(0i64)),
+            ("delta", js.obj([
+                ("tool_calls", js.list([js.obj([
+                    ("index", shape.of(0i64)),
+                    ("id", js.text("call_1")),
+                    ("type", js.text("function")),
+                    ("function", js.obj([("name", js.text("terminal")), ("arguments", js.text("{}"))])),
+                ])])),
+            ])),
+            ("finish_reason", js.text("tool_calls")),
+        ])])),
+    ])
+    let text = ": OPENROUTER PROCESSING\n\ndata: ${call.encode()}\n\ndata: ${frame.encode()}\n\ndata: [DONE]\n\n"
+    for piece in [1u64, 7, text.len()] {
+        let s = Stream.answering().on(routed)
+        let out: Option<Vec<u8>> = .Some([])
+        for chunk in seq.chunks(std.bytes.of_str(text), piece) {
+            s.push(chunk, mut out)
+        }
+        s.finish(mut out)
+        let out = base.must(out, "a client's lines")
+        assert s.done() // pieces of {piece}
+        assert s.usage().and_then({ move u => usage_of(OPENROUTER_FLASH, u) }) == .Some(fragment.core.price.usage.Usage.Tokens { model: OPENROUTER_FLASH.clone(), input: 400, cached_input: 600, cache_write: 0, output: 30 }) // pieces of {piece}
+        let bare = frame.clone()
+        let _ = js.drop(mut bare, "usage")
+        assert data_lines(out) == [call.clone(), bare, js.obj([
+            ("id", js.text("gen-1")),
+            ("object", js.text("chat.completion.chunk")),
+            ("choices", js.list([])),
+            ("usage", shape.of(usage)),
+        ])] // pieces of {piece}
+        let answer = base.must(s.answer(), "it is there")
+        assert answer.tool_calls[0].name == "terminal" && answer.finish_reason == .Some("tool_calls")
+        let sent = std.text.from_utf8(out)?
+        assert sent.starts_with(": OPENROUTER PROCESSING\n\n") && sent.ends_with("data: [DONE]\n\n") && sent.replace("\n\ndata: ", "").len() == sent.len() - 4 * "\n\ndata: ".len() // {sent:?}
+    }
+    // on Workers AI, a chunk with choices carries a delta: never the call's
+    assert reported_on_workers_ai(text) == .None // none reported
+}
+
+/// Goal: a deployment's embeddings slot is its own (crate::embed): BGE-M3
+/// on Workers AI unnamed; a self-hosted model on an OpenAI-compatible
+/// API at the price it names, laid over the book; never a chat slot's
+/// model, nor one the book cannot price. Method: parse each.
+test "the embeddings slot is its own" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let unnamed = old_parse("{}", book, false)?
+    assert unnamed.embeddings.space().model == fragment.core.embed.MODEL_DEFAULT
+    assert unnamed.priced(book.clone()).models.any({ m => m.model == fragment.core.embed.MODEL_DEFAULT })
+    let local = r#"{"embeddings": {"provider": "openai", "base_url": "http://127.0.0.1:18091/v1", "model": "BAAI/bge-m3", "dimensions": 1024, "version": "1", "price": {"input": 0.01, "output": 0}}}"#
+    let m = old_parse(local, book, true)?
+    assert m.embeddings.space().version == .Some("1")
+    let row = base.must(m.priced(book.clone()).models.find({ r => r.model == "BAAI/bge-m3" }), "it is there")
+    assert row.price.input == 10_000
+    assert m.slots.all({ s => s.name != fragment.core.embed.EMBEDDINGS }) // no chat slot
+    for (config, why) in [
+        (local, "base_url"),
+        (r#"{"embeddings": {"provider": "workers_ai", "model": "@cf/deepseek-ai/deepseek-v4.1-flash-1017", "dimensions": 1024}}"#, "a chat model"),
+        (r#"{"embeddings": {"provider": "workers_ai", "model": "@cf/unknown/embedder", "dimensions": 768}}"#, "price book"),
+    ] {
+        let err = base.refusal((try old_parse(config, book, false)))
+        assert err.says.contains("models.embeddings") && err.says.contains(why) // {err}
+    }
+    let err = base.refusal((try old_parse(r#"{"embeddings": {"provider": "workers_ai", "model": "@cf/baai/bge-m3", "dimensions": 1024, "private": true}}"#, book, false)))
+    assert err.says.contains("models.embeddings: Workers AI and OpenRouter are not private") // {err}
+}
+
+/// `local`'s transcription slot with `extra` over it.
+priv fn elsewhere(local: std.json.Value, extra: std.json.Value) -> Models fails { base.Oops } {
+    let slot = js.at(local, "transcription")
+    laid_over(mut slot, extra)
+    let v = local.clone()
+    js.put(mut v, "transcription", slot)
+    parsed(v)?
+}
+
+/// Goal: a deployment's transcription slot is its own
+/// (crate::transcribe), named by its config alone: none unnamed (the
+/// code names no model); Workers AI's at its neurons, no book row; a
+/// box's own server on an OpenAI-compatible API, its seconds a row of
+/// the book's keys at its price; checked where it runs as every slot
+/// is; no chat slot of its name. Method: parse each, either shape.
+test "the transcription slot is its own" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    assert Models.defaults().transcription == .None // the default config transcribes nothing
+    assert old_parse("{}", book, false)?.transcription == .None
+    let whisper = js.obj([
+        ("provider", js.text("workers_ai")),
+        ("model", js.text("@cf/openai/whisper-large-v3-turbo")),
+        ("price", js.obj([("neurons_a_minute", std.json.Value.from_f64(46.63))])),
+    ])
+    let m = parsed(js.obj([("transcription", shape.of(whisper))]))?
+    let t = base.must(m.transcription.clone(), "it is there")
+    assert (t.upstream.model(), t.price) == ("@cf/openai/whisper-large-v3-turbo", fragment.core.transcribe.Price.Neurons { milli_a_minute: 46_630 })
+    assert m.slots.all({ s => s.name != fragment.core.transcribe.TRANSCRIPTION }) // no chat slot
+    assert m.cost_keys() == Models.defaults().cost_keys() // the same rows whatever the slots
+    // a catalog leaves room for these and the platform's own (Codex on PR 4)
+    assert m.cost_keys().len() + fragment.core.price.defaults.platform_keys().len() == fragment.core.price.defaults.KEYS_RESERVED
+    let listed = legacy(js.obj([("transcription", shape.of(whisper))]))?
+    assert js.at(listed, "transcription") == whisper // the old shape's lifted, as embeddings'
+    let local = js.obj([
+        ("transcription", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("http://127.0.0.1:18092/v1")),
+            ("model", js.text("whisper-large-v3")),
+            ("price", js.obj([("audio_minute", std.json.Value.from_f64(0.006))])),
+        ])),
+    ])
+    let m = old_parse(local.encode(), book, true)?
+    let keys = m.cost_keys()
+    assert keys.contains(fragment.core.transcribe.cost_key()) && keys == Models.defaults().cost_keys() // {keys:?}
+    let priced = m.priced(book.clone())
+    priced.keys.append_cloned(keys)
+    assert (try priced.validate()).is_ok()
+    let minute = base.must(fragment.core.transcribe.usage_of(base.must(m.transcription.clone(), "it is there"), js.obj([("text", js.text("hi")), ("duration", std.json.Value.from_f64(60.0))])), "it is there")
+    assert priced.price(minute)?.list == 6_000 // a minute at $0.006
+    for (got, why) in [
+        ((try elsewhere(local, js.obj([]))), "models.transcription: base_url:"),
+        ((try elsewhere(local, js.obj([("base_url", js.text("https://stt.example/v1/"))]))), "the route adds /audio/transcriptions"),
+        ((try elsewhere(local, js.obj([("base_url", js.text("https://stt.example/v1")), ("model", js.text("two words"))]))), "is no model id"),
+        ((try elsewhere(local, js.obj([
+            ("base_url", js.text("https://stt.example/v1")),
+            ("price", js.obj([("input", shape.of(0i64)), ("output", shape.of(0i64))])),
+        ]))), "audio_minute"),
+        ((try old_parse(r#"{"medium": {"provider": "workers_ai", "model": "@cf/zai-org/glm-5.3"}, "transcription": {"provider": "workers_ai", "model": "@cf/m"}}"#, book, false)), "neurons_a_minute"),
+    ] {
+        let err = base.refusal(got.clone())
+        assert err.says.contains(why) // {err} ({why})
+    }
+    assert (try elsewhere(local, js.obj([("base_url", js.text("https://stt.example/v1"))]))).is_ok() // https on a host name
+    for own in [fragment.core.transcribe.TRANSCRIPTION, fragment.core.embed.EMBEDDINGS] {
+        let slots = sorted.Map.new<str, std.json.Value>()
+        slots.insert("$own", js.obj([("provider", js.text("workers_ai")), ("model", shape.of(CHEAP_MODEL))]))
+        let v = js.obj([
+            ("default", js.text("cheap")),
+            ("routes", js.list([js.obj([("name", js.text("cheap")), ("slot", shape.of(own))])])),
+            ("slots", shape.of(slots)),
+        ])
+        let err = base.refusal((try Models.parse(.Some(v.encode()), book, false)))
+        assert err.says.contains("models.slots: ${base.quoted(own)} is models.$own's own name") // {err}
+    }
+}
+
+/// Goal: a deployment whose tiers are private embeds nothing on a slot
+/// that is not (Paul's rule), and deploys anyway. Method: Private and
+/// Standard's config, with and without a private embeddings slot.
+test "a private deployment embeds privately or not at all" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    assert Models.defaults().embeddings_refused() == .None
+    let v = per_route()
+    let finite = parsed(v)?
+    assert (finite.embeddings_refused() is .Some(why) && why.contains("not private")) // Private's tier is private
+    js.put(mut v, "embeddings", js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://embed.example/v1")),
+        ("model", js.text("BAAI/bge-m3")),
+        ("dimensions", shape.of(1024i64)),
+        ("private", js.yes(true)),
+        ("price", js.obj([("input", shape.of(0i64)), ("output", shape.of(0i64))])),
+    ]))
+    let private = parsed(v)?
+    assert private.embeddings_refused() == .None
+}
+
+/// Goal: a deployment with a private route sends no memo to a model
+/// that is not private, and never falls back to one (Paul, 2026-11-25:
+/// "use tinfoil for transcription"); one without a private route takes
+/// any slot. Method: Private and Standard's config with Workers AI's
+/// Whisper, then with Tinfoil's marked private; the default config;
+/// and a slot on Workers AI or OpenRouter marked private, refused.
+test "a private deployment transcribes privately or not at all" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let whisper = js.obj([
+        ("provider", js.text("workers_ai")),
+        ("model", js.text("@cf/openai/whisper-large-v3-turbo")),
+        ("price", js.obj([("neurons_a_minute", std.json.Value.from_f64(46.63))])),
+    ])
+    let tinfoil = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://inference.tinfoil.sh/v1")),
+        ("model", js.text("whisper-large-v3-turbo")),
+        ("price", js.obj([("request", std.json.Value.from_f64(0.01))])),
+        ("private", js.yes(true)),
+    ])
+    let v = per_route()
+    js.put(mut v, "transcription", whisper.clone())
+    let finite = parsed(v)?
+    assert (finite.transcription_refused() is .Some(why) && why.contains("not private")) // Private's tier is private, Workers AI is not
+    js.put(mut v, "transcription", tinfoil.clone())
+    let private = parsed(v)?
+    assert private.transcription_refused() == .None // every memo on Tinfoil
+    let plain = js.obj([])
+    js.put(mut plain, "transcription", whisper.clone())
+    assert parsed(plain)?.transcription_refused() == .None // no private route: any slot
+    assert Models.defaults().transcription_refused() == .None // no slot: nothing to refuse (the route answers 404)
+    for open in [js.obj([
+        ("provider", js.text("workers_ai")),
+        ("model", js.text("@cf/openai/whisper-large-v3-turbo")),
+        ("price", js.obj([("neurons_a_minute", std.json.Value.from_f64(46.63))])),
+        ("private", js.yes(true)),
+    ]), js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://openrouter.ai/api/v1")),
+        ("model", js.text("openai/whisper-1")),
+        ("price", js.obj([("audio_minute", std.json.Value.from_f64(0.006))])),
+        ("private", js.yes(true)),
+    ])] {
+        js.put(mut plain, "transcription", open.clone())
+        let err = base.refusal((try parsed(plain)))
+        assert err.says.contains("models.transcription: Workers AI and OpenRouter are not private") // {err}
+    }
+}
+
+pub fn pair(m: Option<Model>) -> std.json.Value {
+    match m {
+        .Some(m) => js.list([js.text(m.slot), js.text(m.id())]),
+        .None => std.json.Value.Null,
+    }
+}
+
+pub fn record(models: Models) -> std.json.Value {
+    let image = js.obj([
+        ("messages", js.list([js.obj([
+            ("role", js.text("user")),
+            ("content", js.list([js.obj([("type", js.text("image_url")), ("image_url", js.obj([("url", js.text("data:image/png;base64,AA"))]))])])),
+        ])])),
+    ])
+    let asked: Vec<Option<str>> = [.None]
+    for n in ["cheap", "medium", "vision", "fallback", "nope"] {
+        asked.push(.Some(n.clone()))
+    }
+    for id in models.ids() {
+        asked.push(.Some(id.clone()))
+    }
+    let calls = sorted.Map.new<str, std.json.Value>()
+    for model in asked {
+        for said in [Option<str>.None, .Some("cheap"), .Some("medium")] {
+            let route = match said { .Some(s) => Option<u64>.Some(base.must(models.route_named(s), "a route of the name")), .None => Option<u64>.None }
+            let ran = match (try models.named(model, route)) {
+                .Err(_) => js.text("refused"),
+                .Ok(named) => {
+                    let c = models.capped_for(named, route)
+                    js.obj([
+                        ("slot", js.text(c.model.slot)),
+                        ("id", js.text(c.model.id())),
+                        ("max_tokens", shape.of(c.max_tokens)),
+                        ("fallback", pair(models.fallback_of(c.model.slot))),
+                        ("image_fallback", pair(models.fallback_for_input(c.model.slot, image))),
+                    ])
+                }
+            }
+            calls.insert("${(model.clone() ?? "null")}|${(said.clone() ?? "null")}", ran)
+        }
+    }
+    let (reached, deep) = (sorted.Map.new<str, std.json.Value>(), sorted.Map.new<str, std.json.Value>())
+    for name in ["cheap", "medium"] {
+        let at = base.must(models.route_named(name), "a route of the name")
+        let slots = slots_reached(models, at)
+        slots.sort()
+        reached.insert(name.clone(), shape.of(slots))
+        deep.insert(name.clone(), pair(models.deep_of(at)))
+    }
+    let steps = sorted.Map.new<str, std.json.Value>()
+    for step in [Option<str>.None, .Some("cheap"), .Some("medium"), .Some("high"), .Some("nope")] {
+        let ran = match (try models.step_route(step)) {
+            .Err(_) => js.text("refused"),
+            .Ok(r) => {
+                let c = models.capped(Named.Route(base.must(nums.to_u8(r), "a few routes")))
+                js.obj([("slot", js.text(c.model.slot)), ("id", js.text(c.model.id())), ("max_tokens", shape.of(c.max_tokens))])
+            }
+        }
+        steps.insert(step.clone() ?? "(none)", ran)
+    }
+    // the view as an image older than its list reads it: the list is
+    // added (`a_deployment_lists_its_routes`), the rest as it was
+    let view = shape.of(models.ids_by_name())
+    let _ = js.drop(mut view, "choices")
+    let _ = js.drop(mut view, "default")
+    if models.ids_by_name().images is .Some(images) {
+        let images = images.clone()
+        images.sort()
+        js.put(mut view, "images", shape.of(images))
+    }
+    let ids: Vec<str> = models.ids()
+    ids.sort()
+    let book = models.priced(fragment.core.price.book.PriceBook.defaults())
+    let priced: Vec<str> = []
+    for id in ids {
+        let price = match row(book, id) { .Some(p) => shape.of(p), .None => std.json.Value.Null }
+        priced.push(js.list([js.text(id), price]).encode())
+    }
+    priced.sort()
+    js.obj([
+        ("view", view),
+        ("ids", shape.of(ids)),
+        ("reached", shape.of(reached)),
+        ("deep", shape.of(deep)),
+        ("steps", shape.of(steps)),
+        ("embeddings_refused", js.yes(models.embeddings_refused().is_some())),
+        ("priced", js.list(seq.map(priced, { p => base.sure((try js.parse(p)), "it was written as JSON") }))),
+        ("calls", shape.of(calls)),
+    ])
+}
+
+/// Master's answers, its refusals as refusals.
+pub fn master() -> std.json.Value {
+    let m = base.sure((try js.parse(EMBED_MODELS_GOLDEN_JSON)), "the golden answers are JSON")
+    for (name, was) in js.members(m) {
+        let config = was.clone()
+        for section in ["calls", "steps"] {
+            let answers = js.at(config, section)
+            for (key, ran) in js.members(answers) {
+                if ran.get_view("refused").is_some() {
+                    js.put(mut answers, key, js.text("refused"))
+                }
+            }
+            js.put(mut config, section, answers)
+        }
+        js.put(mut config, "embeddings_refused", js.yes(js.at(config, "embeddings_refused").is_str()))
+        js.put(mut m, name, config)
+    }
+    m
+}
+
+/// Goal: today's deployments' agents run as they did before routes were a
+/// list (Paul, 2026-11-17): a config of the shape before it (`legacy`)
+/// gives the same computer's view, and every call the same slot, model,
+/// cap and fallbacks. Method: master's answers at 6fd2f9bd9 for three
+/// configs and the default (tests/fixtures/models-golden.json, recorded
+/// there from tests/fixtures/models-golden-configs.json: production's
+/// shape, the e2e's plain node's, an all-OpenRouter one) for every name a
+/// call may give (none, the routes', the aliases, each id, an unknown)
+/// with each route said or none, each route's reach and Deep, each step's
+/// route, the ids, the book's rows and embeddings; refusals compared as
+/// refusals (their words name the routes now).
+test "todays configs route as they did" {
+    let configs = js.parse(EMBED_MODELS_GOLDEN_CONFIGS_JSON)?
+    let now = sorted.Map.new<str, std.json.Value>()
+    now.insert("defaults", record(Models.defaults()))
+    for (name, config) in js.members(configs) {
+        let listed = legacy(config)?
+        now.insert(name.clone(), record(Models.parse(.Some(listed.encode()), fragment.core.price.book.PriceBook.defaults(), false)?))
+    }
+    let was = master()
+    let differ: Vec<str> = []
+    for (config, now) in now.pairs() {
+        for (section, value) in js.members(now) {
+            let before = js.at(js.at(was, config), section)
+            if value.is_object() && seq.has(["calls", "steps", "reached", "deep"], section) {
+                for (k, v) in js.members(value) {
+                    if js.at(before, k) != v {
+                        differ.push("$config.$section.$k: was ${js.at(before, k).encode()} now ${v.encode()}")
+                    }
+                }
+            } else if before != value {
+                differ.push("$config.$section: was ${before.encode()} now ${value.encode()}")
+            }
+        }
+    }
+    // The one change: `fallback` with no route said was the old fixed
+    // `fallback` slot, and is the default route's fallback now (its
+    // `private_deep`, the same model at the same place). No client of
+    // today's sends it: Hermes names its fallback by its id, and the
+    // alias only from a platform that names no ids.
+    let changed = r#"production.calls.fallback|null: was {"fallback":null,"id":"deepseek-v4-1-flash","image_fallback":null,"max_tokens":16384,"slot":"fallback"} now {"fallback":["cheap","glm-5-3-flash"],"id":"deepseek-v4-1-flash","image_fallback":["cheap","glm-5-3-flash"],"max_tokens":32768,"slot":"private_deep"}"#
+    assert differ == [changed] // {}
+}

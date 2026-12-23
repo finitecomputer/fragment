@@ -1,0 +1,246 @@
+namespace fragment.xtask.stamp
+
+test "touch times are utc dates" {
+    assert touch_time(0) == "197001010000.00"
+    assert touch_time(946_684_800) == "200001010000.00"
+    assert touch_time(951_782_400) == "200002290000.00" // a leap day
+    assert touch_time(1_792_762_509) == "202610231335.09"
+    assert touch_time(4_102_444_799) == "209912312359.59"
+}
+
+/// Goal: an entry keeps its since while it holds its object, and takes
+/// the build's start when it moves or is new; a record that does not
+/// parse is refused. Method: the pure steps, on listings.
+test "a since is kept while the object is" {
+    provide { task.Host } {
+        let a = "100644 blob aaaa\tsrc/a.rs"
+        let b1 = "100644 blob bbbb\tsrc/b.rs"
+        let b2 = "100644 blob cccc\tsrc/b.rs"
+        let dir1 = "040000 tree dddd\tsrc"
+        let dir2 = "040000 tree eeee\tsrc"
+        let first = next_record(Map.new(), [a.clone(), b1.clone(), dir1.clone()], 100)
+        let first = parse_record(first)?
+        assert [first.get_cloned(a), first.get_cloned(b1), first.get_cloned(dir1)] == [.Some(100u64), .Some(100), .Some(100)] && first.len() == 3
+        let second = parse_record(next_record(first, [a.clone(), b2.clone(), dir2.clone()], 200))?
+        assert (second.get_cloned(a), second.get_cloned(b2), second.get_cloned(dir2)) == (.Some(100u64), .Some(200u64), .Some(200u64))
+        assert !second.contains(b1) && !second.contains(dir1) // what the tree no longer holds goes
+        let checkout = [a.clone(), b1.clone(), dir2.clone()]
+        let plan = unchanged(second, checkout)
+        assert plan == sorted.Map.of([(100, ["src/a.rs"]), (200, ["src"])]) // b.rs moved back: new to the builds
+        for bad in ["100 no-tab", "x 100644 blob a\tp", "100644 blob a\tp", "100 100644 blob\tp"] {
+            assert (try parse_record(std.bytes.of_str(bad))) is .Err(.Malformed(_)) // {}
+        }
+        assert (try run(["nothing"])) is .Err(.Usage)
+    }
+}
+
+/// A git repository in a directory of its own, with cargo builds in it,
+/// each a CI run's: the checkout made fresh (every entry touched now, or
+/// at a time given), the record restored, the build, the record written.
+priv struct Fixture {
+    priv root: str,
+}
+
+priv fn Fixture.new(name: str) -> Fixture needs { task.All } {
+    let root = paths.join(os.temp_dir(), "xtask-stamp-$name-${os.pid()}-${sh.nanos()}")
+    base.sure(try sh.create_dir_all(root), "a folder of its own")
+    let f = Fixture { root }
+    f.git(["init", "-q"])
+    // as the repo's: the builds and the state are no part of the tree
+    f.write(".gitignore", "/target/\n/state/\n")
+    f
+}
+
+priv fn Fixture.write(me: Fixture, path: str, text: str) needs { task.All } {
+    let path = paths.join(me.root, path)
+    base.sure(try sh.create_dir_all(base.must(paths.parent(path), "a file is in a folder")), "its folder")
+    base.sure(try sh.write_text(path, text), "written")
+}
+
+priv fn Fixture.git(me: Fixture, args: [str]) needs { task.All } {
+    let status = base.sure(try sh.status(proc.Command.new("git")
+        .current_dir(me.root)
+        .args(["-c", "user.name=stamp", "-c", "user.email=stamp@example.invalid", "-c", "commit.gpgsign=false"])
+        .args(args)), "git runs")
+    assert status.success() // git {args:?}
+}
+
+priv fn Fixture.commit(me: Fixture) needs { task.All } {
+    me.git(["add", "-A"])
+    me.git(["commit", "-q", "--allow-empty", "-m", "a build"])
+}
+
+/// A CI run up to its build: a checkout's mtimes (now, or `at`),
+/// then the record restored. Runs are seconds apart, as a since is.
+priv fn Fixture.checkout_and_restore(me: Fixture, at: Option<u64>) -> Restored needs { task.All } {
+    os.sleep_ms(1100)
+    let raw: Vec<u8> = base.sure(try git(me.root, ["ls-tree", "-r", "-t", "-z", "HEAD"]), "listed")
+    let listing: Vec<str> = base.sure(try entries(raw), "read")
+    let all: Vec<str> = listing.map({ e => path_of(e) })
+    base.sure(try touch(me.root, at, all), "touched")
+    base.sure(try restore(me.root, paths.join(me.root, "target/built-tree"), paths.join(me.root, "state")), "restored")
+}
+
+/// `cargo run` here: what the build, as cargo took it, prints; and
+/// its verbose log (cargo's Fresh and Compiling lines).
+priv fn Fixture.cargo_run(me: Fixture, args: [str]) -> (str, str) needs { task.All } {
+    let cargo = os.env("CARGO") ?? "cargo"
+    let out = base.sure(try sh.output(proc.Command.new(cargo)
+        .current_dir(me.root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        // CI's `always` would split "Fresh lib" with escapes
+        .env("CARGO_TERM_COLOR", "never")
+        .args(["run", "-v", "--offline", "--target-dir", "target"])
+        .args(args)), "cargo runs")
+    let log = sh.text(out.stderr).clone()
+    assert out.status.success() // cargo run {args:?}: {log}
+    (sh.text(out.stdout).clone(), log)
+}
+
+priv fn Fixture.record(me: Fixture) needs { task.All } {
+    let _ = base.sure(try record_tree(me.root, paths.join(me.root, "target/built-tree"), paths.join(me.root, "state")), "recorded")
+}
+
+priv fn Fixture.free(me: Fixture) needs { task.All } {
+    let _ = try sh.remove_dir_all(me.root)
+}
+
+priv const PACKAGE: str = "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"lib\"]\n\n[dependencies]\nlib = { path = \"lib\" }\n"
+
+/// Goal (review of #558, P1): a feature set's build kept from an older
+/// tree is not taken as built for this one. Method: A builds source A
+/// with `extra` off; B changes the source and turns `extra` on; C turns
+/// it off with the source unchanged. C's build of the `extra`-off
+/// variant, A's in the target directory, must be rebuilt: it prints B.
+/// And a crate no build changed (`lib`, built once in A) stays built
+/// across all three, B's record taking nothing from it.
+test "a kept feature variant is rebuilt from this tree" {
+    provide { task.Host } {
+        let f = Fixture.new("variant")
+        defer f.free()
+        let off = "$PACKAGE\n[features]\ndefault = []\nextra = []\n"
+        let on = "$PACKAGE\n[features]\ndefault = [\"extra\"]\nextra = []\n"
+        f.write("Cargo.toml", off)
+        f.write("lib/Cargo.toml", "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+        f.write("lib/src/lib.rs", "pub fn word() -> &'static str { \"from\" }\n")
+        f.write("src/main.rs", "fn main() { print!(\"{} {}\", lib::word(), include_str!(\"../msg.txt\")); }\n")
+        f.write("msg.txt", "A")
+        f.commit()
+        f.checkout_and_restore(.None)
+        assert f.cargo_run([]).0 == "from A"
+        f.record()
+
+        f.write("Cargo.toml", on)
+        f.write("msg.txt", "B")
+        f.commit()
+        f.checkout_and_restore(.None)
+        let (out, log) = f.cargo_run([])
+        assert out == "from B"
+        assert log.contains("Fresh lib") // lib, unchanged, stays built: {log}
+        f.record()
+
+        f.write("Cargo.toml", off)
+        f.commit()
+        let restored = f.checkout_and_restore(.None)
+        assert restored.recorded && restored.unchanged < restored.entries
+        let (out, log) = f.cargo_run([])
+        assert out == "from B" // A's extra-off build is not this tree's: {log}
+        assert log.contains("Fresh lib") // lib, unchanged since A, stays built: {log}
+    }
+}
+
+/// Goal (review of #558, P1): a checkout made before the cache it
+/// restores was built (a newer master's build, saved meanwhile) still
+/// rebuilds what it changed. Method: A built and recorded; then B,
+/// checked out with mtimes older than A's build, restoring A's cache:
+/// it prints B. Unchanged, a fresh checkout's build takes all as built.
+test "a checkout older than the cache rebuilds its change" {
+    provide { task.Host } {
+        let f = Fixture.new("older")
+        defer f.free()
+        f.write("Cargo.toml", PACKAGE)
+        f.write("lib/Cargo.toml", "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+        f.write("lib/src/lib.rs", "pub fn word() -> &'static str { \"from\" }\n")
+        f.write("src/main.rs", "fn main() { print!(\"{} {}\", lib::word(), include_str!(\"../msg.txt\")); }\n")
+        f.write("msg.txt", "A")
+        f.commit()
+        let before_a = now() - 60
+        f.checkout_and_restore(.None)
+        assert f.cargo_run([]).0 == "from A"
+        f.record()
+
+        f.checkout_and_restore(.None)
+        let (out, log) = f.cargo_run([])
+        assert out == "from A"
+        assert log.contains("Fresh fx") && log.contains("Fresh lib") // nothing changed, nothing rebuilt: {log}
+        f.record()
+
+        f.write("msg.txt", "B")
+        f.write("lib/src/new.rs", "")
+        f.commit()
+        f.checkout_and_restore(.Some(before_a))
+        let changed_dir = sh.symlink_metadata(paths.join(f.root, "lib/src"))?.modified
+        assert changed_dir > ((before_a + 60) * 1_000_000_000).to_i64() // a changed directory is new to the builds too
+        let (out, log) = f.cargo_run([])
+        assert out == "from B" // B's change is newer than A's build whatever its checkout's time: {log}
+    }
+}
+
+/// Goal (review of #558, P1): crates/templates/build.rs, which watches
+/// templates/ (a directory), with `platform` on, then off across a
+/// template's edit, then on again: the `platform` build kept from
+/// before the edit is not taken as built, and its index names the
+/// edited file. Method: the repo's build.rs and blessed names, in a
+/// package of their own with the release's inputs it reads (a template,
+/// the shell, the agent docs), its index printed by template.
+test "the templates build script reruns for a kept feature variant" {
+    provide { task.Host } {
+        let f = Fixture.new("templates")
+        defer f.free()
+        let repo = fragment.devstack.repo_root()
+        // its build dependencies at the versions the repo's lock names, which
+        // the registry holds wherever the workspace was built (offline); the
+        // lock is no part of the tree, as cargo prunes it at the first build
+        f.write(".gitignore", "/target/\n/state/\n/crates/templates/Cargo.lock\n")
+        sh.create_dir_all(paths.join(f.root, "crates/templates"))?
+        sh.copy(paths.join(repo, "Cargo.lock"), paths.join(f.root, "crates/templates/Cargo.lock"))?
+        f.write(
+            "crates/templates/Cargo.toml",
+            "[package]\nname = \"templates\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n\n[workspace]\n\n[features]\nplatform = []\n\n[build-dependencies]\nsha2 = \"0.10\"\nhex = \"0.4\"\n",
+        )
+        f.write("crates/templates/build.rs", EMBED_BUILD_RS)
+        f.write("crates/templates/src/blessed_names.rs", EMBED_BLESSED_NAMES_RS)
+        f.write(
+            "crates/templates/src/main.rs",
+            "#![allow(dead_code)]\nstruct File { path: &'static str, sha256: &'static str, size: u64 }\nstruct Template { name: &'static str, release: &'static str, files: &'static [File] }\ninclude!(concat!(env!(\"OUT_DIR\"), \"/templates.rs\"));\nfn main() { for t in ALL { println!(\"{} {}\", t.name, t.release); } }\n",
+        )
+        f.write("templates/todo/app.mjs", "one\n")
+        f.write("cell/shell/index.html", "<!doctype html>\n")
+        for file in ["client.mjs", "fragment.css", "files.mjs", "files.css", "markdown.mjs", "add.mjs", "add.css", "sw.js", "comments.mjs"] {
+            f.write("cell/$file", "browser file\n")
+        }
+        f.write("cli/SKILL.md", "skill\n")
+        f.write("cli/GUIDE.md", "guide\n")
+        f.write("crates/core/src/export_readme.md", "readme\n")
+        let manifest = ["--manifest-path", "crates/templates/Cargo.toml"]
+        let platform = ["--manifest-path", "crates/templates/Cargo.toml", "--features", "platform"]
+        f.commit()
+        f.checkout_and_restore(.None)
+        let one = f.cargo_run(platform).0
+        f.record()
+
+        f.write("templates/todo/app.mjs", "two\n")
+        f.commit()
+        f.checkout_and_restore(.None)
+        let two = f.cargo_run(manifest).0
+        assert one != two // the edit moves todo's release
+        f.record()
+
+        f.commit()
+        f.checkout_and_restore(.None)
+        let (again, log) = f.cargo_run(platform)
+        assert again == two // the platform build names the edited template: {log}
+    }
+}

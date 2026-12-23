@@ -1,0 +1,74 @@
+namespace fragment.fakes.oidc
+
+/// One request to the fake on a connection of its own: (status,
+/// location, body).
+priv fn call(method: str, url: str, headers: [(str, str)], body: [u8]) -> (u16, str, Vec<u8>) needs { task.All } {
+    let client = http.Client.new(http.Options { idle_ns: 0, redirects: 0 })
+    let request = http.ask(method, url).with(body)
+    for (k, v) in headers {
+        request = request.header(k, v)
+    }
+    let got = base.sure((try client.whole(request, 1_000_000)), "the fake answers")
+    client.free()
+    (got.status, got.headers.get("location") ?? "", got.body)
+}
+
+/// Where the fake was asked to send a person back to.
+const BACK: str = "http://127.0.0.1:1/oidc/callback"
+
+const TYPED: (str, str) = ("content-type", "application/x-www-form-urlencoded")
+
+priv fn authorize(fake: Oidc, extra: str) -> (u16, str) needs { task.All } {
+    let (status, to, _) = call("GET", "${fake.url}/authorize?client_id=client-1&response_type=code&scope=openid+email&redirect_uri=${forms.escape(BACK)}&state=s&login_hint=jane%40corp.example$extra", [], [])
+    (status, to)
+}
+
+/// The code a redirect carries.
+priv fn code_in(to: str) -> str {
+    let at = base.sure((try base.url(to)), "a redirect is a URL")
+    let found = seq.find(forms.of_url(at), { pair => pair.0 == "code" })
+    base.must(found, "the redirect has a code").1
+}
+
+/// Goal: the fake is as strict as a real provider: PKCE's S256 and a
+/// nonce required, a code spent once, for its redirect URI and verifier
+/// alone, its client authenticated; a person's subject outlives it.
+/// Method: the client's half of the flow, by hand (the identity door's
+/// tests verify what it signs).
+test "it is as strict as a provider" {
+    provide { task.Host } {
+        let fake = Oidc.start("client-1", "secret-1")?
+        let again = base.sure((try Oidc.start("client-1", "secret-1")), "a port is free")
+        scope {
+            let served = fork { fake.serves() }
+            let verifier = std.text.repeat("v", 43)
+            let challenge = base64.encode_url(std.crypto.sha256(std.bytes.of_str(verifier)))
+            let (_, to) = authorize(fake, "&nonce=n")
+            assert to.contains("error=invalid_request") // no PKCE: $to
+            let (_, to) = authorize(fake, "&code_challenge=$challenge&code_challenge_method=S256")
+            assert to.contains("error=invalid_request") // no nonce: $to
+            let (status, to) = authorize(fake, "&nonce=n&code_challenge=$challenge&code_challenge_method=S256")
+            assert status == 302
+            let code = code_in(to)
+                        let other = std.text.repeat("w", 43)
+            let form = "grant_type=authorization_code&code=$code&redirect_uri=${forms.escape(BACK)}&code_verifier=$other&client_id=client-1&client_secret=secret-1"
+            assert call("POST", "${fake.url}/token", [TYPED], std.bytes.of_str(form)).0 == 400 // another verifier, and the code is spent
+            let (_, to) = authorize(fake, "&nonce=n&code_challenge=$challenge&code_challenge_method=S256")
+            let code = code_in(to)
+            let form = "grant_type=authorization_code&code=$code&redirect_uri=${forms.escape(BACK)}&code_verifier=$verifier"
+            let bad = base64.encode(std.bytes.of_str("client-1:wrong"))
+            assert call("POST", "${fake.url}/token", [TYPED, ("authorization", "Basic $bad")], std.bytes.of_str(form)).0 == 401
+            let basic = base64.encode(std.bytes.of_str("client-1:secret-1"))
+            let (status, _, body) = call("POST", "${fake.url}/token", [TYPED, ("authorization", "Basic $basic")], std.bytes.of_str(form))
+            assert status == 200 // its body says why not
+            assert js.at(base.sure((try js.parse_bytes(body)), "the answer is JSON"), "id_token").as_str().is_some()
+            assert call("POST", "${fake.url}/token", [TYPED, ("authorization", "Basic $basic")], std.bytes.of_str(form)).0 == 400 // a code is spent once
+            assert fake.issued() == 1
+            assert again.user("jane@corp.example").id == fake.user("jane@corp.example").id // a subject outlives the fake
+            fake.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        fake.free()
+        again.free()
+    }
+}

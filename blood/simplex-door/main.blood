@@ -1,0 +1,338 @@
+/// A SimpleX door's runner (docs/computers.md, "F: messengers outside the
+/// computer"): one per door container, beside SimpleX's own core. The core
+/// holds one link to its owner's SimpleX app, by the bridge's own rules
+/// (`fragment_bridge::simplex::link`, pure and tested there); the runner
+/// is the I/O around them, with one peer, its door (door.rs):
+///
+/// 1. **A start** restores the door's newest save (or none: a new door),
+///    checked whole before the core sees it, sets both databases to WAL
+///    mode (save.rs `wal` says why), starts the core, and tells the link
+///    whether the save is behind (its door says so), so a rollback forces
+///    one ratchet sync before anything is sent.
+/// 2. **Its owner's messages** are read on from the link's cursor
+///    (`delivered`) a page at a time and go to its door one at a time, in
+///    order, each until it is taken; the cursor moves after. The core's own
+///    database is the queue: nothing waits in memory but one page, and a
+///    start reads on from the cursor what any earlier life took.
+/// 3. **What the door asks** (`DOOR_HTTP`): `GET /state`; `POST /link` and
+///    `POST /unlink`; `POST /reply {key, text, files?}`, sent once a key. Each ask
+///    but the state carries its mark (door.rs, "an effect"). A reply is
+///    the runner's once taken (202, `{"done": false}`): its text waits in
+///    the runner's state, in every save, until the core has taken each of
+///    its parts, and only then is its key done (200, `{"done": true}`). Its
+///    door asks again until it is. A reply is its link's: one whose link
+///    ends first (unlinked, or its contact gone) is never sent, to that
+///    contact or to the next, and its key is told so (410,
+///    `{"done": false, "ended": true}`).
+/// 4. **Files** both ways, by the bridge's rules (files.rs): its owner's
+///    received and given to its door for their message's delivery; a
+///    reply's read from its door and sent after its text; the core's XFTP
+///    traffic through its door's relay.
+/// 5. **Saves** follow changes (save.rs `Due`), the core never paused; a
+///    planned stop (SIGTERM, or another client taking its queues) stops the
+///    core first, then saves last.
+///
+/// **Marks.** An ask is taken only under a mark newer than every mark the
+/// runner has seen; an older one (its request overtaken by a later mark's)
+/// is refused, and its door asks it again under a new mark. So no ask ever
+/// acts after a save that claims a later mark. A save's mark is the newest
+/// mark seen when its link was last quiet: no command asked of the core
+/// unanswered, no reply held, no sync under way; everything it numbers is
+/// then committed in the databases the save copies after it (an effect not
+/// yet counted only makes the door think a save behind: one sync).
+///
+/// Env: `DOOR_GENERATION` (this start's, from 1), `DOOR_NAME` (the agent's),
+/// `DOOR_API`, `DOOR_DIR`, `DOOR_CORE_BIN`, `DOOR_HTTP`, and `DOOR_SMP` and
+/// `DOOR_XFTP` (a test's servers; else the core's presets).
+namespace fragment.simplex_door
+
+/// Messages to the loop waiting, at most: past it a sender waits (the
+/// core's socket is read no faster than the loop takes its frames).
+pub const MSGS_MAX: u64 = 256
+/// The loop's clock: databases watched, timers and deliveries.
+pub const TICK_MS: u64 = 250
+/// Replies' keys kept, the newest: one asked again within them is not sent
+/// again (the door asks again when its answer was lost).
+pub const REPLIED_KEPT: u64 = 64
+/// Replies taken and not yet sent whole, at most: past it one is refused
+/// (503, ask again), never one taken let go.
+pub const REPLIES_MAX: u64 = 32
+pub const KEY_MAX_BYTES: u64 = 128
+/// A reply's files, at most: a message's (the bridge's `ATTACHMENTS_MAX`),
+/// and what one says of a file (`door::File`) at most, framing included.
+pub const REPLY_FILES_MAX: u64 = fragment.bridge.limits.ATTACHMENTS_MAX
+pub const REPLY_FILE_JSON_MAX_BYTES: u64 = 2 * 1024
+/// A reply's body, at most: its text at the bridge's bound with every byte
+/// escaped as JSON's longest (`\u00XX`, 6 bytes), its key, its files and
+/// framing.
+pub const REPLY_BODY_MAX_BYTES: u64 = 6 * fragment.bridge.limits.REPLY_TEXT_MAX_BYTES + REPLY_FILES_MAX * REPLY_FILE_JSON_MAX_BYTES + 1024
+/// Its files' sends under way at once, at most (asked of the core, or
+/// uploading): a reply's most, so each reply's files go once those before
+/// them end (`run::SEND_WAIT_MS` at most).
+pub const SENDING_MAX: u64 = REPLY_FILES_MAX
+pub const NOTICES_KEPT: u64 = 16
+/// A read on from the cursor: the link's own catch-up page.
+pub const PAGE: u16 = fragment.bridge.simplex.link.CATCHUP_ITEMS
+/// A door that will not give its save for this long: the runner ends (its
+/// door starts it again).
+pub const RESTORE_MS_MAX: u64 = 10 * 60_000
+/// A planned stop waits this long for the link to be quiet before it stops
+/// the core, and twice this for its last save to be taken.
+pub const STOP_MS_MAX: u64 = 8_000
+/// The exit code of a start whose save would not restore: its door starts
+/// it from an older one.
+pub const UNREADABLE_EXIT: u8 = 2
+/// The exit code of a start of a door that saved and none of whose saves
+/// restores: its door stopped itself (it starts no new profile over them).
+pub const EXHAUSTED_EXIT: u8 = 3
+
+pub fn env(name: str, default: str) -> str needs { bridge.All } {
+    os.env(name) ?? default.clone()
+}
+
+pub fn main() {
+    provide { bridge.Host } {
+        // before the first fork, so no thread dies of it; until the loop
+        // runs `Job.Stops` does with one what the kernel would have, as
+        // Rust's is asked for just before its loop
+        let sig = os.sure((try child.signals([child.TERM])), "SIGTERM")
+        let jobs = task.Jobs.new<Job>()
+        scope {
+            let work = fork { jobs.run({ move j => did(move j) }) }
+            runs(jobs, move sig)
+            jobs.close()
+            std.tasks.Task.join_ok(move work)
+        }
+        jobs.free_with({ move j => Job.drop(move j) })
+    }
+}
+
+/// The runner's life: it ends by `exit`.
+priv fn runs(jobs: task.Jobs<Job>, move sig: child.Signals) needs { bridge.All } {
+    let generation = os.must(generation_of(os.env("DOOR_GENERATION")), "DOOR_GENERATION: this start's, from 1")
+    let dir = env("DOOR_DIR", "/data/door")
+    let cfg = fragment.bridge.simplex.run.Config { bin: env("DOOR_CORE_BIN", "/opt/door/simplex-chat"), dir: dir.clone(), smp: os.env("DOOR_SMP"), xftp: os.env("DOOR_XFTP") }
+    let name = fragment.bridge.simplex.run.display_name(os.env("DOOR_NAME"), "agent")
+    let door = os.sure((try fragment.simplex_door.door.Door.new(env("DOOR_API", "http://door.fragment.internal"), generation)), "DOOR_API: http://host[:port]")
+    fragment.bridge.log.event("door.start", js.obj([("generation", js.of(generation))]))
+    let subs: [str; 3] = ["files", "tmp", fragment.bridge.simplex.run.OUT_DIR]
+    for sub in subs {
+        os.sure((try files.create_dir_all(paths.join(dir, sub))), "the door's folders")
+    }
+
+    let looping = chan.Watch.new(false)
+    let to = chan.Queue.new<Msg>(MSGS_MAX)
+    jobs.go(Job.Stops { sig: move sig, looping: looping.share(), to: to.share() })
+    // its door's calls first, so it sees the runner come up (each answered
+    // 503 until the link is up, at once while its save restores and its
+    // core starts: never left waiting); held for the runner's life
+    let stop = chan.Watch.new(false)
+    let listener = os.sure((try listened(env("DOOR_HTTP", "0.0.0.0:8080"))), "the runner's port")
+    jobs.go(Job.Calls { listener: move listener, looping: looping.share(), to: to.share(), stop: stop.share() })
+
+    let (kept, door_mark, behind, life) = restore(door, dir)
+    // kept at its owner's word: its link bound to their contact, as their
+    // computer's adoption binds one (`link::Input::Adopt`: what their chat
+    // held is delivered already, its other contacts, groups and address
+    // let go), and their app told it moved, once; its next save holds it
+    if std.mem.replace(mut kept.adopt, .None) is .Some(a) {
+        let _ = kept.link.apply(fragment.bridge.simplex.link.Input.Adopt { owner: a.owner, name: a.name.clone(), newest: a.newest, leftovers: a.leftovers.clone() })
+        kept.replies.push(Reply { key: "adopted", text: fragment.bridge.simplex.run.moved(name), contact: a.owner, files: [], said: false })
+        fragment.bridge.log.event("door.adopted", js.obj([("owner", js.of(a.owner)), ("leftovers", js.of(a.leftovers.len()))]))
+    }
+    // every call of this life carries its generation
+    let living = door.living(life)
+    door.free()
+    let generation = life
+    os.sure((try fragment.bridge.simplex.save.wal(dir)), "the databases in WAL mode")
+    let watch = os.sure((try fragment.simplex_door.save.Watch.open(dir)), "the databases watched")
+    // the copies a send under way does not name are no one's
+    sweep_out(dir, kept)
+    // the core's way out: SimpleX's file servers through its door's relay
+    let socks = os.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "the core's proxy")
+    let socks_port = os.sure((try socks.port()), "the core's proxy's port")
+    jobs.go(Job.Proxy { listener: move socks, relay: fragment.simplex_door.files.Relay.new(living.share()), stop: stop.share() })
+    let core = fragment.simplex_door.core.start(cfg, dir, name, .Some(socks_port), to, jobs) catch { e => {
+        fragment.bridge.log.event("door.core_failed", js.obj([("why", js.text("$e"))]))
+        os.exit(1)
+    } }
+    let r = Runner.new(move living, dir, generation, kept, door_mark, move core, move watch, to.share(), jobs.share())
+    // its name (a profile its database made earlier keeps the earlier one),
+    // its messages' expiry, then the link's start
+    r.ask(fragment.bridge.simplex.wire.Cmd.Profile { name })
+    r.ask(fragment.bridge.simplex.wire.Cmd.ExpireDay)
+    r.up = true
+    r.apply(fragment.bridge.simplex.link.Input.Started { rollback: behind })
+    // each start's first save: what it restored, or the new profile
+    r.due.changed(0)
+    fragment.bridge.log.event("door.up", js.obj([("generation", js.of(generation)), ("behind", js.of(behind)), ("phase", js.text(phase(r.kept.link.phase)))]))
+
+    let tick = clock.Ticker.new(os.ms(TICK_MS))
+    let _ = looping.set(true)
+    // bounded by the runner's life: it ends by `exit`
+    loop {
+        match move (next(to, mut tick) ?? break) {
+            .Said { m } => r.on(move m),
+            .Tick => r.tick(),
+        }
+    }
+    r.free()
+    to.free_with({ move m => Msg.drop(move m) })
+    looping.free()
+    stop.free()
+}
+
+priv fn generation_of(named: Option<str>) -> Option<u64> {
+    nums.read_u64(named?).filter({ g => g > 0 })
+}
+
+/// What the loop meets next.
+priv enum Next {
+    Said { m: Msg },
+    Tick,
+}
+
+/// The tick first: tokio's `select!` takes either in turn, and a queue that
+/// is never empty must not keep the clock from the loop.
+priv fn next(rx: chan.Queue<Msg>, mut tick: clock.Ticker) -> Option<Next> needs { bridge.All } {
+    task.select<Next>({ mut w =>
+        if tick.poll(mut w) {
+            .Some(Next.Tick)
+        } else {
+            match rx.poll(w) {
+                .Some(.Some(m)) => .Some(Next.Said { m: move m }),
+                .Some(.None) => base.broken("the loop holds a sender of its own"),
+                .None => .None,
+            }
+        }
+    })
+}
+
+/// `TcpListener::bind("host:port")`.
+priv fn listened(at: str) -> net.Listener needs { bridge.All } fails { base.Oops } {
+    let (host, port) = base.rsplit_once(at, ":") ?? fail base.oops("invalid socket address")
+    let port = nums.read_u64(port) ?? fail base.oops("invalid port value")
+    if port > 65_535 {
+        fail base.oops("invalid port value")
+    }
+    let addrs = net.resolve(host, port.to_u16()) catch { e => fail base.oops("$e") }
+    let last = "could not resolve to any address"
+    for a in addrs {
+        match move (try net.listen(a)) {
+            .Ok(l) => return move l,
+            .Err(e) => last = "$e",
+        }
+    }
+    fail base.oops(last)
+}
+
+/// Each copy under `run::OUT_DIR` that no send under way names: let go
+/// (another life's, its send ended or never asked).
+pub fn sweep_out(dir: str, kept: Kept) needs { bridge.All } {
+    let named: sorted.Set<str> = sorted.Set.of(seq.map(kept.sending.values(), { s => s.folder.clone() }))
+    let entries = files.read_dir(paths.join(dir, fragment.bridge.simplex.run.OUT_DIR)) catch { _ => return }
+    // bounded by the folder's entries: a door's replies' files, a few at once
+    for e in entries {
+        if !named.contains(e.name) {
+            fragment.bridge.simplex.run.remove_copy(dir, e.name)
+        }
+    }
+}
+
+/// The newest save, checked whole and made the core's; or none, and
+/// nothing left of an earlier life's files (the door's save is the one
+/// truth). A save that will not restore never reaches the core. Its door
+/// gives this life its generation: the answer's last item.
+pub fn restore(door: fragment.simplex_door.door.Door, dir: str) -> (Kept, u64, bool, u64) needs { bridge.All } {
+    let t0 = clock.now()
+    let wait: fragment.bridge.net.Backoff = std.Default.default()
+    // bounded by RESTORE_MS_MAX
+    let restored = loop {
+        match (try door.restore()) {
+            .Ok(r) => break r,
+            .Err(e) => {
+                fragment.bridge.log.event("door.restore_failed", js.obj([("error", js.text("$e"))]))
+                if clock.now() - t0 > os.ms(RESTORE_MS_MAX) {
+                    os.exit(1)
+                }
+                let _ = task.sleep(os.ms(wait.next_ms()))
+            }
+        }
+    }
+    match restored {
+        .None { life } => {
+            for db in fragment.bridge.simplex.save.DBS {
+                let suffixes: [str; 3] = ["", "-wal", "-shm"]
+                for suffix in suffixes {
+                    let _ = try files.remove_file(paths.join(dir, "$db$suffix"))
+                }
+            }
+            (std.Default.default(), 0, false, life)
+        }
+        .Save { packed, mark, behind, save: id, life } => {
+            let kept = match (try staged(packed, dir)) {
+                .Ok(kept) => kept,
+                // this container's disk, not the save: ends, the save
+                // untouched (its door starts it again)
+                .Err(.Io(why)) => {
+                    fragment.bridge.log.event("door.restore_local_failed", js.obj([("save", js.of(id)), ("why", js.text(why))]))
+                    os.exit(1)
+                }
+                .Err(e) => {
+                    let why = "$e"
+                    let living = door.living(life)
+                    living.unreadable(id, why)
+                    living.free()
+                    unreadable(why)
+                }
+            }
+            assert behind || kept.mark >= mark // a save its door says is not behind holds the door's newest mark
+            os.sure((try fragment.bridge.simplex.save.place(dir)), "the staged databases placed")
+            fragment.bridge.log.event("door.restored", js.obj([("save", js.of(id)), ("bytes", js.of(packed.len())), ("mark", js.of(kept.mark)), ("doorMark", js.of(mark)), ("behind", js.of(behind)), ("life", js.of(life))]))
+            let newest = std.num.max(mark, kept.mark)
+            (kept, newest, behind, life)
+        }
+        // never a new profile over saves none of which restores
+        .Exhausted => {
+            fragment.bridge.log.event("door.no_save_restores", js.obj([]))
+            os.exit(EXHAUSTED_EXIT)
+        }
+        .Superseded => {
+            fragment.bridge.log.event("door.superseded", js.obj([("at", js.text("restore"))]))
+            os.exit(1)
+        }
+    }
+}
+
+/// A save staged and checked whole (save.rs `stage`): its state, its
+/// databases, and the contact its link is bound to among them. A failure
+/// of this container's own (`SaveError::Io`) is told apart from the save's.
+pub fn staged(packed: [u8], dir: str) -> Kept needs { bridge.All } fails { fragment.bridge.simplex.save.SaveError } {
+    let state = fragment.bridge.simplex.save.stage(packed, dir)?
+    let kept: Kept = js.decode_bytes(state) catch { e => fail fragment.bridge.simplex.save.SaveError.Corrupt("its state: ${js.says(e)}") }
+    let contacts = seq.joined(seq.some(kept.link.contact()), seq.some(match kept.adopt {
+        .Some(a) => .Some(a.owner),
+        .None => .None,
+    }))
+    for contact in contacts {
+        if !fragment.bridge.simplex.save.staged_contact(dir, contact)? {
+            fail fragment.bridge.simplex.save.SaveError.Corrupt("its link's contact $contact is not in its chat database")
+        }
+    }
+    kept
+}
+
+pub fn unreadable<T>(why: str) -> T needs { bridge.All } {
+    fragment.bridge.log.event("door.save_unreadable", js.obj([("why", js.text(why))]))
+    os.exit(UNREADABLE_EXIT)
+}
+
+pub fn phase(p: fragment.bridge.simplex.link.Phase) -> str {
+    match p {
+        .Off => "off",
+        .Asking => "asking",
+        .Inviting { .. } => "inviting",
+        .Linked { .. } => "linked",
+    }
+}
+

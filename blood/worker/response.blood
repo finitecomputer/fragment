@@ -1,0 +1,183 @@
+/// Responses: ones made here, held as their parts until the runtime needs
+/// them, and ones that came from a fetch.
+namespace worker
+
+/// What a response holds: nothing, bytes, or a stream.
+pub enum ResponseBody {
+    Empty,
+    Body(Vec<u8>),
+    Stream(ReadableStream),
+}
+
+/// Whether the runtime encodes the body as `content-encoding` says
+/// (`Automatic`), or it is encoded already.
+@derive(Copy, Eq)
+pub enum EncodeBody { Automatic, Manual }
+
+pub struct Response {
+    status: u16,
+    headers: Headers,
+    body: ResponseBody,
+    websocket: Option<WebSocket>,
+    encode_body: EncodeBody,
+    cf: Option<JsValue>,
+}
+
+priv fn Response.made(status: u16, move body: ResponseBody, content_type: str) -> Response needs { Host } fails { base.Oops } {
+    let headers = Headers.new()
+    if content_type != "" { headers.set("content-type", content_type)? }
+    Response { status, headers, body, websocket: .None, encode_body: .Automatic, cf: .None }
+}
+
+/// Text, `text/plain`.
+pub fn Response.ok(body: str) -> Response needs { Host } fails { base.Oops } {
+    Response.made(200, .Body(std.bytes.of_str(body)), "text/plain; charset=utf-8")?
+}
+
+pub fn Response.empty() -> Response needs { Host } fails { base.Oops } {
+    Response.made(200, .Empty, "")?
+}
+
+pub fn Response.from_json<T: shape.Serde>(value: T) -> Response needs { Host } fails { base.Oops } {
+    Response.made(200, .Body(std.bytes.of_str(shape.text(value))), "application/json")?
+}
+
+pub fn Response.from_html(html: str) -> Response needs { Host } fails { base.Oops } {
+    Response.made(200, .Body(std.bytes.of_str(html)), "text/html; charset=utf-8")?
+}
+
+pub fn Response.from_bytes(move bytes: Vec<u8>) -> Response needs { Host } fails { base.Oops } {
+    Response.made(200, .Body(bytes), "application/octet-stream")?
+}
+
+pub fn Response.from_body(move body: ResponseBody) -> Response needs { Host } fails { base.Oops } {
+    Response.made(200, body, "")?
+}
+
+/// A body that comes as it is made: a `Pipe`'s, or one passed on.
+pub fn Response.from_stream(body: ReadableStream) -> Response needs { Host } fails { base.Oops } {
+    Response.made(200, .Stream(body), "")?
+}
+
+/// `101`, with the client's end of a `WebSocketPair`.
+pub fn Response.from_websocket(ws: WebSocket) -> Response needs { Host } fails { base.Oops } {
+    let resp = Response.made(101, .Empty, "")?
+    resp.websocket = .Some(ws)
+    resp
+}
+
+/// Text with no `content-type`, as workers-rs makes it; `status` is one of
+/// 400 to 599.
+pub fn Response.error(msg: str, status: u16) -> Response needs { Host } fails { base.Oops } {
+    if status < 400 || status > 599 {
+        fail base.oops("error status codes must be in the 400-599 range! see https://developer.mozilla.org/en-US/docs/Web/HTTP/Status for more")
+    }
+    Response.made(status, .Body(std.bytes.of_str(msg)), "")?
+}
+
+pub fn Response.redirect(url: std.url.Url) -> Response needs { Host } fails { base.Oops } {
+    Response.redirect_with_status(url, 302)?
+}
+
+pub fn Response.redirect_with_status(url: std.url.Url, status: u16) -> Response needs { Host } fails { base.Oops } {
+    if status < 300 || status > 399 {
+        fail base.oops("redirect status codes must be in the 300-399 range! Please checkout https://developer.mozilla.org/en-US/docs/Web/HTTP/Status#redirection_messages for more")
+    }
+    let class = JsValue.global("Response")
+    let js = class.call("redirect", [JsValue.from_str(url.text), JsValue.from_f64(status.to_f64())]) catch { e => fail e.oops() }
+    Response.at(js)
+}
+
+/// One a fetch answered (a JavaScript `Response`).
+pub fn Response.at(js: JsValue) -> Response needs { Host } {
+    let body = js.field("body")
+    let ws = js.field("webSocket")
+    let cf = js.field("cf")
+    Response {
+        status: (js.field("status").as_f64() ?? 0.0).to_u16(),
+        headers: Headers { js: js.field("headers") },
+        body: if body.is_nothing() { .Empty } else { .Stream(ReadableStream { js: body }) },
+        websocket: if ws.is_nothing() { .None } else { .Some(WebSocket { js: ws }) },
+        encode_body: .Automatic,
+        cf: if cf.is_nothing() { .None } else { .Some(cf) },
+    }
+}
+
+/// The JavaScript `Response` of these parts: what a handler answers with.
+pub fn Response.js(r: Response) -> JsValue needs { Host } fails { base.Oops } {
+    let init = JsValue.object()
+    put(init, "status", JsValue.from_f64(r.status.to_f64()))
+    put(init, "headers", r.headers.js)
+    if r.websocket is .Some(ws) { put(init, "webSocket", ws.js) }
+    if r.encode_body == .Manual { put(init, "encodeBody", JsValue.from_str("manual")) }
+    if r.cf is .Some(cf) { put(init, "cf", cf) }
+    let body = match r.body {
+        .Empty => JsValue.NULL,
+        .Body(bytes) => JsValue.from_bytes(bytes),
+        .Stream(s) => s.js,
+    }
+    JsValue.construct("Response", [body, init]) catch { e => fail e.oops() }
+}
+
+pub fn Response.status_code(r: Response) -> u16 { r.status }
+pub fn Response.headers(r: Response) -> Headers { r.headers }
+/// The same: a `Headers` is changed through any copy of it.
+pub fn Response.headers_mut(r: Response) -> Headers { r.headers }
+pub fn Response.body(r: Response) -> view ResponseBody from { r } { r.body }
+pub fn Response.into_body(move r: Response) -> ResponseBody { r.body }
+pub fn Response.websocket(r: Response) -> Option<WebSocket> { r.websocket }
+pub fn Response.cf(r: Response) -> Option<JsValue> { r.cf }
+
+pub fn Response.with_status(move r: Response, status: u16) -> Response { r.status = status; r }
+pub fn Response.with_headers(move r: Response, headers: Headers) -> Response { r.headers = headers; r }
+pub fn Response.with_websocket(move r: Response, ws: Option<WebSocket>) -> Response { r.websocket = ws; r }
+pub fn Response.with_encode_body(move r: Response, encode: EncodeBody) -> Response { r.encode_body = encode; r }
+pub fn Response.with_body(move r: Response, move body: ResponseBody) -> Response { r.body = body; r }
+
+/// One field set, for a chain: `resp.with_header("content-type", kind)?`.
+pub fn Response.with_header(move r: Response, name: str, value: str) -> Response needs { Host } fails { base.Oops } {
+    r.headers.set(name, value)?
+    r
+}
+
+/// Its whole body. A stream is read once.
+pub fn Response.bytes(r: Response) -> Vec<u8> needs { Host } fails { base.Oops } {
+    match r.body {
+        .Empty => [],
+        .Body(bytes) => bytes.clone(),
+        .Stream(s) => {
+            let reader = ByteStream.from(s)?
+            let all: Vec<u8> = []
+            while reader.next()? is .Some(piece) { all.append_copy(piece) }
+            all
+        }
+    }
+}
+
+/// Its whole body, refused if it is not UTF-8.
+pub fn Response.text(r: Response) -> str needs { Host } fails { base.Oops } {
+    std.text.from_utf8(r.bytes()?) catch { _ => fail base.oops("invalid utf-8 sequence") }
+}
+
+pub fn Response.json<T: shape.Serde>(r: Response) -> T needs { Host } fails { base.Oops } {
+    let text = r.text()?
+    shape.decode<T>(text) catch { _ => fail base.oops("JSON serialization error") }
+}
+
+/// Its body, piece by piece: one that streams.
+pub fn Response.stream(r: Response) -> ByteStream needs { Host } fails { base.Oops } {
+    match r.body {
+        .Stream(s) => ByteStream.from(s)?,
+        _ => fail base.oops("body is not streamable"),
+    }
+}
+
+/// Two of one: this and another, each with the whole body.
+pub fn Response.cloned(mut r: Response) -> Response needs { Host } fails { base.Oops } {
+    if r.websocket.is_some() { fail base.oops("WebSockets cannot be cloned") }
+    let js = r.js()?
+    let other = js.call("clone", []) catch { e => fail e.oops() }
+    let encode = r.encode_body
+    r = Response.at(js).with_encode_body(encode)
+    Response.at(other).with_encode_body(encode)
+}

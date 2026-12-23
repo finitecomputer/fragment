@@ -1,0 +1,78 @@
+/// Runs of a list (`take_while`, `skip_while`, `split_off`, `drain`), and
+/// an Option changed where it is held.
+namespace seq
+
+/// The items before the first `f` refuses: `take_while`.
+pub fn take_while<T: Clone>(xs: [T], f: (T) -> bool) -> Vec<T> {
+    let out: Vec<T> = []
+    for x in xs {
+        if !f(x) {
+            break
+        }
+        out.push(x.clone())
+    }
+    out
+}
+
+/// The first item `f` refuses and all after it: `skip_while`.
+pub fn skip_while<T: Clone>(xs: [T], f: (T) -> bool) -> Vec<T> {
+    let out: Vec<T> = []
+    for x in xs {
+        if out.is_empty() && f(x) {
+            continue
+        }
+        out.push(x.clone())
+    }
+    out
+}
+
+/// Takes the items from `at` on out of `xs`: `split_off`, which stops the
+/// program past the end, as Rust's does.
+pub fn split_off<T: std.Storable>(mut xs: Vec<T>, at: u64) -> Vec<T> requires at <= xs.len() {
+    let kept: Vec<T> = []
+    let off: Vec<T> = []
+    let i = 0u64
+    for x in move std.mem.take(mut xs) {
+        if i < at { kept.push(x) } else { off.push(x) }
+        i += 1
+    }
+    xs = kept
+    off
+}
+
+/// Takes the first `n` out of `xs`: `drain(..n)`.
+pub fn drain_first<T: std.Storable>(mut xs: Vec<T>, n: u64) -> Vec<T> requires n <= xs.len() {
+    let rest = split_off(mut xs, n)
+    let first = std.mem.take(mut xs)
+    xs = rest
+    first
+}
+
+namespace base
+
+/// Changes what `o` holds, where it is held: `if let Some(x) = &mut o`. A
+/// name a pattern binds is a copy, and a write to it is lost.
+pub fn edit<T: std.Storable>(mut o: Option<T>, f: (mut T) -> ()) {
+    if o.take() is .Some(x) {
+        f(mut x)
+        o = .Some(x)
+    }
+}
+
+/// `o.flatten()`.
+pub fn flat<T>(move o: Option<Option<T>>) -> Option<T> {
+    match move o {
+        .Some(x) => x,
+        .None => .None,
+    }
+}
+
+/// `*o.get_or_insert(x)`: sets `o` to `x` when it holds nothing, and
+/// answers (a copy of) what it holds.
+pub fn get_or_insert<T: Clone + std.Storable>(mut o: Option<T>, move x: T) -> T {
+    if o is .Some(held) {
+        return held.clone()
+    }
+    o = .Some(x.clone())
+    x
+}

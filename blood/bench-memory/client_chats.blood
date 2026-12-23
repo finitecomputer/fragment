@@ -1,0 +1,290 @@
+/// Chats, schedules, subscriptions, channels.
+namespace fragment.bench_memory.client
+
+pub fn FragmentClient.create_chat(me: FragmentClient, keys: fragment.nip98.Keys, label: str, title: str) -> str needs { task.All } fails { base.Oops } {
+    let r = me.signed(
+        keys,
+        "POST",
+        "/api/fragments",
+        .Some(js.obj([("label", js.of(label)), ("template", js.text("chat")), ("title", js.of(title))])),
+    )?
+    if !(r.status == 200) { fail base.oops("creating chat $label failed: ${r.status} ${r.text}") }
+    word_or(js.at(r.body, "name"), "missing chat name")?
+}
+
+pub fn FragmentClient.post_chat_record(me: FragmentClient, keys: fragment.nip98.Keys, chat: str, id: str, move body: std.json.Value) -> i64 needs { task.All } fails { base.Oops } {
+    let r = me.signed(
+        keys,
+        "POST",
+        "/api/f/$chat/channels/chat",
+        .Some(js.obj([("id", js.of(id)), ("body", js.of(body))])),
+    )?
+    if !(r.status == 200) { fail base.oops("posting chat record $id to $chat failed: ${r.status} ${r.text}") }
+    js.at(js.at(r.body, "record"), "seq").as_i64() ?? fail base.oops("missing record seq")
+}
+
+/// What tells a schedule this caller just made from every other.
+priv struct Mine {
+    pre_existing_ids: sorted.Set<i64>,
+    caller_id: Option<str>,
+    caller_hex: str,
+    cron: str,
+    record: std.json.Value,
+}
+
+// Helper: inspect GET /schedules for a NEWLY CREATED matching `(cron, channel, record)` schedule
+// owned by this caller (strictly excluding every pre-existing schedule ID).
+priv fn find_new_matching(me: FragmentClient, keys: fragment.nip98.Keys, schedules_path: str, mine: Mine) -> Option<i64> needs { task.All } {
+    let list = (try me.signed(keys, "GET", schedules_path, .None)).ok()?
+    if list.status != 200 {
+        return .None
+    }
+    seq.find_map(js.array(js.at(list.body, "schedules"))?, { s => mine.id_of(s) })
+}
+
+/// The id of `s`, if it is one of these.
+priv fn Mine.id_of(mine: Mine, s: std.json.Value) -> Option<i64> {
+    let id = js.at(s, "id").as_i64()?
+    if mine.pre_existing_ids.contains(id) {
+        return .None
+    }
+    if a_word(js.at(s, "createdBy")) is .Some(cb) {
+        if !cb.is_empty() && cb != mine.caller_hex && !(mine.caller_id is .Some(own) && own == cb) {
+            return .None
+        }
+    }
+    if is_word(js.at(s, "cron"), mine.cron)
+        && is_word(js.at(s, "channel"), "tasks")
+        && js.same(js.at(s, "record"), mine.record)
+    {
+        .Some(id)
+    } else {
+        .None
+    }
+}
+
+// Helper: bounded idempotent DELETE with GET /schedules verification on ambiguous outcomes.
+priv fn delete_with_retry(me: FragmentClient, keys: fragment.nip98.Keys, schedules_path: str, id: i64) -> str needs { task.All } {
+    let del_path = "$schedules_path/$id"
+    let last_err = ""
+    for attempt in 0..3 {
+        let gone = try me.signed(keys, "DELETE", del_path, .None)
+        match gone {
+            .Ok(d) => {
+                if d.status == 200 || d.status == 204 || d.status == 404 {
+                    return "deleted"
+                }
+                last_err = "status ${d.status} ${d.text}"
+            }
+            .Err(e) => {
+                last_err = e.says.clone()
+            }
+        }
+        if attempt < 2 {
+            nap(150 * (attempt + 1))
+        }
+    }
+    // Verify via GET /schedules if the delete response was dropped after commit.
+    let listed = try me.signed(keys, "GET", schedules_path, .None)
+    if listed is .Ok(list) {
+        if list.status == 200 {
+            let still_there = some_of(list.body, "schedules", { s => js.at(s, "id").as_i64() == .Some(id) })
+            if !still_there {
+                return "deleted (verified absent)"
+            }
+        }
+    }
+    "cleanup DELETE unresolved after retries: $last_err"
+}
+
+/// Creates a routine schedule, parses numeric `schedule.id`, and immediately pauses it
+/// (`PUT /api/f/{agent}/schedules/{id} {paused: true}`) so it NEVER fires on wall clock.
+/// Note: Fragment's `AddSchedule` uses `#[serde(deny_unknown_fields)]` with no `paused`
+/// field, and is idempotent on `(cron, channel, record)`. Snapshots pre-existing schedule
+/// IDs before POST, fails fast on definitive 4xx rejections without deleting anything,
+/// and reconciles/cleans up ONLY newly created schedules on ambiguous create/pause errors.
+pub fn FragmentClient.add_paused_routine_schedule(me: FragmentClient, keys: fragment.nip98.Keys, agent_fragment: str, cron: str, chat: str, routine: str) -> i64 needs { task.All } fails { base.Oops } {
+    let record = js.obj([("kind", js.text("routine")), ("text", js.of(routine)), ("chat", js.of(chat))])
+    let create_body = js.obj([("cron", js.of(cron)), ("channel", js.text("tasks")), ("record", js.of(record))])
+    let schedules_path = "/api/f/$agent_fragment/schedules"
+
+    // REQUIRE a valid pre-create snapshot of schedule IDs BEFORE issuing POST so we have
+    // positive proof of which schedule ID (if any) this call created and NEVER delete a
+    // pre-existing or replayed schedule!
+    let pre_list = me.signed(keys, "GET", schedules_path, .None)?
+    if !(pre_list.status == 200) { fail base.oops("pre-create GET $schedules_path failed: ${pre_list.status} ${pre_list.text}") }
+    let pre_arr = js.array(js.at(pre_list.body, "schedules")) ?? fail base.oops("pre-create GET $schedules_path returned unreadable schedules array: ${pre_list.text}")
+    let pre_existing_ids: sorted.Set<i64> = sorted.Set.new()
+    for s in pre_arr {
+        let _ = pre_existing_ids.insert(js.at(s, "id").as_i64() ?? fail base.oops("schedule entry missing numeric id"))
+    }
+    let caller_id = (try me.identity_of(keys)).ok()
+    let mine = Mine { pre_existing_ids, caller_id, caller_hex: keys.pubkey_hex(), cron: cron.clone(), record: record.clone() }
+
+    // Step 1: Idempotent POST /schedules with bounded retries, sticky ambiguity tracking,
+    // and `replayed` flag check so we ONLY ever delete schedules positively created by this call!
+    let created_id: Option<i64> = .None
+    let created_by_us = false
+    let create_err = ""
+    let was_ambiguous = false
+    for attempt in 0..3 {
+        let made = try me.signed(keys, "POST", schedules_path, .Some(create_body.clone()))
+        match made {
+            .Ok(r) => {
+                if r.status == 200 {
+                    if js.at(js.at(r.body, "schedule"), "id").as_i64() is .Some(id) {
+                        let replayed = js.is_true(r.body, "replayed")
+                        created_by_us = !mine.pre_existing_ids.contains(id) && !replayed
+                        created_id = .Some(id)
+                        break
+                    }
+                    // HTTP 200 with truncated/unreadable JSON body is an AMBIGUOUS create!
+                    was_ambiguous = true
+                    create_err = "POST /schedules returned HTTP 200 without numeric schedule.id: ${r.text}"
+                    if find_new_matching(me, keys, schedules_path, mine) is .Some(found) {
+                        created_by_us = true
+                        created_id = .Some(found)
+                        break
+                    }
+                } else {
+                    create_err = "status ${r.status} ${r.text}"
+                    if r.status >= 500 || r.status == 429 {
+                        if r.status >= 500 {
+                            was_ambiguous = true
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+            .Err(e) => {
+                was_ambiguous = true
+                create_err = e.says.clone()
+            }
+        }
+        if attempt < 2 {
+            nap(150 * (attempt + 1))
+        }
+    }
+    let id = match created_id {
+        .Some(id) => id,
+        .None => {
+            // If ANY earlier attempt was ambiguous, reconcile with bounded retries before returning
+            // so a committed schedule from attempt 1 is never left armed after a later 400/429!
+            if was_ambiguous {
+                let orphan: Option<i64> = .None
+                for attempt in 0..3 {
+                    if find_new_matching(me, keys, schedules_path, mine) is .Some(found) {
+                        orphan = .Some(found)
+                        break
+                    }
+                    if attempt < 2 {
+                        nap(150 * (attempt + 1))
+                    }
+                }
+                if orphan is .Some(orphan_id) {
+                    let cleanup = delete_with_retry(me, keys, schedules_path, orphan_id)
+                    fail base.oops("creating schedule failed after ambiguous attempt (cleaned up newly created orphan $orphan_id: $cleanup): $create_err")
+                }
+            }
+            fail base.oops("creating schedule failed: $create_err")
+        }
+    }
+
+    // Step 2: Idempotent PUT /schedules/{id} {paused: true} with bounded transport retries.
+    let pause_path = "$schedules_path/$id"
+    let pause_err: Option<str> = .None
+    for attempt in 0..3 {
+        let paused = try me.signed(keys, "PUT", pause_path, .Some(js.obj([("paused", js.yes(true))])))
+        match paused {
+            .Ok(p) => {
+                if p.status == 200 {
+                    pause_err = .None
+                    break
+                }
+                pause_err = .Some("status ${p.status} ${p.text}")
+                if p.status < 500 && p.status != 429 {
+                    break
+                }
+            }
+            .Err(e) => {
+                pause_err = .Some(e.says.clone())
+            }
+        }
+        if attempt < 2 {
+            nap(150 * (attempt + 1))
+        }
+    }
+    if pause_err is .Some(err) {
+        if created_by_us {
+            let cleanup = delete_with_retry(me, keys, schedules_path, id)
+            fail base.oops("pausing schedule $id failed ($cleanup): $err")
+        }
+        fail base.oops("pausing pre-existing/replayed schedule $id failed (left untouched): $err")
+    }
+    id
+}
+
+pub fn FragmentClient.wait_chat_subscribed(me: FragmentClient, keys: fragment.nip98.Keys, chat: str, agent_identity: str, timeout: u64) needs { task.All } fails { base.Oops } {
+    let deadline = clock.now() + timeout
+    loop {
+        let subs = me.signed(keys, "GET", "/api/f/$chat/subscriptions", .None)?
+        let following = subs.status == 200
+            && some_of(subs.body, "subscriptions", { x =>
+                js.is_true(x, "wake")
+                    && is_word(js.at(x, "principal"), agent_identity)
+                    && is_word(js.at(x, "channel"), "chat")
+            })
+        if following {
+            return
+        }
+        if clock.now() >= deadline {
+            fail base.oops("agent $agent_identity did not subscribe to $chat within ${timeout / 1_000_000_000}s")
+        }
+        nap(800)
+    }
+}
+
+pub fn FragmentClient.wake_and_wait_ready(me: FragmentClient, keys: fragment.nip98.Keys, computer_id: str, chat: str, agent_identity: str, timeout: u64) needs { task.All } fails { base.Oops } {
+    let _ = try me.signed(keys, "POST", "/api/computers/$computer_id/wake", .Some(js.obj([])))
+    let deadline = clock.now() + timeout
+    loop {
+        let view = me.signed(keys, "GET", "/api/computers/$computer_id", .None)?
+        if view.status == 200 && is_word(js.at(view.body, "phase"), "awake") {
+            let rem = deadline.saturating_sub(clock.now())
+            if (try me.wait_chat_subscribed(keys, chat, agent_identity, std.num.min(rem, os.secs(10)))).is_ok() {
+                return
+            }
+        }
+        if clock.now() >= deadline {
+            fail base.oops("computer $computer_id did not become ready on $chat within ${timeout / 1_000_000_000}s")
+        }
+        nap(2000)
+    }
+}
+
+/// Reads all records on `channel` strictly after `after_seq`, properly paging through `more` / `next`.
+pub fn FragmentClient.read_channel_after(me: FragmentClient, keys: fragment.nip98.Keys, fragment: str, channel: str, after_seq: i64) -> (Vec<std.json.Value>, i64) needs { task.All } fails { base.Oops } {
+    let cursor = after_seq
+    let out: Vec<std.json.Value> = []
+    for _ in 0..100 {
+        let page_start = cursor
+        let path = if cursor > 0 {
+            "/api/f/$fragment/channels/$channel?after=$cursor"
+        } else {
+            "/api/f/$fragment/channels/$channel"
+        }
+        let r = me.signed(keys, "GET", path, .None)?
+        if !(r.status == 200) { fail base.oops("reading $fragment/$channel failed: ${r.status} ${r.text}") }
+        let recs = js.items(js.at(r.body, "records"))
+        let more = js.is_true(r.body, "more")
+        let next = js.at(r.body, "next").as_i64()
+        let (new_cursor, keep_going) = next_page_cursor(page_start, recs, next, more)
+        for rec in recs { out.push(rec.clone()) }
+        cursor = new_cursor
+        if !keep_going {
+            break
+        }
+    }
+    (out, cursor)
+}

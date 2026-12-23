@@ -1,0 +1,18 @@
+namespace fragment.identity_door.passkeys.pages
+
+// Goal: every value a page carries is escaped; the script is the
+// door's own, from its base.
+test "pages escape what they carry" {
+    let p = signin("/__door", "a\"b<c", .Some("x\"><script>"))
+    assert p.contains("data-state=\"a&quot;b&lt;c\"") && !p.contains("<script>alert") && !p.contains("x\"><script>")
+    assert p.contains("<script src=\"/__door/passkeys.js\"></script>")
+    assert p.split("<script").len() == 2 // one script, the door's own
+    let e = enroll("/__door", "tok", "a<b@example.com")
+    assert e.contains("a&lt;b@example.com") && e.contains("data-invite=\"tok\"")
+    assert !p.contains("http") && !e.contains("http") && !manage("/__door").contains("http") && !recover("/__door").contains("http") // nothing loaded from elsewhere
+    assert p.contains("href=\"/__door/passkeys/recover\"") // the sign-in says where a lost passkey goes
+    let m = manage("/__door")
+    assert m.contains("<form id=\"invite\">") && m.contains("name=\"invitee\"") && m.contains("id=\"link\" readonly hidden") // the owner's invite, its link hidden until made
+    assert m.contains("<form id=\"people\">") && m.contains("<ul id=\"listed\" class=\"people\" hidden></ul>") // the home's people, hidden until the owner's passkey shows them
+    assert script().starts_with("\"use strict\";\nconst WORDS = `\nabandon\n") && script().contains("zoo\n`.trim()") // the list, before the script
+}

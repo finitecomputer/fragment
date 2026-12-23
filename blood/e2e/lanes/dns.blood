@@ -1,0 +1,237 @@
+/// A computer whose public DNS stops answering (FIN-1065; docs/computers.md,
+/// "The platform's names"). On Cloudflare, as in local workerd with its
+/// internet on, a container's network asks public DNS first even for a
+/// name the platform intercepts: on 2026-12-04 two production computers'
+/// model calls and saves failed for most of an hour where it did not
+/// answer, the platform up. Its guest now pins those names at its start,
+/// to the address the start names, and asks no one for them.
+///
+/// The section runs by name (its run's computers reach the internet, as a
+/// deployment's do: `Fleet::computer_internet`), on the stub, with its
+/// sidecar's queries to public DNS dropped (devstack::containers): from a
+/// fresh start's first moments (the 16:02 wake: its restore, its first
+/// model call, its save), and while it is awake (03:00: its model call and
+/// its save). Awake with public DNS gone, its owner is told on their page
+/// (FIN-1108), and no line the platform logs of it names the computer.
+namespace fragment.e2e.lanes.dns
+
+pub const SECTION: str = "computer-dns"
+
+/// A wake, or a turn: a failed lookup takes musl 5 s a try.
+priv const WAKE: u64 = os.secs(120)
+
+priv const CHECKS: [str; 4] = [
+    "with public DNS answering, its agent writes a file, its model call is answered, and its sleep saves",
+    "a fresh start with public DNS dropped from its first moments (FIN-1065's 16:02 wake): it restores its save, its first model call is answered and its sleep saves, the platform's names pinned at its start",
+    "public DNS dropped while it is awake (FIN-1065's 03:00): its model call is answered and its sleep saves",
+    "public DNS gone while it is awake, its owner's open page tells them, with no reload (\"Your computer can't look up web addresses\"), not before, and no more once it sleeps; the platform's log of it, a line of its health, names its computer and no agent (FIN-1108)",
+]
+
+/// The notice its owner is told while public DNS fails.
+priv const DNS_TITLE: str = "Your computer can't look up web addresses"
+
+/// The owner's computer notices (`GET /api/notices`), by id: a read that
+/// fails is an error, never none.
+priv fn notice_ids(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) -> Vec<str> needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "GET", "/api/notices", .None)?
+    if !(r.status == 200 && js.at(r.body, "notices").is_array()) { fail base.oops("the owner's notices: $r") }
+    seq.filter_map(js.items(js.at(r.body, "notices")), { n => js.at(n, "id").as_str().map({ move x => "$x" }) })
+}
+
+/// Whether the page shows `title`, as JS.
+priv fn shows(title: str) -> str {
+    "document.body.innerText.includes(${std.json.encode(js.of(title))})"
+}
+
+/// The page as it is, at 1280 and 390 px, light and dark, into the
+/// section's evidence: each file, and whether it showed `title`.
+priv fn shots(s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, title: str) -> Vec<str> needs { e2e.All } fails { base.Oops } {
+    let dir = s.dir(SECTION)?
+    let taken = []
+    for (width, height, mobile) in [(1280u32, 800u32, false), (390u32, 844u32, true)] {
+        b.viewport(page, width, height, mobile)?
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?
+            let shown = b.until(page, shows(title), os.secs(10))
+            let file = paths.join(dir, "unreached-$width-$scheme.png")
+            b.screenshot(page, file)?
+            taken.push("${file} ${if shown { "shown" } else { "NOT shown" }}")
+        }
+    }
+    taken
+}
+
+/// The agent's chat, as its owner posts to it.
+priv struct Chat {
+    priv api: fragment.e2e.api.Api,
+    priv owner: fragment.nip98.Keys,
+    priv chat: str,
+    priv agent: str,
+    priv identity: str,
+}
+
+priv fn said_reply(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat: str, me: Chat, turn: str) -> Option<str> needs { e2e.All } {
+    fragment.e2e.lanes.computers.agent_replies(fragment.e2e.lanes.jobs.records(api, owner, chat, "chat"), me.identity).find({ x => js.at(js.at(x, "body"), "turn") == js.of(turn) }).and_then({ move x => js.at(js.at(x, "body"), "text").as_str().map({ move x => "$x" }) })
+}
+
+/// Its owner's message `n`'s reply, once its agent answers it.
+priv fn Chat.said(me: Chat, s: fragment.e2e.Suite, n: u32, text: str) -> str needs { e2e.All } fails { base.Oops } {
+    let (api, owner, chat) = (me.api.clone(), me.owner.clone(), me.chat.clone())
+    let r = api.signed(owner, "POST", "/api/f/$chat/channels/chat", .Some(js.obj([("id", js.of("dns$n")), ("body", js.obj([("text", js.of(text))]))])))?
+    if !(r.status == 200) { fail base.oops("the owner's message $n: $r") }
+    let turn = fragment.e2e.lanes.computers.turn_of(me.agent, chat, "chat", (js.at(js.at(r.body, "record"), "seq").as_i64() ?? 0))
+    s.eventually(WAKE, { => said_reply(api, owner, chat, me, turn).is_some() })
+    (said_reply(api, owner, chat, me, turn) ?? std.Default.default())
+}
+
+/// Whether a `think`'s reply is the model's answer, not its failure.
+priv fn thought(reply: str) -> bool {
+    !reply.is_empty() && !reply.starts_with("think failed")
+}
+
+/// Its sleep, and whether it saved: asleep, its newest save one past `before`.
+priv fn slept_saved(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, id: str, before: std.json.Value) -> (bool, std.json.Value) needs { e2e.All } {
+    let (slept, view) = fragment.e2e.lanes.computers.put_to_sleep(s, api, owner, id)
+    let after = fragment.e2e.lanes.computers.newest_save(api, id)
+    let saved = slept && js.at(after, "number").as_u64() == base.either(js.at(before, "number").as_u64().map({ move n => n + 1 }), .Some(1))
+    (saved, js.obj([("view", js.of(view)), ("save", js.of(after))]))
+}
+
+priv fn dns_say(talk: fragment.e2e.lanes.dns.Chat, s: fragment.e2e.Suite, n: u32, text: str) -> str needs { e2e.All } fails { base.Oops } {
+    talk.said(s, n, text)?
+}
+
+/// A start with public DNS dropped from its first moments: what its agent
+/// read, its view, its thought, the lines of its pinned hosts, and its sleep.
+priv fn dropped_from_start(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, talk: Chat, id: str, before: std.json.Value) -> (str, std.json.Value, str, Vec<str>, bool, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let read = dns_say(talk, s, 3, "read notes/dns.txt")?
+    let view = api.signed(talk.owner, "GET", "/api/computers/$id", .None)?.body
+    let think = dns_say(talk, s, 4, "think with public DNS gone from the start")?
+    let log = (s.guest_log(id)? ?? std.Default.default())
+    let pinned: Vec<str> = log.lines().filter({ l => l.contains("\"hosts.") })
+    let (saved, slept) = slept_saved(s, api, talk.owner, id, before)
+    (read, view, think, pinned, saved, slept)
+}
+
+pub fn dns(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let why = "its run's computers reach the internet (Fleet::computer_internet), whose public DNS it drops"
+    if !s.section_by_name(SECTION, [fragment.e2e.needs.Need.LocalDocker, fragment.e2e.needs.Need.Computers, fragment.e2e.needs.Need.Models, fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Chrome], why) {
+        return
+    }
+    if s.on_celld() {
+        for check in CHECKS {
+            s.skip(check, "celld's krun engine answers each intercepted name itself and asks public DNS nothing: no pin, no sidecar to drop (docs/computers.md, \"The platform's names\")")
+        }
+        return
+    }
+    let owner = e2e.key()
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(owner))?
+    api.approve(session, owner)?
+    let made = api.signed(owner, "POST", "/api/computers", .Some(js.obj([])))?
+    let id = "${(js.at(made.body, "computer").as_str() ?? "")}"
+    if !(made.status == 200 && js.at(made.body, "image") == js.text("stub")) { fail base.oops("a computer on the stub: $made") }
+    let agent = s.named(api, owner, "dns-agent")?
+    let a = s.create(api, owner, agent)?
+    s.commit(a, [("fragment.json", .Some(fragment.e2e.lanes.computers.AGENT_JSON.to_vec()))])?
+    s.deploy(a)?
+    fragment.e2e.lanes.computers.members_only(api, owner, agent)?
+    let r = api.signed(owner, "PUT", "/api/computers/$id/agents/$agent", .Some(js.obj([])))?
+    let identity = "${(js.at(js.nth(js.at(r.body, "agents"), 0), "identity").as_str() ?? "")}"
+    let chat = s.named(api, owner, "dns-chat")?
+    let c = s.create(api, owner, chat)?
+    s.commit(c, [("fragment.json", .Some(fragment.e2e.lanes.computers.CHAT_JSON.to_vec()))])?
+    s.deploy(c)?
+    api.signed(owner, "PUT", "/api/f/$chat/members/$identity", .Some(js.obj([("role", js.text("editor"))])))?
+    let talk = Chat { api: api.clone(), owner: owner.clone(), chat: chat, agent: agent.clone(), identity: identity }
+
+    // ---- public DNS answering: a file, a model call, a save to restore
+    let up = s.eventually(WAKE, { => fragment.e2e.lanes.computers.phase(api, owner, id) == "awake" })
+    let wrote = dns_say(talk, s, 1, "write notes/dns.txt kept")?
+    let think = dns_say(talk, s, 2, "think with public DNS answering")?
+    let (saved, slept) = slept_saved(s, api, owner, id, std.json.Value.Null)
+    s.ok(CHECKS[0], up && wrote.starts_with("wrote ") && thought(think) && saved, js.obj([("wrote", js.of(wrote)), ("think", js.of(think)), ("slept", js.of(slept))]))
+
+    // ---- dropped from its next start's first moments
+    let before = fragment.e2e.lanes.computers.newest_save(api, id)
+    let watch = s.drop_public_dns_at_start()?
+    // stopped whatever came of the start (Rust's watch stops as it is dropped)
+    let started = (try dropped_from_start(s, api, talk, id, before))
+    let sidecars = watch.stop()
+    let (read, view, think, pinned, saved, slept) = started?
+    let asked = (s.public_dns_asked(sidecars) ?? 0)
+    os.line("      (from its start: ${sidecars.len()} sidecar(s) dropping public DNS, $asked queries dropped)")
+    s.ok(
+        CHECKS[1],
+        !sidecars.is_empty() && read == "read notes/dns.txt: kept" && js.at(js.at(view, "restored"), "from") == js.text("backup") && thought(think) && saved && pinned.any({ l => l.contains("hosts.pinned") && l.contains("11.0.0.1") }),
+        js.obj([
+            ("read", js.of(read)),
+            ("restored", js.of(js.at(view, "restored"))),
+            ("think", js.of(think)),
+            ("slept", js.of(slept)),
+            ("hosts", js.of(pinned)),
+            ("sidecars", js.of(sidecars)),
+            ("asked", js.of(asked)),
+        ]),
+    )
+
+    // ---- dropped while it is awake
+    let before = fragment.e2e.lanes.computers.newest_save(api, id)
+    let _ = (try api.signed(owner, "POST", "/api/computers/$id/wake", .Some(js.obj([]))))
+    let up = s.eventually(WAKE, { => fragment.e2e.lanes.computers.phase(api, owner, id) == "awake" })
+    // its owner's page, open before public DNS goes: it tells them nothing yet
+    let .Some(chrome) = s.browser()? else { fail base.oops("the section's Chrome") }
+    defer chrome.end()
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let page = chrome.open("${api.base}/")?
+    chrome.viewport(page, 1280, 800, false)?
+    let ready = chrome.until(page, "!document.getElementById('layout').hidden", os.secs(60))
+    let before_drop = notice_ids(api, owner)?
+    let shown_before = (try chrome.eval(page, shows(DNS_TITLE))).ok().and_then({ move v => v.as_bool() })
+    let dropping = s.drop_public_dns()?
+    // its guest's check finds public DNS gone: its owner is told, and the
+    // page open on it shows it with no reload, before anything else
+    // happens on the computer that would refresh it (a turn, Codex's check)
+    let live = chrome.until(page, shows(DNS_TITLE), WAKE)
+    let told = notice_ids(api, owner)?.any({ n => n == "unreached:dns" })
+    let think = dns_say(talk, s, 5, "think with public DNS gone while awake")?
+    let notices = api.signed(owner, "GET", "/api/notices", .None)?.body
+    let taken = shots(s, mut chrome, page, DNS_TITLE)?
+    os.line("      (shots: ${e2e.debug(taken)})")
+    let (saved, slept) = slept_saved(s, api, owner, id, before)
+    let asked = (s.public_dns_asked(dropping) ?? 0)
+    s.ok(CHECKS[2], up && !dropping.is_empty() && thought(think) && saved, js.obj([("think", js.of(think)), ("slept", js.of(slept)), ("sidecars", js.of(dropping)), ("asked", js.of(asked))]))
+    // asleep, it is told no more, on the page too; and its reach's lines,
+    // its health, name its computer, never an agent (FIN-1108)
+    let asleep = notice_ids(api, owner)?
+    let gone = chrome.until(page, "!${shows(DNS_TITLE)}", WAKE)
+    let reach: Vec<std.json.Value> = seq.filter_map(seq.filter_map(fragment.e2e.lanes.vault.logs(s)
+        .lines(), { l => (try l.find("{")).ok().map({ move at => l[at..].clone() }) }), { l => e2e.first_json(l) })
+        .filter({ v => js.at(v, "guest") == js.text("reach") })
+    s.ok(
+        CHECKS[3],
+        ready
+            && !before_drop.any({ n => n == "unreached:dns" })
+            && shown_before == .Some(false)
+            && told
+            && live
+            && taken.len() == 4
+            && taken.all({ t => t.ends_with(" shown") })
+            && !asleep.any({ n => n == "unreached:dns" })
+            && gone
+            && reach.any({ v => js.at(v, "dns") == js.text("failing") && js.at(v, "computer") == js.of(id) })
+            && reach.all({ v => v.get_view("agent").is_none() }),
+        js.obj([
+            ("before", js.of(before_drop)),
+            ("shownBefore", js.of(shown_before)),
+            ("notices", js.of(js.at(notices, "notices"))),
+            ("live", js.of(live)),
+            ("shots", js.of(taken)),
+            ("asleep", js.of(asleep)),
+            ("gone", js.of(gone)),
+            ("reach", js.of(reach)),
+        ]),
+    )
+    // whatever failed above, it sleeps at the end
+    let _ = (try api.signed(owner, "POST", "/api/computers/$id/sleep", .Some(js.obj([]))))
+
+}

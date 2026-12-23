@@ -1,0 +1,90 @@
+/// Asking others: the internet, a service binding, the assets.
+namespace worker
+
+/// `fetch(request)`, or of a URL.
+pub enum Fetch { Request(Request), Url(std.url.Url) }
+
+pub fn Fetch.send(f: Fetch) -> Response needs { Host } fails { base.Oops } {
+    f.sent(JsValue.UNDEFINED)?
+}
+
+pub fn Fetch.send_with_signal(f: Fetch, signal: AbortSignal) -> Response needs { Host } fails { base.Oops } {
+    let init = JsValue.object()
+    put(init, "signal", signal.js)
+    f.sent(init)?
+}
+
+priv fn Fetch.sent(f: Fetch, init: JsValue) -> Response needs { Host } fails { base.Oops } {
+    let what = match f {
+        .Request(r) => r.js,
+        .Url(u) => JsValue.from_str(u.text),
+    }
+    let here = JsValue.global("globalThis")
+    Response.at(here.call_wait("fetch", [what, init]) catch { e => fail e.oops() })
+}
+
+/// `Fetch.Request(req).send()`.
+pub fn fetch_request(req: Request) -> Response needs { Host } fails { base.Oops } {
+    Fetch.Request(req).send()?
+}
+
+/// Ends the fetches its signal was given to.
+@derive(Copy)
+pub struct AbortController { js: JsValue }
+
+@derive(Copy)
+pub struct AbortSignal { js: JsValue }
+
+pub fn AbortController.new() -> AbortController needs { Host } {
+    AbortController { js: JsValue.construct("AbortController", []) catch { e => broken("new AbortController: ${e.said()}") } }
+}
+
+pub fn AbortController.signal(c: AbortController) -> AbortSignal needs { Host } {
+    AbortSignal { js: c.js.field("signal") }
+}
+
+pub fn AbortController.abort(c: AbortController) needs { Host } {
+    c.js.tell("abort", []) catch { e => broken("AbortController.abort: $e") }
+}
+
+pub fn AbortSignal.aborted(s: AbortSignal) -> bool needs { Host } {
+    s.js.field("aborted").same(JsValue.TRUE)
+}
+
+pub fn AbortSignal.raw(s: AbortSignal) -> JsValue { s.js }
+
+/// A binding that answers requests: another Worker, or the assets.
+@derive(Copy)
+pub struct Fetcher { js: JsValue }
+
+pub fn Fetcher.fetch_request(f: Fetcher, req: Request) -> Response needs { Host } fails { base.Oops } {
+    Response.at(f.js.call_wait("fetch", [req.js]) catch { e => fail e.oops() })
+}
+
+pub fn Fetcher.fetch(f: Fetcher, url: str, init: Option<RequestInit>) -> Response needs { Host } fails { base.Oops } {
+    let with = match init { .Some(i) => i.js(), .None => JsValue.UNDEFINED }
+    Response.at(f.js.call_wait("fetch", [JsValue.from_str(url), with]) catch { e => fail e.oops() })
+}
+
+pub fn Fetcher.raw(f: Fetcher) -> JsValue { f.js }
+
+/// The colo's cache.
+@derive(Copy)
+pub struct Cache { js: JsValue }
+
+pub fn Cache.default() -> Cache needs { Host } {
+    Cache { js: JsValue.global("caches").field("default") }
+}
+
+pub fn Cache.put(c: Cache, url: str, resp: Response) needs { Host } fails { base.Oops } {
+    let held = resp.js()?
+    c.js.tell_wait("put", [JsValue.from_str(url), held])?
+}
+
+pub fn Cache.get(c: Cache, url: str, ignore_method: bool) -> Option<Response> needs { Host } fails { base.Oops } {
+    let options = JsValue.object()
+    put(options, "ignoreMethod", JsValue.from_bool(ignore_method))
+    let found = c.js.call_wait("match", [JsValue.from_str(url), options]) catch { e => fail e.oops() }
+    if found.is_nothing() { return .None }
+    .Some(Response.at(found))
+}

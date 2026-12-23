@@ -1,0 +1,93 @@
+namespace fragment.xtask.deploy.preview.resources
+
+priv fn inventory_of(pairs: [(str, str)]) -> sorted.Map<str, str> {
+    let all = sorted.Map.new<str, str>()
+    for (name, id) in pairs { all.insert(name.clone(), id.clone()) }
+    all
+}
+
+test "cleaner settings distinguish legacy from a missing or stale release" {
+    let legacy = js.obj([("bindings", js.list([js.obj([("type", js.text("r2_bucket")), ("name", js.text("BLOBS"))])]))])
+    let modern = js.obj([
+        ("bindings", js.list([js.obj([("type", js.text("plain_text")), ("name", js.text("FRAGMENT_DEPLOY_ID")), ("text", js.text("current"))])])),
+    ])
+    assert (try check_cleaner(legacy, .None)).is_ok()
+    assert (try check_cleaner(legacy, .Some("current"))).is_err()
+    assert (try check_cleaner(modern, .Some("current"))).is_ok()
+    assert (try check_cleaner(modern, .Some("other"))).is_err()
+    assert (try check_cleaner(modern, .None)).is_err()
+    assert (try check_cleaner(std.json.Value.Null, .None)).is_err()
+}
+
+test "sync never inherits replaced storage or workers" {
+    let old = inventory_of([("bucket", "created"), ("worker:w", "v1"), ("service:w", "time")])
+    let next = old.clone()
+    next.insert("worker:w", "v2")
+    assert (try reconcile(old, next, false, false)).is_err()
+    reconcile(old, next, false, true)?
+    next.insert("bucket", "replaced")
+    assert (try reconcile(old, next, false, true)).is_err()
+    let next = old.clone()
+    next.insert("service:w", "replaced")
+    assert (try reconcile(old, next, false, true)).is_err()
+    let next = old.clone()
+    next.insert("queue:alien", "xyz")
+    assert (try reconcile(old, next, false, true)).is_err()
+    assert (try reconcile(inventory_of([]), next, true, false)).is_err()
+    reconcile(inventory_of([]), next, true, true)?
+}
+
+test "only break the admin link from our cell" {
+    let deps = js.obj([
+        ("services", js.obj([("incoming", js.list([js.obj([("service", js.text("cell"))])]))])),
+        ("domains", js.list([])),
+    ])
+    assert internal_admin_link(deps, "cell")?
+    assert (try internal_admin_link(deps, "another")).is_err()
+    assert !internal_admin_link(js.obj([]), "cell")?
+    let both = js.obj([
+        ("services", js.obj([("incoming", js.list([js.obj([("service", js.text("cell"))]), js.obj([("service", js.text("another"))])]))])),
+    ])
+    assert (try internal_admin_link(both, "cell")).is_err()
+}
+
+test "a route id can rotate only on rollout for the same pattern" {
+    let old = inventory_of([("route:mine", "id1")])
+    let next = inventory_of([("route:mine", "id2")])
+    assert (try reconcile(old, next, false, false)).is_err()
+    assert (try subset(old, next)).is_err()
+    reconcile(old, next, false, true)?
+    assert (try reconcile(old, inventory_of([]), false, true)).is_err()
+}
+
+test "retirement resumes without adopting replacements" {
+    let all = inventory_of([("bucket", "time"), ("worker:w", "old")])
+    let remaining = all.clone()
+    remaining.remove("bucket")
+    subset(all, remaining)?
+    subset(all, inventory_of([]))?
+    assert (try subset(remaining, all)).is_err()
+    remaining.insert("worker:w", "new")
+    assert (try subset(all, remaining)).is_err()
+}
+
+test "queues must only be used by the recorded worker" {
+    let q =
+        js.obj([
+            ("producers", js.list([])),
+            ("producers_total_count", js.of(0i64)),
+            ("consumers", js.list([js.obj([("type", js.text("worker")), ("script", js.text("test")), ("consumer_id", js.text("abc"))])])),
+            ("consumers_total_count", js.of(1i64)),
+        ])
+    assert queue_consumers(q, "test")? == ["abc"]
+    assert (try queue_consumers(q, "other")).is_err()
+    js.put(mut q, "producers_total_count", js.of(1i64))
+    assert (try queue_consumers(q, "test")).is_err()
+}
+
+test "keys are one path segment" {
+    assert object_path("test", "a/b?#%")? == "/r2/buckets/test/objects/a%2Fb%3F%23%25"
+    for bad in ["", ".", ".."] {
+        assert (try object_path("test", bad)).is_err()
+    }
+}

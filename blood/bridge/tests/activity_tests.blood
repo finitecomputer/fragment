@@ -1,0 +1,345 @@
+/// The authenticated runtime activity sockets: a socket holds only while it
+/// says its children run, several hook instances hold one keepalive, and a
+/// close or a crashed peer lets only its own go; a tool call's end said on
+/// one is a step of its turn, and every frame is answered.
+namespace fragment.bridge.tests.activity
+
+priv const SECRET: str = "0123456789abcdef0123456789abcdef"
+
+/// A port of the test's own, bound for as long as it is held: each life of
+/// its bridge listens on a clone (`relay`), so no other socket takes the
+/// port before the first life or between two, as one picked and let go may.
+priv fn bound_port() -> net.Listener needs { bridge.All } {
+    base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a port")
+}
+
+/// Where the gateway dials it.
+priv fn address(port: net.Listener) -> std.sys.SocketAddr needs { bridge.All } {
+    std.sys.SocketAddr.localhost(base.sure((try port.port()), "its port"))
+}
+
+priv fn relay(port: net.Listener, dir: str) -> fragment.bridge.runtime.Runtime needs { bridge.All } {
+    let config = fragment.bridge.runtime.relay.RelayConfig { listen: address(port), gateway_id: "activity-test", secret: SECRET.clone(), media_dir: paths.join(dir, "media"), media_max_bytes: fragment.bridge.limits.SCRATCH_MAX_BYTES, media_local: true, home: .None }
+    fragment.bridge.runtime.Runtime.Relay { it: fragment.bridge.runtime.relay.Relay { config, listener: base.sure((try port.share()), "the port once more") } }
+}
+
+priv fn start(play: fragment.bridge.tests.support.hermes.Play, fake: fragment.bridge.tests.support.fake.Fake, name: str) -> (std.sys.SocketAddr, fragment.bridge.tests.support.Running) needs { bridge.All } {
+    let dir = fragment.bridge.tests.support.dir(name)
+    let port = bound_port()
+    let listen = address(port)
+    let bridge = fragment.bridge.tests.support.start(play.stage, fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings()), relay(port, dir))
+    port.close()
+    (listen, move bridge)
+}
+
+priv fn dial(listen: std.sys.SocketAddr, secret: str) -> wsock.Socket needs { bridge.All } {
+    base.sure((try fragment.bridge.tests.support.hermes.dial_at(listen, "/relay/activity", "activity-test", secret)), "the activity socket")
+}
+
+/// A frame, and the bridge's answer to it.
+priv fn said(socket: wsock.Socket, frame: str) -> str needs { bridge.All } {
+    base.sure((try socket.send(.Text { text: frame.clone() })), "said")
+    fragment.bridge.tests.support.hermes.text_of(socket)
+}
+
+/// A turn under way in Hermes.
+priv fn under_way(hermes: fragment.bridge.tests.support.hermes.Hermes) needs { bridge.All } {
+    fragment.bridge.tests.support.until(10_000, "the turn under way in Hermes", { => hermes.with({ mut s => !s.begun.is_empty() }) })
+}
+
+test "activity is authenticated and every working socket holds" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(play.stage, "127.0.0.1:0", ["juniper"])
+            let (listen, bridge) = move start(play, fake, "activity-sockets")
+            fake.until(10_000, "the bridge to start", { w => w.follows() >= 1 })
+            let refused = dial(listen, "wrong")
+            refused.deadline(clock.after(os.secs(10)))
+            let answer = refused.recv()
+            assert answer is .Some(.Ok(.Close { .. })) // {answer}
+            refused.free()
+            let first = dial(listen, SECRET)
+            assert fragment.bridge.tests.support.hermes.text_of(first) == "ready"
+            // every frame is answered, so no hook waits out its timeout
+            assert said(first, r#"{"nothing":"known"}"#) == "refused"
+            let pad = std.text.repeat("x", 4096)
+            assert said(first, "{\"working\":true,\"pad\":\"$pad\"}") == "refused"
+            assert fragment.bridge.tests.support.read.world(fake).keepalive_log.is_empty() // neither a socket alone nor an unauthenticated one holds
+            assert said(first, r#"{"working":true}"#) == "working"
+            fake.until(10_000, "runtime work holds", { w => w.keepalive_open == 1 })
+            let second = dial(listen, SECRET)
+            assert fragment.bridge.tests.support.hermes.text_of(second) == "ready"
+            assert said(second, r#"{"working":true}"#) == "working"
+            assert said(first, r#"{"working":false}"#) == "working"
+            // No gateway chat connection is needed for runtime activity. Give the
+            // first socket's word time to reach the engine before checking it.
+            let _ = task.sleep(os.ms(100))
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert w.keepalive_log == [true] && w.keepalive_open == 1
+            base.sure((try first.close(.None, "")), "closed")
+            first.free()
+            second.free() // a gateway process can disappear without a close frame
+            fake.until(10_000, "the last runtime activity went away", { w => w.keepalive_log == [true, false] && w.keepalive_open == 0 })
+            let _ = bridge.stop()
+            fake.free()
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// A call's end, as the image's plugin says it.
+priv fn ended(turn: str, args: str, excerpt: str, id: str, status: str, ms: u64, response: Option<str>) -> std.json.Value {
+    let o = js.obj([("turn", js.text(turn)), ("tool", js.text("terminal")), ("args", js.text(args)), ("excerpt", js.text(excerpt)), ("tool_call_id", js.text(id)), ("status", js.text(status)), ("duration_ms", js.of(ms))])
+    if response is .Some(r) {
+        js.put(mut o, "response", js.text(r))
+    }
+    o
+}
+
+/// Goal: a tool call's end is a step of its turn, as observed (a failed
+/// call is no success); its socket's end invents none and lets go of no
+/// other socket's hold.
+test "an observed end is a step and a disconnect invents none" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(play.stage, "127.0.0.1:0", ["juniper"])
+            let (listen, bridge) = move start(play, fake, "structured-disconnect")
+            let hermes = fragment.bridge.tests.support.hermes.Hermes.spawn(play, listen, "activity-test", SECRET)
+            let chat = fake.chat("talk", ["juniper"])
+            fake.until(10_000, "chat followed", { w => w.follows() >= 2 })
+            let children = dial(listen, SECRET)
+            let _ = fragment.bridge.tests.support.hermes.text_of(children)
+            assert said(children, r#"{"working":true}"#) == "working"
+            let observer = dial(listen, SECRET)
+            let _ = fragment.bridge.tests.support.hermes.text_of(observer)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "use a tool slow without observations")
+            // a call ends in a turn Hermes runs, so only once its turn is under way
+            // (past its startup bracket, whose `✅` a step before it would make the end)
+            under_way(hermes)
+            assert said(observer, std.json.encode(ended(turn, "make", "Exit code: 7", "call-failed", "failed", 2, .None))) == "observed"
+            observer.free()
+            fake.until(10_000, "turn ended", { w => !w.bodies(chat, "work", "turn.end").is_empty() })
+            let step = fragment.bridge.tests.support.read.json(r#"{ "kind": "turn.step", "step": 1, "tool": "terminal", "category": "shell", "args": "make", "ok": false, "excerpt": "Exit code: 7", "tool_call_id": "call-failed", "status": "failed", "duration_ms": 2 }"#)
+            js.put(mut step, "turn", js.text(turn))
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert w.bodies(chat, "work", "turn.step") == [step] // its progress text and its socket's end are no steps
+            assert w.keepalive_open == 1 // the child socket still holds after parent and observer end
+            base.sure((try children.close(.None, "")), "closed")
+            fake.until(10_000, "children ended", { w => w.keepalive_open == 0 })
+            children.free()
+            hermes.free()
+            let _ = bridge.stop()
+            fake.free()
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// A call the model asked for, as the plugin says it before it runs.
+priv fn call_of(turn: str, response: Option<str>, position: u64, id: str, tool: str, args: Option<str>) -> std.json.Value {
+    let c = js.obj([("position", js.of(position)), ("tool_call_id", js.text(id)), ("tool", js.text(tool))])
+    if args is .Some(a) {
+        js.put(mut c, "args", js.text(a))
+    }
+    let o = js.obj([("turn", js.text(turn)), ("call", c)])
+    if response is .Some(r) {
+        js.put(mut o, "response", js.text(r))
+    }
+    o
+}
+
+/// Goal (phase 4): a call the model asked for, said on the socket before
+/// it runs, is answered `called` and recorded as its turn's `turn.call`,
+/// before its end's `turn.step` (the same `tool_call_id`). Invalid: a call
+/// with no tool, or an id that is no post id, is refused and recorded
+/// nowhere. Replay: said twice, it is one record.
+test "a call asked for is recorded before its end" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(play.stage, "127.0.0.1:0", ["juniper"])
+            let (listen, bridge) = move start(play, fake, "asked-calls")
+            let hermes = fragment.bridge.tests.support.hermes.Hermes.spawn(play, listen, "activity-test", SECRET)
+            let chat = fake.chat("talk", ["juniper"])
+            fake.until(10_000, "chat followed", { w => w.follows() >= 2 })
+            let observer = dial(listen, SECRET)
+            let _ = fragment.bridge.tests.support.hermes.text_of(observer)
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "use a tool slow without observations")
+            under_way(hermes)
+            let call = std.json.encode(call_of(turn, .Some("f00d-1"), 0, "call-deploy", "terminal", .Some("make deploy")))
+            assert said(observer, call) == "called"
+            assert said(observer, call) == "called" // said again
+            for bad in [
+                call_of(turn, .Some("f00d-1"), 1, "call-x", "", .None),
+                call_of(turn, .Some("f00d-1"), 1, "has space", "terminal", .None),
+                call_of(turn, .None, 1, "call-x", "terminal", .None),
+            ] {
+                assert said(observer, std.json.encode(bad)) == "refused" // {bad}
+            }
+            assert said(observer, std.json.encode(ended(turn, "make deploy", "Exit code: 0", "call-deploy", "completed", 9, .Some("f00d-1")))) == "observed"
+            fake.until(10_000, "turn ended", { w => !w.bodies(chat, "work", "turn.end").is_empty() })
+            let w = fragment.bridge.tests.support.read.world(fake)
+            let kinds = seq.map(w.records(chat, "work"), { r => fragment.bridge.tests.support.read.at(r, "/body/kind") })
+            assert seq.keep(kinds, { k => k == "turn.call" || k == "turn.step" }) == ["turn.call", "turn.step"] // one intent, then its end
+            let want = fragment.bridge.tests.support.read.json(r#"{ "kind": "turn.call", "response": "f00d-1", "tool_call_id": "call-deploy", "tool": "terminal", "category": "shell", "args": "make deploy" }"#)
+            js.put(mut want, "turn", js.text(turn))
+            assert w.bodies(chat, "work", "turn.call") == [want]
+            assert js.word(w.bodies(chat, "work", "turn.step")[0], "response") == "f00d-1" // its end names its response
+            observer.free()
+            hermes.free()
+            let _ = bridge.stop()
+            fake.free()
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Goal (phase 4; Alex on #823): a provider's call id reused by a later
+/// response of the same turn (`call_0`, every response) is another call.
+/// The first response's call ends; the second's two reuse its ids, one
+/// with another preview and one with the same, and a crash cuts them
+/// before either ends. Replay: a frame said again is one record. The next
+/// life's next turn is told the second's two calls may or may not have
+/// run, and the first's as its step alone.
+test "a reused call id is another call across a crash" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(play.stage, "127.0.0.1:0", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("asked-reused")
+            let port = bound_port()
+            let listen = address(port)
+            let cfg = fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings())
+            let bridge = fragment.bridge.tests.support.start_killable(play.stage, cfg.clone(), relay(port, dir))
+            let hermes = fragment.bridge.tests.support.hermes.Hermes.spawn(play, listen, "activity-test", SECRET)
+            fake.until(10_000, "chat followed", { w => w.follows() >= 2 })
+            let observer = dial(listen, SECRET)
+            let _ = fragment.bridge.tests.support.hermes.text_of(observer)
+            // a turn that runs until its card is answered, so a crash cuts it
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "ship it, something risky")
+            under_way(hermes)
+            let deploy = std.json.encode(call_of(turn, .Some("f00d-2"), 0, "call_0", "terminal", .Some("make deploy")))
+            assert said(observer, std.json.encode(call_of(turn, .Some("f00d-1"), 0, "call_0", "terminal", .Some("ls")))) == "called"
+            assert said(observer, std.json.encode(ended(turn, "ls", "Exit code: 0", "call_0", "completed", 3, .Some("f00d-1")))) == "observed"
+            for frame in [deploy.clone(), std.json.encode(call_of(turn, .Some("f00d-2"), 1, "call_1", "terminal", .Some("ls"))), deploy] {
+                assert said(observer, frame) == "called"
+            }
+            fake.until(10_000, "the three intents recorded", { w => w.bodies(chat, "work", "turn.call").len() >= 3 })
+            // cut while it waits on its card: never continued (its answer is its
+            // next turn), so the next message is told what was cut
+            fake.until(10_000, "its card", { w => !w.bodies(chat, "work", "turn.prompt").is_empty() })
+            bridge.kill()
+            observer.free()
+            fake.until(10_000, "its sockets closed", { w => w.follows() == 0 })
+            let again = fragment.bridge.tests.support.start_killable(play.stage, cfg, relay(port, dir))
+            let woken = hermes.after_boot(play, listen, "activity-test", SECRET)
+            hermes.free()
+            port.close()
+            let next = fragment.bridge.tests.support.read.asked(fake, chat, "good morning")
+            fragment.bridge.tests.support.read.until_work(fake, 10_000, "the next message's turn to end", chat, next, "turn.end")
+            let calls = seq.map(fragment.bridge.tests.support.read.world(fake).bodies(chat, "work", "turn.call"), { c => (js.word(c, "response"), js.word(c, "tool_call_id"), js.word(c, "args")) })
+            assert calls == [("f00d-1", "call_0", "ls"), ("f00d-2", "call_0", "make deploy"), ("f00d-2", "call_1", "ls")] // one record a call, the replay none
+            let all: Vec<std.json.Value> = Vec.new()
+            woken.with({ mut s => all.append_cloned(s.heard) })
+            let heard = base.must(seq.find(all, { e => js.word(e, "message_id") == next }), "Hermes heard the next message")
+            let note = fragment.bridge.tests.support.read.at(heard, "/context/0/text")
+            for said in ["It had started these and never heard back, so each may or may not have run, perhaps partly; check before running any again: terminal make deploy; terminal ls\n", "Its steps, as recorded: terminal ls (ok)"] {
+                assert note.contains(said) // {said} in {note}
+            }
+            let _ = again.stop()
+            woken.free()
+            fake.free()
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}
+
+/// Each set's helpers: (child, parent, goal).
+priv fn sets(w: fragment.bridge.tests.support.fake.World, chat: str) -> Vec<Vec<(str, str, str)>> {
+    seq.map(w.bodies(chat, "work", "turn.helpers"), { b => seq.map(js.items(js.at(b, "helpers")), { h => (js.word(h, "child"), js.word(h, "parent"), js.word(h, "goal")) }) })
+}
+
+priv fn helper(turn: str, child: str, goal: str) -> str {
+    std.json.encode(js.obj([("working", js.yes(true)), ("turn", js.text(turn)), ("child", js.text(child)), ("goal", js.text(goal))]))
+}
+
+/// Goal (FIN-432, Paul 11-09): helpers said beside `working` are their
+/// chat's set (`turn.helpers`), said whole as each starts and ends; a
+/// crash ends those still running, and the next life says none run there,
+/// whose late stop then says nothing more. Invalid: a helper said wrongly
+/// records nothing, and its work holds all the same. An older plugin's
+/// bare `working` records none.
+test "a chats helpers are said whole and a crash says none" {
+    provide { bridge.Host } {
+        let play = fragment.bridge.tests.support.hermes.Play.new()
+        scope {
+            let work = fork { play.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(play.stage, "127.0.0.1:0", ["juniper"])
+            let chat = fake.chat("talk", ["juniper"])
+            let dir = fragment.bridge.tests.support.dir("helpers")
+            let port = bound_port()
+            let listen = address(port)
+            let cfg = fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings())
+            let bridge = fragment.bridge.tests.support.start_killable(play.stage, cfg.clone(), relay(port, dir))
+            let hermes = fragment.bridge.tests.support.hermes.Hermes.spawn(play, listen, "activity-test", SECRET)
+            fake.until(10_000, "chat followed", { w => w.follows() >= 2 })
+            let plugin = dial(listen, SECRET)
+            let _ = fragment.bridge.tests.support.hermes.text_of(plugin)
+            // a turn that runs until its card is answered, so a crash cuts it
+            let turn = fragment.bridge.tests.support.read.asked(fake, chat, "ship it, something risky")
+            under_way(hermes)
+            assert said(plugin, r#"{"working":true}"#) == "working" // an older plugin's
+            assert said(plugin, helper(turn, "session-1", "Find three venues near Lisbon")) == "working"
+            assert said(plugin, helper(turn, "session-2", "Compare the two quotes")) == "working"
+            assert said(plugin, r#"{ "working": true, "turn": "has space", "child": "session-3" }"#) == "working" // said wrongly, it still holds
+            assert said(plugin, r#"{ "working": true, "child": "session-1", "ended": true }"#) == "working"
+            let (h1, h2) = (fragment.bridge.records.child_id("session-1"), fragment.bridge.records.child_id("session-2"))
+            fake.until(10_000, "two starts and an end", { w => sets(w, chat).len() >= 3 })
+            let one = (h1, turn.clone(), "Find three venues near Lisbon")
+            let two = (h2, turn, "Compare the two quotes")
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert sets(w, chat) == [[one.clone()].to_vec(), [one, two.clone()].to_vec(), [two].to_vec()]
+            let newest = base.must(seq.last(w.bodies(chat, "work", "turn.helpers")), "a set")
+            assert !fragment.bridge.tests.support.read.has(newest, "turn")
+            let until = base.sure((try js.read<u64>(js.at(newest, "until"))), "until")
+            assert until > base.sure((try js.read<u64>(js.at(js.items(js.at(newest, "helpers"))[0], "since"))), "since") // {newest}
+            assert w.keepalive_open == 1 // its work holds the computer
+            fake.until(10_000, "its card", { w => !w.bodies(chat, "work", "turn.prompt").is_empty() })
+            bridge.kill()
+            plugin.free()
+            fake.until(10_000, "its sockets closed", { w => w.follows() == 0 })
+            let again = fragment.bridge.tests.support.start_killable(play.stage, cfg, relay(port, dir))
+            let woken = hermes.after_boot(play, listen, "activity-test", SECRET)
+            hermes.free()
+            port.close()
+            fake.until(10_000, "the next life says none run", { w => sets(w, chat).len() == 4 && sets(w, chat)[3].is_empty() })
+            let plugin = dial(listen, SECRET)
+            let _ = fragment.bridge.tests.support.hermes.text_of(plugin)
+            assert said(plugin, r#"{ "working": false, "child": "session-2", "ended": true }"#) == "working"
+            let _ = task.sleep(os.ms(300))
+            assert sets(fragment.bridge.tests.support.read.world(fake), chat).len() == 4 // an earlier life's helper ends nothing more
+            plugin.free()
+            let _ = again.stop()
+            woken.free()
+            fake.free()
+            std.tasks.scope_token().cancel()
+            std.tasks.Task.join_ok(move work)
+        }
+        play.free()
+    }
+}

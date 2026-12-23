@@ -1,0 +1,741 @@
+/// A fragment's search (docs/api.md, "A fragment's search"): each life's
+/// index a `SearchIndex` object of its own, the Workers AI fake embedding.
+/// A fragment that wrote nothing answers `indexed: false`, embedding
+/// nothing; an editor writes a source whole, chunked and embedded once; a
+/// reader finds it by its words and its meaning, each hit placed in each
+/// leg, its answer's waits named in `Server-Timing`, the index's int8 dot
+/// product Wasm SIMD's; a reader's question in another person's fragment
+/// asks the reader's ledger and the owner's beside it, waiting on neither,
+/// a refusal heard so stopping the next, the reader's said first, a
+/// restart forgetting it until a question teaches it again; a replay and a grown
+/// source embed nothing again; a stale write is refused; limits are
+/// checked before anything is sent; a viewer only
+/// reads, a stranger neither, and a member removed reads nothing more; a
+/// push that deletes a source's file forgets it, and a forget the index's
+/// outage held back, or one past a pass's hundred, never lands after the
+/// source's next write; a write held at its embedding, or at the index
+/// itself, while its fragment is deleted and made again writes nothing to
+/// either life; an index takes writes up to its cap, a source replaced at
+/// capacity counted once; a deleted fragment's index is ended, its rows
+/// gone; the node restarted still holds what was written; restarted with
+/// its embeddings in another space, an index answers by words alone until
+/// a write empties it; and a deployment whose tiers are private, with no
+/// private embeddings slot, indexes by words alone.
+namespace fragment.e2e.lanes.search
+
+priv const MODEL: str = fragment.core.embed.MODEL_DEFAULT
+
+/// How many texts the embeddings model was asked for since `from`.
+priv fn embedded(s: fragment.e2e.Suite, from: u64) -> u64 fails { base.Oops } { texts_of(s.ai()?, from) }
+
+/// `embedded`, of a fake in hand (beside a task, where nothing may fail).
+priv fn texts_of(ai: fragment.fakes.workers_ai.WorkersAi, from: u64) -> u64 {
+    let texts = 0u64
+    for c in seq.keep(ai.calls()[from..], { c => c.model == MODEL }) { texts += js.array(js.at(c.body, "text")).map_or(0u64, { move x => x.len() }) }
+    texts
+}
+
+/// The embeddings model's calls since `from`.
+priv fn embedding_calls(s: fragment.e2e.Suite, from: u64) -> Vec<fragment.fakes.workers_ai.AiCall> fails { base.Oops } {
+    seq.keep(s.ai()?.calls()[from..], { c => c.model == MODEL })
+}
+
+/// The parts a reply's `Server-Timing` names, sorted: none unless each
+/// entry is `<part>;dur=<ms>` and nothing more.
+priv fn timed_parts(r: fragment.e2e.api.Reply) -> Option<Vec<str>> needs { e2e.All } {
+    let value = r.headers.get("server-timing")?
+    let parts: Vec<str> = []
+    for entry in value.split(", ") {
+        let (part, ms) = base.split_once(entry, ";dur=")?
+        nums.read_u64(ms)?
+        if part != "embed" && part != "gate" && part != "index" && part != "key" { return .None }
+        parts.push(part)
+    }
+    parts.sort()
+    .Some(parts)
+}
+
+priv fn upsert(source: str, revision: str, move sections: std.json.Value) -> std.json.Value {
+    js.obj([
+        ("source", js.of(source)),
+        ("revision", js.of(revision)),
+        ("title", js.text("Trip planning")),
+        ("fields", js.obj([("kind", js.text("chat"))])),
+        ("sections", js.of(sections)),
+    ])
+}
+
+priv fn turns() -> std.json.Value {
+    js.list([js.obj([
+        ("id", js.text("t0")),
+        ("text", js.text("Person: the harbour lantern audit moved to the north annex\nAgent: noted")),
+        ("at", js.text("2026-10-29T10:00:00.000Z")),
+        ("location", js.obj([("from", js.of(0i64)), ("to", js.of(1i64))])),
+    ]), js.obj([
+        ("id", js.text("t1")),
+        ("text", js.text("Person: taxes are due in april\nAgent: I will remind you")),
+        ("location", js.obj([("from", js.of(2i64)), ("to", js.of(3i64))])),
+    ])])
+}
+
+priv fn gate_checks_ledger_lever(api: fragment.e2e.api.Api, identity: str, hook: std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let body = hook.clone()
+    js.put(mut body, "identity", js.of(identity))
+    let r = api.unsigned("POST", "/api/test/ledger", .Some(body))?
+    if !(r.status == 200) { fail base.oops("the ledger lever ${std.json.encode(hook)}: $r") }
+}
+
+// the reader's ledger refuses a paid call past its lending
+priv fn gate_checks_lend(reader_id: str, api: fragment.e2e.api.Api, max: u64) needs { e2e.All } fails { base.Oops } {
+    gate_checks_ledger_lever(api, reader_id, js.obj([("op", js.text("paid-calls")), ("max", js.of(max))]))?
+}
+
+priv fn gate_checks_cap(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, id: str, micros: Option<u64>) needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "PUT", "/api/f/$name/cap", .Some(js.obj([("id", js.of(id)), ("micros", js.of(micros))])))?
+    if !(r.status == 200) { fail base.oops("the fragment's cap: $r") }
+}
+
+// a question's answer, and the texts it embedded
+priv fn gate_checks_question(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, reader: fragment.nip98.Keys, name: str) -> (fragment.e2e.api.Reply, u64) needs { e2e.All } fails { base.Oops } {
+    let calls = s.ai()?.calls().len()
+    let r = api.signed(reader, "POST", "/api/f/$name/search", .Some(js.obj([("q", js.text("harbour lantern audit"))])))?
+    (r, embedded(s, calls)?)
+}
+
+// the reader's charged calls, once the rows of calls before have landed
+priv fn gate_checks_rows(api: fragment.e2e.api.Api, reader_id: str) -> u64 needs { e2e.All } {
+    fragment.e2e.lanes.ledger.quiet(api, reader_id, "aig:")
+}
+
+// From a gate that heard nothing (as an isolate made anew holds): the
+// first question, what the gate then heard of each person whose answer
+// `hears` names, and the next question, answered from it.
+priv fn gate_checks_taught(api: fragment.e2e.api.Api, reader_id: str, s: fragment.e2e.Suite, reader: fragment.nip98.Keys, name: str, hears: [(str, str)]) -> ((fragment.e2e.api.Reply, u64), bool, (fragment.e2e.api.Reply, u64)) needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.lanes.ledger.forget_gate(api, reader_id)?
+    let first = gate_checks_question(s, api, reader, name)?
+    let heard = hears.all({ pair => let (identity, answer) = pair; fragment.e2e.lanes.ledger.gate_hears(s, api, identity, answer) })
+    (first, heard, gate_checks_question(s, api, reader, name)?)
+}
+
+priv fn gate_checks_lent(r: fragment.e2e.api.Reply) -> bool {
+    r.status == 402 && r.message().contains("agents are stopped")
+}
+
+priv fn gate_checks_capped(r: fragment.e2e.api.Reply) -> bool {
+    r.status == 402 && r.message().contains("cap this month")
+}
+
+/// A reader's question in a fragment another person owns asks two ledgers
+/// (models.rs `gate`): the reader's, who pays, and the owner's, whose cap
+/// applies, side by side (`ledger::gate::asked_together`'s host test) and
+/// off its path (`ledger::may_beside`): a gate that heard nothing lets the
+/// question start at once and asks beside it, and what it hears answers
+/// the next one. A refusal heard so stops the next question before
+/// anything is embedded; both refusing, the reader's is said. Its reader,
+/// left refused, and the fragment's name: the restart's check.
+priv fn gate_checks(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) -> (fragment.nip98.Keys, str, str) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let reader = api.person()?
+    let (owner_id, reader_id) = (api.identity(owner)?, api.identity(reader)?)
+    let created = s.create(api, owner, "gated")?
+    let name = "${(js.at(created, "name").as_str() ?? fail base.oops("its name"))}"
+    let r = api.share(name, reader_id, "viewer")?
+    if !(r.status == 200) { fail base.oops("a viewer: $r") }
+    let w = api.signed(owner, "POST", "/api/f/$name/search/upsert", .Some(upsert("sessions/a.json", "r1", turns())))?
+    if !(w.status == 200) { fail base.oops("a source: $w") }
+    let both_allowed = [(reader_id.clone(), "allowed"), (owner_id.clone(), "allowed")]
+    let start = gate_checks_rows(api, reader_id)
+    let ((allowed, allowed_embeds), allowed_heard, (again, again_embeds)) = gate_checks_taught(api, reader_id, s, reader, name, both_allowed)?
+    gate_checks_lend(reader_id, api, 0)?
+    // those two questions' charges, landed or not yet: a ledger's queue may
+    // deliver past `quiet`'s second (celld's does), so they are not counted
+    let before = start + 2
+    let ((paid, paid_embeds), payer_heard, (payer, payer_embeds)) = gate_checks_taught(api, reader_id, s, reader, name, [(reader_id.clone(), "refused")])?
+    let (replayed, replayed_embeds) = gate_checks_question(s, api, reader, name)?
+    // its row once it lands (a ledger's queue may take past `quiet`'s
+    // second to deliver it: celld's does), and no other after
+    let charged_once = s.eventually(os.secs(20), { => fragment.e2e.lanes.ledger.entries(api, reader_id, "aig:").len() == before + 1 }) && gate_checks_rows(api, reader_id) == before + 1
+    gate_checks_lend(reader_id, api, 1_000)?
+    gate_checks_cap(api, owner, name, "g0", .Some(0))?
+    let ((_, open_first_embeds), owner_heard, (open, open_embeds)) = gate_checks_taught(api, reader_id, s, reader, name, [(owner_id.clone(), "refused")])?
+    gate_checks_lend(reader_id, api, 0)?
+    let ((_, both_first_embeds), both_heard, (both, both_embeds)) = gate_checks_taught(api, reader_id, s, reader, name, [(reader_id.clone(), "refused"), (owner_id.clone(), "refused")])?
+    gate_checks_lend(reader_id, api, 1_000)?
+    gate_checks_cap(api, owner, name, "g1", .None)?
+    // both ledgers slowed past the gate's old wait: a cold gate waits on neither
+    gate_checks_ledger_lever(api, reader_id, js.obj([("op", js.text("slow")), ("ms", js.of(10_000i64))]))?
+    gate_checks_ledger_lever(api, owner_id, js.obj([("op", js.text("slow")), ("ms", js.of(10_000i64))]))?
+    fragment.e2e.lanes.ledger.forget_gate(api, reader_id)?
+    let (slowed, slowed_embeds) = gate_checks_question(s, api, reader, name)?
+    gate_checks_ledger_lever(api, reader_id, js.obj([("op", js.text("slow")), ("ms", js.of(0i64))]))?
+    gate_checks_ledger_lever(api, owner_id, js.obj([("op", js.text("slow")), ("ms", js.of(0i64))]))?
+    gate_checks_lend(reader_id, api, 0)?
+    s.ok(
+        "a reader's question in another person's fragment, both ledgers allowing it, is embedded as the reader's and answered by meaning, and so is the next",
+        allowed.status == 200 && js.at(allowed.body, "semantic") == js.text("on") && allowed_embeds == 1 && (allowed_heard || !s.one_isolate()) && again.status == 200 && again_embeds == 1,
+        js.obj([
+            ("found", js.of(allowed.body)),
+            ("embedded", js.list([js.of(allowed_embeds), js.of(again_embeds)])),
+            ("heard", js.of(allowed_heard)),
+        ]),
+    )
+    s.ok(
+        "the reader's ledger refusing (its lending used up): the first question, its gate cold, is answered and charged once; the refusal heard beside it refuses the next, 402, saying so, and a replay too, nothing embedded or charged",
+        paid.status == 200 && paid_embeds == 1 && (payer_heard || !s.one_isolate()) && gate_checks_lent(payer) && payer_embeds == 0 && gate_checks_lent(replayed) && replayed_embeds == 0 && charged_once,
+        js.obj([
+            ("first", js.of(paid.status)),
+            ("heard", js.of(payer_heard)),
+            ("next", js.of(payer.body)),
+            ("replayed", js.of(replayed.status)),
+            ("charged_once", js.of(charged_once)),
+        ]),
+    )
+    s.ok(
+        "the owner's ledger refusing (the fragment at its cap, $0 here): the first goes on, the next is refused, 402, saying so, with nothing embedded",
+        open_first_embeds == 1 && (owner_heard || !s.one_isolate()) && gate_checks_capped(open) && open_embeds == 0,
+        js.obj([("heard", js.of(owner_heard)), ("next", js.of(open.body)), ("embedded", js.of(open_embeds))]),
+    )
+    s.ok(
+        "both refusing: the first goes on, and the next is refused with the reader's refusal, nothing embedded",
+        both_first_embeds == 1 && (both_heard || !s.one_isolate()) && gate_checks_lent(both) && !gate_checks_capped(both) && both_embeds == 0,
+        js.obj([("heard", js.of(both_heard)), ("next", js.of(both.body)), ("embedded", js.of(both_embeds))]),
+    )
+    let gate = part_ms(slowed, "gate")
+    s.ok(
+        "both ledgers slowed to 10 s an answer, a question with its gate cold waits on neither: answered and embedded, its gate under the 1.5 s the gate once waited (it awaits no ledger)",
+        slowed.status == 200 && slowed_embeds == 1 && (gate is .Some(ms) && ms < 1_500),
+        js.obj([("status", js.of(slowed.status)), ("gate_ms", js.of(gate))]),
+    )
+    (reader, reader_id.clone(), name)
+}
+
+
+/// How long a reply's `Server-Timing` says `part` took, in ms.
+priv fn part_ms(r: fragment.e2e.api.Reply, part: str) -> Option<u64> needs { e2e.All } {
+    let value = r.headers.get("server-timing")?
+    for entry in value.split(", ") {
+        let said = "$part;dur="
+        if entry.starts_with(said) && nums.read_u64(entry[said.len()..]) is .Some(ms) { return .Some(ms) }
+    }
+    .None
+}
+
+/// The index of `name`'s life `incarnation` (its live one's, none named),
+/// as it holds: `{incarnation, index: {exists, ended, sources, chunks, held, …}}`.
+priv fn index_of(api: fragment.e2e.api.Api, name: str, incarnation: Option<i64>, hold: Option<bool>) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let extra = js.obj([])
+    if incarnation is .Some(i) {
+        js.put(mut extra, "incarnation", js.of(i))
+    }
+    if hold is .Some(h) {
+        js.put(mut extra, "hold", js.of(h))
+    }
+    let r = fragment.e2e.lanes.ledger.lever(api, name, "search-index", extra.clone())?
+    if !(r.status == 200) { fail base.oops("$name's search index: $r") }
+    r.body
+}
+
+/// Whether a life's index ended with nothing left in it.
+priv fn ended_empty(index: std.json.Value) -> bool {
+    js.at(js.at(index, "index"), "ended") == js.yes(true) && js.at(js.at(index, "index"), "sources") == js.of(0i64) && js.at(js.at(index, "index"), "chunks") == js.of(0i64)
+}
+
+// its gates restarted empty: a refused reader's first question goes on
+// and teaches the gate again, the next is refused
+priv fn search_ask(api: fragment.e2e.api.Api, refused: fragment.nip98.Keys, gated: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(refused, "POST", "/api/f/$gated/search", .Some(js.obj([("q", js.text("harbour lantern audit"))])))?
+}
+
+pub fn search(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("search", [fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Fakes]) {
+        return
+    }
+    let (owner, name) = checks(mut s, api)?
+    let (refused, refused_id, gated) = gate_checks(mut s, api)?
+    // ---- the node restarted holds what was written
+    s.stop()?
+    let api = s.start(false)?
+    let found = api.signed(owner, "POST", "/api/f/$name/search", .Some(js.obj([("q", js.text("ferry friday"))])))?
+    s.ok("the node restarted, what was written is searched still", found.status == 200 && js.at(js.nth(js.at(found.body, "results"), 0), "section") == js.text("t2"), found)
+    let first = search_ask(api, refused, gated)?
+    let taught = fragment.e2e.lanes.ledger.gate_hears(s, api, refused_id, "refused")
+    let next = search_ask(api, refused, gated)?
+    s.ok(
+        "the node restarted, its gates empty: a refused reader's first question goes on, the refusal heard beside it refuses the next, 402",
+        first.status == 200 && (taught || !s.one_isolate()) && next.status == 402,
+        js.obj([("first", js.of(first.status)), ("taught", js.of(taught)), ("next", js.of(next.body))]),
+    )
+    s.stop()?
+    let moved: Result<(), base.Oops> = match (try s.start_repinned()) {
+        .Ok(api) => (try moved_checks(mut s, api, owner, name)),
+        .Err(e) => Result<(), base.Oops>.Err(e),
+    }
+    s.stop()?
+    let private: Result<(), base.Oops> = match (try s.start_as_private_tier()) {
+        .Ok(api) => (try private_checks(mut s, api)),
+        .Err(e) => Result<(), base.Oops>.Err(e),
+    }
+    s.stop()?
+    s.start(false)?
+    moved?
+    private?
+}
+
+priv fn moved_checks_path(name: str, route: str) -> str {
+    "/api/f/$name/search$route"
+}
+
+/// On the node restarted with its embeddings in another space: `name`'s
+/// index, written in the space before, is searched by its words alone
+/// until a write empties it (a refused one too), and is written again.
+priv fn moved_checks(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) needs { e2e.All } fails { base.Oops } {
+    let before = api.signed(owner, "POST", moved_checks_path(name, ""), .Some(js.obj([("q", js.text("ferry friday"))])))?
+    let held = api.signed(owner, "GET", moved_checks_path(name, "/status"), .None)?
+    let stale = upsert("sessions/a.json", "r9", turns())
+    js.put(mut stale, "replaces", js.text("r2"))
+    let refused = api.signed(owner, "POST", moved_checks_path(name, "/upsert"), .Some(stale))?
+    let emptied = api.signed(owner, "GET", moved_checks_path(name, "/status"), .None)?
+    let nothing = api.signed(owner, "POST", moved_checks_path(name, ""), .Some(js.obj([("q", js.text("ferry friday"))])))?
+    let fresh = upsert("sessions/a.json", "r3", turns())
+    js.put(mut fresh, "replaces", js.text(""))
+    let calls = s.ai()?.calls().len()
+    let again = api.signed(owner, "POST", moved_checks_path(name, "/upsert"), .Some(fresh))?
+    let written: Vec<str> = seq.filter_map(seq.flat_map(embedding_calls(s, calls)?, { c => js.items(js.at(c.body, "text")) }), { t => t.as_str().map({ move x => "$x" }) })
+    let batches: Vec<u64> = embedding_calls(s, calls)?.map({ c => js.array(js.at(c.body, "text")).map_or(0u64, { move x => x.len() }) })
+    let calls = s.ai()?.calls().len()
+    let found = api.signed(owner, "POST", moved_checks_path(name, ""), .Some(js.obj([("q", js.text("harbour lantern audit"))])))?
+    let asked: Vec<std.json.Value> = embedding_calls(s, calls)?.map({ c => js.at(c.body, "text").clone() })
+    s.ok(
+        "embeddings moved to another space: the index of the space before answers by its words alone (semantic off); the first write in the new one empties it first, a compare-and-set it then refuses (409, naming none) included; questions find nothing until its sources are written again, then by words and meaning",
+        before.status == 200 && js.at(before.body, "semantic") == js.text("off") && js.at(js.nth(js.at(before.body, "results"), 0), "section") == js.text("t2") && js.nth(js.at(before.body, "results"), 0).get_view("semantic").is_none()
+            && (js.at(held.body, "sources").as_u64() is .Some(n) && n > 0) && js.at(held.body, "space").get_view("version").is_none()
+            && refused.status == 409 && js.at(refused.body, "error") == js.text("conflict") && js.at(refused.body, "current").is_null()
+            && js.at(emptied.body, "sources") == js.of(0i64) && js.at(emptied.body, "chunks") == js.of(0i64) && js.at(js.at(emptied.body, "space"), "version") == js.text("e2e-2")
+            && nothing.status == 200 && js.at(nothing.body, "results") == js.list([])
+            && again.status == 200 && js.at(again.body, "written") == js.yes(true)
+            && js.at(found.body, "semantic") == js.text("on") && js.at(js.nth(js.at(found.body, "results"), 0), "section") == js.text("t0") && js.at(js.nth(js.at(found.body, "results"), 0), "signals") == js.list([js.text("lexical"), js.text("semantic")]),
+        js.obj([
+            ("before", js.of(before.body)),
+            ("held", js.of(held.body)),
+            ("refused", js.of(refused.body)),
+            ("emptied", js.of(emptied.body)),
+            ("nothing", js.of(nothing.body)),
+            ("found", js.of(found.body)),
+        ]),
+    )
+    s.ok(
+        "a slot's task prefixes: each chunk is embedded after its document prefix, each question after its query prefix, and the index's space names both",
+        written.len() == 2 && written.all({ t => t.starts_with("search_document: ") }) && asked == [js.list([js.text("search_query: harbour lantern audit")])]
+            && js.at(js.at(emptied.body, "space"), "document_prefix") == js.text("search_document: ") && js.at(js.at(emptied.body, "space"), "query_prefix") == js.text("search_query: "),
+        js.obj([("written", js.of(written)), ("asked", js.of(asked)), ("space", js.of(js.at(emptied.body, "space")))]),
+    )
+    s.ok(
+        "a slot's model that takes one input a call is sent a write's chunks one a call",
+        again.status == 200 && batches == [1u64, 1],
+        js.obj([("batches", js.of(batches))]),
+    )
+
+}
+
+/// A fragment labelled `label`, made by `owner`, its index made by a
+/// first write: its name, and its life.
+priv fn life(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, label: str) -> (str, i64) needs { e2e.All } fails { base.Oops } {
+    let created = s.create(api, owner, label)?
+    let name = js.at(created, "name").as_str() ?? fail base.oops("its name")
+    let w = api.signed(owner, "POST", "/api/f/$name/search/upsert", .Some(upsert("notes/a.md", "r1", js.list([js.obj([("id", js.text("t0")), ("text", js.text("Person: the first life's note"))])]))))?
+    if !(w.status == 200) { fail base.oops("$name's first write: $w") }
+    let index = index_of(api, name, .None, .None)?
+    if !(js.at(js.at(index, "index"), "chunks") == js.of(1i64)) { fail base.oops("$name's index: ${e2e.said(index)}") }
+    ("$name", js.at(index, "incarnation").as_i64() ?? fail base.oops("its life"))
+}
+
+priv fn checks_path(name: str, route: str) -> str {
+    "/api/f/$name/search$route"
+}
+
+// ---- a write held at its embedding while its fragment is deleted and made again
+priv fn checks_late(text: str) -> std.json.Value needs { e2e.All } {
+    upsert("notes/b.md", "r1", js.list([js.obj([("id", js.text("t0")), ("text", js.of(text))])]))
+}
+
+priv fn checks_write(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, full: str, source: str, revision: str, n: u64) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let sections: Vec<std.json.Value> = [n for n in 0..n].map({ i => js.obj([("id", js.of("t$i")), ("text", js.of("Person: note $i of $revision"))]) })
+    api.signed(owner, "POST", "/api/f/$full/search/upsert", .Some(upsert(source, revision, js.of(sections))))?
+}
+
+priv fn checks_at(fenced: str, route: str) -> str {
+    "/api/f/$fenced/search$route"
+}
+
+priv fn checks_note(revision: str, fence: Option<u64>) -> std.json.Value {
+    let u = upsert("notes/f.md", revision, js.list([js.obj([("id", js.text("t0")), ("text", js.of("Person: the quartz ledger, $revision"))])]))
+    if fence is .Some(f) {
+        js.put(mut u, "fence", js.of(f))
+    }
+    u
+}
+
+priv fn checks_holds(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, fenced: str, revision: str) -> bool needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "POST", checks_at(fenced, ""), .Some(js.obj([("q", js.text("quartz ledger")), ("mode", js.text("lexical"))])))?
+    (js.array(js.at(r.body, "results")) is .Some(h) && h.any({ h => js.at(h, "source") == js.text("notes/f.md") && js.at(h, "revision") == js.of(revision) }))
+}
+
+priv fn checks_import(api: fragment.e2e.api.Api, home: str, root: str, s: fragment.e2e.Suite) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    s.cli_json(api, home, ["session", "import", root.clone(), "--json"])?
+}
+
+priv fn checks(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) -> (fragment.nip98.Keys, str) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(60)
+    let owner = api.person()?
+    let reader = api.person()?
+    let stranger = api.person()?
+    let created = s.create(api, owner, "searched")?
+    let name = "${(js.at(created, "name").as_str() ?? fail base.oops("its name"))}"
+    let r = api.share(name, api.identity(reader)?, "viewer")?
+    if !(r.status == 200) { fail base.oops("a viewer: $r") }
+    s.ai()?.clear_script()
+
+    // ---- a fragment that wrote nothing has no index: nothing found, nothing embedded
+    let calls = s.ai()?.calls().len()
+    let none = api.signed(reader, "POST", checks_path(name, ""), .Some(js.obj([("q", js.text("harbour lantern audit"))])))?
+    let status = api.signed(reader, "GET", checks_path(name, "/status"), .None)?
+    s.ok(
+        "a fragment that never wrote a source answers a search empty, indexed false, embedding nothing; its status says it holds nothing",
+        none.status == 200 && js.at(none.body, "indexed") == js.yes(false) && js.at(none.body, "results") == js.list([]) && embedded(s, calls)? == 0 && status.status == 200 && js.at(status.body, "exists") == js.yes(false),
+        js.obj([("found", js.of(none.body)), ("status", js.of(status.body))]),
+    )
+
+    // ---- an editor writes a source whole; a reader finds it, by words and by meaning
+    let calls = s.ai()?.calls().len()
+    let w = api.signed(owner, "POST", checks_path(name, "/upsert"), .Some(upsert("sessions/a.json", "r1", turns())))?
+    let wrote = embedded(s, calls)?
+    let calls = s.ai()?.calls().len()
+    let found = api.signed(reader, "POST", checks_path(name, ""), .Some(js.obj([("q", js.text("harbour lantern audit"))])))?
+    let asked = s.ai()?.calls()[calls..].any({ c => c.model == MODEL && js.at(c.body, "text") == js.list([js.text("harbour lantern audit")]) })
+    let hit = js.nth(js.at(found.body, "results"), 0)
+    let cosine = (js.at(js.at(hit, "semantic"), "cosine").as_f64() ?? f64.NAN)
+    let status = api.signed(reader, "GET", checks_path(name, "/status"), .None)?
+    s.ok(
+        "an editor's source is written whole, its sections embedded on the deployment's slot; a reader finds its section by its words and its meaning, the question embedded as theirs, with its location and its place in each leg; the answer names its space and scheme; its status counts it",
+        w.status == 200 && js.at(w.body, "written") == js.yes(true) && wrote == 2
+            && found.status == 200 && js.at(found.body, "semantic") == js.text("on") && js.at(found.body, "indexed") == js.yes(true)
+            && js.at(found.body, "scheme") == js.of(fragment.proto.search.SCHEME) && js.at(js.at(found.body, "space"), "model") == js.of(MODEL)
+            && js.at(hit, "source") == js.text("sessions/a.json") && js.at(hit, "section") == js.text("t0") && js.at(hit, "signals") == js.list([js.text("lexical"), js.text("semantic")]) && js.at(hit, "location") == js.obj([("from", js.of(0i64)), ("to", js.of(1i64))])
+            && js.at(js.at(hit, "lexical"), "rank") == js.of(1i64) && (js.at(js.at(hit, "lexical"), "bm25").as_f64() is .Some(b) && b > 0.0) && (js.at(js.at(hit, "semantic"), "rank").as_u64() is .Some(r) && r >= 1) && (cosine >= -1.01 && cosine <= 1.01)
+            && asked && js.at(status.body, "sources") == js.of(1i64) && js.at(status.body, "chunks") == js.of(2i64) && js.at(status.body, "semantic") == js.text("on") && status.body.get_view("ended").is_none(),
+        js.obj([
+            ("write", js.of(w.body)),
+            ("embedded", js.of(wrote)),
+            ("found", js.of(found.body)),
+            ("status", js.of(status.body)),
+        ]),
+    )
+
+    // ---- its answer says what it waited on, by part: names and durations only
+    let lexical = api.signed(reader, "POST", checks_path(name, ""), .Some(js.obj([("q", js.text("harbour lantern audit")), ("mode", js.text("lexical"))])))?
+    s.ok(
+        "a search's answer says what it waited on in `Server-Timing`, names and durations only: by meaning, the gate, the embedding and the index; by words, the index alone",
+        timed_parts(found) == .Some(["embed", "gate", "index"]) && timed_parts(lexical) == .Some(["index"]),
+        js.obj([
+            ("meaning", js.of(found.headers.get("server-timing"))),
+            ("words", js.of(lexical.headers.get("server-timing"))),
+        ]),
+    )
+
+    // ---- the index's int8 dot product is Wasm SIMD's, and agrees with the scalar one
+    let index = index_of(api, name, .None, .None)?
+    s.ok(
+        "the cell is built for Wasm SIMD, and its index's int8 dot product (SIMD's) agrees with the scalar one, in the Wasm a deploy ships",
+        js.at(js.at(js.at(index, "index"), "simd"), "built") == js.yes(true) && js.at(js.at(js.at(index, "index"), "simd"), "agrees") == js.yes(true),
+        index,
+    )
+
+    // ---- a replay writes and embeds nothing; a grown source embeds only its new turn
+    let calls = s.ai()?.calls().len()
+    let again = api.signed(owner, "POST", checks_path(name, "/upsert"), .Some(upsert("sessions/a.json", "r1", turns())))?
+    let grown = turns()
+    if !js.push(mut grown, js.obj([("id", js.text("t2")), ("text", js.text("Person: book the ferry for friday"))])) { fail base.oops("turns") }
+    let more = api.signed(owner, "POST", checks_path(name, "/upsert"), .Some(upsert("sessions/a.json", "r2", grown.clone())))?
+    s.ok(
+        "the same revision again writes nothing and embeds nothing; a grown source embeds its new turn alone, its others' vectors the index's own",
+        again.status == 200 && js.at(again.body, "written") == js.yes(false) && more.status == 200 && js.at(more.body, "written") == js.yes(true) && embedded(s, calls)? == 1,
+        js.obj([("again", js.of(again.body)), ("more", js.of(more.body)), ("embedded", js.of(embedded(s, calls)?))]),
+    )
+
+    // ---- a stale write is refused, naming the revision it is not
+    let stale = upsert("sessions/a.json", "r1", turns())
+    js.put(mut stale, "replaces", js.text("r0"))
+    let r = api.signed(owner, "POST", checks_path(name, "/upsert"), .Some(stale))?
+    s.ok("a write that replaces a revision the source has not is 409 conflict, naming the one it has", r.status == 409 && js.at(r.body, "error") == js.text("conflict") && js.at(r.body, "current") == js.text("r2"), r)
+
+    // ---- the embeddings model's rate limit: the write says how long to wait; a question goes on by words
+    s.ai()?.fail_next([429])
+    let limited = api.signed(owner, "POST", checks_path(name, "/upsert"), .Some(upsert("sessions/r.json", "r1", js.list([js.obj([("id", js.text("t0")), ("text", js.text("Person: the rate-limited note"))])]))))?
+    let again = api.signed(owner, "POST", checks_path(name, "/upsert"), .Some(upsert("sessions/r.json", "r1", js.list([js.obj([("id", js.text("t0")), ("text", js.text("Person: the rate-limited note"))])]))))?
+    s.ai()?.fail_next([429])
+    let asked = api.signed(owner, "POST", checks_path(name, ""), .Some(js.obj([("q", js.text("harbour lantern audit"))])))?
+    s.ok(
+        "a write its embeddings model rate-limits is refused 429 rate_limited, saying how long to wait (retry_after_ms, the model's own or 60 s, and Retry-After), and written when sent again; a question it rate-limits is answered by its words",
+        limited.status == 429 && js.at(limited.body, "error") == js.text("rate_limited") && js.at(limited.body, "retry_after_ms") == js.of(fragment.core.embed.RETRY_AFTER_DEFAULT_MS)
+            && limited.header("retry-after") == "60" && again.status == 200 && js.at(again.body, "written") == js.yes(true)
+            && asked.status == 200 && js.at(asked.body, "semantic") == js.text("off") && js.at(js.nth(js.at(asked.body, "results"), 0), "section") == js.text("t0"),
+        js.obj([
+            ("limited", js.of(limited.body)),
+            ("again", js.of(again.body)),
+            ("asked", js.of(js.at(asked.body, "semantic"))),
+        ]),
+    )
+    // gone again: the checks after count this fragment's sources
+    let gone = api.signed(owner, "POST", checks_path(name, "/delete"), .Some(js.obj([("source", js.text("sessions/r.json"))])))?
+    if !(gone.status == 200 && js.at(gone.body, "deleted") == js.yes(true)) { fail base.oops("the rate-limited source's delete: $gone") }
+
+    // ---- limits, before anything is embedded or sent
+    let calls = s.ai()?.calls().len()
+    let refused: Vec<(bool, u16, str)> = []
+    let many: Vec<std.json.Value> = [n for n in 0..=fragment.proto.search.SECTIONS_MAX].map({ i => js.obj([("id", js.of("t$i")), ("text", js.text("x"))]) })
+    let bodies: Vec<(std.json.Value, u16, str)> = [
+        (upsert("sessions/b.json", "r1", js.of(many)), 400, "2000 sections"),
+        (upsert("sessions/b.json", "r1", js.list([js.obj([("id", js.text("t0")), ("text", js.of(std.text.repeat("x", 8001)))])])), 400, "past 8000"),
+        (upsert("", "r1", turns()), 400, "source is named"),
+        (js.obj([("source", js.text("s")), ("revision", js.text("r")), ("sections", js.list([])), ("order", js.of(1i64))]), 400, "unknown field"),
+        (upsert("sessions/b.json", "r1", js.list([js.obj([("id", js.text("t0")), ("text", js.of(std.text.repeat("x", 4 * 1024 * 1024)))])])), 413, ""),
+    ]
+    for (body, status, why) in bodies {
+        let r = api.signed(owner, "POST", checks_path(name, "/upsert"), .Some(body.clone()))?
+        refused.push((r.status == status && r.message().contains(why), r.status, base.first_chars(r.message(), 120)))
+    }
+    s.ok(
+        "too many sections, a section past 8,000 characters, no source, a field the API does not know, and a body past 4 MiB are refused, saying why, nothing embedded",
+        refused.all({ pair => let (ok, _, _) = pair; ok }) && embedded(s, calls)? == 0,
+        "${e2e.debug(refused)}",
+    )
+
+    // ---- who may: a viewer reads only, a stranger nothing, a member removed nothing more
+    let viewer_writes = api.signed(reader, "POST", checks_path(name, "/upsert"), .Some(upsert("sessions/c.json", "r1", turns())))?
+    let stranger_reads = api.signed(stranger, "POST", checks_path(name, ""), .Some(js.obj([("q", js.text("lantern"))])))?
+    let gone = api.signed(owner, "DELETE", "/api/f/$name/members/${api.identity(reader)?}", .None)?
+    let removed_reads = api.signed(reader, "POST", checks_path(name, ""), .Some(js.obj([("q", js.text("lantern"))])))?
+    s.ok(
+        "a viewer may search but not write (403); a stranger may not search (403); a member removed searches no more",
+        viewer_writes.status == 403 && stranger_reads.status == 403 && gone.status == 200 && removed_reads.status == 403,
+        js.obj([
+            ("viewer_writes", js.of(viewer_writes.status)),
+            ("stranger_reads", js.of(stranger_reads.status)),
+            ("removed", js.of(gone.status)),
+            ("removed_reads", js.of(removed_reads.status)),
+        ]),
+    )
+
+    // ---- a push that deletes a source's file forgets the source, there and in its sources
+    s.commit(created, [("sessions/d.json", .Some(b"{}"))])?
+    let d = api.signed(owner, "POST", checks_path(name, "/upsert"), .Some(upsert("sessions/d.json", "r1", js.list([js.obj([("id", js.text("t0")), ("text", js.text("Person: the zebra crossing permit"))])]))))?
+    let held = api.signed(owner, "POST", checks_path(name, ""), .Some(js.obj([("q", js.text("zebra permit"))])))?
+    s.commit(created, [("sessions/d.json", .None)])?
+    let forgotten = s.eventually(wait, { =>
+        let found = (try api.signed(owner, "POST", checks_path(name, ""), .Some(js.obj([("q", js.text("zebra permit")), ("mode", js.text("lexical"))])))).ok()
+        let sources = (try api.signed(owner, "GET", checks_path(name, "/sources?limit=1000"), .None)).ok()
+        let status = (try api.signed(owner, "GET", checks_path(name, "/status"), .None)).ok()
+        (found is .Some(f) && (js.array(js.at(f.body, "results")) is .Some(r) && r.all({ h => js.at(h, "source") != js.text("sessions/d.json") })))
+            && (sources is .Some(x) && (js.array(js.at(x.body, "sources")) is .Some(r) && r.all({ h => js.at(h, "source") != js.text("sessions/d.json") })))
+            && (status is .Some(x) && js.at(x.body, "forgetting") == js.of(0i64) && js.at(x.body, "sources") == js.of(1i64))
+    })
+    s.ok(
+        "a push that deletes a source's file forgets the source: gone from search, from its sources and from the index, with no write of the app's",
+        d.status == 200 && js.at(js.nth(js.at(held.body, "results"), 0), "source") == js.text("sessions/d.json") && forgotten,
+        js.obj([("held", js.of(held.body))]),
+    )
+
+    // ---- a forget the index's outage held back goes before its source's next write
+    let e = upsert("sessions/e.json", "r1", js.list([js.obj([("id", js.text("t0")), ("text", js.text("Person: the walrus ledger"))])]))
+    s.commit(created, [("sessions/e.json", .Some(b"{}"))])?
+    let first = api.signed(owner, "POST", checks_path(name, "/upsert"), .Some(e))?
+    // its next two calls into the index fail: the forget's, and the read's
+    let out = fragment.e2e.lanes.ledger.lever(api, name, "fail-search-index", js.obj([("times", js.of(2i64))]))?
+    s.commit(created, [("sessions/e.json", .None)])?
+    let down = api.signed(owner, "GET", checks_path(name, "/sources"), .None)?
+    let restored = upsert("sessions/e.json", "r2", js.list([js.obj([("id", js.text("t0")), ("text", js.text("Person: the walrus ledger, restored"))])]))
+    let back = api.signed(owner, "POST", checks_path(name, "/upsert"), .Some(restored))?
+    let found = api.signed(owner, "POST", checks_path(name, ""), .Some(js.obj([("q", js.text("walrus ledger")), ("mode", js.text("lexical"))])))?
+    let status = api.signed(owner, "GET", checks_path(name, "/status"), .None)?
+    s.ok(
+        "a forget the index's outage held back is sent before its source's next write: written again during its retry's wait, the source is found at once, and nothing is left to forget it",
+        first.status == 200 && out.status == 200 && down.status != 200 && back.status == 200 && js.at(back.body, "written") == js.yes(true)
+            && js.at(js.nth(js.at(found.body, "results"), 0), "source") == js.text("sessions/e.json") && js.at(js.nth(js.at(found.body, "results"), 0), "revision") == js.text("r2") && js.at(status.body, "forgetting") == js.of(0i64),
+        js.obj([
+            ("down", js.of(down.status)),
+            ("back", js.of(back.body)),
+            ("found", js.of(found.body)),
+            ("status", js.of(status.body)),
+        ]),
+    )
+
+    // ---- more forgets than a pass sends: the last source's next write stays
+    let notes: Vec<str> = ["notes/n${base.fmt(i, "03")}.md" for i in 0u64..101]
+    s.commit(created, notes.map({ p => (p.clone(), Option<Vec<u8>>.Some(std.bytes.of_str("x"))) }))?
+    for p in notes {
+        let r = api.signed(owner, "POST", checks_path(name, "/upsert"), .Some(upsert(p, "r1", js.list([js.obj([("id", js.text("t0")), ("text", js.text("Person: a numbered note"))])]))))?
+        if !(r.status == 200) { fail base.oops("$p: $r") }
+    }
+    s.commit(created, notes.map({ p => (p.clone(), Option<Vec<u8>>.None) }))?
+    let last = notes[100].clone()
+    let again = api.signed(owner, "POST", checks_path(name, "/upsert"), .Some(upsert(last, "r2", js.list([js.obj([("id", js.text("t0")), ("text", js.text("Person: the last note, written again"))])]))))?
+    let settled = s.eventually(wait, { => ((try api.signed(owner, "GET", checks_path(name, "/status"), .None)) is .Ok(r) && js.at(r.body, "forgetting") == js.of(0i64)) })
+    let listed = api.signed(owner, "GET", checks_path(name, "/sources?limit=1000"), .None)?
+    let kept: Vec<str> = seq.filter_map(js.items(js.at(listed.body, "sources")), { x => js.at(x, "source").as_str() }).filter({ x => x.starts_with("notes/") })
+    s.ok(
+        "101 files deleted in one push, more than a pass forgets: the last one's source, written again after, stays; the other 100 are forgotten",
+        again.status == 200 && settled && kept == [last],
+        js.obj([("again", js.of(again.body)), ("kept", js.of(kept))]),
+    )
+
+    let (a, life_a) = life(s, api, owner, "search-life-a")?
+    s.ai()?.hold_embeddings()
+    let calls = s.ai()?.calls().len()
+    let ai = s.ai()?
+    let (wrote, waiting, deleted, ended, remade) = scope {
+        let wrote = fork { api.signed(owner, "POST", "/api/f/$a/search/upsert", .Some(checks_late("Person: the late wombat")))? }
+        let waiting = s.eventually(wait, { => texts_of(ai, calls) > 0 })
+        let deleted = try api.signed(owner, "DELETE", "/api/f/$a", .None)
+        let ended = s.eventually(wait, { => ((try index_of(api, a, .Some(life_a), .None)) is .Ok(i) && ended_empty(i)) })
+        let remade = try s.create(api, owner, a)
+        ai.release_embeddings()
+        (std.tasks.Task.join(move wrote), waiting, deleted, ended, remade)
+    }
+    s.ai()?.release_embeddings()
+    let (wrote, deleted, remade) = (wrote?, deleted?, remade?)
+    let old = index_of(api, a, .Some(life_a), .None)?
+    let now = api.signed(owner, "GET", "/api/f/$a/search/status", .None)?
+    s.ok(
+        "a write held at its embedding while its fragment is deleted and made again under its name writes nothing: refused 404, the ended life's index ended and empty for good, the new life's empty",
+        waiting && deleted.status == 200 && ended && js.at(remade, "name") == js.of(a) && wrote.status == 404 && ended_empty(old) && now.status == 200 && js.at(now.body, "exists") == js.yes(false),
+        js.obj([("wrote", js.of(wrote.body)), ("old", js.of(old)), ("now", js.of(now.body))]),
+    )
+
+    // ---- a write held at the index itself while its fragment is deleted and made again
+    let (b, life_b) = life(s, api, owner, "search-life-b")?
+    index_of(api, b, .None, .Some(true))?
+    let (wrote, held, deleted, ended, remade, released) = scope {
+        let wrote = fork { api.signed(owner, "POST", "/api/f/$b/search/upsert", .Some(checks_late("Person: the held pangolin")))? }
+        let held = s.eventually(wait, { => ((try index_of(api, b, .Some(life_b), .None)) is .Ok(i) && js.at(js.at(i, "index"), "held") == js.of(1i64)) })
+        let deleted = try api.signed(owner, "DELETE", "/api/f/$b", .None)
+        let ended = s.eventually(wait, { => ((try index_of(api, b, .Some(life_b), .None)) is .Ok(i) && ended_empty(i)) })
+        let remade = try s.create(api, owner, b)
+        let released = try index_of(api, b, .Some(life_b), .Some(false))
+        (std.tasks.Task.join(move wrote), held, deleted, ended, remade, released)
+    }
+    let (wrote, deleted, remade, released) = (wrote?, deleted?, remade?, released?)
+    let old = index_of(api, b, .Some(life_b), .None)?
+    let now = api.signed(owner, "GET", "/api/f/$b/search/status", .None)?
+    let found = api.signed(owner, "POST", "/api/f/$b/search", .Some(js.obj([("q", js.text("pangolin"))])))?
+    s.ok(
+        "a write the cell sent that its index takes only after the fragment was deleted and made again lands on an ended index: refused, nothing written to it, the new life's index empty",
+        held && deleted.status == 200 && ended && js.at(remade, "name") == js.of(b) && js.at(js.at(released, "index"), "held") == js.of(1i64) && wrote.status == 404
+            && ended_empty(old) && js.at(now.body, "exists") == js.yes(false) && js.at(found.body, "results") == js.list([]) && js.at(found.body, "indexed") == js.yes(false),
+        js.obj([("wrote", js.of(wrote.body)), ("old", js.of(old)), ("now", js.of(now.body)), ("found", js.of(found.body))]),
+    )
+
+    // ---- an index holds up to its cap; a source written again at capacity counts once
+    let created_full = s.create(api, owner, "search-full")?
+    let full = "${(js.at(created_full, "name").as_str() ?? fail base.oops("its name"))}"
+    let first = checks_write(api, owner, full, "notes/a.md", "r1", 1)?
+    let capped = fragment.e2e.lanes.ledger.lever(api, full, "search-index", js.obj([("chunks_max", js.of(3i64))]))?
+    let at_cap = checks_write(api, owner, full, "notes/b.md", "r1", 2)?
+    let past = checks_write(api, owner, full, "notes/c.md", "r1", 1)?
+    let same_size = checks_write(api, owner, full, "notes/b.md", "r2", 2)?
+    let larger = checks_write(api, owner, full, "notes/b.md", "r3", 3)?
+    let status = api.signed(owner, "GET", "/api/f/$full/search/status", .None)?
+    let listed = api.signed(owner, "GET", "/api/f/$full/search/sources", .None)?
+    let revisions: Vec<(str, str)> = (js.items(js.at(listed.body, "sources")).map({ x => ("${(js.at(x, "source").as_str() ?? "")}", "${(js.at(x, "revision").as_str() ?? "")}") }))
+    s.ok(
+        "an index takes writes up to its cap (lowered to 3 chunks here) and refuses one past it, 507 storage_full, holding what it held; a source written again at capacity counts once: as large it is taken, larger refused, its revision before kept",
+        first.status == 200 && capped.status == 200 && at_cap.status == 200 && past.status == 507 && js.at(past.body, "error") == js.text("storage_full")
+            && same_size.status == 200 && larger.status == 507 && js.at(status.body, "chunks") == js.of(3i64) && js.at(status.body, "chunks_max") == js.of(3i64)
+            && revisions == [("notes/a.md", "r1"), ("notes/b.md", "r2")],
+        js.obj([
+            ("past", js.of(past.body)),
+            ("larger", js.of(larger.body)),
+            ("status", js.of(status.body)),
+            ("sources", js.twos(revisions)),
+        ]),
+    )
+
+    // ---- a fence: a writer's stale work never lands over its newer
+    let (fenced, _) = life(s, api, owner, "fenced")?
+    let written = api.signed(owner, "POST", checks_at(fenced, "/upsert"), .Some(checks_note("r5", .Some(5))))?
+    let deleted = api.signed(owner, "POST", checks_at(fenced, "/delete"), .Some(js.obj([("source", js.text("notes/f.md")), ("fence", js.of(6i64))])))?
+    let stale_write = api.signed(owner, "POST", checks_at(fenced, "/upsert"), .Some(checks_note("r4", .Some(4))))?
+    let still_gone = !checks_holds(api, owner, fenced, "r4")? && !checks_holds(api, owner, fenced, "r5")?
+    s.ok(
+        "a fenced write below the fence of a newer delete is refused (409 naming the fence): the deleted source stays gone",
+        written.status == 200 && deleted.status == 200 && js.at(deleted.body, "deleted") == js.yes(true)
+            && stale_write.status == 409 && js.at(stale_write.body, "error") == js.text("conflict") && js.at(stale_write.body, "fence") == js.of(6i64) && still_gone,
+        js.obj([("deleted", js.of(deleted.body)), ("stale", js.of(stale_write.body))]),
+    )
+    let newer = api.signed(owner, "POST", checks_at(fenced, "/upsert"), .Some(checks_note("r7", .Some(7))))?
+    let stale_delete = api.signed(owner, "POST", checks_at(fenced, "/delete"), .Some(js.obj([("source", js.text("notes/f.md")), ("fence", js.of(6i64))])))?
+    let replayed = api.signed(owner, "POST", checks_at(fenced, "/upsert"), .Some(checks_note("r7", .Some(7))))?
+    s.ok(
+        "a fenced delete below the fence of a newer write is refused, the source kept; the same fence again is taken (a replay writes nothing)",
+        newer.status == 200 && stale_delete.status == 409 && js.at(stale_delete.body, "fence") == js.of(7i64) && checks_holds(api, owner, fenced, "r7")?
+            && replayed.status == 200 && js.at(replayed.body, "written") == js.yes(false),
+        js.obj([("stale", js.of(stale_delete.body)), ("replayed", js.of(replayed.body))]),
+    )
+    let unfenced = api.signed(owner, "POST", checks_at(fenced, "/upsert"), .Some(checks_note("r8", .None)))?
+    let then_fenced = api.signed(owner, "POST", checks_at(fenced, "/upsert"), .Some(checks_note("r9", .Some(7))))?
+    let too_high = api.signed(owner, "POST", checks_at(fenced, "/upsert"), .Some(checks_note("r10", .Some(1 << 53))))?
+    s.ok(
+        "a writer that sends no fence is never refused for one and moves none (a fence of 7 is taken after it); a fence past 2^53 - 1 is refused (400)",
+        unfenced.status == 200 && js.at(unfenced.body, "written") == js.yes(true) && then_fenced.status == 200 && checks_holds(api, owner, fenced, "r9")? && too_high.status == 400,
+        js.obj([("unfenced", js.of(unfenced.body)), ("then", js.of(then_fenced.body)), ("too_high", js.of(too_high.body))]),
+    )
+
+    // ---- a deleted fragment's index is ended with it, its rows gone
+    let (doomed, life_d) = life(s, api, owner, "doomed")?
+    let w = api.signed(owner, "POST", "/api/f/$doomed/search/upsert", .Some(upsert("sessions/a.json", "r1", turns())))?
+    let deleted = api.signed(owner, "DELETE", "/api/f/$doomed", .None)?
+    let dropped = s.eventually(wait, { => ((try index_of(api, doomed, .Some(life_d), .None)) is .Ok(i) && ended_empty(i)) })
+    s.ok("a deleted fragment's index is ended with its other data, its sources and chunks gone", w.status == 200 && deleted.status == 200 && dropped, js.obj([("write", js.of(w.body))]))
+
+    // ---- a Session Archive's import writes its search (cli/src/session/search.rs)
+    let home = s.dir("search-archive-home")?
+    s.login(api, home)?
+    let person = s.cli_keys(home) ?? fail base.oops("the CLI logged in")
+    let root = s.dir("search-archive-export")?
+    fragment.e2e.lanes.sessions.export(root)?
+    let first = checks_import(api, home, root, s)?
+    let archive = "${(js.at(first, "archive").as_str() ?? "")}"
+    let found = api.signed(person, "POST", "/api/f/$archive/search", .Some(js.obj([("q", js.text("plant beans"))])))?
+    let again = checks_import(api, home, root, s)?
+    s.ok(
+        "an import writes its archive's search, each conversation it keeps a source of its turns, which its person finds by their words; the same import again writes nothing",
+        js.at(js.at(first, "search"), "state") == js.text("written") && js.at(js.at(first, "search"), "written") == js.of(3i64) && js.at(js.at(first, "search"), "refused_count") == js.of(0i64)
+            && found.status == 200 && js.at(js.nth(js.at(found.body, "results"), 0), "source") == js.text("sessions/hermes-e2e_beans.json")
+            && js.at(js.at(again, "search"), "state") == js.text("written") && js.at(js.at(again, "search"), "written") == js.of(0i64) && js.at(js.at(again, "search"), "unchanged") == js.of(3i64),
+        js.obj([
+            ("first", js.of(js.at(first, "search"))),
+            ("found", js.of(js.nth(js.at(found.body, "results"), 0))),
+            ("again", js.of(js.at(again, "search"))),
+        ]),
+    )
+    (owner, name)
+}
+
+/// On a node whose tiers are private, with no private embeddings slot: by
+/// words alone, nothing sent to a model.
+priv fn private_checks(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let owner = api.person()?
+    let created = s.create(api, owner, "private-search")?
+    let name = "${(js.at(created, "name").as_str() ?? fail base.oops("its name"))}"
+    let calls = s.ai()?.calls().len()
+    let w = api.signed(owner, "POST", "/api/f/$name/search/upsert", .Some(upsert("sessions/a.json", "r1", turns())))?
+    let found = api.signed(owner, "POST", "/api/f/$name/search", .Some(js.obj([("q", js.text("harbour lantern"))])))?
+    let embeds = embedding_calls(s, calls)?.len()
+    let hit = js.nth(js.at(found.body, "results"), 0)
+    s.ok(
+        "a deployment whose tiers are private and whose embeddings slot is not indexes and searches by words alone: written, found, semantic off, no space or scheme, nothing sent to embed",
+        w.status == 200 && found.status == 200 && js.at(found.body, "semantic") == js.text("off") && found.body.get_view("space").is_none() && found.body.get_view("scheme").is_none()
+            && js.at(hit, "signals") == js.list([js.text("lexical")]) && hit.get_view("semantic").is_none() && js.at(js.at(hit, "lexical"), "rank") == js.of(1i64) && embeds == 0,
+        js.obj([("write", js.of(w.body)), ("found", js.of(found.body)), ("embeds", js.of(embeds))]),
+    )
+
+}

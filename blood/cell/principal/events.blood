@@ -1,0 +1,16 @@
+/// A person's object: what the runtime asks it (`impl DurableObject` in Rust), and
+/// what goes on after its answers.
+namespace fragment.cell.principal
+
+/// The one place it hears its events (docs: `worker.serve`). Each event is
+/// an activation of its own, as each call of Rust's handlers is.
+pub fn PrincipalCell.on(me: PrincipalCell, move ev: worker.Event) -> worker.Answer needs { worker.Host } fails { base.Oops } {
+    match move ev {
+        .Fetch { req, env: _, ctx: _ } => .Response(me.fetch(req)?),
+        .Alarm { .. } => { let _rung = me.alarm()?; .Done }
+        .Message { ws, message } => { me.websocket_message(ws, message)?; .Done }
+        .Closed { ws, code, reason, was_clean } => { me.websocket_close(ws, code.to_u64(), reason, was_clean)?; .Done }
+        .Errored { ws, error } => { me.websocket_error(ws, error.oops())?; .Done }
+        _ => fail base.oops("an event a person's object does not know"),
+    }
+}

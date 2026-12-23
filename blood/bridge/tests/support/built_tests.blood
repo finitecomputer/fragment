@@ -1,0 +1,58 @@
+/// The programs the tests run beside the bridge, built when a test first
+/// wants one: Cargo builds a package's programs before its tests and says
+/// where (`CARGO_BIN_EXE_fake-claude`); `blood test` builds none.
+namespace fragment.bridge.tests.support.built
+
+/// The program by that name, as Cargo names it: built once, and again when
+/// something it is made of changed. `FRAGMENT_BRIDGE_BINS`: a folder that
+/// holds them built already.
+pub fn program(name: str) -> str needs { bridge.All } {
+    if os.env("FRAGMENT_BRIDGE_BINS") is .Some(dir) {
+        return paths.join(dir, name)
+    }
+    let entry = match name {
+        "fake-claude" => "fragment.bridge.tests.support.fake_claude.main",
+        "fake-codex" => "fragment.bridge.tests.support.fake_codex.main",
+        "fake-agy" => "fragment.bridge.tests.support.fake_agy.main",
+        "fragment-bridge" => "fragment.bridge.main",
+        _ => os.broken<str>("no program $name"),
+    }
+    // a checkout's own: two of them may run their tests at once
+    let here = os.sure((try files.canonicalize(".")), "the workspace")
+    let dir = paths.join(paths.join(os.temp_dir(), "bridge-tests-bin"), here.replace("/", "-"))
+    os.sure((try files.create_dir_all(dir)), "the programs' folder")
+    // one test builds it, whichever comes first, and the others wait: one
+    // build at a time, whatever it makes (a newer one ends an older of the
+    // same workspace: "source was superseded by a newer owner")
+    let one = os.sure((try files.Open { write: true, create: true, ..files.how() }.open(paths.join(dir, "build.lock"))), "the program's lock")
+    os.sure((try one.lock()), "the program's lock")
+    let bin = paths.join(dir, name)
+    let since = (try files.metadata(bin)).ok().map({ move m => m.modified })
+    if since.is_none() || newest("bridge") > (since ?? 0) {
+        let made = paths.join(dir, "$name.new")
+        let r = os.sure((try proc.Command.new("blood").args(["build", entry.clone(), "-o", made.clone()]).output()), "blood build starts")
+        if !r.status.success() {
+            os.broken<()>("blood build $entry: ${std.text.from_utf8_lossy(r.stderr)}")
+        }
+        os.sure((try files.rename(made, bin)), "the program put where it goes")
+    }
+    one.close()
+    bin
+}
+
+/// When the last of a folder's own files changed that make the programs
+/// (its tests aside).
+priv fn newest(dir: str) -> i64 needs { bridge.All } {
+    let last = 0i64
+    for e in os.sure((try files.read_dir(dir)), "the package's files") {
+        let at = if e.kind == .Dir {
+            if e.name == "tests" || e.name.starts_with(".") { 0i64 } else { newest(e.path) }
+        } else if e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") {
+            (try files.metadata(e.path)).ok().map({ move m => m.modified }) ?? 0
+        } else {
+            0i64
+        }
+        last = std.num.max(last, at)
+    }
+    last
+}

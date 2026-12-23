@@ -1,0 +1,21 @@
+/// A node started from VS Code's JavaScript Debug Terminal. Its
+/// `VSCODE_INSPECTOR_OPTIONS` turns wrangler's inspector off, and with it
+/// the only lines that name the runtime's address (front.blood). The node
+/// keeps the variable from wrangler, so the node starts, and its front door
+/// follows a reload to the runtime's new address.
+///
+/// The variable is set for a whole process, so this is a program of its own
+/// (programs/debug_terminal.blood). It boots wrangler dev on the pinned
+/// Node, so it runs by name (`fragment.devstack.asked`).
+namespace fragment.devstack.debug_terminal
+
+@tag("tools")
+test "a node starts and reloads from vs codes debug terminal" {
+    provide { os.Host } {
+        fragment.devstack.asked()
+        // as VS Code's JavaScript Debug Terminal leaves it for every process
+        let out = proc.Command.new(fragment.devstack.child_program()).arg("debug-terminal").env("VSCODE_INSPECTOR_OPTIONS", "{}").output()?
+        let said = "${std.text.from_utf8_lossy(out.stdout)}${std.text.from_utf8_lossy(out.stderr)}"
+        fragment.devstack.holds(out.status.success() && said.contains("reloaded\n"), said)
+    }
+}

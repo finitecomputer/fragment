@@ -1,0 +1,141 @@
+/// Where a request goes: its URL, the headers reqwest gives it, and what a
+/// redirect makes of it (tower-http's `FollowRedirect`). Nothing here waits.
+namespace http
+
+struct Trip {
+    method: str,
+    url: std.url.Url,
+    /// All but `referer` and `host`, which each hop has its own of.
+    headers: Headers,
+    referer: Option<str>,
+    /// The URL that was asked for, for what is said of it.
+    asked: str,
+    address: Option<std.sys.SocketAddr>,
+    until: u64,
+    call_ns: Option<u64>,
+}
+
+/// reqwest's `Error`: `says` with the URL it is about, and its sources.
+fn about(why: Why, says: str, url: str, cause: str) -> Error {
+    Error { why, says: "$says for url ($url)", cause: cause.clone() }
+}
+
+fn Trip.new(a: Ask, o: Options) -> Trip needs { task.All } fails { Error } {
+    let url = std.url.parse(a.url) catch { _ => {
+        let cause = if a.url.contains(":") { "invalid URL" } else { "relative URL without a base" }
+        fail Error { why: .Malformed, says: "builder error", cause }
+    } }
+    let h = headers()
+    if !url.userinfo.is_empty() {
+        h.add("authorization", basic(url))
+    }
+    for (name, value) in a.headers.all {
+        h.add(name, value)
+    }
+    if !headers_ok(h) || !is_method(a.method) {
+        fail Error { why: .Malformed, says: "builder error", cause: "failed to parse header value" }
+    }
+    if !o.bare && !h.has("accept") {
+        h.add("accept", "*/*")
+    }
+    if o.user_agent is .Some(name) && !h.has("user-agent") {
+        h.add("user-agent", name)
+    }
+    allowed(url, o)?
+    let limit = if a.limit_ns.is_some() { a.limit_ns } else { o.limit_ns }
+    let until = if limit is .Some(ns) { clock.after(ns) } else { clock.NEVER }
+    Trip { method: a.method.clone(), asked: url_text(url, true), url, headers: h, referer: .None, address: a.address, until, call_ns: if a.call_ns.is_some() { a.call_ns } else { o.call_ns } }
+}
+
+/// `basic_auth` of the name and password in `url`.
+priv fn basic(url: std.url.Url) -> str {
+    let both = ""
+    let _ = try std.url.decode_component(url.username().to_owned(), mut both)
+    both.push(":")
+    let _ = try std.url.decode_component(url.password().to_owned(), mut both)
+    "Basic ${base64.encode(std.bytes.of_str(both))}"
+}
+
+priv fn is_method(m: str) -> bool {
+    !m.is_empty() && std.slice.all(std.bytes.of_str(m), { c => is_token(c) })
+}
+
+fn allowed(url: std.url.Url, o: Options) fails { Error } {
+    if url.scheme == "https" || (url.scheme == "http" && !o.https_only) {
+        return
+    }
+    fail about(.Malformed, "builder error", url_text(url, true), "URL scheme is not allowed")
+}
+
+/// `url` without its name and password; its fragment only on request.
+fn url_text(url: std.url.Url, fragment: bool) -> str {
+    let out = if url.host.is_empty() { url.text.clone() } else { "${url.scheme}://${authority(url)}${target_of(url)}" }
+    if fragment && !url.host.is_empty() && url.fragment is .Some(f) { "$out#$f" } else { out }
+}
+
+/// `host`, and `:port` when it is not its scheme's.
+fn authority(url: std.url.Url) -> str {
+    if url.port is .Some(p) { "${url.host}:$p" } else { url.host.clone() }
+}
+
+fn port_of(url: std.url.Url) -> u16 {
+    url.port ?? (if url.scheme == "https" { 443 } else { 80 })
+}
+
+/// What its request line asks for.
+fn target_of(url: std.url.Url) -> str {
+    if url.query is .Some(q) { "${url.path}?$q" } else { url.path.clone() }
+}
+
+/// Whom a kept connection must go to.
+fn Trip.peer(t: Trip) -> str {
+    let to = "${t.url.scheme}://${t.url.host}:${port_of(t.url)}"
+    if t.address is .Some(at) { "$to@${at.text()}" } else { to }
+}
+
+/// The headers of this hop, in reqwest's order.
+fn Trip.sent(t: Trip) -> Headers {
+    let h = t.headers.clone()
+    if t.referer is .Some(r) {
+        h.set("referer", r)
+    }
+    if !h.has("host") {
+        h.add("host", authority(t.url))
+    }
+    h
+}
+
+/// Where an answer sends it on to, and whether its body goes too: None when
+/// the answer is the answer. A `streamed` body cannot be sent again.
+fn Trip.onward(t: Trip, status: u16, answered: Headers, streamed: bool) -> Option<(std.url.Url, bool)> {
+    let bare = status == 303 || ((status == 301 || status == 302) && t.method == "POST")
+    if !(bare || status == 301 || status == 302 || status == 307 || status == 308) || (streamed && !bare) {
+        return .None
+    }
+    let to = answered.get("location") ?? return .None
+    match (try t.url.resolve(to)) {
+        .Ok(url) => .Some((url, !bare)),
+        .Err(_) => .None,
+    }
+}
+
+/// On to `next`. What tells who is asking stays behind for good when that
+/// is someone else. (reqwest 0.12.28 gives it back on the hop after, to
+/// whoever that is: a leak, not kept.)
+fn Trip.go(mut t: Trip, next: std.url.Url, with_body: bool) {
+    if !with_body {
+        if t.method != "HEAD" {
+            t.method = "GET"
+        }
+        for name in ["content-type", "content-length", "content-encoding", "transfer-encoding"] {
+            t.headers.remove(name)
+        }
+    }
+    if next.host != t.url.host || port_of(next) != port_of(t.url) {
+        for name in ["authorization", "cookie", "cookie2", "proxy-authorization", "www-authenticate"] {
+            t.headers.remove(name)
+        }
+    }
+    t.referer = if next.scheme == "http" && t.url.scheme == "https" { .None } else { .Some(url_text(t.url, false)) }
+    t.url = next.clone()
+}

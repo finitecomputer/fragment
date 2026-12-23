@@ -1,0 +1,52 @@
+/// A public address is a second origin of an existing fragment, not a
+/// new fragment, repo, or membership. Claims are the owner's; the
+/// registry's constraints choose the first claimant atomically.
+namespace fragment.cell.address
+
+/// Only the router sets this, after resolving the address. It is never
+/// copied from a browser's headers. Every request checks it before acting.
+pub const IDENTITY_HEADER: str = "x-fragment-address-identity"
+
+pub fn fragment.cell.fragment.FragmentCell.address(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Viewer)?
+    let address = fragment.cell.ask_registry<Option<fragment.core.address.Address>, fragment.cell.registry.calls.AddressOf>(me.env, fragment.cell.registry.calls.AddressOf.Fragment { fragment: me.name()?, npub: me.must(fragment.cell.fragment.MetaKey.Npub)? })?
+    me.address_answer(caller, address)?
+}
+
+pub fn fragment.cell.fragment.FragmentCell.claim_address(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, move body: std.json.Value) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.require(caller, false, fragment.proto.Role.Viewer)?
+    if !me.shares(caller) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the owner or their agent acting for them claims an address")
+    }
+    me.writable()?
+    if (me.kind()? is .Chat | .Agent | .Skills | .Sessions) {
+        fail fragment.cell.error.CellError.invalid("a public address is for an app or a brain")
+    }
+    let label = (js.at(body, "label").as_str() ?? fail fragment.cell.error.CellError.invalid("name the public address"))
+    if !fragment.core.address.valid(label, me.cfg.host_label_suffix()) {
+        fail fragment.cell.error.CellError.invalid("use lowercase letters, numbers and single dashes; the address must fit one DNS label")
+    }
+    let origin = me.cfg.address_origin(caller.url, label)
+    let host = (std.url.parse(origin) catch { e => fail fragment.cell.error.CellError.host("$e") }).host
+    // the platform's host, or the suffix's own `www`, which redirects to it
+    if !host.is_empty() && (me.cfg.is_platform_host(host) || me.cfg.is_suffix(host)) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.AlreadyExists, "that address is reserved for the platform")
+    }
+    let name = me.name()?
+    let npub = me.must(fragment.cell.fragment.MetaKey.Npub)?
+    let address = fragment.cell.ask_registry<fragment.core.address.Address, fragment.cell.registry.calls.ClaimAddress>(me.env, fragment.cell.registry.calls.ClaimAddress { address: fragment.core.address.Address { label: "$label", fragment: name, npub: npub.clone() } })?
+    // A delete during the registry call cannot name a new life.
+    if me.meta(fragment.cell.fragment.MetaKey.Npub)? != .Some(npub) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "this app ended while its address was being claimed")
+    }
+    me.address_answer(caller, .Some(address))?
+}
+
+priv fn fragment.cell.fragment.FragmentCell.address_answer(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, address: Option<fragment.core.address.Address>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let public = address.clone().map({ move a => js.obj([("label", shape.of(a.label)), ("url", shape.of("${me.cfg.address_origin(caller.url, a.label)}/"))]) }).clone()
+    fragment.cell.json_response.json_response(js.obj([
+        ("address", shape.of(public)),
+        ("suffix", shape.of(me.cfg.address_suffix(caller.url))),
+        ("maxLength", shape.of(63 - me.cfg.host_label_suffix().len())),
+    ]))?
+}

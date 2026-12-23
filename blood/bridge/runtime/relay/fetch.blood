@@ -1,0 +1,307 @@
+/// A file Hermes sends by URL: Relay's `send_media` naming a URL of its
+/// provider's rather than one of `/relay/media`'s (FAL's image generation
+/// hands back `https://….fal.media/…`, and Hermes sends a reply's image
+/// links so). Its connector contract takes a `source_url` that is a local
+/// upload or "an already-public URL (passed through)": the bridge fetches
+/// it, so it is the chat's blob as an uploaded file is.
+///
+/// Only what a page may show, from where the public may serve it: `https`;
+/// a host whose every address is public (never this computer's own, its
+/// network's, a link-local metadata service, nor the platform's
+/// `*.internal` intercepts); at most `HERMES_MEDIA_MAX_BYTES`, whole; a media type
+/// the fragment serves as itself (`SERVED`); within `MEDIA_FETCH_MS`,
+/// following at most `MEDIA_REDIRECTS_MAX` redirects, each checked as the
+/// first. The connection goes to the address checked, so a name that
+/// resolves again elsewhere changes nothing. `local` (the tests' fake
+/// servers, `BRIDGE_MEDIA_LOCAL=allow`) lets plain `http` and local
+/// addresses through.
+namespace fragment.bridge.runtime.relay.fetch
+
+/// The types a fragment serves a blob as (`__blob/<sha>`): passive media
+/// alone (crates/core/src/blob.rs, `served_type`; the images are their own
+/// workspace, so the list is said again here).
+pub const SERVED: [str; 12] = ["image/jpeg", "image/png", "image/webp", "image/gif", "video/mp4", "video/webm", "audio/mpeg", "audio/wav", "audio/webm", "audio/ogg", "audio/mp4", "application/pdf"]
+
+/// A URL the bridge may fetch: its host, port and path (with its query).
+@derive(Eq)
+pub struct Url {
+    pub https: bool,
+    pub host: str,
+    pub port: u16,
+    pub path: str,
+}
+
+fn Url.authority(me: Url) -> str {
+    let host = if me.host.contains(":") { "[${me.host}]" } else { me.host.clone() }
+    match (me.https, me.port) {
+        (true, 443) | (false, 80) => host,
+        (_, port) => "$host:$port",
+    }
+}
+
+/// The URL's file name: its path's last part, of letters, digits and
+/// `._-` (at most 100), or none.
+pub fn Url.file_name(me: Url) -> Option<str> {
+    let end = base.find_where(me.path, { c => c == std.text.Char('?') || c == std.text.Char('#') }) ?? me.path.len()
+    let path = me.path[..end].clone()
+    let last = if base.rsplit_once(path, "/") is .Some((_, last)) { last } else { path }
+    let kept = seq.keep(std.bytes.of_str(last), { b => std.text.is_ascii_alnum(b) || (b is '.' | '_' | '-') })
+    let name = std.text.from_utf8_lossy(seq.first_of(kept, 100))
+    if std.bytes.of_str(name).all({ b => b == '.' }) { .None } else { .Some(name) }
+}
+
+/// Why a URL's file is not fetched.
+@derive(Eq)
+pub enum Refused {
+    Url(str),
+    Address(str),
+    Type(str),
+    TooLarge,
+    Status(u16),
+    Redirects,
+    TimedOut,
+    Failed(str),
+}
+
+impl Show for Refused {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Url(why) => out.push("not a URL the bridge fetches: $why"),
+            .Address(a) => out.push("$a is not a public address"),
+            .Type(t) => out.push("${base.quoted(t)} is not a type a chat shows"),
+            .TooLarge => out.push("over ${fragment.bridge.limits.HERMES_MEDIA_MAX_BYTES} bytes"),
+            .Status(s) => out.push("answered $s"),
+            .Redirects => out.push("more than ${fragment.bridge.limits.MEDIA_REDIRECTS_MAX} redirects"),
+            .TimedOut => out.push("not fetched within ${fragment.bridge.limits.MEDIA_FETCH_MS} ms"),
+            .Failed(e) => out.push("$e"),
+        }
+    }
+}
+
+/// A file fetched: its bytes and the type it is served as.
+@derive(Eq)
+pub struct Fetched {
+    pub bytes: Vec<u8>,
+    pub media_type: str,
+    pub url: Url,
+}
+
+/// `https://host[:port]/path`, no user, and with `local` `http` too.
+pub fn parse(url: str, local: bool) -> Url fails { Refused } {
+    let (https, rest) = if (try url.strip_prefix("https://")) is .Ok(rest) {
+        (true, rest.clone())
+    } else if local && (try url.strip_prefix("http://")) is .Ok(rest) {
+        (false, rest.clone())
+    } else {
+        fail Refused.Url("only https")
+    }
+    let end = base.find_where(rest, { c => c == std.text.Char('/') || c == std.text.Char('?') || c == std.text.Char('#') }) ?? rest.len()
+    let (authority, path) = (rest[..end].clone(), rest[end..].clone())
+    if authority.contains("@") {
+        fail Refused.Url("no user in it")
+    }
+    let (host, port) = parted(authority)?
+    let port: u16 = if port is .Some(p) {
+        let n = ints.u16_radix(p, 10) catch { _ => fail Refused.Url("a port of 1 to 65535") }
+        if n == 0 {
+            fail Refused.Url("a port of 1 to 65535")
+        }
+        n
+    } else if https {
+        443
+    } else {
+        80
+    }
+    let host = std.text.ascii_lower_str(host)
+    let host_ok = !host.is_empty() && host.len() <= 253 && ((try std.sys.IpAddr.parse(host)).is_ok() || std.bytes.of_str(host).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '.' }))
+    if !host_ok {
+        fail Refused.Url("a host name or an address")
+    }
+    let path = if base.split_once(path, "#") is .Some((before, _)) { before.clone() } else { path }
+    let path = if path.starts_with("/") { path } else { "/$path" }
+    if std.bytes.of_str(path).any({ b => b <= ' ' || b == 0x7f }) || path.len() > 4096 {
+        fail Refused.Url("a path of printable characters")
+    }
+    Url { https, host, port, path }
+}
+
+/// An authority's host (an IPv6 address without its brackets) and port.
+priv fn parted(authority: str) -> (str, Option<str>) fails { Refused } {
+    if (try authority.strip_prefix("[")) is .Ok(v6) {
+        let (host, after) = base.split_once(v6, "]") ?? fail Refused.Url("an unclosed IPv6 address")
+        let port: Option<str> = if after.starts_with(":") { .Some(after[1..].clone()) } else { .None }
+        return (host, port)
+    }
+    match base.rsplit_once(authority, ":") {
+        .Some((host, port)) => (host, .Some(port)),
+        .None => (authority.clone(), .None),
+    }
+}
+
+/// Whether an address is one the public may serve from: not loopback,
+/// private, link-local, shared (CGNAT), unspecified, multicast, broadcast,
+/// documentation's, benchmarking's, or reserved; an IPv6 address that
+/// carries an IPv4 one (mapped, NAT64) as that one.
+pub fn public(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => public_v4(v4.octets()),
+        .V6(v6) => {
+            let b = v6.octets()
+            let s = words_of(b)
+            // `to_ipv4_mapped`, and NAT64's: the last four bytes
+            let mapped = s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff
+            if mapped || (s[0] == 0x64 && s[1] == 0xff9b) {
+                return public_v4([b[12], b[13], b[14], b[15]])
+            }
+            // (what `is_unspecified` and `is_loopback` say is in the last)
+            let reserved = (s[0] & 0xff00) == 0xff00
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0)
+            !reserved
+        }
+    }
+}
+
+/// The first six of an IPv6 address's eight segments.
+priv fn words_of(b: [u8; 16]) -> [u32; 6] {
+    let s = [0u32; 6]
+    for i in 0..6 {
+        s[i] = (b[2 * i].to_u32() << 8) | b[2 * i + 1].to_u32()
+    }
+    s
+}
+
+priv fn public_v4(octets: [u8; 4]) -> bool {
+    let (a, b, c) = (octets[0], octets[1], octets[2])
+    let reserved = a == 0
+        || a == 10
+        || a == 127
+        || (a == 100 && b >= 64 && b < 128)
+        || (a == 169 && b == 254)
+        || (a == 172 && b >= 16 && b < 32)
+        || (a == 192 && b == 168)
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 198 && b >= 18 && b < 20)
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 224
+    !reserved
+}
+
+/// The type a server's `content-type` is served as, if one of `SERVED`.
+pub fn served(content_type: str) -> Option<str> {
+    let essence = if base.split_once(content_type, ";") is .Some((before, _)) { before.clone() } else { content_type.clone() }
+    let essence = std.text.ascii_lower_str(base.trim(essence))
+    if seq.has(SERVED, essence) { .Some(essence) } else { .None }
+}
+
+/// The URL's file, as `SERVED` allows, within the bounds above.
+pub fn fetch(url: str, local: bool) -> Fetched needs { bridge.All } fails { Refused } {
+    let until = clock.after(os.ms(fragment.bridge.limits.MEDIA_FETCH_MS))
+    // (the machine's roots, where the Rust has webpki's)
+    let client = http.Client.new(http.Options { bare: true, idle_ns: 0 })
+    let got = try follow(client, url, local, until)
+    client.free()
+    got?
+}
+
+priv fn follow(client: http.Client, url: str, local: bool, until: u64) -> Fetched needs { bridge.All } fails { Refused } {
+    let url = parse(url, local)?
+    // bounded: a fetch and at most MEDIA_REDIRECTS_MAX more
+    for _ in 0..fragment.bridge.limits.MEDIA_REDIRECTS_MAX + 1 {
+        let addr = resolve(url, local)?
+        let res = get(client, url, addr, until)?
+        let got = try taken(mut res, url, local)
+        res.free()
+        match got? {
+            .To { url: next } => url = next,
+            .File { of } => return of,
+        }
+    }
+    fail Refused.Redirects
+}
+
+/// What an answer came to: a file, or another URL to ask.
+priv enum Taken {
+    File { of: Fetched },
+    To { url: Url },
+}
+
+priv fn taken(mut res: http.Answer, url: Url, local: bool) -> Taken needs { bridge.All } fails { Refused } {
+    let status = res.status
+    if status is 301 | 302 | 303 | 307 | 308 {
+        let to = res.headers.get("location") ?? fail Refused.Status(status)
+        return .To { url: if to.starts_with("/") && !to.starts_with("//") { Url { https: url.https, host: url.host.clone(), port: url.port, path: to } } else { parse(to, local)? } }
+    }
+    if status != 200 {
+        fail Refused.Status(status)
+    }
+    let declared = res.headers.get("content-type") ?? ""
+    let media_type = served(declared) ?? fail Refused.Type(declared)
+    let max = fragment.bridge.limits.HERMES_MEDIA_MAX_BYTES
+    if res.headers.get("content-length") is .Some(n) && (try ints.u64_radix(n, 10)) is .Ok(n) && n > max {
+        fail Refused.TooLarge
+    }
+    let bytes = res.body(max) catch { e => fail match e.why {
+        .TooLarge => Refused.TooLarge,
+        .Timeout => Refused.TimedOut,
+        _ => Refused.Failed("reading it: ${own_words(e)}"),
+    } }
+    if bytes.is_empty() {
+        fail Refused.Failed("an empty file")
+    }
+    .File { of: Fetched { bytes, media_type, url: url.clone() } }
+}
+
+/// An error's own words, without its sources'.
+priv fn own_words(e: http.Error) -> str {
+    let all = if e.cause.is_empty() { e.says.clone() } else { e.cause.clone() }
+    match base.split_once(all, ": ") {
+        .Some((first, _)) => first,
+        .None => all,
+    }
+}
+
+/// The address to fetch `url` from: its host's, each of them public
+/// (unless `local`), the first.
+priv fn resolve(url: Url, local: bool) -> std.sys.SocketAddr needs { bridge.All } fails { Refused } {
+    let internal = url.host == "localhost" || url.host.ends_with(".localhost") || url.host.ends_with(".internal")
+    if internal && !local {
+        fail Refused.Address(url.host.clone())
+    }
+    // (an address itself resolves to itself)
+    let addrs = net.resolve(url.host, url.port) catch { e => fail Refused.Failed("${url.host}: $e") }
+    if addrs.find({ a => !local && !public(a.ip()) }) is .Some(private) {
+        fail Refused.Address(private.ip().text())
+    }
+    if addrs.is_empty() {
+        fail Refused.Failed("${url.host} has no address")
+    }
+    addrs[0]
+}
+
+priv fn get(client: http.Client, url: Url, addr: std.sys.SocketAddr, until: u64) -> http.Answer needs { bridge.All } fails { Refused } {
+    let ask = http.ask("GET", "${if url.https { "https" } else { "http" }}://${url.authority()}${url.path}")
+        .header("host", url.authority())
+        .header("accept", "image/*, audio/*, video/*, application/pdf")
+        .header("user-agent", "fragment-bridge")
+        .timeout(until.saturating_sub(clock.now()))
+    // the connection goes to the address checked
+    ask.address = .Some(addr)
+    client.send(ask) catch { e => fail match e.why {
+        .Timeout => Refused.TimedOut,
+        .Connect => Refused.Failed("${addr.text()}: ${connecting(e)}"),
+        .Tls => Refused.Failed("TLS with ${url.host}: ${connecting(e)}"),
+        _ => Refused.Failed(own_words(e)),
+    } }
+}
+
+/// What `e` says of a connection that never opened, past the words of the
+/// client it was asked through.
+priv fn connecting(e: http.Error) -> str {
+    base.cut_start(base.cut_start(e.cause, "client error (Connect): "), "tcp connect error: ")
+}
+

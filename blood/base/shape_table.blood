@@ -1,0 +1,85 @@
+/// The names of a struct's members or an enum's variants, as one text:
+/// `Name:a,b?,c=`, or `Name^:a` (`Reader.open` says what the marks mean).
+namespace shape
+
+/// Where the first name starts, two past what may be the mark of the whole.
+fn names_from(table: [u8]) -> u64 {
+    let at = 0u64
+    while table[at] != ':' { at += 1 }
+    at + 1
+}
+
+/// How many names there are.
+fn count(table: str) -> u64 {
+    let b = base.bytes(table)
+    let from = names_from(b)
+    if from == b.len() { return 0 }
+    let n = 1u64
+    for i in from..b.len() { if b[i] == ',' { n += 1 } }
+    n
+}
+
+/// The `i`th name, and its marks.
+@inline(never)
+fn member(table: str, i: u64) -> (str, str) {
+    let b = base.bytes(table)
+    let from = names_from(b)
+    for _ in 0..i {
+        while b[from] != ',' { from += 1 }
+        from += 1
+    }
+    let to = from
+    while to < b.len() && b[to] != ',' { to += 1 }
+    let end = to
+    while end > from && is_mark(b[end - 1]) { end -= 1 }
+    (table[from..end].clone(), table[end..to].clone())
+}
+
+/// The type's name.
+fn bare_name(table: str) -> str {
+    let b = base.bytes(table)
+    let end = names_from(b) - 1
+    if b[end - 1] == '^' || b[end - 1] == '*' { end -= 1 }
+    table[0..end].clone()
+}
+
+/// What serde says it wanted: `struct Name`, or `struct variant Enum::Name`
+/// of a table named `Enum.Name`.
+fn title(table: str) -> str {
+    let name = bare_name(table)
+    let dot = name.find(".") ?? return "struct $name"
+    "struct variant ${name[0..dot]}::${name[dot + 1..]}"
+}
+
+/// `struct Name with 2 elements`.
+@inline(never)
+fn length(table: str) -> str {
+    let n = count(table)
+    "${title(table)} with $n ${if n == 1 { "element" } else { "elements" }}"
+}
+
+/// serde's `OneOf`: `expected one of `a`, `b``.
+@inline(never)
+fn expected_of(table: str, what: str) -> str {
+    let n = count(table)
+    if n == 0 { return "there are no $what" }
+    let said = if n > 2 { "expected one of " } else { "expected " }
+    for i in 0..n {
+        if i > 0 { said.push(if n == 2 { " or " } else { ", " }) }
+        let (name, _) = member(table, i)
+        said.push("`$name`")
+    }
+    said
+}
+
+/// Which of an enum's names stands for any other (marked `~`).
+fn other_of_names(table: str) -> Option<u64> {
+    if !table.contains("~") { return .None }
+    let names = base.bytes(table)
+    let i = 0u64
+    for c in names {
+        if c == ',' { i += 1 }
+        if c == '~' { return .Some(i) }
+    }
+    .None
+}

@@ -1,0 +1,22 @@
+namespace base
+
+test "bytes that are no text say so as Rust does" {
+    assert utf8([])? == ""
+    assert utf8(std.bytes.of_str("a €\u{1F600}"))? == "a €\u{1F600}"
+    // each as rustc 1.100's `std::str::from_utf8` says it
+    let bad: Vec<(Vec<u8>, str)> = [
+        ([0xFF], "invalid utf-8 sequence of 1 bytes from index 0"),
+        ([97, 98, 0xE2, 40, 0xA1], "invalid utf-8 sequence of 1 bytes from index 2"),
+        ([97, 0xED, 0xA0, 0x80], "invalid utf-8 sequence of 1 bytes from index 1"),
+        ([0xF0, 0x9F, 0x98, 65], "invalid utf-8 sequence of 3 bytes from index 0"),
+        ([0xC0, 0x80], "invalid utf-8 sequence of 1 bytes from index 0"),
+        ([0xF4, 0x90, 0x80, 0x80], "invalid utf-8 sequence of 1 bytes from index 0"),
+        ([97, 0xE2, 0x82], "incomplete utf-8 byte sequence from index 1"),
+        ([0xF0], "incomplete utf-8 byte sequence from index 0"),
+    ]
+    for (b, says) in bad {
+        assert refusal((try utf8(b))).says == says
+    }
+    assert utf8_bad([97, 0xE2, 0x82]) == .Some((1, 0))
+    assert utf8_bad([97]) == .None
+}

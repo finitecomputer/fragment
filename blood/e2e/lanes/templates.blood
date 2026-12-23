@@ -1,0 +1,467 @@
+/// One-click fragments (docs/api.md, Control API): a create from one of the
+/// platform's templates, the server-side commit and deploy routes (an
+/// agent's tools use them too), and the shell's list and its "new" app.
+namespace fragment.e2e.lanes.templates
+
+/// A person with a CLI key and a platform session.
+pub fn person(api: fragment.e2e.api.Api) -> (fragment.nip98.Keys, str) needs { e2e.All } fails { base.Oops } {
+    let keys = e2e.key()
+    let session = api.sign_in(email_of(keys))?
+    api.approve(session, keys)?
+    (keys, session)
+}
+
+/// The email `person` signs in with.
+pub fn email_of(keys: fragment.nip98.Keys) -> str {
+    "t-${keys.pubkey_hex()[..12]}@e2e.test"
+}
+
+priv fn templates_npub_of(k: fragment.nip98.Keys) -> str {
+    fragment.core.npub.encode(k.pubkey_hex())
+}
+
+priv fn templates_page(blank: str, blank_cookie: str, api: fragment.e2e.api.Api) -> str needs { e2e.All } {
+    ((try api.page(blank, "", .Some(blank_cookie.clone()))).map({ move r => r.text }).ok() ?? "")
+}
+
+priv fn templates_files(api: fragment.e2e.api.Api, blank: str, k: fragment.nip98.Keys, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(k, "POST", "/api/f/$blank/files", .Some(body.clone()))?
+}
+
+priv fn templates_deploy(api: fragment.e2e.api.Api, blank: str, k: fragment.nip98.Keys) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(k, "POST", "/api/f/$blank/deploy", .Some(js.obj([("note", js.text("from the e2e"))])))?
+}
+
+priv fn templates_listed(api: fragment.e2e.api.Api, session: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.lanes.shell.shell(api, session, "GET", "/api/fragments", .None, [])?
+}
+
+priv fn templates_row(list: fragment.e2e.api.Reply, name: str) -> std.json.Value {
+    (js.array(js.at(list.body, "fragments")).and_then({ move l => l.find({ f => js.at(f, "name") == js.of(name) }) }) ?? std.json.Value.Null)
+}
+
+priv fn templates_make(api: fragment.e2e.api.Api, owner_session: str, name: str, origin: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.lanes.shell.shell(api, owner_session, "POST", "/api/fragments", .Some(js.obj([("name", js.of(name)), ("template", js.text("todo"))])), [("origin", origin.clone())])?
+}
+
+pub fn templates(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("templates", [fragment.e2e.needs.Need.Chrome]) {
+        return
+    }
+    let (owner, owner_session) = person(api)?
+    let (editor, editor_session) = person(api)?
+    let viewer = api.person()?
+
+    // a create from a template is a working fragment at once
+    let todo = s.named(api, owner, "ttodo")?
+    let r = api.create_with(owner, js.obj([("name", js.of(todo)), ("template", js.text("todo"))]))?
+    s.ok(
+        "a create from a template answers the fragment, open to whoever holds its link",
+        r.status == 200 && js.at(r.body, "name") == js.of(todo) && js.at(r.body, "visibility") == js.text("link"),
+        r,
+    )
+    let todo_cookie = "fragview=${(js.at(r.body, "viewToken").as_str() ?? "")}"
+    let st = api.status(owner, todo)?
+    s.ok("its template is main's first commit, and live", js.at(js.at(st.body, "pins"), "live").is_str() && js.at(js.at(st.body, "pins"), "live") == js.at(js.at(st.body, "pins"), "main"), st)
+    let m = api.signed(owner, "GET", "/api/f/$todo/manifest", .None)?
+    s.ok("its fragment.json carries the fragment's own name", js.at(m.body, "name") == js.of(todo), m)
+    let page = api.page(todo, "", .Some(todo_cookie.clone()))?
+    s.ok("its site serves the template's page", page.status == 200 && page.text.contains("<title>Todo"), page)
+    let owner_id = api.identity(owner)?
+    let people = api.page(todo, "__people?id=$owner_id&id=anon:00", .Some(todo_cookie.clone()))?
+    let profiles = js.at(people.body, "profiles")
+    s.ok(
+        "its page can name who is in it: a person, whose email only a member is shown (a link holder is none), and no one for an anonymous visitor",
+        js.at(js.at(profiles, owner_id), "kind") == js.text("person") && js.at(profiles, owner_id).get_view("email").is_none() && profiles.get_view("anon:00").is_none(),
+        people,
+    )
+
+    let none = s.name("tnone")
+    let r = api.create_with(owner, js.obj([("label", js.of(none)), ("template", js.text("nope"))]))?
+    s.ok("an unknown template is refused, naming the templates", r.status == 400 && r.message().contains("blank, todo, inbox, calories, doc"), r)
+    let r = api.status(owner, api.qualified(owner, none)?)?
+    s.ok("and nothing is made", r.status == 404, r)
+
+    // the files and deploy routes
+    let blank = s.named(api, owner, "tblank")?
+    let r = api.create_with(owner, js.obj([("name", js.of(blank)), ("template", js.text("blank"))]))?
+    let blank_cookie = "fragview=${(js.at(r.body, "viewToken").as_str() ?? "")}"
+    template_pages(mut s, api, todo, todo_cookie, blank, blank_cookie)?
+    telegram_page(mut s, api, owner, owner_session)?
+    for (k, role) in [(editor.clone(), "editor"), (viewer.clone(), "viewer")] {
+        let r = api.share(blank, templates_npub_of(k), role)?
+        if !(r.status == 200) { fail base.oops("adding a $role: $r") }
+    }
+    let write = js.obj([
+        ("files", js.list([js.obj([("path", js.text("site/index.html")), ("text", js.text("<h1>made through the api</h1>"))]), js.obj([("path", js.text("site/extra.txt")), ("text", js.text("extra"))])])),
+        ("message", js.text("from the files route")),
+        ("key", js.text("w1")),
+    ])
+    let r = templates_files(api, blank, viewer, write.clone())?
+    s.ok("a viewer cannot write files", r.status == 403, r)
+    let wrote = templates_files(api, blank, editor, write.clone())?
+    s.ok("an editor commits files to main", wrote.status == 200 && js.at(wrote.body, "commit").is_str(), wrote)
+    let again = templates_files(api, blank, editor, write)?
+    s.ok("the same key commits nothing twice", again.status == 200 && js.at(again.body, "commit") == js.at(wrote.body, "commit"), again)
+    let same = templates_files(api, blank, editor, js.obj([
+        ("files", js.list([js.obj([("path", js.text("site/extra.txt")), ("text", js.text("extra"))])])),
+        ("message", js.text("the bytes main holds")),
+    ]))?
+    s.ok("a write of what main holds commits nothing: it answers main's tip", same.status == 200 && js.at(same.body, "commit") == js.at(wrote.body, "commit"), same)
+    let st = api.status(owner, blank)?
+    s.ok("main moves at once, live stays", js.at(js.at(st.body, "pins"), "main") == js.at(wrote.body, "commit") && js.at(js.at(st.body, "pins"), "live") != js.at(js.at(st.body, "pins"), "main"), st)
+    s.ok("the site still serves live", !templates_page(blank, blank_cookie, api).contains("made through the api"), templates_page(blank, blank_cookie, api))
+    let r = templates_files(api, blank, editor, js.obj([("files", js.list([js.obj([("path", js.text("../escape")), ("text", js.text("x"))])]))]))?
+    s.ok("a path outside the repo is refused", r.status == 400, r)
+    let many: Vec<std.json.Value> = [n for n in 0..17].map({ i => js.obj([("path", js.of("f/$i.txt")), ("text", js.text("x"))]) })
+    let r = templates_files(api, blank, editor, js.obj([("files", js.of(many))]))?
+    s.ok("more files than one write takes are refused", r.status == 400, r)
+
+    let r = templates_deploy(api, blank, viewer)?
+    s.ok("a viewer cannot deploy", r.status == 403, r)
+    let r = templates_deploy(api, blank, editor)?
+    s.ok("an editor deploys: live is main's tip", r.status == 200 && js.at(r.body, "live") == js.at(js.at(st.body, "pins"), "main"), r)
+    s.ok("the site serves the deploy", templates_page(blank, blank_cookie, api).contains("made through the api"), templates_page(blank, blank_cookie, api))
+    let r = templates_files(api, blank, editor, js.obj([("files", js.list([js.obj([("path", js.text("site/extra.txt")), ("delete", js.yes(true))])]))]))?
+    let gone = api.signed(owner, "GET", "/api/f/$blank/file?path=site/extra.txt", .None)?
+    s.ok("a write can remove a file", r.status == 200 && gone.status == 404, gone)
+
+    // the shell: the person's fragments, and making one (as its "new" app does)
+    let shut = s.named(api, owner, "tshut")?
+    let r = api.create_with(owner, js.obj([("name", js.of(shut)), ("template", js.text("blank"))]))?
+    if !(r.status == 200) { fail base.oops("making $shut: $r") }
+    let r = api.signed(owner, "PUT", "/api/f/$shut/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    if !(r.status == 200) { fail base.oops("$shut's visibility: $r") }
+    let home = templates_listed(api, owner_session)?
+    s.ok(
+        "the shell lists the person's fragments: each one's name, and on their own who may open it (for its share sheet)",
+        home.status == 200
+            && js.at(templates_row(home, todo), "role") == js.text("owner")
+            && js.at(js.at(templates_row(home, todo), "sharing"), "visibility") == js.text("link")
+            && js.at(js.at(templates_row(home, shut), "sharing"), "visibility") == js.text("members"),
+        home,
+    )
+    let theirs = templates_listed(api, editor_session)?
+    s.ok("and says which are shared with them, and as what", js.at(templates_row(theirs, blank), "role") == js.text("editor"), theirs)
+    let name = s.named(api, owner, "tnew")?
+    let r = templates_make(api, owner_session, name, api.site_origin(todo))?
+    let st = api.status(owner, name)?
+    s.ok("a create from another origin (a fragment's page) is no one's (401), and makes nothing", r.status == 401 && st.status == 404, "$r / $st")
+    let r = templates_make(api, owner_session, name, api.base.clone())?
+    s.ok("the shell makes it from a template", r.status == 200 && js.at(r.body, "name") == js.of(name), r)
+    let r = api.page(name, "", .Some("fragment_site=${fragment.e2e.lanes.signin.site_cookie(api, owner_session, name)?}"))?
+    s.ok("the new fragment serves its template to its owner", r.status == 200 && r.text.contains("<title>Todo"), r)
+    let r = templates_make(api, owner_session, name, api.base.clone())?
+    s.ok("a name already taken says so", r.status == 409 && r.code() == .Some(fragment.proto.ErrorCode.AlreadyExists), r)
+    let st = api.status(owner, name)?
+    s.ok("(a todo made there opens to anyone with its link, as before)", js.at(st.body, "visibility") == js.text("link"), st)
+    skills(mut s, api, owner)?
+}
+
+/// A call to code.storage from a preview takes about this long (a skills
+/// create's, 2026-10-05): the local fake answers that create this slowly,
+/// so its seed and the alarm's meet as they do there.
+priv const CODE_STORAGE_LATENCY_MS: u64 = 100
+
+/// The starter pages as a person sees them, in a narrow pane and on a
+/// desktop, with the system's light and dark schemes. Keep the shots in
+/// the run's scratch for visual review.
+priv fn template_pages(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, todo: str, todo_cookie: str, blank: str, blank_cookie: str) needs { e2e.All } fails { base.Oops } {
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the starter pages (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let shots = s.dir("template-pages")?
+    for (label, name, cookie) in [("blank", blank.clone(), blank_cookie.clone()), ("todo", todo.clone(), todo_cookie.clone())] {
+        let origin = api.site_origin(name)
+        b.set_cookie(origin, "fragview", ((try cookie.strip_prefix("fragview=")).ok() ?? cookie))?
+        let page = b.open(api.site_url(name, ""))?
+        if !(b.until(page, "document.querySelector('main')", os.secs(15))) { fail base.oops("$label did not load") }
+        let headers = b.eval(page, "document.querySelectorAll('header, h1').length")?
+        s.ok("$label starts with its content, without a page-title header", js.of(headers) == js.of(0i64), headers)
+        if label == "todo" {
+            if !(b.until(page, "document.getElementById('here').textContent === 'just you here'", os.secs(15))) { fail base.oops("todo did not connect") }
+            b.eval(page, "(async () => { const f = await import('./__fragment.js'); await f.call('add', {text: 'Review the first draft'}); await f.call('add', {text: 'Share it with Bea'}); })()")?
+            if !(b.until(page, "document.querySelectorAll('#todos li').length === 2", os.secs(15))) { fail base.oops("todo did not update live") }
+        }
+        for (width, view) in [(380u32, "pane"), (1280u32, "desktop")] {
+            b.viewport(page, width, 800, false)?
+            for scheme in ["light", "dark"] {
+                b.color_scheme(page, scheme)?
+                b.eval(page, "document.fonts.ready.then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))")?
+                let fits = b.eval(page, "document.documentElement.scrollWidth <= innerWidth")?
+                s.ok("$label fits the $view in $scheme", js.of(fits) == js.yes(true), fits)
+                b.screenshot(page, paths.join(shots, "$label-$view-$scheme.png"))?
+            }
+        }
+        if label == "blank" {
+            // the platform's stylesheet brings the platform's type, from this origin
+            let seen = own_type(mut b, page)?
+            s.ok("a page that links __fragment.css draws in Funnel Sans and JetBrains Mono, fetched from its own origin (__fonts/), and fetches nothing from another", drawn_in_own_type(seen, "/__fonts/"), seen)
+            let sandboxed = sandboxed_type(mut b, page)?
+            s.ok("and so does a page of it in a sandboxed frame (an opaque origin, whose fonts' fetch is cross-origin)", js.of(sandboxed) == js.text("loaded"), sandboxed)
+            stylesheet(mut s, mut b, page)?
+        }
+        b.close(page)?
+    }
+    os.line("      (starter screenshots: ${shots})")
+
+}
+
+/// The Telegram connector's pages (Paul, 2026-11-07: its setup flow in
+/// Settings, its chat just a chat). Its page is the chat template's own,
+/// linked, and starts as a chat, no setup in it. Its setup page, here in a
+/// tab of its own (where Settings' frame can't sign in: Safari's cookie
+/// rule), marks it what it is, a word each (Paul, 2026-10-31: experimental,
+/// and less secure, as Telegram's servers read its messages), asks for the
+/// bot's token, and leads back to Settings. Settings' dialog and the steps
+/// past the token are the computers lane's (`telegram_checks`), where an
+/// agent is.
+priv fn telegram_page(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, session: str) needs { e2e.All } fails { base.Oops } {
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the Telegram connector's pages (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let wait = os.secs(15)
+    let name = s.named(api, owner, "ttelegram")?
+    let r = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("telegram"))]))?
+    if !(r.status == 200) { fail base.oops("a Telegram connector: $r") }
+    b.set_cookie("${api.base}/", "fragment_session", session)?
+    let page = b.open(api.site_url(name, "__signin?return=/"))?
+    // it starts, every module it imports served (Alex's review: the chat's
+    // `control.js`): the chat's page live and its composer open to its
+    // owner, the still-loading line gone, and no setup in it
+    let started = b.until(page, "document.getElementById('say')?.dataset.ready === '1' && !document.getElementById('text').disabled && !document.getElementById('still-loading') && document.getElementById('helpers')?.hidden === true", wait)
+    let seen = b.eval(page, "({ setup: !!document.querySelector('.telegram, .setup, .setup-tag, input[type=password]') })")?
+    let chat = fragment.templates.blessed.site_file("chat", "site/index.html").map({ move f => f.sha256 })
+    let telegram = fragment.templates.blessed.site_file("telegram", "site/index.html").map({ move f => f.sha256 })
+    s.ok(
+        "the Telegram connector's page is the chat's own page, and starts as a chat (its helpers' bar there, hidden while none work), no setup in it",
+        started && js.of(seen) == js.obj([("setup", js.yes(false))]) && chat.is_some() && chat == telegram,
+        js.obj([("seen", js.of(seen)), ("chat", js.of(chat)), ("telegram", js.of(telegram))]),
+    )
+    let seen = own_type(mut b, page)?
+    s.ok("the chat's page draws in Funnel Sans and JetBrains Mono, fetched from its own origin (__fonts/), and fetches nothing from another", drawn_in_own_type(seen, "/__fonts/"), seen)
+    b.close(page)?
+
+    // its setup page, in a tab of its own
+    let page = b.open(api.site_url(name, "__signin?return=/setup.html"))?
+    let asks = b.until(page, "document.querySelectorAll('#setup .setup-tag').length === 2 && !!document.querySelector('#setup input[type=password]') && [...document.querySelectorAll('#setup button')].some((x) => x.textContent === 'Connect')", wait)
+    let seen = b.eval(
+        page,
+        "({ h1: document.querySelector('#setup h1')?.textContent, tags: [...document.querySelectorAll('#setup .setup-tag')].map((t) => [t.textContent, t.title]), framed: document.documentElement.hasAttribute('data-framed'), line: document.querySelector('#setup > p')?.textContent, back: document.querySelector('#setup a.quiet')?.getAttribute('href') ?? null })",
+    )?
+    s.ok(
+        "its setup page, in a tab of its own, marks it experimental and less secure (Telegram's servers read it), a word each, asks for the bot's token, and leads back to Settings",
+        asks && seen
+            == js.obj([
+                ("h1", js.text("Telegram")),
+                ("tags", js.list([js.list([js.text("Experimental"), js.text("")]), js.list([js.text("Less secure"), js.text("Telegram's servers can read these messages")])])),
+                ("framed", js.yes(false)),
+                ("line", js.text("Make a bot with @BotFather, then paste its token.")),
+                ("back", js.of("${api.base}/settings")),
+            ]),
+        seen,
+    )
+    b.close(page)?
+
+}
+
+/// The platform's type a page draws in, and where it came from: each face
+/// `document.fonts.load` finds (its weights' statuses), the path of each
+/// font file the page fetched, and every resource it fetched from another
+/// origin (none may be: no page of ours loads from another domain,
+/// xtask/src/remote_loads.rs).
+pub fn own_type(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    b.eval(
+        page,
+        r#"(async () => {
+      const faces = {};
+      for (const face of ['400 1em "Funnel Sans"', '600 1em "Funnel Sans"', '400 1em "JetBrains Mono"', '500 1em "JetBrains Mono"']) {
+        faces[face] = await document.fonts.load(face).then((got) => got.map((f) => f.status).join() || 'none', (e) => 'failed: ' + e);
+      }
+      const fetched = performance.getEntriesByType('resource').map((e) => new URL(e.name));
+      const fonts = fetched.filter((u) => /\.(ttf|woff2?)$/.test(u.pathname)).map((u) => u.pathname).sort();
+      const elsewhere = fetched.filter((u) => u.origin !== location.origin).map((u) => u.href);
+      return { faces, fonts, elsewhere };
+    })()"#,
+    )?
+}
+
+/// Whether `own_type` found every face loaded, its fonts fetched from
+/// `folder` of the page's own origin, and nothing from another origin.
+pub fn drawn_in_own_type(seen: std.json.Value, folder: str) -> bool {
+    let faces = (js.object(js.at(seen, "faces")) is .Some(f) && f.len() == 4 && f.values().all({ s => s == js.text("loaded") }))
+    let fonts = (js.array(js.at(seen, "fonts")) is .Some(f) && f.len() >= 4 && f.all({ p => (p.as_str() is .Some(p) && p.starts_with(folder)) }))
+    faces && fonts && js.at(seen, "elsewhere") == js.list([])
+}
+
+/// What a page of `page`'s origin in a sandboxed frame (an opaque origin
+/// of its own, as a board shows an agent's page) gets when it links the
+/// platform's type (`__fonts/fonts.css`, which `__fragment.css` imports;
+/// linked directly, as a sandboxed frame sends no cookie for a fragment
+/// that is not public): JetBrains Mono's status, as the frame tells it.
+/// A font is fetched with CORS, so from an opaque origin it loads only if
+/// `__fonts/` lets any origin read it.
+priv fn sandboxed_type(mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    b.eval(
+        page,
+        r#"new Promise((resolve) => {
+      const frame = document.createElement('iframe');
+      frame.sandbox = 'allow-scripts';
+      addEventListener('message', (e) => { if (e.source === frame.contentWindow) resolve(e.data); });
+      const sheet = new URL('__fonts/fonts.css', location.href).href;
+      const tell = 'addEventListener("load", () => document.fonts.load(\'400 1em "JetBrains Mono"\').then((got) => parent.postMessage(got.map((f) => f.status).join() || "none", "*"), (e) => parent.postMessage("failed: " + e.name, "*")))';
+      frame.srcdoc = `<link rel="stylesheet" href="${sheet}"><script>${tell}<\/script><p>sandboxed</p>`;
+      document.body.append(frame);
+      setTimeout(() => resolve('no answer in 10 s'), 10000);
+    })"#,
+    )?
+}
+
+/// Author CSS keeps control even when declared before the platform link;
+/// the page's explicit theme wins over the system, and native controls
+/// and hidden content keep their behavior.
+priv fn stylesheet(mut s: fragment.e2e.Suite, mut b: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page) needs { e2e.All } fails { base.Oops } {
+    b.eval(page, r#"(() => {
+      const style = document.createElement('style');
+      style.textContent = 'button { border-radius: 3px; padding: 7px; }';
+      document.head.prepend(style);
+      const box = document.createElement('div');
+      box.innerHTML = '<button>Action</button><input type="checkbox"><input type="radio"><p hidden>Hidden</p>';
+      document.querySelector('main').append(box);
+      window.controls = box;
+    })()"#)?
+    let controls = b.eval(page, r#"(() => {
+      const css = e => getComputedStyle(e);
+      return {
+        radius: css(controls.querySelector('button')).borderRadius,
+        padding: css(controls.querySelector('button')).padding,
+        checkbox: css(controls.querySelector('[type=checkbox]')).appearance,
+        radio: css(controls.querySelector('[type=radio]')).appearance,
+        hidden: css(controls.querySelector('[hidden]')).display
+      };
+    })()"#)?
+    s.ok("author rules before the link override button defaults", js.at(controls, "radius") == js.text("3px") && js.at(controls, "padding") == js.text("7px"), controls)
+    s.ok("checkboxes and radios keep native appearance; hidden content stays hidden", js.at(controls, "checkbox") == js.text("auto") && js.at(controls, "radio") == js.text("auto") && js.at(controls, "hidden") == js.text("none"), controls)
+    b.color_scheme(page, "light")?
+    let light = b.eval(page, "getComputedStyle(document.body).backgroundColor")?
+    let dark = b.eval(page, "document.documentElement.dataset.theme = 'dark'; getComputedStyle(document.body).backgroundColor")?
+    b.color_scheme(page, "dark")?
+    let chosen_light = b.eval(page, "document.documentElement.dataset.theme = 'light'; getComputedStyle(document.body).backgroundColor")?
+    s.ok("an explicit page theme wins over the system in both directions", light != dark && chosen_light == light, "light ${std.json.encode(light)}, dark ${std.json.encode(dark)}, chosen light ${std.json.encode(chosen_light)}")
+    b.eval(page, "delete document.documentElement.dataset.theme; document.documentElement.style.colorScheme = 'light'; getComputedStyle(document.body).backgroundColor")?
+    let css_light = b.eval(page, "getComputedStyle(document.body).backgroundColor")?
+    s.ok("a page can also choose its scheme with CSS", css_light == light, css_light)
+
+}
+
+/// How many of the fragment's newest 200 events are of `kind`.
+priv fn events(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, kind: str) -> u64 needs { e2e.All } {
+    let r = (try api.signed(owner, "GET", "/api/f/$name/events?tail=200", .None))
+    r.ok().map_or(0u64, { move r => js.items(js.at(r.body, "events")).filter({ e => js.at(e, "kind") == js.of(kind) }).len() })
+}
+
+priv fn skills_files(api: fragment.e2e.api.Api, name: str, k: fragment.nip98.Keys) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(k, "GET", "/api/f/$name/files", .None)?
+}
+
+priv fn skills_read(api: fragment.e2e.api.Api, name: str, k: fragment.nip98.Keys, path: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(k, "GET", "/api/f/$name/file?path=${fragment.e2e.api.url_enc(path)}", .None)?
+}
+
+/// The managed skills (decision 17): a fragment on the blessed `skills`
+/// template lists and reads the release's managed set as its files
+/// (decision 40: no copy to drift), beneath files of its own at the same
+/// path; its repo holds only its manifest.
+priv fn skills(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let label = s.name("tskills")
+    // code.storage as far as a preview has it: the create's calls take
+    // long enough for the alarm it arms to run beside it, as they do there
+    // (macrofiche answers as it answers: no latency is added there)
+    let slowed = !s.hosted() && s.store_levers()
+    if slowed {
+        s.fake()?.set_latency(os.ms(CODE_STORAGE_LATENCY_MS))
+    }
+    let r = (try api.create_with(owner, js.obj([("label", js.of(label)), ("template", js.text("skills"))])))
+    if slowed {
+        s.fake()?.set_latency(0u64)
+    }
+    let r = r?
+    let name = "${(js.at(r.body, "name").as_str() ?? "")}"
+    s.ok("a skills fragment is made from the blessed skills template", r.status == 200 && !name.is_empty(), r)
+    let view = "fragview=${(js.at(r.body, "viewToken").as_str() ?? "")}"
+    let m = api.signed(owner, "GET", "/api/f/$name/file?path=fragment.json", .None)?
+    s.ok("it has no repo until its first file (the release's code and data run it): no fragment.json of its own (404)", m.status == 404 && js.at(r.body, "repo") == js.text(""), m)
+    let listed = api.signed(owner, "GET", "/api/fragments", .None)?
+    let kind = js.array(js.at(listed.body, "fragments")).and_then({ move l => l.find({ f => js.at(f, "name") == js.of(name) }) }).map({ move f => js.at(f, "kind").clone() })
+    s.ok("its owner's list says it is their skills", kind == .Some(js.text("skills")), listed)
+
+    let r = skills_files(api, name, owner)?
+    let rows: Vec<std.json.Value> = (js.items(js.at(r.body, "files")))
+    let release: Vec<(str, str)> = (rows.filter({ f => js.at(f, "release") == js.yes(true) }).map({ f => ("${(js.at(f, "path").as_str() ?? "")}", "${(js.at(f, "lastCommitSha").as_str() ?? "")}") }))
+    let want: Vec<(str, str)> = fragment.templates.blessed.data("skills").map({ d => ("${d.path}", fragment.templates.blessed.data_version(d)) })
+    s.ok(
+        "its files are the release's managed set (${want.len()} files), each at its version, and none of its own yet",
+        r.status == 200 && !want.is_empty() && release == want && rows.len() == want.len(),
+        "${release.len()} release rows, ${want.len()} wanted; ${r.text[..std.num.min(r.text.len(), 300)]}",
+    )
+    // its making made no repo, and its alarm's pass (the create arms it)
+    // makes none: its first file will
+    let (landed, failed) = (events(api, owner, name, "template"), events(api, owner, name, "template.failed"))
+    s.ok(
+        "its template lands nowhere until its first file: no seed in its create or its alarm, none that failed",
+        landed == 0 && failed == 0,
+        "$landed template, $failed template.failed events: ${((try api.signed(owner, "GET", "/api/f/$name/events?tail=20", .None)).map({ move r => r.text }).ok() ?? "")}",
+    )
+    let apps = "skills/software-development/apps-finite/SKILL.md"
+    let r = skills_read(api, name, owner, apps)?
+    s.ok("a managed skill reads as the release's bytes", r.status == 200 && (fragment.templates.blessed.data_file("skills", apps) is .Some(d) && r.bytes == fragment.templates_assets.bytes(d)), r.status)
+    let r = skills_read(api, name, owner, "skills/nope/SKILL.md")?
+    s.ok("a skill the set has not is no file (404)", r.status == 404, r)
+
+    // a file of its own at a managed path wins; removed, the release's is back
+    let own = "---\nname: apps-finite\ndescription: my own apps skill\n---\n"
+    let w = api.signed(owner, "POST", "/api/f/$name/files", .Some(js.obj([("files", js.list([js.obj([("path", js.of(apps)), ("text", js.of(own))])])), ("key", js.text("own-apps"))])))?
+    let r = skills_read(api, name, owner, apps)?
+    let at: Vec<std.json.Value> = (js.array(js.at(skills_files(api, name, owner)?.body, "files")).map({ move l => l.filter({ f => js.at(f, "path") == js.of(apps) }) }) ?? [])
+    let row = (at.get(0) ?? std.json.Value.Null)
+    let landed = events(api, owner, name, "template")
+    s.ok(
+        "a file of its own at a managed path, its first, makes its repo (its template landed first, once) and wins over the release's, listed once",
+        w.status == 200 && landed == 1 && r.text == own && at.len() == 1 && js.at(row, "release").is_null() && !(js.at(row, "lastCommitSha").as_str() ?? "").starts_with("release:"),
+        js.obj([("rows", js.of(at)), ("read", js.of(r.status)), ("landed", js.of(landed))]),
+    )
+    let w = api.signed(owner, "POST", "/api/f/$name/files", .Some(js.obj([
+        ("files", js.list([js.obj([("path", js.of(apps)), ("delete", js.yes(true))])])),
+        ("key", js.text("own-apps-gone")),
+    ])))?
+    let r = skills_read(api, name, owner, apps)?
+    s.ok("and removed, the release's is back", w.status == 200 && (fragment.templates.blessed.data_file("skills", apps) is .Some(d) && r.bytes == fragment.templates_assets.bytes(d)), r.status)
+
+    // its page, and its site's file routes, read the same
+    let page = api.page(name, "", .Some(view.clone()))?
+    s.ok("its page is the release's", page.status == 200 && page.text.contains("<title>Skills"), page.status)
+    let site = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "__files"), cookie: .Some(view.clone()), extra: [("accept", "application/json")], ..fragment.e2e.api.Call.default() })?
+    let site_paths: Vec<str> = (js.array(js.at(site.body, "files")).map({ move l => seq.filter_map(l, { f => js.at(f, "path").as_str() }) }) ?? [])
+    s.ok("its site lists the managed set too", want.all({ pair => let (p, _) = pair; site_paths.contains(p) }), site.status)
+    let file = api.page(name, "__file?path=${fragment.e2e.api.url_enc(apps)}", .Some(view))?
+    s.ok("and reads a managed skill", file.status == 200 && file.text.contains("name: apps-finite"), file.status)
+
+    // a stranger reads none of it on a members fragment
+    let stranger = api.person()?
+    api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    let r = skills_files(api, name, stranger)?
+    s.ok("a stranger lists none of a members skills fragment (403)", r.status == 403, r)
+    let r = skills_read(api, name, stranger, apps)?
+    s.ok("nor reads one of its skills", r.status == 403, r)
+    // a fragment on a template without data lists only its own
+    let chat = s.named(api, owner, "tskillschat")?
+    let r = api.create_with(owner, js.obj([("name", js.of(chat)), ("template", js.text("chat"))]))?
+    if !(r.status == 200) { fail base.oops("making a chat: $r") }
+    let r = api.signed(owner, "GET", "/api/f/${(js.at(r.body, "name").as_str() ?? "")}/files", .None)?
+    s.ok("a chat's files are its own alone (its template carries no data)", (js.array(js.at(r.body, "files")) is .Some(l) && l.all({ f => js.at(f, "release").is_null() })), r)
+
+}

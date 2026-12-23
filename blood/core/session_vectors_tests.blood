@@ -1,0 +1,28 @@
+namespace fragment.core.session
+
+/// Blood's own: a conversation's file and its index entry are the Rust's to
+/// the byte (crates/core/src/session.rs, printed by it on 2026-12-23): text
+/// past ASCII, a control character, a JSON answer read as text, and
+/// arguments and reasoning past their bound.
+test "a conversations file and entry are the Rusts to the byte" {
+    let v = js.obj([
+        ("format", js.text("")), ("origin", js.text("hermes")), ("id", js.text("20261029_183012_ab12cd")), ("kind", js.text("chat")),
+        ("title", js.text("")), ("agent", js.text("Clio")), ("started_at", js.text("2026-10-29T18:30:12+02:00")),
+        ("messages", js.list([
+            js.obj([("role", js.text("user")), ("at", js.text("2026-10-29T18:30:12.5Z")), ("text", js.text("İstanbul  \"plan\"\n\u{7} 日本語"))]),
+            js.obj([
+                ("role", js.text("assistant")),
+                ("text", js.text("[{\"type\":\"text\",\"text\":\"Yes.\"}]")),
+                ("tool_calls", js.list([js.obj([("name", js.text("search")), ("arguments", js.text("x".repeat(3000)))])])),
+                ("reasoning", js.text("é".repeat(2500))),
+            ]),
+            js.obj([
+                ("role", js.text("tool")), ("text", js.text("ok")), ("tool", js.text("search")), ("call", js.text("c1")),
+                ("files_left", js.list([js.obj([("name", js.text("a.png")), ("why", js.text("not-moved"))])])),
+            ]),
+        ])),
+    ])
+    let (entry, bytes) = shape.read<Session>(v)?.normalized().filed()?
+    assert fragment.core.blob.sha256_hex(bytes) == "d53d6d692b372fc453c960f032377a647962761ffb7a4752487201ba0a76ef25"
+    assert fragment.core.blob.sha256_hex(shape.bytes(entry)) == "398f1132d9b775621e034e7178d534e0bcb02a0bab34325012053fde9ab32e8f"
+}

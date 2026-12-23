@@ -1,0 +1,67 @@
+namespace board
+
+/// The named sizes an HTML frame is drawn at: blobby's artboards
+/// (github.com/Ravindrabisht12/blobby, MIT) and a common viewport height.
+fn size_of(name: str) -> (i64, i64) {
+    match name {
+        "desktop" => (1440, 900),
+        "tablet" => (768, 1024),
+        "mobile" => (390, 844),
+        _ => base.broken("a size is one fragment.json names"),
+    }
+}
+/// A custom size's height when none is given.
+const CUSTOM_HEIGHT: i64 = 900
+
+/// An id is its folder's name and part of a URL; 48 characters leave a
+/// note's anchor (PR 3: `<id>_<x>_<y>`) inside the notes' 64.
+fn is_id(id: str) -> bool {
+    !id.is_empty() && id.len() <= 48 && id.byte(0) != 45 && std.bytes.of_str(id).all({ b => (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 })
+}
+
+/// A name in a frame's folder: letters, digits, `.`, `_`, `-`, not starting
+/// with a dot (so no `..`, and no hidden file).
+fn is_segment(s: str) -> bool {
+    !s.is_empty() && s.byte(0) != 46 && std.bytes.of_str(s).all({ b => (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 })
+}
+
+const PAGE: [str; 2] = [".html", ".htm"]
+const PICTURE: [str; 7] = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".svg"]
+
+/// A put_frame's input as its row holds it, or a refusal saying why.
+fn shaped(it: Put) -> Frame fails { base.Oops } {
+    if !is_id(it.id) { fail base.oops("A frame's id is a-z, 0-9 and -, starting with a letter or digit, at most 48: it names its folder, frames/<id>/.") }
+    let label = app.one_line(it.label)
+    if label.is_empty() { fail base.oops("A frame's label says what it is.") }
+    if it.x.is_none() != it.y.is_none() { fail base.oops("A frame's place is both x and y, or neither.") }
+    let frame = Frame { id: it.id.clone(), kind: it.kind.clone(), label, file: "", size: .None, width: .None, height: .None, x: it.x, y: it.y, rev: 0, at: 0, by: "", agent: .None }
+    if it.kind == "html" { page(it, move frame)? } else { picture(it, move frame)? }
+}
+
+fn page(it: Put, move frame: Frame) -> Frame fails { base.Oops } {
+    let file = it.file.clone() ?? "index.html"
+    check_file(file, PAGE, "An HTML frame is one .html file, everything it needs inline.")?
+    let size = it.size.clone() ?? if it.width.is_none() { "desktop" } else { "custom" }
+    if size == "custom" {
+        let width = it.width ?? fail base.oops("A custom size names its width.")
+        return Frame { file, size: .Some(size), width: .Some(width), height: .Some(it.height ?? CUSTOM_HEIGHT), ..frame }
+    }
+    let drawn = size_of(size)
+    if it.width.is_some() { fail base.oops("A $size frame is ${drawn.0} wide: for another width, use size custom.") }
+    Frame { file, size: .Some(size), width: .Some(drawn.0), height: .Some(it.height ?? drawn.1), ..frame }
+}
+
+fn picture(it: Put, move frame: Frame) -> Frame fails { base.Oops } {
+    let file = it.file.clone() ?? fail base.oops("An image frame names its file: frames/<id>/<file>.")
+    check_file(file, PICTURE, "An image frame's file is a .png, .jpg, .webp, .gif, .avif or .svg.")?
+    if it.size.is_some() { fail base.oops("An image frame has no named size: give a width to scale it.") }
+    if it.height.is_some() { fail base.oops("An image frame keeps its own shape: give a width alone.") }
+    Frame { file, width: it.width, ..frame }
+}
+
+fn check_file(file: str, kinds: [str], refusal: str) fails { base.Oops } {
+    if !file.split("/").all({ s => is_segment(s) }) { fail base.oops("A frame's file is a path in its folder: names of A-Z, a-z, 0-9, ., _ and -, none starting with a dot.") }
+    let low = std.text.ascii_lower_str(file)
+    for kind in kinds { if low.ends_with(kind) { return } }
+    fail base.oops(refusal)
+}

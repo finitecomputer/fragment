@@ -1,0 +1,311 @@
+/// Whose words a message carries, and what they say. A relayed record is
+/// its owner's own words, so a message they forward, or send through an
+/// inline bot, is someone else's: it goes marked so, a line of the
+/// connector's first (where Telegram says it came from), then its text,
+/// every line quoted (`> `), so no line of it reads as theirs. A reply to
+/// another chat's message keeps their words theirs, the part they quote
+/// marked so. Names and titles from Telegram are someone else's text too:
+/// one line, no control or format characters, none of the marks these lines
+/// use, at most NAME_MAX characters.
+namespace telegram
+
+const NAME_MAX: u64 = 64
+// Telegram's own bound on a quote (ReplyParameters `quote`).
+const QUOTE_MAX: u64 = 1024
+// A message's words relayed, at most, in UTF-8 bytes: Telegram's 4096
+// characters of text and the hidden links' addresses it names, beside a
+// quote and the connector's marks, within the bridge's 32 KiB of a
+// message's text.
+const WORDS_MAX_BYTES: u64 = 24 * 1024
+const NOT_MINE: str = "Its words, quoted below, are not mine."
+// Hermes prepends a recording's transcript above the message text, so a
+// forwarded audio attachment says explicitly that the recording and any
+// transcript above are not its owner's words either.
+const NOT_MINE_AUDIO: str = "Its attached recording (including any transcript above) and any words quoted below are not mine."
+const NOBODY: str = "someone Telegram doesn't name"
+
+/// A bracket or a quotation mark, which the connector's own lines use.
+fn is_mark(c: u32) -> bool { c == 0x5B || c == 0x5D || c == 0x22 || c == 0x201C || c == 0x201D }
+
+fn one_line(s: Option<str>) -> str {
+    let out = ""
+    for c in applib.flat(s ?? return "").chars() { if !is_mark(c) { out.push(std.text.from_scalar(c)) } }
+    app.trim(app.first_points(app.trim(out), NAME_MAX))
+}
+
+fn line_at(of: std.json.Value, key: str) -> str { one_line(applib.word(of, key)) }
+
+fn handle(u: std.json.Value) -> str {
+    let name = line_at(u, "username")
+    if name.is_empty() { "" } else { " (@$name)" }
+}
+
+/// A first and a last name, those that are there.
+fn full_name(u: std.json.Value) -> str {
+    let names: Vec<str> = []
+    for k in ["first_name", "last_name"] {
+        let s = applib.word(u, k) ?? ""
+        if !s.is_empty() { names.push(s) }
+    }
+    app.joined(names, " ")
+}
+
+fn person(u: std.json.Value) -> str {
+    let name = one_line(.Some(full_name(u)))
+    if !name.is_empty() { return "“$name”${handle(u)}" }
+    let user = line_at(u, "username")
+    if user.is_empty() { "" } else { "@$user" }
+}
+
+fn a_chat(c: std.json.Value, signature: Option<str>) -> str {
+    let kind = if applib.is_word(c, "type", "channel") { "channel" } else { "group" }
+    let title = line_at(c, "title")
+    let by = one_line(signature)
+    let signed = if by.is_empty() { "" } else { ", signed “$by”" }
+    if title.is_empty() { "a $kind Telegram doesn't name$signed" } else { "the $kind “$title”${handle(c)}$signed" }
+}
+
+/// Bot API MessageOrigin (`forward_origin`, `external_reply.origin`), said.
+fn origin(o: std.json.Value) -> str {
+    match applib.word(o, "type") ?? "" {
+        "user" => a_user(js.at(o, "sender_user")),
+        "hidden_user" => a_hidden(applib.word(o, "sender_user_name")),
+        "chat" => a_chat(js.at(o, "sender_chat"), applib.word(o, "author_signature")),
+        "channel" => a_chat(js.at(o, "chat"), applib.word(o, "author_signature")),
+        _ => NOBODY,
+    }
+}
+
+fn a_user(u: std.json.Value) -> str {
+    let who = person(u)
+    "${if who.is_empty() { "someone" } else { who }}, a Telegram user"
+}
+
+fn a_hidden(name: Option<str>) -> str {
+    let who = one_line(name)
+    "${if who.is_empty() { "someone" } else { "“$who”" }}, a Telegram user who hides their account"
+}
+
+/// A forward's origin: Bot API 7.0's `forward_origin`, or the fields before
+/// it; nothing for no forward.
+fn forwarded(m: std.json.Value) -> Option<str> {
+    let (new, from, chat) = (js.at(m, "forward_origin"), js.at(m, "forward_from"), js.at(m, "forward_from_chat"))
+    if app.truthy(new) { return .Some(origin(new)) }
+    if app.truthy(from) { return .Some(a_user(from)) }
+    if app.truthy(chat) { return .Some(a_chat(chat, applib.word(m, "forward_signature"))) }
+    let name = applib.word(m, "forward_sender_name")
+    if name.is_some() { return .Some(a_hidden(name)) }
+    if app.held(m, "forward_date").is_some() { .Some(NOBODY) } else { .None }
+}
+
+/// `text`, every line of it quoted. A line ends at every break JavaScript
+/// or a reader may see: each starts a line that is quoted in its turn.
+fn quoting(text: str) -> str {
+    let (out, line, after_cr) = ("", "", false)
+    for c in text.chars() {
+        let lf = c == 10
+        if lf && after_cr { after_cr = false; continue }
+        after_cr = c == 13
+        if (c >= 10 && c <= 13) || c == 0x85 || c == 0x2028 || c == 0x2029 {
+            quote_line(mut out, line)
+            out.push("\n")
+            line = ""
+        } else { line.push(std.text.from_scalar(c)) }
+    }
+    quote_line(mut out, line)
+    out
+}
+
+fn quote_line(mut out: str, line: str) {
+    out.push(">")
+    if !line.is_empty() {
+        out.push(" ")
+        out.push(line)
+    }
+}
+
+/// Bot API RichText's words: a string, an array of them, or a styled
+/// part (bold, a link, ...) around one (`text`); a custom emoji by its
+/// alternative, a formula by its source. Bounded by the update's own size,
+/// and RICH_DEPTH_MAX parts deep.
+const RICH_DEPTH_MAX: u64 = 16
+fn plain(rt: std.json.Value, mut out: str, depth: u64 = 0) {
+    match rt {
+        .Str { value } => out.push(value),
+        .List { items } => { if depth < RICH_DEPTH_MAX { for i in 0..items.len() { plain(items[i], mut out, depth + 1) } } }
+        .Object { .. } => {
+            if depth >= RICH_DEPTH_MAX { return }
+            for k in ["alternative_text", "expression"] {
+                if applib.word(rt, k) is .Some(s) { out.push(s); return }
+            }
+            plain(js.at(rt, "text"), mut out, depth + 1)
+        }
+        _ => {}
+    }
+}
+
+/// The part of a message a reply quotes (Bot API TextQuote): its text, or,
+/// chosen from a rich message (as an agent's replies go), its rich texts'
+/// words, a line each; QUOTE_MAX characters of it at most.
+fn quote_of(q: std.json.Value) -> str {
+    let text = applib.word(q, "text") ?? ""
+    if app.trim(text).is_empty() {
+        text = ""
+        let all = js.items(js.at(q, "rich_texts"))
+        for i in 0..all.len() {
+            if i > 0 { text.push("\n") }
+            plain(all[i], mut text)
+        }
+    }
+    app.first_points(app.trim(text), QUOTE_MAX)
+}
+
+/// What its owner's message says, as theirs: `text` (bounded, trimmed)
+/// as it is, or marked as someone else's (above). None: its owner's own
+/// words, unmarked. A reply to a message of this chat names that message
+/// apart (`reply_to`); the part of it they quote, if they chose one, is
+/// said here, quoted, as another chat's is.
+fn marked(m: std.json.Value, text: str, kind: str) -> Option<str> {
+    let what: Vec<str> = []
+    if forwarded(m) is .Some(from) { what.push("forwarded from $from") }
+    if app.truthy(js.at(m, "via_bot")) {
+        let bot = line_at(js.at(m, "via_bot"), "username")
+        what.push("sent through the inline bot ${if bot.is_empty() { "a bot Telegram doesn't name" } else { "@$bot" }}")
+    }
+    if !what.is_empty() {
+        // its egress: one line of the connector's (a name is on one,
+        // `one_line`), then not one line unquoted (`quoting`)
+        return .Some("[Telegram: a message ${app.joined(what, ", ")}. ${if kind.starts_with("audio/") { NOT_MINE_AUDIO } else { NOT_MINE }}]\n${quoting(text)}")
+    }
+    let quote = quote_of(js.at(m, "quote"))
+    let other = js.at(m, "external_reply")
+    if app.truthy(other) {
+        let from = origin(js.at(other, "origin"))
+        return .Some(if quote.is_empty() { "[Telegram: replying to a message from $from, not shown here.]\n\n$text" } else { "[Telegram: replying to a message from $from, quoted below.]\n${quoting(quote)}\n\n$text" })
+    }
+    if !app.truthy(js.at(m, "reply_to_message")) || quote.is_empty() { return .None }
+    .Some("[Telegram: replying to the part of an earlier message quoted below.]\n${quoting(quote)}\n\n$text")
+}
+
+/// Its words with each hidden link's address after the words that carry
+/// it, as Hermes inlines them (Bot API MessageEntity `text_link`: a link
+/// made in Telegram's format menu, a channel post's "read more"), so its
+/// agent can open it. Telegram counts an entity's offset and length in
+/// UTF-16 code units, as a JavaScript string does. A link whose words are
+/// its address already, one too long, out of bounds or splitting a
+/// character, or one overlapping a link before it, is left as it is; so is
+/// one whose address no longer fits, in order, within WORDS_MAX_BYTES
+/// beside every word of the message (no word of theirs is cut for one).
+const ENTITIES_MAX: u64 = 100 // Telegram's own: at most 100 entities a message
+const URL_MAX: u64 = 2048
+
+struct Hidden { from: u64, to: u64, url: str }
+
+/// The hidden links `entities` name in a text of `size` units, by where
+/// each starts.
+fn hidden(entities: std.json.Value, size: u64) -> Vec<Hidden> {
+    let links: Vec<Hidden> = []
+    for e in seq.first_of(js.items(entities), ENTITIES_MAX) {
+        if !applib.is_word(e, "type", "text_link") { continue }
+        let url = applib.word(e, "url") ?? continue
+        let (from, wide) = (whole(e, "offset") ?? continue, whole(e, "length") ?? continue)
+        if from < 0 || wide <= 0 || from > size.to_i64() || wide > size.to_i64() - from { continue }
+        let place = links.len()
+        while place > 0 && links[place - 1].from > from.to_u64() { place -= 1 }
+        links.insert(place, Hidden { from: from.to_u64(), to: (from + wide).to_u64(), url }) ?? base.broken("a place in it is there")
+    }
+    links
+}
+
+/// Where the unit `at` of `text` starts, in bytes, going on from `(unit,
+/// byte)`; none in the middle of a character.
+fn byte_of(text: str, from: (u64, u64), at: u64) -> Option<u64> {
+    let (unit, byte) = from
+    while unit < at {
+        let c = std.text.decode_char(text, byte)
+        unit += if c.c > 0xFFFF { 2 } else { 1 }
+        byte += c.len
+    }
+    if unit == at { .Some(byte) } else { .None }
+}
+
+fn linked(text: str, entities: std.json.Value) -> str {
+    let links = hidden(entities, app.units(text))
+    if links.is_empty() { return text.clone() }
+    let room = WORDS_MAX_BYTES.to_i64() - text.len().to_i64()
+    // `done`: how far the text is said, in units and in bytes; `out`: it
+    let (out, copied, done): (str, u64, (u64, u64)) = ("", 0, (0, 0))
+    for e in links {
+        if e.from < done.0 { continue }
+        let start = byte_of(text, done, e.from) ?? continue
+        let end = byte_of(text, (e.from, start), e.to) ?? continue
+        let url = applib.flat(e.url, "")
+        if url.is_empty() || app.units(url) > URL_MAX { continue }
+        done = (e.to, end)
+        if app.trim(text[start..end]) == url { continue }
+        let bytes = url.len().to_i64() + 3
+        if bytes > room { continue }
+        room -= bytes
+        out.push(text[copied..end])
+        out.push(" ($url)")
+        copied = end
+    }
+    out.push(text[copied..])
+    out
+}
+
+/// What a message that is neither words nor a file carries, in words, as
+/// the connector's one line, or none: a sticker by its emoji, a place by
+/// where it is and a map's link, a contact by name and number, a roll of
+/// the dice by what came up. Telegram's names and numbers in it are
+/// someone else's text, each on one line (`one_line`); an emoji is one
+/// emoji's few characters, or left out.
+fn emoji_of(of: std.json.Value) -> str {
+    let s = applib.word(of, "emoji") ?? return ""
+    if app.units(s) > 16 { return "" }
+    for c in s.chars() { if c < 0x20 || (c >= 0x7F && c < 0xA0) || is_mark(c) || applib.spaced(c) { return "" } }
+    s
+}
+
+fn place_of(l: std.json.Value) -> Option<str> {
+    let (at, on) = (js.at(l, "latitude"), js.at(l, "longitude"))
+    let (lat, lon) = (at.as_f64() ?? return .None, on.as_f64() ?? return .None)
+    if !(lat.abs() <= 90.0) || !(lon.abs() <= 180.0) { return .None }
+    let (at, on) = (app.shown(at), app.shown(on))
+    .Some("$at, $on (https://www.google.com/maps/search/?api=1&query=$at,$on)")
+}
+
+/// The object or the list at `key`, if there is one.
+fn thing(m: std.json.Value, key: str) -> Option<std.json.Value> {
+    let v = js.at(m, key)
+    if v.is_array() || v is .Object { .. } { .Some(v) } else { .None }
+}
+
+/// Those of `parts` that say something, a comma between.
+fn listed(parts: [str]) -> str {
+    let all: Vec<str> = []
+    for p in parts { if !p.is_empty() { all.push(p.clone()) } }
+    app.joined(all, ", ")
+}
+
+fn described(m: std.json.Value) -> Option<str> {
+    if thing(m, "sticker") is .Some(s) {
+        let emoji = emoji_of(s)
+        return .Some(if emoji.is_empty() { "[Telegram: a sticker]" } else { "[Telegram: a sticker $emoji]" })
+    }
+    if thing(m, "venue") is .Some(v) {
+        let named = listed([line_at(v, "title"), line_at(v, "address")])
+        if place_of(js.at(v, "location")) is .Some(at) { return .Some("[Telegram: a place${if named.is_empty() { "" } else { ", $named," }} at $at]") }
+    }
+    if thing(m, "location") is .Some(l) {
+        if place_of(l) is .Some(at) { return .Some("[Telegram: ${if whole(l, "live_period").is_some() { "my live location" } else { "a location" }}, at $at]") }
+    }
+    if thing(m, "contact") is .Some(c) {
+        let who = listed([one_line(.Some(full_name(c))), line_at(c, "phone_number")])
+        if !who.is_empty() { return .Some("[Telegram: a contact, $who]") }
+    }
+    let dice = thing(m, "dice") ?? return .None
+    let value = whole(dice, "value") ?? return .None
+    let emoji = emoji_of(dice)
+    .Some("[Telegram: I rolled ${if emoji.is_empty() { "a die" } else { emoji }}, and it came up $value]")
+}

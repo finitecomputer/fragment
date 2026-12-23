@@ -1,0 +1,125 @@
+namespace fragment.core.session_search
+
+priv fn said(role: str, at: str, text: str) -> fragment.core.session.Message {
+    fragment.core.session.Message { role: role.clone(), at: .Some(at.clone()), text: .Some(text.clone()), ..fragment.core.session.Message.default() }
+}
+
+priv fn session(move messages: Vec<fragment.core.session.Message>) -> fragment.core.session.Session {
+    fragment.core.session.Session {
+        format: "",
+        id: "c1",
+        origin: "hermes",
+        reader: 10,
+        kind: fragment.core.session.Kind.Chat,
+        agent: .Some("Juniper"),
+        title: "Beans",
+        source: .Some("telegram"),
+        with: .Some("Ann"),
+        model: .None,
+        started_at: .Some("2026-10-01T09:00:00.000Z"),
+        ended_at: .None,
+        parts: [],
+        messages,
+    }
+}
+
+priv fn sha(n: u8) -> str {
+    "${base.fmt(n, "064x")}"
+}
+
+/// Goal: a conversation is searched as its turns, as a person reads
+/// them. Method: a chat with a picture, tool calls and their output, a
+/// system prompt, reasoning, a compression's summary, and a reply.
+test "a conversation is searched as its turns" {
+    let picture = fragment.core.session.Attachment { name: "plot.png", media_type: "image/png", size: 3, sha256: sha(1), path: "" }
+    let messages: Vec<fragment.core.session.Message> = [
+        said("system", "2026-10-01T09:00:00.000Z", "You are Juniper."),
+        fragment.core.session.Message { attachments: [picture], ..said("user", "2026-10-01T09:00:01.000Z", "when do I plant beans?") },
+        fragment.core.session.Message { tool_calls: [fragment.core.session.ToolCall { id: .None, name: "web_search", arguments: "{}" }], reasoning: .Some("think"), text: .None, ..said("assistant", "2026-10-01T09:00:02.000Z", "") },
+        fragment.core.session.Message { tool: .Some("web_search"), ..said("tool", "2026-10-01T09:00:03.000Z", "a page of results") },
+        said("assistant", "2026-10-01T09:00:04.000Z", "In spring, after the frost."),
+        fragment.core.session.Message { summary: true, ..said("user", "2026-10-02T09:00:00.000Z", "Ann plants beans in spring.") },
+        said("assistant", "2026-10-02T09:00:01.000Z", "Picking up where we were."),
+        said("user", "2026-10-02T09:01:00.000Z", "and peas?"),
+    ]
+    let Indexed { upsert, left } = upsert_of("sessions/hermes-c1.json", sha(9), session(messages))
+    assert left == 0
+    assert (upsert.source.clone(), upsert.revision.clone(), upsert.title.clone(), upsert.at.clone()) == ("sessions/hermes-c1.json", sha(9), .Some("Beans"), .Some("2026-10-01T09:00:00.000Z"))
+    assert upsert.fields == sorted.Map.of([("kind", "chat"), ("origin", "hermes"), ("source", "telegram")])
+    let got: Vec<(str, str, Option<str>, fragment.proto.search.Location)> = upsert.sections.map({ s => (s.id.clone(), s.text.clone(), s.heading.clone(), base.must(s.location.clone(), "where it is")) })
+    assert got == [
+            ("t1", "Person: when do I plant beans? [plot.png]\nAgent: (used web_search)\nAgent: In spring, after the frost.", .None, fragment.proto.search.Location { from: 1, to: 4 }),
+            ("t2", "Summary: Ann plants beans in spring.", .Some("Summary"), fragment.proto.search.Location { from: 5, to: 5 }),
+            ("t3", "Agent: Picking up where we were.", .None, fragment.proto.search.Location { from: 6, to: 6 }),
+            ("t4", "Person: and peas?", .None, fragment.proto.search.Location { from: 7, to: 7 }),
+        ] // the system prompt, the tool's output and the reasoning left out (its turn, t0, holds nothing)
+    assert upsert.sections[0].at == .Some("2026-10-01T09:00:01.000Z") // a turn is when it began
+    assert upsert.sections[0].context == ["telegram", "Juniper"]
+    assert (try fragment.core.searchable.check(upsert)).is_ok()
+    // the README's example is what is written (templates/sessions/README.md, "Section text")
+    let readme = EMBED_README_MD
+    for section in [upsert.sections[0].text.clone(), upsert.sections[1].text.clone()] {
+        assert readme.contains(section) // the README's "Section text" shows {section:?}
+    }
+}
+
+/// Goal: whatever a conversation holds, its upsert is one the platform
+/// takes (`searchable::check`, the cell's own). Invalid: control
+/// characters in its text, title and source, `=` in a filter, a title
+/// and an agent's name far past their bytes in a script of three bytes
+/// a character.
+test "an upsert is one the platform takes whatever the conversation holds" {
+    let s = session([said("user", "2026-10-01T09:00:00.000Z", "bell\u{7} and\u{1b}[31m color\ttab\nline"), said("assistant", "2026-10-01T09:00:01.000Z", "\u{0}")])
+    s.title = "${std.text.repeat("標題", 200)}\u{1}"
+    s.source = .Some("tele=gram\u{2}")
+    s.agent = .Some(std.text.repeat("名", 200))
+    let Indexed { upsert, .. } = upsert_of("sessions/hermes-c1.json", sha(1), s)
+    assert (try fragment.core.searchable.check(upsert)).is_ok() // {upsert:#?}
+    assert upsert.sections.len() == 1 // a message of control characters alone says nothing
+    assert upsert.sections[0].text == "Person: bell and[31m color\ttab\nline"
+    assert upsert.fields.get("source") == .Some("tele gram")
+}
+
+/// Goal: a conversation that grew keeps its earlier sections as they
+/// were, so only its new turns are embedded again. Method: a chat, then
+/// it with two more turns.
+test "a conversation that grew keeps its earlier sections" {
+    let first: Vec<fragment.core.session.Message> = [said("user", "2026-10-01T09:00:00.000Z", "hello"), said("assistant", "2026-10-01T09:00:01.000Z", "hi"), said("user", "2026-10-01T09:01:00.000Z", "beans?")]
+    let grown = first.clone()
+    grown.append_cloned([said("assistant", "2026-10-01T09:01:01.000Z", "spring"), said("user", "2026-10-01T09:02:00.000Z", "peas?"), said("assistant", "2026-10-01T09:02:01.000Z", "also spring")])
+    let (a, b) = (upsert_of("sessions/k.json", sha(1), session(first)).upsert, upsert_of("sessions/k.json", sha(2), session(grown)).upsert)
+    assert a.sections[0] == b.sections[0]
+    assert b.sections.map({ s => s.id.clone() }) == ["t0", "t1", "t2"]
+    assert b.sections[1].text == "Person: beans?\nAgent: spring" // the turn that grew is embedded again
+}
+
+/// Goal: every upsert is within the capability's limits, whatever the
+/// conversation. Method: a turn past the section limit (split at its
+/// messages), a message past it (split within, at a space), one with no
+/// space, and a conversation of more turns than an upsert takes.
+test "every upsert is within the capabilitys limits" {
+    let words = std.text.repeat("bean ", fragment.proto.search.TEXT_MAX_CHARS / 5 * 3)
+    let solid = std.text.repeat("x", fragment.proto.search.TEXT_MAX_CHARS + 10)
+    let half = std.text.repeat("pea ", fragment.proto.search.TEXT_MAX_CHARS / 4 / 2 + 10)
+    let messages: Vec<fragment.core.session.Message> = [said("user", "2026-10-01T09:00:00.000Z", half), said("assistant", "2026-10-01T09:00:01.000Z", half), said("assistant", "2026-10-01T09:00:02.000Z", words), said("user", "2026-10-01T09:01:00.000Z", solid)]
+    let Indexed { upsert, left } = upsert_of("sessions/k.json", sha(1), session(messages))
+    assert left == 0
+    let ids: Vec<str> = upsert.sections.map({ s => s.id.clone() })
+    assert ids == ["t0", "t0.1", "t0.2", "t0.3", "t0.4", "t0.5", "t1", "t1.1"]
+    assert upsert.sections[1].location == .Some(fragment.proto.search.Location { from: 1, to: 1 }) // a turn splits at its messages
+    for s in upsert.sections {
+        assert seq.chars(s.text).len() <= fragment.proto.search.TEXT_MAX_CHARS && s.id.len() <= fragment.proto.search.SECTION_ID_MAX_BYTES // {}
+    }
+    assert upsert.sections[2].text.ends_with("bean") && upsert.sections[3].text.starts_with("bean") // a message splits at a space
+    assert seq.chars(upsert.sections[6].text).len() == fragment.proto.search.TEXT_MAX_CHARS // one with none where it must
+
+    let many: Vec<fragment.core.session.Message> = seq.range(0, fragment.proto.search.SECTIONS_MAX + 5).map({ i => said("user", "2026-10-01T09:00:00.000Z", "turn $i") })
+    let Indexed { upsert, left } = upsert_of("sessions/k.json", sha(1), session(many))
+    assert (upsert.sections.len(), left) == (fragment.proto.search.SECTIONS_MAX, 5) // its first sections, the rest counted
+
+    let big = std.text.repeat("y", fragment.proto.search.TEXT_MAX_CHARS)
+    let large: Vec<fragment.core.session.Message> = seq.range(0, 1000).map({ _ => said("user", "2026-10-01T09:00:00.000Z", big) })
+    let Indexed { upsert, left } = upsert_of("sessions/k.json", sha(1), session(large))
+    assert left > 0 && shape.bytes(upsert).len() <= fragment.proto.search.UPSERT_MAX_BYTES // an upsert as sent is at most 4 MiB
+    assert (try fragment.core.searchable.check(upsert)).is_ok()
+}

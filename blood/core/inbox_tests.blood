@@ -1,0 +1,224 @@
+namespace fragment.core.inbox
+
+priv const KEY: [u8; 32] = b"8f742231b10e8888abcd99yyyzzz85a5"
+
+/// `"300"` and the rest as `within_s` of a declaration that has a time.
+priv fn fresh(w: std.json.Value) -> HmacDecl fails { base.Oops } {
+    HmacDecl.read(js.obj([
+        ("secret", js.text("S")),
+        ("header", js.text("x-sig")),
+        ("signed", js.text("{x-time}.{body}")),
+        ("fresh", js.text("x-time")),
+        ("within_s", w.clone()),
+    ]))?
+}
+
+/// The header `name` among these and the signature's.
+priv fn signed_among(pairs: Vec<(str, str)>, sig: str, name: str) -> Option<str> {
+    if name == "x-sig" { .Some(sig.clone()) } else { among(pairs, name) }
+}
+
+/// A declaration that signs `signed`, with a time or without.
+priv fn shape(signed: str, fresh: bool) -> HmacDecl fails { base.Oops } {
+    let o = js.obj([("secret", js.text("S")), ("header", js.text("x-sig")), ("signed", shape.of(signed))])
+    if fresh {
+        js.put(mut o, "fresh", js.text("x-time"))
+        js.put(mut o, "within_s", shape.of(300i64))
+    }
+    HmacDecl.read(o)?
+}
+
+/// A good declaration with `v` at `k`, read.
+priv fn with(k: str, v: std.json.Value) -> Result<HmacDecl, base.Oops> {
+    let o = js.obj([("secret", js.text("S")), ("header", js.text("x-sig")), ("signed", js.text("v0:{body}"))])
+    js.put(mut o, k, v.clone())
+    try HmacDecl.read(o)
+}
+
+priv fn slack() -> HmacDecl {
+    base.sure((try HmacDecl.read(js.obj([
+        ("secret", js.text("SLACK_SIGNING_SECRET")),
+        ("header", js.text("x-slack-signature")),
+        ("prefix", js.text("v0=")),
+        ("signed", js.text("v0:{x-slack-request-timestamp}:{body}")),
+        ("fresh", js.text("x-slack-request-timestamp")),
+        ("within_s", shape.of(300i64)),
+    ]))), "Slack's")
+}
+
+/// The header `name` among these.
+priv fn among(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    seq.find_map(pairs, { pair => if pair.0 == name { .Some(pair.1.clone()) } else { .None } })
+}
+
+/// Goal: Slack's own published example verifies, so the template and
+/// the order of its pieces are Slack's (docs.slack.dev, "Verifying
+/// requests from Slack"). Method: its key, time, body and signature.
+test "slacks published example verifies" {
+    let body = b"token=xyzz0WbapA4vBCDEFasx0q6G&team_id=T1DC2JH3J&team_domain=testteamnow&channel_id=G8PSS9T3V&channel_name=foobar&user_id=U2CERLKJA&user_name=roadrunner&command=%2Fwebhook-collect&text=&response_url=https%3A%2F%2Fhooks.slack.com%2Fcommands%2FT1DC2JH3J%2F397700885554%2F96rGlfmibIGlgcZRskXaIFfN&trigger_id=398738663015.47445629121.803a0bc887a14d10d2c447fce8b6703c"
+    let h: Vec<(str, str)> = [("x-slack-request-timestamp", "1531420618"), ("x-slack-signature", "v0=a2114d57b48eac39b9ad189dd8316235a7b4a8d21a10bd27519666489c69b503")]
+    assert (try slack().check(KEY, { name => among(h, name) }, body, 1531420618 + 299)).is_ok()
+}
+
+/// Goal: a delivery is taken only signed, now, by its secret, over
+/// these bytes; each refusal says why (valid, invalid). Method: one
+/// signed delivery, then each piece of it wrong in turn.
+test "a delivery is taken only signed now" {
+    let d = slack()
+    let (now, body) = (1_790_000_000i64, b"{\"type\":\"event_callback\"}")
+    let at = "$now"
+    let sig = base.must(d.sign(KEY, { name => among([("x-slack-request-timestamp", at.clone())], name) }, body), "it is there")
+    assert sig.starts_with("v0=") && sig.len() == 3 + 64 // {sig}
+    let signed: Vec<(str, str)> = [("x-slack-request-timestamp", at.clone()), ("x-slack-signature", sig.clone())]
+    assert (try d.check(KEY, { name => among(signed, name) }, body, now)).is_ok() // good
+    assert (try d.check(KEY, { name => among([("x-slack-request-timestamp", at.clone()), ("x-slack-signature", "v0=${base.trim_start(std.text.upper(sig), "V0=")}")], name) }, body, now)).is_ok() // hex in either case
+    assert base.refusal((try d.check(b"another secret", { name => among(signed, name) }, body, now))) == Refused.Mismatch // another secret
+    assert base.refusal((try d.check(KEY, { name => among(signed, name) }, b"{\"type\":\"event_callback\" }", now))) == Refused.Mismatch // other bytes
+    let flipped = "${sig[..sig.len() - 1]}${if sig.ends_with("0") { "1" } else { "0" }}"
+    assert base.refusal((try d.check(KEY, { name => among([("x-slack-request-timestamp", at.clone()), ("x-slack-signature", flipped.clone())], name) }, body, now))) == Refused.Mismatch // a bad signature
+    let earlier = "${(now - 1)}"
+    assert base.refusal((try d.check(KEY, { name => among([("x-slack-request-timestamp", earlier.clone()), ("x-slack-signature", sig.clone())], name) }, body, now))) == Refused.Mismatch // the time is signed
+    assert (try d.check(KEY, { name => among(signed, name) }, body, now + 300)).is_ok() // at the window's edge
+    assert base.refusal((try d.check(KEY, { name => among(signed, name) }, body, now + 301))) == Refused.Stale // stale
+    assert base.refusal((try d.check(KEY, { name => among(signed, name) }, body, now - 301))) == Refused.Stale // from the future
+    let v1 = "v1=${sig[3..]}"
+    assert base.refusal((try d.check(KEY, { name => among([("x-slack-request-timestamp", at.clone()), ("x-slack-signature", v1.clone())], name) }, body, now))) == Refused.Malformed // the wrong prefix
+    let bare = base.trim_start(sig, "v0=")
+    assert base.refusal((try d.check(KEY, { name => among([("x-slack-request-timestamp", at.clone()), ("x-slack-signature", bare.clone())], name) }, body, now))) == Refused.Malformed // no prefix
+    assert base.refusal((try d.check(KEY, { name => among([("x-slack-request-timestamp", at.clone()), ("x-slack-signature", "v0=zz")], name) }, body, now))) == Refused.Malformed // not hex
+    assert base.refusal((try d.check(KEY, { name => among([("x-slack-request-timestamp", "soon"), ("x-slack-signature", sig.clone())], name) }, body, now))) == Refused.Malformed // a time not in seconds
+    assert base.refusal((try d.check(KEY, { name => among([("x-slack-request-timestamp", at.clone())], name) }, body, now))) == Refused.Missing("x-slack-signature") // no signature
+    assert base.refusal((try d.check(KEY, { name => among([("x-slack-signature", sig.clone())], name) }, body, now))) == Refused.Missing("x-slack-request-timestamp") // no time
+    assert Refused.Missing("x-slack-signature").message() == "no x-slack-signature header"
+}
+
+/// Goal: a webhook signing its body alone, with no time (GitHub's
+/// shape), is one too.
+test "a body alone with no time" {
+    let d = HmacDecl.read(js.obj([
+        ("secret", js.text("GITHUB_WEBHOOK_SECRET")),
+        ("header", js.text("x-hub-signature-256")),
+        ("prefix", js.text("sha256=")),
+        ("signed", js.text("{body}")),
+    ]))?
+    assert d.fresh == .None
+    let sig = base.must(d.sign(b"It's a Secret to Everybody", { name => among([], name) }, b"Hello, World!"), "it is there")
+    // GitHub's published example (docs.github.com, "Validating webhook deliveries")
+    assert sig == "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+    assert (try d.check(b"It's a Secret to Everybody", { name => among([("x-hub-signature-256", sig.clone())], name) }, b"Hello, World!", 0)).is_ok()
+}
+
+/// Goal: `inbox.hmac` reads only its own keys, each of its shape, and
+/// a `signed` naming `{body}` once and only headers an inbox reads;
+/// what it reads it writes back the same.
+test "its declaration is checked" {
+    let ok = js.obj([("secret", js.text("S")), ("header", js.text("x-sig")), ("signed", js.text("v0:{body}"))])
+    let d = HmacDecl.read(ok)?
+    assert d.prefix == ""
+    assert HmacDecl.read(d.to_json())? == d
+    assert HmacDecl.read(slack().to_json())? == slack()
+    let refused: Vec<Result<HmacDecl, base.Oops>> = [
+        with("signed", js.text("v0:{x-time}")),
+        with("signed", js.text("{body}{body}")),
+        with("signed", js.text("{body}}")),
+        with("signed", js.text("{body")),
+        with("signed", js.text("{x-fragment-inbox-token}{body}")),
+        with("signed", js.text("{cookie}{body}")),
+        with("signed", js.text("{X-Time}{body}")),
+        with("signed", shape.of("${std.text.repeat("a", SIGNED_MAX_BYTES)}{body}")),
+        with("secret", js.text("lower")),
+        with("header", js.text("authorization")),
+        with("prefix", js.text("v0 =")),
+        with("prefix", shape.of(std.text.repeat("p", PREFIX_MAX_BYTES + 1))),
+        with("fresh", js.text("x-time")),
+        with("within_s", shape.of(300i64)),
+        with("also", shape.of(1i64)),
+        try HmacDecl.read(js.obj([("secret", js.text("S")), ("header", js.text("x-sig"))])),
+        try HmacDecl.read(js.text("x")),
+    ]
+    for r in refused {
+        assert r.is_err() // {r:?}
+    }
+
+    assert fresh(shape.of(1i64))?.fresh == .Some(("x-time", 1))
+    assert fresh(shape.of(WITHIN_MAX_S))?.fresh == .Some(("x-time", WITHIN_MAX_S))
+    for bad in [shape.of(0i64), shape.of(WITHIN_MAX_S + 1), shape.of(-1i64), std.json.Value.from_f64(1.5), js.text("300")] {
+        assert (try fresh(bad.clone())).is_err() // {bad}
+    }
+    // one reading of what is signed: no header but the time, which is
+    // signed, followed by text that starts with no digit, and {body} last
+
+    for (signed, fresh) in [("{body}", false), ("v0:{body}", false), ("{x-time}.{body}", true), ("v0:{x-time}:{body}", true)] {
+        assert (try shape(signed, fresh)).is_ok() // {signed}
+    }
+    for (signed, fresh) in [
+        ("{x-a}:{body}", false),
+        ("{x-time}.{body}", false),
+        ("{body}", true),
+        ("{x-other}.{body}", true),
+        ("{x-time}{body}", true),
+        ("{x-time}1{body}", true),
+        ("{x-time}:{body}:", true),
+        ("v0:{body}:{x-time}", true),
+        ("{x-a}:{x-time}:{body}", true),
+        ("{x-before}:{x-time}:{x-after}:{body}", true),
+    ] {
+        let e = base.refusal((try shape(signed, fresh)))
+        assert e.says.contains("one reading") // {signed}: {e}
+    }
+}
+
+/// Goal: a captured delivery, its signed bytes kept and its time made
+/// now, is refused under every declaration deploy takes (valid,
+/// replay): re-timed under Slack's template; its time unsigned; and
+/// Codex's shift on #1289, bytes moved between headers so the same
+/// signed string reads a newer time. Deploy takes only the first.
+test "a captured delivery retimed is refused" {
+    let (then, now) = (1_790_000_000i64, 1_790_000_000i64 + 86_400)
+    let (t, n) = ("$then", "$now")
+    let (after, before) = ("$n:z", "a:$t")
+    let body = b"{\"type\":\"event_callback\"}"
+    let cases: [(str, Vec<(str, str)>, Vec<(str, str)>); 3] = [
+        ("v0:{x-time}:{body}", [("x-time", t.clone())], [("x-time", n.clone())]),
+        ("{body}", [("x-time", t.clone())], [("x-time", n.clone())]),
+        ("{x-before}:{x-time}:{x-after}:{body}", [("x-before", "a"), ("x-time", t.clone()), ("x-after", after.clone())], [("x-before", before.clone()), ("x-time", n.clone()), ("x-after", "z")]),
+    ]
+    let deployed: Vec<str> = []
+    for (signed, captured, replayed) in cases {
+        let .Ok(d) = try HmacDecl.read(js.obj([
+            ("secret", js.text("S")),
+            ("header", js.text("x-sig")),
+            ("prefix", js.text("v0=")),
+            ("signed", shape.of(signed)),
+            ("fresh", js.text("x-time")),
+            ("within_s", shape.of(300i64)),
+        ])) else { continue }
+        deployed.push(signed.clone())
+        let sig = base.must(d.sign(KEY, { name => among(captured, name) }, body), "it signs")
+        assert (try d.check(KEY, { name => signed_among(captured, sig, name) }, body, then)).is_ok() // {signed}: taken when it came
+        assert base.refusal((try d.check(KEY, { name => signed_among(replayed, sig, name) }, body, now))) == Refused.Mismatch // {signed}: replayed with a new time
+    }
+    assert deployed == ["v0:{x-time}:{body}"] // deploy takes Slack's template only
+}
+
+
+/// Goal: a time is Unix seconds in digits alone; signed well with a
+/// sign, a space, or none, it is refused, never read loosely.
+test "a time not in digits is refused" {
+    let (d, now, body) = (slack(), 1_790_000_000i64, b"{}")
+    for at in ["+$now", " $now", "$now ", ""] {
+        let sig = base.must(d.sign(KEY, { name => among([("x-slack-request-timestamp", at.clone())], name) }, body), "it is there")
+        let h: Vec<(str, str)> = [("x-slack-request-timestamp", at.clone()), ("x-slack-signature", sig.clone())]
+        assert base.refusal((try d.check(KEY, { name => among(h, name) }, body, now))) == Refused.Malformed // {at:?}
+    }
+}
+
+/// Goal: an answer is null or `{body}`, its type its body's.
+test "an answer is null or a body" {
+    assert (try answer(std.json.Value.Null)) == .Ok(Answer.Platform)
+    assert (try answer(js.obj([("body", js.text("3eZbrw1aBm2rZgRNFdxV2595E9CY3gmdALWMmHkvFXO7tYXAYM8P"))]))) == .Ok(Answer.Text("3eZbrw1aBm2rZgRNFdxV2595E9CY3gmdALWMmHkvFXO7tYXAYM8P"))
+    assert (try answer(js.obj([("body", js.obj([("type", shape.of(1i64))]))]))) == .Ok(Answer.Json(r#"{"type":1}"#))
+    for bad in [js.obj([]), js.obj([("body", js.text("x")), ("type", js.text("text/html"))]), js.obj([("status", shape.of(200i64))]), js.text("x"), js.list([])] {
+        assert (try answer(bad)).is_err() // {bad}
+    }
+}

@@ -1,0 +1,358 @@
+/// The local run (main.rs `local`): what serves beside its node, and the
+/// node's lanes from its start to its end.
+namespace fragment.e2e
+
+/// What serves beside the node for the whole run: the vendor fakes, and the
+/// operator's private home. Rust's each answer on a thread of their own
+/// until they drop; these answer while `serves` runs.
+pub struct Beside {
+    /// The node's git (none: it is in macrofiche). None or one, as `home`
+    /// is (a `Vec`: what holds an Atomic cannot be looked at inside an Option).
+    pub code: Vec<fragment.fakes.codestorage.CodeStorage>,
+    pub ai: fragment.fakes.workers_ai.WorkersAi,
+    pub push: fragment.fakes.push.PushService,
+    pub mail: fragment.fakes.mail.Mailer,
+    pub stripe: fragment.fakes.stripe.Stripe,
+    pub observability: fragment.fakes.observability.Observability,
+    pub workos: fragment.fakes.workos.WorkOs,
+    pub upstream: fragment.fakes.upstream.Upstream,
+    pub openrouter: fragment.fakes.openrouter.OpenRouter,
+    pub home: Vec<fragment.e2e.lanes.private_agent.PrivateHome>,
+}
+
+/// `org_key`: the code.storage fake's, when the run's git is there. `home`:
+/// where the private home keeps its state, when the run has one.
+pub fn Beside.start(org_key: Option<str>, home: Option<str>) -> Beside needs { e2e.All } fails { base.Oops } {
+    // one that does not start ends the program, and with it the ones before
+    let code = Vec.new_linear<fragment.fakes.codestorage.CodeStorage>()
+    if org_key is .Some(key) {
+        code.push(base.sure((try fragment.fakes.codestorage.CodeStorage.start(fragment.fakes.codestorage.Options { org: ORG.clone(), org_key_pem: .Some(key.clone()) })), "the code.storage fake starts"))
+    }
+    let kept = Vec.new_linear<fragment.e2e.lanes.private_agent.PrivateHome>()
+    if home is .Some(scratch) {
+        kept.push(base.sure((try fragment.e2e.lanes.private_agent.PrivateHome.start(scratch)), "the private home starts"))
+    }
+    Beside {
+        code: move code,
+        ai: base.sure((try fragment.fakes.workers_ai.WorkersAi.start(0)), "the Workers AI fake starts"),
+        push: base.sure((try fragment.fakes.push.PushService.start()), "the push service fake starts"),
+        mail: base.sure((try fragment.fakes.mail.Mailer.start(0, false)), "the mail fake starts"),
+        stripe: base.sure((try fragment.fakes.stripe.Stripe.start(0, STRIPE_KEY)), "the Stripe fake starts"),
+        observability: base.sure((try fragment.fakes.observability.Observability.start(OBSERVABILITY_ACCOUNT, OBSERVABILITY_KEY)), "the Workers Observability fake starts"),
+        workos: base.sure((try fragment.fakes.workos.WorkOs.start(WORKOS_CLIENT, WORKOS_KEY)), "the WorkOS fake starts"),
+        upstream: base.sure((try fragment.fakes.upstream.Upstream.start()), "the upstream fake starts"),
+        openrouter: base.sure((try fragment.fakes.openrouter.OpenRouter.start()), "the OpenRouter fake starts"),
+        home: move kept,
+    }
+}
+
+/// Answers for all of them, until `stop`.
+pub fn Beside.serves(me: Beside) needs { e2e.All } {
+    scope {
+        let code = fork { if me.code.len() == 1 { me.code[0].serves() } }
+        let ai = fork { me.ai.serves() }
+        let push = fork { me.push.serves() }
+        let mail = fork { me.mail.serves() }
+        let stripe = fork { me.stripe.serves() }
+        let observability = fork { me.observability.serves() }
+        let workos = fork { me.workos.serves() }
+        let upstream = fork { me.upstream.serves_with(SWAP_ROUTER_HOST, me.openrouter) }
+        let openrouter = fork { me.openrouter.serves() }
+        let home = fork { if me.home.len() == 1 { me.home[0].serves() } }
+        std.tasks.Task.join_ok(move code)
+        std.tasks.Task.join_ok(move ai)
+        std.tasks.Task.join_ok(move push)
+        std.tasks.Task.join_ok(move mail)
+        std.tasks.Task.join_ok(move stripe)
+        std.tasks.Task.join_ok(move observability)
+        std.tasks.Task.join_ok(move workos)
+        std.tasks.Task.join_ok(move upstream)
+        std.tasks.Task.join_ok(move openrouter)
+        std.tasks.Task.join_ok(move home)
+    }
+}
+
+pub fn Beside.stop(me: Beside) needs { e2e.All } {
+    if me.code.len() == 1 { me.code[0].stop() }
+    me.ai.stop()
+    me.push.stop()
+    me.mail.stop()
+    me.stripe.stop()
+    me.observability.stop()
+    me.workos.stop()
+    me.upstream.stop()
+    me.openrouter.stop()
+    if me.home.len() == 1 { me.home[0].stop() }
+}
+
+pub fn Beside.free(move me: Beside) needs { e2e.All } {
+    let Beside { code, ai, push, mail, stripe, observability, workos, upstream, openrouter, home } = move me
+    for code in move code { code.free() }
+    ai.free()
+    push.free()
+    mail.free()
+    stripe.free()
+    observability.free()
+    workos.free()
+    upstream.free()
+    openrouter.free()
+    for home in move home { home.free() }
+}
+
+/// The local run: a fresh `wrangler dev` node and the fakes. A rehearsal
+/// (`rehearse`: the paid calls it may lend) keeps the hosted lane's rules
+/// on it: the node shaped as a branch deployment (its levers scoped as a
+/// preview's), people signed in through the levers, git moved through the
+/// API, the fakes hidden from the lanes, and each section run or skipped by
+/// what it needs, as on a preview; it ends with the sweep. A shard runs the
+/// sections the table gives it, in the lanes' order.
+pub fn local(only: Option<Vec<str>>, move except: Vec<str>, settings: LocalRun) needs { e2e.All } fails { base.Oops } {
+    // what the Rust gave threads of their own: the stack's work, and what
+    // serves beside the node, each a task until the run has ended
+    let stack = fragment.devstack.Stack.new()
+    let ended = scope {
+        let work = fork { stack.run() }
+        let ended = try local_on(stack, only, except.clone(), settings)
+        stack.close()
+        // the nodes are stopped: what is left of its work waits for a client
+        // that never hangs up (a Chrome the node's Browser Rendering left),
+        // which in Rust was a thread that ended with the process
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move work)
+        ended
+    }
+    stack.free()
+    ended?
+}
+
+/// What `local` settles before anything starts.
+priv struct Ground {
+    root: str,
+    cli: str,
+    tools: fragment.devstack.Tools,
+    org_key: str,
+    run: str,
+    scratch: str,
+    choice: fragment.e2e.store.Choice,
+}
+
+priv fn local_on(stack: fragment.devstack.Stack, only: Option<Vec<str>>, move except: Vec<str>, settings: LocalRun) needs { e2e.All } fails { base.Oops } {
+    let root = fragment.devstack.repo_root()
+    let cli = cli_binary()?
+    let tools = fragment.devstack.Tools.locate()?
+    let org_key = fragment.fakes.codestorage.generate_org_key_pem()
+    let run = run_name()
+    let kept = match settings.scenario {
+        .Some((_, dir, _)) => dir,
+        .None => paths.join(root, "target/e2e"),
+    }
+    let scratch = paths.join(kept, run)
+    make_scratch(scratch)?
+    // the node's git: the fake in this process, or macrofiche started for
+    // the run on its scratch (docs/self-host.md, seam 5)
+    let choice = fragment.e2e.store.Choice.from_env()?
+    if choice == fragment.e2e.store.Choice.Macrofiche && settings.rehearse.is_some() {
+        fail base.oops("a rehearsal keeps a preview's rules, its git hidden from the lanes: drop ${fragment.e2e.store.CODESTORE_VAR}=macrofiche")
+    }
+    // the operator's private home, before the node that lists it (not a
+    // rehearsal's: a preview lists none of the suite's)
+    let at_home = settings.rehearse.is_none() && settings.scenario.is_none()
+    let beside = Beside.start(if choice == fragment.e2e.store.Choice.Fake { .Some(org_key.clone()) } else { .None }, if at_home { .Some(scratch.clone()) } else { .None })?
+    let ground = Ground { root, cli, tools, org_key, run, scratch, choice }
+    let ended = scope {
+        let serving = fork { beside.serves() }
+        let ended = try local_with(stack, beside, ground, only, except.clone(), settings)
+        beside.stop()
+        std.tasks.Task.join_ok(move serving)
+        ended
+    }
+    beside.free()
+    ended?
+}
+
+/// The run on its ground. The suite is made first and holds each thing as it
+/// starts, so whatever fails, its end (`Suite.free`) leaves nothing up.
+priv fn local_with(stack: fragment.devstack.Stack, beside: Beside, ground: Ground, only: Option<Vec<str>>, move except: Vec<str>, settings: LocalRun) needs { e2e.All } fails { base.Oops } {
+    let rehearse = settings.rehearse
+    let scratch = ground.scratch.clone()
+    let test_secret = fragment.devstack.random_hex(32)
+    // a local run's people sign in through the WorkOS fake, and pay the fake
+    // model; a rehearsal's, through the levers, lent paid calls as on a preview
+    let shared = match rehearse {
+        .None => fragment.e2e.api.Run.new(test_secret.clone(), 0),
+        .Some(paid_calls) => fragment.e2e.api.Run.signing_in_by_levers(test_secret.clone(), paid_calls),
+    }
+    let s = Suite.made(.Some(stack), .Some(beside), rehearse.is_some(), only, except.clone(), fragment.e2e.needs.Rung.Local, shared, ground.cli, scratch)
+    defer s.free()
+    s.run = ground.run.clone()
+    s.shard = settings.shard
+    if settings.scenario.is_none() { s.supervised()? }
+    s.hosted_rules = rehearse.is_some()
+    s.org_key = ground.org_key.clone()
+    s.host_secret = fragment.devstack.random_hex(32)
+    s.test_secret = test_secret
+    // before its first node there are none of its containers to remove
+    s.containers_removed = true
+    if ground.choice == fragment.e2e.store.Choice.Macrofiche {
+        s.start_macrofiche(ground)?
+    }
+    // the runtime: wrangler dev's workerd, or celld (docs/self-host.md, seam 1)
+    s.celld = match os.env("FRAGMENT_E2E_RUNTIME") ?? "wrangler" {
+        "wrangler" => .None,
+        "celld" if rehearse.is_some() => fail base.oops("a rehearsal keeps a preview's rules on wrangler dev: drop FRAGMENT_E2E_RUNTIME=celld"),
+        "celld" => .Some(fragment.devstack.celld.CelldTools.locate()?),
+        other => fail base.oops("FRAGMENT_E2E_RUNTIME is wrangler or celld, not $other"),
+    }
+    if settings.scenario is .Some((target, _, _)) {
+        if !((target == "box") == s.celld.is_some()) { fail base.oops("scenario runtime mismatch") }
+    }
+    if s.celld.is_some() && settings.scenario.is_none() { // the disposable guest owns its own disk
+        s.claim_ram(ground)?
+    }
+    let state = match s.ram {
+        .Some(ram) => ram.path(),
+        .None => scratch.clone(),
+    }
+    let cell = paths.join(state, "cell")
+    // what this run leaves, should it die: its parent removes it
+    supervise.note(supervise.journal(), ["left", scratch.clone(), cell.clone(), if s.celld.is_some() { "celld" } else { "" }, if s.ram is .Some(ram) { ram.path() } else { "" }, skips_said(s)])
+    // Ctrl-C (or SIGTERM, SIGHUP) mid-run: the node runs in a process group
+    // of its own, which the terminal's signal does not reach, so the run
+    // kills it and all else it started (the Chromes: `on_termination`),
+    // then removes the containers it left (on celld's krun engine, its VMs)
+    // and its state in RAM, keeping OpenBao's logs in its scratch. Installed
+    // before the project is staged, which can wait on a build.
+    let engine: Option<fragment.devstack.celld.Engine> = match s.celld {
+        .Some(c) => .Some(c.engine.clone()),
+        .None => .None,
+    }
+    let in_ram: Option<fragment.devstack.shm.Remover> = match s.ram {
+        .Some(ram) => .Some(ram.remover()),
+        .None => .None,
+    }
+    let termination = fragment.devstack.signals.on_termination(stack)?
+    let ended = scope {
+        let ear = fork { termination.run(stack, { signal => try on_signal(stack, signal, cell, engine, in_ram, state, scratch) }) }
+        let ended = try s.runs_locally(ground, state, cell, settings)
+        std.tasks.Task.cancel(move ear)
+        ended
+    }
+    termination.free()
+    ended?
+}
+
+/// What a termination signal's end of the run does, its processes killed.
+priv fn on_signal(stack: fragment.devstack.Stack, signal: i32, leftovers: str, engine: Option<fragment.devstack.celld.Engine>, in_ram: Option<fragment.devstack.shm.Remover>, logs_from: str, logs_to: str) needs { e2e.All } fails { base.Oops } {
+    fragment.devstack.signals.print("\nsignal $signal: the run stopped its node and browsers, and removes its containers and images")?
+    match (try remove_leftovers(stack, leftovers, engine)) {
+        .Ok((containers, images)) => fragment.devstack.signals.print("      (removed $containers containers and $images images of this run)")?,
+        .Err(e) => fragment.devstack.signals.print("      could not remove this run's containers or images: $e")?,
+    }
+    if in_ram is .Some(in_ram) {
+        keep_openbao_logs(logs_from, logs_to)
+        match (try in_ram.remove()) {
+            .Ok(_) => fragment.devstack.signals.print("      (removed the run's state from RAM)")?,
+            .Err(e) => fragment.devstack.signals.print("      could not remove the run's state from RAM (the next run removes it): $e")?,
+        }
+    }
+}
+
+/// The run's git in macrofiche.
+priv fn Suite.start_macrofiche(mut me: Suite, ground: Ground) needs { e2e.All } fails { base.Oops } {
+    let bin = fragment.devstack.codestore.macrofiche_bin()?
+    let opts = fragment.devstack.codestore.MacroficheOptions { dir: paths.join(ground.scratch, "macrofiche"), port: fragment.devstack.free_port()?, org: ORG.clone(), key_pem: ground.org_key.clone(), log_dir: ground.scratch.clone() }
+    let (m, took) = fragment.devstack.codestore.Macrofiche.start(me.on_stack()?, bin, opts)?
+    let url = m.url.clone()
+    os.line("code store: macrofiche $bin at $url (ready in ${e2e.took_to(took, 1)}; its log ${m.log})")
+    if std.mem.replace(mut me.macrofiche, .Some(move m)) is .Some(old) { old.free() }
+    let store = fragment.e2e.store.External.new(url, ORG, ground.org_key, "macrofiche")?
+    if std.mem.replace(mut me.store, .Some(move store)) is .Some(old) { old.free() }
+}
+
+/// On celld, the project is staged in RAM, and with it the node's state
+/// (devstack::shm): on the home disk, another job's writes stalled every
+/// SQLite call of the node until it fenced itself (FIN-728). The run's
+/// logs stay in its scratch, on disk. Directories there are named by run
+/// ids, and a gone run's OpenBao logs are kept before its directory goes.
+priv fn Suite.claim_ram(mut me: Suite, ground: Ground) needs { e2e.All } fails { base.Oops } {
+    let ram = fragment.devstack.shm.RunDir.claim(fragment.devstack.shm.root(), me.run, fragment.devstack.shm.ROOM_BYTES, { name => fragment.e2e.hosted.sweep.is_run(name) }, { dir => keep_gone_runs_logs(dir) })?
+    let path = ram.path()
+    if std.mem.replace(mut me.ram, .Some(move ram)) is .Some(old) { old.free() }
+    // where this run's scratch is, should a later run sweep this one's
+    // RAM (`keep_gone_runs_logs`)
+    files.write_text(paths.join(path, SCRATCH_NOTE), ground.scratch) catch { e => fail base.within(e, "note the scratch in $path") }
+    // celld bundles the project's bare imports (`@cloudflare/sandbox`)
+    // from the repo's node_modules, which esbuild looks for above the
+    // project: staged outside the repo, the run's directory links it
+    // (a link its removal takes, never what it links to)
+    let modules = paths.join(ground.root, "node_modules")
+    files.symlink(modules, paths.join(path, "node_modules")) catch { e => fail base.within(e, "link $modules into $path") }
+}
+
+/// From the staged project to the run's end.
+priv fn Suite.runs_locally(mut me: Suite, ground: Ground, state: str, cell: str, settings: LocalRun) needs { e2e.All } fails { base.Oops } {
+    let rehearse = settings.rehearse
+    let project = fragment.devstack.stage_project(cell)?
+    if (me.only is .Some(only) && only.any({ n => n == fragment.e2e.lanes.hermes.SECTION })) {
+        fragment.e2e.lanes.hermes.stage_images(project)?
+    }
+    if me.celld is .Some(c) {
+        os.line("runtime: celld dev (${c.celld}), its computers' engine ${c.engine.value()}")
+    }
+    // the cell's secrets: wrangler's store, or celld's node's backend, a
+    // file of their values or OpenBao (celld's default)
+    let (secrets, with_openbao) = secrets_of(me.celld.is_some(), os.env("FRAGMENT_E2E_SECRETS"))?
+    // in the run's RAM on celld, beside the node's state: on disk, another
+    // job's writes held a secret's read past its deadline
+    if with_openbao {
+        me.openbao.push(openbao(me.on_stack()?, state, me.scratch)?)
+    }
+    me.rung = local_rung(me.celld, rehearse)
+    // the containers its node runs, by what its sections use; a celld
+    // node keeps its computers' class, which its engine runs or not
+    // (docs/self-host.md, seam 2)
+    let (computers, node_doors) = node_classes(fragment.e2e.hosted.plan_local(me.only, me.except.clone(), me.shard, me.rung))
+    me.node_computers = computers || me.celld.is_some()
+    me.node_doors = node_doors
+    let listener = fragment.devstack.hold_port(0)?
+    me.port = listener.port()
+    if std.mem.replace(mut me.listener, .Some(move listener)) is .Some(old) { old.free() }
+    me.tools = .Some(ground.tools.clone())
+    me.project = project
+    me.secrets = secrets
+    me.wiper = .Some(e2e.sure((try fragment.nip98.Keys.generate()), "a key")?)
+    me.containers_removed = false
+    if settings.scenario is .Some((target, dir, driver)) {
+        return me.plays(target, dir, driver)?
+    }
+    if me.shard is .Some(k) {
+        let all = fragment.e2e.lanes.shards()
+        os.line("shard $k/${all.len()}: ${std.text.join(all[k.to_u64() - 1], ", ")}")
+    }
+    let t0 = clock.now()
+    let _ = me.start(true)?
+    // wrangler builds the computer images as it boots: built ahead (xtask's
+    // build), every step is a cache hit, and the boot takes seconds
+    let log = me.node_log() ?? ""
+    let cached = seq.keep(log.lines(), { l => l.starts_with("#") && l.ends_with(" CACHED") }).len()
+    os.line("the node is ready in ${e2e.took_to(e2e.since(t0), 1)} (its image builds: $cached steps cached)")
+    fragment.e2e.lanes.run(mut me)
+    if rehearse.is_some() {
+        fragment.e2e.lanes.run_one(mut me, { mut s, move _ => fragment.e2e.hosted.rehearse_sweep(mut s); .Ok(()) })
+    }
+    finish(mut me)?
+}
+
+/// One disposable scenario on a commit-pinned release, in place of the lanes.
+priv fn Suite.plays(mut me: Suite, target: str, dir: str, driver: str) needs { e2e.All } fails { base.Oops } {
+    let mark = fragment.devstack.built.release(paths.join(me.project, "build")) catch { e => fail base.oops("$e") }
+    let source = mark.made_from ?? fail base.oops("use a commit-pinned release for a disposable node")
+    let chosen = os.env("FRAGMENT_SCENARIO_SOURCE") ?? fail base.oops("environment variable not found")
+    if !(source.len() == 40 && std.bytes.of_str(source).all({ b => std.text.is_ascii_hexdigit(b) }) && chosen == source) { fail base.oops("the selected build changed") }
+    let release = source[..12]
+    let api = me.start_release(true, .Some(release.clone()))?
+    let result = try fragment.e2e.hosted.scenario.once(me, api, target, dir, driver, source)
+    me.stop()?
+    let _ = me.remove_containers()?
+    result?
+}

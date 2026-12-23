@@ -1,0 +1,321 @@
+namespace fragment.core.embed
+
+priv fn openai_slot() -> Slot {
+    let models = js.obj([
+        ("embeddings", js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("http://127.0.0.1:8080/v1")),
+            ("model", js.text("BAAI/bge-m3")),
+            ("dimensions", shape.of(3i64)),
+            ("version", js.text("2024-01")),
+            ("max_input_tokens", shape.of(8192i64)),
+            ("private", js.yes(true)),
+            ("price", js.obj([("input", shape.of(0i64)), ("output", shape.of(0i64))])),
+        ])),
+    ])
+    base.sure((try slot_of(mut models)), "it holds")
+}
+
+priv fn default_slot() -> Slot { std.Default.default() }
+
+test "a rate limit names how long to wait" {
+    assert retry_after_ms(.Some("37"), "") == 37_000 // the header, in seconds
+    assert retry_after_ms(.None, r#"{"error":{"message":"Rate limit reached for tokens. Retry after 37 seconds."}}"#) == 37_000 // Tinfoil's words
+    assert retry_after_ms(.Some("2"), "Retry after 37 seconds") == 2_000 // the header first
+    assert retry_after_ms(.Some("1.5"), "") == 1_500
+    assert retry_after_ms(.None, "slow down") == RETRY_AFTER_DEFAULT_MS // nothing said: the default
+    assert retry_after_ms(.Some("Wed, 21 Oct 2026 07:28:00 GMT"), "") == RETRY_AFTER_DEFAULT_MS // a date is not read: the default
+    assert retry_after_ms(.Some("0"), "") == RETRY_AFTER_MIN_MS // held to the shortest
+    assert retry_after_ms(.Some("86400"), "") == RETRY_AFTER_MAX_MS // held to the longest
+    assert retry_after_ms(.Some("-5"), "retry after 9 seconds") == 9_000 // a header that says nothing sensible: the body
+}
+
+/// A slot of Tinfoil's with more fields, or why it is refused.
+priv fn named_with(extra: std.json.Value) -> Slot fails { base.Oops } {
+    let row = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://inference.tinfoil.sh/v1")),
+        ("model", js.text("nomic-embed-text")),
+        ("dimensions", shape.of(768i64)),
+        ("private", js.yes(true)),
+        ("price", js.obj([("input", std.json.Value.from_f64(0.05)), ("output", shape.of(0i64))])),
+    ])
+    for (k, v) in js.members(extra) {
+        js.put(mut row, k, v.clone())
+    }
+    let models = js.obj([("embeddings", row)])
+    slot_of(mut models)?
+}
+
+test "a slot names the inputs its model takes in one call" {
+    assert named_with(js.obj([]))?.inputs_max == INPUTS_MAX // unnamed, the route's own most
+    let tinfoil = named_with(js.obj([("inputs_max", shape.of(32i64))]))?
+    assert tinfoil.inputs_max == 32
+    // the embeddings route refuses a call past it, before anything is sent
+    assert (try bound(js.obj([("input", shape.all(seq.repeat("x", 32)))]), tinfoil)).is_ok()
+    assert (try bound(js.obj([("input", shape.all(seq.repeat("x", 33)))]), tinfoil)).err() == .Some(Refusal.TooMany { inputs: 33, max: 32 })
+    assert (Refusal.TooMany { inputs: 33, max: 32 }).message().contains("1 to 32")
+    for bad in [shape.of(0i64), shape.of(INPUTS_MAX + 1), js.text("32"), shape.of(-1i64)] {
+        assert base.refusal((try named_with(js.obj([("inputs_max", shape.of(bad.clone()))])))).says.contains("inputs_max") // {bad}
+    }
+}
+
+/// A nomic slot with more fields, or why it is refused.
+priv fn nomic(extra: std.json.Value) -> Slot fails { base.Oops } {
+    let row = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://inference.tinfoil.sh/v1")),
+        ("model", js.text("nomic-embed-text")),
+        ("dimensions", shape.of(768i64)),
+        ("version", js.text("nomic-v1.5")),
+        ("private", js.yes(true)),
+        ("price", js.obj([("input", std.json.Value.from_f64(0.05)), ("output", shape.of(0i64))])),
+    ])
+    for (k, v) in js.members(extra) {
+        js.put(mut row, k, v.clone())
+    }
+    let models = js.obj([("embeddings", row)])
+    slot_of(mut models)?
+}
+
+test "a slot names the prefixes its search embeds after" {
+    let s = nomic(js.obj([("document_prefix", js.text("search_document: ")), ("query_prefix", js.text("search_query: "))]))?
+    assert s.question("ferry friday") == "search_query: ferry friday"
+    let space = s.search_space()
+    assert space.document_prefix == .Some("search_document: ") && space.query_prefix == .Some("search_query: ")
+    assert s.space() == Space { model: "nomic-embed-text", dimensions: 768, version: .Some("nomic-v1.5") } // the embeddings route's space is its model's: it embeds an agent's input as given
+    // none named: the question as asked, and a space of no prefixes
+    let plain = nomic(js.obj([]))?
+    assert (plain.question("ferry"), plain.search_space().document_prefix) == ("ferry", .None)
+    assert plain.search_space() != space // another prefix is another space
+    for bad in [js.text(""), js.text("a\u{7}b"), shape.of(std.text.repeat("x", PREFIX_TOKENS_MAX + 1)), shape.of(7i64)] {
+        assert base.refusal((try nomic(js.obj([("document_prefix", shape.of(bad.clone()))])))).says.contains("document_prefix") // {bad}
+        assert base.refusal((try nomic(js.obj([("query_prefix", shape.of(bad.clone()))])))).says.contains("query_prefix") // {bad}
+    }
+    assert (try nomic(js.obj([("document_prefix", shape.of(std.text.repeat("x", PREFIX_TOKENS_MAX)))]))).is_ok() // at most PREFIX_TOKENS_MAX
+}
+
+priv fn slot_named(row: std.json.Value) -> Slot fails { base.Oops } {
+    let models = js.obj([("embeddings", row.clone())])
+    slot_of(mut models)?
+}
+
+test "a slot names its space" {
+    let none = js.obj([])
+    assert slot_of(mut none)? == default_slot()
+    let s = openai_slot()
+    assert s.space() == Space { model: "BAAI/bge-m3", dimensions: 3, version: .Some("2024-01") }
+    assert s.private && s.max_input_tokens == 8192 && default_slot().max_input_tokens == MAX_INPUT_TOKENS_DEFAULT
+    for (row, why) in [
+        (js.obj([("provider", js.text("workers_ai")), ("model", js.text("@cf/baai/bge-m3"))]), "dimensions"),
+        (js.obj([("provider", js.text("workers_ai")), ("model", js.text("@cf/baai/bge-m3")), ("dimensions", shape.of(0i64))]), "dimensions"),
+        (js.obj([
+            ("provider", js.text("workers_ai")),
+            ("model", js.text("@cf/baai/bge-m3")),
+            ("dimensions", shape.of(1024i64)),
+            ("version", js.text("a b")),
+        ]), "version"),
+        (js.obj([
+            ("provider", js.text("workers_ai")),
+            ("model", js.text("@cf/baai/bge-m3")),
+            ("dimensions", shape.of(1024i64)),
+            ("private", js.text("yes")),
+        ]), "private"),
+        (js.obj([
+            ("provider", js.text("workers_ai")),
+            ("model", js.text("@cf/baai/bge-m3")),
+            ("dimensions", shape.of(1024i64)),
+            ("max_input_tokens", shape.of(0i64)),
+        ]), "max_input_tokens"),
+        (js.obj([
+            ("provider", js.text("workers_ai")),
+            ("model", js.text("@cf/baai/bge-m3")),
+            ("dimensions", shape.of(1024i64)),
+            ("max_input_tokens", shape.of(127i64)),
+        ]), "128 to"),
+        (js.obj([
+            ("provider", js.text("workers_ai")),
+            ("model", js.text("@cf/baai/bge-m3")),
+            ("dimensions", shape.of(1024i64)),
+            ("images", js.yes(true)),
+        ]), "images"),
+        (js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://x.example/v1")),
+            ("model", js.text("m")),
+            ("dimensions", shape.of(8i64)),
+            ("body", js.obj([])),
+        ]), "body"),
+        (js.text("bge"), "an object"),
+    ] {
+        let err = base.refusal((try slot_named(row)))
+        assert err.says.contains(why) // {err}
+    }
+}
+
+priv fn refused(body: std.json.Value) -> Refusal {
+    base.refusal((try bound(body, std.Default.default())))
+}
+
+test "a call is bounded before it is sent" {
+    let s = default_slot()
+    let b = bound(js.obj([("input", js.text("hello")), ("model", js.text("embeddings"))]), s)?
+    assert (b.inputs, b.format) == (["hello"], Format.Float)
+    assert bound(js.obj([
+        ("input", js.list([js.text("a"), js.text("b")])),
+        ("encoding_format", js.text("base64")),
+        ("dimensions", shape.of(1024i64)),
+        ("model", shape.of(MODEL_DEFAULT)),
+    ]), s)?.format == Format.Base64
+    assert refused(js.obj([("input", js.list([shape.of(1i64), shape.of(2i64)]))])) == Refusal.Input
+    assert refused(js.obj([("input", js.list([]))])) == Refusal.TooMany { inputs: 0, max: INPUTS_MAX }
+    assert refused(js.obj([("input", shape.all(seq.repeat("x", INPUTS_MAX + 1)))])) == Refusal.TooMany { inputs: INPUTS_MAX + 1, max: INPUTS_MAX }
+    assert refused(js.obj([("input", js.list([js.text("ok"), shape.of(std.text.repeat("x", 510))]))])) == Refusal.TooLong { index: 1, window: 512, tokens: 513 }
+    assert (try bound(js.obj([("input", shape.of(std.text.repeat("x", 509)))]), s)).is_ok() // a window's tokens exactly
+    assert refused(js.obj([("input", js.text(" "))])) == Refusal.Empty
+    assert refused(js.obj([("input", js.text("x")), ("model", js.text("cheap"))])) == Refusal.Model("cheap")
+    assert refused(js.obj([("input", js.text("x")), ("dimensions", shape.of(256i64))])) == Refusal.Dimensions(256)
+    assert refused(js.obj([("input", js.text("x")), ("encoding_format", js.text("int8"))])) == Refusal.Format("int8")
+    assert (Refusal.TooMany { inputs: 0, max: INPUTS_MAX }).message().contains("1 to 100")
+}
+
+/// Each text's tokens as BGE-M3 reads them, `<s>` and `</s>` included:
+/// counted by its tokenizer.json (BAAI/bge-m3, sha256 21106b6d…dd08)
+/// with Hugging Face tokenizers 0.21, nothing truncated.
+priv fn bge_m3_read() -> Vec<(str, u64)> {
+    let tight = std.text.repeat("|a|b|c|\n", 64)
+    [
+        (std.text.repeat("1,2,3,4,5,6,7,8,9,0\n", 70), 773),
+        (std.text.repeat("The release plan keeps every agent running while the cell rolls forward, and a failed check rolls it back before anyone notices. ", 4), 115),
+        (std.text.repeat("x", 509), 172),
+        (std.text.repeat("{\"k\":[1,2,3]}", 40), 402),
+        ("${tight[..508]}", 511),
+        ("${tight[..509]}", 512),
+        ("${tight[..510]}", 513),
+        (std.text.repeat("搜索索引在每次写入后更新，删除的内容不会再出现。", 6), 99),
+        (std.text.repeat("検索の索引は書き込みのたびに更新されます。", 6), 81),
+        (std.text.repeat("검색 색인은 쓰기마다 갱신되고 삭제된 내용은 다시 나타나지 않습니다. ", 4), 75),
+        (std.text.repeat("يتم تحديث فهرس البحث بعد كل كتابة. ", 6), 63),
+        (std.text.repeat("खोज सूचकांक हर लेखन के बाद अद्यतन होता है। ", 5), 68),
+        (std.text.repeat("Поисковый индекс обновляется после каждой записи. ", 5), 58),
+        (std.text.repeat("Ἐν ἀρχῇ ἦν ὁ λόγος. ", 10), 143),
+        (std.text.repeat("😀🚀👩\u{200d}👩\u{200d}👧\u{200d}👦🇺🇸", 15), 167),
+        (std.text.repeat("ﷺ", 30), 122),
+        (std.text.repeat("ﬁ", 120), 122),
+        (std.text.repeat("e\u{301}", 120), 122),
+    ]
+}
+
+test "the window holds on real tokens" {
+    for (text, read) in bge_m3_read() {
+        assert tokens_max(text) >= read // {read} tokens read, at most {} bounded: {text:?}
+    }
+    // An average bytes a token is no bound: 1,400 bytes of numbers is 773
+    // tokens, and 90 bytes of "ﷺ" 122.
+    let numbers = std.text.repeat("1,2,3,4,5,6,7,8,9,0\n", 70)
+    assert nums.div_ceil(numbers.len(), ESTIMATE_BYTES_A_TOKEN) < 773
+    assert std.text.repeat("ﷺ", 30).len() < 122
+    let s = default_slot()
+    assert base.refusal((try bound(js.obj([("input", shape.of(numbers))]), s))) == Refusal.TooLong { index: 0, window: 512, tokens: 1403 }
+    assert base.refusal((try bound(js.obj([("input", shape.of(std.text.repeat("ﷺ", 30)))]), s))) == Refusal.TooLong { index: 0, window: 512, tokens: 993 }
+    // At the window exactly, where BGE-M3 reads as many as are bounded.
+    let tight = std.text.repeat("|a|b|c|\n", 64)
+    assert (try bound(js.obj([("input", shape.of(tight[..509]))]), s)).is_ok()
+    assert base.refusal((try bound(js.obj([("input", shape.of(tight[..510]))]), s))) == Refusal.TooLong { index: 0, window: 512, tokens: 513 }
+    let multilingual = std.text.repeat("Поисковый индекс обновляется после каждой записи. ", 5)
+    assert tokens_max(multilingual) == 488
+    assert (try bound(js.obj([("input", shape.of(multilingual))]), Slot { max_input_tokens: 488, ..default_slot() })).is_ok()
+    assert (try bound(js.obj([("input", shape.of(multilingual))]), Slot { max_input_tokens: 487, ..default_slot() })).is_err()
+}
+
+test "a character is read as its longest form" {
+    assert char_tokens_max(std.text.Char(0x61)) == 1
+    assert char_tokens_max(std.text.Char(0xE9)) == 3 // e and a combining accent
+    assert char_tokens_max(std.text.Char(0xFB01)) == 3 // its own bytes: NFKD's fi is two
+    assert char_tokens_max(std.text.Char(0xFDFA)) == CHAR_TOKENS_MAX // NFKD: eighteen characters
+    assert char_tokens_max(std.text.Char(0xD55C)) == 9 // three jamo
+    assert tokens_max("") == OVERHEAD_TOKENS.to_u64()
+}
+
+test "no character is read as more than char tokens max" {
+    let most = 0u32
+    for c in 0u32..0x110000 {
+        if c >= 0xD800 && c < 0xE000 { continue } // no character
+        most = std.num.max(most, char_tokens_max(std.text.Char(c)))
+    }
+    assert most == CHAR_TOKENS_MAX
+}
+
+test "requests carry the inputs alone" {
+    let inputs = ["a"]
+    assert request(default_slot(), inputs) == js.obj([("text", js.list([js.text("a")]))])
+    assert request(openai_slot(), inputs) == js.obj([("model", js.text("BAAI/bge-m3")), ("input", js.list([js.text("a")])), ("encoding_format", js.text("float"))])
+}
+
+test "answers are one space and unit length" {
+    let s = openai_slot()
+    let ok = js.obj([
+        ("data", js.list([js.obj([
+            ("index", shape.of(1i64)),
+            ("embedding", js.list([std.json.Value.from_f64(0.0), std.json.Value.from_f64(3.0), std.json.Value.from_f64(4.0)])),
+        ]), js.obj([
+            ("index", shape.of(0i64)),
+            ("embedding", js.list([std.json.Value.from_f64(2.0), std.json.Value.from_f64(0.0), std.json.Value.from_f64(0.0)])),
+        ])])),
+        ("usage", js.obj([("prompt_tokens", shape.of(7i64))])),
+    ])
+    assert answer(s, 2, ok)? == [[1.0, 0.0, 0.0], [0.0, 0.6, 0.8]]
+    assert base.refusal((try answer(s, 3, ok))) == Fault.Count { asked: 3, answered: 2 }
+    let long = js.obj([
+        ("data", js.list([js.obj([
+            ("index", shape.of(0i64)),
+            ("embedding", js.list([std.json.Value.from_f64(1.0), std.json.Value.from_f64(0.0), std.json.Value.from_f64(0.0), std.json.Value.from_f64(0.0)])),
+        ])])),
+    ])
+    assert base.refusal((try answer(s, 1, long))) == Fault.Dimensions { slot: 3, answered: 4 }
+    assert base.refusal((try answer(s, 1, js.obj([
+        ("data", js.list([js.obj([
+            ("index", shape.of(0i64)),
+            ("embedding", js.list([std.json.Value.from_f64(0.0), std.json.Value.from_f64(0.0), std.json.Value.from_f64(0.0)])),
+        ])])),
+    ])))) == Fault.Value
+    assert base.refusal((try answer(s, 2, js.obj([
+        ("data", js.list([js.obj([
+            ("index", shape.of(0i64)),
+            ("embedding", js.list([std.json.Value.from_f64(1.0), std.json.Value.from_f64(0.0), std.json.Value.from_f64(0.0)])),
+        ]), js.obj([
+            ("index", shape.of(0i64)),
+            ("embedding", js.list([std.json.Value.from_f64(1.0), std.json.Value.from_f64(0.0), std.json.Value.from_f64(0.0)])),
+        ])])),
+    ])))) == Fault.Shape
+    let w = Slot { dimensions: 2, ..default_slot() }
+    assert answer(w, 1, js.obj([
+        ("shape", js.list([shape.of(1i64), shape.of(2i64)])),
+        ("data", js.list([js.list([std.json.Value.from_f64(0.0), std.json.Value.from_f64(2.0)])])),
+    ]))? == [[0.0, 1.0]]
+    assert base.refusal((try answer(w, 1, js.obj([("result", js.obj([]))])))) == Fault.Shape
+}
+
+test "usage is reported or estimated" {
+    let inputs = ["abcdefg", "hi"]
+    let reported = base.must(usage_of(openai_slot(), inputs, js.obj([("usage", js.obj([("prompt_tokens", shape.of(9i64))]))])), "it is there")
+    assert reported == fragment.core.price.usage.Usage.Tokens { model: "BAAI/bge-m3", input: 9, cached_input: 0, cache_write: 0, output: 0 }
+    // 7 bytes is 3 tokens estimated, 2 bytes 1
+    let counted = base.must(usage_of(default_slot(), inputs, js.obj([("data", js.list([]))])), "it is there")
+    assert counted == fragment.core.price.usage.Usage.Tokens { model: MODEL_DEFAULT.clone(), input: 4, cached_input: 0, cache_write: 0, output: 0 }
+}
+
+test "replies are openai shaped and name their space" {
+    let s = default_slot()
+    let usage = fragment.core.price.usage.Usage.Tokens { model: MODEL_DEFAULT.clone(), input: 5, cached_input: 0, cache_write: 0, output: 0 }
+    let r = reply(s, Format.Float, [[1.0, 0.0]], .Some(usage))
+    assert js.nth(js.at(r, "data"), 0) == js.obj([
+        ("object", js.text("embedding")),
+        ("index", shape.of(0i64)),
+        ("embedding", js.list([std.json.Value.from_f64(1.0), std.json.Value.from_f64(0.0)])),
+    ])
+    assert (js.at(r, "model"), js.at(js.at(r, "usage"), "prompt_tokens"), js.at(js.at(r, "space"), "dimensions")) == (shape.of(MODEL_DEFAULT), shape.of(5i64), shape.of(1024i64))
+    let b = reply(s, Format.Base64, [[1.0, 0.0]], .None)
+    let bytes = base64.decode(base.must(js.at(js.nth(js.at(b, "data"), 0), "embedding").as_str(), "it is there"))?
+    assert bytes == [0, 0, 0x80, 0x3f, 0, 0, 0, 0]
+}

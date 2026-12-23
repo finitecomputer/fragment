@@ -1,0 +1,331 @@
+/// Cloudflare as a rollout acts on it (rollout.blood), and what wrangler's
+/// runs say.
+namespace fragment.xtask.deploy
+
+/// How much of each of a try's streams is kept to classify its failure:
+/// the end, where wrangler says what failed (an image's build before it
+/// prints a lot).
+pub const DEPLOY_KEPT_BYTES: u64 = 1 << 20
+
+/// Docker's, when an image's push waits too long for the registry's answer
+/// (the hand deploys' 4 GB layer did): pushed again, the layers the
+/// registry has are skipped. Only a deploy that builds an image pushes one.
+pub const PUSH_TIMEOUT: str = "timeout awaiting response headers"
+
+/// Wrangler's (4.145), when it uploaded the Worker and then could not
+/// apply its Durable Object-managed Container application settings (it
+/// reads the new version back first, which Cloudflare may answer "not
+/// ready" for longer than wrangler asks: 2026-10-24); its next sentence
+/// says to run the same `wrangler deploy` again.
+pub const SETTINGS_UNAPPLIED: str = "The Worker version was deployed, but Wrangler could not finish applying its Durable Object-managed Container application settings."
+
+/// Wrangler's (4.145), when it uploaded a Worker it had just made and then
+/// read it back (`GET …/workers/workers/<name>`, for its triggers) before
+/// Cloudflare's API answered for it: a 404 (`[code: 10007]`) for the
+/// Worker it made. Seen
+/// 2026-12-01 on the cleaner's first deploy to a branch copy (the admin's
+/// first on preview, 2026-11-21, was read back in time). The upload
+/// landed, so the same deploy run again finishes it (`deploy_whole`): a
+/// second version of the same Worker, the same script and config, which
+/// for one that binds no object changes nothing but the version's id (the
+/// cell's own rollout runs its deploy again the same way).
+pub const NEW_WORKER_UNSEEN: str = "This Worker does not exist on your account."
+
+/// Tries of a Worker's whole `wrangler deploy` (`deploy_whole`): again
+/// only after `NEW_WORKER_UNSEEN`, a little later each time.
+pub const WHOLE_TRIES: u64 = 3
+
+/// Whether a failed `wrangler deploy` of the Worker `name` uploaded it and
+/// then found it not yet answered for (`NEW_WORKER_UNSEEN`): worth running
+/// again, and only then.
+pub fn new_worker_unseen(output: str, name: str) -> bool {
+    let plain = without_ansi(output)
+    let uploaded = "Uploaded $name ("
+    let read_back = "/workers/workers/$name)"
+    std.text.lines(plain).any({ l => base.trim_left(l).starts_with(uploaded) }) && plain.contains(read_back) && plain.contains(NEW_WORKER_UNSEEN) && plain.contains("[code: 10007]")
+}
+
+/// A Worker's whole `wrangler deploy` on `config`, one that binds no object
+/// (the disks' cleaner; the admin's bare first upload), run again when it
+/// uploaded a new Worker Cloudflare did not yet answer for
+/// (`new_worker_unseen`), `WHOLE_TRIES` at most; any other failure at once.
+pub fn deploy_whole(tools: fragment.devstack.Tools, account: str, config: str, name: str) needs { task.All } fails { base.Oops } {
+    for tried in 1..=WHOLE_TRIES {
+        let (status, output) = run_teed(wrangler(tools, account)?.arg("deploy").arg("-c").arg(config)) catch { e => fail base.within(e, "could not start wrangler deploy for $name") }
+        if status.success() {
+            return
+        }
+        if tried == WHOLE_TRIES || !new_worker_unseen(output, name) {
+            fail base.oops("$name could not be deployed ($status)")
+        }
+        os.line("deploy: $name was uploaded, and Cloudflare did not yet answer for it (try $tried of $WHOLE_TRIES): deploying it again")
+        os.sleep_ms(5000 * tried)
+    }
+    base.broken("the last try returns")
+}
+
+/// How a `wrangler deploy` that ended with `status` and printed `output`
+/// ended (rollout.rs): done; an image's push that timed out (Docker's words
+/// on a line that names the registry: before any upload, so worth running
+/// again); the container settings not applied (`SETTINGS_UNAPPLIED`, the
+/// error it ended on: worth running again, as wrangler says); or failed, as
+/// wrangler's `[ERROR]` said it. Whether a failed one left the Worker live
+/// is read from its deployments, never from its words.
+pub fn wrangled(status: proc.Status, output: str) -> fragment.xtask.rollout.Wrangled {
+    if status.success() {
+        return fragment.xtask.rollout.Wrangled.Done
+    }
+    let lines = std.text.lines(without_ansi(output))
+    if lines.any({ l => l.contains(PUSH_TIMEOUT) && l.contains("https://$REGISTRY/") }) {
+        return fragment.xtask.rollout.Wrangled.PushTimedOut
+    }
+    match error_said(lines) {
+        .Some(said) => if said.contains(SETTINGS_UNAPPLIED) { fragment.xtask.rollout.Wrangled.SettingsUnapplied(said.clone()) } else { fragment.xtask.rollout.Wrangled.Failed(said.clone()) },
+        .None => fragment.xtask.rollout.Wrangled.Failed("wrangler deploy failed: $status"),
+    }
+}
+
+/// The last error's line, and the lines it wraps onto, up to a blank one.
+priv fn error_said(lines: [str]) -> Option<str> {
+    let at: Option<u64> = .None
+    for i in 0..lines.len {
+        if lines[i].contains("[ERROR]") { at = .Some(i) }
+    }
+    let words: Vec<str> = []
+    for l in lines[at?..] {
+        let l = base.trim(l)
+        if l.is_empty() { break }
+        words.push(l.clone())
+    }
+    let error = std.text.join(words, " ")
+    match base.split_once(error, "[ERROR]") {
+        .Some((_, e)) => .Some(base.trim(e).clone()),
+        .None => .Some(error),
+    }
+}
+
+/// `text` without its terminal escapes (wrangler colours its errors where
+/// it thinks a terminal, or CI, shows them).
+pub fn without_ansi(text: str) -> str {
+    let plain: Vec<u8> = []
+    let i = 0u64
+    // bounded: each turn moves past one byte at least; an escape and what
+    // ends it are ASCII, so the bytes kept are whole characters
+    while i < text.len() {
+        if text.byte(i) != 0x1b {
+            plain.push(text.byte(i))
+            i += 1
+            continue
+        }
+        // a CSI sequence (`ESC [`, parameters, one final byte in @..~),
+        // else a two-character one
+        i += 1
+        if i >= text.len() { break }
+        if text.byte(i) == '[' {
+            i += 1
+            while i < text.len() && !(text.byte(i) >= '@' && text.byte(i) <= '~') { i += 1 }
+            i += 1
+        } else {
+            // a whole character, by its first byte
+            let b = text.byte(i)
+            i += if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+        }
+    }
+    sh.text(plain)
+}
+
+/// The deploy's platform as rollout.rs drives it: wrangler on the rendered
+/// config, Cloudflare's API with wrangler's token, and the platform's own
+/// `/healthz/objects`.
+pub struct Cloudflare {
+    api: fragment.xtask.cloudflare.Api,
+    tools: fragment.devstack.Tools,
+    /// The Worker's name.
+    script: str,
+    /// Its rendered config.
+    config: str,
+    /// `wrangler deploy`, with its config and its secrets' file.
+    deploy: proc.Command,
+    /// Its platform's URL.
+    platform: str,
+}
+
+/// The version the newest deployment serves (one at 100%, as every
+/// deploy of ours is), or `None`: no Worker.
+pub fn Cloudflare.deployed(me: Cloudflare) -> Option<str> needs { task.All } fails { base.Oops } {
+    let (status, body) = me.api.call("GET", "/workers/scripts/${me.script}/deployments", .None)?
+    if status == 404 {
+        return .None
+    }
+    if !(status == 200 && js.is_true(body, "success")) { fail base.oops("the Worker ${me.script}'s deployments: ${fragment.xtask.cloudflare.errors(status, body)}") }
+    version_of(me.script, js.items(js.at(js.at(body, "result"), "deployments")))?
+}
+
+/// The version the newest of these deployments runs whole.
+fn version_of(script: str, deployments: [std.json.Value]) -> Option<str> fails { base.Oops } {
+    if deployments.len == 0 { return .None }
+    let newest = deployments[0].clone()
+    for d in deployments {
+        if js.word(d, "created_on") > js.word(newest, "created_on") { newest = d.clone() }
+    }
+    let versions = js.at(newest, "versions")
+    let listed = js.items(versions)
+    if listed.len() == 1 && js.at(listed[0], "percentage").as_f64() == .Some(100.0) {
+        return js.at(listed[0], "version_id").as_str()
+    }
+    fail base.oops("the Worker $script's newest deployment is split between versions (${std.json.encode(versions)}): a gradual deployment is no deploy of ours; deploy it whole by hand first")
+}
+
+/// The version `id`, as Cloudflare answers it: not ready yet, just
+/// uploaded, is an error (code 100146, what wrangler met on 2026-10-24).
+pub fn Cloudflare.read_version(me: Cloudflare, id: str) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let (status, body) = me.api.call("GET", "/workers/scripts/${me.script}/versions/$id", .None)?
+    if !(status == 200 && js.is_true(body, "success")) { fail base.oops("the Worker ${me.script}'s version $id: ${fragment.xtask.cloudflare.errors(status, body)}") }
+    js.at(body, "result")
+}
+
+/// wrangler with `args` on the rendered config, its output passed
+/// through: its status and what it printed.
+pub fn Cloudflare.wrangler(me: Cloudflare, args: [str]) -> (proc.Status, str) needs { task.All } fails { base.Oops } {
+    let cmd = fragment.xtask.deploy.wrangler(me.tools, me.api.account)?.args(args).arg("-c").arg(me.config)
+    let shown = fragment.xtask.shown(cmd)
+    run_teed(cmd) catch { e => fail base.within(e, "could not start $shown") }
+}
+
+/// A version's plain-text variable `name`.
+pub fn variable(version: std.json.Value, name: str) -> Option<str> {
+    let bound = js.items(js.at(js.at(version, "resources"), "bindings"))
+    js.at(bound.find({ b => js.word(b, "type") == "plain_text" && js.word(b, "name") == name })?, "text").as_str()
+}
+
+/// The platform a rollout acts on (rollout.rs), Cloudflare's own.
+pub layer Real(c: Cloudflare): fragment.xtask.rollout.Platform needs { task.All } {
+    fn live() -> Option<fragment.xtask.rollout.Live> fails { base.Oops } { c.live()? }
+    fn version() -> Option<str> fails { base.Oops } { c.deployed()? }
+    fn deploy() -> fragment.xtask.rollout.Wrangled fails { base.Oops } {
+        let (status, output) = run_teed(c.deploy) catch { e => fail base.within(e, "could not start ${fragment.xtask.shown(c.deploy)}") }
+        wrangled(status, output)
+    }
+    fn finish(version: str) fails { base.Oops } { c.finish(version)? }
+    fn probe() -> fragment.xtask.rollout.Probed fails { base.Oops } { c.probed("objects")? }
+    fn rollback(to: fragment.xtask.rollout.Live) fails { base.Oops } { c.rollback(to)? }
+}
+
+pub fn Cloudflare.live(me: Cloudflare) -> Option<fragment.xtask.rollout.Live> needs { task.All } fails { base.Oops } {
+    let id = me.deployed()? ?? return .None
+    let version = me.read_version(id)?
+    let release = variable(version, "FRAGMENT_DEPLOY_ID") ?? fail base.oops("the live version $id names no FRAGMENT_DEPLOY_ID: no deploy of ours")
+    .Some(fragment.xtask.rollout.Live { version: id, release, schema: variable(version, "FRAGMENT_SCHEMA") })
+}
+
+/// What `wrangler deploy` does after its upload, done for the version
+/// live: the version read back; each container application the rendered
+/// config names (the Computer's, a SimpleX door's) checked as wrangler
+/// checks it (it applies no setting of ours: the rendered config names
+/// none, `worker_config`); the triggers deployed.
+pub fn Cloudflare.finish(me: Cloudflare, id: str) needs { task.All } fails { base.Oops } {
+    let version = me.read_version(id)?
+    let text = sh.read_text(me.config) catch { e => fail base.within(e, "read ${me.config}") }
+    let rendered = sh.parse(fragment.devstack.strip_comments(text)) catch { e => fail base.within(e, "the rendered config is JSON") }
+    for class in container_classes(rendered) {
+        let bound = js.items(js.at(js.at(version, "resources"), "bindings")).find({ b => js.word(b, "type") == "durable_object_namespace" && js.word(b, "class_name") == class })
+        let own: Option<str> = match bound { .Some(b) => js.at(b, "namespace_id").as_str(), .None => .None }
+        let own = own ?? fail base.oops("the version binds no namespace of $class, whose container the config names")
+        let (status, app) = me.api.call("GET", "/containers/applications/$own", .None)?
+        if status != 200 { fail base.oops("the $class's container application: ${fragment.xtask.cloudflare.errors(status, app)}") }
+        let app = js.at(app, "result")
+        if !(js.word(app, "scheduling_policy") == "durable_object" && js.word(js.at(app, "durable_objects"), "namespace_id") == own) { fail base.oops("the $class's container application is not its namespace's, scheduled by it (${std.json.encode(app)}): fix it by hand") }
+    }
+    let (status, _) = me.wrangler(["triggers", "deploy"])?
+    if !status.success() { fail base.oops("wrangler triggers deploy: $status") }
+}
+
+pub fn Cloudflare.rollback(me: Cloudflare, to: fragment.xtask.rollout.Live) needs { task.All } fails { base.Oops } {
+    let message = "cargo xtask deploy: back to ${to.release}, the new release failed"
+    let (status, _) = me.wrangler(["rollback", to.version.clone(), "--yes", "--message", message])?
+    if !status.success() { fail base.oops("wrangler rollback ${to.version}: $status") }
+}
+
+/// `GET /healthz/admin`: the admin Worker's probe of every object
+/// class, through the cell (cell/src/admin.rs).
+pub fn Cloudflare.probe_admin(me: Cloudflare) -> fragment.xtask.rollout.Probed needs { task.All } fails { base.Oops } {
+    me.probed("admin")?
+}
+
+/// `GET /healthz/<what>`, read as a probe (`rollout::probe_of`): its
+/// release named by its body and by the Worker that answered.
+pub fn Cloudflare.probed(me: Cloudflare, what: str) -> fragment.xtask.rollout.Probed needs { task.All } fails { base.Oops } {
+    let url = "${me.platform}/healthz/$what"
+    let resp = sh.ask(http.ask("GET", url).per_call(os.secs(20)), http.Options {}) catch { e => fail base.oops("GET $url: $e") }
+    let body = js.parse_bytes(resp.body) ?? .Null
+    fragment.xtask.rollout.probe_of(resp.status, body, resp.headers.get("x-fragment-deploy"))
+}
+
+/// The schema a release's objects run, as the deploy names it
+/// (`FRAGMENT_SCHEMA`): the first 16 hex digits of the SHA-256 of the
+/// lock the compiled steps make (`fragment_core::migrate::host::
+/// platform_lock`: every class's steps, applied to a new object), never of
+/// the lock file, which a hand deploy's tree may hold stale, and of the
+/// tag of the Worker's last Durable Object migration (`cell`'s
+/// `migrations`): a class made, renamed or deleted changes what the
+/// objects are with no step. The cell this deploy ships is built from the
+/// same crates and config. A release is rolled back only to one of the
+/// same (rollout.rs): an object that ran a newer step refuses older code
+/// (docs/MODEL.md, Schemas), and older code has no class a newer migration
+/// made.
+pub fn schema_id(cell: std.json.Value) -> str needs { rusqlite.Raw } fails { base.Oops } {
+    let lock = fragment.core.migrate.host.platform_lock() catch { e => fail base.oops("the Durable Objects' steps do not apply to a new object: $e") }
+    let last = seq.last(js.items(js.at(cell, "migrations")))
+    let tag: Option<str> = match last { .Some(m) => js.at(m, "tag").as_str(), .None => .None }
+    let tag = tag ?? fail base.oops("cell/wrangler.jsonc's migrations end with a tag")
+    fragment.core.blob.sha256_hex(std.bytes.of_str("${lock}migration $tag\n"))[..16].clone()
+}
+
+/// Runs `cmd` (no stdin) to its end, its output passed through to this
+/// process's as it comes, and returns its status and the last
+/// DEPLOY_KEPT_BYTES of each of its streams.
+pub fn run_teed(cmd: proc.Command) -> (proc.Status, str) needs { task.All } fails { base.Oops } {
+    let kid = child.start(cmd.clone().stdin(proc.Stdio.Null), child.How { stdout: true, stderr: true }) catch { e => fail base.oops("$e") }
+    let out = base.must(kid.take_stdout(), "stdout is piped")
+    let err = base.must(kid.take_stderr(), "stderr is piped")
+    let (kept, said) = scope {
+        let other = fork { teed(err, true) }
+        let kept = teed(out, false)
+        (kept, std.tasks.Task.join_ok(move other))
+    }
+    out.close()
+    err.close()
+    let status = kid.wait()
+    kid.free()
+    let kept = kept?
+    kept.push_bytes(said?)
+    (status ?? fail base.oops("the wait for a child was cancelled"), sh.text(kept))
+}
+
+/// One of a child's streams shown on this process' own as it comes, and kept.
+priv fn teed(from: child.Pipe, error: bool) -> Result<Vec<u8>, base.Oops> needs { task.All } {
+    try tee({ mut buf => try from.read(mut buf) }, { bytes =>
+        // a stream of ours that is gone loses the words, not the deploy
+        let _ = if error { try std.sys.Stdio.write_err_bytes(bytes) } else { try std.sys.Stdio.write_out(bytes) }
+    })
+}
+
+/// Copies `from` to `to` to its end, keeping the last DEPLOY_KEPT_BYTES
+/// (to twice that, between trims). A write that fails is dropped, never
+/// the read: the child must never block on a pipe no one drains.
+pub fn tee(read: |mut [u8]| -> Result<u64, os.Error>, show: |[u8]|) -> Vec<u8> fails { base.Oops } {
+    let kept: Vec<u8> = []
+    let buf = Vec.filled<u8>(8192, 0)
+    loop {
+        let n = match read(mut buf) {
+            .Ok(n) => n,
+            .Err(e) => fail base.oops("$e"),
+        }
+        if n == 0 { return kept }
+        show(buf[..n])
+        kept.push_bytes(buf[..n])
+        if kept.len() > 2 * DEPLOY_KEPT_BYTES {
+            let _ = seq.drain_first(mut kept, kept.len() - DEPLOY_KEPT_BYTES)
+        }
+    }
+}

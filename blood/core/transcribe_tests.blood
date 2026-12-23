@@ -1,0 +1,427 @@
+namespace fragment.core.transcribe
+
+/// A form's part as a client sends it: `file` as a voice memo's.
+priv fn part(name: str, data: [u8]) -> Sent {
+    let file = name == "file"
+    Sent { name: name.clone(), headers: if file { "; filename=\"memo.ogg\"\r\nContent-Type: audio/ogg" } else { "" }, data: data.to_vec() }
+}
+
+priv struct Sent { priv name: str, priv headers: str, priv data: Vec<u8> }
+
+/// The parts as a body, its boundary `x-y-z`. (The Rust makes its `Part`s
+/// itself; here a part is where it is in its body, so each is read.)
+priv fn body_of(parts: [Sent]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts {
+        out.append_cloned(std.bytes.of_str("--x-y-z\r\nContent-Disposition: form-data; name=\"${p.name}\"${p.headers}\r\n\r\n"))
+        out.append_copy(p.data.clone())
+        out.append_cloned(std.bytes.of_str("\r\n"))
+    }
+    out.append_cloned(std.bytes.of_str("--x-y-z--\r\n"))
+    out
+}
+
+priv fn read(body: [u8]) -> Vec<fragment.core.multipart.Part> {
+    base.sure((try fragment.core.multipart.parts(body, "x-y-z")), "a form's body")
+}
+
+/// Why a form of these parts is refused; none when it is not.
+priv fn why(parts: [Sent]) -> Option<Refusal> {
+    let body = body_of(parts)
+    match (try bound(read(body), body)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn slot(row: std.json.Value) -> Option<Slot> fails { base.Oops } {
+    let models = js.obj([("transcription", row.clone())])
+    slot_of(mut models)?
+}
+
+/// A slot that is there.
+priv fn some_slot(row: std.json.Value) -> Slot {
+    base.must(base.sure((try slot(row)), "a slot in shape"), "a slot named")
+}
+
+/// A Workers AI slot at Whisper large v3 turbo's 46.63 neurons a
+/// minute (Workers AI's pricing page, read 2026-10-07), as preview's
+/// config names it.
+priv fn workers_ai() -> Slot {
+    some_slot(js.obj([
+        ("provider", js.text("workers_ai")),
+        ("model", js.text("@cf/openai/whisper-large-v3-turbo")),
+        ("price", js.obj([("neurons_a_minute", std.json.Value.from_f64(46.63))])),
+    ]))
+}
+
+/// A self-hoster's own server, at OpenAI's whisper-1 list of $0.006 a
+/// minute.
+priv fn openai() -> Slot {
+    some_slot(js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("http://127.0.0.1:8000/v1")),
+        ("model", js.text("local-whisper")),
+        ("price", js.obj([("audio_minute", std.json.Value.from_f64(0.006))])),
+    ]))
+}
+
+/// Valid: each kind of slot reads as where it runs and its price in
+/// its own unit; unnamed, there is none.
+test "a slot is where it runs at its price" {
+    let none = js.obj([])
+    assert (try slot_of(mut none)) == .Ok(.None) // unnamed: the deployment transcribes nothing
+    let models = js.obj([
+        ("transcription", js.obj([
+            ("provider", js.text("workers_ai")),
+            ("model", js.text("@cf/openai/whisper-large-v3-turbo")),
+            ("price", js.obj([("neurons_a_minute", std.json.Value.from_f64(46.63))])),
+        ])),
+        ("default", js.text("cheap")),
+    ])
+    let w = base.must((slot_of(mut models)?), "it is there")
+    assert (w.upstream.model(), w.price) == ("@cf/openai/whisper-large-v3-turbo", Price.Neurons { milli_a_minute: 46_630 })
+    assert models == js.obj([("default", js.text("cheap"))]) // taken off models
+    let o = openai()
+    assert (o.upstream is .Openai { base_url, model, body: .None, price: .None } && base_url == "http://127.0.0.1:8000/v1" && model == "local-whisper")
+    assert (o.price, o.private) == (Price.Usd { micros_a_minute: 6_000, micros_a_request: 0 }, false)
+    let free = some_slot(js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("http://127.0.0.1:8000/v1")),
+        ("model", js.text("m")),
+        ("price", js.obj([("audio_minute", shape.of(0i64))])),
+    ]))
+    assert free.price == Price.Usd { micros_a_minute: 0, micros_a_request: 0 } // a box's own, at zero
+    let t = tinfoil()
+    assert (t.price, t.private) == (Price.Usd { micros_a_minute: 0, micros_a_request: 10_000 }, true) // Tinfoil's Whisper: $0.01 a request, private
+    let both = some_slot(js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://a.example/v1")),
+        ("model", js.text("m")),
+        ("price", js.obj([("audio_minute", std.json.Value.from_f64(0.006)), ("request", std.json.Value.from_f64(0.001))])),
+    ]))
+    assert both.price == Price.Usd { micros_a_minute: 6_000, micros_a_request: 1_000 }
+    assert (upstream_format(o), upstream_format(t), upstream_format(free), upstream_format(both)) == ("verbose_json", "json", "json", "verbose_json") // the length asked for only when it is priced
+}
+
+/// Tinfoil's Whisper large v3 turbo (inference.tinfoil.sh, its pricing
+/// page read 2026-11-25: $0.01 a request), private.
+priv fn tinfoil() -> Slot {
+    some_slot(js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://inference.tinfoil.sh/v1")),
+        ("model", js.text("whisper-large-v3-turbo")),
+        ("price", js.obj([("request", std.json.Value.from_f64(0.01))])),
+        ("private", js.yes(true)),
+    ]))
+}
+
+priv fn wai(price: std.json.Value) -> Option<Slot> fails { base.Oops } {
+    slot(js.obj([("provider", js.text("workers_ai")), ("model", js.text("@cf/m")), ("price", price.clone())]))?
+}
+
+priv fn oai(price: std.json.Value) -> Option<Slot> fails { base.Oops } {
+    slot(js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://a.example/v1")),
+        ("model", js.text("m")),
+        ("price", price.clone()),
+    ]))?
+}
+
+/// Invalid: a slot out of shape is refused, saying why.
+test "a slot out of shape is refused" {
+    for (got, says) in [
+        ((try slot(js.obj([("provider", js.text("workers_ai")), ("model", js.text("@cf/m"))]))), "neurons_a_minute"),
+        ((try wai(js.obj([("audio_minute", std.json.Value.from_f64(0.006))]))), "neurons_a_minute"),
+        ((try oai(js.obj([("neurons_a_minute", std.json.Value.from_f64(46.63))]))), "audio_minute"),
+        ((try oai(js.obj([("input", shape.of(1i64)), ("output", shape.of(1i64))]))), "audio_minute"),
+        ((try oai(js.obj([("audio_minute", std.json.Value.from_f64(0.006)), ("extra", shape.of(1i64))]))), "audio_minute"),
+        ((try oai(js.obj([("audio_minute", shape.of(-1i64))]))), "audio_minute"),
+        ((try oai(js.obj([("audio_minute", shape.of(2i64))]))), "from 0 to 1"),
+        ((try wai(js.obj([("neurons_a_minute", shape.of(1e6f64))]))), "neurons_a_minute"),
+        ((try oai(js.obj([("audio_minute", js.text("0.006"))]))), "audio_minute"),
+        ((try oai(js.obj([]))), "at least one"),
+        ((try oai(js.obj([("request", shape.of(2i64))]))), "from 0 to 1"),
+        ((try oai(js.obj([("request", std.json.Value.from_f64(0.01)), ("minute", shape.of(1i64))]))), "request"),
+        ((try wai(js.obj([("request", std.json.Value.from_f64(0.01))]))), "neurons_a_minute"),
+        ((try slot(js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://a.example/v1")),
+            ("model", js.text("m")),
+            ("price", js.obj([("request", shape.of(0i64))])),
+            ("private", js.text("yes")),
+        ]))), "private is true"),
+        ((try slot(js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://a.example/v1")),
+            ("model", js.text("m")),
+            ("price", js.obj([("audio_minute", shape.of(0i64))])),
+            ("body", js.obj([])),
+        ]))), "body is a chat"),
+        ((try slot(js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://a.example/v1")),
+            ("model", js.text("m")),
+            ("price", js.obj([("audio_minute", shape.of(0i64))])),
+            ("fallback", js.text("x")),
+        ]))), "fallback is a chat"),
+        ((try slot(js.obj([("provider", js.text("openai")), ("model", js.text("m")), ("price", js.obj([("audio_minute", shape.of(0i64))]))]))), "base_url"),
+        ((try slot(js.obj([
+            ("provider", js.text("openai")),
+            ("base_url", js.text("https://a.example/v1")),
+            ("model", js.text("m")),
+            ("price", js.obj([("audio_minute", shape.of(0i64))])),
+            ("dims", shape.of(3i64)),
+        ]))), "unknown field"),
+        ((try slot(js.text("@cf/m"))), "an object"),
+    ] {
+        let err = base.refusal(got.clone()).says
+        assert err.starts_with("models.transcription") && err.contains(says) // {err} ({says})
+    }
+}
+
+priv fn bytes(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// Valid: an SDK's form is bounded to its audio, the language and
+/// prompt it named, and the format it asked for; Whisper's input on
+/// Workers AI, and OpenAI's form on an OpenAI-compatible API.
+test "a form is its models input" {
+    let audio = b"OggS\x00voice".clone()
+    let body = body_of([part("model", b"whisper"), part("file", audio), part("response_format", b"json")])
+    let b = bound(read(body), body)?
+    assert workers_ai_input(b, body) == js.obj([
+        ("audio", shape.of(base64.encode(audio))),
+        ("task", js.text("transcribe")),
+        ("vad_filter", js.yes(true)),
+    ]) // no language: Whisper detects it, through its voice-activity filter
+    assert b.format == Format.Json && b.filename == "memo.ogg" && b.content_type == .Some("audio/ogg")
+    let body = body_of([part("model", b" whisper "), part("file", audio), part("language", b"de"), part("prompt", b"Paul, fragment"), part("response_format", b"text"), part("temperature", b"0")])
+    let b = bound(read(body), body)?
+    let input = workers_ai_input(b, body)
+    assert js.at(input, "language") == js.text("de") && js.at(input, "initial_prompt") == js.text("Paul, fragment") && b.format == Format.Text
+    assert input.get_view("temperature").is_none() // what Whisper has no input for is let go
+    let form = base.must(openai_form(openai(), b, body, "fragment-0123"), "it is there")
+    let sent = fragment.core.multipart.parts(form, "fragment-0123")?
+    let fields: Vec<(str, Vec<u8>)> = sent.map({ p => (p.name.clone(), p.data(form).to_vec()) })
+    assert fields == [("model", bytes("local-whisper")), ("response_format", bytes("verbose_json")), ("language", bytes("de")), ("prompt", bytes("Paul, fragment")), ("file", audio[..].to_vec())] // the slot's model, never the route's name; the format the route reads its length from
+    assert sent[4].filename == .Some("memo.ogg") && sent[4].content_type == .Some("audio/ogg")
+    let body = body_of([part("model", b"whisper"), part("file", audio), part("language", b""), part("prompt", b"  ")])
+    let b = bound(read(body), body)?
+    assert workers_ai_input(b, body) == js.obj([
+        ("audio", shape.of(base64.encode(audio))),
+        ("task", js.text("transcribe")),
+        ("vad_filter", js.yes(true)),
+    ]) // empty is none
+    let form = base.must(openai_form(openai(), b, body, "b"), "it is there")
+    assert fragment.core.multipart.parts(form, "b")?.len() == 3 // nor sent on
+    let form = base.must(openai_form(tinfoil(), b, body, "b"), "it is there")
+    let plain = fragment.core.multipart.parts(form, "b")?.map({ p => (p.name.clone(), p.data(form).to_vec()) })
+    assert seq.first_of(plain, 2) == [("model", bytes("whisper-large-v3-turbo")), ("response_format", bytes("json"))] // a slot priced by the request asks for json
+    assert openai_form(workers_ai(), b, body, "b") == .None // Workers AI takes Whisper's input, no form
+    // a file name no header may carry is sent as `audio`, and the
+    // boundary found in the audio writes no form
+    let odd = body_of([Sent { name: "file", headers: "; filename=a\"name=\"model\r\nContent-Type: audio/ogg; codecs=opus", data: b"--fragment-x".clone() }, part("model", b"whisper")])
+    assert read(odd)[0].filename == .Some("a\"name=\"model")
+    let b = bound(read(odd), odd)?
+    assert b.filename == "audio" && b.content_type == .None
+    assert openai_form(openai(), b, odd, "fragment-x") == .None
+}
+
+/// Invalid: what is no transcription the route takes is refused before
+/// anything is sent, saying why.
+test "a form out of shape is refused" {
+    let a = b"audio"
+    assert why([part("file", a)]) == .Some(Refusal.Model)
+    assert why([part("model", b"whisper-1"), part("file", a)]) == .Some(Refusal.Model) // OpenAI's own model is no name of ours
+    assert why([part("model", b"medium"), part("file", a)]) == .Some(Refusal.Model) // a tier transcribes nothing
+    assert why([part("model", b"whisper")]) == .Some(Refusal.NoAudio)
+    assert why([part("model", b"whisper"), part("file", b"")]) == .Some(Refusal.NoAudio)
+    let big = Vec.zeroed_u8(AUDIO_MAX_BYTES + 1)
+    assert why([part("model", b"whisper"), part("file", big)]) == .Some(Refusal.TooLarge(AUDIO_MAX_BYTES + 1))
+    assert why([part("model", b"whisper"), part("file", big[..AUDIO_MAX_BYTES])]) == .None // the bound itself is taken
+    for f in ["srt", "vtt", "verbose_json", "JSON"] {
+        assert why([part("model", b"whisper"), part("file", a), part("response_format", std.bytes.of_str(f))]) == .Some(Refusal.Format) // {f}
+    }
+    for l in ["english", "EN", "e", "en-US"] {
+        assert why([part("model", b"whisper"), part("file", a), part("language", std.bytes.of_str(l))]) == .Some(Refusal.Language) // {l}
+    }
+    let long = std.text.repeat("p", PROMPT_MAX_CHARS + 1)
+    assert why([part("model", b"whisper"), part("file", a), part("prompt", std.bytes.of_str(long))]) == .Some(Refusal.Prompt)
+    assert why([part("model", b"\xff"), part("file", a)]) == .Some(Refusal.Field("model"))
+    assert Refusal.TooLarge(11).message().contains("at most 10485760")
+}
+
+priv fn cost(sixtieths: u64) -> fragment.core.price.usage.Usage {
+    fragment.core.price.usage.Usage.Key { key: COST.clone(), units: sixtieths }
+}
+
+/// Goal: a call is charged at the length its model heard, at its slot's
+/// price: Whisper on Workers AI at 46.63 neurons a minute is its listed
+/// $0.0005 (before the fee and margin); an OpenAI-compatible API's at
+/// its dollars a minute, by the second, its cost fixed as it is metered
+/// (a book with no slot prices it the same). Method: the book's price
+/// of a minute on each, and answers that do and do not say how long.
+test "a minute is its slots price" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let w = workers_ai()
+    let minute = base.must(usage_of(w, js.obj([("text", js.text("hi")), ("transcription_info", js.obj([("duration", std.json.Value.from_f64(60.0))]))])), "it is there")
+    assert minute == fragment.core.price.usage.Usage.Neurons { milli: 46_630 }
+    assert book.price(minute)?.list == 513 // 46.63 neurons at $0.011 a thousand: $0.000513 (512.93 µ$, rounded up)
+    assert usage_of(w, js.obj([("text", js.text("")), ("transcription_info", js.obj([("duration", std.json.Value.from_f64(1.5))]))])) == .Some(fragment.core.price.usage.Usage.Neurons { milli: 1_166 }) // a part counted whole
+    assert usage_of(w, js.obj([("text", js.text("")), ("transcription_info", js.obj([("duration", std.json.Value.from_f64(0.0))]))])) == .Some(fragment.core.price.usage.Usage.Neurons { milli: 0 })
+    assert usage_of(w, js.obj([
+        ("text", js.text("hi")),
+        ("duration", std.json.Value.from_f64(60.0)),
+        ("usage", js.obj([("type", js.text("duration")), ("seconds", shape.of(60i64))])),
+    ])) == .None // Workers AI's length is its catalog's field alone
+    for bad in [js.obj([("text", js.text("hi"))]), js.obj([("text", js.text("hi")), ("transcription_info", js.obj([("duration", js.text("60"))]))]), js.obj([("text", js.text("hi")), ("transcription_info", js.obj([("duration", shape.of(-1.0f64))]))]), js.obj([("text", js.text("hi")), ("transcription_info", js.obj([("duration", std.json.Value.from_f64(90_000.0))]))])] {
+        assert usage_of(w, bad) == .None // {bad}
+    }
+    let o = openai()
+    let keyed = book.clone()
+    keyed.keys.push(cost_key())
+    assert (try keyed.validate()).is_ok()
+    let minute = base.must(usage_of(o, js.obj([("text", js.text("hi")), ("usage", js.obj([("type", js.text("duration")), ("seconds", shape.of(60i64))]))])), "it is there")
+    assert minute == cost(360_000) // OpenAI's duration usage: a minute at $0.006
+    assert keyed.price(minute)?.list == 6_000
+    assert keyed.price(minute)?.charge == 9_000 // with the margin, no credits fee (a vendor billing a card bills none)
+    assert usage_of(o, js.obj([("text", js.text("hi")), ("duration", std.json.Value.from_f64(2.04)), ("segments", js.list([]))])) == .Some(cost(18_000)) // verbose_json's duration, a part of a second counted whole
+    assert keyed.price(cost(18_000))?.list == 300
+    assert usage_of(o, js.obj([
+        ("text", js.text("hi")),
+        ("duration", std.json.Value.from_f64(5.0)),
+        ("usage", js.obj([("type", js.text("duration")), ("seconds", shape.of(2i64))])),
+    ])) == .Some(cost(12_000)) // its usage first
+    // rounded once, by the book, from the exact cost: a second at
+    // $0.005 a minute is 83.3 µ$ at list and exactly 125 µ$ with the margin
+    let fiver = some_slot(js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("http://127.0.0.1:8000/v1")),
+        ("model", js.text("m")),
+        ("price", js.obj([("audio_minute", std.json.Value.from_f64(0.005))])),
+    ]))
+    let second = keyed.price(base.must(usage_of(fiver, js.obj([("text", js.text("hi")), ("duration", std.json.Value.from_f64(1.0))])), "it is there"))?
+    assert second.list == 84 && second.charge == 125
+    let odd = some_slot(js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("http://127.0.0.1:8000/v1")),
+        ("model", js.text("m")),
+        ("price", js.obj([("audio_minute", std.json.Value.from_f64(0.0001))])),
+    ]))
+    assert usage_of(odd, js.obj([("text", js.text("hi")), ("duration", std.json.Value.from_f64(1.0))])) == .Some(cost(100)) // $0.0001 a minute: 100 sixtieths of a micro-dollar a second
+    let free = some_slot(js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("http://127.0.0.1:8000/v1")),
+        ("model", js.text("m")),
+        ("price", js.obj([("audio_minute", shape.of(0i64))])),
+    ]))
+    assert usage_of(free, js.obj([("text", js.text("hi")), ("duration", std.json.Value.from_f64(30.0))])) == .Some(cost(0)) // a box's own, at zero
+    let day = some_slot(js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("http://127.0.0.1:8000/v1")),
+        ("model", js.text("m")),
+        ("price", js.obj([("audio_minute", shape.of(USD_A_MINUTE_MAX))])),
+    ]))
+    let most = base.must(usage_of(day, js.obj([("text", js.text("hi")), ("duration", shape.of(DURATION_MAX_SECONDS))])), "it is there")
+    assert (try most.validate()).is_ok() && (try keyed.price(most)).is_ok() // a day at the dearest price is a charge the book takes: {most:?}
+    // a request's price: no length needed, whatever the answer says
+    let t = tinfoil()
+    let request = base.must(usage_of(t, js.obj([("text", js.text("hi"))])), "it is there")
+    assert request == cost(600_000) && keyed.price(request)?.list == 10_000 && keyed.price(request)?.charge == 15_000 // $0.01 a request, with the margin
+    assert usage_of(t, js.obj([("text", js.text("hi")), ("duration", std.json.Value.from_f64(3600.0))])) == .Some(request) // its length is no part of its price
+    for other in [js.obj([]), std.json.Value.Null, js.obj([("result", js.obj([("text", js.text("hi"))]))]), js.obj([("text", shape.of(7i64))])] {
+        assert usage_of(t, other) == .None // an answer in another shape (502) is charged nothing: {other}
+    }
+    let both = some_slot(js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.text("https://a.example/v1")),
+        ("model", js.text("m")),
+        ("price", js.obj([("audio_minute", std.json.Value.from_f64(0.006)), ("request", std.json.Value.from_f64(0.001))])),
+    ]))
+    assert usage_of(both, js.obj([("text", js.text("hi")), ("duration", std.json.Value.from_f64(2.04))])) == .Some(cost(18_000 + 60_000)) // 3 s at $0.006 a minute and a request at $0.001
+    // an answer with no text is answered 502 (`answer`) and charged
+    // nothing, whatever its slot prices
+    for (slot, heard) in [(both.clone(), js.obj([("duration", std.json.Value.from_f64(2.04))])), (o.clone(), js.obj([("duration", std.json.Value.from_f64(2.0))])), (w, js.obj([("transcription_info", js.obj([("duration", std.json.Value.from_f64(2.0))]))]))] {
+        assert answer(Format.Json, heard) == .None && usage_of(slot, heard) == .None // {heard}
+    }
+    assert usage_of(both, js.obj([("text", js.text("hi"))])) == .None // a minute's price needs the length: none said, charged nothing, said aloud
+    for bad in [js.obj([("text", js.text("hi"))]), js.obj([("text", js.text("hi")), ("usage", js.obj([("type", js.text("tokens")), ("input_tokens", shape.of(10i64))]))]), js.obj([("text", js.text("hi")), ("duration", std.json.Value.Null)]), js.obj([("text", js.text("hi")), ("duration", shape.of(90_000i64))]), js.obj([("text", js.text("hi")), ("transcription_info", js.obj([("duration", std.json.Value.from_f64(2.0))]))])] {
+        assert usage_of(o, bad) == .None // {bad}
+    }
+}
+
+/// Goal: a voice memo survives its model's passing shortage of
+/// capacity, and a try is never made twice past what its client waits.
+/// Method: each kind of failure, fast and slow, and answers that are
+/// final.
+test "a fast failure is tried once more" {
+    for status in [Option<u16>.Some(429), .Some(500), .Some(502), .Some(503), .Some(504), .Some(599), .Some(408), .None] {
+        assert again(status, 0) // {status:?} at once
+        assert again(status, AGAIN_WITHIN_MS) // {status:?} at the bound
+        assert !again(status, AGAIN_WITHIN_MS + 1) // {status:?} past it: its client would wait twice
+    }
+    for status in [200u16, 400, 401, 403, 404, 413, 422] {
+        assert !again(.Some(status), 0) // {status} is final: the second try would answer it too
+    }
+    // a failure at the bound and the wait leave the second try most of
+    // its client's 60 s
+    assert AGAIN_WITHIN_MS + AGAIN_AFTER_MS.to_i64() <= 20_000
+    assert (RETRY_AFTER_S >= 1 && RETRY_AFTER_S <= 60) // an OpenAI SDK honours a retry-after of at most 60 s
+}
+
+/// The client's answer: OpenAI's json, or the text alone; an answer
+/// with no text is none.
+test "the answer is openais shape" {
+    let w = js.obj([
+        ("text", js.text(" hello there ")),
+        ("word_count", shape.of(2i64)),
+        ("transcription_info", js.obj([("duration", std.json.Value.from_f64(1.2))])),
+        ("vtt", js.text("WEBVTT")),
+    ])
+    assert answer(Format.Json, w) == .Some(("application/json", b"{\"text\":\"hello there\"}"[..].to_vec()))
+    assert answer(Format.Text, w) == .Some(("text/plain; charset=utf-8", bytes("hello there")))
+    assert answer(Format.Json, js.obj([("transcription_info", js.obj([]))])) == .None
+    // an answer in another shape (the REST API's wrapping) has no text
+    // and no length: answered 502, charged nothing
+    let wrapped = js.obj([("result", shape.of(w)), ("success", js.yes(true))])
+    assert answer(Format.Text, wrapped) == .None && usage_of(workers_ai(), wrapped) == .None
+    let verbose = js.obj([
+        ("task", js.text("transcribe")),
+        ("language", js.text("english")),
+        ("duration", std.json.Value.from_f64(2.0)),
+        ("text", js.text("hello")),
+        ("segments", js.list([])),
+    ])
+    assert answer(Format.Json, verbose) == .Some(("application/json", b"{\"text\":\"hello\"}"[..].to_vec())) // verbose_json's text
+    // Whisper's answers to noise with no word in them (vLLM 0.24 with
+    // Tinfoil's model, 2026-12-01) are no words; a word, a number or
+    // another script's is said
+    for noise in [" .", "...", " ♪ ", "-", ""] {
+        assert answer(Format.Json, js.obj([("text", shape.of(noise))])) == .Some(("application/json", b"{\"text\":\"\"}"[..].to_vec())) // {noise:?}
+        assert base.must(answer(Format.Text, js.obj([("text", shape.of(noise))])), "it is there").1 == b"" // {noise:?}
+    }
+    for said in ["Thank you.", "9", "¿Sí?", "谢谢"] {
+        assert base.must(answer(Format.Json, js.obj([("text", shape.of(said))])), "it is there").1 == std.bytes.of_str(js.obj([("text", shape.of(said))]).encode()) // {said:?}
+    }
+}
+
+/// The shape a transcription's answer names: the keys, and a `usage` of
+/// scalars as it came, never the words or anything that could carry
+/// them. Method: the hosted answer's keys, with a usage shown and ones
+/// not.
+test "the shape shows keys and a scalar usage" {
+    let hosted = js.obj([
+        ("text", js.text("Thank you.")),
+        ("transcription_info", js.obj([("duration", std.json.Value.from_f64(2.0))])),
+        ("segments", js.list([])),
+        ("vtt", js.text("WEBVTT")),
+        ("word_count", shape.of(2i64)),
+        ("usage", js.obj([("type", js.text("duration")), ("seconds", shape.of(2i64))])),
+    ])
+    assert shape(hosted) == js.obj([
+        ("keys", js.list([js.text("segments"), js.text("text"), js.text("transcription_info"), js.text("usage"), js.text("vtt"), js.text("word_count")])),
+        ("usage", js.obj([("type", js.text("duration")), ("seconds", shape.of(2i64))])),
+    ])
+    assert !shape(hosted).encode().contains("Thank you") // never its words
+    for not_shown in [js.obj([("usage", js.obj([("said", shape.of(std.text.repeat("x", 33)))]))]), js.obj([("usage", js.obj([("nested", js.obj([("a", shape.of(1i64))]))]))]), js.obj([("usage", js.list([shape.of(1i64), shape.of(2i64)]))]), js.obj([])] {
+        assert js.at(shape(not_shown), "usage") == std.json.Value.Null // {not_shown}
+    }
+}

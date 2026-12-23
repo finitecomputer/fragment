@@ -1,0 +1,371 @@
+/// A corpus as the brain's search sees it: its markdown pages, cut into
+/// sections by the rules of templates/brain/applib/sections.mjs (ported
+/// here line for line), so every engine indexes the very same sections.
+namespace fragment.bench_search.corpus
+
+pub const SECTION_MAX_CHARS: u64 = 8000
+pub const SECTIONS_MAX: u64 = 500
+pub const TITLE_MAX_CHARS: u64 = 300
+/// A page this large is a blob to the brain, never read (app.mjs).
+pub const PAGE_MAX_BYTES: u64 = 1024 * 1024
+/// Pages read from one corpus, at most.
+pub const PAGES_MAX: u64 = 100_000
+
+pub struct Page {
+    pub path: str,
+    pub text: str,
+}
+
+pub struct Section {
+    /// `<path>#<n>`: the page's path and the section's place in it.
+    pub id: str,
+    pub path: str,
+    pub title: str,
+    pub ancestry: Vec<str>,
+    pub heading: Option<str>,
+    pub body: str,
+}
+
+/// What an embedding model reads for this section: its title, its
+/// headings, then its text (the heading or title when it has none),
+/// as Finite Brain's semantic index gives them to its provider.
+pub fn Section.embedding_input(me: Section) -> str {
+    let trail = me.ancestry.clone()
+    if me.heading is .Some(h) { trail.push(h.clone()) }
+    let text = if !base.trim(me.body).is_empty() {
+        me.body.clone()
+    } else {
+        me.heading.clone() ?? me.title.clone()
+    }
+    if trail.is_empty() {
+        "${me.title}\n\n$text"
+    } else {
+        "${me.title}\n${std.text.join(trail, " > ")}\n\n$text"
+    }
+}
+
+/// The fragment's machinery and a wiki's instructions, which the brain
+/// does not search (app.mjs's `hidden` and `indexable`).
+pub fn indexable(path: str) -> bool {
+    let lower = base.lower(path)
+    let md = lower.ends_with(".md") || lower.ends_with(".markdown")
+    let hidden = path == "fragment.json"
+        || path == "app.mjs"
+        || path.starts_with("site/")
+        || path.starts_with("applib/")
+        || path.starts_with(".")
+        || path.contains("/.")
+        || path.contains(".conflict-")
+    let name = base.last_part(lower, "/")
+    md && !hidden && name != "agents.md" && name != "_index.md"
+}
+
+/// Every indexable page under `root`, by path. Pages of PAGE_MAX_BYTES or
+/// more are left out, as the brain leaves them; `skipped` counts them.
+pub fn load(root: str) -> (Vec<Page>, u64) needs { os.All } fails { base.Oops } {
+    let pages: Vec<Page> = []
+    let skipped = 0u64
+    let stack: Vec<str> = [root.clone()]
+    while !stack.is_empty() {
+        let dir = base.sure(try stack.pop(), "it is not empty")
+        let entries = files.read_dir(dir) catch { e => fail base.oops("$dir: ${e.says}") }
+        for entry in entries {
+            if entry.kind == .Dir {
+                stack.push(entry.path.clone())
+                continue
+            }
+            if entry.kind != .File {
+                continue
+            }
+            let rel = base.must(paths.strip_prefix(entry.path, root), "under the root").replace("\\", "/")
+            if !indexable(rel) {
+                continue
+            }
+            let bytes = files.read(entry.path) catch { e => fail base.oops("$rel: ${e.says}") }
+            if bytes.len() >= PAGE_MAX_BYTES {
+                skipped += 1
+                continue
+            }
+            pages.push(Page { path: rel, text: std.text.from_utf8_lossy(bytes) })
+            if pages.len() > PAGES_MAX {
+                fail base.oops("more than $PAGES_MAX pages under $root")
+            }
+        }
+    }
+    pages.sort_by({ a, b => a.path.cmp(b.path) })
+    (pages, skipped)
+}
+
+/// The patterns a page is read by, compiled once: a caller makes them with
+/// `Marks.new` and hands them down (the Rust keeps each in a `LazyLock`).
+pub struct Marks {
+    priv fence: fragment.formats.regex.Regex,
+    priv atx: fragment.formats.regex.Regex,
+    priv closing: fragment.formats.regex.Regex,
+    priv frontmatter: fragment.formats.regex.Regex,
+    priv item: fragment.formats.regex.Regex,
+    priv kv: fragment.formats.regex.Regex,
+    priv inline_list: fragment.formats.regex.Regex,
+    priv wiki_alias: fragment.formats.regex.Regex,
+    priv wiki: fragment.formats.regex.Regex,
+    priv link: fragment.formats.regex.Regex,
+    priv marks: fragment.formats.regex.Regex,
+    priv space: fragment.formats.regex.Regex,
+    priv ext: fragment.formats.regex.Regex,
+    priv dash: fragment.formats.regex.Regex,
+}
+
+priv fn pattern(p: str) -> fragment.formats.regex.Regex {
+    base.sure(try fragment.formats.regex.Regex.new(p), "a pattern of ours")
+}
+
+pub fn Marks.new() -> Marks {
+    Marks {
+        fence: pattern(r"^ {0,3}(`{3,}|~{3,})"),
+        atx: pattern(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$"),
+        closing: pattern(r"(^|[ \t])#+$"),
+        frontmatter: pattern(r"^---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)"),
+        item: pattern(r"^\s+-\s+(.*)$"),
+        kv: pattern(r"^([A-Za-z_][\w-]*):\s*(.*)$"),
+        inline_list: pattern(r"^\[(.*)\]$"),
+        wiki_alias: pattern(r"\[\[([^\]|]+)\|([^\]]+)\]\]"),
+        wiki: pattern(r"\[\[([^\]]+)\]\]"),
+        link: pattern(r"!?\[([^\]]*)\]\([^)]*\)"),
+        marks: pattern(r"[*_`~]+"),
+        space: pattern(r"\s+"),
+        ext: pattern(r"(?i)\.(md|markdown)$"),
+        dash: pattern(r"[-_]+"),
+    }
+}
+
+/// What group `i` of a match took, nothing where it took no part.
+priv fn took(c: fragment.formats.regex.Captures, i: u64, text: str) -> str {
+    match c.get(i) { .Some(m) => text[m.start..m.end].clone(), .None => "" }
+}
+
+/// A wiki's links as their words, as sections.mjs's `linkWords` (FIN-367):
+/// `[[page|its words]]` its words, `[[page]]` the page's name as `stem` says it.
+pub fn link_words(marks: Marks, text: str) -> str {
+    let t = marks.wiki_alias.replace_all(text, "$$2")
+    let out = ""
+    let done = 0u64
+    for c in marks.wiki.captures_iter(t) {
+        let whole = base.must(c.get(0), "a match has its whole")
+        out.push(t[done..whole.start])
+        out.push(stem(marks, took(c, 1, t)))
+        done = whole.end
+    }
+    out.push(t[done..])
+    out
+}
+
+/// Markdown's inline marks, gone: what a heading or a title reads as.
+pub fn plain(marks: Marks, text: str) -> str {
+    let t = link_words(marks, text)
+    let t = marks.link.replace_all(t, "$$1")
+    let t = marks.marks.replace_all(t, "")
+    base.trim(marks.space.replace_all(t, " "))
+}
+
+priv fn unquote(v: str) -> str {
+    let v = base.trim(v)
+    for q in ["\"", "'"] {
+        if v.len() >= 2 && v.starts_with(q) && v.ends_with(q) {
+            return base.trim(v[1..v.len() - 1])
+        }
+    }
+    v
+}
+
+priv struct Meta {
+    priv title: Option<str>,
+    priv summary: Option<str>,
+    priv description: Option<str>,
+    priv tags: Vec<str>,
+}
+
+/// A list's entries, one line of them: split at its commas.
+priv fn entries(v: str) -> Vec<str> {
+    v.split(",").map({ s => unquote(s) }).filter({ s => !s.is_empty() })
+}
+
+priv fn frontmatter(marks: Marks, text: str) -> (Meta, str) {
+    let meta = Meta { title: .None, summary: .None, description: .None, tags: [] }
+    let .Some(m) = marks.frontmatter.captures(text) else { return (meta, text.clone()) }
+    let in_tags = false
+    for line in took(m, 1, text).split("\n") {
+        let line = base.trim_end(line, "\r")
+        if marks.item.captures(line) is .Some(item) {
+            if in_tags {
+                meta.tags.push(unquote(took(item, 1, line)))
+                continue
+            }
+        }
+        in_tags = false
+        let .Some(kv) = marks.kv.captures(line) else { continue }
+        let value = took(kv, 2, line)
+        match took(kv, 1, line) {
+            "tags" => {
+                let v = base.trim(value)
+                meta.tags = match marks.inline_list.captures(v) {
+                    .Some(inline) => entries(took(inline, 1, v)),
+                    .None => entries(v),
+                }
+                in_tags = v.is_empty()
+            }
+            "title" => meta.title = .Some(unquote(value)),
+            "summary" => meta.summary = .Some(unquote(value)),
+            "description" => meta.description = .Some(unquote(value)),
+            _ => {}
+        }
+    }
+    (meta, text[base.must(m.get(0), "a match has its whole").end..].clone())
+}
+
+priv fn heading(marks: Marks, line: str) -> Option<(u64, str)> {
+    let m = marks.atx.captures(line)?
+    let raw = took(m, 2, line)
+    let text = plain(marks, marks.closing.replace_all(raw, ""))
+    if !text.is_empty() { .Some((took(m, 1, line).len(), text)) } else { .None }
+}
+
+/// A body too long for one section, cut at paragraphs (or hard, when a
+/// paragraph alone is longer). Lengths are in UTF-16 units, as in JS.
+priv fn split(body: str) -> Vec<str> {
+    let text = base.trim(body)
+    if text.is_empty() {
+        return []
+    }
+    let units = std.utf16.utf8_to_utf16(text)
+    if units.len() <= SECTION_MAX_CHARS {
+        return [text]
+    }
+    let parts: Vec<str> = []
+    let rest = units
+    while rest.len() > SECTION_MAX_CHARS {
+        // JS's rest.lastIndexOf("\n\n", SECTION_MAX_CHARS)
+        let nl = 0x0au16
+        let cut = std.num.min(SECTION_MAX_CHARS, rest.len() - 2)
+        while cut > 0 && !(rest[cut] == nl && rest[cut + 1] == nl) {
+            cut -= 1
+        }
+        if cut < SECTION_MAX_CHARS / 2 {
+            cut = SECTION_MAX_CHARS
+        }
+        parts.push(base.trim(std.utf16.utf16_to_utf8_lossy(rest[..cut])))
+        rest = std.utf16.utf8_to_utf16(base.trim(std.utf16.utf16_to_utf8_lossy(rest[cut..])))
+    }
+    if !rest.is_empty() {
+        parts.push(std.utf16.utf16_to_utf8_lossy(rest))
+    }
+    parts
+}
+
+/// The file name a path reads as, when its page has no title.
+pub fn stem(marks: Marks, path: str) -> str {
+    let last = base.last_part(path, "/")
+    let name = if last.is_empty() { path.clone() } else { last }
+    let s = base.trim(marks.dash.replace_all(marks.ext.replace_all(name, ""), " "))
+    if s.is_empty() { path.clone() } else { s }
+}
+
+/// A section before its page names it: its heading, those above it, its text.
+priv struct Piece {
+    priv head: Option<str>,
+    priv ancestry: Vec<str>,
+    priv text: str,
+}
+
+/// `text` under `head`, in as many pieces as it takes.
+priv fn push(mut out: Vec<Piece>, head: Option<str>, ancestry: [str], text: str) {
+    let parts = split(text)
+    if parts.is_empty() && head.is_some() {
+        parts.push("")
+    }
+    for part in parts {
+        out.push(Piece { head: head.clone(), ancestry: ancestry.to_vec(), text: part.clone() })
+    }
+}
+
+/// `page`'s sections, and whether it had more than SECTIONS_MAX.
+pub fn sections(marks: Marks, page: Page) -> (Vec<Section>, bool) {
+    let text = base.cut_start(page.text, "\u{feff}")
+    let (meta, body) = frontmatter(marks, text)
+    let lines: Vec<str> = body.split("\n").map({ l => base.cut_end(l, "\r") })
+    let heads: Vec<(u64, u64, str)> = []
+    let fence: Option<u8> = .None
+    for at in 0..lines.len() {
+        if marks.fence.captures(lines[at]) is .Some(f) {
+            let c = took(f, 1, lines[at]).byte(0)
+            match fence {
+                .None => fence = .Some(c),
+                .Some(open) if open == c => fence = .None,
+                .Some(_) => {}
+            }
+            continue
+        }
+        if fence.is_some() {
+            continue
+        }
+        if heading(marks, lines[at]) is .Some((level, text)) {
+            heads.push((at, level, text))
+        }
+    }
+    let h1 = heads.find({ h => h.1 == 1 }).map({ move h => h.2 })
+    let fm_title = plain(marks, meta.title.clone() ?? "")
+    let title = if !fm_title.is_empty() { fm_title } else { h1 ?? stem(marks, page.path) }
+    let units = std.utf16.utf8_to_utf16(title)
+    let title = std.utf16.utf16_to_utf8_lossy(units[..std.num.min(units.len(), TITLE_MAX_CHARS)])
+    let out: Vec<Piece> = []
+    let lead: Vec<str> = []
+    for said in [meta.summary.clone(), meta.description.clone()] {
+        if said is .Some(s) && !s.is_empty() { lead.push(s.clone()) }
+    }
+    if !meta.tags.is_empty() {
+        lead.push(std.text.join(meta.tags, ", "))
+    }
+    let first = if heads.is_empty() { lines.len() } else { heads[0].0 }
+    lead.push(std.text.join(lines[..first].to_vec(), "\n"))
+    push(mut out, .None, [], std.text.join(lead, "\n\n"))
+    let above: Vec<Option<str>> = []
+    for i in 0..heads.len() {
+        let at = heads[i].0
+        let level = heads[i].1
+        above.truncate(level - 1)
+        while above.len() < level - 1 { above.push(.None) }
+        let ancestry = seq.filter_map(above, { a => a.clone() })
+        above.push(.Some(heads[i].2.clone()))
+        let end = if i + 1 < heads.len() { heads[i + 1].0 } else { lines.len() }
+        push(mut out, .Some(heads[i].2.clone()), ancestry, std.text.join(lines[at + 1..end].to_vec(), "\n"))
+    }
+    let truncated = out.len() > SECTIONS_MAX
+    out.truncate(SECTIONS_MAX)
+    let sections: Vec<Section> = []
+    for n in 0..out.len() {
+        sections.push(Section {
+            id: "${page.path}#$n",
+            path: page.path.clone(),
+            title: title.clone(),
+            ancestry: out[n].ancestry.clone(),
+            heading: out[n].head.clone(),
+            body: out[n].text.clone(),
+        })
+    }
+    (sections, truncated)
+}
+
+/// A query as words: runs of letters, digits and marks, lowercased
+/// (sections.mjs's `words`, but for its NFKC step, which ASCII questions
+/// do not need).
+pub fn words(q: str) -> Vec<str> {
+    base.split_where(base.lower(q), { c => !(std.text.is_alphanumeric(c) || is_mark(c)) }).filter({ w => !w.is_empty() })
+}
+
+priv fn is_mark(c: std.text.Char) -> bool {
+    let u: u32 = c
+    u >= 0x0300 && u <= 0x036F || u >= 0x1AB0 && u <= 0x1AFF || u >= 0x1DC0 && u <= 0x1DFF || u >= 0x20D0 && u <= 0x20FF || u >= 0xFE20 && u <= 0xFE2F
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}

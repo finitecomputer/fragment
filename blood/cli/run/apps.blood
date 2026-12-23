@@ -1,0 +1,298 @@
+/// The commands about a fragment itself: made, listed, shared, looked at and removed.
+namespace fragment.cli
+
+fn run_create(c: fragment.cli.api.Client, j: bool, name: str, visibility: Option<str>, show_tokens: bool, template: Option<str>, title: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let visibility = match visibility {
+        .Some(v) => Option.Some(fragment.proto.Visibility.parse(v) ?? fail usage("--visibility is public, link, or members, not ${base.quoted(v)}")),
+        .None => Option<fragment.proto.Visibility>.None,
+    }
+    let made: Option<str> = if template is .Some(t) && fragment.templates.SCAFFOLDS.any({ known => known.name == t }) { .Some(fragment.cli.apps.default_title(name)) } else { .None }
+    let title = base.either(title.clone(), made)
+    let body = fragment.proto.CreateFragment { visibility, template: template.clone(), title, ..to_create(name) }
+    let v: fragment.proto.Created = c.call_as(c.post_json("/api/fragments", body)?)?
+    if j {
+        // its tokens are credentials: on request only (a transcript keeps what is printed)
+        let data = js.of(v)
+        if !show_tokens {
+            for token in ["viewToken", "inboxToken"] {
+                let _ = js.drop(mut data, token)
+            }
+        }
+        ok_exit(data)?
+    }
+    os.line("created fragment ${v.name}")
+    os.line("  npub:         ${v.npub}")
+    os.line("  canonical:    ${v.canonical}")
+    if show_tokens {
+        let st: fragment.proto.FragmentStatus = c.call_as(c.get("/api/f/${v.name}/status")?)?
+        os.line("  share link:   ${share_link(v.canonical, v.view_token)}")
+        os.line("  webhook URL:  ${inbox_of(c, st)}/api/f/${v.name}/inbox?t=${v.inbox_token}")
+    } else {
+        os.line("  its share link and webhook URL: fragment open ${v.name}")
+    }
+}
+
+fn run_list(c: fragment.cli.api.Client, j: bool) needs { fcli.All } fails { fcli.Error } {
+    let v: fragment.proto.FragmentList = c.call_as(c.get("/api/fragments")?)?
+    json_exit(j, v)?
+    for f in v.fragments {
+        os.line("${f.name} (${f.role.as_str()})")
+    }
+}
+
+fn run_access(c: fragment.cli.api.Client, j: bool) needs { fcli.All } fails { fcli.Error } {
+    let v: fragment.proto.Access = c.call_as(c.get("/api/access")?)?
+    json_exit(j, v)?
+    for f in v.fragments {
+        let open = if f.sharing is .Some(s) { s.visibility.as_str() } else { "?" }
+        os.line("${f.name}\t${f.kind.as_str()}\t$open")
+        let .Some(members) = f.members else {
+            // asked of no fragment: no one else is in it, or past the view's bound
+            match f.sharing {
+                .Some(s) if s.with_others() => os.line("  ${s.guests} people, ${(s.invites ?? 0)} invited: `fragment members list ${f.name}`"),
+                _ => os.line("  only you and your agents"),
+            }
+            continue
+        }
+        for m in members {
+            // an agent by its name (its fragment's title), else its label
+            let who = m.email ?? fragment.core.face.title(m.title) ?? m.name ?? m.principal
+            let whose = match (m.owner, m.owner_email) {
+                (.Some(_), .Some(e)) => "\tagent of $e",
+                (.Some(o), .None) => "\tagent of $o",
+                _ => "",
+            }
+            os.line("  ${m.role.as_str()}\t$who$whose")
+            // a person's agents reach what they do
+            for a in m.agents {
+                os.line("  ${m.role.as_str()}\t  their agent ${fragment.core.face.title(a.title) ?? a.name ?? a.principal}")
+            }
+        }
+        if f.more > 0 {
+            os.line("  and ${f.more} more: `fragment members list ${f.name}`")
+        }
+        for i in f.invites {
+            os.line("  invited ${i.role.as_str()}\t${i.email}")
+        }
+    }
+}
+
+fn run_status(c: fragment.cli.api.Client, j: bool, name: str) needs { fcli.All } fails { fcli.Error } {
+    let v: fragment.proto.FragmentStatus = c.call_as(c.get("/api/f/$name/status")?)?
+    json_exit(j, v)?
+    os.line("${fcli.pretty(v)}")
+}
+
+fn run_events(c: fragment.cli.api.Client, j: bool, name: str, since: u64, tail: Option<u64>) needs { fcli.All } fails { fcli.Error } {
+    // the host picks the newest for --tail: a page read from the
+    // start and cut here showed the oldest events once the log
+    // outgrew one page
+    let query = match tail {
+        .Some(n) => "tail=$n",
+        .None => "since=$since",
+    }
+    let v = c.call(c.get("/api/f/$name/events?$query")?)?
+    let evs = js.items(js.at(v, "events"))
+    json_exit(j, js.obj([("events", js.list(evs.clone()))]))?
+    for e in evs {
+        let at = (js.at(e, "at").as_u64() ?? 0)
+        let time = chrono_like(at / 1000)
+        os.line("[${std.json.encode(js.at(e, "id"))}] $time ${(js.at(e, "kind").as_str() ?? "")} — ${(js.at(e, "summary").as_str() ?? "")}")
+    }
+}
+
+fn run_manifest(c: fragment.cli.api.Client, j: bool, name: str) needs { fcli.All } fails { fcli.Error } {
+    let v = c.call(c.get("/api/f/$name/manifest")?)?
+    json_exit(j, v)?
+    os.line("${fcli.pretty(v)}")
+}
+
+fn run_rm(c: fragment.cli.api.Client, j: bool, name: str, yes: bool) needs { fcli.All } fails { fcli.Error } {
+    let name = c.fragment(name)?
+    if !yes && fcli.terminal(0) {
+        os.warn("Delete $name for everyone in it? Its pages, data and files go. This can't be undone.")
+        fcli.warn_part("Type $name to delete it: ")
+        let typed = fcli.stdin_line()?
+        if !rm_confirmed(name, typed) {
+            fail usage("nothing deleted: that was not $name")
+        }
+    }
+    c.call(c.delete("/api/f/$name")?)?
+    json_exit(j, js.obj([("deleted", js.yes(true)), ("name", js.of(name))]))?
+    os.line("deleted $name for everyone in it: its pages, data and files go, and the name is free.")
+}
+
+fn run_archive(c: fragment.cli.api.Client, j: bool, name: str) needs { fcli.All } fails { fcli.Error } {
+    let done = set_archived(c, name, true)?
+    json_exit(j, done)?
+    os.line("archived ${done.name}: out of your lists, for you alone. `fragment unarchive ${done.name}` brings it back.")
+}
+
+fn run_unarchive(c: fragment.cli.api.Client, j: bool, name: str) needs { fcli.All } fails { fcli.Error } {
+    let done = set_archived(c, name, false)?
+    json_exit(j, done)?
+    os.line("unarchived ${done.name}: back in your lists.")
+}
+
+fn run_rename(c: fragment.cli.api.Client, j: bool, name: str, title: str) needs { fcli.All } fails { fcli.Error } {
+    let result = fragment.cli.apps.rename(c, name, title)?
+    json_exit(j, result)?
+    os.line("${(js.at(result, "name").as_str() ?? name)}: ${(js.at(result, "title").as_str() ?? title)}")
+}
+
+fn run_icon(c: fragment.cli.api.Client, j: bool, sub: commands.IconCmd) needs { fcli.All } fails { fcli.Error } {
+    let result = fragment.cli.apps.icon(c, sub, !j)?
+    json_exit(j, result)?
+    os.line("${fcli.pretty(result)}")
+}
+
+fn run_preview(c: fragment.cli.api.Client, j: bool, name: str) needs { fcli.All } fails { fcli.Error } {
+    let result = fragment.cli.apps.preview(c, name)?
+    json_exit(j, result)?
+    os.line("Preview requested. Check it with `fragment status $name`.")
+}
+
+fn run_address(c: fragment.cli.api.Client, j: bool, name: str, label: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let result = fragment.cli.apps.address(c, name, label)?
+    json_exit(j, result)?
+    match js.at(js.at(result, "address"), "url").as_str() {
+        .Some(url) => os.line("$url"),
+        .None => os.line("No public address. Claim one with `fragment address $name <label>` (first come, stays with this app)."),
+    }
+}
+
+fn run_open(c: fragment.cli.api.Client, j: bool, name: str) needs { fcli.All } fails { fcli.Error } {
+    let v: fragment.proto.FragmentStatus = c.call_as(c.get("/api/f/$name/status")?)?
+    let canon = v.urls.canonical
+    // what opens it for someone not in it: a link fragment's share
+    // link, its owner's to give; a public one's address; a members
+    // one has none (its `?view=` opens nothing, as its sheet says)
+    let link = match (v.visibility, v.view_token) {
+        (.Public, _) => Option.Some(canon.clone()),
+        (.Link, .Some(token)) => Option.Some("$canon?view=$token"),
+        (.Link, .None) | (.Members, _) => Option<str>.None,
+    }
+    let webhook = "${inbox_of(c, v)}/api/f/${v.name}/inbox?t=${(v.inbox_token ?? "")}"
+    json_exit(j, js.obj([("canonical", js.of(canon)), ("shareLink", js.of(link)), ("webhookUrl", js.of(webhook))]))?
+    os.line("address:     $canon   (opens it for the people in it)")
+    match (link, v.visibility) {
+        (.Some(link), _) => os.line("share link:  $link"),
+        (.None, .Link) => os.line("share link:  its owner's to give: ask them, or ask them to add you by email"),
+        // a private home shares nothing beyond its members: no link to make
+        (.None, _) if v.members_only_here => os.line("share link:  none: nothing here is shared beyond its members (`fragment members add $name <email>` adds someone)"),
+        (.None, _) => os.line("share link:  none: it is members only (`fragment visibility $name link` makes one work)"),
+    }
+    os.line("webhook URL: $webhook")
+}
+
+fn run_search(c: fragment.cli.api.Client, j: bool, query: str, fragments: Vec<str>, all: bool, limit: Option<u64>, mode: Option<str>, fields: Vec<str>, after: Option<str>, before: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let fragments = match all {
+        true => {
+            let (names, left) = fragment.cli.search.all(c.call_as(c.get("/api/fragments")?)?)
+            if names.is_empty() {
+                fail usage("--all found no brain or Session Archive of yours to search: name some with --in")
+            }
+            if left > 0 {
+                os.warn("(searching the first ${names.len()} by name; $left more left out: name them with --in)")
+            }
+            names
+        }
+        false => fragments.clone(),
+    }
+    let mode: Option<fragment.proto.search.Mode> = match mode {
+        .Some(m) => .Some(base.sure((try js.read<fragment.proto.search.Mode>(js.text(m))), "clap took one of the modes")),
+        .None => .None,
+    }
+    let asked = fragment.cli.search.across(query.clone(), fragments, limit, mode, fields, after, before) catch { e => fail usage(e.whole()) }
+    let answer = fragment.cli.search.search(c, asked)?
+    json_exit(j, answer)?
+    fragment.cli.search.print(answer)
+}
+
+fn run_mcp(c: fragment.cli.api.Client, name: Option<str>, write: bool) needs { fcli.All } fails { fcli.Error } {
+    // stdout carries the protocol's messages and nothing else
+    fragment.cli.mcp.serve(c, name, write)?
+}
+
+fn run_visibility(c: fragment.cli.api.Client, j: bool, name: str, value: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let visibility = match value {
+        .None => c.call_as<fragment.proto.FragmentStatus>(c.get("/api/f/$name/status")?)?.visibility,
+        .Some(vis) => {
+            let visibility = (fragment.proto.Visibility.parse(vis) ?? fail usage("visibility is public, link, or members, not ${base.quoted(vis)}"))
+            c.call(c.put_bytes("/api/f/$name/visibility", js.bytes_of(fragment.proto.SetVisibility { visibility }))?)?
+            visibility
+        }
+    }
+    json_exit(j, js.obj([("visibility", js.of(visibility))]))?
+    os.line("$name: ${visibility.as_str()}")
+}
+
+/// Whether what was typed at `fragment rm`'s prompt is the fragment's name
+/// in full (its line end and spaces aside): anything else deletes nothing.
+pub fn rm_confirmed(name: str, typed: str) -> bool {
+    base.trim(typed) == name
+}
+
+/// `PUT /api/fragments/{name}/archived`: the caller's own view of it.
+pub fn set_archived(c: fragment.cli.api.Client, name: str, archived: bool) -> fragment.proto.Archived needs { fcli.All } fails { fcli.Error } {
+    let name = c.fragment(name)?
+    c.call_as(c.put_json("/api/fragments/$name/archived", fragment.proto.SetArchived { archived })?)?
+}
+
+/// A secret the CLI is handed: the environment variable `var`, else
+/// stdin, trimmed. Never argv, which `ps` and shell history keep.
+pub fn from_env_or_stdin(var: str, what: str) -> str needs { fcli.All } fails { fcli.Error } {
+    let value = match fcli.env(var) {
+        .Some(v) if !v.is_empty() => v,
+        _ => {
+            fcli.warn_part("$what ($var is unset; reading stdin): ")
+            base.trimmed(fcli.stdin_text()?)
+        }
+    }
+    if value.is_empty() {
+        fail usage("empty $what: set $var or pipe it on stdin")
+    }
+    value
+}
+
+/// The agent mode, inside a computer (docs/computers.md, cli/GUIDE.md "As an
+/// agent"): `FRAGMENT_AS_AGENT` names the agent fragment the computer's
+/// egress signs each request as, and `FRAGMENT_FOR` the person it acts for.
+/// Neither set: this machine's key signs, as ever.
+/// A create of what a command names: a name in full as it is, or a label
+/// the platform names (decision 47: `todo` makes `todo--k3x9`).
+pub fn to_create(name: str) -> fragment.proto.CreateFragment {
+    let full = fragment.proto.valid_fragment_name(name)
+    fragment.proto.CreateFragment {
+        name: if full { "$name" } else { "" },
+        label: (if (!full) { .Some("$name") } else { .None }),
+        visibility: .None,
+        template: .None,
+        title: .None,
+        agent: .None,
+    }
+}
+
+/// The platform's origin for a link a person opens (a join page, a webhook):
+/// the one the fragment's status names, else the host this CLI calls (an
+/// older host's status names none). From inside a computer the host is its
+/// internal API, which no person can open.
+pub fn platform_of(c: fragment.cli.api.Client, status: fragment.proto.FragmentStatus) -> str {
+    let named = base.trim_end(status.urls.platform, "/")
+    if named.is_empty() { c.host.clone() } else { "$named" }
+}
+
+/// Where an outside sender sends a fragment's webhooks: the origin the
+/// status names for them (a self-hosted box's public inbox, the one route
+/// it opens to the internet), else the platform's (`platform_of`).
+pub fn inbox_of(c: fragment.cli.api.Client, status: fragment.proto.FragmentStatus) -> str {
+    let named = base.trim_end(status.urls.inbox ?? "", "/")
+    if named.is_empty() { platform_of(c, status) } else { named }
+}
+
+/// A share link: the canonical URL (with its trailing slash: a path-mode
+/// URL without one redirects) and the view token.
+pub fn share_link(canonical: str, token: str) -> str {
+    let base = if canonical.ends_with("/") { "$canonical" } else { "$canonical/" }
+    "$base?view=$token"
+}

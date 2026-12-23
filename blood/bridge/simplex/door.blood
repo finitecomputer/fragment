@@ -1,0 +1,220 @@
+/// An agent's SimpleX door, the bridge's half (the platform's is
+/// crates/core/src/door.rs, whose digests these are; docs/bridge.md,
+/// "SimpleX"; Paul's design of 2026-10-23):
+///
+/// - **A ticket** starts a link or an unlink: the platform makes one at the
+///   agent's owner's ask alone, from their Settings, signed as the agent
+///   fragment's key, which the bridge holds from its view of the agent
+///   (`key`). The bridge takes one only for this computer and that agent,
+///   while it holds, once (`check`; the nonces it took are in the link's
+///   file). Neither the agent nor anyone else on the computer can make one.
+/// - **The door's key** is made for each link (`Key::generate`), its
+///   private half in `door.key` beside the link's state, readable by the
+///   bridge's user alone (0600, in a 0700 directory) and in no process's
+///   environment; its public half is registered at the platform with the
+///   link's ticket, and let go there the moment the owner unlinks.
+/// - **What the owner says over SimpleX** is posted to their chat with the
+///   agent as a relayed record the door's key signs (`Key::seal`), and the
+///   platform takes no relayed record without that signature, so the
+///   agent's own key, which its tools use, cannot speak as its owner.
+///
+/// What it does not hold off: a process as the bridge's user (root) can
+/// read the key's file, and the agent's tools, which run as `hermes`, can
+/// become root through its passwordless sudo. The ledger records this risk
+/// in docs/technical-debt-ledger.md ("SimpleX retains the computer's root
+/// trust and rewindable state").
+namespace fragment.bridge.simplex.door
+
+/// The door SimpleX is: a relayed record's `via`, a ticket's `door`.
+pub const DOOR: str = "simplex"
+/// The door key's file, in the agent's SimpleX directory.
+pub const KEY_FILE: str = "door.key"
+
+/// A ticket, as the owner's page hands it on (fragment_core::door::Ticket).
+@derive(Eq, std.Json)
+pub struct Ticket {
+    pub door: str,
+    /// `link`, `unlink`, or `adopt` (its owner keeps their SimpleX chat
+    /// with their old agent: `stage`); the platform's own `handover` (its
+    /// link handed to its connector's door, D4) and `back` (the way back).
+    pub act: str,
+    pub agent: str,
+    pub computer: str,
+    pub nonce: str,
+    pub exp: i64,
+    pub sig: str,
+}
+
+priv fn hex_of(s: str, len: u64) -> bool {
+    s.len() == len && std.bytes.of_str(s).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// `s` (lowercase hex of `n` bytes) as bytes.
+priv fn unhex(s: str, n: u64) -> Option<Vec<u8>> {
+    if !hex_of(s, n * 2) {
+        return .None
+    }
+    let out = seq.repeat(0u8, n)
+    for i in 0..n {
+        out[i] = (try ints.u8_radix(base.part(s, i * 2, i * 2 + 2)?, 16)).ok()?
+    }
+    .Some(out)
+}
+
+/// Whether `sig_hex` is `key_hex`'s BIP-340 signature of `digest`.
+pub fn verify(key_hex: str, digest: [u8; 32], sig_hex: str) -> bool {
+    let (.Some(key), .Some(sig)) = (unhex(key_hex, 32), unhex(sig_hex, 64)) else { return false }
+    fragment.secp.is_public_key(key) && fragment.secp.verify(key, digest, sig)
+}
+
+/// Its fields' shapes (the platform's `well_formed`): none can hold a
+/// line break, so its digest reads one way only.
+priv fn Ticket.well_formed(me: Ticket) -> bool {
+    let computer = ((try me.computer.strip_prefix("computer:")).ok() is .Some(h) && !h.is_empty() && h.len() <= 64 && std.bytes.of_str(h).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }))
+    me.door == DOOR && (me.act is "link" | "unlink" | "adopt" | "handover" | "back") && fragment.bridge.simplex.run.dir_name_ok(me.agent) && computer && hex_of(me.nonce, 32) && me.exp > 0 && hex_of(me.sig, 128)
+}
+
+/// What its signature signs (fragment_core::door::Ticket::digest).
+pub fn Ticket.digest(me: Ticket) -> [u8; 32] {
+    let text = "fragment door ticket 1\n${me.door}\n${me.act}\n${me.agent}\n${me.computer}\n${me.nonce}\n${me.exp}"
+    std.crypto.sha256(std.bytes.of_str(text)).clone()
+}
+
+/// Whether `t` starts `act` for `agent` on `computer` now (`now_ms`),
+/// signed by `key` (the agent's, 64 hex): why not, in plain words. Whether
+/// it was taken before is the caller's (the link's file keeps its nonces).
+pub fn check(t: Ticket, act: str, agent: str, computer: str, key: str, now_ms: i64) fails { base.Oops } {
+    if !t.well_formed() {
+        fail base.oops("that is not a ticket from your Settings")
+    }
+    if t.act != act || t.agent != agent || t.computer != computer {
+        fail base.oops("that ticket is for something else: start again from your Settings")
+    }
+    if t.exp < now_ms {
+        fail base.oops("that ticket ran out: start again from your Settings")
+    }
+    if !verify(key, t.digest(), t.sig) {
+        fail base.oops("that ticket is not signed by your platform: start again from your Settings")
+    }
+
+}
+
+/// A door's key.
+pub struct Key { priv v0: fragment.secp.SigningKey }
+
+impl Show for Key {
+    fn show(k: Key, mut out: str) { out.push("Key(${k.public_hex()})") }
+}
+
+/// A new one, from the system's randomness.
+pub fn Key.generate() -> Key needs { bridge.All } fails { os.Error } {
+    let urandom = files.open("/dev/urandom")?
+    defer urandom.close()
+    // bounded: a 32-byte string is no key with odds of about 2^-128
+    for _ in 0..4 {
+        let secret: [u8; 32] = [0u8; 32]
+        urandom.read_exact(mut secret)?
+        if fragment.secp.SigningKey.from_bytes(secret) is .Some(k) {
+            return Key { v0: k }
+        }
+    }
+    fail os.other("no key from the system's randomness")
+}
+
+pub fn Key.public_hex(me: Key) -> str {
+    fragment.bridge.records.hex(me.v0.public())
+}
+
+/// Its BIP-340 signature of `digest`, with no auxiliary randomness (the
+/// platform signs so too).
+fn Key.sign(me: Key, digest: [u8; 32]) -> str {
+    fragment.bridge.records.hex(me.v0.sign(digest, [0u8; 32]))
+}
+
+/// The key in `dir`'s `door.key`, when there is one that reads.
+pub fn Key.load(dir: str) -> Option<Key> needs { bridge.All } {
+    let text = (try files.read_to_string(paths.join(dir, KEY_FILE))).ok()?
+    let k = fragment.secp.SigningKey.from_bytes(unhex(base.trim(text), 32)?)?
+    .Some(Key { v0: k })
+}
+
+/// Writes it to `dir`'s `door.key` whole, readable by this user alone
+/// (0600, the directory 0700).
+pub fn Key.store(me: Key, dir: str) needs { bridge.All } fails { os.Error } {
+    files.create_dir_all(dir)?
+    files.set_mode(dir, 0o700)?
+    let tmp = paths.join(dir, "$KEY_FILE.tmp")
+    let _ = (try files.remove_file(tmp))
+    keep(tmp, "${fragment.bridge.records.hex(me.v0.to_bytes())}\n")?
+    files.rename(tmp, paths.join(dir, KEY_FILE))?
+}
+
+/// A new file at `path` holding `text`, on the disk, readable by this user alone.
+priv fn keep(path: str, text: str) needs { bridge.All } fails { os.Error } {
+    let f = files.Open { write: true, create_new: true, mode: 0o600, ..files.how() }.open(path)?
+    defer f.close()
+    f.write_all(std.bytes.of_str(text))?
+    f.sync_all()?
+}
+
+/// `dir`'s `door.key` gone (an unlink's).
+pub fn Key.forget(dir: str) needs { bridge.All } {
+    let _ = (try files.remove_file(paths.join(dir, KEY_FILE)))
+}
+
+/// Signs a relayed record about to be posted as `id` on `fragment`'s
+/// `channel`: its `relayed` gains `at` (now) and `sig`. Signed again at
+/// each try, so it is always fresh; a try after one that was taken is
+/// another body under the same id, which the platform answers 409.
+pub fn Key.seal(me: Key, mut body: std.json.Value, fragment: str, channel: str, id: str, now_ms: i64) {
+    assert js.at(body, "relayed").is_object() // only a relayed record is sealed
+    let inner = js.at(body, "relayed"); js.put(mut inner, "at", js.of(now_ms)); js.put(mut body, "relayed", inner)
+    let digest = record_digest(DOOR, fragment, channel, id, body)
+    let inner = js.at(body, "relayed"); js.put(mut inner, "sig", js.text(me.sign(digest))); js.put(mut body, "relayed", inner)
+}
+
+/// What a door signs a relayed record by (fragment_core::door::record_digest):
+/// where it is posted, and its body as canonical JSON less `relayed.sig`.
+pub fn record_digest(door: str, fragment: str, channel: str, id: str, body: std.json.Value) -> [u8; 32] {
+    let unsigned = body.clone()
+    let relayed = js.at(unsigned, "relayed")
+    if js.drop(mut relayed, "sig") {
+        js.put(mut unsigned, "relayed", relayed)
+    }
+    let text = "fragment door record 1\n$door\n$fragment\n$channel\n$id\n"
+    canonical(unsigned, mut text)
+    std.crypto.sha256(std.bytes.of_str(text)).clone()
+}
+
+/// `v` as JSON with each object's keys in order and no space.
+priv fn canonical(v: std.json.Value, mut out: str) {
+    match v {
+        .Object { .. } => {
+            let members = js.members(v)
+            let keys: Vec<str> = members.map({ pair => pair.0.clone() })
+            keys.sort()
+            out.push("{")
+            for i in 0..keys.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(js.text(keys[i]).encode())
+                out.push(":")
+                canonical(js.at(v, keys[i]), mut out)
+            }
+            out.push("}")
+        }
+        .List { .. } => {
+            let items = js.items(v)
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                canonical(items[i], mut out)
+            }
+            out.push("]")
+        }
+        _ => out.push(v.encode()),
+    }
+}

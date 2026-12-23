@@ -1,0 +1,13 @@
+/// What of an owner's ask is reckoned without its runtime: `blood test cell -k "owner_ask:"`.
+namespace fragment.cell.owner_ask
+
+priv fn a_chat(name: str, at: str) -> fragment.proto.ListedFragment {
+    base.must((try shape.decode<fragment.proto.ListedFragment>("{\"name\":\"$name\",\"role\":\"owner\",\"kind\":\"chat\",\"previewAt\":$at}")).ok(), "a listed chat")
+}
+
+test "owner_ask: an owner is asked in the chat last talked in, the last of two as new" {
+    let newest = newest_of([a_chat("a", "5"), a_chat("b", "9"), a_chat("c", "9"), a_chat("d", "null")])
+    assert newest is .Some(f) && f.name == "c"
+    assert newest_of([a_chat("a", "null"), a_chat("b", "null")]) is .Some(f) && f.name == "b"
+    assert newest_of([]).is_none()
+}

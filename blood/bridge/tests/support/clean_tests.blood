@@ -1,0 +1,151 @@
+/// What the tests leave on the machine, and how it goes: their folders under
+/// `target_tmp()`, and the containers and networks they start.
+///
+/// A Rust test that fails drops what it holds as it unwinds. A Blood test that
+/// fails stops where it stands, so whoever comes after cleans up for it: a
+/// watcher of each test's process for Docker (`marked`), and the next run for
+/// the folders (`old_folders_gone`), so a failure's can be read until then.
+namespace fragment.bridge.tests.support
+
+/// The label of what a test starts in Docker: its process.
+const LABEL: str = "fragment-bridge-test"
+
+/// `docker run`'s and `docker network create`'s argument for that label. From
+/// the first on, what bears it goes when this test's process does. Whatever a
+/// test starts takes it: what has no label stays up for good.
+pub fn marked() -> str needs { bridge.All } {
+    gone_after(os.pid().to_u64(), target_tmp(), .None)
+    "--label=$LABEL=${os.pid()}"
+}
+
+/// Removes what the process `pid` started in Docker once that process is over
+/// (`bridge/tools/after.sh`; `docker`: another program in its place).
+priv fn gone_after(pid: u64, logs: str, docker: Option<str>) needs { bridge.All } {
+    let args: Vec<str> = ["$pid", logs.clone()]
+    if docker is .Some(docker) {
+        args.push(docker.clone())
+    }
+    // a session of its own: a signal to this test's group is not for it
+    let st = base.sure((try proc.Command.new("bridge/tools/after.sh").args(args).session().status()), "after.sh runs")
+    if !st.success() {
+        fragment.bridge.tests.support.broken<()>("after.sh waits for this test's end")
+    }
+}
+
+/// Removes what tests of processes since gone left in Docker: what `marked`'s
+/// watcher could not, when it was ended too (a machine stopped).
+pub fn swept(docker: str) needs { bridge.All } {
+    let up = running()
+    left_behind(docker, up, ["ps", "-a"], ["rm", "-f"])
+    left_behind(docker, up, ["network", "ls"], ["network", "rm"])
+}
+
+priv fn left_behind(docker: str, up: sorted.Set<str>, list: [str], remove: [str]) needs { bridge.All } {
+    let .Some(listed) = (try proc.Command.new(docker).args(list).args(["--filter", "label=$LABEL", "--format", "{{.ID}} {{.Label \"$LABEL\"}}"]).output()).ok() else { return }
+    for l in std.text.from_utf8_lossy(listed.stdout).lines() {
+        if base.split_once(l, " ") is .Some((id, pid)) && !up.contains(pid) {
+            let _ = (try proc.Command.new(docker).args(remove).arg(id).output())
+        }
+    }
+}
+
+/// Every process of this machine that runs, by its number.
+priv fn running() -> sorted.Set<str> needs { bridge.All } {
+    let out = base.sure((try proc.Command.new("ps").args(["-A", "-o", "pid="]).output()), "ps runs")
+    let up: sorted.Set<str> = sorted.Set.new()
+    for l in std.text.from_utf8_lossy(out.stdout).lines() {
+        up.insert(base.trimmed(l))
+    }
+    up
+}
+
+/// How a name bears the process it is of: `p<its number>`, between hyphens.
+pub fn of_process(pid: u64) -> str {
+    "p$pid"
+}
+
+/// The process whose name bears it, if one does.
+priv fn process_of(name: str) -> Option<str> {
+    for part in name.split("-") {
+        if part.starts_with("p") && nums.read_u64(part[1..]).is_some() {
+            return .Some("${part[1..]}")
+        }
+    }
+    .None
+}
+
+/// Removes from `at` the folders and the `once-…` files of tests and runs since
+/// gone. The logs beside them stay, and so do the folders of a fixed name.
+fn old_folders_gone(at: str) needs { bridge.All } {
+    let up = running()
+    for e in base.sure((try files.read_dir(at)), "the tests' folder") {
+        let .Some(pid) = process_of(e.name) else { continue }
+        if up.contains(pid) {
+            continue
+        }
+        let path = paths.join(at, e.name)
+        if files.is_dir(path) {
+            let _ = (try files.remove_dir_all(path))
+        } else if e.name.starts_with("once-") {
+            let _ = (try files.remove_file(path))
+        }
+    }
+}
+
+/// Removes a passed test's folder: for one that holds tens of megabytes.
+pub fn done_with(dir: str) needs { bridge.All } {
+    base.sure((try files.remove_dir_all(dir)), "the test's folder goes")
+}
+
+/// A process that is over, as names bear it.
+priv fn one_gone() -> str needs { bridge.All } {
+    let child = base.sure((try proc.Command.new("true").spawn()), "true runs")
+    let pid = of_process(child.id().to_u64())
+    base.sure((try child.wait()), "it ends")
+    pid
+}
+
+test "the folders of tests since gone go and the rest stays" {
+    provide { bridge.Host } {
+        let at = dir("clean-folders")
+        let (gone, here) = (one_gone(), of_process(os.pid().to_u64()))
+        for name in ["relay-large-$gone-29364732894723", "sxlab-chat-2-$gone", "after-$gone", "wake-$here-29364732894724", "sxlab-cut-2-$here", "programs", "saves"] {
+            base.sure((try files.create_dir_all(paths.join(paths.join(at, name), "media"))), "made")
+        }
+        for name in ["once-$gone-programs", "once-$here-programs", "container-$gone.log", "expired-0123456789ab.log"] {
+            base.sure((try files.write_text(paths.join(at, name), "said")), "written")
+        }
+        old_folders_gone(at)
+        let left = seq.map(base.sure((try files.read_dir(at)), "read"), { e => e.name.clone() })
+        left.sort()
+        let want: Vec<str> = ["wake-$here-29364732894724", "sxlab-cut-2-$here", "programs", "saves", "once-$here-programs", "container-$gone.log", "expired-0123456789ab.log"]
+        want.sort()
+        assert left == want // {left}
+        done_with(at)
+        assert !files.exists(at)
+    }
+}
+
+test "what a test started in docker goes once its process does" {
+    provide { bridge.Host } {
+        let at = dir("clean-docker")
+        // a docker that says what it is asked, and has one of each to list
+        let docker = paths.join(at, "docker")
+        let said = paths.join(at, "said")
+        base.sure((try files.write_text(docker, "#!/bin/sh\necho \"$$*\" >> '$said'\ncase \"$$1 $$2\" in 'ps -aq') echo 0123456789ab;; 'network ls') echo ba9876543210;; 'logs 0123456789ab') echo its log;; esac\n")), "written")
+        assert base.sure((try proc.Command.new("chmod").args(["+x", docker.clone()]).status()), "chmod runs").success()
+        let its = base.sure((try proc.Command.new("sleep").arg("300").spawn()), "sleep runs")
+        gone_after(its.id().to_u64(), at, .Some(docker.clone()))
+        gone_after(its.id().to_u64(), at, .Some(docker))
+        let _ = task.sleep(os.ms(1_500))
+        assert !files.exists(said) // nothing while it runs
+        let mark = "label=$LABEL=${its.id()}"
+        base.sure((try its.kill()), "killed")
+        base.sure((try its.wait()), "it ends")
+        waits(os.secs(20), os.ms(50), { => !files.exists(paths.join(at, "after-${its.id()}")) }, { => "it cleans up" })
+        let asked = base.sure((try files.read_to_string(said)), "what it was asked")
+        assert asked == "ps -aq --filter $mark\nlogs 0123456789ab\nrm -f 0123456789ab\nnetwork ls -q --filter $mark\nnetwork rm ba9876543210\n" // once: {asked}
+        assert base.sure((try files.read_to_string(paths.join(at, "container-0123456789ab.log"))), "its log") == "its log\n"
+        done_with(at)
+    }
+}

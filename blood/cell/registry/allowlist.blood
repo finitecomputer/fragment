@@ -1,0 +1,44 @@
+/// Operator-managed sign-in email allowlist (`/api/admin/allowlist`), enforced
+/// in the Registry during WorkOS code exchange (`object/signin.rs`).
+namespace fragment.cell.registry.allowlist
+
+/// `POST /allowlist/list`: read whether sign-in is restricted, the read-only
+/// emails from `FRAGMENT_ALLOWED_EMAILS`, and operator-added guest emails.
+@derive(std.Json, shape.Serde)
+pub struct AllowlistListCall {}
+
+pub const AllowlistListCall.PATH: str = "/allowlist/list"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.AllowlistView> for AllowlistListCall {
+    fn path(_c: Self) -> str { AllowlistListCall.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.AllowlistView) -> fragment.proto.org.AllowlistView fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /allowlist/add`: add (or update the note on) a guest email.
+@derive(std.Json, shape.Serde)
+pub struct AllowlistAddCall {
+    pub by: str,
+    pub email: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub note: Option<str>,
+}
+
+pub const AllowlistAddCall.PATH: str = "/allowlist/add"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.AllowlistEntry> for AllowlistAddCall {
+    fn path(_c: Self) -> str { AllowlistAddCall.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.AllowlistEntry) -> fragment.proto.org.AllowlistEntry fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /allowlist/remove`: remove an operator-added guest email and revoke
+/// active sessions for that email when it is not on the deploy-config list.
+@derive(std.Json, shape.Serde)
+pub struct AllowlistRemoveCall {
+    pub by: str,
+    pub email: str,
+}
+
+pub const AllowlistRemoveCall.PATH: str = "/allowlist/remove"
+impl fragment.cell.registry.calls.Call<fragment.proto.org.AllowlistRemoved> for AllowlistRemoveCall {
+    fn path(_c: Self) -> str { AllowlistRemoveCall.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.org.AllowlistRemoved) -> fragment.proto.org.AllowlistRemoved fails { fragment.cell.error.CellError } { answer }
+}

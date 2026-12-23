@@ -1,0 +1,17 @@
+/// The files `crates/e2e/src/lanes/posts.rs` includes. Written by e2e/tools/embeds.py.
+namespace fragment.e2e.lanes.posts
+
+// crates/e2e/fixtures/room.json
+priv const EMBED_ROOM_JSON: [u8; 333] = b"{\n  \"channels\": {\n    \"chat\": { \"read\": \"public\", \"post\": \"public\" },\n    \"notes\": { \"read\": \"viewer\", \"post\": \"editor\" },\n    \"quiet\": { \"read\": \"public\" },\n    \"signed\": { \"read\": \"public\", \"post\": \"public\", \"signedIn\": true }\n  },\n  \"meta\": { \"title\": \"Room\", \"description\": \"Channels people post to, and no app code at all.\" }\n}\n"
+
+// crates/e2e/fixtures/heard.mjs
+priv const EMBED_HEARD_MJS: [u8; 981] = b"// A room people post to: the platform appends each record, so the app has\n// no `say` of its own. It only hears each record posted to `chat` (a\n// channel trigger), and answers what it heard.\nimport { DurableObject } from \"cloudflare:workers\";\n\nexport class App extends DurableObject {\n  constructor(ctx, env) {\n    super(ctx, env);\n    ctx.storage.sql.exec(\"CREATE TABLE IF NOT EXISTS heard (seq INTEGER PRIMARY KEY, principal TEXT NOT NULL, body TEXT NOT NULL)\");\n  }\n\n  // each record posted to chat, once, whoever posted it\n  heard({ record }) {\n    this.ctx.storage.sql.exec(\"INSERT OR IGNORE INTO heard (seq, principal, body) VALUES (?, ?, ?)\", record.seq, record.principal, JSON.stringify(record.body));\n    return { seq: record.seq };\n  }\n\n  log() {\n    const rows = this.ctx.storage.sql.exec(\"SELECT seq, principal, body FROM heard ORDER BY seq\").toArray();\n    return { heard: rows.map((r) => ({ seq: r.seq, principal: r.principal, body: JSON.parse(r.body) })) };\n  }\n}\n"
+
+// crates/e2e/fixtures/heard.json
+priv const EMBED_HEARD_JSON: [u8; 345] = b"{\n  \"operations\": {\n    \"heard\": { \"kind\": \"mutation\" },\n    \"log\": { \"kind\": \"query\", \"role\": \"public\" }\n  },\n  \"channels\": {\n    \"chat\": { \"read\": \"public\", \"post\": \"public\" },\n    \"lobby\": { \"read\": \"public\", \"post\": \"public\" },\n    \"notes\": { \"read\": \"viewer\", \"post\": \"editor\" }\n  },\n  \"triggers\": [{ \"channel\": \"chat\", \"run\": \"heard\" }]\n}\n"
+
+// crates/e2e/fixtures/wall.mjs
+priv const EMBED_WALL_MJS: [u8; 344] = b"// A channel people may post to, and a mutation that fills it faster than\n// posts can (64 records a call), so the e2e can pass its retention.\nimport { DurableObject } from \"cloudflare:workers\";\n\nexport class App extends DurableObject {\n  fill({ n }, call) {\n    for (let i = 0; i < n; i++) call.publish(\"wall\", { i });\n    return { n };\n  }\n}\n"
+
+// crates/e2e/fixtures/wall.json
+priv const EMBED_WALL_JSON: [u8; 268] = b"{\n  \"operations\": {\n    \"fill\": {\n      \"kind\": \"mutation\",\n      \"input\": { \"type\": \"object\", \"required\": [\"n\"], \"properties\": { \"n\": { \"type\": \"integer\", \"minimum\": 1, \"maximum\": 64 } } }\n    }\n  },\n  \"channels\": { \"wall\": { \"read\": \"viewer\", \"post\": \"viewer\" } }\n}\n"

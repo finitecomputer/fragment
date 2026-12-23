@@ -1,0 +1,254 @@
+/// RSASSA-PKCS1-v1_5 with SHA-256 (JWT's RS256): the check, with `ring`'s
+/// limits (what the identity door used), and for the fakes a key made from a
+/// seed and its signatures (the crate `rsa` 0.9's work there). UNAUDITED:
+/// see package.blood. The private half takes a time that depends on the key:
+/// it is for test vendors, and nothing else may use it.
+namespace fragment.crypto
+
+/// `DigestInfo` ahead of a SHA-256 (RFC 8017 9.2, note 1).
+priv const RSA_SHA256_INFO: [u8; 19] = [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20]
+
+/// The block that is signed: 00 01, ff to fill, 00, the hash's name, the hash.
+priv fn rsa_block(message: [u8], len: u64) -> Vec<u8> requires len >= 256 {
+    let digest = std.crypto.sha256(message)
+    let block: Vec<u8> = Vec.filled(len, 0xff)
+    block[0] = 0
+    block[1] = 1
+    block[len - 52] = 0
+    for i in 0..19 { block[len - 51 + i] = RSA_SHA256_INFO[i] }
+    for i in 0..32 { block[len - 32 + i] = digest[i] }
+    block
+}
+
+/// Whether the key (n, e: big-endian, no zeros in front) signed the message:
+/// `ring`'s RSA_PKCS1_2048_8192_SHA256. n is odd, of 2048 to 8192 bits
+/// counted in whole bytes; e is odd, from 3 to 33 bits; the signature is as
+/// long as n and under it.
+pub fn rsa_pkcs1_sha256_verify(n: [u8], e: [u8], message: [u8], signature: [u8]) fails { BadSignature } {
+    if n.len() < 256 || n.len() > RSA_MAX_BYTES || n[0] == 0 || n[n.len() - 1] & 1 == 0 { fail BadSignature {} }
+    if e.is_empty() || e.len() > 5 || e[0] == 0 { fail BadSignature {} }
+    let exponent: u64 = 0
+    for i in 0..e.len() { exponent = exponent << 8 | e[i].to_u64() }
+    if exponent & 1 == 0 || exponent < 3 || exponent >> 33 != 0 { fail BadSignature {} }
+    if signature.len != n.len || !rsa_below(signature, n) { fail BadSignature {} }
+    let block: Vec<u8> = Vec.filled(n.len(), 0)
+    rsa_modpow_into(signature, exponent, n, mut block)
+    if block != rsa_block(message, n.len()) { fail BadSignature {} }
+}
+
+/// A key that signs. Numbers are limbs of 64 bits, the least first.
+pub struct RsaPrivateKey { priv n: Vec<u64>, priv e: u64, priv d: Vec<u64> }
+
+/// The exponent every key made here has.
+priv const RSA_E: u64 = 65537
+
+/// A key of `bits` bits (2048 to 4096, a multiple of 128) out of 32 random
+/// bytes: the same bytes make the same key.
+pub fn RsaPrivateKey.from_seed(seed: [u8; 32], bits: u64) -> RsaPrivateKey requires bits >= 2048 && bits <= 4096 && bits % 128 == 0 {
+    let limbs = bits / 128
+    let source = SeedStream { seed, count: 0 }
+    let p = rsa_prime(mut source, limbs)
+    let q = rsa_prime(mut source, limbs)
+    while q == p { q = rsa_prime(mut source, limbs) }
+    let n = rsa_big_mul(p, q)
+    p[0] -= 1
+    q[0] -= 1
+    let phi = rsa_big_mul(p, q)
+    // d = (1 + k * phi) / e, for the k under e that makes it whole.
+    let k = RSA_E - rsa_small_inverse(rsa_big_rem(phi, RSA_E), RSA_E)
+    let d: Vec<u64> = Vec.filled(phi.len(), 0)
+    let carry: u64 = 1
+    let high = phi.clone()
+    for i in 0..phi.len() {
+        let (at, up) = rsa_wide_add(phi[i], k, carry)
+        high[i] = at
+        carry = up
+    }
+    let left: u64 = carry
+    for i in 0..phi.len() {
+        let j = phi.len() - 1 - i
+        let (digit, rest) = rsa_wide_div(left, high[j], RSA_E)
+        d[j] = digit
+        left = rest
+    }
+    assert left == 0
+    RsaPrivateKey { n, e: RSA_E, d }
+}
+
+/// A key from its numbers, big-endian.
+pub fn RsaPrivateKey.from_parts(n: [u8], e: u64, d: [u8]) -> RsaPrivateKey requires n.len >= 256 && n.len <= 512 && n.len % 8 == 0 && d.len <= n.len {
+    let limbs = n.len() / 8
+    let out = RsaPrivateKey { n: Vec.filled(limbs, 0), e, d: Vec.filled(limbs, 0) }
+    mont_load_be(mut out.n[..], n)
+    mont_load_be(mut out.d[..], d)
+    out
+}
+
+/// The modulus, big-endian, no zeros in front.
+pub fn RsaPrivateKey.n(k: RsaPrivateKey) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(k.n.len() * 8, 0)
+    mont_store_be_slice(k.n, mut out)
+    out
+}
+
+/// The public exponent, the same.
+pub fn RsaPrivateKey.e(k: RsaPrivateKey) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..8 {
+        let b = (k.e >> 8 * (7 - i) & 0xff).to_u8()
+        if b != 0 || !out.is_empty() { out.push(b) }
+    }
+    out
+}
+
+/// RSASSA-PKCS1-v1_5 over the message's SHA-256, as long as n.
+pub fn RsaPrivateKey.sign(k: RsaPrivateKey, message: [u8]) -> Vec<u8> {
+    let len = k.n.len() * 8
+    let limbs: Vec<u64> = Vec.filled(k.n.len(), 0)
+    mont_load_be(mut limbs[..], rsa_block(message, len))
+    let signed = rsa_big_pow(limbs, k.d, k.n)
+    let out: Vec<u8> = Vec.filled(len, 0)
+    mont_store_be_slice(signed, mut out)
+    out
+}
+
+// ---- what a key is made with -----------------------------------------------
+
+/// Bytes without end out of 32: HMAC of a counter.
+priv struct SeedStream { seed: [u8; 32], count: u64 }
+
+priv fn seed_limbs(mut s: SeedStream, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    while out.len() < n {
+        let block = std.crypto.hmac_sha256(s.seed, std.bytes.of_str("${s.count}"))
+        s.count += 1
+        for i in 0..4 { if out.len() < n { out.push(std.bytes.load_u64_be(block, i * 8)) } }
+    }
+    out
+}
+
+/// A prime of `limbs` limbs with its two top bits set, so that two of them
+/// fill twice the length, and p - 1 no multiple of e.
+priv fn rsa_prime(mut s: SeedStream, limbs: u64) -> Vec<u64> {
+    loop {
+        let p = seed_limbs(mut s, limbs)
+        p[0] = p[0] | 1
+        p[limbs - 1] = p[limbs - 1] | 3u64 << 62
+        if rsa_big_rem(p, RSA_E) != 1 && rsa_no_small_factor(p) && rsa_probably_prime(mut s, p) { return p }
+    }
+}
+
+priv fn rsa_no_small_factor(p: Vec<u64>) -> bool {
+    let f: u64 = 3
+    while f < 2000 {
+        if rsa_big_rem(p, f) == 0 { return false }
+        f += 2
+    }
+    true
+}
+
+/// Miller-Rabin with 20 random bases, as many as the crate `rsa` took.
+priv fn rsa_probably_prime(mut s: SeedStream, p: Vec<u64>) -> bool {
+    let less = p.clone()
+    less[0] -= 1
+    // p - 1 = odd * 2^twos
+    let twos: u64 = 0
+    let odd = less.clone()
+    while odd[0] & 1 == 0 {
+        for i in 0..odd.len() { odd[i] = odd[i] >> 1 | (if i + 1 < odd.len() { odd[i + 1] << 63 } else { 0u64 }) }
+        twos += 1
+    }
+    let one: Vec<u64> = Vec.filled(p.len(), 0)
+    one[0] = 1
+    for _ in 0..20 {
+        let base = seed_limbs(mut s, p.len())
+        // Under p, whose top bits are set.
+        base[p.len() - 1] = base[p.len() - 1] >> 1
+        base[0] = base[0] | 2
+        let x = rsa_big_pow(base, odd, p)
+        let passes = x == one || x == less
+        let step: u64 = 1
+        while !passes && step < twos {
+            x = rsa_big_pow(x, [2u64], p)
+            passes = x == less
+            step += 1
+        }
+        if !passes { return false }
+    }
+    true
+}
+
+/// base ^ exp mod n, for a base under an odd n: square and multiply.
+priv fn rsa_big_pow(base: Vec<u64>, exp: Vec<u64>, n: Vec<u64>) -> Vec<u64> {
+    let k = n.len()
+    let n0inv = mont_n0inv(n[0])
+    let x = base.clone()
+    let d: Vec<u64> = Vec.filled(k, 0)
+    let w: Vec<u64> = Vec.filled(2 * k + 1, 0)
+    rsa_pub_to_mont(mut x, n, k, mut d, mut w)
+    let acc: Vec<u64> = Vec.filled(k, 0)
+    let begun = false
+    for i in 0..64 * exp.len() {
+        let at = 64 * exp.len() - 1 - i
+        if begun {
+            mont_sqr_raw(mut w, acc, n, k, n0inv)
+            mont_reduce(mut acc, w[k..2 * k + 1], n, k)
+        }
+        if exp[at / 64] >> at % 64 & 1 == 1 {
+            if begun {
+                mont_mul_raw(mut w[0..k + 1], acc, x, n, k, n0inv)
+                mont_reduce(mut acc, w[0..k + 1], n, k)
+            } else {
+                acc = x.clone()
+                begun = true
+            }
+        }
+    }
+    assert begun
+    mont_reduce_one(mut w[0..k + 1], acc, n, k, n0inv)
+    mont_reduce(mut x, w[0..k + 1], n, k)
+    x
+}
+
+priv fn rsa_big_mul(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(a.len() + b.len(), 0)
+    for i in 0..b.len() { out[i + a.len()] = mont_addmul_row(mut out[i..i + a.len()], a, b[i], a.len()) }
+    out
+}
+
+priv fn rsa_big_rem(a: Vec<u64>, m: u64) -> u64 requires m > 0 && m < 1 << 32 {
+    let r: u64 = 0
+    for i in 0..a.len() {
+        let limb = a[a.len() - 1 - i]
+        r = (r << 32 | limb >> 32) % m
+        r = (r << 32 | limb & 0xffff_ffff) % m
+    }
+    r
+}
+
+/// a * k + carry: the low limb and the high one.
+priv fn rsa_wide_add(a: u64, k: u64, carry: u64) -> (u64, u64) {
+    let p = a.mul_wide(k)
+    let (lo, up) = mont_adc2(p.lo, carry, 0)
+    (lo, p.hi + up)
+}
+
+/// (high, low) / m and what is left, for high < m < 2^32.
+priv fn rsa_wide_div(high: u64, low: u64, m: u64) -> (u64, u64) requires m > 0 && m < 1 << 32 && high < m {
+    let a = high << 32 | low >> 32
+    let b = a % m << 32 | low & 0xffff_ffff
+    (a / m << 32 | b / m, b % m)
+}
+
+/// 1 / a mod a small prime.
+priv fn rsa_small_inverse(a: u64, m: u64) -> u64 requires m > 2 && m < 1 << 32 {
+    let out: u64 = 1
+    let base = a % m
+    let exp = m - 2
+    while exp > 0 {
+        if exp & 1 == 1 { out = out * base % m }
+        base = base * base % m
+        exp = exp >> 1
+    }
+    out
+}

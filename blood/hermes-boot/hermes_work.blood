@@ -1,0 +1,292 @@
+namespace fragment.hermes_boot.hermes
+
+/// The flags Chromium needs in a container: Hermes' own
+/// (`CHROMIUM_SANDBOX_BYPASS_ARGS`, its `tools/browser_launcher.py`),
+/// which it gives its browser and its desktop's Browser icon only as root
+/// or where it sees Docker's marker (`/.dockerenv`). Cloudflare Containers
+/// has neither that marker nor a `/dev/shm`, and Chromium without these
+/// dies as it starts: no usable sandbox (no user namespaces), or no shared
+/// memory (p5, 2026-10-05).
+pub const CHROMIUM_FLAGS: [str; 2] = ["--no-sandbox", "--disable-dev-shm-usage"]
+
+/// What keeps a page from seeing the agent's browser as automated:
+/// `navigator.webdriver` stays false, as in a person's own browser, which
+/// Cloudflare's bot check reads (Paul's prod agent, 2026-10-28). Hermes
+/// starts the desktop's browser, from browser_exec or the Browser icon, on
+/// DevTools port 0, the one port for which Chromium writes the
+/// `DevToolsActivePort` file Hermes finds it by; and Chromium marks a
+/// browser on port 0 automated (`navigator.webdriver` true). This turns
+/// that mark, Blink's `AutomationControlled` feature, off. It comes before
+/// the caller's arguments, so a caller's own `--disable-blink-features`
+/// wins (docs/technical-debt-ledger.md, "The image's Chromium hides
+/// Hermes' automation mark").
+pub const CHROMIUM_REGULAR: str = "--disable-blink-features=AutomationControlled"
+
+/// The image's Chromium: a script that starts regular Chromium from its pinned base
+/// with `CHROMIUM_FLAGS` whatever the runtime, and `CHROMIUM_REGULAR`. Each
+/// profile names it to Hermes (`browser.executable_path`, `profile_config`),
+/// so its browser and its desktop's Browser icon (Hermes'
+/// `bot_desktop.browser.executable()`) both run it, as does Playwright.
+pub const CHROMIUM: str = "/opt/fragment/bin/chromium"
+/// Regular Chromium, already in the pinned upstream desktop base.
+pub const SYSTEM_CHROMIUM: str = "/usr/bin/chromium"
+
+/// The script at `CHROMIUM`, written at image build: regular distro
+/// Chromium, `full` (no headless shell: the full one runs
+/// headed on a desktop and headless with none, as its caller asks), its
+/// scratch the container's `/tmp` (`CHROMIUM_TMP`). `full` is Debian's
+/// launcher, which sources `CHROMIUM_HOOK`.
+pub fn chromium_script(full: str) -> str {
+    let s = full.clone()
+    assert paths.is_absolute(full) && !s.contains("'") // a browser's path, absolute, quotable: {s}
+    let flags = std.text.join(seq.map(CHROMIUM_FLAGS, { f => f.clone() }), " ")
+    "#!/bin/sh\n# Regular Chromium from the pinned desktop image, with its container flags.\n# --test-type suppresses the unsupported --no-sandbox infobar, as Hermes' dock does.\n# A headless one's throwaway profile goes to /tmp by $CHROMIUM_HOOK.\nexport TMPDIR=$CHROMIUM_TMP\nexec '$s' $flags --test-type $CHROMIUM_REGULAR \"$@\"\n"
+}
+
+/// Chromium's scratch: the container's own `/tmp`, which no save keeps.
+/// Hermes points `TMPDIR` under `/data`: an agent's terminal at its
+/// profile's scratch (its work's `tmp_dir`, through a link), Hermes' browser
+/// tool at the gateway's own (`/data/hermes/cache/scratch`).
+/// Chromium keeps there the shared memory `--disable-dev-shm-usage` moves
+/// out of `/dev/shm`, and a headless one its throwaway profile and cache
+/// (`CHROMIUM_HOOK`). This is throwaway state any save would carry, and
+/// under the gateway's scratch a hold while one runs would find its
+/// databases under Hermes' home, locked.
+pub const CHROMIUM_TMP: str = "/tmp"
+
+/// A file Debian's Chromium launcher (`SYSTEM_CHROMIUM`, a shell script)
+/// sources before it starts the browser, as it does every file in
+/// `/etc/chromium.d`, its arguments those the browser gets: so it reaches
+/// every distro Chromium the image starts, however started (the image's
+/// own `CHROMIUM`, which runs it; Playwright's, through that; and
+/// `chromium` from any `PATH`, which `CHROMIUM` is on none of).
+pub const CHROMIUM_HOOK: str = "/etc/chromium.d/fragment-headless"
+
+/// The hook at `CHROMIUM_HOOK`: a headless call (`--headless`,
+/// `--headless=<mode>`, or either with Chromium's other switch prefix `-`;
+/// never an argument after `--`, which Chromium reads as no switch) gets
+/// its `XDG_CONFIG_HOME` and `XDG_CACHE_HOME` in `CHROMIUM_TMP`. Distro Chromium (154 on) started headless with no
+/// profile named makes its throwaway profile in
+/// `$XDG_CONFIG_HOME/chromium-headless/scoped_dir*` and its cache in
+/// `$XDG_CACHE_HOME/chromium-headless/scoped_dir*` (by default the caller's
+/// `~/.config` and `~/.cache`), and removes the profile only when it exits
+/// cleanly, the cache never. Killed, it left both in Hermes' home, and the
+/// profile's three SQLite databases among what a hold copies: a teammate's
+/// computer had 33, and every hold failed past its bound
+/// (held.rs, `THROWAWAY`). Before, `CHROMIUM` moved only the profile, and
+/// only for a caller that ran it. A browser that names its profile
+/// (Hermes', Playwright's) writes neither.
+pub fn chromium_hook() -> str {
+    "# Fragment (images/hermes/boot/src/hermes.rs, CHROMIUM_HOOK): a headless\n# Chromium's throwaway profile and cache go to $CHROMIUM_TMP, never a saved\n# home. Sourced by /usr/bin/chromium with the browser's arguments.\nfor fragment_arg in \"$@\"; do\n  case \"$$fragment_arg\" in\n    --) break ;;\n    --headless|--headless=*|-headless|-headless=*)\n      export XDG_CONFIG_HOME=\"$CHROMIUM_TMP/fragment-chromium-$(id -u)/config\" XDG_CACHE_HOME=\"$CHROMIUM_TMP/fragment-chromium-$(id -u)/cache\"\n      break ;;\n  esac\ndone\nunset fragment_arg\n"
+}
+
+/// Whether `launcher` (Debian's `SYSTEM_CHROMIUM`, its text) sources the
+/// files of `CHROMIUM_HOOK`'s directory: checked at image build, so a base
+/// whose launcher stops doing so fails it rather than leaking again.
+pub fn launcher_sources_hooks(launcher: str) -> bool {
+    launcher.lines().map(str.trim).any({ l => l == "for file in /etc/chromium.d/*; do" }) && launcher.contains(". $$file")
+}
+
+/// Where `SYSTEM_CHROMIUM` takes the interception CA: Debian Chromium's
+/// managed policy directory, rather than Chrome for Testing's. The CA
+/// appended to the system bundle is curl's, Python's and Node's; the
+/// browser reads `CACertificates` from its own policy directory.
+/// Without it, every page whose host is
+/// intercepted on HTTPS (a provider's the swap catches: docs/computers.md,
+/// "Connections and operator keys") is an interstitial in its browser.
+pub const CHROMIUM_CA_POLICY: str = "/etc/chromium/policies/managed/fragment-ca.json"
+
+/// The managed policy that trusts each certificate of `pem`: a PEM's body
+/// is its DER in base64, as the policy names one. `None` for no
+/// certificate.
+pub fn chromium_ca_policy(pem: str) -> Option<str> {
+    let certs: Vec<str> = []
+    let body: Option<str> = .None
+    for line in pem.lines() {
+        let line = base.trimmed(line)
+        if line == "-----BEGIN CERTIFICATE-----" {
+            body = .Some("")
+        } else if line == "-----END CERTIFICATE-----" {
+            if body.clone() is .Some(b) && !b.is_empty() { certs.push(b.clone()) }
+            body = .None
+        } else if body.clone() is .Some(b) {
+            body = .Some("$b$line")
+        }
+    }
+    if certs.is_empty() { .None } else { .Some(js.raw_of(js.obj([("CACertificates", js.of(certs))]))) }
+}
+
+/// What Hermes would otherwise decide by guessing whether it runs in a
+/// container, pinned in the boot's environment (and so the gateway's, its
+/// agents' terminals' and the desktop's) the same on every runtime. Its
+/// guess (`hermes_platform/host/runtime.py: is_container()`) is Docker's
+/// marker `/.dockerenv`, Podman's, Kubernetes', or a runtime's name in
+/// `/proc/1/cgroup` or the root mount: Docker gives every container the
+/// marker, Cloudflare Containers likely none of them, so there Hermes would
+/// act as on a host. Each pin is what Hermes does in a container, as the
+/// Docker rung has always run it:
+///
+/// - `TERMINAL_HOME_MODE=profile` (`HOME_MODE`): each agent's terminal,
+///   `execute_code` and file tools' `~` have the agent's own `HOME`, its
+///   profile's `home` (one of `PROFILE_DIRS`), a link to its home in its
+///   work (`home_dir`). Taken for a host, every agent's would be the
+///   gateway's own, `/data/hermes`: one `~` for all the computer's agents,
+///   among Hermes' own files (its `.env`, `config.yaml`). Since v0.23 a
+///   served profile's turn reads it from that profile's own terminal policy
+///   alone, never the environment, so each profile's config says it too
+///   (`profile_config`, `terminal.home_mode`); the environment's covers
+///   Hermes' processes outside a profile's turn.
+/// - `HERMES_SKIP_CHMOD=1`: Hermes leaves the modes of its home's
+///   directories and files as the image and the boot make them. Taken for
+///   a host, it makes them owner-only (0700, 0600) at each start; the
+///   computer has one user and root, and holds no secret, so that guards
+///   nothing here.
+///
+/// The third guess the image's paths reach, Chromium's flags, is pinned by
+/// the image's Chromium (`CHROMIUM`).
+pub const RUNTIME_ENV: [(str, str); 2] = [("TERMINAL_HOME_MODE", HOME_MODE), ("HERMES_SKIP_CHMOD", "1")]
+
+/// Hermes' home mode for every agent's commands: each its profile's own
+/// `home`, whatever Hermes guesses of a container (`RUNTIME_ENV`).
+pub const HOME_MODE: str = "profile"
+
+/// What the computer keeps as its guest's tools' work, saved as a record
+/// of its own (docs/computers.md, "Data and the restore gate").
+pub const WORK: str = "/data/work"
+
+/// An agent's work directory: its terminal's cwd, its home (`home_dir`),
+/// its temp files (`tmp_dir`) and its browser's profile (`BROWSER_PROFILE`).
+pub fn work_dir(agent_fragment: str) -> str {
+    paths.join(WORK, fragment.bridge.runtime.relay.wire.profile(agent_fragment))
+}
+
+/// An agent's home: its terminal's `HOME` and its file tools' `~`, which
+/// Hermes takes to be its profile's `home` (`TERMINAL_HOME_MODE=profile`,
+/// `RUNTIME_ENV`), there a link to this. What its tools write under `~` (a
+/// browser's default profile and its databases, a CLI's login) is its work,
+/// saved with it, never Hermes' home (Paul, 2026-10-07).
+pub fn home_dir(agent_fragment: str) -> str {
+    paths.join(work_dir(agent_fragment), "home")
+}
+
+/// An agent's temp files: what Hermes points `TMPDIR`, `TMP` and
+/// `TEMP` at for each process it runs with the profile's home (its
+/// terminal's commands, foreground or background), its profile's
+/// `PROFILE_SCRATCH`, there a link to this. So a tool's temp file is its
+/// work, saved with it, never Hermes' home.
+///
+/// Why a link, and not a `TMPDIR` of the image's: Hermes derives each
+/// child's temp directory from the home it runs it under
+/// (`hermes_constants.apply_subprocess_home_env`, then
+/// `apply_scratch_tmp_env`, re-pointing a value it set itself, known by its
+/// `HERMES_SCRATCH_DIR` marker), so its own path is the one place every one
+/// of its ways of starting a command reads. A profile cannot name one:
+/// `terminal.env_passthrough` reads no `TMPDIR` from a profile's `.env`
+/// (Hermes keeps it process-wide: `agent/secret_scope.py`,
+/// `_GLOBAL_ENV_EXACT`), and an export in `shell_init_files` reaches only
+/// the terminal's snapshot, never a background process (a `bash -lic` of
+/// the gateway's environment). And the gateway's own `TMPDIR` stays
+/// Hermes': one Hermes did not set is passed to every child as it is, so
+/// all agents would share it. One way misses: execute_code's scripts get
+/// the gateway's own (docs/technical-debt-ledger.md, "An agent's
+/// execute_code makes its temp files in Hermes' home").
+pub fn tmp_dir(agent_fragment: str) -> str {
+    paths.join(work_dir(agent_fragment), "tmp")
+}
+
+/// A profile's `home`, as Hermes names it (one of `PROFILE_DIRS`).
+pub const PROFILE_HOME: str = "home"
+
+/// A profile's scratch directory, relative to it, as Hermes names it
+/// (`hermes_constants.get_scratch_dir`: `<home>/cache/scratch`).
+pub const PROFILE_SCRATCH: str = "cache/scratch"
+
+/// What a profile's `home` or scratch is set aside as (after its own name)
+/// when it has something in it from before it was the agent's work: a hard
+/// cut, so nothing of it is carried over, and nothing deleted.
+pub const SET_ASIDE: str = ".before-work"
+
+/// What `link_into_work` found and did.
+@derive(Eq)
+pub enum WorkLink {
+    /// Already the link.
+    Kept,
+    /// Linked now: a fresh profile, an empty directory, or a link elsewhere.
+    Linked,
+    /// A directory with something in it, set aside unmoved (`SET_ASIDE`
+    /// after its name, numbered when that is taken), then linked.
+    SetAside(str),
+}
+
+/// Makes `profile`'s `at` (`PROFILE_HOME`, `PROFILE_SCRATCH`) a link to
+/// `to` (made if missing, as is the link's parent), whatever it was. The
+/// caller gives them to the agent's user.
+pub fn link_into_work(profile: str, at: str, to: str) -> WorkLink needs { bridge.All } fails { os.Error } {
+    files.create_dir_all(to)?
+    let link = paths.join(profile, at)
+    if paths.parent(link) is .Some(parent) {
+        files.create_dir_all(parent)?
+    }
+    let found = match (try files.symlink_metadata(link)) {
+        .Err(e) if e.kind is .NotFound => WorkLink.Linked,
+        .Err(e) => fail e,
+        .Ok(m) => {
+            if m.is_symlink() {
+                if files.read_link(link)? == to {
+                    return WorkLink.Kept
+                }
+                files.remove_file(link)?
+                WorkLink.Linked
+            } else if m.is_dir() && files.read_dir(link)?.is_empty() {
+                files.remove_dir(link)?
+                WorkLink.Linked
+            } else {
+                let aside: Option<str> = .None
+                // bounded: 100 names
+                for n in 0..100 {
+                    let p = paths.join(profile, if n == 0 { "$at$SET_ASIDE" } else { "$at$SET_ASIDE-$n" })
+                    if (try files.symlink_metadata(p)) is .Err(_) {
+                        aside = .Some(p)
+                        break
+                    }
+                }
+                let aside = aside ?? fail os.other("no name left to set $link aside as")
+                files.rename(link, aside)?
+                WorkLink.SetAside(aside)
+            }
+        }
+    }
+    files.symlink(to, link)?
+    found
+}
+
+/// Where Hermes keeps a profile's desktop browser's profile (its
+/// `tools/bot_desktop/browser.py`: `<profile>/bot-desktop/browser-profile`),
+/// relative to the profile: a link into the agent's work directory, so the
+/// cookies and history its tools make are its work, saved with it.
+pub const BROWSER_PROFILE: str = "bot-desktop/browser-profile"
+
+/// An agent's browser profile in its work directory, where its profile's
+/// `BROWSER_PROFILE` links to: its cookies and history are its work.
+pub fn browser_dir(agent_fragment: str) -> str {
+    paths.join(work_dir(agent_fragment), "browser-profile")
+}
+
+/// The directories a profile holds from its start (Hermes' `_PROFILE_DIRS`).
+pub const PROFILE_DIRS: [str; 9] = ["memories", "sessions", "skills", "skins", "logs", "plans", "workspace", "cron", "home"]
+
+/// The plugins to disable: every bundled messaging platform and dashboard
+/// auth provider (`<group>/<name>` under Hermes' `plugins/`).
+pub fn lean_plugins(plugins_root: str) -> Vec<str> needs { bridge.All } {
+    let out: Vec<str> = []
+    for group in ["platforms", "dashboard_auth"] {
+        let entries = files.read_dir(paths.join(plugins_root, group)) ?? { continue }
+        let names: Vec<str> = []
+        for e in entries {
+            if files.is_dir(e.path) && e.name != "__pycache__" && !e.name.starts_with(".") { names.push(e.name.clone()) }
+        }
+        names.sort()
+        out.append_move(names.map({ n => "$group/$n" }))
+    }
+    out
+}

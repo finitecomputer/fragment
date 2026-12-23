@@ -1,0 +1,335 @@
+/// `fragment home files`: an agent's own files brought into a fragment of
+/// files, as the plan says (`plan.rs`): each at `files/<its path>`, one
+/// of 1 MiB or more as a blob, and `left-behind.md` beside them, listing
+/// what stayed behind and why. A fragment with no manifest gets one whose
+/// page is the platform's files view.
+///
+/// **Resumable.** A file main holds already at its path, the same size (or
+/// a blob's pointer for it), is not sent again, so an import cut off goes
+/// on where it stopped when run again, and a finished one adds nothing.
+/// Commits go in batches, each on the head it read, made again on the new
+/// one when another writer moved main meanwhile (the files are upserts).
+namespace fragment.cli.home.files
+
+/// The files one commit carries, and the bytes of theirs it carries in
+/// git (a blob's are its pointer's).
+pub const BATCH_FILES: u64 = 256
+pub const BATCH_BYTES: u64 = 16 * 1024 * 1024
+/// Tries of one commit that lost its head to another writer, or whose
+/// answer was lost.
+priv const COMMIT_TRIES: u32 = 5
+/// What stayed behind, beside the files.
+pub const LEFT_BEHIND: str = "left-behind.md"
+/// The entries `left-behind.md` lists, at most (past it, how many more).
+priv const LEFT_LISTED_MAX: u64 = 10_000
+/// The manifest of a fragment of files: its page is the files view.
+priv const MANIFEST: str = "fragment.json"
+priv const MANIFEST_BYTES: str = "{\n  \"files\": { \"page\": true }\n}\n"
+
+@derive(std.Json)
+pub struct Brought {
+    pub fragment: str,
+    /// The home's files in all, those that may hold a password or key
+    /// among them, which nothing reads (`unread`).
+    pub home_files: u64,
+    pub unread: u64,
+    /// Sent now.
+    pub files: u64,
+    pub bytes: u64,
+    /// There already (an import run before).
+    pub already: u64,
+    /// What the plan leaves behind, listed in `left_behind`.
+    pub left: u64,
+    pub left_bytes: u64,
+    pub left_behind: str,
+    /// The rest of the home, kept in storage (`--store`): every file not
+    /// brought here, but those unread.
+    @std.Json(omit_empty: true)
+    pub stored: Option<fragment.cli.home.store.Stored>,
+}
+
+/// Where the rest of a home is kept (`--store`): the storage fragment, and
+/// the folder its notes go in.
+pub struct Store {
+    pub into: str,
+    pub notes: str,
+}
+
+
+/// A path in backticks as markdown shows it, whatever it holds.
+priv fn code_span(path: str) -> str {
+    let shown = fragment.cli.home.source.escaped(path)
+    if shown.contains("`") {
+        "`` $shown ``"
+    } else {
+        "`$shown`"
+    }
+}
+
+/// `left-behind.md`: what the plan leaves, by reason, each reason's
+/// folders first and then its files, the largest first; and where they
+/// are kept, when they are (`kept_in`, a storage fragment).
+pub fn left_behind(plan: fragment.cli.home.plan.Plan, counted: fragment.cli.home.plan.Counted, kept_in: Option<str>) -> str {
+    let out: str = match kept_in {
+        .None => "# Left behind\n\nThe old agent's files that were not brought here, and why. They are still where they were.\n\n",
+        .Some(store) => "# Kept in storage\n\nThe old agent's files that were not brought here, and why. Each is kept whole in storage, as it was in the old agent's home: in `${std.text.trim_matches(code_span(store), "`")}`, or in the next storage fragment once one fills, a note for each saying where. But those whose names say they may hold a password or key were never read, and stay with the old platform.\n\n",
+    }
+    out.push("Brought: ${counted.brought.files} files (${fragment.cli.home.survey.size(counted.brought.bytes)}). Left behind: ${counted.left.files} files (${fragment.cli.home.survey.size(counted.left.bytes)}).\n")
+    let listed = 0u64
+    for (why, r) in counted.left_by_why.entries_view() {
+        let said = counted.said(why)
+        out.push("\n## ${std.text.upper(said[..1])}${said[1..]} (${r.files} files, ${fragment.cli.home.survey.size(r.bytes)})\n\n")
+        let all = seq.keep(plan.left, { l => l.why == why })
+        let shown = 0u64
+        for l in all {
+            if listed >= LEFT_LISTED_MAX {
+                break
+            }
+            listed += 1
+            shown += 1
+            if l.path.ends_with("/") {
+                out.push("- ${code_span(l.path)} (${l.files} files, ${fragment.cli.home.survey.size(l.bytes)})\n")
+            } else {
+                out.push("- ${code_span(l.path)} (${fragment.cli.home.survey.size(l.bytes)})\n")
+            }
+        }
+        if shown < all.len() {
+            out.push("- and ${all.len() - shown} more\n")
+        }
+    }
+    out
+}
+
+/// The plan alone (`--plan`): what would be brought and left, nothing sent
+/// and nothing asked, so not knowing the caller's upload limit.
+pub fn planned(src: fragment.cli.home.source.Source, layout: fragment.cli.home.layout.Layout) -> fragment.cli.home.plan.Counted needs { fcli.All } {
+    let p = fragment.cli.home.plan.plan(src, layout, fragment.cli.home.plan.FILES_MAX_BYTES, fragment.cli.home.plan.FILES_MAX, .None)
+    p.counted(fragment.cli.home.plan.FILES_MAX_BYTES, fragment.cli.home.plan.FILES_MAX)
+}
+
+/// One commit of `changes` on `head`, as session import makes them: on
+/// another head when another writer moved main, once more when its answer
+/// was lost. Its new head.
+pub fn commit(c: fragment.cli.api.Client, mut held: fragment.cli.codestorage.Held, author: fragment.cli.codestorage.Author, move head: Option<str>, message: str, changes: [fragment.cli.codestorage.Change]) -> Option<str> needs { fcli.All } fails { fcli.Error } {
+    for attempt in 1u32..COMMIT_TRIES + 1 {
+        let storage = held.get(c) catch { e => fail fcli.own(e) }
+        let done = (try storage.commit(head, message, author, changes))
+        if done is .Ok(tip) {
+            return .Some(tip.clone())
+        }
+        let e = base.refusal(move done)
+        match lost(e, attempt) {
+            // main holds them already (a try whose answer was lost landed)
+            .Landed => {
+                let tip = storage.branch_head(fragment.cli.codestorage.MAIN) catch { e => fail fcli.own(e) }
+                return tip
+            }
+            .Moved => {
+                head = storage.branch_head(fragment.cli.codestorage.MAIN) catch { e => fail fcli.own(e) }
+            }
+            .Refused => held.refused(),
+            .Failed => fail fcli.within(e, "writing the files"),
+        }
+    }
+    base.broken("the last try returns")
+}
+
+/// What a commit that did not go through means for the next try.
+priv enum Lost {
+    Landed,
+    Moved,
+    Refused,
+    Failed,
+}
+
+priv fn lost(e: fragment.cli.codestorage.CsError, attempt: u32) -> Lost {
+    match e {
+        .Precondition(_) => Lost.Landed,
+        .CasRejected { .. } | .OutcomeUnknown(_) => if attempt < COMMIT_TRIES { Lost.Moved } else { Lost.Failed },
+        .Auth(_) => if attempt < COMMIT_TRIES { Lost.Refused } else { Lost.Failed },
+        _ => Lost.Failed,
+    }
+}
+
+/// Whether main holds `p` already: a file of its size in git, or a blob's
+/// pointer naming its size (read, not guessed from the pointer's own size:
+/// another file's pointer, or a placeholder, is not it).
+priv fn held_already(c: fragment.cli.api.Client, mut held: fragment.cli.codestorage.Held, there: Map<str, u64>, head: Option<str>, p: fragment.cli.home.plan.Picked) -> bool needs { fcli.All } fails { fcli.Error } {
+    let n = there.get(p.to) ?? return false
+    if n == p.bytes {
+        return true
+    }
+    if !fragment.cli.blobs.could_point(n, p.bytes) {
+        return false
+    }
+    let storage = held.get(c) catch { e => fail fcli.own(e) }
+    let pointer = storage.read_file(p.to, head ?? fragment.cli.codestorage.MAIN) catch { e => fail fcli.own(e) }
+    fragment.core.blob.parse(pointer) is .Some(ptr) && ptr.size == p.bytes
+}
+
+/// The manifest of a fragment of files, last, in a commit of its own,
+/// where main has none: on a head it was read missing from (never with no
+/// head: a commit naming none lands on whatever main is), and on one that
+/// moved meanwhile only if that one has none either, so another writer's
+/// own manifest is kept.
+pub fn manifest(c: fragment.cli.api.Client, mut held: fragment.cli.codestorage.Held, author: fragment.cli.codestorage.Author, move head: str) needs { fcli.All } fails { fcli.Error } {
+    let change: Vec<fragment.cli.codestorage.Change> = [fragment.cli.codestorage.Change.Upsert { path: base.sure((try fragment.proto.RepoPath.parse(MANIFEST)), "a repo path"), bytes: std.bytes.of_str(MANIFEST_BYTES) }]
+    for attempt in 1u32..COMMIT_TRIES + 1 {
+        let storage = held.get(c) catch { e => fail fcli.own(e) }
+        let there = (try storage.read_file(MANIFEST, head))
+        match there {
+            .Ok(_) => return,
+            .Err(.NotFound(_)) => {}
+            .Err(e) => fail fcli.within(e, "reading the fragment's manifest"),
+        }
+        let done = (try storage.commit(.Some(head.clone()), "home files: a page of its files", author, change))
+        if done.is_ok() {
+            return
+        }
+        let e = base.refusal(move done)
+        match lost(e, attempt) {
+            .Landed => return,
+            .Moved => {
+                let moved = storage.branch_head(fragment.cli.codestorage.MAIN) catch { e => fail fcli.own(e) }
+                head = moved ?? fail fcli.oops("main has no head")
+            }
+            .Refused => held.refused(),
+            .Failed => fail fcli.within(e, "writing the fragment's manifest"),
+        }
+    }
+    base.broken<()>("the last try returns")
+}
+
+/// What git holds for a picked file: from a stage, a blob's bytes copied
+/// there on the platform (never through this computer, which may hold far
+/// less than its stage), its pointer; else its bytes as read, a blob's
+/// uploaded first.
+priv fn stored(src: fragment.cli.home.source.Source, blobs: fragment.cli.blobs.Blobs, into: str, p: fragment.cli.home.plan.Picked) -> Vec<u8> needs { fcli.All } fails { fcli.Error } {
+    if src.stage_id().is_some() && blobs.keeps(p.bytes)? {
+        if src.span(p.from)? is .Some((offset, len)) {
+            let (sha, crc) = src.copy_out(into, offset, len) catch { e => fail fcli.within(e, "copying ${p.from}") }
+            // the zip's own check of the file, which reading it made
+            let (want, _) = (src.sums(p.from)? ?? fail fcli.oops("${p.from}: its zip names no CRC-32"))
+            if crc != want {
+                fail fcli.oops("${p.from} in the stage is not the old file it names (its CRC-32 is ${base.fmt(crc, "08x")}, the zip's ${base.fmt(want, "08x")}): nothing was committed for it")
+            }
+            return std.bytes.of_str(fragment.core.blob.pointer(sha, len))
+        }
+    }
+    let read = src.read_max(p.from, fragment.proto.limits.BLOB_MAX_BYTES) catch { e => fail fcli.within(e, "reading ${p.from}") }
+    blobs.store(read)?
+}
+
+/// The files the plan brings, into the fragment `into`, and
+/// `left-behind.md`.
+pub fn bring(c: fragment.cli.api.Client, src: fragment.cli.home.source.Source, layout: fragment.cli.home.layout.Layout, into: str, store: Option<Store>) -> Brought needs { fcli.All } fails { fcli.Error } {
+    // the most one upload of the caller's may be, as its platform says,
+    // before anything is written: a file past it stays behind, listed
+    let list: fragment.proto.FragmentList = c.call_as(c.get("/api/fragments")?)?
+    let upload_max = fragment.cli.session.upload_max(list, c.agent().is_some())
+    // validate the shared store part size up front, before anything is written
+    // to `into`, so an older platform without `storePartBytes` never commits
+    // `left-behind.md` claiming files are in storage when `--store` cannot run
+    let store_part_bytes: Option<u64> = if store.is_some() { .Some(fragment.cli.session.store_part_bytes(list, c.agent().is_some())?) } else { .None }
+    let plan = fragment.cli.home.plan.plan(src, layout, fragment.cli.home.plan.FILES_MAX_BYTES, fragment.cli.home.plan.FILES_MAX, .Some(upload_max))
+    let counted = plan.counted(fragment.cli.home.plan.FILES_MAX_BYTES, fragment.cli.home.plan.FILES_MAX)
+    let held = fragment.cli.codestorage.Held.new(into, fragment.cli.codestorage.Wants.Write)
+    let storage = held.get(c) catch { e => fail fcli.own(e) }
+    if !storage.writes() {
+        fail fcli.coded(fragment.cli.api.Code.Forbidden, "you can read $into but not write it: bring the files into a fragment you edit")
+    }
+    let blobs = fragment.cli.blobs.Blobs.new(c, into)
+    let author = fragment.cli.codestorage.Author.writer(c.writer_id())
+    let head = storage.branch_head(fragment.cli.codestorage.MAIN) catch { e => fail fcli.own(e) }
+    let there: Map<str, u64> = Map.new<str, u64>()
+    if head is .Some(rev) {
+        let storage = held.get(c) catch { e => fail fcli.own(e) }
+        let listed = storage.list_files(rev) catch { e => fail fcli.own(e) }
+        for e in listed.entries {
+            there.insert("${e.path}", e.size)
+        }
+    }
+
+    let batch: Vec<fragment.cli.codestorage.Change> = []
+    let batch_bytes = 0u64
+    let (total, total_bytes) = (plan.picked.len(), 0u64)
+    for p in plan.picked {
+        total_bytes += p.bytes
+    }
+    let (files, bytes, already) = (0u64, 0u64, 0u64)
+    for p in plan.picked {
+        if held_already(c, mut held, there, head, p)? {
+            already += 1
+            continue
+        }
+        let stored = stored(src, blobs, into, p)?
+        batch_bytes += stored.len()
+        batch.push(fragment.cli.codestorage.Change.Upsert { path: fragment.proto.RepoPath.parse(p.to) catch { e => fail fcli.oops("$e") }, bytes: stored })
+        files += 1
+        bytes += p.bytes
+        if batch.len() >= BATCH_FILES || batch_bytes >= BATCH_BYTES {
+            head = commit(c, mut held, author, head, "home files: ${files + already} of $total", batch)?
+            os.warn("${files + already} of $total files (${fragment.cli.home.survey.size(bytes)} of ${fragment.cli.home.survey.size(total_bytes)})")
+            batch = []
+            batch_bytes = 0
+        }
+    }
+    let kept_in: Option<str> = match store {
+        .Some(s) => .Some(s.into.clone()),
+        .None => .None,
+    }
+    batch.push(fragment.cli.codestorage.Change.Upsert { path: base.sure((try fragment.proto.RepoPath.parse(LEFT_BEHIND)), "a repo path"), bytes: blobs.store(std.bytes.of_str(left_behind(plan, counted, kept_in)))? })
+    let head = commit(c, mut held, author, head, "home files: $total files, and what stayed behind", batch)?
+    if !there.contains(MANIFEST) {
+        let head = (head ?? fail fcli.oops("$into's main has no head after its files' commit"))
+        manifest(c, mut held, author, head)?
+    }
+    fragment.cli.sync.pass.refresh_pins(c, into, fragment.cli.codestorage.MAIN)
+    // the rest of the home, every file not brought here but those unread
+    let stored: Option<fragment.cli.home.store.Stored> = match store {
+        .Some(s) => {
+            let picked = sorted.Set.of(seq.map(plan.picked, { p => p.from.clone() }))
+            let rest: Vec<str> = []
+            for e in src.entries() {
+                if !picked.contains(e.path) {
+                    rest.push(e.path.clone())
+                }
+            }
+            let stored = fragment.cli.home.store.keep_with_part_bytes(c, src, rest, s.into, s.notes, base.must(store_part_bytes, "validated when store is set"))?
+            let more = if stored.more is .Some(m) { m.files } else { 0u64 }
+            let accounted = stored.files + stored.already + more + plan.picked.len()
+            if accounted != src.entries().len() {
+                base.broken<()>("every file of the home is brought or kept: $accounted of ${src.entries().len()}")
+            }
+            .Some(stored)
+        }
+        .None => .None,
+    }
+    let unread = src.skipped.len()
+    Brought { fragment: "$into", home_files: src.entries().len() + unread, unread, files, bytes, already, left: counted.left.files, left_bytes: counted.left.bytes, left_behind: LEFT_BEHIND, stored }
+}
+
+pub fn print(b: Brought) needs { fcli.All } {
+    match b.stored {
+        .None => os.line("${b.fragment}: ${b.files} files brought (${fragment.cli.home.survey.size(b.bytes)}), ${b.already} there already; ${b.left} left behind (${fragment.cli.home.survey.size(b.left_bytes)}), listed in ${b.left_behind}"),
+        .Some(s) => {
+            os.line("${b.fragment}: ${b.files} files brought (${fragment.cli.home.survey.size(b.bytes)}), ${b.already} there already; the rest listed, and why, in ${b.left_behind}")
+            fragment.cli.home.store.print(s)
+            os.line("The home's ${b.home_files} files: ${b.files + b.already} here, ${s.files + s.already} in storage, ${b.unread} unread (their names say they may hold a password or key).")
+        }
+    }
+}
+
+pub fn print_planned(c: fragment.cli.home.plan.Counted) needs { fcli.All } {
+    os.line("Would bring ${c.brought.files} files (${fragment.cli.home.survey.size(c.brought.bytes)}) and leave ${c.left.files} behind (${fragment.cli.home.survey.size(c.left.bytes)}); nothing sent")
+    for (why, r) in c.left_by_why.entries_view() {
+        os.line("  ${r.files} file${if r.files == 1 { "" } else { "s" }} (${fragment.cli.home.survey.size(r.bytes)}): ${c.said(why)}")
+    }
+    if c.left_by_why.contains(fragment.cli.home.plan.Why.OverCap) {
+        os.line("  The cap brings photos, video, audio and documents first, the newest first.")
+    }
+    if c.upload_max_bytes.is_none() {
+        os.line("  Planned without your upload limit (read when the files are brought): a file past it stays behind then, listed.")
+    }
+}
+

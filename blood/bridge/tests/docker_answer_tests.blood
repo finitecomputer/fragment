@@ -1,0 +1,337 @@
+/// The Docker tests (`docker_tests` says what they are): a card answered late.
+namespace fragment.bridge.tests.docker
+
+/// The id of `card`'s option labelled `label` (Hermes may add "
+/// (Recommended)").
+fn option(card: std.json.Value, label: str) -> std.json.Value {
+    let its = js.items(js.at(card, "options")).find({ o => js.word(o, "label").starts_with(label) })
+    js.at(its ?? base.broken("${base.quoted(label)} among the card's options: ${std.json.encode(card)}"), "id")
+}
+
+/// The model's calls that asked for the approvals proof's effect
+/// (`support::model::APPROVAL_EFFECT`): counted where a rolled-back `/data`
+/// cannot forget them.
+fn effects_asked(model: fragment.bridge.tests.support.model.Model) -> u64 {
+    let n = 0u64
+    for c in model.calls() {
+        if c.path.ends_with("/chat/completions") && fragment.bridge.tests.support.model.answer(c.body).1 is .Some(t) && js.word(t, "id") == fragment.bridge.tests.support.model.APPROVAL_EFFECT {
+            n += 1
+        }
+    }
+    n
+}
+
+/// A folder of the tests' own, kept as it stands.
+priv fn a_dir(name: str) -> str needs { bridge.All } {
+    let dir = paths.join(fragment.bridge.tests.support.target_tmp(), name)
+    base.sure((try files.create_dir_all(dir)), "it is there")
+    dir
+}
+
+/// Goal (P6): a card outlives its turn and its computer, with real Hermes.
+/// A turn as a real one runs (six tool calls, each with its words, then a
+/// long plan) asks its card; waiting on its owner alone lets the computer
+/// sleep; woken from that save, the owner's answer, read while the platform
+/// answers its first journal reads 503 as a deploy does, starts one fresh
+/// turn that does what was chosen once, never asking again: its message
+/// the answer alone, the card's turn its read-only context. The answer
+/// again and another restart repeat nothing; a later card answered "Keep
+/// private" across a restart does nothing.
+@tag("docker")
+test "a card answered after a sleep starts one fresh turn" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let x = Expiry { fake: move fake, chat }
+            let effects = "/data/work/juniper--k3x9/approval-effects"
+            let asked = x.say("prepare the approvals proof, then ask me")
+            within(x.fake, x.chat, c, 180_000, "the card after its steps", { w => !x.cards(w, asked).is_empty() })
+            {
+                let w = x.fake.seen()
+                let steps = work_of(w, x.chat, "turn.step", asked).len()
+                // Hermes may send a quick tool's step late or not at all: most of
+                // them, then
+                assert steps >= fragment.bridge.tests.support.model.PREPARE_STEPS / 2 // a real turn's steps before its card: {steps}; the model saw {:#?}
+                assert w.bodies(x.chat, "chat", "reply").any({ r => js.word(r, "turn") == asked && js.word(r, "text").len() > 1000 }) // and its long plan
+            }
+            let card = x.cards(x.fake.seen(), asked)[0]
+            let publish = option(card, "Publish")
+            let kept_private = option(card, "Keep private")
+            within(x.fake, x.chat, c, 10_000, "waiting on its owner lets the computer go", { w => w.keepalive_open == 0 })
+            let left_out = holding(c)
+            let save = paths.join(a_dir("approvals-restart"), "asleep.tar")
+            let _ = save_data(c, left_out, save)
+            let _ = c.sigterm()
+            c.drop()
+            x.fake.until(30_000, "sleep sockets closed", { w => w.follows() == 0 })
+            // its owner answers while it sleeps; the wake meets a deploy
+            let response = js.obj([
+                ("kind", js.text("prompt_response")),
+                ("agent", js.text("npub1juniper")),
+                ("turn", js.of(asked)),
+                ("prompt", js.at(card, "prompt")),
+                ("option", publish),
+            ])
+            let answer = x.fake.say(x.chat, fragment.bridge.tests.support.fake.person("paul"), response.clone())
+            let fresh = turn_of("juniper--k3x9", x.chat, answer)
+            x.fake.with({ mut w => w.fail_history_reads = 2 })
+            let c = x.container(model, [("RESTORE_PENDING", "1")])
+            c.restore(save)
+            assert c.exec(["touch", "/run/computer/restored"])
+            within(x.fake, x.chat, c, 180_000, "the fresh turn's end", { w => !x.ends(w, fresh).is_empty() })
+            {
+                let w = x.fake.seen()
+                assert w.fail_history_reads == 0 // the deploy's 503s were read again
+                assert x.ends(w, asked).len() == 1 // the cut turn ended once
+                let closed = x.closed(w, asked)
+                assert closed.len() == 1 && js.word(closed[0], "outcome") == "answered" && js.at(closed[0], "answerSeq") == js.at(answer, "seq") // {closed:?}
+                assert x.cards(w, fresh).is_empty() // no question asked again
+                assert x.replied(w, fresh) == "scripted: published the approvals proof" // {:?}
+            }
+            assert base.trimmed(c.exec_out(["cat", effects.clone()])) == "published" // the chosen action, once
+            {
+                let calls = model.calls()
+                let (said, _) = base.must(asked_with(calls, "Answer to your earlier question “Publish the approvals proof?"), "the fresh turn's model request")
+                assert said.contains("”: Publish") // the chosen option: {said}
+                let (context, message) = base.rsplit_once(said, "[New message]") ?? base.broken("the note as Hermes' context: $said")
+                for told in ["is not resumed", "It was answering", "prepare the approvals proof, then ask me", "Its steps, as recorded: terminal", "It had replied: “scripted: here is what I found so far"] {
+                    assert context.contains(told) // {told:?} in the context: {context}
+                }
+                assert !message.contains("Its steps") && !message.contains("It was answering") // the message is the owner's answer alone: {message}
+            }
+            let _ = x.fake.say(x.chat, fragment.bridge.tests.support.fake.person("paul"), response.clone())
+            c.restart()
+            let _ = x.fake.say(x.chat, fragment.bridge.tests.support.fake.person("paul"), response)
+            let next = x.say("good morning")
+            within(x.fake, x.chat, c, 180_000, "the next message's end", { w => !x.ends(w, next).is_empty() })
+            assert base.trimmed(c.exec_out(["cat", effects.clone()])) == "published" // the answer again and a restart repeat nothing
+            assert effects_asked(model) == 1
+            {
+                let w = x.fake.seen()
+                assert w.bodies(x.chat, "work", "turn.start").filter({ s => js.word(s, "turn") == fresh }).len() == 1
+            }
+
+            // Keep private, answered while the computer is down (within the card's
+            // 20 s life, this container's): nothing done
+            let second = x.say("prepare the approvals proof, then ask me")
+            within(x.fake, x.chat, c, 180_000, "the second card", { w => !x.cards(w, second).is_empty() })
+            let card = x.cards(x.fake.seen(), second)[0]
+            let _ = c.sigterm()
+            let answer = x.fake.say(x.chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([
+                ("kind", js.text("prompt_response")),
+                ("agent", js.text("npub1juniper")),
+                ("turn", js.of(second)),
+                ("prompt", js.at(card, "prompt")),
+                ("option", kept_private),
+            ]))
+            assert base.must(js.at(answer, "at").as_u64(), "it is there") < base.must(js.at(card, "expiresAt").as_u64(), "it is there") // answered in the card's life
+            c.start()
+            let kept = turn_of("juniper--k3x9", x.chat, answer)
+            within(x.fake, x.chat, c, 180_000, "the Keep private turn's end", { w => !x.ends(w, kept).is_empty() })
+            {
+                let w = x.fake.seen()
+                assert x.replied(w, kept).starts_with("scripted: kept it private")
+            }
+            assert base.trimmed(c.exec_out(["cat", effects.clone()])) == "published" // Keep private does nothing
+            assert effects_asked(model) == 1
+            within(x.fake, x.chat, c, 10_000, "idle after", { w => w.keepalive_open == 0 })
+            c.drop()
+            x.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// A card, a save from before its answer, the computer awake after it.
+priv fn card_and_save(c: Container, dir: str, name: str) -> str needs { bridge.All } {
+    let left_out = holding(c)
+    let save = paths.join(dir, name)
+    let _ = save_data(c, left_out, save)
+    unhold(c)
+    save
+}
+
+/// A new computer woken from `save`.
+priv fn wakes_from(c: Container, save: str) needs { bridge.All } {
+    c.restore(save)
+    holds(c, c.exec(["touch", "/run/computer/restored"]), "it is told its disk is back")
+}
+
+/// Goal (P6, the rollback's double run; Alex on #660), with real Hermes:
+/// a live answer is acted on only once its closure is on `work`, so a
+/// computer back on a save from before the answer runs it once, whatever
+/// landed first. The platform refusing the closure (503s, as a deploy):
+/// Hermes has no answer; a crash then and that restore, and the answer,
+/// never recorded, runs once as a fresh turn. The closure landed and acted
+/// on, then the same restore: the card was answered live, nothing runs. And
+/// an answer after a card's life, across a restart, closes it expired and
+/// starts nothing.
+@tag("docker")
+test "a card answered live runs once after a rollback" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            // an hour's cards (a save takes its time) until the last restore,
+            // whose are 20 s (`Expiry::container`), for the expiry
+            let (fake, chat, c) = hermes_running(ground, model)
+            let x = Expiry { fake: move fake, chat }
+            let dir = a_dir("approvals-rollback")
+
+            // 1. its closure never lands before a crash: Hermes never had it
+            let first = x.say("prepare the approvals proof, then ask me")
+            within(x.fake, x.chat, c, 180_000, "the card after its steps", { w => !x.cards(w, first).is_empty() })
+            let card = x.cards(x.fake.seen(), first)[0]
+            let save = card_and_save(c, dir, "before-the-first-answer.tar")
+            x.fake.with({ mut w => w.fail_closures = true })
+            let answer = x.fake.say(x.chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([
+                ("kind", js.text("prompt_response")),
+                ("agent", js.text("npub1juniper")),
+                ("turn", js.of(first)),
+                ("prompt", js.at(card, "prompt")),
+                ("option", option(card, "Publish")),
+            ]))
+            let rebuilt = turn_of("juniper--k3x9", x.chat, answer)
+            within(x.fake, x.chat, c, 60_000, "its closure refused, and refused again", { w => w.refused_closures >= 2 })
+            assert effects_asked(model) == 0 // Hermes has no answer the journal does not hold
+            assert x.ends(x.fake.seen(), first).is_empty()
+            let _ = c.sigterm()
+            c.drop()
+            x.fake.until(30_000, "its sockets closed", { w => w.follows() == 0 })
+            x.fake.with({ mut w => w.fail_closures = false })
+            let c = Container.run(hermes_tag(), x.fake.addr.port(), model.addr.port(), [("RESTORE_PENDING", "1")])
+            wakes_from(c, save)
+            within(x.fake, x.chat, c, 180_000, "the answer, never recorded, run once as a fresh turn", { w => !x.ends(w, rebuilt).is_empty() })
+            assert effects_asked(model) == 1
+            {
+                let w = x.fake.seen()
+                assert x.closed(w, first).any({ p => js.at(p, "answerSeq") == js.at(answer, "seq") })
+            }
+
+            // 2. its closure landed and Hermes acted on it before a crash
+            let asked = x.say("prepare the approvals proof, then ask me")
+            within(x.fake, x.chat, c, 180_000, "the second card after its steps", { w => !x.cards(w, asked).is_empty() })
+            let card = x.cards(x.fake.seen(), asked)[0]
+            let save = card_and_save(c, dir, "before-the-second-answer.tar")
+            let live = x.fake.say(x.chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([
+                ("kind", js.text("prompt_response")),
+                ("agent", js.text("npub1juniper")),
+                ("turn", js.of(asked)),
+                ("prompt", js.at(card, "prompt")),
+                ("option", option(card, "Publish")),
+            ]))
+            within(x.fake, x.chat, c, 120_000, "the card's turn acted and ended", { w => !x.ends(w, asked).is_empty() })
+            {
+                let w = x.fake.seen()
+                assert x.closed(w, asked).any({ p => js.word(p, "outcome") == "answered" && js.pointer(p, "/answerSeq").is_none() })
+            }
+            assert effects_asked(model) == 2
+            let _ = c.sigterm()
+            c.drop()
+            x.fake.until(30_000, "its sockets closed", { w => w.follows() == 0 })
+            let c = x.container(model, [("RESTORE_PENDING", "1")])
+            wakes_from(c, save)
+            let next = x.say("good morning")
+            within(x.fake, x.chat, c, 180_000, "the next message's end, after the answer read again", { w => !x.ends(w, next).is_empty() })
+            {
+                let w = x.fake.seen()
+                let fresh = turn_of("juniper--k3x9", x.chat, live)
+                assert !w.bodies(x.chat, "work", "turn.start").any({ s => js.word(s, "turn") == fresh }) // no fresh turn from a live answer
+                assert x.closed(w, asked).len() == 1 // its one, live closure
+            }
+            assert effects_asked(model) == 2 // each answer acted on once
+
+            // past its life: expired, nothing run
+            let late = x.say("prepare the approvals proof, then ask me")
+            within(x.fake, x.chat, c, 180_000, "the next card", { w => !x.cards(w, late).is_empty() })
+            let card = x.cards(x.fake.seen(), late)[0]
+            c.restart()
+            within(x.fake, x.chat, c, 180_000, "the cut turn's end", { w => !x.ends(w, late).is_empty() })
+            while fragment.bridge.log.now_ms() < base.must(js.at(card, "expiresAt").as_u64(), "it is there") + 1_000 {
+                let _ = task.sleep(os.ms(500))
+            }
+            let answer = x.fake.say(x.chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([
+                ("kind", js.text("prompt_response")),
+                ("agent", js.text("npub1juniper")),
+                ("turn", js.of(late)),
+                ("prompt", js.at(card, "prompt")),
+                ("option", js.at(js.nth(js.at(card, "options"), 0), "id")),
+            ]))
+            let fresh = turn_of("juniper--k3x9", x.chat, answer)
+            within(x.fake, x.chat, c, 60_000, "closed expired", { w => x.closed(w, late).any({ p => js.word(p, "outcome") == "expired" }) })
+            {
+                let w = x.fake.seen()
+                assert !w.bodies(x.chat, "work", "turn.start").any({ s => js.word(s, "turn") == fresh })
+            }
+            assert effects_asked(model) == 2
+            c.drop()
+            x.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// A real Hermes card further back than a late answer's read goes is
+/// closed `history_unavailable` after a restart, and starts no model turn
+/// and no tool effect.
+@tag("docker")
+test "a late approval over budget is visibly unavailable" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let say = says(fake, chat, "clarify: Publish the approvals proof? | Publish | Keep private")
+            let old = turn_of("juniper--k3x9", chat, say)
+            within(fake,chat,c,120_000,"the real card",{ w => !work_of(w, chat, "turn.prompt", old).is_empty() })
+            let card = work_of(fake.seen(), chat, "turn.prompt", old)[0]
+            fake.with({ mut w =>
+                for _ in 0..1100 {
+                    let _ = w.append(chat, "work", "npub1juniper", js.obj([("kind", js.text("commands")), ("items", js.list([]))]))
+                }
+            })
+            c.restart()
+            let answer = fake.say(chat,fragment.bridge.tests.support.fake.person("paul"),js.obj([
+                ("kind", js.text("prompt_response")),
+                ("agent", js.text("npub1juniper")),
+                ("turn", js.of(old)),
+                ("prompt", js.at(card, "prompt")),
+                ("option", js.at(js.nth(js.at(card, "options"), 0), "id")),
+            ]))
+            let fresh = turn_of("juniper--k3x9", chat, answer)
+            within(fake,chat,c,120_000,"the card closed unavailable",{ w => work_of(w, chat, "turn.prompt.closed", old).any({ p => js.word(p, "outcome") == "history_unavailable" }) })
+            assert work_of(fake.seen(), chat, "turn.start", fresh).is_empty() // no fresh action from partial history
+            assert !c.exec(["test","-f","/data/work/juniper--k3x9/approval-effects"]) // no tool effect
+            within(fake,chat,c,10_000,"unavailability leaves no running hold",{ w => w.keepalive_open==0 })
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}

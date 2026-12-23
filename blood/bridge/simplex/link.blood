@@ -1,0 +1,1068 @@
+/// One agent's link to its owner's SimpleX app, as pure rules: what the
+/// core says (`wire::Resp`) and what the owner and the agent ask, in;
+/// commands to the core, messages for the agent's chat and notices for its
+/// owner, out. Nothing here does I/O, so every rule is tested on its own.
+///
+/// - **Linking.** The owner asks (`Want`); the core makes a one-time
+///   invitation, which the owner's page shows as a QR code. The contact
+///   that connects over that invitation's connection is the owner's: the
+///   link is bound to it. Only one can (the SMP server refuses the spent
+///   link, `AUTH`), and any other contact the core ever reports, or any
+///   message from one, is deleted, unanswered: the agent talks on SimpleX
+///   to its owner alone.
+/// - **Messages.** The owner's messages are forwarded to the agent's chat,
+///   each by the id its sender's app gave it (`itemSharedMsgId`), so a
+///   message read twice (a catch-up, a restart) is one record. The core's
+///   own item ids are never used: a rollback of its database reuses them.
+///   The agent's replies are sent in parts the core takes.
+/// - **What a rollback does, and the cure** (measured in the lab on v7.0.3,
+///   tests/simplex.rs). A core whose database went back in time may not know
+///   it: across received messages alone it reads the next one fine (a
+///   skipped-id item), and its own next sends reach the owner's app as
+///   duplicates, dropped there (`A_DUPLICATE`) with nothing said on this
+///   side; across sends too, its next message may still decrypt, and an
+///   unforced sync is refused (`PROHIBITED`: it sees nothing wrong). A forced
+///   sync healed both directions in about 3 s every time. Every start that
+///   went back in time (`restored.rollback` in the guest's view) reads the
+///   core's durable state first: an existing negotiation finishes; otherwise
+///   one is begun, forced if the core reports `ok`. Replies wait for it
+///   (`outbox`). Possible message loss is logged without sending a chat
+///   message. A start that did not go back
+///   in time (a sleep that saved, a restart) needs none: the hold stops the
+///   core before the save, so the save is exact. A ratchet the core itself
+///   finds out of step
+///   (`required`, `allowed`, an undecryptable message) is synchronized the
+///   same way, unforced.
+/// - **A start** reads back, newest page first (`CATCHUP_ITEMS` a page,
+///   `SCAN_MAX` at most), until it reaches what its chat confirmed posted
+///   (`delivered`, which the bridge acknowledges message by message) or the
+///   chat's start, and forwards the owner's messages after it, oldest first:
+///   a core killed mid-burst had committed messages whose events died with
+///   it (the spike's `crash` runs), and a message read but never posted (a
+///   crash, a refusal) is read again. Forwarding is idempotent, so this
+///   costs reads. An anchor the core no longer has ends the scan with what
+///   it read.
+/// - **A scan cut short.** The core takes its acceptor's confirmation (its
+///   invitation's connection `requested`, a contact made of it or not yet),
+///   then queues its acceptance (`accepted`). A core stopped between the
+///   two (a hold's save, a crash) never accepts it: no later start does,
+///   and the core has no command that would (measured in the lab on v7.0.3,
+///   tests/simplex.rs). One stopped just after it queued looks the same
+///   through the core's API, and its next start finishes it once its
+///   servers answer (in the lab, within a moment). So each start while
+///   inviting reads the invitation's connection (`Cmd::Conns`); one
+///   `requested` since before this start is read again `RECHECK_MS` later
+///   (`Notice::Stalled`), and if it is still, a new invitation is made and
+///   its owner told to scan that (`Notice::ScanLost`). The stalled one is
+///   kept beside it (`earlier`), never torn down while it may finish:
+///   whichever connects is the link, and the other is let go then. A
+///   replacement the core will not make (its servers down) leaves the link
+///   asking, the stalled one kept, and is asked again at the next start or
+///   its owner's try.
+/// - **Working.** While the agent's turn runs on one of its owner's
+///   messages (the engine's `working`, by its seq in their SimpleX chat),
+///   the link puts `wire::WORKING` on that message in their app, and takes
+///   it off when the turn ends, however it ends (`react`). It knows a
+///   message's seq from its post (`Input::Posted`, the newest
+///   `POSTED_KEPT`), and keeps the messages it reacted to, so a later
+///   start takes off what an earlier one left on. A refusal (reactions
+///   off, or a ratchet out of step) is no one's to hear: it shows nothing.
+/// - **A reply the core will not send now** waits in the outbox until the
+///   ratchet is `ok`. Failed syncs keep replies held too. Restarts and timer
+///   ticks (`Resync`) read `/_info` before retrying: a forced sync replaces
+///   its private keys even during negotiation, breaking the keys already
+///   queued on SMP when the peer is away (the offline-phone lab).
+/// - **An adopted identity** (FIN-463: the owner's SimpleX conversation with
+///   their old finite.computer agent, carried over): its databases become
+///   the core's, and `Input::Adopt` binds the link to the owner's contact
+///   there, marks what that chat already held as delivered (its newest
+///   item, read before anything new could arrive), so no old message is
+///   carried as new, and keeps what else the old agent had (other
+///   contacts, groups, its contact address) as `leftovers`, let go at each
+///   start until the core says each is gone.
+namespace fragment.bridge.simplex.link
+
+/// The newest items a start reads back, to forward what a killed core
+/// committed but never announced.
+pub const CATCHUP_ITEMS: u16 = 32
+/// Items one start's catch-up reads back, at most.
+pub const SCAN_MAX: u64 = 8 * CATCHUP_ITEMS.to_u64()
+/// Parts of replies held while the ratchet synchronizes, at most; past it
+/// the oldest go (and are counted).
+pub const OUTBOX_MAX: u64 = 32
+/// The owner's messages whose seq on their chat the link keeps (the
+/// newest): past a chat's turns, the one running and the 16 queued.
+pub const POSTED_KEPT: u64 = 32
+/// Items with `wire::WORKING` on, or not yet answered taken off, at most.
+pub const REACTED_MAX: u64 = 2 * POSTED_KEPT
+/// Reactions asked of the core and not yet answered, at most: the rest as
+/// each is answered (or not sent), so the link's other commands (a start's
+/// catch-up, an adoption's leftovers) keep their room in what the core's
+/// writer holds (`run::WRITER_MAX`) however many are owed.
+pub const REACT_ASKED: u64 = 4
+/// What an adoption lets go, at most (`Link::leftovers`): past it, another
+/// contact is still let go the moment it writes or connects.
+pub const LEFTOVERS_MAX: u64 = 256
+/// Leftovers asked of the core at once, at most: a start asks its catch-up
+/// first, then these, and each one settled asks the next, so its commands
+/// never pass what the core's writer holds (`run::WRITER_MAX`).
+pub const LEFTOVERS_ASKED: u64 = 16
+// a start's asks fit in what the core's writer holds (run::WRITER_MAX)
+priv const HOLDS_1: () = { assert LEFTOVERS_ASKED + 8 < 64 }
+
+/// Where the link is.
+@derive(Default, Eq, std.Json)
+@std.Json(tag: "phase", rename_all: "snake_case")
+pub enum Phase {
+    /// Not linked, and not asked to be.
+    @std.Default(default)
+    Off,
+    /// An invitation asked of the core, its answer not yet read.
+    Asking,
+    /// A one-time invitation made, shown to the owner until it is used.
+    Inviting { conn: i64, link: str, short: Option<str> },
+    /// Bound to the owner's contact.
+    Linked { contact: i64, name: str },
+}
+
+/// One agent's link: written whole beside the core's database, in the same
+/// save (the hold stops the core and copies both), so a rollback takes
+/// both back together.
+@derive(Default, Eq)
+pub struct Link {
+    /// Flat in its JSON: `{"phase": "linked", "contact": 3, "name": …}`.
+    pub phase: Phase,
+    /// A sync asked and not yet `ok`: replies wait in the outbox.
+    pub syncing: bool,
+    /// A rollback still needs a forced sync. Cleared once the core accepts
+    /// one, or reports a negotiation already running: forcing again would
+    /// replace its private keys while its peer still has the earlier keys.
+    pub forced: bool,
+    pub outbox: Vec<str>,
+    /// Parts the outbox dropped, full, since the link was made.
+    pub dropped: u64,
+    /// The newest message of the bound contact its chat confirmed posted
+    /// (the core's item id; `Input::Delivered`): a start's catch-up reads
+    /// back to it. A rollback takes it back with the database.
+    pub delivered: i64,
+    /// A start's catch-up, under way: in no file, and in no comparison.
+    pub scan: Scan,
+    /// The owner's messages posted on their chat, each `(seq, item)`: its
+    /// seq there and the core's item, the newest `POSTED_KEPT`, oldest
+    /// first. A rollback takes them back with the database, whose item ids
+    /// it may reuse.
+    pub posted: Vec<(u64, i64)>,
+    /// The items the link put `wire::WORKING` on and the core has not
+    /// answered taking off: kept across a removal lost with its core (or
+    /// never sent), so it is asked again until the core answers it.
+    pub reacted: Vec<i64>,
+    /// Of those, the ones whose taking off is asked of this core and not
+    /// answered yet (not asked twice): in no file, and in no comparison.
+    pub taking_off: Asked,
+    /// Of those, the ones whose putting on is asked of this core and not
+    /// answered yet: with `taking_off`, at most `REACT_ASKED` under way.
+    pub putting_on: Asked,
+    /// What an unlink still has the core let go (the contact, told, or an
+    /// unused invitation): asked again at each start until it is done, so
+    /// an unlink while the core cannot run (under a hold, not always on)
+    /// is finished when it next does.
+    pub cleanup: Option<Cleanup>,
+    /// A scan an earlier life of the core took and did not accept, kept
+    /// beside the invitation made in its place (`Notice::ScanLost`): its
+    /// acceptance may be queued and finish yet. Only while asking or
+    /// inviting; let go once either connects, or the link is.
+    pub earlier: Option<Earlier>,
+    /// What an adopted identity held besides its owner, still to let go
+    /// (`Input::Adopt`): asked at each start until the core says each is
+    /// gone, or refuses it for good. At most `LEFTOVERS_MAX`.
+    pub leftovers: Vec<Leftover>,
+    /// Leftovers this start's core refused for now: each frees its place
+    /// in the batch asked for the next (asked again at the next start).
+    pub refused: Refused,
+}
+
+/// Its file's JSON: `phase` flat, what is empty or this life's alone left out.
+impl std.Json for Link {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.flat(x.phase)
+        o.field("syncing", x.syncing)
+        o.field("forced", x.forced)
+        o.field("outbox", x.outbox)
+        o.field("dropped", x.dropped)
+        o.field_if(!is_zero(x.delivered), "delivered", x.delivered)
+        o.field_if(!x.posted.is_empty(), "posted", js.twos(x.posted))
+        o.field_if(!x.reacted.is_empty(), "reacted", x.reacted)
+        o.field_if(x.cleanup.is_some(), "cleanup", x.cleanup)
+        o.field_if(x.earlier.is_some(), "earlier", x.earlier)
+        o.field_if(!x.leftovers.is_empty(), "leftovers", x.leftovers)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Link.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let syncing = f.or("syncing", false)?
+        let forced = f.or("forced", false)?
+        let outbox: Vec<str> = f.or("outbox", [])?
+        let dropped = f.or("dropped", 0u64)?
+        let delivered = f.or("delivered", 0i64)?
+        let posted: Vec<(u64, i64)> = js.read_twos(f.or("posted", js.list([]))?)?
+        let reacted: Vec<i64> = f.or("reacted", [])?
+        let cleanup: Option<Cleanup> = f.or("cleanup", .None)?
+        let earlier: Option<Earlier> = f.or("earlier", .None)?
+        let leftovers: Vec<Leftover> = f.or("leftovers", [])?
+        let phase: Phase = f.rest()?
+        Link { phase, syncing, forced, outbox, dropped, delivered, scan: std.Default.default(), posted, reacted, taking_off: std.Default.default(), putting_on: std.Default.default(), cleanup, earlier, leftovers, refused: std.Default.default() }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an object")
+    }
+}
+
+/// A stalled scan's connection, and the contact its confirmation made of
+/// it when it made one.
+@derive(Copy, Eq, std.Json)
+pub struct Earlier {
+    pub conn: i64,
+    @std.Json(omit_empty: true)
+    pub contact: Option<i64>,
+}
+
+/// What lets it go at the core: its contact, or its pending connection.
+priv fn Earlier.gone(move me: Earlier) -> fragment.bridge.simplex.wire.Cmd {
+    match me.contact {
+        .Some(contact) => fragment.bridge.simplex.wire.Cmd.Delete { contact, notify: false },
+        .None => fragment.bridge.simplex.wire.Cmd.DeleteConn { conn: me.conn },
+    }
+}
+
+/// A count of this life's alone: in no file, and in no comparison (as
+/// `Scan`), so a link's state compares by what its file holds.
+@derive(Copy, Default)
+pub struct Refused { pub v0: u64 }
+
+impl Eq for Refused {
+    fn eq(me: Refused, _: Refused) -> bool {
+        true
+    }
+}
+
+/// What an adopted identity held besides its owner's contact.
+@derive(Copy, Eq)
+pub enum Leftover {
+    /// Another contact: deleted, told so.
+    Contact(i64),
+    /// A group: left (its members told), then deleted here.
+    Group(i64),
+    /// A group left, still to delete here.
+    LeftGroup(i64),
+    /// Its contact address: deleted, so no one connects through it again.
+    Address,
+}
+
+impl std.Json for Leftover {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Contact(x) => js.held("contact", x, mut out, mut at),
+            .Group(x) => js.held("group", x, mut out, mut at),
+            .LeftGroup(x) => js.held("left_group", x, mut out, mut at),
+            .Address => js.name("address", mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Leftover.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = js.variant(bytes, mut at, depth)?
+        match v.name {
+            "contact" => Leftover.Contact(v.value()?),
+            "group" => Leftover.Group(v.value()?),
+            "left_group" => Leftover.LeftGroup(v.value()?),
+            "address" => {
+                v.bare()?
+                Leftover.Address
+            }
+            _ => fail v.unknown(),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("what is left over")
+    }
+}
+
+priv fn Leftover.cmd(move me: Leftover) -> fragment.bridge.simplex.wire.Cmd {
+    match me {
+        .Contact(contact) => fragment.bridge.simplex.wire.Cmd.Delete { contact, notify: true },
+        .Group(group) => fragment.bridge.simplex.wire.Cmd.LeaveGroup { group },
+        .LeftGroup(group) => fragment.bridge.simplex.wire.Cmd.DeleteGroup { group },
+        .Address => fragment.bridge.simplex.wire.Cmd.DeleteAddress,
+    }
+}
+
+/// Whether a refusal may pass (its agent or its database failed): then it
+/// is asked again at the next start. Any other (the store has no such
+/// thing, the chat will not) is for good.
+priv fn transient(what: str) -> bool {
+    what.starts_with("errorAgent") || what.starts_with("errorDatabase")
+}
+
+/// What an unlink has the core let go.
+@derive(Copy, Eq)
+pub enum Cleanup {
+    Contact(i64),
+    Conn(i64),
+}
+
+impl std.Json for Cleanup {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Contact(x) => js.held("contact", x, mut out, mut at),
+            .Conn(x) => js.held("conn", x, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Cleanup.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = js.variant(bytes, mut at, depth)?
+        match v.name {
+            "contact" => Cleanup.Contact(v.value()?),
+            "conn" => Cleanup.Conn(v.value()?),
+            _ => fail v.unknown(),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("what is let go")
+    }
+}
+
+priv fn Cleanup.cmd(move me: Cleanup) -> fragment.bridge.simplex.wire.Cmd {
+    match me {
+        .Contact(contact) => fragment.bridge.simplex.wire.Cmd.Delete { contact, notify: true },
+        .Conn(conn) => fragment.bridge.simplex.wire.Cmd.DeleteConn { conn },
+    }
+}
+
+priv fn is_zero(n: i64) -> bool {
+    n == 0
+}
+
+/// A start's catch-up, under way: what it read so far, oldest first
+/// (forwarded when it ends), and whether it runs (what was delivered stays
+/// put until it ends: a live message's post must not move it past older
+/// ones the catch-up has not forwarded yet). Transient: equal to any other,
+/// so a link's state compares by what its file holds.
+@derive(Default)
+pub struct Scan {
+    pub items: Vec<fragment.bridge.simplex.wire.Item>,
+    pub running: bool,
+}
+
+impl Eq for Scan {
+    fn eq(me: Scan, _: Scan) -> bool {
+        true
+    }
+}
+
+/// Items whose reaction's removal is asked of the running core and not yet
+/// answered. Transient: a core's start asks again for any still on.
+@derive(Default)
+pub struct Asked { pub v0: sorted.Set<i64> }
+
+impl Eq for Asked {
+    fn eq(me: Asked, _: Asked) -> bool {
+        true
+    }
+}
+
+/// What reaches the link.
+pub enum Input {
+    /// Its owner asked to link SimpleX (the page's "Link").
+    Want,
+    /// Its owner asked to unlink.
+    Unlink,
+    /// The core came up; `rollback`: this start went back in time (the
+    /// guest's view, `restored.rollback`).
+    Started { rollback: bool },
+    /// What the core said: an event, or an answer that was no error.
+    Said(fragment.bridge.simplex.wire.Resp),
+    /// Its chats' connections (`Cmd::Conns`' answer, of the look `again`
+    /// says), read by a core whose process started at `since` (ms since the
+    /// Unix epoch).
+    Conns { conns: [fragment.bridge.simplex.wire.ConnState], since: u64, again: bool },
+    /// The second look at an invitation that stalled (`Notice::Stalled`).
+    Recheck,
+    /// The core refused a command the link asked for, saying `what`.
+    Failed { cmd: fragment.bridge.simplex.wire.Cmd, what: str },
+    /// The agent's reply to its owner, to send.
+    Reply(str),
+    /// The owner's message of this item is on their chat with the agent.
+    Delivered(i64),
+    /// A sync still waits for `ok`: read the core's state before retrying.
+    Resync,
+    /// Its owner kept their SimpleX chat with their old agent: its
+    /// identity is the core's now, and `owner` their contact there, by
+    /// `name`; `newest` the newest item that chat held as it was read,
+    /// before anything new could arrive (a core that subscribed nothing);
+    /// `leftovers` what else it held. Taken only while off.
+    Adopt { owner: i64, name: str, newest: i64, leftovers: [Leftover] },
+    /// Its core is stopped to start again (another client took its queues):
+    /// replies wait in the outbox until the next start reads it in step,
+    /// as through a sync, rather than go to no core.
+    Restarting,
+    /// The owner's message of this item was posted on their chat as `seq`.
+    Posted { seq: u64, item: i64 },
+    /// The core answered putting `WORKING` on this item (`on`) or taking
+    /// it off: done, or refused (on or off already, the item gone,
+    /// reactions off). A removal answered either way is none to ask again;
+    /// a putting on refused is settled by its removal's answer.
+    Reacted { item: i64, on: bool },
+    /// That was not sent (no core, or one not taking commands): asked
+    /// again at the next `react`.
+    NotReacted { item: i64, on: bool },
+}
+
+/// What the link asks for.
+@derive(Eq)
+pub enum Action {
+    /// A command to the core.
+    Ask(fragment.bridge.simplex.wire.Cmd),
+    /// The owner's message, for the agent's chat.
+    Forward(Inbound),
+    /// A diagnostic or link change for the manager to handle.
+    Tell(Notice),
+    /// The link changed what a lost life would lose (a contact bound or
+    /// let go, an invitation made): a save is wanted soon.
+    Save,
+}
+
+/// The owner's message, as the agent's chat is to carry it.
+@derive(Eq)
+pub struct Inbound {
+    /// Its sender's id for it (`itemSharedMsgId`), the same however often
+    /// it is read.
+    pub id: str,
+    /// Its kind (`text`, `image`, `voice`, `file`, `link`, …): only text is
+    /// carried; any other's text is its caption.
+    pub kind: str,
+    pub text: str,
+    /// When its sender sent it, as the core wrote it.
+    pub at: str,
+    /// The core's id for its item: acknowledged once its chat has it
+    /// (`Input::Delivered`).
+    pub item: i64,
+    /// The file it carries (a voice message's, a photo's): the bridge
+    /// receives it, then carries it as the message's attachment.
+    pub file: Option<fragment.bridge.simplex.wire.FileRef>,
+}
+
+/// What the link reports: diagnostics and changes the manager acts on.
+@derive(Eq)
+pub enum Notice {
+    /// The link is bound to their SimpleX contact, by its name.
+    Linked { name: str },
+    /// The link is bound to their contact of an adopted identity: the
+    /// conversation they had with their old agent goes on.
+    Adopted { name: str },
+    /// Another contact connected or wrote, and was deleted.
+    Refused,
+    /// The link went back in time, or found its encryption out of step: a
+    /// message sent about now may not have arrived, either way.
+    MaybeLost,
+    /// The encryption is in step again, and held replies are sent.
+    Resynced,
+    /// The link is let go: by them (they deleted the agent in their app), or
+    /// by the owner here.
+    Unlinked { by_them: bool },
+    /// The core refused something the link asked, saying `what`.
+    Failed { what: str },
+    /// The invitation's scan was taken by an earlier life of the core and
+    /// not accepted: looked at again in a moment (`Input::Recheck`).
+    Stalled,
+    /// The owner's scan of the invitation was cut short (its core stopped
+    /// between taking the confirmation and accepting it): a new one is made,
+    /// for them to scan.
+    ScanLost,
+    /// Another client took the bound contact's queues (FIN-483: a core run
+    /// elsewhere on a copy of these databases): this core is deaf to them
+    /// until it subscribes again, so it is started again.
+    Taken,
+}
+
+/// The link's rules: the state moves, and what to do, in order.
+pub fn Link.apply(mut me: Link, input: Input) -> Vec<Action> {
+    let out = []
+    match input {
+        .Want => {
+            if me.phase == Phase.Off {
+                me.phase = Phase.Asking
+                out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.Invite))
+            } else if me.phase == Phase.Asking && me.earlier.is_some() {
+                // a replacement that may have failed, asked again (one
+                // still under way answers twice: the second is let go)
+                out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.Invite))
+            }
+        }
+        .Unlink => match std.mem.take(mut me.phase) {
+            // a stalled scan kept beside an invitation goes with it
+            // (asked once: it is the core's, as an unused one is)
+            phase if phase is .Inviting { .. } | .Asking && me.earlier.is_some() => {
+                out.append_cloned(seq.some(me.earlier.take().map({ move e => Action.Ask(e.gone()) })))
+                if phase is .Inviting { conn, .. } {
+                    me.cleanup = .Some(Cleanup.Conn(conn))
+                    out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.DeleteConn { conn }))
+                }
+                out.push(Action.Save)
+            }
+            .Linked { contact, .. } => {
+                me.let_go()
+                me.cleanup = .Some(Cleanup.Contact(contact))
+                out.append_cloned([Action.Ask(fragment.bridge.simplex.wire.Cmd.Delete { contact, notify: true }), Action.Tell(Notice.Unlinked { by_them: false }), Action.Save])
+            }
+            .Inviting { conn, .. } => {
+                me.cleanup = .Some(Cleanup.Conn(conn))
+                out.append_cloned([Action.Ask(fragment.bridge.simplex.wire.Cmd.DeleteConn { conn }), Action.Save])
+            }
+            // its answer, when it comes, is an invitation no one wants
+            .Asking | .Off => {}
+        },
+        .Adopt { owner, name, newest, leftovers } => {
+            if me.phase == Phase.Off && me.cleanup.is_none() {
+                me.let_go()
+                me.phase = Phase.Linked { contact: owner, name: "${fragment.bridge.simplex.wire.cut(name, fragment.bridge.simplex.wire.NAME_MAX_BYTES)}" }
+                me.delivered = std.num.max(newest, 0)
+                me.leftovers.clear()
+                for l in seq.first_of(seq.keep(leftovers, { l => l != Leftover.Contact(owner) }), LEFTOVERS_MAX) {
+                    if !me.leftovers.contains(l) {
+                        me.leftovers.push(l)
+                    }
+                }
+                out.append_cloned([Action.Tell(Notice.Adopted { name: "${fragment.bridge.simplex.wire.cut(name, fragment.bridge.simplex.wire.NAME_MAX_BYTES)}" }), Action.Save])
+            }
+        }
+        .Started { rollback } => {
+            // what the last core never answered is asked of this one
+            me.taking_off.v0 = sorted.Set.new()
+            me.putting_on.v0 = sorted.Set.new()
+            // an unlink the last life could not finish, first
+            if me.cleanup is .Some(c) { out.push(Action.Ask(c.cmd())) }
+            match me.phase {
+                .Off => {}
+                // the answer died with the last life
+                .Asking => out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.Invite)),
+                // the lost life may have spent it: a new one to show
+                .Inviting { conn, .. } if rollback => {
+                    out.append_cloned([Action.Ask(fragment.bridge.simplex.wire.Cmd.DeleteConn { conn: conn }), Action.Ask(fragment.bridge.simplex.wire.Cmd.Invite)])
+                    me.phase = Phase.Asking
+                }
+                // a scan this core's last life took but never accepted?
+                .Inviting { .. } => out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.Conns { again: false })),
+                .Linked { contact, .. } => {
+                    let contact = contact
+                    if rollback {
+                        me.syncing = true
+                        me.forced = true
+                        out.push(Action.Tell(Notice.MaybeLost))
+                    }
+                    // The core may have committed a start or completion
+                    // whose response died with the last process. Its state
+                    // decides whether to wait, flush, or begin a sync.
+                    out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.ContactInfo { contact }))
+                    me.scan.items.clear()
+                    me.scan.running = true
+                    out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.Chat { contact, count: CATCHUP_ITEMS, before: .None }))
+                }
+            }
+            // then what an adoption still lets go, a batch at a time,
+            // after the catch-up, so no flood of them crowds it out
+            me.refused = Refused { v0: 0 }
+            out.append_cloned(seq.first_of(me.leftovers, LEFTOVERS_ASKED).map({ l => Action.Ask(l.cmd()) }))
+        }
+        .Said(resp) => me.said(resp, mut out),
+        .Conns { conns, since, again } => {
+            // its acceptor's confirmation, taken by an earlier life of the
+            // core and not accepted: looked at again, then let go
+            if me.phase is .Inviting { conn, .. } {
+                let stalled = seq.find(conns, { c => c.conn == conn && c.status == "requested" && (c.updated_ms is .Some(t) && t < since) })
+                match (stalled, again) {
+                    (.None, _) => {}
+                    (.Some(_), false) => out.push(Action.Tell(Notice.Stalled)),
+                    (.Some(c), true) => {
+                        // kept, as it may finish yet; one kept from before
+                        // this (a second stall in a row) goes: at most one
+                        if std.mem.replace(mut me.earlier, .Some(Earlier { conn, contact: c.contact })) is .Some(e) { out.push(Action.Ask(e.gone())) }
+                        me.phase = Phase.Asking
+                        out.append_cloned([Action.Ask(fragment.bridge.simplex.wire.Cmd.Invite), Action.Tell(Notice.ScanLost), Action.Save])
+                    }
+                }
+            }
+        }
+        .Recheck => {
+            if me.phase is .Inviting { .. } {
+                out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.Conns { again: true }))
+            }
+        }
+        .Failed { cmd, what } => {
+            let what = "${fragment.bridge.simplex.wire.cut(what, 300)}"
+            match cmd {
+                // a replacement for a stalled scan: still asking, the
+                // stalled one kept (it may finish yet, and its door key
+                // with it), asked again at the next start or its owner's
+                // try; a first invitation, off
+                .Invite if me.phase == Phase.Asking => {
+                    if me.earlier.is_none() {
+                        me.phase = Phase.Off
+                    }
+                    out.push(Action.Tell(Notice.Failed { what }))
+                }
+                // A failure proves neither completion nor acceptance.
+                // Keep replies held; the next state read decides the retry.
+                .Sync { contact, .. } | .ContactInfo { contact } if me.linked_to(contact) && me.syncing => out.push(Action.Tell(Notice.Failed { what })),
+                // the catch-up's next page, gone (its anchor deleted): what it read goes
+                .Chat { contact, .. } if me.linked_to(contact) => me.finish_scan(false, mut out),
+                // gone already, or not the core's to let go: not asked again
+                .Delete { contact, .. } if me.cleanup == .Some(Cleanup.Contact(contact)) => me.cleanup = .None,
+                .DeleteConn { conn } if me.cleanup == .Some(Cleanup.Conn(conn)) => me.cleanup = .None,
+                // an adoption's leftover: asked again at the next start
+                // while the refusal may pass; a leave refused for good
+                // goes on to the group's delete; anything else, settled
+                .Delete { contact, .. } if me.leftovers.contains(Leftover.Contact(contact)) => {
+                    if transient(what) {
+                        me.refused_for_now(Leftover.Contact(contact), mut out)
+                    } else {
+                        me.settle(Leftover.Contact(contact), .None, mut out)
+                    }
+                }
+                .LeaveGroup { group } if me.leftovers.contains(Leftover.Group(group)) => {
+                    if transient(what) {
+                        me.refused_for_now(Leftover.Group(group), mut out)
+                    } else {
+                        me.settle(Leftover.Group(group), .Some(Leftover.LeftGroup(group)), mut out)
+                    }
+                }
+                .DeleteGroup { group } if me.leftovers.contains(Leftover.LeftGroup(group)) => {
+                    if transient(what) {
+                        me.refused_for_now(Leftover.LeftGroup(group), mut out)
+                    } else {
+                        me.settle(Leftover.LeftGroup(group), .None, mut out)
+                    }
+                }
+                .DeleteAddress if me.leftovers.contains(Leftover.Address) => {
+                    if transient(what) {
+                        me.refused_for_now(Leftover.Address, mut out)
+                    } else {
+                        me.settle(Leftover.Address, .None, mut out)
+                    }
+                }
+                // not sent now (a ratchet mid-sync refuses sends): it
+                // waits, and what comes after it, until the ratchet is
+                // ok or the next start
+                .Send { contact, text } if me.linked_to(contact) => {
+                    me.syncing = true
+                    me.hold(text.clone())
+                    out.push(Action.Tell(Notice.Failed { what }))
+                }
+                _ => {}
+            }
+        }
+        .Reacted { item, on: false } => {
+            me.reacted.retain({ i => i != item })
+            me.taking_off.v0.remove(item)
+        }
+        .Reacted { item, on: true } => {
+            me.putting_on.v0.remove(item)
+        }
+        .NotReacted { item, on: false } => {
+            me.taking_off.v0.remove(item)
+        }
+        .NotReacted { item, on: true } => {
+            if me.putting_on.v0.remove(item) {
+                me.reacted.retain({ i => i != item })
+            }
+        }
+        .Posted { seq, item } => {
+            if me.contact().is_some() && item > 0 {
+                me.posted.retain({ pair => let (s, i) = pair; s != seq && i != item })
+                if me.posted.len() == POSTED_KEPT {
+                    let _ = me.posted.try_remove(0)
+                }
+                me.posted.push((seq, item))
+            }
+        }
+        .Delivered(item) => {
+            if me.contact().is_some() && !me.scan.running {
+                me.delivered = std.num.max(me.delivered, item)
+            }
+        }
+        .Restarting => {
+            if me.contact().is_some() {
+                me.syncing = true
+            }
+        }
+        .Resync => {
+            if me.contact() is .Some(contact) && me.syncing {
+                out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.ContactInfo { contact }))
+            }
+        }
+        .Reply(text) => {
+            if me.phase is .Linked { contact, .. } {
+                for part in fragment.bridge.simplex.wire.parts(text) {
+                    if me.syncing {
+                        me.hold(part.clone())
+                    } else {
+                        out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.Send { contact, text: part.clone() }))
+                    }
+                }
+            }
+        }
+    }
+    me.check()
+    out
+}
+
+priv fn Link.said(mut me: Link, resp: fragment.bridge.simplex.wire.Resp, mut out: Vec<Action>) {
+    match resp {
+        .Invitation { conn, link, short } => {
+            if me.phase == Phase.Asking {
+                me.phase = Phase.Inviting { conn: conn, link: link.clone(), short: short.clone() }
+                out.push(Action.Save)
+            } else {
+                out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.DeleteConn { conn: conn }))
+            }
+        }
+        .Connected { contact, conn, name } => match me.phase {
+            .Inviting { conn: invited, .. } if invited == conn => {
+                // the stalled scan kept beside it is let go
+                out.append_cloned(seq.some(me.earlier.take().map({ move e => Action.Ask(e.gone()) })))
+                me.phase = Phase.Linked { contact: contact, name: name.clone() }
+                me.let_go()
+                out.append_cloned([Action.Tell(Notice.Linked { name: name.clone() }), Action.Save])
+            }
+            // the stalled scan finished after all: it is the link, and the
+            // invitation made in its place is let go (one still asked for
+            // is, as its answer comes)
+            .Inviting { .. } | .Asking if (me.earlier is .Some(e) && e.conn == conn) => {
+                if me.phase is .Inviting { conn: invited, .. } {
+                    out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.DeleteConn { conn: invited }))
+                }
+                me.earlier = .None
+                me.phase = Phase.Linked { contact: contact, name: name.clone() }
+                me.let_go()
+                out.append_cloned([Action.Tell(Notice.Linked { name: name.clone() }), Action.Save])
+            }
+            .Linked { contact: linked, .. } if linked == contact => {}
+            _ => out.append_cloned([Action.Ask(fragment.bridge.simplex.wire.Cmd.Delete { contact: contact, notify: false }), Action.Tell(Notice.Refused)]),
+        },
+        .AnotherClient { contact } | .SubscriptionEnd { contact: .Some(contact) } if me.linked_to(contact) => out.push(Action.Tell(Notice.Taken)),
+        .Items(items) => me.items(items, mut out),
+        .Page(items) => me.page(items, mut out),
+        .Sync { contact, status } if me.linked_to(contact) => match status {
+            .Required | .Allowed => me.sync(contact, mut out),
+            .Ok => me.synced(mut out),
+            .Started | .Agreed => {
+                me.syncing = true
+                me.forced = false
+            }
+        },
+        .SyncStarted { contact } if me.linked_to(contact) => {
+            me.syncing = true
+            me.forced = false
+        }
+        .ContactInfo { contact, status } if me.linked_to(contact) => match status {
+            .Started | .Agreed => {
+                me.syncing = true
+                me.forced = false
+            }
+            .Ok if me.forced => out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.Sync { contact: contact, force: true })),
+            .Ok => me.synced(mut out),
+            .Required | .Allowed => {
+                if !me.syncing {
+                    out.push(Action.Tell(Notice.MaybeLost))
+                }
+                me.syncing = true
+                me.forced = false
+                out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.Sync { contact: contact, force: false }))
+            }
+        },
+        .Deleted { contact, by_them } if me.linked_to(contact) => {
+            me.phase = Phase.Off
+            me.let_go()
+            out.append_cloned([Action.Tell(Notice.Unlinked { by_them: by_them }), Action.Save])
+        }
+        // an unlink's let-go, done
+        .Deleted { contact, .. } if me.cleanup == .Some(Cleanup.Contact(contact)) => {
+            me.cleanup = .None
+            out.push(Action.Save)
+        }
+        .ConnDeleted { conn } if me.cleanup == .Some(Cleanup.Conn(conn)) => {
+            me.cleanup = .None
+            out.push(Action.Save)
+        }
+        // an adoption's leftovers, let go
+        .Deleted { contact, .. } if me.leftovers.contains(Leftover.Contact(contact)) => me.settle(Leftover.Contact(contact), .None, mut out),
+        .GroupLeft { group } if me.leftovers.contains(Leftover.Group(group)) => me.settle(Leftover.Group(group), .Some(Leftover.LeftGroup(group)), mut out),
+        .GroupDeleted { group } => {
+            for l in [Leftover.Group(group), Leftover.LeftGroup(group)] {
+                if me.leftovers.contains(l) {
+                    me.settle(l, .None, mut out)
+                }
+            }
+        }
+        .AddressDeleted if me.leftovers.contains(Leftover.Address) => me.settle(Leftover.Address, .None, mut out),
+        // a file's own events are the bridge's to act on (it receives the
+        // file a forwarded message carries), never the link's, as is the
+        // agent's profile (its name)
+        .Sync { .. } | .SyncStarted { .. } | .ContactInfo { .. } | .Deleted { .. } | .ConnDeleted { .. } | .Conns(_) | .FileReady { .. } | .FileDone { .. } | .FileFailed { .. } | .FileSent { .. } | .FileUnsent { .. } | .Profile { .. } | .Error { .. } | .Other(_) => {}
+        // an adopted identity's read (the bridge's, before it adopts), and
+        // what is not one of its leftovers
+        .User { .. } | .Contacts(_) | .Groups(_) | .GroupLeft { .. } | .AddressDeleted => {}
+        // another contact's queues, or a connection of no contact's (its address)
+        .AnotherClient { .. } | .SubscriptionEnd { .. } => {}
+    }
+}
+
+/// A catch-up's page: anyone else's items let go at once; the owner's
+/// kept, and the next older page asked while this one is full, newer
+/// than what was delivered, and within `SCAN_MAX`; else it ends.
+priv fn Link.page(mut me: Link, items: [fragment.bridge.simplex.wire.Item], mut out: Vec<Action>) {
+    let .Some(contact) = me.contact() else { return }
+    let (mine, others): (Vec<fragment.bridge.simplex.wire.Item>, Vec<fragment.bridge.simplex.wire.Item>) = seq.parted(items, { i => i.contact == contact })
+    me.items(others, mut out)
+    let oldest = seq.least(mine.map({ i => i.id }).filter({ id => id > 0 }))
+    let scan = mine
+    scan.append_cloned(me.scan.items)
+    me.scan.items = scan
+    let more = items.len() >= CATCHUP_ITEMS.to_u64() && (oldest is .Some(o) && o > me.delivered)
+    match oldest {
+        .Some(oldest) if more && me.scan.items.len() < SCAN_MAX => {
+            out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.Chat { contact, count: CATCHUP_ITEMS, before: .Some(oldest) }))
+        }
+        // older ones remain past the bound: it ends short of what was delivered
+        _ => me.finish_scan(!more, mut out),
+    }
+}
+
+/// The catch-up's end: what it read after what was delivered,
+/// forwarded oldest first. One that ended short of it (past `SCAN_MAX`,
+/// or its next page's anchor gone) tells the owner a message may not
+/// have arrived: what came before it in that gap is not carried.
+priv fn Link.finish_scan(mut me: Link, reached: bool, mut out: Vec<Action>) {
+    let scan = std.mem.take(mut me.scan.items)
+    me.scan.running = false
+    scan.retain({ i => i.id > me.delivered })
+    scan.sort_by_key({ i => i.id })
+    me.items(scan, mut out)
+    if !reached {
+        out.push(Action.Tell(Notice.MaybeLost))
+    }
+}
+
+/// Chat items read (new ones, or a catch-up's): the owner's messages
+/// forwarded, anyone else let go.
+priv fn Link.items(mut me: Link, items: [fragment.bridge.simplex.wire.Item], mut out: Vec<Action>) {
+    {
+            let refused: Vec<i64> = []
+            for item in seq.keep(items, { i => i.received }) {
+                if !me.linked_to(item.contact) {
+                    // anyone else who writes is let go, once a frame
+                    if (item.content is .Message { .. }) && !refused.contains(item.contact) {
+                        refused.push(item.contact)
+                        out.append_cloned([Action.Ask(fragment.bridge.simplex.wire.Cmd.Delete { contact: item.contact, notify: false }), Action.Tell(Notice.Refused)])
+                    }
+                    continue
+                }
+                match item.content {
+                    .Message { kind, text } => {
+                        // a message has its sender's id; one without is no message to carry
+                        if item.shared is .Some(id) {
+                            out.push(Action.Forward(Inbound { id: id.clone(), kind: kind.clone(), text: text.clone(), at: item.at.clone(), item: item.id, file: item.file.clone() }))
+                        }
+                    }
+                    .Undecryptable => me.sync(item.contact, mut out),
+                    .Skipped | .Other(_) => {}
+                }
+            }
+    }
+}
+
+/// A leftover gone (or refused for good), and what comes after it
+/// (a group left: its delete), asked at once.
+priv fn Link.settle(mut me: Link, done: Leftover, then: Option<Leftover>, mut out: Vec<Action>) {
+    let .Some(at) = me.leftovers.find_index({ l => l == done }) else { return }
+    match then.filter({ n => !me.leftovers.contains(n) }) {
+        // its next step in its place, asked now
+        .Some(next) => {
+            me.leftovers[at] = next.clone()
+            out.push(Action.Ask(next.clone().cmd()))
+        }
+        .None => {
+            let _ = me.leftovers.try_remove(at)
+            // one of the batch asked is done: the next not yet asked
+            let window = LEFTOVERS_ASKED + me.refused.v0
+            if at < window {
+                if me.leftovers.len() > window - 1 {
+                    out.push(Action.Ask(me.leftovers[window - 1].cmd()))
+                }
+            }
+        }
+    }
+    out.push(Action.Save)
+}
+
+/// A leftover of the batch asked, refused for now: kept, to be asked
+/// again at the next start, its place in the batch given to the next
+/// not yet asked (Codex's review: refusals that may pass would
+/// otherwise hold every place, and the rest wait for a restart). Each
+/// is asked once a start, so a network that is down asks no more.
+priv fn Link.refused_for_now(mut me: Link, l: Leftover, mut out: Vec<Action>) {
+    let window = LEFTOVERS_ASKED + me.refused.v0
+    if (me.leftovers.find_index({ x => x == l }) is .Some(at) && at < window) {
+        me.refused.v0 += 1
+        if me.leftovers.len() > window {
+            out.push(Action.Ask(me.leftovers[window].cmd()))
+        }
+    }
+}
+
+/// A part held until the ratchet is in step; past `OUTBOX_MAX` the
+/// oldest goes, counted.
+priv fn Link.hold(mut me: Link, move part: str) {
+    if me.outbox.len() == OUTBOX_MAX {
+        let _ = me.outbox.try_remove(0)
+        me.dropped += 1
+    }
+    me.outbox.push(part)
+}
+
+/// An unforced sync, once until it is answered.
+priv fn Link.sync(mut me: Link, contact: i64, mut out: Vec<Action>) {
+    if !me.syncing {
+        me.syncing = true
+        out.append_cloned([Action.Ask(fragment.bridge.simplex.wire.Cmd.Sync { contact, force: false }), Action.Tell(Notice.MaybeLost)])
+    }
+}
+
+/// What waited, sent.
+priv fn Link.flush(mut me: Link, mut out: Vec<Action>) {
+    if me.phase is .Linked { contact, .. } {
+        let held = std.mem.take(mut me.outbox)
+        for text in held {
+            out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.Send { contact, text: text.clone() }))
+        }
+    }
+}
+
+priv fn Link.synced(mut me: Link, mut out: Vec<Action>) {
+    if me.syncing {
+        me.syncing = false
+        me.forced = false
+        out.push(Action.Tell(Notice.Resynced))
+        me.flush(mut out)
+    }
+}
+
+/// What shows the agent working (`wire::WORKING`) on its owner's
+/// messages, made what `working` says: the `chat` seqs of the messages
+/// its turns run on now (the engine's `working`). Taken off each it no
+/// longer works on, put on each it now does; nothing while the ratchet
+/// is out of step (its sends are refused), and again once it is. Asked
+/// only of a running core (the manager's), so what it asks is sent.
+/// The same `working` again asks nothing.
+pub fn Link.react(mut me: Link, working: sorted.Set<u64>) -> Vec<Action> {
+    let out = []
+    let .Linked { contact, .. } = me.phase else { return out }
+    if me.syncing {
+        return out
+    }
+    let wanted: Vec<i64> = me.posted.filter({ pair => let (seq, _) = pair; working.contains(seq) }).map({ pair => let (_, item) = pair; item })
+    // off: kept as on until the core answers it (`Reacted`), asked once a
+    // core, and not while its putting on is under way
+    let off: Vec<i64> = me.reacted.filter({ i => !wanted.contains(i) && !me.taking_off.v0.contains(i) && !me.putting_on.v0.contains(i) })
+    for item in off {
+        if me.under_way() < REACT_ASKED {
+            me.taking_off.v0.insert(item)
+            out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.React { contact, item, on: false }))
+        }
+    }
+    // on: one whose removal is not answered yet goes on again once it is;
+    // past `REACTED_MAX` not yet taken off (a core not answering), none:
+    // it shows nothing rather than grow
+    for item in wanted {
+        if me.under_way() < REACT_ASKED && !me.reacted.contains(item) && me.reacted.len() < REACTED_MAX {
+            me.putting_on.v0.insert(item)
+            me.reacted.push(item)
+            out.push(Action.Ask(fragment.bridge.simplex.wire.Cmd.React { contact, item, on: true }))
+        }
+    }
+    me.check()
+    out
+}
+
+/// The reactions asked of this core and not answered yet.
+priv fn Link.under_way(me: Link) -> u64 {
+    me.taking_off.v0.len() + me.putting_on.v0.len()
+}
+
+/// A contact bound or let go: nothing of the last one's waits.
+priv fn Link.let_go(mut me: Link) {
+    me.syncing = false
+    me.forced = false
+    me.outbox.clear()
+    me.posted.clear()
+    me.reacted.clear()
+    me.taking_off.v0 = sorted.Set.new()
+    me.putting_on.v0 = sorted.Set.new()
+    me.delivered = 0
+    me.scan.items.clear()
+    me.scan.running = false
+}
+
+priv fn Link.linked_to(me: Link, contact: i64) -> bool {
+    (me.phase is .Linked { contact: c, .. } && c == contact)
+}
+
+/// Whether the link is bound, and to whom.
+pub fn Link.contact(me: Link) -> Option<i64> {
+    match me.phase {
+        .Linked { contact, .. } => .Some(contact),
+        _ => .None,
+    }
+}
+
+/// A link that contradicts itself is a bug: refused loudly, never kept.
+priv fn Link.check(me: Link) {
+    let linked = (me.phase is .Linked { .. })
+    assert linked || (!me.syncing && me.outbox.is_empty()) // only a bound link syncs or holds replies
+    assert me.syncing || !me.forced // a forced sync is one under way
+    assert me.outbox.len() <= OUTBOX_MAX // the outbox is bounded
+    assert me.earlier.is_none() || (me.phase is .Asking | .Inviting { .. }) // a stalled scan is kept only beside an invitation
+    assert linked || (me.posted.is_empty() && me.reacted.is_empty()) // only a bound link keeps its owner's messages
+    // (an item it reacted to may have aged out of `posted` since: the
+    // next `react` takes it off)
+    assert me.posted.len() <= POSTED_KEPT && me.reacted.len() <= REACTED_MAX // what it keeps of its owner's messages is bounded
+    assert me.taking_off.v0.items_view().all({ i => me.reacted.contains(i) }) && me.putting_on.v0.items_view().all({ i => me.reacted.contains(i) }) // only what is on is being taken off or put on
+    assert !me.taking_off.v0.items_view().any({ i => me.putting_on.v0.contains(i) }) && me.taking_off.v0.len() + me.putting_on.v0.len() <= REACT_ASKED // a bounded number under way, each one way
+    assert me.leftovers.len() <= LEFTOVERS_MAX // an adoption's leftovers are bounded
+    assert !(me.contact() is .Some(c) && !(!me.leftovers.contains(Leftover.Contact(c)))) // the bound contact is never let go as a leftover
+}
+
+/// The link as written beside the core's database.
+pub fn Link.to_json(me: Link) -> str {
+    std.json.encode(me)
+}
+
+/// A link read back; one that does not read, or contradicts itself, is
+/// refused (a fresh one would forget the owner's contact and let it go
+/// unanswered, so the caller says so rather than guess).
+pub fn Link.from_json(text: str) -> Link fails { base.Oops } {
+    let link: Link = std.json.decode(text) catch { e => fail base.oops("$e") }
+    let linked = (link.phase is .Linked { .. })
+    let owner_left = (link.contact() is .Some(c) && link.leftovers.contains(Leftover.Contact(c)))
+    if !(linked || (!link.syncing && link.outbox.is_empty())) || link.outbox.len() > OUTBOX_MAX || (link.forced && !link.syncing) || link.leftovers.len() > LEFTOVERS_MAX || owner_left {
+        fail base.oops("a link that contradicts itself")
+    }
+    link
+}
+

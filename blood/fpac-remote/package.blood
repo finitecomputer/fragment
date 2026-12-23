@@ -1,0 +1,6 @@
+/// `fpac-remote` (github fpac, 61c454c, crates/remote): the gate to the
+/// store a computer's disk lives in.
+///
+/// It reaches no host: the connection and its clock are `http.Stream`, a
+/// trait the program that has sockets implements.
+Package { name: "fpac_remote", caps: [], deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }] }

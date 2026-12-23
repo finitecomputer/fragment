@@ -1,0 +1,155 @@
+/// Adapted from Blood's own `tls` package (pkg/tls/p256.blood, ecdsa.blood and
+/// mont.blood at 0.0.19), MIT, Copyright (c) 2026 Anomaly: the notice is in
+/// LICENSE-blood.txt beside this file. UNAUDITED: see package.blood.
+///
+/// Multiplication by a secret scalar.
+///
+/// Fixed-base multiplication `k * G` uses a 4-comb interleaved 4-bit table (4 combs * 15 nonzero
+/// affine points = 60 points, 3,840 bytes) derived at compile time: 15 doublings and 64 mixed
+/// additions with constant-time full-row scans. Variable-base multiplication `k * Q` uses a
+/// constant-time 5-bit signed Booth recoding over 16 batch-inverted affine multiples `1Q..16Q`
+/// (255 doublings, 51 mixed additions).
+///
+/// Named secret scalars, point accumulators, tables, and caller-owned scratch are wiped in place
+/// through volatile writes; copies the compiler keeps in registers or spills may remain.
+namespace fragment.crypto
+
+/// Constant-time scan writing `row[digit - 1]` into `out` for `1 <= digit <= row.len`, or zeros for `0`.
+@inline(always)
+priv fn p256_select_aff_into(row: [P256Aff], digit: u64, mut out: P256Aff) {
+    let target = digit.black_box()
+    let x0: u64 = 0; let x1: u64 = 0; let x2: u64 = 0; let x3: u64 = 0
+    let y0: u64 = 0; let y1: u64 = 0; let y2: u64 = 0; let y3: u64 = 0
+    for i in 0..row.len {
+        let m: u64 = std.crypto.ct_mask_u64(std.crypto.ct_is_zero_u64(target ^ (i + 1)))
+        let e: P256Aff = row[i]
+        x0 = x0 | (e.x[0] & m); x1 = x1 | (e.x[1] & m); x2 = x2 | (e.x[2] & m); x3 = x3 | (e.x[3] & m)
+        y0 = y0 | (e.y[0] & m); y1 = y1 | (e.y[1] & m); y2 = y2 | (e.y[2] & m); y3 = y3 | (e.y[3] & m)
+    }
+    out.x = [x0, x1, x2, x3]; out.y = [y0, y1, y2, y3]
+}
+
+priv fn p256_store_affine(acc: P256Pt, mut ax: [u64; 4], mut ay: [u64; 4]) {
+    let zinv: [u64; 4] = [0; 4]
+    p256_fe_inv_into(acc.z, mut zinv)
+    let z2 = p256_fe_sq(zinv)
+    let z3 = p256_fe_mul(z2, zinv)
+    let pxm = p256_fe_mul(acc.x, z2)
+    let pym = p256_fe_mul(acc.y, z3)
+    ax = p256_fe_mul_one(pxm)
+    ay = p256_fe_mul_one(pym)
+    p256_wipe4(mut zinv); p256_wipe4(mut z2); p256_wipe4(mut z3)
+    p256_wipe4(mut pxm); p256_wipe4(mut pym)
+}
+
+/// Constant-time fixed-base scalar multiplication `d * G` on P-256 into `(ax, ay)`, for `1 <= d < n`.
+priv fn p256_mul_gen(d: [u8; 32], mut ax: [u64; 4], mut ay: [u64; 4]) {
+    let k6: [u64; 4] = [0; 4]
+    p256_load_be(d, mut k6)
+    p256_scalar_accepted(p256_scalar_in_range(k6) == 1)
+    let k0 = k6[0]; let k1 = k6[1]; let k2 = k6[2]; let k3 = k6[3]
+    p256_wipe4(mut k6)
+    let sc = p256_scratch_new()
+    let acc = p256_pt_inf()
+    let tmp = p256_pt_inf()
+    let next = p256_pt_inf()
+    let q = p256_aff_zero()
+    for step: u64 in 0..16 {
+        if step > 0 { p256_pt_dbl_scratch(acc, mut tmp, mut sc); p256_pt_copy_into(tmp, mut acc) }
+        let j: u64 = 15 - step
+        for c: u64 in 0..4 {
+            let s: u64 = c * 16 + j
+            let digit: u64 = ((k0 >> s) & 1) | (((k1 >> s) & 1) << 1) | (((k2 >> s) & 1) << 2) | (((k3 >> s) & 1) << 3)
+            p256_select_aff_into(P256_GEN_COMB[c], digit, mut q)
+            p256_pt_madd_neq(acc, q, mut tmp, mut sc)
+            p256_select_pt_into(std.crypto.ct_is_zero_u64(digit) ^ 1u64, tmp, acc, mut next)
+            p256_pt_copy_into(next, mut acc)
+        }
+    }
+    p256_store_affine(acc, mut ax, mut ay)
+    k0 = 0u64.black_box(); k1 = 0u64.black_box(); k2 = 0u64.black_box(); k3 = 0u64.black_box()
+    let _k: u64 = (k0 | k1 | k2 | k3).black_box()
+    p256_wipe_aff(mut q)
+    p256_wipe_pt(mut tmp); p256_wipe_pt(mut next); p256_wipe_pt(mut acc)
+    p256_wipe_scratch(mut sc)
+}
+
+/// Constant-time 5-bit signed Booth recoding: `w in 0..64` -> `(digit in 0..=16, sign in {0, 1})`.
+@inline(always)
+priv fn p256_booth5(w: u64) -> (u64, u64) {
+    let sign: u64 = (w >> 5) & 1u64
+    let sm: u64 = std.crypto.ct_mask_u64(sign)
+    let d: u64 = std.crypto.ct_pick_u64(sm, 63u64.wrapping_sub(w), w)
+    ((d + 1u64) >> 1, sign)
+}
+
+/// Constant-time 5-bit signed Booth variable-base scalar multiplication `d * base` on P-256 into `(ax, ay)`,
+/// for `1 <= d < n` and a nonzero public curve point `base`.
+/// Because `n mod 32 = 17`, `n + d_0` is never divisible by 32 for `d_0 in [-16, -1]`, and `1 <= d < n`,
+/// so `acc == ±q` cannot occur at any step when `digit != 0`.
+priv fn p256_mul(d: [u8; 32], base: P256Aff, mut ax: [u64; 4], mut ay: [u64; 4]) {
+    let k6: [u64; 4] = [0; 4]
+    p256_load_be(d, mut k6)
+    p256_scalar_accepted(p256_scalar_in_range(k6) == 1)
+    let tab: [P256Aff; 16] = [p256_aff_zero(); 16]
+    let fac: [[u64; 4]; 14] = [[0; 4]; 14]
+    let sc = p256_scratch_new()
+    tab[0] = base
+    let cur = P256Pt { x: base.x, y: base.y, z: P256_ONE }
+    let tmp = p256_pt_inf()
+    p256_pt_dbl_scratch(cur, mut tmp, mut sc)
+    tab[1] = P256Aff { x: tmp.x, y: tmp.y }
+    p256_pt_copy_into(tmp, mut cur)
+    // Prime-order P-256 guarantees `cur = i * base` (`2..=15`) is never `O` or `±base`, so
+    // `tmp.z = 2 * sc.d * cur.z`; invert only `z_15` and walk `inv` backward via `fac`.
+    for i: u64 in 2..16 {
+        p256_pt_madd_neq(cur, base, mut tmp, mut sc)
+        fac[i - 2] = p256_fe_dbl(sc.d)
+        tab[i] = P256Aff { x: tmp.x, y: tmp.y }
+        p256_pt_copy_into(tmp, mut cur)
+    }
+    let inv: [u64; 4] = [0; 4]; p256_fe_inv_into(cur.z, mut inv)
+    for rev: u64 in 0..15 {
+        let i: u64 = 15 - rev
+        let zi2 = p256_fe_sq(inv)
+        tab[i].x = p256_fe_mul(tab[i].x, zi2)
+        tab[i].y = p256_fe_mul(tab[i].y, p256_fe_mul(zi2, inv))
+        if i >= 2 { inv = p256_fe_mul(inv, fac[i - 2]) }
+    }
+    let acc = p256_pt_inf()
+    let sum = p256_pt_inf()
+    let q = p256_aff_zero()
+    for step: u64 in 0..52 {
+        let s: u64 = 51 - step
+        let w: u64 = if s == 0 { (k6[0] << 1) & 0x3fu64 } else {
+            let bp = 5 * s - 1; let wi = bp >> 6; let bo = bp & 63
+            ((k6[wi] >> bo) | if bo > 58 && wi < 3 { k6[wi + 1] << (64 - bo) } else { 0u64 }) & 0x3fu64
+        }
+        let (digit, sign) = p256_booth5(w)
+        p256_select_aff_into(tab, digit, mut q)
+        q.y = p256_select4(sign, p256_fe_neg(q.y), q.y)
+        let nz: u64 = std.crypto.ct_is_zero_u64(digit) ^ 1u64
+        if step == 0 {
+            acc.x = p256_select4(nz, q.x, acc.x)
+            acc.y = p256_select4(nz, q.y, acc.y)
+            acc.z = p256_select4(nz, P256_ONE, acc.z)
+        } else {
+            p256_pt_dbl_scratch(acc, mut tmp, mut sc); p256_pt_dbl_scratch(tmp, mut acc, mut sc)
+            p256_pt_dbl_scratch(acc, mut tmp, mut sc); p256_pt_dbl_scratch(tmp, mut acc, mut sc)
+            p256_pt_dbl_scratch(acc, mut tmp, mut sc)
+            p256_pt_madd_neq(tmp, q, mut sum, mut sc)
+            p256_select_pt_into(nz, sum, tmp, mut acc)
+        }
+    }
+    p256_store_affine(acc, mut ax, mut ay)
+    p256_wipe4(mut k6)
+    p256_wipe4(mut inv); p256_wipe_aff(mut q)
+    for i: u64 in 0..14 { p256_wipe4(mut fac[i]) }
+    for i: u64 in 0..16 { p256_wipe_aff(mut tab[i]) }
+    p256_wipe_pt(mut cur); p256_wipe_pt(mut tmp); p256_wipe_pt(mut sum); p256_wipe_pt(mut acc)
+    p256_wipe_scratch(mut sc)
+}
+
+/// What a multiplication asks of its scalar: a caller that did not check it traps here, before
+/// the scalar is used.
+priv fn p256_scalar_accepted(valid: bool) requires valid { () }

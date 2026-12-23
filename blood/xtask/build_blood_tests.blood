@@ -1,0 +1,91 @@
+/// The Blood cell's build (build_blood.blood), which the Rust has no like of.
+namespace fragment.xtask.build
+
+/// Each module of the Rust cell has its package here, in the folder
+/// cell/entry.mjs and the wranglers read, under the Rust one's budget.
+test "the blood cell has every module of the rust one in its place" {
+    let parts = blood_parts()
+    assert seq.map(parts, { p => p.package.clone() }) == ["cell_main", "cell_admin", "cell_search_index", "cell_computer", "cell_registry", "cell_finite_agent", "cell_cleaner"]
+    assert seq.map(parts, { p => p.dir.clone() }) == ["", "admin", "search-index", "computer", "registry", "finite-agent", "cleaner"]
+    for part in parts {
+        assert part.manifest == "${part.package}/worker.json"
+        let file = if part.dir.is_empty() { "cell/build/index_bg.wasm" } else { "cell/build/${part.dir}/index_bg.wasm" }
+        assert part.wasm.file == file // the budget is this module's own
+    }
+}
+
+test "the blood build takes a form, a folder and one module" {
+    assert blood_args([])? == BloodArgs { profile: Profile.Release, out: .None, one: .None }
+    assert blood_args(["--dev"])? == BloodArgs { profile: Profile.Dev, out: .None, one: .None }
+    assert blood_args(["worker/test/app", "--out", "/tmp/x", "worker/test/worker.json"])?
+        == BloodArgs { profile: Profile.Release, out: .Some("/tmp/x"), one: .Some(("worker/test/app", "worker/test/worker.json")) }
+    let refused_as: Vec<(Vec<str>, str)> = [
+        (["--release"], "takes --dev"),
+        (["--out"], "--out needs a folder"),
+        (["--out", "--dev"], "--out needs a folder"),
+        (["--out", ""], "--out needs a folder"),
+        (["worker/test/app"], "takes a package and its worker.json"),
+        (["a", "b", "c"], "takes a package and its worker.json"),
+    ]
+    for (given, said) in refused_as {
+        let refused = "${base.refusal((try blood_args(given)))}"
+        assert refused.contains(said) // {refused}
+    }
+}
+
+test "a release takes the pinned wasm opt alone" {
+    assert is_wasm_opt("wasm-opt version 130 (version_130)")
+    for other in ["", "wasm-opt version 129", "wasm-opt version 1300 (version_1300)", "version 130 wasm-opt"] {
+        assert !is_wasm_opt(other) // {other}
+    }
+}
+
+test "a module that names a folder of its machine is refused" {
+    no_local_path(b"\0asm /elsewhere/x.blood", ["/repo/", "/home/me/.blood/"], "x.wasm")?
+    let refused = "${base.refusal((try no_local_path(b"\0asm /home/me/.blood/std/x.blood", ["/repo/", "/home/me/.blood/"], "x.wasm")))}"
+    assert refused.starts_with("x.wasm names /home/me/.blood/…") // {refused}
+}
+
+/// The files a build writes into `assets` are this program's own: they are
+/// the index's as templates_build wrote it, or the build stops.
+test "the release's files are the index's, or the build stops" {
+    provide { task.Host } {
+        let index = sh.read_text(paths.join(fragment.devstack.repo_root(), "blood/templates/index.blood"))?
+        assert holds_these_files(index)
+        assert !holds_these_files(index.replace(fragment.templates.CLIENT_JS.sha256, fragment.templates.CLIENT_CSS.sha256)) // one changed
+        assert !holds_these_files("$index    File { path: \"new.js\", sha256: \"00\", size: 1 },\n") // one more
+        assert !holds_these_files("")
+    }
+}
+
+/// Both forms, whole, of worker's own test Worker: what each leaves is a
+/// marked build with its Wasm, less its names in a release, and a budget
+/// holds the release alone.
+@tag("whole")
+@timeout(ms: 900000)
+test "a worker written in blood is built in both forms, marked and held to its budget" {
+    provide { task.Host } {
+        fragment.xtask.tests.asked()
+        let dir = fragment.xtask.tests.scratch("blood-build")
+        let blood = paths.join(fragment.devstack.repo_root(), "blood")
+        let (package, manifest) = (paths.join(blood, "worker/test/app"), paths.join(blood, "worker/test/worker.json"))
+        let sizes: Vec<u64> = []
+        for profile in [Profile.Release, Profile.Dev] {
+            let out = paths.join(dir, profile.name())
+            let mark = blood_module(profile, package, manifest, out)?
+            assert mark.profile == profile.name()
+            let read = fragment.devstack.built.mark_of(out) catch { e => fail base.oops("$e") }
+            assert read == mark // whole, as its list says
+            for file in ["index.js", "index_bg.wasm", "serve.mjs"] { assert files.is_file(paths.join(out, file)) } // {file}
+            let wasm = sh.read(paths.join(out, "index_bg.wasm"))?
+            assert (without_names(wasm)?.len() == wasm.len()) == (profile == Profile.Release) // dev's names its functions
+            sizes.push(wasm.len())
+        }
+        assert sizes[0] < sizes[1] // wasm-opt makes a release smaller
+        let how = Blooded { profile: Profile.Release, over: OverBudget.Refuse, flags: [] }
+        let tight = Wasm { file: "", max_bytes: 1000, limit: "TIGHT", why: "a test's" }
+        let refused = "${base.refusal((try how.build(package, manifest, paths.join(dir, "tight"), tight)))}"
+        assert refused.contains("over its budget of 1000 bytes") // {refused}
+        sh.remove_dir_all(dir)?
+    }
+}

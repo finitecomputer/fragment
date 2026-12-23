@@ -1,0 +1,171 @@
+/// A reply too long for one message, in the parts a messenger carries,
+/// never cut short: each at most `max` UTF-16 units (a messenger's
+/// "characters"), mark included, cut where a reader would (a blank line,
+/// else a line's end, else a space, else mid-word, never mid-character). A
+/// code block cut in two is closed at its part's end and opened again at
+/// the next one's start, and each part is marked (`(1/3)`) when there are
+/// several. A reply is bounded by its record (docs/chat-records.md: at most
+/// 56 KiB), so its parts are too. Shared by every connector that sends a
+/// reply's words, with the one reader of its code blocks (`prose`).
+namespace applib
+
+// Each part's room for its mark ("\n\n(12/15)"), and for a code block's
+// fence opened again at its start and closed at its end.
+const MARK_ROOM: u64 = 16
+const CARRY_MAX: u64 = 64
+
+/// The code block open: its fence, and the line that opens it again (its
+/// info string's first word, so a language still colours it; one past 32
+/// units is no language, and is left out whole rather than cut).
+struct Fence { marker: str, again: str }
+
+pub fn parts(text: str, max: u64) -> Vec<str> fails { base.Oops } {
+    if max < 1024 { fail base.oops("a part holds at least 1024 characters") }
+    if app.units(text) <= max { return [text.clone()] }
+    let room = max - MARK_ROOM - 2 * CARRY_MAX
+    let out: Vec<str> = []
+    let open: Option<Fence> = .None
+    // bounded: each part takes at least half its room of `text`, or the rest
+    let at = 0u64
+    while at < text.len() {
+        let end = cut_at(text, at, room)
+        let piece = app.trim_end(text[at..end])
+        let part = ""
+        if open is .Some(o) {
+            part.push(o.again)
+            part.push("\n")
+        }
+        open = fenced(move open, piece)
+        part.push(piece)
+        if open is .Some(o) {
+            part.push("\n")
+            part.push(o.marker)
+        }
+        if !app.trim(part).is_empty() { out.push(part) }
+        at = end
+    }
+    if out.len() < 2 { return out }
+    let n = out.len()
+    let marked: Vec<str> = []
+    for i in 0..n { marked.push("${out[i]}\n\n(${i + 1}/$n)") }
+    marked
+}
+
+/// Where `units` more UTF-16 units of `text` from `at` end, in bytes: before
+/// a character they cut in half, or after it (`past`). The end, when there
+/// are no more.
+fn after_units(text: str, at: u64, units: u64, past: bool) -> u64 {
+    let (to, left) = (at, units)
+    while to < text.len() && left > 0 {
+        let c = std.text.decode_char(text, to)
+        let wide = if c.c > 0xFFFF { 2u64 } else { 1 }
+        if wide > left { return if past { to + c.len } else { to } }
+        left -= wide
+        to += c.len
+    }
+    to
+}
+
+/// Where a part from `at` of at most `room` units is cut: after the last
+/// blank line, line end or space in its second half, else at its end.
+fn cut_at(text: str, at: u64, room: u64) -> u64 {
+    let end = after_units(text, at, room, false)
+    if end >= text.len() { return end }
+    let half = after_units(text, at, room / 2, true)
+    let bytes = std.bytes.of_str(text)
+    for mark in ["\n\n", "\n", " "] {
+        if last_mark(bytes, std.bytes.of_str(mark), half, end) is .Some(i) { return i + mark.len() }
+    }
+    end
+}
+
+/// The last `mark` in `bytes` that starts at `from` or after and ends by `to`.
+fn last_mark(bytes: [u8], mark: [u8], from: u64, to: u64) -> Option<u64> {
+    let i = to
+    while i >= from + mark.len {
+        let start = i - mark.len
+        let same = true
+        for k in 0..mark.len { if bytes[start + k] != mark[k] { same = false } }
+        if same { return .Some(start) }
+        i -= 1
+    }
+    .None
+}
+
+/// A line that opens or closes a code block (CommonMark's: at most three
+/// spaces, three or more backticks or tildes, its info string after, with no
+/// backtick): its marks, and what follows them. One of more than 16 marks is
+/// no fence here, nor is one of backticks followed by another.
+fn fence_of(line: str) -> Option<(str, str)> {
+    let b = std.bytes.of_str(line)
+    let from = 0u64
+    while from < b.len() && from < 3 && b[from] == 32 { from += 1 }
+    if from >= b.len() || (b[from] != 96 && b[from] != 126) { return .None }
+    let to = from
+    while to < b.len() && to - from < 16 && b[to] == b[from] { to += 1 }
+    if to - from < 3 { return .None }
+    for i in to..b.len() { if b[i] == 96 { return .None } }
+    .Some((line[from..to].clone(), line[to..].clone()))
+}
+
+/// The code block open after `piece`'s lines, given the one open before.
+fn fenced(move before: Option<Fence>, piece: str) -> Option<Fence> {
+    let open = before
+    for line in lines(piece) {
+        let (marker, info) = fence_of(line) ?? continue
+        let said = app.trim(info)
+        let closes = match open {
+            .Some(o) => {
+                let same = std.bytes.of_str(marker)[0] == std.bytes.of_str(o.marker)[0]
+                if !(same && marker.len() >= o.marker.len() && said.is_empty()) { continue }
+                true
+            }
+            .None => false,
+        }
+        if closes { open = .None; continue }
+        let word = first_word(said)
+        let again = marker.clone()
+        if app.units(word) <= 32 { again.push(word) }
+        open = .Some(Fence { marker, again })
+    }
+    open
+}
+
+/// `s.split("\n")`.
+pub fn lines(s: str) -> Vec<str> {
+    let (out, from): (Vec<str>, u64) = ([], 0)
+    let b = std.bytes.of_str(s)
+    for i in 0..b.len() {
+        if b[i] == 10 {
+            out.push(s[from..i].clone())
+            from = i + 1
+        }
+    }
+    out.push(s[from..].clone())
+    out
+}
+
+/// `s.split(/\s/)[0]`.
+fn first_word(s: str) -> str {
+    let at = 0u64
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        if app.white(c.c) { break }
+        at += c.len
+    }
+    s[..at].clone()
+}
+
+/// `text` with each line outside its code blocks mapped by `f`: a reply's
+/// prose, as a messenger renders its Markdown (a code block's lines, and
+/// its fences, are its own).
+pub fn prose(text: str, f: |str| -> str) -> str {
+    let open: Option<Fence> = .None
+    let out: Vec<str> = []
+    for line in lines(text) {
+        let was = open.is_some()
+        open = fenced(move open, line)
+        out.push(if was || open.is_some() { line.clone() } else { f(line) })
+    }
+    app.joined(out, "\n")
+}

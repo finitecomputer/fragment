@@ -1,0 +1,95 @@
+/// App presentation commands. These are independent of publishing: an
+/// agent can reveal its app, then run icon generation as a background
+/// terminal task. No create or deploy waits for an image model.
+namespace fragment.cli.apps
+
+pub fn checked_title(title: str) -> str fails { fcli.Error } {
+    let title = base.trim(title)
+    if title.is_empty() || seq.chars(title).len() > fragment.proto.limits.TITLE_MAX_CHARS {
+        fail fragment.cli.usage("a name is 1 to ${fragment.proto.limits.TITLE_MAX_CHARS} characters")
+    }
+    title
+}
+
+pub fn default_title(name: str) -> str {
+    let label = if base.split_once(name, "--") is .Some((label, _)) { label } else { name.clone() }
+    let words = seq.chars(label.replace("-", " ").replace("_", " "))
+    let title = if words.is_empty() { "" } else { "${std.text.upper(seq.text(words[..1]))}${seq.text(words[1..])}" }
+    base.first_chars(title, fragment.proto.limits.TITLE_MAX_CHARS)
+}
+
+/// A local `fragment.json`'s title (a template's default, `fragment init`),
+/// retaining its operations, metadata and unknown fields.
+pub fn set_title(mut manifest: std.json.Value, title: str) fails { fcli.Error } {
+    if !(manifest.is_object()) { fail fcli.oops("fragment.json is not an object") }
+    if js.at(manifest, "meta").is_null() { js.put(mut manifest, "meta", js.obj([])) }
+    if !(js.at(manifest, "meta").is_object()) { fail fcli.oops("fragment.json's meta is not an object") }
+    js.set(mut manifest, ["meta", "title"], js.text(title))
+}
+
+/// A fragment's new name: its face's title, set at once, with no commit
+/// and no deploy (docs/api.md, "An agent's name and picture").
+pub fn rename(c: fragment.cli.api.Client, name: str, title: str) -> std.json.Value needs { fcli.All } fails { fcli.Error } {
+    let title = checked_title(title)?
+    let name = c.fragment(name)?
+    let face: fragment.proto.FaceChange = c.call_as(c.put_json("/api/f/$name/face", fragment.proto.FaceChange { title: .Some(title), ..std.Default.default() })?)?
+    js.obj([("name", js.of(name)), ("title", js.of(face.title))])
+}
+
+@derive(std.Json)
+priv struct MadeIcon {
+    /// What was drawn: the object the hint names, or the platform's choice.
+    priv subject: str,
+    priv candidates: Vec<Candidate>,
+    priv flaws: std.json.Value,
+}
+
+@derive(std.Json)
+priv struct Candidate { priv png: str }
+
+pub fn icon(c: fragment.cli.api.Client, command: commands.IconCmd, progress: bool) -> std.json.Value needs { fcli.All } fails { fcli.Error } {
+    match command {
+        .Generate { name, hint } => {
+            if (hint is .Some(h) && seq.chars(h).len() > 200) { fail fragment.cli.usage("an icon hint is at most 200 characters") }
+            let name = c.fragment(name)?
+            let path = "/api/f/$name/icon"
+            if progress { os.warn("Generating an icon for $name… (up to a minute)"); }
+            // The server bounds generation at a minute. Ordinary CLI calls
+            // time out at 30 s, which is too short for this one operation.
+            let made: MadeIcon = c.call_as(c.post_json_with_timeout("$path/make", js.obj([("hint", js.of(hint))]), os.secs(90))?)?
+            let first = (seq.first(made.candidates) ?? fail fcli.coded(
+                fragment.cli.api.Code.AppFailed,
+                "no usable icon was generated of ${base.quoted(made.subject)}; the existing icon is unchanged. Try another --hint (rejections: ${std.json.encode(js.sorted(made.flaws))})",
+            ))
+            // The API orders candidates best first. Only the chosen PNG
+            // crosses back; base64 is never printed into the transcript.
+            let bytes = base64.decode(first.png) catch { e => fail fcli.within(e, "the host's icon is not base64") }
+            let result = c.call(c.put_bytes(path, bytes)?)?
+            js.obj([
+                ("name", js.of(name)),
+                ("subject", js.of(made.subject)),
+                ("icon", js.of(js.at(result, "icon"))),
+                ("sha256", js.of(js.at(result, "sha256"))),
+                ("size", js.of(js.at(result, "size"))),
+            ])
+        }
+        .Set { name, file } => {
+            let bytes = files.read(file) catch { e => fail fcli.within(e, "reading $file") }
+            c.call(c.put_bytes("/api/f/$name/icon", bytes)?)?
+        }
+        .Remove { name } => c.call(c.delete("/api/f/$name/icon")?)?,
+    }
+}
+
+pub fn preview(c: fragment.cli.api.Client, name: str) -> std.json.Value needs { fcli.All } fails { fcli.Error } {
+    c.call(c.post_json("/api/f/$name/card", js.obj([]))?)?
+}
+
+pub fn address(c: fragment.cli.api.Client, name: str, label: Option<str>) -> std.json.Value needs { fcli.All } fails { fcli.Error } {
+    let path = "/api/f/$name/address"
+    match label {
+        .Some(label) => c.call(c.put_json(path, js.obj([("label", js.of(label))]))?)?,
+        .None => c.call(c.get(path)?)?,
+    }
+}
+

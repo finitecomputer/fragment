@@ -1,0 +1,665 @@
+namespace fragment.proto
+
+/// Goal: "Only you" (FIN-615, PR 16b's `job.read`, PR 18's label) is
+/// members only with no one else in it or invited. Method: each way
+/// past it, one at a time.
+test "only you is members only with no one else in or invited" {
+    let alone = Sharing { visibility: Visibility.Members, members: 3, guests: 0, invites: .Some(0), reach: false }
+    assert alone.only_you() // its owner and their own agents alone
+    assert !(Sharing { guests: 1, ..alone }).only_you() // someone else in it
+    assert !(Sharing { invites: .Some(1), ..alone }).only_you() // someone invited
+    assert !(Sharing { invites: .None, ..alone }).only_you() // a row from before invites were counted
+    assert !(Sharing { visibility: Visibility.Link, ..alone }).only_you() // its link opens it
+    assert !(Sharing { visibility: Visibility.Public, ..alone }).only_you() // public
+}
+
+/// Goal: a storage token says whether it writes, add-only. Method: a
+/// host before `?access=read` names no `write` (it minted writers'
+/// alone), a read token says false; `access` is read or left out.
+test "a storage token says whether it writes" {
+    let older: StorageToken = shape.decode(r#"{"token":"t","repo":"r","api":"https://a","expiresAt":1}"#)?
+    assert older.write // a host that names none minted a writer's
+    let read: StorageToken = shape.decode(r#"{"token":"t","repo":"r","api":"https://a","expiresAt":1,"write":false}"#)?
+    assert !read.write
+    assert js.at(shape.of(read), "write") == shape.of(false)
+    assert (try StorageAccess.parse(.None)) == .Ok(StorageAccess.Write)
+    assert (try StorageAccess.parse(.Some("read"))) == .Ok(StorageAccess.Read)
+    assert (try StorageAccess.parse(.Some("write"))).is_err() && (try StorageAccess.parse(.Some(""))).is_err()
+}
+
+/// Goal: a refresh reads again the ref its writer names, and an older
+/// writer's body (`{}`, none, or not JSON: the route read no body
+/// before) both. Method: each body, and a ref the platform does not pin.
+test "a refresh reads the ref it names or both" {
+    assert (try Refresh.refs_of(b"{\"ref\":\"main\"}")) == .Ok(["main"])
+    assert (try Refresh.refs_of(b"{\"ref\":\"live\"}")) == .Ok(["live"])
+    for older in [b"{}"[..], b"", b"not json", b"{\"other\":1}"] {
+        assert (try Refresh.refs_of(older)) == .Ok(["main", "live"]) // {older}
+    }
+    assert (try Refresh.refs_of(b"{\"ref\":\"dev\"}")).is_err()
+    let sent = shape.of(Refresh { moved: .Some("main") })
+    assert sent == js.obj([("ref", js.text("main"))]) // as a CLI sends it
+}
+
+/// Goal: the typed identity and sign-in reads the same JSON the
+/// registry and `GET /api/identities/me` carried before (T4: the wire
+/// is unchanged). Method: the literal old forms, decoded and encoded.
+test "identity and subject keep their wire form" {
+    let facts = r#"{"id":"npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6","kind":"agent","owner":"npub1paul"}"#
+    let who: Identity = shape.decode(facts)?
+    assert who.kind == IdentityKind.Agent
+    assert who.owner == .Some("npub1paul")
+    let bare: Identity = shape.decode(r#"{"id":"npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6","kind":"person"}"#)?
+    assert bare.owner == .None
+    assert (try shape.decode<Identity>(r#"{"id":"npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6","kind":"robot"}"#)).is_err() // an unknown kind is refused
+    for kind in [IdentityKind.Person, IdentityKind.Agent] {
+        assert IdentityKind.parse(kind.as_str()) == .Some(kind) // a kind's column reads back as itself
+    }
+    let subject = Subject { issuer: "workos:client_1", email: .None, linked_at: 7 }
+    assert shape.of(subject) == js.obj([("issuer", js.text("workos:client_1")), ("email", .Null), ("linkedAt", shape.of(7i64))])
+}
+
+test "names" {
+    assert valid_label("todo-1")
+    assert !valid_label("-todo")
+    assert !valid_label("todo-")
+    assert !valid_label("to--do")
+    assert !valid_label("Todo")
+    assert !valid_label("todo.paul")
+    assert valid_label(std.text.repeat("a", fragment.proto.limits.LABEL_MAX_BYTES))
+    assert !valid_label(std.text.repeat("a", fragment.proto.limits.LABEL_MAX_BYTES + 1))
+    assert valid_fragment_name("todo--k3x9")
+    assert valid_fragment_name("my-todo--k3x9")
+    assert split_fragment_name("my-todo--k3x9") == .Some(("my-todo", "k3x9"))
+    // a label is never a name, whatever it ends in
+    assert valid_label("reader-chat") && !valid_fragment_name("reader-chat")
+    for not in ["todo", "todo--", "--k3x9", "todo--k3x", "todo--k3x99", "todo--K3X9", "todo--k3l9", "todo--k3o9", "todo--k309", "todo--k319", "to--do--k3x9", "todo.paul", "todo-k3x9", "todo---k3x9"] {
+        assert !valid_fragment_name(not) // {not}
+    }
+    assert valid_branch("p5") && valid_branch("e2e") && valid_branch(std.text.repeat("b", 16)) && valid_branch("my-branch")
+    for not in ["", "-b", "b-", "b--c", "B", "b.c", std.text.repeat("b", 17)] {
+        assert !valid_branch(not) // {not}
+    }
+    let longest = "${std.text.repeat("a", fragment.proto.limits.LABEL_MAX_BYTES)}--k3x9"
+    assert valid_fragment_name(longest) && longest.len() == fragment.proto.limits.NAME_MAX_BYTES
+    // 20 bits, five a character: the same bits make the same name, and
+    // each character of the alphabet comes out of some bits
+    assert fragment_name("todo", [0, 0, 0]) == "todo--aaaa"
+    assert fragment_name("todo", [0x0f, 0xff, 0xff]) == "todo--9999"
+    assert fragment_name("todo", [1, 2, 3]) == fragment_name("todo", [1, 2, 3])
+    let made: sorted.Set<u8> = sorted.Set.new()
+    for b in 0u64..256 {
+        for c in std.bytes.of_str(fragment_name("t", [0, 0, b.to_u8()])[3..5]) {
+            let _ = made.insert(c)
+        }
+    }
+    assert made.len() == 32
+    assert valid_op_name("add_todo")
+    assert !valid_op_name("__mutate")
+    assert !valid_op_name("Add")
+    assert valid_op_id("turn-1:tool-0")
+    assert !valid_op_id("bad id")
+    assert !valid_op_id("")
+    assert valid_secret_name("OPENROUTER_API_KEY")
+    assert !valid_secret_name("lower")
+    assert !valid_secret_name("_X")
+    assert valid_repo_path("site/index.html")
+    assert !valid_repo_path("../x")
+    assert !valid_repo_path("/abs")
+    assert !valid_repo_path("a//b")
+    assert !valid_repo_path("a/./b")
+}
+
+/// Goal: a `RepoPath` is made only of a valid repo path, from a string
+/// or from JSON, and joining one never leaves its root. Method: each
+/// refused shape by `parse` and by serde, then `under` for good paths.
+test "repo path is made only of a valid path" {
+    for good in ["site/index.html", "a", ".gitignore", "notes/2026/x y.md", "ünï/çode.txt", "a/C:x", "ab:c", "1:x"] {
+        let p = RepoPath.parse(good)?
+        assert p.as_str() == good
+        assert shape.read<RepoPath>(shape.of(good))? == p
+        assert shape.of(p) == shape.of(good)
+    }
+    let long = std.text.repeat("a", fragment.proto.limits.PATH_MAX_BYTES + 1)
+    for bad in ["", "/tmp/x", "/", "../x", "a/../../x", "..", ".", "a/./b", "a//b", "a/", "a\\b", "..\\x", "a\nb", "a\0b", "C:/x", "c:x", "Z:", long] {
+        assert (try RepoPath.parse(bad)) == .Err(NotRepoPath { v0: "$bad" }) // {bad:?}
+        assert (try shape.read<RepoPath>(shape.of(bad))).is_err() // {bad:?} from JSON
+    }
+    assert (try RepoPath.parse(std.text.repeat("a", fragment.proto.limits.PATH_MAX_BYTES))).is_ok() // the longest is a path
+
+    let root = "/sync/folder"
+    assert RepoPath.parse("site/a.js")?.under(root) == ("/sync/folder/site/a.js")
+    assert RepoPath.parse(".gitignore")?.under(root) == ("/sync/folder/.gitignore")
+}
+
+/// Goal: a label of `label_room` bytes makes a host label of exactly
+/// 63, with or without a branch's mark; the mark takes from the room.
+/// Every deployment leaves `LABEL_ROOM_MIN_BYTES`, and a computer's
+/// host label fits under the longest branch's mark.
+test "a host label is one dns label" {
+    assert fragment.proto.limits.LABEL_ROOM_MIN_BYTES == 39
+    assert host_label("todo--k3x9", "") == .Some("todo--k3x9")
+    assert host_label("todo--k3x9", "--p5") == .Some("todo--k3x9--p5")
+    assert host_label("todo", "--p5") == .None
+    assert (label_room(""), label_room("--p5")) == (57, 53)
+    for mark in ["", "--b", "--p5", "--${std.text.repeat("b", fragment.proto.limits.BRANCH_MAX_BYTES)}"] {
+        let room = label_room(mark)
+        assert room >= fragment.proto.limits.LABEL_ROOM_MIN_BYTES // {mark}
+        let host = host_label(fragment_name(std.text.repeat("l", room), [1, 2, 3]), mark)
+        let host = base.must(host, "a name made has a host label")
+        assert host.len() == fragment.proto.limits.HOST_LABEL_MAX_BYTES // {mark}
+    }
+    for branch in 1..=fragment.proto.limits.BRANCH_MAX_BYTES {
+        let mark = "--${std.text.repeat("b", branch)}"
+        let computer = fragment.proto.computer.computer_label("computer:${std.text.repeat("0", 24)}")
+        let computer = base.must(computer, "a computer's id has a label")
+        assert computer.len() + mark.len() <= fragment.proto.limits.HOST_LABEL_MAX_BYTES // {computer}{mark}
+    }
+}
+
+test "stored names are the wire names" {
+    for k in [OpKind.Query, OpKind.Mutation, OpKind.Job] {
+        assert OpKind.parse(k.as_str()) == .Some(k)
+        assert shape.of(k) == js.text(k.as_str())
+    }
+    for on in [TriggerOn.Cron("0 9 * * *"), TriggerOn.Channel("inbox"), TriggerOn.Files("notes/**")] {
+        let (kind, target) = on.parts()
+        assert TriggerOn.from_parts(kind, "$target") == .Some(on.clone())
+        assert shape.of(on) == js.obj([(kind, shape.of(target))])
+    }
+    let installed = TriggerOn.Installed(true)
+    assert TriggerOn.from_parts("installed", "") == .Some(installed.clone())
+    assert shape.of(installed) == js.obj([("installed", js.yes(true))])
+    let woke = TriggerOn.Woke(true)
+    assert TriggerOn.from_parts("woke", "") == .Some(woke.clone())
+    assert shape.of(woke) == js.obj([("woke", js.yes(true))])
+    assert TriggerOn.from_parts("webhook", "x") == .None
+}
+
+test "kinds" {
+    assert valid_kind("said") && valid_kind("a.b_c-9") && valid_kind(std.text.repeat("k", 64))
+    assert !valid_kind("Said") && !valid_kind("9a") && !valid_kind("") && !valid_kind(std.text.repeat("k", 65)) && !valid_kind("k\u{e9}")
+}
+
+test "reserved names cover the app class handlers" {
+    // `constructor` once deployed as an operation the facet then refused
+    for name in ["constructor", "fetch", "alarm"] {
+        assert valid_op_name(name) && seq.has(RESERVED_OP_NAMES, name) // {name}
+    }
+}
+
+test "a record body passes through as stored" {
+    // keys out of order and a float's spelling: a parsed body would sort
+    // the keys and could respell the number; the stored text is kept
+    let stored = r#"{"z":1,"a":[1.50,"x"]}"#
+    let record = ChannelRecord {
+        channel: "room",
+        seq: 7,
+        at: 1,
+        principal: "platform",
+        author: .None,
+        kind: "said",
+        body: js.raw(stored.clone())?,
+        asker: .None,
+        schedule: .None,
+        mandate: .None,
+    }
+    let text = shape.text(record)
+    assert text == "{\"channel\":\"room\",\"seq\":7,\"at\":1,\"principal\":\"platform\",\"kind\":\"said\",\"body\":$stored}"
+}
+
+/// Goal: who wrote a record says itself on the wire, and an older or a
+/// newer reader is untouched (FIN-615). Method: a stamped record writes
+/// its author; one stored before the stamp writes none and reads back
+/// with none; one a newer platform names reads as `Other`; and the
+/// stored names are the wire's, `Other` never one of them.
+test "a record says who wrote it" {
+    let code: ChannelRecord = shape.decode(record(r#""author":"code","#))?
+    assert code.author == .Some(Author.Code)
+    assert shape.text(code) == r#"{"channel":"chat","seq":1,"at":1,"principal":"npub1ana","author":"code","kind":"message","body":{}}"#
+    let before: ChannelRecord = shape.decode(record(""))?
+    assert before.author == .None // a record stored before the stamp
+    assert shape.text(before) == record("") // reads and writes as it did
+    let newer: ChannelRecord = shape.decode(record(r#""author":"mandate","#))?
+    assert newer.author == .Some(Author.Other) // an author this build does not know
+    for author in [Author.Person, Author.Agent, Author.Code, Author.Platform, Author.Door] {
+        assert Author.parse(author.as_str()) == .Some(author)
+        assert shape.text(author) == "\"${author.as_str()}\"" // its stored name is its wire name
+    }
+    assert Author.parse(Author.Other.as_str()) == .None // `other` is never stored
+}
+
+/// A record on the wire, `author` its author's member or nothing.
+priv fn record(author: str) -> str {
+    "{\"channel\":\"chat\",\"seq\":1,\"at\":1,\"principal\":\"npub1ana\",$author\"kind\":\"message\",\"body\":{}}"
+}
+
+test "a channel without post reads and writes as before" {
+    // code stored before posts (the code row's JSON columns) decodes
+    let old: ChannelDecl = shape.decode(r#"{"read":"viewer"}"#)?
+    assert old == ChannelDecl { read: Role.Viewer, post: .None, signed_in: false, from: .None, listed: .None, newest: [] }
+    assert shape.text(old) == r#"{"read":"viewer"}"#
+    let postable = ChannelDecl { read: Role.Public, post: .Some(Role.Public), signed_in: true, from: .None, listed: .None, newest: [] }
+    assert shape.decode<ChannelDecl>(shape.text(postable))? == postable
+    let agents = ChannelDecl { read: Role.Viewer, post: .Some(Role.Editor), signed_in: false, from: .Some(IdentityKind.Agent), listed: .None, newest: [] }
+    assert shape.text(agents) == r#"{"read":"viewer","post":"editor","from":"agent"}"#
+    assert shape.decode<ChannelDecl>(shape.text(agents))? == agents // its posters' kind reads back
+    assert (try shape.decode<PostRecord>(r#"{"id":"a","body":1,"kind":"x"}"#)).is_err() // a post names only its id and body
+    assert (try shape.decode<PostRecord>(r#"{"id":"a"}"#)).is_err() // a post has a body
+}
+
+/// A channel's `listed` reads back as it was written, and says nothing
+/// when there is none; a listed record's fields go when there are none.
+test "a listed channel reads and writes" {
+    let listed = ListedDecl { kinds: ["turn.start", "turn.asked"], fields: ["asks"] }
+    let work = ChannelDecl { read: Role.Viewer, post: .Some(Role.Editor), signed_in: false, from: .Some(IdentityKind.Agent), listed: .Some(listed), newest: [] }
+    let text = shape.text(work)
+    assert text == r#"{"read":"viewer","post":"editor","from":"agent","listed":{"kinds":["turn.start","turn.asked"],"fields":["asks"]}}"#
+    assert shape.decode<ChannelDecl>(text)? == work
+    let bare: ListedDecl = shape.decode(r#"{"kinds":["a"]}"#)?
+    assert bare.fields.is_empty() && shape.text(bare) == r#"{"kinds":["a"]}"# // no fields: none written
+    assert (try shape.decode<ListedDecl>(r#"{"kinds":["a"],"what":1}"#)).is_err() // a listed names only kinds and fields
+    let record = ListedRecord { channel: "work", principal: "npub1x", kind: "turn.end", fields: std.Default.default(), at: 5 }
+    assert shape.text(record) == r#"{"channel":"work","principal":"npub1x","kind":"turn.end","at":5}"#
+}
+
+test "listed kinds and fields" {
+    assert valid_listed_kind("turn.prompt.closed") && valid_listed_kind("A-b_c.9") && valid_listed_kind(std.text.repeat("k", 64))
+    assert !valid_listed_kind("") && !valid_listed_kind(std.text.repeat("k", 65)) && !valid_listed_kind("turn start") && !valid_listed_kind("é")
+    assert valid_listed_field("asks") && valid_listed_field("a_1") && valid_listed_field(std.text.repeat("f", 32))
+    assert !valid_listed_field("") && !valid_listed_field("1a") && !valid_listed_field("a.b") && !valid_listed_field(std.text.repeat("f", 33))
+    assert !valid_listed_field("kind") // every listed record names its kind already
+}
+
+test "channel names" {
+    assert valid_channel_name("chat") && valid_channel_name("room-1") && valid_channel_name("a_b")
+    assert !valid_channel_name("Chat") && !valid_channel_name("1a") && !valid_channel_name("")
+}
+
+test "roles order weakest first" {
+    assert Role.Public < Role.Viewer && Role.Viewer < Role.Editor && Role.Editor < Role.Owner
+    for r in [Role.Public, Role.Viewer, Role.Editor, Role.Owner] {
+        assert Role.parse(r.as_str()) == .Some(r)
+        assert shape.of(r) == js.text(r.as_str())
+    }
+}
+
+test "canonical json sorts keys" {
+    let a: std.json.Value = shape.decode(r#"{"b":1,"a":{"d":2,"c":3}}"#)?
+    let b: std.json.Value = shape.decode(r#"{"a":{"c":3,"d":2},"b":1}"#)?
+    assert canonical_json(a) == canonical_json(b)
+    assert canonical_json(a) == r#"{"a":{"c":3,"d":2},"b":1}"#
+}
+
+/// JSON as a client may send it: the reserved key after another, which
+/// the parser keeps as an ordinary key (an object naming it first is
+/// serde_json's own form, refused or unwrapped as it is parsed).
+priv fn naming_it(before: str) -> std.json.Value {
+    base.sure(try js.parse("{\"text\":\"hi\",\"x\":[1,{\"$before\":1,\"$RESERVED_KEY\":2}]}"), "it is JSON")
+}
+
+/// `kept_raw` refuses what serde_json refuses: an object whose least
+/// key is `RESERVED_KEY` (`b` sorts after it, so it is written first),
+/// as `to_raw_value` does on the same value (the append's path). With a
+/// key that sorts before it (`!`), or none, both keep it. If serde_json
+/// renames its key or changes its rule, this fails.
+test "kept raw refuses what serde json refuses" {
+    let named = naming_it("b")
+    let why = base.refusal((try kept_raw(canonical_json(named))))
+    assert why.says.contains(RESERVED_KEY) // {why}
+    assert why.says.ends_with("(unsupported nesting of RawValue at line 1 column 22)") // {why}
+    assert (try kept_raw(shape.text(named))).is_err()
+    for kept in [naming_it("!"), js.obj([("text", js.text("hi")), ("n", js.list([shape.of(1i64), js.obj([("m", shape.of(2i64))])]))]), js.obj([("a", shape.of(RESERVED_KEY))])] {
+        let text = canonical_json(kept)
+        assert (try kept_raw(text)) == .Ok(text)
+        assert (try kept_raw(shape.text(kept))).is_ok()
+    }
+}
+
+/// A delivery is its documented shape: `type` beside the record, whose
+/// body passes as it was stored.
+test "a delivery is its documented shape" {
+    let wire = js.obj([
+        ("type", js.text("record")),
+        ("fragment", js.text("f")),
+        ("channel", js.text("chat")),
+        ("record", js.obj([
+            ("channel", js.text("chat")),
+            ("seq", shape.of(7i64)),
+            ("at", shape.of(1i64)),
+            ("principal", js.text("id:0123456789abcdef0123456789abcdef")),
+            ("kind", js.text("say")),
+            ("body", js.obj([("text", js.text("hi"))])),
+        ])),
+    ])
+    let record: ChannelRecord = shape.read(js.at(wire, "record").clone())?
+    let delivery = Delivery { kind: DeliveryType.Record, fragment: "f", channel: "chat", record }
+    assert shape.of(delivery) == wire
+}
+
+/// The contract states the step limit with the code's number (it said
+/// 100 while the code kept 256).
+test "the contract names the step limit" {
+    let api = std.text.join(EMBED_API_MD.split_whitespace(), " ")
+    let rule = "At most ${fragment.proto.limits.JOB_STEPS_MAX} steps (`limits::JOB_STEPS_MAX`"
+    assert api.contains(rule) // docs/api.md should say: {rule}
+}
+
+/// Goal: the list answers the cell builds through these types keep the
+/// wire form it built by hand (`json!`) before, the one docs/api.md
+/// names. Method: each type against that literal JSON.
+test "list answers keep their wire form" {
+    let listed = FragmentList { fragments: [ListedFragment { name: "notes-k3x9", role: Role.Owner, kind: FragmentKind.App, title: .None, picture: .None, agent_role: .None, agents: [], preview: .None, preview_at: .None, unread: 0, sharing: .None, archived: false, dock: true, pinned: false, microphone: false, chat_release: false, only_you: false, owned: false, listed: [] }], limits: .None }
+    assert value(listed) == js.obj([
+        ("fragments", js.list([js.obj([("name", js.text("notes-k3x9")), ("role", js.text("owner")), ("kind", js.text("app"))])])),
+    ])
+    // the limits a person's client checks its files against, when the platform names them
+    let limited = FragmentList { fragments: [], limits: .Some(UploadLimits { upload_max_bytes: fragment.proto.limits.UPLOAD_MAX_BYTES_DEFAULT, files_per_message: fragment.proto.limits.FILES_PER_MESSAGE, store_part_bytes: .None }) }
+    assert value(limited) == js.obj([
+        ("fragments", js.list([])),
+        ("limits", js.obj([("uploadMaxBytes", shape.of(fragment.proto.limits.UPLOAD_MAX_BYTES_DEFAULT)), ("filesPerMessage", shape.of(8i64))])),
+    ])
+    assert shape.read<FragmentList>(value(limited))? == limited
+    let with_store_parts = FragmentList { fragments: [], limits: .Some(UploadLimits { upload_max_bytes: fragment.proto.limits.BLOB_MAX_BYTES, files_per_message: fragment.proto.limits.FILES_PER_MESSAGE, store_part_bytes: .Some(fragment.proto.limits.UPLOAD_MAX_BYTES_DEFAULT) }) }
+    assert value(with_store_parts) == js.obj([
+        ("fragments", js.list([])),
+        ("limits", js.obj([
+            ("uploadMaxBytes", shape.of(fragment.proto.limits.BLOB_MAX_BYTES)),
+            ("filesPerMessage", shape.of(8i64)),
+            ("storePartBytes", shape.of(fragment.proto.limits.UPLOAD_MAX_BYTES_DEFAULT)),
+        ])),
+    ])
+    assert shape.read<FragmentList>(value(with_store_parts))? == with_store_parts
+    let sharing = Sharing { visibility: Visibility.Link, members: 3, guests: 1, invites: .Some(2), reach: false }
+    let listed = FragmentList {
+        fragments: [ListedFragment { name: "todo-k3x9", role: Role.Owner, kind: FragmentKind.Chat, title: .Some("Todo"), picture: .None, agent_role: .None, agents: ["npub1juniper"], preview: .Some("hi"), preview_at: .Some(1_760_000_000_000), unread: 3, sharing: .Some(sharing), archived: true, dock: true, pinned: false, microphone: false, chat_release: false, only_you: false, owned: false, listed: [ListedRecord { channel: "work", principal: "npub1juniper", kind: "turn.asked", fields: sorted.Map.of([("asks", "npub1me")]), at: 1_760_000_000_001 }] }],
+        limits: .None,
+    }
+    assert value(listed) == js.obj([
+            ("fragments", js.list([js.obj([
+                ("name", js.text("todo-k3x9")),
+                ("role", js.text("owner")),
+                ("kind", js.text("chat")),
+                ("title", js.text("Todo")),
+                ("agents", js.list([js.text("npub1juniper")])),
+                ("preview", js.text("hi")),
+                ("previewAt", shape.of(1_760_000_000_000i64)),
+                ("unread", shape.of(3i64)),
+                ("sharing", js.obj([("visibility", js.text("link")), ("members", shape.of(3i64)), ("guests", shape.of(1i64)), ("invites", shape.of(2i64))])),
+                ("archived", js.yes(true)),
+                ("listed", js.list([js.obj([
+                    ("channel", js.text("work")),
+                    ("principal", js.text("npub1juniper")),
+                    ("kind", js.text("turn.asked")),
+                    ("fields", js.obj([("asks", js.text("npub1me"))])),
+                    ("at", shape.of(1_760_000_000_001i64)),
+                ])])),
+            ])])),
+        ])
+    // a row not archived leaves the flag out, and reads back so
+    let read: ListedFragment = shape.read(js.obj([("name", js.text("notes-k3x9")), ("role", js.text("viewer"))]))?
+    assert read.kind == FragmentKind.App // a row that names no kind is an app's
+    assert !read.archived && read.unread == 0
+    // a row on the person's dock leaves the choice out, and one without
+    // it (from before it, or an older platform) reads back on it; one
+    // taken off says so, and reads back so (#587)
+    assert read.dock
+    let off = ListedFragment { dock: false, ..read.clone() }
+    assert value(off) == js.obj([
+        ("name", js.text("notes-k3x9")),
+        ("role", js.text("viewer")),
+        ("kind", js.text("app")),
+        ("dock", js.yes(false)),
+    ])
+    assert shape.read<ListedFragment>(value(off))? == off
+    // a row not pinned leaves the flag out, and one without it (an older
+    // platform's) reads back not pinned; one pinned says so (Paul, 2026-10-31)
+    assert !read.pinned
+    let pinned = ListedFragment { pinned: true, ..read.clone() }
+    assert value(pinned) == js.obj([
+        ("name", js.text("notes-k3x9")),
+        ("role", js.text("viewer")),
+        ("kind", js.text("app")),
+        ("pinned", js.yes(true)),
+    ])
+    assert shape.read<ListedFragment>(value(pinned))? == pinned
+    assert value(SetPinned { pinned: true }) == js.obj([("pinned", js.yes(true))])
+    assert value(Pinned { name: "notes-k3x9", pinned: false }) == js.obj([("name", js.text("notes-k3x9")), ("pinned", js.yes(false))])
+    for refused in [js.obj([]), js.obj([("pinned", js.text("yes"))]), js.obj([("pinned", .Null)])] {
+        assert (try shape.read<SetPinned>(refused.clone())).is_err() // {refused}
+    }
+    // the microphone, as pinned: left out while not lent
+    let lent = ListedFragment { microphone: true, ..read.clone() }
+    assert value(lent) == js.obj([
+        ("name", js.text("notes-k3x9")),
+        ("role", js.text("viewer")),
+        ("kind", js.text("app")),
+        ("microphone", js.yes(true)),
+    ])
+    let chat = ListedFragment { chat_release: true, ..read.clone() }
+    assert value(chat) == js.obj([
+        ("name", js.text("notes-k3x9")),
+        ("role", js.text("viewer")),
+        ("kind", js.text("app")),
+        ("chatRelease", js.yes(true)),
+    ])
+    assert !shape.read<ListedFragment>(value(read))?.chat_release
+    assert !shape.read<ListedFragment>(value(read))?.microphone
+    assert value(SetMicrophone { microphone: true }) == js.obj([("microphone", js.yes(true))])
+    assert (try shape.read<SetMicrophone>(js.obj([("microphone", js.text("yes"))]))).is_err()
+    assert value(SetDock { dock: false }) == js.obj([("dock", js.yes(false))])
+    assert value(Docked { name: "notes-k3x9", dock: true }) == js.obj([("name", js.text("notes-k3x9")), ("dock", js.yes(true))])
+    for refused in [js.obj([]), js.obj([("dock", js.text("no"))]), js.obj([("dock", .Null)])] {
+        assert (try shape.read<SetDock>(refused.clone())).is_err() // {refused}
+    }
+    // a row's sharing sent before invites were counted reads back
+    // without them: someone else may be invited, so the access view asks
+    let old: Sharing = shape.read(js.obj([("visibility", js.text("link")), ("members", shape.of(2i64)), ("guests", shape.of(0i64))]))?
+    assert old.invites.is_none() && old.with_others()
+    assert !(Sharing { invites: .Some(0), ..old }).with_others()
+    assert (Sharing { invites: .Some(1), ..old }).with_others()
+    assert (Sharing { guests: 1, invites: .Some(0), ..old }).with_others()
+    // FIN-352: beyond the people named in it is its link or public,
+    // never someone else in it or invited (2026-11-11); reach is sent
+    // only when true, and a row from before it reads none
+    let private = Sharing { visibility: Visibility.Members, members: 2, guests: 0, invites: .Some(0), reach: true }
+    assert !private.beyond()
+    assert value(private) == js.obj([
+        ("visibility", js.text("members")),
+        ("members", shape.of(2i64)),
+        ("guests", shape.of(0i64)),
+        ("invites", shape.of(0i64)),
+        ("reach", js.yes(true)),
+    ])
+    for named in [Sharing { guests: 1, members: 3, ..private }, Sharing { invites: .Some(1), ..private }, Sharing { invites: .None, ..private }] {
+        assert !named.beyond() // {named:?}
+    }
+    for shared in [Sharing { visibility: Visibility.Link, ..private }, Sharing { visibility: Visibility.Public, ..private }] {
+        assert shared.beyond() // {shared:?}
+    }
+    assert !old.reach && value(Sharing { reach: false, ..private }).get_view("reach").is_none()
+    // a chat and an agent are made members only; the rest by link
+    let members_only: Vec<Option<str>> = [.Some("chat"), .Some("agent"), .Some("sessions"), .Some("telegram"), .Some("simplex"), .Some("slack")]
+    assert members_only.map({ made => Visibility.made_from(made) }) == seq.repeat(Visibility.Members, 6)
+    let by_link: Vec<Option<str>> = [.None, .Some("todo"), .Some("brain"), .Some("blank"), .Some("skills")]
+    assert by_link.map({ made => Visibility.made_from(made) }) == seq.repeat(Visibility.Link, 5)
+    // a share is the person's and their agents' (Paul, 2026-10-13): no
+    // field says otherwise, and one that tries is refused
+    assert value(SetRole { role: Role.Editor }) == js.obj([("role", js.text("editor"))])
+    assert (try shape.read<SetRole>(js.obj([("role", js.text("viewer")), ("peopleOnly", js.yes(true))]))).is_err()
+    let found = SearchAnswer {
+        fragments: [],
+        messages: [MessageHit { fragment: "talk.ann", retained: false, channel: "chat", seq: 4, at: 1, snippet: "water the tomatoes" }],
+    }
+    assert value(found) == js.obj([
+            ("fragments", js.list([])),
+            ("messages", js.list([js.obj([
+                ("fragment", js.text("talk.ann")),
+                ("channel", js.text("chat")),
+                ("seq", shape.of(4i64)),
+                ("at", shape.of(1i64)),
+                ("snippet", js.text("water the tomatoes")),
+            ])])),
+        ])
+    let members = MemberList { members: [] }
+    assert value(members) == js.obj([("members", js.list([]))])
+    let invites = InviteList { invites: [] }
+    assert value(invites) == js.obj([("invites", js.list([]))])
+    let runs = RunList { runs: [], counts: sorted.Map.of([("held", 2)]), paused: ["digest"] }
+    assert value(runs) == js.obj([("runs", js.list([])), ("counts", js.obj([("held", shape.of(2i64))])), ("paused", js.list([js.text("digest")]))])
+    let page = ChannelPage { channel: "chat", records: [], next: 7, more: true }
+    assert value(page) == js.obj([("channel", js.text("chat")), ("records", js.list([])), ("next", shape.of(7i64)), ("more", js.yes(true))])
+    // an older release's page has no `more`: it reads as none said
+    let old: ChannelPage = shape.read(js.obj([("channel", js.text("chat")), ("records", js.list([])), ("next", shape.of(7i64))]))?
+    assert !old.more
+}
+
+priv fn value<T: shape.Serde>(v: T) -> std.json.Value {
+    shape.of(v)
+}
+
+/// Goal: a list from a newer platform, one of whose fragments is of a
+/// kind this build does not know (#587's), reads whole, so one new
+/// kind breaks no shipped client; the kinds it knows read and write as
+/// themselves; and the fallback is never a kind. Method: each known
+/// kind through serde and `as_str`/`parse`, both ways; a list, a search
+/// answer and an access view naming `site`; `Other` written, read
+/// back, and parsed as a manifest's kind.
+test "a kind this build does not know reads as other" {
+    for kind in [FragmentKind.App, FragmentKind.Chat, FragmentKind.Agent, FragmentKind.Brain, FragmentKind.Skills] {
+        let wire = shape.of(kind)
+        assert wire == js.text(kind.as_str()) // {kind:?} is written as its name
+        assert shape.read<FragmentKind>(wire)? == kind // {kind:?} reads back as itself
+        assert FragmentKind.parse(kind.as_str()) == .Some(kind) // a manifest may name {kind:?}
+    }
+    let rows = js.list([js.obj([
+        ("name", js.text("home--k3x9")),
+        ("role", js.text("owner")),
+        ("kind", js.text("site")),
+        ("title", js.text("Home")),
+        ("archived", js.yes(true)),
+    ]), js.obj([("name", js.text("todo--m4pq")), ("role", js.text("editor")), ("kind", js.text("chat"))])])
+    let list: FragmentList = shape.read(js.obj([("fragments", shape.of(rows))]))?
+    let read = list.fragments.map({ f => (f.name.clone(), f.kind, f.title.clone(), f.archived) })
+    assert read == [("home--k3x9", FragmentKind.Other, .Some("Home"), true), ("todo--m4pq", FragmentKind.Chat, .None, false)] // the row of a kind it does not know keeps the rest of itself
+    let found: SearchAnswer = shape.read(js.obj([("fragments", shape.of(rows)), ("messages", js.list([]))]))?
+    assert found.fragments.map({ f => f.kind }) == [FragmentKind.Other, FragmentKind.Chat]
+    let access: Access = shape.read(js.obj([("fragments", js.list([js.obj([("name", js.text("home--k3x9")), ("kind", js.text("site"))])]))]))?
+    assert access.fragments[0].kind == FragmentKind.Other
+    // the fallback is written as `other` alone, reads back as itself,
+    // and no manifest may name it, nor a kind this build does not know
+    assert shape.of(FragmentKind.Other) == js.text("other")
+    assert shape.read<FragmentKind>(js.text("other"))? == FragmentKind.Other
+    assert [FragmentKind.parse("other"), FragmentKind.parse("site"), FragmentKind.parse("App")] == [.None; 3]
+    // a kind that is no string is still refused
+    for bad in [shape.of(7i64), js.yes(true), .Null] {
+        assert (try shape.read<FragmentKind>(bad.clone())).is_err() // {bad} is no kind
+    }
+}
+
+/// A rotation answers in the contract's camelCase, like every answer.
+test "a rotation answers in camel case" {
+    let r = Rotated { inbox_token: "i", view_token: "v", rotated: ["view"] }
+    assert shape.of(r) == js.obj([("inboxToken", js.text("i")), ("viewToken", js.text("v")), ("rotated", js.list([js.text("view")]))])
+}
+
+/// Goal: a `via` a later release writes is read, listed and kept as
+/// written (a rollback's object, an older CLI). Method: a run whose via
+/// no release knows yet reads as `Unknown`, a trigger's, and writes
+/// back unchanged.
+test "a via from a later release reads as written" {
+    let future = Via.from_str("webhook")
+    assert future == Via.Unknown("webhook")
+    assert future.triggered() // a via this release does not know is a trigger's
+    let wire = js.obj([
+        ("id", shape.of(7i64)),
+        ("op", js.text("tick")),
+        ("via", js.text("webhook")),
+        ("principal", js.text("npub1x")),
+        ("status", js.text("succeeded")),
+        ("attempt", shape.of(1i64)),
+        ("depth", shape.of(0i64)),
+        ("createdAt", shape.of(1i64)),
+    ])
+    let run: Run = shape.read(wire.clone())?
+    assert run.via.as_str() == "webhook"
+    assert shape.of(run) == wire // and it lists as written
+}
+
+test "stored states read back as they serialize" {
+    for v in Via.KNOWN {
+        assert Via.from_str(v.as_str()) == v
+        assert shape.of(v) == js.text(v.as_str())
+    }
+    assert !Via.Call.triggered() && !Via.Job.triggered()
+    assert Via.Cron.triggered() && Via.Channel.triggered() && Via.Files.triggered() && Via.Installed.triggered() && Via.Woke.triggered()
+}
+
+/// Every refusal reason is on the wire as its snake_case name and reads
+/// back; a body names one only when it has one, and one a reader does
+/// not know (a newer platform's) reads as none, the body still read.
+test "refusal reasons serialize and are add only" {
+    let all = [
+        (Reason.TrialUnknown, "trial_unknown"),
+        (Reason.TrialEnded, "trial_ended"),
+        (Reason.TrialUsed, "trial_used"),
+        (Reason.TrialTaken, "trial_taken"),
+        (Reason.TrialNotHere, "trial_not_here"),
+        (Reason.NotSold, "not_sold"),
+        (Reason.StripeRefused, "stripe_refused"),
+        (Reason.HoldsSeat, "holds_seat"),
+        (Reason.OrgPays, "org_pays"),
+        (Reason.NoSeat, "no_seat"),
+        (Reason.NotPayer, "not_payer"),
+        (Reason.Pays, "pays"),
+        (Reason.LastAdmin, "last_admin"),
+        (Reason.StepDownFirst, "step_down_first"),
+        (Reason.PayerOnly, "payer_only"),
+        (Reason.Gone, "gone"),
+        (Reason.OrgNotPaying, "org_not_paying"),
+        (Reason.NotAdmin, "not_admin"),
+        (Reason.NotAnEmail, "not_an_email"),
+        (Reason.AlreadyOffered, "already_offered"),
+        (Reason.OrgFull, "org_full"),
+        (Reason.AdminsFull, "admins_full"),
+        (Reason.TooManyOffers, "too_many_offers"),
+        (Reason.OffersPerDay, "offers_per_day"),
+        (Reason.LastPaidSeat, "last_paid_seat"),
+        (Reason.PrivateWhileReaching, "private_while_reaching"),
+        (Reason.UnshareFirst, "unshare_first"),
+        (Reason.TrialSeatOfOne, "trial_seat_of_one"),
+        (Reason.PrepaidSeatsTaken, "prepaid_seats_taken"),
+        (Reason.MembersOnlyHere, "members_only_here"),
+    ]
+    assert all.len() == Reason.ALL.len() // every reason is named here
+    for (reason, wire) in all {
+        assert seq.has(Reason.ALL, reason)
+        assert shape.of(reason) == js.text(wire)
+        assert Reason.parse(wire) == .Some(reason)
+        let body = ErrorBody { error: ErrorCode.AlreadyExists, message: "m", reason: .Some(reason), retry_after_ms: .None }
+        let text = shape.text(body)
+        assert text == "{\"error\":\"already_exists\",\"message\":\"m\",\"reason\":\"$wire\"}"
+        assert shape.decode<ErrorBody>(text)? == body
+    }
+    let none = ErrorBody { error: ErrorCode.AlreadyExists, message: "m", reason: .None, retry_after_ms: .None }
+    assert shape.text(none) == r#"{"error":"already_exists","message":"m"}"# // no reason, no field
+    let newer: ErrorBody = shape.decode(r#"{"error":"already_exists","message":"m","reason":"one_from_later"}"#)?
+    assert newer == none // a reason this reader does not know reads as none
+}
+
+test "error codes serialize snake case" {
+    let body = ErrorBody { error: ErrorCode.ConflictingBody, message: "x", reason: .None, retry_after_ms: .None }
+    assert shape.text(body) == r#"{"error":"conflicting_body","message":"x"}"#
+    assert ErrorCode.ConflictingBody.status() == 409
+    assert shape.of(ErrorCode.Deploying) == shape.of("deploying")
+    assert ErrorCode.Deploying.status() == 503 // a deploy going out is tried again, as a 503 is
+}
+
+test "set schedule distinguishes omitted record from json null" {
+    let omitted: SetSchedule = shape.decode(r#"{"cron":"0 * * * *"}"#)?
+    assert omitted.record == .None
+    assert omitted.if_record == .None
+    let null_rec: SetSchedule = shape.decode(r#"{"record":null,"if_record":null}"#)?
+    assert null_rec.record == .Some(std.json.Value.Null)
+    assert null_rec.if_record == .Some(std.json.Value.Null)
+}

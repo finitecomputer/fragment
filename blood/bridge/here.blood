@@ -1,0 +1,128 @@
+/// What everything in the bridge that touches the machine needs, and what a
+/// `main` or a test provides for it: one name, so what it is made of can
+/// change in one place.
+namespace bridge
+
+/// The machine, tasks, and what the process keeps (its Rust statics).
+pub bundle All = { task.All, Kept, rusqlite.Raw }
+
+pub layer Host = { task.Host, Kept.Live, rusqlite.Raw }
+
+/// Rust's statics. Blood has none, so one value holds them all, made with
+/// the program's services: a test has its own, where Rust's tests shared
+/// their process's. Read it with `bridge.look`.
+pub struct State {
+    /// log.rs `QUIET`.
+    pub quiet: std.sync.Atomic<bool>,
+    /// net.rs `COUNTER`.
+    pub jitter: std.sync.Atomic<u64>,
+    /// scratch.rs `IN_USE`: files in use, by path, process-wide: each
+    /// `InUse` naming one counts.
+    pub in_use: std.sync.Mutex<sorted.Map<str, u64>>,
+    /// reach.rs `FAILURES`.
+    pub failures: std.sync.Mutex<fragment.bridge.reach.Failures>,
+    /// reach.rs `SAID`: the state last said (`state`'s query), and when (ms).
+    pub said: std.sync.Mutex<(str, i64)>,
+    /// disk.rs `SAID`.
+    pub disk_said: std.sync.Atomic<bool>,
+    /// runtime/cli.rs `TMP_SEQ`.
+    pub tmp_seq: std.sync.Atomic<u64>,
+    /// runtime/script.rs `AT_STOP`: the writes `at-stop` keeps for its
+    /// bridge's stop, at most `AT_STOP_MAX`.
+    pub at_stop: std.sync.Mutex<Vec<(str, str)>>,
+    /// runtime/script.rs `LINGER_S` and `LINGER_UNTIL`: how long
+    /// `linger-at-stop` keeps its bridge up past its disk's final flush, in
+    /// seconds (0: not asked), and when that ends, once its first exit path
+    /// reached it.
+    pub linger_s: std.sync.Atomic<u64>,
+    pub linger_until: std.sync.Mutex<Option<u64>>,
+    /// runtime/script.rs `DOORS`: the door keys `door link` made, by agent,
+    /// for the process's life.
+    pub doors: std.sync.Mutex<sorted.Map<str, fragment.bridge.simplex.door.Key>>,
+    /// simplex/run.rs `COPIES` and `LIFE`.
+    pub copies: std.sync.Atomic<u64>,
+    pub life: std.sync.Mutex<Option<u64>>,
+    /// simplex/run.rs `CORES`: every core's process the bridge runs, by pid,
+    /// from its spawn until it is reaped.
+    pub cores: std.sync.Mutex<sorted.Set<u32>>,
+    /// driver_errands.blood: how often the pool was found full.
+    pub pools_full: std.sync.Atomic<u64>,
+    /// The tests' `N`s: `unique`.
+    pub count: std.sync.Atomic<u64>,
+}
+
+pub shareable service Kept {
+    fn state() -> std.sync.Shared<State>
+}
+
+pub layer Kept.Live: Kept {
+    let s: std.sync.Shared<State> = State.new()
+    defer State.free(move s)
+    fn state() -> std.sync.Shared<State> { s.share() }
+}
+
+pub fn State.new() -> std.sync.Shared<State> {
+    std.sync.Shared.new(State {
+        quiet: std.sync.Atomic.new(false),
+        jitter: std.sync.Atomic.new(0x9e37_79b9_7f4a_7c15u64),
+        in_use: std.sync.Mutex.new(sorted.Map.new()),
+        failures: std.sync.Mutex.new(fragment.bridge.reach.Failures { failed: 0, lookups: 0, since: 0 }),
+        said: std.sync.Mutex.new(("", 0)),
+        disk_said: std.sync.Atomic.new(false),
+        tmp_seq: std.sync.Atomic.new(0u64),
+        at_stop: std.sync.Mutex.new([]),
+        linger_s: std.sync.Atomic.new(0u64),
+        linger_until: std.sync.Mutex.new(.None),
+        doors: std.sync.Mutex.new(sorted.Map.new()),
+        copies: std.sync.Atomic.new(0u64),
+        life: std.sync.Mutex.new(.None),
+        cores: std.sync.Mutex.new(sorted.Set.new()),
+        pools_full: std.sync.Atomic.new(0u64),
+        count: std.sync.Atomic.new(0u64),
+    })
+}
+
+priv fn State.free(move s: std.sync.Shared<State>) {
+    s.release_with({ move x =>
+        let State { quiet: _, jitter: _, in_use, failures, said, disk_said: _, tmp_seq: _, at_stop, linger_s: _, linger_until, doors, copies: _, life, cores, pools_full: _, count: _ } = move x
+        let _ = in_use.into_inner()
+        let _ = failures.into_inner()
+        let _ = said.into_inner()
+        let _ = at_stop.into_inner()
+        let _ = linger_until.into_inner()
+        let _ = doors.into_inner()
+        let _ = life.into_inner()
+        let _ = cores.into_inner()
+    })
+}
+
+/// The process's state, for one look.
+@inline pub fn look<R>(f: |State| -> R) -> R needs { Kept } {
+    let s = Kept.state()
+    let r = s.with({ x => f(x) })
+    State.free(move s)
+    r
+}
+
+/// At most `max` bytes of a file's start:
+/// `File::open(path).and_then(|f| f.take(max).read_to_end(…))`.
+pub fn read_first(path: str, max: u64) -> Vec<u8> needs { bridge.All } fails { os.Error } {
+    let f = files.open(path)?
+    let r = try f.read_most(max)
+    f.close()
+    r?
+}
+
+/// What tells one version of a file from the next: a rename makes a new
+/// inode, and a write in place a new length or time (`(ino, len, mtime,
+/// mtime_nsec)`).
+pub fn signed(m: files.Meta) -> (u64, u64, i64, i64) {
+    (m.ino, m.len, m.modified.div_floor(1_000_000_000), m.modified.rem_floor(1_000_000_000))
+}
+
+/// A number no other call in this process has had, for a test's own
+/// directory: its tests' states differ, so the clock is in it too.
+pub fn unique() -> u64 needs { bridge.All } {
+    let n = bridge.look({ s => s.count.fetch_add(1, .AcqRel) })
+    std.sys.Clock.now() * 16 + n % 16
+}

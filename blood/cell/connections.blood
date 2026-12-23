@@ -1,0 +1,985 @@
+/// A person's providers (decisions 22 and 37, docs/computers.md): every
+/// provider of the deployment's catalog (`FRAGMENT_PROVIDERS`), and the
+/// state of the person's credential at each. Their agents use them
+/// through their computer's swap (computer.rs).
+///
+/// - `GET /api/connections` → `Providers`: each provider, its kind, hosts,
+///   environment variables and (an operator key's) price, and its state: a
+///   connection `connected`, `needs_reauthorization` or `not_connected`,
+///   as WorkOS Pipes says of the account (its connected account: no token
+///   is minted to tell); an operator key `offered`; an own key `set` or
+///   `not_set`. Reading it tells the person's computer the connections'
+///   states, so a guest learns of a new connection at its next read, and
+///   reads their own keys from their Vault beside it.
+/// - `POST /api/connections/{provider}/authorize` → `{url}`: where the
+///   person's browser goes to connect a connection. Its own provider's code
+///   returns to Fragment; browser/session/provider binding is checked before
+///   exchanging it and importing tokens into Pipes (docs/pipes-browser-binding.md).
+///   Where the row takes several accounts (`accounts_max`), its body may
+///   ask for another (`{add: true}`) or one of theirs again (`{account}`).
+/// - `DELETE /api/connections/{provider}[?account=<id>]` → `{provider,
+///   state, revoked}`: a connection disconnected (one of several accounts,
+///   by its id; with several, one must be named). Its grant is revoked at
+///   the provider where its row names a `revoke` endpoint (with a token
+///   Pipes mints for it), then its account is deleted at Pipes, which ends
+///   every swap of it; `revoked` says whether the provider confirmed. The
+///   person's computer is told at once. Before anything goes, the registry
+///   fences the account: no connect begun before the disconnect connects
+///   it after (a 429 while one is importing).
+/// - `PUT /api/connections/{provider}/key {key}` and `DELETE …/key`: the
+///   person's own key for an `own` provider, kept sealed in their Vault
+///   (vault.rs; M16), which their computers' swaps ask for it. The body is
+///   passed on as it came, and the Vault checks it.
+/// - An own key whose row has a sign-in (`oauth`) is connected from
+///   settings instead, never pasted (Paul, 2026-10-08;
+///   `fragment_core::own_signin`): `POST …/authorize`, from the shell's
+///   session, begins it (their Vault keeps its nonce and verifier, and a
+///   cookie binds the nonce to their browser) and answers the provider's
+///   page, and `GET /api/connections/{provider}/callback?code=&state=`,
+///   where the provider sends their browser back, finishes it only in that
+///   browser (`auth::trip_bound`), signed in as them: it exchanges the code
+///   for their key and has their own Vault seal it. Disconnecting is
+///   `DELETE …/key`; the key itself is revoked at the provider (its
+///   `manage` page).
+namespace fragment.cell.connections
+
+/// The WorkOS user the person signed in as, which their connections are.
+pub fn workos_user(env: worker.Env, cfg: fragment.cell.config.Config, who: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let issuer = fragment.cell.keys.workos(env, cfg)?.issuer()
+    fragment.cell.ask_registry<fragment.cell.registry.calls.SubjectAnswer, fragment.cell.registry.calls.SubjectOf>(env, fragment.cell.registry.calls.SubjectOf { identity: who.clone(), issuer })?.subject
+}
+
+/// What a WorkOS user's account stands fenced at by their disconnects
+/// (registry/object/connection_signin.rs `fence_connection`): providers whole,
+/// and single accounts of several, by identifier. Pipes' word is not
+/// taken for them until a connect of theirs is known to import again.
+priv fn fenced_at<C: fragment.cell.config.Connecting>(env: worker.Env, cfg: C, user: str) -> fragment.cell.registry.calls.FencedProviders needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let issuer = fragment.cell.keys.workos(env, cfg)?.issuer()
+    fragment.cell.ask_registry<fragment.cell.registry.calls.FencedProviders, fragment.cell.registry.calls.ConnectionFences>(env, fragment.cell.registry.calls.ConnectionFences { issuer, subject: user.clone() })?
+}
+
+/// A person's listed accounts at each connection provider together with
+/// their owner-chosen nicknames and per-provider defaults (from Registry).
+@derive(Default)
+pub struct ListedAccounts {
+    pub accounts: sorted.Map<str, Vec<fragment.core.connection_accounts.PipesAccount>>,
+    pub nicknames: sorted.Map<(str, str), str>,
+    pub defaults: sorted.Map<str, str>,
+}
+
+/// Each connection's state for `person` (as Pipes says, or their Vault
+/// where the deployment keeps tokens there: `custody`; with no token,
+/// save one their disconnect fences: not connected, Pipes not asked),
+/// whose WorkOS user `user` finds (`workos_user`, or the one their computer
+/// keeps), asked only when the catalog has a connection: connected while
+/// any of their accounts there is. One account a provider is its
+/// compatibility connection, asked of Pipes alone; where the row takes
+/// several (`accounts_max`), Pipes' plural list is read once for all of
+/// them, and an account a disconnect fences is not theirs.
+/// `accounts`, when asked for, gets each one's accounts as Pipes describes
+/// them (`keys::PipesAccount`: id, label and the scopes each was granted;
+/// several oldest first) plus owner-chosen nicknames and defaults, from the
+/// same answers. (One function, not a second beside it: each is
+/// instantiated once per caller's future, and the cell's Wasm has a budget.)
+pub fn connection_states<C: fragment.cell.config.Connecting>(env: worker.Env, cfg: C, person: str, user: () -> Result<Option<str>, fragment.cell.error.CellError> from {}, mut out: ListedAccounts) -> sorted.Map<str, fragment.proto.computer.ProviderState> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let connections: Vec<fragment.core.catalog.Provider> = seq.keep(cfg.catalog().providers(), { p => p.kind == fragment.proto.computer.ProviderKind.Connection })
+    let states: sorted.Map<str, fragment.proto.computer.ProviderState> = sorted.Map.new()
+    if connections.is_empty() {
+        return states
+    }
+    let user = user()?
+    let api = cfg.workos()?.api
+    let fenced = match user {
+        .Some(u) => fenced_at(env, cfg, u)?,
+        .None => fragment.cell.registry.calls.FencedProviders.default(),
+    }
+    let several = connections.any({ p => p.several() })
+    let plural = match user {
+        .Some(u) if several => Option.Some(fragment.cell.custody.accounts(env, cfg, api, fragment.cell.custody.Whose { person: person.clone(), user: u.clone() })?),
+        _ => Option<std.json.Value>.None,
+    }
+    for n in fenced.nicknames {
+        out.nicknames.insert((n.provider.clone(), n.account.clone()), n.nickname.clone())
+    }
+    for d in fenced.defaults {
+        out.defaults.insert(d.provider.clone(), d.account.clone())
+    }
+    // at most `catalog::PROVIDERS_MAX` providers, one question each
+    for p in connections {
+        let provider = p.name
+        // disconnected, and no connect known to have imported since:
+        // whatever Pipes holds (an import landed late) is not theirs
+        let whole = fenced.providers.any({ f => f == provider })
+        let held: Vec<fragment.core.connection_accounts.PipesAccount> = match (user, plural) {
+            (.None, _) => [],
+            // of several, marked, so a disconnect that did not finish is
+            // theirs to ask again (`accounts::fenced`)
+            (.Some(_), .Some(list)) if p.several() => {
+                let theirs = fragment.core.connection_accounts.listed(list, provider) catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, e.says) }
+                let here: Vec<str> = fenced.accounts.filter({ f => f.provider == provider }).map({ f => f.identifier.clone() })
+                fragment.core.connection_accounts.fenced(theirs, whole, here)
+            }
+            (.Some(_), _) if whole => [],
+            (.Some(u), _) => {
+                let a = fragment.cell.custody.state(env, cfg, api, provider, fragment.cell.custody.Whose { person: person.clone(), user: u.clone() })?
+                if a.state != fragment.proto.computer.ProviderState.NotConnected { [a] } else { [] }
+            }
+        }
+        states.insert("$provider", fragment.core.connection_accounts.state_of(held))
+        out.accounts.insert("$provider", held)
+    }
+    states
+}
+
+/// What a person's computer holds of their accounts (`connection_states`'
+/// `accounts`) to choose one for a swap and describe each to its guest:
+/// each of a connection's that takes several, in order (computer/object.rs `connection_token`).
+pub fn held_of<C: fragment.cell.config.Connecting>(cfg: C, listed: ListedAccounts) -> sorted.Map<str, Vec<fragment.core.connection_accounts.Held>> {
+    let out: sorted.Map<str, Vec<fragment.core.connection_accounts.Held>> = sorted.Map.new()
+    for (p, l) in listed.accounts.entries_view() {
+        let .Some(row) = cfg.catalog().get(p).filter({ r => r.several() }) else { continue }
+        let nicks: Vec<(str, str)> = seq.filter_map(listed.nicknames.entries_view(), { n =>
+            let ((prov, aid), nick) = n
+            if prov == p { .Some((aid.clone(), nick.clone())) } else { .None }
+        })
+        out.insert(p.clone(), fragment.core.connection_accounts.held_with(l, nicks, listed.defaults.get(p), row.connection_oauth))
+    }
+    out
+}
+
+/// `provider`'s accounts of the person signed in as `who`, as their list
+/// names them (`connection_states`), those they disconnected marked.
+priv fn accounts_of(env: worker.Env, cfg: fragment.cell.config.Config, who: str, provider: str) -> Vec<fragment.core.connection_accounts.PipesAccount> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let listed = ListedAccounts.default()
+    connection_states(env, cfg, who, { => try workos_user(env, cfg, who) }, mut listed)?
+    (listed.accounts.remove(provider) ?? std.Default.default())
+}
+
+/// What a disconnect of one of a person's several accounts takes away.
+priv enum Going {
+    /// An account Pipes holds, fenced or not (a disconnect asked again
+    /// finishes what the one before did not), and how many others of
+    /// theirs are there.
+    Held(fragment.core.connection_accounts.PipesAccount, u64),
+    /// One a disconnect of theirs fenced, which Pipes deleted already: what
+    /// is left is telling their computer.
+    Deleted(str),
+    /// None: they have none there.
+    Nothing,
+}
+
+/// The account a disconnect at `provider` takes away: the one `named` (its
+/// id), only ever one of the person's own, as their list names it, fenced
+/// or not, or as their own disconnect of it recorded it once Pipes deleted
+/// it (an account with no identifier too); naming none, the one they have
+/// (with several, they name it).
+priv fn going(env: worker.Env, cfg: fragment.cell.config.Config, who: str, provider: str, named: Option<str>) -> Going needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let theirs = accounts_of(env, cfg, who, provider)?
+    let .Some(id) = named else {
+        let visible: Vec<fragment.core.connection_accounts.PipesAccount> = theirs.filter({ a => !a.fenced })
+        return match visible.len() {
+            0 => Going.Nothing,
+            1 => Going.Held(visible[0].clone(), 0),
+            _ => {
+                let named: Vec<str> = (visible.map({ a => "${(a.id ?? "")} (${(a.label ?? "no name")})" }))
+                fail fragment.cell.error.CellError.invalid("you have ${visible.len()} $provider accounts connected: name the one to disconnect, ?account=<id> (yours: ${std.text.join(named, ", ")})")
+            }
+        }
+    }
+    if theirs.find({ a => a.id is .Some(its) && its == id }) is .Some(a) {
+        return Going.Held(a.clone(), theirs.filter({ x => !x.fenced && x.id != a.id }).len())
+    }
+    let issuer = fragment.cell.keys.workos(env, cfg)?.issuer()
+    let asked = fragment.cell.registry.calls.Disconnected { identity: who.clone(), issuer, provider: "$provider", account: "$id" }
+    let deleted = fragment.cell.ask_registry<fragment.cell.registry.calls.WasDisconnected, fragment.cell.registry.calls.Disconnected>(env, asked)?.disconnected
+    match deleted {
+        true => Going.Deleted("$id"),
+        false => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no $provider account ${base.quoted(id)} of yours: GET /api/connections lists them"),
+    }
+}
+
+/// `name`'s row, or that this deployment offers none by it, and which it does.
+priv fn provider_of(cfg: fragment.cell.config.Config, name: str) -> fragment.core.catalog.Provider fails { fragment.cell.error.CellError } {
+    cfg.providers.get(name) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no provider ${base.quoted(name)} here (this deployment offers ${base.quoted_all(seq.map(cfg.providers.providers(), { p => p.name.clone() }))})")
+}
+
+pub fn route(req: worker.Request, env: worker.Env, url: std.url.Url, signed: fragment.cell.routed.Signed, method: worker.Method, rest: [str], body: [u8]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if signed.identity.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "connections are a person's: their agents use them through their computer")
+    }
+    let who = signed.identity.id
+    let cfg = fragment.cell.config.Config.from_env(env)
+    match (method.clone(), routes.of(rest)) {
+        (.Get, .End) => {
+            let listed = ListedAccounts.default()
+            let states = connection_states(env, cfg, who, { => try workos_user(env, cfg, who) }, mut listed)?
+            // each of the person's computers keeps them, for its guest's
+            // next read (their own, and each agent's own); one not made yet
+            // has nothing to tell
+            let told = fragment.cell.computer.calls.OwnKeys { connections: .Some(states), accounts: .Some(held_of(cfg, listed)) }
+            // their own keys are their Vault's, read once each computer has
+            // handed over any it kept (its answer: those it still owes), so
+            // one handed meanwhile by another touch is read too (Codex,
+            // #1345); with the hand-over gone, the two may be asked at once
+            let own = told_computers(env, who, told)?
+            let states = (told.connections ?? std.Default.default())
+            own.append_cloned(fragment.cell.vault.names(env, who, [])?.v1)
+            let providers = seq.map(cfg.providers.providers(), { p => viewed(cfg, p, listed, states, own) })
+            fragment.cell.json_response.json_response(fragment.proto.computer.Providers { providers })?
+        }
+        (.Post, .At(provider, .At("authorize", .End))) => {
+            let p = provider_of(cfg, provider)?
+            if p.kind == fragment.proto.computer.ProviderKind.Own && p.oauth is .Some(o) {
+                // its round trip is bound to a browser, so it begins in one:
+                // the shell's, signed in by its session (a key's answer would
+                // set its cookie in no browser)
+                if signed.key.is_some() {
+                    fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "$provider is connected from settings, in a browser signed in to the platform")
+                }
+                return sign_in(env, cfg, url, who, provider, o)?
+            }
+            if p.kind != fragment.proto.computer.ProviderKind.Connection {
+                fail fragment.cell.error.CellError.invalid("$provider is no connection: it is a key, which is not authorized through WorkOS")
+            }
+            if signed.key.is_some() {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "connect from settings in a browser signed in to the platform")
+            }
+            let o = (p.connection_oauth ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotConnected, "browser-bound authorization is not configured for this connection"))
+            reachable(cfg, o.authorize)?
+            reachable(cfg, o.exchange)?
+            let session = (fragment.cell.auth.platform_session_token(req, url)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "sign in before connecting"))
+            let asked: std.json.Value = if body.all({ c => std.text.is_ascii_space(c) }) { std.json.Value.Null } else { js.parse_bytes(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") } }
+            let (intent, access) = fragment.core.connection_accounts.Intent.asked(asked) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+            // an access its row offers: read only is none where the provider
+            // has no read-only scope (the account's own permissions are the limit)
+            let grant = (o.access.of(access) ?? fail match access {
+                .Read => fragment.cell.error.CellError.invalid("$provider offers read and write alone: its provider has no read-only access, so what your agents may do is what the account you sign in as may (connect it with {\"access\": \"write\"})"),
+                .Write => fragment.cell.error.CellError.invalid("$provider is read only (connect it with {\"access\": \"read\"})"),
+            })
+            if intent != fragment.core.connection_accounts.Intent.Connect {
+                if !p.several() {
+                    fail fragment.cell.error.CellError.invalid("$provider connects one account here: connect it with no body")
+                }
+                // said before the provider's page: the callback checks again
+                let theirs: Vec<fragment.core.connection_accounts.PipesAccount> = accounts_of(env, cfg, who, provider)?.filter({ a => !a.fenced })
+                match intent {
+                    .Add if theirs.len() >= p.accounts_max().to_u64() => {
+                        fail fragment.cell.error.CellError.invalid("you have ${theirs.len()} $provider accounts connected, the most this platform connects: disconnect one to add another")
+                    }
+                    .Reconnect(id) => {
+                        if !theirs.any({ a => a.id is .Some(its) && its == id }) {
+                            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no $provider account ${base.quoted(id)} of yours: GET /api/connections lists them")
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let begun = fragment.cell.ask_registry<fragment.cell.registry.calls.ConnectionBegun, fragment.cell.registry.calls.BeginConnection>(env, fragment.cell.registry.calls.BeginConnection { session, provider: "$provider", intent, access })?
+            if !fragment.core.roundtrip.valid_state(begun.state) || !fragment.core.own_signin.valid_token(begun.challenge) { fail fragment.cell.error.CellError.host("invalid connection challenge") }
+            let callback = cfg.connection_callback(provider)
+            let state = if callback.shared {
+                return_ticket(env, callback.uri, begun.state)?
+            } else {
+                begun.state.clone()
+            }
+            let to = fragment.core.connection_signin.authorize_url(o, grant, callback.uri, begun.challenge, state)
+            let resp = fragment.cell.json_response.json_response(js.obj([("provider", shape.of(provider)), ("url", shape.of(to))]))?
+            resp.headers_mut().append("set-cookie", fragment.cell.auth.Jar.Own.begun(fragment.core.roundtrip.Trip.Connection, begun.state, url)) catch { e => fail e.cell() }
+            resp
+        }
+        (.Delete, .At(provider, .End)) => {
+            let p = provider_of(cfg, provider)?
+            match p.kind {
+                .Connection => {}
+                .Own => fail fragment.cell.error.CellError.invalid("$provider is no connection to disconnect: your own key is removed with DELETE /api/connections/$provider/key"),
+                .Operator => fail fragment.cell.error.CellError.invalid("$provider is no connection to disconnect: it is the platform's key, not yours"),
+            }
+            // which of several accounts: the one named, or the one there is
+            let named = fragment.cell.auth.query(url, "account")
+            if named.is_some() && !p.several() {
+                fail fragment.cell.error.CellError.invalid("$provider connects one account here: disconnect it with no account named")
+            }
+            // of several: the one going (asked again, still the person's
+            // once fenced, or deleted at Pipes), and their others there
+            let going: Option<Going> = match p.several() {
+                true => .Some(going(env, cfg, who, provider, named)?),
+                false => .None,
+            }
+            // first, no connect begun before this one connects it after:
+            // the registry ends those pending and cancels those exchanging
+            // (429 while one imports), and names the person's WorkOS user;
+            // of several, it fences that account alone for good
+            let issuer = fragment.cell.keys.workos(env, cfg)?.issuer()
+            let lasting = match going {
+                .Some(.Held(a, others)) => fragment.core.connection_accounts.lasting(.Some(a.clone()), others),
+                // its fence stands already
+                .Some(.Deleted(_)) => fragment.core.connection_accounts.Lasting.Nothing,
+                .Some(.Nothing) | .None => fragment.core.connection_accounts.Lasting.Provider,
+            }
+            let id: Option<str> = match going {
+                .Some(.Held(a, _)) => a.id.clone(),
+                .Some(.Deleted(id)) => Option.Some(id.clone()),
+                .Some(.Nothing) | .None => .None,
+            }
+            // of several, the account it takes is recorded by its id, its
+            // fence or none, so a disconnect asked again finishes
+            let fence = fragment.cell.registry.calls.FenceConnection { identity: who.clone(), issuer, provider: "$provider", lasting, account: id.clone() }
+            let user = fragment.cell.ask_registry<fragment.cell.registry.calls.SubjectAnswer, fragment.cell.registry.calls.FenceConnection>(env, fence)?.subject
+            // each step may be asked again: a token Pipes no longer gives
+            // revokes nothing, and an account it no longer holds is deleted
+            let revoked = match (user, going) {
+                (.Some(u), .Some(.Held(_, _)) | .None) => disconnect(env, cfg, provider, p.connection_oauth, fragment.cell.custody.Whose { person: who.clone(), user: u.clone() }, id)?,
+                _ => false,
+            }
+            let states = disconnected_told(env, cfg, who, provider, user)?
+            let state = (states.get_view(provider) ?? fragment.proto.computer.ProviderState.NotConnected)
+            fragment.cell.json_response.json_response(js.obj([("provider", shape.of(provider)), ("account", shape.of(id)), ("state", shape.of(state)), ("revoked", shape.of(revoked))]))?
+        }
+        (.Put, .At(provider, .At("accounts", .At(account, .End)))) => {
+            let p = provider_of(cfg, provider)?
+            if p.kind != fragment.proto.computer.ProviderKind.Connection || !p.several() {
+                fail fragment.cell.error.CellError.invalid("$provider is no connection here that takes several accounts")
+            }
+            if !fragment.core.connection_accounts.valid_account_id(account) {
+                fail fragment.cell.error.CellError.invalid("an account is its id, as GET /api/connections lists it")
+            }
+            let asked: std.json.Value = js.parse_bytes(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            let pref = fragment.core.connection_accounts.PrefAsk.parse(asked) catch { e => fail fragment.cell.error.CellError.invalid(e.says) }
+            let user = (workos_user(env, cfg, who)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no $provider account ${base.quoted(account)} of yours"))
+            let theirs = accounts_of(env, cfg, who, provider)?
+            if !theirs.any({ a => !a.fenced && a.id is .Some(its) && its == account }) {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no $provider account ${base.quoted(account)} of yours: GET /api/connections lists them")
+            }
+            let issuer = fragment.cell.keys.workos(env, cfg)?.issuer()
+            let nickname = match pref.nickname {
+                .Some(.Some(nick)) => fragment.cell.registry.calls.NicknameOp.Set(nick),
+                .Some(.None) => fragment.cell.registry.calls.NicknameOp.Clear,
+                .None => fragment.cell.registry.calls.NicknameOp.Keep,
+            }
+            let set = fragment.cell.registry.calls.SetConnectionAccountPref {
+                issuer,
+                subject: user.clone(),
+                provider: "${(provider)}",
+                account: "${(account)}",
+                nickname,
+                default: pref.default,
+            }
+            fragment.cell.ask_registry<fragment.cell.registry.calls.OkAnswer, fragment.cell.registry.calls.SetConnectionAccountPref>(env, set)?
+            // tell the person's computer immediately so guests learn of the new nickname/default
+            let _ = try disconnected_told(env, cfg, who, provider, .Some(user))
+            fragment.cell.json_response.json_response(js.obj([("provider", shape.of(provider)), ("account", shape.of(account)), ("ok", js.yes(true))]))?
+        }
+        (.Put | .Delete, .At(provider, .At("key", .End))) => {
+            // one offered here; the Vault checks it is an own key's, and the key
+            provider_of(cfg, provider)?
+            // a refusal never quotes the body: it may be the key itself, sent bare
+            let put: Option<fragment.cell.vault.OwnPut> = match method == worker.Method.Put {
+                true => .Some(fragment.cell.vault.OwnPut { key: fragment.core.own_signin.key_put(body) catch { e => fail fragment.cell.error.CellError.invalid(e.says) } }),
+                false => .None,
+            }
+            let answer = fragment.cell.vault.own_put(env, who, provider, put)?
+            own_changed(env, who)
+            fragment.cell.json_response.json_bytes(answer)?
+        }
+        (m, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $m /api/connections/${std.text.join(rest.to_vec(), "/")}"),
+    }
+}
+
+/// `p` as `GET /api/connections` shows it: its state (`states`, or `own` for
+/// a key of the person's own) and what is `listed` of their accounts there.
+priv fn viewed(cfg: fragment.cell.config.Config, p: fragment.core.catalog.Provider, listed: ListedAccounts, states: sorted.Map<str, fragment.proto.computer.ProviderState>, own: [str]) -> fragment.proto.computer.ProviderView {
+    let held: Vec<fragment.core.connection_accounts.PipesAccount> = listed.accounts.get(p.name) ?? []
+    let account = fragment.core.connection_accounts.default_of_with(held, listed.defaults.get(p.name))
+    let def_id = account.clone().and_then({ move a => a.id.clone() })
+    fragment.proto.computer.ProviderView {
+        provider: p.name.clone(),
+        name: p.title(),
+        kind: p.kind,
+        state: match p.kind {
+            .Connection => states.get(p.name) ?? fragment.proto.computer.ProviderState.NotConnected,
+            .Operator => fragment.proto.computer.ProviderState.Offered,
+            .Own => if own.any({ o => o == p.name }) { fragment.proto.computer.ProviderState.Set } else { fragment.proto.computer.ProviderState.NotSet },
+        },
+        hosts: p.hosts.clone(),
+        env: p.env.clone(),
+        price: p.price.map({ move pr => fragment.proto.computer.ProviderPrice { micros: pr.micros, per: pr.per } }),
+        sign_in: p.oauth.clone().map({ move o => fragment.proto.computer.ProviderSignIn { manage: o.manage.clone() } }),
+        models: p.models.clone().map({ move m => seq.map(m.offer, { o => fragment.proto.computer.ProviderModel { id: o.id.clone(), name: o.name.clone() } }) }),
+        // the default account's, of several
+        account: account.clone().and_then({ move a => a.label.clone() }),
+        granted: account.clone().and_then({ move a => a.scopes.clone() }),
+        missing: account.clone().and_then({ move a => missing(p.connection_oauth, a) }),
+        access: account.and_then({ move a => access(p.connection_oauth, a) }),
+        accesses: p.connection_oauth.clone().map({ move o => o.access.offered() }),
+        install: p.connection_oauth.clone().and_then({ move o => fragment.core.connection_signin.install_url(o) }),
+        note: p.note.clone(),
+        scope_names: base.then(!p.scope_names.is_empty(), { => p.scope_names.clone() }),
+        accounts: base.then(p.several(), { => seq.filter_map(held, { a => viewed_account(p, a, listed, def_id) }) }),
+        accounts_max: base.then(p.several(), { => p.accounts_max() }),
+        // as the ledger charges its calls (none for another kind)
+        charged: cfg.book.key_charge(p.name).map({ move pair => let (micros, per) = pair; fragment.proto.computer.ProviderPrice { micros, per } }),
+    }
+}
+
+/// `a`, one of several accounts at `p`, as it is shown; none with no id.
+priv fn viewed_account(p: fragment.core.catalog.Provider, a: fragment.core.connection_accounts.PipesAccount, listed: ListedAccounts, def_id: Option<str>) -> Option<fragment.proto.computer.ConnectionAccount> {
+    let id = a.id.clone()?
+    .Some(fragment.proto.computer.ConnectionAccount {
+        id: id.clone(),
+        account: a.label.clone(),
+        nickname: if a.fenced { .None } else { listed.nicknames.get((p.name.clone(), id.clone())) },
+        default: !a.fenced && def_id == .Some(id),
+        state: a.state,
+        granted: if a.fenced { .None } else { a.scopes.clone() },
+        missing: if a.fenced { .None } else { missing(p.connection_oauth, a) },
+        access: if a.fenced { .None } else { access(p.connection_oauth, a) },
+        disconnecting: a.fenced,
+    })
+}
+
+/// Whether the cell may send a person's browser, or a code, to `url`:
+/// https, or a local fleet's fake where its egress may reach local
+/// addresses (the catalog takes loopback http only for them).
+priv fn reachable(cfg: fragment.cell.config.Config, url: str) fails { fragment.cell.error.CellError } {
+    if url.starts_with("https://") || cfg.egress_local {
+        return
+    }
+    fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.HostFailed, "$url is a local fleet's, and this one's egress may not reach local addresses")
+}
+
+/// What `account`'s grant lets its agents do (`connection_signin::access_of`;
+/// none said where Pipes names no scopes, or the row has no authorization).
+priv fn access(o: Option<fragment.core.catalog.ConnectionOAuth>, account: fragment.core.connection_accounts.PipesAccount) -> Option<fragment.proto.computer.ConnectionAccess> {
+    fragment.core.connection_signin.access_of(o.clone()?, account.scopes.clone()?)
+}
+
+/// What `account`'s access asks for that the person did not allow it (none
+/// said where Pipes names no scopes, or the row asks for none): of read and
+/// write where the row names it alone.
+priv fn missing(o: Option<fragment.core.catalog.ConnectionOAuth>, account: fragment.core.connection_accounts.PipesAccount) -> Option<Vec<str>> {
+    let o = o.clone()?
+    let granted = account.scopes.clone()?
+    let asked = access(.Some(o.clone()), account).and_then({ move a => o.access.of(a) })
+    let grant = base.either(base.either(asked, o.access.write.clone()), o.access.read.clone())?
+    .Some(fragment.core.connection_signin.missing(grant.scopes, granted))
+}
+
+/// The named service binding fixes this preview's identity independently
+/// of the browser. A failed registration never falls back to another URI.
+priv fn return_ticket(env: worker.Env, uri: str, state: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let relay = env.service("PREVIEW_CALLBACKS") catch { _ => fail fragment.cell.error.CellError.host("could not register the preview connection callback") }
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Post)
+    init.with_body(.Some(worker.JsValue.from_str(state)))
+    let response = relay.fetch_request(worker.Request.new_with_init(uri, init) catch { e => fail e.cell() }) catch { _ => fail fragment.cell.error.CellError.host("could not register the preview connection callback") }
+    if response.status_code() != 200 { fail fragment.cell.error.CellError.host("could not register the preview connection callback") }
+    let ticket = response.text() catch { _ => fail fragment.cell.error.CellError.host("could not register the preview connection callback") }
+    if !fragment.core.roundtrip.valid_state(ticket) || ticket == state { fail fragment.cell.error.CellError.host("could not register the preview connection callback") }
+    ticket
+}
+
+/// Where the provider sends the person's browser back.
+pub fn callback_url<C: fragment.cell.config.Connecting>(cfg: C, provider: str) -> str {
+    "${cfg.platform()}/api/connections/$provider/callback"
+}
+
+/// `whose` connection to `provider` taken away (of several, the account
+/// `account` names): its grant revoked at the provider first, while Pipes
+/// still holds a token for it (`o.revoke`; a failure there is logged and
+/// the account goes anyway: the person asked for their agents to lose it),
+/// then its account deleted at Pipes, which ends every swap of it; held in
+/// their Vault, the Vault does both (vault/held.rs `held_end`). Answers
+/// whether the provider confirmed the revoke.
+priv fn disconnect(env: worker.Env, cfg: fragment.cell.config.Config, provider: str, o: Option<fragment.core.catalog.ConnectionOAuth>, whose: fragment.cell.custody.Whose, account: Option<str>) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if fragment.cell.custody.in_vaults(cfg)? {
+        return fragment.cell.vault.held.end(env, whose.person, provider, account)?
+    }
+    let user = whose.user
+    let api = cfg.workos()?.api
+    let revoked = match o.clone().and_then({ move o => o.revoke }) {
+        .Some(revoke) => match (try revoke_grant(env, cfg, api, provider, user, account, revoke)) {
+            .Ok(r) => r,
+            .Err(e) => {
+                worker.console_error(shape.text(js.obj([("connection-disconnect", shape.of(provider)), ("not-revoked", shape.of(e.code))])))
+                false
+            }
+        },
+        .None => false,
+    }
+    fragment.cell.keys.pipes_delete(env, api, provider, user, account)?
+    revoked
+}
+
+/// The wipe of `person`'s connections (wipe.rs, its `connections` step;
+/// FIN-588; `fragment_core::wipe_connections`): each account Pipes holds
+/// for their WorkOS user at each connection of the catalog, by its id, its
+/// grant revoked at its provider (where its row names `revoke`), that kept,
+/// and only then deleted at Pipes (`wipe_connections::end_account`). The
+/// registry is asked first, which fences every connection of theirs (none
+/// imports after, and none whose import's outcome is unknown is still
+/// held: 429 until then, and this call lists again), and again once Pipes
+/// listed their accounts, so only a list made while the wipe stood at
+/// this step is acted on (a call that stalled past the wipe's end never
+/// reaches the next person's accounts). A revoke that failed keeps its
+/// account, counted, and the step not done; past its tries it is given
+/// up. Each account begins before `deadline`, but the call's first,
+/// which begins however slowly Pipes listed (`end_account`'s `first`);
+/// one cut after its revoke resumes at its delete.
+pub fn wipe(env: worker.Env, cfg: fragment.cell.config.Config, person: str, deadline: i64) -> fragment.core.wipe_connections.Wiped needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let out = fragment.core.wipe_connections.Wiped.default()
+    let connections: Vec<fragment.core.catalog.Provider> = seq.keep(cfg.providers.providers(), { p => p.kind == fragment.proto.computer.ProviderKind.Connection })
+    if connections.is_empty() {
+        return out
+    }
+    // held in their Vault (FIN-883): what its wipe set aside (the ledger's
+    // step, before this one), each ended as one at Pipes is
+    let held = fragment.cell.custody.in_vaults(cfg)?
+    let issuer = fragment.cell.keys.workos(env, cfg)?.issuer()
+    let ask = fragment.cell.registry.calls.WipeConnections { identity: "$person", issuer }
+    let subject = fragment.cell.ask_registry<fragment.cell.registry.calls.WipeConnectionsFenced, fragment.cell.registry.calls.WipeConnections>(env, ask)?.subject
+    let user = match (subject, held) {
+        (.Some(u), _) => u,
+        // Pipes keeps a WorkOS user's: none, nothing there
+        (.None, false) => return out,
+        // a Vault keeps a person's, whoever they signed in as
+        (.None, true) => "",
+    }
+    let api = cfg.workos()?.api
+    let answer = match held {
+        true => {
+            let names: Vec<str> = connections.map({ p => p.name.clone() })
+            fragment.cell.routed.ask_object(env, "VAULT", person, "wipe/held/list", names)?
+        }
+        false => fragment.cell.keys.pipes_accounts(env, api, user)?,
+    }
+    let again = fragment.cell.ask_registry<fragment.cell.registry.calls.WipeConnectionsFenced, fragment.cell.registry.calls.WipeConnections>(env, ask)?
+    if !held && again.subject != .Some(user.clone()) {
+        fail fragment.cell.error.CellError.host("the WorkOS user of $person changed while their wipe listed their connections")
+    }
+    let vendor = WipeVendor { env, cfg: cfg.clone(), api, person: person.clone(), user, held }
+    let failed = worker.RefCell.new(Option<fragment.cell.error.CellError>.None)
+    // bounded: at most `catalog::PROVIDERS_MAX` providers, `catalog::ACCOUNTS_MAX` accounts each
+    for p in connections {
+        let ids = fragment.core.wipe_connections.listed(answer, p.name) catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, e.says) }
+        let revokes = (p.connection_oauth is .Some(o) && o.revoke.is_some())
+        for id in ids {
+            let before = kept(again.failures, p.name, id)?
+            // a delete's or a note's own refusal, its code with it
+            let first = out.none_yet()
+            let ended = provide { Wiping(vendor, failed) } { try fragment.core.wipe_connections.end_account(p.name, id, revokes, before, deadline, first) }
+            let ending = match ended {
+                .Ok(ending) => ending,
+                .Err(e) => fail failed.replace(.None) ?? e.cell(),
+            }
+            match ending {
+                // the vendor's words, never: its code alone is ours
+                .Kept { tries, .. } => worker.console_error(shape.text(js.obj([
+                    ("wipe-connection", shape.of(p.name)),
+                    ("account", shape.of(id)),
+                    ("not-revoked", js.yes(true)),
+                    ("tries", shape.of(tries)),
+                ]))),
+                .Deleted { given_up: .Some(_) } => worker.console_error(shape.text(js.obj([("wipe-connection", shape.of(p.name)), ("account", shape.of(id)), ("given-up", js.yes(true))]))),
+                .Deleted { given_up: .None } | .Cut => {}
+            }
+            let cut = ending == fragment.core.wipe_connections.Ending.Cut
+            out.add(p.name, id, ending)
+            if cut {
+                return out
+            }
+        }
+    }
+    out
+}
+
+/// What the registry kept of the account `id` at `provider`, of its `failures`.
+priv fn kept(failures: [fragment.cell.registry.calls.WipeRevokeFailures], provider: str, id: str) -> fragment.core.wipe_connections.Kept fails { fragment.cell.error.CellError } {
+    match seq.find(failures, { f => f.provider == provider && f.account == id }) {
+        .None => fragment.core.wipe_connections.Kept.default(),
+        .Some(f) => fragment.core.wipe_connections.Kept { failures: fragment.core.wipe_connections.Failures { tries: f.tries, first_ms: .Some(f.first_ms) }, ended: fragment.core.wipe_connections.Ended.of_code(f.ended) catch { e => fail fragment.cell.error.CellError.host("$e") } },
+    }
+}
+
+/// A wipe's calls for one person's accounts (`wipe_connections::Vendor`):
+/// Pipes' vend and delete by the account's id alone (`held`: their Vault's,
+/// of what its wipe set aside, the vend its refresh token), the provider's
+/// revoke at its row's `revoke` (`keys::connection_revoke_answer`), and the
+/// registry's record of each (`calls::WipeRevokeNoted`).
+priv struct WipeVendor {
+    priv env: worker.Env,
+    priv cfg: fragment.cell.config.Config,
+    priv api: str,
+    priv person: str,
+    priv user: str,
+    priv held: bool,
+}
+
+/// `me` as the `Vendor` an account is ended over. A service's functions fail
+/// with `base.Oops` alone: a refusal of `delete` or `note` (Rust's
+/// `type Error = CellError`) is left whole in `failed`, for `wipe` to fail with.
+priv layer Wiping(me: WipeVendor, failed: worker.RefCell<Option<fragment.cell.error.CellError>>): fragment.core.wipe_connections.Vendor needs { worker.Host } {
+    fn now() -> i64 { fragment.cell.js.now_ms() }
+    fn vend(provider: str, id: str) -> (u16, std.json.Value) fails { base.Oops } { me.vend(provider, id)? }
+    fn revoke(provider: str, token: str) -> (u16, std.json.Value) fails { base.Oops } { me.revoke(provider, token)? }
+    fn delete(provider: str, id: str) fails { base.Oops } {
+        me.delete(provider, id) catch { e => fail refused(failed, e) }
+    }
+    fn note(provider: str, id: str, note: fragment.core.wipe_connections.Note) -> u32 fails { base.Oops } {
+        me.note(provider, id, note) catch { e => fail refused(failed, e) }
+    }
+}
+
+/// `e`, left in `failed`: its words, for the call that ends here.
+priv fn refused(failed: worker.RefCell<Option<fragment.cell.error.CellError>>, e: fragment.cell.error.CellError) -> base.Oops needs { worker.Host } {
+    failed.set(.Some(e.clone()))
+    base.oops(e.message())
+}
+
+priv fn WipeVendor.vend(me: WipeVendor, provider: str, id: str) -> (u16, std.json.Value) needs { worker.Host } fails { base.Oops } {
+    if me.held {
+        let answer: std.json.Value = fragment.cell.routed.ask_object(me.env, "VAULT", me.person, "wipe/held/token/$provider", id) catch { e => fail base.oops(e.message()) }
+        return (200, answer)
+    }
+    fragment.cell.keys.pipes_token(me.env, me.api, provider, me.user, .Some(id.clone())) catch { e => fail base.oops(e.message()) }
+}
+
+priv fn WipeVendor.revoke(me: WipeVendor, provider: str, token: str) -> (u16, std.json.Value) needs { worker.Host } fails { base.Oops } {
+    let revoke = (me.cfg.providers.get(provider).and_then({ move p => p.connection_oauth }).and_then({ move o => o.revoke }) ?? fail base.oops("$provider names no revoke"))
+    reachable(me.cfg, revoke) catch { e => fail base.oops(e.message()) }
+    fragment.cell.keys.connection_revoke_answer(me.env, provider, revoke, fragment.core.connection_signin.revoke_form(token)) catch { e => fail base.oops(e.message()) }
+}
+
+priv fn WipeVendor.delete(me: WipeVendor, provider: str, id: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.held {
+        let _: std.json.Value = fragment.cell.routed.ask_object(me.env, "VAULT", me.person, "wipe/held/delete/$provider", id)?
+        return
+    }
+    fragment.cell.keys.pipes_delete(me.env, me.api, provider, me.user, .Some(id.clone()))?
+}
+
+priv fn WipeVendor.note(me: WipeVendor, provider: str, id: str, note: fragment.core.wipe_connections.Note) -> u32 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let ended: Option<i64> = match note {
+        .Failed => .None,
+        .Ended(e) => .Some(fragment.core.wipe_connections.Ended.code(.Some(e))),
+    }
+    let ask = fragment.cell.registry.calls.WipeRevokeNoted { identity: "${me.person}", provider: "$provider", account: "$id", ended }
+    fragment.cell.ask_registry<fragment.cell.registry.calls.WipeRevokeFailures, fragment.cell.registry.calls.WipeRevokeNoted>(me.env, ask)?.tries
+}
+
+/// The grant behind `user`'s account at `provider` (of several, the one
+/// `account` names), revoked with an access token Pipes mints for it (one
+/// Pipes refuses, the account inactive or gone, has no grant left to
+/// revoke here), its client authenticating as its row says
+/// (`keys::connection_revoke`).
+priv fn revoke_grant(env: worker.Env, cfg: fragment.cell.config.Config, api: str, provider: str, user: str, account: Option<str>, revoke: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    reachable(cfg, revoke)?
+    let (status, answer) = fragment.cell.keys.pipes_token(env, api, provider, user, account)?
+    let minted = if status == 200 && js.at(answer, "active") == js.yes(true) { js.at(js.at(answer, "access_token"), "access_token").as_str() } else { Option<str>.None }
+    let .Some(token) = minted.filter({ t => !t.is_empty() }) else {
+        return false
+    }
+    fragment.cell.keys.connection_revoke(env, provider, revoke, fragment.core.connection_signin.revoke_form(token))?
+}
+
+/// Each of the person's computers told their connections' states after a
+/// disconnect, so its guest is given that one no more at its next read and
+/// its swaps refuse it at once (they go by these states: computer.rs
+/// `connection_token`), rather than once its states age out. A computer
+/// not made yet has no guest. One not told is the disconnect's failure,
+/// which the person asks again (each step of it may be asked twice).
+/// Answers the states it told.
+priv fn disconnected_told(env: worker.Env, cfg: fragment.cell.config.Config, person: str, provider: str, user: Option<str>) -> sorted.Map<str, fragment.proto.computer.ProviderState> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let listed = ListedAccounts.default()
+    let states = connection_states(env, cfg, person, { => Result<Option<str>, fragment.cell.error.CellError>.Ok(user.clone()) }, mut listed)?
+    let told = fragment.cell.computer.calls.OwnKeys { connections: .Some(states), accounts: .Some(held_of(cfg, listed)) }
+    match (try told_computers(env, person, told)) {
+        .Ok(_) => (told.connections ?? std.Default.default()),
+        .Err(e) => {
+            worker.console_error(shape.text(js.obj([("connection-disconnect", shape.of(provider)), ("computer-not-told", shape.of(e.code))])))
+            fail fragment.cell.error.CellError.new(e.code, "$provider is disconnected, but your computer could not be told yet: disconnect again (${e.message()})")
+        }
+    }
+}
+
+/// Tells each of `who`'s computers their connections' states (`told`, as
+/// `computer/own-keys` takes them), all at once: one not made has nothing
+/// to tell. Answers the own keys any kept from before the move (M16) and
+/// could not hand to their Vault, still owed (their own computer's alone).
+priv fn told_computers(env: worker.Env, who: str, told: fragment.cell.computer.calls.OwnKeys) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let computers = fragment.cell.computer.theirs(env, who)?
+    let asked = worker.join_all(computers, { c => try fragment.cell.computer.call<fragment.cell.computer.calls.Owed, fragment.cell.computer.calls.OwnKeys>(env, c, told) })
+    let owed = []
+    for answer in asked {
+        match answer {
+            .Ok(keys) => owed.append_cloned(keys.providers),
+            .Err(e) if e.code == fragment.proto.ErrorCode.NotFound => {}
+            .Err(e) => fail e.clone(),
+        }
+    }
+    owed
+}
+
+/// Each of the person's computers told their connections changed after a sign-in
+/// connected one (`computer::connections_changed`): it forgets the states
+/// it kept, and its guest reads its view again, those states read from
+/// where they are kept (a read of them that fails makes the view partial,
+/// which its guest reads again). So its guest has the connection at once,
+/// and no copy of the states read here can land after a disconnect's.
+/// Logged, never failed: the connection is made.
+priv fn connected_told(req: worker.Request, env: worker.Env, url: std.url.Url) needs { worker.Host } {
+    match (try fragment.cell.auth.platform_session(req, env, url)) {
+        .Ok(.Some((_, live))) => fragment.cell.computer.each_connections_changed(env, live.identity.id),
+        .Ok(.None) => {}
+        .Err(e) => worker.console_error("${shape.text(js.obj([("connection-sign-in", js.text("connected")), ("computer-not-told", shape.of(e.code))]))}"),
+    }
+}
+
+/// Their own keys changed (M16: their Vault's): their open pages read
+/// their computer again, whose agents' models may change, and so does its
+/// guest. Logged, never failed.
+priv fn own_changed(env: worker.Env, person: str) needs { worker.Host } {
+    if (try fragment.cell.principal.ask<fragment.cell.error.Nothing, fragment.cell.principal.calls.Changed>(env, person, fragment.cell.principal.calls.Changed {})) is .Err(e) {
+        worker.console_error(shape.text(js.obj([("own-key", js.text("changed")), ("told", js.text("owner")), ("error", shape.of(e.code))])))
+    }
+    fragment.cell.computer.each_view_changed(env, person, "own-key")
+}
+
+/// A sign-in to `provider`'s own key, begun: the person's Vault keeps
+/// its nonce and verifier, and the nonce, the round trip's state, is bound
+/// to their browser (`auth::Jar::begun`); answers the provider's page.
+priv fn sign_in(env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, person: str, provider: str, o: fragment.core.catalog.KeyOAuth) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    reachable(cfg, o.authorize)?
+    let fragment.cell.vault.Begun { v0: nonce, v1: challenge } = fragment.cell.vault.sign_in(env, person, provider)?
+    if !fragment.core.roundtrip.valid_state(nonce) || !fragment.core.own_signin.valid_token(challenge) {
+        fail fragment.cell.error.CellError.host("the Vault began a sign-in with no nonce")
+    }
+    let to = fragment.core.own_signin.authorize_url(o, callback_url(cfg, provider), challenge, nonce)
+    let resp = fragment.cell.json_response.json_response(js.obj([("provider", shape.of(provider)), ("url", shape.of(to))]))?
+    resp.headers_mut().append("set-cookie", fragment.cell.auth.Jar.Own.begun(fragment.core.roundtrip.Trip.OwnKey, nonce, url)) catch { e => fail e.cell() }
+    resp
+}
+
+/// Why an own-key sign-in did not finish. Each is a page that says what to
+/// do, shown at a URL that holds no code (`?refused=<word>`): the callback
+/// answers a refusal with a redirect there, so the provider's code (unspent,
+/// when the browser was not the one that began it) leaves the address bar
+/// and the history.
+@derive(Copy, Eq)
+priv enum Unfinished {
+    /// This browser did not begin it (no cookie, or another sign-in's), or
+    /// began it too long ago, or began another since.
+    NotBegunHere,
+    /// No one is signed in to the platform here.
+    SignedOut,
+    /// The provider sent no code back: the person declined, or it failed.
+    Declined,
+    /// The person's computer has no such sign-in under way: finished
+    /// already, expired, made for another provider, or never theirs.
+    NotUnderWay,
+    /// The provider refused the code (a 4xx): expired, or spent.
+    CodeRefused,
+    /// A connection's provider granted nothing its row asks for beyond
+    /// signing in: the person unticked everything else.
+    NoScopes,
+    /// Another account, refused by Pipes: it connects one account a person
+    /// for now (404 `multiple_connections_unavailable`). Nothing imported.
+    OneAccount,
+    /// Another account, past the row's `accounts_max` or Pipes' limit.
+    /// Nothing imported.
+    AccountLimit,
+    /// Of several accounts, an earlier connect there may still land (its
+    /// outcome unknown). Nothing imported.
+    Finishing,
+    /// The provider failed, or answered no key.
+    NoKey,
+}
+
+priv const Unfinished.ALL: [Unfinished; 10] = [
+    Unfinished.NotBegunHere,
+    Unfinished.SignedOut,
+    Unfinished.Declined,
+    Unfinished.NotUnderWay,
+    Unfinished.CodeRefused,
+    Unfinished.NoScopes,
+    Unfinished.OneAccount,
+    Unfinished.AccountLimit,
+    Unfinished.Finishing,
+    Unfinished.NoKey,
+]
+
+/// Its word in the clean URL.
+priv fn Unfinished.word(move me: Unfinished) -> str {
+    match me {
+        .NotBegunHere => "elsewhere",
+        .SignedOut => "signed-out",
+        .Declined => "declined",
+        .NotUnderWay => "not-under-way",
+        .CodeRefused => "code-refused",
+        .NoScopes => "no-scopes",
+        .OneAccount => "one-account",
+        .AccountLimit => "account-limit",
+        .Finishing => "finishing",
+        .NoKey => "no-key",
+    }
+}
+
+priv fn Unfinished.parse(word: str) -> Option<Unfinished> {
+    seq.find(Unfinished.ALL, { u => u.word() == word })
+}
+
+/// What its page says, of `provider` (its name for people: `named`).
+priv fn Unfinished.message(move me: Unfinished, provider: str) -> str {
+    let says = match me {
+        .NotBegunHere => "This sign-in did not begin in this browser, or began too long ago, or another began since: connect again from settings.",
+        .SignedOut => "You are signed out here: sign in, then connect again from settings.",
+        .Declined => "The provider sent no key back (declined, or it failed): connect again from settings if you meant to.",
+        .NotUnderWay => "This sign-in is not one under way for you (finished already, or expired): connect again from settings.",
+        .CodeRefused => "The provider refused the sign-in's code (expired, or used): connect again from settings.",
+        .NoScopes => "You allowed nothing your agents could use, only who you are, so nothing was connected: connect again from settings and leave at least one permission ticked.",
+        .OneAccount => {
+            return "This platform can connect one ${named(provider)} account for now, and you have one connected, so nothing was added. To use another, disconnect the one you have in settings, then connect again."
+        }
+        .AccountLimit => return "You have connected as many ${named(provider)} accounts as this platform allows, so nothing was added: disconnect one in settings to add another.",
+        .Finishing => return "An earlier connect of a ${named(provider)} account may still be finishing, so nothing was connected: connect again from settings in a minute.",
+        .NoKey => "The provider gave no key back: connect again from settings.",
+    }
+    "$says"
+}
+
+/// A provider's name for people, as settings writes it: its first letter
+/// upper case (`google` is Google).
+priv fn named(provider: str) -> str {
+    let first = base.first_chars(provider, 1)
+    "${std.text.ascii_upper_str(first)}${provider[first.len()..]}"
+}
+
+/// `GET /api/connections/{provider}/callback?code=&state=` on the
+/// platform's host: the person's browser, back from the provider's page.
+/// It finishes only the sign-in this browser began (its cookie holds the
+/// state: `auth::trip_bound`), and only for the person signed in here: the
+/// Vault is theirs (`vault::SignedIn::of`), never one a URL names, so
+/// a sign-in someone else began and sent them seals nothing anywhere. The
+/// code is exchanged for their key, which their Vault seals; a page
+/// says so. A refusal at the provider (the person declined: no code) or
+/// here is a 303 to `?refused=<word>`, a page that says what to do;
+/// nothing is set.
+pub fn callback(req: worker.Request, env: worker.Env, url: std.url.Url, provider: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cfg = fragment.cell.config.Config.from_env(env)
+    if !cfg.is_platform_host((base.some_text(url.host) ?? std.Default.default())) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "a sign-in comes back to the platform's own host")
+    }
+    let .Some(p) = cfg.providers.get(provider) else { return fragment.cell.auth.page(400, "Not connected", "<p>${fragment.cell.auth.esc("This platform offers no such provider.")}</p><p><a href=\"/settings\">Back to settings</a></p>")? }
+    let trip = match p.kind {
+        .Own if p.oauth.is_some() => fragment.core.roundtrip.Trip.OwnKey,
+        .Connection if p.connection_oauth.is_some() => fragment.core.roundtrip.Trip.Connection,
+        _ => return fragment.cell.auth.page(400, "Not connected", "<p>${fragment.cell.auth.esc("Browser authorization is not configured for this provider.")}</p><p><a href=\"/settings\">Back to settings</a></p>")?,
+    }
+    // the clean page a refusal is sent to: its word, and nothing else
+    if fragment.cell.auth.query(url, "refused") is .Some(word) {
+        let why = (Unfinished.parse(word).map({ move u => u.message(provider) }) ?? "This sign-in did not finish: connect again from settings.")
+        return fragment.cell.auth.page(400, "Not connected", "<p>${fragment.cell.auth.esc(why)}</p><p><a href=\"/settings\">Back to settings</a></p>")?
+    }
+    let finished = if trip == fragment.core.roundtrip.Trip.Connection { finish_connection(req, env, url, provider)? } else { finish(req, env, cfg, url, provider, base.must(p.oauth, "checked above"))? }
+    let spent = base.then(!(finished is .Err(.NotBegunHere)), { => fragment.cell.auth.Jar.Own.spent(trip, url) })
+    let resp = match finished {
+        .Ok(()) => fragment.cell.auth.page(200, "Connected", "<p>${fragment.cell.auth.esc("$provider is connected: your agents can use it now. You can close this window.")}</p><p><a href=\"/settings\">Back to settings</a></p>")?,
+        .Err(why) => {
+            worker.console_log(shape.text(js.obj([("connection-sign-in", shape.of(provider)), ("unfinished", shape.of(why.word()))])))
+            fragment.cell.auth.redirect("${callback_url(cfg, provider)}?refused=${why.word()}", [])?.with_status(303)
+        }
+    }
+    if spent is .Some(spent) {
+        resp.headers_mut().append("set-cookie", spent) catch { e => fail e.cell() }
+    }
+    resp
+}
+
+priv fn finish_connection(req: worker.Request, env: worker.Env, url: std.url.Url, provider: str) -> Result<(), Unfinished> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(bound) = fragment.cell.auth.trip_bound(req, url, [fragment.core.roundtrip.Trip.Connection])? else { return .Err(Unfinished.NotBegunHere) }
+    let .Some(session) = fragment.cell.auth.platform_session_token(req, url)? else { return .Err(Unfinished.SignedOut) }
+    let code = fragment.cell.auth.query(url, "code").filter({ c => fragment.core.own_signin.valid_code(c) && fragment.cell.auth.query(url, "error").is_none() })
+    let call = fragment.cell.registry.calls.FinishConnection.of(bound, session, "$provider", code)
+    match (try fragment.cell.ask_registry<fragment.cell.registry.calls.ConnectionFinished, fragment.cell.registry.calls.FinishConnection>(env, call)) {
+        .Ok(.Connected) => {
+            connected_told(req, env, url)
+            .Ok(())
+        }
+        .Ok(.NotUnderWay) => .Err(Unfinished.NotUnderWay),
+        .Ok(.Declined) => .Err(Unfinished.Declined),
+        .Ok(.CodeRefused) => .Err(Unfinished.CodeRefused),
+        .Ok(.NoScopes) => .Err(Unfinished.NoScopes),
+        .Ok(.OneAccount) => .Err(Unfinished.OneAccount),
+        .Ok(.AccountLimit) => .Err(Unfinished.AccountLimit),
+        .Ok(.Finishing) => .Err(Unfinished.Finishing),
+        .Ok(.Failed) => .Err(Unfinished.NoKey),
+        .Err(e) if e.code == fragment.proto.ErrorCode.Unauthenticated => .Err(Unfinished.SignedOut),
+        // Do not leave a code in the URL on network/import failures. The
+        // server has spent the transaction; connecting again is required.
+        .Err(_) => .Err(Unfinished.NoKey),
+    }
+}
+
+/// The own-key sign-in this request comes back with, finished: bound to
+/// this browser, for the person signed in here, whose Vault began it
+/// (another's has no such nonce, and keeps none of theirs); its verifier
+/// taken (once), the provider's code exchanged with it, and the key sealed
+/// by that Vault. `Err`: nothing is set.
+priv fn finish(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, provider: str, o: fragment.core.catalog.KeyOAuth) -> Result<(), Unfinished> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(bound) = fragment.cell.auth.trip_bound(req, url, [fragment.core.roundtrip.Trip.OwnKey])? else { return .Err(Unfinished.NotBegunHere) }
+    let .Some((_, live)) = fragment.cell.auth.platform_session(req, env, url)? else { return .Err(Unfinished.SignedOut) }
+    let signed = fragment.cell.vault.SignedIn.of(bound, live.identity, provider)
+    // taken whatever comes back: a declined sign-in is let go too
+    let taken = try fragment.cell.vault.signed_in(env, signed)
+    let .Some(code) = fragment.cell.auth.query(url, "code").filter({ c => fragment.core.own_signin.valid_code(c) }) else { return .Err(Unfinished.Declined) }
+    let verifier = match taken {
+        .Ok(v) => v,
+        .Err(e) if (e.code is .NotFound | .InvalidRequest) => return .Err(Unfinished.NotUnderWay),
+        .Err(e) => fail e,
+    }
+    reachable(cfg, o.exchange)?
+    let host = ((try std.url.parse(o.exchange)).ok().and_then({ move u => base.some_text(u.host).map({ move x => x.clone() }) }) ?? std.Default.default())
+    let (status, answer) = fragment.cell.keys.own_key_exchange(o.exchange, fragment.core.own_signin.exchange_body(code, verifier), host)?
+    let key = match (try fragment.core.own_signin.key_of(status, answer)) {
+        .Ok(k) => k.clone(),
+        .Err(.Refused(_, _)) => return .Err(Unfinished.CodeRefused),
+        .Err(.Failed(_)) => {
+            // the vendor's words, never (FIN-1108)
+            worker.console_error(shape.text(js.obj([("own-key-sign-in", shape.of(provider)), ("no-key", js.yes(true))])))
+            return .Err(Unfinished.NoKey)
+        }
+    }
+    fragment.cell.vault.own_put(env, signed.person(), provider, fragment.cell.vault.OwnPut { key })?
+    own_changed(env, signed.person())
+    .Ok(())
+}
+
+/// `owner`'s token for the connected account `conn` they lend an app
+/// (`Secret::connection`), for that app's fetch to `host` (jobs.rs
+/// `step_fetch`), asked for each fetch: the account in that slot, as their
+/// agents' swap uses it (computer/object.rs `connection_token`). Only while
+/// it is connected: a disconnect's fence stops it (`connection_states`),
+/// and so does Pipes' own word on the account (`custody::access_token`). A
+/// lend names the slot, not a moment of it, so connecting the same account
+/// again keeps it working.
+pub fn lent_token(env: worker.Env, cfg: fragment.cell.config.Config, owner: str, conn: fragment.proto.vault.ConnectionRef, host: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let provider = (cfg.providers.named(conn.provider, true) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "${conn.provider} is no connection this deployment offers now"))
+    let user = (workos_user(env, cfg, owner)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotConnected, "connect ${provider.title()} first: the account lent is not connected"))
+    let fenced = fenced_at(env, cfg, user)?
+    if fenced.providers.any({ f => f == conn.provider }) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotConnected, "connect ${provider.title()} first: the account lent is not connected")
+    }
+    let whose = fragment.cell.custody.Whose { person: owner.clone(), user }
+    // of several, only that one of theirs, and not one a disconnect fences
+    if conn.account is .Some(id) {
+        let list = fragment.cell.custody.accounts(env, cfg, cfg.workos()?.api, whose)?
+        let theirs = fragment.core.connection_accounts.listed(list, conn.provider) catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, e.says) }
+        let here: Vec<str> = fenced.accounts.filter({ f => f.provider == conn.provider }).map({ f => f.identifier.clone() })
+        match fragment.core.connection_accounts.fenced(theirs, false, here).find({ a => a.id is .Some(its) && its == id }).map({ move a => a.state }) {
+            .Some(.Connected) => {}
+            .Some(.NeedsReauthorization) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotConnected, "connect ${provider.title()} again: the account lent needs authorizing again"),
+            _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotConnected, "connect ${provider.title()} first: the account lent is not connected"),
+        }
+    }
+    let at = provider.account_host.map({ move a => (a, host.clone()) })
+    fragment.cell.custody.access_token(env, cfg, conn.provider, whose, conn.account, at, { _ =>  })?
+}

@@ -1,0 +1,202 @@
+/// What of an export is reckoned without the runtime:
+/// `blood test cell -k "export:"`.
+namespace fragment.cell.export
+
+/// A row of `exports`, in `state`, holding no job.
+priv fn a_row(move state: str) -> Row {
+    Row {
+        id: "e1", person: "npub1p", state, started_at: 10, ready_at: .None, expires_at: .None, size: .None, error: .None,
+        job: .None, upload: .None, requests: 0, downloads: 0, gone_at: .None,
+    }
+}
+
+/// `text` read as `T` and written again.
+priv fn again<T: shape.Serde>(text: str) -> str fails { base.Oops, fragment.cell.error.CellError } {
+    shape.text(fragment.cell.json_text<T>(text)?)
+}
+
+/// The JSON `text` holds.
+priv fn read(text: str) -> std.json.Value {
+    js.parse(text) catch { _ => std.json.Value.Null }
+}
+
+/// A new build's place, as it is kept.
+priv const NEW: str = r#"{"person":"npub1p","made_at":7,"plan":null,"at":"plan","pending":[],"open":null,"parts":0,"written":0,"entries":0,"spooled":0,"done":0,"total":1,"requests":0,"attempt":0,"wait_until":0,"frag":null,"comp":null,"computer_waited_from":null}"#
+
+test "export: bytes as a person reads them" {
+    for (n, said) in [
+        (0u64, "0 bytes"), (1, "1 bytes"), (999, "999 bytes"), (1000, "1.0 KB"), (1049, "1.0 KB"), (1050, "1.1 KB"), (1250, "1.2 KB"),
+        (1350, "1.4 KB"), (999_949, "999.9 KB"), (999_950, "1000.0 KB"), (999_999, "1000.0 KB"), (1_000_000, "1.0 MB"), (3_200_000, "3.2 MB"),
+        (999_999_999, "1000.0 MB"), (1_000_000_000, "1.0 GB"), (5_250_000_000, "5.2 GB"), (21_474_836_480, "21.5 GB"),
+    ] {
+        assert bytes_text(n) == said
+    }
+}
+
+test "export: byte-hours are rounded up, and exact past a product of 64 bits" {
+    // as Rust's u128 reckons them
+    for (size, ms, hours) in [
+        (0u64, 5u64, 0u64), (1, 0, 0), (1, 1, 1), (3_600_000, 1, 1), (3_600_001, 1, 2), (7_199_999, 3_600_000, 7_199_999),
+        (21_474_836_480, 86_400_000, 515_396_075_520), (21_474_836_481, 604_800_000, 3_607_772_528_808),
+        (21_474_836_481, 604_800_001, 3_607_772_534_774), (30_500_568_904, 3_600_001, 30_500_577_377),
+    ] {
+        assert byte_hours_of(size, ms) == hours
+    }
+}
+
+test "export: where its objects are" {
+    assert archive_key("npub1p", "e1") == "exports/npub1p/e1/archive.tar"
+    assert spool_key("npub1p", "e1", 12) == "exports/npub1p/e1/spool/12"
+    assert archive_key("npub1p", "e1").starts_with(prefix("npub1p", "e1")) && spool_key("npub1p", "e1", 0).starts_with(prefix("npub1p", "e1"))
+}
+
+test "export: a build's place reads back as it was kept" {
+    assert again<Job>(NEW)? == NEW
+}
+
+test "export: a place kept before the later fields were" {
+    let j: Job = fragment.cell.json_text<Job>(r#"{"person":"npub1p","made_at":7,"plan":null,"at":"end","parts":2,"written":9,"entries":1,"spooled":0,"done":1,"total":3,"requests":4,"attempt":0,"wait_until":0}"#)?
+    assert j.at == At.End && j.pending.is_empty() && j.open.is_none() && j.frag.is_none() && j.comp.is_none() && j.computer_waited_from.is_none()
+}
+
+test "export: each place in a build, as it is kept" {
+    for at in [
+        r#""plan""#, r#"{"owners":{"next":3}}"#, r#""readme""#, r#""manifest""#, r#"{"fragment":{"i":0,"step":"facts"}}"#,
+        r#"{"fragment":{"i":1,"step":{"files":{"after":null}}}}"#, r#"{"fragment":{"i":1,"step":{"files":{"after":"a/b.md"}}}}"#,
+        r#"{"fragment":{"i":1,"step":"schema"}}"#, r#"{"fragment":{"i":1,"step":{"tables":{"table":2,"offset":500}}}}"#,
+        r#"{"fragment":{"i":1,"step":{"channels":{"channel":0,"after":-1}}}}"#, r#"{"fragment":{"i":1,"step":{"transcript":{"chat":4,"work":5}}}}"#,
+        r#"{"fragment":{"i":1,"step":{"blobs":{"after":"ab"}}}}"#, r#"{"fragment":{"i":1,"step":"meta"}}"#, r#"{"computer":{"i":0,"step":"facts"}}"#,
+        r#"{"computer":{"i":0,"step":{"records":{"record":6}}}}"#, r#"{"computer":{"i":0,"step":"meta"}}"#, r#""end""#, r#""complete""#,
+    ] {
+        assert again<At>(at)? == at
+    }
+    for from in [r#"{"spool":{"n":3}}"#, r#"{"blob":{"fragment":"a--b","sha":"ff"}}"#, r#"{"save":{"computer":"c1","record":"r"}}"#] {
+        assert again<Source>(from)? == from
+    }
+}
+
+test "export: an open entry's pieces are pairs" {
+    let text = r#"{"path":"fragments/a/tables/t.jsonl","pieces":[[0,8388608],[3,17]],"fragment":true}"#
+    let open: Open = fragment.cell.json_text<Open>(text)?
+    assert open.pieces.len() == 2 && open.pieces[1].0 == 3 && open.pieces[1].1 == 17 && open.fragment
+    assert shape.text(open) == text
+    assert (try fragment.cell.json_text<Open>(r#"{"path":"p","fragment":true}"#)) is .Err(_)
+}
+
+test "export: a fragment's facts, as they are kept" {
+    let text = r#"{"meta":{"alpha":[2],"zeta":1},"names":{"npub1a":"Ann"},"members":{"npub1a":null,"npub1b":"npub1a"},"channels":[["chat",41],["work",0]],"tables":["t"],"schema":"[]","bytes":5,"counted":6,"blobs":7}"#
+    let f: Frag = fragment.cell.json_text<Frag>(text)?
+    assert shape.text(f) == text
+    assert newest_of("chat", f) == 41 && newest_of("work", f) == 0 && newest_of("none", f) == 0
+    // a job from before its members were kept, of a fragment with no tables
+    let old: Frag = fragment.cell.json_text<Frag>(r#"{"meta":{},"names":{},"channels":[],"tables":null,"schema":null,"bytes":0,"counted":0,"blobs":0}"#)?
+    assert old.members.is_empty() && old.tables.is_none() && old.schema.is_none() && newest_of("chat", old) == 0
+}
+
+test "export: a record keeps its body as it came, and its author is not written" {
+    let text = r#"{"seq":3,"at":9,"principal":"npub1a","author":"npub1b","kind":"message","body":{"z":1.50,"a":"\u00e9"},"more":true}"#
+    let r: Record = fragment.cell.json_text<Record>(text)?
+    assert r.author == .Some("npub1b")
+    assert shape.text(r) == r#"{"seq":3,"at":9,"principal":"npub1a","kind":"message","body":{"z":1.50,"a":"\u00e9"}}"#
+    assert (try fragment.cell.json_text<Record>(r#"{"seq":3,"at":9,"principal":"npub1a","author":null,"kind":"message"}"#)) is .Err(_)
+}
+
+priv fn a_record(seq: i64, move body: str) -> Record {
+    Record { seq, at: 1, principal: "npub1a", author: .None, kind: "message", body }
+}
+
+test "export: a page's records up to its fragment's newest" {
+    let said = parsed("chat", [a_record(1, r#"{"text":"hi"}"#), a_record(2, "not json"), a_record(3, "{}")], 2)
+    assert said.map({ s => s.seq }) == [1, 2] && said.all({ s => s.channel == "chat" })
+    assert js.at(said[0].body, "text").as_str() == .Some("hi") && said[1].body is .Null
+}
+
+test "export: members, an agent's with its owner" {
+    let m = members_of(js.parse(r#"[{"principal":"npub1a","kind":"person","owner":"npub1x"},{"principal":"npub1b","kind":"agent","owner":"npub1a"},{"principal":"npub1c","kind":"agent"},{"kind":"agent"},7]"#)?)
+    assert shape.text(m) == r#"{"npub1a":null,"npub1b":"npub1a","npub1c":null}"#
+    assert members_of(std.json.Value.Null).is_empty()
+}
+
+test "export: an email is its profile's, or none" {
+    let named: sorted.Map<str, fragment.cell.registry.calls.Profile> = fragment.cell.json_text<sorted.Map<str, fragment.cell.registry.calls.Profile>>(r#"{"npub1a":{"kind":"person","email":"a@b.c","picture":null},"npub1b":{"kind":"agent","picture":null}}"#)?
+    assert email_of(named, .Some("npub1a")) == .Some("a@b.c")
+    assert email_of(named, .Some("npub1b")).is_none() && email_of(named, .Some("npub1z")).is_none() && email_of(named, .None).is_none()
+}
+
+test "export: a row of a person's list, one of no known role left out" {
+    let .Some(f) = listed_row(read(r#"{"fragment":"a--b","role":"editor","face":"{\"kind\":\"agent\",\"title\":\"A\",\"picture\":\"/p\",\"role\":\"helps\"}"}"#)) else { return assert false }
+    assert f.name == "a--b" && f.role == fragment.proto.Role.Editor && f.kind == fragment.proto.FragmentKind.Agent
+    assert f.title == .Some("A") && f.picture == .Some("/p") && f.agent_role == .Some("helps") && f.dock && !f.owned
+    let .Some(f) = listed_row(read(r#"{"fragment":"a--b","role":"owner","face":null}"#)) else { return assert false }
+    assert f.kind == fragment.proto.FragmentKind.App && f.title.is_none()
+    let .Some(f) = listed_row(read(r#"{"fragment":"a--b","role":"owner","face":"not json"}"#)) else { return assert false }
+    assert f.kind == fragment.proto.FragmentKind.App
+    assert listed_row(read(r#"{"fragment":"a--b","role":"king","face":null}"#)).is_none() && listed_row(read(r#"{"role":"owner"}"#)).is_none() && listed_row(read(r#"{"fragment":"a--b"}"#)).is_none()
+}
+
+priv const COMPUTER: str = "computer:0123456789abcdef01234567"
+
+test "export: a computer's save, each record's file named by its path" {
+    let save = js.parse(r#"{"number":4,"id":"s4","at":99,"generation":2,"held":true,"records":[{"dir":"/data","bytes":1},{"bytes":2}],"other":1}"#)?
+    let own = exported(COMPUTER, save, false)
+    assert own.number == 4 && own.id == "s4" && own.at == 99 && own.generation == 2 && own.held && own.records.len() == 2
+    let file = fragment.core.export.within(fragment.core.export.save_path(COMPUTER, "/data"), fragment.core.export.computer_dir(COMPUTER))
+    assert js.at(own.records[0], "file").as_str() == .Some(file.clone()) && js.at(own.records[1], "file").as_str() == .Some(file.clone())
+    let aside = exported(COMPUTER, save, true)
+    let kept = fragment.core.export.within(fragment.core.export.set_aside_path(COMPUTER, "/data"), fragment.core.export.computer_dir(COMPUTER))
+    assert js.at(aside.records[0], "file").as_str() == .Some(kept.clone()) && kept != file
+    let none = exported(COMPUTER, std.json.Value.Null, false)
+    assert none.number == 0 && none.id == "" && none.at == 0 && none.generation == 0 && !none.held && none.records.is_empty()
+}
+
+/// A computer with the save `own` says, and the one set aside.
+priv fn a_comp(move own: Option<str>, move aside: Option<str>) -> Option<Comp> {
+    .Some(Comp { id: "c1", view: std.json.Value.Null, save: own.map({ move t => exported(COMPUTER, read(t), false) }), set_aside: aside.map({ move t => exported(COMPUTER, read(t), true) }), skipped: [] })
+}
+
+/// The `r` of a computer's record `n`, and whether it was set aside.
+priv fn r_at(comp: Option<Comp>, n: u64) -> Option<(u64, bool)> {
+    record_at(comp, n).map({ move r => (js.at(r.0, "r").as_u64() ?? 0, r.1) })
+}
+
+test "export: a computer's records, its save's then the one's set aside" {
+    let both = a_comp(.Some(r#"{"records":[{"r":1},{"r":2}]}"#), .Some(r#"{"records":[{"r":3}]}"#))
+    assert r_at(both, 0) == .Some((1, false)) && r_at(both, 1) == .Some((2, false)) && r_at(both, 2) == .Some((3, true)) && r_at(both, 3).is_none()
+    let aside = a_comp(.None, .Some(r#"{"records":[{"r":3}]}"#))
+    assert r_at(aside, 0) == .Some((3, true)) && r_at(aside, 1).is_none()
+    assert r_at(a_comp(.None, .None), 0).is_none() && r_at(.None, 0).is_none()
+}
+
+test "export: what a row of the tail holds that is no bytes" {
+    assert held_said([]) == "None" && held_said([worker.SqlStorageValue.Null]) == "Some(Null)"
+    assert held_said([worker.SqlStorageValue.Integer(7)]) == "Some(Integer(7))" && held_said([worker.SqlStorageValue.String("a\"b")]) == r#"Some(String("a\"b"))"#
+}
+
+priv fn stopped(code: fragment.proto.ErrorCode) -> Stop {
+    Stop.from_cell_error(fragment.cell.error.CellError.new(code, "why"))
+}
+
+test "export: a failure that may pass is tried again, another ends the export" {
+    assert stopped(fragment.proto.ErrorCode.RateLimited) is .Retry(why) && why == "why"
+    assert stopped(fragment.proto.ErrorCode.HostFailed) is .Retry(_)
+    match stopped(fragment.proto.ErrorCode.NotFound) {
+        .Fail(e) => { assert e.code == fragment.proto.export.ExportFailure.Unavailable && e.message == "${fragment.cell.error.named(fragment.proto.ErrorCode.NotFound)}: why" }
+        .Retry(_) => assert false,
+    }
+}
+
+test "export: an export as its person sees it" {
+    let ready = view(Row { size: .Some(21), ready_at: .Some(11), expires_at: .Some(12), ..a_row("ready") })?
+    assert ready.progress.done == 1 && ready.progress.total == 1 && ready.progress.bytes == 21 && ready.size == .Some(21)
+    assert ready.download == .Some(fragment.proto.export.download_path("e1"))
+    let gone = view(Row { size: .Some(21), ..a_row("expired") })?
+    assert gone.size.is_none() && gone.download.is_none() && gone.progress.total == 0
+    let job = shape.text(Job { done: 2, total: 5, written: 77, ..fragment.cell.json_text<Job>(NEW)? })
+    let building = view(Row { job: .Some(job), ..a_row("building") })?
+    assert building.progress.done == 2 && building.progress.total == 5 && building.progress.bytes == 77 && building.download.is_none()
+    let failed = view(Row { error: .Some(r#"{"code":"unavailable","message":"no"}"#), ..a_row("failed") })?
+    assert failed.error is .Some(e) && e.message == "no"
+    let e = match (try view(a_row("odd"))) { .Err(e) => e, .Ok(_) => return assert false }
+    assert e.message() == r#"export e1 is "odd""#
+    assert (try view(Row { error: .Some("{}"), ..a_row("failed") })) is .Err(_)
+}

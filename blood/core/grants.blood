@@ -1,0 +1,304 @@
+/// What an agent may use of its owner's (docs/computers.md, "Who may use
+/// what"): the providers it may have swapped in, every one its owner has
+/// unless they narrowed it to a list (decision 44), and which of their
+/// accounts it uses at each connection that takes several. Its agent
+/// fragment holds them (`meta` `grants`), changed only by its owner in
+/// person through their computer's routes; its computer asks for them at
+/// each use and keeps none. Pure: the cell stores and asks, this reads.
+///
+/// **The move** from the computer, which kept them before: an agent's
+/// first ask after the deploy carried its computer's row (`Row`), taken
+/// whole by a fragment that holds no grants of its own yet, and ignored by
+/// one that does (`answered`), so a row sent late or again can never undo
+/// what its owner set since. The Computer's step 6 dropped those rows,
+/// keeping each one not yet taken as owed (`Owed`, its `meta`
+/// `grants_owed`), handed over the same way and forgotten once answered.
+namespace fragment.core.grants
+
+@derive(Default, Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Grants {
+    /// `None`: every provider its owner has; a list narrows it, sorted.
+    /// Named even when `null`: a row that forgot it is not every provider.
+    @shape.Serde(needed: true)
+    pub connections: Option<Vec<str>>,
+    /// Provider → the account's id, for each connection its owner picked
+    /// one at; none named, the default (`connection_accounts::chosen`).
+    /// When `account_sets` also names `provider`, this pins the agent's
+    /// preferred default among that subset.
+    @shape.Serde(default: true)
+    pub accounts: sorted.Map<str, str>,
+    /// Provider → explicit sorted list of connected account ids this agent
+    /// may use at a multi-account connection (empty means none). Absent
+    /// means all of its owner's accounts (unless a legacy single pick in
+    /// `accounts` narrows it).
+    @shape.Serde(default: true, omit_empty: true)
+    pub account_sets: sorted.Map<str, Vec<str>>,
+    /// While someone else's ask is open (FIN-720: `mandate::Proof`), what
+    /// of these its place lends: an answer's alone, never kept. `None`:
+    /// all of them, its owner's own.
+    @shape.Serde(default: true, omit_empty: true)
+    pub lend: Option<fragment.proto.Lend>,
+}
+
+// By hand: `connections` is named even when `null` (`said`), and
+// `account_sets` is left out while it is empty.
+impl std.Json for Grants {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("connections", x.connections)
+        o.field("accounts", x.accounts)
+        o.field_if(!x.account_sets.is_empty(), "account_sets", x.account_sets)
+        o.field_if(x.lend.is_some(), "lend", x.lend)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Grants.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Grants {
+            connections: f.said("connections")?,
+            accounts: f.or("accounts", sorted.Map.new())?,
+            account_sets: f.or("account_sets", sorted.Map.new())?,
+            lend: f.need("lend")?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an object")
+    }
+}
+
+/// None at all: what an agent whose fragment did not answer may use.
+pub fn Grants.none() -> Grants {
+    Grants { connections: .Some([]), accounts: sorted.Map.new(), account_sets: sorted.Map.new(), lend: .None }
+}
+
+/// Whether it may use `provider`.
+pub fn Grants.may_use(me: Grants, provider: str) -> bool {
+    let narrowed: Option<[str]> = match me.connections { .Some(list) => .Some(list[..]), .None => .None }
+    allows(narrowed, provider)
+}
+
+/// The account its owner picked as default (or legacy single pick) at `provider`.
+pub fn Grants.account(me: Grants, provider: str) -> Option<str> {
+    me.accounts.get(provider)
+}
+
+/// The explicit subset of account ids narrowed for `provider`, if any.
+pub fn Grants.account_set(me: Grants, provider: str) -> Option<Vec<str>> {
+    me.account_sets.get(provider)
+}
+
+/// Effective account allowlist for `provider` given the owner's `held` accounts:
+/// - If `account_sets` names `provider`: strictly those ids (never widens).
+/// - Else if legacy `accounts` names `provider`:
+///   - while that id is still in `held`, strictly `[pick]`;
+///   - once that id is disconnected (no longer in `held`), falls back only
+///     to the single owner-default connected account (never silently
+///     widening a legacy single-account agent to every remaining account).
+/// - Else: `None` (un-narrowed — all of the owner's connected accounts, decision 44).
+pub fn Grants.allowed_accounts(me: Grants, provider: str, held: [fragment.core.connection_accounts.Held]) -> Option<Vec<str>> {
+    if me.account_sets.get_view(provider) is .Some(set) {
+        return .Some(set.to_owned())
+    }
+    if me.accounts.get_view(provider) is .Some(pick) {
+        if held.any({ h => h.id == pick }) {
+            return .Some([pick.to_owned()])
+        }
+        let fallback = seq.find(held, { h => h.default && h.state == fragment.proto.computer.ProviderState.Connected })
+            ?? seq.find(held, { h => h.state == fragment.proto.computer.ProviderState.Connected })
+            ?? return .Some([])
+        return .Some([fallback.id.clone()])
+    }
+    .None
+}
+
+/// Whether this agent is allowed to use `account_id` at `provider`.
+pub fn Grants.allows_account(me: Grants, provider: str, account_id: str, held: [fragment.core.connection_accounts.Held]) -> bool {
+    match me.allowed_accounts(provider, held) {
+        .None => true,
+        .Some(ids) => ids.any({ id => id == account_id }),
+    }
+}
+
+/// Whether this agent has any saved per-account restriction (`account_sets`
+/// or legacy `accounts`) for `provider`.
+pub fn Grants.has_account_restriction(me: Grants, provider: str) -> bool {
+    me.account_sets.contains(provider) || me.accounts.contains(provider)
+}
+
+/// Whether this agent may use a single-account (`!several`) connection
+/// whose remaining account id is `single_account_id` (or `None` when Pipes'
+/// compatibility endpoint does not name an account id).
+///
+/// Enforces retained per-account restrictions across a deployment downgrade
+/// (`accounts_max` lowered back to 1): if the remaining account cannot be
+/// verified against a saved `account_sets` (including empty `[]`) or legacy
+/// `accounts` pick, the call is refused rather than falling back to the
+/// compatibility account.
+pub fn Grants.allows_single_account(me: Grants, provider: str, single_account_id: Option<str>) -> bool {
+    if me.account_sets.get_view(provider) is .Some(set) {
+        return (single_account_id is .Some(id) && set.any({ s => s == id }))
+    }
+    if me.accounts.get_view(provider) is .Some(pick) {
+        return (single_account_id is .Some(id) && id == pick)
+    }
+    true
+}
+
+/// Whether it is one an agent fragment may hold: at most `PROVIDERS_MAX`
+/// provider names each, sorted and once, each account a Pipes id.
+pub fn Grants.valid(me: Grants) -> bool {
+    let listed = !(me.connections is .Some(l) && !(l.len() <= fragment.core.catalog.PROVIDERS_MAX && l.all({ n => fragment.core.catalog.valid_name(n) }) && seq.windows(l, 2).all({ w => w[0] < w[1] })))
+    let sets_ok = me.account_sets.len() <= fragment.core.catalog.PROVIDERS_MAX
+        && me.account_sets.entries_view().all({ pair => let (p, ids) = pair;
+            fragment.core.catalog.valid_name(p)
+                && ids.len() <= fragment.core.catalog.ACCOUNTS_MAX.to_u64()
+                && ids.all({ a => fragment.core.connection_accounts.valid_account_id(a) })
+                && seq.windows(ids, 2).all({ w => w[0] < w[1] })
+        })
+    listed && sets_ok && me.accounts.len() <= fragment.core.catalog.PROVIDERS_MAX && me.accounts.entries_view().all({ pair => let (p, a) = pair; fragment.core.catalog.valid_name(p) && fragment.core.connection_accounts.valid_account_id(a) })
+}
+
+/// As its fragment's `meta` keeps it.
+pub fn Grants.read(stored: str) -> Grants fails { base.Oops } {
+    // from its bytes: the cell's Wasm keeps one decoder a type (cell/clippy.toml)
+    let grants: Grants = shape.decode(stored) catch { e => fail base.oops(js.says(e)) }
+    if !grants.valid() {
+        fail base.oops("${base.quoted(stored)} names more than ${fragment.core.catalog.PROVIDERS_MAX} providers, or one twice, or out of order, or an account that is no Pipes id")
+    }
+    grants
+}
+
+pub fn Grants.stored(me: Grants) -> str {
+    assert me.valid() // only valid grants are kept
+    assert me.lend.is_none() // a lend narrows an answer, and is never kept
+    shape.text(me)
+}
+
+/// The grants as a refusal names them (the Rust's `{:?}`).
+impl Show for Grants {
+    fn show(g: Grants, mut out: str) {
+        let connections = match g.connections { .Some(l) => "Some(${quoted_list(l)})", .None => "None" }
+        let accounts = seq.map(g.accounts.entries_view(), { pair => "${base.quoted(pair.0)}: ${base.quoted(pair.1)}" })
+        let sets = seq.map(g.account_sets.entries_view(), { pair => "${base.quoted(pair.0)}: ${quoted_list(pair.1)}" })
+        let lend = match g.lend { .Some(l) => "Some(Lend { spend: ${l.spend}, accounts: ${l.accounts} })", .None => "None" }
+        out.push("Grants { connections: $connections, accounts: {${std.text.join(accounts, ", ")}}, account_sets: {${std.text.join(sets, ", ")}}, lend: $lend }")
+    }
+}
+
+priv fn quoted_list(names: Vec<str>) -> str {
+    "[${std.text.join(seq.map(names, { n => base.quoted(n) }), ", ")}]"
+}
+
+/// Whether an agent narrowed to `narrowed` (`None`: not narrowed) may use
+/// `provider`.
+pub fn allows(narrowed: Option<[str]>, provider: str) -> bool {
+    !(narrowed is .Some(list) && !(list.any({ p => p == provider })))
+}
+
+/// A computer's row for an agent from before the move: its connections as
+/// they were stored (`null`, or a list) and its picks, provider to id.
+@derive(Default, Eq)
+pub struct Row {
+    pub connections: str,
+    pub accounts: sorted.Map<str, str>,
+}
+
+/// As a call, and its fragment's `meta`, carry it.
+pub fn Row.value(me: Row) -> std.json.Value {
+    js.obj([("connections", shape.of(me.connections)), ("accounts", shape.of(me.accounts))])
+}
+
+pub fn Row.of(v: std.json.Value) -> Option<Row> {
+    let accounts: sorted.Map<str, str> = sorted.Map.new()
+    for (provider, account) in js.object(js.at(v, "accounts"))?.entries_view() {
+        accounts.insert(provider.clone(), account.as_str()?.clone())
+    }
+    .Some(Row { connections: js.at(v, "connections").as_str()?.clone(), accounts })
+}
+
+/// The rows a computer owes its agents' fragments (its `meta`
+/// `grants_owed`, written by the Computer's step 6): agent fragment → the
+/// agent it was kept for and its row. At most the agents it ran then,
+/// and only ever fewer: none is written after.
+@derive(Default, Eq)
+pub struct Owed { pub v0: sorted.Map<str, (str, Row)> }
+
+/// As its computer's `meta` keeps it: at most `max` rows, its agents.
+pub fn Owed.read(stored: str, max: u64) -> Owed fails { base.Oops } {
+    let v = js.parse(stored) catch { e => fail base.oops(js.says(e)) }
+    let fragments = (js.object(v) ?? fail base.oops("owed rows are an object, by agent fragment"))
+    if fragments.len() > max {
+        fail base.oops("${fragments.len()} rows owed, more than a computer's $max agents")
+    }
+    let owed: sorted.Map<str, (str, Row)> = sorted.Map.new()
+    for (fragment, o) in fragments.entries_view() {
+        let identity = (js.at(o, "identity").as_str() ?? fail base.oops("$fragment's owed row names no agent"))
+        let row = (Row.of(o) ?? fail base.oops("$fragment's owed row is no row: ${o.encode()}"))
+        owed.insert(fragment.clone(), (identity.clone(), row))
+    }
+    Owed { v0: owed }
+}
+
+/// As its computer's `meta` keeps it; none owed, nothing kept.
+pub fn Owed.stored(me: Owed) -> Option<str> {
+    let rows = seq.map(me.v0.entries_view(), { pair => let (f, (identity, row)) = pair; (f.clone(), js.obj([("identity", shape.of(identity)), ("connections", shape.of(row.connections)), ("accounts", shape.of(row.accounts))])) })
+    if rows.is_empty() { .None } else { .Some(js.obj(rows).encode()) }
+}
+
+/// Its owner's change, in person: its providers, or the account(s) it uses at
+/// one (`account`: its default/single pick or `None`; `accounts`: when `Some`,
+/// narrows the agent to that subset of account ids; when `None`, clears any
+/// narrowing back to all accounts or legacy single pick).
+@derive(Eq)
+pub enum Change {
+    Connections(Option<Vec<str>>),
+    Account { provider: str, account: Option<str>, accounts: Option<Vec<str>> },
+}
+
+/// What an agent's fragment holds after its computer's ask: what it held;
+/// else, holding none of its own, the row its computer kept before the move
+/// (`taken`), whole; else the default (every provider, each connection's
+/// default account); then its owner's `change`. Refused when the row does
+/// not read, or the result is no agent's grants.
+pub fn answered(held: Option<Grants>, taken: Option<Row>, change: Option<Change>) -> Grants fails { base.Oops } {
+    let grants = match (held, taken) {
+        (.Some(held), _) => held.clone(),
+        (.None, .Some(row)) => {
+            let connections: Option<Vec<str>> = shape.decode(row.connections) catch { e => fail base.oops("its computer's connections ${base.quoted(row.connections)}: ${js.says(e)}") }
+            Grants { connections, accounts: row.accounts.clone(), account_sets: sorted.Map.new(), lend: .None }
+        }
+        (.None, _) => Grants.default(),
+    }
+    match change {
+        .Some(.Connections(list)) => grants.connections = list.clone(),
+        .Some(.Account { provider, account, accounts }) => {
+            match account {
+                .Some(id) => {
+                    grants.accounts.insert(provider.clone(), id.clone())
+                }
+                .None => {
+                    grants.accounts.remove(provider)
+                }
+            }
+            match accounts {
+                .Some(set) => {
+                    grants.account_sets.insert(provider.clone(), set.clone())
+                }
+                .None => {
+                    grants.account_sets.remove(provider)
+                }
+            }
+        }
+        .None => {}
+    }
+    if !grants.valid() {
+        fail base.oops("$grants is no agent's grants")
+    }
+    grants
+}
+

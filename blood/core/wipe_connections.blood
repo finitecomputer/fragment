@@ -1,0 +1,396 @@
+/// A wipe's `connections` step (FIN-588; `wipe::Step::Connections`, run by
+/// cell/src/connections.rs `wipe`): each account WorkOS Pipes holds for
+/// the wiped person's WorkOS user, at each connection of the catalog, its
+/// grant revoked at its provider and only then its account deleted at
+/// Pipes, so neither the provider's grant nor Pipes' tokens outlive them,
+/// and the new person their next sign-in makes (the same WorkOS user: a
+/// wipe leaves it) inherits none of them. This file decides what the cell
+/// would otherwise decide on its own:
+///
+/// - **which accounts** (`listed`): each the plural list names, by its id
+///   alone, so a call that stalled past the wipe's end never takes the
+///   next person's account (an account-less call would reach whatever
+///   account is there then);
+/// - **when the step may act** (`may_end`): only while the wipe stands
+///   before this step, asked before Pipes is listed and again after, so a
+///   list is only acted on when it was made while the person was still
+///   being wiped, before anyone new could connect;
+/// - **what a try did** (`vended`, `revoked`) and **what follows**
+///   (`then`): an account is deleted once its grant is revoked or known to
+///   be gone, which only a well-formed answer saying so shows; a revoke
+///   that failed keeps the account (its token is what a retry revokes
+///   with) and fails the step, until it has failed `REVOKE_TRIES_MAX`
+///   calls over at least `REVOKE_GIVE_UP_AFTER_MS`, when the step gives
+///   that account up: deleted at Pipes, said in the report and the log,
+///   the provider's grant perhaps left. A call whose time ran out before a
+///   vendor call is no failure (`Tried::Cut`);
+/// - **one account's end, in order** (`end_account`, over the cell's
+///   `Vendor`): its vend, its revoke, its end recorded (`Kept::ended`, in
+///   `wipe_revokes`) and only then its delete, so a call cut after the
+///   revoke, or a delete that failed, resumes at the delete, never at a
+///   revoke the provider would now refuse; and **what the step says**
+///   (`Wiped`): an account given up is said deleted at Pipes only once its
+///   delete answered.
+namespace fragment.core.wipe_connections
+
+/// Calls in which an account's revoke may fail before the step gives it up.
+pub const REVOKE_TRIES_MAX: u32 = 5
+/// How long after an account's first failed revoke the step may give it
+/// up: a provider's outage of a few hours never costs a revoke, whatever
+/// the CLI's pace (`WIPE_PAUSE`, two seconds between calls).
+pub const REVOKE_GIVE_UP_AFTER_MS: i64 = 24 * 60 * 60 * 1000
+
+/// The step acts only while the wipe stands before it: a call that read
+/// the person's WorkOS user, then stalled while another finished the wipe
+/// (the registry forgets them, and their next sign-in is someone new under
+/// the same WorkOS user), finds it past and changes nothing.
+pub fn may_end(progress: Option<fragment.core.wipe.Progress>) fails { base.Oops } {
+    match progress {
+        .None => fail base.oops("no wipe of theirs began"),
+        .Some(p) => match p.next() {
+            .Some(.Connections) => {},
+            .Some(step) => fail base.oops("their wipe stands at ${step.name()}, not connections: nothing of theirs is ended here"),
+            .None => fail base.oops("their wipe stands at its end, not connections: nothing of theirs is ended here"),
+        },
+    }
+}
+
+/// The ids of the accounts Pipes' plural list (`GET /user_management/
+/// users/{user}/data_providers?supports_multiple_connections=true`) names
+/// at `provider`: each of `connected_accounts`, in any state (one needing
+/// authorizing again, or one Pipes calls disconnected, may still hold what
+/// Pipes keeps of its grant); where an entry names none so, its one
+/// `connected_account`. An account with no valid id is a fault: no account
+/// is reached by none (`listed`'s docs).
+pub fn listed(answer: std.json.Value, provider: str) -> Vec<str> fails { base.Oops } {
+    let accounts: Vec<std.json.Value> = fragment.core.connection_accounts.entry_accounts(answer, provider)?
+    if accounts.is_empty() {
+        let entry = seq.find(js.items(js.at(answer, "data")), { e => js.at(e, "slug") == shape.of(provider) })
+        if entry is .Some(entry) {
+            let one = js.at(entry, "connected_account")
+            if js.object(one).is_some() {
+                accounts.push(one)
+            }
+        }
+    }
+    let ids: Vec<str> = []
+    for a in accounts {
+        let id = js.at(a, "id").as_str() ?? ""
+        if !fragment.core.connection_accounts.valid_account_id(id) {
+            fail base.oops("Pipes lists an account at $provider with no id")
+        }
+        ids.push(id.clone())
+    }
+    assert ids.len() <= fragment.core.catalog.ACCOUNTS_MAX.to_u64() // a provider's accounts are bounded
+    ids
+}
+
+/// A token Pipes vended for an account's revoke, as Pipes answered.
+@derive(Eq)
+pub enum Vended {
+    /// An access token, which revokes the grant behind it.
+    Token(str),
+    /// None, as Pipes holds no grant usable for one: the account gone (404),
+    /// or a well-formed answer that it is inactive (`{active: false}`, with
+    /// no error or one Pipes names: its provider refused its refresh,
+    /// `needs_reauthorization`; or none installed, `not_installed`). The
+    /// provider's grant is gone, or out of reach of anything Pipes holds.
+    NoGrant,
+    /// Pipes did not answer, answered a fault, or answered what it never
+    /// says (a 200 cut short or unreadable is JSON null here): the grant may live.
+    Failed(str),
+}
+
+/// What Pipes says of an inactive account (WorkOS' API reference, the
+/// token's `error`): any other is no proof of anything.
+pub const INACTIVE_ERRORS: [str; 2] = ["needs_reauthorization", "not_installed"]
+
+/// Pipes' vend (`POST /data-integrations/{provider}/token`) as a revoke reads it.
+pub fn vended(status: u16, answer: std.json.Value) -> Vended {
+    let inactive = js.at(answer, "active") == js.yes(false) && !(answer.get_view("error") is .Some(e) && !((e.as_str() is .Some(e) && seq.has(INACTIVE_ERRORS, e))))
+    let active = js.at(answer, "active") == js.yes(true)
+    match status {
+        200 if active => match js.at(js.at(answer, "access_token"), "access_token").as_str() ?? "" {
+            "" => Vended.Failed("Pipes vended an active token with none in it"),
+            t => Vended.Token(t.clone()),
+        },
+        200 if inactive => Vended.NoGrant,
+        200 => Vended.Failed("Pipes answered its vend with neither a token nor that it holds none"),
+        404 => Vended.NoGrant,
+        s => Vended.Failed("Pipes did not vend a token to revoke ($s)"),
+    }
+}
+
+/// One account's revoke, tried.
+@derive(Eq)
+pub enum Tried {
+    /// The provider confirmed it.
+    Revoked,
+    /// Nothing left to revoke: Pipes holds no usable grant, or the row
+    /// names no revoke.
+    NoGrant,
+    /// The grant may live: kept, and tried again.
+    Failed(str),
+    /// The call's time ran out before its vend: not tried, no failure.
+    Cut,
+}
+
+/// A provider's revocation answer (RFC 7009 §2.2): 200 revoked. Anything
+/// else may leave the grant, Google's 400 `invalid_token` too: the token
+/// revoked is the access token Pipes vended (Pipes vends no refresh
+/// token), and one invalid (expired, or revoked alone) says nothing of the
+/// refresh token behind it. A grant ended at Google already is shown once
+/// Pipes' refresh is refused (`Vended::NoGrant`), or given up.
+pub fn revoked(status: u16, _answer: std.json.Value) -> Tried {
+    match status {
+        200 => Tried.Revoked,
+        s => Tried.Failed("the provider did not revoke it ($s)"),
+    }
+}
+
+/// What the step does with an account after a try.
+@derive(Eq)
+pub enum Then {
+    /// Delete it at Pipes: its grant is revoked, or gone.
+    Delete,
+    /// Keep it, its tries counted: the step fails this call, and the next
+    /// tries again with the token Pipes still holds.
+    Retry,
+    /// Give it up: deleted at Pipes though its revoke never succeeded,
+    /// after `REVOKE_TRIES_MAX` failed calls over `REVOKE_GIVE_UP_AFTER_MS`.
+    /// Said so in the report and the log: the provider may keep its grant
+    /// (no token of it is held anywhere of Finite's after).
+    GiveUp,
+    /// The call's time ran out: the next call tries it, nothing counted.
+    Cut,
+}
+
+/// The tries an account's revoke has failed in earlier calls, and when the
+/// first did (`None`: none failed).
+@derive(Copy, Default, Eq)
+pub struct Failures {
+    pub tries: u32,
+    pub first_ms: Option<i64>,
+}
+
+/// What follows `tried` for an account whose earlier calls failed `before`, now `now_ms`.
+pub fn then(tried: Tried, before: Failures, now_ms: i64) -> Then {
+    match tried {
+        .Revoked | .NoGrant => Then.Delete,
+        .Cut => Then.Cut,
+        .Failed(_) => {
+            let tries = before.tries.saturating_add(1)
+            let since: i64 = before.first_ms.map_or(0, { move f => now_ms.saturating_sub(f) })
+            match tries >= REVOKE_TRIES_MAX && since >= REVOKE_GIVE_UP_AFTER_MS {
+                true => Then.GiveUp,
+                false => Then.Retry,
+            }
+        }
+    }
+}
+
+/// How an account's revoke ended, kept until its delete answered
+/// (`wipe_revokes.ended`), so the next call deletes it at once.
+@derive(Copy, Eq)
+pub enum Ended {
+    /// Revoked, or known gone.
+    Revoked,
+    /// Given up (`Then::GiveUp`).
+    GivenUp,
+}
+
+/// Its stored code: 0 none (its revoke still to try), 1, 2.
+pub fn Ended.code(ended: Option<Ended>) -> i64 {
+    match ended {
+        .None => 0,
+        .Some(.Revoked) => 1,
+        .Some(.GivenUp) => 2,
+    }
+}
+
+/// A stored code read back; any other is a fault.
+pub fn Ended.of_code(code: i64) -> Option<Ended> fails { base.Oops } {
+    match code {
+        0 => .None,
+        1 => .Some(Ended.Revoked),
+        2 => .Some(Ended.GivenUp),
+        c => fail base.oops("a wipe's revoke ended as $c, which no release writes"),
+    }
+}
+
+/// A failed revoke counted (binds: identity, provider, account, now): the
+/// first's time kept; an account whose revoke ended already counts none.
+pub const NOTE_FAILED: str = "INSERT INTO wipe_revokes (identity, provider, account, tries, first_ms, ended) VALUES (?1, ?2, ?3, 1, ?4, 0) ON CONFLICT (identity, provider, account) DO UPDATE SET tries = tries + 1 WHERE ended = 0"
+/// How a revoke ended, kept until its delete (binds: identity, provider,
+/// account, now, `Ended::code`).
+pub const NOTE_ENDED: str = "INSERT INTO wipe_revokes (identity, provider, account, tries, first_ms, ended) VALUES (?1, ?2, ?3, 0, ?4, ?5) ON CONFLICT (identity, provider, account) DO UPDATE SET ended = excluded.ended"
+/// What is kept of one account (binds: identity, provider, account).
+pub const KEPT: str = "SELECT provider, account, tries, first_ms, ended FROM wipe_revokes WHERE identity = ?1 AND provider = ?2 AND account = ?3"
+
+/// What earlier calls kept of an account (`wipe_revokes`).
+@derive(Copy, Default, Eq)
+pub struct Kept {
+    pub failures: Failures,
+    pub ended: Option<Ended>,
+}
+
+/// What the step keeps of an account at the registry (`Vendor::note`).
+@derive(Copy, Eq)
+pub enum Note {
+    /// Its revoke failed this call: counted.
+    Failed,
+    /// Its revoke ended so: kept until it is deleted.
+    Ended(Ended),
+}
+
+/// The calls one account's end makes (the cell's: Pipes, the provider and
+/// the registry; a test's fake). `vend` and `revoke` answer (status, the
+/// answer as JSON, null when it is not) or why there was none, which fails
+/// the try; `delete` and `note` failing fail the step's call.
+/// (A service, where the Rust had a trait, whose functions may not reach the
+/// host in Blood: `provide { Of(…) } { end_account(…)? }`. Rust's
+/// `Vendor::Error`, the caller's own, has no place in a service: its layer
+/// keeps the error it had, and the caller takes that one when this fails.)
+pub service Vendor {
+    /// Now, in ms since the epoch.
+    fn now() -> i64;
+    fn vend(provider: str, id: str) -> (u16, std.json.Value) fails { base.Oops };
+    fn revoke(provider: str, token: str) -> (u16, std.json.Value) fails { base.Oops };
+    /// The account deleted at Pipes (gone already counts).
+    fn delete(provider: str, id: str) fails { base.Oops };
+    /// `note` kept of the account; answers its failed tries so far.
+    fn note(provider: str, id: str, note: Note) -> u32 fails { base.Oops };
+}
+
+/// How one call left an account.
+@derive(Eq)
+pub enum Ending {
+    /// Deleted at Pipes; `given_up` why, when its revoke never succeeded.
+    Deleted { given_up: Option<str> },
+    /// Kept, its revoke failed (`tries` calls so far): tried again.
+    Kept { why: str, tries: u32 },
+    /// The call's time ran out first: the next call goes on with it.
+    Cut,
+}
+
+/// One account's end (`id` at `provider`, of which earlier calls `kept`
+/// what they did): unless an earlier call ended its revoke, vended a
+/// token (begun only before `deadline`) and revoked with it (`revokes`:
+/// the row names a revoke; else there is nothing to revoke), at once, so
+/// a token vended is never left unspent by a slow vend; then that end
+/// recorded before the delete, which begins only before `deadline`. At
+/// most two vendor calls run past the deadline, each within its timeout.
+/// The call's `first` account begins (its vend, or its delete where that
+/// comes first) whatever the time, so a call whose list answered past its
+/// deadline still moves the step on: a call ends within its budget and
+/// one unit (`wipe::CALL_BUDGET_MS`), however slowly Pipes lists.
+pub fn end_account(provider: str, id: str, revokes: bool, kept: Kept, deadline: i64, first: bool) -> Ending needs { Vendor } fails { base.Oops } {
+    // what begins the account begins by this; what follows, by `deadline`
+    let by = if first { i64.MAX } else { deadline }
+    let given_up: Option<str> = match kept.ended {
+        .Some(.Revoked) => .None,
+        .Some(.GivenUp) => .Some("given up in an earlier call after $REVOKE_TRIES_MAX failed revokes"),
+        .None => {
+            let tried = match revokes {
+                true => {
+                    let tried = try_revoke(provider, id, by)
+                    by = deadline
+                    tried
+                }
+                false => Tried.NoGrant,
+            }
+            let failed: Option<str> = match tried { .Failed(why) => .Some(why.clone()), _ => .None }
+            let (ended, why): (Ended, Option<str>) = match (then(tried, kept.failures, Vendor.now()), failed) {
+                (.Cut, _) => return Ending.Cut,
+                (.Retry, .Some(why)) => {
+                    let tries = Vendor.note(provider, id, Note.Failed)?
+                    return Ending.Kept { why: why.clone(), tries }
+                }
+                (.GiveUp, .Some(why)) => (Ended.GivenUp, .Some(why.clone())),
+                (.Delete, _) => (Ended.Revoked, .None),
+                _ => base.broken("a retry or a giving up follows no failed try"),
+            }
+            Vendor.note(provider, id, Note.Ended(ended))?
+            why
+        }
+    }
+    if Vendor.now() > by {
+        return Ending.Cut
+    }
+    Vendor.delete(provider, id)?
+    Ending.Deleted { given_up }
+}
+
+/// `end_account`'s revoke: a vend begun before `deadline`, and the revoke with what it vended.
+priv fn try_revoke(provider: str, id: str, deadline: i64) -> Tried needs { Vendor } {
+    if Vendor.now() > deadline {
+        return Tried.Cut
+    }
+    let token = match (try Vendor.vend(provider, id)) {
+        .Ok((status, answer)) => match vended(status, answer) {
+            .Token(t) => t.clone(),
+            .NoGrant => return Tried.NoGrant,
+            .Failed(why) => return Tried.Failed(why.clone()),
+        },
+        .Err(why) => return Tried.Failed("$why"),
+    }
+    match (try Vendor.revoke(provider, token)) {
+        .Ok((status, answer)) => revoked(status, answer),
+        .Err(why) => Tried.Failed("$why"),
+    }
+}
+
+/// What a call of the step did, as its report says it.
+@derive(Default)
+pub struct Wiped {
+    /// Accounts deleted at Pipes.
+    pub deleted: u64,
+    /// Accounts kept, their revoke failed this call (`provider id: why`).
+    pub kept: Vec<str>,
+    /// Accounts deleted at Pipes this call though their revoke never
+    /// succeeded (`provider id: why`).
+    pub given_up: Vec<str>,
+    /// The call's time ran out before every account was ended.
+    pub cut: bool,
+}
+
+/// No account of this call has ended or been kept yet: the next is its
+/// first (`end_account`'s `first`).
+pub fn Wiped.none_yet(me: Wiped) -> bool {
+    me.deleted == 0 && me.kept.is_empty() && !me.cut
+}
+
+/// `ending` of the account `id` at `provider`, counted.
+pub fn Wiped.add(mut me: Wiped, provider: str, id: str, ending: Ending) {
+    match ending {
+        .Deleted { given_up } => {
+            me.deleted += 1
+            if given_up is .Some(why) {
+                me.given_up.push("$provider $id: $why")
+            }
+        }
+        .Kept { why, tries } => me.kept.push("$provider $id: $why (failed $tries of at least $REVOKE_TRIES_MAX calls)"),
+        .Cut => me.cut = true,
+    }
+}
+
+/// The step is done: every account listed is deleted.
+pub fn Wiped.done(me: Wiped) -> bool {
+    me.kept.is_empty() && !me.cut
+}
+
+/// The step's note, when there is something to say.
+pub fn Wiped.note(me: Wiped) -> Option<str> {
+    let said: Vec<str> = []
+    if !me.given_up.is_empty() {
+        said.push("given up after $REVOKE_TRIES_MAX failed revokes over a day, deleted at Pipes, their grant perhaps left at the provider: ${std.text.join(me.given_up, "; ")}")
+    }
+    if !me.kept.is_empty() {
+        said.push("not revoked, kept for the next call: ${std.text.join(me.kept, "; ")}")
+    }
+    if me.cut {
+        said.push("the call's time ran out: the next call ends the rest")
+    }
+    (if (!said.is_empty()) { .Some(std.text.join(said, ". ")) } else { .None })
+}
+

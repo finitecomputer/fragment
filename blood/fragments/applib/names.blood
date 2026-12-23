@@ -1,0 +1,81 @@
+/// Text from a chat app, as every connector flattens it (each one's
+/// `oneLine`): the characters no one sees (Unicode's `\p{C}`) and its
+/// spaces (`\p{Z}`), a run of them made one space.
+namespace applib
+
+/// Unicode 17's `\p{C}`, as the pinned workerd has it (asked of every
+/// character, not by hand): how far each run is from the end of the one
+/// before, and its length less one, in digits of 45 (`digit`), the least
+/// first, each but a number's last 45 higher.
+priv const UNSEEN: [str; 11] = [
+    "#CV&D1#y3%*'+#%#8#w,#J%V%%'#[%+?'*4:#^(#T%%`%%]&1`%%U%%3#@%%#/(D*p%#l'#,%&%:#+#%&(%-%&%(+%'&#)%=%'#*'&%:#+#&#&#&%%#)'&%'&%*(#%*5-'#-#'#:#+#&#)%.#'#'%%2(%0*+#'#,",
+    "%&%:#+#&#)%-%&%'*''&#)%6-&#*&'#(&&#%#&&&&'&0')&'#(%%)%19(1#'#;#4%-#'#(*&#'#&%(%.*:#'#;#.#)%-#'#(*&('#(%.#'/1#'#W%#'#*'4%>#'#6&<#-#%%+&%'*#%#,).%'/_%'AH&#%#)#<#%",
+    "#;%)#%#+#.%(Cm%#H'K#H#3#1Hd(#%(%%c,#(%+#%#(%M#(%E#(%+#%#(%3#^%#(%h%%D&>){%%*%y2&~%*:,<,8/1#'#&/U&%.).)2#/)~%*O(k%-C#0'0'%&N%).P'>)/&c%%f%#A%/).)2%R%%07r%#q'+a%&",
+    "3&c%(O%/+O(y/%*%J%*%,#%#%#%#C%Y%#3#2%*#7%'#-#/(>(U%3&%?#1&F1E2V''v29/8^L%h,(Q%#%(%%]%*&1<,+#+#+#+#+#+#+#+#v&E>#~%/t(=u%#{%%_&(O#U&#{%,T%#}f2&[%,s+7U(+{(7a%&.)]%",
+    "+k%+0)l&.B&s%#/'E#[%,2%.%_&;@-*%*%*,+#+#a%'v&%.)^i)/;'U%vX(W,%b&I+/)(>#)#%#&#&#f2CN)W%#7#(')#Q''[(&*%*%*%'&+#+0&%0#>#7#&#3%2Es&(''Q%&}%#1&%R%R%y&A&U%2@'H,B(O(B#",
+    "I'2Mi'%.)H'H'L+X%.0#3#+#&#/#3#+#&&X%/{*,:-,;*#N#-i%*%%#P#&&%%;#m%+-S%7#&(E&?(?I]%'8%V%#&(,#'#A%''.*-*e%CK'0,Z%&A%?(>*(/+t%n%Z%W%0W%*R%+.)J&A+&m(C#N#'%&3*+-DR%+N",
+    "9>I@7;,s%'H,c%#)0=*.)Y%#6+K,W&#8.6#S%b%+#%#(#3#/)`%(.)(#,%&%:#+#&#)#.%&%'%%)%(+%+&)..#%%%#J#.#%%%#(#.#&+&@S&#)Am%+.p'Z%%JEj%..)16_%).)8??%3';U(a%Z&x%/,%%%,#&#B#",
+    "&%0,.j%,%R%%/>m%+x%0n%*.z%,|%F1.)-#Q%#2-A&D%:#2m%+#&#P&%#&#-+.)*#&#I#&#**.)P'.f)=*5#M&Ay%%2V%0i8]&g&#).b(k_%Z&0w;3:-u}%(}0Qc'_%iJo0*C#.'v%#.)B%*-k%-.#+#9(7l-_%c",
+    "(R&(=%=Op%'^%*5d%).+,So'LDW&k&a_((#+#&#g*2%@'%%1(+v,^W%c&(1&-*.%(f|%n)&q-);252R%%;,l&`%g)-K%o%+h&8k%q&8/8/|%,=~&z%#l%#&%%%&%(#0#%#+#f%#(%,#+#@#(#)#%&+#k+%h*%m32",
+    ")#3i<C)*r(+#5%+#&#)(c%D%g&Q%&2%.'&U+C4_%(%_.Ns(O'%](C#:+&}(+#(#&#3#c(%4Lq%'.'&e5i%p%b%_((#?#&#%%%#.#(#%#%)%'%#%#%#'#&#%%%#%#%#%#%#&#%%(#+#(#(#%#.#5('#)#5W%&~)P'",
+    "[&/3%3#3#I-y'[%A0P'-*&1*d'z9&5&1&x()0'%20']%+.)L+B%0'&1-Jo++2%1&/&^%#%'4%0'.*^'#_&x:aU9CcX&%`x&%Tq'2w1uZ%S0fEte&(pY(Sht+a)RxW&",
+]
+
+/// A digit's own number: the characters from `#` to `~`, less `$` and `\`.
+priv fn digit_of(c: u8) -> u64 {
+    let n = (c - 35).to_u64()
+    if c > 92 { n - 2 } else if c > 36 { n - 1 } else { n }
+}
+
+/// `\p{C}`: a control, a format character, one for private use, or none
+/// that Unicode has yet.
+@inline(never)
+pub fn unseen(c: u32) -> bool {
+    if c < 0xAD { return c < 0x20 || (c >= 0x7F && c < 0xA0) }
+    // Han and Hangul are most of what is past Latin: none of them
+    if (c >= 0x3400 && c < 0xA48D) || (c >= 0xAC00 && c < 0xD7A4) { return false }
+    let (at, n, scale, end) = (0u64, 0u64, 1u64, false)
+    for row in UNSEEN {
+        for b in std.bytes.of_str(row) {
+            let d = digit_of(b)
+            n += scale * (d % 45)
+            if d >= 45 { scale *= 45; continue }
+            at += n
+            // the start of a run, or one past its end
+            if end { at += 1 }
+            if c.to_u64() < at { return end }
+            end = !end
+            n = 0
+            scale = 1
+        }
+    }
+    false
+}
+
+/// `\p{Z}`: a space of any width, or a line's or a paragraph's end.
+pub fn spaced(c: u32) -> bool {
+    c == 0x20 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// `s.replace(/[\p{C}\p{Z}]+/gu, between)`.
+pub fn flat(s: str, between: str = " ") -> str { runs_as(s, between, { c => spaced(c) || unseen(c) }) }
+
+/// `s.replace(/\p{C}+/gu, " ")`.
+pub fn seen_only(s: str) -> str { runs_as(s, " ", { c => unseen(c) }) }
+
+priv fn runs_as(s: str, between: str, gone: |u32| -> bool) -> str {
+    let (out, run) = ("", false)
+    for c in s.chars() {
+        if gone(c) {
+            if !run { out.push(between) }
+            run = true
+            continue
+        }
+        run = false
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+/// One line of someone's own words, at most `max` characters.
+pub fn one_line(s: str, max: u64) -> str { app.trim(app.first_points(app.trim(flat(s)), max)) }

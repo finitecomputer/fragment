@@ -1,0 +1,133 @@
+namespace fragment.cli.sync.outside
+
+/// Goal: a file outside sync (.gitignore'd) where the fragment has one
+/// is never pulled over, for a viewer or an editor, in a folder's first
+/// pass or a later one: it stays as it is, theirs lands beside it once
+/// per version, the pass reports a conflict, and the ignored file is
+/// never sent. Method: a git folder ignoring a.md holds a draft of it;
+/// the fragment has another a.md; a viewer's mirror, then an editor's
+/// pull and mirror, then a new remote version.
+test "a file outside sync is never pulled over" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.md", b"remote".to_vec()), ("b.md", b"b".to_vec())])
+            mock.view_only("t--k3x9", true)
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.git_folder("outside-sync", "a.md")
+            files.write_text(paths.join(dir, "a.md"), "my private draft")?
+
+            let viewer = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert files.read_to_string(paths.join(dir, "a.md"))? == "my private draft" // {viewer:?}
+            assert viewer.pulled == ["b.md"] && viewer.conflicts.len() == 1 && viewer.unsent.is_empty() && viewer.exit_code() == 3 // {viewer:?}
+            assert fragment.cli.sync.tests.conflict_copies(dir) == ["remote"]
+            let again = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert again.conflicts.len() == 1 && again.pulled.is_empty() // reported while both are there: {again:?}
+            assert fragment.cli.sync.tests.conflict_copies(dir) == ["remote"] // one copy a version
+
+            // its editor's pull and mirror keep it too, and never send it
+            mock.view_only("t--k3x9", false)
+            let pulled = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Pull))?
+            let mirrored = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert files.read_to_string(paths.join(dir, "a.md"))? == "my private draft"
+            assert pulled.conflicts.len() == 1 && mirrored.conflicts.len() == 1 && mirrored.pushed.is_empty() && mirrored.deleted_remote.is_empty() // {pulled:?} {mirrored:?}
+            assert mock.file_at("t--k3x9", "main", "a.md") == .Some(b"remote".to_vec()) // the ignored file is never sent, nor theirs deleted
+            assert mock.commit_pack_count() == 0
+
+            // a new remote version lands beside it too
+            let _ = mock.external_commit("t--k3x9", "main", [("a.md", .Some(b"remote 2".to_vec()))], "theirs")
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert files.read_to_string(paths.join(dir, "a.md"))? == "my private draft"
+            assert fragment.cli.sync.tests.conflict_copies(dir).contains("remote 2") // {:?}
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+/// Goal: an editor's file, synced and then put outside sync (added to
+/// .gitignore), is kept when the fragment's copy moves on, and the
+/// fragment's is never deleted for it. Method: an editor syncs a.md,
+/// ignores it and edits it; another writer changes it; mirror twice.
+test "an editors file put outside sync is kept" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.md", b"v1".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.git_folder("editor-outside", "nothing.md")
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            files.write_text(paths.join(dir, ".gitignore"), "a.md\n")?
+            files.write_text(paths.join(dir, "a.md"), "mine, now private")?
+            let _ = mock.external_commit("t--k3x9", "main", [("a.md", .Some(b"v2".to_vec()))], "theirs")
+            let first = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            let second = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert files.read_to_string(paths.join(dir, "a.md"))? == "mine, now private" // {first:?}
+            assert first.conflicts.len() == 1 && second.deleted_remote.is_empty() && second.pushed.is_empty() // {first:?} {second:?}
+            assert mock.file_at("t--k3x9", "main", "a.md") == .Some(b"v2".to_vec())
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+/// Goal: what is not a regular file where the fragment has one (a pipe,
+/// a link to one) is kept and reported, never read: a pass ends. Method:
+/// a FIFO with no writer at a.md and a link to it at b.md; the pass runs
+/// on a thread, and if it has not ended in 20 s the test opens the
+/// pipe's write end (so the read ends) and fails.
+test "a pipe where the fragment has a file is kept unread" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.md", b"remote a".to_vec()), ("b.md", b"remote b".to_vec())])
+            mock.view_only("t--k3x9", true)
+            let dir = fragment.cli.sync.tests.tmpdir("pipe-kept")
+            let fifo = paths.join(dir, "a.md")
+            files.mkfifo(fifo, 0o644)? // mkfifo
+            files.symlink(fifo, paths.join(dir, "b.md"))?
+            let (stuck, ended) = ends_unread(mock.url, dir, fifo)
+            assert !stuck // a pass read the pipe: {ended:?}
+            assert ended == .Some(.Some(2)) // the pass ended, both kept and reported: {ended:?}
+            assert files.symlink_metadata(fifo)?.kind is .Other // still a pipe
+            assert files.symlink_metadata(paths.join(dir, "b.md"))?.is_symlink()
+            assert fragment.cli.sync.tests.conflict_copies(dir).len() == 2 // theirs beside each
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+/// One mirror pass over `dir`, on a thread: whether it was stuck reading
+/// `fifo` for 20 s, and what it told once it ended.
+priv fn ends_unread(url: str, dir: str, fifo: str) -> (bool, Option<Option<u64>>) needs { fcli.All } {
+    let tx = chan.Queue.new<Option<u64>>(1)
+    defer { tx.free() }
+    scope {
+        let pass = fork { passes_once(url, dir, tx) }
+        let ended = tx.recv_within(os.secs(20))
+        let stuck = ended.is_none()
+        // stuck reading the pipe (through either path): its write end,
+        // opened without waiting and closed, ends each read, at most 50
+        // times, so the test fails and never hangs
+        for _ in 0..50 {
+            if ended.is_some() {
+                break
+            }
+            nudged(fifo)
+            ended = tx.recv_within(os.ms(200))
+        }
+        std.tasks.Task.join_ok(move pass)
+        (stuck, ended)
+    }
+}
+
+/// One mirror pass over `at`, and how many conflicts it told `tx`: none when
+/// it failed.
+priv fn passes_once(url: str, at: str, tx: chan.Queue<Option<u64>>) needs { fcli.All } {
+    let c = fragment.cli.api.Client.new(url, fragment.cli.auth.fixed(7))
+    let _ = tx.send(match (try fragment.cli.sync.pass.sync_once(c, "t--k3x9", at, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))) {
+        .Ok(r) => .Some(r.conflicts.len()),
+        .Err(_) => .None,
+    })
+}
+
+/// `fifo` opened for writing without waiting (`O_NONBLOCK`), and closed.
+priv fn nudged(fifo: str) needs { fcli.All } {
+    let f = files.Open { write: true, flags: std.os.O_NONBLOCK, ..files.how() }.open(fifo) catch { _ => return }
+    (move f).close()
+}

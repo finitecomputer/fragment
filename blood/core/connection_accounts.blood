@@ -1,0 +1,789 @@
+/// Several accounts at one connection (its row's `accounts_max` above 1;
+/// docs/pipes-browser-binding.md, Several accounts): Pipes' plural list,
+/// read in order with its default account, which account an agent's swap
+/// uses, what a callback imports (a first account, another one, or one
+/// connected before, reauthorized), and what Pipes' answer to an import
+/// means. Pure: the cell asks Pipes, and this decides.
+namespace fragment.core.connection_accounts
+
+/// A connected account's id at Pipes (`data_installation_…`), at most.
+pub const ACCOUNT_ID_MAX_BYTES: u64 = 64
+/// An account's identifier (`account_identifier`: the ID token's `sub`,
+/// which the import sets), at most.
+pub const IDENTIFIER_MAX_BYTES: u64 = 255
+/// An owner-chosen nickname for a connected account ("Work", "Personal"),
+/// at most in characters.
+pub const NICKNAME_MAX_CHARS: u64 = 40
+
+/// Whether `id` is a connected account's id as Pipes makes them: 1 to
+/// `ACCOUNT_ID_MAX_BYTES` letters, digits and `_`. It goes in a query and
+/// in a computer's table, and only one Pipes listed is ever used.
+pub fn valid_account_id(id: str) -> bool {
+    ((id.len()) >= 1 && (id.len()) <= ACCOUNT_ID_MAX_BYTES) && base.bytes(id).all({ b => std.text.is_ascii_alnum(b) || b == '_' })
+}
+
+/// Whether `identifier` is one an account may be told apart by: printable,
+/// no space, bounded (Google's `sub` is digits).
+pub fn identifier_ok(identifier: str) -> bool {
+    ((identifier.len()) >= 1 && (identifier.len()) <= IDENTIFIER_MAX_BYTES) && base.bytes(identifier).all({ b => (b >= 0x21 && b <= 0x7e) })
+}
+
+/// Validates and trims an owner-chosen account nickname: 1 to
+/// `NICKNAME_MAX_CHARS` printable non-control characters with no bidi
+/// reordering characters. Empty/whitespace-only returns `Ok(None)` (clear).
+pub fn clean_nickname(raw: str) -> Option<str> fails { base.Oops } {
+    let trimmed = base.trimmed(raw)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let chars = std.text.char_count(trimmed)
+    if chars > NICKNAME_MAX_CHARS {
+        fail base.oops("an account nickname is at most $NICKNAME_MAX_CHARS characters (got $chars)")
+    }
+
+    if base.any_char(trimmed, { c => base.is_control(c) || reorders(c) }) {
+        fail base.oops("an account nickname is one line of plain text with no control characters")
+    }
+    .Some("$trimmed")
+}
+
+priv fn reorders(c: std.text.Char) -> bool {
+    c == 0x200E || c == 0x200F || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069)
+}
+
+/// `PUT /api/connections/{provider}/accounts/{account}`'s body: set/clear a
+/// nickname and/or set/clear this account as the provider's default.
+@derive(Eq)
+pub struct PrefAsk {
+    /// `Some(Some(s))`: set nickname; `Some(None)`: clear nickname; `None`: leave unchanged.
+    pub nickname: Option<Option<str>>,
+    /// `Some(true)`: make default; `Some(false)`: clear default if this account; `None`: leave unchanged.
+    pub default: Option<bool>,
+}
+
+pub fn PrefAsk.parse(body: std.json.Value) -> PrefAsk fails { base.Oops } {
+    let .Some(o) = js.object(body) else {
+        fail base.oops("body must be a JSON object naming `nickname` and/or `default`")
+    }
+    if o.keys().find({ k => k != "nickname" && k != "default" }) is .Some(k) {
+        fail base.oops("account preferences name `nickname` and/or `default`, not ${base.quoted(k)}")
+    }
+    let nickname: Option<Option<str>> = match o.get("nickname") {
+        .None => .None,
+        .Some(.Null) => .Some(.None),
+        .Some(.Str { value: s }) => .Some(clean_nickname(s)?),
+        .Some(_) => fail base.oops("`nickname` must be a string or null"),
+    }
+    let default: Option<bool> = match o.get("default") {
+        .None => .None,
+        .Some(.Bool { value: b }) => .Some(b),
+        .Some(_) => fail base.oops("`default` must be true or false"),
+    }
+    if nickname.is_none() && default.is_none() {
+        fail base.oops("name `nickname` and/or `default` to update")
+    }
+    PrefAsk { nickname, default }
+}
+
+/// A connected account as Pipes describes it, with no token: its id (none
+/// where it was read as the compatibility connection, which needs none),
+/// its identifier (the provider account it is: `connection_signin::
+/// account_identifier`, set by the import), its label as its person knows
+/// it (`account_display_name`: `connection_signin::account_label`), its
+/// state, the scopes it holds (`connection_signin::pipes_scopes`; None
+/// when it names none), and when it was made. `fenced`: one the person
+/// disconnected that Pipes holds still (`fenced`), not theirs to use.
+@derive(Eq)
+pub struct PipesAccount {
+    pub id: Option<str>,
+    pub identifier: Option<str>,
+    pub label: Option<str>,
+    pub state: fragment.proto.computer.ProviderState,
+    pub scopes: Option<Vec<str>>,
+    pub created_at: str,
+    pub fenced: bool,
+}
+
+/// No account: not connected, naming nothing.
+pub fn PipesAccount.none() -> PipesAccount {
+    PipesAccount { id: .None, identifier: .None, label: .None, state: fragment.proto.computer.ProviderState.NotConnected, scopes: .None, created_at: "", fenced: false }
+}
+
+/// A connected account object of Pipes' (one `GET` answers, or one of the
+/// plural list's), read: a state it does not know is not connected, which
+/// names no label and no scopes.
+pub fn described(account: std.json.Value) -> PipesAccount {
+    let state = match js.at(account, "state").as_str() {
+        .Some("connected") => fragment.proto.computer.ProviderState.Connected,
+        .Some("needs_reauthorization") => fragment.proto.computer.ProviderState.NeedsReauthorization,
+        _ => fragment.proto.computer.ProviderState.NotConnected,
+    }
+    let held = state != fragment.proto.computer.ProviderState.NotConnected
+    PipesAccount {
+        id: text_at(account, "id", { i => valid_account_id(i) }),
+        identifier: text_at(account, "account_identifier", { i => identifier_ok(i) }),
+        label: text_at(account, "account_display_name", { l => held && fragment.core.connection_signin.label_ok(l) }),
+        state,
+        scopes: if held { fragment.core.connection_signin.pipes_scopes(account) } else { .None },
+        created_at: text_at(account, "created_at", { t => t.len() <= 64 }) ?? "",
+        fenced: false,
+    }
+}
+
+/// The string at `key`, where it is one `ok` takes.
+priv fn text_at(v: std.json.Value, key: str, ok: (str) -> bool) -> Option<str> {
+    match js.at(v, key).as_str() {
+        .Some(s) => if ok(s) { .Some("$s") } else { .None },
+        .None => .None,
+    }
+}
+
+/// A person's accounts at `provider`, as Pipes' plural list answers them
+/// (`GET /user_management/users/{user}/data_providers?
+/// supports_multiple_connections=true`: `data`, one entry per provider by
+/// its `slug`, each with every one of its `connected_accounts`): those
+/// connected or needing authorizing again, oldest first (by `created_at`,
+/// then id), so the default is stable (`default_of`). No entry is none.
+/// An account with no id, or more than `catalog::ACCOUNTS_MAX`, is a
+/// fault: nothing of such an answer is used.
+pub fn listed(answer: std.json.Value, provider: str) -> Vec<PipesAccount> fails { base.Oops } {
+    let accounts = entry_accounts(answer, provider)?
+    let out: Vec<PipesAccount> = Vec.with_capacity(accounts.len())
+    for a in accounts {
+        let account = described(a)
+        if account.id.is_none() {
+            fail base.oops("Pipes lists an account at $provider with no id")
+        }
+        if account.state != fragment.proto.computer.ProviderState.NotConnected {
+            out.push(account)
+        }
+    }
+    out.sort_by({ (a: PipesAccount, b: PipesAccount) -> std.Ordering => a.created_at.cmp(b.created_at).then(a.id.cmp(b.id)) })
+    out
+}
+
+/// The account objects Pipes' plural list names at `provider`, read as
+/// they are: none where it has no entry, or one of no accounts; a list
+/// that is none, or longer than `catalog::ACCOUNTS_MAX`, a fault.
+pub fn entry_accounts(answer: std.json.Value, provider: str) -> Vec<std.json.Value> fails { base.Oops } {
+    let entries = js.array(js.at(answer, "data")) ?? fail base.oops("Pipes' list of providers has no data")
+    let .Some(entry) = entries.find({ e => is_text(js.at(e, "slug"), provider) }) else { return [] }
+    let theirs = js.at(entry, "connected_accounts")
+    if theirs is .Null {
+        return []
+    }
+    let accounts = js.array(theirs) ?? fail base.oops("Pipes' $provider entry lists its accounts as no list")
+    if accounts.len() > fragment.core.catalog.ACCOUNTS_MAX.to_u64() {
+        fail base.oops("Pipes lists ${accounts.len()} accounts at $provider, more than its limit of ${fragment.core.catalog.ACCOUNTS_MAX}")
+    }
+    accounts
+}
+
+priv fn is_text(v: std.json.Value, s: str) -> bool {
+    match v.as_str() {
+        .Some(t) => t == s,
+        .None => false,
+    }
+}
+
+/// Whether an account's id is there, and this one.
+priv fn has_id(a: PipesAccount, id: str) -> bool {
+    match a.id {
+        .Some(i) => i == id,
+        .None => false,
+    }
+}
+
+/// The account a person's agents use at a provider unless one picked
+/// another: the oldest connected one, else (none connected) the oldest;
+/// never one they disconnected.
+pub fn default_of(accounts: [PipesAccount]) -> Option<PipesAccount> {
+    default_of_with(accounts, .None)
+}
+
+/// Like `default_of`, honoring an owner-selected default account id when
+/// that account is still listed, non-fenced, and connected (falling back to
+/// oldest connected, then oldest non-fenced).
+pub fn default_of_with(accounts: [PipesAccount], chosen_default: Option<str>) -> Option<PipesAccount> {
+    let theirs = seq.keep(accounts, { a => !a.fenced })
+    if chosen_default is .Some(id) {
+        if theirs.find({ a => has_id(a, id) && a.state == fragment.proto.computer.ProviderState.Connected }) is .Some(a) {
+            return .Some(a.clone())
+        }
+    }
+    if theirs.find({ a => a.state == fragment.proto.computer.ProviderState.Connected }) is .Some(a) {
+        return .Some(a.clone())
+    }
+    if chosen_default is .Some(id) {
+        if theirs.find({ a => has_id(a, id) }) is .Some(a) {
+            return .Some(a.clone())
+        }
+    }
+    if theirs.is_empty() { .None } else { .Some(theirs[0].clone()) }
+}
+
+/// A provider's state, from its accounts: connected while any is.
+pub fn state_of(accounts: [PipesAccount]) -> fragment.proto.computer.ProviderState {
+    match default_of(accounts) {
+        .Some(a) => a.state,
+        .None => fragment.proto.computer.ProviderState.NotConnected,
+    }
+}
+
+/// A person's accounts, each a disconnect's lasting fence stands for marked
+/// `fenced` and not connected: all of them while the provider is fenced
+/// whole, else each whose identifier is fenced (one that names none is
+/// never fenced so: `lasting`). Pipes holds them still (a disconnect that
+/// did not finish, or an import that landed after it), and settings offers
+/// to disconnect them again; no agent uses one.
+pub fn fenced(move accounts: Vec<PipesAccount>, whole: bool, identifiers: [str]) -> Vec<PipesAccount> {
+    for a in mut accounts {
+        if whole || (a.identifier is .Some(i) && identifiers.any({ f => f == i })) {
+            a.state = fragment.proto.computer.ProviderState.NotConnected
+            a.fenced = true
+        }
+    }
+    accounts
+}
+
+/// What of a disconnect stays fenced until a connect is known to import
+/// again (registry/object/connection_signin.rs `fence_connection`).
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "snake_case")
+pub enum Lasting {
+    /// The provider whole: nothing Pipes holds there is taken for the
+    /// person's (as with one account).
+    Provider,
+    /// The account of this identifier alone (`connection_signin::FENCE_ACCOUNT`).
+    Account(str),
+    /// Nothing: an account that names no identifier, which no later import
+    /// can be told apart from the person's others by.
+    Nothing,
+}
+
+/// As serde writes it: a variant that holds a value is `{"name": value}`.
+impl std.Json for Lasting {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Provider => js.name("provider", mut out, mut at),
+            .Account(x) => js.held("account", x, mut out, mut at),
+            .Nothing => js.name("nothing", mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Lasting.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = js.variant(bytes, mut at, depth)?
+        match v.name {
+            "provider" => {
+                v.bare()?
+                Lasting.Provider
+            }
+            "account" => Lasting.Account(v.value()?),
+            "nothing" => {
+                v.bare()?
+                Lasting.Nothing
+            }
+            _ => fail v.unknown(),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Lasting")
+    }
+}
+
+/// What a disconnect of `gone`, an account of a person's at a provider
+/// that takes several, leaves fenced, with `others` of theirs there still
+/// (not fenced): that account, by its identifier; one that names none
+/// (imported before identifiers were, or with no ID token), nothing while
+/// they have others, whom a fence of it could not tell from it; the last
+/// of theirs, or none, the provider whole, as with one.
+pub fn lasting(gone: Option<PipesAccount>, others: u64) -> Lasting {
+    match gone {
+        .Some(a) => match a.identifier {
+            .Some(identifier) => Lasting.Account(identifier.clone()),
+            .None => if others > 0 { Lasting.Nothing } else { Lasting.Provider },
+        },
+        .None => Lasting.Provider,
+    }
+}
+
+/// An account as a computer holds it, to choose one for a swap and describe
+/// it to its guest: its id, state, label, optional nickname, default flag,
+/// access level and granted scopes, in its person's list's order.
+@derive(Eq, shape.Serde)
+pub struct Held {
+    pub id: str,
+    pub state: fragment.proto.computer.ProviderState,
+    @shape.Serde(default: true, omit_empty: true)
+    pub account: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub nickname: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub default: bool,
+    @shape.Serde(default: true, omit_empty: true)
+    pub access: Option<fragment.proto.computer.ConnectionAccess>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub granted: Option<Vec<str>>,
+}
+
+impl std.Json for Held {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field("state", x.state)
+        o.field_if(x.account.is_some(), "account", x.account)
+        o.field_if(x.nickname.is_some(), "nickname", x.nickname)
+        o.field_if(x.default, "default", x.default)
+        o.field_if(x.access.is_some(), "access", x.access)
+        o.field_if(x.granted.is_some(), "granted", x.granted)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Held.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Held {
+            id: f.need("id")?,
+            state: f.need("state")?,
+            account: f.or("account", std.Default.default())?,
+            nickname: f.or("nickname", std.Default.default())?,
+            default: f.or("default", std.Default.default())?,
+            access: f.or("access", std.Default.default())?,
+            granted: f.or("granted", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Held")
+    }
+}
+
+/// What a computer holds of each account: those with an id, in order,
+/// never one the person disconnected.
+pub fn held(accounts: [PipesAccount]) -> Vec<Held> {
+    held_with(accounts, [], .None, .None)
+}
+
+/// Like `held`, attaching owner-chosen nicknames, the owner's default flag,
+/// and per-account access level (derived from its catalog OAuth config).
+pub fn held_with(accounts: [PipesAccount], nicknames: [(str, str)], chosen_default: Option<str>, oauth: Option<fragment.core.catalog.ConnectionOAuth>) -> Vec<Held> {
+    let def_id = default_of_with(accounts, chosen_default).and_then({ move a => a.id })
+    let out: Vec<Held> = []
+    for a in accounts {
+        if a.fenced {
+            continue
+        }
+        let .Some(id) = a.id else { continue }
+        let nickname = seq.find_map(nicknames, { n => if n.0 == id { .Some(n.1.clone()) } else { .None } })
+        let access: Option<fragment.proto.computer.ConnectionAccess> = match oauth {
+            .Some(o) => match a.scopes {
+                .Some(g) => fragment.core.connection_signin.access_of(o, g),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        out.push(Held {
+            default: def_id is .Some(d) && d == id,
+            id: id.clone(),
+            state: a.state,
+            account: a.label.clone(),
+            nickname,
+            access,
+            granted: a.scopes.clone(),
+        })
+    }
+    out
+}
+
+/// Why no account is chosen for a swap.
+@derive(Copy, Eq)
+pub enum Unchosen {
+    /// The account the agent uses must be authorized again: its own pick,
+    /// never another account in its place, or the default.
+    NeedsReauthorization,
+    /// No account is connected.
+    NotConnected,
+}
+
+/// The account an agent's swap uses: its pick while that account is
+/// listed (connected; needing authorizing again, refused, never another
+/// in its place), else the default (`default_of`): a pick whose account is
+/// gone falls back to it.
+pub fn chosen(pick: Option<str>, accounts: [Held]) -> str fails { Unchosen } {
+    usable(one_of(pick, accounts))?
+}
+
+/// The account `pick` names, where it is among them; else the connected
+/// default, the first connected, the first.
+priv fn one_of(pick: Option<str>, accounts: [Held]) -> Option<Held> {
+    if pick is .Some(p) {
+        if seq.find(accounts, { a => a.id == p }) is .Some(a) {
+            return .Some(a)
+        }
+    }
+    if first_connected(accounts) is .Some(a) {
+        return .Some(a)
+    }
+    if accounts.is_empty() { .None } else { .Some(accounts[0].clone()) }
+}
+
+/// The default, where it is connected, else the first that is.
+priv fn first_connected(accounts: [Held]) -> Option<Held> {
+    base.either(
+        seq.find(accounts, { a => a.default && a.state == fragment.proto.computer.ProviderState.Connected }),
+        seq.find(accounts, { a => a.state == fragment.proto.computer.ProviderState.Connected }),
+    )
+}
+
+priv fn usable(one: Option<Held>) -> str fails { Unchosen } {
+    match one {
+        .Some(a) if a.state == fragment.proto.computer.ProviderState.Connected => a.id.clone(),
+        .Some(_) => fail Unchosen.NeedsReauthorization,
+        .None => fail Unchosen.NotConnected,
+    }
+}
+
+/// The connected accounts an agent may use at a multi-account provider,
+/// paired with whether each account is the agent's primary/default account.
+/// When a default is connected, it is placed first (so older running guests
+/// that read only the first entry still use the right default).
+///
+/// - `allowed`: `None` means all of the owner's accounts (decision 44);
+///   `Some(ids)` restricts the agent strictly to those account ids.
+/// - `pick`: optional agent-level default account id. If `pick` names an
+///   account present in the allowed scope that currently needs
+///   reauthorization, NO other account is promoted to default (so default
+///   calls fail closed identically for old and new guests, while explicit
+///   account selection still reaches the other connected accounts).
+pub fn active_for(allowed: Option<[str]>, pick: Option<str>, accounts: [Held]) -> Vec<(Held, bool)> {
+    let scoped = match allowed {
+        .None => seq.keep(accounts, { _ => true }),
+        .Some(ids) => seq.keep(accounts, { a => ids.any({ id => id == a.id }) }),
+    }
+    let picked: Option<Held> = match pick {
+        .Some(p) => seq.find(scoped, { a => a.id == p }),
+        .None => .None,
+    }
+    let default_id: Option<str> = match picked {
+        .Some(p) => if p.state == fragment.proto.computer.ProviderState.Connected { .Some(p.id.clone()) } else { .None },
+        .None => first_connected(scoped).map({ move a => a.id.clone() }),
+    }
+    let connected: Vec<Held> = scoped.filter({ a => a.state == fragment.proto.computer.ProviderState.Connected })
+    let out: Vec<(Held, bool)> = Vec.with_capacity(connected.len())
+    if default_id is .Some(def) {
+        if connected.find_index({ a => a.id == def }) is .Some(pos) {
+            out.push((connected[pos].clone(), true))
+            for (i, a) in seq.numbered(connected) {
+                if i != pos {
+                    out.push((a.clone(), false))
+                }
+            }
+            return out
+        }
+    }
+    for a in connected {
+        out.push((a.clone(), false))
+    }
+    out
+}
+
+/// Resolves which connected account an agent's swap targets:
+/// - `target: Some(id)`: an explicit account-bound placeholder (`fcx_<provider>_<tag>`).
+///   Must match that exact account (never substituted with another!).
+/// - `target: None`: a provider-level placeholder (legacy/default). Uses the
+///   agent's allowed default (respecting `allowed` subset and `pick`).
+pub fn chosen_for(allowed: Option<[str]>, pick: Option<str>, target: Option<str>, accounts: [Held]) -> str fails { Unchosen } {
+    if target is .Some(id) {
+        return usable(seq.find(accounts, { a => a.id == id }))?
+    }
+    match allowed {
+        .None => chosen(pick, accounts)?,
+        .Some(ids) => {
+            let scoped = seq.keep(accounts, { a => ids.any({ id => id == a.id }) })
+            usable(one_of(pick, scoped))?
+        }
+    }
+}
+
+/// What a connect is for, as `POST …/authorize` asks it (its body) and
+/// its pending attempt keeps it: an account (a first, or another), or one
+/// of the person's, by its id, connected again (`{account}`: Reconnect to
+/// add, or its Connect again).
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "snake_case")
+pub enum Intent {
+    /// No body: a connect, as with one account.
+    Connect,
+    /// `{add: true}`: another account.
+    Add,
+    /// `{account: "<id>"}`: that account, again.
+    Reconnect(str),
+}
+
+/// As serde writes it: a variant that holds a value is `{"name": value}`.
+impl std.Json for Intent {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Connect => js.name("connect", mut out, mut at),
+            .Add => js.name("add", mut out, mut at),
+            .Reconnect(x) => js.held("reconnect", x, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Intent.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = js.variant(bytes, mut at, depth)?
+        match v.name {
+            "connect" => {
+                v.bare()?
+                Intent.Connect
+            }
+            "add" => {
+                v.bare()?
+                Intent.Add
+            }
+            "reconnect" => Intent.Reconnect(v.value()?),
+            _ => fail v.unknown(),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Intent")
+    }
+}
+
+/// The body of `POST …/authorize`: the access the person picked
+/// (`{access: "read" | "write"}`), and beside it `add: true` or
+/// `account: "<id>"`, never both.
+pub fn Intent.asked(body: std.json.Value) -> (Intent, fragment.proto.computer.ConnectionAccess) fails { base.Oops } {
+    let .Some(o) = js.object(body) else { fail base.oops("a connect's body is an object naming its access: {\"access\": \"read\"} or {\"access\": \"write\"}") }
+    if o.keys().find({ k => k != "access" && k != "add" && k != "account" }) is .Some(k) {
+        fail base.oops("a connect names `access`, and `add` or `account`, not ${base.quoted(k)}")
+    }
+    let word: Option<fragment.proto.computer.ConnectionAccess> = match o.get("access") {
+        .Some(.Str { value: a }) => fragment.proto.computer.ConnectionAccess.of_word(a),
+        _ => .None,
+    }
+    let access = word ?? fail base.oops("a connect names the access its person picked: `read` (read only) or `write` (read and write)")
+    let intent = match (o.get("add"), o.get("account")) {
+        (.None, .None) => Intent.Connect,
+        (.Some(.Bool { value: true }), .None) => Intent.Add,
+        (.None, .Some(account)) => match account {
+            .Str { value: id } if valid_account_id(id) => Intent.Reconnect(id.clone()),
+            _ => fail base.oops("an account is its id, as GET /api/connections lists it"),
+        },
+        (.Some(_), .None) => fail base.oops("`add` is true, or absent"),
+        (.Some(_), .Some(_)) => fail base.oops("a connect adds an account or connects one again, not both"),
+    }
+    (intent, access)
+}
+
+/// Its pending row's columns: `intent` and `account`.
+pub fn Intent.columns(me: Intent) -> (str, Option<str>) {
+    match me {
+        .Connect => ("connect", .None),
+        .Add => ("add", .None),
+        .Reconnect(id) => ("reconnect", .Some(id.clone())),
+    }
+}
+
+/// Read back from its pending row's columns. None: no intent this code
+/// knows (a newer release's), which finishes nothing.
+pub fn Intent.of_columns(intent: str, account: Option<str>) -> Option<Intent> {
+    match (intent, account) {
+        ("connect", .None) => .Some(Intent.Connect),
+        ("add", .None) => .Some(Intent.Add),
+        ("reconnect", .Some(id)) if valid_account_id(id) => .Some(Intent.Reconnect("$id")),
+        _ => .None,
+    }
+}
+
+/// The import a callback makes at Pipes.
+@derive(Eq)
+pub enum Import {
+    /// The compatibility connection (no intent): a person's first account,
+    /// as with one account (a 409 then updates it).
+    Compatibility,
+    /// Another account (`connection_intent: "add"`).
+    Add,
+    /// An account connected before, its grant replaced (`PUT`, naming it,
+    /// `connection_intent: "reauthorize"`).
+    Reauthorize(str),
+}
+
+/// A connect refused before Pipes is asked: the person has the row's
+/// `accounts_max` accounts already.
+@derive(Copy, Eq)
+pub struct Full {}
+
+/// The import a callback makes, from what the person asked (`intent`),
+/// the accounts Pipes lists for them there (`listed`: every one, fenced
+/// or not), and the grant's identifier (`connection_signin::
+/// account_identifier`; None: no ID token). Pipes tells no duplicate
+/// apart, so this does: a grant of an account already listed (its
+/// identifier) reauthorizes that account, whatever was asked. A reconnect
+/// of an account listed reauthorizes it unless the grant is plainly
+/// another's (both name identifiers, and they differ), which is added. A
+/// person's first account is the compatibility connection; another is
+/// added, unless they have `max` already.
+pub fn import_of(intent: Intent, listed: [PipesAccount], identifier: Option<str>, max: u8) -> Import fails { Full } {
+    if identifier is .Some(i) {
+        if seq.find(listed, { a => (a.identifier is .Some(own) && own == i) }) is .Some(same) {
+            return Import.Reauthorize(id_of(same))
+        }
+    }
+    if intent is .Reconnect(id) {
+        if seq.find(listed, { a => has_id(a, id) }) is .Some(again) {
+            if again.identifier.is_none() || identifier.is_none() {
+                return Import.Reauthorize(id_of(again))
+            }
+        }
+    }
+    if listed.is_empty() {
+        return Import.Compatibility
+    }
+    if listed.len() >= max.to_u64() {
+        fail Full {}
+    }
+    Import.Add
+}
+
+priv fn id_of(a: PipesAccount) -> str {
+    base.must(a.id.clone(), "a listed account has an id")
+}
+
+/// An import's body for several accounts: the account's identifier (so a
+/// later grant of it is told apart), and an addition's intent.
+pub fn import_body(move body: std.json.Value, import: Import, identifier: Option<str>) -> std.json.Value {
+    if identifier is .Some(i) {
+        js.put(mut body, "account_identifier", shape.of(i))
+    }
+    if import == Import.Add {
+        js.put(mut body, "connection_intent", js.text("add"))
+    }
+    body
+}
+
+/// A reauthorization's query (the account it names, and its intent), as
+/// WorkOS' SDK sends them on `PUT` (`updateUserConnectedAccount`).
+pub fn reauthorize_query(id: str) -> str {
+    assert valid_account_id(id) // a listed account's id
+    forms.new().pair("connected_account_id", id).pair("connection_intent", "reauthorize").finish()
+}
+
+/// What Pipes' answer to an import means.
+@derive(Copy, Eq)
+pub enum Imported {
+    /// 200 or 201: the account is connected.
+    Done,
+    /// 409 of the compatibility connection: it is there, and is updated.
+    Conflict,
+    /// 409 `connected_account_limit_reached`: Pipes holds its most.
+    Full,
+    /// 404 `multiple_connections_unavailable`: Pipes connects one account
+    /// a person for now (until WorkOS enables additional connections).
+    Unavailable,
+    /// Another 4xx: refused, nothing imported.
+    Refused,
+    /// Anything else: its outcome unknown (a 5xx, no answer), never asked
+    /// again; it may yet land at Pipes.
+    Failed,
+}
+
+/// `status` and its `answer` (Pipes' error `code`), read.
+pub fn imported(status: u16, answer: std.json.Value) -> Imported {
+    let code: Option<str> = match js.at(answer, "code").as_str() {
+        .Some(c) => .Some(c.clone()),
+        .None => js.at(answer, "error").as_str().map({ move e => e.clone() }),
+    }
+    match (status, code) {
+        (200 | 201, _) => Imported.Done,
+        (404, .Some("multiple_connections_unavailable")) => Imported.Unavailable,
+        (409, .Some("connected_account_limit_reached")) => Imported.Full,
+        (409, _) => Imported.Conflict,
+        (s, _) if s >= 400 && s <= 499 => Imported.Refused,
+        _ => Imported.Failed,
+    }
+}
+
+/// A callback's longest wait for another's decision at the same account
+/// (`Deciding`): its read of the list and its import, each within the
+/// vendor's 30 s, and an update after a 409.
+pub const DECIDE_WAIT_MS: i64 = 95_000
+/// How long an import whose outcome is unknown keeps others from deciding
+/// at its account (`Deciding::release`): it may land meanwhile, and a list
+/// read before it does would lack it.
+pub const UNCERTAIN_HOLD_MS: i64 = 60_000
+
+/// The callbacks deciding which import to make at an account of several
+/// (`connection_signin::Account`: a person's at a provider), one at a time
+/// from its read of the list to its import's answer, so two that finish
+/// together never both add the same provider account, nor both pass the
+/// row's `accounts_max`: the second reads the list once the first has
+/// imported. An import whose outcome is unknown holds the account a while
+/// longer (`UNCERTAIN_HOLD_MS`), refusing others, which could read a list
+/// that lacks it. The Registry keeps it in memory, as `Finishing`: a
+/// restarted one has none under way. At most one hold a callback under
+/// way, and the uncertain ones of the last `UNCERTAIN_HOLD_MS`.
+@derive(Default)
+pub struct Deciding {
+    priv holds: Vec<Hold>,
+}
+
+priv struct Hold {
+    priv account: fragment.core.connection_signin.Account,
+    /// The callback deciding, or none: an import's outcome unknown, until
+    /// `until`.
+    priv by: Option<u64>,
+    priv until: i64,
+}
+
+/// What a callback's ask to decide at an account finds.
+@derive(Copy, Eq)
+pub enum Turn {
+    /// Its turn: it holds the account until it releases it.
+    Taken,
+    /// Another callback decides there now: ask again shortly.
+    Busy,
+    /// An import there has no known outcome yet: refused.
+    Uncertain,
+}
+
+/// Callback `id` asks to decide at `account`, at `now`.
+pub fn Deciding.take(mut me: Deciding, account: fragment.core.connection_signin.Account, id: u64, now: i64) -> Turn {
+    me.holds.retain({ h => h.by.is_some() || h.until > now })
+    assert !me.holds.any({ h => h.by == .Some(id) }) // a callback decides once
+    match me.holds.find({ h => h.account == account }) {
+        .Some(h) if h.by.is_some() => Turn.Busy,
+        .Some(_) => Turn.Uncertain,
+        .None => {
+            me.holds.push(Hold { account: account.clone(), by: .Some(id), until: i64.MAX })
+            Turn.Taken
+        }
+    }
+}
+
+/// Every import whose outcome was unknown is let go, as its while
+/// running out (a test's lever).
+pub fn Deciding.forget_uncertain(mut me: Deciding) {
+    me.holds.retain({ h => h.by.is_some() })
+}
+
+/// Callback `id`'s turn over: its import's outcome known (None), or
+/// unknown, holding the account until `uncertain_until`.
+pub fn Deciding.release(mut me: Deciding, id: u64, uncertain_until: Option<i64>) {
+    let at = base.must(me.holds.find_index({ h => h.by == .Some(id) }), "a callback releases the turn it took")
+    match uncertain_until {
+        .Some(until) => {
+            me.holds[at].by = .None
+            me.holds[at].until = until
+        }
+        .None => {
+            let _ = base.must((try me.holds.remove(at)).ok(), "the hold just found")
+        }
+    }
+}
+

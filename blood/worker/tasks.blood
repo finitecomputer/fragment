@@ -1,0 +1,151 @@
+/// Doing several things at once, and one thing at a time: what `futures` is
+/// to the Rust cell. Blood is synchronous; a call that waits suspends its
+/// whole activation, and others run meanwhile (README.md, "Waiting").
+namespace worker
+
+/// Runs both at once; both answers. A branch may use what is around it, as
+/// any closure may: this call does not return before both are done.
+pub fn join<A, B>(a: () -> A from {}, b: () -> B from {}) -> (A, B) needs { Host } {
+    let left: Option<A> = .None
+    let right: Option<B> = .None
+    let _ = Host.resumed(Host.join_wait(2, |i: u32, _c: std.ffi.Ctx| -> () {
+        if i == 0 { left = .Some(a()) } else { right = .Some(b()) }
+    }, std.ffi.Ctx.null()))
+    (left ?? broken("join: no left"), right ?? broken("join: no right"))
+}
+
+/// Runs `each` on every item at once; the answers, in the items' order. An
+/// `each` that fails answers its `Result`: `{ x => try ask(x) }`.
+pub fn join_all<T, R>(items: [T], each: |T| -> R from {}) -> Vec<R> needs { Host } {
+    if items.len() == 0 { return [] }
+    let out: Vec<Option<R>> = []
+    for _ in 0..items.len() { out.push(.None) }
+    let _ = Host.resumed(Host.join_wait(items.len().to_u32(), |i: u32, _c: std.ffi.Ctx| -> () {
+        let answer = each(items[i.to_u64()])
+        out[i.to_u64()] = .Some(answer)
+    }, std.ffi.Ctx.null()))
+    let answers: Vec<R> = []
+    for one in move out { answers.push(one ?? broken("join_all: a branch had no answer")) }
+    answers
+}
+
+/// Which of two was done first, with its answer.
+pub enum Either<A, B> { Left(A), Right(B) }
+
+/// Runs both until one is done. The other is dropped where it waits: it
+/// never runs again, not its `defer`s and not its `catch`es, as a dropped
+/// future does not. What it had on the heap is not given back (its stack, its
+/// arena, its handles and its locks are), so a loser should hold little.
+pub fn select<A, B>(a: () -> A from {}, b: () -> B from {}) -> Either<A, B> needs { Host } {
+    let left: Option<A> = .None
+    let right: Option<B> = .None
+    let first = Host.resumed(Host.race_wait(2, |i: u32, _c: std.ffi.Ctx| -> () {
+        if i == 0 { left = .Some(a()) } else { right = .Some(b()) }
+    }, std.ffi.Ctx.null()))
+    if first == 0 {
+        .Left(left ?? broken("select: no left"))
+    } else {
+        .Right(right ?? broken("select: no right"))
+    }
+}
+
+/// `f`'s answer, or none once `ms` have passed (`select` with a `Delay`).
+pub fn within<A>(ms: u64, f: () -> A from {}) -> Option<A> needs { Host } {
+    match select({ => f() }, { => sleep_ms(ms) }) {
+        .Left(answer) => .Some(answer),
+        .Right(_) => .None,
+    }
+}
+
+/// A lock whose waiters wait in turn, held across waits: what
+/// `futures::lock::Mutex<()>` is for. `Copy`: a copy is the same lock.
+///
+///     let held = me.plane.lock()
+///     defer held.release()
+@derive(Copy)
+pub struct Mutex { id: u32 }
+
+/// Holding it. It must be released: the compiler refuses one that is not.
+/// An activation that ends, or is dropped, releases what it still holds.
+pub linear struct Held { id: u32 }
+
+/// It lives as a `RefCell` does: with its object, or with its event.
+pub fn Mutex.new() -> Mutex needs { Host } { Mutex { id: Host.lock_new() } }
+
+pub fn Mutex.keep(m: Mutex) -> Mutex needs { Host } {
+    Host.lock_keep(m.id)
+    m
+}
+
+/// Gone before its owner is: for locks made by the name, whose number has
+/// no end. Nobody holds it and nobody waits for it, or it is a trap; so is
+/// a use of it after.
+pub fn Mutex.forget(m: Mutex) needs { Host } {
+    Host.lock_forget(m.id)
+}
+
+/// Waits for its turn, then holds it.
+pub fn Mutex.lock(m: Mutex) -> Held needs { Host } {
+    let _ = Host.resumed(Host.lock_wait(m.id))
+    Held { id: m.id }
+}
+
+/// Holds it, if nobody does.
+pub fn Mutex.try_lock(m: Mutex) -> Option<Held> needs { Host } {
+    if Host.lock_try(m.id) == 0 { return .None }
+    .Some(Held { id: m.id })
+}
+
+pub fn Held.release(move h: Held) needs { Host } {
+    let Held { id } = move h
+    Host.lock_free(id)
+}
+
+/// Values handed from one activation to another, in order, with no bound
+/// (`futures::channel::mpsc::unbounded`, and `oneshot` for one value). A
+/// `.clone()` is the same channel: its sender and its receiver are one type.
+pub struct Channel<T> { queue: RefCell<Queued<T>>, signal: u32 }
+
+priv struct Queued<T> { items: Vec<T>, closed: bool }
+
+pub fn Channel.new<T: std.Storable>() -> Channel<T> needs { Host } {
+    Channel<T> { queue: RefCell.new<Queued<T>>(Queued<T> { items: [], closed: false }), signal: Host.signal_new() }
+}
+
+/// The same channel, to live as long as the object does (`RefCell.keep`).
+pub fn Channel.keep<T: std.Storable>(move c: Channel<T>) -> Channel<T> needs { Host } {
+    Host.signal_keep(c.signal)
+    Channel<T> { queue: c.queue.clone().keep(), signal: c.signal }
+}
+
+/// Hands one on; false once the channel is closed.
+pub fn Channel.send<T: std.Storable>(c: Channel<T>, move value: T) -> bool needs { Host } {
+    let q = c.queue.take_out()
+    let open = !q.closed
+    if open { q.items.push(value) }
+    c.queue.put_back(q)
+    if open { Host.signal_raise(c.signal) }
+    open
+}
+
+/// No more will be sent: who receives gets what is left, then none.
+pub fn Channel.close<T: std.Storable>(c: Channel<T>) needs { Host } {
+    let q = c.queue.take_out()
+    q.closed = true
+    c.queue.put_back(q)
+    Host.signal_raise(c.signal)
+}
+
+/// The next value, waiting for it; none once it is closed and empty.
+pub fn Channel.next<T: std.Storable>(c: Channel<T>) -> Option<T> needs { Host } {
+    while true {
+        let q = c.queue.take_out()
+        let first: Option<T> = if q.items.len() > 0 { q.items.try_remove(0) } else { .None }
+        let closed = q.closed
+        c.queue.put_back(q)
+        if first is .Some(_) { return first }
+        if closed { return .None }
+        let _ = Host.resumed(Host.signal_wait(c.signal))
+    }
+    .None
+}

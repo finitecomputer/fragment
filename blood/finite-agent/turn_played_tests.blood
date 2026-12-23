@@ -1,0 +1,201 @@
+/// Random turns as the Rust crate ran them (`turn_recorded_tests.blood`),
+/// run again here: what was asked in `s`, what came of it in `o`.
+namespace fragment.finite_agent.turn
+
+priv struct Stage {
+    s: std.json.Value,
+    /// Model calls so far, and what is left of the last one's lines.
+    asked: std.sync.Mutex<u64>,
+    lines: std.sync.Mutex<Vec<std.json.Value>>,
+    requests: std.sync.Mutex<Vec<str>>,
+    drafts: std.sync.Mutex<Vec<str>>,
+    calls: std.sync.Mutex<Vec<std.json.Value>>,
+    usage: std.sync.Mutex<Vec<std.json.Value>>,
+    stopped: std.sync.Atomic<bool>,
+    pending: std.sync.Atomic<bool>,
+}
+
+priv fn refusal(n: i64) -> oi_kit.ProviderError {
+    match n {
+        0 => .NotConfigured,
+        1 => .Authentication("why"),
+        2 => .ContextLengthExceeded("why"),
+        3 => .RateLimitExceeded { details: "why", retry_delay_ms: .None },
+        4 => .ServerError("why"),
+        5 => .NetworkError("why"),
+        6 => .RequestFailed("why"),
+        7 => .InvalidValue("why"),
+        8 => .ExecutionError("why"),
+        9 => .UsageError("why"),
+        10 => .NotImplemented("why"),
+        11 => .EndpointNotFound("why"),
+        12 => .CreditsExhausted { details: "why", top_up_url: .None },
+        _ => .Refusal { details: "why", category: .None },
+    }
+}
+
+priv layer StageTransport(stage: Stage): fragment.finite_agent.provider.StreamTransport {
+    fn open_stream(request: std.json.Value) fails { oi_kit.ProviderError } {
+        stage.requests.with({ mut l => l.push(request.encode()) })
+        let at = stage.asked.with({ mut n =>
+            n += 1
+            n - 1
+        })
+        let next = js.nth(js.at(stage.s, "responses"), at)
+        if js.at(next, "refuse").as_i64() is .Some(n) { fail refusal(n) }
+        stage.lines.with({ mut l => l = js.items(js.at(next, "lines")) })
+    }
+
+    fn next_line() -> Option<str> fails { base.Oops } {
+        let next: Option<std.json.Value> = .None
+        stage.lines.with({ mut l => if !l.is_empty() { next = (try l.remove(0)).ok() } })
+        let .Some(line) = next else { return .None }
+        .Some(line.as_str() ?? fail base.oops("connection reset"))
+    }
+
+    fn close_stream() { stage.lines.with({ mut l => l = [] }) }
+}
+
+priv layer StageDrafts(stage: Stage): DraftSink {
+    fn on_draft(text: str) { stage.drafts.with({ mut l => l.push(text.clone()) }) }
+}
+
+priv layer StageStops(stage: Stage): oi_kit.Cancel {
+    fn stopped() -> bool { stage.stopped.load(.SeqCst) }
+    fn until(work: () -> ()) -> bool {
+        work()
+        !stage.pending.swap(false, .SeqCst)
+    }
+}
+
+priv layer StageHost(stage: Stage): fragment.finite_agent.tools.ToolProvider {
+    fn tools() -> Vec<fragment.finite_agent.tools.ToolSpec> fails { base.Oops } {
+        match js.word(stage.s, "listing") {
+            "fail" => fail base.oops("the listing failed"),
+            "stop" => stage.stopped.store(true, .SeqCst),
+            "pend" => {
+                stage.stopped.store(true, .SeqCst)
+                stage.pending.store(true, .SeqCst)
+            }
+            _ => {}
+        }
+        js.items(js.at(stage.s, "tools")).map({ t => fragment.finite_agent.tools.ToolSpec { name: nth_word(t, 0), description: nth_word(t, 1), input_schema: js.nth(t, 2) } })
+    }
+
+    fn call(name: str, arguments: std.json.Value) -> Result<str, str> {
+        let at = stage.calls.with({ mut l =>
+            l.push(js.list([js.text(name), js.text(arguments.encode())]))
+            l.len() - 1
+        })
+        let answer = js.nth(js.at(stage.s, "answers"), at)
+        match nth_word(answer, 0) {
+            "err" => .Err(nth_word(answer, 1)),
+            "stop" => {
+                stage.stopped.store(true, .SeqCst)
+                stage.pending.store(true, .SeqCst)
+                .Ok("")
+            }
+            _ => .Ok(nth_word(answer, 1)),
+        }
+    }
+}
+
+priv fn nth_word(v: std.json.Value, i: u64) -> str {
+    let at = js.nth(v, i)
+    (at.as_str() ?? "").clone()
+}
+
+priv fn nth_count(v: std.json.Value, i: u64) -> u64 { (js.nth(v, i).as_i64() ?? 0).to_u64() }
+
+/// What came of the turn `s`, in the shape the Rust's was recorded in.
+priv fn played(s: std.json.Value) -> std.json.Value needs { rusqlite.Raw } fails { base.Oops } {
+    let stage = Stage {
+        s: s.clone(),
+        asked: std.sync.Mutex.new(0u64),
+        lines: std.sync.Mutex.new([]),
+        requests: std.sync.Mutex.new([]),
+        drafts: std.sync.Mutex.new([]),
+        calls: std.sync.Mutex.new([]),
+        usage: std.sync.Mutex.new([]),
+        stopped: std.sync.Atomic.new(false),
+        pending: std.sync.Atomic.new(false),
+    }
+    let ran = on_stage(stage)
+    let Stage { asked, lines, requests, drafts, calls, usage, .. } = move stage
+    let _ = std.sync.Mutex.into_inner(move asked)
+    let _ = std.sync.Mutex.into_inner(move lines)
+    let o = js.kept([
+        ("requests", js.all(std.sync.Mutex.into_inner(move requests))),
+        ("drafts", js.all(std.sync.Mutex.into_inner(move drafts))),
+        ("calls", js.list(std.sync.Mutex.into_inner(move calls))),
+        ("usage", js.list(std.sync.Mutex.into_inner(move usage))),
+    ])
+    match ran {
+        .Ok(r) => js.place(mut o, "res", js.list([js.text(r.answer), js.of(r.model_calls), js.of(r.stream_chunks), js.yes(r.stopped), js.yes(r.bounded)])),
+        .Err(e) => js.place(mut o, "err", js.text(e.says)),
+    }
+    o
+}
+
+priv fn on_stage(stage: Stage) -> Result<TurnResult, base.Oops> needs { rusqlite.Raw } {
+    let made = try fragment.finite_agent.sql.in_memory()
+    let conn = match made {
+        .Ok(conn) => conn,
+        .Err(e) => return .Err(e),
+    }
+    let res = provide { fragment.finite_agent.sql.TestSql(conn), StageTransport(stage), StageDrafts(stage), StageStops(stage) } {
+        if js.at(stage.s, "tools").is_null() {
+            provide { fragment.finite_agent.tools.NoTools() } { try taken(stage) }
+        } else {
+            provide { StageHost(stage) } { try taken(stage) }
+        }
+    }
+    let _ = try conn.close()
+    res
+}
+
+priv fn taken(stage: Stage) -> TurnResult needs { fragment.finite_agent.sql.Sql, fragment.finite_agent.provider.StreamTransport, fragment.finite_agent.tools.ToolProvider, DraftSink, oi_kit.Cancel } fails { base.Oops } {
+    let s = stage.s
+    let mem = fragment.finite_agent.memory.MemoryEngine.new(fragment.finite_agent.memory.HybridConfig.default())
+    for l in js.items(js.at(s, "log")) {
+        let _ = mem.append_log(nth_word(l, 0), nth_word(l, 1), nth_word(l, 2), nth_word(l, 3), nth_word(l, 4), js.nth(l, 5).as_i64() ?? 0)?
+    }
+    let limits = js.at(s, "limits")
+    let effort: fragment.finite_agent.provider.ThinkingEffort = match js.at(s, "effort").as_i64() {
+        .Some(0) => .Off,
+        .Some(1) => .Low,
+        _ => .High,
+    }
+    let dialect: fragment.finite_agent.provider.ProviderDialect = if js.word(s, "dialect") == "w" { .WorkersAi } else { .OpenRouter }
+    let provider = fragment.finite_agent.provider.StreamingOpenAiProvider.new("fake", dialect, effort)
+    let ran = try run_turn(
+        TurnInput {
+            system: js.word(s, "system"),
+            scope: if js.at(s, "scope").is_null() { fragment.finite_agent.memory.AccessScope.OwnerAll } else { fragment.finite_agent.memory.AccessScope.SingleChat(js.word(s, "scope")) },
+            chat_id: js.word(s, "chat_id"),
+            chat_title: js.word(s, "chat_title"),
+            now_iso: js.word(s, "now"),
+            user_message: js.word(s, "user"),
+        },
+        TurnConfig {
+            model_id: js.word(s, "model"),
+            max_tokens: js.at(s, "max_tokens").as_i64().map({ move n => n.to_i32() }),
+            max_model_calls: (js.at(s, "max_model_calls").as_i64() ?? 0).to_u64(),
+            tools: fragment.finite_agent.tools.ToolLimits { model_calls: nth_count(limits, 0), calls: nth_count(limits, 1), result_bytes: nth_count(limits, 2) },
+        },
+        mem,
+        mut provider,
+    )
+    stage.usage.with({ mut l => l = provider.recorded_usage().map({ u =>
+        js.list([js.text(u.model), js.of(u.input_tokens), js.of(u.cached_tokens), js.of(u.output_tokens), js.of(u.reasoning_tokens), js.of(u.stream_chunks)])
+    }) })
+    ran?
+}
+
+test "random turns come to what they came to in Rust" {
+    for (i, line) in seq.numbered(RECORDED_TURNS.split("\n")) {
+        let v = js.parse_kept(line) catch { e => fail base.oops("line $i: ${js.says(e)}") }
+        let got = provide { rusqlite.Raw } { played(js.at(v, "s"))? }
+        assert "$i ${got.encode()}" == "$i ${js.at(v, "o").encode()}"
+    }
+}

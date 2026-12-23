@@ -1,0 +1,202 @@
+namespace fragment.bridge.driver
+
+/// Goal (M17; Codex on #1358): a marker moves to a turn only once its
+/// runtime has it (`Event::Taken`), or ended it untaken when that memory
+/// was current (it never reached it), never one that was to tell it the
+/// chat; under a hold only once the hold is gone.
+test "a marker names a turn its runtime took" {
+    provide { bridge.Host } {
+        let root = paths.join(os.temp_dir(), "marks-${os.pid()}")
+        let _ = try files.remove_dir_all(root)
+        files.create_dir_all(root)?
+        let memory = paths.join(root, "juniper--k3x9")
+        let hold = chan.Watch.new(false)
+        let marks = Marks.new(hold)
+        scope {
+            let after = fork { marks.after_holds() }
+            marks.due("t1", memory, "talk--k3x9", false)
+            assert fragment.bridge.seen.read(memory, "talk--k3x9") == .None // due, not taken
+            marks.taken("t1", true)
+            assert fragment.bridge.seen.read(memory, "talk--k3x9") == .Some("t1")
+            marks.taken("t1", false)
+            assert fragment.bridge.seen.read(memory, "talk--k3x9") == .Some("t1") // taken, then ended: once
+            marks.due("t2", memory, "talk--k3x9", false)
+            marks.taken("t2", false)
+            assert fragment.bridge.seen.read(memory, "talk--k3x9") == .Some("t2") // ended untaken, its memory current before: it never reached it
+            // Alex's bot on #1358: one that was to tell the chat, ended untaken
+            marks.due("told", memory, "talk--k3x9", true)
+            marks.taken("told", false)
+            assert fragment.bridge.seen.read(memory, "talk--k3x9") == .Some("t2") // the chat never heard: the marker stays
+            marks.due("told2", memory, "talk--k3x9", true)
+            marks.taken("told2", true)
+            assert fragment.bridge.seen.read(memory, "talk--k3x9") == .Some("told2") // the chat heard
+            marks.due("lost", memory, "talk--k3x9", false)
+            marks.due("t2b", memory, "talk--k3x9", false)
+            marks.taken("lost", true)
+            assert fragment.bridge.seen.read(memory, "talk--k3x9") == .Some("told2") // one let go of is no longer due
+            marks.taken("t2b", true)
+            let _ = hold.set(true)
+            marks.due("t3", memory, "talk--k3x9", false)
+            marks.taken("t3", true)
+            assert fragment.bridge.seen.read(memory, "talk--k3x9") == .Some("t2b") // held: it waits
+            // the turn after, handed while the hold lasts, compares with it
+            assert marks.seen(memory, "talk--k3x9") == .Some("t3") // held: the turn after sees what it took
+            assert marks.seen(memory, "other--k3x9") == .None
+            // Codex on 625dc1fb: its memory lost while it waits hides nothing
+            let other = paths.join(root, "maple--k3x9")
+            base.sure((try fragment.bridge.seen.write(other, "talk--k3x9", "m1")), "written")
+            marks.due("m2", other, "talk--k3x9", false)
+            marks.taken("m2", true)
+            assert marks.seen(other, "talk--k3x9") == .Some("m2")
+            base.sure((try files.remove_dir_all(other)), "it is there")
+            assert marks.seen(other, "talk--k3x9") == .None // its memory lost: no marker, waiting or not
+            let _ = hold.set(false)
+            for _ in 0..100 {
+                // written first and let go of just after, by another thread
+                if fragment.bridge.seen.read(memory, "talk--k3x9") == .Some("t3") && marks.due.with({ mut d => d.ready.is_empty() }) {
+                    break
+                }
+                let _ = task.sleep(os.ms(10))
+            }
+            assert fragment.bridge.seen.read(memory, "talk--k3x9") == .Some("t3") // the hold gone: written
+            assert marks.due.with({ mut d => d.ready.is_empty() }) // written, or dropped: none waits
+            assert !files.exists(other) // a memory lost while its marker waited gets none
+            hold.close()
+            std.tasks.Task.join_ok(move after)
+        }
+        marks.free()
+        hold.free()
+        files.remove_dir_all(root)?
+    }
+}
+
+/// A reply, interim or not.
+priv fn sunny(interim: bool) -> std.json.Value {
+    fragment.bridge.records.reply("It'll be sunny.", "t1", [], 0, interim)
+}
+
+/// A card's option.
+priv fn option(id: str, label: str, words: bool) -> fragment.bridge.records.PromptOption {
+    fragment.bridge.records.PromptOption { id: id.clone(), label: label.clone(), style: .None, words, computer: false }
+}
+
+/// Goal (SimpleX, after #584's mid-turn replies; per chat since Paul's
+/// 2026-10-26): of what an agent posts in its owner's SimpleX chat, their
+/// app gets every reply that is not interim (its answer, an open
+/// question, something said unasked), its files with it, and a card's
+/// question with its choices; the model's words before a tool call stay
+/// in the chat, as the chat's push leaves them out, and so do a turn's
+/// work and its owner's own words from the phone.
+test "what goes back over simplex" {
+    assert for_simplex(fragment.bridge.records.CHAT, sunny(false), 0) == .Some("It'll be sunny.")
+    assert for_simplex(fragment.bridge.records.CHAT, sunny(false), 2) == .Some("It'll be sunny.") // its files go as files, not noted
+    assert for_simplex(fragment.bridge.records.CHAT, sunny(true), 0) == .None // interim: the chat's alone
+    assert for_simplex(fragment.bridge.records.CHAT, fragment.bridge.records.reply("", "t1", [], 0, false), 1) == .Some("") // a file alone goes
+    assert for_simplex(fragment.bridge.records.CHAT, fragment.bridge.records.reply(" ", "t1", [], 0, false), 0) == .None // nothing said
+    let agent = fragment.bridge.runtime.Agent { fragment: "juniper--k3x9", identity: "npub1juniper", name: "juniper", owner: "npub1paul", credentials: [], key: .None, runtime: .None, claude: std.Default.default() }
+    assert for_simplex(fragment.bridge.records.CHAT, fragment.bridge.records.relayed_message("hi from my phone", agent, fragment.bridge.records.VIA_SIMPLEX, []), 0) == .None // its owner's own, from the phone
+    let card = fragment.bridge.records.turn_prompt("t1", "c-1", "What should I plant?", [option("c0", "Basil", false), option("c1", "Mint", false), option("other", "Something else", true)], "npub1paul", 1)
+    assert for_simplex(fragment.bridge.records.WORK, card, 0) == .Some("What should I plant?\n\n(Answer with one of: Basil, Mint, or in your own words.)")
+    let buttons = fragment.bridge.records.turn_prompt("t1", "p-1", "Run it?", [option("once", "Allow once", false)], "npub1paul", 1)
+    assert (for_simplex(fragment.bridge.records.WORK, buttons, 0) is .Some(t) && t.ends_with("answer it in our chat.)"))
+    // Claude's sign-in: its code is answered on the computer, never here
+    let code = fragment.bridge.records.turn_prompt("t1", "s-1", fragment.bridge.runtime.claude.sign_in_ask("https://claude.example/sign-in", false), [fragment.bridge.records.PromptOption { id: "code", label: "Paste the code", style: .None, words: true, computer: true }], "npub1paul", 1)
+    assert for_simplex(fragment.bridge.records.WORK, code, 0) == .Some(COMPUTER_CARD) // never its words, which say to paste it here
+    assert for_simplex(fragment.bridge.records.WORK, js.obj([("kind", js.text("turn.start")), ("turn", js.text("t1"))]), 0) == .None // a turn's work records stay
+}
+
+/// Rust's `trim` knows every space of Unicode's, std's ASCII's alone: a
+/// message of no-break spaces is empty (no twin in the Rust's tests).
+test "a message of no-break spaces alone says nothing" {
+    assert for_simplex(fragment.bridge.records.CHAT, fragment.bridge.records.reply("\u{a0}\u{3000}", "t1", [], 0, false), 0) == .None
+    let body = fragment.bridge.records.reply("\u{a0}", "t1", [], 0, false)
+    say_unattached(mut body, "Its file could not be attached.")
+    assert js.word(body, "text") == "(Its file could not be attached.)"
+}
+
+/// Goal (FIN-747): every door words an agent's question as this one
+/// does, so a person's app shows it one way whichever door they use.
+/// Method: the cases the connectors' module is held to
+/// (templates/simplex/applib/question.mjs, its test beside the
+/// templates), here too, each as `for_simplex` words it on `work`.
+test "a question is worded as every door words it" {
+    let cases: std.json.Value = std.json.decode(EMBED_QUESTIONS_JSON)?
+    let cases = base.must(js.array(js.at(cases, "cases")), "its cases")
+    assert cases.len() >= 8 // {} cases
+    for c in cases {
+        assert for_simplex(fragment.bridge.records.WORK, js.at(c, "body"), 0) == js.at(c, "said").as_str() // {}
+    }
+}
+
+/// The platform's answer to a post.
+priv fn answers(status: u16) -> http.Response {
+    if status == 200 { fragment.bridge.net.json_answer(status, js.obj([("record", js.obj([("seq", js.of(1i64))])), ("replayed", js.yes(false))])) } else { fragment.bridge.net.refusal(status, "refused", "as asked") }
+}
+
+/// Goal (Alex's review of #548): a post says how it ended, so what goes
+/// back over SimpleX, and an inbound file's deletion, wait for one on
+/// the chat: a refusal (403, 404) is no post; another life's under the
+/// same id (409) is, as another life's (a cut turn's continuation
+/// waits for its lost end to be this life's own).
+test "a post says how it ended" {
+    provide { bridge.Host } {
+        for (status, want) in [(200u16, Sent.Posted), (409, Sent.Taken), (403, Sent.Refused), (404, Sent.Refused)] {
+            let listener = net.listen((try std.sys.SocketAddr.parse("127.0.0.1:0")).ok() ?? base.broken("an address"))?
+            let port = base.sure((try listener.port()), "its port")
+            let stop = chan.Watch.new(false)
+            let api = base.sure((try fragment.bridge.api.Api.new("http://127.0.0.1:$port")), "an api")
+            let sent = Sent.Stopped
+            scope {
+                let serves = fork { http.serve(listener, stop, http.Limits {}, { mut call => answers(status) }) }
+                sent = post(api, "chat--a1b2", "juniper--k3x9", fragment.bridge.records.CHAT, "sx:1", js.obj([("text", js.text("hi"))]), [], .None, fragment.bridge.limits.POST_TRIES_MAX, stop)
+                let _ = stop.set(true)
+                std.tasks.Task.join_ok(move serves)
+            }
+            listener.close()
+            api.free()
+            stop.free()
+            assert sent == want // {status}
+            assert sent.ended()
+            assert sent.on_chat() == (status == 200 || status == 409) // on the chat, ours or another life's: {status}
+        }
+    }
+}
+
+/// Goal (Alex's review of #548): a message its agent relays from its
+/// owner, quoted, is its owner's words to the runtime, not the agent's
+/// own; anything else the agent posted is its own.
+test "a relayed message quoted is its owners" {
+    let agent = fragment.bridge.runtime.Agent { fragment: "juniper--k3x9", identity: "npub1juniper", name: "juniper", owner: "npub1paul", credentials: [], key: .None, runtime: .None, claude: std.Default.default() }
+    let relayed = fragment.bridge.records.relayed_message("hi from my phone", agent, fragment.bridge.records.VIA_SIMPLEX, [])
+    assert !own_words("npub1juniper", relayed, agent) // its owner's, relayed
+    assert own_words("npub1juniper", js.obj([("text", js.text("a reply")), ("turn", js.text("t1"))]), agent)
+    assert !own_words("npub1paul", js.obj([("text", js.text("hi"))]), agent)
+    let for_someone_else = fragment.bridge.records.relayed_message("x", fragment.bridge.runtime.Agent { owner: "npub1skyler", ..agent.clone() }, fragment.bridge.records.VIA_SIMPLEX, [])
+    assert own_words("npub1juniper", for_someone_else, agent) // a relay for anyone else is no owner's
+}
+
+/// Goal: the computer's reads never overlap, so none lands after a
+/// newer one. Valid: a read begins; the next begins once it ended, by
+/// its end or its task's panic (the guard dropped). Invalid: a second
+/// read while one is under way.
+test "the computer is read once at a time" {
+    let one = OneRead.new()
+    assert one.begin() // the first read begins
+    assert !one.begin() // no second read while the first is under way
+    one.over()
+    assert one.begin() // the next read begins once the first ended
+    // (the Rust then lets a read's task panic, whose guard lets the next
+    // begin; here a panic ends the whole process, so none is left to begin)
+    one.over()
+    assert one.begin()
+}
+
+/// Tasks that wait hold threads here, and the pool has 254 of them: all
+/// that may wait for long, each kind at its bound, leave one for the rest,
+/// so a bridge in the worst of cases is slow and never stops
+/// (driver_errands.blood; no twin in the Rust's tests).
+test "what waits for long leaves a thread for the rest" {
+    assert IDLE_MAX == 34 + 48 + 98 + 72
+    assert IDLE_MAX < 254
+    assert PULLS_MAX == 76
+}

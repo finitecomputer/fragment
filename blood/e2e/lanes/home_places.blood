@@ -1,0 +1,354 @@
+/// A person's private home shows their things at its platform beside its
+/// own (docs/api.md, "Places"; FIN-1266), the `home-places` section,
+/// after `private-agent`. The home is a real cell beside the node
+/// (`Suite::start_home`), its `FRAGMENT_HOME_OF` naming the node as its
+/// platform and its owner's email; the node lists it as that person's
+/// home from its first boot (`HomeSeat`, in the run's private homes).
+///
+/// Valid: the home keeps one key for its owner at its platform, its
+/// secret never in an answer; opened, the home's shell pairs it with no
+/// page between (the platform's ticket redeemed by the home), then shows
+/// the person's apps there in one sidebar and Apps page beside the home's
+/// own, at 1280 and 390. One opens in a frame of the home's page, signed
+/// in there by the home's mint (`/auth/frame?at=`), and the platform's
+/// live list tells the open page of one made since. The home signs a call
+/// for its platform alone (`POST /api/places/sign`), which the platform
+/// answers as its owner. Invalid: anyone but its owner (403), signed out
+/// (401), a key's signature instead of a session (401), a key never paired
+/// (409); a signature for another origin, a path not the API's, another
+/// method (400); a frame at another place (404). Reverse: Disconnect at
+/// the platform; opened again, the home shows nothing of it and offers
+/// Connect, which pairs a new key on a tap, never by itself.
+namespace fragment.e2e.lanes.home_places
+
+priv const WAIT: u64 = os.secs(30)
+/// What the person's page at the platform says, in the home's frame.
+priv const THERE_SAYS: str = "a page at the platform, in a frame at home"
+
+/// A home whose cell the section starts: its origin, the port it listens
+/// on (held from the run's start, so the node lists it from its first
+/// boot), and its owner's key, the one the node lists it for.
+pub struct HomeSeat {
+    pub url: str,
+    pub owner: fragment.nip98.Keys,
+    priv listener: fragment.devstack.front.Held,
+}
+
+/// Rust's `clone`: the port held once more.
+pub fn HomeSeat.share(me: HomeSeat) -> HomeSeat {
+    HomeSeat { url: me.url.clone(), owner: me.owner.clone(), listener: me.listener.share() }
+}
+
+pub fn HomeSeat.free(move me: HomeSeat) needs { e2e.All } {
+    let HomeSeat { listener, .. } = move me
+    listener.free()
+}
+
+pub fn HomeSeat.new() -> HomeSeat needs { e2e.All } fails { base.Oops } {
+    let listener = fragment.devstack.hold_port(0)?
+    HomeSeat { url: "http://localhost:${listener.port()}", owner: e2e.key(), listener: move listener }
+}
+
+/// A members-only page of `owner`'s at `api`, titled `title`, that says
+/// `says`: its name.
+priv fn page_at(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, label: str, title: str, says: str) -> str needs { e2e.All } fails { base.Oops } {
+    let name = api.qualified(owner, label)?
+    let r = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("blank")), ("title", js.of(title))]))?
+    if !(r.status == 200) { fail base.oops("making $name: $r") }
+    let r = api.signed(owner, "POST", "/api/f/$name/files", .Some(js.obj([("files", js.list([js.obj([("path", js.text("site/index.html")), ("text", js.of(says))])]))])))?
+    if !(r.status == 200) { fail base.oops("writing $name's page: $r") }
+    let r = api.signed(owner, "POST", "/api/f/$name/deploy", .None)?
+    if !(r.status == 200) { fail base.oops("deploying $name: $r") }
+    let r = api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    if !(r.status == 200) { fail base.oops("$name's visibility: $r") }
+    name
+}
+
+/// Whether `el` is whole in the viewport, and what is drawn at its middle
+/// (not under a pane).
+priv fn on_top(el: str) -> str {
+    "(() => { const e = $el; const r = e?.getBoundingClientRect(); if (!r || !(r.width > 0 && r.left >= 0 && r.right <= innerWidth)) return false; const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return !!at && (e === at || e.contains(at)); })()"
+}
+
+/// A call as the shell at `api`'s origin makes it, with `session`: its
+/// header, its Fetch Metadata, and for a write its page's Origin.
+priv fn shell(api: fragment.e2e.api.Api, session: Option<str>, method: str, path: str, body: Option<std.json.Value>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let extra: Vec<(str, str)> = [("x-fragment-shell", "1"), ("sec-fetch-site", "same-origin")]
+    if method != "GET" {
+        extra.push(("origin", api.base.clone()))
+    }
+    api.call(fragment.e2e.api.Call {
+        method: method.clone(),
+        url: "${api.base}$path",
+        body: body.clone().map({ move b => js.bytes_of(b) }),
+        content_type: if body.is_some() { .Some("application/json") } else { .None },
+        cookie: session.clone().map({ move s => "fragment_session=$s" }),
+        extra,
+        ..fragment.e2e.api.Call.default()
+    })?
+}
+
+priv fn home_places_directive(csp: str, name: str) -> str {
+    "${(csp.split(";").map(str.trim).find({ d => d.starts_with(name) }) ?? std.Default.default())}"
+}
+
+// and it names its platform, which is how its shell knows it is a home;
+// the platform's names none, so its page asks for no key
+priv fn home_places_named(text: str) -> Option<str> {
+    base.split_once(text, r#"<meta name="fragment-home-platform" content=""#).and_then({ move pair => let (_, rest) = pair; base.split_once(rest, "\"") }).map({ move pair => let (v, _) = pair; "$v" })
+}
+
+priv fn home_places_dock(name: str) -> str {
+    "document.querySelector('.dock-app[data-key=\"app:$name\"]')"
+}
+
+// its Sharing is the platform's own sheet, in a tab of its own there
+priv fn home_places_card(name: str) -> str {
+    "document.querySelector('#apps-page article[data-fragment=\"$name\"]')"
+}
+
+priv fn home_places_says(tab: fragment.e2e.browser.Page, origin: str, mut b: fragment.e2e.browser.Browser) -> str needs { e2e.All } {
+    ((try b.eval_in_frame(tab, origin, "document.getElementById('there')?.textContent ?? ''")).ok().and_then({ move v => v.as_str().map({ move x => "$x" }) }) ?? std.Default.default())
+}
+
+// the home signs for its platform alone, as its owner
+priv fn home_places_sign(home: fragment.e2e.api.Api, who: str, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    shell(home, .Some(who.clone()), "POST", "/api/places/sign", .Some(body.clone()))?
+}
+
+// the home's mint for a frame: its owner's alone, its platform's alone
+priv fn home_places_frame_at(home: fragment.e2e.api.Api, there_page: str, at: str, session: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.lanes.isolation.as_browser(home, "GET", "${home.base}/auth/frame?name=$there_page&return=%2F&at=${fragment.e2e.api.url_enc(at)}", "iframe", "same-origin", "fragment_session=$session")?
+}
+
+pub fn home_places(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("home-places", [fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Deployment, fragment.e2e.needs.Need.Chrome, fragment.e2e.needs.Need.Fakes]) {
+        return
+    }
+    if s.on_celld() {
+        s.skip("a private home's cell beside the node", "the run starts a home's cell with wrangler alone")
+        return
+    }
+    if s.private_home.is_none() {
+        s.ok("the run's node lists a home's cell", false, "no home started")
+        return
+    }
+    let seat = match s.private_home {
+        .Some(h) => h.cell.share(),
+        .None => fail base.oops("no home started"),
+    }
+    defer seat.free()
+    // the owner, at the platform: the person the node lists the home for
+    let email = "home-owner-${fragment.e2e.api.now_s()}@e2e.test"
+    let there = api.sign_in(email)?
+    let approved = api.approve(there, seat.owner)?
+    if !(approved.status == 200) { fail base.oops("the home owner's key at the platform: $approved") }
+    let fragments = "http://{name}.${fragment.e2e.SUFFIX}:${api.port}"
+    let home_of = "${std.json.encode(js.obj([("platform", js.of(api.base)), ("fragments", js.of(fragments)), ("email", js.of(email))]))}"
+    s.start_home(seat.listener, home_of.clone())?
+    defer s.end_home()
+    let home = fragment.e2e.api.Api.new(seat.listener.port(), fragment.e2e.HOME_SUFFIX, s.shared)
+    home.base = seat.url.clone()
+    let mine = home.sign_in(email)?
+    let stranger = home.sign_in("home-stranger-${fragment.e2e.api.now_s()}@e2e.test")?
+
+    // its page may call and frame its platform, and nothing else more
+    let page = home.external("${home.base}/")?
+    let csp = page.header("content-security-policy")
+    let socket = e2e.replace_first(api.base, "http", "ws")
+    s.ok(
+        "the home's page may call its platform (its API, and its live list's socket), show its pictures, and frame its fragments' pages",
+        home_places_directive(csp, "connect-src").split_whitespace().any({ w => w == api.base })
+            && home_places_directive(csp, "connect-src").split_whitespace().any({ w => w == socket })
+            && home_places_directive(csp, "img-src").split_whitespace().any({ w => w == api.base })
+            && home_places_directive(csp, "frame-src").split_whitespace().any({ w => w == "http://*.${fragment.e2e.SUFFIX}:${api.port}" }),
+        csp,
+    )
+    let theirs = api.external("${api.base}/")?
+    s.ok(
+        "the home's page names its platform; the platform's names none, so finite.chat's shell asks for no home's key",
+        home_places_named(page.text) == .Some(api.base.clone()) && home_places_named(theirs.text) == .Some(""),
+        "${e2e.debug(home_places_named(page.text))} ${e2e.debug(home_places_named(theirs.text))}",
+    )
+
+    // its key: one, kept for its owner, never paired yet
+    let key = shell(home, .Some(mine.clone()), "GET", "/api/places/key", .None)?
+    let again = shell(home, .Some(mine.clone()), "GET", "/api/places/key", .None)?
+    let npub = "${(js.at(key.body, "key").as_str() ?? "")}"
+    s.ok(
+        "the home keeps one key for its owner at its platform, not paired yet, and says where and whose: the platform, its fragments' origins, the owner's email (nothing secret)",
+        key.status == 200
+            && js.at(key.body, "platform") == js.of(api.base)
+            && js.at(key.body, "fragments") == js.of(fragments)
+            && js.at(key.body, "email") == js.of(email)
+            && js.at(key.body, "paired") == js.yes(false)
+            && npub.starts_with("npub1")
+            && js.at(again.body, "key") == js.of(npub)
+            && (js.object(key.body) is .Some(o) && o.len() == 5),
+        key.body,
+    )
+    let at_home = e2e.key()
+    let added = home.approve(mine, at_home)?
+    if !(added.status == 200) { fail base.oops("the owner's key at the home: $added") }
+    let me_there = "${api.base}/api/identities/me"
+    let theirs = shell(home, .Some(stranger.clone()), "GET", "/api/places/key", .None)?
+    let out = shell(home, .None, "GET", "/api/places/key", .None)?
+    let by_key = home.signed(at_home, "GET", "/api/places/key", .None)?
+    let by_key_sign = home.signed(at_home, "POST", "/api/places/sign", .Some(js.obj([("method", js.text("GET")), ("url", js.of(me_there))])))?
+    let unpaired = shell(home, .Some(mine.clone()), "POST", "/api/places/sign", .Some(js.obj([("method", js.text("GET")), ("url", js.of(me_there))])))?
+    s.ok(
+        "anyone but its owner is refused the home's key (403), and so are no session (401) and the owner's own key's signature, which is no session (401); unpaired, it signs nothing (409)",
+        theirs.status == 403 && out.status == 401 && by_key.status == 401 && by_key_sign.status == 401 && unpaired.status == 409,
+        js.list([js.of(theirs.status), js.of(out.status), js.of(by_key.status), js.of(by_key_sign.status), js.of(unpaired.status)]),
+    )
+
+    // what the person has: a page at the platform, and one at the home
+    let there_page = page_at(api, seat.owner, "there-page", "Notes at finite.chat", "<p id=\"there\">$THERE_SAYS</p>")?
+    let home_page = page_at(home, at_home, "home-page", "Notes at home", "<p>at home</p>")?
+
+    let .Some(b) = s.browser()? else {
+        s.ok("Chrome is installed for the home's shell (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer b.end()
+    let shots = s.dir("home-places")?
+    b.set_cookie("${api.base}/", "fragment_session", there)?
+    b.set_cookie("${home.base}/", "fragment_session", mine)?
+    let row = "document.getElementById('place-link')"
+    let tab = b.open("${home.base}/apps")?
+    b.viewport(tab, 1280, 800, false)?
+    // opened: to the platform to pair, and straight back, nothing pressed
+    let shown = b.until(tab, "location.origin === ${e2e.debug(home.base)} && location.pathname === '/apps' && !!${home_places_dock(there_page)} && !!${home_places_dock(home_page)} && $row.hidden", WAIT)
+    let view = api.signed(seat.owner, "GET", "/api/identities/me", .None)?
+    let paired = shell(home, .Some(mine.clone()), "GET", "/api/places/key", .None)?
+    let listed = b.eval(tab, "document.getElementById('apps-page')?.innerText ?? ''")?
+    s.ok(
+        "opened, the home's shell pairs its key with the platform with nothing pressed (to the platform and straight back), then shows the person's app there beside the home's own, in the sidebar and on the Apps page",
+        shown && js.at(view.body, "places") == js.list([js.obj([("origin", js.of(home.base)), ("key", js.of(npub))])]) && js.at(paired.body, "paired") == js.yes(true) && js.at(paired.body, "key") == js.of(npub),
+        js.obj([("places", js.of(js.at(view.body, "places"))), ("home's key", js.of(paired.body)), ("apps", js.of(listed))]),
+    )
+    let _ = (try b.screenshot(tab, paths.join(shots, "apps-1280.png")))
+    b.eval(tab, "${home_places_card(there_page)}?.querySelector('button[data-action=\"sharing\"]')?.click(), true")?
+    let link = "${home_places_card(there_page)}?.querySelector('.app-sharing-own-tab a')"
+    let sheet = "${api.base}/share/$there_page"
+    let shared_there = b.until(tab, "$link?.href === ${e2e.debug(sheet)} && $link.target === '_blank' && !${home_places_card(there_page)}?.querySelector('iframe')", WAIT)
+    b.eval(tab, "${home_places_card(there_page)}?.querySelector('button[data-action=\"sharing\"]')?.click(), true")?
+    s.ok("the platform's app's Sharing is the platform's own sheet, opened in a tab of its own there, never framed at home", shared_there, b.eval(tab, "$link?.href ?? null")?)
+
+    // a page there opens in a frame of the home's, signed in by the home's mint
+    b.eval(tab, "window.__same = true, ${home_places_dock(there_page)}?.querySelector('.dock-open')?.click(), true")?
+    let origin = api.site_url(there_page, "")
+    let origin = base.trim_end(origin, "/")
+    let opened = clock.now()
+    let said = ""
+    while e2e.since(opened) < WAIT && said != THERE_SAYS {
+        said = home_places_says(tab, origin, mut b)
+        e2e.sleep(os.ms(250))
+    }
+    let src = b.eval(tab, "[...document.querySelectorAll('iframe')].map(f => f.getAttribute('src')).find(s => (s ?? '').includes('at=')) ?? ''")?
+    let _ = (try b.screenshot(tab, paths.join(shots, "there-open-1280.png")))
+    s.ok(
+        "pressed, the page at the platform opens in a frame of the home's page, signed in there by the home's mint (`/auth/frame?at=` the platform), the person's members-only page shown",
+        said == THERE_SAYS && (src.as_str() is .Some(s) && s.starts_with("/auth/frame?") && s.contains("at=${fragment.e2e.api.url_enc(api.base)}")),
+        js.obj([("the frame says", js.of(said)), ("src", js.of(src))]),
+    )
+    // at 390, a narrow shell shows its page or its windows: its windows, asked for
+    fragment.e2e.lanes.private_agent.resize(mut b, tab, 390, 844, true)?
+    b.eval(tab, "document.getElementById('toggle-right')?.click(), true")?
+    let framed = "[...document.querySelectorAll('iframe')].find(f => (f.getAttribute('src') ?? '').includes('at='))"
+    let whole = b.until(tab, on_top(framed), WAIT)
+    let narrow = home_places_says(tab, origin, mut b)
+    // shot once the window has finished coming (no finite motion left)
+    b.until(tab, "document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)", WAIT)
+    let _ = (try b.screenshot(tab, paths.join(shots, "there-open-390.png")))
+    s.ok("at 390 the page there shows whole in its window, on top", whole && narrow == THERE_SAYS, js.obj([
+        ("the frame says", js.of(narrow)),
+        ("frame", js.of(b.eval(tab, "JSON.stringify($framed?.getBoundingClientRect())")?)),
+    ]))
+    fragment.e2e.lanes.private_agent.resize(mut b, tab, 1280, 800, false)?
+
+    // the platform's live list: an app made there since shows, unreloaded
+    let later = api.qualified(seat.owner, "there-later")?
+    let made_later = api.create_with(seat.owner, js.obj([("name", js.of(later)), ("template", js.text("blank")), ("title", js.text("Made since at finite.chat"))]))?
+    let told = b.until(tab, "window.__same === true && !!${home_places_dock(later)}", WAIT)
+    // the dock, its search pressed: the person's apps at both places
+    b.click(tab, "#apps-find")?
+    let found = b.until(tab, "document.getElementById('desktop-dock').classList.contains('finding') && [${home_places_dock(there_page)}, ${home_places_dock(home_page)}, ${home_places_dock(later)}].every(r => !!r && r.getBoundingClientRect().height > 0)", WAIT)
+    let _ = (try b.screenshot(tab, paths.join(shots, "dock-1280.png")))
+    b.eval(tab, "document.getElementById('apps-find').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })), true")?
+    s.ok(
+        "an app made at the platform since shows in the open home's dock by the platform's live list, the page never reloaded; the dock lists the person's apps at both places",
+        made_later.status == 200 && told && found,
+        made_later,
+    )
+
+    let signed = home_places_sign(home, mine, js.obj([("method", js.text("GET")), ("url", js.of(me_there))]))?
+    let authorization = "${(js.at(signed.body, "authorization").as_str() ?? "")}"
+    let used = api.call(fragment.e2e.api.Call { method: "GET", url: me_there.clone(), extra: [("authorization", authorization.clone()), ("origin", home.base.clone())], ..fragment.e2e.api.Call.default() })?
+    let elsewhere = home_places_sign(home, mine, js.obj([("method", js.text("GET")), ("url", js.text("http://evil.localhost:9/api/identities/me"))]))?
+    let not_api = home_places_sign(home, mine, js.obj([("method", js.text("GET")), ("url", js.of("${api.base}/places/pair"))]))?
+    let patch = home_places_sign(home, mine, js.obj([("method", js.text("PATCH")), ("url", js.of(me_there))]))?
+    let not_hex = home_places_sign(home, mine, js.obj([("method", js.text("POST")), ("url", js.of("${api.base}/api/fragments")), ("payload", js.text("not a hash"))]))?
+    let not_theirs = home_places_sign(home, stranger, js.obj([("method", js.text("GET")), ("url", js.of(me_there))]))?
+    s.ok(
+        "the home signs its owner's call for its platform, which the platform answers as them (its page may read it); for another origin, a path not the platform's API, another method or a payload that is no hash it signs nothing (400), nor for anyone else (403)",
+        signed.status == 200
+            && authorization.starts_with("Nostr ")
+            && used.status == 200
+            && js.at(used.body, "email") == js.of(email)
+            && used.header("access-control-allow-origin") == home.base
+            && elsewhere.status == 400
+            && not_api.status == 400
+            && patch.status == 400
+            && not_hex.status == 400
+            && not_theirs.status == 403,
+        js.list([js.of(signed.status), js.of(used.status), js.of(js.at(used.body, "email")), js.of(elsewhere.status), js.of(not_api.status), js.of(patch.status), js.of(not_hex.status), js.of(not_theirs.status)]),
+    )
+
+    let minted = home_places_frame_at(home, there_page, api.base, mine)?
+    let (other, by_stranger) = (home_places_frame_at(home, there_page, "http://evil.localhost:9", mine)?, home_places_frame_at(home, there_page, api.base, stranger)?)
+    s.ok(
+        "the home's frame of a page at its platform goes straight to its sign-in there (a one-use token, naming no referrer), for its owner alone (anyone else 403); at another place, nothing (404)",
+        minted.status == 302
+            && minted.header("location").starts_with("$origin/__signin?token=")
+            && minted.header("referrer-policy") == "no-referrer"
+            && other.status == 404
+            && by_stranger.status == 403,
+        js.list([js.of(minted.status), js.of(seq.first(minted.header("location").split("?"))), js.of(other.status), js.of(by_stranger.status)]),
+    )
+
+    // the reverse: Disconnect at the platform (its Settings' call)
+    let off = shell(api, .Some(there), "DELETE", "/api/identities/me/keys/$npub", .None)?
+    if !(off.status == 200) { fail base.oops("Disconnect at the platform: $off") }
+    b.reload(tab)?
+    let host = "${(base.split_once(api.base, "://").map({ move pair => let (_, h) = pair; h }) ?? api.base)}"
+    let offered = b.until(tab, "!$row.hidden && $row.innerText.includes(${base.quoted("Connect $host")}) && !!${home_places_dock(home_page)} && !${home_places_dock(there_page)}", WAIT)
+    // and not by itself: the tab stays at home a while
+    e2e.sleep(os.secs(2))
+    let stayed = b.eval(tab, "location.origin === ${e2e.debug(home.base)} && ![...document.querySelectorAll('iframe')].some(f => (f.src || '').includes(${base.quoted(".${fragment.e2e.SUFFIX}:")}))")?
+    let _ = (try b.screenshot(tab, paths.join(shots, "disconnected-1280.png")))
+    fragment.e2e.lanes.private_agent.resize(mut b, tab, 390, 844, true)?
+    b.eval(tab, "document.getElementById('toggle-left')?.click(), true")?
+    let fits = b.until(tab, "(() => { const r = $row?.getBoundingClientRect(); return !!r && r.width > 0 && r.left >= 0 && r.right <= innerWidth; })()", WAIT)
+    let _ = (try b.screenshot(tab, paths.join(shots, "disconnected-390.png")))
+    s.ok(
+        "disconnected at the platform, the home opened again shows nothing of it (its apps and frames gone) and offers Connect, whole at 1280 and 390, never pairing by itself",
+        offered && js.of(stayed) == js.yes(true) && fits,
+        js.obj([("row", js.of(b.eval(tab, "$row.innerText")?)), ("stayed", js.of(stayed))]),
+    )
+    fragment.e2e.lanes.private_agent.resize(mut b, tab, 1280, 800, false)?
+    // a tap: the revoked key forgotten, a new one paired, and its things back
+    b.click(tab, "#place-link")?
+    let back = b.until(tab, "location.origin === ${e2e.debug(home.base)} && !!${home_places_dock(there_page)} && $row.hidden", WAIT)
+    let renewed = shell(home, .Some(mine.clone()), "GET", "/api/places/key", .None)?
+    let view = api.signed(seat.owner, "GET", "/api/identities/me", .None)?
+    let fresh = (js.at(renewed.body, "key").as_str() ?? "")
+    s.ok(
+        "Connect, tapped, pairs a new key of the home's (the revoked one forgotten), and the person's things there are back",
+        back && js.at(renewed.body, "paired") == js.yes(true) && fresh != npub && js.at(view.body, "places") == js.list([js.obj([("origin", js.of(home.base)), ("key", js.of(fresh))])]),
+        js.obj([("home's key", js.of(renewed.body)), ("places", js.of(js.at(view.body, "places")))]),
+    )
+    let _ = (try b.screenshot(tab, paths.join(shots, "reconnected-1280.png")))
+    b.close(tab)?
+
+}

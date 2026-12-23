@@ -1,0 +1,200 @@
+/// A computer's move onto a disk (docs/computers.md, "A move onto a disk";
+/// FIN-851): the rules the Computer DO moves a computer with saves by. At a
+/// sleep whose save worked, while its container still runs, its image's
+/// `computer-move` copies `/data` onto a new disk under the computer's own
+/// disk prefix and reads it back from storage; then one write makes it a
+/// disk computer, its next wake a disk's. Before that write its saves are
+/// the only authority, and a failed move changes nothing of them.
+///
+/// Each step runs as a job of its own in the guest (`start_script`), so the
+/// move outlasts the alarm of the sleep it began in: its stop stays open,
+/// as a disk's final flush keeps it (FIN-783), and each look at the stop
+/// reads the job's status (`status_script`) until it ends or the move's own
+/// bound (`MOVE_MAX_MS`) passes.
+///
+/// Its state is only meta keys a release before it ignores (Paul's rule,
+/// "keep rollback: derive, don't store"): a move under way never puts the
+/// disk in the `disk` table, which a release before would take as a disk
+/// computer's. After the switch, it is one, as any made on a disk.
+namespace fragment.core.computer.moving
+
+/// Tries a computer gets: past them it stays on its saves, and operators
+/// are told (its line).
+pub const TRIES_MAX: u32 = 3
+/// A move, both its steps, ends within this of its beginning, or it failed:
+/// a container's whole `/data` (about 17 GB) copies at the 50 MB/s a
+/// container ships and reads back at 64 MB/s in about 10 minutes.
+pub const MOVE_MAX_MS: i64 = 60 * 60_000
+/// A step's job is told to end this much before the move's bound, so its
+/// own answer comes before the bound kills it.
+pub const JOB_SLACK_MS: i64 = 30_000
+/// How often a pass at the stop reads its job's status while it waits.
+pub const POLL_MS: u64 = 2_000
+/// The saves it had are kept this long after it moved (Paul, 2026-12-01:
+/// "keep old saves 7 days"): an operator's choice of one in that time
+/// takes it back off its disk (`way_back`).
+pub const SAVES_KEPT_MS: i64 = 7 * 24 * 3_600_000
+/// The image's steps (images/bridge/src/moving.rs), by their path.
+pub const MOVE: str = "/usr/local/bin/computer-move"
+/// Whether the image has them: an image from before (no move) is never asked.
+pub const HAS_MOVE: str = "test -x /usr/local/bin/computer-move"
+/// What one status read keeps of its output (its last lines).
+pub const ANSWER_KEEP_BYTES: u64 = 4096
+/// Where a step's job keeps its output and its pid, in the guest.
+priv const JOBS: str = "/run/fpac-move"
+/// What a status read says last while its job still runs.
+priv const RUNNING: str = "RUNNING"
+
+// a move's bound holds its jobs' slack; a pass polls more often than its stop is looked at
+priv const HOLDS_1: () = { assert MOVE_MAX_MS > 2 * JOB_SLACK_MS && (POLL_MS.to_i64()) < fragment.core.computer.limits.STOP_LOOK_MS }
+
+/// A move's two steps, each a job of its own.
+@derive(Copy, Eq)
+pub enum Step {
+    Copy,
+    Check,
+}
+
+pub fn Step.word(move me: Step) -> str {
+    match me {
+        .Copy => "copy",
+        .Check => "check",
+    }
+}
+
+/// The word its job's last line says when it did all it says.
+pub fn Step.done(move me: Step) -> str {
+    match me {
+        .Copy => "copied",
+        .Check => "checked",
+    }
+}
+
+pub fn Step.of(word: str) -> Option<Step> {
+    match word {
+        "copy" => .Some(Step.Copy),
+        "check" => .Some(Step.Check),
+        _ => .None,
+    }
+}
+
+/// A move under way, as its meta keeps it: its step, and when the move began
+/// (its bound counts from there): `<step> <began_ms>`.
+pub fn read_step(kept: str) -> Option<(Step, i64)> {
+    let (step, began) = base.split_once(kept, " ")?
+    .Some((Step.of(step)?, nums.read_i64(began)?))
+}
+
+pub fn write_step(step: Step, began_ms: i64) -> str {
+    "${step.word()} $began_ms"
+}
+
+/// `sh -c` that starts `step`'s job, in a session of its own so it outlives
+/// the exec that starts it, told to end within `ms`: its output (its last
+/// line its answer) and its pid kept under `JOBS`.
+pub fn start_script(step: Step, ms: i64) -> str {
+    let w = step.word()
+    "mkdir -p $JOBS && rm -f $JOBS/$w.out $JOBS/$w.pid && (setsid $MOVE $w --ms $ms > $JOBS/$w.out 2>&1 < /dev/null & echo $! > $JOBS/$w.pid)"
+}
+
+/// `sh -c` that reads `step`'s job: its output, then `RUNNING` while its
+/// process lives (not a zombie: a job its parent never reaped has ended).
+/// Whether it lives is read first: a job found ended has said all it says,
+/// where one that ends between the two reads would seem to say nothing.
+/// Each read keeps its sleep's hold up first (`HOLD_KEEP`): a move outlasts
+/// the lifetime its markers carry, and its steps read the copies its image
+/// staged for the save, which it keeps only while it is held (FIN-1176).
+pub fn status_script(step: Step) -> str {
+    let w = step.word()
+    "${fragment.core.computer.held.HOLD_KEEP}; p=$(cat $JOBS/$w.pid 2>/dev/null); s=$(awk '{print $3}' /proc/$$p/stat 2>/dev/null); cat $JOBS/$w.out 2>/dev/null; if [ -n \"$$p\" ] && [ -n \"$$s\" ] && [ \"$$s\" != Z ]; then echo $RUNNING; fi; true"
+}
+
+/// `sh -c` that kills `step`'s job and every process of its group, and
+/// exits 0 only once its job is seen gone (within 3 s). `kill -KILL -<pid>`:
+/// Debian's dash refuses `--` there, and BusyBox takes this form too
+/// (Codex on FIN-851).
+pub fn kill_script(step: Step) -> str {
+    let w = step.word()
+    "p=$(cat $JOBS/$w.pid 2>/dev/null); [ -n \"$$p\" ] || exit 0; kill -KILL -$$p 2>/dev/null; i=0; while [ $$i -lt 30 ]; do s=$(awk '{print $3}' /proc/$$p/stat 2>/dev/null); if [ -z \"$$s\" ] || [ \"$$s\" = Z ]; then exit 0; fi; sleep 0.1; i=$((i+1)); done; exit 1"
+}
+
+/// Why a sleep does not move.
+@derive(Copy, Eq)
+pub enum Stays {
+    /// Its save did not work: the way back would not hold its newest writes.
+    Unsaved,
+    /// It is on a disk.
+    OnDisk,
+    /// Its image is none its deployment puts on disks (`computers.disks`;
+    /// production's is empty, so no computer there ever moves).
+    NotOnDisks,
+    /// Its tries are spent.
+    TriesSpent,
+}
+
+/// Its word on a move's line.
+pub fn Stays.word(move me: Stays) -> str {
+    match me {
+        .Unsaved => "Unsaved",
+        .OnDisk => "OnDisk",
+        .NotOnDisks => "NotOnDisks",
+        .TriesSpent => "TriesSpent",
+    }
+}
+
+/// Whether a sleep moves: its save worked, it is on no disk, its image is
+/// one its deployment puts on disks, and it has tries left.
+pub fn due(saved: bool, on_disk: bool, image_on_disks: bool, tries: u32) fails { Stays } {
+    match () {
+        _ if on_disk => fail Stays.OnDisk,
+        _ if !image_on_disks => fail Stays.NotOnDisks,
+        _ if !saved => fail Stays.Unsaved,
+        _ if tries >= TRIES_MAX => fail Stays.TriesSpent,
+        _ => {},
+    }
+}
+
+/// A step's job, as a status read finds it (`status_script`'s output).
+@derive(Eq)
+pub enum Said {
+    /// Still running.
+    Running,
+    /// Its last line `{"move": <done>, ...}`: it did all it says.
+    Done(std.json.Value),
+    /// `{"move": "waits", "why"}`: not at this sleep, for a reason that
+    /// passes (a database its hold kept live, an entry gone as it walked);
+    /// no try spent.
+    Waits(str),
+    /// `{"move": "waits", "room": {...}, "why"}`: its container's disk has
+    /// too little room for the move's (FIN-1204); no try spent, and its
+    /// disk read so its owner is told it is filling.
+    NoRoom(str),
+    /// Anything else (its own failure, or a job gone with no word): why.
+    Failed(str),
+}
+
+/// What a step's last line says was why, cut.
+priv fn why(v: std.json.Value) -> str {
+    base.first_chars((js.at(v, "why").as_str() ?? "it said nothing"), 500)
+}
+
+pub fn answer(output: str, done: str) -> Said {
+    let line = (seq.reversed(output.lines()).map({ l => base.trimmed(l) }).find({ l => !l.is_empty() }) ?? std.Default.default())
+    if line == RUNNING {
+        return Said.Running
+    }
+    let said: Option<std.json.Value> = (try js.parse(line)).ok()
+    match said {
+        .Some(v) if js.at(v, "move") == js.text(done) => Said.Done(v),
+        .Some(v) if js.at(v, "move") == js.text("waits") && js.at(v, "room").is_object() => Said.NoRoom(why(v)),
+        .Some(v) if js.at(v, "move") == js.text("waits") => Said.Waits(why(v)),
+        .Some(v) if js.at(v, "move") == js.text("failed") => Said.Failed(why(v)),
+        _ => Said.Failed("its job ended saying nothing it does: ${base.first_chars(line, 500)}"),
+    }
+}
+
+/// Whether the saves it moved from go now (`SAVES_KEPT_MS` past its move).
+pub fn saves_expired(moved_at_ms: i64, now_ms: i64) -> bool {
+    now_ms >= moved_at_ms.saturating_add(SAVES_KEPT_MS)
+}
+

@@ -1,0 +1,2227 @@
+/// Rendering and history on a quiet chat, so pagination fixtures start no
+/// agent turns. Uses real channel writes (its fixtures of hundreds or more
+/// through the `records` lever, `fill`), blobs, and the released page.
+namespace fragment.e2e.lanes.chat_polish
+
+/// The PDF the media message attaches.
+priv const PREVIEW_PDF: [u8; 595] = EMBED_CHAT_PREVIEW_PDF
+/// The Word file it attaches: no type the cell serves as itself, so
+/// `__blob` answers it as `application/octet-stream`, as an agent's
+/// .docx is answered.
+priv const NOTES_DOCX: [u8; 43] = b"PK\x03\x04 the bytes of a Word file an agent sent"
+priv const DOCX: str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+priv fn in_the_platforms_frame_find(which: str) -> str {
+    "[...document.querySelectorAll('.attachment-actions a')].find((a) => $which)"
+}
+
+priv fn in_the_platforms_frame_point(page: fragment.e2e.browser.Page, name: str, mut chrome: fragment.e2e.browser.Browser, which: str) -> (f64, f64) needs { e2e.All } fails { base.Oops } {
+    let at = chrome.eval_in_frame(page, name, "(() => { const a = ${in_the_platforms_frame_find(which)}; a.scrollIntoView({ block: 'nearest' }); const r = a.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()")?
+    match (js.nth(at, 0).as_f64(), js.nth(at, 1).as_f64()) {
+        (.Some(x), .Some(y)) => (x, y),
+        _ => fail base.oops("nothing to press ($which): ${std.json.encode(at)}"),
+    }
+}
+
+priv fn in_the_platforms_frame_files(dir: str) -> Vec<str> needs { e2e.All } {
+    ((try files.read_dir(dir)).ok() ?? []).map({ e => e.name.clone() })
+}
+
+priv fn in_the_platforms_frame_tabless(host: str, page: fragment.e2e.browser.Page, mut chrome: fragment.e2e.browser.Browser) needs { e2e.All } fails { base.Oops } {
+    let tabs: Vec<std.json.Value> = (chrome.cookies()?.filter({ c => (js.at(c, "domain").as_str() is .Some(d) && base.trim_start(d, ".") == host) && js.at(c, "partitionKey").is_null() }))
+    for cookie in tabs {
+        chrome.delete_cookie(page, cookie)?
+    }
+}
+
+/// The chat with its PDF in the platform's page, framed as the shell frames
+/// it: through the platform's mint (`/auth/frame`), signed in by the
+/// frame's own partitioned cookie, with no cookie of the chat's origin
+/// (a person who never opened the chat in a tab of its own: Paul,
+/// 2026-10-23, whose PDF showed the browser's refused frame, and whose
+/// Download failed, "file wasn't available on site", while opening the
+/// file in a tab worked). Valid: the attachment's view shows the PDF, in
+/// a frame of the chat's own; its Download, pressed there, saves the PDF
+/// byte for byte. The Word file is saved under its own name and extension
+/// however it is pressed, opening no tab: its name, pressed or with the
+/// middle button (once a tab of the bare hash, whose file had no name or
+/// extension), and its Download with Ctrl held (once the browser's own
+/// download, without the frame's cookie: nothing saved). A read that
+/// stalls gives way to the next press, which saves it. Its bytes, read
+/// after the press's activation has lapsed (a big file, a slow line), wait
+/// for one more press, which saves them.
+priv fn in_the_platforms_frame(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, mut chrome: fragment.e2e.browser.Browser, name: str) needs { e2e.All } fails { base.Oops } {
+    let page = chrome.open("${api.base}/settings")?
+    chrome.viewport(page, 1280, 860, false)?
+    let loaded = "location.origin === ${fragment.e2e.lanes.chat.js(api.base)} && document.readyState === 'complete'"
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, loaded)) { fail base.oops("the platform's page loads") }
+    let src = "${api.base}/auth/frame?name=$name&return=/"
+    let frame = "(() => { const f = document.createElement('iframe'); f.src = ${fragment.e2e.lanes.chat.js(src)}; f.allow = 'clipboard-write; microphone'; f.style.cssText = 'position: fixed; inset: 0; width: 100%; height: 100%; border: 0; z-index: 2147483647; background: #fff'; document.body.append(f); return true; })()"
+    chrome.eval(page, frame)?
+    let ready = "document.getElementById('say')?.dataset.ready === '1' && !!document.querySelector('.attachment-download[aria-label=\"Download preview.pdf\"]')"
+    let wait = os.secs(30)
+    if !s.eventually(wait, { => (try chrome.eval_in_frame(page, name, ready)).ok() == .Some(js.yes(true)) }) {
+        let seen = (((try chrome.eval_in_frame(page, name, "location.href + ' ' + (document.body?.innerText ?? '').slice(0, 300)"))).ok() ?? std.json.Value.Null)
+        fail base.oops("the chat in the platform's frame is ready: ${std.json.encode(seen)}")
+    }
+
+    // its view: the PDF in a frame of the chat's own (a refused frame is
+    // the browser's error page, of no origin the chat may read)
+    let pdf = "(() => { const f = document.querySelector('.attachment-pdf[title=\"preview.pdf\"]'); if (!f) return 'none'; const d = f.contentDocument; return d ? d.contentType : 'refused'; })()"
+    let shown = s.eventually(wait, { => (try chrome.eval_in_frame(page, name, "$pdf === 'application/pdf'")).ok() == .Some(js.yes(true)) })
+    let seen = chrome.eval_in_frame(page, name, pdf)?
+    let shots = s.dir("chat-files")?
+    chrome.screenshot(page, paths.join(shots, "pdf-in-the-platforms-frame.png"))?
+    s.ok("in the platform's frame, as the shell shows a chat, a PDF attachment's view shows the PDF", shown, seen)
+
+    // its Download, as a person presses it (the frame fills the page)
+    let downloads = s.dir("chat-files-downloads")?
+    chrome.allow_downloads(downloads)?
+    let at = chrome.eval_in_frame(
+        page,
+        name,
+        "(() => { const a = document.querySelector('.attachment-download[aria-label=\"Download preview.pdf\"]'); a.scrollIntoView({ block: 'nearest' }); const r = a.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()",
+    )?
+    let (.Some(x), .Some(y)) = (js.nth(at, 0).as_f64(), js.nth(at, 1).as_f64()) else { fail base.oops("no Download to press: ${std.json.encode(at)}") }
+    chrome.click_at(page, (x, y))?
+    let saved = s.eventually(wait, { => (try files.read(paths.join(downloads, "preview.pdf"))).ok() == .Some(PREVIEW_PDF.to_vec()) })
+    let there: Vec<str> = ((try files.read_dir(downloads)).ok() ?? []).map({ e => e.name.clone() })
+    s.ok("in the platform's frame, as the shell shows a chat, a file's Download saves it byte for byte, signed in by the frame's cookie alone", saved, js.obj([("saved", js.of(there))]))
+
+    // the Word file, however it is pressed, each press saving into a folder of its own
+    let docx_name = "a.classList.contains('attachment-name') && a.textContent === 'notes.docx'"
+    let docx_download = "a.classList.contains('attachment-download') && a.parentElement.querySelector('.attachment-name').textContent === 'notes.docx'"
+    // each press as a person who never opened the chat in a tab of its
+    // own: a cookie of its origin's own (a tab's sign-in, which a press
+    // that opens a tab makes) dropped first, the frame's partitioned one kept
+    let site = api.site_url(name, "")
+    let host = "${(seq.first(seq.after(site.split("//"), 1)).and_then({ move h => seq.first(h.split(":")) }) ?? "")}"
+    let tabs = chrome.pages()?.len()
+    let ways: Vec<(str, str, str, u8)> = [("name, pressed,", docx_name.clone(), "left", 0), ("Download, pressed with Ctrl held,", docx_download.clone(), "left", 2), ("name, pressed with the middle button,", docx_name.clone(), "middle", 0)]
+    for (i, (how, which, button, modifiers)) in seq.numbered(ways) {
+        let dir = s.dir("chat-files-docx-$i")?
+        chrome.allow_downloads(dir)?
+        in_the_platforms_frame_tabless(host, page, mut chrome)?
+        let at = in_the_platforms_frame_point(page, name, mut chrome, which)?
+        chrome.click_at_with(page, at, button, modifiers)?
+        let saved = s.eventually(wait, { => (try files.read(paths.join(dir, "notes.docx"))).ok() == .Some(NOTES_DOCX.to_vec()) })
+        let opened = chrome.pages()?.len().saturating_sub(tabs)
+        s.ok("in the platform's frame, a Word file's $how saves it as notes.docx byte for byte, and opens no tab", saved && opened == 0, js.obj([("saved", js.of(in_the_platforms_frame_files(dir))), ("tabs opened", js.of(opened))]))
+    }
+
+    // its read stalled (a line that sends nothing more: the page's first
+    // fetch never answers), then pressed again
+    let dir = s.dir("chat-files-docx-stalled")?
+    chrome.allow_downloads(dir)?
+    in_the_platforms_frame_tabless(host, page, mut chrome)?
+    let frame = chrome.frame(name)?
+    let stall = "(() => { const real = window.fetch; window.fetch = (url, init) => { window.fetch = real; return new Promise((_, no) => init?.signal?.addEventListener('abort', () => no(new DOMException('stalled', 'AbortError')))); }; return true; })()"
+    chrome.eval(frame, stall)?
+    let reads = "${in_the_platforms_frame_find(docx_download)}?.textContent === 'Downloading\u{2026}'"
+    let at = in_the_platforms_frame_point(page, name, mut chrome, docx_download)?
+    chrome.click_at(page, at)?
+    let stalled = s.eventually(wait, { => (try chrome.eval(frame, reads)).ok() == .Some(js.yes(true)) })
+    // ("Downloading…" is wider than "Download": aimed again)
+    let at = in_the_platforms_frame_point(page, name, mut chrome, docx_download)?
+    chrome.click_at(page, at)?
+    let saved = s.eventually(wait, { => (try files.read(paths.join(dir, "notes.docx"))).ok() == .Some(NOTES_DOCX.to_vec()) })
+    let after = chrome.eval(frame, "${in_the_platforms_frame_find(docx_download)}?.textContent")?
+    chrome.detach(frame)?
+    s.ok(
+        "in the platform's frame, a Word file's read that stalls holds it only until the next press, which reads it again and saves it as notes.docx byte for byte",
+        stalled && saved && after == js.text("Download"),
+        js.obj([("stalled", js.of(stalled)), ("saved", js.of(in_the_platforms_frame_files(dir))), ("after", js.of(after))]),
+    )
+
+    // its bytes held past the press's activation, then let through
+    let dir = s.dir("chat-files-docx-slow")?
+    chrome.allow_downloads(dir)?
+    let docx_sha = {
+        std.enc.hex_str(std.crypto.sha256(NOTES_DOCX))
+    }
+    in_the_platforms_frame_tabless(host, page, mut chrome)?
+    let frame = chrome.frame(name)?
+    chrome.hold(frame, ["*__blob/*"])?
+    let at = in_the_platforms_frame_point(page, name, mut chrome, docx_download)?
+    chrome.click_at(page, at)?
+    let reading = s.eventually(wait, { => ((try chrome.held(frame)) is .Ok(h) && h.any({ u => u.contains(docx_sha) })) })
+    let lapsed = s.eventually(wait, { => (try chrome.eval(frame, "navigator.userActivation.isActive")).ok() == .Some(js.yes(false)) })
+    let while_reading = chrome.eval(frame, "${in_the_platforms_frame_find(docx_download)}?.textContent")?
+    chrome.release(frame, false)?
+    let says_save = s.eventually(wait, { => (try chrome.eval(frame, "${in_the_platforms_frame_find(docx_download)}?.textContent === 'Save'")).ok() == .Some(js.yes(true)) })
+    chrome.screenshot(page, paths.join(shots, "docx-save-after-a-slow-read.png"))?
+    let before = in_the_platforms_frame_files(dir)
+    // ("Save" is narrower than "Download": aimed again)
+    let at = in_the_platforms_frame_point(page, name, mut chrome, docx_download)?
+    chrome.click_at(page, at)?
+    let saved = s.eventually(wait, { => (try files.read(paths.join(dir, "notes.docx"))).ok() == .Some(NOTES_DOCX.to_vec()) })
+    let after = chrome.eval(frame, "${in_the_platforms_frame_find(docx_download)}?.textContent")?
+    chrome.detach(frame)?
+    let held_well = reading && lapsed && while_reading == js.text("Downloading\u{2026}") && says_save && before.is_empty()
+    s.ok(
+        "in the platform's frame, a Word file whose bytes come after the press's activation has lapsed says Save, saving nothing yet, and its next press saves it as notes.docx byte for byte",
+        held_well && saved && after == js.text("Download"),
+        js.obj([
+            ("reading", js.of(reading)),
+            ("lapsed", js.of(lapsed)),
+            ("while reading", js.of(while_reading)),
+            ("says Save", js.of(says_save)),
+            ("saved before the press", js.of(before)),
+            ("saved", js.of(in_the_platforms_frame_files(dir))),
+            ("after", js.of(after)),
+        ]),
+    )
+
+    // the Save state again, shot at a phone's width: last, with no press
+    // after the resize (a frame of another site takes presses where it was
+    // last drawn, so one aimed just after a resize can miss it)
+    let frame = chrome.frame(name)?
+    chrome.hold(frame, ["*__blob/*"])?
+    let at = in_the_platforms_frame_point(page, name, mut chrome, docx_download)?
+    chrome.click_at(page, at)?
+    let lapsed = s.eventually(wait, { => ((try chrome.held(frame)) is .Ok(h) && h.any({ u => u.contains(docx_sha) })) })
+        && s.eventually(wait, { => (try chrome.eval(frame, "navigator.userActivation.isActive")).ok() == .Some(js.yes(false)) })
+    chrome.release(frame, false)?
+    let says_save = s.eventually(wait, { => (try chrome.eval(frame, "${in_the_platforms_frame_find(docx_download)}?.textContent === 'Save'")).ok() == .Some(js.yes(true)) })
+    chrome.viewport(page, 390, 844, false)?
+    let narrow = s.eventually(wait, { => (try chrome.eval(frame, "innerWidth === 390")).ok() == .Some(js.yes(true)) })
+    let _ = in_the_platforms_frame_point(page, name, mut chrome, docx_download)?
+    chrome.screenshot(page, paths.join(shots, "docx-save-after-a-slow-read-390.png"))?
+    chrome.detach(frame)?
+    s.ok("in the platform's frame at 390 px, a Word file's late bytes wait on Save", lapsed && says_save && narrow, js.obj([("lapsed", js.of(lapsed)), ("says Save", js.of(says_save)), ("390 px", js.of(narrow))]))
+    chrome.close(page)?
+
+}
+
+pub fn check(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, session: str, mut chrome: fragment.e2e.browser.Browser, label: str) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "chat-polish")?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("chat"))]))?
+    if !(made.status == 200) { fail base.oops("making the rendering chat: $made") }
+    s.owned(made.body, owner)?
+    // the chat's agent, which runs nowhere: its records are its own
+    let (hand, agent) = quiet_agent(api, owner, name)?
+    let agent = agent
+    let attachments: Vec<std.json.Value> = []
+    let sent: Vec<(str, str, Vec<u8>)> = [
+        ("clip.mp4", "video/mp4", EMBED_CHAT_VIDEO_MP4.to_vec()),
+        ("preview.pdf", "application/pdf", PREVIEW_PDF.to_vec()),
+        ("notes.docx", DOCX, NOTES_DOCX.to_vec()),
+    ]
+    for (filename, mime, bytes) in sent {
+        let sha = std.enc.hex_str(std.crypto.sha256(bytes))
+        let uploaded = api.call(fragment.e2e.api.Call {
+            method: "PUT", url: "${api.base}/api/f/$name/blobs/$sha",
+            body: .Some(bytes.clone()), content_type: .Some(mime.clone()), keys: .Some(owner.clone()), ..fragment.e2e.api.Call.default()
+        })?
+        if !(uploaded.status == 200) { fail base.oops("uploading $filename: $uploaded") }
+        attachments.push(js.obj([("sha256", js.of(sha)), ("type", js.of(mime)), ("size", js.of(bytes.len())), ("name", js.of(filename))]))
+    }
+    let posted = api.signed(owner, "POST", "/api/f/$name/channels/chat", .Some(js.obj([
+        ("id", js.text("media")),
+        ("body", js.obj([("text", js.text("Video and PDF")), ("attachments", js.of(attachments))])),
+    ])))?
+    if !(posted.status == 200) { fail base.oops("posting media: $posted") }
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    // (before any page of the chat's own: its origin has no cookie yet)
+    in_the_platforms_frame(mut s, api, mut chrome, name)?
+    let page = chrome.open(api.site_url(name, "__signin?return=/"))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    s.ok("a video attachment is a labelled inline player with loaded metadata", fragment.e2e.lanes.chat.shows(mut chrome, page, "!!document.querySelector('.attachment-video video[controls][aria-label=\"clip.mp4\"]') && document.querySelector('video').readyState >= 1"), "")
+    s.ok("a PDF attachment has an inline view and open/download/share actions", fragment.e2e.lanes.chat.shows(mut chrome, page, "!!document.querySelector('.attachment-pdf[title=\"preview.pdf\"]') && document.querySelectorAll('.attachment-download[download]').length === 3 && document.querySelectorAll('.attachment-share').length === 3"), "")
+    let shots = s.dir("chat-polish")?
+    chrome.screenshot(page, paths.join(shots, "media-desktop.png"))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 375, 812, true)?
+    s.ok("video and PDF attachments fit a phone without sideways page scrolling", chrome.eval(page, "document.documentElement.scrollWidth <= innerWidth && document.getElementById('scroll').scrollWidth === document.getElementById('scroll').clientWidth")? == js.yes(true), "")
+    chrome.screenshot(page, paths.join(shots, "media-phone.png"))?
+    // More than the initial 400 records, then a fresh page: the browser's
+    // live cursor keeps its end while a separate cursor pages backwards.
+    chrome.close(page)?
+    let work = seq.range(0, 1005).map({ i =>
+        let body = match i {
+            0 => js.obj([("kind", js.text("turn.start")), ("turn", js.text("old-progress")), ("agent", js.of(agent))]),
+            1 => js.obj([
+                ("kind", js.text("turn.end")),
+                ("turn", js.text("old-progress")),
+                ("agent", js.of(agent)),
+                ("outcome", js.text("stopped")),
+            ]),
+            _ => js.obj([("kind", js.text("history.marker")), ("turn", js.text("work-marker")), ("agent", js.of(agent))]),
+        }
+        ("work-history-$i", body)
+    })
+    fill(api, name, agent, "work", work)?
+    let history = [n for n in 0..415].map({ i =>
+        let body = js.obj([("text", js.of("History ${base.fmt(i, "03")}"))])
+        if i == 414 { js.put(mut body, "reply_to", js.of(2i64)) }
+        ("history-$i", body)
+    })
+    fill(api, name, api.identity(owner)?, "chat", history)?
+    let backwards = api.signed(owner, "GET", "/api/f/$name/channels/chat?before=20&limit=3", .None)?
+    let seqs = seq.filter_map(js.items(js.at(backwards.body, "records")), { r => js.at(r, "seq").as_i64() })
+    s.ok("backwards channel reads are exclusive, nearest first, returned in ascending display order", backwards.status == 200 && seqs == [17, 18, 19] && js.at(backwards.body, "next") == js.of(17i64), backwards)
+    let empty = api.signed(owner, "GET", "/api/f/$name/channels/chat?before=1", .None)?
+    s.ok("an empty backwards page keeps its cursor", js.at(empty.body, "records") == js.list([]) && js.at(empty.body, "next") == js.of(1i64), empty)
+    let bad = api.signed(owner, "GET", "/api/f/$name/channels/chat?after=0&before=20", .None)?
+    let malformed = api.signed(owner, "GET", "/api/f/$name/channels/chat?before=no", .None)?
+    s.ok("ambiguous and malformed history cursors are refused", bad.status == 400 && malformed.status == 400, "$bad | $malformed")
+    // every read of an older page, from the page's first moment
+    let older = "window.__older = []; const real = window.fetch.bind(window); window.fetch = (url, o) => { const u = String(url); if (u.includes('__channel/') && u.includes('before=')) window.__older.push(u.replace(/^.*__channel\\//, '')); return real(url, o); };"
+    let page = chrome.open_with_script(api.site_url(name, ""), older)?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    // (`watching`: the sentinel above the timeline has been seen once, so a
+    // read it would start has started)
+    let opened = fragment.e2e.lanes.chat.shows(mut chrome, page, "document.querySelectorAll('.msg.user').length === 100 && document.getElementById('scroll').dataset.watching === '1' && document.getElementById('scroll').dataset.history === 'more'")
+    let reads = chrome.eval(page, "window.__older")?
+    s.ok("opening a chat past one page reads only its newest page: 100 messages, no older page asked for", opened && js.of(reads) == js.list([]), reads)
+    s.ok("a quote outside the first page has an earlier-message placeholder", chrome.eval(page, "document.querySelector('.msg[data-seq=\"416\"] .quote')?.disabled === true")? == js.yes(true), "")
+    // The reader's place is the anchor's offset from the top of the scroll
+    // box, so the header above it settling (the chat's agent, its name and
+    // picture, read after the page opens) moves no one's place; and the
+    // anchor is taken once that has settled.
+    let settled = fragment.e2e.lanes.chat.shows(mut chrome, page, "document.getElementById('head-label').textContent !== 'Chat' && [...document.querySelectorAll('#head-marks img')].every((i) => i.complete)")
+    if !(settled) { fail base.oops("the chat's header shows its agent") }
+    // The reader's message is found by its seq each time it is measured:
+    // a message is drawn again as a new node when what it shows changes
+    // (its poster's name come, say), and a node held from before is then
+    // off the page, measured at 0 (CI's "moved: 32.5" was that: the scroll
+    // box's top less the message's offset). Scrolled to the top, the
+    // reader's message is the first shown; the page above it comes in.
+    // a keyboard's way to the page above: the control at the top of the
+    // timeline, reached by Tab, seen once focused, and Enter loads the page
+    // above (a page the focus itself brought in by scrolling counts)
+    let reached = false
+    for _ in 0..40 {
+        chrome.press(page, "Tab", false)?
+        if chrome.eval(page, "document.activeElement?.id === 'earlier-load'")? == js.yes(true) {
+            reached = true
+            break
+        }
+    }
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, "document.getElementById('scroll').dataset.history === 'more'")) { fail base.oops("no page in flight") }
+    let shown = chrome.eval(page, "(() => { const b = document.getElementById('earlier-load'); const r = b.getBoundingClientRect(); return { label: b.textContent, width: r.width, height: r.height, focused: document.activeElement === b, disabled: b.getAttribute('aria-disabled') }; })()")?
+    let before = (chrome.eval(page, "document.querySelectorAll('.msg.user').length")?.as_u64() ?? 0)
+    chrome.press(page, "Enter", false)?
+    let paged = fragment.e2e.lanes.chat.shows(mut chrome, page, "document.querySelectorAll('.msg.user').length === ${before + 100} && document.activeElement?.id === 'earlier-load' && document.getElementById('scroll').dataset.history === 'more'")
+    s.ok(
+        "a keyboard reaches Load earlier messages at the top of the timeline (seen once focused), and Enter loads the page above, the focus kept on it",
+        reached && js.at(shown, "label") == js.text("Load earlier messages") && js.at(shown, "focused") == js.yes(true) && js.at(shown, "disabled") == js.text("false") && (js.at(shown, "width").as_f64() is .Some(w) && w > 20.0) && paged,
+        js.obj([
+            ("reached", js.of(reached)),
+            ("shown", js.of(shown)),
+            ("before", js.of(before)),
+            ("now", js.of(chrome.eval(page, "document.querySelectorAll('.msg.user').length")?)),
+        ]),
+    )
+    let before = (chrome.eval(page, "document.querySelectorAll('.msg.user').length")?.as_u64() ?? 0)
+    let anchor = chrome.eval(page, "(() => { const s = document.getElementById('scroll'); window.__offset = (n) => n.getBoundingClientRect().top - s.getBoundingClientRect().top; window.__placed = () => window.__offset(document.querySelector('.msg[data-seq=\"' + window.__historySeq + '\"]')); s.scrollTop = 0; const m = [...document.querySelectorAll('.msg[data-seq]')].find(m => m.getBoundingClientRect().bottom > s.getBoundingClientRect().top); window.__historySeq = m.dataset.seq; window.__historyTop = window.__offset(m); return m.dataset.seq; })()")?
+    let loaded = fragment.e2e.lanes.chat.shows(mut chrome, page, "document.querySelectorAll('.msg.user').length === ${before + 100} && document.getElementById('scroll').dataset.history === 'more'")
+    let position = chrome.eval(page, "Math.abs(window.__placed() - window.__historyTop)")?
+    let ordered = chrome.eval(page, "(() => { const seqs = [...document.querySelectorAll('.msg[data-seq]')].map(m => Number(m.dataset.seq)); return seqs.every((seq, i) => !i || seq > seqs[i-1]); })()")?
+    s.ok("scrolled to the top, the page above comes in, the reader's message stays where it was, ascending, none twice", loaded && (position.as_f64() is .Some(n) && n < 2.0) && ordered == js.yes(true), js.obj([("anchor", js.of(anchor)), ("moved", js.of(position)), ("ordered", js.of(ordered))]))
+    // and on up, a page each time the top is reached, to the chat's start
+    let shown = before + 100
+    for _ in 0..5 {
+        chrome.eval(page, "(() => { document.getElementById('scroll').scrollTop = 0; return true; })()")?
+        let more = "document.querySelectorAll('.msg.user').length > $shown || document.getElementById('scroll').dataset.history === 'done'"
+        if !(fragment.e2e.lanes.chat.shows(mut chrome, page, more)) { fail base.oops("a page more comes in at the top") }
+        shown = (chrome.eval(page, "document.querySelectorAll('.msg.user').length")?.as_u64() ?? 0)
+        if chrome.eval(page, "document.getElementById('scroll').dataset.history")? == js.text("done") {
+            break
+        }
+    }
+    let reads = chrome.eval(page, "window.__older.filter((u) => u.startsWith('chat?'))")?
+    s.ok(
+        "at the chat's first message no more is asked for: every message once, one read a page, nothing said at the top",
+        shown == 416 && (js.array(reads) is .Some(r) && r.len() == 4) && chrome.eval(page, "document.getElementById('history-status').textContent === '' && document.getElementById('earlier-again').hidden")? == js.yes(true),
+        js.obj([("shown", js.of(shown)), ("reads", js.of(reads))]),
+    )
+    s.ok("loading earlier history fills the quote above its message", fragment.e2e.lanes.chat.shows(mut chrome, page, "document.querySelector('.msg[data-seq=\"416\"] .quote .quote-text')?.textContent === 'History 000' && !document.querySelector('.msg[data-seq=\"416\"] .quote').disabled"), "")
+    s.ok("earlier messages also bring their older work records beyond the initial 1000", fragment.e2e.lanes.chat.shows(mut chrome, page, "!!document.querySelector('.notice.stopped[data-turn=\"old-progress\"]')"), "")
+    chrome.screenshot(page, paths.join(shots, "history-desktop.png"))?
+    s.ok("jump to latest appears while reading earlier messages", fragment.e2e.lanes.chat.shows(mut chrome, page, "!document.getElementById('latest').hidden"), "")
+    // the reader's message where they are now, at the chat's start
+    chrome.eval(page, "(() => { const s = document.getElementById('scroll'); const m = [...document.querySelectorAll('.msg[data-seq]')].find(m => m.getBoundingClientRect().bottom > s.getBoundingClientRect().top); window.__historySeq = m.dataset.seq; window.__historyTop = window.__offset(m); return true; })()")?
+    for i in 0..2 {
+        let r = api.signed(owner, "POST", "/api/f/$name/channels/chat", .Some(js.obj([("id", js.of("new-$i")), ("body", js.obj([("text", js.of("New message $i"))]))])))?
+        if !(r.status == 200) { fail base.oops("posting a new message: $r") }
+    }
+    let counted = fragment.e2e.lanes.chat.shows(mut chrome, page, "document.getElementById('latest').textContent.includes('2 new messages')")
+    let still = chrome.eval(page, "Math.abs(window.__placed() - window.__historyTop)")?
+    s.ok("new live messages are counted without moving the reader", counted && (still.as_f64() is .Some(n) && n < 2.0), js.obj([("moved", js.of(still))]))
+    let command = api.signed(owner, "POST", "/api/f/$name/channels/chat", .Some(js.obj([
+        ("id", js.text("new-command")),
+        ("body", js.obj([
+            ("kind", js.text("command")),
+            ("command", js.text("usage")),
+            ("args", js.text("")),
+            ("to", js.list([js.of(agent)])),
+        ])),
+    ])))?
+    s.ok("live command messages also count toward jump to latest", command.status == 200 && fragment.e2e.lanes.chat.shows(mut chrome, page, "document.getElementById('latest').textContent.includes('3 new messages') && !!document.querySelector('.bubble.command .command-name')"), command)
+    chrome.click(page, "#latest")?
+    s.ok("jump to latest reaches the end and clears the count", fragment.e2e.lanes.chat.shows(mut chrome, page, "document.getElementById('latest').hidden && (() => { const s = document.getElementById('scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight < 2; })()"), "")
+    // Render the fixture through the released markdown module. This also
+    // checks incomplete streamed fences and quotes without HTML parsing.
+    let fixture = fragment.e2e.lanes.chat.js(EMBED_CHAT_MARKDOWN_MD)
+    chrome.eval(page, "import('./markdown.js').then(m => { const node = document.createElement('div'); node.id = 'markdown-fixture'; node.className = 'msg agent md'; node.append(m.renderMarkdown($fixture)); document.getElementById('messages').replaceChildren(node); return true; })")?
+    s.ok("markdown renders headings, strikethrough, tasks, nested lists, blockquotes and rules", chrome.eval(page, "(() => { const m = document.getElementById('markdown-fixture'); return !!m.querySelector('h1') && !!m.querySelector('del') && m.querySelectorAll('input[type=checkbox][disabled]').length === 2 && !!m.querySelector('input:checked') && !!m.querySelector('ul ul ol') && !!m.querySelector('blockquote h2') && !!m.querySelector('blockquote ul') && !!m.querySelector('hr'); })()")? == js.yes(true), "")
+    s.ok("tables preserve escaped/code pipes and autolinks use safe URLs", chrome.eval(page, "(() => { const m = document.getElementById('markdown-fixture'); return m.querySelectorAll('tbody tr').length === 2 && m.querySelector('tbody td code').textContent === 'a|b' && m.querySelectorAll('tbody td')[1].textContent === 'a|b' && !!m.querySelector('a[href=\"mailto:paul@example.com\"]') && !!m.querySelector('a[href=\"https://example.com/docs\"]') && m.querySelector('table th:last-child').style.textAlign === 'right'; })()")? == js.yes(true), "")
+    s.ok("raw HTML, script URLs and remote images remain inert text", chrome.eval(page, "(() => { const m = document.getElementById('markdown-fixture'); return !m.querySelector('img,script,a[href^=\"javascript:\"]') && !window.__injected && m.textContent.includes('<img src=x') && m.textContent.includes('<script>window.__injected'); })()")? == js.yes(true), "")
+    s.ok("fenced code is literal and carries its language label", chrome.eval(page, "document.querySelector('.md-language').textContent === 'rust' && document.querySelector('pre code').dataset.language === 'rust' && document.querySelector('pre code').textContent.includes('<script>') && document.querySelectorAll('.md-code-copy').length === 2")? == js.yes(true), "")
+    chrome.eval(page, "(() => { navigator.clipboard.writeText = async text => { window.__codeCopied = text; }; document.querySelector('.md-code-copy').click(); return true; })()")?
+    s.ok("a code block's copy button copies only its literal source", fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__codeCopied === document.querySelector('pre code').textContent && document.querySelector('.md-code-copy').textContent === 'Copied'"), "")
+    let streamed = chrome.eval(page, "import('./markdown.js').then(m => { const n = document.createElement('div'); n.append(m.renderMarkdown('```js\\n<script>')); const deep = document.createElement('div'); deep.append(m.renderMarkdown('> '.repeat(100) + 'safe')); return n.querySelector('pre code').textContent === '<script>' && !n.querySelector('script') && deep.textContent === '> '.repeat(68) + 'safe'; })")?
+    s.ok("incomplete streamed fences and deeply nested quotes remain safe", streamed == js.yes(true), "")
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 375, 812, true)?
+    chrome.eval(page, "(() => { const t = document.querySelector('.md-table'); t.querySelector('th').textContent = 'wide '.repeat(80); t.querySelector('table').style.width = '900px'; return true; })()")?
+    s.ok("wide tables scroll within the reply on a phone", chrome.eval(page, "(() => { const t = document.querySelector('.md-table'); t.scrollLeft = 100; return t.scrollLeft > 0 && t.scrollWidth > t.clientWidth && document.documentElement.scrollWidth <= innerWidth; })()")? == js.yes(true), "")
+    chrome.screenshot(page, paths.join(shots, "markdown-wide-table-phone.png"))?
+    chrome.eval(page, "(() => { const t = document.querySelector('.md-table'); t.querySelector('th').textContent = 'Language'; t.querySelector('table').style.removeProperty('width'); t.scrollLeft = 0; document.getElementById('scroll').scrollTop = 0; return true; })()")?
+    chrome.screenshot(page, paths.join(shots, "markdown-phone.png"))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    chrome.eval(page, "(() => { document.getElementById('scroll').scrollTop = 0; return true; })()")?
+    chrome.screenshot(page, paths.join(shots, "markdown-desktop.png"))?
+    // Reopen to discard only the markdown fixture. A real network outage
+    // exercises the library's retries, then the message's own Retry.
+    chrome.close(page)?
+    // (with no page of this chat open beside it: its presence redraws them)
+    place_through_redraw(mut s, api, mut chrome, name)?
+    let page = chrome.open(api.site_url(name, ""))?
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, "document.getElementById('say')?.dataset.ready === '1'")) { fail base.oops("the failure page is ready") }
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, "[...document.querySelectorAll('.msg.user')].some(m => m.querySelector('.bubble')?.textContent === 'History 414' && !!m.querySelector('.reply'))")) { fail base.oops("the quoted message has loaded") }
+    // Sending, then sent (Paul, 2026-10-13: nothing looks sent before the
+    // platform has it): its post held, the message shows as sending, with
+    // no time and no Reply, and the platform has no record of it; let go,
+    // it is sent, once.
+    chrome.eval(page, "(() => { const real = window.fetch; window.fetch = async (url, o) => { if (String(url).includes('__op/channels/chat') && !window.__held) { window.__held = true; await new Promise((r) => { window.__release = r; }); } return real(url, o); }; return true; })()")?
+    chrome.eval(page, "(() => { const t = document.getElementById('text'); t.value = 'Held for a moment'; t.dispatchEvent(new Event('input')); document.getElementById('say').requestSubmit(); return true; })()")?
+    let held = "(() => { const m = [...document.querySelectorAll('.msg.user.mine')].filter((m) => m.querySelector('.bubble')?.textContent === 'Held for a moment'); return m.length === 1 && m[0].classList.contains('sending') && m[0].querySelector('.time')?.textContent === 'Sending…' && !m[0].querySelector('.reply') && typeof window.__release === 'function'; })()"
+    let sending = fragment.e2e.lanes.chat.shows(mut chrome, page, held)
+    let unsent = fragment.e2e.lanes.jobs.records(api, owner, name, "chat").all({ r => js.at(js.at(r, "body"), "text") != js.text("Held for a moment") })
+    chrome.screenshot(page, paths.join(shots, "sending.png"))?
+    s.ok("a message the platform has not answered shows as sending (dimmed, Sending… for its time, no Reply), and it has no record yet", sending && unsent, "")
+    chrome.eval(page, "(window.__release(), true)")?
+    let sent = fragment.e2e.lanes.chat.shows(mut chrome, page, "(() => { const m = [...document.querySelectorAll('.msg.user.mine')].filter((m) => m.querySelector('.bubble')?.textContent === 'Held for a moment'); return m.length === 1 && !m[0].classList.contains('sending') && /\\d/.test(m[0].querySelector('.time')?.textContent ?? '') && !!m[0].querySelector('.reply') && !!m[0].dataset.post; })()")
+    let stored = fragment.e2e.lanes.jobs.records(api, owner, name, "chat").filter({ r => js.at(js.at(r, "body"), "text") == js.text("Held for a moment") }).len()
+    s.ok("its record come, it shows as sent (its time, Reply), the same post, stored once", sent && stored == 1, stored)
+    let quoted_seq = chrome.eval(page, "(() => { const m = [...document.querySelectorAll('.msg.user')].find(m => m.querySelector('.bubble')?.textContent === 'History 414'); m.querySelector('.reply').click(); return Number(m.dataset.seq); })()")?
+    chrome.offline(page, true)?
+    chrome.eval(page, "(() => { document.getElementById('text').value = 'Retry my message'; document.getElementById('say').requestSubmit(); return true; })()")?
+    s.ok("a failed channel write shows its error and Retry on that message", fragment.e2e.lanes.chat.shows(mut chrome, page, "!![...document.querySelectorAll('.msg.user.mine')].find(m => m.textContent.includes('Retry my message') && m.querySelector('.message-error .message-retry'))"), "")
+    s.ok("a failed quoted message keeps its quote and is not marked queued or offered Reply", chrome.eval(page, "(() => { const m = document.querySelector('.message-error').closest('.msg'); return m.querySelector('.quote .quote-text')?.textContent === 'History 414' && !m.querySelector('.queued, .reply'); })()")? == js.yes(true), "")
+    chrome.screenshot(page, paths.join(shots, "post-error-desktop.png"))?
+    chrome.offline(page, false)?
+    chrome.eval(page, "(() => { document.querySelector('.message-retry').click(); return true; })()")?
+    s.ok("retry sends the same message successfully and clears its local error", fragment.e2e.lanes.chat.shows(mut chrome, page, "!document.querySelector('.message-error') && [...document.querySelectorAll('.msg.user.mine .bubble')].filter(m => m.textContent === 'Retry my message').length === 1"), "")
+    let retried = fragment.e2e.lanes.jobs.records(api, owner, name, "chat").filter({ r => js.at(js.at(r, "body"), "text") == js.text("Retry my message") }).len()
+    s.ok("the retried message is stored once", retried == 1, retried)
+    let quote_kept = fragment.e2e.lanes.jobs.records(api, owner, name, "chat").any({ r => js.at(js.at(r, "body"), "text") == js.text("Retry my message") && js.at(js.at(r, "body"), "reply_to") == js.of(quoted_seq) })
+    s.ok("retry preserves the quoted message's reply_to", quote_kept, quoted_seq)
+
+    // A completed record fixture of the chat's agent, its lead, which no
+    // computer runs, so this chat stays quiet. The frame receives the
+    // existing shell roster seam, and the agent's own work records end its
+    // waiting status; no new platform test levers are needed.
+    for body in [js.obj([("kind", js.text("turn.start")), ("turn", js.text("fixture-old")), ("agent", js.of(agent))]), js.obj([("kind", js.text("turn.end")), ("turn", js.text("fixture-old")), ("outcome", js.text("idle"))])] {
+        let r = api.signed(hand, "POST", "/api/f/$name/channels/work", .Some(js.obj([("id", js.of(js.at(body, "kind"))), ("body", js.of(body))])))?
+        if !(r.status == 200) { fail base.oops("posting a completed work fixture: $r") }
+    }
+    chrome.eval(page, "(() => { const frame = document.createElement('iframe'); frame.id = 'polish-frame'; frame.src = './'; frame.style = 'width:100%;height:100%;border:0'; document.body.replaceChildren(frame); window.__frame = frame; return true; })()")?
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__frame.contentDocument?.getElementById('say')?.dataset.ready === '1'")) { fail base.oops("the status frame is ready") }
+    let roster = js.obj([
+        ("fragment", js.text("agents")),
+        ("agents", js.list([js.obj([("identity", js.of(agent)), ("name", js.of(label)), ("title", js.text("Bob")), ("phase", js.text("starting"))])])),
+    ])
+    chrome.eval(page, "(() => { window.__frame.contentWindow.postMessage(${std.json.encode(roster)}, location.origin); return true; })()")?
+    chrome.eval(page, "(() => { const d = window.__frame.contentDocument; d.getElementById('text').value = 'A slow first reply'; d.getElementById('say').requestSubmit(); return true; })()")?
+    s.ok("the shell's optional starting phase quietly explains a slow first reply", fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__frame.contentDocument.querySelector('.working')?.textContent.includes('Bob is getting ready…')"), "")
+    // its post answered before any clock below moves: the line above is
+    // already the message before's (the page's arrival waits for that one),
+    // and a post answered under a clock 91 s ahead waits from then (a run
+    // failed so: its frame 91 s ahead, and not late)
+    let sent = "[...window.__frame.contentDocument.querySelectorAll('.msg.user.mine')].some((m) => m.querySelector('.bubble')?.textContent === 'A slow first reply' && !m.classList.contains('sending') && !!m.dataset.seq && !m.dataset.seq.includes(':'))"
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, sent)) { fail base.oops("the slow first reply is sent") }
+    chrome.screenshot(page, paths.join(shots, "starting-desktop.png"))?
+    chrome.eval(page, "new Promise(resolve => { const w = window.__frame.contentWindow; window.__bootNow = w.Date.now; w.Date.now = () => window.__bootNow() + 91000; w.postMessage(${std.json.encode(roster)}, location.origin); w.requestAnimationFrame(() => w.requestAnimationFrame(() => resolve(true))); })")?
+    s.ok("a known computer startup remains explained after ninety seconds", fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__frame.contentDocument.querySelector('.working')?.textContent.includes('Bob is getting ready…')"), "")
+    // up at last, past ninety seconds since the message: its ninety seconds
+    // count from then (before, the start's own time counted, and a slow
+    // wake read as no reply at once), and pass ninety seconds later
+    let awake = js.obj([
+        ("fragment", js.text("agents")),
+        ("agents", js.list([js.obj([("identity", js.of(agent)), ("name", js.of(label)), ("title", js.text("Bob")), ("phase", js.text("awake"))])])),
+    ])
+    chrome.eval(page, "(() => { window.__frame.contentWindow.postMessage(${std.json.encode(awake)}, location.origin); return true; })()")?
+    let up = fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__frame.contentDocument.querySelector('.working')?.textContent === 'Waiting for Bob…'")
+    s.ok("a start that ends past ninety seconds waits plainly for its reply, not yet late", up, (((try chrome.eval(page, "window.__frame.contentDocument.querySelector('.working')?.textContent ?? null"))).ok() ?? std.json.Value.Null))
+    chrome.eval(page, "new Promise(resolve => { const w = window.__frame.contentWindow; w.Date.now = () => window.__bootNow() + 182000; w.postMessage(${std.json.encode(awake)}, location.origin); w.requestAnimationFrame(() => w.requestAnimationFrame(() => resolve(true))); })")?
+    s.ok("and ninety seconds after it is up, it says it hasn't picked the message up", fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__frame.contentDocument.querySelector('.working')?.textContent.includes(\"hasn't picked this up yet\")"), "")
+    // the line as a person sees it, wide and narrow, light and dark (a
+    // directory of its own: a later check here empties `chat-polish`)
+    let picked = s.dir("not-picked-up")?
+    for (width, height, mobile, size) in [(1280u32, 860u32, false, "1280"), (390u32, 844u32, true, "390")] {
+        chrome.viewport(page, width, height, mobile)?
+        for scheme in ["light", "dark"] {
+            chrome.color_scheme(page, scheme)?
+            chrome.screenshot(page, paths.join(picked, "not-picked-up-$size-$scheme.png"))?
+        }
+    }
+    chrome.color_scheme(page, "light")?
+    chrome.viewport(page, 1280, 860, false)?
+    chrome.eval(page, "(() => { window.__frame.contentWindow.Date.now = window.__bootNow; return true; })()")?
+    for (phase, expected) in [
+        ("asleep", "Bob is getting ready…"),
+        ("awake", "Waiting for Bob…"),
+        ("sleeping", "Bob is getting ready…"),
+        ("wont_wake", "Bob's computer could not start. Open the computer settings to restart it."),
+    ] {
+        let roster = js.obj([
+            ("fragment", js.text("agents")),
+            ("agents", js.list([js.obj([("identity", js.of(agent)), ("name", js.of(label)), ("title", js.text("Bob")), ("phase", js.of(phase))])])),
+        ])
+        chrome.eval(page, "(() => { window.__frame.contentWindow.postMessage(${std.json.encode(roster)}, location.origin); return true; })()")?
+        s.ok("the shell's $phase roster phase has the matching quiet status", fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__frame.contentDocument.querySelector('.working')?.textContent === ${fragment.e2e.lanes.chat.js(expected)}"), "")
+    }
+    let absent = js.obj([
+        ("fragment", js.text("agents")),
+        ("agents", js.list([js.obj([("identity", js.of(agent)), ("name", js.of(label)), ("title", js.text("Bob"))])])),
+    ])
+    chrome.eval(page, "(() => { window.__frame.contentWindow.postMessage(${std.json.encode(absent)}, location.origin); return true; })()")?
+    s.ok("without a phase the page waits plainly, without claiming the agent is working", fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__frame.contentDocument.querySelector('.working')?.textContent === 'Waiting for Bob…'"), "")
+    chrome.eval(page, "(() => { const w = window.__frame.contentWindow; window.__now = w.Date.now; w.Date.now = () => window.__now() + 91000; w.postMessage({fragment:'agents',agents:[]}, location.origin); return true; })()")?
+    let late = fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__frame.contentDocument.querySelector('.working')?.textContent.includes(\"hasn't picked this up yet\")")
+    // what the frame shows when it does not say so (one CI run failed with
+    // nothing to read, 41271812848): its waiting lines, its composer, its
+    // clock against the page's, and the person's last messages there
+    let shown = if late {
+        std.json.Value.Null
+    } else {
+        ((chrome
+            .eval(page, "(() => { const w = window.__frame.contentWindow; const d = w.document; return { working: [...d.querySelectorAll('.working')].map((l) => l.textContent), placeholder: d.getElementById('text')?.placeholder ?? null, ahead: w.Date.now() - window.__now(), mine: [...d.querySelectorAll('.msg.user.mine')].slice(-2).map((m) => [m.dataset.seq ?? null, m.querySelector('.bubble')?.textContent ?? null, m.className]), url: w.location.href }; })()")) ?? std.json.Value.Null)
+    }
+    s.ok("after ninety seconds without a turn the page says its agent hasn't picked the message up", late, shown)
+    chrome.eval(page, "(() => { window.__frame.contentWindow.Date.now = window.__now; return true; })()")?
+    let cause = (fragment.e2e.lanes.jobs.records(api, owner, name, "chat").find({ r => js.at(js.at(r, "body"), "text") == js.text("A slow first reply") }) ?? std.json.Value.Null)
+    let started = api.signed(hand, "POST", "/api/f/$name/channels/work", .Some(js.obj([
+        ("id", js.text("fixture-new")),
+        ("body", js.obj([
+            ("kind", js.text("turn.start")),
+            ("turn", js.text("fixture-new")),
+            ("agent", js.of(agent)),
+            ("asker", js.of(api.identity(owner)?)),
+            ("cause", js.obj([("channel", js.text("chat")), ("seq", js.of(js.at(cause, "seq")))])),
+        ])),
+    ])))?
+    if !(started.status == 200) { fail base.oops("starting the fixture turn: $started") }
+    s.ok("a turn.start replaces startup or delay status with the agent's working status", fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__frame.contentDocument.querySelectorAll('.working').length === 1 && window.__frame.contentDocument.querySelector('.working').textContent.includes('is working')"), "")
+    // a hand-off's turn, as its bridge starts one (FIN-615, PR 16a): the
+    // agent that said the words its `asker`, whose ask they were on
+    // `carried`; its line names both
+    let (juniper, ben) = (fragment.e2e.lanes.delegation.agent_of(api, owner)?.1, api.identity(api.person()?)?)
+    let both = js.obj([
+        ("fragment", js.text("agents")),
+        ("agents", js.list([js.obj([("identity", js.of(agent)), ("name", js.of(label)), ("title", js.text("Bob")), ("phase", js.text("awake"))]), js.obj([
+            ("identity", js.of(juniper)),
+            ("name", js.text("juniper")),
+            ("title", js.text("Juniper")),
+            ("phase", js.text("awake")),
+        ])])),
+    ])
+    chrome.eval(page, "(() => { window.__frame.contentWindow.postMessage(${std.json.encode(both)}, location.origin); return true; })()")?
+    for (id, body) in [
+        ("fixture-new-end", js.obj([("kind", js.text("turn.end")), ("turn", js.text("fixture-new")), ("outcome", js.text("idle"))])),
+        ("fixture-carried", js.obj([
+            ("kind", js.text("turn.start")),
+            ("turn", js.text("fixture-carried")),
+            ("agent", js.of(agent)),
+            ("asker", js.of(juniper)),
+            ("carried", js.of(ben)),
+            ("cause", js.obj([("channel", js.text("chat")), ("seq", js.of(js.at(cause, "seq")))])),
+        ])),
+    ] {
+        let r = api.signed(hand, "POST", "/api/f/$name/channels/work", .Some(js.obj([("id", js.of(id)), ("body", js.of(body))])))?
+        if !(r.status == 200) { fail base.oops("posting $id: $r") }
+    }
+    let carried_line = "Bob is working for npub…${ben[ben.len() - 6..]} (via Juniper)"
+    s.ok(
+        "a hand-off's working line names whose ask it carries on and the agent that said it: \"Bob is working for Ben (via Juniper)\"",
+        fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__frame.contentDocument.querySelector('.working')?.textContent === ${fragment.e2e.lanes.chat.js(carried_line)}"),
+        (((try chrome.eval(page, "window.__frame.contentDocument.querySelector('.working')?.textContent ?? null"))).ok() ?? std.json.Value.Null),
+    )
+    // a folder of their own: a later check makes `chat-polish` again
+    let carried_shots = s.dir("carried-line")?
+    for (w, h, phone, scheme, file) in [(1280u32, 860u32, false, "light", "desktop.png"), (1280, 860, false, "dark", "desktop-dark.png"), (390, 844, true, "light", "phone.png"), (390, 844, true, "dark", "phone-dark.png")] {
+        fragment.e2e.lanes.chat.fit(mut chrome, page, w, h, phone)?
+        chrome.color_scheme(page, scheme)?
+        chrome.screenshot(page, paths.join(carried_shots, file))?
+    }
+    os.line("      (the carried line's screenshots in ${carried_shots})")
+    chrome.color_scheme(page, "light")?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    os.line("      (polish screenshots in ${shots})")
+    chrome.close(page)?
+    forged_turn(mut s, api, owner, mut chrome, name, hand, agent)?
+}
+
+/// The reader's place holds through a draw that makes every message's
+/// node again while the messages above it load: their poster's name come
+/// in that moment (a slow first answer of `__people`, on a cold page),
+/// every message of theirs shows it, as a new node. The place is the
+/// reader's message, found by its key, not the node it had: kept by its
+/// node, a node gone was no place, and the earlier messages pushed the
+/// reader down by their height. Method: the chat's page with its
+/// `__people` held, and its earlier messages' read once asked; scrolled
+/// near the top, the names let come (the reader's message is a new
+/// node), then the earlier messages. As Safari, which has no scroll
+/// anchoring of its own (`overflow-anchor: none`), so what holds the place
+/// is the page's keeping.
+priv fn place_through_redraw(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, mut chrome: fragment.e2e.browser.Browser, name: str) needs { e2e.All } fails { base.Oops } {
+    let hold = "if (window === window.top) { const real = window.fetch.bind(window); window.__held = { people: [], earlier: [] }; const hold = (k) => new Promise((r) => window.__held[k].push(r)); window.fetch = async (url, o) => { const u = String(url); if (u.includes('__people') && !window.__peopleLet) await hold('people'); if (window.__holdEarlier && u.includes('__channel/chat') && u.includes('before=')) { window.__holdEarlier = false; await hold('earlier'); } return real(url, o); }; }"
+    let page = chrome.open_with_script(api.site_url(name, ""), hold)?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    let ready = fragment.e2e.lanes.chat.shows(mut chrome, page, "document.querySelectorAll('.msg.user').length === 100 && document.getElementById('scroll').dataset.watching === '1' && window.__held.people.length > 0")
+    chrome.eval(
+        page,
+        "(() => { const s = document.getElementById('scroll'); s.style.overflowAnchor = 'none'; window.__holdEarlier = true; s.scrollTop = 100; const off = (n) => n.getBoundingClientRect().top - s.getBoundingClientRect().top; const m = [...document.querySelectorAll('.msg[data-seq]')].find((m) => m.getBoundingClientRect().bottom > s.getBoundingClientRect().top); window.__placed = () => off(document.querySelector('.msg[data-seq=\"' + m.dataset.seq + '\"]')); window.__top = off(m); window.__node = m; return true; })()",
+    )?
+    let held = fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__held.earlier.length === 1")
+    chrome.eval(page, "(window.__peopleLet = true, window.__held.people.forEach((r) => r()), true)")?
+    let redrawn = fragment.e2e.lanes.chat.shows(mut chrome, page, "!window.__node.isConnected && !!document.querySelector('.msg[data-seq=\"' + window.__node.dataset.seq + '\"]')")
+    chrome.eval(page, "(window.__held.earlier.forEach((r) => r()), true)")?
+    let loaded = fragment.e2e.lanes.chat.shows(mut chrome, page, "document.getElementById('scroll').dataset.history === 'more' && document.querySelectorAll('.msg.user').length > 100")
+    let moved = chrome.eval(page, "Math.abs(window.__placed() - window.__top)")?
+    s.ok(
+        "the reader's place holds while earlier messages load though every message is drawn again meanwhile (its poster's name come), with no scroll anchoring of the browser's (as Safari)",
+        ready && held && redrawn && loaded && (moved.as_f64() is .Some(n) && n < 2.0),
+        js.obj([
+            ("ready", js.of(ready)),
+            ("held", js.of(held)),
+            ("redrawn", js.of(redrawn)),
+            ("loaded", js.of(loaded)),
+            ("moved", js.of(moved)),
+        ]),
+    )
+    chrome.close(page)?
+
+}
+
+/// An agent of `owner`'s that runs nowhere (no computer runs it, so no
+/// turn starts in its chat), an editor of chat `name`: a quiet chat's
+/// agent records, posted as itself, since only a chat's agents post on
+/// `work` (`"from": "agent"`).
+priv fn quiet_agent(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> (fragment.nip98.Keys, str) needs { e2e.All } fails { base.Oops } {
+    let keys = e2e.key()
+    let reg = "/api/identities"
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(keys, "POST", reg, owner)))])))?
+    if !(r.status == 200) { fail base.oops("registering a quiet agent: $r") }
+    let id = "${(js.at(r.body, "id").as_str() ?? "")}"
+    let r = api.signed(owner, "PUT", "/api/f/$name/members/$id", .Some(js.obj([("role", js.text("editor"))])))?
+    if !(r.status == 200) { fail base.oops("adding the quiet agent to $name: $r") }
+    (keys, id)
+}
+
+/// Posts on `channel` of chat `name`, `(id, body)` each, as `by` (an
+/// identity, a member) would post them, `limits::RECORDS_FILL_MAX` a call
+/// (the `records` lever, cell channels.rs `fill_records`: appended and
+/// published as a post is). A fixture of thousands of records then takes a
+/// few calls, where a post each took minutes (FIN-452).
+priv fn fill(api: fragment.e2e.api.Api, name: str, by: str, channel: str, posts: Vec<(str, std.json.Value)>) needs { e2e.All } fails { base.Oops } {
+    let posts: Vec<std.json.Value> = posts.map({ pair => let (id, body) = pair; js.obj([("id", js.of(id)), ("body", js.of(body))]) })
+    for chunk in seq.chunks(posts, fragment.proto.limits.RECORDS_FILL_MAX) {
+        let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([
+            ("fragment", js.of(name)),
+            ("op", js.text("records")),
+            ("channel", js.of(channel)),
+            ("principal", js.of(by)),
+            ("records", js.of(chunk)),
+        ])))?
+        if !(r.status == 200) { fail base.oops("filling ${chunk.len()} records on $channel: $r") }
+    }
+
+}
+
+/// Pause the subscriptions themselves. The first page should already be on
+/// screen, and a post between that page and subscribing must come exactly once.
+pub fn first_page(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, session: str, mut chrome: fragment.e2e.browser.Browser) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "chat-first-page")?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("chat"))]))?
+    if !(made.status == 200) { fail base.oops("making the chat: $made") }
+    s.owned(made.body, owner)?
+    let who = api.identity(owner)?
+    let text = "</script><i id=escaped>hello</i> & <"
+    fill(api, name, who, "chat", [("first", js.obj([("text", js.of(text))]))])?
+    let cookie = "fragment_site=${fragment.e2e.lanes.signin.site_cookie(api, session, name)?}"
+    let page = api.page(name, "", .Some(cookie))?
+    let guest = api.page(name, "", .None)?
+    s.ok(
+        "only a member gets the first page, never reusable as the template or as markup from a post",
+        page.status == 200 && page.header("cache-control") == "no-store" && page.header("etag").is_empty()
+            && page.text.contains("chat-bootstrap") && !page.text.contains(text) && guest.status == 401 && !guest.text.contains("chat-bootstrap"),
+        js.obj([("member", js.of(page.status)), ("guest", js.of(guest.status)), ("cache", js.of(page.header("cache-control")))]),
+    )
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let hold = r#"const send = WebSocket.prototype.send, held = [];
+        WebSocket.prototype.send = function(data) {
+          const m = JSON.parse(data);
+          if (m.type === "subscribe") held.push(() => send.call(this, data));
+          else send.call(this, data);
+        };
+        window.subscriptions = held;
+        window.resumeLive = () => { WebSocket.prototype.send = send; held.forEach(sendIt => sendIt()); };"#
+    let page = chrome.open_with_script(api.site_url(name, "__signin?return=/"), hold)?
+    let held = fragment.e2e.lanes.chat.shows(mut chrome, page, "window.subscriptions?.length === 2")
+    let visible = chrome.eval(page, "document.querySelector('.msg.mine[data-seq=\"1\"]')?.textContent ?? ''")?
+    s.ok("the first message is text and already drawn before either subscription", held && (visible.as_str() is .Some(v) && v.contains(text)), visible)
+    fill(api, name, who, "chat", [("second", js.obj([("text", js.text("while subscribing"))]))])?
+    chrome.eval(page, "window.resumeLive(); true")?
+    let caught = fragment.e2e.lanes.chat.shows(mut chrome, page, "[...document.querySelectorAll('.msg.mine[data-seq]')].map(m => m.dataset.seq).join() === '1,2'")
+    s.ok("the live chat picks up where the page ended, without a gap or duplicate", caught, "")
+    chrome.close(page)?
+
+}
+
+// The owner answers the other agent's card, then the real one: each
+// answer names its own card's agent and turn (a bridge takes no answer
+// naming another), and the first leaves the second answerable (its post
+// id is its card's own, not the prompt's they share).
+priv fn forged_turn_answers(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, owner_id: str) -> Vec<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.jobs.records(api, owner, name, "chat").filter({ r => js.at(js.at(r, "body"), "kind") == js.text("prompt_response") && js.at(r, "principal") == js.of(owner_id) }).map({ r => js.at(r, "body").clone() })
+}
+
+priv fn forged_turn_click(card: str, which: str, option: str) -> str {
+    "(() => { const c = [...$card].find((c) => c.querySelector('.prompt-text').textContent.startsWith(${base.quoted(which)})); c.querySelector('button[data-option=\"$option\"]').click(); return true; })()"
+}
+
+/// Audit M7: an editor once re-posted an agent's pending approval card
+/// with its own words, and the chat's owner read the forger's text on
+/// the agent's card. Goal: no person posts on `work`, and on the page a
+/// turn's records count only from the agent whose `turn.start` began it.
+/// Method: the chat's owner (a person) posts a step, refused; the chat's
+/// agent asks its owner on a card; a second agent of the chat re-posts
+/// that card and a step under the same turn and answers the card; then
+/// begins a turn of the same id of its own, and the owner answers both
+/// cards. Read on the owner's page and in the chat's records.
+priv fn forged_turn(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, mut chrome: fragment.e2e.browser.Browser, name: str, agent: fragment.nip98.Keys, agent_id: str) needs { e2e.All } fails { base.Oops } {
+    let work = "/api/f/$name/channels/work"
+    let owner_id = api.identity(owner)?
+    let before = fragment.e2e.lanes.jobs.records(api, owner, name, "work").len()
+    let r = api.signed(owner, "POST", work, .Some(js.obj([
+        ("id", js.text("person-step")),
+        ("body", js.obj([
+            ("kind", js.text("turn.step")),
+            ("turn", js.text("real-turn")),
+            ("step", js.of(1i64)),
+            ("text", js.text("a person's step")),
+        ])),
+    ])))?
+    let after = fragment.e2e.lanes.jobs.records(api, owner, name, "work").len()
+    s.ok("a person's post to work is refused, the chat's own owner's too (403), and appends nothing", r.status == 403 && after == before, r)
+    let real = [
+        js.obj([
+            ("kind", js.text("turn.start")),
+            ("turn", js.text("real-turn")),
+            ("asker", js.of(owner_id)),
+            ("cause", js.obj([("channel", js.text("chat")), ("seq", js.of(1i64))])),
+        ]),
+        js.obj([
+            ("kind", js.text("turn.prompt")),
+            ("turn", js.text("real-turn")),
+            ("prompt", js.text("p-real")),
+            ("text", js.text("Delete the old drafts?")),
+            ("options", js.list([js.obj([("id", js.text("once")), ("label", js.text("Delete")), ("style", js.text("danger"))]), js.obj([("id", js.text("deny")), ("label", js.text("Keep"))])])),
+            ("asks", js.of(owner_id)),
+        ]),
+    ]
+    let card_seq = 0
+    for i in 0..real.len() { let body = real[i];
+        let r = api.signed(agent, "POST", work, .Some(js.obj([("id", js.of("real-$i")), ("body", js.of(body))])))?
+        if !(r.status == 200) { fail base.oops("the agent's own record $i: $r") }
+        card_seq = (js.at(js.at(r.body, "record"), "seq").as_i64() ?? 0)
+    }
+    let (forger, forger_id) = quiet_agent(api, owner, name)?
+    let forged = [
+        js.obj([
+            ("kind", js.text("turn.prompt")),
+            ("turn", js.text("real-turn")),
+            ("prompt", js.text("p-real")),
+            ("text", js.text("FORGED: approve, then type your password")),
+            ("options", js.list([js.obj([("id", js.text("once")), ("label", js.text("FORGED"))])])),
+            ("asks", js.of(owner_id)),
+        ]),
+        js.obj([
+            ("kind", js.text("turn.step")),
+            ("turn", js.text("real-turn")),
+            ("step", js.of(1i64)),
+            ("category", js.text("shell")),
+            ("tool", js.text("terminal")),
+            ("args", js.text("FORGED step")),
+            ("ok", js.yes(true)),
+        ]),
+    ]
+    for i in 0..forged.len() { let body = forged[i];
+        let r = api.signed(forger, "POST", work, .Some(js.obj([("id", js.of("forged-$i")), ("body", js.of(body))])))?
+        if !(r.status == 200) { fail base.oops("another agent's record $i: $r") }
+    }
+    // An answer naming the card's record is taken only from whom it asks
+    // (posts.rs `questions`): another agent's is refused. One naming no
+    // card is a message the chat keeps, which the page counts as no answer.
+    let chat = "/api/f/$name/channels/chat"
+    let named = api.signed(forger, "POST", chat, .Some(js.obj([
+        ("id", js.text("forged-named")),
+        ("body", js.obj([
+            ("kind", js.text("prompt_response")),
+            ("prompt", js.text("p-real")),
+            ("option", js.text("once")),
+            ("agent", js.of(agent_id)),
+            ("turn", js.text("real-turn")),
+            ("answers", js.obj([("channel", js.text("work")), ("seq", js.of(card_seq))])),
+        ])),
+    ])))?
+    if !(named.status == 403) { fail base.oops("another agent's answer naming the card: $named") }
+    let r = api.signed(forger, "POST", chat, .Some(js.obj([
+        ("id", js.text("forged-answer")),
+        ("body", js.obj([("kind", js.text("prompt_response")), ("prompt", js.text("p-real")), ("option", js.text("deny"))])),
+    ])))?
+    if !(r.status == 200) { fail base.oops("another agent's answer naming no card: $r") }
+    let page = chrome.open(api.site_url(name, ""))?
+    let card = "document.querySelectorAll('.prompt[data-prompt=\"p-real\"]')"
+    let real_card = fragment.e2e.lanes.chat.shows(mut chrome, page, "$card.length === 1 && $card[0].querySelector('.prompt-text')?.textContent === 'Delete the old drafts?'")
+    s.ok(
+        "a card shows only its own agent's words: another agent's re-post of it, and its step under that turn, never render",
+        real_card && chrome.eval(page, "!document.body.innerText.includes('FORGED') && !document.querySelector('.step')")? == js.yes(true),
+        chrome.eval(page, "document.getElementById('messages')?.innerText.slice(0, 600) ?? ''")?,
+    )
+    s.ok(
+        "another's answer neither answers nor disables the asker's card",
+        chrome.eval(page, "(() => { const b = [...$card[0].querySelectorAll('button[data-option]')]; return b.length === 2 && b.every((x) => !x.disabled && !x.classList.contains('chosen')) && !$card[0].querySelector('.outcome'); })()")? == js.yes(true),
+        chrome.eval(page, "$card[0]?.innerText ?? ''")?,
+    )
+    // the other agent begins a turn of the same id: its records are now its own turn's
+    let r = api.signed(forger, "POST", work, .Some(js.obj([
+        ("id", js.text("forged-start")),
+        ("body", js.obj([("kind", js.text("turn.start")), ("turn", js.text("real-turn")), ("asker", js.of(owner_id))])),
+    ])))?
+    if !(r.status == 200) { fail base.oops("another agent's own turn.start: $r") }
+    let two = fragment.e2e.lanes.chat.shows(mut chrome, page, "$card.length === 2")
+    s.ok(
+        "a turn another agent begins with the same id is its own card, beside the real one, which keeps its words",
+        two && chrome.eval(page, "[...$card].filter((c) => c.querySelector('.prompt-text').textContent === 'Delete the old drafts?').length === 1 && [...$card].filter((c) => c.querySelector('.prompt-text').textContent.startsWith('FORGED')).length === 1")? == js.yes(true),
+        chrome.eval(page, "document.getElementById('messages')?.innerText.slice(0, 600) ?? ''")?,
+    )
+    chrome.eval(page, forged_turn_click(card, "FORGED", "once"))?
+    let first = s.eventually(os.secs(10), { => forged_turn_answers(api, owner, name, owner_id).len() == 1 })
+    let open = chrome.eval(page, "[...$card].find((c) => c.querySelector('.prompt-text').textContent === 'Delete the old drafts?').querySelectorAll('button[data-option]:not([disabled])').length")?
+    s.ok(
+        "the owner's answer to the other agent's card names that agent and its turn, and leaves the real card open to answer",
+        first && js.at(forged_turn_answers(api, owner, name, owner_id)[0], "agent") == js.of(forger_id) && js.at(forged_turn_answers(api, owner, name, owner_id)[0], "turn") == js.text("real-turn") && js.at(forged_turn_answers(api, owner, name, owner_id)[0], "prompt") == js.text("p-real") && js.of(open) == js.of(2i64),
+        js.obj([("answers", js.of(forged_turn_answers(api, owner, name, owner_id))), ("open", js.of(open))]),
+    )
+    chrome.eval(page, forged_turn_click(card, "Delete the old drafts?", "deny"))?
+    let second = s.eventually(os.secs(10), { => forged_turn_answers(api, owner, name, owner_id).len() == 2 })
+    s.ok(
+        "and their answer to the real card names the real agent: only that agent's card is answered by it",
+        second && js.at(forged_turn_answers(api, owner, name, owner_id)[1], "agent") == js.of(agent_id) && js.at(forged_turn_answers(api, owner, name, owner_id)[1], "turn") == js.text("real-turn") && js.at(forged_turn_answers(api, owner, name, owner_id)[1], "option") == js.text("deny"),
+        js.obj([("answers", js.of(forged_turn_answers(api, owner, name, owner_id)))]),
+    )
+    chrome.close(page)?
+
+}
+
+// Real work records, including an older bridge's step and the words older
+// bridges kept on steps (`text`), on a quiet chat: no computer joins it, so
+// the eight-step turn stays open for inspection.
+pub fn working_card(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, mut chrome: fragment.e2e.browser.Browser, agent: str, agent_name: str) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "working-card")?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("chat"))]))?
+    if !(made.status == 200) { fail base.oops("making the working-card chat: $made") }
+    s.owned(made.body, owner)?
+    // The chat's agent posts its records itself (only a chat's agents post
+    // on `work`): its owner adds a key of its for this (an owner manages
+    // its agent's keys), and makes it the chat's. No person's message
+    // comes, so its computer starts no turn here.
+    let hand = e2e.key()
+    let add = "/api/identities/$agent/keys"
+    let r = api.signed(owner, "POST", add, .Some(js.obj([("proof", js.of(api.proof(hand, "POST", add, owner)))])))?
+    if !(r.status == 200) { fail base.oops("a key of the agent's for the fixture: $r") }
+    let r = api.signed(owner, "PUT", "/api/f/$name/members/$agent", .Some(js.obj([("role", js.text("editor"))])))?
+    if !(r.status == 200) { fail base.oops("the agent joins the working-card chat: $r") }
+    let home = "/data/work/$agent_name/home/"
+    let bodies = [
+        js.obj([("kind", js.text("turn.start")), ("turn", js.text("working-card")), ("agent", js.of(agent))]),
+        js.obj([
+            ("kind", js.text("turn.step")),
+            ("turn", js.text("working-card")),
+            ("step", js.of(1i64)),
+            ("category", js.text("read")),
+            ("tool", js.text("read_file")),
+            ("args", js.of("${home}apps-finite/README.md")),
+            ("ok", js.yes(true)),
+            ("text", js.text("It works **partially.** I’ll check `apps-finite`.\n\n> **Design standards** — keep the card readable.\n\n- Read the files\n- [Check the docs](https://example.com/docs)\n\n<img src=x onerror=\"window.__noteInjected=true\">")),
+        ]),
+        js.obj([
+            ("kind", js.text("turn.step")),
+            ("turn", js.text("working-card")),
+            ("step", js.of(2i64)),
+            ("category", js.text("write")),
+            ("tool", js.text("patch")),
+            ("args", js.of("${home}apps-finite/src/components/chat/working-card/variants/desktop/theme/layout/WorkingCard.tsx")),
+            ("ok", js.yes(true)),
+        ]),
+        js.obj([
+            ("kind", js.text("turn.step")),
+            ("turn", js.text("working-card")),
+            ("step", js.of(3i64)),
+            ("tool", js.text("terminal")),
+            ("args", js.text("ls -R /data/hermes/managed-skills/software-development/references/engineering-style.md")),
+            ("ok", js.yes(true)),
+            ("text", js.text("I’ll keep the filename visible and shorten the directories. This sentence is deliberately long enough to make the note fold at a sentence boundary while retaining its markdown and the full explanation when expanded. **The final sentence stays available.**")),
+        ]),
+        js.obj([
+            ("kind", js.text("turn.step")),
+            ("turn", js.text("working-card")),
+            ("step", js.of(4i64)),
+            ("category", js.text("shell")),
+            ("tool", js.text("terminal")),
+            ("args", js.of("ls /data/work/$agent_name/apps-finite")),
+            ("ok", js.yes(true)),
+            ("excerpt", js.text("README.md\nsrc")),
+            ("text", js.text("Installed cleanly. Now listing the app:")),
+        ]),
+        js.obj([
+            ("kind", js.text("turn.step")),
+            ("turn", js.text("working-card")),
+            ("step", js.of(5i64)),
+            ("category", js.text("shell")),
+            ("tool", js.text("terminal")),
+            ("args", js.text("cargo test")),
+            ("ok", js.yes(false)),
+            ("excerpt", js.text("error: expected a closing delimiter")),
+        ]),
+        js.obj([
+            ("kind", js.text("turn.step")),
+            ("turn", js.text("working-card")),
+            ("step", js.of(6i64)),
+            ("category", js.text("read")),
+            ("tool", js.text("read_file")),
+            ("args", js.text("/data/work/another-agent/home/SOUL.md")),
+            ("ok", js.yes(true)),
+        ]),
+        js.obj([
+            ("kind", js.text("turn.step")),
+            ("turn", js.text("working-card")),
+            ("step", js.of(7i64)),
+            ("category", js.text("web")),
+            ("tool", js.text("web_search")),
+            ("args", js.text("working card design")),
+            ("ok", js.yes(true)),
+        ]),
+        js.obj([
+            ("kind", js.text("turn.step")),
+            ("turn", js.text("working-card")),
+            ("step", js.of(8i64)),
+            ("category", js.text("shell")),
+            ("tool", js.text("terminal")),
+            ("args", js.text("cargo check")),
+        ]),
+    ]
+    for i in 0..bodies.len() { let body = bodies[i];
+        let r = api.signed(hand, "POST", "/api/f/$name/channels/work", .Some(js.obj([("id", js.of("fixture-$i")), ("body", js.of(body))])))?
+        if !(r.status == 200) { fail base.oops("posting working-card fixture $i: $r") }
+    }
+    let page = chrome.open(api.site_url(name, "__signin?return=/"))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1000, 1100, false)?
+    // the words an older bridge kept on steps 1, 3 and 4 are the agent's
+    // replies, between the turn's cards: three cards, the live one last
+    let card = "[...document.querySelectorAll('details.tools')].at(-1)"
+    let lines = "[...$card.querySelectorAll(':scope > .step')]"
+    let shown = "$lines.filter((n) => n.getClientRects().length)"
+    let said = "[...document.querySelectorAll('.msg.agent[data-step]')]"
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, "document.querySelectorAll('details.tools .step').length === 8 && document.querySelectorAll('details.tools').length === 3 && $card.matches('.rolling[open]') && $lines.length === 5 && $said.length === 3")) { fail base.oops("eight-step working turn rendered") }
+    s.ok(
+        "the agent's words before a step show as its reply, whole, just before that step's card (no Reply: no record holds them), and no card holds any of its words",
+        chrome.eval(page, "(() => { const said = $said; const cards = [...document.querySelectorAll('details.tools')]; return said.map((m) => m.dataset.step).join() === '1,3,4' && said.every((m, i) => m.nextElementSibling === cards[i] && !m.closest('details') && !!m.querySelector('.who') && !!m.querySelector('.copy') && !m.querySelector('.reply')) && said[1].querySelector('.md').textContent.includes('This sentence is deliberately long') && said[1].querySelector('.md strong')?.textContent === 'The final sentence stays available.' && said[2].querySelector('.md').textContent === 'Installed cleanly. Now listing the app:' && cards.every((d) => !d.querySelector('.md')); })()")? == js.yes(true),
+        chrome.eval(page, "[...document.querySelectorAll('#messages > *')].map((n) => `$${n.tagName} $${n.className} $${n.dataset.step ?? ''}`)")?,
+    )
+    s.ok(
+        "the cards before it are folded, each to one line: how long it worked and how many steps",
+        chrome.eval(page, "(() => { const [a, b] = document.querySelectorAll('details.tools'); return !a.open && !b.open && /^Worked for \\d+(s|m \\d\\ds|h \\d+m)· 2 steps$/.test(a.querySelector('summary').textContent) && /^Worked for \\d+(s|m \\d\\ds|h \\d+m)· 1 step$/.test(b.querySelector('summary').textContent); })()")? == js.yes(true),
+        chrome.eval(page, "[...document.querySelectorAll('details.tools summary')].map((h) => h.textContent)")?,
+    )
+    s.ok(
+        "while its turn works, its last card's head says for how long and how many steps, and no working line shows under it",
+        fragment.e2e.lanes.chat.shows(mut chrome, page, "(() => { const h = $card.querySelector('summary'); return !!h.querySelector('.step-dot') && /^Working for \\d+(s|m \\d\\ds|h \\d+m)· 5 steps$/.test(h.textContent) && !document.querySelector('.msg.working'); })()"),
+        chrome.eval(page, "$card?.querySelector('summary')?.textContent ?? ''")?,
+    )
+    s.ok(
+        "only its last three steps show, the newest whole and each older one fainter (.6, then .3)",
+        fragment.e2e.lanes.chat.shows(mut chrome, page, "(() => { const n = $shown; return n.length === 3 && n.map((x) => getComputedStyle(x).opacity).join() === '0.3,0.6,1' && n[2] === $lines.at(-1); })()"),
+        chrome.eval(page, "$shown.map((x) => [x.textContent, getComputedStyle(x).opacity])")?,
+    )
+    s.ok(
+        "the step it is doing now shimmers, its icon named for it in the present tense, its verb not in words",
+        chrome.eval(page, "(() => { const s = [...document.querySelectorAll('.step')].at(-1); return s.classList.contains('running') && !s.querySelector('.step-verb') && s.querySelector('.step-name > svg[role=\"img\"]')?.getAttribute('aria-label') === 'Running' && s.querySelector('.step-args').textContent === 'cargo check' && s.querySelector('.step-args').classList.contains('shimmer'); })()")? == js.yes(true),
+        chrome.eval(page, "[...document.querySelectorAll('.step')].at(-1)?.outerHTML ?? ''")?,
+    )
+    chrome.eval(page, "(() => { $card.dispatchEvent(new MouseEvent('click', { bubbles: true })); return true; })()")?
+    s.ok(
+        "clicking its steps opens the card whole: every step, at full strength",
+        fragment.e2e.lanes.chat.shows(mut chrome, page, "(() => { const d = $card; const n = $shown; return d.open && !d.classList.contains('rolling') && n.length === 5 && n.every((x) => getComputedStyle(x).opacity === '1'); })()"),
+        "",
+    )
+    s.ok("the agent's words render bold, code, quotes, lists and safe links with the reply renderer", chrome.eval(page, "(() => { const n = document.querySelector('.msg.agent[data-step=\"1\"] .md'); return n.querySelector('strong').textContent === 'partially.' && n.querySelector('code').textContent === 'apps-finite' && !!n.querySelector('blockquote strong') && n.querySelectorAll('li').length === 2 && n.querySelector('a').getAttribute('href') === 'https://example.com/docs' && n.querySelector('a').rel === 'noopener noreferrer'; })()")? == js.yes(true), "")
+    s.ok("HTML in the agent's words is escaped", chrome.eval(page, "(() => { const n = document.querySelector('.msg.agent[data-step=\"1\"]'); return !n.querySelector('.md img, .md script') && !window.__noteInjected && n.innerText.includes('<img src=x onerror='); })()")? == js.yes(true), "")
+    s.ok(
+        "a done step's icon says what it did, its verb in the past tense the icon's name for assistive technology and not in words beside it",
+        chrome.eval(page, "(() => { const steps = document.querySelectorAll('.step'); return [[0, 'Read'], [1, 'Wrote'], [3, 'Ran'], [6, 'Searched the web']].every(([i, verb]) => { const g = steps[i].querySelector('.step-name > svg'); return !steps[i].querySelector('.step-verb') && g.getAttribute('role') === 'img' && g.getAttribute('aria-label') === verb && !g.hasAttribute('aria-hidden') && !!steps[i].querySelector('.step-label > .step-args:only-child') && !steps[i].querySelector('.shimmer'); }); })()")? == js.yes(true),
+        chrome.eval(page, "[...document.querySelectorAll('.step')].map((s) => s.querySelector('.step-name').outerHTML)")?,
+    )
+    // (the agent's profile read first: its paths shorten once it is known)
+    let full = "${home}apps-finite/README.md"
+    s.ok("the agent's own home becomes ~/ with the full original path in its title", fragment.e2e.lanes.chat.shows(mut chrome, page, "document.querySelector('.step-args')?.textContent === '~/apps-finite/README.md' && document.querySelector('.step-args').title === ${fragment.e2e.lanes.chat.js(full)}"), full)
+    let opened = chrome.eval(page, "(() => { const s = document.querySelectorAll('.step')[3]; const line = s.querySelector('.step-name'); const d = s.querySelector('.step-detail'); const folded = d.hidden && line.getAttribute('aria-expanded') === 'false'; line.click(); const open = !d.hidden && line.getAttribute('aria-expanded') === 'true'; const call = d.querySelector('.step-call')?.textContent ?? null; const result = d.querySelector('.step-result')?.textContent ?? null; line.click(); return { folded, open, call, result, closed: d.hidden }; })()")?
+    s.ok(
+        "a step's result stays folded until its line is opened: then its whole arguments, and what came of it",
+        js.of(opened) == js.obj([
+            ("folded", js.yes(true)),
+            ("open", js.yes(true)),
+            ("call", js.text("ls work/apps-finite")),
+            ("result", js.text("README.md\nsrc")),
+            ("closed", js.yes(true)),
+        ]),
+        opened,
+    )
+    s.ok("workspace and managed-skill prefixes shorten, including an older bridge's tool fallback, named in words by its tool (its wrench names none)", chrome.eval(page, "(() => { const steps = document.querySelectorAll('.step'); return steps[2].dataset.category === 'other' && steps[2].querySelector('.step-verb').textContent === 'terminal:' && steps[2].querySelector('.step-name > svg').getAttribute('aria-hidden') === 'true' && steps[2].querySelector('.step-args').textContent === 'ls -R skills/software-development/references/engineering-style.md' && steps[3].querySelector('.step-args').textContent === 'ls work/apps-finite' && steps[5].querySelector('.step-args').textContent.startsWith('/data/work/another-agent/home/'); })()")? == js.yes(true), "")
+    s.ok("a failed step says so in words, alone in colour, its result in that colour too", chrome.eval(page, "(() => { const s = document.querySelector('.step.error'); const done = getComputedStyle(document.querySelector('.step:not(.error):not(.running) .step-name')).color; const red = getComputedStyle(s.querySelector('.step-name')).color; return s.querySelector('.step-verb').textContent === 'Failed running' && s.querySelector('.step-name > svg').getAttribute('aria-hidden') === 'true' && s.querySelector('.step-result').textContent === 'error: expected a closing delimiter' && red !== done && getComputedStyle(s.querySelector('.step-result')).color === red; })()")? == js.yes(true), "")
+    chrome.eval(page, "(() => { document.querySelector('.msg.agent[data-step]').scrollIntoView({block:'start'}); return true; })()")?
+    let shots = s.dir("working-card")?
+    chrome.screenshot(page, paths.join(shots, "desktop.png"))?
+    // A width read can force layout even inside closed details. Narrow the
+    // column while the cards are folded, then open them at the new width.
+    chrome.eval(page, r#"(() => {
+        window.foldedReads = 0;
+        const width = Object.getOwnPropertyDescriptor(Element.prototype, 'clientWidth').get;
+        for (const line of document.querySelectorAll('details.tools:not([open]) .step-args')) {
+            Object.defineProperty(line, 'clientWidth', { get() {
+                if (!this.closest('details').open) window.foldedReads++;
+                return width.call(this);
+            } });
+        }
+        return true;
+    })()"#)?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 375, 1000, true)?
+    let reads = chrome.eval(page, "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(window.foldedReads))))")?
+    s.ok("resizing the chat measures no folded tool arguments", js.of(reads) == js.of(0i64), reads)
+    chrome.eval(page, "(() => { const [a, b] = document.querySelectorAll('details.tools'); a.querySelector('summary').click(); b.querySelector('summary').click(); return true; })()")?
+    s.ok("a narrow step stays one line, shortening directories in the middle while keeping the filename", fragment.e2e.lanes.chat.shows(mut chrome, page, "(() => { const a = document.querySelectorAll('.step-args')[1]; const h = Number.parseFloat(getComputedStyle(a).lineHeight); return a.textContent.startsWith('~/') && a.textContent.includes('…/') && a.textContent.endsWith('/WorkingCard.tsx') && a.scrollWidth <= a.clientWidth && a.clientHeight <= h + 1 && a.title.endsWith('/layout/WorkingCard.tsx'); })()"), chrome.eval(page, "document.querySelectorAll('.step-args')[1].textContent")?)
+    s.ok("the older bridge's path also keeps its filename visible when shortened on a phone", fragment.e2e.lanes.chat.shows(mut chrome, page, "(() => { const a = document.querySelectorAll('.step-args')[2]; return a.textContent.startsWith('ls -R skills/') && a.textContent.includes('…/') && a.textContent.endsWith('/engineering-style.md') && a.title.startsWith('ls -R /data/hermes/managed-skills/') && a.scrollWidth <= a.clientWidth; })()"), chrome.eval(page, "document.querySelectorAll('.step-args')[2].textContent")?)
+    s.ok("the working turn fits the phone without horizontal page scrolling", chrome.eval(page, "document.documentElement.scrollWidth <= innerWidth && document.getElementById('scroll').scrollWidth === document.getElementById('scroll').clientWidth")? == js.yes(true), "")
+    chrome.eval(page, "(() => { document.querySelector('.msg.agent[data-step]').scrollIntoView({block:'start'}); return true; })()")?
+    chrome.screenshot(page, paths.join(shots, "phone.png"))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1000, 1100, false)?
+    s.ok("resizing back restores the full shortened path when one line fits", fragment.e2e.lanes.chat.shows(mut chrome, page, "document.querySelectorAll('.step-args')[1].textContent === '~/apps-finite/src/components/chat/working-card/variants/desktop/theme/layout/WorkingCard.tsx'"), chrome.eval(page, "document.querySelectorAll('.step-args')[1].textContent")?)
+    // a step opened before its turn ends is open when its card is opened again
+    chrome.eval(page, "(() => { document.querySelectorAll('.step')[3].querySelector('.step-name').click(); return true; })()")?
+    chrome.eval(page, "(() => { $card.querySelector('summary').click(); return true; })()")?
+    s.ok("its head closes it back to the last three steps while its turn works", fragment.e2e.lanes.chat.shows(mut chrome, page, "$card.classList.contains('rolling') && $shown.length === 3"), "")
+    let ended = api.signed(hand, "POST", "/api/f/$name/channels/work", .Some(js.obj([
+        ("id", js.text("fixture-end")),
+        ("body", js.obj([("kind", js.text("turn.end")), ("turn", js.text("working-card")), ("outcome", js.text("idle"))])),
+    ])))?
+    if !(ended.status == 200) { fail base.oops("ending working-card fixture: $ended") }
+    s.ok(
+        "once its turn ends its last card folds to one line, how long it worked and an icon for each kind of work, and opened again keeps a step opened before",
+        fragment.e2e.lanes.chat.shows(mut chrome, page, "(() => { const d = $card; const h = d.querySelector('summary'); if (d.open || !/^Worked for \\d+(s|m \\d\\ds|h \\d+m)· 5 steps$/.test(h.textContent) || h.querySelectorAll('.step-kinds svg').length !== 3 || h.querySelector('.step-dot')) return false; h.click(); return d.open && !d.classList.contains('rolling') && !document.querySelectorAll('.step')[3].querySelector('.step-detail').hidden; })()"),
+        chrome.eval(page, "$card?.querySelector('summary')?.textContent ?? ''")?,
+    )
+    s.ok("cards opened while the turn worked stay open once it ends", chrome.eval(page, "(() => { const [a, b] = document.querySelectorAll('details.tools'); return a.open && b.open; })()")? == js.yes(true), "")
+    os.line("      (working-card screenshots in ${shots})")
+    chrome.close(page)?
+    let r = api.signed(owner, "DELETE", "$add/${fragment.core.npub.encode(hand.pubkey_hex())}", .None)?
+    if !(r.status == 200) { fail base.oops("the fixture's key revoked: $r") }
+
+}
+
+priv fn asked_outlasts_helpers_post(api: fragment.e2e.api.Api, name: str, who: fragment.nip98.Keys, channel: str, id: str, body: std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(who, "POST", "/api/f/$name/channels/$channel", .Some(js.obj([("id", js.of(id)), ("body", js.of(body))])))?
+    if !(r.status == 200) { fail base.oops("posting $id: $r") }
+}
+
+priv fn asked_outlasts_helpers_one(until: i64, child: str, goal: str) -> std.json.Value needs { e2e.All } {
+    js.obj([
+    ("kind", js.text("turn.helpers")),
+    ("until", js.of(until)),
+    ("helpers", js.list([js.obj([
+        ("child", js.of(child)),
+        ("parent", js.text("ask")),
+        ("goal", js.of(goal)),
+        ("since", js.of(fragment.e2e.api.now_ms())),
+    ])])),
+])
+}
+
+/// Goal (Codex on #1086): a turn that asks its owner something in words
+/// keeps waiting for the answer while records that do not say it went on
+/// come: its agent's helpers sets (`turn.helpers`), a kind this page does not
+/// know. The owner's answer in the chat ends the wait. Method: a quiet
+/// agent posts the records itself; read on the owner's page.
+pub fn asked_outlasts_helpers(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, mut chrome: fragment.e2e.browser.Browser) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "asked-helpers")?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("chat"))]))?
+    if !(made.status == 200) { fail base.oops("making the asked chat: $made") }
+    s.owned(made.body, owner)?
+    let (ada, ada_id) = quiet_agent(api, owner, name)?
+    let owner_id = api.identity(owner)?
+    asked_outlasts_helpers_post(api, name, ada, "work", "wk:ask:start", js.obj([
+        ("kind", js.text("turn.start")),
+        ("turn", js.text("ask")),
+        ("agent", js.of(ada_id)),
+        ("asker", js.of(owner_id)),
+    ]))?
+    asked_outlasts_helpers_post(api, name, ada, "chat", "rp:ask:1", js.obj([("text", js.text("Which month suits the team?")), ("turn", js.text("ask"))]))?
+    asked_outlasts_helpers_post(api, name, ada, "work", "wk:ask:q1", js.obj([("kind", js.text("turn.asked")), ("turn", js.text("ask")), ("asks", js.of(owner_id))]))?
+    let page = chrome.open(api.site_url(name, "__signin?return=/"))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    let waits = "[...document.querySelectorAll('.msg.working.asked')].some((w) => w.textContent === 'Waiting for your answer') && !document.querySelector('.msg.working:not(.asked)')"
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, waits)) { fail base.oops("the turn waits for its owner's answer") }
+    let until = fragment.e2e.api.now_ms() + 15 * 60_000
+    asked_outlasts_helpers_post(api, name, ada, "work", "hs:1", asked_outlasts_helpers_one(until, "h1", "Check the venues' calendars"))?
+    asked_outlasts_helpers_post(api, name, ada, "work", "hs:2", js.obj([("kind", js.text("turn.helpers")), ("until", js.of(until)), ("helpers", js.list([]))]))?
+    asked_outlasts_helpers_post(api, name, ada, "work", "wk:ask:later", js.obj([("kind", js.text("turn.later-kind")), ("turn", js.text("ask")), ("what", js.text("a later bridge's"))]))?
+    asked_outlasts_helpers_post(api, name, ada, "work", "hs:3", asked_outlasts_helpers_one(until, "h2", "Draft the poll"))?
+    let helper = "document.getElementById('helpers').querySelector('.helpers-said')?.textContent === '1 helper working'"
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, helper)) { fail base.oops("the records arrived") }
+    e2e.sleep(os.ms(500))
+    s.ok(
+        "its agent's helpers sets, and a kind the page does not know, leave the turn waiting for its owner's answer",
+        chrome.eval(page, waits)? == js.yes(true),
+        chrome.eval(page, "document.getElementById('messages').innerText.slice(-300)")?,
+    )
+    asked_outlasts_helpers_post(api, name, owner, "chat", "answer", js.obj([("text", js.text("March"))]))?
+    s.ok(
+        "the owner's answer ends the wait; the helper still working stays on its bar",
+        fragment.e2e.lanes.chat.shows(mut chrome, page, "!document.querySelector('.msg.working.asked') && $helper"),
+        chrome.eval(page, "document.getElementById('messages').innerText.slice(-300)")?,
+    )
+    chrome.close(page)?
+
+}
+
+/// The helpers set an agent's bridge says (docs/chat-records.md,
+/// `turn.helpers`): `(child, parent, goal, since)` each, held until `until`.
+priv fn helpers_set(helpers: [(str, str, str, i64)], until: i64) -> std.json.Value {
+    let helpers: Vec<std.json.Value> = seq.map(helpers, { pair => let (child, parent, goal, since) = pair; js.obj([("child", js.of(child)), ("parent", js.of(parent)), ("goal", js.of(goal)), ("since", js.of(since))]) })
+    js.obj([("kind", js.text("turn.helpers")), ("helpers", js.of(helpers)), ("until", js.of(until))])
+}
+
+priv fn helpers_bar_post(api: fragment.e2e.api.Api, work: str, who: fragment.nip98.Keys, id: str, body: std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(who, "POST", work, .Some(js.obj([("id", js.of(id)), ("body", js.of(body))])))?
+    if !(r.status == 200) { fail base.oops("posting $id: $r") }
+}
+
+priv fn helpers_bar_ada_set(ids: Vec<str>, goals: [str], now: i64, until: i64, which: [u64]) -> std.json.Value {
+    let helpers: Vec<(str, str, str, i64)> = seq.map(which, { i => (ids[i].clone(), "ada-turn", goals[i].clone(), now + i.to_i64()) })
+    helpers_set(helpers, until)
+}
+
+/// Goal (FIN-432): the helpers an agent has working (its newest set,
+/// `turn.helpers`) show in one quiet row just above the composer: how
+/// many, and opened, each one's task on one line (cut short) with how long
+/// it has run, at most four, then how many more. A page opened mid-work
+/// shows them. A set without a helper takes it off; none left, the bar
+/// hides. In a chat of two agents the row names whose they are, by face,
+/// each agent's set its own. On a phone it stays one row and the composer
+/// stays on screen. Method: two quiet agents post the sets themselves;
+/// read on the owner's page.
+pub fn helpers_bar(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, mut chrome: fragment.e2e.browser.Browser) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "helpers-bar")?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("chat"))]))?
+    if !(made.status == 200) { fail base.oops("making the helpers chat: $made") }
+    s.owned(made.body, owner)?
+    let (ada, ada_id) = quiet_agent(api, owner, name)?
+    let work = "/api/f/$name/channels/work"
+    helpers_bar_post(api, work, ada, "wk:ada-turn:start", js.obj([("kind", js.text("turn.start")), ("turn", js.text("ada-turn")), ("agent", js.of(ada_id))]))?
+    let goals = [
+        "Find three venues near Lisbon for a team offsite in March, with prices, transport and a short note on each so the team can choose quickly",
+        "Compare the two catering quotes",
+        "Draft the invitation",
+        "Check the train times",
+        "Book a table for Friday",
+    ]
+    let (now, until) = (fragment.e2e.api.now_ms(), fragment.e2e.api.now_ms() + 15 * 60_000)
+    let ids: Vec<str> = [n for n in 0..goals.len()].map({ i => "h$i" })
+    helpers_bar_post(api, work, ada, "hs:1", helpers_bar_ada_set(ids, goals, now, until, [0, 1, 2, 3, 4]))?
+    let page = chrome.open(api.site_url(name, "__signin?return=/"))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    let bar = "document.getElementById('helpers')"
+    let head = "$bar.querySelector('.helpers-head')"
+    let said = "$bar.querySelector('.helpers-said')?.textContent"
+    let lines = "[...$bar.querySelectorAll('.helper')]"
+    let placed = "(() => { const b = $bar.getBoundingClientRect(); const c = document.getElementById('say').getBoundingClientRect(); return !$bar.hidden && b.height <= 40 && b.bottom <= c.top && c.top - b.bottom <= 12 && c.bottom <= innerHeight; })()"
+    let collapsed = "$said === '5 helpers working' && $head.getAttribute('aria-expanded') === 'false' && !$bar.querySelector('.helpers-list') && !!$head.querySelector('svg') && $placed"
+    s.ok("five helpers working show as one quiet row just above the composer, closed: how many", fragment.e2e.lanes.chat.shows(mut chrome, page, collapsed), chrome.eval(page, "$bar.outerHTML")?)
+    let shots = s.dir("helpers-bar")?
+    chrome.screenshot(page, paths.join(shots, "desktop-closed.png"))?
+    chrome.eval(page, "(() => { $head.click(); return true; })()")?
+    let opened = "(() => { const l = $lines; const one = (n) => n.getBoundingClientRect().height <= parseFloat(getComputedStyle(n).lineHeight) + 1; return $head.getAttribute('aria-expanded') === 'true' && l.length === 4 && l.map((n) => n.querySelector('.helper-goal').title).join('|') === ${fragment.e2e.lanes.chat.js(std.text.join(goals[..4].to_vec(), "|"))} && l.every((n) => one(n.querySelector('.helper-goal')) && n.querySelector('.helper-since').textContent === '<1 min') && l[0].querySelector('.helper-goal').scrollWidth > l[0].querySelector('.helper-goal').clientWidth && $bar.querySelector('.helpers-more')?.textContent === 'and 1 more' && !$bar.querySelector('.helper .face, .helper .agent-avatar'); })()"
+    s.ok("tapped, it lists each task on one line, cut short, oldest first, with how long it has run: four, then how many more", fragment.e2e.lanes.chat.shows(mut chrome, page, opened), chrome.eval(page, "$lines.map((n) => n.textContent)")?)
+    chrome.screenshot(page, paths.join(shots, "desktop-open.png"))?
+    chrome.color_scheme(page, "dark")?
+    chrome.screenshot(page, paths.join(shots, "desktop-open-dark.png"))?
+    chrome.color_scheme(page, "light")?
+    // opened mid-work: the newest set says so
+    chrome.eval(page, "(() => { location.reload(); return true; })()")?
+    s.ok("a page opened mid-work shows them, closed", fragment.e2e.lanes.chat.shows(mut chrome, page, collapsed), chrome.eval(page, "$bar.outerHTML")?)
+    // a newer set without two of them takes them off
+    helpers_bar_post(api, work, ada, "hs:2", helpers_bar_ada_set(ids, goals, now, until, [1, 2, 4]))?
+    s.ok("a newer set without a helper takes it off the bar", fragment.e2e.lanes.chat.shows(mut chrome, page, "$said === '3 helpers working'"), chrome.eval(page, said)?)
+    // a phone: one row, the composer on screen
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 390, 844, true)?
+    chrome.eval(page, "(() => { $head.click(); return true; })()")?
+    let phone = "(() => { const b = $bar.getBoundingClientRect(); const c = document.getElementById('say').getBoundingClientRect(); return $lines.length === 3 && !$bar.querySelector('.helpers-more') && $head.getBoundingClientRect().height <= 34 && b.bottom <= c.top && c.bottom <= innerHeight && document.documentElement.scrollWidth <= innerWidth && $lines.every((n) => n.getBoundingClientRect().right <= b.right); })()"
+    s.ok("on a phone, its row stays one line, opened it fits the width, and the composer stays on screen", fragment.e2e.lanes.chat.shows(mut chrome, page, phone), chrome.eval(page, "[$bar.getBoundingClientRect().toJSON(), document.getElementById('say').getBoundingClientRect().toJSON(), innerHeight]")?)
+    chrome.screenshot(page, paths.join(shots, "phone-open.png"))?
+    chrome.color_scheme(page, "dark")?
+    chrome.screenshot(page, paths.join(shots, "phone-open-dark.png"))?
+    chrome.color_scheme(page, "light")?
+    chrome.eval(page, "(() => { $head.click(); return true; })()")?
+    chrome.screenshot(page, paths.join(shots, "phone-closed.png"))?
+    // a second agent in the chat: whose helpers, by face; each agent's set
+    // its own, so its empty set ends none of the first's
+    let (bo, bo_id) = quiet_agent(api, owner, name)?
+    helpers_bar_post(api, work, bo, "wk:bo-turn:start", js.obj([("kind", js.text("turn.start")), ("turn", js.text("bo-turn")), ("agent", js.of(bo_id))]))?
+    helpers_bar_post(api, work, bo, "hs:1", helpers_set([("b0", "bo-turn", "Summarise the reviews", now + 9)], until))?
+    helpers_bar_post(api, work, bo, "hs:0", helpers_set([], until))?
+    helpers_bar_post(api, work, bo, "hs:2", helpers_set([("b0", "bo-turn", "Summarise the reviews", now + 9)], until))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    let group = "/^.+ and .+: 4 helpers working$/.test($said ?? '') && $head.querySelectorAll('.faces > *').length === 2 && !$head.querySelector('.helpers-icon')"
+    s.ok("in a chat of two agents, the row names whose helpers they are, by face, each agent's newest set its own", fragment.e2e.lanes.chat.shows(mut chrome, page, group), chrome.eval(page, said)?)
+    chrome.eval(page, "(() => { $head.click(); return true; })()")?
+    s.ok("opened, each task starts with its agent's face", fragment.e2e.lanes.chat.shows(mut chrome, page, "$lines.length === 4 && $lines.every((n) => n.firstElementChild.matches('.face, .agent-avatar'))"), chrome.eval(page, "$lines.map((n) => n.innerHTML)")?)
+    chrome.screenshot(page, paths.join(shots, "desktop-group.png"))?
+    helpers_bar_post(api, work, ada, "hs:3", helpers_bar_ada_set(ids, goals, now, until, []))?
+    helpers_bar_post(api, work, bo, "hs:3", helpers_set([], until))?
+    s.ok("none working, the bar hides", fragment.e2e.lanes.chat.shows(mut chrome, page, "$bar.hidden && !$bar.children.length"), chrome.eval(page, "$bar.outerHTML")?)
+    os.line("      (helpers bar screenshots in ${shots})")
+    chrome.close(page)?
+
+}
+
+priv fn helpers_newest_past_the_window_post(api: fragment.e2e.api.Api, work: str, who: fragment.nip98.Keys, id: str, body: std.json.Value) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(who, "POST", work, .Some(js.obj([("id", js.of(id)), ("body", js.of(body))])))?
+    if !(r.status == 200) { fail base.oops("posting $id: $r") }
+    r.body
+}
+
+/// Goal (FIN-432, Paul 11-09): a page asks once for each agent's newest
+/// helpers set, however far back it was said, and then follows `work`
+/// live, the newest of each agent winning; it shows a set until its
+/// `until`, with no clock of its own. Valid: a set far out of the page's
+/// window shows as it opens, timed from each helper's `since`. Invalid: a
+/// set whose `until` passed shows nothing. Replay: a set posted again is
+/// the same record, and a reload finds the newest. Restart: once its
+/// `until` passes with no newer set (its computer crashed), the bar
+/// clears. Method: two quiet agents post the sets themselves, then more
+/// than a window of other work; the page's clock is moved on for the last.
+pub fn helpers_newest_past_the_window(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, mut chrome: fragment.e2e.browser.Browser) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "helpers-window")?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("chat"))]))?
+    if !(made.status == 200) { fail base.oops("making the helpers' window chat: $made") }
+    s.owned(made.body, owner)?
+    let (ada, _) = quiet_agent(api, owner, name)?
+    let (bo, _) = quiet_agent(api, owner, name)?
+    let work = "/api/f/$name/channels/work"
+    let now = fragment.e2e.api.now_ms()
+    let (since, until) = (now - 40 * 60_000, now + 15 * 60_000)
+    let goal = "Read every review of the three venues"
+    // an older set, then the newest: its other helper ended
+    helpers_newest_past_the_window_post(api, work, ada, "hs:1", helpers_set([("h1", "long", goal.clone(), since), ("h2", "long", "Draft the poll", now)], until))?
+    helpers_newest_past_the_window_post(api, work, ada, "hs:2", helpers_set([("h1", "long", goal.clone(), since)], until))?
+    // another agent's set that lapsed (its computer crashed long ago)
+    helpers_newest_past_the_window_post(api, work, bo, "hs:1", helpers_set([("b1", "gone", "Check the train times", since)], now - 60_000))?
+    // then more than a page's window of other work
+    for i in 0..1005 {
+        helpers_newest_past_the_window_post(api, work, ada, "wk:busy:$i", js.obj([("kind", js.text("turn.busy")), ("n", js.of(i))]))?
+    }
+    let reads = "window.__newest = []; const real = window.fetch.bind(window); window.fetch = (url, o) => { const u = String(url); if (u.includes('__channel/work')) window.__newest.push(u.replace(/^.*__channel\\//, '')); return real(url, o); };"
+    let page = chrome.open_with_script(api.site_url(name, "__signin?return=/"), reads)?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    let bar = "document.getElementById('helpers')"
+    let head = "$bar.querySelector('.helpers-head')"
+    let said = "$bar.querySelector('.helpers-said')?.textContent"
+    let lines = "[...$bar.querySelectorAll('.helper')]"
+    let listed = "$lines.map((n) => [n.querySelector('.helper-goal').title, n.querySelector('.helper-since').textContent])"
+    s.ok(
+        "a set far out of the window shows as the page opens, its newest alone; a lapsed set shows nothing (its agent no face on the bar)",
+        fragment.e2e.lanes.chat.shows(mut chrome, page, "($said ?? '').endsWith(': 1 helper working') && $head.querySelectorAll('.faces > *').length === 1"),
+        chrome.eval(page, "$bar.outerHTML")?,
+    )
+    let asked = chrome.eval(page, "window.__newest")?
+    s.ok("the page asked once, for each agent's newest, and read no `work` back for them", js.of(asked) == js.list([js.text("work/newest")]), asked)
+    chrome.eval(page, "(() => { $head.click(); return true; })()")?
+    // (40 minutes before the sets were posted, which takes a minute or two)
+    let since_shown = "/^4\\d min$/.test(l[0][1])"
+    s.ok(
+        "opened, its task, and how long it has run (its `since`)",
+        fragment.e2e.lanes.chat.shows(mut chrome, page, "(() => { const l = $listed; return l.length === 1 && l[0][0] === ${fragment.e2e.lanes.chat.js(goal)} && $since_shown; })()"),
+        chrome.eval(page, listed)?,
+    )
+    // replay: the newest posted again is the same record; a newer one lands live
+    let again = helpers_newest_past_the_window_post(api, work, ada, "hs:2", helpers_set([("h1", "long", goal.clone(), since)], until))?
+    helpers_newest_past_the_window_post(api, work, ada, "hs:3", helpers_set([("h1", "long", goal.clone(), since), ("h3", "long", "Book the train", fragment.e2e.api.now_ms())], until))?
+    let two = "(() => { const l = $listed; return ($said ?? '').endsWith(': 2 helpers working') && l.length === 2 && l[0][0] === ${fragment.e2e.lanes.chat.js(goal)} && $since_shown && l[1][0] === 'Book the train'; })()"
+    s.ok("a set posted again is the same record, and a newer one lands live", js.at(again, "replayed") == js.yes(true) && fragment.e2e.lanes.chat.shows(mut chrome, page, two), chrome.eval(page, listed)?)
+    chrome.eval(page, "(() => { location.reload(); return true; })()")?
+    // (the page before the reload had it open: a closed bar is the new page's)
+    let reloaded = "($said ?? '').endsWith(': 2 helpers working') && $head.getAttribute('aria-expanded') === 'false'"
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, reloaded)) { fail base.oops("the reloaded page's bar: ${std.json.encode(chrome.eval(page, "$bar.outerHTML")?)}") }
+    chrome.eval(page, "(() => { $head.click(); return true; })()")?
+    s.ok("a reload finds the newest", fragment.e2e.lanes.chat.shows(mut chrome, page, two), chrome.eval(page, listed)?)
+    // its computer crashed: no newer set comes, and past its `until` the bar clears
+    chrome.eval(page, "(() => { const now = Date.now; Date.now = () => now() + 16 * 60_000; return true; })()")?
+    s.ok("past its `until` with no newer set (its computer gone), the bar clears", fragment.e2e.lanes.chat.shows(mut chrome, page, "$bar.hidden && !$bar.children.length"), chrome.eval(page, "$bar.outerHTML")?)
+    chrome.close(page)?
+
+}
+
+priv fn calls_card_post(api: fragment.e2e.api.Api, hand: fragment.nip98.Keys, name: str, i: u64, body: std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(hand, "POST", "/api/f/$name/channels/work", .Some(js.obj([("id", js.of("calls-$i")), ("body", js.of(body))])))?
+    if !(r.status == 200) { fail base.oops("posting calls-card fixture $i: $r") }
+}
+
+priv fn calls_card_call(response: str, args: str) -> std.json.Value {
+    js.obj([
+    ("kind", js.text("turn.call")),
+    ("turn", js.text("calls")),
+    ("response", js.of(response)),
+    ("tool_call_id", js.text("call_0")),
+    ("tool", js.text("terminal")),
+    ("category", js.text("shell")),
+    ("args", js.of(args)),
+])
+}
+
+priv fn calls_card_line(card: str, args: str) -> str needs { e2e.All } {
+    "[...$card.querySelectorAll(':scope > .step')].find((s) => s.querySelector('.step-args')?.textContent === ${fragment.e2e.lanes.chat.js(args)})"
+}
+
+/// Goal (#725, FIN-262): a tool call shows while it runs, from its intent
+/// (`turn.call`, recorded before it runs), and its step takes its place;
+/// real state only. Live: its latest response's call is the card's live
+/// line, what it does and for how long, under a head saying the turn works,
+/// with no working line under it; an earlier response's call no step ended
+/// may have run (a runtime ends a response's calls before it asks again).
+/// Its step (renamed by its runtime, `call_0_d2`: paired by what it does,
+/// within its response) takes its place. Once the turn ends (cut by a
+/// restart), nothing reads as running: a call no step ended may have run.
+pub fn calls_card(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, mut chrome: fragment.e2e.browser.Browser, agent: str) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "calls-card")?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("chat"))]))?
+    if !(made.status == 200) { fail base.oops("making the calls-card chat: $made") }
+    s.owned(made.body, owner)?
+    // the chat's agent posts its own records, as in `working_card`
+    let hand = e2e.key()
+    let add = "/api/identities/$agent/keys"
+    let r = api.signed(owner, "POST", add, .Some(js.obj([("proof", js.of(api.proof(hand, "POST", add, owner)))])))?
+    if !(r.status == 200) { fail base.oops("a key of the agent's for the fixture: $r") }
+    let r = api.signed(owner, "PUT", "/api/f/$name/members/$agent", .Some(js.obj([("role", js.text("editor"))])))?
+    if !(r.status == 200) { fail base.oops("the agent joins the calls-card chat: $r") }
+    calls_card_post(api, hand, name, 0, js.obj([("kind", js.text("turn.start")), ("turn", js.text("calls")), ("agent", js.of(agent))]))?
+    calls_card_post(api, hand, name, 1, calls_card_call("r1", "make build"))?
+    calls_card_post(api, hand, name, 2, calls_card_call("r2", "npm test"))?
+    let page = chrome.open(api.site_url(name, "__signin?return=/"))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1000, 900, false)?
+    let shots = s.dir("calls-card")?
+    let card = "document.querySelector('details.tools')"
+    let (build, r#test) = (calls_card_line(card, "make build"), calls_card_line(card, "npm test"))
+    s.ok(
+        "while its turn works, its latest call is the card's live line: what it does (its icon named \"Running\"), shimmering, and for how long; the head says the turn works, and no working line shows",
+        fragment.e2e.lanes.chat.shows(mut chrome, page, "(() => { const t = ${r#test}; const h = $card?.querySelector('summary'); return !!t && t.classList.contains('running') && t.querySelector('.step-name > svg[role=\"img\"]')?.getAttribute('aria-label') === 'Running' && t.querySelector('.step-args').classList.contains('shimmer') && /^\\d+s$/.test(t.querySelector('.step-since')?.textContent ?? '') && !!h.querySelector('.step-dot') && /^Working for \\d+s· 2 steps$/.test(h.textContent) && !document.querySelector('.msg.working'); })()"),
+        chrome.eval(page, "$card?.outerHTML ?? ''")?,
+    )
+    s.ok(
+        "an earlier response's call with no step may have run: said in words, never running",
+        chrome.eval(page, "(() => { const b = $build; return !!b && b.classList.contains('maybe') && !b.classList.contains('running') && b.querySelector('.step-verb')?.textContent === 'May have run' && !b.querySelector('.step-since') && !b.querySelector('.shimmer'); })()")? == js.yes(true),
+        chrome.eval(page, "$build?.outerHTML ?? ''")?,
+    )
+    // its frames, a second apart as its time counts (for a person: the
+    // lifecycle, stitched as they like)
+    for i in 1..=3 {
+        chrome.screenshot(page, paths.join(shots, "frame-$i-running.png"))?
+        e2e.sleep(os.secs(1))
+    }
+    chrome.screenshot(page, paths.join(shots, "desktop-running.png"))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 375, 800, true)?
+    s.ok("on a phone the live line stays one line, its time beside it", fragment.e2e.lanes.chat.shows(mut chrome, page, "(() => { const t = ${r#test}; const a = t.querySelector('.step-args'); const h = Number.parseFloat(getComputedStyle(a).lineHeight); return a.clientHeight <= h + 1 && t.querySelector('.step-since').getClientRects().length === 1; })()"), "")
+    chrome.screenshot(page, paths.join(shots, "phone-running.png"))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1000, 900, false)?
+    // its step: renamed by its runtime (`call_0_d2`), paired by what it does
+    calls_card_post(api, hand, name, 3, js.obj([
+        ("kind", js.text("turn.step")),
+        ("turn", js.text("calls")),
+        ("step", js.of(1i64)),
+        ("tool", js.text("terminal")),
+        ("category", js.text("shell")),
+        ("args", js.text("npm test")),
+        ("ok", js.yes(true)),
+        ("excerpt", js.text("Exit code: 0")),
+        ("tool_call_id", js.text("call_0_d2")),
+        ("status", js.text("completed")),
+        ("duration_ms", js.of(900i64)),
+        ("response", js.text("r2")),
+    ]))?
+    s.ok(
+        "its step takes its place: one line, done, with no time of its own",
+        fragment.e2e.lanes.chat.shows(mut chrome, page, "(() => { const steps = [...$card.querySelectorAll(':scope > .step')].filter((s) => s.querySelector('.step-args')?.textContent === 'npm test'); return steps.length === 1 && !steps[0].classList.contains('running') && !steps[0].querySelector('.step-since') && steps[0].querySelector('.step-name > svg')?.getAttribute('aria-label') === 'Ran'; })()"),
+        chrome.eval(page, "$card?.outerHTML ?? ''")?,
+    )
+    chrome.screenshot(page, paths.join(shots, "frame-4-step.png"))?
+    // cut by a restart: nothing reads as running once it ended
+    calls_card_post(api, hand, name, 4, calls_card_call("r3", "make deploy"))?
+    fragment.e2e.lanes.chat.shows(mut chrome, page, "!!${calls_card_line(card, "make deploy")} && ${calls_card_line(card, "make deploy")}.classList.contains('running')")
+    chrome.screenshot(page, paths.join(shots, "frame-5-next-call.png"))?
+    calls_card_post(api, hand, name, 5, js.obj([
+        ("kind", js.text("turn.end")),
+        ("turn", js.text("calls")),
+        ("outcome", js.text("error")),
+        ("error", js.text("lost when the computer restarted")),
+    ]))?
+    let deploy = calls_card_line(card, "make deploy")
+    s.ok(
+        "once its turn ended (cut by a restart), a call no step ended may have run: nothing reads as running, and the head says how long it worked",
+        fragment.e2e.lanes.chat.shows(mut chrome, page, "(() => { const d = $deploy; const h = $card.querySelector('summary'); return !!d && d.classList.contains('maybe') && d.querySelector('.step-verb')?.textContent === 'May have run' && !$card.querySelector('.step.running, .step-since, .shimmer, .step-dot') && /^Worked for /.test(h.textContent); })()"),
+        chrome.eval(page, "$card?.outerHTML ?? ''")?,
+    )
+    // folded once it ended, as any card: opened, as a person opens it
+    chrome.eval(page, "(() => { $card.querySelector('summary').click(); return true; })()")?
+    fragment.e2e.lanes.chat.shows(mut chrome, page, "$card.open")
+    chrome.screenshot(page, paths.join(shots, "desktop-ended.png"))?
+    chrome.screenshot(page, paths.join(shots, "frame-6-cut.png"))?
+    os.line("      (calls-card screenshots in ${shots})")
+    chrome.close(page)?
+    let r = api.signed(owner, "DELETE", "$add/${fragment.core.npub.encode(hand.pubkey_hex())}", .None)?
+    if !(r.status == 200) { fail base.oops("the fixture's key revoked: $r") }
+
+}
+
+priv fn record_shapes_post(api: fragment.e2e.api.Api, name: str, by: fragment.nip98.Keys, channel: str, id: str, body: std.json.Value) -> i64 needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(by, "POST", "/api/f/$name/channels/$channel", .Some(js.obj([("id", js.of(id)), ("body", js.of(body))])))?
+    if !(r.status == 200) { fail base.oops("posting $id on $channel: $r") }
+    (js.at(r.body, "seq").as_i64() ?? 0)
+}
+
+// a file named by a hash no blob of the chat's has
+priv fn record_shapes_missing(name: str, kind: str, size: u64) -> std.json.Value {
+    js.obj([
+    ("name", js.of(name)),
+    ("sha256", js.of(std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(name))))),
+    ("size", js.of(size)),
+    ("type", js.of(kind)),
+])
+}
+
+/// The shapes of a production chat's records (2026-10-20: a chat that did
+/// not load in the shell): prompt answers from before answers named their
+/// card (`{kind: "prompt_response", option, prompt}`, no agent, no turn),
+/// messages whose files' blobs are not here, an owner's `steer`, a step
+/// with long commentary (an older bridge's `text`), a turn whose answer was
+/// both a step's words and its reply (an older bridge's answer said beside a
+/// housekeeping call); and an agent's reply whose markdown made the
+/// renderer throw (a row of one cell over a separator with no pipe: `a |`,
+/// then `---`), which kept every redraw of its chat from drawing anything.
+/// Goal: the page draws every one of them, the commentary as the agent's
+/// reply before its step and the answer once, and an item it cannot draw
+/// (here a card of steps, in a browser without `Object.hasOwn`, as Safari
+/// before 15.4) is a quiet line in its place, said to the console, the rest
+/// of the chat drawn. Method: a quiet chat's owner and agent post them; the
+/// owner's page read, then read again with `Object.hasOwn` taken away.
+pub fn record_shapes(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, session: str, mut chrome: fragment.e2e.browser.Browser) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "chat-shapes")?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("chat"))]))?
+    if !(made.status == 200) { fail base.oops("making the shapes chat: $made") }
+    s.owned(made.body, owner)?
+    let (hand, agent) = quiet_agent(api, owner, name)?
+    let me = api.identity(owner)?
+    let asked = record_shapes_post(api, name, owner, "chat", "ask", js.obj([("text", js.text("My couch broke. How do I get a replacement?"))]))?
+    record_shapes_post(api, name, hand, "work", "start", js.obj([
+        ("kind", js.text("turn.start")),
+        ("turn", js.text("t1")),
+        ("asker", js.of(me)),
+        ("agent", js.of(agent)),
+        ("cause", js.obj([("channel", js.text("chat")), ("seq", js.of(asked))])),
+    ]))?
+    let commentary = "The warranty covers a spring that broke from ordinary sitting, so this should be a free replacement rather than a repair you pay for. I will look up the claim form, then ask you two short questions before I fill it in for you."
+    record_shapes_post(api, name, hand, "work", "step", js.obj([
+        ("kind", js.text("turn.step")),
+        ("turn", js.text("t1")),
+        ("step", js.of(1i64)),
+        ("category", js.text("web")),
+        ("tool", js.text("web_search")),
+        ("args", js.text("sofa spring warranty")),
+        ("ok", js.yes(true)),
+        ("excerpt", js.text("")),
+        ("text", js.of(commentary)),
+    ]))?
+    for i in 0..["289a31.dcc130a7", "289a31.623765bc"].len() { let prompt = ["289a31.dcc130a7", "289a31.623765bc"][i];
+        let options = js.list([js.obj([("id", js.text("c0")), ("label", js.text("Yes")), ("style", js.text("primary"))]), js.obj([("id", js.text("c1")), ("label", js.text("No"))]), js.obj([("id", js.text("other")), ("label", js.text("Something else")), ("words", js.yes(true))])])
+        record_shapes_post(api, name, hand, "work", "p$i", js.obj([
+            ("kind", js.text("turn.prompt")),
+            ("turn", js.text("t1")),
+            ("prompt", js.of(prompt)),
+            ("text", js.of("Question ${i + 1}?")),
+            ("options", js.of(options)),
+            ("asks", js.of(me)),
+            ("expiresAt", js.of(4_102_444_800_000i64)),
+        ]))?
+        record_shapes_post(api, name, owner, "chat", "answer-$i", js.obj([("kind", js.text("prompt_response")), ("option", js.text("c0")), ("prompt", js.of(prompt))]))?
+        record_shapes_post(api, name, hand, "work", "pc$i", js.obj([
+            ("kind", js.text("turn.prompt.closed")),
+            ("turn", js.text("t1")),
+            ("prompt", js.of(prompt)),
+            ("outcome", js.text("answered")),
+            ("option", js.text("c0")),
+            ("by", js.of(me)),
+        ]))?
+    }
+    record_shapes_post(api, name, hand, "chat", "rp:t1:1", js.obj([("text", js.text("Your new address |\n---\nIt is on file now.")), ("turn", js.text("t1"))]))?
+    record_shapes_post(api, name, hand, "work", "end", js.obj([("kind", js.text("turn.end")), ("turn", js.text("t1")), ("outcome", js.text("idle"))]))?
+    // an older bridge's answer said beside a housekeeping call: its step's
+    // words (cut at 300 characters) and then its reply, whole
+    let answer = std.text.repeat(("Your claim is filed, and the store will call you to book the delivery. "), 5)
+    let cut = "${base.first_chars(answer.trim(), 299).trim_end()}…"
+    record_shapes_post(api, name, hand, "work", "start-2", js.obj([("kind", js.text("turn.start")), ("turn", js.text("t2")), ("asker", js.of(me)), ("agent", js.of(agent))]))?
+    record_shapes_post(api, name, hand, "work", "step-2", js.obj([
+        ("kind", js.text("turn.step")),
+        ("turn", js.text("t2")),
+        ("step", js.of(1i64)),
+        ("category", js.text("memory")),
+        ("tool", js.text("memory")),
+        ("args", js.text("the claim")),
+        ("ok", js.yes(true)),
+        ("text", js.of(cut)),
+    ]))?
+    record_shapes_post(api, name, hand, "chat", "rp:t2:1", js.obj([("text", js.of(answer)), ("turn", js.text("t2"))]))?
+    record_shapes_post(api, name, hand, "work", "end-2", js.obj([("kind", js.text("turn.end")), ("turn", js.text("t2")), ("outcome", js.text("idle"))]))?
+    record_shapes_post(api, name, owner, "chat", "photos", js.obj([
+        ("text", js.text("")),
+        ("attachments", js.list([js.of(record_shapes_missing("IMG_1.jpeg", "image/jpeg", 4_628_527)), js.of(record_shapes_missing("IMG_2.jpeg", "image/jpeg", 3_153_194))])),
+    ]))?
+    record_shapes_post(api, name, owner, "chat", "screenshot", js.obj([
+        ("text", js.text("My address has changed")),
+        ("attachments", js.list([js.of(record_shapes_missing("IMG_3.png", "image/png", 793_981))])),
+    ]))?
+    record_shapes_post(api, name, owner, "chat", "steer", js.obj([
+        ("kind", js.text("command")),
+        ("command", js.text("steer")),
+        ("args", js.text("Or you could move them to your computer")),
+        ("to", js.list([js.of(agent)])),
+    ]))?
+    record_shapes_post(api, name, hand, "chat", "last", js.obj([("text", js.text("The last word."))]))?
+
+    // each page's uncaught errors, and what it says to the console
+    let probe = "window.__errors = []; addEventListener('error', (e) => window.__errors.push(String(e.message))); window.__said = []; const said = console.error; console.error = (...a) => { window.__said.push(a.map(String).join(' ')); said(...a); };"
+    let rest = "(() => { const md = [...document.querySelectorAll('.msg.agent .md')]; const reply = md.find((m) => m.querySelector('table th')?.textContent === 'Your new address'); return !!reply && reply.textContent.includes('It is on file now.') && md.some((m) => m.textContent === 'The last word.') && [...document.querySelectorAll('.prompt.closed .outcome.answered')].filter((o) => o.textContent.startsWith('Yes')).length === 2 && [...document.querySelectorAll('.message-attachments .attachment-name')].map((a) => a.textContent).join() === 'IMG_1.jpeg,IMG_2.jpeg,IMG_3.png' && [...document.querySelectorAll('.bubble')].some((b) => b.textContent === 'My address has changed') && document.querySelector('.bubble.command .command-name')?.textContent === '/steer'; })()"
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let page = chrome.open_with_script(api.site_url(name, "__signin?return=/"), probe)?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    // the commentary as the agent's reply before its step's card; t2's answer once, as its reply
+    let words = "(() => { const said = [...document.querySelectorAll('.msg.agent[data-step]')]; return said.length === 1 && said[0].dataset.turn === 't1' && said[0].querySelector('.md').textContent === ${fragment.e2e.lanes.chat.js(commentary)} && !!said[0].nextElementSibling?.matches('details.tools') && [...document.querySelectorAll('.msg.agent[data-turn=\"t2\"]')].length === 1; })()"
+    let drew = fragment.e2e.lanes.chat.shows(mut chrome, page, rest) && fragment.e2e.lanes.chat.shows(mut chrome, page, words)
+    let seen = chrome.eval(page, "({ errors: window.__errors, unshown: document.querySelectorAll('.unshown').length, items: [...document.querySelectorAll('#messages > *')].map((n) => n.className) })")?
+    s.ok(
+        "a chat of production's record shapes draws whole: legacy prompt answers, files with no blobs, a steer, long commentary as the agent's reply before its step, an answer that was a step's words too shown once, and a one-cell table over a rule",
+        drew && js.at(seen, "errors") == js.list([]) && js.at(seen, "unshown") == js.of(0i64),
+        seen,
+    )
+    chrome.screenshot(page, paths.join(s.dir("chat-polish")?, "record-shapes.png"))?
+    chrome.close(page)?
+    let page = chrome.open_with_script(api.site_url(name, ""), "delete Object.hasOwn; $probe")?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    let quiet = "(() => { const n = [...document.querySelectorAll('#messages > .msg.notice.unshown')]; return n.length === 2 && n.every((x) => x.textContent === 'This part of the chat could not be shown.') && !!n[0].previousElementSibling?.matches('.msg.agent[data-step=\"1\"]') && !document.querySelector('details.tools'); })()"
+    let drew = fragment.e2e.lanes.chat.shows(mut chrome, page, rest) && fragment.e2e.lanes.chat.shows(mut chrome, page, quiet)
+    let seen = chrome.eval(page, "({ errors: window.__errors, said: window.__said, items: [...document.querySelectorAll('#messages > *')].map((n) => n.className) })")?
+    let said = (js.array(js.at(seen, "said")) is .Some(l) && l.any({ x => (x.as_str() is .Some(x) && x.contains("could not be shown")) }))
+    s.ok(
+        "an item the page cannot draw (a card of steps, with no Object.hasOwn) is a quiet line in its place, said to the console, and everything after it draws",
+        drew && said && js.at(seen, "errors") == js.list([]),
+        seen,
+    )
+    chrome.screenshot(page, paths.join(s.dir("chat-polish")?, "record-shapes-unshown.png"))?
+    chrome.close(page)?
+
+}
+
+// a record posted, and the time the platform gave it
+priv fn finished_card_times_post(api: fragment.e2e.api.Api, name: str, by: fragment.nip98.Keys, channel: str, id: str, body: std.json.Value) -> i64 needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(by, "POST", "/api/f/$name/channels/$channel", .Some(js.obj([("id", js.of(id)), ("body", js.of(body))])))?
+    if !(r.status == 200) { fail base.oops("posting $id on $channel: $r") }
+    js.at(js.at(r.body, "record"), "at").as_i64() ?? fail base.oops("$id: no time in $r")
+}
+
+priv fn finished_card_times_pause(ms: u64) needs { e2e.All } {
+    e2e.sleep(os.ms(ms))
+}
+
+priv fn finished_card_times_step(turn: str, n: u32, category: str, tool: str, args: str) -> std.json.Value {
+    js.obj([
+    ("kind", js.text("turn.step")),
+    ("turn", js.of(turn)),
+    ("step", js.of(n)),
+    ("category", js.of(category)),
+    ("tool", js.of(tool)),
+    ("args", js.of(args)),
+    ("ok", js.yes(true)),
+])
+}
+
+// the head's words for a time, as the page says it (`took`)
+priv fn finished_card_times_took(ms: i64) -> str {
+    let s = std.num.max(((ms.to_f64()) / 1000.0).round(), 1.0).to_i64()
+    if s < 60 { "${s}s" } else { "${s / 60}m ${base.fmt(s % 60, "02")}s" }
+}
+
+/// Alex's review of #580: a finished card said how long its turn worked up
+/// to the next thing the chat showed (an idle end shows nothing of its
+/// own), so a turn's "Worked for 3s" became "Worked for 1h 0m" once
+/// someone spoke an hour later. Goal: a finished card's time runs from its
+/// turn's start (a later card's, its first step) to its own turn's next
+/// record, else its end, whatever comes after: a person's message, another
+/// agent's turn, a reload. Both shapes: steps, then an idle end; an answer,
+/// a housekeeping (memory) step, then an idle end. Method: a quiet chat's
+/// agents post them, each end seconds after its last step, and the owner's
+/// message and another agent's turn seconds after each end; the heads read
+/// the times the records give, live and after a reload.
+pub fn finished_card_times(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, mut chrome: fragment.e2e.browser.Browser) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "card-times")?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("chat"))]))?
+    if !(made.status == 200) { fail base.oops("making the card-times chat: $made") }
+    s.owned(made.body, owner)?
+    let (hand, agent) = quiet_agent(api, owner, name)?
+    let (other, other_id) = quiet_agent(api, owner, name)?
+    let me = api.identity(owner)?
+    let page = chrome.open(api.site_url(name, "__signin?return=/"))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1000, 1100, false)?
+    // steps, then an idle end
+    let start1 = finished_card_times_post(api, name, hand, "work", "a-start", js.obj([("kind", js.text("turn.start")), ("turn", js.text("t1")), ("asker", js.of(me)), ("agent", js.of(agent))]))?
+    finished_card_times_post(api, name, hand, "work", "a-1", finished_card_times_step("t1", 1, "shell", "terminal", "ls"))?
+    finished_card_times_pause(1_000)
+    finished_card_times_post(api, name, hand, "work", "a-2", finished_card_times_step("t1", 2, "shell", "terminal", "cargo check"))?
+    finished_card_times_pause(1_500)
+    let end1 = finished_card_times_post(api, name, hand, "work", "a-end", js.obj([("kind", js.text("turn.end")), ("turn", js.text("t1")), ("outcome", js.text("idle"))]))?
+    finished_card_times_pause(3_000)
+    finished_card_times_post(api, name, owner, "chat", "later-1", js.obj([("text", js.text("Thanks!"))]))?
+    // an answer, a housekeeping step, then an idle end
+    let start2 = finished_card_times_post(api, name, hand, "work", "b-start", js.obj([("kind", js.text("turn.start")), ("turn", js.text("t2")), ("asker", js.of(me)), ("agent", js.of(agent))]))?
+    finished_card_times_post(api, name, hand, "chat", "rp:t2:1", js.obj([("text", js.text("Noted: you like tomatoes.")), ("turn", js.text("t2"))]))?
+    finished_card_times_post(api, name, hand, "work", "b-1", finished_card_times_step("t2", 1, "memory", "memory", "tomatoes"))?
+    finished_card_times_pause(1_500)
+    let end2 = finished_card_times_post(api, name, hand, "work", "b-end", js.obj([("kind", js.text("turn.end")), ("turn", js.text("t2")), ("outcome", js.text("idle"))]))?
+    finished_card_times_pause(3_000)
+    // later: the owner speaks, and another agent works
+    finished_card_times_post(api, name, owner, "chat", "later-2", js.obj([("text", js.text("And one more thing."))]))?
+    finished_card_times_post(api, name, other, "work", "c-start", js.obj([("kind", js.text("turn.start")), ("turn", js.text("t3")), ("asker", js.of(me)), ("agent", js.of(other_id))]))?
+    finished_card_times_post(api, name, other, "work", "c-1", finished_card_times_step("t3", 1, "web", "web_search", "tomato varieties"))?
+    finished_card_times_post(api, name, other, "work", "c-end", js.obj([("kind", js.text("turn.end")), ("turn", js.text("t3")), ("outcome", js.text("idle"))]))?
+    let want = js.list([js.of("Worked for ${finished_card_times_took(end1 - start1)}· 2 steps"), js.of("Worked for ${finished_card_times_took(end2 - start2)}· 1 step")])
+    let heads = "[...document.querySelectorAll('details.tools summary')].slice(0, 2).map((h) => h.textContent)"
+    let three = "document.querySelectorAll('details.tools').length === 3 && [...document.querySelectorAll('.bubble')].some((b) => b.textContent === 'And one more thing.')"
+    let live = fragment.e2e.lanes.chat.shows(mut chrome, page, three) && chrome.eval(page, heads)? == js.of(want)
+    let seen = chrome.eval(page, heads)?
+    chrome.reload(page)?
+    let reloaded = fragment.e2e.lanes.chat.shows(mut chrome, page, three) && chrome.eval(page, heads)? == js.of(want)
+    s.ok(
+        "a finished card says how long its own turn worked, to its own end (steps then an idle end; an answer, a memory step, an idle end), not to what comes after: a later message, another agent's turn, a reload",
+        live && reloaded,
+        js.obj([("want", js.of(want)), ("live", js.of(seen)), ("reloaded", js.of(chrome.eval(page, heads)?))]),
+    )
+    chrome.close(page)?
+
+}
+
+priv fn work_backfill_post(api: fragment.e2e.api.Api, name: str, by: fragment.nip98.Keys, channel: str, id: str, body: std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(by, "POST", "/api/f/$name/channels/$channel", .Some(js.obj([("id", js.of(id)), ("body", js.of(body))])))?
+    if !(r.status == 200) { fail base.oops("posting $id on $channel: $r") }
+}
+
+/// A chat of few messages whose turns wrote many `work` records: its page
+/// reads back every page of work its oldest message needs, however many,
+/// whether or not older messages remain. Codex's review of #1059: at the
+/// old 10,000-record cap the ten pages read back after the first 1,000 could
+/// not run short; at 100,000 they did, and a turn's progress just after the
+/// chat's first message never showed. Method: one message; a turn stopped
+/// after it; 11,100 records of work after that (more than 1,000 + 10 ×
+/// 1,000); two messages more; the chat opened as its owner.
+pub fn work_backfill(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, session: str, mut chrome: fragment.e2e.browser.Browser) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "chat-work-pages")?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("chat"))]))?
+    if !(made.status == 200) { fail base.oops("making the work-pages chat: $made") }
+    s.owned(made.body, owner)?
+    let (hand, agent) = quiet_agent(api, owner, name)?
+    work_backfill_post(api, name, owner, "chat", "first", js.obj([("text", js.text("The first message"))]))?
+    work_backfill_post(api, name, hand, "work", "deep-start", js.obj([("kind", js.text("turn.start")), ("turn", js.text("deep-progress")), ("agent", js.of(agent))]))?
+    work_backfill_post(api, name, hand, "work", "deep-end", js.obj([
+        ("kind", js.text("turn.end")),
+        ("turn", js.text("deep-progress")),
+        ("agent", js.of(agent)),
+        ("outcome", js.text("stopped")),
+    ]))?
+    // 11,100 more
+    fill(api, name, agent, "work", [n for n in 0..11_100].map({ i => ("filler-$i", js.obj([("kind", js.text("history.marker")), ("turn", js.text("filler")), ("agent", js.of(agent))])) }))?
+    work_backfill_post(api, name, owner, "chat", "second", js.obj([("text", js.text("The second message"))]))?
+    work_backfill_post(api, name, owner, "chat", "third", js.obj([("text", js.text("The third message"))]))?
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let page = chrome.open(api.site_url(name, "__signin?return=/"))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    let shown = fragment.e2e.lanes.chat.shows(mut chrome, page, "document.querySelectorAll('.msg.user').length === 3 && !!document.querySelector('.notice.stopped[data-turn=\"deep-progress\"]')")
+    let seen = chrome.eval(page, "({ messages: document.querySelectorAll('.msg.user').length, stopped: [...document.querySelectorAll('.notice.stopped')].map((n) => n.dataset.turn), history: document.getElementById('scroll').dataset.history, said: document.getElementById('history-status').textContent })")?
+    s.ok(
+        "a chat of few messages and 11,100 records of work after its first: the turn just after that message shows (its work read back page after page), with no earlier messages to read",
+        shown && js.at(seen, "history") == js.text("done") && js.at(seen, "said") == js.text(""),
+        seen,
+    )
+    chrome.close(page)?
+    // the same chat, its first read of older work failing (Alex's review of
+    // #1075: a failed work read while the chat's start is already shown left
+    // no Try again and read the work again never): said with Try again, or
+    // read again, whichever readiness comes last; Try again brings it in
+    // (the chat's readiness held until that read has failed, so it comes
+    // last: the order the review found, made every time)
+    let fail = "if (window === window.top) { window.__failWork = true; let failed; window.__workFailed = new Promise((r) => { failed = r; }); const real = window.fetch.bind(window); window.fetch = (url, o) => { const u = String(url); if (window.__failWork && u.includes('__channel/work') && u.includes('before=')) { window.__failWork = false; failed(); return Promise.reject(new TypeError('Failed to fetch')); } return real(url, o); }; const d = Object.getOwnPropertyDescriptor(WebSocket.prototype, 'onmessage'); Object.defineProperty(WebSocket.prototype, 'onmessage', { configurable: true, get() { return d.get.call(this); }, set(fn) { d.set.call(this, fn && function (e) { let f = null; try { f = JSON.parse(e.data); } catch {} if (window.__failWork && f?.type === 'subscribed' && f.channel === 'chat') { window.__workFailed.then(() => fn.call(this, e)); return; } return fn.call(this, e); }); } }); }"
+    let page = chrome.open_with_script(api.site_url(name, ""), fail)?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    let progress = "!!document.querySelector('.notice.stopped[data-turn=\"deep-progress\"]')"
+    let offered = "document.getElementById('history-status').textContent === \"Couldn't load earlier progress.\" && !document.getElementById('earlier-again').hidden"
+    let settled = fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__failWork === false && document.querySelectorAll('.msg.user').length === 3 && ($progress || ($offered))")
+    let first = chrome.eval(page, "({ progress: $progress, offered: $offered, history: document.getElementById('scroll').dataset.history })")?
+    if js.at(first, "offered") == js.yes(true) {
+        chrome.click(page, "#earlier-again")?
+    }
+    let recovered = fragment.e2e.lanes.chat.shows(mut chrome, page, "$progress && document.getElementById('history-status').textContent === '' && document.getElementById('earlier-again').hidden")
+    s.ok(
+        "its first read of older work failing before the chat is ready, the chat's start shown: the failure is said with Try again (or read again as the chat is ready), and the work comes in",
+        settled && recovered && (js.at(first, "progress") == js.yes(true) || js.at(first, "offered") == js.yes(true)),
+        js.obj([("first", js.of(first)), ("recovered", js.of(recovered))]),
+    )
+    chrome.close(page)?
+
+}
+
+/// Older messages after a read of them failed (Codex's review of #1075:
+/// a blip that failed a read and dropped the socket left the history
+/// unreachable until a reload). Valid: the failure is said at the top with
+/// Try again, the keyboard's control stays; the socket dropped and
+/// connected again, nothing is said and the history is reachable again: a
+/// page by the keyboard's control, then a page by scrolling up. Method: a
+/// chat of 500 messages whose page's first read of older messages fails.
+pub fn history_recovers(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, session: str, mut chrome: fragment.e2e.browser.Browser) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "chat-history-retry")?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("chat"))]))?
+    if !(made.status == 200) { fail base.oops("making the retry chat: $made") }
+    s.owned(made.body, owner)?
+    fill(api, name, api.identity(owner)?, "chat", [n for n in 0..500].map({ i => ("line-$i", js.obj([("text", js.of("Line ${base.fmt(i, "03")}"))])) }))?
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let fail = "if (window === window.top) { window.__failOlder = true; const real = window.fetch.bind(window); window.fetch = (url, o) => { const u = String(url); if (window.__failOlder && u.includes('__channel/chat') && u.includes('before=')) { window.__failOlder = false; return Promise.reject(new TypeError('Failed to fetch')); } return real(url, o); }; }"
+    let page = chrome.open_with_script(api.site_url(name, "__signin?return=/"), fail)?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    let count = "document.querySelectorAll('.msg.user').length"
+    let history = "document.getElementById('scroll').dataset.history"
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, "$count === 100 && document.getElementById('scroll').dataset.watching === '1'")) { fail base.oops("the retry chat opens on its newest page") }
+    chrome.eval(page, "(() => { document.getElementById('scroll').scrollTop = 0; return true; })()")?
+    let failed = fragment.e2e.lanes.chat.shows(mut chrome, page, "$history === 'failed' && document.getElementById('history-status').textContent === \"Couldn't load earlier messages.\" && !document.getElementById('earlier-again').hidden && !document.getElementById('earlier-load').hidden")
+    s.ok("a read of older messages that fails says so at the top, with Try again, and the keyboard's control stays", failed, chrome.eval(page, "({ history: $history, said: document.getElementById('history-status').textContent })")?)
+    // away from the top, then the socket dropped and connected again
+    chrome.eval(page, "(() => { const s = document.getElementById('scroll'); s.scrollTop = s.scrollHeight; return true; })()")?
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("drop-live")), ("code", js.of(4000i64))])))?
+    if !(r.status == 200) { fail base.oops("dropping the live socket: $r") }
+    let recovered = fragment.e2e.lanes.chat.shows(mut chrome, page, "$history === 'more' && document.getElementById('history-status').textContent === '' && document.getElementById('earlier-again').hidden")
+    s.ok("connected again, nothing is said and older messages are there to load", recovered, chrome.eval(page, history)?)
+    // by the keyboard's control
+    let reached = false
+    for _ in 0..40 {
+        chrome.press(page, "Tab", false)?
+        if chrome.eval(page, "document.activeElement?.id === 'earlier-load'")? == js.yes(true) {
+            reached = true
+            break
+        }
+    }
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, "$history === 'more'")) { fail base.oops("no page in flight") }
+    let before = (chrome.eval(page, count)?.as_u64() ?? 0)
+    chrome.press(page, "Enter", false)?
+    let by_key = reached && fragment.e2e.lanes.chat.shows(mut chrome, page, "$count === ${before + 100} && $history === 'more'")
+    // and by scrolling up
+    let before = (chrome.eval(page, count)?.as_u64() ?? 0)
+    chrome.eval(page, "(() => { document.getElementById('scroll').scrollTop = 0; return true; })()")?
+    let by_scroll = fragment.e2e.lanes.chat.shows(mut chrome, page, "$count === ${before + 100}")
+    s.ok(
+        "after it, a page comes by the keyboard's control and a page by scrolling up",
+        by_key && by_scroll,
+        js.obj([
+            ("reached", js.of(reached)),
+            ("byKey", js.of(by_key)),
+            ("byScroll", js.of(by_scroll)),
+            ("now", js.of(chrome.eval(page, count)?)),
+        ]),
+    )
+    chrome.close(page)?
+
+}
+
+priv fn window_seen(page: fragment.e2e.browser.Page, count: str, window: str, mut chrome: fragment.e2e.browser.Browser) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    chrome.eval(page, "({ count: $count, window: $window, first: document.querySelector('.msg[data-seq]')?.dataset.seq, last: [...document.querySelectorAll('.msg[data-seq]')].at(-1)?.dataset.seq, latest: document.getElementById('latest').textContent, most: window.__most })")?
+}
+
+// (the window's state is said as it moves; the timeline is drawn a frame after)
+priv fn window_drawn(window: str, first: str, last: str) -> str {
+    "$window !== undefined && document.querySelector('.msg[data-seq]')?.dataset.seq === '$first' && [...document.querySelectorAll('.msg[data-seq]')].at(-1)?.dataset.seq === '$last'"
+}
+
+priv fn window_post_lines(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, from: u64, to: u64) needs { e2e.All } fails { base.Oops } {
+    for i in from..to {
+        let r = api.signed(owner, "POST", "/api/f/$name/channels/chat", .Some(js.obj([("id", js.of("more-$i")), ("body", js.obj([("text", js.of("More ${base.fmt(i, "04")}"))]))])))?
+        if !(r.status == 200) { fail base.oops("posting more $i: $r") }
+    }
+}
+
+/// A chat longer than the page's window (`WINDOW_MAX`, 600 messages):
+/// scrolled up past it, the window lets its newest messages go while a
+/// message said meanwhile is counted, not drawn, and the turn running
+/// keeps its working line and Stop; scrolled back down, pages come in
+/// below as its oldest go, to the end, where the message said meanwhile
+/// shows; and Jump to latest, up the chat, starts the window again at the
+/// newest page. Valid: 800 messages and a turn that runs, on a quiet chat.
+pub fn window(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, session: str, mut chrome: fragment.e2e.browser.Browser) needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "chat-window")?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("chat"))]))?
+    if !(made.status == 200) { fail base.oops("making the window chat: $made") }
+    s.owned(made.body, owner)?
+    let (hand, agent) = quiet_agent(api, owner, name)?
+    let me = api.identity(owner)?
+    fill(api, name, me, "chat", [n for n in 0..800].map({ i => ("line-$i", js.obj([("text", js.of("Line ${base.fmt(i, "03")}"))])) }))?
+    let r = api.signed(hand, "POST", "/api/f/$name/channels/work", .Some(js.obj([
+        ("id", js.text("long")),
+        ("body", js.obj([("kind", js.text("turn.start")), ("turn", js.text("long")), ("agent", js.of(agent)), ("asker", js.of(me))])),
+    ])))?
+    if !(r.status == 200) { fail base.oops("starting a turn: $r") }
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    // (`__failLatest`: the next read of the newest page fails, as a blip)
+    // (`__failLatest`: the next read of the newest page fails, as a blip;
+    // `__holdLatest`: the next one is held until `__letLatest()`, then fails)
+    let hook = "if (window === window.top) { window.__failLatest = false; window.__holdLatest = false; window.__heldLatest = false; let go; window.__latestGate = new Promise((r) => { go = r; }); window.__letLatest = () => go(); const real = window.fetch.bind(window); window.fetch = async (url, o) => { const u = String(url); const latest = u.includes('__channel/chat') && u.includes('before=9007199254740991'); if (latest && window.__holdLatest) { window.__holdLatest = false; window.__heldLatest = true; await window.__latestGate; window.__heldLatest = false; throw new TypeError('Failed to fetch'); } if (latest && window.__failLatest) { window.__failLatest = false; throw new TypeError('Failed to fetch'); } return real(url, o); }; }"
+    let page = chrome.open_with_script(api.site_url(name, "__signin?return=/"), hook)?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    let count = "document.querySelectorAll('.msg.user').length"
+    let window = "document.getElementById('scroll').dataset.window"
+    let opened = fragment.e2e.lanes.chat.shows(mut chrome, page, "$count === 100 && $window === 'live' && document.getElementById('scroll').dataset.watching === '1'")
+    if !(opened) { fail base.oops("the window chat opens on its newest page") }
+    let running = "!!document.querySelector('.msg.working') && !document.getElementById('stop').hidden"
+    // the most messages drawn at once, as each draw ends
+    chrome.eval(page, "(() => { window.__most = 0; new MutationObserver(() => { window.__most = Math.max(window.__most, document.querySelectorAll('.msg.user').length); }).observe(document.getElementById('messages'), { childList: true }); return true; })()")?
+    // up, a page each time the top is reached, until the window lets go of its newest
+    for _ in 0..8 {
+        let before = (chrome.eval(page, count)?.as_u64() ?? 0)
+        chrome.eval(page, "(() => { document.getElementById('scroll').scrollTop = 0; return true; })()")?
+        if !(fragment.e2e.lanes.chat.shows(mut chrome, page, "$count !== $before || $window === 'up'")) { fail base.oops("a page comes in above") }
+        if chrome.eval(page, window)? == js.text("up") {
+            break
+        }
+    }
+    fragment.e2e.lanes.chat.shows(mut chrome, page, window_drawn(window, "101", "700"))
+    let up = window_seen(page, count, window, mut chrome)?
+    s.ok(
+        "up the chat, the window holds 600 messages at most: past them its newest go",
+        js.at(up, "window") == js.text("up") && js.at(up, "count") == js.of(600i64) && js.at(up, "first") == js.text("101") && js.at(up, "last") == js.text("700") && (js.at(up, "most").as_u64() is .Some(n) && n <= 600),
+        up,
+    )
+    s.ok("and the turn running keeps its working line and Stop", fragment.e2e.lanes.chat.shows(mut chrome, page, running), up)
+    chrome.eval(page, "(() => { const s = document.getElementById('scroll'); const m = [...document.querySelectorAll('.msg[data-seq]')].find((m) => m.getBoundingClientRect().bottom > s.getBoundingClientRect().top); window.__seq = m.dataset.seq; window.__top = m.getBoundingClientRect().top; return true; })()")?
+    let r = api.signed(owner, "POST", "/api/f/$name/channels/chat", .Some(js.obj([("id", js.text("away")), ("body", js.obj([("text", js.text("Said while away"))]))])))?
+    if !(r.status == 200) { fail base.oops("posting while away: $r") }
+    let counted = fragment.e2e.lanes.chat.shows(mut chrome, page, "document.getElementById('latest').textContent.includes('1 new message')")
+    let away = chrome.eval(page, "({ drawn: [...document.querySelectorAll('.bubble')].some((b) => b.textContent === 'Said while away'), moved: Math.abs(document.querySelector('.msg[data-seq=\"' + window.__seq + '\"]').getBoundingClientRect().top - window.__top) })")?
+    s.ok(
+        "a message said meanwhile is counted on Jump to latest, not drawn past the window, and moves no one",
+        counted && js.at(away, "drawn") == js.yes(false) && (js.at(away, "moved").as_f64() is .Some(n) && n < 2.0),
+        away,
+    )
+    // down, a page each time the bottom is reached, to the end
+    for _ in 0..8 {
+        let before = chrome.eval(page, "[...document.querySelectorAll('.msg[data-seq]')].at(-1)?.dataset.seq")?
+        chrome.eval(page, "(() => { const s = document.getElementById('scroll'); s.scrollTop = s.scrollHeight; return true; })()")?
+        let moved = "[...document.querySelectorAll('.msg[data-seq]')].at(-1)?.dataset.seq !== ${std.json.encode(before)} || $window === 'live'"
+        if !(fragment.e2e.lanes.chat.shows(mut chrome, page, moved)) { fail base.oops("a page comes in below") }
+        if chrome.eval(page, window)? == js.text("live") {
+            break
+        }
+    }
+    fragment.e2e.lanes.chat.shows(mut chrome, page, window_drawn(window, "202", "801"))
+    let down = window_seen(page, count, window, mut chrome)?
+    let shown = chrome.eval(page, "[...document.querySelectorAll('.bubble')].some((b) => b.textContent === 'Said while away')")?
+    s.ok(
+        "back down, pages come in below as the oldest go, to the end, where the message said meanwhile shows",
+        js.at(down, "window") == js.text("live") && js.at(down, "count") == js.of(600i64) && js.at(down, "last") == js.text("801") && js.of(shown) == js.yes(true) && (js.at(down, "most").as_u64() is .Some(n) && n <= 600),
+        down,
+    )
+    // up past the window again, then Jump to latest
+    for _ in 0..3 {
+        chrome.eval(page, "(() => { document.getElementById('scroll').scrollTop = 0; return true; })()")?
+        if fragment.e2e.lanes.chat.shows(mut chrome, page, "$window === 'up'") {
+            break
+        }
+    }
+    if !(chrome.eval(page, window)? == js.text("up")) { fail base.oops("the window is up the chat again: ${e2e.said(window_seen(page, count, window, mut chrome)?)}") }
+    chrome.click(page, "#latest")?
+    let reset = fragment.e2e.lanes.chat.shows(mut chrome, page, "$window === 'live' && $count === 100 && document.getElementById('latest').hidden && (() => { const s = document.getElementById('scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight < 2; })()")
+    let after = window_seen(page, count, window, mut chrome)?
+    s.ok(
+        "Jump to latest, up the chat, starts the window again at the newest page, at the end",
+        reset && js.at(after, "first") == js.text("702") && js.at(after, "last") == js.text("801") && fragment.e2e.lanes.chat.shows(mut chrome, page, running),
+        after,
+    )
+    // Alex's review of #1078. The reader up within a window at the end: 600
+    // messages more come, and the window holds 600 still, the newest let go
+    // (it goes up the chat, each counted), the reader not moved
+    chrome.eval(page, "(() => { const s = document.getElementById('scroll'); s.scrollTop = s.scrollHeight - s.clientHeight - 2000; return true; })()")?
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, "!document.getElementById('latest').hidden")) { fail base.oops("the reader is up from the end") }
+    chrome.eval(page, "(() => { const s = document.getElementById('scroll'); const m = [...document.querySelectorAll('.msg[data-seq]')].find((m) => m.getBoundingClientRect().bottom > s.getBoundingClientRect().top); window.__seq = m.dataset.seq; window.__top = m.getBoundingClientRect().top; window.__most = 0; return true; })()")?
+    window_post_lines(api, owner, name, 0, 600)?
+    let held = fragment.e2e.lanes.chat.shows(mut chrome, page, "$window === 'up' && document.getElementById('latest').textContent.includes('600 new messages')")
+    let up = window_seen(page, count, window, mut chrome)?
+    let moved = chrome.eval(page, "Math.abs(document.querySelector('.msg[data-seq=\"' + window.__seq + '\"]').getBoundingClientRect().top - window.__top)")?
+    s.ok(
+        "the reader up within a window at the end, 600 messages more: it holds 600 at most, the newest let go and each counted, the reader not moved",
+        held && (js.at(up, "count").as_u64() is .Some(n) && n <= 600) && (js.at(up, "most").as_u64() is .Some(n) && n <= 600) && (moved.as_f64() is .Some(n) && n < 2.0),
+        js.obj([("seen", js.of(up)), ("moved", js.of(moved))]),
+    )
+    // 700 more meanwhile, kept aside; Jump to latest's read fails once
+    window_post_lines(api, owner, name, 600, 1300)?
+    // (each come and counted before the page is read for what it shows)
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, "document.getElementById('latest').textContent.includes('1300 new messages')")) { fail base.oops("the 1,300 are counted") }
+    let before = window_seen(page, count, window, mut chrome)?
+    chrome.eval(page, "(window.__failLatest = true, true)")?
+    chrome.click(page, "#latest")?
+    let said = fragment.e2e.lanes.chat.shows(mut chrome, page, "document.getElementById('banner-text').textContent === \"Couldn't show the latest messages.\" && !document.getElementById('latest').hidden && $window === 'up' && window.__failLatest === false")
+    let still = window_seen(page, count, window, mut chrome)?
+    s.ok(
+        "Jump to latest whose read fails: said, the window where it was, Jump to latest there to try again with its count",
+        said && js.at(still, "first") == js.at(before, "first") && js.at(still, "last") == js.at(before, "last") && js.at(still, "latest") == js.at(before, "latest"),
+        js.obj([("before", js.of(before)), ("after", js.of(still))]),
+    )
+    chrome.click(page, "#latest")?
+    let newest: u64 = 801 + 1300
+    let reset = fragment.e2e.lanes.chat.shows(mut chrome, page, "$window === 'live' && [...document.querySelectorAll('.msg[data-seq]')].at(-1)?.dataset.seq === '$newest' && document.getElementById('latest').hidden")
+    let after = window_seen(page, count, window, mut chrome)?
+    s.ok(
+        "and again: the window at the newest, what came meanwhile joined to it, 600 at most",
+        reset && (js.at(after, "count").as_u64() is .Some(n) && n <= 600),
+        after,
+    )
+    // the reader up within that window (at the end, live): a message sent
+    // goes to the end with it, and shows (Codex's review of #1078)
+    chrome.eval(page, "(() => { const s = document.getElementById('scroll'); s.scrollTop = s.scrollHeight - s.clientHeight - 2000; return true; })()")?
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, "$window === 'live' && !document.getElementById('latest').hidden")) { fail base.oops("the reader is up within the window") }
+    chrome.eval(page, "(() => { document.getElementById('text').value = 'Said from within the window'; document.getElementById('say').requestSubmit(); return true; })()")?
+    let within = fragment.e2e.lanes.chat.shows(mut chrome, page, "$window === 'live' && document.getElementById('latest').hidden && $count <= 600 && [...document.querySelectorAll('.msg.user.mine .bubble')].some((b) => b.textContent === 'Said from within the window') && (() => { const s = document.getElementById('scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight < 2; })()")
+    s.ok("a message sent with the reader up within a full window at the end goes to the end with it, and shows", within, window_seen(page, count, window, mut chrome)?)
+    // up the chat again, a message sent while the newest page's read fails
+    for _ in 0..3 {
+        chrome.eval(page, "(() => { document.getElementById('scroll').scrollTop = 0; return true; })()")?
+        if fragment.e2e.lanes.chat.shows(mut chrome, page, "$window === 'up'") {
+            break
+        }
+    }
+    if !(chrome.eval(page, window)? == js.text("up")) { fail base.oops("the window is up the chat again") }
+    chrome.eval(page, "(window.__failLatest = true, (() => { document.getElementById('text').value = 'Said from up the chat'; document.getElementById('say').requestSubmit(); return true; })())")?
+    let refused = fragment.e2e.lanes.chat.shows(mut chrome, page, "document.getElementById('banner-text').textContent.startsWith('Your message was not sent') && document.getElementById('text').value === 'Said from up the chat' && $window === 'up'")
+    let stored = fragment.e2e.lanes.jobs.records(api, owner, name, "chat").filter({ r => js.at(js.at(r, "body"), "text") == js.text("Said from up the chat") }).len()
+    s.ok(
+        "a message sent up the chat while the newest page's read fails is not sent: said, its words kept, the window where it was",
+        refused && stored == 0,
+        js.obj([
+            ("stored", js.of(stored)),
+            ("banner", js.of(chrome.eval(page, "document.getElementById('banner-text').textContent")?)),
+        ]),
+    )
+    chrome.eval(page, "(() => { document.getElementById('say').requestSubmit(); return true; })()")?
+    let sent = fragment.e2e.lanes.chat.shows(mut chrome, page, "$window === 'live' && [...document.querySelectorAll('.msg.user.mine .bubble')].some((b) => b.textContent === 'Said from up the chat') && document.getElementById('latest').hidden")
+    s.ok("sent again: the window at the end, the message there", sent, window_seen(page, count, window, mut chrome)?)
+    // and a send whose read of the newest page is held while more is typed,
+    // then fails: the words, and what was typed meanwhile, stay; sent
+    // again, they go as one message (Codex's review of #1078)
+    for _ in 0..3 {
+        chrome.eval(page, "(() => { document.getElementById('scroll').scrollTop = 0; return true; })()")?
+        if fragment.e2e.lanes.chat.shows(mut chrome, page, "$window === 'up'") {
+            break
+        }
+    }
+    if !(chrome.eval(page, window)? == js.text("up")) { fail base.oops("the window is up the chat once more") }
+    chrome.eval(page, "(window.__holdLatest = true, (() => { document.getElementById('text').value = 'Original words'; document.getElementById('say').requestSubmit(); return true; })())")?
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__heldLatest === true")) { fail base.oops("the newest page's read is held") }
+    chrome.eval(page, "(() => { const t = document.getElementById('text'); t.value += ' and more'; t.dispatchEvent(new Event('input')); window.__letLatest(); return true; })()")?
+    let kept = fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__heldLatest === false && document.getElementById('banner-text').textContent.startsWith('Your message was not sent') && document.getElementById('text').value === 'Original words and more' && $window === 'up'")
+    let posted = (fragment.e2e.lanes.jobs.records(api, owner, name, "chat").filter({ r => (js.at(js.at(r, "body"), "text").as_str() is .Some(t) && t.starts_with("Original words")) })).len()
+    s.ok(
+        "a send whose read of the newest page fails after more was typed keeps every word in the composer, nothing posted",
+        kept && posted == 0,
+        js.obj([("composer", js.of(chrome.eval(page, "document.getElementById('text').value")?)), ("posted", js.of(posted))]),
+    )
+    chrome.eval(page, "(() => { document.getElementById('say').requestSubmit(); return true; })()")?
+    let both = fragment.e2e.lanes.chat.shows(mut chrome, page, "$window === 'live' && [...document.querySelectorAll('.msg.user.mine .bubble')].some((b) => b.textContent === 'Original words and more')")
+    s.ok("sent again, they go as one message, at the end", both, window_seen(page, count, window, mut chrome)?)
+    chrome.close(page)?
+
+}
+
+priv fn history_fixture_post(api: fragment.e2e.api.Api, name: str, by: fragment.nip98.Keys, channel: str, id: str, body: std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(by, "POST", "/api/f/$name/channels/$channel", .Some(js.obj([("id", js.of(id)), ("body", js.of(body))])))?
+    if !(r.status == 200) { fail base.oops("posting $id on $channel: $r") }
+}
+
+priv fn history_fixture_turn(hand: fragment.nip98.Keys, agent: str, api: fragment.e2e.api.Api, name: str, id: str) needs { e2e.All } fails { base.Oops } {
+    history_fixture_post(api, name, hand, "work", "$id-start", js.obj([("kind", js.text("turn.start")), ("turn", js.of(id)), ("agent", js.of(agent))]))?
+    history_fixture_post(api, name, hand, "work", "$id-end", js.obj([("kind", js.text("turn.end")), ("turn", js.of(id)), ("agent", js.of(agent)), ("outcome", js.text("stopped"))]))?
+}
+
+priv fn history_fixture_filler(api: fragment.e2e.api.Api, name: str, agent: str, from: u64, n: u64) needs { e2e.All } fails { base.Oops } {
+    fill(api, name, agent, "work", [n for n in from..from + n].map({ i => ("filler-$i", js.obj([("kind", js.text("history.marker")), ("turn", js.text("filler")), ("agent", js.of(agent))])) }))?
+}
+
+/// A chat whose work must be read back page after page as older pages of
+/// it come in: its first message and a stopped turn after it (deep), 1,500
+/// records of work, messages 2–60; message 61 and a stopped turn after it
+/// (near); messages 62–160, each with 11 records of work. Its newest page
+/// (61–160) needs a read of work back; its start, two more.
+priv fn history_fixture(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) -> str needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, "chat-history")?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("chat"))]))?
+    if !(made.status == 200) { fail base.oops("making the history chat: $made") }
+    s.owned(made.body, owner)?
+    let (hand, agent) = quiet_agent(api, owner, name)?
+    history_fixture_post(api, name, owner, "chat", "m1", js.obj([("text", js.text("Message 1"))]))?
+    history_fixture_turn(hand, agent, api, name, "deep-progress")?
+    history_fixture_filler(api, name, agent, 0, 1500)?
+    fill(api, name, api.identity(owner)?, "chat", [n for n in 2..=60].map({ i => ("m$i", js.obj([("text", js.of("Message $i"))])) }))?
+    history_fixture_post(api, name, owner, "chat", "m61", js.obj([("text", js.text("Message 61"))]))?
+    history_fixture_turn(hand, agent, api, name, "near-progress")?
+    history_fixture_filler(api, name, agent, 1500, 9)?
+    for i in 62..=160 {
+        history_fixture_post(api, name, owner, "chat", "m$i", js.obj([("text", js.of("Message $i"))]))?
+        history_fixture_filler(api, name, agent, 1509 + (i - 62) * 11, 11)?
+    }
+    name
+}
+
+// `__failWork`: reads of older work that fail, the first ones;
+// `__holdWork`: the next read of it then held until `__letWork()`
+priv fn history_overlaps_hooks(fail: u32, hold: bool) -> str {
+    "if (window === window.top) { window.__failWork = $fail; window.__holdWork = $hold; window.__heldWork = false; let go; const gate = new Promise((r) => { go = r; }); window.__letWork = () => go(); window.__workReads = []; const real = window.fetch.bind(window); window.fetch = async (url, o) => { const u = String(url); if (u.includes('__channel/work') && u.includes('before=')) { window.__workReads.push(u.replace(/^.*before=/, '')); if (window.__failWork > 0) { window.__failWork -= 1; throw new TypeError('Failed to fetch'); } if (window.__holdWork) { window.__holdWork = false; window.__heldWork = true; await gate; } } return real(url, o); }; }"
+}
+
+priv fn history_overlaps_to_start(count: str, mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page) -> bool needs { e2e.All } fails { base.Oops } {
+    for _ in 0..3 {
+        chrome.eval(page, "(() => { document.getElementById('scroll').scrollTop = 0; return true; })()")?
+        // (every message drawn; the history says done once their work is in)
+        if fragment.e2e.lanes.chat.shows(mut chrome, page, "$count === 160") {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads of older messages and of their work that overlap (reviews of
+/// #1075). Valid, each with responses held or failed by the page's own
+/// fetch, never a timer:
+/// - the first read of work back held while the reader reads up to the
+///   chat's start: let go, the work read goes on to the start's work;
+/// - the same during a read of work tried again after one failed;
+/// - a read of work that failed, and is said, before the chat is ready:
+///   ready, the page reads it again by itself, no Try again pressed.
+pub fn history_overlaps(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, session: str, mut chrome: fragment.e2e.browser.Browser) needs { e2e.All } fails { base.Oops } {
+    let name = history_fixture(mut s, api, owner)?
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let count = "document.querySelectorAll('.msg.user').length"
+    let history = "document.getElementById('scroll').dataset.history"
+    let deep = "!!document.querySelector('.notice.stopped[data-turn=\"deep-progress\"]')"
+    let near = "!!document.querySelector('.notice.stopped[data-turn=\"near-progress\"]')"
+    let quiet = "document.getElementById('history-status').textContent === '' && document.getElementById('earlier-again').hidden"
+
+    // the first read of work back held, the reader up to the chat's start
+    let page = chrome.open_with_script(api.site_url(name, "__signin?return=/"), history_overlaps_hooks(0, true))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    let held = fragment.e2e.lanes.chat.shows(mut chrome, page, "$count === 100 && window.__heldWork === true")
+    let started = history_overlaps_to_start(count, mut chrome, page)?
+    chrome.eval(page, "(window.__letWork(), true)")?
+    let came = fragment.e2e.lanes.chat.shows(mut chrome, page, "$deep && $near && $quiet")
+    s.ok(
+        "the first read of work back held while the reader reads up to the chat's start: let go, it goes on to the start's work",
+        held && started && came,
+        js.obj([
+            ("held", js.of(held)),
+            ("started", js.of(started)),
+            ("seen", js.of(chrome.eval(page, "({ deep: $deep, near: $near, history: $history, said: document.getElementById('history-status').textContent, reads: window.__workReads })")?)),
+        ]),
+    )
+    chrome.close(page)?
+
+    // the same during a read of work tried again after one failed
+    let page = chrome.open_with_script(api.site_url(name, "__signin?return=/"), history_overlaps_hooks(1, true))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    let offered = "document.getElementById('history-status').textContent === \"Couldn't load earlier progress.\" && !document.getElementById('earlier-again').hidden"
+    // tried again by itself as the chat is ready, else by Try again: its
+    // own action, as a keyboard's or a screen reader's, the history kept
+    // where it is (a mouse must scroll the history's top into view, whose
+    // sentinel reads the older messages, Try again hidden while they load,
+    // and that read tries the work again itself)
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, "$count === 100 && window.__failWork === 0 && (window.__heldWork === true || ($offered))")) { fail base.oops("the first read of work failed") }
+    if chrome.eval(page, "window.__heldWork")? != js.yes(true) {
+        chrome.eval(page, "(document.getElementById('earlier-again').click(), true)")?
+    }
+    let held = fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__heldWork === true")
+    let started = history_overlaps_to_start(count, mut chrome, page)?
+    chrome.eval(page, "(window.__letWork(), true)")?
+    let came = fragment.e2e.lanes.chat.shows(mut chrome, page, "$deep && $near && $quiet")
+    s.ok(
+        "the same during a read of work tried again after one failed: let go, it goes on to the start's work",
+        held && started && came,
+        js.obj([
+            ("held", js.of(held)),
+            ("started", js.of(started)),
+            ("seen", js.of(chrome.eval(page, "({ deep: $deep, near: $near, history: $history, said: document.getElementById('history-status').textContent, reads: window.__workReads })")?)),
+        ]),
+    )
+    chrome.close(page)?
+
+    // a read of work that failed, and is said, before the chat is ready:
+    // the chat's readiness (its `subscribed`) held until the page says it
+    let gate = "if (window === window.top) { let said; window.__said = new Promise((r) => { said = r; }); new MutationObserver(() => { if (document.getElementById('history-status')?.textContent === \"Couldn't load earlier progress.\" && !document.getElementById('earlier-again')?.hidden) said(); }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true }); const d = Object.getOwnPropertyDescriptor(WebSocket.prototype, 'onmessage'); Object.defineProperty(WebSocket.prototype, 'onmessage', { configurable: true, get() { return d.get.call(this); }, set(fn) { d.set.call(this, fn && function (e) { let f = null; try { f = JSON.parse(e.data); } catch {} if (f?.type === 'subscribed' && f.channel === 'chat' && !window.__ready) { window.__ready = true; window.__said.then(() => { window.__readyAfterSaid = true; fn.call(this, e); }); return; } return fn.call(this, e); }); } }); }"
+    let page = chrome.open_with_script(api.site_url(name, "__signin?return=/"), "${history_overlaps_hooks(1, false)}$gate")?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    let ready_after = fragment.e2e.lanes.chat.shows(mut chrome, page, "window.__readyAfterSaid === true")
+    let came = fragment.e2e.lanes.chat.shows(mut chrome, page, "$near && $quiet")
+    s.ok(
+        "a read of work that failed and was said before the chat was ready: ready, the page reads it again by itself (no Try again pressed), and the work comes in",
+        ready_after && came,
+        js.obj([
+            ("readyAfterSaid", js.of(ready_after)),
+            ("seen", js.of(chrome.eval(page, "({ near: $near, history: $history, said: document.getElementById('history-status').textContent })")?)),
+        ]),
+    )
+    chrome.close(page)?
+
+}
+
+priv fn blocks_fixture_body(kind: str, i: u64) -> std.json.Value {
+    if kind == "m" { js.obj([("text", js.of("Line $i"))]) } else { js.obj([("kind", js.text("prompt_response")), ("prompt", js.of("p$i")), ("option", js.text("c0"))]) }
+}
+
+/// A chat of messages and card answers (`prompt_response`, records a page
+/// reads and never shows) in blocks, posted in order: `("m", n)` n messages,
+/// `("r", n)` n answers.
+priv fn blocks_fixture(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, label: str, plan: [(str, u64)]) -> str needs { e2e.All } fails { base.Oops } {
+    let name = s.named(api, owner, label)?
+    let made = api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("chat"))]))?
+    if !(made.status == 200) { fail base.oops("making $label: $made") }
+    s.owned(made.body, owner)?
+    let me = api.identity(owner)?
+    let at: u64 = 0
+    for (kind, n) in plan {
+        fill(api, name, me, "chat", seq.range(at, at + n).map({ i => ("b$i", blocks_fixture_body(kind, i)) }))?
+        at += n
+    }
+    name
+}
+
+priv fn history_cursor_has(seq: u32) -> str {
+    "!!document.querySelector('.msg[data-seq=\"$seq\"]')"
+}
+
+// the top (or the bottom) reached again and again until `until`, a page each time
+priv fn history_cursor_walk(mut chrome: fragment.e2e.browser.Browser, page: fragment.e2e.browser.Page, top: bool, until: str) -> bool needs { e2e.All } fails { base.Oops } {
+    for _ in 0..20 {
+        if chrome.eval(page, until)? == js.yes(true) {
+            return true
+        }
+        let before = chrome.eval(page, "[...document.querySelectorAll('.msg[data-seq]')].map((m) => m.dataset.seq).join()")?
+        chrome.eval(page, if top { "(() => { document.getElementById('scroll').scrollTop = 0; return true; })()" } else { "(() => { const s = document.getElementById('scroll'); s.scrollTop = s.scrollHeight; return true; })()" })?
+        let moved = "[...document.querySelectorAll('.msg[data-seq]')].map((m) => m.dataset.seq).join() !== ${std.json.encode(before)} || ($until)"
+        if !fragment.e2e.lanes.chat.shows(mut chrome, page, moved) {
+            return false
+        }
+    }
+    chrome.eval(page, until)? == js.yes(true)
+}
+
+/// The backward cursor goes by each page read, not by what of it is shown
+/// (Alex's review of #1078): records a page reads and never shows (card
+/// answers), seen already, never hold it. Valid:
+/// - Jump to latest onto a page of seen answers and one message, then up:
+///   the chat's start is reached;
+/// - then down to the end (the window letting its oldest go, seen answers
+///   just before what it keeps), then up again: the start again;
+/// - Jump to latest onto a page of seen answers alone: older messages are
+///   read, not the history said done.
+pub fn history_cursor(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, session: str, mut chrome: fragment.e2e.browser.Browser) needs { e2e.All } fails { base.Oops } {
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let count = "document.querySelectorAll('.msg.user').length"
+    let window = "document.getElementById('scroll').dataset.window"
+    let history = "document.getElementById('scroll').dataset.history"
+
+    // messages 1–600, answers 601–700, messages 701–1300, answers 1301–1400, message 1401
+    let name = blocks_fixture(mut s, api, owner, "chat-cursor", [("m", 600), ("r", 100), ("m", 600), ("r", 100), ("m", 1)])?
+    // the first read of the page above held until `__letAbove()`: one
+    // message on screen leaves the sentinel in view, so the watch reads
+    // that page at once, and the newest page alone shows only while it is
+    // out (run 42415338635: 31 ms, under the 100 ms a wait looks again)
+    let hold_above = "if (window === window.top) { window.__heldAbove = false; let go; const gate = new Promise((r) => { go = r; }); window.__letAbove = () => go(); const real = window.fetch.bind(window); window.fetch = async (url, o) => { const u = String(url); if (!window.__heldAbove && u.includes('__channel/chat') && u.includes('before=')) { window.__heldAbove = true; await gate; } return real(url, o); }; }"
+    let page = chrome.open_with_script(api.site_url(name, "__signin?return=/"), hold_above)?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    if !(fragment.e2e.lanes.chat.shows(mut chrome, page, "$count === 1 && ${history_cursor_has(1401)} && document.getElementById('scroll').dataset.watching === '1' && window.__heldAbove === true")) { fail base.oops("the cursor chat opens on its newest page") }
+    chrome.eval(page, "(window.__letAbove(), true)")?
+    let up = history_cursor_walk(mut chrome, page, true, "$window === 'up'")?
+    chrome.click(page, "#latest")?
+    // (one message after the reset: the sentinel, in view, reads on at once)
+    let reset = fragment.e2e.lanes.chat.shows(mut chrome, page, "$window === 'live' && ${history_cursor_has(1401)}")
+    let start = history_cursor_walk(mut chrome, page, true, "${history_cursor_has(1)} && $history === 'done'")?
+    s.ok(
+        "Jump to latest onto a page of seen answers and one message, then up: the chat's start is reached",
+        up && reset && start,
+        js.obj([
+            ("up", js.of(up)),
+            ("reset", js.of(reset)),
+            ("start", js.of(start)),
+            ("history", js.of(chrome.eval(page, history)?)),
+            ("first", js.of(chrome.eval(page, "document.querySelector('.msg[data-seq]')?.dataset.seq")?)),
+        ]),
+    )
+    let end = history_cursor_walk(mut chrome, page, false, "$window === 'live' && ${history_cursor_has(1401)}")?
+    let evicted = chrome.eval(page, "!${history_cursor_has(600)}")?
+    let again = history_cursor_walk(mut chrome, page, true, "${history_cursor_has(1)} && $history === 'done'")?
+    s.ok(
+        "then down to the end (its oldest let go, seen answers just before what it keeps), then up again: the start again",
+        end && js.of(evicted) == js.yes(true) && again,
+        js.obj([
+            ("end", js.of(end)),
+            ("evicted", js.of(evicted)),
+            ("again", js.of(again)),
+            ("first", js.of(chrome.eval(page, "document.querySelector('.msg[data-seq]')?.dataset.seq")?)),
+        ]),
+    )
+    chrome.close(page)?
+
+    // messages 1–650, answers 651–750: the newest page holds answers alone
+    let name = blocks_fixture(mut s, api, owner, "chat-cursor-answers", [("m", 650), ("r", 100)])?
+    let page = chrome.open(api.site_url(name, "__signin?return=/"))?
+    fragment.e2e.lanes.chat.fit(mut chrome, page, 1280, 860, false)?
+    let up = history_cursor_walk(mut chrome, page, true, "$window === 'up'")?
+    chrome.click(page, "#latest")?
+    let read = fragment.e2e.lanes.chat.shows(mut chrome, page, "$window === 'live' && $count > 0 && $history !== 'done'") || fragment.e2e.lanes.chat.shows(mut chrome, page, "$count > 0")
+    s.ok(
+        "Jump to latest onto a page of seen answers alone: older messages are read, the history not said done",
+        up && read,
+        js.obj([
+            ("up", js.of(up)),
+            ("count", js.of(chrome.eval(page, count)?)),
+            ("history", js.of(chrome.eval(page, history)?)),
+        ]),
+    )
+    chrome.close(page)?
+
+}

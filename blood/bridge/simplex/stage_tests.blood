@@ -1,0 +1,218 @@
+namespace fragment.bridge.simplex.stage
+
+/// A zip of `files` (stored, or deflated), its directory's records in
+/// zip64's form when `zip64` (as the mover writes one): the shapes
+/// `take_aside` reads, made here so each is tested.
+pub fn zip(files: [(str, Vec<u8>)], deflate: bool, zip64: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let central: Vec<u8> = []
+    for (name, data) in files {
+        let crc = std.hash.crc32(data)
+        let packed = if deflate { fragment.formats.flate.deflate(data, fragment.formats.flate.DEFAULT) } else { data.clone() }
+        let at = out.len()
+        let method: u16 = if deflate { 8 } else { 0 }
+        out.push_bytes(le32(0x0403_4b50))
+        out.push_bytes([45, 0, 0, 0])
+        out.push_bytes(le16(method))
+        out.push_bytes([0, 0, 0, 0])
+        out.push_bytes(le32(crc))
+        out.push_bytes(le32(packed.len().to_u32()))
+        out.push_bytes(le32(data.len().to_u32()))
+        out.push_bytes(le16(name.len().to_u16()))
+        out.push_bytes(le16(0))
+        out.push_bytes(std.bytes.of_str(name))
+        out.push_bytes(packed)
+        let extra: Vec<u8> = []
+        if zip64 {
+            extra.push_bytes([1, 0, 24, 0])
+            for v in [data.len(), packed.len(), at] {
+                extra.push_bytes(le64(v))
+            }
+        }
+        central.push_bytes(le32(0x0201_4b50))
+        central.push_bytes([45, 3, 45, 0, 0, 0])
+        central.push_bytes(le16(method))
+        central.push_bytes([0, 0, 0, 0])
+        central.push_bytes(le32(crc))
+        central.push_bytes(le32(big(zip64, packed.len())))
+        central.push_bytes(le32(big(zip64, data.len())))
+        central.push_bytes(le16(name.len().to_u16()))
+        central.push_bytes(le16(extra.len().to_u16()))
+        central.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        central.push_bytes(le32(big(zip64, at)))
+        central.push_bytes(std.bytes.of_str(name))
+        central.push_bytes(extra)
+    }
+    let (dir_at, dir_len, n) = (out.len(), central.len(), files.len())
+    out.push_bytes(central)
+    if zip64 {
+        let rec = out.len()
+        out.push_bytes(le32(0x0606_4b50))
+        out.push_bytes(le64(44))
+        out.push_bytes([45, 3, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        for v in [n, n, dir_len, dir_at] {
+            out.push_bytes(le64(v))
+        }
+        out.push_bytes(le32(0x0706_4b50))
+        out.push_bytes(le32(0))
+        out.push_bytes(le64(rec))
+        out.push_bytes(le32(1))
+    }
+    out.push_bytes(le32(0x0605_4b50))
+    out.push_bytes([0, 0, 0, 0])
+    let count: u16 = if zip64 { 0xFFFF } else { n.to_u16() }
+    out.push_bytes(le16(count))
+    out.push_bytes(le16(count))
+    out.push_bytes(le32(big(zip64, dir_len)))
+    out.push_bytes(le32(big(zip64, dir_at)))
+    out.push_bytes(le16(0))
+    out
+}
+
+/// A size as its directory's record has it: zip64's elsewhere.
+priv fn big(zip64: bool, v: u64) -> u32 {
+    if zip64 { 0xFFFF_FFFF } else { v.to_u32() }
+}
+
+priv fn le16(v: u16) -> Vec<u8> {
+    [(v & 0xff).to_u8(), (v >> 8).to_u8()]
+}
+
+priv fn le32(v: u32) -> Vec<u8> {
+    let out = le16((v & 0xffff).to_u16())
+    out.push_bytes(le16((v >> 16).to_u16()))
+    out
+}
+
+priv fn le64(v: u64) -> Vec<u8> {
+    let out = le32((v & 0xffff_ffff).to_u32())
+    out.push_bytes(le32((v >> 32).to_u32()))
+    out
+}
+
+/// The directory's entries of `z`, read as `take_aside` reads them.
+priv fn listed(z: [u8]) -> Vec<Entry> {
+    let tail = z[z.len().saturating_sub(TAIL_BYTES)..]
+    let d = match base.sure((try end_of(tail)), "an end") {
+        .Ok(d) => d,
+        .Err(rec) => base.sure((try zip64_directory(z[rec..])), "zip64's record"),
+    }
+    let (e, used) = base.sure((try entries(z[d.offset..d.offset + d.size])), "entries")
+    assert used == d.size // every entry read
+    e
+}
+
+priv fn db(n: u64) -> Vec<u8> {
+    let v = SQLITE[..].to_vec()
+    for i in seq.range(0, n) {
+        v.push((i % 251).to_u8())
+    }
+    v
+}
+
+/// Those files beside one of the agent's own, as a zip lists them.
+priv fn three(extra: [(str, Vec<u8>)]) -> Vec<Entry> {
+    let f: Vec<(str, Vec<u8>)> = [("workspace/a", b"x".to_vec())]
+    for x in extra {
+        f.push(x.clone())
+    }
+    listed(zip(f, true, true))
+}
+
+/// Goal: the move's routine names its stage, read back exactly; any
+/// other text, or a stage of another grammar, names none.
+test "the routine names its stage" {
+    // fragment_core::migrations::routine_text's and repair_routine_text's words
+    let routine = "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage u_0a-9Z.p1.2."
+    assert of_routine(routine) == .Some("u_0a-9Z.p1.2")
+    let repair = "$routine This is a retry of a finished upgrade: load and read the current import-agent-home skill."
+    assert of_routine(repair) == .Some("u_0a-9Z.p1.2")
+    for not in [
+        "remind me to water the basil",
+        "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage ../x.p1.1.",
+        "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage a.p3.1.",
+        "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage a.p1.01.",
+        "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage a.p1.1 extra",
+        "Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage a.p1.1.extra",
+    ] {
+        assert of_routine(not) == .None // {not}
+    }
+    assert stage_ok("abc.p2.10") && !stage_ok("abc.p1.0") && !stage_ok("p1.1") && !stage_ok("${std.text.repeat("a", 65)}.p1.1")
+}
+
+/// Goal: a zip's directory is read as the mover writes it (zip64, its
+/// sizes and offsets in the extra field) and as a plain zip; an entry
+/// cut off at a read's end waits for the next read.
+test "a zips directory reads in either form" {
+    let files: Vec<(str, Vec<u8>)> = [("workspace/a.txt", b"hello".to_vec()), (CHAT, db(1_000)), (OWNER, b"{\"contact\":3}".to_vec())]
+    for zip64 in [false, true] {
+        for deflate in [false, true] {
+            let z = zip(files, deflate, zip64)
+            let e = listed(z)
+            assert seq.map(e, { x => x.name.clone() }) == ["workspace/a.txt", CHAT, OWNER]
+            assert (e[1].size, e[1].method) == (1_016, if deflate { 8 } else { 0 })
+            assert z[e[0].at..e[0].at + 4] == le32(0x0403_4b50)[..] // its local header
+        }
+    }
+    let z = zip(files, false, true)
+    let tail = z[z.len() - std.num.min(TAIL_BYTES, z.len())..]
+    let rec = base.refusal(end_of(tail)?) // zip64's
+    let d = zip64_directory(z[rec..])?
+    let whole = z[d.offset..d.offset + d.size]
+    let (first, used) = entries(whole[..whole.len() - 3])?
+    assert first.len() == 2 // the third, cut off, waits
+    let (rest, _) = entries(whole[used..])?
+    assert rest[0].name == OWNER
+    assert (try end_of(b"not a zip at all, not even close")).is_err()
+}
+
+/// Goal (the contract): only the three files whole are an identity; a
+/// stage of none is no identity; a journal, a missing file, an
+/// encrypted or oversize one, or an owner of another shape is refused.
+test "only the contracts three files are an identity" {
+    let (chat, agent) = (db(10), db(20))
+    let ok = three([(CHAT, chat.clone()), (AGENT, agent.clone()), (OWNER, b"{\"contact\":3}".to_vec())])
+    let list = simplex_entries(ok)?
+    assert list is .Some(l) && l.len() == 3 && l[0].name == CHAT && l[1].name == AGENT && l[2].name == OWNER
+    assert simplex_entries(three([]))? == .None // no SimpleX: nothing to keep
+    assert (try simplex_entries(three([(CHAT, chat.clone()), (AGENT, agent.clone())]))) is .Err(.Invalid(_)) // no owner
+    assert (try simplex_entries(three([(CHAT, chat.clone()), (AGENT, agent.clone()), (OWNER, b"{}".to_vec()), (".finite-stage/simplex/chat.db-wal", b"w".to_vec())]))) is .Err(.Invalid(_)) // a journal
+    let enc = three([(CHAT, chat.clone()), (AGENT, agent.clone()), (OWNER, b"{}".to_vec())])
+    enc[1].encrypted = true
+    assert (try simplex_entries(enc)).is_err() // encrypted
+    let big = three([(CHAT, chat.clone()), (AGENT, agent.clone()), (OWNER, b"{}".to_vec())])
+    big[2].size = DB_BYTES_MAX + 1
+    assert (try simplex_entries(big)).is_err() // too large
+    assert (try owner_of(b"{\"contact\":3}")) == .Ok(3)
+    for bad in ["{\"contact\":0}", "{\"contact\":\"3\"}", "{\"contact\":3,\"also\":4}", "[3]", ""] {
+        assert (try owner_of(std.bytes.of_str(bad))).is_err() // {bad}
+    }
+}
+
+/// Goal: a set-aside is pending until its ready mark, which only a
+/// whole identity has; placing it makes the core's databases, its
+/// copy kept until it is forgotten.
+test "a staged identity is kept then placed" {
+    provide { bridge.Host } {
+        let root = paths.join(os.temp_dir(), "simplex-stage-${os.pid()}")
+        let dir = paths.join(root, "juniper--k3x9")
+        let _ = try files.remove_dir_all(dir)
+        begin(dir, "old1.p1.1")?
+        assert files.metadata(paths.join(dir, STAGED_DIR))?.mode & 0o777 == 0o700
+        assert pending(dir) == .Some("old1.p1.1") && ready(dir) == .None
+        files.write(paths.join(dir, "staged/sx_chat.db"), db(5))?
+        files.write(paths.join(dir, "staged/sx_agent.db"), db(6))?
+        write_whole(paths.join(dir, "staged/ready.json"), b"{\"stage\":\"old1.p1.1\",\"owner\":3}")?
+        assert ready(dir) == .Some(Staged { stage: "old1.p1.1", owner: 3 })
+        assert pending(dir) == .None
+        files.write(paths.join(dir, "sx_chat.db-wal"), b"an old core's")?
+        place(dir)?
+        assert files.read(paths.join(dir, "sx_chat.db"))? == db(5)
+        assert files.read(paths.join(dir, "sx_agent.db"))? == db(6)
+        assert !files.exists(paths.join(dir, "sx_chat.db-wal")) // no journal of the core before
+        assert ready(dir).is_some() // the staged copy stays until the adoption is done
+        forget(dir)
+        assert ready(dir) == .None && pending(dir) == .None
+        let _ = try files.remove_dir_all(root)
+    }
+}

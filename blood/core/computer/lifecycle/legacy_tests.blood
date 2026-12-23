@@ -1,0 +1,107 @@
+namespace fragment.core.computer.lifecycle.legacy
+
+/// Lifecycles stored before FIN-395 C (master at abe084109, its own
+/// code: a start, its owner's restart as it saves, the start that restart
+/// owed, that start failing on one R2 502, and the computer that then
+/// won't wake), as this release may still find them in a computer's
+/// storage.
+priv const OLD: [(str, str); 5] = [
+    ("starting", r#"{"phase":{"phase":"starting","generation":1,"since_ms":1800000000000},"generation":1,"keepalives":0,"tabs":0,"held_until_ms":1800001200000,"wake_after_sleep":false,"failures":0,"retry_at_ms":null,"failed_ms":0,"always_on":false,"metered_to_ms":0,"ready":false,"fell_back":false,"saving":null,"owner_sleep":false,"save_due_ms":null,"busy_since_ms":null,"save_asked_ms":0,"save_seq":0,"save_failures":0,"unsaved_since_ms":null,"restore_fallbacks":0,"restarting":false,"failing":null,"unmetered":null,"worked_ms":0,"kept_ms":0}"#),
+    ("restart_sleeping", r#"{"phase":{"phase":"sleeping","generation":1,"since_ms":1800000010000},"generation":1,"keepalives":0,"tabs":0,"held_until_ms":1800001210000,"wake_after_sleep":true,"failures":0,"retry_at_ms":null,"failed_ms":0,"always_on":false,"metered_to_ms":1800000003000,"ready":true,"fell_back":false,"saving":{"step":"hold","since_ms":1800000010000},"owner_sleep":true,"save_due_ms":null,"busy_since_ms":null,"save_asked_ms":1800000010000,"save_seq":0,"save_failures":0,"unsaved_since_ms":null,"restore_fallbacks":0,"restarting":true,"failing":null,"unmetered":null,"worked_ms":0,"kept_ms":1800000003000}"#),
+    ("asleep_owed", r#"{"phase":{"phase":"asleep"},"generation":1,"keepalives":0,"tabs":0,"held_until_ms":1800001210000,"wake_after_sleep":true,"failures":0,"retry_at_ms":1800000015000,"failed_ms":0,"always_on":false,"metered_to_ms":1800000015000,"ready":false,"fell_back":false,"saving":null,"owner_sleep":false,"save_due_ms":null,"busy_since_ms":null,"save_asked_ms":1800000010000,"save_seq":1,"save_failures":0,"unsaved_since_ms":null,"restore_fallbacks":0,"restarting":false,"failing":null,"unmetered":null,"worked_ms":0,"kept_ms":1800000010000}"#),
+    ("asleep_retry", r#"{"phase":{"phase":"asleep"},"generation":2,"keepalives":0,"tabs":0,"held_until_ms":1800001210000,"wake_after_sleep":false,"failures":1,"retry_at_ms":1800000021000,"failed_ms":0,"always_on":false,"metered_to_ms":1800000015000,"ready":false,"fell_back":false,"saving":null,"owner_sleep":false,"save_due_ms":null,"busy_since_ms":null,"save_asked_ms":1800000010000,"save_seq":1,"save_failures":0,"unsaved_since_ms":null,"restore_fallbacks":0,"restarting":false,"failing":null,"unmetered":null,"worked_ms":0,"kept_ms":1800000010000}"#),
+    ("failed", r#"{"phase":{"phase":"failed","why":"restore '/data': gateway rejected the range download with HTTP 502"},"generation":4,"keepalives":0,"tabs":0,"held_until_ms":1800001210000,"wake_after_sleep":false,"failures":3,"retry_at_ms":null,"failed_ms":1800000033000,"always_on":false,"metered_to_ms":1800000015000,"ready":false,"fell_back":false,"saving":null,"owner_sleep":false,"save_due_ms":null,"busy_since_ms":null,"save_asked_ms":1800000010000,"save_seq":1,"save_failures":0,"unsaved_since_ms":null,"restore_fallbacks":0,"restarting":false,"failing":null,"unmetered":null,"worked_ms":0,"kept_ms":1800000010000}"#),
+]
+
+priv fn old(name: str) -> fragment.core.computer.lifecycle.Lifecycle {
+    let (_, text) = base.must(seq.find(OLD, { pair => let (n, _) = pair; n == name }), "it is there")
+    let (life, _) = base.sure((try fragment.core.computer.lifecycle.Lifecycle.read(text)), "it reads")
+    life
+}
+
+/// Goal: a lifecycle stored before FIN-395 C reads into its phases,
+/// filled from the flags kept beside them, and says it was (the cell
+/// logs it) where they said anything; written back, it has no flags,
+/// and reads the same, filling nothing. Method: that release's own
+/// stored lifecycles, read here, then written and read again.
+test "a lifecycle stored before fin 395 c reads into its phases" {
+    assert old("starting").phase == fragment.core.computer.lifecycle.Phase.Starting { generation: 1, since_ms: fragment.core.computer.testing.T, destroying: false }
+    assert old("restart_sleeping").phase == fragment.core.computer.lifecycle.Phase.Sleeping { generation: 1, since_ms: fragment.core.computer.testing.T + 10_000, owner: true, restarting: true, owes_start: true }
+    assert old("asleep_owed").phase == fragment.core.computer.lifecycle.Phase.Asleep { retry: .Some(fragment.core.computer.lifecycle.Retry { at_ms: fragment.core.computer.testing.T + 15_000, owed: true }) }
+    assert old("asleep_retry").phase == fragment.core.computer.lifecycle.Phase.Asleep { retry: .Some(fragment.core.computer.lifecycle.Retry { at_ms: fragment.core.computer.testing.T + 21_000, owed: false }) }
+    assert old("asleep_retry").failures == 1 // a count of the wake, kept beside the phases
+    assert (old("failed").phase is .Failed { since_ms, .. } && since_ms == fragment.core.computer.testing.T + 33_000)
+    for (name, text) in OLD {
+        let (life, filled) = fragment.core.computer.lifecycle.Lifecycle.read(text)?
+        assert filled == (name != "starting") // {name}: filled where its flags said anything
+        let ours = shape.of(life)
+        assert ["wake_after_sleep", "retry_at_ms", "failed_ms", "owner_sleep", "restarting"].all({ k => ours.get_view(k).is_none() }) // {name}: no flags written: {ours}
+        assert fragment.core.computer.lifecycle.Lifecycle.read(ours.encode())? == (life, false) // {name}: read back the same, nothing filled
+    }
+}
+
+/// Goal: a computer stored before FIN-395 C goes on as it would have,
+/// in each phase that carried its flags: its owner's restart as
+/// it saves (a restart's end, its start owed), the start that restart
+/// owed (made though nothing holds it now), a failed start's retry
+/// (made only while wanted), a computer that won't wake (its half hour
+/// counted from when it gave up), and a start. Method: the simulation's
+/// own steps, from each stored lifecycle.
+test "a computer stored before fin 395 c goes on as it would have" {
+    // its owner's restart, as it holds: saved, stopped, its start owed
+    let l = old("restart_sleeping")
+    let (_, _, seq) = fragment.core.computer.testing.save_asked(l.apply(fragment.core.computer.lifecycle.event.Event.Held { generation: 1, held: true }, fragment.core.computer.testing.T + 10_500))
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Saved { generation: 1, seq }, fragment.core.computer.testing.T + 12_000).actions == [fragment.core.computer.lifecycle.event.Action.Stop { generation: 1, saved: true }]
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.Asleep { generation: 1 }, fragment.core.computer.testing.T + 15_000)
+    assert (s.ended is .Some(e) && e.restart) // a restart's end: {s:?}
+    assert fragment.core.computer.testing.owed(mut l, s, fragment.core.computer.testing.T + 15_000).actions == [fragment.core.computer.lifecycle.event.Action.Start { generation: 2 }]
+    // the start that restart owed, long after anything held it: made
+    let l = old("asleep_owed")
+    let late = fragment.core.computer.testing.T + 2 * fragment.core.computer.limits.IDLE_MS
+    assert l.start_due(late) && l.starting(late)
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Alarm, late).actions == [fragment.core.computer.lifecycle.event.Action.Start { generation: 2 }]
+    // a failed start's retry: while held, made; once nothing wants it, let go
+    let held = old("asleep_retry")
+    assert held.apply(fragment.core.computer.lifecycle.event.Event.Alarm, fragment.core.computer.testing.T + 21_000).actions == [fragment.core.computer.lifecycle.event.Action.Start { generation: 3 }]
+    assert held.failures == 1 // the strike it had
+    let idle = old("asleep_retry")
+    assert idle.apply(fragment.core.computer.lifecycle.event.Event.Alarm, late).actions.is_empty()
+    assert idle.phase == fragment.core.computer.lifecycle.Phase.ASLEEP
+    // won't wake: a record within its half hour is refused, after it tries once
+    let l = old("failed")
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Record }, fragment.core.computer.testing.T + 33_000 + fragment.core.computer.limits.WONT_WAKE_RETRY_MS - 1).refused.is_some()
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Wake { why: fragment.core.computer.lifecycle.event.Wake.Record }, fragment.core.computer.testing.T + 33_000 + fragment.core.computer.limits.WONT_WAKE_RETRY_MS).actions == [fragment.core.computer.lifecycle.event.Action.Start { generation: 5 }]
+    assert l.failures == fragment.core.computer.limits.STARTS_FAILED_MAX - 1 // its last strike
+    // a start: it fails, and its own destroy's exit is no crash
+    let l = old("starting")
+    l.apply(fragment.core.computer.lifecycle.event.Event.StartFailing { generation: 1 }, fragment.core.computer.testing.T + 2_000)
+    assert l.apply(fragment.core.computer.lifecycle.event.Event.Exited { generation: 1, no_room: false }, fragment.core.computer.testing.T + 2_100).actions.is_empty()
+    assert l.failures == 0 // no strike for its own destroy
+    let s = l.apply(fragment.core.computer.lifecycle.event.Event.RestoreFailed { generation: 1, why: "an archive gone", older: true }, fragment.core.computer.testing.T + 2_200)
+    assert (l.failures, s.alarm_ms) == (0, .Some(fragment.core.computer.testing.T + 2_200)) // a fallback to an older save: no strike, at once
+}
+
+/// Goal (#1284's review): a sleep stored before FIN-395 C that outlived
+/// its alarms keeps what its stop owes: before it, a takeover that
+/// failed used up its alarm without a write or another alarm, so such a
+/// row can wait for days with its stop under way. Its owner's restart
+/// ends as one and starts again; a wake heard as it went starts it
+/// again, though nothing holds it now. Method: that release's rows,
+/// their stop under way, and the container's end heard days later.
+test "a sleep stored before fin 395 c keeps its restart and its owed start" {
+    let restart = r#"{"phase":{"phase":"sleeping","generation":1,"since_ms":1800000010000},"generation":1,"keepalives":0,"tabs":0,"held_until_ms":1800001210000,"wake_after_sleep":true,"failures":0,"retry_at_ms":null,"failed_ms":0,"always_on":false,"metered_to_ms":1800000003000,"ready":true,"fell_back":false,"saving":{"step":"stop","since_ms":1800000012000,"saved":true},"owner_sleep":true,"save_due_ms":null,"busy_since_ms":null,"save_asked_ms":1800000010000,"save_seq":1,"save_failures":0,"unsaved_since_ms":null,"restore_fallbacks":0,"restarting":true,"failing":null,"unmetered":null,"worked_ms":0,"kept_ms":1800000010000}"#
+    let woken: std.json.Value = {
+        let v: std.json.Value = shape.decode(restart)?
+        js.put(mut v, "owner_sleep", js.yes(false))
+        js.put(mut v, "restarting", js.yes(false))
+        v
+    }
+    let late = fragment.core.computer.testing.T + 3 * 24 * 3_600_000
+    for (text, its_restart) in [("$restart", true), (woken.encode(), false)] {
+        let (l, filled) = fragment.core.computer.lifecycle.Lifecycle.read(text)?
+        assert filled // {text}
+        let s = l.apply(fragment.core.computer.lifecycle.event.Event.Asleep { generation: 1 }, late)
+        assert (s.ended is .Some(e) && e.restart == its_restart && e.saved) // its end (restart {its_restart}): {s:?}
+        assert fragment.core.computer.testing.owed(mut l, s, late).actions == [fragment.core.computer.lifecycle.event.Action.Start { generation: 2 }] // its owed start (restart {its_restart})
+    }
+}

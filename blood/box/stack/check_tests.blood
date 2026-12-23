@@ -1,0 +1,144 @@
+/// What `check` says: each machine of the engine's, and what the engine's
+/// own config must hold.
+namespace fragment.box.stack
+
+/// Goal: `check` and `run` say each machine a placer runs computers on
+/// (sandcastle's `placer.engines`): valid, one up with its room and
+/// what is placed there; invalid, one that doesn't answer, or never
+/// has (a wrong secret), or is gone, as a warning with the placer's
+/// reason; an engine of one machine, or a health missing its numbers,
+/// says what it knows and no more; one with no placer, a warning.
+test "check says each machine" {
+    provide { task.Host } {
+        let health = json_of(r#"{ "placer": { "gone_after_s": 600, "engines": [
+            { "id": "studio-a", "where": "local", "reach": "up", "memory_mib": 12288, "memory_mib_max": 106496, "placed": 2, "error": null },
+            { "id": "studio-b", "where": "node", "reach": "unreachable", "memory_mib": 6144, "memory_mib_max": 106496, "placed": 1, "error": "connect: Connection refused" },
+            { "id": "studio-c", "where": "node", "reach": "up", "placed": 0 },
+            { "id": "studio-d", "where": "node", "reach": "gone", "placed": 0, "error": "timed out" },
+            { "id": "studio-e", "where": "node", "reach": "unknown", "placed": 0 },
+            { "id": "studio-f", "where": "node", "reach": "unknown", "placed": 0, "error": "401: unauthorized" }
+        ] } }"#)
+        let lines = machines(health)
+        assert lines[0] == "machine studio-a (this Mac): up, 92 GB of 104 GB free for computers, 2 computers placed there"
+        assert lines[1] == "warning: machine studio-b (over the tailnet) doesn't answer (connect: Connection refused). No computer starts there, and the 1 computer placed there waits for it; after 600 s without an answer, it starts on another machine at the next wake (see troubleshoot.md, \"A Mac you added doesn't answer\")"
+        assert lines[2] == "machine studio-c (over the tailnet): up, its room for computers unknown, 0 computers placed there"
+        holds(lines[3].starts_with("warning: machine studio-d (over the tailnet) hasn't answered for too long (timed out). The computers placed there start on another machine"), lines[3])
+        assert lines[4] == "machine studio-e (over the tailnet): not asked yet"
+        holds(lines[5].starts_with("warning: machine studio-f (over the tailnet) doesn't answer (401: unauthorized). No computer starts there, and the 0 computers placed there wait"), lines[5])
+        assert lines.len() == 6
+        assert machines(json_of(r#"{ "vms": 0, "memory_mib_max": 6144 }"#)).is_empty() // one machine's engine: nothing more
+        // (not in the Rust's test: found beside it, a machine out of reach with no reason said)
+        assert machines(json_of(r#"{ "placer": { "engines": [{ "id": "b", "where": "node", "reach": "unreachable", "error": null }] } }"#)) == ["machine b (over the tailnet): not asked yet"]
+        // what check says of each answer: the machines; a warning for an
+        // engine with no placer, naming the step that adds it (one that
+        // doesn't answer fails the check: `check`'s `?`)
+        let root = scratch()
+        let config = a_config(root)
+        assert engine_lines(config, .Some(health)).len() == 6
+        let w = engine_lines(config, .Some(json_of(r#"{ "vms": 0 }"#)))
+        assert w.len() == 1
+        holds(w[0].starts_with("warning: the engine at ") && w[0].contains("no placer") && w[0].contains("install.md Step 4"), w[0])
+        assert engine_lines(config, .None).is_empty()
+        files.remove_dir_all(root)?
+    }
+}
+
+/// What the engine's config at `engine` is refused for.
+priv fn unfit(config: fragment.box.config.Config, release: fragment.box.release.Release, engine: str) -> str needs { task.All } {
+    match (try engine_settings(config, release, engine)) {
+        .Ok(_) => base.broken("taken, where it is refused"),
+        .Err(e) => e.says,
+    }
+}
+
+/// Goal: `check` refuses an engine config the box can't run on: one
+/// it can't read, one with no front door (computers couldn't reach the
+/// box's names), or one with no list when the release names images to
+/// trust, as sandcastle's own guide writes it at an engine upgrade.
+/// Valid: both settings there, the list's path returned. No list needed
+/// when the release names no image, or the config runs another; a front
+/// door always.
+test "check refuses an engine without its front door or list" {
+    provide { task.Host } {
+        let root = scratch()
+        let config = a_config(root)
+        let rel = a_release(root)
+        rel.manifest.trusted_images = ["sha256:${std.text.repeat("e", 64)}"]
+        let (engine, list) = (paths.join(root, "engine.json"), paths.join(root, "release-images.json"))
+        let e = unfit(config, rel, engine)
+        holds(e.contains("could not be read") && e.contains("install.md Step 4") && !e.contains("chmod"), "missing: $e")
+        wrote(engine, "{")
+        let e = unfit(config, rel, engine)
+        holds(e.contains("is not JSON") && !e.contains("chmod"), e)
+        // unreadable to this user (unless the tests run as root, who reads anything)
+        moded(engine, 0o000)
+        if (try files.read(engine)).is_err() {
+            let e = unfit(config, rel, engine)
+            holds(e.contains("could not be read") && e.contains("sudo chmod 0644 $engine"), "unreadable: $e")
+        }
+        moded(engine, 0o644)
+        let front_door = json_of(r#"{ "hosts": ["chat.example.net"], "ports": { "443": "127.0.0.1:8443" } }"#)
+        // sandcastle's guide's own config: neither
+        wrote(engine, r#"{"memory_mib_max": 8192, "pull": true}"#)
+        let e = unfit(config, rel, engine)
+        holds(e.contains("names no \"front_door\"") && e.contains("can't reach chat.example.net") && e.contains("*.${config.fragments}"), e)
+        wrote(engine, js.obj([("trusted_images", js.text(list)), ("front_door", .Null)]).encode())
+        assert unfit(config, rel, engine).contains("names no \"front_door\"")
+        // one the engine would refuse at its next start
+        for door in ["{}", r#"{ "hosts": [], "ports": { "443": "127.0.0.1:8443" } }"#, r#"{ "hosts": ["chat.example.net"] }"#] {
+            wrote(engine, js.obj([("trusted_images", js.text(list)), ("front_door", json_of(door))]).encode())
+            holds(unfit(config, rel, engine).contains("names no \"front_door\""), door)
+        }
+        wrote(engine, js.obj([("front_door", front_door.clone())]).encode())
+        let e = unfit(config, rel, engine)
+        holds(e.contains("names no \"trusted_images\"") && e.contains("nested VM"), e)
+        wrote(engine, js.obj([("front_door", front_door.clone()), ("trusted_images", js.of(7i64))]).encode())
+        assert unfit(config, rel, engine).contains("names no \"trusted_images\"")
+        // both: the list is the one the engine names
+        wrote(engine, js.obj([("front_door", front_door.clone()), ("trusted_images", js.text(list))]).encode())
+        assert engine_settings(config, rel, engine)? == .Some(list.clone())
+        // no list needed: another image runs, or the release names none
+        wrote(engine, js.obj([("front_door", front_door.clone())]).encode())
+        config.computer_image = .Some("celld-image:${std.text.repeat("c", 64)}")
+        assert engine_settings(config, rel, engine)?.is_none()
+        config.computer_image = .None
+        rel.manifest.trusted_images = []
+        assert engine_settings(config, rel, engine)?.is_none()
+        // a front door still
+        wrote(engine, "{}")
+        assert unfit(config, rel, engine).contains("names no \"front_door\"")
+        files.remove_dir_all(root)?
+    }
+}
+
+/// Goal: `check` warns when the engine would build the release's
+/// image in a VM: the list it reads is missing, not one it would read,
+/// or names another image. Valid: the list naming the image: no warning
+/// but root's ownership, which a test's own files can't have.
+test "check warns when the engine wont trust the image" {
+    provide { task.Host } {
+        let root = scratch()
+        let rel = a_release(root)
+        let id = "sha256:${std.text.repeat("e", 64)}"
+        rel.manifest.trusted_images = [id.clone()]
+        let list = paths.join(root, "release-images.json")
+        // a list elsewhere than activate's: its rewrite names it
+        let w = trust_warnings(rel, list)
+        assert w.len() == 1
+        holds(w[0].contains("could not be read") && w[0].contains("--trusted-images"), w[0])
+        wrote(list, "{\"images\":[\"sha256:${std.text.repeat("f", 64)}\"]}")
+        let w = trust_warnings(rel, list)
+        holds(w.any({ w => w.contains("does not name this release's image") && w.contains(id) }), std.text.join(w, "\n"))
+        // one entry the engine can't read spoils the whole list for it
+        wrote(list, "{\"images\":[\"$id\",\"fragment-hermes:latest\"]}")
+        assert trust_warnings(rel, list).any({ w => w.contains("not a list of image ids alone") })
+        wrote(list, "{\"images\":[\"$id\"],\"all\":true}")
+        assert trust_warnings(rel, list).any({ w => w.contains("not a list of image ids alone") })
+        wrote(list, "{\"images\":[\"$id\"]}${std.text.repeat(" ", 64 << 10)}")
+        assert trust_warnings(rel, list)[0].contains("past 65536 bytes")
+        wrote(list, "{\"images\":[\"$id\"]}")
+        let w = trust_warnings(rel, list)
+        holds(w.len() == 1 && w[0].contains("not root's"), "only its owner is left: ${std.text.join(w, "\n")}")
+        files.remove_dir_all(root)?
+    }
+}

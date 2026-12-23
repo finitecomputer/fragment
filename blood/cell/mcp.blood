@@ -1,0 +1,170 @@
+/// The platform's MCP server, `POST /mcp` (docs/api.md, "Connecting an
+/// MCP client"): `fragment mcp` with no fragment named, run by the
+/// platform for a client that cannot run the CLI (claude.ai, ChatGPT, any
+/// remote MCP client). Its bearer token (oauth.rs) names a connection: a
+/// key on its person's identity, whose secret the Registry keeps sealed.
+/// Its tools are the platform's (`fragment_core::tools::agent`, the one
+/// mapping), read-only unless its person let it change things, and each
+/// call asks the platform's API as the CLI's does: signed with the
+/// connection's key (NIP-98), and answered here, in this request, by the
+/// same routes. So every check the API makes, it makes, a fragment's role
+/// decides what the key may do there (`permit`), and what it does is that
+/// key's, as a CLI's is.
+///
+/// Streamable HTTP, stateless: each POST a JSON-RPC message, answered with
+/// JSON; no session, and no stream (GET is 405). Any origin may call it:
+/// the token is its one credential, and it reads no cookie.
+namespace fragment.cell.mcp
+
+/// What a read-only connection's caller is told of the tools that change
+/// things.
+priv const ONLY_READS: str = "this connection only reads: connect it again, and let it change your fragments, for those"
+
+/// A refusal's body, as the API answers one: its code and words.
+@derive(std.Json, shape.Serde)
+priv struct Said {
+    priv error: str,
+    priv message: str,
+}
+
+pub fn route(req: worker.Request, env: worker.Env, ctx: worker.Context, cfg: fragment.cell.config.Config) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let platform = cfg.platform()
+    match req.method() {
+        .Options => return preflight()?,
+        .Post => {}
+        _ => {
+            let resp = worker.Response.error("POST a JSON-RPC message here: this server keeps no stream", 405) catch { e => fail e.cell() }
+            resp.headers_mut().set("allow", "POST, OPTIONS") catch { e => fail e.cell() }
+            return fragment.cell.oauth.open(resp)?
+        }
+    }
+    let .Some(token) = bearer(req)? else { return unauthorized(platform, false)? }
+    let connection = match (try fragment.cell.ask_registry<fragment.cell.registry.calls.Connection, fragment.cell.registry.calls.Connected>(env, fragment.cell.registry.calls.Connected { token })) {
+        .Ok(c) => c,
+        .Err(e) if e.code == fragment.proto.ErrorCode.Unauthenticated => return unauthorized(platform, true)?,
+        .Err(e) => fail e,
+    }
+    let body = fragment.cell.read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+    let message = match (try js.parse_bytes(body)) {
+        .Ok(m) => m,
+        .Err(e) => return rpc(400, fragment.core.mcp.failure(std.json.Value.Null, fragment.core.mcp.RpcError.new(fragment.core.mcp.PARSE_ERROR, "a message is JSON: ${js.says(e)}")))?,
+    }
+    let (id, method, params) = match fragment.core.mcp.read(message) {
+        .Request { id, method, params } => (id, method, params),
+        // a notification, or a client's answer: taken, and nothing to say
+        .Quiet => return fragment.cell.oauth.open((worker.Response.empty() catch { e => fail e.cell() }).with_status(202))?,
+        .Refused(answer) => return rpc(400, answer)?,
+    }
+    let result: Result<std.json.Value, fragment.core.mcp.RpcError> = match fragment.core.tools.agent.serve(method, params, connection.write, fragment.cell.PKG_VERSION, ONLY_READS) {
+        .Answered(answer) => answer,
+        .Run(call) => .Ok(match (try run(env, ctx, cfg, platform, connection, call)) {
+            .Ok(text) => fragment.core.mcp.said(text),
+            .Err(e) => fragment.core.mcp.refused(e.says),
+        }),
+    }
+    rpc(200, fragment.core.mcp.answer(id, result))?
+}
+
+/// A browser's preflight, of `/mcp` and the OAuth endpoints it finds: any
+/// origin, with the headers MCP's clients send.
+pub fn preflight() -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let resp = (worker.Response.empty() catch { e => fail e.cell() }).with_status(204)
+    let h = resp.headers_mut()
+    h.set("access-control-allow-origin", "*") catch { e => fail e.cell() }
+    h.set("access-control-allow-methods", "GET, POST, OPTIONS") catch { e => fail e.cell() }
+    h.set("access-control-allow-headers", "authorization, content-type, accept, mcp-protocol-version, mcp-session-id, mcp-method, mcp-name, last-event-id") catch { e => fail e.cell() }
+    h.set("access-control-expose-headers", "www-authenticate, mcp-session-id") catch { e => fail e.cell() }
+    h.set("access-control-max-age", "86400") catch { e => fail e.cell() }
+    resp
+}
+
+/// The bearer token a request carries (RFC 6750, 2.1), if any.
+priv fn bearer(req: worker.Request) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(header) = req.headers().get("authorization") catch { e => fail e.cell() } else { return .None }
+    base.split_once(header, " ").filter({ pair => let (scheme, _) = pair; std.text.eq_ignore_ascii_case(scheme, "bearer") }).map({ move pair => let (_, token) = pair; "${base.trim(token)}" })
+}
+
+/// A 401 that says where a client finds how to connect (RFC 9728, 5.1):
+/// `invalid` when a token came and is no good (expired: the client
+/// refreshes it).
+priv fn unauthorized(platform: str, invalid: bool) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let e = fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "connect first: this server's tokens come from its OAuth (see WWW-Authenticate)")
+    let resp = e.public_response("") catch { e => fail e.cell() }
+    resp.headers_mut().set("www-authenticate", fragment.core.oauth.challenge(platform, invalid)) catch { e => fail e.cell() }
+    fragment.cell.oauth.open(resp)?
+}
+
+priv fn rpc(status: u16, answer: std.json.Value) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.oauth.open(fragment.cell.json_response.json_answer(answer)?.with_status(status))?
+}
+
+/// A tool's call, run as the connection's key: its words, or why it did
+/// not do what it asked (the tool's error, which the model can act on).
+priv fn run(env: worker.Env, ctx: worker.Context, cfg: fragment.cell.config.Config, platform: str, c: fragment.cell.registry.calls.Connection, call: fragment.core.tools.agent.Call) -> str needs { worker.Host } fails { base.Oops } {
+    let keys = (fragment.nip98.Keys.from_secret_hex(c.secret).filter({ k => k.pubkey_hex() == c.key }) ?? {
+        worker.console_error(shape.text(js.obj([("mcp", shape.of(c.key)), ("failed", js.text("its sealed secret is not its key's"))])))
+        fail base.oops("this connection's key could not be read: connect again")
+    })
+    let first = ask(env, ctx, cfg, platform, keys, call.ask()) catch { e => fail base.oops("${e.code}: ${e.words}") }
+    // a fresh id: each call is an action of its own
+    let id = "mcp-${fragment.cell.js.random_hex(8)}"
+    let .Some(then) = call.then(first, id)? else { return call.said(first)? }
+    let last = ask(env, ctx, cfg, platform, keys, then) catch { e => fail base.oops(fragment.core.tools.agent.failed_then(then, .Some(e.code), e.words)) }
+    // it ran: an answer this tool can't read still names its id
+    call.said(last) catch { why => fail base.oops(fragment.core.tools.agent.failed_then(then, .None, why.says)) }
+}
+
+/// One ask of the platform's API, signed with `keys` and answered by the
+/// platform's own routes in this request: a success's bytes, or the
+/// refusal's code and words, as any client of the API is told them.
+priv fn ask(env: worker.Env, ctx: worker.Context, cfg: fragment.cell.config.Config, platform: str, keys: fragment.nip98.Keys, ask: fragment.core.tools.agent.Ask) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.Said } {
+    let (status, bytes) = asked(env, ctx, cfg, platform, keys, ask) catch { e => fail fragment.cell.error.Said { code: code_of(e.code), words: e.public_message() } }
+    if (status >= 200 && status < 300) {
+        return bytes
+    }
+    match (try shape.decode_bytes<Said>(bytes)) {
+        .Ok(said) => fail fragment.cell.error.Said { code: said.error, words: said.message },
+        .Err(_) => fail fragment.cell.error.Said { code: "upstream_failed", words: "the platform answered $status" },
+    }
+}
+
+/// An error code as the API's answers name it.
+priv fn code_of(code: fragment.proto.ErrorCode) -> str {
+    shape.of(code).as_str() ?? ""
+}
+
+priv fn asked(env: worker.Env, ctx: worker.Context, cfg: fragment.cell.config.Config, platform: str, keys: fragment.nip98.Keys, ask: fragment.core.tools.agent.Ask) -> (u16, Vec<u8>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let url = base.url("$platform${ask.path}") catch { e => fail fragment.cell.error.CellError.host("an ask's URL: $e") }
+    let body = match ask.body {
+        .Some(b) => shape.text(b),
+        .None => "",
+    }
+    let method = match ask.method {
+        "GET" => worker.Method.Get,
+        "POST" => worker.Method.Post,
+        other => fail fragment.cell.error.CellError.host("an ask's method $other"),
+    }
+    let headers = worker.Headers.new()
+    headers.set("authorization", keys.header(ask.method, url.text, base.bytes(body), fragment.cell.js.now_ms() / 1000)) catch { e => fail e.cell() }
+    let init = worker.RequestInit.new()
+    if !body.is_empty() {
+        headers.set("content-type", "application/json") catch { e => fail e.cell() }
+        init.with_body(.Some(worker.JsValue.from_str(body)))
+    }
+    init.with_method(method)
+    init.with_headers(headers)
+    let req = worker.Request.new_with_init(url.text, init) catch { e => fail e.cell() }
+    let reference = fragment.cell.error.reference_of(req) catch { e => fail e.cell() }
+    // the platform's own routes, as any request of the API meets them
+    let answered = match (try fragment.cell.platform_answer(req, env, ctx, cfg, url)) {
+        .Ok(resp) => resp,
+        .Err(e) => e.public_response(reference) catch { e => fail e.cell() },
+    }
+    let resp = fragment.cell.error.public_answer(answered, reference) catch { e => fail e.cell() }
+    let status = resp.status_code()
+    let (bytes, cut) = fragment.cell.cs.read_answer(mut resp, fragment.proto.limits.BODY_MAX_BYTES)?
+    if cut {
+        fail fragment.cell.error.CellError.too_large("an answer", fragment.proto.limits.BODY_MAX_BYTES + 1, fragment.proto.limits.BODY_MAX_BYTES)
+    }
+    (status, bytes)
+}

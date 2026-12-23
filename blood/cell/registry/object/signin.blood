@@ -1,0 +1,1093 @@
+/// The Registry's object (registry/object.rs): its part of signin.rs, moved
+/// as it was, so the object can build into a Wasm module of its own
+/// (FIN-983, decision 72).
+namespace fragment.cell.registry.object.signin
+
+/// Draws of a CLI's code, at most: one almost always does (a draw comes
+/// short, or meets a code waiting, with odds far below one in a million).
+priv const CLI_CODE_DRAWS_MAX: u64 = 4
+
+priv const REDEEM_TTL_MS: i64 = 60 * 1000
+
+/// An email's length.
+priv const EMAIL_MAX: u64 = 320
+
+/// The fragments a person's yes is remembered for (the oldest forgotten).
+priv const CONSENTS_MAX: i64 = 1000
+
+/// The sweep of expired rows: at most this many from each table a run, a
+/// run this long after the earliest row expires (so one run takes many),
+/// and the next run this soon when a table held more than a batch.
+priv const SWEEP_BATCH: u64 = 256
+
+priv const SWEEP_SLACK_MS: i64 = 60 * 1000
+
+priv const SWEEP_AGAIN_MS: i64 = 1000
+
+pub fn sha(token: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(base.bytes(token)))
+}
+
+pub fn fresh_token() -> str needs { worker.Host } {
+    std.enc.hex_str(fragment.cell.js.random_bytes(32))
+}
+
+priv fn not_signed_in() -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "not signed in (the session ended or never began)")
+}
+
+/// What the sign-in reads of WorkOS's answer to a code.
+@derive(std.Json, shape.Serde)
+priv struct Authenticated {
+    priv user: WorkOsUser,
+    priv access_token: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct WorkOsUser {
+    priv id: str,
+    priv email: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv email_verified: bool,
+}
+
+/// An email as the registry keeps it: trimmed and lower case, with an `@`
+/// inside, at most `EMAIL_MAX` bytes.
+pub fn email_of(raw: str) -> Option<str> {
+    let email = std.text.ascii_lower_str(base.trim(raw))
+    let at = (try email.find("@")).ok()?
+    base.then(at > 0 && at + 1 < email.len() && email.len() <= EMAIL_MAX, { => email })
+}
+
+/// The key a new person is named by (`keys::person_keypair`): made before
+/// the sign-in's turn, since sealing it awaits, and dropped when the
+/// sign-in names someone already.
+pub struct PersonKey {
+    pub pubkey: str,
+    pub sealed: str,
+}
+
+pub fn PersonKey.make(env: worker.Env) -> PersonKey needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (pubkey, sealed) = fragment.cell.keys.person_keypair(env)?
+    PersonKey { pubkey, sealed }
+}
+
+/// WorkOS's refusal, as far as it says why.
+@derive(std.Json, shape.Serde)
+priv struct Refusal {
+    priv error_description: Option<str>,
+    priv message: Option<str>,
+}
+
+/// The claims of WorkOS's access token sign-in reads: its session (`sid`,
+/// which the sign-out ends at WorkOS), and when its person last actively
+/// authenticated (`auth_time`, seconds; an answer from a session WorkOS
+/// already held does not advance it: docs/api.md, Sign-in).
+@derive(std.Json, Default, shape.Serde)
+pub struct Claims {
+    pub sid: Option<str>,
+    pub auth_time: Option<i64>,
+}
+
+/// The claims of an access token WorkOS answered the exchange with (read,
+/// not trusted from a browser: it came from WorkOS over TLS).
+priv fn claims_of(access_token: str) -> Option<Claims> {
+    let payload = access_token.split(".").get_cloned(1)?
+    let bytes = (try base64.decode_url(base.cut_end(payload, "="))).ok()?
+    (try shape.decode_bytes<Claims>(bytes)).ok()
+}
+
+priv fn stale_login() -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.invalid("this sign-in expired or was used; start again")
+}
+
+/// A live session's row, with whether its parent is live, its identity,
+/// and their latest sign-in's email, all in one
+/// statement (`live_session`).
+@derive(std.Json, shape.Serde)
+priv struct SessionRow {
+    priv identity: str,
+    priv fragment: Option<str>,
+    priv parent: Option<str>,
+    priv embedder: Option<str>,
+    priv life: Option<str>,
+    /// The parent's hash when the parent is live too.
+    priv parent_live: Option<str>,
+    /// A live parent's key, when it is a key's (`key_parent`), and that key
+    /// again when it is still its person's.
+    priv parent_key: Option<str>,
+    priv key_live: Option<str>,
+    priv kind: Option<fragment.proto.IdentityKind>,
+    priv owner: Option<str>,
+    priv held: Option<fragment.proto.Role>,
+    priv email: Option<str>,
+}
+
+/// `logins` (a pending sign-in, spent). Its `link_to` column, linking's,
+/// is NULL in every row since linking went; dropping it is a schema step.
+@derive(std.Json, shape.Serde)
+priv struct LoginRow {
+    priv return_to: str,
+}
+
+/// `redemptions` (one spent).
+@derive(std.Json, shape.Serde)
+priv struct RedemptionRow {
+    priv session: str,
+    priv return_to: str,
+    priv embedder: Option<str>,
+    priv life: Option<str>,
+}
+
+/// A name with sign-in rows from before lives were kept (`bind_lives`).
+@derive(std.Json, shape.Serde)
+priv struct UnboundRow {
+    priv fragment: str,
+}
+
+/// A live session as the registry found it: its hash, and whom it names.
+pub struct Live {
+    pub hash: str,
+    pub session: fragment.cell.registry.calls.LiveSession,
+}
+
+/// A live platform session, as a redemption spends it.
+@derive(std.Json, shape.Serde)
+priv struct ParentRow {
+    priv identity: str,
+    priv expires_at: i64,
+    priv kind: Option<fragment.proto.IdentityKind>,
+    priv owner: Option<str>,
+    priv held: Option<fragment.proto.Role>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct SidRow {
+    priv workos_sid: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct RowidRow {
+    priv n: i64,
+}
+
+/// The earliest expiry in each sign-in table (`None`: it is empty).
+@derive(std.Json, shape.Serde)
+priv struct EarliestRow {
+    priv connection: Option<i64>,
+    priv login: Option<i64>,
+    priv redeem: Option<i64>,
+    priv session: Option<i64>,
+    priv cli_code: Option<i64>,
+    priv cli_miss: Option<i64>,
+    priv oauth_code: Option<i64>,
+    priv client_token: Option<i64>,
+    priv oauth_client: Option<i64>,
+    priv place_ticket: Option<i64>,
+}
+
+/// `cli_codes` (a code waiting).
+@derive(std.Json, shape.Serde)
+priv struct CliCodeRow {
+    priv key: str,
+    priv created_at: i64,
+    priv asked_place: Option<str>,
+    priv asked_agent: Option<str>,
+}
+
+/// A code a person typed, found: whom the session names, the code as
+/// kept, its key, and what asked for it.
+pub struct Typed {
+    pub live: fragment.cell.registry.calls.LiveSession,
+    pub code: str,
+    pub key: str,
+    pub asked: fragment.core.cli_code.Asked,
+}
+
+/// `cli_misses` (a person's wrong codes).
+@derive(std.Json, shape.Serde)
+priv struct MissRow {
+    priv misses: i64,
+    priv since: i64,
+}
+
+pub fn alarm_at(at_ms: i64) -> worker.ScheduledTime needs { worker.Host } {
+    worker.ScheduledTime.new(worker.Date.at(at_ms))
+}
+
+/// Deletes a batch of expired rows from each sign-in table (by their
+/// indexed expiry); answers whether any table held more.
+priv fn fragment.cell.registry.object.RegistryCell.sweep_signin(me: fragment.cell.registry.object.RegistryCell, now: i64) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let batch = worker.SqlStorageValue.Integer(SWEEP_BATCH.to_i64())
+    // only how many went matters: each deleted row is read as nothing
+    let swept = [
+        me.rows<std.json.Value>(
+            "DELETE FROM connection_signins WHERE state IN (SELECT state FROM connection_signins WHERE expires_at <= ? LIMIT ?) RETURNING state",
+            [.Integer(now), batch.clone()],
+        )?.len(),
+        me.rows<std.json.Value>(
+            "DELETE FROM logins WHERE state IN (SELECT state FROM logins WHERE created_at <= ? LIMIT ?) RETURNING state",
+            [.Integer(now - fragment.cell.registry.signin.LOGIN_TTL_MS), batch.clone()],
+        )?
+        .len(),
+        me.rows<std.json.Value>(
+            "DELETE FROM redemptions WHERE hash IN (SELECT hash FROM redemptions WHERE expires_at <= ? LIMIT ?) RETURNING hash",
+            [.Integer(now), batch.clone()],
+        )?
+        .len(),
+        me.rows<std.json.Value>(
+            "DELETE FROM sessions WHERE hash IN (SELECT hash FROM sessions WHERE expires_at <= ? LIMIT ?) RETURNING hash",
+            [.Integer(now), batch.clone()],
+        )?
+        .len(),
+        // a code no longer `cli_code::live`, and misses past their window
+        me.rows<std.json.Value>(
+            "DELETE FROM cli_codes WHERE code IN (SELECT code FROM cli_codes WHERE created_at <= ? LIMIT ?) RETURNING code",
+            [.Integer(now - fragment.core.cli_code.TTL_MS), batch.clone()],
+        )?
+        .len(),
+        me.rows<std.json.Value>(
+            "DELETE FROM cli_misses WHERE identity IN (SELECT identity FROM cli_misses WHERE since <= ? LIMIT ?) RETURNING identity",
+            [.Integer(now - fragment.core.cli_code.TTL_MS), batch.clone()],
+        )?
+        .len(),
+        // MCP clients' (oauth.rs): codes, tokens, and registrations no one said yes to
+        me.rows<std.json.Value>(
+            "DELETE FROM oauth_codes WHERE hash IN (SELECT hash FROM oauth_codes WHERE created_at <= ? LIMIT ?) RETURNING hash",
+            [.Integer(now - fragment.core.oauth.CODE_TTL_MS), batch.clone()],
+        )?
+        .len(),
+        // a connection whose refresh token expired ends, as a revoke ends it
+        // (its tokens with it); expired access tokens alone go here, so no
+        // refresh token goes without its connection ending
+        me.end_unused(now, SWEEP_BATCH.to_i64())?,
+        me.rows<std.json.Value>(
+            "DELETE FROM client_tokens WHERE hash IN (SELECT hash FROM client_tokens WHERE refresh = 0 AND expires_at <= ? LIMIT ?) RETURNING hash",
+            [.Integer(now), batch.clone()],
+        )?
+        .len(),
+        me.rows<std.json.Value>(
+            "DELETE FROM oauth_clients WHERE id IN (SELECT id FROM oauth_clients WHERE used_at IS NULL AND created_at <= ? LIMIT ?) RETURNING id",
+            [.Integer(now - fragment.core.oauth.UNUSED_CLIENT_MS), batch.clone()],
+        )?
+        .len(),
+        me.rows<std.json.Value>(
+            "DELETE FROM place_tickets WHERE hash IN (SELECT hash FROM place_tickets WHERE expires_at <= ? LIMIT ?) RETURNING hash",
+            [.Integer(now), batch],
+        )?
+        .len(),
+    ]
+    assert swept.all({ n => n <= SWEEP_BATCH }) // a sweep deletes at most a batch from a table
+    swept.any({ n => n == SWEEP_BATCH })
+}
+
+/// When the next sweep is due: a slack after the earliest row in any
+/// sign-in table expires (`None`: they are empty). Each is an indexed MIN.
+priv fn fragment.cell.registry.object.RegistryCell.sweep_due(me: fragment.cell.registry.object.RegistryCell) -> Option<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let r = (me
+        .row<EarliestRow>(
+            "SELECT (SELECT MIN(expires_at) FROM connection_signins) AS connection, (SELECT MIN(created_at) FROM logins) AS login, (SELECT MIN(expires_at) FROM redemptions) AS redeem,
+                    (SELECT MIN(expires_at) FROM sessions) AS session, (SELECT MIN(created_at) FROM cli_codes) AS cli_code,
+                    (SELECT MIN(since) FROM cli_misses) AS cli_miss, (SELECT MIN(created_at) FROM oauth_codes) AS oauth_code,
+                    (SELECT MIN(expires_at) FROM client_tokens) AS client_token, (SELECT MIN(created_at) FROM oauth_clients WHERE used_at IS NULL) AS oauth_client,
+                    (SELECT MIN(expires_at) FROM place_tickets) AS place_ticket",
+            [],
+        )? ?? fail fragment.cell.error.CellError.host("the sweep's MIN answered no row"))
+    let cli = [r.cli_code.map({ move at => at + fragment.core.cli_code.TTL_MS }), r.cli_miss.map({ move at => at + fragment.core.cli_code.TTL_MS })]
+    let mcp = [r.oauth_code.map({ move c => c + fragment.core.oauth.CODE_TTL_MS }), r.client_token, r.oauth_client.map({ move c => c + fragment.core.oauth.UNUSED_CLIENT_MS })]
+    let own = [r.connection, r.login.map({ move c => c + fragment.cell.registry.signin.LOGIN_TTL_MS }), r.redeem, r.session, r.place_ticket]
+    let earliest = seq.least(seq.filter_map(seq.joined(seq.joined(own, cli), mcp), { x => x.clone() }))
+    earliest.map({ move at => at + SWEEP_SLACK_MS })
+}
+
+/// Arms the sweep to run by the time a new row expires (and its slack),
+/// unless it is armed sooner already: one read of the alarm, and most
+/// calls change nothing. Called before a row's writes, so a failure
+/// leaves no row unswept.
+pub fn fragment.cell.registry.object.RegistryCell.sweep_by(me: fragment.cell.registry.object.RegistryCell, expires_at: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let due = expires_at + SWEEP_SLACK_MS
+    let storage = me.state.storage()
+    match storage.get_alarm() catch { e => fail e.cell() } {
+        .Some(armed) if armed <= due => {},
+        _ => storage.set_alarm(alarm_at(due)) catch { e => fail e.cell() },
+    }
+}
+
+/// The Registry's alarm: a sweep, and a batch of sign-in rows from
+/// before lives were kept bound (`bind_lives`), then the next one armed
+/// (soon when a table held more than a batch, or a batch was bound,
+/// else by the earliest expiry, which a mint's redemption keeps a
+/// minute or so away).
+pub fn fragment.cell.registry.object.RegistryCell.sweep_alarm(me: fragment.cell.registry.object.RegistryCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let more = me.sweep_signin(fragment.cell.js.now_ms())?
+    let bound = me.bind_lives()?
+    let now = fragment.cell.js.now_ms()
+    let next = if more || bound { Option.Some(now + SWEEP_AGAIN_MS) } else { me.sweep_due()? }
+    if next is .Some(due) {
+        me.state.storage().set_alarm(alarm_at(std.num.max(due, now + SWEEP_AGAIN_MS))) catch { e => fail e.cell() }
+    }
+
+}
+
+/// After a failed sweep: the next one, a slack from now, so a failure
+/// never ends the sweeping.
+pub fn fragment.cell.registry.object.RegistryCell.sweep_later(me: fragment.cell.registry.object.RegistryCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.state.storage().set_alarm(alarm_at(fragment.cell.js.now_ms() + SWEEP_SLACK_MS)) catch { e => fail e.cell() }
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.signin_counts(me: fragment.cell.registry.object.RegistryCell) -> fragment.cell.registry.calls.SigninCounts needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (me.row<fragment.cell.registry.calls.SigninCounts>(
+        "SELECT (SELECT COUNT(*) FROM logins) AS logins, (SELECT COUNT(*) FROM redemptions) AS redemptions,
+                (SELECT COUNT(*) FROM sessions) AS sessions, (SELECT COUNT(*) FROM cli_codes) AS cli_codes,
+                (SELECT COUNT(*) FROM cli_misses) AS cli_misses,
+                (SELECT COUNT(*) FROM sessions WHERE fragment IS NOT NULL AND life IS NULL) + (SELECT COUNT(*) FROM redemptions WHERE life IS NULL)
+                + (SELECT COUNT(*) FROM consents WHERE life IS NULL) AS unbound",
+        [],
+    )? ?? fail fragment.cell.error.CellError.host("COUNT answered no row"))
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.signins_hook(me: fragment.cell.registry.object.RegistryCell, hook: fragment.cell.registry.calls.SigninsHook) -> fragment.cell.registry.calls.SigninCounts needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match hook {
+        .Count => {}
+        .Expire => {
+            let now = fragment.cell.js.now_ms()
+            me.exec("UPDATE logins SET created_at = ?", [.Integer(now - fragment.cell.registry.signin.LOGIN_TTL_MS)])?
+            me.exec("UPDATE redemptions SET expires_at = ?", [.Integer(now)])?
+            me.exec("UPDATE cli_codes SET created_at = ?", [.Integer(now - fragment.core.cli_code.TTL_MS)])?
+            me.exec("UPDATE cli_misses SET since = ?", [.Integer(now - fragment.core.cli_code.TTL_MS)])?
+        }
+        .Sweep => me.state.storage().set_alarm(alarm_at(fragment.cell.js.now_ms())) catch { e => fail e.cell() },
+        .ExpireSession(token) => {
+            me.exec("UPDATE sessions SET expires_at = ? WHERE hash = ?", [.Integer(fragment.cell.js.now_ms()), sha(token).bound()])?
+        }
+        .ExpireConnection(state) => {
+            me.exec("UPDATE connection_signins SET expires_at = ? WHERE state = ?", [.Integer(fragment.cell.js.now_ms()), sha(state).bound()])?
+        }
+        .ExpireToken(token) => me.expire_token(token)?,
+        .ExpireConnectionIn { state, ms } => {
+            me.exec("UPDATE connection_signins SET expires_at = ? WHERE state = ?", [.Integer(fragment.cell.js.now_ms() + std.num.clamp(ms, 0, 600_000)), sha(state).bound()])?
+        }
+        .ForgetUncertainImports => me.deciding.with({ mut it => it.forget_uncertain() }),
+        .AsBeforeLives(fragment) => {
+            for table in ["sessions", "redemptions", "consents"] {
+                me.exec("UPDATE $table SET life = NULL WHERE fragment = ?", [fragment.bound()])?
+            }
+        }
+        .UnfenceConnection { email, provider } => {
+            for table in ["connection_fences", "connection_account_fences"] {
+                me.exec(
+                    "DELETE FROM $table WHERE provider = ? AND (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE email = ?)",
+                    [provider.bound(), email.bound()],
+                )?
+            }
+        }
+    }
+    me.signin_counts()?
+}
+
+/// The live session a token names: not revoked, not expired, for this
+/// fragment (`None`: a platform session), a frame's when `frame` says
+/// so and a top-level one otherwise, its parent live too. Answers the
+/// session's hash, its identity, and their latest sign-in's email.
+pub fn fragment.cell.registry.object.RegistryCell.live_session(me: fragment.cell.registry.object.RegistryCell, token: str, frag: Option<str>, frame: bool) -> Live needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // the email's subquery reads `subjects_identity` (a person's sign-ins: `subjects_of`)
+    let q: str = "SELECT s.identity, s.fragment, s.parent, s.embedder, s.life, p.hash AS parent_live, p.device_key AS parent_key, k.key AS key_live, i.kind, i.owner, i.held, (SELECT email FROM subjects WHERE identity = s.identity ORDER BY signed_in_at DESC LIMIT 1) AS email FROM sessions s LEFT JOIN sessions p ON p.hash = s.parent AND p.revoked_at IS NULL AND p.expires_at > ? LEFT JOIN keys k ON k.key = p.device_key AND k.identity = s.identity AND k.revoked_at IS NULL LEFT JOIN identities i ON i.id = s.identity WHERE s.hash = ? AND s.revoked_at IS NULL AND s.expires_at > ?"
+    if !fragment.core.blob.valid_sha(token) {
+        fail not_signed_in()
+    }
+    let hash = sha(token)
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    let row = (me.row<SessionRow>(q, [now.clone(), hash.bound(), now])? ?? fail not_signed_in())
+    if row.fragment != frag || row.embedder.is_some() != frame {
+        fail not_signed_in()
+    }
+    // a site session lives only while the platform session it came from
+    // does, and one from a key's only while that key is still its person's
+    if (row.parent.is_some() && row.parent_live.is_none()) || (row.parent_key.is_some() && row.key_live.is_none()) {
+        fail not_signed_in()
+    }
+    let identity = fragment.cell.registry.object.joined_identity(row.identity, row.kind, row.owner, row.held, "a session")?
+    Live { hash, session: fragment.cell.registry.calls.LiveSession { identity, email: row.email, embedder: row.embedder, life: row.life } }
+}
+
+/// A new session: the platform's (`site` none), or a fragment's, of
+/// the life it was signed in to (`fragment_core::site_signin`; none for
+/// one redeemed from a mint from before lives were kept, until bound).
+priv fn fragment.cell.registry.object.RegistryCell.new_session(me: fragment.cell.registry.object.RegistryCell, identity: str, site: Option<(str, Option<str>)>, parent: Option<str>, sid: Option<str>, embedder: Option<str>, expires_at: i64) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let token = fresh_token()
+    let (frag, life) = match site {
+        .Some((f, l)) => (Option.Some(f.clone()), l.clone()),
+        .None => (Option<str>.None, Option<str>.None),
+    }
+    me.exec(
+        "INSERT INTO sessions (hash, identity, fragment, parent, workos_sid, embedder, created_at, expires_at, life) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sha(token).bound(),
+            identity.bound(),
+            frag.bound(),
+            parent.bound(),
+            sid.bound(),
+            embedder.bound(),
+            .Integer(fragment.cell.js.now_ms()),
+            .Integer(expires_at),
+            life.bound(),
+        ],
+    )?
+    token
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.begin(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.Begin) -> fragment.cell.registry.calls.Began needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    me.sweep_by(now + fragment.cell.registry.signin.LOGIN_TTL_MS)?
+    let state = fresh_token()
+    let n = (me
+        .row<RowidRow>(
+            "INSERT INTO logins (state, return_to, created_at) VALUES (?, ?, ?) RETURNING rowid AS n",
+            [sha(state).bound(), b.return_to.bound(), .Integer(now)],
+        )? ?? fail fragment.cell.error.CellError.host("a sign-in's insert answered no rowid"))
+        .n
+    // Bounded: a new row's rowid is one past the largest left, so the
+    // rows within the cap's rowids of it are the newest starts, and the
+    // older go (this one never: the cap is at least 1). A range of the
+    // rowid, one row a start while a flood lasts; ranking the pending
+    // rows instead walked all of them on every start once a flood had
+    // filled the table.
+    let cap = base.sure((try ints.i64(me.cfg.signins_pending_max)), "the cap fits a rowid")
+    me.exec("DELETE FROM logins WHERE rowid <= ?", [.Integer(n.saturating_sub(cap))])?
+    fragment.cell.registry.calls.Began { state }
+}
+
+/// WorkOS's code, exchanged with the deployment's API key, then the sign-in
+/// finished. A code is single-use at WorkOS; the state here.
+pub fn fragment.cell.registry.object.RegistryCell.exchange(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.ExchangeIn) -> fragment.cell.registry.calls.Exchanged needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if b.state.is_empty() || b.code.is_empty() || b.client_id.is_empty() {
+        fail fragment.cell.error.CellError.invalid("an exchange names its state, code, and client")
+    }
+    let (status, answer) = fragment.cell.keys.workos_authenticate(me.env, me.cfg.workos()?.api, b.client_id, b.code)?
+    if status != 200 {
+        let refusal = (try shape.decode_bytes<Refusal>(answer)).ok()
+        let why = (refusal.and_then({ move r => base.either(r.error_description, r.message) }) ?? "no reason given")
+        // a 400 is the code's: used (a callback sent again), expired, or
+        // never WorkOS's. The browser starts again; the Registry answered,
+        // so this is no outage. Anything else is WorkOS failing.
+        fragment.cell.error.vendor_said("WorkOS", "authenticate", status, why)
+        fail match status {
+            400 => fragment.cell.error.CellError.invalid("this sign-in was used already or is too old: start the sign-in again"),
+            _ => fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "WorkOS refused the sign-in ($status)"),
+        }
+    }
+    let signed_in = ((try shape.decode_bytes<Authenticated>(answer)).ok()
+        .filter({ a => !a.user.id.is_empty() }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "WorkOS answered no user id"))
+    let claims = (signed_in.access_token.clone().and_then({ move t => claims_of(t) }) ?? Claims { sid: .None, auth_time: .None })
+    if b.switching && claims.sid is .Some(sid) {
+        if me.answered_from_held(b.state, claims.auth_time)? {
+            return fragment.cell.registry.calls.Exchanged.Held { workos_sid: "$sid" }
+        }
+    }
+    let raw = (signed_in.user.email ?? std.Default.default())
+    let .Some(email) = email_of(raw).filter({ _ => signed_in.user.email_verified }) else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "WorkOS has not verified the email ${base.quoted(raw)}: verify it there, then sign in again")
+    }
+    me.check_signin_allowed(email)?
+    let key = PersonKey.make(me.env)?
+    me.sweep_by(fragment.cell.js.now_ms() + fragment.cell.registry.signin.SESSION_TTL_MS)?
+    let done = me.finish(b.state, b.issuer, signed_in.user.id, email, claims.sid, key)?
+    me.arm_syncs()?
+    done
+}
+
+/// Whether WorkOS answered a switch's sign-in from the session it
+/// already held in the browser: one whose person last actively
+/// authenticated (`auth_time`) before this sign-in began, or that does
+/// not say when. No one signed in during it, so that session is the one
+/// to end. One a person signed in to meanwhile is left to finish.
+///
+/// Such an answer signs no one in, so it leaves the switch unspent: the
+/// same browser may come back with it again within its ten minutes. Its
+/// page's Continue, pressed while the page's `Refresh` already had the
+/// browser on its way, does: answered from the same session, it ends that
+/// one too; once WorkOS ended it, WorkOS asks, and that sign-in spends
+/// the switch (`finish`). Spending it here made that press an error.
+priv fn fragment.cell.registry.object.RegistryCell.answered_from_held(me: fragment.cell.registry.object.RegistryCell, state: str, auth_time_s: Option<i64>) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let started = (me
+        .row<Started>("SELECT created_at FROM logins WHERE state = ? AND created_at > ?", [sha(state).bound(), .Integer(fragment.cell.js.now_ms() - fragment.cell.registry.signin.LOGIN_TTL_MS)])? ?? fail stale_login())
+        .created_at
+    !(auth_time_s is .Some(t) && t >= std.i64.div_floor(started, 1000))
+}
+
+priv fn fragment.cell.registry.object.RegistryCell.finish(me: fragment.cell.registry.object.RegistryCell, state: str, issuer: str, subject: str, email: str, sid: Option<str>, key: PersonKey) -> fragment.cell.registry.calls.Exchanged needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if issuer.is_empty() || subject.is_empty() {
+        fail fragment.cell.error.CellError.invalid("a sign-in names its issuer and subject")
+    }
+    // Recheck allowlist synchronously right before spending the login or
+    // creating a session so an operator removal during the async key-making
+    // or sweep awaits cannot still sign the removed guest in.
+    me.check_signin_allowed(email)?
+    let login = (me
+        .row<LoginRow>(
+            "DELETE FROM logins WHERE state = ? AND created_at > ? RETURNING return_to",
+            [sha(state).bound(), .Integer(fragment.cell.js.now_ms() - fragment.cell.registry.signin.LOGIN_TTL_MS)],
+        )? ?? fail stale_login())
+    let (id, _) = me.person_for(issuer, subject, email, key)?
+    let token = me.new_session(id, .None, .None, sid, .None, fragment.cell.js.now_ms() + fragment.cell.registry.signin.SESSION_TTL_MS)?
+    fragment.cell.registry.calls.Exchanged.SignedIn { token, return_to: login.return_to }
+}
+
+/// The person a verified `(issuer, subject)` signs in as: the one it
+/// already names, or a new person, named by `key`. Answers whether they
+/// are new. Nothing links a second sign-in to a person (docs/api.md,
+/// Sign-in: off until WorkOS offers an account picker).
+priv fn fragment.cell.registry.object.RegistryCell.person_for(me: fragment.cell.registry.object.RegistryCell, issuer: str, subject: str, email: str, key: PersonKey) -> (str, bool) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert !issuer.is_empty() && !subject.is_empty() // a sign-in names its issuer and subject
+    assert email_of(email) == .Some(email.clone()) // a sign-in's email is checked and kept lower case
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    let known = me
+        .row<fragment.cell.registry.object.HolderRow>("SELECT identity FROM subjects WHERE issuer = ? AND subject = ?", [issuer.bound(), subject.bound()])?
+        .map({ move r => r.identity })
+    // a person being wiped signs in as no one, until their wipe is done
+    // and their next sign-in makes a new person (wipe.rs)
+    if known is .Some(id) {
+        if me.wiping(id)? {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "this account is being wiped: sign in again once that is done, as a new person")
+        }
+    }
+    // an email names at most one person: another person's is refused,
+    // never merged into them
+    let others = me.rows<fragment.cell.registry.object.HolderRow>(
+        "SELECT identity FROM subjects WHERE email = ? AND NOT (issuer = ? AND subject = ?) LIMIT 1",
+        [email.bound(), issuer.bound(), subject.bound()],
+    )?
+    if (others.get_view(0) is .Some(o) && Option.Some(o.identity.clone()) != known) {
+        fail fragment.cell.registry.object.conflict("$email is another account's here: sign in as that account")
+    }
+    let made = known.is_none()
+    let id = match known {
+        .Some(owner) => owner,
+        // a new person, named by their own key, which the registry keeps
+        .None => {
+            let id = fragment.core.npub.identity_of(key.pubkey)
+            me.exec(
+                "INSERT INTO identities (id, kind, owner, created_at) VALUES (?, 'person', NULL, ?)",
+                [id.bound(), now.clone()],
+            )?
+            me.exec(
+                "INSERT INTO keys (key, identity, added_at, added_by) VALUES (?, ?, ?, ?)",
+                [key.pubkey.bound(), id.bound(), now.clone(), id.bound()],
+            )?
+            me.exec("INSERT INTO person_keys (identity, sealed) VALUES (?, ?)", [id.bound(), key.sealed.bound()])?
+            id
+        }
+    }
+    // the email is refreshed at each sign-in: the latest is the one shown
+    me.exec(
+        "INSERT INTO subjects (issuer, subject, identity, linked_at, email, signed_in_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (issuer, subject) DO UPDATE SET email = excluded.email, signed_in_at = excluded.signed_in_at",
+        [issuer.bound(), subject.bound(), id.bound(), now.clone(), email.bound(), now],
+    )?
+    (id, made)
+}
+
+/// An e2e person signed in (the levers' `TestHook::E2eSignIn`): their
+/// email is their subject under the e2e issuer, which no real sign-in
+/// has, so they are never a person WorkOS signs in; the first sign-in
+/// makes them. A platform session like any other.
+pub fn fragment.cell.registry.object.RegistryCell.e2e_sign_in(me: fragment.cell.registry.object.RegistryCell, email: str, paid_calls: u64) -> fragment.cell.registry.calls.E2eSignedIn needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert me.cfg.test_hooks // e2e people sign in only on a fleet with levers
+    if !fragment.core.levers.valid_e2e_email(email) {
+        fail fragment.cell.error.CellError.invalid("an e2e person's email is <name>@${fragment.core.levers.E2E_EMAIL_DOMAIN}")
+    }
+    if paid_calls > fragment.core.levers.E2E_PAID_CALLS_MAX {
+        fail fragment.cell.error.CellError.invalid("an e2e person makes at most ${fragment.core.levers.E2E_PAID_CALLS_MAX} paid calls")
+    }
+    let key = PersonKey.make(me.env)?
+    // a branch's day is capped (people made, paid calls lent): counted
+    // in the same turn as the sign-in, before anyone is made
+    if me.cfg.levers_scoped {
+        let known = me.row<fragment.cell.registry.object.HolderRow>("SELECT identity FROM subjects WHERE issuer = ? AND subject = ?", [fragment.core.levers.E2E_ISSUER.bound(), email.bound()])?.is_some()
+        me.count_e2e_day(!known, paid_calls)?
+    }
+    let (identity, created) = me.person_for(fragment.core.levers.E2E_ISSUER, email, email, key)?
+    let token = me.new_session(identity, .None, .None, .None, .None, fragment.cell.js.now_ms() + fragment.cell.registry.signin.SESSION_TTL_MS)?
+    me.arm_syncs()?
+    fragment.cell.registry.calls.E2eSignedIn { token, identity, created }
+}
+
+/// Counts a branch's e2e sign-in in today's caps (`levers::admit`), or
+/// refuses it (429), counting nothing. Days past a week are forgotten.
+priv fn fragment.cell.registry.object.RegistryCell.count_e2e_day(me: fragment.cell.registry.object.RegistryCell, new: bool, paid_calls: u64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let day = fragment.cell.js.now_ms() / (24 * 3600 * 1000)
+    let today = (me
+        .row<DayRow>("SELECT people, paid_calls FROM e2e_days WHERE day = ?", [.Integer(day)])?
+        .map({ move r => fragment.core.levers.Day { people: std.num.max(r.people, 0).to_u64(), paid_calls: std.num.max(r.paid_calls, 0).to_u64() } }) ?? std.Default.default())
+    let next = fragment.core.levers.admit(today, new, paid_calls) catch { full => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, full.message()) }
+    me.exec(
+        "INSERT INTO e2e_days (day, people, paid_calls) VALUES (?, ?, ?) ON CONFLICT (day) DO UPDATE SET people = excluded.people, paid_calls = excluded.paid_calls",
+        [.Integer(day), worker.SqlStorageValue.Integer(base.sure((try ints.i64(next.people)), "a day's caps fit an i64")), worker.SqlStorageValue.Integer(base.sure((try ints.i64(next.paid_calls)), "a day's caps fit an i64"))],
+    )?
+    me.exec("DELETE FROM e2e_days WHERE day < ?", [.Integer(day - 7)])?
+
+}
+
+/// Whether `identity` is an e2e person (signed in under the e2e issuer).
+pub fn fragment.cell.registry.object.RegistryCell.is_e2e(me: fragment.cell.registry.object.RegistryCell, identity: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert me.cfg.test_hooks // only a fleet with levers asks who is an e2e person
+    me.count("SELECT COUNT(*) AS n FROM subjects WHERE issuer = ? AND identity = ?", [fragment.core.levers.E2E_ISSUER.bound(), identity.bound()])? > 0
+}
+
+/// The e2e people after `after`, by identity, a page at a time.
+pub fn fragment.cell.registry.object.RegistryCell.e2e_people(me: fragment.cell.registry.object.RegistryCell, after: Option<str>) -> fragment.cell.registry.calls.E2ePeopleAnswer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert me.cfg.test_hooks // e2e people are listed only on a fleet with levers
+    let after = (after ?? "")
+    let people: Vec<fragment.cell.registry.calls.E2ePerson> = me.rows(
+        "SELECT identity, email FROM subjects WHERE issuer = ? AND identity > ? ORDER BY identity LIMIT ?",
+        [fragment.core.levers.E2E_ISSUER.bound(), after.bound(), .Integer(fragment.cell.registry.calls.E2E_PEOPLE_PAGE.to_i64())],
+    )?
+    assert people.len() <= fragment.cell.registry.calls.E2E_PEOPLE_PAGE.to_u64() // a page is bounded
+    let next = base.flat(base.then(people.len() == fragment.cell.registry.calls.E2E_PEOPLE_PAGE.to_u64(), { => seq.last(people).map({ move p => p.identity.clone() }) }))
+    fragment.cell.registry.calls.E2ePeopleAnswer { people, next }
+}
+
+/// A live session, as `live_session` finds it: a fragment's names the
+/// life it was signed in to, which whoever acts on it holds it to
+/// (`site_signin::its_life`).
+pub fn fragment.cell.registry.object.RegistryCell.session(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.Session) -> fragment.cell.registry.calls.LiveSession needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.live_session(b.token, b.fragment, b.frame)?.session
+}
+
+/// A fragment's `__signout`: the sessions its cookies carry end (their
+/// rows go; the platform session and its other sessions stay), and
+/// their person's yes to the fragment is forgotten: it asks again. A
+/// second sign-out is no error.
+pub fn fragment.cell.registry.object.RegistryCell.end_site_session(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.EndSession) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    for token in seq.filter_map([b.site.clone(), b.frame.clone()], { t => t.clone() }).filter({ t => fragment.core.blob.valid_sha(t) }) {
+        let ended = me.rows<Ended>("DELETE FROM sessions WHERE hash = ? AND fragment = ? RETURNING identity", [sha(token).bound(), b.fragment.bound()])?
+        for e in ended {
+            me.exec("DELETE FROM consents WHERE identity = ? AND fragment = ?", [e.identity.bound(), b.fragment.bound()])?
+        }
+    }
+
+}
+
+/// A fragment's name begins a life (`ended` none: its create, before
+/// the life is written), or ended one (`ended`, its npub: its delete).
+/// A create forgets every site and frame session, unspent redemption
+/// and yes the name's earlier lives left (`site_signin::FORGETS`); a
+/// delete only its own life's (`FORGETS_LIFE`), so a life made since
+/// keeps its own. In one turn with no await, so no request reads a
+/// name half forgotten.
+pub fn fragment.cell.registry.object.RegistryCell.forget_site(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.ForgetSite) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.proto.valid_fragment_name(b.fragment) || (b.ended is .Some(l) && !fragment.core.npub.is_identity(l)) {
+        fail fragment.cell.error.CellError.invalid("a forgotten site is named by its fragment, and an ended one by its life's npub")
+    }
+    // each statement answers its rows (RETURNING): read them all, as
+    // `sweep_signin` does, or the request's transaction cannot commit
+    // (SQLITE_BUSY: a statement still in progress)
+    match b.ended {
+        .None => {
+            for sql in fragment.core.site_signin.FORGETS {
+                me.rows<std.json.Value>(sql, [b.fragment.bound()])?
+            }
+            assert me.count("SELECT COUNT(*) AS n FROM sessions WHERE fragment = ?", [b.fragment.bound()])? == 0 // a name's new life begins with no site session
+        }
+        .Some(life) => {
+            for sql in fragment.core.site_signin.FORGETS_LIFE {
+                me.rows<std.json.Value>(sql, [b.fragment.bound(), life.bound()])?
+            }
+        }
+    }
+
+}
+
+/// Rows from before lives were kept (`site_signin::UNBOUND`), each bound
+/// once to the life that holds its name now (`LifeOf`, the fragment's
+/// word), or forgotten where no fragment holds it: a batch of names a
+/// run, each fragment asked side by side. A name whose fragment cannot
+/// answer now waits for a later run. Whether it bound or forgot any:
+/// then the alarm comes back soon for the next batch.
+///
+/// Each name's binding is written after its ask, in one turn: a row
+/// made since names its own life already, and a create since forgot
+/// the name's unbound rows, so the binding meets only rows that were
+/// that life's (docs/technical-debt-ledger.md, "Sign-in rows from
+/// before lives were kept").
+pub fn fragment.cell.registry.object.RegistryCell.bind_lives(me: fragment.cell.registry.object.RegistryCell) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let names: Vec<UnboundRow> = me.rows(fragment.core.site_signin.UNBOUND, [.Integer(fragment.core.site_signin.BIND_BATCH)])?
+    assert names.len().to_i64() <= fragment.core.site_signin.BIND_BATCH // a run asks a batch of names at most
+    if names.is_empty() {
+        return false
+    }
+    let lives = worker.join_all(names, { n => try fragment.cell.fragment.call<Option<str>, fragment.cell.fragment.calls.LifeOf>(me.env, n.fragment, fragment.cell.fragment.calls.LifeOf {}) })
+    let (bound, forgotten, waiting) = (0u64, 0u64, 0u64)
+    for (n, life) in seq.zip(names, lives) {
+        match life {
+            .Ok(.Some(life)) => {
+                for sql in fragment.core.site_signin.BINDS {
+                    me.exec(sql, [n.fragment.bound(), life.bound()])?
+                }
+                bound += 1
+            }
+            .Ok(.None) => {
+                for sql in fragment.core.site_signin.FORGETS_UNBOUND {
+                    me.rows<std.json.Value>(sql, [n.fragment.bound()])?
+                }
+                forgotten += 1
+            }
+            .Err(_) => waiting += 1,
+        }
+    }
+    worker.console_log("${shape.text(js.obj([
+        ("signin-lives", js.obj([("bound", shape.of(bound)), ("forgotten", shape.of(forgotten)), ("waiting", shape.of(waiting))])),
+    ]))}")
+    bound + forgotten > 0
+}
+
+pub fn fragment.cell.registry.object.RegistryCell.logout(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.Logout) -> fragment.cell.registry.calls.LoggedOut needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let Live { hash, .. } = me.live_session(b.token, .None, false)?
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    let sid = (me
+        .row<SidRow>("SELECT workos_sid FROM sessions WHERE hash = ?", [hash.bound()])? ?? fail fragment.cell.error.CellError.host("a live session went missing during its logout"))
+    me.exec("UPDATE sessions SET revoked_at = ? WHERE (hash = ? OR parent = ?) AND revoked_at IS NULL", [now, hash.bound(), hash.bound()])?
+    fragment.cell.registry.calls.LoggedOut { workos_sid: sid.workos_sid }
+}
+
+/// A platform session's redemption for a fragment, when the person may
+/// be known there: they said yes to it before, or now, or are in it,
+/// for the life the yes or the fragment named (`Mint::life`). A frame
+/// redemption names the origin of the page that frames it (the
+/// router's, never a request's: the platform's own).
+pub fn fragment.cell.registry.object.RegistryCell.mint(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.Mint) -> fragment.cell.registry.calls.Minted needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // it becomes a page's `frame-ancestors`: an origin, and nothing more
+    if (b.embedder is .Some(e) && !fragment.core.frames.is_origin(e)) {
+        fail fragment.cell.error.CellError.invalid("a frame redemption's embedder is an origin (scheme://host[:port])")
+    }
+    // a member's and a yes's name the life, the fragment's word; a
+    // remembered yes's is the yes's own
+    match (b.consent, b.life) {
+        (.Member | .Given, .Some(life)) if fragment.core.npub.is_identity(life) => {}
+        (.Remembered, .None) => {}
+        _ => fail fragment.cell.error.CellError.invalid("a member's mint and a yes name the life they are for (its npub); a remembered yes's names none"),
+    }
+    let (hash, session) = match (b.token, b.key, b.embedder) {
+        (.Some(token), .None, _) => {
+            let Live { hash, session } = me.live_session(token, .None, false)?
+            (hash, session)
+        }
+        (.None, .Some(key), .None) => me.key_parent(key)?,
+        // a place's key, for a frame of its own page alone (FIN-1266);
+        // a key no one holds, or revoked, is 401 as any key's mint is
+        (.None, .Some(key), .Some(embedder)) => {
+            me.by(fragment.cell.registry.calls.By.Key("$key"))?
+            match me.key_place(key)? {
+                .Some(place) if place == embedder => me.key_parent(key)?,
+                .Some(_) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a key's frame session is for its own place's page"),
+                .None => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only a place's own key signs in a frame of its page: this key is no place's"),
+            }
+        }
+        _ => fail fragment.cell.error.CellError.invalid("a mint names a platform session or a key"),
+    }
+    // its one await, ahead of every check below: from here to its
+    // redemption's row nothing else runs here (a create's forget among it)
+    me.sweep_by(fragment.cell.js.now_ms() + REDEEM_TTL_MS)?
+    let (identity, email) = (session.identity, session.email)
+    let (who, at) = (identity.id.clone(), worker.SqlStorageValue.Integer(fragment.cell.js.now_ms()))
+    // an invite waiting comes before any yes kept: its person is asked
+    // to accept it (the router asks the fragment whether it knows them
+    // already), never signed in there as no member
+    if b.invite_first {
+        if me.waiting_to(who, b.fragment)? is .Some(invite) {
+            return fragment.cell.registry.calls.Minted { redeem: .None, identity, email, invite: .Some(invite), life: .None }
+        }
+    }
+    let life = match b.consent {
+        // the fragment knew them in the life it named
+        .Member => b.life,
+        // the life the yes was given to: the router holds it to the
+        // life the fragment answers beside this mint
+        .Remembered => {
+            match me.row<YesRow>("SELECT life FROM consents WHERE identity = ? AND fragment = ?", [who.bound(), b.fragment.bound()])? {
+                .Some(yes) => yes.life,
+                .None => return fragment.cell.registry.calls.Minted { redeem: .None, identity, email, invite: .None, life: .None },
+            }
+        }
+        // kept for the life it was given to: a yes to an earlier life
+        // of the name holds for none since
+        .Given => {
+            let life = base.must(b.life.clone(), "a yes names the life it is for: checked above")
+            me.exec(
+                "INSERT INTO consents (identity, fragment, at, life) VALUES (?, ?, ?, ?) ON CONFLICT (identity, fragment) DO UPDATE SET at = excluded.at, life = excluded.life",
+                [who.bound(), b.fragment.bound(), at, life.bound()],
+            )?
+            // bounded: the person's newest yeses are kept, the oldest forgotten
+            me.exec(
+                "DELETE FROM consents WHERE rowid IN (SELECT rowid FROM consents WHERE identity = ? ORDER BY at DESC LIMIT -1 OFFSET ?)",
+                [who.bound(), .Integer(CONSENTS_MAX)],
+            )?
+            b.life
+        }
+    }
+    let redeem = me.new_redemption(hash, b.fragment, life, b.return_to, b.embedder)?
+    fragment.cell.registry.calls.Minted { redeem: .Some(redeem), identity, email, invite: .None, life }
+}
+
+/// A person's approved key's own parent session (`mint`), made here when
+/// it has none live: its hash, and whom it names. Its token is never
+/// kept (no one can present it), and its row names the key, so what is
+/// redeemed from it lives only while the key is its person's
+/// (`live_session`, `redeem`). A key that is no one's, or was revoked,
+/// is 401 (`by`); an agent's 403: an agent has no browser to sign in.
+priv fn fragment.cell.registry.object.RegistryCell.key_parent(me: fragment.cell.registry.object.RegistryCell, key: str) -> (str, fragment.cell.registry.calls.LiveSession) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let identity = me.by(fragment.cell.registry.calls.By.Key("$key"))?
+    if identity.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only a person's key signs in to a fragment's pages")
+    }
+    let now = fragment.cell.js.now_ms()
+    // an expired or revoked parent makes way for a new one: one a key (`sessions_device_key`)
+    me.exec(
+        "DELETE FROM sessions WHERE device_key = ? AND (expires_at <= ? OR revoked_at IS NOT NULL)",
+        [key.bound(), .Integer(now)],
+    )?
+    let hash = match me.row<fragment.cell.registry.object.IdRow>("SELECT hash AS id FROM sessions WHERE device_key = ?", [key.bound()])? {
+        .Some(parent) => parent.id,
+        .None => {
+            let expires_at = now + fragment.cell.registry.signin.SESSION_TTL_MS
+            me.sweep_by(expires_at)?
+            let hash = sha(fresh_token())
+            me.exec(
+                "INSERT INTO sessions (hash, identity, device_key, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+                [hash.bound(), identity.id.bound(), key.bound(), .Integer(now), .Integer(expires_at)],
+            )?
+            hash
+        }
+    }
+    let email = me.email_of(identity.id)?
+    (hash, fragment.cell.registry.calls.LiveSession { identity, email, embedder: .None, life: .None })
+}
+
+/// Its caller armed the sweep for it (`mint`, ahead of its checks). It
+/// is for `life`, which the session it makes names (none: a remembered
+/// yes from before lives were kept, until bound).
+priv fn fragment.cell.registry.object.RegistryCell.new_redemption(me: fragment.cell.registry.object.RegistryCell, session: str, frag: str, life: Option<str>, return_to: str, embedder: Option<str>) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let expires_at = fragment.cell.js.now_ms() + REDEEM_TTL_MS
+    let redeem = fresh_token()
+    let redeem_hash = sha(redeem)
+    me.exec(
+        "INSERT INTO redemptions (hash, session, fragment, return_to, expires_at, embedder, life) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            redeem_hash.bound(),
+            session.bound(),
+            frag.bound(),
+            return_to.bound(),
+            .Integer(expires_at),
+            embedder.bound(),
+            life.bound(),
+        ],
+    )?
+    // bounded: the session keeps this redemption and its newest others (a
+    // browser opening several fragments at once needs a few, never more)
+    me.exec(
+        "DELETE FROM redemptions WHERE hash IN (SELECT hash FROM redemptions WHERE session = ? AND hash != ? ORDER BY expires_at DESC LIMIT -1 OFFSET ?)",
+        [session.bound(), redeem_hash.bound(), .Integer(fragment.proto.limits.REDEMPTIONS_PER_SESSION_MAX.to_i64() - 1)],
+    )?
+    redeem
+}
+
+/// A redemption spent on its fragment: a site session (a frame's, bound
+/// to its embedder, from a frame redemption), expiring with its parent
+/// (whose row already armed the sweep for that time).
+pub fn fragment.cell.registry.object.RegistryCell.redeem(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.Redeem) -> fragment.cell.registry.calls.Redeemed needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.blob.valid_sha(b.redeem) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "this sign-in link expired, was used, or is for another fragment; sign in again")
+    }
+    // shown to another fragment, it is refused and stays unspent; shown
+    // to the wrong kind of page (a frame's to a top-level page, or the
+    // other way), it is refused and spent
+    let row = (me
+        .row<RedemptionRow>(
+            "DELETE FROM redemptions WHERE hash = ? AND fragment = ? AND expires_at > ? RETURNING session, return_to, embedder, life",
+            [sha(b.redeem).bound(), b.fragment.bound(), .Integer(fragment.cell.js.now_ms())],
+        )? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "this sign-in link expired, was used, or is for another fragment; sign in again"))
+    if row.embedder.is_some() != b.framed {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "this sign-in link is for a frame of the page that asked for it, or for a page of its own: sign in again")
+    }
+    let parent = row.session
+    // a key's parent (`key_parent`) only while the key is its person's
+    let p = (me
+        .row<ParentRow>(
+            "SELECT s.identity, s.expires_at, i.kind, i.owner, i.held FROM sessions s LEFT JOIN keys k ON k.key = s.device_key AND k.identity = s.identity AND k.revoked_at IS NULL LEFT JOIN identities i ON i.id = s.identity WHERE s.hash = ? AND s.fragment IS NULL AND s.revoked_at IS NULL AND s.expires_at > ? AND (s.device_key IS NULL OR k.key IS NOT NULL)",
+            [parent.bound(), .Integer(fragment.cell.js.now_ms())],
+        )? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "this sign-in link expired, was used, or is for another fragment; sign in again"))
+    let identity = fragment.cell.registry.object.joined_identity(p.identity.clone(), p.kind, p.owner, p.held, "a redemption's session")?
+    let token = me.new_session(p.identity, .Some((b.fragment.clone(), row.life.clone())), .Some(parent.clone()), .None, row.embedder, p.expires_at)?
+    // bounded: this session and the newest others of its kind on this
+    // fragment are kept, the oldest end (a browser holds one cookie of
+    // each an origin), so a page reloading its frames never ends
+    // the top-level session
+    me.exec(
+        "DELETE FROM sessions WHERE hash IN (SELECT hash FROM sessions WHERE parent = ? AND fragment = ? AND (embedder IS NULL) = ? AND hash != ? ORDER BY created_at DESC LIMIT -1 OFFSET ?)",
+        [
+            parent.bound(),
+            b.fragment.bound(),
+            .Integer((if row.embedder.is_none() { 1 } else { 0 })),
+            sha(token).bound(),
+            .Integer(fragment.proto.limits.SITE_SESSIONS_PER_FRAGMENT_MAX.to_i64() - 1),
+        ],
+    )?
+    fragment.cell.registry.calls.Redeemed { token, return_to: row.return_to, identity: .Some(identity), embedder: row.embedder, life: row.life }
+}
+
+/// A CLI's new key asks for the code its person types (the router
+/// checked its signature): kept as its hash for `cli_code::TTL_MS`, with
+/// what asked (`cli_code::Asked`), the key's newest `cli_code::
+/// CODES_PER_KEY_MAX` and the fleet's newest `signins_pending_max`
+/// kept, as `logins` are. Each address's begins and the fleet's are
+/// counted a minute (`cli_begins`), so a flood cannot push out the
+/// codes people are typing. A key that is someone's, or was, has
+/// nothing to be added to.
+pub fn fragment.cell.registry.object.RegistryCell.cli_begin(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.CliBegin) -> fragment.cell.registry.calls.CliBegun needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.registry.object.check_key(b.key)?
+    if b.from.is_empty() || b.from.len() > fragment.cell.registry.calls.CliBegin.FROM_MAX_BYTES {
+        fail fragment.cell.error.CellError.invalid("a begin names the address it came from")
+    }
+    let now = fragment.cell.js.now_ms()
+    if !me.cli_begins.with({ mut it => it.allow(b.from, now) }) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "too many CLI codes asked for this minute: wait a minute, then run `fragment login` again")
+    }
+    match me.key_row(b.key)? {
+        .Some(row) if row.active() => fail fragment.cell.registry.object.conflict("this key is someone's already: `fragment whoami` says whose"),
+        .Some(_) => fail fragment.cell.registry.object.conflict("this key was revoked, and a revoked key stays revoked: `fragment login --force` makes a new one"),
+        .None => {}
+    }
+    me.sweep_by(now + fragment.core.cli_code.TTL_MS)?
+    let cap = base.sure((try ints.i64(me.cfg.signins_pending_max)), "the cap fits a rowid")
+    // bounded: CLI_CODE_DRAWS_MAX draws, one almost always enough
+    for _ in 0..CLI_CODE_DRAWS_MAX {
+        let .Some(code) = fragment.core.cli_code.from_random(fragment.cell.js.random_32()) else { continue }
+        let made = me.row<RowidRow>(
+            "INSERT INTO cli_codes (code, key, created_at, asked_place, asked_agent) VALUES (?, ?, ?, ?, ?) ON CONFLICT (code) DO NOTHING RETURNING rowid AS n",
+            [sha(code).bound(), b.key.bound(), .Integer(now), b.asked.place.bound(), b.asked.agent.bound()],
+        )?
+        // a code another key waits on: draw again
+        let .Some(made) = made else { continue }
+        // bounded as `logins` is (`begin`): the newest within the cap's rowids
+        me.exec("DELETE FROM cli_codes WHERE rowid <= ?", [.Integer(made.n.saturating_sub(cap))])?
+        // and a few a key: a `fragment login` run again asks again, and
+        // its older codes go first
+        me.exec(
+            "DELETE FROM cli_codes WHERE rowid IN (SELECT rowid FROM cli_codes WHERE key = ? ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
+            [b.key.bound(), .Integer(fragment.core.cli_code.CODES_PER_KEY_MAX.to_i64())],
+        )?
+        assert fragment.core.cli_code.valid(code) // a code kept is one a person can type
+        return fragment.cell.registry.calls.CliBegun { code, expires_at: now + fragment.core.cli_code.TTL_MS }
+    }
+    fail fragment.cell.error.CellError.host("$CLI_CODE_DRAWS_MAX draws made no code")
+}
+
+/// The code a signed-in person typed (`cli_code::normalize`), with the
+/// key it names, what asked for it, and the session's person: a code no
+/// CLI waits on (a wrong one, used, or expired) is a miss, and past
+/// `cli_code::MISSES_MAX` in a window the person waits, whatever they
+/// type.
+priv fn fragment.cell.registry.object.RegistryCell.typed_code(me: fragment.cell.registry.object.RegistryCell, token: str, typed: str) -> Typed needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let live = me.live_session(token, .None, false)?.session
+    if live.identity.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only a person adds a CLI's key")
+    }
+    let who = live.identity.id
+    let now = fragment.cell.js.now_ms()
+    let misses = me
+        .row<MissRow>("SELECT misses, since FROM cli_misses WHERE identity = ?", [who.bound()])?
+        .map({ move r => fragment.core.cli_code.Misses { count: (ints.u32(std.num.max(r.misses, 0)) ?? u32.MAX), since_ms: r.since } })
+    if !fragment.core.cli_code.may_try(misses, now) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "${fragment.core.cli_code.MISSES_MAX} wrong codes in ten minutes: wait a while, then type the one your terminal shows")
+    }
+    let found = match fragment.core.cli_code.normalize(typed) {
+        .Some(code) => me
+            .row<CliCodeRow>(
+                "SELECT key, created_at, asked_place, asked_agent FROM cli_codes WHERE code = ? AND created_at > ?",
+                [sha(code).bound(), .Integer(now - fragment.core.cli_code.TTL_MS)],
+            )?
+            .map({ move row => (code, row) }),
+        .None => Option<(str, CliCodeRow)>.None,
+    }
+    let .Some((code, row)) = found else {
+        let next = fragment.core.cli_code.missed(misses, now)
+        me.sweep_by(next.since_ms + fragment.core.cli_code.TTL_MS)?
+        me.exec(
+            "INSERT INTO cli_misses (identity, misses, since) VALUES (?, ?, ?) ON CONFLICT (identity) DO UPDATE SET misses = excluded.misses, since = excluded.since",
+            [who.bound(), .Integer(next.count.to_i64()), .Integer(next.since_ms)],
+        )?
+        fail fragment.cell.error.CellError.invalid("No `fragment login` is waiting on that code. Check it against your terminal: a code is good for ten minutes, once.")
+    }
+    if !fragment.core.npub.is_hex_key(row.key) {
+        fail fragment.cell.error.CellError.host("cli_codes.key ${base.quoted(row.key)} is not 64 hex")
+    }
+    assert fragment.core.cli_code.live(row.created_at, now) // a code found is one still to be typed
+    let asked = fragment.core.cli_code.Asked { at_ms: row.created_at, place: row.asked_place, agent: row.asked_agent }
+    Typed { live, code, key: row.key, asked }
+}
+
+/// The key a typed code names, for the person's page to show before
+/// they add it, with what asked for it.
+pub fn fragment.cell.registry.object.RegistryCell.cli_code_of(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.CliCodeOf) -> fragment.cell.registry.calls.CliCoded needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let t = me.typed_code(b.token, b.code)?
+    fragment.cell.registry.calls.CliCoded { code: t.code, key: t.key, identity: t.live.identity.id, email: t.live.email, asked: t.asked }
+}
+
+/// A typed code spent: its key joins the signed-in person, and every
+/// code it had waiting goes (a code adds a key once).
+pub fn fragment.cell.registry.object.RegistryCell.add_by_code(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.ApproveKey) -> fragment.cell.registry.calls.KeyAdded needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let t = me.typed_code(b.token, b.code)?
+    let person = t.live.identity.id
+    me.insert_key(person, t.key, person)?
+    me.exec("DELETE FROM cli_codes WHERE key = ?", [t.key.bound()])?
+    assert me.key_row(t.key)?.map({ move row => row.identity }) == .Some("$person") // an added key is the person's
+    fragment.cell.registry.calls.KeyAdded { key: t.key, email: t.live.email, asked: t.asked }
+}
+
+/// Whether a person signs in (and so may hold no key).
+pub fn fragment.cell.registry.object.RegistryCell.signs_in(me: fragment.cell.registry.object.RegistryCell, id: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.count("SELECT COUNT(*) AS n FROM subjects WHERE identity = ?", [id.bound()])? > 0
+}
+
+/// The subject `identity` first signed in as with `issuer`.
+pub fn fragment.cell.registry.object.RegistryCell.subject_of(me: fragment.cell.registry.object.RegistryCell, b: fragment.cell.registry.calls.SubjectOf) -> fragment.cell.registry.calls.SubjectAnswer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let row = me.row<Row>(
+        "SELECT subject FROM subjects WHERE identity = ? AND issuer = ? ORDER BY linked_at LIMIT 1",
+        [b.identity.bound(), b.issuer.bound()],
+    )?
+    fragment.cell.registry.calls.SubjectAnswer { subject: row.map({ move r => r.subject }) }
+}
+
+/// A person's sign-ins, read straight into the wire type: the one that
+/// made them, and those linked before linking went (at most 8, its
+/// bound then; nothing links one now).
+pub fn fragment.cell.registry.object.RegistryCell.subjects_of(me: fragment.cell.registry.object.RegistryCell, id: str) -> Vec<fragment.proto.Subject> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.rows<fragment.proto.Subject>("SELECT issuer, email, linked_at AS linkedAt FROM subjects WHERE identity = ? ORDER BY linked_at", [id.bound()])?
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Started {
+    priv created_at: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct DayRow {
+    priv people: i64,
+    priv paid_calls: i64,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Ended {
+    priv identity: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct YesRow {
+    priv life: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Row {
+    priv subject: str,
+}

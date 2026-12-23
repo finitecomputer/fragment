@@ -1,0 +1,895 @@
+/// The brain template (docs/cloudflare-v1.md, decision 30): a fragment app
+/// on the blessed `brain` template, made as the CLI makes it, whose repo
+/// holds only its face and its files. Its files are wikis (raw/ wiki/ …,
+/// index.md, log.md); its search is the fragment's own index, by words and
+/// by meaning, written through the app's `this.searchIndex` and kept by
+/// its triggers (each move of main, each install of a new release). An
+/// agent's path through it: the CLI syncs a folder, writes a source into
+/// raw/ and a page into wiki/, and searches. Then: search
+/// syntax is plain words, an over-long query is refused, a viewer searches
+/// and a stranger may not, and a viewer's start of the index's job is safe;
+/// the same files again change nothing; the index survives a restart and
+/// follows the next change; an asset's blob, named by its source note, is
+/// served; an index behind its files says so, and a member's page starts
+/// its job; the page (the notes viewer and the brain's search) loads for a
+/// member; and a page grown past 1 MiB leaves the index by the brain's own
+/// fenced delete, while a delete a newer writer fenced is stale, no failure.
+namespace fragment.e2e.lanes.brain
+
+priv const WAIT: u64 = os.secs(40)
+
+priv const PAGE: str = "---
+title: Solar panels
+summary: What the shed's roof could carry.
+tags: [energy, roof]
+---
+
+# Solar panels
+
+Notes on panels for the shed, from [[garden/raw/2026-10-03-cafe-solaire.md|the café article]].
+
+## Photovoltaic cells
+
+Photovoltaic cells turn light into current. Photovoltaic output falls in shade.
+
+## Inverters
+
+An inverter turns the panels' direct current into household current. A string
+inverter serves the whole array; a micro inverter serves one panel.
+
+## Caveats
+
+NOT every roof suits them: a north face gets too little light.
+"
+priv const SOURCE: str = "---
+type: source
+title: Café solaire
+source: https://example.com/cafe-solaire
+captured: 2026-10-03
+---
+
+# Café solaire
+
+A café in Lyon runs its espresso machine from photovoltaic panels on its roof.
+"
+priv const INDEX: str = "# garden\n\n- [[garden/wiki/solar-panels.md|Solar panels]]: panels for the shed\n"
+priv const LOG: str = "# Log\n\n## 2026-10-03 ingest\n\nTook in the café article; wrote [[garden/wiki/solar-panels.md|Solar panels]].\n"
+/// A wiki's own conventions: read by agents, never searched (a word only here).
+priv const AGENTS: str = "# garden\n\nSources here are dated. Zeppelin.\n"
+priv const BATTERIES: str = "\n## Batteries\n\nA lithium battery keeps the day's surplus for the evening.\n"
+
+priv fn bytes_of(n: u64, seed: u8) -> Vec<u8> {
+    seq.range(0, n).map({ i => ((i * 29 + seed.to_u64()) & 0xff).to_u8() })
+}
+
+priv fn write(dir: str, path: str, bytes: [u8]) needs { e2e.All } fails { base.Oops } {
+    let p = paths.join(dir, path)
+    let dir_ = paths.parent(p) ?? fail base.oops("a file in a folder")
+    files.create_dir_all(dir_) catch { e => fail base.oops("$e") }
+    files.write(p, bytes) catch { e => fail base.oops("$e") }
+}
+
+pub fn search(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, move input: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.op(keys, name, "search", "q", input.clone())?
+}
+
+/// A search's ranked sections.
+fn results(r: fragment.e2e.api.Reply) -> Vec<std.json.Value> {
+    (js.items(js.at(js.at(r.body, "result"), "results")))
+}
+
+/// Where a search's results are: path and heading, best first.
+priv fn found(r: fragment.e2e.api.Reply) -> Vec<(str, str)> {
+    (results(r).map({ x => at((js.at(x, "path").as_str() ?? ""), (js.at(x, "heading").as_str() ?? "")) }))
+}
+
+/// A section: its page's path and its heading.
+priv fn at(path: str, heading: str) -> (str, str) {
+    ("$path", "$heading")
+}
+
+priv fn index(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } {
+    ((try api.op(keys, name, "index_status", "st", js.obj([]))).map({ move r => js.at(r.body, "result").clone() }).ok() ?? std.json.Value.Null)
+}
+
+/// The index has taken in a sync: nothing pending, `pages` pages.
+priv fn settled(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, pages: u64) -> bool needs { e2e.All } {
+    let st = index(api, keys, name)
+    js.at(st, "pending") == js.of(0i64) && js.at(st, "pages") == js.of(pages)
+}
+
+priv const SOLAR: str = "garden/wiki/solar-panels.md"
+priv const CAFE: str = "garden/raw/2026-10-03-cafe-solaire.md"
+priv const NOTE: str = "garden/raw/roof-survey.md"
+priv const ASSET: str = "garden/raw/assets/roof-survey.bin"
+priv const GROWS: str = "garden/wiki/anemometer.md"
+priv const GUST: str = "garden/wiki/gust.md"
+priv const HEDGES: str = "garden/wiki/hedges.md"
+/// A page whose links go to its own heading, both ways a page writes one.
+priv const HEDGES_PAGE: str = "# Hedges\n\nRead [the details](#details), or [[#Details|the same by wikilink]].\n\n## Details\n\nA hawthorn hedge takes five years to thicken.\n"
+
+priv fn brain_listed(t: fragment.e2e.api.Reply, want: std.json.Value) -> bool {
+    (js.array(js.at(t.body, "triggers")) is .Some(l) && l.any({ x => js.at(x, "run") == js.text("changed") && (js.object(want) is .Some(w) && w.pairs().all({ pair => let (k, v) = pair; js.at(x, k) == js.of(v) })) }))
+}
+
+priv fn brain_installs(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.jobs.runs(api, keys, name, "&op=changed").filter({ r => js.at(r, "via") == js.text("installed") })
+}
+
+priv fn brain_get(api: fragment.e2e.api.Api, viewer_site: str, url: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "GET", url: url.clone(), cookie: .Some(viewer_site.clone()), ..fragment.e2e.api.Call.default() })?
+}
+
+// its page asks its own index, as the asker (`__search`): a member finds
+// the section, someone who may not read the brain is refused
+priv fn brain_ask(api: fragment.e2e.api.Api, name: str, cookie: Option<str>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call {
+        method: "POST",
+        url: api.site_url(name, "__search"),
+        cookie: cookie.clone(),
+        body: .Some(std.bytes.of_str("${std.json.encode(js.obj([("q", js.text("inverter"))]))}")),
+        content_type: .Some("application/json"),
+        ..fragment.e2e.api.Call.default()
+    })?
+}
+
+priv fn brain_woke_runs(keys: fragment.nip98.Keys, name: str, api: fragment.e2e.api.Api) -> Vec<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.jobs.runs(api, keys, name, "&op=changed").filter({ r => js.at(r, "via") == js.text("woke") })
+}
+
+priv fn brain_settled(keys: fragment.nip98.Keys, name: str, api: fragment.e2e.api.Api) -> bool needs { e2e.All } {
+    fragment.e2e.lanes.jobs.runs(api, keys, name, "&op=changed").all({ r => js.at(r, "status") != js.text("running") && js.at(r, "status") != js.text("queued") })
+}
+
+// someone coming back (its woke trigger, FIN-372) after changed's last
+// run did not succeed (paused while main moved: blocked): as if its
+// object had just started, an anonymous visit spends nothing, and the
+// first request a person makes starts changed once, as the brain, which
+// catches the marked page up
+priv fn brain_pause(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, paused: bool) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "POST", "/api/f/$name/pause", .Some(js.obj([("op", js.text("changed")), ("paused", js.of(paused))])))?
+}
+
+priv fn brain_woke(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> Vec<std.json.Value> needs { e2e.All } {
+    brain_woke_runs(keys, name, api)
+}
+
+// its page is the files view, on its graph: the brain's tree, its pages, titled by it
+priv fn brain_node(p: str) -> str {
+    "!!document.querySelector('#graph .node[data-path=\"$p\"]')"
+}
+
+priv fn brain_rows(label: str) -> str {
+    "[...document.querySelectorAll('#peek .peek-list')].find((l) => l.querySelector('h3')?.textContent.startsWith('$label'))?.querySelectorAll('.peek-row') ?? []"
+}
+
+priv fn brain_ask_2(q: str) -> str {
+    "(() => { window.__hold = null; const q = document.getElementById('q'); q.value = ${std.json.encode(q)}; q.dispatchEvent(new Event('input', { bubbles: true })); return true; })()"
+}
+
+priv fn brain_hash(h: str) -> str needs { e2e.All } fails { base.Oops } {
+    "(() => { location.hash = ${std.json.encode(h)}; return true; })()"
+}
+
+// a link, clicked from the preview, reads the page itself at its heading
+priv fn brain_follows(chosen: str, links: str, wait: u64, own: str, mut chrome: fragment.e2e.browser.Browser, tab: fragment.e2e.browser.Page, i: u64) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    chrome.eval(tab, chosen)?
+    let ready = chrome.until(tab, "document.querySelector('#peek .peek-title')?.textContent === 'Hedges' && $links.length === 2", wait)
+    if ready {
+        chrome.eval(tab, "($links[$i].click(), true)")?
+    }
+    let read = ready && chrome.until(tab, "location.hash.startsWith('$own') && document.querySelector('#reader .doc h1')?.textContent === 'Hedges'", wait)
+    js.obj([
+        ("read", js.of(read)),
+        ("hash", js.of(chrome.eval(tab, "location.hash")?)),
+        ("peek", js.of(chrome.eval(tab, "document.getElementById('peek')?.innerText.slice(0, 200) ?? ''")?)),
+    ])
+}
+
+priv fn brain_all_went(l: [std.json.Value]) -> bool {
+    l.len() == 2 && l.all({ w => js.at(w, "read") == js.yes(true) })
+}
+
+pub fn brain(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    // the code.storage fake (a pointer read back), a restart, Chrome
+    if !s.section("brain", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Chrome]) {
+        return
+    }
+    // an agent's CLI, and its person on the platform (the same person)
+    let home = s.dir("brain-home")?
+    s.login(api, home)?
+    let keys = s.cli_keys(home) ?? fail base.oops("the CLI logged in")
+    let session = api.sign_in(fragment.e2e.cli_email(fragment.core.npub.encode(keys.pubkey_hex()))?)?
+    let label = s.name("garden")
+
+    // made as the CLI makes it (`fragment create --template brain`): blessed, named, with a title
+    let made = (s.cli_json(api, home, ["create", label.clone(), "--template", "brain", "--title", "Garden", "--json"]) catch { e => js.obj([("error", js.of("$e"))]) })
+    let name = "${(js.at(made, "name").as_str() ?? "")}"
+    s.ok("the CLI makes a brain on the blessed brain template", (fragment.proto.split_fragment_name(name) is .Some((l, _)) && l == label), made)
+    if !(!name.is_empty()) { fail base.oops("no brain to test: ${std.json.encode(made)}") }
+    let repo = "${(js.at(made, "repo").as_str() ?? "")}"
+    let listed = s.eventually(WAIT, { =>
+        ((try fragment.e2e.lanes.shell.shell(api, session, "GET", "/api/fragments", .None, [])) is .Ok(r) &&
+            (js.array(js.at(r.body, "fragments")) is .Some(l) && l.any({ f => js.at(f, "name") == js.of(name) && js.at(f, "kind") == js.text("brain") && js.at(f, "title") == js.text("Garden") })))
+    })
+    s.ok("the person's list says it is a brain, and its title", listed, "")
+    let m = api.signed(keys, "GET", "/api/f/$name/file?path=fragment.json", .None)?
+    s.ok("it has no repo until its first file (the release's code runs it): no fragment.json of its own (404), and its making named no repo", m.status == 404 && repo.is_empty(), m)
+    // its preview, asked of its page as the release serves it, makes no repo
+    let asked = api.signed(keys, "POST", "/api/f/$name/card", .None)?
+    let brain_release = (fragment.templates.blessed.release("brain") ?? std.Default.default())
+    s.ok(
+        "a preview of it before its first file is asked of its release's page (its version the template's release), and makes no repo",
+        asked.status == 200 && js.at(asked.body, "live") == js.of(brain_release) && js.at(api.status(keys, name)?.body, "repo") == js.text(""),
+        asked,
+    )
+    let st = api.status(keys, name)?
+    let ops = js.at(js.at(st.body, "code"), "operations")
+    let release = fragment.templates.blessed.release("brain").map({ move r => "blessed:brain@$r" })
+    s.ok(
+        "the release's code runs on it, as its status names it: search, its index, and the job its file trigger starts",
+        js.at(js.at(st.body, "code"), "error").is_null()
+            && js.at(js.at(st.body, "code"), "id") == js.of(release)
+            && js.at(js.at(ops, "search"), "kind") == js.text("query")
+            && js.at(js.at(ops, "changed"), "kind") == js.text("job")
+            && js.at(js.at(ops, "changed"), "role") == js.text("viewer"),
+        js.at(st.body, "code"),
+    )
+    let t = api.signed(keys, "GET", "/api/f/$name/triggers", .None)?
+    s.ok(
+        "a file trigger keeps the index, an installed trigger takes each new release, and a woke trigger catches up when someone comes back",
+        brain_listed(t, js.obj([("files", js.text("**"))])) && brain_listed(t, js.obj([("installed", js.yes(true))])) && brain_listed(t, js.obj([("woke", js.yes(true))])),
+        t,
+    )
+    // each install of the release runs `changed` once, as the brain: a new
+    // release (an index of an older shape among them) is taken in with no
+    // one acting, at the brain's next request
+    let own = js.at(st.body, "npub").clone()
+    let first = s.eventually(WAIT, { => (brain_installs(api, keys, name).get_view(0) is .Some(r) && js.at(r, "status") == js.text("succeeded")) })
+    let stale = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("blessed-stale"))])))?
+    let asked = index(api, keys, name)
+    let again = s.eventually(WAIT, { =>
+        let l = brain_installs(api, keys, name)
+        l.len() == 2 && l.all({ r => js.at(r, "status") == js.text("succeeded") && js.at(r, "principal") == js.of(own) })
+    })
+    s.ok(
+        "its install ran changed once, as the brain; a newer release of the template runs it once more at the brain's next request, no one starting it",
+        first && stale.status == 200 && js.at(stale.body, "stale") == js.yes(true) && js.at(asked, "format").is_str() && again,
+        js.obj([("stale", js.of(stale.body)), ("installs", js.of(brain_installs(api, keys, name)))]),
+    )
+
+    // ingest, as an agent does: sync a folder, write a source and a page, sync
+    let dir = s.dir("brain")?
+    let dir_s = dir.clone()
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", dir_s.clone()])?
+    s.ok("an agent syncs a folder with the brain", out.status.success() && files.is_file(paths.join(dir, "fragment.json")), std.text.from_utf8_lossy(out.stderr))
+    let asset = bytes_of(1536 * 1024 + 7, 3)
+    let asset_sha = fragment.core.blob.sha256_hex(asset)
+    let asset_note = "---\ntype: asset\ntitle: Roof survey\nresource: raw/assets/roof-survey.bin\ndescription: The installer's survey of the south face.\nfinite_asset:\n  content_type: application/octet-stream\n  size: ${asset.len()}\n  content_hash: sha256:$asset_sha\n---\n\n# Roof survey\n\nThe installer's survey of the shed's south face, captured whole.\n"
+    for (path, bytes) in [
+        ("garden/index.md", std.bytes.of_str(INDEX)),
+        ("garden/log.md", std.bytes.of_str(LOG)),
+        ("garden/AGENTS.md", std.bytes.of_str(AGENTS)),
+        (CAFE, std.bytes.of_str(SOURCE)),
+        (SOLAR, std.bytes.of_str(PAGE)),
+        (NOTE, std.bytes.of_str(asset_note)),
+        (ASSET, asset.clone()),
+    ] {
+        write(dir, path, bytes)?
+    }
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", dir_s.clone()])?
+    s.ok("its sources and pages sync to main, with no deploy", out.status.success(), std.text.from_utf8_lossy(out.stderr))
+    let repo_files = api.signed(keys, "GET", "/api/f/$name/files", .None)?
+    let repo_paths: Vec<str> = (js.array(js.at(repo_files.body, "files")).map({ move l => seq.filter_map(l, { f => js.at(f, "path").as_str() }) }) ?? std.Default.default())
+    s.ok(
+        "its repo holds its face and its files, no code or site",
+        repo_paths.contains("fragment.json") && repo_paths.contains(SOLAR) && !repo_paths.any({ p => p == "app.mjs" || p.starts_with("site/") || p.starts_with("applib/") }),
+        e2e.debug(repo_paths),
+    )
+    // five pages: the index, the log, the source, the page, the asset's note (a wiki's AGENTS.md is no page)
+    let took = s.eventually(WAIT, { => settled(api, keys, name, 5) })
+    s.ok("the file trigger indexes what moved: five pages, nothing pending", took, index(api, keys, name))
+
+    let out = (try s.cli_json(api, home, ["call", name.clone(), "search", "--input", r#"{"q": "inverter"}"#, "--json"]))
+    let r = (out.ok().map({ move d => js.at(d, "result") }) ?? std.json.Value.Null)
+    let first = js.nth(js.at(r, "results"), 0).clone()
+    s.ok(
+        "a search from the CLI finds the page's section: path, heading, the headings above it, a snippet",
+        js.at(first, "rank") == js.of(1i64) && js.at(first, "path") == js.of(SOLAR) && js.at(first, "heading") == js.text("Inverters") && js.at(first, "ancestry") == js.list([js.text("Solar panels")]) && js.at(first, "title") == js.text("Solar panels")
+            && js.at(first, "wiki") == js.text("garden") && (js.at(first, "snippet").as_str() is .Some(t) && std.text.lower(t).contains("inverter")) && js.at(r, "pending") == js.of(0i64) && js.at(r, "indexing") == js.yes(false),
+        r,
+    )
+    let r = search(api, keys, name, js.obj([("q", js.text("photovoltaic"))]))?
+    s.ok(
+        "ranked: the page whose section is about it first, the source that mentions it after, before what only means something like it",
+        e2e.reach(found(r), 0, .Some(2)) == .Some([at(SOLAR, "Photovoltaic cells"), at(CAFE, "Café solaire")]),
+        r,
+    )
+    let r = search(api, keys, name, js.obj([("q", js.text("PHOTOVOLTAIC"))]))?
+    s.ok("a word finds it, whatever its case", (seq.first(found(r)) is .Some(f) && f.0 == SOLAR), r)
+    let r = search(api, keys, name, js.obj([("q", js.text("cafe"))]))?
+    // the page cites it as "the café article" (a link's words: FIN-367), as
+    // the log does: both after the source, in either order
+    s.ok(
+        "accents are ignored: cafe finds the café source first, and the page that cites it among the next",
+        (seq.first(found(r)) is .Some(f) && f.0 == CAFE) && seq.first_of(found(r), 3).any({ f => f.0 == SOLAR }),
+        r,
+    )
+    let r = search(api, keys, name, js.obj([("q", js.text("photovoltaic")), ("wiki", js.text("kitchen"))]))?
+    let mine = search(api, keys, name, js.obj([("q", js.text("photovoltaic")), ("wiki", js.text("garden")), ("limit", js.of(1i64))]))?
+    s.ok("a search narrows to one wiki, and to a limit", r.status == 200 && results(r).is_empty() && found(mine) == [at(SOLAR, "Photovoltaic cells")], "$r | $mine")
+    let r = search(api, keys, name, js.obj([("q", js.text("zeppelin"))]))?
+    s.ok("a wiki's AGENTS.md is read by agents, not searched", r.status == 200 && found(r).all({ f => f.0 != "garden/AGENTS.md" }), r)
+
+    // invalid: search syntax is words; a query too long is refused
+    let tried: Vec<(str, u16, bool)> = []
+    for q in ["inverter OR zebra", "heading:inverter", "\"inverter", "inverter*", "^inverter", "inverter)", "NEAR(inverter", "inverter AND"] {
+        let r = search(api, keys, name, js.obj([("q", js.of(q))]))?
+        tried.push((q.clone(), r.status, seq.first_of(found(r), 3).any({ f => f == at(SOLAR, "Inverters") })))
+    }
+    s.ok(
+        "OR, a column filter, quotes, stars, carets, brackets, NEAR and a dangling AND are words, never a syntax error: each finds the Inverters section",
+        tried.all({ pair => let (_, status, found) = pair; status == 200 && found }),
+        e2e.debug(tried),
+    )
+    let r = search(api, keys, name, js.obj([("q", js.text("?! …"))]))?
+    s.ok("a query with no word is no error", r.status == 200, r)
+    let r = search(api, keys, name, js.obj([("q", js.of(std.text.repeat("x", 257)))]))?
+    s.ok("a query over 256 characters is refused (400), naming it", r.status == 400 && r.message().contains("/q"), r)
+    let r = search(api, keys, name, js.obj([("q", js.text(""))]))?
+    let r2 = search(api, keys, name, js.obj([("q", js.text("inverter")), ("limit", js.of(51i64))]))?
+    let r3 = search(api, keys, name, js.obj([("q", js.text("inverter")), ("sql", js.text("1"))]))?
+    s.ok("an empty query, a limit over 50, and an unknown field are refused (400)", r.status == 400 && r2.status == 400 && r3.status == 400, "$r | $r2 | $r3")
+
+    // access is the brain's members: a viewer searches, a stranger may not
+    let (viewer, viewer_session) = fragment.e2e.lanes.templates.person(api)?
+    let r = api.share(name, fragment.core.npub.encode(viewer.pubkey_hex()), "viewer")?
+    if !(r.status == 200) { fail base.oops("adding a viewer: $r") }
+    let r = search(api, viewer, name, js.obj([("q", js.text("inverter"))]))?
+    s.ok("a viewer may search", r.status == 200 && (seq.first(found(r)) is .Some(f) && f.0 == SOLAR), r)
+    let stranger = api.person()?
+    let r = search(api, stranger, name, js.obj([("q", js.text("inverter"))]))?
+    let anon = api.browser_op(name, "search", "q", js.obj([("q", js.text("inverter"))]), .None)?
+    s.ok("a stranger may not (403), nor anyone without the link (401)", r.status == 403 && anon.status == 401, "$r | $anon")
+    // a viewer reads it through the CLI, as the guide's parent refresh
+    // reads a child: its main pin, then a page whole, signed and sent to
+    // the platform (a brain's own address serves no platform API)
+    let reader = s.dir("brain-viewer-home")?
+    s.login(api, reader)?
+    let reader_keys = s.cli_keys(reader) ?? fail base.oops("the viewer's CLI logged in")
+    let r = api.share(name, fragment.core.npub.encode(reader_keys.pubkey_hex()), "viewer")?
+    if !(r.status == 200) { fail base.oops("adding the CLI's viewer: $r") }
+    let pin = ((try s.cli_json(api, reader, ["status", name.clone(), "--json"])).map({ move d => js.at(js.at(d, "pins"), "main").clone() }).ok() ?? std.json.Value.Null)
+    let read = s.cli(api, reader, ["read", name.clone(), SOLAR])?
+    let read_json = (s.cli_json(api, reader, ["read", name.clone(), SOLAR, "--json"]) catch { e => js.obj([("error", js.of("$e"))]) })
+    let missing = s.cli(api, reader, ["read", name.clone(), "garden/wiki/none.md"])?
+    s.ok(
+        "a viewer's CLI reads a brain's main pin (fragment status) and a page whole (fragment read; --json its text), and a missing page is refused",
+        (pin.as_str() is .Some(p) && !p.is_empty())
+            && read.status.success()
+            && read.stdout == std.bytes.of_str(PAGE)
+            && js.at(read_json, "path") == js.of(SOLAR)
+            && js.at(read_json, "text") == js.of(PAGE)
+            && !missing.status.success(),
+        js.obj([
+            ("pin", js.of(pin)),
+            ("read", js.of(std.text.from_utf8_lossy(read.stderr))),
+            ("json", js.of(read_json)),
+            ("missing", js.of(std.text.from_utf8_lossy(missing.stderr))),
+        ]),
+    )
+    // a viewer may start the index's job, which costs nothing with nothing to do: no full pass is theirs
+    let writes = js.at(index(api, keys, name), "writes").clone()
+    let r = api.op(viewer, name, "reindex", "r", js.obj([("full", js.yes(true))]))?
+    let r2 = api.op(viewer, name, "mark", "m", js.obj([("paths", js.list([])), ("full", js.yes(true))]))?
+    let started = api.op(viewer, name, "changed", "v-changed", js.obj([("full", js.yes(true))]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, keys, name, fragment.e2e.lanes.jobs.started(started), ["succeeded", "held"], WAIT)
+    s.ok(
+        "a viewer may start the index's job: with nothing to do it takes two steps and writes nothing, and a full pass is an editor's alone",
+        r.status == 200 && js.at(js.at(r.body, "result"), "claimed") == js.of(0i64) && r2.status == 200 && js.at(js.at(r2.body, "result"), "full") == js.yes(false)
+            && js.at(run, "status") == js.text("succeeded") && js.at(js.at(run, "output"), "steps") == js.of(1i64) && js.at(js.at(run, "output"), "full") == js.yes(false) && js.at(index(api, keys, name), "writes") == js.of(writes),
+        js.obj([("reindex", js.of(r.body)), ("mark", js.of(r2.body)), ("run", js.of(run))]),
+    )
+
+    // an asset: its bytes a blob, named by its source note, served
+    // its repo, made by its first sync
+    let repo = "${(js.at(api.status(keys, name)?.body, "repo").as_str() ?? "")}"
+    let pointer = (s.file_at(repo, "main", ASSET)? ?? std.Default.default())
+    s.ok(
+        "an asset of 1 MiB or more is a blob: a pointer in git",
+        (fragment.core.blob.parse(pointer) is .Some(p) && p.sha256 == asset_sha && p.size == asset.len()),
+        std.text.from_utf8_lossy(pointer),
+    )
+    let r = search(api, keys, name, js.obj([("q", js.text("roof survey"))]))?
+    s.ok("its source note is searched", (seq.first(found(r)) is .Some(f) && f.0 == NOTE), r)
+    let viewer_site = "fragment_site=${fragment.e2e.lanes.signin.site_cookie(api, viewer_session, name)?}"
+    let note = brain_get(api, viewer_site, api.site_url(name, "__file?path=${fragment.e2e.api.url_enc(NOTE)}"))?
+    let resource = "${(seq.find_map(note.text.lines(), { l => (try l.strip_prefix("resource: ")).ok() }) ?? "")}"
+    let hash = "${(seq.find_map(note.text.lines(), { l => (try l.trim().strip_prefix("content_hash: sha256:")).ok() }) ?? "")}"
+    let bytes = brain_get(api, viewer_site, api.site_url(name, "__file?path=${fragment.e2e.api.url_enc("garden/$resource")}"))?
+    s.ok(
+        "the note names its asset, whose bytes the platform serves a member: the blob it hashes to",
+        note.status == 200 && bytes.status == 200 && bytes.bytes == asset.clone() && hash == asset_sha,
+        "note ${note.status} ($resource), its bytes ${bytes.status} (${bytes.bytes.len()})",
+    )
+    // its page is the files view (FIN-372): its files and the release's guide
+    // and front page, searchable, its status line its own query
+    let listing = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, "__files"), cookie: .Some(viewer_site.clone()), extra: [("accept", "application/json")], ..fragment.e2e.api.Call.default() })?
+    let front = brain_get(api, viewer_site, api.site_url(name, "__file?path=index.md"))?
+    let guide = brain_get(api, viewer_site, api.site_url(name, "__file?path=AGENTS.md"))?
+    let listed: Vec<str> = (js.array(js.at(listing.body, "files")).map({ move l => seq.filter_map(l, { f => js.at(f, "path").as_str() }) }) ?? std.Default.default())
+    s.ok(
+        "its files view lists the brain's files with the release's guide and front page (never its machinery), searchable, its status line index_status",
+        front.text.contains("Each folder here is a wiki") && guide.text.starts_with("# This brain")
+            && listed.contains("index.md") && listed.contains("AGENTS.md") && listed.contains(SOLAR) && !listed.contains("fragment.json")
+            && js.at(listing.body, "searchable") == js.yes(true) && js.at(listing.body, "status") == js.text("index_status"),
+        js.obj([("files", js.of(listing.body)), ("front", js.of(front.status))]),
+    )
+    let (member, stranger) = (brain_ask(api, name, .Some(viewer_site.clone()))?, brain_ask(api, name, .None)?)
+    s.ok(
+        "its page searches its own index as the asker: a member finds the section, a stranger is refused",
+        member.status == 200 && js.at(js.nth(js.at(member.body, "results"), 0), "source") == js.of(SOLAR) && js.at(js.nth(js.at(member.body, "results"), 0), "heading") == js.text("Inverters") && ((stranger.status) >= 400 && (stranger.status) < 500),
+        js.obj([("member", js.of(member.body)), ("stranger", js.of(stranger.status))]),
+    )
+    let out = (try s.cli_json(api, home, ["call", name.clone(), "guide", "--input", "{}", "--json"]))
+    s.ok("an agent reads the guide from the CLI", (out is .Ok(d) && js.at(js.at(d, "result"), "text") == js.of(guide.text)), (out.map({ move d => base.first_chars("${std.json.encode(js.at(js.at(d, "result"), "text"))}", 80) }) catch { e => "$e" }))
+
+    // replay: the same files again change nothing in the index
+    let before = index(api, keys, name)
+    let ranked = found(search(api, keys, name, js.obj([("q", js.text("photovoltaic"))]))?)
+    let all: Vec<str> = ["garden/index.md", "garden/log.md", "garden/AGENTS.md", CAFE, SOLAR, NOTE, ASSET]
+    for (id, input) in [("again", js.obj([("paths", js.of(all))])), ("again-full", js.obj([("paths", js.list([])), ("full", js.yes(true))]))] {
+        let r = api.op(keys, name, "changed", id, input.clone())?
+        let run = fragment.e2e.lanes.jobs.settle(api, keys, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], WAIT)
+        if !(js.at(run, "status") == js.text("succeeded")) { fail base.oops("the replayed run: ${std.json.encode(run)}") }
+    }
+    let after = index(api, keys, name)
+    let again = found(search(api, keys, name, js.obj([("q", js.text("photovoltaic"))]))?)
+    s.ok(
+        "the same paths again, and every file read again, write nothing: the same pages, sections, and ranks",
+        js.at(after, "writes") == js.at(before, "writes") && js.at(after, "sections") == js.at(before, "sections") && js.at(after, "pages") == js.of(5i64) && again == ranked,
+        js.obj([("before", js.of(before)), ("after", js.of(after))]),
+    )
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", dir_s.clone()])?
+    s.ok("and a sync with nothing new leaves it as it was", out.status.success() && js.at(index(api, keys, name), "writes") == js.at(before, "writes"), index(api, keys, name))
+
+    // restart: the index survives, and follows the next change
+    s.stop()?
+    let api = s.start(false)?
+    let st = index(api, keys, name)
+    let r = search(api, keys, name, js.obj([("q", js.text("inverter"))]))?
+    s.ok(
+        "after a restart the index is as it was, and answers at once",
+        js.at(st, "writes") == js.at(before, "writes") && js.at(st, "sections") == js.at(before, "sections") && js.at(st, "pending") == js.of(0i64) && found(r).get_view(0) == .Some(at(SOLAR, "Inverters")),
+        js.obj([("index", js.of(st)), ("search", js.of(r.body))]),
+    )
+    let page = "$PAGE"
+    page.push(BATTERIES)
+    write(dir, SOLAR, std.bytes.of_str(page))?
+    let draft = s.cli(api, home, ["verify", name.clone(), "--page", SOLAR, "--dir", dir_s.clone(), "--json"])?
+    let answer = (js.decode_bytes<std.json.Value>(draft.stdout) ?? std.json.Value.Null)
+    s.ok("a local edit alone cannot confirm a Brain update", draft.status.code() == .Some(3) && js.at(js.at(answer, "data"), "state") == js.text("different"), answer)
+    files.remove_file(paths.join(dir, CAFE)) catch { e => fail base.oops("$e") }
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", dir_s.clone()])?
+    let followed = s.eventually(WAIT, { =>
+        settled(api, keys, name, 4) && ((try search(api, keys, name, js.obj([("q", js.text("lithium"))]))) is .Ok(r) && found(r).get_view(0) == .Some(at(SOLAR, "Batteries")))
+    })
+    let st = index(api, keys, name)
+    let r = search(api, keys, name, js.obj([("q", js.text("cafe"))]))?
+    s.ok(
+        "then a change is indexed and a removed page leaves it: only those two written",
+        out.status.success() && followed && js.at(st, "writes").as_i64() == js.at(before, "writes").as_i64().map({ move w => w + 2 }) && found(r).all({ f => f.0 != CAFE }),
+        js.obj([("index", js.of(st)), ("cafe", js.of(r.body))]),
+    )
+
+    // a page the index has no room for is left out, saying why, and taken once there is room
+    // (the index's 507 crosses the capability whole)
+    let held_chunks = (js.at(js.at(index(api, keys, name), "index"), "chunks").as_u64() ?? 0)
+    let capped = fragment.e2e.lanes.ledger.lever(api, name, "search-index", js.obj([("chunks_max", js.of(held_chunks))]))?
+    write(dir, "garden/wiki/wind.md", b"# Wind\n\nA small turbine on the ridge.\n")?
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", dir_s.clone()])?
+    let left_out = s.eventually(WAIT, { =>
+        let st = index(api, keys, name)
+        js.at(st, "pending") == js.of(0i64) && (js.array(js.at(st, "skipped")) is .Some(l) && l.any({ x => js.at(x, "path") == js.text("garden/wiki/wind.md") && (js.at(x, "why").as_str() is .Some(w) && w.contains("full")) }))
+    })
+    let check = ["verify", name.clone(), "--page", "garden/wiki/wind.md", "--dir", dir_s.clone(), "--json"]
+    let saved = s.cli(api, home, check)?
+    let answer = (js.decode_bytes<std.json.Value>(saved.stdout) ?? std.json.Value.Null)
+    s.ok("a page left out of search is only saved", saved.status.code() == .Some(6) && js.at(js.at(answer, "data"), "state") == js.text("saved"), answer)
+    let roomy = fragment.e2e.lanes.ledger.lever(api, name, "search-index", js.obj([("chunks_max", js.of(50_000i64))]))?
+    let r = api.op(keys, name, "changed", "after-room", js.obj([("paths", js.list([js.text("garden/wiki/wind.md")]))]))?
+    fragment.e2e.lanes.jobs.settle(api, keys, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held"], WAIT)
+    let taken = search(api, keys, name, js.obj([("q", js.text("turbine ridge"))]))?
+    let receipt = s.cli_json(api, home, check)?
+    s.ok("the same file verifies once search holds its revision", js.at(receipt, "state") == js.text("indexed"), receipt)
+    s.ok(
+        "a page past the index's room is left out (\"the index is full\", in index_status), and taken at its next pass once there is room",
+        capped.status == 200 && out.status.success() && left_out && roomy.status == 200 && (found(taken).get_view(0) is .Some(f) && f.0 == "garden/wiki/wind.md"),
+        js.obj([("index", js.of(index(api, keys, name))), ("taken", js.of(taken.body))]),
+    )
+
+    // embeddings moved to another space: the first page written empties the index (`cleared`,
+    // across the capability), and the brain writes every page again
+    s.stop()?
+    let api = s.start_repinned()?
+    let before = index(api, keys, name)
+    let page = "$PAGE"
+    page.push(BATTERIES)
+    page.push("\n## Tilt\n\nThe panels lean thirty degrees.\n")
+    write(dir, SOLAR, std.bytes.of_str(page))?
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", dir_s.clone()])?
+    let rebuilt = s.eventually(WAIT, { =>
+        let st = index(api, keys, name)
+        js.at(st, "indexing") == js.yes(false) && js.at(js.at(st, "index"), "semantic") == js.text("on")
+            && ((try search(api, keys, name, js.obj([("q", js.text("roof survey"))]))) is .Ok(r) && (results(r).get_view(0) is .Some(h) && js.at(h, "path") == js.of(NOTE) && (js.array(js.at(h, "signals")) is .Some(s) && s.any({ x => x == js.text("semantic") }))))
+    })
+    let after = index(api, keys, name)
+    s.ok(
+        "embeddings moved to another space: one page written empties the index, and the brain writes every page again (an unchanged page found by meaning again)",
+        out.status.success() && rebuilt && (js.at(after, "writes").as_u64() ?? 0) >= (js.at(before, "writes").as_u64() ?? 0) + (js.at(after, "pages").as_u64() ?? 0),
+        js.obj([("before", js.of(before)), ("after", js.of(after))]),
+    )
+    if !(s.eventually(WAIT, { => brain_settled(keys, name, api) })) { fail base.oops("changed's runs never ended before the restart") }
+    let woken = brain_woke_runs(keys, name, api).len()
+    s.stop()?
+    let api = s.start(false)?
+    // a fresh start with nothing changed since changed last ran: the first
+    // request someone makes (this one) has the woke trigger's chance, and
+    // starts nothing (its chance spent: the lever says it had it)
+    let _ = index(api, keys, name)
+    let decided = s.eventually(WAIT, { => ((try fragment.e2e.lanes.ledger.lever(api, name, "woke-reset", js.obj([]))) is .Ok(r) && js.at(r.body, "had") == js.yes(true)) })
+    s.ok(
+        "a restart with nothing changed since changed's last run starts no run when someone comes back",
+        decided && brain_woke_runs(keys, name, api).len() == woken,
+        js.obj([("woke", js.of(brain_woke_runs(keys, name, api))), ("before", js.of(woken))]),
+    )
+
+    // behind its files (a page marked, no run on it), a search says so, and how to finish it
+    let r = api.op(keys, name, "mark", "behind", js.obj([("paths", js.list([js.of(SOLAR)])), ("full", js.yes(false))]))?
+    let behind = search(api, keys, name, js.obj([("q", js.text("inverter"))]))?
+    s.ok(
+        "a page marked alone is not indexed, and mark says to call changed after it",
+        r.status == 200 && js.at(js.at(r.body, "result"), "marked") == js.of(1i64) && (js.at(js.at(r.body, "result"), "hint").as_str() is .Some(h) && h.contains("call changed after mark")),
+        r,
+    )
+    s.ok(
+        "an index behind its files says so: indexing, results may be incomplete, and the job that finishes it",
+        r.status == 200 && js.at(js.at(behind.body, "result"), "indexing") == js.yes(true) && (js.at(js.at(behind.body, "result"), "hint").as_str() is .Some(h) && h.contains("changed")) && found(behind).get_view(0) == .Some(at(SOLAR, "Inverters")),
+        behind,
+    )
+
+    brain_pause(api, keys, name, true)?
+    write(dir, "garden/raw/assets/roof.txt", b"a source's bytes, while changed was paused")?
+    let synced = s.cli(api, home, ["sync", name.clone(), "--dir", dir_s.clone()])?
+    let blocked = s.eventually(WAIT, { => (fragment.e2e.lanes.jobs.runs(api, keys, name, "&op=changed").get_view(0) is .Some(r) && js.at(r, "status") == js.text("blocked")) })
+    if !(synced.status.success() && blocked) { fail base.oops("a move of main while changed was paused left no blocked run") }
+    brain_pause(api, keys, name, false)?
+    let woke_before = brain_woke(api, keys, name).len()
+    let armed = fragment.e2e.lanes.ledger.lever(api, name, "woke-reset", js.obj([]))?
+    let anonymous = api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(name, ""), ..fragment.e2e.api.Call.default() })?
+    let kept = fragment.e2e.lanes.ledger.lever(api, name, "woke-reset", js.obj([]))?
+    let .Some(chrome) = s.browser()? else {
+        s.ok("Chrome is installed for the brain's page (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer chrome.end()
+    chrome.set_cookie("${api.base}/", "fragment_session", viewer_session)?
+    let tab = chrome.open(api.site_url(name, "__signin?return=/"))?
+    let wait = os.secs(20)
+    let shown = chrome.until(tab, "document.getElementById('tree')?.textContent.includes('garden') && !document.getElementById('graph').hidden && ${brain_node(SOLAR)} && ${brain_node("garden/index.md")}", wait)
+    let caught_up = s.eventually(WAIT, { =>
+        let l = brain_woke(api, keys, name)
+        l.len() == woke_before + 1 && l.all({ r => js.at(r, "status") == js.text("succeeded") && js.at(r, "principal") == js.of(own) }) && js.at(index(api, keys, name), "indexing") == js.yes(false)
+    })
+    s.ok(
+        "someone coming back catches the index up: an anonymous visit spends nothing; a member's page starts one run of changed, as the brain; the requests after start none",
+        armed.status == 200 && anonymous.status < 500 && js.at(kept.body, "had") == js.yes(false) && caught_up && brain_woke(api, keys, name).len() == woke_before + 1,
+        js.obj([("woke", js.of(brain_woke(api, keys, name))), ("kept", js.of(kept.body)), ("index", js.of(index(api, keys, name)))]),
+    )
+    let _ = fragment.e2e.lanes.ledger.lever(api, name, "woke-reset", js.obj([]))?
+    let _ = index(api, keys, name)
+    let decided = s.eventually(WAIT, { => ((try fragment.e2e.lanes.ledger.lever(api, name, "woke-reset", js.obj([]))) is .Ok(r) && js.at(r.body, "had") == js.yes(true)) })
+    s.ok("and coming back again, with nothing changed since, starts none", decided && brain_woke(api, keys, name).len() == woke_before + 1, js.of(brain_woke(api, keys, name)))
+    let brand = chrome.eval(tab, "document.getElementById('brand')?.textContent ?? ''")?
+    s.ok("its page is the files view on its graph: the brain's tree and its pages, titled by the brain", shown && brand == js.text("Garden"), chrome.eval(tab, "document.body.innerText.slice(0, 300)")?)
+    // a page chosen in the graph is previewed with what links to it, as the
+    // reader resolves links; the café source, removed above, left the graph
+    // and its link with it
+    chrome.eval(tab, "(location.hash = '#graph/$SOLAR', true)")?
+    let previewed = chrome.until(
+        tab,
+        "document.querySelector('#peek .peek-title')?.textContent === 'Solar panels' && [...${brain_rows("Links to")}].length === 0 && ['garden/index.md', 'garden/log.md'].every((p) => [...${brain_rows("Linked from")}].some((r) => r.dataset.path === p)) && document.querySelector('#tree .row.active')?.dataset.path === '$SOLAR' && !${brain_node(CAFE)}",
+        wait,
+    )
+    s.ok("a page chosen in its graph is previewed, with the index and the log that link to it (the source it linked, removed, gone with its link), and marked in the tree", previewed, chrome.eval(tab, "document.getElementById('peek')?.innerText.slice(0, 400) ?? ''")?)
+    // its front page, read, and a page that says what links to it
+    chrome.eval(tab, "(location.hash = '#/index.md', true)")?
+    let front = chrome.until(tab, "document.getElementById('reader')?.textContent.includes('Each folder here is a wiki') && document.getElementById('graph').hidden", wait)
+    chrome.eval(tab, "(location.hash = '#/$SOLAR', true)")?
+    let linked = chrome.until(tab, "[...document.querySelectorAll('#reader .linked-row')].some((a) => a.dataset.path === 'garden/index.md')", wait)
+    s.ok("its front page reads, and a page read lists the pages that link to it", front && linked, chrome.eval(tab, "document.getElementById('reader')?.innerText.slice(-300) ?? ''")?)
+    let status = chrome.until(tab, "/searchable/.test(document.getElementById('status-line')?.textContent ?? '')", wait)
+    s.ok("its status line is its own (index_status's line)", status, chrome.eval(tab, "document.getElementById('status')?.innerText ?? ''")?)
+    chrome.eval(tab, "(() => { const q = document.getElementById('q'); q.value = 'inverter'; q.dispatchEvent(new Event('input', { bubbles: true })); return true; })()")?
+    let listed = chrome.until(tab, "document.querySelector('.hit .hit-title')?.textContent === 'Solar panels'", wait)
+    let said = chrome.eval(tab, "document.querySelector('.hit')?.innerText ?? ''")?
+    s.ok("its search lists the ranked sections", listed && (said.as_str() is .Some(t) && t.contains("Inverters")), said)
+    // the page as a person sees it (kept with the run's scratch: FRAGMENT_E2E_KEEP)
+    let _ = (try chrome.screenshot(tab, paths.join(s.dir("brain-page")?, "search.png")))
+    chrome.click(tab, ".hit")?
+    let opened = chrome.until(tab, "document.querySelector('#reader .doc')?.textContent.includes('Photovoltaic cells')", wait)
+    s.ok("and a hit opens its page in the files view", opened, chrome.eval(tab, "document.getElementById('reader')?.innerText.slice(0, 200) ?? ''")?)
+
+    // a view asked later wins, whichever answer comes first (FIN-372's
+    // review). The page's fetch is held where a test says (`__hold`), then
+    // let go. A held answer's body, once read, counts `__consumed`, and the
+    // view's continuation after that read runs in the same turn, so an
+    // evaluation after the count sees all it did: no clock to wait on.
+    chrome.eval(tab, fragment.e2e.browser.HOLD_FETCH)?
+    let let_go = "(window.__held.splice(0).forEach((go) => go()), true)"
+    let solar_read = "(window.__hold = /__file\\?path=garden%2Fwiki%2Fsolar/, true)"
+    // a search out, then a file opened: the search's late answer leaves the file
+    chrome.eval(tab, "(window.__hold = /__search/, true)")?
+    chrome.eval(tab, brain_ask_2("lithium").replace("window.__hold = null; ", ""))?
+    let search_held = chrome.until(tab, "window.__held.length === 1", wait)
+    chrome.eval(tab, "(window.__hold = null, true)")?
+    chrome.eval(tab, brain_hash("#/$NOTE")?)?
+    let file_shown = chrome.until(tab, "document.querySelector('#reader .doc h1')?.textContent === 'Roof survey'", wait)
+    chrome.eval(tab, let_go)?
+    let search_answered = chrome.until(tab, "window.__consumed === 1", wait)
+    let file_stays = chrome.eval(tab, "document.querySelector('#reader .doc h1')?.textContent === 'Roof survey' && !document.querySelector('.hits')")? == js.yes(true)
+    // a file being read, then a search: the file's late answer leaves the results
+    chrome.eval(tab, solar_read)?
+    chrome.eval(tab, brain_hash("#/$SOLAR")?)?
+    let read_held = chrome.until(tab, "window.__held.length === 1", wait)
+    chrome.eval(tab, brain_ask_2("turbine"))?
+    let hits_shown = chrome.until(tab, "document.querySelectorAll('.hit').length > 0", wait)
+    chrome.eval(tab, let_go)?
+    let read_answered = chrome.until(tab, "window.__consumed === 2", wait)
+    let hits_stay = chrome.eval(tab, "document.querySelectorAll('.hit').length > 0 && !document.querySelector('#reader .doc')")? == js.yes(true)
+    // a section's file still being read, chosen again: it is read again for
+    // the newer view and drawn, whatever the first read's answer does later
+    chrome.eval(tab, solar_read)?
+    chrome.eval(tab, brain_hash("#/$SOLAR#Inverters")?)?
+    let first_held = chrome.until(tab, "window.__held.length === 1", wait)
+    chrome.eval(tab, "(window.__hold = null, window.dispatchEvent(new HashChangeEvent('hashchange')), true)")?
+    let drawn = chrome.until(tab, "document.querySelector('#reader .doc h1')?.textContent === 'Solar panels'", wait)
+    chrome.eval(tab, let_go)?
+    let first_answered = chrome.until(tab, "window.__consumed === 3", wait)
+    let stays_drawn = chrome.eval(tab, "document.querySelector('#reader .doc h1')?.textContent === 'Solar panels'")? == js.yes(true)
+    s.ok(
+        "a view asked later wins, whichever answer comes first: a search answered after a file was opened leaves the file; a file read answered after a search leaves its results; a section's file chosen again while still read is drawn",
+        search_held && file_shown && search_answered && file_stays && read_held && hits_shown && read_answered && hits_stay && first_held && drawn && first_answered && stays_drawn,
+        js.obj([
+            ("search", js.list([js.of(search_held), js.of(file_shown), js.of(search_answered), js.of(file_stays)])),
+            ("read", js.list([js.of(read_held), js.of(hits_shown), js.of(read_answered), js.of(hits_stay)])),
+            ("again", js.list([js.of(first_held), js.of(drawn), js.of(first_answered), js.of(stays_drawn)])),
+        ]),
+    )
+
+    // a page an agent wrote is data, whatever a model put in it (audit H2:
+    // the viewer's markdown once went into innerHTML): its markup is text
+    write(dir, "garden/raw/hostile.md", EMBED_HOSTILE_NOTE_MD)?
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", dir_s.clone()])?
+    chrome.eval(tab, "location.hash = '#/garden/raw/hostile.md'; true")?
+    let shown = out.status.success() && chrome.until(tab, "document.querySelector('#reader .doc h1')?.textContent === 'A hostile note'", wait)
+    e2e.sleep(os.ms(500))
+    s.ok(
+        "a brain's page shows its <img onerror>, <script>, <svg onload> and javascript: links as their text, and runs none of it",
+        shown && chrome.eval(tab, "(() => { const c = document.querySelector('#reader .doc'); return window.__ran === undefined && !c.querySelector('img,script,svg,iframe,a[href^=\"javascript\" i]') && c.textContent.includes('<img src=x onerror='); })()")? == js.yes(true),
+        chrome.eval(tab, "JSON.stringify({ ran: window.__ran ?? null, text: document.getElementById('reader')?.innerText.slice(0, 400) })")?,
+    )
+
+    // a page previewed in the graph links to its own headings, whichever
+    // page the reader read last (or none, on a visit that opens on the graph)
+    write(dir, HEDGES, std.bytes.of_str(HEDGES_PAGE))?
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", dir_s.clone()])?
+    if !(out.status.success()) { fail base.oops("the hedges page synced: ${std.text.from_utf8_lossy(out.stderr)}") }
+    let own = "#/$HEDGES#"
+    let links = "document.querySelectorAll('#peek .peek-text a')"
+    let chosen = "(location.hash = '#graph/$HEDGES', true)"
+    // each link (0, the markdown one; 1, the wikilink) on a fresh visit,
+    // which opens on the graph with no page read yet
+    let first: Vec<std.json.Value> = []
+    for i in 0..2 {
+        let fresh = chrome.open(api.site_url(name, "__signin?return=/"))?
+        let on_graph = chrome.until(fresh, "!document.getElementById('graph').hidden && !!document.querySelector('#graph .node[data-path=\"$HEDGES\"]')", wait)
+        first.push(if on_graph { brain_follows(chosen, links, wait, own, mut chrome, fresh, i)? } else { js.obj([("read", js.yes(false)), ("on graph", js.yes(false))]) })
+    }
+    // and each after the front page was read (the first tab, reloaded to know the new page)
+    chrome.reload(tab)?
+    let after: Vec<std.json.Value> = []
+    for i in 0..2 {
+        chrome.eval(tab, "(location.hash = '#/index.md', true)")?
+        let read = chrome.until(tab, "document.getElementById('reader')?.textContent.includes('Each folder here is a wiki')", wait)
+        after.push(if read { brain_follows(chosen, links, wait, own, mut chrome, tab, i)? } else { js.obj([("read", js.yes(false)), ("front page read", js.yes(false))]) })
+    }
+    s.ok(
+        "a page previewed in its graph links to its own heading, by link and by wikilink: on a visit that opened on the graph, and after another page was read",
+        brain_all_went(first) && brain_all_went(after),
+        js.obj([("fresh", js.of(first)), ("after another page", js.of(after))]),
+    )
+
+    // a page that grows past 1 MiB leaves the index: no file left main, so the
+    // platform forgets nothing, and only the brain's fenced delete takes it out
+    // (across the capability, its source whole). Last here: a newer writer's
+    // fence, set through the owner's API as a batch that took the page after
+    // this one's claim lapsed would, stays for the life.
+    write(dir, GROWS, b"# Anemometer\n\nAn anemometer on the ridge counts the wind.\n")?
+    write(dir, GUST, b"# Gust\n\nThe strongest gust this winter.\n")?
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", dir_s.clone()])?
+    let small = s.eventually(WAIT, { =>
+        js.at(index(api, keys, name), "pending") == js.of(0i64)
+            && ((try search(api, keys, name, js.obj([("q", js.text("anemometer"))]))) is .Ok(r) && (seq.first(found(r)) is .Some(f) && f.0 == GROWS))
+            && ((try search(api, keys, name, js.obj([("q", js.text("strongest gust"))]))) is .Ok(r) && (seq.first(found(r)) is .Some(f) && f.0 == GUST))
+    })
+    if !(out.status.success() && small) { fail base.oops("the two small pages indexed: ${std.json.encode(index(api, keys, name))}") }
+    let newer = js.obj([
+        ("source", js.of(GUST)),
+        ("revision", js.text("newer")),
+        ("title", js.text("Gust")),
+        ("fields", js.obj([("wiki", js.text("garden"))])),
+        ("sections", js.list([js.obj([("id", js.text("s0")), ("text", js.text("A newer writer's gale."))])])),
+        ("fence", js.of(1u64 << 40)),
+    ])
+    let newer = api.signed(keys, "POST", "/api/f/$name/search/upsert", .Some(newer))?
+    if !(newer.status == 200) { fail base.oops("the newer writer's write: $newer") }
+    write(dir, GROWS, std.bytes.of_str(std.text.repeat("An anemometer on the ridge counts the wind.\n", 25_000)))?
+    write(dir, GUST, std.bytes.of_str(std.text.repeat("The strongest gust this winter.\n", 35_000)))?
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", dir_s.clone()])?
+    let skipped = s.eventually(WAIT, { =>
+        (js.array(js.at(index(api, keys, name), "skipped")) is .Some(l) && l.any({ x => js.at(x, "path") == js.of(GROWS) && (js.at(x, "why").as_str() is .Some(w) && w.contains("1 MiB")) }))
+    })
+    let gone = search(api, keys, name, js.obj([("q", js.text("anemometer"))]))?
+    s.ok(
+        "a page grown past 1 MiB (a blob, still at main) is taken out of the index by the brain's fenced delete, and listed as skipped",
+        out.status.success() && skipped && gone.status == 200 && found(gone).all({ f => f.0 != GROWS }),
+        js.obj([("index", js.of(index(api, keys, name))), ("anemometer", js.of(gone.body))]),
+    )
+    let done = s.eventually(WAIT, { => js.at(index(api, keys, name), "pending") == js.of(0i64) })
+    let stands = search(api, keys, name, js.obj([("q", js.text("gale"))]))?
+    s.ok(
+        "a delete below a newer writer's fence is refused across the capability whole: the brain counts it stale, fails nothing, and the newer write stands",
+        done && (found(stands).get_view(0) is .Some(f) && f.0 == GUST),
+        js.obj([("index", js.of(index(api, keys, name))), ("gale", js.of(stands.body))]),
+    )
+    fragment.e2e.lanes.brain_parent.run(mut s, api, keys)?
+    fragment.e2e.lanes.brain_ingest.run(mut s, api, keys, home)?
+
+}
+
+/// A brain's pages, made up for `brain-release`: two wikis, five pages.
+priv const RELEASE_PAGES: [(str, str); 5] = [
+    ("garden/index.md", "# garden\n\n- [[garden/wiki/tomatoes.md|Tomatoes]]\n"),
+    ("garden/log.md", "# Log\n\n## 2026-11-01\n\nWrote [[garden/wiki/tomatoes.md|Tomatoes]].\n"),
+    (TOMATOES, "# Tomatoes\n\n## Spacing\n\nPlant tomatoes about 60 cm apart, in rows a metre apart, so air moves between them and blight has less to hold on to.\n\n## Watering\n\nWater at the base in the morning: leaves left wet overnight invite blight.\n"),
+    ("home/index.md", "# home\n\n- [[home/wiki/boiler.md|Boiler]]\n"),
+    ("home/wiki/boiler.md", "# Boiler\n\n## Annual service\n\nThe boiler is serviced every October: the engineer checks its pressure and bleeds the radiators.\n"),
+]
+priv const TOMATOES: str = "garden/wiki/tomatoes.md"
+priv const TOMATO_QUESTION: str = "how far apart should tomatoes be"
+/// What its person may spend: each page's embeddings (one call a page) and
+/// a few questions, well inside a hosted run's budget.
+priv const RELEASE_PAID_CALLS: u64 = 30
+
+// The installed trigger's run, as the brain, ends a step after: its last
+// batch finds nothing left. Were the read its object's first request of
+// an activation, its woke trigger finds that run on it and starts none
+// (jobs.rs `woke_due`). Every run the brain's: no person's.
+priv fn brain_release_since(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, before: Vec<std.json.Value>) -> Vec<std.json.Value> needs { e2e.All } {
+    fragment.e2e.lanes.jobs.runs(api, keys, name, "&op=changed").filter({ r => !before.contains(js.at(r, "id")) })
+}
+
+/// A brain as a person meets one on a deployment's own vendors (the hosted
+/// lane's: preview's embeddings; locally its fakes): made and synced with
+/// the CLI, it indexes itself. Left behind its files (a full pass marked,
+/// as a release that changes the index's shape marks one), a release of the
+/// template and one plain read catch it up, no one starting a job: its
+/// installed trigger's run, timed from the read to the index caught up.
+/// Then a page of it is found across fragments, as the launcher's Knowledge
+/// asks (`fragment search --all`), and on its page (a screenshot). The
+/// launcher itself is the shell lane's: a new person's shell makes their
+/// first agent, a real computer on a deployment.
+pub fn brain_release(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("brain-release", [fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Models, fragment.e2e.needs.Need.Chrome]) {
+        return
+    }
+    let keys = api.person_paying(RELEASE_PAID_CALLS)?
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(keys))?
+    // the CLI as that person's: their key in a home of its own
+    let home = s.dir("brain-release-home")?
+    let config = paths.join(paths.join(home, if (e2e.on_macos()) { "Library/Application Support" } else { ".config" }), "fragment")
+    files.create_dir_all(config) catch { e => fail base.oops("$e") }
+    files.write_text(paths.join(config, "config.json"), "${std.json.encode(js.obj([("secret_key", js.of(keys.secret_hex()))]))}") catch { e => fail base.oops("$e") }
+    let label = s.name("garden-home")
+    let made = (s.cli_json(api, home, ["create", label, "--template", "brain", "--title", "Garden & home", "--json"]) catch { e => js.obj([("error", js.of("$e"))]) })
+    let name = "${(js.at(made, "name").as_str() ?? "")}"
+    if !(!name.is_empty()) { fail base.oops("no brain to test: ${std.json.encode(made)}") }
+    let dir = s.dir("brain-release")?
+    let dir_s = dir.clone()
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", dir_s.clone()])?
+    if !(out.status.success()) { fail base.oops("the first sync: ${std.text.from_utf8_lossy(out.stderr)}") }
+    for (path, text) in RELEASE_PAGES {
+        write(dir, path, std.bytes.of_str(text))?
+    }
+    let t0 = clock.now()
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", dir_s])?
+    let took = s.eventually(WAIT, { => settled(api, keys, name, RELEASE_PAGES.len()) })
+    let synced_ms = e2e.millis(e2e.since(t0))
+    let st = index(api, keys, name)
+    s.ok(
+        "made and synced with the CLI, a brain indexes its ${RELEASE_PAGES.len()} pages itself (its file trigger)",
+        out.status.success() && took,
+        js.obj([("index", js.of(st)), ("sync_to_indexed_ms", js.of(synced_ms))]),
+    )
+
+    // behind its files as a release that changes the index's shape leaves
+    // it (every page marked again), and a release of the template since
+    let own = js.at(api.status(keys, name)?.body, "npub").clone()
+    let before: Vec<std.json.Value> = fragment.e2e.lanes.jobs.runs(api, keys, name, "&op=changed").map({ r => js.at(r, "id").clone() })
+    let marked = api.op(keys, name, "mark", "behind", js.obj([("paths", js.list([])), ("full", js.yes(true))]))?
+    let behind = js.at(index(api, keys, name), "indexing") == js.yes(true)
+    let stale = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("blessed-stale"))])))?
+    if !(marked.status == 200 && behind && stale.status == 200 && js.at(stale.body, "stale") == js.yes(true)) { fail base.oops("behind, at an older release: $marked $stale") }
+    // one plain read (a query: it starts nothing), then the index caught up
+    let t0 = clock.now()
+    let visit = index(api, keys, name)
+    let caught = s.eventually(WAIT, { =>
+        let st = index(api, keys, name)
+        js.at(st, "indexing") == js.yes(false) && js.at(st, "pending") == js.of(0i64)
+    })
+    let visit_ms = e2e.millis(e2e.since(t0))
+    s.eventually(WAIT, { => brain_release_since(api, keys, name, before).any({ r => js.at(r, "via") == js.text("installed") && js.at(r, "status") != js.text("running") && js.at(r, "status") != js.text("queued") }) })
+    let since = brain_release_since(api, keys, name, before)
+    let installed: Vec<std.json.Value> = since.filter({ r => js.at(r, "via") == js.text("installed") })
+    let no_person = since.all({ r => js.at(r, "principal") == js.of(own) })
+    let run_ms = installed.get_view(0).and_then({ move r => .Some(js.at(r, "finishedAt").as_i64()? - js.at(r, "createdAt").as_i64()?) })
+    os.line("      a release, then one read: indexed $visit_ms ms after the read (its installed run took ${run_ms.map_or("?", { move ms => "$ms" })} ms)")
+    s.ok(
+        "behind its files at an older release, one plain read installs the new release and its installed trigger catches the brain up, as the brain, no person starting a job",
+        js.at(visit, "format").is_str() && caught && installed.len() == 1 && js.at(installed[0], "status") == js.text("succeeded") && no_person,
+        js.obj([("read_to_indexed_ms", js.of(visit_ms)), ("run_ms", js.of(run_ms)), ("runs", js.of(since))]),
+    )
+
+    // found across fragments, as Knowledge asks: the CLI's --all is the same question
+    let t0 = clock.now()
+    let found = (s.cli_json(api, home, ["search", TOMATO_QUESTION, "--all", "--json"]) catch { e => js.obj([("error", js.of("$e"))]) })
+    let across_ms = e2e.millis(e2e.since(t0))
+    let hits: Vec<(str, str)> = (js.items(js.at(found, "results")).map({ h => ("${(js.at(h, "fragment").as_str() ?? "")}", "${(js.at(h, "source").as_str() ?? "")}") }))
+    s.ok(
+        "fragment search --all (the question the launcher's Knowledge asks) finds the brain's page among the first three",
+        seq.first_of(hits, 3).any({ pair => let (f, p) = pair; f == name && p == TOMATOES }) && (js.array(js.at(found, "fragments")) is .Some(l) && l.any({ f => js.at(f, "name") == js.of(name) })),
+        js.obj([("answer", js.of(found)), ("ms", js.of(across_ms))]),
+    )
+
+    // its page, as its person sees it: the brain's search box finds the page
+    let shots = s.dir("brain-release-page")?
+    let .Some(chrome) = s.browser()? else {
+        s.ok("Chrome is installed for the brain's page (set CHROME_BIN)", false, "no Chrome found")
+        return
+    }
+    defer chrome.end()
+    chrome.set_cookie("${api.base}/", "fragment_session", session)?
+    let tab = chrome.open(api.site_url(name, "__signin?return=/"))?
+    let wait = os.secs(30)
+    // its tree and its graph drawn (a brain opens on its graph, files.graph):
+    // the page's scripts, the search box's among them, have run
+    let shown = chrome.until(tab, "document.getElementById('tree')?.textContent.includes('garden') && !document.getElementById('graph').hidden && !!document.querySelector('#graph .node[data-path=\"$TOMATOES\"]')", wait)
+    chrome.eval(tab, "(() => { const q = document.getElementById('q'); q.value = ${std.json.encode(TOMATO_QUESTION)}; q.dispatchEvent(new Event('input', { bubbles: true })); return true; })()")?
+    let listed = chrome.until(tab, "document.querySelector('.hit .hit-title')?.textContent === 'Tomatoes'", wait)
+    let _ = (try chrome.screenshot(tab, paths.join(shots, "search.png")))
+    s.ok("its page's search finds the page for its person", shown && listed, chrome.eval(tab, "document.querySelector('.hits')?.innerText ?? ''")?)
+    let timings = js.obj([
+        ("deployment", js.of(api.base)),
+        ("brain", js.of(name)),
+        ("pages", js.of(RELEASE_PAGES.len())),
+        ("semantic", js.of(js.at(found, "semantic"))),
+        ("sync_to_indexed_ms", js.of(synced_ms)),
+        ("read_to_indexed_ms", js.of(visit_ms)),
+        ("installed_run_ms", js.of(run_ms)),
+        ("search_all_ms", js.of(across_ms)),
+    ])
+    files.write(paths.join(shots, "timings.json"), js.pretty_bytes(timings)) catch { e => fail base.oops("$e") }
+    os.line("      (timings: ${paths.join(shots, "timings.json")}; screenshot: ${paths.join(shots, "search.png")})")
+
+}

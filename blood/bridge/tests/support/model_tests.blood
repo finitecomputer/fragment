@@ -1,0 +1,1159 @@
+/// A scripted model behind `FRAGMENT_MODEL` (lesson 13: a pure function of
+/// the transcript), in OpenAI's chat-completions shape, streamed or not:
+///
+/// - the answer is `scripted: <the last user message's text>`;
+/// - a last user message asking to `use the terminal`, with no tool result
+///   yet, is answered with a `terminal` tool call (`echo tool-ran` after
+///   `sleep 2`; `use the terminal slowly`: after `sleep 8`; `use the
+///   terminal twice`: `echo first-ran`, then that one), and one saying
+///   `risky` with one Hermes flags (`rm -rf …`); once a tool result is in
+///   the transcript, the answer names it; `run: <command>` runs that, and
+///   `start: <command>` starts it as a background process (Hermes refuses
+///   a foreground `&`), and `notify: <command>` as one whose completion
+///   Hermes brings back as a turn of its own (`notify_on_complete`), each
+///   answer quoting what the tool said; `send:
+///   <command>` runs that, and its answer sends the file the command names
+///   (`made=<path>` in what it printed) as Hermes' `MEDIA:` tag;
+///   `narrate: <command>` says words first, in the same response as its
+///   call (`NARRATED`, a mid-turn answer well past 300 characters, streamed
+///   before the call as a model streams it), then runs that command;
+/// - `browse: <url>` is a `browser_exec` call that opens it (Hermes'
+///   browser tool since v0.23: Python against its helpers), `inspect
+///   browser: <js>` one that prints that expression's value on the page
+///   it shows, `look at your screen` a `computer_use` capture, `desk: <json>` a `computer_use` call with
+///   those arguments, `write: <path>` a `write_file` of one line
+///   there, and `code: <python>` an `execute_code` of that line (each
+///   through Hermes' `tool_call` bridge when it defers the tool); their
+///   answers quote what the tool said;
+/// - `dm: <teammate>: <message>` is a `message_agent` call (Hermes' Bot
+///   Mode, in a Bot Chat), and its answer quotes what the tool said; a
+///   teammate's reply carried back to it (a message holding another
+///   bot's `scripted: …` answer to a `Message from …`, not as its start: a
+///   delivery's completion) is answered `scripted: relayed: <that reply>`;
+///   a teammate's message saying `dm back` is answered by a
+///   `message_agent` to that teammate (`pong from <its first line>`) before
+///   the reply; and a message telling it to `end this turn with exactly
+///   [SILENT]` is answered `[SILENT]`, Hermes' silence marker;
+/// - `ask: <teammate>: <question>` is a `fragment_ask` call (route A: the
+///   image's plugin), and its answer quotes what the tool said; an answer
+///   that came back (`… your question in …`) is said on as it is,
+///   `scripted: passed on: …`, nothing in it acted on (it quotes the
+///   question);
+/// - `image: <url>` is answered with that image (`![a cat](<url>)`), as a
+///   model whose tool made one at its provider (FAL) gives it; and the
+///   model's own server serves one at `/generated/<name>.png` (`IMAGE`), as
+///   that provider's CDN would (`slow-<name>`: after `SLOW_IMAGE`);
+/// - Hermes' self-improvement review (its prompts start `Review the
+///   conversation above`), where it may save to memory, of a conversation
+///   where a person said `remember this` is answered by a `memory` call
+///   that adds `REMEMBERED` (any other's saves nothing);
+/// - of a message with channel context before it (`[Recent channel
+///   messages]\n…\n\n[New message]\n…`, the platform's note after a cut
+///   turn), only the message after `[New message]` is acted on;
+/// - a last user message saying `stall` is held `STALL_S` before any of
+///   its answer is sent (a model that streams nothing, as Workers AI's
+///   DeepSeek did on 2026-10-09), on any model but the route's `fallback`,
+///   which answers it at once.
+///
+/// It records each request's `model`, `x-fragment-agent` and
+/// `x-fragment-tier` (a screenshot's description comes as the route's
+/// `vision`: Hermes' auxiliary vision), and lists the route's models' ids
+/// at `GET /v1/models` as the intercept does (`CHEAP_ID`, `FALLBACK_ID`:
+/// the ids the fake API's view names, `ids`).
+///
+/// It answers transcriptions too, `POST /v1/audio/transcriptions` in
+/// OpenAI's multipart shape, as the route's `whisper` does (decision 9):
+/// the text is the words a memo (`memo`, a WAV) says in a chunk of its own,
+/// `{"text": …}`. As the intercept does, it refuses one that names no agent,
+/// by `x-fragment-agent` or by its key (`Authorization: Bearer
+/// agent:<name>`), and records the key, the form's fields and the audio's
+/// size.
+namespace fragment.bridge.tests.support.model
+
+/// The route's models' ids the image reads in its view (`GET
+/// /api/computer`'s `models`), as Finite's deployment names them: its two
+/// routes on OpenRouter's GLM-5.3 Flash, a fallback on Workers AI's.
+pub const CHEAP_ID: str = "z-ai/glm-5.3-flash"
+pub const FALLBACK_ID: str = "@cf/deepseek-ai/deepseek-v4.1-flash-1017"
+/// The cheap route's own fallback (2026-10-24): what its agent's stall
+/// falls back to, by its id.
+pub const ROUTE_FALLBACK_ID: str = "deepseek-v4-1-flash"
+
+/// The view's `models` as the cell lists them (FIN-1185): `cheap`, the
+/// default, falling back to a model of its own (`ROUTE_FALLBACK_ID`), and
+/// `medium`, on the same model, falling back to `FALLBACK_ID`; and beside
+/// them the two fixed routes an older image reads, which this image does
+/// not.
+pub fn ids() -> std.json.Value {
+    js.obj([
+        ("default", js.text("cheap")), ("choices", js.list([route("cheap", ROUTE_FALLBACK_ID), route("medium", FALLBACK_ID)])),
+        ("cheap", js.text(CHEAP_ID)), ("medium", js.text(CHEAP_ID)), ("fallback", js.text(FALLBACK_ID)), ("vision", js.text(FALLBACK_ID)),
+        ("routes", js.obj([("cheap", older(ROUTE_FALLBACK_ID)), ("medium", older(FALLBACK_ID))])),
+    ])
+}
+
+priv fn route(name: str, fallback: str) -> std.json.Value {
+    js.obj([("name", js.text(name)), ("private", js.yes(false)), ("id", js.text(CHEAP_ID)), ("fallback", js.text(fallback)), ("vision", js.text(FALLBACK_ID))])
+}
+
+priv fn older(fallback: str) -> std.json.Value {
+    js.obj([("private", js.yes(false)), ("fallback", js.text(fallback)), ("vision", js.text(FALLBACK_ID))])
+}
+
+pub struct Call {
+    pub path: str,
+    pub model: str,
+    pub agent: Option<str>,
+    /// Its `x-fragment-tier`: the tier its agent runs on.
+    pub tier: Option<str>,
+    pub stream: bool,
+    /// The request as it came (a failure's detail: what the model was given);
+    /// a transcription's, its form's fields but the audio.
+    pub body: std.json.Value,
+    /// Its `authorization`, as it came.
+    pub authorization: Option<str>,
+    /// When it came, in ms since the epoch (the clock of the image's log).
+    pub at: u64,
+}
+
+/// A second of silence, as a WAV, that says `words` in a chunk of its own
+/// (`said`): a voice memo (the stub's scripted runtime and the Workers AI
+/// fake read it the same way).
+pub fn memo(words: str) -> Vec<u8> {
+    fragment.bridge.runtime.script.memo(words)
+}
+
+/// Where `part` first stands in `whole` from `from` on.
+priv fn found(whole: [u8], part: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + part.len() <= whole.len() {
+        if whole[i..i + part.len()] == part {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// What a memo says: its `said` chunk, or nothing.
+priv fn said_in(audio: [u8]) -> Option<str> {
+    let at = found(audio, b"said", 0)?
+    let size = seq.part(audio, at + 4, at + 8)?
+    let len = size[0].to_u64() + size[1].to_u64() * 256 + size[2].to_u64() * 65_536 + size[3].to_u64() * 16_777_216
+    .Some(std.text.from_utf8_lossy(seq.part(audio, at + 8, at + 8 + len)?))
+}
+
+/// A multipart form's parts, `(name, bytes)`, read as OpenAI's SDKs write
+/// one (test support, not a parser of every form).
+priv fn form_parts(content_type: str, body: [u8]) -> Vec<(str, Vec<u8>)> {
+    let parts: Vec<(str, Vec<u8>)> = Vec.new()
+    let .Some((_, rest)) = base.split_once(content_type, "boundary=") else { return parts }
+    let boundary = seq.first(rest.split("boundary=")) ?? ""
+    let d = std.bytes.of_str("--${base.cut_end(base.cut_start(boundary, "\""), "\"")}")
+    let starts: Vec<u64> = Vec.new()
+    let from = 0u64
+    while found(body, d, from) is .Some(i) {
+        starts.push(i)
+        from = i + d.len()
+    }
+    for i in 1..starts.len() {
+        let from = starts[i - 1] + d.len()
+        let to = starts[i]
+        if to >= from + 2 && body[from..from + 2] == b"\r\n" {
+            from += 2
+        }
+        if to >= from + 2 && body[to - 2..to] == b"\r\n" {
+            to -= 2
+        }
+        let part = body[from..to].to_vec()
+        let .Some(split) = found(part, b"\r\n\r\n", 0) else { continue }
+        let .Some((_, name)) = base.split_once(std.text.from_utf8_lossy(part[..split]), "name=\"") else { continue }
+        parts.push((until(name, ["\""]), part[split + 4..].to_vec()))
+    }
+    parts
+}
+
+/// What `s` says before the first of these.
+priv fn until(s: str, ends: [str]) -> str {
+    let out = s.clone()
+    for e in ends {
+        if base.split_once(out, e) is .Some((before, _)) {
+            out = before
+        }
+    }
+    out
+}
+
+/// A form's field, in words.
+priv fn field(parts: [(str, Vec<u8>)], name: str) -> Option<str> {
+    for part in parts {
+        if part.0 == name {
+            return .Some(std.text.from_utf8_lossy(part.1))
+        }
+    }
+    .None
+}
+
+priv fn some(value: Option<str>) -> std.json.Value {
+    match value {
+        .Some(v) => js.text(v),
+        .None => .Null,
+    }
+}
+
+/// A transcription, answered as the route's `whisper` answers it.
+priv fn transcription(content_type: str, body: [u8], agent: Option<str>, authorization: Option<str>) -> (std.json.Value, http.Response) {
+    let parts = form_parts(content_type, body)
+    let audio: Vec<u8> = Vec.new()
+    if seq.find(parts, { p => p.0 == "file" }) is .Some(file) {
+        audio.append_cloned(file.1)
+    }
+    let shape = field(parts, "response_format")
+    let model = field(parts, "model")
+    let fields = js.obj([("model", some(model)), ("language", some(field(parts, "language"))), ("prompt", some(field(parts, "prompt"))), ("response_format", some(shape)), ("audio_bytes", js.of(audio.len()))])
+    let keyed = (authorization ?? "").starts_with("Bearer agent:")
+    if agent.is_none() && !keyed {
+        return (fields, fragment.bridge.net.refusal(401, "unauthenticated", "name the agent this call is for"))
+    }
+    if model != .Some("whisper") {
+        return (fields, fragment.bridge.net.refusal(400, "invalid", "a transcription's model is \"whisper\""))
+    }
+    let text = said_in(audio) ?? "(no words)"
+    let answer = if shape == .Some("text") { http.respond(200, "text/plain", std.bytes.of_str(text)) } else { fragment.bridge.net.json_answer(200, js.obj([("text", js.text(text))])) }
+    (fields, answer)
+}
+
+/// What it was asked, and how it is to answer.
+pub struct Seen {
+    pub calls: Vec<Call>,
+    /// Preflight refusals, separate from dispatched provider calls.
+    pub refused: u64,
+    priv deploying_until: Option<u64>,
+    priv failing: Option<str>,
+}
+
+/// It, listening: `run` serves it until `stop` (in a fork of the test's),
+/// then `free`.
+pub struct Model {
+    pub addr: std.sys.SocketAddr,
+    priv listener: net.Listener,
+    /// Held only to look, never to wait.
+    priv seen: chan.Lock<Seen>,
+    priv stopping: chan.Watch<bool>,
+}
+
+pub fn Model.start(bind: str) -> Model needs { bridge.All } {
+    let at = base.sure((try std.sys.SocketAddr.parse(bind)), "an address")
+    let listener = base.sure((try net.listen(at)), "the model listens")
+    let addr = std.sys.SocketAddr.from_ip(at.ip(), base.sure((try listener.port()), "its address"))
+    let seen = Seen { calls: Vec.new(), refused: 0, deploying_until: .None, failing: .None }
+    Model { addr, listener: move listener, seen: chan.Lock.new<Seen>(seen), stopping: chan.Watch.new(false) }
+}
+
+/// Its server, until `stop`.
+pub fn Model.run(me: Model) needs { bridge.All } {
+    http.serve(me.listener, me.stopping, http.Limits {}, { mut call => handle(mut call, me) })
+}
+
+pub fn Model.stop(me: Model) {
+    let _ = me.stopping.set(true)
+}
+
+pub fn Model.free(move me: Model) needs { bridge.All } {
+    let Model { listener, seen, stopping, .. } = move me
+    listener.close()
+    seen.free_with({ move s => { let _ = s } })
+    stopping.free()
+}
+
+pub fn Model.with<T>(me: Model, f: |mut Seen| -> T) -> T {
+    let s = me.seen.lent()
+    let r = f(mut s)
+    me.seen.back(move s)
+    r
+}
+
+/// Each call it was given so far, in order.
+pub fn Model.calls(me: Model) -> Vec<Call> {
+    me.with({ mut s => s.calls.clone() })
+}
+
+pub fn Model.refused(me: Model) -> u64 {
+    me.with({ mut s => s.refused })
+}
+
+pub fn Model.deploying_for(me: Model, duration: u64) needs { bridge.All } {
+    let until = clock.after(duration)
+    me.with({ mut s => s.deploying_until = .Some(until) })
+}
+
+pub fn Model.fail_model(me: Model, model: str) {
+    me.with({ mut s => s.failing = .Some(model.clone()) })
+}
+
+/// The last thing its user said, or nothing.
+priv fn last_user(body: std.json.Value) -> Option<str> {
+    let m = seq.last(seq.keep(js.items(js.at(body, "messages")), { m => js.word(m, "role") == "user" }))?
+    .Some(text_of(js.at(m, "content")))
+}
+
+/// A native child in the delegation gate, excluding the parent's async
+/// completion turn (which quotes its goal too).
+pub fn delegate_goal(body: std.json.Value) -> bool {
+    let text = last_user(body) ?? ""
+    text.contains("run: touch /data/work/juniper--k3x9/delegate-started") && !text.contains("[ASYNC DELEGATION")
+}
+
+/// How long `stall` holds a call: well past the image's stale timeout
+/// (hermes-boot's `STALE_TIMEOUT_S`, 20 s), so Hermes gives up on it first.
+pub const STALL_S: u64 = 120
+
+/// Whether a call stalls: its last user message says `stall`, and it is
+/// not to the route's `fallback` (by its id, or its name).
+priv fn stalls(body: std.json.Value) -> bool {
+    let last = last_user(body) ?? ""
+    let model = js.word(body, "model")
+    // Hermes' review prompts say "install" (and so `stall`): never one of a test's
+    last.contains("stall") && !last.starts_with("Review the conversation above") && model != FALLBACK_ID && model != ROUTE_FALLBACK_ID && model != "fallback"
+}
+
+/// What `narrate: <command>` says before its call: a mid-turn answer, well
+/// past the 300 characters a step's words were once cut to.
+pub fn narrated() -> str {
+    let more = ""
+    for _ in 0..12 {
+        more.push("Each part of it I check against what you asked, so the answer you get is one you can use as it is. ")
+    }
+    "scripted: here is what I found so far, before I run it. ${base.trim(more)}"
+}
+
+/// The terminal calls `prepare the approvals proof` makes before its card,
+/// and the id of its effect's call (Publish), which a test counts in the
+/// model's calls: a rolled-back `/data` forgets the file it writes.
+pub const PREPARE_STEPS: u64 = 6
+pub const APPROVAL_EFFECT: str = "call_approval_effect"
+
+/// What `write: <path>` has Hermes' write_file put there.
+pub const WRITTEN: str = "written by the agent\n"
+/// How long the model's server takes to serve `/generated/slow-…png`.
+pub const SLOW_IMAGE: u64 = 6_000_000_000
+
+/// The image the model's server serves at `/generated/…png`: a 1×1 PNG,
+/// one pixel of the agents' violet.
+pub const IMAGE: [u8; 70] = b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0d\x49\x44\x41\x54\x78\x9c\x63\x58\xd1\xfd\xea\x3f\x00\x07\x19\x03\x1d\x5b\xc5\x9f\x97\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82"
+/// What Hermes' memory review saves (its `memory` tool, `add`).
+pub const REMEMBERED: str = "Paul tests the bridge in Docker."
+
+priv fn text_of(content: std.json.Value) -> str {
+    match content {
+        .Str { value } => value.clone(),
+        .List { .. } => std.text.join(seq.filter_map(js.items(content), { p => js.at(p, "text").as_str() }), " "),
+        _ => "",
+    }
+}
+
+
+/// Words alone.
+priv fn says(text: str) -> (str, Option<std.json.Value>) {
+    (text.clone(), .None)
+}
+
+/// One call of a tool.
+priv fn call_of(index: u64, id: str, name: str, args: std.json.Value) -> std.json.Value {
+    js.obj([("index", js.of(index)), ("id", js.text(id)), ("type", js.text("function")), ("function", js.obj([("name", js.text(name)), ("arguments", js.text(std.json.encode(args)))]))])
+}
+
+/// A call of `name` alone, no words before it.
+priv fn calls(name: str, args: std.json.Value) -> (str, Option<std.json.Value>) {
+    named("call_1", name, args)
+}
+
+priv fn named(id: str, name: str, args: std.json.Value) -> (str, Option<std.json.Value>) {
+    ("", .Some(call_of(0, id, name, args)))
+}
+
+/// The terminal's arguments for this command.
+priv fn command(line: str) -> std.json.Value {
+    js.obj([("command", js.text(line))])
+}
+
+/// A transcript, as the answer reads it.
+struct Heard {
+    body: std.json.Value,
+    /// The last user message whole, and of one with context before it, the
+    /// message alone.
+    inbound: str,
+    last: str,
+    /// What the last tool said since, and how many did.
+    result: Option<str>,
+    results: u64,
+}
+
+priv fn heard(body: std.json.Value) -> Heard {
+    let inbound = last_user(body) ?? ""
+    // Hermes renders an inbound's read-only context before the message it
+    // comes with (`[Recent channel messages]\n…\n\n[New message]\n[name]
+    // text`): the context is reference (the platform's note on a cut turn),
+    // the message what it answers. A message joined after a cut request
+    // (`[paul] do the risky thing\n\n[paul] good morning`) has no marker,
+    // and is answered whole.
+    let last = match base.rsplit_once(inbound, "[New message]\n") {
+        .Some((_, message)) => message,
+        .None => inbound.clone(),
+    }
+    let result: Option<str> = .None
+    let results = 0u64
+    for m in js.items(js.at(body, "messages")) {
+        if js.word(m, "role") == "user" {
+            result = .None
+            results = 0
+        }
+        if js.word(m, "role") == "tool" {
+            result = .Some(text_of(js.at(m, "content")))
+            results += 1
+        }
+    }
+    Heard { body: body.clone(), inbound, last, result, results }
+}
+
+/// Whether this tool is offered.
+priv fn Heard.offered(h: Heard, name: str) -> bool {
+    js.items(js.at(h.body, "tools")).any({ t => js.word(js.at(t, "function"), "name") == name })
+}
+
+/// Hermes defers a tool behind its tool_search bridge: listed in
+/// tool_search's description, invoked through tool_call.
+priv fn Heard.deferred(h: Heard, name: str) -> bool {
+    h.offered("tool_call") && js.items(js.at(h.body, "tools")).any({ t => js.word(js.at(t, "function"), "name") == "tool_search" && js.word(js.at(t, "function"), "description").contains(name) })
+}
+
+/// A call of `name` where it is offered, behind Hermes' `tool_call` where
+/// it is deferred, or the words that say it is neither.
+priv fn Heard.calls(h: Heard, id: str, name: str, args: std.json.Value) -> (str, Option<std.json.Value>) {
+    if h.offered(name) {
+        named(id, name, args)
+    } else if h.deferred(name) {
+        named(id, "tool_call", js.obj([("calls", js.list([js.obj([("name", js.text(name)), ("arguments", args.clone())])]))]))
+    } else {
+        says("scripted: no $name among my tools")
+    }
+}
+
+/// What follows `mark` on the first line that says it.
+priv fn Heard.line(h: Heard, mark: str) -> Option<str> {
+    for l in h.last.lines() {
+        if base.split_once(l, mark) is .Some((_, rest)) {
+            return .Some(rest)
+        }
+    }
+    .None
+}
+
+/// That, trimmed, unless it is nothing.
+priv fn Heard.after(h: Heard, mark: str) -> Option<str> {
+    let rest = base.trim(h.line(mark)?)
+    if rest.is_empty() { .None } else { .Some(rest) }
+}
+
+/// Two things after `mark`, `first: second`, both said.
+priv fn two(rest: str) -> Option<(str, str)> {
+    let (first, second) = base.split_once(rest, ": ")?
+    let first = base.trim(first)
+    let second = base.trim(second)
+    if first.is_empty() || second.is_empty() { .None } else { .Some((first, second)) }
+}
+
+/// The answer for a transcript: `(text, tool call)` (or calls: an array).
+pub fn answer(body: std.json.Value) -> (str, Option<std.json.Value>) {
+    let h = heard(body)
+    if h.gates() is .Some(said) {
+        return said
+    }
+    if h.approvals() is .Some(said) {
+        return said
+    }
+    if h.runs() is .Some(said) {
+        return said
+    }
+    h.does()
+}
+
+/// Whether the terminal is offered.
+priv fn Heard.terminal(h: Heard) -> bool {
+    h.offered("terminal")
+}
+
+/// An attachment's path in this computer, from the line that names its
+/// type (or `legacy`).
+priv fn Heard.path(h: Heard, mime: str, legacy: str) -> Option<str> {
+    let lines = h.inbound.lines()
+    let line = seq.find(lines, { l => l.contains(mime) }) ?? (seq.find(lines, { l => l.contains(legacy) || (mime == "image/png" && l.contains("[Image attached at:")) })?)
+    let word = seq.find(base.words(line), { w => w.starts_with("/") })?
+    while word.ends_with(".") || word.ends_with("]") {
+        word = word[..word.len() - 1].clone()
+    }
+    if std.bytes.of_str(word).all({ b => std.text.is_ascii_alnum(b) || b == 47 || b == 46 || b == 95 || b == 45 }) { .Some(word) } else { .None }
+}
+
+/// The gates' own scripts: an app given files, and work delegated.
+priv fn Heard.gates(h: Heard) -> Option<(str, Option<std.json.Value>)> {
+    // Use only paths named in the turn: seeing pixels does not tell a
+    // model which local file its terminal can copy into an app.
+    if h.last.contains("put this image into my app") {
+        if h.result.is_some() {
+            return .Some(says("scripted: copied both attachments into the app\nMEDIA:/data/work/juniper--k3x9/app/public/logo.png\nMEDIA:/data/work/juniper--k3x9/app/public/guide.pdf"))
+        }
+        let image = h.path("image/png", "image_url:")
+        let pdf = h.path("application/pdf", ".pdf")
+        if image.is_none() || pdf.is_none() {
+            return .Some(says("scripted: missing an attachment's local path"))
+        }
+        let line = "mkdir -p /data/work/juniper--k3x9/app/public && cp -- '${image ?? ""}' /data/work/juniper--k3x9/app/public/logo.png && cp -- '${pdf ?? ""}' /data/work/juniper--k3x9/app/public/guide.pdf && sha256sum /data/work/juniper--k3x9/app/public/logo.png /data/work/juniper--k3x9/app/public/guide.pdf"
+        return .Some(named("call_copy_attachments", "terminal", command(line)))
+    }
+    // FIN-432's group (docker_tests `a_groups_helpers_end_together`): two
+    // tasks of one `group`, a fast one and a slow one; the group's one
+    // report is read, never its tasks run again
+    if h.last.contains("[ASYNC DELEGATION") && (h.last.contains("group-slow-done") || h.last.contains("venues")) {
+        return .Some(says("scripted: the group reported"))
+    }
+    if h.last.contains("delegate the grouped work") {
+        if h.result.is_some() {
+            return .Some(says("scripted: grouped delegation dispatched"))
+        }
+        let tasks = js.list([
+            js.obj([("goal", js.text("run: touch /data/work/juniper--k3x9/group-fast-done")), ("group", js.text("venues"))]),
+            js.obj([("goal", js.text("run: sleep 20; touch /data/work/juniper--k3x9/group-slow-done")), ("group", js.text("venues"))]),
+        ])
+        return .Some(named("call_delegate_group", "delegate_task", js.obj([("tasks", tasks), ("max_iterations", js.of(5u64))])))
+    }
+    if h.last.contains("[ASYNC DELEGATION") && h.last.contains("fragment-delegate-complete") {
+        return .Some(says("scripted: checked the delegated result: fragment-delegate-complete\nMEDIA:/data/work/juniper--k3x9/delegate.txt"))
+    }
+    // The delegation gate calls Hermes' actual background tool. Its child
+    // holds a terminal tool long enough for the parent's turn to finish.
+    if h.last.contains("delegate the gate work") {
+        if h.result.is_some() {
+            return .Some(says("scripted: delegation dispatched"))
+        }
+        if h.offered("delegate_task") {
+            let goal = "run: touch /data/work/juniper--k3x9/delegate-started; sleep 12; touch /data/work/juniper--k3x9/delegate-finished; echo fragment-delegate-complete > /data/work/juniper--k3x9/delegate.txt; cat /data/work/juniper--k3x9/delegate.txt"
+            return .Some(named("call_delegate_gate", "delegate_task", js.obj([("tasks", js.list([js.obj([("goal", js.text(goal))])])), ("max_iterations", js.of(5u64))])))
+        }
+        return .Some(says("scripted: delegate_task is not offered"))
+    }
+    .None
+}
+
+priv fn effect() -> (str, Option<std.json.Value>) {
+    named(APPROVAL_EFFECT, "terminal", command("echo published >> /data/work/juniper--k3x9/approval-effects"))
+}
+
+/// P6, as a real turn runs before its card: `prepare the approvals
+/// proof` checks the draft in `PREPARE_STEPS` terminal calls, each with
+/// its words first, then says its plan at length and asks its card (a
+/// clarify, Publish or Keep private). Its effect (`approval-effects`)
+/// only for Publish: answered live (the clarify's result), or late (a
+/// fresh turn whose message is the answer: cards_tests).
+priv fn Heard.approvals(h: Heard) -> Option<(str, Option<std.json.Value>)> {
+    if h.last.contains("prepare the approvals proof") && h.terminal() {
+        if h.results < PREPARE_STEPS {
+            let line = command("echo checked part ${h.results} of the draft >> /data/work/juniper--k3x9/prepared")
+            return .Some(("Checking part ${h.results} of the draft before I publish anything.", .Some(call_of(0, "call_prepare_${h.results}", "terminal", line))))
+        }
+        if h.results == PREPARE_STEPS {
+            let args = js.obj([("questions", js.list([js.obj([("question", js.text("Publish the approvals proof?")), ("choices", js.list([js.text("Publish"), js.text("Keep private")]))])]))])
+            return .Some((narrated(), .Some(call_of(0, "call_prepare_ask", "clarify", args))))
+        }
+        // the clarify's result names every choice offered, and the one chosen
+        if h.results == PREPARE_STEPS + 1 && (h.result ?? "").contains("\"user_response\": \"Publish") {
+            return .Some(effect())
+        }
+        return .Some(says("scripted: done with the approvals proof"))
+    }
+    // the card's question as Hermes asked it (with its "skip" line), and
+    // the option as Hermes labels it ("Publish (Recommended)")
+    let (_, rest) = base.split_once(h.last, "Answer to your earlier question “Publish the approvals proof?")?
+    let (_, chose) = base.split_once(rest, "”: ")?
+    let chose = base.trim(chose)
+    if h.result.is_some() {
+        return .Some(says("scripted: published the approvals proof"))
+    }
+    if chose.starts_with("Publish") {
+        return .Some(effect())
+    }
+    .Some(says("scripted: kept it private ($chose)"))
+}
+
+/// The terminal calls that are a script of several.
+priv fn Heard.runs(h: Heard) -> Option<(str, Option<std.json.Value>)> {
+    if !h.terminal() {
+        return .None
+    }
+    // `use the terminal twice`: a quick command, then, at once, one that
+    // sleeps 2 s (the second's progress line comes within Hermes' 1.5 s edit
+    // interval of the first's, as a real model's quick second call does),
+    // then the answer
+    if h.last.contains("use the terminal twice") && h.results < 2 {
+        let line = if h.results == 0 { "echo first-ran" } else { "sleep 2 && echo tool-ran" }
+        return .Some(named("call_${h.results + 1}", "terminal", command(line)))
+    }
+    if h.result.is_none() {
+        // `run within <n>s: <command>`: that command, the terminal given its own
+        // timeout of n seconds (the call's `timeout`)
+        for l in h.last.lines() {
+            if within(l) is .Some((secs, line)) {
+                return .Some(calls("terminal", js.obj([("command", js.text(line)), ("timeout", js.of(secs))])))
+            }
+        }
+        // `both: <a> | <b>`: both commands, two calls in the one response
+        // (Hermes runs a terminal's one after the other)
+        if h.line("both: ") is .Some(both) {
+            let all: Vec<std.json.Value> = Vec.new()
+            for c in both.split(" | ") {
+                all.push(call_of(all.len(), "call_${all.len() + 1}", "terminal", command(base.trim(c))))
+            }
+            return .Some(("", .Some(js.list(all))))
+        }
+    }
+    // `reuse: <a> | <b> | …`: each command in a response of its own, every
+    // call named `call_0`, as some providers name every response's first
+    // call (Hermes renames the later ones, `call_0_d2`, after saying them);
+    // then the answer
+    let reuse = h.line("reuse: ")?.split(" | ")
+    if h.results < reuse.len() {
+        return .Some(named("call_0", "terminal", command(base.trim(reuse[h.results]))))
+    }
+    .Some(says("scripted: ran ${h.results} commands"))
+}
+
+priv fn within(line: str) -> Option<(u64, str)> {
+    let (_, rest) = base.split_once(line, "run within ")?
+    let (secs, told) = base.split_once(rest, "s: ")?
+    let secs = (try std.num.parse_u64(base.trim(secs))).ok()?
+    .Some((secs, base.trim(told)))
+}
+
+/// `desk: <json>`: computer_use with those arguments (a scroll, a focus).
+priv fn Heard.desk(h: Heard) -> Option<std.json.Value> {
+    for l in h.last.lines() {
+        if base.split_once(l, "desk: ") is .Some((_, args)) {
+            if (try js.parse(base.trim(args))) is .Ok(v) {
+                return if js.object(v).is_some() { .Some(v) } else { .None }
+            }
+        }
+    }
+    .None
+}
+
+/// `clarify: <question> | <choice> | …`: Hermes' clarify asks it, with those choices.
+priv fn Heard.clarify(h: Heard) -> Option<Vec<str>> {
+    let all = seq.map(h.line("clarify: ")?.split("|"), { p => base.trim(p) })
+    if all[0].is_empty() { .None } else { .Some(all) }
+}
+
+/// `ask: <teammate>: <question>`: the image's fragment_ask asks it.
+priv fn Heard.ask(h: Heard) -> Option<(str, str)> {
+    for l in h.last.lines() {
+        if base.split_once(l, "] ask: ") is .Some((_, rest)) {
+            return two(rest)
+        }
+        if l.starts_with("ask: ") {
+            return two(l["ask: ".len()..])
+        }
+    }
+    .None
+}
+
+/// `dm: <teammate>: <message>`: Bot Mode's message_agent sends it.
+priv fn Heard.dm(h: Heard) -> Option<(str, str)> {
+    for l in h.last.lines() {
+        if base.split_once(l, "dm: ") is .Some((_, rest)) && rest.contains(": ") {
+            return two(rest)
+        }
+    }
+    .None
+}
+
+/// A teammate's message asking to be messaged back: its handle.
+priv fn Heard.dm_back(h: Heard) -> Option<str> {
+    if !h.last.contains("dm back") {
+        return .None
+    }
+    let (_, from) = base.split_once(h.last, "Message from ")?
+    let (_, handle) = base.split_once(from, "(@")?
+    .Some(base.split_once(handle, ")")?.0)
+}
+
+/// A teammate's reply, carried back to the bot that messaged it.
+priv fn Heard.relayed(h: Heard) -> Option<str> {
+    let (before, reply) = base.split_once(h.last, "scripted: ")?
+    if before.is_empty() || !h.last.contains("Message from") {
+        return .None
+    }
+    .Some(base.cut_end(until("scripted: $reply", ["\n", "\""]), "\\"))
+}
+
+/// What it is told to do on a line of its own, its answer once a tool
+/// said something, or its words back.
+priv fn Heard.does(h: Heard) -> (str, Option<std.json.Value>) {
+    // `run: <command>` on a line of what the user said: that command, and an
+    // answer that quotes what it printed
+    let run = h.after("run: ")
+    // `start: <command>`: that command as Hermes' background process
+    let start = h.after("start: ")
+    // `notify: <command>`: that command as a background process whose
+    // completion Hermes brings back to the chat as a turn of its own
+    let notify = h.after("notify: ")
+    // `send: <command>`: that command, then the file it names sent
+    let send = h.after("send: ")
+    // `narrate: <command>`: words first (`narrated`), in the response that
+    // calls the terminal with that command
+    let narrate = h.after("narrate: ")
+    // `browse: <url>`: the browser tool goes there; `inspect browser:
+    // <js>`: it prints that on the page it shows; `look at your screen`:
+    // computer_use captures it. Each answer quotes what its tool said.
+    let browse = h.after("browse: ")
+    let inspect_browser = h.after("inspect browser: ")
+    let look = h.last.contains("look at your screen")
+    let desk = h.desk()
+    // `write: <path>`: Hermes' write_file puts `WRITTEN` there
+    let write = h.after("write: ")
+    // `code: <python>`: Hermes' execute_code runs that line
+    let code = h.after("code: ")
+    let clarify = h.clarify()
+    let ask = h.ask()
+    let dm = h.dm()
+    let dm_back = h.dm_back()
+    if h.result is .Some(result) {
+        if send.is_some() {
+            return says("scripted: sent\nMEDIA:${made_in(result)}")
+        }
+        if run.is_some() || start.is_some() || notify.is_some() || narrate.is_some() || browse.is_some() || inspect_browser.is_some() || look || desk.is_some() || write.is_some() || code.is_some() || clarify.is_some() || dm.is_some() || dm_back.is_some() || ask.is_some() {
+            return says("scripted: the tool said: ${base.first_chars(result, 4000)}")
+        }
+        return says(if result.contains("tool-ran") { "scripted: the tool ran" } else { "scripted: the tool said something else" })
+    }
+    if narrate is .Some(line) && h.terminal() {
+        return (if h.last.contains("brief narration") { "Let me check that." } else { narrated() }, .Some(call_of(0, "call_1", "terminal", command(line))))
+    }
+    // `image: <url>`: an answer with that image, as a model whose tool made
+    // one at its provider gives it (a markdown image, which Hermes sends)
+    if h.after("image: ") is .Some(url) {
+        return says("scripted: here it is\n\n![a cat]($url)")
+    }
+    // Hermes' self-improvement review of its memory saves one thing, of a
+    // conversation that asked it to remember something (others' reviews
+    // save nothing, as before)
+    let asked_to_remember = js.items(js.at(h.body, "messages")).any({ m => js.word(m, "role") == "user" && text_of(js.at(m, "content")).contains("remember this") })
+    if h.last.starts_with("Review the conversation above") && asked_to_remember && h.offered("memory") {
+        return calls("memory", js.obj([("action", js.text("add")), ("target", js.text("memory")), ("content", js.text(REMEMBERED))]))
+    }
+    if h.last.contains("end this turn with exactly [SILENT]") {
+        return says("[SILENT]")
+    }
+    // an answer that came back: said on, nothing in it done again
+    if base.split_once(h.last, "your question in ") is .Some((before, rest)) {
+        let who = match base.rsplit_once(before, "]") {
+            .Some((_, tail)) => tail,
+            .None => before,
+        }
+        return says("scripted: passed on: ${base.first_chars(base.trim("${who}your question in $rest"), 600)}")
+    }
+    if ask is .Some((target, question)) {
+        // a plugin's tool Hermes defers behind its tool_search bridge
+        // (listed in tool_search's description, invoked through tool_call)
+        return h.calls("call_ask", "fragment_ask", js.obj([("agent", js.text(target)), ("question", js.text(question))]))
+    }
+    if dm_back is .Some(handle) && h.offered("message_agent") {
+        return calls("message_agent", js.obj([("target", js.text(handle)), ("message", js.text("pong"))]))
+    }
+    if h.relayed() is .Some(reply) {
+        return says("scripted: relayed: $reply")
+    }
+    if dm is .Some((target, message)) {
+        return if h.offered("message_agent") { calls("message_agent", js.obj([("target", js.text(target)), ("message", js.text(message))])) } else { says("scripted: no message_agent among my tools") }
+    }
+    if h.terminal() {
+        if start is .Some(line) {
+            return calls("terminal", js.obj([("command", js.text(line)), ("background", js.yes(true))]))
+        }
+        if notify is .Some(line) {
+            return calls("terminal", js.obj([("command", js.text(line)), ("background", js.yes(true)), ("notify_on_complete", js.yes(true))]))
+        }
+        let told = if run.is_some() { run } else if send.is_some() { send } else { h.plain() }
+        if told is .Some(line) {
+            return calls("terminal", command(line))
+        }
+    }
+    if write is .Some(path) {
+        return h.calls("call_1", "write_file", js.obj([("path", js.text(path)), ("content", js.text(WRITTEN))]))
+    }
+    if clarify is .Some(q) {
+        let args = js.obj([("questions", js.list([js.obj([("question", js.text(q[0])), ("choices", js.list(seq.map(q[1..], { c => js.text(c) })))])]))])
+        return if h.offered("clarify") { calls("clarify", args) } else { says("scripted: no clarify among my tools") }
+    }
+    if code is .Some(line) {
+        return h.calls("call_1", "execute_code", js.obj([("code", js.text(line))]))
+    }
+    // Hermes' browser_exec runs Python against its pre-imported helpers
+    // (new_tab, wait_for_load, page_info, js), its first line the step's label
+    if browse is .Some(url) {
+        let line = "# Opening $url\nnew_tab(${std.json.encode(js.text(url))})\nwait_for_load()\nprint(page_info())"
+        return h.calls("call_1", "browser_exec", js.obj([("code", js.text(line))]))
+    }
+    if inspect_browser is .Some(expression) {
+        let line = "# Reading the page\nprint(js(${std.json.encode(js.text(expression))}))"
+        return h.calls("call_1", "browser_exec", js.obj([("code", js.text(line))]))
+    }
+    if desk is .Some(args) {
+        return h.calls("call_1", "computer_use", args)
+    }
+    if look {
+        return h.calls("call_1", "computer_use", js.obj([("action", js.text("capture")), ("mode", js.text("vision")), ("app", js.text("screen"))]))
+    }
+    // The first line of what the user said: Hermes appends its own notes
+    // (a first contact's introduction) after it.
+    let said = seq.find(seq.map(h.last.lines(), { l => base.trim(l) }), { l => !l.is_empty() }) ?? ""
+    says("scripted: $said")
+}
+
+/// The command of words that name none.
+priv fn Heard.plain(h: Heard) -> Option<str> {
+    if h.last.contains("risky") {
+        .Some("rm -rf /tmp/fragment-risky && echo tool-ran")
+    } else if h.last.contains("use the terminal slowly") {
+        .Some("sleep 8 && echo tool-ran")
+    } else if h.last.contains("use the terminal") {
+        .Some("sleep 2 && echo tool-ran")
+    } else {
+        .None
+    }
+}
+
+/// The file a command says it made (`made=<path>`), or nothing.
+priv fn made_in(result: str) -> str {
+    let .Some((_, rest)) = base.split_once(result, "made=") else { return "" }
+    let first = seq.first(base.words(rest)) ?? ""
+    if rest.starts_with(first) { until(first, ["\"", "\\", ","]) } else { "" }
+}
+
+priv fn listed(id: str) -> std.json.Value {
+    js.obj([("id", js.text(id)), ("object", js.text("model")), ("created", js.of(0u64)), ("owned_by", js.text("fragment"))])
+}
+
+/// How it answers this one: told to by the test, or as it is scripted.
+priv fn Seen.way(mut s: Seen, call: Call, now: u64) -> (bool, bool) {
+    let chat = call.path.ends_with("/chat/completions")
+    if chat && now < (s.deploying_until ?? 0) {
+        s.refused += 1
+        return (true, false)
+    }
+    s.calls.push(call.clone())
+    (false, chat && s.failing == .Some(call.model.clone()))
+}
+
+priv fn handle(mut call: http.Call, me: Model) -> http.Response needs { bridge.All } {
+    let path = call.request.path()
+    let agent = call.request.header("x-fragment-agent")
+    let tier = call.request.header("x-fragment-tier")
+    let authorization = call.request.header("authorization")
+    let content_type = call.request.header("content-type") ?? ""
+    if path.starts_with("/generated/") && path.ends_with(".png") {
+        if path.starts_with("/generated/slow-") {
+            let _ = task.sleep(SLOW_IMAGE)
+        }
+        return http.respond(200, "image/png", IMAGE)
+    }
+    if path.ends_with("/models") {
+        // the intercept's list (`Models::listed`): the ids, never the route's names
+        return fragment.bridge.net.json_answer(200, js.obj([("object", js.text("list")), ("data", js.list([listed(CHEAP_ID), listed(FALLBACK_ID), listed(ROUTE_FALLBACK_ID)]))]))
+    }
+    let body = (try call.body(512 * 1024 * 1024)).ok() ?? Vec.new()
+    if path.ends_with("/audio/transcriptions") {
+        let (fields, said) = transcription(content_type, body, agent, authorization)
+        let its = Call { path, model: js.word(fields, "model"), agent, tier, stream: false, body: fields, authorization, at: fragment.bridge.log.now_ms() }
+        me.with({ mut s => s.calls.push(its.clone()) })
+        return said
+    }
+    let v = (try js.parse(std.text.from_utf8_lossy(body))).ok() ?? std.json.Value.Null
+    let stream = js.is_true(v, "stream")
+    let its = Call { path: path.clone(), model: js.word(v, "model"), agent, tier, stream, body: v.clone(), authorization, at: fragment.bridge.log.now_ms() }
+    let now = clock.now()
+    let (deploying, failing) = me.with({ mut s => s.way(its, now) })
+    if deploying {
+        return fragment.bridge.net.refusal(503, "deploying", "a deploy is going out").header("x-fragment-model-not-dispatched", "deploying").header("x-fragment-release-refused", "previous-release")
+    }
+    if !path.ends_with("/chat/completions") {
+        return fragment.bridge.net.refusal(404, "not_found", "the scripted model answers /v1/chat/completions")
+    }
+    if failing {
+        return fragment.bridge.net.refusal(500, "provider_failed", "the scripted model is unavailable")
+    }
+    let model = js.word(v, "model")
+    let last = seq.last(js.items(js.at(v, "messages")))
+    if delegate_goal(v) && (model == ROUTE_FALLBACK_ID || model == "deepseek/deepseek-v4.1-flash") && js.word(last ?? std.json.Value.Null, "role") == "user" {
+        // Think past Fast's stale window: native Deep must keep waiting.
+        let _ = task.sleep(os.secs(25))
+    }
+    if stalls(v) {
+        // nothing at all, not even the answer's head, until the stall is over
+        let _ = task.sleep(os.secs(STALL_S))
+    }
+    completed(v, stream)
+}
+
+/// The answer, in OpenAI's shape: whole, or in pieces.
+priv fn completed(v: std.json.Value, stream: bool) -> http.Response {
+    let (text, tool) = answer(v)
+    let model = js.at(v, "model").as_str() ?? CHEAP_ID
+    let usage = js.obj([("prompt_tokens", js.of(10u64)), ("completion_tokens", js.of(5u64)), ("total_tokens", js.of(15u64))])
+    let finish = if tool.is_some() { "tool_calls" } else { "stop" }
+    // a call, or several (an array of them)
+    let calls: Vec<std.json.Value> = Vec.new()
+    match tool {
+        .Some(one) => if js.array(one).is_some() { calls.append_cloned(js.items(one)) } else { calls.push(one.clone()) },
+        .None => {}
+    }
+    if !stream {
+        let message = js.obj([("role", js.text("assistant")), ("content", if text.is_empty() { std.json.Value.Null } else { js.text(text) })])
+        if !calls.is_empty() {
+            js.put(mut message, "tool_calls", js.list(seq.map(calls, { c => unnumbered(c) })))
+        }
+        let choice = js.obj([("index", js.of(0u64)), ("message", message), ("finish_reason", js.text(finish))])
+        return fragment.bridge.net.json_answer(200, js.obj([("id", js.text("chatcmpl-scripted")), ("object", js.text("chat.completion")), ("created", js.of(0u64)), ("model", js.text(model)), ("choices", js.list([choice])), ("usage", usage)]))
+    }
+    let sse = said_as(chunk(model, js.obj([("role", js.text("assistant")), ("content", js.text(""))]), .Null))
+    // Its words in a few pieces, so a draft streams; then its call, if any
+    // (words before a call, as a model streams them: `narrate:`).
+    let chars = seq.chars(text)
+    let third = (chars.len() + 2) / 3
+    for piece in seq.chunks(chars, if third == 0 { 1 } else { third }) {
+        let words = ""
+        for c in piece {
+            words.push_char(c)
+        }
+        sse.push(said_as(chunk(model, js.obj([("content", js.text(words))]), .Null)))
+    }
+    if !calls.is_empty() {
+        sse.push(said_as(chunk(model, js.obj([("tool_calls", js.list(calls))]), .Null)))
+    }
+    let last = chunk(model, js.obj([]), js.text(finish))
+    js.put(mut last, "usage", usage)
+    sse.push(said_as(last))
+    sse.push("data: [DONE]\n\n")
+    http.response(200).header("content-type", "text/event-stream").header("cache-control", "no-cache").with(std.bytes.of_str(sse))
+}
+
+priv fn said_as(event: std.json.Value) -> str {
+    "data: ${std.json.encode(event)}\n\n"
+}
+
+priv fn unnumbered(call: std.json.Value) -> std.json.Value {
+    let c = call.clone()
+    let _ = js.drop(mut c, "index")
+    c
+}
+
+priv fn chunk(model: str, delta: std.json.Value, finish: std.json.Value) -> std.json.Value {
+    js.obj([("id", js.text("chatcmpl-scripted")), ("object", js.text("chat.completion.chunk")), ("created", js.of(0u64)), ("model", js.text(model)), ("choices", js.list([js.obj([("index", js.of(0u64)), ("delta", delta.clone()), ("finish_reason", finish.clone())])]))])
+}
+
+priv fn user(text: str) -> std.json.Value {
+    js.obj([("role", js.text("user")), ("content", js.text(text))])
+}
+
+/// These tools, offered, each by its name.
+priv fn tools(names: [str]) -> std.json.Value {
+    js.list(seq.map(names, { n => js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text(n))]))]) }))
+}
+
+/// Hermes' tool_search bridge, its description naming what it defers.
+priv fn bridged(description: str) -> std.json.Value {
+    js.list([
+        js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("tool_search")), ("description", js.text(description))]))]),
+        js.obj([("type", js.text("function")), ("function", js.obj([("name", js.text("tool_call"))]))]),
+    ])
+}
+
+/// The answer to one thing said.
+priv fn to(text: str, tools: std.json.Value) -> (str, Option<std.json.Value>) {
+    answer(js.obj([("messages", js.list([user(text)])), ("tools", tools.clone())]))
+}
+
+/// The answer once a tool said `result`.
+priv fn told(text: str, result: str, tools: std.json.Value) -> (str, Option<std.json.Value>) {
+    let after: Vec<std.json.Value> = [user(text), js.obj([("role", js.text("assistant")), ("tool_calls", js.list([]))]), js.obj([("role", js.text("tool")), ("content", js.text(result))])]
+    answer(js.obj([("messages", js.list(after)), ("tools", tools.clone())]))
+}
+
+/// Whether it is these words, and no call.
+priv fn alone(said: (str, Option<std.json.Value>), words: str) -> bool {
+    said.0 == words && said.1.is_none()
+}
+
+/// The call it made: its tool, and its arguments as they were written.
+priv fn made(said: (str, Option<std.json.Value>)) -> (str, str) {
+    let f = js.at(base.must(said.1.clone(), "a call"), "function")
+    (js.word(f, "name"), js.word(f, "arguments"))
+}
+
+/// The code a call runs.
+priv fn code_of(said: (str, Option<std.json.Value>)) -> str {
+    js.word(base.sure((try js.parse(made(said).1)), "its arguments"), "code")
+}
+
+priv fn form(memo: [u8], fields: [(str, str)]) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    for (k, v) in fields {
+        b.push_bytes(std.bytes.of_str("--xx\r\nContent-Disposition: form-data; name=\"$k\"\r\n\r\n$v\r\n"))
+    }
+    b.push_bytes(std.bytes.of_str("--xx\r\nContent-Disposition: form-data; name=\"file\"; filename=\"m.wav\"\r\nContent-Type: audio/wav\r\n\r\n"))
+    b.push_bytes(memo)
+    b.push_bytes(std.bytes.of_str("\r\n--xx--\r\n"))
+    b
+}
+
+test "a memo is transcribed as the route would" {
+    let memo = memo("hello from a voice memo")
+    let key: Option<str> = .Some("Bearer agent:juniper--k3x9")
+    let kind = "multipart/form-data; boundary=xx"
+    let (fields, r) = transcription(kind, form(memo, [("model", "whisper"), ("response_format", "json")]), .None, key)
+    assert r.status == 200
+    assert (js.at(fields, "model"), js.at(fields, "language"), js.at(fields, "audio_bytes")) == (js.text("whisper"), std.json.Value.Null, js.of(memo.len()))
+    let (_, r) = transcription(kind, form(memo, [("model", "whisper")]), .None, .Some("Bearer fragment-model"))
+    assert r.status == 401 // a placeholder names no agent
+    let (_, r) = transcription(kind, form(memo, [("model", "whisper-1")]), .None, key)
+    assert r.status == 400
+    assert said_in(memo) == .Some("hello from a voice memo")
+}
+
+/// `reuse:` after `results` of its commands ran.
+priv fn reuse(results: u64) -> (str, Option<std.json.Value>) {
+    let messages: Vec<std.json.Value> = [user("[paul] reuse: echo a | echo b")]
+    for _ in 0..results {
+        messages.push(js.obj([("role", js.text("assistant")), ("tool_calls", js.list([]))]))
+        messages.push(js.obj([("role", js.text("tool")), ("content", js.text("a\n"))]))
+    }
+    answer(js.obj([("messages", js.list(messages)), ("tools", tools(["terminal"]))]))
+}
+
+test "answers are the transcripts" {
+    assert alone(answer(js.obj([("messages", js.list([user("[paul] hi there")]))])), "scripted: [paul] hi there")
+    let tools_ = tools(["terminal"])
+    assert to("please use the terminal", tools_).1.is_some()
+    assert alone(told("please use the terminal", "tool-ran\n", tools_), "scripted: the tool ran")
+    // `reuse:` says each command in a response of its own, each `call_0`
+    for (results, line) in [(0u64, "echo a"), (1u64, "echo b")] {
+        let call = base.must(reuse(results).1.clone(), "a call")
+        assert js.word(call, "id") == "call_0" && js.word(js.at(call, "function"), "arguments") == std.json.encode(command(line))
+    }
+    assert alone(reuse(2), "scripted: ran 2 commands")
+    // `run:` runs its command, and the answer quotes what it printed
+    assert made(to("[paul] run: fragment list --json", tools_)).1.contains("fragment list --json")
+    assert told("[paul] run: fragment list", "skills--k3x9 (editor)", tools_).0 == "scripted: the tool said: skills--k3x9 (editor)"
+    // `send:` runs its command, and the answer sends the file it named
+    assert made(to("[paul] send: echo made=/t/a.txt", tools_)).1.contains("echo made=/t/a.txt")
+    assert told("[paul] send: echo made=/t/a.txt", "{\"output\": \"made=/t/a.txt\", \"exit_code\": 0}", tools_).0 == "scripted: sent\nMEDIA:/t/a.txt"
+    // the browser, and computer_use directly or behind Hermes' tool_search
+    let browser = tools(["browser_exec"])
+    assert code_of(to("[paul] browse: https://example.com", browser)) == "# Opening https://example.com\nnew_tab(\"https://example.com\")\nwait_for_load()\nprint(page_info())"
+    assert code_of(to("[paul] inspect browser: navigator.webdriver === false ? 'ordinary' : 'automated'", browser)) == "# Reading the page\nprint(js(\"navigator.webdriver === false ? 'ordinary' : 'automated'\"))"
+    assert alone(to("[paul] browse: https://example.com", tools_), "scripted: no browser_exec among my tools")
+    let desktop = bridged("… computer_use: Background desktop control …")
+    let (name, args) = made(to("[paul] look at your screen", desktop))
+    assert name == "tool_call" && args.contains("\"computer_use\"")
+    assert alone(to("[paul] look at your screen", tools_), "scripted: no computer_use among my tools")
+    // `desk:` is computer_use with its arguments, and the answer quotes it
+    let desk = base.sure((try js.parse(made(to("[paul] desk: {\"action\": \"scroll\", \"direction\": \"down\"}", desktop)).1)), "its arguments")
+    assert desk == js.obj([("calls", js.list([js.obj([("name", js.text("computer_use")), ("arguments", js.obj([("action", js.text("scroll")), ("direction", js.text("down"))]))])]))])
+    assert told("[paul] desk: {\"action\": \"scroll\"}", "scrolled", desktop).0 == "scripted: the tool said: scrolled"
+    // `start:` is a background process, and the answer quotes what it said
+    assert made(to("[paul] start: chromium about:blank", tools_)).1 == std.json.encode(js.obj([("command", js.text("chromium about:blank")), ("background", js.yes(true))]))
+    assert told("[paul] start: chromium", "{\"session_id\": \"proc_1\"}", tools_).0 == "scripted: the tool said: {\"session_id\": \"proc_1\"}"
+    // write_file, directly or behind tool_search, and the answer quotes it
+    let files = tools(["write_file"])
+    assert made(to("[paul] write: ~/notes.txt", files)).1 == std.json.encode(js.obj([("path", js.text("~/notes.txt")), ("content", js.text(WRITTEN))]))
+    let (name, args) = made(to("[paul] write: ~/notes.txt", bridged("… write_file: Write content …")))
+    assert name == "tool_call" && args.contains("\"write_file\"")
+    assert told("[paul] write: ~/notes.txt", "{\"path\": \"/h/notes.txt\"}", files).0 == "scripted: the tool said: {\"path\": \"/h/notes.txt\"}"
+    assert alone(to("[paul] write: ~/notes.txt", tools_), "scripted: no write_file among my tools")
+    // execute_code, directly or behind tool_search, and the answer quotes it
+    let code = tools(["execute_code"])
+    assert made(to("[paul] code: print(1)", code)).1 == std.json.encode(js.obj([("code", js.text("print(1)"))]))
+    let (name, args) = made(to("[paul] code: print(1)", bridged("… execute_code: Run a Python script …")))
+    assert name == "tool_call" && args.contains("\"execute_code\"")
+    assert told("[paul] code: print(1)", "{\"output\": \"1\\n\"}", code).0 == "scripted: the tool said: {\"output\": \"1\\n\"}"
+    assert alone(to("[paul] code: print(1)", tools_), "scripted: no execute_code among my tools")
+    // route A: `ask:` is fragment_ask where it is offered; its answer, come
+    // back, is said on as it is, the question it quotes not done again
+    let asking = tools(["fragment_ask"])
+    assert made(to("[paul] ask: maple: run: sleep 9", asking)).1 == std.json.encode(js.obj([("agent", js.text("maple")), ("question", js.text("run: sleep 9"))]))
+    assert alone(to("[paul] ask: maple: hi", tools_), "scripted: no fragment_ask among my tools")
+    let (name, args) = made(to("[paul] ask: maple: hi", bridged("… fragment_ask: Ask one of your teammates …")))
+    assert name == "tool_call" && args.contains("\"fragment_ask\"") // through tool_call, deferred
+    assert told("[paul] ask: maple: hi", "{\"status\": \"asked\"}", asking).0 == "scripted: the tool said: {\"status\": \"asked\"}"
+    let back = "[Maple] Maple answered your question in maple-juniper--abcd (\"run: sleep 9\"):\n\nscripted: the tool ran"
+    assert alone(to(back, tools_), "scripted: passed on: Maple answered your question in maple-juniper--abcd (\"run: sleep 9\"):\n\nscripted: the tool ran")
+    // Bot Mode: `dm:` is message_agent where it is offered; a teammate's
+    // reply carried back is relayed; a teammate's message is answered as any
+    let bots = tools(["message_agent"])
+    assert made(to("[paul] dm: maple: ping from juniper", bots)).1 == std.json.encode(js.obj([("target", js.text("maple")), ("message", js.text("ping from juniper"))]))
+    assert alone(to("[paul] dm: maple: ping", tools_), "scripted: no message_agent among my tools")
+    assert told("[paul] dm: maple: ping", "{\"status\": \"queued\"}", bots).0 == "scripted: the tool said: {\"status\": \"queued\"}"
+    assert to("Message from 🤖 juniper (@juniper--k3x9): ping", bots).0 == "scripted: Message from 🤖 juniper (@juniper--k3x9): ping" // a teammate's message, answered
+    let done = "[SYSTEM: Background process proc_1 completed]\nReply from @maple--k3x9:\n{\"reply\": \"scripted: Message from 🤖 juniper (@juniper--k3x9): ping\", \"status\": \"settled\"}"
+    assert to(done, bots).0 == "scripted: relayed: scripted: Message from 🤖 juniper (@juniper--k3x9): ping"
+    // as the bridge hands a teammate's message to it in its own chat, and
+    // Hermes' delivery prints its answer (JSON, the emoji escaped)
+    let done = "[SYSTEM: Background process proc_2 completed]\n{\"reply\": \"scripted: [juniper] Message from \\ud83e\\udd16 juniper (@juniper--k3x9): ping\", \"status\": \"settled\"}"
+    assert to(done, bots).0 == "scripted: relayed: scripted: [juniper] Message from \\ud83e\\udd16 juniper (@juniper--k3x9): ping"
+    // asked to message back, a teammate's message is answered by message_agent to its sender first
+    let back = "[someone] Message from 🤖 Juniper (@juniper--k3x9): ping and dm back\n\n(Your reply here goes back to Juniper on its own.)"
+    assert made(to(back, bots)).1 == std.json.encode(js.obj([("target", js.text("juniper--k3x9")), ("message", js.text("pong"))]))
+    assert told(back, "{\"status\": \"queued\"}", bots).0 == "scripted: the tool said: {\"status\": \"queued\"}"
+    // told it has had an answer already, it says nothing (Hermes' marker)
+    let had = "[IMPORTANT: Background process proc_3 completed (exit code 0).\nOutput:\n{\"reply\": \"Maple also messaged you this answer directly. If it adds nothing for your person, end this turn with exactly [SILENT].\\n\\nscripted: Message from x\"}]"
+    assert alone(to(had, bots), "[SILENT]")
+    // Hermes' memory review saves one thing, where it may
+    let memory = tools(["memory"])
+    let review = "Review the conversation above and consider saving to memory if appropriate.\n\nMemory has …"
+    let hi = js.obj([("role", js.text("assistant")), ("content", js.text("scripted: hi"))])
+    let saved = answer(js.obj([("messages", js.list([user("[paul] remember this: hi"), hi.clone(), user(review)])), ("tools", memory.clone())]))
+    assert made(saved).1 == std.json.encode(js.obj([("action", js.text("add")), ("target", js.text("memory")), ("content", js.text(REMEMBERED))]))
+    let both = "Review the conversation above and update two things:\n\n**Memory**: …"
+    assert answer(js.obj([("messages", js.list([user("[paul] remember this: hi"), user(both)])), ("tools", memory.clone())])).1.is_some() // its memory-and-skills review saves it too
+    assert answer(js.obj([("messages", js.list([user("[paul] hi"), hi, user(review)])), ("tools", memory)])).1.is_none() // nothing asked to be remembered, nothing saved
+    assert alone(to(review, tools_), "scripted: Review the conversation above and consider saving to memory if appropriate.") // no memory tool, no call
+    // a note on a cut risky turn is context: the message after it is answered
+    let noted = "[Recent channel messages]\nYour previous turn… It was answering: “do the risky thing”\n\n[New message]\n[paul] good morning"
+    assert alone(to(noted, tools_), "scripted: [paul] good morning")
+    // joined to the cut request, it is answered whole: the request is redone
+    assert made(to("[paul] do the risky thing\n\n[paul] good morning", tools_)).1.contains("rm -rf")
+}
+
+/// Its server answers a completion whole and streamed, keeps what it was
+/// asked, and refuses while a deploy is going out (not in the Rust: there
+/// the Docker tests alone reach it).
+test "its server answers and keeps what it was asked" {
+    provide { bridge.Host } {
+        let model = Model.start("127.0.0.1:0")
+        scope {
+            let work = fork { model.run() }
+            let at = base.sure((try fragment.bridge.net.Base.parse("http://${model.addr.text()}")), "its base")
+            let asks = std.json.encode(js.obj([("model", js.text("m")), ("messages", js.list([user("[paul] hi")]))]))
+            let (status, said) = fragment.bridge.tests.support.http(at, "POST", "/v1/chat/completions", [("content-type", "application/json"), ("x-fragment-agent", "juniper--k3x9")], std.bytes.of_str(asks))
+            assert status == 200 && fragment.bridge.tests.support.read.at(fragment.bridge.tests.support.read.json(said), "/choices/0/message/content") == "scripted: [paul] hi"
+            let streamed = std.json.encode(js.obj([("model", js.text("m")), ("stream", js.yes(true)), ("messages", js.list([user("[paul] hi")]))]))
+            let (status, said) = fragment.bridge.tests.support.http(at, "POST", "/v1/chat/completions", [("content-type", "application/json")], std.bytes.of_str(streamed))
+            assert status == 200 && said.ends_with("data: [DONE]\n\n") && said.contains("\"finish_reason\":\"stop\"")
+            model.deploying_for(os.secs(60))
+            let (status, _) = fragment.bridge.tests.support.http(at, "POST", "/v1/chat/completions", [("content-type", "application/json")], std.bytes.of_str(asks))
+            assert (status, model.refused(), model.calls().len()) == (503, 1, 2)
+            assert model.calls()[0].agent == .Some("juniper--k3x9") && model.calls()[1].stream
+            model.stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+    }
+}

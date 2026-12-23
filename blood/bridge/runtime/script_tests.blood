@@ -1,0 +1,134 @@
+namespace fragment.bridge.runtime.script
+
+/// `fetch`'s grammar: a header (authorization by default), a query
+/// parameter, or basic auth; anything else is refused, saying how.
+test "fetch reads where its value goes" {
+    assert fetch_words("fetch http://a.test/x with $$PERPLEXITY_API_KEY")? == ("http://a.test/x", "$$PERPLEXITY_API_KEY", Place.Header("authorization"), .None)
+    assert fetch_words("fetch http://a.test/x with $$K in xi-api-key")? == ("http://a.test/x", "$$K", Place.Header("xi-api-key"), .None)
+    assert fetch_words("fetch http://a.test/x with $$K in query key")? == ("http://a.test/x", "$$K", Place.Query("key"), .None)
+    assert fetch_words("fetch http://a.test/x with fck_p_00 as basic api")? == ("http://a.test/x", "fck_p_00", Place.Basic("api"), .None)
+    // a JSON body, its spaces as they came
+    let posted = fetch_words(r#"fetch http://a.test/x with $K in xi-api-key posting {"text": "two words"}"#)?
+    assert posted == ("http://a.test/x", "$$K", Place.Header("xi-api-key"), .Some(("POST", r#"{"text": "two words"}"#)))
+    let put = fetch_words(r#"fetch http://a.test/x with $K in xi-api-key putting {"a": 1}"#)?
+    assert put.3 == .Some(("PUT", r#"{"a": 1}"#))
+    assert fetch_words(r#"fetch http://a.test/x with $K deleting {}"#)?.3 == .Some(("DELETE", "{}"))
+    for bad in ["fetch http://a.test/x", "fetch http://a.test/x with", "fetch http://a.test/x with $$K in", "fetch http://a.test/x with $$K as basic", "fetch http://a.test/x posting {}"] {
+        assert (try fetch_words(bad)).is_err() // {bad}
+    }
+}
+
+/// `fetch`'s URL: `https://` on 443 unless it names a port, `http://`
+/// on 80, a path or a query right after the host; no other scheme.
+test "fetch reads its url" {
+    assert fetch_url("https://api.perplexity.ai/search?q=a")? == FetchUrl { tls: true, host: "api.perplexity.ai", port: 443, authority: "api.perplexity.ai", path: "/search?q=a" }
+    assert fetch_url("http://api.fragment.internal/api/x")? == FetchUrl { tls: false, host: "api.fragment.internal", port: 80, authority: "api.fragment.internal", path: "/api/x" }
+    assert fetch_url("https://a.test:8443")? == FetchUrl { tls: true, host: "a.test", port: 8443, authority: "a.test:8443", path: "/" }
+    assert fetch_url("https://a.test?key=1")? == FetchUrl { tls: true, host: "a.test", port: 443, authority: "a.test", path: "/?key=1" }
+    for bad in ["ftp://a.test/x", "a.test/x", "https://:443/x", "https://a.test:x/"] {
+        assert (try fetch_url(bad)).is_err() // {bad}
+    }
+}
+
+/// `linger-at-stop`'s seconds: 1 to `LINGER_S_MAX`; anything else is
+/// refused, saying how.
+test "linger at stop takes its seconds within its bound" {
+    provide { bridge.Host } {
+        for bad in ["", "0", "-1", "x", "1.5", "3601"] {
+            assert linger_at_stop(bad).starts_with("say `linger-at-stop") // {bad}
+        }
+        assert linger_at_stop("2400") == "linger at stop: 2400 s"
+    }
+}
+
+/// A rule is a word said, never text a word carries: `slowly` and
+/// `[SILENT]` say theirs; a token or a URL with one inside says none.
+test "a rule is a word said never text inside one" {
+    for (text, key) in [("tool please", "tool"), ("please use the terminal slowly", "slow"), ("end this turn with exactly [silent]", "silent"), ("do\nthe risky thing", "risky"), ("(approve this)", "approve"), ("the message that fails", "fail")] {
+        assert says(text, key) // {text} says {key}
+    }
+    for (text, key) in [("fetch http://a.test/x with eyjhbgcioijfuzi1nij9.untoolfail.sig", "tool"), ("fetch http://a.test/x with eyjhbgcioijfuzi1nij9.untoolfail.sig", "fail"), ("fetch http://a.test/tools/x with k", "tool"), ("withdrawn", "draw"), ("its -tool", "tool")] {
+        assert !says(text, key) // {text} does not say {key}
+    }
+}
+
+/// `schedule`'s grammar: `add` with five cron fields and words, `list`,
+/// `rm <id>`; anything else says how.
+test "schedule reads what it asks" {
+    assert schedule_words("add 30 9 * * mon-fri check  the shelf") == ScheduleAsk.Add { cron: "30 9 * * mon-fri", text: "check the shelf" }
+    assert schedule_words("list") == ScheduleAsk.List
+    assert schedule_words("rm 7") == ScheduleAsk.Rm(7)
+    for unsaid in ["", "add 0 * * * *", "add 0 * * *", "rm", "rm seven", "rm 1 2", "list all", "remove 3"] {
+        assert schedule_words(unsaid) == ScheduleAsk.Unsaid // {unsaid:?}
+    }
+}
+
+/// `transcribe`'s grammar: its words, its key (`agent:<itself>` unless
+/// named) and a header's agent; and its memo, a WAV that says them.
+test "think reads its key and model" {
+    assert think_words("hello model") == (.None, .None, "hello model")
+    assert think_words("as agent:j--k3x9 hello") == (.Some("agent:j--k3x9"), .None, "hello")
+    assert think_words("on @cf/zai-org/glm-5.3 hello there") == (.None, .Some("@cf/zai-org/glm-5.3"), "hello there")
+    assert think_words("as k on z-ai/glm-5.3-flash hi") == (.Some("k"), .Some("z-ai/glm-5.3-flash"), "hi")
+    assert think_words("on") == (.None, .None, "on") // no model without words after it
+}
+
+test "transcribe reads its key and header" {
+    assert transcribe_words("hello from a memo", "juniper--k3x9") == ("hello from a memo", "agent:juniper--k3x9", .None)
+    assert transcribe_words("hi as agent:willow--k3x9", "juniper--k3x9") == ("hi", "agent:willow--k3x9", .None)
+    assert transcribe_words("hi as agent:willow--k3x9 header juniper--k3x9", "juniper--k3x9") == ("hi", "agent:willow--k3x9", .Some("juniper--k3x9"))
+    let m = memo("hi!")
+    assert m[..4] == b"RIFF" && m[8..16] == b"WAVEfmt "
+    assert std.bytes.load_u32_le(m, 4).to_u64() == m.len() - 8 // its RIFF size is its bytes after the size
+    let at = 0u64
+    while m[at..at + 4] != b"said" {
+        at += 1
+    }
+    assert m[at + 8..at + 11] == b"hi!"
+}
+
+/// `write` and `read` stay under the data root: a relative path of
+/// plain parts, or nothing; then a file written is read back, and one
+/// never written reads as none.
+test "write and read stay under the data" {
+    provide { bridge.Host } {
+        let root = paths.join(os.temp_dir(), "script-data-${os.pid()}")
+        assert data_path(root, "notes/keep.txt") == .Some(paths.join(root, "notes/keep.txt"))
+        for bad in ["", "/etc/passwd", "../up", "a/../b", "a//b", "./a", "a b", "x/y/z/a/b/c/d/e/f"] {
+            assert data_path(root, bad) == .None // {bad:?}
+        }
+        assert write_data(root, "notes/keep.txt kept, hello") == "wrote notes/keep.txt"
+        assert read_data(root, "notes/keep.txt") == "read notes/keep.txt: kept, hello"
+        assert read_data(root, "notes/gone.txt") == "read notes/gone.txt: none"
+        assert write_data(root, "../escape x").starts_with("write refused")
+        // fill: a file of that many MiB, never outside the data, never past its bound
+        assert fill_data(root, "work/a/downloads/talk.mp4 2") == "filled work/a/downloads/talk.mp4 2097152"
+        assert files.metadata(paths.join(root, "work/a/downloads/talk.mp4"))?.len == 2 * 1024 * 1024
+        assert fill_data(root, "../escape 1").starts_with("fill refused")
+        assert fill_data(root, "big.bin 257").starts_with("say `fill-data")
+        assert fill_data(root, "big.bin").starts_with("say `fill-data")
+        // text: numbered lines, as many MiB; any other word refused
+        assert fill_data(root, "big/0.txt 1 text") == "filled big/0.txt 1048576"
+        let text = files.read_to_string(paths.join(root, "big/0.txt")) ?? ""
+        assert text.len() == 1024 * 1024 && text.starts_with("big/0.txt line 000000000000\nbig/0.txt line 000000000001\n") // {}
+        assert fill_data(root, "big/1.txt 1 words").starts_with("fill refused")
+        // many files: a thousand a folder, never outside the data, never past its bound
+        assert fill_files(root, "many 1001") == "filled many 1001 files"
+        assert files.read_to_string(paths.join(root, "many/1/1000"))? == "1000\n"
+        assert files.read_dir(paths.join(root, "many/0"))?.len() == 1000
+        assert fill_files(root, "../escape 1").starts_with("fill refused")
+        assert fill_files(root, "many 0").starts_with("say `fill-files")
+        assert fill_files(root, "many 200001").starts_with("say `fill-files")
+        // crowd: never on a disk bigger than a container's own (this one's,
+        // here); where it may, its file takes what is free past the MiB said
+        let at = paths.join(root, "crowd")
+        assert crowd(at, "512", 1).starts_with("crowd refused: a disk of") // a host's disk is never crowded
+        assert !files.exists(at)
+        assert crowd(at, "many", std.u64.MAX).starts_with("say `crowd <MiB>`")
+        assert crowd(at, "0", std.u64.MAX).starts_with("say `crowd <MiB>`") // never a full disk
+        assert !files.exists(at)
+        let free = crowd(at, "${1u64 << 20}", std.u64.MAX)
+        assert free.starts_with("crowded ") && !files.exists(at) // a disk with less free than that: nothing taken ({free})
+        let _ = try files.remove_dir_all(root)
+    }
+}

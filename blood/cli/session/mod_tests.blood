@@ -1,0 +1,593 @@
+/// The archive's own tests; a moved home's are in mod_homes_tests.blood,
+/// search's in mod_search_tests.blood.
+namespace fragment.cli.session
+
+pub const NAME: str = "sessions--k3x9"
+
+/// Goal: a test run leaves no folder behind. Method: one written into,
+/// then its guard dropped, as each test's is at its end or its panic.
+test "a tests folder goes with its guard" {
+    provide { fcli.Host } {
+        let path = {
+            let dir = tempdir()
+            defer { dir.free() }
+            files.create_dir_all(paths.join(dir.path, "chats/a"))?
+            files.write_text(paths.join(dir.path, "chats/a/state.db"), "x")?
+            assert files.is_dir(dir.path)
+            dir.path.clone()
+        }
+        assert !files.exists(path) // {} is left behind
+    }
+}
+
+priv fn text(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+pub fn session(id: str, kind: fragment.core.session.Kind, at: str, words: [str]) -> fragment.core.session.Session {
+    let messages: Vec<fragment.core.session.Message> = []
+    for i in 0..words.len() {
+        messages.push(fragment.core.session.Message {
+            role: if i % 2 == 0 { "user" } else { "assistant" },
+            at: .Some(at.clone()),
+            text: .Some(words[i].clone()),
+            ..std.Default.default()
+        })
+    }
+    fragment.core.session.Session {
+        format: "",
+        id: id.clone(),
+        origin: "hermes",
+        reader: 10,
+        kind: kind.clone(),
+        agent: .None,
+        title: "",
+        source: .None,
+        with: .None,
+        model: .None,
+        started_at: .Some(at.clone()),
+        ended_at: .None,
+        parts: [],
+        messages,
+    }
+}
+
+/// A chat, as most tests want one.
+priv fn chat(id: str, at: str, words: [str]) -> fragment.core.session.Session {
+    session(id, fragment.core.session.Kind.Chat, at, words)
+}
+
+pub fn spooled(move sessions: Vec<fragment.core.session.Session>) -> Spool needs { fcli.All } {
+    let spool = bare_spool()
+    for s in move sessions {
+        let _ = base.sure(try spool.add(s), "spooled")
+    }
+    spool
+}
+
+/// `Spool::new(BTreeSet::new.clone()).unwrap()`.
+priv fn bare_spool() -> Spool needs { fcli.All } {
+    base.sure(try Spool.new(sorted.Set.new<fragment.core.session.Kind>()), "a spool")
+}
+
+/// `write` of these, their spool gone after it.
+priv fn wrote(c: fragment.cli.api.Client, move sessions: Vec<fragment.core.session.Session>) -> Written needs { fcli.All } fails { fcli.Error } {
+    let spool = spooled(sessions)
+    defer { spool.free() }
+    let w = write(c, NAME, spool)?
+    w
+}
+
+pub fn file_of(s: fragment.core.session.Session) -> Vec<u8> {
+    base.sure(try s.clone().normalized().filed(), "it is filed").1
+}
+
+/// An empty archive on `mock`'s host, and a client of it.
+pub fn archived_host(mock: fragment.fakes.codestorage.CodeStorage) -> fragment.cli.api.Client needs { fcli.All } {
+    mock.seed_repo(NAME, [("fragment.json", text("{\"template\":\"sessions\"}"))])
+    fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+}
+
+pub fn index(mock: fragment.fakes.codestorage.CodeStorage, kind: fragment.core.session.Kind) -> Vec<(str, str)> {
+    let bytes = mock.file_at(NAME, "main", fragment.core.session.index_path(kind)) ?? []
+    match (try js.decode_bytes<fragment.core.session.Index>(bytes)) {
+        .Ok(i) => seq.map(i.sessions, { e => (e.key.clone(), e.sha256.clone()) }),
+        .Err(_) => [],
+    }
+}
+
+/// An index's one entry, as `index` lists it.
+priv fn entry(key: str, sum: str) -> Vec<(str, str)> {
+    [(key.clone(), sum.clone())]
+}
+
+pub fn keys(mock: fragment.fakes.codestorage.CodeStorage, kind: fragment.core.session.Kind) -> Vec<str> {
+    seq.map(index(mock, kind), { pair => pair.0.clone() })
+}
+
+pub fn sha(bytes: [u8]) -> str {
+    fragment.core.blob.sha256_hex(bytes)
+}
+
+/// The conversation the archive holds at `id`'s place.
+priv fn archived_session(mock: fragment.fakes.codestorage.CodeStorage, key: str) -> fragment.core.session.Session {
+    let bytes = base.must(mock.file_at(NAME, "main", fragment.core.session.session_path(key)), "it is archived")
+    base.sure(try js.decode_bytes<fragment.core.session.Session>(bytes), "it is a conversation")
+}
+
+/// Goal: an import writes its conversations and then the indexes that
+/// list them, and the same import again (a replay) writes nothing.
+/// Method: two chats and a run into an empty archive, its files and
+/// commits read back from the code.storage fake; then the same again.
+test "an import writes its conversations then its indexes and again nothing" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        let these: Vec<fragment.core.session.Session> = [chat("a", "2026-10-01T09:00:00Z", ["first", "hi"]), chat("b", "2026-10-03T09:00:00Z", ["second"]), session("r", fragment.core.session.Kind.Cron, "2026-10-02T06:00:00Z", ["digest"])]
+        let packs = mock.requests(NAME, "POST commit-pack")
+        let w = wrote(c, these.clone())?
+        assert (w.added, w.updated, w.unchanged, w.entries.len()) == (3, 0, 0, 3)
+        assert mock.requests(NAME, "POST commit-pack") - packs == 2 // one commit of conversations, one of the indexes
+        for s in these {
+            let path = fragment.core.session.session_path(fragment.core.session.key("hermes", s.id)?)
+            assert mock.file_at(NAME, "main", path) == .Some(file_of(s))
+        }
+        assert keys(mock, fragment.core.session.Kind.Chat) == ["hermes-b", "hermes-a"] // newest first
+        assert keys(mock, fragment.core.session.Kind.Cron) == ["hermes-r"]
+        assert mock.file_at(NAME, "main", fragment.core.session.index_path(fragment.core.session.Kind.Subagent)).is_none() // no index for a kind it holds none of
+        assert mock.refresh_count() >= 1 // the cell is told main moved
+
+        let packs = mock.requests(NAME, "POST commit-pack")
+        let again = wrote(c, these.clone())?
+        assert (again.added, again.updated, again.unchanged) == (0, 0, 3)
+        assert mock.requests(NAME, "POST commit-pack") == packs // a replay commits nothing
+    }) }
+}
+
+/// Goal: an import after a crash (restart) leaves the indexes as
+/// `sessions/` is, whatever it imports. Method: an archive holding a
+/// conversation's file its index lacks, a newer copy of one under its
+/// older entry (an update whose indexes never landed), and an entry
+/// whose file is gone; an import of something else.
+test "an import after a crash puts the indexes right" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        let _ = wrote(c, [chat("a", "2026-10-01T09:00:00Z", ["hello"]), chat("gone", "2026-10-02T09:00:00Z", ["gone"])])?
+        let orphan = file_of(session("orphan", fragment.core.session.Kind.Subagent, "2026-10-01T09:00:00Z", ["left"]))
+        let newer_a = file_of(chat("a", "2026-10-04T09:00:00Z", ["hello", "and a longer reply"]))
+        let (orphan_path, a_path, gone_path) = (fragment.core.session.session_path("hermes-orphan"), fragment.core.session.session_path("hermes-a"), fragment.core.session.session_path("hermes-gone"))
+        let _ = mock.external_commit(NAME, "main", [(orphan_path, .Some(orphan)), (a_path, .Some(newer_a.clone())), (gone_path, .None)], "a crashed import")
+        let w = wrote(c, [session("new", fragment.core.session.Kind.Cron, "2026-10-03T09:00:00Z", ["new"])])?
+        assert (w.added, w.entries.len()) == (1, 3)
+        assert index(mock, fragment.core.session.Kind.Chat) == entry("hermes-a", sha(newer_a)) // the newer copy's entry, the gone one dropped
+        assert keys(mock, fragment.core.session.Kind.Subagent) == ["hermes-orphan"]
+        let packs = mock.requests(NAME, "POST commit-pack")
+        assert wrote(c, [])?.entries.len() == 3
+        assert mock.requests(NAME, "POST commit-pack") == packs // then nothing is left to put right
+    }) }
+}
+
+/// Goal: an import cut off after its conversations' commit and before
+/// its indexes' leaves nothing a later import trusts, whatever the
+/// copies' sizes: an import of nothing else (a restart, nothing held
+/// from the run before) puts the indexes right, the new conversation
+/// and the updated one, and an older copy imported after never replaces
+/// the newer. Method: through the writer, a chat; then an update of the
+/// same length and a new chat, the indexes' commit beaten every try (the
+/// fake's sabotage); an empty import; then a copy between the two.
+test "an import cut off before its indexes is put right whatever the sizes" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        let first = chat("a", "2026-10-01T09:00:00Z", ["hellp"])
+        let third = chat("a", "2026-10-03T09:00:00Z", ["hello"])
+        let second = chat("a", "2026-10-02T09:00:00Z", ["hellq"])
+        let new = chat("b", "2026-10-03T10:00:00Z", ["new"])
+        assert file_of(first).len() == file_of(third).len() && file_of(second).len() == file_of(third).len() // the same size: only their bytes tell them apart
+        let a_path = fragment.core.session.session_path("hermes-a")
+        let _ = wrote(c, [first.clone()])?
+
+        mock.sabotage_commit_packs_after(1, COMMIT_TRIES)
+        assert (try wrote(c, [third.clone(), new.clone()])).is_err() // cut off before its indexes
+        assert mock.file_at(NAME, "main", a_path) == .Some(file_of(third)) // its conversations landed
+        assert index(mock, fragment.core.session.Kind.Chat) == entry("hermes-a", sha(file_of(first))) // its indexes did not
+
+        let repaired = wrote(c, [])?
+        assert (repaired.added, repaired.updated, repaired.entries.len()) == (0, 0, 2)
+        assert index(mock, fragment.core.session.Kind.Chat) == [("hermes-b", sha(file_of(new))), ("hermes-a", sha(file_of(third)))] // an import of nothing puts them right
+
+        let between = wrote(c, [second.clone()])?
+        assert (between.updated, between.unchanged) == (0, 1) // a copy older than the one held
+        assert mock.file_at(NAME, "main", a_path) == .Some(file_of(third)) // the newer copy stays
+        assert index(mock, fragment.core.session.Kind.Chat)[1] == ("hermes-a", sha(file_of(third)))
+    }) }
+}
+
+/// Goal: an index entry is trusted only while it names its file's last
+/// commit, however recent the index: an index written after a newer
+/// copy of the same size landed (another writer's, between an import's
+/// reads and its index commit) never lets an older copy replace it.
+/// Invalid (the stale entry), then valid. Method: a chat; another
+/// writer's later copy, then an index listing the first copy again;
+/// an import of a copy between the two.
+test "an index entry naming another commit is read again" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        let first = chat("a", "2026-10-01T09:00:00Z", ["hellp"])
+        let _ = wrote(c, [first.clone()])?
+        let stale = base.must(mock.file_at(NAME, "main", fragment.core.session.index_path(fragment.core.session.Kind.Chat)), "its index")
+        let later = file_of(chat("a", "2026-10-03T09:00:00Z", ["hello"]))
+        assert later.len() == file_of(first).len() // the same size: only their bytes tell them apart
+        let _ = mock.external_commit(NAME, "main", [(fragment.core.session.session_path("hermes-a"), .Some(later.clone()))], "another writer's newer copy")
+        let _ = mock.external_commit(NAME, "main", [(fragment.core.session.index_path(fragment.core.session.Kind.Chat), .Some(stale))], "an index that lost a race, newer than the file")
+        let between = wrote(c, [chat("a", "2026-10-02T09:00:00Z", ["hellq"])])?
+        assert (between.updated, between.unchanged) == (0, 1) // the file read, its newer copy held
+        assert mock.file_at(NAME, "main", fragment.core.session.session_path("hermes-a")) == .Some(later.clone()) // the newer copy stays
+        assert index(mock, fragment.core.session.Kind.Chat) == entry("hermes-a", sha(later)) // and the index describes it again
+    }) }
+}
+
+/// Goal: imports that race leave the indexes listing every conversation
+/// main holds when each returns, never one newer than a file it
+/// misdescribes. Method: another import's chat lands during this one's
+/// conversations' commit (made again on the new head), and another
+/// writer's chat lands just before its indexes' commit (made again on
+/// main as it is then, that file read).
+test "racing imports both land in the indexes" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        let theirs = file_of(chat("b", "2026-10-02T09:00:00Z", ["theirs"]))
+        mock.sabotage_commit_packs_with(1, [(fragment.core.session.session_path("hermes-b"), .Some(theirs.clone()))])
+        let late = file_of(chat("c", "2026-10-03T09:00:00Z", ["late"]))
+        let w = wrote(c, [chat("a", "2026-10-01T09:00:00Z", ["mine"])])?
+        assert w.added == 1
+        assert keys(mock, fragment.core.session.Kind.Chat) == ["hermes-b", "hermes-a"] // the other import's chat and this one's
+        mock.land_before_next_commit([(fragment.core.session.session_path("hermes-c"), .Some(late.clone()))])
+        let _ = wrote(c, [chat("d", "2026-10-04T09:00:00Z", ["more"])])?
+        assert keys(mock, fragment.core.session.Kind.Chat) == ["hermes-d", "hermes-c", "hermes-b", "hermes-a"] // a file landed before the indexes' commit, read and listed
+        assert index(mock, fragment.core.session.Kind.Chat)[1] == ("hermes-c", sha(late))
+    }) }
+}
+
+/// Goal: a commit that loses its race, or whose answer is lost, is made
+/// again, and the indexes then list what this import wrote, not what
+/// main's indexes said. Method: the conversations' commit beaten once by
+/// a competitor; then an update whose indexes' commit is beaten (its
+/// copy the same size as the one indexed, so only what it wrote says
+/// it); then one whose indexes' answer is lost.
+test "a commit that loses its race is made again" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        mock.sabotage_commit_packs(1)
+        let _ = wrote(c, [chat("a", "2026-10-01T09:00:00Z", ["hellp"])])?
+        assert mock.file_at(NAME, "main", "competitor.txt").is_some() && keys(mock, fragment.core.session.Kind.Chat) == ["hermes-a"] // both land
+
+        let same_size = chat("a", "2026-10-02T09:00:00Z", ["hello"])
+        let bytes = file_of(same_size)
+        assert bytes.len() == file_of(chat("a", "2026-10-01T09:00:00Z", ["hellp"])).len()
+        mock.sabotage_commit_packs_after(1, 1)
+        let w = wrote(c, [same_size])?
+        assert w.updated == 1
+        assert index(mock, fragment.core.session.Kind.Chat) == entry("hermes-a", sha(bytes)) // the indexes list what was written
+
+        let repo = base.must(mock.repo_url(NAME), "it has a repo")
+        mock.drop_commit_answers(repo, 2)
+        let w = wrote(c, [chat("b", "2026-10-03T09:00:00Z", ["b"])])?
+        assert w.added == 1
+        assert keys(mock, fragment.core.session.Kind.Chat) == ["hermes-b", "hermes-a"]
+    }) }
+}
+
+/// Goal: the files conversations hold go up with them, before them,
+/// each once, and an import that holds them already sends none again.
+test "a conversations files go up once" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        let png = b"\x89PNG fake bytes".to_vec()
+        let a = fragment.core.session.Attachment { name: "plot.png", media_type: "image/png", size: png.len(), sha256: fragment.core.blob.sha256_hex(png), path: "" }
+        let with_a = holding(chat("a", "2026-10-01T09:00:00Z", ["a picture"]), a)
+        let with_b = holding(chat("b", "2026-10-01T09:00:00Z", ["a picture"]), a)
+        let with_c = holding(chat("c", "2026-10-01T09:00:00Z", ["a picture"]), a)
+        let spool = spooled([with_a, with_b])
+        defer { spool.free() }
+        assert spool.add_media(a, png)?
+        assert !spool.add_media(fragment.core.session.Attachment { size: 3, ..a.clone() }, png)? // bytes that are not what it names are refused
+        let packs = mock.requests(NAME, "POST commit-pack")
+        let _ = write(c, NAME, spool)?
+        let path = fragment.core.session.media_path(a.sha256, a.name)
+        assert mock.file_at(NAME, "main", path) == .Some(png.clone())
+        assert mock.requests(NAME, "POST commit-pack") - packs == 2 // the file and the conversations in one commit, the indexes in another
+        let again = spooled([with_c])
+        defer { again.free() }
+        again.add_media(a, png)?
+        let packs = mock.requests(NAME, "POST commit-pack")
+        let _ = write(c, NAME, again)?
+        assert mock.requests(NAME, "POST commit-pack") - packs == 2 // a conversation and its index, and no file again
+        assert media_held(mock).len() == 1
+    }) }
+}
+
+pub fn picture(n: u8) -> (fragment.core.session.Attachment, Vec<u8>) {
+    let png = std.bytes.of_str("\u{89}PNG fake bytes $n")
+    (fragment.core.session.Attachment { name: "plot$n.png", media_type: "image/png", size: png.len(), sha256: fragment.core.blob.sha256_hex(png), path: "" }, png)
+}
+
+pub fn holding(move s: fragment.core.session.Session, a: fragment.core.session.Attachment) -> fragment.core.session.Session {
+    s.messages[0].attachments = [a.clone()]
+    s
+}
+
+pub fn media_held(mock: fragment.fakes.codestorage.CodeStorage) -> Vec<str> {
+    seq.keep(mock.paths(NAME, "main"), { p => p.starts_with("media/") })
+}
+
+/// Goal: only the files of conversations an import writes go up, and
+/// only theirs count toward the archive's bytes: never those of a
+/// conversation it refused, nor of a copy it set aside for a newer one
+/// (its own, or the archive's). Method: a chat with a picture; two
+/// copies of another, the older with a picture; a refused one with a
+/// picture; then an older copy of an archived conversation, with one.
+test "only the files of conversations written go up" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        let ((p1, b1), (p2, b2), (p3, b3), (p4, b4)) = (picture(1), picture(2), picture(3), picture(4))
+        let spool = spooled([
+            holding(chat("a", "2026-10-01T09:00:00Z", ["kept"]), p1),
+            holding(chat("b", "2026-10-01T09:00:00Z", ["older"]), p2),
+            chat("b", "2026-10-02T09:00:00Z", ["newer", "copy"]),
+            holding(chat("\u{1b}odd", "2026-10-01T09:00:00Z", ["refused"]), p3),
+        ])
+        defer { spool.free() }
+        for (a, bytes) in [(p1.clone(), b1), (p2, b2), (p3, b3)] {
+            assert spool.add_media(a, bytes)?
+        }
+        let counted = 0u64
+        for (_, e) in spool.entries.entries_view() {
+            counted += e.bytes + e.media
+        }
+        assert spool.bytes == counted // the bytes counted are the kept conversations' and their files'
+        let _ = write(c, NAME, spool)?
+        assert media_held(mock) == [fragment.core.session.media_path(p1.sha256, p1.name)]
+
+        let older = spooled([holding(chat("b", "2026-10-01T09:00:00Z", ["older"]), p4)])
+        defer { older.free() }
+        older.add_media(p4, b4)?
+        let w = write(c, NAME, older)?
+        assert (w.updated, w.unchanged) == (0, 1)
+        assert media_held(mock).len() == 1 // an older copy's file stays out
+    }) }
+}
+
+/// As today's reader of an export reads it.
+priv fn read_now(move s: fragment.core.session.Session) -> fragment.core.session.Session {
+    s.reader = fragment.cli.session.chats.READER
+    s
+}
+
+/// Goal: a read that holds more of a conversation's files than the one
+/// archived updates it, an older history never replaces a newer, and
+/// the same read again writes nothing. Method: a chat archived by the
+/// export's reader before files (10); the same, read by today's (11)
+/// with its picture's file missing; then with it found; then again;
+/// then an older copy holding it.
+test "a read with more of its files updates the conversation" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        let (p, bytes) = picture(1)
+        let at = "2026-10-01T09:00:00Z"
+
+        let _ = wrote(c, [chat("a", at, ["look"])])?
+        let missing = wrote(c, [read_now(chat("a", at, ["look"]))])?
+        assert missing.updated == 1 // a better read replaces the one before
+        let found = spooled([read_now(holding(chat("a", at, ["look"]), p))])
+        defer { found.free() }
+        found.add_media(p, bytes)?
+        let w = write(c, NAME, found)?
+        assert w.updated == 1 // a file found since updates it
+        let file = archived_session(mock, "hermes-a")
+        assert file.messages[0].attachments.len() == 1
+        assert media_held(mock) == [fragment.core.session.media_path(p.sha256, p.name)]
+
+        let packs = mock.requests(NAME, "POST commit-pack")
+        let again = spooled([read_now(holding(chat("a", at, ["look"]), p))])
+        defer { again.free() }
+        again.add_media(p, bytes)?
+        assert write(c, NAME, again)?.unchanged == 1
+        assert mock.requests(NAME, "POST commit-pack") == packs // the same read again writes nothing
+
+        let _ = wrote(c, [read_now(chat("a", "2026-10-03T09:00:00Z", ["look", "later"]))])?
+        let older = spooled([read_now(holding(chat("a", at, ["look"]), p))])
+        defer { older.free() }
+        older.add_media(p, bytes)?
+        assert write(c, NAME, older)?.unchanged == 1 // an older history with more files never replaces a newer
+    }) }
+}
+
+/// Goal: a conversation's file is indexed as it is stored, however the
+/// CLI that wrote it laid it out, so the next import reads it no more.
+/// Method: an archive holding a file laid out another way (compact) its
+/// indexes lack; an import; then another, counting the files read.
+test "a file is indexed as it is stored" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        let left = chat("o", "2026-10-01T09:00:00Z", ["left"])
+        let compact = js.bytes_of(left.clone().normalized())
+        assert compact != file_of(left)
+        let path = fragment.core.session.session_path("hermes-o")
+        let _ = mock.external_commit(NAME, "main", [(path, .Some(compact.clone()))], "another CLI's import")
+        let _ = wrote(c, [])?
+        assert index(mock, fragment.core.session.Kind.Chat) == entry("hermes-o", sha(compact))
+        let reads = mock.requests(NAME, "GET file")
+        let again = wrote(c, [left.clone()])?
+        assert (again.added, again.updated, again.unchanged) == (0, 0, 1)
+        assert mock.requests(NAME, "GET file") - reads == 1 // the chats' index, and no conversation
+    }) }
+}
+
+/// Goal: an import clears the spools imports left behind (killed, or
+/// interrupted) a day on, and no other. Method: a stale spool, a fresh
+/// one, and a stale folder not a spool.
+test "an import clears the spools left behind" {
+    provide { fcli.Host } {
+        let tmp = tempdir()
+        defer { tmp.free() }
+        let old = clock.wall_ms() * 1_000_000 - (SPOOL_STALE + os.secs(60)).to_i64()
+        let (stale, fresh, other) = (paths.join(tmp.path, "${SPOOL_PREFIX}1-a"), paths.join(tmp.path, "${SPOOL_PREFIX}2-b"), paths.join(tmp.path, "other"))
+        for dir in [stale.clone(), fresh.clone(), other.clone()] {
+            files.create_dir_all(dir)?
+            files.write_text(paths.join(dir, "hermes-a.json"), "{}")?
+        }
+        for dir in [stale.clone(), other.clone()] {
+            files.set_modified(dir, old)?
+        }
+        clear_stale_spools(tmp.path)
+        assert !files.exists(stale) && files.exists(fresh) && files.exists(other)
+    }
+}
+
+/// Goal (FIN-296): an older CLI importing into an archive a newer one
+/// wrote keeps the newer kind's conversation and its index as written,
+/// trusting that index as it does its own (its file not read again,
+/// and not again on a replay); a newer kind's file its index lacks is
+/// listed in that kind's own index; a file whose kind is no kind's name
+/// is left out, said, the import standing. Method: the archive seeded
+/// as a newer CLI leaves it (a `heartbeat` conversation, its index's
+/// entry titled apart from its file's so a read of the file shows),
+/// then imports of chats.
+test "an older cli keeps a newer kinds conversations" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        let hb = fragment.core.session.Kind.Other("heartbeat")
+        let beat = fragment.core.session.Session { kind: hb.clone(), ..session("beat", fragment.core.session.Kind.Chat, "2026-10-01T09:00:00Z", ["ping"]) }
+        let (listed, bytes) = beat.normalized().filed()?
+        listed.title = "as the newer CLI's index lists it"
+        let hb_index = fragment.core.session.index_path(hb)
+        // its entry names the commit its file was written in
+        listed.commit = .Some(mock.external_commit(NAME, "main", [(fragment.core.session.session_path(listed.key), .Some(bytes))], "a newer CLI's import"))
+        let seeded = fragment.core.session.Index.of(hb.clone(), sorted.Map.of([(listed.key.clone(), listed.clone())])).file()
+        let _ = mock.external_commit(NAME, "main", [(hb_index.clone(), .Some(seeded.clone()))], "its indexes")
+        let spool = spooled([chat("a", "2026-10-02T09:00:00Z", ["hello"])])
+        defer { spool.free() }
+        let w = write(c, NAME, spool)?
+        assert w.added == 1
+        assert w.entries.get_view(listed.key) == .Some(listed) // kept as its index lists it: its file not read again
+        assert mock.file_at(NAME, "main", hb_index) == .Some(seeded.clone()) // its index left as the newer CLI wrote it
+        assert keys(mock, fragment.core.session.Kind.Chat) == ["hermes-a"]
+        let replay = write(c, NAME, spool)?
+        assert (replay.added, replay.updated, replay.unchanged) == (0, 0, 1) // the same again writes nothing
+        assert replay.entries.get_view(listed.key) == .Some(listed)
+
+        // a newer kind's file its index lacks (a newer import cut off before
+        // its indexes): read, and listed in its own kind's index
+        let fresh = fragment.core.session.Session { kind: hb.clone(), ..session("beat2", fragment.core.session.Kind.Chat, "2026-10-03T09:00:00Z", ["pong"]) }
+        let (fresh_entry, fresh_bytes) = fresh.normalized().filed()?
+        let _ = mock.external_commit(NAME, "main", [(fragment.core.session.session_path(fresh_entry.key), .Some(fresh_bytes))], "a newer import cut off before its indexes")
+        let w = wrote(c, [])?
+        assert fragment.core.session.Entry { commit: .None, ..base.must(w.entries.get(fresh_entry.key), "it is listed") } == fresh_entry
+        let now = base.must(mock.file_at(NAME, "main", hb_index), "its index")
+        let listed_now = js.decode_bytes<fragment.core.session.Index>(now)?
+        assert seq.map(listed_now.sessions, { e => e.key.clone() }) == [fresh_entry.key, listed.key] // both, newest first, in their kind's index
+
+        // a file whose kind is no kind's name: left out, the import standing
+        let bad = js.parse_bytes(file_of(chat("odd", "2026-10-04T09:00:00Z", ["?"])))?
+        js.put(mut bad, "kind", js.text("Heart Beat"))
+        let bad = js.raw_of(bad)
+        let _ = mock.external_commit(NAME, "main", [(fragment.core.session.session_path("hermes-odd"), .Some(std.bytes.of_str(bad)))], "a file no CLI wrote")
+        let w = wrote(c, [])?
+        assert !w.entries.contains("hermes-odd") // no kind's name: not listed
+        assert mock.file_at(NAME, "main", "index/Heart Beat.json").is_none()
+    }) }
+}
+
+/// Goal: a newer copy of a conversation replaces the one held, and an
+/// older copy never does. Method: a chat, then it later with a reply
+/// more, then the first copy again.
+test "only a newer copy replaces a conversation" {
+    provide { fcli.Host } { fragment.cli.mockcs.with({ mock =>
+        let c = archived_host(mock)
+        let first = chat("a", "2026-10-01T09:00:00Z", ["hello"])
+        let later = chat("a", "2026-10-02T09:00:00Z", ["hello", "hi there"])
+        let _ = wrote(c, [first.clone()])?
+        assert wrote(c, [later.clone()])?.updated == 1
+        let back = wrote(c, [first.clone()])?
+        assert (back.updated, back.unchanged) == (0, 1)
+        assert mock.file_at(NAME, "main", fragment.core.session.session_path("hermes-a")) == .Some(file_of(later))
+    }) }
+}
+
+/// Goal: a spool holds what an import read within an archive's limits,
+/// the newer of two copies of one, refusing the rest as it reads.
+/// Method: two copies of one, an id that is no id (said escaped), and a
+/// kind not asked for.
+test "a spool keeps the newer copy and says what it refuses" {
+    provide { fcli.Host } {
+        let dir = {
+            let spool = Spool.new(sorted.Set.of([fragment.core.session.Kind.Chat]))?
+            defer { spool.free() }
+            let _ = spool.add(chat("a", "2026-10-02T09:00:00Z", ["later"]))?
+            let _ = spool.add(chat("a", "2026-10-01T09:00:00Z", ["earlier"]))?
+            let _ = spool.add(session("run", fragment.core.session.Kind.Cron, "2026-10-01T09:00:00Z", ["not asked"]))?
+            let _ = spool.add(chat("\u{1b}[31m${std.text.repeat("x", 300)}", "2026-10-01T09:00:00Z", ["odd"]))?
+            assert spool.entries.keys() == ["hermes-a"]
+            assert files.read(spool.path("hermes-a"))? == file_of(chat("a", "2026-10-02T09:00:00Z", ["later"]))
+            assert spool.refused.len() == 1
+            let said = spool.refused[0].id.clone()
+            assert said.starts_with("\\u{1b}[31m") && said.ends_with("…") && said.char_count() < 100 // {said}
+            spool.dir.clone()
+        }
+        assert !files.exists(dir) // its folder goes with it
+    }
+}
+
+priv fn list(limits: Option<fragment.proto.UploadLimits>) -> fragment.proto.FragmentList {
+    fragment.proto.FragmentList { fragments: [], limits }
+}
+
+/// Goal (FIN-758): `store_part_bytes` chooses the exact same part size
+/// for an agent and a person on the same deployment (default, lower custom
+/// zone limit, higher custom zone limit), and refuses before writing when
+/// an older platform omits `storePartBytes` (including below-default person
+/// limits like 20 MB) or reports an invalid/inconsistent size.
+test "store part bytes is identical across agent and person" {
+    let default = fragment.proto.limits.UPLOAD_MAX_BYTES_DEFAULT
+    let blob = fragment.proto.limits.BLOB_MAX_BYTES
+    let custom_low = default / 5 // 20 MB
+    let custom_high = blob
+
+    // Current platform: default zone limit
+    let person = list(.Some(fragment.proto.UploadLimits { upload_max_bytes: default, files_per_message: 8, store_part_bytes: .Some(default) }))
+    let agent = list(.Some(fragment.proto.UploadLimits { upload_max_bytes: blob, files_per_message: 8, store_part_bytes: .Some(default) }))
+    assert store_part_bytes(person, false)? == default
+    assert store_part_bytes(agent, true)? == default
+
+    // Current platform: custom lower zone limit (e.g. 20 MB or e2e's 16 MB)
+    let person_low = list(.Some(fragment.proto.UploadLimits { upload_max_bytes: custom_low, files_per_message: 8, store_part_bytes: .Some(custom_low) }))
+    let agent_low = list(.Some(fragment.proto.UploadLimits { upload_max_bytes: blob, files_per_message: 8, store_part_bytes: .Some(custom_low) }))
+    assert store_part_bytes(person_low, false)? == custom_low
+    assert store_part_bytes(agent_low, true)? == custom_low
+
+    // Current platform: custom higher zone limit (e.g. Enterprise) still capped at default
+    let person_high = list(.Some(fragment.proto.UploadLimits { upload_max_bytes: custom_high, files_per_message: 8, store_part_bytes: .Some(default) }))
+    let agent_high = list(.Some(fragment.proto.UploadLimits { upload_max_bytes: blob, files_per_message: 8, store_part_bytes: .Some(default) }))
+    assert store_part_bytes(person_high, false)? == default
+    assert store_part_bytes(agent_high, true)? == default
+
+    // Older platform with below-default person limit (20 MB) and no storePartBytes:
+    // both callers refuse with an actionable diagnostic rather than disagreeing.
+    let old_person_low = list(.Some(fragment.proto.UploadLimits { upload_max_bytes: custom_low, files_per_message: 8, store_part_bytes: .None }))
+    let old_agent = list(.Some(fragment.proto.UploadLimits { upload_max_bytes: blob, files_per_message: 8, store_part_bytes: .None }))
+    let err_p = base.refusal(try store_part_bytes(old_person_low, false)).whole()
+    let err_a = base.refusal(try store_part_bytes(old_agent, true)).whole()
+    assert err_p.contains("storePartBytes") && err_p.contains("nothing was written") // {err_p}
+    assert err_a.contains("storePartBytes") && err_a.contains("nothing was written") // {err_a}
+
+    // Even older platform: no limits field at all -> refused
+    let bare = list(.None)
+    assert (try store_part_bytes(bare, false)).is_err()
+    assert (try store_part_bytes(bare, true)).is_err()
+
+    // Invalid or inconsistent storePartBytes (0 or > caller_max) -> refused
+    let zero = list(.Some(fragment.proto.UploadLimits { upload_max_bytes: custom_low, files_per_message: 8, store_part_bytes: .Some(0) }))
+    assert (try store_part_bytes(zero, false)).is_err()
+    let over = list(.Some(fragment.proto.UploadLimits { upload_max_bytes: custom_low, files_per_message: 8, store_part_bytes: .Some(blob) }))
+    let err_over = base.refusal(try store_part_bytes(over, false)).whole()
+    assert err_over.contains("larger than your upload limit") && err_over.contains("nothing was written") // {err_over}
+}

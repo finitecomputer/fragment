@@ -1,0 +1,242 @@
+/// A fragment's half of search (docs/api.md, Search; the person's half is
+/// principal.rs): it sends the text of its messages to the lists of its
+/// people, the members who are not agents (agents need no search).
+///
+/// It is the index's delivery again, for a log instead of a row:
+///
+/// - **The log.** A record appended to a channel every member may read
+///   (its read role `viewer` or weaker) whose body is a message with text
+///   (`fragment_core::search::record_text`) is written to `search_log` in
+///   the same turn as the record, numbered `n` (never reused while the
+///   fragment lives). The log keeps its newest
+///   `limits::SEARCH_ENTRIES_PER_FRAGMENT_MAX`, as a person's list does. A
+///   channel only some members may read is never searched (decision 9 is
+///   about chats, and both of a chat's channels are every member's).
+/// - **The fence.** Every list's row names the channels searched now
+///   (`searched`, read at each send), and a list keeps, and takes, only
+///   their messages. An install that changes them (a channel's read role
+///   tightened past `viewer`, a channel gone, a new one) drops the log's
+///   messages of the channels no longer searched and sends every row again
+///   (`search_fence`). Release chat messages are delivered only after the
+///   person's join, under that grant. Received copies survive leaving.
+/// - **The outbox.** Each person holds a cursor, `search_outbox`: the last
+///   `n` their list took. It follows their index row (`index_change`): made
+///   at 0 when a role is named, gone with the role. On leaving a release
+///   chat, the removal saves the unsent chat range in `chat_departures`
+///   first. The index outbox drains it under the old grant, even on rejoin. A
+///   cursor behind the log is due (`next_at`); one caught up is idle
+///   (`NULL`) until the log grows. The alarm sends each due cursor its next
+///   batch (`flush_search`, after the index's, so a new member's row is
+///   there first); a failure, or a list that holds no role yet, waits with
+///   the outboxes' backoff (`fragment_core::backoff`). A batch sent twice
+///   adds nothing twice: the list keys each entry by `(fragment, n)`.
+namespace fragment.cell.search
+
+/// Due cursors one flush sends a batch to (more wait for the next pass,
+/// the alarm armed again at once).
+priv const FLUSH_PEOPLE_MAX: i64 = 32
+/// How long a flush holds the cursors it is sending: another flush skips
+/// them meanwhile, and a flush that died lets them go after this.
+pub const CLAIM_MS: i64 = 60_000
+
+/// Whether a channel read by `read` is searched: every member may read it.
+priv fn searched(read: fragment.proto.Role) -> bool {
+    read <= fragment.proto.Role.Viewer
+}
+
+/// A due cursor, as a flush claims it.
+@derive(std.Json, shape.Serde)
+priv struct Cursor {
+    priv principal: str,
+    priv sent: i64,
+    priv attempts: i64,
+}
+
+/// Logs a record's text for search, when it is a message's on a channel
+/// every member may read (`read`). Runs in its append's turn.
+pub fn fragment.cell.fragment.FragmentCell.log_search(me: fragment.cell.fragment.FragmentCell, read: fragment.proto.Role, channel: str, seq: i64, at: i64, body: std.json.Value, subject: Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !searched(read) {
+        return
+    }
+    let .Some(text) = fragment.core.search.record_text(body) else { return }
+    assert seq >= 1 && text.len() <= fragment.proto.limits.SEARCH_TEXT_MAX_BYTES // a logged record has a place and bounded text
+    me.exec(
+        "INSERT INTO search_log (channel, seq, at, text, subject) VALUES (?, ?, ?, ?, ?)",
+        [channel.bound(), .Integer(seq), .Integer(at), text.bound(), subject.bound()],
+    )?
+    me.exec(
+        "DELETE FROM search_log WHERE n <= (SELECT MAX(n) FROM search_log) - ?",
+        [.Integer(fragment.proto.limits.SEARCH_ENTRIES_PER_FRAGMENT_MAX)],
+    )?
+    // the idle cursors are behind now; one backing off keeps its wait.
+    // Waking one is what needs the alarm: a cursor already due has it
+    // armed, since every arming counts every due cursor (`arm`).
+    let woke = me.rows("UPDATE search_outbox SET next_at = ? WHERE next_at IS NULL RETURNING principal", [.Integer(fragment.cell.js.now_ms())])?
+    if !woke.is_empty() {
+        me.search_woke.set(true)
+    }
+}
+
+/// The channels its people search, as installed now: those every
+/// member may read (`channel_read_role`). Every list's row names them
+/// (members.rs `flush_index`).
+pub fn fragment.cell.fragment.FragmentCell.searched_channels(me: fragment.cell.fragment.FragmentCell) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let out: Vec<str> = []
+    // bounded by the manifest's channels
+    for (channel, decl) in me.declared_channels()?.pairs() {
+        if searched(decl.read) {
+            out.push(channel.clone())
+        }
+    }
+    out
+}
+
+/// Fences search to the channels searched now, when they changed since
+/// the rows last named them (an install, or a fragment from before rows
+/// named them): the log drops the messages of the others, and every
+/// list's row is sent again, which drops theirs there. Runs after each
+/// install and before each index flush.
+pub fn fragment.cell.fragment.FragmentCell.search_fence(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = shape.text(me.searched_channels()?)
+    // A release chat also needs each person's join on the index row.
+    // Re-send pre-upgrade rows even when the channel names didn't change.
+    let fence = if me.face_now()?.chat_release { "chat:$now" } else { now.clone() }
+    if me.meta(fragment.cell.fragment.MetaKey.Searched)? == .Some(fence.clone()) {
+        return
+    }
+    me.set_meta(fragment.cell.fragment.MetaKey.Searched, fence)?
+    me.exec("DELETE FROM search_log WHERE channel NOT IN (SELECT value FROM json_each(?))", [now.bound()])?
+    me.reindex()?
+}
+
+/// A person's cursor follows their index row: made (from the log's
+/// start) when a role is named and they have none, gone with the role.
+/// An agent member gets none. Runs in the index change's turn.
+pub fn fragment.cell.fragment.FragmentCell.search_follows(me: fragment.cell.fragment.FragmentCell, principal: str, role: Option<fragment.proto.Role>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match role {
+        .Some(_) => me.search_follow_rows("principal = ?", [principal.bound()])?,
+        .None => me.exec("DELETE FROM search_outbox WHERE principal = ?", [principal.bound()])?,
+    }
+}
+
+/// Each person among the members `who` (a condition on `members`)
+/// picks gets a cursor, as `search_follows` makes one: one statement,
+/// one pass over the members, however many.
+pub fn fragment.cell.fragment.FragmentCell.search_follow_rows(me: fragment.cell.fragment.FragmentCell, who: str, move binds: Vec<worker.SqlStorageValue>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let all: Vec<worker.SqlStorageValue> = [worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())]
+    for bind in binds {
+        all.push(bind.clone())
+    }
+    me.exec(
+        "INSERT INTO search_outbox (principal, sent, attempts, next_at)
+             SELECT principal, 0, 0, ? FROM members WHERE ($who) AND (kind IS NULL OR kind != 'agent')
+             ON CONFLICT (principal) DO NOTHING",
+        all,
+    )?
+}
+
+/// When a cursor is next due (for the alarm): the MIN of an index.
+pub fn fragment.cell.fragment.FragmentCell.search_due_at(me: fragment.cell.fragment.FragmentCell) -> Option<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT MIN(next_at) AS at FROM search_outbox", [])?
+    match seq.first(rows) {
+        .Some(r) => js.at(r, "at").as_i64(),
+        .None => .None,
+    }
+}
+
+/// Sends due cursors their next batch, at most `FLUSH_PEOPLE_MAX` of
+/// them a pass, one batch each. Nothing here fails the alarm: a cursor
+/// whose send fails waits, doubling, and is tried again.
+pub fn fragment.cell.fragment.FragmentCell.flush_search(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    let .Ok(name) = (try me.must(fragment.cell.fragment.MetaKey.Name)) else { return }
+    let .Ok(.Some(incarnation)) = (try me.meta(fragment.cell.fragment.MetaKey.CreatedAt)) else { return }
+    let .Some(incarnation) = nums.read_i64(incarnation) else { return }
+    let now = fragment.cell.js.now_ms()
+    let claimed: Result<Vec<Cursor>, fragment.cell.error.CellError> = try me.typed(
+        "UPDATE search_outbox SET next_at = ? WHERE principal IN
+           (SELECT principal FROM search_outbox WHERE next_at <= ? ORDER BY next_at LIMIT ?)
+         RETURNING principal, sent, attempts",
+        [.Integer(now + CLAIM_MS), .Integer(now), .Integer(FLUSH_PEOPLE_MAX)],
+    )
+    let due = match claimed {
+        .Ok(due) => due,
+        .Err(e) => {
+            worker.console_error("$name: the search outbox did not read (${fragment.cell.error.named(e.code)})")
+            return
+        }
+    }
+    assert due.len().to_i64() <= FLUSH_PEOPLE_MAX // a flush sends a bounded set of cursors
+    for cursor in due {
+        if (try me.send_search(name, incarnation, cursor)) is .Err(e) {
+            worker.console_error("$name: search entries for ${cursor.principal} did not go (${fragment.cell.error.named(e.code)})")
+        }
+    }
+}
+
+/// One cursor's next batch: sent, then the cursor moves (or idles, or
+/// backs off). Each update names the `sent` it read, so a cursor made
+/// again meanwhile (a member who left and came back) is left as made.
+priv fn fragment.cell.fragment.FragmentCell.send_search(me: fragment.cell.fragment.FragmentCell, name: str, incarnation: i64, cursor: Cursor) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert cursor.sent >= 0 && cursor.attempts >= 0 // a cursor counts up from 0
+    // Read the grant and its messages in the same turn, before the send.
+    // Never guess a missing boundary, even for a cursor claimed before a leave.
+    let chat_grant: Option<i64> = .None
+    let after = worker.SqlStorageValue.Integer(0)
+    if me.face_now()?.chat_release {
+        let .Some(joined) = me.join_boundary(cursor.principal, "chat")? else { return }
+        // A channel absent at join has no provable start. A NULL bound
+        // skips it and lets the cursor deliver other channels and idle.
+        chat_grant = .Some(joined.0)
+        after = joined.1.bound()
+    }
+    let entries: Vec<fragment.cell.principal.calls.SearchEntry> = me.typed(
+        "SELECT n, channel, seq, at, text, subject FROM search_log WHERE n > ? AND (channel != 'chat' OR seq > ?) ORDER BY n LIMIT ?",
+        [.Integer(cursor.sent), after, .Integer(fragment.proto.limits.SEARCH_BATCH_MAX.to_i64())],
+    )?
+    let .Some(newest) = seq.last(entries) else {
+        me.exec(
+            "UPDATE search_outbox SET next_at = NULL, attempts = 0 WHERE principal = ? AND sent = ?",
+            [cursor.principal.bound(), .Integer(cursor.sent)],
+        )?
+        return
+    }
+    let last = newest.n
+    assert last > cursor.sent && entries.len() <= fragment.proto.limits.SEARCH_BATCH_MAX // a batch moves its cursor forward, bounded
+    let batch = fragment.cell.principal.calls.SearchBatch { fragment: name.clone(), incarnation, chat_grant, entries }
+    let grant = chat_grant.bound()
+    match (try me.deliver_search(cursor.principal, batch)) {
+        .Ok(applied) if applied.member => {
+            let behind = me.rows("SELECT n FROM search_log WHERE n > ? LIMIT 1", [.Integer(last)])?
+            let next_at = if !behind.is_empty() { worker.SqlStorageValue.Integer(fragment.cell.js.now_ms()) } else { worker.SqlStorageValue.Null }
+            me.exec(
+                "UPDATE search_outbox SET sent = ?, attempts = 0, next_at = ? WHERE principal = ? AND sent = ?
+                 AND (?5 IS NULL OR ?5 = (SELECT version FROM channel_joins WHERE principal = search_outbox.principal))",
+                [.Integer(last), next_at, cursor.principal.bound(), .Integer(cursor.sent), grant],
+            )?
+        }
+        // not taken: the list holds no role here yet (its row is on its
+        // way, in the index outbox), or the send failed
+        refused => {
+            let attempts = cursor.attempts + 1
+            me.exec(
+                "UPDATE search_outbox SET attempts = ?, next_at = ? WHERE principal = ? AND sent = ?
+                 AND (?5 IS NULL OR ?5 = (SELECT version FROM channel_joins WHERE principal = search_outbox.principal))",
+                [
+                    .Integer(attempts),
+                    .Integer(fragment.cell.js.now_ms() + fragment.core.backoff.outbox_retry_ms(attempts)),
+                    cursor.principal.bound(),
+                    .Integer(cursor.sent),
+                    grant,
+                ],
+            )?
+            match refused {
+                .Err(e) => fail e,
+                .Ok(_) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "their list holds no role here yet"),
+            }
+        }
+    }
+}
+
+priv fn fragment.cell.fragment.FragmentCell.deliver_search(me: fragment.cell.fragment.FragmentCell, principal: str, batch: fragment.cell.principal.calls.SearchBatch) -> fragment.cell.principal.calls.SearchApplied needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.principal.ask<fragment.cell.principal.calls.SearchApplied, fragment.cell.principal.calls.SearchBatch>(me.env, principal, batch)?
+}

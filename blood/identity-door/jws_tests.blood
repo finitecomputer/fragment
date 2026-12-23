@@ -1,0 +1,85 @@
+namespace fragment.identity_door.jws
+
+priv const ALGS: [fragment.identity_door.oidc.Alg; 2] = [fragment.identity_door.oidc.Alg.Rs256, fragment.identity_door.oidc.Alg.Es256]
+
+priv fn token(header: std.json.Value, payload: std.json.Value, sig: [u8]) -> str {
+    "${part(header)}.${part(payload)}.${fragment.identity_door.oidc.b64url(sig)}"
+}
+
+/// A token's part that is JSON.
+priv fn part(v: std.json.Value) -> str {
+    fragment.identity_door.oidc.b64url(std.bytes.of_str(v.encode()))
+}
+
+/// The P-256 key pair whose scalar's bytes are all `byte` (the Rust's is
+/// ring's, new each run), and its JWK.
+priv fn p256(kid: str, byte: u8) -> (fragment.crypto.SigningKey, std.json.Value) {
+    let pair = base.sure((try fragment.crypto.SigningKey.from_slice(seq.repeat(byte, 32))), "a scalar")
+    let point = pair.verifying_key().to_sec1_bytes()
+    let jwk = js.obj([
+        ("kty", js.text("EC")),
+        ("crv", js.text("P-256")),
+        ("use", js.text("sig")),
+        ("kid", js.of(kid)),
+        ("x", js.of(fragment.identity_door.oidc.b64url(point[1..33]))),
+        ("y", js.of(fragment.identity_door.oidc.b64url(point[33..]))),
+    ])
+    (pair, jwk)
+}
+
+priv fn signed(pair: fragment.crypto.SigningKey, header: std.json.Value, payload: std.json.Value) -> str {
+    let input = "${part(header)}.${part(payload)}"
+    let sig = pair.sign(std.bytes.of_str(input)).to_bytes()
+    "$input.${fragment.identity_door.oidc.b64url(sig)}"
+}
+
+priv fn header(alg: str, kid: str) -> std.json.Value {
+    js.obj([("alg", js.text(alg)), ("kid", js.text(kid))])
+}
+
+/// Goal: an ES256 token verifies by its kid's key, and by the one key
+/// of its kind when it names none; a changed byte, another key, or a
+/// kid no key holds does not. (RS256 is proven against the fake
+/// provider's keys: tests/door.rs.)
+test "a signature verifies by its key alone" {
+    let (a, ja) = p256("a", 0x21)
+    let (b, jb) = p256("b", 0x42)
+    let oct = js.obj([("kty", js.text("oct")), ("k", js.text("c2VjcmV0"))])
+    let jwks = Jwks.parse(js.bytes_of(js.obj([("keys", js.list([ja.clone(), jb, oct]))])))?
+    assert jwks.holds("a") && jwks.holds("b") && !jwks.holds("c") // the oct key is skipped
+    let claims = js.obj([("sub", js.text("u")), ("n", js.of(1i64))])
+    let good = signed(a, header("ES256", "a"), claims)
+    let (alg, payload) = verify(good, jwks, ALGS)?
+    assert alg == fragment.identity_door.oidc.Alg.Es256 && js.at(payload, "sub") == js.text("u")
+    let lying = signed(b, header("ES256", "a"), claims)
+    assert (try verify(lying, jwks, ALGS)) == .Err(fragment.identity_door.oidc.IdTokenError.Signature) // another key, under a's kid
+    let (head, rest) = base.must(base.split_once(good, "."), "a head")
+    let (_, tail) = base.must(base.split_once(rest, "."), "a signature")
+    let tampered = "$head.${part(js.obj([("sub", js.text("v")), ("n", js.of(1i64))]))}.$tail"
+    assert (try verify(tampered, jwks, ALGS)) == .Err(fragment.identity_door.oidc.IdTokenError.Signature)
+    let unknown = signed(a, header("ES256", "z"), claims)
+    assert (try verify(unknown, jwks, ALGS)) == .Err(fragment.identity_door.oidc.IdTokenError.UnknownKey(.Some("z")))
+    let no_kid = signed(a, js.obj([("alg", js.text("ES256"))]), claims)
+    assert (try verify(no_kid, jwks, ALGS)) == .Err(fragment.identity_door.oidc.IdTokenError.UnknownKey(.None)) // two keys could be meant
+    let one = Jwks.parse(js.bytes_of(js.obj([("keys", js.list([ja]))])))?
+    assert (try verify(no_kid, one, ALGS)).is_ok() // the one key of its kind
+}
+
+/// Goal: a header the rules refuse is refused before any key is used:
+/// `none`, an HMAC, an algorithm the provider did not list, `crit`, an
+/// access token, a malformed token, an oversized one.
+test "a header is checked first" {
+    let payload = js.obj([("sub", js.text("u"))])
+    let jwks: Jwks = std.Default.default()
+    assert (try verify(token(js.obj([("alg", js.text("none"))]), payload, b"x"), jwks, ALGS)) == .Err(fragment.identity_door.oidc.IdTokenError.Alg("none"))
+    assert (try verify(token(js.obj([("alg", js.text("HS256"))]), payload, b"x"), jwks, ALGS)) == .Err(fragment.identity_door.oidc.IdTokenError.Alg("HS256"))
+    assert (try verify(token(js.obj([("alg", js.text("ES256"))]), payload, b"x"), jwks, [fragment.identity_door.oidc.Alg.Rs256])) == .Err(fragment.identity_door.oidc.IdTokenError.Alg("ES256"))
+    assert (try verify(token(js.obj([("alg", js.text("RS256")), ("crit", js.list([js.text("b64")]))]), payload, b"x"), jwks, ALGS)) == .Err(fragment.identity_door.oidc.IdTokenError.Critical)
+    assert (try verify(token(js.obj([("alg", js.text("RS256")), ("typ", js.text("at+jwt"))]), payload, b"x"), jwks, ALGS)) is .Err(.Malformed(_))
+    assert (try verify("a.b", jwks, ALGS)) is .Err(.Malformed(_))
+    assert (try verify("a.b.c.d", jwks, ALGS)) is .Err(.Malformed(_))
+    assert (try verify(std.text.repeat("a", fragment.identity_door.oidc.ID_TOKEN_MAX_BYTES + 1), jwks, ALGS)) == .Err(fragment.identity_door.oidc.IdTokenError.TooLarge)
+    assert (try Jwks.parse(b"{}")).is_err() && (try Jwks.parse(b"[]")).is_err()
+    let no_e = js.obj([("keys", js.list([js.obj([("kty", js.text("RSA")), ("n", js.text("AQAB"))])]))])
+    assert (try Jwks.parse(js.bytes_of(no_e))).is_err() // an RSA key with no e
+}

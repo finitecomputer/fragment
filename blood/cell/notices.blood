@@ -1,0 +1,97 @@
+/// `GET /api/notices` (FIN-458), `POST /api/notices/read`, and
+/// `POST /api/notices/dismiss`: what a person is told now. The router
+/// asks each owner for its own notices, in its own words, at once, and
+/// puts them together, the most pressing first: their ledger's (their
+/// agents stopped for want of credit, or running low), their Vault's (an
+/// agent waiting on them for a secret: `vault::notices`), their computers'
+/// (their own, then each agent's own),
+/// then the registry's (invites waiting on their emails, access requests,
+/// and operator-published broadcasts), then the move's (an offer to bring
+/// an old agent over: `migrations::notices`), plus their own read/dismiss
+/// acks from `PrincipalCell`. Each owner tells the person's pages when its
+/// own change (`principal::calls::Changed`). An owner that does not answer
+/// fails the read: a page says it couldn't refresh, never that nothing is told.
+namespace fragment.cell.notices
+
+priv const ACK_BODY_MAX_BYTES: u64 = 32 * 1024
+
+pub fn route(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = fragment.cell.signer(env, req, url, [])?
+    if who.identity.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "notices are a person's: an agent's owner is told of it")
+    }
+    let person = who.identity.id
+    let changelog = cfg.changelog_url(url)
+    // a client that draws a notice's field, and every word of a card before
+    // its actions (the shell's band), says so; any other is sent a Vault
+    // ask's link in place of its field and its grant (`vault::notices`).
+    // Every client is sent `quiet: true` notices, its own to keep out of a
+    // banner (an inbox's alone: cell/shell/notifications.js, iOS's none).
+    let fields = forms.of_url(url).any({ pair => let (k, v) = pair; k == "field" && v == "1" })
+    let asked = shape.text(fragment.cell.registry.invites.NoticesOf { person: person.clone(), changelog: changelog.clone() })
+    // its body is `{}` (`NoticesOf {}`): the ledger reads none of it
+    let ((ledger, (vault, computer)), ((registry, moves), acks)) = worker.join(
+        { => worker.join({ => try fragment.cell.ledger.asked(env, person, fragment.cell.ledger.NoticesOf.PATH, "{}") },
+            { => worker.join({ => try fragment.cell.vault.notices(env, person, fields) }, { => try fragment.cell.computer.notices_for(env, person) }) }) },
+        { => worker.join({ => worker.join({ => try fragment.cell.registry_round_trip(env, fragment.cell.registry.invites.NoticesOf.PATH, asked) }, { => try fragment.cell.migrations.notices(env, cfg, person) }) },
+            { => try fragment.cell.principal.ask(env, person, fragment.cell.principal.calls.NoticeAcks {}) }) })
+    // each of their computers' (their own, and each agent's own), or a
+    // refusal (a deploy under way), forwarded as it answered
+    let computers = match computer? {
+        .Ok(lists) => lists,
+        .Err(refused) => return refused,
+    }
+    let ledger_raw = match move ledger {
+        .Ok(raw) => raw,
+        .Err(e) => fail e.cell(),
+    }
+    let ledger: fragment.cell.ledger.LedgerNotices = shape.decode_bytes<fragment.cell.ledger.LedgerNotices>(ledger_raw) catch { e => fail fragment.cell.error.CellError.host("ledger notices did not decode: ${js.says(e)}") }
+    let registry_raw = registry?
+    let registry: fragment.cell.registry.invites.RegistryNotices = shape.decode_bytes<fragment.cell.registry.invites.RegistryNotices>(registry_raw) catch { e => fail fragment.cell.error.CellError.host("registry notices did not decode: ${js.says(e)}") }
+    let platform = cfg.platform()
+    if !registry.unseated_announcements.is_empty() {
+        let recipient = fragment.core.notice.AnnouncementRecipient.classify(.None, ledger.guest)
+        for a in registry.unseated_announcements {
+            if recipient.matches(a.audience) {
+                registry.notices.notices.push(fragment.core.notice.announcement_to_notice(a, platform, changelog))
+            }
+        }
+    }
+    let fresh = fragment.core.notice.FreshSince { credit_at: ledger.credit_at, spending_at: ledger.spending_at }
+    let ledger_bytes = shape.bytes(ledger.notices)
+    let registry_bytes = shape.bytes(registry.notices)
+    let (vault, moves) = (vault?, moves?)
+    // bounded: their computers are (computer.rs `theirs`)
+    let owners: Vec<Vec<u8>> = [ledger_bytes, vault]
+    for c in move computers { owners.push(c) }
+    owners.push(registry_bytes)
+    owners.push(moves)
+    let finalized = (fragment.core.notice.finalize(owners, acks?, platform, changelog, fresh) ?? fail fragment.cell.error.CellError.host("an owner's notices did not decode as a notice list"))
+    // stale read-only acks, guarded by `dismissed_at IS NULL AND read_at = ?`
+    if !finalized.stale_acks.is_empty() {
+        let _ = try fragment.cell.principal.ask<fragment.cell.error.Nothing, fragment.cell.principal.calls.ForgetNoticeAcksCall>(env, person, fragment.cell.principal.calls.ForgetNoticeAcksCall { stale: finalized.stale_acks })
+    }
+    fragment.cell.json_response.json_answer(finalized.list)?
+}
+
+pub fn mark_read(req: worker.Request, env: worker.Env, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = fragment.cell.read_body(req, ACK_BODY_MAX_BYTES)?
+    let who = fragment.cell.signer(env, req, url, body)?
+    if who.identity.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "notices are a person's")
+    }
+    let mark: fragment.proto.notice.MarkNoticesRead = shape.decode_bytes<fragment.proto.notice.MarkNoticesRead>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+    fragment.cell.principal.ask<fragment.cell.error.Nothing, fragment.cell.principal.calls.MarkNoticesReadCall>(env, who.identity.id, fragment.cell.principal.calls.MarkNoticesReadCall { ids: mark.ids })?
+    fragment.cell.json_response.json_answer(js.obj([("ok", js.yes(true))]))?
+}
+
+pub fn dismiss(req: worker.Request, env: worker.Env, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = fragment.cell.read_body(req, ACK_BODY_MAX_BYTES)?
+    let who = fragment.cell.signer(env, req, url, body)?
+    if who.identity.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "notices are a person's")
+    }
+    let d: fragment.proto.notice.DismissNotice = shape.decode_bytes<fragment.proto.notice.DismissNotice>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+    fragment.cell.principal.ask<fragment.cell.error.Nothing, fragment.cell.principal.calls.DismissNoticeCall>(env, who.identity.id, fragment.cell.principal.calls.DismissNoticeCall { id: d.id })?
+    fragment.cell.json_response.json_answer(js.obj([("ok", js.yes(true))]))?
+}

@@ -1,0 +1,340 @@
+/// Seats and orgs on the platform's API (docs/billing.md; docs/api.md,
+/// Seats and orgs): a person's own seat (`/api/seat`), and their org to its
+/// admins (`/api/org`); the operators' comps and view of any org are the
+/// admin Worker's (admin.rs). The registry keeps them (registry/orgs.rs)
+/// and pushes each seat's plan to its holder's ledger and computer; this
+/// module only checks who asks, an operator too (`operator`, which the
+/// admin's routes, a wipe's and a ledger command's hold callers to).
+namespace fragment.cell.orgs
+
+pub fn body<T: shape.Serde>(bytes: [u8]) -> T fails { fragment.cell.error.CellError } {
+    shape.decode_bytes(bytes) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+}
+
+/// Who asks, for the registry to resolve in the same turn as what it asks.
+priv fn by(env: worker.Env, req: worker.Request, url: std.url.Url, bytes: [u8]) -> fragment.cell.registry.calls.By needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if fragment.cell.names_for(req, url)? {
+        fail fragment.cell.error.CellError.invalid(fragment.cell.FOR_HONORED)
+    }
+    signed_by(env, req, url, bytes)?
+}
+
+/// Who signs, a `for` aside: the caller's to read (the invites', which an
+/// agent answers for its owner: share.rs `invites`).
+pub fn signed_by(env: worker.Env, req: worker.Request, url: std.url.Url, bytes: [u8]) -> fragment.cell.registry.calls.By needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match fragment.cell.caller(env, req, url, fragment.nip98.Payload.of(bytes))? {
+        .Key(k) => fragment.cell.registry.calls.By.Key(k),
+        .Session(t) => fragment.cell.registry.calls.By.Session(t),
+    }
+}
+
+/// `/api/seat…`: `GET` the asker's seat, org and what is offered them,
+/// whether they are a guest, and what is sold (nothing without Stripe);
+/// `PUT {sleeps}` lets their always-on computer sleep, or not. Their own
+/// answers: accept or decline an offer (`offers/{id}/accept|decline`), and
+/// leave their org (`leave`, a seat's holder who is no admin). Nobody joins
+/// an org but by these.
+pub fn seat(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, rest: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let bytes = fragment.cell.read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+    let by = by(env, req, url, bytes)?
+
+    match (req.method(), routes.of(rest)) {
+        (.Post, .At("offers", .At(offer, .At("accept", .End)))) => {
+            empty(bytes)?
+            fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.MySeat, fragment.cell.registry.offers.AcceptOffer>(env, fragment.cell.registry.offers.AcceptOffer { by, offer: "$offer" })?)?
+        }
+        (.Post, .At("offers", .At(offer, .At("decline", .End)))) => {
+            empty(bytes)?
+            fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.MySeat, fragment.cell.registry.offers.DeclineOffer>(env, fragment.cell.registry.offers.DeclineOffer { by, offer: "$offer" })?)?
+        }
+        (.Post, .At("leave", .End)) => {
+            empty(bytes)?
+            fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.MySeat, fragment.cell.registry.offers.LeaveOrg>(env, fragment.cell.registry.offers.LeaveOrg { by })?)?
+        }
+        (_, .At(_, _)) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route ${req.method()} /api/seat/${std.text.join(rest.to_vec(), "/")}"),
+        (m, .End) => seat_itself(env, cfg, bytes, by, m)?,
+    }
+}
+
+/// What an answer (accept, decline, leave) takes: a body is `{}` or none,
+/// as what is answered is in the path.
+priv fn empty(bytes: [u8]) fails { fragment.cell.error.CellError } {
+    if bytes.is_empty() || ((try shape.decode_bytes<sorted.Map<str, std.json.Value>>(bytes)) is .Ok(m) && m.is_empty()) {
+        return
+    }
+    fail fragment.cell.error.CellError.invalid("this takes no body (or {})")
+}
+
+/// `GET` or `PUT /api/seat`.
+priv fn seat_itself(env: worker.Env, cfg: fragment.cell.config.Config, bytes: [u8], by: fragment.cell.registry.calls.By, method: worker.Method) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match method {
+        .Get => {
+            let fragment.cell.registry.orgs.Mined { person, mine } = fragment.cell.ask_registry<fragment.cell.registry.orgs.Mined, fragment.cell.registry.orgs.Mine>(env, fragment.cell.registry.orgs.Mine { by: by.clone() })?
+            // holding one, good or lapsed, they are told of it (pay again);
+            // holding none, their ledger says whether they are a guest
+            let guest = match mine.seat {
+                .Some(_) => false,
+                .None => {
+                    let ledger = fragment.cell.ledger.ask<fragment.proto.ledger.LedgerStatus, fragment.cell.ledger.Status>(env, person, fragment.cell.ledger.Status {}) catch { e => fail e.cell() }
+                    fragment.core.permit.guest(ledger.plan, ledger.seat)
+                }
+            }
+            fragment.cell.json_response.json_answer(fragment.proto.org.SeatStatus { mine, guest, offer: base.then((try cfg.stripe()).is_ok(), { => fragment.core.stripe.offer() }) })?
+        }
+        .Put => {
+            let set: fragment.proto.org.SetSleeps = body(bytes)?
+            fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.MySeat, fragment.cell.registry.orgs.Sleeps>(env, fragment.cell.registry.orgs.Sleeps { by: by.clone(), sleeps: set.sleeps })?)?
+        }
+        m => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $m /api/seat"),
+    }
+}
+
+/// `/api/org…`, for the asker's org's admins: `GET` it; offer a paid seat
+/// by email (the one sold, `seat_always_on`), remove one; offer or remove
+/// an admin's place. An offer is mailed; it is no one's until they accept
+/// it. One of the org's members is given it at once.
+pub fn org(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, rest: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let bytes = fragment.cell.read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+    let by = by(env, req, url, bytes)?
+    match (req.method(), routes.of(rest)) {
+        (.Get, .End) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.OrgView, fragment.cell.registry.orgs.OrgOf>(env, fragment.cell.registry.orgs.OrgOf { by: .Some(by), org: .None })?)?,
+        (.Post, .At("seats", .End)) => {
+            let b: NewSeat = body(bytes)?
+            let added = fragment.cell.ask_registry<fragment.cell.registry.seats.Added, fragment.cell.registry.seats.AddSeat>(env, fragment.cell.registry.seats.AddSeat { by, email: b.email, kind: b.kind })?
+            let mailed = added.created && cfg.mail_from.is_some() && mail_offer(env, cfg, added)
+            fragment.cell.json_response.json_answer(js.obj([("seat", shape.of(added.member)), ("created", shape.of(added.created)), ("mailed", shape.of(mailed))]))?
+        }
+        (.Delete, .At("seats", .At(seat, .End))) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.OrgMember, fragment.cell.registry.seats.RemoveSeat>(env, fragment.cell.registry.seats.RemoveSeat { by, seat: "$seat" })?)?,
+        (.Post, .At("admins", .End)) => {
+            let b: NewAdmin = body(bytes)?
+            let added = fragment.cell.ask_registry<fragment.cell.registry.seats.Added, fragment.cell.registry.seats.AddAdmin>(env, fragment.cell.registry.seats.AddAdmin { by, email: b.email })?
+            let mailed = added.created && cfg.mail_from.is_some() && mail_offer(env, cfg, added)
+            fragment.cell.json_response.json_answer(js.obj([("admin", shape.of(added.member)), ("created", shape.of(added.created)), ("mailed", shape.of(mailed))]))?
+        }
+        (.Delete, .At("admins", .At(member, .End))) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.OrgMember, fragment.cell.registry.seats.RemoveAdmin>(env, fragment.cell.registry.seats.RemoveAdmin { by, member: "$member" })?)?,
+        (m, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $m /api/org/${std.text.join(rest.to_vec(), "/")}"),
+    }
+}
+
+impl std.Json for NewSeat {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("email", x.email)
+        o.field("kind", x.kind)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        NewSeat.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = NewSeat {
+            email: f.need("email")?,
+            kind: f.or("kind", fragment.proto.org.SeatKind.sold())?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("NewSeat")
+    }
+}
+
+@derive(shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+priv struct NewSeat {
+    priv email: str,
+    @shape.Serde(or: "SeatAlwaysOn")
+    priv kind: fragment.proto.org.SeatKind,
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+priv struct NewAdmin {
+    priv email: str,
+}
+
+/// `/api/orgs/<org>/…`, an org named, never found through a person
+/// (decision 66). Its money: `GET ledger`, its own credit and this month's
+/// spend, for its billing admins; its credit and its budget are an
+/// operator's to set (orgs pay out of band: Paul, 2026-10-30), at
+/// `/api/ledger/org:<id>/…` and `/api/admin/orgs/<org>/…`. Its content
+/// (decisions 69 to 71), apart from its billing: `POST
+/// content-admin-offers {id, email}` (its content admins; who pays, for
+/// its first), answered by whoever signs in with the email (`POST
+/// content-admin-offers/<offer>/accept|decline`; theirs are `GET
+/// /api/orgs/offers`); `DELETE content-admin-offers/<offer>`, `DELETE
+/// content-admins/<person>` and `GET content?before=` (its content
+/// admins). Each is a person's own, never an agent's, and a billing
+/// admin's place gives no content power.
+pub fn named(req: worker.Request, env: worker.Env, url: std.url.Url, org: str, rest: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let bytes = fragment.cell.read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+    let by = by(env, req, url, bytes)?
+    if req.method() == .Get && org == "offers" && rest.is_empty() {
+        return fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.ContentOffers, fragment.cell.registry.content.OffersToMe>(env, fragment.cell.registry.content.OffersToMe { by })?)?
+    }
+    if !fragment.core.org.valid_org_id(org) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no org $org")
+    }
+
+    let ledger = fragment.core.ledger.org.Payer.Org("$org").name()
+    // its billing admins: the registry sees them, or refuses
+    match (req.method(), routes.of(rest)) {
+        (.Get, .At("ledger", .End)) => {
+            fragment.cell.ask_registry(env, fragment.cell.registry.orgs.OrgOf { by: .Some(by), org: .Some("$org") })?
+            fragment.cell.json_response.json_answer(fragment.cell.ledger.ask<fragment.proto.ledger.OrgLedgerStatus, fragment.cell.ledger.OrgStatus>(env, ledger, fragment.cell.ledger.OrgStatus {}) catch { e => fail e.cell() })?
+        }
+        (.Post, .At("content-admin-offers", .End)) => {
+            let b: fragment.proto.org.NewContentAdmin = body(bytes)?
+            fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.ContentOffer, fragment.cell.registry.content.OfferAdmin>(env, fragment.cell.registry.content.OfferAdmin { by: .Some(by), operator: .None, org: "$org", email: b.email, request: b.id })?)?
+        }
+        (.Post, .At("content-admin-offers", .At(offer, .At(verb, .End)))) if (verb is "accept" | "decline") => {
+            empty(bytes)?
+            let answer = if verb == "accept" { fragment.core.governance.Answer.Accepted } else { fragment.core.governance.Answer.Declined }
+            fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.ContentOffer, fragment.cell.registry.content.AnswerOffer>(env, fragment.cell.registry.content.AnswerOffer { by, org: "$org", offer: "$offer", answer })?)?
+        }
+        (.Delete, .At("content-admin-offers", .At(offer, .End))) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.ContentOffer, fragment.cell.registry.content.WithdrawOffer>(env, fragment.cell.registry.content.WithdrawOffer { by, org: "$org", offer: "$offer" })?)?,
+        (.Delete, .At("content-admins", .At(person, .End))) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.ContentPerson, fragment.cell.registry.content.StepDown>(env, fragment.cell.registry.content.StepDown { by, org: "$org", person: "$person" })?)?,
+        (.Get, .At("content", .End)) => fragment.cell.json_response.json_answer(fragment.cell.ask_registry<fragment.proto.org.OrgContent, fragment.cell.registry.content.ContentOf>(env, fragment.cell.registry.content.ContentOf { by: .Some(by), org: "$org", before: before(url)? })?)?,
+        (m, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $m /api/orgs/$org/${std.text.join(rest.to_vec(), "/")}"),
+    }
+}
+
+/// Who an operator's request is from (the admin's routes, operators'
+/// ledger commands): a key the deployment lists, held by anyone or no one
+/// (no registry is asked, as a wipe's); a signed request or the shell's
+/// session (decision 59) of an identity it lists, or of a person who holds
+/// a key it lists (the session acts as that key may). Anyone else is 403.
+/// Answers the operator's name (their identity, or a key no one holds),
+/// for the log and a grant's `by`.
+pub fn operator(env: worker.Env, cfg: fragment.cell.config.Config, req: worker.Request, url: std.url.Url, bytes: [u8]) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if fragment.cell.names_for(req, url)? {
+        fail fragment.cell.error.CellError.invalid(fragment.cell.FOR_HONORED)
+    }
+    match fragment.cell.caller(env, req, url, fragment.nip98.Payload.of(bytes))? {
+        .Key(key) => {
+            let listed = cfg.operators()?
+            match (try fragment.cell.ask_registry<fragment.proto.Identity, fragment.cell.registry.calls.Resolve>(env, fragment.cell.registry.calls.Resolve { key: key.clone() })) {
+                // a person's: named by their identity
+                .Ok(who) => {
+                    if !fragment.core.permit.operator(listed, .Some(who.id.clone()), [key.clone()]) {
+                        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the deployment's operators do this")
+                    }
+                    who.id
+                }
+                // a listed key no one holds: named by itself
+                .Err(e) if e.code == fragment.proto.ErrorCode.Unauthenticated => {
+                    if !fragment.core.permit.operator(listed, .None, [key.clone()]) {
+                        fail e
+                    }
+                    fragment.core.npub.encode(key)
+                }
+                .Err(e) => fail e,
+            }
+        }
+        .Session(token) => (session_operator(env, cfg, token)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the deployment's operators do this")),
+    }
+}
+
+/// The operator a platform session is (decision 59): an identity the
+/// deployment lists, or a person who holds a key it lists. Answers their
+/// identity, or `None` for anyone else; a session that is not live is the
+/// registry's 401. `operator` holds the shell's session to it, and
+/// `GET /admin` the page's (shell.rs `admin_page`).
+pub fn session_operator(env: worker.Env, cfg: fragment.cell.config.Config, move token: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let view = fragment.cell.ask_registry<fragment.proto.IdentityView, fragment.cell.registry.calls.View>(env, fragment.cell.registry.calls.View { identity: .None, by: fragment.cell.registry.calls.By.Session(token) })?
+    base.then(is_operator(cfg, view)?, { => view.id })
+}
+
+/// Whether a person, as the registry sees them, is one of the deployment's
+/// operators (decision 59): an identity it lists, or one who holds a key it
+/// lists, however they asked (signed, or through the shell's session).
+pub fn is_operator(cfg: fragment.cell.config.Config, view: fragment.proto.IdentityView) -> bool fails { fragment.cell.error.CellError } {
+    let keys = live_keys(view)
+    view.kind == fragment.proto.IdentityKind.Person && fragment.core.permit.operator(cfg.operators()?, .Some(view.id.clone()), keys.map({ x => x.clone() }))
+}
+
+/// A person's private home, as the deployment lists it
+/// (`private_home::home_for`: listed by their identity or a key they
+/// hold, as an operator is), or none.
+pub fn private_home(cfg: fragment.cell.config.Config, view: fragment.proto.IdentityView) -> Option<fragment.core.private_home.Home> {
+    if view.kind != fragment.proto.IdentityKind.Person {
+        return .None
+    }
+    seq.first(private_homes(cfg, view))
+}
+
+/// Every private home the deployment lists for a person (`private_home`'s,
+/// and any other: their places, docs/api.md "Places").
+pub fn private_homes(cfg: fragment.cell.config.Config, view: fragment.proto.IdentityView) -> Vec<fragment.core.private_home.Home> {
+    if view.kind != fragment.proto.IdentityKind.Person {
+        return []
+    }
+    let keys = live_keys(view)
+    fragment.core.private_home.homes_for(cfg.private_homes, .Some(view.id.clone()), keys.map({ x => x.clone() }))
+}
+
+/// The keys an identity holds and has not revoked, 64 hex: bounded, as an
+/// identity holds at most KEYS_PER_IDENTITY_MAX live keys, and its view
+/// lists every one.
+priv fn live_keys(view: fragment.proto.IdentityView) -> Vec<str> {
+    seq.filter_map(view.keys.filter({ k => k.revoked_at.is_none() }), { k => fragment.core.npub.parse(k.npub) })
+}
+
+/// A log page's `before`, a log entry's number when named.
+pub fn before(url: std.url.Url) -> Option<u64> fails { fragment.cell.error.CellError } {
+    param(url, "before").map({ move b => nums.read_u64(b) ?? fail fragment.cell.error.CellError.invalid("before is a log entry's number") })
+}
+
+/// A query parameter, once.
+pub fn param(url: std.url.Url, k: str) -> Option<str> {
+    forms.of_url(url).find({ pair => let (q, _) = pair; q == k }).map({ move pair => let (_, v) = pair; v.clone() }).filter({ v => !v.is_empty() })
+}
+
+/// What an org's row gives, as a mail says it.
+priv fn what(m: fragment.proto.org.OrgMember) -> str {
+    match (m.seat, m.admin) {
+        (.Some(.SeatAlwaysOn), true) => "a seat with an always-on computer, and a place as its admin",
+        (.Some(_), true) => "a seat, and a place as its admin",
+        (.Some(.SeatAlwaysOn), false) => "a seat with an always-on computer",
+        (.Some(_), false) => "a seat",
+        (.None, _) => "a place as its admin (managing its seats and billing)",
+    }
+}
+
+/// An offer's mail (or, to one of the org's members, what they were
+/// given): from whom, and where to accept or decline it. The offer is
+/// made whatever this answers; a mail that fails is logged and said.
+priv fn mail_offer(env: worker.Env, cfg: fragment.cell.config.Config, added: fragment.cell.registry.seats.Added) -> bool needs { worker.Host } {
+    let m = added.member
+    let from = (added.from.clone().map({ move f => " ($f)" }) ?? "")
+    let text = match m.person {
+        .Some(_) => "${added.org_name}$from gave you ${what(m)} on ${fragment.core.mail.PRODUCT}.\n\nIt is yours now: ${cfg.platform()}/settings\n",
+        .None => "${added.org_name}$from offers you ${what(m)} on ${fragment.core.mail.PRODUCT}.\n\nNothing is yours until you accept it. Sign in with this email address to accept or decline it: ${cfg.platform()}/settings\n",
+    }
+    let subject = match m.person {
+        .Some(_) => "${added.org_name} gave you a place on ${fragment.core.mail.PRODUCT}",
+        .None => "${added.org_name} offers you a place on ${fragment.core.mail.PRODUCT}",
+    }
+    let mail = fragment.core.mail.Mail { to: m.email.clone(), subject, text }
+    match (try fragment.cell.mail.send(env, cfg.mailing(), mail)) {
+        .Ok(_) => true,
+        .Err(e) => {
+            worker.console_error(shape.text(js.obj([("offer-mail", shape.of(m.id)), ("failed", shape.of(e.code))])))
+            false
+        }
+    }
+}
+
+/// A computer was made: its owner's seat is pushed to it again, so it
+/// learns whether it stays awake (a push before it was made found none, and
+/// counted as done). The computer is made whatever this answers; a push
+/// not queued fails the making, so its caller makes it again (the same
+/// one: `POST /api/computers` is idempotent), which asks again.
+pub fn computer_made(env: worker.Env, person: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = fragment.cell.ask_registry<fragment.cell.error.Nothing, fragment.cell.registry.orgs.SyncSeat>(env, fragment.cell.registry.orgs.SyncSeat { person: "$person" }) catch { e => {
+        worker.console_error(shape.text(js.obj([("seat-sync", shape.of(person)), ("failed", shape.of(e.code))])))
+        fail e
+    } }
+}

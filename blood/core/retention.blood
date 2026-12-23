@@ -1,0 +1,13 @@
+/// A postable channel's retention (cell/src/channels.rs `make_room`): the
+/// statement that checks its running byte total against the channel as it
+/// is, run on every append. Here so a host test measures it on the real
+/// schema.
+namespace fragment.core.retention
+
+/// A channel's first and last record and its running total's `meta` row
+/// (`"bytes first last"`), binds: the channel, the channel, the row's key.
+/// Each extremum is a subquery of its own: SQLite reads one index entry
+/// for a lone `MIN` or `MAX`, and every entry of the channel for both in
+/// one aggregate (review of #1059).
+pub const POSTED_SPAN_SQL: str = "SELECT (SELECT MIN(seq) FROM records WHERE channel = ?) AS lo, (SELECT MAX(seq) FROM records WHERE channel = ?) AS hi, (SELECT value FROM meta WHERE key = ?) AS kept"
+

@@ -1,0 +1,673 @@
+/// The Docker tests (`docker_tests` says what they are): its desktop and its browser.
+namespace fragment.bridge.tests.docker
+
+/// Goal: a person can watch and take over the agent's desktop, and the
+/// agent operates it (docs/computers.md, Ports; Paul, 2026-10-05): before
+/// any agent's call the screen's page, its control socket and its RFB
+/// stream answer, the first agent's desktop started for its first viewer;
+/// a viewer who takes over moves the pointer, and one who has not cannot;
+/// the agent's `computer_use` is among its tools and captures the screen;
+/// its browser opens on that desktop, in the frame of the viewer that has
+/// watched since before it started; and the desktop restarted under its
+/// viewers, a viewer that opens the screen again (the page does, on its
+/// own) sees the browser on the new one. All run as Containers runs the
+/// image (`Runtime::Hosted`: no `/dev/shm`, no Docker marker; p5,
+/// 2026-10-05).
+@tag("docker")
+test "the hermes desktop" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let tag = hermes_tag()
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", tag)
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            // its owner connected Google: the agent's placeholder, as the platform makes one
+            let google = "fcx_google_0123456789abcdef0123456789abcdef"
+            given_credentials(fake, ["GOOGLE_OAUTH_ACCESS_TOKEN"], [js.obj([
+                ("provider", js.text("google")),
+                ("kind", js.text("connection")),
+                ("env", js.list([js.text("GOOGLE_OAUTH_ACCESS_TOKEN")])),
+                ("placeholder", js.of(google)),
+                ("hosts", js.list([js.text("www.googleapis.com")])),
+            ])])
+            let chat = fake.chat("desk", ["juniper"])
+            let c = Container.run_on(Runtime.Hosted, tag, fake.addr.port(), model.addr.port(), [])
+            assert !c.exec(["test", "-e", "/dev/shm"]) && !c.exec(["test", "-e", "/.dockerenv"]) // run as Containers runs it: no /dev/shm, no Docker marker
+            fake.until(180_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+            let the_base = screens_at(c)
+            let before = anon_mib(c)
+            os.warn("desktop: the container holds $before MiB before any screen")
+
+            // before any agent's call: the page, the control socket, the RFB stream
+            assert c.exec_out(["curl", "-sf", "http://127.0.0.1:6080/"]).contains("Take over")
+            let watching = controlling(the_base, "watcher", "juniper--k3x9")
+            assert heard(watching) == js.obj([("type", js.text("control")), ("agent", js.text("juniper--k3x9")), ("holder", .Null)]) // a viewer hears whose screen it is, and who holds control
+            let t = clock.now()
+            let watcher = viewing(c, the_base, "watcher", "juniper--k3x9", os.secs(60), "the screen's RFB stream")
+            os.warn("desktop: first viewer to the RFB greeting ${(clock.now() - t) / os.ms(1)} ms; ${watcher.width}x${watcher.height} ${base.quoted(watcher.name)}")
+            // the desktop drawn: its wallpaper and panel, not one colour
+            let t = clock.now()
+            let frame = framed(c, mut watcher, "the desktop drawn")
+            while fragment.bridge.tests.support.rfb.colours(frame) <= 16 && (clock.now() - t) < os.secs(30) {
+                let _ = task.sleep(os.ms(500))
+                frame = framed(c, mut watcher, "the desktop drawn")
+            }
+            let after = anon_mib(c)
+            os.warn("desktop: a frame of ${fragment.bridge.tests.support.rfb.colours(frame)} colours ${(clock.now() - t) / os.ms(1)} ms on; the container holds $after MiB with the desktop (+${after.saturating_sub(before)})")
+            assert fragment.bridge.tests.support.rfb.colours(frame) > 16 // the desktop shows something: {} colours {}
+
+            // Take over: the holder's pointer moves the screen's; a watcher's does not
+            let driving = controlling(the_base, "driver", "juniper--k3x9")
+            assert js.at(heard(driving), "holder") == .Null
+            let driver = viewing(c, the_base, "driver", "juniper--k3x9", os.secs(30), "the driver's screen")
+            assert driver.clipboard_caps // Xvnc offers its extended clipboard, and the viewer answers it as noVNC does (a ClientCutText of negative length)
+            base.sure((try driving.say("take")), "it is there")
+            assert js.word(heard(driving), "holder") == "driver"
+            assert js.word(heard(watching), "holder") == "driver" // every viewer hears who took over
+            base.sure((try driver.pointer(101, 57, 0)), "it is there")
+            let took = pointer_at(c, "juniper--k3x9", [101, 57], "the holder moves the pointer")
+            base.sure((try watcher.pointer(301, 257, 0)), "it is there")
+            let _ = task.sleep(settle(took))
+            assert js.at(desk(c, "juniper--k3x9"), "pointer") == js.list([js.of(101i64), js.of(57i64)]) // a watcher does not (given {:?}, the holder's move having taken {took:?})
+            base.sure((try driving.say("give")), "it is there")
+            assert js.at(heard(driving), "holder") == .Null
+
+            // the agent's computer_use: among its tools, and it captures the screen
+            let asked = says(fake, chat, "look at your screen")
+            let turn = turn_of("juniper--k3x9", chat, asked)
+            fake.until(240_000, "the capture's reply", { w => reply_text(w, chat, turn).is_some() })
+            let offered = match seq.first(seq.keep(model.calls(), { c => c.path.ends_with("/chat/completions") && std.json.encode(js.at(c.body, "messages")).contains("look at your screen") })) {
+                .Some(call) => js.items(js.at(call.body, "tools")),
+                .None => [],
+            }
+            let tools: Vec<str> = seq.filter_map(offered, { t => js.at(js.at(t, "function"), "name").as_str() })
+            let search = match offered.find({ t => js.word(js.at(t, "function"), "name") == "tool_search" }) {
+                .Some(t) => js.word(js.at(t, "function"), "description"),
+                .None => "",
+            }
+            let in_search: Option<str> = match base.split_once(search, "computer_use") {
+                .Some((_, rest)) => .Some(base.first_chars("computer_use$rest", 160)),
+                .None => .None,
+            }
+            os.warn("desktop: the agent's tools: ${base.quoted_all(tools)}; computer_use in tool_search's listing: ${in_search ?? "none"}")
+            let captured = reply_text(fake.seen(), chat, turn) ?? ""
+            os.warn("desktop: the capture's reply: ${base.first_chars(captured, 600)}")
+            assert tools.contains("computer_use") || in_search.is_some() // computer_use is the agent's, directly or through tool_search: {tools:?}
+            // the screenshot is described by the route's vision model (the profile's
+            // `auxiliary.vision`), as the agent, its image in the call
+            let looked = seq.keep(model.calls(), { c => std.json.encode(js.at(c.body, "messages")).contains("\"image_url\"") })
+            os.warn("desktop: the calls shown an image (model, agent, a data: image on /v1/chat/completions): ${base.quoted_all(seq.map(looked, { c => "${c.model} ${c.agent ?? "none"} ${shows_image(c)}" }))}")
+            assert !looked.is_empty() && looked.all({ c => c.model == "vision" && c.agent == .Some("juniper--k3x9") && shows_image(c) }) // the capture's screenshot goes to the route's vision model, as the agent: {looked:?}
+            let exec_listed = search.contains("browser_exec")
+            assert (tools.contains("browser_exec") || exec_listed) && !tools.contains("browser_navigate") // Hermes' browser_exec, directly or through tool_search, and no built-in browser_* tools: {tools:?}
+
+            // its browser, on its desktop, seen by the viewer that has watched
+            // since before the desktop started
+            let turn = browse(fake, chat)
+            fake.until(240_000, "the browser's reply", { w => reply_text(w, chat, turn).is_some() })
+            os.warn("desktop: the browser's reply: ${reply_text(fake.seen(), chat, turn) ?? "none"}")
+            let rect = browser_shown(c, mut watcher, "the first browse")
+            let started = chromium(c)
+            let before_pid = base.must(js.at(desktop_browser(c, "juniper--k3x9"), "pid").as_u64(), "the first browse's browser pid")
+            os.warn("desktop: the browser's window at ${rect_told(rect)} in the watcher's frame; chromium $started; the container holds ${anon_mib(c)} MiB")
+            assert started.contains(" --no-sandbox --disable-dev-shm-usage ") // the image's Chromium, with the flags a container needs: {started}
+            // and the desktop's Browser icon, a person's after Take over, starts the
+            // same Chromium on the same profile (Hermes' own `dock_argv`)
+            let panel = "/data/hermes/profiles/juniper--k3x9/bot-desktop/xdg/xfce4/panel"
+            let icon = c.exec_out(["sh", "-c", "cat $panel/launcher-$(cat $panel/.hermes-browser-launcher)/hermes.desktop"])
+            assert icon.lines().any({ l => l.starts_with("Exec=\"/opt/fragment/bin/chromium\" \"--user-data-dir=/data/hermes/profiles/juniper--k3x9/bot-desktop/browser-profile\" ") }) // the Browser icon starts the shared desktop Chromium: {icon}
+
+            // The desktop restarts under its viewers (stopped as `hermes
+            // computer-use screen stop` stops it): each viewer's stream ends with
+            // its display, so a viewer knows to open it again (the screen's page
+            // does, on its own); the one it opens starts the display at once, and
+            // shows the browser on it at the agent's next call.
+            let stopped = c.exec_code(["env", "HOME=/data/hermes", "HERMES_HOME=/data/hermes", "/command/s6-setuidgid", "hermes", "/opt/hermes/.venv/bin/hermes", "-p", "juniper--k3x9", "computer-use", "screen", "stop"])
+            os.warn("desktop: stopped: ${stopped.0} ${base.quoted(stopped.1)}")
+            let t = clock.now()
+            let ended = (try watcher.frame())
+            let ended_ms = (clock.now() - t) / os.ms(1)
+            assert ended.is_err() && ended_ms < 15_000 // the watcher's stream ends with its display: {ended:?}
+            wait_for_browser_exit(c, "juniper--k3x9", before_pid)
+            let t = clock.now()
+            let again = viewing(c, the_base, "watcher", "juniper--k3x9", os.secs(30), "the watcher, back")
+            os.warn("desktop: the watcher back on a desktop started for it in ${(clock.now() - t) / os.ms(1)} ms")
+            let turn = browse(fake, chat)
+            fake.until(240_000, "the browser's reply after the restart", { w => reply_text(w, chat, turn).is_some() })
+            os.warn("desktop: the browser's reply after the restart: ${reply_text(fake.seen(), chat, turn) ?? "none"}")
+            let rect = browser_shown(c, mut again, "after the desktop's restart")
+            os.warn("desktop: the browser's window at ${rect_told(rect)} after the restart; chromium ${chromium(c)}")
+
+            // gws, Google's Workspace CLI: in the image, and run in the agent's
+            // terminal it sends the agent's Google placeholder as its bearer token
+            // (the computer's egress swaps it on Google's hosts). Its Drive API is
+            // pointed at a recorder (a discovery document in its cache) to see it.
+            let version = c.exec_out(["gws", "--version"])
+            assert version.contains("0.22.5") // gws is pinned: {version}
+            let api = Recorder.start()
+            let recording = fork { api.serves() }
+            let doc = js.obj([
+                ("name", js.text("drive")),
+                ("version", js.text("v3")),
+                ("rootUrl", js.of("http://api.fragment.internal:${api.it.port}/")),
+                ("servicePath", js.text("drive/v3/")),
+                ("resources", js.obj([
+                    ("files", js.obj([
+                        ("methods", js.obj([
+                            ("list", js.obj([
+                                ("id", js.text("drive.files.list")),
+                                ("httpMethod", js.text("GET")),
+                                ("path", js.text("files")),
+                                ("scopes", js.list([js.text("https://www.googleapis.com/auth/drive")])),
+                            ])),
+                        ])),
+                    ])),
+                ])),
+            ])
+            let planted = "mkdir -p /tmp/gws/cache && printf '%s' '${std.json.encode(doc)}' > /tmp/gws/cache/drive_v3.json"
+            assert c.exec(["/command/s6-setuidgid", "hermes", "sh", "-c", planted.clone()])
+            let asked = says(fake, chat, "run: GOOGLE_WORKSPACE_CLI_CONFIG_DIR=/tmp/gws gws drive files list")
+            let turn = turn_of("juniper--k3x9", chat, asked)
+            fake.until(240_000, "gws's reply", { w => reply_text(w, chat, turn).is_some() })
+            let seen = api.seen()
+            os.warn("desktop: gws in the agent's terminal said ${reply_text(fake.seen(), chat, turn) ?? "none"}; its API saw ${base.quoted_all(seen)}")
+            assert seen.any({ r => r.starts_with("GET /drive/v3/files") && std.text.ascii_lower_str(r).contains("authorization: bearer $google") }) // gws sends the agent's placeholder as its bearer token: {seen:?}; it said {:?}
+            c.drop()
+            again.free()
+            driver.free()
+            driving.free()
+            watcher.free()
+            watching.free()
+            fake.free()
+            api.it.ends()
+            std.tasks.Task.join_ok(move recording)
+            api.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Whether that call sends an image's bytes to the chat completions.
+priv fn shows_image(c: fragment.bridge.tests.support.model.Call) -> bool {
+    c.path.ends_with("/v1/chat/completions") && std.json.encode(js.at(c.body, "messages")).contains("data:image/")
+}
+
+/// juniper asked to open a page: its turn.
+priv fn browse(fake: fragment.bridge.tests.support.fake.Fake, chat: str) -> str needs { bridge.All } {
+    let asked = says(fake, chat, "browse: https://example.com")
+    turn_of("juniper--k3x9", chat, asked)
+}
+
+priv fn rect_told(r: [u64; 4]) -> str {
+    "[${r[0]}, ${r[1]}, ${r[2]}, ${r[3]}]"
+}
+
+/// Goal: the agent's first browser_exec starts regular Chromium on its own
+/// screen, and the page sees `navigator.webdriver` false; each page it
+/// opens comes to the front of that screen; the Browser icon
+/// shares that process and its cookies. A turn's end leaves it up;
+/// stopping its desktop closes it and keeps its cookies. A person's
+/// Browser icon first (`navigator.webdriver` false there too), a browser
+/// crash and a whole computer restart reuse the same jar.
+@tag("docker")
+test "a regular browser is shared by the desktop and tools" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let profile = "juniper--k3x9"
+            assert !desktop_up(c, profile) // no desktop or browser starts at boot
+            let navigate = tool_said(fake, chat, c, "browse: https://example.com")
+            let first = desktop_browser(c, profile)
+            assert first.is_object() // browser_exec starts its desktop browser: {navigate}
+            let argv: Vec<str> = seq.filter_map(js.items(js.at(first, "argv")), { v => v.as_str() })
+            assert argv[0].ends_with("/chromium") // regular Chromium, not the testing bundle: {argv:?}
+            for wanted in ["--test-type", "--no-sandbox", "--disable-dev-shm-usage", "--disable-blink-features=AutomationControlled", "--user-data-dir=/data/hermes/profiles/juniper--k3x9/bot-desktop/browser-profile"] {
+                assert argv.contains(wanted) // {wanted}: {argv:?}
+            }
+            assert (js.at(first, "port").as_u64() ?? 0) > 0 // a live DevTools endpoint: {first}
+            for unwanted in ["--enable-automation", "--remote-debugging-pipe", "--headless"] {
+                assert !argv.any({ arg => arg.starts_with(unwanted) }) // no {unwanted}: {argv:?}
+            }
+            // Hermes' janitor leaves the browser it started to the desktop's idle
+            // stop: the managed overlay's day, read as the gateway reads it
+            let idle = hermes_python(c, [], "import json\nfrom tools.browser_session import BROWSER_SESSION_INACTIVITY_TIMEOUT as t\nprint(json.dumps({'idle': t}))")
+            assert js.at(idle, "idle").as_i64() == .Some(86_400) // the janitor's bound is the overlay's day (hermes-boot's BROWSER_IDLE_S): {idle}
+            let webdriver = "inspect browser: navigator.webdriver === false ? 'ordinary-browser' : 'automation-enabled'"
+            let ordinary = tool_said(fake, chat, c, webdriver)
+            assert ordinary.contains("ordinary-browser") // the page sees webdriver false: {ordinary}
+            let cookie = tool_said(fake, chat, c, "inspect browser: document.cookie = 'fragment_browser_probe=kept; Max-Age=3600; SameSite=Lax'; document.cookie")
+            assert cookie.contains("fragment_browser_probe=kept") // a real persistent cookie: {cookie}
+            // A second page opens in a tab of its own (browser_exec's `new_tab`),
+            // which comes to the front: its screen shows what the agent works on,
+            // and a file input it clicks there opens the desktop's file dialog.
+            let _ = tool_said(fake, chat, c, "browse: https://example.com/?second")
+            let shown = tool_said(fake, chat, c, "inspect browser: document.visibilityState + ' ' + location.search")
+            assert shown.contains("visible ?second") // the agent's tab is the one its screen shows: {shown}
+
+            let the_base = screens_at(c)
+            let viewer = viewing(c, the_base, "watcher", profile, os.secs(30), "it is there")
+            open_browser_icon(c, profile)
+            assert js.at(desktop_browser(c, profile), "pid") == js.at(first, "pid") // the icon reuses the tool's browser, which outlived the turns that used it
+
+            // This stop is Hermes' own, at once, which ends the browser with its
+            // display: it waits for Chromium to write the cookie (every 30 s). The
+            // boot's idle stop closes the browser first and needs no wait
+            // (`the_agents_browser_lives_as_long_as_its_desktop`).
+            cookie_on_disk(c, profile, "fragment_browser_probe")
+            let stopped = c.exec_code(["env", "HERMES_HOME=/data/hermes", "/command/s6-setuidgid", "hermes", "hermes", "-p", profile.clone(), "computer-use", "screen", "stop"])
+            assert stopped.0 == 0 // desktop stop: {stopped:?}
+            let first_pid = base.must(js.at(first, "pid").as_u64(), "the first browser's pid")
+            wait_for_browser_exit(c, profile, first_pid)
+            let back = viewing(c, the_base, "watcher", profile, os.secs(30), "it is there")
+            open_browser_icon(c, profile) // A person starts this browser before any tool.
+            let human_first = desktop_browser(c, profile)
+            assert js.at(human_first, "pid") != js.at(first, "pid") // a fresh browser after the stop
+            let read_cookie = "inspect browser: document.cookie.includes('fragment_browser_probe=kept') ? 'cookie-kept' : 'cookie-missing'"
+            let _ = tool_said(fake, chat, c, "browse: https://example.com")
+            let cookie = tool_said(fake, chat, c, read_cookie)
+            assert cookie.contains("cookie-kept") // the tools attach to the person's browser with its cookie: {cookie}
+            assert js.at(desktop_browser(c, profile), "pid") == js.at(human_first, "pid")
+            let ordinary = tool_said(fake, chat, c, webdriver)
+            assert ordinary.contains("ordinary-browser") // a browser a person started shows webdriver false too: {ordinary}
+
+            assert c.exec(["kill", "-KILL", std.json.encode(js.at(human_first, "pid"))])
+            let _ = tool_said(fake, chat, c, "browse: https://example.com")
+            let after = desktop_browser(c, profile)
+            assert after.is_object() && js.at(after, "pid") != js.at(human_first, "pid") // a crash starts a new browser, not the stale endpoint: {after}
+            c.restart()
+            let navigated = tool_said(fake, chat, c, "browse: https://example.com")
+            let cookie = tool_said(fake, chat, c, read_cookie)
+            assert cookie.contains("cookie-kept") // the cookie survives a computer restart: {cookie}; {navigated}
+            back.free()
+            viewer.free()
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (FIN-1054): a browser lock saved with the agent's profile never
+/// keeps its browser from starting in the next life. A computer saved with
+/// its browser up (a sleep within its desktop's idle bound, or a stop cut
+/// short) wakes in another container, another host, its profile carrying
+/// Chromium's `SingletonLock` with the last host's name and pid. Before the
+/// boot removed it (`desktop::unlock_saved`), that wake's first browse
+/// failed (Hermes' launcher: "in use by a Chromium in another
+/// environment"), and so did every browse after it, until the agent deleted
+/// the lock itself. Method: a browse, then the platform's hold and save
+/// with the browser up, the container killed, and a new one woken from the
+/// save, whose first browse is asked of it (also timed: the first
+/// navigation of a life, FIN-1054's second half).
+/// (`FRAGMENT_DOCKER_SKIP_BUILD=1 FRAGMENT_DOCKER_HERMES_TAG=<an image>`
+/// runs this against another image.)
+@tag("docker")
+test "a saved browser lock never keeps the next lifes browser from starting" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let profile = "juniper--k3x9"
+            let t = clock.now()
+            let navigated = tool_said(fake, chat, c, "browse: https://example.com")
+            os.warn("lock: the first life's first browse (its browser started) took ${(clock.now() - t) / os.ms(1)} ms: $navigated")
+            let lock = "/data/work/$profile/browser-profile/SingletonLock"
+            let held = base.trimmed(c.exec_out(["readlink", lock.clone()]))
+            let host = base.trimmed(c.exec_out(["hostname"]))
+            assert desktop_browser(c, profile).is_object() && held.starts_with("$host-") // its browser up, its lock naming this host: {held:?} ({host}); {navigated}
+
+            // its sleep with the browser up: held, saved, then the container gone
+            let left_out = holding(c)
+            let dir = fresh_dir("browser-lock")
+            let save = paths.join(dir, "asleep.tar")
+            let _ = save_data(c, left_out, save)
+            assert dockered(["kill", "--signal", "KILL", c.id.clone()]).status.success()
+            c.drop()
+            fake.until(30_000, "its sockets closed", { w => w.follows() == 0 })
+
+            // the next life: another container, another host, woken from the save
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [("RESTORE_PENDING", "1")])
+            c.restore(save)
+            assert base.trimmed(c.exec_out(["readlink", lock.clone()])) == held // the save carries the last life's lock
+            let (code, said) = c.exec_code(["/usr/local/bin/computer-check"])
+            assert code == 0 // the save checks: {said}
+            assert c.exec(["touch", "/run/computer/restored"])
+            within(fake, chat, c, 180_000, "Hermes' bridge to follow its chat again", { w => w.follows() >= 2 })
+            let t = clock.now()
+            let navigated = tool_said(fake, chat, c, "browse: https://example.com")
+            os.warn("lock: the next life's first browse took ${(clock.now() - t) / os.ms(1)} ms: $navigated")
+            let browser = desktop_browser(c, profile)
+            assert browser.is_object() && navigated.contains("\"success\": true") && navigated.contains("Example Domain") // the next life's first browse starts its browser and opens the page: {browser}; {navigated} {}
+            let now = base.trimmed(c.exec_out(["readlink", lock.clone()]))
+            let host = base.trimmed(c.exec_out(["hostname"]))
+            assert now != held && now.starts_with("$host-") // this life's browser holds the profile: {now:?}
+            let unlocked = seq.keep(events_since(c.logs(), 0), { e => js.word(e, "event").starts_with("boot.browser_unlock") })
+            assert unlocked.len() == 1
+            assert unlocked[0] == js.obj([
+                ("at", js.at(unlocked[0], "at")),
+                ("event", js.text("boot.browser_unlocked")),
+                ("profile", js.of("/work/$profile/browser-profile")),
+                ("lock", js.of(held)),
+            ]) // the boot removed the last life's lock, and only that
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal: the agent's browser lives exactly as long as its desktop. Unwatched,
+/// the desktop stops at its idle bound (here 15 s) and its browser is closed
+/// first as a person would close it, so a cookie a page set moments before
+/// is kept: Chromium writes its cookies every 30 s, and a desktop stopped
+/// under it lost them (a site that rotates its sign-in cookie signs the
+/// agent out). Watched (a viewer, no Take over), the desktop stays up past
+/// its bound, and so does the browser browser_exec started: Hermes' own
+/// janitor counts only its tool's calls and a Take over, never a viewer.
+@tag("docker")
+test "the agents browser lives as long as its desktop" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let tag = hermes_tag()
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", tag)
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let chat = fake.chat("browser-life", ["juniper"])
+            let c = Container.run_on(Runtime.Hosted, tag, fake.addr.port(), model.addr.port(), [("HERMES_BOOT_SCREEN_IDLE_MS", "15000")])
+            within(fake, chat, c, 180_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+            let profile = "juniper--k3x9"
+            // the idle stop is the boot's alone: Hermes' own watchers, its gateway's
+            // and its desktop launcher's, which stop it with no close, are off
+            let hermes_idle = hermes_python(c, ["HERMES_HOME=/data/hermes/profiles/juniper--k3x9"], "import json\nfrom tools.bot_desktop import runtime\nprint(json.dumps({'idle': runtime.idle_stop_seconds()}))")
+            assert js.at(hermes_idle, "idle").as_f64() == .Some(0.0) // Hermes' idle stop is off: {hermes_idle}
+            assert c.exec(["sh", "-c", "cat > /tmp/cookie_server.py <<'SERVER'\n${COOKIE_SERVER}SERVER\nsetsid python3 /tmp/cookie_server.py > /tmp/cookie_server.log 2>&1 < /dev/null &"])
+
+            // unwatched: a cookie set, then the desktop's idle stop at once
+            let set = tool_said(fake, chat, c, "browse: http://127.0.0.1:8770/set?v=fresh-1")
+            assert set.contains("set fresh-1") // the page set its cookie: {set}
+            gone(c, profile, "after the cookie")
+            let read = tool_said(fake, chat, c, "browse: http://127.0.0.1:8770/get")
+            assert read.contains("cookie fresh=fresh-1") // a cookie set moments before the idle stop is kept: {read}
+
+            // watched: the agent's browser outlives its idle bound and Hermes' janitor's tick
+            let the_base = screens_at(c)
+            let viewer = viewing(c, the_base, "watcher", profile, os.secs(60), "the screen")
+            let _ = tool_said(fake, chat, c, "browse: http://127.0.0.1:8770/get")
+            let first = desktop_browser(c, profile)
+            assert first.is_object() // browser_exec's browser, watched: {first}
+            let t = clock.now()
+            // bounded: 75 s, past the idle bound and two of the janitor's 30 s ticks
+            while (clock.now() - t) < os.secs(75) {
+                // (Rust's look gave up after 2 s; a frame here waits for its own bound)
+                let _ = (try viewer.frame())
+                let _ = task.sleep(os.secs(2))
+            }
+            assert desktop_up(c, profile) // a watched desktop stays up
+            assert js.at(desktop_browser(c, profile), "pid") == js.at(first, "pid") // and the browser the agent left on it, while a person watches
+            viewer.free()
+            gone(c, profile, "once no one watches")
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (FIN-351): a link opened on an agent's desktop (a terminal's
+/// `claude auth login` sign-in, xdg-open) opens in that agent's own
+/// Chromium, started for it, and no window asks its person which browser
+/// to use. Replay: a second link goes to the same browser. Invalid: opened
+/// outside a desktop, it fails saying so, starting nothing.
+@tag("docker")
+test "a link opened on the desktop opens in its own browser" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, _, c) = hermes_running(ground, model)
+            let profile = "juniper--k3x9"
+            let jar = "/data/work/juniper--k3x9/browser-profile"
+            let (code, said) = c.exec_code(["/opt/fragment/bin/hermes-boot", "screen-start", profile.clone()])
+            assert code == 0 // the desktop starts: {said}
+            let session = desktop_session(c, profile)
+            assert browser_pages(c, jar).is_none() // no browser before a link
+
+            let first = "http://127.0.0.1:9/fragment-link-one"
+            let (code, said) = in_session(c, session, "xdg-open '$first'")
+            assert code == 0 // xdg-open {url}: {said}
+            let pid = showing(c, profile, jar, first)
+            let windows = std.json.encode(js.at(desk(c, profile), "windows"))
+            assert !windows.contains("Choose Preferred Application") && !windows.contains("Preferred") // no one asked which browser: {windows}
+
+            // replay: a second link, the same browser
+            let second = "http://127.0.0.1:9/fragment-link-two"
+            let (code, said) = in_session(c, session, "xdg-open '$second'")
+            assert code == 0 // xdg-open {url}: {said}
+            assert showing(c, profile, jar, second) == pid // the same browser
+            let open = match browser_pages(c, jar) {
+                .Some((_, urls)) => base.quoted_all(urls),
+                .None => "none",
+            }
+            os.warn("desktop link: both links in juniper's own browser (pid $pid): $open; windows $windows")
+
+            // invalid: outside the desktop, no browser to open it in
+            let (code, said) = c.exec_code(["/command/s6-setuidgid", "hermes", "/opt/fragment/bin/desktop-browser", "http://127.0.0.1:9/nowhere"])
+            assert code != 0 && said.contains("desktop is not running") // {code}: {said}
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// The refusal a WebSocket at `path` was answered with.
+priv fn turned_away(at: fragment.bridge.net.Base, path: str) -> str needs { bridge.All } {
+    match move (try fragment.bridge.net.connect_ws(at, path, [])) {
+        .Ok(ws) => {
+            ws.free()
+            ""
+        }
+        .Err(e) => "$e",
+    }
+}
+
+/// `agent` asked to look at its screen: its turn.
+priv fn look(fake: fragment.bridge.tests.support.fake.Fake, chat: str, agent: str) -> str needs { bridge.All } {
+    let said = says(fake, chat, "look at your screen")
+    turn_of(agent, chat, said)
+}
+
+/// Goal: two agents on one computer, two desktops (Hermes gives each
+/// profile its own), each its own screen: a socket naming juniper is
+/// juniper's desktop and one naming fred is fred's, each started for its
+/// own first viewer; an agent not on the computer, or no name, refused.
+/// Take over of juniper's screen is juniper's Bot Desktop lease, as Hermes
+/// reads it (`human`, the viewer, `human_has_control`), and juniper's
+/// computer_use refuses while it holds, fred's working on its own desktop;
+/// Give back is juniper's again, and its computer_use works. A desktop no
+/// one watches or uses stops after the idle bound (here 30 s), one watched
+/// does not, and the next viewer starts it again, the browser's profile
+/// (in the agent's work) kept. As Containers runs the image.
+@tag("docker")
+test "two agents two desktops" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let tag = hermes_tag()
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", tag)
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper", "fred"])
+            let jchat = fake.chat("juniper-desk", ["juniper"])
+            let fchat = fake.chat("fred-desk", ["fred"])
+            let c = Container.run_on(Runtime.Hosted, tag, fake.addr.port(), model.addr.port(), [("HERMES_BOOT_SCREEN_IDLE_MS", "30000")])
+            fake.until(180_000, "Hermes' bridge to follow both agents' chats", { w => w.follows() >= 4 })
+            let at = screens_at(c)
+            os.warn("two desktops: the screens file ${screens_file(c)}")
+            assert !c.exec(["test", "-e", "/var/lib/fragment-run/screen.sock"]) // no one screen for every agent
+
+            // each agent's own screen, refusals included
+            let jc = controlling(at, "watcher", "juniper--k3x9")
+            assert heard(jc) == js.obj([("type", js.text("control")), ("agent", js.text("juniper--k3x9")), ("holder", .Null)])
+            let fc = controlling(at, "watcher", "fred--k3x9")
+            assert heard(fc) == js.obj([("type", js.text("control")), ("agent", js.text("fred--k3x9")), ("holder", .Null)])
+            let nobody = turned_away(at, "/websockify?viewer=w&agent=nobody--k3x9")
+            assert nobody.contains("404") // an agent not on this computer: {nobody}
+            let unnamed = turned_away(at, "/websockify?viewer=w&agent=../fred--k3x9")
+            assert unnamed.contains("400") // no agent's name: {unnamed}
+            let t = clock.now()
+            let jv = viewing(c, at, "watcher", "juniper--k3x9", os.secs(60), "juniper's screen")
+            let fv = viewing(c, at, "watcher", "fred--k3x9", os.secs(60), "fred's screen")
+            os.warn("two desktops: both up for their viewers in ${(clock.now() - t) / os.ms(1)} ms; the container holds ${anon_mib(c)} MiB")
+            assert jv.name == "hermes:juniper--k3x9" && fv.name == "hermes:fred--k3x9" // each socket shows its own agent's desktop
+            let xvnc = c.exec_out(["sh", "-c", "pgrep -x Xvnc | wc -l"])
+            assert base.trimmed(xvnc) == "2" // two desktops, two X servers
+            // Both icons start a browser, each on its own agent's profile.
+            open_browser_icon(c, "juniper--k3x9")
+            open_browser_icon(c, "fred--k3x9")
+            let jb = desktop_browser(c, "juniper--k3x9")
+            let fb = desktop_browser(c, "fred--k3x9")
+            assert js.at(jb, "port") != js.at(fb, "port") // two agents never share a CDP port
+            assert js.at(jb, "pid") != js.at(fb, "pid") // two browser processes
+
+            // Take over of juniper's screen is juniper's lease
+            let driving = controlling(at, "driver", "juniper--k3x9")
+            assert js.at(heard(driving), "holder") == .Null
+            let driver = viewing(c, at, "driver", "juniper--k3x9", os.secs(30), "it is there")
+            base.sure((try driving.say("take")), "it is there")
+            assert js.word(heard(driving), "holder") == "driver"
+            assert js.word(heard(jc), "holder") == "driver" // juniper's watcher hears it
+            let jl = hermes_lease(c, "juniper--k3x9")
+            let fl = hermes_lease(c, "fred--k3x9")
+            os.warn("two desktops: juniper's lease as Hermes reads it ${std.json.encode(jl)}; fred's ${std.json.encode(fl)}")
+            assert js.word(jl, "holder") == "human" && js.word(jl, "viewer_id") == "driver" && js.at(jl, "refused").as_str().is_some() // juniper's lease is the person's, and Hermes refuses juniper's screen actions: {jl}
+            assert js.word(fl, "holder") == "agent" && js.at(fl, "refused").is_null() // fred's is fred's: {fl}
+            base.sure((try driver.pointer(101, 57, 0)), "it is there")
+            let _ = pointer_at(c, "juniper--k3x9", [101, 57], "the person drives juniper's desktop")
+            assert js.at(desk(c, "fred--k3x9"), "pointer") != js.list([js.of(101i64), js.of(57i64)]) // and not fred's
+
+            // each agent's computer_use, as the lease has it
+            let jturn = look(fake, jchat, "juniper--k3x9")
+            within(fake, jchat, c, 240_000, "juniper's look while a person holds its screen", { w => reply_text(w, jchat, jturn).is_some() })
+            let jsaid = reply_text(fake.seen(), jchat, jturn) ?? ""
+            os.warn("two desktops: juniper, held: ${base.first_chars(jsaid, 400)}")
+            assert jsaid.contains("human_has_control") // juniper's computer_use refuses while a person holds its screen: {jsaid}
+            let refused = tool_said(fake, jchat, c, "inspect browser: document.title")
+            assert std.text.lower(refused).contains("human has taken over") // browser_exec keeps the desktop's lease fence: {refused}
+            let fturn = look(fake, fchat, "fred--k3x9")
+            within(fake, fchat, c, 240_000, "fred's look", { w => reply_text(w, fchat, fturn).is_some() })
+            let fsaid = reply_text(fake.seen(), fchat, fturn) ?? ""
+            os.warn("two desktops: fred, meanwhile: ${base.first_chars(fsaid, 400)}")
+            assert !fsaid.contains("human_has_control") && !fsaid.contains("no computer_use") // fred's computer_use works on its own desktop: {fsaid}
+            let fred_looked = model.calls().any({ m => m.agent == .Some("fred--k3x9") && std.json.encode(js.at(m.body, "messages")).contains("\"image_url\"") })
+            assert fred_looked // fred's capture went to the vision model, as fred
+
+            // Give back: juniper's lease again, and its computer_use works
+            base.sure((try driving.say("give")), "it is there")
+            assert js.at(heard(driving), "holder") == .Null
+            let jl = hermes_lease(c, "juniper--k3x9")
+            assert js.word(jl, "holder") == "agent" && js.at(jl, "refused").is_null() && (js.at(jl, "epoch").as_u64() ?? 0) >= 2 // given back: {jl}
+            let jturn = look(fake, jchat, "juniper--k3x9")
+            within(fake, jchat, c, 240_000, "juniper's look, given back", { w => reply_text(w, jchat, jturn).is_some() })
+            let jsaid = reply_text(fake.seen(), jchat, jturn) ?? ""
+            assert !jsaid.contains("human_has_control") // given back, juniper's computer_use works: {jsaid}
+            let unheld = tool_said(fake, jchat, c, "browse: https://example.com")
+            assert js.at(desktop_browser(c, "juniper--k3x9"), "pid") == js.at(jb, "pid") // browser_exec attaches after Give back: {unheld}
+
+            // idle: juniper's desktop, unwatched and unused, stops; fred's, watched, does not
+            let marker = "/data/work/juniper--k3x9/browser-profile/fragment-marker"
+            assert c.exec(["/command/s6-setuidgid", "hermes", "sh", "-c", "echo kept > $marker"])
+            jc.free()
+            driving.free()
+            jv.free()
+            driver.free()
+            let t = clock.now()
+            // bounded: the 30 s bound, a look every 7.5 s, and Hermes' own stop
+            while desktop_up(c, "juniper--k3x9") && (clock.now() - t) < os.secs(120) {
+                let _ = task.sleep(os.secs(2))
+                let _ = (try fv.frame())
+            }
+            os.warn("two desktops: juniper's stopped ${(clock.now() - t) / os.ms(1)} ms after its last viewer left")
+            assert !desktop_up(c, "juniper--k3x9") // an unwatched, unused desktop stops: {}
+            assert desktop_browser(c, "juniper--k3x9").is_null() // idle stop closes the browser too
+            assert js.at(desktop_browser(c, "fred--k3x9"), "pid") == js.at(fb, "pid") // stopping one agent spares the other's browser
+            assert desktop_up(c, "fred--k3x9") // one watched does not
+            let stopped = seq.keep(c.logs().lines(), { l => l.contains("\"screen.idle_stopped\"") && l.contains("juniper--k3x9") })
+            assert !stopped.is_empty() && stopped.all({ l => l.contains("\"code\":0") }) // Hermes' own stop: {stopped:?}
+            assert base.trimmed(c.exec_out(["sh", "-c", "pgrep -x Xvnc | wc -l"])) == "1" // its X server gone
+            fc.free()
+            fv.free()
+            let t = clock.now()
+            while desktop_up(c, "fred--k3x9") && (clock.now() - t) < os.secs(120) {
+                let _ = task.sleep(os.secs(2))
+            }
+            assert !desktop_up(c, "fred--k3x9") // fred's too, once no one watches it
+
+            // and starts again on demand, its browser's profile kept
+            let back = viewing(c, at, "watcher", "juniper--k3x9", os.secs(60), "juniper's screen again")
+            assert back.name == "hermes:juniper--k3x9"
+            assert base.trimmed(c.exec_out(["cat", marker.clone()])) == "kept" // its browser's profile, in its work, kept
+            assert base.trimmed(c.exec_out(["readlink", "/data/hermes/profiles/juniper--k3x9/bot-desktop/browser-profile"])) == "/data/work/juniper--k3x9/browser-profile"
+            back.free()
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+// ---- what Hermes would decide by guessing it runs in a container (its
+// `is_container()`: Docker's marker `/.dockerenv`, which Containers has
+// not; images/hermes/boot/src/hermes.rs, `RUNTIME_ENV`) ----

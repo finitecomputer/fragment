@@ -1,0 +1,500 @@
+/// A deploy from `wrangler deploy` on, and how it ends: all on the new
+/// release, all back on the one before, or, when neither can be had,
+/// failed saying where it stands. Never a Worker of one release left in
+/// front of objects of another without the job failing.
+///
+/// What it answers (2026-10-24, production's promotion of bfc85d43, run
+/// 40126945229): `wrangler deploy` uploads and deploys the Worker, and
+/// then reads the version back to apply the Durable Object-managed
+/// Container application's settings, then deploys the triggers. From
+/// about 21:00 to 21:15 UTC Cloudflare's API answered that read with "not
+/// ready" (code 100146, asked five times 500 ms apart: every try failed
+/// 2.7 s after its upload, on production and the preview alike, whatever
+/// the image), so wrangler failed with the Worker live. xtask ran it again
+/// twice, each run another upload and deploy that met the same, and ended
+/// red; meanwhile the objects Cloudflare kept busy ran the release before
+/// for five minutes (the Registry, three computers, their agents'
+/// fragments, a ledger), refusing the new Worker's calls (6,726 refusals).
+///
+/// So, in order:
+///
+/// 1. The release live now is read from the Worker's deployments (its
+///    version at 100%, and that version's `FRAGMENT_DEPLOY_ID` and
+///    `FRAGMENT_SCHEMA`): the one a failure goes back to.
+/// 2. `wrangler deploy`, again for an image's push that timed out (the
+///    hand deploys' 4 GB layer did), which is before any upload, and once
+///    more when it could not apply the container settings after its upload,
+///    as wrangler says to (preview's master deploys at 96b82b38e and
+///    78439b1be, 2026-11-20). Nothing is read between runs: the release
+///    before stays 1's, so a first run that made the Worker live changes
+///    no rollback.
+/// 3. Whether the Worker changed is read from its deployments, never from
+///    wrangler's words (one that could not even run to its end included),
+///    asked again with backoff for `OBSERVE_LIMIT` while they cannot be
+///    read, and failing as stuck, naming the release before, if they never
+///    are. Cloudflare lists a new deployment late (2026-11-20: twice read
+///    as the version before seconds after the upload that changed it, and
+///    the job said "nothing changed" over a release live and never
+///    verified), so the version before is believed only once they have
+///    named it for `UNCHANGED_LIMIT` and the platform then answers the
+///    release before: the deploy then ends so, nothing to undo; else it
+///    fails as stuck, not known. When it failed with the Worker live, the deploy
+///    is finished, not run again (each run is another upload): the version
+///    read back, the Computer's container application checked as wrangler
+///    checks it, and the triggers deployed (`wrangler triggers deploy`),
+///    asked again with backoff for `FINISH_LIMIT`.
+/// 4. Verified: the platform's `/healthz/objects` asked until every object
+///    class answers the new release (docs/api.md, Health), for
+///    `VERIFY_LIMIT`. Every object takes a deploy's code at once (the
+///    Worker asks for `immediate`: cell/wrangler.jsonc), so the limit is
+///    far past what a deploy takes (0 s on each of the preview's first ten
+///    deploys under it) and short of the five minutes Cloudflare's default
+///    held a busy object on its old code: should Cloudflare hold one again,
+///    the deploy is rolled back, red, never silently refused for minutes.
+/// 5. When it cannot be finished or verified, the release before is
+///    deployed again (`wrangler rollback` to its version), and verified
+///    the same way; unless the new release's schema is not the one before
+///    (an object that ran a newer step refuses older code: docs/MODEL.md,
+///    Schemas), or there was none, or the deploy changed what the release
+///    before cannot take back (a branch's Stripe endpoint, made anew: its
+///    old signing secret signs for an endpoint deleted): then it fails,
+///    forward only, saying so.
+namespace fragment.xtask.rollout
+
+/// How many times `wrangler deploy` runs at most while an image's push
+/// times out: again only after one that did.
+pub const DEPLOY_TRIES: u64 = 3
+/// The pause before each run after the first.
+pub const DEPLOY_PAUSE: u64 = os.secs(10)
+/// How long a deploy whose Worker is live is asked to finish, its pauses
+/// doubling from `FINISH_PAUSE_FIRST` to `FINISH_PAUSE_MAX`.
+pub const FINISH_LIMIT: u64 = os.secs(10 * 60)
+/// How long the Worker's deployments are asked, after a failed deploy,
+/// whether it changed the Worker, with the same backoff.
+pub const OBSERVE_LIMIT: u64 = os.secs(3 * 60)
+/// How long a failed deploy's deployments must keep naming the version
+/// before, read every `PROBE_PAUSE`, before the platform is asked whether
+/// it still answers that release: Cloudflare lists a new deployment late
+/// (2026-11-20, preview: the version before 5.8 s and 3.3 s after wrangler's
+/// "Uploaded"; on the deploys either side, every object class answered the
+/// new release 9 s and 5 s after it). Ten times the lag seen; the
+/// platform's answer covers a listing later still.
+pub const UNCHANGED_LIMIT: u64 = os.secs(60)
+priv const FINISH_PAUSE_FIRST: u64 = os.secs(10)
+priv const FINISH_PAUSE_MAX: u64 = os.secs(60)
+/// How long the platform has to answer a release at every object class.
+/// Objects take a deploy's code at once (`immediate`, cell/wrangler.jsonc):
+/// each of the preview's first ten deploys under it answered in 0 s, each
+/// deploy before it that was not held in 11 s at most (2026-10-27 to 31).
+pub const VERIFY_LIMIT: u64 = os.secs(90)
+/// The pause between two probes, and how often a wait says where it is.
+priv const PROBE_PAUSE: u64 = os.secs(5)
+priv const SAY_EVERY: u64 = os.secs(30)
+
+/// A release the Worker has deployed: its version, and the release and
+/// schema that version names.
+@derive(Eq)
+pub struct Live {
+    /// The Worker version's id (Cloudflare's).
+    pub version: str,
+    /// Its `FRAGMENT_DEPLOY_ID`.
+    pub release: str,
+    /// Its `FRAGMENT_SCHEMA` (deploy.rs, `schema_id`): `None` for a
+    /// release from before it was named, whose schema is unknown.
+    pub schema: Option<str>,
+}
+
+/// How one `wrangler deploy` ended.
+@derive(Eq)
+pub enum Wrangled {
+    Done,
+    /// An image's push timed out (before any upload): worth running again.
+    PushTimedOut,
+    /// Wrangler could not finish applying the Durable Object-managed
+    /// Container application settings after its upload, and says to run
+    /// the same `wrangler deploy` again (its words): run once more.
+    SettingsUnapplied(str),
+    /// Anything else, as wrangler said it: whether the Worker changed is
+    /// read from its deployments.
+    Failed(str),
+}
+
+/// What the platform answered a probe (`/healthz/objects`).
+@derive(Eq)
+pub enum Probed {
+    /// Every object class admitted this release (200, naming it).
+    Release(str),
+    /// Not yet: what it said (which class refused, and by which release).
+    Not(str),
+    /// No such route: a release from before it, which `/healthz` alone
+    /// names (`x-fragment-deploy`).
+    NoRoute(Option<str>),
+}
+
+/// What a deploy does to the platform, each step one call: the real one
+/// (deploy.rs, `Cloudflare`) or a test's.
+pub service Platform {
+    /// The release live now, or `None`: no Worker yet.
+    fn live() -> Option<Live> fails { base.Oops }
+    /// The version live now, its deployments alone read (a version just
+    /// uploaded may not read back yet: that is `finish`'s).
+    fn version() -> Option<str> fails { base.Oops }
+    /// `wrangler deploy`, once.
+    fn deploy() -> Wrangled fails { base.Oops }
+    /// The rest of a deploy whose Worker is live (`version`): read back,
+    /// its container application checked, its triggers deployed.
+    fn finish(version: str) fails { base.Oops }
+    /// `GET /healthz/objects`.
+    fn probe() -> Probed fails { base.Oops }
+    /// The release `to` deployed again (`wrangler rollback`).
+    fn rollback(to: Live) fails { base.Oops }
+}
+
+/// All a rollout reaches: the platform, the time, and the terminal.
+pub bundle Rolls = { Platform, fragment.xtask.prepare.Clock, task.All }
+
+/// How a deploy ended.
+@derive(Eq)
+pub enum Outcome {
+    /// Every object class answers the new release.
+    Deployed,
+    /// The Worker never changed: the deploy failed before its upload.
+    Unchanged(str),
+    /// The release before is back, verified, and why the new one is not.
+    RolledBack { to: str, why: str },
+    /// Neither: where it stands, for a person to act on.
+    Stuck(str),
+}
+
+/// The deploy's result: only `Deployed` succeeds.
+pub fn Outcome.result(move me: Outcome) fails { base.Oops } {
+    match me {
+        .Deployed => {},
+        .Unchanged(why) => fail base.oops("deploy: nothing changed: $why"),
+        .RolledBack { to, why } => fail base.oops("deploy: rolled back to $to, which every object class answers again: $why"),
+        .Stuck(why) => fail base.oops("deploy: STUCK, a person must act: $why"),
+    }
+}
+
+/// The deploy of release `new` (its schema `schema`) on the platform, from
+/// `wrangler deploy` on (the steps above), timed by the clock.
+/// `rollback` is `Err` saying why the release before cannot come back
+/// whatever its schema (deploy.rs: a branch whose Stripe endpoint this
+/// deploy made anew). Only reading the release live first may fail the
+/// run: from `wrangler deploy` on, every failure is an outcome.
+pub fn run(new: str, schema: str, rollback: Result<(), str>) -> Outcome needs { Rolls } fails { base.Oops } {
+    let before = Platform.live()?
+    if before is .Some(b) {
+        os.line("deploy: live now: ${b.release} (version ${b.version})")
+    }
+    let why: Option<str> = match deployed() {
+        .Done => .None,
+        failed => {
+            let failed = said(failed)
+            match observed(before, new) {
+                .Unchanged => return Outcome.Unchanged(failed),
+                .Unknown(e) => return Outcome.Stuck(not_known(before, new, schema, rollback, failed, e)),
+                .Live(version) => {
+                    os.line("deploy: wrangler failed with version $version live ($failed): finishing it, not running it again")
+                    match (try finished(version)) {
+                        .Ok(_) => .None,
+                        .Err(e) => .Some("$failed; and finishing it failed for ${minutes(FINISH_LIMIT)} (the limit): $e"),
+                    }
+                }
+            }
+        }
+    }
+    let why = match why {
+        .Some(why) => why.clone(),
+        .None => match verified(new, false) {
+            .Ok(_) => return Outcome.Deployed,
+            .Err(why) => why.clone(),
+        },
+    }
+    back(before, schema, rollback, why)
+}
+
+/// What a person is told of a failed deploy whose Worker may have changed.
+priv fn not_known(before: Option<Live>, new: str, schema: str, rollback: Result<(), str>, failed: str, e: str) -> str {
+    let was = match before { .Some(b) => "${b.release} (version ${b.version})", .None => "none" }
+    // the advice a person follows is held to the deploy's own rule
+    let advice = match eligible(before, schema, rollback) {
+        .Ok(b) => "ask /healthz/objects, and roll back by hand (`wrangler rollback ${b.version}`) if it is live and does not answer",
+        .Err(cannot) => "ask /healthz/objects, and do not roll back by hand: $cannot",
+    }
+    "$failed; and whether the Worker changed is not known: $e. The release before is $was; $new may be live: $advice"
+}
+
+/// `wrangler deploy` until it is done, fails other than by a push that
+/// timed out (`DEPLOY_TRIES` of those at most) or by settings it could not
+/// apply (once), each run again after `DEPLOY_PAUSE`. Nothing is read
+/// between runs: the release before stays the one read before the first.
+/// One that could not run to its end (it could not start, or its output
+/// could not be read) is a failure like any other: whether it changed the
+/// Worker is read after. A run once more that fails otherwise keeps the
+/// first's words (they say the Worker was deployed).
+priv fn deployed() -> Wrangled needs { Rolls } {
+    let pushes = 0u64
+    let unapplied: Option<str> = .None
+    // bounded: DEPLOY_TRIES pushes, and one run for the settings
+    loop {
+        let ended = Platform.deploy() catch { e => Wrangled.Failed("wrangler deploy did not run to its end: $e") }
+        if ended == Wrangled.PushTimedOut && pushes + 1 < DEPLOY_TRIES {
+            pushes += 1
+            os.warn("deploy: an image's push timed out (try $pushes of $DEPLOY_TRIES); running wrangler deploy again in ${minutes(DEPLOY_PAUSE)}")
+        } else if ended is .SettingsUnapplied(said) && unapplied.is_none() {
+            os.warn("deploy: wrangler could not apply the container settings; running wrangler deploy once more in ${minutes(DEPLOY_PAUSE)}, as it says to")
+            unapplied = .Some(said.clone())
+        } else {
+            let first = match unapplied {
+                .Some(first) if ended is .PushTimedOut | .Failed(_) => first.clone(),
+                _ => return ended,
+            }
+            return Wrangled.Failed("$first Run once more: ${said(ended)}")
+        }
+        fragment.xtask.prepare.Clock.sleep(DEPLOY_PAUSE)
+    }
+}
+
+/// Whether a failed deploy changed the Worker, as its deployments say.
+@derive(Eq)
+priv enum Observed {
+    /// Its version is the one before (or there is none, as before).
+    Unchanged,
+    /// This version is live now, another than the one before.
+    Live(str),
+    /// Not known, and why: the deployments could not be read for
+    /// `OBSERVE_LIMIT`, or the platform does not answer the release before.
+    Unknown(str),
+}
+
+/// The Worker's deployments read, after a failed `wrangler deploy`, asked
+/// again with backoff for `OBSERVE_LIMIT` while they cannot be: never
+/// uploaded again meanwhile. Unchanged only when they name the version
+/// before for `UNCHANGED_LIMIT` from the first read that did (one read
+/// may be stale), and the platform then answers the release before at
+/// every object class (`unchanged`). Each wait is bounded: unreadable for
+/// `OBSERVE_LIMIT` from the start, naming the version before for
+/// `UNCHANGED_LIMIT` from its first read.
+priv fn observed(before: Option<Live>, new: str) -> Observed needs { Rolls } {
+    let start = fragment.xtask.prepare.Clock.now()
+    let pause = FINISH_PAUSE_FIRST
+    let named_before_since: Option<u64> = .None
+    let was: Option<str> = match before { .Some(b) => .Some(b.version.clone()), .None => .None }
+    loop {
+        match (try Platform.version()) {
+            .Ok(now) => {
+                if now != was {
+                    return match now {
+                        .Some(version) => Observed.Live(version.clone()),
+                        .None => Observed.Unknown("the Worker has no deployment, and had one"),
+                    }
+                }
+                let at = fragment.xtask.prepare.Clock.now()
+                if named_before_since.is_none() {
+                    os.warn("deploy: the Worker's deployments name the version before; asking again for ${minutes(UNCHANGED_LIMIT)}, as Cloudflare may list a new one late")
+                    named_before_since = .Some(at)
+                }
+                if at - (named_before_since ?? at) >= UNCHANGED_LIMIT {
+                    return unchanged(before, new)
+                }
+                fragment.xtask.prepare.Clock.sleep(PROBE_PAUSE)
+            }
+            .Err(e) => {
+                if fragment.xtask.prepare.Clock.now() - start + pause > OBSERVE_LIMIT {
+                    return Observed.Unknown("its deployments could not be read for ${minutes(OBSERVE_LIMIT)} ($e)")
+                }
+                os.warn("deploy: the Worker's deployments could not be read ($e); asking again in ${minutes(pause)}")
+                fragment.xtask.prepare.Clock.sleep(pause)
+                pause = std.num.min(pause * 2, FINISH_PAUSE_MAX)
+            }
+        }
+    }
+}
+
+/// Deployments that named the version before for `UNCHANGED_LIMIT`,
+/// believed only when the platform answers the release before at every
+/// object class (one with no probe route by `/healthz` naming it): never
+/// over its answering another release, or not answering. With no release
+/// before, nothing answers to say so; with the release before `new` (a
+/// commit deployed again, its id the same), no answer tells them apart.
+priv fn unchanged(before: Option<Live>, new: str) -> Observed needs { Rolls } {
+    let .Some(before) = before else {
+        return Observed.Unknown("its deployments name no Worker for ${minutes(UNCHANGED_LIMIT)}, and there is no release before for the platform to answer")
+    }
+    if before.release == new {
+        return Observed.Unknown("its deployments name the version before (${before.version}) for ${minutes(UNCHANGED_LIMIT)}, and the release before is $new too, so the platform's answer cannot tell them apart")
+    }
+    let answered = match (try Platform.probe()) {
+        .Ok(.Release(r)) => if r == before.release { return Observed.Unchanged } else { "every object class answers $r" },
+        .Ok(.NoRoute(.Some(r))) => if r == before.release { return Observed.Unchanged } else { "no /healthz/objects, and /healthz names $r" },
+        .Ok(.NoRoute(.None)) => "no /healthz/objects, and /healthz names no release",
+        .Ok(.Not(why)) => why.clone(),
+        .Err(e) => "$e",
+    }
+    Observed.Unknown("its deployments name the version before for ${minutes(UNCHANGED_LIMIT)}, and the platform does not answer ${before.release}: $answered")
+}
+
+/// The finish of a deploy whose Worker (`version`) is live, asked again
+/// with backoff until it is done or `FINISH_LIMIT` passes: the last
+/// failure then.
+priv fn finished(version: str) needs { Rolls } fails { base.Oops } {
+    let start = fragment.xtask.prepare.Clock.now()
+    let pause = FINISH_PAUSE_FIRST
+    loop {
+        match (try Platform.finish(version)) {
+            .Ok(_) => {
+                os.line("deploy: finished (version $version) after ${minutes(fragment.xtask.prepare.Clock.now() - start)}")
+                return
+            }
+            .Err(e) => {
+                if fragment.xtask.prepare.Clock.now() - start + pause > FINISH_LIMIT { fail e.clone() }
+                os.warn("deploy: finishing version $version failed ($e); asking again in ${minutes(pause)}")
+                fragment.xtask.prepare.Clock.sleep(pause)
+                pause = std.num.min(pause * 2, FINISH_PAUSE_MAX)
+            }
+        }
+    }
+}
+
+/// The platform probed until every object class answers `release`, for
+/// `VERIFY_LIMIT`: `Err` saying what it answered last, past it. A release
+/// with no probe route (`old`: one gone back to, from before it) is
+/// verified by `/healthz` naming it.
+priv fn verified(release: str, old: bool) -> Result<(), str> needs { Rolls } {
+    let start = fragment.xtask.prepare.Clock.now()
+    let said = start
+    loop {
+        let last = match (try Platform.probe()) {
+            .Ok(.Release(r)) => {
+                if r == release {
+                    os.line("deploy: every object class answers $release (${minutes(fragment.xtask.prepare.Clock.now() - start)} after the deploy)")
+                    return .Ok(())
+                }
+                "every object class answers $r, not $release"
+            }
+            .Ok(.NoRoute(named)) => {
+                if old && named == .Some(release.clone()) {
+                    os.line("deploy: the Worker answers $release, a release with no probe of its objects")
+                    return .Ok(())
+                }
+                "no /healthz/objects, and /healthz names ${named ?? "no release"}"
+            }
+            .Ok(.Not(why)) => why.clone(),
+            .Err(e) => "$e",
+        }
+        let waited = fragment.xtask.prepare.Clock.now() - start
+        if waited >= VERIFY_LIMIT {
+            return .Err("$release not answered by every object class after ${minutes(waited)} (the limit): $last")
+        }
+        if fragment.xtask.prepare.Clock.now() - said >= SAY_EVERY {
+            said = fragment.xtask.prepare.Clock.now()
+            os.line("deploy: waiting for every object class to answer $release (${minutes(waited)} of ${minutes(VERIFY_LIMIT)}): $last")
+        }
+        fragment.xtask.prepare.Clock.sleep(PROBE_PAUSE)
+    }
+}
+
+/// The admin Worker, deployed after the cell (deploy.rs; cell/src/admin.rs):
+/// its probe (`GET /healthz/admin`, through the cell, `probe`) asked until
+/// it answers `release` at every object class, for `VERIFY_LIMIT`, or why
+/// not. Nothing is rolled back for it: only the operators' routes wait on it.
+pub fn admin_verified(probe: || -> Result<Probed, base.Oops>, release: str) -> Result<(), str> needs { fragment.xtask.prepare.Clock, task.All } {
+    let start = fragment.xtask.prepare.Clock.now()
+    // bounded: VERIFY_LIMIT, a PROBE_PAUSE between asks
+    loop {
+        let last = match probe() {
+            .Ok(.Release(r)) => {
+                if r == release {
+                    os.line("deploy: the admin Worker answers $release at every object class (${minutes(fragment.xtask.prepare.Clock.now() - start)} after its deploy)")
+                    return .Ok(())
+                }
+                "it answers $r"
+            }
+            .Ok(.Not(why)) => why.clone(),
+            .Ok(.NoRoute(_)) => "the platform has no /healthz/admin",
+            .Err(e) => "$e",
+        }
+        let waited = fragment.xtask.prepare.Clock.now() - start
+        if waited >= VERIFY_LIMIT {
+            return .Err("it did not answer $release at every object class after ${minutes(waited)} (the limit): $last")
+        }
+        fragment.xtask.prepare.Clock.sleep(PROBE_PAUSE)
+    }
+}
+
+/// The release `before` deployed again, after `why`, when it may be: the
+/// outcome either way.
+priv fn back(before: Option<Live>, schema: str, rollback: Result<(), str>, why: str) -> Outcome needs { Rolls } {
+    let before = match eligible(before, schema, rollback) {
+        .Ok(b) => b.clone(),
+        .Err(cannot) => return Outcome.Stuck("$why; and $cannot"),
+    }
+    os.warn("deploy: $why; rolling back to ${before.release} (version ${before.version})")
+    if (try Platform.rollback(before)) is .Err(e) {
+        return Outcome.Stuck("$why; and the rollback to ${before.release} failed: $e")
+    }
+    match verified(before.release, true) {
+        .Ok(_) => Outcome.RolledBack { to: before.release.clone(), why: "$why" },
+        .Err(also) => Outcome.Stuck("$why; and after the rollback, $also"),
+    }
+}
+
+/// The release `before`, which may come back by this deploy's or a
+/// person's hand (a stuck outcome's advice), or why it may not: when there
+/// is none, when the deploy changed what it cannot take back (`rollback`),
+/// or when its schema is not this release's or unknown.
+priv fn eligible(before: Option<Live>, schema: str, rollback: Result<(), str>) -> Result<Live, str> {
+    let .Some(before) = before else {
+        return .Err("there is no release before to go back to (the Worker's first deploy)")
+    }
+    if rollback is .Err(cannot) {
+        return .Err("it is not rolled back to ${before.release}: $cannot (forward only: fix it forward)")
+    }
+    match before.schema {
+        .Some(s) => if s == schema { .Ok(before.clone()) } else { .Err("it is not rolled back: its schema ($schema) is not ${before.release}'s ($s), whose code an object that ran the newer steps refuses (forward only: fix it forward)") },
+        .None => .Err("it is not rolled back: ${before.release} names no schema, so whether its code takes these objects is unknown (forward only: fix it forward)"),
+    }
+}
+
+/// What a failed `wrangler deploy` said, for the outcome.
+priv fn said(w: Wrangled) -> str {
+    match w {
+        .Done => "done",
+        .PushTimedOut => "an image's push to the registry timed out, three times",
+        .SettingsUnapplied(why) | .Failed(why) => why.clone(),
+    }
+}
+
+/// A length as people read it: `2m05s`, `40s`.
+priv fn minutes(d: u64) -> str {
+    let s = d / 1_000_000_000
+    if s < 60 { "${s}s" } else { "${s / 60}m${base.fmt(s % 60, "02")}s" }
+}
+
+/// `/healthz/objects`' answer read (cell/src/routed.rs, `objects`): its
+/// status, its JSON, and the release `/healthz` names (`x-fragment-deploy`).
+pub fn probe_of(status: u16, body: std.json.Value, named: Option<str>) -> Probed {
+    match status {
+        404 => Probed.NoRoute(named.clone()),
+        200 => {
+            let r = js.at(body, "release").as_str()
+            if r is .Some(x) && r == named { return Probed.Release(x.clone()) }
+            Probed.Not("the probe names ${r ?? "no release"} and the Worker ${named ?? "no release"}")
+        }
+        _ => {
+            let not: Vec<str> = []
+            for (class, v) in (js.object(js.at(body, "objects")) ?? sorted.Map.new()).pairs() {
+                if js.object(v) is .Some(o) && o.contains("release") { continue }
+                not.push(if js.at(v, "refusedBy").as_str() is .Some(by) {
+                    "$class runs $by"
+                } else if js.at(v, "error").as_str() is .Some(e) {
+                    "$class: $e"
+                } else {
+                    "$class: ${v.encode()}"
+                })
+            }
+            if not.is_empty() { Probed.Not("the probe answered $status") } else { Probed.Not(std.text.join(not, ", ")) }
+        }
+    }
+}

@@ -1,0 +1,296 @@
+/// An answer in its pieces: sentences, clauses, bullets, and what stands under what.
+namespace fragment.bench_memory.grade
+
+/// Splits text into coarse sentence/line segments on `.`/`!`/`?` (even when followed by
+/// closing emphasis/quotes/brackets or tabs) so entity-fact proximity and `forbid_unless`
+/// operate locally rather than across unrelated paragraphs. Preserves whole-token abbreviations
+/// (`Co.`, `Nov.`, `Oct.`, ...) and numbered list markers (`1. `) without suffix-matching
+/// normal words like `systems.`, `host.`, or `test.`.
+priv fn split_segments(text: str) -> Vec<str> {
+    let abbrevs: [str; 28] = [
+        "co.", "inc.", "ltd.", "corp.", "nov.", "oct.", "dec.", "jan.", "feb.", "mar.", "apr.",
+        "jun.", "jul.", "aug.", "sep.", "sept.", "dr.", "mr.", "mrs.", "ms.", "st.", "vs.",
+        "e.g.", "i.e.", "etc.", "rev.", "approx.", "no.",
+    ]
+    let out = []
+    for line in std.text.lines(text) {
+        let trimmed = base.trim(line)
+        if trimmed.is_empty() {
+            continue
+        }
+        let start = 0u64
+        let bytes = std.bytes.of_str(trimmed)
+        let i = 0u64
+        while i + 1 < bytes.len() {
+            if (bytes[i] is '.' | '!' | '?') {
+                let end = i
+                while end + 1 < bytes.len() && is_closer(bytes[end + 1]) {
+                    end += 1
+                }
+                if end + 1 < bytes.len() && (bytes[end + 1] == ' ' || bytes[end + 1] == '\t') {
+                    let skip = false
+                    if bytes[i] == '.' {
+                        // Whole-token check on the token ending at `.` (before any closing wrappers).
+                        let seg_prefix = trimmed[start..=i]
+                        let last_token = base.lower(past_all(seq.last(base.words(seg_prefix)) ?? "", "([\"'*_`~"))
+                        if seq.has(abbrevs, last_token) {
+                            skip = true
+                        }
+                        // Do not split numbered list prefix like `1. Open P0`.
+                        if all_digits(trimmed[start..i]) {
+                            skip = true
+                        }
+                    }
+                    if !skip {
+                        let seg = base.trim(trimmed[start..=end])
+                        if !seg.is_empty() {
+                            out.push(seg)
+                        }
+                        start = end + 2
+                        i = end + 2
+                        continue
+                    }
+                }
+            }
+            i += 1
+        }
+        let tail = base.trim(trimmed[start..])
+        if !tail.is_empty() {
+            out.push(tail)
+        }
+    }
+    out
+}
+
+/// Returns ATX heading depth (`1..=6`) if `line` starts with `#` heading markers.
+priv fn atx_heading_level(trimmed: str) -> Option<u64> {
+    let hashes = run_of(trimmed, '#')
+    if (hashes >= 1 && hashes <= 6) && trimmed.len() > hashes {
+        .Some(hashes)
+    } else {
+        .None
+    }
+}
+
+/// Returns true if `line` is a bold-only or short colon-terminated pseudo-heading (NOT a bullet/ATX heading).
+priv fn is_pseudo_heading(trimmed: str) -> bool {
+    if trimmed.is_empty() || is_bullet_line(trimmed) || atx_heading_level(trimmed).is_some() {
+        return false
+    }
+    (trimmed.starts_with("**") && trimmed.ends_with("**") && trimmed.len() > 4)
+        || (trimmed.ends_with(":") && trimmed.len() <= 80)
+}
+
+priv fn is_bullet_line(trimmed: str) -> bool {
+    trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("• ")
+        || strip_numbered_bullet(trimmed).is_some()
+}
+
+/// Emits `(parent_clean, child_clean)` pairs for:
+/// 1. ATX `#` headings -> all lines under them across blank lines (loose lists, multi-paragraph
+///    sections) until the next ATX heading of the same or higher level.
+/// 2. Bold / colon pseudo-headings -> lines under them, surviving blank lines within loose lists
+///    and resetting on a new heading or on a non-bullet paragraph after a blank line.
+/// 3. Parent bullet items -> strictly more-indented sub-bullet lines under them.
+///
+/// NEVER pairs sibling list items with each other!
+priv fn parent_child_pairs(text: str) -> Vec<(str, str)> {
+    let out = []
+    let atx_stack: Vec<(u64, str)> = []
+    let pseudo_heading: Option<(str, bool)> = .None
+    let bullet_stack: Vec<(u64, str)> = []
+    let saw_blank = false
+
+    for raw in std.text.lines(text) {
+        let trimmed = base.trim(raw)
+        if trimmed.is_empty() {
+            saw_blank = true
+            continue
+        }
+        if atx_heading_level(trimmed) is .Some(level) {
+            while (seq.last(atx_stack) is .Some((l, _)) && l >= level) {
+                let _ = try atx_stack.pop()
+            }
+            atx_stack.push((level, trimmed))
+            pseudo_heading = .None
+            bullet_stack.clear()
+            saw_blank = false
+            continue
+        }
+        if is_pseudo_heading(trimmed) {
+            pseudo_heading = .Some((trimmed, false))
+            bullet_stack.clear()
+            saw_blank = false
+            continue
+        }
+        if is_bullet_line(trimmed) {
+            let indent = indent_of(raw)
+            while (seq.last(bullet_stack) is .Some((pi, _)) && pi >= indent) {
+                let _ = try bullet_stack.pop()
+            }
+            if seq.last(bullet_stack) is .Some((_, parent_bullet)) {
+                out.push((fragment.bench_memory.fixture.strip_markdown_inline(parent_bullet), fragment.bench_memory.fixture.strip_markdown_inline(trimmed)))
+            }
+            if !atx_stack.is_empty() {
+                let path: Vec<str> = atx_stack.map({ pair => pair.1.clone() })
+                if pseudo_heading is .Some((ph, _)) {
+                    path.push(ph.clone())
+                }
+                out.push((fragment.bench_memory.fixture.strip_markdown_inline(std.text.join(path, " / ")), fragment.bench_memory.fixture.strip_markdown_inline(trimmed)))
+            }
+            if pseudo_heading.clone() is .Some((ph, _)) {
+                pseudo_heading = .Some((ph.clone(), true))
+                out.push((fragment.bench_memory.fixture.strip_markdown_inline(ph), fragment.bench_memory.fixture.strip_markdown_inline(trimmed)))
+            }
+            bullet_stack.push((indent, trimmed))
+            saw_blank = false
+            continue
+        }
+        // Non-heading, non-bullet prose line.
+        if saw_blank {
+            if pseudo_heading is .Some((_, true)) {
+                pseudo_heading = .None
+            }
+            bullet_stack.clear()
+        } else {
+            bullet_stack.clear()
+        }
+        if !atx_stack.is_empty() {
+            let path: Vec<str> = atx_stack.map({ pair => pair.1.clone() })
+            if pseudo_heading is .Some((ph, _)) {
+                path.push(ph.clone())
+            }
+            out.push((fragment.bench_memory.fixture.strip_markdown_inline(std.text.join(path, " / ")), fragment.bench_memory.fixture.strip_markdown_inline(trimmed)))
+        }
+        if pseudo_heading.clone() is .Some((ph, _)) {
+            pseudo_heading = .Some((ph.clone(), true))
+            out.push((fragment.bench_memory.fixture.strip_markdown_inline(ph), fragment.bench_memory.fixture.strip_markdown_inline(trimmed)))
+        }
+        saw_blank = false
+    }
+    out
+}
+
+/// Strips inline Markdown emphasis/code markers on each line while preserving leading `* `
+/// bullet markers so section-order checks recognize asterisk lists (`* Open P0/P1 Blockers`).
+priv fn strip_inline_markdown_preserving_bullets(text: str) -> str {
+    std.text.join(std.text.lines(text).map({ line =>
+        let trimmed = base.trim_left(line)
+        let lead_ws = line[..line.len() - trimmed.len()]
+        if past(trimmed, ["* "]) is .Some(rest) {
+            "$lead_ws* ${fragment.bench_memory.fixture.strip_markdown_inline(rest)}"
+        } else {
+            fragment.bench_memory.fixture.strip_markdown_inline(line)
+        }
+    }), "\n")
+}
+
+/// Blank-line-separated paragraphs with inline markdown stripped (used only for multi-entity cases).
+priv fn clean_paragraphs(text: str) -> Vec<str> {
+    let out = []
+    let cur: Vec<str> = []
+    for raw in std.text.lines(text) {
+        let t = base.trim(raw)
+        if t.is_empty() {
+            if !cur.is_empty() {
+                out.push(fragment.bench_memory.fixture.strip_markdown_inline(std.text.join(cur, " ")))
+                cur.clear()
+            }
+        } else {
+            cur.push(t)
+        }
+    }
+    if !cur.is_empty() {
+        out.push(fragment.bench_memory.fixture.strip_markdown_inline(std.text.join(cur, " ")))
+    }
+    out
+}
+
+/// The anaphor pairs of one paragraph, whose lines are taken.
+priv fn flush(mut lines: Vec<str>, anaphor_re: fragment.formats.regex.Regex, mut out: Vec<(str, str)>) {
+    if !lines.is_empty() {
+        let para = std.text.join(lines, " ")
+        let sents = split_segments(para).map({ s => fragment.bench_memory.fixture.strip_markdown_inline(s) })
+        for win in seq.windows(sents, 2) {
+            if anaphor_re.is_match(base.trim(win[1])) {
+                out.push((win[0].clone(), win[1].clone()))
+            }
+        }
+        lines.clear()
+    }
+}
+
+/// Splits blank-line-separated paragraphs into adjacent clean sentence pairs `(sent_i, sent_i+1)`
+/// where `sent_i+1` begins with a strict subject anaphor (`It is/was/has`, `He/She/They is/was/has`,
+/// `This/That is/was`) rather than possessives like `Its metrics sidecar...`.
+priv fn adjacent_anaphor_sentences(text: str) -> Vec<(str, str)> fails { base.Oops } {
+    let anaphor_re =
+        compile_ci(r"^(?:(?:it|he|she|they)\s+(?:is|was|are|were|has|had)|(?:this|that)\s+(?:is|was))\b")?
+    let out: Vec<(str, str)> = []
+    let para_lines: Vec<str> = []
+    for raw in std.text.lines(text) {
+        let t = base.trim(raw)
+        if t.is_empty() || atx_heading_level(t).is_some() || is_pseudo_heading(t) || is_bullet_line(t) {
+            flush(mut para_lines, anaphor_re, mut out)
+        } else {
+            para_lines.push(t)
+        }
+    }
+    flush(mut para_lines, anaphor_re, mut out)
+    out
+}
+
+/// Byte spans of clause chunks split on `;`, `, `, ` / `, `&`, parentheses, and conjunctions.
+priv fn clause_spans(clean_seg: str) -> Vec<(u64, u64)> fails { base.Oops } {
+    // Require whitespace after `,` so numeric thousands separators like `1,500` are never split!
+    let sep = compile_ci(r"(?:;|,\s+|\s+/\s+|\s*&\s*|[()]|\b(?:and|but|while|whereas|vs\.?|versus|or)\b)")?
+    let spans = []
+    let start = 0u64
+    for m in sep.find_iter(clean_seg) {
+        if !base.trim(clean_seg[start..m.start]).is_empty() {
+            spans.push((start, m.start))
+        }
+        start = m.end
+    }
+    if !base.trim(clean_seg[start..]).is_empty() {
+        spans.push((start, clean_seg.len()))
+    }
+    spans
+}
+
+/// Returns true if `other_re` matches at least one span in `text` that is NOT strictly contained
+/// within a longer match of `self_re` (resolves overlapping entities like `Enterprise` vs `Enterprise Plus`).
+priv fn has_non_overlapping_match(text: str, self_re: fragment.formats.regex.Regex, other_re: fragment.formats.regex.Regex) -> bool {
+    let self_spans: Vec<(u64, u64)> = self_re.find_iter(text).map({ m => (m.start, m.end) })
+    other_re.find_iter(text).any({ om =>
+        let (os, oe) = (om.start, om.end)
+        !self_spans
+            .any({ pair => let (ss, se) = pair; os >= ss && oe <= se && (oe - os) < (se - ss) })
+    })
+}
+
+/// Extracts bullet content lines (`- `, `* `, `• `, or `1. `) with the marker stripped.
+pub fn extract_bullets(answer: str) -> Vec<str> {
+    seq.filter_map(std.text.lines(answer), { raw =>
+        let line = base.trim_left(raw)
+        match past(line, ["- ", "* ", "• "]) {
+            .Some(rest) => .Some(base.trim_left(rest)),
+            .None => strip_numbered_bullet(line),
+        }
+    })
+}
+
+priv fn strip_numbered_bullet(line: str) -> Option<str> {
+    let bytes = std.bytes.of_str(line)
+    let i = 0u64
+    while i < bytes.len() && is_digit(bytes[i]) {
+        i += 1
+    }
+    if i > 0 && i + 1 < bytes.len() && bytes[i] == '.' && bytes[i + 1] == ' ' {
+        .Some(base.trim_left(line[i + 2..]))
+    } else {
+        .None
+    }
+}

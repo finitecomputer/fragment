@@ -1,0 +1,136 @@
+/// The box's run: its wait for the engine, and its public inbox.
+namespace fragment.box.stack
+
+/// Goal: a start waits, bounded, for an engine that does not answer
+/// yet, and goes on once it does; one that answers is not waited for,
+/// and one that never does is waited for no longer than the bound, its
+/// last words said.
+test "a start waits for the engine to answer" {
+    provide { task.Host } {
+        let t0 = os.Instant.now()
+        let e = why(try until_answers(600_000_000, { => .Err(base.oops("connect engine.sock: No such file or directory")) }))
+        let waited = t0.elapsed()
+        holds(waited >= 600_000_000 && waited < os.secs(3), base.short_time(waited))
+        holds(e.contains("did not answer within") && e.contains("No such file"), e)
+        let asked = std.sync.Atomic.new(0u64)
+        let t0 = os.Instant.now()
+        until_answers(os.secs(10), { => third_time(asked) })?
+        assert asked.load(.SeqCst) == 3 && t0.elapsed() < os.secs(3)
+        let t0 = os.Instant.now()
+        until_answers(os.secs(10), { => .Ok(()) })?
+        assert t0.elapsed() < 50_000_000
+    }
+}
+
+/// An engine that answers when it is asked for the third time.
+priv fn third_time(asked: std.sync.Atomic<u64>) -> Result<(), base.Oops> {
+    if asked.fetch_add(1, .SeqCst) + 1 >= 3 { .Ok(()) } else { .Err(base.oops("connect engine.sock: Permission denied")) }
+}
+
+/// A stand-in for the node's front door: what each caller sent, kept, and
+/// an answer to it. Ends when its scope is cancelled.
+priv fn front_door(front: net.Listener, seen: chan.Queue<str>) needs { task.All } {
+    while front.accept() is .Some(came) {
+        let conn = base.sure(move came, "a caller")
+        let buf = Vec.zeroed_u8(8192)
+        let n = base.sure((try conn.read(mut buf)), "what it sent")
+        let _ = seen.send(std.text.from_utf8_lossy(buf[0..n]))
+        base.sure((try conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\n\r\n{\"ok\":true}")), "answer it")
+        conn.close()
+    }
+}
+
+/// What the inbox at `socket` answers a delivery.
+priv fn delivered(socket: str) -> str needs { task.All } {
+    let c = base.sure((try net.connect_unix(socket)), "reach the inbox")
+    let said: Vec<u8> = []
+    base.sure((try c.write_all(b"POST /api/f/hooks--k3x9/inbox?t=ab12 HTTP/1.1\r\nx-forwarded-for: 203.0.113.7\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}")), "send it")
+    let buf = Vec.zeroed_u8(4096)
+    while true {
+        let n = base.sure((try c.read(mut buf)), "its answer")
+        if n == 0 { break }
+        said.push_bytes(buf[0..n])
+    }
+    c.close()
+    std.text.from_utf8_lossy(said)
+}
+
+/// The one inbox `config` turns on.
+priv fn the_inbox(stack: fragment.devstack.Stack, config: fragment.box.config.Config, state: State) -> fragment.devstack.public_inbox.PublicInbox needs { task.All } {
+    let all = base.sure((try public_inbox(stack, config, state)), "the inbox starts")
+    let one = base.sure((try all.pop()), "an inbox")
+    Vec.drain_with(move all, { move i => i.free() })
+    move one
+}
+
+/// A first run's inbox, a second start beside it, and what a crash leaves.
+priv fn first_round(stack: fragment.devstack.Stack, on: fragment.box.config.Config, state: State, seen: chan.Queue<str>) needs { task.All } {
+    let inbox = the_inbox(stack, on, state)
+    holds(inbox.socket() == state.public_inbox(), "on the state's socket")
+    let out = delivered(inbox.socket())
+    holds(out.starts_with("HTTP/1.1 200 OK") && out.ends_with("{\"ok\":true}"), out)
+    let req = seen.recv_within(os.secs(5)) ?? "nothing reached the front door"
+    holds(req.starts_with("POST /api/f/hooks--k3x9/inbox HTTP/1.1") && req.contains("x-fragment-inbox-token: ab12\r\n"), "the token in its header alone: $req")
+    holds(req.contains("host: chat.example.net\r\n") && req.contains("cf-connecting-ip: 203.0.113.7\r\n"), req)
+    // a second start while it serves is refused, and leaves it be
+    match move (try public_inbox(stack, on, state)) {
+        .Ok(second) => {
+            Vec.drain_with(move second, { move i => i.free() })
+            base.broken<()>("a second start took a serving inbox's socket")
+        }
+        .Err(_) => {}
+    }
+    holds(delivered(inbox.socket()).starts_with("HTTP/1.1 200 OK"), "it serves on")
+    // a crash: its socket stays, answering no one
+    inbox.free()
+    base.sure((try net.listen_unix(state.public_inbox())), "a socket nobody serves").close()
+    let left = try files.symlink_metadata(state.public_inbox())
+    holds(left.is_ok(), "a crash leaves its socket")
+}
+
+/// Goal: a box takes nothing from outside its tailnet unless its config
+/// names a public inbox; with one, the proxy listens on the state
+/// directory's socket, alone in front of the platform's port, and a
+/// delivery reaches it under the platform's own name, from the sender
+/// tailscaled named. A second start while it serves is refused, and it
+/// serves on. Restart: a start after a crash takes the socket it left.
+test "the public inbox is off unless named" {
+    provide { task.Host } {
+        let root = scratch()
+        let off = a_config(root)
+        let state = State { root: off.state_dir.clone() }
+        state.prepare(a_release(root))?
+        staged({ stack => inbox_case(stack, off, state) })
+        files.remove_dir_all(root)?
+    }
+}
+
+priv fn inbox_case(stack: fragment.devstack.Stack, off: fragment.box.config.Config, state: State) -> Result<(), base.Oops> needs { task.All } {
+    let none = base.sure((try public_inbox(stack, off, state)), "no inbox is no failure")
+    holds(none.is_empty(), "off: none")
+    Vec.drain_with(move none, { move i => i.free() })
+    holds(!files.exists(state.public_inbox()), "off: no socket")
+    holds(check_line(off).contains("off"), check_line(off))
+    let front = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a front door")
+    let port = base.sure((try front.port()), "its port")
+    let seen: chan.Queue<str> = chan.Queue.new(16)
+    let on = off.clone()
+    on.public_inbox = .Some(fragment.box.config.PublicInbox { url: "https://inbox.tailnet.ts.net" })
+    on.ports.platform = port
+    scope {
+        let door = fork { front_door(front, seen) }
+        first_round(stack, on, state, seen)
+        // a start after a crash takes the socket it left
+        let inbox = the_inbox(stack, on, state)
+        holds(inbox.socket() == state.public_inbox(), "on the state's socket")
+        holds(delivered(inbox.socket()).starts_with("HTTP/1.1 200 OK"), "it serves again")
+        inbox.free()
+        holds(!files.exists(state.public_inbox()), "a stop removes it")
+        std.tasks.scope_token().cancel()
+        let _ = std.tasks.Task.join(move door)
+    }
+    front.close()
+    seen.free()
+    holds(check_line(on).contains("public inbox at https://inbox.tailnet.ts.net"), check_line(on))
+    .Ok(())
+}

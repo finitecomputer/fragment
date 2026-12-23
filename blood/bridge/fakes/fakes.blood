@@ -1,0 +1,342 @@
+/// What the three programs that stand for the coding agents' CLIs share
+/// (`fake_claude`, `fake_codex`, `fake_agy`: each a `main` of its own, which
+/// the tests build with `blood build`: tests/support/built_tests.blood):
+/// their input and output, the recordings' files, and passing a real CLI's
+/// lines through while they are written down. (In Rust each of the three
+/// holds a copy of these.) They are no part of the bridge: nothing of it
+/// calls them, and they are here because `blood build` makes no program of
+/// a file under `tests/`.
+namespace fragment.bridge.tests.support.fakes
+
+/// `args[i]`, or nothing where there is none.
+pub fn nth(args: [str], i: u64) -> str {
+    if i < args.len() { args[i].clone() } else { "" }
+}
+
+/// Its own path, through its launcher's link.
+pub fn exe() -> str needs { bridge.All } {
+    let link = std.os.self_path() catch { _ => base.broken("its own path") }
+    base.sure((try files.canonicalize(link)), "its own path")
+}
+
+/// What is beside its executable by that name.
+pub fn beside(name: str) -> str needs { bridge.All } {
+    paths.with_file_name(exe(), name)
+}
+
+/// Its config: `<its name>.json` beside it.
+pub fn config(name: str) -> std.json.Value needs { bridge.All } {
+    base.sure((try js.parse(base.sure((try files.read_to_string(beside(name))), "$name beside it"))), "JSON")
+}
+
+/// A pause its config asks for (`key`, in milliseconds): a slow step of the
+/// real one's, for the bridge's tests to cut it in.
+pub fn pause(cfg: std.json.Value, key: str) needs { bridge.All } {
+    if (try js.read<u64>(js.at(cfg, key))) is .Ok(ms) {
+        let _ = task.sleep(os.ms(ms))
+    }
+}
+
+/// Its input: what was read ahead, then its stdin.
+pub struct Input {
+    pub buffered: Vec<str> = [],
+    /// Read off its stdin and not a whole line yet.
+    priv left: Vec<u8> = [],
+    priv ended: bool = false,
+}
+
+pub fn Input.new() -> Input {
+    Input {}
+}
+
+/// Its stdin's next line, without its end; `.None` once its input closed.
+pub fn Input.read(mut me: Input) -> Option<str> needs { bridge.All } {
+    // bounded by its input
+    loop {
+        if me.left.find_index({ b => b == '\n' }) is .Some(at) {
+            let line = me.left[..at].to_vec()
+            me.left = me.left[at + 1..].to_vec()
+            return (try std.text.from_utf8(line)).ok()
+        }
+        if me.ended {
+            if me.left.is_empty() {
+                return .None
+            }
+            let line = std.mem.replace(mut me.left, [])
+            return (try std.text.from_utf8(line)).ok()
+        }
+        let more = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut more) catch { _ => 0 }
+        if n == 0 {
+            me.ended = true
+        } else {
+            me.left.append_cloned(std.bytes.Bytes.into_vec(more))
+        }
+    }
+}
+
+/// The next line, read ahead or not, as it is heard.
+pub fn Input.next(mut me: Input) -> Option<str> needs { bridge.All } {
+    let line = if me.buffered.is_empty() {
+        me.read() ?? return .None
+    } else {
+        base.sure((try me.buffered.remove(0)), "one is there")
+    }
+    heard(line)
+    .Some(line)
+}
+
+/// A line it was given, appended to `heard.jsonl` beside it.
+pub fn heard(line: str) needs { bridge.All } {
+    let f = base.sure((try files.Open { create: true, append: true, ..files.how() }.open(beside("heard.jsonl"))), "heard.jsonl")
+    let done = try f.write_all(std.bytes.of_str("$line\n"))
+    f.close()
+    base.sure(done, "written")
+}
+
+/// Words on its stdout, at once.
+pub fn out(text: str) needs { bridge.All } {
+    base.sure((try std.sys.Stdio.write_out(text)), "written")
+}
+
+/// A line of its wire.
+pub fn say(v: std.json.Value) needs { bridge.All } {
+    out("${js.raw_of(v)}\n")
+}
+
+/// The next `<n>.jsonl` in `dir` no process has taken (made empty, so the
+/// next process takes the one after).
+pub fn next_file(dir: str, taken: str) -> (u64, str) needs { bridge.All } {
+    base.sure((try files.create_dir_all(dir)), "its directory")
+    // bounded by the recordings a test makes: a handful
+    let n = 0u64
+    loop {
+        match move (try files.Open { write: true, create_new: true, ..files.how() }.open(paths.join(dir, "$n.$taken"))) {
+            .Ok(f) => {
+                f.close()
+                return (n, paths.join(dir, "$n.jsonl"))
+            }
+            .Err(_) => n += 1,
+        }
+    }
+}
+
+/// A recording's lines, as they were written.
+pub fn recorded(who: str, path: str) -> Vec<std.json.Value> needs { bridge.All } {
+    let text = files.read_to_string(path) catch { e => base.broken("$who: $path: $e") }
+    seq.map(text.lines(), { l => base.sure((try js.parse(l)), "a recorded line") })
+}
+
+/// Its working directory.
+pub fn cwd() -> str needs { bridge.All } {
+    base.sure((try files.canonicalize(".")), "a working directory")
+}
+
+/// `text` without the machine it was said on: its working directory (where
+/// its tools ran) the image's, `/data/work/<agent>`; each of `homes` `~`;
+/// and `user`, as a word, `user`.
+pub fn unnamed(text: str, homes: [str], home: str) -> str needs { bridge.All } {
+    let here = cwd()
+    let said = text.replace(here, "/data/work/${paths.file_name(here) ?? ""}")
+    for home in homes {
+        if !home.is_empty() {
+            said = said.replace(home, "~")
+        }
+    }
+    let user = paths.file_name(home) ?? ""
+    if user.len() >= 3 { whole_word(said, user, "user") } else { said }
+}
+
+/// `text` with each `word` that stands alone (no letter, digit, `_` or `-`
+/// either side) as `with`.
+pub fn whole_word(text: str, word: str, with: str) -> str {
+    let out = ""
+    let rest = text.clone()
+    // bounded by `text`: each pass moves past one match
+    while (try rest.find(word)) is .Ok(i) {
+        let (before, after) = (seq.last(seq.chars(rest[..i])), seq.last(seq.first_of(seq.chars(rest[i + word.len()..]), 1)))
+        out.push(rest[..i])
+        out.push(if part(before) || part(after) { word } else { with })
+        rest = rest[i + word.len()..].clone()
+    }
+    out.push(rest)
+    out
+}
+
+priv fn part(c: Option<std.text.Char>) -> bool {
+    c is .Some(c) && (std.text.is_alphanumeric(c) || c == '_' || c == '-')
+}
+
+/// What kind of line a message of a JSON-RPC wire is (Codex's and
+/// Antigravity's), as the replay matches them: a request or notification by
+/// its method, an answer to one as such.
+pub fn kind(v: std.json.Value) -> str {
+    match js.at(v, "method") {
+        .Str { value } => value.clone(),
+        _ => if js.members(v).any({ m => m.0 == "error" }) { "error" } else { "result" },
+    }
+}
+
+/// Plays a recording of a JSON-RPC wire back, to its end.
+pub fn replay(who: str, script: str, mut input: Input) needs { bridge.All } {
+    let (n, path) = next_file(script, "played")
+    for l in recorded(who, path) {
+        let (what, v) = line_of(l)
+        match what {
+            "in" => {
+                let .Some(line) = input.next() else {
+                    os.exit<()>(0)
+                    return
+                }
+                let got = (try js.parse(line)).ok() ?? std.json.Value.Null
+                if kind(got) != kind(v) {
+                    os.warn("$who: recording $n expected `${kind(v)}`, got `${kind(got)}`")
+                    os.exit<()>(3)
+                }
+            }
+            "out" => say(v),
+            // a composed script's pause: the CLI slow to answer
+            "sleep_ms" => pause(l, "sleep_ms"),
+            "exit" => os.exit<()>(code_of(v)),
+            _ => {}
+        }
+    }
+    // as the real one: on until its input closes
+    // bounded by its input
+    while input.next().is_some() {}
+}
+
+/// Which of a recording's lines it is, and what it holds.
+pub fn line_of(l: std.json.Value) -> (str, std.json.Value) {
+    for (key, v) in js.members(l) {
+        if seq.has(["in", "out", "sleep_ms", "exit"], key) {
+            return (key.clone(), v.clone())
+        }
+    }
+    ("", .Null)
+}
+
+/// The exit code a recording's last line holds.
+pub fn code_of(v: std.json.Value) -> u8 {
+    let code = (try js.read<i64>(v)).ok() ?? 0
+    (try ints.u8(((try ints.i32(code)).ok() ?? 1) & 255)).ok() ?? 1
+}
+
+/// Whose lines are being recorded.
+@derive(Copy)
+pub enum Who { Claude, Codex, Agy }
+
+/// A real CLI's life while it is recorded: its input and its output passed
+/// on unchanged, each line written down in the order it came, as `{"in"}`
+/// and `{"out"}` lines after its `{"args"}`, then its `{"exit"}`. Ends this
+/// process with its code.
+pub fn records(who: Who, move cmd: proc.Command, path: str, args: [str], move input: Input) needs { bridge.All } {
+    base.sure((try files.write(path, b"")), "its recording")
+    put(path, "args", js.of(args.to_vec()))
+    // the real one dies with its recorder, as a computer's processes do all
+    // at once (the crash scenario kills the recorder)
+    // (Linux's: elsewhere a recording's crash leaves the real one to exit
+    // on its closed input.)
+    let kid = base.sure((try child.start(cmd.dies_with_parent(), child.How { stdin: true, stdout: true })), "the real one starts")
+    // a pipe is one task's: each finds its own here
+    let (to, from) = (chan.Queue.new<child.Pipe>(1), chan.Queue.new<child.Pipe>(1))
+    match move kid.take_stdin() {
+        .Some(p) => if to.put(move p) is .Some(p) { p.close() },
+        .None => {}
+    }
+    match move kid.take_stdout() {
+        .Some(p) => if from.put(move p) is .Some(p) { p.close() },
+        .None => {}
+    }
+    scope {
+        let down = fork {
+            match move to.recv() {
+                .Some(p) => {
+                    passes_in(who, p, path, input)
+                    p.close()
+                }
+                .None => {}
+            }
+        }
+        let up = fork {
+            match move from.recv() {
+                .Some(p) => passes_out(who, move p, path),
+                .None => {}
+            }
+        }
+        let status = base.must(kid.wait(), "the real one ends")
+        std.tasks.Task.join_ok(move up)
+        let code = status.code() ?? 1
+        put(path, "exit", js.of(code))
+        os.exit<()>((try ints.u8(code & 255)).ok() ?? 1)
+        std.tasks.Task.join_ok(move down)
+    }
+    kid.free()
+    to.free_with({ move p => p.close() })
+    from.free_with({ move p => p.close() })
+}
+
+/// What the bridge says to it, until the bridge closes its input.
+priv fn passes_in(who: Who, to: child.Pipe, path: str, input: Input) needs { bridge.All } {
+    let input = input.clone()
+    let model = Option<str>.None
+    // bounded by its input: ends when the bridge closes it
+    while input.next() is .Some(line) {
+        match (try js.parse(line)) {
+            .Ok(v) => {
+                let refused = match who {
+                    .Claude => Option<str>.None,
+                    .Codex => fragment.bridge.tests.support.fake_codex.refused(v, line),
+                    .Agy => fragment.bridge.tests.support.fake_agy.refused(v, mut model),
+                }
+                if refused is .Some(why) {
+                    os.warn(why)
+                    os.exit<()>(3)
+                }
+                put(path, "in", scrub(who, v))
+            }
+            .Err(_) => if who is .Codex || who is .Agy { continue },
+        }
+        if (try to.write_all(std.bytes.of_str("$line\n"))).is_err() {
+            return
+        }
+    }
+}
+
+/// What it says to the bridge, until its output ends.
+priv fn passes_out(who: Who, move from: child.Pipe, path: str) needs { bridge.All } {
+    let lines = from.lines()
+    // bounded by the real one's output
+    loop {
+        let .Some(line) = lines.next(std.u64.MAX) else { break }
+        if (try js.parse(line)) is .Ok(v) {
+            let kept = match who {
+                .Claude => js.word(v, "type") != "rate_limit_event",
+                .Codex => !fragment.bridge.tests.support.fake_codex.unwritten(v),
+                .Agy => !fragment.bridge.tests.support.fake_agy.unwritten(v),
+            }
+            if kept {
+                put(path, "out", scrub(who, v))
+            }
+        }
+        if (try std.sys.Stdio.write_out("$line\n")).is_err() { break }
+    }
+    lines.close()
+}
+
+priv fn scrub(who: Who, v: std.json.Value) -> std.json.Value needs { bridge.All } {
+    match who {
+        .Claude => fragment.bridge.tests.support.fake_claude.scrub(v),
+        .Codex => fragment.bridge.tests.support.fake_codex.scrub(v),
+        .Agy => fragment.bridge.tests.support.fake_agy.scrub(v),
+    }
+}
+
+/// A line of the recording, written whole (its input's and its output's
+/// come each from a task of its own).
+priv fn put(path: str, key: str, move v: std.json.Value) needs { bridge.All } {
+    let f = base.sure((try files.Open { append: true, ..files.how() }.open(path)), "its recording")
+    let done = try f.write_all(std.bytes.of_str("${js.raw_of(js.obj([(key.clone(), v)]))}\n"))
+    f.close()
+    base.sure(done, "written")
+}

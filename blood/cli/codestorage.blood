@@ -1,0 +1,421 @@
+namespace fragment.cli.codestorage
+
+// Typed-error HTTP client for the code.storage API (their OpenAPI spec is
+// the contract: https://code.storage/docs/openapi.json). Commit-without-a-
+// clone: no local .git, no git2 — files go up as NDJSON commit packs with
+// expected-parent CAS, come back as listings and raw bytes.
+//
+// Per the engineering style: no anyhow in here — CsError is matchable at
+// the boundary, and every retry/loop has an explicit bound. What goes over
+// the wire and what comes back is fragment_core::codestorage's, the same
+// encoder and decoders the cell uses; this file is the transport.
+
+/// Working files live on `main`; `live` is the blessed serve point
+/// (one repo per fragment, promote = move live, rollback = re-point
+/// live).
+pub const MAIN: str = "main"
+pub const LIVE: str = "live"
+
+/// CAS retry bound for commit-style writes: conflict -> refetch head,
+/// rebuild the diff, retry; explicit error after this many attempts.
+pub const MAX_CAS_ATTEMPTS: u32 = 3
+/// Listing pages are capped so a runaway cursor loop fails loudly instead
+/// of spinning: 1000 pages x 1000 files/page = 1M files, far past any
+/// fragment's shape.
+pub const MAX_LIST_PAGES: u32 = 1000
+/// files/metadata page size (spec max 1000).
+priv const LIST_PAGE: u64 = 1000
+/// A held token is minted again once it has less than this left (by this
+/// machine's clock), so a pass that starts with it finishes with it: the
+/// platform's last 15 minutes, a pass takes seconds, a large upload
+/// minutes.
+pub const TOKEN_REMINT_BEFORE_EXPIRY_MS: i64 = 120_000
+/// A held token is used for at most this long after it was minted. The
+/// platform checks the editor's role only when it mints, so this is how
+/// long a watcher whose editor was removed can still push; a burst of
+/// saves inside it shares one mint.
+pub const TOKEN_REUSE_MAX_MS: i64 = 60_000
+
+pub enum CsError {
+    /// the fragment host would not mint a token: its refusal, coded
+    Host(fragment.cli.api.CodedError),
+    /// connection-level failure (after the bounded connect retries)
+    Transport(str),
+    /// a write reached the server but its answer was lost: it may have
+    /// been applied, so the caller re-reads before deciding anything
+    OutcomeUnknown(str),
+    /// 401/403: token rejected, or a ref policy refused this write
+    Auth(str),
+    /// 404
+    NotFound(str),
+    /// 409: expected_target_sha did not match the current tip
+    CasRejected { detail: str },
+    /// 412: restore no-op / base not an ancestor of the tip
+    Precondition(str),
+    /// 429 (Retry-After seconds if the server sent one)
+    RateLimited(Option<u64>),
+    /// any other non-2xx
+    Http { status: u16, detail: str },
+    /// 2xx body that is not the documented shape
+    Malformed(str),
+}
+
+impl Show for CsError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Host(e) => out.push("storage token: $e"),
+            .Transport(d) => out.push("code.storage unreachable: $d"),
+            .OutcomeUnknown(d) => out.push("code.storage may have applied the request, but its answer was lost: $d"),
+            .Auth(d) => out.push("code.storage refused the token (auth/ref policy): $d"),
+            .NotFound(d) => out.push("not found on code.storage: $d"),
+            .CasRejected { detail } => out.push("branch moved under us (expected-parent CAS rejected): $detail"),
+            .Precondition(d) => out.push("precondition failed: $d"),
+            .RateLimited(raf) => out.push("rate limited${raf.map({ move s => " (retry after ${s}s)" }) ?? ""}"),
+            .Http { status, detail } => out.push("http $status from code.storage: $detail"),
+            .Malformed(d) => out.push("code.storage response not in documented shape: $d"),
+        }
+    }
+}
+
+/// The fragment host's failure, coded when it is one (a refusal, or a
+/// request that never got an answer).
+priv fn host_error(e: fcli.Error) -> CsError {
+    match e.coded {
+        .Some(coded) => CsError.Host(coded.clone()),
+        .None => CsError.Transport("storage token: ${e.whole()}"),
+    }
+}
+
+/// A token the fragment host minted, and where it works.
+priv struct Minted {
+    priv server: str,
+    priv repo: str,
+    priv token: str,
+    priv expires_at_ms: i64,
+    /// it writes (`git:write`): the host's `write`, true from a host that
+    /// names none (it minted writers' alone)
+    priv write: bool,
+}
+
+/// What a command asks the fragment host for (docs/api.md, storage-token).
+@derive(Copy, Eq)
+pub enum Wants {
+    /// a token that writes (a push, a rollback): an editor's, else refused
+    Write,
+    /// one that only reads (`?access=read`: a pull, a listing): any
+    /// member's, viewer and up
+    Read,
+    /// one that writes when the host grants it, else one that reads: a
+    /// mirror, whose viewer pulls and sends nothing
+    Either,
+}
+
+/// The fragment host mints a short-lived, repo-scoped code.storage JWT
+/// (`StorageToken`); the CLI never sees the org key. Its `api` is the
+/// spec's server URL (endpoints append /api/repos/...).
+priv fn mint_from_host(host: fragment.cli.api.Client, name: str, access: fragment.proto.StorageAccess) -> Minted needs { fcli.All } fails { CsError } {
+    let query = match access {
+        .Write => "",
+        .Read => "?access=read",
+    }
+    let resp = host.get("/api/f/$name/storage-token$query") catch { e => fail host_error(e) }
+    let minted: fragment.proto.StorageToken = host.call_as(resp) catch { e => fail host_error(e) }
+    let server = base.trim_end(minted.api, "/")
+    if server.is_empty() || minted.repo.is_empty() || minted.token.is_empty() {
+        fail CsError.Malformed("a storage token needs a token, a repo, and an api (repo ${base.quoted(minted.repo)}, api ${base.quoted(server)})")
+    }
+    Minted { server, repo: minted.repo, token: minted.token, expires_at_ms: minted.expires_at, write: minted.write }
+}
+
+/// The token `wants` names. A mirror's asks for one that writes, and only
+/// when the host refuses the caller that (forbidden: a viewer) one that
+/// reads. A host before `?access=read` refuses that too, as it refused a
+/// viewer before.
+priv fn mint_wanted(host: fragment.cli.api.Client, name: str, wants: Wants) -> Minted needs { fcli.All } fails { CsError } {
+    match wants {
+        .Write => mint_from_host(host, name, fragment.proto.StorageAccess.Write)?,
+        .Read => mint_from_host(host, name, fragment.proto.StorageAccess.Read)?,
+        .Either => match (try mint_from_host(host, name, fragment.proto.StorageAccess.Write)) {
+            .Err(.Host(refused)) if refused.code == fragment.cli.api.Code.Forbidden => mint_from_host(host, name, fragment.proto.StorageAccess.Read)?,
+            .Err(e) => fail e,
+            .Ok(minted) => minted,
+        },
+    }
+}
+
+priv fn now_ms() -> i64 needs { fcli.All } {
+    os.now_ms().to_i64()
+}
+
+@derive(std.Json)
+pub struct CommitInfo {
+    pub sha: str,
+    pub message: str,
+    pub author: str,
+    pub date: str,
+}
+
+/// One staged file operation for the commit builder.
+pub enum Change {
+    Upsert { path: fragment.proto.RepoPath, bytes: Vec<u8> },
+    Delete { path: fragment.proto.RepoPath },
+}
+
+/// A whole listing at a ref: its blobs, and the paths in it that are not
+/// repo paths (`TreePage::refused`), which nothing pulls.
+@derive(Default)
+pub struct Listed {
+    pub entries: Vec<fragment.core.codestorage.TreeEntry>,
+    pub refused: Vec<fragment.proto.NotRepoPath>,
+}
+
+pub struct Author {
+    pub name: str,
+    pub email: str,
+}
+
+/// The CLI's git identity: the writer's npub prefix, machine replyable.
+pub fn Author.writer(writer_id: str) -> Author {
+    Author { name: "fragment/$writer_id", email: "$writer_id@users.fragment" }
+}
+
+/// Its HTTP client is the process's own (`fcli.storage`), so this is plain
+/// data.
+pub struct CodeStorage {
+    priv server: str,
+    priv repo: str,
+    priv token: str,
+    /// its token writes; one that does not, a viewer's, only reads
+    priv write: bool,
+    /// the token's `expiresAt` (ms), as the host said
+    priv expires_at_ms: i64,
+    /// when this machine minted it (ms, by its clock)
+    priv minted_at_ms: i64,
+}
+
+/// Mint a scoped token from the fragment host (what `wants` names)
+/// and build the client.
+pub fn CodeStorage.connect(host: fragment.cli.api.Client, name: str, wants: Wants) -> CodeStorage needs { fcli.All } fails { CsError } {
+    let Minted { server, repo, token, expires_at_ms, write } = mint_wanted(host, name, wants)?
+    CodeStorage { server, repo, token, write, expires_at_ms, minted_at_ms: now_ms() }
+}
+
+priv fn CodeStorage.fresh(me: CodeStorage) -> bool needs { fcli.All } {
+    let now = now_ms()
+    now + TOKEN_REMINT_BEFORE_EXPIRY_MS < me.expires_at_ms && now - me.minted_at_ms < TOKEN_REUSE_MAX_MS
+}
+
+/// A new token for the same client: its connections stay open.
+priv fn CodeStorage.renew(mut me: CodeStorage, move minted: Minted) needs { fcli.All } {
+    let Minted { server, repo, token, expires_at_ms, write } = move minted
+    me = CodeStorage { server, repo, token, write, expires_at_ms, minted_at_ms: now_ms() }
+}
+
+/// Whether its token writes: false for a viewer's, which only reads.
+pub fn CodeStorage.writes(me: CodeStorage) -> bool {
+    me.write
+}
+
+/// url-form repo identity this client is scoped to — the world a sync
+/// journal binds itself to
+pub fn CodeStorage.repo(me: CodeStorage) -> str {
+    me.repo.clone()
+}
+
+/// repo name URL-encoded as one path segment (spec: `a/b` -> `a%2Fb`)
+priv fn CodeStorage.repo_seg(me: CodeStorage) -> str {
+    fragment.cli.api.encode_q(me.repo).replace("/", "%2F")
+}
+
+/// One request against the spec server: its status and body. A
+/// transport failure is retried as `Replay::of(method)` allows
+/// (`send_retrying`); payload-level failures NEVER retry here — CAS
+/// semantics belong to the callers' bounded retry loops.
+priv fn CodeStorage.req(me: CodeStorage, method: str, path: str, body: Option<Vec<u8>>, content_type: Option<str>) -> (u16, Vec<u8>) needs { fcli.All } fails { CsError } {
+    let url = "${me.server}/api/repos/${me.repo_seg()}$path"
+    // kept once for its retries, each attempt sending it shared
+    let body: Vec<u8> = body ?? []
+    let web = fcli.storage()
+    let sent = try fragment.cli.api.send_retrying(web, { => me.asks(method, url, fragment.cli.api.timeout_for(body.len()), content_type) }, body, fragment.cli.api.Replay.of(method), .None)
+    web.free()
+    match move sent {
+        .Ok(w) => (w.status, w.body.clone()),
+        .Err(.Unbuilt(e)) => fail CsError.Malformed("building $method $path: $e"),
+        .Err(.Unknown(e)) => fail CsError.OutcomeUnknown("$method $path: $e"),
+        .Err(.Exhausted { last, .. }) => fail CsError.Transport(last),
+    }
+}
+
+/// One attempt's head.
+priv fn CodeStorage.asks(me: CodeStorage, method: str, url: str, timeout: u64, content_type: Option<str>) -> http.Ask {
+    let ask = http.ask(method, url).bearer(me.token).per_call(timeout)
+    if content_type is .Some(ct) { ask.header("content-type", ct) } else { ask }
+}
+
+/// Non-2xx -> typed error; problem+json `detail`/`error` preferred.
+priv fn CodeStorage.check(me: CodeStorage, status: u16, body: [u8]) fails { CsError } {
+    if (status >= 200 && status < 300) {
+        return
+    }
+    let v = (try js.parse_bytes(body)).ok() ?? std.json.Value.Null
+    let detail = js.at(v, "detail").as_str() ?? js.at(v, "error").as_str() ?? base.first_chars(std.text.from_utf8_lossy(body), 200)
+    match status {
+        401 | 403 => fail CsError.Auth(detail),
+        404 => fail CsError.NotFound(detail),
+        409 => fail CsError.CasRejected { detail },
+        412 => fail CsError.Precondition(detail),
+        429 => fail CsError.RateLimited(.None),
+        _ => fail CsError.Http { status, detail },
+    }
+}
+
+/// A 2xx answer's JSON (after `check`).
+priv fn CodeStorage.json(body: [u8]) -> std.json.Value fails { CsError } {
+    js.parse_bytes(body) catch { e => fail CsError.Malformed(js.says(e)) }
+}
+
+/// Branch head SHA; Ok(None) when the branch does not exist (404).
+pub fn CodeStorage.branch_head(me: CodeStorage, branch: str) -> Option<str> needs { fcli.All } fails { CsError } {
+    let (status, body) = me.req("GET", "/branch?name=${fragment.cli.api.encode_q(branch)}", .None, .None)?
+    if status == 404 {
+        return .None
+    }
+    me.check(status, body)?
+    let v = CodeStorage.json(body)?
+    let sha = (fragment.core.codestorage.branch_head(v) ?? fail CsError.Malformed("a branch answer without a head sha: ${std.json.encode(v)}"))
+    .Some(sha)
+}
+
+/// Full recursive file listing at a ref, cursor-paginated (bounded).
+/// Every entry names its path, size, and last commit, or the listing
+/// fails: a missing commit read as "" made every file look changed.
+pub fn CodeStorage.list_files(me: CodeStorage, git_ref: str) -> Listed needs { fcli.All } fails { CsError } {
+    let out = Listed.default()
+    let cursor: Option<str> = .None
+    for _ in 0..MAX_LIST_PAGES {
+        let path = "/files/metadata?ref=${fragment.cli.api.encode_q(git_ref)}&limit=$LIST_PAGE"
+        if cursor is .Some(c) {
+            path.push("&cursor=${fragment.cli.api.encode_q(c)}")
+        }
+        let (status, body) = me.req("GET", path, .None, .None)?
+        me.check(status, body)?
+        let v = CodeStorage.json(body)?
+        let page = fragment.core.codestorage.tree_page(v) catch { e => fail CsError.Malformed("$e") }
+        out.entries.append_cloned(page.entries)
+        out.refused.append_cloned(page.refused)
+        match page.next {
+            .Some(c) => cursor = .Some(c),
+            .None => return out,
+        }
+    }
+    fail CsError.Malformed("listing exceeded $MAX_LIST_PAGES pages")
+}
+
+/// Raw file bytes at a ref.
+pub fn CodeStorage.read_file(me: CodeStorage, path: str, git_ref: str) -> Vec<u8> needs { fcli.All } fails { CsError } {
+    let (status, body) = me.req("GET", "/file?path=${fragment.cli.api.encode_q(path)}&ref=${fragment.cli.api.encode_q(git_ref)}", .None, .None)?
+    me.check(status, body)?
+    body
+}
+
+/// Build and send one NDJSON commit pack. `expected` is the
+/// expected-parent SHA (CAS); None lets the server create the branch.
+/// Returns the new branch tip.
+pub fn CodeStorage.commit(me: CodeStorage, expected: Option<str>, message: str, author: Author, changes: [Change]) -> str needs { fcli.All } fails { CsError } {
+    let files: Vec<fragment.core.codestorage.FileChange> = seq.map(changes, { change => match change {
+        .Upsert { path, bytes } => fragment.core.codestorage.FileChange.Upsert { path: path.as_str(), bytes: bytes.clone() },
+        .Delete { path } => fragment.core.codestorage.FileChange.Delete { path: path.as_str() },
+    } })
+    let pack = fragment.core.codestorage.commit_pack(MAIN, expected, message, (author.name.clone(), author.email.clone()), files)
+    let (status, rbody) = me.req("POST", "/commit-pack", .Some(std.bytes.of_str(pack)), .Some("application/x-ndjson"))?
+    me.check(status, rbody)?
+    let v = CodeStorage.json(rbody)?
+    fragment.core.codestorage.committed(v) ?? fail CsError.Malformed("commit-pack result not ok: ${std.json.encode(v)}")
+}
+
+/// Rollback: append a restore commit on `live` whose tree matches
+/// `base_ref` (must be an ancestor of the current tip, else 412, as is
+/// a restore that changes nothing).
+pub fn CodeStorage.restore_live(me: CodeStorage, base_ref: str, expected_live: str, message: str, author: Author) -> str needs { fcli.All } fails { CsError } {
+    let body = fragment.core.codestorage.restore_commit(LIVE, base_ref, expected_live, message, (author.name.clone(), author.email.clone()))
+    let (status, rbody) = me.req("POST", "/restore-commit", .Some(std.bytes.of_str(body)), .Some("application/x-ndjson"))?
+    me.check(status, rbody)?
+    // a restore answers as a commit pack does
+    let v = CodeStorage.json(rbody)?
+    fragment.core.codestorage.committed(v) ?? fail CsError.Malformed("restore result not ok: ${std.json.encode(v)}")
+}
+
+/// Commit history of a ref, newest first (deploy history on `live`).
+pub fn CodeStorage.list_commits(me: CodeStorage, git_ref: str, limit: u64) -> Vec<CommitInfo> needs { fcli.All } fails { CsError } {
+    let (status, body) = me.req("GET", "/commits?ref=${fragment.cli.api.encode_q(git_ref)}&limit=$limit", .None, .None)?
+    me.check(status, body)?
+    let v = CodeStorage.json(body)?
+    let commits = (js.array(js.at(v, "commits")) ?? fail CsError.Malformed("a commit list without commits: ${std.json.encode(v)}"))
+    let out: Vec<CommitInfo> = Vec.with_capacity(commits.len())
+    for c in commits {
+        // a deploy is named by its sha (rollback's target): one without is no deploy
+        let sha = (sha_at(js.at(c, "sha")) ?? fail CsError.Malformed("a commit without a sha: ${std.json.encode(c)}"))
+        out.push(CommitInfo { sha, message: js.word(c, "message"), author: js.word(c, "author_name"), date: js.word(c, "date") })
+    }
+    out
+}
+
+/// One fragment's code.storage client, held for a watcher's life: one HTTP
+/// client, so its connections stay open across passes, and one token,
+/// minted again a minute after it was (`TOKEN_REUSE_MAX_MS`), when it
+/// nears its `expiresAt`, or after code.storage refused it. (A one-shot
+/// command connects once: `CodeStorage::connect`.)
+pub struct Held {
+    priv name: str,
+    priv wants: Wants,
+    priv client: Option<CodeStorage>,
+}
+
+pub fn Held.new(name: str, wants: Wants) -> Held {
+    Held { name: "$name", wants, client: .None }
+}
+
+/// The client, with a token that has time left: the first call
+/// connects, and a later one mints again only when it must.
+pub fn Held.get(mut me: Held, host: fragment.cli.api.Client) -> CodeStorage needs { fcli.All } fails { CsError } {
+    if me.client is .Some(client) {
+        if client.fresh() {
+            return client.clone()
+        }
+        // asked again as at first: a role that changed since is the new one's
+        let minted = mint_wanted(host, me.name, me.wants)?
+        let renewed = client.clone()
+        renewed.renew(minted)
+        me.client = .Some(renewed)
+    } else {
+        me.client = .Some(CodeStorage.connect(host, me.name, me.wants)?)
+    }
+    // a token minted just now is used whatever it has left: a host whose
+    // tokens are shorter than the margin gets a mint a pass, as before
+    base.must(me.client.clone(), "connected above")
+}
+
+/// Whether the token held now writes: none held yet, or one that only
+/// reads (a viewer's), does not.
+pub fn Held.writes(me: Held) -> bool {
+    me.client is .Some(client) && client.writes()
+}
+
+/// code.storage refused the token (its clock and ours disagree, or it
+/// was revoked): the next `get` mints another.
+pub fn Held.refused(mut me: Held) {
+    let refused: Option<CodeStorage> = match me.client {
+        .Some(client) => .Some(CodeStorage { expires_at_ms: 0, ..client.clone() }),
+        .None => .None,
+    }
+    me.client = move refused
+}
+
+/// A commit sha the service named, checked (40 lowercase hex).
+priv fn sha_at(v: std.json.Value) -> Option<str> {
+    match v.as_str() {
+        .Some(s) if fragment.core.codestorage.is_sha(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+

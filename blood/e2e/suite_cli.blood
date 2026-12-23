@@ -1,0 +1,209 @@
+/// Waits, and the CLI as a lane runs it (main.rs `Suite`).
+namespace fragment.e2e
+
+/// Polls `f` until it holds or `timeout` passes. One that runs out says
+/// so, with its place: a wait whose limit is its usual length (a check
+/// that something never happens aside) costs every run that limit.
+@inline
+pub fn Suite.eventually(me: Suite, timeout: u64, f: || -> bool) -> bool needs { e2e.All } {
+    let t0 = clock.now()
+    loop {
+        if f() {
+            return true
+        }
+        if e2e.since(t0) > timeout {
+            me.ran_out(timeout)
+            return false
+        }
+        e2e.sleep(os.ms(100))
+    }
+}
+
+/// Where Rust says the caller's file and line, which Blood does not give: the
+/// section running.
+fn Suite.ran_out(me: Suite, timeout: u64) needs { e2e.All } {
+    os.line("      (a wait ran out its ${e2e.took_to(timeout, 0)} in ${seq.last(me.ran) ?? "no section"})")
+}
+
+/// Waits until the object behind the fragment name `name` has no
+/// ended life left to clean up (the `ended` lever; cell ended.rs: a
+/// delete answers first, and its alarm tells the members' lists and
+/// deletes the app's database and the blobs after): whether it got
+/// there, and what the lever last answered.
+pub fn Suite.ended_cleaned(me: Suite, api: fragment.e2e.api.Api, name: str) -> (bool, str) needs { e2e.All } {
+    let last = ""
+    let cleaned = me.eventually(ENDED_CLEANUP_IN, { =>
+        match (try api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("ended"))])))) {
+            .Ok(r) => {
+                last = "$r"
+                r.status == 200 && (js.array(js.at(r.body, "ended")) is .Some(left) && left.is_empty())
+            }
+            .Err(e) => {
+                last = "$e"
+                false
+            }
+        }
+    })
+    (cleaned, last)
+}
+
+/// Runs the CLI with its own HOME against the node.
+pub fn Suite.cli(me: Suite, api: fragment.e2e.api.Api, home: str, args: [str]) -> proc.Output needs { e2e.All } fails { base.Oops } {
+    e2e.sure((try me.cli_command(api, home, args).output()), "run the fragment CLI")?
+}
+
+/// `cli` with variables of its own (a token, a secret's value), which
+/// never go on its command line.
+pub fn Suite.cli_with_env(me: Suite, api: fragment.e2e.api.Api, home: str, args: [str], vars: [(str, str)]) -> proc.Output needs { e2e.All } fails { base.Oops } {
+    let c = me.cli_command(api, home, args)
+    for (k, v) in vars { c = c.env(k, v) }
+    e2e.sure((try c.output()), "run the fragment CLI")?
+}
+
+/// The CLI as a lane spawns it itself (a watcher, a piped input): its
+/// config under the HOME the lane sets, on every system.
+pub fn Suite.bare_cli(me: Suite) -> proc.Command {
+    // a Linux runner's XDG_CONFIG_HOME would put every lane's key in one place
+    proc.Command.new(me.cli).env_remove("XDG_CONFIG_HOME")
+}
+
+/// `cli` as an agent's computer whose disk has `room` bytes runs it:
+/// its HOME and its temporary folder in `home`, and no file it writes
+/// may grow past `room` (the kernel's `RLIMIT_FSIZE`, the write
+/// refused: `with_room`).
+pub fn Suite.cli_in_room(me: Suite, api: fragment.e2e.api.Api, home: str, room: u64, args: [str]) -> proc.Output needs { e2e.All } fails { base.Oops } {
+    let c = me.cli_command(api, home, args)
+    let tmp = paths.join(home, "tmp")
+    e2e.sure((try files.create_dir_all(tmp)), "a computer's temporary folder")?
+    let c = with_room(c.env("TMPDIR", tmp), room)
+    e2e.sure((try c.output()), "run the fragment CLI")?
+}
+
+pub fn Suite.cli_command(me: Suite, api: fragment.e2e.api.Api, home: str, args: [str]) -> proc.Command {
+    me.bare_cli().args(args).env("HOME", home).env("FRAGMENT_HOST", api.base).env_remove("FRAGMENT_OUTPUT")
+}
+
+/// `fragment login` in `home`, with a person approving its key in a
+/// browser: the CLI's pending login, a sign-in through the WorkOS fake,
+/// the approval, then the CLI's login finishing.
+/// A login that fails is a FAIL of its own, so the lane's checks that
+/// fail after it have their cause printed first.
+pub fn Suite.login(mut me: Suite, api: fragment.e2e.api.Api, home: str) -> proc.Output needs { e2e.All } fails { base.Oops } {
+    let args = ["login", "--no-wait", "--json"]
+    let pending = me.cli(api, home, args)?
+    if (try approved(api, args, pending)) is .Err(e) {
+        // `fragment login` would wait ten minutes for an approval that is not coming
+        me.fail("fragment login: a person approves its key in a browser", "$e")
+        return pending
+    }
+    let out = me.cli(api, home, ["login", "--no-browser"])?
+    if !out.status.success() {
+        me.fail("fragment login", std.text.from_utf8_lossy(out.stderr))
+    }
+    out
+}
+
+/// What `fragment login --no-wait` answered, approved.
+priv fn approved(api: fragment.e2e.api.Api, args: [str], out: proc.Output) needs { e2e.All } fails { base.Oops } {
+    approve_login(api, cli_data(args, out)?)?
+}
+
+/// The `data` of a `--json` CLI answer.
+pub fn Suite.cli_json(me: Suite, api: fragment.e2e.api.Api, home: str, args: [str]) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    cli_data(args, me.cli(api, home, args)?)?
+}
+
+/// The key a CLI home logged in with (its config file, per platform).
+pub fn Suite.cli_keys(me: Suite, home: str) -> Option<fragment.nip98.Keys> needs { e2e.All } {
+    let text = seq.find_map(["Library/Application Support/fragment/config.json", ".config/fragment/config.json"], { p => (try files.read_to_string(paths.join(home, p))).ok() })?
+    let v = (try js.parse(text)).ok()?
+    fragment.nip98.Keys.from_secret_hex(js.at(v, "secret_key").as_str()?)
+}
+
+/// A fresh directory in this run's scratch.
+pub fn Suite.dir(me: Suite, name: str) -> str needs { e2e.All } fails { base.Oops } {
+    let d = paths.join(me.scratch, name)
+    let _ = try files.remove_dir_all(d)
+    e2e.sure((try files.create_dir_all(d)), "scratch dir")?
+    d
+}
+
+/// `libc::SIGXFSZ`, on Linux and a Mac alike.
+priv const SIGXFSZ: i32 = 25
+
+/// `c` runs as on a disk of `room` bytes: no file it writes grows past
+/// them (`RLIMIT_FSIZE`), a write past them refused (`EFBIG`, `SIGXFSZ`
+/// ignored), as a full disk refuses one.
+pub fn with_room(move c: proc.Command, room: u64) -> proc.Command {
+    c.limit_files(room).ignoring([SIGXFSZ])
+}
+
+/// The `data` of a `--json` CLI answer (`args`, its command, for errors).
+pub fn cli_data(args: [str], out: proc.Output) -> std.json.Value fails { base.Oops } {
+    let v: std.json.Value = js.parse_bytes(out.stdout) catch { e => fail base.within(e, "fragment ${base.quoted_all(args)}: ${std.text.from_utf8_lossy(out.stdout)}${std.text.from_utf8_lossy(out.stderr)}") }
+    if !js.is_true(v, "ok") {
+        fail base.oops("fragment ${base.quoted_all(args)}: ${std.json.encode(v)}")
+    }
+    js.at(v, "data")
+}
+
+/// The lines a node's Workers logged as JSON, read from its log
+/// (`Suite::node_log`), each past what the node puts before it: the
+/// `[<worker>] ` of a node of several Workers (the cell and the admin, in
+/// one `wrangler dev`), or celld's own log line (`<time>  INFO
+/// cell_console: `, then `ERROR ` or `WARN ` for a `console.error` or a
+/// `console.warn`); any other line passed over.
+pub fn logged_json(log: str) -> Vec<std.json.Value> needs { e2e.All } {
+    seq.filter_map(log.lines(), { l =>
+        let l = l.trim()
+        let said = match named_line(l) {
+            .Some(line) => line,
+            .None => celld(l) ?? l,
+        }
+        (try js.parse(said)).ok()
+    })
+}
+
+/// What a line `[<worker>] …` says after its worker's name.
+priv fn named_line(l: str) -> Option<str> {
+    if !l.starts_with("[") { return .None }
+    let (name, line) = base.split_once(l[1..], "] ")?
+    let worker = !name.is_empty() && std.bytes.of_str(name).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+    if worker { .Some(line) } else { .None }
+}
+
+pub fn celld(l: str) -> Option<str> {
+    let (head, line) = base.split_once(l, " cell_console: ")?
+    if !head.ends_with(" INFO") { return .None }
+    if line.starts_with("ERROR ") { return .Some(line["ERROR ".len()..].clone()) }
+    if line.starts_with("WARN ") { return .Some(line["WARN ".len()..].clone()) }
+    .Some(line)
+}
+
+/// Whom `Suite::login` signs in as for a CLI key (its npub): the same
+/// person again when a lane signs in with it.
+pub fn cli_email(npub: str) -> str fails { base.Oops } {
+    if npub.len() < 17 { fail base.oops("an npub is longer than 17 characters") }
+    "cli-${npub[5..17]}@e2e.test"
+}
+
+/// A person signs in through the WorkOS fake and types the code a pending
+/// `fragment login` printed, at the page it names (a key already added has
+/// nothing pending).
+pub fn approve_login(api: fragment.e2e.api.Api, pending: std.json.Value) needs { e2e.All } fails { base.Oops } {
+    if !js.is_true(pending, "pending") {
+        return
+    }
+    let npub = js.at(pending, "npub").as_str() ?? fail base.oops("a pending login names its key")
+    let code = js.at(pending, "code").as_str() ?? fail base.oops("a pending login answers its code")
+    if js.at(pending, "url").as_str() != .Some("${api.base}/cli") { fail base.oops("a pending login names the platform's /cli, plain: ${std.json.encode(pending)}") }
+    let session = api.sign_in(cli_email(npub)?)?
+    approve_code(api, session, code)?
+}
+
+pub fn approve_code(api: fragment.e2e.api.Api, session: str, code: str) needs { e2e.All } fails { base.Oops } {
+    let typed = api.type_code(session, code)?
+    if !(typed.status == 200) { fail base.oops("typing the code: $typed") }
+    let added = api.add_code(session, code)?
+    if !(added.status == 200) { fail base.oops("adding its key: $added") }
+}

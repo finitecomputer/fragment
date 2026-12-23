@@ -1,0 +1,192 @@
+/// Cron schedules for triggers: five fields (minute, hour, day of month,
+/// month, day of week), in UTC, with Cloudflare's conventions (the old
+/// runtime's): day of week is 1 = Sunday … 7 = Saturday, names (`jan`,
+/// `mon`) are accepted, and when both day fields are restricted a day
+/// matching either one fires.
+namespace fragment.core.cron
+
+priv const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+priv const DAYS: [str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+priv const MINUTE_MS: i64 = 60_000
+priv const DAY_MS: i64 = 24 * 3600 * 1000
+
+@derive(Eq)
+pub struct Cron {
+    priv minute: u64,
+    priv hour: u64,
+    priv dom: u64,
+    priv month: u64,
+    /// Bit 1 = Sunday … bit 7 = Saturday.
+    priv dow: u64,
+    priv dom_any: bool,
+    priv dow_any: bool,
+}
+
+priv fn value(x: str, names: Option<[str]>, first: u32) -> Option<u32> {
+    if !x.is_empty() && base.bytes(x).all({ b => std.text.is_ascii_digit(b) }) {
+        return nums.read_u32(x)
+    }
+    let lower = std.text.ascii_lower_str(x)
+    let at = names?.find_index({ n => n == lower })?
+    .Some(at.to_u32() + first)
+}
+
+priv fn bit(n: u64) -> u64 {
+    1u64 << n
+}
+
+priv fn field(spec: str, min: u32, max: u32, names: Option<[str]>) -> u64 fails { base.Oops } {
+    if spec.is_empty() {
+        fail base.oops("an empty field")
+    }
+    let bits = 0u64
+    for part in spec.split(",") {
+        let (range, step) = match base.split_once(part, "/") {
+            .Some((r, s)) => (r, (nums.read_u32(s).filter({ s => s >= 1 }) ?? fail base.oops("bad step in ${base.quoted(part)}"))),
+            .None => (part.clone(), 1u32),
+        }
+        let (lo, hi) = if range == "*" {
+            if spec.contains(",") {
+                fail base.oops("* inside a list")
+            }
+            (min, max)
+        } else if base.split_once(range, "-") is .Some((a, b)) {
+            let (a, b) = (value(a, names, min), value(b, names, min))
+            match (a, b) {
+                (.Some(a), .Some(b)) if a <= b => (a, b),
+                (.Some(_), .Some(_)) => fail base.oops("descending range ${base.quoted(range)}"),
+                _ => fail base.oops("bad range ${base.quoted(range)}"),
+            }
+        } else {
+            let v = (value(range, names, min) ?? fail base.oops("bad value ${base.quoted(range)}"))
+            (v, if part.contains("/") { max } else { v })
+        }
+        if lo < min || hi > max {
+            fail base.oops("${base.quoted(range)} is outside $min-$max")
+        }
+        let v = lo
+        while v <= hi {
+            bits |= bit(v.to_u64())
+            v += step
+        }
+    }
+    bits
+}
+
+/// Days since 1970-01-01 → (year, month 1-12, day 1-31) (Hinnant's civil_from_days).
+pub fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468
+    let era = std.i64.div_floor(z, 146_097)
+    let doe = std.i64.rem_floor(z, 146_097)
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = (doy - (153 * mp + 2) / 5 + 1).to_u32()
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }).to_u32()
+    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, d)
+}
+
+pub fn Cron.parse(expr: str) -> Cron fails { base.Oops } {
+    let fields: Vec<str> = base.words(expr)
+    if fields.len() != 5 {
+        fail base.oops("a cron schedule has 5 fields (minute hour day month weekday), not ${fields.len()}")
+    }
+    if fields.any({ f => f.contains("?") || f.contains("#") }) {
+        fail base.oops("the ? L W # extensions are not supported")
+    }
+    let dow_field = fields[4]
+    if base.split_where(dow_field, { c => c == ',' || c == '-' || c == '/' }).any({ p => p == "0" }) {
+        fail base.oops("day of week 0 is refused: 1 = Sunday … 7 = Saturday")
+    }
+    let cron = Cron {
+        minute: field(fields[0], 0, 59, .None)?,
+        hour: field(fields[1], 0, 23, .None)?,
+        dom: field(fields[2], 1, 31, .None)?,
+        month: field(fields[3], 1, 12, .Some(MONTHS))?,
+        dow: field(dow_field, 1, 7, .Some(DAYS))?,
+        dom_any: fields[2] == "*",
+        dow_any: dow_field == "*",
+    }
+    if cron.next_after(0).is_none() {
+        fail base.oops("this schedule never fires")
+    }
+    cron
+}
+
+priv fn Cron.day_matches(me: Cron, days: i64) -> bool {
+    let (_, month, dom) = civil(days)
+    // 1970-01-01 was a Thursday (5 in 1 = Sunday numbering).
+    let dow = std.i64.rem_floor((days + 4), 7).to_u32() + 1
+    if me.month & bit(month.to_u64()) == 0 {
+        return false
+    }
+    let (d, w) = (me.dom & bit(dom.to_u64()) != 0, me.dow & bit(dow.to_u64()) != 0)
+    if !me.dom_any && !me.dow_any {
+        d || w
+    } else {
+        d && w
+    }
+}
+
+/// The fewest minutes between two of its fires: the gaps between the
+/// minutes of a day its minute and hour fields name, and the gap from a
+/// day's last to the next day's first, counted as though every next day
+/// fired. Never more than the truth (its day fields only take fires
+/// away), so a bound on how often it fires holds against it
+/// (`crate::schedule`).
+pub fn Cron.closest_minutes(me: Cron) -> i64 {
+    // bounded: the minutes of one day
+    let times = Vec<i64>.new()
+    for h in 0..24u64 {
+        for m in 0..60u64 {
+            if me.hour & bit(h) != 0 && me.minute & bit(m) != 0 {
+                times.push((h * 60 + m).to_i64())
+            }
+        }
+    }
+    assert !times.is_empty() && times.len() <= 24 * 60 // a parsed schedule names some minute of the day: {self:?}
+    let across_midnight = times[0] + 24 * 60 - times[times.len() - 1]
+    let least = across_midnight
+    for i in 1..times.len() {
+        least = std.num.min(least, times[i] - times[i - 1])
+    }
+    least
+}
+
+/// When a schedule fires after its fire due at `at`, seen at `now`: its
+/// first minute after both, so a fire the alarm came to late is the one
+/// fire, and the minutes it missed are skipped, as cron skips a missed
+/// run. A resumed schedule's is the same, `at` its resume. The one rule
+/// for a code's cron trigger and a scheduled record (`crate::schedule`).
+/// `None`: it never fires again within `next_after`'s years.
+pub fn Cron.next_fire(me: Cron, at: i64, now: i64) -> Option<i64> {
+    let next = me.next_after(std.num.max(at, now))?
+    assert next > at && next > now // a schedule's next fire is after its last and after now
+    .Some(next)
+}
+
+/// The first minute strictly after `after_ms` (Unix ms) that matches,
+/// within about eight years; `None` if there is none.
+pub fn Cron.next_after(me: Cron, after_ms: i64) -> Option<i64> {
+    let t = std.i64.div_floor(after_ms, MINUTE_MS) * MINUTE_MS + MINUTE_MS
+    let limit = after_ms + 8 * 366 * DAY_MS
+    while t < limit {
+        let days = std.i64.div_floor(t, DAY_MS)
+        if !me.day_matches(days) {
+            t = (days + 1) * DAY_MS
+            continue
+        }
+        let minute_of_day = (t - days * DAY_MS) / MINUTE_MS
+        let (hour, minute) = (minute_of_day / 60, minute_of_day % 60)
+        if me.hour & bit(hour.to_u64()) == 0 {
+            t = days * DAY_MS + (hour + 1) * 3_600_000
+            continue
+        }
+        if me.minute & bit(minute.to_u64()) != 0 {
+            return .Some(t)
+        }
+        t += MINUTE_MS
+    }
+    .None
+}
+

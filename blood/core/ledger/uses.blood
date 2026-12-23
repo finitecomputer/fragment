@@ -1,0 +1,302 @@
+/// What a person's agents used of each provider, by month (docs/ledger.md,
+/// "Usage"; M16, moved from each computer's `uses`): each call a provider
+/// answered through a computer's swap, a connection's and an own key's at
+/// $0, an operator key's at its charge as the swap priced it. A display,
+/// never money: what charges is the meter (`Ledger::meter`), so a count
+/// lost loses no charge (Paul, 2026-11-18: accounting is best effort, and
+/// never in a call's way). Kept `MONTHS_KEPT` months in the ledger's own
+/// table, apart from its head: counting neither reads nor writes the head,
+/// so it never changes what the gate answers.
+///
+/// A computer from before the move kept its own rows; the ones it held
+/// when its step 7 dropped them it owes, a month at a time (`TakeUses`),
+/// each taken once by its id, whole: a hand-over sent again, its answer
+/// lost, adds nothing twice.
+namespace fragment.core.ledger.uses
+
+/// Months kept: this one and the twelve before it.
+pub const MONTHS_KEPT: u32 = 13
+/// Rows a month counts for a person: each of their agents at each
+/// provider. A month holding them takes no new pair (a count lost, said
+/// aloud by the cell); a pair it holds counts on.
+pub const ROWS_MAX: u64 = fragment.proto.limits.AGENTS_PER_OWNER_MAX * fragment.core.catalog.PROVIDERS_MAX
+/// Providers one swap names at most (`swap::PLACEHOLDERS_MAX`).
+pub const USES_MAX: u64 = fragment.core.swap.PLACEHOLDERS_MAX
+/// Rows one hand-over carries at most: a month of a computer's, as it kept
+/// them (four rows for each of its 16 agents at each provider).
+pub const OWED_ROWS_MAX: u64 = 4 * fragment.core.catalog.PROVIDERS_MAX * 16
+
+/// A swap's calls (`/used`): `agent`'s, one to each provider named, at
+/// `at_ms`, each with what the swap priced it (an operator key's charge;
+/// zero for any other).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Used {
+    pub agent: str,
+    pub at_ms: i64,
+    pub uses: Vec<Use>,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Use {
+    pub provider: str,
+    pub micros: i64,
+}
+
+/// A computer's month of rows from before the move (`/take-uses`), handed
+/// over under `id` (`<computer>:<month>`): taken once, whole.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct TakeUses {
+    pub id: str,
+    pub month: fragment.core.ledger.Month,
+    pub rows: Vec<UseRow>,
+}
+
+/// One agent's calls to one provider in a month, and their charge.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct UseRow {
+    pub agent: str,
+    pub provider: str,
+    pub calls: u64,
+    pub micros: i64,
+}
+
+/// Where a ledger keeps its uses: a table by month, agent and provider, and
+/// the hand-overs it took, by id with their body's digest. The Durable
+/// Object's SQLite in the cell; `Memory` in tests.
+pub service Tally {
+    /// Rows `month` holds.
+    fn rows(month: fragment.core.ledger.Month) -> u64;
+    fn holds(month: fragment.core.ledger.Month, agent: str, provider: str) -> bool;
+    fn add(month: fragment.core.ledger.Month, agent: str, provider: str, calls: u64, micros: i64);
+    /// Forgets the months before `month`.
+    fn forget_before(month: fragment.core.ledger.Month);
+    /// A hand-over taken: its body's digest.
+    fn taken(id: str) -> Option<str>;
+    fn put_taken(id: str, digest: str);
+    /// `month`'s rows, by provider then agent.
+    fn month(month: fragment.core.ledger.Month) -> Vec<fragment.proto.ledger.ProviderUse>;
+    /// The last hour's spend, slot by slot (`spend`).
+    fn add_spend(slot: i64, micros: i64);
+    fn spent_since(slot: i64) -> i64;
+    /// The slots from `slot` on with spend in them, oldest first: at most
+    /// an hour's (`SPEND_SLOTS` and now's).
+    fn spent_slots(slot: i64) -> Vec<(i64, i64)>;
+    fn forget_spend_before(slot: i64);
+}
+
+/// The last hour's spend on shared keys, in slots this long (FIN-616): the
+/// hourly key pause's window, kept for the notice that replaced it
+/// (`said::spending`), never to stop a call.
+pub const SPEND_SLOT_MS: i64 = 300_000
+/// Slots an hour holds.
+pub const SPEND_SLOTS: i64 = 12
+// an hour of slots
+priv const HOLDS_1: () = { assert SPEND_SLOT_MS * SPEND_SLOTS == 3_600_000 }
+
+priv fn spend_slot(ms: i64) -> i64 {
+    std.i64.div_floor(ms, SPEND_SLOT_MS)
+}
+
+/// What a swap's calls cost (`u`, as `count` took it), counted in its slot
+/// of the hour, the slots past the hour forgotten: whether the hour's spend
+/// passed a step of its notice (`said::spending_step`), so its person's
+/// pages are told.
+pub fn spend(u: Used, now_ms: i64) -> bool needs { Tally } {
+    let before = fragment.core.ledger.said.spending_step(spent_hour(now_ms))
+    // at most USES_MAX charges, each within CHARGE_MAX (`count`'s check)
+    let micros: i64 = u.uses.map({ x => x.micros }).fold(0, { sum, x => sum + x })
+    if micros > 0 {
+        Tally.add_spend(spend_slot(std.num.min(u.at_ms, now_ms)), micros)
+    }
+    Tally.forget_spend_before(hour_from(now_ms))
+    fragment.core.ledger.said.spending_step(spent_hour(now_ms)) > before
+}
+
+/// The oldest slot the hour ending at `now_ms` holds: a whole hour of
+/// them before now's, so a call an hour old or less always counts (the
+/// window is an hour to an hour and five minutes).
+priv fn hour_from(now_ms: i64) -> i64 {
+    spend_slot(now_ms) - SPEND_SLOTS
+}
+
+/// What the last hour's slots hold, the hour ending at `now_ms`.
+pub fn spent_hour(now_ms: i64) -> i64 needs { Tally } {
+    Tally.spent_since(hour_from(now_ms))
+}
+
+/// When the last hour's spend falls below the notice's first step
+/// (`said::SPENDING_MICROS`), as its oldest slots age out and with no more
+/// spent: its notice is told until then, and never gone while a read would
+/// still tell one (a step down is told by the next count). None below it.
+pub fn spent_until(now_ms: i64) -> Option<i64> needs { Tally } {
+    let step = fragment.core.ledger.said.SPENDING_MICROS
+    if spent_hour(now_ms) < step {
+        return .None
+    }
+    let slots = Tally.spent_slots(hour_from(now_ms))
+    let left: i64 = slots.map({ pair => let (_, m) = pair; m }).fold(0, { sum, x => sum + x })
+    // bounded: at most an hour's slots
+    for (slot, micros) in slots {
+        left -= micros
+        if left < step {
+            return .Some((slot + SPEND_SLOTS + 1) * SPEND_SLOT_MS)
+        }
+    }
+    // the slots are the hour's spend: all gone, none is left
+    .None
+}
+
+/// The oldest month kept at `now_ms`.
+pub fn oldest(now_ms: i64) -> fragment.core.ledger.Month {
+    fragment.core.ledger.Month { v0: fragment.core.ledger.Month.of(now_ms).v0.saturating_sub(MONTHS_KEPT - 1) }
+}
+
+priv fn valid_row(agent: str, provider: str, micros: i64) -> bool {
+    fragment.core.ledger.valid_id(agent) && fragment.core.ledger.valid_id(provider) && (micros >= 0 && micros <= fragment.core.price.limits.CHARGE_MAX)
+}
+
+/// Counts a swap's calls in `at_ms`'s month, one each, and forgets months
+/// past `MONTHS_KEPT`. Answers how many it could not keep: a pair new to a
+/// month already holding `ROWS_MAX`.
+pub fn count(u: Used, now_ms: i64) -> u32 needs { Tally } fails { fragment.core.ledger.Refused } {
+    if u.uses.is_empty() || u.uses.len() > USES_MAX {
+        fail fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Rows)
+    }
+    if !u.uses.all({ x => valid_row(u.agent, x.provider, x.micros) }) {
+        fail fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Id)
+    }
+    if u.at_ms < 0 || u.at_ms > now_ms + fragment.core.ledger.CLOCK_SKEW_MS {
+        fail fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Time)
+    }
+    let (month, oldest) = (fragment.core.ledger.Month.of(u.at_ms), oldest(now_ms))
+    if month < oldest {
+        fail fragment.core.ledger.Refused.Stale
+    }
+    let full = 0
+    for x in u.uses {
+        if !Tally.holds(month, u.agent, x.provider) && Tally.rows(month) >= ROWS_MAX {
+            full += 1
+            continue
+        }
+        Tally.add(month, u.agent, x.provider, 1, x.micros)
+    }
+    Tally.forget_before(oldest)
+    full
+}
+
+/// Takes a computer's month from before the move, once by its id: the same
+/// body again adds nothing; another under its id is refused. A month past
+/// what is kept is taken and kept nowhere, and months past it forgotten,
+/// as a count forgets them. Bounded by the computer's own cap
+/// (`OWED_ROWS_MAX`), not `ROWS_MAX`, and a row's charge by nothing but
+/// its sign (a month's total, no call's: `CHARGE_MAX` bounds one call):
+/// rows owed are never dropped.
+pub fn take(o: TakeUses, now_ms: i64) needs { Tally } fails { fragment.core.ledger.Refused } {
+    if !fragment.core.ledger.valid_id(o.id) {
+        fail fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Id)
+    }
+    if o.rows.is_empty() || o.rows.len() > OWED_ROWS_MAX {
+        fail fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Rows)
+    }
+    if !o.rows.all({ r => r.calls > 0 && r.micros >= 0 && fragment.core.ledger.valid_id(r.agent) && fragment.core.ledger.valid_id(r.provider) }) {
+        fail fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Id)
+    }
+    let digest = std.enc.hex_str(std.crypto.sha256(base.bytes("[${shape.text(o.month)},${shape.text(o.rows)}]")))
+    match Tally.taken(o.id) {
+        .Some(d) if d == digest => return,
+        .Some(_) => fail fragment.core.ledger.Refused.ConflictingBody,
+        .None => {}
+    }
+    let oldest = oldest(now_ms)
+    if o.month >= oldest {
+        for r in o.rows {
+            Tally.add(o.month, r.agent, r.provider, r.calls, r.micros)
+        }
+    }
+    Tally.put_taken(o.id, digest)
+    Tally.forget_before(oldest)
+
+}
+
+/// The ledger's sweep (its alarm, at least daily): the months past those
+/// kept forgotten, as a count forgets them, for a person whose agents count
+/// nothing more.
+pub fn sweep(now_ms: i64) needs { Tally } {
+    Tally.forget_before(oldest(now_ms))
+}
+
+/// `month`'s uses at `now_ms`: none for a month past those kept, which a
+/// read leaves out (it writes nothing) until a count or a hand-over
+/// forgets it.
+pub fn read(month: fragment.core.ledger.Month, now_ms: i64) -> fragment.proto.ledger.LedgerUses needs { Tally } {
+    let uses = if month < oldest(now_ms) { [] } else { Tally.month(month) }
+    fragment.proto.ledger.LedgerUses { month: month.label(), uses }
+}
+
+/// A tally in memory, for tests.
+@derive(Eq, Default)
+pub struct Memory {
+    pub rows: sorted.Map<(fragment.core.ledger.Month, str, str), (u64, i64)>,
+    pub taken: sorted.Map<str, str>,
+    pub spend: sorted.Map<i64, i64>,
+}
+
+pub fn Memory.rows(me: Memory, month: fragment.core.ledger.Month) -> u64 {
+    me.rows.keys().count({ k => k.0 == month })
+}
+
+pub fn Memory.holds(me: Memory, month: fragment.core.ledger.Month, agent: str, provider: str) -> bool {
+    me.rows.contains((month, agent.clone(), provider.clone()))
+}
+
+pub fn Memory.add(mut me: Memory, month: fragment.core.ledger.Month, agent: str, provider: str, calls: u64, micros: i64) {
+    me.rows.edit((month, agent.clone(), provider.clone()), (0, 0), { mut row => row = (row.0 + calls, row.1 + micros) })
+}
+
+pub fn Memory.forget_before(mut me: Memory, month: fragment.core.ledger.Month) {
+    me.rows.retain({ k, _ => k.0 >= month })
+}
+
+pub fn Memory.taken(me: Memory, id: str) -> Option<str> {
+    me.taken.get(id)
+}
+
+pub fn Memory.put_taken(mut me: Memory, id: str, digest: str) {
+    let _ = me.taken.insert(id.clone(), digest.clone())
+}
+
+pub fn Memory.month(me: Memory, month: fragment.core.ledger.Month) -> Vec<fragment.proto.ledger.ProviderUse> {
+    let uses: Vec<fragment.proto.ledger.ProviderUse> = []
+    for (k, (calls, micros)) in move me.rows.pairs() {
+        if k.0 == month {
+            uses.push(fragment.proto.ledger.ProviderUse { provider: k.2.clone(), agent: k.1.clone(), calls, micros })
+        }
+    }
+    uses.sort_by({ a, b => if a.provider == b.provider { a.agent.cmp(b.agent) } else { a.provider.cmp(b.provider) } })
+    uses
+}
+
+pub fn Memory.add_spend(mut me: Memory, slot: i64, micros: i64) {
+    me.spend.edit(slot, 0, { mut sum => sum += micros })
+}
+
+pub fn Memory.spent_since(me: Memory, slot: i64) -> i64 {
+    me.spend.pairs().filter({ pair => pair.0 >= slot }).fold(0, { sum, pair => sum + pair.1 })
+}
+
+pub fn Memory.spent_slots(me: Memory, slot: i64) -> Vec<(i64, i64)> {
+    me.spend.pairs().filter({ pair => pair.0 >= slot })
+}
+
+pub fn Memory.forget_spend_before(mut me: Memory, slot: i64) {
+    me.spend.retain({ s, _ => s >= slot })
+}
+

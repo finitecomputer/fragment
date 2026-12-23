@@ -1,0 +1,620 @@
+/// A blessed fragment has no repo until its first file (docs/api.md,
+/// Names; `fragment_core::seed::Making::SeedsLater`, the audit's move 5):
+/// its create answers with no code.storage call, it runs its template from
+/// the release, and its first writer (a file, a storage token, a deploy, a
+/// refresh) makes its repo and lands its template first. A chat never has
+/// a file, so it never asks code.storage for anything.
+/// Valid: a chat made while code.storage is down is usable at once, keeps
+/// working across a restart of every object, its alarm's passes make no
+/// repo once code.storage is back, and its first file makes it. Invalid:
+/// a copied template still makes its repo before answering, and a writer
+/// of the repo while code.storage is down fails as code.storage does,
+/// leaving the chat as it was. Replay: the alarm's pass again changes
+/// nothing. Races: two writers, the second while the first's commit is in
+/// flight; a delete while a writer's deploy is in flight; a delete as a
+/// writer's seed makes its repo, that repo deleted with that life; and the
+/// name made again, which gets a repo of its own, never the deleted
+/// life's (with its live).
+namespace fragment.e2e.lanes.chat_seed
+
+/// code.storage's latency while a race is set up: long enough that a
+/// request sent as the create answers lands inside the seed's first call.
+priv const SLOW: u64 = os.ms(800)
+
+/// code.storage's latency while a delete and the name made again land
+/// inside one call of a seed's deploy: each takes a few dozen ms here.
+priv const DEPLOY_SLOW: u64 = os.ms(1500)
+
+priv fn chat_seed_poll_now(api: fragment.e2e.api.Api, name: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("poll-now"))])))?
+}
+
+priv fn chat_seed_status(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } {
+    ((try api.status(owner, name)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+// a life's repo name, from its own key (crates/core codestorage.rs)
+priv fn chat_seed_repo_name(name: str, life: std.json.Value) -> str {
+    (fragment.core.codestorage.repo_name("", name, (life.as_str() ?? "")) ?? "")
+}
+
+priv fn chat_seed_chat(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, s: fragment.e2e.Suite, label: str) -> (str, fragment.e2e.api.Reply) needs { e2e.All } fails { base.Oops } {
+    let r = api.create_with(owner, js.obj([("label", js.of(s.name(label))), ("template", js.text("chat")), ("title", js.text("Seeded"))]))?
+    s.owned(r.body, owner)?
+    ("${(js.at(r.body, "name").as_str() ?? fail base.oops("a chat: $r"))}", r)
+}
+
+priv fn chat_seed_usable(name: str, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, session: str, mut s: fragment.e2e.Suite, when: str, id: str) needs { e2e.All } fails { base.Oops } {
+    let st = chat_seed_status(api, owner, name)
+    let posted = api.signed(owner, "POST", "/api/f/$name/channels/chat", .Some(js.obj([("id", js.of(id)), ("body", js.obj([("text", js.of("said $when"))]))])))?
+    let cookie = "fragment_site=${fragment.e2e.lanes.signin.site_cookie(api, session, name)?}"
+    let page = api.page(name, "", .Some(cookie))?
+    let files = api.signed(owner, "GET", "/api/f/$name/files", .None)?
+    s.ok(
+        "$when, it is a chat: its status says its template's code and no repo, a message is posted, its page is the chat's, and its files are none",
+        js.at(st, "repo") == js.text("") && js.at(st, "pins") == js.obj([("main", .Null), ("live", .Null)]) && (js.at(js.at(st, "code"), "id").as_str() is .Some(id) && id.starts_with("blessed:chat@"))
+            && js.at(js.at(js.at(st, "code"), "operations"), "notify_reply").is_object()
+            && posted.status == 200
+            && page.status == 200 && page.text.contains("id=\"chat-page\"")
+            && files.status == 200 && (js.array(js.at(files.body, "files")) is .Some(x) && x.is_empty()),
+        "${e2e.said(st)} / $posted / ${page.status} / $files",
+    )
+}
+
+priv fn chat_seed_waited(m: std.json.Value, part: str) -> bool {
+    (js.array(js.at(m, "waited")) is .Some(w) && w.contains(js.of(part)))
+}
+
+pub fn chat_seed(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("chat-seed", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Node, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    // every check here is made through code.storage's outages, latency
+    // and request counts: the fake's
+    if !s.store_levers() {
+        s.skip_lever("chat-seed: a chat made and seeded through code.storage's outages and latency", "outages, latency and request counts")
+        return
+    }
+    let wait = os.secs(30)
+    let owner = api.person()?
+    measure(s, api, owner)?
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(owner))?
+
+    // ---- made while code.storage is down: answered, and usable at once
+    s.fake()?.fail_all(true)
+    let (name, made) = chat_seed_chat(api, owner, s, "seed-down")?
+    let waited = fragment.e2e.api.timing_parts(made.header("server-timing"))
+    s.ok(
+        "a chat made while code.storage is down is made: its answer names no repo yet, and its waits no repo nor seed, its template installed from the release",
+        made.status == 200 && js.at(made.body, "repo") == js.text("") && !waited.any({ p => p == "repo" || p == "seed" }) && waited.any({ p => p == "install" }),
+        "$made ${made.header("server-timing")}",
+    )
+    chat_seed_usable(name, api, owner, session, mut s, "before its repo is made", "m1")?
+    // a writer of its repo while code.storage is down fails as code.storage does
+    let token = api.signed(owner, "GET", "/api/f/$name/storage-token", .None)?
+    s.ok(
+        "a writer of its repo then (a storage token) fails as code.storage does (502), and the chat is as it was",
+        token.status == 502 && js.at(chat_seed_status(api, owner, name), "repo") == js.text("") && api.signed(owner, "GET", "/api/f/$name/status", .None)?.status == 200,
+        token,
+    )
+
+    // ---- a restart of every object between the create and its seed
+    s.reload()?
+    chat_seed_usable(name, api, owner, session, mut s, "after a restart, its repo still not made", "m2")?
+
+    // ---- code.storage back: its alarm's passes make no repo (a chat has
+    // none until its first file), and nothing of it reached code.storage
+    s.fake()?.fail_all(false)
+    chat_seed_poll_now(api, name)?
+    let passed = s.eventually(wait, { => ((try api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("alarm"))])))) is .Ok(r) && js.at(r.body, "pollAt").as_i64() > .Some(fragment.e2e.api.now_ms())) })
+    let st = chat_seed_status(api, owner, name)
+    s.ok(
+        "code.storage back, its alarm's passes make no repo: a chat has none until its first file, and none of its own was ever asked of code.storage",
+        passed && js.at(st, "repo") == js.text("") && js.at(st, "pins") == js.obj([("main", .Null), ("live", .Null)]) && s.fake()?.repo_url(chat_seed_repo_name(name, js.at(st, "npub"))).is_none(),
+        st,
+    )
+    // its first file makes its repo, lands its template first, and commits on top
+    let wrote = api.signed(owner, "POST", "/api/f/$name/files", .Some(js.obj([
+        ("message", js.text("its first file")),
+        ("files", js.list([js.obj([("path", js.text("notes.md")), ("text", js.text("a note\n"))])])),
+    ])))?
+    let st = chat_seed_status(api, owner, name)
+    let repo = "${(js.at(st, "repo").as_str() ?? "")}"
+    let manifest: std.json.Value = (s.fake()?.file_at(repo, "live", "fragment.json").and_then({ move b => (try js.parse_bytes(b)).ok() }) ?? std.json.Value.Null)
+    let said = api.signed(owner, "GET", "/api/f/$name/channels/chat?after=0&limit=10", .None)?
+    s.ok(
+        "its first file makes its repo (named for its life) and lands its template first: live at the template's one commit, installed from it, the file on main above it, the messages said before kept",
+        wrote.status == 200
+            && s.fake()?.repo_url(chat_seed_repo_name(name, js.at(st, "npub"))) == .Some(repo.clone())
+            && js.of(manifest) == js.obj([("template", js.text("chat"))])
+            && s.fake()?.paths(repo, "live") == ["fragment.json"]
+            && s.fake()?.paths(repo, "main") == ["fragment.json", "notes.md"]
+            && js.at(js.at(st, "code"), "sha") == js.at(js.at(st, "pins"), "live")
+            && (js.array(js.at(said.body, "records")) is .Some(r) && r.len() == 2),
+        "$wrote ${std.json.encode(st)} ${std.json.encode(manifest)} $said",
+    )
+    // replay: another pass changes nothing
+    let packs = s.fake()?.requests(repo, "POST commit-pack")
+    chat_seed_poll_now(api, name)?
+    let again = s.eventually(wait, { => ((try api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("alarm"))])))) is .Ok(r) && js.at(r.body, "pollAt").as_i64() > .Some(fragment.e2e.api.now_ms())) })
+    s.ok(
+        "the alarm's pass again commits nothing more: its pins and its one commit stay",
+        again && js.at(chat_seed_status(api, owner, name), "pins") == js.at(st, "pins") && s.fake()?.requests(repo, "POST commit-pack") == packs,
+        chat_seed_status(api, owner, name),
+    )
+
+    // ---- every blessed template makes no repo; a copied one makes its
+    // repo and lands its template before answering
+    let made: Vec<(str, std.json.Value)> = []
+    for t in ["agent", "telegram", "skills", "brain", "sessions", "todo"] {
+        let r = api.create_with(owner, js.obj([("label", js.of(s.name("seed-$t"))), ("template", js.of(t))]))?
+        s.owned(r.body, owner)?
+        let none = (js.at(r.body, "name").as_str() is .Some(n) && s.fake()?.repo_url(chat_seed_repo_name(n, js.at(r.body, "npub"))).is_none())
+        made.push(("$t", js.obj([
+            ("status", js.of(r.status)),
+            ("repo", js.of(js.at(r.body, "repo"))),
+            ("none", js.of(none)),
+            ("waited", js.of(fragment.e2e.api.timing_parts(r.header("server-timing")))),
+        ])))
+    }
+    s.ok(
+        "an agent's, a connector's, a skills fragment's, a brain's and a session archive's create make no repo (none asked of code.storage); a template app's still makes its repo and lands its template before answering",
+        made.all({ pair =>let (t, m) = pair;
+            js.at(m, "status") == js.of(200i64)
+                && match t {
+                    "todo" => (js.at(m, "repo").as_str() is .Some(r) && !r.is_empty()) && chat_seed_waited(m, "repo") && chat_seed_waited(m, "seed"),
+                    _ => js.at(m, "repo") == js.text("") && js.at(m, "none") == js.yes(true) && !chat_seed_waited(m, "repo") && !chat_seed_waited(m, "seed"),
+                }
+        }),
+        js.list(made.map({ pair => let (t, m) = pair; js.list([js.of(t), js.of(m)]) })),
+    )
+
+    // ---- a writer as the create answers
+    s.fake()?.set_latency(SLOW)
+    let (raced, _) = chat_seed_chat(api, owner, s, "seed-race")?
+    let token = api.signed(owner, "GET", "/api/f/$raced/storage-token", .None)?
+    s.fake()?.set_latency(0u64)
+    let st = chat_seed_status(api, owner, raced)
+    let repo = "${(js.at(st, "repo").as_str() ?? "")}"
+    s.ok(
+        "a writer as the create answers (a storage token) lands its template first: its token names the repo made once, with the template's one commit under it",
+        token.status == 200 && !repo.is_empty() && js.at(token.body, "repo") == js.of(repo) && js.at(js.at(st, "pins"), "live").is_str()
+            && s.fake()?.requests(repo, "POST commit-pack") == 1 && s.paths(repo, "main")? == ["fragment.json"],
+        "$token ${std.json.encode(st)}",
+    )
+
+    // ---- a chat with a repo deleted, then the name made again: the repo
+    // goes with its life (named by its key); the new life has none until
+    // its first writer, which makes a fresh one of its own
+    let label = s.name("seed-gone")
+    let first = api.create_with(owner, js.obj([("label", js.of(label)), ("template", js.text("chat")), ("title", js.text("Seeded"))]))?
+    let gone = "${(js.at(first.body, "name").as_str() ?? "")}"
+    let kept = api.signed(owner, "GET", "/api/f/$gone/storage-token", .None)?
+    let old_repo = "${(js.at(chat_seed_status(api, owner, gone), "repo").as_str() ?? "")}"
+    let deleted = api.signed(owner, "DELETE", "/api/f/$gone", .None)?
+    let missing = api.status(owner, gone)?.status
+    let again = api.create_with(owner, js.obj([("name", js.of(gone)), ("template", js.text("chat")), ("title", js.text("Seeded again"))]))?
+    s.owned(again.body, owner)?
+    let fresh = js.at(chat_seed_status(api, owner, gone), "repo") == js.text("")
+    let token = api.signed(owner, "GET", "/api/f/$gone/storage-token", .None)?
+    let st = chat_seed_status(api, owner, gone)
+    let new_repo = "${(js.at(st, "repo").as_str() ?? "")}"
+    let manifest: std.json.Value = (s.fake()?.file_at(new_repo, "main", "fragment.json").and_then({ move b => (try js.parse_bytes(b)).ok() }) ?? std.json.Value.Null)
+    let (cleaned, last) = s.ended_cleaned(api, gone)
+    s.ok(
+        "a chat with a repo deleted is gone at once (404), its repo deleted with it; the same name made again has no repo until its first writer, which lands its own template in a fresh repo of its own (named for its new life)",
+        first.status == 200 && kept.status == 200 && deleted.status == 200 && missing == 404 && again.status == 200 && fresh && token.status == 200
+            && js.at(js.at(st, "pins"), "live").is_str()
+            && s.fake()?.repo_url(chat_seed_repo_name(gone, js.at(again.body, "npub"))) == .Some(new_repo.clone())
+            && !old_repo.is_empty() && new_repo != old_repo
+            && js.of(manifest) == js.obj([("template", js.text("chat"))])
+            && cleaned && s.fake()?.repo_deleted(old_repo) && !s.fake()?.repo_deleted(new_repo),
+        "$deleted $missing $again $token ${std.json.encode(st)} ${std.json.encode(manifest)} / $last",
+    )
+
+    // ---- a delete as a writer's seed makes its repo, then the name made
+    // again: that repo is the deleted life's alone (named by its key) and
+    // goes with it (`ended.repo-of-no-life`); the new life makes its own
+    let label = s.name("seed-gone-making")
+    let first = api.create_with(owner, js.obj([("label", js.of(label)), ("template", js.text("chat")), ("title", js.text("Seeded"))]))?
+    let gone = "${(js.at(first.body, "name").as_str() ?? "")}"
+    let old_name = chat_seed_repo_name(gone, js.at(first.body, "npub"))
+    s.fake()?.set_latency(SLOW)
+    let fake = s.fake()?
+    let (making, unrecorded, deleted, wrote) = scope {
+        let writer = fork { api.signed(owner, "GET", "/api/f/$gone/storage-token", .None)? }
+        // its seed's repo made at code.storage, the seed's next call on its way
+        let making = s.eventually(wait, { => fake.repo_url(old_name).is_some() })
+        let unrecorded = js.at(chat_seed_status(api, owner, gone), "repo") == js.text("")
+        let deleted = (try api.signed(owner, "DELETE", "/api/f/$gone", .None))
+        let wrote = (std.tasks.Task.join(move writer).ok().map({ move r => r.status }) ?? 0u16)
+        (making, unrecorded, deleted, wrote)
+    }
+    s.fake()?.set_latency(0u64)
+    let deleted = deleted?
+    let missing = api.status(owner, gone)?.status
+    let again = api.create_with(owner, js.obj([("name", js.of(gone)), ("template", js.text("chat")), ("title", js.text("Seeded again"))]))?
+    s.owned(again.body, owner)?
+    let token = api.signed(owner, "GET", "/api/f/$gone/storage-token", .None)?
+    let st = chat_seed_status(api, owner, gone)
+    let new_repo = "${(js.at(st, "repo").as_str() ?? "")}"
+    s.ok(
+        "a chat deleted as its first writer's seed makes its repo is gone at once (404), its writer answered 404; the same name made again lands its first writer's template in a fresh repo of its own",
+        first.status == 200 && making && unrecorded && deleted.status == 200 && wrote == 404 && missing == 404 && again.status == 200 && token.status == 200
+            && js.at(js.at(st, "pins"), "live").is_str() && s.fake()?.repo_url(chat_seed_repo_name(gone, js.at(again.body, "npub"))) == .Some(new_repo.clone()),
+        "$deleted $wrote $missing $again ${std.json.encode(st)}",
+    )
+    let (cleaned, last) = s.ended_cleaned(api, gone)
+    s.ok(
+        "the repo its seed made as its life ended is deleted with that life (ended.repo-of-no-life); the new life's stays",
+        cleaned && s.fake()?.repo_named_deleted(old_name) && !s.fake()?.repo_deleted(new_repo) && js.at(chat_seed_status(api, owner, gone), "repo") == js.of(new_repo),
+        "$last ($old_name)",
+    )
+
+    unfinished_seeds(mut s, api, owner, session)?
+
+}
+
+/// Time to usable (the audit's move 5), printed for its PR's evidence: with
+/// code.storage 150 ms a call, a new chat's, agent's and connector's create
+/// answered, and what code.storage was asked about its repo within 10 s of
+/// it (its alarm, due at once, included). Measured, not checked.
+priv fn measure(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    s.fake()?.set_latency(os.ms(150))
+    for t in ["chat", "agent", "telegram"] {
+        let t0 = clock.now()
+        let r = api.create_with(owner, js.obj([("label", js.of(s.name("measure-$t"))), ("template", js.of(t)), ("title", js.text("Measured"))]))?
+        let answered = e2e.millis(e2e.since(t0))
+        s.owned(r.body, owner)?
+        let name = "${(js.at(r.body, "name").as_str() ?? "")}"
+        e2e.sleep(os.secs(10))
+        let repo = ((fragment.core.codestorage.repo_name("", name, (js.at(r.body, "npub").as_str() ?? ""))) ?? std.Default.default())
+        let made = s.fake()?.repo_url(repo)
+        os.line("measure $t: create ${r.status} in $answered ms (server-timing ${r.header("server-timing")}); its repo ${(made ?? "none")}; code.storage requests about it within 10 s: ${s.fake()?.repo_requests(repo)} (and 1 to make it, when made)")
+    }
+    s.fake()?.set_latency(0u64)
+
+}
+
+priv fn unfinished_seeds_status(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } {
+    ((try api.status(owner, name)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+// its life's repo at code.storage, by the name its key gives it
+priv fn unfinished_seeds_repo_url(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, fake: fragment.fakes.codestorage.CodeStorage, name: str) -> Option<str> needs { e2e.All } {
+    let life = "${(js.at(unfinished_seeds_status(api, owner, name), "npub").as_str() ?? "")}"
+    fake.repo_url((fragment.core.codestorage.repo_name("", name, life) ?? std.Default.default()))
+}
+
+priv fn unfinished_seeds_poll_now(api: fragment.e2e.api.Api, name: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("poll-now"))])))?
+}
+
+priv fn unfinished_seeds_events(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, kind: str) -> Vec<i64> needs { e2e.All } {
+    let r = (try api.signed(owner, "GET", "/api/f/$name/events?tail=200", .None)).ok()
+    (r.map({ move r => seq.filter_map(js.items(js.at(r.body, "events")).filter({ e => js.at(e, "kind") == js.of(kind) }), { e => js.at(e, "id").as_i64() }) }) ?? std.Default.default())
+}
+
+priv fn unfinished_seeds_chat(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, s: fragment.e2e.Suite, label: str, title: str) -> str needs { e2e.All } fails { base.Oops } {
+    let r = api.create_with(owner, js.obj([("label", js.of(s.name(label))), ("template", js.text("chat")), ("title", js.of(title))]))?
+    if !(r.status == 200) { fail base.oops("a chat: $r") }
+    s.owned(r.body, owner)?
+    "${(js.at(r.body, "name").as_str() ?? "")}"
+}
+
+priv fn unfinished_seeds_manifest_at(s: fragment.e2e.Suite, repo: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    (s.file_at(repo, "main", "fragment.json")?.and_then({ move b => (try js.parse_bytes(b)).ok() }) ?? std.json.Value.Null)
+}
+
+priv fn unfinished_seeds_write(written: std.json.Value, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, half: str, key: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let text = "${e2e.pretty(written)}\n"
+    api.signed(owner, "POST", "/api/f/$half/files", .Some(js.obj([("files", js.list([js.obj([("path", js.text("fragment.json")), ("text", js.of(text))])])), ("key", js.of(key))])))?
+}
+
+/// The seed's boundaries, its first writer's: its repo made and its first
+/// commit failed, its first commit in flight, and its deploy in flight
+/// when its life ends. Each is watched from the fake's side (its repos, its
+/// requests, its branches), so no other request of the test's reaches the
+/// chat before the step it checks.
+priv fn unfinished_seeds(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, session: str) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(30)
+
+    // ---- its first writer's repo made and the answer lost on the way
+    // back, behind a busy org's newer repos: that writer fails, and the
+    // next one's create of that name is a 409, finds the repo by its name
+    // (its life's alone), past the list's first page, and lands its
+    // template there
+    s.fake()?.lose_repo_create_answer(150)
+    let lost = unfinished_seeds_chat(api, owner, s, "seed-lost", "Lost")?
+    let failed = api.signed(owner, "GET", "/api/f/$lost/storage-token", .None)?
+    let made = unfinished_seeds_repo_url(api, owner, s.fake()?, lost).is_some() && js.at(unfinished_seeds_status(api, owner, lost), "repo") == js.text("")
+    let token = api.signed(owner, "GET", "/api/f/$lost/storage-token", .None)?
+    let url = (unfinished_seeds_repo_url(api, owner, s.fake()?, lost) ?? std.Default.default())
+    s.ok(
+        "its first writer's repo made and the answer lost, behind 150 newer repos: that writer fails (5xx); the next finds that repo by its name, past the list's first page, and lands its template there",
+        failed.status >= 500 && made && token.status == 200 && js.at(js.at(unfinished_seeds_status(api, owner, lost), "pins"), "live").is_str() && js.at(unfinished_seeds_status(api, owner, lost), "repo") == js.of(url) && js.of(unfinished_seeds_manifest_at(s, url)?) == js.obj([("template", js.text("chat"))]),
+        "$failed / $token / ${e2e.said(unfinished_seeds_status(api, owner, lost))}",
+    )
+
+    // ---- its repo made, its first commit failed (Alex, #1042: 1 and 3)
+    s.fake()?.fail_commit_packs(true)
+    let half = match (try unfinished_seeds_chat(api, owner, s, "seed-half", "Half")) {
+        .Ok(n) => n,
+        .Err(e) => {
+            s.fake()?.fail_commit_packs(false)
+            fail e
+        }
+    }
+    // a copied template's first commit failed too: it has no manifest to
+    // give a client from before the face (only a blessed one's is the
+    // release's, its first commit's to be)
+    let copied = api.create_with(owner, js.obj([("label", js.of(s.name("seed-half-todo"))), ("template", js.text("todo"))]))?
+    s.owned(copied.body, owner)?
+    let copied_name = "${(js.at(copied.body, "name").as_str() ?? "")}"
+    let none = api.signed(owner, "GET", "/api/f/$copied_name/manifest", .None)?
+    let pending = api.signed(owner, "GET", "/api/f/$half/manifest", .None)?
+    s.ok(
+        "while their first commits fail, a copied template's GET manifest is 404, and a blessed one's answers the manifest its first commit will hold, with its title",
+        copied.status == 200 && none.status == 404 && pending.status == 200 && js.at(pending.body, "template") == js.text("chat") && js.at(js.at(pending.body, "meta"), "title") == js.text("Half"),
+        "$copied / $none / $pending",
+    )
+    // its first writer makes its repo; its commit fails
+    let first = api.signed(owner, "GET", "/api/f/$half/storage-token", .None)?
+    let failed = first.status == 502 && (unfinished_seeds_repo_url(api, owner, s.fake()?, half) is .Some(url) && s.fake()?.requests(url, "POST commit-pack") >= 1)
+    let url = (unfinished_seeds_repo_url(api, owner, s.fake()?, half) ?? std.Default.default())
+    // then code.storage down altogether: the first request of the chat since
+    s.fake()?.fail_all(true)
+    let st = unfinished_seeds_status(api, owner, half)
+    let cookie = "fragment_site=${fragment.e2e.lanes.signin.site_cookie(api, session, half)?}"
+    let page = api.page(half, "", .Some(cookie))?
+    let posted = api.signed(owner, "POST", "/api/f/$half/channels/chat", .Some(js.obj([("id", js.text("h1")), ("body", js.obj([("text", js.text("said with its repo made, its template not"))]))])))?
+    s.fake()?.fail_all(false)
+    s.ok(
+        "its repo made and its first commit failed, then code.storage down: the chat still serves its template from the release, its status names its repo and no pins, and a message is posted",
+        failed && page.status == 200 && page.text.contains("id=\"chat-page\"") && js.at(st, "repo") == js.of(url) && js.at(st, "pins") == js.obj([("main", .Null), ("live", .Null)]) && posted.status == 200,
+        "${e2e.said(st)} / ${page.status} / $posted",
+    )
+    // its writers, commits still refused: none goes ahead of its template
+    let token = api.signed(owner, "GET", "/api/f/$half/storage-token", .None)?
+    let deploy = api.signed(owner, "POST", "/api/f/$half/deploy", .Some(js.obj([])))?
+    let written = js.obj([("template", js.text("chat")), ("meta", js.obj([("title", js.text("Written"))]))])
+    let early = unfinished_seeds_write(written, api, owner, half, "half-early")?
+    s.ok(
+        "its repo made, its template not landed: a storage token, a deploy and a manifest write each fail as code.storage fails its commits (502), none minted, deployed (no \"nothing to deploy\") or committed",
+        [token.clone(), deploy.clone(), early.clone()].all({ r => r.status == 502 }) && s.head(url, "main")?.is_none() && unfinished_seeds_events(api, owner, half, "storage-token.minted").is_empty(),
+        "$token / $deploy / $early",
+    )
+    // commits back: the first writer lands the template, then its own write on top
+    s.fake()?.fail_commit_packs(false)
+    let late = unfinished_seeds_write(written, api, owner, half, "half-late")?
+    let main_after = unfinished_seeds_manifest_at(s, url)?
+    unfinished_seeds_poll_now(api, half)?
+    let settled = s.eventually(wait, { => ((try api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(half)), ("op", js.text("alarm"))])))) is .Ok(r) && js.at(r.body, "pollAt").as_i64() > .Some(fragment.e2e.api.now_ms())) })
+    let token = api.signed(owner, "GET", "/api/f/$half/storage-token", .None)?
+    let (landed, minted) = (unfinished_seeds_events(api, owner, half, "template"), unfinished_seeds_events(api, owner, half, "storage-token.minted"))
+    s.ok(
+        "commits back, a manifest write lands its template first and itself on top, which no later pass overwrites; a storage token then is minted after its template",
+        late.status == 200 && main_after == written && settled && unfinished_seeds_manifest_at(s, url)? == written
+            && landed.len() == 1 && token.status == 200 && (minted.get_view(0) is .Some(m) && landed[0] < m),
+        "$late / ${e2e.said(main_after)} / ${e2e.said(unfinished_seeds_manifest_at(s, url)?)} / $token / ${e2e.debug(landed)} ${e2e.debug(minted)}",
+    )
+
+    // ---- a second writer while the first's commit is in flight, its repo
+    // made (Alex, #1042: 1)
+    s.fake()?.set_latency(SLOW)
+    let flight = unfinished_seeds_chat(api, owner, s, "seed-flight", "Flight")?
+    let fake = s.fake()?
+    let (first, token, committing) = scope {
+        let first = fork { api.signed(owner, "GET", "/api/f/$flight/storage-token", .None)? }
+        // its seed read main in the repo it made: its commit is on its way
+        let committing = s.eventually(wait, { => (unfinished_seeds_repo_url(api, owner, fake, flight) is .Some(url) && fake.requests(url, "GET branch") >= 1) })
+        let token = try api.signed(owner, "GET", "/api/f/$flight/storage-token", .None)
+        (std.tasks.Task.join(move first), token, committing)
+    }
+    let (first, token) = (first?, token?)
+    s.fake()?.set_latency(0u64)
+    let (landed, minted) = (unfinished_seeds_events(api, owner, flight, "template"), unfinished_seeds_events(api, owner, flight, "storage-token.minted"))
+    s.ok(
+        "a second storage token asked once its repo is made and the first's commit is in flight waits for its template: both minted after it, on its one commit",
+        committing && first.status == 200 && token.status == 200 && landed.len() == 1 && minted.len() == 2 && minted.all({ m => landed[0] < m })
+            && (unfinished_seeds_repo_url(api, owner, s.fake()?, flight) is .Some(url) && s.fake()?.paths(url, "main") == ["fragment.json"] && s.fake()?.requests(url, "POST commit-pack") == 1),
+        "$first $token ${e2e.debug(landed)} ${e2e.debug(minted)}",
+    )
+
+    // ---- its life ends while its deploy's first live refresh is in
+    // flight, the name made again (Alex, #1042: 2, at b6472432 and
+    // 6e9635a3): that refresh lists live's files, writes live's pin and
+    // tree, and the install reads its manifest
+    let label = s.name("seed-deploy-gone")
+    let first = api.create_with(owner, js.obj([("label", js.of(label)), ("template", js.text("chat")), ("title", js.text("Seeded"))]))?
+    let gone = "${(js.at(first.body, "name").as_str() ?? "")}"
+    s.fake()?.set_latency(DEPLOY_SLOW)
+    let fake = s.fake()?
+    let (deploying, deleted, read, wrote) = scope {
+        // its first writer's seed, whose answer is the life's end (404)
+        let writer = fork { api.signed(owner, "GET", "/api/f/$gone/storage-token", .None)? }
+        // its deploy made live, and its refresh listed live's files: its
+        // next read of the manifest is on its way
+        let live_made = s.eventually(wait, { => (unfinished_seeds_repo_url(api, owner, fake, gone) is .Some(url) && fake.branch(url, "live").is_some()) })
+        let url = (unfinished_seeds_repo_url(api, owner, fake, gone) ?? std.Default.default())
+        let listed = fake.requests(url, "GET files/metadata")
+        let deploying = live_made && s.eventually(wait, { => fake.requests(url, "GET files/metadata") > listed })
+        let reads = fake.requests(url, "GET file")
+        let deleted = (try api.signed(owner, "DELETE", "/api/f/$gone", .None))
+        // that read answered after the delete: whatever its refresh writes
+        // next (live's pin and tree) it has written before the name is made again
+        let read = s.eventually(wait, { => fake.requests(url, "GET file") > reads })
+        let wrote = (std.tasks.Task.join(move writer).ok().map({ move r => r.status }) ?? 0u16)
+        (deploying, deleted, read, wrote)
+    }
+    let (deploying, deleted, read, wrote) = (deploying, deleted?, read, wrote)
+    // (a stale live pin left in the next life broke its create: it never answered)
+    let again = (try api.create_with(owner, js.obj([("name", js.of(gone)), ("template", js.text("chat")), ("title", js.text("Seeded after its deploy"))])))
+    let again = match again {
+        .Ok(r) => {
+            s.owned(r.body, owner)?
+            "${r.status}"
+        }
+        .Err(e) => "$e",
+    }
+    s.fake()?.set_latency(0u64)
+    // its first writer lands its own template
+    let healer = api.signed(owner, "GET", "/api/f/$gone/storage-token", .None)?
+    let st = unfinished_seeds_status(api, owner, gone)
+    let healed = healer.status == 200 && (js.at(st, "repo").as_str() is .Some(r) && !r.is_empty()) && js.at(js.at(st, "pins"), "live").is_str() && js.at(js.at(st, "pins"), "main") == js.at(js.at(st, "pins"), "live")
+    let manifest = unfinished_seeds_manifest_at(s, (js.at(st, "repo").as_str() ?? ""))?
+    s.ok(
+        "a chat deleted while its first writer's deploy's live refresh is in flight, the name made again: the delete waits for that step, the old writer is answered 404 and its seed writes nothing into the new life, which is made (no stale pin) and whose first writer lands its own template on main",
+        first.status == 200 && deploying && deleted.status == 200 && read && wrote == 404 && again == "200" && healed
+            && js.of(manifest) == js.obj([("template", js.text("chat"))]) && unfinished_seeds_events(api, owner, gone, "template").len() == 1,
+        "$deleted $again ${std.json.encode(st)} ${std.json.encode(manifest)}",
+    )
+    // ---- a deleted chat's name made again by its owner, its template's
+    // commit failing (#1072, when the new life found the deleted one's repo
+    // with its live): its first writer (a refresh) makes a fresh repo of its
+    // own and fails as that commit does, and pins no live; with commits
+    // back, its next writer lands its own, and the deleted life's repo, its
+    // live with it, is deleted
+    let kept = unfinished_seeds_chat(api, owner, s, "seed-kept", "The first life")?
+    let first_landed = api.signed(owner, "GET", "/api/f/$kept/storage-token", .None)?.status == 200 && js.at(js.at(unfinished_seeds_status(api, owner, kept), "pins"), "live").is_str()
+    let old_live = "${(js.at(js.at(unfinished_seeds_status(api, owner, kept), "pins"), "live").as_str() ?? "")}"
+    let url = (unfinished_seeds_repo_url(api, owner, s.fake()?, kept) ?? std.Default.default())
+    let deleted = api.signed(owner, "DELETE", "/api/f/$kept", .None)?
+    s.fake()?.fail_commit_packs(true)
+    let again = (try api.create_with(owner, js.obj([("name", js.of(kept)), ("template", js.text("chat")), ("title", js.text("The second life"))])))
+    let again = match again {
+        .Ok(r) => r,
+        .Err(e) => {
+            s.fake()?.fail_commit_packs(false)
+            fail e
+        }
+    }
+    s.owned(again.body, owner)?
+    let refreshed = api.signed(owner, "POST", "/api/f/$kept/refresh", .Some(js.obj([])))?
+    // its writer made a repo of its own, and its commit was refused
+    let new_url = (unfinished_seeds_repo_url(api, owner, s.fake()?, kept) ?? std.Default.default())
+    let tried = !new_url.is_empty() && new_url != url && s.fake()?.requests(new_url, "POST commit-pack") >= 1
+    unfinished_seeds_poll_now(api, kept)?
+    let pending_st = unfinished_seeds_status(api, owner, kept)
+    let landed_while_down = unfinished_seeds_events(api, owner, kept, "template")
+    s.fake()?.fail_commit_packs(false)
+    s.ok(
+        "a deleted chat's name made again by its owner, its template's commit refused: its first writer (a refresh) made a fresh repo of its own, not the deleted life's, and fails as that commit does (502); nothing (its alarm's pass neither) pins a live or lands its template",
+        first_landed && deleted.status == 200 && again.status == 200 && tried && refreshed.status == 502
+            && js.at(pending_st, "repo") == js.of(new_url) && js.at(js.at(pending_st, "pins"), "live").is_null() && landed_while_down.is_empty(),
+        "$refreshed / ${e2e.said(pending_st)} / ${e2e.debug(landed_while_down)}",
+    )
+    let healer = api.signed(owner, "GET", "/api/f/$kept/storage-token", .None)?
+    let st = unfinished_seeds_status(api, owner, kept)
+    let healed = healer.status == 200 && (js.at(js.at(st, "pins"), "live").as_str() is .Some(live) && live != old_live) && js.at(js.at(st, "pins"), "main") == js.at(js.at(st, "pins"), "live") && js.at(js.at(st, "code"), "sha") == js.at(js.at(st, "pins"), "live")
+    let (cleaned, last) = s.ended_cleaned(api, kept)
+    s.ok(
+        "commits back, its next writer lands its own template in its own repo: committed and deployed in this life, installed from its live; the deleted life's repo, with its live, is deleted",
+        healed && js.of(unfinished_seeds_manifest_at(s, new_url)?) == js.obj([("template", js.text("chat"))]) && unfinished_seeds_events(api, owner, kept, "template").len() == 1
+            && cleaned && s.fake()?.repo_deleted(url) && !s.fake()?.repo_deleted(new_url),
+        "${e2e.said(st)} ${e2e.said(unfinished_seeds_manifest_at(s, new_url)?)} / $last",
+    )
+    pending_install_held(mut s, api, owner)?
+}
+
+priv const LOCKED: u64 = os.secs(5)
+
+priv fn pending_install_held_lever(api: fragment.e2e.api.Api, name: str, on: Option<bool>) -> std.json.Value needs { e2e.All } {
+    let body = js.obj([("fragment", js.of(name)), ("op", js.text("hold-install"))])
+    if on is .Some(on) {
+        js.put(mut body, "on", js.of(on))
+    }
+    ((try api.unsigned("POST", "/api/test/fragment", .Some(body))).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+priv fn pending_install_held_status(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } {
+    ((try api.status(owner, name)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+priv fn pending_install_held_events(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, kind: str) -> u64 needs { e2e.All } {
+    let r = (try api.signed(owner, "GET", "/api/f/$name/events?tail=200", .None)).ok()
+    (r.map({ move r => js.items(js.at(r.body, "events")).filter({ e => js.at(e, "kind") == js.of(kind) }).len() }) ?? 0)
+}
+
+/// The held life's other side: deleted, and its name made again as an app.
+/// `over` is set as it ends, well or not (Rust's `is_finished()`).
+priv fn pending_install_held_over(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, gone: str, over: std.sync.Atomic<bool>) -> (u16, u16) needs { e2e.All } fails { base.Oops } {
+    defer over.store(true, .SeqCst)
+    let deleted = api.signed(owner, "DELETE", "/api/f/$gone", .None)?.status
+    let again = api.create_with(owner, js.obj([("name", js.of(gone)), ("template", js.text("todo"))]))?.status
+    (deleted, again)
+}
+
+/// A writer's ask beside the held install; `over` as above.
+priv fn pending_install_held_token(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, beside: str, over: std.sync.Atomic<bool>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    defer over.store(true, .SeqCst)
+    api.signed(owner, "GET", "/api/f/$beside/storage-token", .None)?
+}
+
+/// A chat's create installs its template from the release (plane.rs
+/// `install_pending`) holding the plane's lock, as every install does
+/// (Codex, #1042 at cd21e345). Its install held where its release's reads
+/// are (`hold-install`): a delete, and the name made again as an app,
+/// waits for it, never landing its own life to have the chat's install
+/// written over it; and a writer's seed, its install from live, comes after
+/// it, never overwritten by it. Each sequence's other side is let run for
+/// `LOCKED` before the hold is let go: with the lock it cannot finish.
+priv fn pending_install_held(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let wait = os.secs(30)
+
+    // ---- held, its life deleted and the name made again as an app
+    let gone = s.named(api, owner, "seed-install-gone")?
+    pending_install_held_lever(api, gone, .Some(true))
+    let asked = std.sync.Atomic.new(false)
+    let (made, others, ran, held) = scope {
+        let made = fork { api.create_with(owner, js.obj([("name", js.of(gone)), ("template", js.text("chat")), ("title", js.text("Held install"))]))? }
+        let held = s.eventually(wait, { => js.at(pending_install_held_lever(api, gone, .None), "waiting") == js.yes(true) })
+        let others = fork {
+            pending_install_held_over(api, owner, gone, asked)?
+        }
+        // with the lock, the delete waits for the install: they cannot end
+        let ran = s.eventually(LOCKED, { => asked.load(.SeqCst) })
+        pending_install_held_lever(api, gone, .Some(false))
+        (std.tasks.Task.join(move made), std.tasks.Task.join(move others), ran, held)
+    }
+    let made = made?
+    let (deleted, again) = others?
+    if again == 200 {
+        s.owned(js.obj([("name", js.of(gone))]), owner)?
+    }
+    let landed = s.eventually(wait, { => pending_install_held_events(api, owner, gone, "template") >= 1 })
+    let st = pending_install_held_status(api, owner, gone)
+    s.ok(
+        "a chat's create, its install from the release held, the name deleted and made again as an app: the delete waits for the install, the app's life lands its own template, and nothing of the chat is installed in it",
+        held && !ran && made.status == 200 && deleted == 200 && again == 200 && landed
+            && (js.at(js.at(st, "code"), "id").as_str() is .Some(id) && !id.starts_with("blessed:")) && js.at(js.at(st, "code"), "sha") == js.at(js.at(st, "pins"), "live") && js.at(st, "kind") == js.text("app"),
+        "held $held ran $ran create ${made.status} delete $deleted again $again landed $landed ${e2e.said(st)}",
+    )
+
+    // ---- held, a writer's seed beside it
+    let beside = s.named(api, owner, "seed-install-beside")?
+    pending_install_held_lever(api, beside, .Some(true))
+    let told = std.sync.Atomic.new(false)
+    let (made, token, ran, held) = scope {
+        let made = fork { api.create_with(owner, js.obj([("name", js.of(beside)), ("template", js.text("chat")), ("title", js.text("Held beside"))]))? }
+        let held = s.eventually(wait, { => js.at(pending_install_held_lever(api, beside, .None), "waiting") == js.yes(true) })
+        let token = fork {
+            pending_install_held_token(api, owner, beside, told)?
+        }
+        // with the lock, the seed's commit and install wait for it
+        let ran = s.eventually(LOCKED, { => told.load(.SeqCst) })
+        pending_install_held_lever(api, beside, .Some(false))
+        (std.tasks.Task.join(move made), std.tasks.Task.join(move token), ran, held)
+    }
+    let made = made?
+    s.owned(made.body, owner)?
+    let token = token?
+    let st = pending_install_held_status(api, owner, beside)
+    s.ok(
+        "a chat's create, its install from the release held, a writer's seed beside it: the seed waits, then installs live over it, never under it (its code is live's)",
+        held && !ran && made.status == 200 && token.status == 200
+            && js.at(js.at(st, "pins"), "live").is_str() && js.at(js.at(st, "code"), "sha") == js.at(js.at(st, "pins"), "live") && (js.at(js.at(st, "code"), "id").as_str() is .Some(id) && id.starts_with("blessed:chat@")),
+        "held $held ran $ran create ${made.status} $token ${e2e.said(st)}",
+    )
+
+}

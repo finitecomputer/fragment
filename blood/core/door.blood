@@ -1,0 +1,344 @@
+/// An agent's doors (docs/api.md, "An agent's doors"): ways its owner
+/// reaches it other than its chat, run by its computer (SimpleX, decision
+/// 32; Paul's design of 2026-10-23). A door's id is a connector's
+/// (`connectors::id_ok`), and the deployment's policy says which may be
+/// opened (`connectors::Policy::authorize`). Only its owner opens one, and only
+/// what came through it speaks for them; the agent itself can do neither.
+///
+/// - **A ticket** starts a link, an unlink, or an adoption (its owner keeps
+///   their SimpleX conversation with their old finite.computer agent, set
+///   aside from its move's stage: FIN-463; an adoption is a link to a
+///   contact that exists already, so it is redeemed as a link's is). The platform makes one at
+///   its owner's ask alone (from Settings), for one agent on one computer,
+///   for `TICKET_MS`, and signs it as the agent fragment's own key; the
+///   computer's bridge checks it with that key (its view's `key` for the
+///   agent) and takes each once. A link's ticket is redeemed at the
+///   platform once too, with the door's public key.
+/// - **The door's key** is the bridge's, made for each link, its private
+///   half in a file of the bridge's own. The platform holds the public half
+///   in the agent fragment, and lets it go the moment its owner unlinks.
+/// - **A relayed record** (what its owner said through the door, carried to
+///   their chat with it: docs/chat-records.md) is signed by the door's key
+///   over where it is posted and all it says (`record_digest`). The
+///   platform takes one only as a post by that agent, for its owner, so
+///   signed, signed lately (`SKEW_MS`); an app publishes none
+///   (`effects::check_record`).
+///
+/// - **A hosted door** is a connector fragment its owner bound as one of
+///   their agent's doors, running the platform's blessed template named
+///   for the door (`telegram`): it carries their messages in its own
+///   channels, `relayed` exactly `Hosted::relayed`, unsigned, since the
+///   platform knows which fragment publishes (`effects::check_record`).
+///   Its binding is the connector fragment's, set by its owner in person.
+///
+/// The digests are tagged (`fragment door …`), so no signature made for
+/// one is another's, nor a NIP-98 event's. The bridge computes the same
+/// ones (images/bridge/src/simplex/door.rs); the vectors in the tests
+/// below hold both to them.
+namespace fragment.core.door
+
+/// The door SimpleX is (a relayed record's `via`).
+pub const SIMPLEX: str = "simplex"
+
+/// A connector fragment bound as `door` of its owner's `agent`, while its
+/// code is still the blessed template of that name and the deployment
+/// allows the door: what it may say it relays.
+@derive(Eq)
+pub struct Hosted {
+    pub door: str,
+    /// The agent fragment.
+    pub agent: str,
+    /// The owner's identity, as a relayed record's `for` names them.
+    pub owner: str,
+}
+
+/// The one `relayed` its records may carry.
+pub fn Hosted.relayed(me: Hosted) -> std.json.Value {
+    js.obj([("via", shape.of(me.door)), ("for", shape.of(me.owner)), ("agent", shape.of(me.agent))])
+}
+
+/// The blessed template a fragment's installed code is (`code.loader_id`,
+/// `blessed:<template>@<release>`), if it is one.
+pub fn blessed_template(loader_id: str) -> Option<str> {
+    base.split_once((try loader_id.strip_prefix("blessed:")).ok()?, "@").map({ move pair => let (t, _) = pair; t })
+}
+
+/// Where a SimpleX connector's jobs reach their own door (cell/door.mjs):
+/// a name of the platform's, never one on the internet.
+pub const DOOR_HOST: str = "door.fragment.internal"
+
+/// The headers that tell a door which door is asked (`door_id`) and the
+/// connector that asks (its name, its inbox's): the platform's alone to
+/// set, over whatever a job set (cell/src/jobs.rs; cell/door.mjs reads them).
+pub const DOOR_NAME_HEADER: str = "x-fragment-door"
+pub const CONNECTOR_HEADER: str = "x-fragment-connector"
+
+/// A file a door answers its connector's job (`GET /file`) names its
+/// SHA-256 here: a fetch that keeps it (`keep`) stores it as that blob of
+/// the connector's, checked as it is stored (cell/src/jobs.rs).
+pub const FILE_SHA_HEADER: str = "x-door-sha256"
+
+/// A door id's digits of its connector's life.
+pub const DOOR_LIFE_HEX: u64 = 12
+
+/// Whether a bridge's refusal of a SimpleX handover (`error`, a 4xx) lets
+/// go of its computer's moved mark: only the first ask's, and not one
+/// saying it is moved. A retried ticket's refusal proves nothing of the
+/// ask before it, which may have packed the link and stopped its core
+/// (Codex's round on 744c41078).
+pub fn handover_refusal_unmarks(error: str, retried: bool) -> bool {
+    !retried && error != "moved"
+}
+
+/// Whether a fragment's answer (its HTTP `status`, typed `error` and
+/// `message`) says it was never made, or was deleted: that one typed
+/// `not_found` alone (`fragment_proto::NOT_CREATED`). Any other 404, a
+/// route's or an untyped one, is a fragment that is there and answered
+/// wrong: never read as one with nothing in it (a way back's count of its
+/// connector's unfinished intake runs, Rule C).
+pub fn never_made(status: u16, error: str, message: str) -> bool {
+    status == 404 && error == "not_found" && message == fragment.proto.NOT_CREATED
+}
+
+/// A SimpleX connector's door: its name and the first `DOOR_LIFE_HEX` hex
+/// digits of a digest of its life's own key (its npub, drawn new for each
+/// life), as its repo is named (`codestorage::repo_name`). A name made
+/// again, by anyone, never reaches a door an earlier life made, nor the
+/// SimpleX link it holds. `None`: not a fragment's name, or not a key's npub.
+pub fn door_id(name: str, life: str) -> Option<str> {
+    if !fragment.proto.valid_fragment_name(name) || !fragment.core.npub.is_identity(life) {
+        return .None
+    }
+    let digest = std.enc.hex_str(std.crypto.sha256(base.bytes("fragment door life\0$life")))
+    .Some("$name--${digest[..DOOR_LIFE_HEX]}")
+}
+
+/// The fragment a door's id is of: a connector's (`door_id`), or, for a
+/// door the e2e's lever starts by a fragment's name alone, that name.
+pub fn door_of(id: str) -> Option<str> {
+    if fragment.proto.valid_fragment_name(id) {
+        return .Some(id.clone())
+    }
+    let (name, life) = base.rsplit_once(id, "--")?
+    let digits = life.len() == DOOR_LIFE_HEX && base.bytes(life).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+    if digits && fragment.proto.valid_fragment_name(name) { .Some(name) } else { .None }
+}
+
+/// Where a job's fetch of `raw` goes, from a fragment whose installed code
+/// is the blessed template `blessed`: to its own door (the URL, `Some`)
+/// when it names `DOOR_HOST`, or out (`None`: the egress check's to judge).
+/// Only a SimpleX connector reaches a door, the one named as its fragment
+/// is (cell/src/jobs.rs): any other fragment's fetch of the door's host is
+/// refused, never sent out, as is one with a port or credentials.
+pub fn door_route(raw: str, blessed: Option<str>) -> Option<std.url.Url> fails { base.Oops } {
+    let .Ok(url) = try std.url.parse(raw) else { return .None }
+    if base.trim_end(url.host, ".") != DOOR_HOST {
+        return .None
+    }
+    if blessed != .Some(SIMPLEX) {
+        fail base.oops("$DOOR_HOST is a SimpleX connector's own door: no other fragment reaches it")
+    }
+    let plain = url.scheme == "https" && url.host == DOOR_HOST && url.port.is_none() && url.userinfo.is_empty()
+    if !plain {
+        fail base.oops("its door is https://$DOOR_HOST/<what it asks>, with no port or credentials")
+    }
+    .Some(url)
+}
+
+/// The label of a connector made for an agent labelled `agent_label`, its
+/// door `door`, within `room` bytes (`fragment_proto::label_room`): the
+/// agent's label cut so it, `-<door>` and a taken label's `-<n>` fit, as
+/// Settings' `connectorLabel` cuts it (cell/shell/shell.js).
+pub fn connector_label(agent_label: str, door: str, room: u64) -> str {
+    let keep = std.num.min(room.saturating_sub("-$door-9999".len()), agent_label.len())
+    let cut = base.trim_end((base.part(agent_label, 0, keep) ?? agent_label.clone()), "-")
+    "$cut-$door"
+}
+
+/// A ticket holds this long after it is made: its owner's page hands it
+/// to the bridge at once.
+pub const TICKET_MS: i64 = 10 * 60_000
+
+/// A relayed record's `at` (when its door signed it) is at most this far
+/// from the platform's clock as it is posted: a signed record copied from
+/// the chat later is no message of its owner's again.
+pub const SKEW_MS: i64 = 10 * 60_000
+
+/// What a ticket starts.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "lowercase")
+@shape.Serde(rename_all: "lowercase")
+pub enum Act {
+    Link,
+    Unlink,
+    Adopt,
+    /// The operators' move of its computer's link into its connector's
+    /// door (docs/bridge.md, "SimpleX"): its computer's core stopped for
+    /// good, its databases that door's first save.
+    Handover,
+    /// That move's way back: its door's newest save placed on its computer,
+    /// whose door key is taken again.
+    Back,
+}
+
+pub fn Act.as_str(move me: Act) -> str {
+    match me {
+        .Link => "link",
+        .Unlink => "unlink",
+        .Adopt => "adopt",
+        .Handover => "handover",
+        .Back => "back",
+    }
+}
+
+/// Whether it opens the door (a key is redeemed with its ticket): a
+/// link, an adoption, or a move's way back.
+pub fn Act.opens(move me: Act) -> bool {
+    (me is .Link | .Adopt | .Back)
+}
+
+/// A ticket, as the platform hands its owner's page one and the page hands
+/// it to the bridge (docs/api.md, "An agent's doors").
+@derive(Eq, std.Json, shape.Serde)
+pub struct Ticket {
+    pub door: str,
+    pub act: Act,
+    /// The agent fragment.
+    pub agent: str,
+    pub computer: str,
+    /// 32 hex, the platform's randomness.
+    pub nonce: str,
+    /// When it stops holding, ms since the epoch.
+    pub exp: i64,
+    /// The agent fragment's key's BIP-340 signature of `digest` (128 hex).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub sig: str,
+}
+
+priv fn hex_of(s: str, len: u64) -> bool {
+    s.len() == len && base.bytes(s).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// A computer's id: `computer:` and lowercase hex.
+pub fn computer_ok(id: str) -> bool {
+    ((try id.strip_prefix("computer:")).ok() is .Some(h) && !h.is_empty() && h.len() <= 64 && base.bytes(h).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }))
+}
+
+/// Its fields' shapes. None can hold a line break, so its digest reads
+/// one way only.
+pub fn Ticket.well_formed(me: Ticket) -> bool {
+    fragment.core.connectors.id_ok(me.door) && fragment.proto.valid_fragment_name(me.agent) && computer_ok(me.computer) && hex_of(me.nonce, 32) && me.exp > 0 && (me.sig.is_empty() || hex_of(me.sig, 128))
+}
+
+/// What its signature signs.
+pub fn Ticket.digest(me: Ticket) -> [u8; 32] {
+    assert me.well_formed() // a ticket's digest is of a well-formed ticket
+    let text = "fragment door ticket 1\n${me.door}\n${me.act.as_str()}\n${me.agent}\n${me.computer}\n${me.nonce}\n${me.exp}"
+    std.crypto.sha256(base.bytes(text)).clone()
+}
+
+/// A relayed record's `relayed`, read.
+@derive(Eq)
+pub struct Relayed {
+    /// The door it came through.
+    pub via: str,
+    /// The person it speaks for: its agent's owner.
+    pub for_: str,
+    /// The agent fragment whose door signed it.
+    pub agent: str,
+    /// When its door signed it, ms since the epoch.
+    pub at: i64,
+    /// The door's key's signature of `record_digest` (128 hex).
+    pub sig: str,
+}
+
+/// Whether `body` says it relays someone (has `relayed` at all).
+pub fn relays(body: std.json.Value) -> bool {
+    body.get_view("relayed").is_some()
+}
+
+/// `body`'s `relayed`: none when it has none; what is wrong with one that
+/// is not a door's.
+pub fn relayed(body: std.json.Value) -> Option<Result<Relayed, base.Oops>> {
+    let r = body.get_view("relayed")?
+    .Some(try read_relayed(r))
+}
+
+priv fn read_relayed(o: std.json.Value) -> Relayed fails { base.Oops } {
+    if !o.is_object() {
+        fail base.oops("is an object")
+    }
+    let via = text_of(o, "via").filter({ v => fragment.core.connectors.id_ok(v) }) ?? fail base.oops("names its door (via, a connector's id)")
+    let for_ = text_of(o, "for").filter({ f => !f.is_empty() && f.len() <= 128 }) ?? fail base.oops("names whom it speaks for (for)")
+    let agent = text_of(o, "agent").filter({ a => fragment.proto.valid_fragment_name(a) }) ?? fail base.oops("names its agent fragment (agent)")
+    let at = js.at(o, "at").as_i64().filter({ t => t > 0 }) ?? fail base.oops("says when its door signed it (at, ms)")
+    let sig = text_of(o, "sig").filter({ s => hex_of(s, 128) }) ?? fail base.oops("carries its door's signature (sig, 128 hex)")
+    Relayed { via, for_, agent, at, sig }
+}
+
+priv fn text_of(o: std.json.Value, k: str) -> Option<str> {
+    o.get_view(k)?.as_str()
+}
+
+/// Whether a relayed record may be appended to a fragment `fragment_owner`
+/// owns, posted by an agent whose owner is `agent_owner` (each as the
+/// platform holds it: an npub, or 64 hex): only into its agent's owner's
+/// own fragment. A door signs the fragment's name, not its life, and a
+/// name is free the moment its fragment is deleted; anyone may make one by
+/// that full name, public, taking posts from anyone, and it would take
+/// their words (security candidate 10: a SimpleX mirror chat deleted and
+/// made again by a stranger). Every door relays only into its owner's
+/// own: a SimpleX door into the chat its agent made for them, a hosted
+/// door into its own channels (`Hosted`, its binding its owner's).
+pub fn lands_in_owners(fragment_owner: str, agent_owner: str) -> bool {
+    !agent_owner.is_empty() && fragment.core.npub.display(fragment_owner) == fragment.core.npub.display(agent_owner)
+}
+
+/// What a door signs a relayed record by: the fragment, channel and post
+/// id it is posted under, and its body as canonical JSON (`canonical`)
+/// less `relayed.sig`.
+pub fn record_digest(door: str, name: str, channel: str, id: str, body: std.json.Value) -> [u8; 32] {
+    let unsigned = body.clone()
+    let relayed = js.at(body, "relayed").clone()
+    if relayed.is_object() {
+        js.drop(mut relayed, "sig")
+        js.put(mut unsigned, "relayed", relayed)
+    }
+    let text = "fragment door record 1\n$door\n$name\n$channel\n$id\n"
+    canonical(unsigned, mut text)
+    std.crypto.sha256(base.bytes(text)).clone()
+}
+
+/// `v` as JSON with each object's keys in order and no space: the same
+/// text from the same value, whatever order its keys came in.
+pub fn canonical(v: std.json.Value, mut out: str) {
+    match v {
+        .Object { keys, values } => {
+            let m = sorted.Map.of(js.members(v))
+            let entries = m.entries_view()
+            out.push("{")
+            for i in 0..entries.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(js.text(entries[i].0).encode())
+                out.push(":")
+                canonical(entries[i].1, mut out)
+            }
+            out.push("}")
+        }
+        .List { items: a } => {
+            out.push("[")
+            for i in 0..a.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                canonical(a[i], mut out)
+            }
+            out.push("]")
+        }
+        _ => out.push(v.encode()),
+    }
+}
+

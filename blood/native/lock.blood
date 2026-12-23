@@ -1,0 +1,45 @@
+namespace chan
+
+/// A lock whose value is taken out and put back: for what `std.sync.Mutex`
+/// cannot do, since its closure takes nothing linear with it and, in a
+/// generic function, changes no local. Put back at once; never wait between.
+pub struct Lock<T> {
+    /// Of one place: it holds the value while nobody works on it.
+    at: std.sync.Shared<std.sync.Channel<T>>,
+}
+
+pub fn Lock.new<T: ?Discard + std.Portable + std.Storable>(move value: T) -> Lock<T> {
+    let l = Lock { at: std.sync.Shared.new(std.sync.Channel.new<T>(1)) }
+    l.back(move value)
+    l
+}
+
+pub fn Lock.share<T: ?Discard + std.Portable + std.Storable>(l: Lock<T>) -> Lock<T> {
+    Lock { at: l.at.share() }
+}
+
+/// The value, for this task alone until `back`.
+pub fn Lock.lent<T: ?Discard + std.Portable + std.Storable>(l: Lock<T>) -> T {
+    match l.at.with({ c => (try c.recv()) }) {
+        .Ok(value) => move value,
+        .Err(_) => base.broken("a lock is never closed"),
+    }
+}
+
+pub fn Lock.back<T: ?Discard + std.Portable + std.Storable>(l: Lock<T>, move value: T) {
+    let place: Option<T> = .Some(move value)
+    let sent = l.at.with({ c => offered(c, mut place) })
+    nothing(move place)
+    match move sent {
+        .Ok(_) => {}
+        // it has room for the one thing there is, and is never closed
+        .Err(.Full { item }) => l.back(move item),
+        .Err(.Closed { item }) => l.back(move item),
+    }
+}
+
+/// Lets it go; the last one ends the value with `drop_value`.
+pub fn Lock.free_with<T: ?Discard + std.Portable + std.Storable>(move l: Lock<T>, drop_value: |move T| -> ()) {
+    let Lock { at } = move l
+    std.sync.Shared.release_with(move at, { move c => std.sync.Channel.close_drain(move c, { move v => drop_value(move v) }) })
+}

@@ -1,0 +1,18 @@
+namespace fragment.core.call_grants
+
+test "grant target validates names and rejects self" {
+    assert (try check_grant_target("chute--a1b2", "brain--c3d4", "ingest")).is_ok()
+    assert (try check_grant_target("chute--a1b2", "chute--a1b2", "ingest")).is_err()
+    assert (try check_grant_target("chute--a1b2", "not-a-fragment", "ingest")).is_err()
+    assert (try check_grant_target("chute--a1b2", "brain--c3d4", "BadOp")).is_err()
+    assert (try check_grant_target("chute--a1b2", "brain--c3d4", "")).is_err()
+}
+
+test "wait schedule is bounded" {
+    assert invoke_wait_ms(0) == .Some(250)
+    assert invoke_wait_ms(1) == .Some(500)
+    assert invoke_wait_ms(3) == .Some(1_000)
+    assert invoke_wait_ms(5) == .Some(2_000)
+    assert invoke_wait_ms(INVOKE_WAIT_POLLS_MAX - 1) == .Some(2_000)
+    assert invoke_wait_ms(INVOKE_WAIT_POLLS_MAX) == .None
+}

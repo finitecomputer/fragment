@@ -1,0 +1,238 @@
+/// `across`: FIN-238's quality gate.
+namespace fragment.bench_search
+
+/// The quality gate's bar (FIN-238, decision 5): the federated answer's
+/// nDCG@10 within this share of the union index's.
+priv const GATE_SHARE: f64 = 0.95
+
+/// What the gate compares, in the order of each question's rankings.
+priv const SYSTEMS: [str; 8] = [
+    "federated (by wiki, the route's merge)",
+    "union (one index, the shipped engine)",
+    "fbrain hybrid",
+    "federated + pooled word statistics (bench prototype, B)",
+    "union, exact float32 meaning leg (diagnosis C1)",
+    "union, fbrain's words leg (diagnosis C2)",
+    "union, legs 50 deep (diagnosis C3)",
+    "federated, one round re-scored with pooled IDF (the route's since #954, B′)",
+]
+
+/// The corpus's chunks, one after another.
+priv fn all_chunks(cuts: [fragment.bench_search.across.Cut]) -> Vec<fragment.core.searchable.Chunk> {
+    let out: Vec<fragment.core.searchable.Chunk> = []
+    for c in cuts {
+        for chunk in c.chunks { out.push(chunk.1.clone()) }
+    }
+    out
+}
+
+/// Each chunk's vector, by its input's hash.
+priv fn vectors_by_hash(chunks: [fragment.core.searchable.Chunk], move vectors: Vec<Vec<f32>>) -> Map<str, Vec<f32>> {
+    let out: Map<str, Vec<f32>> = Map.new()
+    let at = 0u64
+    for v in move vectors {
+        out.insert(chunks[at].hash.clone(), v)
+        at += 1
+    }
+    out
+}
+
+/// The places among `pages` of each wiki's, by the wiki's name.
+priv fn by_wiki(pages: [(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)]) -> Vec<Vec<u64>> {
+    let out: sorted.Map<str, Vec<u64>> = sorted.Map.new()
+    for i in 0..pages.len {
+        out.edit(fragment.bench_search.across.wiki_of(pages[i].0.path), [], { mut cuts => cuts.push(i) })
+    }
+    out.values()
+}
+
+/// What the gate searches: the whole corpus's index, each wiki's, and
+/// Finite Brain's hybrid.
+pub struct Gated {
+    priv union: fragment.bench_search.across.Index,
+    priv fragments: Vec<fragment.bench_search.across.Index>,
+    // Finite Brain's hybrid: its lexical search over sections, fused with an
+    // exact float32 scan (a section by its best chunk)
+    priv fts: fragment.bench_search.sqlite.Fts,
+    priv units: Vec<(str, Vec<f32>)>,
+}
+
+pub fn Gated.free(move me: Gated) needs { rusqlite.Raw } {
+    me.union.free()
+    for f in move me.fragments { f.free() }
+    me.fts.free()
+}
+
+pub fn Gated.build(dir: str, pages: [(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)], cuts: [fragment.bench_search.across.Cut], vector_of: Map<str, Vec<f32>>, dims: u64) -> Gated needs { os.All, rusqlite.Raw } fails { base.Oops } {
+    let union = fragment.bench_search.across.Index.build(paths.join(dir, "union.sqlite3"), cuts, seq.range(0, cuts.len), vector_of, dims)?
+    let fragments = wiki_indexes(dir, pages, cuts, vector_of, dims)?
+    let fts = fragment.bench_search.sqlite.Fts.create(paths.join(dir, "fbrain.sqlite3"), .None)?
+    for pair in pages {
+        let _ = fts.put_page(pair.0.path, pair.1)?
+    }
+    let units: Vec<(str, Vec<f32>)> = []
+    for c in cuts {
+        for (section, chunk, _, _) in c.chunks {
+            units.push((section.clone(), fragment.core.search_index.unit(vector_of.lookup(chunk.hash) ?? []) ?? []))
+        }
+    }
+    Gated { union, fragments, fts, units }
+}
+
+/// An index for each wiki.
+priv fn wiki_indexes(dir: str, pages: [(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)], cuts: [fragment.bench_search.across.Cut], vector_of: Map<str, Vec<f32>>, dims: u64) -> Vec<fragment.bench_search.across.Index> needs { os.All, rusqlite.Raw } fails { base.Oops } {
+    let out: Vec<fragment.bench_search.across.Index> = []
+    for which in by_wiki(pages) {
+        out.push(fragment.bench_search.across.Index.build(paths.join(dir, "wiki-${out.len()}.sqlite3"), cuts, which, vector_of, dims)?)
+    }
+    out
+}
+
+/// Finite Brain's exact scan: the sections nearest `v`, each by its best
+/// chunk.
+pub fn Gated.nearest(me: Gated, v: [f32]) -> Vec<str> {
+    let u = fragment.core.search_index.unit(v) ?? []
+    let best: Map<str, f32> = Map.new()
+    for (section, c) in me.units {
+        let d = fragment.bench_search.across.dot(c, u)
+        let was = best.lookup(section) ?? -std.f32.INFINITY
+        best.insert(section.clone(), std.num.max(was, d))
+    }
+    let all: Vec<(str, f32)> = []
+    best.for_each({ section, d => all.push((section.clone(), d)) })
+    all.sort_by({ a, b => nums.total_cmp(b.1.to_f64(), a.1.to_f64()).then(a.0.cmp(b.0)) })
+    all.truncate(DEPTH)
+    all.map({ pair => pair.0.clone() })
+}
+
+/// The hits' sections.
+priv fn sections_of(hits: [fragment.bench_search.across.Hit]) -> Vec<str> { seq.map(hits, { h => h.section.clone() }) }
+
+/// One question's best `K` sections by each of `SYSTEMS`, in their order.
+pub fn Gated.ranked(me: Gated, q: str, v: [f32]) -> Vec<Vec<str>> needs { rusqlite.Raw } fails { base.Oops } {
+    let fed = fragment.bench_search.across.federated(me.fragments, q, v, K)?
+    let uni = sections_of(me.union.search(q, v, K)?)
+    let fb = seq.first_of(fragment.bench_search.sqlite.rrf([me.fts.fbrain(q, DEPTH)?, me.nearest(v)], RRF_K), K)
+    let pooled = fragment.bench_search.across.federated_pooled(me.fragments, q, v, K)?
+    let usual = fragment.bench_search.across.Variant.default()
+    let exact = sections_of(me.union.search_variant(q, v, K, .None, fragment.bench_search.across.Variant { exact: true, depth: usual.depth }, .None)?)
+    let fb_words = me.fts.fbrain(q, 100)?
+    let words = sections_of(me.union.search_variant(q, v, K, .None, usual, .Some(fb_words))?)
+    let shallow = sections_of(me.union.search_variant(q, v, K, .None, fragment.bench_search.across.Variant { exact: usual.exact, depth: 50 }, .None)?)
+    let rescored = fragment.bench_search.across.federated_rescored(me.fragments, q, v, K)?
+    [fed, uni, fb, pooled, exact, words, shallow, rescored]
+}
+
+/// FIN-238's quality gate (src/across.rs): the corpus cut by wiki, each
+/// searched as a fragment's index, merged as the route merges, against one
+/// index over the whole corpus and Finite Brain's hybrid. Prints and
+/// writes aggregates; each question's top pages go to the work directory
+/// (`across-details.jsonl`), the pool to judge.
+priv fn gate(args: Args) -> str needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let work = args.work()?
+    let window = nums.read_u32(args.get("window") ?? "8192") ?? fail base.oops("--window: a token count")
+    let marks = fragment.bench_search.corpus.Marks.new()
+    let (pages, _) = load(marks, args.need("corpus")?)?
+    let questions = questions(args.need("questions")?, pages)?
+    let embeddings = fragment.bench_search.embed.Embeddings.open(args.embedder()?, work)?
+    let done = try gated(args, marks, work, window, pages, questions, mut embeddings)
+    embeddings.free()
+    done?
+}
+
+/// `gate`, its questions read and its embedder open.
+priv fn gated(args: Args, marks: fragment.bench_search.corpus.Marks, work: str, window: u32, pages: [(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)], questions: [Question], mut embeddings: fragment.bench_search.embed.Embeddings) -> str needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let prefix = args.get("document-prefix")
+    let cuts = fragment.bench_search.across.cut(marks, pages, window, prefix)
+    let chunks = all_chunks(cuts)
+    say_err("${pages.len} pages, ${chunks.len()} chunks, ${questions.len} questions")
+    let inputs: Vec<str> = chunks.map({ c => c.input.clone() })
+    let vectors = embeddings.documents(inputs, true)?
+    let vector_of = vectors_by_hash(chunks, move vectors)
+    let dir = paths.join(work, "across")
+    files.create_dir_all(dir) catch { e => fail base.oops(e.says) }
+    say_err("building the indexes")
+    let all = Gated.build(dir, pages, cuts, vector_of, embeddings.dims)?
+    let done = try judged(args, work, window, prefix, all, pages.len, questions, embeddings)
+    all.free()
+    done?
+}
+
+/// The questions, asked of every system, and the verdict.
+priv fn judged(args: Args, work: str, window: u32, prefix: Option<str>, all: Gated, pages: u64, questions: [Question], embeddings: fragment.bench_search.embed.Embeddings) -> str needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    say_err("searching: ${questions.len} questions over ${all.fragments.len()} wikis")
+    let rankings: Vec<Vec<Vec<str>>> = []
+    for q in questions {
+        let (v, _) = embeddings.query(q.q)?
+        rankings.push(all.ranked(q.q, v)?)
+    }
+    let answerable: Vec<u64> = seq.range(0, questions.len).filter({ i => questions[i].answerable() })
+    let kinds: sorted.Map<str, u64> = sorted.Map.new()
+    for i in answerable {
+        kinds.edit(questions[i].kind.clone(), 0, { mut n => n += 1 })
+    }
+    let ndcg: Vec<f64> = []
+    let systems: Vec<std.json.Value> = []
+    for s in 0..SYSTEMS.len {
+        let by_kind: sorted.Map<str, f64> = sorted.Map.new()
+        for k in kinds.keys() {
+            let _ = by_kind.insert(k.clone(), scored({ ids, judged, k => fragment.bench_search.metrics.ndcg(ids, judged, k) }, questions, rankings, s, of_kind(questions, answerable, k)))
+        }
+        ndcg.push(scored({ ids, judged, k => fragment.bench_search.metrics.ndcg(ids, judged, k) }, questions, rankings, s, answerable))
+        systems.push(js.obj([
+            ("system", js.text(SYSTEMS[s])),
+            ("ndcg_at_10", js.of(ndcg[s])),
+            ("recall_at_10", js.of(scored({ ids, judged, k => fragment.bench_search.metrics.recall(ids, judged, k) }, questions, rankings, s, answerable))),
+            ("success_at_10", js.of(scored({ ids, judged, k => fragment.bench_search.metrics.success(ids, judged, k) }, questions, rankings, s, answerable))),
+            ("ndcg_by_kind", js.of(by_kind)),
+        ]))
+    }
+    let passed = ndcg[0] >= GATE_SHARE * ndcg[1] && ndcg[0] >= ndcg[2]
+    let sizes: Vec<u64> = all.fragments.map({ f => f.chunks() })
+    sizes.sort()
+    let least = std.num.max(ndcg[1], f64.MIN_POSITIVE)
+    let report = js.obj([
+        ("model", js.text(embeddings.embedder.id())),
+        ("dimensions", js.of(embeddings.dims)),
+        ("window", js.of(window)),
+        ("document_prefix", js.of(prefix.clone())),
+        ("pages", js.of(pages)),
+        ("chunks", js.of(all.union.chunks())),
+        ("wikis", js.of(all.fragments.len())),
+        ("wiki_chunks_sorted", js.of(sizes)),
+        ("questions", js.of(questions.len)),
+        ("answerable", js.of(answerable.len())),
+        ("answerable_by_kind", js.of(kinds)),
+        ("systems", js.list(systems)),
+        ("gate", js.obj([
+            ("federated_over_union", js.of(ndcg[0] / least)),
+            ("bar", js.of(GATE_SHARE)),
+            ("federated_minus_fbrain", js.of(ndcg[0] - ndcg[2])),
+            ("passed", js.yes(passed)),
+        ])),
+        ("pooled_prototype", js.obj([
+            ("over_union", js.of(ndcg[3] / least)),
+            ("minus_fbrain", js.of(ndcg[3] - ndcg[2])),
+        ])),
+    ])
+    write_across_details(work, questions, rankings)?
+    let bytes = js.pretty_bytes(report)
+    reported(args, bytes)?
+    "${std.text.from_utf8_lossy(bytes)}\n"
+}
+
+/// Each question's top pages by system: names the corpus's pages, so it
+/// stays in the work directory.
+priv fn write_across_details(work: str, questions: [Question], rankings: [Vec<Vec<str>>]) needs { os.All } fails { base.Oops } {
+    let names: [str; 8] = ["federated", "union", "fbrain", "pooled", "exact", "fbrain_words", "depth50", "rescored"]
+    let details = ""
+    for i in 0..questions.len {
+        let said: Vec<(str, std.json.Value)> = [("id", js.text(questions[i].id))]
+        for s in 0..names.len {
+            said.push((names[s].clone(), js.of(rankings[i][s].map({ id => fragment.bench_search.metrics.page_of(id) }))))
+        }
+        details.push(js.raw_of(js.obj(said)))
+        details.push("\n")
+    }
+    files.write_text(paths.join(work, "across-details.jsonl"), details) catch { e => fail base.oops(e.says) }
+}

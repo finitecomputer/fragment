@@ -1,0 +1,154 @@
+/// A folder walked, and lines of a file read and written: what moving.rs
+/// takes from the crate `walkdir` and from `BufRead` and `BufWriter`.
+namespace fragment.bridge.moving
+
+/// One entry of the tree.
+@derive(Eq)
+pub struct Found {
+    pub path: str,
+    /// Its path under the root, `/` between names; `""` the root.
+    pub p: str,
+    pub depth: u64,
+    /// Whether it is a folder itself (a link to one is not).
+    pub dir: bool,
+    /// Whether its name is text; if not, `path` and `p` only show it.
+    pub named: bool,
+}
+
+/// Its path under the root as the manifest names it.
+pub fn Found.rel(e: Found) -> str fails { base.Oops } {
+    if !e.named {
+        fail base.oops("${e.path} has a name that is not UTF-8")
+    }
+    e.p.clone()
+}
+
+/// `WalkDir::new(root).follow_links(false).sort_by_file_name()`: each folder
+/// before what is in it, that in its names' order.
+pub struct Walk {
+    /// What comes next, last first.
+    waiting: Vec<Found>,
+    /// The folder last answered, whose entries come next.
+    open: Option<Found>,
+}
+
+pub fn Walk.new(root: str) -> Walk needs { bridge.All } {
+    Walk { waiting: [Found { path: root.clone(), p: "", depth: 0, dir: files.is_dir(root), named: true }], open: .None }
+}
+
+/// The folder last answered is not gone into.
+pub fn Walk.pass(mut w: Walk) {
+    w.open = .None
+}
+
+/// The next entry; an error, when a folder does not read.
+pub fn Walk.next(mut w: Walk) -> Option<Found> needs { bridge.All } fails { base.Oops } {
+    let open = std.mem.replace(mut w.open, .None)
+    if open is .Some(dir) {
+        w.waiting.append_move(entries_of(dir)?)
+    }
+    let e = (try w.waiting.pop()).ok()?
+    if e.dir {
+        w.open = .Some(e.clone())
+    }
+    .Some(e)
+}
+
+/// What is in a folder, its names' order backwards.
+priv fn entries_of(dir: Found) -> Vec<Found> needs { bridge.All } fails { base.Oops } {
+    let there = std.os.list_dir_lossless(dir.path) catch { std.os.Errno { code } => fail base.oops("IO error for operation on ${dir.path}: ${os.of(code)}") }
+    let found: Vec<(Vec<u8>, Found)> = []
+    for e in there.entries {
+        found.push((std.bytes.of_str(e.name), dir.within(e.name, e.kind is .Dir, true)))
+    }
+    for raw in there.invalid {
+        found.push((raw.clone(), dir.within(std.text.from_utf8_lossy(raw), false, false)))
+    }
+    found.sort_by({ a, b => b.0.cmp(a.0) })
+    found.map({ pair => pair.1.clone() })
+}
+
+priv fn Found.within(dir: Found, name: str, is_dir: bool, named: bool) -> Found {
+    Found { path: paths.join(dir.path, name), p: if dir.p.is_empty() { name.clone() } else { "${dir.p}/$name" }, depth: dir.depth + 1, dir: is_dir, named }
+}
+
+/// What a `BufReader` and a `BufWriter` hold.
+priv const HELD_BYTES: u64 = 64 << 10
+
+/// `BufReader::lines()`: a file's lines, each without its end.
+pub linear struct Lines {
+    file: files.File,
+    held: Vec<u8>,
+    at: u64,
+    ended: bool,
+}
+
+pub fn Lines.new(move file: files.File) -> Lines {
+    Lines { file: move file, held: [], at: 0, ended: false }
+}
+
+pub fn Lines.close(move l: Lines) needs { bridge.All } {
+    let Lines { file, held: _, at: _, ended: _ } = move l
+    file.close()
+}
+
+pub fn Lines.next(mut l: Lines) -> Option<str> needs { bridge.All } fails { os.Error } {
+    // bounded by the file's bytes
+    let from = l.at
+    loop {
+        while from < l.held.len() && l.held[from] != '\n' {
+            from += 1
+        }
+        if from < l.held.len() || l.ended {
+            break
+        }
+        // what was said goes before more is read
+        let _ = seq.drain_first(mut l.held, l.at)
+        from -= l.at
+        l.at = 0
+        let buf = Vec.zeroed_u8(HELD_BYTES)
+        let n = l.file.read(mut buf)?
+        l.ended = n == 0
+        l.held.append_cloned(buf[..n].to_vec())
+    }
+    if from == l.at && l.at == l.held.len() {
+        return .None
+    }
+    let line = l.held[l.at..from].to_vec()
+    let whole = from < l.held.len()
+    l.at = if whole { from + 1 } else { from }
+    if whole && line.len() > 0 && line[line.len() - 1] == '\r' {
+        line.truncate(line.len() - 1)
+    }
+    .Some(files.text(line)?)
+}
+
+/// `BufWriter`: lines on their way to a file.
+pub linear struct Written {
+    file: files.File,
+    held: Vec<u8>,
+}
+
+pub fn Written.new(move file: files.File) -> Written {
+    Written { file: move file, held: [] }
+}
+
+pub fn Written.line(mut w: Written, text: str) needs { bridge.All } fails { os.Error } {
+    w.held.append_cloned(std.bytes.of_str(text))
+    w.held.push('\n')
+    if w.held.len() >= HELD_BYTES {
+        w.flush()?
+    }
+}
+
+priv fn Written.flush(mut w: Written) needs { bridge.All } fails { os.Error } {
+    let held = std.mem.replace(mut w.held, [])
+    w.file.write_all(held)?
+}
+
+/// Its last lines written, and its file closed.
+pub fn Written.close(move w: Written) needs { bridge.All } fails { os.Error } {
+    let Written { file, held } = move w
+    defer file.close()
+    file.write_all(held)?
+}

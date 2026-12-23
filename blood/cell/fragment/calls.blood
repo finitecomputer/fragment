@@ -1,0 +1,693 @@
+/// A fragment's calls from inside the platform as types: each call's
+/// route, its body, and its answer, defined once. The other objects, the
+/// queues' consumers and the router's levers ask with them
+/// (`fragment::call`, or `fragment::pass` for an answer passed on unread),
+/// and the fragment decodes the same body and answers the same type
+/// (`FragmentCell::called`), so the two ends agree at compile time, as a
+/// person's list's calls (principal/calls.rs) and the Registry's do.
+///
+/// entry.mjs makes some of them too: a run's Workflow (`Job`) and the app
+/// facet's capabilities (`Files`, `Search`), naming the same paths through
+/// `routed::InternalRoute`; JavaScript cannot share these types, so the
+/// e2e's jobs, files and search sections hold the two ends together.
+///
+/// Every call's path is `/call/…`, and it carries `HEADER` (set by
+/// `routed::internal_request`), which the router never passes (nor an
+/// inbox: `fragment_core::manifest::inbox_header_ok`): a request without it
+/// is the router's, and is never decoded as one of these.
+namespace fragment.cell.fragment.calls
+
+pub const HEADER: str = "x-fragment-call"
+
+/// A record relayed through an agent's door (channels.rs `door_checked`),
+/// checked by that agent's fragment: posted by its agent `identity`,
+/// through the door `door` its owner opened, its `digest` signed (`sig`)
+/// by that door's key. 404 when there is no such fragment.
+@derive(std.Json, shape.Serde)
+pub struct DoorCheck {
+    pub identity: str,
+    pub door: str,
+    pub digest: str,
+    pub sig: str,
+}
+
+pub const DoorCheck.PATH: str = "/call/door/check"
+impl fragment.cell.routed.Call<fragment.cell.error.Nothing> for DoorCheck {
+    fn path(_c: Self) -> str { DoorCheck.PATH }
+}
+
+/// A connector fragment of its owner's (`actor`), bound by them as the
+/// agent's door `door` (doors.rs): it is theirs, and an agent, and says so.
+@derive(std.Json, shape.Serde)
+pub struct DoorActor {
+    pub owner: str,
+    pub door: str,
+    pub actor: str,
+}
+
+/// The agent's identity, its fragment's own key's.
+@derive(std.Json, shape.Serde)
+pub struct AgentIdentity {
+    pub identity: str,
+}
+
+pub const DoorActor.PATH: str = "/call/door/actor"
+impl fragment.cell.routed.Call<AgentIdentity> for DoorActor {
+    fn path(_c: Self) -> str { DoorActor.PATH }
+}
+
+/// Its face, for whatever names it: an agent shows by its fragment's
+/// (share.rs `name_agents`).
+@derive(std.Json, shape.Serde)
+pub struct FaceOf {}
+
+/// Its title, and an agent's picture's address; none for one it has not.
+@derive(Default, std.Json, shape.Serde)
+pub struct Named {
+    pub title: Option<str>,
+    pub picture: Option<str>,
+}
+
+pub const FaceOf.PATH: str = "/call/face"
+impl fragment.cell.routed.Call<Named> for FaceOf {
+    fn path(_c: Self) -> str { FaceOf.PATH }
+}
+
+/// Its life (FIN-678): the identity its agent acts as, else its npub; none
+/// where no life holds the name (never made, or ended). What its person's
+/// Vault binds a grant to as it is set (vault.rs `lives_now`), so a
+/// fragment made again under the name is not granted it.
+@derive(std.Json, shape.Serde)
+pub struct LifeOf {}
+
+pub const LifeOf.PATH: str = "/call/life"
+impl fragment.cell.routed.Call<Option<str>> for LifeOf {
+    fn path(_c: Self) -> str { LifeOf.PATH }
+}
+
+/// Checks whether `principal` (or `identity`, when provided) can currently
+/// invoke `op` on this fragment (strictly a `query` when `query_only` is true),
+/// and if so returns this fragment's current life (`npub`). Answers `None` if
+/// the fragment does not exist, `principal` lacks access, or `op` is undeclared
+/// (or not a query when `query_only`) — uniform across all failures so granting
+/// or adding a schedule guard never acts as an existence oracle for private
+/// fragments.
+@derive(std.Json, shape.Serde)
+pub struct TargetCheck {
+    pub principal: str,
+    pub op: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub query_only: bool,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub identity: Option<fragment.proto.Identity>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub acting_for: Option<str>,
+}
+
+pub const TargetCheck.PATH: str = "/call/target-check"
+impl fragment.cell.routed.Call<Option<str>> for TargetCheck {
+    fn path(_c: Self) -> str { TargetCheck.PATH }
+}
+
+/// What an agent member's owner lends it here for someone else's ask
+/// (members.rs `lend_here`), asked by that agent's fragment at each use
+/// (runs_on.rs `lent_now`): `place` is the key the ask's mandate names, so
+/// a fragment made again under its name lends nothing.
+/// `asker`, whose ask it is, with `request`, their record that asked (its
+/// channel and seq): what their owner allowed once is lent to it alone
+/// (owner_ask.rs `lent_once`); none takes nothing allowed once.
+@derive(shape.Serde)
+pub struct LendOf {
+    pub agent: str,
+    pub place: str,
+    pub asker: str,
+    pub request: Option<(str, i64)>,
+}
+
+impl std.Json for LendOf {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("agent", x.agent)
+        o.field("place", x.place)
+        o.field("asker", x.asker)
+        o.field("request", js.maybe_two(x.request))
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        LendOf.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let (agent, place, asker) = (f.need<str>("agent")?, f.need<str>("place")?, f.need<str>("asker")?)
+        LendOf { agent, place, asker, request: js.read_maybe_two(f.maybe_value("request")? ?? std.json.Value.Null)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("struct LendOf")
+    }
+}
+
+pub const LendOf.PATH: str = "/call/lend"
+impl fragment.cell.routed.Call<fragment.proto.Lend> for LendOf {
+    fn path(_c: Self) -> str { LendOf.PATH }
+}
+
+/// What a card asks (owner_ask.rs): `what` as `permit::Ask::what` names it,
+/// about `fragment` (a lend's place, with its `key`; a dangerous action's
+/// fragment, with its `title`, and a cap's `micros`, none the default).
+@derive(std.Json, shape.Serde)
+pub struct Card {
+    pub what: str,
+    pub fragment: str,
+    pub key: Option<str>,
+    pub title: Option<str>,
+    pub micros: Option<i64>,
+}
+
+/// An agent fragment's: a card for `asks` in the chat its asker's newest
+/// turn runs in (a lend's: one of theirs that lends it not), else their own
+/// newest chat with the agent (`asker` none: a lend's, the one other person
+/// whose proven ask is open). Answers the chat it asked in, if any.
+@derive(std.Json, shape.Serde)
+pub struct AskFor {
+    pub asker: Option<str>,
+    pub asks: str,
+    pub card: Card,
+}
+
+pub const AskFor.PATH: str = "/call/ask"
+impl fragment.cell.routed.Call<Option<str>> for AskFor {
+    fn path(_c: Self) -> str { AskFor.PATH }
+}
+
+/// A chat's: the card, in `agent`'s `turn`, posted (or the same one still
+/// open kept) while `asks` is in it. Answers whether it is.
+@derive(std.Json, shape.Serde)
+pub struct PostAsk {
+    pub agent: str,
+    pub asker: str,
+    pub asks: str,
+    pub turn: str,
+    pub card: Card,
+}
+
+pub const PostAsk.PATH: str = "/call/ask/post"
+impl fragment.cell.routed.Call<bool> for PostAsk {
+    fn path(_c: Self) -> str { PostAsk.PATH }
+}
+
+/// A lend's place: `by`'s Allow once (`always` false) or Always here of
+/// `what` (`spend`, `accounts`) for `agent` on `asker`'s ask, answered on
+/// its card in another chat. Taken only where `key` is this life's, and
+/// `by` is the agent's owner.
+@derive(std.Json, shape.Serde)
+pub struct LendAnswer {
+    /// The card that asked (its chat's own key and its seq): what a retry of
+    /// its answer writes again is nothing.
+    pub ask: str,
+    pub agent: str,
+    pub asker: str,
+    pub key: str,
+    pub what: str,
+    pub always: bool,
+    pub by: str,
+}
+
+pub const LendAnswer.PATH: str = "/call/ask/lend"
+impl fragment.cell.routed.Call<fragment.cell.error.Nothing> for LendAnswer {
+    fn path(_c: Self) -> str { LendAnswer.PATH }
+}
+
+/// Its reach, whether its link opens it, and whether it is an agent
+/// fragment shared past its owner, for an operator's census (reach.rs).
+@derive(std.Json, shape.Serde)
+pub struct ReachOf {}
+
+@derive(std.Json, shape.Serde)
+pub struct Reach {
+    pub kind: fragment.proto.FragmentKind,
+    pub reach: bool,
+    pub beyond: bool,
+    /// An agent fragment shared past its owner and their own agents, as
+    /// one from before FIN-544 is (alone.rs); none in an older answer.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub shared: bool,
+}
+
+pub const ReachOf.PATH: str = "/call/reach"
+impl fragment.cell.routed.Call<Reach> for ReachOf {
+    fn path(_c: Self) -> str { ReachOf.PATH }
+}
+
+/// Who may read it now, and whether its root page is a blessed first page
+/// that can be served directly on a framed redemption (auth.rs `frame_target`).
+@derive(std.Json, shape.Serde)
+pub struct FrameTarget {
+    pub visibility: fragment.proto.Visibility,
+    /// True when the fragment runs a blessed template whose `site/index.html`
+    /// is owned by the release (`blessed::first_page`).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub direct_page: bool,
+}
+
+/// Who may read it now, for a frame's redemption (auth.rs `frame_target`).
+@derive(std.Json, shape.Serde)
+pub struct VisibilityOf {}
+
+pub const VisibilityOf.PATH: str = "/call/visibility"
+impl fragment.cell.routed.Call<FrameTarget> for VisibilityOf {
+    fn path(_c: Self) -> str { VisibilityOf.PATH }
+}
+
+/// An agent fragment's picture, for `GET /api/identities/<npub>/picture`:
+/// its bytes, as the fragment streams them (runs_on.rs `picture`).
+@derive(std.Json, shape.Serde)
+pub struct Picture {}
+
+pub const Picture.PATH: str = "/call/picture"
+impl fragment.cell.routed.Call<worker.Response> for Picture {
+    fn path(_c: Self) -> str { Picture.PATH }
+}
+
+/// `agent`, just made by `person` (members.rs `agent_made`), comes in
+/// beside them when they are a member here who is not its owner, at their
+/// role. Anything else changes nothing.
+@derive(std.Json, shape.Serde)
+pub struct AgentMade {
+    pub person: str,
+    pub agent: str,
+}
+
+pub const AgentMade.PATH: str = "/call/agent-made"
+impl fragment.cell.routed.Call<fragment.cell.error.Nothing> for AgentMade {
+    fn path(_c: Self) -> str { AgentMade.PATH }
+}
+
+/// The turns place `place` (a fragment's name) holds open for agent
+/// `agent`, this agent fragment's (runs_on.rs `turns_in`): all of them,
+/// one for each asker whose ask of it there is open, as the place's own
+/// records say (asks.rs), its `version` of them. Whose ask a turn is is
+/// the place's to say, never the agent's computer's (FIN-720). An older
+/// version than the one held changes nothing.
+@derive(std.Json, shape.Serde)
+pub struct TurnsIn {
+    pub agent: str,
+    pub place: str,
+    pub version: i64,
+    pub turns: Vec<PlaceTurn>,
+}
+
+/// One asker's open ask of an agent in its place: the newest of its
+/// turns, the place's mandate for it (none for an agent's own words,
+/// which nothing proves), until when it holds.
+@derive(std.Json, Eq, shape.Serde)
+pub struct PlaceTurn {
+    pub turn: str,
+    pub asker: str,
+    pub mandate: Option<str>,
+    pub until: i64,
+}
+
+pub const TurnsIn.PATH: str = "/call/turns-in"
+impl fragment.cell.routed.Call<fragment.cell.error.Nothing> for TurnsIn {
+    fn path(_c: Self) -> str { TurnsIn.PATH }
+}
+
+/// Agent `identity`, this agent fragment's, was added to `fragment`, its
+/// membership made at `at` (runs_on.rs `flush_joined`): when it runs on a
+/// computer, its `tasks` say so (once by the membership: a retry posts
+/// nothing twice), and that computer is woken.
+@derive(std.Json, shape.Serde)
+pub struct AgentJoined {
+    pub identity: str,
+    pub fragment: str,
+    pub at: i64,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct JoinedAnswer {
+    /// Whether it heard: false for an agent that runs on no computer, or
+    /// is not this fragment's.
+    pub told: bool,
+    /// Whether its `tasks` say so: false where it declares none to post to.
+    pub posted: bool,
+}
+
+pub const AgentJoined.PATH: str = "/call/agent-joined"
+impl fragment.cell.routed.Call<JoinedAnswer> for AgentJoined {
+    fn path(_c: Self) -> str { AgentJoined.PATH }
+}
+
+/// Record `seq` of `channel` in `fragment`, for agent `identity`, this
+/// agent fragment's, posted at `at` (ms), from the outbox of a fragment it
+/// follows (deliveries.rs `wake`): handed to its host (runs_on.rs
+/// `agent_wake`), a computer's guest told which chat has news. Answers
+/// whether one took it: none for an agent with no host. 404 for an agent
+/// that is not this fragment's (made again since).
+@derive(std.Json, shape.Serde)
+pub struct AgentWake {
+    pub identity: str,
+    pub fragment: str,
+    pub channel: str,
+    pub seq: i64,
+    pub at: Option<i64>,
+}
+
+pub const AgentWake.PATH: str = "/call/agent-wake"
+impl fragment.cell.routed.Call<bool> for AgentWake {
+    fn path(_c: Self) -> str { AgentWake.PATH }
+}
+
+/// The invite waiting on `email` here, answered by the person `identity`,
+/// who signs in as it, verified (registry/invites.rs): `yes`, they accept
+/// it, and their `agents` come in with them (decision 64),
+/// at most `AGENTS_PER_OWNER_MAX`; no, they decline it. 404 when none
+/// waits. A yes answers the role they hold now, in the life the claim was
+/// made in (`Claimed`); a no, none.
+@derive(std.Json, shape.Serde)
+pub struct InviteAnswer {
+    pub email: str,
+    pub identity: str,
+    pub agents: Vec<str>,
+    pub yes: bool,
+}
+
+/// A yes's claim: the role it left its person with, and the life (its
+/// key, runs_on.rs `life_key`) it made them a member of, which their
+/// sign-in after it names (fragment_core::site_signin).
+@derive(std.Json, shape.Serde)
+pub struct Claimed {
+    pub role: fragment.proto.Role,
+    pub life: str,
+}
+
+pub const InviteAnswer.PATH: str = "/call/invite"
+impl fragment.cell.routed.Call<Option<Claimed>> for InviteAnswer {
+    fn path(_c: Self) -> str { InviteAnswer.PATH }
+}
+
+/// A wipe's end of a fragment its person `owner` owns (wipe.rs; ended.rs
+/// `wipe_owned`): its life ended, its repo with it, and what one pass of
+/// its alarm would clean, cleaned now. The lists of `owner` and `agents`
+/// are not waited on: the wipe empties them. 403 for someone else's.
+@derive(std.Json, shape.Serde)
+pub struct WipeOwned {
+    pub owner: str,
+    pub agents: Vec<str>,
+}
+
+/// Whether a life ended now, and the ended lives still to clean (`left`;
+/// 0: done) with what each has left (`lives`).
+@derive(std.Json, shape.Serde)
+pub struct OwnedEnded {
+    pub ended: bool,
+    pub left: u64,
+    pub lives: Vec<fragment.core.wipe.LifeLeft>,
+}
+
+pub const WipeOwned.PATH: str = "/call/wipe/owned"
+impl fragment.cell.routed.Call<OwnedEnded> for WipeOwned {
+    fn path(_c: Self) -> str { WipeOwned.PATH }
+}
+
+/// A wipe's leave (wipe.rs; ended.rs `wipe_membership`): the wiped person,
+/// or an agent of theirs, leaves this fragment of someone else's, as a
+/// member leaves. Answers whether they were a member.
+@derive(std.Json, shape.Serde)
+pub struct WipeMembership {
+    pub principal: str,
+    pub kind: fragment.proto.IdentityKind,
+}
+
+pub const WipeMembership.PATH: str = "/call/wipe/membership"
+impl fragment.cell.routed.Call<bool> for WipeMembership {
+    fn path(_c: Self) -> str { WipeMembership.PATH }
+}
+
+/// What the delivery consumer tells a fragment of one of its deliveries
+/// (deliveries.rs `delivery_report`).
+@derive(std.Json, shape.Serde)
+pub struct Report {
+    pub incarnation: str,
+    pub kind: fragment.cell.deliveries.DeliveryKind,
+    pub url: str,
+    pub sub: Option<i64>,
+    pub outcome: Outcome,
+    /// The receiver's answer (0: none came).
+    pub status: u16,
+    pub error: str,
+}
+
+@derive(std.Json, Copy, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum Outcome {
+    /// The receiver dropped the subscription (404 or 410): the fragment drops it too.
+    Gone,
+    /// The delivery failed for good.
+    Failed,
+}
+
+pub const Report.PATH: str = "/call/delivery/report"
+impl fragment.cell.routed.Call<fragment.cell.error.Nothing> for Report {
+    fn path(_c: Self) -> str { Report.PATH }
+}
+
+/// What the delivery consumer asks a fragment before it sends a record
+/// delivery, and before each retry (subscriptions.rs `deliverable`):
+/// whether subscription `sub` of its life `incarnation` may still be sent
+/// its channel's records.
+@derive(std.Json, shape.Serde)
+pub struct Deliverable {
+    pub incarnation: str,
+    pub sub: i64,
+}
+
+pub const Deliverable.PATH: str = "/call/delivery/deliverable"
+impl fragment.cell.routed.Call<bool> for Deliverable {
+    fn path(_c: Self) -> str { Deliverable.PATH }
+}
+
+/// What the meter's consumer tells the fragment its batch `seq` came to
+/// (meter.rs `meter_acked`).
+@derive(std.Json, shape.Serde)
+pub struct Acked {
+    pub seq: i64,
+    pub batch: str,
+    /// The ledger's answer, or why it never takes the batch (a guest
+    /// pays for nothing: their fragments are not billed).
+    pub metered: Option<fragment.core.ledger.Metered>,
+    pub refused: Option<str>,
+}
+
+pub const Acked.PATH: str = "/call/meter/acked"
+impl fragment.cell.routed.Call<fragment.cell.error.Nothing> for Acked {
+    fn path(_c: Self) -> str { Acked.PATH }
+}
+
+/// Whose the fragment is, for the model route (models.rs): a call names a
+/// fragment its agent `principal` is in.
+@derive(std.Json, shape.Serde)
+pub struct Whose {
+    pub principal: str,
+}
+
+/// The fragment's owner, and whether the agent naming it is a member.
+@derive(std.Json, shape.Serde)
+pub struct Owned {
+    pub owner: str,
+    pub member: bool,
+}
+
+pub const Whose.PATH: str = "/call/whose"
+impl fragment.cell.routed.Call<Owned> for Whose {
+    fn path(_c: Self) -> str { Whose.PATH }
+}
+
+/// A routine of the platform's for this agent fragment, appended to its own
+/// `tasks` once by its `key` (runs_on.rs `move_routine`), as its owner's
+/// ask: the finite.computer move's (migrations.rs), naming the chat its Yes
+/// named, if any (FIN-702), and an awake hold's reminder (computer
+/// object.rs `remind`, FIN-1198), in its owner's home.
+@derive(std.Json, shape.Serde)
+pub struct Routine {
+    pub key: str,
+    pub text: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub chat: Option<str>,
+}
+
+pub const Routine.PATH: str = "/call/move/routine"
+impl fragment.cell.routed.Call<fragment.cell.error.Nothing> for Routine {
+    fn path(_c: Self) -> str { Routine.PATH }
+}
+
+/// Fleets with levers only (`/api/test/fragment`): a lever on the fragment
+/// (ops.rs `test_fragment`), its body the test's.
+@derive(std.Json, shape.Serde)
+@std.Json(transparent: true)
+@shape.Serde(transparent: true)
+pub struct FragmentLever { pub v0: std.json.Value }
+
+pub const FragmentLever.PATH: str = "/call/test/fragment"
+impl fragment.cell.routed.Call<std.json.Value> for FragmentLever {
+    fn path(_c: Self) -> str { FragmentLever.PATH }
+}
+
+/// Fleets with levers only (`/api/test/keys`): this cell's own sealing,
+/// `{op: seal, plaintext}` or `{op: open, sealed}`.
+@derive(std.Json, shape.Serde)
+@std.Json(transparent: true)
+@shape.Serde(transparent: true)
+pub struct KeysLever { pub v0: std.json.Value }
+
+pub const KeysLever.PATH: str = "/call/test/keys"
+impl fragment.cell.routed.Call<std.json.Value> for KeysLever {
+    fn path(_c: Self) -> str { KeysLever.PATH }
+}
+
+/// A run's Workflow (entry.mjs `Job`; jobs.rs) drives it with three calls,
+/// each naming the fragment's life it is from (`incarnation`) and the run
+/// and attempt it drives: one from an earlier life, or for a run or
+/// attempt no longer current, does nothing and is told `{stop: true}`.
+///
+/// An advance: the job's body re-run in the app facet over the answers of
+/// its first `count` steps, up to its next step.
+@derive(std.Json, shape.Serde)
+pub struct JobAdvance {
+    pub incarnation: str,
+    pub run: i64,
+    pub attempt: u32,
+    /// Steps taken so far: the cell kept each one's answer.
+    pub count: u32,
+    /// The last step, when it ran out of retries: its answer is the error
+    /// only the Workflow saw.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub failed: Option<FailedStep>,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct FailedStep {
+    pub index: u32,
+    pub kind: str,
+    pub error: str,
+}
+
+pub const JobAdvance.PATH: str = "/call/job/advance"
+impl fragment.cell.routed.Call<std.json.Value> for JobAdvance {
+    fn path(_c: Self) -> str { JobAdvance.PATH }
+}
+
+/// A step, performed and its answer kept: its kind and args decode into a
+/// `fragment_core::steps::Step` (a step that does not is the job's failure).
+@derive(std.Json, shape.Serde)
+pub struct JobEffect {
+    pub incarnation: str,
+    pub run: i64,
+    pub attempt: u32,
+    pub index: u32,
+    pub kind: str,
+    pub args: std.json.Value,
+    /// The Workflow's try of this step, from 1 (its step context's
+    /// `attempt`), when it says: a text step's timing reports it.
+    @std.Json(default: true, rename: "try")
+    @shape.Serde(rename: "try", default: true)
+    pub tried: Option<u32>,
+    /// How many wait-poll cycles the Workflow has slept through for this step
+    /// (`job.invoke(..., { wait: true })`).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub waited: u32,
+    /// Target run id returned by poll 0 of `job.invoke(..., { wait: true })`,
+    /// persisted by the Workflow so subsequent polls read `GET /api/runs/<id>`
+    /// directly instead of re-invoking `POST /api/ops/<op>`.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub wait_run: Option<i64>,
+}
+
+pub const JobEffect.PATH: str = "/call/job/effect"
+impl fragment.cell.routed.Call<std.json.Value> for JobEffect {
+    fn path(_c: Self) -> str { JobEffect.PATH }
+}
+
+/// The Workflow gave up: the run is held with its `error`.
+@derive(std.Json, shape.Serde)
+pub struct JobFinish {
+    pub incarnation: str,
+    pub run: i64,
+    pub attempt: u32,
+    pub error: str,
+}
+
+pub const JobFinish.PATH: str = "/call/job/finish"
+impl fragment.cell.routed.Call<fragment.cell.error.Nothing> for JobFinish {
+    fn path(_c: Self) -> str { JobFinish.PATH }
+}
+
+/// The app facet's `Files` capability (entry.mjs `Files`; files.rs): a
+/// file's bytes at `main`, 404 when there is none.
+@derive(std.Json, shape.Serde)
+pub struct FilesRead {
+    pub path: str,
+}
+
+pub const FilesRead.PATH: str = "/call/files/read"
+impl fragment.cell.routed.Call<worker.Response> for FilesRead {
+    fn path(_c: Self) -> str { FilesRead.PATH }
+}
+
+/// The files at `main` under `prefix`.
+@derive(std.Json, shape.Serde)
+pub struct FilesList {
+    pub prefix: str,
+}
+
+pub const FilesList.PATH: str = "/call/files/list"
+impl fragment.cell.routed.Call<Vec<std.json.Value>> for FilesList {
+    fn path(_c: Self) -> str { FilesList.PATH }
+}
+
+/// A file at `main`: its size, blob and last commit; none when absent.
+@derive(std.Json, shape.Serde)
+pub struct FilesStat {
+    pub path: str,
+}
+
+pub const FilesStat.PATH: str = "/call/files/stat"
+impl fragment.cell.routed.Call<Option<std.json.Value>> for FilesStat {
+    fn path(_c: Self) -> str { FilesStat.PATH }
+}
+
+pub const fragment.proto.search.Upsert.PATH: str = "/call/search/upsert"
+impl fragment.cell.routed.Call<worker.Response> for fragment.proto.search.Upsert {
+    fn path(_c: Self) -> str { fragment.proto.search.Upsert.PATH }
+}
+
+pub const fragment.proto.search.Delete.PATH: str = "/call/search/delete"
+impl fragment.cell.routed.Call<worker.Response> for fragment.proto.search.Delete {
+    fn path(_c: Self) -> str { fragment.proto.search.Delete.PATH }
+}
+
+pub const fragment.proto.search.Query.PATH: str = "/call/search/query"
+impl fragment.cell.routed.Call<worker.Response> for fragment.proto.search.Query {
+    fn path(_c: Self) -> str { fragment.proto.search.Query.PATH }
+}
+
+@derive(std.Json, shape.Serde)
+pub struct SearchStatus {}
+
+pub const SearchStatus.PATH: str = "/call/search/status"
+impl fragment.cell.routed.Call<worker.Response> for SearchStatus {
+    fn path(_c: Self) -> str { SearchStatus.PATH }
+}
+
+/// The capabilities' calls: each is one of the app facet's subrequests
+/// (ops.rs `facet_calls_lever`).
+pub const CAPABILITIES: [str; 7] = [FilesRead.PATH, FilesList.PATH, FilesStat.PATH, fragment.proto.search.Upsert.PATH, fragment.proto.search.Delete.PATH, fragment.proto.search.Query.PATH, SearchStatus.PATH]

@@ -1,0 +1,115 @@
+/// Numbers with a fixed count of decimals, whatever their size and sign.
+namespace base
+
+/// `x` as Rust's `{:.N}` writes it: its exact value, a tie to the even digit.
+/// `fixed` is the quicker one, for up to three places of what is not negative.
+pub fn decimals(x: f64, places: u64) -> str requires places <= 40 {
+    let raw = x.to_bits()
+    let power = ((raw >> 52) & 0x7FF).to_i64()
+    let below = raw & 0xF_FFFF_FFFF_FFFF
+    if power == 0x7FF {
+        return if below != 0 { "NaN" } else { if raw >> 63 == 1 { "-inf" } else { "inf" } }
+    }
+    // x is n / 2^down, and n * 10^places / 2^down is to be whole.
+    let n = limbs_of(if power == 0 { below } else { below | 0x10_0000_0000_0000 })
+    let down = if power == 0 { 1074i64 } else { 1075 - power }
+    for _ in 0..places { times(mut n, 10) }
+    if down <= 0 {
+        for _ in 0..(-down).to_u64() { times(mut n, 2) }
+    } else {
+        halve(mut n, down.to_u64())
+    }
+    let digits = ""
+    loop {
+        let rest = parted_by(mut n, 1_000_000_000)
+        if n.is_empty() { digits = "$rest$digits"; break }
+        digits = "${padded("$rest", 9)}$digits"
+    }
+    let whole = padded(digits, places + 1)
+    let cut = whole.len() - places
+    let sign = if raw >> 63 == 1 { "-" } else { "" }
+    if places == 0 { "$sign$whole" } else { "$sign${whole[..cut]}.${whole[cut..]}" }
+}
+
+/// `{:+.N}`: a `+` before what has no `-`.
+pub fn signed_decimals(x: f64, places: u64) -> str requires places <= 40 {
+    let said = decimals(x, places)
+    if said.starts_with("-") || said == "NaN" { said } else { "+$said" }
+}
+
+// A whole number of any size: 32 bits a limb, the lowest first, and no zero
+// limb at its end.
+
+priv fn limbs_of(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let left = n
+    while left > 0 {
+        out.push(left & 0xFFFF_FFFF)
+        left = left >> 32
+    }
+    out
+}
+
+priv fn times(mut n: Vec<u64>, by: u64) {
+    let carry = 0u64
+    for i in 0..n.len() {
+        let v = n[i] * by + carry
+        n[i] = v & 0xFFFF_FFFF
+        carry = v >> 32
+    }
+    if carry > 0 { n.push(carry) }
+}
+
+/// Divides by `by` and answers what is left over.
+priv fn parted_by(mut n: Vec<u64>, by: u64) -> u64 {
+    let rest = 0u64
+    for back in 0..n.len() {
+        let i = n.len() - 1 - back
+        let v = (rest << 32) | n[i]
+        n[i] = v / by
+        rest = v % by
+    }
+    shorten(mut n)
+    rest
+}
+
+/// Divides by 2^`times`, a tie to the even number.
+priv fn halve(mut n: Vec<u64>, times: u64) {
+    let limbs = times / 32
+    let bits = (times % 32).to_u32()
+    let half = times > 0 && bit(n, times - 1)
+    // Whether anything stands below the half.
+    let more = false
+    for i in 0..n.len() {
+        let low = i * 32
+        if low + 32 < times {
+            if n[i] != 0 { more = true }
+        } else if low + 1 < times && n[i] & ((1u64 << (times - 1 - low).to_u32()) - 1) != 0 {
+            more = true
+        }
+    }
+    let out: Vec<u64> = []
+    for i in limbs..std.num.max(limbs, n.len()) {
+        let high = if i + 1 < n.len() { n[i + 1] } else { 0u64 }
+        out.push((((high << 32) | n[i]) >> bits) & 0xFFFF_FFFF)
+    }
+    n = out
+    if half && (more || !n.is_empty() && n[0] % 2 == 1) {
+        let i = 0u64
+        loop {
+            if i == n.len() { n.push(1); break }
+            n[i] = (n[i] + 1) & 0xFFFF_FFFF
+            if n[i] != 0 { break }
+            i += 1
+        }
+    }
+    shorten(mut n)
+}
+
+priv fn bit(n: [u64], i: u64) -> bool {
+    i / 32 < n.len() && (n[i / 32] >> (i % 32).to_u32()) & 1 == 1
+}
+
+priv fn shorten(mut n: Vec<u64>) {
+    while !n.is_empty() && n[n.len() - 1] == 0 { let _ = try n.pop() }
+}

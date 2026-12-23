@@ -1,0 +1,89 @@
+/// Sync's shared test harness, and whole passes against the mock code.storage.
+namespace fragment.cli.sync.tests
+
+pub fn client_for(mock: fragment.fakes.codestorage.CodeStorage) -> fragment.cli.api.Client {
+    fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+}
+
+pub fn opts(mode: fragment.cli.sync.Mode) -> fragment.cli.sync.SyncOptions {
+    fragment.cli.sync.SyncOptions { mode, writer_id: "deadbeef", ..std.Default.default() }
+}
+
+pub fn rp(path: str) -> fragment.proto.RepoPath {
+    base.sure((try fragment.proto.RepoPath.parse(path)), "it is there")
+}
+
+pub fn tmpdir(tag: str) -> str needs { fcli.All } {
+    let d = paths.join(os.temp_dir(), "fragment-sync3-$tag-${os.pid()}")
+    let _ = (try files.remove_dir_all(d))
+    base.sure((try files.create_dir_all(d)), "it is there")
+    d
+}
+
+/// The `.conflict-` copies in a folder, their text by name.
+pub fn conflict_copies(dir: str) -> Vec<str> needs { fcli.All } {
+    let copies = seq.keep(seq.map(base.sure((try files.read_dir(dir)), "it is there"), { e => e.name.clone() }), { n => n.contains(".conflict-") })
+    copies.sort()
+    seq.map(copies, { n => base.sure((try files.read_to_string(paths.join(dir, n))), "it is there") })
+}
+
+/// A folder git keeps, ignoring `ignored` (the scan honors .gitignore
+/// inside a git working tree).
+pub fn git_folder(tag: str, ignored: str) -> str needs { fcli.All } {
+    let dir = tmpdir(tag)
+    base.sure((try files.create_dir_all(paths.join(dir, ".git"))), "it is there")
+    base.sure((try files.write_text(paths.join(dir, ".gitignore"), "$ignored\n")), "it is there")
+    dir
+}
+
+/// The ways a browser profile comes into a synced folder after a pass
+/// began: one is made, or `.gitignore` stops keeping one out (`browser/`).
+pub enum FolderChange { Made, Unignored }
+
+pub const PROFILE_CHANGES: [(str, FolderChange); 2] = [("made", .Made), ("unignored", .Unignored)]
+
+/// The change made to a folder, by a test.
+pub fn FolderChange.make(me: FolderChange, dir: str) needs { fcli.All } {
+    match me {
+        .Made => {
+            base.sure(try files.create_dir_all(paths.join(dir, "chrome/Default")), "it is there")
+            base.sure(try files.write(paths.join(dir, "chrome/Default/Cookies"), b"x"), "it is there")
+        }
+        .Unignored => base.sure(try files.write_text(paths.join(dir, ".gitignore"), ""), "it is there"),
+    }
+}
+
+/// Runs `read`, a pass over `dir`, with `change` made to the folder while
+/// the pass is held at its journal: past anything it checks first, before
+/// its scan. The journal becomes a pipe, so the pass's read of it waits;
+/// a thread opens the pipe's other end (which waits for the pass to open
+/// it), makes `change`, writes the journal's bytes, and closes it, which
+/// ends the read. A browser made its profile in that window, by chance,
+/// and a pass that checked the folder before its scan sent the profile.
+@inline pub fn while_a_pass_reads<T>(dir: str, change: FolderChange, read: || -> T) -> T needs { fcli.All } {
+    let journal = fragment.cli.sync.journal.state_path(dir)
+    let bytes = base.sure(try files.read(journal), "a journal to hold the pass at")
+    base.sure(try files.remove_file(journal), "it is there")
+    base.sure(try files.mkfifo(journal, 0o644), "mkfifo")
+    let made = std.sync.Atomic.new(false)
+    let out = scope {
+        let writer = fork { changes_it(journal, bytes, dir, change, made) }
+        let out = read()
+        // a pass that never read its journal leaves the thread waiting: fail, never hang
+        if !made.load(.Acquire) {
+            base.broken<()>("the pass read its journal, and the change was made while it did")
+        }
+        std.tasks.Task.join_ok(move writer)
+        out
+    }
+    out
+}
+
+priv fn changes_it(journal: str, bytes: [u8], dir: str, change: FolderChange, made: std.sync.Atomic<bool>) needs { fcli.All } {
+    let pipe = base.sure(try files.Open { write: true, ..files.how() }.open(journal), "it is there")
+    change.make(dir)
+    base.sure(try pipe.write_all(bytes), "it is there")
+    // said before the pipe closes, so before the pass's read ends
+    made.store(true, .Release)
+    pipe.close()
+}

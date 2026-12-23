@@ -1,0 +1,43 @@
+/// Bytes in JSON, as WebAuthn writes them: base64url without padding. What
+/// is read may be padded, as the crate the Rust door uses takes it.
+namespace fragment.identity_door.webauthn
+
+@derive(Eq, Default)
+pub struct B64 {
+    pub bytes: Vec<u8>,
+}
+
+priv fn b64_of(bytes: [u8]) -> B64 {
+    B64 { bytes: bytes.to_vec() }
+}
+
+/// The bytes of base64url text: with no `=` at all, or up to as many as
+/// fill its last four letters.
+priv fn unpadded(text: str) -> Option<Vec<u8>> {
+    let letters = text.len()
+    while letters > 0 && text.byte(letters - 1) == '=' {
+        letters -= 1
+    }
+    let pads = text.len() - letters
+    if pads > 0 && (letters % 4 < 2 || pads > 4 - letters % 4) {
+        return .None
+    }
+    (try base64.decode_url(text[..letters])).ok()
+}
+
+impl std.Json for B64 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.name(base64.encode_url(x.bytes), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        B64.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        B64 { bytes: unpadded(text) ?? fail js.refused(start, "it is not base64url") }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("base64url text")
+    }
+}

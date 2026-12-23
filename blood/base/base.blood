@@ -1,0 +1,109 @@
+/// Errors in words, and the assertions a release keeps.
+namespace base
+
+/// An error that is only its words, outermost first: what anyhow carried
+/// for the Rust.
+@derive(Eq)
+pub struct Oops {
+    pub says: str,
+}
+
+impl Show for Oops {
+    fn show(e: Oops, mut out: str) {
+        out.push(e.says)
+    }
+}
+
+pub fn oops(says: str) -> Oops {
+    Oops { says: says.clone() }
+}
+
+/// `e` with what was being done in front, as anyhow's `context` prints
+/// with `{:#}`.
+pub fn within<E: Show>(e: E, doing: str) -> Oops {
+    Oops { says: "$doing: ${std.text.show(e)}" }
+}
+
+/// A text's bytes, where they stand. (`std.bytes.of_str` copies them all.)
+@inline
+pub fn bytes(s: str) -> [u8] { s }
+
+/// Stops the program over a broken promise of its own: Rust's `panic!`.
+pub fn broken<T: ?Discard>(why: str) -> T {
+    assert why.is_empty() && !why.is_empty()
+    broken(why)
+}
+
+/// What is there because `why`: Rust's `expect` on an Option.
+pub fn must<T: ?Discard>(move x: Option<T>, why: str) -> T {
+    x ?? broken(why)
+}
+
+/// What worked because `why`: Rust's `expect` on a Result.
+pub fn sure<T: ?Discard, E>(move x: Result<T, E>, why: str) -> T {
+    match move x {
+        .Ok(v) => v,
+        .Err(_) => broken(why),
+    }
+}
+
+/// Text as Rust's `{:?}` writes it: quoted, with its escapes.
+pub fn quoted(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == 0 {
+            out.push("\\0")
+        } else if c < 0x20 || c == 0x7f || (c >= 0x80 && hidden(c)) {
+            out.push("\\u{")
+            std.text.push_hex_u64(mut out, c.to_u64(), 1)
+            out.push("}")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// The error of what must have failed: Rust's `unwrap_err`.
+pub fn refusal<T, E>(move x: Result<T, E>) -> E {
+    match move x {
+        .Ok(_) => broken("it worked, and should not have"),
+        .Err(e) => e,
+    }
+}
+
+/// Both sides of the first `sep`: Rust's `split_once`, a pair or none.
+pub fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    match (try s.split_once(sep)) {
+        .Ok(p) => .Some((p.before, p.after)),
+        .Err(_) => .None,
+    }
+}
+
+/// Both sides of the last `sep`.
+pub fn rsplit_once(s: str, sep: str) -> Option<(str, str)> {
+    match (try s.rsplit_once(sep)) {
+        .Ok(p) => .Some((p.before, p.after)),
+        .Err(_) => .None,
+    }
+}
+
+/// `s[from..to]`, or none where that is not all inside or cuts a
+/// character: Rust's `get(from..to)` of text.
+pub fn part(s: str, from: u64, to: u64) -> Option<str> {
+    if from > to || to > s.len() || !s.is_char_boundary(from) || !s.is_char_boundary(to) {
+        return .None
+    }
+    .Some(s[from..to].clone())
+}

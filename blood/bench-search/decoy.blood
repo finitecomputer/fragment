@@ -1,0 +1,64 @@
+/// Decoys: sections of made-up words with random unit vectors, added to a
+/// corpus to measure the engines at a larger size. Random vectors sit near
+/// orthogonal to every question's, and their words are no language's, so
+/// they cost each engine its work without moving its answers much.
+namespace fragment.bench_search.decoy
+
+priv const SYLLABLES: [str; 20] = ["ka", "lo", "mi", "ten", "ru", "sa", "vo", "dre", "ni", "pel", "qua", "zo", "bri", "fen", "go", "hul", "ix", "jor", "wex", "yu"]
+priv const WORDS_PER_SECTION: u64 = 150
+
+/// A small deterministic generator (xorshift64*), so runs compare.
+priv struct Rng { priv v0: u64 }
+
+priv fn Rng.next(mut me: Rng) -> u64 {
+    me.v0 ^= me.v0 >> 12
+    me.v0 ^= me.v0 << 25
+    me.v0 ^= me.v0 >> 27
+    me.v0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+priv fn Rng.unit(mut me: Rng) -> f64 {
+    (me.next() >> 11).to_f64() / (1u64 << 53).to_f64()
+}
+
+/// A standard normal draw (Box–Muller).
+priv fn Rng.normal(mut me: Rng) -> f32 {
+    let u = std.num.max(me.unit(), f64.MIN_POSITIVE)
+    let v = me.unit()
+    ((-2.0 * u.ln()).sqrt() * (std.f64.TAU * v).cos()).to_f32()
+}
+
+priv fn Rng.word(mut me: Rng) -> str {
+    let word = ""
+    for _ in 0..2 + me.next() % 2 { word.push(SYLLABLES[me.next() % SYLLABLES.len()]) }
+    word
+}
+
+/// `n` one-section decoy pages, and their vectors of `dims`.
+pub fn make(n: u64, dims: u64) -> (Vec<(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)>, Vec<Vec<f32>>) {
+    let rng = Rng { v0: 0x9E37_79B9_7F4A_7C15 }
+    let pages: Vec<(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)> = []
+    let vectors: Vec<Vec<f32>> = []
+    for i in 0..n {
+        let path = "~decoys/${base.fmt(i, "06")}.md"
+        let body: Vec<str> = []
+        for _ in 0..WORDS_PER_SECTION { body.push(rng.word()) }
+        let first = rng.word()
+        let second = rng.word()
+        let section = fragment.bench_search.corpus.Section {
+            id: "$path#0",
+            path: path.clone(),
+            title: "$first $second",
+            ancestry: [],
+            heading: .None,
+            body: std.text.join(body, " "),
+        }
+        let v: Vec<f32> = []
+        for _ in 0..dims { v.push(rng.normal()) }
+        let norm = fragment.bench_search.embed.squares(v).sqrt()
+        for at in 0..v.len() { v[at] /= norm }
+        pages.push((fragment.bench_search.corpus.Page { path, text: "" }, [section]))
+        vectors.push(v)
+    }
+    (pages, vectors)
+}

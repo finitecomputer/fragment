@@ -1,0 +1,78 @@
+namespace fragment.finite_agent.memory
+
+test "shared chat scope cannot read private chats" {
+    provide { rusqlite.Raw } {
+        let conn = fragment.finite_agent.sql.in_memory()?
+        provide { fragment.finite_agent.sql.TestSql(conn), ExtractiveCompactor() } {
+            let mem = MemoryEngine.new(HybridConfig.default())
+
+            (mem.append_log(
+                "chat_private",
+                "Private Notes",
+                "private",
+                "user",
+                "My secret MikroTik gateway IP is 192.168.88.1.",
+                1_763_000_000_000,
+            ))?
+            (mem.append_log(
+                "chat_team",
+                "Team Launch",
+                "shared",
+                "user",
+                "Launch target is November 20.",
+                1_763_000_060_000,
+            ))?
+
+            // Owner sees both chats and cross-chat view.
+            let owner_hits = mem
+                .sdk_search(AccessScope.OwnerAll, "192.168.88.1", .None, 5)?
+            assert owner_hits.len() == 1
+            let (owner_stable, _) = mem
+                .render_prompt_blocks(AccessScope.OwnerAll, "chat_new", "New", "2026-12-04T00:00:00Z")?
+            assert owner_stable.contains("192.168.88.1")
+
+            // Shared chat sees ZERO private messages and cannot use raw SQL.
+            let shared = AccessScope.SingleChat("chat_team")
+            let leaked = mem.sdk_search(shared, "192.168.88.1", .None, 5)?
+            assert leaked.len() == 0
+            assert (try mem.sdk_sql(shared, "SELECT * FROM log")).is_err()
+            let (shared_stable, shared_dyn) = mem
+                .render_prompt_blocks(shared, "chat_team", "Team Launch", "2026-12-04T00:00:00Z")?
+            assert shared_stable.is_empty()
+            assert !shared_dyn.contains("192.168.88.1")
+            assert shared_dyn.contains("November 20")
+        }
+        conn.close()?
+    }
+}
+
+test "async background compaction drains sawtooth" {
+    provide { rusqlite.Raw } {
+        let conn = fragment.finite_agent.sql.in_memory()?
+        provide { fragment.finite_agent.sql.TestSql(conn), ExtractiveCompactor() } {
+            let mem = MemoryEngine.new(
+                HybridConfig {
+                    low_bytes: 2_000,
+                    high_bytes: 4_000,
+                    shared_recent_limit: 8,
+                },
+            )
+            for i in 0..45i64 {
+                mem.append_log(
+                    "chat_1",
+                    "Work",
+                    "private",
+                    "user",
+                    "Iteration $i: Cloudflare Workers Durable Objects SQLite FTS5 hybrid memory test payload.",
+                    1_763_000_000_000 + i * 1_000,
+                )?
+            }
+            assert mem.needs_compaction()?
+            let prog = mem.compact_step(64)?
+            assert prog.merged_pairs > 0
+            assert !prog.has_more
+            assert mem.render_view_string()?.len() <= 2_000
+        }
+        conn.close()?
+    }
+}

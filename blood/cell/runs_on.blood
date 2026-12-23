@@ -1,0 +1,1087 @@
+/// A fragment's side of an agent's host (docs/computers.md; docs/cloudflare-v1.md,
+/// decision 15): an agent fragment running on one, and a fragment whose
+/// channel wakes its agent.
+///
+/// - **An agent fragment** is assigned to its host: one of its owner's
+///   computers, or the platform (fragment.cell.finite_agent.rs). Its own key becomes the
+///   agent's identity (registered to the fragment's owner), and it signs
+///   its runtime's requests (NIP-98) only for its host: the computer's
+///   egress, or the platform's, asks, naming itself.
+/// - **A wake subscription** (`{channel, wake: true}` from a computer's
+///   guest, which only its egress can ask for, or the platform's agent
+///   joining a place) is a subscription whose URL is `agent:<its agent's
+///   fragment>`: each new record on the channel goes to that fragment
+///   (`AgentWake`), which hands it to its host, the one place the two
+///   differ: it wakes the computer it runs on, whose guest reads the
+///   channel itself, or asks its runtime object to run the turn. Only an agent's own fragment
+///   knows where it runs. A page opening the fragment, or anything its
+///   presence says, wakes none: a page acts on its own, and only its
+///   person's shell pre-wakes their computer (docs/computers.md).
+/// - **An agent added as a member** (Paul, 2026-10-03: agents are woken
+///   eagerly, and no template must remember a convention): the platform
+///   tells its agent, and the agent its computer. The membership's write
+///   keeps a row in this fragment's `joined_outbox` in the same turn;
+///   delivering it asks the agent's own fragment (the registry names it),
+///   which, while it runs on a computer, posts `{kind: "joined", fragment}`
+///   on its `tasks` (keyed by this membership, so a retry posts nothing
+///   twice) and wakes that computer (`Wake::Joined`) on its own. A row
+///   that fails for a passing reason is tried again from the alarm; an
+///   agent that runs on no computer is told nothing.
+namespace fragment.cell.runs_on
+
+/// The agent fragment's channel its computer follows for its routines and
+/// its new fragments (docs/chat-records.md, `tasks`).
+pub const TASKS: str = "tasks"
+/// An agent fragment's settings its computer's guest reads (its runtime,
+/// its model, its home: images/bridge `runtime::named`).
+pub const AGENT_JSON: str = "agent.json"
+/// Notices one flush sends: a member's change makes one, so a flush has
+/// few; the rest wait for the next.
+priv const JOINED_FLUSH_MAX: i64 = 16
+/// Tries at one notice before it is dropped, with an event: with the wait
+/// doubling to ten minutes, about two and a half hours of a computer that
+/// does not answer.
+priv const JOINED_ATTEMPTS_MAX: i64 = 20
+
+/// A `joined_outbox` row, as `agent_added` wrote it (its `owner` is no
+/// longer read: the agent wakes its computer).
+@derive(std.Json, shape.Serde)
+priv struct Notice {
+    priv principal: str,
+    priv added_at: i64,
+    priv attempts: i64,
+}
+
+/// `json_body::<Value>`: a body read as a value, its keys sorted as
+/// serde_json's are.
+priv fn body_value(bytes: [u8]) -> std.json.Value fails { fragment.cell.error.CellError } {
+    js.parse_bytes(bytes) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+}
+
+/// A failure that trying again may change: the registry, or the agent's
+/// fragment, did not answer, or a deploy is going out. Asking again is
+/// safe: the registry's answer is a read, and the agent's notice is keyed
+/// by its membership, so a second ask posts nothing twice.
+priv fn passing(code: fragment.proto.ErrorCode) -> bool {
+    (code is .HostFailed | .UpstreamFailed | .NodeFull | .RateLimited | .RegistryUnavailable | .Deploying)
+}
+
+/// An agent's host taken or left (`assign`, `unassign`), by its owner:
+/// `host` is a computer's id or the platform (`fragment_core::host`).
+@derive(std.Json, shape.Serde)
+priv struct Assign {
+    priv host: str,
+    priv owner: str,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Sign {
+    /// The host that asks: the agent fragment signs for its own alone.
+    priv host: str,
+    priv method: str,
+    priv url: str,
+    priv payload: Option<str>,
+    /// The fragment it goes to, when it goes to one (its `/api/f/…` or
+    /// `/f/…`): where an agent asked by no one proven still works.
+    priv fragment: Option<str>,
+}
+
+/// The `life` of a turn its place told (`turns_in`): the rows the egress
+/// reads. A row a bridge told before place-opened turns is no one's word,
+/// and is never read.
+pub const PLACE_OPENED: str = ""
+
+/// An open turn as its row holds it (`turns`, Fragment step 15).
+@derive(std.Json, shape.Serde)
+priv struct TurnRow {
+    priv place: str,
+    priv asker: str,
+    priv mandate: Option<str>,
+}
+
+/// A turn's row read as `mandate::proof` reads one: its mandate only while
+/// that holds (a day from its words), the turn itself while its row does.
+priv fn turn_of(r: TurnRow, now: i64) -> fragment.core.mandate.Turn {
+    let mandate = r.mandate.clone().and_then({ move text => .Some(fragment.core.mandate.Held { text, until: fragment.core.mandate.until_of(text)?, place: fragment.core.mandate.place_of(text)? }) }).filter({ m => m.until >= now })
+    fragment.core.mandate.Turn { place: r.place.clone(), asker: r.asker.clone(), mandate }
+}
+
+/// `url` without its `for`.
+priv fn without_for(url: std.url.Url) -> str {
+    let bare = base.with_query(url, .None)
+    let kept = forms.new()
+    let any = false
+    for (k, v) in forms.of_url(url) {
+        if k != "for" {
+            kept.add(k, v)
+            any = true
+        }
+    }
+    if any { kept.onto(bare) } else { bare.href() }
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Subscribe {
+    priv agent: str,
+    priv identity: str,
+    priv channel: str,
+}
+
+/// What an agent's wake subscription names in place of a URL: its agent's
+/// fragment, which each record on its channel goes to (deliveries.rs). No
+/// one fetches it.
+pub const WAKE_PREFIX: str = "agent:"
+/// What a wake subscription made before wakes went to agents names: the
+/// computer it wakes, by its id. Goes by 2027-01-31, once its agents'
+/// computers have made theirs again (docs/technical-debt-ledger.md, "Wake
+/// subscriptions that name a computer").
+pub const COMPUTER_WAKE_PREFIX: str = "computer:"
+
+/// The URL of a wake subscription of agent fragment `agent`'s.
+pub fn wake_url(agent: str) -> str {
+    "$WAKE_PREFIX$agent"
+}
+
+/// Its `agent.json` moved (plane.rs `interpret_locked`): the computer it runs
+/// on, if any, has its guest read it again (`computer::view_changed`),
+/// at once rather than at a poll. The platform reads none of it.
+pub fn fragment.cell.fragment.FragmentCell.agent_json_moved(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    let .Ok(.Some(.Computer(computer))) = try me.host() else { return }
+    worker.spawn(fragment.cell.fragment.Job.AgentJsonMoved { computer })
+}
+
+/// Whether this agent's owner may `action` its door `door` now: the
+/// deployment's connector policy (fragment_core::connectors), asked at
+/// each ticket, redemption and relayed record's check. A door the
+/// policy no longer allows is refused at once, and still unlinked.
+priv fn fragment.cell.fragment.FragmentCell.door_allowed(me: fragment.cell.fragment.FragmentCell, door: str, action: fragment.core.connectors.Action) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.connectors.id_ok(door) {
+        fail fragment.cell.error.CellError.invalid("door: a connector's id (1 to 32 lower-case letters, digits and single dashes)")
+    }
+    let (owner, agent) = (me.must(fragment.cell.fragment.MetaKey.Owner)?, me.name()?)
+    let policy = me.connector_policy()?
+    policy.authorize(owner, agent, door, action) catch { why => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "door $door ${why.says}") }
+}
+
+/// `calls::Picture`: an agent fragment's picture, for `GET
+/// /api/identities/<npub>/picture`: its bytes from the commit live's
+/// install checked them at (`MetaKey::Picture`: `<sha256> <type>
+/// <commit>`), so a later commit never serves bytes no install checked.
+pub fn fragment.cell.fragment.FragmentCell.picture(me: fragment.cell.fragment.FragmentCell) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.must(fragment.cell.fragment.MetaKey.CreatedAt) catch { _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "this agent has no picture") }
+    let stored = (me.meta(fragment.cell.fragment.MetaKey.Picture)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "this agent has no picture"))
+    let parts: Vec<str> = stored.splitn(" ", 3)
+    let .At(_, .At(mime, .At(commit, .End))) = routes.of(parts) else { fail fragment.cell.error.CellError.host("its stored picture ${base.quoted(stored)} is not `<sha256> <type> <commit>`") }
+    let upstream = me.cs()?.stream(me.must(fragment.cell.fragment.MetaKey.Repo)?, commit, fragment.core.face.AGENT_PICTURE)?
+    let headers = worker.Headers.new()
+    headers.set("content-type", mime) catch { e => fail e.cell() }
+    headers.set("cache-control", "public, max-age=300") catch { e => fail e.cell() }
+    headers.set("x-content-type-options", "nosniff") catch { e => fail e.cell() }
+    (worker.Response.from_body(upstream.into_body()) catch { e => fail e.cell() }).with_headers(headers)
+}
+
+priv fn no_grants() -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.invalid("grants name at most a catalog's providers, sorted and once, each account a Pipes id")
+}
+
+/// A list of texts, or no grants.
+priv fn names_in(list: std.json.Value) -> Vec<str> fails { fragment.cell.error.CellError } {
+    let names: Vec<str> = []
+    for v in js.items(list) {
+        names.push(v.as_str() ?? fail no_grants())
+    }
+    names
+}
+
+/// `computer/grants`: what this agent may use of its owner's
+/// (`fragment_core::grants`), asked by the computer it runs on at each
+/// use (`{computer, identity}`): what it holds, or, holding none of its
+/// own, that computer's row from before the move (`taken`), taken once;
+/// then its owner's change, in person (`owner` with `connections`, or
+/// with `provider` and `account`: their computer's routes, which a
+/// signed person alone reaches). Read field by field, as this file's
+/// other bodies are (the cell's Wasm budget).
+pub fn fragment.cell.fragment.FragmentCell.grants(me: fragment.cell.fragment.FragmentCell, body: [u8]) -> fragment.core.grants.Grants needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.must(fragment.cell.fragment.MetaKey.CreatedAt) catch { _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no such fragment") }
+    let body: std.json.Value = body_value(body)?
+    me.hosted_on((js.at(body, "computer").as_str() ?? ""))?
+    if me.meta(fragment.cell.fragment.MetaKey.AgentIdentity)? != .Some((js.at(body, "identity").as_str() ?? "")) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "that computer's row is another agent's: this fragment was made again since")
+    }
+    let held: Option<fragment.core.grants.Grants> = match me.meta(fragment.cell.fragment.MetaKey.Grants)? {
+        .Some(stored) => Option.Some(fragment.core.grants.Grants.read(stored) catch { e => fail fragment.cell.error.CellError.host("its stored grants: ${e.says}") }),
+        .None => .None,
+    }
+    let taken: Option<fragment.core.grants.Row> = match js.at(body, "taken") {
+        .Null => .None,
+        v => .Some((fragment.core.grants.Row.of(v) ?? fail fragment.cell.error.CellError.invalid("a row is its connections as stored and its accounts"))),
+    }
+    let given = js.object(body)
+    let change: Option<fragment.core.grants.Change> = match given.clone().and_then({ move o => o.get("connections") }) {
+        .Some(.Null) => .Some(fragment.core.grants.Change.Connections(.None)),
+        .Some(list) if list.is_array() => .Some(fragment.core.grants.Change.Connections(.Some(names_in(list)?))),
+        .Some(_) => fail no_grants(),
+        .None => match js.at(body, "provider").as_str() {
+            .None => .None,
+            .Some(provider) => {
+                let accounts: Option<Vec<str>> = match given.and_then({ move o => o.get("accounts") }) {
+                    .None | .Some(.Null) => .None,
+                    .Some(list) if list.is_array() => .Some(names_in(list)?),
+                    .Some(_) => fail no_grants(),
+                }
+                .Some(fragment.core.grants.Change.Account { provider, account: js.at(body, "account").as_str(), accounts })
+            }
+        },
+    }
+    let changed = change.is_some()
+    if changed && !me.owned_by((js.at(body, "owner").as_str() ?? ""))? {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the agent's owner, in person, changes what it may use")
+    }
+    let grants = fragment.core.grants.answered(held, taken, change) catch { e => fail fragment.cell.error.CellError.invalid("${e.says}: ${no_grants().message()}") }
+    // a row taken is held from then on, the default too: none taken again
+    let keep = match held {
+        .Some(held) => held != grants,
+        .None => taken.is_some() || changed,
+    }
+    if keep {
+        me.set_meta(fragment.cell.fragment.MetaKey.Grants, grants.stored())?
+        let by = if changed { "changed by its owner" } else { "taken from its computer's row" }
+        me.event("agent.grants", "what it may use of its owner's, $by", js.obj([("grants", shape.of(grants)), ("moved", shape.of(!changed))]))
+    }
+    // narrowed, at this use, by someone else's open ask (FIN-720)
+    fragment.core.grants.Grants { lend: me.lent_now()?, ..grants }
+}
+
+/// Its open turns' rows, as its places told them (`turns_in`), not yet
+/// past `limits::TURN_HELD_MS`.
+priv fn fragment.cell.fragment.FragmentCell.turn_rows(me: fragment.cell.fragment.FragmentCell, now: i64) -> Vec<TurnRow> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.typed(
+        "SELECT place, asker, mandate FROM turns WHERE life = ? AND at >= ? AND until > ? ORDER BY turn LIMIT ?",
+        [PLACE_OPENED.bound(), .Integer(now - fragment.proto.limits.TURN_HELD_MS), .Integer(now), .Integer(fragment.proto.limits.TURNS_HELD_MAX)],
+    )?
+}
+
+/// The places of the turns it holds now (`turn_rows`), each once: what
+/// the `turns` test lever reads (ops.rs `test_fragment`).
+pub fn fragment.cell.fragment.FragmentCell.turn_places_held(me: fragment.cell.fragment.FragmentCell) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let places: Vec<str> = me.turn_rows(fragment.cell.js.now_ms())?.map({ r => r.place.clone() })
+    places.sort_unstable()
+    places.dedup()
+    places
+}
+
+/// The turns a place holds open for this agent (`TurnsIn`): the one
+/// word on them, its place's own (FIN-720), replacing what it said
+/// before; an older version than the one held changes nothing. Its
+/// rows and every other place's past `TURNS_HELD_MAX`, it holds as one
+/// ask no one proves: the agent acts as itself there alone
+/// (`Proof::Itself`), narrower than any, never refused.
+pub fn fragment.cell.fragment.FragmentCell.turns_in(me: fragment.cell.fragment.FragmentCell, t: fragment.cell.fragment.calls.TurnsIn) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.meta(fragment.cell.fragment.MetaKey.AgentIdentity)? != .Some(t.agent.clone()) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no such agent here: this fragment was made again since")
+    }
+    if me.cfg.test_hooks && me.meta(fragment.cell.fragment.MetaKey.TestRefuseTurns)?.is_some() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.HostFailed, "refused by a test hook (`refuse-turns`)")
+    }
+    if !fragment.proto.valid_fragment_name(t.place) || t.version <= 0 || !t.turns.all({ p => fragment.proto.valid_op_id(p.turn) && fragment.core.npub.is_identity(p.asker) && !(p.mandate is .Some(m) && !(m.len() <= fragment.proto.limits.MANDATE_MAX_BYTES)) }) {
+        fail fragment.cell.error.CellError.invalid("a place's turns are its name, their version, and each its id, asker and mandate")
+    }
+    let held = me.rows("SELECT version FROM turn_places WHERE place = ?", [t.place.bound()])?.get_view(0).and_then({ move r => js.at(r, "version").as_i64() })
+    if (held is .Some(v) && v >= t.version) {
+        return
+    }
+    let now = fragment.cell.js.now_ms()
+    me.exec(
+        "DELETE FROM turns WHERE at < ? OR until <= ? OR life != ?",
+        [.Integer(now - fragment.proto.limits.TURN_HELD_MS), .Integer(now), PLACE_OPENED.bound()],
+    )?
+    me.exec("DELETE FROM turns WHERE place = ?", [t.place.bound()])?
+    let others = me.count_of("SELECT COUNT(*) AS n FROM turns", [])?
+    let turns = t.turns.clone()
+    if others + turns.len() > fragment.proto.limits.TURNS_HELD_MAX.to_u64() {
+        let until = (seq.most(turns.map({ p => p.until })) ?? now)
+        turns = [fragment.cell.fragment.calls.PlaceTurn { turn: turns[0].turn.clone(), asker: "", mandate: .None, until }]
+        me.event("turns.crowded", "${fragment.core.npub.display(t.agent)} holds more open asks than it may: it acts as itself in ${t.place} until they end", js.obj([("place", shape.of(t.place)), ("others", shape.of(others))]))
+    }
+    for p in turns {
+        me.exec(
+            "INSERT INTO turns (turn, place, asker, mandate, until, life, at) VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (turn) DO UPDATE SET place = excluded.place, asker = excluded.asker, mandate = excluded.mandate, until = excluded.until, life = excluded.life, at = excluded.at",
+            [p.turn.bound(), t.place.bound(), p.asker.bound(), p.mandate.bound(), .Integer(p.until), PLACE_OPENED.bound(), .Integer(now)],
+        )?
+    }
+    me.exec(
+        "INSERT INTO turn_places (place, version) VALUES (?, ?) ON CONFLICT (place) DO UPDATE SET version = excluded.version",
+        [t.place.bound(), .Integer(t.version)],
+    )?
+}
+
+/// The request its computer's egress signs for this agent (FIN-720,
+/// FIN-615): its computer says what a call is for (`for=<its owner>`,
+/// its owner's work; none, its own), and the turns its places opened
+/// say whose it may be (`mandate::signs`, the one rule): someone
+/// else's open turn holds it to them; with none, its owner's work goes
+/// for its owner (their mandate on their own turn), and its own as
+/// itself. Answers its URL and the mandate it carries.
+priv fn fragment.cell.fragment.FragmentCell.asked(me: fragment.cell.fragment.FragmentCell, method: str, at: str, frag: Option<str>) -> (str, Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let url = base.url(at) catch { e => fail fragment.cell.error.CellError.invalid("url: ${e.says}") }
+    // a fragment's site is signed at its own origin (its app's `/api/…`
+    // too): its path as the guest asked for it, `/f/<fragment>/…`, is
+    // what the rules read
+    let site = frag.clone().filter({ _ => !(base.some_text(url.host) is .Some(h) && me.cfg.is_platform_host(h)) })
+    let path = match site { .Some(name) => "/f/$name${url.path}", .None => url.path }
+    let owner = fragment.core.npub.display(me.must(fragment.cell.fragment.MetaKey.Owner)?)
+    let named: Vec<str> = forms.of_url(url).filter({ pair => let (k, _) = pair; k == "for" }).map({ pair => let (_, v) = pair; fragment.core.npub.display(v) })
+    if named.any({ n => n != owner }) {
+        // as the router refuses it (`permit::may_act_for`)
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, fragment.core.permit.ForRefusal.NotItsOwner.message())
+    }
+    let for_owner = !named.is_empty()
+    // what it sent, but the `for` it named, which the rule writes
+    let bare = if for_owner { without_for(url) } else { "$at" }
+    let presence = fragment.core.mandate.presence(method, path, me.name()?)
+    if presence && !for_owner {
+        return (bare, .None)
+    }
+    let now = fragment.cell.js.now_ms()
+    let rows = me.turn_rows(now)?
+    let turns: Vec<fragment.core.mandate.Turn> = rows.map({ r => turn_of(r, now) })
+    let proof = fragment.core.mandate.proof(owner, turns)
+    let invites = site.is_none() && frag.is_none() && (path == "/api/invites" || path.starts_with("/api/invites/"))
+    // what only its owner does by its route: sharing (the router's own
+    // list, `permit::reserved`), and answering their invites
+    let parts: Vec<str> = path.trim_matches("/").split("/")
+    let shares = site.is_none() && (routes.of(parts) is .At("api", .At("f", .At(_, rest))) && fragment.core.permit.reserved(method, rest.list()).is_some())
+    let call = fragment.core.mandate.Call { for_owner, presence, fragment: frag.clone(), site: site.is_some(), honors_for: fragment.core.mandate.honors_for(method, path), invites, reserved: invites || shares }
+    match fragment.core.mandate.signs(proof, call) {
+        .Itself => (bare, .None),
+        .ForOwner => {
+            let out = base.url(bare) catch { e => fail fragment.cell.error.CellError.host("url: ${e.says}") }
+            (forms.new().pair("for", owner).onto(out), .None)
+        }
+        .Mandate(m) => (bare, .Some(m.text)),
+        .Refused(why) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, why),
+    }
+}
+
+/// The request each place's turn is: its newest mandate's record there,
+/// to which what its owner allowed once is lent.
+priv fn request_at(turns: [fragment.core.mandate.Turn], place: str) -> Option<(str, i64)> {
+    let newest: Option<(str, i64)> = .None
+    for t in turns {
+        let .Some(m) = t.mandate else { continue }
+        if m.place != place {
+            continue
+        }
+        let .Some((channel, at)) = fragment.core.mandate.record_of(m.text) else { continue }
+        // of two as new, the last (`max_by_key`)
+        if !(newest is .Some((_, seen)) && seen > at) {
+            newest = .Some((channel, at))
+        }
+    }
+    newest
+}
+
+/// What of its owner's its open turns lend it now: `None` while only
+/// its owner's own ask is open (or none is), everything of theirs; one
+/// other person's, the narrowest of what each place their turns are in
+/// lends it now, read there (`LendOf`: a lend is kept on its member row
+/// alone, so a switch turned off holds from the next use); no one
+/// proven's, nothing. A place that does not answer lends nothing.
+priv fn fragment.cell.fragment.FragmentCell.lent_now(me: fragment.cell.fragment.FragmentCell) -> Option<fragment.proto.Lend> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let rows = me.turn_rows(now)?
+    let turns: Vec<fragment.core.mandate.Turn> = rows.map({ r => turn_of(r, now) })
+    let owner = fragment.core.npub.display(me.must(fragment.cell.fragment.MetaKey.Owner)?)
+    let at = match fragment.core.mandate.proof(owner, turns) {
+        .Bare | .Owner(_) => return .None,
+        .Itself(_) => return .Some(fragment.proto.Lend.NONE),
+        .Asker { at, .. } => at,
+    }
+    let agent = me.must(fragment.cell.fragment.MetaKey.AgentIdentity)?
+    let asker = base.must(turns.map({ t => t.asker.clone() }).find({ a => fragment.core.npub.display(a) != owner }), "someone else's ask is open")
+    // bounded: the places of its open turns, at most `TURNS_HELD_MAX`
+    let calls: Vec<(str, fragment.cell.fragment.calls.LendOf)> = []
+    for spot in at {
+        calls.push((spot.0.clone(), fragment.cell.fragment.calls.LendOf { agent: agent.clone(), place: spot.1.clone(), asker: asker.clone(), request: request_at(turns, spot.1) }))
+    }
+    let env = me.env
+    let answers = worker.join_all(calls, { pair =>
+        let (name, call) = pair
+        try fragment.cell.fragment.call<fragment.proto.Lend, fragment.cell.fragment.calls.LendOf>(env, name, call)
+    })
+    let lent = fragment.proto.Lend.OWNER
+    for answer in answers {
+        let here = match answer {
+            .Ok(theirs) => theirs.clone(),
+            .Err(_) => fragment.proto.Lend.NONE,
+        }
+        lent = fragment.proto.Lend { spend: lent.spend && here.spend, accounts: lent.accounts && here.accounts }
+    }
+    .Some(lent)
+}
+
+/// Its agent's identity (its key's), the registry asked to name it the
+/// first time: made an agent, it is its owner's alone from then
+/// (alone.rs), refused before the registry is asked and again in the
+/// write's own turn.
+priv fn fragment.cell.fragment.FragmentCell.agent_identity(me: fragment.cell.fragment.FragmentCell, owner: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.meta(fragment.cell.fragment.MetaKey.AgentIdentity)? is .Some(id) {
+        return id
+    }
+    me.alone_while_shared()?
+    let npub = me.must(fragment.cell.fragment.MetaKey.Npub)?
+    let key = (fragment.core.npub.parse(npub) ?? fail fragment.cell.error.CellError.host("the fragment's npub does not decode"))
+    // the agent is named for its fragment (a page shows it so: `__people`)
+    let register = fragment.cell.registry.calls.RegisterAgent { owner: fragment.cell.registry.calls.By.Identity("$owner"), key, fragment: .Some(me.name()?) }
+    let agent = fragment.cell.ask_registry<fragment.proto.IdentityView, fragment.cell.registry.calls.RegisterAgent>(me.env, register)?
+    me.alone_while_shared()?
+    me.set_meta(fragment.cell.fragment.MetaKey.AgentIdentity, agent.id)?
+    agent.id
+}
+
+/// That its agent may go to computer `to` as it runs now: an agent on
+/// its own computer runs there for the rest of its life, so it goes
+/// nowhere else from there (409). One on its person's computer may go
+/// to its own, which runs it from then (an agent made before its
+/// runtime ran alone: the shell moves it, agent-runtimes.js
+/// `moveAlone`); one on the platform is taken off it first (409).
+priv fn fragment.cell.fragment.FragmentCell.for_life(me: fragment.cell.fragment.FragmentCell, to: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let own = fragment.core.computer.which.default_computer_of(me.must(fragment.cell.fragment.MetaKey.Npub)?)
+    match me.meta(fragment.cell.fragment.MetaKey.Host)?.filter({ now => now != to }) {
+        .Some(now) if now == own => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "${me.name()?} runs on $now, a computer of its own, for the rest of its life"),
+        .Some(now) if now == fragment.core.host.PLATFORM => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "${me.name()?} runs on the platform: take it off there first"),
+        _ => {},
+    }
+}
+
+/// `computer/…`: the internal calls a computer's routes and egress make.
+pub fn fragment.cell.fragment.FragmentCell.runs_on(me: fragment.cell.fragment.FragmentCell, route: str, body: [u8]) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.created()?
+    match route {
+        // its own computer's making: its owner's alone, named by its
+        // key, which its agent is named by (decision 45)
+        "own" => {
+            let body: std.json.Value = body_value(body)?
+            if me.must(fragment.cell.fragment.MetaKey.Owner)? != (js.at(body, "owner").as_str() ?? "") {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the agent fragment's owner makes its computer")
+            }
+            let (owner, npub) = (me.must(fragment.cell.fragment.MetaKey.Owner)?, me.must(fragment.cell.fragment.MetaKey.Npub)?)
+            let own = fragment.core.computer.which.default_computer_of(npub)
+            // one on the platform is taken off it first (`for_life`); one
+            // on its person's computer runs there until its assign here;
+            // asked again past the registry's await, where an assign may
+            // have landed (Codex, FIN-1223)
+            me.for_life(own)?
+            // its agent named as its assign names it: their computers are
+            // read from the registry's agents (computer.rs `theirs`), so
+            // an Add cut short before its assign leaves none unlisted
+            me.agent_identity(owner)?
+            me.for_life(own)?
+            // named its host from its making, before its assign: its end
+            // finds it however its Add ended (ended.rs)
+            if me.meta(fragment.cell.fragment.MetaKey.Host)?.is_none() {
+                me.set_meta(fragment.cell.fragment.MetaKey.Host, own)?
+                me.event("host.own", "its own computer is $own", js.obj([("host", shape.of(own))]))
+            }
+            js.obj([("identity", shape.of(npub))])
+        }
+        "assign" => {
+            let b: Assign = fragment.cell.json_body<Assign>(body)?
+            let host = (fragment.core.host.Host.parse(b.host) ?? fail fragment.cell.error.CellError.invalid("a host is a computer's id or the platform"))
+            if !me.owned_by(b.owner)? {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the agent fragment's owner chooses where it runs")
+            }
+            // on a computer: its owner's own, or its own, never another
+            // agent's own (fragment_core::computer::may_run); and its own
+            // runs it for the rest of its life, so it goes nowhere else
+            // from there (`for_life`)
+            if host != fragment.core.host.Host.Platform {
+                let npub = me.must(fragment.cell.fragment.MetaKey.Npub)?
+                if fragment.core.computer.which.may_run(b.host, b.owner, npub) == fragment.core.computer.which.Runs.Neither {
+                    fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "${me.name()?} runs on its owner's computer or its own, never ${b.host}")
+                }
+                me.for_life(b.host)?
+            }
+            // the platform keeps what its agent has read (its runtime
+            // object's memory): an agent leaves one host before it
+            // goes to the other, so that is dropped, never moved
+            if me.meta(fragment.cell.fragment.MetaKey.Host)?.filter({ now => now != b.host }) is .Some(now) {
+                if now == fragment.core.host.PLATFORM || host == fragment.core.host.Host.Platform {
+                    fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "it runs on $now: take it off there first")
+                }
+            }
+            let identity = me.agent_identity(b.owner)?
+            // its own computer's making may have landed while the
+            // registry was asked (Codex, FIN-1223)
+            if host != fragment.core.host.Host.Platform {
+                me.for_life(b.host)?
+            }
+            me.set_meta(fragment.cell.fragment.MetaKey.Host, host.text())?
+            // the agent keeps its own state here (its SOUL.md, memories,
+            // skills, routines): it is an editor of its own fragment
+            if me.member_role(identity)?.is_none() {
+                let as_owner = me.as_owner()?
+                me.set_member(as_owner, identity, fragment.proto.SetRole { role: fragment.proto.Role.Editor })?
+            }
+            me.event("host.assigned", "runs on ${host.text()}", js.obj([("host", shape.of(host.text())), ("identity", shape.of(identity))]))
+            js.obj([("identity", shape.of(identity))])
+        }
+        "unassign" => {
+            let b: Assign = fragment.cell.json_body<Assign>(body)?
+            if !me.owned_by(b.owner)? {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the agent fragment's owner moves it")
+            }
+            if me.meta(fragment.cell.fragment.MetaKey.Host)? == .Some(b.host.clone()) {
+                // what the platform kept of it goes first (a failure
+                // leaves it where it was, to be asked again)
+                if b.host == fragment.core.host.PLATFORM {
+                    me.platform_forgets()?
+                }
+                me.del_meta(fragment.cell.fragment.MetaKey.Host)?
+                me.event("host.unassigned", "no longer runs on ${b.host}", js.obj([("host", shape.of(b.host))]))
+            }
+            js.obj([("ok", js.yes(true))])
+        }
+        // whether it runs on `host`, for its owner: its agent's identity
+        // when it does
+        "hosted" => {
+            let b: Assign = fragment.cell.json_body<Assign>(body)?
+            if !me.owned_by(b.owner)? {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the agent fragment's owner asks where it runs")
+            }
+            let here = me.meta(fragment.cell.fragment.MetaKey.Host)? == .Some(b.host)
+            js.obj([("identity", shape.of(if here { me.meta(fragment.cell.fragment.MetaKey.AgentIdentity)? } else { Option<str>.None }))])
+        }
+        // whose it is, for its host: its identity, and its owner,
+        // whom its calls are charged to
+        "identity" => {
+            let body: std.json.Value = body_value(body)?
+            me.hosted_on((js.at(body, "host").as_str() ?? ""))?
+            js.obj([
+                ("identity", shape.of(me.must(fragment.cell.fragment.MetaKey.AgentIdentity)?)),
+                ("owner", shape.of(me.must(fragment.cell.fragment.MetaKey.Owner)?)),
+            ])
+        }
+        "private-chat" => {
+            let b: std.json.Value = body_value(body)?
+            let agent = (js.at(b, "identity").as_str() ?? fail fragment.cell.error.CellError.invalid("missing agent"))
+            let owner = (js.at(b, "owner").as_str() ?? fail fragment.cell.error.CellError.invalid("missing owner"))
+            let asked = (js.at(b, "seq").as_i64().filter({ s => s > 0 }) ?? fail fragment.cell.error.CellError.invalid("missing sequence"))
+            me.require_private_chat(agent, owner)?
+            let post = me.read_channel(fragment.cell.finite_agent.CHAT, asked - 1, 1)?
+            if !me.face_now()?.chat_release || !(post.get_view(0) is .Some(r) && r.seq == asked && js.at(b, "at") == shape.of(r.at)
+                && r.principal == owner && r.author == .Some(fragment.proto.Author.Person)) {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the owner's own message in a private chat may search personal history")
+            }
+            // Read the checked link from the append, independent of
+            // asynchronous delivery to the owner's index.
+            let rows = me.rows("SELECT subject FROM search_log WHERE channel = 'chat' AND seq = ? AND subject IS NOT NULL",
+                [.Integer(asked)])?
+            js.obj([("subject", shape.of(rows.get_view(0).map({ move r => js.at(r, "subject") })))])
+        }
+        "sign" => {
+            let b: Sign = fragment.cell.json_body<Sign>(body)?
+            me.hosted_on(b.host)?
+            let (url, mandate) = me.asked(b.method, b.url, b.fragment)?
+            let header = me.own_keys()?.header_for_payload(b.method, url, b.payload, fragment.cell.js.now_ms() / 1000)
+            js.obj([("header", shape.of(header)), ("url", shape.of(url)), ("mandate", shape.of(mandate))])
+        }
+        // an agent's door (fragment_core::door): its owner's ticket, and
+        // the guest's redeeming of a link's (a relayed record's check is
+        // `door_check`). Their bodies are read field by field, with no
+        // derive: the cell's wasm budget (xtask/src/build.rs)
+        "door-ticket" => {
+            let body: std.json.Value = body_value(body)?
+            if !me.owned_by((js.at(body, "owner").as_str() ?? ""))? {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the agent's owner opens or closes its door")
+            }
+            me.hosted_on((js.at(body, "computer").as_str() ?? ""))?
+            // an adoption (FIN-463: its owner keeps their SimpleX chat with
+            // their old agent) opens the door as a link does
+            let act = match (js.at(body, "act").as_str() ?? "") {
+                "link" => fragment.core.door.Act.Link,
+                "unlink" => fragment.core.door.Act.Unlink,
+                "adopt" => fragment.core.door.Act.Adopt,
+                _ => fail fragment.cell.error.CellError.invalid("act: link, unlink or adopt"),
+            }
+            me.door_allowed((js.at(body, "door").as_str() ?? ""), if act.opens() { fragment.core.connectors.Action.Link } else { fragment.core.connectors.Action.Unlink })?
+            // a door is reach: none while the agent's link opens it
+            // (reach.rs); an unlink always closes
+            if act.opens() {
+                me.reach_while_private()?
+            }
+            me.door_ticket((js.at(body, "door").as_str() ?? ""), act, (js.at(body, "computer").as_str() ?? ""))?
+        }
+        // the operators' move of its computer's SimpleX link into its
+        // connector's door (docs/bridge.md, "SimpleX"), its Computer
+        // object's alone to ask: a handover's ticket while its computer's
+        // link holds its door open, the way back's (it opens again, as a
+        // link's does), and its door closed once its connector's door
+        // holds the link
+        "simplex-move" => {
+            let body: std.json.Value = body_value(body)?
+            me.hosted_on((js.at(body, "computer").as_str() ?? ""))?
+            let act = match (js.at(body, "act").as_str() ?? "") {
+                "handover" => fragment.core.door.Act.Handover,
+                "back" => fragment.core.door.Act.Back,
+                "closed" => return js.obj([
+                    ("closed", shape.of(me.close_door(fragment.core.door.SIMPLEX, "its SimpleX link moved into its own chat's door")?)),
+                ]),
+                _ => fail fragment.cell.error.CellError.invalid("act: handover, back or closed"),
+            }
+            me.door_allowed(fragment.core.door.SIMPLEX, if act.opens() { fragment.core.connectors.Action.Link } else { fragment.core.connectors.Action.Unlink })?
+            if act.opens() {
+                me.reach_while_private()?
+            }
+            me.door_ticket(fragment.core.door.SIMPLEX, act, (js.at(body, "computer").as_str() ?? ""))?
+        }
+        "door-key" => {
+            let body: std.json.Value = body_value(body)?
+            me.hosted_on((js.at(body, "computer").as_str() ?? ""))?
+            let (door, key) = ((js.at(body, "door").as_str() ?? ""), (js.at(body, "key").as_str() ?? ""))
+            me.door_allowed(door, fragment.core.connectors.Action.Redeem)?
+            if !fragment.core.npub.is_hex_key(key) {
+                fail fragment.cell.error.CellError.invalid("a door's key is 64 hex")
+            }
+            // its owner's latest link ticket, once, while it holds
+            let pending = (me.meta(fragment.cell.fragment.MetaKey.DoorTicket)? ?? std.Default.default())
+            let parts: Vec<str> = pending.splitn(" ", 3)
+            let was = parts.get(0) ?? ""
+            let nonce = parts.get(1) ?? ""
+            let exp = nums.read_i64(parts.get(2) ?? "") ?? 0
+            if was != door || nonce.is_empty() || nonce != (js.at(body, "nonce").as_str() ?? "") || exp < fragment.cell.js.now_ms() {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "that ticket is not the link its owner started last, or it is past its time: they start one from Settings")
+            }
+            // opened by its link since its ticket was made: no door (reach.rs)
+            me.reach_while_private()?
+            me.del_meta(fragment.cell.fragment.MetaKey.DoorTicket)?
+            me.set_meta(fragment.cell.fragment.MetaKey.Door, "$door $key")?
+            me.sharing_changed()?
+            me.event("door.opened", "its door opened by its owner", js.obj([("door", shape.of(door)), ("key", shape.of(key))]))
+            js.obj([("door", shape.of(door)), ("key", shape.of(key))])
+        }
+        "subscribe" => {
+            let b: Subscribe = fragment.cell.json_body<Subscribe>(body)?
+            if !fragment.proto.valid_channel_name(b.channel) {
+                fail fragment.cell.error.CellError.invalid("a channel name must match ^[a-z][a-z0-9_-]{0,63}$")
+            }
+            if !fragment.proto.valid_fragment_name(b.agent) {
+                fail fragment.cell.error.CellError.invalid("a wake subscription names its agent's fragment")
+            }
+            // a membership, not a role: `may_read` below decides the role
+            if me.member_role(b.identity)?.is_none() {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only a member subscribes to a channel")
+            }
+            me.channel_read_role(b.channel)?
+            if !me.may_read(b.identity, b.channel, fragment.cell.subscriptions.Hold.Registry)? {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "that agent's role may not read ${b.channel}")
+            }
+            // one made before wakes went to agents, which its listing
+            // shows as none, becomes this one in place (its id, and the
+            // wakes it still owes, kept), and any other such goes (until
+            // 2027-01-31: docs/technical-debt-ledger.md)
+            let (who, channel, url) = (b.identity, b.channel.clone(), wake_url(b.agent))
+            me.exec(
+                "UPDATE subs SET url = ? WHERE id = (SELECT MAX(id) FROM subs WHERE principal = ? AND channel = ? AND url LIKE 'computer:%') AND NOT EXISTS (SELECT 1 FROM subs WHERE principal = ? AND channel = ? AND url = ?)",
+                [url.bound(), who.bound(), channel.bound(), who.bound(), channel.bound(), url.bound()],
+            )?
+            me.exec("DELETE FROM subs WHERE principal = ? AND channel = ? AND url LIKE 'computer:%'", [who.bound(), channel.bound()])?
+            let id = me.add_subscription(who, channel, url)?
+            js.obj([("id", shape.of(id)), ("channel", shape.of(b.channel)), ("wake", js.yes(true))])
+        }
+        r => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route computer/$r"),
+    }
+}
+
+pub fn fragment.cell.fragment.FragmentCell.created(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let _ = me.must(fragment.cell.fragment.MetaKey.CreatedAt) catch { _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no such fragment") }
+}
+
+/// A relayed record's check (`DoorCheck`).
+pub fn fragment.cell.fragment.FragmentCell.door_check(me: fragment.cell.fragment.FragmentCell, c: fragment.cell.fragment.calls.DoorCheck) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.created()?
+    if me.meta(fragment.cell.fragment.MetaKey.AgentIdentity)? != .Some(c.identity.clone()) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a relayed record is posted by the agent whose door it came through")
+    }
+    me.door_allowed(c.door, fragment.core.connectors.Action.Check)?
+    let open = (me.meta(fragment.cell.fragment.MetaKey.Door)? ?? std.Default.default())
+    let .Some(key) = (try open.strip_prefix(c.door)).ok().and_then({ move k => (try k.strip_prefix(" ")).ok() }) else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a relayed record came through a door its owner has not opened, or closed")
+    }
+    let digest = std.enc.hex_decode_vec(c.digest) catch { _ => fail fragment.cell.error.CellError.invalid("a digest is 64 hex") }
+    if digest.len() != 32 {
+        fail fragment.cell.error.CellError.invalid("a digest is 64 hex")
+    }
+    let whole: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        whole[i] = digest[i]
+    }
+    if !fragment.nip98.verify_digest(key, whole, c.sig) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a relayed record is signed by its door's key, and this one is not")
+    }
+}
+
+/// A connector of its owner's bound as one of its doors (`DoorActor`).
+pub fn fragment.cell.fragment.FragmentCell.door_actor(me: fragment.cell.fragment.FragmentCell, a: fragment.cell.fragment.calls.DoorActor) -> fragment.cell.fragment.calls.AgentIdentity needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.created()?
+    if !me.owned_by(a.owner)? {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the agent's owner binds a connector as its door")
+    }
+    let identity = (me.meta(fragment.cell.fragment.MetaKey.AgentIdentity)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "that fragment is no agent that has run on a computer"))
+    me.door_allowed(a.door, fragment.core.connectors.Action.Link)?
+    me.event("door.hosted", "its ${a.door} door is ${a.actor}, bound by its owner", js.obj([("door", shape.of(a.door)), ("actor", shape.of(a.actor))]))
+    fragment.cell.fragment.calls.AgentIdentity { identity }
+}
+
+/// Its face (fragment/calls.rs `FaceOf`).
+pub fn fragment.cell.fragment.FragmentCell.face_of(me: fragment.cell.fragment.FragmentCell) -> fragment.cell.fragment.calls.Named needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.created()?
+    (me.meta(fragment.cell.fragment.MetaKey.Face)?.and_then({ move f => (try fragment.cell.json_text<fragment.cell.fragment.calls.Named>(f)).ok() }) ?? std.Default.default())
+}
+
+/// Its life (fragment/calls.rs `LifeOf`): none once ended, or never made.
+/// A read that fails is an error, never none: its askers forget what
+/// the name held on none (the registry's binding, the vault's).
+pub fn fragment.cell.fragment.FragmentCell.life_of(me: fragment.cell.fragment.FragmentCell) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.meta(fragment.cell.fragment.MetaKey.CreatedAt)?.is_none() {
+        return .None
+    }
+    .Some(me.life_key()?)
+}
+
+/// Its life's key, what a grant to it is bound to (FIN-678): the
+/// identity its agent acts as (made from its npub, `assign`), else its
+/// npub. Its `life` (`created_at`) orders its own writes; this names it
+/// to the objects outside it.
+pub fn fragment.cell.fragment.FragmentCell.life_key(me: fragment.cell.fragment.FragmentCell) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.meta(fragment.cell.fragment.MetaKey.AgentIdentity)? {
+        .Some(identity) => identity,
+        .None => me.must(fragment.cell.fragment.MetaKey.Npub)?,
+    }
+}
+
+/// Its reach (fragment/calls.rs `ReachOf`).
+pub fn fragment.cell.fragment.FragmentCell.reach_of(me: fragment.cell.fragment.FragmentCell) -> fragment.cell.fragment.calls.Reach needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.created()?
+    // its sharing read once: its reach, its link, and past its owner
+    let sharing = me.sharing_counts()?
+    let shared = me.alone()?.is_some() && !sharing.only_you()
+    fragment.cell.fragment.calls.Reach { kind: me.kind()?, reach: sharing.reach, beyond: sharing.beyond(), shared }
+}
+
+/// The finite.computer move's routine (`Routine`), as a join's notice
+/// is; nothing when it declares no postable `tasks`.
+pub fn fragment.cell.fragment.FragmentCell.move_routine(me: fragment.cell.fragment.FragmentCell, r: fragment.cell.fragment.calls.Routine) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !(me.declared_channel(TASKS)? is .Some(d) && !(d.post.is_none())) {
+        return
+    }
+    // in the chat its Yes named, whatever its home; naming none, its
+    // computer runs it in its home as it fires
+    let routine = match r.chat {
+        .Some(chat) => js.obj([("kind", js.text("routine")), ("text", shape.of(r.text)), ("chat", shape.of(chat))]),
+        .None => js.obj([("kind", js.text("routine")), ("text", shape.of(r.text))]),
+    }
+    // its owner's ask: they said yes to the move's offer
+    let owner = me.must(fragment.cell.fragment.MetaKey.Owner)?
+    let _ = me.append_own(TASKS, routine, r.key, .Some(owner))?
+}
+
+/// Its agent was added to a fragment (`AgentJoined`, from that
+/// fragment's outbox): while it runs on a computer, its `tasks` say so
+/// (once by the membership: a retry posts nothing twice), so a guest
+/// that is awake lists its fragments again, and the computer is woken
+/// on its own (a member's change never waits for a start). An agent
+/// that runs on none, or is no longer this fragment's (made again
+/// since), has nothing to tell; nor does its own fragment, which it is
+/// made an editor of as it is assigned (`assign`), before its computer
+/// holds it: its home, never a join.
+pub fn fragment.cell.fragment.FragmentCell.agent_joined(me: fragment.cell.fragment.FragmentCell, j: fragment.cell.fragment.calls.AgentJoined) -> fragment.cell.fragment.calls.JoinedAnswer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.created()?
+    if !fragment.core.npub.is_identity(j.identity) || !fragment.proto.valid_fragment_name(j.fragment) || j.at <= 0 {
+        fail fragment.cell.error.CellError.invalid("a join names an identity, a fragment and when it joined")
+    }
+    let own = j.fragment == me.name()?
+    let here = !own && me.meta(fragment.cell.fragment.MetaKey.AgentIdentity)? == .Some(j.identity.clone())
+    let host: Option<fragment.core.host.Host> = if here { me.host()? } else { .None }
+    let computer = match host {
+        .None => return fragment.cell.fragment.calls.JoinedAnswer { told: false, posted: false },
+        .Some(.Computer(computer)) => computer,
+        .Some(.Platform) => return me.platform_follows(j)?,
+    }
+    let posted = match !(me.declared_channel(TASKS)? is .Some(d) && !(d.post.is_none())) {
+        true => false,
+        false => {
+            let notice = js.obj([("kind", js.text("joined")), ("fragment", shape.of(j.fragment))])
+            let (record, _) = me.append_own(TASKS, notice, "joined:${j.fragment}:${j.at}", .None)?
+            assert record.channel == TASKS // the notice is on tasks
+            true
+        }
+    }
+    me.state.wait_until(fragment.cell.fragment.Job.JoinedWake { computer })
+    fragment.cell.fragment.calls.JoinedAnswer { told: true, posted }
+}
+
+/// The computer woken for a join (`agent_joined`), past its answer.
+pub fn joined_wake(env: worker.Env, computer: str) needs { worker.Host } {
+    // its join's notice, posted just now on its tasks (no notice:
+    // its `joined` record on `tasks` carries its own)
+    let asked = fragment.cell.computer.calls.WakeUp { why: fragment.core.computer.lifecycle.event.Wake.Joined, at: .Some(fragment.cell.js.now_ms()), notice: .None }
+    if (try fragment.cell.computer.tell(env, computer, asked)) is .Err(e) {
+        worker.console_log(shape.text(js.obj([("fragment", js.text("joined-wake")), ("computer", shape.of(computer)), ("error", shape.of(e.code))])))
+    }
+}
+
+/// A record for its agent (`AgentWake`, from the outbox of a fragment
+/// it follows, this one's own among them): the computer it runs on is
+/// woken, its guest told which chat has news, and reads the record
+/// itself. Whether one was: none for an agent that runs on none. Not
+/// this fragment's agent (it was made again since), 404.
+pub fn fragment.cell.fragment.FragmentCell.agent_wake(me: fragment.cell.fragment.FragmentCell, w: fragment.cell.fragment.calls.AgentWake) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.created()?
+    if me.meta(fragment.cell.fragment.MetaKey.AgentIdentity)? != .Some(w.identity.clone()) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "that agent is not this fragment's")
+    }
+    match me.host()? {
+        .None => false,
+        .Some(.Computer(computer)) => {
+            let notice = Option.Some(fragment.cell.deliveries.posted(w.identity, w.fragment, w.channel, w.seq))
+            fragment.cell.computer.tell(me.env, computer, fragment.cell.computer.calls.WakeUp { why: fragment.core.computer.lifecycle.event.Wake.Record, at: w.at, notice })?
+            true
+        }
+        .Some(.Platform) => {
+            // a call into its runtime object is this fragment's own
+            // request, billed to its owner as any is (docs/ledger.md)
+            me.count_request()
+            let name = (me.face_of()?.title ?? std.Default.default())
+            let asked = fragment.cell.finite_agent.Wake { agent: me.name()?, identity: w.identity.clone(), owner: me.must(fragment.cell.fragment.MetaKey.Owner)?, name, fragment: w.fragment.clone(), channel: w.channel.clone(), seq: w.seq, at: (w.at ?? 0) }
+            let heard: fragment.cell.finite_agent.Heard = fragment.cell.finite_agent.call(me.env, w.identity, asked)?
+            // what it keeps for the agent, counted with this
+            // fragment's own storage (meter.rs `sample_storage`)
+            me.set_meta(fragment.cell.fragment.MetaKey.HostBytes, "${heard.bytes}")?
+            true
+        }
+    }
+}
+
+/// Its agent, on the platform, was added to `j.fragment`: it follows
+/// that place's chat, the one channel it answers in. A place with no
+/// chat, or one its role may not read, has nothing for it.
+priv fn fragment.cell.fragment.FragmentCell.platform_follows(me: fragment.cell.fragment.FragmentCell, j: fragment.cell.fragment.calls.AgentJoined) -> fragment.cell.fragment.calls.JoinedAnswer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let asked = js.obj([("agent", shape.of(me.name()?)), ("identity", shape.of(j.identity)), ("channel", shape.of(fragment.cell.finite_agent.CHAT))])
+    match (try fragment.cell.fragment.ask(me.env, j.fragment, "computer/subscribe", asked)) {
+        .Ok(_) => fragment.cell.fragment.calls.JoinedAnswer { told: true, posted: false },
+        .Err(e) if (e.code is .NotFound | .Forbidden | .InvalidRequest) => fragment.cell.fragment.calls.JoinedAnswer { told: false, posted: false },
+        .Err(e) => fail e,
+    }
+}
+
+/// What the platform keeps of its agent (its runtime object's turns and
+/// memory, all derived) is deleted: as it leaves the platform, or ends.
+pub fn fragment.cell.fragment.FragmentCell.platform_forgets(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let identity = me.must(fragment.cell.fragment.MetaKey.AgentIdentity)?
+    fragment.cell.finite_agent.tell(me.env, identity, fragment.cell.finite_agent.Forget {})?
+    me.del_meta(fragment.cell.fragment.MetaKey.HostBytes)?
+}
+
+/// An agent became a member here (`set_member`, `join`): it is to hear
+/// so, in the turn of the membership's write (the row is sent by
+/// `flush_joined`).
+pub fn fragment.cell.fragment.FragmentCell.agent_added(me: fragment.cell.fragment.FragmentCell, identity: str, owner: Option<str>, added_at: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let owner = (owner ?? fail fragment.cell.error.CellError.host("agent $identity has no owner"))
+    assert fragment.core.npub.is_identity(identity) // a notice names an agent's identity, not {identity:?}
+    assert added_at > 0 // a notice names when its agent joined
+    me.exec(
+        "INSERT INTO joined_outbox (principal, owner, added_at, attempts, next_at) VALUES (?, ?, ?, 0, ?)
+         ON CONFLICT (principal) DO UPDATE SET owner = excluded.owner, added_at = excluded.added_at, attempts = 0, next_at = excluded.next_at",
+        [identity.bound(), owner.bound(), .Integer(added_at), .Integer(fragment.cell.js.now_ms())],
+    )?
+}
+
+/// A member that left takes its notice with it, and its asks here
+/// close (asks.rs).
+pub fn fragment.cell.fragment.FragmentCell.agent_removed(me: fragment.cell.fragment.FragmentCell, identity: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec("DELETE FROM joined_outbox WHERE principal = ?", [identity.bound()])?
+    me.asks_let_go(identity)?
+}
+
+/// When the joined outbox next has a row due (for the alarm): none
+/// while its joins wait (`Stage::joins_wait`), whose end tells them:
+/// the seed that installs it (publish.rs `seed`), else the alarm's pass
+/// after its seed.
+pub fn fragment.cell.fragment.FragmentCell.joined_due_at(me: fragment.cell.fragment.FragmentCell) -> Option<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.stage()?.joins_wait() {
+        return .None
+    }
+    me.rows("SELECT MIN(next_at) AS at FROM joined_outbox", [])?.get_view(0).and_then({ move r => js.at(r, "at").as_i64() })
+}
+
+/// Only this membership's row goes: a newer one (left and added again) stays.
+priv fn fragment.cell.fragment.FragmentCell.joined_done(me: fragment.cell.fragment.FragmentCell, n: Notice) needs { worker.Host } {
+    let _ = try me.exec("DELETE FROM joined_outbox WHERE principal = ? AND added_at = ?", [n.principal.bound(), .Integer(n.added_at)])
+}
+
+/// Sends the due notices, oldest first: each agent's own fragment (as
+/// the registry names it, one ask a flush) posts `joined` and wakes the
+/// computer it runs on, on its own, so the member's change never waits
+/// for a start. A row goes once the agent answered, or for good when
+/// trying again cannot help (the agent runs nowhere, or is gone); a
+/// passing failure waits, doubling, and after its last try goes with an
+/// event (never silently).
+pub fn fragment.cell.fragment.FragmentCell.flush_joined(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } {
+    let .Ok(name) = try me.name() else { return }
+    // a template still to land: told once it is in (`Stage::joins_wait`)
+    let .Ok(stage) = try me.stage() else { return }
+    if stage.joins_wait() {
+        return
+    }
+    let .Ok(due) = try me.typed<Notice>(
+        "SELECT principal, added_at, attempts FROM joined_outbox WHERE next_at <= ? ORDER BY next_at LIMIT ?",
+        [.Integer(fragment.cell.js.now_ms()), .Integer(JOINED_FLUSH_MAX)],
+    ) else {
+        return
+    }
+    if due.is_empty() {
+        return
+    }
+    // each agent's fragment: only it knows where it runs
+    let ids: Vec<str> = due.map({ n => n.principal.clone() })
+    let profiles = try fragment.cell.ask_registry<fragment.cell.registry.calls.ProfilesAnswer, fragment.cell.registry.calls.Profiles>(me.env, fragment.cell.registry.calls.Profiles { ids, emails_of: [] })
+    let waiting = false
+    for n in due {
+        let told: Result<(Option<str>, fragment.cell.fragment.calls.JoinedAnswer), fragment.cell.error.CellError> = match profiles {
+            .Err(e) => .Err(fragment.cell.error.CellError.new(e.code, e.message())),
+            .Ok(a) => match a.profiles.get(n.principal).and_then({ move p => p.fragment }) {
+                // made from no agent fragment, or that fragment gone: it runs nowhere
+                .None => .Ok((.None, fragment.cell.fragment.calls.JoinedAnswer { told: false, posted: false })),
+                .Some(agent) => {
+                    let joined = fragment.cell.fragment.calls.AgentJoined { identity: n.principal.clone(), fragment: name.clone(), at: n.added_at }
+                    match (try fragment.cell.fragment.call<fragment.cell.fragment.calls.JoinedAnswer, fragment.cell.fragment.calls.AgentJoined>(me.env, agent, joined)) {
+                        .Ok(answer) => .Ok((.Some(agent), answer)),
+                        .Err(e) => .Err(e),
+                    }
+                }
+            },
+        }
+        // only this membership's row: a newer one (left and added again) stays
+        match told {
+            .Ok((agent, fragment.cell.fragment.calls.JoinedAnswer { told: true, posted })) => {
+                me.joined_done(n)
+                let heard = if posted { "its tasks say so" } else { "its fragment has no tasks to say so on" }
+                me.event(
+                    "agent.told",
+                    "${fragment.core.npub.display(n.principal)} is told it joined, and woken ($heard)",
+                    js.obj([
+                        ("principal", shape.of(fragment.core.npub.display(n.principal))),
+                        ("agent", shape.of(agent)),
+                        ("posted", shape.of(posted)),
+                    ]),
+                )
+            }
+            .Ok(_) => me.joined_done(n),
+            .Err(e) if !passing(e.code) => {
+                me.joined_done(n)
+                if e.code != fragment.proto.ErrorCode.NotFound {
+                    me.event("agent.untold", "${fragment.core.npub.display(n.principal)} was not told it joined: ${e.message()}", js.obj([("code", shape.of(e.code))]))
+                }
+            }
+            .Err(e) => {
+                let attempts = n.attempts + 1
+                if attempts >= JOINED_ATTEMPTS_MAX {
+                    me.joined_done(n)
+                    me.event("agent.untold", "${fragment.core.npub.display(n.principal)} was not told it joined in $attempts tries: ${e.message()}", js.obj([("code", shape.of(e.code))]))
+                    continue
+                }
+                waiting = true
+                let next_at = fragment.cell.js.now_ms() + fragment.core.backoff.outbox_retry_ms(attempts)
+                let _ = try me.exec(
+                    "UPDATE joined_outbox SET attempts = ?, next_at = ? WHERE principal = ? AND added_at = ?",
+                    [.Integer(attempts), .Integer(next_at), n.principal.bound(), .Integer(n.added_at)],
+                )
+            }
+        }
+    }
+    if waiting {
+        let _ = try me.schedule()
+    }
+}
+
+/// The fragment's owner as a caller, for what the platform does on the
+/// owner's behalf here (adding the agent as a member).
+pub fn fragment.cell.fragment.FragmentCell.as_owner(me: fragment.cell.fragment.FragmentCell) -> fragment.cell.fragment.Caller needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let owner = me.must(fragment.cell.fragment.MetaKey.Owner)?
+    let identity = fragment.proto.Identity { id: owner, kind: fragment.proto.IdentityKind.Person, owner: .None, held: .None }
+    let signed = fragment.cell.routed.Signed.new(identity, .None)
+    fragment.cell.fragment.Caller { signed: .Some(signed), unresolved: .None, url: base.sure((try std.url.parse("https://fragment.internal/")), "a URL"), site: false }
+}
+
+/// Its own key, opened from its seal (resealed in place when the seal
+/// moved on).
+/// A ticket for `act` on its `door`, for `computer`, signed as this
+/// agent: a link's, an adoption's and a way back's open the door for
+/// the key redeemed with it; an unlink's closes it at once; a
+/// handover's leaves it open until its connector's door holds the link.
+priv fn fragment.cell.fragment.FragmentCell.door_ticket(me: fragment.cell.fragment.FragmentCell, door: str, act: fragment.core.door.Act, computer: str) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let nonce = std.enc.hex_str(fragment.cell.js.random_bytes(16))
+    let ticket = fragment.core.door.Ticket { door: door.clone(), act, agent: me.name()?, computer: computer.clone(), nonce, exp: fragment.cell.js.now_ms() + fragment.core.door.TICKET_MS, sig: "" }
+    assert ticket.well_formed() // a ticket the platform makes is well formed
+    match act {
+        .Link | .Adopt | .Back => me.set_meta(fragment.cell.fragment.MetaKey.DoorTicket, "${ticket.door} ${ticket.nonce} ${ticket.exp}")?,
+        // closed the moment its owner asks: its door signs nothing more
+        .Unlink => {
+            let _ = me.close_door(ticket.door, "its door closed by its owner")?
+        }
+        .Handover => {}
+    }
+    let sig = me.own_keys()?.sign_digest(ticket.digest())
+    js.obj([
+        ("door", shape.of(ticket.door)),
+        ("act", shape.of(act.as_str())),
+        ("agent", shape.of(ticket.agent)),
+        ("computer", shape.of(ticket.computer)),
+        ("nonce", shape.of(ticket.nonce)),
+        ("exp", shape.of(ticket.exp)),
+        ("sig", shape.of(sig)),
+    ])
+}
+
+/// Its door closed: no ticket pending, no key, so nothing its computer
+/// signs relays its owner again. Whether it was open.
+priv fn fragment.cell.fragment.FragmentCell.close_door(me: fragment.cell.fragment.FragmentCell, door: str, why: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.del_meta(fragment.cell.fragment.MetaKey.DoorTicket)?
+    if me.meta(fragment.cell.fragment.MetaKey.Door)?.is_none() {
+        return false
+    }
+    me.del_meta(fragment.cell.fragment.MetaKey.Door)?
+    me.event("door.closed", why, js.obj([("door", shape.of(door))]))
+    me.sharing_changed()?
+    true
+}
+
+priv fn fragment.cell.fragment.FragmentCell.own_keys(me: fragment.cell.fragment.FragmentCell) -> fragment.nip98.Keys needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let sealed = me.must(fragment.cell.fragment.MetaKey.FragmentSecret)?
+    let opened = fragment.cell.keys.open(me.env, me.scope(), sealed)?
+    if opened.resealed is .Some(fresh) {
+        // only over the value opened (the store's read may yield)
+        me.exec("UPDATE meta SET value = ? WHERE key = ? AND value = ?", [fresh.bound(), fragment.cell.fragment.MetaKey.FragmentSecret.key().bound(), sealed.bound()])?
+    }
+    let secret = std.text.from_utf8_slice(opened.plaintext) catch { _ => fail fragment.cell.error.CellError.host("the fragment's key is not text") }
+    (fragment.nip98.Keys.from_secret_hex(secret) ?? fail fragment.cell.error.CellError.host("the fragment's sealed key is not a nostr key"))
+}
+
+/// This agent fragment's agent runs on `host` (its text), or refuses:
+/// a computer's routes name that computer, and the platform's runtime
+/// the platform.
+priv fn fragment.cell.fragment.FragmentCell.hosted_on(me: fragment.cell.fragment.FragmentCell, host: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.meta(fragment.cell.fragment.MetaKey.Host)? != .Some(host.clone()) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "this agent does not run there")
+    }
+}
+
+/// Its host, when it has one.
+priv fn fragment.cell.fragment.FragmentCell.host(me: fragment.cell.fragment.FragmentCell) -> Option<fragment.core.host.Host> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.meta(fragment.cell.fragment.MetaKey.Host)? {
+        .Some(h) => .Some(fragment.core.host.Host.parse(h) ?? fail fragment.cell.error.CellError.host("an agent's host ${base.quoted(h)} is none")),
+        .None => .None,
+    }
+}

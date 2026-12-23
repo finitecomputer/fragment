@@ -1,0 +1,519 @@
+/// A job's media steps (docs/api.md, AI). An image (`job.ai.image`) is
+/// FLUX.1 [schnell] on Workers AI, called through the deployment's AI
+/// Gateway as text is (cell/src/models.rs; decisions 17 and 23), and
+/// metered on the payer's ledger in the neurons Workers AI prices it at:
+/// its 512×512 tiles and its diffusion steps (`price::Usage::Neurons`). A
+/// step is charged after its call at the image it got, its tiles read from
+/// the JPEG's own header.
+///
+/// A video (`job.ai.video`) is HappyHorse 1.0 text-to-video, a third-party
+/// model of Cloudflare's catalog called through the same binding and
+/// gateway, which pays for it by Unified Billing. Its answer names the
+/// video's URL, which the cell reads (`VIDEO_MAX_BYTES` at most, an MP4
+/// whose length reads from its header: `mp4_duration_ms`). It is charged
+/// as the catalog bills it, its seconds at its resolution's price a second
+/// (`VideoCall::usage`), as soon as the model answers with its URL: a read
+/// that fails after it never makes the video again.
+namespace fragment.core.media
+
+/// The image model, by its Workers AI catalog id (its catalog entry,
+/// 2026-10-03: `cloudflare-docs` `workers-ai-models/flux-1-schnell.json`).
+pub const IMAGE_MODEL: str = "@cf/black-forest-labs/flux-1-schnell"
+/// What it answers: a JPEG (its catalog's output schema).
+pub const IMAGE_MEDIA_TYPE: str = "image/jpeg"
+/// Its input's bounds, from the same schema: a prompt of 1 to 2048
+/// characters, and at most 8 diffusion steps (4 unless asked).
+pub const PROMPT_MAX_CHARS: u64 = 2048
+pub const STEPS_DEFAULT: u32 = 4
+pub const STEPS_MAX: u32 = 8
+/// Workers AI's price for it (its pricing page, 2026-10-03): 4.80 neurons
+/// per 512×512 tile and 9.60 per step, which at $0.011 per thousand
+/// neurons (`price::DEFAULT_NEURONS`) is its listed $0.0000528 a tile and
+/// $0.0001056 a step. Here in thousandths of a neuron, the ledger's unit.
+pub const TILE_MILLI_NEURONS: u64 = 4_800
+pub const STEP_MILLI_NEURONS: u64 = 9_600
+pub const TILE_PX: u64 = 512
+/// The largest image kept: a 1024×1024 JPEG is a few hundred KiB, and its
+/// base64 stays inside the model route's answer limit.
+pub const IMAGE_MAX_BYTES: u64 = 4 * 1024 * 1024
+
+/// Why a media step is refused before it calls anything.
+@derive(Copy, Eq)
+pub enum Refusal {
+    /// A prompt that is empty or over `PROMPT_MAX_CHARS`.
+    Prompt,
+    /// Steps outside 1 to `STEPS_MAX`.
+    Steps,
+    /// A path that does not end in `.jpg` or `.jpeg`: the model draws
+    /// JPEGs, and a file is served by its extension (bug 5).
+    Path,
+    /// A video's prompt that is empty or over `VIDEO_PROMPT_MAX_CHARS`.
+    VideoPrompt,
+    /// A video's duration outside `DURATION_MIN_S` to `DURATION_MAX_S`.
+    Duration,
+    /// A video's resolution other than `720p` or `1080p`.
+    Resolution,
+    /// A video's aspect ratio outside `ASPECT_RATIOS`.
+    AspectRatio,
+    /// A video's path that does not end in `.mp4`: the model makes MP4s.
+    VideoPath,
+}
+
+/// The refusal for people (and the job, which may catch it).
+pub fn Refusal.message(move me: Refusal) -> str {
+    match me {
+        .Prompt => "ai.image's prompt is 1 to $PROMPT_MAX_CHARS characters",
+        .Steps => "ai.image's steps is 1 to $STEPS_MAX ($STEPS_DEFAULT unless named)",
+        .Path => "ai.image draws a JPEG: its path ends in .jpg or .jpeg",
+        .VideoPrompt => "ai.video's prompt is 1 to $VIDEO_PROMPT_MAX_CHARS characters",
+        .Duration => "ai.video's duration is $DURATION_MIN_S to $DURATION_MAX_S seconds ($DURATION_DEFAULT_S unless named)",
+        .Resolution => ("ai.video's resolution is 720p or 1080p (720p unless named)"),
+        .AspectRatio => "ai.video's aspect_ratio is one of ${std.text.join(ASPECT_RATIOS[..].to_vec(), ", ")} (${ASPECT_RATIOS[0]} unless named)",
+        .VideoPath => "ai.video makes an MP4: its path ends in .mp4",
+    }
+}
+
+/// Why the model's answer is no image the platform keeps.
+@derive(Copy, Eq)
+pub enum AnswerFault {
+    /// Not JSON with a base64 `image`.
+    NoImage,
+    /// Over `IMAGE_MAX_BYTES`.
+    TooLarge,
+    /// Not a JPEG whose size reads from its header.
+    NotJpeg,
+    /// A video's answer that is not a completed video at an http(s) URL.
+    NoVideo,
+    /// A video over `VIDEO_MAX_BYTES`.
+    VideoTooLarge,
+    /// Not an MP4 whose length reads from its header (`mp4_duration_ms`).
+    NotMp4,
+}
+
+pub fn AnswerFault.message(move me: AnswerFault) -> str {
+    match me {
+        .NoImage => "the model's answer has no image",
+        .TooLarge => "the model's image is over $IMAGE_MAX_BYTES bytes",
+        .NotJpeg => ("the model's image is not a JPEG whose size reads"),
+        .NoVideo => ("the model's answer is no completed video"),
+        .VideoTooLarge => "the model's video is over $VIDEO_MAX_BYTES bytes",
+        .NotMp4 => ("the model's video is not an MP4 whose length reads"),
+    }
+}
+
+/// An image step, checked: the model's input, and its steps (which its
+/// price counts).
+@derive(Eq)
+pub struct ImageCall {
+    pub input: std.json.Value,
+    pub steps: u32,
+}
+
+/// The call an image step makes, or why it is refused.
+pub fn image_call(step: fragment.core.steps.AiImage) -> ImageCall fails { Refusal } {
+    let chars = std.text.char_count(step.prompt)
+    if chars == 0 || chars > PROMPT_MAX_CHARS {
+        fail Refusal.Prompt
+    }
+    let steps = (step.steps ?? STEPS_DEFAULT)
+    if !(steps >= 1 && steps <= STEPS_MAX) {
+        fail Refusal.Steps
+    }
+    let lower = std.text.ascii_lower_str(step.path)
+    if !(lower.ends_with(".jpg") || lower.ends_with(".jpeg")) {
+        fail Refusal.Path
+    }
+    ImageCall { input: js.obj([("prompt", js.text(step.prompt)), ("steps", shape.of(steps))]), steps }
+}
+
+/// What an image of `width` × `height` at its steps cost.
+pub fn ImageCall.usage(me: ImageCall, width: u16, height: u16) -> fragment.core.price.usage.Usage {
+    neurons(tiles(width, height), me.steps)
+}
+
+/// The 512×512 tiles an image of `width` × `height` covers, a part tile
+/// counted whole.
+pub fn tiles(width: u16, height: u16) -> u64 {
+    nums.div_ceil(width.to_u64(), TILE_PX) * nums.div_ceil(height.to_u64(), TILE_PX)
+}
+
+priv fn neurons(tiles: u64, steps: u32) -> fragment.core.price.usage.Usage {
+    // at most 128² tiles (u16 sides) and STEPS_MAX steps: far under QUANTITY_MAX
+    fragment.core.price.usage.Usage.Neurons { milli: tiles * TILE_MILLI_NEURONS + steps.to_u64() * STEP_MILLI_NEURONS }
+}
+
+/// An image the model drew: its bytes and its size.
+@derive(Eq)
+pub struct Image {
+    pub bytes: Vec<u8>,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// The image in the model's answer: `{"image": "<base64>"}`, its catalog's
+/// output schema, as the binding answers it raw, or the same inside
+/// `result`, as Workers AI's REST API wraps an answer.
+pub fn image_of(answer: [u8]) -> Image fails { AnswerFault } {
+    let v = js.parse_bytes(answer) catch { _ => fail AnswerFault.NoImage }
+    let b64 = (text_at(v, "image") ?? fail AnswerFault.NoImage)
+    // base64 is 4 characters for 3 bytes: a longer one decodes past the limit
+    if b64.len() / 4 * 3 > IMAGE_MAX_BYTES + 3 {
+        fail AnswerFault.TooLarge
+    }
+    let bytes = base64.decode(b64) catch { _ => fail AnswerFault.NoImage }
+    if bytes.len() > IMAGE_MAX_BYTES {
+        fail AnswerFault.TooLarge
+    }
+    let (width, height) = (jpeg_size(bytes) ?? fail AnswerFault.NotJpeg)
+    Image { bytes, width, height }
+}
+
+/// The text an answer has under `key`, or inside its `result`.
+priv fn text_at(v: std.json.Value, key: str) -> Option<str> {
+    for held in [js.at(v, key), js.at(js.at(v, "result"), key)] {
+        if held.as_str() is .Some(s) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// A JPEG's width and height, from its first frame header (SOFn); `None`
+/// when the bytes are no JPEG, or end before a frame header that reads.
+pub fn jpeg_size(b: [u8]) -> Option<(u16, u16)> {
+    if !b.starts_with([0xFF, 0xD8]) {
+        return .None
+    }
+    let i = 2u64
+    // bounded: each pass moves `i` forward at least one byte
+    while i + 4 <= b.len() {
+        if b[i] != 0xFF {
+            return .None
+        }
+        let marker = b[i + 1]
+        match marker {
+            // a fill byte before a marker
+            0xFF => i += 1,
+            // markers that stand alone, with no length
+            n if (n == 0x01 || n >= 0xD0 && n <= 0xD7) => i += 2,
+            // a scan, or the end, before any frame header
+            0xD9 | 0xDA => return .None,
+            _ => {
+                let len = nums.from_be([b[i + 2], b[i + 3]])
+                if len < 2 {
+                    return .None
+                }
+                // SOF0 to SOF15, less DHT (C4), JPG (C8) and DAC (CC)
+                if (marker >= 0xC0 && marker <= 0xCF) && !(marker is 0xC4 | 0xC8 | 0xCC) {
+                    // its length, the sample precision, then height and width
+                    let f = seq.part(b, i + 4, i + 9)?
+                    let (height, width) = (nums.from_be([f[1], f[2]]).to_u16(), nums.from_be([f[3], f[4]]).to_u16())
+                    // a height of 0 is set later by a DNL marker: no size here
+                    return (if (width > 0 && height > 0) { .Some((width, height)) } else { .None })
+                }
+                i += 2 + len
+            }
+        }
+    }
+    .None
+}
+
+/// Whether a JPEG is whole, read by its structure: its start, every
+/// segment within the bytes and at its stated length, one frame header
+/// (SOFn) whose components it holds, quantization and Huffman tables,
+/// at least one scan whose header is whole and which carries data, and
+/// its end (EOI) as its last two bytes. Its compressed data is not
+/// decoded: that is a decoder's (and the cell's Wasm budget's), and what
+/// it would refuse is an image someone made broken on purpose, no worse
+/// to its viewers than any other image they chose. What it refuses is a
+/// JPEG cut short (a header and no image, a frame header that ends
+/// early, a scan with nothing after it), which no browser shows.
+pub fn jpeg_whole(b: [u8]) -> bool {
+    if !b.starts_with([0xFF, 0xD8]) {
+        return false
+    }
+    let (frame, quantized, huffman, scans) = (false, false, false, 0u64)
+    let i = 2u64
+    // bounded: each pass moves `i` forward at least one byte
+    while i + 2 <= b.len() {
+        if b[i] != 0xFF {
+            return false
+        }
+        let marker = b[i + 1]
+        match marker {
+            // a fill byte before a marker
+            0xFF => {
+                i += 1
+                continue
+            }
+            // the end: whole when it is the last of the bytes, after a scan
+            0xD9 => return i + 2 == b.len() && frame && quantized && huffman && scans > 0,
+            // markers that stand alone, with no length
+            n if (n == 0x01 || n >= 0xD0 && n <= 0xD7) => {
+                i += 2
+                continue
+            }
+            // a second start
+            0xD8 => return false,
+            _ => {}
+        }
+        let .Some(size) = seq.part(b, i + 2, i + 4) else { return false }
+        let len = nums.from_be([size[0], size[1]])
+        let .Some(segment) = seq.part(b, i + 4, i + 2 + std.num.max(len, 2)) else { return false }
+        if len < 2 {
+            return false
+        }
+        match marker {
+            // SOF0 to SOF15, less DHT (C4), JPG (C8) and DAC (CC): its
+            // precision, height, width, and three bytes a component
+            n if n >= 0xC0 && n <= 0xCF && !(marker is 0xC4 | 0xC8 | 0xCC) => {
+                let n = if segment.len() > 5 { segment[5].to_u64() } else { 0u64 }
+                let sized = (seq.part(segment, 1, 5) is .Some(s) && s[0..2] != [0, 0] && s[2..4] != [0, 0])
+                if frame || n == 0 || segment.len() != 6 + 3 * n || !sized {
+                    return false
+                }
+                frame = true
+            }
+            0xDB => quantized = true,
+            0xC4 => huffman = true,
+            // a scan: its components, two bytes each, three more, then its
+            // data up to the next marker (0xFF00 is a data byte; restarts
+            // are inside it)
+            0xDA => {
+                let n = if segment.is_empty() { 0u64 } else { segment[0].to_u64() }
+                if !frame || n == 0 || segment.len() != 4 + 2 * n {
+                    return false
+                }
+                let start = i + 2 + len
+                let j = start
+                // bounded: `j` moves forward each pass
+                while j + 1 < b.len() && !(b[j] == 0xFF && b[j + 1] != 0x00 && !((b[j + 1]) >= 0xD0 && (b[j + 1]) <= 0xD7)) {
+                    j += 1
+                }
+                if j == start || j + 1 >= b.len() {
+                    return false
+                }
+                scans += 1
+                i = j
+                continue
+            }
+            _ => {}
+        }
+        i += 2 + len
+    }
+    false
+}
+
+// ---- videos
+
+/// The video model, by its catalog id: Alibaba's HappyHorse 1.0
+/// text-to-video, third-party, through the AI Gateway (Unified Billing),
+/// with zero data retention (its catalog entry, 2026-10-31:
+/// developers.cloudflare.com/ai/models/alibaba/hh1-t2v; its 1.1 keeps
+/// what it is sent, so it is not this one).
+pub const VIDEO_MODEL: str = "alibaba/hh1-t2v"
+/// What it makes: an MP4.
+pub const VIDEO_MEDIA_TYPE: str = "video/mp4"
+/// Its input's bounds, from its catalog's schema: a prompt of 1 to 2500
+/// characters, 3 to 15 seconds, and its ratios.
+pub const VIDEO_PROMPT_MAX_CHARS: u64 = 2500
+pub const DURATION_MIN_S: u32 = 3
+pub const DURATION_MAX_S: u32 = 15
+pub const DURATION_DEFAULT_S: u32 = 5
+pub const ASPECT_RATIOS: [str; 5] = ["16:9", "9:16", "1:1", "4:3", "3:4"]
+/// The largest video read from its URL: 15 seconds of 1080p is tens of
+/// MiB, and the Durable Object holds it whole once.
+pub const VIDEO_MAX_BYTES: u64 = 64 * 1024 * 1024
+/// The longest a video's header may say it runs: past the model's 15
+/// seconds with room for a frame's rounding, a length that is no video's.
+pub const VIDEO_LENGTH_MAX_MS: u64 = (DURATION_MAX_S.to_u64() + 1) * 1000
+
+/// A video step's call while it waits on its model (the fragment's
+/// `making`, schema step 7), by the step's key: written as an attempt asks
+/// (a replay's replaces the attempt before it), gone when that attempt's
+/// call answers. A late answer of an attempt before leaves a newer one's
+/// row, which still keeps that attempt from asking twice.
+pub const ASKING: str = "INSERT INTO making (key, run, attempt, at) VALUES (?, ?, ?, ?) ON CONFLICT (key) DO UPDATE SET attempt = excluded.attempt, at = excluded.at"
+pub const ANSWERED: str = "DELETE FROM making WHERE key = ? AND attempt = ?"
+pub const MAKING: str = "SELECT attempt FROM making WHERE key = ?"
+
+/// Whether this attempt's call for its video was asked and never heard
+/// (`making` names it, and no receipt is kept): it asks no second time.
+pub fn lost(making: Option<u32>, attempt: u32) -> bool {
+    making == .Some(attempt)
+}
+
+/// A video's resolution, as its model names it, and the row its price is
+/// kept under in the book.
+@derive(Copy, Eq)
+pub enum Resolution {
+    P720,
+    P1080,
+}
+
+/// As the model's input names it.
+pub fn Resolution.input(move me: Resolution) -> str {
+    match me {
+        Resolution.P720 => "720P",
+        Resolution.P1080 => "1080P",
+    }
+}
+
+/// The book's row its seconds are priced by (`crate::price`'s
+/// `DEFAULT_MODELS`): a model row, its output a millisecond of video.
+pub fn Resolution.priced_as(move me: Resolution) -> str {
+    match me {
+        Resolution.P720 => "alibaba/hh1-t2v@720P",
+        Resolution.P1080 => "alibaba/hh1-t2v@1080P",
+    }
+}
+
+/// A video step, checked: the model's input, and the seconds and the
+/// resolution its price counts.
+@derive(Eq)
+pub struct VideoCall {
+    pub input: std.json.Value,
+    pub seconds: u32,
+    pub resolution: Resolution,
+}
+
+/// The call a video step makes, or why it is refused.
+pub fn video_call(step: fragment.core.steps.AiVideo) -> VideoCall fails { Refusal } {
+    let chars = std.text.char_count(step.prompt)
+    if chars == 0 || chars > VIDEO_PROMPT_MAX_CHARS {
+        fail Refusal.VideoPrompt
+    }
+    let duration = (step.duration ?? DURATION_DEFAULT_S)
+    if !(duration >= DURATION_MIN_S && duration <= DURATION_MAX_S) {
+        fail Refusal.Duration
+    }
+    let resolution = match step.resolution {
+        .None => Resolution.P720,
+        .Some(r) => match std.text.ascii_lower_str(r) {
+            "720p" => Resolution.P720,
+            "1080p" => Resolution.P1080,
+            _ => fail Refusal.Resolution,
+        },
+    }
+    let ratio = match step.aspect_ratio {
+        .None => ASPECT_RATIOS[0].clone(),
+        .Some(r) => r.clone(),
+    }
+    if !seq.has(ASPECT_RATIOS, ratio) {
+        fail Refusal.AspectRatio
+    }
+    if !std.text.ascii_lower_str(step.path).ends_with(".mp4") {
+        fail Refusal.VideoPath
+    }
+    let input = js.obj([
+        ("prompt", js.text(step.prompt)),
+        ("duration", shape.of(duration)),
+        ("resolution", js.text(resolution.input())),
+        ("ratio", js.text(ratio)),
+        ("watermark", js.yes(false)),
+    ])
+    VideoCall { input, seconds: duration, resolution }
+}
+
+/// What the video costs: its seconds at its resolution, as the catalog
+/// bills a second of it, in its model row's output, one millisecond one
+/// unit. No usage kind of its own: every release's ledger and outbox
+/// store and price a model's tokens already, and one without this row
+/// charges it nothing (decision 62).
+pub fn VideoCall.usage(me: VideoCall) -> fragment.core.price.usage.Usage {
+    fragment.core.price.usage.Usage.Tokens { model: me.resolution.priced_as(), input: 0, cached_input: 0, cache_write: 0, output: me.seconds.to_u64() * 1000 }
+}
+
+/// The video's URL in the model's answer: `{state: "Completed", result:
+/// {video}}`, as the binding answers a third-party model raw (its catalog's
+/// output), or `{video}` alone. A state other than completed, or a URL that
+/// is not http(s), is no video.
+pub fn video_url(answer: [u8]) -> str fails { AnswerFault } {
+    let v = js.parse_bytes(answer) catch { _ => fail AnswerFault.NoVideo }
+    if (v.get_view("state") is .Some(state) && state != js.text("Completed")) {
+        fail AnswerFault.NoVideo
+    }
+    let url = (text_at(js.at(v, "result"), "video") ?? text_at(v, "video") ?? fail AnswerFault.NoVideo)
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        fail AnswerFault.NoVideo
+    }
+    url
+}
+
+/// A video the model made: its bytes and its length.
+@derive(Eq)
+pub struct Video {
+    pub bytes: Vec<u8>,
+    pub length_ms: u64,
+}
+
+/// The video read from its URL, if it is one the platform keeps: at most
+/// `VIDEO_MAX_BYTES`, an MP4 whose length reads from its header.
+pub fn video_of(move bytes: Vec<u8>) -> Video fails { AnswerFault } {
+    if bytes.len() > VIDEO_MAX_BYTES {
+        fail AnswerFault.VideoTooLarge
+    }
+    let length_ms = (mp4_duration_ms(bytes) ?? fail AnswerFault.NotMp4)
+    Video { bytes, length_ms }
+}
+
+/// One ISO media box at `at` in `b`: its type and its contents' range, or
+/// `None` when its header does not read or it runs past `end`.
+priv fn mp4_box(b: [u8], at: u64, end: u64) -> Option<(Vec<u8>, (u64, u64))> {
+    let head = seq.part(b, at, at + 8)?
+    let said = nums.from_be(head[0..4])
+    let (header, size) = match said {
+        // to the end of its container
+        0 => (8u64, end - at),
+        // a 64-bit size follows the type
+        1 => (16u64, nums.from_be(seq.part(b, at + 8, at + 16)?)),
+        n => (8u64, n),
+    }
+    // a size past `end` (one that would pass a u64 too) runs past it
+    if size >= header && size <= end - at { .Some((head[4..8].to_vec(), (at + header, at + size))) } else { .None }
+}
+
+/// The contents' range of the first box of `kind` in `from` to `to`.
+priv fn mp4_find(b: [u8], kind: [u8], from: u64, to: u64) -> Option<(u64, u64)> {
+    let at = from
+    // bounded: each box read moves `at` forward at least its 8-byte header
+    while at < to {
+        let (k, body) = mp4_box(b, at, to)?
+        if k[..] == kind {
+            return .Some(body)
+        }
+        at = body.1
+    }
+    .None
+}
+
+/// An MP4's length in milliseconds, rounded up: its movie header's
+/// (`moov`/`mvhd`) duration over its timescale. `None` when the bytes are
+/// no MP4 (an `ftyp` box first), its boxes do not read, or its length is
+/// zero, unknown or past `VIDEO_LENGTH_MAX_MS`.
+pub fn mp4_duration_ms(b: [u8]) -> Option<u64> {
+    let (first, _) = mp4_box(b, 0, b.len())?
+    if first[..] != b"ftyp"[..] {
+        return .None
+    }
+    let moov = mp4_find(b, b"moov"[..], 0, b.len())?
+    let mvhd = mp4_find(b, b"mvhd"[..], moov.0, moov.1)?
+    let m = seq.part(b, mvhd.0, mvhd.1)?
+    // version 0: 32-bit times; 1: 64-bit; after its version and flags
+    let (timescale, duration) = match seq.part(m, 0, 1)?[0] {
+        0 => (nums.from_be(seq.part(m, 12, 16)?), nums.from_be(seq.part(m, 16, 20)?)),
+        1 => (nums.from_be(seq.part(m, 20, 24)?), nums.from_be(seq.part(m, 24, 32)?)),
+        _ => return .None,
+    }
+    if timescale == 0 || duration == 0 || duration == u32.MAX.to_u64() || duration == u64.MAX {
+        return .None
+    }
+    // whole milliseconds first, their product wide: one within the longest
+    // has a product that fits
+    let whole = nums.scaled(duration, 1000, timescale)?
+    if whole > VIDEO_LENGTH_MAX_MS {
+        return .None
+    }
+    let ms = nums.div_ceil(duration * 1000, timescale)
+    if ms <= VIDEO_LENGTH_MAX_MS { .Some(ms) } else { .None }
+}

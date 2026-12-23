@@ -1,0 +1,140 @@
+/// JSON of the wire's and the store's types, as serde_json reads and writes
+/// it, made to be small: `@derive(shape.Serde)`.
+///
+/// `std.Json` writes out three readers and a writer for every type, 10 to 60
+/// KB of Wasm each, most of it freeing what was read before on each way out.
+/// Here a type only names its members and calls what they are; the walking
+/// is done once (`shape_scan`, `shape_read`, `shape_write`), and what is
+/// wrong is kept by the reader until its end, so there is one way out.
+///
+/// It is serde's behavior, not `std.Json`'s: a member left out is refused
+/// but for an `Option`, or with `default`; a list may stand for a struct;
+/// half a surrogate pair is refused; a `std.json.Value` is sorted and its
+/// numbers settled; and a refusal says serde_json's own words, with its line
+/// and column (`js.says` gives them).
+///
+/// What a type says of itself, `@shape.Serde(…)`:
+///
+/// - `rename_all: "camelCase"`, `deny_unknown_fields`, `transparent` (a
+///   struct of one member is that member), `list` (a struct that is a list
+///   of its members: Rust's tuple struct), `tag: "kind"` (an enum whose
+///   variants are objects told apart by it), `tag` and `content: "args"`
+///   (told apart by it, what they hold being that member).
+/// - of a member: `rename: "x"`; `default` (left out, it is its type's
+///   `std.Default`); `omit_empty` (left out while it is none, empty, 0,
+///   false, or its type's default); `flatten`; `raw` (a `str` that is JSON);
+///   `given` (of an `Option<Option<T>>` or an `Option` of a `Value`: null is
+///   a value, which left out is not); `needed` (it is there though it may be
+///   null); `yes` (a `bool` that is true where it is left out); `or:
+///   "Name"` (the enum's variant it is where it is left out); `skip`
+///   (neither written nor read: it is its type's `std.Default`); `unsaid`
+///   (read, never written).
+/// - of a variant: `braced` (Rust's `Two {}`: it holds an object, which has
+///   no members, where `Two` holds nothing); `rename`; `rename_all`, of its members, as an enum's
+///   `rename_all_fields` is of all its variants'; `other` (any name that is
+///   none of them, of a variant that holds nothing).
+///
+/// An enum's variant that holds one unnamed value is `{"two": value}`, one
+/// with members `{"two": {…}}`, one of neither `"two"`.
+///
+/// By hand, for a type that is one of its texts:
+///
+///     impl shape.Serde for Path {
+///         fn write_json(x: Self, mut w: shape.Writer) { w.str(x.as_str()) }
+///         fn read_json(mut r: shape.Reader) -> Self {
+///             let text = r.str()
+///             Path.parse(text) catch { e => {
+///                 r.refuse("$e")
+///                 Path.nothing()
+///             } }
+///         }
+///     }
+///
+/// Each `read_json` reads one value and each `write_json` writes one: a
+/// struct's members are told apart by their order alone.
+namespace shape
+
+pub struct SerdeAttrs {
+    pub rename: str = "",
+    pub rename_all: str = "",
+    pub rename_all_fields: str = "",
+    pub omit_empty: bool = false,
+    pub default: bool = false,
+    pub flatten: bool = false,
+    pub raw: bool = false,
+    pub given: bool = false,
+    pub needed: bool = false,
+    pub yes: bool = false,
+    pub transparent: bool = false,
+    pub deny_unknown_fields: bool = false,
+    pub tag: str = "",
+    pub content: str = "",
+    pub other: bool = false,
+    pub skip: bool = false,
+    pub unsaid: bool = false,
+    pub or: str = "",
+    pub list: bool = false,
+    pub braced: bool = false,
+}
+
+@deriver(
+    derive_shape,
+    attrs: SerdeAttrs,
+    uses: [
+        std.Default, std.Eq,
+        shape.Reader.open, shape.Reader.close, shape.Reader.flat, shape.Reader.raw, shape.Reader.is_absent, shape.Reader.name, shape.Reader.variant, shape.Reader.bare, shape.Reader.full, shape.Reader.tagged, shape.Reader.beside, shape.Reader.tuple,
+        shape.Writer.open, shape.Writer.close, shape.Writer.flat, shape.Writer.raw, shape.Writer.skip, shape.Writer.name, shape.Writer.held, shape.Writer.tagged, shape.Writer.untagged, shape.Writer.beside, shape.Writer.tuple,
+    ],
+)
+pub trait Serde {
+    fn write_json(x: Self, mut w: Writer)
+    fn read_json(mut r: Reader) -> Self from {}
+}
+
+/// `x` as JSON: `serde_json::to_string`.
+@inline(never)
+pub fn text<T: Serde>(x: T) -> str {
+    let w = Writer.new()
+    x.write_json(mut w)
+    w.text()
+}
+
+/// `serde_json::to_vec`.
+pub fn bytes<T: Serde>(x: T) -> Vec<u8> { std.bytes.of_str(text(x)) }
+
+/// `serde_json::to_vec_pretty`: two spaces a level.
+pub fn pretty_bytes<T: Serde>(x: T) -> Vec<u8> { std.bytes.of_str(std.json.encode_pretty(js.Raw { text: text(x) })) }
+
+/// A list's JSON (`json!(xs)` of a slice).
+pub fn all<T: Serde>(xs: [T]) -> std.json.Value { js.list([of(x) for x in xs]) }
+
+/// `serde_json::from_str`.
+@inline(never)
+pub fn decode<T: Serde>(text: str) -> T fails { std.json.Bad } {
+    let r = Reader.of(text)
+    let x = Serde.read_json<T>(mut r)
+    r.done()?
+    x
+}
+
+/// `serde_json::from_slice`.
+@inline(never)
+pub fn decode_bytes<T: Serde>(bytes: [u8]) -> T fails { std.json.Bad } {
+    let r = Reader.of_bytes(bytes)
+    let x = Serde.read_json<T>(mut r)
+    r.done()?
+    x
+}
+
+/// `serde_json::from_value`: it says no line and column.
+@inline(never)
+pub fn read<T: Serde>(v: std.json.Value) -> T fails { std.json.Bad } {
+    let r = Reader.of_value(v)
+    let x = Serde.read_json<T>(mut r)
+    r.done()?
+    x
+}
+
+/// `serde_json::to_value`.
+@inline(never)
+pub fn of<T: Serde>(x: T) -> std.json.Value { js.of_text(text(x)) }

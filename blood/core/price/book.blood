@@ -1,0 +1,363 @@
+/// The price book and the charge it makes of a usage: list, cost basis and margin, each rounded up once.
+namespace fragment.core.price.book
+
+/// A model's prices, micro-dollars per million tokens of each class.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct TokenPrices {
+    pub input: i64,
+    pub cached_input: i64,
+    pub cache_write: i64,
+    pub output: i64,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct ModelPrice {
+    /// The catalog id the intercept calls (`@cf/deepseek-ai/deepseek-v4.1-flash-1017`).
+    pub model: str,
+    pub price: TokenPrices,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct InstancePrice {
+    pub instance: str,
+    /// Micro-dollars per awake hour.
+    pub hour: i64,
+}
+
+/// Micro-dollars per GB-month (`STORAGE_BYTE_HOURS_PER`), by class.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct StoragePrices {
+    pub r2: i64,
+    pub sqlite: i64,
+    pub git: i64,
+}
+
+priv fn StoragePrices.of(me: StoragePrices, class: fragment.core.price.usage.StorageClass) -> i64 {
+    match class {
+        fragment.core.price.usage.StorageClass.R2 => me.r2,
+        .Sqlite => me.sqlite,
+        .Git => me.git,
+    }
+}
+
+/// An operator key's price: `micros` per `per` units (a search API at $5
+/// per thousand calls is `5_000_000` per `1000`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct KeyPrice {
+    pub key: str,
+    pub micros: i64,
+    pub per: u64,
+}
+
+/// Every price, the fee and the margin, and a version.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct PriceBook {
+    /// Informational (a ledger's status shows it, `priceBook`): a ledger
+    /// takes the configured book whenever its contents differ from its
+    /// own, whatever the versions (#451).
+    pub version: u32,
+    pub margin_bp: u32,
+    /// Applied to AI (tokens and neurons), which credits pay for.
+    pub credits_fee_bp: u32,
+    pub models: Vec<ModelPrice>,
+    /// Micro-dollars per thousand neurons (`MILLI_NEURONS_PER`).
+    pub neurons: i64,
+    pub instances: Vec<InstancePrice>,
+    pub storage: StoragePrices,
+    /// Micro-dollars per million requests.
+    pub requests: i64,
+    /// Micro-dollars per unique dynamic worker per day.
+    pub dynamic_workers: i64,
+    /// Micro-dollars per browser hour.
+    pub browser: i64,
+    /// Micro-dollars per thousand unique image transformations.
+    pub images: i64,
+    pub keys: Vec<KeyPrice>,
+}
+
+/// Why a book is refused.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum BookFault {
+    /// A margin over `MARGIN_BP_MAX`, or the credits' fee over `FEE_BP_MAX`.
+    Rate,
+    /// A price below zero or over `PRICE_MAX`, or a key's `per` outside 1
+    /// to `QUANTITY_MAX`.
+    Price,
+    /// A name that is not `printable`, or named twice in one list.
+    Name,
+    /// A list longer than `PRICES_MAX`.
+    TooMany,
+}
+
+/// Why a usage has no charge.
+@derive(Copy, Eq, shape.Serde)
+@shape.Serde(rename_all: "snake_case")
+pub enum PriceError {
+    Invalid(fragment.core.price.usage.UsageFault),
+    /// The book prices no such model, instance type or key.
+    NoPrice,
+    /// The charge is over `CHARGE_MAX`.
+    TooLarge,
+}
+
+/// As serde writes it: a variant that holds a value is `{"name": value}`.
+impl std.Json for PriceError {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Invalid(x) => js.held("invalid", x, mut out, mut at),
+            .NoPrice => js.name("no_price", mut out, mut at),
+            .TooLarge => js.name("too_large", mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        PriceError.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = js.variant(bytes, mut at, depth)?
+        match v.name {
+            "invalid" => PriceError.Invalid(v.value()?),
+            "no_price" => {
+                v.bare()?
+                PriceError.NoPrice
+            }
+            "too_large" => {
+                v.bare()?
+                PriceError.TooLarge
+            }
+            _ => fail v.unknown(),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("PriceError")
+    }
+}
+
+/// A usage's money, each figure rounded up once from the exact value:
+/// Cloudflare's list price (what the gateway's log reports, for
+/// reconciliation), the cost basis (list plus the credits fee), and the
+/// charge (cost basis plus the margin).
+@derive(Copy, Eq, std.Json, shape.Serde)
+pub struct Priced {
+    pub list: i64,
+    pub cost: i64,
+    pub charge: i64,
+}
+
+/// The default book (`DEFAULT_BOOK_VERSION`): the consts above, the
+/// default fee and margin, the keys the platform prices itself
+/// (`platform_keys`: a computer's disk writes), and no operator keys
+/// (decision 37 names services, not prices; the operator adds each key
+/// with its price).
+pub fn PriceBook.defaults() -> PriceBook {
+    PriceBook {
+        version: fragment.core.price.defaults.DEFAULT_BOOK_VERSION,
+        margin_bp: fragment.core.price.limits.MARGIN_BP_DEFAULT,
+        credits_fee_bp: fragment.core.price.limits.CREDITS_FEE_BP_DEFAULT,
+        models: seq.map(fragment.core.price.defaults.DEFAULT_MODELS, { pair => let (model, price) = pair; ModelPrice { model: "$model", price: price } }),
+        neurons: fragment.core.price.defaults.DEFAULT_NEURONS,
+        instances: seq.map(fragment.core.price.defaults.DEFAULT_INSTANCES, { pair => let (instance, hour) = pair; InstancePrice { instance: "$instance", hour: hour } }),
+        storage: fragment.core.price.defaults.DEFAULT_STORAGE,
+        requests: fragment.core.price.defaults.DEFAULT_REQUESTS,
+        dynamic_workers: fragment.core.price.defaults.DEFAULT_DYNAMIC_WORKERS,
+        browser: fragment.core.price.defaults.DEFAULT_BROWSER,
+        images: fragment.core.price.defaults.DEFAULT_IMAGES,
+        keys: fragment.core.price.defaults.platform_keys(),
+    }
+}
+
+/// SHA-256 of the book, as hex: the id a ledger keeps it under once it
+/// takes it (`book:<digest>`).
+pub fn PriceBook.digest(me: PriceBook) -> str {
+    std.enc.hex_str(std.crypto.sha256(shape.bytes(me)))
+}
+
+/// Whether the book is one a ledger may charge with.
+pub fn PriceBook.validate(me: PriceBook) fails { BookFault } {
+    if me.margin_bp > fragment.core.price.limits.MARGIN_BP_MAX || me.credits_fee_bp > fragment.core.price.limits.FEE_BP_MAX {
+        fail BookFault.Rate
+    }
+    if me.models.len() > fragment.core.price.limits.PRICES_MAX || me.instances.len() > fragment.core.price.limits.PRICES_MAX || me.keys.len() > fragment.core.price.limits.PRICES_MAX {
+        fail BookFault.TooMany
+    }
+    let prices: Vec<i64> = [me.neurons, me.storage.r2, me.storage.sqlite, me.storage.git, me.requests, me.dynamic_workers, me.browser, me.images]
+    for m in me.models {
+        prices.push(m.price.input)
+        prices.push(m.price.cached_input)
+        prices.push(m.price.cache_write)
+        prices.push(m.price.output)
+    }
+    for i in me.instances { prices.push(i.hour) }
+    for k in me.keys { prices.push(k.micros) }
+    if !prices.all({ p => (p >= 0 && p <= fragment.core.price.limits.PRICE_MAX) }) {
+        fail BookFault.Price
+    }
+    if !me.keys.all({ k => ((k.per) >= 1 && (k.per) <= fragment.core.price.limits.QUANTITY_MAX) }) {
+        fail BookFault.Price
+    }
+    let models = me.models.map({ m => m.model.clone() })
+    let instances = me.instances.map({ i => i.instance.clone() })
+    let keys = me.keys.map({ k => k.key.clone() })
+    if !names_ok(models) || !names_ok(instances) || !names_ok(keys) {
+        fail BookFault.Name
+    }
+}
+
+/// Each a printable name, and none twice.
+priv fn names_ok(names: Vec<str>) -> bool {
+    let sorted = names.clone()
+    sorted.sort_unstable()
+    sorted.dedup()
+    sorted.len() == names.len() && names.all({ n => fragment.core.price.usage.printable(n, fragment.core.price.limits.NAME_MAX_BYTES) })
+}
+
+/// What an operator key's calls are charged under this book, as the
+/// ledger charges them: `(micros, per)`, micro-dollars for `per` calls
+/// (its price's own count), its list price with the margin, rounded up.
+/// None for a key the book prices not, or a charge it refuses.
+pub fn PriceBook.key_charge(me: PriceBook, key: str) -> Option<(i64, u64)> {
+    let k = me.keys.find({ k => k.key == key })?
+    let priced = (try me.price(fragment.core.price.usage.Usage.Key { key: k.key.clone(), units: k.per })).ok()?
+    .Some((priced.charge, k.per))
+}
+
+/// What `usage` costs and is charged under this book.
+pub fn PriceBook.price(me: PriceBook, usage: fragment.core.price.usage.Usage) -> Priced fails { PriceError } {
+    usage.validate() catch { e => fail PriceError.Invalid(e) }
+    let ai = me.credits_fee_bp
+    let (numerator, per, fee_bp): (std.bigint.BigInt, u64, u32) = match usage {
+        .Tokens { model, input, cached_input, cache_write, output } => {
+            let p = (me.models.find({ m => m.model == model }) ?? fail PriceError.NoPrice).price
+            let n = term(input, p.input).add(term(cached_input, p.cached_input)).add(term(cache_write, p.cache_write)).add(term(output, p.output))
+            (n, fragment.core.price.limits.TOKENS_PER, ai)
+        }
+        .Neurons { milli } => (term(milli, me.neurons), fragment.core.price.limits.MILLI_NEURONS_PER, ai),
+        .Awake { instance, ms } => {
+            let hour = (me.instances.find({ i => i.instance == instance }) ?? fail PriceError.NoPrice).hour
+            (term(ms, hour), fragment.core.price.limits.AWAKE_MS_PER, 0)
+        }
+        .Storage { class, byte_hours } => (term(byte_hours, me.storage.of(class)), fragment.core.price.limits.STORAGE_BYTE_HOURS_PER, 0),
+        .Requests { count } => (term(count, me.requests), fragment.core.price.limits.REQUESTS_PER, 0),
+        .DynamicWorkers { count } => (term(count, me.dynamic_workers), 1, 0),
+        .Browser { ms } => (term(ms, me.browser), fragment.core.price.limits.BROWSER_MS_PER, 0),
+        .Images { count } => (term(count, me.images), fragment.core.price.limits.IMAGES_PER, 0),
+        .Key { key, units } => {
+            let k = (me.keys.find({ k => k.key == key }) ?? fail PriceError.NoPrice)
+            (term(units, k.micros), k.per, 0)
+        }
+    }
+    priced(numerator, per, fee_bp, me.margin_bp)?
+}
+
+/// What a deployment charges over a usage's list price (`FRAGMENT_PRICES`;
+/// docs/ledger.md, "The price book"): a setting of the deployment, which
+/// says which rates its book charges with.
+@derive(Copy, Eq, Default)
+pub enum Prices {
+    /// List, with the credits fee on AI and the margin: the hosted
+    /// platform's, which pays its vendors and sells the credit people spend.
+    @std.Default(default)
+    Marked,
+    /// List alone, no fee and no margin: a self-hosted box's, whose client
+    /// pays each provider directly, so its people's credit is spent at the
+    /// client's own cost (FIN-1238).
+    List,
+}
+
+/// `FRAGMENT_PRICES` for `List`. `Marked` is the variable unset.
+pub const Prices.LIST: str = "list"
+
+/// `FRAGMENT_PRICES` (a fleet passes none for unset or blank): unset is
+/// `Marked`, `list` is `List`, and anything else is refused.
+pub fn Prices.parse(var: Option<str>) -> Prices fails { base.Oops } {
+    let .Some(said) = var else { return Prices.Marked }
+    if said != Prices.LIST {
+        fail base.oops("FRAGMENT_PRICES is ${base.quoted(Prices.LIST)} or unset, not ${base.quoted(said)}")
+    }
+    Prices.List
+}
+
+/// Its `FRAGMENT_PRICES`: none for `Marked`.
+pub fn Prices.var(move me: Prices) -> Option<str> {
+    match me {
+        .Marked => .None,
+        .List => .Some(Prices.LIST),
+    }
+}
+
+/// `book` as a deployment with these prices charges with it: as it is
+/// (`Marked`), or with no credits fee and no margin (`List`), so each
+/// usage's charge is its list price.
+pub fn Prices.book(move me: Prices, move book: PriceBook) -> PriceBook {
+    if me == Prices.List {
+        return PriceBook { credits_fee_bp: 0, margin_bp: 0, ..book }
+    }
+    book
+}
+
+/// One part of a usage's exact list price, in micro-dollars × its unit's
+/// count.
+priv fn term(quantity: u64, micros: i64) -> std.bigint.BigInt {
+    assert quantity <= fragment.core.price.limits.QUANTITY_MAX // a usage is validated before it is priced
+    assert (micros >= 0 && micros <= fragment.core.price.limits.PRICE_MAX) // a book is validated before it is kept
+    std.bigint.BigInt.from_u64(quantity).mul(std.bigint.BigInt.from_i64(micros))
+}
+
+/// `numerator / per` micro-dollars at list, then with the fee, then with
+/// the margin, each rounded up from the exact value (never from a figure
+/// already rounded).
+priv fn priced(numerator: std.bigint.BigInt, per: u64, fee_bp: u32, margin_bp: u32) -> Priced fails { PriceError } {
+    assert !numerator.is_neg() // prices and quantities are never negative
+    assert per >= 1 // a unit's count is at least one
+    assert fee_bp <= fragment.core.price.limits.FEE_BP_MAX && margin_bp <= fragment.core.price.limits.MARGIN_BP_MAX // a book's rates are validated before it is kept
+    let bp = fragment.core.price.limits.BP
+    let (per, whole) = (std.bigint.BigInt.from_u64(per), std.bigint.BigInt.from_u64(bp.to_u64()))
+    let with_fee = numerator.mul(std.bigint.BigInt.from_u64((bp + fee_bp).to_u64()))
+    let with_margin = with_fee.mul(std.bigint.BigInt.from_u64((bp + margin_bp).to_u64()))
+    assert with_margin <= fragment.core.price.limits.numerator_max() // QUANTITY_MAX and PRICE_MAX keep the numerator in range
+    let charge = ceil_div(with_margin, per.mul(whole).mul(whole))
+    if charge > std.bigint.BigInt.from_i64(fragment.core.price.limits.CHARGE_MAX) {
+        fail PriceError.TooLarge
+    }
+    let list = ceil_div(numerator, per)
+    let cost = ceil_div(with_fee, per.mul(whole))
+    assert list <= cost && cost <= charge // fees and margins only add
+    // each is at most `charge`, which fits CHARGE_MAX
+    Priced { list: small(list), cost: small(cost), charge: small(charge) }
+}
+
+priv fn small(n: std.bigint.BigInt) -> i64 {
+    base.sure((try n.to_i64_checked()), "at most CHARGE_MAX")
+}
+
+priv fn ceil_div(n: std.bigint.BigInt, d: std.bigint.BigInt) -> std.bigint.BigInt {
+    assert !n.is_neg() && d.is_pos() // a ceiling of a non-negative amount
+    base.sure((try n.add(d).sub(std.bigint.BigInt.one()).div(d)), "the count is above zero")
+}
+
+/// Micro-dollars as dollars for people: `$0.0412`, `$20.00`.
+pub fn dollars(m: i64) -> str {
+    let sign = if m < 0 { "-" } else { "" }
+    let m = m.unsigned_abs()
+    let usd = fragment.core.price.limits.USD.to_u64()
+    let (whole, frac) = (m / usd, m % usd)
+    if frac % 10_000 == 0 {
+        "$sign$$$whole.${base.fmt(frac / 10_000, "02")}"
+    } else {
+        "${base.trim_end("$sign$$$whole.${base.fmt(frac, "06")}", "0")}"
+    }
+}
+

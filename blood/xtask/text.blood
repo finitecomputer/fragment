@@ -1,0 +1,109 @@
+/// Text by byte offsets, as Rust's `match_indices`, `trim_matches` of a set
+/// of characters and `replacen` cut it. The sets are ASCII, so every offset
+/// is a character's edge.
+namespace sh
+
+/// `s.match_indices(of)`'s offsets: where each `of` starts, none over
+/// another.
+pub fn indices(s: str, of: str) -> Vec<u64> requires of.len() > 0 {
+    let (out, at): (Vec<u64>, u64) = ([], 0)
+    while (try s[at..].find(of)).ok() is .Some(i) {
+        out.push(at + i)
+        at += i + of.len()
+    }
+    out
+}
+
+/// Whether `any` holds the byte `b`.
+priv fn holds(any: str, b: u8) -> bool {
+    let i = 0u64
+    while i < any.len() {
+        if any.byte(i) == b { return true }
+        i += 1
+    }
+    false
+}
+
+/// The first offset from `from` whose byte `any` does not hold, or the end.
+pub fn past(s: str, from: u64, any: str) -> u64 {
+    let i = from
+    while i < s.len() && holds(any, s.byte(i)) { i += 1 }
+    i
+}
+
+/// The end of `s[..to]` once the bytes `any` holds are cut from its end.
+pub fn before(s: str, to: u64, any: str) -> u64 requires to <= s.len() {
+    let i = to
+    while i > 0 && holds(any, s.byte(i - 1)) { i -= 1 }
+    i
+}
+
+/// The first offset from `from` of a byte `any` holds, or the end.
+pub fn until(s: str, from: u64, any: str) -> u64 {
+    let i = from
+    while i < s.len() && !holds(any, s.byte(i)) { i += 1 }
+    i
+}
+
+/// Whether the byte at `i` is there and is one `any` holds.
+pub fn one_of(s: str, i: u64, any: str) -> bool {
+    i < s.len() && holds(any, s.byte(i))
+}
+
+/// Whether `word` stands at `i`.
+pub fn at(s: str, i: u64, word: str) -> bool {
+    if i > s.len() || word.len() > s.len() - i { return false }
+    let k = 0u64
+    while k < word.len() {
+        if s.byte(i + k) != word.byte(k) { return false }
+        k += 1
+    }
+    true
+}
+
+/// `s.replacen(from, to, 1)`: the first one alone.
+pub fn replace_first(s: str, from: str, to: str) -> str {
+    let i = (try s.find(from)).ok() ?? return s.clone()
+    "${s[..i]}$to${s[i + from.len()..]}"
+}
+
+/// A length of time as Rust's `{:?}` writes a `Duration`: `30s`, `10ms`,
+/// `1.5s`.
+pub fn lasting(ns: u64) -> str {
+    base.quoted_time(std.time.Duration { ns: ns.to_i64() })
+}
+
+/// A length of time as Rust's `{:.1?}` writes a `Duration`: `12.3s`,
+/// `850.1ms`; a tie goes to the even digit.
+pub fn took(ns: u64) -> str {
+    let (whole, rest, digits, unit) = in_unit(ns)
+    if digits == 0 { return "$whole.0$unit" }
+    let one = 1u64
+    for _ in 1..digits { one *= 10 }
+    let tenth = rest / one
+    let left = rest % one
+    let all = whole * 10 + tenth
+    if left * 2 > one || (left * 2 == one && one > 1 && tenth % 2 == 1) { all += 1 }
+    "${all / 10}.${all % 10}$unit"
+}
+
+/// Its whole units, what is left, that in how many digits, and the unit:
+/// the largest it holds one of.
+priv fn in_unit(ns: u64) -> (u64, u64, u64, str) {
+    if ns >= 1_000_000_000 {
+        (ns / 1_000_000_000, ns % 1_000_000_000, 9, "s")
+    } else if ns >= 1_000_000 {
+        (ns / 1_000_000, ns % 1_000_000, 6, "ms")
+    } else if ns >= 1_000 {
+        (ns / 1_000, ns % 1_000, 3, "µs")
+    } else {
+        (ns, 0, 0, "ns")
+    }
+}
+
+test "a length of time reads as rust writes it" {
+    assert lasting(0) == "0ns" && lasting(30_000_000_000) == "30s" && lasting(10_000_000) == "10ms"
+    assert lasting(1_500_000_000) == "1.5s" && lasting(2_000_001_000) == "2.000001s" && lasting(1_020) == "1.02µs"
+    assert took(12_345_678_901) == "12.3s" && took(850_100_000) == "850.1ms" && took(12_960_000_000) == "13.0s"
+    assert took(250_000_000) == "250.0ms" && took(1_250_000_000) == "1.2s" && took(1_350_000_000) == "1.4s" && took(7) == "7.0ns"
+}

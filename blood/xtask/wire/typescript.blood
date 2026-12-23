@@ -1,0 +1,240 @@
+/// cell/shell/wire.ts: the wire's types for the shell, from the same
+/// document (wire.blood writes it, and `cargo xtask check` holds it to what
+/// proto makes, as it does the OpenAPI document). Each component is a
+/// TypeScript type of the same name, and `Routes` names each route by its
+/// method and path, with what it takes and what it answers. The shell
+/// reads it with `import type` alone: no byte of it is served.
+///
+/// Only the subset of JSON Schema the document uses is read (each case
+/// below); anything else is `unknown`, which TypeScript makes a reader
+/// narrow before use, never a guess.
+namespace fragment.xtask.wire.typescript
+
+/// How tightly a rendered type binds: a union's members and an array's
+/// element are wrapped in parentheses when they bind more loosely.
+@derive(Copy, Eq, Ord)
+priv enum Binds {
+    Union,
+    Intersection,
+    Atom,
+}
+
+priv struct Ts {
+    priv text: str,
+    priv binds: Binds,
+}
+
+priv fn atom(text: str) -> Ts {
+    Ts { text: text.clone(), binds: Binds.Atom }
+}
+
+/// Its text, in parentheses when it binds more loosely than `at`.
+priv fn Ts.within(me: Ts, at: Binds) -> str {
+    if me.binds < at { "(${me.text})" } else { me.text.clone() }
+}
+
+priv fn union(members: [Ts]) -> Ts {
+    let seen: Vec<Ts> = []
+    for m in members {
+        if !seen.any({ s => s.text == m.text }) { seen.push(m.clone()) }
+    }
+    match seen.len() {
+        0 => atom("never"),
+        1 => seen[0].clone(),
+        _ => Ts { text: std.text.join(seq.map(seen, { m => m.within(Binds.Intersection) }), " | "), binds: Binds.Union },
+    }
+}
+
+priv fn intersection(parts: [Ts]) -> Ts {
+    let parts: Vec<str> = seq.map(seq.keep(parts, { p => p.text != "unknown" }), { p => p.within(Binds.Atom) })
+    match parts.len() {
+        0 => atom("unknown"),
+        1 => atom(parts[0]),
+        _ => Ts { text: std.text.join(parts, " & "), binds: Binds.Intersection },
+    }
+}
+
+/// A name TypeScript takes bare as a property; any other is quoted.
+priv fn key(name: str) -> str {
+    let bytes = std.bytes.of_str(name)
+    if !bytes.is_empty() && !(bytes[0] >= '0' && bytes[0] <= '9') && bytes.all({ b => std.text.is_ascii_alnum(b) || b == '_' || b == '$' }) { name.clone() } else { std.json.encode(name) }
+}
+
+/// A doc comment of `text`, at `indent`; nothing for none.
+priv fn doc(text: str, indent: str) -> str {
+    let text = base.trimmed(text)
+    if text.is_empty() { return "" }
+    let lines = text.replace("*/", "*\\/").lines()
+    if lines.len() == 1 { return "$indent/** ${lines[0]} */\n" }
+    let out = "$indent/**\n"
+    for line in lines {
+        let line = base.trimmed_end(line)
+        out.push(if line.is_empty() { "$indent *\n" } else { "$indent * $line\n" })
+    }
+    out.push("$indent */\n")
+    out
+}
+
+/// Whether `s` is a closed set of strings a newer platform may add to (the
+/// document's `x-fragment-open`): a reader must take a value it does not
+/// know.
+priv fn open(s: std.json.Value) -> bool {
+    js.is_true(s, "x-fragment-open")
+}
+
+/// Each string value of a union of constants, if it is one.
+priv fn string_consts(members: [std.json.Value]) -> bool {
+    !members.is_empty() && members.all({ m => js.at(m, "const").as_str().is_some() || (js.array(js.at(m, "enum")) is .Some(e) && e.all({ x => x.as_str().is_some() })) })
+}
+
+/// A string a newer platform may send that this build does not name: still
+/// a string, without widening the named ones away in an editor.
+priv const ANY_OTHER_STRING: str = "(string & {})"
+
+priv fn has(s: std.json.Value, k: str) -> bool {
+    js.members(s).any({ m => m.0 == k })
+}
+
+priv fn without(s: std.json.Value, gone: [str]) -> std.json.Value {
+    js.obj(seq.keep(js.members(s), { m => !seq.has(gone, m.0) }))
+}
+
+priv fn render(schema: std.json.Value, indent: u64) -> Ts {
+    match schema {
+        .Bool { value: true } => return atom("unknown"),
+        .Bool { value: false } => return atom("never"),
+        .Object { .. } => {}
+        _ => return atom("unknown"),
+    }
+    let s = schema
+    // a reference, and what is said beside it (the same value, narrowed)
+    if js.at(s, "$$ref").as_str() is .Some(r) {
+        let name = atom((try r.strip_prefix(fragment.xtask.wire.openapi.COMPONENTS)).ok() ?? "unknown")
+        let rest = without(s, ["$$ref", "description"])
+        if !["properties", "required", "oneOf", "anyOf"].any({ k => has(rest, k) }) { return name }
+        return intersection([name, render(rest, indent)])
+    }
+    if has(s, "const") { return atom(js.at(s, "const").encode()) }
+    if js.array(js.at(s, "enum")) is .Some(values) {
+        let members: Vec<Ts> = seq.map(values, { v => atom(v.encode()) })
+        if open(s) && values.all({ v => v.as_str().is_some() }) { members.push(atom(ANY_OTHER_STRING)) }
+        return union(members)
+    }
+    for word in ["oneOf", "anyOf"] {
+        let .Some(members) = js.array(js.at(s, word)) else { continue }
+        let each: Vec<Ts> = seq.map(members, { m => render(m, indent) })
+        if open(s) && string_consts(members) { each.push(atom(ANY_OTHER_STRING)) }
+        let either = union(each)
+        let rest = without(s, [word.clone()])
+        if !has(rest, "properties") && !has(rest, "required") { return either }
+        return intersection([object(rest, indent), either])
+    }
+    match js.at(s, "type") {
+        .List { .. } => union(seq.map(js.items(js.at(s, "type")), { t =>
+            let one = s.clone()
+            js.put(mut one, "type", t.clone())
+            render(one, indent)
+        })),
+        .Str { value: t } => match t {
+            "string" => atom("string"),
+            "integer" | "number" => atom("number"),
+            "boolean" => atom("boolean"),
+            "null" => atom("null"),
+            "array" => {
+                let item = if has(s, "items") { render(js.at(s, "items"), indent) } else { atom("unknown") }
+                atom("${item.within(Binds.Atom)}[]")
+            }
+            "object" => object(s, indent),
+            _ => atom("unknown"),
+        },
+        _ => if has(s, "properties") || has(s, "required") || has(s, "additionalProperties") { object(s, indent) } else { atom("unknown") },
+    }
+}
+
+priv fn spaces(indent: u64) -> str {
+    std.text.join(seq.repeat("  ", indent), "")
+}
+
+/// An object's type: each property, optional unless required, with its
+/// doc; a map's values where it names no property.
+priv fn object(s: std.json.Value, indent: u64) -> Ts {
+    let props = js.members(js.at(s, "properties"))
+    let required = seq.filter_map(js.items(js.at(s, "required")), { v => v.as_str() })
+    let extra = js.at(s, "additionalProperties")
+    let more = has(s, "additionalProperties") && !(extra is .Bool { value: false })
+    if props.is_empty() && required.is_empty() {
+        return if more { atom("Record<string, ${render(extra, indent).text}>") } else { atom("Record<string, never>") }
+    }
+    let inner = spaces(indent + 1)
+    let out = "{\n"
+    for (name, p) in props {
+        out.push(doc(js.word(p, "description"), inner))
+        let mark = if seq.has(required, name) { "" } else { "?" }
+        out.push("$inner${key(name)}$mark: ${render(p, indent + 1).text};\n")
+    }
+    // named as required, and said nowhere here: some value, as the members
+    // beside it narrow it
+    for name in required {
+        if !props.any({ p => p.0 == name }) { out.push("$inner${key(name)}: unknown;\n") }
+    }
+    if more { out.push("$inner[key: string]: unknown;\n") }
+    out.push("${spaces(indent)}}")
+    atom(out)
+}
+
+/// A route's answer: its success's JSON, bytes as a Blob, nothing for a
+/// socket's upgrade or an empty success.
+priv fn answer(op: std.json.Value) -> str {
+    let .Some((code, ok)) = seq.find(js.members(js.at(op, "responses")), { r => r.0.starts_with("2") || r.0 == "101" }) else { return "unknown" }
+    if code == "101" { return "never" }
+    let content = js.at(ok, "content")
+    if !(content is .Object { .. }) { return "undefined" }
+    if has(content, "application/json") { render(js.at(js.at(content, "application/json"), "schema"), 2).text } else { "Blob" }
+}
+
+priv fn body(op: std.json.Value) -> str {
+    let content = js.at(js.at(op, "requestBody"), "content")
+    if !(content is .Object { .. }) { return "undefined" }
+    if has(content, "application/json") { render(js.at(js.at(content, "application/json"), "schema"), 2).text } else { "Blob | ArrayBuffer | ArrayBufferView" }
+}
+
+priv fn query(op: std.json.Value) -> Option<str> {
+    let params = seq.keep(js.items(js.at(op, "parameters")), { p => js.word(p, "in") == "query" })
+    if params.is_empty() { return .None }
+    let out = "{\n"
+    for p in params {
+        out.push(doc(js.word(p, "description"), "      "))
+        let mark = if js.is_true(p, "required") { "" } else { "?" }
+        out.push("      ${key(js.word(p, "name"))}$mark: ${render(js.at(p, "schema"), 3).text};\n")
+    }
+    out.push("    }")
+    .Some(out)
+}
+
+pub fn render_file(whole: std.json.Value) -> str fails { base.Oops } {
+    let schemas = js.at(js.at(whole, "components"), "schemas")
+    if !(schemas is .Object { .. }) { fail base.oops("the document has components") }
+    let paths = js.at(whole, "paths")
+    if !(paths is .Object { .. }) { fail base.oops("the document has paths") }
+    let ts = "// Generated by `cargo xtask wire` from crates/proto (its src/routes.rs and\n// the types it names, through docs/wire/openapi.json): edit those, never\n// this file (xtask/src/wire/typescript.rs). docs/api.md says what each\n// route means; the shell reads these with `import type` alone.\n"
+    for (name, schema) in js.members(schemas) {
+        ts.push("\n${doc(js.word(schema, "description"), "")}export type $name = ${render(schema, 0).text};\n")
+    }
+    ts.push("\n/** Each route the wire names, as `<METHOD> <path>` (its parameters in braces): what it takes and what it answers on success. */\nexport interface Routes {\n")
+    for (path, ops) in js.members(paths) {
+        for (method, op) in js.members(ops) {
+            let said: Vec<str> = seq.joined(
+                seq.some(js.at(op, "operationId").as_str().map({ move id => "`$id`" })),
+                seq.some(js.at(op, "summary").as_str()),
+            )
+            ts.push(doc(std.text.join(said, ": "), "  "))
+            ts.push("  ${key("${std.text.ascii_upper_str(method)} $path")}: {\n")
+            if query(op) is .Some(q) { ts.push("    query: $q;\n") }
+            ts.push("    body: ${body(op)};\n")
+            ts.push("    answer: ${answer(op)};\n")
+            ts.push("  };\n")
+        }
+    }
+    ts.push("}\n")
+    ts
+}

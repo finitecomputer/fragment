@@ -1,0 +1,625 @@
+/// WorkOS AuthKit, for the surface the platform calls (phase 4 slice B):
+/// the authorize redirect, the code exchange, and the logout redirect
+/// (https://workos.com/docs/reference/authkit). Users are made on demand:
+/// an authorize with `login_hint` signs in as that email (a new user the
+/// first time, authenticated now: the access token's `auth_time`); without
+/// one, a browser gets a one-field form (dev), and a test sets who comes
+/// next. Levers: change a user's email, fail the next authorize, the codes
+/// and sessions it handed out. Its users can be kept in a file
+/// (`keep_users_in`), as a dev stack keeps its registry, and the subjects a
+/// registry already signs people in by taken as they are (`adopt`): a fake
+/// made new each start would hand the first email to sign in the subject
+/// (`user_…1`) of whoever held it before, and the registry, which signs a
+/// person in by subject, would sign them in as that person. A user is
+/// handed out only once kept: a write that fails makes no one (the
+/// authorize answers 503).
+///
+/// And the session AuthKit keeps in a browser (its own cookie, on its own
+/// domain), which answers an authorize without asking anyone: the fake
+/// sees no cookies, so it holds one such session, for the one browser a
+/// test drives, only when the test says so (`hold`). While it is held, an
+/// authorize without `login_hint` is answered from it (its session id and
+/// its `auth_time`, from when it was authenticated); its logout ends it.
+///
+/// And Pipes' access tokens (https://workos.com/docs/reference/pipes/access-token):
+/// a user's account at a provider is connected by the test (`connect`), or
+/// by the user's browser through the consent URL the authorize call gives
+/// (`POST /data-integrations/{provider}/authorize`, then `GET
+/// /pipes/consent`), and may come to need authorizing again; each token
+/// asked for is new, and lasts an hour. Its state is read with no token
+/// (`GET /user_management/users/{user}/connected_accounts/{provider}`,
+/// https://workos.com/docs/reference/pipes/connected-account): `connected`
+/// or `needs_reauthorization`, 404 when there is none. A disconnect
+/// deletes it (`DELETE` of the same path, 204), after revoking its grant at
+/// the stand-in OAuth provider (`POST /test-oauth/revoke token=`, a token
+/// Pipes handed out).
+///
+/// The stand-in provider has a second client (`BASIC_CLIENT`), one that
+/// authenticates with HTTP Basic alone (RFC 6749 §2.3.1), as Zoom's and
+/// Airtable's do: its code is exchanged at `/test-oauth/basic/token` and
+/// its grant revoked at `/test-oauth/basic/revoke`, each refusing a
+/// request without its `Authorization: Basic` header (401
+/// `invalid_client`), or one that also names the client in its body.
+///
+/// The stand-in provider's consent grants what it was asked for, or, as a
+/// person who unticks boxes on Google's consent screen, only those of the
+/// asked-for scopes its `grant` names (a test's, on the authorize URL).
+/// Pipes keeps the scopes an import names, and answers them in the
+/// account's state (`scopes`) and its tokens (`scopes`, and the
+/// connection's `missing_scopes`).
+///
+/// And Pipes' several connections (https://workos.com/docs/pipes/multiple-connections,
+/// as workos-node's `src/pipes/pipes.ts` sends them): a person's accounts
+/// at a provider, each with its id (`data_installation_…`). The first an
+/// import makes with no intent is the compatibility connection, the one a
+/// call naming no account reaches (a `GET`, `PUT` or `DELETE` of the path
+/// with no `connected_account_id`, and a token asked with no plural
+/// opt-in), as before several were; an import with `connection_intent:
+/// "add"` in its body makes another (standard) one, up to its limit (25:
+/// 409 `connected_account_limit_reached`), or, while the test says Pipes
+/// offers one account a person (`refuse_additional_accounts`), 404
+/// `multiple_connections_unavailable` once they have one. A `PUT`, `GET`
+/// or `DELETE` naming `connected_account_id` in its query is that
+/// account's (a `PUT` may say `connection_intent=reauthorize` there, never
+/// `add`); the plural list (`GET /user_management/users/{user}/
+/// data_providers?supports_multiple_connections=true`) names each, oldest
+/// first; a token asked with `supports_multiple_connections` names one, or
+/// is refused (409 `account_selection_required`) while several match.
+/// Each token remembers the account it was for (`token_account`).
+///
+/// And the stand-in provider's refresh grant (RFC 6749 §6), for a
+/// deployment that keeps its people's tokens itself, with no Pipes (a
+/// self-hosted box: `FRAGMENT_CONNECTION_TOKENS=vault`): `POST
+/// /test-oauth/{,basic/,slack/}token` with `grant_type=refresh_token`,
+/// its client authenticated as at its code's exchange, answers a new access
+/// token for a refresh token one of its exchanges handed out, as its
+/// exchange's grant (its scopes; no `expires_in` where that exchange named
+/// none, as Salesforce's), keeping the refresh token, or (the Slack-shaped
+/// client's, at the top of its answer) rotating it: the one used works no
+/// more. A refresh token revoked (`/test-oauth/revoke token=`) or one never
+/// handed out is 400 `invalid_grant` (Slack's: 200 `ok: false`,
+/// `invalid_refresh_token`), as is the next refresh a test refuses
+/// (`refuse_next_refresh`); `fail_next_refresh` answers 503.
+namespace fragment.fakes.workos
+
+@derive(std.Json)
+pub struct User {
+    pub id: str,
+    pub email: str,
+    /// Whether WorkOS verified the email (made verified).
+    pub verified: bool,
+}
+
+/// What a file keeps of the fake (`keep_users_in`): its users, and the
+/// counter their ids come from, so none is handed out twice.
+@derive(std.Json)
+struct Kept {
+    counter: u64,
+    users: Vec<User>,
+}
+
+struct State {
+    users: Vec<User> = [],
+    /// Where the users are kept, written as each is made or changed.
+    users_file: Option<str> = .None,
+    /// code → (user id, session id, `auth_time`), each used once.
+    codes: sorted.Map<str, (str, str, i64)> = sorted.Map.new(),
+    ended: Vec<str> = [],
+    /// The session the browser holds (`hold`): user id, session id, and
+    /// when it was authenticated (seconds).
+    held: Option<(str, str, i64)> = .None,
+    next_error: Option<str> = .None,
+    counter: u64 = 0,
+    /// (user id, provider) → its connected accounts, oldest first.
+    accounts: sorted.Map<(str, str), Vec<Account>> = sorted.Map.new(),
+    /// Tokens handed out, by provider.
+    tokens: sorted.Map<str, Vec<str>> = sorted.Map.new(),
+    /// Consents given out and not yet followed: state → (user id, provider).
+    consents: sorted.Map<str, (str, str)> = sorted.Map.new(),
+    /// Connected accounts' states read (each with no token).
+    states_read: u64 = 0,
+    /// Independent OAuth provider boundary for browser-bound Pipes tests.
+    /// Codes given and not yet exchanged.
+    oauth_codes: sorted.Map<str, OauthCode> = sorted.Map.new(),
+    oauth_grants: sorted.Map<str, (str, str)> = sorted.Map.new(),
+    oauth_exchanges: u64 = 0,
+    imports: Vec<(str, str, str)> = [],
+    legacy_authorizations: u64 = 0,
+    import_attempts: u64 = 0,
+    fail_import: bool = false,
+    /// Pipes tokens the OAuth provider was asked to revoke, oldest first.
+    revoked: Vec<str> = [],
+    fail_revoke: bool = false,
+    /// Connected accounts deleted (user id, provider), each asked once.
+    deleted: Vec<(str, str)> = [],
+    omit_id_token: bool = false,
+    omit_expires_in: bool = false,
+    /// Access tokens Pipes refreshed: each asked for after its import's
+    /// `expires_at`.
+    refreshes: u64 = 0,
+    /// An `add` for a person with an account already is refused, as Pipes
+    /// does until WorkOS enables additional connections.
+    refuse_additional: bool = false,
+    /// The next delete of a connected account fails (503), deleting nothing.
+    fail_delete: bool = false,
+    /// The plural list fails (503) once this many more reads have answered.
+    fail_list_after: Option<u64> = .None,
+    /// The most accounts a person connects at a provider (None: Pipes' 25).
+    account_limit: Option<u64> = .None,
+    /// The next import is answered 504 and lands only when the test says
+    /// (`land_deferred_import`): one whose outcome its caller cannot know.
+    defer_import: bool = false,
+    deferred: Option<Import> = .None,
+    /// Pipes' tokens' accounts (user id, provider, account id), for a
+    /// revocation and for a test asking whose a token was.
+    pipes_tokens: sorted.Map<str, (str, str, str)> = sorted.Map.new(),
+    /// Refresh tokens the stand-in provider's exchanges handed out, each
+    /// its grant.
+    refreshable: sorted.Map<str, Refreshable> = sorted.Map.new(),
+    /// Access tokens its refresh grant minted, oldest first.
+    refreshed: Vec<str> = [],
+    /// Refresh-grant requests asked, whatever they answered.
+    refresh_asks: u64 = 0,
+    refuse_refresh: bool = false,
+    fail_refresh: bool = false,
+}
+
+/// What a code of the stand-in provider's was given for: its challenge and
+/// callback, the scopes granted, whose account, and which client's.
+struct OauthCode {
+    challenge: str,
+    callback: str,
+    scopes: str,
+    account: str,
+    client: str,
+}
+
+/// A grant the stand-in provider's refresh renews: its account, its
+/// client, its scopes, and whether its answers name a life.
+struct Refreshable {
+    account: str,
+    client: str,
+    scopes: str,
+    lives: bool,
+}
+
+/// Pipes' limit of accounts a person connects at a provider.
+const ACCOUNTS_LIMIT: u64 = 25
+
+/// A connected account at Pipes: the compatibility connection, or a
+/// standard one an `add` made; whether it is still authorized, its label
+/// (`account_display_name`), scopes and identifier as imported, and the
+/// stand-in provider's account its grant is (none: a test's lever made it),
+/// what Pipes keeps of its provider's token answers (`metadata`: an
+/// import's that made it, or a test's lever), and when its access token
+/// expires as imported (none: never imported), which Pipes refreshes at the
+/// first token asked for after it.
+struct Account {
+    id: str,
+    compatibility: bool,
+    authorized: bool,
+    label: Option<str>,
+    scopes: Option<Vec<str>>,
+    identifier: Option<str>,
+    created_at: str,
+    grant: Option<str>,
+    metadata: std.json.Value,
+    expires_at: Option<str>,
+}
+
+/// A connected account as a test reads it, with no token.
+@derive(Eq)
+pub struct Connected {
+    pub id: str,
+    /// The compatibility connection (the one a call naming none reaches).
+    pub compatibility: bool,
+    pub authorized: bool,
+    pub label: Option<str>,
+    /// Empty: none named.
+    pub scopes: Vec<str>,
+    pub identifier: Option<str>,
+}
+
+/// Which account an import lands on.
+enum Target {
+    /// The compatibility connection: made (a `POST`, none there), or
+    /// updated, made when there is none (a `PUT` naming no account).
+    Compatibility,
+    /// Another account (`connection_intent: "add"`).
+    Add,
+    /// The account a `PUT` names.
+    Named(str),
+}
+
+/// An import as it lands: (user id, provider), its label as sent (absent:
+/// an update keeps the one there), the scopes it names (none: none kept),
+/// its identifier (absent: an update keeps it), the account it lands on,
+/// the provider's account its grant is, its metadata (a create's alone), and
+/// when its access token expires.
+struct Import {
+    user: str,
+    provider: str,
+    label: Option<std.json.Value>,
+    scopes: Option<Vec<str>>,
+    identifier: Option<str>,
+    target: Target,
+    account: str,
+    metadata: Option<std.json.Value>,
+    expires_at: str,
+}
+
+fn Account.json(me: Account, user: str, provider: str) -> std.json.Value {
+    let kept: Vec<str> = me.scopes.clone() ?? []
+    js.obj([
+        ("object", js.text("connected_account")),
+        ("id", js.of(me.id)),
+        ("provider_slug", js.of(provider)),
+        ("connection_role", js.text(if me.compatibility { "compatibility" } else { "standard" })),
+        ("account_identifier", js.of(me.identifier)),
+        ("account_display_name", js.of(me.label)),
+        ("user_id", js.of(user)),
+        ("organization_id", std.json.Value.Null),
+        ("scopes", js.of(kept)),
+        ("auth_method", js.text("oauth")),
+        ("state", js.text(if me.authorized { "connected" } else { "needs_reauthorization" })),
+        ("created_at", js.of(me.created_at)),
+        ("updated_at", js.of(me.created_at)),
+        ("config", js.obj([])),
+    ])
+}
+
+fn Account.read(me: Account) -> Connected {
+    Connected { id: me.id.clone(), compatibility: me.compatibility, authorized: me.authorized, label: me.label.clone(), scopes: me.scopes.clone() ?? [], identifier: me.identifier.clone() }
+}
+
+fn State.next(mut me: State, prefix: str) -> str {
+    me.counter += 1
+    "${prefix}_${base.fmt(me.counter, "026")}"
+}
+
+/// `user`'s accounts at `provider`, oldest first.
+fn State.listed(me: State, user: str, provider: str) -> Vec<Account> {
+    me.accounts.get((user.clone(), provider.clone())) ?? []
+}
+
+/// Keeps `a` as it is now: in the place of the one of its id, or last.
+fn State.keep_account(mut me: State, user: str, provider: str, a: Account) {
+    let list = me.listed(user, provider)
+    match list.find_index({ x => x.id == a.id }) {
+        .Some(i) => list[i] = a.clone(),
+        .None => list.push(a.clone()),
+    }
+    let _ = me.accounts.insert((user.clone(), provider.clone()), list)
+}
+
+/// A new account of `user`'s at `provider`, oldest last: a copy, to change
+/// and keep (`keep_account`).
+fn State.made(mut me: State, user: str, provider: str, compatibility: bool) -> Account needs { task.All } {
+    let id = me.next("data_installation")
+    let created_at = fragment.fakes.codestorage.iso(fragment.fakes.codestorage.now_ms())
+    let a = Account { id, compatibility, authorized: true, label: .None, scopes: .None, identifier: .None, created_at, grant: .None, metadata: js.obj([]), expires_at: .None }
+    me.keep_account(user, provider, a)
+    a
+}
+
+/// `user`'s compatibility connection at `provider`, made when there is
+/// none: a copy, as `made`'s.
+fn State.compatibility(mut me: State, user: str, provider: str) -> Account needs { task.All } {
+    me.named(user, provider, .None) ?? me.made(user, provider, true)
+}
+
+/// The account a call names (`connected_account_id`), else the
+/// compatibility connection.
+fn State.named(me: State, user: str, provider: str, id: Option<str>) -> Option<Account> {
+    seq.find(me.listed(user, provider), { a => match id { .Some(id) => a.id == id, .None => a.compatibility } })
+}
+
+/// An import lands: its account connected, its label set (a string),
+/// cleared (null) or, omitted, kept by an update (a new account has
+/// none), its scopes as named, and its identifier set, or kept. One
+/// naming an account deleted meanwhile lands nowhere. Answers the
+/// account.
+fn State.land(mut me: State, i: Import) -> Option<std.json.Value> needs { task.All } {
+    let a = match i.target {
+        .Compatibility => me.compatibility(i.user, i.provider),
+        .Add => me.made(i.user, i.provider, false),
+        .Named(id) => me.named(i.user, i.provider, .Some(id.clone()))?,
+    }
+    a.authorized = true
+    a.scopes = i.scopes.clone()
+    if i.label is .Some(label) {
+        if label.as_str() is .Some(text) { a.label = .Some(text.clone()) }
+        if label.is_null() { a.label = .None }
+    }
+    if i.identifier is .Some(identifier) {
+        a.identifier = .Some(identifier.clone())
+    }
+    a.grant = .Some(i.account.clone())
+    if i.metadata is .Some(m) {
+        a.metadata = m.clone()
+    }
+    a.expires_at = .Some(i.expires_at.clone())
+    me.keep_account(i.user, i.provider, a)
+    me.imports.push((i.user.clone(), i.provider.clone(), i.account.clone()))
+    .Some(a.json(i.user, i.provider))
+}
+
+/// The user `email` signs in as, made the first time, and kept before
+/// it is handed out: one not kept is made no one (its id handed out
+/// again by the next, not after a restart to another email).
+fn State.user_for(mut me: State, email: str) -> User needs { task.All } fails { os.Error } {
+    if me.user_of(email) is .Some(u) {
+        return u
+    }
+    let counter = me.counter
+    let user = User { id: me.next("user"), email: email.clone(), verified: true }
+    me.users.push(user.clone())
+    if (try me.keep()) is .Err(e) {
+        let _ = me.users.try_pop()
+        me.counter = counter
+        fail e
+    }
+    user
+}
+
+/// The user of `email`, whatever its case, if there is one.
+fn State.user_of(me: State, email: str) -> Option<User> {
+    seq.find(me.users, { u => std.text.eq_ignore_ascii_case(u.email, email) })
+}
+
+fn State.knows(me: State, user: str) -> bool {
+    me.users.any({ u => u.id == user })
+}
+
+/// The users and the counter, written to `users_file` (whole, then
+/// moved into place, so a file is never half written).
+fn State.keep(me: State) needs { task.All } fails { os.Error } {
+    let .Some(path) = me.users_file else { return }
+    let kept = js.bytes_of(Kept { counter: me.counter, users: me.users.clone() })
+    let tmp = paths.with_extension(path, "tmp")
+    files.write(tmp, kept)?
+    files.rename(tmp, path)?
+}
+
+pub struct WorkOs {
+    pub url: str,
+    pub client_id: str,
+    api_key: str,
+    state: std.sync.Mutex<State>,
+    /// The stand-in provider's exchange and Pipes' import, each held by a
+    /// test (`pause`) until it lets them go (`resume`), with how many
+    /// requests wait at it: a request waits outside the state's lock (each
+    /// has its thread), so the rest of the fake answers meanwhile.
+    gates: chan.Watch<Vec<(Gate, u64)>>,
+    server: fragment.fakes.http.Server,
+}
+
+/// What a test may hold.
+@derive(Eq)
+pub enum Gate {
+    /// `POST /test-oauth/token`, a callback's code exchange.
+    Exchange,
+    /// The exchange of one code alone (the code a callback brings back).
+    ExchangeOf(str),
+    /// `POST|PUT …/connected_accounts/…`, a callback's import.
+    Import,
+}
+
+/// Whether any of `gates` is held.
+priv fn holding(held: [(Gate, u64)], gates: [Gate]) -> bool {
+    held.any({ h => gates.any({ g => h.0 == g }) })
+}
+
+/// Waits while any of `gates` is held, counted as waiting at each.
+fn WorkOs.pass(me: WorkOs, gates: [Gate]) needs { task.All } {
+    let waits = me.gates.update_if({ mut held =>
+        if !holding(held, gates) { return false }
+        for i in 0..held.len() {
+            if gates.any({ g => held[i].0 == g }) { held[i].1 += 1 }
+        }
+        true
+    })
+    if waits {
+        let _ = me.gates.wait_for({ held => !holding(held, gates) })
+    }
+}
+
+fn problem(status: u16, error: str, description: str) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(status, js.obj([("error", js.text(error)), ("error_description", js.text(description))]))
+}
+
+/// A refusal as WorkOS' API answers one (its `code`, and a `message`).
+fn pipes_problem(status: u16, code: str, message: str) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(status, js.obj([("code", js.text(code)), ("message", js.text(message))]))
+}
+
+fn redirect(to: str) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.bytes(302, "text/plain", []).with_header("location", to)
+}
+
+fn with_query(to: str, pairs: [(str, str)]) -> str {
+    let q: Vec<str> = seq.map(pairs, { p => "${p.0}=${enc(p.1)}" })
+    "$to${if to.contains("?") { "&" } else { "?" }}${std.text.join(q, "&")}"
+}
+
+fn enc(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        if b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-' || b == '.' || b == '_' || b == '~' {
+            out.push(std.text.from_utf8_lossy([b]))
+        } else {
+            out.push("%${base.fmt(b, "02X")}")
+        }
+    }
+    out
+}
+
+/// A token shaped like a JWT, unsigned: its two parts, then `fake`.
+fn unsigned(claims: std.json.Value) -> str {
+    let head = js.obj([("alg", js.text("none")), ("typ", js.text("JWT"))])
+    "${base64.encode_url(std.bytes.of_str(head.encode()))}.${base64.encode_url(std.bytes.of_str(claims.encode()))}.fake"
+}
+
+/// An access token shaped like AuthKit's (a JWT); the platform reads its
+/// `sid` and `auth_time` from the exchange's answer and never trusts them
+/// from a browser, so the fake does not sign it.
+fn access_token(user: str, sid: str, auth_time: i64, client_id: str) -> str {
+    unsigned(js.obj([
+        ("iss", js.text("https://api.workos.com")),
+        ("sub", js.of(user)),
+        ("sid", js.of(sid)),
+        ("auth_time", js.of(auth_time)),
+        ("client_id", js.of(client_id)),
+    ]))
+}
+
+fn now_s() -> i64 needs { task.All } {
+    fragment.fakes.codestorage.now_ms() / 1000
+}
+
+/// What the stand-in provider's connection asks for as read only
+/// (`connection_oauth.access.read`).
+pub const CONNECTION_SCOPES: [str; 3] = ["mail.read", "files.read", "openid"]
+/// What it asks for as read and write: read only's, and sending mail.
+pub const CONNECTION_WRITE_SCOPES: [str; 4] = ["mail.read", "files.read", "mail.send", "openid"]
+
+/// The stand-in provider's client that authenticates with HTTP Basic, and
+/// never in a request's body: its id and its secret.
+pub const BASIC_CLIENT: (str, str) = ("mock-basic-client", "mock-basic-secret")
+
+/// Whether `req` authenticates as the stand-in provider's Basic client:
+/// its `Authorization` header alone (RFC 6749 §2.3.1), with neither its id
+/// nor its secret in the form beside it.
+fn basic_client(req: fragment.fakes.http.Request, form: sorted.Map<str, str>) -> bool {
+    let expected = "Basic ${base64.encode(std.bytes.of_str("${BASIC_CLIENT.0}:${BASIC_CLIENT.1}"))}"
+    req.header("authorization") == .Some(expected) && !form.contains("client_id") && !form.contains("client_secret")
+}
+
+/// The stand-in provider's client that asks and answers as Slack does for
+/// a user token: its authorization's scopes in `user_scope`, comma-joined
+/// (a `scope`, its bot's, refused), and its token answer's grant under
+/// `authed_user`, its scopes comma-joined, `token_type` `user`, beside
+/// `ok` and its team. Its id and its secret.
+pub const SLACK_CLIENT: (str, str) = ("mock-slack-client", "mock-slack-secret")
+
+/// The stand-in provider's install page (`installing_connection_oauth`).
+pub const INSTALL_PATH: str = "/test-oauth/install"
+
+/// The suffix the stand-in provider's accounts' own hosts are under: its
+/// token answer names `https://<account>.<this>` (`instance_url`), as
+/// Salesforce's names its org's.
+pub const ACCOUNT_HOSTS_UNDER: str = "my.oauth.test"
+
+/// A query's value, "" for none.
+fn q(req: fragment.fakes.http.Request, key: str) -> str {
+    req.query.lookup(key) ?? ""
+}
+
+/// A form body, its last value for each key.
+fn form_of(body: [u8]) -> sorted.Map<str, str> {
+    let out: sorted.Map<str, str> = sorted.Map.new()
+    for (k, v) in forms.pairs(body) { let _ = out.insert(k.clone(), v.clone()) }
+    out
+}
+
+/// What a lever set, taken: false after (`std::mem::take`).
+fn taken(mut set: bool) -> bool {
+    let was = set
+    set = false
+    was
+}
+
+/// Whether the request carries the environment's API key.
+fn WorkOs.keyed(me: WorkOs, req: fragment.fakes.http.Request) -> bool {
+    req.header("authorization") == .Some("Bearer ${me.api_key}")
+}
+
+pub fn WorkOs.start(client_id: str, api_key: str) -> WorkOs needs { task.All } fails { os.Error } {
+    WorkOs.start_on(0, client_id, api_key)?
+}
+
+/// Serves on a free port for one environment: its client id and API key.
+pub fn WorkOs.start_on(port: u16, client_id: str, api_key: str) -> WorkOs needs { task.All } fails { os.Error } {
+    let server = fragment.fakes.http.Server.start(port)?
+    WorkOs {
+        url: server.url.clone(),
+        client_id: client_id.clone(),
+        api_key: api_key.clone(),
+        state: std.sync.Mutex.new(State {}),
+        gates: chan.Watch.new(Vec<(Gate, u64)>.new()),
+        server,
+    }
+}
+
+/// Answers until `stop`: fork it.
+pub fn WorkOs.serves(me: WorkOs) needs { task.All } {
+    me.server.serves({ req => me.handles(req) })
+}
+
+pub fn WorkOs.stop(me: WorkOs) {
+    me.server.stop()
+}
+
+pub fn WorkOs.free(move me: WorkOs) needs { task.All } {
+    let WorkOs { state, gates, server, .. } = move me
+    let _ = std.sync.Mutex.into_inner(move state)
+    gates.free()
+    server.free()
+}
+
+/// Its answer to one request, as its server gives it.
+pub fn WorkOs.handles(me: WorkOs, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    match (req.method, req.path) {
+        ("POST", "/test-oauth/token") | ("POST", "/test-oauth/basic/token") | ("POST", "/test-oauth/slack/token") => {
+            let code = seq.find(forms.pairs(req.body), { p => p.0 == "code" }).map({ move p => p.1 }) ?? ""
+            me.pass([.Exchange, .ExchangeOf(code)])
+        }
+        ("POST", p) | ("PUT", p) if of_account(p) => me.pass([.Import]),
+        _ => {}
+    }
+    me.state.with({ mut s => me.answer(mut s, req) })
+}
+
+/// `/user_management/users/{user}/connected_accounts/{provider}`.
+fn of_account(path: str) -> bool {
+    path.starts_with(USERS) && path.contains("/connected_accounts/")
+}
+
+const USERS: str = "/user_management/users/"
+const VENDS: str = "/data-integrations/"
+
+/// The API's answer to one request (the state locked).
+fn WorkOs.answer(me: WorkOs, mut s: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    match (req.method, req.path) {
+        ("GET", "/test-oauth/authorize") => s.oauth_authorize(req),
+        ("POST", "/test-oauth/token") | ("POST", "/test-oauth/basic/token") | ("POST", "/test-oauth/slack/token") => s.oauth_token(req),
+        // RFC 7009 as Google answers it: a token Pipes or the provider handed out, or 400
+        ("POST", "/test-oauth/revoke") | ("POST", "/test-oauth/basic/revoke") => s.oauth_revoke(req),
+        ("POST", p) | ("PUT", p) if of_account(p) => me.import(mut s, req),
+        ("GET", "/user_management/authorize") | ("GET", "/user_management/authorize/as") => me.authorize(mut s, req),
+        ("POST", "/user_management/authenticate") => me.authenticate(mut s, req),
+        ("GET", "/user_management/sessions/logout") => logout(mut s, req),
+        ("POST", p) if p.starts_with(VENDS) && p.ends_with("/authorize") => me.asks_consent(mut s, req),
+        // the user's browser, consenting: the account is connected
+        ("GET", "/pipes/consent") => match s.consents.remove(q(req, "state")) {
+            .Some((user, provider)) => {
+                let a = s.compatibility(user, provider)
+                a.authorized = true
+                s.keep_account(user, provider, a)
+                fragment.fakes.http.Response.bytes(200, "text/html; charset=utf-8", std.bytes.of_str("<!doctype html><title>Connected</title><p>$provider is connected. You can close this window.</p>"))
+            }
+            .None => problem(400, "invalid_request", "this consent was used or never given"),
+        },
+        // a connected account's state, with no token in it
+        ("GET", p) if of_account(p) => me.account_state(mut s, req),
+        // a person's providers, each with every account of theirs
+        // there (with the plural opt-in), oldest first
+        ("GET", p) if p.starts_with(USERS) && p.ends_with("/data_providers") => me.providers(mut s, req),
+        // a connected account deleted: its tokens go; 404 when there is none
+        ("DELETE", p) if of_account(p) => me.delete_account(mut s, req),
+        // a token (`/token`), or a credential with what Pipes keeps of
+        // the account's provider answers (`/credentials`)
+        ("POST", p) if p.starts_with(VENDS) && (p.ends_with("/token") || p.ends_with("/credentials")) => me.vend(mut s, req),
+        _ => problem(404, "not_found", "no such route"),
+    }
+}

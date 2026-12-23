@@ -1,0 +1,344 @@
+/// What a seed writes: the operations on files, the pins of a Meta-Brain and
+/// its pages, and the requests they go in.
+namespace fragment.bench_memory.fixture
+
+/// One write operation inside a Fragment `POST /api/f/{name}/files` batch.
+pub enum FileOp {
+    Put { path: str, text: str },
+    Delete { path: str },
+}
+
+/// Strips inline Markdown emphasis/code markers (`**`, `__`, `*`, `` ` ``) while preserving
+/// snake_case underscores inside identifiers. Shared by both index-probe matching and grader rules.
+pub fn strip_markdown_inline(s: str) -> str {
+    s.replace("**", "")
+        .replace("__", "")
+        .replace("*", "")
+        .replace("`", "")
+}
+
+/// Returns true if `snippet` (from Fragment Brain search / `fragment_core::search_index::snippet`)
+/// contains `query` case-insensitively after stripping inline Markdown markers.
+pub fn probe_matches_snippet(snippet: str, query: str) -> bool {
+    base.lower(strip_markdown_inline(snippet))
+        .contains(base.lower(strip_markdown_inline(query)))
+}
+
+/// Revision-specific `(query, expected_path)` search probes shared between `seed` index waits
+/// and `Fixture::validate()` (verified offline against `fragment_core::search_index::snippet`).
+pub fn index_probes_for_revision(logical: str, rev: str) -> Vec<(str, str)> {
+    match (logical, rev) {
+        ("eng-brain", "commit1" | "ablate_commit2") => [("box-alpha", "engineering/wiki/deploys.md")],
+        ("eng-brain", "commit2") => [("box-delta", "engineering/wiki/deploys.md")],
+        ("eng-brain", "commit3" | "final") => [
+            ("box-delta", "engineering/wiki/deploys.md"),
+            ("box-epsilon", "engineering/wiki/dr-plan.md"),
+        ],
+        ("sales-brain", "commit1" | "ablate_commit2") => [("99.95%", "sales/wiki/sla-tiers.md")],
+        ("sales-brain", "commit2" | "final") => [
+            ("99.99%", "sales/wiki/sla-tiers.md"),
+            ("$$312k", "sales/wiki/accounts/northwind-grid.md"),
+        ],
+        ("ops-brain", "commit1" | "ablate_commit2") => {
+            [("IronGate Enclosures (backup)", "ops/wiki/vendor-policy.md")]
+        }
+        ("ops-brain", "commit2") => [
+            ("SUSPENDED", "ops/wiki/vendor-policy.md"),
+            ("13:00", "ops/wiki/boise-warehouse.md"),
+        ],
+        ("ops-brain", "commit3" | "final") => [
+            ("SUSPENDED", "ops/wiki/vendor-policy.md"),
+            ("restored to 15:30", "ops/wiki/boise-warehouse.md"),
+        ],
+        ("exec-meta-brain", _) => [("Northwind Grid", "executive/wiki/commercial-summary.md")],
+        _ => [],
+    }
+}
+
+/// 13-digit millisecond-width placeholder matching `seed_fixture`'s `format!("seed-{}", now_ms())`
+/// so `validate` and `seed` size the exact same byte-length request envelopes.
+pub const VALIDATION_SEED_ID: str = "seed-0000000000000"
+
+pub fn commit_key_prefix(seed_id: str, brain: str, rev: str) -> str {
+    match rev {
+        "commit1" => "$seed_id-$brain-c1",
+        "commit2" => "$seed_id-$brain-c2",
+        "commit3" => "$seed_id-$brain-c3",
+        other => "$seed_id-$brain-$other",
+    }
+}
+
+pub fn commit_message(is_meta: bool, rev: str) -> str {
+    match (is_meta, rev) {
+        (true, "commit1") => "seed meta-brain at commit1",
+        (false, "commit1") => "seed commit 1",
+        (_, "commit2") => "seed commit 2 (newer updates)",
+        (_, "commit3") => "seed commit 3 (reversal)",
+        _ => "seed commit",
+    }
+}
+
+priv fn digits_at(b: [u8], places: [u64]) -> bool {
+    for i in places {
+        if b[i] < '0' || b[i] > '9' { return false }
+    }
+    true
+}
+
+/// Validates a real calendar date `YYYY-MM-DD` (including month lengths and leap years).
+pub fn is_valid_date(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() != 10 {
+        return false
+    }
+    if !digits_at(b, [0, 1, 2, 3, 5, 6, 8, 9]) {
+        return false
+    }
+    if b[4] != '-' || b[7] != '-' {
+        return false
+    }
+    let year = nums.read_u32(s[0..4]) ?? 0
+    let month = nums.read_u32(s[5..7]) ?? 0
+    let day = nums.read_u32(s[8..10]) ?? 0
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    let max_day: u32 = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => return false,
+    }
+    day >= 1 && day <= max_day
+}
+
+/// Resolved child Brain revision pinned by a Meta-Brain at seed time.
+@derive(Eq)
+pub struct ResolvedChildPin {
+    pub revision: str,
+    pub sha: str,
+    /// True when the configured `meta_brain_pins` target revision (e.g. `commit2`/`commit3`)
+    /// was unavailable (such as under `--ablate commit2`) and fell back to an earlier revision.
+    pub fell_back: bool,
+}
+
+/// Resolves each child Brain's effective pin revision & SHA for Meta-Brain seeding, recording
+/// whether any child fell back from its configured `world.json: meta_brain_pins` target.
+pub fn resolve_meta_brain_pins(fixture: Fixture, brain_names: sorted.Map<str, str>, commit1_shas: sorted.Map<str, str>, commit2_shas: sorted.Map<str, str>, commit3_shas: sorted.Map<str, str>, head_shas: sorted.Map<str, str>) -> sorted.Map<str, ResolvedChildPin> {
+    let out: sorted.Map<str, ResolvedChildPin> = sorted.Map.new()
+    for logical in brain_names.keys() {
+        let target = fixture.meta.meta_brain_pins.get(logical) ?? "commit1"
+        let resolved: Option<ResolvedChildPin> = match target {
+            "commit2" => {
+                if commit2_shas.get(logical) is .Some(s) {
+                    .Some(ResolvedChildPin { revision: "commit2", sha: s, fell_back: false })
+                } else {
+                    commit1_shas.get(logical).map({ move s => ResolvedChildPin { revision: "commit1", sha: s, fell_back: true } })
+                }
+            }
+            "commit3" => {
+                if commit3_shas.get(logical) is .Some(s) {
+                    .Some(ResolvedChildPin { revision: "commit3", sha: s, fell_back: false })
+                } else if commit2_shas.get(logical) is .Some(s) {
+                    .Some(ResolvedChildPin { revision: "commit2", sha: s, fell_back: true })
+                } else {
+                    commit1_shas.get(logical).map({ move s => ResolvedChildPin { revision: "commit1", sha: s, fell_back: true } })
+                }
+            }
+            "head" => {
+                let brain_has_later = fixture.brains.get_view(logical) is .Some(b)
+                    && (!b.commit2.is_empty() || !b.commit2_deletes.is_empty() || !b.commit3.is_empty())
+                let fell_back = brain_has_later
+                    && !commit2_shas.contains(logical)
+                    && !commit3_shas.contains(logical)
+                let rev = if fell_back { "commit1" } else { "head" }
+                head_shas.get(logical).map({ move s => ResolvedChildPin { revision: rev.clone(), sha: s, fell_back } })
+            }
+            _ => commit1_shas.get(logical).map({ move s => ResolvedChildPin { revision: "commit1", sha: s, fell_back: false } }),
+        }
+        if resolved is .Some(pin) {
+            let _ = out.insert(logical.clone(), pin)
+        }
+    }
+    out
+}
+
+/// Builds the full Commit-1 file map for a Meta-Brain using exact (non-fallback) child SHAs.
+pub fn build_meta_brain_files(brain: BrainFixture, child_names: sorted.Map<str, str>, child_shas: sorted.Map<str, str>) -> sorted.Map<str, str> fails { base.Oops } {
+    let exact_pins: sorted.Map<str, ResolvedChildPin> = sorted.Map.new()
+    for (k, sha) in child_shas.entries_view() {
+        let _ = exact_pins.insert(k.clone(), ResolvedChildPin { revision: "commit1", sha: sha.clone(), fell_back: false })
+    }
+    build_meta_brain_files_for_pins(brain, child_names, exact_pins)?
+}
+
+/// The list of JSON values that `text` is.
+priv fn values(text: str) -> Vec<std.json.Value> fails { base.Oops } {
+    js.array(js.parse(text) catch { e => fail base.oops(js.says(e)) }) ?? fail base.oops("invalid type, expected a sequence")
+}
+
+/// Builds the full Commit-1 file map for a Meta-Brain, resolving `sources.json`, generating
+/// `incorporated.json`, and appending `*Synthesized from: ...*` citations to each output page.
+///
+/// When a child Brain's configured pin target fell back to an earlier revision (e.g. Ops Commit 3
+/// falling back to Commit 1 under `--ablate commit2`):
+/// - If `brain.commit1_fallback` provides Commit-1-consistent text for every output of that child,
+///   those consistent pages are seeded and cited against the Commit 1 SHA.
+/// - Otherwise, the unavailable synthesis outputs and their `incorporated.json` pin & citation
+///   are omitted cleanly so the Meta-Brain NEVER stamps a fallback SHA onto contradictory text.
+pub fn build_meta_brain_files_for_pins(brain: BrainFixture, child_names: sorted.Map<str, str>, child_pins: sorted.Map<str, ResolvedChildPin>) -> sorted.Map<str, str> fails { base.Oops } {
+    let files = brain.commit1.clone()
+    if brain.sources_path is .Some(sp) {
+        let sources_raw = files.at(sp).clone()
+        let entries = values(sources_raw)?
+        let resolved_sources: Vec<std.json.Value> = []
+        let incorporated: Vec<(str, std.json.Value)> = []
+        let output_citations: sorted.Map<str, Vec<str>> = sorted.Map.new()
+        let applied_fallback_outputs: sorted.Set<str> = sorted.Set.new()
+        let omitted_outputs: sorted.Set<str> = sorted.Set.new()
+        let any_commit1_fallback = false
+
+        for entry in entries {
+            let child_logical = js.word(entry, "logical")
+            let child_full = child_names.get(child_logical) ?? fail base.oops("Meta-Brain child $child_logical not created")
+            let pages = js.at(entry, "paths")
+            let outputs = js.at(entry, "outputs")
+            resolved_sources.push(js.obj([("fragment", js.text(child_full)), ("paths", pages.clone())]))
+            // Restricted children are listed in `sources.json` to test graceful unreadable-source
+            // fan-out, without recording restricted SHAs or citations in `incorporated.json`.
+            let output_list: Vec<str> = seq.filter_map(js.items(outputs), { o => o.as_str().map({ move s => s.clone() }) })
+            if output_list.is_empty() {
+                continue
+            }
+            let .Some(pin) = child_pins.get_view(child_logical) else {
+                for o in output_list {
+                    let _ = files.remove(o)
+                    let _ = omitted_outputs.insert(o.clone())
+                }
+                continue
+            }
+            if pin.fell_back {
+                let has_all_commit1_fallbacks = pin.revision == "commit1"
+                    && output_list.all({ o => brain.commit1_fallback.contains(o) })
+                if has_all_commit1_fallbacks {
+                    any_commit1_fallback = true
+                    for o in output_list {
+                        if brain.commit1_fallback.get(o) is .Some(replacement) {
+                            let _ = files.insert(o.clone(), replacement)
+                            let _ = applied_fallback_outputs.insert(o.clone())
+                        }
+                    }
+                } else {
+                    for o in output_list {
+                        let _ = files.remove(o)
+                        let _ = omitted_outputs.insert(o.clone())
+                    }
+                    continue
+                }
+            }
+            incorporated.push((child_full.clone(), js.obj([("revision", js.text(pin.sha)), ("pages", pages.clone()), ("outputs", outputs.clone())])))
+            for o in output_list {
+                output_citations.edit(o.clone(), [], { mut cites => cites.push("$child_full@${pin.sha[..std.num.min(pin.sha.len(), 8)]}") })
+            }
+        }
+        // Apply any non-output Commit-1 fallback pages (e.g. overview links referencing the synced date)
+        // when at least one child fell back to Commit 1.
+        if any_commit1_fallback {
+            for (path, replacement) in brain.commit1_fallback.entries_view() {
+                if !applied_fallback_outputs.contains(path) && !omitted_outputs.contains(path) {
+                    let _ = files.insert(path.clone(), replacement.clone())
+                }
+            }
+        }
+        let inc_path = sp.replace("sources.json", "incorporated.json")
+        let _ = files.insert(sp.clone(), std.json.encode_pretty(js.list(resolved_sources)))
+        let _ = files.insert(inc_path, std.json.encode_pretty(js.obj(incorporated)))
+        for (out_path, cites) in output_citations.entries_view() {
+            if !omitted_outputs.contains(out_path) {
+                if files.get(out_path) is .Some(text) {
+                    let _ = files.insert(out_path.clone(), "$text\n\n*Synthesized from: ${std.text.join(cites, ", ")}*\n")
+                }
+            }
+        }
+    }
+    files
+}
+
+/// Validates strict UTC ISO-8601 `YYYY-MM-DDTHH:MM:SSZ` format (including real calendar days
+/// per month and leap years) so lexical ordering matches chronology.
+pub fn is_valid_utc_timestamp(s: str) -> bool {
+    let b = std.bytes.of_str(s)
+    if b.len() != 20 {
+        return false
+    }
+    if !is_valid_date(s[0..10]) {
+        return false
+    }
+    if b[10] != 'T' || b[13] != ':' || b[16] != ':' || b[19] != 'Z' {
+        return false
+    }
+    if !digits_at(b, [11, 12, 14, 15, 17, 18]) {
+        return false
+    }
+    let hour = nums.read_u32(s[11..13]) ?? 99
+    let min = nums.read_u32(s[14..16]) ?? 99
+    let sec = nums.read_u32(s[17..19]) ?? 99
+    hour <= 23 && min <= 59 && sec <= 59
+}
+
+priv fn build_body(key_prefix: str, message: str, batch_idx: u64, batch: [FileOp]) -> std.json.Value {
+    let payload: Vec<std.json.Value> = seq.map(batch, { op => match op {
+        .Put { path, text } => js.obj([("path", js.text(path)), ("text", js.text(text))]),
+        .Delete { path } => js.obj([("path", js.text(path)), ("delete", js.yes(true))]),
+    } })
+    js.obj([("key", js.text("$key_prefix-b$batch_idx")), ("message", js.text(message)), ("files", js.list(payload))])
+}
+
+/// Builds the exact serialized JSON request payloads for `POST /api/f/{fragment}/files`,
+/// chunking strictly within BOTH Fragment's decoded limits (`FILE_WRITES_MAX` = 16,
+/// `API_FILES_WRITE_MAX_BYTES` = 1 MiB) AND the HTTP body limit (`BODY_MAX_BYTES` = 2 MiB)
+/// measured on the exact request JSON that `FragmentClient::commit_ops` sends verbatim.
+pub fn chunk_file_ops_requests(ops: [FileOp], key_prefix: str, message: str) -> Vec<std.json.Value> fails { base.Oops } {
+    let max_files = fragment.proto.limits.FILE_WRITES_MAX
+    let max_decoded_bytes = fragment.proto.limits.API_FILES_WRITE_MAX_BYTES
+    let max_body_bytes = fragment.proto.limits.BODY_MAX_BYTES
+
+    let bodies: Vec<std.json.Value> = []
+    let cur: Vec<FileOp> = []
+    let cur_decoded = 0u64
+
+    for op in ops {
+        let batch_idx = bodies.len()
+        let op_decoded = match op {
+            .Put { path, text } => {
+                if !(text.len() <= max_decoded_bytes) { fail base.oops("single file $path exceeds API_FILES_WRITE_MAX_BYTES (${text.len()} > $max_decoded_bytes)") }
+                let solo = build_body(key_prefix, message, batch_idx, [op.clone()])
+                let solo_len = js.bytes_of(solo).len()
+                if !(solo_len <= max_body_bytes) { fail base.oops("single serialized file $path exceeds BODY_MAX_BYTES ($solo_len > $max_body_bytes)") }
+                text.len()
+            }
+            .Delete { .. } => 0,
+        }
+        if !cur.is_empty() {
+            let candidate = cur.clone()
+            candidate.push(op.clone())
+            let cand_len = js.bytes_of(build_body(key_prefix, message, batch_idx, candidate)).len()
+            let exceeds = candidate.len() > max_files
+                || cur_decoded + op_decoded > max_decoded_bytes
+                || cand_len > max_body_bytes
+            if exceeds {
+                bodies.push(build_body(key_prefix, message, batch_idx, cur))
+                cur.clear()
+                cur_decoded = 0
+                // Re-verify single-op size at the new batch index (key digit width may grow at 10, 100...).
+                let next_solo = build_body(key_prefix, message, bodies.len(), [op.clone()])
+                let next_len = js.bytes_of(next_solo).len()
+                if !(next_len <= max_body_bytes) { fail base.oops("single serialized op at batch ${bodies.len()} exceeds BODY_MAX_BYTES ($next_len > $max_body_bytes)") }
+            }
+        }
+        cur.push(op.clone())
+        cur_decoded += op_decoded
+    }
+    if !cur.is_empty() {
+        bodies.push(build_body(key_prefix, message, bodies.len(), cur))
+    }
+    bodies
+}

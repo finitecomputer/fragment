@@ -1,0 +1,152 @@
+/// `repo_root` in a build kept from another checkout. Cargo takes a crate
+/// as built wherever its checkout is, so a target directory cloned into a
+/// new worktree (or restored at another mount, or shared by two checkouts)
+/// holds this crate with the first checkout's path compiled in; the xtask
+/// linked with it then checked, built and deployed that checkout from the
+/// new one. The root is found as the process runs instead.
+///
+/// Method: a program that prints the root it finds (programs/child.blood,
+/// told `root`; the Rust runs its test binary again), (a) told by cargo's
+/// own variable that its package sits in another checkout, as `cargo run`
+/// and `cargo test` say it, and (b) copied into another checkout's
+/// `target/`, with no word from cargo, as a binary run by hand is. A
+/// checkout here is a folder holding `crates/devstack/Cargo.toml`. Each
+/// child runs in a folder that is no checkout, since the last place asked
+/// here is the current folder's (the Rust's is the path compiled in, which
+/// a Blood program has none of).
+///
+/// (The Rust's tests take turns, as a child forked while another copies the
+/// binary holds the copy open for writing: here each test is a process of
+/// its own.)
+namespace fragment.devstack.repo_root
+
+priv const SAID: str = "the repo root: "
+
+priv struct Temp { dir: str }
+
+priv fn Temp.new() -> Temp needs { os.All } {
+    // the real path: macOS's temporary folder is reached through a link,
+    // which a process's own path (`system.current_exe`) may not keep
+    let base_dir = base.sure((try files.canonicalize(os.temp_dir())), "the temporary folder")
+    let dir = paths.join(base_dir, "repo-root-${fragment.devstack.random_hex(6)}")
+    base.sure((try files.create_dir_all(dir)), "a folder of the test's own")
+    Temp { dir }
+}
+
+/// Another checkout: all `repo_root` asks of one.
+priv fn Temp.checkout(me: Temp) -> str needs { os.All } {
+    let root = paths.join(me.dir, "checkout")
+    base.sure((try files.create_dir_all(paths.join(root, "crates/devstack"))), "its folders")
+    base.sure((try files.write_text(paths.join(root, "crates/devstack/Cargo.toml"), "")), "its manifest")
+    root
+}
+
+/// The child's program, copied to `to` under the folder.
+priv fn Temp.copy_of_this_binary(me: Temp, to: str) -> str needs { os.All } {
+    let to = paths.join(me.dir, to)
+    base.sure((try files.create_dir_all(base.must(paths.parent(to), "a file's folder"))), "its folder")
+    base.sure((try files.copy(fragment.devstack.child_program(), to)), "the copy")
+    to
+}
+
+priv fn Temp.gone(me: Temp) needs { os.All } {
+    let _ = try files.remove_dir_all(me.dir)
+}
+
+/// The root the child at `exe` finds, told `manifest_dir` by cargo (or
+/// nothing).
+priv fn root_found_by(t: Temp, exe: str, manifest_dir: Option<str>) -> str needs { os.All } {
+    match (try root_found_or_why(t, exe, manifest_dir)) {
+        .Ok(root) => root,
+        .Err(why) => base.broken("the child failed: $why"),
+    }
+}
+
+/// The same, or what the child said as it failed.
+priv fn root_found_or_why(t: Temp, exe: str, manifest_dir: Option<str>) -> str needs { os.All } fails { base.Oops } {
+    let cmd = proc.Command.new(exe).arg("root").current_dir(t.dir).env_remove("CARGO_MANIFEST_DIR")
+    if manifest_dir is .Some(dir) {
+        cmd = cmd.env("CARGO_MANIFEST_DIR", dir)
+    }
+    let out = base.sure((try cmd.output()), "the child runs")
+    let text = "${std.text.from_utf8_lossy(out.stdout)}${std.text.from_utf8_lossy(out.stderr)}"
+    if !out.status.success() {
+        fail base.oops(text)
+    }
+    let said = seq.find_map(std.text.lines(text), { l => if l.starts_with(SAID) { Option.Some(l[SAID.len()..l.len()].clone()) } else { Option<str>.None } })
+    base.must(said, "the child named no root: $text")
+}
+
+/// Where this package really is: the checkout this test was built in and
+/// runs in.
+priv fn this_checkout() -> str needs { os.All } {
+    let here = base.sure((try files.canonicalize(".")), "the current folder")
+    let root = base.must(fragment.devstack.checkout_above(here), "blood runs a package's tests in its workspace")
+    assert files.is_file(paths.join(root, "crates/devstack/tests/repo_root.rs")) // {root} is this checkout
+    root
+}
+
+/// Goal: a process cargo runs for another checkout works in that checkout,
+/// whichever checkout built it. Valid: cargo's variable names a package of
+/// the other checkout (xtask's folder, as `cargo xtask` has it, and a
+/// crate two levels down, as `cargo test` has it). Before, the root was
+/// the one compiled in.
+test "a build cargo runs for another checkout works in that checkout" {
+    provide { os.Host } {
+        let t = Temp.new()
+        let other = t.checkout()
+        let this = fragment.devstack.child_program()
+        assert root_found_by(t, this, .Some(paths.join(other, "xtask"))) == other
+        assert root_found_by(t, this, .Some(paths.join(other, "crates/devstack"))) == other
+        t.gone()
+    }
+}
+
+/// Goal: a binary run by hand works in the checkout whose `target/` holds
+/// it. Valid: a copy of this binary under another checkout's `target/`,
+/// with nothing from cargo, as a cloned target directory's binaries are.
+/// Before, the root was the one compiled in.
+test "a build kept in another checkouts target works in that checkout" {
+    provide { os.Host } {
+        let t = Temp.new()
+        let other = t.checkout()
+        let kept = t.copy_of_this_binary("checkout/target/debug/deps/repo_root-kept")
+        assert root_found_by(t, kept, .None) == other
+        t.gone()
+    }
+}
+
+/// Goal: cargo's word comes first, and a word that names no checkout is
+/// passed over. Valid: a binary in one checkout's `target/`, told by cargo
+/// that it runs for another (a target directory two checkouts share).
+/// Invalid: cargo's variable naming a folder outside any checkout (set by
+/// a cargo that ran something else, and inherited): the binary's own
+/// place decides.
+test "cargos word comes before where the binary is" {
+    provide { os.Host } {
+        let t = Temp.new()
+        let other = t.checkout()
+        let kept = t.copy_of_this_binary("checkout/target/debug/deps/repo_root-kept")
+        assert files.canonicalize(root_found_by(t, kept, .Some(paths.join(this_checkout(), "xtask"))))? == this_checkout()
+        assert root_found_by(t, kept, .Some(paths.join(t.dir, "elsewhere/package"))) == other
+        t.gone()
+    }
+}
+
+/// Goal: a binary outside any checkout, with nothing from cargo, still
+/// works in the checkout that built it, as before, and never in a folder
+/// that is no checkout. Valid: a copy of this binary in a bare folder
+/// names a checkout: this one, or in a build kept from another checkout,
+/// that one (the last resort is the path compiled in). Invalid: that
+/// checkout is gone, and the binary says so and stops.
+test "a build outside any checkout works where it was built" {
+    provide { os.Host } {
+        let t = Temp.new()
+        let stray = t.copy_of_this_binary("bin/repo_root-stray")
+        match (try root_found_or_why(t, stray, .None)) {
+            .Ok(root) => { assert files.is_file(paths.join(root, "crates/devstack/Cargo.toml")) } // {root} is a checkout
+            .Err(why) => { assert "$why".contains("a fragment checkout holds this process") } // {why}
+        }
+        t.gone()
+    }
+}

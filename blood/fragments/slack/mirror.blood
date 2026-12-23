@@ -1,0 +1,123 @@
+/// What the agent says here, sent to Slack.
+namespace slack
+
+// How long a reply waits for its turn's thread to be known before it goes
+// to its room.
+const THREAD_WAIT_MS: i64 = 2000
+
+/// What a run sent, or why nothing.
+@derive(app.Shape)
+struct Mirrored {
+    sent: i64,
+    @app.Shape(omit_empty) ended: Option<bool> = .None,
+    @app.Shape(omit_empty) why: Option<str> = .None,
+}
+
+/// How a run ends: its answer, or a refusal of Slack's no retry mends.
+enum Relayed { Done(Mirrored), Refused(applib.Refused) }
+
+fn unsent(why: str) -> Relayed { .Done(Mirrored { sent: 0, why: .Some(why.clone()) }) }
+fn sent(n: i64) -> Relayed { .Done(Mirrored { sent: n }) }
+
+fn mirror(input: std.json.Value, job: app.Job) -> std.json.Value needs { app.Host } fails { base.Oops } {
+    match relay(js.at(input, "record"), job)? {
+        .Done(m) => app.value(app.json(m))?,
+        .Refused(e) => app.value(app.json(applib.refusing(job, e)?))?,
+    }
+}
+
+fn thread_of(job: app.Job, turn: Option<str>) -> Option<Place> needs { app.Host } fails { base.Oops } {
+    job.call<Turn, Where>("thread", Turn { turn: turn.clone() })?.to
+}
+
+/// A turn's end and the platform's card (applib/turn_status.blood
+/// `on_work`), in Slack: an end takes its message's 👀 off (the agent works
+/// on it no more) and says a failure in its thread, or its owner's DM when
+/// no message here started it; the card asks its owner alone, in their DM.
+fn mirror_work(turn: Option<str>, text: Option<str>, r: Route, job: app.Job) -> Relayed needs { app.Host } fails { base.Oops } {
+    let to = thread_of(job, turn)?
+    // an end that came before its message's intake kept where it was asked
+    // (a turn that failed at once) waits a moment for it, as a reply does
+    if to.is_none() {
+        job.sleep(THREAD_WAIT_MS)?
+        to = thread_of(job, turn)?
+    }
+    let where_to: Option<(str, Option<str>)> = .None
+    if to is .Some(place) { where_to = .Some((place.channel.clone(), place.thread.clone())) } else if r.paired is .Some(p) { where_to = .Some((p.dm.clone(), .None)) }
+    let n = 0i64
+    let words = text ?? ""
+    if !words.is_empty() && where_to is .Some((channel, thread)) {
+        if post(job, r.api, channel, thread, words)? is .Refused(e) { return .Refused(e) }
+        n = 1
+    }
+    if to is .Some(place) { if !place.ts.is_empty() { eyes(job, r.api, "reactions.remove", place.channel, place.ts) } }
+    .Done(Mirrored { sent: n, ended: .Some(true) })
+}
+
+/// `mirror`'s run, a refusal of Slack's no retry mends ending it.
+fn relay(record: std.json.Value, job: app.Job) -> Relayed needs { app.Host } fails { base.Oops } {
+    // its triggers' runs alone: each reply an agent posts here, and what
+    // of its turns Slack hears
+    if job.via != "channel" { return unsent("only its triggers send") }
+    // unlinked, or its door shut: the agent's words stay in the chat; and
+    // only the bound agent's replies reach Slack, never another's here
+    let door = job.door.clone() ?? return unsent("not linked")
+    let b = js.at(record, "body")
+    if applib.is_word(record, "channel", "work") { return relay_work(record, b, door, job)? }
+    if !applib.is_word(record, "principal", door.to) { return unsent("not its bound agent's") }
+    let turn = applib.word(b, "turn") ?? return unsent("not a reply")
+    if applib.is_yes(b, "interim") || (app.held(b, "kind").is_some() && !applib.is_word(b, "kind", "message")) { return unsent("not a reply") }
+    let said = app.trim(applib.word(b, "text") ?? "")
+    // its files stay in the chat (Slack gets words alone, for now): said so
+    let text: Vec<str> = []
+    if !said.is_empty() { text.push(said) }
+    if !js.items(js.at(b, "attachments")).is_empty() { text.push("(It sent a file, which stays in its owner's chat.)") }
+    if text.is_empty() { return unsent("nothing said") }
+    let r = job.call<Nothing, Route>("route", Nothing {})?
+    let to: Option<(str, Option<str>)> = .None
+    if thread_of(job, .Some(turn.clone()))? is .Some(place) { to = .Some((place.channel, place.thread)) } else {
+        // Intake records the thread just after publishing the message.
+        let room = applib.word(b, "room") ?? ""
+        if applib.token(room, 64) {
+            job.sleep(THREAD_WAIT_MS)?
+            to = match thread_of(job, .Some(turn))? { .Some(place) => .Some((place.channel, place.thread)), .None => .Some((room, .None)) }
+        } else if r.paired is .Some(p) { to = .Some((p.dm.clone(), .None)) }
+    }
+    let (channel, thread) = to ?? return unsent("nowhere to send it")
+    send(job, r.api, channel, thread, app.joined(text, "\n\n"))?
+}
+
+/// What of its agent's turns Slack hears.
+fn relay_work(record: std.json.Value, b: std.json.Value, door: app.Door, job: app.Job) -> Relayed needs { app.Host } fails { base.Oops } {
+    let r = job.call<Nothing, Route>("route", Nothing {})?
+    let (turn, text): (str, str) = match applib.on_work(record, door, job.principal, applib.word(r.bot, "name") ?? "Your agent") {
+        .Not(why) => return unsent(why),
+        .Ask(text) => {
+            let p = r.paired ?? return unsent("no account paired")
+            if post(job, r.api, p.dm, .None, text)? is .Refused(e) { return .Refused(e) }
+            return sent(1)
+        }
+        .Menu => return mirror_work(.None, .None, r, job)?,
+        .Start(turn) => return mirror_work(.Some(turn), .None, r, job)?,
+        .Closed(turn) => return mirror_work(.Some(turn), .None, r, job)?,
+        .End { turn, text } => return mirror_work(.Some(turn), text, r, job)?,
+        .Question { turn, text } => (turn, text),
+    }
+    let place = thread_of(job, .Some(turn))?
+    // A card names who can answer it. Never send it to a room, even
+    // while intake is recording the thread or after it has expired.
+    let p = r.paired ?? return unsent("no paired owner")
+    if place is .Some(at) { if at.channel == p.dm { return send(job, r.api, p.dm, at.thread, text)? } }
+    // Words in this DM cannot answer a card from a different room.
+    if applib.any_option(b, "words") && !applib.any_option(b, "computer") {
+        text = "$text\n\n(Answer on the card in Finite. The final reply may go to a shared room.)"
+    }
+    send(job, r.api, p.dm, .None, text)?
+}
+
+/// Bounded by its record's size: a reply's parts (applib/parts.blood).
+fn send(job: app.Job, api: str, channel: str, thread: Option<str>, text: str) -> Relayed needs { app.Host } fails { base.Oops } {
+    let said = applib.parts(text, TEXT_OUT_MAX)?
+    for part in said { if post(job, api, channel, thread, part)? is .Refused(e) { return .Refused(e) } }
+    sent(said.len().to_i64())
+}

@@ -1,0 +1,257 @@
+/// A JavaScript value, held by the host: what `wasm_bindgen`'s `JsValue` and
+/// `js_sys` are to the Rust cell. Only the surfaces without a type of their
+/// own here need it.
+namespace worker
+
+/// A handle to a JavaScript value. It lives until the event it was made in
+/// is over, the event's background work included; `keep` makes one that
+/// lives as long as the object (or the isolate) does. A handle used after
+/// its end stops the program: the host checks each one's generation.
+@derive(Copy, Eq)
+pub struct JsValue { id: u32 }
+
+pub const JsValue.UNDEFINED: JsValue = JsValue { id: 1 }
+pub const JsValue.NULL: JsValue = JsValue { id: 2 }
+pub const JsValue.TRUE: JsValue = JsValue { id: 3 }
+pub const JsValue.FALSE: JsValue = JsValue { id: 4 }
+
+/// What `typeof` says, and the two values it does not tell apart.
+priv const KIND_UNDEFINED: u32 = 0
+priv const KIND_NULL: u32 = 1
+priv const KIND_BOOL: u32 = 2
+priv const KIND_NUMBER: u32 = 3
+priv const KIND_TEXT: u32 = 4
+priv const KIND_FUNCTION: u32 = 6
+
+pub fn JsValue.from_str(s: str) -> JsValue needs { Host } {
+    JsValue { id: Host.js_text(base.bytes(s)) }
+}
+
+pub fn JsValue.from_f64(n: f64) -> JsValue needs { Host } {
+    JsValue { id: Host.js_number(n) }
+}
+
+pub fn JsValue.from_bool(yes: bool) -> JsValue {
+    if yes { JsValue.TRUE } else { JsValue.FALSE }
+}
+
+/// A new `Uint8Array` of these bytes.
+pub fn JsValue.from_bytes(b: [u8]) -> JsValue needs { Host } {
+    JsValue { id: Host.js_bytes(b) }
+}
+
+/// `{}`.
+pub fn JsValue.object() -> JsValue needs { Host } {
+    JsValue { id: Host.js_object() }
+}
+
+/// An array of these.
+pub fn JsValue.array(items: [JsValue]) -> JsValue needs { Host } {
+    let list = JsValue { id: Host.js_array() }
+    for item in items { list.push(item) }
+    list
+}
+
+/// `new Error(message)`.
+pub fn JsValue.error(message: str) -> JsValue needs { Host } {
+    JsValue { id: Host.js_error(base.bytes(message)) }
+}
+
+/// `JSON.parse(text)`.
+pub fn JsValue.parse(text: str) -> JsValue needs { Host } fails { JsValue } {
+    got(Host.js_parse(base.bytes(text)))?
+}
+
+/// `globalThis[name]`, undefined if there is none.
+pub fn JsValue.global(name: str) -> JsValue needs { Host } {
+    JsValue { id: Host.js_global(base.bytes(name)) }
+}
+
+/// `new globalThis[class](...args)`.
+pub fn JsValue.construct(class: str, args: [JsValue]) -> JsValue needs { Host } fails { JsValue } {
+    got(Host.js_new(base.bytes(class), ids(args)))?
+}
+
+/// A JavaScript function that, called with any arguments, brings the event
+/// `.Call { name, args }` to this object (or, made outside of one, to the
+/// Worker). It answers a promise.
+pub fn JsValue.callback(name: str) -> JsValue needs { Host } {
+    JsValue { id: Host.callback(base.bytes(name)) }
+}
+
+priv fn ids(args: [JsValue]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for a in args { out.push(a.id) }
+    out
+}
+
+priv fn got(id: u32) -> JsValue needs { Host } fails { JsValue } {
+    if id == 0 { fail JsValue { id: Host.js_thrown() } }
+    JsValue { id }
+}
+
+/// `v[key]`: what a getter throws, or a key of null.
+pub fn JsValue.get(v: JsValue, key: str) -> JsValue needs { Host } fails { JsValue } {
+    got(Host.js_get(v.id, base.bytes(key)))?
+}
+
+/// `v[i]`.
+pub fn JsValue.at(v: JsValue, i: u64) -> JsValue needs { Host } fails { JsValue } {
+    got(Host.js_at(v.id, i.to_u32()))?
+}
+
+/// `v[key] = value`.
+pub fn JsValue.set(v: JsValue, key: str, value: JsValue) needs { Host } fails { JsValue } {
+    if Host.js_set(v.id, base.bytes(key), value.id) == FAILED { fail JsValue { id: Host.js_thrown() } }
+}
+
+/// `v.push(value)`.
+pub fn JsValue.push(v: JsValue, value: JsValue) needs { Host } {
+    if Host.js_push(v.id, value.id) == FAILED { broken("push on what is not an array") }
+}
+
+/// `v.length`, 0 where there is none.
+pub fn JsValue.length(v: JsValue) -> u64 needs { Host } {
+    Host.js_length(v.id).to_u64()
+}
+
+/// Every item of an iterable, `[...v]`.
+pub fn JsValue.items(v: JsValue) -> Vec<JsValue> needs { Host } fails { JsValue } {
+    let list = got(Host.js_list(v.id))?
+    let out: Vec<JsValue> = []
+    for i in 0..list.length() { out.push(list.at(i)?) }
+    out
+}
+
+/// `v[method](...args)`, its answer as it is.
+pub fn JsValue.call(v: JsValue, method: str, args: [JsValue]) -> JsValue needs { Host } fails { JsValue } {
+    got(Host.js_call(v.id, base.bytes(method), ids(args)))?
+}
+
+/// `v[method](...args)`, settled: a value, a promise or an RPC thenable.
+pub fn JsValue.call_wait(v: JsValue, method: str, args: [JsValue]) -> JsValue needs { Host } fails { JsValue } {
+    let code = Host.resumed(Host.js_call_wait(v.id, base.bytes(method), ids(args)))
+    got(std.num.max(code, 0).to_u32())?
+}
+
+/// `call`, where the answer says nothing and this package's error is wanted.
+fn JsValue.tell(v: JsValue, method: str, args: [JsValue]) needs { Host } fails { base.Oops } {
+    let _ = v.call(method, args) catch { e => fail e.oops() }
+}
+
+/// `call_wait`, likewise.
+fn JsValue.tell_wait(v: JsValue, method: str, args: [JsValue]) needs { Host } fails { base.Oops } {
+    let _ = v.call_wait(method, args) catch { e => fail e.oops() }
+}
+
+/// `v[key]` of an object of the runtime's, whose getters do not throw.
+fn JsValue.field(v: JsValue, key: str) -> JsValue needs { Host } {
+    v.get(key) catch { e => broken("$key: ${e.said()}") }
+}
+
+/// `v.apply(this, args)`.
+pub fn JsValue.apply(v: JsValue, this: JsValue, args: [JsValue]) -> JsValue needs { Host } fails { JsValue } {
+    got(Host.js_apply(v.id, this.id, ids(args)))?
+}
+
+/// Waits for a promise or an RPC thenable (`JsFuture`); any other value is
+/// answered as it is.
+pub fn JsValue.settled(v: JsValue) -> JsValue needs { Host } fails { JsValue } {
+    let code = Host.resumed(Host.js_await_wait(v.id))
+    got(std.num.max(code, 0).to_u32())?
+}
+
+pub fn JsValue.is_undefined(v: JsValue) -> bool needs { Host } {
+    Host.js_kind(v.id) == KIND_UNDEFINED
+}
+
+pub fn JsValue.is_null(v: JsValue) -> bool needs { Host } {
+    Host.js_kind(v.id) == KIND_NULL
+}
+
+pub fn JsValue.is_nothing(v: JsValue) -> bool needs { Host } {
+    Host.js_kind(v.id) <= KIND_NULL
+}
+
+pub fn JsValue.is_function(v: JsValue) -> bool needs { Host } {
+    Host.js_kind(v.id) == KIND_FUNCTION
+}
+
+/// `v instanceof globalThis[class]`.
+pub fn JsValue.is_a(v: JsValue, class: str) -> bool needs { Host } {
+    Host.js_is(v.id, base.bytes(class)) != 0
+}
+
+/// `a === b`: two handles of one value are not equal as handles.
+pub fn JsValue.same(a: JsValue, b: JsValue) -> bool needs { Host } {
+    Host.js_same(a.id, b.id) != 0
+}
+
+pub fn JsValue.as_bool(v: JsValue) -> Option<bool> needs { Host } {
+    if Host.js_kind(v.id) != KIND_BOOL { return .None }
+    .Some(v.same(JsValue.TRUE))
+}
+
+pub fn JsValue.as_f64(v: JsValue) -> Option<f64> needs { Host } {
+    if Host.js_kind(v.id) != KIND_NUMBER { return .None }
+    .Some(Host.js_number_of(v.id))
+}
+
+pub fn JsValue.as_string(v: JsValue) -> Option<str> needs { Host } {
+    if Host.js_kind(v.id) != KIND_TEXT { return .None }
+    .Some(taken_text(Host.js_text_of(v.id)))
+}
+
+/// The bytes of a `Uint8Array`, another view or an `ArrayBuffer`.
+pub fn JsValue.as_bytes(v: JsValue) -> Option<Vec<u8>> needs { Host } {
+    let len = Host.js_bytes_of(v.id)
+    if len < 0 { return .None }
+    .Some(taken(len))
+}
+
+/// `JSON.stringify(v)`: undefined, or what has no JSON, is a failure.
+pub fn JsValue.stringify(v: JsValue) -> str needs { Host } fails { JsValue } {
+    let len = Host.js_json(v.id)
+    if len == FAILED { fail JsValue { id: Host.js_thrown() } }
+    taken_text(len)
+}
+
+/// What this value reads as, through its JSON (serde_wasm_bindgen's
+/// `from_value`). Bytes in it read as a list of numbers, as they do there.
+pub fn JsValue.read<T: shape.Serde>(v: JsValue) -> T needs { Host } fails { base.Oops } {
+    let text = v.stringify() catch { e => fail base.oops(e.said()) }
+    shape.decode<T>(text) catch { e => fail base.oops("${js.says(e)}") }
+}
+
+/// This value as JavaScript, through its JSON (`to_value`).
+pub fn JsValue.of<T: shape.Serde>(v: T) -> JsValue needs { Host } {
+    JsValue.parse(shape.text(v)) catch { _ => broken("JSON that is not JSON") }
+}
+
+/// What a value that was thrown says, as workers-rs prints the error it
+/// makes of it: `Name: message`, `Name [code]: message`, or a thrown text.
+pub fn JsValue.said(v: JsValue) -> str needs { Host } {
+    taken_text(Host.js_said(v.id))
+}
+
+/// An `Error`'s `message`, or a thrown text.
+pub fn JsValue.message(v: JsValue) -> str needs { Host } {
+    if v.as_string() is .Some(text) { return text }
+    let message = v.get("message") catch { _ => JsValue.UNDEFINED }
+    message.as_string() ?? v.said()
+}
+
+pub fn JsValue.oops(v: JsValue) -> base.Oops needs { Host } {
+    base.oops(v.said())
+}
+
+/// The same value under a handle that lives as long as the object does (the
+/// isolate, for one made outside of an object), or until `free`.
+pub fn JsValue.keep(v: JsValue) -> JsValue needs { Host } {
+    JsValue { id: Host.js_keep(v.id) }
+}
+
+/// Lets the handle go before its event is over: for a loop that makes many.
+pub fn JsValue.free(v: JsValue) needs { Host } {
+    Host.js_free(v.id)
+}

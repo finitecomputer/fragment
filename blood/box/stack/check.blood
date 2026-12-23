@@ -1,0 +1,167 @@
+/// `fragment-box check`, and what stands between the engine and this
+/// release's images.
+namespace fragment.box.stack
+
+/// The box's engine's own config (sandcastle's), whose `trusted_images`
+/// names the list `activate` writes (install.md Step 4).
+pub const ENGINE_CONFIG: str = "/etc/sandcastle/engine.json"
+
+/// What a nested build costs: why the engine must trust the release's
+/// images.
+priv const SLOW: str = "each first start of a new image the release names (the agents', the SimpleX doors') builds it in a nested VM, about half an hour on a Mac for the agents'"
+
+/// The engine's settings a box can't run without (install.md Step 4), read
+/// from its config: a front door, so computers reach the box's own names,
+/// and, when the release names images to trust and the config runs no
+/// other (`computer_image`), where the engine reads its list of them
+/// (returned). A config rewritten from sandcastle's own guide, as an
+/// engine upgrade done by it does, has neither, so `check` refuses it
+/// rather than warning.
+pub fn engine_settings(config: fragment.box.config.Config, release: fragment.box.release.Release, engine_config: str) -> Option<str> needs { os.All } fails { base.Oops } {
+    let bytes = files.read(engine_config) catch { e => fail unread(e, engine_config) }
+    let engine = js.parse_bytes(bytes) catch { e => fail base.oops("$engine_config is not JSON (${js.says(e)}), and the engine won't start on it: fix it as install.md Step 4 says") }
+    let host = match base.split_once(config.platform_url, "://") { .Some((_, h)) => h, .None => config.platform_url.clone() }
+    // as the engine takes it: names and ports both, or it won't start
+    let door = js.at(engine, "front_door")
+    let hosts = !js.items(js.at(door, "hosts")).is_empty()
+    let ports = !js.members(js.at(door, "ports")).is_empty()
+    if !(hosts && ports) { fail base.oops("$engine_config names no \"front_door\" with its hosts and ports: agents' computers can't reach $host or the apps at *.${config.fragments}. Put it back (install.md Step 4) and restart the engine") }
+    if release.manifest.trusted_images.is_empty() || config.computer_image.is_some() {
+        return .None
+    }
+    let list = js.at(engine, "trusted_images").as_str()
+        ?? fail base.oops("$engine_config names no \"trusted_images\": $SLOW. Add \"trusted_images\": \"${fragment.box.release.TRUSTED_IMAGES}\" (install.md Step 4) and restart the engine")
+    .Some(list)
+}
+
+/// Why the engine's config could not be read, and what to do about it.
+priv fn unread(e: os.Error, engine_config: str) -> base.Oops {
+    let fix = match e.kind {
+        .PermissionDenied => "check reads it as this user, and it holds no secrets, so make it readable: `sudo chmod 0644 $engine_config`",
+        _ => "write it as install.md Step 4 says",
+    }
+    base.oops("$engine_config could not be read ($e): $fix")
+}
+
+/// What stands between this release's images and the engine building them
+/// on its host (sandcastle's trust.rs), each a warning: the list the
+/// engine reads (`engine_settings`) is one it would not read (not root's
+/// alone, on its path or itself; not a list of ids alone, as sandcastle
+/// parses it) or one that does not name them. Each such image builds in a
+/// VM instead. Warnings, not refusals: a new release's `check` runs before
+/// its `activate` writes the list (operate.md, Upgrades).
+pub fn trust_warnings(release: fragment.box.release.Release, list: str) -> Vec<str> needs { os.All } {
+    let slow = SLOW
+    let rewrite = "run `sudo ${release.bin("fragment-box")} activate${if list == fragment.box.release.TRUSTED_IMAGES { "" } else { " --trusted-images $list" }}`"
+    let m = match (try files.symlink_metadata(list)) {
+        .Ok(m) => m,
+        .Err(e) => return ["$list could not be read ($e): $rewrite, or $slow"],
+    }
+    if !m.is_file() { return ["$list is not a file: the engine reads none, so $slow"] }
+    if m.len > TRUST_LIST_BYTES_MAX { return ["$list is past $TRUST_LIST_BYTES_MAX bytes, so the engine reads none of it: $rewrite, or $slow"] }
+    let said: Vec<str> = []
+    let unowned = open_above(list)
+    if !roots_alone(m) || unowned.is_some() {
+        said.push("$list is not root's and writable by root alone (${unowned ?? "the file"}), so the engine won't read it: $rewrite, or $slow")
+    }
+    let Some(listed) = images_of(list) else {
+        said.push("$list is not a list of image ids alone, so the engine reads none of it: $rewrite, or $slow")
+        return said
+    }
+    let missing = seq.keep(release.manifest.trusted_images, { id => !seq.has(listed, id) })
+    if !missing.is_empty() {
+        said.push("$list does not name this release's images (${std.text.join(missing, ", ")}): $rewrite, or $slow")
+    }
+    said
+}
+
+/// Whether it is root's, and writable by root alone, as the engine asks of
+/// the list and of each directory above it.
+priv fn roots_alone(m: files.Meta) -> bool {
+    m.uid == 0 && m.mode & 0o022 == 0
+}
+
+/// The nearest directory above `list` the engine would not trust: not
+/// there, a link (the engine opens each without following one), or not
+/// root's alone.
+priv fn open_above(list: str) -> Option<str> needs { os.All } {
+    let above = paths.parent(list)
+    // bounded: a path has so many parts
+    while above is .Some(dir) {
+        let trusted = match (try files.symlink_metadata(dir)) {
+            .Ok(m) => m.is_dir() && roots_alone(m),
+            .Err(_) => false,
+        }
+        if !trusted { return .Some(dir.clone()) }
+        above = paths.parent(dir)
+    }
+    .None
+}
+
+/// The list as the engine parses it: its ids alone, each an id, or none
+/// of it.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct List {
+    images: Vec<str>,
+}
+
+priv fn images_of(list: str) -> Option<Vec<str>> needs { os.All } {
+    let .Ok(bytes) = try files.read(list) else { return .None }
+    let .Ok(l) = try js.decode_bytes<List>(bytes) else { return .None }
+    if l.images.len() > TRUST_LIST_IMAGES_MAX || !l.images.all({ i => fragment.box.release.valid_image_id(i) }) { return .None }
+    .Some(l.images)
+}
+
+/// The images, and the bytes, sandcastle reads from a list at most (its
+/// trust.rs `IMAGES_MAX`, `FILE_BYTES_MAX`): past either, it reads none.
+priv const TRUST_LIST_IMAGES_MAX: u64 = 256
+
+priv const TRUST_LIST_BYTES_MAX: u64 = 64 << 10
+
+/// What `fragment-box check` says of a config and a release, having read
+/// every file the config names and asked the engine: the plan, or why not.
+pub fn check(config: fragment.box.config.Config, release: fragment.box.release.Release) -> Vec<str> needs { task.All } fails { base.Oops } {
+    release.verify()?
+    let state = State { root: config.state_dir.clone() }
+    if files.exists(state.root) {
+        outside_releases(state.root, release)?
+    }
+    let list = engine_settings(config, release, ENGINE_CONFIG)?
+    let split = memory_split(ENGINE_CONFIG, MEMINFO)?
+    let _ = celld_tools(config, release, .Some(split.node_mib))?
+    let image = computer_image(release, config)?
+    store_answers(config.codestore.url)?
+    let vouched = fragment.identity_door.person.Vouched.new(config.vouched_domains) catch { e => fail base.oops("door.vouched_domains: $e") }
+    let _ = config.provider.read(vouched) catch { e => fail base.oops("door.provider: $e") }
+    for k in config.model_keys {
+        let _ = fragment.box.config.read_secret(k.file) catch { e => fail base.within(e, "model_keys.${k.name}") }
+    }
+    let _ = connections(config, release)?
+    let _ = store_key(config)?
+    let m = release.manifest.clone()
+    let said: Vec<str> = [
+        "release ${m.version} (${m.commit}, schema ${m.schema}, ${m.celld})",
+        "platform ${config.platform_url}, fragments <name>.${config.fragments}, door ${config.door_url}",
+        "state ${state.root}",
+        "computers on ${js.word(image, "image")}",
+        "doors: ${doors_said(release)}",
+        split.line(),
+        "connections: ${if config.connections.is_empty() { "none" } else { std.text.join(config.connections.map({ c => c.row.clone() }), ", ") }}",
+        messengers_said(config, release),
+    ]
+    for s in config.workers_ai_slots {
+        said.push("models.$s is left on Workers AI, which no box has: each call to it fails")
+    }
+    if list is .Some(list) {
+        for w in trust_warnings(release, list) { said.push("warning: $w") }
+    }
+    // an engine that stops answering after `celld_tools` asked it fails the
+    // check, as it would there: a `check && start` never starts on it
+    for l in engine_lines(config, fragment.devstack.celld.Engine.Krun(config.engine.clone()).health()?) { said.push(l.clone()) }
+    said.push(check_line(config))
+    if !files.exists(state.root) {
+        said.push("${state.root} does not exist yet: the first start makes it")
+    }
+    said
+}

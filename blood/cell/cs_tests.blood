@@ -1,0 +1,8 @@
+/// code.storage's addresses: `blood test cell -k "cs:"`.
+namespace fragment.cell.cs
+
+test "cs: a repo, a path and a commit in an address" {
+    assert encode_q("a b/c+d&é~*-._") == "a+b%2Fc%2Bd%26%C3%A9%7E*-._"
+    assert seg("org/juniper--k3x9 x+y") == "org%2Fjuniper--k3x9%20x%2By"
+    assert Cs.file_path("a/b c", "0f1e", "dir/my file.txt") == "/api/repos/a%2Fb%20c/file?path=dir%2Fmy+file.txt&ref=0f1e"
+}

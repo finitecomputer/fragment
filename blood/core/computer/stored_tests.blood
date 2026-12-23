@@ -1,0 +1,187 @@
+namespace fragment.core.computer.stored
+
+priv const C: str = "computer:0123456789abcdef01234567"
+priv const GB: u64 = 1_000_000_000
+priv const DAY: i64 = fragment.core.computer.limits.STORED_EVERY_MS
+
+priv fn day_charge(book: fragment.core.price.book.PriceBook, bytes: u64) -> i64 {
+    base.sure((try book.price(fragment.core.price.usage.Usage.Storage { class: fragment.core.price.usage.StorageClass.R2, byte_hours: bytes * 24 })), "it is priced").charge
+}
+
+/// Goal: what a month of what it keeps costs is a month of its daily
+/// rows.
+test "what a month of what it keeps costs" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    assert kept_monthly(GB, book) == .Some(22_500) // a GB-month at R2's price with its margin
+    assert kept_monthly(30 * GB, book) == .Some(30 * day_charge(book, 30 * GB)) // a month is thirty of its daily rows
+    // each day's row rounds on its own (Codex on #1631: 666 MB's rows are
+    // 500 µ$ a day, $0.015 a month, where its GB-month would say 14,985)
+    assert (day_charge(book, 666_000_000), kept_monthly(666_000_000, book)) == (500, .Some(15_000))
+    assert kept_monthly(1, book) == .Some(30 * day_charge(book, 1)) // a row charges at least what the book rounds a day to
+    assert kept_monthly(u64.MAX, book) == .None // past what a day's row may say: none, as its count charges none
+}
+
+priv fn counted_at(saves_bytes: u64, disk_bytes: u64) -> Stored {
+    Stored { at_ms: .Some(fragment.core.computer.testing.T), saves_bytes, disk_bytes, owed_from_ms: .None }
+}
+
+/// Goal: its owner reads what it keeps, saves and disk together, and a
+/// month of it in the platform's words; nothing before its first count.
+test "its owner reads what it keeps and a month of it" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    assert counted_at(GB, 2_100_000_000).kept(book) == .Some(fragment.proto.computer.ComputerKept { at: fragment.core.computer.testing.T, bytes: 3_100_000_000, text: "3.1 GB, about $0.07 a month" })
+    assert counted_at(0, 45_200_000_000).kept(book).map({ move k => k.text }) == .Some("45.2 GB, about $1.02 a month")
+    assert counted_at(50_000_000, 0).kept(book).map({ move k => k.text }) == .Some("50 MB, under a cent a month")
+    assert counted_at(0, 0).kept(book).map({ move k => k.text }) == .Some("nothing yet") // never "1 MB"
+    assert counted_at(666_000_000, 0).kept(book).map({ move k => k.text }) == .Some("666 MB, about $0.02 a month") // as its rows charge it
+    assert (Stored { at_ms: .None, ..counted_at(GB, GB) }).kept(book) == .None
+}
+
+/// A seat holder's ledger.
+priv fn ledger() -> (fragment.core.ledger.Ledger, fragment.core.ledger.Memory) {
+    let (l, s) = (fragment.core.ledger.Ledger.new(fragment.core.computer.testing.T), fragment.core.ledger.Memory.default())
+    let _ = base.sure((try s.set_plan(mut l, fragment.proto.ledger.SetPlan { id: "plan", plan: fragment.proto.ledger.Plan.Seat }, fragment.core.computer.testing.T)), "its plan is taken")
+    (l, s)
+}
+
+/// A batch's byte-hours, every row's.
+priv fn hours(m: fragment.core.ledger.Meter) -> u64 {
+    (m.rows.map({ r => if r.usage is .Storage { byte_hours, .. } { byte_hours } else { return base.broken("a storage row") } })).fold(0, { sum, x => sum + x })
+}
+
+/// Goal: a computer's saves and disk are charged their byte-hours since
+/// the last count, at the book's R2 price with its margin, the price a
+/// fragment's blobs are charged; its first count charges nothing.
+/// Method: three counts a day apart, each row taken, on one ledger.
+test "a day kept is charged at r2s price" {
+    let s = Stored.default()
+    assert s.due_ms() == i64.MIN // never counted: due at once
+    assert !s.count(fragment.core.computer.testing.T, 2 * GB, 0) // its first count charges nothing
+    assert (s.at_ms, s.saves_bytes, s.due_ms(), s.owed_batch(C)) == (.Some(fragment.core.computer.testing.T), 2 * GB, fragment.core.computer.testing.T + DAY, .None)
+    assert s.count(fragment.core.computer.testing.T + DAY, 2 * GB, 28 * GB) // a day of 30 GB
+    let batch = base.must(s.owed_batch(C), "it is owed")
+    let row = batch.rows[0]
+    assert (batch.batch.clone(), batch.rows.len()) == (row.reference.clone(), 1)
+    assert row.reference == "stored:$C:${fragment.core.computer.testing.T}"
+    assert row.usage == fragment.core.price.usage.Usage.Storage { class: fragment.core.price.usage.StorageClass.R2, byte_hours: 30 * GB * 24 }
+    assert (row.computer, row.at_ms, row.fragment.clone(), row.agent.clone()) == (.Some(C), fragment.core.computer.testing.T + DAY, .None, .None)
+    let (l, st) = ledger()
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let charged = base.sure((try st.meter(mut l, fragment.core.computer.testing.owners(), batch, fragment.core.computer.testing.T + DAY, book)), "it is metered")
+    assert charged.charged == base.sure((try book.price(row.usage)), "it is priced").charge
+    // 30 GB for a day is a GB-month: $0.015 and half again
+    assert charged.charged == 22_500
+    s.took()
+    assert s.owed_batch(C) == .None
+    assert s.count(fragment.core.computer.testing.T + 2 * DAY, 0, 30 * GB) // the next day
+    assert base.must(s.owed_batch(C), "it is owed").rows[0].reference == "stored:$C:${fragment.core.computer.testing.T + DAY}" // each row under the count before it
+}
+
+/// Invalid: a count of nothing kept makes no row but moves the count
+/// on (that time had nothing to charge); a clock that went back makes
+/// none and keeps the count where it was; a row is never made while
+/// one is owed.
+test "nothing kept and a clock gone back charge nothing" {
+    let s = Stored.default()
+    s.count(fragment.core.computer.testing.T, 0, 0)
+    assert !s.count(fragment.core.computer.testing.T + DAY, 0, 0)
+    assert s.at_ms == .Some(fragment.core.computer.testing.T + DAY) // nothing kept that day: the count moves on
+    assert !s.count(fragment.core.computer.testing.T + DAY - 1, GB, 0)
+    assert (s.at_ms, s.saves_bytes) == (.Some(fragment.core.computer.testing.T + DAY), 0) // a clock gone back: the count kept
+    assert !s.count(fragment.core.computer.testing.T + DAY + 1, 1, 0) // under a byte-hour: no row
+    assert s.at_ms == .Some(fragment.core.computer.testing.T + DAY + 1) // and the time counted
+    assert s.count(fragment.core.computer.testing.T + 2 * DAY, GB, 0)
+    // a count while a row is owed is a bug
+    provide { std.test.TrapChild } {
+        std.test.expect_trap({ =>
+            let s = s
+            let _ = s.count(fragment.core.computer.testing.T + 3 * DAY, GB, 0)
+        })
+    }
+}
+
+/// Replay and restart: a row sent again (its answer lost) is charged
+/// once; a row owed outlives its object's restart (it is kept with the
+/// count) and is made again the same; a count lost before it was kept
+/// (its object cut before the write) is made again from the same start,
+/// so the hours between are charged once, never twice and never missed.
+/// Method: the counts an object makes through each cut, on one ledger,
+/// the byte-hours charged summed against the hours kept.
+test "each hour is charged once whatever is cut" {
+    let (l, st) = ledger()
+    let book = fragment.core.price.book.PriceBook.defaults()
+    let s = Stored.default()
+    s.count(fragment.core.computer.testing.T, GB, 0)
+    // a day: its row owed, then its send's answer lost
+    s.count(fragment.core.computer.testing.T + DAY, GB, 0)
+    let first = base.must(s.owed_batch(C), "it is owed")
+    let sent = base.sure((try st.meter(mut l, fragment.core.computer.testing.owners(), first, fragment.core.computer.testing.T + DAY, book)), "it is metered")
+    // the object restarts: its count, and the row owed, read back
+    let s = base.must(Stored.read(s.text()), "it reads back")
+    assert s.owed_batch(C) == .Some(first.clone()) // the row owed is made again the same
+    let again = base.sure((try st.meter(mut l, fragment.core.computer.testing.owners(), base.must(s.owed_batch(C), "it is owed"), fragment.core.computer.testing.T + DAY + 60_000, book)), "it is metered")
+    assert (again.charged, again.rows_new) == (sent.charged, sent.rows_new) // the same batch answers as it did
+    s.took()
+    // the next count is cut before it is kept: the one after it charges from the same start
+    let cut = s
+    cut.count(fragment.core.computer.testing.T + 2 * DAY, GB, 0)
+    s.count(fragment.core.computer.testing.T + 2 * DAY + 3_600_000, GB, 0)
+    let made = base.must(s.owed_batch(C), "it is owed")
+    assert base.must(cut.owed_batch(C), "it is owed").rows[0].reference == made.rows[0].reference // the same start names it
+    assert base.sure((try st.meter(mut l, fragment.core.computer.testing.owners(), made, fragment.core.computer.testing.T + 2 * DAY + 3_600_000, book)), "it is metered").rows_new == 2 // a day and an hour: a row a day
+    assert hours(first) + hours(made) == GB * 49 // 49 hours of a GB: once each
+}
+
+/// Goal (Codex on #1597): a count over many days (a computer nothing
+/// reached for weeks, a big disk whose count waited for its sleep) is
+/// charged whole, as a row a day, each within what a ledger row holds,
+/// where one row would pass the ledger's quantity limit and be refused,
+/// the time lost. The rows are the same each time the batch is made;
+/// the last part is a day or less; past `BATCH_ROWS_MAX` days, the last
+/// that many. Method: 1 TB for 42 days and a half, on one ledger.
+test "a long count is a row a day" {
+    let tb = 1_000 * GB
+    let s = Stored.default()
+    s.count(fragment.core.computer.testing.T, 0, 0)
+    let to = fragment.core.computer.testing.T + 42 * DAY + DAY / 2
+    assert s.count(to, 0, tb)
+    let one = byte_hours(fragment.core.computer.testing.T, to, tb)
+    assert one > fragment.core.price.limits.QUANTITY_MAX // one row would pass the ledger's limit: {one}
+    let batch = base.must(s.owed_batch(C), "it is owed")
+    assert batch.rows.len() == 43 && batch.batch == batch.rows[0].reference
+    assert batch.rows[0].reference == "stored:$C:${fragment.core.computer.testing.T}"
+    assert batch.rows[42].reference == "stored:$C:${fragment.core.computer.testing.T + 42 * DAY}"
+    assert batch.rows.all({ r => r.at_ms == to && (try r.usage.validate()).is_ok() })
+    let total: u64 = (batch.rows.map({ r => if r.usage is .Storage { byte_hours, .. } { byte_hours } else { 0 } })).fold(0, { sum, x => sum + x })
+    assert (total, hours(fragment.core.ledger.Meter { batch: "", rows: [batch.rows[42].clone()] })) == (one, tb * 12) // every hour once, the last half a day
+    assert hours(batch) == one
+    assert s.owed_batch(C) == .Some(batch.clone()) // the same each time
+    let (l, st) = ledger()
+    let charged = base.sure((try st.meter(mut l, fragment.core.computer.testing.owners(), batch, to, fragment.core.price.book.PriceBook.defaults())), "it is metered")
+    assert (charged.rows_new, charged.refused.len()) == (43, 0)
+    // past BATCH_ROWS_MAX days: its last that many
+    let old = Stored.default()
+    old.count(fragment.core.computer.testing.T, 0, 0)
+    old.count(fragment.core.computer.testing.T + 1_500 * DAY, GB, 0)
+    let rows = base.must(old.owed_batch(C), "it is owed").rows
+    assert (rows.len(), rows[0].reference.clone()) == (fragment.core.ledger.BATCH_ROWS_MAX, "stored:$C:${fragment.core.computer.testing.T + 500 * DAY}")
+}
+
+/// A count reads back whole, a row owed included, in one spelling; any
+/// other row reads as none (counted afresh): another form, a number out
+/// of range (a time no count has, so no row's arithmetic overflows), a
+/// row owed from a time not before its count.
+test "its row reads back" {
+    let s = Stored.default()
+    assert (s.text(), Stored.read("- 0 0 -")) == ("- 0 0 -", .Some(s))
+    s.count(fragment.core.computer.testing.T, 5, 7)
+    assert s.text() == "${fragment.core.computer.testing.T} 5 7 -"
+    s.count(fragment.core.computer.testing.T + DAY, 5, 7)
+    assert s.text() == "${fragment.core.computer.testing.T + DAY} 5 7 ${fragment.core.computer.testing.T}"
+    assert Stored.read(s.text()) == .Some(s)
+    let late = "$TIME_MAX_MS 0 0 -"
+    assert (Stored.read(late) is .Some(l) && l.due_ms() > TIME_MAX_MS) // the latest time adds a day
+    for bad in ["", "{}", "- 0 0", "- 0 0 - -", "1 -1 0 -", "01 0 0 -", "1  0 0 -", "x 0 0 -", "- 0 0 1", "5 0 0 5", "5 0 0 6", "1 18446744073709551616 0 -", "-1 0 0 -", "253402300800000 0 0 -", "9223372036854775807 0 0 -", "5 0 0 -9223372036854775808"] {
+        assert Stored.read(bad) == .None // {bad:?}
+    }
+}

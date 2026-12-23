@@ -1,0 +1,124 @@
+/// WebSockets: a server's ends, hibernating or not, and a client's.
+namespace worker
+
+/// A `WebSocket`: a copy is the same one.
+@derive(Copy)
+pub struct WebSocket { js: JsValue }
+
+pub fn WebSocket.at(js: JsValue) -> WebSocket { WebSocket { js } }
+pub fn WebSocket.raw(ws: WebSocket) -> JsValue { ws.js }
+
+/// The same socket under another handle.
+pub fn WebSocket.is(a: WebSocket, b: WebSocket) -> bool needs { Host } { a.js.same(b.js) }
+
+@derive(Copy)
+pub struct WebSocketPair { pub client: WebSocket, pub server: WebSocket }
+
+pub fn WebSocketPair.new() -> WebSocketPair needs { Host } fails { base.Oops } {
+    let pair = JsValue.construct("WebSocketPair", []) catch { e => fail e.oops() }
+    let client = pair.get("0") catch { e => fail e.oops() }
+    let server = pair.get("1") catch { e => fail e.oops() }
+    WebSocketPair { client: WebSocket { js: client }, server: WebSocket { js: server } }
+}
+
+/// What a hibernating socket's message is.
+pub enum WebSocketIncomingMessage { String(str), Binary(Vec<u8>) }
+
+/// Takes the socket here, without hibernation: `events` reads it.
+pub fn WebSocket.accept(ws: WebSocket) needs { Host } fails { base.Oops } {
+    ws.js.tell("accept", [])?
+}
+
+pub fn WebSocket.send_with_str(ws: WebSocket, text: str) needs { Host } fails { base.Oops } {
+    let piece = JsValue.from_str(text)
+    defer piece.free()
+    ws.js.tell("send", [piece])?
+}
+
+pub fn WebSocket.send_with_bytes(ws: WebSocket, bytes: [u8]) needs { Host } fails { base.Oops } {
+    let piece = JsValue.from_bytes(bytes)
+    defer piece.free()
+    ws.js.tell("send", [piece])?
+}
+
+/// Its JSON, as text.
+pub fn WebSocket.send<T: shape.Serde>(ws: WebSocket, data: T) needs { Host } fails { base.Oops } {
+    ws.send_with_str(shape.text(data))?
+}
+
+/// Closes it: a reason alone is not sent, as in workers-rs.
+pub fn WebSocket.close(ws: WebSocket, code: Option<u16>, reason: Option<str>) needs { Host } fails { base.Oops } {
+    let args: Vec<JsValue> = []
+    if code is .Some(c) {
+        args.push(JsValue.from_f64(c.to_f64()))
+        if reason is .Some(r) { args.push(JsValue.from_str(r)) }
+    }
+    ws.js.tell("close", args)?
+}
+
+pub fn WebSocket.ready_state(ws: WebSocket) -> u16 needs { Host } {
+    (ws.js.field("readyState").as_f64() ?? 0.0).to_u16()
+}
+
+/// What a hibernating socket keeps through its object's sleep, at most 2 KiB.
+pub fn WebSocket.serialize_attachment<T: shape.Serde>(ws: WebSocket, value: T) needs { Host } fails { base.Oops } {
+    ws.js.tell("serializeAttachment", [JsValue.of(value)])?
+}
+
+pub fn WebSocket.deserialize_attachment<T: shape.Serde>(ws: WebSocket) -> Option<T> needs { Host } fails { base.Oops } {
+    let v = ws.js.call("deserializeAttachment", []) catch { e => fail e.oops() }
+    if v.is_nothing() { return .None }
+    .Some(v.read<T>()?)
+}
+
+/// What an accepted socket says, one after the other.
+@derive(Copy)
+pub struct EventStream { js: JsValue }
+
+pub enum WebsocketEvent {
+    Message(MessageEvent),
+    Close(CloseEvent),
+}
+
+pub struct MessageEvent { data: WebSocketIncomingMessage }
+
+pub fn MessageEvent.text(m: MessageEvent) -> Option<str> {
+    match m.data { .String(s) => .Some(s.clone()), .Binary(_) => .None }
+}
+
+pub fn MessageEvent.bytes(m: MessageEvent) -> Option<Vec<u8>> {
+    match m.data { .Binary(b) => .Some(b.clone()), .String(_) => .None }
+}
+
+pub struct CloseEvent { code: u16, reason: str, clean: bool }
+
+pub fn CloseEvent.code(c: CloseEvent) -> u16 { c.code }
+pub fn CloseEvent.reason(c: CloseEvent) -> str { c.reason.clone() }
+pub fn CloseEvent.was_clean(c: CloseEvent) -> bool { c.clean }
+
+/// Listens from here on; what is said between two `next`s is kept.
+pub fn WebSocket.events(ws: WebSocket) -> EventStream needs { Host } fails { base.Oops } {
+    EventStream { js: given(Host.socket_events(ws.js.id))? }
+}
+
+/// The next message or the close, waiting for it; none after the close. An
+/// error the socket had is this call's.
+pub fn EventStream.next(s: EventStream) -> Option<WebsocketEvent> needs { Host } fails { base.Oops } {
+    let code = Host.resumed(Host.socket_next_wait(s.js.id))
+    if code == FAILED { fail thrown() }
+    if code == NONE { return .None }
+    let ev = JsValue { id: code.to_u32() }
+    if ev.field("type").as_string() == .Some("close") {
+        return .Some(.Close(CloseEvent {
+            code: (ev.field("code").as_f64() ?? 0.0).to_u16(),
+            reason: ev.field("reason").as_string() ?? "",
+            clean: ev.field("wasClean").same(JsValue.TRUE),
+        }))
+    }
+    .Some(.Message(MessageEvent { data: WebSocketIncomingMessage.read(ev.field("data")) }))
+}
+
+fn WebSocketIncomingMessage.read(data: JsValue) -> WebSocketIncomingMessage needs { Host } {
+    if data.as_string() is .Some(text) { return .String(text) }
+    .Binary(data.as_bytes() ?? broken("a socket message that is neither text nor bytes"))
+}

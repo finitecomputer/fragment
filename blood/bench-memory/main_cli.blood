@@ -1,0 +1,239 @@
+/// The command line of `memory-eval`.
+namespace fragment.bench_memory
+
+pub struct Cli {
+    pub cmd: Cmd,
+}
+
+pub enum Cmd {
+    /// Validate a fixture directory offline (Brain layout, batch limits, zero FIN-780 HEAD leakage, gold pass/fail probes).
+    Validate {
+        fixture: str,
+        scale: u8,
+        noise_seed: u64,
+    },
+    /// Seed a local/recreatable Fragment stack with the fixture Brains, Meta-Brain, chats, and paused schedules.
+    Seed {
+        /// Base URL of the local Fragment node (`cargo xtask dev` listens on 8790).
+        base_url: str,
+        fixture: str,
+        /// Large-org distractor scale (0=smoke ~40KiB, 1=~531KiB, 2=~1.21MiB, 3=~2.28MiB).
+        scale: u8,
+        /// Deterministic seed for generated archival noise pages.
+        noise_seed: u64,
+        /// Where to write the reusable seed state JSON.
+        state: str,
+        /// Path to Fragment repo checkout running the target stack (recorded as stack_version).
+        stack_repo: Option<str>,
+        /// Optional path to an existing owner NIP-98 secret key file (hex); omit to auto-provision on `xtask dev`.
+        key_file: Option<str>,
+        /// Optional path to a separate board-owner NIP-98 key file (required on non-WorkOS stacks like `celld`).
+        board_key_file: Option<str>,
+        /// Explicitly run in single-principal chat mode (owner signs teammate lines with `[Author]` prefix; recorded in scorecard).
+        single_principal: bool,
+        /// Optional existing agent fragment name (must pair with --agent-identity and --key-file).
+        agent: Option<str>,
+        /// Optional existing agent npub identity.
+        agent_identity: Option<str>,
+        /// Agent tier written to agent.json when provisioning (`cheap`, `medium`, `high`).
+        tier: str,
+        /// Runtime written to agent.json when provisioning (e.g. hermes, claude-code, codex, pi). Omit for bridge default.
+        runtime: Option<str>,
+        /// Human label for the underlying model being evaluated (recorded in scorecard provenance).
+        model: str,
+        /// How to seed past chats: `live-feedback` (default, chronological real turns) or `history-import` (native `kind:"history"`).
+        seed_mode: str,
+        /// Optional ablation to verify case provenance (`chats`, `commit2`, `meta`, `archive`).
+        ablate: Option<str>,
+        /// Allow running against the stub computer image (for offline/contract smoke tests only).
+        allow_stub: bool,
+    },
+    /// Execute eval cases against a seeded Fragment environment and stream + save a version-stamped JSON scorecard.
+    Run {
+        state: str,
+        fixture: str,
+        /// Output JSON scorecard path (also streams per-case progress to `<out>.jsonl`).
+        out: str,
+        /// Resume from an existing `<out>.jsonl` sidecar (verifies seed/cases/grader provenance and retries non-scored rows).
+        resume: bool,
+        /// Run only comma-separated case IDs (e.g. ans-01,stl-01).
+        only: Option<str>,
+        /// Run only cases in one bucket.
+        bucket: Option<str>,
+        /// Number of trials per case for variance measurement.
+        trials: u64,
+        /// Optional reproducible deterministic shuffle seed for case order.
+        order_seed: Option<u64>,
+        /// Per-case timeout in seconds.
+        timeout_secs: u64,
+        /// Optional OpenAI-compatible chat/completions URL for LLM-as-judge grading.
+        judge_url: Option<str>,
+        /// Model ID for optional LLM-as-judge grading.
+        judge_model: str,
+        /// Optional file containing the API key for --judge-url.
+        judge_key_file: Option<str>,
+    },
+    /// Compare a baseline scorecard against a candidate scorecard on matched case IDs.
+    Compare {
+        baseline: str,
+        candidate: str,
+        /// Override world_hash / cases_hash / ablate / seed_mode / grader / partial-run safety checks.
+        force: bool,
+    },
+    /// Re-grade an existing saved JSON scorecard offline against the current grader/fixture without re-running agents.
+    Regrade {
+        /// Existing scorecard JSON to re-grade.
+        input: str,
+        /// Fixture directory to load cases and rubrics from.
+        fixture: str,
+        /// Output path for the re-graded scorecard JSON.
+        out: str,
+        /// Override world_hash, prompt/dispatched-input mismatch, or missing remote state-check evidence
+        /// (even under --force, missing state-check evidence is marked failed rather than passing prose-only).
+        force: bool,
+        /// Optional OpenAI-compatible chat/completions URL for LLM-as-judge grading.
+        judge_url: Option<str>,
+        /// Model ID for optional LLM-as-judge grading.
+        judge_model: str,
+        /// Optional file containing the API key for --judge-url.
+        judge_key_file: Option<str>,
+    },
+}
+
+
+/// What `memory-eval` takes: what clap's derive made of `Cli`.
+priv fn spec() -> clap.Command {
+    let validate = clap.command("validate", "Validate a fixture directory offline (Brain layout, batch limits, zero FIN-780 HEAD leakage, gold pass/fail probes)")
+        .arg(clap.value("fixture", "FIXTURE", "").path().or("fixtures/kestrel"))
+        .arg(clap.value("scale", "SCALE", "").read_as(.Own("u8")).or("1"))
+        .arg(clap.value("noise-seed", "NOISE_SEED", "").read_as(.U64).or("42"))
+    let seed = clap.command("seed", "Seed a local/recreatable Fragment stack with the fixture Brains, Meta-Brain, chats, and paused schedules")
+        .arg(clap.value("base-url", "BASE_URL", "Base URL of the local Fragment node (`cargo xtask dev` listens on 8790)").or("http://127.0.0.1:8790"))
+        .arg(clap.value("fixture", "FIXTURE", "").path().or("fixtures/kestrel"))
+        .arg(clap.value("scale", "SCALE", "Large-org distractor scale (0=smoke ~40KiB, 1=~531KiB, 2=~1.21MiB, 3=~2.28MiB)").read_as(.Own("u8")).or("1"))
+        .arg(clap.value("noise-seed", "NOISE_SEED", "Deterministic seed for generated archival noise pages").read_as(.U64).or("42"))
+        .arg(clap.value("state", "STATE", "Where to write the reusable seed state JSON").path().or("work/state.json"))
+        .arg(clap.value("stack-repo", "STACK_REPO", "Path to Fragment repo checkout running the target stack (recorded as stack_version)").path())
+        .arg(clap.value("key-file", "KEY_FILE", "Optional path to an existing owner NIP-98 secret key file (hex); omit to auto-provision on `xtask dev`").path())
+        .arg(clap.value("board-key-file", "BOARD_KEY_FILE", "Optional path to a separate board-owner NIP-98 key file (required on non-WorkOS stacks like `celld`)").path())
+        .arg(clap.flag("single-principal", "Explicitly run in single-principal chat mode (owner signs teammate lines with `[Author]` prefix; recorded in scorecard)"))
+        .arg(clap.value("agent", "AGENT", "Optional existing agent fragment name (must pair with --agent-identity and --key-file)"))
+        .arg(clap.value("agent-identity", "AGENT_IDENTITY", "Optional existing agent npub identity"))
+        .arg(clap.value("tier", "TIER", "Agent tier written to agent.json when provisioning (`cheap`, `medium`, `high`)").one_of(["cheap", "medium", "high"]).or("medium"))
+        .arg(clap.value("runtime", "RUNTIME", "Runtime written to agent.json when provisioning (e.g. hermes, claude-code, codex, pi). Omit for bridge default"))
+        .arg(clap.value("model", "MODEL", "Human label for the underlying model being evaluated (recorded in scorecard provenance)").or("unspecified"))
+        .arg(clap.value("seed-mode", "SEED_MODE", "How to seed past chats: `live-feedback` (default, chronological real turns) or `history-import` (native `kind:\"history\"`)").one_of(["live-feedback", "history-import"]).or("live-feedback"))
+        .arg(clap.value("ablate", "ABLATE", "Optional ablation to verify case provenance (`chats`, `commit2`, `meta`, `archive`)").one_of(["chats", "commit2", "meta", "archive"]))
+        .arg(clap.flag("allow-stub", "Allow running against the stub computer image (for offline/contract smoke tests only)"))
+    let run = clap.command("run", "Execute eval cases against a seeded Fragment environment and stream + save a version-stamped JSON scorecard")
+        .arg(clap.value("state", "STATE", "").path().or("work/state.json"))
+        .arg(clap.value("fixture", "FIXTURE", "").path().or("fixtures/kestrel"))
+        .arg(clap.value("out", "OUT", "Output JSON scorecard path (also streams per-case progress to `<out>.jsonl`)").path().needed())
+        .arg(clap.flag("resume", "Resume from an existing `<out>.jsonl` sidecar (verifies seed/cases/grader provenance and retries non-scored rows)"))
+        .arg(clap.value("only", "ONLY", "Run only comma-separated case IDs (e.g. ans-01,stl-01)"))
+        .arg(clap.value("bucket", "BUCKET", "Run only cases in one bucket"))
+        .arg(clap.value("trials", "TRIALS", "Number of trials per case for variance measurement").read_as(.Usize).or("1"))
+        .arg(clap.value("order-seed", "ORDER_SEED", "Optional reproducible deterministic shuffle seed for case order").read_as(.U64))
+        .arg(clap.value("timeout-secs", "TIMEOUT_SECS", "Per-case timeout in seconds").read_as(.U64).or("300"))
+        .arg(clap.value("judge-url", "JUDGE_URL", "Optional OpenAI-compatible chat/completions URL for LLM-as-judge grading"))
+        .arg(clap.value("judge-model", "JUDGE_MODEL", "Model ID for optional LLM-as-judge grading").or("gpt-4.1-mini"))
+        .arg(clap.value("judge-key-file", "JUDGE_KEY_FILE", "Optional file containing the API key for --judge-url").path())
+    let compare = clap.command("compare", "Compare a baseline scorecard against a candidate scorecard on matched case IDs")
+        .arg(clap.word("baseline", "").path())
+        .arg(clap.word("candidate", "").path())
+        .arg(clap.flag("force", "Override world_hash / cases_hash / ablate / seed_mode / grader / partial-run safety checks"))
+    let regrade = clap.command("regrade", "Re-grade an existing saved JSON scorecard offline against the current grader/fixture without re-running agents")
+        .arg(clap.value("in", "INPUT", "Existing scorecard JSON to re-grade").fills("input").path().needed())
+        .arg(clap.value("fixture", "FIXTURE", "Fixture directory to load cases and rubrics from").path().or("fixtures/kestrel"))
+        .arg(clap.value("out", "OUT", "Output path for the re-graded scorecard JSON").path().needed())
+        .arg(clap.flag("force", "Override world_hash, prompt/dispatched-input mismatch, or missing remote state-check evidence (even under --force, missing state-check evidence is marked failed rather than passing prose-only)"))
+        .arg(clap.value("judge-url", "JUDGE_URL", "Optional OpenAI-compatible chat/completions URL for LLM-as-judge grading"))
+        .arg(clap.value("judge-model", "JUDGE_MODEL", "Model ID for optional LLM-as-judge grading").or("gpt-4.1-mini"))
+        .arg(clap.value("judge-key-file", "JUDGE_KEY_FILE", "Optional file containing the API key for --judge-url").path())
+    clap.command("memory-eval", "Agent-agnostic end-to-end memory eval harness for Fragment (FIN-1082)")
+        .sub(validate)
+        .sub(seed)
+        .sub(run)
+        .sub(compare)
+        .sub(regrade)
+}
+
+/// clap's `value_parser!(u8)`: what it says of a value it refuses.
+pub layer Values: clap.Reads {
+    fn refusal(name: str, value: str) -> Option<str> { not_u8(value) }
+}
+
+priv fn not_u8(v: str) -> Option<str> {
+    if v.is_empty() {
+        return .Some("cannot parse integer from empty string")
+    }
+    let digits = if v.starts_with("-") || v.starts_with("+") { v[1..] } else { v }
+    if digits.is_empty() || !std.bytes.of_str(digits).all({ b => b >= '0' && b <= '9' }) {
+        return .Some("invalid digit found in string")
+    }
+    match nums.read_i64(v) {
+        .None => .Some(if v.starts_with("-") { "number too small to fit in target type" } else { "number too large to fit in target type" }),
+        .Some(n) => if n < 0 || n > 255 { .Some("$v is not in 0..=255") } else { .None },
+    }
+}
+
+priv fn u8_of(m: clap.Matches, id: str) -> u8 { base.must(nums.read_u64(m.text(id)), id).to_u8() }
+
+/// `Cli::parse`, from the words after the program's name.
+pub fn Cli.read(called: str, line: [str]) -> Cli fails { clap.Stop } {
+    provide { Values } {
+        let m = spec().parse(called, line)?
+        let (name, s) = m.must_under()
+        Cli { cmd: Cmd.of(name, s) }
+    }
+}
+
+priv fn Cmd.of(name: str, m: clap.Matches) -> Cmd {
+    match name {
+        "validate" => Cmd.Validate { fixture: m.text("fixture"), scale: u8_of(m, "scale"), noise_seed: m.u64("noise_seed") },
+        "seed" => Cmd.Seed {
+            base_url: m.text("base_url"),
+            fixture: m.text("fixture"),
+            scale: u8_of(m, "scale"),
+            noise_seed: m.u64("noise_seed"),
+            state: m.text("state"),
+            stack_repo: m.maybe("stack_repo"),
+            key_file: m.maybe("key_file"),
+            board_key_file: m.maybe("board_key_file"),
+            single_principal: m.flag("single_principal"),
+            agent: m.maybe("agent"),
+            agent_identity: m.maybe("agent_identity"),
+            tier: m.text("tier"),
+            runtime: m.maybe("runtime"),
+            model: m.text("model"),
+            seed_mode: m.text("seed_mode"),
+            ablate: m.maybe("ablate"),
+            allow_stub: m.flag("allow_stub"),
+        },
+        "run" => Cmd.Run {
+            state: m.text("state"),
+            fixture: m.text("fixture"),
+            out: m.text("out"),
+            resume: m.flag("resume"),
+            only: m.maybe("only"),
+            bucket: m.maybe("bucket"),
+            trials: m.u64("trials"),
+            order_seed: m.maybe_u64("order_seed"),
+            timeout_secs: m.u64("timeout_secs"),
+            judge_url: m.maybe("judge_url"),
+            judge_model: m.text("judge_model"),
+            judge_key_file: m.maybe("judge_key_file"),
+        },
+        "compare" => Cmd.Compare { baseline: m.text("baseline"), candidate: m.text("candidate"), force: m.flag("force") },
+        "regrade" => Cmd.Regrade {
+            input: m.text("input"),
+            fixture: m.text("fixture"),
+            out: m.text("out"),
+            force: m.flag("force"),
+            judge_url: m.maybe("judge_url"),
+            judge_model: m.text("judge_model"),
+            judge_key_file: m.maybe("judge_key_file"),
+        },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}

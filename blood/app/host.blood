@@ -1,0 +1,115 @@
+/// The platform's side of an app, as Blood calls it: one JavaScript function
+/// an import (`js/app.mjs`).
+///
+/// The convention, for every call below:
+///
+/// - Text and bytes go **in** as `[u8]`: a pointer and a length in linear
+///   memory. The host checks the range and copies it before it returns; it
+///   keeps no pointer.
+/// - Text and bytes come **out** in two steps: the call answers their length
+///   and holds them, then `taken` copies them into a buffer of exactly that
+///   length. `NONE` says there is nothing (null or undefined), `FAILED` that
+///   the call threw, and `thrown` then has its words.
+/// - `wait` may suspend the whole call until a promise settles; the call has
+///   this instance to itself meanwhile, so nothing else needs to be put back.
+///
+/// Nobody outside this package calls it: the typed functions beside it do.
+/// It is named in the `needs { app.Host }` of all that reaches the platform.
+namespace app
+
+pub extern service Host {
+    /// What this call is for: one of `ASK_…`.
+    fn ask() -> u32 = "a_ask";
+    /// The operation asked for, its input, and who asks, as JSON.
+    fn asked(what: u32) -> i32 = "a_asked";
+    /// While the operations are named: this one is there.
+    fn named(name: [u8], kind: u32) = "a_named";
+    fn answer(json: [u8]) = "a_answer";
+    fn refuse(says: [u8]) = "a_refuse";
+    fn taken(mut out: [u8]) = "a_taken";
+    fn thrown() -> i32 = "a_thrown";
+    fn fault() -> i32 = "a_fault";
+    /// Bytes an argument of the next `call` or `wait` names (`{"$bytes": n}`).
+    fn attach(bytes: [u8]) = "a_attach";
+    /// A method of the platform's by its name, its arguments a JSON list.
+    fn call(name: [u8], args: [u8]) -> i32 = "a_call";
+    fn wait(name: [u8], args: [u8]) -> i32 = "a_wait";
+    /// Statements, and what their `?`s are (sql.blood); the rows as JSON.
+    fn sql(query: [u8], binds: [u8]) -> i32 = "a_sql";
+    fn now() -> f64 = "a_now";
+    fn random(mut out: [u8]) = "a_random";
+    fn console(says: [u8]) = "a_console";
+    fn broken(why: [u8]) = "a_broken";
+}
+
+/// The call threw.
+const FAILED: i32 = -1
+/// There is nothing: null or undefined.
+const NONE: i32 = -2
+
+/// Say which operations there are.
+const ASK_NAMES: u32 = 0
+/// The app starts: make its tables.
+const ASK_START: u32 = 1
+/// Run the operation `asked(WHAT_NAME)`.
+const ASK_RUN: u32 = 2
+
+const WHAT_NAME: u32 = 0
+const WHAT_INPUT: u32 = 1
+const WHAT_CALLER: u32 = 2
+
+const MUTATION: u32 = 0
+const QUERY: u32 = 1
+const JOB: u32 = 2
+const FETCH: u32 = 3
+
+/// Stops the app over a broken promise of its own, said where its owner
+/// reads it: a Wasm trap alone says only `unreachable`. What the call had
+/// written is rolled back.
+pub fn broken<T>(why: str) -> T needs { Host } {
+    Host.broken(why)
+    base.broken(why)
+}
+
+/// The host answered a length: what it holds, copied out.
+priv fn taken(len: i32) -> Vec<u8> needs { Host } {
+    assert len >= 0
+    let out: Vec<u8> = std.Vec.filled(len.to_u64(), 0u8)
+    Host.taken(mut out)
+    out
+}
+
+/// `taken` as text: the host made it with a `TextEncoder`, so it is UTF-8.
+priv fn taken_text(len: i32) -> str needs { Host } {
+    std.text.from_utf8(taken(len)) catch { _ => broken("the platform's text is not UTF-8") }
+}
+
+/// What the last call threw: its message. An `Oops` of these words, handed
+/// on as it is, is answered as the very error the platform threw.
+priv fn thrown() -> base.Oops needs { Host } {
+    base.oops(taken_text(Host.thrown()))
+}
+
+/// A call's text, or that it answered nothing.
+fn text_of(len: i32) -> Option<str> needs { Host } fails { base.Oops } {
+    if len == FAILED { fail thrown() }
+    if len == NONE { return .None }
+    .Some(taken_text(len))
+}
+
+/// A call's bytes, or that it answered nothing.
+fn bytes_of(len: i32) -> Option<Vec<u8>> needs { Host } fails { base.Oops } {
+    if len == FAILED { fail thrown() }
+    if len == NONE { return .None }
+    .Some(taken(len))
+}
+
+/// A call's JSON as a `T`; `null` where it answered nothing.
+fn read_of<T: Shape>(len: i32) -> T needs { Host } fails { base.Oops } {
+    let text = json_of(len)?
+    from_json<T>(text) catch { e => fail unread(e) }
+}
+
+@inline(never)
+priv fn json_of(len: i32) -> str needs { Host } fails { base.Oops } { text_of(len)? ?? "null" }
+

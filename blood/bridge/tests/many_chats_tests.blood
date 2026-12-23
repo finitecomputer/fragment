@@ -1,0 +1,224 @@
+/// Following many chats: the Rust has a task for each and none of them
+/// costs it anything while it waits; here a task is a thread, and std's
+/// pool has 254 for all the bridge does (driver_router.blood). These have
+/// no twin in the Rust's tests: they hold the bridge to what the Rust's
+/// tasks give for nothing (an agent in many more chats than there are
+/// threads), and to one thing the Rust does not give (chats that hang, many
+/// more than its eight permits). Method: tests/notices.rs'.
+namespace fragment.bridge.tests.many_chats
+
+priv const WAIT: u64 = 8_000
+
+priv fn three(n: u64) -> str {
+    if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" }
+}
+
+priv fn turn_of(chat: str, said: std.json.Value) -> str {
+    fragment.bridge.tests.support.read.turn_of_agent("juniper--k3x9", chat, said)
+}
+
+/// The fake, its one agent, and the bridge on the `script` runtime.
+priv fn begun(stage: fragment.bridge.tests.support.Stage, fake: fragment.bridge.tests.support.fake.Fake, dir: str) -> fragment.bridge.tests.support.Running needs { bridge.All } {
+    fragment.bridge.tests.support.start(stage, fragment.bridge.tests.support.config(fake.url(), dir, fragment.bridge.tests.support.settings()), fragment.bridge.tests.support.script())
+}
+
+/// Every channel read once since the notices socket opened.
+priv fn following(fake: fragment.bridge.tests.support.fake.Fake, ms: u64, channels: u64) needs { bridge.All } {
+    fake.until(ms, "the bridge to follow $channels channels", { w => w.follows() >= channels })
+}
+
+priv fn replies_in(w: fragment.bridge.tests.support.fake.World, chats: [str], n: u64) -> bool {
+    chats.all({ c => fragment.bridge.tests.support.read.replies(w, c).len() == n })
+}
+
+/// Goal: an agent in 1,000 chats answers each of fifty that speak at once,
+/// and each again, in order; and reads no other. A bridge with a thread for
+/// each chat hears none past the pool's 254. Method: 1,000 chats, all read
+/// by the start's sweep; every twentieth says something, all in one moment;
+/// once all are answered, again.
+test "of a thousand chats fifty speak at once" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let (speak, quiet): (Vec<str>, Vec<str>) = ([], [])
+            for i in 0u64..1_000 {
+                let c = fake.chat("c-${three(i)}", ["juniper"])
+                if i % 20 == 19 { speak.push(c) } else { quiet.push(c) }
+            }
+            let dir = fragment.bridge.tests.support.dir("many-thousand")
+            let bridge = begun(stage, fake, dir)
+            following(fake, WAIT * 10, 1_001)
+            let said: Vec<std.json.Value> = []
+            for n in 1u64..=2 {
+                let paul = fragment.bridge.tests.support.fake.person("paul")
+                fake.with({ mut w => {
+                    for c in speak {
+                        said.push(w.append(c, "chat", paul, fragment.bridge.tests.support.read.words("hello, for time $n")))
+                    }
+                } })
+                fake.until(WAIT * 2, "the fifty answered, for time $n", { w => replies_in(w, speak, n) })
+            }
+            let w = fragment.bridge.tests.support.read.world(fake)
+            for i in 0..speak.len() {
+                let turns = seq.map(fragment.bridge.tests.support.read.replies(w, speak[i]), { r => js.word(r, "turn") })
+                assert turns == [turn_of(speak[i], said[i]), turn_of(speak[i], said[speak.len() + i])]
+            }
+            assert quiet.all({ c => w.reads_of(c, "chat") == 1 }) // each other chat read once, by the sweep
+            let _ = bridge.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+priv fn hangs(fake: fragment.bridge.tests.support.fake.Fake, chats: [str]) {
+    fake.with({ mut w => {
+        for c in chats {
+            let _ = w.hold_reads_of.insert(c.clone())
+        }
+    } })
+}
+
+/// The one answered for what was said in it; the sixty hang still.
+priv fn its_own_and_no_other(w: fragment.bridge.tests.support.fake.World, last: str, said: std.json.Value, hung: [str]) {
+    assert js.word(fragment.bridge.tests.support.read.replies(w, last)[0], "turn") == turn_of(last, said)
+    assert w.reads_held > 0 && replies_in(w, hung, 0) // they hang still
+}
+
+/// Sixty chats hang, from their first look or from a read of what was said
+/// in each, while another speaks: it is answered in time, and so is each of
+/// the sixty once the platform answers for it.
+priv fn sixty_hang(named: str, from_the_start: bool) needs { bridge.All } {
+    let stage = fragment.bridge.tests.support.Stage.new()
+    scope {
+        let work = fork { stage.run() }
+        let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+        let hung: Vec<str> = []
+        for i in 0u64..60 {
+            hung.push(fake.chat("h-${three(i)}", ["juniper"]))
+        }
+        for i in 0u64..40 {
+            let _ = fake.chat("q-${three(i)}", ["juniper"])
+        }
+        let last = fake.chat("z-last", ["juniper"])
+        let paul = fragment.bridge.tests.support.fake.person("paul")
+        if from_the_start {
+            hangs(fake, hung)
+        }
+        let bridge = begun(stage, fake, fragment.bridge.tests.support.dir(named))
+        if from_the_start {
+            fake.until(WAIT, "first looks that hang", { w => w.reads_held >= 4 })
+        } else {
+            following(fake, WAIT * 2, 102)
+            hangs(fake, hung)
+        }
+        fake.with({ mut w => {
+            for c in hung {
+                let _ = w.append(c, "chat", paul, fragment.bridge.tests.support.read.words("hello from one that hangs"))
+            }
+        } })
+        fake.until(WAIT, "looks or reads that hang", { w => w.reads_held >= 4 })
+        let said = fragment.bridge.tests.support.read.paul(fake, last, fragment.bridge.tests.support.read.words("hello while they hang"))
+        fake.until(WAIT, "its reply, while sixty hang", { w => fragment.bridge.tests.support.read.replies(w, last).len() == 1 })
+        its_own_and_no_other(fragment.bridge.tests.support.read.world(fake), last, said, hung)
+        // and what was said in each of them is answered once it is read
+        fake.with({ mut w => { w.hold_reads_of = sorted.Set.new() } })
+        fake.until(WAIT * 4, "the sixty answered", { w => replies_in(w, hung, 1) })
+        let _ = bridge.stop()
+        fake.free()
+        stage.end()
+        std.tasks.Task.join_ok(move work)
+    }
+    stage.free()
+}
+
+/// Goal: chats whose reads hang keep no other waiting. The Rust's keep it
+/// waiting (its eight permits are held until each hung request is out of
+/// time, 15 s: 104 s in this very case, on Boat).
+test "sixty chats whose reads hang keep no other waiting" {
+    provide { bridge.Host } { sixty_hang("many-hung-reads", false) }
+}
+
+/// The same, of first looks (the Rust's four permits).
+test "sixty chats that hang at their first look keep no other waiting" {
+    provide { bridge.Host } { sixty_hang("many-hung-looks", true) }
+}
+
+/// Holds a thread of the pool until `over`.
+priv fn holds_one(over: chan.Watch<bool>) needs { bridge.All } {
+    let _ = task.select({ mut w => if over.is(true, w) { .Some(()) } else { .None } })
+}
+
+/// Goal: a pool with no thread left slows the bridge and stops nothing: it
+/// says so, and what was said meanwhile is answered, each message once, as
+/// soon as there are threads again. Method: sixty chats known, then more
+/// tasks that wait than the pool has threads; the bridge says its pool is
+/// full; a message in each of forty chats, twice; two seconds on, the
+/// tasks end.
+test "a full pool slows the bridge and loses nothing" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let fake = fragment.bridge.tests.support.fake.Fake.start(stage, "127.0.0.1:0", ["juniper"])
+            let chats: Vec<str> = []
+            for i in 0u64..60 {
+                chats.push(fake.chat("p-${three(i)}", ["juniper"]))
+            }
+            let runs = begun(stage, fake, fragment.bridge.tests.support.dir("many-full-pool"))
+            following(fake, WAIT * 2, 61)
+            assert bridge.look({ s => s.pools_full.load(.SeqCst) }) == 0 // it was never full before
+            let over = chan.Watch.new(false)
+            let paul = fragment.bridge.tests.support.fake.person("paul")
+            let speak = chats[..40].to_vec()
+            scope {
+                let held = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0u64..300 {
+                    held.push_linear(fork { holds_one(over) })
+                }
+                let until = clock.after(os.ms(WAIT))
+                while bridge.look({ s => s.pools_full.load(.SeqCst) }) == 0 && clock.now() < until && task.sleep(os.ms(20)) {}
+                for n in 1u64..=2 {
+                    fake.with({ mut w => {
+                        for c in speak {
+                            let _ = w.append(c, "chat", paul, fragment.bridge.tests.support.read.words("hello $n, while the pool is full"))
+                        }
+                    } })
+                    let _ = task.sleep(os.ms(1_000))
+                }
+                let _ = over.set(true)
+                held.drain_with({ move t => std.tasks.Task.join_ok(move t) })
+            }
+            over.free()
+            assert bridge.look({ s => s.pools_full.load(.SeqCst) }) >= 1 // and it said so
+            fake.until(WAIT * 2, "each message answered once there are threads", { w => all_answered(w, speak, 2) })
+            let _ = task.sleep(os.ms(500))
+            let w = fragment.bridge.tests.support.read.world(fake)
+            assert all_answered(w, speak, 2) // and once
+            let _ = runs.stop()
+            fake.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// How many of a chat's messages were answered: each with a reply of its
+/// own, whose turn is its.
+priv fn answered(w: fragment.bridge.tests.support.fake.World, chat: str) -> u64 {
+    let said = seq.keep(w.records(chat, "chat"), { r => js.word(r, "principal") == "npub1paul" })
+    let turns = seq.map(fragment.bridge.tests.support.read.replies(w, chat), { r => js.word(r, "turn") })
+    said.filter({ r => turns.filter({ t => t == turn_of(chat, r) }).len() == 1 }).len()
+}
+
+priv fn all_answered(w: fragment.bridge.tests.support.fake.World, chats: [str], n: u64) -> bool {
+    for c in chats {
+        if answered(w, c) != n { return false }
+    }
+    true
+}

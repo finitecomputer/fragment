@@ -1,0 +1,610 @@
+/// The bridge's I/O around its pure engine (engine.rs):
+///
+/// - the restore gate (`RESTORE_PENDING=1`: wait for
+///   `/run/computer/restored` before reading `/data`);
+/// - the life: 128 random bits of this process's, never written to `/data`;
+/// - the state (store.rs): what each step changed, appended to
+///   `<state>/state.log` and synced before the step's effects, and written
+///   whole to `<state>/state.json` as the bridge starts, as the log fills,
+///   and while the platform holds the computer;
+/// - following (`Router`): for each agent and each channel it follows (its
+///   chats' `chat`, its own `tasks`), a wake subscription and a reader
+///   that reads from the cursor over `GET …/channels/{c}?after=` whenever
+///   the platform's notices name it (`GET /api/computer/notices`), and
+///   every one once each time that socket opens, failed reads tried again
+///   with jitter (lesson 5);
+/// - lanes: each fragment's posts, claims and drafts in order, retried by
+///   id; a claim is sent only while the computer is not held
+///   (`/run/computer/hold`, a sleep's mark before its save), and its answer
+///   goes back to the engine;
+/// - the runtime's commands (a turn's attachments downloaded first, and its
+///   note read from its chat's journal: what a restart cut of the agent's
+///   turn before it, note.rs) and events;
+/// - the keepalive socket, held while the engine says so (decision 39);
+/// - the screen (screen.rs), told which agents it runs;
+/// - SimpleX, when the image names its core (simplex/run.rs): told each
+///   read of the computer, and waited for by the answer to a hold.
+namespace fragment.bridge.driver
+
+// Each running turn's files (its message's, its answers'), by turn: their
+// pins (`LocalFile::pin`) held until the engine ends the turn (`act`), so
+// no other download makes room with them while its runtime may still read
+// them by path. Any other copy of the file (a reply that sends it on)
+// holds the same pin, as long as it lives.
+// type TurnFiles = Arc<Mutex<HashMap<String, Vec<Kept>>>>;
+
+/// What the bridge is given.
+pub struct Config {
+    /// `FRAGMENT_API`.
+    pub api: str,
+    /// Where its state lives (`/data/bridge`).
+    pub state_dir: str,
+    /// Scratch for attachments, never kept across a sleep.
+    pub media_dir: str,
+    /// Its bytes, at most (`limits::SCRATCH_MAX_BYTES`; a test's fewer).
+    pub media_max_bytes: u64,
+    /// `RESTORE_PENDING=1`: wait for `restored` before reading `/data`.
+    pub restore_pending: bool,
+    pub restored: str,
+    /// `BRIDGE_HOLD`: while this file stands (the lifetime it holds, from
+    /// its write: marker.rs, `held`) the platform holds the computer (a save, a
+    /// sleep's included), and the bridge claims nothing.
+    pub hold: str,
+    /// `BRIDGE_HELD`: the bridge's answer to a hold, which it writes once the
+    /// hold exists and no claim of its is in flight, and removes otherwise
+    /// (docs/computers.md, "The hold"). An image with more to quiet than the
+    /// bridge names another file, and answers the platform itself.
+    pub held: str,
+    /// `BRIDGE_SAVING`: the platform's save marker, which holds how long its
+    /// save runs (docs/computers.md, "The hold"): that long the load watcher
+    /// takes the computer's CPU and network for the save's own, through
+    /// `/data/work` and the disk read after the hold is let go (load.rs,
+    /// `save_marked`).
+    pub saving: str,
+    /// `BRIDGE_HELD_LEAVE_OUT`: what the save may leave out, written into
+    /// the answer one per line (gitignore patterns relative to `/data`):
+    /// files the image keeps another way. None by default.
+    pub left_out: Vec<str>,
+    pub settings: fragment.bridge.engine.Settings,
+    /// `BRIDGE_AGENTS_FILE`: the agents the image has made ready (ready.rs);
+    /// none, every agent the platform lists.
+    pub agents_file: Option<str>,
+    /// `BRIDGE_KEEPALIVE_PING_MS`: how often the keepalive and the notices
+    /// socket ping; one silent twice that is opened again
+    /// (`limits::KEEPALIVE_PING_MS`).
+    pub keepalive_ping: u64,
+    /// `BRIDGE_LIST_EVERY_MS`: how often each agent's fragments are listed
+    /// again while awake, finding a chat whose join was missed, one it left
+    /// or one that gained a chat (`limits::DISCOVER_EVERY_MS`).
+    pub list_every: u64,
+    /// `BRIDGE_SIMPLEX_BIN` and the rest: each linked agent's SimpleX core
+    /// (simplex/run.rs); none, no SimpleX, and nothing of it runs.
+    pub simplex: Option<fragment.bridge.simplex.run.Config>,
+}
+
+/// Why the bridge stopped.
+pub enum BridgeError {
+    /// Its state file contradicts itself: refused, never repaired in place.
+    Corrupt(str),
+    /// Its state could not be read or written.
+    Disk(str),
+    /// Its runtime failed for good, or it was misconfigured.
+    Runtime(str),
+}
+
+impl Show for BridgeError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Corrupt(m) => out.push("corrupt state: $m"),
+            .Disk(m) => out.push("state: $m"),
+            .Runtime(m) => out.push("$m"),
+        }
+    }
+}
+
+/// This process's life: 128 bits from the kernel's random source, as 32
+/// lowercase hex. Never written to `/data`, so no save carries it into
+/// another life (docs/chat-records.md, `turn.start`).
+pub fn new_life() -> str needs { bridge.All } fails { BridgeError } {
+    let bits = [0u8; 16]
+    let random = files.open("/dev/urandom") catch { e => fail BridgeError.Runtime("/dev/urandom: $e") }
+    let read = try random.read_exact(mut bits)
+    random.close()
+    if read is .Err(e) { fail BridgeError.Runtime("/dev/urandom: $e") }
+    let life = fragment.bridge.records.hex(bits)
+    assert fragment.bridge.records.valid_life(life) // a life is 32 lowercase hex
+    life
+}
+
+/// Whether `pattern` is one a hold's answer may name (docs/computers.md,
+/// "The hold"): a gitignore pattern of letters, digits and `._-/*?[]`, at
+/// most `HELD_PATTERN_MAX_BYTES`. The platform refuses an answer with any
+/// other, and saves the guest whole.
+pub fn left_out_ok(pattern: str) -> bool {
+    pattern.len() >= 1 && pattern.len() <= fragment.bridge.limits.HELD_PATTERN_MAX_BYTES && std.bytes.of_str(pattern).all({ b => std.text.is_ascii_alnum(b) || seq.has(b"._-/*?[]", b) })
+}
+
+/// Writes `bytes` to `path` whole: a temporary file beside it, renamed over
+/// it, so a reader never sees half.
+fn write_whole(path: str, bytes: [u8]) needs { bridge.All } fails { os.Error } {
+    let name = paths.file_name(path) ?? ""
+    name.push(".tmp")
+    let tmp = paths.with_file_name(path, name)
+    files.write(tmp, bytes)?
+    files.rename(tmp, path)?
+}
+
+/// Waits for the platform's restore of `/data` (docs/computers.md, the
+/// restore gate). False when told to stop first.
+pub fn restore_gate(cfg: Config, stop: chan.Watch<bool>) -> bool needs { bridge.All } {
+    if !cfg.restore_pending {
+        return true
+    }
+    fragment.bridge.log.event("gate.waiting", js.obj([("marker", js.of(cfg.restored))]))
+    let started = clock.now()
+    // bounded by the platform: it touches the marker once /data is back, or
+    // stops the container
+    loop {
+        if files.exists(cfg.restored) {
+            fragment.bridge.log.event("gate.open", js.obj([("waitedMs", js.of(clock.now().saturating_sub(started) / 1_000_000))]))
+            return true
+        }
+        let until = clock.after(os.ms(20))
+        let slept = task.select({ mut w => if w.at(until) { .Some(true) } else if stop.is(true, w) { .Some(false) } else { .None } })
+        if slept != .Some(true) {
+            return false
+        }
+    }
+}
+
+// ---- the engine's inbox ----
+
+enum Msg {
+    Input(fragment.bridge.engine.Input),
+    /// `GET /api/computer` as read (in a task of its own).
+    Computer(fragment.bridge.api.Computer),
+}
+
+/// What readers read of the engine without asking it: the cursors, as of
+/// the last step that was persisted.
+@derive(Default)
+struct Seen {
+    cursors: sorted.Map<str, u64>,
+    /// The prompts this life's running turns hold open (`Engine::held`).
+    held: sorted.Set<(str, str, str)>,
+    /// Each linked agent's SimpleX chat, as the engine is told it
+    /// (`Input::Relaying`): the one a routine at home runs in.
+    mirrors: sorted.Map<str, Option<str>>,
+}
+
+struct Shared { at: std.sync.Mutex<Seen> }
+
+fn Shared.new() -> Shared {
+    Shared { at: std.sync.Mutex.new(Seen.default()) }
+}
+
+fn Shared.free(move me: Shared) {
+    let Shared { at } = move me
+    let _ = at.into_inner()
+}
+
+/// The engine as a step left it.
+fn Shared.stepped(me: Shared, engine: fragment.bridge.engine.Engine) {
+    let (cursors, held) = (engine.state().cursors.clone(), engine.held())
+    me.at.with({ mut s => {
+        s.cursors = cursors.clone()
+        s.held = held.clone()
+    } })
+}
+
+fn Shared.mirrored(me: Shared, linked: sorted.Map<str, Option<str>>) {
+    me.at.with({ mut s => { s.mirrors = linked.clone() } })
+}
+
+fn Shared.cursor(me: Shared, agent: str, frag: str, channel: str) -> u64 {
+    let key = fragment.bridge.engine.cursor_key(agent, frag, channel)
+    me.at.with({ mut s => s.cursors.get(key) ?? 0 })
+}
+
+fn Shared.holds(me: Shared, agent: str, frag: str, prompt: str) -> bool {
+    let at = (agent.clone(), frag.clone(), prompt.clone())
+    me.at.with({ mut s => s.held.contains(at) })
+}
+
+fn Shared.mirror(me: Shared, agent: str) -> Option<str> {
+    me.at.with({ mut s => s.mirrors.get(agent) }) ?? .None
+}
+
+/// The agents the screen names, from those the bridge runs.
+fn named(agents: [fragment.bridge.runtime.Agent]) -> Vec<fragment.bridge.screen.Named> {
+    seq.map(agents, { a => fragment.bridge.screen.Named { fragment: a.fragment.clone() } })
+}
+
+/// What every task of the bridge's has, made past the restore gate: each of
+/// them borrows it (the Rust gives each its clones), and it is let go once
+/// the last has ended.
+struct Cx {
+    cfg: Config,
+    api: fragment.bridge.api.Api,
+    stop: chan.Watch<bool>,
+    /// Every task but the engine's (`tokio::spawn`).
+    jobs: task.Jobs<Task>,
+    inbox: chan.Queue<Msg>,
+    /// What tells the router (`Follow`).
+    router: chan.Queue<Follow>,
+    shared: Shared,
+    /// The keepalive, held while the engine says so.
+    keep: chan.Watch<bool>,
+    scratch: fragment.bridge.scratch.Scratch,
+    /// each running turn's files, in use until the engine ends it (scratch.rs)
+    turn_files: TurnFiles,
+    /// its answer to the platform's holds, for its whole life (none claims
+    /// yet, and no SimpleX core runs: `quiet` is false only while one does)
+    claims_in_flight: std.sync.Atomic<u64>,
+    quiet: std.sync.Shared<std.sync.Atomic<bool>>,
+    /// the hold as the runtimes see it, and what of theirs it waits on
+    held: chan.Watch<bool>,
+    runtimes_unquiet: std.sync.Shared<std.sync.Atomic<u64>>,
+    /// and the state's log, written into its snapshot before the answer
+    /// (store.rs, `Gate`): unknown until the store opens, so no answer
+    /// before it has
+    gate: fragment.bridge.store.Gate,
+    /// The agents whose SimpleX link is bound (simplex/run.rs says which).
+    relaying: chan.Watch<sorted.Map<str, Option<str>>>,
+    /// The image's SimpleX, when it names a core: a move's routine waits
+    /// for it (`feed`).
+    simplex: Option<fragment.bridge.simplex.run.Handle>,
+    marks: Marks,
+    /// The turns this life holds.
+    open: Held,
+    /// Each runtime's, by the name agents give it.
+    runtimes: Vec<RuntimeLane>,
+    /// The first runtime that ended: it ends the bridge.
+    ended: chan.Watch<Option<RuntimeEnded>>,
+    /// each agent's runtime as its `agent.json` named it last (`with_runtimes`)
+    names: std.sync.Mutex<sorted.Map<str, (Option<str>, fragment.bridge.runtime.ClaudeSettings)>>,
+    lanes: Lanes,
+    errands: Errands,
+    /// what the platform says of the computer's view: read again as it changes
+    view_told: chan.Bell,
+    /// one read of the computer at a time, and one asked for while it runs
+    /// starts once it ends (`OneRead`)
+    one_read: OneRead,
+}
+
+/// How a runtime ended, and which.
+struct RuntimeEnded { name: str, how: Result<(), fragment.bridge.runtime.RuntimeError> }
+
+/// Everything the bridge runs beside its engine: what each `tokio::spawn`
+/// of the Rust's captured.
+enum Task {
+    AnswerHolds,
+    Simplex { it: fragment.bridge.simplex.run.Manager },
+    Runs { name: str, runtime: fragment.bridge.runtime.Runtime, io: fragment.bridge.runtime.RuntimeIo, commands: chan.Queue<fragment.bridge.runtime.Command>, events: chan.Queue<fragment.bridge.runtime.Event> },
+    Hears { serves: str, events: chan.Queue<fragment.bridge.runtime.Event> },
+    MarksAfterHolds,
+    RuntimeLane { n: u64 },
+    Keepalive,
+    Load,
+    Router,
+    Notices,
+    /// One look at a channel, or one read of it (`Cx.reads_once`).
+    Reads { key: (str, str, str), agent: fragment.bridge.runtime.Agent, reader: Reader, again: chan.Watch<u64>, look: bool, life: u64 },
+    Lists { agent: str },
+    /// A run of a fragment's lane: an errand (`Cx.errand`).
+    Lane { frag: str, lane: Lane },
+    LaneClock,
+    PoolWatch,
+    Reread,
+    /// An errand too.
+    ReadCut { agent: str, identity: str, frag: str, turn: str },
+}
+
+fn did(cx: Cx, move t: Task) needs { bridge.All } {
+    match move t {
+        .AnswerHolds => cx.answer_holds(),
+        .Simplex { it } => it.run(),
+        .Runs { name, runtime, io, commands, events } => {
+            let how = try runtime.run(move io)
+            // it takes no more, and says no more
+            commands.close()
+            commands.free()
+            events.close()
+            events.free()
+            let _ = cx.ended.update_if({ mut first => {
+                let is_first = first.is_none()
+                if is_first {
+                    first = .Some(RuntimeEnded { name: name.clone(), how: how.clone() })
+                }
+                is_first
+            } })
+        }
+        .Hears { serves, events } => {
+            cx.hears(serves, events)
+            events.free()
+        }
+        .MarksAfterHolds => cx.marks.after_holds(),
+        .RuntimeLane { n } => cx.runtime_lane(cx.runtimes[n]),
+        .Keepalive => keepalive(cx.api, cx.keep, cx.cfg.keepalive_ping, cx.stop),
+        .Load => fragment.bridge.load.watch({ it => cx.inbox.send(.Input(it.clone())) }, os.ms(fragment.bridge.limits.LOAD_SLICE_MS), cx.held, cx.cfg.saving, { => fragment.bridge.load.counters() }, cx.stop),
+        .Router => cx.routes(),
+        .Notices => cx.notices(),
+        .Reads { key, agent, reader, again, look, life } => {
+            cx.reads_once(key, agent, reader, again, look, life)
+            again.free()
+        }
+        .Lists { agent } => cx.lists(agent),
+        .Lane { frag, lane } => {
+            cx.work(frag, lane)
+            lane.free()
+            cx.errand_over()
+        }
+        .LaneClock => cx.lane_clock(),
+        .PoolWatch => cx.pool_watch(),
+        .Reread => {
+            cx.reread()
+            cx.one_read.over()
+        }
+        .ReadCut { agent, identity, frag, turn } => {
+            // a task of its own, bounded: no lane waits on it, its
+            // chat's claims only until it answers (engine.rs,
+            // `settling`), and one that does not read in time
+            // continues the turn
+            let waited = cut_waited(cx.api, frag, agent, identity, turn)
+            let _ = cx.inbox.send(.Input(.CutRead { turn, waited }))
+            cx.errand_over()
+        }
+    }
+}
+
+/// A task never begun, let go.
+fn undone(move t: Task) needs { bridge.All } {
+    match move t {
+        .Simplex { it } => it.free(),
+        .Runs { name, runtime, io, commands, events } => {
+            let _ = name
+            runtime.free()
+            io.free()
+            commands.free()
+            events.free()
+        }
+        .Hears { serves, events } => {
+            let _ = serves
+            events.free()
+        }
+        .Reads { key, agent, reader, again, look, life } => {
+            let _ = (key, agent, reader, look, life)
+            again.free()
+        }
+        .Lane { frag, lane } => {
+            let _ = frag
+            lane.free()
+        }
+        .AnswerHolds | .MarksAfterHolds | .Keepalive | .Load | .Router | .Notices | .Reread | .LaneClock | .PoolWatch => {}
+        .RuntimeLane { n } => { let _ = n }
+        .Lists { agent } => { let _ = agent }
+        .ReadCut { agent, identity, frag, turn } => { let _ = (agent, identity, frag, turn) }
+    }
+}
+
+/// A runtime's events, into the inbox, named by it.
+fn Cx.hears(me: Cx, serves: str, events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    // bounded by the runtime: ends when it closes its queue
+    while events.recv() is .Some(event) {
+        match event {
+            .Taken { turn } => me.marks.taken(turn, true),
+            .End { turn, .. } => me.marks.taken(turn, false),
+            _ => {}
+        }
+        if !me.inbox.send(.Input(.Runtime { runtime: serves.clone(), event: event.clone() })) {
+            return
+        }
+    }
+}
+
+/// The router told; it never waits on what tells it, so it is full only
+/// past a burst no platform sends; what is lost then is found again by the
+/// next read of the computer, or listing (`DISCOVER_EVERY_MS`).
+fn Cx.tell(me: Cx, move f: Follow) needs { bridge.All } {
+    if me.router.try_send(f) is .Err(.Full { .. }) {
+        fragment.bridge.log.event("follow.full", js.obj([("max", js.of(fragment.bridge.limits.INBOX_MAX))]))
+    }
+}
+
+/// All of it let go, its last task over.
+fn Cx.free(move me: Cx) needs { bridge.All } {
+    let Cx { api, stop, jobs, inbox, router, shared, keep, scratch, turn_files, quiet, held, runtimes_unquiet, gate, relaying, simplex, marks, open, runtimes, ended, names, lanes, errands, view_told, .. } = move me
+    jobs.free_with({ move t => undone(move t) })
+    errands.free()
+    lanes.free()
+    match move simplex {
+        .Some(h) => h.free(),
+        .None => {}
+    }
+    runtimes.drain_with({ move l => l.free() })
+    api.free()
+    stop.free()
+    inbox.free()
+    router.free()
+    shared.free()
+    keep.free()
+    scratch.free()
+    turn_files.free()
+    quiet.release()
+    held.free()
+    runtimes_unquiet.release()
+    gate.free()
+    relaying.free()
+    marks.free()
+    open.free()
+    ended.free()
+    let _ = names.into_inner()
+    view_told.free()
+}
+
+/// What the screen's page has of the bridge from the start.
+struct Page {
+    /// The agents it names; none until the bridge has read them.
+    agents: chan.Watch<Option<Vec<fragment.bridge.screen.Named>>>,
+    simplex: fragment.bridge.simplex.http.Simplex,
+    /// answers for the computer (answer.rs), each stepped as it comes, its
+    /// post told whether it was taken (`Effect::ComputerAnswered`)
+    answers: Option<chan.Queue<fragment.bridge.answer.Ask>>,
+}
+
+fn Page.free(move me: Page) needs { bridge.All } {
+    let Page { agents, simplex, answers } = move me
+    agents.free()
+    simplex.free()
+    match move answers {
+        .Some(q) => q.free_with({ move ask => ask.free() }),
+        .None => {}
+    }
+}
+
+fn screens(its: chan.Queue<fragment.bridge.screen.ScreenConfig>, page: Page, stop: chan.Watch<bool>) needs { bridge.All } {
+    match move its.recv() {
+        .Some(sc) => if (try fragment.bridge.screen.serve(move sc, page.agents, page.simplex, page.answers, stop)) is .Err(e) {
+            fragment.bridge.log.event("screen.failed", js.obj([("error", js.of("$e"))]))
+        },
+        .None => {}
+    }
+}
+
+fn unscreened(move sc: fragment.bridge.screen.ScreenConfig) needs { bridge.All } {
+    let fragment.bridge.screen.ScreenConfig { listener, .. } = move sc
+    listener.close()
+}
+
+/// Runs the bridge until `stop` turns true. `screen` is the screen's server
+/// (screen.rs), with its port; none: no screen. (The Rust has it in `Config`,
+/// its port behind an `Arc`: here a bound port has one owner, so it comes
+/// beside the configuration, which stays plain data.)
+pub fn run(cfg: Config, move runtimes: fragment.bridge.runtime.Runtimes, move screen: Option<fragment.bridge.screen.ScreenConfig>, stop: chan.Watch<bool>) needs { bridge.All } fails { BridgeError } {
+    // The screen's page answers from the start (a viewer's port wakes the
+    // computer, and waits for it); its sockets wait for the agents, which
+    // are told only past the restore gate, so no lease under `/data` is
+    // touched before the restore.
+    let page = Page { agents: chan.Watch.new<Option<Vec<fragment.bridge.screen.Named>>>(.None), simplex: fragment.bridge.simplex.http.Simplex.new(cfg.simplex.is_some()), answers: .Some(chan.Queue.new<fragment.bridge.answer.Ask>(16)) }
+    let its = chan.Queue.new<fragment.bridge.screen.ScreenConfig>(1)
+    match move screen {
+        .Some(sc) => if its.put(move sc) is .Some(back) { unscreened(move back) },
+        .None => {}
+    }
+    its.close()
+    let r: Result<(), BridgeError> = .Ok(())
+    scope {
+        let shows = fork { screens(its, page, stop) }
+        r = try gated(cfg, move runtimes, page, stop)
+        // the process ends with the bridge: so does its page
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move shows)
+    }
+    its.free_with({ move sc => unscreened(move sc) })
+    page.free()
+    if r is .Err(e) { fail e.clone() }
+}
+
+/// The bridge from its restore gate on.
+priv fn gated(cfg: Config, move runtimes: fragment.bridge.runtime.Runtimes, page: Page, stop: chan.Watch<bool>) needs { bridge.All } fails { BridgeError } {
+    if !restore_gate(cfg, stop) {
+        runtimes.free()
+        return
+    }
+    // its state's directory at once, and so `/data`, which on a first start
+    // the image makes (docs/computers.md, "Data and the restore gate"): a
+    // computer that has run no turn yet still has a `/data` to save, so its
+    // sleep saves rather than failing (and keeping it awake). Past the gate,
+    // never before: a restore swaps `/data` into place.
+    if (try files.create_dir_all(cfg.state_dir)) is .Err(e) {
+        runtimes.free()
+        fail BridgeError.Disk("${cfg.state_dir}: $e")
+    }
+    match move (try fragment.bridge.api.Api.new(cfg.api)) {
+        .Err(e) => {
+            runtimes.free()
+            fail BridgeError.Runtime("$e")
+        }
+        .Ok(api) => match move (try fragment.bridge.scratch.Scratch.new(cfg.media_dir, cfg.media_max_bytes)) {
+            .Err(e) => {
+                runtimes.free()
+                api.free()
+                fail BridgeError.Disk("${cfg.media_dir}: $e")
+            }
+            .Ok(scratch) => begun(cfg, move runtimes, page, stop, move api, move scratch)?,
+        },
+    }
+}
+
+/// Its tasks begun, and its engine run beside them until it ends: they end
+/// then, wherever they are, as the Rust's do with its runtime.
+priv fn begun(cfg: Config, move runtimes: fragment.bridge.runtime.Runtimes, page: Page, stop: chan.Watch<bool>, move api: fragment.bridge.api.Api, move scratch: fragment.bridge.scratch.Scratch) needs { bridge.All } fails { BridgeError } {
+    // a core a bridge before this one left running is gone before any hold is answered
+    if cfg.simplex is .Some(sc) {
+        fragment.bridge.simplex.run.kill_strays(sc)
+    }
+    let quiet = std.sync.Shared.new(std.sync.Atomic.new(true))
+    // SimpleX, when the image names its core: told of the computer at each
+    // read; it says which agents' links are bound (`relaying`), whose
+    // relayed records alone the engine honors, each with its SimpleX chat
+    // once found, which is its owner's phone. The sender lives as long as
+    // the bridge, so the engine's watch of it never ends on its own.
+    let relaying = chan.Watch.new<sorted.Map<str, Option<str>>>(sorted.Map.new())
+    let jobs = task.Jobs.new<Task>()
+    jobs.go(.AnswerHolds)
+    let simplex: Option<fragment.bridge.simplex.run.Handle> = if cfg.simplex is .Some(sc) {
+        let (handle, manager) = fragment.bridge.simplex.run.start(sc, api, quiet, cfg.hold, relaying, stop)
+        jobs.go(.Simplex { it: move manager })
+        page.simplex.give(handle.share())
+        .Some(move handle)
+    } else {
+        .None
+    }
+    let lanes = Vec.new_linear<RuntimeLane>()
+    for pair in runtimes.v0.view_linear() {
+        lanes.push_linear(RuntimeLane.new(pair.0, pair.1.memory()))
+    }
+    let held = chan.Watch.new(false)
+    let marks = Marks.new(held)
+    let cx = Cx {
+        cfg: cfg.clone(),
+        api: move api,
+        stop: stop.share(),
+        jobs: move jobs,
+        inbox: chan.Queue.new<Msg>(fragment.bridge.limits.INBOX_MAX),
+        router: chan.Queue.new<Follow>(fragment.bridge.limits.INBOX_MAX),
+        shared: Shared.new(),
+        keep: chan.Watch.new(false),
+        scratch: move scratch,
+        turn_files: TurnFiles.new(),
+        claims_in_flight: std.sync.Atomic.new(0u64),
+        quiet: move quiet,
+        held: move held,
+        runtimes_unquiet: std.sync.Shared.new(std.sync.Atomic.new(0u64)),
+        gate: fragment.bridge.store.Gate.new(true),
+        relaying: move relaying,
+        simplex: move simplex,
+        marks: move marks,
+        open: Held.new(),
+        runtimes: move lanes,
+        ended: chan.Watch.new<Option<RuntimeEnded>>(.None),
+        names: std.sync.Mutex.new(sorted.Map.new()),
+        lanes: Lanes.new(),
+        errands: Errands.new(),
+        view_told: chan.Bell.new(),
+        one_read: OneRead.new(),
+    }
+    let r: Result<(), BridgeError> = .Ok(())
+    scope {
+        let work = fork { works(cx) }
+        r = try cx.lives(move runtimes, page)
+        std.tasks.scope_token().cancel()
+        std.tasks.Task.join_ok(move work)
+    }
+    cx.free()
+    if r is .Err(e) { fail e.clone() }
+}
+
+fn works(cx: Cx) needs { bridge.All } {
+    cx.jobs.run({ move t => did(cx, move t) })
+}

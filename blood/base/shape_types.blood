@@ -1,0 +1,263 @@
+/// `shape.Serde` of what types are made of.
+namespace shape
+
+impl Serde for str {
+    fn write_json(x: str, mut w: Writer) { w.str(x) }
+    fn read_json(mut r: Reader) -> str { r.str() }
+}
+
+impl Serde for bool {
+    @inline(never)
+    fn write_json(x: bool, mut w: Writer) { w.word(if x { "true" } else { "false" }, !x) }
+    fn read_json(mut r: Reader) -> bool { r.bool() }
+}
+
+@inline(never)
+fn Writer.unsigned(mut w: Writer, x: u64) {
+    if w.start(x == 0) { std.text.push_u64(mut w.out, x) }
+}
+
+@inline(never)
+fn Writer.signed(mut w: Writer, x: i64) {
+    if w.start(x == 0) { std.text.push_i64(mut w.out, x) }
+}
+
+impl Serde for u8 {
+    fn write_json(x: u8, mut w: Writer) { w.unsigned(x.to_u64()) }
+    fn read_json(mut r: Reader) -> u8 { r.unsigned(255, "u8").to_u8() }
+}
+
+impl Serde for u16 {
+    fn write_json(x: u16, mut w: Writer) { w.unsigned(x.to_u64()) }
+    fn read_json(mut r: Reader) -> u16 { r.unsigned(65_535, "u16").to_u16() }
+}
+
+impl Serde for u32 {
+    fn write_json(x: u32, mut w: Writer) { w.unsigned(x.to_u64()) }
+    fn read_json(mut r: Reader) -> u32 { r.unsigned(4_294_967_295, "u32").to_u32() }
+}
+
+impl Serde for u64 {
+    fn write_json(x: u64, mut w: Writer) { w.unsigned(x) }
+    fn read_json(mut r: Reader) -> u64 { r.unsigned(18_446_744_073_709_551_615, "u64") }
+}
+
+impl Serde for i8 {
+    fn write_json(x: i8, mut w: Writer) { w.signed(x.to_i64()) }
+    fn read_json(mut r: Reader) -> i8 { r.signed(127, "i8").to_i8() }
+}
+
+impl Serde for i16 {
+    fn write_json(x: i16, mut w: Writer) { w.signed(x.to_i64()) }
+    fn read_json(mut r: Reader) -> i16 { r.signed(32_767, "i16").to_i16() }
+}
+
+impl Serde for i32 {
+    fn write_json(x: i32, mut w: Writer) { w.signed(x.to_i64()) }
+    fn read_json(mut r: Reader) -> i32 { r.signed(2_147_483_647, "i32").to_i32() }
+}
+
+impl Serde for i64 {
+    fn write_json(x: i64, mut w: Writer) { w.signed(x) }
+    fn read_json(mut r: Reader) -> i64 { r.signed(9_223_372_036_854_775_807, "i64") }
+}
+
+impl Serde for f64 {
+    @inline(never)
+    fn write_json(x: f64, mut w: Writer) { w.word(std.json.encode(x), x == 0.0) }
+    fn read_json(mut r: Reader) -> f64 { r.double("f64") }
+}
+
+/// Any value, as serde_json's `Value` holds it (`Reader.value`).
+impl Serde for std.json.Value {
+    @inline(never)
+    fn write_json(x: std.json.Value, mut w: Writer) { w.word(x.encode(), x.is_null()) }
+    fn read_json(mut r: Reader) -> std.json.Value { r.value() }
+}
+
+impl Serde for js.Raw {
+    fn write_json(x: js.Raw, mut w: Writer) { w.raw(x.text) }
+    fn read_json(mut r: Reader) -> js.Raw { js.Raw { text: r.raw() } }
+}
+
+impl<T: Serde> Serde for Option<T> {
+    fn write_json(x: Option<T>, mut w: Writer) {
+        match x {
+            .Some(v) => {
+                w.some()
+                v.write_json(mut w)
+            }
+            .None => w.unit(),
+        }
+    }
+    fn read_json(mut r: Reader) -> Option<T> {
+        if r.is_none() { .None } else { .Some(Serde.read_json<T>(mut r)) }
+    }
+}
+
+impl<T: Serde> Serde for Vec<T> {
+    fn write_json(x: Vec<T>, mut w: Writer) {
+        if !w.list(x.is_empty()) { return }
+        for i in 0..x.len() { x[i].write_json(mut w) }
+        w.close()
+    }
+    fn read_json(mut r: Reader) -> Vec<T> {
+        let all: Vec<T> = []
+        r.list()
+        while r.more() { all.push(Serde.read_json<T>(mut r)) }
+        r.close()
+        all
+    }
+}
+
+impl<T: Serde> Serde for std.Map<str, T> {
+    fn write_json(x: std.Map<str, T>, mut w: Writer) {
+        if !w.map(x.len() == 0) { return }
+        let (keys, values) = (x.keys_view(), x.values_view())
+        for i in 0..keys.len {
+            w.str(keys[i])
+            values[i].write_json(mut w)
+        }
+        w.close()
+    }
+    fn read_json(mut r: Reader) -> std.Map<str, T> {
+        let all: std.Map<str, T> = std.Map.new()
+        r.map()
+        while r.more() {
+            let key = r.key()
+            let _ = all.insert(key, Serde.read_json<T>(mut r))
+        }
+        r.close()
+        all
+    }
+}
+
+impl<K: sorted.Key + Ord, V: Serde> Serde for sorted.Map<K, V> {
+    fn write_json(x: sorted.Map<K, V>, mut w: Writer) {
+        if !w.map(x.is_empty()) { return }
+        for e in x.entries_view() {
+            w.str(e.0.spell())
+            e.1.write_json(mut w)
+        }
+        w.close()
+    }
+    fn read_json(mut r: Reader) -> sorted.Map<K, V> {
+        let all: sorted.Map<K, V> = sorted.Map.new<K, V>()
+        r.map()
+        while r.more() {
+            let name = r.key()
+            let key: Option<K> = sorted.Key.read(name)
+            if key is .None { r.refuse("a key that is none: `$name`") }
+            let value = Serde.read_json<V>(mut r)
+            if key is .Some(k) { let _ = all.insert(k, value) }
+        }
+        r.close()
+        all
+    }
+}
+
+impl<T: Ord + Serde> Serde for sorted.Set<T> {
+    fn write_json(x: sorted.Set<T>, mut w: Writer) {
+        if !w.list(x.is_empty()) { return }
+        for e in x.items_view() { e.write_json(mut w) }
+        w.close()
+    }
+    fn read_json(mut r: Reader) -> sorted.Set<T> { sorted.Set.of(Serde.read_json<Vec<T>>(mut r)) }
+}
+
+impl<A: Serde, B: Serde> Serde for (A, B) {
+    fn write_json(x: (A, B), mut w: Writer) {
+        w.tuple()
+        x.0.write_json(mut w)
+        x.1.write_json(mut w)
+        w.close()
+    }
+    fn read_json(mut r: Reader) -> (A, B) {
+        r.tuple(2, "a tuple of size 2")
+        let pair = (Serde.read_json<A>(mut r), Serde.read_json<B>(mut r))
+        r.close()
+        pair
+    }
+}
+
+impl<A: Serde, B: Serde, C: Serde> Serde for (A, B, C) {
+    fn write_json(x: (A, B, C), mut w: Writer) {
+        w.tuple()
+        x.0.write_json(mut w)
+        x.1.write_json(mut w)
+        x.2.write_json(mut w)
+        w.close()
+    }
+    fn read_json(mut r: Reader) -> (A, B, C) {
+        r.tuple(3, "a tuple of size 3")
+        let three = (Serde.read_json<A>(mut r), Serde.read_json<B>(mut r), Serde.read_json<C>(mut r))
+        r.close()
+        three
+    }
+}
+
+const RESULT: str = "Result:Ok,Err"
+
+/// `{"Ok": …}` or `{"Err": …}`.
+impl<T: Serde, E: Serde> Serde for Result<T, E> {
+    fn write_json(x: Result<T, E>, mut w: Writer) {
+        match x {
+            .Ok(v) => {
+                w.held(RESULT, 0)
+                v.write_json(mut w)
+            }
+            .Err(e) => {
+                w.held(RESULT, 1)
+                e.write_json(mut w)
+            }
+        }
+        w.close()
+    }
+    fn read_json(mut r: Reader) -> Result<T, E> {
+        let i = r.variant(RESULT)
+        r.full("newtype variant")
+        let read: Result<T, E> = if i == 1 { .Err(Serde.read_json<E>(mut r)) } else { .Ok(Serde.read_json<T>(mut r)) }
+        r.close()
+        read
+    }
+}
+
+/// `N` of them, as serde's `[T; N]`.
+fn Reader.array(mut r: Reader, n: u64) { r.tuple(n, "an array of length $n") }
+
+fn Writer.items<T: Serde>(mut w: Writer, x: [T]) {
+    w.tuple()
+    for i in 0..x.len() { x[i].write_json(mut w) }
+    w.close()
+}
+
+impl Serde for [str; 1] {
+    fn write_json(x: [str; 1], mut w: Writer) { w.items(x[..]) }
+    fn read_json(mut r: Reader) -> [str; 1] {
+        r.array(1)
+        let all = [r.str()]
+        r.close()
+        all
+    }
+}
+
+impl Serde for [str; 2] {
+    fn write_json(x: [str; 2], mut w: Writer) { w.items(x[..]) }
+    fn read_json(mut r: Reader) -> [str; 2] {
+        r.array(2)
+        let all = [r.str(), r.str()]
+        r.close()
+        all
+    }
+}
+
+impl Serde for [u8; 32] {
+    fn write_json(x: [u8; 32], mut w: Writer) { w.items(x[..]) }
+    fn read_json(mut r: Reader) -> [u8; 32] {
+        r.array(32)
+        let all = [0u8; 32]
+        for i in 0..32 { all[i] = Serde.read_json<u8>(mut r) }
+        r.close()
+        all
+    }
+}

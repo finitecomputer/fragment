@@ -1,0 +1,48 @@
+/// A released CLI warns once, on stderr, only when production advertises
+/// a newer published CLI for its inputs. Platform commits are independent;
+/// missing headers, local builds and other hosts are silent. No extra call.
+namespace fragment.cli.notice
+
+/// The release this build is, which the release's build names (Rust's
+/// `option_env!("FRAGMENT_CLI_VERSION")`): a local build is none.
+priv const RELEASED_VERSION: Option<str> = .None
+
+priv fn newer(host: Option<str>, own: Option<str>, available: Option<str>) -> bool {
+    host == .Some(base.cut_start(fragment.cli.DEFAULT_HOST, "https://"))
+        && released(own) is .Some(own) && released(available) is .Some(available) && later(available, own)
+}
+
+priv fn released(version: Option<str>) -> Option<[u64; 3]> {
+    match version {
+        .Some(v) => fragment.core.release.cli_version(v),
+        .None => .None,
+    }
+}
+
+/// `a > b`, their first number that differs deciding.
+priv fn later(a: [u64; 3], b: [u64; 3]) -> bool {
+    for i in 0..3 {
+        if a[i] != b[i] {
+            return a[i] > b[i]
+        }
+    }
+    false
+}
+
+/// SKILL.md's install, from the exact release the notice names: the
+/// platform's `/cli/` answers its own advertised one, and this names it.
+priv fn install(version: str) -> str {
+    let platform = "${fragment.templates.PLATFORM_BLANK}/cli/"
+    (fragment.cli.SKILL.lines().find({ l => l.contains(platform) }) ?? "see https://finite.chat/llms.txt").trim()
+        .replace(platform, "${fragment.core.release.CLI_DOWNLOADS}v$version/")
+}
+
+/// Each answer's host and `x-fragment-cli`, as it arrives. The header
+/// names a release already published and verified before this deploy.
+pub fn heard(host: Option<str>, available: Option<str>) needs { fcli.All } {
+    if newer(host, RELEASED_VERSION, available) && !fcli.look({ s => s.said.swap(true, .AcqRel) }) {
+        let version = base.must(available.clone(), "newer requires a version")
+        os.warn("fragment: CLI $version matching ${fragment.cli.DEFAULT_HOST} is out; update it with:\n  ${install(version)}")
+    }
+}
+

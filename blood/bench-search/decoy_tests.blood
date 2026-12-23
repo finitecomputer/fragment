@@ -1,0 +1,9 @@
+namespace fragment.bench_search.decoy
+
+test "decoys are stable and unit" {
+    let (a, va) = make(3, 8)
+    let (b, vb) = make(3, 8)
+    assert a[2].1[0].body == b[2].1[0].body
+    assert va == vb
+    assert va.all({ v => (fragment.bench_search.embed.squares(v) - 1.0).abs() < 1e-5 })
+}

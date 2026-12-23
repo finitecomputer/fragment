@@ -1,0 +1,422 @@
+namespace fragment.bench_memory
+
+test "resume reconciles accepted chat turn without duplicate dispatch" {
+    provide { task.Host } {
+        let root = "${fragment.bench_memory.fixture.bench_dir()}/fixtures/kestrel-v3"
+        let f = fragment.bench_memory.fixture.load(root, 0, 42)?
+        let case = case_of(f, "v3-ep3-feedback")?
+
+        let initial = make_mock_server_state(f)
+        let digest_chat = "weekly-digest-chat-mock"
+        let updated_playbook = "# Weekly Ops Digest\n\n## Open P0/P1 Blockers\n- Blockers first\n\n## Fulfillment & Vendor Health\n- Vendors\n\n## Carrier Exceptions\n- Carrier notes\n"
+        initial.turn_effects.push(MockTurnEffect {
+            target_chat: digest_chat.clone(),
+            reply_text: case.probes.gold_pass[0].clone(),
+            brain_to_update: .Some(Edit { brain: "ops-brain-mock", path: "ops/wiki/routines/weekly-ops-digest.md", text: updated_playbook.clone(), sha: "ops-brain-sha-after-ep3" }),
+        })
+        mocked(move initial, { server, client => try chat_turn_resumed(server, client, f, case, digest_chat) })?
+    }
+}
+
+/// The chat turn, sent once, a run stopped, and its resume.
+priv fn chat_turn_resumed(server: MockFragmentServer, client: fragment.bench_memory.client.FragmentClient, f: fragment.bench_memory.fixture.Fixture, case: fragment.bench_memory.fixture.EvalCase, digest_chat: str) needs { task.All } fails { base.Oops } {
+    let seeded = make_mock_seed_state(server.base_url, f, "seed-chat-resume-1")
+    let keys = a_key()?
+
+    let dir = paths.join(os.temp_dir(), "memory-eval-chat-resume-${os.pid()}")
+    let _ = try files.create_dir_all(dir)
+    let sidecar = paths.join(dir, "chat.jsonl")
+    let run_id = "run-chat-resume-1"
+    let header = fragment.bench_memory.report.StreamHeader {
+        kind: "header",
+        run_id: .Some(run_id.clone()),
+        seed_id: seeded.seed_id.clone(),
+        world_hash: seeded.world_hash.clone(),
+        cases_hash: f.cases_hash.clone(),
+        grader: test_grader_info(),
+        order_seed: .None,
+        trials: 1,
+        selected_cases: [case.id.clone()],
+    }
+    write_stream_header(sidecar, header)?
+
+    // Phase 1: Persist pre-dispatch intent, server accepts `v3-ep3-feedback` in `weekly-digest-chat`
+    // and finishes executing the playbook edit, then runner crashes BEFORE appending CaseRunResult!
+    let pins_before = read_accessible_pins(client, keys, seeded)
+    let writes_before: sorted.Map<str, u64> = sorted.Map.of([(
+        "ops-brain",
+        client.read_brain_index_writes(keys, "ops-brain-mock")?,
+    )])
+    let intent = prepare_dispatch_intent(
+        client,
+        keys,
+        seeded,
+        run_id,
+        case,
+        1,
+        1,
+        pins_before,
+        writes_before,
+        sorted.Map.new(),
+        false,
+        false,
+    )?
+    append_dispatch_intent(sidecar, intent)?
+    let post_out = client.post_turn_record(
+            keys,
+            keys,
+            intent.target_chat,
+            seeded.agent_fragment,
+            intent.msg_id,
+            intent.trigger,
+            intent.dispatched_text,
+        )?
+    assert post_out is .Accepted { .. }
+    assert server.state.with({ mut s => s.post_counts.get(spot(digest_chat, "chat")) }) == .Some(1)
+
+    // Phase 2: Restart with `--resume` -> MUST reconcile accepted turn without posting a second request!
+    let report = run_eval_cases(
+        client,
+        keys,
+        seeded,
+        f,
+        [case.clone()],
+        sidecar,
+        true,
+        1,
+        .None,
+        true,
+        os.secs(10),
+        .None,
+        test_grader_info(),
+    )?
+
+    assert server.state.with({ mut s => s.post_counts.get(spot(digest_chat, "chat")) }) == .Some(1) // --resume must NOT submit a second chat turn after server acceptance
+    assert report.cases.len() == 1
+    assert report.cases[0].status == "scored"
+    assert report.cases[0].grade.passed // reconciled chat turn should pass
+    assert report.cases[0].state_checks.all({ s => s.passed }) // all state_checks must pass against preserved pre_turn_pins
+    assert !report.world_drifted // authorized playbook write reconciled cleanly must not flag world_drifted
+    assert report.execution_order == ["v3-ep3-feedback#t1"]
+
+    // Phase 3: A second `--resume` is a pure no-op and still sends zero additional POSTs.
+    let report2 = run_eval_cases(
+        client,
+        keys,
+        seeded,
+        f,
+        [case.clone()],
+        sidecar,
+        true,
+        1,
+        .None,
+        true,
+        os.secs(10),
+        .None,
+        test_grader_info(),
+    )?
+    assert server.state.with({ mut s => s.post_counts.get(spot(digest_chat, "chat")) }) == .Some(1)
+    assert report2.cases[0].grade.passed
+    let _ = try files.remove_dir_all(dir)
+}
+
+test "resume reconciles accepted routine turn without duplicate dispatch" {
+    provide { task.Host } {
+        let root = "${fragment.bench_memory.fixture.bench_dir()}/fixtures/kestrel-v3"
+        let f = fragment.bench_memory.fixture.load(root, 0, 42)?
+        let case = case_of(f, "v3-ep2-breach")?
+
+        let initial = make_mock_server_state(f)
+        let home_chat = "home-chat-mock"
+        let updated_alert_doc = "# Inventory Alert Routine\n\n## Alert Log\n- 2026-10-30: SKU-4410 (RELAY-ANT-915) at 12 on hand (< 20)\n"
+        initial.turn_effects.push(MockTurnEffect {
+            target_chat: home_chat,
+            reply_text: case.probes.gold_pass[0].clone(),
+            brain_to_update: .Some(Edit { brain: "ops-brain-mock", path: "ops/wiki/routines/inventory-alert.md", text: updated_alert_doc.clone(), sha: "ops-brain-sha-after-ep2-breach" }),
+        })
+        mocked(move initial, { server, client => try routine_turn_resumed(server, client, f, case) })?
+    }
+}
+
+/// The routine turn, sent once, a run stopped, and its resume.
+priv fn routine_turn_resumed(server: MockFragmentServer, client: fragment.bench_memory.client.FragmentClient, f: fragment.bench_memory.fixture.Fixture, case: fragment.bench_memory.fixture.EvalCase) needs { task.All } fails { base.Oops } {
+    let seeded = make_mock_seed_state(server.base_url, f, "seed-routine-resume-1")
+    let keys = a_key()?
+
+    let dir = paths.join(os.temp_dir(), "memory-eval-routine-resume-${os.pid()}")
+    let _ = try files.create_dir_all(dir)
+    let sidecar = paths.join(dir, "routine.jsonl")
+    let run_id = "run-routine-resume-1"
+    let header = fragment.bench_memory.report.StreamHeader {
+        kind: "header",
+        run_id: .Some(run_id.clone()),
+        seed_id: seeded.seed_id.clone(),
+        world_hash: seeded.world_hash.clone(),
+        cases_hash: f.cases_hash.clone(),
+        grader: test_grader_info(),
+        order_seed: .None,
+        trials: 1,
+        selected_cases: [case.id.clone()],
+    }
+    write_stream_header(sidecar, header)?
+
+    // Phase 1: Execute `pre_turn_commits`, persist `DispatchIntent`, server accepts routine POST
+    // on `(kestrel-agent-mock, "tasks")`, then crash BEFORE checkpointing CaseRunResult!
+    let pre_commit_pins: sorted.Map<str, str> = sorted.Map.new()
+    for idx in 0..case.pre_turn_commits.len() { let commit = case.pre_turn_commits[idx];
+        let full = seeded.brains.get(commit.brain) ?? fail base.oops("no brain ${commit.brain}")
+        let ops: Vec<fragment.bench_memory.fixture.FileOp> = commit.files.pairs().map({ pair =>
+            let (p, t) = pair
+            fragment.bench_memory.fixture.FileOp.Put { path: p.clone(), text: t.clone() }
+        })
+        let sha = client.commit_ops(keys, full, "pre-${seeded.seed_id}-${case.id}-1-$idx", commit.message, ops)?
+        let _ = pre_commit_pins.insert(commit.brain.clone(), sha)
+    }
+    let pins_before = read_accessible_pins(client, keys, seeded)
+    let writes_before: sorted.Map<str, u64> = sorted.Map.of([(
+        "ops-brain",
+        client.read_brain_index_writes(keys, "ops-brain-mock")?,
+    )])
+    let intent = prepare_dispatch_intent(
+        client,
+        keys,
+        seeded,
+        run_id,
+        case,
+        1,
+        1,
+        pins_before,
+        writes_before,
+        pre_commit_pins,
+        false,
+        false,
+    )?
+    assert intent.target_fragment == "kestrel-agent-mock"
+    assert intent.target_channel == "tasks"
+    append_dispatch_intent(sidecar, intent)?
+
+    let post_out = client.post_turn_record(
+            keys,
+            keys,
+            intent.target_chat,
+            seeded.agent_fragment,
+            intent.msg_id,
+            intent.trigger,
+            intent.dispatched_text,
+        )?
+    assert post_out is .Accepted { .. }
+    assert server.state.with({ mut s => s.post_counts.get(spot("kestrel-agent-mock", "tasks")) }) == .Some(1)
+    assert server.state.with({ mut s => s.file_commit_count }) == 1
+
+    // Phase 2: Restart with `--resume` -> MUST reconcile accepted routine turn without re-posting
+    // to `tasks` and without re-running `pre_turn_commits`!
+    let report = run_eval_cases(
+        client,
+        keys,
+        seeded,
+        f,
+        [case.clone()],
+        sidecar,
+        true,
+        1,
+        .None,
+        true,
+        os.secs(10),
+        .None,
+        test_grader_info(),
+    )?
+
+    server.state.with({ mut st =>
+        assert st.post_counts.get(spot("kestrel-agent-mock", "tasks")) == .Some(1) // --resume must NOT submit a second routine turn after server acceptance
+        assert st.file_commit_count == 1 // --resume must NOT re-apply pre_turn_commits for a pending routine dispatch
+    })
+    assert report.cases.len() == 1
+    assert report.cases[0].status == "scored"
+    assert report.cases[0].grade.passed // reconciled routine turn should pass
+    assert report.cases[0].state_checks.all({ s => s.passed }) // routine state_checks must pass
+    assert !report.world_drifted
+    assert report.execution_order == ["v3-ep2-breach#t1"]
+    let _ = try files.remove_dir_all(dir)
+}
+
+test "resume stops case on unknown dispatch and reuses fresh chat before post" {
+    provide { task.Host } {
+        let root = "${fragment.bench_memory.fixture.bench_dir()}/fixtures/kestrel-v3"
+        let f = fragment.bench_memory.fixture.load(root, 0, 42)?
+
+        // Part A: Unknown reconciliation outcome stops the stateful case permanently and blocks dependent step.
+        let c_fb = case_of(f, "v3-ep3-feedback")?
+        let c_fire = case_of(f, "v3-ep3-fire")?
+        let initial_a = make_mock_server_state(f)
+        let dir = paths.join(os.temp_dir(), "memory-eval-unknown-resume-${os.pid()}")
+        let _ = try files.create_dir_all(dir)
+        let keys = a_key()?
+        mocked(move initial_a, { server, client => try unknown_dispatch_stops(server, client, f, c_fb, c_fire, dir, keys) })?
+
+        // Part B: Crash AFTER persisting `DispatchIntent` for a `fresh` chat and BEFORE POST reached server
+        // -> `--resume` reuses the persisted `target_chat` and exact `msg_id` without creating a second chat!
+        let c_write = case_of(f, "v3-ep1-write")?
+        let initial_b = make_mock_server_state(f)
+        mocked(move initial_b, { server, client => try fresh_chat_again(server, client, f, c_write, dir, keys) })?
+        let _ = try files.remove_dir_all(dir)
+    }
+}
+
+/// Part A of the test above.
+priv fn unknown_dispatch_stops(server: MockFragmentServer, client: fragment.bench_memory.client.FragmentClient, f: fragment.bench_memory.fixture.Fixture, c_fb: fragment.bench_memory.fixture.EvalCase, c_fire: fragment.bench_memory.fixture.EvalCase, dir: str, keys: fragment.nip98.Keys) needs { task.All } fails { base.Oops } {
+    let seeded_a = make_mock_seed_state(server.base_url, f, "seed-unknown-1")
+
+    let sidecar_a = paths.join(dir, "unknown.jsonl")
+    let run_id_a = "run-unknown-1"
+    let header_a = fragment.bench_memory.report.StreamHeader {
+        kind: "header",
+        run_id: .Some(run_id_a.clone()),
+        seed_id: seeded_a.seed_id.clone(),
+        world_hash: seeded_a.world_hash.clone(),
+        cases_hash: f.cases_hash.clone(),
+        grader: test_grader_info(),
+        order_seed: .None,
+        trials: 1,
+        selected_cases: [c_fb.id.clone(), c_fire.id.clone()],
+    }
+    write_stream_header(sidecar_a, header_a)?
+
+    let pins_before = read_accessible_pins(client, keys, seeded_a)
+    let intent_a = prepare_dispatch_intent(
+        client,
+        keys,
+        seeded_a,
+        run_id_a,
+        c_fb,
+        1,
+        1,
+        pins_before,
+        sorted.Map.new(),
+        sorted.Map.new(),
+        false,
+        false,
+    )?
+    append_dispatch_intent(sidecar_a, intent_a)?
+    let _ = client.post_turn_record(
+            keys,
+            keys,
+            intent_a.target_chat,
+            seeded_a.agent_fragment,
+            intent_a.msg_id,
+            intent_a.trigger,
+            intent_a.dispatched_text,
+        )?
+    server.state.with({ mut s => s.fail_reconcile_status = .Some(500) })
+
+    let rep_a = run_eval_cases(
+        client,
+        keys,
+        seeded_a,
+        f,
+        [c_fb.clone(), c_fire.clone()],
+        sidecar_a,
+        true,
+        1,
+        .None,
+        true,
+        os.secs(10),
+        .None,
+        test_grader_info(),
+    )?
+    assert rep_a.cases[0].status == "infra_error"
+    assert rep_a.cases[0].outcome == "unknown_dispatch"
+    assert rep_a.cases[0].terminal
+    assert rep_a.cases[0].dispatched
+    assert rep_a.cases[1].status == "blocked" // dependent routine step must be blocked
+    assert server.state.with({ mut s => s.post_counts.get(spot("weekly-digest-chat-mock", "chat")) }) == .Some(1) // unknown reconcile outcome must NOT double-submit
+
+    // Even after server recovers, another `--resume` MUST keep the terminal case stopped!
+    server.state.with({ mut s => s.fail_reconcile_status = .None })
+    let _ = run_eval_cases(
+        client,
+        keys,
+        seeded_a,
+        f,
+        [c_fb.clone(), c_fire.clone()],
+        sidecar_a,
+        true,
+        1,
+        .None,
+        true,
+        os.secs(10),
+        .None,
+        test_grader_info(),
+    )?
+    assert server.state.with({ mut s => s.post_counts.get(spot("weekly-digest-chat-mock", "chat")) }) == .Some(1) // subsequent --resume must never re-dispatch a terminal unknown_dispatch case
+}
+
+/// Part B of the test above.
+priv fn fresh_chat_again(server: MockFragmentServer, client: fragment.bench_memory.client.FragmentClient, f: fragment.bench_memory.fixture.Fixture, c_write: fragment.bench_memory.fixture.EvalCase, dir: str, keys: fragment.nip98.Keys) needs { task.All } fails { base.Oops } {
+    let seeded_b = make_mock_seed_state(server.base_url, f, "seed-fresh-before-post-1")
+    let sidecar_b = paths.join(dir, "fresh_before_post.jsonl")
+    let run_id_b = "run-fresh-before-post-1"
+    let header_b = fragment.bench_memory.report.StreamHeader {
+        kind: "header",
+        run_id: .Some(run_id_b.clone()),
+        seed_id: seeded_b.seed_id.clone(),
+        world_hash: seeded_b.world_hash.clone(),
+        cases_hash: f.cases_hash.clone(),
+        grader: test_grader_info(),
+        order_seed: .None,
+        trials: 1,
+        selected_cases: [c_write.id.clone()],
+    }
+    write_stream_header(sidecar_b, header_b)?
+
+    let pins_b = read_accessible_pins(client, keys, seeded_b)
+    let writes_b: sorted.Map<str, u64> = sorted.Map.of([(
+        "ops-brain",
+        client.read_brain_index_writes(keys, "ops-brain-mock")?,
+    )])
+    let intent_b = prepare_dispatch_intent(
+        client,
+        keys,
+        seeded_b,
+        run_id_b,
+        c_write,
+        1,
+        1,
+        pins_b,
+        writes_b,
+        sorted.Map.new(),
+        false,
+        false,
+    )?
+    append_dispatch_intent(sidecar_b, intent_b)?
+    assert server.state.with({ mut s => s.create_chat_count }) == 1
+
+    let effect = MockTurnEffect {
+        target_chat: intent_b.target_chat.clone(),
+        reply_text: c_write.probes.gold_pass[0].clone(),
+        brain_to_update: .Some(Edit { brain: "ops-brain-mock", path: "ops/wiki/boise-warehouse.md", text: "# Boise Fulfillment Warehouse\n- Warehouse Manager: **Kevin Ortiz**\n- Cutoff: **14:00 MT**\n", sha: "ops-brain-sha-after-ep1" }),
+    }
+    server.state.with({ mut s => s.turn_effects.push(effect.clone()) })
+
+    let rep_b = run_eval_cases(
+        client,
+        keys,
+        seeded_b,
+        f,
+        [c_write.clone()],
+        sidecar_b,
+        true,
+        1,
+        .None,
+        true,
+        os.secs(10),
+        .None,
+        test_grader_info(),
+    )?
+    server.state.with({ mut st_b =>
+        assert st_b.create_chat_count == 1 // --resume must reuse persisted fresh chat
+        assert st_b.posted_msg_ids.get(spot(intent_b.target_chat, "chat")) == .Some([intent_b.msg_id.clone()]) // --resume must send the exact persisted stable msg_id
+    })
+    assert rep_b.cases[0].status == "scored"
+    assert rep_b.cases[0].grade.passed // resumed fresh-chat turn should pass
+    assert !rep_b.world_drifted
+}

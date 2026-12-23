@@ -1,0 +1,43 @@
+namespace js
+
+@derive(Eq, Show)
+enum Way { Idle, Error(str), Many(Vec<i64>) }
+
+impl std.Json for Way {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Idle => js.name("idle", mut out, mut at),
+            .Error(why) => js.held("error", why, mut out, mut at),
+            .Many(ns) => js.held("many", ns, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Way.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = js.variant(bytes, mut at, depth)?
+        match v.name {
+            "idle" => {
+                v.bare()?
+                Way.Idle
+            }
+            "error" => Way.Error(v.value()?),
+            "many" => Way.Many(v.value()?),
+            _ => fail v.unknown(),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a way")
+    }
+}
+
+test "an enum's variants are written and read as serde's" {
+    let ways: Vec<Way> = [Way.Idle, Way.Error("w\"hy"), Way.Many([1, -2])]
+    let text = std.json.encode(ways)
+    assert text == "[\"idle\",{\"error\":\"w\\\"hy\"},{\"many\":[1,-2]}]"
+    assert std.json.decode<Vec<Way>>(text)? == ways
+    assert std.json.decode<Way>(" { \"idle\" : null } ")? == Way.Idle
+    for bad in ["\"error\"", "{\"idle\":1}", "\"gone\"", "{\"gone\":1}", "{}", "{\"error\":\"a\",\"idle\":null}", "{\"error\":1}", "7"] {
+        assert (try std.json.decode<Way>(bad)).is_err() // {bad}
+    }
+}

@@ -1,0 +1,18 @@
+/// What of a file is reckoned without its runtime: `blood test cell -k "files:"`.
+namespace fragment.cell.files
+
+test "files: content is text where it is UTF-8, base64 where it is not" {
+    assert shape.text(content_json(std.bytes.of_str("é"))) == r#"{"text":"é"}"#
+    assert shape.text(content_json([0xffu8, 0x00])) == r#"{"base64":"/wA="}"#
+    assert content_of(js.parse(r#"{"path":"a","text":"hi"}"#)?)? == std.bytes.of_str("hi")
+    assert content_of(js.parse(r#"{"base64":"/wA="}"#)?)? == [0xffu8, 0x00]
+    for bad in ["7", "{}", r#"{"path":"a"}"#] {
+        assert (try content_of(js.parse(bad)?)) is .Err(e) && "$e" == "a file's content is text or base64"
+    }
+}
+
+test "files: a conflict names a blob by its first twelve characters" {
+    assert describe(.None) == "absent" && describe(.Some("0123456789abcdef")) == "blob 0123456789ab" && describe(.Some("short")) == "blob short"
+    let (name, email) = author("anon:x")
+    assert name == "anon:x" && email == "anon:x@fragment.invalid"
+}

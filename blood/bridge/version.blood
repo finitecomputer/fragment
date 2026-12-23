@@ -1,0 +1,5 @@
+/// What Rust reads from its crate as it is built.
+namespace fragment.bridge
+
+/// `env!("CARGO_PKG_VERSION")`: the version of images/bridge/Cargo.toml.
+pub const VERSION: str = "0.1.0"

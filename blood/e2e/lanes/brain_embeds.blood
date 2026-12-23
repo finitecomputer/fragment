@@ -1,0 +1,5 @@
+/// The files `crates/e2e/src/lanes/brain.rs` includes. Written by e2e/tools/embeds.py.
+namespace fragment.e2e.lanes.brain
+
+// crates/e2e/fixtures/hostile-note.md
+priv const EMBED_HOSTILE_NOTE_MD: [u8; 401] = b"# A hostile note\n\n<img src=x onerror=\"window.__ran = 'img'\">\n\n<script>window.__ran = 'script'</script>\n\n<svg onload=\"window.__ran = 'svg'\"></svg> <iframe src=\"javascript:parent.__ran = 'frame'\"></iframe>\n\n[a link](javascript:window.__ran='link') [another](JaVaScRiPt:window.__ran='link2') ![a picture](javascript:window.__ran='picture')\n\n> <a href=\"javascript:window.__ran='quote'\">inside a quote</a>\n"

@@ -1,0 +1,917 @@
+/// The Registry's object (registry.rs): the one Durable Object of the
+/// fleet's identities, keys, sign-ins, orgs and seats. Moved out of
+/// registry.rs and its files as it was (FIN-983), apart from the cell's
+/// side (the typed calls and their types), so it can build into a Wasm
+/// module of its own (decision 72).
+namespace fragment.cell.registry.object
+
+// exported by its own module's build alone (lib.rs, "One Worker, several
+// Wasm modules")
+pub struct RegistryCell {
+    pub state: worker.State,
+    /// The state as the runtime handed it (what a restart onto a newer
+    /// release ends: `routed::refused`).
+    pub raw: worker.JsValue,
+    pub env: worker.Env,
+    /// The isolate's settings (config.rs: built once per isolate).
+    pub cfg: fragment.cell.config.Registry,
+    /// Dev fleets' test hook: every call but the hooks' is 503. It lasts
+    /// for this cell's life (a restart answers again), and only the hook,
+    /// which answers only on a fleet with levers (`FRAGMENT_TEST_SECRET`), sets it.
+    pub down: worker.RefCell<bool>,
+    /// Dev fleets' test hook: the path whose next calls are 503, and how
+    /// many more; for this cell's life, as `down` is.
+    pub down_for: worker.RefCell<Option<(str, u32)>>,
+    /// Dev fleets' test hook: the path whose next calls this cell answers as
+    /// one of another release (`calls::SKEWED`), refusing them as a deploy
+    /// going out does, and how many more; for this cell's life, as `down` is.
+    pub skew_for: worker.RefCell<Option<(str, u32)>>,
+    /// The calls answered (or refused) since this cell started, the hooks'
+    /// aside: what a test counts a request's Registry round trips by.
+    pub calls: worker.RefCell<u64>,
+    /// The calls refused since this cell started for their release
+    /// (`routed::refused`): another's, or the hook's stand-in. Not in `calls`.
+    pub skewed: worker.RefCell<u64>,
+    /// Dev fleets' test hook: how long the next call waits before it is
+    /// answered (0: it does not), set only by the hook.
+    pub hold_ms: worker.RefCell<u32>,
+    /// Test fleets: how many more wipes fail just after their orgs' content
+    /// (`TestHook::FailWipeRows`).
+    pub fail_wipe_rows: worker.RefCell<u32>,
+    /// CLI codes asked for this minute, by each address and in all
+    /// (`POST /cli/begin`: `limits::CLI_BEGINS_PER_MINUTE_MAX`, and the
+    /// fleet's `cli_begins_per_ip_minute`). In memory: a restart forgets
+    /// them, which costs at most a minute's more. Not a Workers rate
+    /// limiting binding for the addresses: the fleet's count must be one
+    /// counter here all the same (the binding counts per location, and
+    /// lags), and the binding's limit and account-wide namespace are fixed
+    /// in its config, which each branch copy, the dev stack and the e2e's
+    /// node would need rendered apart.
+    pub cli_begins: worker.RefCell<fragment.core.ratelimit.Rate>,
+    /// The connection callbacks under way past their pending row, which a
+    /// disconnect fences (connection_signin.rs). In memory: each runs
+    /// inside this cell and ends with it, so a restart has none.
+    pub finishing: worker.RefCell<fragment.core.connection_signin.Finishing>,
+    /// Of several accounts at a provider, the callback deciding which
+    /// import to make at each person's (connection_signin.rs `turn`). In
+    /// memory, as `finishing`.
+    pub deciding: worker.RefCell<fragment.core.connection_accounts.Deciding>,
+    /// Its schema as it started (schema.rs): ready, or refused, which
+    /// refuses every sign-in and key until newer code or a reset.
+    pub schema: fragment.cell.schema.Schema,
+}
+
+pub fn RegistryCell.new(state: worker.State, env: worker.Env) -> RegistryCell needs { worker.Host } {
+    let raw = state.raw()
+    let schema = fragment.cell.schema.Schema.start(raw, state.storage().sql(), fragment.core.migrate.REGISTRY, "${state.id()}")
+    let cfg = fragment.cell.config.Registry.from_env(env)
+    assert cfg.signins_pending_max >= 1 // a fresh sign-in always fits under the cap
+    let cli_begins = provide { fragment.cell.random.Drawn(worker.random_bytes(16)) } { worker.RefCell.new(fragment.core.ratelimit.Rate.new(cfg.cli_begins_per_ip_minute, fragment.proto.limits.CLI_BEGINS_PER_MINUTE_MAX)) }
+    RegistryCell {
+        state,
+        raw,
+        env,
+        cfg,
+        down: worker.RefCell.new(false),
+        down_for: worker.RefCell.new(.None),
+        skew_for: worker.RefCell.new(.None),
+        calls: worker.RefCell.new(0),
+        skewed: worker.RefCell.new(0),
+        hold_ms: worker.RefCell.new(0),
+        fail_wipe_rows: worker.RefCell.new(0),
+        cli_begins,
+        finishing: worker.RefCell.new(std.Default.default()),
+        deciding: worker.RefCell.new(std.Default.default()),
+        schema,
+    }
+}
+
+pub fn RegistryCell.fetch(me: RegistryCell, req: worker.Request) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    if fragment.cell.routed.refused(req, me.release_for(req.path()))? is .Some(refused) {
+        me.skewed.set(me.skewed.get() + 1)
+        return refused
+    }
+    if fragment.cell.routed.probed(req, me.schema)? is .Some(probed) {
+        return probed
+    }
+    fragment.cell.registry.object.seat_log.none_left_open()
+    match (try me.route(req)) {
+        .Ok(resp) => resp,
+        .Err(e) => e.response()?,
+    }
+}
+
+/// Sign-in's sweep of expired rows (signin.rs), off every request, the
+/// seat holders' plans pushed (orgs.rs), and every person's Vault asked
+/// to bind its grants from before lives (vaults.rs). A failed run of any
+/// is logged and arms its next itself; failing that too, the alarm
+/// fails and the node retries it.
+pub fn RegistryCell.alarm(me: RegistryCell) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    fragment.cell.registry.object.seat_log.none_left_open()
+    if me.schema.refused_alarm(me.state, .None)? {
+        return worker.Response.ok("")?
+    }
+    if (try me.sweep_alarm()) is .Err(e) {
+        worker.console_error("the registry's sweep failed (${fragment.cell.error.named(e.code)})")
+        me.sweep_later() catch { e => fail base.oops(e.message()) }
+    }
+    if (try me.reconcile_alarm()) is .Err(e) {
+        worker.console_error("the registry's reconcile with Stripe failed (${fragment.cell.error.named(e.code)})")
+    }
+    if (try me.arm_reconcile()) is .Err(e) {
+        worker.console_error("the registry's next reconcile was not armed (${fragment.cell.error.named(e.code)})")
+    }
+    if (try me.quantity_alarm()) is .Err(e) {
+        worker.console_error("the registry's pushes of seat counts to Stripe failed (${fragment.cell.error.named(e.code)})")
+    }
+    if (try me.cancel_alarm()) is .Err(e) {
+        worker.console_error("the registry's cancels of subscriptions failed (${fragment.cell.error.named(e.code)})")
+    }
+    if (try me.sync_alarm()) is .Err(e) {
+        worker.console_error("the registry's plan pushes failed (${fragment.cell.error.named(e.code)})")
+        me.sync_later() catch { e => fail base.oops(e.message()) }
+    }
+    if (try me.comps_alarm()) is .Err(e) {
+        worker.console_error("the registry's comps' ends failed (${fragment.cell.error.named(e.code)})")
+        me.sync_later() catch { e => fail base.oops(e.message()) }
+    }
+    if (try me.vaults_alarm()) is .Err(e) {
+        worker.console_error("the registry's binding of Vault grants from before lives failed (${fragment.cell.error.named(e.code)})")
+    }
+    worker.Response.ok("")?
+}
+
+/// `identities` (the row for an id).
+@derive(std.Json, shape.Serde)
+pub struct IdentityRow {
+    pub kind: fragment.proto.IdentityKind,
+    pub owner: Option<str>,
+    pub held: Option<fragment.proto.Role>,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct CreatedRow {
+    pub created_at: i64,
+}
+
+/// A key's row, with its holder's identity in the same statement
+/// (`/resolve`). The holder's columns are `None` when the key names an
+/// identity that is not there.
+@derive(std.Json, shape.Serde)
+pub struct KeyHolderRow {
+    pub identity: str,
+    pub revoked_at: Option<i64>,
+    pub kind: Option<fragment.proto.IdentityKind>,
+    pub owner: Option<str>,
+    pub held: Option<fragment.proto.Role>,
+}
+
+/// The identity a joined row names (a key's holder, a session's): its
+/// `identities` columns missing, the rows contradict each other, a host
+/// fault.
+pub fn joined_identity(move id: str, kind: Option<fragment.proto.IdentityKind>, owner: Option<str>, held: Option<fragment.proto.Role>, named_by: str) -> fragment.proto.Identity fails { fragment.cell.error.CellError } {
+    match kind {
+        .Some(kind) => fragment.proto.Identity { id, kind, owner: owner.clone(), held },
+        .None => fail fragment.cell.error.CellError.host("$named_by names a missing identity $id"),
+    }
+}
+
+/// `keys` (the row for a key): who holds it, and whether it was revoked.
+@derive(std.Json, shape.Serde)
+pub struct KeyRow {
+    pub identity: str,
+    pub revoked_at: Option<i64>,
+}
+
+pub fn KeyRow.active(me: KeyRow) -> bool {
+    me.revoked_at.is_none()
+}
+
+/// `keys`, as an identity's view lists them, with a connection's
+/// (oauth.rs) whether it writes while it lives.
+@derive(std.Json, shape.Serde)
+pub struct KeyViewRow {
+    pub key: str,
+    pub added_at: i64,
+    pub added_by: str,
+    pub revoked_at: Option<i64>,
+    pub place: Option<str>,
+    pub label: Option<str>,
+    pub write: Option<i64>,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct IdRow {
+    pub id: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct HolderRow {
+    pub identity: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct CountRow {
+    pub n: u64,
+}
+
+pub fn unauthenticated(m: str) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, m)
+}
+
+pub fn conflict(m: str) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.AlreadyExists, m)
+}
+
+pub fn check_key(key: str) fails { fragment.cell.error.CellError } {
+    if fragment.core.npub.is_hex_key(key) {
+
+    } else {
+        fail fragment.cell.error.CellError.invalid("a key is 64 lowercase hex characters")
+    }
+}
+
+/// A call's body, decoded once.
+pub fn body<T: shape.Serde>(bytes: [u8]) -> T fails { fragment.cell.error.CellError } {
+    shape.decode_bytes(bytes) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+}
+
+/// Where a person's picture is served, on the platform's origin.
+pub fn picture_path(identity: str, p: fragment.cell.registry.calls.Picture) -> str {
+    fragment.core.face.picture_path(identity, p.sha)
+}
+
+/// A call's answer: the type its `Call` names, so a route cannot answer
+/// what its askers do not decode.
+pub fn reply<A: shape.Serde>(answer: A) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.json_response.json_answer(answer)?
+}
+
+/// Whether a call to `path` is one a test hook's `(path, times left)`
+/// takes (`DownFor`, `SkewFor`), counting it; the hook clears itself at 0.
+pub fn one_more(hook: worker.RefCell<Option<(str, u32)>>, path: str) -> bool needs { worker.Host } {
+    let .Some((named, left)) = hook.get() else { return false }
+    if named != path {
+        return false
+    }
+    assert left > 0 // a hook that takes no more is cleared
+    let left = left - 1
+    hook.set(base.then(left > 0, { => (named.clone(), left) }))
+    true
+}
+
+/// A statement's rows, each read into `T` (a column that does not fit
+/// its field is a host fault).
+pub fn RegistryCell.rows<T: shape.Serde>(me: RegistryCell, q: str, move binds: Vec<worker.SqlStorageValue>) -> Vec<T> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.registry.object.seat_log.refuse(q)?
+    let cursor = me.state.storage().sql().exec(q, binds) catch { e => fail e.cell() }
+    cursor.to_array<T>() catch { e => fail e.cell() }
+}
+
+/// The row a key (a primary key, or a unique one) names, if any.
+pub fn RegistryCell.row<T: shape.Serde>(me: RegistryCell, q: str, move binds: Vec<worker.SqlStorageValue>) -> Option<T> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows<T>(q, binds)?
+    assert rows.len() <= 1 // a key names one row: {q}
+    rows.try_pop()
+}
+
+/// A statement, refused when it writes a seat: those go through their
+/// log (`seat_exec`).
+pub fn RegistryCell.exec(me: RegistryCell, q: str, move binds: Vec<worker.SqlStorageValue>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.registry.object.seat_log.refuse(q)?
+    let _ = me.state.storage().sql().exec(q, binds) catch { e => fail e.cell() }
+
+}
+
+/// A `SELECT COUNT(*) AS n`.
+pub fn RegistryCell.count(me: RegistryCell, q: str, move binds: Vec<worker.SqlStorageValue>) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (me.row<CountRow>(q, binds)?.map({ move r => r.n }) ?? fail fragment.cell.error.CellError.host("COUNT answered no row: $q"))
+}
+
+pub fn RegistryCell.identity(me: RegistryCell, id: str) -> Option<fragment.proto.Identity> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let row = me.row<IdentityRow>("SELECT kind, owner, held FROM identities WHERE id = ?", [id.bound()])?
+    row.map({ move r => fragment.proto.Identity { id: "$id", kind: r.kind, owner: r.owner, held: r.held } })
+}
+
+/// An identity a request names: missing, it is 404.
+pub fn RegistryCell.named_identity(me: RegistryCell, id: str) -> fragment.proto.Identity needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (me.identity(id)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no identity $id"))
+}
+
+/// An identity a row names (a key's holder, a session's, an email's):
+/// missing, the rows contradict each other, a host fault.
+pub fn RegistryCell.stored_identity(me: RegistryCell, id: str, named_by: str) -> fragment.proto.Identity needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (me.identity(id)? ?? fail fragment.cell.error.CellError.host("$named_by names a missing identity $id"))
+}
+
+/// A person's email: their latest sign-in's (signin.rs).
+pub fn RegistryCell.email_of(me: RegistryCell, id: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let q = "SELECT email FROM subjects WHERE identity = ? ORDER BY signed_in_at DESC LIMIT 1"
+    me.row<EmailOfRow>(q, [id.bound()])?.map({ move r => r.email })
+}
+
+/// Whoever asks, resolved in this turn (`calls::By`): never a person a
+/// wipe of whom runs, nor an agent of theirs (wipe.rs; their keys and
+/// sessions are gone already, so this refuses an identity the platform
+/// names).
+pub fn RegistryCell.by(me: RegistryCell, by: fragment.cell.registry.calls.By) -> fragment.proto.Identity needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = match by {
+        .Key(key) => me.key_holder(key)?,
+        .Session(token) => me.live_session(token, .None, false)?.session.identity,
+        .Identity(id) => me.named_identity(id)?,
+    }
+    me.not_wiping(who)?
+    who
+}
+
+/// A person's picture, its SHA-256 checked as it was when it was set
+/// (its URLs are built from it).
+pub fn RegistryCell.picture_of(me: RegistryCell, id: str) -> Option<fragment.cell.registry.calls.Picture> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let picture = me.row<fragment.cell.registry.calls.Picture>("SELECT sha, mime FROM pictures WHERE identity = ?", [id.bound()])?
+    if (picture is .Some(p) && !fragment.core.blob.valid_sha(p.sha)) {
+        fail fragment.cell.error.CellError.host("pictures.sha of $id is not a SHA-256")
+    }
+    picture
+}
+
+pub fn RegistryCell.set_picture(me: RegistryCell, b: fragment.cell.registry.calls.SetPicture) -> fragment.cell.registry.calls.Picture needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.by(b.by)?
+    if who.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.invalid("a picture is a person's")
+    }
+    if !fragment.core.blob.valid_sha(b.sha) || !(b.mime is "image/png" | "image/jpeg" | "image/webp" | "image/gif") {
+        fail fragment.cell.error.CellError.invalid("a picture is a PNG, JPEG, WebP, or GIF, named by its SHA-256")
+    }
+    me.exec(
+        "INSERT INTO pictures (identity, sha, mime, set_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (identity) DO UPDATE SET sha = excluded.sha, mime = excluded.mime, set_at = excluded.set_at",
+        [who.id.bound(), b.sha.bound(), b.mime.bound(), .Integer(fragment.cell.js.now_ms())],
+    )?
+    fragment.cell.registry.calls.Picture { sha: b.sha.clone(), mime: b.mime.clone() }
+}
+
+pub fn RegistryCell.key_row(me: RegistryCell, key: str) -> Option<KeyRow> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.row<KeyRow>("SELECT identity, revoked_at FROM keys WHERE key = ?", [key.bound()])?
+}
+
+/// The identity holding a key, in one statement: the key's row joined
+/// with its holder.
+pub fn RegistryCell.key_holder(me: RegistryCell, key: str) -> fragment.proto.Identity needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let q: str = "SELECT k.identity, k.revoked_at, i.kind, i.owner, i.held FROM keys k LEFT JOIN identities i ON i.id = k.identity WHERE k.key = ?"
+    check_key(key)?
+    match me.row<KeyHolderRow>(q, [key.bound()])? {
+        .None => fail unauthenticated("the key ${fragment.core.npub.encode(key)} belongs to no one on this fleet (add it to you: `fragment login`)"),
+        .Some(row) if row.revoked_at.is_some() => fail unauthenticated("the key ${fragment.core.npub.encode(key)} was revoked"),
+        .Some(row) => joined_identity(row.identity, row.kind, row.owner, row.held, "the key $key")?,
+    }
+}
+
+/// What a page shows of identities as names: a person's picture, and
+/// their email when the caller named them in `emails_of` (it may show
+/// it: calls.rs `Profiles`), or that it is someone's agent (and, made
+/// from an agent fragment, its name and fragment). An id the registry
+/// does not hold (an anonymous visitor's) is left out.
+pub fn RegistryCell.profiles(me: RegistryCell, b: fragment.cell.registry.calls.Profiles) -> fragment.cell.registry.calls.ProfilesAnswer needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if b.ids.len() > fragment.cell.registry.PROFILES_MAX || b.emails_of.len() > fragment.cell.registry.PROFILES_MAX {
+        fail fragment.cell.error.CellError.invalid("at most ${fragment.cell.registry.PROFILES_MAX} identities at once")
+    }
+    let profiles: sorted.Map<str, fragment.cell.registry.calls.Profile> = sorted.Map.new()
+    // bounded: at most PROFILES_MAX ids, just checked
+    for id in b.ids {
+        let .Some(who) = me.identity(id)? else { continue }
+        let (picture, email) = match who.kind {
+            .Person => (
+                me.picture_of(id)?.map({ move p => picture_path(id, p) }),
+                if b.emails_of.contains(id) { me.email_of(id)? } else { Option<str>.None },
+            ),
+            .Agent => (Option<str>.None, Option<str>.None),
+        }
+        let made_from = match who.kind {
+            .Agent => me.agent_fragment(id)?,
+            _ => Option<str>.None,
+        }
+        // an agent's name is its fragment's label (docs/computers.md)
+        let name = made_from.clone().and_then({ move f => fragment.proto.split_fragment_name(f) }).map({ move pair => let (label, _) = pair; "$label" })
+        profiles.insert(id.clone(), fragment.cell.registry.calls.Profile { kind: who.kind, email, picture, name, fragment: made_from, title: .None })
+    }
+    fragment.cell.registry.calls.ProfilesAnswer { profiles }
+}
+
+/// The agent fragment an agent was made from, if it was.
+pub fn RegistryCell.agent_fragment(me: RegistryCell, id: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let row = me.row<AgentFragmentRow>("SELECT fragment FROM agent_fragments WHERE identity = ?", [id.bound()])?
+    if (row is .Some(r) && !fragment.proto.valid_fragment_name(r.fragment)) {
+        fail fragment.cell.error.CellError.host("agent_fragments.fragment of $id is not a fragment's name")
+    }
+    row.map({ move r => r.fragment })
+}
+
+pub fn RegistryCell.view(me: RegistryCell, who: fragment.proto.Identity, created: Option<bool>) -> fragment.proto.IdentityView needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let keys = []
+    let key_rows = me.rows<KeyViewRow>(
+        "SELECT k.key, k.added_at, k.added_by, k.revoked_at, k.place, k.label, c.write FROM keys k LEFT JOIN client_keys c ON c.key = k.key WHERE k.identity = ? ORDER BY k.added_at, k.key",
+        [who.id.bound()],
+    )?
+    // bounded: an identity keeps at most KEYS_KEPT_PER_IDENTITY_MAX keys, live and revoked (`key_room`)
+    for r in key_rows {
+        if !fragment.core.npub.is_hex_key(r.key) {
+            fail fragment.cell.error.CellError.host("keys.key ${base.quoted(r.key)} is not 64 hex")
+        }
+        keys.push(fragment.proto.KeyView {
+            npub: fragment.core.npub.encode(r.key),
+            added_at: r.added_at,
+            added_by: r.added_by.clone(),
+            revoked_at: r.revoked_at,
+            place: r.place.clone(),
+            label: r.label.clone(),
+            writes: r.write.map({ move w => w != 0 }),
+        })
+    }
+    let agents = me
+        .rows<IdRow>("SELECT id FROM identities WHERE owner = ? AND kind = 'agent' ORDER BY created_at, id", [who.id.bound()])?
+        .map({ r => r.id.clone() })
+    let row = (me
+        .row<CreatedRow>("SELECT created_at FROM identities WHERE id = ?", [who.id.bound()])? ?? fail fragment.cell.error.CellError.host("the identity ${who.id} went missing during its view"))
+    let (email, picture) = match who.kind {
+        .Person => (me.email_of(who.id)?, me.picture_of(who.id)?.map({ move p => picture_path(who.id, p) })),
+        .Agent => (Option<str>.None, Option<str>.None),
+    }
+    fragment.proto.IdentityView {
+        id: who.id.clone(),
+        kind: who.kind,
+        owner: who.owner.clone(),
+        email,
+        picture,
+        created_at: row.created_at,
+        keys,
+        agents,
+        subjects: me.subjects_of(who.id)?,
+        created,
+        // the router's to say, which reads the deployment (lib.rs `identities`)
+        platform_agents: .None,
+        private_home: .None,
+        places: [],
+        messengers: .None,
+    }
+}
+
+/// A new identity holding `key`, named by it, in one transaction (a DO
+/// turn without an await between its writes).
+pub fn RegistryCell.make(me: RegistryCell, kind: fragment.proto.IdentityKind, owner: Option<str>, key: str, by: str) -> fragment.proto.Identity needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let id = fragment.core.npub.identity_of(key)
+    let now = fragment.cell.js.now_ms()
+    let owner_v = owner.bound()
+    me.exec(
+        "INSERT INTO identities (id, kind, owner, created_at) VALUES (?, ?, ?, ?)",
+        [id.bound(), kind.as_str().bound(), owner_v, .Integer(now)],
+    )?
+    // an identity added its own first key; an agent's owner added its
+    let added_by = if by.is_empty() { id } else { by }
+    me.exec(
+        "INSERT INTO keys (key, identity, added_at, added_by) VALUES (?, ?, ?, ?)",
+        [key.bound(), id.bound(), .Integer(now), added_by.bound()],
+    )?
+    fragment.proto.Identity { id, kind, owner: owner.clone().map({ move x => x.clone() }), held: .None }
+}
+
+pub fn RegistryCell.register_agent(me: RegistryCell, b: fragment.cell.registry.calls.RegisterAgent) -> fragment.proto.IdentityView needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let owner = me.by(b.owner)?
+    check_key(b.key)?
+    if owner.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "an agent's owner is a person")
+    }
+    if (b.fragment is .Some(f) && !fragment.proto.valid_fragment_name(f)) {
+        fail fragment.cell.error.CellError.invalid("an agent's fragment is named <label>--<suffix>")
+    }
+    let (agent, created) = match me.key_row(b.key)? {
+        .Some(row) if !row.active() => fail conflict("this key was revoked"),
+        .Some(row) => {
+            let holder = me.stored_identity(row.identity, "the key ${b.key}")?
+            // a replay of the same registration answers the same agent
+            if holder.kind != fragment.proto.IdentityKind.Agent || !(holder.owner is .Some(o) && fragment.core.permit.owner_is(owner.id, o)) {
+                fail conflict("this key already belongs to someone")
+            }
+            (holder, false)
+        }
+        .None => {
+            let n = me.count("SELECT COUNT(*) AS n FROM identities WHERE owner = ? AND kind = 'agent'", [owner.id.bound()])?
+            if n >= fragment.proto.limits.AGENTS_PER_OWNER_MAX {
+                fail fragment.cell.error.CellError.invalid("a person owns at most ${fragment.proto.limits.AGENTS_PER_OWNER_MAX} agents")
+            }
+            (me.make(fragment.proto.IdentityKind.Agent, .Some(owner.id.clone()), b.key, owner.id)?, true)
+        }
+    }
+    // its name, for pages (`profiles`): the fragment its key is
+    if b.fragment is .Some(fragment) {
+        me.exec(
+            "INSERT INTO agent_fragments (identity, fragment) VALUES (?, ?) ON CONFLICT (identity) DO UPDATE SET fragment = excluded.fragment",
+            [agent.id.bound(), fragment.bound()],
+        )?
+    }
+    me.view(agent, .Some(created))?
+}
+
+/// An agent fragment's life ended (calls.rs `ForgetAgent`): its agent is
+/// named by it no more (`profiles`, its picture), so a life made again
+/// under the name never lends its face to this one. Idempotent: a row
+/// gone already, or naming another fragment, is left as it is.
+pub fn RegistryCell.forget_agent(me: RegistryCell, b: fragment.cell.registry.calls.ForgetAgent) -> fragment.cell.registry.calls.AgentForgotten needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.npub.is_identity(b.identity) || !fragment.proto.valid_fragment_name(b.fragment) {
+        fail fragment.cell.error.CellError.invalid("an agent forgotten is named by its identity and its fragment")
+    }
+    let gone = me.rows<HolderRow>(
+        "DELETE FROM agent_fragments WHERE identity = ? AND fragment = ? RETURNING identity",
+        [b.identity.bound(), b.fragment.bound()],
+    )?
+    assert gone.len() <= 1 // an agent names one fragment
+    assert me.agent_fragment(b.identity)? != .Some(b.fragment.clone()) // a forgotten agent is named by its fragment no more
+    fragment.cell.registry.calls.AgentForgotten { forgot: !gone.is_empty() }
+}
+
+/// A person's agents whose fragments live (`agent_fragments`), the first
+/// made first: a deleted agent's identity stays, its fragment's row does
+/// not. Bounded by what an owner may hold.
+pub fn RegistryCell.live_agents_of(me: RegistryCell, b: fragment.cell.registry.calls.AgentsOf) -> fragment.cell.registry.calls.Agents needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows<IdRow>(
+        "SELECT i.id FROM identities i JOIN agent_fragments a ON a.identity = i.id WHERE i.owner = ? AND i.kind = 'agent' ORDER BY i.created_at, i.id LIMIT ?",
+        [b.person.bound(), .Integer(fragment.proto.limits.AGENTS_PER_OWNER_MAX.to_i64())],
+    )?
+    assert rows.len() <= fragment.proto.limits.AGENTS_PER_OWNER_MAX // a person's agents are bounded
+    fragment.cell.registry.calls.Agents { agents: rows.map({ r => r.id.clone() }) }
+}
+
+/// Holds an agent below its owner (`held`: the most it acts with), or
+/// lets it go; only its owner does, and never above editor (an agent
+/// never acts as an owner).
+pub fn RegistryCell.hold(me: RegistryCell, b: fragment.cell.registry.calls.Hold) -> fragment.proto.IdentityView needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let by = me.by(b.by)?
+    let agent = me.named_identity(b.agent)?
+    if agent.kind != fragment.proto.IdentityKind.Agent || !(agent.owner is .Some(o) && fragment.core.permit.owner_is(by.id, o)) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only an agent's owner holds it")
+    }
+    if (b.held is .Some(r) && (r == fragment.proto.Role.Public || r > fragment.core.permit.AGENT_ROLE_MAX)) {
+        fail fragment.cell.error.CellError.invalid("an agent is held at viewer or editor")
+    }
+    let held = b.held.map({ move r => r.as_str() }).bound()
+    me.exec("UPDATE identities SET held = ? WHERE id = ?", [held, agent.id.bound()])?
+    me.view(me.named_identity(agent.id)?, .Some(false))?
+}
+
+/// The identity a call names (`None`: the asker's own).
+pub fn RegistryCell.named_or(me: RegistryCell, identity: Option<str>, by: fragment.proto.Identity) -> fragment.proto.Identity needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (identity.clone().map({ move id => me.named_identity(id)? }) ?? by.clone())
+}
+
+/// The identity whose keys change (`None`: the asker's own), if `by` manages them.
+pub fn RegistryCell.managed(me: RegistryCell, identity: Option<str>, by: fragment.proto.Identity) -> fragment.proto.Identity needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = me.named_or(identity, by)?
+    if !fragment.core.registry.may_manage_keys(by.id, who.id, who.kind, who.owner) {
+        fail fragment.cell.error.CellError.new(
+            fragment.proto.ErrorCode.Forbidden,
+            match who.kind {
+                .Person => "only this person manages their keys",
+                .Agent => "only the agent's owner manages its keys",
+            },
+        )
+    }
+    who
+}
+
+/// Whether `who` has room for one more key: at most
+/// `KEYS_PER_IDENTITY_MAX` live, revoked ones not counted. With
+/// `KEYS_KEPT_PER_IDENTITY_MAX` kept in all, live and revoked, the key
+/// it lets go of to make room: the oldest revoked, of any kind (Paul,
+/// 2026-12-16: "sure, delete oldest revoked key that's fine"), but never
+/// the key the identity is named by (`make`), which would then name
+/// two. There is always one, as fewer are live than are kept. A revoked
+/// key stays revoked while it is kept; one let go of can come back only
+/// as a new key does, added again by its person, and nothing of it
+/// outlives it (`insert_key`). `insert_key` asks this, and so do the
+/// pages whose add happens out of their person's sight (oauth.rs
+/// `oauth_grant`, places.rs `pair_begin`), so a refusal is said where
+/// they see it.
+pub fn RegistryCell.key_room(me: RegistryCell, who: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let live = me.count("SELECT COUNT(*) AS n FROM keys WHERE identity = ? AND revoked_at IS NULL", [who.bound()])?
+    if live >= fragment.proto.limits.KEYS_PER_IDENTITY_MAX {
+        fail fragment.cell.error.CellError.invalid("This account holds ${fragment.proto.limits.KEYS_PER_IDENTITY_MAX} keys, the most it may at once. Revoke one it no longer uses (in Settings, or with `fragment keys revoke`), then try again.")
+    }
+    let kept = me.count("SELECT COUNT(*) AS n FROM keys WHERE identity = ?", [who.bound()])?
+    if kept < fragment.proto.limits.KEYS_KEPT_PER_IDENTITY_MAX {
+        return .None
+    }
+    let named_by = (fragment.core.npub.parse(who) ?? std.Default.default())
+    let oldest = me.row<IdRow>(
+        "SELECT key AS id FROM keys WHERE identity = ? AND revoked_at IS NOT NULL AND key != ? ORDER BY revoked_at, key LIMIT 1",
+        [who.bound(), named_by.bound()],
+    )?
+    let oldest = (oldest ?? fail fragment.cell.error.CellError.host("an identity keeping every key it may, with room for a live one, holds a revoked one"))
+    .Some(oldest.id)
+}
+
+/// `key` joins `who`, added by `by`: false when it is theirs already.
+pub fn RegistryCell.insert_key(me: RegistryCell, who: str, key: str, by: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.key_row(key)? {
+        .Some(row) if row.identity == who && row.active() => return false,
+        .Some(row) if row.identity == who => fail conflict("a revoked key stays revoked; make a new one"),
+        .Some(_) => fail conflict("this key already belongs to someone"),
+        .None => {}
+    }
+    if me.key_room(who)? is .Some(gone) {
+        // its sign-in session goes with it (and so every site session
+        // made from that), and any pairing ticket naming it, so nothing
+        // given while it was theirs adds it back; its connection's token
+        // and secret went with its revoke (`retire_key`)
+        me.exec("DELETE FROM sessions WHERE device_key = ?", [gone.bound()])?
+        me.exec("DELETE FROM place_tickets WHERE identity = ? AND key = ?", [who.bound(), gone.bound()])?
+        me.exec("DELETE FROM keys WHERE key = ? AND identity = ? AND revoked_at IS NOT NULL", [gone.bound(), who.bound()])?
+    }
+    me.exec(
+        "INSERT INTO keys (key, identity, added_at, added_by) VALUES (?, ?, ?, ?)",
+        [key.bound(), who.bound(), .Integer(fragment.cell.js.now_ms()), by.bound()],
+    )?
+    let kept = me.count("SELECT COUNT(*) AS n FROM keys WHERE identity = ?", [who.bound()])?
+    assert kept <= fragment.proto.limits.KEYS_KEPT_PER_IDENTITY_MAX // an identity keeps at most KEYS_KEPT_PER_IDENTITY_MAX keys
+    true
+}
+
+pub fn RegistryCell.add_key(me: RegistryCell, pair1: fragment.cell.registry.calls.AddKey) -> fragment.proto.IdentityView needs { worker.Host } fails { fragment.cell.error.CellError } {
+let fragment.cell.registry.calls.AddKey(b) = pair1
+    let by = me.by(b.by)?
+    check_key(b.key)?
+    let who = me.managed(b.identity, by)?
+    let added = me.insert_key(who.id, b.key, by.id)?
+    me.view(who, .Some(added))?
+}
+
+pub fn RegistryCell.revoke(me: RegistryCell, pair1: fragment.cell.registry.calls.RevokeKey) -> fragment.proto.IdentityView needs { worker.Host } fails { fragment.cell.error.CellError } {
+let fragment.cell.registry.calls.RevokeKey(b) = pair1
+    let by = me.by(b.by)?
+    check_key(b.key)?
+    let who = me.managed(b.identity, by)?
+    match me.key_row(b.key)?.filter({ row => row.identity == who.id }) {
+        .None => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "not one of this identity's keys"),
+        .Some(row) if !row.active() => return me.view(who, .Some(false))?,
+        .Some(_) => {}
+    }
+    // an agent always keeps a key; a person who signs in may hold none
+    let active = me.count("SELECT COUNT(*) AS n FROM keys WHERE identity = ? AND revoked_at IS NULL", [who.id.bound()])?
+    let signs_in = who.kind == fragment.proto.IdentityKind.Person && me.signs_in(who.id)?
+    if active <= 1 && !signs_in {
+        fail fragment.cell.error.CellError.invalid("an agent keeps at least one key: add the new key before revoking the last")
+    }
+    // a connection's tokens and sealed secret go with it (oauth.rs)
+    me.retire_key(b.key, fragment.cell.js.now_ms())?
+    me.view(who, .Some(true))?
+}
+
+/// The person a verified email names (an email names at most one:
+/// signin.rs), if anyone.
+pub fn RegistryCell.person_by_email(me: RegistryCell, email: str) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows<HolderRow>("SELECT identity FROM subjects WHERE email = ? LIMIT 1", [std.text.ascii_lower_str(email).bound()])?
+    seq.first(rows).map({ move r => r.identity })
+}
+
+/// Who an npub (or 64 hex) names: the identity it is, or else the one
+/// holding it as an active key; or an email: the person it is verified
+/// for.
+pub fn RegistryCell.lookup(me: RegistryCell, b: fragment.cell.registry.calls.Lookup) -> fragment.proto.Identity needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = b.who
+    let found = if fragment.core.mail.valid_address(who) {
+        let id = (me.person_by_email(who)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "$who names no one on this fleet (they sign in, or register with `fragment login`)"))
+        me.stored_identity(id, "the email $who")?
+    } else {
+        let .Some(key) = fragment.core.npub.parse(who) else {
+            fail fragment.cell.error.CellError.invalid("${base.quoted(who)} is not an npub, a 64-hex key, or an email")
+        }
+        match me.identity(fragment.core.npub.identity_of(key))? {
+            .Some(identity) => identity,
+            .None => match me.key_row(key)? {
+                .Some(row) if row.active() => me.stored_identity(row.identity, "the key $key")?,
+                .Some(_) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "the key $who was revoked"),
+                .None => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "$who names no one on this fleet (they sign in, or register with `fragment login`)"),
+            },
+        }
+    }
+    // no one adds a person being wiped (or their agent) to a fragment
+    if me.wiping((found.owner ?? found.id))? {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "$who names no one on this fleet (they sign in, or register with `fragment login`)")
+    }
+    found
+}
+
+pub fn RegistryCell.view_for(me: RegistryCell, b: fragment.cell.registry.calls.View) -> fragment.proto.IdentityView needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let by = me.by(b.by)?
+    let who = me.named_or(b.identity, by)?
+    if !fragment.core.registry.may_view(by.id, who.id, who.owner) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no identity ${who.id}")
+    }
+    me.view(who, .None)?
+}
+
+pub fn RegistryCell.check(me: RegistryCell, pair1: fragment.cell.registry.calls.CheckKey) -> fragment.cell.registry.calls.Active needs { worker.Host } fails { fragment.cell.error.CellError } {
+let fragment.cell.registry.calls.CheckKey(b) = pair1
+    let by = me.by(b.by)?
+    check_key(b.key)?
+    let identity = (b.identity ?? by.id.clone())
+    if !fragment.core.registry.may_check_key(by.id, by.owner, identity) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only an identity and its agents ask about its keys")
+    }
+    let active = (me.key_row(b.key)? is .Some(row) && row.identity == identity && row.active())
+    fragment.cell.registry.calls.Active { active }
+}
+
+/// Whether a call to `path` is one `TestHook::DownFor` fails, counting it.
+pub fn RegistryCell.down_once(me: RegistryCell, path: str) -> bool needs { worker.Host } {
+    one_more(me.down_for, path)
+}
+
+/// The release this cell answers a call to `path` as (`routed::refused`):
+/// its own, but while `TestHook::SkewFor` names the path, the hook's
+/// stand-in for another (counting the call), so the call is refused as
+/// one from another release is, by the same check.
+pub fn RegistryCell.release_for(me: RegistryCell, path: str) -> str needs { worker.Host } {
+    if one_more(me.skew_for, path) {
+        fragment.cell.registry.calls.SKEWED
+    } else {
+        me.cfg.release.deploy_id.clone()
+    }
+}
+
+pub fn RegistryCell.test_hook(me: RegistryCell, hook: fragment.cell.registry.calls.TestHook) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match hook {
+        .Down(down) => {
+            me.down.set(down)
+            js.obj([("down", shape.of(down))])
+        }
+        .Calls => js.obj([("calls", shape.of(me.calls.get())), ("skewed", shape.of(me.skewed.get()))]),
+        .FailWipeRows(times) => {
+            if times > fragment.cell.registry.calls.TEST_DOWN_FOR_MAX {
+                fail fragment.cell.error.CellError.invalid("fail at most ${fragment.cell.registry.calls.TEST_DOWN_FOR_MAX} wipes")
+            }
+            me.fail_wipe_rows.set(times)
+            js.obj([("failWipeRows", shape.of(times))])
+        }
+        .Hold(ms) => {
+            if ms > fragment.cell.registry.calls.TEST_HOLD_MAX_MS {
+                fail fragment.cell.error.CellError.invalid("hold at most ${fragment.cell.registry.calls.TEST_HOLD_MAX_MS} ms")
+            }
+            me.hold_ms.set(ms)
+            js.obj([("hold", shape.of(ms))])
+        }
+        .DownFor(fragment.cell.registry.calls.DownFor { path, times }) => {
+            if times > fragment.cell.registry.calls.TEST_DOWN_FOR_MAX || !path.starts_with("/") || path == fragment.cell.registry.calls.TestHook.PATH {
+                fail fragment.cell.error.CellError.invalid("down for a call's path (not /test's), at most ${fragment.cell.registry.calls.TEST_DOWN_FOR_MAX} times")
+            }
+            me.down_for.set(base.then(times > 0, { => (path.clone(), times) }))
+            js.obj([("downFor", js.obj([("path", shape.of(path)), ("times", shape.of(times))]))])
+        }
+        .SkewFor(fragment.cell.registry.calls.SkewFor { path, times }) => {
+            if times > fragment.cell.registry.calls.TEST_DOWN_FOR_MAX || !path.starts_with("/") || path == fragment.cell.registry.calls.TestHook.PATH {
+                fail fragment.cell.error.CellError.invalid("skew for a call's path (not /test's), at most ${fragment.cell.registry.calls.TEST_DOWN_FOR_MAX} times")
+            }
+            me.skew_for.set(base.then(times > 0, { => (path.clone(), times) }))
+            js.obj([("skewFor", js.obj([("path", shape.of(path)), ("times", shape.of(times))]))])
+        }
+        .Signins(hook) => shape.of(me.signins_hook(hook)?),
+        .E2eSignIn(asked) => shape.of(me.e2e_sign_in(asked.email, asked.paid_calls)?),
+        .E2ePeople(page) => shape.of(me.e2e_people(page.after)?),
+        .E2eIs(identity) => js.obj([("e2e", shape.of(me.is_e2e(identity)?))]),
+        .Schema => fragment.cell.schema.view(me.state.storage().sql(), fragment.core.migrate.REGISTRY)?,
+        .CompEnds(email) => {
+            let ends = me.rows<std.json.Value>("SELECT until_ms FROM org_members WHERE email = ? AND comped = 1 ORDER BY added_at, id", [(fragment.cell.registry.object.signin.email_of(email) ?? std.Default.default()).bound()])?
+            js.obj([("ends", shape.of(ends.map({ r => js.at(r, "until_ms").clone() })))])
+        }
+        .VaultBinds(after) => {
+            if after is .Some(after) {
+                me.exec("INSERT INTO vault_binds (one, after) VALUES (1, ?) ON CONFLICT (one) DO UPDATE SET after = excluded.after", [after.bound()])?
+                me.state.storage().set_alarm(fragment.cell.registry.object.signin.alarm_at(fragment.cell.js.now_ms())) catch { e => fail e.cell() }
+            }
+            js.obj([("sweeping", shape.of(me.count("SELECT COUNT(*) AS n FROM vault_binds", [])? == 1))])
+        }
+    }
+}
+
+pub fn RegistryCell.route(me: RegistryCell, req: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let path = req.path()
+    let bytes = req.bytes() catch { e => fail e.cell() }
+    if path == fragment.cell.registry.calls.TestHook.PATH {
+        if !me.cfg.test_hooks {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route /test")
+        }
+        let hook: fragment.cell.registry.calls.TestHook = body(bytes)?
+        if !(hook is .Schema) {
+            me.schema.ready()?
+        }
+        return reply(me.test_hook(hook)?)?
+    }
+    me.schema.ready()?
+    me.calls.set(me.calls.get() + 1)
+    let hold = me.hold_ms.replace(0)
+    if hold > 0 {
+        // other calls are answered meanwhile: the Registry's turn is open
+        worker.Delay.from(std.time.millis(hold.to_i64()))
+    }
+    if me.down.get() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RegistryUnavailable, "the registry is down (a test hook)")
+    }
+    if me.down_once(path) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RegistryUnavailable, "the registry is down for $path (a test hook)")
+    }
+    if me.org_route(path, bytes)? is .Some(answer) {
+        return answer
+    }
+    if me.billing_route(path, bytes)? is .Some(answer) {
+        return answer
+    }
+    if me.seats_route(path, bytes)? is .Some(answer) {
+        return answer
+    }
+    if me.offers_route(path, bytes)? is .Some(answer) {
+        return answer
+    }
+    if me.invites_route(path, bytes)? is .Some(answer) {
+        return answer
+    }
+    if me.asks_route(path, bytes)? is .Some(answer) {
+        return answer
+    }
+    if me.trials_route(path, bytes)? is .Some(answer) {
+        return answer
+    }
+    if me.announcements_route(path, bytes)? is .Some(answer) {
+        return answer
+    }
+    if me.allowlist_route(path, bytes)? is .Some(answer) {
+        return answer
+    }
+    if me.places_route(path, bytes)? is .Some(answer) {
+        return answer
+    }
+    if me.content_route(path, bytes)? is .Some(answer) {
+        return answer
+    }
+    if me.admin_route(path, bytes)? is .Some(answer) {
+        return answer
+    }
+    if me.oauth_route(path, bytes)? is .Some(answer) {
+        return answer
+    }
+    match path {
+        at if at == fragment.cell.registry.calls.AddressOf.PATH => reply(me.address_of(body<fragment.cell.registry.calls.AddressOf>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.ClaimAddress.PATH => reply(me.claim_address(body<fragment.cell.registry.calls.ClaimAddress>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.BeginConnection.PATH => reply(me.begin_connection(body<fragment.cell.registry.calls.BeginConnection>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.FinishConnection.PATH => reply(me.finish_connection(body<fragment.cell.registry.calls.FinishConnectionIn>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.FenceConnection.PATH => reply(me.fence_connection(body<fragment.cell.registry.calls.FenceConnection>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.ConnectionFences.PATH => reply(me.connection_fences(body<fragment.cell.registry.calls.ConnectionFences>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.SetConnectionAccountPref.PATH => reply(me.set_connection_account_pref(body<fragment.cell.registry.calls.SetConnectionAccountPref>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.Disconnected.PATH => reply(me.disconnected(body<fragment.cell.registry.calls.Disconnected>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.Resolve.PATH => reply(me.key_holder(body<fragment.cell.registry.calls.Resolve>(bytes)?.key)?)?,
+        at if at == fragment.cell.registry.calls.Lookup.PATH => reply(me.lookup(body<fragment.cell.registry.calls.Lookup>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.RegisterAgent.PATH => reply(me.register_agent(body<fragment.cell.registry.calls.RegisterAgent>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.ForgetAgent.PATH => reply(me.forget_agent(body<fragment.cell.registry.calls.ForgetAgent>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.AgentsOf.PATH => reply(me.live_agents_of(body<fragment.cell.registry.calls.AgentsOf>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.Hold.PATH => reply(me.hold(body<fragment.cell.registry.calls.Hold>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.SubjectOf.PATH => reply(me.subject_of(body<fragment.cell.registry.calls.SubjectOf>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.Profiles.PATH => reply(me.profiles(body<fragment.cell.registry.calls.Profiles>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.AddKey.PATH => reply(me.add_key(body<fragment.cell.registry.calls.AddKey>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.RevokeKey.PATH => reply(me.revoke(body<fragment.cell.registry.calls.RevokeKey>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.View.PATH => reply(me.view_for(body<fragment.cell.registry.calls.View>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.CheckKey.PATH => reply(me.check(body<fragment.cell.registry.calls.CheckKey>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.PictureOf.PATH => reply(me.picture_of(body<fragment.cell.registry.calls.PictureOf>(bytes)?.identity)?)?,
+        at if at == fragment.cell.registry.calls.SetPicture.PATH => reply(me.set_picture(body<fragment.cell.registry.calls.SetPicture>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.Begin.PATH => reply(me.begin(body<fragment.cell.registry.calls.Begin>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.Exchange.PATH => reply(me.exchange(body<fragment.cell.registry.calls.ExchangeIn>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.Session.PATH => reply(me.session(body<fragment.cell.registry.calls.Session>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.EndSession.PATH => {
+            me.end_site_session(body<fragment.cell.registry.calls.EndSession>(bytes)?)?
+            reply(fragment.cell.error.Nothing {})?
+        },
+        at if at == fragment.cell.registry.calls.ForgetSite.PATH => {
+            me.forget_site(body<fragment.cell.registry.calls.ForgetSite>(bytes)?)?
+            reply(fragment.cell.error.Nothing {})?
+        },
+        at if at == fragment.cell.registry.calls.Logout.PATH => reply(me.logout(body<fragment.cell.registry.calls.Logout>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.Mint.PATH => reply(me.mint(body<fragment.cell.registry.calls.Mint>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.Redeem.PATH => reply(me.redeem(body<fragment.cell.registry.calls.Redeem>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.CliBegin.PATH => reply(me.cli_begin(body<fragment.cell.registry.calls.CliBegin>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.CliCodeOf.PATH => reply(me.cli_code_of(body<fragment.cell.registry.calls.CliCodeOf>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.ApproveKey.PATH => reply(me.add_by_code(body<fragment.cell.registry.calls.ApproveKey>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.WipeLook.PATH => reply(me.wipe_look(body<fragment.cell.registry.calls.WipeLook>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.WipeBegin.PATH => reply(me.wipe_begin(body<fragment.cell.registry.calls.WipeBegin>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.WipeStep.PATH => reply(me.wipe_step(body<fragment.cell.registry.calls.WipeStep>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.WipeBilling.PATH => reply(me.wipe_billing(body<fragment.cell.registry.calls.WipeBilling>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.WipeConnections.PATH => reply(me.wipe_connections(body<fragment.cell.registry.calls.WipeConnections>(bytes)?)?)?,
+        at if at == fragment.cell.registry.calls.WipeRevokeNoted.PATH => reply(me.wipe_revoke_noted(body<fragment.cell.registry.calls.WipeRevokeNoted>(bytes)?)?)?,
+        p => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $p"),
+    }
+}
+
+@derive(std.Json, shape.Serde)
+pub struct EmailOfRow {
+    pub email: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct AgentFragmentRow {
+    pub fragment: str,
+}

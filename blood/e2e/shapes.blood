@@ -1,0 +1,474 @@
+/// What the e2e's node is configured with: its shapes, its model routes and
+/// its provider catalog (main.rs).
+namespace fragment.e2e
+
+pub const SUFFIX: str = "fragment.localhost"
+/// The fragments' suffix on a node shaped as fragment.club is since the
+/// move to fragment.boats (`Shape::TwoSites`).
+pub const BOATS: str = "boats.localhost"
+/// The fragments' suffix on a person's private home started beside the
+/// node (`Suite::start_home`), its own page at `localhost`.
+pub const HOME_SUFFIX: str = "home.localhost"
+/// Where the next node puts the platform and the fragments, as a browser
+/// tells sites apart: Chrome takes an unknown top-level domain's last label
+/// as its suffix, so every `*.fragment.localhost` is one site.
+@derive(Copy, Eq)
+pub enum Shape {
+    /// The platform on 127.0.0.1, the fragments under `fragment.localhost`.
+    Plain,
+    /// As fragment.club is (docs/api.md, Hosts): the
+    /// platform at `fragment.localhost`, cross-site from the fragments
+    /// (`<flat>.boats.localhost`, one site with each other).
+    TwoSites,
+    /// As `Plain`, its model route shaped as the private tier
+    /// (`private_tier_models`): its tiers and vision on Finite Private, its
+    /// fallback Tinfoil's DeepSeek V4.1 Flash on a key of its own, priced by
+    /// its slot, reading images (each the model fake's OpenAI-compatible face).
+    PrivateTier,
+    /// As `PrivateTier`, its transcriptions on Workers AI's Whisper, which
+    /// is not private (`private_tier_open_ears_models`): a deployment whose
+    /// config names no private transcription slot, whose memos are refused.
+    PrivateTierOpenEars,
+    /// As `Plain`, with no Stripe (no `stripe` in its config): billing
+    /// off, as finite.chat launched, every seat an operator's comp.
+    SellsNothing,
+    /// As `Plain`, its catalog one operator key longer (`ADDED_KEY`, at a
+    /// price of its own) and nothing else changed: a row an operator adds,
+    /// with no version to raise (#451).
+    OneKeyMore,
+    /// As `Plain`, its embeddings slot pinned at another version
+    /// (`repinned_models`): another space, as a deployment that moved its
+    /// embeddings model is.
+    EmbeddingsRepinned,
+    /// As `Plain`, people signing in through the identity door
+    /// (crates/identity-door; docs/self-host.md, seam 4) at `Suite::door_url`
+    /// instead of the WorkOS fake, as a self-hosted box does: the door's
+    /// client and key bound as `WORKOS_CLIENT` and `WORKOS_KEY`, and its
+    /// people's connections kept in their Vaults (`FRAGMENT_CONNECTION_TOKENS
+    /// =vault`, FIN-883): the door has no Pipes.
+    Door,
+    /// As `Plain`, each new computer of its stub on a disk
+    /// (`FRAGMENT_COMPUTER_DISKS`; docs/computers.md, "A disk"): the disk
+    /// lane's, on a runtime that gives a container FUSE (krun's).
+    Disks,
+    /// As `Plain`, with a self-hosted box's public inbox
+    /// (`PUBLIC_INBOX_ORIGIN`: `FRAGMENT_INBOX_URL`), so on celld its
+    /// connectors keep Slack (`devstack::celld::messengers`).
+    PublicInbox,
+    /// As `Plain`, priced as a self-hosted box (`FRAGMENT_PRICES=list`,
+    /// FIN-1238): its book has no credits fee and no margin.
+    AtList,
+    /// As `Plain`, sharing nothing beyond its members, as a private home
+    /// does (`FRAGMENT_SHARING=members`, FIN-1254 gap 6).
+    MembersOnly,
+    /// As `Plain`, restricting browser sign-in to a configured email allowlist
+    /// (`FRAGMENT_ALLOWED_EMAILS=team@e2e.test`).
+    Allowlist,
+}
+
+/// The public inbox's origin a node shaped `Shape::PublicInbox` names: the
+/// one webhook senders reach a box's apps' inboxes at.
+pub const PUBLIC_INBOX_ORIGIN: str = "https://inbox.tailnet.e2e.test"
+
+/// The CLI release a local node names (`FRAGMENT_CLI_VERSION`), as
+/// production names its own: its `/cli/` install sends each machine there.
+pub const CLI_VERSION: str = "0.15.26"
+
+/// The identity door's client, as a node shaped `Shape::Door` is bound to it.
+pub const DOOR_CLIENT: str = "client_fragment_e2e_door"
+pub const DOOR_KEY: str = "sk_door_e2e"
+
+/// Finite Private's key on a node shaped as the private tier (`Shape::PrivateTier`):
+/// a test value, in `fpk_live_`'s shape, which the model fake asks for.
+pub const FINITE_PRIVATE_KEY: str = "fpk_live_e2e0c0ffee"
+
+/// The labels a plain node gives its routes (`plain_models`): the routes its
+/// Settings offers.
+pub const RECOMMENDED_LABEL: str = "Recommended"
+pub const STANDARD_LABEL: str = "Standard"
+pub const THIRD_LABEL: str = "Inkling 2 Small"
+
+/// The plain node's third route (`plain_models`), named by no code.
+pub const THIRD_ROUTE: str = "inkling"
+
+/// `FRAGMENT_MODELS` on a plain node: every slot on Workers AI as unnamed
+/// (`fragment_core::models::Models::defaults`), each route labelled, and its
+/// transcriptions on Workers AI's Whisper (`whisper_slot`), as preview's
+/// are. Named as configs named them before routes were a list, and read as
+/// a deploy reads one (`fragment_core::models::legacy`), so the e2e runs
+/// those configs; then a third route, on the fallback's slot, as a config
+/// lists more than two (FIN-1185), so its Settings offers three.
+pub fn plain_models() -> std.json.Value {
+    let models = listed(js.obj([
+        ("cheap", js.obj([
+            ("provider", js.text("workers_ai")),
+            ("model", js.of(fragment.core.models.CHEAP_MODEL)),
+            ("label", js.of(RECOMMENDED_LABEL)),
+        ])),
+        ("medium", js.obj([
+            ("provider", js.text("workers_ai")),
+            ("model", js.of(fragment.core.models.MEDIUM_MODEL)),
+            ("label", js.of(STANDARD_LABEL)),
+        ])),
+        ("transcription", js.of(whisper_slot())),
+    ]))
+    let third = js.obj([
+        ("name", js.of(THIRD_ROUTE)),
+        ("label", js.of(THIRD_LABEL)),
+        ("slot", js.of(fragment.core.models.FALLBACK)),
+        ("vision", js.of(fragment.core.models.VISION)),
+    ])
+    if !js.at(models, "routes").is_array() { base.broken<()>("a deployment's routes") }
+    js.within(mut models, "routes", { mut routes =>
+        let _ = js.push(mut routes, third.clone())
+    })
+    models
+}
+
+/// A transcription slot on Workers AI's Whisper large v3 turbo at its 46.63
+/// neurons a minute (its pricing page, read 2026-10-07), as preview's
+/// config names it: the fake answers it as its catalog says.
+pub fn whisper_slot() -> std.json.Value {
+    js.obj([
+        ("provider", js.text("workers_ai")),
+        ("model", js.of(fragment.fakes.workers_ai.TRANSCRIBE_MODEL)),
+        ("price", js.obj([("neurons_a_minute", js.of(WHISPER_NEURONS_A_MINUTE))])),
+    ])
+}
+
+/// `whisper_slot`'s price, neurons a minute of audio.
+pub const WHISPER_NEURONS_A_MINUTE: f64 = 46.63
+
+/// The transcription slot's key on a node shaped as the private tier
+/// (`Shape::PrivateTier`): a test value, which the model fake asks for of
+/// its transcription model alone.
+pub const TRANSCRIPTION_KEY: str = "tk_transcribe_e2e"
+
+/// The price of the private tier's transcription slot, dollars a minute of
+/// audio (OpenAI's whisper-1 list, 2026-11-24) and a request: test values,
+/// each part of a slot's price.
+pub const TRANSCRIPTION_AUDIO_MINUTE: f64 = 0.006
+pub const TRANSCRIPTION_REQUEST: f64 = 0.001
+
+/// A config's `models` of the shape before routes were a list, as the cell
+/// reads it (xtask's deploy reads it so: `fragment_core::models::legacy`).
+pub fn listed(move old: std.json.Value) -> std.json.Value {
+    base.sure((try fragment.core.models.legacy(old)), "the e2e's models are a deployment's")
+}
+
+/// `plain_models`, its embeddings slot the default model pinned at a
+/// version, taking one input a call, with the task prefixes nomic-embed-text asks for
+/// (`Shape::EmbeddingsRepinned`): the same vectors in name, another space,
+/// which no index of the plain node's holds.
+pub fn repinned_models() -> std.json.Value {
+    let models = plain_models()
+    js.put(mut models, "embeddings", js.obj([
+        ("provider", js.text("workers_ai")),
+        ("model", js.of(fragment.core.embed.MODEL_DEFAULT)),
+        ("dimensions", js.of(fragment.core.embed.DIMENSIONS_DEFAULT)),
+        ("version", js.text("e2e-2")),
+        ("document_prefix", js.text("search_document: ")),
+        ("query_prefix", js.text("search_query: ")),
+        // a model that takes one input a call (Tinfoil's takes 32)
+        ("inputs_max", js.of(1i64)),
+    ]))
+    models
+}
+
+/// Tinfoil's key on a node shaped as the private tier (`Shape::PrivateTier`):
+/// a test value, which the model fake asks for of Tinfoil's model alone.
+pub const TINFOIL_KEY: str = "tk_e2e0c0ffee"
+
+/// `FRAGMENT_MODELS` on a node shaped as Private and Standard per route
+/// (deploy/example.jsonc's), less its keys, each API's base URL the model
+/// fake's. Private, the cheap tier: Finite Private, the route's four's
+/// fallback (Tinfoil's DeepSeek V4.1 Flash at the list price its slot
+/// names, `tinfoil_price`, reading images) and vision (Finite Private),
+/// each private. Standard, the medium tier: OpenRouter's GLM-5.3 Flash
+/// with its routing, its route's fallback and vision a slot of its own,
+/// `cloudflare` (Workers AI's DeepSeek V4.1 Flash, reading images). Each tier
+/// its Fast at `high` and its Deep (Paul, 2026-10-27) at `max` and
+/// `DEEP_MAX_TOKENS` a call: Private's Tinfoil's DeepSeek V4.1 Flash
+/// (`private_deep`), falling back to Private's Fast; Standard's
+/// OpenRouter's (`standard_deep`, at its own ceiling,
+/// `openrouter_deep_routing`), falling back to Cloudflare. Its
+/// transcriptions on an OpenAI-compatible API marked private, as Tinfoil's
+/// Whisper is on preview (the fake's face), on a key of their own
+/// (`TRANSCRIPTION_KEY`), at `TRANSCRIPTION_AUDIO_MINUTE` and
+/// `TRANSCRIPTION_REQUEST`.
+pub fn private_tier_models(fake: str) -> std.json.Value {
+    let private = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.of("$fake/v1")),
+        ("model", js.of(fragment.core.models.FINITE_PRIVATE_FLASH)),
+        ("private", js.yes(true)),
+    ])
+    let tinfoil = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.of("$fake/v1")),
+        ("model", js.of(fragment.fakes.workers_ai.TINFOIL_FLASH)),
+        ("price", js.of(tinfoil_price())),
+        ("images", js.yes(true)),
+        ("private", js.yes(true)),
+    ])
+    let standard = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.of("$fake/v1")),
+        ("model", js.of(fragment.core.models.OPENROUTER_FLASH)),
+        ("body", js.of(openrouter_routing())),
+        ("label", js.text("Standard")),
+        ("fallback", js.text("cloudflare")),
+        ("vision", js.text("cloudflare")),
+        ("reasoning", js.text("high")),
+        ("deep", js.text("standard_deep")),
+    ])
+    let standard_deep = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.of("$fake/v1")),
+        ("model", js.of(fragment.fakes.workers_ai.OPENROUTER_DEEPSEEK)),
+        ("body", js.of(openrouter_deep_routing())),
+        ("reasoning", js.text("max")),
+        ("max_tokens", js.of(DEEP_MAX_TOKENS)),
+        ("fallback", js.text("cloudflare")),
+    ])
+    let cloudflare = js.obj([
+        ("provider", js.text("workers_ai")),
+        ("model", js.of(fragment.core.models.DEEPSEEK_FLASH)),
+        ("images", js.yes(true)),
+    ])
+    let vision = private.clone()
+    let private_deep = tinfoil.clone()
+    for (key, x) in [("reasoning", js.text("max")), ("max_tokens", js.of(DEEP_MAX_TOKENS)), ("fallback", js.text("cheap"))] { js.put(mut private_deep, key, x.clone()) }
+    for (key, x) in [("label", js.text("Private (recommended)")), ("reasoning", js.text("high")), ("deep", js.text("private_deep")), ("fallback", js.text("private_deep"))] { js.put(mut private, key, x.clone()) }
+    // its transcriptions on a private Whisper server, the fake's
+    // OpenAI-compatible face, at the price its slot names
+    let transcription = js.obj([
+        ("provider", js.text("openai")),
+        ("base_url", js.of("$fake/v1")),
+        ("model", js.of(fragment.fakes.workers_ai.OPENAI_TRANSCRIBE_MODEL)),
+        ("price", js.obj([("audio_minute", js.of(TRANSCRIPTION_AUDIO_MINUTE)), ("request", js.of(TRANSCRIPTION_REQUEST))])),
+        ("private", js.yes(true)),
+    ])
+    listed(js.obj([
+        ("cheap", js.of(private)),
+        ("medium", js.of(standard)),
+        ("fallback", js.of(tinfoil)),
+        ("vision", js.of(vision)),
+        ("cloudflare", js.of(cloudflare)),
+        ("private_deep", js.of(private_deep)),
+        ("standard_deep", js.of(standard_deep)),
+        ("transcription", js.of(transcription)),
+    ]))
+}
+
+/// `private_tier_models`, its transcriptions on Workers AI's Whisper
+/// (`whisper_slot`), which is not private (`Shape::PrivateTierOpenEars`).
+pub fn private_tier_open_ears_models(fake: str) -> std.json.Value {
+    let models = private_tier_models(fake)
+    js.put(mut models, "transcription", whisper_slot())
+    models
+}
+
+/// The most one call of a Deep slot writes on a node shaped as the private
+/// tier (Paul, 2026-10-27).
+pub const DEEP_MAX_TOKENS: u32 = 32_768
+
+/// The `price` of Tinfoil's slot on a node shaped as the private tier: its
+/// list on 2026-10-22, dollars a million tokens.
+pub fn tinfoil_price() -> std.json.Value {
+    js.obj([
+        ("input", std.json.Value.from_f64(0.65)),
+        ("cached_input", std.json.Value.from_f64(0.13)),
+        ("output", std.json.Value.from_f64(1.45)),
+    ])
+}
+
+/// The `body` of Standard's OpenRouter slot on a node shaped as the
+/// private tier: deploy/example.jsonc's provider routing.
+pub fn openrouter_routing() -> std.json.Value {
+    js.obj([
+        ("provider", js.obj([
+            ("zdr", js.yes(true)),
+            ("sort", js.text("throughput")),
+            ("require_parameters", js.yes(true)),
+            ("quantizations", js.list([js.text("fp8"), js.text("bf16")])),
+            ("max_price", js.obj([("prompt", std.json.Value.from_f64(0.15)), ("completion", std.json.Value.from_f64(0.5))])),
+        ])),
+    ])
+}
+
+/// The `body` of Standard's Deep on a node shaped as the private tier:
+/// OpenRouter's routing at a ceiling of its own (a test value).
+pub fn openrouter_deep_routing() -> std.json.Value {
+    js.obj([
+        ("provider", js.obj([
+            ("zdr", js.yes(true)),
+            ("sort", js.text("throughput")),
+            ("require_parameters", js.yes(true)),
+            ("quantizations", js.list([js.text("fp8"), js.text("bf16")])),
+            ("max_price", js.obj([("prompt", std.json.Value.from_f64(0.3)), ("completion", std.json.Value.from_f64(1.2))])),
+        ])),
+    ])
+}
+pub const ORG: str = "fragment-e2e"
+/// The poll backstop runs this often here (5 minutes in production).
+pub const POLL_S: u32 = 2
+/// The fleet's bound on one file a person sends (`upload_max_bytes`):
+/// below a zone's, so a test makes a file past it cheaply, and named, so
+/// the routes and the clients' checks are seen to read the deployment's
+/// (lanes/blobs.rs, shell.rs, chat.rs). Above every person's upload the
+/// other lanes make (export's 12 MiB).
+pub const UPLOAD_MAX_BYTES: u64 = 16_000_000
+/// How long a deleted fragment's cleanup may take (`Suite::ended_cleaned`):
+/// at `MEMBERS_MAX` members, its alarm tells the lists a batch a pass (a
+/// few seconds here; on a preview, each list a Principal made on the spot).
+pub const ENDED_CLEANUP_IN: u64 = os.secs(120)
+/// The pending sign-ins this fleet keeps: small, so the signin lane fills
+/// the table and proves the oldest goes first in a few hundred requests.
+pub const SIGNINS_PENDING_MAX: u64 = 200
+/// The local node's CLI codes an address may ask for a minute
+/// (`FRAGMENT_CLI_BEGINS_PER_IP_MINUTE`): above what a section's people ask
+/// for in a minute, from the run's one address, and small enough for the
+/// signin section to pass it from another.
+pub const CLI_BEGINS_PER_IP_MINUTE: u32 = 120
+/// A new person's plan here: a seat, so each starts the month with its
+/// included credit (production's is `guest`).
+pub const DEFAULT_PLAN: str = "seat"
+/// How long a computer whose sleep's save keeps failing stays awake here
+/// (`computers.unsaved_max_ms`; thirty minutes in production): short, so
+/// the computers lane sees the bound run out and its owner told of it.
+pub const UNSAVED_MAX_MS: u64 = 45_000
+/// The disks lane's node's (`Shape::Disks`): long enough that a stop whose
+/// final flush its storage holds up is kept past its exit wait, within the
+/// bound (the lane's outage at a stop, FIN-783), as on a real deployment.
+pub const DISKS_UNSAVED_MAX_MS: u64 = 600_000
+/// The WorkOS fake's environment.
+pub const WORKOS_CLIENT: str = "client_fragment_e2e"
+pub const WORKOS_KEY: str = "sk_test_fragment_e2e"
+/// The Stripe fake's account key, the node's webhook endpoint's signing
+/// secret, and its portal configuration (docs/billing.md).
+pub const STRIPE_KEY: str = "sk_test_fragment_e2e_stripe"
+pub const STRIPE_WEBHOOK: str = "whsec_fragment_e2e"
+pub const STRIPE_PORTAL: str = "bpc_fragment_e2e"
+/// The Workers Observability fake's account and its read-only key, which
+/// the operators' glance reads its logs with.
+pub const OBSERVABILITY_ACCOUNT: str = "e2e0000000000000000000000000beef"
+pub const OBSERVABILITY_KEY: str = "e2e-observability-read"
+/// The node's Worker as its lines name it (`$workers.scriptName`); another
+/// deployment's lines in the same account name another.
+pub const OBSERVABILITY_SCRIPT: str = "fragment-e2e"
+/// Where the platform's mail says it comes from on the e2e's node.
+pub const MAIL_FROM: str = "fragment <mail@fragment.localhost>"
+/// The branch a rehearsal of the hosted lane shapes the local node as.
+pub const REHEARSAL_BRANCH: str = "rh"
+/// What the fleet's computers may swap in (docs/computers.md): the
+/// platform's own catalog, as the hosted e2e deploys it
+/// (`deploy/e2e.jsonc`: Google, and all eight operator keys, at their real
+/// hosts, which the swap sends to
+/// the upstream fake), each key a test value; and an own key's provider
+/// behind basic auth, the e2e's alone.
+pub const SWAP_CONNECTION: str = "google"
+pub const SWAP_CONNECTION_HOST: str = "www.googleapis.com"
+pub const SWAP_CONNECTION_ENV: str = "GOOGLE_OAUTH_ACCESS_TOKEN"
+/// The connection's note (its row's `note`, the only one in the e2e's
+/// catalog), which settings shows under its name.
+pub const SWAP_CONNECTION_NOTE: str = "Google is still reviewing this app, so Google shows a warning that it isn't verified when you connect."
+/// The operator keys, each its test value and its environment variable.
+pub const SWAP_KEYS: [(str, str, str); 8] = [
+    ("x", "x-bearer-e2e-51a3", "X_API_BEARER_TOKEN"),
+    ("firecrawl", "fc-e2e-631b", "FIRECRAWL_API_KEY"),
+    ("fal", "fal-e2e-920a", "FAL_KEY"),
+    ("browser-use", "bu-e2e-a278", "BROWSER_USE_API_KEY"),
+    ("perplexity", "pplx-e2e-7f3a9c", "PERPLEXITY_API_KEY"),
+    ("google-places", "AIza-e2e-places-51b2", "GOOGLE_PLACES_API_KEY"),
+    ("xai", "xai-e2e-0c4d22", "XAI_API_KEY"),
+    ("elevenlabs", "sk_e2e_eleven_9e1f", "ELEVENLABS_API_KEY"),
+]
+/// The operator key a node shaped `Shape::OneKeyMore` adds (its name, its
+/// test value, its environment variable), and its catalog row: $0.02 a
+/// call at list.
+pub const ADDED_KEY: (str, str, str) = ("e2e-added", "e2e-added-key-3f9b", "E2E_ADDED_KEY")
+pub fn added_key_row() -> std.json.Value {
+    let (name, _, env) = ADDED_KEY
+    js.obj([
+        ("name", js.of(name)),
+        ("kind", js.text("operator")),
+        ("hosts", js.list([js.text("api.added.test")])),
+        ("placements", js.list([js.obj([("header", js.text("authorization")), ("format", js.text("Bearer {}"))])])),
+        ("env", js.list([js.of(env)])),
+        ("price", js.obj([("micros", js.of(20_000i64)), ("per", js.of(1i64))])),
+    ])
+}
+/// A connection a person connects several accounts at (its row's
+/// `accounts_max`), through the WorkOS fake's stand-in provider as
+/// `e2e-oauth` is, which stays one account a person: both paths run. It
+/// offers read and write alone, as a provider with no read-only scope does
+/// (`one_access_connection_oauth`), and `e2e-oauth` both accesses.
+pub const SEVERAL: str = "e2e-several"
+pub const SEVERAL_MAX: u8 = 3
+pub const SEVERAL_HOST: str = "several.test"
+pub const SEVERAL_ENV: str = "E2E_SEVERAL_TOKEN"
+/// A connection whose accounts each live at a host of their own (its row's
+/// `account_host`, as Salesforce's orgs do), through the WorkOS fake's
+/// stand-in provider: its named host, and the stand-in's suffix
+/// (`fragment_fakes::workos::ACCOUNT_HOSTS_UNDER`), each account's own host
+/// the one its Pipes metadata names.
+pub const ORG_CONNECTION: str = "e2e-org"
+/// A connection whose OAuth client authenticates with HTTP Basic (its
+/// row's `client_auth`, as Zoom's, Airtable's, Xero's and Notion's token
+/// endpoints ask), through the WorkOS fake's stand-in provider's client
+/// that takes its header alone (`fragment_fakes::workos::BASIC_CLIENT`);
+/// `e2e-oauth`'s authenticates in the body, so both run.
+pub const BASIC_CONNECTION: str = "e2e-basic"
+pub const BASIC_CONNECTION_HOST: str = "basic.test"
+pub const BASIC_CONNECTION_ENV: str = "E2E_BASIC_TOKEN"
+/// A connection whose provider asks for its person's scopes and answers
+/// their grant as Slack does for a user token (its row's `format`, as
+/// deploy/providers/slack-user.jsonc names it),
+/// through the WorkOS fake's Slack-shaped client
+/// (`fragment_fakes::workos::SLACK_CLIENT`).
+pub const SLACK_SHAPED: str = "e2e-slack"
+pub const SLACK_SHAPED_HOST: str = "slack.test"
+pub const SLACK_SHAPED_ENV: str = "E2E_SLACK_TOKEN"
+pub const ORG_CONNECTION_HOST: str = "login.org.test"
+pub const ORG_CONNECTION_ENV: str = "E2E_ORG_TOKEN"
+pub const SWAP_OWN: str = "e2e-mail"
+pub const SWAP_OWN_HOST: str = "api.mail.test"
+pub const SWAP_OWN_ENV: str = "E2E_MAIL_KEY"
+/// The person's own OpenRouter (deploy/e2e.jsonc's row): connected through
+/// its sign-in, which a local run makes at the OpenRouter fake; its models'
+/// calls go to the fake through the swap's upstream.
+pub const SWAP_ROUTER: str = "openrouter"
+pub const SWAP_ROUTER_HOST: str = "openrouter.ai"
+pub const SWAP_ROUTER_ENV: str = "OPENROUTER_API_KEY"
+
+/// The fleet's provider catalog: `deploy/e2e.jsonc`'s, its keys' store
+/// names dropped (the deploy's), Google with its note, and the own key's
+/// provider; OpenRouter's sign-in at `router_oauth` (the fake's) when one
+/// is named.
+pub fn swap_providers(router_oauth: Option<std.json.Value>) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let text = files.read_to_string(paths.join(fragment.devstack.repo_root(), "deploy/e2e.jsonc")) catch { e => fail base.oops("$e") }
+    let config: std.json.Value = js.parse(fragment.devstack.strip_comments(text)) catch { e => fail base.oops("$e") }
+    let named = js.array(js.at(config, "providers")) ?? fail base.oops("deploy/e2e.jsonc names its providers")
+    // a connection named by its row is that row (devstack::rows), as a deploy reads it
+    let rows = fragment.devstack.rows.resolved(named, fragment.devstack.repo_root())?
+    for r in mut rows {
+        if !r.is_object() { fail base.oops("a provider is an object") }
+        let _ = js.drop(mut r, "key")
+        if router_oauth is .Some(o) && js.at(r, "name") == js.of(SWAP_ROUTER) {
+            js.put(mut r, "oauth", o.clone())
+        }
+        if js.at(r, "name") == js.of(SWAP_CONNECTION) {
+            js.put(mut r, "note", js.of(SWAP_CONNECTION_NOTE))
+        }
+    }
+    rows.push(js.obj([
+        ("name", js.of(SWAP_OWN)),
+        ("kind", js.text("own")),
+        ("hosts", js.list([js.of(SWAP_OWN_HOST)])),
+        ("placements", js.list([js.obj([("basic", js.text("password"))])])),
+        ("env", js.list([js.of(SWAP_OWN_ENV)])),
+    ]))
+    fragment.core.catalog.Catalog.parse("${std.json.encode(js.list(rows.clone()))}") catch { e => fail base.oops("the e2e's catalog: $e") }
+    js.list(rows)
+}

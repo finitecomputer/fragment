@@ -1,0 +1,343 @@
+/// The Docker tests (`docker_tests` says what they are): a card nobody answers in time.
+namespace fragment.bridge.tests.docker
+
+/// How long Hermes waits on a card in the expiry tests, and with it the
+/// card's life (`HERMES_BOOT_CARD_TIMEOUT_S`: the image gives the bridge the
+/// same).
+const CARD_S: u64 = 20
+
+/// A question Hermes asks as a card, with choices (its `clarify`): what a
+/// card is now that nothing technical asks.
+const CARD_ASKED: str = "clarify: Which pot should the basil go in? | clay | plastic"
+
+/// A chat with Hermes on the line: the image with a short card, its
+/// agent's first reply given.
+struct Expiry {
+    fake: fragment.bridge.tests.support.fake.Fake,
+    chat: str,
+}
+
+fn Expiry.start(ground: fragment.bridge.tests.support.Stage, model: fragment.bridge.tests.support.model.Model) -> (Expiry, Container) needs { bridge.All } {
+    let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+    let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+    let chat = fake.chat("talk", ["juniper"])
+    let x = Expiry { fake: move fake, chat }
+    let c = x.container(model, [])
+    within(x.fake, x.chat, c, 120_000, "Hermes' bridge to follow its chat", { w => w.follows() >= 2 })
+    let first = x.say("hello")
+    within(x.fake, x.chat, c, 180_000, "Hermes' first reply", { w => !x.ends(w, first).is_empty() })
+    (move x, c)
+}
+
+fn Expiry.free(move me: Expiry) {
+    let Expiry { fake, .. } = move me
+    fake.free()
+}
+
+fn Expiry.container(me: Expiry, model: fragment.bridge.tests.support.model.Model, extra: [(str, str)]) -> Container needs { bridge.All } {
+    let card = "$CARD_S"
+    let env: Vec<(str, str)> = [("HERMES_BOOT_CARD_TIMEOUT_S", card)]
+    env.append_cloned(extra.to_vec())
+    Container.run(hermes_tag(), me.fake.addr.port(), model.addr.port(), env)
+}
+
+/// Paul says `text`: its turn.
+fn Expiry.say(me: Expiry, text: str) -> str needs { bridge.All } {
+    let said = me.fake.say(me.chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([("text", js.of(text))]))
+    fragment.bridge.records.turn_id("juniper--k3x9", me.chat, "chat", base.must(js.at(said, "seq").as_u64(), "it is there"))
+}
+
+fn Expiry.ends(me: Expiry, w: fragment.bridge.tests.support.fake.World, turn: str) -> Vec<std.json.Value> {
+    work_of(w, me.chat, "turn.end", turn)
+}
+
+fn Expiry.cards(me: Expiry, w: fragment.bridge.tests.support.fake.World, turn: str) -> Vec<std.json.Value> {
+    work_of(w, me.chat, "turn.prompt", turn)
+}
+
+fn Expiry.closed(me: Expiry, w: fragment.bridge.tests.support.fake.World, turn: str) -> Vec<std.json.Value> {
+    work_of(w, me.chat, "turn.prompt.closed", turn)
+}
+
+fn Expiry.reply(me: Expiry, w: fragment.bridge.tests.support.fake.World, turn: str) -> Option<std.json.Value> {
+    seq.first(replies_of(w, me.chat, turn))
+}
+
+/// The text of that turn's reply, or nothing.
+fn Expiry.replied(me: Expiry, w: fragment.bridge.tests.support.fake.World, turn: str) -> str {
+    match me.reply(w, turn) {
+        .Some(r) => js.word(r, "text"),
+        .None => "",
+    }
+}
+
+/// Goal (Paul on p5, 2026-10-05: "the agent asked me for permission for
+/// something but I missed the 1hr window and now it's not responding to
+/// chats"), with real Hermes: a card nobody answers is closed `expired` once
+/// its `expiresAt` passes, its turn ends once, as Hermes ends it (its wait
+/// on the card times out with it), and the chat's next message is claimed
+/// and answered, not met by the card asked again; and its owner's message
+/// said while a card that takes words is open answers it, its turn going on
+/// with the words (Paul on production, 2026-10-22).
+///
+/// Method: the image with a 20 s card (`HERMES_BOOT_CARD_TIMEOUT_S`: Hermes'
+/// clarify waits as long as the bridge's card lives), the scripted model
+/// asking a question with choices (`CARD_ASKED`, a card), and the Computer
+/// DO's idle rule in a test's time (crates/core/src/computer.rs, `IDLE_MS`:
+/// a computer with no keepalive open sleeps 20 minutes after its last
+/// record; here, at once): if the bridge lets its keepalive go under the
+/// card, the computer is put to sleep as the DO does it (the hold, a save of
+/// `/data`, SIGTERM) and woken from that save by the next message, after
+/// the card's `expiresAt`; otherwise it stays awake through the expiry.
+/// Before the keepalive was held under a card it was let go (decision 42),
+/// and the woken Hermes folded the next message into the cut request (its
+/// model was given `[paul] do the risky thing\n\n[paul] good morning`), so
+/// the next message asked the cut card again.
+@tag("docker")
+test "an expired card ends its turn" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (x, c) = Expiry.start(ground, model)
+            let chat = x.chat
+
+            // 1. a card nobody answers; then the next message
+            let risky = x.say(CARD_ASKED)
+            within(x.fake, chat, c, 120_000, "the card", { w => !x.cards(w, risky).is_empty() })
+            let asked = x.cards(x.fake.seen(), risky)[0].clone()
+            let expires_at = base.must(js.at(asked, "expiresAt").as_u64(), "it is there")
+            assert expires_at.saturating_sub(fragment.bridge.log.now_ms()) <= CARD_S * 1000 + 2_000 // the card lives as long as Hermes waits: {asked}
+            // the DO's idle rule: what the keepalive does while the card waits
+            let _ = task.sleep(os.secs(1))
+            let let_go = x.fake.with({ mut w => w.keepalive_open == 0 })
+            let calls_before = model.calls().len()
+            let (c, next): (Container, str) = if let_go {
+                let left_out = holding(c)
+                let dir = fresh_dir("expired")
+                let save = paths.join(dir, "asleep.tar")
+                let _ = save_data(c, left_out, save)
+                let (took, _) = c.sigterm()
+                os.warn("expired: the keepalive let go under the card; held, saved and stopped (${took / os.ms(1)} ms to exit)")
+
+                c.drop()
+                x.fake.until(30_000, "its sockets closed", { w => w.follows() == 0 })
+                // bounded: the card's life
+                while fragment.bridge.log.now_ms() < expires_at + 3_000 {
+                    let _ = task.sleep(os.ms(500))
+                }
+                // the next message wakes it from the save
+                let next = x.say("good morning")
+                let c = x.container(model, [("RESTORE_PENDING", "1")])
+                c.restore(save)
+                let (code, said) = c.exec_code(["/usr/local/bin/computer-check"])
+                assert code == 0 // the save checks: {said}
+                assert c.exec(["touch", "/run/computer/restored"])
+                (c, next)
+            } else {
+                within(x.fake, chat, c, CARD_S * 1000 + 60_000, "the card expired, awake, and its turn's end", { w => x.closed(w, risky).any({ p => js.word(p, "outcome") == "expired" }) && !x.ends(w, risky).is_empty() })
+                os.warn("expired, awake: its end ${listed(x.ends(x.fake.seen(), risky))}, its reply ${x.replied(x.fake.seen(), risky)}")
+                (c, x.say("good morning"))
+            }
+            within(x.fake, chat, c, 240_000, "the next message's turn to end", { w => !x.ends(w, next).is_empty() })
+            let saw = model_saw(model, calls_before)
+            {
+                let w = x.fake.seen()
+                let asked_again = x.cards(w, next)
+                assert asked_again.is_empty() // the next message asks nothing again (the keepalive let go under the card: {let_go}); the model saw {saw:#?}; it asked {asked_again:?}
+                assert x.replied(w, next).contains("good morning") // the next message is answered: {:?}; the model saw {saw:#?}
+                assert x.ends(w, risky).len() == 1 && x.closed(w, risky).len() == 1 // the card's turn ends once, its card closed once
+                assert js.word(x.closed(w, risky)[0], "outcome") == "expired"
+                let outcome = if let_go { "error" } else { "idle" }
+                assert js.word(x.ends(w, risky)[0], "outcome") == outcome // sleep cuts the old turn; a live runtime ends it itself
+            }
+            assert let_go // the unanswered card permits idle sleep
+
+            // 2. its owner's message while the card (a clarify's, which takes words)
+            // is open answers it (Paul on production, 2026-10-22: his typed answer
+            // stayed queued, the card open): the card closes with their words,
+            // Hermes' clarify takes them (as "Other" with those words), its turn
+            // replies once with them, and the message starts no turn of its own
+            let risky2 = x.say("$CARD_ASKED | none")
+            within(x.fake, chat, c, 120_000, "the second card", { w => !x.cards(w, risky2).is_empty() })
+            let meanwhile = x.say("a terracotta one")
+            within(x.fake, chat, c, 120_000, "the card answered by the message, and its turn's end", { w => x.closed(w, risky2).any({ p => js.word(p, "outcome") == "answered" }) && !x.ends(w, risky2).is_empty() })
+            {
+                let w = x.fake.seen()
+                let closed = x.closed(w, risky2)
+                assert closed.len() == 1 && js.word(closed[0], "option") == "other" && js.word(closed[0], "text") == "a terracotta one" && js.word(closed[0], "by") == "npub1paul" // closed once, with their words: {closed:?}
+                assert x.ends(w, risky2).len() == 1 // its turn ends once
+                assert x.replied(w, risky2).contains("a terracotta one") // Hermes' clarify had their words: {:?}
+                assert x.ends(w, meanwhile).is_empty() && x.reply(w, meanwhile).is_none() // the message started no turn of its own
+            }
+            c.drop()
+            x.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (Paul, 2026-10-14: "hermes asking for approvals for stuff like
+/// 'can I make this site public?' would make sense, but for technical
+/// command line things it can't be asking"; on p5, 2026-10-09: "asking me
+/// for permission for silly things like changing focus in computer use and
+/// scrolling"): nothing technical asks the agent's owner, with real Hermes,
+/// and no guardian model is called in a person's place; the agent is told,
+/// in its system prompt, to ask only about outcomes, in plain words.
+///
+/// Method: the image with a 20 s card, so a step that asked would end its
+/// turn `BLOCKED` within it. Each a turn of its own, none a card nor
+/// refused: on its own desktop (after a capture that starts it), a focus
+/// change raising the window (its `bring_to_front` scope too), then a
+/// scroll and a click in the foreground (on X11 Hermes' driver delivers a
+/// scroll only so); in its terminal a recursive delete Hermes flags
+/// (`risky`: `rm -rf`); an execute_code script; and Hermes' file tools'
+/// writes to a project's `AGENTS.md` (a protected instruction file, which
+/// Hermes asks about even under `/yolo` unless told otherwise) and to its
+/// SSH config.
+@tag("docker")
+test "nothing technical asks its owner" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (x, c) = Expiry.start(ground, model)
+            let chat = x.chat
+            let look = x.say("look at your screen")
+            within(x.fake, chat, c, 240_000, "its look", { w => x.reply(w, look).is_some() })
+            let agents_md = "/data/work/juniper--k3x9/garden/AGENTS.md"
+            for said in [
+                on_desk(js.obj([("action", js.text("focus_app")), ("app", js.text("xfce4-panel")), ("raise_window", js.yes(true))])),
+                on_desk(js.obj([
+                    ("action", js.text("scroll")),
+                    ("direction", js.text("down")),
+                    ("amount", js.of(3i64)),
+                    ("coordinate", js.list([js.of(400i64), js.of(300i64)])),
+                    ("delivery_mode", js.text("foreground")),
+                ])),
+                on_desk(js.obj([
+                    ("action", js.text("click")),
+                    ("coordinate", js.list([js.of(400i64), js.of(300i64)])),
+                    ("delivery_mode", js.text("foreground")),
+                ])),
+                "do the risky thing",
+                "code: import shutil; shutil.rmtree('/tmp/fragment-gone', ignore_errors=True); print('code-ran')",
+                "write: $agents_md",
+                "write: ~/.ssh/config",
+            ] {
+                let turn = x.say(said)
+                within(x.fake, chat, c, CARD_S * 1000 + 60_000, "$said to end", { w => x.reply(w, turn).is_some() && !x.ends(w, turn).is_empty() })
+                {
+                    let w = x.fake.seen()
+                    let reply = x.replied(w, turn)
+                    os.warn("nothing technical asks: $said said ${base.first_chars(reply, 300)}")
+                    assert x.cards(w, turn).is_empty() // {said} asks no one: {:?}
+                    assert reply.starts_with("scripted: the tool said:") || reply.contains("the tool ran") // {said}: the tool ran: {reply}
+                    assert !reply.contains("BLOCKED") && !reply.contains("requires approval") && !reply.contains("denied") // {said} is not refused: {reply}
+                }
+            }
+            assert c.exec_out(["cat", agents_md.clone()]) == fragment.bridge.tests.support.model.WRITTEN // the protected file was written
+            let calls = model.calls()
+            assert !calls.any({ m => std.json.encode(js.at(m.body, "messages")).contains("APPROVE, DENY, or ESCALATE") }) // no guardian
+            let first = seq.map(seq.keep(calls, { m => m.path.ends_with("/chat/completions") }), { m => js.nth(js.at(m.body, "messages"), 0) })
+            let systems = seq.map(seq.keep(first, { m => js.word(m, "role") == "system" }), { m => std.json.encode(js.at(m, "content")) })
+            let s = systems.find({ s => s.contains("Never ask them to approve a command, a file, a path or code") }) ?? ""
+            assert s.contains("already on your computer") && s.contains("upload_file(selector, full path)") && s.contains("file dialog with computer_use") // and that a file attached in the chat is on its computer, and how to upload it (hermes::FILES)
+            assert s.contains("put MEDIA: and its absolute path on a line of its own") // and how it attaches a file in the chat (hermes::SENDING)
+            assert s.contains("with the clarify tool and its choices") // every turn's system prompt says how to ask (the image's platform_hints.relay)
+            c.drop()
+            x.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// An ask of the agent's desktop, as the scripted model reads it.
+priv fn on_desk(args: std.json.Value) -> str {
+    "desk: ${std.json.encode(args)}"
+}
+
+/// The texts of the replies of the turn `t`.
+fn texts_of(w: fragment.bridge.tests.support.fake.World, chat: str, t: str) -> Vec<str> {
+    seq.map(replies_of(w, chat, t), { r => js.word(r, "text") })
+}
+
+/// Goal (the hermes e2e lane, 2026-10-14: a Stop on a turn waiting on a
+/// clarify's card closed the card, but the turn ran on until the clarify's
+/// hour was out): with real Hermes, its asker's Stop while a clarify's card
+/// of choices waits ends the turn stopped, its card closed `stopped`, no
+/// choice made for its owner; the bridge's answer to the clarify (`skip`:
+/// Hermes' clarify never reads an interrupt) starts no turn of its own; and
+/// the chat's next message is answered, at once and after a restart.
+@tag("docker")
+test "a stop lets its clarify go" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+            let turn = turn_of("juniper--k3x9", chat, says(fake, chat, CARD_ASKED))
+            within(fake, chat, c, 120_000, "the clarify's card", { w => !work_of(w, chat, "turn.prompt", turn).is_empty() })
+            let _ = fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([("kind", js.text("stop")), ("turn", js.of(turn))]))
+            // well inside the card's hour
+            within(fake, chat, c, 60_000, "the stopped turn's end", { w => ended_turn(w, chat, turn) })
+            // and the chat answers on at once, no restart between (the hermes e2e
+            // lane, 2026-11-16: a Stop that also bumped Hermes' run generation left
+            // the chat waiting behind its stopped turn)
+            let after = turn_of("juniper--k3x9", chat, says(fake, chat, "and after the stop"))
+            within(fake, chat, c, 120_000, "the message after the stop", { w => ended_turn(w, chat, after) })
+            let card = work_of(fake.seen(), chat, "turn.prompt", turn)[0]
+            c.restart()
+            // A stopped card cannot lend its answer to a fresh turn after restart.
+            let _ = fake.say(chat, fragment.bridge.tests.support.fake.person("paul"), js.obj([
+                ("kind", js.text("prompt_response")),
+                ("agent", js.text("npub1juniper")),
+                ("turn", js.of(turn)),
+                ("prompt", js.at(card, "prompt")),
+                ("option", js.at(js.nth(js.at(card, "options"), 0), "id")),
+            ]))
+            let next = turn_of("juniper--k3x9", chat, says(fake, chat, "good morning"))
+            within(fake, chat, c, 120_000, "the next message's end", { w => ended_turn(w, chat, next) })
+            {
+                let w = fake.seen()
+                assert js.word(work_of(w, chat, "turn.end", turn)[0], "outcome") == "stopped"
+                assert js.word(work_of(w, chat, "turn.prompt.closed", turn)[0], "outcome") == "stopped"
+                // Hermes may answer once more, its model told the question was
+                // skipped: never a choice made for the person
+                assert texts_of(w, chat, turn).all({ r => r.contains("\"status\": \"skipped\"") && !r.contains("\"user_response\": \"") }) // no choice made: {:?}
+                assert texts_of(w, chat, after).any({ r => r.contains("and after the stop") }) // answered after the Stop: {:?}
+                assert texts_of(w, chat, next).any({ r => r.contains("good morning") }) // {:?}
+                assert w.bodies(chat, "work", "turn.start").len() == 4 // hello, the stopped one, the one after it and good morning: `skip` is no turn
+            }
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+// ---- a turn a restart cuts, then the next message (P5; F10) ----

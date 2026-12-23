@@ -1,0 +1,398 @@
+namespace fragment.formats.zip
+
+/// Archives, sound and broken, deflated and in hex, each with where it is said
+/// to start (all ones: to be found) and what the crate `zip` 9.0.5 reads in
+/// it, a line a file: its name's bytes, its name, whether it is a folder and
+/// a link, its path when that stays inside, its sizes and CRC-32, its mode,
+/// its time, the index of its name, where its bytes begin and how they are
+/// packed, and their length and CRC-32 or why they are refused. They were
+/// picked from archives made at random; the same comparison was run over
+/// 165,000 of them, each read twice.
+priv fn archives() -> Vec<(str, u64, str)> {
+    [
+        ("0bf0666563c00000", 0xffffffffffffffff,
+            ""),
+        ("0bf0666563c00000", 0x10000000000,
+            ""),
+        ("ab09f0666563c00000", 0xffffffffffffffff,
+            ""),
+        ("ab09f0666563c00000", 0x10000000000,
+            ""),
+        ("0bf06663d36180005d2024160478b3b123f319c162ac6c982a01", 0xffffffffffffffff,
+            ""),
+        ("0bf06663d36180005d2024160478b3b123f319c162ac6c982a01", 0x0,
+            ""),
+        ("5b13e0cdc6a6c30001ba40482c00ea6347e63382c558d930550200", 0xffffffffffffffff,
+            ""),
+        ("5b13e0cdc6a6c30001ba40482c00ea6347e63382c558d930550200", 0x0,
+            ""),
+        ("0300", 0xffffffffffffffff,
+            "error invalid Zip archive: Could not find EOCD"),
+        ("0300", 0x1,
+            "error invalid Zip archive: Could not find EOCD"),
+        ("4b0ff066656300031606040000", 0xffffffffffffffff,
+            "error invalid Zip archive: No CDFH found"),
+        ("4b0ff066656300031606040000", 0x28,
+            "error invalid Zip archive: No CDFH found"),
+        ("0bf066656340060a200200", 0xffffffffffffffff,
+            "error invalid Zip archive: Invalid CDFH offset in EOCD"),
+        ("0bf066656340060a200200", 0x10000000000,
+            "error invalid Zip archive: Invalid CDFH offset in EOCD"),
+        ("0bf066656340071c00", 0xffffffffffffffff,
+            "error invalid Zip archive: EOCD comment exceeds file boundary"),
+        ("0bf066656340071c00", 0x0,
+            "error invalid Zip archive: EOCD comment exceeds file boundary"),
+        ("0bf06663d36180005d2024160478b3b123f319c162ac6c20f67f2040d000", 0x28,
+            "error invalid Zip archive: Could not find EOCD64"),
+        ("0bf0e663d36180005d2024160478b3b123f319c162ac6c30fe7f2080b000", 0xffffffffffffffff,
+            "error invalid Zip archive: Could not find EOCD64"),
+        ("0bf066650300", 0xffffffffffffffff,
+            "error invalid Zip archive: Unexpected end of zip::format::blocks::Zip32CDEBlock"),
+        ("0bf066650300", 0x1,
+            "error invalid Zip archive: Unexpected end of zip::format::blocks::Zip32CDEBlock"),
+        ("0bf066656364400700", 0xffffffffffffffff,
+            "error unsupported Zip archive: Support for multi-disk files is not implemented"),
+        ("0bf066656364400700", 0x0,
+            "error unsupported Zip archive: Support for multi-disk files is not implemented"),
+        ("0bf06663d36180005d2024160478b3b1c3d88c501ce0cdca06e2ff8702882c00", 0xffffffffffffffff,
+            "error invalid Zip archive: Invalid EOCD64 Locator CD offset"),
+        ("0bf06663d36180005d2024160478b3b1c3d88c501ce0cdca06e2ff8702882c00", 0x28,
+            "error invalid Zip archive: Invalid EOCD64 Locator CD offset"),
+        ("0bf06663d36180005d2024160478b3b123f399c062ac6c30fe7f2080b000", 0xffffffffffffffff,
+            "error invalid Zip archive: Multi-disk ZIP files are not supported"),
+        ("0bf06663d36180005d2024160478b3b123f399c062ac6c30fe7f2080b000", 0x0,
+            "error invalid Zip archive: Multi-disk ZIP files are not supported"),
+        ("0bf066656300024606640000", 0xffffffffffffffff,
+            "error invalid Zip archive: Unexpected end of zip::format::blocks::ZipCentralEntryBlock"),
+        ("0bf066656300024606640000", 0x5dc,
+            "error invalid Zip archive: Unexpected end of zip::format::blocks::ZipCentralEntryBlock"),
+        ("0bf06663d36180005d20241a0478b3b123f319c162ac6c30fe7f2080b000", 0xffffffffffffffff,
+            "error invalid Zip archive: Invalid EOCD64: inconsistent number of files"),
+        ("0bf066656300024606646064f9815f42f2cdf1e8caab5fe669e6fcdc32559e4b79e5551383c7c2d61dd701", 0xffffffffffffffff,
+            "error invalid Zip archive: Invalid Central Directory header"),
+        ("0bf066656300024606646064f9815f42f2cdf1e8caab5fe669e6fcdc32559e4b79e5551383c7c2d61dd701", 0x0,
+            "error invalid Zip archive: Invalid Central Directory header"),
+        ("0bf06666116160e06060b0ca498c6240022c40ec6ca55f11e0cdc824c2804b0d0b48180cfe2f6480ea282d606008f0666503f11981d00c482b81d50000", 0xffffffffffffffff,
+            "error i/o error: failed to fill whole buffer"),
+        ("0bf06666116160e06060a87e54e7f56bc5d6538c0c0c0c20cc04c47a7ad703bc199944847129616580000528ada7575ac0cbc018e0cdcac60056c4c8600aa415c19200", 0x0,
+            "error i/o error: failed to fill whole buffer"),
+        ("0bf06666116160e06060b0ca498c6240028c40fc3fc09b9149840197027624a520f0bfb482832166d289006f56368838238319909607cb0200", 0xffffffffffffffff,
+            "error invalid Zip archive: Extra field content truncated"),
+        ("0bf06666116160e0606048cad7129d20bb3f9f9181810186ff7f08f066641211c6a58289010218a1f4ffd282006f563688102383219056004b0000", 0xffffffffffffffff,
+            "error invalid Zip archive: Extra field 0x7075 header truncated"),
+        ("0bf06666e1628000450664c004c4068901de8c4c5cccb85428c0d94b1a19a0ea59d9402c46203400d2101500", 0xffffffffffffffff,
+            "error invalid Zip archive: Variable-length field extends beyond file boundary"),
+        ("0bf06666116160e0e060b0ca498c6200022606086001623d3d43436686006f462639665caad81860e06d3f03548fdcc2691a870b03bc59c1928c406801a455c0aa00", 0x0,
+            "error invalid Zip archive: Extra field content truncated"),
+        ("0bf06666116160e06060b0ca498c6240028c40ac1fe0cdc804c222c2b8147142590227beea8368fdd010a0f04c5686c301deac6c10358c0c16405a19ac2e1b00", 0xffffffffffffffff,
+            "error invalid Zip archive: Extended timestamp field is empty"),
+        ("0bf06666116160e06060b0ca498c6240028c40ac1fe0cdc804c222c2b8147142590227beea8368fdd010a0f04c5686c301deac6c10358c0c16405a19ac2e1b00", 0x0,
+            "error invalid Zip archive: Extended timestamp field is empty"),
+        ("0bf06666116168ab6160b0ca498c624002cc409c6c5511e0cdc824c78c4b090f9cbda49101a2a1349981e1df291606ad6a7b99006f563690302310da026945b05200", 0xffffffffffffffff,
+            "error invalid Zip archive: Unicode extra field is too small"),
+        ("0bf06666116160e06060481378339f01093001b19e7e8037239308036e15a800a49e950dc46204420320ad00160700", 0xffffffffffffffff,
+            "2e2f | ./ | true false | <> | 0 0 00000000 | - | - | 0 | 32 Stored | 0 00000000"),
+        ("0bf06666116160e0e060b0ca498c72deb7fd0533030303231083683dfd446f1686006f462639665caa041860e06dff7f2000ea61044b72c02502bc59d918c0628c0c8e405a052c0a00", 0xffffffffffffffff,
+            "error invalid Zip archive: ZIP64 extra field truncated"),
+        ("0bf06666116160e0e060b0ca498c72deb7fd0533030303231083683dfd446f1686006f462639665caa041860e06dff7f2000ea61044b72c02502bc59d918c0628c0c8e405a052c0a00", 0x0,
+            "error invalid Zip archive: ZIP64 extra field truncated"),
+        ("0bf06666116160e06060b0ca498c624002ac40acaf5f5c5416e0cdc824228c5b1103238810808a40b5b0b2416418198c81b432580a00", 0x0,
+            "error invalid Zip archive: Variable-length field extends beyond file boundary"),
+        ("0bf06666116160e0606078b3e53523031200711203bc1999e498712b800001280d54ceca06916264d007d2f240ccca90919a93930f00", 0xffffffffffffffff,
+            "61 | a | false false | <a> | 0 0 00000000 | 0 | - | 0 | 31 Stored | 0 00000000"),
+        ("0bf06663d36180005d2044051c0cb84080371b3b329f112cc6ca862cf61f08181800", 0xffffffffffffffff,
+            "error invalid Zip archive: ZIP64 footer indicates more files on this disk than in the whole archive"),
+        ("0bf06666116160e06060b0ca498c626440006620d6d34f0cf0666412614055c20357c209650930bc7564806828ad606678af6c5f5a10e0cdca06126304422b20ad0856895d1400", 0x0,
+            "error invalid Zip archive: Extra field 0x7075 header truncated"),
+        ("0bf06663d36180005d2084014606fc20c09b8d1d99cf0816636503b1ff2301060600", 0x0,
+            "error invalid Zip archive: ZIP64 footer indicates more files on this disk than in the whole archive"),
+        ("0bf06666e1628000450664c008c40601de8c4c5cccb815c0c092460688725636881423833e9096074b0200", 0xffffffffffffffff,
+            "30 | 0 | false false | <0> | 0 0 00000000 | 33188 | 1980 1 1 0 0 0 | 0 | 31 Stored | 0 00000000"),
+        ("0bf06666116160e0e06088d9fa7b370310303120002343803723931c336e1510a000a503bc59d920fa1819f4e0e200", 0xffffffffffffffff,
+            " |  | false false | <> | 0 2 00000000 | 0 | - | 0 | 30 Deflated | incomplete deflate stream"),
+        ("0bf06666116160e0e060f8c0f2e0340310303140002310eb3133047833328930e0560203ff178248bd006f5636881423833e9056044b0200", 0xffffffffffffffff,
+            "2e | . | false false | <> | 0 2 00000000 | 33204 | - | 0 | 31 Deflated | 0 00000000"),
+        ("0bf06666116160e06060b0ca498c62400301de8c4c220cb8e52160755a4d2a44352b1b886604423d202d07960500", 0xffffffffffffffff,
+            " |  | false false | <> | 0 0 00000000 | 33060 | 2025 3 1 13 33 52 | 0 | 30 Stored | 0 00000000"),
+        ("0bf06666116160e06060b0ca498c6240028c40fc3fc09b9149840bb702085080d240e5ac6c102946067d202d0f160600", 0xffffffffffffffff,
+            "ff |   | false false | < > | 0 0 00000000 | - | 2025 3 1 13 33 52 | - | 31 Stored | 0 00000000"),
+        ("0bf06666116160e06060b0ca498c6240028c40ac1fe0cdc824228c5b010cfc5fc80051ceca06916264d007d2f2604900", 0xffffffffffffffff,
+            "2f | / | true true | <> | 0 0 00000000 | 41471 | 2025 3 1 13 33 52 | 0 | 31 Stored | 0 00000000"),
+        ("0bf06666116160e06060b0ca498c624002ac0c3c0cc956158666cb2c4f8b582f6e60b49a78794f8037239388302e0d0250960294066b2f2d6066606cf3fc778a9561af8587b55a80372b1b489211089d81b43e582900", 0x0,
+            "error invalid Zip archive: Unicode extra field is too small"),
+        ("0bf06666d16580004530f91f0a981844180c8c19190418d041803723932e336e5d30b0a41144e23283950d443302a10b9036018b0200", 0xffffffffffffffff,
+            "3033 | 03 | false false | <03> | 0 0 00000000 | 33188 | 1980 1 1 0 0 0 | 0 | 52 Stored | 0 00000000"),
+        ("0bf06666116160e0e06098bf7fc735c923b93f9819181818811844ebe927fee66508f0666402611106dc2a2140004a03f50578b3b231801530321802690db00400", 0xffffffffffffffff,
+            "2e2f61 | ./a | false false | <a> | 1 3 f86dc419 | 16893 | - | 0 | 33 Deflated | 1 f86dc419"),
+        ("0bf06666116160e0e060b0ca498c62000226060800d17a7acc0c01de8c4c225cb8d5c0c0ff850c601d01deac6c201623101a006925b02c00", 0xffffffffffffffff,
+            "2e2e | .. | false true | - | 0 2 00000000 | 41471 | 2025 3 1 13 33 52 | 0 | 32 Deflated | 0 00000000"),
+        ("0bf06666116160e06060b0ca498c624002cc409c18a317e0cdc824c78c4b8932942500a5811ab818e4c14c46060986453c1ed75e324ad927dfdcbf5a766948881843eeb180a48e006f5636881246861020ad08d60000", 0xffffffffffffffff,
+            "error unsupported Zip archive: NTFS extra field has an unsupported length"),
+        ("0bf0666611616060e0006245061060626080d306facc0c01de8c4c22ccc86a1c50d4c0c0924606b08e006f5636108b11080d80b412581600", 0xffffffffffffffff,
+            "302f | 0/ | true false | <0> | 0 2 00400000 | 33188 | 1980 1 1 0 0 0 | 0 | 32 Deflated | Invalid checksum"),
+        ("0bf06666116160e06060b0ca498c6240024c40aca71fe0cdc824228c4b850a9cbda49101ac9e8b4101cc67641067a895ddf6e1fb8ddffb174ff4bedf2ebd43ebacb0a09999fca590006f5636881a468610200dd10100", 0xffffffffffffffff,
+            "error unsupported Zip archive: NTFS extra field has an unsupported attribute size"),
+        ("0bf06666116160e0e060b0ca498c6200022606086003e2e4c4b42623036686006f462639665ceab81860e06d3f035c57680827c39caeb22f314c01deac20c3181881d00e48ab81d50200", 0xffffffffffffffff,
+            "error invalid Zip archive: unexpected EOF in central header of Extended Timestamp extra field"),
+        ("0bf06666e16280004506e9fbac4b19812c1066066203672bc6006f46262e662435f351d5c0c0924606888e006f563606b00246064320ad04960600", 0xffffffffffffffff,
+            "30433a | 0C: | false false | <0C:> | 1 1 a5059f1b | 33188 | 1980 1 1 0 0 0 | 0 | 33 Stored | Invalid checksum"),
+        ("0bf06666116160e06060b820fa449b0109b00271b25585a141803723930803a6a2ff40c0caa002d7b0a49101a6858b817f0d88c3c820c1b090cbfdaac89cca232dcf2a1677fd372b9372b9f5fbcfb113a501deac6c10358c0ce1405a196c0800", 0x0,
+            "error unsupported Zip archive: NTFS extra field has an unsupported length"),
+        ("0bf06666116160e0e060889266e1e1949cde29c8c0c0a0c3c8c000440c896f0f3402298606856b7f55c3241e244c0df066641261c0ad03024a937d2e81e8c4006f563610831108f581b40110b330804401", 0xffffffffffffffff,
+            "61 | a | false false | <a> | 300 17 89971909 | 16749 | - | 0 | 31 Deflated | 300 89971909"),
+        ("0bf06666116160e0e060b0ca498cea7dcf74899981818111883980b8e1ff43bd928a12c3640686006f462639665c4a551860e06d3f0392462e0605b028138304c3b7cfeee11aa1152f17757bf2963a7de55bb76caf94eefe4fae01deac6c0c60931819a280b426580700", 0xffffffffffffffff,
+            "error unsupported Zip archive: NTFS extra field has an unsupported attribute tag"),
+        ("0bf06666116160e0e060b0ca498cea7dcf74899981818111883980b8e1ff43bd928a12c3640686006f462639665c4a551860e06d3f0392462e0605b028138304c3b7cfeee11aa1152f17757bf2963a7de55bb76caf94eefe4fae01deac6c0c60931819a280b426580700", 0x0,
+            "error unsupported Zip archive: NTFS extra field has an unsupported attribute tag"),
+        ("0bf06666116160e0e060b0ca498c620002260608600162432bfd0a668600a81a06b81a06b81a1e063d3dfd8ae6f6ce83c271bc676edfbcd115e0cdc824c280cb4c11b8de258d0c501b181904186cb893834d0e045ccd59dbb24c6447c3048429d86c65423245054882dc101a12e0cdca06b18d89a10a480781550000", 0xffffffffffffffff,
+            "error invalid Zip archive: Extra field 0x5455 header truncated"),
+        ("0bf06666116160e04866b0ca498c6240022c40aca7a75f11e0cdc824c2855b0d0c2c696480eb606503b11981d008482b81e501", 0xffffffffffffffff,
+            "2e2e2f78 | ../x | false false | - | 0 0 00000000 | 33188 | 2025 3 1 13 33 52 | 0 | 34 Unsupported(99) | compression method not supported: 99"),
+        ("0bf06666116160e06060b0ca498c72deb7fd050b0303032303042406177c0af066649263c6a58605aa52014a975630300478b3b2318055303218016925b00c00", 0xffffffffffffffff,
+            " |  | false false | <> | 1 4 e8b7be43 | 0 | 2025 3 1 13 33 52 | 0 | 30 Stored | File is larger than its declared uncompressed size"),
+        ("0bf06666116160e0e060b0ca498c5ad8c763c3ccc0c0c008c41c0c3c0cfafaf6fac956fa15a91512db34253ffd49d33a1e9cccc41000d5c400d60454cbc0c90001ac40acaf5f5c54c6ce1e7eceb322f4d1c1006f462611065c563043f53142699885720b59c01a857159c3c20003ff179ac22c059912e0cdca06126602c202209d08560400", 0xffffffffffffffff,
+            "error invalid Zip archive: Extra field 0xA11E header truncated"),
+        ("0bf066661161b87c8f81e191ca5d4b0624c00ec489fa7a7afa492601de8c4c220cb895a102b8265636109711084d81b42a581200", 0xffffffffffffffff,
+            "612f2e2e2f6234 | a/../b4 | false false | <b4> | 0 0 00000000 | - | - | 0 | 37 Stored | unsupported Zip archive: Password required to decrypt file"),
+        ("0bf06666116160e06060b0ca498c6200024e06086002e2c4982d6a0e5f7bfbfeaf6509c050880c02bc1999441850e5ff430133831854950094d6b38a618473181894a17469323663108007ce7adb0f329811a88c9f77c1c50c1d99ee006f563688ab99181a81fa6dc0e682441512f3521472f38b52154a3212f3144aca53f34a2a754bcaf315922a4b528b01", 0xffffffffffffffff,
+            "error invalid Zip archive: Extra field 0x6375 header truncated"),
+        ("0bf0666611616060e0006245064b3be11520de0576060616206de01713faf600232f907968c19af7f18764f20a180eec660cf066641261c6ad0f06963432404d09f0666503b11981d008489b81e501", 0xffffffffffffffff,
+            "304e5c55 | 0N\\U | false false | <0N/U> | 2000 20 a8133e39 | 33188 | 1980 1 1 0 0 0 | 0 | 34 Deflated | corrupt deflate stream"),
+        ("0bf06666116160e0e060287c6575983fe87f3d2f0303033703042427a5a525a62627a7a425b131047833328930602ae6822a1680d26ffb41a4bebe9e7e4a6a99be9e1e0855980678b3b281c41981d00e486b83d50200", 0xffffffffffffffff,
+            " |  | false false | <> | 10 13 7fff520f | 33204 | - | 0 | 30 Deflated | File is larger than its declared uncompressed size"),
+        ("0bf06666d1656060e00062450610f80f05cc0c220c0686468c0c020c30c004a5991902bc19997499411a3bb06a8481258d2012873101deac6c209a11085d81b439581400", 0xffffffffffffffff,
+            "303132 | 012 | false false | <012> | 0 2 00000000 | 33188 | 1980 1 1 0 0 0 | 0 | 53 Unsupported(136) | compression method not supported: 136"),
+        ("0bf06666116160e0e063b0ca498c6200022606086006e24443336686006f46263966dc8a38c02c5bd6b7f20c102d3131f631ce56fa1501deac6c20214620b404d2ca608500", 0xffffffffffffffff,
+            "613136 | a16 | false false | <a16> | 0 2 00000000 | 4589 | 2025 3 1 13 33 52 | 0 | 33 Unsupported(14) | compression method not supported: 14"),
+        ("0bf066661161b85bcdc160959318c500044c0c1000a29dad981902bc19994058840155dd7f2080a813644005ce56a5158c0cd7191938e0860578b3b2816846207404d26a605100", 0xffffffffffffffff,
+            "433a | C: | false false | <> | 0 2 00000000 | - | 2025 3 1 13 33 52 | 0 | 32 Deflated | unsupported Zip archive: Password required to decrypt file"),
+        ("0bf06666116160e0e06010f3919e7fe6c8f7505e0606066e206601627d7d3dfde490f82f67b4be3c9f7effec7486006f46261106540dff8100a24194010218a134483b230307032f941f1ac2c6f0238273d193006f363627a8a02e1032a06984d1ee3083a074055600348d1d245b86a43bc09b950dc4fe0f05101300", 0x0,
+            "error invalid Zip archive: unexpected EOF in central header of Extended Timestamp extra field"),
+        ("0bf06666116160e06060b0ca498c6240024c40ece71c80539e178863628a8bca628a33128b52632a02bc199944b83015ff070226063e286f89e19c3a06b0d18c208550c0c500d6cd80aa1ba413629527032b589d0214a358ccc8c00337881d084a9325191859d1557131c883553032483008bb26ef0ad8fd44f5a3a40eeffe2ffd4fa64d97b3fad71817e3acefa71fe0cdca06f13f13c37120ed0dd60500", 0xffffffffffffffff,
+            "error invalid Zip archive: Extra field 0x000A header truncated"),
+        ("e3d8ea76b4404eb1aff2b895d78d9a1f56fb9e95a486b4326a175dd67e29ca1664b5e7cbd92707f97877047833b388303070303058e52446195fd921cec8c0c000c24c401c138aa6800109b001b1a1957e85b1418037239308032e63981950414c28e34c7690163966dc06c3c0924645246b58c1524c40980ea45d8158990124aa909897a2909b5f94aa50929198a750529e9a5752a95b529eaf905459925a0c00", 0xffffffffffffffff,
+            "error invalid Zip archive: Extra field 0x9901 header truncated"),
+        ("0bf06666116160e06060b0ca498c92bacfba949181810184418031c09b91498401b70208888f9ce3cd06a403bc59d9c0da80500f48cb836501", 0xffffffffffffffff,
+            " |  | false false | <> | 1 1 a505df1a | 16749 | 2025 3 1 13 33 52 | 0 | invalid Zip archive: Invalid local file header | invalid Zip archive: Invalid local file header"),
+        ("0bf06666116160e0e060b0ca498c6a16bbd3c3ccc0c0c008c49c401c13631f53a15f1953b59a8121c09b9149840b975a0b06410610e0aded3bcd80acb3b4829de1e6d3496c4a691a5c0c0a60358c0c120d87ae095c695e23fa75de83cdbff4398a6b36a59b664a1e2c60090d616568789fc41090979f92aa5b6664a29f9499a70fe20478b3b2417433323400692db05900", 0x0,
+            "error unsupported Zip archive: NTFS extra field has an unsupported attribute size"),
+        ("0bf06666116160e0e06488ff5bb76952ac5b2837030303083333f03024c624bdbd25a1bdddf4a57d6beb3ea1440408f06664126140d5f91f08203ae518204080e1ad234814680e2390c3cd800a4a2bd818bc66fcdbb78421c09b950d24c20884fe40da022c0f00", 0xffffffffffffffff,
+            "615c62 | a\\b | false false | <a/b> | 11 11 55465d92 | 16893 | - | 0 | 45 Unsupported(9) | compression method not supported: 9"),
+        ("0bf06666116160e06060b0ca498c6240024c409c1813e0cdc824c20052c18245053b94c508a51363fe9d626638509617e0cdca069160643007d20a40accc00125548cc4b51c8cd2f4a5528c948cc5328294fcd2ba9d42d29cf5748aa2c492d0600", 0xffffffffffffffff,
+            "615c | a\\ | true false | <a> | 0 0 00000000 | 33060 | 2025 3 1 13 33 52 | 0 | 32 Unsupported(4) | compression method not supported: 4"),
+        ("0bf06666116160e06060b0e5bda8cdd1c1ba809181810184f981585f5f4f3f25b54c5f4f0f842a8e05783332c93183d50b60530f034b1a1930750778b3b23180153332d802693db05200", 0xffffffffffffffff,
+            "2f2f2e2f6465762f2e2e2f2e2e2f78 | //./dev/../../x | false false | - | 1 1 a0058808 | 33188 | - | 0 | 45 Unsupported(4096) | compression method not supported: 4096"),
+        ("0bf06666116160e0e06110fae6bf9b01089818208093818721515f4f0f84928e276464b2b0f0305658a8b1333304783332c931a36afb0f04209a95418d81056c8002d4a0502bfdc44446060eb8c9a121bc0c320e5f141b58e4fecf5e3dc1a8b8b480958171da52d63b7a89317a01deac6c20558c40180ba44dc18666a4e6e4e40300", 0xffffffffffffffff,
+            " |  | false false | <> | 0 2 00000000 | 0 | - | 0 | 51 Unsupported(12) | compression method not supported: 12"),
+        ("0bf06666116160e06060b0ca498c2ae5490ee166606000617620d6d72f2e2a333265626262616363636266660df06664926306eb6042d7c1c6c0c400010a503a515f4fcfd0a2b422c09b950dc467044233206d00960500", 0xffffffffffffffff,
+            "612f2e2e3138 | a/..18 | false false | <a/..18> | 11 11 54630c75 | 0 | 2025 3 1 13 33 52 | 0 | 37 Unsupported(512) | compression method not supported: 512"),
+        ("0bf06666116160e08865b0ca498c326dd4aae7656060e006621620d6d337344a8e3e275cea7fefce6695347986006f46263966dc1a2080114a83b40778b3b15943f9ba4088ae06461b41697d285d810a80c6b083841391b40578b3b241d88c0cff8100a21500", 0xffffffffffffffff,
+            "2e2f3132 | ./12 | false false | <12> | 11 13 7f2a8135 | 0 | 2025 3 1 13 33 52 | 0 | 34 Unsupported(93) | compression method not supported: 93"),
+        ("0b0cf066640af06666116160e0e060b0ca498c5ad8c763c3ccc0c0c008c4dc401c13a31793925a1653616c92ccc40053cb00561bb8f50a4809582d13030f839edee7d9c7ca0aec8cc55c2e306442cc666412e1c2653a8805d31f846a17230307582f03a66dff8180894118aab795c7ff8b2190d6d363646061f8a791fdef140743a5dcba4d7b6fd4ff0ff0666373872ad40542186042a3eba1740c94aec00d8046b28394dc46727b80372b1bcc65200032869521233527271f00", 0xffffffffffffffff,
+            "error invalid Zip archive: Extra field 0x0001 header truncated"),
+        ("0b0bf06666116160e0e060b0ca498c6200026e06081000627d7d3dfd94d4327d3d3d10aa306166e871fe50f062e29c4b2d308d0c608d1c92d33b75181918401828c41013631fe36ca55f91380a8806a821ca800484c051515c54a65f9c9158940a8e0b43e3006f46263966d4c8fb0f0490c8e381ea6584d2e851c908b40816d5209344b870c7260f3c415822c56d41627276627aaa7e415e412ec22dd85ccf074f526f1d412ec4f40bc835dd50a796260778b3b28158cc40780b48ef06cb0000", 0x1,
+            "error invalid Zip archive: Extra field 0x6375 header truncated"),
+        ("0bf06666116190b48d659896fbfd080310303140003b030f837da29e9e734c8c98e432869f5962567f7a7fe432b3047833328930a06afa0f04304d10f0627d13d824a8118c0c1c709303bc59d9403423103a026963b02800", 0xffffffffffffffff,
+            "3f612e2e435c5c | ?a..C\\\\ | true false | <?a..C> | 0 2 00000000 | 33204 | 2078 7 23 13 44 44 | 0 | 49 Unsupported(93) | unsupported Zip archive: Password required to decrypt file"),
+        ("0bf06666e1628000450664c004c406890138e55981d8505f5f4f3fc09b91898b19b72130b0a491016a246ef5ac28ea151056b0b2418c63624806d2ce600500", 0xffffffffffffffff,
+            "3061 | 0a | false false | <0a> | 0 0 00000000 | 33188 | 1980 1 1 0 0 0 | 0 | 32 Stored | 0 00000000~312f2f2e2f | 1//./ | true false | <1> | 0 0 00000000 | 33188 | 1980 1 1 0 0 0 | 1 | 67 Stored | 0 00000000"),
+        ("4b0ef066640af06666116160e06060d8e3e5eac680049881584f3f11a2889149840bb73208106078ebc800d3c4ca06623202a1219056052b0000", 0xffffffffffffffff,
+            " |  | false false | <> | 0 0 46454abc | - | - | 0 | invalid Zip archive: Unexpected end of zip::format::blocks::ZipLocalEntryBlock | invalid Zip archive: Unexpected end of zip::format::blocks::ZipLocalEntryBlock"),
+        ("0bf06666116160e0e06068937ed5a12db96a2f2f03030337103301b1b35574a5a9efafc537e72dffac32992100aed82a27316a52ac5b282b54b120030f435e7e4aaa6e9991897e52669e3e8853afc266cb57d39bffc352778bb74f0b339a7e06a82520c005c43131f631ce56311546e620958c4c72ccb81c06d325c0f0d69101ec4cc699c83a305dc7c0c002d7a10ba431dc9aa8af9f0432428401b7032140018873519c1be0cdc6e60995d565d085ab6446a3d742e9e950ba021f001aca0e52e4c208510ca202bc59d920063233fc870256868cd49c9c7c00", 0x0,
+            "error invalid Zip archive: Extra field 0x9901 header truncated"),
+        ("cb0bf06666116160e06060302faed2999e9392c7c8c0c000c220b011216d959318c580049880584f2fc09b9149840b97013c70d56ffbff030123481914807532e0361b021480581e6a132b1b448e89210b48db83e501", 0xffffffffffffffff,
+            " |  | false false | <> | 1 1 6e646c97 | 33261 | 2002 3 26 14 25 46 | 0 | 31 Stored | 1 6e646c97~2e2e | .. | false false | - | 0 0 00000000 | 33204 | 2025 3 1 13 33 52 | 1 | 64 Stored | 0 00000000"),
+        ("cb0bf06666116160e06060302faed2999e9392c7c8c0c000c220b011216d959318c580049880584f2fc09b9149840b97013c70d56ffbff030123481914807532e0361b021480581e6a132b1b448e89210b48db83e501", 0x1,
+            " |  | false false | <> | 1 1 6e646c97 | 33261 | 2002 3 26 14 25 46 | 0 | 31 Stored | 1 6e646c97~2e2e | .. | false false | - | 0 0 00000000 | 33204 | 2025 3 1 13 33 52 | 1 | 64 Stored | 0 00000000"),
+        ("0bf06666116160e0606010fa65729f0109b00171a2be9e9e7e52005c4dd1a61e4964358c40ac17e0cdc824c78cdb1008d8f8ffbe150392918c4c220cb80ce542e2a980ac284d666360747a7485ef7f80372bd84c2620cc05d2ce6045d84501", 0x0,
+            "612f2e2e2f62 | a/../b | false false | <b> | 0 0 00000000 | 12511 | - | 0 | 36 Stored | 0 00000000~2e | . | false false | <> | 0 0 00000000 | - | 1992 12 12 22 19 36 | 1 | 67 Stored | 0 00000000"),
+        ("0bf06666116160e0e060b0ca498c3a704878772b0303830e2303032b904e8c49323653f58f16630864517af4aefe68f0b3d39d7101779f3837eed567e053df6cb139303666f12cd1a7331af582154c265f9ad82ce4ea713bf9dadd7367e6e94ef7b8611cf8649e777fdb8add1fae352dfba2b7503ac4c9e3e5dd69f15556b56e679f6caa7c9cba8db97efaf26d7fd977b634ff99fff4d4e5c0d807b7e5844cd77d15ddb2e05fc4eaab3cdfe75f6ab50bf066640261116154d74ac15dcbc40001424fbb3519606e975b18e0cdca06e23202a129905e0356844d54902579148c02ba0100", 0x0,
+            "error invalid Zip archive: Extra field 0xA11E header truncated"),
+        ("0bf06666116160e0e060b0ca498c620002260608e000e2507b2b7d7d3ffdffcc0c01de8c4c72cc20951a7095ff8100a2528f8119ac8711aa17a6afb44098815167f197da82c4e4ecc4f454fd82bc825c236346a0169835a5c9ec10257a7a7a462601deac6c10831819d281b406580d00", 0xffffffffffffffff,
+            "7061636b6167652f706e706d3233 | package/pnpm23 | false false | <package/pnpm23> | 0 2 00000000 | 0 | 2025 3 1 13 33 52 | 0 | 38 Unsupported(40) | compression method not supported: 40"),
+        ("0bf06666116160e06060b0ca498c62400202409c919f9baaaf979c9f979699ae5f616c1600562d670d51cd2939bd5387918101844581aaf5f5edf543fd9cf58b8bcaf48b33128b52f52b0c8d124701d120c09b91494418333afe0381008311033b3462de3a3260891c46903628e0625000d38c0c120c416bb9bb623a9fbe5a72252b9f67c50306be750a75a5327fac191912f593f44a2a4ac0d632e08a573e704a8058ab872b964b93b91818d379db5f393a59e957e82349eae9e9570478b3b1e9405da60b8430c08446df80d2bd8c101aa80fece554a80246b0182b1b440f13583d286c181800", 0x0,
+            "error invalid Zip archive: Extra field 0x0001 header truncated"),
+        ("0bf06666116160e0e060d07561316200022606086001e2447d3d3d668600b89ab33725eb90d53003f17f4303901246261161dc063183598c501190b17afa89604d5cb84ce686b2409a5420f630ce6467b8b1d552286fe589006f36361da80a5d2084012634ba104abb4369a03e7610bd03c9f4006f563610fb3f1440d40200", 0xffffffffffffffff,
+            "612f2e2e | a/.. | false false | <> | 0 2 00000000 | - | - | 0 | 34 Deflated | 0 00000000~ff3130 |  10 | false false | < 10> | 0 2 00000000 | - | - | - | 69 Deflated | 0 00000000"),
+        ("7308f066640af06666116160e0606028bb7cd18e0109300171a23e42de2a27310a599e0d24ef6c65e5a70f3247441897292c70f6ff850c6033ff9d626000ebe1c26d323f98a500c5107bf4f5f5f45352cbf4f5f440a822c09b8d4d07aa451708911d8e4c97436917280dd4c70ea27743f98c60315636b0139100765116b02800", 0xffffffffffffffff,
+            "612f | a/ | true true | <a> | 0 0 00000000 | 41471 | - | 0 | 37 Stored | 0 00000000~61433a3a4e2f | aC::N/ | true false | <aC::N> | 0 0 00000000 | - | 2025 3 1 13 33 52 | 1 | 73 Stored | 0 00000000"),
+        ("0bf06666116160e06060907b202d2b7d9f752923030303083303b1be7e0c63005c85554e6214031200a94834360cf066649263c66d082a001a09d220c280cb4c7e284b80e1ada312c486d2646e06467ed987c28656fa15866601de6c6c3a5055ba4008034c687421947686d2407dec207a0b94cf0816636583e86102abff0f04ac0c19a93939f900", 0x0,
+            "2f2f5c | //\\ | true false | <> | 1 1 a505df1b | - | - | 0 | 33 Stored | 1 a505df1b~613331 | a31 | false false | <a31> | 0 0 00000000 | 16893 | 2025 3 1 13 33 52 | 1 | 67 Stored | 0 00000000"),
+    ]
+}
+
+/// Lists of files to store, a `^` between them, each its name and data in
+/// hex, its year, month, day, hour, minute and second, whether it is large
+/// and what the crate says; then the archive the crate writes, deflated and
+/// in hex.
+priv fn lists() -> Vec<(str, str)> {
+    [
+        ("",
+            "0bf0666563c00000"),
+        ("||1994 4 21 24 38 10 0|a date could not be represented within the bounds the MS-DOS date range (1980-2107);",
+            "0bf06666e162800045067410e0cdc8c4c58c5b1e0696344254b3b281684620d403d272603900"),
+        ("||2076 6 15 16 9 3 0|",
+            "0bf06666e1620001c5c6f30718d0408037231317336e791858d20851cdca06a21981500f48cb81e500"),
+        ("613a62||2001 11 9 12 32 35 0|^613a62|d7|2041 8 21 11 44 56 0|invalid Zip archive: Duplicate filename: EscapeAscii { .. };No file has been started",
+            "0bf06666e1620001c1944c6d0624c00cc489564901de8c4c5cccb895c0c092460698065636109311080d81b422581a00"),
+        ("||2046 9 11 9 14 23 1|",
+            "0bf06666d1650081d39edaad20fa3f143030883030320830a083006f46265d66dc7a6060492388c46e022b1b448e91c109481b814501"),
+        ("||2001 13 9 8 9 45 1|a date could not be represented within the bounds the MS-DOS date range (1980-2107);",
+            "0bf06666d16580004530f91f0a1818441818190418d041803723932e336e3d30b0a41144623781950d22c7c8e004a48dc0a200"),
+        ("||2015 13 16 3 15 54 0|a date could not be represented within the bounds the MS-DOS date range (1980-2107);^|02|2055 2 8 19 8 60 1|invalid Zip archive: Duplicate filename: EscapeAscii { .. };No file has been started^6130|61|2021 8 9 18 0 0 0|",
+            "0bf06666e16280004506741080909dc019ecbc6ffb0b46201384998038d12031c09b91898b19b70130b0a411621c926a2c062254cb818d0ff066656300cb3131c401697bb02c00"),
+        ("2e2e2f78|97|2106 1 3 19 39 21 0|^636166c3a92ff09f98802e62696e|0c|2049 4 21 18 0 12 0|^636166c3a92ff09f98802e62696e||2014 9 5 14 36 20 1|invalid Zip archive: Duplicate filename: EscapeAscii { .. }",
+            "0bf06666e1620081577394ff64bdccdcc3086483300b10ebe9e9574c0f8028e16060609b30b56bd9e22db7614af880383931edf04afd0ff36734e82565e6f1047833327131e336110696343240cd87ebc06101428732867501deac6c20392620cc03d201609500"),
+        ("5c5c2e5c6465765c78||2092 7 0 19 3 11 0|a date could not be represented within the bounds the MS-DOS date range (1980-2107);^780079|61|2059 0 4 1 7 23 0|a date could not be represented within the bounds the MS-DOS date range (1980-2107);^efbfbdefbfbdefbfbd2e747874|5644f7a82f8c8019e7736a|2078 9 0 6 16 17 0|a date could not be represented within the bounds the MS-DOS date range (1980-2107);^780079||2091 8 32 11 18 0 0|a date could not be represented within the bounds the MS-DOS date range (1980-2107);invalid Zip archive: Duplicate filename: EscapeAscii { .. }",
+            "0bf06666e1628000450664c009c431317a3129a96531150128ca9cf76d7fc1086481303310573054264255704054d83079e971035920cc0bc4eff7ef8520bd928a923097ef2bf47b1a249f1767057833327131e376000c2c696440750eaa36740721b4a9439c07d780c37d080d9ee8ae0df0666563009bcbccb01848d783150200"),
+        ("612f||2081 8 14 4 18 14 1|^5c5c2e5c6465765c78|616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161|2045 9 16 5 10 15 0|^612f|38836f1b00ca975fd5a9d9|2075 8 32 15 55 15 1|a date could not be represented within the bounds the MS-DOS date range (1980-2107);invalid Zip archive: Duplicate filename: EscapeAscii { .. };No file has been started",
+            "0bf06666d16500017725bed320fa3f143031883024ea33320830a08300a01e2e881e4d83664ec9e99d3a8c0c0c20cc09148b89d18b49492d8ba9481c054483006f46265d66dc1101034b1a4124ae686164e262c61d3108334c90a329c09b950d24cc0484d540ba9d11c40300"),
+        ("636166efbfbd3334|020304030606070203020504050801030204060607010102030507060201020306060802010404040507010303040406070002020505060602020404050706010104050505070101030304060702030203060506020302030407070201020505070602010203060607010104050506070202040406060600020305060708000202050507080202020406050602020304050607000102030407080201030304050700010403050608010102040606070002030506060800020304040707000204040606080001030504050701030204060508010102040507080002040404050801010205050508020203030407070103030404070702020303050506010303040505060203020306050602020403040708010204040606080102040504050600010405040506000102030405|2079 11 16 13 18 37 0|^2e2f61||2078 5 27 17 8 59 0|^2f2f3f2f633a2f78||2077 1 9 4 18 55 0|^2e2f61||2042 0 11 4 46 12 1|a date could not be represented within the bounds the MS-DOS date range (1980-2107);invalid Zip archive: Duplicate filename: EscapeAscii { .. }",
+            "75913d4a04411085ebbf9bbd838999204ea09189075884610313a365c1c048d8c4d4d0236cb099b907101144f038e20d7cd5a33b13b80d4d51d5f55e7dddddcfd566449568717bf77975f9fc7dcc44b951a2d5f2e6ebedf5f44cd434a2888a9b57563164cca25e421022aab099796155b32824e21e2192b56036779ce56173d1f0c860a540ee3b97d23ad1025d44100644a9cdac5441357590a14a9c728c85a72333b456202559d305746029c8d2ac12ab37c074699d9ed6499d1900314113a9dd0164c800d3060cb86dbae5581e3cd30430983e8444eb8717c53a787cf9a0c952ec936e39365c1f1ebd4f1bf2c9bbeea25b9d77f7fd9c65a6fbbfe66f3d3dd0e4a376aa3de347d5827f6146c17f38a360cd5338dcb6592a6d11379cd90f"),
+        ("636166efbfbd|1ad1d8df7fb4b7e82979f39b7e8c2c47e9acdce36afcd965a917d4582ebaea451be742e512d71af6d54f555559b11a58ba79cbf95560605f4a3e5615719a09330481109f4fbdca10dd26dd5993c77a7a1c8a430893087a465183490385e76c92c859bc37fc713e1380ab2c6844f482a8098e27d11bf5205b626758987e8e39f7f527ebcd71421f98763eb220fd0cc8caa0ad2496210bef7ad2d86686b2bad429d65097f0ba3b2fc47188ca5160a38c8ad8e1e1a873bd539392e148b7a1042e94c8b93c83ae19006f4a558f0569e8a578edde2e9567cdb7c02e2d655630557ea91a143c921e797918f52e66850cb099124c197826c1ed27e4e564884cbbe5f56d59ac9a7f36fd10ec4b6c66cec0612c82a5292ae4d2122c8f460e81344cd5258d3f51855c69ab9dac89c8a811|2032 6 19 3 42 14 0|^5c5c3f5c433a2f78|2461d3fbd41fba73e00ed8|2099 10 2 3 20 7 1|^313a2f78||2056 5 14 3 32 36 0|^636166efbfbd||2072 5 3 2 7 44 0|invalid Zip archive: Duplicate filename: EscapeAscii { .. }",
+            "0bf06666e16260e060607097bd9cb1fdfa8d381d4606061066636060484e4c7bbf7fafd4c51bf7ebb76c7fa159f979765d8f8efbcb35771e67fdb999ba52fc4a84deae57aed2cf9d9e0a5d97fa76d53f343472a354c4aecad33f431312e2bdecc2440b67711ab3340accf7df7b4ae0aedaddc8c9c7abaa64ba9c39267354b905367b32b73ecf997422728ff99f423be186d53a192e5f9a5670f6a95f94feaa109d941e31a3aecff2fb57f5d7670b9de46794d96d52f8cb73e2d482b52ad314b9df575dba91d6b669d715cd6b01d33fecb2d63f52d8712a3061714fd78d870f5714ef0d9e3ce9a1c7f6852c7a534eecb4695e27c990ef15dacf9af96269c5db7b7a53d3cf6e3fa0a79b1a66105ab7524ac466925c65a5c457bdb4569e0d33857c242bd40ebe557ff234a5c367f7d3afb9916b66d59bfd1578e39d9376ee40a24ed3524dad27978474faddf81a4d7caeaaf6da07b6c664ae9ebba6f3c40ac1006078ea328040b394d37b868a2f77ff4301078308434c8c7d8cb3957e0523830003370304c06895c4cbbfafc8ef2a7ec07723001229402024b36e06031260016243a00101de8c4c5cccb8230e06963432c0a311a4479719b7e3107a0280a6e0732adc761c2e4498349511e65e56b0b39881700390dece08e20100"),
+        ("313a2f783232||2005 4 7 4 47 22 0|^2f6574632f706173737764|616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161|2084 3 7 3 57 13 1|^433a2f78|61|2036 9 25 20 0 34 1|^433a2f78|6161616161616161616161|2104 5 0 3 59 43 0|a date could not be represented within the bounds the MS-DOS date range (1980-2107);invalid Zip archive: Duplicate filename: EscapeAscii { .. };No file has been started",
+            "0bf06666e1620081d7aaed460c48800d880dadf42b8c8c02806a74c1626af2e9173825a777fe87026e061106fdd49264fd82c4e2e2f214460601061d468876189d380a88068880165c6059e8bc6ffb0b5840b30003da191819a01086062c9c066a6364e262c61d8b30b0a49101294e1999749971c72a428f0a902410c7c886617339c2b05ea00e5cfe08f06605bb9619088f03e923600900"),
+    ]
+}
+
+priv fn hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) catch { _ => [] } }
+
+priv fn inflated(text: str) -> Vec<u8> { std.compress.deflate.inflate_raw(hex(text), 1_048_576) catch { _ => [] } }
+
+priv fn hex32(n: u32) -> str {
+    std.enc.hex_str([(n >> 24).to_u8(), (n >> 16 & 255).to_u8(), (n >> 8 & 255).to_u8(), (n & 255).to_u8()])
+}
+
+/// The way these read: `n` bytes of `b` from `at`, or what there is.
+priv fn part(b: [u8], at: u64, n: u64) -> Result<Vec<u8>, base.Oops> {
+    let from = std.num.min(at, b.len())
+    .Ok(std.slice.to_vec(b[from..std.num.min(at.saturating_add(n), b.len())]))
+}
+
+priv fn data_of(z: ZipArchive, i: u64, b: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = []
+    let f = z.by_index(i, { at, n => part(b, at, n) })?
+    f.read_to_end({ at, n => part(b, at, n) }, mut out)?
+    out
+}
+
+priv fn line_of(z: ZipArchive, i: u64, b: [u8]) -> str fails { Error } {
+    let e = z.by_index_data(i)?
+    let path = match e.enclosed_name() { .Some(p) => "<${p}>", .None => "-" }
+    let mode = match e.unix_mode() { .Some(m) => "${m}", .None => "-" }
+    let time = match e.last_modified() { .Some(t) => "${t.year()} ${t.month()} ${t.day()} ${t.hour()} ${t.minute()} ${t.second()}", .None => "-" }
+    let index = match z.index_for_name(e.name()) { .Some(i) => "$i", .None => "-" }
+    let method = match e.compression() { .Stored => "Stored", .Deflated => "Deflated", .Unsupported(n) => "Unsupported($n)" }
+    let start: Result<u64, Error> = try z.data_start(i, { at, n => part(b, at, n) })
+    let start = match start { .Ok(at) => "$at $method", .Err(e) => e.says }
+    let data: Result<Vec<u8>, Error> = try data_of(z, i, b)
+    let data = match data { .Ok(data) => "${data.len()} ${hex32(std.hash.crc32(data))}", .Err(e) => e.says }
+    "${std.enc.hex_str(e.name_raw())} | ${e.name()} | ${e.is_dir()} ${e.is_symlink()} | ${path} | ${e.size()} ${e.compressed_size()} ${hex32(e.crc32())} | ${mode} | ${time} | ${index} | ${start} | ${data}"
+}
+
+priv fn reading(b: [u8], known: u64) -> str {
+    let offset: ArchiveOffset = if known == std.u64.MAX { .Detect } else { .Known(known) }
+    let z = ZipArchive.with_config(offset, b.len(), { at, n => part(b, at, n) }) catch { e => return "error ${e.says}" }
+    let out = ""
+    for i in 0..z.len() {
+        if i > 0 { out.push("~") }
+        out.push(line_of(z, i, b) catch { e => e.says.clone() })
+    }
+    out
+}
+
+/// Whether compression was cut or is wrong is not always told as the crate
+/// tells it (`fragment.formats.flate`), so both are one word here.
+priv fn plain(said: str) -> str {
+    said.replace("incomplete deflate stream", "broken deflate stream").replace("corrupt deflate stream", "broken deflate stream")
+}
+
+test "zip reads what the Rust crate reads, in its words" {
+    for (archive, known, want) in archives() { assert plain(reading(inflated(archive), known)) == plain(want) }
+}
+
+priv fn to_u16(text: str) -> u16 {
+    let n: u16 = 0
+    for c in std.bytes.of_str(text) { n = n * 10 + (c - '0').to_u16() }
+    n
+}
+
+test "zip writes the Rust crate's bytes, and refuses what it refuses" {
+    for (list, want) in lists() {
+        let w = ZipWriter.new()
+        for item in list.split("^") {
+            if item == "" { continue }
+            let f: Vec<str> = []
+            for part in item.split("|") { f.push(part.clone()) }
+            let t: Vec<u16> = []
+            for part in f[2].split(" ") { t.push(to_u16(part)) }
+            let said = ""
+            let options = SimpleFileOptions.default().compression_method(.Stored).large_file(t[6] == 1)
+            let time: Result<DateTime, Error> = try DateTime.from_date_and_time(t[0], t[1].to_u8(), t[2].to_u8(), t[3].to_u8(), t[4].to_u8(), t[5].to_u8())
+            match time { .Ok(time) => options = options.last_modified_time(time), .Err(e) => said.push("${e.says};") }
+            w.start_file(std.text.from_utf8_lossy(hex(f[0])), options) catch { e => said.push(e.says) }
+            w.write_all(hex(f[1])) catch { e => said.push(";${e.says}") }
+            assert said == f[3]
+        }
+        assert std.enc.hex_str(w.finish()?) == std.enc.hex_str(inflated(want))
+    }
+}
+
+priv fn letters(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n { out.push('a' + (i * i / 7 % 26).to_u8()) }
+    out
+}
+
+test "zip reads back what it writes, a piece at a time, and reads no more than it needs" {
+    let w = ZipWriter.new()
+    let time = DateTime.from_date_and_time(2026, 3, 14, 12, 30, 58)?
+    for (name, n) in [("a/empty", 0u64), ("a/é.txt", 11), ("a/long", 300_000)] {
+        w.start_file("$name.stored", SimpleFileOptions.default().compression_method(.Stored).last_modified_time(time))?
+        w.write_all(letters(n))?
+        w.start_file("$name.deflated", SimpleFileOptions.default().large_file(n == 11))?
+        w.write_all(letters(n))?
+    }
+    let b = w.finish()?
+    let read: u64 = 0
+    let z = ZipArchive.with_config(.Known(0), b.len(), { at, n => { read += std.num.min(n, b.len() - at); part(b, at, n) } })?
+    // the directory and the end's window, not the files
+    assert z.len() == 6 && read < 4096
+    for (name, n) in [("a/empty", 0u64), ("a/é.txt", 11), ("a/long", 300_000)] {
+        for (kind, method) in [("stored", CompressionMethod.Stored), ("deflated", .Deflated)] {
+            let i = z.index_for_name("$name.$kind") ?? fail Error { says: "not listed" }
+            let e = z.by_index_data(i)?
+            assert e.compression() == method && e.size() == n && e.unix_mode() == .Some(0o100644)
+            if method == .Stored { assert e.last_modified() == .Some(time) && e.compressed_size() == n }
+            let f = z.by_index(i, { at, n => part(b, at, n) })?
+            let whole: Vec<u8> = []
+            let piece: Vec<u8> = []
+            while f.read({ at, n => { assert n <= 65_536; part(b, at, n) } }, mut piece)? {
+                assert piece.len() > 0
+                whole.push_bytes(piece)
+                piece.clear()
+            }
+            assert whole.view_of() == letters(n).view_of()
+            // asked again at its end, it is still at its end
+            assert !f.read({ at, n => part(b, at, n) }, mut piece)?
+        }
+    }
+    assert z.index_for_name("a/none") is .None
+    let none: Result<u64, Error> = try z.data_start(6, { at, n => part(b, at, n) })
+    assert none == .Err(Error { says: "specified file not found in archive" })
+}
+
+test "zip says why its bytes could not be read" {
+    let w = ZipWriter.new()
+    w.start_file("a", SimpleFileOptions.default())?
+    w.write_all(b"abc")?
+    let b = w.finish()?
+    let gone: Result<ZipArchive, Error> = try ZipArchive.new(b.len(), { _, _ => .Err(base.Oops { says: "the line dropped" }) })
+    match gone { .Ok(_) => assert false, .Err(e) => assert e.says == "i/o error: the line dropped" }
+    let z = ZipArchive.new(b.len(), { at, n => part(b, at, n) })?
+    let f = z.by_index(0, { at, n => part(b, at, n) })?
+    let out: Vec<u8> = []
+    let why = try { f.read_to_end({ _, _ => .Err(base.Oops { says: "the line dropped" }) }, mut out)?; "" } catch { e => e.says.clone() }
+    assert why == "the line dropped"
+}

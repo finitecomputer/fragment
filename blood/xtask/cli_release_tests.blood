@@ -1,0 +1,86 @@
+namespace fragment.xtask.cli_release
+
+test "a missing asset is reuploaded once and still missing fails the job" {
+    let assets = seq.map(fragment.xtask.RELEASE_ASSETS, { pair => let (_, a) = pair; js.obj([("name", js.of("fragment-$a.tar.gz")), ("size", js.of(123i64)), ("state", js.text("uploaded"))]) })
+    let complete = js.obj([("assets", js.of(assets))])
+    assert (try complete_assets(complete.clone(), { _ => base.broken("a complete release uploads nothing") })).is_ok()
+    let partial = js.obj([("assets", js.list(js.items(js.at(complete, "assets")).filter({ a => js.word(a, "name") != "fragment-Linux-x86_64.tar.gz" })))])
+    assert (try complete_assets(partial.clone(), { missing =>
+        assert missing == ["fragment-Linux-x86_64.tar.gz"]
+        .Ok(complete.clone())
+    })).is_ok()
+    let tries = 0u64
+    let failed = try complete_assets(partial.clone(), { _ =>
+        tries += 1
+        .Ok(partial.clone())
+    })
+    assert tries == 1
+    assert "${base.refusal(failed)}".contains("fragment-Linux-x86_64.tar.gz")
+    let empty = complete.clone(); js.set(mut empty, ["assets", "0", "size"], js.of(0i64))
+    assert (try complete_assets(empty, { missing =>
+        assert missing == ["fragment-Darwin-arm64.tar.gz"]
+        .Ok(complete.clone())
+    })).is_ok()
+}
+
+test "only a complete published release matches the inputs" {
+    let assets = seq.map(fragment.xtask.RELEASE_ASSETS, { pair => let (_, a) = pair; js.obj([("name", js.of("fragment-$a.tar.gz")), ("size", js.of(123i64)), ("state", js.text("uploaded"))]) })
+    let release = js.obj([
+        ("tag_name", js.text("v0.15.10")),
+        ("draft", js.yes(false)),
+        ("prerelease", js.yes(false)),
+        ("published_at", js.text("2026-10-30")),
+        ("body", js.of("Notes\n\n${marker("key")}\n")),
+        ("assets", js.of(assets)),
+    ])
+    assert published(release, "key") == .Some([0, 15, 10])
+    assert published(release, "another") == .None
+    for field in ["draft", "prerelease"] {
+        let bad = release.clone(); js.put(mut bad, field, js.yes(true))
+        assert published(bad, "key") == .None
+    }
+    for field in ["published_at", "assets", "body", "tag_name"] {
+        let bad = release.clone(); js.put(mut bad, field, std.json.Value.Null)
+        assert published(bad, "key") == .None
+    }
+    for bad_asset in [js.list([]), js.list([js.obj([("name", js.text("fragment-Linux-x86_64.tar.gz")), ("size", js.of(0i64))])])] {
+        let bad = release.clone(); js.put(mut bad, "assets", bad_asset.clone())
+        assert published(bad, "key") == .None
+    }
+    for index in 0u64..4 {
+        let missing = release.clone()
+        let fewer = js.items(js.at(release, "assets"))
+        let _ = (try fewer.remove(index))
+        js.put(mut missing, "assets", js.list(fewer))
+        assert published(missing, "key") == .None
+        for (field, value) in [("size", js.of(0i64)), ("state", js.text("new")), ("name", js.text("unrelated-artifact"))] {
+            let bad = release.clone(); js.set(mut bad, ["assets", "$index", field.clone()], value.clone())
+            assert published(bad, "key") == .None
+        }
+    }
+}
+
+test "versions advance above all tags with the manifest as floor" {
+    let tags = js.list([js.list([js.obj([("ref", js.text("refs/tags/v0.15.9"))]), js.obj([("ref", js.text("refs/tags/v0.15.10"))]), js.obj([("ref", js.text("refs/tags/v99.0.0-rc1"))])]), js.list([js.obj([("ref", js.text("refs/tags/cli-inputs-abc"))])])])
+    assert next_version("0.15.0", tags)? == "0.15.11"
+    assert next_version("0.16.0", tags)? == "0.16.0"
+    assert next_version("0.15.0", js.list([js.list([])]))? == "0.15.0"
+    for invalid in ["", "v0.15.0", "0.15", "0.15.0.1", "0.15.0-rc1", "0.01.0", "0.15.18446744073709551616", "0.15.💥"] {
+        assert fragment.core.release.cli_version(invalid).is_none() // {invalid}
+    }
+}
+
+/// The existing Dockerfile/metadata test holds its CLI stage to the
+/// dependency graph and all scaffolds. Hold this key to that same set.
+test "the key covers the cli build and its release workflow" {
+    provide { task.Host } {
+        let text = sh.read_text(paths.join(fragment.devstack.repo_root(), "images/hermes/Dockerfile"))?
+        let stage = seq.take_while(seq.after(seq.skip_while(text.lines(), { l => !l.ends_with(" AS cli") }), 1), { l => !l.starts_with("FROM ") })
+        for line in seq.filter_map(stage, { l => (try l.strip_prefix("COPY ")).ok() }) {
+            let fields = base.words(line)
+            for path in fields[..fields.len() - 1] { assert seq.has(INPUTS, path) }
+        }
+        assert seq.has(INPUTS, ".github/workflows/release.yml")
+        for path in ["cell/src", "cell/shell", "templates/chat", "xtask/src", "crates/e2e/src", "docs"] { assert !seq.has(INPUTS, path); }
+    }
+}

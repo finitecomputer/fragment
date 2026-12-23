@@ -1,0 +1,354 @@
+/// `run`: every engine built over the same sections and vectors, asked the
+/// same questions, and scored.
+namespace fragment.bench_search
+
+/// Every engine, built over the same sections and vectors. (LanceDB's is not
+/// ported: `lance.blood`.)
+pub struct Engines {
+    priv brain: fragment.bench_search.sqlite.Fts,
+    priv fts: fragment.bench_search.sqlite.Fts,
+    priv f32: fragment.bench_search.sqlite.Vectors,
+    priv i8: fragment.bench_search.sqlite.Vectors,
+}
+
+pub fn Engines.free(move e: Engines) needs { rusqlite.Raw } {
+    e.brain.free()
+    e.fts.free()
+    e.f32.free()
+    e.i8.free()
+}
+
+@derive(Copy, Eq, Ord)
+pub enum System {
+    Brain,
+    FbrainLexical,
+    FbrainHybrid,
+    DoLexical,
+    DoHybrid,
+    VectorF32,
+    VectorI8,
+    LanceFts,
+    LanceVector,
+    LanceHybrid,
+}
+
+pub const System.ALL: [System; 10] = [
+    System.Brain,
+    System.FbrainLexical,
+    System.FbrainHybrid,
+    System.DoLexical,
+    System.DoHybrid,
+    System.VectorF32,
+    System.VectorI8,
+    System.LanceFts,
+    System.LanceVector,
+    System.LanceHybrid,
+]
+
+/// Whether it is LanceDB's, so none of it is here.
+pub fn System.is_lance(me: System) -> bool {
+    match me { .LanceFts | .LanceVector | .LanceHybrid => true, _ => false }
+}
+
+/// The systems `run` asks: all but LanceDB's.
+pub fn System.here() -> Vec<System> { seq.keep(System.ALL, { s => !s.is_lance() }) }
+
+/// Its name in the details (`{:?}`).
+pub fn System.word(me: System) -> str {
+    match me {
+        .Brain => "Brain",
+        .FbrainLexical => "FbrainLexical",
+        .FbrainHybrid => "FbrainHybrid",
+        .DoLexical => "DoLexical",
+        .DoHybrid => "DoHybrid",
+        .VectorF32 => "VectorF32",
+        .VectorI8 => "VectorI8",
+        .LanceFts => "LanceFts",
+        .LanceVector => "LanceVector",
+        .LanceHybrid => "LanceHybrid",
+    }
+}
+
+pub fn System.name(me: System) -> str {
+    match me {
+        .Brain => "brain today (FTS5, every word's prefix, 12 MiB cap)",
+        .FbrainLexical => "fbrain lexical (FTS5, any token, global BM25)",
+        .FbrainHybrid => "fbrain hybrid (+ float32 scan, RRF)",
+        .DoLexical => "DO baseline lexical (FTS5, any token)",
+        .DoHybrid => "DO baseline hybrid (+ int8 streamed scan, RRF)",
+        .VectorF32 => "vectors alone, float32 exact",
+        .VectorI8 => "vectors alone, int8 exact",
+        .LanceFts => "LanceDB BM25F",
+        .LanceVector => "LanceDB vectors (IVF_FLAT)",
+        .LanceHybrid => "LanceDB hybrid (BM25F + IVF_FLAT, RRF)",
+    }
+}
+
+pub fn System.rank(me: System, e: Engines, q: str, v: [f32]) -> Vec<str> needs { rusqlite.Raw } fails { base.Oops } {
+    match me {
+        .Brain => e.brain.brain(q, K)?,
+        .FbrainLexical => e.fts.fbrain(q, DEPTH)?,
+        .FbrainHybrid => fragment.bench_search.sqlite.rrf([e.fts.fbrain(q, DEPTH)?, e.f32.nearest(v, DEPTH)?], RRF_K),
+        .DoLexical => e.fts.any(q, fragment.bench_search.sqlite.BRAIN_WEIGHTS, DEPTH)?,
+        .DoHybrid => fragment.bench_search.sqlite.rrf([e.fts.any(q, fragment.bench_search.sqlite.BRAIN_WEIGHTS, DEPTH)?, e.i8.nearest(v, DEPTH)?], RRF_K),
+        .VectorF32 => e.f32.nearest(v, DEPTH)?,
+        .VectorI8 => e.i8.nearest(v, DEPTH)?,
+        .LanceFts => fragment.bench_search.lance.missing("BM25F search"),
+        .LanceVector => fragment.bench_search.lance.missing("IVF_FLAT search"),
+        .LanceHybrid => fragment.bench_search.lance.missing("hybrid search"),
+    }
+}
+
+/// Nanoseconds as milliseconds.
+priv fn ms(ns: u64) -> f64 {
+    ns.to_f64() / 1e9 * 1000.0
+}
+
+/// The index `path` of the pages: `cap` the brain's, or none.
+priv fn words_index(path: str, cap: Option<u64>, pages: [(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)]) -> (fragment.bench_search.sqlite.Fts, u64) needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let started = clock.now()
+    let fts = fragment.bench_search.sqlite.Fts.create(path, cap)?
+    for pair in pages {
+        let _ = fts.put_page(pair.0.path, pair.1)?
+    }
+    (fts, clock.now() - started)
+}
+
+/// The vectors of the pages' sections (`vectors`, in the pages' order), kept
+/// as `storage`.
+priv fn vector_store(path: str, storage: fragment.bench_search.sqlite.Storage, pages: [(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)], vectors: [Vec<f32>]) -> (fragment.bench_search.sqlite.Vectors, u64) needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let started = clock.now()
+    let v = fragment.bench_search.sqlite.Vectors.create(path, storage)?
+    let at = 0u64
+    for pair in pages {
+        v.put_page(pair.0.path, pair.1, vectors[at..at + pair.1.len()])?
+        at += pair.1.len()
+    }
+    (v, clock.now() - started)
+}
+
+/// Each engine over the pages, built in `index`; how long each took, and how
+/// large it is, in the report.
+priv fn build(index: str, pages: [(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)], vectors: [Vec<f32>], mut report: Report) -> Engines needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let (brain, took) = words_index(paths.join(index, "brain.sqlite3"), .Some(fragment.bench_search.sqlite.BRAIN_INDEX_DB_MAX_BYTES), pages)?
+    let _ = report.build_ms.insert("brain FTS5", ms(took))
+    report.brain_skipped_pages = brain.skipped_pages
+    let (fts, took) = words_index(paths.join(index, "fts.sqlite3"), .None, pages)?
+    let _ = report.build_ms.insert("FTS5", ms(took))
+    let (f32s, took) = vector_store(paths.join(index, "vec-f32.sqlite3"), .F32, pages, vectors)?
+    let _ = report.build_ms.insert("f32 vectors", ms(took))
+    let (i8s, took) = vector_store(paths.join(index, "vec-i8.sqlite3"), .I8, pages, vectors)?
+    let _ = report.build_ms.insert("i8 vectors", ms(took))
+    let _ = report.index_bytes.insert("brain FTS5", fragment.bench_search.sqlite.file_bytes(brain.conn))
+    let _ = report.index_bytes.insert("FTS5", fragment.bench_search.sqlite.file_bytes(fts.conn))
+    let _ = report.index_bytes.insert("f32 vectors", fragment.bench_search.sqlite.file_bytes(f32s.conn))
+    let _ = report.index_bytes.insert("i8 vectors", fragment.bench_search.sqlite.file_bytes(i8s.conn))
+    Engines { brain, fts, f32: f32s, i8: i8s }
+}
+
+priv fn run(args: Args) -> Report needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let work = args.work()?
+    let runs = nums.read_u64(args.get("runs") ?? "5") ?? fail base.oops("--runs: a count")
+    if runs == 0 || runs > RUNS_MAX {
+        fail base.oops("--runs: 1 to $RUNS_MAX")
+    }
+    let marks = fragment.bench_search.corpus.Marks.new()
+    let (pages, _) = load(marks, args.need("corpus")?)?
+    let questions = questions(args.need("questions")?, pages)?
+    let embeddings = fragment.bench_search.embed.Embeddings.open(args.embedder()?, work)?
+    let done = try measured(args, marks, work, runs, move pages, questions, mut embeddings)
+    embeddings.free()
+    done?
+}
+
+/// `run`, its questions read and its embedder open.
+priv fn measured(args: Args, marks: fragment.bench_search.corpus.Marks, work: str, runs: u64, move pages: Vec<(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)>, questions: [Question], mut embeddings: fragment.bench_search.embed.Embeddings) -> Report needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let count = pages.len()
+    let inputs: Vec<str> = all_sections(pages).map({ s => s.embedding_input() })
+    say_err("$count pages, ${inputs.len()} sections, ${questions.len} questions")
+    let vectors = embeddings.documents(inputs, true)?
+    let decoys = nums.read_u64(args.get("decoys") ?? "0") ?? fail base.oops("--decoys: a count")
+    if decoys > DECOYS_MAX {
+        fail base.oops("--decoys: at most $DECOYS_MAX")
+    }
+    let report = Report.new()
+    report.pages = count
+    report.sections = inputs.len()
+    for pair in pages { report.corpus_bytes += pair.0.text.len() }
+    report.questions = questions.len
+    report.unanswerable = seq.keep(questions, { q => !q.answerable() }).len()
+    report.model = embeddings.embedder.id()
+    report.dimensions = embeddings.dims
+    report.document_tokens = embeddings.document_tokens
+    report.runs = runs
+    report.decoy_sections = decoys
+    for q in questions {
+        report.by_kind.edit(q.kind.clone(), 0, { mut n => n += 1 })
+    }
+    // the corpus's pages first, as the brain would have indexed them before any decoy
+    let (decoy_pages, decoy_vectors) = fragment.bench_search.decoy.make(decoys, embeddings.dims)
+    for page in move decoy_pages { pages.push(page) }
+    for v in move decoy_vectors { vectors.push(v) }
+
+    say_err("building the indexes")
+    let index = paths.join(work, "index")
+    files.create_dir_all(index) catch { e => fail base.oops(e.says) }
+    let e = build(index, pages, vectors, mut report)?
+    say_err("LanceDB's three systems are left out: they are not ported")
+    let done = try asked(marks, work, runs, pages[..count], questions, mut embeddings, mut e, mut report)
+    e.free()
+    done?
+    reported(args, js.pretty_bytes(report))?
+    report
+}
+
+/// The questions, asked of every engine; the scores, in the report.
+priv fn asked(marks: fragment.bench_search.corpus.Marks, work: str, runs: u64, pages: [(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)], questions: [Question], mut embeddings: fragment.bench_search.embed.Embeddings, mut e: Engines, mut report: Report) needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    say_err("embedding the questions")
+    let qvecs: Vec<Vec<f32>> = []
+    let qtimes: Vec<f64> = []
+    for q in questions {
+        let (v, took) = embeddings.query(q.q)?
+        qvecs.push(v)
+        qtimes.push(ms(took))
+    }
+    report.query_embedding_p50_ms = fragment.bench_search.metrics.percentile(qtimes, 50.0)
+    report.query_embedding_p95_ms = fragment.bench_search.metrics.percentile(qtimes, 95.0)
+
+    let systems = System.here()
+    say_err("searching: ${questions.len} questions × ${systems.len()} systems × $runs runs")
+    // each question's rankings, and each system's times, in `systems`' order
+    let rankings: Vec<Vec<Vec<str>>> = []
+    let latency: Vec<Vec<f64>> = seq.repeat([], systems.len())
+    for i in 0..questions.len {
+        let of_question: Vec<Vec<str>> = []
+        for s in 0..systems.len() {
+            of_question.push(systems[s].rank(e, questions[i].q, qvecs[i])?)
+            let times: Vec<f64> = []
+            for _ in 0..runs {
+                let started = clock.now()
+                let _ = systems[s].rank(e, questions[i].q, qvecs[i])?
+                times.push(ms(clock.now() - started))
+            }
+            times.sort_by({ a, b => nums.total_cmp(a, b) })
+            latency[s].push(times[times.len() / 2])
+        }
+        rankings.push(of_question)
+    }
+    let answerable: Vec<u64> = seq.range(0, questions.len).filter({ i => questions[i].answerable() })
+    for s in 0..systems.len() {
+        let by_kind: sorted.Map<str, f64> = sorted.Map.new()
+        for kind in report.by_kind.keys() {
+            let which = of_kind(questions, answerable, kind)
+            if !which.is_empty() {
+                let _ = by_kind.insert(kind.clone(), scored({ ids, judged, k => fragment.bench_search.metrics.recall(ids, judged, k) }, questions, rankings, s, which))
+            }
+        }
+        report.scores.push(Scores {
+            system: systems[s].name(),
+            recall_at_10: scored({ ids, judged, k => fragment.bench_search.metrics.recall(ids, judged, k) }, questions, rankings, s, answerable),
+            ndcg_at_10: scored({ ids, judged, k => fragment.bench_search.metrics.ndcg(ids, judged, k) }, questions, rankings, s, answerable),
+            success_at_10: scored({ ids, judged, k => fragment.bench_search.metrics.success(ids, judged, k) }, questions, rankings, s, answerable),
+            p50_ms: fragment.bench_search.metrics.percentile(latency[s], 50.0),
+            p95_ms: fragment.bench_search.metrics.percentile(latency[s], 95.0),
+            recall_by_kind: by_kind,
+        })
+    }
+    // of exact float32's list, what int8's keeps (LanceDB's IVF_FLAT is the other the Rust compares)
+    let float = base.must(systems.find_index({ s => s == System.VectorF32 }), "it is asked")
+    let int8 = base.must(systems.find_index({ s => s == System.VectorI8 }), "it is asked")
+    let shares: Vec<f64> = rankings.map({ of_question =>
+        let exact = of_question[float]
+        let kept = of_question[int8].filter({ id => exact.contains(id) }).len()
+        kept.to_f64() / std.num.max(exact.len(), 1).to_f64()
+    })
+    let _ = report.overlap_at_50.insert("int8 scan", fragment.bench_search.metrics.mean(shares))
+    write_details(work, questions, systems, rankings)?
+
+    say_err("freshness")
+    report.freshness = freshness(marks, mut e, mut embeddings, pages, questions)?
+}
+
+/// Each question's top results by system, and the pages in them no
+/// judgment covers: the pool to judge next. It names the corpus's pages,
+/// so it stays in the work directory.
+priv fn write_details(work: str, questions: [Question], systems: [System], rankings: [Vec<Vec<str>>]) needs { os.All } fails { base.Oops } {
+    let out = ""
+    for i in 0..questions.len {
+        let tops: Vec<(str, std.json.Value)> = []
+        let unjudged: Vec<str> = []
+        for s in 0..systems.len {
+            let top = seq.first_of(rankings[i][s], K)
+            for id in top {
+                let page = fragment.bench_search.metrics.page_of(id)
+                if !questions[i].relevant.contains(page) && !unjudged.contains(page) {
+                    unjudged.push(page)
+                }
+            }
+            tops.push((systems[s].word(), js.of(top)))
+        }
+        out.push(js.raw_of(js.obj([("id", js.text(questions[i].id)), ("q", js.text(questions[i].q)), ("unjudged", js.of(unjudged)), ("top", js.obj(tops))])))
+        out.push("\n")
+    }
+    let path = paths.join(work, "details.jsonl")
+    files.write_text(path, out) catch { e => fail base.oops("$path: ${e.says}") }
+}
+
+/// The page `questions`' first answerable one is best answered by.
+priv fn best_page(questions: [Question]) -> Option<str> {
+    for q in questions {
+        // of equals the last, as `max_by_key` has it
+        let best: Option<(str, u8)> = .None
+        for (page, g) in q.relevant.pairs() {
+            let better = match best { .Some(b) => g >= b.1, .None => true }
+            if g > 0 && better { best = .Some((page.clone(), g)) }
+        }
+        if best is .Some(b) { return .Some(b.0.clone()) }
+    }
+    .None
+}
+
+/// An edit and a delete on one page, seen by each engine: is the change
+/// visible to the very next search?
+priv fn freshness(marks: fragment.bench_search.corpus.Marks, mut e: Engines, mut embeddings: fragment.bench_search.embed.Embeddings, pages: [(fragment.bench_search.corpus.Page, Vec<fragment.bench_search.corpus.Section>)], questions: [Question]) -> Vec<Freshness> needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    // the page the first answerable question is best answered by
+    let target = best_page(questions) ?? fail base.oops("no question has an answer to edit")
+    let (page, _) = base.must(seq.find(pages, { pair => pair.0.path == target }), "judged pages are the corpus's")
+    let nonce = "zq${base.fmt(os.now_ns() % (1i64 << 40), "x")}"
+    let edited = fragment.bench_search.corpus.Page { path: page.path.clone(), text: "${page.text}\n\nFreshness marker $nonce: the harbour lantern audit moved to the north annex.\n" }
+    let (sections, _) = fragment.bench_search.corpus.sections(marks, edited)
+    let inputs: Vec<str> = sections.map({ s => s.embedding_input() })
+    let vectors = embeddings.documents(inputs, false)?
+    let marked = base.must(sections.find_index({ s => s.body.contains(nonce) }), "the marker is in a section")
+    let marked_id = sections[marked].id.clone()
+    let path = page.path.clone()
+
+    let out: Vec<Freshness> = []
+    // SQLite: the FTS5 table and the int8 vectors, as one Durable Object would write them
+    let started = clock.now()
+    let _ = e.fts.put_page(path, sections)?
+    e.i8.put_page(path, sections, vectors)?
+    let write = clock.now() - started
+    let lexical_visible = of_page(e.fts.any(nonce, fragment.bench_search.sqlite.BRAIN_WEIGHTS, K)?, path)
+    let semantic_visible = e.i8.nearest(vectors[marked], 1)? == [marked_id]
+    let started = clock.now()
+    e.fts.delete_page(path)?
+    e.i8.delete_page(path)?
+    let delete = clock.now() - started
+    out.push(Freshness {
+        engine: "SQLite FTS5 + int8 vectors",
+        write_ms: ms(write),
+        lexical_visible,
+        semantic_visible,
+        delete_ms: ms(delete),
+        lexical_gone: !of_page(e.fts.any(nonce, fragment.bench_search.sqlite.BRAIN_WEIGHTS, K)?, path),
+        semantic_gone: !of_page(e.i8.nearest(vectors[marked], K)?, path),
+        optimize_ms: .None,
+        visible_after_optimize: .None,
+    })
+    // and LanceDB's, which is not ported (`lance.blood`)
+    out
+}
+
+/// Whether a section of the page `path` is among `ids`.
+priv fn of_page(ids: [str], path: str) -> bool { ids.any({ id => fragment.bench_search.metrics.page_of(id) == path }) }

@@ -1,0 +1,44 @@
+namespace fragment.cli.mockcs
+
+// The CLI's tests run against the shared code.storage fake
+// (crates/fakes), which also answers the fragment host's storage-token and
+// refresh routes here, since these tests have no cell. Two entries per
+// listing page, so pagination is exercised.
+
+pub fn start() -> fragment.fakes.codestorage.CodeStorage needs { fcli.All } {
+    with_token_ttl(fragment.fakes.codestorage.Options {}.token_ttl_s)
+}
+
+/// Storage tokens that last `ttl_s` seconds.
+pub fn with_token_ttl(ttl_s: i64) -> fragment.fakes.codestorage.CodeStorage needs { fcli.All } {
+    base.sure((try fragment.fakes.codestorage.CodeStorage.start(fragment.fakes.codestorage.Options { page_size: 2, host_routes: true, token_ttl_s: ttl_s })), "start the code.storage fake")
+}
+
+/// `f` with the fake `made`, which serves until `f` ends, however it does
+/// (Rust's served on a thread of its own from `start` until it dropped).
+@inline pub fn serving(move made: fragment.fakes.codestorage.CodeStorage, f: |fragment.fakes.codestorage.CodeStorage| -> ()) needs { fcli.All } {
+    let mock = move made
+    defer { mock.free() }
+    scope {
+        let served = fork { mock.serves() }
+        defer { mock.stop(); std.tasks.Task.join_ok(move served) }
+        f(mock)
+    }
+}
+
+/// `f` with a fake of `start`'s.
+@inline pub fn with(f: |fragment.fakes.codestorage.CodeStorage| -> ()) needs { fcli.All } {
+    let mock = start()
+    defer { mock.free() }
+    scope {
+        let served = fork { mock.serves() }
+        defer { mock.stop(); std.tasks.Task.join_ok(move served) }
+        f(mock)
+    }
+}
+
+/// `f` with the fragment host and code.storage in one, and a client of it
+/// that signs as the tests' key.
+@inline pub fn host(f: |fragment.fakes.codestorage.CodeStorage, fragment.cli.api.Client| -> ()) needs { fcli.All } {
+    with({ mock => f(mock, fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))) })
+}

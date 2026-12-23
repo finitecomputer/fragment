@@ -1,0 +1,63 @@
+namespace fragment.core.transcribe
+
+priv fn priced(p: Price) -> str {
+    match p {
+        .Neurons { milli_a_minute } => "n $milli_a_minute",
+        .Usd { micros_a_minute, micros_a_request } => "u $micros_a_minute $micros_a_request",
+    }
+}
+
+priv fn slot_case(a: Vec<str>) -> str {
+    let v = fragment.core.cmp.json(a[0])
+    let out = match (try slot_of(mut v)) {
+        .Ok(.None) => "O none",
+        .Ok(.Some(x)) => "O ${fragment.core.cmp.s(x.upstream)} ${priced(x.price)} ${x.private} ${upstream_format(x)}",
+        .Err(e) => "E ${e.says}",
+    }
+    "$out\n${v.encode()}"
+}
+
+priv fn slot_named(row: str) -> Slot {
+    let v = js.obj([("transcription", fragment.core.cmp.json(row))])
+    (slot_of(mut v) ?? base.broken("a slot")) ?? base.broken("a slot")
+}
+
+priv fn body(f: Format, v: std.json.Value) -> str {
+    match answer(f, v) { .None => "none", .Some(tb) => "${tb.0} ${std.text.from_utf8_lossy(tb.1.clone())}" }
+}
+
+priv fn usage_case(a: Vec<str>) -> str {
+    let v = fragment.core.cmp.json(a[1])
+    let used = match usage_of(slot_named(a[0]), v) { .None => "none", .Some(u) => fragment.core.cmp.s(u) }
+    let paid = match usage_of(slot_named(a[0]), v) {
+        .None => "-",
+        .Some(u) => {
+            let b = fragment.core.cmp.book()
+            b.keys.push(cost_key())
+            match (try b.price(u)) { .Ok(p) => "${p.list} ${p.cost} ${p.charge}", .Err(_) => "E" }
+        }
+    }
+    "$used $paid\n${shape(v).encode()}\n${body(.Json, v)}\n${body(.Text, v)}"
+}
+
+priv fn bound_case(a: Vec<str>) -> str {
+    let raw = fragment.core.cmp.bytes(a[1])
+    let parts = fragment.core.multipart.parts(raw, "BB") catch { e => return "M ${e.message()}" }
+    match (try bound(parts, raw)) {
+        .Err(e) => "E ${e.message()}",
+        .Ok(b) => {
+            let form = match openai_form(slot_named(a[0]), b, raw, "QQ") { .None => "none", .Some(f) => fragment.core.cmp.hexed(f) }
+            "O ${fragment.core.cmp.hexed(b.audio(raw))} ${b.filename} ${fragment.core.cmp.s(b.content_type)} ${fragment.core.cmp.s(b.language)} ${fragment.core.cmp.s(b.prompt)} ${if b.format == Format.Json { "j" } else { "t" }}\n${workers_ai_input(b, raw).encode()}\n$form"
+        }
+    }
+}
+
+priv fn again_case(a: Vec<str>) -> str {
+    let status = if a[0] == "-" { Option<u16>.None } else { Option<u16>.Some(std.num.parse_u16(a[0]) ?? 0) }
+    "${again(status, fragment.core.cmp.int(a[1]))}"
+}
+
+test "cmp tslot" { provide { os.Host } { assert fragment.core.cmp.differ("tslot", { a => slot_case(a) })? == "" } }
+test "cmp tusage" { provide { os.Host } { assert fragment.core.cmp.differ("tusage", { a => usage_case(a) })? == "" } }
+test "cmp tbound" { provide { os.Host } { assert fragment.core.cmp.differ("tbound", { a => bound_case(a) })? == "" } }
+test "cmp again" { provide { os.Host } { assert fragment.core.cmp.differ("again", { a => again_case(a) })? == "" } }

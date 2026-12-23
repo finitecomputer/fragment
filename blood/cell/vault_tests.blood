@@ -1,0 +1,99 @@
+/// What of a person's Vault is read and said without the runtime:
+/// `blood test cell -k "vault:"`.
+namespace fragment.cell.vault
+
+/// `text` read as `T` and written again.
+priv fn again<T: shape.Serde>(text: str) -> str fails { base.Oops, fragment.cell.error.CellError } {
+    shape.text(fragment.cell.json_text<T>(text)?)
+}
+
+/// How `text` is refused as a `T`, or "" when it is one.
+priv fn refused_as<T: shape.Serde>(text: str) -> str {
+    match (try fragment.cell.json_text<T>(text)) { .Err(e) => "$e", .Ok(_) => "" }
+}
+
+test "vault: a body is passed on as it came, and never said in an error" {
+    assert raw_body(std.bytes.of_str(" {\"value\" : \"sk-1.50\",\"b\":1.50}\n"))? == "{\"value\" : \"sk-1.50\",\"b\":1.50}"
+    for broken in [r#"{"value":"sekret""#, r#"{"value":"sekret"} sekret"#, "sekret", r#""sekret"#, r#"{"sekret"}"#, r#"["sekret",]"#] {
+        assert (try raw_body(std.bytes.of_str(broken))) is .Err(e) && e.message().starts_with("body: ") && !e.message().contains("sekret") && e.code == fragment.proto.ErrorCode.InvalidRequest
+    }
+}
+
+test "vault: no name chooses another op" {
+    assert op_path("put", "open-router")? == "vault/put/open-router"
+    for not in ["", "..", "../delete/x", "a/b", "a%2fb", "a.b", "A", "a b", "a?b", "a#b", "a".repeat(33)] {
+        assert (try op_path("put", not)) is .Err(e) && e.code == fragment.proto.ErrorCode.InvalidRequest
+    }
+}
+
+test "vault: an ask's id is 32 lower-case hex" {
+    let id = "0123456789abcdef0123456789abcdef"
+    assert ask_id(id)? == id
+    for not in ["", "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcde", "0123456789abcdef0123456789abcdef0", "../../../../../../../../../../.."] {
+        assert (try ask_id(not)) is .Err(e) && e.code == fragment.proto.ErrorCode.NotFound && e.message() == "${base.quoted(not)} is no ask"
+    }
+}
+
+test "vault: the life held for each name asked, no other" {
+    let now = sorted.Map.new<str, Option<str>>()
+    let _ = now.insert("a--1", .Some("npub1a"))
+    let _ = now.insert("b--1", .None)
+    let _ = now.insert("c--1", .Some("npub1c"))
+    assert shape.text(picked(now, ["b--1", "a--1"])) == r#"{"a--1":"npub1a","b--1":null}"#
+    assert picked(now, []).is_empty()
+}
+
+test "vault: a revision is of the seal and what the secret says" {
+    assert revision_of("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let (sealed, text) = ("v1.abc", r#"{"name":"k","set_at":1}"#)
+    let rev = revision_of("$sealed\n$text")
+    assert answered(sealed, text)? == "{\"name\":\"k\",\"set_at\":1,\"revision\":\"$rev\"}"
+    assert revision_at(js.obj([("sealed", shape.of(sealed)), ("secret", shape.of(text))])) == rev
+    assert revision_of("${sealed}x\n$text") != rev
+    assert (try answered(sealed, "[]")) is .Err(e) && e.message() == "a stored secret is not a JSON object"
+}
+
+test "vault: which of an app's rows is bound to its use" {
+    let rows = [
+        js.obj([("secret", shape.of(r#"{"hosts":[],"place":{"query":"key"},"agents":["a--1"]}"#))]),
+        js.obj([("secret", shape.of(r#"{"hosts":["h.test"],"place":{"query":"key"},"agents":[],"apps":[{"app":"b--1","key":"KEY"}]}"#))]),
+    ]
+    assert binding(rows, fragment.proto.vault.AppUse { app: "b--1", key: "KEY" })? == .Some(1)
+    assert binding(rows, fragment.proto.vault.AppUse { app: "b--1", key: "OTHER" })?.is_none() && binding(rows, fragment.proto.vault.AppUse { app: "a--1", key: "KEY" })?.is_none()
+    assert binding([], fragment.proto.vault.AppUse { app: "b--1", key: "KEY" })?.is_none()
+    // a row from before apps, accounts and lives
+    let b: Bound = stored<Bound>(rows[0])?
+    assert b.apps.is_empty() && b.connection.is_none() && b.lives.agents.is_empty() && b.lives.apps.is_empty()
+    assert (try stored<Bound>(js.obj([]))) is .Err(e) && e.message().starts_with("a stored secret: ")
+}
+
+test "vault: what goes between objects as a list" {
+    assert again<Usable>(r#"["a--1","k",["h.test"]]"#)? == r#"["a--1","k",["h.test"]]"#
+    assert again<Names>(r#"[[["a--1","k",[]]],["openai"]]"#)? == r#"[[["a--1","k",[]]],["openai"]]"#
+    assert again<Filled>(r#"["v",{"query":"key"},true]"#)? == r#"["v",{"query":"key"},true]"#
+    assert again<LendAsk>(r#"["b--1","npub1b","KEY","h.test"]"#)? == r#"["b--1","npub1b","KEY","h.test"]"#
+    assert again<Ended>(r#"["b--1","npub1b"]"#)? == r#"["b--1","npub1b"]"#
+    assert again<Handed>(r#"["openai","sk",-5]"#)? == r#"["openai","sk",-5]"#
+    assert again<Begun>(r#"["n","c"]"#)? == r#"["n","c"]"#
+    assert again<NamesAsk>(r#"{"agents":[["a--1","npub1a"]]}"#)? == r#"{"agents":[["a--1","npub1a"]]}"#
+    assert again<Asked>(r#"["a--1","Ann",null,{"name":"k","why":"to call","hosts":[]},"npub1a"]"#)? == r#"["a--1","Ann",null,{"name":"k","why":"to call","hosts":[]},"npub1a"]"#
+    // one too few, one too many, and no list
+    for not in [r#"["b--1"]"#, r#"["b--1","npub1b","x"]"#, r#"{"0":"b--1","1":"npub1b"}"#, "null"] {
+        assert refused_as<Ended>(not) != ""
+    }
+}
+
+test "vault: what an app is lent" {
+    assert again<Lent>(r#"{"Secret":["v",["h.test"]]}"#)? == r#"{"Secret":["v",["h.test"]]}"#
+    assert again<Lent>(r#"{"Connection":{"provider":"github"}}"#)? == r#"{"Connection":{"provider":"github"}}"#
+    for not in [r#"{"Secret":["v"]}"#, r#"{"Other":1}"#, "{}", r#"{"Secret":["v",[]],"Connection":{"provider":"github"}}"#] {
+        assert refused_as<Lent>(not) != ""
+    }
+}
+
+test "vault: a kept ask says it replaces only when it does" {
+    let ask = r#"{"ask":["a--1","Ann","/p",{"name":"k","why":"to call","hosts":["h.test"]},"npub1a"],"at":1,"expires":2,"state":"waiting"}"#
+    assert again<KeptAsk>(ask)? == ask && !fragment.cell.json_text<KeptAsk>(ask)?.replace
+    let replacing = "${ask[..ask.len() - 1]},\"replace\":true}"
+    assert again<KeptAsk>(replacing)? == replacing && fragment.cell.json_text<KeptAsk>(replacing)?.replace
+}

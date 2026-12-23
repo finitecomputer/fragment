@@ -1,0 +1,40 @@
+/// A computer's awake time as its owner's ledger is charged it: one row an
+/// interval its lifecycle metered (`Action::Meter`), each under the guard
+/// of `AWAKE_ROW_MAX_MS` (FIN-511).
+namespace fragment.core.computer.awake
+
+/// The ledger batch of the computer `computer`'s awake `intervals`
+/// (`[from, to)`, Unix ms, oldest first, as the DO's flush reads them), if
+/// any is charged, and the intervals charged nothing: one longer than
+/// `AWAKE_ROW_MAX_MS`, which no path of the lifecycle meters, so a path
+/// that does is found by its log line, never billed (Paul, 2026-11-16: a
+/// false charge is worse than a missed one, and an hour's clamp would
+/// still bill an hour that never ran). An empty interval is neither.
+///
+/// The batch is named by its intervals' first and last starts; one the
+/// guard left a row out of is named apart (`:guarded`), so a batch a
+/// release before the guard sent with that row (its answer lost, its
+/// intervals still kept) is never the same id with another body, which
+/// the ledger refuses for good (#1302's review); each row keeps its
+/// reference, which the ledger charges once.
+pub fn awake_batch(computer: str, intervals: [(i64, i64)]) -> (Option<fragment.core.ledger.Meter>, Vec<(i64, i64)>) {
+    if intervals.is_empty() {
+        return (.None, [])
+    }
+    let (first, last) = (intervals[0].0, intervals[intervals.len() - 1].0)
+    let (charged, too_long) = seq.parted(seq.keep(intervals, { pair => pair.1 > pair.0 }), { pair => pair.1 - pair.0 <= fragment.core.computer.limits.AWAKE_ROW_MAX_MS })
+    let rows: Vec<fragment.core.ledger.MeterRow> = charged
+        .map({ pair => let (from, to) = pair; fragment.core.ledger.MeterRow {
+            reference: "awake:$computer:$from",
+            usage: fragment.core.price.usage.Usage.Awake { instance: fragment.core.price.defaults.INSTANCE.clone(), ms: (to - from).to_u64() },
+            fragment: .None,
+            agent: .None,
+            computer: .Some("$computer"),
+            at_ms: to,
+        }
+        })
+    let guarded = if too_long.is_empty() { "" } else { ":guarded" }
+    let batch: Option<fragment.core.ledger.Meter> = (if (!rows.is_empty()) { .Some(fragment.core.ledger.Meter { batch: "awake:$computer:$first-$last$guarded", rows }) } else { .None })
+    (batch, too_long)
+}
+

@@ -1,0 +1,13 @@
+/// The cryptography the ported crates used from crates.io (p256, hmac, hkdf,
+/// aes-gcm, aes-gcm-siv, rsa, subtle, ring's two verifications), with the operations they
+/// used and no others, over `std.crypto` and arithmetic adapted from Blood's
+/// own `tls` package.
+///
+/// UNAUDITED. Nobody has reviewed this code or Blood's beneath it, which
+/// calls itself early pre-alpha. It is an experiment: it must not guard
+/// anything real. What it claims is only what its tests show: the same
+/// bytes as the Rust crates and the published vectors, and the same
+/// refusals.
+///
+/// No host service: randomness comes from the caller, as bytes.
+Package { name: "fragment.crypto", caps: [], deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }] }

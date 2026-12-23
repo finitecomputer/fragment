@@ -1,0 +1,52 @@
+/// The CLI's own readers of values (clap's `value_parser` given a function):
+/// what each says of a value it refuses.
+namespace commands
+
+pub layer Values: clap.Reads {
+    fn refusal(name: str, value: str) -> Option<str> { commands.refusal(name, value) }
+}
+
+/// The command a line names, or what `clap` says instead: `called` is the
+/// program's name as it was typed, `line` what followed it.
+pub fn typed(called: str, line: [str]) -> Cli fails { clap.Stop } {
+    provide { Values } {
+        Cli.read(all().parse(called, line)?)
+    }
+}
+
+/// `Cli::try_parse_from(args)`, for a test: the program's name comes first.
+pub fn read_line(args: [str]) -> Cli fails { clap.Stop } {
+    typed(args[0], args[1..])?
+}
+
+/// `Cli::parse_from(args)`: a line a test knows to be good.
+pub fn must_read(args: [str]) -> Cli {
+    read_line(args) catch { stop => base.broken(clap.plain(stop.text)) }
+}
+
+/// What the reader called `name` says of a value it refuses.
+fn refusal(name: str, value: str) -> Option<str> {
+    match name {
+        "vault_name" => refused_name(value),
+        "vault_ask_id" => if fragment.core.vault.ask_id_ok(value) { .None } else { .Some("${base.quoted(value)} is not a Vault ask id (32 lower-case hex characters)") },
+        "app_use" => if app_use(value).is_some() { .None } else { .Some("${base.quoted(value)}: an app is <fragment>=<KEY>, KEY the name its code fills") },
+        _ => base.broken("a reader nobody made: $name"),
+    }
+}
+
+/// A Vault secret's name, of its form (`fragment_core::vault::name_form`)
+/// before it goes in any URL: none chooses another route (`../…`).
+fn refused_name(name: str) -> Option<str> {
+    (try fragment.core.vault.name_form(name)).err().map({ move e => "$e" })
+}
+
+/// An app's use of a Vault secret, as `--app <fragment>=<KEY>` names it.
+fn app_use(given: str) -> Option<fragment.proto.vault.AppUse> {
+    let (app, key) = base.split_once(given, "=") ?? return .None
+    .Some(fragment.proto.vault.AppUse { app: app.clone(), key: key.clone() })
+}
+
+/// Every `--app` of a line `clap` let through.
+fn app_uses(given: [str]) -> Vec<fragment.proto.vault.AppUse> {
+    seq.filter_map(given, { g => app_use(g) })
+}

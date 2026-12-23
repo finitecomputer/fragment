@@ -1,0 +1,410 @@
+/// MCP clients' OAuth 2.1, as the platform's authorization server holds
+/// them to it (docs/api.md, "Connecting an MCP client"): pure rules, no
+/// storage. A client (claude.ai, ChatGPT, any MCP client) registers itself
+/// (RFC 7591), sends its person to `/oauth/authorize` with a PKCE challenge
+/// (RFC 7636, `S256` only), and trades the code it is sent back for a
+/// token (`/oauth/token`). The token is a key's: the person's yes adds a
+/// key to their identity, labelled with the client's name, read-only
+/// unless they let it change things, and the token reaches `/mcp` alone
+/// (the platform's MCP server, its one resource: RFC 8707, RFC 9728).
+///
+/// Every client is public (`token_endpoint_auth_method` `none`): nothing it
+/// holds is secret but its tokens, so a code is bound to its client, its
+/// redirect URI and its challenge, and spent once. A refresh token is
+/// replaced at each use (RFC 9700, 2.2.2).
+namespace fragment.core.oauth
+
+/// The MCP server's path on the platform's origin, the one resource a
+/// token reaches.
+pub const MCP_PATH: str = "/mcp"
+/// How long a code waits for its token.
+pub const CODE_TTL_MS: i64 = 10 * 60 * 1000
+/// How long an access token reaches `/mcp`: its client refreshes it.
+pub const ACCESS_TTL_MS: i64 = 60 * 60 * 1000
+/// How long a refresh token waits for its use: a connection unused this
+/// long asks its person again.
+pub const REFRESH_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000
+/// A registration's body, at most.
+pub const REGISTRATION_MAX_BYTES: u64 = 8 * 1024
+/// A token request's body, at most.
+pub const TOKEN_ASK_MAX_BYTES: u64 = 4 * 1024
+/// A client's name, at most: what the person's Settings and mail call it.
+pub const CLIENT_NAME_MAX_CHARS: u64 = 64
+/// A registration's redirect URIs, at most.
+pub const REDIRECT_URIS_MAX: u64 = 8
+/// A redirect URI, at most.
+pub const REDIRECT_URI_MAX_BYTES: u64 = 512
+/// A client's `state`, at most, passed back as it came.
+pub const STATE_MAX_BYTES: u64 = 512
+/// Registrations the platform keeps, at most: a client registers at each
+/// connect (claude.ai does), and one no one says yes to goes after
+/// `UNUSED_CLIENT_MS`.
+pub const CLIENTS_MAX: u64 = 100_000
+/// How long a registration no one has said yes to is kept.
+pub const UNUSED_CLIENT_MS: i64 = 24 * 60 * 60 * 1000
+/// A client id, a code or a token: 32 random bytes, hex.
+pub const TOKEN_HEX_LEN: u64 = 64
+
+/// What the platform names a client that names itself nothing.
+pub const UNNAMED: str = "An MCP client"
+
+/// An OAuth error answer (RFC 6749, 5.2; RFC 7591, 3.2.2): its code and
+/// why, in words.
+@derive(Eq, std.Json, shape.Serde)
+pub struct Refused {
+    pub error: str,
+    pub error_description: str,
+}
+
+pub fn Refused.new(error: str, why: str) -> Refused {
+    Refused { error: error.clone(), error_description: why.clone() }
+}
+
+/// A registration, checked: the client's name and where it may be sent.
+@derive(Eq)
+pub struct Registration {
+    pub name: str,
+    pub redirect_uris: Vec<str>,
+}
+
+/// A registration as a client sends it; what else it says is ignored.
+@derive(std.Json, shape.Serde)
+priv struct Registering {
+    priv client_name: Option<str>,
+    priv redirect_uris: Option<Vec<str>>,
+    priv token_endpoint_auth_method: Option<str>,
+    priv grant_types: Option<Vec<str>>,
+    priv response_types: Option<Vec<str>>,
+}
+
+priv fn bad(why: str) -> Refused {
+    Refused.new("invalid_client_metadata", why)
+}
+
+/// A registration's body, read and checked: a public client, sent back
+/// only to https or to this computer, asking only for codes.
+pub fn registration(body: [u8]) -> Registration fails { Refused } {
+    if body.len() > REGISTRATION_MAX_BYTES {
+        fail bad("a registration is at most $REGISTRATION_MAX_BYTES bytes")
+    }
+    let r: Registering = shape.decode_bytes(body) catch { e => fail bad("a registration is a JSON object: ${js.says(e)}") }
+    if (r.token_endpoint_auth_method is .Some(m) && m != "none") {
+        fail bad("every client here is public: token_endpoint_auth_method is none")
+    }
+    if (r.grant_types is .Some(gs) && gs.any({ g => g != "authorization_code" && g != "refresh_token" })) {
+        fail bad("grant_types are authorization_code and refresh_token")
+    }
+    if (r.response_types is .Some(ts) && ts.any({ t => t != "code" })) {
+        fail bad("response_types is code")
+    }
+    let uris: Vec<str> = r.redirect_uris.clone() ?? []
+    if uris.is_empty() || uris.len() > REDIRECT_URIS_MAX {
+        fail Refused.new("invalid_redirect_uri", "a client names 1 to $REDIRECT_URIS_MAX redirect URIs")
+    }
+    if seq.find(uris, { u => !redirect_ok(u) }) is .Some(u) {
+        fail Refused.new("invalid_redirect_uri", "${base.quoted(u)} is no redirect URI here: https, or http to this computer (localhost, 127.0.0.1 or [::1]), with no fragment, at most $REDIRECT_URI_MAX_BYTES bytes")
+    }
+    let named = base.trim(r.client_name ?? "")
+    let name = base.keep_chars(if named.is_empty() { UNNAMED.clone() } else { named }, { c => !base.is_control(c) })
+    Registration { name: base.first_chars(name, CLIENT_NAME_MAX_CHARS), redirect_uris: uris }
+}
+
+/// Whether `uri` may be a redirect URI: https to a host, or http to this
+/// computer (RFC 8252, 7.3: a desktop client listens on a port of its
+/// own); no userinfo and no fragment.
+pub fn redirect_ok(uri: str) -> bool {
+    if uri.len() > REDIRECT_URI_MAX_BYTES {
+        return false
+    }
+    let .Ok(u) = try std.url.parse(uri) else { return false }
+    let plain = u.username().is_empty() && u.password().is_empty() && u.fragment.is_none() && !u.host.is_empty()
+    plain && (u.scheme == "https" || (u.scheme == "http" && loopback(u)))
+}
+
+priv fn loopback(u: std.url.Url) -> bool {
+    (u.host is "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// Whether `asked` is one of a client's `registered` redirect URIs: the
+/// same string, or, to this computer over http, the same but for its port
+/// (RFC 8252, 7.3).
+pub fn redirect_matches(registered: [str], asked: str) -> bool {
+    if registered.any({ r => r == asked }) {
+        return true
+    }
+    let .Ok(a) = try std.url.parse(asked) else { return false }
+    if !(a.scheme == "http" && loopback(a)) || a.fragment.is_some() {
+        return false
+    }
+    seq.filter_map(registered, { r => (try std.url.parse(r)).ok() }).any({ r => r.scheme == "http" && r.host == a.host && r.path == a.path && r.query == a.query })
+}
+
+/// Whether a PKCE challenge is `S256`'s: 43 characters of unpadded
+/// base64url (a SHA-256).
+pub fn challenge_ok(challenge: str) -> bool {
+    challenge.len() == 43 && base.bytes(challenge).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' })
+}
+
+/// Whether `verifier` is the one `challenge` was made from (RFC 7636,
+/// 4.6): 43 to 128 unreserved characters whose SHA-256, base64url, is it.
+pub fn verifier_matches(verifier: str, challenge: str) -> bool {
+    if !((verifier.len()) >= 43 && (verifier.len()) <= 128) || !base.bytes(verifier).all({ b => std.text.is_ascii_alnum(b) || seq.has(b"-._~", b) }) {
+        return false
+    }
+    base64.encode_url(std.crypto.sha256(base.bytes(verifier))) == challenge
+}
+
+/// Whether `id` is one the platform made: a client id, a code or a token.
+pub fn token_ok(id: str) -> bool {
+    id.len() == TOKEN_HEX_LEN && base.bytes(id).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// An authorization request (`GET /oauth/authorize`), as asked.
+@derive(Default, Eq)
+pub struct Authorize {
+    pub client_id: str,
+    pub redirect_uri: str,
+    pub state: Option<str>,
+    pub challenge: str,
+    priv response_type: str,
+    priv method: str,
+    priv resource: Option<str>,
+}
+
+/// Why an authorization request is refused, and where the refusal goes.
+@derive(Eq)
+pub enum AuthorizeRefused {
+    /// Its client or redirect URI cannot be trusted with an answer: a page
+    /// says so, and nothing goes back to the client.
+    Page(str),
+    /// Back to its redirect URI, as RFC 6749 (4.1.2.1) says.
+    Client(Refused),
+}
+
+/// The request its query asks: each field once (a second is ignored).
+pub fn Authorize.of(pairs: Vec<(str, str)>) -> Authorize {
+    let a = Authorize.default()
+    for (k, v) in pairs {
+        match k {
+            "client_id" if a.client_id.is_empty() => a.client_id = v.clone(),
+            "redirect_uri" if a.redirect_uri.is_empty() => a.redirect_uri = v.clone(),
+            "state" if a.state.is_none() => a.state = .Some(v.clone()),
+            "code_challenge" if a.challenge.is_empty() => a.challenge = v.clone(),
+            "code_challenge_method" if a.method.is_empty() => a.method = v.clone(),
+            "response_type" if a.response_type.is_empty() => a.response_type = v.clone(),
+            "resource" if a.resource.is_none() => a.resource = .Some(v.clone()),
+            _ => {}
+        }
+    }
+    a
+}
+
+/// Its client id and redirect URI, before the client's registration is
+/// read: well formed, or a page.
+pub fn Authorize.named(me: Authorize) fails { AuthorizeRefused } {
+    if !token_ok(me.client_id) {
+        fail AuthorizeRefused.Page("This link names no client this platform registered. Connect again from the app that sent you.")
+    }
+    if !redirect_ok(me.redirect_uri) {
+        fail AuthorizeRefused.Page("This link would send you somewhere no client may be sent. Connect again from the app that sent you.")
+    }
+}
+
+priv fn to_client(error: str, why: str) -> AuthorizeRefused {
+    AuthorizeRefused.Client(Refused.new(error, why))
+}
+
+/// The rest, once its redirect URI is its client's: a code asked for,
+/// with an `S256` challenge, for `resource` (the platform's `/mcp`)
+/// when it names one. A refusal goes back to the client.
+pub fn Authorize.checked(me: Authorize, resource: str) fails { AuthorizeRefused } {
+    if me.response_type != "code" {
+        fail to_client("unsupported_response_type", "response_type is code")
+    }
+    if me.method != "S256" || !challenge_ok(me.challenge) {
+        fail to_client("invalid_request", "a code_challenge, S256 (PKCE), is required")
+    }
+    if (me.state is .Some(s) && s.len() > STATE_MAX_BYTES) {
+        fail to_client("invalid_request", "state is at most 512 bytes")
+    }
+    if (me.resource is .Some(r) && base.trim_end(r, "/") != resource) {
+        fail to_client("invalid_target", "the one resource here is the platform's MCP server")
+    }
+}
+
+/// Where its person is sent with the client's answer: its redirect URI
+/// with `code` (or the refusal), its `state`, and `iss` the platform
+/// (RFC 9207), each added to the query it had.
+pub fn Authorize.back(me: Authorize, issuer: str, answer: Result<str, Refused>) -> str {
+    let to = base.sure((try std.url.parse(me.redirect_uri)), "a redirect URI that was checked parses")
+    let q = match answer {
+        .Ok(code) => forms.new().pair("code", code),
+        .Err(r) => forms.new().pair("error", r.error).pair("error_description", r.error_description),
+    }
+    if me.state is .Some(state) {
+        q = q.pair("state", state)
+    }
+    q.pair("iss", issuer).onto(to)
+}
+
+/// A token request (`POST /oauth/token`), read.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(tag: "grant", rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase", tag: "grant")
+pub enum TokenAsk {
+    /// A code and the verifier its challenge was made from.
+    Code { code: str, verifier: str, client_id: str, redirect_uri: str },
+    /// A refresh token, replaced as it is spent.
+    Refresh { refresh: str, client_id: str },
+}
+
+/// A field of a form, taken: none where it is missing or empty.
+priv fn take(mut fields: sorted.Map<str, str>, k: str) -> Option<str> {
+    fields.remove(k).filter({ v => !v.is_empty() })
+}
+
+/// A field of a form, taken, or a refusal that names it.
+priv fn needed(mut fields: sorted.Map<str, str>, k: str, what: str) -> str fails { Refused } {
+    take(mut fields, k) ?? fail Refused.new("invalid_request", "$what is required")
+}
+
+/// A token request's form (`application/x-www-form-urlencoded`), read: a
+/// code's or a refresh's, each with what it needs; `resource`, where
+/// named, the platform's `/mcp`.
+pub fn token_ask(form: [u8], resource: str) -> TokenAsk fails { Refused } {
+    if form.len() > TOKEN_ASK_MAX_BYTES {
+        fail Refused.new("invalid_request", "a token request is at most $TOKEN_ASK_MAX_BYTES bytes")
+    }
+    let fields: sorted.Map<str, str> = sorted.Map.new()
+    for (k, v) in forms.pairs(form) {
+        if fields.insert(k.clone(), v.clone()).is_some() {
+            fail Refused.new("invalid_request", "each field once")
+        }
+    }
+    let client_id = (take(mut fields, "client_id") ?? fail Refused.new("invalid_client", "a public client names its client_id"))
+    if !token_ok(client_id) {
+        fail Refused.new("invalid_client", "no client this platform registered")
+    }
+    if (take(mut fields, "resource") is .Some(r) && base.trim_end(r, "/") != resource) {
+        fail Refused.new("invalid_target", "the one resource here is the platform's MCP server")
+    }
+    match take(mut fields, "grant_type") ?? "" {
+        "authorization_code" => {
+            let code = needed(mut fields, "code", "code")?
+            let verifier = needed(mut fields, "code_verifier", "code_verifier (PKCE)")?
+            let redirect_uri = needed(mut fields, "redirect_uri", "redirect_uri")?
+            TokenAsk.Code { code, verifier, client_id, redirect_uri }
+        }
+        "refresh_token" => TokenAsk.Refresh { refresh: needed(mut fields, "refresh_token", "refresh_token")?, client_id },
+        _ => fail Refused.new("unsupported_grant_type", "grant_type is authorization_code or refresh_token"),
+    }
+}
+
+/// A token answer (RFC 6749, 5.1).
+@derive(Eq, std.Json, shape.Serde)
+pub struct Tokens {
+    pub access_token: str,
+    pub token_type: str,
+    /// Seconds.
+    pub expires_in: i64,
+    pub refresh_token: str,
+}
+
+pub fn Tokens.bearer(move access: str, move refresh: str) -> Tokens {
+    Tokens { access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL_MS / 1000, refresh_token: refresh }
+}
+
+/// The MCP server's protected resource metadata (RFC 9728).
+@derive(shape.Serde)
+pub struct ResourceMetadata {
+    pub resource: str,
+    pub authorization_servers: [str; 1],
+    pub bearer_methods_supported: [str; 1],
+    pub resource_name: str,
+}
+
+impl std.Json for ResourceMetadata {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("resource", x.resource)
+        o.field("authorization_servers", x.authorization_servers[..].to_vec())
+        o.field("bearer_methods_supported", x.bearer_methods_supported[..].to_vec())
+        o.field("resource_name", x.resource_name)
+        o.put(mut out, mut at)
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Self fails { std.json.Bad } {
+        fail js.missing("nothing: this answer is only written")
+    }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail js.missing("nothing: this answer is only written")
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an object")
+    }
+}
+
+/// The authorization server's metadata (RFC 8414).
+@derive(shape.Serde)
+pub struct ServerMetadata {
+    pub issuer: str,
+    pub authorization_endpoint: str,
+    pub token_endpoint: str,
+    pub registration_endpoint: str,
+    pub response_types_supported: [str; 1],
+    pub grant_types_supported: [str; 2],
+    pub code_challenge_methods_supported: [str; 1],
+    pub token_endpoint_auth_methods_supported: [str; 1],
+    pub authorization_response_iss_parameter_supported: bool,
+}
+
+impl std.Json for ServerMetadata {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("issuer", x.issuer)
+        o.field("authorization_endpoint", x.authorization_endpoint)
+        o.field("token_endpoint", x.token_endpoint)
+        o.field("registration_endpoint", x.registration_endpoint)
+        o.field("response_types_supported", x.response_types_supported[..].to_vec())
+        o.field("grant_types_supported", x.grant_types_supported[..].to_vec())
+        o.field("code_challenge_methods_supported", x.code_challenge_methods_supported[..].to_vec())
+        o.field("token_endpoint_auth_methods_supported", x.token_endpoint_auth_methods_supported[..].to_vec())
+        o.field("authorization_response_iss_parameter_supported", x.authorization_response_iss_parameter_supported)
+        o.put(mut out, mut at)
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Self fails { std.json.Bad } {
+        fail js.missing("nothing: this answer is only written")
+    }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        fail js.missing("nothing: this answer is only written")
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an object")
+    }
+}
+
+/// The platform's metadata, `platform` its origin (no trailing slash): the
+/// issuer and the resource's authorization server alike.
+pub fn metadata(platform: str) -> (ResourceMetadata, ServerMetadata) {
+    assert !platform.ends_with("/") // an origin, with no trailing slash
+    let resource = ResourceMetadata { resource: "$platform$MCP_PATH", authorization_servers: ["$platform"], bearer_methods_supported: ["header"], resource_name: fragment.core.mail.PRODUCT }
+    let server = ServerMetadata {
+        issuer: "$platform",
+        authorization_endpoint: "$platform/oauth/authorize",
+        token_endpoint: "$platform/oauth/token",
+        registration_endpoint: "$platform/oauth/register",
+        response_types_supported: ["code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
+        code_challenge_methods_supported: ["S256"],
+        token_endpoint_auth_methods_supported: ["none"],
+        authorization_response_iss_parameter_supported: true,
+    }
+    (resource, server)
+}
+
+/// Where a client finds the MCP server's metadata: the `WWW-Authenticate`
+/// of a 401 (RFC 9728, 5.1), `invalid` when a token came and is no good.
+pub fn challenge(platform: str, invalid: bool) -> str {
+    let error = if invalid { ", error=\"invalid_token\"" } else { "" }
+    "Bearer resource_metadata=\"$platform/.well-known/oauth-protected-resource$MCP_PATH\"$error"
+}
+

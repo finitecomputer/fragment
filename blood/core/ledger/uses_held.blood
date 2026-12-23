@@ -1,0 +1,80 @@
+/// `Memory` as the uses' `Tally`, lent for a call as the ledger's is
+/// (ledger/held.blood): `t.count(u, now)` is the Rust's
+/// `count(&mut t, u, now)`.
+namespace fragment.core.ledger.uses
+
+/// The tally of the changes made inside: `m`'s.
+pub layer Held(m: std.sync.Shared<std.sync.Mutex<Memory>>): Tally {
+    fn rows(month: fragment.core.ledger.Month) -> u64 { m.with_mutex({ mut s => Memory.rows(s, month) }) }
+    fn holds(month: fragment.core.ledger.Month, agent: str, provider: str) -> bool { m.with_mutex({ mut s => Memory.holds(s, month, agent, provider) }) }
+    fn add(month: fragment.core.ledger.Month, agent: str, provider: str, calls: u64, micros: i64) { m.with_mutex({ mut s => Memory.add(mut s, month, agent, provider, calls, micros) }) }
+    fn forget_before(month: fragment.core.ledger.Month) { m.with_mutex({ mut s => Memory.forget_before(mut s, month) }) }
+    fn taken(id: str) -> Option<str> { m.with_mutex({ mut s => Memory.taken(s, id) }) }
+    fn put_taken(id: str, digest: str) { m.with_mutex({ mut s => Memory.put_taken(mut s, id, digest) }) }
+    fn month(month: fragment.core.ledger.Month) -> Vec<fragment.proto.ledger.ProviderUse> { m.with_mutex({ mut s => Memory.month(s, month) }) }
+    fn add_spend(slot: i64, micros: i64) { m.with_mutex({ mut s => Memory.add_spend(mut s, slot, micros) }) }
+    fn spent_since(slot: i64) -> i64 { m.with_mutex({ mut s => Memory.spent_since(s, slot) }) }
+    fn spent_slots(slot: i64) -> Vec<(i64, i64)> { m.with_mutex({ mut s => Memory.spent_slots(s, slot) }) }
+    fn forget_spend_before(slot: i64) { m.with_mutex({ mut s => Memory.forget_spend_before(mut s, slot) }) }
+}
+
+/// The tally of a question, which changes nothing (the Rust's `&T`).
+pub layer Lent(s: Memory): Tally {
+    fn rows(month: fragment.core.ledger.Month) -> u64 { Memory.rows(s, month) }
+    fn holds(month: fragment.core.ledger.Month, agent: str, provider: str) -> bool { Memory.holds(s, month, agent, provider) }
+    fn add(month: fragment.core.ledger.Month, agent: str, provider: str, calls: u64, micros: i64) { base.broken("a question changes nothing") }
+    fn forget_before(month: fragment.core.ledger.Month) { base.broken("a question changes nothing") }
+    fn taken(id: str) -> Option<str> { Memory.taken(s, id) }
+    fn put_taken(id: str, digest: str) { base.broken("a question changes nothing") }
+    fn month(month: fragment.core.ledger.Month) -> Vec<fragment.proto.ledger.ProviderUse> { Memory.month(s, month) }
+    fn add_spend(slot: i64, micros: i64) { base.broken("a question changes nothing") }
+    fn spent_since(slot: i64) -> i64 { Memory.spent_since(s, slot) }
+    fn spent_slots(slot: i64) -> Vec<(i64, i64)> { Memory.spent_slots(s, slot) }
+    fn forget_spend_before(slot: i64) { base.broken("a question changes nothing") }
+}
+
+// The tally's functions on this one.
+
+pub fn Memory.spend(mut me: Memory, u: Used, now_ms: i64) -> bool {
+    let m = std.sync.Shared.new_mutex(std.mem.take(mut me))
+    let r = provide { Held(m) } { fragment.core.ledger.uses.spend(u, now_ms) }
+    me = m.with_mutex({ mut s => std.mem.take(mut s) })
+    std.sync.Shared.release_mutex(move m)
+    r
+}
+
+pub fn Memory.spent_hour(me: Memory, now_ms: i64) -> i64 {
+    provide { Lent(me) } { fragment.core.ledger.uses.spent_hour(now_ms) }
+}
+
+pub fn Memory.spent_until(me: Memory, now_ms: i64) -> Option<i64> {
+    provide { Lent(me) } { fragment.core.ledger.uses.spent_until(now_ms) }
+}
+
+pub fn Memory.count(mut me: Memory, u: Used, now_ms: i64) -> u32 fails { fragment.core.ledger.Refused } {
+    let m = std.sync.Shared.new_mutex(std.mem.take(mut me))
+    let r = provide { Held(m) } { try fragment.core.ledger.uses.count(u, now_ms) }
+    me = m.with_mutex({ mut s => std.mem.take(mut s) })
+    std.sync.Shared.release_mutex(move m)
+    r?
+}
+
+pub fn Memory.take(mut me: Memory, o: TakeUses, now_ms: i64) fails { fragment.core.ledger.Refused } {
+    let m = std.sync.Shared.new_mutex(std.mem.take(mut me))
+    let r = provide { Held(m) } { try fragment.core.ledger.uses.take(o, now_ms) }
+    me = m.with_mutex({ mut s => std.mem.take(mut s) })
+    std.sync.Shared.release_mutex(move m)
+    r?
+}
+
+pub fn Memory.sweep(mut me: Memory, now_ms: i64) {
+    let m = std.sync.Shared.new_mutex(std.mem.take(mut me))
+    let r = provide { Held(m) } { fragment.core.ledger.uses.sweep(now_ms) }
+    me = m.with_mutex({ mut s => std.mem.take(mut s) })
+    std.sync.Shared.release_mutex(move m)
+    r
+}
+
+pub fn Memory.read(me: Memory, month: fragment.core.ledger.Month, now_ms: i64) -> fragment.proto.ledger.LedgerUses {
+    provide { Lent(me) } { fragment.core.ledger.uses.read(month, now_ms) }
+}

@@ -1,0 +1,284 @@
+namespace fragment.core.computer.lifecycle.simulation
+
+/// Every event a lifecycle hears, in any order, on a computer with saves
+/// (an odd seed) and on a disk (an even one), moved onto a disk and off it
+/// as it goes: what the Rust answers, 4,000 steps a seed, printed by the
+/// Rust's own lifecycle on 2026-12-23 driven by the same draws. A line is
+/// `seed step moves digest` every 400 steps; the digest chains each step's
+/// event, its answer (actions, alarm, refusal, end, note), the lifecycle as
+/// stored, and what it says of itself. Blood's own, beside the simulation,
+/// which hears no disk's, export's or home's events.
+priv const RUST_HEARD: [str; 120] = [
+    "1 399 6 dede57d9524efc6f",
+    "1 799 6 342c6e04dd7f277f",
+    "1 1199 10 ddc0f6b879434830",
+    "1 1599 14 a4734585db1e5f60",
+    "1 1999 18 6d1ea69a1bcf76b6",
+    "1 2399 26 5407a425c466b373",
+    "1 2799 26 478286155cd0eca4",
+    "1 3199 32 61aebda865111723",
+    "1 3599 36 28fdc02bba71cb60",
+    "1 3999 38 681d15b24f1c436a",
+    "2 399 5 80fb6c726746a532",
+    "2 799 8 3eab96da5814bb26",
+    "2 1199 13 a81371bdf2ed8de9",
+    "2 1599 17 e8e7a0e25649eb83",
+    "2 1999 25 f36362a98964160c",
+    "2 2399 29 7ae467d961731e7e",
+    "2 2799 36 34782ba25d9c2379",
+    "2 3199 44 115555d659bfb11b",
+    "2 3599 50 b7bc866dad4e83dd",
+    "2 3999 57 b76aebd913597d1c",
+    "3 399 8 b3bdaad0e5796a50",
+    "3 799 16 7b81c276788a0c5d",
+    "3 1199 21 b3acce2be850edd8",
+    "3 1599 30 310746d1abeee871",
+    "3 1999 36 44fd3d606167e520",
+    "3 2399 42 ab85a5ce3b40f362",
+    "3 2799 48 edabc13204eff9ae",
+    "3 3199 51 6523e8bea937af43",
+    "3 3599 54 af25135c78ed4c71",
+    "3 3999 58 ea3fc602902ee0ae",
+    "4 399 9 6f34bdedf8575490",
+    "4 799 13 7aa5e50255750339",
+    "4 1199 21 bcc46c5f676c590b",
+    "4 1599 23 87421e241a6a6455",
+    "4 1999 28 c18942c939ae573c",
+    "4 2399 33 f10249c3e6912fac",
+    "4 2799 35 939978ecbe71e793",
+    "4 3199 36 256b2f809b2b404f",
+    "4 3599 42 57e887eec0e4be72",
+    "4 3999 49 1b11750248cc9da8",
+    "5 399 1 72eb01f819f76979",
+    "5 799 5 2bf38fe1f798c474",
+    "5 1199 10 e19fbc8e74508291",
+    "5 1599 14 8d6a359e122f803e",
+    "5 1999 22 51419d1d3b027432",
+    "5 2399 24 b9f9a09310ab612b",
+    "5 2799 27 8e4881f8b22ae7c1",
+    "5 3199 30 596dbff445170c6d",
+    "5 3599 35 4586e4485728cf26",
+    "5 3999 42 1101c4846a17f3a5",
+    "6 399 7 9a4f6ea05e8bb145",
+    "6 799 14 8681ccceded039d5",
+    "6 1199 17 441724f03ad39f21",
+    "6 1599 21 dfb355beb90849f8",
+    "6 1999 27 0f7a892ff6362836",
+    "6 2399 31 63406316edeaa96f",
+    "6 2799 41 4ff2d6fd02abc862",
+    "6 3199 45 3c252de118eb8a94",
+    "6 3599 47 772e44c0ecc6871b",
+    "6 3999 51 1b0fce087b85f7f2",
+    "7 399 3 f70daefc01b39674",
+    "7 799 10 578d40d1a6e047b7",
+    "7 1199 14 1b1bfb0aaeac7bbc",
+    "7 1599 16 896b98750224a0ec",
+    "7 1999 18 8cb4d68c2d22a768",
+    "7 2399 22 31c033ec36782886",
+    "7 2799 28 555f6821f1004979",
+    "7 3199 34 dc7040a62e993e8e",
+    "7 3599 41 ddd7b7ee1fee6728",
+    "7 3999 46 1b776b3165dfbc10",
+    "8 399 5 6b3ed3fc4e957698",
+    "8 799 7 b46ad6b601ec9d3e",
+    "8 1199 12 86c4ba804f5d77c3",
+    "8 1599 17 10eb83d1b4a81aae",
+    "8 1999 22 e4405cd6325e0e05",
+    "8 2399 25 3326c805fabba623",
+    "8 2799 30 95433dbee2ddca7b",
+    "8 3199 40 f974f09909b93dd3",
+    "8 3599 43 22d1957d68b639c1",
+    "8 3999 52 a2e24a14ecf0f0c8",
+    "9 399 6 3f28f624dbb3e088",
+    "9 799 15 1308259e3db3b8dc",
+    "9 1199 20 f78688b336c70b0c",
+    "9 1599 24 bc0cb879963f4f1f",
+    "9 1999 26 00e32be453304c74",
+    "9 2399 30 dd92d21b0cd7cb38",
+    "9 2799 34 2a3f4f341ced2d87",
+    "9 3199 36 177504d25efba9c6",
+    "9 3599 43 d28a063da00acd8e",
+    "9 3999 48 24e8c84e6a5c4c27",
+    "10 399 10 dd5ad049aeb4c4f8",
+    "10 799 13 f06d9f73f4454f14",
+    "10 1199 15 f359b0e25497b95a",
+    "10 1599 18 149608a3197e23f5",
+    "10 1999 19 b7921c50e961e2d1",
+    "10 2399 20 d1b337e9e5e98d1d",
+    "10 2799 22 d8bb20cf2c45c3b4",
+    "10 3199 23 a8081707664a63b5",
+    "10 3599 25 962c28dadd05091a",
+    "10 3999 30 440271a338b541ee",
+    "11 399 2 a78f16b98c337b8d",
+    "11 799 8 e556f300c8b49fcd",
+    "11 1199 13 b7df5e0cb297d6d8",
+    "11 1599 18 07749716fb4e796c",
+    "11 1999 22 591fc216fef72c78",
+    "11 2399 26 fc71c1494c972d47",
+    "11 2799 32 3f716e8439f9f43b",
+    "11 3199 37 079bb2ab947ba7eb",
+    "11 3599 43 b0ff7ae258d92da7",
+    "11 3999 51 1587af4f3ea659b4",
+    "12 399 5 b3bc653fd7c6b4c6",
+    "12 799 10 24a79486759955e3",
+    "12 1199 15 1ae3d0cd0ec3bcec",
+    "12 1599 21 8d5b63099072b21f",
+    "12 1999 29 9a6e4ea44596a6c9",
+    "12 2399 33 46a5c6f50a3712c9",
+    "12 2799 37 18b99cedd96c041f",
+    "12 3199 45 d28e6ef044feecea",
+    "12 3599 51 1291e3aa16e1230a",
+    "12 3999 57 0b395a1be8e238ee",
+]
+
+test "every event is answered as the rust answers it" {
+    let lines: Vec<str> = []
+    for seed0 in 1..=12u64 {
+        lines.append_move(heard(seed0)?)
+    }
+    assert lines.len() == RUST_HEARD.len()
+    for i in 0..lines.len() {
+        assert lines[i] == RUST_HEARD[i] // the first line that differs names its seed and its step
+    }
+}
+
+priv fn heard(seed0: u64) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let seed = seed0.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let l = fragment.core.computer.lifecycle.Lifecycle.new()
+    if seed0 % 2 == 0 {
+        l.set_disk()
+    }
+    let rules = fragment.core.computer.lifecycle.event.Rules { unsaved_max_ms: if seed0 % 3 == 0 { 0 } else { 10 * 60_000 } }
+    let now = fragment.core.computer.testing.T
+    let pending: Vec<fragment.core.computer.lifecycle.event.Event> = []
+    let trail = ""
+    let moves: u32 = 0
+    for step in 0..4_000u32 {
+        let paces: [u64; 4] = [1_000, 20_000, 120_000, 1_500_000]
+        let pace = paces[rng(mut seed) % 4]
+        now += (rng(mut seed) % pace).to_i64()
+        let g = l.generation().saturating_sub(one_in_four(mut seed))
+        let save_seq = l.save_seq.saturating_sub(one_in_four(mut seed))
+        let k = rng(mut seed)
+        let n = rng(mut seed)
+        let event = if !pending.is_empty() && k % 3 != 0 {
+            base.must(pending.try_remove(n % pending.len()), "it is there")
+        } else {
+            any_event(rng(mut seed) % 34, n, g, save_seq, now)
+        }
+        let told = shape.text(event)
+        let s = l.apply_with(event, now, rules)
+        for a in s.actions {
+            reports(a, rng(mut seed), mut pending)
+        }
+        pending.truncate(32)
+        // a move onto a disk, and off it
+        let n = rng(mut seed)
+        let stop = (l.phase is .Sleeping { .. }) && (l.saving is .Some(.Stop { saved: true, .. }))
+        if n % 3 == 0 && !l.disk && stop {
+            l.moved_onto_disk(l.generation())
+            moves += 1
+        } else if n % 16 == 1 && l.disk && l.running().is_none() {
+            l.left_disk()
+            moves += 1
+        } else if n % 64 == 2 {
+            trail.push(js.twos(l.metered_to_end(now)).encode())
+        }
+        let says = answered(l, s, g, now)
+        trail = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$trail$told$says")))
+        l = fragment.core.computer.lifecycle.Lifecycle.read(shape.text(l))?.0
+        if step % 400 == 399 {
+            out.push("$seed0 $step $moves ${trail[..16]}")
+        }
+    }
+    out
+}
+
+priv fn one_in_four(mut seed: u64) -> u64 {
+    if rng(mut seed) % 4 == 0 { 1 } else { 0 }
+}
+
+priv fn any_event(kind: u64, n: u64, g: u64, seq: u64, now: i64) -> fragment.core.computer.lifecycle.event.Event {
+    let agent = if n % 2 == 0 { "juniper--k3x9" } else { "fred--k3x9" }
+    let socket = if n % 2 == 0 { fragment.core.computer.lifecycle.event.Socket.Tab } else { fragment.core.computer.lifecycle.event.Socket.Keepalive }
+    match kind {
+        0 => fragment.core.computer.lifecycle.event.Event.Wake { why: [fragment.core.computer.lifecycle.event.Wake.Record, fragment.core.computer.lifecycle.event.Wake.Tab, fragment.core.computer.lifecycle.event.Wake.Owner, fragment.core.computer.lifecycle.event.Wake.Joined][n % 4] },
+        1 => fragment.core.computer.lifecycle.event.Event.Posted { at_ms: now - (n % 5_000).to_i64() },
+        2 => fragment.core.computer.lifecycle.event.Event.Ready { generation: g },
+        3 => fragment.core.computer.lifecycle.event.Event.StartFailed { generation: g, why: "sim" },
+        4 => fragment.core.computer.lifecycle.event.Event.SnapshotFailed { generation: g, why: "sim" },
+        5 => fragment.core.computer.lifecycle.event.Event.RestoreFailed { generation: g, why: "sim", older: n % 2 == 0 },
+        6 => fragment.core.computer.lifecycle.event.Event.Opened { socket },
+        7 => fragment.core.computer.lifecycle.event.Event.Closed { socket },
+        8 => fragment.core.computer.lifecycle.event.Event.TabUsed,
+        9 => fragment.core.computer.lifecycle.event.Event.Worked,
+        10 => fragment.core.computer.lifecycle.event.Event.Held { generation: g, held: n % 2 == 0 },
+        11 => fragment.core.computer.lifecycle.event.Event.HomeSaved { generation: g, seq },
+        12 => fragment.core.computer.lifecycle.event.Event.Saved { generation: g, seq },
+        13 => fragment.core.computer.lifecycle.event.Event.SaveFailed { generation: g, seq, why: "R2 is down" },
+        14 => fragment.core.computer.lifecycle.event.Event.Asleep { generation: g },
+        15 => fragment.core.computer.lifecycle.event.Event.AsleepUnshipped { generation: g },
+        16 => fragment.core.computer.lifecycle.event.Event.Exited { generation: g, no_room: n % 2 == 0 },
+        17 => fragment.core.computer.lifecycle.event.Event.StartFailing { generation: g },
+        18 => fragment.core.computer.lifecycle.event.Event.StartBlocked { generation: g },
+        19 => fragment.core.computer.lifecycle.event.Event.Sleep,
+        20 => fragment.core.computer.lifecycle.event.Event.Restart { generation: g },
+        21 => fragment.core.computer.lifecycle.event.Event.AlwaysOn { on: n % 4 == 0 },
+        22 => fragment.core.computer.lifecycle.event.Event.SaveChosen,
+        23 | 24 => fragment.core.computer.lifecycle.event.Event.ExportAsked { since_ms: now - (n % 100_000).to_i64() },
+        25 => fragment.core.computer.lifecycle.event.Event.ExportDropped,
+        26 | 27 => fragment.core.computer.lifecycle.event.Event.AwakeAsked { agent, reason: "sim", for_ms: fragment.core.computer.limits.AWAKE_FOR_MIN_MS + (n % (2 * 3_600_000)).to_i64() },
+        28 => fragment.core.computer.lifecycle.event.Event.AwakeEnded { agent, since: (if n % 3 == 0 { .Some(now) } else { .None }) },
+        _ => fragment.core.computer.lifecycle.event.Event.Alarm,
+    }
+}
+
+/// What the DO would report next, for an action it was handed.
+priv fn reports(a: fragment.core.computer.lifecycle.event.Action, n: u64, mut pending: Vec<fragment.core.computer.lifecycle.event.Event>) {
+    match a {
+        .Start { generation } => pending.push(match n % 6 {
+            0 => fragment.core.computer.lifecycle.event.Event.StartFailed { generation, why: "sim" },
+            1 => fragment.core.computer.lifecycle.event.Event.Exited { generation, no_room: false },
+            _ => fragment.core.computer.lifecycle.event.Event.Ready { generation },
+        }),
+        .Sleep { generation } | .Hold { generation } => pending.push(fragment.core.computer.lifecycle.event.Event.Held { generation, held: n % 4 != 0 }),
+        .Save { generation, seq, .. } => {
+            if n % 2 == 0 {
+                pending.push(fragment.core.computer.lifecycle.event.Event.HomeSaved { generation, seq })
+            }
+            pending.push(if n % 3 == 0 { fragment.core.computer.lifecycle.event.Event.SaveFailed { generation, seq, why: "sim" } } else { fragment.core.computer.lifecycle.event.Event.Saved { generation, seq } })
+        }
+        .Stop { generation, .. } => pending.push(if n % 4 == 0 { fragment.core.computer.lifecycle.event.Event.AsleepUnshipped { generation } } else { fragment.core.computer.lifecycle.event.Event.Asleep { generation } }),
+        .Look { generation } if n % 2 == 0 => pending.push(fragment.core.computer.lifecycle.event.Event.Asleep { generation }),
+        _ => {}
+    }
+}
+
+/// A step's answer and what the lifecycle says of itself after it, a line
+/// each.
+priv fn answered(l: fragment.core.computer.lifecycle.Lifecycle, s: fragment.core.computer.lifecycle.event.Step, g: u64, now: i64) -> str {
+    let note = match s.note {
+        .Same => "same",
+        .Says(why) => "says $why",
+        .Clear => "clear",
+    }
+    let lines: Vec<str> = [
+        shape.text(s.actions),
+        shape.text(s.alarm_ms),
+        shape.text(s.refused),
+        shape.text(s.ended),
+        note,
+        shape.text(l),
+        shape.text(l.next_alarm()),
+        shape.text(l.idle_at_ms()),
+        shape.text(l.free_since_ms()),
+        shape.text(l.unsaved_since_ms()),
+        shape.text(l.running()),
+        shape.text(l.awake_until_ms()),
+        shape.text(l.shown(now)),
+        "${l.held_until_ms()} ${l.shown_up_ms()} ${l.failures()}",
+        "${l.wanted(now)} ${l.start_due(now)} ${l.starting(now)} ${l.cancels_sleep()} ${l.idle_and_kept(now)} ${l.restarts(g)} ${l.open()} ${l.held_awake(now)}",
+    ]
+    std.text.join(lines, "\n")
+}

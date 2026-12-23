@@ -1,0 +1,49 @@
+namespace fragment.bench_search.corpus
+
+priv fn page(path: str, text: str) -> Page {
+    Page { path: path.clone(), text: text.clone() }
+}
+
+test "sections follow headings and frontmatter" {
+    let p = page(
+        "eng/release.md",
+        "---\ntitle: \"Release *notes*\"\nsummary: How we ship\ntags: [ops, deploy]\n---\nLead text.\n# Top\nIntro\n## Rollback\nUndo it.\n```\n# not a heading\n```\n### Deep ###\nDeeper.\n",
+    )
+    let (s, truncated) = sections(Marks.new(), p)
+    assert !truncated
+    assert s.len() == 4
+    assert s[0].title == "Release notes"
+    assert s[0].heading == .None
+    assert s[0].body == "How we ship\n\nops, deploy\n\nLead text."
+    assert s[1].heading == .Some("Top")
+    assert s[2].heading == .Some("Rollback")
+    assert s[2].ancestry == ["Top"]
+    assert s[2].body.contains("# not a heading")
+    assert s[3].heading == .Some("Deep")
+    assert s[3].ancestry == ["Top", "Rollback"]
+    assert s[3].id == "eng/release.md#3"
+}
+
+test "long bodies split at paragraphs and titles fall back" {
+    let para = std.text.repeat("word ", 1000)
+    let p = page("notes/long-page.md", "$para\n\n$para\n\n$para")
+    let (s, _) = sections(Marks.new(), p)
+    assert s[0].title == "long page"
+    assert s.len() >= 2
+    assert s.all({ x => std.utf16.utf8_to_utf16(x.body).len() <= SECTION_MAX_CHARS })
+}
+
+test "indexable skips machinery and instructions" {
+    assert indexable("wiki/page.md")
+    assert !indexable("wiki/AGENTS.md")
+    assert !indexable("_index.md")
+    assert !indexable(".finitebrain/x.md")
+    assert !indexable("a/.hidden/x.md")
+    assert !indexable("site/index.md")
+    assert !indexable("page.conflict-1.md")
+    assert !indexable("data.json")
+}
+
+test "words split like the brain" {
+    assert words("What's the \"release\" plan, v2?") == ["what", "s", "the", "release", "plan", "v2"]
+}

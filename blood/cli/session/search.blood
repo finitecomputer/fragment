@@ -1,0 +1,402 @@
+/// An archive's conversations into the platform's search, written by the
+/// import that holds their bytes (fragment_core::session_search makes each
+/// one's sections) through the search write API: `GET
+/// /api/f/{name}/search/sources` and `POST …/search/upsert`.
+///
+/// After an import's writes, the archive's search is reconciled with the
+/// archive **as it stands then**, not as this import left it: another
+/// import may have written since (newer copies, conversations of its own).
+/// Its indexes at main's head say each conversation's sha256, and the files
+/// no entry of theirs describes are read (`held`, `found`); each conversation whose
+/// sha256 is not the revision search holds for its file is written, its
+/// bytes read at that head and its revision theirs. Search is read before
+/// the archive, so a revision it holds is never of a newer copy than the
+/// archive read after. Each write names the revision it replaces, as
+/// search was read holding it (`replaces`), so a write another import made
+/// since is never written over; refused (409), that conversation is
+/// reconciled again: search and the archive read anew, and written from
+/// the archive's new head if they still differ, never with what was read
+/// before. Whichever import's write lands first, search ends holding the
+/// archive's copy, within `PASSES_MAX` passes; those still overtaken then
+/// are said (`unresolved`), for the next import. Nothing is deleted here:
+/// the platform forgets a conversation's source when a move of main
+/// deletes its file (cell/src/searchable.rs), and what this import did not
+/// see is no evidence of a file gone. So an import that writes nothing still puts
+/// search right, and an archive made before its host had search is
+/// searched from its next import. A host without search (its routes 404),
+/// or one that cannot be reached, is said and skipped: the import stands.
+/// A search that is full (507: an index's chunks are capped) takes no more,
+/// so nothing more is sent: what was not is counted refused with it. One
+/// whose embeddings are rate limited (429 with `retry_after_ms`: the
+/// deployment's own limit, which every writer shares) is waited out
+/// exactly, every writer holding to one time (`Hold`), said as it begins,
+/// and the write sent again (a refused write wrote nothing).
+namespace fragment.cli.session.search
+
+/// Sources one listing asks for (the API's most).
+priv const PAGE: u64 = fragment.proto.search.SOURCES_PAGE_MAX
+/// Pages read, at most: an archive's conversations, and a little more.
+priv const PAGES_MAX: u64 = fragment.core.session.SESSIONS_MAX / PAGE + 4
+/// Conversations written at once.
+priv const WRITERS: u64 = 8
+/// Conversations a refusal is said for, at most (the rest counted).
+priv const REFUSED_SAID: u64 = 20
+/// Passes an import's search makes at most: the first, and one more while
+/// a write was overtaken (409), search and the archive read anew each time.
+pub const PASSES_MAX: u64 = 4
+/// A conversation's write waited out at most this many times in a row for
+/// search's rate limit (each wait 1 s to 10 min, as search says), then
+/// counted refused: the import stands, and the next one writes it.
+pub const RATE_WAITS_MAX: u64 = 20
+
+/// What an import did to its archive's search.
+@derive(std.Json)
+@std.Json(tag: "state", rename_all: "snake_case")
+pub enum Searched {
+    /// Nothing written: the host has no search, or it could not be reached.
+    Skipped { why: str },
+    Written {
+        written: u64,
+        unchanged: u64,
+        /// Conversations another import kept writing to search between
+        /// this one's reading it and writing them, through its last pass:
+        /// search may hold another copy than the archive's until an import
+        /// after.
+        unresolved: u64,
+        /// Sections past search's limits, left out of their conversations.
+        left_out: u64,
+        /// Conversations search refused or could not take, each with why
+        /// (at most `REFUSED_SAID`), and how many in all.
+        refused: Vec<fragment.cli.session.RefusedOne>,
+        refused_count: u64,
+    },
+}
+
+@derive(std.Json)
+priv struct Page {
+    priv sources: Vec<Listed>,
+    priv next: Option<str>,
+}
+
+@derive(std.Json)
+priv struct Listed {
+    priv source: str,
+    priv revision: str,
+}
+
+/// The revision search holds of each source, or why there is none to read.
+priv fn listed(c: fragment.cli.api.Client, name: str) -> sorted.Map<str, str> needs { fcli.All } fails { base.Oops } {
+    let held = sorted.Map.new<str, str>()
+    let after: Option<str> = .None
+    for _ in 0..PAGES_MAX {
+        let from = if after is .Some(a) { "&after=${fragment.cli.api.encode_q(a)}" } else { "" }
+        let resp = c.get("/api/f/$name/search/sources?limit=$PAGE$from") catch { e => fail base.oops(e.whole()) }
+        if resp.status == 404 {
+            fail base.oops("this host has no search yet")
+        }
+        let page: Page = c.call_as(resp) catch { e => fail base.oops(e.whole()) }
+        for s in page.sources {
+            let _ = held.insert(s.source.clone(), s.revision.clone())
+        }
+        let .Some(n) = page.next else { return held }
+        if after is .Some(a) && n <= a {
+            fail base.oops("search's sources stopped moving on at ${fragment.cli.session.said_id(n)}")
+        }
+        after = .Some(n.clone())
+    }
+    fail base.oops("search lists more than ${PAGES_MAX * PAGE} sources")
+}
+
+/// One conversation's write: its sections the limits left out, or
+/// another's write since this import read search.
+@derive(Eq)
+pub enum Wrote {
+    Written(u64),
+    Overtaken,
+}
+
+/// The archive at main's head as it stands now: the head, and each
+/// conversation its `sessions/` holds, by key, as its indexes describe it
+/// or, where they may not, as its file is (`found`).
+priv fn archive_now(c: fragment.cli.api.Client, name: str, storage: fragment.cli.codestorage.CodeStorage, blobs: fragment.cli.blobs.Blobs) -> (Option<str>, sorted.Map<str, fragment.core.session.Entry>) needs { fcli.All } fails { fcli.Error } {
+    let h = fragment.cli.session.held(storage, blobs)?
+    let entries = sorted.Map.of(seq.map(fragment.cli.session.found(c, name, storage, h)?, { e => (e.key.clone(), e.clone()) }))
+    for (k, e) in h.indexed.entries_view() {
+        let _ = entries.insert(k.clone(), e.clone())
+    }
+    (h.head.clone(), entries)
+}
+
+/// How one conversation's write went, or why it was refused (its id
+/// said, and why): Rust's `Result<Wrote, (String, String)>`.
+priv enum Outcome {
+    Went(Wrote),
+    Refused(str, str),
+}
+
+/// Why a write was refused: search's status (when it answered), why, and
+/// how long it asked to be left (`retry_after_ms`, a 429 of its
+/// embeddings' rate limit), when it said.
+pub struct Refusal {
+    pub status: Option<u16>,
+    pub why: str,
+    pub wait_ms: Option<u64>,
+}
+
+priv fn unsent(why: str) -> Refusal {
+    Refusal { status: .None, why: why.clone(), wait_ms: .None }
+}
+
+/// The time before which no writer sends: search's embeddings rate limited
+/// (a limit of the deployment's, every writer's), so all hold to one time
+/// rather than each retrying on its own clock. (In `clock.now`'s
+/// nanoseconds; 0 for no hold.)
+pub struct Hold { priv time: std.sync.Mutex<u64> }
+
+pub fn Hold.new() -> Hold {
+    Hold { time: std.sync.Mutex.new(0u64) }
+}
+
+pub fn Hold.free(move me: Hold) {
+    let Hold { time } = move me
+    let _ = time.into_inner()
+}
+
+/// Held at least `ms` from now; said when that holds later than before.
+priv fn Hold.until(me: Hold, ms: u64) needs { fcli.All } {
+    me.until_at(clock.now(), ms)
+}
+
+/// `until`, `now` being this (a test's clock).
+pub fn Hold.until_at(me: Hold, now: u64, ms: u64) needs { fcli.All } {
+    let at = now + os.ms(ms)
+    me.time.with({ mut held =>
+        if held == 0 || at > held + os.secs(1) {
+            os.warn("Waiting ${nums.div_ceil(ms, 1000)} s for the search service…")
+        }
+        held = std.num.max(held, at)
+    })
+}
+
+/// The time held to, 0 for none.
+pub fn Hold.held(me: Hold) -> u64 {
+    me.time.with({ mut held => held })
+}
+
+/// Back once the hold has passed (at once when there is none).
+priv fn Hold.wait(me: Hold) needs { fcli.All } {
+    me.wait_with({ => clock.now() }, { ns => fcli.sleep(ns) })
+}
+
+/// `wait`, on a clock (`now`) and its sleep: the hold read again after
+/// each sleep, so one a later 429 moved holds a writer already waiting.
+@inline
+pub fn Hold.wait_with(me: Hold, now: || -> u64, sleep: |u64| -> ()) {
+    while true {
+        let held = me.held()
+        let at = now()
+        if held <= at {
+            return
+        }
+        sleep(held - at)
+    }
+}
+
+/// One pass's writes: each conversation's key and how its write went, or
+/// why it was refused (its id said); whether a refusal was every one's
+/// (`stopped`: not allowed, no route); whether search was full (`full`:
+/// those not sent are not among the results).
+priv struct Pass {
+    priv results: Vec<(str, Outcome)>,
+    priv stopped: bool,
+    priv full: bool,
+}
+
+/// `todo` written over what search was read holding (`held`), by
+/// `WRITERS` at once, each read at `head` (`write_one`).
+priv fn write_pass(c: fragment.cli.api.Client, name: str, spool: fragment.cli.session.Spool, storage: fragment.cli.codestorage.CodeStorage, head: str, held: sorted.Map<str, str>, todo: [(str, fragment.core.session.Entry)]) -> Pass needs { fcli.All } {
+    // a refusal that would be every one's (not allowed, no route): stop
+    let stop = std.sync.Atomic.new(false)
+    // search full (507): each write not yet sent would be refused too
+    let full = std.sync.Atomic.new(false)
+    // search's rate limit, waited out by every writer at once
+    let hold = Hold.new()
+    defer { hold.free() }
+    let per = std.num.max(nums.div_ceil(todo.len(), WRITERS), 1)
+    // (a writer that panics ends the program: Rust said of each of its part
+    // that "its writer panicked")
+    let parts = fragment.cli.sync.at_once.at_once(seq.chunks(todo, per), WRITERS, { part => try write_part(c, name, spool, storage, head, held, part, stop, full, hold) })
+    let results: Vec<(str, Outcome)> = []
+    for part in parts {
+        let part = base.sure(base.must(part.clone(), "no writer fails"), "no writer fails")
+        for r in part {
+            results.push(r.clone())
+        }
+    }
+    Pass { results, stopped: stop.load(.Acquire), full: full.load(.Acquire) }
+}
+
+/// One writer's part of a pass, each conversation in turn, until one's
+/// refusal ends the pass (`stop`, `full`).
+priv fn write_part(c: fragment.cli.api.Client, name: str, spool: fragment.cli.session.Spool, storage: fragment.cli.codestorage.CodeStorage, head: str, held: sorted.Map<str, str>, todo: [(str, fragment.core.session.Entry)], stop: std.sync.Atomic<bool>, full: std.sync.Atomic<bool>, hold: Hold) -> Vec<(str, Outcome)> needs { fcli.All } fails { base.Oops } {
+    let blobs = fragment.cli.blobs.Blobs.new(c, name)
+    let out: Vec<(str, Outcome)> = []
+    for (key, e) in todo {
+        let replaces = (held.get(fragment.core.session.session_path(key)) ?? "")
+        let waits = 0u64
+        while true {
+            hold.wait()
+            if stop.load(.Acquire) || full.load(.Acquire) {
+                return out
+            }
+            match (try write_one(c, name, spool, storage, blobs, head, key, e, replaces)) {
+                .Ok(wrote) => {
+                    out.push((key.clone(), Outcome.Went(wrote)))
+                    break
+                }
+                .Err(r) => {
+                    if r.wait_ms is .Some(ms) && waits < RATE_WAITS_MAX {
+                        waits += 1
+                        hold.until(ms)
+                        continue
+                    }
+                    let status = (r.status ?? 0)
+                    if status == 401 || status == 403 || status == 404 {
+                        stop.store(true, .Release)
+                    }
+                    if status == 507 {
+                        full.store(true, .Release)
+                    }
+                    out.push((key.clone(), Outcome.Refused(fragment.cli.session.said_id(key), r.why.clone())))
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `name`'s search put right with the archive as it stands now, each
+/// conversation read from `spool` when the import holds those bytes, else
+/// from the archive at the head read. Each pass reads search, then the
+/// archive (so a revision search holds is never newer than the archive
+/// read after it), and writes each conversation whose sha256 is not the
+/// revision held; those overtaken (another import wrote them since this
+/// one read search) are reconciled again by the next pass, read anew, at
+/// most `PASSES_MAX` passes, after which they are counted `unresolved`.
+pub fn sync(c: fragment.cli.api.Client, name: str, spool: fragment.cli.session.Spool) -> Searched needs { fcli.All } {
+    let held = listed(c, name) catch { e => return Searched.Skipped { why: e.says.clone() } }
+    let storage = fragment.cli.codestorage.CodeStorage.connect(c, name, fragment.cli.codestorage.Wants.Write) catch { e => return Searched.Skipped { why: "$e" } }
+    let blobs = fragment.cli.blobs.Blobs.new(c, name)
+    let (written, unchanged, left_out, refused_count) = (0u64, 0u64, 0u64, 0u64)
+    let refused: Vec<fragment.cli.session.RefusedOne> = []
+    // after a pass, the conversations its writes found overtaken
+    let unresolved = sorted.Set.new<str>()
+    for pass in 0..PASSES_MAX {
+        if pass > 0 {
+            // what another import wrote since: read again, before the archive
+            let again = (try listed(c, name))
+            let .Ok(now) = again else { break }
+            held = now.clone()
+        }
+        let read = (try archive_now(c, name, storage, blobs))
+        if read is .Err(e) {
+            if pass == 0 {
+                return Searched.Skipped { why: "reading the archive: ${e.whole()}" }
+            }
+            break
+        }
+        let (head, entries) = base.sure(move read, "it was read")
+        let .Some(head) = head else {
+            // no conversations (any overtaken gone with them)
+            unresolved = sorted.Set.new<str>()
+            break
+        }
+        // the first pass, every conversation; each after, those overtaken
+        let asked = if pass == 0 { entries.len() } else { unresolved.len() }
+        let todo: Vec<(str, fragment.core.session.Entry)> = []
+        for (k, e) in entries.entries_view() {
+            if pass > 0 && !unresolved.contains(k) {
+                continue
+            }
+            if held.get(fragment.core.session.session_path(k)) != .Some(e.sha256.clone()) {
+                todo.push((k.clone(), e.clone()))
+            }
+        }
+        unchanged += asked - todo.len()
+        let done = write_pass(c, name, spool, storage, head, held, todo)
+        unresolved = sorted.Set.new<str>()
+        // those not sent once search was full
+        if done.full && todo.len() > done.results.len() {
+            refused_count += todo.len() - done.results.len()
+        }
+        for (key, r) in done.results {
+            match r {
+                .Went(.Written(left)) => {
+                    written += 1
+                    left_out += left
+                }
+                .Went(.Overtaken) => {
+                    let _ = unresolved.insert(key.clone())
+                }
+                .Refused(id, why) => {
+                    refused_count += 1
+                    if refused.len() < REFUSED_SAID {
+                        refused.push(fragment.cli.session.RefusedOne { id: id.clone(), why: why.clone() })
+                    }
+                }
+            }
+        }
+        if done.stopped {
+            let why = if refused.is_empty() { "" } else { refused[0].why.clone() }
+            return Searched.Skipped { why: "search refused this archive's writes: $why" }
+        }
+        if unresolved.is_empty() || done.full {
+            break
+        }
+    }
+    Searched.Written { written, unchanged, unresolved: unresolved.len(), left_out, refused, refused_count }
+}
+
+/// One conversation written, its bytes as the import spooled them when
+/// they are the archive's at `head`, else read at `head`; its revision their
+/// own sha256, written only over `replaces` (the revision search was read
+/// holding, `""` for none). A refusal says its status (when search
+/// answered), why, and how long search asked to be left.
+pub fn write_one(c: fragment.cli.api.Client, name: str, spool: fragment.cli.session.Spool, storage: fragment.cli.codestorage.CodeStorage, blobs: fragment.cli.blobs.Blobs, head: str, key: str, e: fragment.core.session.Entry, replaces: str) -> Wrote needs { fcli.All } fails { Refusal } {
+    let path = fragment.core.session.session_path(key)
+    let bytes = if spool.entries.get(key) is .Some(s) && s.sha256 == e.sha256 {
+        files.read(spool.path(key)) catch { err => fail unsent("reading it back: $err") }
+    } else {
+        read_at(storage, blobs, path, head) catch { err => fail unsent("reading it: ${err.whole()}") }
+    }
+    let s = js.decode_bytes<fragment.core.session.Session>(bytes) catch { err => fail unsent("it is no conversation: ${js.says(err)}") }
+    let indexed = fragment.core.session_search.upsert_of(path, fragment.core.blob.sha256_hex(bytes), s)
+    indexed.upsert.replaces = .Some("$replaces")
+    // what the platform would refuse is refused here, unsent
+    fragment.core.searchable.check(indexed.upsert) catch { e => fail unsent(e.says) }
+    let r = c.post_json_by_id("/api/f/$name/search/upsert", indexed.upsert) catch { err => fail unsent(err.whole()) }
+    if r.ok() {
+        return Wrote.Written(indexed.left)
+    }
+    // another import's write since this one read search: theirs stands
+    if r.status == 409 {
+        return Wrote.Overtaken
+    }
+    // a rate limit's 429 says how long (fragment_proto::ErrorBody)
+    let wait_ms: Option<u64> = .None
+    if r.status == 429 {
+        let body = (try js.decode_bytes<fragment.proto.ErrorBody>(r.body))
+        if body is .Ok(b) {
+            wait_ms = b.retry_after_ms
+        }
+    }
+    fail Refusal { status: .Some(r.status), why: r.refusal().msg, wait_ms }
+}
+
+/// The archive's file at `path`, its bytes whole (a blob's, where it is one).
+priv fn read_at(storage: fragment.cli.codestorage.CodeStorage, blobs: fragment.cli.blobs.Blobs, path: str, head: str) -> Vec<u8> needs { fcli.All } fails { fcli.Error } {
+    let read = storage.read_file(path, head) catch { e => fail fcli.own(e) }
+    blobs.resolve(read)?
+}
+

@@ -1,0 +1,42 @@
+/// A URL with one part of it changed, as the crate `url` changes it in
+/// place.
+namespace base
+
+/// `url.set_path(path)`: a `?` or a `#` in `path` is the path's own.
+pub fn with_path(url: std.url.Url, path: str) -> std.url.Url {
+    let path = spelled(path).replace("?", "%3F").replace("#", "%23")
+    rebuilt(url, if path.starts_with("/") || path.starts_with("\\") { path } else { "/$path" }, url.query)
+}
+
+/// `url.set_query(query)`: a `#` in `query` is the query's own.
+pub fn with_query(url: std.url.Url, query: Option<str>) -> std.url.Url {
+    rebuilt(url, url.path, query.clone().map({ move q => spelled(q).replace("#", "%23") }))
+}
+
+/// `text`'s spaces and control characters percent-encoded, as a URL's path
+/// and query write them, so that none at its end is read as around the URL.
+/// A tab or a line's end stays for the reading to drop.
+priv fn spelled(text: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(text) {
+        if b > ' ' || b == '\t' || b == '\n' || b == '\r' {
+            out.push(b)
+        } else {
+            out.append_copy(std.bytes.of_str("%${std.enc.hex_str([b])}"))
+        }
+    }
+    std.text.from_utf8(out) catch { _ => base.broken("a text's bytes, some of them spelled out, are text") }
+}
+
+/// The same URL, its path and its query these. Its host, its port and its
+/// name are as they were read, so it is read again as they are.
+priv fn rebuilt(url: std.url.Url, path: str, query: Option<str>) -> std.url.Url {
+    let text = "${url.scheme}://"
+    if !url.userinfo.is_empty() { text.push("${url.userinfo}@") }
+    text.push(url.host)
+    if url.port is .Some(port) { text.push(":$port") }
+    text.push(path)
+    if query is .Some(q) { text.push("?$q") }
+    if url.fragment is .Some(f) { text.push("#$f") }
+    std.url.parse(text) catch { _ => base.broken("a URL with another path or query is a URL") }
+}

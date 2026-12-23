@@ -1,0 +1,28 @@
+namespace js
+
+test "a value inside another is changed where it is" {
+    let v = js.decode<std.json.Value>("{\"a\":{\"n\":1},\"list\":[1],\"z\":null}")?
+    js.within(mut v, "a", { mut a => js.put(mut a, "n", js.of(2u64)) })
+    js.within(mut v, "list", { mut l =>
+        assert js.push(mut l, js.text("x"))
+    })
+    js.within(mut v, "z", { mut z =>
+        assert !js.push(mut z, js.of(1u64))
+    })
+    js.within(mut v, "b", { mut b =>
+        assert b.is_null()
+        b = js.of(true)
+    })
+    assert std.json.encode(v) == "{\"a\":{\"n\":2},\"b\":true,\"list\":[1,\"x\"],\"z\":null}"
+}
+
+test "ten thousand entries go onto a list inside an object" {
+    let v = js.decode<std.json.Value>("{\"other\":[],\"list\":[]}")?
+    for i in 0u64..10_000 {
+        js.within(mut v, "list", { mut l =>
+            let _ = js.push(mut l, js.obj([("n", js.of(i))]))
+        })
+    }
+    let list = js.items(js.at(v, "list"))
+    assert list.len() == 10_000 && js.at(list[9_999], "n").as_u64() == .Some(9_999)
+}

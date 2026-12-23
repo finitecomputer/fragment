@@ -1,0 +1,360 @@
+namespace fragment.core.decide
+
+priv fn request() -> std.json.Value {
+    js.obj([
+        ("input", js.text("tallow potato chips")),
+        ("questions", js.obj([
+            ("aisle", js.obj([
+                ("type", js.text("choice")),
+                ("instructions", js.text("Where is the finished product?")),
+                ("options", js.obj([("snacks", js.text("Chips and crackers")), ("produce", js.text("Fresh vegetables"))])),
+            ])),
+            ("snack", js.obj([("type", js.text("predicate")), ("instructions", js.text("Is it a snack?"))])),
+            ("urgency", js.obj([
+                ("type", js.text("score")),
+                ("instructions", js.text("How soon to buy?")),
+                ("levels", js.list([js.text("Later"), js.text("Now")])),
+            ])),
+        ])),
+    ])
+}
+
+priv fn response() -> std.json.Value {
+    js.obj([
+        ("model", js.text("clef-flash")),
+        ("answers", js.obj([
+            ("aisle", js.obj([
+                ("type", js.text("choice")),
+                ("choice", js.text("snacks")),
+                ("probabilities", js.obj([("snacks", std.json.Value.from_f64(0.9)), ("produce", std.json.Value.from_f64(0.1))])),
+                ("confidence", std.json.Value.from_f64(0.8)),
+            ])),
+            ("snack", js.obj([("type", js.text("noul")), ("noul", std.json.Value.from_f64(0.95))])),
+            ("urgency", js.obj([
+                ("type", js.text("score")),
+                ("score", std.json.Value.from_f64(0.75)),
+                ("legend", js.obj([("0", js.text("Later")), ("1", js.text("Now"))])),
+                ("probabilities", js.obj([("0", std.json.Value.from_f64(0.25)), ("1", std.json.Value.from_f64(0.75))])),
+                ("confidence", std.json.Value.from_f64(0.5)),
+            ])),
+        ])),
+        ("usage", js.obj([("input_tokens", shape.of(300i64)), ("output_tokens", shape.of(40i64))])),
+    ])
+}
+
+priv fn b64(bytes: [u8]) -> str {
+    base64.encode(bytes)
+}
+
+priv fn blob(sha: str, t: str) -> std.json.Value {
+    js.obj([("sha256", shape.of(std.text.repeat(sha, 64))), ("type", shape.of(t))])
+}
+
+priv fn data(t: str, bytes: u64) -> std.json.Value {
+    js.obj([("data", shape.of("data:$t;base64,${b64(seq.repeat(7u8, bytes))}"))])
+}
+
+priv fn with(model: Option<str>, move media: Vec<std.json.Value>) -> std.json.Value {
+    let r = request()
+    if model is .Some(m) {
+        js.put(mut r, "model", shape.of(m))
+    }
+    js.put(mut r, "media", js.list(media))
+    r
+}
+
+/// Why a job's request is refused.
+priv fn refused_job(r: std.json.Value) -> Option<Refusal> {
+    (try bound(r, Asker.Job)).err()
+}
+
+/// Why it is refused, on `model` with `media`.
+priv fn refused(model: Option<str>, move media: Vec<std.json.Value>, asker: Asker) -> Option<Refusal> {
+    (try bound(with(model, media), asker)).err()
+}
+
+/// What `input` tokens cost on `m`, by the default book.
+priv fn charge(m: Model, input: u64) -> i64 {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    base.sure((try book.price(tokens(m, input))), "a row for each model").charge
+}
+
+/// Why the request, changed, is refused.
+priv fn bad(change: (mut std.json.Value) -> ()) -> Option<Refusal> {
+    let r = request()
+    change(mut r)
+    refused_job(r)
+}
+
+/// Why the answer to `request()`, changed, is refused.
+priv fn bad_answer(change: (mut std.json.Value) -> ()) -> Option<AnswerFault> {
+    let c = base.sure((try bound(request(), Asker.Job)), "a request")
+    let r = response()
+    change(mut r)
+    (try c.answer(r)).err()
+}
+
+/// The first of `parts` the refusal's message lacks.
+priv fn lacks(r: Refusal, parts: [str]) -> Option<str> {
+    seq.find(parts, { p => !r.message().contains(p) })
+}
+
+/// The answers without the snack's.
+priv fn dropped(mut r: std.json.Value) {
+    let answers = js.at(r, "answers")
+    let _ = js.drop(mut answers, "snack")
+    js.put(mut r, "answers", answers)
+}
+
+/// Goal: the neutral contract maps to System One's wire on the default
+/// model, its answers come back in Fragment's names, and only input is
+/// billed. Method: one question of each type, through bound and answer.
+test "maps the contract and prices only input" {
+    let c = bound(request(), Asker.Job)?
+    assert c.model == Model.ClefFlash // clef-flash unless named
+    let input = c.input([])
+    assert js.at(input, "model") == shape.of("clef-flash")
+    assert js.at(input, "state") == shape.of("tallow potato chips")
+    assert js.at(js.at(input, "questions"), "snack") == js.obj([("type", js.text("noul")), ("instructions", js.text("Is it a snack?"))])
+    assert js.at(js.at(js.at(js.at(input, "questions"), "aisle"), "criteria"), "snacks") == shape.of("Chips and crackers")
+    assert js.at(js.at(js.at(input, "questions"), "urgency"), "criteria") == js.list([js.text("Later"), js.text("Now")])
+    assert input.get_view("images").is_none() && input.get_view("audio").is_none() // no media, no media fields
+    let r = c.answer(response())?
+    assert js.at(r, "model") == shape.of("@cf/cloudflare/clef-flash")
+    assert js.at(js.at(r, "answers"), "aisle") == js.obj([
+        ("type", js.text("choice")),
+        ("choice", js.text("snacks")),
+        ("probabilities", js.obj([("snacks", std.json.Value.from_f64(0.9)), ("produce", std.json.Value.from_f64(0.1))])),
+        ("confidence", std.json.Value.from_f64(0.8)),
+    ])
+    assert js.at(js.at(r, "answers"), "snack") == js.obj([("type", js.text("predicate")), ("probability", std.json.Value.from_f64(0.95))])
+    assert js.at(js.at(js.at(r, "answers"), "urgency"), "score") == shape.of(0.75f64)
+    assert js.at(js.at(js.at(r, "answers"), "urgency"), "levels") == js.list([js.text("Later"), js.text("Now")])
+    assert js.at(js.at(js.at(r, "answers"), "urgency"), "probabilities") == js.obj([("0", std.json.Value.from_f64(0.25)), ("1", std.json.Value.from_f64(0.75))])
+    assert c.usage(response()) == .Some(tokens(Model.ClefFlash, 300))
+    assert c.usage(js.obj([])) == .None
+    assert c.usage(js.obj([("usage", js.obj([("input_tokens", shape.of(-1i64))]))])) == .None
+    assert c.usage(js.obj([("usage", js.obj([("input_tokens", js.text("300"))]))])) == .None
+    let nulls = request()
+    js.put(mut nulls, "model", std.json.Value.Null)
+    js.put(mut nulls, "media", std.json.Value.Null)
+    assert bound(nulls, Asker.Job)?.model == Model.ClefFlash // a null model or media is none named
+}
+
+/// Goal: each model is selectable by name, runs on its catalog id, and
+/// counts its whole context. Method: each name, and names that are
+/// none of them (a catalog id, a tier, another type).
+test "the family is selected by name" {
+    for (name, id, context) in [("clef-flash", "@cf/cloudflare/clef-flash", 24_576u64), ("clef", "@cf/cloudflare/clef", 65_536), ("clef-omni", "@cf/cloudflare/clef-omni", 64_000)] {
+        let c = bound(with(.Some(name.clone()), []), Asker.Job)?
+        assert (c.model.name(), c.model.id(), c.model.context_tokens()) == (name.clone(), id.clone(), context)
+        assert js.at(c.input([]), "model") == js.text(name) // System One's selector is the name
+        assert Model.of_id(id) == .Some(c.model)
+        let r = c.answer(response())?
+        assert js.at(r, "model") == js.text(id) // the answer names the model that answered
+    }
+    for bad in ["@cf/cloudflare/clef", "cheap", "Clef", "clef-omni ", ""] {
+        assert refused(.Some(bad.clone()), [], Asker.Job) == .Some(Refusal.Model) // {bad:?}
+    }
+    let number = request()
+    js.put(mut number, "model", shape.of(1i64))
+    assert refused_job(number) == .Some(Refusal.Model) // a model is a name
+    assert Refusal.Model.message().contains("clef-flash, clef, clef-omni")
+}
+
+/// Goal: the price book prices each model's input at its list price,
+/// output never, a whole context too. Method: the default book on 300
+/// tokens and on each context, at its fee and margin (×1.05 ×1.5,
+/// rounded up).
+test "each model is priced by its input alone" {
+    let book = fragment.core.price.book.PriceBook.defaults()
+    assert charge(Model.ClefFlash, 300) == 18 // ceil($0.038/M × 300 × 1.575 = 17.955 µ$)
+    assert charge(Model.Clef, 300) == 114 // ceil($0.24/M × 300 × 1.575 = 113.4 µ$)
+    assert charge(Model.ClefOmni, 300) == 71 // ceil($0.15/M × 300 × 1.575 = 70.875 µ$)
+    let with_output = fragment.core.price.usage.Usage.Tokens { model: Model.Clef.id(), input: 300, cached_input: 0, cache_write: 0, output: 1_000_000 }
+    assert book.price(with_output)?.charge == 114 // output is free
+    for (m, whole) in [(Model.ClefFlash, 1_471i64), (Model.Clef, 24_773), (Model.ClefOmni, 15_120)] {
+        assert charge(m, m.context_tokens()) == whole // {}'s whole context
+        let row = base.must(seq.find(book.models, { r => r.model == m.id() }), "a row for each model")
+        assert row.price.input == m.input_price()
+        assert row.price.output == 0
+    }
+}
+
+/// Goal: a request outside the contract is refused, typed, before
+/// anything is sent. Method: each bound at and past its edge, and
+/// each shape that is not one.
+test "invalid requests are refused before payment" {
+    assert refused_job(js.text("chips")) == .Some(Refusal.Request)
+    assert bad({ mut r => js.put(mut r, "temperature", shape.of(0i64)) }) == .Some(Refusal.Request)
+    assert bad({ mut r => js.put(mut r, "state", js.text("chips")) }) == .Some(Refusal.Request)
+    assert bad({ mut r => js.put(mut r, "input", std.json.Value.Null) }) == .Some(Refusal.Input)
+    assert bad({ mut r => js.put(mut r, "input", js.text("  ")) }) == .Some(Refusal.Input)
+    assert bad({ mut r => js.put(mut r, "input", js.obj([])) }) == .Some(Refusal.Input)
+    assert bad({ mut r => js.put(mut r, "input", shape.of(7i64)) }) == .Some(Refusal.Input)
+    assert bad({ mut r => js.put(mut r, "questions", js.obj([])) }) == .Some(Refusal.Questions)
+    assert bad({ mut r => js.put(mut r, "questions", js.list([])) }) == .Some(Refusal.Questions)
+    assert bad({ mut r => js.set(mut r, ["questions", "bad name"], js.obj([("type", js.text("predicate")), ("instructions", js.text("x"))])) }) == .Some(Refusal.Name)
+    assert bad({ mut r => js.set(mut r, ["questions", std.text.repeat("x", ID_MAX_BYTES + 1)], js.obj([("type", js.text("predicate")), ("instructions", js.text("x"))])) }) == .Some(Refusal.Name)
+    assert bad({ mut r => js.set(mut r, ["questions", "x"], js.obj([("type", js.text("rank")), ("instructions", js.text("x"))])) }) == .Some(Refusal.Question)
+    assert bad({ mut r => js.set(mut r, ["questions", "x"], js.obj([("type", js.text("noul")), ("instructions", js.text("x"))])) }) == .Some(Refusal.Question)
+    assert bad({ mut r => js.set(mut r, ["questions", "x"], js.obj([("type", js.text("predicate")), ("instructions", js.text("x")), ("options", js.obj([]))])) }) == .Some(Refusal.Question)
+    assert bad({ mut r => js.set(mut r, ["questions", "x"], js.obj([("type", js.text("choice")), ("instructions", js.text("x"))])) }) == .Some(Refusal.Question)
+    assert bad({ mut r => js.set(mut r, ["questions", "x"], js.obj([("instructions", js.text("x"))])) }) == .Some(Refusal.Question)
+    assert bad({ mut r => js.set(mut r, ["questions", "x"], js.text("x")) }) == .Some(Refusal.Question)
+    assert bad({ mut r => js.set(mut r, ["questions", "x"], js.obj([("type", js.text("predicate")), ("instructions", js.text(""))])) }) == .Some(Refusal.Instructions)
+    assert bad({ mut r => js.set(mut r, ["questions", "x"], js.obj([("type", js.text("predicate")), ("instructions", js.obj([("q", js.text("x"))]))])) }) == .Some(Refusal.Instructions)
+    assert bad({ mut r => js.set(mut r, ["questions", "x"], js.obj([("type", js.text("choice")), ("instructions", js.text("x")), ("options", js.obj([]))])) }) == .Some(Refusal.Options)
+    assert bad({ mut r => js.set(mut r, ["questions", "x"], js.obj([
+        ("type", js.text("choice")),
+        ("instructions", js.text("x")),
+        ("options", js.obj([("a", js.text("A")), ("b", js.text(" "))])),
+    ]))
+    }) == .Some(Refusal.Options)
+    assert bad({ mut r => js.set(mut r, ["questions", "x"], js.obj([
+        ("type", js.text("choice")),
+        ("instructions", js.text("x")),
+        ("options", js.list([js.text("a"), js.text("b")])),
+    ]))
+    }) == .Some(Refusal.Options)
+    assert bad({ mut r => js.set(mut r, ["questions", "x"], js.obj([("type", js.text("score")), ("instructions", js.text("x")), ("levels", js.list([js.text("x")]))])) }) == .Some(Refusal.Levels)
+    assert bad({ mut r => js.set(mut r, ["questions", "x"], js.obj([("type", js.text("score")), ("instructions", js.text("x")), ("levels", js.list(seq.repeat(js.text("x"), LEVELS_MAX + 1)))])) }) == .Some(Refusal.Levels)
+    assert bad({ mut r => js.set(mut r, ["questions", "x"], js.obj([("type", js.text("score")), ("instructions", js.text("x")), ("levels", js.list([js.text("x"), shape.of(2i64)]))])) }) == .Some(Refusal.Levels)
+    assert bad({ mut r => js.put(mut r, "input", shape.of(std.text.repeat("x", Model.ClefFlash.request_max_bytes()))) }) == .Some(Refusal.TooLarge(Model.ClefFlash))
+    assert bad({ mut r => js.put(mut r, "questions", js.obj(seq.map(seq.range(0, QUESTIONS_MAX + 1), { i => ("$i", js.obj([("type", js.text("predicate")), ("instructions", js.text("x"))])) }))) }) == .Some(Refusal.Questions)
+    let long = request()
+    js.put(mut long, "input", shape.of(std.text.repeat("x", Model.ClefFlash.request_max_bytes())))
+    js.put(mut long, "model", js.text("clef"))
+    assert (try bound(long, Asker.Job)).is_ok() // clef and clef-omni read more text than flash
+}
+
+/// Goal: images go to every model, audio and video to clef-omni alone,
+/// each as a data: URL in its kind's field, in the order they came,
+/// and a blob's bytes are the cell's to supply. Method: a blob and an
+/// inline item of each kind, then the wrong model for each.
+test "media goes to the models that take it" {
+    for model in [Option<str>.None, .Some("clef"), .Some("clef-omni")] {
+        let c = bound(with(model, [blob("a", "image/png"), data("image/jpeg", 30)]), Asker.Job)?
+        assert c.blobs() == [std.text.repeat("a", 64)]
+        let input = c.input([b"PNG!"[..].to_vec()])
+        assert js.at(input, "images") == js.list([shape.of("data:image/png;base64,${b64(b"PNG!")}"), shape.of("data:image/jpeg;base64,${b64(seq.repeat(7u8, 30))}")])
+    }
+    let omni = bound(with(.Some("clef-omni"), [blob("a", "audio/x-wav"), data("video/webm", 9), blob("b", "VIDEO/MP4; codecs=avc1"), data("audio/mp3", 3)]), Asker.Job)?
+    let input = omni.input([b"RIFF"[..].to_vec(), b"ftyp"[..].to_vec()])
+    assert js.at(input, "audio") == js.list([shape.of("data:audio/wav;base64,${b64(b"RIFF")}"), shape.of("data:audio/mpeg;base64,${b64(seq.repeat(7u8, 3))}")]) // aliases are sent as Clef's types
+    assert js.at(input, "videos") == js.list([shape.of("data:video/webm;base64,${b64(seq.repeat(7u8, 9))}"), shape.of("data:video/mp4;base64,${b64(b"ftyp")}")])
+    assert input.get_view("images").is_none()
+    for (model, item, kind) in [(Option<str>.None, blob("a", "audio/wav"), Kind.Audio), (.Some("clef"), data("video/mp4", 4), Kind.Video), (.Some("clef-flash"), data("audio/mpeg", 4), Kind.Audio)] {
+        let said = refused(model, [item.clone()], Asker.Job)
+        let m = base.must((Model.named(model ?? "clef-flash")), "it is there")
+        assert said == .Some(Refusal.MediaModel(kind, m))
+        assert base.must(said, "refused").message().contains("clef-omni alone")
+    }
+    // an attachment as a chat's records carry it passes as it is
+    let attachment = js.obj([
+        ("sha256", shape.of(std.text.repeat("c", 64))),
+        ("size", shape.of(12i64)),
+        ("type", js.text("image/webp")),
+        ("name", js.text("cat.webp")),
+    ])
+    assert (try bound(with(.None, [attachment]), Asker.Job)).is_ok()
+}
+
+/// Goal: media outside its bounds is refused, typed, before anything is
+/// sent or read whole. Method: each bound at and past its edge.
+test "media limits hold" {
+    let omni = Option<str>.Some("clef-omni")
+    assert refused(.None, [blob("a", "image/gif")], Asker.Job) == .Some(Refusal.MediaType)
+    assert refused(omni, [blob("a", "audio/webm")], Asker.Job) == .Some(Refusal.MediaType) // a browser's voice memo is no type Clef hears
+    assert refused(.None, [data("text/html", 4)], Asker.Job) == .Some(Refusal.MediaType)
+    assert refused(.None, seq.repeat(blob("a", "image/png"), MEDIA_MAX), Asker.Job).is_none()
+    assert refused(.None, seq.repeat(blob("a", "image/png"), MEDIA_MAX + 1), Asker.Job) == .Some(Refusal.MediaCount)
+    assert refused(omni, seq.repeat(blob("a", "video/mp4"), VIDEOS_MAX + 1), Asker.Job) == .Some(Refusal.MediaCount)
+    let listless = request()
+    js.put(mut listless, "media", blob("a", "image/png"))
+    assert refused_job(listless) == .Some(Refusal.MediaItem) // media is a list
+    for item in [
+        js.obj([]),
+        shape.of(std.text.repeat("a", 64)),
+        js.obj([("sha256", shape.of(std.text.repeat("a", 64)))]),
+        js.obj([("sha256", shape.of(std.text.repeat("A", 64))), ("type", js.text("image/png"))]),
+        js.obj([
+            ("sha256", shape.of(std.text.repeat("a", 64))),
+            ("type", js.text("image/png")),
+            ("data", js.text("data:image/png;base64,QUJD")),
+        ]),
+        js.obj([("type", js.text("image/png")), ("data", js.text("data:image/png;base64,QUJD"))]),
+        js.obj([("url", js.text("https://example.com/cat.png"))]),
+        js.obj([("data", js.text("https://example.com/cat.png"))]),
+        js.obj([("data", js.text("data:image/png,QUJD"))]),
+        js.obj([("data", js.text("data:image/png;base64,QUJ"))]),
+        js.obj([("data", js.text("data:image/png;base64,QU JD"))]),
+        js.obj([("data", js.text("data:image/png;base64,Q==="))]),
+        js.obj([("data", js.text("data:image/png;base64,"))]),
+    ] {
+        assert refused(.None, [item.clone()], Asker.Job) == .Some(Refusal.MediaItem) // {item}
+    }
+    assert decoded_size("QUJD") == .Some(3)
+    assert decoded_size("QUI=") == .Some(2)
+    assert decoded_size("QQ==") == .Some(1)
+    // a job's inline media is small; an agent's is bounded by its route's body
+    let small = (JOB_INLINE_MAX_BYTES - 64) / 4 * 3
+    assert refused(.None, [data("image/png", small)], Asker.Job).is_none()
+    assert refused(.None, [data("image/png", small + 3 * 1024)], Asker.Job) == .Some(Refusal.InlineTooLarge)
+    assert refused(.None, [data("image/png", small + 3 * 1024)], Asker.Agent).is_none()
+    assert refused(.None, [blob("a", "image/png")], Asker.Agent) == .Some(Refusal.BlobOnRoute)
+    // each kind's bytes, inline at once, a blob's once read
+    let image = Kind.Image.max_bytes()
+    assert refused(.None, [data("image/png", image)], Asker.Agent).is_none()
+    assert refused(.None, [data("image/png", image + 1)], Asker.Agent) == .Some(Refusal.ItemTooLarge(Kind.Image))
+    let c = bound(with(omni, [blob("a", "image/png"), blob("b", "audio/wav"), data("audio/wav", 1024)]), Asker.Job)?
+    assert (try c.sized([4 * MIB, 4 * MIB - 1024])).is_ok()
+    assert base.refusal((try c.sized([4 * MIB + 1, 1]))) == Refusal.ItemTooLarge(Kind.Image)
+    assert base.refusal((try c.sized([1, 8 * MIB + 1]))) == Refusal.ItemTooLarge(Kind.Audio)
+    assert base.refusal((try c.sized([4 * MIB, 4 * MIB - 1023]))) == Refusal.MediaTooLarge // one byte past the total
+    assert refused(omni, [data("audio/wav", 6 * MIB), data("video/mp4", 2 * MIB + 1)], Asker.Agent) == .Some(Refusal.MediaTooLarge) // inline items alone are checked at once
+}
+
+/// Goal: each refusal says the limit it holds, as the consts set it
+/// (its words are written out: no formatting in the cell's Wasm).
+/// Method: each message against its consts.
+test "refusals say their limits" {
+    assert lacks(Refusal.Model, seq.map(MODELS, { m => m.name() })) == .None
+    assert lacks(Refusal.Model, ["${DEFAULT_MODEL.name()} unless named"]) == .None
+    assert lacks(Refusal.Questions, ["1 to $QUESTIONS_MAX"]) == .None
+    assert lacks(Refusal.Name, ["1 to $ID_MAX_BYTES"]) == .None
+    assert lacks(Refusal.Options, ["2 to $OPTIONS_MAX", "at most $ID_MAX_BYTES bytes"]) == .None
+    assert lacks(Refusal.Levels, ["2 to $LEVELS_MAX"]) == .None
+    for m in MODELS {
+        assert lacks(Refusal.TooLarge(m), ["at most ${m.request_max_bytes()} bytes on", m.name()]) == .None
+        for kind in [Kind.Audio, Kind.Video] {
+            assert lacks(Refusal.MediaModel(kind, m), [kind.as_str(), Model.ClefOmni.name()]) == .None
+        }
+    }
+    assert lacks(Refusal.MediaType, seq.map(TYPES, { pair => pair.0.clone() })) == .None
+    assert lacks(Refusal.MediaCount, ["at most $MEDIA_MAX media items, $VIDEOS_MAX of them videos"]) == .None
+    for kind in [Kind.Image, Kind.Audio, Kind.Video] {
+        assert lacks(Refusal.ItemTooLarge(kind), ["${kind.as_str()} is at most ${kind.max_bytes() / MIB} MiB"]) == .None
+    }
+    assert lacks(Refusal.MediaTooLarge, ["at most ${MEDIA_TOTAL_MAX_BYTES / MIB} MiB"]) == .None
+    assert lacks(Refusal.InlineTooLarge, ["at most ${JOB_INLINE_MAX_BYTES / 1024} KiB"]) == .None
+}
+
+/// Goal: a paid answer that does not answer what was asked, in range
+/// and consistent, never leaves the platform. Method: each fault.
+test "malformed paid answers are never exposed" {
+    assert bad_answer({ mut r => js.put(mut r, "answers", std.json.Value.Null) }) == .Some(AnswerFault.Shape)
+    assert bad_answer({ mut r => dropped(mut r) }) == .Some(AnswerFault.Questions)
+    assert bad_answer({ mut r => js.set(mut r, ["answers", "extra"], js.obj([("type", js.text("noul")), ("noul", std.json.Value.from_f64(0.5))])) }) == .Some(AnswerFault.Questions)
+    assert bad_answer({ mut r => dropped(mut r); js.set(mut r, ["answers", "other"], js.at(js.at(response(), "answers"), "snack")) }) == .Some(AnswerFault.Questions)
+    assert bad_answer({ mut r => js.set(mut r, ["answers", "snack", "type"], js.text("choice")) }) == .Some(AnswerFault.Type)
+    assert bad_answer({ mut r => js.set(mut r, ["answers", "snack", "noul"], std.json.Value.from_f64(1.5)) }) == .Some(AnswerFault.Probability)
+    assert bad_answer({ mut r => js.set(mut r, ["answers", "aisle", "choice"], js.text("dairy")) }) == .Some(AnswerFault.Choice)
+    assert bad_answer({ mut r => js.set(mut r, ["answers", "aisle", "choice"], js.text("produce")) }) == .Some(AnswerFault.Choice)
+    assert bad_answer({ mut r => js.set(mut r, ["answers", "aisle", "probabilities", "snacks"], std.json.Value.from_f64(0.5)) }) == .Some(AnswerFault.Probability)
+    assert bad_answer({ mut r => js.set(mut r, ["answers", "aisle", "probabilities", "extra"], std.json.Value.from_f64(0.0)) }) == .Some(AnswerFault.Probability)
+    assert bad_answer({ mut r =>  js.set(mut r, ["answers", "aisle", "probabilities"], js.obj([("snacks", std.json.Value.from_f64(0.9)), ("dairy", std.json.Value.from_f64(0.1))])) }) == .Some(AnswerFault.Probability)
+    assert bad_answer({ mut r => js.set(mut r, ["answers", "aisle", "confidence"], shape.of(-0.1f64)) }) == .Some(AnswerFault.Probability)
+    assert bad_answer({ mut r => js.set(mut r, ["answers", "urgency", "score"], shape.of(2i64)) }) == .Some(AnswerFault.Score)
+    assert bad_answer({ mut r => js.set(mut r, ["answers", "urgency", "score"], std.json.Value.from_f64(0.1)) }) == .Some(AnswerFault.Score)
+}

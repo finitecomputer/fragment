@@ -1,0 +1,904 @@
+/// A person's session archive (templates/sessions/README.md): the conversations
+/// they had with an agent elsewhere, brought in by `fragment session
+/// import`, kept as files in a fragment of their own of kind `sessions`.
+/// One file a conversation (`sessions/<key>.json`) and one index a kind
+/// (`index/<kind>.json`), newest first. Pure: the format, its limits,
+/// where each conversation lives, and how an import merges into what the
+/// archive holds. The CLI reads each origin's own store into it (Hermes'
+/// `state.db`, the old Finite's export) and writes it; the shell reads it.
+///
+/// **Files, not the app's SQL.** An archive outgrows the app's 16 MiB
+/// (`limits::APP_DB_MAX_BYTES`), and as files it is git's: one commit lands
+/// a batch whole or not at all, a file of 1 MiB or more is a blob, and an
+/// agent reads it with `fragment sync` and its own tools.
+///
+/// **The index is a cache of `sessions/`.** Each entry names the commit its
+/// file was last changed in (`Entry::commit`), and an import trusts it only
+/// while that is still the file's last commit, reading the file otherwise.
+/// So an import that stopped before its indexes, another writer, or a race
+/// between two imports is put right by the next import of anything, with
+/// no walk through history.
+///
+/// **Keyed by the original id.** A conversation's key is its origin and its
+/// id there (`key`), so importing the same one again (a re-run, a retry
+/// after a crash, the same chats from another of the origin's stores)
+/// finds it, and replaces it only with a newer copy of it (`Entry::newer`).
+namespace fragment.core.session
+
+/// What each file of an archive names as its format.
+pub const FORMAT: str = "session-archive/1"
+
+/// The blessed template, and kind, of a person's archive; the label and the
+/// title it is made with.
+pub const TEMPLATE: str = "sessions"
+pub const LABEL: str = "sessions"
+pub const TITLE: str = "Session Archive"
+
+/// Conversations one archive holds, and the bytes of their files: an import
+/// that would pass either is refused whole, before it writes anything. Both
+/// sit inside what a person's export takes of one fragment (its files, and
+/// its bytes: `export::limits`), with room for the archive's other files,
+/// so an archive never fails its person's export. The count bounds each
+/// index too (at about 500 bytes an entry, 9 MB if every one is a run).
+pub const SESSIONS_MAX: u64 = 18_000
+pub const ARCHIVE_MAX_BYTES: u64 = 1024 * 1024 * 1024
+// an archive's files fit its person's export
+priv const HOLDS_1: () = { assert SESSIONS_MAX + 2_000 <= fragment.core.export.limits.FILES_MAX }
+// an archive's bytes fit its person's export
+priv const HOLDS_2: () = { assert 2 * ARCHIVE_MAX_BYTES <= fragment.core.export.limits.FRAGMENT_MAX_BYTES }
+/// The files an archive holds, at most (its conversations, the files they
+/// hold, its indexes and manifest): what a person's export takes of one
+/// fragment's files, less a margin for an agent's own.
+pub const FILES_MAX: u64 = fragment.core.export.limits.FILES_MAX - 100
+/// One conversation's file: one larger is refused, and the rest imported.
+pub const SESSION_MAX_BYTES: u64 = 8 * 1024 * 1024
+/// A tool's output, an assistant's reasoning, and a tool call's arguments
+/// are cut to this many characters (what the person and the agent said
+/// never is), as the old Finite's export cuts them.
+pub const TOOL_TEXT_MAX_CHARS: u64 = 2_000
+pub const REASONING_MAX_CHARS: u64 = 2_000
+pub const ARGUMENTS_MAX_CHARS: u64 = 1_000
+/// A conversation's id in its origin, and its origin's name.
+pub const ID_MAX_BYTES: u64 = 200
+pub const ORIGIN_MAX_BYTES: u64 = 32
+/// A title, a preview, and the short fields (`source`, `with`, `model`, a
+/// role, a tool's name), in characters.
+pub const TITLE_MAX_CHARS: u64 = 120
+pub const PREVIEW_MAX_CHARS: u64 = 160
+pub const FIELD_MAX_CHARS: u64 = 200
+/// Where an untitled conversation's title comes from: its first words.
+priv const TITLE_FROM_TEXT_CHARS: u64 = 80
+
+/// A kind's name, in bytes, at most: it names its index's file
+/// (`index_path`).
+pub const KIND_MAX_BYTES: u64 = 32
+
+/// What a conversation was, as its origin ran it: one of the kinds this
+/// reader files, or one a later reader files that this one does not know
+/// (`Other`, FIN-296). A kind is read as any kind's name (`Kind::parse`)
+/// and kept as it was named, so an older CLI importing into an archive a
+/// newer one wrote keeps that conversation and its index as the newer
+/// wrote them (add-only, as the wire is); readers list the kinds they
+/// know. On the wire and in files it is its name, a string.
+@derive(Eq, Ord, Hash)
+pub enum Kind {
+    /// A conversation a person had with the agent.
+    Chat,
+    /// A scheduled job's run.
+    Cron,
+    /// A side task the agent ran on its own (a delegate, a tool's run).
+    Subagent,
+    /// The files an agent's home kept from its chats that no conversation
+    /// names (its chat client's store, FIN-789): one conversation of them
+    /// a home, a folder the archive's page shows apart.
+    Files,
+    /// A kind this reader does not know, by its name: never one of the
+    /// known kinds' (`parse` makes those the known kind).
+    Other(str),
+}
+
+/// The kinds this reader files.
+pub const Kind.KNOWN: [Kind; 4] = [Kind.Chat, Kind.Cron, Kind.Subagent, Kind.Files]
+
+pub fn Kind.as_str(me: Kind) -> str {
+    match me {
+        .Chat => "chat",
+        .Cron => "cron",
+        .Subagent => "subagent",
+        .Files => "files",
+        .Other(name) => name.clone(),
+    }
+}
+
+/// One of the kinds this reader files (what its readers make and
+/// `--kind` names).
+pub fn Kind.known(s: str) -> Option<Kind> {
+    seq.find(Kind.KNOWN, { k => k.as_str() == s })
+}
+
+/// A kind as an archive names it: a known one, else any name a kind
+/// may have (a lower-case letter, then letters, digits, `_` and `-`,
+/// at most `KIND_MAX_BYTES`), which names a file (`index_path`).
+pub fn Kind.parse(s: str) -> Option<Kind> {
+    if Kind.known(s) is .Some(k) {
+        return .Some(k)
+    }
+    let named = (s.len() >= 1 && s.len() <= KIND_MAX_BYTES)
+        && std.text.is_ascii_lower(base.bytes(s)[0])
+        && base.bytes(s).all({ c => std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '_' || c == '-' })
+    (if named { .Some(Kind.Other("$s")) } else { .None })
+}
+
+impl Show for Kind {
+    fn show(me: Self, mut out: str) {
+        out.push(me.as_str())
+    }
+}
+
+pub fn Kind.is_known(me: Kind) -> bool {
+    !(me is .Other(_))
+}
+
+impl shape.Serde for Kind {
+    fn write_json(x: Self, mut w: shape.Writer) { w.str(x.as_str()) }
+    fn read_json(mut r: shape.Reader) -> Self {
+        let name = r.str()
+        Kind.parse(name) ?? {
+            r.refuse(no_kind(name))
+            Kind.Other("")
+        }
+    }
+}
+
+priv fn no_kind(name: str) -> str {
+    "${base.quoted(name)} is no kind's name (a lower-case letter, then letters, digits, _ and -, at most $KIND_MAX_BYTES bytes)"
+}
+
+impl std.Json for Kind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json("$x", mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Kind.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let name: str = std.Json.from_json_at(bytes, mut at, depth)?
+        Kind.parse(name) ?? fail js.missing(no_kind(name))
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a kind's name")
+    }
+}
+
+/// A tool call an assistant's message made: its tool, what it passed, and
+/// its id where its origin kept one (a tool's result names it: `call`).
+@derive(Eq, std.Json, shape.Serde)
+pub struct ToolCall {
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub id: Option<str>,
+    pub name: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub arguments: str,
+}
+
+/// A file a message held (an image, a recording, a document): its bytes
+/// are the archive's `path` (`media_path`: by their SHA-256, so a file two
+/// messages held is kept once; one of 1 MiB or more a blob, as any
+/// fragment's).
+@derive(Eq, std.Json, shape.Serde)
+pub struct Attachment {
+    pub name: str,
+    pub media_type: str,
+    pub size: u64,
+    pub sha256: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub path: str,
+}
+
+/// Where a file's bytes are in an archive: `media/<sha256>.<ext>`, its
+/// extension its name's (letters and digits, at most 8), else `bin`, so
+/// the archive's page serves it as its kind.
+pub fn media_path(sha256: str, name: str) -> str {
+    let ext = (base.rsplit_once(name, ".").map({ move pair => std.text.ascii_lower_str(pair.1) }).filter({ e => ((e.len()) >= 1 && (e.len()) <= 8) && base.bytes(e).all({ b => std.text.is_ascii_alnum(b) }) }) ?? "bin")
+    "media/$sha256.$ext"
+}
+
+/// Whether it names a file an archive keeps: a SHA-256, a size of at
+/// most a blob's (`limits::BLOB_MAX_BYTES`), a name and a type. An
+/// archive's bytes count every one (`ARCHIVE_MAX_BYTES`); an import
+/// sends only what its platform takes from a person (its `limits`).
+pub fn Attachment.valid(me: Attachment) -> bool {
+    let sha = me.sha256.len() == 64 && base.bytes(me.sha256).all({ b => std.text.is_ascii_hexdigit(b) && !std.text.is_ascii_upper(b) })
+    let name = !base.trimmed(me.name).is_empty() && seq.chars(me.name).len() <= FIELD_MAX_CHARS && !base.any_char(me.name, { c => base.is_control(c) })
+    let kind = ((me.media_type.len()) >= 1 && (me.media_type.len()) <= 100) && base.bytes(me.media_type).all({ b => base.is_graphic(b) })
+    sha && name && kind && ((me.size) >= 1 && (me.size) <= fragment.proto.limits.BLOB_MAX_BYTES)
+}
+
+/// A file a message named whose bytes the archive does not keep: the name
+/// it went by (never its old path), and why (`FileLeft::NOT_MOVED`,
+/// `FileLeft::TOO_LARGE`, `FileLeft::EMPTY`; a later reader may say
+/// another).
+@derive(Eq, std.Json, shape.Serde)
+pub struct FileLeft {
+    pub name: str,
+    pub why: str,
+}
+
+/// No copy of it came over.
+pub const FileLeft.NOT_MOVED: str = "not-moved"
+/// Past what the archive keeps of one file, or of an import's files:
+/// it stays with the rest of the old home's files.
+pub const FileLeft.TOO_LARGE: str = "too-large"
+/// It holds nothing.
+pub const FileLeft.EMPTY: str = "empty"
+
+/// The files one message says it left, at most.
+pub const FILES_LEFT_MAX: u64 = 64
+/// A reason's name, at most.
+priv const WHY_MAX_BYTES: u64 = 32
+
+/// One message of a conversation, in its order.
+@derive(Eq, Default, shape.Serde)
+pub struct Message {
+    /// `user`, `assistant`, `tool` or `system`, as its origin named it.
+    pub role: str,
+    /// When it was said: `YYYY-MM-DDTHH:MM:SS.sssZ` (`iso`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub at: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub text: Option<str>,
+    /// A tool's output: the tool it came from, and the call it answers.
+    @shape.Serde(default: true, omit_empty: true)
+    pub tool: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub call: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub tool_calls: Vec<ToolCall>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub reasoning: Option<str>,
+    /// The summary its origin wrote when it compressed a long conversation.
+    @shape.Serde(default: true, omit_empty: true)
+    pub summary: bool,
+    /// The files it held, whose bytes the archive keeps.
+    @shape.Serde(default: true, omit_empty: true)
+    pub attachments: Vec<Attachment>,
+    /// The files it named whose bytes the archive does not keep: said, in
+    /// place of the path its origin wrote.
+    @shape.Serde(default: true, omit_empty: true)
+    pub files_left: Vec<FileLeft>,
+}
+
+impl std.Json for Message {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("role", x.role)
+        o.field_if(x.at.is_some(), "at", x.at)
+        o.field_if(x.text.is_some(), "text", x.text)
+        o.field_if(x.tool.is_some(), "tool", x.tool)
+        o.field_if(x.call.is_some(), "call", x.call)
+        o.field_if(!x.tool_calls.is_empty(), "tool_calls", x.tool_calls)
+        o.field_if(x.reasoning.is_some(), "reasoning", x.reasoning)
+        o.field_if(x.summary, "summary", x.summary)
+        o.field_if(!x.attachments.is_empty(), "attachments", x.attachments)
+        o.field_if(!x.files_left.is_empty(), "files_left", x.files_left)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Message.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Message {
+            role: f.need("role")?,
+            at: f.or("at", std.Default.default())?,
+            text: f.or("text", std.Default.default())?,
+            tool: f.or("tool", std.Default.default())?,
+            call: f.or("call", std.Default.default())?,
+            tool_calls: f.or("tool_calls", std.Default.default())?,
+            reasoning: f.or("reasoning", std.Default.default())?,
+            summary: f.or("summary", std.Default.default())?,
+            attachments: f.or("attachments", std.Default.default())?,
+            files_left: f.or("files_left", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Message")
+    }
+}
+
+/// The message as an archive keeps it (`Session::normalized`), so a
+/// reader can keep each as it reads it. Applying it again changes
+/// nothing.
+pub fn Message.normalized(move me: Message) -> Message {
+    me.role = bounded(me.role)
+    me.text = me.text.take().map({ move t => text_of(t) }).filter({ t => !t.is_empty() }).map({ move t => if me.role == "tool" { clip(t, TOOL_TEXT_MAX_CHARS) } else { t } })
+    me.tool = me.tool.take().map({ move t => bounded(t) }).filter({ t => !t.is_empty() })
+    me.call = me.call.take().map({ move t => bounded(t) }).filter({ t => !t.is_empty() })
+    me.reasoning = me.reasoning.take().filter({ r => !r.is_empty() }).map({ move r => clip(r, REASONING_MAX_CHARS) })
+    for call in mut me.tool_calls {
+        call.id = call.id.take().map({ move t => bounded(t) }).filter({ t => !t.is_empty() })
+        call.name = bounded(call.name)
+        call.arguments = clip(call.arguments, ARGUMENTS_MAX_CHARS)
+    }
+    me.at = me.at.take().and_then({ move at => normal_iso(at) })
+    me.attachments.retain(Attachment.valid)
+    for a in mut me.attachments {
+        a.name = bounded(a.name)
+        a.path = media_path(a.sha256, a.name)
+    }
+    me.files_left.truncate(FILES_LEFT_MAX)
+    for f in mut me.files_left {
+        f.name = bounded(f.name)
+        f.why = base.first_chars(base.keep_chars(f.why, { c => (c < 128 && std.text.is_ascii_lower(c.to_u8())) || c == std.text.Char('-') }), WHY_MAX_BYTES)
+    }
+    me.files_left.retain({ f => !f.name.is_empty() && !f.why.is_empty() })
+    me
+}
+
+/// Whether a person wrote it or the agent said it to them: what a
+/// conversation's count and preview are made of.
+pub fn Message.said(me: Message) -> bool {
+    let anything = (me.text is .Some(t) && !base.trimmed(t).is_empty()) || !me.attachments.is_empty() || !me.files_left.is_empty()
+    (me.role is "user" | "assistant") && anything && !me.summary && me.tool_calls.is_empty()
+}
+
+/// One conversation: a file of its own, `sessions/<key>.json`.
+@derive(Eq, std.Json, shape.Serde)
+pub struct Session {
+    pub format: str,
+    /// Its id in its origin (Hermes': the session it began as).
+    pub id: str,
+    /// The system it came from (`hermes`).
+    pub origin: str,
+    /// Which read made it (`Entry::newer`): the old Finite's export 10,
+    /// Hermes' own database 20; a reader fixed later takes the next number.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub reader: u32,
+    pub kind: Kind,
+    /// The agent it was with, as its origin named it.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub agent: Option<str>,
+    pub title: str,
+    /// Where it was said, as its origin named it (`telegram`, `cli`).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub source: Option<str>,
+    /// Whom the agent spoke with, as its origin named them.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub with: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub model: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub started_at: Option<str>,
+    /// When it was last said (its last message's time, else its end).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub ended_at: Option<str>,
+    /// The origin's own records it joins, in order (Hermes starts a new
+    /// session each time it compresses a long conversation).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub parts: Vec<str>,
+    pub messages: Vec<Message>,
+}
+
+/// Why a conversation is not imported (the rest are).
+@derive(Eq)
+pub enum Refused {
+    /// Its id or origin is none an archive keys a conversation by.
+    Id(str),
+    /// Its file would pass `SESSION_MAX_BYTES`.
+    TooLarge(u64),
+}
+
+impl Show for Refused {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Id(why) => out.push(why),
+            .TooLarge(bytes) => out.push("it is ${mib(bytes)} MiB, past the ${SESSION_MAX_BYTES / (1024 * 1024)} MiB a conversation holds"),
+        }
+    }
+}
+
+priv fn mib(bytes: u64) -> str {
+    base.tenths(bytes.to_f64() / (1024.0 * 1024.0))
+}
+
+/// The key a conversation is filed under: its origin and its id there,
+/// `hermes-20261029_183012_ab12cd`. An id that is no file name's (another
+/// character, too long) is keyed by its hash, `hermes--<32 hex>`, which no
+/// id's own key can be (an id's starts with a letter or a digit).
+pub fn key(origin: str, id: str) -> str fails { Refused } {
+    let origin_ok = ((origin.len()) >= 1 && (origin.len()) <= ORIGIN_MAX_BYTES) && base.bytes(origin).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) }) && std.text.is_ascii_lower(base.bytes(origin)[0])
+    if !origin_ok {
+        fail Refused.Id("its origin ${base.quoted(origin)} is not a name (lowercase letters and digits)")
+    }
+    if id.is_empty() || id.len() > ID_MAX_BYTES || base.any_char(id, { c => base.is_control(c) }) {
+        fail Refused.Id("its id is not one (1 to $ID_MAX_BYTES bytes, no control characters)")
+    }
+    let plain = std.text.is_ascii_alnum(base.bytes(id)[0]) && base.bytes(id).all({ b => std.text.is_ascii_alnum(b) || (b is '_' | '-' | '.') }) && id.len() <= 100
+    if plain {
+        "$origin-$id"
+    } else {
+        "$origin--${std.enc.hex_str(std.crypto.sha256(base.bytes(id)))[..32]}"
+    }
+}
+
+/// Where a conversation's file is.
+pub fn session_path(key: str) -> str {
+    "sessions/$key.json"
+}
+
+/// The key a path under `sessions/` files, when it is one.
+pub fn key_of_path(path: str) -> Option<str> {
+    (try (try path.strip_prefix("sessions/")).ok()?.strip_suffix(".json")).ok().filter({ k => !k.is_empty() && !k.contains("/") })
+}
+
+/// Where a kind's index is.
+pub fn index_path(kind: Kind) -> str {
+    "index/$kind.json"
+}
+
+/// The kind whose index a path is (`index/<kind>.json`), when it is one.
+pub fn kind_of_index_path(path: str) -> Option<Kind> {
+    Kind.parse((try (try path.strip_prefix("index/")).ok()?.strip_suffix(".json")).ok()?)
+}
+
+/// The conversation as an archive keeps it: tool output, reasoning and
+/// arguments cut (`clip`), structured text its origin stored as JSON
+/// read as text (`text_of`), the short fields bounded, the title made
+/// from its first words when it has none, and its end its last
+/// message's time. Applying it again changes nothing.
+pub fn Session.normalized(move me: Session) -> Session {
+    me.format = "$FORMAT"
+    me.messages = std.mem.take(mut me.messages).map({ m => m.clone().normalized() })
+    me.source = short(me.source)
+    me.with = short(me.with)
+    me.model = short(me.model)
+    me.agent = short(me.agent)
+    me.started_at = me.started_at.take().and_then({ move at => normal_iso(at) })
+    let last = seq.find_map(seq.reversed(me.messages), { m => m.at.clone() })
+    me.ended_at = base.either(last, me.ended_at.take().and_then({ move at => normal_iso(at) }))
+    let first = me.first_words()
+    let titled = first_line(me.title, TITLE_MAX_CHARS)
+    me.title = if !titled.is_empty() {
+        titled
+    } else if !first.is_empty() {
+        first_line(first, TITLE_FROM_TEXT_CHARS)
+    } else {
+        "Untitled"
+    }
+    me
+}
+
+/// A short field, bounded, or none for an empty one.
+priv fn short(field: Option<str>) -> Option<str> {
+    field.clone().map({ move v => bounded(v) }).filter({ v => !v.is_empty() })
+}
+
+/// What a person said first in it, or nothing.
+priv fn Session.first_words(me: Session) -> str {
+    (me.messages.find({ m => m.said() && m.role == "user" }).and_then({ move m => m.text.clone() }) ?? std.Default.default())
+}
+
+/// Its file: pretty JSON, so an agent's line tools read it, and the
+/// same conversation always makes the same bytes.
+pub fn Session.file(me: Session) -> Vec<u8> {
+    let bytes = shape.pretty_bytes(me)
+    bytes.push('\n')
+    bytes
+}
+
+/// Its key, its file and its index entry, or why it is not imported.
+/// It must be `normalized` first.
+pub fn Session.filed(me: Session) -> (Entry, Vec<u8>) fails { Refused } {
+    let key = key(me.origin, me.id)?
+    let bytes = me.file()
+    if bytes.len() > SESSION_MAX_BYTES {
+        fail Refused.TooLarge(bytes.len())
+    }
+    let preview = me.first_words()
+    let entry = Entry {
+        key,
+        id: me.id.clone(),
+        origin: me.origin.clone(),
+        reader: me.reader,
+        kind: me.kind.clone(),
+        title: me.title.clone(),
+        agent: me.agent.clone(),
+        source: me.source.clone(),
+        with: me.with.clone(),
+        started_at: me.started_at.clone(),
+        ended_at: me.ended_at.clone(),
+        messages: me.messages.filter({ m => m.said() }).len(),
+        preview: base.first_chars(std.text.join(base.words(preview), " "), PREVIEW_MAX_CHARS),
+        sha256: std.enc.hex_str(std.crypto.sha256(bytes)),
+        bytes: bytes.len(),
+        media: seq.flat_map(me.messages, { m => m.attachments.clone() }).map({ a => a.size }).fold(0, { sum, x => sum + x }),
+        commit: .None,
+    }
+    (entry, bytes)
+}
+
+/// A conversation as its kind's index lists it.
+@derive(Eq, shape.Serde)
+pub struct Entry {
+    pub key: str,
+    pub id: str,
+    pub origin: str,
+    /// Which read made it (`Session::reader`).
+    @shape.Serde(default: true)
+    pub reader: u32,
+    pub kind: Kind,
+    pub title: str,
+    /// The agent it was with, as its origin named it (`Session::agent`): a
+    /// reader offers to continue it with the person's agent of that name.
+    /// An entry an import made before it says none.
+    @shape.Serde(default: true, omit_empty: true)
+    pub agent: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub source: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub with: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub started_at: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub ended_at: Option<str>,
+    /// How many messages were said in it (`Message::said`).
+    pub messages: u64,
+    /// The first words a person said in it.
+    @shape.Serde(default: true, omit_empty: true)
+    pub preview: str,
+    /// Its file's SHA-256 and size: an import of the same bytes writes
+    /// nothing.
+    pub sha256: str,
+    pub bytes: u64,
+    /// The bytes of the files its messages held (`Attachment`), which count
+    /// toward the archive's bytes.
+    @shape.Serde(default: true, omit_empty: true)
+    pub media: u64,
+    /// The commit its file was last changed in, as this entry describes it:
+    /// an import trusts the entry only while that is still the file's last
+    /// commit, and reads the file otherwise. None: an import before it, or
+    /// one that could not say.
+    @shape.Serde(default: true, omit_empty: true)
+    pub commit: Option<str>,
+}
+
+impl std.Json for Entry {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("key", x.key)
+        o.field("id", x.id)
+        o.field("origin", x.origin)
+        o.field("reader", x.reader)
+        o.field("kind", x.kind)
+        o.field("title", x.title)
+        o.field_if(x.agent.is_some(), "agent", x.agent)
+        o.field_if(x.source.is_some(), "source", x.source)
+        o.field_if(x.with.is_some(), "with", x.with)
+        o.field_if(x.started_at.is_some(), "started_at", x.started_at)
+        o.field_if(x.ended_at.is_some(), "ended_at", x.ended_at)
+        o.field("messages", x.messages)
+        o.field_if(!x.preview.is_empty(), "preview", x.preview)
+        o.field("sha256", x.sha256)
+        o.field("bytes", x.bytes)
+        o.field_if(!is_zero(x.media), "media", x.media)
+        o.field_if(x.commit.is_some(), "commit", x.commit)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Entry.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Entry {
+            key: f.need("key")?,
+            id: f.need("id")?,
+            origin: f.need("origin")?,
+            reader: f.or("reader", std.Default.default())?,
+            kind: f.need("kind")?,
+            title: f.need("title")?,
+            agent: f.or("agent", std.Default.default())?,
+            source: f.or("source", std.Default.default())?,
+            with: f.or("with", std.Default.default())?,
+            started_at: f.or("started_at", std.Default.default())?,
+            ended_at: f.or("ended_at", std.Default.default())?,
+            messages: f.need("messages")?,
+            preview: f.or("preview", std.Default.default())?,
+            sha256: f.need("sha256")?,
+            bytes: f.need("bytes")?,
+            media: f.or("media", std.Default.default())?,
+            commit: f.or("commit", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Entry")
+    }
+}
+
+priv fn is_zero(n: u64) -> bool {
+    n == 0
+}
+
+/// When it was last said, else begun: what an index sorts by.
+priv fn Entry.when(me: Entry) -> Option<str> {
+    base.either(me.ended_at.clone(), me.started_at.clone())
+}
+
+/// Whether it describes the file last changed in `last_commit` (none:
+/// no file): it names that commit. One naming none describes no file.
+pub fn Entry.describes(me: Entry, last_commit: Option<str>) -> bool {
+    me.commit.is_some() && me.commit == last_commit
+}
+
+/// Whether this copy of a conversation should replace `held`: it was
+/// last said later, or as late by a better read of it (a reader that
+/// shows it as its origin did, or one fixed since: `reader`), or as
+/// late by as good a read holding more of its files (`media`: one
+/// missing before, found since). An older copy (an earlier export of
+/// it) never replaces a newer one, nor an equal one as late.
+pub fn Entry.newer(me: Entry, held: Entry) -> bool {
+    (me.when(), me.reader, me.media) > (held.when(), held.reader, held.media)
+}
+
+/// Whether this copy was last said later than `held` was: said in since.
+pub fn Entry.said_later(me: Entry, held: Entry) -> bool {
+    me.when() > held.when()
+}
+
+/// A kind's index: its conversations, newest first.
+@derive(Eq, std.Json, shape.Serde)
+pub struct Index {
+    pub format: str,
+    pub kind: Kind,
+    pub sessions: Vec<Entry>,
+}
+
+/// The index of `kind` over `entries` (any order; those of other kinds
+/// left out), newest first, then by key.
+pub fn Index.of(kind: Kind, entries: sorted.Map<str, Entry>) -> Index {
+    let sessions: Vec<Entry> = entries.values().filter({ e => e.kind == kind })
+    sessions.sort_unstable_by({ a, b => b.when().cmp(a.when()).then_with({ => a.key.cmp(b.key) }) })
+    Index { format: "$FORMAT", kind: kind.clone(), sessions }
+}
+
+pub fn Index.file(me: Index) -> Vec<u8> {
+    let bytes = shape.bytes(me)
+    bytes.push('\n')
+    bytes
+}
+
+/// An import merged into what an archive holds; `P` is where each
+/// conversation's file is (its bytes, or a file they were spooled to).
+@derive(Eq)
+pub struct Merge<P> {
+    /// The conversations to write, by key, with their files.
+    pub writes: sorted.Map<str, P>,
+    /// Every entry after the import: what the indexes list.
+    pub entries: sorted.Map<str, Entry>,
+    pub added: u64,
+    pub updated: u64,
+    /// Held as they are: the same bytes, or a newer copy held already.
+    pub unchanged: u64,
+}
+
+impl<P> std.Default for Merge<P> {
+    fn default() -> Merge<P> {
+        Merge { writes: sorted.Map.new<str, P>(), entries: sorted.Map.new<str, Entry>(), added: 0, updated: 0, unchanged: 0 }
+    }
+}
+
+/// An import past an archive's limits: the conversations, or the bytes of
+/// their files, it would hold.
+@derive(Eq)
+pub enum TooMuch {
+    Conversations(u64),
+    Bytes(u64),
+}
+
+impl Show for TooMuch {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Conversations(n) => out.push("the archive would hold $n conversations, past the $SESSIONS_MAX it holds (`--kind chat` imports only the chats)"),
+            .Bytes(n) => out.push("the archive would hold ${n / (1024 * 1024)} MiB of conversations, past the ${ARCHIVE_MAX_BYTES / (1024 * 1024)} MiB it holds (`--kind chat` imports only the chats)"),
+        }
+    }
+}
+
+/// Whether `entries` (an archive's, or an import's alone) are within an
+/// archive's limits.
+pub fn within(count: u64, bytes: u64) fails { TooMuch } {
+    if count > SESSIONS_MAX {
+        fail TooMuch.Conversations(count)
+    }
+    if bytes > ARCHIVE_MAX_BYTES {
+        fail TooMuch.Bytes(bytes)
+    }
+
+}
+
+/// An import into an archive: `indexed` is what its indexes describe as
+/// the files are, `stored` the keys `sessions/` holds files for, `found`
+/// the entry of each of those the indexes do not describe (read from its
+/// file), and `incoming` the import's conversations. Every write is a
+/// conversation new or newer. One that grows the archive past its limits
+/// is refused whole.
+pub fn merge<P>(indexed: sorted.Map<str, Entry>, stored: sorted.Set<str>, move found: Vec<Entry>, move incoming: Vec<(Entry, P)>) -> Merge<P> fails { TooMuch } {
+    let m = Merge.default()
+    for (k, e) in indexed.entries_view() {
+        if stored.contains(k) {
+            let _ = m.entries.insert(k.clone(), e.clone())
+        }
+    }
+    for e in move found {
+        if stored.contains(e.key) {
+            let _ = m.entries.insert(e.key.clone(), e)
+        }
+    }
+    for (entry, file) in move incoming {
+        match m.entries.get_view(entry.key) {
+            .Some(held) if held.sha256 == entry.sha256 || !entry.newer(held) => m.unchanged += 1,
+            held => {
+                if held.is_some() {
+                    m.updated += 1
+                } else {
+                    m.added += 1
+                }
+                m.writes.insert(entry.key.clone(), file)
+                m.entries.insert(entry.key.clone(), entry)
+            }
+        }
+    }
+    if m.added > 0 || m.updated > 0 {
+        within(m.entries.len(), m.entries.values().map({ e => e.bytes + e.media }).fold(0, { sum, x => sum + x }))?
+    }
+    m
+}
+
+/// `text` as an archive keeps it: a value Hermes stored as structured
+/// content (`\u{0}json:` and its JSON) read as its text, with a mark for
+/// each image, recording or file it held (`[image]`); anything else as it
+/// is. The old Finite's export copied such values as they were stored.
+pub fn text_of(text: str) -> str {
+    match (try text.strip_prefix("\u{0}json:")).ok().and_then({ move j => (try js.parse(j)).ok() }) {
+        .Some(.Str { value: s }) => s.clone(),
+        .Some(v) if v is .List { .. } => (parts_text(v) ?? "$text"),
+        _ => "$text",
+    }
+}
+
+/// A message's parts (`[{type, text}, {type: "image_url", …}]`) as text:
+/// each text part's, and a mark for each medium. `None` when it is not a
+/// list of parts.
+pub fn parts_text(v: std.json.Value) -> Option<str> {
+    let parts = js.array(v)?
+    if parts.is_empty() || !parts.all({ p => (p.get_view("type") is .Some(t) && t.is_str()) }) {
+        return .None
+    }
+    let texts: Vec<str> = (seq.filter_map(parts, { p =>
+            let kind = (js.at(p, "type").as_str() ?? std.Default.default())
+            if (kind is "text" | "input_text" | "output_text") {
+                return js.at(p, "text").as_str().clone()
+            }
+            seq.find(["image", "audio", "video", "file"], { w => kind.contains(w) }).map({ move w => "[$w]" })
+        }))
+        .filter({ t => !t.is_empty() })
+    .Some(std.text.join(texts, "\n"))
+}
+
+/// `text` cut to `max` characters, saying how many more there were; a text
+/// already cut so (by this, or by the old Finite's export) is left as it is.
+pub fn clip(text: str, max: u64) -> str {
+    let n = seq.chars(text).len()
+    if n <= max {
+        return "$text"
+    }
+    if base.rsplit_once(text, "… [") is .Some((head, tail)) {
+        let count = base.either((try tail.strip_suffix(" more characters not kept]")).ok(), (try tail.strip_suffix(" more characters not exported]")).ok())
+        let marked = (count is .Some(c) && ((c.len()) >= 1 && (c.len()) <= 20) && base.bytes(c).all({ b => std.text.is_ascii_digit(b) }))
+        if marked && seq.chars(head).len() <= max {
+            return "$text"
+        }
+    }
+    let head: str = base.first_chars(text, max)
+    "$head… [${n - max} more characters not kept]"
+}
+
+/// The first line of `text` with words, at most `max` characters.
+priv fn first_line(text: str, max: u64) -> str {
+    let line = (seq.find_map(text.lines(), { l => let l = base.trimmed(l); if l.is_empty() { Option<str>.None } else { .Some(l) } }) ?? "")
+    base.first_chars(line, max)
+}
+
+/// A short field, its control characters gone, at most `FIELD_MAX_CHARS`.
+priv fn bounded(text: str) -> str {
+    base.trimmed(base.first_chars(base.keep_chars(text, { c => !base.is_control(c) }), FIELD_MAX_CHARS))
+}
+
+// ---- time ----
+
+/// Seconds since the epoch (as Hermes keeps a time) as an archive writes
+/// one: `YYYY-MM-DDTHH:MM:SS.sssZ`, in UTC, to the millisecond, so times
+/// sort as text. `None` for no time a calendar holds.
+pub fn iso(seconds: f64) -> Option<str> {
+    if !seconds.is_finite() || !(seconds >= 0.0 && seconds <= 253_402_300_799.0) {
+        return .None
+    }
+    let ms = (seconds * 1000.0).round().to_i64()
+    let s = std.i64.div_floor(ms, 1000)
+    let (y, mo, d) = fragment.core.cron.civil(std.i64.div_floor(s, 86_400))
+    let t = std.i64.rem_floor(s, 86_400)
+    .Some("${base.fmt(y, "04")}-${base.fmt(mo, "02")}-${base.fmt(d, "02")}T${base.fmt(t / 3600, "02")}:${base.fmt(t / 60 % 60, "02")}:${base.fmt(t % 60, "02")}.${base.fmt(std.i64.rem_floor(ms, 1000), "03")}Z")
+}
+
+/// An RFC 3339 time (as the old Finite's export wrote them: a fraction of
+/// any length, `Z` or an offset) as `iso` writes it, or `None`.
+pub fn normal_iso(text: str) -> Option<str> {
+    seconds_of(text).and_then({ move s => iso(s) })
+}
+
+/// The number `text`'s bytes `from` to `to` write, all of them digits.
+priv fn digits(text: str, from: u64, to: u64) -> Option<i64> {
+    let part = base.part(text, from, to)?
+    if base.bytes(part).all({ d => std.text.is_ascii_digit(d) }) { nums.read_i64(part) } else { .None }
+}
+
+/// An RFC 3339 time (as `normal_iso` reads one) in seconds since the epoch,
+/// or `None`.
+pub fn seconds_of(text: str) -> Option<f64> {
+    let b = base.bytes(text)
+    if b.len() < 20 || b[4] != '-' || b[7] != '-' || !(b[10] is 'T' | 't' | ' ') || b[13] != ':' || b[16] != ':' {
+        return .None
+    }
+    let (y, mo, d, h, mi, s) = (digits(text, 0, 4)?, digits(text, 5, 7)?, digits(text, 8, 10)?, digits(text, 11, 13)?, digits(text, 14, 16)?, digits(text, 17, 19)?)
+    if !(mo >= 1 && mo <= 12) || !(d >= 1 && d <= 31) || h > 23 || mi > 59 || s > 60 {
+        return .None
+    }
+    let i = 19
+    let fraction = 0.0
+    if i < b.len() && b[i] == '.' {
+        let start = i + 1
+        i = start
+        while i < b.len() && std.text.is_ascii_digit(b[i]) {
+            i += 1
+        }
+        if i == start {
+            return .None
+        }
+        fraction = (try std.num.parse_f64("0.${text[start..i]}")).ok()?
+    }
+    let offset = match text[i..] {
+        "Z" | "z" => 0,
+        zone if zone.len() == 6 && (base.bytes(zone)[0] is '+' | '-') && base.bytes(zone)[3] == ':' => {
+            let sign = if zone.starts_with("-") { -1 } else { 1 }
+            sign * (nums.read_i64(zone[1..3])? * 3600 + nums.read_i64(zone[4..6])? * 60)
+        }
+        _ => return .None,
+    }
+    let days = days_from_civil(y, mo.to_u32(), d.to_u32())
+    .Some((days * 86_400 + h * 3600 + mi * 60 + s - offset).to_f64() + fraction)
+}
+
+/// (year, month 1-12, day 1-31) → days since 1970-01-01 (Hinnant's
+/// days_from_civil), `cron::civil`'s inverse.
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y }
+    let era = std.i64.div_floor(y, 400)
+    let yoe = std.i64.rem_floor(y, 400)
+    let m = m.to_i64()
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d.to_i64() - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+

@@ -1,0 +1,35 @@
+namespace fragment.cli.session.search
+
+/// Goal (#919's review): a later 429 moves the one time every writer
+/// holds to, so a writer already waiting resumes no sooner than the
+/// later time; and a shorter one never moves it earlier. Method: a test
+/// clock; a writer waits on a hold of 60 ms, and 20 ms into its wait
+/// another writer's 429 holds 150 ms from then. Nothing sleeps.
+test "a later rate limit moves the time a waiting writer holds to" {
+    provide { fcli.Host } {
+        let hold = Hold.new()
+        defer { hold.free() }
+        let start = clock.now()
+        // both closures read and move them, so they are shared cells
+        let now = std.sync.Atomic.new(start)
+        let slept = std.sync.Mutex.new<Vec<u64>>([])
+        defer { let _ = slept.into_inner() }
+        hold.until_at(start, 60)
+        hold.wait_with(
+            { => now.load(.Acquire) },
+            { d =>
+                if slept.with({ s => s.is_empty() }) {
+                    // another writer, 20 ms into this one's wait
+                    hold.until_at(start + os.ms(20), 150)
+                }
+                slept.with({ mut s => s.push(d) })
+                let _ = now.fetch_add(d, .AcqRel)
+            },
+        )
+        assert slept.with({ s => s.clone() }) == [os.ms(60), os.ms(110)] // it waited to the first time, read the hold again, and waited the rest
+        assert now.load(.Acquire) == start + os.ms(170) // resumed at the later time, not before
+        hold.until_at(start + os.ms(30), 10)
+        assert hold.held() == start + os.ms(170) // a shorter hold never moves it earlier
+        hold.wait_with({ => now.load(.Acquire) }, { _ => base.broken<()>("the time passed: no wait") })
+    }
+}

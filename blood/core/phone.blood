@@ -1,0 +1,192 @@
+/// A fragment on a phone's home screen (FIN-870, a prototype): the page of
+/// its own origin that a person adds it from (`__add`), the manifest that
+/// page names (`__app.webmanifest`), and the icon the phone shows
+/// (`__app-icon-<px>.png`).
+///
+/// The icon is made here, whole and opaque: a phone fills a transparent
+/// one's nothing with its own colour. The fragment's icon (icon.rs, an
+/// object on nothing) sits on a plain tile; without one, the shell's glyph
+/// in its colour (cell/shell/icons.js `appIcon`, whose colours these are).
+/// The page carries iOS's inline (`data:`): asked for as a file of a
+/// members-only fragment, iOS showed a letter instead.
+namespace fragment.core.phone
+
+/// iOS's home-screen icon, and the two a manifest is asked to hold.
+pub const APPLE_PX: u32 = 180
+pub const MANIFEST_PX: [u32; 2] = [192, 512]
+/// What a page of the fragment's origin may ask an icon's size to be.
+pub fn icon_px(path: str) -> Option<u32> {
+    let rest = (try path.strip_prefix("__app-icon-")).ok()?
+    let px = nums.read_u32((try rest.strip_suffix(".png")).ok()?)?
+    (if (px == APPLE_PX || seq.has(MANIFEST_PX, px)) { .Some(px) } else { .None })
+}
+
+/// The tile an icon's object sits on.
+priv const TILE: [u8; 3] = [0xf6, 0xf4, 0xef]
+/// The object's side, of the tile's: inside a maskable icon's safe circle
+/// but for the corners an object rarely fills.
+priv const OBJECT: f32 = 0.68
+/// cell/shell/icons.js `COLORS`, chosen by the same hash of the label.
+priv const COLORS: [[u8; 3]; 6] = [[0xb1, 0x8a, 0x30], [0x5d, 0x7b, 0xc3], [0xc9, 0x62, 0x5e], [0x4f, 0x9a, 0x7a], [0x8f, 0x88, 0xbc], [0xc4, 0x74, 0x3d]]
+
+priv fn color_of(label: str) -> [u8; 3] {
+    let h = std.bytes.of_str(label).fold(0x811c_9dc5u32, { h, b => (h ^ b.to_u32()).wrapping_mul(0x0100_0193) })
+    COLORS[h.to_u64() % COLORS.len()]
+}
+
+/// An image's pixels: RGBA, 8 bits each.
+priv struct Pixels {
+    priv width: u64,
+    priv height: u64,
+    priv rgba: Vec<u8>,
+}
+
+/// A PNG's pixels, when it is one within `icon::EXAMINE_MAX_PX`.
+priv fn pixels_of(bytes: [u8]) -> Option<Pixels> {
+    let frame = (try fragment.core.icon.decoded(bytes, true)).ok()?
+    let (width, height) = (frame.width.to_u64(), frame.height.to_u64())
+    let rgba: Vec<u8> = Vec.with_capacity(width * height * 4)
+    // bounded: width × height ≤ EXAMINE_MAX_PX²
+    for y in 0..height {
+        let row = y * frame.line_size
+        match frame.color {
+            .Rgba => rgba.append_move(frame.data[row..row + width * 4].to_vec()),
+            .GrayscaleAlpha => {
+                for x in 0..width {
+                    let (l, a) = (frame.data[row + x * 2], frame.data[row + x * 2 + 1])
+                    rgba.append_move([l, l, l, a])
+                }
+            }
+            _ => return .None,
+        }
+    }
+    .Some(Pixels { width, height, rgba })
+}
+
+/// The colour at (`x`, `y`), between pixels, its alpha multiplied in.
+priv fn Pixels.at(me: Pixels, x: f32, y: f32) -> [f32; 4] {
+    let (x0, y0) = (x.floor(), y.floor())
+    let (fx, fy) = (x - x0, y - y0)
+    let out = [0.0f32; 4]
+    for (dx, dy, weight) in [(0i64, 0i64, (1.0 - fx) * (1.0 - fy)), (1, 0, fx * (1.0 - fy)), (0, 1, (1.0 - fx) * fy), (1, 1, fx * fy)] {
+        let (px, py) = (x0.to_i64() + dx, y0.to_i64() + dy)
+        if px < 0 || py < 0 || px >= me.width.to_i64() || py >= me.height.to_i64() {
+            continue
+        }
+        let i = (py.to_u64() * me.width + px.to_u64()) * 4
+        let alpha = me.rgba[i + 3].to_f32() / 255.0
+        for c in 0..3u64 {
+            out[c] += me.rgba[i + c].to_f32() * alpha * weight
+        }
+        out[3] += alpha * weight
+    }
+    out
+}
+
+/// Samples a side within one pixel, so an icon made smaller stays smooth.
+priv const SAMPLES: u64 = 3
+
+/// The icon a phone shows: a `px` PNG, opaque. `icon`: the fragment's own,
+/// when it has one that reads; `label`: its name's, which colours the glyph.
+pub fn icon_png(icon: Option<[u8]>, label: str, px: u32) -> Vec<u8> {
+    assert icon_px("__app-icon-$px.png").is_some() // an icon's size is one of the platform's
+    let side = px.to_u64()
+    let object: Option<Pixels> = if icon is .Some(bytes) { pixels_of(bytes) } else { .None }
+    let color = color_of(label)
+    let rgb: Vec<u8> = Vec.with_capacity(side * side * 3)
+    // bounded: px² × SAMPLES² (512² × 9)
+    for y in 0..side {
+        for x in 0..side {
+            let sum = [0.0f32; 3]
+            for sample in 0..SAMPLES * SAMPLES {
+                let (u, v) = ((x.to_f32() + offset(sample % SAMPLES)) / px.to_f32(), (y.to_f32() + offset(sample / SAMPLES)) / px.to_f32())
+                let got = match object {
+                    .Some(object) => on_tile(object, u, v),
+                    .None => glyph(color, u, v),
+                }
+                for c in 0..3u64 {
+                    sum[c] += got[c]
+                }
+            }
+            for c in 0..3u64 {
+                rgb.push((sum[c] / (SAMPLES * SAMPLES).to_f32()).round().clamp(0.0, 255.0).to_u8())
+            }
+        }
+    }
+    base.sure((try fragment.formats.png.encode(px, px, fragment.formats.png.Color.Rgb, rgb)), "a PNG written to memory")
+}
+
+/// Where a sample falls within its pixel, on one axis.
+priv fn offset(i: u64) -> f32 {
+    (i.to_f32() + 0.5) / SAMPLES.to_f32()
+}
+
+/// The object on its tile, at (`u`, `v`) of it (0 to 1), its longer side
+/// `OBJECT` of the tile's.
+priv fn on_tile(object: Pixels, u: f32, v: f32) -> [f32; 3] {
+    let longer = std.num.max(object.width, object.height).to_f32()
+    let rgba = object.at(on_object(u, object.width, longer), on_object(v, object.height, longer))
+    let (r, g, b, alpha) = (rgba[0], rgba[1], rgba[2], rgba[3])
+    [r + TILE[0].to_f32() * (1.0 - alpha), g + TILE[1].to_f32() * (1.0 - alpha), b + TILE[2].to_f32() * (1.0 - alpha)]
+}
+
+/// A place on the tile (0 to 1) as one of the object's pixels, on an axis
+/// `length` of them long.
+priv fn on_object(t: f32, length: u64, longer: f32) -> f32 {
+    (t - 0.5) / OBJECT * longer + length.to_f32() / 2.0 - 0.5
+}
+
+/// The shell's glyph (a window: a rounded square, a line under its top) on
+/// its colour, lighter at the top left as the dock's is.
+priv fn glyph(color: [u8; 3], u: f32, v: f32) -> [f32; 3] {
+    let lift = 0.26 * (1.0 - (u * 0.42 + v * 0.58)).clamp(0.0, 1.0)
+    // the glyph's 24-unit grid, across the tile's middle three fifths
+    let (x, y) = ((u - 0.2) / 0.6 * 24.0, (v - 0.2) / 0.6 * 24.0)
+    let (dx, dy) = ((x - 12.0).abs() - 4.0, (y - 12.0).abs() - 4.0)
+    let edge = std.num.max(dx, 0.0).hypot(std.num.max(dy, 0.0)) + std.num.min(std.num.max(dx, dy), 0.0) - 3.0
+    let bar = (x >= 5.0 && x <= 19.0) && (y - 10.0).abs() <= 1.0
+    if edge.abs() <= 1.0 || bar {
+        return [255.0; 3]
+    }
+    [lighter(color[0], lift), lighter(color[1], lift), lighter(color[2], lift)]
+}
+
+priv fn lighter(c: u8, lift: f32) -> f32 {
+    c.to_f32() + (255.0 - c.to_f32()) * lift
+}
+
+/// The manifest its add page names: the app, opened full screen at its
+/// first page. `version` names the icon's bytes, so a new icon is a new
+/// address.
+pub fn manifest(title: str, version: str) -> std.json.Value {
+    let icons: Vec<std.json.Value> = seq.flat_map(["any", "maskable"], { purpose => seq.map(MANIFEST_PX, { px => js.obj([
+            ("src", shape.of("./__app-icon-$px.png?v=$version")),
+            ("sizes", shape.of("${px}x$px")),
+            ("type", js.text("image/png")),
+            ("purpose", shape.of(purpose)),
+        ])
+        })
+        })
+    // the icon's tile: it opens on its own ground, and a page's own
+    // theme-color says otherwise of its bar
+    let (r, g, b) = (TILE[0], TILE[1], TILE[2])
+    let ground = "#${base.fmt(r, "02x")}${base.fmt(g, "02x")}${base.fmt(b, "02x")}"
+    js.obj([
+        ("id", js.text("/")),
+        ("name", shape.of(title)),
+        ("short_name", shape.of(title)),
+        ("start_url", js.text("/")),
+        ("scope", js.text("/")),
+        ("display", js.text("standalone")),
+        ("background_color", shape.of(ground)),
+        ("theme_color", shape.of(ground)),
+        ("icons", shape.of(icons)),
+    ])
+}
+
+/// The page a person adds the fragment from (cell/add.mjs draws it).
+/// `icon`: iOS's, as base64.
+pub fn page(name: str, title: str, icon: str) -> str {
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">\n<meta name=\"mobile-web-app-capable\" content=\"yes\">\n<meta name=\"apple-mobile-web-app-capable\" content=\"yes\">\n<meta name=\"apple-mobile-web-app-title\" content=\"${fragment.core.site.html_escape(title)}\">\n<meta name=\"theme-color\" content=\"#f7f6f3\" media=\"(prefers-color-scheme: light)\">\n<meta name=\"theme-color\" content=\"#212121\" media=\"(prefers-color-scheme: dark)\">\n<title>${fragment.core.site.html_escape(title)}</title>\n<link rel=\"manifest\" href=\"./__app.webmanifest\" crossorigin=\"use-credentials\">\n<link rel=\"apple-touch-icon\" href=\"data:image/png;base64,$icon\">\n<link rel=\"icon\" href=\"data:image/png;base64,$icon\">\n<link rel=\"stylesheet\" href=\"./__add.css\">\n</head>\n<body data-fragment=\"${fragment.core.site.html_escape(name)}\" data-title=\"${fragment.core.site.html_escape(title)}\">\n<main id=\"add\"></main>\n<script type=\"module\" src=\"./__add.js\"></script>\n</body>\n</html>"
+}
+

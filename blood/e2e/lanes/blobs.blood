@@ -1,0 +1,241 @@
+/// Large files (slice E): a file of 1 MiB or more is a pointer in git and
+/// its bytes a blob. The CLI uploads before it commits and downloads when
+/// it pulls; the site serves a pointer's bytes (ranges too); the cell
+/// refuses bytes that are not what they claim, and deletes blobs no branch
+/// names once their grace period is over.
+namespace fragment.e2e.lanes.blobs
+
+priv fn bytes_of(n: u64, seed: u8) -> Vec<u8> {
+    let all: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { all.push(((i & 0xff) * 31 + seed.to_u64() & 0xff).to_u8()) }
+    all
+}
+
+priv fn blobs_dir_of(p: str) -> str fails { base.Oops } {
+    "${p}"
+}
+
+priv fn blobs_blob_path(name: str, sha: str) -> str {
+    "/api/f/$name/blobs/$sha"
+}
+
+priv fn blobs_site(api: fragment.e2e.api.Api, name: str, c: std.json.Value, range: Option<str>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call {
+        method: "GET",
+        url: "${api.site_url(name, "clip.bin")}?view=${(js.at(c, "viewToken").as_str() ?? "")}",
+        extra: if range is .Some(r) { [("range", "$r")] } else { [] },
+        ..fragment.e2e.api.Call.default()
+    })?
+}
+
+// an upload is signed over its URL, which names the bytes' hash: the
+// router never holds the bytes, so a payload tag may name that hash
+// (older CLIs sign one) or be absent (`payload`: the tag, if any)
+priv fn blobs_put_tagged(api: fragment.e2e.api.Api, name: str, keys: Option<fragment.nip98.Keys>, sha: str, payload: Option<str>, body: Vec<u8>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let url = "${api.base}${blobs_blob_path(name, sha)}"
+    let auth: Vec<(str, str)> = if keys is .Some(k) { [("authorization", k.header_for_payload("PUT", url, payload, fragment.e2e.api.now_s()))] } else { [] }
+    api.call(fragment.e2e.api.Call { method: "PUT", url, body: .Some(body.clone()), extra: auth, ..fragment.e2e.api.Call.default() })?
+}
+
+priv fn blobs_put(api: fragment.e2e.api.Api, name: str, keys: Option<fragment.nip98.Keys>, sha: str, body: Vec<u8>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    blobs_put_tagged(api, name, keys, sha, .None, body)?
+}
+
+// the store's own put: bytes that are not the hash they're named by are
+// never kept under it, even for a moment a step could end in (Codex's
+// round on 6f714bbde); the hash's own bytes are
+priv fn blobs_lever(api: fragment.e2e.api.Api, text: str, sha: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/blob-put", .Some(js.obj([("text", js.of(text)), ("sha", js.of(sha))])))?
+}
+
+priv fn blobs_aged(api: fragment.e2e.api.Api, name: str) -> bool needs { e2e.All } {
+    ((try api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("age-blobs"))])))) is .Ok(r) && r.status == 200)
+}
+
+pub fn blobs(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("blobs", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let home = s.dir("blobs-home")?
+    s.login(api, home)?
+    let keys = e2e.must(s.cli_keys(home), "the CLI logged in")?
+    let c = s.cli_json(api, home, ["create", s.name("blobs"), "--show-tokens", "--json"])?
+    let name = "${(js.at(c, "name").as_str() ?? "")}"
+    let repo = "${(js.at(c, "repo").as_str() ?? "")}"
+    let dir = s.dir("blobs")?
+
+    // sync: the bytes go to the blob store, the pointer to git
+    let video = bytes_of(3 * 1024 * 1024 + 17, 1)
+    let sha = fragment.core.blob.sha256_hex(video)
+    files.create_dir_all(paths.join(dir, "site")) catch { e => fail base.oops("$e") }
+    files.write(paths.join(dir, "site/clip.bin"), video) catch { e => fail base.oops("$e") }
+    files.write_text(paths.join(dir, "site/index.html"), "<p>clips</p>") catch { e => fail base.oops("$e") }
+    files.write_text(paths.join(dir, "small.txt"), "small") catch { e => fail base.oops("$e") }
+    let out = s.cli(api, home, ["sync", name.clone(), "--dir", blobs_dir_of(dir)?])?
+    let in_git = (s.file_at(repo, "main", "site/clip.bin")? ?? std.Default.default())
+    s.ok(
+        "a large file is a pointer in git",
+        out.status.success() && fragment.core.blob.parse(in_git) == .Some(fragment.core.blob.Pointer { sha256: sha.clone(), size: video.len() }),
+        std.text.from_utf8_lossy(in_git),
+    )
+    s.ok("a small file stays in git", s.file_at(repo, "main", "small.txt")? == .Some(b"small"), "")
+    let r = api.signed(keys, "GET", blobs_blob_path(name, sha), .None)?
+    s.ok("the blob store holds the bytes", r.status == 200 && r.bytes == video, "${r.status} (${r.bytes.len()} bytes)")
+    let r = api.signed(keys, "GET", "/api/f/$name/files", .None)?
+    let listed = (js.array(js.at(r.body, "files")).and_then({ move a => a.find({ f => js.at(f, "path") == js.text("site/clip.bin") }) }) ?? std.json.Value.Null)
+    s.ok("the file list shows its real size, and the blob that holds it", js.at(listed, "size") == js.of(video.len()) && js.at(listed, "blob") == js.yes(true) && js.at(listed, "sha256") == js.of(sha), listed)
+
+    // another folder pulls the real bytes; a folder that has them adopts them
+    let other = s.dir("blobs-pull")?
+    let before = s.mark_global(repo)?
+    s.cli(api, home, ["sync", name.clone(), "--dir", blobs_dir_of(other)?])?
+    s.ok("a pull writes the pointer's bytes", ((try files.read(paths.join(other, "site/clip.bin"))) is .Ok(b) && b == video), "")
+    let out = s.cli(api, home, ["verify", name.clone(), "--dir", blobs_dir_of(other)?, "--json"])?
+    let verify: std.json.Value = (js.parse_bytes(out.stdout) ?? std.json.Value.Null)
+    s.ok("verify sees no drift", js.at(js.at(verify, "data"), "conflicts") == js.list([]), std.text.from_utf8_lossy(out.stdout))
+    let fresh = s.dir("blobs-adopt")?
+    files.create_dir_all(paths.join(fresh, "site")) catch { e => fail base.oops("$e") }
+    files.write(paths.join(fresh, "site/clip.bin"), video) catch { e => fail base.oops("$e") }
+    s.cli(api, home, ["sync", name.clone(), "--dir", blobs_dir_of(fresh)?])?
+    s.ok("a folder holding the same bytes adopts them (nothing committed)", s.commits_since(repo, before)? == 0, s.commits_since(repo, before)?)
+
+    // the site serves a pointer's bytes, and ranges of them
+    let dir_s = blobs_dir_of(dir)?
+    s.cli(api, home, ["deploy", name.clone(), "--dir", dir_s.clone()])?
+    let r = blobs_site(api, name, c, .None)?
+    s.ok("the site serves a pointer's bytes", r.status == 200 && r.bytes == video, "${r.status} (${r.bytes.len()} bytes)")
+    let r = blobs_site(api, name, c, .Some("bytes=10-19"))?
+    s.ok(
+        "and a range of them (206)",
+        r.status == 206 && r.bytes == video[10..20] && r.header("content-range") == "bytes 10-19/${video.len()}",
+        "${r.status} ${r.header("content-range")}",
+    )
+
+    // uploads are checked
+    let wrong = bytes_of(1024, 9)
+    let claimed = fragment.core.blob.sha256_hex(b"something else")
+    let r = blobs_put(api, name, .Some(keys.clone()), claimed, wrong.clone())?
+    s.ok("bytes that are not what they claim are refused", r.status == 400 && r.message().contains("hash to"), r)
+    let r = api.signed(keys, "HEAD", blobs_blob_path(name, claimed), .None)?
+    s.ok("and not kept", r.status == 404, r)
+    let (bad, good) = (blobs_lever(api, "not these bytes", fragment.core.blob.sha256_hex(b"other bytes"))?, blobs_lever(api, "these bytes", fragment.core.blob.sha256_hex(b"these bytes"))?)
+    s.ok(
+        "the blob store keeps no bytes under a hash that isn't theirs, as it stores them; its own bytes it keeps",
+        bad.status == 200 && js.at(bad.body, "kept") == js.yes(false) && js.at(bad.body, "digest") == js.of(fragment.core.blob.sha256_hex(b"not these bytes")) && js.at(good.body, "kept") == js.yes(true),
+        js.obj([("bad", js.of(bad.body)), ("good", js.of(good.body))]),
+    )
+    let tagged = bytes_of(1024, 7)
+    let r = blobs_put_tagged(api, name, .Some(keys.clone()), fragment.core.blob.sha256_hex(tagged), .Some(fragment.core.blob.sha256_hex(tagged)), tagged.clone())?
+    let stored = api.signed(keys, "GET", blobs_blob_path(name, fragment.core.blob.sha256_hex(tagged)), .None)?
+    s.ok(
+        "an upload whose payload tag names the URL's hash is taken (as older CLIs sign it)",
+        r.status == 200 && stored.status == 200 && stored.bytes == tagged,
+        "$r / ${stored.status} (${stored.bytes.len()} bytes)",
+    )
+    let r = blobs_put_tagged(api, name, .Some(keys.clone()), fragment.core.blob.sha256_hex(wrong), .Some(fragment.core.blob.sha256_hex(b"other bytes")), wrong.clone())?
+    s.ok("one whose payload tag names any other hash is 401", r.status == 401, r)
+    let r = blobs_put(api, name, .None, fragment.core.blob.sha256_hex(wrong), wrong.clone())?
+    s.ok("an unsigned upload is 401", r.status == 401, r)
+    // a fragment never made: not found, as any read of it is
+    let url = "${api.base}/api/f/${s.name("blobs-unmade")}--k3x9/blobs/${fragment.core.blob.sha256_hex(wrong)}"
+    let r = api.call(fragment.e2e.api.Call { method: "PUT", url: url.clone(), body: .Some(wrong.clone()), extra: [("authorization", keys.header_for_payload("PUT", url, .None, fragment.e2e.api.now_s()))], ..fragment.e2e.api.Call.default() })?
+    s.ok("an upload to a fragment never made is 404", r.status == 404, r)
+
+    // a person's upload is at most what the platform tells its clients
+    // (`limits` on the list: this fleet's own `UPLOAD_MAX_BYTES`); an
+    // agent's, through its computer, at most a blob's
+    let most = (js.at(js.at(api.signed(keys, "GET", "/api/fragments", .None)?.body, "limits"), "uploadMaxBytes").as_u64() ?? 0)
+    let (at, past) = (bytes_of(most, 8), bytes_of(most + 1, 9))
+    let taken = blobs_put(api, name, .Some(keys.clone()), fragment.core.blob.sha256_hex(at), at.clone())?
+    let refused = blobs_put(api, name, .Some(keys.clone()), fragment.core.blob.sha256_hex(past), past.clone())?
+    s.ok(
+        "a person's upload is taken at the platform's bound, as its clients are told it, and refused one byte past it (413)",
+        (s.hosted() || most == fragment.e2e.UPLOAD_MAX_BYTES) && taken.status == 200 && refused.status == 413,
+        js.obj([
+            ("most", js.of(most)),
+            ("at", js.of(taken.status)),
+            ("past", js.of(refused.status)),
+            ("said", js.of(refused.message())),
+        ]),
+    )
+    let (agent, agent_id) = api.own_agent(keys)?
+    let joined = api.signed(keys, "PUT", "/api/f/$name/members/$agent_id", .Some(js.obj([("role", js.text("editor"))])))?
+    let r = blobs_put(api, name, .Some(agent), fragment.core.blob.sha256_hex(past), past.clone())?
+    s.ok("an agent's upload (its computer's, which no zone meets) is bounded by a blob's: past a person's, taken", joined.status == 200 && r.status == 200, js.obj([("joined", js.of(joined.status)), ("put", js.of(r.status))]))
+    let viewer = api.person()?
+    api.share(name, viewer.pubkey_hex(), "viewer")?
+    let r = blobs_put(api, name, .Some(viewer.clone()), fragment.core.blob.sha256_hex(wrong), wrong.clone())?
+    s.ok("a viewer cannot upload", r.status == 403, r)
+    let r = api.signed(api.person()?, "GET", blobs_blob_path(name, sha), .None)?
+    s.ok("a stranger cannot read a blob", r.status == 403, r)
+
+    // a new version: the old bytes go once no branch names them for the
+    // grace period (a week here too: a test lever ages them past it, and
+    // brings in the poll pass that collects)
+    let v2 = bytes_of(2 * 1024 * 1024, 2)
+    files.write(paths.join(dir, "site/clip.bin"), v2) catch { e => fail base.oops("$e") }
+    s.cli(api, home, ["deploy", name.clone(), "--dir", dir_s.clone()])?
+    let gone = s.eventually(os.secs(30), { => blobs_aged(api, name) && ((try api.signed(keys, "HEAD", blobs_blob_path(name, sha), .None)) is .Ok(r) && r.status == 404) })
+    s.ok("a blob no branch names is deleted after its grace period", gone, "")
+    let r = api.signed(keys, "HEAD", blobs_blob_path(name, fragment.core.blob.sha256_hex(v2)), .None)?
+    s.ok("the current version's bytes stay", r.status == 200 && r.header("content-length") == "${v2.len()}", r)
+    // the bytes go before the rows and the event (a HEAD can see the 404
+    // while the collector still awaits the bucket), so wait for it too
+    let logged = s.eventually(os.secs(10), { => ((try api.signed(keys, "GET", "/api/f/$name/events", .None)) is .Ok(r) && r.text.contains("blobs.collected")) })
+    s.ok("the event log says so", logged, "no blobs.collected event in 10 s")
+    pages(mut s, api, (keys.clone(), home), name, viewer)?
+    // a deleted fragment's blobs go after its delete answers (cell ended.rs)
+    let r = api.signed(keys, "DELETE", "/api/f/$name", .None)?
+    s.ok("a fragment holding blobs is deleted", r.status == 200, r)
+    let (cleaned, last) = s.ended_cleaned(api, name)
+    s.ok("and its blobs go after: its ended life is cleaned up", cleaned, last)
+
+}
+
+priv fn pages_put(dir: str, api: fragment.e2e.api.Api, home: str, s: fragment.e2e.Suite, fragment: str, file: str, bytes: [u8]) -> str needs { e2e.All } fails { base.Oops } {
+    let path = paths.join(dir, file)
+    files.write(path, bytes) catch { e => fail base.oops("$e") }
+    let path = "${path}"
+    let out = s.cli(api, home, ["blob", "put", fragment.clone(), path])?
+    if !(out.status.success()) { fail base.oops("fragment blob put $file: ${std.text.from_utf8_lossy(out.stderr)}") }
+    "${std.text.from_utf8_lossy(out.stdout).trim()}"
+}
+
+priv fn pages_read(api: fragment.e2e.api.Api, frag: str, keys: Option<fragment.nip98.Keys>, sha: str, extra: Vec<(str, str)>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "GET", url: api.site_url(frag, "__blob/$sha"), keys: keys.clone(), extra: extra.clone(), ..fragment.e2e.api.Call.default() })?
+}
+
+/// Pages read a blob by its hash on the fragment's own origin (`__blob`):
+/// viewers and up, typed as its upload declared, the same bytes forever.
+priv fn pages(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, pair2: (fragment.nip98.Keys, str), name: str, viewer: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let (keys, home) = pair2
+    let dir = s.dir("blobs-pages")?
+    let r = api.signed(keys, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    if !(r.status == 200) { fail base.oops("making it members-only: $r") }
+    let png = bytes_of(2000, 5)
+    let shot = pages_put(dir, api, home, s, name, "shot.png", png)?
+    s.ok("`fragment blob put` uploads a file and prints its sha256", shot == fragment.core.blob.sha256_hex(png), shot)
+    let r = pages_read(api, name, .Some(viewer.clone()), shot, [])?
+    s.ok(
+        "a viewer reads it on the fragment's origin (`__blob`): its bytes, as the PNG its name says, cached as immutable, never sniffed",
+        r.status == 200 && r.bytes == png && r.header("content-type") == "image/png" && r.header("cache-control").contains("immutable") && r.header("x-content-type-options") == "nosniff",
+        r,
+    )
+    let r = pages_read(api, name, .Some(viewer.clone()), shot, [("if-none-match", "\"$shot\"")])?
+    s.ok("and revalidates it without reading it (304)", r.status == 304, r)
+    let (stranger, anonymous) = (pages_read(api, name, .Some(api.person()?), shot, [])?, pages_read(api, name, .None, shot, [])?)
+    s.ok(
+        "on a members-only fragment, a signed-in outsider is refused (403), and an anonymous visitor (401)",
+        stranger.status == 403 && anonymous.status == 401,
+        "$stranger / $anonymous",
+    )
+    let page = pages_put(dir, api, home, s, name, "page.html", b"<script>parent.alert(1)</script>")?
+    let r = pages_read(api, name, .Some(viewer.clone()), page, [])?
+    s.ok("a blob that would be active content (HTML) is served as bytes, never as a page", r.status == 200 && r.header("content-type") == "application/octet-stream", r)
+
+    let other = s.named(api, keys, "blobs-other")?
+    s.create(api, keys, other)?
+    let r = pages_read(api, other, .Some(keys.clone()), shot, [])?
+    s.ok("another fragment's hash is not found here (404): each fragment's blobs are its own", r.status == 404, r)
+
+}

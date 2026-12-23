@@ -1,0 +1,21 @@
+namespace fragment.core.computer.vectors
+
+priv fn digest(text: str) -> str { fragment.core.blob.sha256_hex(std.bytes.of_str(text)) }
+
+/// Blood's own: the SHA-256 of what a computer is told to run, as the Rust
+/// writes it (crates/core/src/computer: disk.rs, held.rs and moving.rs,
+/// printed by them on 2026-12-23). A script that differs by one byte is
+/// another.
+test "the scripts a computer runs are the Rusts to the byte" {
+    assert digest(fragment.core.computer.disk.sizes_read([])) == "9d2d5b30eb5bc1fe8aa3dd6d18f49be8078668aa9b00168df830145482e44f4e"
+    assert digest(fragment.core.computer.disk.sizes_read(["/work/*/home/.cache/pip/", "/hermes/state.db", "/a/../b"])) == "30099e16f48b91207d01ec557e00047ddfd51b37762d525b00d0fe85b5cdb33c"
+    assert digest(fragment.core.computer.disk.read_on_disk(fragment.core.computer.disk.sizes_read([]))) == "86aca9cb42936c128b9bf0f97cb656638508475e9ad478d6a0ae1b4ffe9db264"
+    assert digest(fragment.core.computer.disk.delete_read("work/it's a file")?) == "cfdbb0658d36a9a9be744b35a7711b8f01c1b429d8892a8ca32c93a109402e4c"
+    assert digest(fragment.core.computer.held.hold_mark()) == "320220dfba00e2eb1c1e20afb74485abd779836b35a9c9deb844533fec0789df"
+    for (step, want) in [
+        (fragment.core.computer.moving.Step.Copy, "39994a1c99bae6bc374066df9c03e21563a20ea3f33a2eb351a7586d452320dd"),
+        (fragment.core.computer.moving.Step.Check, "90977ad29b0bc27cac24df0445a4924eaa23dc30fd53308b696f884b59390bb1"),
+    ] {
+        assert digest("${fragment.core.computer.moving.start_script(step, 1234)}\n${fragment.core.computer.moving.status_script(step)}\n${fragment.core.computer.moving.kill_script(step)}") == want
+    }
+}

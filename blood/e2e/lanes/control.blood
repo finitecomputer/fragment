@@ -1,0 +1,563 @@
+/// Identity at the router (NIP-98), fragment create and delete, who may
+/// create, and what the router refuses to let through.
+namespace fragment.e2e.lanes.control
+
+/// A POST whose body is sent chunked (no length) and never finished:
+/// `total` bytes in 64 KiB chunks, then silence. Answers the status line
+/// the node sent while the body was still open, if one came within `wait`
+/// (a router that buffers a body before measuring it sends none).
+priv fn unfinished_chunked(api: fragment.e2e.api.Api, path: str, total: u64, wait: u64) -> Option<str> needs { e2e.All } fails { base.Oops } {
+    let sock = net.connect_to(std.sys.SocketAddr.localhost(api.port), clock.NEVER) catch { e => fail base.oops("$e") }
+    defer sock.close()
+    sock.deadline(clock.now() + wait)
+    sock.write_all(std.bytes.of_str("POST $path HTTP/1.1\r\nHost: 127.0.0.1:${api.port}\r\nContent-Type: application/x-www-form-urlencoded\r\nTransfer-Encoding: chunked\r\n\r\n")) catch { e => fail base.oops("$e") }
+    let chunk = std.bytes.of_str(std.text.repeat("x", 64 * 1024))
+    let sent = 0u64
+    // bounded: `total` bytes at most; a node that answered and closed early stops it sooner
+    while sent < total {
+        sock.deadline(clock.now() + wait)
+        let wrote = try {
+            sock.write_all(std.bytes.of_str("${base.fmt(chunk.len(), "x")}\r\n"))?
+            sock.write_all(chunk)?
+            sock.write_all(b"\r\n")?
+        }
+        if wrote.is_err() {
+            break
+        }
+        sent += chunk.len()
+    }
+    // the status line and what of the body follows it within the wait (an
+    // answer may arrive in more than one packet)
+    let answer: Vec<u8> = []
+    let buf: [u8; 1024] = [0; 1024]
+    while answer.len() < 2048 {
+        sock.deadline(clock.now() + wait)
+        match (try sock.read(mut buf)) {
+            .Ok(n) if n > 0 => answer.append_cloned(buf[..n].to_vec()),
+            _ => break,
+        }
+        let text = std.text.from_utf8_lossy(answer)
+        // headers and a body as long as they declare: the whole answer
+        if base.split_once(text, "\r\n\r\n") is .Some((head, body)) {
+            let declared = seq.find_map(head.lines(), { l => (try std.text.ascii_lower_str(l).strip_prefix("content-length:")).ok().and_then({ move v => nums.read_u64(base.trim(v)) }) })
+            let whole = match declared {
+                .Some(n) => body.len() >= n,
+                .None => true,
+            }
+            if whole {
+                break
+            }
+        }
+    }
+    if answer.is_empty() { .None } else { .Some(std.text.from_utf8_lossy(answer)) }
+}
+
+/// Whether an answer to an unfinished chunked body refused it as it
+/// arrived: the router's 413. (A local node's port reaches its runtime
+/// through the front door, past wrangler's proxy, whose 500 "Network
+/// connection lost" once stood in for it.)
+priv fn refused_as_it_arrived(answer: Option<str>) -> bool {
+    (answer is .Some(a) && (seq.first(a.lines()) ?? "").contains(" 413 "))
+}
+
+priv fn auth_signed_as(keys: fragment.nip98.Keys, url: str, body: [u8], at: i64) -> str {
+    keys.header("POST", url, body, at)
+}
+
+priv fn auth_send(api: fragment.e2e.api.Api, bytes: Vec<u8>, auth: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call {
+        method: "POST",
+        url: "${api.base}/api/fragments",
+        body: .Some(bytes.clone()),
+        content_type: .Some("application/json"),
+        extra: [("authorization", auth.clone())],
+        ..fragment.e2e.api.Call.default()
+    })?
+}
+
+priv fn auth_stamped(api: fragment.e2e.api.Api, me: str, keys: fragment.nip98.Keys, t: i64) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "GET", url: me.clone(), extra: [("authorization", keys.header("GET", me, b"", t))], ..fragment.e2e.api.Call.default() })?
+}
+
+pub fn auth(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("auth", []) {
+        return
+    }
+    let keys = api.person()?
+    let name = s.name("auth")
+    let body = js.obj([("label", js.of(name))])
+    let bytes = std.bytes.of_str("${std.json.encode(body)}")
+    let r = api.unsigned("POST", "/api/fragments", .Some(body))?
+    s.ok("an unsigned create is 401", r.status == 401 && r.error() == "unauthenticated", r)
+    // behind a proxy that ends TLS (Fly's), the client signed the https URL
+    let proxied = api.person()?
+    let https = "${e2e.replace_first(api.base, "http://", "https://")}/api/fragments"
+    let pbody = js.obj([("label", js.of(s.name("proxied")))])
+    let pbytes = std.bytes.of_str("${std.json.encode(pbody)}")
+    let r = api.call(fragment.e2e.api.Call {
+        method: "POST",
+        url: "${api.base}/api/fragments",
+        body: .Some(pbytes.clone()),
+        content_type: .Some("application/json"),
+        extra: [("authorization", proxied.header("POST", https, pbytes, fragment.e2e.api.now_s())), ("x-forwarded-proto", "https")],
+        ..fragment.e2e.api.Call.default()
+    })?
+    s.ok(
+        "behind a TLS proxy (x-forwarded-proto) the https URL is the signed one, and links are https",
+        r.status == 200 && (js.at(r.body, "canonical").as_str() is .Some(c) && c.starts_with("https://")),
+        r,
+    )
+    let r = auth_send(api, bytes, auth_signed_as(keys, "${api.base}/api/f/$name/status", bytes, fragment.e2e.api.now_s()))?
+    s.ok("a signature for another URL is 401", r.status == 401, r)
+    // the window's edges, on either side of now: the one ahead is taken and
+    // the one past it behind refused however late the node reads its clock
+    // (the node's clock is this machine's; a preview's is not)
+    let me = "${api.base}/api/identities/me"
+    if s.hosted() {
+        s.skip("a signature stamped at the edge of the window is taken, and one a second past it is 401", "the edge is a second, and a preview's clock is not this machine's")
+    } else {
+        let now = fragment.e2e.api.second_start()
+        let (ahead, behind) = (auth_stamped(api, me, keys, now + fragment.proto.limits.AUTH_WINDOW_S)?, auth_stamped(api, me, keys, now - fragment.proto.limits.AUTH_WINDOW_S - 1)?)
+        s.ok(
+            "a signature stamped at the edge of the window is taken, and one a second past it is 401",
+            ahead.status == 200 && behind.code() == .Some(fragment.proto.ErrorCode.Unauthenticated),
+            "$ahead $behind",
+        )
+    }
+    let r = auth_send(api, bytes, auth_signed_as(keys, "${api.base}/api/fragments", b"{\"name\":\"x\"}", fragment.e2e.api.now_s()))?
+    s.ok("a signature over another body is 401", r.status == 401, r)
+    // a signature over a body, replayed without it (to a route that reads
+    // no body before it authenticates): the payload tag binds an empty body too
+    let refresh = "${api.base}/api/f/${s.named(api, keys, "auth")?}/refresh"
+    let r = api.call(fragment.e2e.api.Call { method: "POST", url: refresh.clone(), extra: [("authorization", auth_signed_as(keys, refresh, b"{}", fragment.e2e.api.now_s()))], ..fragment.e2e.api.Call.default() })?
+    s.ok("a signature over a body, sent without one, is 401", r.status == 401 && r.message().contains("payload"), r)
+    // a signature too short to be one is refused, and the router lives on (k256 panicked on it)
+    let good = auth_signed_as(keys, "${api.base}/api/fragments", bytes, fragment.e2e.api.now_s())
+    let bytes_ = base64.decode(good["Nostr ".len()..])?
+    let event: std.json.Value = js.parse_bytes(bytes_) catch { e => fail base.oops("$e") }
+    js.put(mut event, "sig", js.text("abcd"))
+    let r = auth_send(api, bytes, "Nostr ${base64.encode(std.bytes.of_str("${std.json.encode(event)}"))}")?
+    s.ok("a two-byte signature is 401", r.status == 401 && r.message().contains("signature"), r)
+    let r = api.unsigned("GET", "/api/fragments", .None)?
+    s.ok("an unsigned list is 401", r.status == 401, r)
+    let r = api.signed(keys, "GET", "/api/fragments", .None)?
+    s.ok("a new key lists no fragments", r.status == 200 && js.at(r.body, "fragments") == js.list([]), r)
+
+}
+
+// a chat, and an agent (its SOUL and memories), are its members' alone
+// unless asked otherwise (Paul, 2026-10-13)
+priv fn create_made(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, template: str, visibility: Option<str>) -> (u16, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let body = js.obj([("label", js.of(s.name("made-$template"))), ("template", js.of(template))])
+    if visibility is .Some(v) {
+        js.put(mut body, "visibility", js.of(v))
+    }
+    let r = api.create_with(owner, body.clone())?
+    (r.status, js.at(r.body, "visibility").clone())
+}
+
+priv fn create_edge(base: str, len: u64) -> str {
+    "$base-${std.text.repeat("x", len - base.len() - 1)}"
+}
+
+priv fn create_refused(room: u64, r: fragment.e2e.api.Reply) -> bool {
+    r.status == 400 && r.error() == "invalid_request" && r.message().contains("at most $room bytes")
+}
+
+pub fn create(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("create", [fragment.e2e.needs.Need.Fakes, fragment.e2e.needs.Need.Deployment]) {
+        return
+    }
+    let owner = api.person()?
+    let other = api.person()?
+    // a person's picture, served by their identity
+    let owner_id = api.identity(owner)?
+    let picture_url = "/api/identities/$owner_id/picture"
+    let r = api.unsigned("GET", picture_url, .None)?
+    s.ok("a person with no picture has none (404)", r.status == 404, r)
+    let png: [u8] = b"\x89PNG\r\n\x1a\n-a-tiny-picture"
+    let r = api.call(fragment.e2e.api.Call { method: "PUT", url: "${api.base}/api/identities/me/picture", body: .Some(png.to_vec()), keys: .Some(owner.clone()), ..fragment.e2e.api.Call.default() })?
+    s.ok("a person sets a picture", r.status == 200 && js.at(r.body, "mime") == js.text("image/png"), r)
+    let r = api.unsigned("GET", picture_url, .None)?
+    s.ok("and anyone sees it, by their identity", r.status == 200 && r.bytes == png && r.header("content-type") == "image/png", r)
+    let me = api.signed(owner, "GET", "/api/identities/me", .None)?
+    s.ok("their identity names it, with their email", (js.at(me.body, "picture").as_str() is .Some(p) && p.starts_with(picture_url)) && js.at(me.body, "email") == js.of(fragment.e2e.api.Api.email_of(owner)), me)
+    let r = api.call(fragment.e2e.api.Call { method: "PUT", url: "${api.base}/api/identities/me/picture", body: .Some(b"<svg/>".clone()), keys: .Some(owner.clone()), ..fragment.e2e.api.Call.default() })?
+    s.ok("a picture that is not an image is refused", r.status == 400, r)
+
+    // a name is a label and a random suffix (decision 47)
+    let label = s.name("create")
+    let r = api.create_with(owner, js.obj([("label", js.of(label))]))?
+    let c = r.body
+    let name = "${(js.at(c, "name").as_str() ?? "")}"
+    s.ok("a signed create succeeds", r.status == 200, r)
+    // what it waited on, in its answer (docs/api.md): the router's parts, then its object's
+    let waited = fragment.e2e.api.timing_parts(r.header("server-timing"))
+    s.ok(
+        "its answer says what it waited on (Server-Timing): the ledger and its object, then the object's key, repo, list and alarm, and no seed (it has no template to land)",
+        ["ledger", "object", "repo", "key", "list", "alarm"].all({ p => waited.contains(p) }) && !waited.contains("seed"),
+        r.header("server-timing"),
+    )
+    s.ok("a label is made a name: the label, and a random suffix", (fragment.proto.split_fragment_name(name) is .Some((l, _)) && l == label), r)
+    s.ok("create names the owner by identity", js.at(c, "owner") == js.of(owner_id), r)
+    s.ok("create returns the fragment's own npub", (js.at(c, "npub").as_str() is .Some(n) && n.starts_with("npub1")), r)
+    s.ok("create defaults to link visibility", js.at(c, "visibility") == js.text("link"), r)
+    let (chat, agent, todo, asked) = (create_made(s, api, owner, "chat", .None)?, create_made(s, api, owner, "agent", .None)?, create_made(s, api, owner, "todo", .None)?, create_made(s, api, owner, "chat", .Some("link"))?)
+    s.ok(
+        "a chat and an agent are made members only; a template's app by link; a visibility asked is kept",
+        chat == (200, js.text("members")) && agent == (200, js.text("members")) && todo == (200, js.text("link")) && asked == (200, js.text("link")),
+        js.list([js.two(chat), js.two(agent), js.two(todo), js.two(asked)]),
+    )
+    s.ok(
+        "create returns the share and inbox tokens",
+        (js.at(c, "viewToken").as_str() is .Some(t) && t.len() == 24) && (js.at(c, "inboxToken").as_str() is .Some(t) && t.len() == 32),
+        r,
+    )
+    let repo = "${(js.at(c, "repo").as_str() ?? "")}"
+    // the one derivation of a repo's name (crates/core codestorage.rs):
+    // `<name>--<12 hex of its life's key>`; a local node has no prefix
+    let named = ((fragment.core.codestorage.repo_name("", name, (js.at(c, "npub").as_str() ?? ""))) ?? "")
+    // the url form: the fake's is a UUID, the service's (and macrofiche's)
+    // the repo's name (macrofiche's contract, section 10)
+    let url_form = match s.store_levers() {
+        true => repo.len() == 36 && std.text.count(repo, "-") == 4,
+        false => repo == named,
+    }
+    s.ok("create returns the url-form repo identity", url_form, r)
+    s.ok(
+        "the repo exists in code.storage as <name>--<its life's key's 12 hex>",
+        named.starts_with("$name--") && s.repo_url(named)? == .Some(repo.clone()),
+        "$repo ($named)",
+    )
+    s.ok("create returns the fragment's own origin", js.at(c, "canonical") == js.of(api.site_url(name, "")), r)
+
+    let r = api.create_with(owner, js.obj([("label", js.of(label))]))?
+    s.ok("the same label again is another fragment, under another suffix", r.status == 200 && js.at(r.body, "name") != js.of(name), r)
+    let r = api.create(owner, name)?
+    s.ok("creating an existing name is 409", r.status == 409 && r.error() == "already_exists", r)
+    let r = api.create(other, name)?
+    s.ok("a name someone made is theirs: anyone else's create of it is 409", r.status == 409, r)
+    let exact = s.named(api, other, "create")?
+    let r = api.create(other, exact)?
+    s.ok("a name made in full is made as it is", r.status == 200 && js.at(r.body, "name") == js.of(exact), r)
+    let refused: Vec<fragment.e2e.api.Reply> = [
+        api.create_with(owner, js.obj([("name", js.text("Bad_Name--k3x9"))]))?,
+        api.create_with(owner, js.obj([("name", js.of(label))]))?,
+        api.create_with(owner, js.obj([("label", js.text("Bad_Name"))]))?,
+        api.create_with(owner, js.obj([("label", js.of(label)), ("name", js.of(exact))]))?,
+        api.create_with(owner, js.obj([]))?,
+    ].clone()
+    s.ok(
+        "a create names a name in full or a label, one of the two: an invalid one, a label as a name, both, or neither is 400",
+        refused.all({ r => r.status == 400 && r.error() == "invalid_request" }),
+        std.text.join(refused.map({ x => "$x" }), " / "),
+    )
+    let r = api.status(owner, label)?
+    s.ok("a path names a fragment in full: a bare label there is 404, saying so", r.status == 404 && r.message().contains("in full"), r)
+
+    // a fragment's host label, its name and a branch's mark, is one DNS
+    // label (docs/api.md, Names): a label as long as this deployment
+    // leaves room for makes one of exactly 63 bytes, and a byte more is
+    // refused, never cut
+    let mark = api.host_mark()
+    let room = fragment.proto.label_room(mark)
+    s.ok("this deployment leaves a label at least the room every deployment does", room >= fragment.proto.limits.LABEL_ROOM_MIN_BYTES, room)
+    let edge = s.name("edge")
+    let (fits, over) = (create_edge(edge, room), create_edge(edge, room + 1))
+    let r = api.create_with(owner, js.obj([("label", js.of(fits))]))?
+    let made = "${(js.at(r.body, "name").as_str() ?? "")}"
+    let host = js.at(r.body, "canonical").as_str().and_then({ move c => (try base.url(c)).ok() }).map({ move u => u.host.clone() }) ?? ""
+    let host_label = (seq.first(host.split(".")) ?? "")
+    s.ok(
+        "a label whose host label is exactly 63 bytes is made",
+        r.status == 200 && host_label.len() == fragment.proto.limits.HOST_LABEL_MAX_BYTES && host_label == "$made$mark",
+        "$host_label (${host_label.len()} bytes): $r",
+    )
+    let view = "${(js.at(r.body, "viewToken").as_str() ?? "")}"
+    let r = api.page(made, "?view=$view", .None)?
+    s.ok("and its host reaches it (the fragment answers: nothing deployed yet)", r.status == 404 && r.message().contains("deploy first"), r)
+    let r = api.create_with(owner, js.obj([("label", js.of(over))]))?
+    s.ok("one byte longer is refused (400), saying why: never cut to fit", create_refused(room, r), r)
+    if fragment.proto.valid_label(over) {
+        // on a branch: a label that fits a name, not the name's host
+        let unmade = api.qualified(owner, over)?
+        let again = api.create(owner, unmade)?
+        let status = api.status(owner, unmade)?
+        s.ok(
+            "asked in full it is refused the same, naming the address and its 63 bytes, and nothing is made",
+            create_refused(room, again) && again.message().contains("$unmade$mark") && again.message().contains("at most 63 bytes") && status.status == 404,
+            "$again $status",
+        )
+    }
+    // the fragment's own key is made by the node's KEYS; no client sends one
+    let r = api.create_with(owner, js.obj([("label", js.of(s.name("oldsecret"))), ("fragmentSecret", js.of(e2e.key().secret_hex()))]))?
+    s.ok("a create that sends a fragmentSecret is refused naming it", r.status == 400 && r.message().contains("fragmentSecret"), r)
+    let public = s.named(api, owner, "create-pub")?
+    let r = api.create_with(owner, js.obj([("name", js.of(public)), ("visibility", js.text("public"))]))?
+    s.ok("create takes a visibility", r.status == 200 && js.at(r.body, "visibility") == js.text("public"), r)
+    // a name deleted, made again by someone else: a repo of their own,
+    // never its earlier maker's (a repo's name carries its life's key)
+    let reused = s.named(api, owner, "reused")?
+    let first = s.create(api, owner, reused)?
+    let deleted = api.signed(owner, "DELETE", "/api/f/$reused", .None)?
+    let remade = api.create(other, reused)?
+    let theirs = ((fragment.core.codestorage.repo_name("", reused, (js.at(remade.body, "npub").as_str() ?? ""))) ?? "")
+    s.ok(
+        "a name deleted and made again by someone else: a fresh repo, named for its new life",
+        deleted.status == 200 && remade.status == 200 && js.at(remade.body, "repo") != js.at(first, "repo") && js.of(s.repo_url(theirs)?) == js.at(remade.body, "repo"),
+        "$deleted $remade (the earlier maker's repo ${e2e.said(js.at(first, "repo"))})",
+    )
+
+    let r = api.status(owner, name)?
+    s.ok(
+        "the owner reads status",
+        r.status == 200 && js.at(r.body, "role") == js.text("owner") && js.at(js.at(r.body, "pins"), "main").is_null() && js.at(js.at(r.body, "code"), "sha").is_null()
+            && js.at(js.at(r.body, "counts"), "members") == js.of(1i64),
+        r,
+    )
+    s.ok("the owner sees the inbox token", js.at(r.body, "inboxToken") == js.at(c, "inboxToken"), r)
+    let r = api.status(other, name)?
+    s.ok("another key reading status is 403", r.status == 403 && r.error() == "forbidden", r)
+    let r = api.status(owner, s.name("nobody"))?
+    s.ok("an unknown fragment is 404", r.status == 404 && r.error() == "not_found", r)
+    let r = api.signed(owner, "GET", "/api/fragments", .None)?
+    let listed = (js.items(js.at(r.body, "fragments")))
+    s.ok(
+        "the owner's list has both fragments as owner",
+        listed.any({ f => js.at(f, "name") == js.of(name) && js.at(f, "role") == js.text("owner") }) && listed.any({ f => js.at(f, "name") == js.of(public) && js.at(f, "role") == js.text("owner") }),
+        r,
+    )
+    let r = api.signed(owner, "PUT", "/api/f/$name/code", .Some(js.obj([("sha", js.text("x")), ("source", js.text("")), ("operations", js.obj([]))])))?
+    s.ok("installing code by PUT is gone (code comes from live)", r.status == 404, r)
+    let r = api.op(owner, name, "add_todo", "a1", js.obj([("text", js.text("x"))]))?
+    s.ok("an operation before any deploy is 404 no_code", r.status == 404 && r.error() == "no_code", r)
+
+    // a file of its own, so a repo that held it again would show
+    s.owned(c, owner)?
+    s.commit(c, [("notes.md", .Some(b"the first life\n"))])?
+    let r = api.signed(other, "DELETE", "/api/f/$name", .None)?
+    s.ok("another key deleting is 403", r.status == 403, r)
+    let r = api.signed(owner, "DELETE", "/api/f/$name", .None)?
+    s.ok("the owner deletes", r.status == 200 && js.at(r.body, "deleted") == js.of(name), r)
+    let r = api.status(owner, name)?
+    s.ok("a deleted fragment is 404", r.status == 404, r)
+    let r = api.signed(owner, "GET", "/api/fragments", .None)?
+    s.ok("a deleted fragment leaves the owner's list", !r.text.contains("\"$name\""), r)
+    // its repo goes too, by its alarm, with the rest of its cleanup (Paul,
+    // 2026-11-18: a delete is when the files are really gone)
+    let (cleaned, last) = s.ended_cleaned(api, name)
+    s.ok("its repo is deleted at code.storage by its alarm, with the rest of its cleanup", cleaned && s.repo_deleted(repo)?, "$last ($repo)")
+    // made again once that is done: a fresh, empty repo, never the deleted one
+    let r = api.create(owner, name)?
+    let second = r.body.clone()
+    let second_repo = "${(js.at(second, "repo").as_str() ?? "")}"
+    let named = ((fragment.core.codestorage.repo_name("", name, (js.at(second, "npub").as_str() ?? ""))) ?? "")
+    let files = api.signed(owner, "GET", "/api/f/$name/files", .None)?
+    s.ok("a deleted name can be created again", r.status == 200 && js.at(r.body, "owner") == js.of(api.identity(owner)?), r)
+    s.ok(
+        "made again once its repo is deleted, it has a fresh, empty repo, named for its new life",
+        !second_repo.is_empty() && second_repo != repo && s.repo_url(named)? == .Some(second_repo.clone()) && s.paths(second_repo, "main")?.is_empty() && js.at(files.body, "files") == js.list([]),
+        "$r $files",
+    )
+    s.owned(second, owner)?
+    s.commit(second, [("notes.md", .Some(b"the second life\n"))])?
+    // both hold a repo delete by the fake's refusal
+    if !s.store_levers() {
+        s.skip_lever("made again while its ended life's repo delete is held: a fresh repo of its own, and the held delete takes the old one alone", "refused repo deletes")
+        s.skip_lever("a delete queues a repo named by its owner as it does one named by its life's key, and its cleanup deletes both", "refused repo deletes")
+        return
+    }
+    // whatever each checks, code.storage takes repo deletes again after
+    let held: Result<(), base.Oops> = (try made_again_while_its_repo_delete_waits(mut s, api, owner, name, second_repo))
+    s.fake()?.refuse_repo_deletes(false)
+    held?
+    let taken: Result<(), base.Oops> = (try a_delete_takes_an_owner_named_repo(mut s, api, owner))
+    s.fake()?.refuse_repo_deletes(false)
+    taken?
+}
+
+priv fn a_delete_takes_an_owner_named_repo_queued(api: fragment.e2e.api.Api, name: str) -> (u64, bool) needs { e2e.All } fails { base.Oops } {
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("ended"))])))?
+    let lives = (js.items(js.at(r.body, "ended")))
+    (seq.filter_map(lives, { l => js.at(l, "repos").as_u64() }).fold(0, { sum, x => sum + x }), lives.any({ l => js.at(l, "held") == js.yes(true) }))
+}
+
+/// A fragment made before repos were named by the life's key has a repo
+/// named by its owner (here the older `<name>` the `repo` lever sets). Its
+/// delete queues that repo as a per-life repo's delete queues its own: no
+/// release that names repos so can be rolled back to, so none makes that
+/// name again (FIN-538). Both deleted while code.storage refuses repo
+/// deletes, so what each queued is read before anything is deleted.
+priv fn a_delete_takes_an_owner_named_repo(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let (older, newer) = (s.named(api, owner, "owner-named")?, s.named(api, owner, "life-named")?)
+    s.create(api, owner, older)?
+    let made = s.create(api, owner, newer)?
+    let newer_repo = "${(js.at(made, "repo").as_str() ?? "")}"
+    s.fake()?.seed_repo(older, [("notes.md", b"an older life's\n")])
+    let set = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(older)), ("op", js.text("repo")), ("repo", js.of(older))])))?
+    s.fake()?.refuse_repo_deletes(true)
+    let gone = [api.signed(owner, "DELETE", "/api/f/$older", .None)?, api.signed(owner, "DELETE", "/api/f/$newer", .None)?]
+    let held = s.eventually(os.secs(30), { => [older.clone(), newer.clone()].all({ name => ((try a_delete_takes_an_owner_named_repo_queued(api, name)) is .Ok(q) && q == (1, true)) }) })
+    s.ok(
+        "deleted, a fragment whose repo is named by its owner (made before repos were named by its life's key) queues its repo delete, as one whose repo is named by its life's key does",
+        set.status == 200 && gone.all({ r => r.status == 200 }) && held,
+        js.obj([("lever", js.of(set.body)), ("older", js.two(a_delete_takes_an_owner_named_repo_queued(api, older)?)), ("newer", js.two(a_delete_takes_an_owner_named_repo_queued(api, newer)?))]),
+    )
+    s.fake()?.refuse_repo_deletes(false)
+    for name in [older.clone(), newer.clone()] {
+        api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("ended-due"))])))?
+    }
+    let (older_clean, older_last) = s.ended_cleaned(api, older)
+    let (newer_clean, newer_last) = s.ended_cleaned(api, newer)
+    s.ok(
+        "their cleanups done, both repos are deleted: the owner-named one and the per-life one",
+        older_clean && newer_clean && s.fake()?.repo_deleted(newer_repo) && s.fake()?.repo_deleted(older),
+        "$older_last / $newer_last",
+    )
+
+}
+
+priv fn made_again_while_its_repo_delete_waits_ended(api: fragment.e2e.api.Api, name: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("ended"))])))?
+}
+
+/// The name made again while its ended life's repo delete is still to come
+/// (held: code.storage refuses it), the race a delete taking its repo has
+/// to win: the new life gets a fresh repo of its own (a repo's name is its
+/// life's key's), and the held delete, once it passes, deletes the ended
+/// life's repo alone.
+priv fn made_again_while_its_repo_delete_waits(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, old: str) needs { e2e.All } fails { base.Oops } {
+    s.fake()?.refuse_repo_deletes(true)
+    let deleted = api.signed(owner, "DELETE", "/api/f/$name", .None)?
+    let held = s.eventually(os.secs(30), { => ((try made_again_while_its_repo_delete_waits_ended(api, name)) is .Ok(r) && js.at(js.nth(js.at(r.body, "ended"), 0), "repos") == js.of(1i64) && js.at(js.nth(js.at(r.body, "ended"), 0), "held") == js.yes(true)) })
+    let view = made_again_while_its_repo_delete_waits_ended(api, name)?
+    s.ok(
+        "deleted again, code.storage refusing its repo's delete: that delete is held, the repo still there",
+        deleted.status == 200 && held && !s.fake()?.repo_deleted(old),
+        view,
+    )
+    let r = api.create(owner, name)?
+    s.owned(r.body, owner)?
+    let new = "${(js.at(r.body, "repo").as_str() ?? "")}"
+    let files = api.signed(owner, "GET", "/api/f/$name/files", .None)?
+    s.ok(
+        "made again while that delete waits: a fresh, empty repo of its own, not the one waiting to be deleted",
+        r.status == 200 && !new.is_empty() && new != old && !s.fake()?.repo_deleted(old) && s.fake()?.paths(new, "main").is_empty() && js.at(files.body, "files") == js.list([]),
+        "$r $files",
+    )
+    s.commit(r.body, [("notes.md", .Some(b"the third life\n"))])?
+    // code.storage takes repo deletes again, and the held one is tried now
+    s.fake()?.refuse_repo_deletes(false)
+    let due = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("ended-due"))])))?
+    let (cleaned, last) = s.ended_cleaned(api, name)
+    let file = api.signed(owner, "GET", "/api/f/$name/file?path=notes.md", .None)?
+    s.ok(
+        "once code.storage takes it, the held delete deletes the ended life's repo alone: the new life's repo, and its file, stay",
+        due.status == 200
+            && cleaned
+            && s.fake()?.repo_deleted(old)
+            && !s.fake()?.repo_deleted(new)
+            && s.fake()?.file_at(new, "main", "notes.md") == .Some(b"the third life\n")
+            && file.status == 200
+            && file.text == "the third life\n",
+        "$due / $last / $file",
+    )
+
+}
+
+priv fn lockdown_forged_headers(name: str, owner_key_unsigned: str, claims_owner: str) -> Vec<(str, str)> needs { e2e.All } {
+    let out: Vec<(str, str)> = seq.map(fragment.proto.routed.ALL, { h =>
+        let v = match h {
+            x if x == fragment.proto.routed.NAME => name.clone(),
+            x if x == fragment.proto.routed.URL => "https://$name.${fragment.e2e.SUFFIX}/",
+            x if x == fragment.proto.routed.CREDENTIAL => owner_key_unsigned.clone(),
+            _ => claims_owner.clone(),
+        }
+        (h.clone(), v)
+    })
+    out.push(("x-fragment-call", "1"))
+    out
+}
+
+priv fn lockdown_forged(api: fragment.e2e.api.Api, name: str, owner_key_unsigned: str, claims_owner: str, keys: Option<fragment.nip98.Keys>, url: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call { method: "GET", url: url.clone(), keys: keys.clone(), extra: lockdown_forged_headers(name, owner_key_unsigned, claims_owner), ..fragment.e2e.api.Call.default() })?
+}
+
+priv fn lockdown_padded(big: str, n: u64) -> std.json.Value {
+    js.obj([("label", js.of(big)), ("padding", js.of(std.text.repeat("x", n)))])
+}
+
+pub fn lockdown(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("lockdown", [fragment.e2e.needs.Need.Node]) {
+        return
+    }
+    let owner = api.person()?
+    let stranger = api.person()?
+    let name = s.named(api, owner, "lock")?
+    s.create(api, owner, name)?
+    api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    // every header the router sets for a fragment, forged to name the
+    // owner, and the platform's call marker (cell fragment/calls.rs): one
+    // that reached the fragment would be answered `no call`
+    let owner_id = api.identity(owner)?
+    let claims_owner = "${std.json.encode(js.obj([("id", js.of(owner_id)), ("kind", js.text("person")), ("owner", .Null), ("key", js.of(owner.pubkey_hex()))]))}"
+    let owner_key_unsigned = "${std.json.encode(js.obj([("key", js.of(owner.pubkey_hex()))]))}"
+    let status_url = "${api.base}/api/f/$name/status"
+    let r = lockdown_forged(api, name, owner_key_unsigned, claims_owner, .Some(stranger), status_url.clone())?
+    s.ok("a client's routing headers and call marker are dropped: the router's own say who signed (403)", r.status == 403, r)
+    let r = lockdown_forged(api, name, owner_key_unsigned, claims_owner, .None, status_url)?
+    s.ok("and an unsigned request stays unsigned (401)", r.status == 401, r)
+    let r = lockdown_forged(api, name, owner_key_unsigned, claims_owner, .None, api.site_url(name, ""))?
+    s.ok("and a browser on the fragment's own origin is nobody (members only: 401)", r.status == 401, r)
+    let r = api.signed(owner, "POST", "/api/f/$name/create", .Some(js.obj([("name", js.of(name))])))?
+    s.ok("the supervisor's create is not a public route", r.status == 404, r)
+    let r = api.signed(owner, "GET", "/api/f/$name", .None)?
+    s.ok("GET on a fragment's root is 404", r.status == 404, r)
+    let r = api.call(fragment.e2e.api.Call { method: "GET", url: "http://evil.example.com:${api.port}/index.html", ..fragment.e2e.api.Call.default() })?
+    s.ok("a host outside the suffix is the platform, not a fragment", r.status == 404 && r.message().contains("no route"), r)
+    let label = fragment.proto.split_fragment_name(name).map_or("", { move pair => let (l, _) = pair; l })
+    // a fragment's host is its name, one label; any other label under the
+    // suffix is no one's (never the platform's)
+    for host in ["Bad_Name", "a.b", label, "a--b", "lock--k3l9", "lock---k3x9", "lock-k3x9"] {
+        let r = api.call(fragment.e2e.api.Call { method: "GET", url: "http://$host.${fragment.e2e.SUFFIX}:${api.port}/index.html", ..fragment.e2e.api.Call.default() })?
+        s.ok("host $host.<suffix> is not a fragment, nor the platform", r.status == 404 && r.message().contains("no fragment here"), r)
+    }
+    // A body of exactly the limit is read (and refused for what it says: a
+    // create takes no padding). One over it is refused from its declared
+    // length before it is read: the client may see the 413, or the
+    // connection closing while it is still sending. That one is a create
+    // that would succeed but for its size (whitespace is JSON).
+    let big = s.name("big")
+    let edge = fragment.proto.limits.BODY_MAX_BYTES - "${e2e.said(lockdown_padded(big, 0))}".len()
+    let r = api.create_with(owner, lockdown_padded(big, edge))?
+    s.ok("a body of exactly the limit is read", r.code() == .Some(fragment.proto.ErrorCode.InvalidRequest), r)
+    let body = "{\"label\":\"$big\"}${std.text.repeat(" ", fragment.proto.limits.BODY_MAX_BYTES)}"
+    let sent = (try api.call(fragment.e2e.api.Call { method: "POST", url: "${api.base}/api/fragments", body: .Some(std.bytes.of_str(body)), content_type: .Some("application/json"), keys: .Some(owner.clone()), ..fragment.e2e.api.Call.default() }))
+    let refused = match sent {
+        .Ok(r) => r.status == 413 && r.code() == .Some(fragment.proto.ErrorCode.TooLarge),
+        .Err(e) => "$e".contains("reset") || "$e".contains("Broken pipe"),
+    }
+    s.ok("a create over the limit is refused unread (413)", refused, "")
+    // a connection that closed because the router fell over would pass as a
+    // reset too: the node answers after it, and made nothing from the body
+    let (alive, listed) = (api.unsigned("GET", "/healthz", .None)?, api.signed(owner, "GET", "/api/fragments", .None)?)
+    let made = (js.array(js.at(listed.body, "fragments")) is .Some(l) && l.any({ f => (js.at(f, "name").as_str().and_then({ move n => fragment.proto.split_fragment_name(n) }) is .Some((l, _)) && l == big) }))
+    s.ok("after it the node answers, and no fragment was made", alive.status == 200 && listed.status == 200 && !made, "$alive / $listed")
+    // a body without a length is measured as it arrives: refused at the
+    // chunk that crosses the limit, not after it has all been buffered
+    let wait = os.secs(15)
+    let line = unfinished_chunked(api, "/api/fragments", fragment.proto.limits.BODY_MAX_BYTES + 128 * 1024, wait)?
+    s.ok("a chunked body over 2 MiB is refused as it arrives (413 before it ends)", refused_as_it_arrived(line), "${e2e.debug(line)}")
+    let line = unfinished_chunked(api, "/cli/approve", 64 * 1024, wait)?
+    s.ok("and so is a chunked approval form past its limit, before anyone is signed in", refused_as_it_arrived(line), "${e2e.debug(line)}")
+    let r = api.unsigned("GET", "/healthz", .None)?
+    s.ok("the node stays healthy", r.status == 200, r)
+    let r = api.call(fragment.e2e.api.Call {
+        method: "GET",
+        url: api.site_url(name, ""),
+        extra: [("authorization", "Nostr garbage")],
+        ..fragment.e2e.api.Call.default()
+    })?
+    s.ok("a bad signature on a site request is 401, not anonymous", r.status == 401, r)
+
+}

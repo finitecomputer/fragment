@@ -1,0 +1,775 @@
+/// What the router hands a fragment's supervisor, and how it travels. The
+/// router decides a request's fragment, the URL it arrived on, and who is
+/// asking; `Routed` carries that in headers
+/// only the router sets (`fragment_proto::routed`; a client's are dropped),
+/// written once by `to_headers` and read once by `from_headers`, side by
+/// side here so the two cannot drift.
+///
+/// Who is asking arrives resolved (`Signed`) on the control API, and
+/// unresolved (`Credential`) on a site request: most of a site's requests
+/// answer alike for everyone who may see the fragment, so the fragment asks
+/// the registry only when its answer depends on who is asking.
+///
+/// Calls from inside the platform (the typed calls of fragment/calls.rs,
+/// a run's Workflow's and the app's capabilities' among them, and a
+/// computer's routes) are not routed requests: they carry no caller and
+/// no URL, and the supervisor answers them before it decodes a `Routed`.
+/// `internal_request` builds them, for Rust and for `entry.mjs`.
+///
+/// Every call into a platform object goes out through `send` (or
+/// `send_again`), here alone (xtask's guard), stamped with this release,
+/// and every object's `fetch` checks it first (`refused`): a call from
+/// another release is refused before anything is done, so a change to a
+/// call's shape ships safely across the seconds a deploy takes
+/// (fragment_core::release; docs/MODEL.md, "Calls between releases").
+namespace fragment.cell.routed
+
+/// Who is asking: an identity the registry vouched for, and the key it
+/// signed with (none for a browser's session). It reads as its identity.
+@derive(shape.Serde)
+pub struct Signed {
+    @shape.Serde(flatten: true)
+    pub identity: fragment.proto.Identity,
+    /// 64 hex.
+    pub key: Option<str>,
+    /// An agent acting for someone (decision R17): the identity its
+    /// signed URL named in `for`, which the router honors on an agent's
+    /// request to a fragment only (`crate::acting_for`). The fragment acts
+    /// with the lower of that identity's role and the agent's cap
+    /// (`fragment_core::permit`), or, where that identity is not in and the
+    /// agent is, as the agent itself (`FragmentCell::as_whom`).
+    @shape.Serde(rename: "for", default: true, omit_empty: true)
+    pub acting_for: Option<str>,
+    /// A mandate proves `acting_for` asked the agent
+    /// (`fragment_core::mandate`, checked by the router): then it may be
+    /// anyone, not only the agent's owner.
+    @shape.Serde(default: true, omit_empty: true)
+    pub mandated: bool,
+    /// That mandate's text, as it came: what a post it makes keeps, so an
+    /// agent of the same owner's it asks there carries the same ask
+    /// (FIN-615, PR 16a; channels.rs `mandated`). None from a router
+    /// before it.
+    @shape.Serde(default: true, omit_empty: true)
+    pub mandate: Option<str>,
+    /// A fragment's site session's: the life it was signed in to (its
+    /// npub, registry/calls.rs `LiveSession::life`). The fragment takes it
+    /// only as its own life's (`fragment_core::site_signin::its_life`): a
+    /// name made again since knows no one. None for every other.
+    @shape.Serde(default: true, omit_empty: true)
+    pub life: Option<str>,
+    /// A frame session's: the origin of the page it was made for (its
+    /// embedder, `calls::LiveSession::embedder`), whose page it speaks to
+    /// when this deployment shows its pages there (`Config::frame_page`).
+    /// None for every other.
+    @shape.Serde(default: true, omit_empty: true)
+    pub embedder: Option<str>,
+}
+
+/// Its identity's fields and its own in one object, `acting_for` as `for`;
+/// past the key, only what there is.
+impl std.Json for Signed {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.flat(x.identity)
+        o.field("key", x.key)
+        o.field_if(x.acting_for.is_some(), "for", x.acting_for)
+        o.field_if(x.mandated, "mandated", x.mandated)
+        o.field_if(x.mandate.is_some(), "mandate", x.mandate)
+        o.field_if(x.life.is_some(), "life", x.life)
+        o.field_if(x.embedder.is_some(), "embedder", x.embedder)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Signed.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let key = f.need("key")?
+        let acting_for = f.need("for")?
+        let mandated = f.or("mandated", false)?
+        let mandate = f.need("mandate")?
+        let life = f.need("life")?
+        let embedder = f.need("embedder")?
+        Signed { identity: f.rest()?, key, acting_for, mandated, mandate, life, embedder }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a signer")
+    }
+}
+
+/// Who signed, acting as themselves.
+pub fn Signed.new(identity: fragment.proto.Identity, key: Option<str>) -> Signed {
+    Signed { identity: identity.clone(), key: key.clone(), acting_for: .None, mandated: false, mandate: .None, life: .None, embedder: .None }
+}
+
+/// Who a fragment's site session names, signed in to the life it
+/// names, and a frame session's page.
+pub fn Signed.of_site(live: fragment.cell.registry.calls.LiveSession) -> Signed {
+    Signed { life: live.life.clone(), embedder: live.embedder.clone(), ..Signed.new(live.identity, .None) }
+}
+
+/// Whom an agent's request acts for when that is not its owner, proven
+/// by a mandate: another person, as themselves (FIN-720).
+pub fn Signed.other_asker(me: Signed) -> Option<str> {
+    me.acting_for.clone().filter({ a => !(me.identity.owner is .Some(o) && fragment.core.permit.owner_is(a, o)) })
+}
+
+/// A person signing as themselves (no `for`): never an agent.
+pub fn Signed.in_person(me: Signed) -> bool {
+    me.identity.kind == fragment.proto.IdentityKind.Person && me.acting_for.is_none()
+}
+
+/// `owner` (`permit::owner_is`), in person (`in_person`).
+pub fn Signed.owner_in_person(me: Signed, owner: str) -> bool {
+    me.in_person() && fragment.core.permit.owner_is(me.identity.id, owner)
+}
+
+/// Who is asking a site request, as the router found them: not yet
+/// resolved, since most of a site's requests answer alike for everyone who
+/// may see the fragment (a page, a file). The fragment resolves it when its
+/// answer depends on who is asking (`FragmentCell::identified`).
+@derive(shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub enum Credential {
+    /// The key a NIP-98 signature over the request was verified for (64
+    /// hex): checking a signature needs no registry, so the router did.
+    Key(str),
+    /// The token of the fragment origin's session cookie (64 hex).
+    Session(str),
+    /// The token of its frame cookie (64 hex): a session made in a frame
+    /// of a page that framed it through `__frame`.
+    Frame(str),
+}
+
+/// As serde writes it: a variant that holds a value is `{"name": value}`.
+impl std.Json for Credential {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Key(x) => js.held("key", x, mut out, mut at),
+            .Session(x) => js.held("session", x, mut out, mut at),
+            .Frame(x) => js.held("frame", x, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Credential.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = js.variant(bytes, mut at, depth)?
+        match v.name {
+            "key" => Credential.Key(v.value()?),
+            "session" => Credential.Session(v.value()?),
+            "frame" => Credential.Frame(v.value()?),
+            _ => fail v.unknown(),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Credential")
+    }
+}
+
+priv fn Credential.well_formed(me: Credential) -> bool {
+    match me {
+        .Key(key) => fragment.core.npub.is_hex_key(key),
+        .Session(token) | .Frame(token) => token.len() == 64 && base.bytes(token).all({ b => std.text.is_ascii_hexdigit(b) }),
+    }
+}
+
+/// Who the credential names on `fragment`, asked of the registry: a key
+/// no one holds, or a revoked one, is 401; a session that is not live
+/// is nobody (a stale cookie leaves the request anonymous); a registry
+/// that cannot answer is 503, never anonymous (R15, rule 7).
+pub fn Credential.resolve(move me: Credential, env: worker.Env, frag: str) -> Option<Signed> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me {
+        .Key(key) => {
+            let identity = fragment.cell.ask_registry<fragment.proto.Identity, fragment.cell.registry.calls.Resolve>(env, fragment.cell.registry.calls.Resolve { key: key.clone() })?
+            .Some(Signed.new(identity, .Some(key)))
+        }
+        .Session(token) => site_session(env, token, frag, false)?.map({ move x => Signed.of_site(x) }),
+        .Frame(token) => site_session(env, token, frag, true)?.map({ move x => Signed.of_site(x) }),
+    }
+}
+
+/// The live session a fragment origin's cookie names (a frame's when
+/// `frame`), or `None`: not live is nobody.
+pub fn site_session(env: worker.Env, move token: str, frag: str, frame: bool) -> Option<fragment.cell.registry.calls.LiveSession> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let live = fragment.cell.ask_registry<fragment.cell.registry.calls.LiveSession, fragment.cell.registry.calls.Session>(env, fragment.cell.registry.calls.Session { token, fragment: .Some("$frag"), frame }) catch {
+        e => {
+            if e.code == fragment.proto.ErrorCode.Unauthenticated { return .None }
+            fail e
+        }
+    }
+    .Some(live)
+}
+
+/// A request the router hands a fragment's supervisor.
+pub struct Routed {
+    /// The fragment's name (`<label>--<suffix>`).
+    pub name: str,
+    /// The URL it arrived on: canonical URLs, cookies, and the query string
+    /// all come from here.
+    pub url: std.url.Url,
+    /// Who is asking, resolved (the control API). `None` with no
+    /// `credential`: anonymous.
+    pub signed: Option<Signed>,
+    /// Who is asking a site request, unresolved. Never beside `signed`.
+    pub credential: Option<Credential>,
+}
+
+/// Writes the route into `headers` (the router's side).
+pub fn Routed.to_headers(me: Routed, headers: worker.Headers) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert fragment.proto.valid_fragment_name(me.name) // the router routes to a valid name
+    assert me.signed.is_none() || me.credential.is_none() // who is asking is resolved or not, never both
+    assert me.credential.clone().map_or(true, { move x => Credential.well_formed(x) }) // the router forwards a credential it checked
+    assert !(me.signed is .Some(s) && !(s.acting_for.is_none() || s.identity.kind == fragment.proto.IdentityKind.Agent)) // only an agent acts for someone
+    headers.set(fragment.proto.routed.NAME, me.name) catch { e => fail e.cell() }
+    headers.set(fragment.proto.routed.URL, me.url.text) catch { e => fail e.cell() }
+    if me.signed is .Some(signed) {
+        let json = shape.text(signed)
+        headers.set(fragment.proto.routed.SIGNED, json) catch { e => fail e.cell() }
+    }
+    if me.credential is .Some(credential) {
+        let json = shape.text(credential)
+        headers.set(fragment.proto.routed.CREDENTIAL, json) catch { e => fail e.cell() }
+    }
+
+}
+
+/// Reads the route back (the supervisor's side). Only the router sets
+/// these headers, so a missing or malformed one is a host fault.
+pub fn Routed.from_headers(headers: worker.Headers) -> Routed needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let name = ((headers.get(fragment.proto.routed.NAME) catch { e => fail e.cell() }).filter({ n => fragment.proto.valid_fragment_name(n) }) ?? fail fragment.cell.error.CellError.host("no fragment name from the router"))
+    let url = ((headers.get(fragment.proto.routed.URL) catch { e => fail e.cell() }).and_then({ move u => (try std.url.parse(u)).ok() }) ?? fail fragment.cell.error.CellError.host("no URL from the router"))
+    let signed: Option<Signed> = match headers.get(fragment.proto.routed.SIGNED) catch { e => fail e.cell() } {
+        .Some(json) => {
+            let signed: Signed = fragment.cell.json_text<Signed>(json) catch { e => fail fragment.cell.error.CellError.host("the router's signer: $e") }
+            if !fragment.core.npub.is_identity(signed.identity.id) || (signed.key is .Some(k) && !fragment.core.npub.is_hex_key(k)) {
+                fail fragment.cell.error.CellError.host("the router named a malformed signer")
+            }
+            // the router honors `for` for an agent only, naming its
+            // owner, and a mandate's asker for the agent it names
+            if (signed.acting_for is .Some(f) && (!fragment.core.npub.is_identity(f) || (!signed.mandated && (try fragment.core.permit.may_act_for(signed.identity.kind, signed.identity.owner, f)).is_err()))) || (signed.mandated && (signed.acting_for.is_none() || signed.identity.kind != fragment.proto.IdentityKind.Agent)) {
+                fail fragment.cell.error.CellError.host("the router named a malformed `for`")
+            }
+            .Some(signed)
+        }
+        .None => .None,
+    }
+    let credential: Option<Credential> = match headers.get(fragment.proto.routed.CREDENTIAL) catch { e => fail e.cell() } {
+        .Some(json) => {
+            let credential: Credential = fragment.cell.json_text<Credential>(json) catch { e => fail fragment.cell.error.CellError.host("the router's credential: $e") }
+            if !credential.well_formed() || signed.is_some() {
+                fail fragment.cell.error.CellError.host("the router named a malformed credential")
+            }
+            .Some(credential)
+        }
+        .None => .None,
+    }
+    Routed { name, url, signed, credential }
+}
+
+/// A request to the fragment as the router would hand it, made by the
+/// platform for a person: the share sheet's, their export's reads, a
+/// search across fragments, a sign-in's look. `inner` is its route
+/// there (`/api/…`, `/serve/…`, or the platform's own `/search/asked`
+/// and `/signin/known`, which the router maps no outside path to);
+/// `body` is JSON, and `range` a byte range of the answer. Asked again
+/// while the fragment refuses this release (it did nothing); its answer
+/// as the fragment made it. The router's own forward (lib.rs) is not
+/// one: it passes a client's headers, and its body may stream through.
+pub fn Routed.ask(me: Routed, env: worker.Env, method: worker.Method, inner: str, body: Option<str>, range: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.ask_with(env, method, inner, body, range, [])?
+}
+
+/// [`Self::ask`] with internal platform headers (never forwarded from
+/// external requests by the router), such as `x-fragment-hops` and
+/// `x-fragment-expected-life` for `job.invoke`.
+pub fn Routed.ask_with(me: Routed, env: worker.Env, method: worker.Method, inner: str, body: Option<str>, range: Option<str>, extra: [(str, str)]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    send_again(env, "FRAGMENT", me.name, { => try me.asked(method, inner, body, range, extra) })?
+}
+
+/// One of `ask_with`'s requests, made anew for each time it is asked.
+priv fn Routed.asked(me: Routed, method: worker.Method, inner: str, body: Option<str>, range: Option<str>, extra: [(str, str)]) -> worker.Request needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let headers = worker.Headers.new()
+    me.to_headers(headers)?
+    if body.is_some() {
+        headers.set("content-type", "application/json") catch { e => fail e.cell() }
+    }
+    if range is .Some(r) {
+        headers.set("range", r) catch { e => fail e.cell() }
+    }
+    for (k, v) in extra {
+        headers.set(k, v) catch { e => fail e.cell() }
+    }
+    let init = worker.RequestInit.new()
+    init.with_method(method)
+    init.with_headers(headers)
+    if body is .Some(b) {
+        init.with_body(.Some(worker.JsValue.from_str(b)))
+    }
+    worker.Request.new_with_init("https://fragment.internal$inner", init) catch { e => fail e.cell() }
+}
+
+/// The marker an internal route's caller carries, and its value: the router
+/// never passes these headers, so a request with one came from inside.
+/// `None`: the route needs none. A fragment's typed calls carry their own
+/// (fragment/calls.rs).
+priv fn marker(path: str) -> Option<(str, str)> fails { fragment.cell.error.CellError } {
+    if path.starts_with("call/") {
+        .Some((fragment.cell.fragment.calls.HEADER, "1"))
+    } else if path.starts_with("computer/") {
+        .Some((fragment.cell.computer.INTERNAL_HEADER, "1"))
+    } else if path.starts_with("wipe/") {
+        .Some((fragment.cell.wipe.WIPE_HEADER, "1"))
+    } else if path.starts_with("vault/") {
+        .Some((fragment.cell.vault.VAULT_HEADER, "1"))
+    } else if path.starts_with("index/") || path.starts_with("migrations/") || path.starts_with("door/") || path.starts_with("finite/") {
+        // a search index is called by its fragment's supervisor alone:
+        // the router never names one; the move's object is the router's
+        // alone (its routes check who asks before they call it); a SimpleX
+        // door is called by the platform alone (cell/door.mjs); an agent's
+        // runtime object by its agent fragment alone (runs_on.rs, ended.rs)
+        .None
+    } else {
+        fail fragment.cell.error.CellError.host("$path is not an internal route")
+    }
+}
+
+/// A call into a platform object from inside the platform: `path`
+/// (`call/job/advance`, `computer/view`, `index/search`), with a JSON
+/// body, marked as that route expects.
+pub fn internal_request(path: str, body: str) -> worker.Request needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let headers = worker.Headers.new()
+    headers.set("content-type", "application/json") catch { e => fail e.cell() }
+    if marker(path)? is .Some((header, value)) {
+        headers.set(header, value) catch { e => fail e.cell() }
+    }
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Post)
+    init.with_headers(headers)
+    init.with_body(.Some(worker.JsValue.from_str(body)))
+    worker.Request.new_with_init("https://fragment.internal/$path", init) catch { e => fail e.cell() }
+}
+
+/// `internal_request`, its body a stream (or none) and its `headers` the
+/// caller's: a SimpleX door's import, a computer's handover answer passed
+/// on (simplex_move.rs), always through a stream of its own
+/// (`js::passed_on`, Cloudflare's reorder).
+pub fn internal_stream(path: str, method: worker.Method, headers: [(str, str)], body: Option<worker.ReadableStream>) -> worker.Request needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = body.map({ move b => fragment.cell.js.passed_on(b).raw() })
+    let h = worker.Headers.new()
+    for (k, v) in headers {
+        h.set(k, v) catch { e => fail e.cell() }
+    }
+    if marker(path)? is .Some((header, value)) {
+        h.set(header, value) catch { e => fail e.cell() }
+    }
+    let init = worker.RequestInit.new()
+    init.with_method(method)
+    init.with_headers(h)
+    init.with_body(body)
+    worker.Request.new_with_init("https://fragment.internal/$path", init) catch { e => fail e.cell() }
+}
+
+/// Stamps a call into a platform object with this release
+/// (`release::HEADER`).
+priv fn stamp(req: worker.Request, env: worker.Env) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // its release alone (`config::Release`), not the cell's whole `Config`:
+    // an object's own module calls out too, and carries no `Config`
+    let ours = fragment.cell.config.Release.from_env(env)
+    req.headers().set(fragment.core.release.HEADER, ours.deploy_id) catch { e => fail e.cell() }
+
+}
+
+/// The object's side, the first thing every platform object's `fetch`
+/// does: a call from a release other than `own` (its deployment's
+/// `FRAGMENT_DEPLOY_ID`, or the Registry's test stand-in, `skewFor`), or
+/// naming none, is answered here, 503 `deploying` marked as this refusal
+/// (`release::REFUSED`), before anything is read or done; `None` admits it.
+pub fn refused(req: worker.Request, own: str) -> Option<worker.Response> needs { worker.Host } fails { base.Oops } {
+    let caller = req.headers().get(fragment.core.release.HEADER)?
+    let .Err(skew) = try fragment.core.release.admit(caller, own) else { return .None }
+    // its route's first segment, never its path (a site's file is a
+    // person's: FIN-1108)
+    let path = req.path()
+    let route = (seq.first(base.cut_start(path, "/").split("/")) ?? "")
+    worker.console_log(shape.text(js.obj([
+        ("event", js.text("release.refused")),
+        ("caller", shape.of(skew.caller)),
+        ("callee", shape.of(skew.callee)),
+        ("route", shape.of(route)),
+    ])))
+    let resp = fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Deploying, skew.message()).response()?
+    resp.headers_mut().set(fragment.core.release.REFUSED, own)?
+    .Some(resp)
+}
+
+/// What one call into an object came to: its answer, or its refusal of
+/// this release (which did nothing), and the release it runs.
+priv enum Sent {
+    Answered(worker.Response),
+    Refused(fragment.cell.error.CellError, str),
+}
+
+priv fn sent(env: worker.Env, binding: str, name: str, req: worker.Request) -> Sent needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let ns = r#namespace(env, binding)?
+    let stub = ns.get_by_name(name) catch { e => fail e.cell() }
+    sent_to(env, binding, name, stub, req)?
+}
+
+/// The objects of `binding`, reached here alone (xtask guards.rs).
+priv fn r#namespace(env: worker.Env, binding: str) -> worker.ObjectNamespace needs { worker.Host } fails { fragment.cell.error.CellError } {
+    env.durable_object(binding) catch { e => fail e.cell() }
+}
+
+/// `sent`, to the object `stub` is (`name` says which, in a refusal's words).
+priv fn sent_to(env: worker.Env, binding: str, name: str, stub: worker.Stub, req: worker.Request) -> Sent needs { worker.Host } fails { fragment.cell.error.CellError } {
+    stamp(req, env)?
+    // a runtime that would not run the object now (Cloudflare's overload, a
+    // self-hosted box with no room left for it) ran nothing: its caller
+    // hears a busy server, to try again shortly, never a failure of ours
+    // (FIN-1237)
+    let resp = stub.fetch_with_request(req) catch { e => {
+        let thrown = "$e"
+        fail match fragment.core.public_error.thrown(thrown) {
+            .NodeFull => {
+                worker.console_log(shape.text(js.obj([("event", js.text("object.overloaded")), ("binding", shape.of(binding)), ("thrown", shape.of(thrown))])))
+                fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NodeFull, fragment.core.public_error.BUSY)
+            }
+            _ => fragment.cell.error.CellError.host(thrown),
+        }
+    } }
+    // an app's answer passed through with the mark would only be its own
+    // request's refusal, as `serve::REFUSAL`'s would
+    let .Some(theirs) = (resp.headers().get(fragment.core.release.REFUSED) catch { e => fail e.cell() }).filter({ _ => resp.status_code() == 503 }) else {
+        return Sent.Answered(resp)
+    }
+    let message = match (try fragment.cell.read_json<fragment.proto.ErrorBody>(resp)) {
+        .Ok(b) if b.error == fragment.proto.ErrorCode.Deploying => b.message,
+        _ => "$binding $name runs another release: a deploy is going out; try again in a few seconds",
+    }
+    let error = fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Deploying, message)
+    Sent.Refused(error.by_release(theirs), theirs)
+}
+
+/// One call into the Durable Object `name` of `binding` (the only way the
+/// cell calls one), stamped with this release: its answer, whatever it
+/// is, or `deploying` when the object runs another release and refused it.
+/// Asked once: for a request that cannot be made again (a body streamed
+/// through, a socket's upgrade), or whose caller retries on its own.
+pub fn send(env: worker.Env, binding: str, name: str, req: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match sent(env, binding, name, req)? {
+        .Answered(resp) => resp,
+        .Refused(e, _) => fail e,
+    }
+}
+
+/// `send`, asked again while the object refuses this release (it did
+/// nothing, so asking again is safe, however the call acts), after
+/// `release::again_after_ms`'s waits: at most `release::ASKS` asks, then
+/// `deploying`. `make` makes each ask's request. Only the object's own
+/// refusal is asked again: a `deploying` it answers from a call of its
+/// own is its answer, as it may have acted before that call.
+pub fn send_again(env: worker.Env, binding: str, name: str, make: () -> Result<worker.Request, fragment.cell.error.CellError> from {}) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // bounded: `again_after_ms` is `None` past `release::ASKS` refusals
+    let refused = 0u64
+    loop {
+        refused += 1
+        let e = match sent(env, binding, name, make()?)? {
+            .Answered(resp) => return resp,
+            .Refused(e, _) => e,
+        }
+        match fragment.core.release.again_after_ms(refused) {
+            .Some(ms) => worker.sleep_ms(ms),
+            .None => fail e,
+        }
+    }
+    base.broken("the asks are bounded")
+}
+
+/// A call into a platform object from inside the platform, as a type:
+/// `PATH` names its route (as the object reads it: `/call/…`,
+/// `/computer/…`, `/index`), the implementing type is its body, and
+/// `Answer` is what a 200 carries. Each object's calls are defined once,
+/// beside it (fragment/calls.rs, principal/calls.rs): its callers ask
+/// with them (`call`, or `pass` for an answer passed on unread), and the
+/// object decodes the same body (`decode`) and answers the same type
+/// (`reply`), so the two ends agree at compile time. The Registry's and the
+/// ledger's calls are the same idea, each still a trait of its own.
+pub trait Call<A> {
+    fn path(_c: Self) -> str
+}
+
+/// Whether `path` begins with `prefix`, at compile time: each object's
+/// asker holds its calls to that object's own routes (`fragment::call`
+/// to `/call/…`), so a call of another object's cannot compile against it.
+pub fn routed_under(path: str, prefix: str) -> bool {
+    let (path, prefix) = (base.bytes(path), base.bytes(prefix))
+    if path.len() < prefix.len() {
+        return false
+    }
+    let i = 0
+    while i < prefix.len() {
+        if path[i] != prefix[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+/// Asks the object `name` of `binding` `call`: its answer, read as the
+/// call's type, or its refusal as it named it. Asked again while it refuses
+/// this release (`send_again`). Not an `async fn`: one future type
+/// (`answered`'s) is the round trip of every call, and only writing the
+/// body and reading the answer are the call's own, so a call type costs the
+/// Wasm its encoder and its answer's decoder, never a state machine of its
+/// own (an `async fn` per call type cost about 400 B each).
+pub fn call<A: shape.Serde, C: Call<A> + shape.Serde>(env: worker.Env, binding: str, name: str, call: C) -> A needs { worker.Host } fails { fragment.cell.error.CellError } {
+    call_as<A, A, C>(env, binding, name, call)?
+}
+
+/// `call`, its answer read as `A`: the few fields of it a caller reads
+/// (so no decoder of a whole answer it never reads, a computer's view,
+/// comes into the cell), or, as a `Value`, a whole answer kept as it came.
+pub fn call_as<Few: shape.Serde, A, C: Call<A> + shape.Serde>(env: worker.Env, binding: str, name: str, call: C) -> Few needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let path = fragment.cell.routed.Call.path(call)
+    decoded<Few>(answered(env, binding, name, path, shape.text(call))?, binding, name, path)?
+}
+
+/// `call`'s answer as its bytes, unread: for a caller that passes it on
+/// as it came (a computer's view, to its guest), or reads nothing of it.
+pub fn call_bytes<A, C: Call<A> + shape.Serde>(env: worker.Env, binding: str, name: str, call: C) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    answered(env, binding, name, fragment.cell.routed.Call.path(call), shape.text(call))?
+}
+
+/// Every typed call's round trip: its 200's bytes, or its refusal.
+priv fn answered(env: worker.Env, binding: str, name: str, path: str, body: str) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    object_answer(env, binding, name, base.cut_start(path, "/"), body)?
+}
+
+/// An answer's bytes read as `A`: one that does not read is a host fault.
+priv fn decoded<A: shape.Serde>(bytes: [u8], binding: str, name: str, path: str) -> A fails { fragment.cell.error.CellError } {
+    shape.decode_bytes<A>(bytes) catch { e => fail fragment.cell.error.CellError.host("$binding $name's answer to $path: ${js.says(e)}") }
+}
+
+/// `call`, its answer passed on as the object made it, unread: its status,
+/// headers and body. Not an `async fn`: one future type (`passed`'s)
+/// serves every call.
+pub fn pass<A, C: Call<A> + shape.Serde>(env: worker.Env, binding: str, name: str, call: C) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    passed(env, binding, name, fragment.cell.routed.Call.path(call), shape.text(call))?
+}
+
+priv fn passed(env: worker.Env, binding: str, name: str, path: str, body: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let route = base.cut_start(path, "/")
+    send_again(env, binding, name, { => try internal_request(route, body) })?
+}
+
+
+/// A call's body as the object decodes it: one it cannot is the caller's fault.
+pub fn decode<C: shape.Serde>(path: str, body: [u8]) -> C fails { fragment.cell.error.CellError } {
+    shape.decode_bytes<C>(body) catch { e => fail fragment.cell.error.CellError.invalid("$path: ${js.says(e)}") }
+}
+
+/// A call's answer, as its type says: a route cannot answer what its
+/// callers do not decode.
+pub fn reply<A: shape.Serde>(answer: A) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.json_response.json_answer(answer)?
+}
+
+/// The internal call `path` with a JSON `body` on the Durable Object
+/// `name` of `binding`: its answer, read from its bytes once as `T`, or its
+/// refusal as it named it (`refusal`).
+pub fn ask_object<T: shape.Serde, B: shape.Serde>(env: worker.Env, binding: str, name: str, path: str, body: B) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let bytes = ask_bytes(env, binding, name, path, body)?
+    shape.decode_bytes<T>(bytes) catch { e => fail fragment.cell.error.CellError.host("$binding $name's answer to $path: ${js.says(e)}") }
+}
+
+/// `ask_object`'s answer as its bytes, unread: for a caller that passes it
+/// on as it came (the router, a person's Vault's answer to them).
+pub fn ask_bytes<B: shape.Serde>(env: worker.Env, binding: str, name: str, path: str, body: B) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    object_answer(env, binding, name, path, shape.text(body))?
+}
+
+/// `ask_object`'s round trip, one copy for every answer's type: its 200's
+/// bytes, or its refusal. The move's router (migrations.rs) asks with a
+/// body already text, and passes its answers on unread.
+pub fn object_answer(env: worker.Env, binding: str, name: str, path: str, body: str) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let resp = send_again(env, binding, name, { => try internal_request(path, body) })?
+    let status = resp.status_code()
+    let bytes = resp.bytes() catch { e => fail e.cell() }
+    if status == 200 {
+        return bytes
+    }
+    fail refusal(bytes, { => "$binding $name answered $status to $path" })
+}
+
+/// A refusal another object (or a fragment's handler) answered, read from
+/// its bytes as `CellError::response` wrote it: its code, message, reason
+/// (FIN-352's, through a computer's door ticket) and wait (a paused shared
+/// key's: FIN-448); or, not one, a host failure saying who answered what.
+pub fn refusal(bytes: [u8], what: () -> str from {}) -> fragment.cell.error.CellError {
+    match (try shape.decode_bytes<fragment.proto.ErrorBody>(bytes)) {
+        .Ok(e) => fragment.cell.error.CellError.heard(e),
+        .Err(_) => fragment.cell.error.CellError.host(what()),
+    }
+}
+
+/// The path a deploy's probe of an object asks (`probed`, `objects`), with
+/// `PROBE_HEADER`: the router passes no client's header of that name
+/// (lib.rs `PASSED_HEADERS`), so only the Worker's own `/healthz/objects`
+/// meets an object's answer to it.
+priv const PROBE_PATH: str = "/__probe"
+priv const PROBE_HEADER: str = "x-fragment-probe"
+
+/// The probe object of each class `/healthz/objects` asks: the Registry,
+/// the deployment's one (the busiest object, held on its old code longest
+/// at a deploy), and an object of each other class named for the probe, a
+/// name no fragment, person or computer has (`__`). One that never existed
+/// is made by the probe, its schema's steps run and nothing more.
+priv const PROBED: [(str, str, str); 10] = [
+    ("Registry", "REGISTRY", fragment.cell.registry.NAME),
+    ("Principal", "PRINCIPAL", "__probe"),
+    ("Ledger", "LEDGER", "__probe"),
+    ("Fragment", "FRAGMENT", "__probe"),
+    ("Computer", "COMPUTER", "__probe"),
+    ("SearchIndex", "SEARCH_INDEX", "__probe"),
+    ("Vault", "VAULT", "__probe"),
+    // one object, the move's (migrations.rs): its own name, as the registry's
+    ("Migrations", "MIGRATIONS", fragment.cell.migrations.NAME),
+    // a SimpleX door's (cell/door.mjs): JavaScript, its own release check
+    ("SimplexDoor", "SIMPLEX_DOOR", "__probe"),
+    // an agent's runtime object on the platform (finite_agent.rs)
+    ("FiniteAgent", "FINITE_AGENT", "__probe"),
+]
+
+/// An object's answer to a deploy's probe, the second thing its `fetch`
+/// does, right after its release check (`refused`): its schema ready
+/// (200), or the refusal every call of its gets (`schema_refused`).
+/// `None` for any other call, which goes on as before.
+pub fn probed(req: worker.Request, schema: fragment.cell.schema.Schema) -> Option<worker.Response> needs { worker.Host } fails { base.Oops } {
+    if req.path() != PROBE_PATH || !req.headers().has(PROBE_HEADER)? {
+        return .None
+    }
+    match (try schema.ready()) {
+        .Ok(()) => .Some(worker.Response.from_json(js.obj([("ready", js.yes(true))]))?),
+        .Err(e) => .Some(e.response()?),
+    }
+}
+
+/// The request a deploy's probe of an object asks (`probed`).
+priv fn probe_request() -> worker.Request needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let headers = worker.Headers.new()
+    headers.set(PROBE_HEADER, "1") catch { e => fail e.cell() }
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Get)
+    init.with_headers(headers)
+    worker.Request.new_with_init("https://probe.internal$PROBE_PATH", init) catch { e => fail e.cell() }
+}
+
+/// The object an operator wakes (`wake`), by the id Cloudflare lists it
+/// under: 64 lowercase hex digits.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Wake {
+    priv id: str,
+}
+
+/// An operator's wake of one platform object (`POST /api/admin/objects/
+/// {class}/wake`; docs/api.md, Operators): it starts as any call starts
+/// it, its schema made current (an object made before versions adopted at
+/// step 1, or refused), and answers as a deploy's probe does (`probed`):
+/// `{class, id, ready: true}`, or its refusal (`schema_refused`, naming
+/// it and why; `deploying` from another release). Asked again, it answers the
+/// same and runs nothing. It exists for the objects no call has started
+/// since versions came (docs/technical-debt-ledger.md), and goes with them.
+pub fn wake(env: worker.Env, class: str, pair2: Wake) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let Wake { id } = pair2
+    let .Some((class, binding, _)) = seq.find(PROBED, { pair => let (c, _, _) = pair; std.text.eq_ignore_ascii_case(c, class) }) else {
+        let classes: Vec<str> = seq.map(PROBED, { pair => pair.0.clone() })
+        fail fragment.cell.error.CellError.invalid("no class ${base.quoted(class)}: one of ${std.text.join(classes, ", ")}")
+    }
+    if id.len() != 64 || !base.bytes(id).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }) {
+        fail fragment.cell.error.CellError.invalid("an object's id is 64 lowercase hex digits")
+    }
+    // Cloudflare refuses an id of another namespace (another class, another
+    // account's) here, before any object is made
+    let ns = r#namespace(env, binding)?
+    let id = ns.id_from_string(id) catch { _ => fail fragment.cell.error.CellError.invalid("$id is no $class object's id") }
+    let named = "$id"
+    let stub = id.get_stub() catch { e => fail e.cell() }
+    let said = sent_to(env, binding, named, stub, probe_request()?)?
+    match move said {
+        .Answered(resp) if resp.status_code() == 200 => js.obj([("class", shape.of(class)), ("id", shape.of(named)), ("ready", js.yes(true))]),
+        .Answered(resp) => {
+            let status = resp.status_code()
+            match (try fragment.cell.read_json<fragment.proto.ErrorBody>(resp)) {
+                .Ok(b) => fail fragment.cell.error.CellError.new(b.error, b.message),
+                .Err(_) => fail fragment.cell.error.CellError.host("$class $named answered its wake $status"),
+            }
+        }
+        .Refused(e, _) => fail e.clone(),
+    }
+}
+
+/// A deploy's probe of the object `name` of `binding`: what it answered.
+priv fn probe(env: worker.Env, binding: str, name: str) -> Sent needs { worker.Host } fails { fragment.cell.error.CellError } {
+    sent(env, binding, name, probe_request()?)?
+}
+
+/// `GET /healthz/objects` (docs/api.md, Health): this Worker's release,
+/// and what each class's probe object (`PROBED`) answered it, asked once
+/// each, at once: `{"release", "objects": {<class>: {"release"} |
+/// {"refusedBy"} | {"error"}}}`, 200 when every one admitted this release
+/// with its schema ready, else 503. A deploy asks it until it is 200
+/// (xtask/src/deploy.rs). Anyone may: each answer is a release, which
+/// every answer of the platform names already (`x-fragment-deploy`), and
+/// each ask is answered before anything else an object does, as cheaply as
+/// the refusal any call of another release gets.
+pub fn objects(env: worker.Env, cfg: fragment.cell.config.Config) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let answers = worker.join_all(PROBED, { pair => try probe(env, pair.1, pair.2) })
+    let objects = sorted.Map.new()
+    let all = true
+    for ((class, _, _), answer) in seq.zip(PROBED, answers) {
+        let said = match answer {
+            .Ok(.Answered(resp)) if resp.status_code() == 200 => js.obj([("release", shape.of(cfg.deploy_id))]),
+            .Ok(.Answered(resp)) => {
+                let status = resp.status_code()
+                let v: std.json.Value = (fragment.cell.read_json(resp) ?? std.json.Value.Null)
+                js.obj([("error", shape.of("$status ${(js.at(v, "error").as_str() ?? "?")}: ${(js.at(v, "message").as_str() ?? "")}"))])
+            }
+            .Ok(.Refused(_, theirs)) => js.obj([("refusedBy", shape.of(theirs))]),
+            .Err(e) => js.obj([("error", shape.of(e.message()))]),
+        }
+        all = all && !js.at(said, "release").is_null()
+        objects.insert("$class", said)
+    }
+    let body = js.obj([("release", shape.of(cfg.deploy_id)), ("objects", shape.of(objects))])
+    (worker.Response.from_json(body) catch { e => fail e.cell() }).with_status(if all { 200 } else { 503 })
+}
+
+/// `internal_request` for `entry.mjs` (the job driver's and the `Files`
+/// and `Search` capabilities' calls, and a computer's reports to itself),
+/// stamped with the release of `env` (the caller's), so the JavaScript
+/// names no header. A class with a static method, because worker-build
+/// exports classes by name and a free function only as a method of the
+/// Worker's entrypoint.
+// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
+pub struct InternalRoute {}
+
+pub fn InternalRoute.request(env: worker.JsValue, path: str, body: str) -> worker.JsValue needs { worker.Host } fails { worker.JsValue } {
+    let req = internal_request(path, body) catch { e => fail worker.JsValue.from_str(e.message()) }
+    stamp(req, worker.Env.at(env)) catch { e => fail worker.JsValue.from_str(e.message()) }
+    // the handle, not JavaScript's `Request.clone()` (which tees the body)
+    req.raw()
+}
+
+/// What a refusal the fragment answered (`headers`, `body`) says to
+/// the app's own code, for its `Files` and `Search` capabilities
+/// (`error::app_said`): the platform's own failure as a fixed sentence
+/// and a reference, else nothing, and the app reads its body's own.
+/// The JavaScript names no header here either.
+pub fn InternalRoute.refused(headers: worker.JsValue, body: str) -> Option<str> needs { worker.Host } {
+    let mark = base.flat((try worker.Headers.at(headers).get(fragment.cell.error.PLATFORM_REFUSAL)).ok())
+    fragment.cell.error.app_said(mark, body)
+}

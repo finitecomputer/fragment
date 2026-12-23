@@ -1,0 +1,198 @@
+/// An org's ledger (docs/cloudflare-v1.md, decisions 66 to 68): credit
+/// an operator gave it (orgs pay out of band: Paul, 2026-10-30), which pays
+/// for the fragments it owns: their hosting, storage and AI steps. It has
+/// none of a person's plan, seat, included credit or overdraft, and pays
+/// for no agent's turn and no computer: a person's agents bill that
+/// person, in an org's fragment too (decision 67).
+///
+/// Its overdraft is zero: at a balance of zero its fragments are
+/// read-only until credit arrives. An operator sets its monthly budget,
+/// zero until they do; once its fragments' charges this month
+/// reach it, their AI steps stop until a larger one or the next month
+/// (hosting is still metered: a budget stops what starts, as a cap does).
+/// Every AI step in its fragments meets the fragment's cap as well: an
+/// org's fragment has no owner who passes it (decision 68).
+///
+/// The machine is a person's: grants, meters, caps and the store are
+/// shared. Its terms (`OrgTerms`) are never in the head: that it is an
+/// org's is its ledger's name, which never changes, and its budget is a row
+/// of its own, so a release rolled back to one that knows no org, which
+/// reads and rewrites the head on its sweep, loses neither.
+namespace fragment.core.ledger.org
+
+/// An org's ledger is named `org:<id>`; a person's, by their identity.
+pub const ORG_LEDGER_PREFIX: str = "org:"
+/// A monthly budget: more is a typo.
+pub const BUDGET_MAX: i64 = 100_000 * fragment.core.price.limits.USD
+
+/// Why a budget's body is refused, whatever its ledger holds (the router
+/// asks first, as for a grant: `grant_invalid`).
+pub fn budget_invalid(c: fragment.proto.ledger.OrgBudget) -> Option<fragment.core.ledger.Refused> {
+    (if (!((c.micros) >= 0 && (c.micros) <= BUDGET_MAX)) { .Some(fragment.core.ledger.invalid(fragment.core.ledger.Invalid.Amount)) } else { .None })
+}
+
+/// Who pays, as their ledger is named (`name`, `parse`).
+@derive(Eq)
+pub enum Payer {
+    /// A person, by their identity (an npub).
+    Person(str),
+    /// An org, by its id (`org-` and 16 hex).
+    Org(str),
+}
+
+/// Its ledger's name: the person's identity, or `org:<id>`.
+pub fn Payer.name(me: Payer) -> str {
+    match me {
+        .Person(id) => id.clone(),
+        .Org(id) => "$ORG_LEDGER_PREFIX$id",
+    }
+}
+
+/// The payer a ledger's name names, when it is a valid one.
+pub fn Payer.parse(name: str) -> Option<Payer> {
+    match (try name.strip_prefix(ORG_LEDGER_PREFIX)).ok() {
+        .Some(id) => (if fragment.core.org.valid_org_id(id) { .Some(Payer.Org(id.clone())) } else { .None }),
+        .None => (if fragment.core.npub.is_identity(name) { .Some(Payer.Person(name.clone())) } else { .None }),
+    }
+}
+
+/// An org's terms beside its money, kept apart from the head.
+@derive(Copy, Eq, Default)
+pub struct OrgTerms {
+    /// What its fragments may be charged a month before their AI steps
+    /// stop: zero until an operator sets one.
+    priv budget: i64,
+}
+
+/// Its terms as kept: the budget's row (none: zero), held to today's
+/// limit (a budget set under a larger one is read as the limit, never
+/// a panic on every call).
+pub fn OrgTerms.of(budget: i64) -> OrgTerms {
+    OrgTerms { budget: std.num.clamp(budget, 0, BUDGET_MAX) }
+}
+
+pub fn OrgTerms.budget(me: OrgTerms) -> i64 {
+    me.budget
+}
+
+/// `Ledger::may_spend` on an org's ledger, its gate passed: an AI step
+/// meets the budget, then its fragment's cap, whoever starts it.
+pub fn OrgTerms.may_spend(me: OrgTerms, ledger: fragment.core.ledger.Ledger, spend: fragment.core.ledger.Spend, within: Option<str>, now_ms: i64) needs { fragment.core.ledger.Store } fails { fragment.core.ledger.Refused } {
+    if spend != fragment.core.ledger.Spend.AiStep {
+        return
+    }
+    let spent = fragment.core.ledger.Store.month_spent(ledger.money_at(now_ms).month)
+    if spent >= me.budget {
+        fail fragment.core.ledger.Refused.BudgetReached { budget: me.budget, spent }
+    }
+    match within {
+        .Some(f) => ledger.fragment_open(f, now_ms)?,
+        .None => {},
+    }
+}
+
+/// An org's standing: its money's, as a person's with an active seat (it
+/// is never a guest's, and agents are none of its).
+pub fn standing(money: fragment.core.ledger.Money) -> fragment.proto.ledger.Standing {
+    if money.read_only {
+        fragment.proto.ledger.Standing.ReadOnly { why: fragment.proto.ledger.Why.Overdrawn }
+    } else if money.balance() > 0 {
+        fragment.proto.ledger.Standing.Ok
+    } else {
+        fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit }
+    }
+}
+
+/// Whether `spend` may start on an org's money: never an agent's turn or
+/// a computer's wake (decision 67).
+pub fn gate(money: fragment.core.ledger.Money, spend: fragment.core.ledger.Spend) fails { fragment.core.ledger.Refused } {
+    match spend {
+        .AgentTurn | .Wake => fail fragment.core.ledger.Refused.PersonsOnly,
+        .AiStep | .Write | .Create => fragment.core.ledger.allowed(standing(money), spend)?,
+    }
+}
+
+/// Whether a meter row is one an org pays: a fragment's, with no agent,
+/// no computer and no awake time.
+pub fn orgs_row(row: fragment.core.ledger.MeterRow) -> bool {
+    row.fragment.is_some() && row.agent.is_none() && row.computer.is_none() && !(row.usage is .Awake { .. })
+}
+
+/// An org's money: a guest's plan that never changes, no seat order, no
+/// overdraft, and nothing included.
+pub fn assert_valid(money: fragment.core.ledger.Money) {
+    assert money.plan == fragment.proto.ledger.Plan.Guest // an org has no plan
+    assert money.seat_seq == 0 // an org has no seat
+    assert money.overdraft == 0 // an org's overdraft is zero
+    assert money.totals.included == 0 // an org's credit is never included
+}
+
+/// A new org's ledger: no credit, so read-only until some arrives, and
+/// a budget of zero.
+pub fn fragment.core.ledger.Ledger.new_org(now_ms: i64) -> fragment.core.ledger.Ledger {
+    let ledger = fragment.core.ledger.Ledger.new(now_ms)
+    ledger.money.overdraft = 0
+    ledger.money.latch()
+    ledger.bind_org(OrgTerms.default())
+    ledger
+}
+
+/// A head read back as an org's (its ledger's name says so), with its
+/// terms as kept: its money must be an org's, never a person's.
+pub fn fragment.core.ledger.Ledger.bind_org(mut me: fragment.core.ledger.Ledger, terms: OrgTerms) {
+    me.org = .Some(terms)
+    me.assert_valid()
+}
+
+/// Whether this is an org's ledger.
+pub fn fragment.core.ledger.Ledger.is_org(me: fragment.core.ledger.Ledger) -> bool {
+    me.org.is_some()
+}
+
+/// Its terms, to keep beside the head (none: a person's).
+pub fn fragment.core.ledger.Ledger.org_terms(me: fragment.core.ledger.Ledger) -> Option<OrgTerms> {
+    me.org
+}
+
+pub fn fragment.core.ledger.Ledger.persons_only(me: fragment.core.ledger.Ledger) fails { fragment.core.ledger.Refused } {
+    match me.org {
+        .Some(_) => fail fragment.core.ledger.Refused.PersonsOnly,
+        .None => {},
+    }
+}
+
+/// An org's monthly budget, from an operator.
+pub fn fragment.core.ledger.Ledger.set_budget(mut me: fragment.core.ledger.Ledger, c: fragment.proto.ledger.OrgBudget, now_ms: i64) needs { fragment.core.ledger.Store } fails { fragment.core.ledger.Refused } {
+    if me.org.is_none() {
+        fail fragment.core.ledger.Refused.OrgsOnly
+    }
+    me.roll(now_ms)
+    let command = fragment.core.ledger.Command.OrgBudget(c.clone())
+    if !fragment.core.ledger.Ledger.admit(c.id, command)? {
+        return
+    }
+    if budget_invalid(c) is .Some(why) {
+        fail why
+    }
+    me.org = .Some(OrgTerms.of(c.micros))
+    me.done(c.id, move command, now_ms)
+
+}
+
+/// An org's ledger now.
+pub fn fragment.core.ledger.Ledger.org_status(me: fragment.core.ledger.Ledger, org: str, now_ms: i64, book: fragment.core.price.book.PriceBook) -> fragment.proto.ledger.OrgLedgerStatus needs { fragment.core.ledger.Store } fails { fragment.core.ledger.Refused } {
+    let terms = (me.org ?? fail fragment.core.ledger.Refused.OrgsOnly)
+    let personal = me.status(now_ms, book)
+    let money = me.money_at(now_ms)
+    fragment.proto.ledger.OrgLedgerStatus {
+        org: org.clone(),
+        month: personal.month,
+        balance_micros: money.balance(),
+        budget_micros: terms.budget,
+        spent_micros: fragment.core.ledger.Store.month_spent(money.month),
+        standing: standing(money),
+        price_book: book.version,
+        fragments: personal.fragments,
+    }
+}
+

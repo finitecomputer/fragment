@@ -1,0 +1,69 @@
+namespace fragment.xtask.eval_sinks
+
+/// Every refused use in `text`, a Blood file of the cell's: line and name.
+priv fn in_blood(text: str) -> Vec<(u64, str)> {
+    hits(File { path: "blood/cell/x.blood", lang: Lang.Blood, text: "$text" }).map({ h => (h.line, h.name.clone()) })
+}
+
+/// Goal: what the rules refuse in Rust they refuse in Blood, in its code,
+/// in the code of a string's interpolation, and in the JavaScript a string
+/// carries, whole or in pieces around an interpolation.
+test "a planted eval in blood is found at its line" {
+    for (text, line, name) in [
+        ("fn f() {\n    cdp.call(\"Runtime.evaluate\")\n}\n", 2u64, "Runtime.evaluate"),
+        ("let a = \"Debugger.enable\"\n", 1, "Debugger."),
+        ("page.evaluate(script)?\n", 1, ".evaluate("),
+        ("let v = js.eval(source)?\n", 1, "eval"),
+        ("let g = JsValue.global(\"eval\")\n", 1, "eval"),
+        ("let f = worker.JsValue.construct(\"Function\", [body])?\n", 1, "js_sys::Function"),
+        ("let v = v.call(\"eval\", [body])?\n", 1, "eval"),
+        // in an interpolation, and after one
+        ("let s = \"a $${v.eval(\"b\")} c\"\n", 1, "eval"),
+        ("let s = \"a $${\"}\"} c\"\nlet v = x.eval(s)\n", 2, "eval"),
+        ("let s = \"a $${{ x => \"$$x\" }} c\"\nlet v = x.eval(s)\n", 2, "eval"),
+        // the JavaScript a string carries
+        ("const PAGE: str = r#\"<script>\n  setTimeout(\"go()\", 1);\n</script>\"#\n", 2, "setTimeout"),
+        ("let page = \"<script>eval(\\\"$$body\\\")</script>\"\n", 1, "eval"),
+        ("let page = \"<script>const a = $${js}; eval(a)</script>\"\n", 1, "eval"),
+        ("let page = b\"<script>new Function(a)</script>\"\n", 1, "Function("),
+        // JavaScript's own template, its dollar written twice as Blood has it
+        ("let js = \"await import(`./$$$${name}.js`)\"\n", 1, "import("),
+        // a quote that is a character opens no string
+        ("if c == '\"' { v.eval(s) }\n", 1, "eval"),
+    ] {
+        assert in_blood(text) == [(line, name.clone())] // {text}
+    }
+}
+
+test "look alikes in blood pass" {
+    for text in [
+        "/// never Runtime.evaluate, nor eval(\n// Debugger.enable\nfn evaluate_rule(x: str) -> str { x }\n",
+        "let kept = \"Runtime.exceptionThrown\"; let k = rule.evaluate_all(x)\n",
+        "let f = v.get(\"evaluated\")?; let g = JsValue.global(\"Functions\")\n",
+        "let say = \"retrieval and medieval, $${n} of $${m.len()} https://a//b\"\n",
+        "let price = \"$$$$5 of $$total\"; let q = '\\''; let r = r#region\n",
+    ] {
+        assert in_blood(text) == [] // {text}
+    }
+}
+
+/// Goal: once git tracks the tree each of its folders is read or named with
+/// why not; before that its lists ask for nothing.
+test "the blood tree is runtime code but for what is named" {
+    let read = ["blood/cell/share.blood", "blood/worker/js/serve.mjs", "blood/bridge/main.blood", "blood/new/lib.blood", "blood/cell/sidecar/a.blood", "blood/cell/side5x/a.mjs"]
+    let left = [
+        "blood/cell/share_tests.blood", "blood/worker/test/worker.test.mjs", "blood/cell_registry/side/side.mjs", "blood/cell/side5/side.mjs", "blood/bridge/tests/docker_tests.blood",
+        "blood/fragments/applib/side_by_side.mjs",
+        "blood/e2e/browser.blood", "blood/xtask/main.blood", "blood/bench-search/main.blood", "blood/templates_embed_platform/bytes_0.blood", "blood/workspace.json",
+    ]
+    let found = select(seq.joined(seq.joined([CARDS], read), left))?
+    assert seq.map(found, { pair => pair.0.clone() }) == seq.joined([CARDS], read)
+    assert found[1].1 == Lang.Blood && found[2].1 == Lang.JavaScript
+
+    let every = seq.joined(seq.joined(RUNTIME, NOT_RUNTIME).map({ pair => "${pair.0}x" }), ["Cargo.toml"])
+    let blood = seq.joined(["blood/cell/share.blood"], seq.map(BLOOD_NOT_RUNTIME, { pair => "${pair.0}x" }))
+    placed(sorted.Set.of(every.clone()))?
+    placed(sorted.Set.of(seq.joined(every, blood)))?
+    let err = "${base.refusal((try placed(sorted.Set.of(seq.joined(every, ["blood/cell/share.blood"])))))}"
+    assert err.contains("eval_sinks names blood/xtask/") // a stale entry: {err}
+}

@@ -1,0 +1,71 @@
+namespace fragment.devstack.rows
+
+/// A checkout of this test's own, with one row.
+priv fn checkout(what: str) -> str needs { os.All } fails { os.Error } {
+    let root = paths.join(os.temp_dir(), "devstack-rows-$what-${os.pid()}")
+    let _ = try files.remove_dir_all(root)
+    files.create_dir_all(paths.join(root, DIR))?
+    let row = r#"// a comment, as a row's file has
+{ "name": "linear", "kind": "connection", "title": "Linear", "hosts": ["api.linear.app"],
+  "connection_oauth": { "authorize": "https://linear.app/oauth/authorize", "exchange": "https://api.linear.app/oauth/token", "access": { "write": { "scopes": ["write"] } } },
+  "scope_names": { "write": "Create and change issues" }, "env": ["LINEAR_OAUTH_ACCESS_TOKEN"] }"#
+    files.write_text(paths.join(paths.join(root, DIR), "linear.jsonc"), row)?
+    files.write_text(paths.join(paths.join(root, DIR), "misnamed.jsonc"), r#"{ "name": "other", "kind": "connection" }"#)?
+    root
+}
+
+/// A reference is its row with the deployment's facts beside it; a row
+/// written in place is kept; and the list keeps its order.
+test "a reference is its row with the deployments own beside it" {
+    provide { os.Host } {
+        let root = checkout("valid")?
+        let inline = js.obj([
+            ("name", js.text("x")),
+            ("kind", js.text("operator")),
+            ("hosts", js.list([js.text("api.x.com")])),
+            ("key", js.text("fragment-x-api-key")),
+        ])
+        let listed = [inline.clone(), js.obj([
+            ("row", js.text("linear")),
+            ("key", js.text("fragment-linear-oauth-secret")),
+            ("client_id", js.text("abc")),
+            ("note", js.text("Ours.")),
+            ("accounts_max", js.of(3i64)),
+        ])]
+        let rows = resolved(listed, root)?
+        assert rows[0] == inline // a row in place, as it was
+        let linear = rows[1]
+        assert (js.at(linear, "name"), js.at(linear, "key"), js.at(js.at(linear, "connection_oauth"), "client_id")) == (js.text("linear"), js.text("fragment-linear-oauth-secret"), js.text("abc"))
+        assert (js.at(linear, "note"), js.at(linear, "accounts_max"), js.at(linear, "title")) == (js.text("Ours."), js.of(3i64), js.text("Linear")) // its own fields over the file's, the file's kept
+        assert js.at(js.at(linear, "connection_oauth"), "exchange") == js.text("https://api.linear.app/oauth/token")
+        assert linear.get_view("row").is_none() && linear.get_view("client_id").is_none() // a row, as the catalog reads one: {linear}
+        // neither fact: offered without its browser-bound connect
+        let bare = resolved([js.obj([("row", js.text("linear"))])], root)?
+        let bare = bare[0]
+        assert bare.get_view("connection_oauth").is_none() && bare.get_view("key").is_none() && js.at(js.at(bare, "scope_names"), "write") == js.text("Create and change issues") // {bare}
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// What is refused, each naming the row: one of the two facts alone, a
+/// row that is no file, a name a path would read as more, a file named
+/// for another row, and a reference that renames its row.
+test "a reference that is not one is refused" {
+    provide { os.Host } {
+        let root = checkout("invalid")?
+        for (bad, why) in [
+            (js.obj([("row", js.text("linear")), ("key", js.text("k"))]), "or neither"),
+            (js.obj([("row", js.text("linear")), ("client_id", js.text("c"))]), "or neither"),
+            (js.obj([("row", js.text("nope"))]), "the row nope is"),
+            (js.obj([("row", js.text("../example"))]), "named by its file"),
+            (js.obj([("row", js.of(7i64))]), "named by its file"),
+            (js.obj([("row", js.text("misnamed"))]), "named as its file"),
+            (js.obj([("row", js.text("linear")), ("name", js.text("other"))]), "no other name"),
+            (js.obj([("row", js.text("linear")), ("kind", js.text("operator"))]), "no other kind"),
+        ] {
+            let refused = base.refusal((try resolved([bad.clone()], root)))
+            assert "$refused".contains(why) // {bad}: {refused:#}
+        }
+        let _ = try files.remove_dir_all(root)
+    }
+}

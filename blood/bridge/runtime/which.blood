@@ -1,0 +1,144 @@
+/// The runtimes a bridge can run, as one closed type. Rust's was a trait
+/// (`Runtime`) behind a `Box<dyn …>`; Blood has no trait objects, and a
+/// trait's method may use no service, so it is an enum: a new runtime is a
+/// variant here and an arm in each function below.
+namespace fragment.bridge.runtime
+
+/// An agent runtime the bridge drives.
+pub enum Runtime {
+    Script { it: fragment.bridge.runtime.script.Script },
+    Relay { it: fragment.bridge.runtime.relay.Relay },
+    Claude { it: fragment.bridge.runtime.claude.Claude },
+    Codex { it: fragment.bridge.runtime.codex.Codex },
+    Antigravity { it: fragment.bridge.runtime.antigravity.Antigravity },
+    Lent { it: Lent },
+}
+
+/// A runtime another task runs: a test's own, or one it puts round another.
+/// Its `run` hands its `RuntimeIo` over on `ios` and waits for `ended`.
+pub struct Lent {
+    pub name: str,
+    pub menu: Vec<MenuItem>,
+    pub hears: bool,
+    pub memory: Option<Memory>,
+    pub ios: chan.Queue<RuntimeIo>,
+    pub ended: chan.Queue<Result<(), RuntimeError>>,
+}
+
+/// Where a runtime keeps an agent's memory of its chats, by the agent's
+/// fragment (`Runtime.memory`): Rust's `Arc<dyn Fn(&str) -> PathBuf>`.
+@derive(Eq)
+pub enum Memory {
+    /// `dir/<agent>`.
+    In { dir: str },
+    /// Claude Code's project of the agent's working directory.
+    Claude { config_dir: str, work_dir: str },
+    /// Hermes' profile of the agent.
+    Relay { home: str },
+}
+
+pub fn Memory.at(m: Memory, agent: str) -> str {
+    match m {
+        .In { dir } => paths.join(dir, agent),
+        .Claude { config_dir, work_dir } => fragment.bridge.runtime.claude.project(config_dir, paths.join(work_dir, agent)),
+        .Relay { home } => fragment.bridge.runtime.relay.wire.profile_dir(home, agent),
+    }
+}
+
+/// Its name in the log and in `--runtime`.
+pub fn Runtime.name(me: Runtime) -> str {
+    match me {
+        .Script { .. } => "script",
+        .Relay { .. } => "relay",
+        .Claude { .. } => fragment.bridge.runtime.claude.NAME,
+        .Codex { .. } => fragment.bridge.runtime.codex.NAME,
+        .Antigravity { .. } => fragment.bridge.runtime.antigravity.NAME,
+        .Lent { it } => it.name.clone(),
+    }
+}
+
+/// The commands it takes from its agents' owners (none by default).
+pub fn Runtime.menu(me: Runtime) -> Vec<MenuItem> {
+    match me {
+        .Script { .. } => fragment.bridge.runtime.script.MENU.to_vec(),
+        .Relay { .. } => fragment.bridge.runtime.relay.menu.MENU.to_vec(),
+        // a new conversation, and Stop: Claude Code's commands
+        .Claude { .. } | .Codex { .. } | .Antigravity { .. } => fragment.bridge.runtime.claude.MENU.to_vec(),
+        .Lent { it } => it.menu.clone(),
+    }
+}
+
+/// It hears a voice memo given as an answer (`Command::Tell`'s and
+/// `Command::Answer`'s `voice`): it answers with what it hears in it,
+/// or, hearing nothing, keeps its question waiting (the relay's: Hermes
+/// transcribes it). One that does not (by default) takes the memo as
+/// its file's line, a written answer.
+pub fn Runtime.hears(me: Runtime) -> bool {
+    match me {
+        .Relay { .. } => true,
+        .Lent { it } => it.hears,
+        _ => false,
+    }
+}
+
+/// Where it keeps an agent's memory of its chats, by the agent's
+/// fragment: the bridge keeps what it last handed it in each chat there
+/// (crate::seen), so a rollback or a loss of that memory takes the
+/// marker too, and the turn after is told the chat. `None`: it keeps
+/// none, and is never told one.
+pub fn Runtime.memory(me: Runtime) -> Option<Memory> {
+    match me {
+        .Script { it } => it.memory(),
+        .Relay { it } => it.memory(),
+        .Claude { it } => it.memory(),
+        .Codex { it } => it.memory(),
+        .Antigravity { it } => it.memory(),
+        .Lent { it } => it.memory.clone(),
+    }
+}
+
+/// Runs until `shutdown` turns true (then returns promptly: the whole
+/// bridge has `limits::SHUTDOWN_MS_MAX`), or fails for good.
+pub fn Runtime.run(move me: Runtime, move io: RuntimeIo) needs { bridge.All } fails { RuntimeError } {
+    match move me {
+        .Script { it } => it.run(io)?,
+        .Relay { it } => it.run(io)?,
+        .Claude { it } => it.run(io)?,
+        .Codex { it } => it.run(io)?,
+        .Antigravity { it } => it.run(io)?,
+        .Lent { it } => it.run(io)?,
+    }
+}
+
+priv fn Lent.run(move me: Lent, move io: RuntimeIo) needs { bridge.All } fails { RuntimeError } {
+    let Lent { ios, ended, .. } = move me
+    // its task is gone, and so is the turn it would have run
+    if ios.put(move io) is .Some(back) { back.free() }
+    let r = ended.recv()
+    ios.close()
+    ended.close()
+    ios.free_with({ move io => io.free() })
+    ended.free()
+    if r is .Some(.Err(e)) { fail e.clone() }
+}
+
+/// One that never ran, let go (Rust drops it).
+pub fn Runtime.free(move me: Runtime) needs { bridge.All } {
+    match move me {
+        .Lent { it } => {
+            let Lent { ios, ended, .. } = move it
+            ios.close()
+            ended.close()
+            ios.free_with({ move io => io.free() })
+            ended.free()
+        }
+        .Script { it } => { let _ = it }
+        .Relay { it } => {
+            let fragment.bridge.runtime.relay.Relay { listener, .. } = move it
+            listener.close()
+        }
+        .Claude { it } => { let _ = it }
+        .Codex { it } => { let _ = it }
+        .Antigravity { it } => { let _ = it }
+    }
+}

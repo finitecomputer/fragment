@@ -1,0 +1,470 @@
+/// `cargo xtask image push|copy`: a computer image put in the Cloudflare
+/// registry of the account `CLOUDFLARE_ACCOUNT_ID` names (wrangler acts
+/// with `CLOUDFLARE_API_TOKEN`), and named by the digest the registry
+/// holds: the reference a deploy config pins it at (deploy.rs,
+/// `pinned_ok`; docs/computers.md, "Preview and production"). The Image
+/// workflow (.github/workflows/image.yml) runs it by hand on a runner, so
+/// a round needs no machine of anyone's; anywhere Docker runs, it works the
+/// same way.
+///
+/// - `push <image> --repository <name> --tag <tag> [--summary <file>]`
+///   builds the image from the tree as a deploy's wrangler builds it
+///   (build.rs, `image_push`) and pushes it with wrangler's `containers
+///   push` on the pinned Node.
+/// - `copy <image> --from <reference> --repository <name> --tag <tag>
+///   [--summary <file>]` builds nothing: it copies an image another
+///   account's registry holds (the image the preview proved), byte for
+///   byte, so its digest is the one the round proved. The source's
+///   account and token are `FROM_CLOUDFLARE_ACCOUNT_ID` and
+///   `FROM_CLOUDFLARE_API_TOKEN` (Containers on that account).
+///
+/// Either waits, before its summary names the image, until Cloudflare has
+/// prepared it on the account's network (prepare.rs, `IMAGE_LIMIT`): a
+/// copy is not prepared until something asks, and production's copy of
+/// round 11 (2026-10-24) was still pending 50 minutes on, at its
+/// promotion's deploy.
+namespace fragment.xtask.image
+
+pub const USAGE: str = "usage: cargo xtask image push <image> --repository <name> --tag <tag> [--summary <file>]\n       cargo xtask image copy <image> --from <reference> --repository <name> --tag <tag> [--summary <file>]\nthe registry's account in CLOUDFLARE_ACCOUNT_ID (wrangler's token in CLOUDFLARE_API_TOKEN); a copy's source's in FROM_CLOUDFLARE_ACCOUNT_ID and FROM_CLOUDFLARE_API_TOKEN; images: hermes, door"
+
+/// An image xtask builds, pushes and copies, and preview follows (preview.rs):
+/// its Dockerfile and build context, relative to the repo, as a deploy
+/// config's line builds it (each builds from the repo's root: the Hermes
+/// image carries the fragment CLI); the preview's repository its
+/// input-keyed tags live in; the Dockerfile's local inputs, which alone
+/// make its version (a host test holds them to its every local COPY); and
+/// where a deploy config pins it.
+pub struct Image {
+    pub name: str,
+    pub dockerfile: str,
+    pub context: str,
+    /// Preview's registry repository. Hermes's is the canary's, which
+    /// preview once ran: every input tag (`inputs-<key>`) lives there, so a
+    /// new name would build each image again, cold. The door's is the one
+    /// preview's config pinned it in by hand before master's job did.
+    pub preview: str,
+    pub inputs: Vec<str>,
+    pub runs: Runs,
+}
+
+/// Where a deploy config pins an image, and so what preview's follows.
+@derive(Copy, Eq)
+pub enum Runs {
+    /// `computers.images`, under its name, as the default image a new
+    /// computer is pinned to: one image does.
+    Computers,
+    /// `doors.image`: the SimpleX doors' (cell/door.mjs).
+    Doors,
+}
+
+/// Every image xtask builds.
+pub fn images() -> Vec<Image> {
+    [
+        Image {
+            name: "hermes",
+            dockerfile: "images/hermes/Dockerfile",
+            context: ".",
+            preview: "fragment-preview-computer-hermes-canary",
+            inputs: [
+                ".dockerignore", "images/hermes", "images/bridge", "images/Cargo.toml", "images/Cargo.lock", "images/simplex-door/Cargo.toml",
+                "Cargo.toml", "Cargo.lock", "cli", "crates/core", "crates/nip98", "crates/proto", "crates/templates",
+                "templates/blank", "templates/board", "templates/calories", "templates/doc", "templates/inbox", "templates/notes", "templates/slides", "templates/todo",
+                "crates/devstack/Cargo.toml", "crates/e2e/Cargo.toml", "crates/fakes/Cargo.toml", "crates/identity-door/Cargo.toml", "crates/box/Cargo.toml", "xtask/Cargo.toml",
+            ],
+            runs: Runs.Computers,
+        },
+        Image {
+            name: "door",
+            dockerfile: "images/simplex-door/Dockerfile",
+            context: ".",
+            preview: "fragment-preview-door",
+            inputs: [".dockerignore", "images/simplex-door", "images/bridge", "images/Cargo.toml", "images/Cargo.lock", "images/hermes/boot/Cargo.toml"],
+            runs: Runs.Doors,
+        },
+    ]
+}
+
+/// The image named `name`, if xtask builds it.
+pub fn by_name(name: str) -> Option<Image> {
+    images().find({ i => i.name == name }).clone()
+}
+
+/// The registry a deploy pins its images in (deploy.rs).
+priv const REGISTRY: str = fragment.xtask.deploy.REGISTRY
+
+/// How many times a push or a copy is tried, and the pause after each that
+/// fails: the Hermes image's base is one layer of 1.4 GB compressed, whose
+/// push has timed out. Each try logs in to the registry afresh and sends
+/// what the registry lacks.
+pub const TRIES: u64 = 4
+pub const PAUSE: u64 = os.secs(30)
+
+/// How long the registry credentials a copy mints last, as long as
+/// wrangler's own for a push: the copy of the base must fit in them.
+pub const CREDENTIAL_MINUTES: str = "15"
+
+/// What a run is asked for, checked before anything is built or minted.
+pub struct Request {
+    pub image: str,
+    pub dockerfile: str,
+    pub context: str,
+    /// A copy's source; a push builds.
+    pub from: Option<Source>,
+    pub account: str,
+    pub repository: str,
+    pub tag: str,
+    pub summary: Option<str>,
+}
+
+/// A copy's source: a reference pinned by digest in `account`'s registry.
+@derive(Eq)
+pub struct Source {
+    pub reference: str,
+    pub account: str,
+}
+
+/// Its digest, `sha256:<64 hex>`.
+pub fn Source.digest(me: Source) -> str {
+    base.must(base.split_once(me.reference, "@"), "a source is pinned by digest").1.clone()
+}
+
+/// Its repository in its account's registry.
+pub fn Source.repository(me: Source) -> str {
+    let at = base.must((try me.reference.strip_prefix("$REGISTRY/${me.account}/")).ok(), "a source is in its account's registry")
+    base.must(base.split_once(at, "@"), "a source is pinned by digest").0.clone()
+}
+
+/// The name it is pushed or copied to:
+/// `registry.cloudflare.com/<account>/<repository>:<tag>`. Whole, so
+/// wrangler takes it as it is: a bare `<repository>:<tag>` whose tag
+/// is a number reads to it as a host and a port.
+pub fn Request.tagged(me: Request) -> str {
+    "$REGISTRY/${me.account}/${me.repository}:${me.tag}"
+}
+
+/// A Cloudflare account's id: 32 lowercase hex digits.
+pub fn account_ok(account: str) -> bool {
+    account.len() == 32 && std.bytes.of_str(account).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// A Docker tag: a letter, digit or `_`, then up to 127 of those, `.` or `-`.
+pub fn tag_ok(tag: str) -> bool {
+    let bytes = std.bytes.of_str(tag)
+    bytes.len() >= 1 && bytes.len() <= 128 && in_a_word(bytes[0]) && bytes.all({ b => in_a_word(b) || seq.has(b"._-", b) })
+}
+
+priv fn in_a_word(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+/// `--from` as given, made whole: a reference pinned by digest in
+/// `account`'s registry, its account written out, or as `<account>` (a
+/// run's summary writes it so) or `***` (a run's log masks it so).
+pub fn source_of(from: str, account: str) -> Option<Source> {
+    let from = base.trim(from)
+    let whole = match seq.find_map(["<account>", "***"], { stand_in => (try from.strip_prefix("$REGISTRY/$stand_in/")).ok() }) {
+        .Some(rest) => "$REGISTRY/$account/$rest",
+        .None => "$from",
+    }
+    (if fragment.xtask.deploy.pinned_ok(whole, account) { .Some(Source { reference: whole, account: "$account" }) } else { .None })
+}
+
+/// The request, from the arguments and the environment (`env`).
+pub fn parse(rest: [str], env: |str| -> Option<str>) -> Request fails { base.Oops } {
+    let it = sh.words(rest)
+    let copy = match it.next() {
+        .Some("push") => false,
+        .Some("copy") => true,
+        _ => fail base.oops(USAGE),
+    }
+    let image: Option<str> = .None
+    let from: Option<str> = .None
+    let repository: Option<str> = .None
+    let tag: Option<str> = .None
+    let summary: Option<str> = .None
+    while it.next() is .Some(a) {
+        if a == "--from" && copy {
+            from = .Some(it.next() ?? fail base.oops(USAGE))
+        } else if a == "--repository" {
+            repository = .Some(it.next() ?? fail base.oops(USAGE))
+        } else if a == "--tag" {
+            tag = .Some(it.next() ?? fail base.oops(USAGE))
+        } else if a == "--summary" {
+            summary = .Some(it.next() ?? fail base.oops(USAGE))
+        } else if image.is_none() && !a.starts_with("-") {
+            image = .Some(a.clone())
+        } else {
+            fail base.oops(USAGE)
+        }
+    }
+    let image = image ?? fail base.oops(USAGE)
+    let repository = repository ?? fail base.oops(USAGE)
+    let tag = tag ?? fail base.oops(USAGE)
+    let Image { name: image, dockerfile, context, preview, .. } = by_name(image) ?? fail base.oops("no image ${base.quoted(image)}: ${std.text.join(images().map({ i => i.name.clone() }), ", ")}")
+    let account = filled(env("CLOUDFLARE_ACCOUNT_ID")) ?? fail base.oops("CLOUDFLARE_ACCOUNT_ID is not set: it names the account whose registry the image goes to, the deployment's own (its config's account_id)")
+    if !account_ok(account) { fail base.oops("CLOUDFLARE_ACCOUNT_ID is no account id (32 lowercase hex digits)") }
+    if !fragment.xtask.deploy.repository_ok(repository) { fail base.oops("--repository ${base.quoted(repository)} is no repository: lowercase letters and digits joined by `.`, `_` or `-`") }
+    if !tag_ok(tag) { fail base.oops("--tag ${base.quoted(tag)} is no tag: up to 128 letters, digits, `_`, `.` or `-`, not starting with `.` or `-`") }
+    let source: Option<Source> = .None
+    if copy {
+        let from = from ?? fail base.oops(USAGE)
+        let source_account = filled(env("FROM_CLOUDFLARE_ACCOUNT_ID")) ?? fail base.oops("FROM_CLOUDFLARE_ACCOUNT_ID is not set: it names the account whose registry a copy reads")
+        if !account_ok(source_account) { fail base.oops("FROM_CLOUDFLARE_ACCOUNT_ID is no account id (32 lowercase hex digits)") }
+        if filled(env("FROM_CLOUDFLARE_API_TOKEN")).is_none() { fail base.oops("FROM_CLOUDFLARE_API_TOKEN is not set: the token a copy mints its credentials for the source's registry with") }
+        let found = source_of(from, source_account) ?? fail base.oops("--from ${base.quoted(from)} is no reference pinned by digest in FROM_CLOUDFLARE_ACCOUNT_ID's registry ($REGISTRY/<account>/<repository>@sha256:<64 hex>)")
+        // a promotion copies the image the preview ran as this one: one
+        // from another image's repository would be pinned as this one
+        // (Hermes copied as the door's: Codex on #1534)
+        if found.repository() != preview { fail base.oops("--from ${base.quoted(from)} is in ${found.repository()}, not the $image's preview repository $preview: a copy of $image reads the $image image the preview ran") }
+        source = .Some(found)
+    }
+    Request { image, dockerfile, context, from: source, account, repository, tag, summary }
+}
+
+/// A variable's value, when it is not empty.
+priv fn filled(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v.clone()) },
+        .None => .None,
+    }
+}
+
+/// `cargo xtask image …`.
+pub fn image(rest: [str]) needs { task.All } fails { base.Oops } {
+    if rest.len > 0 && rest[0] == "preview" {
+        return fragment.xtask.image.preview.run(rest[1..])?
+    }
+    if rest.len > 0 && rest[0] == "disk" {
+        return fragment.xtask.image.disk.run(rest[1..])?
+    }
+    let req = parse(rest, { name => os.env(name) })?
+    // the pinned Node and wrangler first, and the API the image is prepared
+    // through: one that cannot be had stops the run before a build or a
+    // copy of minutes
+    let tools = fragment.devstack.Tools.locate()?
+    let api = fragment.xtask.cloudflare.Api.from_env(req.account)?
+    let reference = match req.from {
+        // a build is held to the disk budget before anything pins it (a
+        // copy's source was, when it was built)
+        .None => {
+            let pushed = push(req, tools)?
+            fragment.xtask.image.disk.check(pushed, fragment.xtask.image.disk.CLOUDFLARE)?
+            pushed
+        }
+        .Some(source) => copy(req, source, tools)?,
+    }
+    // ready on the account's network before the summary names it, so the
+    // deploy that pins it finds it ready (prepare.rs): the one that would
+    // wait is a promotion's, production's
+    let ready = provide { fragment.xtask.prepare.Asked(api), fragment.xtask.prepare.Wall } {
+        try fragment.xtask.prepare.until_ready([reference.clone()], fragment.xtask.prepare.IMAGE_LIMIT)
+    }
+    if ready is .Err(e) { fail base.within(e, "$reference is in the registry, and not yet ready to run: a deploy that pins it waits for it (prepare.rs), or run this again") }
+    let text = summary(req, reference)
+    os.line("\n$text")
+    if req.summary is .Some(file) {
+        append(file, "$text\n")?
+    }
+}
+
+/// `text` written at the end of `file`, made when it is not there.
+pub fn append(file: str, text: str) needs { task.All } fails { base.Oops } {
+    let f = files.Open { append: true, create: true, ..files.how() }.open(file) catch { e => fail base.within(e, "open $file") }
+    let done = try f.write_all(std.bytes.of_str(text))
+    f.close()
+    if done is .Err(e) { fail base.oops("$e") }
+}
+
+/// Builds the image and pushes it from BuildKit's builder, never loading
+/// it into Docker's own store (build.rs `image_push` says why), Docker
+/// logged in to the registry with credentials minted to push. The
+/// reference the registry holds it at, by the digest BuildKit pushed.
+pub fn push(req: Request, tools: fragment.devstack.Tools) -> str needs { task.All } fails { base.Oops } {
+    let root = fragment.devstack.repo_root()
+    let tagged = req.tagged()
+    let dir = paths.join(root, "target/image-push")
+    sh.create_dir_all(dir)?
+    let metadata = paths.join(dir, "metadata.json")
+    tried(TRIES, PAUSE, { n =>
+        os.line("building ${req.image} and pushing it as $tagged (try $n of $TRIES)")
+        try pushed_once(req, tools, root, tagged, metadata)
+    })?
+    let text = sh.read_text(metadata) catch { e => fail base.within(e, "BuildKit's metadata of the push, $metadata") }
+    pushed(text, req.account, req.repository)?
+}
+
+priv fn pushed_once(req: Request, tools: fragment.devstack.Tools, root: str, tagged: str, metadata: str) needs { task.All } fails { base.Oops } {
+    let _ = try sh.remove_file(metadata)
+    docker_login(tools, req.account)?
+    fragment.xtask.build.image_push(js.obj([("dockerfile", js.text(paths.join(root, req.dockerfile))), ("build_context", js.text(paths.join(root, req.context)))]), tagged, metadata)?
+}
+
+/// Logs Docker in to `account`'s registry, as BuildKit's push reads it,
+/// with credentials minted to push (the password on its standard input).
+pub fn docker_login(tools: fragment.devstack.Tools, account: str) needs { task.All } fails { base.Oops } {
+    let (username, password) = credentials(tools, account, .None, ["--push", "--pull"])?
+    let cmd = proc.Command.new("docker").args(["login", "--username", username, "--password-stdin", fragment.xtask.deploy.REGISTRY])
+    let out = sh.output_of(cmd, std.bytes.of_str(password)) catch { e => fail base.within(e, "could not start docker login") }
+    if !out.status.success() { fail base.oops("docker login to $REGISTRY: ${said(out)}") }
+}
+
+/// The reference a push made, from BuildKit's metadata of it
+/// (`containerimage.digest`): one a deploy pins.
+pub fn pushed(metadata: str, account: str, repository: str) -> str fails { base.Oops } {
+    let v = sh.parse(metadata) catch { e => fail base.within(e, "BuildKit's metadata is no JSON: ${base.trim(metadata)}") }
+    let digest = js.at(v, "containerimage.digest").as_str() ?? fail base.oops("BuildKit's metadata names no digest: ${base.trim(metadata)}")
+    let reference = "$REGISTRY/$account/$repository@$digest"
+    if !fragment.xtask.deploy.pinned_ok(reference, account) { fail base.oops("$reference is not a reference a deploy pins ($REGISTRY/<account>/<repository>@sha256:<64 hex>)") }
+    reference
+}
+
+/// Copies the source to the request's name with skopeo, which copies a
+/// manifest and its blobs as they are (`--preserve-digests` refuses any
+/// copy that would change the digest), and logs in to each side from a
+/// file of its own: the two accounts are two namespaces of one registry
+/// host, which one Docker login (and so `docker buildx imagetools
+/// create`) holds one credential for. Then reads the tag back, and holds
+/// its manifest's SHA-256 to the source's digest. The reference the
+/// registry holds the copy at.
+pub fn copy(req: Request, source: Source, tools: fragment.devstack.Tools) -> str needs { task.All } fails { base.Oops } {
+    skopeo_installed()?
+    let dir = paths.join(fragment.devstack.repo_root(), "target/image-copy")
+    sh.create_dir_all(dir)?
+    sh.set_mode(dir, 0o700)?
+    let from_token = os.env("FROM_CLOUDFLARE_API_TOKEN") ?? fail base.oops("FROM_CLOUDFLARE_API_TOKEN: environment variable not found")
+    let to = req.tagged()
+    tried(TRIES, PAUSE, { n =>
+        os.line("copying ${source.reference} to $to (try $n of $TRIES)")
+        try copied_once(req, source, tools, dir, from_token, to)
+    })?
+    let dest = login(tools, req.account, .None, ["--pull"], paths.join(dir, "to.json"))?
+    defer dest.free()
+    let out = sh.output(proc.Command.new("skopeo").args(["inspect", "--raw", "--authfile", dest.file.clone(), "docker://$to"]).stdin(proc.Stdio.Null)) catch { e => fail base.within(e, "could not start skopeo inspect") }
+    if !out.status.success() { fail base.oops("skopeo inspect $to: ${base.trim(sh.text(out.stderr))}") }
+    let copied = "sha256:${fragment.core.blob.sha256_hex(out.stdout)}"
+    if copied != source.digest() { fail base.oops("$to is $copied, not the source's ${source.digest()}: the copy changed the image") }
+    let reference = "$REGISTRY/${req.account}/${req.repository}@$copied"
+    if !fragment.xtask.deploy.pinned_ok(reference, req.account) { base.broken<()>("$reference is pinned") } // a copy's reference is one a deploy pins
+    reference
+}
+
+priv fn copied_once(req: Request, source: Source, tools: fragment.devstack.Tools, dir: str, from_token: str, to: str) needs { task.All } fails { base.Oops } {
+    let from = login(tools, source.account, .Some(from_token.clone()), ["--pull"], paths.join(dir, "from.json"))?
+    defer from.free()
+    let dest = login(tools, req.account, .None, ["--push", "--pull"], paths.join(dir, "to.json"))?
+    defer dest.free()
+    let cmd = proc.Command.new("skopeo")
+        .args(["copy", "--all", "--preserve-digests", "--src-authfile", from.file.clone(), "--dest-authfile", dest.file.clone()])
+        .args(["docker://${source.reference}", "docker://$to"])
+        .stdin(proc.Stdio.Null)
+    fragment.xtask.run(cmd)?
+}
+
+pub fn skopeo_installed() needs { task.All } fails { base.Oops } {
+    match (try sh.output(proc.Command.new("skopeo").arg("--version").stdin(proc.Stdio.Null))) {
+        .Ok(out) => if out.status.success() { return },
+        .Err(_) => {}
+    }
+    fail base.oops("a copy runs skopeo, which copies an image byte for byte from one account's registry to another's, and it is not installed (GitHub's Ubuntu runners have it; `apt install skopeo`)")
+}
+
+/// A registry login of skopeo's, in a file of its own (`--authfile`, mode
+/// 600, under target/image-copy, mode 700), removed by `free`.
+pub linear struct Login { pub file: str }
+
+pub fn Login.free(move me: Login) needs { task.All } {
+    let Login { file } = move me
+    let _ = try sh.remove_file(file)
+}
+
+/// Logs skopeo in to `account`'s registry into `file`, with credentials
+/// minted for it (`credentials`), the password on its standard input.
+pub fn login(tools: fragment.devstack.Tools, account: str, token: Option<str>, permissions: [str], file: str) -> Login needs { task.All } fails { base.Oops } {
+    let (username, password) = credentials(tools, account, token, permissions)?
+    let _ = try sh.remove_file(file)
+    let done = try logged_in(username, password, permissions, file)
+    let login = Login { file: file.clone() }
+    if done is .Err(e) {
+        login.free()
+        fail e.clone()
+    }
+    login
+}
+
+priv fn logged_in(username: str, password: str, permissions: [str], file: str) needs { task.All } fails { base.Oops } {
+    let cmd = proc.Command.new("skopeo").args(["login", "--authfile", file.clone(), "--username", username.clone(), "--password-stdin", fragment.xtask.deploy.REGISTRY])
+    let out = sh.output_of(cmd, std.bytes.of_str(password)) catch { e => fail base.within(e, "could not start skopeo login") }
+    if !out.status.success() { fail base.oops("skopeo login to $REGISTRY (${std.text.join(permissions.to_vec(), " ")}): ${said(out)}") }
+}
+
+/// Registry credentials minted for `account`, as wrangler mints its own for
+/// a push (`wrangler containers registries credentials`: the Containers
+/// API's `POST /accounts/{account}/containers/registries/
+/// registry.cloudflare.com/credentials`), with `permissions` (`--pull`,
+/// `--push`), lasting `CREDENTIAL_MINUTES`; wrangler's token is `token`
+/// when given, else its own environment's. Never printed: the output of a
+/// call that failed, which minted none, alone is shown.
+pub fn credentials(tools: fragment.devstack.Tools, account: str, token: Option<str>, permissions: [str]) -> (str, str) needs { task.All } fails { base.Oops } {
+    let cmd = fragment.xtask.deploy.wrangler(tools, account)?
+        .args(["containers", "registries", "credentials", REGISTRY, "--expiration-minutes", CREDENTIAL_MINUTES, "--json"])
+        .args(permissions)
+        .stdin(proc.Stdio.Null)
+    if token is .Some(token) {
+        cmd = cmd.env("CLOUDFLARE_API_TOKEN", token)
+    }
+    let out = sh.output(cmd) catch { e => fail base.within(e, "could not start wrangler") }
+    if !out.status.success() { fail base.oops("wrangler minted no $REGISTRY credentials (${std.text.join(permissions.to_vec(), " ")}): ${said(out)}") }
+    credentials_of(sh.text(out.stdout)) ?? fail base.oops("wrangler's $REGISTRY credentials (${std.text.join(permissions.to_vec(), " ")}) are no JSON with a username and a password")
+}
+
+/// The username and password in wrangler's `--json` answer (the API's
+/// `result`), whatever surrounds the object.
+pub fn credentials_of(text: str) -> Option<(str, str)> {
+    let first = (try text.find("{")).ok()?
+    let last = (try text.rfind("}")).ok()?
+    let v = (try sh.parse(base.part(text, first, last + 1)?)).ok()?
+    let username = filled(js.at(v, "username").as_str())?
+    let password = filled(js.at(v, "password").as_str())?
+    .Some((username, password))
+}
+
+/// A command's output, both streams, as text.
+pub fn said(out: proc.Output) -> str {
+    "${base.trim("${sh.text(out.stdout)}${sh.text(out.stderr)}")}"
+}
+
+/// `attempt` until it succeeds, at most `tries` times, `pause` after each
+/// that fails but the last; the last one's error when none succeeds.
+pub fn tried(tries: u64, pause: u64, attempt: |u64| -> Result<(), base.Oops>) needs { task.All } fails { base.Oops } {
+    assert tries > 0 // at least one try
+    for n in 1..=tries {
+        match attempt(n) {
+            .Ok(_) => return,
+            .Err(e) => {
+                if n == tries { fail base.within(e, "it failed $tries times") }
+                os.warn("try $n of $tries failed ($e); trying again in ${sh.lasting(pause)}")
+                os.sleep_ms(pause / 1_000_000)
+            }
+        }
+    }
+    base.broken("the last try returns")
+}
+
+/// What a run says it made (and, with `--summary`, writes as Markdown):
+/// the reference, readable with the account as `<account>`, and whole in
+/// its line of a deploy config: a computer image's in `computers.images`,
+/// under the image's own name, the door's as `doors`. A runner masks the
+/// account in that line, as it is the environment's secret: it is the
+/// config's own `account_id`.
+pub fn summary(req: Request, reference: str) -> str {
+    let (done, from) = match req.from {
+        .None => ("pushed", ""),
+        .Some(s) => ("copied", "From `${sh.replace_first(s.reference, s.account, "<account>")}`, its digest unchanged.\n\n"),
+    }
+    let (place, line) = match base.must(by_name(req.image), "a request's image is one xtask builds").runs {
+        .Computers => ("`computers.images`", "\"${req.image}\": { \"image\": \"$reference\" },"),
+        .Doors => ("top level", "\"doors\": { \"image\": { \"image\": \"$reference\" } },"),
+    }
+    "### ${req.image} $done as ${req.repository}:${req.tag}\n\n$from`${sh.replace_first(reference, req.account, "<account>")}`\n\nIts line in the deploy config's $place, the account the config's `account_id` (docs/computers.md, \"Preview and production\"):\n\n```jsonc\n$line\n```\n"
+}
+

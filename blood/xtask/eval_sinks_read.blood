@@ -1,0 +1,609 @@
+/// eval_sinks.blood's reading of a source: what each of its bytes is, as its
+/// language reads it.
+namespace fragment.xtask.eval_sinks
+
+// --- reading: what each byte of a source is, as its language reads it
+
+/// The text of each `<script>` in a page, or in a piece of one a Rust string
+/// holds: to its `</script>`, or to the end when it does not close there. A
+/// script by `src` has none.
+priv fn scripts(page: [u8]) -> Vec<Span> {
+    // ASCII lowercase keeps byte offsets: they index `page` as they index `lower`
+    let lower = lowered(page)
+    let out = []
+    let at = 0u64
+    // bounded: each pass moves `at` past a tag
+    while find(lower, at, b"<script") is .Some(open) {
+        at = open + 7
+        // `<scripts-list>` is another element
+        if at < lower.len() && !(lower[at] == '>' || lower[at] == '/' || std.text.is_ascii_space(lower[at])) {
+            continue
+        }
+        let body = 1 + (find(lower, at, b">") ?? break)
+        let end = find(lower, body, b"</script") ?? page.len
+        out.push(Span { start: body, end })
+        at = end
+    }
+    out
+}
+
+/// Some of a source's bytes: from `start` up to `end`.
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// `to_ascii_lowercase`.
+priv fn lowered(b: [u8]) -> Vec<u8> {
+    let out = b.to_vec()
+    for i in 0..out.len() {
+        if std.text.is_ascii_upper(out[i]) { out[i] += 32 }
+    }
+    out
+}
+
+priv fn is_quote(c: u8) -> bool {
+    c == '"' || c == '\'' || c == '`'
+}
+
+/// What a byte of a source is.
+@derive(Copy, Eq)
+priv enum Part {
+    Code,
+    /// a string's, a template's text, a regular expression's, a character's
+    Literal,
+    Comment,
+}
+
+priv fn is_ident(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_' || c == '$' || c >= 0x80
+}
+
+/// Where `word` stands whole in `b`, each of its bytes in a part `keep`
+/// takes: no identifier byte before it when it starts with one, nor after it
+/// when it ends with one.
+priv fn words(b: [u8], parts: [Part], word: str, keep: fn(Part) -> bool) -> Vec<u64> {
+    let w = std.bytes.of_str(word)
+    let (starts, ends) = (is_ident(w[0]), is_ident(w[w.len() - 1]))
+    let out = []
+    let i = 0u64
+    // bounded: one pass over `b`
+    while i + w.len() <= b.len {
+        let end = i + w.len()
+        if b[i] == w[0]
+            && b[i..end] == w
+            && (!starts || i == 0 || !is_ident(b[i - 1]))
+            && (!ends || end == b.len || !is_ident(b[end]))
+            && parts[i..end].all({ p => keep(p) }) { out.push(i) }
+        i += 1
+    }
+    out
+}
+
+/// The first byte from `i` on that is not a comment or code's space.
+priv fn skip_space(b: [u8], parts: [Part], i: u64) -> u64 {
+    let at = i
+    while at < b.len && (parts[at] == Part.Comment || (parts[at] == Part.Code && std.text.is_ascii_space(b[at]))) {
+        at += 1
+    }
+    at
+}
+
+/// The code byte before `i`, past comments and space.
+priv fn before(b: [u8], parts: [Part], i: u64) -> Option<u8> {
+    let k = i
+    while k > 0 {
+        k -= 1
+        if parts[k] == Part.Literal || (parts[k] == Part.Code && !std.text.is_ascii_space(b[k])) { return .Some(b[k]) }
+    }
+    .None
+}
+
+/// Where a call's first argument starts, when `(` follows `at` in code.
+priv fn call_args(b: [u8], parts: [Part], at: u64) -> Option<u64> {
+    let p = skip_space(b, parts, at)
+    if p < b.len && b[p] == '(' && parts[p] == Part.Code { .Some(skip_space(b, parts, p + 1)) } else { .None }
+}
+
+/// The string literal that starts at `p`, if one does: up to a template's
+/// first `${`.
+priv fn string_at(b: [u8], parts: [Part], p: u64) -> Option<Span> {
+    let quoted = p < b.len && parts[p] == Part.Literal && is_quote(b[p])
+    if quoted { .Some(Span { start: p, end: run_end(parts, p) }) } else { .None }
+}
+
+/// Where the literal bytes from `p` on end.
+priv fn run_end(parts: [Part], p: u64) -> u64 {
+    let k = p
+    while k < parts.len && parts[k] == Part.Literal { k += 1 }
+    k
+}
+
+/// A quoted literal's text, between its quotes.
+priv fn string_body(b: [u8], run: Span) -> [u8] from { b } {
+    let end = if run.end > run.start + 1 && b[run.end - 1] == b[run.start] { run.end - 1 } else { run.end }
+    b[run.start + 1..end]
+}
+
+/// Each run of literal bytes.
+priv fn literals(parts: [Part]) -> Vec<Span> {
+    let out = []
+    let i = 0u64
+    while i < parts.len {
+        if parts[i] == Part.Literal {
+            let end = run_end(parts, i)
+            out.push(Span { start: i, end })
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn line_of(b: [u8], i: u64) -> u64 {
+    let n = 1u64
+    for c in b[..i] { if c == '\n' { n += 1 } }
+    n
+}
+
+priv fn mark(mut parts: [Part], from: u64, to: u64, part: Part) {
+    for i in from..to { parts[i] = part }
+}
+
+/// The end of the line `i` is on (its newline is not included).
+priv fn line_end(b: [u8], i: u64) -> u64 {
+    match b[i..].find_index({ c => c == '\n' }) { .Some(n) => i + n, .None => b.len }
+}
+
+priv fn find(b: [u8], from: u64, needle: [u8]) -> Option<u64> {
+    let i = from
+    while i + needle.len <= b.len {
+        if b[i] == needle[0] && b[i..i + needle.len] == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The end of a block comment opened at `i`; Rust's nest.
+priv fn block_end(b: [u8], i: u64, nests: bool) -> u64 {
+    let depth = 0u64
+    let j = i
+    // bounded: each pass moves `j` forward
+    while j + 1 < b.len {
+        if b[j] == '/' && b[j + 1] == '*' && (nests || depth == 0) {
+            depth += 1
+            j += 2
+        } else if b[j] == '*' && b[j + 1] == '/' {
+            depth -= 1
+            j += 2
+            if depth == 0 {
+                return j
+            }
+        } else {
+            j += 1
+        }
+    }
+    b.len
+}
+
+/// The end of a string opened by the quote at `i`: past its closing quote, or
+/// at the newline that ends an unclosed one where a line ends strings.
+priv fn quoted_end(b: [u8], i: u64, quote: u8, ends_at_newline: bool) -> u64 {
+    let j = i + 1
+    // bounded: each pass moves `j` forward
+    while j < b.len {
+        let c = b[j]
+        if c == '\\' { j += 2 }
+        else if c == quote { return j + 1 }
+        else if c == '\n' && ends_at_newline { return j }
+        else { j += 1 }
+    }
+    b.len
+}
+
+/// JavaScript: `//` and `/* */` comments; strings, templates (their `${…}`
+/// code is code) and regular expressions as literals, a `/` taken for a
+/// regular expression's where a value cannot stand before it.
+///
+/// Why keep this lexer (tooling review, 2026-10-30): Acorn 8.19.0 is maintained
+/// and has zero transitive npm dependencies (ESLint 10.14.0 has 74), but we
+/// also scan every decoded Rust string, including text and incomplete JS.
+/// Strict parsing/tokenization rejects those; acorn-loose 8.5.2 (one
+/// dependency, Acorn) guesses an AST and can discard a forbidden use: for
+/// `/\neval(source);` it returns no eval identifier, while this scan finds it
+/// after the broken regex's newline. A parser-only swap would lose that
+/// conservative cross-language check; a fallback would retain this lexer
+/// plus the Node adapter. The JS lexer and its two helpers are about 107
+/// lines, not the whole mixed-language scanner. Replace when the adapter
+/// shrinks that code and preserves the embedded-source fixtures too.
+priv fn lex_js(b: [u8]) -> Vec<Part> {
+    let parts = Vec.filled(b.len, Part.Code)
+    // the brace depth to go back to as each open template's `${…}` closes
+    let templates: Vec<u64> = []
+    let depth = 0u64
+    // a value just ended, so a `/` divides
+    let value = false
+    let i = 0u64
+    // bounded: each pass moves `i` forward
+    while i < b.len {
+        let (c, next) = (b[i], byte_at(b, i + 1))
+        let start = i
+        if c == '/' && next == .Some('/') {
+            i = line_end(b, i)
+            mark(mut parts, start, i, Part.Comment)
+        } else if c == '/' && next == .Some('*') {
+            i = block_end(b, i, false)
+            mark(mut parts, start, i, Part.Comment)
+        } else if c == '"' || c == '\'' {
+            i = quoted_end(b, i, c, true)
+            mark(mut parts, start, i, Part.Literal)
+            value = true
+        } else if c == '`' || (c == '}' && depth == 0 && !templates.is_empty()) {
+            if c == '`' {
+                parts[i] = Part.Literal
+            } else {
+                depth = base.must(templates.try_pop(), "a template is open")
+            }
+            let (end, opened) = template_text(b, i + 1, mut parts)
+            if opened {
+                templates.push(depth)
+                depth = 0
+            }
+            value = !opened
+            i = end
+        } else if c == '/' && !value && (regex_end(b, i) is .Some(end)) {
+            mark(mut parts, start, end, Part.Literal)
+            value = true
+            i = end
+        } else if is_ident(c) {
+            i = word_end(b, i)
+            value = !seq.has(REGEX_AFTER, sh.text(b[start..i]))
+        } else {
+            if c == '{' { depth += 1 }
+            if c == '}' && depth > 0 { depth -= 1 }
+            if !std.text.is_ascii_space(c) {
+                value = c == ')' || c == ']'
+            }
+            i += 1
+        }
+    }
+    parts
+}
+
+/// The words after which a `/` starts a regular expression.
+priv const REGEX_AFTER: [str; 14] = ["return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else", "yield", "await"]
+
+/// Where the identifier at `i` ends.
+priv fn word_end(b: [u8], i: u64) -> u64 {
+    let k = i
+    while k < b.len && is_ident(b[k]) { k += 1 }
+    k
+}
+
+/// A template's text from `i`, marked: to past its closing backtick
+/// (`false`), or past a `${` that opens code (`true`).
+priv fn template_text(b: [u8], from: u64, mut parts: [Part]) -> (u64, bool) {
+    let i = from
+    // bounded: each pass moves `i` forward
+    while i < b.len {
+        if b[i] == '\\' {
+            let end = std.num.min(i + 2, b.len)
+            mark(mut parts, i, end, Part.Literal)
+            i = end
+        } else if b[i] == '`' {
+            parts[i] = Part.Literal
+            return (i + 1, false)
+        } else if b[i] == '$' && byte_at(b, i + 1) == .Some('{') {
+            return (i + 2, true)
+        } else {
+            parts[i] = Part.Literal
+            i += 1
+        }
+    }
+    (i, false)
+}
+
+/// The end of a regular expression opened at `i`, flags and all; `None` when
+/// the line ends first (so it was a division).
+priv fn regex_end(b: [u8], i: u64) -> Option<u64> {
+    let class = false
+    let j = i + 1
+    // bounded: each pass moves `j` forward
+    while j < b.len {
+        let c = b[j]
+        if c == '\n' { return .None }
+        else if c == '\\' { j += 1 }
+        else if c == '[' { class = true }
+        else if c == ']' { class = false }
+        else if c == '/' && !class { return .Some(word_end(b, j + 1)) }
+        j += 1
+    }
+    .None
+}
+
+/// Rust: `//` comments (doc comments too) and nested `/* */`; strings (raw,
+/// byte and C strings too) and characters as literals, a lifetime as code.
+priv fn lex_rust(b: [u8]) -> Vec<Part> {
+    let parts = Vec.filled(b.len, Part.Code)
+    let i = 0u64
+    // bounded: each pass moves `i` forward
+    while i < b.len {
+        let (c, next) = (b[i], byte_at(b, i + 1))
+        let start = i
+        if c == '/' && next == .Some('/') {
+            i = line_end(b, i)
+            mark(mut parts, start, i, Part.Comment)
+        } else if c == '/' && next == .Some('*') {
+            i = block_end(b, i, true)
+            mark(mut parts, start, i, Part.Comment)
+        } else if c == '"' {
+            i = quoted_end(b, i, '"', false)
+            mark(mut parts, start, i, Part.Literal)
+        } else if c == '\'' {
+            match char_end(b, i) {
+                .Some(end) => {
+                    mark(mut parts, start, end, Part.Literal)
+                    i = end
+                }
+                .None => { i += 1 },
+            }
+        } else if is_ident(c) {
+            let word_end = word_end(b, i)
+            i = match prefixed_end(b, b[start..word_end], word_end) {
+                .Some(end) => {
+                    mark(mut parts, start, end, Part.Literal)
+                    end
+                }
+                .None => word_end,
+            }
+        } else {
+            i += 1
+        }
+    }
+    parts
+}
+
+/// Swift: `//` comments and nested `/* */`; strings (`"…"`, multiline
+/// `"""…"""`, raw `#"…"#` with any number of `#`) as literals, but the code
+/// of each interpolation in one (`\(…)`, `\#(…)` in a raw string with one
+/// `#`) as code, its own strings and interpolations read the same way. No
+/// `'` quotes anything in Swift. A regular expression literal is read as
+/// code: a name in one is found, never missed.
+priv fn lex_swift(b: [u8]) -> Vec<Part> {
+    let parts = Vec.filled(b.len, Part.Code)
+    // each string an interpolation is open in: its `#`s, whether it is
+    // multiline, and the paren depth its `(` opened at (its `)` closes it)
+    let open: Vec<(u64, bool, u64)> = []
+    let depth = 0u64
+    let i = 0u64
+    // bounded: each pass moves `i` forward
+    while i < b.len {
+        let (c, next) = (b[i], byte_at(b, i + 1))
+        let start = i
+        if c == ')' && !open.is_empty() && open[open.len() - 1].2 == depth {
+            let (hashes, multiline, _) = base.must(open.try_pop(), "an interpolation is open")
+            parts[i] = Part.Literal
+            i = swift_text(b, i + 1, hashes, multiline, mut parts, mut open, depth)
+        } else if c == '/' && next == .Some('/') {
+            i = line_end(b, i)
+            mark(mut parts, start, i, Part.Comment)
+        } else if c == '/' && next == .Some('*') {
+            i = block_end(b, i, true)
+            mark(mut parts, start, i, Part.Comment)
+        } else if c == '"' || c == '#' {
+            let hashes = run_of(b, i, '#')
+            if byte_at(b, i + hashes) != .Some('"') {
+                // a directive (`#if`, `#available`) or a raw identifier's `#`
+                i += std.num.max(hashes, 1)
+                continue
+            }
+            let multiline = starts_at(b, i + hashes, b"\"\"\"")
+            let body = i + hashes + if multiline { 3 } else { 1 }
+            mark(mut parts, start, std.num.min(body, b.len), Part.Literal)
+            i = swift_text(b, body, hashes, multiline, mut parts, mut open, depth)
+        } else {
+            if c == '(' { depth += 1 }
+            if c == ')' && depth > 0 { depth -= 1 }
+            i += 1
+        }
+    }
+    parts
+}
+
+/// A Swift string's text from `i`, marked as literal: to past its closing
+/// quote (and `#`s), or past the `(` of an interpolation, which is pushed on
+/// `open` (at paren `depth`). A single-line string unclosed at its line's
+/// end ends there.
+priv fn swift_text(b: [u8], from: u64, hashes: u64, multiline: bool, mut parts: [Part], mut open: Vec<(u64, bool, u64)>, depth: u64) -> u64 {
+    let quote: Vec<u8> = Vec.filled(if multiline { 3 } else { 1 }, '"')
+    let i = from
+    // bounded: each pass moves `i` forward
+    while i < b.len {
+        if b[i] == '\\' && run_of(b, i + 1, '#') >= hashes {
+            let after = 1 + hashes
+            if byte_at(b, i + after) == .Some('(') {
+                mark(mut parts, i, i + after + 1, Part.Literal)
+                open.push((hashes, multiline, depth))
+                return i + after + 1
+            }
+            // an escape: what it escapes is text too
+            let end = std.num.min(i + after + 1, b.len)
+            mark(mut parts, i, end, Part.Literal)
+            i = end
+        } else if starts_at(b, i, quote) && run_of(b, i + quote.len(), '#') >= hashes {
+            let end = i + quote.len() + hashes
+            mark(mut parts, i, end, Part.Literal)
+            return end
+        } else if b[i] == '\n' && !multiline {
+            return i
+        } else {
+            parts[i] = Part.Literal
+            i += 1
+        }
+    }
+    i
+}
+
+/// A literal a word at its start prefixes, ending where it does: `r"…"`,
+/// `r#"…"#`, `b"…"`, `br"…"`, `c"…"`, `cr"…"`, `b'…'`; `None` for a word
+/// (`r#type` is a raw identifier).
+priv fn prefixed_end(b: [u8], word: [u8], at: u64) -> Option<u64> {
+    let word = sh.text(word)
+    if word == "r" || word == "br" || word == "cr" {
+        let hashes = run_of(b, at, '#')
+        if byte_at(b, at + hashes) != .Some('"') { return .None }
+        let close = closing(hashes)
+        return .Some(match find(b, at + hashes + 1, close) { .Some(e) => e + close.len(), .None => b.len })
+    }
+    if (word == "b" || word == "c") && byte_at(b, at) == .Some('"') { return .Some(quoted_end(b, at, '"', false)) }
+    if word == "b" && byte_at(b, at) == .Some('\'') { return char_end(b, at) }
+    .None
+}
+
+/// A quote and `hashes` `#`s.
+priv fn closing(hashes: u64) -> Vec<u8> {
+    let close: Vec<u8> = Vec.filled(hashes + 1, '#')
+    close[0] = '"'
+    close
+}
+
+/// How many of `c` stand from `at` on.
+priv fn run_of(b: [u8], at: u64, c: u8) -> u64 {
+    let n = 0u64
+    while at + n < b.len && b[at + n] == c { n += 1 }
+    n
+}
+
+priv fn starts_at(b: [u8], at: u64, what: [u8]) -> bool {
+    at + what.len <= b.len && b[at..at + what.len] == what
+}
+
+/// The end of a character literal at `i` (`'a'`, `'"'`, `'\''`,
+/// `'\u{1F600}'`); `None` for a lifetime or a label.
+priv fn char_end(b: [u8], i: u64) -> Option<u64> {
+    let first = byte_at(b, i + 1)?
+    if first == '\\' {
+        // the escaped character, then up to `\u{10FFFF}`'s rest, to the quote
+        let from = i + 3
+        for at in from..std.num.min(from + 10, b.len) {
+            if b[at] == '\'' { return .Some(at + 1) }
+        }
+        return .None
+    }
+    let len = match first {
+        n if n < 0x80 => 1u64,
+        n if n >= 0x80 && n < 0xE0 => 2,
+        n if n >= 0xE0 && n < 0xF0 => 3,
+        _ => 4,
+    }
+    if byte_at(b, i + 1 + len) == .Some('\'') { .Some(i + 2 + len) } else { .None }
+}
+
+/// A Rust string literal's value, each byte with the offset in `b` it comes
+/// from; `None` for a character literal.
+priv fn rust_string(b: [u8], run: Span) -> Option<(Vec<u8>, Vec<u64>)> {
+    let lit = b[run.start..run.end]
+    let prefix = 0u64
+    while prefix < lit.len && std.text.is_ascii_alpha(lit[prefix]) { prefix += 1 }
+    let hashes = run_of(lit, prefix, '#')
+    if byte_at(lit, prefix + hashes) != .Some('"') {
+        return .None
+    }
+    let tail = closing(hashes)
+    // an unclosed one runs to the end of the file
+    let closed = lit.len >= prefix + 2 * tail.len() && lit[lit.len - tail.len()..] == tail
+    let (start, end) = (run.start + prefix + tail.len(), if closed { run.end - tail.len() } else { run.end })
+    if lit[..prefix].to_vec().contains('r') {
+        return .Some((b[start..end].to_vec(), seq.range(start, end)))
+    }
+    let value: Vec<u8> = []
+    let from: Vec<u64> = []
+    let j = start
+    // bounded: each pass moves `j` forward
+    while j < end {
+        let (c, at) = (b[j], j)
+        j += 1
+        if c != '\\' || j >= end {
+            value.push(c)
+            from.push(at)
+            continue
+        }
+        let (decoded, next) = escaped(b, j, end)
+        j = next
+        for x in decoded {
+            value.push(x)
+            from.push(at)
+        }
+    }
+    .Some((value, from))
+}
+
+/// What the escape whose letter is at `j` stands for, and where it ends.
+priv fn escaped(b: [u8], j: u64, end: u64) -> (Vec<u8>, u64) {
+    let e = b[j]
+    let j = j + 1
+    match e {
+        'n' => (['\n'], j),
+        't' => (['\t'], j),
+        'r' => (['\r'], j),
+        '0' => ([0], j),
+        'x' => {
+            let to = std.num.min(j + 2, end)
+            match hex(b[j..to], 0xff) { .Some(h) => ([h.to_u8()], to), .None => ([], to) }
+        }
+        'u' => {
+            let to = match b[j..end].find_index({ c => c == '}' }) { .Some(n) => j + n + 1, .None => end }
+            let digits = seq.keep(b[j..to], { c => c != '{' && c != '}' })
+            match hex(digits, 0x10ffff) {
+                .Some(h) if h < 0xd800 || h > 0xdfff => (std.bytes.of_str(std.text.from_scalar(std.text.Char(h.to_u32()))), to),
+                _ => ([], to),
+            }
+        }
+        // a line continued: its newline and the next line's indent are no part of the value
+        '\n' => {
+            let k = j
+            while k < end && std.text.is_ascii_space(b[k]) { k += 1 }
+            ([], k)
+        }
+        other => ([other], j),
+    }
+}
+
+priv fn hex(digits: [u8], max: u64) -> Option<u64> {
+    nums.in_radix(sh.text(digits), 16, max)
+}
+
+/// `#` comments, and strings (Python's triple-quoted too) as literals:
+/// Python, a shell script, a Dockerfile.
+priv fn lex_hash(b: [u8]) -> Vec<Part> {
+    let parts = Vec.filled(b.len, Part.Code)
+    let i = 0u64
+    // bounded: each pass moves `i` forward
+    while i < b.len {
+        let c = b[i]
+        let start = i
+        if c == '#' {
+            i = line_end(b, i)
+            mark(mut parts, start, i, Part.Comment)
+        } else if c == '"' || c == '\'' {
+            let triple: Vec<u8> = Vec.filled(3, c)
+            i = if starts_at(b, i, triple) {
+                match find(b, i + 3, triple) { .Some(e) => e + 3, .None => b.len }
+            } else {
+                quoted_end(b, i, c, true)
+            }
+            mark(mut parts, start, i, Part.Literal)
+        } else {
+            i += 1
+        }
+    }
+    parts
+}
+
+
+/// `b.get(i)`, a copy.
+priv fn byte_at(b: [u8], i: u64) -> Option<u8> {
+    if i < b.len { .Some(b[i]) } else { .None }
+}

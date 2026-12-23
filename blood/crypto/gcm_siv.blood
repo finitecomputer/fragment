@@ -1,0 +1,169 @@
+/// AES-256-GCM-SIV (RFC 8452), as the Rust crate `aes-gcm-siv` was used: the
+/// buffer sealed or opened in place, its tag apart. UNAUDITED: see
+/// package.blood.
+///
+/// A nonce used twice under one key shows only whether the same bytes were
+/// sealed with the same associated data.
+///
+/// POLYVAL is the crate `polyval`'s own arithmetic for 64-bit machines, from
+/// BearSSL's `ghash_ctmul64.c` (MIT, Copyright (c) 2016 Thomas Pornin and
+/// (c) 2019-2026 The RustCrypto Project Developers: LICENSE-polyval.txt):
+/// multiplications of whole words, with no branch and no table.
+namespace fragment.crypto
+
+/// The key-generating key, its rounds spread out.
+pub struct Aes256GcmSiv { priv rounds: [u8; 240] }
+
+/// RFC 8452 section 6: the most a text or its associated data may hold.
+priv const SIV_MAX: u64 = 68_719_476_736
+
+pub fn Aes256GcmSiv.new(key: [u8; 32]) -> Aes256GcmSiv {
+    let rounds: [u8; 240] = [0; 240]
+    let _ = aes_expand_rk(key, mut rounds)
+    Aes256GcmSiv { rounds }
+}
+
+/// Seals `buf` in place and answers its tag (`encrypt_inout_detached`).
+pub fn Aes256GcmSiv.encrypt_detached(c: Aes256GcmSiv, nonce: [u8; 12], aad: [u8], mut buf: [u8]) -> [u8; 16]
+    requires aad.len <= 68_719_476_736 && buf.len <= 68_719_476_736 {
+    let s = siv_keys(c, nonce)
+    let tag = siv_tag(s, nonce, aad, buf)
+    siv_ctr(s, tag, mut buf)
+    tag
+}
+
+/// Opens `buf` in place. Refused, with `buf` as it came, when it is not what
+/// was sealed with this key, nonce and associated data.
+pub fn Aes256GcmSiv.decrypt_detached(c: Aes256GcmSiv, nonce: [u8; 12], aad: [u8], mut buf: [u8], tag: [u8; 16]) fails { NotSealed } {
+    if aad.len() > SIV_MAX || buf.len() > SIV_MAX + 16 { fail NotSealed {} }
+    let s = siv_keys(c, nonce)
+    siv_ctr(s, tag, mut buf)
+    if std.crypto.ct_eq_fixed(siv_tag(s, nonce, aad, buf), tag) { return }
+    siv_ctr(s, tag, mut buf)
+    fail NotSealed {}
+}
+
+/// One nonce's keys.
+priv struct Siv { mac: Field, planes: [u8; 3840] }
+
+/// RFC 8452 section 4: the first halves of six blocks, a counter and the
+/// nonce each: the hash's key, then the cipher's.
+priv fn siv_keys(c: Aes256GcmSiv, nonce: [u8; 12]) -> Siv {
+    let planes: [u8; 3840] = [0; 3840]
+    aes_rk_to_planes(c.rounds, 14, mut planes)
+    let batch: [u8; 256] = [0; 256]
+    for i in 0..6 {
+        batch[16 * i] = i.to_u8()
+        for j in 0..12 { batch[16 * i + 4 + j] = nonce[j] }
+    }
+    aes_encrypt(planes, 14, mut batch)
+    let key: [u8; 32] = [0; 32]
+    for i in 0..4 { for j in 0..8 { key[8 * i + j] = batch[16 * (i + 2) + j] } }
+    let mac = Field { lo: std.bytes.load_u64_le(batch, 0), hi: std.bytes.load_u64_le(batch, 16) }
+    let _ = aes_expand(key, mut planes)
+    std.mem.volatile_zero(mut key)
+    std.mem.volatile_zero(mut batch)
+    Siv { mac, planes }
+}
+
+priv fn siv_tag(s: Siv, nonce: [u8; 12], aad: [u8], plain: [u8]) -> [u8; 16] {
+    let sum = polyval_padded(s.mac, Field { lo: 0, hi: 0 }, aad)
+    sum = polyval_padded(s.mac, sum, plain)
+    sum = field_mul(Field { lo: sum.lo ^ aad.len() * 8, hi: sum.hi ^ plain.len() * 8 }, s.mac)
+    let batch: [u8; 256] = [0; 256]
+    std.bytes.store_u64_le_slice(mut batch, 0, sum.lo)
+    std.bytes.store_u64_le_slice(mut batch, 8, sum.hi)
+    for i in 0..12 { batch[i] = batch[i] ^ nonce[i] }
+    batch[15] = batch[15] & 0x7f
+    aes_encrypt(s.planes, 14, mut batch)
+    let tag: [u8; 16] = [0; 16]
+    for i in 0..16 { tag[i] = batch[i] }
+    tag
+}
+
+/// Counter mode from the tag, its first four bytes the counter, little-endian
+/// and wrapping.
+priv fn siv_ctr(s: Siv, tag: [u8; 16], mut buf: [u8]) {
+    let first = std.bytes.load_u32_le(tag, 0)
+    let next = std.bytes.load_u32_le(tag, 4)
+    let hi = std.bytes.load_u64_le(tag, 8) | 0x8000_0000_0000_0000
+    let batch: [u8; 256] = [0; 256]
+    let at: u64 = 0
+    while at < buf.len() {
+        for i in 0..16 {
+            std.bytes.store_u32_le_slice(mut batch, 16 * i, first.wrapping_add(i.to_u32()))
+            std.bytes.store_u32_le_slice(mut batch, 16 * i + 4, next)
+            std.bytes.store_u64_le_slice(mut batch, 16 * i + 8, hi)
+        }
+        first = first.wrapping_add(16)
+        aes_encrypt(s.planes, 14, mut batch)
+        let n = std.num.min(buf.len() - at, 256)
+        let words = n / 8
+        for i in 0..words {
+            let x = std.bytes.load_u64_le(buf, at + 8 * i) ^ std.bytes.load_u64_le(batch, 8 * i)
+            std.bytes.store_u64_le_slice(mut buf, at + 8 * i, x)
+        }
+        for i in 8 * words..n { buf[at + i] = buf[at + i] ^ batch[i] }
+        at += n
+    }
+    std.mem.volatile_zero(mut batch)
+}
+
+/// A number of POLYVAL's field, GF(2^128) modulo x^128 + x^127 + x^126 +
+/// x^121 + 1, its lowest bits first.
+@derive(Copy)
+priv struct Field { lo: u64, hi: u64 }
+
+/// `sum` with `bytes` hashed into it, the last block filled with zeros.
+priv fn polyval_padded(key: Field, sum: Field, bytes: [u8]) -> Field {
+    let sum = sum
+    let whole = bytes.len() / 16
+    for i in 0..whole {
+        let x = Field { lo: std.bytes.load_u64_le(bytes, 16 * i), hi: std.bytes.load_u64_le(bytes, 16 * i + 8) }
+        sum = field_mul(Field { lo: sum.lo ^ x.lo, hi: sum.hi ^ x.hi }, key)
+    }
+    if bytes.len() == 16 * whole { return sum }
+    let last: [u8; 16] = [0; 16]
+    for i in 16 * whole..bytes.len() { last[i - 16 * whole] = bytes[i] }
+    field_mul(Field { lo: sum.lo ^ std.bytes.load_u64_le(last, 0), hi: sum.hi ^ std.bytes.load_u64_le(last, 8) }, key)
+}
+
+/// a * b * x^-128: Karatsuba's three products, the high halves from the bits
+/// reversed, then the reduction by folding.
+priv fn field_mul(a: Field, b: Field) -> Field {
+    let (h0, h1) = (a.lo, a.hi)
+    let (h0r, h1r) = (h0.reverse_bits(), h1.reverse_bits())
+    let (y0, y1) = (b.lo, b.hi)
+    let (y0r, y1r) = (y0.reverse_bits(), y1.reverse_bits())
+    let z0 = bmul64(y0, h0)
+    let z1 = bmul64(y1, h1)
+    let z2 = bmul64(y0 ^ y1, h0 ^ h1) ^ z0 ^ z1
+    let z0h = bmul64(y0r, h0r)
+    let z1h = bmul64(y1r, h1r)
+    let z2h = (bmul64(y0r ^ y1r, h0r ^ h1r) ^ z0h ^ z1h).reverse_bits() >> 1
+    let v0 = z0
+    let v1 = z0h.reverse_bits() >> 1 ^ z2
+    let v2 = z1 ^ z2h
+    let v3 = z1h.reverse_bits() >> 1
+    let v2 = v2 ^ v0 ^ v0 >> 1 ^ v0 >> 2 ^ v0 >> 7
+    let v1 = v1 ^ v0 << 63 ^ v0 << 62 ^ v0 << 57
+    let v3 = v3 ^ v1 ^ v1 >> 1 ^ v1 >> 2 ^ v1 >> 7
+    Field { lo: v2 ^ v1 << 63 ^ v1 << 62 ^ v1 << 57, hi: v3 }
+}
+
+/// The low 64 bits of the carry-less product: the bits three apart, so that
+/// what is carried falls where nothing is kept.
+@inline
+priv fn bmul64(x: u64, y: u64) -> u64 {
+    let m0: u64 = 0x1111_1111_1111_1111
+    let m1 = m0 << 1
+    let m2 = m0 << 2
+    let m3 = m0 << 3
+    let (x0, x1, x2, x3) = (x & m0, x & m1, x & m2, x & m3)
+    let (y0, y1, y2, y3) = (y & m0, y & m1, y & m2, y & m3)
+    let z0 = x0.wrapping_mul(y0) ^ x1.wrapping_mul(y3) ^ x2.wrapping_mul(y2) ^ x3.wrapping_mul(y1)
+    let z1 = x0.wrapping_mul(y1) ^ x1.wrapping_mul(y0) ^ x2.wrapping_mul(y3) ^ x3.wrapping_mul(y2)
+    let z2 = x0.wrapping_mul(y2) ^ x1.wrapping_mul(y1) ^ x2.wrapping_mul(y0) ^ x3.wrapping_mul(y3)
+    let z3 = x0.wrapping_mul(y3) ^ x1.wrapping_mul(y2) ^ x2.wrapping_mul(y1) ^ x3.wrapping_mul(y0)
+    z0 & m0 | z1 & m1 | z2 & m2 | z3 & m3
+}

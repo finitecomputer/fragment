@@ -1,0 +1,480 @@
+/// The hosted lane's sweep: what a run made on a preview, removed.
+///
+/// A preview is shared: several sessions run the hosted lane on it at
+/// once, so a sweep removes one run's fragments unless told otherwise. A
+/// hosted run labels its fragments `e2e-<run>-<base>` (`label`): its id
+/// (`RUN_HEX` hex digits: the clock as it starts, then a random nonce)
+/// right after the prefix, so a label a lane extends (`<agent label>-chat`)
+/// still names its run. A sweep signs e2e people in again (a session that
+/// leaves the paid calls they were lent as they are: a run beside it may be
+/// spending them) and acts as them: it has no power of its own.
+///
+/// **Whom it signs in** (`Who`). A run notes the emails its people signed
+/// in by as it ends (`note_run_people`), so its sweep signs in those alone,
+/// a handful, rather than every e2e person on the preview (hundreds, each
+/// sign-in a registry call and two to their ledger: FIN-362). Nothing
+/// smaller is open to it: a preview's levers list no fragments by label
+/// (the registry's lever is no route there), so a fragment is found as its
+/// owner, signed in. A run not noted here (another checkout's) and
+/// `--sweep-all` walk every e2e person (the levers' list).
+///
+/// **A failure is skipped and said.** A person whose sign-in, list or
+/// computers did not answer, a fragment that did not go, a computer that
+/// did not sleep: each is noted (`Swept::left`) and the sweep goes on;
+/// `left` decides its exit, after it has said what it did.
+///
+/// - **`Scope::Run`** (`--sweep <run>`; `--sweep`, the last run that
+///   finished here; a rehearsal's end) deletes that run's fragments,
+///   whatever their age, and no other. It puts a person's computer to sleep
+///   when it deleted one of theirs and spared none of the e2e's: e2e people
+///   are mostly made fresh by a run, but a few sign in by a fixed email in
+///   every run, and another run may be using their computer.
+/// - **`Scope::All`** (`--sweep-all`, for when nothing else runs there)
+///   deletes every e2e fragment but those younger than `SPARED_FOR_MS` (a
+///   run started meanwhile may be using them) and those whose age does not
+///   answer. It puts a person's computer to sleep unless it spared one of
+///   their fragments.
+///
+/// Either says what it kept, and why (`Swept::report`).
+namespace fragment.e2e.hosted.sweep
+
+/// A run's id starts with this many hex digits of its clock, so ids sort
+/// by when their runs started.
+priv const CLOCK_HEX: u64 = 6
+/// Then this many of a random nonce (a `u16`), so two runs started in the
+/// same second, in one checkout or on one preview, have ids of their own.
+priv const NONCE_HEX: u64 = 4
+/// A run's id is this many lowercase hex digits.
+pub const RUN_HEX: u64 = CLOCK_HEX + NONCE_HEX
+/// The values a run's clock cycles through (16^6 seconds: about 194 days,
+/// so a run's labels are new beside any earlier run's still on the preview).
+priv const CLOCKS: i64 = 1i64 << (4 * CLOCK_HEX.to_i64())
+/// `--sweep-all` spares a fragment younger than this: a run started after
+/// whoever chose to sweep everything may be using it. A whole hosted run
+/// takes well under an hour (agent-smoke, the longest section, half of one).
+pub const SPARED_FOR_MS: i64 = 60 * 60 * 1000
+/// The pages of e2e people one sweep walks at most (a page is 100).
+priv const PAGES_MAX: u64 = 100
+/// The spared fragments a report names one by one; the rest it counts.
+priv const NAMED_MAX: u64 = 20
+
+// a run's clock fits an i64
+priv const HOLDS_1: () = { assert CLOCK_HEX * 4 < 63 }
+// a nonce is a u16's hex
+priv const HOLDS_2: () = { assert NONCE_HEX == 2 * 2 }
+priv const HOLDS_3: () = { assert SPARED_FOR_MS > 0 }
+
+/// The id of a run that starts at `now_s`, drawing `nonce`.
+pub fn run_id(now_s: i64, nonce: u16) -> str {
+    // Rust's `rem_euclid`: never below 0
+    let clock = (now_s % CLOCKS + CLOCKS) % CLOCKS
+    let id = "${base.fmt(clock, "0${CLOCK_HEX}x")}${base.fmt(nonce, "0${NONCE_HEX}x")}"
+    assert is_run(id) // a run's id is {RUN_HEX} hex digits: {id:?}
+    id
+}
+
+/// Whether `text` is a run's id: `RUN_HEX` lowercase hex digits.
+pub fn is_run(text: str) -> bool {
+    text.len() == RUN_HEX && std.bytes.of_str(text).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// The label a hosted run gives `base`: `e2e-<run>-<base>`.
+pub fn label(run: str, base: str) -> str {
+    assert is_run(run) // a run's id is {RUN_HEX} hex digits: {run:?}
+    assert !base.is_empty() // a label names what it is after its run
+    "${fragment.core.levers.E2E_LABEL_PREFIX}$run-$base"
+}
+
+/// The run a label names (`e2e-<run>-…`), if it names one. A label of an
+/// older layout (`e2e-<base>-<run>`), or one made by hand, names none.
+pub fn run_of(label: str) -> Option<str> needs { e2e.All } {
+    let rest = (try label.strip_prefix(fragment.core.levers.E2E_LABEL_PREFIX)).ok()?
+    let (run, base) = base.split_once(rest, "-")?
+    if is_run(run) && !base.is_empty() {
+        .Some(run)
+    } else {
+        .None
+    }
+}
+
+/// What a sweep removes.
+@derive(Eq)
+pub enum Scope {
+    /// One run's fragments, by its id.
+    Run(str),
+    /// Every e2e fragment at least this old (ms): `--sweep-all` spares
+    /// `SPARED_FOR_MS`.
+    All { spared_for_ms: i64 },
+}
+
+/// Why a sweep kept a fragment.
+@derive(Eq, Ord)
+pub enum Kept {
+    /// Not the e2e's: its label does not start `e2e-`.
+    NotE2e,
+    /// Another run's, by its label (`None`: the label names no run).
+    OtherRun(Option<str>),
+    /// Younger than the sweep spares: its age, in ms.
+    Young(i64),
+    /// Its age did not answer, so the sweep cannot tell it is old enough.
+    AgeUnknown,
+}
+
+/// What a sweep does with one of an e2e person's fragments.
+@derive(Eq)
+pub enum Choice {
+    Delete,
+    Keep(Kept),
+}
+
+/// The choice for the fragment labelled `label`. `created_ms` asks when it
+/// was made, and only `Scope::All` asks (it costs a call).
+pub fn choose(scope: Scope, label: str, created_ms: || -> Option<i64>, now_ms: i64) -> Choice needs { e2e.All } {
+    if !label.starts_with(fragment.core.levers.E2E_LABEL_PREFIX) {
+        return Choice.Keep(Kept.NotE2e)
+    }
+    match scope {
+        .Run(run) => match run_of(label) {
+            .Some(of) if of == run => Choice.Delete,
+            of => Choice.Keep(Kept.OtherRun(of.map({ move x => "$x" }))),
+        },
+        .All { spared_for_ms } => match created_ms() {
+            .None => Choice.Keep(Kept.AgeUnknown),
+            // a fragment the clocks put in the future is young: kept
+            .Some(at) if now_ms - at >= spared_for_ms => Choice.Delete,
+            .Some(at) => Choice.Keep(Kept.Young(now_ms - at)),
+        },
+    }
+}
+
+/// What a sweep does with a person's computers.
+@derive(Copy, Eq)
+pub enum Computers {
+    /// Not the sweep's to touch: the person is not the run's.
+    Untouched,
+    /// Left awake: the sweep spared one of the person's fragments, so a
+    /// run may be using them.
+    LeftAwake,
+    Sleep,
+}
+
+/// The fate of a person's computers, once the sweep chose to delete
+/// `chosen` of their fragments and spared `spared` of the e2e's.
+pub fn computers(scope: Scope, chosen: u64, spared: u64) -> Computers {
+    let ours = match scope {
+        .Run(_) => chosen > 0,
+        // every e2e person is the whole sweep's
+        .All { .. } => true,
+    }
+    match (ours, spared) {
+        (false, _) => Computers.Untouched,
+        (true, 0) => Computers.Sleep,
+        (true, _) => Computers.LeftAwake,
+    }
+}
+
+/// Whom a sweep signs in.
+pub enum Who {
+    /// Every e2e person, as the levers list them.
+    Everyone,
+    /// These, by the emails they signed in by (a run's own, as it noted
+    /// them).
+    These(Vec<str>),
+}
+
+/// What a sweep did.
+@derive(Default, Eq)
+pub struct Swept {
+    pub people: u64,
+    /// What it did not do, each said: a sweep again finishes it.
+    pub left: Vec<str>,
+    pub deleted: u64,
+    pub slept: u64,
+    /// The fragments it kept that are not the e2e's.
+    pub not_e2e: u64,
+    /// The e2e fragments it kept, by name, and why.
+    pub spared: Vec<(str, Kept)>,
+    /// The awake computers it left so: their people own a fragment it spared.
+    pub awake: u64,
+}
+
+impl e2e.Debug for Kept {
+    fn debug(x: Kept) -> str {
+        match x {
+            .NotE2e => "NotE2e",
+            .OtherRun(run) => "OtherRun(${e2e.debug(run)})",
+            .Young(age) => "Young($age)",
+            .AgeUnknown => "AgeUnknown",
+        }
+    }
+}
+
+impl e2e.Debug for Swept {
+    fn debug(x: Swept) -> str {
+        "Swept { people: ${x.people}, left: ${e2e.debug(x.left)}, deleted: ${x.deleted}, slept: ${x.slept}, not_e2e: ${x.not_e2e}, spared: ${e2e.debug(x.spared)}, awake: ${x.awake} }"
+    }
+}
+
+/// The fragments spared for `why`.
+pub fn Swept.spared_for(me: Swept, why: |Kept| -> bool) -> Vec<str> {
+    let names: Vec<str> = []
+    for held in me.spared {
+        if why(held.1) { names.push(held.0.clone()) }
+    }
+    names
+}
+
+/// What it kept, and why: other runs' fragments counted by run, the
+/// young ones named with their age, and the computers it left awake.
+pub fn Swept.report(me: Swept) -> str {
+    let by_run: sorted.Map<str, u64> = sorted.Map.new()
+    let young: Vec<str> = []
+    let unknown = 0u64
+    for (name, why) in me.spared {
+        match why {
+            .OtherRun(run) => by_run.edit(run.clone() ?? "no run id", 0, { mut n => n += 1 }),
+            .Young(age_ms) => young.push("$name (${std.num.max((age_ms), 0) / 60_000} min old)"),
+            .AgeUnknown => unknown += 1,
+            .NotE2e => base.broken<()>("a fragment not the e2e's is counted, not spared"),
+        }
+    }
+    let out = "kept ${count(me.spared.len(), "e2e- fragment")}"
+    if !by_run.is_empty() {
+        let runs: Vec<str> = by_run.pairs().map({ pair => let (run, n) = pair; "$run ($n)" })
+        let all = 0u64
+        for n in by_run.values() { all += n }
+        out.push("\n  $all of other runs: ${std.text.join(runs, ", ")}")
+    }
+    if !young.is_empty() {
+        let more = young.len().saturating_sub(NAMED_MAX)
+        young.truncate(NAMED_MAX)
+        out.push("\n  ${young.len() + more} younger than ${SPARED_FOR_MS / 60_000} min (a run may be using them): ${std.text.join(young, ", ")}")
+        if more > 0 {
+            out.push(", and $more more")
+        }
+    }
+    if unknown > 0 {
+        out.push("\n  $unknown whose age did not answer")
+    }
+    out.push("\nkept ${count(me.not_e2e, "fragment")} not the e2e's; left ${count(me.awake, "computer")} awake (their people own a fragment kept)")
+    if !me.left.is_empty() {
+        out.push("\nleft ${count(me.left.len(), "thing")} undone (sweep again):\n  ${std.text.join(me.left, "\n  ")}")
+    }
+    out
+}
+
+/// `n` of `noun`, as a person says it.
+priv fn count(n: u64, noun: str) -> str {
+    match n {
+        1 => "1 $noun",
+        _ => "$n ${noun}s",
+    }
+}
+
+/// A call as the shell makes it, with a platform session (the sweep's
+/// people have no key).
+pub fn shell(api: fragment.e2e.api.Api, session: str, method: str, path: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call {
+        method: method.clone(),
+        url: "${api.base}$path",
+        cookie: .Some("fragment_session=$session"),
+        extra: [("x-fragment-shell", "1"), ("sec-fetch-site", "same-origin"), ("origin", api.base.clone())],
+        ..fragment.e2e.api.Call.default()
+    })?
+}
+
+/// When `name` was made, in ms: its earliest member's `addedAt` (its owner
+/// joined as it was made). `None` when that does not answer.
+priv fn created_ms(api: fragment.e2e.api.Api, session: str, name: str) -> Option<i64> needs { e2e.All } {
+    let r = (try shell(api, session, "GET", "/api/f/$name/members")).ok()?
+    if r.status != 200 {
+        return .None
+    }
+    seq.least(seq.filter_map(js.array(js.at(r.body, "members"))?, { m => js.at(m, "addedAt").as_i64() }))
+}
+
+/// The sweep of `scope`, on the deployment `api` reaches (a preview, or a
+/// rehearsal's node), as of `now_ms`, signing in `who`. A failure is in
+/// `Swept::left`, the rest done; only a list of people that did not answer
+/// ends it early (there is no one further to reach).
+pub fn sweep_on(api: fragment.e2e.api.Api, scope: Scope, who: Who, now_ms: i64) -> Swept needs { e2e.All } {
+    assert api.signs_in_by_levers() // a sweep signs the e2e people in through the levers
+    match scope {
+        .Run(run) => assert is_run(run),
+        .All { spared_for_ms } => assert spared_for_ms >= 0,
+    }
+    let swept = Swept.default()
+    match who {
+        .These(emails) => {
+            for email in emails {
+                sweep_person(api, scope, email, now_ms, mut swept)
+            }
+        }
+        .Everyone => {
+            let after: Option<str> = .None
+            for page in 0..=PAGES_MAX {
+                if page == PAGES_MAX {
+                    swept.left.push("more than $PAGES_MAX pages of e2e people: the rest")
+                    break
+                }
+                let r = match (try api.unsigned("POST", "/api/test/people", .Some(js.obj([("after", js.of(after))])))) {
+                    .Ok(r) if r.status == 200 => r,
+                    .Ok(r) => {
+                        swept.left.push("the e2e people after ${e2e.debug(after)}: $r")
+                        break
+                    }
+                    .Err(e) => {
+                        swept.left.push("the e2e people after ${e2e.debug(after)}: $e")
+                        break
+                    }
+                }
+                for person in js.items(js.at(r.body, "people")) {
+                    match js.at(person, "email").as_str() {
+                        .Some(email) => sweep_person(api, scope, email, now_ms, mut swept),
+                        .None => swept.left.push("an e2e person with no email: ${e2e.said(person)}"),
+                    }
+                }
+                after = js.at(r.body, "next").as_str().map({ move x => "$x" })
+                if after.is_none() {
+                    break
+                }
+            }
+        }
+    }
+    if scope is .Run(run) {
+        assert swept.spared.all({ pair => let (n, _) = pair; run_of(fragment.proto.split_fragment_name(n).map_or("", { move pair => let (label, _) = pair; label })) != .Some(run.clone()) }) // a run's sweep spares none of its run's
+    }
+    swept
+}
+
+/// One e2e person's part of a sweep: signed in again, their fragments
+/// chosen (`choose`) and deleted, their computers put to sleep or left
+/// (`computers`). What does not answer is noted and passed.
+priv fn sweep_person(api: fragment.e2e.api.Api, scope: Scope, email: str, now_ms: i64, mut swept: Swept) needs { e2e.All } {
+    swept.people += 1
+    let session = match (try api.e2e_session(email)) {
+        .Ok((session, _)) => session,
+        .Err(e) => return swept.left.push("signing $email in: $e"),
+    }
+    sweep_session(api, scope, email, session, now_ms, false, mut swept)
+}
+
+/// Scenario recovery already verified this session against the journal.
+/// Only a freshly provisioned world identity is exclusively ours, even
+/// before its first fragment, or if listing fragments fails.
+pub fn sweep_session(api: fragment.e2e.api.Api, scope: Scope, email: str, session: str, now_ms: i64, exclusive: bool, mut swept: Swept) needs { e2e.All } {
+    if exclusive {
+        sweep_computers(api, session, email, Computers.Sleep, mut swept)
+    }
+    let listed = match (try shell(api, session, "GET", "/api/fragments")) {
+        .Ok(r) if r.status == 200 => r,
+        .Ok(r) => return swept.left.push("listing $email's fragments: $r"),
+        .Err(e) => return swept.left.push("listing $email's fragments: $e"),
+    }
+    // a delete answers within one round of its members' lists (the cell's
+    // ended.rs), well inside the client's 60 s
+    let (chosen, spared) = (0u64, 0u64)
+    for f in js.items(js.at(listed.body, "fragments")).filter({ f => js.at(f, "role") == js.text("owner") }) {
+        let name = (js.at(f, "name").as_str() ?? "")
+        let label = fragment.proto.split_fragment_name(name).map_or(name, { move pair => let (label, _) = pair; label })
+        // A fresh world identity is exclusive to this run, so owned fragments created
+        // by the shell or interactive dogfooding (e.g. skills--xxxx, new chats) belong
+        // to this run too; still never touch another run's e2e-<other>-* fragment.
+        let choice = match choose(scope, label, { => created_ms(api, session, name) }, now_ms) {
+            .Keep(.NotE2e) if exclusive => Choice.Delete,
+            other => other,
+        }
+        match choice {
+            .Keep(.NotE2e) => swept.not_e2e += 1,
+            .Keep(why) => {
+                spared += 1
+                swept.spared.push(("$name", why))
+            }
+            .Delete => {
+                chosen += 1
+                match (try shell(api, session, "DELETE", "/api/f/$name")) {
+                    .Ok(r) if r.status == 200 || r.status == 404 => swept.deleted += 1,
+                    .Ok(r) => swept.left.push("deleting $name: $r"),
+                    .Err(e) => swept.left.push("deleting $name: $e"),
+                }
+            }
+        }
+    }
+    if !exclusive {
+        sweep_computers(api, session, email, computers(scope, chosen, spared), mut swept)
+    }
+}
+
+priv fn sweep_computers(api: fragment.e2e.api.Api, session: str, email: str, fate: Computers, mut swept: Swept) needs { e2e.All } {
+    if fate == Computers.Untouched {
+        return
+    }
+    let listed = match (try shell(api, session, "GET", "/api/computers")) {
+        .Ok(r) if r.status == 200 => r,
+        .Ok(r) => return swept.left.push("listing $email's computers: $r"),
+        .Err(e) => return swept.left.push("listing $email's computers: $e"),
+    }
+    let .Some(computers) = js.array(js.at(listed.body, "computers")) else {
+        return swept.left.push("missing computers in sweep response")
+    }
+    for c in computers.filter({ c => js.at(c, "phase") != js.text("asleep") }) {
+        if fate == Computers.LeftAwake {
+            swept.awake += 1
+            continue
+        }
+        let id = (js.at(c, "computer").as_str() ?? "")
+        match (try shell(api, session, "POST", "/api/computers/$id/sleep")) {
+            .Ok(r) if r.status == 200 && (js.at(r.body, "phase") == js.text("asleep") || js.at(r.body, "phase") == js.text("sleeping")) => swept.slept += 1,
+            .Ok(r) => swept.left.push("putting $id to sleep: $r"),
+            .Err(e) => swept.left.push("putting $id to sleep: $e"),
+        }
+    }
+}
+
+/// Where a hosted run that finished here notes its id, for `--sweep`
+/// without one: one file a preview, in this checkout's target directory
+/// (another checkout's runs are its own).
+pub fn last_run_file(preview: fragment.e2e.api.Preview) -> str needs { e2e.All } {
+    paths.join(paths.join(fragment.devstack.repo_root(), "target/e2e"), "hosted-${preview.branch}.${preview.zone}.last-run")
+}
+
+/// Notes `run` as the last run that finished here on `preview`.
+pub fn note_last_run(preview: fragment.e2e.api.Preview, run: str) needs { e2e.All } fails { base.Oops } {
+    assert is_run(run) // a run's id is {RUN_HEX} hex digits: {run:?}
+    let file = last_run_file(preview)
+    let dir = paths.parent(file) ?? fail base.oops("the file is in a directory")
+    files.create_dir_all(dir) catch { e => fail base.oops("$e") }
+    files.write_text(file, "$run\n") catch { e => fail base.within(e, "write ${file}") }
+}
+
+/// Where a hosted run that finished here notes the emails its people
+/// signed in by, for its sweep (`Who::These`): one file a run.
+pub fn run_people_file(preview: fragment.e2e.api.Preview, run: str) -> str needs { e2e.All } {
+    paths.join(paths.join(fragment.devstack.repo_root(), "target/e2e"), "hosted-${preview.branch}.${preview.zone}.$run.people")
+}
+
+/// Notes `emails` as the people of `run` on `preview`, one a line.
+pub fn note_run_people(preview: fragment.e2e.api.Preview, run: str, emails: [str]) needs { e2e.All } fails { base.Oops } {
+    assert is_run(run) // a run's id is {RUN_HEX} hex digits: {run:?}
+    assert emails.all({ e => !e.is_empty() && !e.contains("\n") }) // an email is one line
+    let file = run_people_file(preview, run)
+    let dir = paths.parent(file) ?? fail base.oops("the file is in a directory")
+    files.create_dir_all(dir) catch { e => fail base.oops("$e") }
+    files.write_text(file, base.concat(seq.map(emails, { e => "$e\n" }))) catch { e => fail base.within(e, "write ${file}") }
+}
+
+/// The people `run` noted here on `preview`, if it ran here.
+pub fn run_people(preview: fragment.e2e.api.Preview, run: str) -> Option<Vec<str>> needs { e2e.All } {
+    let text = (try files.read_to_string(run_people_file(preview, run))).ok()?
+    .Some(seq.keep(text.lines().map({ l => base.trim(l) }), { l => !l.is_empty() }))
+}
+
+/// The last run that finished here on `preview`, as `note_last_run` noted it.
+pub fn last_run(preview: fragment.e2e.api.Preview) -> str needs { e2e.All } fails { base.Oops } {
+    let file = last_run_file(preview)
+    let text = files.read_to_string(file) catch { e => fail base.within(e,
+        "no hosted run of ${preview.platform()} finished in this checkout (${file}): name one (`--sweep <run>`, the $RUN_HEX hex digits after `e2e-` in its labels), or `--sweep-all` when nothing else runs there") }
+    let run = base.trim(text)
+    if !(is_run(run)) { fail base.oops("${file} holds ${base.quoted(run)}, not a run's id: name one (`--sweep <run>`)") }
+    "$run"
+}

@@ -1,0 +1,1556 @@
+/// Channels (docs/MODEL.md): append-only, ordered, per-fragment logs. The
+/// platform writes `events` (the audit trail) and `ops` (one record per
+/// applied mutation); mutations publish to the app channels their
+/// fragment.json declares. Clients read: a page at a time over the API, or
+/// live from a cursor over the fragment's `__live` socket.
+///
+/// A channel fragment.json declares with a `post` role takes posts (decision
+/// R18): the platform appends a member's record for them, with no
+/// app code (a chat needs no worker). A post is checked as a call is (the
+/// role, the public call budget, the id), bounded as a record is, keyed by
+/// its poster and id as a mutation is, and reaches sockets, subscriptions,
+/// and triggers as a mutation's record does (`post`). Such a channel keeps
+/// its newest `limits::POSTED_KEPT` records, as `events` and `ops` keep
+/// theirs (`append`): the oldest go, with their posts' keys.
+///
+/// A mutation's effects are applied after the facet commits it. Before it
+/// calls the facet, the supervisor records the mutation as pending: its
+/// ledger id, operation, principal, and depth are the supervisor's own
+/// facts, never read back from the app's tables (which the app can write).
+/// The row's `seq` is the run: the facet stores it beside its ledger row,
+/// and it keys the run's effects (`<ledger id>#<run>`, index), so applying
+/// them again (a retry after a passing failure, or the sweep after a crash
+/// between the facet's commit and the supervisor's) appends nothing twice,
+/// while the same id run again after the ledger forgot it is a new run
+/// with keys of its own. The `ops` record is written last, in the same
+/// step that drops the pending row.
+///
+/// The effects are decoded and checked here before any is applied
+/// (`fragment_core::effects`). A refusal is for good: all of the
+/// mutation's effects are dropped, `events` says why, and the mutation
+/// still counts as applied, so one bad effect never blocks the app. A
+/// passing failure (code.storage, the delivery queue) leaves the row
+/// pending, and the alarm tries it again later. A try again appends no
+/// record twice, and for a record an earlier try appended it writes no
+/// delivery twice but starts whatever of its triggered runs did not start
+/// (`published`).
+namespace fragment.cell.channels
+
+/// Both channel doors use the same cursors. Backwards reads never accept
+/// `after` too: silently choosing one could skip a page of history.
+pub fn page_query(url: std.url.Url) -> (i64, Option<i64>, u64) fails { fragment.cell.error.CellError } {
+    let after = forms.of_url(url).find({ pair => let (k, _) = pair; k == "after" }).map({ move pair => let (_, v) = pair; v.clone() })
+    let before = forms.of_url(url).find({ pair => let (k, _) = pair; k == "before" }).map({ move pair => let (_, v) = pair; v.clone() })
+    if after.is_some() && before.is_some() {
+        fail fragment.cell.error.CellError.invalid("choose after or before, not both")
+    }
+    let after = (after.map({ move value: str => nums.read_i64(value).filter({ n => n >= 0 }) ?? fail fragment.cell.error.CellError.invalid("a channel cursor must be a nonnegative integer") }) ?? 0)
+    let before = before.map({ move value: str => nums.read_i64(value).filter({ n => n >= 0 }) ?? fail fragment.cell.error.CellError.invalid("a channel cursor must be a nonnegative integer") })
+    let limit = (forms.of_url(url).find({ pair => let (k, _) = pair; k == "limit" }).map({ move pair => let (_, v) = pair; v.clone() }).map({ move v => (ints.u32_radix(v, 10) catch { _ => fail fragment.cell.error.CellError.invalid("limit must be an integer") }).to_u64() }) ?? fragment.proto.limits.CHANNEL_PAGE)
+    (after, before, limit)
+}
+
+/// The `meta` row of a postable channel's running total of body bytes
+/// (`posted_bytes`).
+priv fn posted_key(channel: str) -> str {
+    "${fragment.cell.fragment.MetaKey.PostedBytes.key()}:$channel"
+}
+
+/// Records one read of a page takes from storage at a time (at most
+/// 6.4 MiB of bodies), so a page cut by its bytes reads little past them.
+priv const PAGE_READ_BATCH: u64 = 100
+/// Due pending mutations one sweep settles.
+priv const SWEEP_ROWS: i64 = 64
+/// Mutations waiting for their effects; past this, new mutations are
+/// refused until they drain.
+priv const PENDING_MAX: u64 = 10_000
+/// A passing failure tries again after 10 s, the wait doubling up to an
+/// hour, at most 60 times: about two days in all.
+priv const RETRY_FIRST_MS: i64 = 10_000
+priv const RETRY_WAIT_MAX_MS: i64 = 3_600_000
+priv const TRIES_MAX: i64 = 60
+
+/// The wait before try number `tries` (from 1).
+priv fn retry_after_ms(tries: i64) -> i64 {
+    let wait = RETRY_FIRST_MS
+    let i = 1
+    while i < tries && wait < RETRY_WAIT_MAX_MS {
+        wait *= 2
+        i += 1
+    }
+    if wait > RETRY_WAIT_MAX_MS {
+        RETRY_WAIT_MAX_MS
+    } else {
+        wait
+    }
+}
+
+/// How long a passing failure is tried again, in all: a retry of a post,
+/// a mutation's effects or a publish comes within it.
+pub fn retry_horizon_ms() -> i64 {
+    let total = 0
+    let tries = 1
+    while tries <= TRIES_MAX {
+        total += retry_after_ms(tries)
+        tries += 1
+    }
+    total
+}
+
+// A late try must still find what its first try left: the keys that make
+// a commit or a push happen once, and the facet's ledger row.
+priv const HOLDS_1: () = { assert retry_horizon_ms() < fragment.cell.files.WRITES_KEPT_MS }
+priv const HOLDS_2: () = { assert retry_horizon_ms() < fragment.cell.ops.LEDGER_KEPT_MS }
+
+/// A post's record is the one effect of its key (`post_key`).
+priv const POST_INDEX: i64 = 0
+/// A post is a call from outside, as a mutation called from outside is
+/// (depth 0): the runs its record triggers are one hop deeper, as that
+/// mutation's records' are.
+priv const POST_TRIGGERS_DEPTH: u32 = 1
+
+// A post's retry within the horizon finds the runs its first try started.
+priv const HOLDS_3: () = { assert retry_horizon_ms() < fragment.proto.limits.RUN_RETENTION_MS }
+
+/// What keys a post: its poster and their id (`ops::callers_id`: with the
+/// asker an agent posts for), for as long as its record is kept. A
+/// mutation's effects are keyed `<ledger id>#<run>`, so the two never meet.
+priv fn post_key(principal: str, other: Option<str>, id: str) -> str {
+    "post:${fragment.cell.ops.callers_id(principal, other, id)}"
+}
+
+/// A mutation the supervisor recorded before the facet ran it, not yet settled.
+pub struct Pending {
+    /// The run: new for each run of the ledger id, stored by the facet with its row.
+    pub seq: i64,
+    /// `<principal>/<the caller's operation id>`: the facet's ledger key.
+    pub ledger_id: str,
+    pub op: str,
+    pub principal: str,
+    /// How deep in a chain of triggered runs the mutation ran.
+    pub depth: u32,
+    /// Passing failures so far.
+    pub tries: i64,
+    /// The app code that ran it (its loader id), as installed when it began:
+    /// what its records are stamped by (`code_author`). `None` on a row
+    /// from before the stamp.
+    pub code: Option<str>,
+}
+
+/// What keys this run's effects: its records, its commit, its pushes, its `ops` record.
+pub fn Pending.key(me: Pending) -> str {
+    "${me.ledger_id}#${me.seq}"
+}
+
+/// The caller's operation id.
+fn Pending.id(me: Pending) -> str {
+    base.split_once(me.ledger_id, "/").map_or(me.ledger_id.clone(), { move pair => let (_, id) = pair; id })
+}
+
+priv const PENDING_COLUMNS: str = "seq, ledger_id, op, principal, depth, tries, code"
+
+priv fn pending_of(r: std.json.Value) -> Pending {
+    Pending {
+        seq: base.must(js.at(r, "seq").as_i64(), "pending.seq is INTEGER"),
+        ledger_id: "${(base.must(js.at(r, "ledger_id").as_str(), "pending.ledger_id is TEXT"))}",
+        op: "${(base.must(js.at(r, "op").as_str(), "pending.op is TEXT"))}",
+        principal: "${(base.must(js.at(r, "principal").as_str(), "pending.principal is TEXT"))}",
+        depth: base.must(js.at(r, "depth").as_u64().and_then({ move d => (try ints.u32(d)).ok() }), "pending.depth is a small INTEGER"),
+        tries: base.must(js.at(r, "tries").as_i64(), "pending.tries is INTEGER"),
+        code: js.at(r, "code").as_str().map({ move x => x.clone() }),
+    }
+}
+
+/// How a committed run settled.
+pub enum Settled {
+    Applied,
+    /// The platform refused its effects, all of them, for good.
+    Refused(str),
+}
+
+/// A failure that trying again cannot change: the effect's or the input's.
+priv fn is_refusal(code: fragment.proto.ErrorCode) -> bool {
+    (code is .InvalidRequest | .TooLarge)
+}
+
+/// A stored record as its row holds it.
+@derive(std.Json, shape.Serde)
+priv struct RecordRow {
+    priv channel: str,
+    priv seq: i64,
+    priv at: i64,
+    priv principal: str,
+    /// `None` on a record stored before the stamp (Fragment step 11).
+    priv author: Option<str>,
+    /// Whose ask the platform wrote it for (a schedule's fire: Fragment
+    /// step 15); `None` on any other.
+    priv asker: Option<str>,
+    priv kind: str,
+    priv body: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv op: Option<str>,
+}
+
+/// Each row's record.
+priv fn records_of(rows: [RecordRow]) -> Vec<fragment.proto.ChannelRecord> fails { fragment.cell.error.CellError } {
+    let out = Vec<fragment.proto.ChannelRecord>.with_capacity(rows.len())
+    for row in rows {
+        out.push(row.record()?)
+    }
+    out
+}
+
+/// The body stays the text the cell stored: checked to be JSON, never
+/// parsed into a value only to be written again.
+priv fn RecordRow.record(me: RecordRow) -> fragment.proto.ChannelRecord fails { fragment.cell.error.CellError } {
+    let body = js.raw(me.body) catch { e => fail fragment.cell.error.CellError.host("record ${me.channel}#${me.seq}: its stored body is not JSON: ${js.says(e)}") }
+    // only `append` writes it, and only a name `Author::parse` reads
+    let author = match me.author {
+        .None => Option<fragment.proto.Author>.None,
+        .Some(name) => Option<fragment.proto.Author>.Some((fragment.proto.Author.parse(name) ?? fail fragment.cell.error.CellError.host("record ${me.channel}#${me.seq}: its stored author ${base.quoted(name)} does not decode"))),
+    }
+    let schedule = if author == .Some(fragment.proto.Author.Platform) {
+        me.op.clone().and_then({ move op => fragment.core.schedule.id_of_fire_key(op) })
+    } else {
+        Option<i64>.None
+    }
+    fragment.proto.ChannelRecord { principal: fragment.core.npub.display(me.principal), author, channel: me.channel.clone(), seq: me.seq, at: me.at, kind: me.kind.clone(), body, asker: me.asker.clone(), schedule, mandate: .None }
+}
+
+/// Appends a record, as `principal`, written by `author` (the
+/// platform's stamp: what wrote its words, never the caller's say);
+/// `op` = (ledger id, index) makes it idempotent. Answers the record,
+/// or `None` when that (op, index) already exists. The record answered
+/// is the body given, as it was stored: nothing is read back but its
+/// place.
+pub fn fragment.cell.fragment.FragmentCell.append(me: fragment.cell.fragment.FragmentCell, channel: str, principal: str, author: fragment.proto.Author, kind: str, body: std.json.Value, op: Option<(str, i64)>) -> Option<fragment.proto.ChannelRecord> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.append_asked(channel, (principal.clone(), author, .None), kind, body, op)?
+}
+
+/// `append`, written by the platform for `asker` (a schedule's fire:
+/// its maker, FIN-720), whose ask the record then names.
+pub fn fragment.cell.fragment.FragmentCell.append_asked(me: fragment.cell.fragment.FragmentCell, channel: str, by: (str, fragment.proto.Author, Option<str>), kind: str, body: std.json.Value, op: Option<(str, i64)>) -> Option<fragment.proto.ChannelRecord> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.append_with(channel, by, (.None, .None), kind, body, op)?
+}
+
+/// `append`, its words said on the ask `carried` names (an agent's post
+/// on someone's proven ask: `records.carried`), kept in the same step,
+/// so the asks it hands (asks.rs) and an agent of the same owner's it
+/// asks here (`mandated`) carry it on (FIN-615, PR 16a).
+priv fn fragment.cell.fragment.FragmentCell.append_with(me: fragment.cell.fragment.FragmentCell, channel: str, by: (str, fragment.proto.Author, Option<str>), with: (Option<str>, Option<str>), kind: str, body: std.json.Value, op: Option<(str, i64)>) -> Option<fragment.proto.ChannelRecord> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (principal, author, asker) = by
+    let (carried, subject) = with
+    assert author != fragment.proto.Author.Other // the platform stamps an author it knows
+    assert asker.is_none() || author == fragment.proto.Author.Platform // only the platform writes a record for someone's ask
+    let now = fragment.cell.js.now_ms()
+    let (op_id, idx) = match op {
+        .Some((id, i)) => (id.bound(), worker.SqlStorageValue.Integer(i)),
+        .None => (worker.SqlStorageValue.Null, worker.SqlStorageValue.Null),
+    }
+    // a body serde_json will not keep as raw JSON (fragment_proto::RESERVED_KEY)
+    // is refused, whoever wrote it, before anything is written
+    let raw = fragment.proto.kept_raw(fragment.proto.canonical_json(body)) catch { why => fail fragment.cell.error.CellError.invalid("a record's body: $why") }
+    // retention: the built-in channels keep their newest records; those
+    // people may post to, their newest by count and by bytes (a post's
+    // key goes with its record). Its declaration is read once, here, in
+    // the append's own step, and is all it reads of it: an install may
+    // land at any await before (a post's, or between a mutation's
+    // records), and what a record does follows what is installed as it
+    // is appended.
+    let declared = if seq.has(fragment.proto.BUILTIN_CHANNELS, channel) { Option<fragment.proto.ChannelDecl>.None } else { me.declared_channel(channel)? }
+    let (kept, posted) = match declared {
+        .None => (base.then(seq.has(fragment.proto.BUILTIN_CHANNELS, channel), { => fragment.proto.limits.AUDIT_KEPT }), false),
+        .Some(d) => if d.post.is_some() { (Option<i64>.Some(me.posted_kept()?), true) } else { (Option<i64>.None, false) },
+    }
+    let size = base.sure((try ints.i64(raw.len())), "a body's length fits i64")
+    // its place, taken before any room is made: a channel emptied to fit
+    // it (one record near the byte bound) never numbers from 1 again
+    let next = base.must(js.at(me.rows("SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM records WHERE channel = ?", [channel.bound()])?[0], "n").as_i64(), "a seq is an integer")
+    // room made before the insert, in its turn, so an append past a bound
+    // frees space first; a replay appends nothing, and frees nothing
+    let replayed = match op {
+        .Some((id, i)) => posted && !me.rows("SELECT 1 AS x FROM records WHERE op = ? AND idx = ?", [id.bound(), .Integer(i)])?.is_empty(),
+        .None => false,
+    }
+    let room = if posted && !replayed {
+        Option<i64>.Some(me.make_room(channel, base.must(kept, "a postable channel keeps a count"), size)?)
+    } else {
+        Option<i64>.None
+    }
+    let rows = me.rows(
+        "INSERT INTO records (channel, seq, at, principal, author, asker, carried, kind, body, op, idx, outboxed)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+         ON CONFLICT DO NOTHING RETURNING seq",
+        [
+            channel.bound(),
+            .Integer(next),
+            .Integer(now),
+            principal.bound(),
+            author.as_str().bound(),
+            asker.bound(),
+            carried.bound(),
+            kind.bound(),
+            raw.bound(),
+            op_id,
+            idx,
+        ],
+    )?
+    let .Some(row) = seq.first(rows) else { return .None }
+    let the_seq = base.must(js.at(row, "seq").as_i64(), "records.seq is INTEGER")
+    assert the_seq > 0 && the_seq == next // a channel's records number from 1, each the next
+    if room is .Some(bytes) {
+        let first = base.must(me.channel_first(channel)?, "the record just appended is kept")
+        me.exec(
+            "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [posted_key(channel).bound(), "${bytes + size} $first $the_seq".bound()],
+        )?
+    }
+    if declared is .Some(d) {
+        // a message on an app channel goes to its people's search, in
+        // this turn, as its read role says (`channel_read_role`'s rule)
+        me.log_search(d.read, channel, the_seq, now, body, subject)?
+        // and, of a kind it lists, to its members' lists (listed.rs)
+        me.list_record(channel, d, principal, the_seq, now, body)?
+        // and, of a kind it keeps the newest of, as its poster's newest
+        me.keep_newest(channel, d.newest, principal, the_seq, body)?
+    }
+    if kept.filter({ _ => !posted }) is .Some(kept) {
+        assert kept >= 1 // a channel keeps the record just appended
+        me.exec(
+            "DELETE FROM records WHERE channel = ? AND seq <= (SELECT MAX(seq) FROM records WHERE channel = ?) - ?",
+            [channel.bound(), channel.bound(), .Integer(kept)],
+        )?
+    }
+    let schedule = if author == fragment.proto.Author.Platform {
+        op.clone().and_then({ move pair => fragment.core.schedule.id_of_fire_key(pair.0) })
+    } else {
+        Option<i64>.None
+    }
+    let record = fragment.proto.ChannelRecord { channel: "$channel", seq: the_seq, at: now, principal: fragment.core.npub.display(principal), author: .Some(author), kind: "$kind", body: raw, asker: asker.clone(), schedule, mandate: .None }
+    // the asks it hands its agents, in this step: someone else's waits
+    // for its agent fragment to hold it (asks.rs), told in `published`
+    let gated = me.asks_noted(record)?
+    me.hold_live(gated)
+    me.broadcast_record(record)
+    .Some(record)
+}
+
+/// A post that answers a question (`permit::answers`) is taken only
+/// from whom the question asks, as themselves (`permit::may_answer`;
+/// docs/api.md, "Questions and answers"), and only of a question its
+/// poster may read (`channel_read_role`, decided as a read of it is,
+/// over the standing the post read): one they may not, one not here
+/// and one asking someone else are one refusal, which tells nothing of
+/// a channel they cannot read. The same post again is the record it
+/// appended (`posted`), whatever became of its question since. Read
+/// with no await before its append. An answer to the platform's own
+/// card (owner_ask.rs) is one it takes while open, in its one shape: that
+/// card and the answer, for `ask_answered` (a retry's too, to finish it).
+priv fn fragment.cell.fragment.FragmentCell.answer_admitted(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, facts: fragment.cell.fragment.Facts, standing: fragment.core.permit.Standing, principal: str, author: fragment.proto.Author, key: str, body: std.json.Value) -> Option<(fragment.cell.owner_ask.Asked, fragment.core.permit.Answer)> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(question) = fragment.core.permit.answers(body) else { return .None }
+    let question = question? catch { why => fail fragment.cell.error.CellError.invalid("an answer's `answers` $why") }
+    if !me.rows("SELECT 1 AS x FROM records WHERE op = ? AND idx = ?", [key.bound(), .Integer(POST_INDEX)])?.is_empty() {
+        let ask = me.platform_ask(question.channel, question.seq)?
+        let .Some(a) = ask else { return .None }
+        let .Ok(ans) = (try fragment.core.permit.ask_answer(body, a.what())) else { return .None }
+        return if a.answered_as(ans) { .Some((a, ans)) } else { .None }
+    }
+    let readable = match (try me.channel_read_role(question.channel)) {
+        .Ok(read) => (try fragment.cell.fragment.decide(facts.visibility, standing, fragment.core.permit.Action.Read(read))).is_ok(),
+        .Err(e) if e.code == fragment.proto.ErrorCode.NotFound => false,
+        .Err(e) => fail e,
+    }
+    let asks = if readable { me.asks(question)? } else { Option<str>.None }
+    let acts_for = caller.signed.clone().and_then({ move s => s.acting_for })
+    if !fragment.core.permit.may_answer(asks, principal, author, acts_for) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a question is answered only by whom it asks, in their own post")
+    }
+    match me.platform_ask(question.channel, question.seq)? {
+        .Some(ask) => {
+            let answer = me.ask_open(ask, body)?
+            .Some((ask, answer))
+        }
+        .None => .None,
+    }
+}
+
+/// Whom the record `question` names asks (its body's `asks`, when a
+/// string): `None` when it asks no one, or is not here (never written,
+/// or no longer kept).
+priv fn fragment.cell.fragment.FragmentCell.asks(me: fragment.cell.fragment.FragmentCell, question: fragment.core.permit.Answers) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows: Vec<AsksRow> = me.typed(
+        "SELECT CASE WHEN json_type(body, '$.asks') = 'text' THEN json_extract(body, '$.asks') END AS asks FROM records WHERE channel = ? AND seq = ?",
+        [question.channel.bound(), .Integer(question.seq)],
+    )?
+    seq.first(rows).and_then({ move r => r.asks })
+}
+
+/// A record just appended to `channel`, which keeps each poster's newest
+/// of `kinds` (`ChannelDecl::newest`), in its append's turn: of such a
+/// kind (its body's `kind`), it is its poster's newest of it now, and
+/// past `NEWEST_KEPT_MAX` the channel's newest posted longest ago goes.
+/// One row written, and a delete of at most one: no list fan-out, and
+/// nothing read back of the channel's history.
+priv fn fragment.cell.fragment.FragmentCell.keep_newest(me: fragment.cell.fragment.FragmentCell, channel: str, kinds: [str], principal: str, seq: i64, body: std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(kind) = body.get_view("kind").and_then({ move x => x.as_str() }).filter({ k => kinds.any({ d => d == k }) }) else { return }
+    me.exec(
+        "INSERT INTO newest (channel, principal, kind, seq) VALUES (?, ?, ?, ?) ON CONFLICT (channel, principal, kind) DO UPDATE SET seq = excluded.seq",
+        [channel.bound(), principal.bound(), kind.bound(), .Integer(seq)],
+    )?
+    me.exec(
+        "DELETE FROM newest WHERE channel = ? AND seq NOT IN (SELECT seq FROM newest WHERE channel = ? ORDER BY seq DESC LIMIT ?)",
+        [channel.bound(), channel.bound(), .Integer(fragment.proto.limits.NEWEST_KEPT_MAX.to_i64())],
+    )?
+}
+
+/// Each poster's newest record of each kind `channel` keeps the newest
+/// of (`keep_newest`), the newest first: at most `NEWEST_KEPT_MAX`
+/// rows and records read, each by its key. A record the channel no
+/// longer keeps is none. The caller checked the channel's read role.
+pub fn fragment.cell.fragment.FragmentCell.channel_newest(me: fragment.cell.fragment.FragmentCell, channel: str) -> fragment.proto.ChannelNewest needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows: Vec<RecordRow> = me.typed(
+        "SELECT r.channel, r.seq, r.at, r.principal, r.author, r.asker, r.kind, r.body, r.op FROM newest n JOIN records r ON r.channel = n.channel AND r.seq = n.seq
+         WHERE n.channel = ? ORDER BY n.seq DESC LIMIT ?",
+        [channel.bound(), .Integer(fragment.proto.limits.NEWEST_KEPT_MAX.to_i64())],
+    )?
+    let records = records_of(rows)?
+    assert records.len() <= fragment.proto.limits.NEWEST_KEPT_MAX // a channel's newest are bounded
+    fragment.proto.ChannelNewest { channel: "$channel", records }
+}
+
+/// Makes room in a postable channel for a record of `size` bytes: its
+/// oldest go until, with it, the channel holds at most `kept` records and
+/// `posted_bytes_max` bytes of bodies. Answers the bytes left. The count
+/// is one indexed range delete; the bytes, the oldest one at a time (one
+/// a record appended, once the channel is full), bounded by `kept`.
+priv fn fragment.cell.fragment.FragmentCell.make_room(me: fragment.cell.fragment.FragmentCell, channel: str, kept: i64, size: i64) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert kept >= 1 // a channel keeps the record about to be appended
+    let max = me.posted_bytes_max()?
+    let bytes = me.posted_bytes(channel)?
+    let gone = me.rows(
+        "DELETE FROM records WHERE channel = ? AND seq <= (SELECT MAX(seq) FROM records WHERE channel = ?) + 1 - ? RETURNING length(CAST(body AS BLOB)) AS n",
+        [channel.bound(), channel.bound(), .Integer(kept)],
+    )?
+    bytes -= seq.filter_map(gone, { r => js.at(r, "n").as_i64() }).fold(0, { sum, x => sum + x })
+    for _ in 0..kept {
+        if bytes + size <= max {
+            break
+        }
+        let gone = me.rows(
+            "DELETE FROM records WHERE channel = ? AND seq = (SELECT MIN(seq) FROM records WHERE channel = ?) RETURNING length(CAST(body AS BLOB)) AS n",
+            [channel.bound(), channel.bound()],
+        )?
+        // (empty: a record larger than the bound alone is kept alone)
+        let .Some(n) = gone.get_view(0).and_then({ move r => js.at(r, "n").as_i64() }) else { break }
+        bytes -= n
+    }
+    assert bytes >= 0 // a channel's bytes never go below none: {bytes}
+    bytes
+}
+
+/// The bytes of bodies a postable channel holds: its running total
+/// (`posted_key`: "bytes first last"), while it covers the channel's
+/// first and last record as they are; else counted again, once (a total
+/// never kept, or one an older release left behind as it appended and
+/// trimmed).
+priv fn fragment.cell.fragment.FragmentCell.posted_bytes(me: fragment.cell.fragment.FragmentCell, channel: str) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let span = me.rows(fragment.core.retention.POSTED_SPAN_SQL, [channel.bound(), channel.bound(), posted_key(channel).bound()])?
+    let (lo, hi) = (js.at(span[0], "lo").as_i64(), js.at(span[0], "hi").as_i64())
+    let kept: Vec<i64> = seq.filter_map((js.at(span[0], "kept").as_str() ?? "").split(" "), { n => nums.read_i64(n) })
+    if kept.len() == 3 && lo is .Some(lo) && hi is .Some(hi) {
+        let (bytes, first, last) = (kept[0], kept[1], kept[2])
+        if first == lo && last == hi {
+            return bytes
+        }
+    }
+    let n = me.rows("SELECT COALESCE(SUM(length(CAST(body AS BLOB))), 0) AS n FROM records WHERE channel = ?", [channel.bound()])?
+    base.must(js.at(n[0], "n").as_i64(), "a sum of lengths is an integer")
+}
+
+priv fn fragment.cell.fragment.FragmentCell.channel_first(me: fragment.cell.fragment.FragmentCell, channel: str) -> Option<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT MIN(seq) AS n FROM records WHERE channel = ?", [channel.bound()])?
+    rows.get_view(0).and_then({ move r => js.at(r, "n").as_i64() })
+}
+
+/// Bytes of bodies a channel people may post to keeps:
+/// `limits::POSTED_BYTES_MAX`, or fewer a test set (`posted-bytes`, on
+/// fleets with test hooks only).
+pub fn fragment.cell.fragment.FragmentCell.posted_bytes_max(me: fragment.cell.fragment.FragmentCell) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !me.cfg.test_hooks {
+        return fragment.proto.limits.POSTED_BYTES_MAX
+    }
+    (me.meta(fragment.cell.fragment.MetaKey.TestPostedBytes)?.and_then({ move v => nums.read_i64(v) }) ?? fragment.proto.limits.POSTED_BYTES_MAX)
+}
+
+/// Records a channel people may post to keeps: `limits::POSTED_KEPT`,
+/// or fewer a test set (`posted-kept`, on fleets with test hooks only).
+pub fn fragment.cell.fragment.FragmentCell.posted_kept(me: fragment.cell.fragment.FragmentCell) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !me.cfg.test_hooks {
+        return fragment.proto.limits.POSTED_KEPT
+    }
+    (me.meta(fragment.cell.fragment.MetaKey.TestPostedKept)?.and_then({ move v => nums.read_i64(v) }) ?? fragment.proto.limits.POSTED_KEPT)
+}
+
+/// Who wrote what this fragment's code publishes (an operation's
+/// effect, a job's step), as its record says, from the code that `ran`
+/// it (its loader id): its author's own code speaks for no one
+/// (`Author::Code`). A release's code, unforked and still the code
+/// installed, is the platform's, or, while it is an open door
+/// (`hosted`), that door's. Code that is not known, or that an install
+/// has replaced since it ran, is its author's: the stamp never lends
+/// a release's word to code that may not be the release's.
+pub fn fragment.cell.fragment.FragmentCell.code_author(me: fragment.cell.fragment.FragmentCell, ran: Option<str>, hosted: bool) -> fragment.proto.Author needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let installed = me.installed_code()?
+    let release = (ran is .Some(r) && fragment.core.door.blessed_template(r).is_some()) && ran == installed
+    match (release, hosted) {
+        (true, true) => fragment.proto.Author.Door,
+        (true, false) => fragment.proto.Author.Platform,
+        (false, _) => fragment.proto.Author.Code,
+    }
+}
+
+/// Appends a keyed record, or finds the one an earlier try of the same
+/// `(key, index)` appended. Answers the record and whether this call
+/// appended it.
+pub fn fragment.cell.fragment.FragmentCell.append_once(me: fragment.cell.fragment.FragmentCell, channel: str, by: (str, fragment.proto.Author, Option<str>), kind: str, body: std.json.Value, at: (str, i64)) -> (fragment.proto.ChannelRecord, bool) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (key, index) = at
+    if me.append_asked(channel, by, kind, body, .Some((key.clone(), index)))? is .Some(record) {
+        return (record, true)
+    }
+    let rows: Vec<RecordRow> = me.typed(
+        "SELECT channel, seq, at, principal, author, asker, kind, body, op FROM records WHERE op = ? AND idx = ?",
+        [key.bound(), .Integer(index)],
+    )?
+    // the insert conflicted on (op, idx), so a row holds them, and one effect names one channel
+    let row = (seq.first(rows) ?? fail fragment.cell.error.CellError.host("record ($key, $index) conflicted, and no record holds it"))
+    let record = row.record()?
+    if record.channel != channel {
+        fail fragment.cell.error.CellError.host("record ($key, $index) is on ${base.quoted(record.channel)}, not ${base.quoted(channel)}")
+    }
+    (record, false)
+}
+
+/// What follows a record, in order. Its deliveries are written to the
+/// outbox in the same step as its append, before anything that can
+/// fail (a record found already appended has them). Then the runs its
+/// channel's triggers start, each once per record (`fire_channel`), so
+/// a try after a failure here starts only what did not start. Sending
+/// the deliveries and starting the runs' Workflows come after the
+/// answer, whatever the triggers did (`later`): a message logged for
+/// search is sent from the alarm, armed then too, so a post waits on
+/// no person's list. Answers the runs.
+pub fn fragment.cell.fragment.FragmentCell.published(me: fragment.cell.fragment.FragmentCell, record: fragment.proto.ChannelRecord, appended: bool, depth: u32, mut laps: fragment.cell.js.Laps) -> Vec<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // the asks it handed its agents told first: someone else's reaches
+    // its agent only then (asks.rs)
+    me.tell_asks()
+    laps.lap("asks")
+    // A retry finds the record appended; its deliveries are written
+    // then only if the try that appended it never wrote them (the mark
+    // goes with them), so none is lost and none is sent twice.
+    if appended || !me.outboxed(record)? {
+        me.outbox_record(record)?
+    }
+    laps.lap("outbox")
+    let fired = (try me.fire_channel(record, depth))
+    laps.lap("fire")
+    me.later()
+    fired?
+}
+
+/// Drops audit records older than their retention (from the alarm).
+pub fn fragment.cell.fragment.FragmentCell.trim_audit(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec(
+        "DELETE FROM records WHERE channel IN ('events', 'ops') AND at < ?",
+        [.Integer(fragment.cell.js.now_ms() - fragment.proto.limits.AUDIT_RETENTION_MS)],
+    )?
+}
+
+/// Who may read a channel, or 404 when there is no such channel: the
+/// one source of that rule. Every path that shows a channel's records
+/// asks here, and compares the caller's role to the answer: the channel
+/// API, `__channel`, live sockets, subscriptions (a person's and an
+/// agent's), search's fence, a run's input (`input_shown`), and the
+/// listed records each list row carries (listed.rs). A path that holds
+/// the declaration already reads its `read`, which is this answer.
+pub fn fragment.cell.fragment.FragmentCell.channel_read_role(me: fragment.cell.fragment.FragmentCell, channel: str) -> fragment.proto.Role needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if seq.has(fragment.proto.BUILTIN_CHANNELS, channel) {
+        return fragment.proto.Role.Viewer
+    }
+    (me.declared_channel(channel)?.map({ move d => d.read }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no channel named ${base.quoted(channel)}"))
+}
+
+/// A post to a channel its fragment.json declares postable: the
+/// platform appends the record as the poster, and no app code runs.
+/// `principal` is who the record names (an identity, or an anonymous
+/// visitor's id, whom a `signedIn` channel refuses, as a `from` channel
+/// refuses all but its kind's members: `admit_poster`); `link` says the
+/// caller holds the share link. The
+/// caller's standing is read once and decided twice, as a call's is
+/// (ops.rs `call_op`), and a caller holding the public floor alone
+/// spends a public call. The same caller and id again (`post_key`)
+/// answers the record it appended and appends nothing; a retry that finds it also
+/// finishes what the first try left undone (its deliveries, its
+/// triggers' runs). Another body under that id is 409. Answers the
+/// record, and whether it was a replay.
+pub fn fragment.cell.fragment.FragmentCell.post(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, facts: fragment.cell.fragment.Facts, principal: str, link: bool, channel: str, id: str, body: std.json.Value) -> (fragment.proto.ChannelRecord, bool) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let standing = me.standing(caller, link)?
+    // whether the caller can see the fragment at all comes first
+    fragment.cell.fragment.decide(facts.visibility, standing, fragment.core.permit.Action.Read(fragment.proto.Role.Public))?
+    if !fragment.proto.valid_channel_name(channel) {
+        fail fragment.cell.error.CellError.invalid("a channel name must match ^[a-z][a-z0-9_-]{0,63}$")
+    }
+    let role = me.admit_poster(caller, facts, standing, channel)?
+    if role == fragment.proto.Role.Public && !me.rate.with({ mut it => it.allow(principal, fragment.cell.js.now_ms()) }) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "too many public calls this minute; retry shortly")
+    }
+    if !fragment.proto.valid_op_id(id) {
+        fail fragment.cell.error.CellError.invalid("a post's id must match ^[A-Za-z0-9._:-]{1,128}$")
+    }
+    let size = fragment.proto.canonical_json(body).len()
+    if size > fragment.proto.limits.RECORD_BODY_MAX_BYTES {
+        fail fragment.cell.error.CellError.too_large("a record's body", size, fragment.proto.limits.RECORD_BODY_MAX_BYTES)
+    }
+    me.door_checked(caller, facts.name, channel, id, body)?
+    // where the post waited, step by step: one line a post
+    let laps = fragment.cell.js.Laps.start()
+    // a post is a write: past its owner's overdraft the fragment takes none
+    me.writable()?
+    laps.lap("writable")
+    let key = post_key(principal, caller.signed.clone().and_then({ move s => s.other_asker() }), id)
+    let subject = me.chat_subject(caller, facts, channel, key, body)?
+    // after the last await: the life it is appended to is the one read
+    me.relayed_into_owners(caller, body)?
+    me.check_private_reply(caller, channel)?
+    // its poster wrote it: a person (an anonymous visitor too), an
+    // agent, or a door it relays for (`door_checked` passed it)
+    let author = match (fragment.core.door.relays(body), caller.kind()) {
+        (true, _) => fragment.proto.Author.Door,
+        (false, .Some(.Agent)) => fragment.proto.Author.Agent,
+        (false, .Some(.Person) | .None) => fragment.proto.Author.Person,
+    }
+    let asked = me.answer_admitted(caller, facts, standing, principal, author, key, body)?
+    // an agent's words on someone's proven ask keep that ask, in the
+    // append's own step (`append_with`)
+    let carried = caller.signed.clone().filter({ s => author == fragment.proto.Author.Agent && s.mandated }).and_then({ move s => s.mandate })
+    // the append and the look for an earlier one are one step (no await between)
+    let (record, appended) = match me.append_with(channel, (principal.clone(), author, .None), (carried, subject), fragment.proto.POST_KIND, body, .Some((key.clone(), POST_INDEX)))? {
+        .Some(record) => (record, true),
+        .None => (me.posted(key, channel, body)?, false),
+    }
+    laps.lap("append")
+    // a person's words: the first of theirs since an Allow once here is
+    // its one request, bound in this step (owner_ask.rs `bind_lent_once`)
+    if appended && channel == "chat" && author == fragment.proto.Author.Person {
+        me.bind_lent_once(principal, record.seq)?
+    }
+    // the platform's card answered: taken in this step too, so a second
+    // answer finds it answered, then written where its fact lives
+    if asked is .Some((ask, answer)) {
+        me.ask_answered(ask, answer, principal)?
+    }
+    // an agent's claim of a record here, taken, opens its ask again, and
+    // is answered once its agent fragment holds it (asks.rs): until then
+    // 502, and its retry finds the claim and asks again
+    if caller.signed.clone().filter({ s => s.identity.kind == fragment.proto.IdentityKind.Agent && s.acting_for.is_none() }) is .Some(agent) {
+        me.claim_noted(agent.identity.id, channel, body)?
+        laps.lap("claim")
+    }
+    // A retry finishes what the first try left undone for as long as a
+    // mutation's effects are tried again; later, the runs it started may
+    // be forgotten, and it would start them twice.
+    if appended || fragment.cell.js.now_ms() - record.at < retry_horizon_ms() {
+        me.published(record, appended, POST_TRIGGERS_DEPTH, mut laps)?
+    }
+    laps.log("post", js.obj([
+        ("fragment", shape.of(facts.name)),
+        ("channel", shape.of(channel)),
+        ("seq", shape.of(record.seq)),
+        ("replayed", shape.of(!appended)),
+    ]))
+    (record, !appended)
+}
+
+/// Only a person's explicit link on the platform API can identify
+/// a subject. App code, site credentials and pasted IDs cannot. Check
+/// the target as that person, once, before the message is appended.
+priv fn fragment.cell.fragment.FragmentCell.chat_subject(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, facts: fragment.cell.fragment.Facts, channel: str, key: str, body: std.json.Value) -> Option<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(link) = body.get_view("fragmentSubject") else { return .None }
+    if channel != "chat" || !me.face_now()?.chat_release || fragment.core.search.record_text(body).is_none() {
+        return .None
+    }
+    // An existing post keeps its original decision, even after a
+    // revocation. No await on this path before posted checks the body.
+    if !me.rows("SELECT 1 AS x FROM records WHERE op = ? AND idx = ?", [key.bound(), .Integer(POST_INDEX)])?.is_empty() {
+        return .None
+    }
+    let who = (caller.signed.clone().filter({ s => !caller.site && s.life.is_none() && s.identity.kind == fragment.proto.IdentityKind.Person }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "link a fragment you may read at its current life"))
+    let name = (js.at(link, "name").as_str().filter({ s => fragment.proto.valid_fragment_name(s) }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "link a fragment you may read at its current life"))
+    let expected = (js.at(link, "npub").as_str().filter({ s => fragment.core.npub.is_identity(s) }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "link a fragment you may read at its current life"))
+    let life = if name == facts.name {
+        me.require(caller, false, fragment.proto.Role.Viewer)?
+        me.life_key()?
+    } else {
+        match (try fragment.cell.share.ask<fragment.cell.auth.Known>(me.env, caller.url, name, who, worker.Method.Get, "/signin/known", .None)) {
+            .Ok(known) => known.life.clone(),
+            .Err(e) if (e.code is .NotFound | .Forbidden | .Unauthenticated) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "link a fragment you may read at its current life"),
+            .Err(e) => fail e,
+        }
+    }
+    if life != expected {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "link a fragment you may read at its current life")
+    }
+    .Some(life)
+}
+
+/// A post that says it relays its agent's owner (`relayed`: docs/api.md,
+/// "An agent's doors"): taken only from that agent, acting as itself,
+/// for its owner, signed lately by the door its owner opened, which its
+/// agent fragment checks. The agent's own key signs no such record: a
+/// post without its door's signature is refused, never its owner's.
+priv fn fragment.cell.fragment.FragmentCell.door_checked(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, frag: str, channel: str, id: str, body: std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(read) = fragment.core.door.relayed(body) else { return }
+    // one that is not a door's (unsigned, say) speaks for no one
+    let r = read? catch { why => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a relayed record `relayed` $why") }
+    let .Some(signed) = caller.signed.clone().filter({ s => s.identity.kind == fragment.proto.IdentityKind.Agent && s.acting_for.is_none() }) else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a relayed record is posted by an agent, as itself")
+    }
+    if !(signed.identity.owner is .Some(o) && fragment.core.permit.owner_is(r.for_, o)) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a relayed record speaks for its agent's owner alone")
+    }
+    // Rust's `now.abs_diff(at) > SKEW_MS`, with no difference to overflow
+    let now = fragment.cell.js.now_ms()
+    if r.at < now - fragment.core.door.SKEW_MS || r.at > now + fragment.core.door.SKEW_MS {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a relayed record is posted as its door signs it, and this one was signed long ago")
+    }
+    let digest = std.enc.hex_str(fragment.core.door.record_digest(r.via, frag, channel, id, body))
+    let check = fragment.cell.fragment.calls.DoorCheck { identity: signed.identity.id.clone(), door: r.via, digest, sig: r.sig }
+    let _ = fragment.cell.fragment.call<fragment.cell.error.Nothing, fragment.cell.fragment.calls.DoorCheck>(me.env, r.agent, check) catch { e => {
+        if e.code == fragment.proto.ErrorCode.NotFound {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a relayed record names an agent fragment there is not")
+        }
+        fail e
+    } }
+}
+
+/// A relayed record (`door_checked` took its door's signature) is
+/// appended only to a fragment its agent's owner owns
+/// (`door::lands_in_owners`): a door signs a name, and a name its owner
+/// deleted may be a stranger's public fragment now. Read with no await
+/// before its append: a name's lives share this object, so a life made
+/// again while the door was asked is the one whose owner is read.
+priv fn fragment.cell.fragment.FragmentCell.relayed_into_owners(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, body: std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.door.relays(body) {
+        return
+    }
+    let owner = me.must(fragment.cell.fragment.MetaKey.Owner)?
+    let agent_owner = caller.owner() ?? ""
+    if !fragment.core.door.lands_in_owners(owner, agent_owner) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a relayed record is posted only into a fragment its agent's owner owns")
+    }
+}
+
+/// Whether the caller may write to `channel`, for both of its writers:
+/// a post, and a draft (a post in progress: whoever may post there may
+/// draft there). In order: a built-in channel is the platform's, an
+/// undeclared one is 404, one with no post role takes nothing; then
+/// the caller acts with the post role (as a mutation does: an agent's
+/// owner reads through its membership and never posts through it), a
+/// `signedIn` channel's poster is signed in, and a `from` channel's is
+/// a member of that kind posting as itself (`check_poster_kind`).
+/// `standing` is the one the request read. Answers the caller's role.
+priv fn fragment.cell.fragment.FragmentCell.admit_poster(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, facts: fragment.cell.fragment.Facts, standing: fragment.core.permit.Standing, channel: str) -> fragment.proto.Role needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if seq.has(fragment.proto.BUILTIN_CHANNELS, channel) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "channel $channel is the platform's: posts go to a channel fragment.json declares with a post role")
+    }
+    let decl = (me.declared_channel(channel)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no channel named ${base.quoted(channel)}"))
+    let .Some(needs) = decl.post else {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "channel $channel takes no posts: its fragment.json names no post role")
+    }
+    let role = fragment.cell.fragment.decide(facts.visibility, standing, fragment.core.permit.Action.Act(needs))?
+    assert role >= decl.read // whoever may post to a channel may read it (checked at deploy)
+    if decl.signed_in && caller.principal().is_none() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "channel $channel takes posts from people signed in: sign in to post")
+    }
+    if decl.from is .Some(from) {
+        me.check_poster_kind(caller, channel, from)?
+    }
+    role
+}
+
+/// A `from` channel's poster: a member of this fragment whose member
+/// row is of that kind, posting as itself. The row's kind is the fact
+/// a channel trigger's `from` reads (plane.rs `channel_triggers`), so
+/// the two agree on who may have posted a record. A role says what a
+/// poster may do, not what it is: an editor person holds the role an
+/// agent's channel asks for, and only this check keeps their records
+/// from reading as the agent's.
+priv fn fragment.cell.fragment.FragmentCell.check_poster_kind(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, channel: str, from: fragment.proto.IdentityKind) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // no principal: an anonymous visitor is no member of any kind
+    let .Some(signed) = caller.signed else { fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "channel $channel takes posts from this fragment's ${from.as_str()} members only") }
+    // An agent acting for someone acts with its asker's standing
+    // (`standing`): its post would be the asker's say under the
+    // agent's name, so it is no post of the agent's own.
+    if signed.acting_for.is_some() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "channel $channel takes posts from this fragment's ${from.as_str()} members only")
+    }
+    let rows: Vec<CheckPosterKindRow> = me.typed("SELECT kind FROM members WHERE principal = ?", [signed.identity.id.bound()])?
+    // no member row: the caller reads by the share link, the
+    // visibility, or an agent of theirs that is a member, none of
+    // which makes them this fragment's member of any kind
+    let .Some(row) = seq.first(rows) else { fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "channel $channel takes posts from this fragment's ${from.as_str()} members only") }
+    // The registry's identity, as the router resolved it: who asks, and
+    // what kind they are (an identity's kind never changes).
+    let .Some(asker) = caller.kind() else { fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "channel $channel takes posts from this fragment's ${from.as_str()} members only") }
+    // `members.kind` is nullable: it came (2026-09-24) by a migration
+    // that left the rows before it NULL, and the owner's row is still
+    // written from an Option (fragment.rs `create`). A row without one
+    // takes its identity's now, from the registry's word, so a chat whose
+    // agent joined before then still takes its agent's posts (and its
+    // triggers' `from`, which read the row, agree from here on).
+    let kind = match row.kind {
+        .Some(text) => (fragment.proto.IdentityKind.parse(text) ?? fail fragment.cell.error.CellError.host("member ${signed.identity.id}'s stored kind ${base.quoted(text)} does not decode")),
+        .None => {
+            me.exec(
+                "UPDATE members SET kind = ? WHERE principal = ? AND kind IS NULL",
+                [asker.as_str().bound(), signed.identity.id.bound()],
+            )?
+            asker
+        }
+    }
+    // the row is written from the registry's identity (members.rs
+    // `put_member`): a row naming another kind is corrupt, and refuses
+    // (never a panic: the object serves everyone else meanwhile)
+    if kind != asker {
+        fail fragment.cell.error.CellError.host("member ${signed.identity.id}'s row says ${kind.as_str()} and its identity ${asker.as_str()}: the row is corrupt")
+    }
+    if kind != from {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "channel $channel takes posts from this fragment's ${from.as_str()} members only")
+    }
+}
+
+/// A record the platform appends for the fragment itself (as its own
+/// key, as a trigger's run acts), once by `key` while the record is
+/// kept: it reaches sockets, subscriptions and triggers as a post's
+/// does. It is the platform's own write, so it waits on no standing
+/// (the debt ledger: the platform's own writes go on past the
+/// overdraft). Written for `asker` (a schedule's fire: its maker), the
+/// record names whose ask it is (FIN-720). Answers the record, and
+/// whether this call appended it.
+pub fn fragment.cell.fragment.FragmentCell.append_own(me: fragment.cell.fragment.FragmentCell, channel: str, body: std.json.Value, key: str, asker: Option<str>) -> (fragment.proto.ChannelRecord, bool) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let decl = (me.declared_channel(channel)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no channel named ${base.quoted(channel)}"))
+    // a postable channel keeps its newest records (`append`): the
+    // platform's own never grow one without bound
+    if decl.post.is_none() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "channel $channel takes no posts, nor the platform's own records")
+    }
+    // No record the platform makes relays anyone: a computer's bridge
+    // takes a relayed record from a key that is no member (as the own
+    // key is not) as its agent's owner's words. A hosted door's records
+    // are its app's (job steps and mutations, `effects::check_record`),
+    // never appended here. Each caller checks first (`schedule::fires`);
+    // this is the floor beneath them.
+    if fragment.core.door.relays(body) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a record the platform appends as the fragment's own relays no one (`relayed`)")
+    }
+    // nor answers a question: the fragment's own key is asked nothing
+    // (`schedule::fires` checks first; docs/api.md, Questions and answers)
+    if fragment.core.permit.answers(body).is_some() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a record the platform appends as the fragment's own answers no question (`answers`)")
+    }
+    let own = me.own_key()?
+    let (record, appended) = me.append_once(channel, (own, fragment.proto.Author.Platform, asker.clone()), fragment.proto.POST_KIND, body, (key.clone(), POST_INDEX))?
+    me.published(record, appended, POST_TRIGGERS_DEPTH, mut fragment.cell.js.Laps.start())?
+    (record, appended)
+}
+
+/// Posts filled in as `principal`, a member, made them (`records`, a
+/// test lever: on fleets with test hooks only), at most
+/// `limits::RECORDS_FILL_MAX` a call: each appended under its post's key and
+/// published as a post is (`post`), without the poster's checks. A
+/// lane's fixture of thousands of records would otherwise take one call
+/// a record (FIN-452: 11,100 took about two minutes). An id filled
+/// before is refused, as no fixture posts one twice. Answers the newest
+/// record's seq.
+pub fn fragment.cell.fragment.FragmentCell.fill_records(me: fragment.cell.fragment.FragmentCell, channel: str, principal: str, posts: [std.json.Value]) -> Option<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if posts.len() > fragment.proto.limits.RECORDS_FILL_MAX {
+        fail fragment.cell.error.CellError.invalid("records: at most ${fragment.proto.limits.RECORDS_FILL_MAX} a call")
+    }
+    let decl = (me.declared_channel(channel)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no channel named ${base.quoted(channel)}"))
+    if decl.post.is_none() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "channel $channel takes no posts")
+    }
+    let rows = me.rows("SELECT kind FROM members WHERE principal = ?", [principal.bound()])?
+    let .Some(member) = rows.get_view(0) else {
+        fail fragment.cell.error.CellError.invalid("$principal is no member of this fragment")
+    }
+    // written as its member would post them
+    let author = if js.at(member, "kind") == shape.of(fragment.proto.IdentityKind.Agent.as_str()) { fragment.proto.Author.Agent } else { fragment.proto.Author.Person }
+    let newest = Option<i64>.None
+    for post in posts {
+        let id = (js.at(post, "id").as_str().filter({ id => fragment.proto.valid_op_id(id) }) ?? fail fragment.cell.error.CellError.invalid("each record has an id matching ^[A-Za-z0-9._:-]{1,128}$"))
+        let body = js.at(post, "body")
+        let size = fragment.proto.canonical_json(body).len()
+        if size > fragment.proto.limits.RECORD_BODY_MAX_BYTES {
+            fail fragment.cell.error.CellError.too_large("a record's body", size, fragment.proto.limits.RECORD_BODY_MAX_BYTES)
+        }
+        let record = (me
+            .append(channel, principal, author, fragment.proto.POST_KIND, body, .Some((post_key(principal, .None, id), POST_INDEX)))? ?? fail fragment.cell.error.CellError.invalid("post $id was filled before"))
+        me.published(record, true, POST_TRIGGERS_DEPTH, mut fragment.cell.js.Laps.start())?
+        newest = .Some(record.seq)
+    }
+    newest
+}
+
+/// The record an earlier post under `key` appended, when it is this
+/// post again: the same channel and the same body. Anything else is
+/// the poster reusing an id (409), as a call with another input is.
+priv fn fragment.cell.fragment.FragmentCell.posted(me: fragment.cell.fragment.FragmentCell, key: str, channel: str, body: std.json.Value) -> fragment.proto.ChannelRecord needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows: Vec<RecordRow> =
+        me.typed("SELECT channel, seq, at, principal, author, asker, kind, body, op FROM records WHERE op = ? AND idx = ?", [key.bound(), .Integer(POST_INDEX)])?
+    // the append conflicted on (op, idx), so a row holds them
+    let record = (seq.first(rows) ?? fail fragment.cell.error.CellError.host("post $key conflicted, and no record holds it")).record()?
+    let stored: std.json.Value = js.parse(record.body) catch { e => fail fragment.cell.error.CellError.host("post $key: its stored body is not JSON: ${js.says(e)}") }
+    if record.channel != channel || !js.same(stored, body) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.ConflictingBody, "this post id was already used with a different body (or on another channel)")
+    }
+    assert record.kind == fragment.proto.POST_KIND // a post's key names a posted record
+    record
+}
+
+/// `PUT /api/f/<name>/channels/<channel>/draft` `{turn, text}`: a record
+/// its poster is writing, to the channel's readers live (`draft`
+/// frames), never stored. Whoever may post there may draft there; a
+/// draft past the fragment's pace is refused (429), and the poster's
+/// next one carries the whole text anyway.
+pub fn fragment.cell.fragment.FragmentCell.draft_api(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, channel: str, draft: fragment.proto.PutDraft) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = "${me.caller_id(caller)?}"
+    let facts = me.facts()?
+    let standing = me.standing(caller, false)?
+    fragment.cell.fragment.decide(facts.visibility, standing, fragment.core.permit.Action.Read(fragment.proto.Role.Public))?
+    // a draft says a built-in channel is no place for it before the
+    // shared checks would (`admit_poster`), as it always has: 400
+    if !fragment.proto.valid_channel_name(channel) || seq.has(fragment.proto.BUILTIN_CHANNELS, channel) {
+        fail fragment.cell.error.CellError.invalid("drafts go to a channel fragment.json declares with a post role")
+    }
+    me.admit_poster(caller, facts, standing, channel)?
+    if !fragment.proto.valid_op_id(draft.turn) {
+        fail fragment.cell.error.CellError.invalid("a draft's turn must match ^[A-Za-z0-9._:-]{1,128}$")
+    }
+    if draft.text.clone().map({ move x => x.len() }).filter({ n => n > fragment.proto.limits.RECORD_BODY_MAX_BYTES }) is .Some(size) {
+        fail fragment.cell.error.CellError.too_large("a draft's text", size, fragment.proto.limits.RECORD_BODY_MAX_BYTES)
+    }
+    me.check_private_reply(caller, channel)?
+    if !me.broadcast_draft(channel, who, draft.turn, draft.text, .None) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "drafts past ${fragment.proto.limits.PRESENCE_PER_S} a second are dropped")
+    }
+    fragment.cell.json_response.json_response(js.obj([("ok", js.yes(true))]))?
+}
+
+/// Check the live audience both at lookup and in the same synchronous
+/// step as publishing each private draft or answer. A model may have
+/// been running for minutes when someone opens the chat.
+pub fn fragment.cell.fragment.FragmentCell.require_private_chat(me: fragment.cell.fragment.FragmentCell, agent: str, owner: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let members = me.member_list()?
+    let principals = members.members.map({ m => m.principal.clone() })
+    let mine = fragment.core.npub.display(agent)
+    let owner = fragment.core.npub.display(owner)
+    let chat_owner = fragment.core.npub.display(me.must(fragment.cell.fragment.MetaKey.Owner)?)
+    if !principals.contains(mine) || !fragment.core.heard.owner_alone(mine, owner, chat_owner, me.visibility()?.as_str(), principals) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "the chat is no longer private to this agent and its owner")
+    }
+}
+
+priv fn fragment.cell.fragment.FragmentCell.check_private_reply(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, channel: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if channel == "chat" && forms.of_url(caller.url).any({ pair => let (k, v) = pair; k == "privateReply" && v == "1" }) {
+        let owner = (caller.owner() ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only an agent replies privately"))
+        me.require_private_chat(me.caller_id(caller)?, owner)?
+    }
+}
+
+/// `POST /api/f/<name>/channels/<channel>`: a signed poster.
+pub fn fragment.cell.fragment.FragmentCell.post_api(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, channel: str, post: fragment.proto.PostRecord) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let who = "${me.caller_id(caller)?}"
+    let facts = me.facts()?
+    let (record, replayed) = me.post(caller, facts, who, false, channel, post.id, post.body)?
+    fragment.cell.json_response.json_response(fragment.proto.Posted { record, replayed })?
+}
+
+/// `POST /api/f/<name>/channels/<channel>/held`, its reader's: which of
+/// `ids` it holds as the asker's own posts (each by its post's key,
+/// `post_key`), in the order asked, never another poster's. A SimpleX
+/// link's move asks it, so its door never relays again a message its
+/// computer's chat holds: the chat's own word, not the bridge's copy.
+pub fn fragment.cell.fragment.FragmentCell.held_api(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, channel: str, ask: fragment.proto.PostsHeldAsk) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.channel_reader(caller, channel)?
+    if ask.ids.len() > fragment.proto.limits.HELD_IDS_MAX {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.TooLarge, "an ask names ${ask.ids.len()} post ids; the limit is ${fragment.proto.limits.HELD_IDS_MAX}")
+    }
+    if ask.ids.find({ id => !fragment.proto.valid_op_id(id) }) is .Some(id) {
+        fail fragment.cell.error.CellError.invalid("${base.quoted(id)} is no post's id (^[A-Za-z0-9._:-]{1,128}$)")
+    }
+    // each id keyed as a post of this caller's is (`post_key`)
+    let (who, other) = (me.caller_id(caller)?, caller.signed.clone().and_then({ move s => s.other_asker() }))
+    let held = Vec<str>.new()
+    for id in ask.ids {
+        if !me.rows("SELECT 1 FROM records WHERE channel = ? AND op = ? LIMIT 1", [channel.bound(), post_key(who, other, id).bound()])?.is_empty() {
+            held.push(id.clone())
+        }
+    }
+    fragment.cell.json_response.json_response(fragment.proto.PostsHeld { held })?
+}
+
+/// A page of records after `after`.
+pub fn fragment.cell.fragment.FragmentCell.read_channel(me: fragment.cell.fragment.FragmentCell, channel: str, after: i64, limit: u64) -> Vec<fragment.proto.ChannelRecord> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows: Vec<RecordRow> = me.typed(
+        "SELECT channel, seq, at, principal, author, asker, kind, body, op FROM records WHERE channel = ? AND seq > ? ORDER BY seq LIMIT ?",
+        [channel.bound(), .Integer(after), .Integer(std.num.clamp(limit, 1, fragment.proto.limits.CHANNEL_PAGE).to_i64())],
+    )?
+    records_of(rows)?
+}
+
+/// `GET /api/f/<name>/channels`
+pub fn fragment.cell.fragment.FragmentCell.channels(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, joined: Option<str>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let role = me.require(caller, false, fragment.proto.Role.Viewer)?
+    let out: Vec<std.json.Value> = []
+    let builtin = fragment.proto.ChannelDecl { read: fragment.proto.Role.Viewer, post: .None, signed_in: false, from: .None, listed: .None, newest: [] }
+    for b in fragment.proto.BUILTIN_CHANNELS {
+        out.push(me.channel_said(b, builtin)?)
+    }
+    let declared = me.declared_channels()?
+    for (name, decl) in declared.pairs() {
+        out.push(me.channel_said(name, decl)?)
+    }
+    let body = js.obj([("channels", shape.of(out))])
+    if (joined.clone().filter({ c => (declared.get_view(c) is .Some(d) && d.read <= fragment.proto.Role.Viewer) })) is .Some(channel) {
+        if me.channel_join(caller, channel, role)? is .Some(join) {
+            js.put(mut body, "join", join)
+        }
+    }
+    fragment.cell.json_response.json_response(body)?
+}
+
+/// A channel as the list says it: its declaration, and its last seq.
+priv fn fragment.cell.fragment.FragmentCell.channel_said(me: fragment.cell.fragment.FragmentCell, name: str, decl: fragment.proto.ChannelDecl) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let last = me.rows("SELECT MAX(seq) AS n FROM records WHERE channel = ?", [name.bound()])?
+    let the_seq = (seq.first(last).and_then({ move r => js.at(r, "n").as_i64() }) ?? 0)
+    js.obj([
+        ("name", shape.of(name)),
+        ("read", shape.of(decl.read)),
+        ("post", shape.of(decl.post)),
+        ("signedIn", shape.of(decl.signed_in)),
+        ("from", shape.of(decl.from)),
+        ("listed", shape.of(decl.listed)),
+        ("seq", shape.of(the_seq)),
+    ])
+}
+
+/// Only a person's own direct membership. An absent channel has no
+/// known boundary, except for the creator who joined an empty fragment
+/// before its app was installed. The caller checks today's declaration.
+priv fn fragment.cell.fragment.FragmentCell.channel_join(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, channel: str, role: fragment.proto.Role) -> Option<std.json.Value> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(person) = caller.signed.clone().filter({ p => p.identity.kind == fragment.proto.IdentityKind.Person && p.acting_for.is_none() }) else { return .None }
+    let .Some((version, .Some(after))) = me.join_boundary(person.identity.id, channel)? else { return .None }
+    .Some(js.obj([
+        ("fragment", shape.of(me.must(fragment.cell.fragment.MetaKey.Npub)?)),
+        ("principal", shape.of(fragment.core.npub.display(person.identity.id))),
+        ("role", shape.of(role)),
+        ("version", shape.of(version)),
+        ("channel", shape.of(channel)),
+        ("after", shape.of(after)),
+    ]))
+}
+
+/// Both the channel reader and background search use the same membership snapshot.
+pub fn fragment.cell.fragment.FragmentCell.join_boundary(me: fragment.cell.fragment.FragmentCell, principal: str, channel: str) -> Option<(i64, Option<i64>)> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows(
+        "SELECT j.version, m.role, h.value AS head FROM channel_joins j JOIN members m USING (principal)
+         LEFT JOIN json_each(j.heads) h ON h.key = ? WHERE j.principal = ?",
+        [channel.bound(), principal.bound()],
+    )?
+    let .Some(row) = seq.first(rows) else { return .None }
+    let after = base.either(js.at(row, "head").as_i64(), base.then(js.at(row, "role") == shape.of("owner"), { => 0 }))
+    js.at(row, "version").as_i64().map({ move version => (version, after) })
+}
+
+/// `GET /api/f/<name>/channels/<channel>?after=|before=&limit=`
+pub fn fragment.cell.fragment.FragmentCell.channel(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, channel: str, after: i64, before: Option<i64>, limit: u64) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.channel_reader(caller, channel)?
+    let page = me.channel_page(channel, after, before, limit)?
+    // a page an agent reads forward hands it what it holds, and it is
+    // read only once its turns here are open (asks.rs)
+    if caller.signed.clone().filter({ s => s.identity.kind == fragment.proto.IdentityKind.Agent && s.acting_for.is_none() }) is .Some(agent) {
+        if before.is_none() {
+            me.asks_handed(agent.identity.id, page.records, after)?
+        }
+        me.asks_settled(agent.identity.id)?
+    }
+    me.mandated(caller, mut page)?
+    fragment.cell.json_response.json_response(page)?
+}
+
+/// A page read by an agent member as itself: each record whose words
+/// are a person's own here (`mandate::asker_of`), to this agent
+/// (`mandate::addressed`) and within a mandate's life, carries their
+/// mandate for it (docs/api.md, "Who asked: mandates"): the proof that
+/// they asked it, which its calls carry in place of `for`. And beside
+/// each an agent of the same owner's said to it on their owner's own
+/// proven ask (a `fragment ask`, a hand-off: `carried_to`), that ask
+/// carried on (`Mandate::carried`): the same asker, place, record and
+/// day. Anyone else's ask is carried to no one (it is lent and capped
+/// per agent: the agent asked goes on as itself). Whose words each is
+/// and the membership are read before the await, as the page was.
+priv fn fragment.cell.fragment.FragmentCell.mandated(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, mut page: fragment.proto.ChannelPage) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(agent) = caller.signed.clone().filter({ s => s.identity.kind == fragment.proto.IdentityKind.Agent && s.acting_for.is_none() }) else { return }
+    if me.member_role(agent.identity.id)?.is_none() {
+        return
+    }
+    let (place, now) = (me.must(fragment.cell.fragment.MetaKey.Npub)?, fragment.cell.js.now_ms())
+    let firsts: Vec<Option<fragment.core.mandate.Mandate>> = page.records.map({ r => first_mandate(r, agent, place, now) })
+    let carried = me.carried_to(page, agent)?
+    if firsts.all({ x => x.is_none() }) && carried.all({ x => x.is_none() }) {
+        return
+    }
+    let keys = fragment.cell.keys.mandate_keys(me.env)?
+    let i = 0u64
+    for record in mut page.records {
+        let asked = match firsts[i] {
+            .Some(first) => Option<fragment.core.mandate.Mandate>.Some(first.clone()),
+            .None => carried_on(keys, carried[i], agent, record.principal, now),
+        }
+        record.mandate = asked.map({ move m => m.text(keys[0]) })
+        i += 1
+    }
+}
+
+/// The mandate `r` gives `agent` itself: its asker's, at this place.
+priv fn first_mandate(r: fragment.proto.ChannelRecord, agent: fragment.cell.routed.Signed, place: str, now: i64) -> Option<fragment.core.mandate.Mandate> {
+    let asker = fragment.core.mandate.asker_of(r.principal, r.author, r.asker, r.body).filter({ _ => fragment.core.mandate.addressed(r.body, agent.identity.id) })?
+    fragment.core.mandate.Mandate.of_record(asker, agent.identity.id, place, r.channel, r.seq, r.at).filter({ m => m.until >= now })
+}
+
+/// An ask carried on is its poster's own, unexpired, and their
+/// owner's own words (its owner this agent's too: `carried_to`).
+priv fn carried_on(keys: [fragment.core.mandate.MandateKey], carried: Option<str>, agent: fragment.cell.routed.Signed, poster: str, now: i64) -> Option<fragment.core.mandate.Mandate> {
+    let text = carried?
+    let m = (try fragment.core.mandate.open(keys, text, now)).ok()?
+    if fragment.core.npub.display(m.agent) != poster {
+        return .None
+    }
+    let owner = agent.identity.owner?
+    if fragment.core.npub.display(owner) != fragment.core.npub.display(m.asker) {
+        return .None
+    }
+    m.carried(agent.identity.id)
+}
+
+/// For each record of `page`, the ask its poster's words were said on
+/// (`records.carried`), where `reader` may carry it on: an agent's own
+/// words to it here (`addressed`), the poster an agent of the same
+/// owner's as `reader` (their member rows say so; another owner's agent
+/// carries nothing on, and goes on as itself, SHIP IT 2026-11-26). One
+/// query, over the page's span.
+priv fn fragment.cell.fragment.FragmentCell.carried_to(me: fragment.cell.fragment.FragmentCell, page: fragment.proto.ChannelPage, reader: fragment.cell.routed.Signed) -> Vec<Option<str>> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let out = seq.repeat(Option<str>.None, page.records.len())
+    let asked = seq.filter_map(page.records, { r => base.then(asked_of(r, reader), { => r.seq }) })
+    let (.Some(owner), .Some(first), .Some(last)) = (reader.identity.owner.clone(), seq.least(asked), seq.most(asked)) else {
+        return out
+    }
+    let channel = page.records[0].channel
+    let rows: Vec<CarriedToRow> = me.typed(
+        "SELECT r.seq, r.carried FROM records r JOIN members m ON m.principal = r.principal
+         WHERE r.channel = ? AND r.seq BETWEEN ? AND ? AND r.carried IS NOT NULL AND m.owner = ?",
+        [channel.bound(), .Integer(first), .Integer(last), owner.bound()],
+    )?
+    for row in rows {
+        if page.records.find_index({ r => r.seq == row.seq && asked_of(r, reader) }) is .Some(i) {
+            out[i] = .Some(row.carried.clone())
+        }
+    }
+    out
+}
+
+/// Whether `r` is an agent's record, to `reader`.
+priv fn asked_of(r: fragment.proto.ChannelRecord, reader: fragment.cell.routed.Signed) -> bool {
+    r.author == .Some(fragment.proto.Author.Agent) && fragment.core.mandate.addressed(r.body, reader.identity.id)
+}
+
+/// `GET /api/f/<name>/channels/<channel>/newest` (`channel_newest`):
+/// read as the channel is.
+pub fn fragment.cell.fragment.FragmentCell.newest_api(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, channel: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.channel_reader(caller, channel)?
+    fragment.cell.json_response.json_response(me.channel_newest(channel)?)?
+}
+
+/// Whether the caller reads `channel` over the API: the fragment first,
+/// then the channel's read role, decided over one standing.
+priv fn fragment.cell.fragment.FragmentCell.channel_reader(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, channel: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (facts, standing) = (me.facts()?, me.standing(caller, false)?)
+    fragment.cell.fragment.decide(facts.visibility, standing, fragment.core.permit.Action.Read(fragment.proto.Role.Public))?
+    if !fragment.proto.valid_channel_name(channel) {
+        fail fragment.cell.error.CellError.invalid("a channel name must match ^[a-z][a-z0-9_-]{0,63}$")
+    }
+    let _ = fragment.cell.fragment.decide(facts.visibility, standing, fragment.core.permit.Action.Read(me.channel_read_role(channel)?))?
+}
+
+/// A page of `channel` (`GET …/channels/{c}`, `__channel/{c}`): at most
+/// `limit` records (1 to `CHANNEL_PAGE`) and, past the first, about
+/// `CHANNEL_HTTP_PAGE_MAX_BYTES` of their bodies; read in batches, so
+/// a page holds no more than one batch past its bound in memory.
+/// `more` says whether records remain past it in the direction read.
+pub fn fragment.cell.fragment.FragmentCell.channel_page(me: fragment.cell.fragment.FragmentCell, channel: str, after: i64, before: Option<i64>, limit: u64) -> fragment.proto.ChannelPage needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.channel_page_with_budget(channel, after, before, limit, fragment.proto.limits.CHANNEL_HTTP_PAGE_MAX_BYTES)?
+}
+
+/// A document carries smaller pages than a standalone channel read.
+/// Both advance past at least one record and report an unfinished page.
+pub fn fragment.cell.fragment.FragmentCell.channel_page_with_budget(me: fragment.cell.fragment.FragmentCell, channel: str, after: i64, before: Option<i64>, limit: u64, budget: u64) -> fragment.proto.ChannelPage needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let limit = std.num.clamp(limit, 1, fragment.proto.limits.CHANNEL_PAGE)
+    let (records, bytes, more) = (Vec<fragment.proto.ChannelRecord>.new(), 0u64, false)
+    let cursor = (before ?? after)
+    // bounded: each full batch adds PAGE_READ_BATCH records toward `limit`
+    let full = false
+    for _ in 0..=nums.div_ceil(fragment.proto.limits.CHANNEL_PAGE, PAGE_READ_BATCH) {
+        let want = std.num.min((limit - records.len()), PAGE_READ_BATCH)
+        let batch = me.read_batch(channel, cursor, before.is_some(), want)?
+        let end = batch.len() < want
+        for r in batch {
+            let size = r.body.len()
+            if !records.is_empty() && bytes + size > budget {
+                more = true
+                full = true
+                break
+            }
+            bytes += size
+            cursor = r.seq
+            records.push(r.clone())
+        }
+        if full || end {
+            break
+        }
+        if records.len() == limit {
+            more = !me.read_batch(channel, cursor, before.is_some(), 1)?.is_empty()
+            break
+        }
+    }
+    assert !records.is_empty() || !more // a page cut short holds a record
+    if before.is_some() {
+        records.reverse()
+    }
+    let next = match before {
+        .Some(b) => seq.first(records).map_or(b, { move r => r.seq }),
+        .None => seq.last(records).map_or(after, { move r => r.seq }),
+    }
+    fragment.proto.ChannelPage { channel: "$channel", records, next, more }
+}
+
+/// Up to `n` records of `channel` past `cursor`: after it, ascending,
+/// or before it, descending (`back`).
+priv fn fragment.cell.fragment.FragmentCell.read_batch(me: fragment.cell.fragment.FragmentCell, channel: str, cursor: i64, back: bool, n: u64) -> Vec<fragment.proto.ChannelRecord> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let q = if back {
+        "SELECT channel, seq, at, principal, author, asker, kind, body, op FROM records WHERE channel = ? AND seq < ? ORDER BY seq DESC LIMIT ?"
+    } else {
+        "SELECT channel, seq, at, principal, author, asker, kind, body, op FROM records WHERE channel = ? AND seq > ? ORDER BY seq LIMIT ?"
+    }
+    let rows: Vec<RecordRow> = me.typed(q, [channel.bound(), .Integer(cursor), .Integer(n.to_i64())])?
+    records_of(rows)?
+}
+
+/// Waits for, then holds, one ledger id.
+pub fn fragment.cell.fragment.FragmentCell.hold(me: fragment.cell.fragment.FragmentCell, ledger_id: str) -> fragment.cell.lanes.Lease needs { worker.Host } {
+    me.settling.hold(ledger_id)
+}
+
+/// Holds one ledger id if no one else does.
+priv fn fragment.cell.fragment.FragmentCell.try_hold(me: fragment.cell.fragment.FragmentCell, ledger_id: str) -> Option<fragment.cell.lanes.Lease> needs { worker.Host } {
+    me.settling.try_hold(ledger_id)
+}
+
+priv fn fragment.cell.fragment.FragmentCell.pending(me: fragment.cell.fragment.FragmentCell, ledger_id: str) -> Option<Pending> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT $PENDING_COLUMNS FROM pending WHERE ledger_id = ?", [ledger_id.bound()])?
+    seq.first(rows).map({ move r => pending_of(r) })
+}
+
+/// Records a mutation as pending before the facet runs it (the caller
+/// holds its ledger id). Answers the row, and whether this call made
+/// it: a row already there is an earlier attempt's, not yet settled.
+///
+/// The facet call that follows is an outgoing message, which the
+/// runtime's output gate holds until this write is stored, so a run the
+/// facet commits always has its pending row.
+pub fn fragment.cell.fragment.FragmentCell.begin(me: fragment.cell.fragment.FragmentCell, ledger_id: str, op: str, principal: str, depth: u32, code: Option<str>) -> (Pending, bool) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.pending(ledger_id)? is .Some(p) {
+        return (p, false)
+    }
+    if me.count("SELECT COUNT(*) AS n FROM pending")? >= PENDING_MAX {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "$PENDING_MAX mutations are waiting for their effects to apply; retry shortly")
+    }
+    let now = worker.SqlStorageValue.Integer(fragment.cell.js.now_ms())
+    let code = code.bound()
+    let rows = me.rows(
+        "INSERT INTO pending (ledger_id, op, principal, depth, tries, next_at, at, code) VALUES (?, ?, ?, ?, 0, ?, ?, ?) RETURNING $PENDING_COLUMNS",
+        [ledger_id.bound(), op.bound(), principal.bound(), .Integer(depth.to_i64()), now.clone(), now, code],
+    )?
+    let p = pending_of(base.must(seq.first(rows), "an insert answers its row"))
+    assert p.ledger_id == ledger_id && p.tries == 0 // the new row is this mutation's
+    (p, true)
+}
+
+/// A run that committed under a row an earlier attempt left: the row
+/// now describes this call.
+pub fn fragment.cell.fragment.FragmentCell.restate(me: fragment.cell.fragment.FragmentCell, mut p: Pending, op: str, depth: u32, code: Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // run again, by the code this call ran (read before it ran)
+    let stored = code.clone().bound()
+    me.exec("UPDATE pending SET op = ?, depth = ?, code = ? WHERE seq = ?", [op.bound(), .Integer(depth.to_i64()), stored, .Integer(p.seq)])?
+    p.op = "$op"
+    p.depth = depth
+    p.code = code.clone()
+}
+
+/// Records the code that wrote a pending row's run (`Pending::code`):
+/// `None` while it is not known.
+pub fn fragment.cell.fragment.FragmentCell.pending_code(me: fragment.cell.fragment.FragmentCell, mut p: Pending, code: Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let stored = code.clone().bound()
+    me.exec("UPDATE pending SET code = ? WHERE seq = ?", [stored, .Integer(p.seq)])?
+    p.code = code.clone()
+}
+
+/// Drops a pending row: its run settled, or never committed.
+pub fn fragment.cell.fragment.FragmentCell.forget(me: fragment.cell.fragment.FragmentCell, p: Pending) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec("DELETE FROM pending WHERE seq = ?", [.Integer(p.seq)])?
+}
+
+/// When the next try after a passing failure is due (for the alarm). A
+/// row a call is settling now is that call's: counting it would re-arm
+/// the alarm every 50 ms until the call ends. At most as many rows as
+/// there are ids in flight are passed over, so one more is enough.
+pub fn fragment.cell.fragment.FragmentCell.pending_due_at(me: fragment.cell.fragment.FragmentCell) -> Option<i64> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let limit = base.sure((try ints.i64(me.settling.len() + 1)), "ids in flight are few")
+    let rows = me.rows("SELECT ledger_id, next_at FROM pending WHERE tries > 0 ORDER BY next_at LIMIT ?", [.Integer(limit)])?
+    seq.find(rows, { r => !me.settling.has(base.must(js.at(r, "ledger_id").as_str(), "pending.ledger_id is TEXT")) })
+        .map({ move r => base.must(js.at(r, "next_at").as_i64(), "pending.next_at is INTEGER") })
+}
+
+/// Settles a run the facet committed: applies its effects, or refuses
+/// them all, then writes its `ops` record and drops its pending row.
+/// A passing failure leaves the row for a later try (and answers the
+/// failure). Each new record starts the runs its channel triggers, one
+/// hop deeper than the mutation.
+pub fn fragment.cell.fragment.FragmentCell.apply(me: fragment.cell.fragment.FragmentCell, p: Pending, effects: std.json.Value) -> Settled needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (declared, hosted, author) = match (try me.taken_by(p)) {
+        .Ok(all) => all,
+        .Err(e) => return me.after_failure(p, e)?,
+    }
+    let list = match (try fragment.core.effects.decode(effects, declared, hosted)) {
+        .Ok(list) => list,
+        .Err(why) => return me.refuse(p, why.says)?,
+    }
+    let key = p.key()
+    let writes = Vec<fragment.cell.files.FileWrite>.new()
+    for (i, effect) in move seq.numbered(list) {
+        let index = base.sure((try ints.i64(i)), "a mutation has at most EFFECTS_MAX effects")
+        let done: Result<(), fragment.cell.error.CellError> = match move effect {
+            .Record { channel, kind, body } => try me.apply_record(p, author, (key.clone(), index), channel, kind, body),
+            .File { path, bytes } => {
+                writes.push(fragment.cell.files.FileWrite { path, bytes })
+                .Ok(())
+            }
+            .Push { who, payload } => (try me.send_push("$key:$i", who, payload)).map({ move _ => () }),
+        }
+        if done is .Err(e) {
+            return me.after_failure(p, e)?
+        }
+    }
+    if !writes.is_empty() {
+        let message = "${p.op} ${p.id()}"
+        match (try me.commit_files(key, writes, sorted.Map.new<str, Option<str>>(), message, p.principal, .None, p.depth)) {
+            .Ok(.Commit(_)) => {}
+            .Ok(.Conflict(why)) => base.broken<()>("a mutation's commit expects nothing, so nothing conflicts: $why"),
+            .Err(e) => return me.after_failure(p, e)?,
+        }
+    }
+    me.mark_applied(p)?
+    Settled.Applied
+}
+
+/// What `p`'s effects are held to: the channels declared now, the door
+/// its app is hosted as, and who its records say wrote them.
+priv fn fragment.cell.fragment.FragmentCell.taken_by(me: fragment.cell.fragment.FragmentCell, p: Pending) -> (sorted.Map<str, fragment.proto.ChannelDecl>, Option<fragment.core.door.Hosted>, fragment.proto.Author) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let declared = me.declared_channels()?
+    let hosted = me.hosted_door()?
+    let author = me.code_author(p.code, hosted.is_some())?
+    (declared, hosted, author)
+}
+
+priv fn fragment.cell.fragment.FragmentCell.apply_record(me: fragment.cell.fragment.FragmentCell, p: Pending, author: fragment.proto.Author, op: (str, i64), channel: str, kind: str, body: std.json.Value) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (record, appended) = me.append_once(channel, (p.principal.clone(), author, .None), kind, body, op)?
+    // it wraps, as Rust's: a webhook may have named any u32 as its hops
+    let _ = me.published(record, appended, p.depth.wrapping_add(1), mut fragment.cell.js.Laps.start())?
+}
+
+priv fn fragment.cell.fragment.FragmentCell.after_failure(me: fragment.cell.fragment.FragmentCell, p: Pending, e: fragment.cell.error.CellError) -> Settled needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if is_refusal(e.code) {
+        return me.refuse(p, e.message())?
+    }
+    me.retry_later(p, e.message())?
+    fail e.clone()
+}
+
+/// Drops every effect of a run for good, says why in `events`, and
+/// settles it: the app goes on.
+priv fn fragment.cell.fragment.FragmentCell.refuse(me: fragment.cell.fragment.FragmentCell, p: Pending, why: str) -> Settled needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let data = js.obj([
+        ("op", shape.of(p.op)),
+        ("id", shape.of(p.id())),
+        ("principal", shape.of(fragment.core.npub.display(p.principal))),
+        ("why", shape.of(why)),
+    ])
+    me.event("effects.refused", "${p.op} ${p.id()}: $why", data)
+    me.mark_applied(p)?
+    Settled.Refused("$why")
+}
+
+/// Marks a run applied: its `ops` record and its pending row's removal
+/// are one step (no await between them), so they are stored together.
+priv fn fragment.cell.fragment.FragmentCell.mark_applied(me: fragment.cell.fragment.FragmentCell, p: Pending) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.append("ops", p.principal, fragment.proto.Author.Platform, "mutation", js.obj([("op", shape.of(p.op)), ("id", shape.of(p.id()))]), .Some((p.key(), -1)))?.is_some() {
+        me.broadcast_changed(p.op)
+    }
+    me.forget(p)?
+}
+
+/// A passing failure: the run stays pending, and the alarm tries it
+/// again, later each time, until it gives up (said in `events`).
+pub fn fragment.cell.fragment.FragmentCell.retry_later(me: fragment.cell.fragment.FragmentCell, p: Pending, why: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let tries = p.tries + 1
+    if tries > TRIES_MAX {
+        me.event("effects.abandoned", "${p.op} ${p.id()}: gave up after $TRIES_MAX tries: $why", tried(p, why, tries, .None))
+        return me.forget(p)?
+    }
+    let wait = retry_after_ms(tries)
+    let next_at = fragment.cell.js.now_ms() + wait
+    me.exec(
+        "UPDATE pending SET tries = ?, next_at = ? WHERE seq = ?",
+        [.Integer(tries), .Integer(next_at), .Integer(p.seq)],
+    )?
+    if tries == 1 {
+        me.event("effects.delayed", "${p.op} ${p.id()}: $why; trying again", tried(p, why, tries, .Some(wait)))
+    }
+    // By this row's own time: while its caller still holds it, the
+    // alarm's own reckoning passes it over.
+    me.schedule_by(next_at)?
+}
+
+/// What a run's delay or end says of it.
+priv fn tried(p: Pending, why: str, tries: i64, wait: Option<i64>) -> std.json.Value {
+    js.obj([
+        ("op", shape.of(p.op)),
+        ("id", shape.of(p.id())),
+        ("why", shape.of(why)),
+        ("tries", shape.of(tries)),
+        ("retryInMs", shape.of(wait)),
+    ])
+}
+
+/// Settles one pending run from the facet's ledger: its effects when
+/// the facet committed this run, nothing (the row goes) when it never
+/// did. Answers whether it applied or refused effects; a passing
+/// failure is scheduled again, not answered.
+pub fn fragment.cell.fragment.FragmentCell.settle_from_ledger(me: fragment.cell.fragment.FragmentCell, facet: fragment.cell.js.Facet, p: Pending) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let row = match (try facet.ledger(p.ledger_id)) {
+        .Ok(row) => row,
+        .Err(e) => {
+            me.retry_later(p, "the app did not answer: ${e.message()}")?
+            return false
+        }
+    }
+    // Only this run's row: an older run of the same id holds its own number.
+    match row {
+        .Some(row) if row.run == p.seq => (try me.apply(p, row.effects)).is_ok(),
+        _ => {
+            me.forget(p)?
+            false
+        }
+    }
+}
+
+/// Pending runs no call is settling: those a call left behind (a crash,
+/// a lost answer) and those whose next try is due.
+priv fn fragment.cell.fragment.FragmentCell.due_pending(me: fragment.cell.fragment.FragmentCell) -> Vec<Pending> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows(
+        "SELECT $PENDING_COLUMNS FROM pending WHERE tries = 0 OR next_at <= ? ORDER BY next_at LIMIT ?",
+        [.Integer(fragment.cell.js.now_ms()), .Integer(SWEEP_ROWS)],
+    )?
+    seq.keep(rows.map({ r => pending_of(r) }), { p => !me.settling.has(p.ledger_id) })
+}
+
+/// The first call of an activation settles what earlier activations
+/// left pending.
+pub fn fragment.cell.fragment.FragmentCell.sweep(me: fragment.cell.fragment.FragmentCell, facet: fragment.cell.js.Facet) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.swept.replace(true) {
+        return
+    }
+    let due = me.due_pending()?
+    me.settle_listed(facet, due)?
+}
+
+/// From the alarm: settles what is due, loading the app only when
+/// something is.
+pub fn fragment.cell.fragment.FragmentCell.sweep_due(me: fragment.cell.fragment.FragmentCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let due = me.due_pending()?
+    if due.is_empty() {
+        return
+    }
+    let facet = match (try me.facet()) {
+        .Ok(f) => f,
+        .Err(e) => {
+            for p in due {
+                me.retry_later(p, e.message())?
+            }
+            return
+        }
+    }
+    me.swept.set(true)
+    me.settle_listed(facet, due)?
+}
+
+/// Settles each listed run on its own: one that fails waits for its
+/// next try and never fails the call or the alarm that swept it.
+priv fn fragment.cell.fragment.FragmentCell.settle_listed(me: fragment.cell.fragment.FragmentCell, facet: fragment.cell.js.Facet, move due: Vec<Pending>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert due.len() <= SWEEP_ROWS.to_u64() // a sweep is bounded
+    let settled = 0u64
+    for listed in due {
+        if me.settle_one(facet, listed)? {
+            settled += 1
+        }
+    }
+    if settled > 0 {
+        me.event("effects.swept", "$settled mutation(s) committed earlier settled now", js.obj([("settled", shape.of(settled))]))
+    }
+}
+
+/// Settles one listed run, its id held until it is; whether it settled.
+priv fn fragment.cell.fragment.FragmentCell.settle_one(me: fragment.cell.fragment.FragmentCell, facet: fragment.cell.js.Facet, listed: Pending) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // A call that started meanwhile settles its own; one that
+    // finished meanwhile may have settled this run already.
+    let .Some(held) = me.try_hold(listed.ledger_id) else { return false }
+    defer held.let_go()
+    let .Some(p) = me.pending(listed.ledger_id)?.filter({ p => p.seq == listed.seq }) else { return false }
+    me.settle_from_ledger(facet, p)?
+}
+
+@derive(std.Json, shape.Serde)
+priv struct AsksRow {
+    priv asks: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct CheckPosterKindRow {
+    priv kind: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+priv struct CarriedToRow {
+    priv seq: i64,
+    priv carried: str,
+}

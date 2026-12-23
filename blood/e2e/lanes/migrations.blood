@@ -1,0 +1,271 @@
+/// The platform objects' versioned schemas (fragment_core::migrate; the
+/// cell's schema.rs) on the real runtime: a new object of each class
+/// lands at its newest step; a replay runs nothing; an object from before
+/// versions is adopted when its tables are step 1's (a named variant
+/// fixed first), and refused, naming what differs, when they are not; a
+/// step that fails rolls back; a step that adds a column keeps the rows;
+/// code that does not know an object's version refuses it. Locally, after
+/// a crash, each object's start says the same: the adopted answers with
+/// nothing run again, the refused answer `schema_refused`; and an
+/// operator's wake starts one from before versions no call has started,
+/// adopting it.
+namespace fragment.e2e.lanes.migrations
+
+/// A fragment's schema lever (`/api/test/fragment`; schema.rs
+/// `fragment_lever`), with its `shape` or `step` when it takes one.
+priv fn lever(api: fragment.e2e.api.Api, name: str, op: str, with: Option<(str, str)>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let body = js.obj([("fragment", js.of(name)), ("op", js.of(op))])
+    if with is .Some((key, value)) {
+        js.put(mut body, key, js.of(value))
+    }
+    api.unsigned("POST", "/api/test/fragment", .Some(body))?
+}
+
+/// Whether a lever's view holds every step of `class` as it declares them,
+/// each taken `how` (step 1 `first`).
+priv fn holds_all(view: std.json.Value, class: fragment.core.migrate.Class, first: str) -> bool {
+    let steps = (js.items(js.at(view, "steps")))
+    js.at(view, "class") == js.of(class.name)
+        && js.at(view, "known") == js.of(class.steps.len())
+        && steps.len() == class.steps.len()
+        && seq.numbered(seq.zip(steps, class.steps)).all({ pair =>let (i, (held, step)) = pair;
+            let how = if i == 0 { first } else { "ran" }
+            js.at(held, "version") == js.of(i + 1) && js.at(held, "name") == js.of(step.name) && js.at(held, "sha") == js.of(fragment.core.migrate.sha(step)) && js.at(held, "how") == js.of(how)
+        })
+}
+
+/// A fragment's members, by principal.
+priv fn members(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> Vec<str> needs { e2e.All } {
+    let r = (try api.signed(owner, "GET", "/api/f/$name/members", .None))
+    let list = (r.ok().and_then({ move r => js.array(js.at(r.body, "members")) }) ?? std.Default.default())
+    seq.filter_map(list, { m => js.at(m, "principal").as_str().map({ move x => "$x" }) })
+}
+
+priv fn migrations_id(api: fragment.e2e.api.Api, name: str) -> str needs { e2e.All } fails { base.Oops } {
+    "${(js.at(lever(api, name, "schema", .None)?.body, "id").as_str() ?? "")}"
+}
+
+priv fn migrations_wake(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, class: str, id: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "POST", "/api/admin/objects/$class/wake", .Some(js.obj([("id", js.of(id))])))?
+}
+
+pub fn migrations(mut s: fragment.e2e.Suite, _: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    // its people's computer's schema, where the run makes computers
+    if !s.section_using("migrations", [fragment.e2e.needs.Need.Levers], [fragment.e2e.needs.Need.Computers]) {
+        return
+    }
+    let api = s.api()
+    let known = fragment.core.migrate.FRAGMENT.steps.len()
+    let owner = api.person()?
+    let owner_id = api.identity(owner)?
+    let member = api.person()?
+    let member_id = api.identity(member)?
+
+    // ---- new objects: every step, as declared
+    let adopted = s.named(api, owner, "schema-adopted")?
+    s.create(api, owner, adopted)?
+    let r = lever(api, adopted, "schema", .None)?
+    s.ok("a new fragment holds every step of its class's, each as it declares it", r.status == 200 && holds_all(r.body, fragment.core.migrate.FRAGMENT, "ran") && (js.array(js.at(r.body, "runs")) is .Some(c) && c.contains(js.text("code"))), r)
+    let first = r.body.clone()
+    let r = api.unsigned("POST", "/api/test/list", .Some(js.obj([("identity", js.of(owner_id)), ("op", js.text("schema"))])))?
+    s.ok("and so does its owner's list", r.status == 200 && holds_all(r.body, fragment.core.migrate.PRINCIPAL, "ran"), r)
+    let r = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([("identity", js.of(owner_id)), ("op", js.text("schema"))])))?
+    s.ok("and their ledger", r.status == 200 && holds_all(r.body, fragment.core.migrate.LEDGER, "ran"), r)
+    if s.hosted() {
+        s.skip("and the registry", "a preview's registry is everyone's: its levers are no route")
+        s.skip("and their computer", "a preview's computer is its image's: the local lane reads the stub's")
+    } else {
+        let r = api.unsigned("POST", "/api/test/registry", .Some(js.text("schema")))?
+        s.ok("and the registry", r.status == 200 && holds_all(r.body, fragment.core.migrate.REGISTRY, "ran"), r)
+    }
+    if !s.runs_computers()? {
+        s.skip("and their computer", "this celld node runs no computers: they need egress intercepts and snapshots, which only the krun engine has (docs/self-host.md, seam 2)")
+    } else if !s.hosted() {
+        let made = api.signed(owner, "POST", "/api/computers", .Some(js.obj([])))?
+        let id = "${(js.at(made.body, "computer").as_str() ?? "")}"
+        let r = api.unsigned("POST", "/api/test/computer", .Some(js.obj([("computer", js.of(id)), ("op", js.text("schema"))])))?
+        s.ok("and their computer", made.status == 200 && r.status == 200 && holds_all(r.body, fragment.core.migrate.COMPUTER, "ran"), "$made / $r")
+    }
+    let r = lever(api, adopted, "schema-rerun", .None)?
+    let again = lever(api, adopted, "schema", .None)?
+    s.ok(
+        "its migration run again runs nothing (a replay): its steps as they were",
+        js.at(r.body, "ran") == js.text("nothing: at $known") && again.body == first,
+        "$r / $again",
+    )
+
+    // ---- objects from before versions
+    api.share(adopted, member.pubkey_hex(), "viewer")?
+    let r = lever(api, adopted, "schema-unversion", .None)?
+    let rerun = lever(api, adopted, "schema-rerun", .None)?
+    let view = lever(api, adopted, "schema", .None)?
+    s.ok(
+        "a fragment from before versions whose tables are step 1's is adopted at 1, and the steps after run",
+        r.status == 200 && (js.at(rerun.body, "ran").as_str() is .Some(ran) && ran.starts_with("adopted at 1 (fixed: [])")) && holds_all(view.body, fragment.core.migrate.FRAGMENT, "adopted"),
+        "$rerun / $view",
+    )
+    s.ok("and keeps its rows: its members as they were", members(api, owner, adopted) == [owner_id.clone(), member_id.clone()], js.of(members(api, owner, adopted)))
+
+    let variant = s.named(api, owner, "schema-variant")?
+    s.create(api, owner, variant)?
+    api.share(variant, member.pubkey_hex(), "editor")?
+    let r = lever(api, variant, "schema-unversion", .Some(("shape", "people-only")))?
+    let planted = (js.array(js.at(r.body, "members")) is .Some(c) && c.contains(js.text("people_only")))
+    let rerun = lever(api, variant, "schema-rerun", .None)?
+    let after = lever(api, variant, "schema", .None)?
+    s.ok(
+        "one from the days of people-only shares has its members table made step 1's (the variant), then is adopted",
+        planted
+            && (js.at(rerun.body, "ran").as_str() is .Some(ran) && ran.starts_with("adopted at 1 (fixed: [\"members\"])"))
+            && (js.array(js.at(after.body, "members")) is .Some(c) && !c.is_empty() && !c.contains(js.text("people_only")))
+            && holds_all(after.body, fragment.core.migrate.FRAGMENT, "adopted"),
+        "$r / $rerun / $after",
+    )
+    s.ok("and its members are kept", members(api, owner, variant) == [owner_id.clone(), member_id.clone()], js.of(members(api, owner, variant)))
+
+    let reset = s.named(api, owner, "schema-reset")?
+    s.create(api, owner, reset)?
+    let r = lever(api, reset, "schema-unversion", .Some(("shape", "before-code")))?
+    let rerun = lever(api, reset, "schema-rerun", .None)?
+    let view = lever(api, reset, "schema", .None)?
+    let refused = (js.at(rerun.body, "refused").as_str() ?? "")
+    s.ok(
+        "one whose tables are not step 1's (from before runs.code, #178) requires a reset: refused, naming its object and table",
+        r.status == 200 && refused.starts_with("Fragment ") && refused.contains("reset required") && refused.contains("its table runs is"),
+        rerun,
+    )
+    s.ok(
+        "and nothing of it changed: no step kept, runs as it was",
+        view.status == 200 && js.at(view.body, "steps") == js.list([]) && (js.array(js.at(view.body, "runs")) is .Some(c) && !c.is_empty() && !c.contains(js.text("code"))),
+        view,
+    )
+
+    // ---- one from before versions that no call starts until an
+    // operator's wake (`fragment operator wake`), after the crash: planted
+    // locally alone, as no crash on a preview wakes it
+    let (woken, woken_id, reset_id) = if s.hosted() {
+        ("", "", "")
+    } else {
+        let woken = s.named(api, owner, "schema-woken")?
+        s.create(api, owner, woken)?
+        api.share(woken, member.pubkey_hex(), "viewer")?
+        let (woken_id, reset_id) = (migrations_id(api, woken)?, migrations_id(api, reset)?)
+        lever(api, woken, "schema-unversion", .None)?
+        (woken, woken_id, reset_id)
+    }
+
+    // ---- steps after the newest: one that fails, one that adds a column
+    let stepped = s.named(api, owner, "schema-stepped")?
+    s.create(api, owner, stepped)?
+    api.share(stepped, member.pubkey_hex(), "viewer")?
+    let r = lever(api, stepped, "schema-try", .Some(("step", "fails")))?
+    let view = lever(api, stepped, "schema", .None)?
+    let refused = (js.at(r.body, "refused").as_str() ?? "")
+    s.ok(
+        "a step that fails rolls every step back: the table it made is gone, the version as it was",
+        refused.contains("step ${known + 1} (e2e_fails) failed") && refused.contains("e2e_no_such_table") && js.at(r.body, "probeTable") == js.of(0i64) && holds_all(view.body, fragment.core.migrate.FRAGMENT, "ran"),
+        "$r / $view",
+    )
+    let r = lever(api, stepped, "schema-try", .Some(("step", "adds")))?
+    let view = lever(api, stepped, "schema", .None)?
+    let steps = (js.items(js.at(view.body, "steps")))
+    s.ok(
+        "a step that adds a column to members migrates it, one version on",
+        js.at(r.body, "ran") == js.text("migrated from $known to ${known + 1}") && steps.len() == known + 1 && (seq.last(steps) is .Some(l) && js.at(l, "name") == js.text("e2e_probe")),
+        "$r / $view",
+    )
+    s.ok("and its rows are kept", members(api, owner, stepped) == [owner_id.clone(), member_id.clone()], js.of(members(api, owner, stepped)))
+    let r = lever(api, stepped, "schema-rerun", .None)?
+    s.ok(
+        "code that does not know that step refuses it (a rollback's), naming why",
+        (js.at(r.body, "refused").as_str() is .Some(m) && m.contains("holds schema version ${known + 1}, newer than this code's $known")),
+        r,
+    )
+
+    // ---- each object's start says the same (locally: a preview's node
+    // never crashes, and its objects stay as this start left them)
+    let api = if s.hosted() {
+        for check in [
+            "after a crash the adopted fragment answers, nothing run again",
+            "and the one at a version its code does not know refuses every call, naming itself and why",
+            "and the one that requires a reset too",
+            "an operator's wake starts one from before versions that no call has started: adopted, ready, its rows kept",
+            "asked again, it answers the same and runs nothing",
+            "a wake of one that requires a reset answers its refusal, naming it",
+            "a wake by an id of another class, a malformed id or no class is refused (400); anyone but an operator 403",
+        ] {
+            s.skip(check, "the hosted lane crashes no node")
+        }
+        api
+    } else {
+        s.crash()?
+        let api = s.start(false)?
+        let r = api.status(owner, adopted)?
+        let view = lever(api, adopted, "schema", .None)?
+        s.ok(
+            "after a crash the adopted fragment answers, nothing run again",
+            r.status == 200 && holds_all(view.body, fragment.core.migrate.FRAGMENT, "adopted") && members(api, owner, adopted).len() == 2,
+            "$r / $view",
+        )
+        let r = api.status(owner, stepped)?
+        s.ok(
+            "and the one at a version its code does not know refuses every call, naming itself and why",
+            r.status == 500 && js.at(r.body, "error") == js.text("schema_refused") && (js.at(r.body, "message").as_str() is .Some(m) && m.starts_with("Fragment ") && m.contains("newer than this code's")),
+            r,
+        )
+        let r = api.status(owner, reset)?
+        s.ok(
+            "and the one that requires a reset too",
+            r.status == 500 && js.at(r.body, "error") == js.text("schema_refused") && (js.at(r.body, "message").as_str() is .Some(m) && m.starts_with("Fragment ") && m.contains("reset required")),
+            r,
+        )
+
+        let operator = s.operator.clone()
+        let r = migrations_wake(api, operator, "Fragment", woken_id)?
+        let view = lever(api, woken, "schema", .None)?
+        s.ok(
+            "an operator's wake starts one from before versions that no call has started: adopted, ready, its rows kept",
+            r.status == 200
+                && js.of(r.body) == js.obj([("class", js.text("Fragment")), ("id", js.of(woken_id)), ("ready", js.yes(true))])
+                && holds_all(view.body, fragment.core.migrate.FRAGMENT, "adopted")
+                && members(api, owner, woken) == [owner_id.clone(), member_id.clone()],
+            "$r / $view",
+        )
+        let again = migrations_wake(api, operator, "Fragment", woken_id)?
+        let after = lever(api, woken, "schema", .None)?
+        s.ok("asked again, it answers the same and runs nothing", again.status == 200 && again.body == r.body && after.body == view.body, "$again / $after")
+        let r = migrations_wake(api, operator, "Fragment", reset_id)?
+        s.ok(
+            "a wake of one that requires a reset answers its refusal, naming it",
+            r.status == 500 && js.at(r.body, "error") == js.text("schema_refused") && (js.at(r.body, "message").as_str() is .Some(m) && m.starts_with("Fragment $reset_id") && m.contains("reset required")),
+            r,
+        )
+        let stranger = api.person()?
+        let refused: Vec<fragment.e2e.api.Reply> = [migrations_wake(api, operator, "Principal", woken_id)?, migrations_wake(api, operator, "Fragment", "nope")?, migrations_wake(api, operator, "Nope", woken_id)?, migrations_wake(api, stranger, "Fragment", woken_id)?]
+        s.ok(
+            "a wake by an id of another class, a malformed id or no class is refused (400); anyone but an operator 403",
+            refused.map({ r => r.status }) == [400u16, 400, 400, 403],
+            js.of(refused.map({ r => "${r.status} ${e2e.said(r.body)}" })),
+        )
+        api
+    }
+
+    // ---- the planted ones end: a delete removes everything, refused or
+    // not (locally they refuse by now), and its storage's release makes
+    // the name's object current; none is left on a preview to refuse its
+    // sweep
+    for (name, was) in [(stepped, "at a version its code does not know"), (reset.clone(), "that requires a reset")] {
+        let r = api.signed(owner, "DELETE", "/api/f/$name", .None)?
+        let (cleaned, last) = s.ended_cleaned(api, name)
+        let view = lever(api, name, "schema", .None)?
+        s.ok(
+            "the fragment $was is deleted, its cleanup finishes, and its object takes every step again",
+            r.status == 200 && cleaned && holds_all(view.body, fragment.core.migrate.FRAGMENT, "ran"),
+            "$r / $last / $view",
+        )
+    }
+    let made = (try s.create(api, owner, reset))
+    let r = api.status(owner, reset)?
+    s.ok("and the name is made again, current", made.is_ok() && r.status == 200, r)
+
+}

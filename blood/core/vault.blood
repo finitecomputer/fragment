@@ -1,0 +1,845 @@
+/// A person's Vault (FIN-466; docs/secrets.md, "A person's Vault"): the
+/// rules a secret is held to as it is put. The cell's `Vault` object
+/// seals what passes and answers its agents' swaps; this decides, purely,
+/// what a secret may be.
+///
+/// A secret is a value, the hosts it may go to, where it goes on a
+/// request (`Placing`), and the agents and apps that may use it (an app
+/// under the name its code fills, `AppUse`). Only its person sets one, so
+/// only they say where its value goes: with a value, or keeping the one it
+/// holds where that value means the same (`kept`).
+namespace fragment.core.vault
+
+/// The most secrets one person keeps.
+pub const SECRETS_MAX: u64 = 64
+/// The most hosts one secret may go to.
+pub const HOSTS_MAX: u64 = fragment.proto.limits.SECRET_HOSTS_MAX
+/// The most agents one secret is bound to: a computer's agents, at most.
+pub const AGENTS_MAX: u64 = 16
+/// The most apps one secret is bound to.
+pub const APPS_MAX: u64 = 16
+/// A filled value, at most: an own key's bound (`own_signin`).
+pub const VALUE_MAX_BYTES: u64 = fragment.core.own_signin.OWN_KEY_MAX_BYTES
+
+/// What a signing secret's value is.
+pub const NOSTR_KEY: str = "a Nostr secret key, as 64 lower-case hex"
+
+/// Where a secret goes on a request, checked.
+@derive(Eq)
+pub enum Placing {
+    /// Its value, where a catalog's credential may go (`catalog::Placement`).
+    Fill(fragment.core.catalog.Placement),
+    /// A NIP-98 signature over the request, made with it (a Nostr key),
+    /// in `Authorization: Nostr …`; the key never leaves the Vault.
+    Nip98,
+}
+
+/// Where the swap puts what the Vault answers: a fill's own place, or
+/// a signature's header, the event in place of `{}`.
+pub fn Placing.placement(me: Placing) -> fragment.core.catalog.Placement {
+    match me {
+        .Fill(p) => p.clone(),
+        .Nip98 => fragment.core.catalog.Placement.Header { name: "authorization", format: "Nostr {}" },
+    }
+}
+
+/// A secret as the swap plans it beside the catalog's providers
+/// (`Catalog::with`): an own key's row of its own, its hosts and its one
+/// place, no environment variable.
+pub fn row(name: str, move hosts: Vec<str>, placement: fragment.core.catalog.Placement) -> fragment.core.catalog.Provider {
+    fragment.core.catalog.Provider {
+        name: "$name",
+        kind: fragment.proto.computer.ProviderKind.Own,
+        hosts,
+        placements: [placement.clone()],
+        env: [],
+        price: .None,
+        charges: [],
+        calls_an_hour: .None,
+        oauth: .None,
+        connection_oauth: .None,
+        accounts_max: .None,
+        account_host: .None,
+        client_auth: fragment.core.catalog.ClientAuth.Post,
+        models: .None,
+        note: .None,
+        title: .None,
+        scope_names: std.Default.default(),
+        deny: [],
+    }
+}
+
+/// A secret that passed, in the form the Vault stores: its hosts, agents
+/// and apps sorted and each once, its place as given (its default spelled
+/// out), and an optional connected account (`connection`). `renew`, the
+/// agents or apps of an edit it grants as they are now (`PutSecret::renew`),
+/// sorted and each once: never stored.
+@derive(Eq)
+pub struct Checked {
+    pub hosts: Vec<str>,
+    pub place: fragment.proto.vault.Place,
+    pub placing: Placing,
+    pub agents: Vec<str>,
+    pub apps: Vec<fragment.proto.vault.AppUse>,
+    pub connection: Option<fragment.proto.vault.ConnectionRef>,
+    pub renew: Vec<str>,
+}
+
+/// Why a secret is refused, typed; each says what to do instead.
+@derive(Eq)
+pub enum VaultError {
+    Name(str),
+    Value(str),
+    Hosts(str),
+    Place(str),
+    Agents(str),
+    Apps(str),
+    Connection(str),
+    /// An agent's ask, or its person's answer to one.
+    Ask(str),
+}
+
+impl Show for VaultError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .Name(why) => out.push("a secret's name: $why"),
+            .Value(why) => out.push("a secret's value: $why"),
+            .Hosts(why) => out.push("a secret's hosts: $why"),
+            .Place(why) => out.push("where a secret goes: $why"),
+            .Agents(why) => out.push("a secret's agents: $why"),
+            .Apps(why) => out.push("a secret's apps: $why"),
+            .Connection(why) => out.push("a secret's connection: $why"),
+            .Ask(why) => out.push("an ask: $why"),
+        }
+    }
+}
+
+/// Whether `name` has a secret's name's form: a catalog name's (1 to 32 of
+/// a-z, 0-9 and -). Checked before a name goes anywhere, a Vault's route
+/// above all: no dot, slash or percent sign gets there to choose another.
+pub fn name_form(name: str) fails { VaultError } {
+    match fragment.core.catalog.valid_name(name) {
+        true => {},
+        false => fail VaultError.Name("${base.quoted(name)} is not one: 1 to 32 of a-z, 0-9 and -, not starting or ending with -"),
+    }
+}
+
+/// Whether `name` may name a secret: its form (`name_form`), and no key
+/// the deployment's catalog offers (a key's placeholder, `fck_`, names one
+/// or the other). A connection's name may be a secret's too: its
+/// placeholder is `fcx_`, so a secret named before the deployment offered
+/// a connection of that name stays its person's (`Catalog::named`).
+pub fn name_ok(name: str, catalog: fragment.core.catalog.Catalog) fails { VaultError } {
+    name_form(name)?
+    if catalog.named(name, false).is_some() {
+        fail VaultError.Name("${base.quoted(name)} is a key this deployment offers: name it otherwise")
+    }
+
+}
+
+/// The place `place` names, checked: none of its fields, the default
+/// (`Authorization: Bearer {}`); otherwise exactly one of a header (with
+/// its format, `{}` alone if none), a query parameter, a half of basic
+/// auth, or a signature.
+pub fn placing(place: fragment.proto.vault.Place) -> (Placing, fragment.proto.vault.Place) fails { VaultError } {
+    let placing = match (place.header, place.format, place.query, place.basic, place.sign) {
+        (.None, .None, .None, .None, .None) => Placing.Fill(fragment.core.catalog.Placement.Header { name: "authorization", format: "Bearer {}" }),
+        (.Some(name), format, .None, .None, .None) => Placing.Fill(fragment.core.catalog.Placement.Header { name: name.clone(), format: (format.clone() ?? "{}") }),
+        (.None, .None, .Some(name), .None, .None) => Placing.Fill(fragment.core.catalog.Placement.Query { name: name.clone() }),
+        (.None, .None, .None, .Some("user"), .None) => Placing.Fill(fragment.core.catalog.Placement.Basic { half: fragment.core.catalog.Half.User }),
+        (.None, .None, .None, .Some("password"), .None) => Placing.Fill(fragment.core.catalog.Placement.Basic { half: fragment.core.catalog.Half.Password }),
+        (.None, .None, .None, .None, .Some("nip98")) => Placing.Nip98,
+        _ => fail VaultError.Place("one of {\"header\", \"format\"?}, {\"query\"}, {\"basic\": \"user\"|\"password\"} or {\"sign\": \"nip98\"}"),
+    }
+    if placing is .Fill(p) {
+        fragment.core.catalog.placement_ok(p) catch { e => fail VaultError.Place(e.says) }
+    }
+    // as stored and answered: the default spelled out
+    let stored = match placing {
+        .Fill(.Header { name, format }) => fragment.proto.vault.Place { header: .Some(name.clone()), format: .Some(format.clone()), ..fragment.proto.vault.Place.default() },
+        _ => place.clone(),
+    }
+    (placing, stored)
+}
+
+/// Whether `host` is one a secret may go to: an exact public DNS name
+/// (`api.example.com`), lower case, with no port, path or wildcard; never
+/// an address, a single label, or the platform's own `.internal` names,
+/// which the computer's egress answers itself. On a fleet that lets jobs
+/// reach its own network (`local`: dev and the e2e, `FRAGMENT_EGRESS_LOCAL`),
+/// also an address or name there, its fakes', as an app's own secret may
+/// name one (`secrets::may_fill`); never an `.internal` one.
+pub fn host_ok(host: str, local: bool) -> bool {
+    let .Ok(h) = try fragment.core.secrets.secret_host(host) else { return false }
+    if h != host || h.ends_with(".internal") {
+        return false
+    }
+    if local && ((try std.url.parse("http://$h/")) is .Ok(u) && fragment.core.egress.local(u)) {
+        return true
+    }
+    let tld_numeric = base.bytes(base.last_part(h, ".")).all({ b => std.text.is_ascii_digit(b) })
+    fragment.core.catalog.valid_host(h) && !tld_numeric && h != "localhost"
+}
+
+/// A value as it is kept: its ends' ASCII whitespace trimmed (a paste's
+/// stray space or line end). `check` holds this to the rules, and the
+/// Vault seals this.
+pub fn trimmed(value: str) -> str {
+    std.text.trim_bytes(value, { c => std.text.is_ascii_space(c) })
+}
+
+/// Whether `value`, trimmed, may fill a request at `placement`: 1 to
+/// `VALUE_MAX_BYTES` of plain ASCII's printing characters, a space among
+/// them only where its place carries one as it is (a header, or a half of
+/// basic auth, never a query parameter). A refusal says what kind of
+/// character broke the rule and after which, never the value: a paste from
+/// a message app may carry one its person can't see.
+priv fn fill_value(value: str, placement: fragment.core.catalog.Placement) fails { VaultError } {
+    if value.is_empty() {
+        fail VaultError.Value(("it is empty: paste the whole secret"))
+    }
+    let spaced = !(placement is .Query { .. })
+    // what a character is first, so a value past the bound is plain ASCII,
+    // its bytes its characters
+    let bad: Option<(u64, std.text.Char)> = .None
+    let place = 0u64
+    for c in value.chars() {
+        if !(c >= 0x21 && c <= 0x7E || (c == ' ' && spaced)) {
+            bad = .Some((place, c))
+            break
+        }
+        place += 1
+    }
+    let .Some((at, c)) = bad else {
+        return match value.len() > VALUE_MAX_BYTES {
+            true => fail VaultError.Value("it is longer than $VALUE_MAX_BYTES characters: paste the secret alone"),
+            false => {},
+        }
+    }
+    // trimmed, a value never starts with a space; it may with another kind
+    let where_at = match at {
+        0 => "at its start",
+        n => "after the ${ordinal(n)} character",
+    }
+    fail VaultError.Value(match unprintable(c) {
+        .None => "it has a space $where_at, and a value sent in a query parameter can't hold one: paste it again without it",
+        .Some((kind, why)) => "it has $kind $where_at$why: paste it again without it",
+    })
+}
+
+/// What kind of character `c` is, outside plain ASCII's printing ones, in
+/// words, with why a paste may hold it; none for a plain space.
+priv fn unprintable(c: std.text.Char) -> Option<(str, str)> {
+    .Some(match c {
+        ' ' => return .None,
+        n if (n >= '\0' && n <= '\x1f' || n >= '\x7f' && n <= 0x9F) => ("a control character", " (a tab or a line break, say)"),
+        // format characters (Unicode's Cf) and fillers that draw as nothing
+        n if (n == 0xAD || n == 0x34F || n == 0x61C || n == 0x115F || n == 0x1160 || n == 0x17B4 || n == 0x17B5 || n >= 0x180B && n <= 0x180F || n >= 0x200B && n <= 0x200F || n >= 0x202A && n <= 0x202E || n >= 0x2060 && n <= 0x206F || n == 0x3164 || n >= 0xFE00 && n <= 0xFE0F || n == 0xFEFF || n == 0xFFA0 || n >= 0xFFF9 && n <= 0xFFFB || n >= 0xE0000 && n <= 0xE0FFF) => {
+            ("an invisible character", " (often added when copying from a message app)")
+        }
+        c if std.text.is_whitespace(c) => ("a space that isn't a plain one", " (often added when copying from a message app)"),
+        _ => ("a character outside plain ASCII", " (a curly quote, a long dash or an accented letter, say)"),
+    })
+}
+
+/// `n` as an ordinal number: 1st, 2nd, 3rd, 4th, 11th, 21st, 112th.
+priv fn ordinal(n: u64) -> str {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11 | 12 | 13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    }
+    "$n$suffix"
+}
+
+/// `put`, under `name`, checked against the rules above; `held`, the
+/// secret already kept under `name`, if one is; `local`, whether its hosts
+/// may be its fleet's own (`host_ok`). A put with no value keeps the one
+/// held (`kept`); one with a value is checked as it is kept, `trimmed`. A
+/// put with `connection` lends a connected account to `apps` using the
+/// provider catalog's hosts and placements, with no sealed value.
+pub fn check(name: str, put: fragment.proto.vault.PutSecret, held: Option<fragment.proto.vault.Secret>, catalog: fragment.core.catalog.Catalog, local: bool) -> Checked fails { VaultError } {
+    name_ok(name, catalog)?
+    if put.connection is .Some(conn) {
+        if (held is .Some(h) && h.connection.is_none()) {
+            fail VaultError.Connection("$name is a saved secret: remove it first to use this name for a connected account")
+        }
+        if put.value.is_some() {
+            fail VaultError.Value("a connected account has no pasted value: omit value")
+        }
+        if !put.hosts.is_empty() {
+            fail VaultError.Hosts("a connected account uses its provider's hosts: omit hosts")
+        }
+        if put.place != fragment.proto.vault.Place.default() {
+            fail VaultError.Place("a connected account uses its provider's placement: omit place")
+        }
+        if !put.agents.is_empty() {
+            fail VaultError.Agents(("a connected account in your vault is lent to apps: manage agent access in Settings → Connections"))
+        }
+        let provider = (catalog.named(conn.provider, true) ?? fail VaultError.Connection("${base.quoted(conn.provider)} is not a connected-account provider this deployment offers"))
+        if provider.several() {
+            let .Some(account) = conn.account else {
+                fail VaultError.Connection("${conn.provider} takes several accounts: name the connected account id to lend")
+            }
+            if !fragment.core.connection_accounts.valid_account_id(account) {
+                fail VaultError.Connection(("an account is its id, as GET /api/connections lists it"))
+            }
+        } else if conn.account.is_some() {
+            fail VaultError.Connection("${conn.provider} connects one account here: omit account")
+        }
+        if put.apps.is_empty() {
+            fail VaultError.Apps("name at least one app of yours (apps) to lend this connected account to")
+        }
+        let default_placing = Placing.Fill(fragment.core.catalog.Placement.Header { name: "authorization", format: "Bearer {}" })
+        let checked_apps = apps(put.apps, default_placing)?
+        if !put.renew.is_empty() && put.held.is_none() {
+            fail VaultError.Agents(("renew is for an edit naming the revision it read (held): set again without it, every app named is granted as it is now"))
+        }
+        if put.renew.find({ a => !checked_apps.any({ u => u.app == a }) }) is .Some(bad) {
+            fail VaultError.Apps("${base.quoted(bad)} is renewed but not one of the apps it names")
+        }
+        let renew = put.renew.clone()
+        renew.sort()
+        renew.dedup()
+        return Checked {
+            hosts: [],
+            place: fragment.proto.vault.Place.default(),
+            placing: default_placing,
+            agents: [],
+            apps: checked_apps,
+            connection: .Some(conn.clone()),
+            renew,
+        }
+    }
+    if (held is .Some(h) && h.connection.is_some()) {
+        fail VaultError.Connection(match put.value.is_some() {
+            false => "$name lends a connected account: include connection to edit it, or remove it first",
+            true => "$name lends a connected account: remove it first to save a secret under this name",
+        })
+    }
+    let (placed, place) = placing(put.place)?
+    match (placed, put.value.clone().map({ move v => trimmed(v) })) {
+        (_, .None) => kept(name, held.clone().map({ move h => h.place }), placed)?,
+        (.Fill(placement), .Some(value)) => fill_value(value, placement)?,
+        (.Nip98, .Some(value)) => {
+            // a key on the curve too: the cell's to check, where its signer is
+            if value.len() != 64 || !base.bytes(value).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }) {
+                fail VaultError.Value(NOSTR_KEY.clone())
+            }
+        }
+    }
+    if put.hosts.len() > HOSTS_MAX {
+        fail VaultError.Hosts("at most $HOSTS_MAX, not ${put.hosts.len()}")
+    }
+    if put.hosts.find({ h => !host_ok(h, local) }) is .Some(bad) {
+        fail VaultError.Hosts("${base.quoted(bad)} is not one: an exact public DNS name, lower case, with no scheme, port, path or wildcard")
+    }
+    let hosts = put.hosts.clone()
+    hosts.sort()
+    hosts.dedup()
+    if put.agents.len() > AGENTS_MAX || (put.agents.is_empty() && put.apps.is_empty()) {
+        fail VaultError.Agents("name 1 to $AGENTS_MAX of your agents, each by its fragment's name, or an app of yours (apps)")
+    }
+    if put.agents.find({ a => !fragment.proto.valid_fragment_name(a) }) is .Some(bad) {
+        fail VaultError.Agents("${base.quoted(bad)} is not an agent's fragment name (label--suffix)")
+    }
+    let agents = put.agents.clone()
+    agents.sort()
+    agents.dedup()
+    let checked_apps = apps(put.apps, placed)?
+    if !put.renew.is_empty() && put.held.is_none() {
+        fail VaultError.Agents(("renew is for an edit naming the revision it read (held): set again without it, every agent named is granted as it is now"))
+    }
+    if put.renew.find({ a => !agents.contains(a) && !checked_apps.any({ u => u.app == a }) }) is .Some(bad) {
+        fail VaultError.Agents("${base.quoted(bad)} is renewed but not one of the agents or apps it names")
+    }
+    let renew = put.renew.clone()
+    renew.sort()
+    renew.dedup()
+    Checked { hosts, place, apps: checked_apps, placing: placed, agents, connection: .None, renew }
+}
+
+/// The apps a put binds, checked: at most `APPS_MAX`, each an app's
+/// fragment name once, under a name of a secret's in its code; sorted. A
+/// key that signs is bound to none: an app's code places a value itself,
+/// and a signing key's never leaves the Vault.
+priv fn apps(given: [fragment.proto.vault.AppUse], placing: Placing) -> Vec<fragment.proto.vault.AppUse> fails { VaultError } {
+    if given.len() > APPS_MAX {
+        fail VaultError.Apps("at most $APPS_MAX, not ${given.len()}")
+    }
+    if !given.is_empty() && placing == Placing.Nip98 {
+        fail VaultError.Apps(("a Nostr key that signs is its agents' alone: an app's code places a value, and this one never leaves your vault"))
+    }
+    if seq.find(given, { a => !fragment.proto.valid_fragment_name(a.app) }) is .Some(bad) {
+        fail VaultError.Apps("${base.quoted(bad.app)} is not an app's fragment name (label--suffix)")
+    }
+    if seq.find(given, { a => !fragment.proto.valid_secret_name(a.key) }) is .Some(bad) {
+        fail VaultError.Apps("${base.quoted(bad.key)} is not a name an app's code fills (^[A-Z][A-Z0-9_]{0,63}$)")
+    }
+    let bound = given.to_vec()
+    bound.sort()
+    bound.dedup()
+    if seq.windows(bound, 2).find({ w => w[0].app == w[1].app }) is .Some(twice) {
+        fail VaultError.Apps("${twice[0].app} is named twice: an app fills a secret by one name")
+    }
+    bound
+}
+
+/// `held`'s apps (a secret placed as `place`) with `app` lent it under
+/// `key`, in place of any name it had for that app: checked as a put's
+/// apps are (`apps`), so a lend is held to the same rules.
+pub fn lend(held: [fragment.proto.vault.AppUse], place: fragment.proto.vault.Place, app: str, key: str) -> Vec<fragment.proto.vault.AppUse> fails { VaultError } {
+    let (placed, _) = placing(place) catch { _ => fail VaultError.Place(("this secret's place is no longer one: set it again with its value")) }
+    let lent: Vec<fragment.proto.vault.AppUse> = seq.keep(held, { a => a.app != app })
+    lent.push(fragment.proto.vault.AppUse { app: "$app", key: "$key" })
+    apps(lent, placed)?
+}
+
+/// How a life may use a secret granted to its fragment's name (FIN-678;
+/// Paul, 2026-12-01: what is bound to a fragment or agent is bound to its
+/// life, its npub, not its name). The name is its person's word for it;
+/// the life is who uses it, as a membership names an identity.
+@derive(Copy, Eq)
+pub enum LifeUse {
+    /// The life it was granted in.
+    Its,
+    /// Granted before lives were kept: bound to this life, the first that
+    /// uses it, as it does (the life that held the name then, as master's
+    /// release gave it). A life of the name's that ends first marks it as
+    /// that life's (`ended`), so none made after binds it.
+    Binds,
+    /// Another life of the name (one made again since), or a name no
+    /// fragment held as it was granted: none until its person sets it again.
+    Not,
+}
+
+/// How `life` (an agent's identity, an app's npub) may use the grant to
+/// `name` that `lives` records: `Lives::agents` for an agent's use,
+/// `Lives::apps` for an app's, each grant's own, so a lend to an app never
+/// renews an agent's grant of the same name.
+pub fn life_use(lives: sorted.Map<str, Option<str>>, name: str, life: str) -> LifeUse {
+    match lives.get_view(name) {
+        .None => LifeUse.Binds,
+        .Some(.Some(granted)) if granted == life => LifeUse.Its,
+        .Some(_) => LifeUse.Not,
+    }
+}
+
+/// A life of `name` ended (`life`, its key): each grant to the name a
+/// secret holds from before lives were kept (`agents`, `apps`, its
+/// `lives`) is marked as that life's, so no life made after binds it
+/// (Codex on #1548: a replacement's first use bound one). A grant already
+/// bound keeps its life. Whether anything was marked.
+pub fn ended(agents: [str], apps: [fragment.proto.vault.AppUse], mut lives: fragment.proto.vault.Lives, name: str, life: str) -> bool {
+    let marked = false
+    if agents.any({ a => a == name }) && !lives.agents.contains(name) {
+        lives.agents.insert("$name", .Some("$life"))
+        marked = true
+    }
+    if apps.any({ a => a.app == name }) && !lives.apps.contains(name) {
+        lives.apps.insert("$name", .Some("$life"))
+        marked = true
+    }
+    marked
+}
+
+/// The fragments a secret grants from before lives were kept (each name
+/// its `agents` or `apps` grant that `lives` names no life for), each
+/// once: what `bind_all` needs the life of.
+pub fn unbound(agents: [str], apps: [fragment.proto.vault.AppUse], lives: fragment.proto.vault.Lives) -> Vec<str> {
+    let names: Vec<str> = seq.keep(agents, { a => !lives.agents.contains(a) })
+    names.append_move(seq.map(apps, { a => a.app.clone() }).filter({ a => !lives.apps.contains(a) }))
+    names.sort_unstable()
+    names.dedup()
+    names
+}
+
+/// Each grant of a secret from before lives were kept bound to the life
+/// holding its name now (`now`, the fragments' word), as its first use
+/// would have bound it (`LifeUse::Binds`), so no use binds one after
+/// (FIN-1176). A name no fragment holds now is bound to none, and used by
+/// none, as one granted while no fragment held it is: the life it was
+/// granted to ended. A name `now` does not answer stays as it was; a grant
+/// bound already keeps its life. Whether anything was bound.
+pub fn bind_all(agents: [str], apps: [fragment.proto.vault.AppUse], mut lives: fragment.proto.vault.Lives, now: sorted.Map<str, Option<str>>) -> bool {
+    let agents_bound = bind(agents, mut lives.agents, now)
+    let apps_bound = bind(seq.map(apps, { a => a.app.clone() }), mut lives.apps, now)
+    agents_bound || apps_bound
+}
+
+/// `bind_all`'s step, for the agents and for the apps.
+priv fn bind(granted: [str], mut held: sorted.Map<str, Option<str>>, now: sorted.Map<str, Option<str>>) -> bool {
+    let bound = false
+    for name in granted {
+        if held.contains(name) { continue }
+        if now.get(name) is .Some(life) {
+            let _ = held.insert(name.clone(), life)
+            bound = true
+        }
+    }
+    bound
+}
+
+/// The fragments it grants: its agents, then its apps.
+pub fn Checked.named(me: Checked) -> (Vec<str>, Vec<str>) {
+    (me.agents.map({ s: str => s.clone() }), me.apps.map({ a => a.app.clone() }))
+}
+
+/// The secret of `held` (each a secret's name and its apps) that binds
+/// `app`'s `key`, other than `name`'s: an app's key is filled by one secret
+/// of its person's, so a put that would bind a second is refused.
+pub fn binds_already(name: str, apps: [fragment.proto.vault.AppUse], held: Vec<(str, [fragment.proto.vault.AppUse])>) -> Option<(str, fragment.proto.vault.AppUse)> {
+    for (other, theirs) in held {
+        if other == name { continue }
+        if seq.find(apps, { a => seq.has(theirs, a) }) is .Some(a) {
+            return .Some((other.clone(), a.clone()))
+        }
+    }
+    .None
+}
+
+/// Whether a secret going to `hosts` keeps its person's Vault within
+/// `egress::VAULT_HOSTS_MAX` distinct hosts, the catalog's counted like any
+/// other (a computer registers each Vault host as its own, so a catalog's
+/// change never moves a Vault over its share: `computer::egress`).
+/// `others`: the hosts the Vault's other secrets go to; `held`: every host
+/// it goes to now, this secret's too. A Vault over the cap from before it
+/// is refused only a host it does not go to yet, so each secret may still
+/// be set again as it is, and fewer hosts are always fine.
+pub fn room(hosts: [str], others: [str], held: [str]) fails { VaultError } {
+    let after: sorted.Set<str> = sorted.Set.of(others.to_vec())
+    for h in hosts { let _ = after.insert(h.clone()) }
+    let new = hosts.any({ h => !seq.has(held, h) })
+    if after.len() <= fragment.core.computer.egress.VAULT_HOSTS_MAX || !new {
+        return
+    }
+    fail VaultError.Hosts("your vault sends secrets to at most ${fragment.core.computer.egress.VAULT_HOSTS_MAX} hosts, and this would make ${after.len()}: take a host off another secret, or remove one, first")
+}
+
+/// May `name`, set again with no value, keep the one it holds (placed as
+/// `held`) and go as `placing` says? Only a secret it holds, and only as
+/// the same kind of place: a fill's value is printable ASCII
+/// (`fill_value`), a signature's a Nostr key, so going between the two
+/// needs a value of the other's rules. A held value passed these rules as
+/// it was put, so it is never opened to be checked again: one with a space
+/// inside, moved from a header to a query parameter, goes there encoded
+/// (`swap::Plan::apply`).
+priv fn kept(name: str, held: Option<fragment.proto.vault.Place>, placing: Placing) fails { VaultError } {
+    let .Some(place) = held else { fail VaultError.Value("$name is no secret of yours yet: a new one needs its value") }
+    // a stored place that reads as none is no value to keep: set it whole
+    let (was, _) = fragment.core.vault.placing(place) catch { _ => fail VaultError.Value("$name's place is no longer one: set it again with its value") }
+    match (was, placing) {
+        (.Fill(_), .Fill(_)) | (.Nip98, .Nip98) => {},
+        (.Nip98, .Fill(_)) => fail VaultError.Value("$name is a Nostr key that signs: to fill a request instead, set it again with a value"),
+        (.Fill(_), .Nip98) => fail VaultError.Value("$name fills a request: to sign instead, set it again with a Nostr key"),
+    }
+}
+
+/// How long an ask waits on its person's card.
+pub const ASK_TTL_MS: i64 = 10 * 60_000
+/// How long an ask that ended is still read by its agent (a CLI that
+/// polled late learns how it ended), then forgotten.
+pub const ASK_KEPT_MS: i64 = 60 * 60_000
+/// The most asks waiting on one person at once.
+pub const ASKS_MAX: u64 = 8
+/// The most asks one person's Vault keeps, waiting or ended (an ask made
+/// again ends the one before it, kept an hour): past it, another waits.
+pub const ASKS_KEPT_MAX: u64 = 64
+/// An ask's reason, at most, in characters.
+pub const WHY_MAX_CHARS: u64 = 200
+
+/// May an agent ask its person for `ask`? Its name a secret's (`name_ok`),
+/// its reason one short line, its hosts a secret's (`host_ok`, at most
+/// `HOSTS_MAX`). Whether its person keeps one of that name is not asked
+/// here: the agent learns nothing of secrets it is not given, and its card
+/// tells its person (`ask_notice`).
+pub fn ask_ok(ask: fragment.proto.vault.AskSecret, catalog: fragment.core.catalog.Catalog, local: bool) fails { VaultError } {
+    name_ok(ask.name, catalog)?
+    let why = base.trim(ask.why)
+    let control = false
+    for c in ask.why.chars() { control = control || base.is_control(c) }
+    if why.is_empty() || std.text.char_count(ask.why) > WHY_MAX_CHARS || control {
+        fail VaultError.Ask("say why in one line of 1 to $WHY_MAX_CHARS characters")
+    }
+    if ask.hosts.len() > HOSTS_MAX {
+        fail VaultError.Hosts("at most $HOSTS_MAX, not ${ask.hosts.len()}")
+    }
+    if ask.hosts.find({ h => !host_ok(h, local) }) is .Some(bad) {
+        fail VaultError.Hosts("${base.quoted(bad)} is not one: an exact public DNS name, lower case, with no scheme, port, path or wildcard")
+    }
+
+}
+
+/// Whether `id` has a Vault ask id's form: 32 lower-case hex characters.
+pub fn ask_id_ok(id: str) -> bool {
+    id.len() == 32 && base.bytes(id).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// The platform-origin URL where the person can open a Vault ask directly
+/// (`/vault/ask/{id}`), reachable from any chat bridge (Telegram, SimpleX).
+pub fn ask_url(platform: str, id: str) -> str {
+    "${base.trim_end(platform, "/")}/vault/ask/$id"
+}
+
+priv fn join_unique(these: [str], extra: [str]) -> Vec<str> {
+    let out: Vec<str> = these.to_vec()
+    out.append_move(extra.to_vec())
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// The hosts an answer to `ask` puts its secret toward: the ones asked,
+/// and, for one `held` already (an Allow), its own beside them. The Vault
+/// holds them to its cap (`room`) as the ask is made, so its person never
+/// answers a card whose answer would be refused.
+pub fn ask_hosts(ask: fragment.proto.vault.AskSecret, held: Option<fragment.proto.vault.Secret>) -> Vec<str> {
+    match held {
+        .Some(h) => join_unique(h.hosts, ask.hosts),
+        .None => join_unique([], ask.hosts),
+    }
+}
+
+/// What `agent`'s ask puts in its person's Vault as they answer it:
+/// - when `held` is `None`: a new secret with the pasted value (neither
+///   `allow` nor `replace`), toward the hosts asked, in the default place,
+///   for `agent` alone;
+/// - when `held` is `Some(h)`: an Allow (`allow: true`, no value) keeping
+///   the existing sealed value, place and lent apps, adding `agent`, and
+///   unioning any asked hosts (checked against `HOSTS_MAX` and `AGENTS_MAX`);
+///   or a Replace (`replace: true`, the value pasted, FIN-1144): the same,
+///   with that value in place of the sealed one.
+///
+/// An ask overwrites an existing secret's value only by its person's
+/// Replace, and never drops lent apps.
+pub fn answered(ask: fragment.proto.vault.AskSecret, agent: str, held: Option<fragment.proto.vault.Secret>, answer: fragment.proto.vault.AnswerAsk) -> fragment.proto.vault.PutSecret fails { VaultError } {
+    match held {
+        .None => {
+            if answer.allow || answer.replace {
+                fail VaultError.Ask("${ask.name} is not in your vault yet: paste its value to save it")
+            }
+            let value = (answer.value.clone().map({ move v => base.trim(v) }).filter({ v => !v.is_empty() }) ?? fail VaultError.Ask("paste the secret first"))
+            let hosts = ask_hosts(ask, .None)
+            fragment.proto.vault.PutSecret { value: .Some("$value"), hosts, place: fragment.proto.vault.Place.default(), agents: ["$agent"], apps: [], connection: .None, held: .None, renew: [] }
+        }
+        .Some(h) if h.connection.is_some() => {
+            fail VaultError.Ask("${ask.name} lends a connected account, not a pasted secret: choose another name")
+        }
+        .Some(h) => {
+            let value: Option<str> = match (answer.allow, answer.replace, answer.value) {
+                (true, true, _) => fail VaultError.Ask("Allow keeps the saved value and Replace swaps it: answer one"),
+                (true, false, .None) => .None,
+                (true, false, .Some(_)) => fail VaultError.Ask("Allow keeps the saved secret: it takes no value"),
+                (false, true, .Some(v)) if !trimmed(v).is_empty() => .Some("$v"),
+                (false, true, _) => fail VaultError.Ask("paste the new value first"),
+                (false, false, _) => fail VaultError.Ask("you already keep ${ask.name}: allow it to keep its saved value, or replace it"),
+            }
+            let hosts = ask_hosts(ask, held)
+            if hosts.len() > HOSTS_MAX {
+                fail VaultError.Hosts("at most $HOSTS_MAX, not ${hosts.len()}")
+            }
+            let agents = join_unique(h.agents, ["$agent"])
+            if agents.len() > AGENTS_MAX {
+                fail VaultError.Agents("at most $AGENTS_MAX, not ${agents.len()}")
+            }
+            fragment.proto.vault.PutSecret { value, hosts, place: h.place.clone(), agents, apps: h.apps.clone(), connection: .None, held: .None, renew: [] }
+        }
+    }
+}
+
+/// The lives `held` records for those of `agents` and `apps` it already
+/// grants: each keeps the life it was granted (FIN-678), and a name granted
+/// before lives were kept stays without one (it binds as it did). A name
+/// `held` does not grant has none here: its caller names its life.
+pub fn kept_lives(held: Option<fragment.proto.vault.Secret>, agents: [str], apps: [fragment.proto.vault.AppUse]) -> fragment.proto.vault.Lives {
+    let kept = fragment.proto.vault.Lives.default()
+    let .Some(h) = held else { return kept }
+    for a in seq.keep(agents, { a => h.agents.contains(a) }) {
+        if h.lives.agents.get(a) is .Some(life) {
+            let _ = kept.agents.insert(a.clone(), life)
+        }
+    }
+    for u in apps {
+        if !h.apps.any({ x => x.app == u.app }) { continue }
+        if h.lives.apps.get(u.app) is .Some(life) {
+            let _ = kept.apps.insert(u.app.clone(), life)
+        }
+    }
+    kept
+}
+
+/// The lives an ask's answer (`answered`'s `put`) grants: the asking
+/// `agent` the life it asked as (`life`, its identity then), and each other
+/// name the secret already grants the life it was granted, so an Allow
+/// adds this agent and never renews a grant to a fragment made again since.
+pub fn answer_lives(held: Option<fragment.proto.vault.Secret>, put: fragment.proto.vault.PutSecret, agent: str, life: str) -> fragment.proto.vault.Lives {
+    let lives = kept_lives(held, put.agents, put.apps)
+    lives.agents.insert("$agent", .Some("$life"))
+    lives
+}
+
+/// The agents and apps an edit of `held` (`checked`) grants as they are
+/// now: each `held` does not grant yet, and each agent or app it renews.
+priv fn granted_now(held: Option<fragment.proto.vault.Secret>, checked: Checked) -> (Vec<str>, Vec<str>) {
+    let agents = checked.agents.filter({ a => checked.renew.contains(a) || !(held is .Some(h) && h.agents.contains(a)) })
+    let apps = checked.apps.filter({ u => checked.renew.contains(u.app) || !(held is .Some(h) && h.apps.any({ x => x.app == u.app })) })
+    (agents.map({ s: str => s.clone() }), apps.map({ u => u.app.clone() }))
+}
+
+/// The fragments whose lives an edit of `held` (`checked`) asks for: those
+/// it grants as they are now (`edit_lives`).
+pub fn edit_asks(held: Option<fragment.proto.vault.Secret>, checked: Checked) -> Vec<str> {
+    let (asked, apps) = granted_now(held, checked)
+    asked.append_move(apps)
+    asked
+}
+
+/// The lives an edit of a kept secret grants (Settings: one naming the
+/// revision it read): each agent and app `held` already grants keeps its
+/// life (`kept_lives`), so a fragment made again since stays without it;
+/// each it adds, and each agent it renews (its person turning it on
+/// again), the life `now` names for it (its fragment's now, `edit_asks`).
+pub fn edit_lives(held: Option<fragment.proto.vault.Secret>, checked: Checked, now: sorted.Map<str, Option<str>>) -> fragment.proto.vault.Lives {
+    let lives = kept_lives(held, checked.agents, checked.apps)
+    let (agents, apps) = granted_now(held, checked)
+    for a in agents {
+        let _ = lives.agents.insert(a.clone(), now.get(a) ?? .None)
+    }
+    for u in apps {
+        let _ = lives.apps.insert(u.clone(), now.get(u) ?? .None)
+    }
+    lives
+}
+
+/// An ask on its person's card (`GET /api/notices`): `agent_fragment` is the
+/// asking agent's fragment name, `agent` is what its person calls it (its
+/// title, else its label), `picture` its face, and `held` is the secret
+/// currently kept under `ask.name` beside its revision (`"none"` if none).
+/// - a new secret (`None`): the masked field, Save (carrying `{ held }`),
+///   and Decline;
+/// - one already kept (`Some`): the masked field, Allow (carrying `{
+///   allow: true, held }`), Replace (the field's value, `{ replace: true,
+///   held }`, FIN-1144) and Decline, saying what an Allow adds (this agent,
+///   new hosts); asked to replace it (`ask.replace`), the field, Replace and
+///   Decline, saying what a Replace swaps and adds. Decline alone when
+///   either would pass the secret's limits.
+pub fn ask_notice(id: str, ask: fragment.proto.vault.AskSecret, agent_fragment: str, agent: str, move picture: Option<str>, expires_at: i64, held: (Option<fragment.proto.vault.Secret>, str)) -> fragment.proto.notice.Notice {
+    let route = "/api/vault/asks/$id"
+    let decline = fragment.proto.notice.NoticeAction.post("Decline", "$route/decline", js.obj([]))
+    let asked: (str, str, Option<fragment.proto.notice.NoticeField>, Vec<fragment.proto.notice.NoticeAction>) = match held {
+        (.None, revision) => {
+            let goes = match ask.hosts.is_empty() {
+                true => "It goes nowhere until you say where, and $agent never sees it.",
+                false => "Only ${std.text.join(ask.hosts, ", ")} would receive it. $agent gets a stand-in to send there, never the secret itself.",
+            }
+            (
+                "$agent asks for ${ask.name}",
+                goes,
+                Option.Some(fragment.proto.notice.NoticeField { placeholder: "Paste it here" }),
+                [fragment.proto.notice.NoticeAction.post_field("Save to Vault", route, js.obj([("held", shape.of(revision))])).done("${ask.name} saved to your Vault").grants(), decline],
+            )
+        }
+        (.Some(secret), _) if secret.connection.is_some() => {
+            let title = "$agent asks for ${ask.name}"
+            let detail = "You already use ${ask.name} in your Vault to lend a connected account to apps, not a pasted secret: decline this ask, or ask $agent to use another name."
+            (title, detail, .None, [decline])
+        }
+        (.Some(secret), revision) => {
+            let shares = !secret.agents.any({ a => a == agent_fragment })
+            let hosts = join_unique(secret.hosts, ask.hosts)
+            let new_hosts: Vec<str> = hosts.filter({ h => !secret.hosts.contains(h) }).map({ s: str => s.clone() })
+            let title = match ask.replace {
+                true => "$agent asks you to replace ${ask.name}",
+                false => "$agent asks to use ${ask.name}",
+            }
+            let kept = match secret.hosts.is_empty() {
+                true => "You already keep ${ask.name}, parked: sent nowhere yet.",
+                false => "You already keep ${ask.name} for ${std.text.join(secret.hosts, ", ")}.",
+            }
+            if hosts.len() > HOSTS_MAX || secret.agents.len() + (if shares { 1u64 } else { 0u64 }) > AGENTS_MAX {
+                let doing = if ask.replace { "Replacing it here" } else { "Allowing this" }
+                let detail = "$kept $doing would pass its limit of $HOSTS_MAX hosts and $AGENTS_MAX agents: decline it, or change ${ask.name} in Settings → Secrets."
+                (title, detail, .None, [decline])
+            } else {
+                let grants: Vec<str> = []
+                if shares {
+                    grants.push("shares it with $agent")
+                }
+                if !new_hosts.is_empty() {
+                    grants.push("sends it to ${std.text.join(new_hosts, ", ")} too")
+                }
+                let other_agents = secret.agents.any({ a => a != agent_fragment })
+                let has_apps = !secret.apps.is_empty()
+                let others = match (!new_hosts.is_empty(), other_agents, has_apps) {
+                    (true, true, true) => " Your other agents and apps that use it can send there too.",
+                    (true, true, false) => " Your other agents that use it can send there too.",
+                    (true, false, true) => " Your apps that use it can send there too.",
+                    _ => "",
+                }
+                let field: Option<fragment.proto.notice.NoticeField> = .Some(fragment.proto.notice.NoticeField { placeholder: "Paste a new value" })
+                let replace = fragment.proto.notice.NoticeAction.post_field("Replace", route.clone(), js.obj([("replace", js.yes(true)), ("held", shape.of(revision))])).done("${ask.name} replaced in your Vault").grants()
+                if ask.replace {
+                    let swaps = match grants.is_empty() {
+                        true => "Replacing it swaps its saved value.",
+                        false => "Replacing it swaps its saved value, ${std.text.join(grants, " and ")}.",
+                    }
+                    let users = match (other_agents, has_apps) {
+                        (true, true) => " Your other agents and apps that use it get the new value too.",
+                        (true, false) => " Your other agents that use it get the new value too.",
+                        (false, true) => " Your apps that use it get the new value too.",
+                        (false, false) => "",
+                    }
+                    let detail = "$kept $swaps$users$others $agent gets a stand-in, never the secret itself."
+                    (title, detail, field, [replace, decline])
+                } else {
+                    let does = match grants.is_empty() {
+                        true => "Allowing changes nothing saved.",
+                        false => "Allowing ${std.text.join(grants, " and ")}.",
+                    }
+                    let detail = "$kept $does$others $agent gets a stand-in, never the secret itself. To change its value, paste a new one and press Replace."
+                    let allow = fragment.proto.notice.NoticeAction.post("Allow", route, js.obj([("allow", js.yes(true)), ("held", shape.of(revision))])).done("${ask.name} allowed").grants()
+                    (title, detail, field, [allow, replace, decline])
+                }
+            }
+        }
+    }
+    let (title, detail, field, actions) = asked
+    fragment.proto.notice.Notice {
+        id: "vault_ask:$id",
+        kind: "vault_ask",
+        level: fragment.proto.notice.NoticeLevel.Info,
+        title,
+        text: .Some(base.trim(ask.why)),
+        detail: .Some(detail),
+        until: .Some(fragment.proto.notice.Until { at: expires_at, said: "Expires" }),
+        actions,
+        must_answer: false,
+        image: picture,
+        field,
+        // the card shows beside that agent's chat (FIN-1056)
+        agent: .Some("$agent_fragment"),
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: .None,
+    }
+}
+
+/// An ask's card (`ask_notice`) for a client that draws no field and may
+/// hide a card's words behind its main action (`GET /api/notices` without
+/// `field=1`: iOS today): no field, and in place of Save or Allow, Open,
+/// the ask's own page (`ask_url`), which draws the whole card. A grant is
+/// never pressed from a card that may not show what it grants. Open is
+/// where the grant is pressed, so it is marked as one (`grants`).
+pub fn linked(move notice: fragment.proto.notice.Notice, url: str) -> fragment.proto.notice.Notice {
+    let decline = notice.actions.try_pop()
+    assert (decline is .Some(d) && d.label == "Decline") // an ask's card ends with its Decline
+    notice.field = .None
+    let actions: Vec<fragment.proto.notice.NoticeAction> = [fragment.proto.notice.NoticeAction.open("Open", url).grants()]
+    if decline is .Some(d) { actions.push(d.clone()) }
+    notice.actions = actions
+    notice
+}
+

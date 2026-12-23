@@ -1,0 +1,4 @@
+/// Written by tools/fingerprint.py, which says of what.
+namespace fragment.bench_memory.grade
+
+priv const GRADER_IMPL: str = "a571b9b2b240f513a44e869ae8fbf585d1c30b11f6cc31dc2a08b4091f683b57"

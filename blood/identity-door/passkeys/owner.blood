@@ -1,0 +1,116 @@
+/// What a passkey approves besides a sign-in: an account's new backup words,
+/// and the home's owner's acts.
+namespace fragment.identity_door.passkeys
+
+// ---- new backup words: approved by one of the account's passkeys
+
+pub fn Passkeys.replace_begin(me: Passkeys, email: str, now_s: i64) -> (str, std.json.Value) needs { os.All } fails { PasskeyError } {
+    let a = me.account(me.state()?, email)?
+    if is_busy(a, now_s) {
+        fail .Refused(BUSY)
+    }
+    let (options, auth) = me.webauthn.start_passkey_authentication(a.passkeys) catch { e => fail webauthn_error(e) }
+    (me.seal(Flow.Replace { account: a.id, auth }, now_s)?, options)
+}
+
+/// The account's own passkey answered, and the new key `backup` offers
+/// signed for this flow: the new key kept in place of the old, in the
+/// same change as the passkey's (`replaced`). The old words recover
+/// nothing from then on.
+pub fn Passkeys.replace_finish(me: Passkeys, flow: str, credential: fragment.identity_door.webauthn.PublicKeyCredential, backup: fragment.identity_door.passkeys.backup.Offered, now_s: i64) needs { os.All } fails { PasskeyError } {
+    let (spent, .Replace { account, auth }) = me.open(flow, now_s)? else {
+        fail .Refused("this is not new backup words' approval: start again")
+    }
+    let backup = offered_key(backup, fragment.identity_door.passkeys.backup.Purpose.Replace, flow, now_s)?
+    let result = me.answered(credential, auth)?
+    me.change({ mut st => replaced(mut st, spent, account, result, backup, now_s)? })?
+    os.warn("identity-door: account $account saved new backup words (approved by its own passkey)")
+}
+
+/// `replace_finish`'s change.
+priv fn replaced(mut st: fragment.identity_door.passkeys.store.State, flow: fragment.identity_door.passkeys.store.Spent, account: fragment.identity_door.Uuid, result: fragment.identity_door.webauthn.AuthenticationResult, backup: fragment.identity_door.passkeys.backup.Backup, now_s: i64) fails { PasskeyError } {
+    let _ = proves(mut st, flow, account, result, now_s)?
+    let at = base.must(st.at_id(account), "the account proved in this change")
+    st.accounts[at].backup = .Some(backup.clone())
+}
+
+// ---- the owner's acts: each approved by one of the owner's passkeys
+
+/// `act`, asked by `email`'s account: its passkey's challenge. Whether
+/// that account is the owner is checked once its passkey has answered,
+/// so the begin says nothing of who owns the home.
+pub fn Passkeys.owner_begin(me: Passkeys, email: str, act: Act, now_s: i64) -> (str, std.json.Value) needs { os.All } fails { PasskeyError } {
+    let act = match act {
+        .Invite { invitee } => Act.Invite { invitee: email_ok(invitee) ?? fail .Refused("whom to invite is not an email") },
+        .People => Act.People,
+        .Remove { account } => Act.Remove { account },
+    }
+    let a = me.account(me.state()?, email)?
+    if is_busy(a, now_s) {
+        fail .Refused(BUSY)
+    }
+    let (options, auth) = me.webauthn.start_passkey_authentication(a.passkeys) catch { e => fail webauthn_error(e) }
+    (me.seal(Flow.Owner { account: a.id, auth, act }, now_s)?, options)
+}
+
+/// The account's own passkey answered: if it is the home's owner, its
+/// act done in the same change as the passkey's (`owned`). An invite
+/// for an email with an account is refused; the owner's own account is
+/// never removed.
+pub fn Passkeys.owner_finish(me: Passkeys, flow: str, credential: fragment.identity_door.webauthn.PublicKeyCredential, now_s: i64) -> Done needs { os.All } fails { PasskeyError } {
+    let (spent, .Owner { account, auth, act }) = me.open(flow, now_s)? else {
+        fail .Refused("this is not the home's owner's approval: start again")
+    }
+    let result = me.answered(credential, auth)?
+    let done = me.change({ mut st => me.owned(mut st, spent, account, result, act, now_s)? })?
+    // ids, never emails: the door's log names no one
+    match done {
+        .Invited(_) => os.warn("identity-door: account $account, the home's owner, made an invite (approved by its own passkey)"),
+        .Back(p) => os.warn("identity-door: account $account, the home's owner, brought back ${p.subject} (approved by its own passkey)"),
+        .People(_) => {}
+        .Removed(p) => os.warn("identity-door: account $account, the home's owner, removed ${p.subject} (approved by its own passkey)"),
+    }
+    done
+}
+
+/// `owner_finish`'s change: the passkey proved, then the act.
+priv fn Passkeys.owned(me: Passkeys, mut st: fragment.identity_door.passkeys.store.State, flow: fragment.identity_door.passkeys.store.Spent, account: fragment.identity_door.Uuid, result: fragment.identity_door.webauthn.AuthenticationResult, act: Act, now_s: i64) -> Done needs { os.All } fails { PasskeyError } {
+    let _ = proves(mut st, flow, account, result, now_s)?
+    me.owner_act(mut st, account, act, now_s)?
+}
+
+/// `act`, done in `st` for `account`, whose passkey approved it, if that is
+/// the home's owner's.
+priv fn Passkeys.owner_act(me: Passkeys, mut st: fragment.identity_door.passkeys.store.State, account: fragment.identity_door.Uuid, act: Act, now_s: i64) -> Done needs { os.All } fails { PasskeyError } {
+    if !(owner(st) is .Some(o) && o.id == account) {
+        fail .Refused(NOT_OWNER)
+    }
+    match act {
+        .Invite { invitee } => {
+            // someone removed comes back as their own account, to their
+            // own passkeys and backup key: an invite would let whoever
+            // follows its link be them
+            if removed(st, invitee) {
+                let i = base.must(st.left.find_index({ a => std.text.eq_ignore_ascii_case(a.email, invitee) }), "removed")
+                let back = base.must(st.left.try_remove(i), "removed")
+                let person = me.person(back)
+                st.accounts.push(back)
+                Done.Back(person)
+            } else {
+                Done.Invited(invited(mut st, invitee, INVITE_TTL_S, now_s)?)
+            }
+        }
+        .People => Done.People(seq.map(st.accounts, { a => Listed { id: a.id, email: a.email.clone(), owner: a.id == account } })),
+        .Remove { account: gone } => {
+            if gone == account {
+                fail .Refused("the home's owner is never removed")
+            }
+            let i = st.at_id(gone) ?? fail .Refused("they are no longer here: show the people again")
+            let left = base.must(st.accounts.try_remove(i), "found")
+            let person = me.person(left)
+            st.left.push(left)
+            Done.Removed(person)
+        }
+    }
+}
+

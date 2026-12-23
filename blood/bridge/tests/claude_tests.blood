@@ -1,0 +1,1201 @@
+/// The bridge's `claude` runtime against the fake platform and `fake-claude`
+/// replaying Claude Code's wire as the real `claude` spoke it
+/// (bridge/fakes/claude.blood; the recordings are tests/claude/<scenario>/).
+/// Method: an agent whose `agent.json` names `claude`, a chat, things said
+/// there as a person says them, and the chat's records read back. Each
+/// scenario's steps are the same recording and replaying.
+///
+/// To record them again, with the real `claude` signed in (Haiku 5.5 alone:
+/// the fake refuses any other model), one at a time:
+///
+/// ```text
+/// FRAGMENT_CLAUDE_RECORD=$(which claude) blood test bridge/tests/claude_tests.blood
+/// ```
+///
+/// Recording uses the signed-in user's own `CLAUDE_CONFIG_DIR` (default
+/// `~/.claude`, or `FRAGMENT_CLAUDE_RECORD_CONFIG`), never a copy of their
+/// login, and isolated from their settings and MCP servers.
+///
+/// An interleaving no live run makes on cue (a turn's late output after the
+/// bridge let it go) is a composed script instead, written by hand from
+/// recorded lines' shapes (tests/claude-composed/<scenario>/): replayed
+/// alike, never recorded.
+namespace fragment.bridge.tests.claude
+
+/// The code the fake's sign-in takes (bridge/fakes/claude.blood).
+priv const SIGN_IN_CODE: str = "the-right-code"
+
+/// Its default: how long a let-go turn is given to end.
+priv const DRAIN: u64 = fragment.bridge.runtime.cli.DRAIN_MS_DEFAULT * 1_000_000
+
+/// A scenario of the composed `install` script, under a name of its own.
+priv fn installs(stage: fragment.bridge.tests.support.Stage, name: str) -> fragment.bridge.tests.support.scenario.Scenario needs { bridge.All } {
+    fragment.bridge.tests.support.scenario.open(stage, .Claude, name, fragment.bridge.tests.support.scenario.replay(fragment.bridge.tests.support.scenario.Cli.Claude.composed("install")), fragment.bridge.tests.support.settings(), DRAIN)
+}
+
+/// Its bridge with Claude Code signed out (the fake's `signed_out`,
+/// until a sign-in takes `SIGN_IN_CODE`), its screen port listening for
+/// a card's answer for the computer (`code`); with an `installer`, not
+/// installed either (`runtimes`).
+priv fn start_signed_out(s: fragment.bridge.tests.support.scenario.Scenario, stage: fragment.bridge.tests.support.Stage, installer: Option<str>) -> (fragment.bridge.tests.support.Running, fragment.bridge.net.Base) needs { bridge.All } {
+    s.configure([("signed_out", js.yes(true))])
+    s.start_screen(stage, installer)
+}
+
+/// The install card the turn asked with, once it did.
+priv fn install_card(s: fragment.bridge.tests.support.scenario.Scenario) -> std.json.Value needs { bridge.All } {
+    s.until("the install card", { w => asked_so(w, s.chat, "install").len() > 0 })
+    asked_so(s.world(), s.chat, "install")[0].clone()
+}
+
+/// The chat's `n`th sign-in card (from 1), once a turn asked it.
+priv fn sign_in_card(s: fragment.bridge.tests.support.scenario.Scenario, n: u64) -> std.json.Value needs { bridge.All } {
+    s.until("sign-in card $n", { w => asked_so(w, s.chat, "sign-in-").len() >= n })
+    asked_so(s.world(), s.chat, "sign-in-")[n - 1].clone()
+}
+
+/// The chat's cards whose prompt begins so.
+priv fn asked_so(w: fragment.bridge.tests.support.fake.World, chat: str, prompt: str) -> Vec<std.json.Value> {
+    seq.keep(w.bodies(chat, "work", "turn.prompt"), { p => js.word(p, "prompt").starts_with(prompt) })
+}
+
+/// `code` on a sign-in card, as the shell's unseen frame of its
+/// computer's `/answer/` posts it: its status and what it said.
+priv fn code(s: fragment.bridge.tests.support.scenario.Scenario, at: fragment.bridge.net.Base, card: std.json.Value, code: str) -> (u16, str) needs { bridge.All } {
+    s.on_computer(at, card, "code", code)
+}
+
+/// Each message Claude Code was given, in order, as the fake heard it.
+priv fn told(s: fragment.bridge.tests.support.scenario.Scenario) -> Vec<str> needs { bridge.All } {
+    seq.map(seq.keep(s.heard(), { v => js.word(v, "type") == "user" && js.at(js.at(v, "message"), "content").as_str().is_some() }), { v => fragment.bridge.tests.support.read.at(v, "/message/content") })
+}
+
+/// Its credentials' file: whether it is signed in where its sessions read it.
+priv fn signed_in(s: fragment.bridge.tests.support.scenario.Scenario) -> bool needs { bridge.All } {
+    files.is_file(paths.join(s.config_dir, ".credentials.json"))
+}
+
+/// Whether a reply says exactly so.
+priv fn replied(w: fragment.bridge.tests.support.fake.World, chat: str, text: str) -> bool {
+    w.bodies(chat, "chat", "reply").any({ r => js.word(r, "text") == text })
+}
+
+/// Goal: a message is answered by Claude Code: its words post as the
+/// turn's reply, and the turn ends idle. (That they stream as the draft is
+/// claude.rs's `its_words_stream_as_the_draft`: a replay comes at once, and
+/// the driver paces drafts and drops one a reply overtakes.)
+test "a reply" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.recorded(stage, .Claude, "reply")
+            let bridge = s.start(stage)
+            s.following()
+            s.tell("Reply with exactly the word: hello")
+            s.ended(1, "the turn's end")
+            assert s.said("hello") // {s.replies()}
+            assert s.end(0).0 == "idle"
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (Paul, 2026-11-02): an agent whose `agent.json` asks Claude Code
+/// for a model and an effort (`"claude": {"model": "haiku", "effort":
+/// "low"}`) has its session started with them, as Claude Code's own flags,
+/// over the runtime's model, and the real `claude` answers on them
+/// (recorded with Haiku alone). Its `model` and `tier` for Hermes are not
+/// read.
+test "an agents claude settings reach claude code" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.recorded(stage, .Claude, "settings")
+            s.fake.with({ mut w => w.put_file("juniper--k3x9", "agent.json", std.bytes.of_str("{\"runtime\":\"claude\",\"tier\":\"cheap\",\"model\":\"glm-5-3-flash\",\"claude\":{\"model\":\"haiku\",\"effort\":\"low\"}}")) })
+            let bridge = s.start(stage)
+            s.following()
+            s.tell("Reply with exactly the word: hello")
+            s.ended(1, "the turn's end")
+            assert s.said("hello") // {s.replies()}
+            assert s.end(0).0 == "idle"
+            let first = fragment.bridge.tests.support.scenario.started(s.bin)[0].clone()
+            assert (fragment.bridge.tests.support.scenario.flag(first, "--model") ?? "", fragment.bridge.tests.support.scenario.flag(first, "--effort") ?? "") == ("haiku", "low")
+            let settings = fragment.bridge.tests.support.read.json(fragment.bridge.tests.support.scenario.flag(first, "--settings") ?? "")
+            assert fragment.bridge.tests.support.read.at(settings, "/hooks/PostToolUse/0/matcher") == "^(Write|Edit|MultiEdit|NotebookEdit)$$"
+            assert fragment.bridge.tests.support.read.at(settings, "/hooks/PostToolUse/0/hooks/0/command") == "/opt/hermes/.venv/bin/python -I -S /opt/hermes/plugins/fragment-checkout/__init__.py"
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: a tool call is a step: its tool, what it ran, that it completed,
+/// and its call's id; then the reply. Its intent (phase 4) is recorded
+/// before its step, under the assistant message that asked for it, which
+/// its step names.
+test "a tool call is a step" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.recorded(stage, .Claude, "tool")
+            let _ = s.work()
+            let bridge = s.start(stage)
+            s.following()
+            s.tell("Use the Bash tool to run exactly: echo fragment-ok — then reply with just: done")
+            s.ended(1, "the turn's end")
+            let bash = base.must(seq.find(s.work_of("turn.step"), { st => js.word(st, "tool") == "Bash" }), "a Bash step")
+            assert (js.word(bash, "args"), js.word(bash, "category"), js.at(bash, "ok"), js.word(bash, "status")) == ("echo fragment-ok", "shell", js.yes(true), "completed")
+            assert js.word(bash, "tool_call_id").starts_with("toolu_")
+            let kinds = seq.keep(seq.map(s.world().records(s.chat, "work"), { r => fragment.bridge.tests.support.read.at(r, "/body/kind") }), { k => k == "turn.call" || k == "turn.step" })
+            assert kinds == ["turn.call", "turn.step"] // its intent, then its end
+            let call = s.work_of("turn.call")[0].clone()
+            assert (js.word(call, "tool"), js.word(call, "args"), js.word(call, "category"), js.at(call, "tool_call_id")) == ("Bash", "echo fragment-ok", "shell", js.at(bash, "tool_call_id"))
+            assert js.word(call, "response").starts_with("msg_") && js.at(call, "response") == js.at(bash, "response")
+            assert !s.replies().is_empty()
+            assert s.end(0).0 == "idle"
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: `AskUserQuestion` is a card: its question, its options and
+/// "Other" in words, by its call's id; its owner's answer goes back to
+/// Claude Code as the tool's answer, and the turn goes on with it.
+test "a question is a card" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.recorded(stage, .Claude, "ask")
+            let bridge = s.start(stage)
+            s.following()
+            s.tell("Use the AskUserQuestion tool to ask me one question: do I prefer red or blue, with the options Red and Blue. Then reply with just the colour I chose.")
+            let card = s.card(1, "the card")
+            assert seq.map(js.items(js.at(card, "options")), { o => js.word(o, "label") }) == ["Red", "Blue", "Other"] // {card}
+            let prompt = js.word(card, "prompt")
+            assert prompt.starts_with("toolu_") && prompt.ends_with("-q0")
+            s.answer(prompt, "o1")
+            s.ended(1, "the turn's end")
+            assert s.said("blue") // {s.replies()}
+            assert s.end(0).0 == "idle"
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// A script that runs 25 seconds, writing a line a second.
+priv const SLOW: str = "import time\nfor i in range(25):\n    open('progress.txt', 'a').write(f'{i}\\n')\n    time.sleep(1)\nopen('marker.txt', 'w').write('landed')\n"
+
+priv const RUN_SLOW: str = "Run exactly this one bash command in the foreground (not in the background), then say done: python3 slow.py"
+
+/// Goal: Stop is Claude Code's interrupt: the running tool stops (its
+/// script never finishes), the turn ends stopped, and the same session
+/// answers the next message.
+test "stop interrupts the running tool" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.recorded(stage, .Claude, "stop")
+            base.sure((try files.write_text(paths.join(s.work(), "slow.py"), SLOW)), "slow.py")
+            let bridge = s.start(stage)
+            s.following()
+            let turn = s.asks(RUN_SLOW)
+            if s.cli.recording().is_some() {
+                fragment.bridge.tests.support.until(s.cli.wait(), "the tool to run", { => files.is_file(paths.join(s.work(), "progress.txt")) })
+            } else {
+                // its tool's call, as Claude Code made it: a Stop before that (in
+                // its sign-in check) ends the turn before Claude Code starts
+                s.until("the tool's call", { w => !w.bodies(s.chat, "work", "turn.call").is_empty() })
+            }
+            s.stops(turn)
+            s.ended(1, "the stopped turn's end")
+            assert s.end(0).0 == "stopped"
+            s.tell("Reply with exactly the word: ok")
+            s.ended(2, "the next turn's end")
+            assert s.end(1).0 == "idle"
+            assert s.said("ok") // {s.replies()}
+            if s.cli.recording().is_some() {
+                let _ = task.sleep(os.secs(3))
+                assert !files.exists(paths.join(s.work(), "marker.txt")) // the stopped script never finished
+            }
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: a chat's session outlives its process: a bridge started again
+/// resumes it (the model remembers), and `/new` starts the next one (it
+/// does not).
+test "a session outlives its process and new starts another" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.recorded(stage, .Claude, "sessions")
+            let first = s.start(stage)
+            s.following()
+            s.tell("Remember the word maple. Reply with exactly: noted")
+            s.ended(1, "the first turn's end")
+            let _ = first.stop()
+
+            let bridge = s.start(stage)
+            s.following()
+            s.tell("What word did I ask you to remember? Reply with just that word.")
+            s.ended(2, "the resumed turn's end")
+            assert s.said_last("maple") // {s.replies()}
+
+            s.tell_new()
+            s.ended(3, "/new's end")
+            assert s.last_reply() == "Started a new conversation."
+            s.tell("Did I ask you to remember a word in this conversation? If you don't know of one, reply with exactly: unknown")
+            s.ended(4, "the new session's turn's end")
+            assert s.said_last("unknown") // {s.replies()}
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-258, Paul on FIN-233: a user-initiated install): an agent on
+/// Claude Code whose computer has none asks its person, on a card, to
+/// install it; on Install, Anthropic's installer runs into its person's home
+/// (here a test's, as the real one lays it out: a launcher linking into
+/// `$XDG_DATA_HOME/claude/versions`), the turn says it ran, and goes on to
+/// what was asked. Replay: the next turn asks nothing.
+test "a turn asks to install claude code and runs once it is" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.composed(stage, .Claude, "install", fragment.bridge.tests.support.settings().turn_idle_ms, DRAIN)
+            let bridge = s.start_with(stage, .Some(s.installer()))
+            s.following()
+            s.tell("Hello")
+            let card = install_card(s)
+            assert js.word(card, "text") == fragment.bridge.runtime.claude.INSTALL_ASK
+            assert js.at(card, "options") == js.list([
+                js.obj([("id", js.text("install")), ("label", js.text("Install")), ("style", js.text("primary"))]),
+                js.obj([("id", js.text("not-now")), ("label", js.text("Not now"))]),
+            ])
+            let launcher = paths.join(s.dir, "home/.local/bin/claude")
+            assert !files.exists(launcher) && s.ends().is_empty() // nothing installed, the turn waiting
+            s.answer("install", "install")
+            s.ended(1, "the turn's end")
+            assert s.end(0).0 == "idle" // {s.ends()}
+            assert s.stepped("Anthropic's installer (Claude Code 2.1.316)") // said
+            assert s.replies() == ["Hello from Claude"] // and then what was asked
+            let real = base.sure((try files.canonicalize(launcher)), "its launcher")
+            assert real.starts_with("${paths.join(base.sure((try files.canonicalize(s.dir)), "its folder"), "home/.local/share/claude/versions")}/") // Anthropic's layout, in its person's home: {real}
+
+            // replay: installed, the next turn asks nothing
+            s.tell("Again")
+            s.ended(2, "the next turn's end")
+            assert s.cards().len() == 1 // one card
+            assert s.last_reply() == "Still here"
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-353): Claude Code signed out asks its person, on the turn's
+/// card, to sign in: the card links Anthropic's sign-in as `claude auth
+/// login` said it, and takes the code that page shows on the computer alone
+/// (`computer`); the login takes it, and the turn says it signed in and
+/// goes on to what was asked, the card holding the computer while it
+/// waits. Invalid: a code the login calls invalid is asked again, on a new
+/// card. No record holds a code. Replay: signed in, the next turn asks
+/// nothing.
+test "a turn asks its person to sign in and runs once signed in" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = installs(stage, "sign-in")
+            let (bridge, at) = start_signed_out(s, stage, .None)
+            s.following()
+            s.tell("Hello")
+            let card = sign_in_card(s, 1)
+            let text = js.word(card, "text")
+            assert text.starts_with("Claude Code needs you to sign in") && text.contains("[Open the sign-in](https://claude.com/cai/oauth/authorize?")
+            assert js.at(card, "options") == fragment.bridge.tests.support.scenario.words_there("code", "Paste the code")
+            assert s.ends().is_empty() && s.replies().is_empty() // the turn waits
+            assert fragment.bridge.tests.support.scenario.running(s.bin) == 1 // its login waits for the code
+            // the card holds the computer (P4): a later life would refuse its code.
+            // A card that does not hold drops the keepalive in the step that posts
+            // it, so a while after the card it is still open, or never was.
+            let _ = task.sleep(os.secs(2))
+            assert s.world().keepalive_open > 0 // the sign-in card holds the computer
+
+            // invalid: the login says so, and a new card of the same turn asks again
+            assert code(s, at, card, "a-wrong-code").0 == 200
+            let again = sign_in_card(s, 2)
+            assert js.word(again, "text").starts_with("That code didn't work.")
+            assert js.at(again, "turn") == js.at(card, "turn")
+
+            assert code(s, at, again, SIGN_IN_CODE).0 == 200
+            s.ended(1, "the turn's end")
+            assert s.end(0).0 == "idle" // {s.ends()}
+            assert s.stepped("Signed in to Claude") // said
+            assert s.replies() == ["Hello from Claude"] // and then what was asked
+            assert signed_in(s) // signed in where its sessions read it
+            assert !s.kept("a-wrong-code")
+            assert !s.kept(SIGN_IN_CODE)
+
+            // replay: signed in, the next turn asks nothing
+            s.tell("Again")
+            s.ended(2, "the next turn's end")
+            assert s.cards().len() == 2 // two cards, both the first turn's
+            assert s.last_reply() == "Still here"
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-353, FIN-348): installed from the turn's card, then signed
+/// out, the turn's sign-in card waits on its person, never on a hold: a
+/// hold then is answered at once (an install, which writes under /data, is
+/// waited on; a sign-in's wait is not), and the code afterwards still signs
+/// in. Replay: the next turn asks for neither.
+test "an install then a sign in which no hold waits on" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = installs(stage, "install-sign-in")
+            let (bridge, at) = start_signed_out(s, stage, .Some(s.installer()))
+            s.following()
+            s.tell("Hello")
+            let _ = install_card(s)
+            s.answer("install", "install")
+            let card = sign_in_card(s, 1)
+            assert s.installs() == 1
+
+            fragment.bridge.tests.support.hold(s.dir)
+            fragment.bridge.tests.support.until(10_000, "the hold's answer while the sign-in waits", { => fragment.bridge.tests.support.held(s.dir) })
+            base.sure((try files.remove_file(fragment.bridge.tests.support.hold_path(s.dir))), "the hold")
+            fragment.bridge.tests.support.until(10_000, "the answer taken back", { => !fragment.bridge.tests.support.held(s.dir) })
+
+            assert code(s, at, card, SIGN_IN_CODE).0 == 200
+            s.ended(1, "the turn's end")
+            assert s.replies() == ["Hello from Claude"] // installed, signed in, then what was asked
+
+            // replay: neither asked again
+            s.tell("Again")
+            s.ended(2, "the next turn's end")
+            assert s.cards().len() == 2 // one install card, one sign-in card
+            assert s.installs() == 1
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-353): a sign-in lives and dies with its turn. Restart: a
+/// bridge stopped while its card waits ends its `claude auth login` (and
+/// the verifier only that process held: no later process could take that
+/// card's code), so a code posted after is refused, in words its person
+/// reads, and their next message asks anew, on a card that signs in.
+/// Invalid: three codes the login calls invalid end the turn saying so; a
+/// Stop while a card waits stops the turn. Either way its login ends.
+test "a sign in ends with its turn and the next message asks anew" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = installs(stage, "sign-in-restart")
+            let (first, _) = start_signed_out(s, stage, .None)
+            s.following()
+            s.tell("Hello")
+            let lost = sign_in_card(s, 1)
+            let _ = first.stop()
+            s.gone(10_000, "its login to end with its bridge")
+
+            let (bridge, at) = start_signed_out(s, stage, .None)
+            s.following()
+            let (status, said) = code(s, at, lost, SIGN_IN_CODE)
+            assert status == 409 && said.contains("This ended before your answer came")
+            assert !signed_in(s) // no sign-in took it
+            s.tell("Hello")
+            let card = sign_in_card(s, 2)
+            assert js.at(card, "turn") != js.at(lost, "turn") // the message's own turn
+            assert code(s, at, card, SIGN_IN_CODE).0 == 200
+            s.until("what was asked, done", { w => replied(w, s.chat, "Hello from Claude") })
+            let _ = bridge.stop()
+            s.free()
+
+            // invalid: three wrong codes; then a Stop
+            let s = installs(stage, "sign-in-invalid")
+            let (bridge, at) = start_signed_out(s, stage, .None)
+            s.following()
+            s.tell("Hello")
+            for n in 1..4 {
+                let card = sign_in_card(s, n)
+                assert code(s, at, card, "wrong-$n").0 == 200
+            }
+            s.ended(1, "the turn's end")
+            assert s.end(0) == ("error", fragment.bridge.runtime.claude.SIGN_IN_GAVE_UP)
+            s.gone(10_000, "its login to end")
+            s.tell("Hello")
+            let card = sign_in_card(s, 4)
+            s.stops(js.word(card, "turn"))
+            s.ended(2, "the stopped turn's end")
+            assert s.end(1).0 == "stopped"
+            s.gone(10_000, "its login to end")
+            assert s.replies().is_empty() && !signed_in(s) // never signed in
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// The code in its login (given it once its card's closure posted), then
+/// signed in there for the status check's.
+priv fn took(s: fragment.bridge.tests.support.scenario.Scenario, slow: str) -> bool needs { bridge.All } {
+    if slow == "login_exchange_ms" { files.is_file(s.beside("login-took-a-code")) } else { signed_in(s) }
+}
+
+/// Goal (Alex on #920): a sign-in honours a Stop wherever it waits: before
+/// its login says the URL, during a code's exchange, and during the check
+/// that it signed in (fake-claude slowed there). Each time the turn ends
+/// stopped, no login is left running, and Claude Code is never given what
+/// the stopped turn asked: the next message is the first it hears, once
+/// signed in (again, unless the stopped exchange had finished).
+test "a stop anywhere in a sign in ends it and no session begins" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            for (name, slow) in [("sign-in-stop-url", "login_url_after_ms"), ("sign-in-stop-exchange", "login_exchange_ms"), ("sign-in-stop-status", "status_signed_in_ms")] {
+                let s = installs(stage, name)
+                s.configure([(slow.clone(), js.of(2_000u64))])
+                let (bridge, at) = start_signed_out(s, stage, .None)
+                s.following()
+                let turn = s.asks("Hello")
+                let cards = 0u64
+                if slow == "login_url_after_ms" {
+                    fragment.bridge.tests.support.until(s.cli.wait(), "its login, before its URL", { => fragment.bridge.tests.support.scenario.logging_in(s.bin) == 1 })
+                } else {
+                    let card = sign_in_card(s, 1)
+                    cards = 1
+                    assert code(s, at, card, SIGN_IN_CODE).0 == 200
+                    fragment.bridge.tests.support.until(s.cli.wait(), "its login to take the code", { => took(s, slow) })
+                }
+                s.stops(turn)
+                s.ended(1, "the stopped turn's end")
+                assert s.end(0).0 == "stopped" // {slow}: {s.ends()}
+                fragment.bridge.tests.support.until(10_000, "no login left", { => fragment.bridge.tests.support.scenario.logging_in(s.bin) == 0 })
+
+                // the next message is the first Claude Code hears
+                s.tell("Again")
+                if slow != "status_signed_in_ms" {
+                    let card = sign_in_card(s, cards + 1)
+                    assert js.word(card, "turn") != turn
+                    assert code(s, at, card, SIGN_IN_CODE).0 == 200
+                }
+                s.ended(2, "the next turn's end")
+                let heard = told(s)
+                assert heard.len() == 1 && heard[0].contains("Again") && !heard[0].contains("Hello") // {slow}: Claude Code heard {heard}
+                assert s.replies().len() == 1 // {slow}: one answer, the next message's
+                let _ = bridge.stop()
+                s.free()
+            }
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Claude Code's runtime driven directly, with no bridge: its ends, and
+/// its run in a fork of the test's (`runs`).
+struct Driven {
+    dir: str,
+    bin: str,
+    config_dir: str,
+    commands: chan.Queue<fragment.bridge.runtime.Command>,
+    events: chan.Queue<fragment.bridge.runtime.Event>,
+    shutdown: chan.Watch<bool>,
+    held: chan.Watch<bool>,
+    hand: chan.Queue<(fragment.bridge.runtime.claude.Claude, fragment.bridge.runtime.RuntimeIo)>,
+}
+
+priv fn driven(name: str, idle: u64) -> Driven needs { bridge.All } {
+    let dir = fragment.bridge.tests.support.dir(name)
+    let bin = fragment.bridge.tests.support.scenario.installed(.Claude, paths.join(dir, "bin"), js.obj([("mode", js.text("echo"))]))
+    let config_dir = paths.join(dir, "claude-config")
+    let claude = fragment.bridge.runtime.claude.Claude { config: fragment.bridge.runtime.cli.CliConfig {
+        bin: bin.clone(),
+        home: dir.clone(),
+        config_dir: config_dir.clone(),
+        work_dir: paths.join(dir, "work"),
+        state_dir: paths.join(dir, "claude-state"),
+        model: .Some("claude-haiku-5-5"),
+        idle,
+        drain: DRAIN,
+        run_as: .None,
+        installer: .None,
+    } }
+    let d = Driven { dir, bin, config_dir, commands: chan.Queue.new<fragment.bridge.runtime.Command>(16), events: chan.Queue.new<fragment.bridge.runtime.Event>(64), shutdown: chan.Watch.new(false), held: chan.Watch.new(false), hand: chan.Queue.new<(fragment.bridge.runtime.claude.Claude, fragment.bridge.runtime.RuntimeIo)>(1) }
+    let io = fragment.bridge.runtime.RuntimeIo { commands: d.commands.share(), events: d.events.share(), shutdown: d.shutdown.share(), held: d.held.share(), unquiet: std.sync.Shared.new(std.sync.Atomic.new(0u64)) }
+    match move d.hand.put((move claude, move io)) {
+        .Some(back) => unused(move back),
+        .None => {}
+    }
+    d
+}
+
+priv fn unused(move p: (fragment.bridge.runtime.claude.Claude, fragment.bridge.runtime.RuntimeIo)) {
+    let (_, io) = move p
+    io.free()
+}
+
+/// Its run, until `stop`.
+priv fn Driven.runs(d: Driven) needs { bridge.All } {
+    match move d.hand.recv() {
+        .Some(p) => {
+            let (claude, io) = move p
+            let _ = try fragment.bridge.runtime.claude.Claude.run(move claude, move io)
+        }
+        .None => {}
+    }
+}
+
+priv fn Driven.stop(d: Driven) {
+    let _ = d.shutdown.set(true)
+}
+
+priv fn Driven.free(move d: Driven) needs { bridge.All } {
+    let Driven { commands, events, shutdown, held, hand, .. } = move d
+    commands.free()
+    events.free()
+    shutdown.free()
+    held.free()
+    hand.free_with({ move p => unused(move p) })
+}
+
+/// How a turn of its went: how it ended (none: not in time), what it
+/// replied, and whether it was taken.
+struct Went {
+    outcome: Option<fragment.bridge.records.Outcome>,
+    replies: Vec<str>,
+    taken: bool,
+}
+
+/// This turn, handed to it, until its end: bounded by the replays' wait.
+priv fn Driven.turn(d: Driven, ts: fragment.bridge.runtime.TurnStart) -> Went needs { bridge.All } {
+    let id = ts.turn.clone()
+    let went = Went { outcome: .None, replies: Vec.new(), taken: false }
+    let _ = d.commands.send(.Start(ts.clone()))
+    let until = clock.after(os.ms(fragment.bridge.tests.support.scenario.Cli.Claude.wait()))
+    loop {
+        let now = clock.now()
+        if now >= until {
+            return went
+        }
+        match d.events.recv_within(until - now) {
+            .Some(.Taken { turn }) => if turn == id { went.taken = true },
+            .Some(.Reply { turn, text, .. }) => if turn == id { went.replies.push(text) },
+            .Some(.End { turn, outcome }) => if turn == id {
+                went.outcome = .Some(outcome)
+                return went
+            },
+            .Some(_) => {}
+            .None => return went,
+        }
+    }
+}
+
+priv fn Went.idle(w: Went) -> bool {
+    match w.outcome {
+        .Some(.Idle) => true,
+        _ => false,
+    }
+}
+
+priv fn juniper(claude: fragment.bridge.runtime.ClaudeSettings, credentials: Vec<fragment.bridge.runtime.Credential>) -> fragment.bridge.runtime.Agent {
+    fragment.bridge.runtime.Agent { fragment: "juniper--k3x9", identity: "npub1juniper", name: "juniper", owner: "npub1paul", credentials: credentials.clone(), key: .None, runtime: .Some("claude"), claude: claude.clone() }
+}
+
+/// A turn of its in a chat, as the driver hands it.
+priv fn a_turn(id: str, seq: u64, agent: fragment.bridge.runtime.Agent, chat: str, text: str) -> fragment.bridge.runtime.TurnStart {
+    fragment.bridge.runtime.TurnStart {
+        turn: id.clone(), agent: agent.clone(), fragment: "$chat--k3x9", chat_name: chat.clone(), seq,
+        asker: "npub1paul", asker_name: "paul", text: text.clone(), attachments: Vec.new(), attachments_in: .None,
+        late: .None, files: Vec.new(), routine: false, claim_seq: .None, note: .None, age: .None, disk: .None,
+        command: false, reply_to: .None, quote: .None, simplex: false, continues: .None, room: .None, place: .None,
+    }
+}
+
+/// The session a process was started on.
+priv fn session(args: [str]) -> str {
+    fragment.bridge.tests.support.scenario.flag(args, "--session-id") ?? (fragment.bridge.tests.support.scenario.flag(args, "--resume") ?? "")
+}
+
+/// Goal (Paul, 2026-11-02): each Claude agent's sessions run on the model
+/// and effort its `agent.json` asks for (`claude.model`, `claude.effort`),
+/// passed as Claude Code's own `--model` and `--effort`; its model else the
+/// runtime's (`BRIDGE_CLAUDE_MODEL`), its effort else none. Method: the
+/// runtime driven directly, each turn's agent as the driver last read it,
+/// and the arguments each `claude` process started with. Replay: the same
+/// settings again, the same process answers. Changed: the next turn stops
+/// the process its session idles in and resumes the session with the new
+/// flags; back to none, neither flag of the agent's. (Invalid values never
+/// reach a flag: runtime::tests, `ClaudeSettings::of`.)
+test "an agents model and effort are its sessions flags" {
+    provide { bridge.Host } {
+        let d = driven("claude-flags", os.secs(60))
+        scope {
+            let work = fork { d.runs() }
+            let asks: [(Option<str>, Option<str>); 4] = [(.Some("haiku"), .Some("low")), (.Some("haiku"), .Some("low")), (.None, .Some("high")), (.None, .None)]
+            let replies = 0u64
+            for (n, (model, effort)) in seq.numbered(asks) {
+                let agent = juniper(fragment.bridge.runtime.ClaudeSettings { model: model.clone(), effort: effort.clone() }, Vec.new())
+                let went = d.turn(a_turn("t$n", n + 1, agent, "talk", "message $n"))
+                assert went.idle() // turn {n}
+                replies += went.replies.len()
+            }
+            assert replies == 4 // every turn answered
+            d.stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        // each process's arguments, as it started
+        let started = fragment.bridge.tests.support.scenario.started(d.bin)
+        let flags = seq.map(started, { a => (fragment.bridge.tests.support.scenario.flag(a, "--model") ?? "", fragment.bridge.tests.support.scenario.flag(a, "--effort") ?? "", seq.has(a, "--resume")) })
+        // its own model and effort; then the runtime's model and its own effort;
+        // then neither of its own, each change a process resuming the session
+        assert flags == [
+            ("haiku", "low", false),
+            // the same settings: the same process answered the second turn
+            ("claude-haiku-5-5", "high", true),
+            ("claude-haiku-5-5", "", true),
+        ]
+        assert fragment.bridge.tests.support.scenario.flag(started[2], "--effort").is_none()
+        let one = session(started[0])
+        assert started.all({ a => session(a) == one }) // one session throughout
+        d.free()
+    }
+}
+
+/// Goal (FIN-348): a hold (the platform's, before a save) stops a session's
+/// idle `claude`, and the bridge answers it only once that has stopped:
+/// nothing of it (an update Claude Code makes on its own, among others)
+/// writes under /data while the save copies it. After the hold, the chat's
+/// next turn resumes its session (the model remembers). Restart: a bridge
+/// started while held answers at once, starting no `claude`. Replay: held
+/// again, its next idle process stops the same way.
+test "a hold stops an idle session which resumes after it" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            // composed: a first process that idles on after its turn (a recorded
+            // one exits as its recording did), then one resuming its session
+            let s = fragment.bridge.tests.support.scenario.composed(stage, .Claude, "hold", fragment.bridge.tests.support.settings().turn_idle_ms, DRAIN)
+            let first = s.start(stage)
+            s.following()
+            s.tell("Remember the word maple. Reply with exactly: noted")
+            s.ended(1, "the first turn's end")
+            assert fragment.bridge.tests.support.scenario.running(s.bin) == 1 // its process idles on, for its next turn
+
+            fragment.bridge.tests.support.hold(s.dir)
+            fragment.bridge.tests.support.until(10_000, "the hold's answer", { => fragment.bridge.tests.support.held(s.dir) })
+            assert fragment.bridge.tests.support.scenario.running(s.bin) == 0 // its idle process stopped before the answer
+
+            // restart, still held: answered at once, no `claude` started
+            let _ = first.stop()
+            fragment.bridge.tests.support.hold(s.dir)
+            let bridge = s.start(stage)
+            fragment.bridge.tests.support.until(10_000, "the hold's answer after the restart", { => fragment.bridge.tests.support.held(s.dir) })
+            assert fragment.bridge.tests.support.scenario.running(s.bin) == 0
+
+            // the hold lets go: once the bridge takes its answer back, the runtime
+            // has heard it too (the same look, every `HOLD_POLL_MS`)
+            base.sure((try files.remove_file(fragment.bridge.tests.support.hold_path(s.dir))), "the hold")
+            fragment.bridge.tests.support.until(10_000, "the answer taken back", { => !fragment.bridge.tests.support.held(s.dir) })
+            s.following()
+            s.tell("What word did I ask you to remember? Reply with just that word.")
+            s.ended(2, "the resumed turn's end")
+            assert s.said_last("maple") // its session resumed: {s.replies()}
+
+            // replay: held again, its new idle process stops the same way
+            assert fragment.bridge.tests.support.scenario.running(s.bin) == 1
+            fragment.bridge.tests.support.hold(s.dir)
+            fragment.bridge.tests.support.until(10_000, "the second hold's answer", { => fragment.bridge.tests.support.held(s.dir) })
+            assert fragment.bridge.tests.support.scenario.running(s.bin) == 0 // stopped before the answer
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Its owner's answer to the card they saw, whichever turn asked it.
+priv fn answers_late(s: fragment.bridge.tests.support.scenario.Scenario, card: std.json.Value, option: str) needs { bridge.All } {
+    let _ = s.say(js.obj([("kind", js.text("prompt_response")), ("prompt", js.text("install")), ("option", js.text(option)), ("agent", js.text("npub1juniper")), ("turn", js.at(card, "turn"))]))
+}
+
+/// Goal (Alex on #901): its install card answered after its turn is gone
+/// (waiting on a card lets the computer sleep: decision 42; a restart ends
+/// the turn, and the answer is a fresh turn of its own, cards.rs) is
+/// honoured from the answer as that fresh turn carries it (`LateCard`),
+/// never its words: Install installs, then does what the card's turn was
+/// asked; Not now declines, asking nothing again. Replay: a second answer
+/// to the same card (the first wins) installs nothing more and starts no
+/// turn.
+test "an install card answered after a restart is honoured" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            for option in ["install", "not-now"] {
+                let s = installs(stage, if option == "install" { "install-late-yes" } else { "install-late-no" })
+                let first = s.start_with(stage, .Some(s.installer()))
+                s.following()
+                s.tell("Hello")
+                let card = install_card(s)
+                let _ = first.stop()
+
+                // a restart, then its owner's answer to the card they saw
+                let bridge = s.start_with(stage, .Some(s.installer()))
+                s.following()
+                answers_late(s, card, option)
+                if option == "install" {
+                    s.until("what was asked, done", { w => replied(w, s.chat, "Hello from Claude") })
+                    assert s.installs() == 1 // installed once
+                    assert s.stepped("Anthropic's installer (Claude Code 2.1.316)")
+                    // replay: a second answer to it, then a message, which runs
+                    // on Claude Code: the answer started nothing
+                    answers_late(s, card, "install")
+                    s.tell("Again")
+                    s.until("the next message's answer", { w => replied(w, s.chat, "Still here") })
+                    assert s.installs() == 1 // never twice
+                    assert s.replies() == ["Hello from Claude", "Still here"] // one turn of the answer, one of the message
+                } else {
+                    s.until("its decline", { w => replied(w, s.chat, fragment.bridge.runtime.claude.NOT_NOW) })
+                    assert s.installs() == 0 // nothing installed
+                }
+                assert s.cards().len() == 1 // {option}: asked once, never again
+                let _ = bridge.stop()
+                s.free()
+            }
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Whether a process is there (Linux's /proc; Rust asks with signal 0).
+priv fn alive(pid: u64) -> bool needs { bridge.All } {
+    files.exists("/proc/$pid")
+}
+
+/// Goal (FIN-258): Not now installs nothing: the turn says so, and ends.
+/// Invalid: an installer that fails says why, in its own last words, and
+/// the turn ends there; a Stop while it runs stops the turn and kills the
+/// installer's whole process group.
+test "not now installs nothing and a failed or stopped install says so" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            // not now
+            let s = installs(stage, "install-not-now")
+            let bridge = s.start_with(stage, .Some(s.installer()))
+            s.following()
+            s.tell("Hello")
+            let _ = install_card(s)
+            s.answer("install", "not-now")
+            s.ended(1, "the turn's end")
+            assert s.end(0).0 == "idle" && s.replies() == [fragment.bridge.runtime.claude.NOT_NOW]
+            assert s.installs() == 0 && !files.exists(paths.join(s.dir, "home/.local/bin/claude")) // nothing ran, nothing installed
+            let _ = bridge.stop()
+            s.free()
+
+            // an installer that fails
+            let s = installs(stage, "install-fails")
+            let bridge = s.start_with(stage, .Some("echo 'Downloading…'; echo 'curl: (6) Could not resolve host: claude.ai' >&2; exit 6"))
+            s.following()
+            s.tell("Hello")
+            let _ = install_card(s)
+            s.answer("install", "install")
+            s.ended(1, "the turn's end")
+            assert s.end(0) == ("error", "Claude Code didn't install: Downloading… curl: (6) Could not resolve host: claude.ai")
+            let _ = bridge.stop()
+            s.free()
+
+            // stopped while it runs: its whole group goes
+            let s = installs(stage, "install-stopped")
+            let pid_file = paths.join(s.dir, "installer.pid")
+            let bridge = s.start_with(stage, .Some("sleep 30 & echo $$! > '$pid_file'; wait"))
+            s.following()
+            s.tell("Hello")
+            let _ = install_card(s)
+            s.answer("install", "install")
+            fragment.bridge.tests.support.until(s.cli.wait(), "the installer running", { => written(pid_file) })
+            // its child, alive while signal 0 reaches it (any Unix's)
+            let line = base.sure((try files.read_to_string(pid_file)), "its pid")
+            let pid = base.must((try std.num.parse_u64(base.trim(line))).ok(), "a pid")
+            assert alive(pid) // the installer's child runs
+            s.stops(js.word(s.work_of("turn.start")[0], "turn"))
+            s.ended(1, "the turn's end")
+            assert s.end(0).0 == "stopped"
+            fragment.bridge.tests.support.until(s.cli.wait(), "the installer's group gone", { => !alive(pid) })
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Whether a line is in this file, whole (the shell makes it before it writes).
+priv fn written(path: str) -> bool needs { bridge.All } {
+    ((try files.read_to_string(path)).ok() ?? "").ends_with("\n")
+}
+
+/// Goal (FIN-348): a turn running when the hold comes runs on, as a Hermes
+/// turn does: the hold is answered without waiting for it, and its process
+/// stops as it ends, while the hold lasts.
+test "a turn running at a hold runs on and its process stops as it ends" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.composed(stage, .Claude, "hold-running", fragment.bridge.tests.support.settings().turn_idle_ms, DRAIN)
+            let bridge = s.start(stage)
+            s.following()
+            s.tell("Take your time.")
+            fragment.bridge.tests.support.until(10_000, "its process", { => fragment.bridge.tests.support.scenario.running(s.bin) == 1 })
+            fragment.bridge.tests.support.hold(s.dir)
+            fragment.bridge.tests.support.until(10_000, "the hold's answer", { => fragment.bridge.tests.support.held(s.dir) })
+            assert s.ends().is_empty() && fragment.bridge.tests.support.scenario.running(s.bin) == 1 // answered while the turn runs on
+            s.ended(1, "the turn's end")
+            s.gone(10_000, "its process stopped as it ended")
+            assert s.replies() == ["done"]
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal: the computer dying while a tool runs (the bridge and `claude`
+/// killed whole) cuts the turn, which ends lost. Its call was recorded as
+/// asked for when Claude Code said it (phase 4), so the turn is continued
+/// once, by the computer, in the same session, told the call may or may
+/// not have run; nothing reruns it. (Here the tool's own process outlives
+/// the kill, as one may outlive a bridge's crash; recorded, Haiku found it
+/// still running and waited for it rather than start a second.)
+test "a crash mid tool is told never rerun" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.recorded(stage, .Claude, "crash")
+            base.sure((try files.write_text(paths.join(s.work(), "slow.py"), SLOW)), "slow.py")
+            let first = fragment.bridge.tests.support.start_killable_runtimes(stage, s.config(), s.runtimes(.None))
+            s.following()
+            s.tell(RUN_SLOW)
+            if s.cli.recording().is_some() {
+                fragment.bridge.tests.support.until(s.cli.wait(), "the tool to run", { => files.is_file(paths.join(s.work(), "progress.txt")) })
+            } else {
+                s.until("the cut call's intent", { w => !w.bodies(s.chat, "work", "turn.call").is_empty() })
+            }
+            first.kill()
+
+            let bridge = s.start(stage)
+            s.following()
+            s.ended(2, "the cut turn's end and its continuation's")
+            assert s.end(0).1 == "lost when the computer restarted" && s.end(1).0 == "idle" // {s.ends()}
+            assert s.work_of("turn.call").any({ c => js.word(c, "tool") == "Bash" && js.word(c, "args") == "python3 slow.py" }) // the cut call's intent
+            let told = base.must(seq.find(told(s), { m => m.contains("[your computer] I restarted while you were working") }), "the continuation")
+            assert told.contains("check before running any again: Bash python3 slow.py") // told it may or may not have run: {told}
+            assert !s.stepped("python3 slow.py") // the cut call is never run again
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// The script's words up to the `n`th.
+priv fn words(n: u64) -> str {
+    let out = ""
+    for i in 0..n {
+        out.push("word$i ")
+    }
+    out
+}
+
+/// Goal: a reply's words reach its chat as the draft growing, newest
+/// text at most 4 times a second, the words before a pause among them
+/// while it lasts; then the reply, and a Write's call and step show its
+/// path alone. Script: 40 words, 20 ms apart, a 700 ms pause after the
+/// 30th; then the reply, a Write of a 10 KB file, and the last words.
+test "a replys words stream as its draft and a write shows its path" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.composed(stage, .Claude, "drafts", 5_000, os.secs(5))
+            let bridge = s.start(stage)
+            s.following()
+            let t0 = clock.now()
+            s.tell("Write the notes")
+            s.ended(1, "the turn's end")
+            let took = clock.now() - t0
+            let text = words(40)
+            assert s.replies() == [text.clone(), "Saved the notes."]
+            let drafts = seq.filter_map(s.world().drafts, { d => d.3.clone() })
+            assert !drafts.is_empty() && seq.windows(drafts, 2).all({ d => d[1].starts_with(d[0]) }) && drafts.all({ d => text.starts_with(d) }) // each draft the words so far: {drafts}
+            assert seq.has(drafts, words(30)) // the words before the pause are the draft while it lasts: {drafts}
+            let most = took / 1_000_000 / fragment.bridge.limits.DRAFT_INTERVAL_MS + 2
+            assert drafts.len() <= most // at most 4 drafts a second
+            assert seq.map(s.work_of("turn.call"), { c => (js.word(c, "tool"), js.word(c, "args"), js.word(c, "category")) }) == [("Write", "/data/work/notes.md", "write")]
+            let steps = seq.map(s.work_of("turn.step"), { b => js.list(seq.map(["tool", "args", "category", "ok", "status", "tool_call_id", "response"], { k => js.at(b, k) })) })
+            assert steps == [js.list([js.text("Write"), js.text("/data/work/notes.md"), js.text("write"), js.yes(true), js.text("completed"), js.text("toolu_01write"), js.text("msg_01drafts")])]
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// The bridge lets a turn go (here: it went quiet past its bound) while
+/// the next message waits, then hands that one at once. Goal: the let-go
+/// turn's late output, still to come from its process, is never the next
+/// turn's: it says nothing, and the next turn gets its own words and end
+/// alone. Script: Claude Code is slow to answer the interrupt (0.5 s, while
+/// the next message is handed at once; under the turns' 1.5 s bound, so the
+/// next turn's wait on it is no quiet past it), then sends the let-go turn's tool
+/// result, words and `result` before it reads the next message (Alex's
+/// review of #812).
+test "a let go turns late output is never the next turns" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.composed(stage, .Claude, "late-output", 1_500, os.secs(5))
+            let bridge = s.start(stage)
+            s.following()
+            s.tell("Run a long command")
+            s.tell("And this, next")
+            s.ended(2, "both turns' ends")
+            assert s.end(0) == ("error", "the agent stopped answering") // {s.ends()}
+            assert s.end(1).0 == "idle" // {s.ends()}
+            assert s.replies() == ["The next turn's own answer"] // the let-go turn's late words are no one's
+            assert s.work_of("turn.step").is_empty() // the let-go turn's tool is no step
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// As above, but the interrupt is never answered (a hung process): past
+/// `drain` the process is replaced, and the next turn resumes the session
+/// in a new one, answering with its own words alone.
+test "a let go turn whose interrupt goes unanswered has its process replaced" {
+    provide { bridge.Host } {
+        let stage = fragment.bridge.tests.support.Stage.new()
+        scope {
+            let work = fork { stage.run() }
+            let s = fragment.bridge.tests.support.scenario.composed(stage, .Claude, "unanswered-interrupt", 1_500, os.ms(500))
+            let bridge = s.start(stage)
+            s.following()
+            s.tell("Run a long command")
+            s.tell("And this, next")
+            s.ended(2, "both turns' ends")
+            assert s.end(0).1 == "the agent stopped answering" // {s.ends()}
+            assert s.end(1).0 == "idle" // {s.ends()}
+            assert s.replies() == ["The next turn's own answer"]
+            let _ = bridge.stop()
+            s.free()
+            stage.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        stage.free()
+    }
+}
+
+/// Goal (FIN-508, a session per room): a door's rooms are many, each a
+/// session, and past `SESSIONS_MAX` of them the least lately used idle one
+/// stops for the next, never refusing it. Returning to a room stopped so
+/// resumes its own session (its id is derived: `session_id`), its
+/// transcript on disk. Method: turns in nine rooms of one chat, one after
+/// another, then the first room's again; the session ids `claude` was
+/// started with.
+test "past its sessions a room stops an idle one and resumes after" {
+    provide { bridge.Host } {
+        let d = driven("claude-rooms", os.secs(300))
+        let most = fragment.bridge.runtime.cli.SESSIONS_MAX
+        scope {
+            let work = fork { d.runs() }
+            for n in 0..most + 2 {
+                // each of the rooms, then the first again
+                let room = if n > most { 0 } else { n }
+                let place = "${room + 10_000}"
+                let ts = a_turn("t$n", n + 1, juniper(fragment.bridge.runtime.ClaudeSettings.default(), Vec.new()), "slack", "hi room $room")
+                ts.asker = "slack:U0456"
+                ts.asker_name = "Maple · Slack · #room-$room"
+                ts.room = .Some("C${place[1..]}")
+                let went = d.turn(ts)
+                assert went.idle() // turn {n} (room {room})
+            }
+            d.stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        let started = fragment.bridge.tests.support.scenario.started(d.bin)
+        let ids = seq.keep(seq.map(started, { a => session(a) }), { id => !id.is_empty() })
+        assert ids.len() == most + 2 // a process a room, and the first room's again: {ids}
+        let apart: sorted.Set<str> = sorted.Set.new()
+        for id in ids {
+            let _ = apart.insert(id.clone())
+        }
+        assert apart.len() == most + 1 // a session a room: {ids}
+        let first = fragment.bridge.runtime.claude.session_id("juniper--k3x9", "slack--k3x9/C0000", 0)
+        assert ids[0] == first && ids[ids.len() - 1] == first // the first room's own, again
+        assert seq.has(started[started.len() - 1], "--resume") // resumed
+        d.free()
+    }
+}
+
+priv const TAG_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const TAG_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+/// An account of its owner's Google, under this nickname.
+priv fn google(tag: str, id: str, account: str, nickname: str, first: bool) -> fragment.bridge.runtime.Credential {
+    fragment.bridge.runtime.Credential {
+        provider: "google",
+        kind: "connection",
+        env: if first { ["GOOGLE_OAUTH_ACCESS_TOKEN"].to_vec() } else { Vec.new() },
+        placeholder: "fcx_google_$tag",
+        hosts: ["www.googleapis.com"].to_vec(),
+        model_base: .None,
+        account_id: .Some(id.clone()),
+        account: .Some(account.clone()),
+        nickname: .Some(nickname.clone()),
+        default: first,
+        access: .Some("write"),
+        granted: ["gmail"].to_vec(),
+    }
+}
+
+/// A turn of an agent of both accounts, "Work" the first's, or the second's.
+priv fn a_work_turn(id: str, seq: u64, text: str, work_is_b: bool) -> fragment.bridge.runtime.TurnStart {
+    let both = [
+        google(TAG_A, "data_a", "a@acme.com", if work_is_b { "Archive" } else { "Work" }, true),
+        google(TAG_B, "data_b", "b@acme.com", if work_is_b { "Work" } else { "Personal" }, false),
+    ].to_vec()
+    a_turn(id, seq, juniper(fragment.bridge.runtime.ClaudeSettings.default(), both), "talk", text)
+}
+
+/// The catalog as Claude Code reads it: each account's nickname and placeholder.
+priv fn catalog(path: str) -> Vec<(str, str)> needs { bridge.All } {
+    let v = fragment.bridge.tests.support.read.json(base.sure((try files.read_to_string(path)), "the catalog"))
+    seq.map(js.items(js.at(js.at(v, "providers"), "google")), { a => (js.word(a, "nickname"), js.word(a, "placeholder")) })
+}
+
+/// Goal: if refreshing the Claude connections catalog fails when a nickname
+/// moves from account A to account B (while both remain allowed), `begin`
+/// surfaces the error, stops the idle session instead of running with the
+/// stale `Work -> A` catalog, and succeeds once a subsequent turn retries
+/// with the catalog writable again (`Work -> B`).
+test "failed catalog refresh stops stale session and recovers on retry" {
+    provide { bridge.Host } {
+        let d = driven("claude-connections-refresh", os.secs(300))
+        scope {
+            let work = fork { d.runs() }
+            // Turn 1: initial catalog writes Work -> A; process stays idling.
+            let first = d.turn(a_work_turn("t1", 1, "first", false))
+            assert first.idle() // turn 1
+            let path = fragment.bridge.runtime.cli.connections_file(d.config_dir, "juniper--k3x9")
+            assert catalog(path)[0] == ("Work", "fcx_google_$TAG_A")
+
+            // Move nickname "Work" from A to B while forcing catalog replacement to fail
+            // (symlinked catalog dir holding the stale Work -> A file).
+            let conn_dir = paths.join(d.config_dir, fragment.bridge.runtime.CLAUDE_CONNECTIONS_DIR)
+            let stale_backup = paths.join(d.dir, "stale-backup")
+            base.sure((try files.rename(conn_dir, stale_backup)), "moved real dir aside")
+            base.sure((try files.symlink(stale_backup, conn_dir)), "symlinked stale dir")
+
+            let second = d.turn(a_work_turn("t2", 2, "second-should-fail", true))
+            assert !second.taken && second.replies.is_empty() // turn 2 must NOT be taken or replied to against stale Work -> A catalog
+            let why = match second.outcome {
+                .Some(.Error(msg)) => msg,
+                _ => "no error",
+            }
+            assert why.contains("connections catalog") // unexpected error: {why}
+            assert fragment.bridge.tests.support.scenario.started(d.bin).len() == 1 // no new process started during failed refresh
+
+            // Restore the real catalog directory (still containing stale Work -> A!)
+            // and retry Turn 3 with Work -> B: must succeed, spawn a fresh resumed
+            // process (proving Turn 2 stopped the idling one), and replace the catalog.
+            base.sure((try files.remove_file(conn_dir)), "removed symlink")
+            base.sure((try files.rename(stale_backup, conn_dir)), "restored real dir")
+
+            let third = d.turn(a_work_turn("t3", 3, "third-retry", true))
+            assert third.idle() // turn 3 retry
+            assert fragment.bridge.tests.support.scenario.started(d.bin).len() == 2 // idle process was stopped on Turn 2 failure and resumed fresh on Turn 3
+            let after = catalog(path)
+            assert after[0].0 == "Archive"
+            assert after[1] == ("Work", "fcx_google_$TAG_B")
+
+            d.stop()
+            std.tasks.Task.join_ok(move work)
+        }
+        d.free()
+    }
+}

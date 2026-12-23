@@ -1,0 +1,17 @@
+/// What of a fragment's search is reckoned without the runtime:
+/// `blood test cell -k "searchable:"`.
+namespace fragment.cell.searchable
+
+test "searchable: an answer names its space where it has one" {
+    let hit = js.parse(r#"{"source":"a","rank":1}"#)?
+    assert shape.text(found_in(.None, [hit.clone()], false, true)) == r#"{"indexed":true,"results":[{"rank":1,"source":"a"}],"semantic":"off"}"#
+    let space = fragment.proto.search.Space { model: "m", dimensions: 8, version: .None, document_prefix: .None, query_prefix: .Some("q: ") }
+    assert shape.text(found_in(.Some(space), [], true, true)) == r#"{"indexed":true,"results":[],"scheme":"i8x508+sign","semantic":"on","space":{"dimensions":8,"model":"m","query_prefix":"q: "}}"#
+}
+
+test "searchable: a source to be forgotten is not shown" {
+    let pending: sorted.Set<str> = sorted.Set.new()
+    let _ = pending.insert("b")
+    let rows = js.parse(r#"[{"source":"a"},{"source":"b"},{"n":1}]"#)?
+    assert shape.text(js.list(not_pending(rows, pending))) == r#"[{"source":"a"},{"n":1}]"#
+}

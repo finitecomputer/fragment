@@ -1,0 +1,292 @@
+namespace fragment.box.release
+
+/// A release of `version` and `schema` unpacked under `prefix`.
+priv fn release(prefix: str, version: str, schema: str) -> Release needs { task.All } {
+    let dir = paths.join(paths.join(prefix, "releases"), version)
+    write(paths.join(dir, "bin/celld"), "celld of $version")
+    let held: sorted.Map<str, str> = sorted.Map.new()
+    base.sure((try walk(dir, dir, mut held)), "its files")
+    let manifest = Manifest {
+        version: version.clone(),
+        commit: std.text.repeat("c", 40),
+        arch: "x86_64",
+        schema: schema.clone(),
+        celld: "celld 0.6.3",
+        computer_image: .Some("ghcr.io/finitecomputer/fragment-hermes@sha256:${std.text.repeat("a", 64)}"),
+        door_image: .Some("ghcr.io/finitecomputer/fragment-door@sha256:${std.text.repeat("d", 64)}"),
+        trusted_images: [image_id(version)],
+        cli: .Some("0.15.26"),
+        files: held,
+    }
+    manifest_of(dir, manifest)
+    base.sure((try Release.at(dir)), "a release")
+}
+
+/// `text` in the file at `path`, its folder made.
+priv fn write(path: str, text: str) needs { task.All } {
+    base.sure((try files.create_dir_all(base.must(paths.parent(path), "a folder"))), "make a folder")
+    base.sure((try files.write_text(path, text)), "write a file")
+}
+
+/// `m` as the manifest of the release at `dir`.
+priv fn manifest_of(dir: str, m: Manifest) needs { task.All } {
+    write(paths.join(dir, MANIFEST), std.json.encode(m))
+}
+
+priv fn scratch() -> str needs { task.All } {
+    let dir = paths.join(os.temp_dir(), "box-releases-${fragment.devstack.random_hex(6)}")
+    base.sure((try files.create_dir_all(dir)), "a scratch folder")
+    base.sure((try files.canonicalize(dir)), "its path")
+}
+
+/// The image id a test release of `version` names.
+priv fn image_id(version: str) -> str {
+    "sha256:${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(version)))}"
+}
+
+/// The engine's list in `root`'s own `etc/`.
+priv fn trust_list(root: str) -> TrustList needs { task.All } {
+    base.sure((try files.create_dir_all(paths.join(root, "etc"))), "its folder")
+    TrustList { path: paths.join(root, "etc/release-images.json") }
+}
+
+/// What the list names, and its mode.
+priv fn listed(trust: TrustList) -> (Vec<str>, u32) needs { task.All } {
+    let text = base.sure((try files.read(trust.path)), "the list")
+    let v = base.sure((try js.parse_bytes(text)), "its JSON")
+    if js.members(v).len() != 1 { base.broken<()>("the images, and nothing else: ${v.encode()}") }
+    let ids = js.items(js.at(v, "images")).map({ i => i.as_str() ?? base.broken("an id is a text") })
+    (ids, base.sure((try files.metadata(trust.path)), "its mode").mode & 0o7777)
+}
+
+/// Why it is refused, whole.
+priv fn why<T>(move x: Result<T, base.Oops>) -> str {
+    base.refusal(move x).says
+}
+
+/// What an activation of `b` and a rollback are each refused for, while
+/// something else holds the prefix.
+priv fn both_while_held(prefix: Prefix, b: Release, trust: TrustList) -> (str, str) needs { task.All } {
+    let held = base.sure((try prefix.lock()), "the prefix's lock")
+    let forward = try prefix.activate(b, trust)
+    let back = try prefix.rollback(trust)
+    held.close()
+    (why(move forward), why(move back))
+}
+
+/// The version a link of the prefix names, "" when it names none.
+priv fn at(prefix: Prefix, name: str) -> str needs { task.All } {
+    match base.sure((try prefix.named(name)), "what $name names") {
+        .Some(r) => r.manifest.version.clone(),
+        .None => "",
+    }
+}
+
+/// The manifest of the release at `dir`, as JSON.
+priv fn text_of(dir: str) -> std.json.Value needs { task.All } {
+    let text = base.sure((try files.read(paths.join(dir, MANIFEST))), "a manifest")
+    base.sure((try js.parse_bytes(text)), "its JSON")
+}
+
+/// Goal: activating a release makes it current and the one before
+/// previous; rolling back swaps them; activating the current one again
+/// changes nothing. The engine's list names the current release's
+/// images and the previous one's at each step, mode 0644. Replay: a
+/// second rollback goes forward again.
+test "activate then roll back" {
+    provide { task.Host } {
+        let root = scratch()
+        let prefix = Prefix { dir: root.clone() }
+        let trust = trust_list(root)
+        let a = release(root, "a1", "s1")
+        let b = release(root, "b2", "s1")
+        assert prefix.activate(a, trust)? == "a1 is current"
+        assert listed(trust) == ([image_id("a1")], 0o644)
+        assert why(try prefix.rollback(trust)).contains("no release is previous")
+        assert prefix.activate(b, trust)?.contains("`fragment-box rollback` goes back to it")
+        assert at(prefix, "current") == "b2"
+        assert listed(trust).0 == [image_id("b2"), image_id("a1")]
+        assert prefix.activate(b, trust)? == "b2 is current already"
+        assert at(prefix, "previous") == "a1" // unchanged by activating the current again
+        assert prefix.rollback(trust)? == "a1 is current again; b2 is previous"
+        assert listed(trust) == ([image_id("a1"), image_id("b2")], 0o644) // both releases still, so either way needs no new trust
+        assert files.read_link(paths.join(root, "current"))? == "releases/a1" // relative: the prefix moves whole
+        assert prefix.rollback(trust)? == "b2 is current again; a1 is previous"
+        assert listed(trust).0 == [image_id("b2"), image_id("a1")]
+        assert files.read_dir(paths.join(root, "etc"))?.len() == 1 // no file left beside it
+        // releases of other formats: one packed before releases named their
+        // image, and one with a field this binary does not know
+        let old = release(root, "c3", "s1")
+        let text = text_of(old.dir)
+        let _ = js.drop(mut text, "computer_image")
+        let _ = js.drop(mut text, "door_image")
+        let _ = js.drop(mut text, "trusted_images")
+        let _ = js.drop(mut text, "cli")
+        write(paths.join(old.dir, MANIFEST), text.encode())
+        assert Release.at(old.dir)?.manifest.door_image.is_none() // a release from before doors: it runs none
+        assert prefix.activate(Release.at(old.dir)?, trust)?.contains("c3 is current")
+        assert listed(trust).0 == [image_id("b2")] // a release that names none: only the previous one's
+        // that old release's own binary, rolling forward again, writes no
+        // list: the one it finds names the release it goes back to already
+        let new = release(root, "d4", "s1")
+        let text = text_of(new.dir)
+        js.put(mut text, "a_later_field", js.of(1i64))
+        write(paths.join(new.dir, MANIFEST), text.encode())
+        assert prefix.activate(Release.at(new.dir)?, trust)?.contains("d4 is current; c3 is previous")
+        assert prefix.rollback(trust)? == "c3 is current again; d4 is previous"
+        files.remove_dir_all(root)?
+    }
+}
+
+/// Goal: a switch that fails after the list was written (here
+/// `previous` is a directory a link can't replace) puts the list back,
+/// so it names the releases that are current and previous still.
+test "a failed switch puts the list back" {
+    provide { task.Host } {
+        let root = scratch()
+        let prefix = Prefix { dir: root.clone() }
+        let trust = trust_list(root)
+        let _ = prefix.activate(release(root, "a1", "s1"), trust)?
+        files.create_dir_all(paths.join(root, "previous/held"))?
+        assert (try prefix.activate(release(root, "b2", "s1"), trust)).is_err()
+        assert at(prefix, "current") == "a1"
+        assert listed(trust).0 == [image_id("a1")]
+        files.remove_dir_all(root)?
+    }
+}
+
+/// Goal: a previous release removed by hand, its link left dangling,
+/// doesn't stop the next activation, which replaces the link.
+test "a removed previous release is passed by" {
+    provide { task.Host } {
+        let root = scratch()
+        let prefix = Prefix { dir: root.clone() }
+        let trust = trust_list(root)
+        let a = release(root, "a1", "s1")
+        let _ = prefix.activate(a, trust)?
+        let _ = prefix.activate(release(root, "b2", "s1"), trust)?
+        files.remove_dir_all(a.dir)?
+        let _ = prefix.activate(release(root, "c3", "s1"), trust)?
+        assert at(prefix, "previous") == "b2"
+        assert listed(trust).0 == [image_id("c3"), image_id("b2")]
+        files.remove_dir_all(root)?
+    }
+}
+
+/// Goal: one activate or rollback at a time: another, while one holds
+/// the prefix, is refused and changes nothing.
+test "one switch at a time" {
+    provide { task.Host } {
+        let root = scratch()
+        let prefix = Prefix { dir: root.clone() }
+        let trust = trust_list(root)
+        let _ = prefix.activate(release(root, "a1", "s1"), trust)?
+        let b = release(root, "b2", "s1")
+        let (forward, back) = both_while_held(prefix, b, trust)
+        assert forward.contains("another activate or rollback")
+        assert back.contains("another activate or rollback")
+        assert listed(trust).0 == [image_id("a1")]
+        let _ = prefix.activate(b, trust)?
+        files.remove_dir_all(root)?
+    }
+}
+
+/// Goal: the list is written before the switch, so a list that can't
+/// be written (the engine's directory missing, or a box's activate run
+/// without root) leaves the current release, and the list, as they
+/// were.
+test "an unwritten list switches nothing" {
+    provide { task.Host } {
+        let root = scratch()
+        let prefix = Prefix { dir: root.clone() }
+        let trust = trust_list(root)
+        let _ = prefix.activate(release(root, "a1", "s1"), trust)?
+        let nowhere = TrustList { path: paths.join(root, "no-such-dir/release-images.json") }
+        let e = why(try prefix.activate(release(root, "b2", "s1"), nowhere))
+        assert e.contains("release-images.json") && e.contains("as root")
+        assert at(prefix, "current") == "a1"
+        assert prefix.named("previous")?.is_none()
+        assert listed(trust).0 == [image_id("a1")]
+        files.remove_dir_all(root)?
+    }
+}
+
+/// Goal: a rollback across a schema change is refused, saying to
+/// restore the backup, and changes nothing; activating such a release
+/// says so first.
+test "no rollback across a schema" {
+    provide { task.Host } {
+        let root = scratch()
+        let prefix = Prefix { dir: root.clone() }
+        let trust = trust_list(root)
+        let _ = prefix.activate(release(root, "a1", "s1"), trust)?
+        let said = prefix.activate(release(root, "b2", "s2"), trust)?
+        assert said.contains("restoring the backup")
+        let e = why(try prefix.rollback(trust))
+        assert e.contains("schemas differ") && e.contains("Restore the backup")
+        assert at(prefix, "current") == "b2" // nothing changed
+        assert listed(trust).0 == [image_id("b2"), image_id("a1")] // the list neither
+        files.remove_dir_all(root)?
+    }
+}
+
+/// Goal: a release changed after it was packed, cut short, or given a
+/// file it did not ship is refused before it is made current.
+test "a changed release is refused" {
+    provide { task.Host } {
+        let root = scratch()
+        let prefix = Prefix { dir: root.clone() }
+        let trust = trust_list(root)
+        let a = release(root, "a1", "s1")
+        files.write_text(paths.join(a.dir, "bin/celld"), "changed")?
+        assert why(try prefix.activate(a, trust)).contains("SHA-256 differs")
+        assert !files.exists(trust.path) // a release refused writes no list
+        files.remove_file(paths.join(a.dir, "bin/celld"))?
+        assert why(try prefix.activate(a, trust)).contains("missing")
+        files.write_text(paths.join(a.dir, "bin/celld"), "celld of a1")?
+        files.write_text(paths.join(a.dir, "bin/extra"), "x")?
+        assert why(try prefix.activate(a, trust)).contains("no file of the release")
+        files.remove_file(paths.join(a.dir, "bin/extra"))?
+        let _ = prefix.activate(a, trust)?
+        assert prefix.named("current")?.is_some()
+        // a version that is no directory's own name
+        for bad in [".", "..", "-x", ".hidden", "a/b", ""] {
+            assert !valid_version(bad)
+        }
+        assert valid_version("0cfd85cc8a1b-1f2e3d4c") && valid_version("v1.2.3")
+        // a release whose agents' image is not pinned by its digest: a box
+        // would have to build or trust a moving tag
+        let m = a.manifest.clone()
+        m.computer_image = .Some("ghcr.io/finitecomputer/fragment-hermes:latest")
+        manifest_of(a.dir, m)
+        assert why(try Release.at(a.dir)).contains("pinned by its digest")
+        // nor its doors' image
+        let m = a.manifest.clone()
+        m.door_image = .Some("ghcr.io/finitecomputer/fragment-door:latest")
+        manifest_of(a.dir, m)
+        assert why(try Release.at(a.dir)).contains("its door_image")
+        // a trusted image named by anything but its id: the engine would
+        // read a name as trust in whatever it names
+        let m = a.manifest.clone()
+        m.trusted_images = ["ghcr.io/finitecomputer/fragment-hermes:latest"]
+        manifest_of(a.dir, m)
+        assert why(try Release.at(a.dir)).contains("no image id")
+        m.trusted_images = seq.range(0, TRUSTED_MAX + 1).map({ i => "sha256:${base.fmt(i, "064x")}" })
+        manifest_of(a.dir, m)
+        assert why(try Release.at(a.dir)).contains("trusted images")
+        // a CLI release that is not one: the box's /cli/ would send no
+        // machine anywhere real
+        for bad in ["latest", "v0.15.26", "0.15", ""] {
+            let m = a.manifest.clone()
+            m.cli = .Some(bad.clone())
+            manifest_of(a.dir, m)
+            assert why(try Release.at(a.dir)).contains("no CLI release")
+        }
+        manifest_of(a.dir, a.manifest)
+        // a release outside releases/, or not named for its version
+        let stray = release(paths.join(root, "elsewhere"), "c3", "s1")
+        files.rename(stray.dir, paths.join(root, "c3"))?
+        assert (try Prefix.of(Release.at(paths.join(root, "c3"))?)).is_err()
+        files.remove_dir_all(root)?
+    }
+}

@@ -1,0 +1,518 @@
+/// The passkey door's state (passkeys.rs): its accounts, each with its
+/// passkeys and the flows they answered lately, and its open invites'
+/// hashes; and, in files of their own, the accounts the home's owner
+/// removed and the invites made since the home had its owner.
+/// JSON files, owner-only, in their own directory (a box's encrypted
+/// disk). Every change is a read, a change and an atomic replace under an
+/// exclusive lock, so the running door and its `invite` command, two
+/// processes, never lose each other's writes; a read takes the lock shared.
+/// Nothing secret is in it: a passkey is a public key, an invite is kept
+/// as its SHA-256 alone.
+namespace fragment.identity_door.passkeys.store
+
+/// Accounts one door holds, at most (a home's people): those here and
+/// those removed, together.
+pub const ACCOUNTS_MAX: u64 = 1000
+/// Passkeys one account holds, at most.
+pub const PASSKEYS_MAX: u64 = 16
+/// Flows one account answered, remembered at once (each until its token
+/// could no longer open, passkeys.rs `FLOW_TTL_S`): a person signs in a
+/// few times in five minutes. Past it, that account's next sign-in waits,
+/// and no one else's.
+pub const SPENT_MAX: u64 = 32
+/// Open invites, at most.
+pub const INVITES_MAX: u64 = 100
+/// The state file, at most: room for `ACCOUNTS_MAX` accounts each at its
+/// worst, some 34 MB (passkeys.rs `the_file_holds_every_account_at_its_worst`
+/// measures it), so no account fills it for another. A home's real file is
+/// kilobytes.
+pub const FILE_BYTES_MAX: u64 = 40 << 20
+/// An account's email, at most.
+pub const EMAIL_BYTES_MAX: u64 = 254
+
+priv const FILE: str = "accounts.json"
+/// The accounts the home's owner removed, each whole, beside the others
+/// in a file of its own: so the accounts' file stays as the door before
+/// removals reads it (to that door, someone removed is simply gone), and
+/// a rollback still starts. Bounded as the accounts' is.
+priv const LEFT: str = "left.json"
+priv const LOCK: str = "accounts.lock"
+/// The asks an inviter's signatures answered (passkeys.rs `asked_invite`),
+/// each event's id and when, in a file of its own beside the accounts, so
+/// a replay is refused across this door's restarts too.
+priv const ASKS: str = "asks.json"
+/// The asks' file at most (`passkeys::ASKS_MAX` asks are some 20 KB).
+priv const ASKS_BYTES_MAX: u64 = 64 << 10
+/// The open invites made since the home had its owner (`Invite::owned`),
+/// beside the accounts in a file of their own. Bounded as the accounts'
+/// is (`INVITES_MAX` invites are some 40 KB).
+priv const OWNED: str = "invites-owned.json"
+
+/// Whether an id is answered here for the first time.
+@derive(Eq)
+pub enum Ask {
+    First,
+    Again,
+}
+
+pub enum StoreError {
+    Io { path: str, source: os.Error },
+    Exposed { path: str, mode: u32 },
+    TooLarge { path: str },
+    Malformed { path: str, why: str },
+    Full(str),
+    /// A value the door never writes (a state file changed by hand).
+    Invalid(str),
+}
+
+impl Show for StoreError {
+    fn show(e: StoreError, mut out: str) {
+        out.push(match e {
+            .Io { path, source } => "$path: $source",
+            .Exposed { path, mode } => "$path: readable or writable by others (mode ${octal(mode)}): the door's state is its own",
+            .TooLarge { path } => "$path: past $FILE_BYTES_MAX bytes",
+            .Malformed { path, why } => "$path: not the door's state: $why",
+            .Full(why) => why.clone(),
+            .Invalid(why) => why.clone(),
+        })
+    }
+}
+
+/// A file's mode as `ls` and `chmod` have it.
+priv fn octal(mode: u32) -> str {
+    if mode < 8 { "$mode" } else { "${octal(mode / 8)}${mode % 8}" }
+}
+
+/// One person: their passkeys, and the flows those answered lately.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Account {
+    pub id: fragment.identity_door.Uuid,
+    pub email: str,
+    pub created_at_s: i64,
+    pub passkeys: Vec<fragment.identity_door.webauthn.Passkey>,
+    /// The flows this account's passkeys answered, each kept until its
+    /// token could no longer open (passkeys.rs `spend`), at most
+    /// `SPENT_MAX`.
+    pub spent: Vec<Spent>,
+    /// The account's backup key (backup.rs): its public key alone. An
+    /// account made before backup keys has none until one of its
+    /// passkeys approves new words.
+    @std.Json(omit_empty: true, default: true)
+    pub backup: Option<fragment.identity_door.passkeys.backup.Backup>,
+}
+
+/// A flow answered: its id, and when it began.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields: true)
+pub struct Spent {
+    pub id: str,
+    pub at_s: i64,
+}
+
+/// An invite to make one new account, for one email, until it expires.
+@derive(Eq)
+pub struct Invite {
+    /// SHA-256 (hex) of the invite's token (the link holds the token).
+    pub token_sha256: str,
+    pub email: str,
+    pub expires_at_s: i64,
+    /// Made once the home had its owner (passkeys.rs `owner`, its first
+    /// account): the owner's, or the operator's command's. In a home with
+    /// an owner only these open (`State::withdraw_unowned`). Every other
+    /// was made before the home had one, or by a door from before owners.
+    /// Not a field in a file: these are kept in a file of their own
+    /// (`OWNED`), so the accounts' file stays as a door from before owners
+    /// reads it, and a rollback past owners starts (to it, the owner's
+    /// open invites are not there).
+    pub owned: bool,
+}
+
+/// `owned` is in no file: neither written nor known when it is read.
+impl std.Json for Invite {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("token_sha256", x.token_sha256)
+        o.field("email", x.email)
+        o.field("expires_at_s", x.expires_at_s)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Invite.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let i = Invite { token_sha256: f.need("token_sha256")?, email: f.need("email")?, expires_at_s: f.need("expires_at_s")?, owned: false }
+        f.done()?
+        i
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an invite")
+    }
+}
+
+/// What the door knows of its people, as a change sees it.
+@derive(Default)
+pub struct State {
+    pub accounts: Vec<Account>,
+    pub invites: Vec<Invite>,
+    /// The accounts the home's owner removed, each whole (`LEFT`, its own
+    /// file): none signs in, and the owner's invite brings one back, to
+    /// its person's own passkeys and backup key. An id and an email are
+    /// one account's across these and `accounts`.
+    pub left: Vec<Account>,
+}
+
+/// Whether two emails are one account's: the case of its letters aside.
+priv fn same_email(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+/// The account of `email` (case aside).
+pub fn State.by_email(me: State, email: str) -> Option<Account> {
+    seq.find(me.accounts, { a => same_email(a.email, email) })
+}
+
+/// Where it is among the accounts, to change it there.
+pub fn State.at_email(me: State, email: str) -> Option<u64> {
+    me.accounts.find_index({ a => same_email(a.email, email) })
+}
+
+/// Where the account `id` is among the accounts.
+pub fn State.at_id(me: State, id: fragment.identity_door.Uuid) -> Option<u64> {
+    me.accounts.find_index({ a => a.id == id })
+}
+
+/// Whether any account holds a passkey of this credential id: a
+/// credential is one account's alone.
+pub fn State.credential_taken(me: State, passkey: fragment.identity_door.webauthn.Passkey) -> bool {
+    me.accounts.any({ a => a.passkeys.any({ p => p.cred_id() == passkey.cred_id() }) })
+}
+
+/// Drops expired invites.
+pub fn State.prune(mut me: State, now_s: i64) {
+    me.invites.retain({ i => i.expires_at_s > now_s })
+}
+
+/// Once the home has its owner (its first account), drops every open
+/// invite made before it had one, or by a door from before owners
+/// (`Invite::owned`): from then on the owner alone invites. How many
+/// went. Every read applies it (`Store::load`), so none of those opens
+/// on any path, and the next change writes the file without them.
+pub fn State.withdraw_unowned(mut me: State) -> u64 {
+    if me.accounts.is_empty() {
+        return 0
+    }
+    let before = me.invites.len()
+    me.invites.retain({ i => i.owned })
+    before - me.invites.len()
+}
+
+/// The state's own bounds, checked after every change.
+priv fn State.check(me: State) fails { StoreError } {
+    if me.accounts.len() + me.left.len() > ACCOUNTS_MAX {
+        fail StoreError.Full("the door holds ACCOUNTS_MAX accounts, here and removed")
+    }
+    if me.invites.len() > INVITES_MAX {
+        fail StoreError.Full("the door holds INVITES_MAX open invites")
+    }
+    for a in me.accounts {
+        a.check()?
+    }
+    for a in me.left {
+        a.check()?
+    }
+    // an account's id and email are its own
+    let here = me.accounts.len()
+    for i in 0..here + me.left.len() {
+        let a = if i < here { me.accounts[i] } else { me.left[i - here] }
+        assert !me.accounts[..std.num.min(i, here)].any({ b => b.is_same(a) })
+        assert i <= here || !me.left[..i - here].any({ b => b.is_same(a) })
+    }
+}
+
+/// Whether two accounts cannot both be: one id, or one email.
+priv fn Account.is_same(me: Account, other: Account) -> bool {
+    me.id == other.id || same_email(me.email, other.email)
+}
+
+/// An account's own bounds.
+priv fn Account.check(me: Account) fails { StoreError } {
+    if me.passkeys.len() > PASSKEYS_MAX {
+        fail StoreError.Full("an account holds PASSKEYS_MAX passkeys")
+    }
+    if me.spent.len() > SPENT_MAX {
+        fail StoreError.Full("an account remembers SPENT_MAX flows")
+    }
+    // an account's email is checked as it is made
+    assert !me.email.is_empty() && me.email.len() <= EMAIL_BYTES_MAX
+    if me.backup is .Some(b) && b.key().is_none() {
+        fail StoreError.Invalid("an account's backup key is 32 bytes, in hex")
+    }
+}
+
+/// The open invites made since the home had its owner, as `OWNED` holds them.
+priv fn owned_of(state: State) -> Vec<Invite> {
+    state.invites.filter({ i => i.owned })
+}
+
+/// The state's directory: made owner-only, refused when others may read it.
+pub struct Store {
+    priv dir: str,
+}
+
+priv fn io(path: str, source: os.Error) -> StoreError {
+    StoreError.Io { path: path.clone(), source: source.clone() }
+}
+
+/// The bits by which anyone but its owner may reach a file.
+priv const OTHERS: u32 = 0o077
+priv const PRIVATE_FILE: u32 = 0o600
+priv const PRIVATE_DIR: u32 = 0o700
+
+/// A directory with every one it is in, each owner-only. (No name is
+/// nothing to make, as Rust's `DirBuilder` has it: reading it is refused.)
+priv fn make_private(dir: str) needs { os.All } fails { os.Error } {
+    if dir.is_empty() {
+        return
+    }
+    match (try files.create_dir_mode(dir, PRIVATE_DIR)) {
+        .Ok(()) => return,
+        .Err(e) => {
+            // another made it meanwhile, or it is a link to one
+            if files.is_dir(dir) {
+                return
+            }
+            if !(e.kind is .NotFound) {
+                fail e
+            }
+        }
+    }
+    let above = paths.parent(dir) ?? fail os.error(.Other, "failed to create whole tree")
+    make_private(above)?
+    files.create_dir_mode(dir, PRIVATE_DIR)?
+}
+
+pub fn Store.open(dir: str) -> Store needs { os.All } fails { StoreError } {
+    if !files.exists(dir) {
+        make_private(dir) catch { e => fail io(dir, e) }
+    }
+    let meta = files.metadata(dir) catch { e => fail io(dir, e) }
+    if meta.mode & OTHERS != 0 {
+        fail StoreError.Exposed { path: dir.clone(), mode: meta.mode & 0o777 }
+    }
+    let s = Store { dir: dir.clone() }
+    // a state that does not read stops the door at its start
+    let _ = s.read()?
+    s
+}
+
+/// The lock's file, locked: let go as it is closed.
+pub fn Store.lock(me: Store, exclusive: bool) -> files.File needs { os.All } fails { StoreError } {
+    let path = paths.join(me.dir, LOCK)
+    let f = files.Open { create: true, write: true, mode: PRIVATE_FILE, ..files.how() }.open(path) catch { e => fail io(path, e) }
+    let locked = if exclusive { (try f.lock()) } else { (try f.lock_shared()) }
+    if locked is .Err(e) {
+        f.close()
+        fail io(path, e)
+    }
+    f
+}
+
+/// The file `name`, parsed: its default when there is none yet.
+priv fn Store.load_file<T: std.Json + std.Default>(me: Store, name: str, max: u64) -> T needs { os.All } fails { StoreError } {
+    let path = paths.join(me.dir, name)
+    let meta = match (try files.metadata(path)) {
+        .Ok(m) => m,
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return std.Default.default()
+            }
+            fail io(path, e)
+        }
+    }
+    if meta.mode & OTHERS != 0 {
+        fail StoreError.Exposed { path, mode: meta.mode & 0o777 }
+    }
+    if meta.len > max {
+        fail StoreError.TooLarge { path }
+    }
+    let bytes = files.read(path) catch { e => fail io(path, e) }
+    js.decode_bytes<T>(bytes) catch { e => fail StoreError.Malformed { path, why: js.says(e) } }
+}
+
+priv fn Store.load(me: Store) -> State needs { os.All } fails { StoreError } {
+    let here: Accounts = me.load_file(FILE, FILE_BYTES_MAX)?
+    let left: Vec<Account> = me.load_file(LEFT, FILE_BYTES_MAX)?
+    let owned: Vec<Invite> = me.load_file(OWNED, FILE_BYTES_MAX)?
+    let state = State { accounts: here.accounts, invites: here.invites, left }
+    for i in owned {
+        state.invites.push(Invite { owned: true, ..i.clone() })
+    }
+    // someone in both files is here: a change cut short between its
+    // two writes (`write`), or a rollback's door that made them an
+    // account again. The accounts are the authority.
+    let accounts = state.accounts.clone()
+    state.left.retain({ l => !accounts.any({ a => a.is_same(l) }) })
+    // an invite is for an email with no account, here or removed: one
+    // whose enrollment made its account, cut short before the owner's
+    // invites' file was written (`write`), is spent
+    let removed = state.left.clone()
+    state.invites.retain({ i => !accounts.any({ a => same_email(a.email, i.email) }) && !removed.any({ a => same_email(a.email, i.email) }) })
+    let _ = state.withdraw_unowned()
+    state.check() catch { e => fail StoreError.Malformed { path: paths.join(me.dir, FILE), why: "$e" } }
+    state
+}
+
+/// The state as it is now.
+pub fn Store.read(me: Store) -> State needs { os.All } fails { StoreError } {
+    let lock = me.lock(false)?
+    defer lock.close()
+    me.load()?
+}
+
+/// Reads the state, applies `change`, and writes it back whole, all
+/// under the exclusive lock. When `change` refuses, nothing is written.
+pub fn Store.change<T>(me: Store, change: |mut State| -> T fails E) -> T needs { os.All } fails { StoreError, E } {
+    let lock = me.lock(true)?
+    defer lock.close()
+    let held = me.held()?
+    let out = change(mut held.state)?
+    me.keep(held)?
+    out
+}
+
+/// A state read to be changed, and what of it decides which files are
+/// written.
+pub struct Held {
+    pub state: State,
+    priv left: Vec<fragment.identity_door.Uuid>,
+    priv owned: Vec<Invite>,
+}
+
+/// `change`'s first half, under the lock it took.
+pub fn Store.held(me: Store) -> Held needs { os.All } fails { StoreError } {
+    let state = me.load()?
+    Held { left: ids(state.left), owned: owned_of(state), state }
+}
+
+/// `change`'s second half: the changed state, checked and written.
+pub fn Store.keep(me: Store, held: Held) needs { os.All } fails { StoreError } {
+    held.state.check()?
+    me.write(held.state, held.left)?
+    let owned = owned_of(held.state)
+    if owned != held.owned {
+        me.write_file(OWNED, js.bytes_of(owned), FILE_BYTES_MAX)?
+    }
+}
+
+priv fn ids(accounts: [Account]) -> Vec<fragment.identity_door.Uuid> {
+    seq.map(accounts, { a => a.id })
+}
+
+/// An ask answered, and when: `[id, at_s]` in its file, as the Rust's pair.
+priv struct Answered {
+    priv id: str,
+    priv at_s: i64,
+}
+
+impl std.Json for Answered {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.write(js.list([js.text(x.id), js.of(x.at_s)]).encode(), mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Answered.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let v = std.json.Value.from_json_at(bytes, mut at, depth)?
+        if js.items(v).len() != 2 {
+            fail js.refused(start, "an ask is its id and its time")
+        }
+        let id = js.nth(v, 0).as_str() ?? fail js.refused(start, "an ask's id is a string")
+        let at_s = js.nth(v, 1).as_i64() ?? fail js.refused(start, "an ask's time is a whole number")
+        Answered { id, at_s }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("an ask")
+    }
+}
+
+/// The ask `id` at `now_s`: its first time, or again while it is
+/// remembered (`keep_s` from its first). At most `max` are remembered
+/// at once: past that, `Full`. Under the exclusive lock, written before
+/// it answers.
+pub fn Store.asked(me: Store, id: str, now_s: i64, keep_s: i64, max: u64) -> Ask needs { os.All } fails { StoreError } {
+    let lock = me.lock(true)?
+    defer lock.close()
+    let seen: Vec<Answered> = me.load_file(ASKS, ASKS_BYTES_MAX)?
+    seen.retain({ s => now_s.saturating_sub(s.at_s) <= keep_s })
+    if seen.any({ s => s.id == id }) {
+        return Ask.Again
+    }
+    if seen.len() >= max {
+        fail StoreError.Full("the door remembers ASKS_MAX asks at once")
+    }
+    seen.push(Answered { id: id.clone(), at_s: now_s })
+    me.write_file(ASKS, js.bytes_of(seen), ASKS_BYTES_MAX)?
+    Ask.First
+}
+
+/// `state` written, its removed accounts' file only when `left` (their
+/// ids before the change) moved. Someone moving between the two files
+/// is in the one they come to first, so a change cut short leaves them
+/// in both (read as here: `load`), never in neither. The owner's
+/// invites' file (`OWNED`) is written after, by `change`: an invite
+/// spent by an enrollment cut short between the two stays, its email
+/// with an account now, which no invite enrolls again.
+priv fn Store.write(me: Store, state: State, left: [fragment.identity_door.Uuid]) needs { os.All } fails { StoreError } {
+    // the accounts' file as the door before owners wrote it: its
+    // invites are those made before the home had an owner
+    let here = js.bytes_of(Accounts { accounts: state.accounts.clone(), invites: state.invites.filter({ i => !i.owned }) })
+    let removed = js.bytes_of(state.left)
+    let now = ids(state.left)
+    if now == left {
+        me.write_file(FILE, here, FILE_BYTES_MAX)?
+    } else if now.any({ id => !seq.has(left, id) }) {
+        me.write_file(LEFT, removed, FILE_BYTES_MAX)?
+        me.write_file(FILE, here, FILE_BYTES_MAX)?
+    } else {
+        me.write_file(FILE, here, FILE_BYTES_MAX)?
+        me.write_file(LEFT, removed, FILE_BYTES_MAX)?
+    }
+}
+
+/// `bytes` as the file `name`, whole or not at all (a new file, synced,
+/// renamed over the old one).
+priv fn Store.write_file(me: Store, name: str, bytes: [u8], max: u64) needs { os.All } fails { StoreError } {
+    let path = paths.join(me.dir, name)
+    let fresh = paths.join(me.dir, "$name.new")
+    let _ = (try files.remove_file(fresh))
+    if bytes.len() > max {
+        fail StoreError.TooLarge { path }
+    }
+    let f = files.Open { write: true, create_new: true, mode: PRIVATE_FILE, ..files.how() }.open(fresh) catch { e => fail io(fresh, e) }
+    let written = try {
+        f.write_all(bytes)?
+        f.sync_all()?
+    }
+    f.close()
+    if written is .Err(e) {
+        fail io(fresh, e)
+    }
+    files.rename(fresh, path) catch { e => fail io(path, e) }
+    let d = files.open(me.dir) catch { e => fail io(me.dir, e) }
+    let synced = (try d.sync_all())
+    d.close()
+    if synced is .Err(e) {
+        fail io(me.dir, e)
+    }
+}
+
+/// The accounts' file.
+@derive(std.Json, Default)
+@std.Json(deny_unknown_fields: true)
+priv struct Accounts {
+    priv accounts: Vec<Account>,
+    priv invites: Vec<Invite>,
+}

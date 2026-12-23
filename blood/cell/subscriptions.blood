@@ -1,0 +1,303 @@
+/// Channel subscriptions (phase 7): a member asks the fragment to deliver
+/// each new record of a channel it may read to a URL, or, an agent, to be
+/// woken (runs_on.rs). Records go out through the delivery outbox and
+/// queue (deliveries.rs) as `{type: "record", fragment, channel, record}`
+/// (`fragment_proto::Delivery`), unsigned: the URL is the subscriber's
+/// capability; an agent's wake goes from the outbox to the agent's own
+/// fragment. A member's subscriptions end with its membership.
+/// Whether a subscriber may read its channel is asked when it subscribes
+/// and again for each delivery, when the outbox is drained and when the
+/// queue's consumer is about to send it (`Deliverable`): one lowered
+/// since, held since, or on a channel a deploy raised or dropped since,
+/// is sent nothing, its subscription kept for when it may read again
+/// (`fragment_core::subscription`).
+namespace fragment.cell.subscriptions
+
+/// Where a subscriber's hold comes from: its signed request's, when it
+/// subscribes itself; else the registry's, asked only of an agent beside
+/// its person (the one standing a hold caps: `permit` rule 4).
+pub enum Hold {
+    Signed(Option<fragment.proto.Role>),
+    Registry,
+}
+
+/// The subscriptions one fragment holds, and a URL's length.
+priv const SUBS_MAX: u64 = 32
+priv const SUB_URL_MAX_BYTES: u64 = 1024
+
+/// The subscriber: a member who may read `channel` (`may_read`, with
+/// the hold its signed request carries).
+priv fn fragment.cell.fragment.FragmentCell.subscriber(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, channel: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let signed = (caller.signed.clone() ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "subscribing needs a signed request"))
+    let principal = signed.identity.id.clone()
+    // a membership, not a role: `may_read` below decides the role
+    if me.member_role(principal)?.is_none() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only a member subscribes to a channel")
+    }
+    if !fragment.proto.valid_channel_name(channel) {
+        fail fragment.cell.error.CellError.invalid("a channel name must match ^[a-z][a-z0-9_-]{0,63}$")
+    }
+    let _ = me.channel_read_role(channel)?
+    if !me.may_read(principal, channel, Hold.Signed(signed.identity.held))? {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "your role may not read $channel")
+    }
+    principal
+}
+
+/// `POST /api/subscriptions` `{channel, url}` → `{id, channel, url}`.
+pub fn fragment.cell.fragment.FragmentCell.subscribe(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, body: std.json.Value) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let channel = (js.at(body, "channel").as_str() ?? "")
+    let principal = me.subscriber(caller, channel)?
+    let url = (js.at(body, "url").as_str() ?? "")
+    if url.len() > SUB_URL_MAX_BYTES {
+        fail fragment.cell.error.CellError.invalid("a subscription URL is at most $SUB_URL_MAX_BYTES bytes")
+    }
+    fragment.core.egress.check(url, me.cfg.egress_local, me.cfg.egress_allow) catch { e => fail fragment.cell.error.CellError.invalid("url: $e") }
+    let id = me.add_subscription(principal, channel, url)?
+    fragment.cell.json_response.json_response(js.obj([("id", shape.of(id)), ("channel", shape.of(channel)), ("url", shape.of(url))]))?
+}
+
+/// `principal`'s subscription to `channel` at `url` (a receiver's, or an
+/// agent's wake: runs_on.rs), made once: the same three again answer
+/// the same id.
+pub fn fragment.cell.fragment.FragmentCell.add_subscription(me: fragment.cell.fragment.FragmentCell, principal: str, channel: str, url: str) -> i64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let existing = me.rows("SELECT id FROM subs WHERE principal = ? AND channel = ? AND url = ?", [principal.bound(), channel.bound(), url.bound()])?
+    if seq.first(existing).and_then({ move r => js.at(r, "id").as_i64() }) is .Some(id) {
+        return id
+    }
+    if me.count("SELECT COUNT(*) AS n FROM subs")? >= SUBS_MAX {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "a fragment holds at most $SUBS_MAX subscriptions")
+    }
+    let rows = me.rows(
+        "INSERT INTO subs (principal, channel, url, created_at) VALUES (?, ?, ?, ?) RETURNING id",
+        [principal.bound(), channel.bound(), url.bound(), .Integer(fragment.cell.js.now_ms())],
+    )?
+    let id = (seq.first(rows).and_then({ move r => js.at(r, "id").as_i64() }) ?? fail fragment.cell.error.CellError.host("a subscription insert returned no id"))
+    me.event("subscription.added", "${fragment.core.npub.display(principal)} to $channel", js.obj([("id", shape.of(id)), ("channel", shape.of(channel))]))
+    id
+}
+
+/// `GET /api/subscriptions`: the caller's (the owner sees every one).
+pub fn fragment.cell.fragment.FragmentCell.subscriptions(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let principal = (caller.principal().map({ move x => x.clone() }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "listing subscriptions needs a signed request"))
+    let owner = me.owned_by(principal)?
+    let rows = me.rows(
+        "SELECT id, principal, channel, url, created_at FROM subs WHERE principal = ? OR ? ORDER BY id",
+        [principal.bound(), .Integer((if owner { 1 } else { 0 }))],
+    )?
+    let subs: Vec<std.json.Value> = (rows
+        .map({ r =>
+            let url = (js.at(r, "url").as_str() ?? "")
+            // an agent's wake subscription has no URL anyone fetches
+            // (runs_on.rs); nor has one from before wakes went to
+            // agents, shown as no wake so its agent's computer makes it
+            // again (until 2027-01-31: docs/technical-debt-ledger.md)
+            let wake = url.starts_with(fragment.cell.runs_on.WAKE_PREFIX)
+            let fetched = !wake && !url.starts_with(fragment.cell.runs_on.COMPUTER_WAKE_PREFIX)
+            js.obj([
+                ("id", shape.of(js.at(r, "id"))),
+                ("principal", shape.of(fragment.core.npub.display((js.at(r, "principal").as_str() ?? "")))),
+                ("channel", shape.of(js.at(r, "channel"))),
+                ("url", shape.of(base.then(fetched, { => url }))),
+                ("wake", shape.of(wake)),
+                ("createdAt", shape.of(js.at(r, "created_at"))),
+            ])
+        }))
+    fragment.cell.json_response.json_response(js.obj([("subscriptions", shape.of(subs))]))?
+}
+
+/// `DELETE /api/subscriptions/{id}`: its subscriber or the owner.
+pub fn fragment.cell.fragment.FragmentCell.unsubscribe(me: fragment.cell.fragment.FragmentCell, caller: fragment.cell.fragment.Caller, id: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let principal = (caller.principal().map({ move x => x.clone() }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "unsubscribing needs a signed request"))
+    let id: i64 = (nums.read_i64(id) ?? fail fragment.cell.error.CellError.invalid("a subscription id is a number"))
+    let owner = me.owned_by(principal)?
+    let gone = me.rows("DELETE FROM subs WHERE id = ? AND (principal = ? OR ?) RETURNING id", [.Integer(id), principal.bound(), .Integer((if owner { 1 } else { 0 }))])?
+    fragment.cell.json_response.json_response(js.obj([("ok", js.yes(true)), ("removed", shape.of(gone.len()))]))?
+}
+
+/// Whether `principal`, as itself, may read `channel` now: a member
+/// whose standing reads the channel as it is declared now, with its
+/// hold where one applies (`subscription::may_read`, which decides on
+/// what it reads after the hold is asked). Asked when it subscribes.
+pub fn fragment.cell.fragment.FragmentCell.may_read(me: fragment.cell.fragment.FragmentCell, principal: str, channel: str, hold: Hold) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.core.subscription.may_read({ => (try me.subscriber_read(principal, channel)) }, { => (try me.held_now(principal, hold)) })?
+}
+
+/// What `hold` says the registry holds `principal` as: asked now, or as
+/// its signed request had it.
+priv fn fragment.cell.fragment.FragmentCell.held_now(me: fragment.cell.fragment.FragmentCell, principal: str, hold: Hold) -> Option<fragment.proto.Role> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match hold {
+        .Signed(held) => held.clone(),
+        .Registry => me.registry_hold(principal)?,
+    }
+}
+
+/// An agent's hold, as the registry says it now.
+pub fn fragment.cell.fragment.FragmentCell.registry_hold(me: fragment.cell.fragment.FragmentCell, principal: str) -> Option<fragment.proto.Role> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.ask_registry<fragment.proto.Identity, fragment.cell.registry.calls.Lookup>(me.env, fragment.cell.registry.calls.Lookup { who: "$principal" })?.held
+}
+
+/// What this fragment holds of `principal` (as itself, but its hold)
+/// and `channel` now, in one turn: `None`, no member.
+priv fn fragment.cell.fragment.FragmentCell.subscriber_read(me: fragment.cell.fragment.FragmentCell, principal: str, channel: str) -> Option<fragment.core.subscription.Read> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(standing) = me.as_itself(principal)? else { return .None }
+    let read = match (try me.channel_read_role(channel)) {
+        .Ok(read) => Option<fragment.proto.Role>.Some(read),
+        .Err(gone) if gone.code == fragment.proto.ErrorCode.NotFound => Option<fragment.proto.Role>.None,
+        .Err(e) => fail e,
+    }
+    .Some(fragment.core.subscription.Read { visibility: me.visibility()?, standing, channel: read })
+}
+
+/// What `principal` brings here as itself, from its row (a stored
+/// identity, not a request: a subscriber, a schedule's asker), as
+/// `standing` reads a request's: its membership, its person's beside
+/// it, and on a connector whether it is its owner in person. Its hold
+/// is the registry's (`registry_hold`). `None`: no member.
+pub fn fragment.cell.fragment.FragmentCell.as_itself(me: fragment.cell.fragment.FragmentCell, principal: str) -> Option<fragment.core.permit.Standing> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows: Vec<Row> = me.typed(
+        "SELECT m.role, m.kind, (SELECT role FROM members WHERE principal = m.owner) AS person_role, (SELECT value FROM meta WHERE key = ?) AS door, (SELECT value FROM meta WHERE key = ?) AS owner FROM members m WHERE m.principal = ?",
+        [fragment.cell.fragment.MetaKey.DoorTemplate.key().bound(), fragment.cell.fragment.MetaKey.Owner.key().bound(), principal.bound()],
+    )?
+    let .Some(row) = seq.first(rows) else { return .None }
+    let person = row.kind == Option<str>.Some(fragment.proto.IdentityKind.Person.as_str())
+    .Some(fragment.core.permit.Standing {
+        member: row.role.clone().and_then({ move x => fragment.proto.Role.parse(x) }),
+        signed: true,
+        // an agent's row names its person (members.rs `entity_of`): one
+        // in here, not as its owner, is beside it (fragment.rs `standing`)
+        beside_person: (row.person_role.clone().and_then({ move x => fragment.proto.Role.parse(x) }) is .Some(r) && r != fragment.proto.Role.Owner),
+        connector: row.door.is_some(),
+        owner_in_person: person && (row.owner is .Some(o) && fragment.core.permit.owner_is(principal, o)),
+        ..fragment.core.permit.Standing.default()
+    })
+}
+
+/// Whether subscription `sub` of this fragment's life `incarnation` is
+/// there and its subscriber may read its channel now
+/// (`subscription::may_read`, its hold the registry's). The
+/// subscription is read again with the rest after the registry
+/// answers: one ended, or made again for another subscriber or
+/// channel, meanwhile is sent nothing. Asked before each delivery, at
+/// the drain (`record_delivery`) and before each queued send and retry
+/// (`deliverable`).
+pub fn fragment.cell.fragment.FragmentCell.sub_may_read(me: fragment.cell.fragment.FragmentCell, sub: i64, incarnation: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(first) = me.sub_of(sub, incarnation)? else { return false }
+    fragment.core.subscription.may_read({ => (try me.still_reads(sub, incarnation, first)) }, { => (try me.registry_hold(first.0)) })?
+}
+
+/// What decides whether subscription `sub`, still `first`'s (its
+/// subscriber and channel), reads now; none once it is not.
+priv fn fragment.cell.fragment.FragmentCell.still_reads(me: fragment.cell.fragment.FragmentCell, sub: i64, incarnation: str, first: (str, str)) -> Option<fragment.core.subscription.Read> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.sub_of(sub, incarnation)? != Option<(str, str)>.Some(first.clone()) {
+        return .None
+    }
+    me.subscriber_read(first.0, first.1)?
+}
+
+/// Subscription `sub`'s subscriber and channel, while this fragment is
+/// in its life `incarnation` (one made again since holds none of it).
+pub fn fragment.cell.fragment.FragmentCell.sub_of(me: fragment.cell.fragment.FragmentCell, sub: i64, incarnation: str) -> Option<(str, str)> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.meta(fragment.cell.fragment.MetaKey.CreatedAt)? != Option<str>.Some("$incarnation") {
+        return .None
+    }
+    let subs = me.rows("SELECT principal, channel FROM subs WHERE id = ?", [.Integer(sub)])?
+    seq.first(subs).map({ move r => ("${(base.must(js.at(r, "principal").as_str(), "subs.principal is TEXT"))}", "${(base.must(js.at(r, "channel").as_str(), "subs.channel is TEXT"))}") })
+}
+
+/// The queue's consumer asks before it sends a record delivery
+/// (deliveries.rs `consume_one`): whether subscription `sub` of this
+/// fragment's life `incarnation` is still there and its subscriber may
+/// read its channel now (`sub_may_read`). A fragment made again since,
+/// or none at all, answers no.
+pub fn fragment.cell.fragment.FragmentCell.deliverable(me: fragment.cell.fragment.FragmentCell, d: fragment.cell.fragment.calls.Deliverable) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.sub_may_read(d.sub, d.incarnation)?
+}
+
+/// A member's subscriptions end with its membership.
+pub fn fragment.cell.fragment.FragmentCell.drop_subscriptions(me: fragment.cell.fragment.FragmentCell, principal: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.exec("DELETE FROM subs WHERE principal = ?", [principal.bound()])?
+}
+
+/// A new record's deliveries, one per subscription to its channel,
+/// written to the delivery outbox in the same step as the record (the
+/// caller appends, then calls this, with no await between; channels.rs
+/// `published`).
+pub fn fragment.cell.fragment.FragmentCell.outbox_record(me: fragment.cell.fragment.FragmentCell, record: fragment.proto.ChannelRecord) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    me.test_countdown(fragment.cell.fragment.MetaKey.TestFailOutbox, "the record's outbox write failed after its append")?
+    // the agent's own `tasks`, posted to as that agent (another's post
+    // there is another's words)
+    let own_tasks = record.channel == fragment.cell.runs_on.TASKS && (me.meta(fragment.cell.fragment.MetaKey.AgentIdentity)? is .Some(a) && fragment.core.npub.display(a) == fragment.core.npub.display(record.principal))
+    // An agent's own words wake it not (nor, by a subscription from
+    // before wakes went to agents, its computer, until 2027-01-31:
+    // docs/technical-debt-ledger.md): it was awake to post them.
+    // Everyone else's wake each agent subscribed, its guest told which
+    // chat has news (docs/computers.md, "A wake subscription"): another
+    // agent's of the same computer too (an ask the CLI posts as one
+    // agent is another's to answer, and no bridge saw it posted), and
+    // the agent's own that are not its words: a record on its own
+    // fragment's `tasks` (an ask's answer its bridge posts there as it;
+    // another fragment's channel of that name is no agent's) and one
+    // its door relays (its owner's words). The poster is the record's
+    // as stored, not as answered: the fragment's own key (its cron's,
+    // the platform's records) is shown as its npub, which on an agent's
+    // fragment is its agent's identity, yet it is no agent posting, and
+    // wakes it.
+    me.exec(
+        "INSERT INTO delivery_outbox (kind, sub, channel, seq, next_at) SELECT 'record', id, channel, ?, ? FROM subs WHERE channel = ? AND NOT ((url LIKE 'agent:%' OR url LIKE 'computer:%') AND principal IS (SELECT principal FROM records WHERE channel = ? AND seq = ? AND ? = 0 AND json_type(body, '$.relayed') IS NULL))",
+        [
+            .Integer(record.seq),
+            .Integer(fragment.cell.js.now_ms()),
+            record.channel.bound(),
+            record.channel.bound(),
+            .Integer(record.seq),
+            .Integer((if own_tasks { 1 } else { 0 })),
+        ],
+    )?
+    me.exec(
+        "UPDATE records SET outboxed = 1 WHERE channel = ? AND seq = ?",
+        [record.channel.bound(), .Integer(record.seq)],
+    )?
+}
+
+/// Whether a record's deliveries were written (`outbox_record`).
+pub fn fragment.cell.fragment.FragmentCell.outboxed(me: fragment.cell.fragment.FragmentCell, record: fragment.proto.ChannelRecord) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows(
+        "SELECT outboxed FROM records WHERE channel = ? AND seq = ?",
+        [record.channel.bound(), .Integer(record.seq)],
+    )?
+    let row = (seq.first(rows) ?? fail fragment.cell.error.CellError.host("record ${record.seq} of ${base.quoted(record.channel)} is gone"))
+    base.must(js.at(row, "outboxed").as_i64(), "records.outboxed is INTEGER NOT NULL") != 0
+}
+
+/// When record `seq` of `channel` was posted (ms), if it is there.
+pub fn fragment.cell.fragment.FragmentCell.record_at(me: fragment.cell.fragment.FragmentCell, channel: str, seq: i64) -> Option<i64> needs { worker.Host } {
+    (try me.read_channel(channel, seq - 1, 1)).ok()?.find({ r => r.seq == seq }).map({ move r => r.at })
+}
+
+/// The delivery of record `seq` of `channel` to subscription `sub`, or
+/// `None` when there is nothing to send: the subscription ended, its
+/// subscriber may not read the channel now (`may_read`), or the
+/// record is past its retention.
+pub fn fragment.cell.fragment.FragmentCell.record_delivery(me: fragment.cell.fragment.FragmentCell, sub: i64, channel: str, the_seq: i64, frag: str, incarnation: str) -> Option<fragment.cell.deliveries.Delivery> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !me.sub_may_read(sub, incarnation)? {
+        return .None
+    }
+    // in the turn `sub_may_read` decided in: its URL as it is now
+    let subs = me.rows("SELECT url FROM subs WHERE id = ?", [.Integer(sub)])?
+    let .Some(url) = seq.first(subs).map({ move r => "${(base.must(js.at(r, "url").as_str(), "subs.url is TEXT"))}" }) else { return .None }
+    let .Some(record) = seq.first(me.read_channel(channel, the_seq - 1, 1)?).filter({ r => r.seq == the_seq }) else { return .None }
+    // serialized as it is: the record's body goes out as the text the cell stored
+    let delivery = fragment.proto.Delivery { kind: fragment.proto.DeliveryType.Record, fragment: "$frag", channel: "$channel", record }
+    let body = shape.text(delivery)
+    .Some(fragment.cell.deliveries.Delivery.json(frag, incarnation, fragment.cell.deliveries.DeliveryKind.Record, url, body, .Some(sub)))
+}
+
+@derive(std.Json, shape.Serde)
+priv struct Row {
+    priv role: Option<str>,
+    priv kind: Option<str>,
+    priv person_role: Option<str>,
+    priv door: Option<str>,
+    priv owner: Option<str>,
+}

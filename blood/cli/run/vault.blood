@@ -1,0 +1,176 @@
+/// The Vault.
+namespace fragment.cli
+
+fn run_vault(c: fragment.cli.api.Client, j: bool, sub: commands.VaultCmd) needs { fcli.All } fails { fcli.Error } {
+    match sub {
+        .Set { name, agents, apps, connection, account, hosts, header, format, query, basic, sign, keep_value } => {
+            let (value, place, conn) = match connection {
+                .Some(provider) => (Option<str>.None, fragment.proto.vault.Place.default(), Option.Some(fragment.proto.vault.ConnectionRef { provider: provider.clone(), account: account.clone() })),
+                .None => {
+                    let place = fragment.proto.vault.Place { header: header.clone(), format: format.clone(), query: query.clone(), basic: basic.clone(), sign: sign.clone() }
+                    let value: Option<str> = if keep_value { Option<str>.None } else { .Some(vault_value(name)?) }
+                    (value, place, Option<fragment.proto.vault.ConnectionRef>.None)
+                }
+            }
+            let is_conn = conn.is_some()
+            let set: fragment.proto.vault.Secret = c.call_as(c.put_json("/api/vault/$name", fragment.proto.vault.PutSecret { value, hosts: hosts.clone(), place, agents: agents.clone(), apps: apps.clone(), connection: conn, held: .None, renew: [] })?)?
+            // what was set, never the value
+            json_exit(j, set)?
+            let users = std.text.join(seq.joined(set.agents, set.apps.map({ a => "${a.app} as ${a.key}" })), ", ")
+            if set.connection is .Some(conn) {
+                let which = match conn.account {
+                    .Some(id) => "${conn.provider} ($id)",
+                    .None => conn.provider.clone(),
+                }
+                os.line("connection $name ($which) lent to $users")
+            } else {
+                let kept = if keep_value { ", its value kept" } else { "" }
+                match set.hosts.is_empty() {
+                    true => os.line("secret $name set for $users$kept: parked, sent to no host"),
+                    false => os.line("secret $name set for $users$kept, toward ${std.text.join(set.hosts, ", ")}"),
+                }
+            }
+            // an app's code is its editors', and anyone shared with can run its operations (FIN-1277)
+            for a in set.apps {
+                if is_conn {
+                    os.line("Anyone with access to ${a.app} can run its operations using this lent account, and editors can change its code.")
+                } else {
+                    os.line("Anyone who can edit ${a.app} can make it use this key.")
+                }
+            }
+        }
+        .List => {
+            let v: fragment.proto.vault.SecretList = c.call_as(c.get("/api/vault")?)?
+            json_exit(j, v)?
+            for s in v.secrets {
+                // a connected account's state is its connection's (Settings → Connections)
+                let to = if s.connection is .Some(conn) {
+                    match conn.account {
+                        .Some(id) => "connection:${conn.provider}/$id",
+                        .None => "connection:${conn.provider}",
+                    }
+                } else if s.hosts.is_empty() {
+                    "(parked)"
+                } else {
+                    std.text.join(s.hosts, " ")
+                }
+                let users = std.text.join(seq.joined(s.agents, s.apps.map({ a => "${a.app}=${a.key}" })), " ")
+                os.line("${s.name}  $to  for $users")
+            }
+        }
+        .Rm { name } => {
+            let v: fragment.proto.vault.SecretRemoved = c.call_as(c.delete("/api/vault/$name")?)?
+            json_exit(j, v)?
+            os.line("${if v.removed { "secret $name removed" } else { "no secret $name" }}")
+        }
+        .Ask { name, why, hosts, no_wait, replace } => vault_ask(c, j, fragment.proto.vault.AskSecret { name: name.clone(), why: why.clone(), hosts: hosts.clone(), replace }, no_wait)?,
+        .Wait { id } => vault_wait(c, j, id)?,
+    }
+}
+
+/// How often `fragment vault ask` / `wait` reads how its ask stands.
+pub const ASK_POLL: u64 = os.secs(2)
+
+/// `fragment vault ask`: the ask made, and unless `--no-wait`, followed
+/// until it ends (`finish_vault_ask`).
+pub fn vault_ask(c: fragment.cli.api.Client, j: bool, ask: fragment.proto.vault.AskSecret, no_wait: bool) needs { fcli.All } fails { fcli.Error } {
+    let .Some(me) = c.agent().map({ move m => m.agent.clone() }) else {
+        fail usage("an agent on a computer asks its person for a secret: your own you set with `fragment vault set`")
+    }
+    let at: fragment.proto.vault.SecretAsk = c.call_as(c.post_json("/api/vault/asks", ask)?)?
+    if no_wait {
+        json_exit(j, js.obj([("ask", js.of(at))]))?
+        os.line("asked your person for ${at.name} (id: ${at.id}): its card is on their screen in Finite")
+        os.line("only over Telegram or SimpleX, send them its link: ${at.url}")
+        os.line("wait for their answer with: fragment vault wait ${at.id}")
+        return
+    }
+    if !j {
+        os.warn("asked your person for ${at.name}: its card is on their screen in Finite; waiting for their answer (at most 10 minutes)\nonly over Telegram or SimpleX, send them its link: ${at.url}")
+    }
+    finish_vault_ask(c, me, j, at)?
+}
+
+/// `fragment vault wait <id>`: poll an existing ask until it ends, then
+/// fetch this agent's stand-in if saved.
+pub fn vault_wait(c: fragment.cli.api.Client, j: bool, id: str) needs { fcli.All } fails { fcli.Error } {
+    let .Some(me) = c.agent().map({ move m => m.agent.clone() }) else {
+        fail usage("an agent on a computer waits on its own Vault ask")
+    }
+    let at: fragment.proto.vault.SecretAsk = c.call_as(c.get("/api/vault/asks/$id")?)?
+    finish_vault_ask(c, me, j, at)?
+}
+
+/// Follows `at` until it leaves `waiting`, and, saved, reads the stand-in
+/// this agent's computer gives it (`GET /api/computer`, which also has its
+/// egress catch the new hosts). Every ending is an answer: `--json` says
+/// which; otherwise one not saved exits 1, saying why.
+pub fn finish_vault_ask(c: fragment.cli.api.Client, me: str, j: bool, move at: fragment.proto.vault.SecretAsk) needs { fcli.All } fails { fcli.Error } {
+    let name = at.name.clone()
+    // the platform ends it in ten minutes; this stops reading a minute
+    // after, whatever it says
+    let reads = (fragment.core.vault.ASK_TTL_MS.to_u64() + 60_000) / (ASK_POLL / os.ms(1))
+    for _ in 0..reads {
+        if at.state != fragment.proto.vault.AskState.Waiting {
+            break
+        }
+        fcli.sleep(ASK_POLL)
+        at = c.call_as(c.get("/api/vault/asks/${at.id}")?)?
+    }
+    let given: Option<Credential> = match at.state {
+        .Saved => {
+            let r = c.get("/api/computer")?
+            let view = c.call_as<View>(r) catch { e => fail e.context("reading this computer's view for the stand-in") }
+            if seq.find(view.agents, { a => a.fragment == me }) is .Some(a) { seq.find(a.credentials, { c => c.provider == name && c.kind == "own" }) } else { Option<Credential>.None }
+        }
+        _ => .None,
+    }
+    json_exit(j, js.obj([
+        ("ask", js.of(at)),
+        ("placeholder", if given is .Some(g) { js.text(g.placeholder) } else { std.json.Value.Null }),
+        ("hosts", if given is .Some(g) { js.of(g.hosts) } else { std.json.Value.Null }),
+    ]))?
+    match (at.state, given) {
+        (.Saved, .Some(g)) => os.line("$name saved: send ${g.placeholder} in its place, toward ${std.text.join(g.hosts, ", ")}. You never see the secret itself"),
+        (.Saved, .None) => os.line("$name saved, and sent nowhere yet: ask your person to say where it goes"),
+        (.Declined, _) => fail fcli.coded(fragment.cli.api.Code.Forbidden, "your person declined $name"),
+        _ => fail fcli.coded(fragment.cli.api.Code.Conflict, "no answer for $name: nobody answered its card in 10 minutes, or a newer ask by the same name replaced it. Ask your person in chat before asking again, and ask by the same name"),
+    }
+}
+
+@derive(std.Json)
+pub struct View {
+    pub agents: Vec<Agent>,
+}
+
+@derive(std.Json)
+pub struct Agent {
+    pub fragment: str,
+    @std.Json(default: true)
+    pub credentials: Vec<Credential>,
+}
+
+@derive(std.Json)
+pub struct Credential {
+    pub provider: str,
+    // a Vault secret's is `own`; a connection of the same name's is not
+    pub kind: str,
+    pub placeholder: str,
+    @std.Json(default: true)
+    pub hosts: Vec<str>,
+}
+
+/// A Vault secret's value: from a hidden prompt at a terminal, else stdin
+/// whole, its line end trimmed. Never argv or the environment, which `ps`,
+/// shell history and child processes keep.
+pub fn vault_value(name: str) -> str needs { fcli.All } fails { fcli.Error } {
+    let value = if fcli.terminal(0) {
+        fcli.prompt_password("value for $name (hidden): ") catch { e => fail fcli.within(e, "reading the value from the terminal") }
+    } else {
+        fcli.unended(fcli.stdin_text()?)
+    }
+    if value.is_empty() {
+        fail usage("empty value for $name: type it at the prompt, or pipe it on stdin")
+    }
+    value
+}

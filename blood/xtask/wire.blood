@@ -1,0 +1,239 @@
+/// The wire's schema and its lock (docs/wire): `cargo xtask wire` writes
+/// the OpenAPI document, its reference and the lock from crates/proto (its
+/// routes.rs and the types it names); `cargo xtask check` fails when any
+/// is not what proto makes, or when the lock breaks a fact master's holds
+/// in a way an older client would feel (lock.rs), but those wire.retired
+/// names. Before any of it, the types the routes reach are read from
+/// crates/proto's source and held to the serde attributes the wire
+/// supports (source.rs); then every default the document states is held
+/// to serde's reading of its field left out (defaults.rs).
+/// The shell's TypeScript types are written from the same document
+/// (typescript.rs: cell/shell/wire.ts), and held the same way.
+/// wire.retired is appended to by hand, never edited: master's
+/// lines stay as they are. Master is read as the schema lock reads it
+/// (`schema_lock::master_file`).
+///
+/// The threat model: the lock guards against honest mistakes. A change to
+/// proto written in ordinary Rust that would break an older client or
+/// computer must never pass. A deliberate evasion inside proto's own
+/// source, code written so that the guard reads one thing while rustc
+/// compiles another, is out of scope beyond source.rs's cheap rules
+/// (proto's manifest holds the rest to the compiler: its dependencies,
+/// and `non_local_definitions` forbidden); code review catches the rest.
+/// What is left is in the PR's "Known gaps" and FIN-426. The planned
+/// successor is schema-first (FIN-379's option B): proto's Rust generated
+/// from a schema file, when the web and iOS generators come.
+namespace fragment.xtask.wire
+
+pub const OPENAPI_PATH: str = "docs/wire/openapi.json"
+pub const REFERENCE_PATH: str = "docs/wire/README.md"
+pub const LOCK_PATH: str = "crates/proto/wire.lock"
+pub const RETIRED_PATH: str = "crates/proto/wire.retired"
+pub const TYPESCRIPT_PATH: str = "cell/shell/wire.ts"
+
+pub const RETIRED_HEADER: str = "# Wire facts retired on purpose (crates/proto/wire.lock; xtask/src/wire/).
+# Each line waives exactly the fact it names, once the clients that read
+# or send it are gone: `retire <YYYY-MM-DD> <the lock's line> # <why, and
+# the client floor that makes it safe>`. Append only: master's lines stay
+# as they are.
+"
+
+/// What proto makes: each file's text.
+pub struct Generated {
+    pub openapi: str,
+    pub lock: str,
+    pub reference: str,
+    /// cell/shell/wire.ts.
+    pub typescript: str,
+}
+
+pub fn generate(root: str) -> Generated needs { task.All } fails { base.Oops } {
+    let src = fragment.xtask.wire.source.read(proto_files(root)?)?
+    let made = fragment.xtask.wire.openapi.document(src)?
+    // every codec written by hand and every open type it met is listed
+    let facts = fragment.xtask.wire.source.guard(made.out, made.inn, proto_tests(root)?)?
+    // with the facts the codecs say that the schema does not
+    let lock = fragment.xtask.wire.lock.project_with(made.doc, facts)?
+    // each default it states is what the codec reads of its field left out
+    let _ = fragment.xtask.wire.defaults.hold(made.doc, lock)?
+    Generated {
+        openapi: "${sh.pretty(made.doc)}\n",
+        lock,
+        reference: fragment.xtask.wire.reference.render(made.doc)?,
+        typescript: fragment.xtask.wire.typescript.render_file(made.doc)?,
+    }
+}
+
+/// Where Blood's proto is, whose types and codecs the files are made from.
+priv const PROTO: str = "blood/proto"
+
+/// proto's source, but its tests and what is no code of the wire's: each
+/// file's name and text.
+pub fn proto_files(root: str) -> Vec<(str, str)> needs { task.All } fails { base.Oops } {
+    let out: Vec<(str, str)> = []
+    for e in sh.read_dir(paths.join(root, PROTO))? {
+        if !e.name.ends_with(".blood") || e.name.ends_with("_tests.blood") || e.name.ends_with("_embeds.blood") || e.name == "package.blood" { continue }
+        out.push((e.name.clone(), sh.read_text(paths.join(paths.join(root, PROTO), e.name))?))
+    }
+    out
+}
+
+/// The names of proto's tests.
+priv fn proto_tests(root: str) -> sorted.Set<str> needs { task.All } fails { base.Oops } {
+    let out: sorted.Set<str> = sorted.Set.new()
+    for e in sh.read_dir(paths.join(root, PROTO))? {
+        if !e.name.ends_with("_tests.blood") { continue }
+        for line in sh.read_text(paths.join(paths.join(root, PROTO), e.name))?.lines() {
+            if fragment.xtask.wire.source.between(line, "test \"", "\" {") is .Some(name) { let _ = out.insert(name) }
+        }
+    }
+    out
+}
+
+/// The files as the tree holds them; `None` for one it does not.
+pub struct OnDisk {
+    pub openapi: Option<str>,
+    pub lock: Option<str>,
+    pub reference: Option<str>,
+    pub typescript: Option<str>,
+    pub retired: Option<str>,
+}
+
+/// A file's text, if it is there to read.
+priv fn there(root: str, path: str) -> Option<str> needs { task.All } {
+    (try sh.read_text(paths.join(root, path))).ok()
+}
+
+pub fn OnDisk.read(root: str) -> OnDisk needs { task.All } {
+    OnDisk {
+        openapi: there(root, OPENAPI_PATH),
+        lock: there(root, LOCK_PATH),
+        reference: there(root, REFERENCE_PATH),
+        typescript: there(root, TYPESCRIPT_PATH),
+        retired: there(root, RETIRED_PATH),
+    }
+}
+
+/// Master's lock and retirements, and the ref they were read at.
+pub struct Base {
+    pub lock: str,
+    pub retired: str,
+    pub at: str,
+}
+
+priv fn masters(root: str) -> Option<Base> needs { task.All } fails { base.Oops } {
+    let .Some((lock, at)) = fragment.xtask.schema_lock.master_file(root, LOCK_PATH)? else { return .None }
+    let (retired, _) = fragment.xtask.schema_lock.master_file(root, RETIRED_PATH)? ?? fail base.oops("master's ref is still there")
+    .Some(Base { lock, retired, at })
+}
+
+priv fn in_ci() -> bool needs { task.All } {
+    os.env("CI").is_some()
+}
+
+/// `cargo xtask wire`.
+pub fn write(root: str) needs { task.All } fails { base.Oops } {
+    let generated = generate(root)?
+    let wrote = write_files(root, generated)?
+    if wrote.is_empty() { os.line("the wire's files are current") } else { os.line("wrote ${std.text.join(wrote, ", ")}: commit them with the change") }
+    // what it breaks, now rather than in check
+    verdict(generated, OnDisk.read(root), masters(root)?, false)?
+}
+
+/// Each generated file: its path, what it should say, and what it says.
+priv fn each(generated: Generated, disk: OnDisk) -> Vec<(str, str, Option<str>)> {
+    [
+        (OPENAPI_PATH.clone(), generated.openapi.clone(), disk.openapi.clone()),
+        (REFERENCE_PATH.clone(), generated.reference.clone(), disk.reference.clone()),
+        (LOCK_PATH.clone(), generated.lock.clone(), disk.lock.clone()),
+        (TYPESCRIPT_PATH.clone(), generated.typescript.clone(), disk.typescript.clone()),
+    ]
+}
+
+/// Writes each generated file that differs, and wire.retired's header if
+/// there is none: the paths it wrote.
+pub fn write_files(root: str, generated: Generated) -> Vec<str> needs { task.All } fails { base.Oops } {
+    let disk = OnDisk.read(root)
+    let wrote: Vec<str> = []
+    for (path, text, was) in each(generated, disk) {
+        if was == .Some(text.clone()) { continue }
+        write_file(root, path, text)?
+        wrote.push(path.clone())
+    }
+    if disk.retired.is_none() {
+        write_file(root, RETIRED_PATH, RETIRED_HEADER)?
+        wrote.push(RETIRED_PATH.clone())
+    }
+    wrote
+}
+
+priv fn write_file(root: str, path: str, text: str) needs { task.All } fails { base.Oops } {
+    let at = paths.join(root, path)
+    sh.create_dir_all(base.must(paths.parent(at), "a file is in a directory")) catch { e => fail base.within(e, "make $path's directory") }
+    sh.write_text(at, text) catch { e => fail base.within(e, "write $path") }
+}
+
+/// That the files are what proto makes, and hold master's facts:
+/// `cargo xtask check`'s.
+pub fn holds(root: str) needs { task.All } fails { base.Oops } {
+    verdict(generate(root)?, OnDisk.read(root), masters(root)?, in_ci())?
+}
+
+/// The check, apart from where its inputs come from: each file is what
+/// proto makes, wire.retired is well formed and master's lines are still
+/// its first, and nothing master's lock holds is broken but what it names.
+/// With no master to read, CI refuses (as the schema lock does).
+pub fn verdict(generated: Generated, disk: OnDisk, held: Option<Base>, ci: bool) needs { task.All } fails { base.Oops } {
+    for (path, text, was) in each(generated, disk) {
+        match was {
+            .None => fail base.oops("$path is missing: run `cargo xtask wire` and commit it"),
+            .Some(was) => if was != text { fail base.oops("$path is not what crates/proto makes (edited by hand, or a type changed): run `cargo xtask wire` and commit it") },
+        }
+    }
+    let retired_text = disk.retired.clone() ?? fail base.oops("$RETIRED_PATH is missing: run `cargo xtask wire`")
+    let waived = retired(retired_text)?
+    let .Some(held) = held else {
+        if ci { fail base.oops("CI holds the wire lock to master's: name it in FRAGMENT_SCHEMA_BASE") }
+        os.line("(the wire lock is not held to master's: no fragment-rs/master or origin/master here)")
+        return
+    }
+    if !retired_text.starts_with(held.retired) {
+        fail base.oops("$RETIRED_PATH changes or drops lines ${held.at} holds: retirements are only ever appended")
+    }
+    let found = fragment.xtask.wire.lock.breaches(fragment.xtask.wire.lock.parse(held.lock)?, fragment.xtask.wire.lock.parse(generated.lock)?, waived)
+    if !found.is_empty() {
+        let listed: Vec<str> = seq.map(found, { b => "${b.fact}\n    ${b.why}" })
+        fail base.oops("the wire breaks what ${held.at} holds, for older clients ($LOCK_PATH):\n  ${std.text.join(listed, "\n  ")}\nKeep the old shape beside the new one, or, once the clients that use it are gone, retire the fact in $RETIRED_PATH: `retire <YYYY-MM-DD> <the line> # <why, and the client floor>`")
+    }
+}
+
+/// The refusal of wire.retired's line `n`.
+priv fn misread(n: u64, line: str, what: str) -> base.Oops {
+    base.oops("$RETIRED_PATH line $n: $what: ${base.quoted(line)}")
+}
+
+/// wire.retired's facts: each line `retire <YYYY-MM-DD> <fact> # <why>`.
+pub fn retired(text: str) -> sorted.Set<str> fails { base.Oops } {
+    let facts: sorted.Set<str> = sorted.Set.new()
+    let n = 0u64
+    for line in text.lines() {
+        n += 1
+        let line = base.trimmed_end(line)
+        if line.is_empty() || line.starts_with("#") { continue }
+        let rest = (try line.strip_prefix("retire ")).ok() ?? fail misread(n, line, "a line is `retire <date> <fact> # <why>`")
+        let (date, rest) = base.split_once(rest, " ") ?? fail misread(n, line, "no fact")
+        if !dated(date) { fail misread(n, line, "the date is YYYY-MM-DD") }
+        let (fact, why) = base.split_once(rest, " # ") ?? fail misread(n, line, "no `# why`")
+        if base.trimmed(why).is_empty() { fail misread(n, line, "no why") }
+        if base.trimmed(fact).is_empty() || fact.starts_with("#") { fail misread(n, line, "no fact") }
+        fragment.xtask.wire.lock.parse_fact(fact) catch { e => fail base.within(e, misread(n, line, "not one of the lock's facts").says) }
+        let _ = facts.insert(base.trimmed(fact))
+    }
+    facts
+}
+
+/// `YYYY-MM-DD`, its digits alone.
+priv fn dated(date: str) -> bool {
+    let b = std.bytes.of_str(date)
+    b.len() == 10 && seq.range(0, 10).all({ i => if i == 4 || i == 7 { b[i] == '-' } else { b[i] >= '0' && b[i] <= '9' } })
+}

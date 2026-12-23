@@ -1,0 +1,130 @@
+/// What the connector keeps, and the operations that read and change it.
+namespace simplex
+
+// Messages remembered, so one the door delivers again is taken once.
+const SEEN_MAX: i64 = 2000
+// A QR code's side, in modules, at most (version 40's).
+const QR_SIZE_MAX: i64 = 177
+
+fn start() needs { app.Host } fails { base.Oops } {
+    let _ = app.sql(kv.TABLE, [])?
+    let _ = app.sql("CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, n INTEGER NOT NULL)", [])?
+}
+
+@derive(app.Shape) struct Done { ok: bool }
+@derive(app.Shape) struct IsKept { kept: bool }
+@derive(app.Shape) struct State { connected: bool, invitation: std.json.Value, linked: std.json.Value, why: std.json.Value }
+
+/// Its owner's alone: whether its door was started, the invitation
+/// waiting for their SimpleX app, whom it linked, and why its last step
+/// failed.
+fn state(_: std.json.Value, _: app.Call) -> State needs { app.Host } fails { base.Oops } {
+    State { connected: kv.text("door")?.is_some(), invitation: kv.get("invitation")?, linked: kv.get("linked")?, why: kv.get("why")? }
+}
+
+@derive(app.Shape) struct Opened { door: str }
+
+/// Its owner's (its connect job's), never its agent's, a viewer here.
+fn connected(it: Opened, _: app.Call) -> Done needs { app.Host } fails { base.Oops } {
+    kv.put("door", it.door)?
+    kv.forget("why")?
+    Done { ok: true }
+}
+
+@derive(app.Shape) struct Failure { @app.Shape(omit_empty) n: Option<i64>, why: str, @app.Shape(omit_empty) code: Option<std.json.Value>, @app.Shape(omit_empty) step: Option<str> }
+@derive(app.Shape) struct Why { text: str, code: Option<str>, at: i64, step: Option<str> }
+
+/// Its owner's (its jobs'): why a step failed, and which (`connect`,
+/// `link` or `unlink`, the one a setup page tries again), until another
+/// is asked (`at`: which failure it is, one said again included).
+fn failed(it: Failure, _: app.Call) -> IsKept needs { app.Host } fails { base.Oops } {
+    if it.n.is_some() && kv.read<i64>("asked")? != it.n { return IsKept { kept: false } }
+    let code: Option<str> = match (it.code ?? std.json.Value.Null).as_str() { .Some(c) => .Some(app.cut(c, 40)), .None => .None }
+    // the steps a failure names, the one its setup page tries again
+    let step = it.step.clone()
+    if !seq.has(["connect", "link", "unlink"], step ?? "") { step = .None }
+    kv.put("why", Why { text: app.cut(it.why, 300), code, at: app.now(), step })?
+    IsKept { kept: true }
+}
+
+@derive(app.Shape) struct Asked { @app.Shape(omit_empty) unlink: Option<bool> }
+@derive(app.Shape) struct Number { n: i64 }
+
+/// Its owner's (its link and unlink jobs'), never its agent's, a viewer
+/// here: each link or unlink numbered, its invitation, its link and why
+/// a step failed let go; an unlink's number is one no link is kept under.
+fn asking(it: Asked, _: app.Call) -> Number needs { app.Host } fails { base.Oops } {
+    let n = (kv.read<i64>("asked")? ?? 0) + 1
+    kv.put("asked", n)?
+    if it.unlink == .Some(true) { kv.put("unlinking", n)? } else { kv.forget("unlinking")? }
+    for k in ["invitation", "linked", "why"] { kv.forget(k)? }
+    Number { n }
+}
+
+@derive(app.Shape) struct Drawn { size: Option<std.json.Value>, dark: Option<std.json.Value> }
+@derive(app.Shape) struct Qr { size: i64, dark: str }
+@derive(app.Shape) struct Invited { n: i64, link: str, @app.Shape(omit_empty) short: Option<str>, @app.Shape(omit_empty) qr: Option<std.json.Value> }
+@derive(app.Shape) struct Invitation { link: str, short: Option<str>, qr: Option<Qr>, at: i64 }
+
+/// An invitation's QR code as the door drew it, kept only whole: a square
+/// of modules, each a `1` or a `0` (images/simplex-door `Qr`).
+fn qr_of(qr: std.json.Value) -> Option<Qr> {
+    let x = js.at(qr, "size").as_f64() ?? return .None
+    if x != x.floor() || x < 21.0 || x > QR_SIZE_MAX.to_f64() { return .None }
+    let size = x.to_i64()
+    let dark = applib.word(qr, "dark") ?? return .None
+    if dark.len() != (size * size).to_u64() { return .None }
+    for c in std.bytes.of_str(dark) { if c != 48 && c != 49 { return .None } }
+    .Some(Qr { size, dark })
+}
+
+/// The invitation its link `n` found, kept only while no link or unlink
+/// was asked after it, with its QR code where the door drew it whole.
+fn invited(it: Invited, _: app.Call) -> IsKept needs { app.Host } fails { base.Oops } {
+    if kv.read<i64>("asked")? != .Some(it.n) { return IsKept { kept: false } }
+    let short = app.cut(it.short ?? "", 2000)
+    kv.put("invitation", Invitation { link: app.cut(it.link, 2000), short: if short.is_empty() { .None } else { .Some(short) }, qr: qr_of(it.qr ?? std.json.Value.Null), at: app.now() })?
+    IsKept { kept: true }
+}
+
+/// The newest link or unlink asked (`check`'s).
+fn current(_: std.json.Value, _: app.Call) -> Number needs { app.Host } fails { base.Oops } { Number { n: kv.read<i64>("asked")? ?? 0 } }
+
+@derive(app.Shape) struct Them { n: i64, name: str }
+@derive(app.Shape) struct Linked { name: str, at: i64 }
+
+/// Whom link `n`'s invitation linked (their SimpleX name), kept only
+/// while no link or unlink was asked after it, and never under an
+/// unlink's number (a `check` that read it while the door had yet to
+/// unlink); its invitation is used.
+fn linked(it: Them, _: app.Call) -> IsKept needs { app.Host } fails { base.Oops } {
+    if (kv.read<i64>("asked")? ?? 0) != it.n || kv.read<i64>("unlinking")? == .Some(it.n) { return IsKept { kept: false } }
+    kv.put("linked", Linked { name: app.cut(it.name, 200), at: app.now() })?
+    kv.forget("invitation")?
+    IsKept { kept: true }
+}
+
+@derive(app.Shape) struct Delivered { id: str, door: str, @app.Shape(omit_empty) own: Option<bool> }
+@derive(app.Shape) struct Seen { fresh: bool, @app.Shape(omit_empty) unknown: Option<bool> = .None, @app.Shape(omit_empty) other: Option<bool> = .None }
+
+/// A SimpleX message taken once, from its own door alone (a door an
+/// earlier life of its name made is another's): the door may deliver one
+/// again (an answer from the inbox lost; its runner restored from an
+/// older save).
+fn seen(it: Delivered, _: app.Call) -> Seen needs { app.Host } fails { base.Oops } {
+    // none recorded yet: its connect under way (`unknown`, which `intake`
+    // settles by asking which door its own fetch reaches, then says so:
+    // `own`, recorded here, as its connect's `connected` would)
+    let mine = match kv.read<str>("door")? {
+        .Some(d) => d.clone(),
+        .None => {
+            if it.own != .Some(true) { return Seen { fresh: false, unknown: .Some(true) } }
+            kv.put("door", it.door)?
+            it.door.clone()
+        }
+    }
+    if it.door != mine { return Seen { fresh: false, other: .Some(true) } }
+    let fresh = app.sql("INSERT INTO seen (id, n) VALUES (?, (SELECT coalesce(max(n), 0) + 1 FROM seen)) ON CONFLICT DO NOTHING RETURNING n", [app.of(it.id)])?.len()? == 1
+    let _ = app.sql("DELETE FROM seen WHERE n < (SELECT max(n) FROM seen) - ?", [app.of(SEEN_MAX)])?
+    Seen { fresh }
+}

@@ -1,0 +1,713 @@
+/// A computer's calls from inside the platform as types (`routed::Call`):
+/// each call's route, its body, and its answer, defined once. The other
+/// objects, the router's levers and the computer's own egress ask with them
+/// (`computer::call`), and the computer decodes the same body and answers
+/// the same type (`ComputerCell::route`), so the two ends agree at compile
+/// time, as a fragment's calls (fragment/calls.rs) and a person's list's do.
+///
+/// Every call's path is `/computer/…`, and it carries `INTERNAL_HEADER`
+/// (set by `routed::internal_request`), which the router never passes: a
+/// request without it is the owner's API, a port's or a keepalive's, and is
+/// never decoded as one of these.
+///
+/// entry.mjs reports two of them itself (`Exited`, `Tab`), naming the same
+/// paths through `routed::InternalRoute`; JavaScript cannot share these
+/// types, so their fields keep its names, and the e2e's computers section
+/// holds the two ends together. What reaches a computer's guest (its view,
+/// a relay's lease) keeps its JSON, as its bridge reads it.
+///
+/// An answer that is a computer's view is `ComputerView`. A caller that
+/// reads only a field or two of it reads a narrow type of its own
+/// (`routed::call_as`), so no decoder of the whole view comes into the cell.
+namespace fragment.cell.computer.calls
+
+/// An answer that says only that it was done: `{}`.
+@derive(std.Json, shape.Serde)
+pub struct Done {}
+
+/// An answer that says only that it was done, as entry.mjs's reports and
+/// a relay's close have always been answered: `{"ok": true}`.
+@derive(std.Json, shape.Serde)
+pub struct Noted {
+    pub ok: bool,
+}
+
+/// Its owner's view (the shell, as it opens, through `GET
+/// /api/computers/{id}`; the operators' person page; an export; a test
+/// fleet's lever): a deploy since its last look is news.
+@derive(std.Json, shape.Serde)
+pub struct View {}
+
+pub const View.PATH: str = "/computer/view"
+impl fragment.cell.routed.Call<fragment.proto.computer.ComputerView> for View {
+    fn path(_c: Self) -> str { View.PATH }
+}
+
+/// Whose a computer is, as its view names it: what an export and a test
+/// fleet's lever read of it (`routed::call_as`).
+@derive(std.Json, shape.Serde)
+pub struct ViewOwner {
+    pub owner: str,
+}
+
+/// An operator's view of the images it runs (orgs.rs, the person page):
+/// the whole references of the one it runs and of the one its next start
+/// runs, which a promotion copies (docs/computers.md, "Preview and
+/// production"). Its owner's view names their versions alone.
+@derive(std.Json, shape.Serde)
+pub struct References {}
+
+/// `running` is none unless it is awake or going to sleep; `next` is none
+/// on the deployment's own image.
+@derive(std.Json, shape.Serde)
+pub struct ImageReferences {
+    pub running: Option<str>,
+    pub next: Option<str>,
+}
+
+pub const References.PATH: str = "/computer/references"
+impl fragment.cell.routed.Call<ImageReferences> for References {
+    fn path(_c: Self) -> str { References.PATH }
+}
+
+/// A wipe of its owner (wipe.rs; docs/api.md, Operators): marked wiped
+/// before anything else, its container destroyed, and its saves and its
+/// disk's objects deleted a page at a time. A wiped computer answers it
+/// too, and one that refuses its schema.
+@derive(std.Json, shape.Serde)
+pub struct Wipe {}
+
+/// What one call of a wipe did. `more`: objects are left, or put lately
+/// (call again, after `settle_ms`).
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Wiped {
+    pub destroyed: bool,
+    pub records: u64,
+    pub objects: u64,
+    pub more: bool,
+    pub settle_ms: i64,
+}
+
+pub const Wipe.PATH: str = "/computer/wipe"
+impl fragment.cell.routed.Call<Wiped> for Wipe {
+    fn path(_c: Self) -> str { Wipe.PATH }
+}
+
+/// A wipe's look at what a computer still holds (wipe.rs `found`), before
+/// and after: a page of its saves' objects and one of its disk's.
+@derive(std.Json, shape.Serde)
+pub struct WipeView {}
+
+pub const WipeView.PATH: str = "/computer/wipe-view"
+impl fragment.cell.routed.Call<std.json.Value> for WipeView {
+    fn path(_c: Self) -> str { WipeView.PATH }
+}
+
+/// The agents it runs, by identity, for its owner's list of their
+/// computers (computer.rs `theirs`): none made, or another's, 404.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct AgentsRun {
+    pub owner: str,
+}
+
+/// Its agents' identities, the first added first (at most its
+/// `AGENTS_MAX`).
+@derive(std.Json, shape.Serde)
+pub struct Running {
+    pub agents: Vec<str>,
+}
+
+pub const AgentsRun.PATH: str = "/computer/agents"
+impl fragment.cell.routed.Call<Running> for AgentsRun {
+    fn path(_c: Self) -> str { AgentsRun.PATH }
+}
+
+/// Its owner's export (export.rs) asks for the save it copies: the newest
+/// that restores, and the newest set aside beside it.
+@derive(shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Export {
+    pub owner: str,
+    /// When its export began: a disk's save from before it is not its
+    /// export's.
+    @shape.Serde(default: true)
+    pub since: Option<i64>,
+    /// Whether a disk asleep is woken for its save (its export's last look,
+    /// past its wait, wakes nothing, and drops the ask: `Event::ExportDropped`).
+    @shape.Serde(yes: true)
+    pub wake: bool,
+}
+
+impl std.Json for Export {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("owner", x.owner)
+        o.field("since", x.since)
+        o.field("wake", x.wake)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Export.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Export {
+            owner: f.need("owner")?,
+            since: f.or("since", std.Default.default())?,
+            wake: f.or("wake", woken())?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Export")
+    }
+}
+
+priv fn woken() -> bool {
+    true
+}
+
+pub const Export.PATH: str = "/computer/export"
+impl fragment.cell.routed.Call<std.json.Value> for Export {
+    fn path(_c: Self) -> str { Export.PATH }
+}
+
+/// A range of one of that save's records, for the same export.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct ExportRead {
+    pub owner: str,
+    pub record: str,
+    pub offset: u64,
+    pub length: u64,
+}
+
+pub const ExportRead.PATH: str = "/computer/export-read"
+impl fragment.cell.routed.Call<worker.Response> for ExportRead {
+    fn path(_c: Self) -> str { ExportRead.PATH }
+}
+
+/// Work for its guest (a record on a subscribed channel, an agent's join:
+/// deliveries.rs, runs_on.rs), or another reason it wakes.
+@derive(std.Json, shape.Serde)
+pub struct WakeUp {
+    pub why: fragment.core.computer.lifecycle.event.Wake,
+    /// When the record (or the join's notice) that brings it was posted.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub at: Option<i64>,
+    /// A record's: the frame its guest's notices socket is sent (`GET
+    /// /api/computer/notices`), `{"type":"posted", agent, fragment,
+    /// channel, seq}` as the fragment wrote it (deliveries.rs `wake`),
+    /// passed on as it is. None from a release before it.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub notice: Option<str>,
+}
+
+pub const WakeUp.PATH: str = "/computer/wake"
+impl fragment.cell.routed.Call<fragment.proto.computer.ComputerView> for WakeUp {
+    fn path(_c: Self) -> str { WakeUp.PATH }
+}
+
+/// Its guest's import read its move's stage (`egress_api`): held while it
+/// runs, nothing otherwise (`Event::Worked`).
+@derive(std.Json, shape.Serde)
+pub struct Worked {}
+
+pub const Worked.PATH: str = "/computer/worked"
+impl fragment.cell.routed.Call<Done> for Worked {
+    fn path(_c: Self) -> str { Worked.PATH }
+}
+
+/// What its guest reads of it changed where it is not kept (an agent's
+/// `agent.json`, its owner's Vault or connections): its guest is told to
+/// read its view again (`ComputerCell::view_changed`). With `connections`,
+/// the states it kept of its owner's connections are forgotten first, and
+/// read again from where they are kept as its guest reads.
+@derive(std.Json, shape.Serde)
+pub struct ViewChanged {
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub connections: bool,
+}
+
+pub const ViewChanged.PATH: str = "/computer/view-changed"
+impl fragment.cell.routed.Call<Done> for ViewChanged {
+    fn path(_c: Self) -> str { ViewChanged.PATH }
+}
+
+/// One of its agents asks it to stay awake for a job its turns leave
+/// running (FIN-1198; `egress_api`'s `/api/computer/awake`), its ask checked
+/// (`awake_ask_refused`): a hold it keeps, or a 409 why not.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Awake {
+    pub agent: str,
+    pub reason: str,
+    pub for_ms: i64,
+}
+
+pub const Awake.PATH: str = "/computer/awake"
+impl fragment.cell.routed.Call<fragment.proto.computer.AwakeHeld> for Awake {
+    fn path(_c: Self) -> str { Awake.PATH }
+}
+
+pub const fragment.proto.computer.AwakeStop.PATH: str = "/computer/awake-end"
+impl fragment.cell.routed.Call<fragment.proto.computer.AwakeHeld> for fragment.proto.computer.AwakeStop {
+    fn path(_c: Self) -> str { fragment.proto.computer.AwakeStop.PATH }
+}
+
+/// Its owner's seat, as the registry pushes it (registry/orgs.rs).
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct AlwaysOn {
+    pub on: bool,
+}
+
+pub const AlwaysOn.PATH: str = "/computer/always-on"
+impl fragment.cell.routed.Call<fragment.proto.computer.ComputerView> for AlwaysOn {
+    fn path(_c: Self) -> str { AlwaysOn.PATH }
+}
+
+/// The operators' SimpleX move of one of its agents (simplex_move.rs): its
+/// record read (`read`), moved on from step `from` (`set`, with the fields
+/// of `record` it keeps, and a `go`'s own `claim`), or forgotten
+/// (`forget`).
+@derive(std.Json, shape.Serde)
+pub struct SimplexMoves {
+    pub op: str,
+    pub agent: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub from: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub claim: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub record: Option<std.json.Value>,
+}
+
+pub const SimplexMoves.PATH: str = "/computer/simplex-moves"
+impl fragment.cell.routed.Call<std.json.Value> for SimplexMoves {
+    fn path(_c: Self) -> str { SimplexMoves.PATH }
+}
+
+/// The operators' SimpleX handover or way back at its bridge
+/// (simplex_move.rs): no JSON call, its body a stream and its asks
+/// headers (`routed::internal_stream`), its bridge's answer passed on.
+pub const SIMPLEX_HAND: str = "/computer/simplex-hand"
+
+/// An operator's pin (orgs.rs); its owner's is `PUT …/image`.
+@derive(std.Json, shape.Serde)
+pub struct Pin {
+    pub image: str,
+}
+
+pub const Pin.PATH: str = "/computer/pin"
+impl fragment.cell.routed.Call<fragment.proto.computer.ComputerView> for Pin {
+    fn path(_c: Self) -> str { Pin.PATH }
+}
+
+/// An operator's start from a save it keeps (orgs.rs; docs/api.md,
+/// Operators): the number of the save, as its view lists it.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct StartFrom {
+    pub save: u64,
+}
+
+pub const StartFrom.PATH: str = "/computer/start-from"
+impl fragment.cell.routed.Call<fragment.proto.computer.ComputerView> for StartFrom {
+    fn path(_c: Self) -> str { StartFrom.PATH }
+}
+
+/// The agent fragment it runs no more, and, from that fragment's ended
+/// life (ended.rs), its agent: only that life's row goes, never one a life
+/// made again under the name was assigned.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Unassign {
+    pub fragment: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub identity: Option<str>,
+}
+
+pub const Unassign.PATH: str = "/computer/unassign"
+impl fragment.cell.routed.Call<fragment.proto.computer.ComputerView> for Unassign {
+    fn path(_c: Self) -> str { Unassign.PATH }
+}
+
+/// The placeholders a request of its guest's to `host` carries, each its
+/// provider and tag (`egress_swap` planned them): their credentials.
+@derive(std.Json, shape.Serde)
+pub struct Credentials {
+    pub host: str,
+    pub placeholders: Vec<Asked>,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Asked {
+    pub provider: str,
+    pub tag: str,
+    /// A connection's placeholder (`fcx_`), not a key's (`fck_`): a Vault's
+    /// secret may share a connection's name (`Catalog::named`).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub connection: bool,
+}
+
+/// The agent the placeholders name, its owner and identity, and each
+/// credential found.
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Found {
+    pub agent: str,
+    pub owner: str,
+    pub identity: str,
+    pub secrets: Vec<Secret>,
+    /// Whether what it was lent covers its owner's accounts.
+    pub accounts: bool,
+    /// How long it waited on the agent's fragment for what it may use, and
+    /// on its person's Vault for their own keys.
+    pub grants_ms: Option<i64>,
+    pub own_ms: Option<i64>,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Secret {
+    pub provider: str,
+    pub tag: str,
+    pub connection: bool,
+    pub secret: str,
+}
+
+pub const Credentials.PATH: str = "/computer/credentials"
+impl fragment.cell.routed.Call<Found> for Credentials {
+    fn path(_c: Self) -> str { Credentials.PATH }
+}
+
+/// A call on operator keys going now (`egress_swap`): its providers'
+/// calls this hour, counted.
+@derive(std.Json, shape.Serde)
+pub struct Called {
+    pub providers: Vec<str>,
+}
+
+pub const Called.PATH: str = "/computer/called"
+impl fragment.cell.routed.Call<Done> for Called {
+    fn path(_c: Self) -> str { Called.PATH }
+}
+
+/// The sign-in `nonce` names, begun here before the move (M16) and back
+/// from `provider`, finished (once): its verifier (vault.rs `signed_in`).
+@derive(std.Json, shape.Serde)
+pub struct SignedIn {
+    pub provider: str,
+    pub nonce: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Verifier {
+    pub verifier: str,
+}
+
+pub const SignedIn.PATH: str = "/computer/signed-in"
+impl fragment.cell.routed.Call<Verifier> for SignedIn {
+    fn path(_c: Self) -> str { SignedIn.PATH }
+}
+
+/// The owner's connections' states, as their own read of them just found
+/// (kept for the guest's next read: connections.rs); what it kept before
+/// the move goes to their Vault first.
+@derive(std.Json, shape.Serde)
+pub struct OwnKeys {
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub connections: Option<sorted.Map<str, fragment.proto.computer.ProviderState>>,
+    /// With them, the accounts at each connection that takes several.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub accounts: Option<sorted.Map<str, Vec<fragment.core.connection_accounts.Held>>>,
+}
+
+/// The providers of its owner's own keys it kept before the move (M16)
+/// and could not hand to their Vault, still owed.
+@derive(std.Json, shape.Serde)
+pub struct Owed {
+    pub providers: Vec<str>,
+}
+
+pub const OwnKeys.PATH: str = "/computer/own-keys"
+impl fragment.cell.routed.Call<Owed> for OwnKeys {
+    fn path(_c: Self) -> str { OwnKeys.PATH }
+}
+
+/// A ticket its owner minted for a port (`POST …/ports/{port}/ticket`),
+/// redeemed on its origin (`/__ticket`): once, and gone.
+@derive(std.Json, shape.Serde)
+pub struct Redeem {
+    pub ticket: str,
+}
+
+/// The origin's session the ticket became, the port it was for, and how
+/// long its cookie lives.
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Redeemed {
+    pub session: str,
+    pub port: u16,
+    pub max_age_s: i64,
+}
+
+pub const Redeem.PATH: str = "/computer/redeem"
+impl fragment.cell.routed.Call<Redeemed> for Redeem {
+    fn path(_c: Self) -> str { Redeem.PATH }
+}
+
+/// Its guest's read of its own view (`GET /api/computer`): its bridge said
+/// whether its image does SimpleX.
+@derive(std.Json, shape.Serde)
+pub struct Guest {
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub simplex: bool,
+    /// A disk's boot's numbers (`DiskFacts`'s), with its first read.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub disk: GuestDisk,
+    /// The life a disk start's guest is (its route's: `ComputerEgress::handle`).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub epoch: Option<u64>,
+    /// What its guest says of reaching what its agents need (FIN-1108):
+    /// its owner is told (`fragment_core::computer::reach`).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub reach: fragment.core.computer.reach.Heard,
+}
+
+/// What a disk's boot says its mount did.
+@derive(std.Json, Default, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct GuestDisk {
+    pub mount_ms: Option<u64>,
+    pub misses: Option<u64>,
+    pub refetches: Option<u64>,
+}
+
+pub const Guest.PATH: str = "/computer/guest"
+impl fragment.cell.routed.Call<fragment.proto.computer.ComputerView> for Guest {
+    fn path(_c: Self) -> str { Guest.PATH }
+}
+
+/// A place for one more XFTP relay of its guest's (fragment_core::relay),
+/// or why not: the host it is for, and its port.
+@derive(std.Json, shape.Serde)
+pub struct RelayOpen {
+    pub host: str,
+    pub port: u16,
+}
+
+/// Its lease, and what it may carry: reserved against the day's budget.
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Lease {
+    pub lease: str,
+    pub bytes_max: u64,
+    pub ms_max: i64,
+}
+
+pub const RelayOpen.PATH: str = "/computer/relay-open"
+impl fragment.cell.routed.Call<Lease> for RelayOpen {
+    fn path(_c: Self) -> str { RelayOpen.PATH }
+}
+
+/// A relay's lease ended, and what it carried.
+@derive(std.Json, shape.Serde)
+pub struct RelayClose {
+    pub lease: str,
+    pub bytes: u64,
+}
+
+pub const RelayClose.PATH: str = "/computer/relay-close"
+impl fragment.cell.routed.Call<Noted> for RelayClose {
+    fn path(_c: Self) -> str { RelayClose.PATH }
+}
+
+/// Why a disk's boot found its head would not mount (from its disk's route,
+/// cell/fpac.mjs: the life its start handed it, and that head; `blank`, its
+/// device was blank: nothing of it ever shipped).
+@derive(std.Json, shape.Serde)
+pub struct DiskUnusable {
+    pub epoch: u64,
+    pub head: Option<str>,
+    pub why: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub blank: bool,
+    /// its device opened, but its filesystem would not mount
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub unmountable: bool,
+}
+
+/// Whether it was the life that runs, and so taken.
+@derive(std.Json, shape.Serde)
+pub struct Taken {
+    pub taken: bool,
+}
+
+pub const DiskUnusable.PATH: str = "/computer/disk-unusable"
+impl fragment.cell.routed.Call<Taken> for DiskUnusable {
+    fn path(_c: Self) -> str { DiskUnusable.PATH }
+}
+
+/// A head the life `epoch` of its disk posts (cell/fpac.mjs, `POST /head`).
+@derive(std.Json, shape.Serde)
+pub struct DiskHead {
+    pub epoch: u64,
+    pub line: str,
+}
+
+pub const DiskHead.PATH: str = "/computer/disk-head"
+impl fragment.cell.routed.Call<std.json.Value> for DiskHead {
+    fn path(_c: Self) -> str { DiskHead.PATH }
+}
+
+/// The runtime's own report that start `generation`'s container exited
+/// (entry.mjs; a test fleet's lever sends it as it does), and `why` when
+/// the runtime said (its `monitor()`'s rejection: a start it refused).
+@derive(std.Json, shape.Serde)
+pub struct Exited {
+    pub generation: u64,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub why: Option<str>,
+}
+
+pub const Exited.PATH: str = "/computer/exited"
+impl fragment.cell.routed.Call<Noted> for Exited {
+    fn path(_c: Self) -> str { Exited.PATH }
+}
+
+/// A port tab opened, closed, or used (entry.mjs, `port`; `used`: its page
+/// spoke, told `TAB_USED_EVERY_MS` apart at most; on a close, a use not
+/// told before it). entry.mjs alone sends it, and the object alone reads
+/// it: the cell's build has no use for it.
+@derive(std.Json, shape.Serde)
+pub struct Tab {
+    pub open: bool,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub used: bool,
+}
+
+pub const Tab.PATH: str = "/computer/tab"
+impl fragment.cell.routed.Call<Noted> for Tab {
+    fn path(_c: Self) -> str { Tab.PATH }
+}
+
+/// A test fleet's lever on it (`POST /api/test/computer`; levers.rs):
+/// `times` is `fail-saves`' and `damage-restores`', `on` is `always-on`'s
+/// and `hold-saves`', `ms` is `hang-backups`' and `alive-check`'s, `freeze`
+/// is `alive-check`'s, `total` and `free` are `disk`'s.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Lever {
+    pub op: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub times: Option<u32>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub on: Option<bool>,
+    /// `hang-backups`' bound, `alive-check`'s, `slow-tell`'s,
+    /// `slow-snapshot`'s and `snapshot-bound`'s.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub ms: Option<u32>,
+    /// `alive-check`'s: its start's guest stopped as it starts.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub freeze: Option<bool>,
+    /// `legacy-grants`': the agent fragment whose row it reads or writes.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub agent: Option<str>,
+    /// `legacy-grants`': the row it makes owed, as step 6 keeps it:
+    /// `connections` as stored, `accounts` provider → id. `legacy-uses`':
+    /// the month's rows it makes owed, as step 7 keeps them.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub row: Option<std.json.Value>,
+    /// `legacy-own-key`'s and `legacy-sign-in`'s: an own key's provider.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub provider: Option<str>,
+    /// `legacy-own-key`'s: the key it keeps, as a release before the move
+    /// kept one.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub key: Option<str>,
+    /// `legacy-uses`': the month (`YYYY-MM`) it makes owed.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub month: Option<str>,
+    /// `damage`'s: its bridge's path whose next `times` answers through
+    /// its port come damaged on their way (FIN-775).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub path: Option<str>,
+    /// `disk`'s read: its size and what is free, in bytes, and what its
+    /// `/data` restores to (none: a start's read, which keeps the last).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub total: Option<u64>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub free: Option<u64>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub data: Option<u64>,
+    /// `fail-restore`'s: the number of the save whose restores fail;
+    /// `damage-stored`'s: the save whose copy in R2 it damages.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub save: Option<u64>,
+    /// `fpac-head`'s: the head its disk takes as its newest, as a life that
+    /// posted one that will not open would leave it.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub head: Option<str>,
+    /// `fpac-objects`': the life whose objects it lists.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub epoch: Option<u64>,
+    /// `fpac-move-fail`'s: the step its next move fails at.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub step: Option<str>,
+}
+
+pub const Lever.PATH: str = "/computer/test"
+impl fragment.cell.routed.Call<std.json.Value> for Lever {
+    fn path(_c: Self) -> str { Lever.PATH }
+}

@@ -1,0 +1,370 @@
+/// What `shape.Reader` reads that holds nothing else: texts, numbers, yes or
+/// no, and any value at all.
+namespace shape
+
+/// A number as serde_json reads it: a whole one while it fits, or a double
+/// (`-0` too).
+enum Number { Whole { minus: bool, digits: u64 }, Double { value: f64 } }
+
+/// How serde names it: ``integer `5` ``, ``floating point `1.5` ``.
+fn Number.named(n: Number) -> str {
+    match n {
+        .Whole { minus, digits } => "integer `${if minus { "-" } else { "" }}$digits`",
+        .Double { value } => "floating point `${std.json.encode(value)}`",
+    }
+}
+
+/// The text at `node`, its escapes read. Half a surrogate pair in it, or
+/// bytes that are no UTF-8, are told.
+@inline(never)
+fn Reader.words(mut r: Reader, node: u32) -> str {
+    let b = base.bytes(r.text)
+    let from = r.start_of(node) + 1
+    let at = std.json.find_escape(b, from)
+    if at >= b.len() { return "" } // cut off, and told
+    if !r.bad.is_empty() { r.told_bytes(from, node) }
+    if b[at] == '"' { return r.text[from..at].clone() }
+    if half_pair(b, at) is .Some(stop) {
+        // where the text ends right after it, serde_json has not seen that yet
+        let ends = r.fault is .Some(f) && f.seen == r.order(stop.seen)
+        if ends || r.first(stop.seen) { r.blame(stop.seen, .Some(stop.place), stop.says) }
+        return ""
+    }
+    let it = from - 1
+    std.json.get_str(b, mut it) catch { _ => "" }
+}
+
+/// `invalid unicode code point`, at the first bad byte of the text.
+fn Reader.told_bytes(mut r: Reader, from: u64, node: u32) {
+    let end = r.end_of(node)
+    for i in 0..r.bad.len() {
+        let at = r.bad[i].to_u64()
+        if at >= from && at < end {
+            if r.first(end) { r.blame(end, .Some(at + 1), "invalid unicode code point") }
+            return
+        }
+    }
+}
+
+/// The first `\u` from the escape at `from` on that is half a pair without
+/// its other half. What is no string to its end was told by `scan`.
+fn half_pair(b: [u8], from: u64) -> Option<Stop> {
+    let at = from
+    loop {
+        at = std.json.find_escape(b, at)
+        if at + 1 >= b.len() || b[at] != '\\' { return .None }
+        at += 2
+        if b[at - 1] != 'u' { continue }
+        if at + 4 > b.len() { return .None }
+        let n = hex4(b, at) ?? 0
+        at += 4
+        if n >= 0xDC00 && n <= 0xDFFF { return .Some(at_last("lone leading surrogate in hex escape", at)) }
+        if n < 0xD800 || n > 0xDBFF { continue }
+        // the second half of a pair must follow
+        if at + 1 >= b.len() && (at >= b.len() || b[at] == '\\') { return .None }
+        if b[at] != '\\' { return .Some(cut_pair(at)) }
+        if b[at + 1] != 'u' { return .Some(cut_pair(at + 1)) }
+        at += 6
+        if at > b.len() { return .None }
+        let .Some(second) = hex4(b, at - 4) else { return .None }
+        if second < 0xDC00 || second > 0xDFFF { return .Some(at_last("lone leading surrogate in hex escape", at)) }
+    }
+}
+
+/// The byte at `at` is no second half's.
+fn cut_pair(at: u64) -> Stop { Stop { says: "unexpected end of hex escape", seen: at, place: at + 1, peeked: false } }
+
+/// The number at `node`; none, told, where no double holds it.
+@inline(never)
+fn Reader.number(mut r: Reader, node: u32) -> Option<Number> {
+    let from = r.start_of(node)
+    let end = r.end_of(node)
+    if end > r.text.len() { return .None } // cut off, and told
+    let b = base.bytes(r.text)
+    let n = number_of(b[from..end], r.lineless)
+    if n is .None && r.first(end) { r.blame(end, .Some(end), "number out of range") }
+    n
+}
+
+/// The number these bytes are, which `number_end` has passed. One of a
+/// `Value` is a double already, written as short as it can be: `nearest`.
+@inline(never)
+fn number_of(b: [u8], nearest: bool) -> Option<Number> {
+    let minus = b[0] == '-'
+    let from = if minus { 1u64 } else { 0u64 }
+    let (digits, i) = (0u64, from)
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' && js.fits(digits, b[i]) {
+        digits = digits * 10 + (b[i] - '0').to_u64()
+        i += 1
+    }
+    if i == b.len() && (!minus || digits > 0 && digits <= 9_223_372_036_854_775_808) { return .Some(Number.Whole { minus, digits }) }
+    if nearest { return .Some(Number.Double { value: std.num.parse_f64(std.text.from_utf8_slice(b) catch { _ => "" }) catch { _ => 0.0 } }) }
+    let p = js.parts(b, from)?
+    let x = js.double(p.0, p.1)?
+    .Some(Number.Double { value: if minus { -x } else { x } })
+}
+
+/// Reads a text.
+@inline(never)
+pub fn Reader.str(mut r: Reader) -> str {
+    let node = r.take()
+    if node == NOWHERE { return "" }
+    if r.text.byte(r.start_of(node)) != '"' {
+        r.wrong(node, "a string")
+        return ""
+    }
+    r.words(node)
+}
+
+/// Reads yes or no.
+@inline(never)
+pub fn Reader.bool(mut r: Reader) -> bool {
+    let node = r.take()
+    if node == NOWHERE { return false }
+    let c = r.text.byte(r.start_of(node))
+    if c != 't' && c != 'f' { r.wrong(node, "a boolean") }
+    c == 't'
+}
+
+/// Reads a null: Rust's `()`.
+@inline(never)
+pub fn Reader.unit(mut r: Reader) {
+    let node = r.take()
+    if node != NOWHERE && r.text.byte(r.start_of(node)) != 'n' { r.wrong(node, "unit") }
+}
+
+/// Reads a whole number, `most` at the most; `name` is its type's.
+@inline(never)
+pub fn Reader.unsigned(mut r: Reader, most: u64, name: str) -> u64 {
+    match r.whole_number(name) {
+        .Some((false, n)) if n <= most => n,
+        .Some((minus, n)) => {
+            r.past(minus, n, name)
+            0
+        }
+        .None => 0,
+    }
+}
+
+/// Reads a whole number between `-most - 1` and `most`.
+@inline(never)
+pub fn Reader.signed(mut r: Reader, most: u64, name: str) -> i64 {
+    match r.whole_number(name) {
+        .Some((false, n)) if n <= most => n.to_i64(),
+        .Some((true, n)) if n <= most + 1 => if n == 0 { 0 } else { -(n - 1).to_i64() - 1 },
+        .Some((minus, n)) => {
+            r.past(minus, n, name)
+            0
+        }
+        .None => 0,
+    }
+}
+
+/// A whole number's sign and digits.
+fn Reader.whole_number(mut r: Reader, name: str) -> Option<(bool, u64)> {
+    let node = r.take()
+    if node == NOWHERE { return .None }
+    let c = r.text.byte(r.start_of(node))
+    if c == '-' || c >= '0' && c <= '9' {
+        match r.number(node)? {
+            .Whole { minus, digits } => return .Some((minus, digits)),
+            .Double { .. } => {}
+        }
+    }
+    r.wrong(node, name)
+    .None
+}
+
+/// A whole number that is none of its type's.
+fn Reader.past(mut r: Reader, minus: bool, n: u64, name: str) {
+    let end = r.end_of(r.last)
+    if r.first(end) { r.blame(end, .Some(end), "invalid value: ${Number.named(Number.Whole { minus, digits: n })}, expected $name") }
+}
+
+/// Reads a double.
+@inline(never)
+pub fn Reader.double(mut r: Reader, name: str) -> f64 {
+    let node = r.take()
+    if node == NOWHERE { return 0.0 }
+    let c = r.text.byte(r.start_of(node))
+    if c != '-' && !(c >= '0' && c <= '9') {
+        r.wrong(node, name)
+        return 0.0
+    }
+    match r.number(node) {
+        .Some(.Double { value }) => value,
+        .Some(.Whole { minus, digits }) => if minus { -digits.to_f64() } else { digits.to_f64() },
+        .None => 0.0,
+    }
+}
+
+/// Reads one value of any kind as its text, blanks and all: `RawValue`. Of
+/// a kept value it is as a `Value` would write it (serde has no text then:
+/// the Rust reads such a one through a `Value`).
+@inline(never)
+pub fn Reader.raw(mut r: Reader) -> str {
+    if r.kept.until > 0 { return r.value().encode() }
+    let node = r.take()
+    if node == NOWHERE { return "" }
+    let (from, end) = (r.start_of(node), r.end_of(node))
+    if end > r.text.len() { return "" } // cut off, and told
+    if !r.bad.is_empty() { r.told_bytes(from, node) }
+    if r.own_key(node) is .Some(at) && r.first(end) {
+        let b = base.bytes(r.text)
+        r.tell(end, "unsupported nesting of RawValue${line_of(b[from..at + 1])}")
+    }
+    r.text[from..end].clone()
+}
+
+/// The key by which serde_json knows a `RawValue` where it could be any
+/// value. As an object's first key it says more than its name: a `Value`
+/// is read from its text, and nothing with one in it is kept as it is.
+const OWN_KEY: str = "$$serde_json::private::RawValue"
+
+/// Where, in the value at `node`, an object has `OWN_KEY` first.
+@inline(never)
+fn Reader.own_key(r: Reader, node: u32) -> Option<u64> {
+    for i in node..r.nodes.next[node.to_u64()] {
+        if r.text.byte(r.start_of(i)) == '{' && r.first_is_own(i) is .Some(at) { return .Some(at) }
+    }
+    .None
+}
+
+/// Where the first key of the object at `node` is, if it is `OWN_KEY`.
+/// (Apart from `any_object`, whose frame stands 127 times on the stack.)
+@inline(never)
+fn Reader.first_is_own(r: Reader, node: u32) -> Option<u64> {
+    if r.nodes.next[node.to_u64()] == node + 1 { return .None }
+    let b = base.bytes(r.text)
+    let at = r.start_of(node + 1)
+    if at + 1 >= b.len() || b[at + 1] != '$' && b[at + 1] != '\\' { return .None }
+    let after = at
+    if (try std.json.get_str(b, mut after)) is .Ok(name) && name == OWN_KEY { return .Some(at) }
+    .None
+}
+
+/// Reads any value, as serde_json's `Value` holds it: an object's keys in
+/// order and each there once, a number settled (`js.settled`).
+@inline(never)
+pub fn Reader.value(mut r: Reader) -> std.json.Value {
+    let node = r.take()
+    if node == NOWHERE { return .Null }
+    let depth = r.frames[r.frames.len() - 1].depth
+    r.any(node, depth)
+}
+
+fn Reader.any(mut r: Reader, node: u32, depth: u64) -> std.json.Value {
+    if node.to_u64() >= r.nodes.at.len() || !r.first(r.start_of(node)) { return .Null }
+    match r.text.byte(r.start_of(node)) {
+        '"' => .Str { value: r.words(node) },
+        't' => .Bool { value: true },
+        'f' => .Bool { value: false },
+        'n' => .Null,
+        '[' => r.any_list(node, depth + 1),
+        '{' => if r.first_is_own(node) is .Some(_) && !r.plain { r.any_own(node, depth + 1) } else { r.any_object(node, depth + 1) },
+        _ => match r.number(node) {
+            .Some(n) => .Number { value: std.json.Number { text: n.text() } },
+            .None => .Null,
+        },
+    }
+}
+
+/// How serde_json writes it again.
+fn Number.text(n: Number) -> str {
+    match n {
+        .Whole { minus, digits } => "${if minus { "-" } else { "" }}$digits",
+        .Double { value } => std.json.encode(value),
+    }
+}
+
+@inline(never)
+fn Reader.at_depth(mut r: Reader, node: u32, depth: u64) -> bool {
+    let at = r.start_of(node)
+    if r.is_settled() || depth < DEPTH { return true }
+    if r.first(at) { r.blame(at, .Some(at + 1), "recursion limit exceeded") }
+    false
+}
+
+fn Reader.any_list(mut r: Reader, node: u32, depth: u64) -> std.json.Value {
+    let all: Vec<std.json.Value> = []
+    if !r.at_depth(node, depth) { return .Null }
+    let (item, end) = (node + 1, r.nodes.next[node.to_u64()])
+    while item < end {
+        all.push(r.any(item, depth))
+        item = r.nodes.next[item.to_u64()]
+    }
+    js.list(all)
+}
+
+fn Reader.any_object(mut r: Reader, node: u32, depth: u64) -> std.json.Value {
+    if !r.at_depth(node, depth) { return .Null }
+    let all: Vec<(str, std.json.Value)> = []
+    let (key, end) = (node + 1, r.nodes.next[node.to_u64()])
+    while key < end {
+        let name = r.words(key)
+        if (key + 1).to_u64() >= r.nodes.at.len() { break }
+        all.push((name, r.any(key + 1, depth)))
+        key = r.nodes.next[(key + 1).to_u64()]
+    }
+    js.obj(all)
+}
+
+/// An object whose first key is serde_json's own: it is the value whose JSON
+/// the text beside that key holds, and nothing may follow it.
+@inline(never)
+fn Reader.any_own(mut r: Reader, node: u32, depth: u64) -> std.json.Value {
+    let held = node + 2
+    if held.to_u64() >= r.nodes.at.len() || !r.at_depth(node, depth) { return .Null }
+    if r.text.byte(r.start_of(held)) != '"' {
+        r.wrong(held, "raw value")
+        return .Null
+    }
+    let text = r.words(held)
+    let seen = r.end_of(held)
+    if !r.first(seen) { return .Null }
+    if is_blank_at_an_end(text) {
+        r.blame(seen, .Some(seen), "RawValue has leading or trailing whitespace")
+        return .Null
+    }
+    let x = own_value(text, depth) catch { e => {
+        r.tell(seen, js.says(e))
+        return .Null
+    } }
+    let (next, end) = (r.nodes.next[held.to_u64()], r.nodes.next[node.to_u64()])
+    if next < end { r.more_than_own(node, seen) }
+    x
+}
+
+/// `RawValue::from_string`, and the value of that. Its lists and objects
+/// count with those it stands in, which serde_json starts anew: a call's
+/// stack is made for 127, and a text can hold a text many times over.
+@inline(never)
+fn own_value(text: str, depth: u64) -> std.json.Value fails { std.json.Bad } {
+    let _ = decode<js.Raw>(text)?
+    let r = Reader.of(text)
+    r.frames[0].depth = depth
+    let x = r.value()
+    r.done()?
+    x
+}
+
+fn is_blank_at_an_end(text: str) -> bool {
+    let b = base.bytes(text)
+    !b.is_empty() && (past_blanks(b, 0) > 0 || past_blanks(b, b.len() - 1) == b.len())
+}
+
+/// What an object is told that has more in it than serde_json's own key.
+@inline(never)
+fn Reader.more_than_own(mut r: Reader, node: u32, seen: u64) {
+    if !r.is_settled() {
+        let at = past_blanks(base.bytes(r.text), seen)
+        if r.first(at) { r.blame(at, .Some(at + 1), "trailing comma") }
+        return
+    }
+    let (n, key, end) = (0u64, node + 1, r.nodes.next[node.to_u64()])
+    while key < end {
+        n += 1
+        key = r.nodes.next[(key + 1).to_u64()]
+    }
+    r.blame(seen, .Some(seen), "invalid length $n, expected ${if r.kept.until > 0 { "1 element" } else { "fewer elements" }} in map")
+}

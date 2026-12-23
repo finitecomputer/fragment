@@ -1,0 +1,16 @@
+namespace fragment.e2e.lanes.chat
+
+/// Goal: drafts that streamed pass, the last whole or not; drafts that
+/// never streamed fail. Valid: parts then the whole reply (as CI run
+/// 41269711917 saw), parts alone. Invalid: only the whole reply seen,
+/// none at all, a draft that is not a beginning of the reply, no list.
+test "drafts streamed are parts of the reply" {
+    let reply = "echo: [p@e2e.test] hello there, slowly"
+    let parts = ["echo", "echo: [p", "echo: [p@e2e.test] he"]
+    assert streamed(js.list([js.of(parts[0]), js.of(parts[1]), js.of(parts[2]), js.of(reply)]), reply) // the last draft all of it
+    assert streamed(js.all(parts), reply) // parts alone
+    assert !streamed(js.list([js.of(reply)]), reply) // only the whole reply: it never streamed
+    assert !streamed(js.list([]), reply) // no draft
+    assert !streamed(js.list([js.text("echo"), js.text("something else")]), reply) // a draft that is not a beginning of it
+    assert !streamed(.Null, reply) // no list
+}

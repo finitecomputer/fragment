@@ -1,0 +1,51 @@
+/// Literal `references/…` paths in skill text, shared by image build checks
+/// and the managed template's host tests. Paths are relative to the skill
+/// root, as Hermes' `skill_view(file_path=…)` resolves them.
+namespace fragment.hermes_boot.skill_references
+
+pub fn paths(text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let at = 0u64
+    loop {
+        let start = std.text.find_from(text, "references/", at) ?? { break }
+        at = start + "references/".len()
+        let from = start
+        while from > 0 && !ends_prefix(text, from) {
+            from -= 1
+        }
+        if text[from..start].contains("://") {
+            continue
+        }
+        // Ignore the generic directory and ellipsis used in descriptions
+        // of the skill format; concrete files and subdirectories are checked.
+        let end = start
+        while end < text.len() && path_byte(text.byte(end)) {
+            end += 1
+        }
+        while end > start && text.byte(end - 1) == '.' {
+            end -= 1
+        }
+        if end - start > "references/".len() {
+            found.push(text[start..end].clone())
+        }
+    }
+    found
+}
+
+/// The character before `at` ends what a path is written in: white space, a
+/// quote or a bracket.
+priv fn ends_prefix(text: str, at: u64) -> bool {
+    let lead = at - 1
+    while !text.is_char_boundary(lead) {
+        lead -= 1
+    }
+    for c in text[lead..at].chars() {
+        return std.text.is_whitespace(c) || "`\"'()[]<>".contains(text[lead..at])
+    }
+    false
+}
+
+priv fn path_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == '/' || b == '-'
+}
+

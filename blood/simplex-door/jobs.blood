@@ -1,0 +1,193 @@
+/// The runner's tasks: each place the Rust said `tokio::spawn`.
+namespace fragment.simplex_door
+
+/// Each place the Rust said `tokio::spawn`, with what its future had
+/// captured, done by `did`.
+pub enum Job {
+    /// main: its door's calls, served until `stop`.
+    Calls { listener: net.Listener, looping: chan.Watch<bool>, to: chan.Queue<Msg>, stop: chan.Watch<bool> },
+    /// main: the core's way out, through its door's relay or straight.
+    Proxy { listener: net.Listener, relay: fragment.simplex_door.files.Relay, stop: chan.Watch<bool> },
+    /// main: SIGTERM.
+    Stops { sig: child.Signals, looping: chan.Watch<bool>, to: chan.Queue<Msg> },
+    /// core.rs `start`: the core's stderr and its end.
+    Ends { core: child.Child, to: chan.Queue<Msg> },
+    /// core.rs `start`: its socket.
+    Frames { ws: wsock.Socket, writes: chan.Queue<str>, to: chan.Queue<Msg> },
+    /// `Runner.give_whole`: the front message's file, to its door.
+    Gives { door: fragment.simplex_door.door.Door, to: chan.Queue<Msg>, item: i64, path: str, kind: str },
+    /// `Runner.send_files`: a reply's files, from its door.
+    Fetches { door: fragment.simplex_door.door.Door, to: chan.Queue<Msg>, key: str, out: str, life: u64, next: u64, files: Vec<fragment.simplex_door.door.File> },
+    /// `Runner.deliver`: a message, to its door.
+    Delivers { door: fragment.simplex_door.door.Door, to: chan.Queue<Msg>, item: i64, delivery: fragment.simplex_door.door.Delivery },
+    /// `Runner.save`: a save made, and given to its door.
+    Saves { door: fragment.simplex_door.door.Door, to: chan.Queue<Msg>, dir: str, seq: u64, mark: u64, state: Vec<u8> },
+}
+
+pub fn did(move j: Job) needs { bridge.All } {
+    match move j {
+        .Calls { listener, looping, to, stop } => {
+            http.serve(listener, stop, http.Limits {}, { mut call => handle(to, looping, mut call) })
+            listener.close()
+            looping.free()
+            stop.free()
+            Msg.let_go(move to)
+        }
+        .Proxy { listener, relay, stop } => proxied(move listener, move relay, move stop),
+        .Stops { sig, looping, to } => stops(move sig, move looping, move to),
+        .Ends { core, to } => fragment.simplex_door.core.ends(move core, move to),
+        .Frames { ws, writes, to } => fragment.simplex_door.core.frames(move ws, move writes, move to),
+        .Gives { door, to, item, path, kind } => {
+            let result = try fragment.simplex_door.files.give(door, path, kind)
+            let _ = told(to, Msg.Given { item, result })
+            door.free()
+            Msg.let_go(move to)
+        }
+        .Fetches { door, to, key, out, life, next, files } => {
+            let result = fetched(door, out, life, next, files)
+            let _ = told(to, Msg.Fetched { key, result })
+            door.free()
+            Msg.let_go(move to)
+        }
+        .Delivers { door, to, item, delivery } => {
+            let msg = match (try door.deliver(delivery)) {
+                .Ok(mark) => Msg.Delivered { item, mark },
+                .Err(e) => {
+                    fragment.bridge.log.event("door.deliver_failed", js.obj([("item", js.of(item)), ("error", js.text("$e"))]))
+                    Msg.DeliveryFailed
+                }
+            }
+            let _ = told(to, move msg)
+            door.free()
+            Msg.let_go(move to)
+        }
+        .Saves { door, to, dir, seq, mark, state } => {
+            let result = saved(door, dir, seq, mark, state)
+            let _ = told(to, Msg.SaveEnded { seq, mark, result })
+            door.free()
+            Msg.let_go(move to)
+        }
+    }
+}
+
+priv fn fetched(door: fragment.simplex_door.door.Door, out: str, life: u64, next: u64, files: [fragment.simplex_door.door.File]) -> Result<Vec<fragment.simplex_door.files.Fetched>, str> needs { bridge.All } {
+    match (try fragment.simplex_door.files.fetch(door, out, life, next, files)) {
+        .Ok(got) => .Ok(got),
+        .Err(e) => .Err("$e"),
+    }
+}
+
+priv fn saved(door: fragment.simplex_door.door.Door, dir: str, seq: u64, mark: u64, state: [u8]) -> Result<fragment.simplex_door.door.Saved, str> needs { bridge.All } {
+    let packed = match (try fragment.bridge.simplex.save.make(dir, paths.join(dir, "save"), state)) {
+        .Ok(packed) => packed,
+        .Err(e) => return .Err("$e"),
+    }
+    match (try door.save(seq, mark, packed)) {
+        .Ok(s) => .Ok(s),
+        .Err(e) => .Err("$e"),
+    }
+}
+
+priv fn proxied(move listener: net.Listener, move relay: fragment.simplex_door.files.Relay, move stop: chan.Watch<bool>) needs { bridge.All } {
+    fragment.bridge.simplex.socks.serve_with(listener, stop, { host, port => relay.carried(host, port) }, { host, port => try relay.opened(host, port) }, { => relay.done() })
+    listener.close()
+    relay.free()
+    stop.free()
+}
+
+/// A stop asked: told to the loop once it runs. Before that the Rust has not
+/// asked for the signal yet, so the kernel does what it does by default:
+/// ends the process, or nothing to a container's first one.
+priv fn stops(move sig: child.Signals, move looping: chan.Watch<bool>, move to: chan.Queue<Msg>) needs { bridge.All } {
+    while sig.recv().is_some() {
+        if looping.get() {
+            let _ = told(to, Msg.Stop("sigterm"))
+            break
+        }
+        if os.pid() != 1 {
+            os.exit<()>(143)
+        }
+    }
+    sig.free()
+    looping.free()
+    Msg.let_go(move to)
+}
+
+/// Lets go of a job that was never done.
+pub fn Job.drop(move j: Job) needs { bridge.All } {
+    match move j {
+        .Calls { listener, looping, to, stop } => {
+            listener.close()
+            looping.free()
+            stop.free()
+            Msg.let_go(move to)
+        }
+        .Proxy { listener, relay, stop } => {
+            listener.close()
+            relay.free()
+            stop.free()
+        }
+        .Stops { sig, looping, to } => {
+            sig.free()
+            looping.free()
+            Msg.let_go(move to)
+        }
+        .Ends { core, to } => {
+            core.free()
+            Msg.let_go(move to)
+        }
+        .Frames { ws, writes, to } => {
+            ws.free()
+            writes.free()
+            Msg.let_go(move to)
+        }
+        .Gives { door, to, item: _, path: _, kind: _ } => {
+            door.free()
+            Msg.let_go(move to)
+        }
+        .Fetches { door, to, key: _, out: _, life: _, next: _, files: _ } => {
+            door.free()
+            Msg.let_go(move to)
+        }
+        .Delivers { door, to, item: _, delivery: _ } => {
+            door.free()
+            Msg.let_go(move to)
+        }
+        .Saves { door, to, dir: _, seq: _, mark: _, state: _ } => {
+            door.free()
+            Msg.let_go(move to)
+        }
+    }
+}
+
+/// `to.send(m).await.is_ok()`.
+pub fn told(to: chan.Queue<Msg>, move m: Msg) -> bool needs { bridge.All } {
+    match move to.put(move m) {
+        .None => true,
+        .Some(back) => {
+            Msg.drop(move back)
+            false
+        }
+    }
+}
+
+/// Lets go of a message no one takes: who asked hears that none answers.
+pub fn Msg.drop(move m: Msg) {
+    match move m {
+        .Asked { asked: _, answer } => answer.free(),
+        .Frame(_) => {}
+        .CoreExited(_) => {}
+        .CoreLost => {}
+        .Delivered { item: _, mark: _ } => {}
+        .DeliveryFailed => {}
+        .Given { item: _, result: _ } => {}
+        .Fetched { key: _, result: _ } => {}
+        .SaveEnded { seq: _, mark: _, result: _ } => {}
+        .Stop(_) => {}
+    }
+}
+
+/// A holder's end of the loop's queue.
+pub fn Msg.let_go(move to: chan.Queue<Msg>) {
+    to.free_with({ move m => Msg.drop(move m) })
+}

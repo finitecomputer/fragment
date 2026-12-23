@@ -1,0 +1,35 @@
+namespace base
+
+test "a list and an Option of texts are shown as Rust shows them" {
+    assert quoted_all(["a", "b\"c"]) == "[\"a\", \"b\\\"c\"]"
+    assert quoted_all([]) == "[]"
+    assert quoted_some(.Some("a")) == "Some(\"a\")"
+    assert quoted_some(.None) == "None"
+}
+
+test "a duration is shown as Rust shows it" {
+    // printed by Rust
+    assert quoted_time(std.time.nanos(0)) == "0ns"
+    assert quoted_time(std.time.nanos(1)) == "1ns"
+    assert quoted_time(std.time.nanos(999)) == "999ns"
+    assert quoted_time(std.time.nanos(1000)) == "1µs"
+    assert quoted_time(std.time.nanos(1500)) == "1.5µs"
+    assert quoted_time(std.time.nanos(999999)) == "999.999µs"
+    assert quoted_time(std.time.nanos(1000000)) == "1ms"
+    assert quoted_time(std.time.nanos(1050000)) == "1.05ms"
+    assert quoted_time(std.time.nanos(20000000)) == "20ms"
+    assert quoted_time(std.time.nanos(999999999)) == "999.999999ms"
+    assert quoted_time(std.time.nanos(1000000000)) == "1s"
+    assert quoted_time(std.time.nanos(1500000000)) == "1.5s"
+    assert quoted_time(std.time.nanos(30000000000)) == "30s"
+    assert quoted_time(std.time.nanos(90000000001)) == "90.000000001s"
+    assert quoted_time(std.time.nanos(120000100000)) == "120.0001s"
+}
+
+test "a duration to a tenth is shown as Rust shows it" {
+    // printed by Rust
+    let cases: Vec<(u64, str)> = [(0, "0.0ns"), (1, "1.0ns"), (999, "999.0ns"), (1000, "1.0µs"), (1049, "1.0µs"), (1050, "1.0µs"), (1150, "1.2µs"), (1250, "1.2µs"), (999_949, "999.9µs"), (999_950, "1000.0µs"), (1_000_000, "1.0ms"), (1_250_000, "1.2ms"), (1_350_000, "1.4ms"), (1_350_001, "1.4ms"), (999_949_999, "999.9ms"), (999_950_000, "1000.0ms"), (999_999_999, "1000.0ms"), (1_000_000_000, "1.0s"), (1_250_000_000, "1.2s"), (1_350_000_000, "1.4s"), (59_960_000_000, "60.0s"), (3_600_000_000_000, "3600.0s")]
+    for (ns, said) in cases {
+        assert short_time(ns) == said
+    }
+}

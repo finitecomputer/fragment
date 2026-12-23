@@ -1,0 +1,306 @@
+/// `cargo xtask check`'s JavaScript pass: every first-party JavaScript file
+/// (the shell, the cell's Worker and browser modules, the templates' site
+/// and app code, the e2e's fixtures) parsed by the pinned Node, so a syntax
+/// error fails the check in about a second, naming its file and line. A
+/// duplicate `const` in cell/shell/shell.js once passed the check and was
+/// caught only by the e2e's shell-ui section, about 40 minutes into CI.
+///
+/// Which files: each `.js`, `.mjs` and `.cjs` git tracks or would add
+/// (untracked and not ignored, so a new file is checked before it is
+/// staged; node_modules and target are ignored), less `VENDORED`.
+///
+/// How each parses: as the browser or Worker loads it. A `.mjs` is an ES
+/// module, and so is a `.js`: every one the cell serves is a `<script
+/// type="module">` or imported by one, except the classic scripts named in
+/// `CLASSIC`. Those, and any `.cjs`, are checked as CommonJS, Node's nearest
+/// to a classic script (they differ only in CommonJS's wrapper: a top-level
+/// `return` passes, and a top-level `require`, `module`, `exports`,
+/// `__filename` or `__dirname` is taken).
+///
+/// How: `node --check` on the pinned Node (never a `node` from PATH), one
+/// process per file with the source on stdin and `--input-type` named, so
+/// neither the extension nor package.json's `type` decides. Node starts in
+/// about 20 ms, and a few files run at once, so the repo's few dozen take
+/// well under a second. One process parsing them all would start once, but
+/// a module's parse error in-process (`vm.SourceTextModule`) names no
+/// line; `--check`'s report does.
+///
+/// Its tests: each `*.test.mjs` of them (cell/shell-tests/), run by the
+/// same Node's own runner (`node --test`), no package needed. A shell
+/// module that is handed what it calls (onboarding.js, threads.js) is
+/// tried there against a fake of what it calls, in milliseconds: a call
+/// cut short and the page reloaded at each step (#763 review), the list's
+/// sends ordered (#779 review), as the e2e cannot cut or order them.
+namespace fragment.xtask.js_syntax
+
+/// Built or vendored JavaScript, each prefix with where it is recorded:
+/// never edited here, so never checked.
+pub const VENDORED: [(str, str); 2] = [
+    ("cell/shell/vendor/", "split-grid, vendored unmodified (cell/shell/CREDITS.md)"),
+    ("crates/e2e/fixtures/slides-site/", "the slides template's starter deck, built by its scripts/build.mjs for the e2e; its own files are templates/slides/live/'s, checked there (crates/e2e `the_slides_fixture_is_the_templates_build`)"),
+]
+
+/// The `.js` files loaded as classic scripts, not modules.
+pub const CLASSIC: [(str, str); 2] = [
+    ("cell/sw.js", "the service worker client.mjs registers without `type: \"module\"` (served as __sw.js, cell/src/push.rs)"),
+    ("cell/shell/alerts-sw.js", "the service worker the shell registers without `type: \"module\"` for a chat's alerts (shell.js)"),
+]
+
+/// More files than this means the walk reached something it should not
+/// (an unignored node_modules): the repo has about 50.
+pub const FILES_MAX: u64 = 1_000
+/// The `node --check` processes run at once.
+pub const PROCESSES_MAX: u64 = 8
+/// The file whose duplicate `const` this pass exists for: a walk that
+/// misses it is broken, not clean.
+priv const SHELL: str = "cell/shell/shell.js"
+/// A test file's name ends so (`node --test`'s own default).
+priv const TEST_SUFFIX: str = ".test.mjs"
+/// The shell's tests, which a walk must find (each named in its file).
+priv const SHELL_TESTS: [str; 51] = [
+    "cell/shell-tests/admin-allowlist.test.mjs",
+    "cell/shell-tests/admin-glance.test.mjs",
+    "cell/shell-tests/agent-claude.test.mjs",
+    "cell/shell-tests/agent-home-read.test.mjs",
+    "cell/shell-tests/agent-remove.test.mjs",
+    "cell/shell-tests/agent-runtimes.test.mjs",
+    "cell/shell-tests/agent-settings-read.test.mjs",
+    "cell/shell-tests/apps-cards.test.mjs",
+    "cell/shell-tests/apps-page.test.mjs",
+    "cell/shell-tests/asked-agent.test.mjs",
+    "cell/shell-tests/asks.test.mjs",
+    "cell/shell-tests/billing.test.mjs",
+    "cell/shell-tests/chat-control.test.mjs",
+    "cell/shell-tests/chat-list.test.mjs",
+    "cell/shell-tests/chat-pages.test.mjs",
+    "cell/shell-tests/chat-speakers.test.mjs",
+    "cell/shell-tests/computer-answer.test.mjs",
+    "cell/shell-tests/computer-prewake.test.mjs",
+    "cell/shell-tests/computer-state.test.mjs",
+    "cell/shell-tests/computer-storage.test.mjs",
+    "cell/shell-tests/connections-names.test.mjs",
+    "cell/shell-tests/directory.test.mjs",
+    "cell/shell-tests/embedded.test.mjs",
+    "cell/shell-tests/frame-messages.test.mjs",
+    "cell/shell-tests/frame-standin.test.mjs",
+    "cell/shell-tests/history-page.test.mjs",
+    "cell/shell-tests/home-place.test.mjs",
+    "cell/shell-tests/launcher-knowledge.test.mjs",
+    "cell/shell-tests/layout.test.mjs",
+    "cell/shell-tests/light-dismiss.test.mjs",
+    "cell/shell-tests/limits.test.mjs",
+    "cell/shell-tests/making.test.mjs",
+    "cell/shell-tests/move-page.test.mjs",
+    "cell/shell-tests/notices-band.test.mjs",
+    "cell/shell-tests/notices-dock.test.mjs",
+    "cell/shell-tests/notifications.test.mjs",
+    "cell/shell-tests/onboarding.test.mjs",
+    "cell/shell-tests/place.test.mjs",
+    "cell/shell-tests/port-bridge.test.mjs",
+    "cell/shell-tests/private-ask.test.mjs",
+    "cell/shell-tests/restart-follow.test.mjs",
+    "cell/shell-tests/schedules-page.test.mjs",
+    "cell/shell-tests/screen-attend.test.mjs",
+    "cell/shell-tests/secrets-settings.test.mjs",
+    "cell/shell-tests/session-archive.test.mjs",
+    "cell/shell-tests/session-text.test.mjs",
+    "cell/shell-tests/simplex-settings.test.mjs",
+    "cell/shell-tests/skills-page.test.mjs",
+    "cell/shell-tests/telegram-settings.test.mjs",
+    "cell/shell-tests/theme.test.mjs",
+    "cell/shell-tests/threads.test.mjs",
+]
+
+/// How Node is told to parse a file (`--input-type`).
+@derive(Copy, Eq)
+pub enum InputType {
+    Module,
+    CommonJs,
+}
+
+priv fn InputType.flag(move me: InputType) -> str {
+    match me {
+        .Module => "--input-type=module",
+        .CommonJs => "--input-type=commonjs",
+    }
+}
+
+/// How a repo path parses, by its extension and `CLASSIC`; `None` when it
+/// is not JavaScript.
+pub fn input_type(path: str) -> Option<InputType> {
+    if path.ends_with(".mjs") {
+        .Some(InputType.Module)
+    } else if path.ends_with(".cjs") || CLASSIC.any({ pair => let (p, _) = pair; p == path }) {
+        .Some(InputType.CommonJs)
+    } else if path.ends_with(".js") {
+        .Some(InputType.Module)
+    } else {
+        .None
+    }
+}
+
+pub fn vendored(path: str) -> bool {
+    VENDORED.any({ pair => let (prefix, _) = pair; path.starts_with(prefix) })
+}
+
+/// The repo's JavaScript to check, sorted: what git tracks or would add
+/// (and is still on disk), less `VENDORED`.
+pub fn files(root: str) -> Vec<(str, InputType)> needs { task.All } fails { base.Oops } {
+    select(listed(root)?.list())?
+}
+
+/// Every file git tracks or would add (untracked and not ignored) that is
+/// still on disk, sorted: the files the repo's own checks read.
+pub fn listed(root: str) -> sorted.Set<str> needs { task.All } fails { base.Oops } {
+    let listed = ls_files(root, ["--cached", "--others", "--exclude-standard"])?
+    // a path deleted but not yet committed is listed, and is not there
+    sorted.Set.of(listed.list().filter({ p => files.is_file(paths.join(root, p)) }))
+}
+
+/// Every file git tracks, sorted: the repo as committed, without a
+/// checkout's own untracked files.
+pub fn tracked(root: str) -> sorted.Set<str> needs { task.All } fails { base.Oops } {
+    ls_files(root, ["--cached"])?
+}
+
+priv fn ls_files(root: str, which: [str]) -> sorted.Set<str> needs { task.All } fails { base.Oops } {
+    let out = sh.output(proc.Command.new("git").args(["ls-files", "-z"]).args(which).current_dir(root)) catch { e => fail base.within(e, "git ls-files") }
+    if !(out.status.success()) { fail base.oops("git ls-files: ${sh.text(out.stderr)}") }
+    sorted.Set.of(sh.text(out.stdout).split("\0").filter({ p => !p.is_empty() }).map({ p => p.clone() }))
+}
+
+/// The JavaScript among `paths`, less `VENDORED`, with how each parses.
+/// Each `VENDORED` prefix must still match a file and each `CLASSIC` path
+/// must still be listed: a stale entry would leave a moved file unchecked
+/// or checked as the wrong kind, and say nothing.
+pub fn select(paths: [str]) -> Vec<(str, InputType)> fails { base.Oops } {
+    let found = []
+    let vendored_hit = seq.repeat(false, VENDORED.len())
+    for path in paths {
+        let kind = input_type(path) ?? continue
+        if vendored(path) {
+            for i in 0..VENDORED.len() {
+                if path.starts_with(VENDORED[i].0) { vendored_hit[i] = true }
+            }
+            continue
+        }
+        found.push((path.clone(), kind))
+        if !(found.len() <= FILES_MAX) { fail base.oops("more than $FILES_MAX JavaScript files to check: is node_modules or target no longer ignored?") }
+    }
+    for i in 0..VENDORED.len() { let (prefix, why) = VENDORED[i];
+        if !(vendored_hit[i]) { fail base.oops("js_syntax::VENDORED names $prefix ($why), and no JavaScript is there: remove or move the entry") }
+    }
+    for (path, why) in CLASSIC {
+        if !(found.any({ pair => let (p, _) = pair; p == path })) { fail base.oops("js_syntax::CLASSIC names $path ($why), and it is not there: remove or move the entry") }
+    }
+    if !(found.any({ pair => let (p, kind) = pair; p == SHELL && kind == InputType.Module })) { fail base.oops("the walk did not find $SHELL: it is broken") }
+    found
+}
+
+/// Parses each file under `root` with `node --check`, a few at once, and
+/// fails with every file that does not parse, each named with its line.
+pub fn check(node: fragment.devstack.node.Node, cache: str, root: str, files: [(str, InputType)]) needs { task.All } fails { base.Oops } {
+    assert files.len() <= FILES_MAX // the files to check are bounded
+    let processes = std.num.clamp(std.tasks.Tasks.carrier_limit(), 1, PROCESSES_MAX)
+    let share = std.num.max(nums.div_ceil(files.len(), processes), 1)
+    let reports: Vec<Result<Vec<str>, base.Oops>> = []
+    let parts = seq.chunks(files, share)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<Result<Vec<str>, base.Oops>, std.tasks.NoError>>()
+        for k in 0..parts.len() {
+            workers.push_linear(fork { try check_part(node, cache, root, parts[k]) })
+        }
+        Vec.drain_with(move workers, { move w => reports.push(std.tasks.Task.join_ok(move w)) })
+    }
+    let failed: Vec<str> = []
+    for report in reports {
+        match report {
+            .Ok(found) => failed.append_cloned(found),
+            .Err(e) => fail e.clone(),
+        }
+    }
+    failed.sort()
+    if !(failed.is_empty()) { fail base.oops("JavaScript that does not parse (node --check on Node v${fragment.devstack.node_release.NODE_VERSION}), ${failed.len()} file(s):\n\n${std.text.join(failed, "\n\n")}") }
+
+}
+
+/// One worker's share of the files: what each that does not parse says.
+priv fn check_part(node: fragment.devstack.node.Node, cache: str, root: str, part: [(str, InputType)]) -> Vec<str> needs { task.All } fails { base.Oops } {
+    let said: Vec<str> = []
+    for (path, kind) in part {
+        if check_one(node, cache, root, path, kind)? is .Some(report) { said.push(report.clone()) }
+    }
+    said
+}
+
+/// The tests among `files` (`*.test.mjs`): not the Blood tree's own
+/// (blood/), which run a Worker that must be built first and named to them,
+/// as their `test.sh` does. They are parsed as every file is.
+pub fn tests(files: [(str, InputType)]) -> Vec<str> {
+    seq.map(files, { pair => pair.0.clone() }).filter({ path => path.ends_with(TEST_SUFFIX) && !path.starts_with("blood/") })
+}
+
+/// `node --test` on them, all in one run (its report names each test).
+pub fn r#test(node: fragment.devstack.node.Node, cache: str, root: str, tests: [str]) needs { task.All } fails { base.Oops } {
+    assert SHELL_TESTS.all({ t => tests.to_vec().contains(t) }) // a walk that misses one of {SHELL_TESTS:?} is broken, not clean
+    // the shell's modules are modules with no `type` to say so (the shell
+    // serves them as such): Node parses them as such, and would say so
+    let cmd = node.command(cache) catch { e => fail base.oops("$e") }
+    let status = sh.status(cmd.args(["--test", "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON"]).args(tests).env(EGRESS_BUDGET_VAR, egress_budget()).current_dir(root)) catch { e => fail base.within(e, "start node --test") }
+    if !(status.success()) { fail base.oops("JavaScript tests failed (node --test on Node v${fragment.devstack.node_release.NODE_VERSION}): $status") }
+
+}
+
+/// What cell/intercepts.test.mjs reads to check a start registers what
+/// the egress budget counts (`fragment_core::computer::egress`), so its
+/// numbers have that one source.
+priv const EGRESS_BUDGET_VAR: str = "FRAGMENT_EGRESS_BUDGET"
+
+priv fn egress_budget() -> str {
+    "${std.json.encode(js.obj([
+        ("interceptsMax", js.of(fragment.core.computer.egress.INTERCEPTS_MAX)),
+        ("schemeCost", js.of(fragment.core.computer.egress.SCHEME_COST)),
+        ("swapSchemes", js.of(fragment.core.computer.egress.SWAP_SCHEMES)),
+        ("startHosts", js.of(fragment.core.computer.egress.START_HOSTS)),
+        ("backupsHosts", js.of(fragment.core.computer.egress.BACKUPS_HOSTS)),
+        ("vaultHostsMax", js.of(fragment.core.computer.egress.VAULT_HOSTS_MAX)),
+        ("runningGainHosts", js.of(fragment.core.computer.egress.RUNNING_GAIN_HOSTS)),
+        ("catalogHostsMax", js.of(fragment.core.computer.egress.CATALOG_HOSTS_MAX)),
+    ]))}"
+}
+
+/// One file's `node --check`: `None` when it parses, else Node's report
+/// with the file named.
+priv fn check_one(node: fragment.devstack.node.Node, cache: str, root: str, path: str, kind: InputType) -> Option<str> needs { task.All } fails { base.Oops } {
+    let source = sh.read(paths.join(root, path)) catch { e => fail base.within(e, "read $path") }
+    // written whole, then closed: Node reads stdin to its end before it
+    // parses. A node that exits first (refusing a flag) closes the pipe, and
+    // its report says why.
+    let cmd = node.command(cache) catch { e => fail base.oops("$e") }
+    let out = sh.output_of(cmd.args(["--check", kind.flag()]), source) catch { e => fail base.within(e, "run ${node.node} --check for $path") }
+    if out.status.success() {
+        .None
+    } else {
+        .Some(located(path, sh.text(out.stderr)))
+    }
+}
+
+/// Node's report on stdin's source, naming `path` instead: its
+/// `[stdin]:<line>`, the source line and the caret under the error (both
+/// blank at an unexpected end of input), and the error's message, without
+/// Node's warnings before it or its own stack after. A report with no such
+/// line is kept whole.
+priv fn located(path: str, stderr: str) -> str {
+    let lines = seq.skip_while(stderr.lines(), { l => !l.starts_with("[stdin]:") })
+    if lines.is_empty() {
+        return "$path: node --check failed:\n${base.trim_right(stderr)}"
+    }
+    let report: Vec<str> = []
+    report.push("$path${base.cut_start(lines[0], "[stdin]")}")
+    // taken by position: the source line is the file's, whatever it holds
+    let after = seq.after(lines, 1)
+    report.append_cloned(seq.first_of(after, 2).filter({ l => !l.is_empty() }))
+    report.append_cloned(seq.take_while(seq.after(after, 2), { l => !l.starts_with("    at ") }).filter({ l => !l.is_empty() }))
+    std.text.join(report, "\n")
+}
+

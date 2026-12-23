@@ -1,0 +1,575 @@
+/// What the deployment's operators do.
+namespace fragment.cli
+
+fn run_operator_key(j: bool, path: str) needs { fcli.All } fails { fcli.Error } {
+    let npub = fragment.cli.operator.make_key(path, { p, s => try write_secret_file(p, s) })?
+    json_exit(j, js.obj([("npub", js.of(npub)), ("path", js.of("$path"))]))?
+    os.line("$npub")
+    os.line("its secret is in $path (0600): list the npub in the deployment's `operators`, and wipe with --key-file $path")
+}
+
+fn run_operator_wipe(cli: commands.Cli, j: bool, person: str, dry_run: bool, yes: bool, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = match fragment.cli.operator.key_file(key_file, fcli.env(fragment.cli.operator.KEY_FILE_ENV)) {
+        .Some(file) => {
+            let c = fragment.cli.api.Client.new(resolve_host(cli.host, load_config()), fragment.cli.operator.read_key(file)?)
+            c.verbose = cli.verbose
+            c
+        }
+        .None => require_client(cli.host, cli.verbose)?,
+    }
+    if dry_run || !yes {
+        let r = fragment.cli.operator.dry_run(c, person)?
+        json_exit(j, r)?
+        fragment.cli.operator.print(r)
+        if !dry_run {
+            os.line("a wipe deletes all of it: say --dry-run to only see it, --yes to delete it")
+        }
+        return
+    }
+    let (r, calls) = fragment.cli.operator.wipe(c, person, { n, r =>
+        if !j {
+            for ran in r.ran {
+                let note = if ran.note is .Some(n) { ": $n" } else { "" }
+                os.line("  call $n: ${ran.step} ${if ran.done { "done" } else { "not done" }} (${ran.deleted} deleted)$note")
+            }
+        }
+    })?
+    json_exit(j, js.obj([("report", js.of(r)), ("calls", js.of(calls))]))?
+    fragment.cli.operator.print(r)
+    os.line("wiped in $calls call(s): nothing of theirs is left; their next sign-in is a new person")
+}
+
+fn run_operator_reach(cli: commands.Cli, j: bool, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let (people, owned, unanswered) = (0u64, 0u64, 0u64)
+    let (reaching, beyond): (sorted.Map<str, u64>, sorted.Map<str, u64>) = (sorted.Map.new(), sorted.Map.new())
+    let shared: Vec<str> = []
+    let after: Option<str> = .None
+    loop {
+        let page = admin_answer(c, c.get("/api/admin/people?after=${fragment.cli.api.encode_q((after ?? ""))}")?)?
+        for p in js.items(js.at(page, "people")) {
+            let npub = js.at(p, "npub").as_str() ?? fail fcli.oops("a person without an npub")
+            let r = admin_answer(c, c.get("/api/admin/people/$npub/reach")?)?
+            people += 1
+            owned += (js.at(r, "owned").as_u64() ?? 0)
+            unanswered += (js.at(r, "unanswered").as_u64() ?? 0)
+            for (kind, n) in js.members(js.at(r, "reaching")) {
+                reaching.edit(kind.clone(), 0, { mut held => held += (n.as_u64() ?? 0) })
+            }
+            for (kind, n) in js.members(js.at(r, "beyond")) {
+                beyond.edit(kind.clone(), 0, { mut held => held += (n.as_u64() ?? 0) })
+            }
+            // none from a release before it lists them
+            shared.append_cloned(seq.filter_map(js.items(js.at(r, "sharedAgents")), { v => v.as_str() }))
+        }
+        match js.at(page, "next").as_str() {
+            .Some(next) => after = .Some(next.clone()),
+            .None => break,
+        }
+    }
+    json_exit(j, js.obj([
+        ("people", js.of(people)),
+        ("owned", js.of(owned)),
+        ("reaching", js.of(reaching)),
+        ("beyond", js.of(beyond)),
+        ("sharedAgents", js.of(shared)),
+        ("unanswered", js.of(unanswered)),
+    ]))?
+    os.line("$people people, $owned fragments owned ($unanswered did not answer)")
+    os.line("with a key or a door: ${kinds_said(reaching)}")
+    os.line("of those, open by link or public: ${kinds_said(beyond)}")
+    os.line("agent fragments shared beyond their owner: ${shared.len()}")
+    for name in shared {
+        os.line("  $name")
+    }
+}
+
+/// How many of each kind, in words.
+priv fn kinds_said(m: sorted.Map<str, u64>) -> str {
+    if m.is_empty() { "none" } else { std.text.join(m.pairs().map({ pair => "${pair.1} ${pair.0}" }), ", ") }
+}
+
+fn run_operator_people(cli: commands.Cli, j: bool, q: Option<str>, after: Option<str>, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let path = "/api/admin/people?"
+    if q is .Some(q) {
+        path.push("q=${fragment.cli.api.encode_q(q)}&")
+    }
+    if after is .Some(a) {
+        path.push("after=${fragment.cli.api.encode_q(a)}")
+    }
+    let v = admin_answer(c, c.get(path)?)?
+    json_exit(j, v)?
+    for p in js.items(js.at(v, "people")) {
+        let s = js.at(p, "seat")
+        let seat = if s.is_null() { "no seat" } else {
+            "${(js.at(s, "kind").as_str() ?? "?")} ${if js.is_true(s, "comped") { "comped" } else { "paid" }}${if js.at(s, "kind").as_str() == .Some("seat_always_on") && js.is_true(s, "sleeps") { ", lets it sleep" } else { "" }}${if js.is_true(s, "good") { "" } else { " (lapsed)" }}"
+        }
+        os.line("${(js.at(p, "npub").as_str() ?? "?")}  ${(js.at(p, "email").as_str() ?? "-")}  $seat  ${(js.at(js.at(p, "org"), "name").as_str() ?? "")}")
+    }
+    if js.at(v, "next").as_str() is .Some(next) {
+        os.line("more: --after $next")
+    }
+}
+
+fn run_operator_person(cli: commands.Cli, j: bool, npub: str, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let v = admin_answer(c, c.get("/api/admin/people/$npub")?)?
+    json_exit(j, v)?
+    os.line("${fcli.pretty(v)}")
+}
+
+fn run_operator_pin(cli: commands.Cli, j: bool, npub: str, image: str, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let v = admin_answer(c, c.put_json("/api/admin/people/$npub/computer/image", js.obj([("image", js.of(image))]))?)?
+    json_exit(j, v)?
+    let runs = match js.at(v, "version").as_str() {
+        .Some(version) => "it runs $version",
+        .None => "it runs nothing now",
+    }
+    let told = if js.items(js.at(v, "notices")).any({ n => js.at(n, "kind").as_str() == .Some("update") }) { "; its owner is told an update is ready" } else { "" }
+    os.line("pinned $npub's computer to ${(js.at(v, "image").as_str() ?? "?")}: $runs, its next start runs ${(js.at(v, "latest").as_str() ?? "?")}$told")
+}
+
+priv fn move_asked(c: fragment.cli.api.Client, path: str, agent: str, act: str) -> std.json.Value needs { fcli.All } fails { fcli.Error } {
+    admin_answer(c, c.post_json(path, js.obj([("agent", js.text(agent)), ("act", js.text(act))]))?)?
+}
+
+fn run_operator_simplex_move(cli: commands.Cli, j: bool, npub: str, agent: str, dry_run: bool, yes: bool, back: bool, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let path = "/api/admin/people/$npub/simplex-move"
+    if back {
+        let v = move_asked(c, path, agent, "back")?
+        json_exit(j, v)?
+        match js.at(v, "connector").as_str() {
+            .Some(c) => os.line("$agent's SimpleX is on its computer again; $c unbound and archived, its history kept"),
+            .None => os.line("$agent's SimpleX is on its computer again; no connector to archive"),
+        }
+        return
+    }
+    if dry_run || !yes {
+        let v = move_asked(c, path, agent, "plan")?
+        json_exit(j, v)?
+        os.line("$agent: next, ${simplex_next((js.at(js.at(v, "record"), "step").as_str() ?? ""))}")
+        os.line("  its computer ${if js.is_true(v, "awake") { "awake" } else { "asleep" }}, its link ${(js.at(js.at(v, "link"), "phase").as_str() ?? "unread")}")
+        if js.at(v, "blocked").as_str() is .Some(why) {
+            os.line("  it may not begin: $why")
+        }
+        if !dry_run {
+            os.line("say --dry-run to only see it, --yes to move it")
+        }
+        return
+    }
+    // bounded: a door links within minutes; each ask goes on from its record
+    let t0 = os.Instant.now()
+    loop {
+        let v = move_asked(c, path, agent, "go") catch { e => fail stopped_making(e) }
+        let step = js.at(js.at(v, "record"), "step").as_str() ?? "?"
+        if step == "done" || step == "offered" {
+            json_exit(j, v)?
+            let into = (js.at(js.at(v, "record"), "connector").as_str() ?? "?")
+            match step {
+                "done" => os.line("$agent's SimpleX moved into $into: the same contact, its old chat archived"),
+                _ => os.line("$agent's staged SimpleX chat moved into $into: its person keeps it, or starts a new chat, on its setup page"),
+            }
+            return
+        }
+        if !j {
+            os.line("  $step: ${simplex_next(step)}")
+        }
+        if t0.elapsed() > os.secs(15 * 60) {
+            json_exit(j, v)?
+            fail fcli.oops("$agent's move is at $step after 15 minutes: --yes again goes on, --back goes back")
+        }
+        fcli.sleep(os.secs(5))
+    }
+}
+
+fn run_operator_start_from(cli: commands.Cli, j: bool, npub: str, save: u64, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let v = admin_answer(c, c.post_json("/api/admin/people/$npub/computer/start-from", js.obj([("save", js.of(save))]))?)?
+    json_exit(j, v)?
+    let aside: Vec<str> = seq.filter_map(js.items(js.at(v, "saves")), { s => if js.at(s, "setAside").as_i64() is .Some(_) && js.at(s, "number").as_u64() is .Some(n) { .Some("$n") } else { .None } })
+    let aside = match aside.is_empty() {
+        true => "nothing set aside",
+        false => "set aside: ${std.text.join(aside, ", ")}",
+    }
+    os.line("$npub's computer starts from save $save at its next wake ($aside); it is ${(js.at(v, "phase").as_str() ?? "?")}")
+}
+
+fn run_operator_orgs(cli: commands.Cli, j: bool, after: Option<str>, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let path = match after {
+        .Some(a) => "/api/admin/orgs?after=${fragment.cli.api.encode_q(a)}",
+        .None => "/api/admin/orgs",
+    }
+    let v = admin_answer(c, c.get(path)?)?
+    json_exit(j, v)?
+    for o in js.items(js.at(v, "orgs")) {
+        os.line("${(js.at(o, "id").as_str() ?? "?")}  ${(js.at(o, "name").as_str() ?? "?")}  ${js.raw_of(js.at(o, "paidSeats"))} paid, ${js.raw_of(js.at(o, "compedSeats"))} comped, ${js.raw_of(js.at(o, "pending"))} pending  ${(js.at(o, "status").as_str() ?? "never paid")}")
+    }
+    if js.at(v, "next").as_str() is .Some(next) {
+        os.line("more: --after $next")
+    }
+}
+
+fn run_operator_comp(cli: commands.Cli, j: bool, email: str, kind: str, org: Option<str>, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let v = admin_answer(c, c.post_json("/api/admin/seats", js.obj([("email", js.of(email)), ("kind", js.of(seat_kind(kind)?)), ("org", js.of(org))]))?)?
+    json_exit(j, v)?
+    let held = if js.at(js.at(v, "seat"), "person").is_null() { "waiting on the email" } else { "held" }
+    os.line("${if js.is_true(v, "created") { "comped" } else { "already comped:" }} ${(js.at(js.at(v, "seat"), "seat").as_str() ?? "?")} for $email in ${(js.at(js.at(v, "org"), "name").as_str() ?? "?")} ($held${if js.is_true(v, "mailed") { ", mailed" } else { "" }})")
+    os.line("seat ${(js.at(js.at(v, "seat"), "id").as_str() ?? "?")}")
+}
+
+fn run_operator_uncomp(cli: commands.Cli, j: bool, seat: str, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let v = admin_answer(c, c.delete("/api/admin/seats/$seat")?)?
+    json_exit(j, v)?
+    os.line("ended the comp of ${(js.at(v, "email").as_str() ?? "?")}")
+}
+
+fn run_operator_trials(cli: commands.Cli, j: bool, name: Option<str>, days: u32, capacity: u64, send: Option<str>, to: Option<str>, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    if send is .Some(id) {
+        let to = to ?? fail usage("--send <id> mails to --to <email>")
+        let v = admin_answer(c, c.post_json("/api/admin/trials/$id/send", js.obj([("email", js.of(to))]))?)?
+        json_exit(j, v)?
+        os.line("mailed ${(js.at(v, "to").as_str() ?? "?")}")
+        return
+    }
+    if name is .Some(name) {
+        // of the one seat sold, the always-on (the platform's default)
+        let v = admin_answer(c, c.post_json("/api/admin/trials", js.obj([("name", js.of(name)), ("days", js.of(days)), ("capacity", js.of(capacity))]))?)?
+        json_exit(j, v)?
+        os.line("${(js.at(v, "code").as_str() ?? "?")}  ${(js.at(v, "name").as_str() ?? "?")} (${js.raw_of(js.at(v, "days"))} days of ${(js.at(v, "kind").as_str() ?? "?")}, ${js.raw_of(js.at(v, "capacity"))} places)  id ${(js.at(v, "id").as_str() ?? "?")}")
+        return
+    }
+    let v = admin_answer(c, c.get("/api/admin/trials")?)?
+    json_exit(j, v)?
+    for t in js.items(js.at(v, "codes")) {
+        os.line("${(js.at(t, "code").as_str() ?? "?")}  ${(js.at(t, "name").as_str() ?? "?")}  ${js.raw_of(js.at(t, "days"))} days of ${(js.at(t, "kind").as_str() ?? "?")}  ${js.raw_of(js.at(t, "subscribed"))}/${js.raw_of(js.at(t, "capacity"))} used, ${js.raw_of(js.at(t, "open"))} open${if js.is_true(t, "active") { "" } else { ", off" }}  id ${(js.at(t, "id").as_str() ?? "?")}")
+    }
+}
+
+fn run_operator_health(cli: commands.Cli, j: bool, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let v = admin_answer(c, c.get("/api/admin/health")?)?
+    json_exit(j, v)?
+    os.line("${fcli.pretty(v)}")
+}
+
+fn run_operator_wake(cli: commands.Cli, j: bool, class: str, ids: str, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    if class.is_empty() || !std.bytes.of_str(class).all({ c => std.text.is_ascii_alpha(c) }) {
+        fail usage("a class: Registry, Principal, Ledger, Fragment or Computer")
+    }
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let text = files.read_to_string(ids) catch { e => fail fcli.within(e, "reading $ids") }
+    let ids = base.words(text)
+    let refused: Vec<str> = []
+    for n in 0..ids.len() {
+        let id = ids[n].clone()
+        // a wake asked again runs nothing: retried as a read is
+        let woke = try woken(c, class, id)
+        if woke is .Err(e) {
+            os.warn("$class $id: ${e.whole()}")
+            refused.push(id.clone())
+        }
+        if !j && (n + 1) % 500 == 0 {
+            os.warn("${n + 1} of ${ids.len()}")
+        }
+    }
+    let ready = ids.len() - refused.len()
+    if !refused.is_empty() {
+        // stdout holds one line: with --json, main's failure envelope
+        // alone (each refusal is on stderr, above)
+        if !j {
+            os.line("$ready of ${ids.len()} $class objects ready")
+        }
+        let named = std.text.join(seq.first_of(refused, WAKE_NAMED_MAX), ", ")
+        let more = refused.len().saturating_sub(WAKE_NAMED_MAX)
+        let more = if more > 0 { ", and $more more" } else { "" }
+        fail fcli.oops("${refused.len()} of ${ids.len()} $class objects did not wake (each, and why, on stderr): $named$more")
+    }
+    json_exit(j, js.obj([("class", js.of(class)), ("asked", js.of(ids.len())), ("ready", js.of(ready))]))?
+    os.line("$ready of ${ids.len()} $class objects ready")
+}
+
+priv fn woken(c: fragment.cli.api.Client, class: str, id: str) -> std.json.Value needs { fcli.All } fails { fcli.Error } {
+    admin_answer(c, c.post_json_by_id("/api/admin/objects/$class/wake", js.obj([("id", js.text(id))]))?)?
+}
+
+fn run_operator_credit(cli: commands.Cli, j: bool, org: str, usd: f64, why: str, id: str, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let org = org_id(org)?
+    // who credits: the person who holds the key, or a key no one holds, by itself
+    let me = c.get("/api/identities/me")?
+    let by = match me.ok() {
+        true => c.call_as<fragment.proto.IdentityView>(me)?.id,
+        false => c.key()?.npub(),
+    }
+    let body = js.obj([("id", js.of(id)), ("micros", js.of(micros_of(usd)?)), ("by", js.of(by)), ("why", js.of(why))])
+    let _ = admin_answer(c, c.post_json("/api/ledger/org:$org/grant", body)?)?
+    let line = org_ledger_line(c, org)?
+    json_exit(j, js.obj([("credited", js.of(body)), ("org", js.of(org))]))?
+    os.line("credited $org ${fragment.core.price.book.dollars(micros_of(usd)?)} ($id)")
+    os.line("$line")
+}
+
+fn run_operator_budget(cli: commands.Cli, j: bool, org: str, usd: f64, id: Option<str>, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let org = org_id(org)?
+    let id = (id ?? "cli-${fcli.random_hex(16)}")
+    let micros = if usd == 0.0 { 0 } else { micros_of(usd)? }
+    let _ = admin_answer(c, c.post_json("/api/ledger/org:$org/budget", js.obj([("id", js.of(id)), ("micros", js.of(micros))]))?)?
+    let line = org_ledger_line(c, org)?
+    json_exit(j, js.obj([("org", js.of(org)), ("budgetMicros", js.of(micros))]))?
+    os.line("$line")
+}
+
+fn run_operator_payer(cli: commands.Cli, j: bool, org: str, person: str, id: Option<str>, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let org = org_id(org)?
+    let id = (id ?? "cli-${fcli.random_hex(16)}")
+    let v = admin_answer(c, c.post_json("/api/admin/orgs/$org/payer", js.obj([("id", js.of(id)), ("person", js.of(person))]))?)?
+    json_exit(j, v)?
+    os.line("$org's credit is invoiced to ${(js.at(v, "email").as_str() ?? "?")} (${(js.at(v, "person").as_str() ?? "?")})")
+}
+
+fn run_operator_moves(cli: commands.Cli, j: bool, withdrawn: bool, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let moves: Vec<std.json.Value> = []
+    let after = ""
+    for _ in 0..MOVES_PAGES_MAX {
+        let v = admin_answer(c, c.get("/api/admin/migrations?after=${fragment.cli.api.encode_q(after)}")?)?
+        moves.append_cloned(js.items(js.at(v, "moves")).filter({ m => !withdrawn || js.at(m, "why").as_str().is_some() }))
+        match js.at(v, "next").as_str() {
+            .Some(next) => after = next.clone(),
+            .None => {
+                after = ""
+                break
+            }
+        }
+    }
+    if !after.is_empty() {
+        fail fcli.oops("more than $MOVES_PAGES_MAX pages of moves: read them with --json from the route, a page at a time")
+    }
+    json_exit(j, js.obj([("moves", js.list(moves.clone()))]))?
+    for m in moves {
+        os.line("${move_line(m)}")
+    }
+    os.line("${moves.len()} ${if withdrawn { "withdrawn by staff" } else { "moves" }}")
+}
+
+fn run_operator_withdraw(cli: commands.Cli, j: bool, old: str, why: str, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let v = move_act(c, old, "withdraw", .Some(why.clone()))?
+    json_exit(j, v)?
+    os.line("${move_line(v)}")
+}
+
+fn run_operator_retry(cli: commands.Cli, j: bool, old: str, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let v = move_act(c, old, "retry", .None)?
+    json_exit(j, v)?
+    os.line("${move_line(v)}")
+}
+
+fn run_operator_restart_old(cli: commands.Cli, j: bool, old: str, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let v = move_act(c, old, "restart-old", .None)?
+    json_exit(j, v)?
+    os.line("${move_line(v)}")
+}
+
+fn run_operator_retire(cli: commands.Cli, j: bool, old: str, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let v = move_act(c, old, "retire", .None)?
+    json_exit(j, v)?
+    os.line("${move_line(v)}")
+}
+
+fn run_operator_include(cli: commands.Cli, j: bool, old: str, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let v = move_act(c, old, "include", .None)?
+    json_exit(j, v)?
+    match js.at(v, "state").as_str() {
+        .None => os.line("$old: withdrawn ahead of any roster, now forgotten"),
+        .Some("withdrawn") if js.at(v, "why").is_null() => os.line("${move_line(v)}  (the roster dropped it: offered again once a roster lists it)"),
+        .Some(_) => os.line("${move_line(v)}"),
+    }
+}
+
+fn run_operator_notify(cli: commands.Cli, j: bool, title: str, text: Option<str>, audience: str, level: str, banner: bool, changelog: Option<str>, action_label: Option<str>, action_open: Option<str>, expires_days: Option<u32>, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let (label, open) = match (changelog, action_label, action_open) {
+        (.Some(anchor), label, .None) => {
+            let open = if anchor.is_empty() { "changelog" } else { "changelog#${base.trim_start(anchor, "#")}" }
+            (Option.Some(label.clone() ?? "What's new"), Option.Some(open))
+        }
+        (.None, label, open) => (label.clone(), open.clone()),
+        (.Some(_), _, .Some(_)) => fail usage("use either --changelog or --action-open, not both"),
+    }
+    let body = js.obj([("title", js.of(title)), ("audience", js.of(audience)), ("level", js.of(level)), ("quiet", js.of(!banner))])
+    if text is .Some(t) {
+        js.put(mut body, "text", js.of(t))
+    }
+    if label is .Some(l) {
+        js.put(mut body, "actionLabel", js.of(l))
+    }
+    if open is .Some(o) {
+        js.put(mut body, "actionOpen", js.of(o))
+    }
+    if expires_days is .Some(days) {
+        if days == 0 {
+            fail usage("--expires-days must be at least 1")
+        }
+        let now_ms = clock.wall_ms()
+        if now_ms < 0 {
+            fail fcli.oops("system clock before epoch")
+        }
+        js.put(mut body, "expiresAt", js.of(now_ms.saturating_add(days.to_i64() * 24 * 3_600 * 1_000)))
+    }
+    let v = admin_answer(c, c.post_json("/api/admin/notifications", body)?)?
+    json_exit(j, v)?
+    os.line("${(js.at(v, "id").as_str() ?? "?")}  ${(js.at(v, "title").as_str() ?? "?")} (${(js.at(v, "audience").as_str() ?? "?")})")
+}
+
+fn run_operator_notifications(cli: commands.Cli, j: bool, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let v = admin_answer(c, c.get("/api/admin/notifications")?)?
+    json_exit(j, v)?
+    for a in js.items(js.at(v, "announcements")) {
+        os.line("${(js.at(a, "id").as_str() ?? "?")}  ${(js.at(a, "audience").as_str() ?? "?")}  ${(js.at(a, "title").as_str() ?? "?")}  ${if js.is_true(a, "quiet") { "inbox" } else { "banner+inbox" }}${if js.at(a, "retractedAt").is_null() { "" } else { "  [retracted]" }}")
+    }
+}
+
+fn run_operator_unnotify(cli: commands.Cli, j: bool, id: str, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    if !(!id.is_empty() && std.bytes.of_str(id).all({ b => std.text.is_ascii_alnum(b) || b == 95 || b == 45 })) {
+        fail fcli.oops("invalid notification id ${base.quoted(id)}")
+    }
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let v = admin_answer(c, c.delete("/api/admin/notifications/$id")?)?
+    json_exit(j, v)?
+    os.line("retracted ${(js.at(v, "id").as_str() ?? "?")}")
+}
+
+fn run_operator_log(cli: commands.Cli, j: bool, before: Option<u64>, key_file: Option<str>) needs { fcli.All } fails { fcli.Error } {
+    let c = operator_client(cli.host, cli.verbose, key_file)?
+    let path = match before {
+        .Some(b) => "/api/admin/log?before=$b",
+        .None => "/api/admin/log",
+    }
+    let v = admin_answer(c, c.get(path)?)?
+    json_exit(j, v)?
+    for e in js.items(js.at(v, "entries")) {
+        os.line("${js.raw_of(js.at(e, "n"))}  ${(js.at(e, "operator").as_str() ?? "?")}  ${(js.at(e, "action").as_str() ?? "?")}  ${(js.at(e, "target").as_str() ?? "?")}  ${(js.at(e, "detail").as_str() ?? "")}")
+    }
+    if js.at(v, "next").as_u64() is .Some(next) {
+        os.line("more: --before $next")
+    }
+}
+
+/// Pages of moves `fragment operator moves` reads at most (100 a page).
+pub const MOVES_PAGES_MAX: u64 = 100
+
+/// One move as `fragment operator moves` prints it.
+pub fn move_line(m: std.json.Value) -> str {
+    let state = match js.at(m, "reason").as_str() {
+        .Some(reason) => "${or_dash(m, "state")} ($reason)",
+        .None => or_dash(m, "state"),
+    }
+    let why = if js.at(m, "why").as_str() is .Some(w) { "  withdrawn by staff: $w" } else { "" }
+    "${or_dash(m, "old")}  $state  ${or_dash(m, "workos_id")}  ${or_dash(m, "person")}$why"
+}
+
+priv fn or_dash(m: std.json.Value, k: str) -> str {
+    let v = js.word(m, k)
+    if v.is_empty() { "-" } else { v }
+}
+
+/// Staff's act on one move (`AdminAct`): the move after it, or null when
+/// it is gone.
+pub fn move_act(c: fragment.cli.api.Client, old: str, op: str, why: Option<str>) -> std.json.Value needs { fcli.All } fails { fcli.Error } {
+    if !fragment.proto.migrations.valid_old(old) {
+        fail usage("${base.quoted(old)} is no old agent's id: 1 to 64 of A-Z, a-z, 0-9, _ and -")
+    }
+    admin_answer(c, c.post_json("/api/admin/migrations/$old", fragment.proto.migrations.AdminAct { op: op.clone(), why: why.clone() })?)?
+}
+
+/// An org's id as an operator names it: `org-…`, or its ledger's name
+/// (`org:org-…`).
+pub fn org_id(named: str) -> str fails { fcli.Error } {
+    let id = named.strip_prefix("org:") ?? named
+    match fragment.core.org.valid_org_id(id) {
+        true => "$id",
+        false => fail usage("${base.quoted(named)} is no org's id: org-<16 hex>, as `fragment operator orgs` prints it"),
+    }
+}
+
+/// An org's ledger, as an operator reads it, in one line.
+pub fn org_ledger_line(c: fragment.cli.api.Client, org: str) -> str needs { fcli.All } fails { fcli.Error } {
+    let v = admin_answer(c, c.get("/api/admin/orgs/$org/ledger")?)?
+    "$org: ${money(v, "balanceMicros")} left, ${money(v, "spentMicros")} of its ${money(v, "budgetMicros")} budget spent this month"
+}
+
+priv fn money(v: std.json.Value, k: str) -> str {
+    fragment.core.price.book.dollars(js.at(v, k).as_i64() ?? 0)
+}
+
+/// A seat's kind as the CLI takes it.
+pub fn seat_kind(kind: str) -> str fails { fcli.Error } {
+    match kind {
+        "seat" => "seat",
+        "always-on" | "seat_always_on" => "seat_always_on",
+        other => fail usage("a seat's kind is seat or always-on, not ${base.quoted(other)}"),
+    }
+}
+
+/// The client an operator's command signs with: the operator key's file
+/// (the flag, else FRAGMENT_OPERATOR_KEY_FILE), else this machine's key.
+pub fn operator_client(host: Option<str>, verbose: bool, key_file: Option<str>) -> fragment.cli.api.Client needs { fcli.All } fails { fcli.Error } {
+    match fragment.cli.operator.key_file(key_file, fcli.env(fragment.cli.operator.KEY_FILE_ENV)) {
+        .Some(file) => {
+            let c = fragment.cli.api.Client.new(resolve_host(host, load_config()), fragment.cli.operator.read_key(file)?)
+            c.verbose = verbose
+            c
+        }
+        .None => require_client(host, verbose)?,
+    }
+}
+
+/// The ids a wake's failure names (every one, and why, is on stderr).
+pub const WAKE_NAMED_MAX: u64 = 20
+
+/// What a SimpleX move does next from the step its record stands at
+/// (`operator simplex-move`; the admin Worker says only the step).
+pub fn simplex_next(step: str) -> str {
+    match step {
+        "" => "make its connector, hand its link over, connect its door",
+        "making" => "make its connector by the name its record holds (one a stopped move made: --back first), hand its link over, connect its door",
+        "made" => "hand its link over, connect its door",
+        "imported" => "bind its connector and connect its door",
+        "bound" => "connect its door",
+        "connecting" => "wait for its door to link",
+        "offered" => "nothing: its person keeps it, or starts a new chat, on its connector's setup page",
+        "done" => "nothing: moved",
+        _ => "a step this release does not know",
+    }
+}
+
+/// An admin call's answer as JSON, or its refusal.
+pub fn admin_answer(c: fragment.cli.api.Client, resp: fragment.cli.api.Resp) -> std.json.Value fails { fcli.Error } {
+    c.call(resp)?
+}
+
+/// A SimpleX move's `go` refused because its connector's name is taken:
+/// made by a move that stopped. Its next step is the move's own, never
+/// `name_taken`'s hint to remove the fragment (the move deletes nothing:
+/// `--back` archives it).
+pub fn stopped_making(e: fcli.Error) -> fcli.Error {
+    match e.coded {
+        .Some(ce) if ce.code == fragment.cli.api.Code.NameTaken => fcli.coded(fragment.cli.api.Code.InvalidRequest, "${ce.msg}: its connector was made by a move that stopped: --back archives it, then --yes"),
+        _ => e.clone(),
+    }
+}

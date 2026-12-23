@@ -1,0 +1,481 @@
+/// Whole turns against a scripted model, the host's side of them played by
+/// `World`.
+namespace fragment.finite_agent.turn
+
+/// What a test's host holds: the model's streams, one per call, and what it
+/// was asked, told and offered.
+priv struct World {
+    responses: std.sync.Mutex<Vec<Vec<str>>>,
+    /// What is left of the stream being read.
+    lines: std.sync.Mutex<Vec<str>>,
+    requests: std.sync.Mutex<Vec<std.json.Value>>,
+    drafts: std.sync.Mutex<Vec<str>>,
+    calls: std.sync.Mutex<Vec<(str, std.json.Value)>>,
+    stopped: std.sync.Atomic<bool>,
+    /// What runs would wait for ever (Rust's `pending()`): only a stop ends it.
+    pending: std.sync.Atomic<bool>,
+}
+
+/// The host's tools in a test.
+priv enum Host {
+    Notes(Notes),
+    /// Still being listed when the turn is stopped.
+    Listing,
+    /// Failing to list as the turn is stopped.
+    Failing,
+}
+
+/// `search`, answering `answer`, its calls kept. With `stop`, a call stops
+/// the turn and never answers.
+priv struct Notes {
+    names: Vec<str>,
+    answer: str,
+    stop: bool,
+}
+
+priv fn answering(answer: str) -> Host {
+    .Notes(Notes { names: ["search"], answer: answer.clone(), stop: false })
+}
+
+priv layer FakeTransport(world: World): fragment.finite_agent.provider.StreamTransport {
+    fn open_stream(request: std.json.Value) fails { oi_kit.ProviderError } {
+        world.requests.with({ mut l => l.push(request.clone()) })
+        let next: Vec<str> = []
+        world.responses.with({ mut l => if !l.is_empty() { next = (try l.remove(0)).ok() ?? [] } })
+        world.lines.with({ mut l => l = next.clone() })
+    }
+
+    fn next_line() -> Option<str> fails { base.Oops } {
+        let next: Option<str> = .None
+        world.lines.with({ mut l => if !l.is_empty() { next = (try l.remove(0)).ok() } })
+        next
+    }
+
+    fn close_stream() {
+        world.lines.with({ mut l => l = [] })
+    }
+}
+
+priv layer RecordingDrafts(world: World): DraftSink {
+    fn on_draft(text: str) {
+        world.drafts.with({ mut l => l.push(text.clone()) })
+    }
+}
+
+priv layer Stops(world: World): oi_kit.Cancel {
+    fn stopped() -> bool { world.stopped.load(.SeqCst) }
+
+    /// `work` that came to `pending` has not ended.
+    fn until(work: () -> ()) -> bool {
+        work()
+        !world.pending.swap(false, .SeqCst)
+    }
+}
+
+priv layer Hosts(world: World, host: Host): fragment.finite_agent.tools.ToolProvider {
+    fn tools() -> Vec<fragment.finite_agent.tools.ToolSpec> fails { base.Oops } {
+        match host {
+            .Notes(notes) => notes.names.map({ n => fragment.finite_agent.tools.ToolSpec { name: n.clone(), description: "Search the owner's notes.", input_schema: search_schema() } }),
+            .Listing => {
+                world.pending.store(true, .SeqCst)
+                []
+            }
+            .Failing => {
+                world.stopped.store(true, .SeqCst)
+                fail base.oops("the listing failed")
+            }
+        }
+    }
+
+    fn call(name: str, arguments: std.json.Value) -> Result<str, str> {
+        let .Notes(notes) = host else { return .Ok("") }
+        world.calls.with({ mut l => l.push((name.clone(), arguments.clone())) })
+        if notes.stop {
+            world.stopped.store(true, .SeqCst)
+            world.pending.store(true, .SeqCst)
+        }
+        .Ok(notes.answer.clone())
+    }
+}
+
+priv fn search_schema() -> std.json.Value {
+    js.kept([
+        ("type", js.text("object")),
+        ("properties", js.kept([("query", js.kept([("type", js.text("string"))]))])),
+        ("required", js.list([js.text("query")])),
+    ])
+}
+
+priv fn line(id: str, delta: str, finish: str) -> str {
+    "data: {\"id\":\"$id\",\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":$finish}]}"
+}
+
+/// What a turn came to, and what its host was asked.
+priv struct Ran {
+    res: Result<TurnResult, base.Oops>,
+    requests: Vec<std.json.Value>,
+    drafts: Vec<str>,
+    calls: Vec<(str, std.json.Value)>,
+}
+
+priv fn turn(responses: Vec<Vec<str>>, config: TurnConfig) -> Ran needs { rusqlite.Raw } fails { base.Oops } {
+    turn_with(responses, config, .None, false)?
+}
+
+/// A turn over `responses`, one per model call, with the tools of `host` or
+/// none, stopped before it starts or not.
+priv fn turn_with(responses: Vec<Vec<str>>, config: TurnConfig, host: Option<Host>, stopped: bool) -> Ran needs { rusqlite.Raw } fails { base.Oops } {
+    let world = World {
+        responses: std.sync.Mutex.new(responses.clone()),
+        lines: std.sync.Mutex.new([]),
+        requests: std.sync.Mutex.new([]),
+        drafts: std.sync.Mutex.new([]),
+        calls: std.sync.Mutex.new([]),
+        stopped: std.sync.Atomic.new(stopped),
+        pending: std.sync.Atomic.new(false),
+    }
+    let res = ran_in(world, config, host)
+    let World { responses, lines, requests, drafts, calls, .. } = move world
+    let _ = std.sync.Mutex.into_inner(move responses)
+    let _ = std.sync.Mutex.into_inner(move lines)
+    Ran {
+        res,
+        requests: std.sync.Mutex.into_inner(move requests),
+        drafts: std.sync.Mutex.into_inner(move drafts),
+        calls: std.sync.Mutex.into_inner(move calls),
+    }
+}
+
+priv fn ran_in(world: World, config: TurnConfig, host: Option<Host>) -> Result<TurnResult, base.Oops> needs { rusqlite.Raw } {
+    let made = try fragment.finite_agent.sql.in_memory()
+    let conn = match made {
+        .Ok(conn) => conn,
+        .Err(e) => return .Err(e),
+    }
+    let res = provide { fragment.finite_agent.sql.TestSql(conn), FakeTransport(world), RecordingDrafts(world), Stops(world) } {
+        match host {
+            .Some(host) => provide { Hosts(world, host) } { try juniper(config) },
+            .None => provide { fragment.finite_agent.tools.NoTools() } { try juniper(config) },
+        }
+    }
+    let _ = try conn.close()
+    res
+}
+
+priv fn juniper(config: TurnConfig) -> TurnResult needs { fragment.finite_agent.sql.Sql, fragment.finite_agent.provider.StreamTransport, fragment.finite_agent.tools.ToolProvider, DraftSink, oi_kit.Cancel } fails { base.Oops } {
+    let mem = fragment.finite_agent.memory.MemoryEngine.new(fragment.finite_agent.memory.HybridConfig.default())
+    let provider = fragment.finite_agent.provider.StreamingOpenAiProvider.new("fake", .WorkersAi, .Low)
+    run_turn(
+        TurnInput {
+            system: "You are Juniper, an agent on Fragment.",
+            scope: .OwnerAll,
+            chat_id: "chat_1",
+            chat_title: "Status",
+            now_iso: "2026-12-09T12:00:00Z",
+            user_message: "What is the Pro plan's price?",
+        },
+        config,
+        mem,
+        mut provider,
+    )?
+}
+
+/// Goal: a turn of words is one model call, its system prompt the
+/// agent's own words, offered no tools, its reply streamed as drafts.
+test "a reply streams as drafts in one call with no tools" {
+    let ran = provide { rusqlite.Raw } { turn(
+        [[
+            line("c1", r#"{"role":"assistant","content":"Pro is "}"#, "null"),
+            line("c1", r#"{"content":"$29/mo."}"#, r#""stop""#),
+            "data: [DONE]",
+        ]],
+        TurnConfig.new("medium"),
+    )? }
+    let res = ran.res.clone()?
+    assert res.answer == "Pro is $$29/mo."
+    assert (res.model_calls, res.stopped, res.bounded) == (1, false, false)
+    assert ran.drafts == ["Pro is ", "Pro is $$29/mo."] // each chunk's text so far
+    let requests = ran.requests
+    let sent = requests[0]
+    assert js.at(sent, "model") == js.of("medium")
+    assert sent.get_view("tools").is_none() || js.items(js.at(sent, "tools")).is_empty() // no tools offered: {sent}
+    let system = (js.at(js.nth(js.at(sent, "messages"), 0), "content").as_str() ?? std.Default.default())
+    assert system.starts_with("You are Juniper, an agent on Fragment.") // {sent}
+}
+
+/// Goal: a tool the model asks for though none exists is answered as
+/// unknown, and the model's next call answers in words.
+test "an unknown tool is refused and the turn goes on" {
+    let ran = provide { rusqlite.Raw } { turn(
+        [
+            [
+                line("c1", r#"{"role":"assistant","tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"run_code","arguments":"{}"}}]}"#, r#""tool_calls""#),
+                "data: [DONE]",
+            ],
+            [line("c2", r#"{"role":"assistant","content":"I can only answer in words."}"#, r#""stop""#), "data: [DONE]"],
+        ],
+        TurnConfig.new("medium"),
+    )? }
+    let res = ran.res.clone()?
+    assert res.answer == "I can only answer in words."
+    assert res.model_calls == 2
+}
+
+/// Goal: a model that keeps asking for tools is bounded by the turn's
+/// model calls, and the turn says so.
+priv fn ask(n: u32) -> Vec<str> {
+    [
+        line("c", "{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"tc$n\",\"type\":\"function\",\"function\":{\"name\":\"x\",\"arguments\":\"{}\"}}]}", r#""tool_calls""#),
+        "data: [DONE]",
+    ]
+}
+
+test "a turn is bounded in model calls" {
+    let config = TurnConfig { max_model_calls: 2, ..TurnConfig.new("medium") }
+    let ran = provide { rusqlite.Raw } { turn([ask(1), ask(2), ask(3)], config)? }
+    let res = ran.res.clone()?
+    assert res.bounded // {res:?}
+    assert ran.requests.len() == 2 // no call past the bound
+    assert res.answer.contains("turn limit of 2") // {}
+}
+
+/// Every request four toolless turns send, in order (words, an unknown
+/// tool, a malformed call, the bound): what a turn offered no tools sends
+/// the model, pinned byte for byte.
+priv fn toolless_requests() -> Vec<std.json.Value> needs { rusqlite.Raw } fails { base.Oops } {
+    let words: Vec<Vec<str>> = [[
+        line("c1", r#"{"role":"assistant","content":"Pro is "}"#, "null"),
+        line("c1", r#"{"content":"$29/mo."}"#, r#""stop""#),
+        "data: [DONE]",
+    ]]
+    let unknown: Vec<Vec<str>> = [
+        [
+            line("c1", r#"{"role":"assistant","tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"run_code","arguments":"{}"}}]}"#, r#""tool_calls""#),
+            "data: [DONE]",
+        ],
+        [line("c2", r#"{"role":"assistant","content":"I can only answer in words."}"#, r#""stop""#), "data: [DONE]"],
+    ]
+    let malformed: Vec<Vec<str>> = [
+        [
+            line("c1", r#"{"role":"assistant","tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"run_code","arguments":"{not json"}}]}"#, r#""tool_calls""#),
+            "data: [DONE]",
+        ],
+        [line("c2", r#"{"role":"assistant","content":"In words, then."}"#, r#""stop""#), "data: [DONE]"],
+    ]
+    let all = []
+    for (responses, config) in [
+        (words, TurnConfig.new("medium")),
+        (unknown, TurnConfig.new("medium")),
+        (malformed, TurnConfig.new("medium")),
+        ([ask(1), ask(2), ask(3), ask(4), ask(5)], TurnConfig.new("medium")),
+    ] {
+        let ran = turn(responses, config)?
+        all.append_cloned(ran.requests)
+    }
+    all
+}
+
+/// Goal: a turn offered no tools sends the model exactly what it sent
+/// before tools existed (the fixture was written from that code), its
+/// answers to an unknown tool and a malformed call and its bound of 4
+/// model calls included.
+test "a turn with no tools sends what it always sent" {
+    let sent = provide { rusqlite.Raw } { toolless_requests()? }
+    let golden: std.json.Value = std.json.decode(EMBED_TOOLLESS_REQUESTS_JSON)?
+    assert js.list(sent) == golden
+}
+
+/// One model call asking for these tools: (id, name, arguments).
+priv fn asks(calls: [(str, str, str)]) -> Vec<str> {
+    let calls: Vec<std.json.Value> = seq.numbered(calls)
+        .map({ pair => let (i, (id, name, args)) = pair; js.obj([
+            ("index", js.of(i)),
+            ("id", js.of(id)),
+            ("type", js.text("function")),
+            ("function", js.obj([("name", js.of(name)), ("arguments", js.of(args))])),
+        ])
+        })
+    [line("c", js.obj([("role", js.text("assistant")), ("tool_calls", js.list(calls))]).encode(), r#""tool_calls""#), "data: [DONE]"]
+}
+
+priv fn says(text: str) -> Vec<str> {
+    [line("w", js.obj([("role", js.text("assistant")), ("content", js.of(text))]).encode(), r#""stop""#), "data: [DONE]"]
+}
+
+/// The tool messages the model was sent in call `n`, by their call's id.
+priv fn tool_answers(ran: Ran, n: u64) -> Vec<(str, str)> {
+    js.items(js.at(ran.requests[n], "messages"))
+        .filter({ m => js.word(m, "role") == "tool" })
+        .map({ m => (js.word(m, "tool_call_id"), js.word(m, "content")) })
+}
+
+/// Goal: a tool the turn offers is offered the model with its schema,
+/// called with the model's arguments, and its answer read by the
+/// model's next call, which answers in words.
+test "a tool the turn offers is called and its answer read" {
+    let notes = answering("n-3: Bees: spring inspection")
+    let responses: Vec<Vec<str>> = [asks([("tc1", "search", r#"{"query":"bees"}"#)]), says("You have one bee note.")]
+    let ran = provide { rusqlite.Raw } { turn_with(responses, TurnConfig.new("medium"), .Some(notes), false)? }
+    let res = ran.res.clone()?
+    assert res.answer == "You have one bee note."
+    assert (res.model_calls, res.stopped, res.bounded) == (2, false, false)
+    assert ran.calls == [("search", js.obj([("query", js.text("bees"))]))]
+    let offered = js.at(ran.requests[0], "tools").clone()
+    assert js.at(js.at(js.nth(offered, 0), "function"), "name") == js.of("search") // {offered}
+    assert js.at(js.at(js.at(js.nth(offered, 0), "function"), "parameters"), "required") == js.list([js.text("query")]) // {offered}
+    assert tool_answers(ran, 1) == [("tc1", "n-3: Bees: spring inspection")]
+}
+
+/// Goal: a turn's tool calls are bounded: one past the bound runs
+/// nothing and tells the model so, and the model still answers.
+test "a turn is bounded in tool calls" {
+    let notes = answering("found")
+    let config = TurnConfig { tools: fragment.finite_agent.tools.ToolLimits { calls: 2, ..fragment.finite_agent.tools.ToolLimits.default() }, ..TurnConfig.new("medium") }
+    let three = asks([("a", "search", r#"{"query":"1"}"#), ("b", "search", r#"{"query":"2"}"#), ("c", "search", r#"{"query":"3"}"#)])
+    let ran = provide { rusqlite.Raw } { turn_with([three, says("Done.")], config, .Some(notes), false)? }
+    let res = ran.res.clone()?
+    assert res.answer == "Done."
+    assert ran.calls.len() == 2 // no call past the bound runs
+    let answers = tool_answers(ran, 1)
+    assert answers.len() == 3 // every call is answered: {answers:?}
+    assert answers[2].1.contains("this turn has made its 2 tool calls") // {answers:?}
+}
+
+/// Goal: a result longer than the bound is cut, at a character's edge,
+/// before the model reads it, and says so.
+test "a long result is cut before the model reads it" {
+    let notes = answering(std.text.repeat("x", 100))
+    let config = TurnConfig { tools: fragment.finite_agent.tools.ToolLimits { result_bytes: 64, ..fragment.finite_agent.tools.ToolLimits.default() }, ..TurnConfig.new("medium") }
+    let ran = provide { rusqlite.Raw } { turn_with([asks([("a", "search", "{}")]), says("ok")], config, .Some(notes), false)? }
+    let read = tool_answers(ran, 1)[0].1.clone()
+    assert read == "${std.text.repeat("x", 30)}\n[cut: the first 30 of 100 bytes]"
+    assert read.len() <= 64 // the note within the bound: {}
+}
+
+/// Goal: a turn offered tools has its own bound on model calls (not a
+/// toolless turn's 4), and says it stopped there, even when each round
+/// asks for a tool it has and one it does not.
+test "a turn with tools is bounded by its own model calls" {
+    let config = TurnConfig { tools: fragment.finite_agent.tools.ToolLimits { model_calls: 6, ..fragment.finite_agent.tools.ToolLimits.default() }, ..TurnConfig.new("medium") }
+    let rounds: Vec<Vec<str>> = []
+    for n in 0..8 { rounds.push(asks([("t$n", "search", "{}"), ("u$n", "run_code", "{}")])) }
+    let ran = provide { rusqlite.Raw } { turn_with(rounds, config, .Some(answering("again")), false)? }
+    let res = ran.res.clone()?
+    assert res.bounded // {res:?}
+    assert ran.requests.len() == 6 // no call past the bound
+    assert res.answer.contains("turn limit of 6") // {}
+}
+
+/// Goal: a tool the model asks for that the turn does not offer is
+/// answered as unknown beside the ones it does, and nothing runs for it.
+test "a tool not offered is answered as unknown" {
+    let notes = answering("found")
+    let responses: Vec<Vec<str>> = [asks([("a", "run_code", "{}"), ("b", "search", r#"{"query":"q"}"#)]), says("ok")]
+    let ran = provide { rusqlite.Raw } { turn_with(responses, TurnConfig.new("medium"), .Some(notes), false)? }
+    let res = ran.res.clone()?
+    assert res.answer == "ok"
+    assert ran.calls.len() == 1 // only the offered tool ran
+    let answers = tool_answers(ran, 1)
+    let unknown = (answers.find({ a => a.0 == "a" }).map({ move a => a.1.clone() }) ?? "")
+    assert unknown.contains("run_code") && unknown.contains("search") // it names the tools there are: {answers:?}
+    assert answers.any({ pair => let (id, t) = pair; id == "b" && t == "found" }) // {answers:?}
+}
+
+/// Goal: a call the model sends malformed is answered with why, runs
+/// nothing, and the turn goes on.
+test "a malformed call is answered and the turn goes on" {
+    let notes = answering("found")
+    let ran = provide { rusqlite.Raw } { turn_with([asks([("a", "search", "{not json")]), says("ok")], TurnConfig.new("medium"), .Some(notes), false)? }
+    let res = ran.res.clone()?
+    assert (res.answer, res.model_calls) == ("ok", 2)
+    assert ran.calls.is_empty() // nothing ran
+    let answers = tool_answers(ran, 1)
+    assert answers.len() == 1 && answers[0].0 == "a" && answers[0].1.contains("error") // {answers:?}
+}
+
+/// Goal: a stop while a tool runs stops the turn: the tool's answer is
+/// never waited for, and no model call follows.
+test "a stop stops a slow tool" {
+    let notes = Host.Notes(Notes { names: ["search"], answer: "", stop: true })
+    let responses: Vec<Vec<str>> = [asks([("a", "search", "{}")]), says("never")]
+    let ran = provide { rusqlite.Raw } { turn_with(responses, TurnConfig.new("medium"), .Some(notes), false)? }
+    let res = ran.res.clone()?
+    assert res.stopped // {res:?}
+    assert ran.requests.len() == 1 // no model call after the stop
+}
+
+/// Goal: a stop while one tool runs starts none of the others the
+/// model asked for in the same answer.
+test "a stop starts no further tool" {
+    let notes = Host.Notes(Notes { names: ["search"], answer: "", stop: true })
+    let two = asks([("a", "search", r#"{"query":"1"}"#), ("b", "search", r#"{"query":"2"}"#)])
+    let ran = provide { rusqlite.Raw } { turn_with([two, says("never")], TurnConfig.new("medium"), .Some(notes), false)? }
+    let res = ran.res.clone()?
+    assert res.stopped // {res:?}
+    assert ran.calls.len() == 1 // the second never started
+}
+
+/// Goal: a stop while the host lists its tools stops the turn, with no
+/// model call.
+test "a stop while tools are listed stops the turn" {
+    let ran = provide { rusqlite.Raw } { turn_with([says("never")], TurnConfig.new("medium"), .Some(.Listing), true)? }
+    let res = ran.res.clone()?
+    assert res.stopped // {res:?}
+    assert ran.requests.is_empty() // no model call
+}
+
+/// Goal: a stop while the host lists its tools is a stop, even if the
+/// listing then fails.
+test "a stop is a stop whatever the listing comes to" {
+    let ran = provide { rusqlite.Raw } { turn_with([says("never")], TurnConfig.new("medium"), .Some(.Failing), false)? }
+    let res = ran.res.clone()?
+    assert res.stopped // {res:?}
+    assert ran.requests.is_empty() // no model call
+}
+
+/// Goal: a model's answer that breaks after naming a tool runs no tool,
+/// and no model call follows: the turn ends on the error.
+test "a broken answer runs no tool" {
+    let notes = answering("found")
+    let broken = asks([("a", "search", r#"{"query":"q"}"#)])
+    broken.insert(1, r#"data: {"error":{"message":"upstream failed","type":"server_error"}}"#)?
+    let ran = provide { rusqlite.Raw } { turn_with([broken, says("never")], TurnConfig.new("medium"), .Some(notes), false)? }
+    assert ran.calls.is_empty() // nothing ran
+    assert ran.requests.len() == 1 // no model call after the error
+}
+
+/// Goal: a model that names its calls the same in each answer (as some
+/// do, `functions.search:0`) has each call run and answered.
+test "a call id used again is still run" {
+    let notes = answering("found")
+    let rounds: Vec<Vec<str>> = [asks([("functions.search:0", "search", r#"{"query":"1"}"#)]), asks([("functions.search:0", "search", r#"{"query":"2"}"#)]), says("Both found.")]
+    let ran = provide { rusqlite.Raw } { turn_with(rounds, TurnConfig.new("medium"), .Some(notes), false)? }
+    let res = ran.res.clone()?
+    assert res.answer == "Both found."
+    let asked: Vec<std.json.Value> = ran.calls.map({ pair => let (_, a) = pair; js.at(a, "query").clone() })
+    assert asked == [js.text("1"), js.text("2")]
+    assert tool_answers(ran, 2).len() == 2 // each call answered, under an id of its own
+}
+
+/// Goal: a toolless turn keeps its 16 steps whatever its bound on model
+/// calls, as before tools.
+test "a toolless turn keeps its sixteen steps" {
+    let rounds: Vec<Vec<str>> = []
+    for n in 0..20 { rounds.push(asks([("tc$n", "run_code", "{not json")])) }
+    let config = TurnConfig { max_model_calls: 18, ..TurnConfig.new("medium") }
+    let ran = provide { rusqlite.Raw } { turn_with(rounds, config, .None, false)? }
+    let err = match ran.res {
+        .Ok(_) => "",
+        .Err(e) => e.says,
+    }
+    assert err.contains("exceeded 16") // {err}
+}
+
+/// Goal: a host offering two tools of one name is an error, before any
+/// model call.
+test "two tools of one name are refused" {
+    let notes = Host.Notes(Notes { names: ["search", "search"], answer: "", stop: false })
+    let ran = provide { rusqlite.Raw } { turn_with([says("never")], TurnConfig.new("medium"), .Some(notes), false)? }
+    let .Err(err) = ran.res else { fail base.oops("refused") }
+    assert "$err".contains("two tools are named \"search\"") // {err:#}
+}

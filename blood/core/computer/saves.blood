@@ -1,0 +1,940 @@
+/// What the Computer DO knows of its saves (`Saves`): the saves of `/data` it
+/// keeps, the snapshot that caches one, what each start restored, and the
+/// records left to delete.
+namespace fragment.core.computer.saves
+
+/// Records one save holds at most: one per directory it saves.
+pub const SAVE_RECORDS_MAX: u64 = 4
+/// Records let go of and not deleted yet, at most (`Saves::let_go`): a few
+/// saves' worth, since deletes that keep failing while saves work are not
+/// expected (both are R2's). Past it the oldest is no longer tried, its
+/// archive left in R2, as the DO logs.
+pub const FORGETTING_MAX: u64 = 4 * SAVE_RECORDS_MAX
+
+/// A save of `/data`, as the Computer DO keeps it: the `DirectoryBackup`
+/// records it was taken as (the authority on what a wake restores, handed
+/// back to restore and to delete them), and what the platform knows of it.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct Save {
+    /// 1 for a computer's first save, one more for each after it.
+    pub number: u64,
+    /// Its first record's id (a UUID): what a snapshot names as its save,
+    /// and what a wake says it restored.
+    pub id: str,
+    /// The start it is of.
+    pub generation: u64,
+    pub at_ms: i64,
+    /// The number its lifecycle gave the save that took it (`Action::Save`'s
+    /// `seq`, one more for each save asked, never reset while its saves are
+    /// kept: both live in its DO alone): saves of one start that ran at once
+    /// are kept in this order (`overtaken`), the order they were asked in,
+    /// not the order they ended in, whatever their clocks. Unset in a save
+    /// kept before it was stored (before #1378): one kept before this
+    /// release's DO ran any save, so newer than none of its saves.
+    @shape.Serde(default: true, omit_empty: true)
+    pub seq: Option<u64>,
+    /// Whether the guest answered the hold before it was taken.
+    pub held: bool,
+    /// Its `DirectoryBackup` records, a directory's before any inside it
+    /// (the order they restore in).
+    pub records: Vec<std.json.Value>,
+    /// Its restore failed as a whole save (an archive gone or corrupt), or
+    /// the image's check of what it restored did: no start uses it again.
+    @shape.Serde(default: true)
+    pub unusable: bool,
+    /// When it was set aside (ms), by an operator's choice of an older save
+    /// (`Saves::choose`) or as too big for its disk (`Saves::too_big`):
+    /// kept, and its owner's export reads it, but no start restores it, and
+    /// it is let go of `SET_ASIDE_KEPT_MS` after this. Set on the saves set
+    /// aside alone.
+    @shape.Serde(default: true, omit_empty: true)
+    pub set_aside_ms: Option<i64>,
+    /// It was set aside because its restore found no room on its disk
+    /// (`Saves::too_big`), not by an operator: its owner is told so.
+    @shape.Serde(default: true, omit_empty: true)
+    pub too_big: bool,
+}
+
+impl std.Json for Save {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("number", x.number)
+        o.field("id", x.id)
+        o.field("generation", x.generation)
+        o.field("atMs", x.at_ms)
+        o.field_if(x.seq.is_some(), "seq", x.seq)
+        o.field("held", x.held)
+        o.field("records", x.records)
+        o.field("unusable", x.unusable)
+        o.field_if(x.set_aside_ms.is_some(), "setAsideMs", x.set_aside_ms)
+        o.field_if(x.too_big, "tooBig", x.too_big)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Save.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Save {
+            number: f.need("number")?,
+            id: f.need("id")?,
+            generation: f.need("generation")?,
+            at_ms: f.need("atMs")?,
+            seq: f.or("seq", std.Default.default())?,
+            held: f.need("held")?,
+            records: f.need("records")?,
+            unusable: f.or("unusable", std.Default.default())?,
+            set_aside_ms: f.or("setAsideMs", std.Default.default())?,
+            too_big: f.or("tooBig", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Save")
+    }
+}
+
+pub fn Save.view(me: Save) -> fragment.proto.computer.ComputerSave {
+    fragment.proto.computer.ComputerSave { number: me.number, id: me.id.clone(), at: me.at_ms, generation: me.generation, held: me.held, unusable: me.unusable, set_aside: me.set_aside_ms }
+}
+
+/// Why an operator's choice of a save (`Saves::choose`) was refused:
+/// nothing changed.
+@derive(Eq)
+pub enum NotChosen {
+    /// No save of that number is kept: these are, newest first.
+    NotKept { kept: Vec<u64> },
+    /// It was found unusable: no start restores it.
+    Unusable,
+}
+
+/// A container snapshot: a cache of one save, for one image (docs/computers.md,
+/// "Saves and what a wake restores"). A wake uses it only while `save` is
+/// the current save and `image` the pinned image's reference, so it only
+/// ever makes a wake faster, never different.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Snapshot {
+    pub id: str,
+    /// The image's reference it was taken of (a name can stand for another
+    /// image after a redeploy).
+    pub image: str,
+    /// The id of the save it was taken with, in the same sleep.
+    pub save: str,
+}
+
+/// What a start restores, chosen as it begins.
+@derive(Eq)
+pub enum Plan {
+    /// The snapshot `id`, of the current save, and the image's reference
+    /// it was taken of: what the start runs.
+    Snapshot { id: str, image: str },
+    /// The image, then the current save.
+    Backup,
+    /// The image, with an empty `/data`: there is no save.
+    Nothing,
+    /// The image, its `/data` its disk (docs/computers.md, "A disk"),
+    /// mounted by its guest as it was at its last flush: nothing restored,
+    /// nothing held.
+    Disk,
+}
+
+pub fn Plan.source(me: Plan) -> fragment.proto.computer.RestoreSource {
+    match me {
+        .Snapshot { .. } => fragment.proto.computer.RestoreSource.Snapshot,
+        .Backup => fragment.proto.computer.RestoreSource.Backup,
+        .Nothing => fragment.proto.computer.RestoreSource.Nothing,
+        .Disk => fragment.proto.computer.RestoreSource.Disk,
+    }
+}
+
+/// When its start asks its owner's Vault for the hosts its agents'
+/// secrets go to, so its egress catches them before its guest can send
+/// a placeholder there (FIN-466).
+pub fn Plan.vault_asked(me: Plan) -> VaultAsked {
+    match me {
+        .Backup => VaultAsked.Beside,
+        .Snapshot { .. } | .Nothing | .Disk => VaultAsked.Before,
+    }
+}
+
+/// When a start asks the Vault (`Plan::vault_asked`).
+@derive(Copy, Eq)
+pub enum VaultAsked {
+    /// Before the container starts: its guest runs at once, nothing holding
+    /// it, so nothing it sends may find a host uncaught (no window).
+    Before,
+    /// Beside the container's start, never in its way: the start holds its
+    /// guest until it lets it go (a restore's gate), and catches the hosts
+    /// first. Never a snapshot's: the hold its sleep put on before it lasts
+    /// its lifetime from its write (FIN-1176), so a snapshot older than
+    /// that wakes its guest unheld.
+    Beside,
+}
+
+/// The start under way, and what it restores.
+@derive(Copy, Eq, std.Json, shape.Serde)
+pub struct Starting {
+    pub generation: u64,
+    pub from: fragment.proto.computer.RestoreSource,
+}
+
+/// What the Computer DO knows of its saves, kept whole beside its
+/// `Lifecycle`. Each method is one fact the DO learned, applied as it
+/// happened; nothing here reaches the container. A record stored before it
+/// kept several saves (its one `backup`) is not read: a hard cut, so a
+/// computer saved before then wakes with an empty `/data`, its agents'
+/// selves coming back from their repos.
+@derive(Eq, Default, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Saves {
+    /// The saves kept that a start may restore, newest first: at most
+    /// `SAVES_KEPT` and the one its running life came up from.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv saves: Vec<Save>,
+    /// The saves set aside (`choose`), newest first, at most
+    /// `SET_ASIDE_MAX`: kept apart from `saves`, so no start restores one
+    /// and no rotation of them lets one go, a release from before them
+    /// included (it reads none, and restores the save chosen: Codex on
+    /// this field's PR). Each until `SET_ASIDE_KEPT_MS` after it was set
+    /// aside.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    priv aside: Vec<Save>,
+    /// The last save's number.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv numbered: u64,
+    /// The snapshot of the current save, when its sleep took one.
+    priv snapshot: Option<Snapshot>,
+    /// The start under way: an exit before it comes up is its own failure.
+    priv starting: Option<Starting>,
+    /// How the last life ended, until the next start that comes up reads it.
+    priv ended: Option<fragment.core.computer.lifecycle.event.Ended>,
+    /// The save that held all the last life did as it ended (`ended`): read
+    /// then, while its own save is still kept, since saves of starts that
+    /// never came up may push it out before a start comes up. None when
+    /// stored before it was kept, or not known: worked out as it is read.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    priv ended_in: Option<EndedIn>,
+    /// What the last start that came up restored.
+    priv restored: Option<fragment.proto.computer.ComputerRestore>,
+    /// The image the last start that came up runs: what a snapshot its
+    /// sleep takes is of (a pin while it runs changes the next start's).
+    priv running: Option<Running>,
+    /// Starts that went back in time.
+    priv rollbacks: u64,
+    /// Records no save holds now that the DO has not deleted yet, oldest
+    /// first: each stays until its delete worked (`forgot`), so one that
+    /// failed is tried again by the next.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv forgetting: Vec<std.json.Value>,
+    /// The newest start that went back in time, kept for its owner's notice
+    /// (`notices`) whatever starts come after, until they say they saw it.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv went_back: Option<WentBack>,
+    /// The newest lost life its owner saw the notice of (`saw`): a
+    /// `went_back` of it, or of an earlier life, is told no more.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub seen: u64,
+    /// Its owner restarted it: the next start is from the image and the
+    /// save, never a snapshot (one could carry what broke it outside
+    /// `/data`), and no snapshot is kept until a start comes up.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv fresh: bool,
+    /// Its disk as last read (`measured`), and whether its owner is told it
+    /// is filling (a latch: `disk_filling` sets it, `disk_clear` clears it):
+    /// a cache, which a release from before it drops as it writes its saves
+    /// back (the next read sets both again).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub disk: Option<fragment.core.computer.disk.ComputerDisk>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub disk_told: bool,
+}
+
+/// The save that held all a life did as it ended (`Saves::ended`): `save`,
+/// or none (an empty `/data`).
+@derive(Eq, std.Json, shape.Serde)
+pub struct EndedIn {
+    pub life: u64,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub save: Option<str>,
+}
+
+/// A start that went back in time, as its owner is told of it.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct WentBack {
+    /// The life whose work since the save restored is in no save.
+    pub life: u64,
+    pub cause: fragment.proto.computer.LossCause,
+    /// When that life ended (0: before ends were timed).
+    pub ended_at_ms: i64,
+    /// What the start that went back restored.
+    pub restored: fragment.proto.computer.ComputerRestore,
+    /// That save's number (none: it restored nothing).
+    pub save: Option<u64>,
+    /// No turn ran and no port tab was used on the lost life after the save
+    /// it went back to (`Saves::unchanged`). False when stored before this
+    /// was kept: told as a change lost.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub unchanged: bool,
+    /// It went back because a newer save did not fit its disk, set aside
+    /// since that life ended (`Saves::too_big`): kept, and its owner may
+    /// still export it.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub too_big: bool,
+}
+
+/// Why a life's work since its last save is in no save, from how it ended
+/// (a start that went back after a sleep that saved fell back past a save
+/// that would not restore).
+pub fn loss_cause(e: fragment.core.computer.lifecycle.event.Ended) -> fragment.proto.computer.LossCause {
+    match (e.by, e.saved) {
+        (.Exit, _) => fragment.proto.computer.LossCause.Crash,
+        (.Sleep, false) if e.restart => fragment.proto.computer.LossCause.Restart,
+        (.Sleep, false) => fragment.proto.computer.LossCause.Unsaved,
+        (.Sleep, true) => fragment.proto.computer.LossCause.Unusable,
+    }
+}
+
+/// A start that came up, and the image's reference it runs.
+@derive(Eq, std.Json, shape.Serde)
+pub struct Running {
+    pub generation: u64,
+    pub image: str,
+}
+
+/// The saves kept that a start may restore, newest first.
+pub fn Saves.all(me: Saves) -> [Save] from { me } {
+    me.saves
+}
+
+/// The saves set aside (`choose`), newest first.
+pub fn Saves.aside(me: Saves) -> [Save] from { me } {
+    me.aside
+}
+
+/// Every save kept, set aside or not, newest first: what its view
+/// lists and its owner's export reads.
+pub fn Saves.every_save(me: Saves) -> Vec<Save> {
+    let all: Vec<Save> = seq.joined(me.saves, me.aside)
+    all.sort_by({ a, b => b.number.cmp(a.number) })
+    all
+}
+
+/// The save a start restores: the newest one not found unusable (or,
+/// with every one found so, the newest, tried again as any start is).
+pub fn Saves.current(me: Saves) -> Option<Save> {
+    base.either(me.saves.find({ s => !s.unusable }), me.saves.get_cloned(0))
+}
+
+/// What a start restores: the snapshot when it caches the current save
+/// for the pinned image (`image`, its reference: `None` with snapshots
+/// off), or for the image it ran when that save may not restore beside
+/// the largest image (`fits_any_image`: it stays on the image it has
+/// until there is room; docs/computers.md, "An image's share of the
+/// disk"); otherwise the image and the current save, or nothing when
+/// there is no save.
+pub fn Saves.plan(me: Saves, image: Option<str>) -> Plan {
+    let .Some(save) = me.current() else { return Plan.Nothing }
+    match (me.snapshot, image) {
+        (.Some(s), .Some(image)) if s.save == save.id && (s.image == image || me.update_waits()) && !save.unusable && !me.fresh => Plan.Snapshot { id: s.id.clone(), image: s.image.clone() },
+        _ => Plan.Backup,
+    }
+}
+
+/// Whether its save may not restore beside the largest image the
+/// deployment may move it to (`fits_any_image`, as its disk was last
+/// read), or its disk is told filling (`disk_filling`: at the edge, a
+/// save a little bigger no longer fits; Codex on #1422): its update
+/// waits for room, a wake that can stays on the image it has, and its
+/// owner is told to make room first.
+pub fn Saves.update_waits(me: Saves) -> bool {
+    me.disk_told || (me.disk is .Some(d) && !fragment.core.computer.disk.fits_any_image(d))
+}
+
+/// Why `plan(image)` restores the save whole, when it does (a start's
+/// line: `start_line`): the first of these the DO's facts show, beside
+/// `plan`'s own test so the two agree. `fell_back`: this wake's start
+/// from the snapshot failed (`Lifecycle::fell_back`).
+pub fn Saves.full_why(me: Saves, image: Option<str>, fell_back: bool) -> Option<fragment.core.computer.start_line.Full> {
+    if me.plan(image) != Plan.Backup {
+        return .None
+    }
+    let newest = me.saves.get_cloned(0).map({ move s => s.id })
+    let current_not_newest = me.current().map({ move s => s.id }) != newest
+    .Some(match (me.snapshot, image) {
+        (_, .None) => fragment.core.computer.start_line.Full.Off,
+        _ if me.fresh => fragment.core.computer.start_line.Full.Restart,
+        _ if (me.aside.get_view(0) is .Some(a) && !(me.saves.get_view(0) is .Some(s) && !(a.number > s.number))) => fragment.core.computer.start_line.Full.Aside,
+        _ if current_not_newest => fragment.core.computer.start_line.Full.Unusable,
+        (.Some(s), .Some(image)) if s.image != image => fragment.core.computer.start_line.Full.Image,
+        (.Some(_), _) => fragment.core.computer.start_line.Full.Other,
+        (.None, _) if fell_back => fragment.core.computer.start_line.Full.DeadSnapshot,
+        (.None, _) => match me.ended {
+            .Some(fragment.core.computer.lifecycle.event.Ended { by: .Exit, .. }) => fragment.core.computer.start_line.Full.Crash,
+            .Some(fragment.core.computer.lifecycle.event.Ended { saved: false, restart: true, .. }) => fragment.core.computer.start_line.Full.Restart,
+            .Some(fragment.core.computer.lifecycle.event.Ended { saved: false, .. }) => fragment.core.computer.start_line.Full.Unsaved,
+            .Some(fragment.core.computer.lifecycle.event.Ended { saved: true, .. }) => fragment.core.computer.start_line.Full.NoSnapshot,
+            .None => fragment.core.computer.start_line.Full.Other,
+        },
+    })
+}
+
+/// The image's reference the last start that came up ran.
+pub fn Saves.last_image(me: Saves) -> Option<str> {
+    me.running.clone().map({ move r => r.image })
+}
+
+/// Its owner restarted it: the snapshot is forgotten (only a cache), and
+/// none is kept until a start comes up, so the restart's start is from
+/// the image and the newest good save (or, past one that fails its
+/// check, an older one). Again, the same.
+pub fn Saves.restart_fresh(mut me: Saves) {
+    // while its update waits for room, a restart stays on its image
+    // too, from its snapshot (the restart's sleep takes one): fresh
+    // from the pinned image, its save may not restore (Codex on #1422)
+    if me.update_waits() {
+        return
+    }
+    me.snapshot = .None
+    me.fresh = true
+}
+
+/// Whether its next start is a restart's, fresh from the image.
+pub fn Saves.fresh(me: Saves) -> bool {
+    me.fresh
+}
+
+/// The newest start that went back in time and lost something, kept
+/// for its owner.
+pub fn Saves.went_back(me: Saves) -> Option<WentBack> {
+    me.went_back.clone()
+}
+
+/// The newest lost life a start has yet to go back for: the last life
+/// ended by an exit, or by a sleep that did not save, and no start has
+/// come up since (it is asleep, or won't wake), unless going back to the
+/// current save, as its next start does, loses nothing of it.
+pub fn Saves.pending_loss(me: Saves) -> Option<fragment.core.computer.lifecycle.event.Ended> {
+    me.ended.filter({ e => (e.by == fragment.proto.computer.LifeEnd.Exit || !e.saved) && !me.lost_nothing(e, me.current()) })
+}
+
+/// Whether going back to `back_to` (none: an empty `/data`) after the
+/// life `e` ended lost nothing: nothing was done on that life since its
+/// newest save that worked (`Ended::quiet`), and `back_to` is that save,
+/// or, with none of its own, the one it came up from. Its owner is told
+/// nothing of such a start (`notices`); its guest still reads it as a
+/// rollback (`restored`).
+priv fn Saves.lost_nothing(me: Saves, e: fragment.core.computer.lifecycle.event.Ended, back_to: Option<Save>) -> bool {
+    e.quiet && me.back_to_its_own(e, back_to)
+}
+
+/// Whether going back to `back_to` after the life `e` ended changed
+/// nothing the platform ran since: no turn ran and no port tab was used
+/// on that life since its newest save that worked (`Ended::unchanged`),
+/// and `back_to` is that save (or the one it came up from), as for
+/// `lost_nothing`. Its owner is told it went back, never that changes
+/// were lost.
+pub fn Saves.unchanged(me: Saves, e: fragment.core.computer.lifecycle.event.Ended, back_to: Option<Save>) -> bool {
+    e.unchanged && me.back_to_its_own(e, back_to)
+}
+
+/// Whether `back_to` (none: an empty `/data`) is the save that holds
+/// what the life `e` did up to its newest save that worked: that save,
+/// or, with none of its own, the one it came up from.
+priv fn Saves.back_to_its_own(me: Saves, e: fragment.core.computer.lifecycle.event.Ended, back_to: Option<Save>) -> bool {
+    let kept_in = match me.ended_in.clone().filter({ k => k.life == e.generation }) {
+        .Some(k) => Option.Some(k.save),
+        .None => me.kept_in(e.generation),
+    }
+    kept_in == .Some(back_to.clone().map({ move s => s.id }))
+}
+
+/// The save that holds what life `generation` did up to its newest save
+/// that worked, as the saves kept now say, set aside or not: that save,
+/// or, with none of its own kept, the one it came up from (none: not
+/// known).
+priv fn Saves.kept_in(me: Saves, generation: u64) -> Option<Option<str>> {
+    match me.every_save().find({ s => s.generation == generation }) {
+        .Some(own) => .Some(.Some(own.id)),
+        .None => me.restored.clone().filter({ r => r.generation == generation }).map({ move r => r.save }),
+    }
+}
+
+/// Its owner saw the notice of the lost life `life`: it, and any loss
+/// before it, is told no more. A notice read before a newer loss
+/// replaced it hides only itself (the newer is still told); a life past
+/// the newest loss told, or 0, is no notice they could have read, and is
+/// refused (`false`). Again, the same.
+pub fn Saves.saw(mut me: Saves, life: u64) -> bool {
+    me.saw_notice(life, false)
+}
+
+/// `saw`, of the notice its owner read: `too_big`, the one that says
+/// its newest save did not fit its disk (its OK says so). Any other of
+/// that life (the one told while it was pending, whose OK may come just
+/// as a start goes farther for want of room) hides only itself: the
+/// farther rollback is still told (Codex on the no-room PR).
+pub fn Saves.saw_notice(mut me: Saves, life: u64, too_big: bool) -> bool {
+    let told = std.num.max(me.went_back.clone().map({ move w => w.life }), me.pending_loss().map({ move e => e.generation }))
+    let read = life >= 1 && (told is .Some(t) && life <= t)
+    if read {
+        let farther = !too_big && (me.went_back is .Some(w) && w.life == life && w.too_big)
+        me.seen = std.num.max(me.seen, if farther { life - 1 } else { life })
+    }
+    read
+}
+
+/// The start `generation` begins, restoring `from`. A start older than
+/// the one recorded was superseded before it began: it records nothing.
+pub fn Saves.starting(mut me: Saves, generation: u64, from: fragment.proto.computer.RestoreSource) {
+    if !(me.starting is .Some(s) && !(s.generation <= generation)) {
+        me.starting = .Some(Starting { generation, from })
+    }
+}
+
+/// What the start `generation` under way restores, if it is the one.
+pub fn Saves.start_from(me: Saves, generation: u64) -> Option<fragment.proto.computer.RestoreSource> {
+    me.starting.filter({ s => s.generation == generation }).map({ move s => s.from })
+}
+
+/// A start from the snapshot failed: the snapshot is forgotten (it is
+/// only a cache), so the next start is from the image and the save
+/// . Answers the snapshot forgotten.
+pub fn Saves.snapshot_failed(mut me: Saves) -> Option<Snapshot> {
+    me.snapshot.take()
+}
+
+/// The save `id` would not restore as a whole : no start restores
+/// it again, nor a snapshot of it. Answers whether a save is left to
+/// try, which is older (each newer one was found unusable first).
+pub fn Saves.unusable(mut me: Saves, id: str) -> bool {
+    if seq.hold(mut me.saves, { s => s.id == id }) is .Some(s) {
+        s[0].unusable = true
+    }
+    if (me.snapshot is .Some(s) && s.save == id) {
+        me.snapshot = .None
+    }
+    let left = me.saves.any({ s => !s.unusable })
+    assert !left || (me.current() is .Some(c) && c.id != id) // the save found unusable is never the current one while another is left
+    left
+}
+
+/// A life ended (the lifecycle's `Step::ended`).
+pub fn Saves.ended(mut me: Saves, ended: fragment.core.computer.lifecycle.event.Ended) {
+    assert !(me.ended is .Some(e) && !(e.generation < ended.generation)) // a life ends once, after the lives before it
+    me.ended_in = me.kept_in(ended.generation).map({ move save => EndedIn { life: ended.generation, save: save.clone() } })
+    me.ended = .Some(ended)
+}
+
+/// The start `generation` came up on `image` (its reference), having
+/// restored `from` (`save`: the id of the save it restored): what it
+/// restored, and whether that went back in time, which is counted.
+/// `None` when another start began meanwhile (this one was superseded:
+/// nothing is recorded).
+pub fn Saves.came_up(mut me: Saves, generation: u64, from: fragment.proto.computer.RestoreSource, save: Option<str>, image: Option<str>, now_ms: i64) -> Option<fragment.proto.computer.ComputerRestore> {
+    if me.starting != .Some(Starting { generation, from }) {
+        return .None
+    }
+    me.starting = .None
+    me.running = image.clone().map({ move image => Running { generation, image: "$image" } })
+    assert (from is .Nothing | .Disk) == save.is_none() // a start restores a save when there is one, and a disk's none
+    let restored_save = save.clone().and_then({ move id => me.saves.find({ b => b.id == id }) })
+    let ended = me.ended.take()
+    // a life's work since its last save is in no save unless its sleep
+    // saved it, and this start restored that save (its life's newest):
+    // a crash loses it, and so does a sleep that slept unsaved
+    // a disk's start goes back in time by nothing it shipped: its last
+    // flush, a second or two before a crash, is its `/data`
+    let rollback = from != fragment.proto.computer.RestoreSource.Disk && match ended {
+        .None => false,
+        .Some(fragment.core.computer.lifecycle.event.Ended { by: .Exit, .. }) => true,
+        .Some(fragment.core.computer.lifecycle.event.Ended { by: .Sleep, generation: life, saved, .. }) => {
+            // its newest save as it ended, when that was read then
+            // (`ended_in`): one let go of since (set aside, then past its
+            // time) still held its work (Codex on this PR)
+            let newest_of_life = match me.ended_in.clone().filter({ k => k.life == life }) {
+                .Some(k) => k.save,
+                .None => base.flat(me.kept_in(life)),
+            }
+            !(saved && (restored_save is .Some(s) && s.generation == life) && newest_of_life == save)
+        }
+    }
+    let restored = fragment.proto.computer.ComputerRestore {
+        generation,
+        from,
+        save: save.clone(),
+        saved_at: restored_save.clone().map({ move s => s.at_ms }),
+        age_ms: restored_save.clone().map({ move s => std.num.max(now_ms.saturating_sub(s.at_ms), 0) }),
+        after: ended.map({ move e => e.by }),
+        rollback,
+        at: now_ms,
+    }
+    // its owner is told of it until they say they saw it (`notices`),
+    // unless it lost nothing (read before this start's `restored`
+    // replaces the lost life's)
+    let told = ended.filter({ e => rollback && !me.lost_nothing(e, restored_save) }).map({ move e => (e, me.unchanged(e, restored_save), me.too_big_since(e, restored_save)) })
+    me.rollbacks += if rollback { 1 } else { 0 }
+    me.restored = .Some(restored.clone())
+    if told is .Some((e, unchanged, too_big)) {
+        me.went_back = .Some(WentBack { life: e.generation, cause: loss_cause(e), ended_at_ms: e.at_ms, restored: restored.clone(), save: restored_save.clone().map({ move s => s.number }), unchanged, too_big })
+        // a notice of that life seen as it was pending named a newer
+        // save than the one it went back to: told again (Codex on the
+        // no-room PR)
+        if too_big {
+            me.seen = std.num.min(me.seen, e.generation - 1)
+        }
+    }
+    // a restart's start is fresh; the starts after it may use a snapshot again
+    me.fresh = false
+    assert !(me.went_back is .Some(w) && !(w.restored.rollback && w.life < w.restored.generation)) // a start went back for an earlier life
+    .Some(restored)
+}
+
+/// How deep a record's directory is.
+priv fn depth(r: std.json.Value) -> u64 {
+    js.at(r, "dir").as_str().map_or(0, { move d => std.text.count(d, "/") })
+}
+
+/// The start `generation` saved `/data` as `records`, its save `seq`,
+/// done at `at_ms` (`held`: its guest answered the hold), and not
+/// `overtaken`: the newest save, and the
+/// current one. A snapshot of any other save caches nothing a wake
+/// would use. The saves it pushed out of the newest `SAVES_KEPT`, and
+/// those set aside past their time (`trim_aside`), are let go of
+/// (`let_go`): answers what that pushed out unforgotten.
+pub fn Saves.saved(mut me: Saves, generation: u64, move records: Vec<std.json.Value>, seq_no: u64, at_ms: i64, held: bool) -> Vec<std.json.Value> {
+    assert !records.is_empty() && records.len() <= SAVE_RECORDS_MAX // a save is one record per directory, at most {SAVE_RECORDS_MAX}
+    let id = "${(js.at(records[0], "id").as_str() ?? std.Default.default())}"
+    assert !id.is_empty() // a save has an id
+    assert seq.windows(records, 2).all({ w => depth(w[0]) <= depth(w[1]) }) // a directory's record before any inside it: {records:?}
+    assert !me.every_save().any({ s => s.id == id }) // a save is kept once
+    assert !me.overtaken(generation, seq_no) // never kept ahead of a newer save of its start
+    if (me.snapshot is .Some(s) && s.save != id) {
+        me.snapshot = .None
+    }
+    me.numbered += 1
+    base.sure((try me.saves.insert(0, Save { number: me.numbered, id, generation, at_ms, seq: .Some(seq_no), held, records, unusable: false, set_aside_ms: .None, too_big: false })), "a list has a first place")
+    let dropped = if me.saves.len() > fragment.core.computer.limits.SAVES_KEPT { seq.split_off(mut me.saves, fragment.core.computer.limits.SAVES_KEPT) } else { [] }
+    // the save its running life came up from is kept past the newest: one
+    // a start restored and came up from, the last to fall back to
+    let booted = me.restored.clone().and_then({ move r => r.save })
+    if dropped.find_index({ s => booted == .Some(s.id.clone()) && !s.unusable }) is .Some(at) {
+        me.saves.push(base.must(dropped.try_remove(at), "it is there"))
+    }
+    // those set aside are kept for their time, apart from the rotation
+    dropped.append_cloned(me.trim_aside(at_ms))
+    assert me.saves.len() <= fragment.core.computer.limits.SAVES_KEPT + 1 // the newest, and the one it came up from
+    assert seq.windows(me.saves, 2).all({ w => w[0].number > w[1].number }) // newest first
+    assert !(me.snapshot is .Some(s) && !(me.saves[0].id == s.save)) // a snapshot kept is of the current save
+    me.let_go(seq.flat_map(dropped, { s => s.records.clone() }))
+}
+
+/// `records` are no save's now (a save pushed out, or what a failed
+/// save took before it failed): the DO deletes each (`forgetting`),
+/// and each is kept here until that worked (`forgot`). Answers those
+/// pushed past `FORGETTING_MAX`, oldest first, which no one will delete.
+pub fn Saves.let_go(mut me: Saves, move records: Vec<std.json.Value>) -> Vec<std.json.Value> {
+    assert records.all({ r => (js.at(r, "id").as_str() is .Some(id) && !id.is_empty()) }) // a record has an id: {records:?}
+    assert !records.any({ r => me.every_save().any({ s => s.records.contains(r) }) }) // a record let go of is no kept save's
+    me.forgetting.append_cloned(records)
+    let over = me.forgetting.len().saturating_sub(FORGETTING_MAX)
+    let lost: Vec<std.json.Value> = seq.drain_first(mut me.forgetting, over)
+    assert me.forgetting.len() <= FORGETTING_MAX // at most FORGETTING_MAX records to delete
+    lost
+}
+
+/// Sets every save aside at `now_ms` (a move onto a disk's switch,
+/// docs/computers.md, "A move onto a disk"): kept apart from the
+/// rotation an export's saves make on its disk, so none of them pushes
+/// one out before its week, and no start restores one until an
+/// operator chooses it (`choose`). Each, one set aside before too, from
+/// now (Codex on FIN-851: an older time let one go within the week);
+/// the newest `SET_ASIDE_MAX` of them kept, as ever. The snapshot goes.
+/// Answers what that bound pushed out unforgotten (`let_go`).
+pub fn Saves.set_all_aside(mut me: Saves, now_ms: i64) -> Vec<std.json.Value> {
+    for s in mut me.aside {
+        s.set_aside_ms = .Some(now_ms)
+    }
+    for s in move std.mem.take(mut me.saves) {
+        s.set_aside_ms = .Some(now_ms)
+        me.aside.push(s)
+    }
+    newest_first(mut me.aside)
+    me.snapshot = .None
+    let dropped = me.trim_aside(now_ms)
+    me.let_go(seq.flat_map(dropped, { s => s.records.clone() }))
+}
+
+/// Lets go of every save taken at or before `at_ms`, set aside or not:
+/// those of a computer that moved onto a disk then (docs/computers.md,
+/// "A move onto a disk"), once they were kept `moving::SAVES_KEPT_MS`.
+/// Its snapshot goes with the save it cached. Answers what that pushed
+/// out unforgotten (`let_go`).
+pub fn Saves.let_go_taken_by(mut me: Saves, at_ms: i64) -> Vec<std.json.Value> {
+    let (old, kept): (Vec<Save>, Vec<Save>) = seq.parted(me.saves, { s => s.at_ms <= at_ms })
+    let (old_aside, kept_aside): (Vec<Save>, Vec<Save>) = seq.parted(me.aside, { s => s.at_ms <= at_ms })
+    me.saves = kept
+    me.aside = kept_aside
+    if (me.snapshot is .Some(s) && !(me.saves.get_view(0) is .Some(c) && !(c.id != s.save))) {
+        me.snapshot = .None
+    }
+    me.let_go(seq.flat_map(seq.joined(old, old_aside), { s => s.records.clone() }))
+}
+
+/// An operator's choice of save `number` for its next start (docs/api.md,
+/// Operators; docs/computers.md, "Saves and what a wake restores"),
+/// made while no container runs: each save newer than it is set aside
+/// (`aside`, at `now_ms`), and so is each older one past the newest
+/// `SAVES_KEPT` of them, so every save a start may fall back to is
+/// reached within its fallbacks (`STARTS_OWED_MAX`; Codex on this PR).
+/// It may be one set aside before, then restorable again; what an
+/// earlier choice set aside stays so for its time. One set aside is
+/// kept, and its owner's export reads it, but no start restores it,
+/// whatever fails. The snapshot goes unless it caches the save chosen,
+/// and so does the size of `/data` its last read found, which was the
+/// save's it leaves (`ComputerDisk::data`).
+/// Answers what letting go of those set aside past their time or bound
+/// (`trim_aside`) pushed out unforgotten. Again, the same. Refused, with
+/// nothing changed, when no save of that number is kept or it was found
+/// unusable.
+pub fn Saves.choose(mut me: Saves, number: u64, now_ms: i64) -> Vec<std.json.Value> fails { NotChosen } {
+    let .Some(chosen) = me.every_save().find({ s => s.number == number }) else {
+        fail NotChosen.NotKept { kept: me.every_save().map({ s => s.number }) }
+    }
+    if chosen.unusable {
+        fail NotChosen.Unusable
+    }
+    let id = chosen.id.clone()
+    let was = me.current().map({ move s => s.id.clone() })
+    let restorable: Vec<Save> = []
+    let every = std.mem.take(mut me.saves)
+    every.append_move(std.mem.take(mut me.aside))
+    for s in move every {
+        let restored = match s.number.cmp(number) {
+            .Greater => false,
+            .Equal => true,
+            .Less => s.set_aside_ms.is_none(),
+        }
+        if restored {
+            s.set_aside_ms = .None
+            s.too_big = false
+            restorable.push(s)
+        } else {
+            s.set_aside_ms = .Some(s.set_aside_ms ?? now_ms)
+            me.aside.push(s)
+        }
+    }
+    newest_first(mut restorable)
+    for s in move seq.split_off(mut restorable, std.num.min(restorable.len(), fragment.core.computer.limits.SAVES_KEPT + 1)) {
+        s.set_aside_ms = .Some(now_ms)
+        me.aside.push(s)
+    }
+    me.saves = restorable
+    newest_first(mut me.aside)
+    if (me.snapshot is .Some(s) && s.save != id) {
+        me.snapshot = .None
+    }
+    // the size of /data a read found is the save's it left (Codex on
+    // #1425: a rollback told every agent its computer was still full);
+    // its next start's read, after its restore, says the room
+    if was != .Some(id.clone()) {
+        base.edit(mut me.disk, { mut d => d.data = .None })
+    }
+    let dropped = me.trim_aside(now_ms)
+    assert me.current().map({ move s => s.id }) == .Some(id) // its next start restores the save chosen
+    assert me.saves.len() <= fragment.core.computer.limits.SAVES_KEPT + 1 && me.aside.len() <= fragment.core.computer.limits.SET_ASIDE_MAX // bounded
+    me.let_go(seq.flat_map(dropped, { s => s.records.clone() }))
+}
+
+/// The save `id`'s restore found no room on its disk
+/// (`restore_found_no_room`), as one that grew past what its disk holds
+/// once restored does (Paul, 2026-11-20: "rollback is preferred to
+/// being stuck"). With an older save left to restore, it is set aside,
+/// as an operator's choice of the newest such would (`choose`): kept,
+/// exportable, never restored by a start, and its next start, owed at
+/// once, restores that one, no strike (`Event::RestoreFailed`). Answers
+/// what letting go of those set aside past their time or bound pushed
+/// out unforgotten. None, nothing changed, with no older save left (or
+/// `id` not the current save): its failure is a strike, so a computer
+/// none of whose saves fit ends `wont_wake`, never started with nothing.
+pub fn Saves.too_big(mut me: Saves, id: str, now_ms: i64) -> Option<Vec<std.json.Value>> {
+    if !(me.current() is .Some(c) && !(c.id != id)) {
+        return .None
+    }
+    let older = seq.after(seq.skip_while(me.saves, { s => s.id != id }), 1).find({ s => !s.unusable })?.number
+    let lost = base.sure((try me.choose(older, now_ms)), "an older save kept, not found unusable")
+    if seq.hold(mut me.aside, { s => s.id == id }) is .Some(s) {
+        s[0].too_big = true
+    }
+    assert (me.current() is .Some(c) && c.number == older) // its next start restores the save before it
+    .Some(lost)
+}
+
+/// Whether a save was set aside as too big for its disk at `since_ms`
+/// or after: the start that began then fell back past it (`too_big` is
+/// stored before its destroy), as an isolate that comes up after that
+/// start's own reports reads it.
+pub fn Saves.set_aside_too_big_since(me: Saves, since_ms: i64) -> bool {
+    me.aside.any({ s => s.too_big && (s.set_aside_ms is .Some(at) && at >= since_ms) })
+}
+
+/// Whether a save newer than `back_to` was set aside as too big for its
+/// disk since the life `e` ended: the start going back to `back_to`
+/// went back because of it.
+priv fn Saves.too_big_since(me: Saves, e: fragment.core.computer.lifecycle.event.Ended, back_to: Option<Save>) -> bool {
+    me.aside.any({ s => s.too_big && !(back_to is .Some(b) && !(s.number > b.number)) && (s.set_aside_ms is .Some(at) && at >= e.at_ms) })
+}
+
+/// Takes out the saves set aside that are let go of at `now_ms`: each
+/// set aside `SET_ASIDE_KEPT_MS` ago or more, and the oldest past
+/// `SET_ASIDE_MAX`. Answers them.
+priv fn Saves.trim_aside(mut me: Saves, now_ms: i64) -> Vec<Save> {
+    let (kept, dropped): (Vec<Save>, Vec<Save>) = seq.parted(me.aside, { s => (s.set_aside_ms is .Some(at) && now_ms < at.saturating_add(fragment.core.computer.limits.SET_ASIDE_KEPT_MS)) })
+    dropped.append_cloned(seq.split_off(mut kept, std.num.min(kept.len(), fragment.core.computer.limits.SET_ASIDE_MAX)))
+    me.aside = kept
+    dropped
+}
+
+/// The records let go of and not deleted yet, oldest first.
+pub fn Saves.forgetting(me: Saves) -> [std.json.Value] from { me } {
+    me.forgetting
+}
+
+/// Whether save `seq` of start `generation` was overtaken as it ran:
+/// the newest kept save is that start's and was asked after it (an
+/// owner's sleep's or restart's, asked once an awake save let go of its
+/// hold, ending first). The DO lets its records go: never
+/// kept ahead of a newer capture. An older one kept as it ran (ending
+/// first) overtakes nothing: the newer is kept ahead of it (alexlwn123
+/// on #1378). One only asked, not kept, overtakes nothing: a capture is
+/// kept until a newer one is (Codex on #1378). So saves of one start
+/// are kept in the order they were asked, whichever ends first: by
+/// their numbers, never their clocks, which two may share (Codex).
+/// That start's newest kept save, set aside or not: one set aside since
+/// (an operator's choice of an older save as it ran) still overtakes
+/// it, so it never becomes the current save ahead of that choice (Codex
+/// on this PR).
+pub fn Saves.overtaken(me: Saves, generation: u64, seq: u64) -> bool {
+    let newest = me.every_save().find({ s => s.generation == generation })
+    (newest is .Some(s) && (s.seq is .Some(newest) && newest > seq))
+}
+
+/// Every record a wipe deletes (docs/api.md, Operators): each kept
+/// save's, newest first, then each let go of and not deleted yet. A
+/// record is a save's or waits to be deleted, never both.
+pub fn Saves.every_record(me: Saves) -> Vec<std.json.Value> {
+    let kept = seq.flat_map(me.every_save(), { s => s.records.clone() })
+    let out: Vec<std.json.Value> = seq.joined(kept, me.forgetting)
+    assert out.len() <= (fragment.core.computer.limits.SAVES_KEPT + 1 + fragment.core.computer.limits.SET_ASIDE_MAX) * SAVE_RECORDS_MAX + FORGETTING_MAX // a computer's records are bounded
+    out
+}
+
+/// Whether it keeps a snapshot's id (a cache of its current save).
+pub fn Saves.has_snapshot(me: Saves) -> bool {
+    me.snapshot.is_some()
+}
+
+/// Its disk was read (`df` in a start, `df` and `du` after an awake
+/// save): kept when it is newer than the one kept (a late read of an
+/// earlier moment changes nothing), with the newest read of what its
+/// `/data` restores to when it has none (a start's). Answers whether it
+/// was kept.
+pub fn Saves.measured(mut me: Saves, disk: fragment.core.computer.disk.ComputerDisk) -> bool {
+    assert disk.total > 0 && disk.free <= disk.total // a disk read is its size and what fits in it: {disk:?}
+    if (me.disk is .Some(d) && d.at > disk.at) {
+        return false
+    }
+    let disk = fragment.core.computer.disk.ComputerDisk { data: base.either(disk.data, me.disk.and_then({ move d => d.data })), ..disk }
+    me.disk_told = if me.disk_told { !fragment.core.computer.disk.disk_clear(disk) } else { fragment.core.computer.disk.disk_filling(disk) }
+    me.disk = .Some(disk)
+    true
+}
+
+/// Its disk as its view shows it: as last read, and the room it has.
+pub fn Saves.disk_view(me: Saves) -> Option<fragment.proto.computer.DiskRoom> {
+    me.disk.map({ move d => d.view(me.disk_told) })
+}
+
+/// Its disk as last read.
+pub fn Saves.disk(me: Saves) -> Option<fragment.core.computer.disk.ComputerDisk> {
+    me.disk
+}
+
+/// The bytes its saves keep in the bucket, set aside or not: each
+/// record's archive, as its `DirectoryBackup` record says its size
+/// (what its owner is charged for, `Stored`). Records let go of and not
+/// deleted yet are the platform's, not counted.
+pub fn Saves.stored_bytes(me: Saves) -> u64 {
+    seq.filter_map(seq.flat_map(seq.joined(me.saves, me.aside), { s => s.records.clone() }), { r => js.at(r, "size").as_u64() }).fold(0u64, { sum, x => sum.saturating_add(x) })
+}
+
+/// The record `id` was deleted.
+pub fn Saves.forgot(mut me: Saves, id: str) {
+    me.forgetting.retain({ r => js.at(r, "id") != js.text(id) })
+}
+
+/// A sleep of `generation` could not save: whether that is news (no
+/// save of this start is kept). A slow sleep is asked for again
+/// (`SLEEP_DEADLINE_MS`), and the second ask's save fails once the
+/// first's destroy took the container: the first one saved.
+pub fn Saves.save_failed(me: Saves, generation: u64) -> bool {
+    !me.saves.any({ b => b.generation == generation })
+}
+
+/// A sleep took snapshot `id` of `image` after its save `save`: kept
+/// when `save` is still the newest save (a second ask's save may have
+/// replaced it meanwhile). A sleep whose own save failed takes none,
+/// and a snapshot that fails forgets nothing: the one kept is still a
+/// cache of its own save .
+pub fn Saves.snapshotted(mut me: Saves, save: str, id: str, image: str) -> bool {
+    // a restart's sleep keeps none: its start is fresh from the image
+    let current = (me.saves.get_view(0) is .Some(b) && b.id == save) && !me.fresh
+    if current {
+        me.snapshot = .Some(Snapshot { id: "$id", image: "$image", save: "$save" })
+    }
+    current
+}
+
+/// The image's reference the start `generation` came up on, if it did.
+pub fn Saves.image_of(me: Saves, generation: u64) -> Option<str> {
+    me.running.clone().filter({ r => r.generation == generation }).map({ move r => r.image })
+}
+
+pub fn Saves.restored(me: Saves) -> Option<fragment.proto.computer.ComputerRestore> {
+    me.restored.clone()
+}
+
+pub fn Saves.rollbacks(me: Saves) -> u64 {
+    me.rollbacks
+}
+
+/// The saves, as the computer's view shows them: set aside or not,
+/// newest first.
+pub fn Saves.views(me: Saves) -> Vec<fragment.proto.computer.ComputerSave> {
+    me.every_save().map(Save.view)
+}
+
+/// Saves newest first: one sort for every list of them, so the cell's Wasm
+/// holds one copy of it.
+priv fn newest_first(mut saves: [Save]) {
+    saves.sort_by({ a, b => b.number.cmp(a.number) })
+}
+

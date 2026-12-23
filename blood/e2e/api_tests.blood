@@ -1,0 +1,215 @@
+namespace fragment.e2e.api
+
+//! The run's client against a keep-alive server of the test's own that
+//! counts its connections: a connection idle past the client's limit is
+//! never used again, so the client never writes onto one the server may
+//! be closing (workerd's, 5 s after its last answer).
+
+/// A server that keeps every connection open, answering each request on
+/// it, and counts the connections it accepts.
+priv struct KeepAlive {
+    at: net.Listener,
+    port: u16,
+    accepted: std.sync.Atomic<u64>,
+    kept: task.Jobs<net.Stream>,
+}
+
+priv fn KeepAlive.start() -> KeepAlive needs { task.All } fails { os.Error } {
+    let at = net.listen(std.sys.SocketAddr.localhost(0))?
+    let port = base.sure((try at.port()), "a bound port")
+    KeepAlive { at: move at, port, accepted: std.sync.Atomic.new(0u64), kept: task.Jobs.new<net.Stream>() }
+}
+
+priv fn KeepAlive.url(me: KeepAlive) -> str {
+    "http://127.0.0.1:${me.port}/"
+}
+
+priv fn KeepAlive.count(me: KeepAlive) -> u64 {
+    me.accepted.load(.SeqCst)
+}
+
+/// Until its task is cancelled.
+priv fn KeepAlive.serves(me: KeepAlive) needs { task.All } {
+    scope {
+        let answering = fork { me.kept.run({ move stream => answers(move stream) }) }
+        while me.at.accept() is .Some(got) {
+            match move got {
+                .Ok(stream) => {
+                    let _ = me.accepted.fetch_add(1, .SeqCst)
+                    me.kept.go(move stream)
+                }
+                .Err(_) => {}
+            }
+        }
+        me.kept.close()
+        std.tasks.Task.join_ok(move answering)
+    }
+}
+
+priv fn KeepAlive.free(move me: KeepAlive) needs { task.All } {
+    let KeepAlive { at, port: _, accepted: _, kept } = move me
+    at.close()
+    kept.free_with({ move stream => stream.close() })
+}
+
+/// One answer per request head, until the client hangs up.
+priv fn answers(move stream: net.Stream) needs { task.All } {
+    defer stream.close()
+    let line: Vec<u8> = []
+    let one: [u8; 1] = [0]
+    while (try stream.read(mut one)) is .Ok(n) && n == 1 {
+        line.push(one[0])
+        if one[0] != '\n' { continue }
+        if line == b"\r\n" && (try stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")).is_err() {
+            return
+        }
+        line = []
+    }
+}
+
+priv fn get(client: http.Client, url: str) needs { task.All } {
+    let _ = base.sure((try client.whole(http.ask("GET", url), 1 << 16)), "an answer")
+}
+
+/// Valid: a request soon after another goes on the same connection.
+/// The property: one after the client's idle limit goes on a new one,
+/// though the server kept the old one open.
+test "a connection idle past the limit is never used again" {
+    provide { e2e.Host } {
+        let server = KeepAlive.start()?
+        defer server.free()
+        scope {
+            let served = fork { server.serves() }
+            let limit = os.ms(200)
+            let client = fragment.e2e.api.client(fragment.e2e.api.Pool.Idle(limit))
+            get(client, server.url())
+            e2e.sleep(os.ms(20))
+            get(client, server.url())
+            assert server.count() == 1 // used again within the limit
+            e2e.sleep(limit + os.ms(150))
+            get(client, server.url())
+            assert server.count() == 2 // a new connection past the limit
+            client.free()
+            std.tasks.Task.cancel(move served)
+        }
+    }
+}
+
+/// The property (#817): a local node's client takes a new connection
+/// for each request, however soon after another, though the server
+/// keeps the old one open, so workerd never closes one under a request.
+test "a local nodes client takes a new connection each time" {
+    provide { e2e.Host } {
+        let server = KeepAlive.start()?
+        defer server.free()
+        scope {
+            let served = fork { server.serves() }
+            let client = fragment.e2e.api.client(fragment.e2e.api.Pool.Fresh)
+            for _ in 0..3 {
+                get(client, server.url())
+            }
+            assert server.count() == 3 // a connection each
+            client.free()
+            std.tasks.Task.cancel(move served)
+        }
+    }
+}
+
+priv fn makes(api: Api) -> Result<Reply, base.Oops> needs { e2e.All } {
+    try api.unsigned("POST", "/api/computers", .None)
+}
+
+/// Goal: a section that makes a computer and never said it uses one is
+/// told so in any run, where a whole run's node (which has computers
+/// whoever asks) would let it pass, and only its lone run, on a node
+/// with none, would fail. Valid: the platform answers that it made one
+/// (`POST /api/computers`, 2xx) while such a section runs: the call
+/// fails, naming the section and `section_using`. Invalid: a refusal
+/// (none was made: any section may ask and be refused), another method
+/// or route, a section that said so, the run's setup before any
+/// section. Replay: each section's own word, whatever the last said.
+test "a computer made by a section that never said it uses one fails its call" {
+    provide { e2e.Host } {
+        assert fragment.e2e.api.made_computer("POST", "/api/computers", 200)
+        assert fragment.e2e.api.made_computer("POST", "/api/computers", 201)
+        for (method, path, status) in [("POST", "/api/computers", 400u16), ("POST", "/api/computers", 402), ("POST", "/api/computers", 503), ("GET", "/api/computers", 200), ("POST", "/api/computers/c1/wake", 200), ("POST", "/api/agents", 200), ("POST", "", 200)] {
+            assert !fragment.e2e.api.made_computer(method, path, status) // {method} {path} {status}
+        }
+        provide { e2e.Host } {
+            // the client itself, against a server that answers 200 to anything
+            let server = KeepAlive.start()?
+            defer server.free()
+            scope {
+                let served = fork { server.serves() }
+                let run = fragment.e2e.api.Run.new(std.text.repeat("s", 64), 0)
+                let api = Api.new(server.port, "localhost", run)
+                assert makes(api).is_ok() // before any section: the run's own setup
+                run.section_starts("ledger", false)
+                let refused = match makes(api) {
+                    .Err(e) => "$e",
+                    .Ok(_) => base.broken("a computer made by a section that never said so"),
+                }
+                assert refused.contains("ledger made a computer") && refused.contains("section_using") // {refused}
+                assert (try api.unsigned("GET", "/api/computers", .None)).is_ok() // a read makes none
+                assert (try api.unsigned("POST", "/api/apps", .None)).is_ok() // another route
+                run.section_starts("computers", true)
+                assert makes(api).is_ok() // it said so
+                run.section_starts("auth", false)
+                assert makes(api).is_err() // each section's own word
+                std.tasks.Task.cancel(move served)
+            }
+        }
+    }
+}
+
+/// The head of the one request `at` answers, lowercased.
+priv fn heard(at: net.Listener) -> str needs { task.All } fails { os.Error } {
+    let stream = match at.accept() {
+        .Some(.Ok(stream)) => stream,
+        .Some(.Err(e)) => fail e,
+        .None => base.broken("cancelled"),
+    }
+    defer stream.close()
+    let head: Vec<u8> = []
+    let one: [u8; 1] = [0]
+    // bounded: a request head ends at its first empty line
+    while !std.text.from_utf8_lossy(head).ends_with("\r\n\r\n") && stream.read(mut one)? == 1 {
+        head.push(one[0])
+    }
+    stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")?
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(head))
+}
+
+/// What one request says of itself: a server that answers one request and
+/// hands its head back.
+priv fn head_of(method: str, body: [u8]) -> str needs { e2e.All } {
+    let at = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a port")
+    let port = base.sure((try at.port()), "a bound port")
+    let client = fragment.e2e.api.client(fragment.e2e.api.Pool.Idle(fragment.e2e.api.POOL_IDLE))
+    let head = scope {
+        let served = fork { heard(at)? }
+        let req = fragment.e2e.api.with_body(http.ask(method, "http://127.0.0.1:$port/"), method, body)
+        let _ = base.sure((try client.whole(req, 1 << 16)), "an answer")
+        base.sure(std.tasks.Task.join(move served), "the request's head")
+    }
+    client.free()
+    at.close()
+    head
+}
+
+/// The property: a GET or HEAD with no body says no `Content-Length`,
+/// so `wrangler dev`'s proxy can retry it (`with_body`). A POST with
+/// none still says `Content-Length: 0`, and a body is still sent.
+test "a get with no body says no content length" {
+    provide { e2e.Host } {
+        let get = head_of("GET", b"")
+        assert get.starts_with("get / ") // {get}
+        assert !get.contains("content-length") // a bodyless GET says no length: {get}
+        let head = head_of("HEAD", b"")
+        assert !head.contains("content-length") // nor a bodyless HEAD: {head}
+        let post = head_of("POST", b"")
+        assert post.contains("content-length: 0") // a bodyless POST says 0: {post}
+        let put = head_of("PUT", b"{}")
+        assert put.contains("content-length: 2") // a body goes as it is: {put}
+    }
+}

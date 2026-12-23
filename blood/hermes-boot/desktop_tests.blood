@@ -1,0 +1,397 @@
+namespace fragment.hermes_boot.desktop
+
+/// A process as `/proc` shows it, in the folder `fake`.
+priv fn process(fake: str, pid: u32, state: str, args: [str]) needs { bridge.All } fails { os.Error } {
+    let at = paths.join(fake, "$pid")
+    files.create_dir_all(at)?
+    files.write_text(paths.join(at, "stat"), "$pid (chromium) $state 1 1")?
+    files.write_text(paths.join(at, "cmdline"), std.text.join(seq.map(args, { a => "$a\0" }), ""))?
+}
+
+/// The lock in `own`, naming `pid`.
+priv fn lock(own: str, pid: u32) needs { bridge.All } fails { os.Error } {
+    let _ = try files.remove_file(paths.join(own, "SingletonLock"))
+    files.symlink("box-$pid", paths.join(own, "SingletonLock"))?
+}
+
+/// How many of Chromium's singleton links are in `dir`.
+priv fn left(dir: str) -> u64 needs { bridge.All } {
+    let n = 0
+    for name in SINGLETON {
+        if (try files.symlink_metadata(paths.join(dir, name))) is .Ok(_) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// As Chromium leaves them: the lock to its host and pid, the socket
+/// and cookie into its own directory in /tmp.
+priv fn locked(dir: str, to_lock: str) needs { bridge.All } fails { os.Error } {
+    let tos: Vec<str> = ["$to_lock", "/tmp/.org.chromium.Chromium.Xa1b2c/SingletonSocket", "/tmp/.org.chromium.Chromium.Xa1b2c/SingletonCookie"]
+    for i in 0..SINGLETON.len() {
+        let _ = try files.remove_file(paths.join(dir, SINGLETON[i]))
+        files.symlink(tos[i], paths.join(dir, SINGLETON[i]))?
+    }
+}
+
+/// What `unlock_saved` says of one directory whose lock named `was`.
+priv fn gone_of(rel: str, was: str) -> (str, Result<str, str>) {
+    ("/$rel", .Ok("$was"))
+}
+
+/// A process that is waited for elsewhere, while this one looks on.
+priv fn waited_for(move child: proc.Child) -> proc.Status needs { bridge.All } fails { os.Error } {
+    child.wait()?
+}
+
+/// Goal: the desktop's browser is the live process Chromium's lock
+/// names, on that browser profile; never a helper, another profile's
+/// browser, a zombie, or a pid recycled since. Then it is closed by a
+/// signal to it alone, and the close is waited for.
+test "the desktops browser is closed alone and waited for" {
+    provide { bridge.Host } {
+        let root = paths.join(os.temp_dir(), "close-browser-${os.pid()}")
+        let _ = try files.remove_dir_all(root)
+        let profile = paths.join(root, "profile")
+        let own = paths.join(root, "work/browser-profile")
+        let browser = paths.join(profile, fragment.hermes_boot.hermes.BROWSER_PROFILE)
+        files.create_dir_all(own)?
+        files.create_dir_all(paths.parent(browser).get()?)?
+        files.symlink(own, browser)?
+        let fake = paths.join(root, "proc")
+        let ours = "--user-data-dir=${browser}"
+        assert browser_pid(profile, own, fake) == .None // no lock, no browser
+        process(fake, 41, "S", ["/usr/lib/chromium/chromium", "--no-sandbox", ours.clone()])?
+        lock(own, 41)?
+        assert browser_pid(profile, own, fake) == .Some(41)
+        // Chromium's own process title: its arguments in one, by spaces
+        process(fake, 40, "S", ["/usr/lib/chromium/chromium --no-sandbox $ours about:blank"])?
+        lock(own, 40)?
+        assert browser_pid(profile, own, fake) == .Some(40) // a rewritten title
+        process(fake, 39, "S", ["/usr/lib/chromium/chromium --type=renderer $ours"])?
+        lock(own, 39)?
+        assert browser_pid(profile, own, fake) == .None // a helper's rewritten title
+        process(fake, 42, "S", ["/usr/lib/chromium/chromium", "--type=renderer", ours.clone()])?
+        lock(own, 42)?
+        assert browser_pid(profile, own, fake) == .None // a helper
+        process(fake, 43, "S", ["/usr/lib/chromium/chromium", "--user-data-dir=/data/work/fred--k3x9/browser-profile"])?
+        lock(own, 43)?
+        assert browser_pid(profile, own, fake) == .None // another profile's
+        process(fake, 44, "Z", [])?
+        lock(own, 44)?
+        assert browser_pid(profile, own, fake) == .None // a zombie
+        lock(own, 45)?
+        assert browser_pid(profile, own, fake) == .None // a pid no process has
+        // its link pointed at another agent's browser profile: never acted on
+        let other = paths.join(root, "other/browser-profile")
+        files.create_dir_all(other)?
+        files.symlink("box-41", paths.join(other, "SingletonLock"))?
+        process(fake, 41, "S", ["/usr/lib/chromium/chromium", "--user-data-dir=${other}"])?
+        files.remove_file(browser)?
+        files.symlink(other, browser)?
+        assert browser_pid(profile, own, fake) == .None // a link to another agent's profile
+        process(fake, 41, "S", ["/usr/lib/chromium/chromium", ours.clone()])?
+        assert browser_pid(profile, own, fake) == .None // nor its browser named through that link
+        files.remove_file(browser)?
+        files.symlink(own, browser)?
+        // a real process holding the profile (its argv names it), closed
+        let child = proc.Command.new("sh").args(["-c", "sleep 30; :", ours]).spawn()?
+        lock(own, child.id())?
+        let table = "/proc"
+        // bounded: 2 s for the child's exec to show its arguments
+        let t = os.Instant.now()
+        while browser_pid(profile, own, table).is_none() && t.elapsed() < os.secs(2) {
+            os.sleep_ms(10)
+        }
+        assert browser_pid(profile, own, table) == .Some(child.id())
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let waited = fork { waited_for(child)? }
+                assert close_browser(profile, own, table) == .Some(true) // with no DevTools socket of its own: closed by its signal, and waited for
+                assert waited.join()?.signal() == .Some(std.os.SIGTERM)
+            }
+        }
+        assert close_browser(profile, own, table) == .None // replay: none left to close
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Goal (FIN-1054): a lock that a browser of an earlier life left in a
+/// saved profile never keeps the next life's browser from starting.
+/// Valid: in every saved profile (an agent's work's, its home's
+/// Chromium, Hermes' home's, an older profile's own), a lock naming no
+/// live browser on that directory (another host's with a pid no process
+/// has, a zombie, a pid now another profile's browser or a helper,
+/// another program, no pid at all) goes with its socket and cookie, and
+/// says what it named. Invalid: a live browser's own lock stays, however
+/// its command line spells the directory (as launched, through a link,
+/// relative to its working directory); a profile reached through a link
+/// anywhere on its path (the agent's: a link for its work's profile, or
+/// for a directory above it) is never acted on; a lock that is not a
+/// link is not Chromium's, and stays. Replay: nothing left, nothing done.
+test "a lock no live browser holds goes before a browser starts" {
+    provide { bridge.Host } {
+        let root = paths.join(files.canonicalize(os.temp_dir())?, "unlock-browser-${os.pid()}")
+        let _ = try files.remove_dir_all(root)
+        let data = paths.join(root, "data")
+        let own = paths.join(data, "work/juniper--k3x9/browser-profile")
+        let home = paths.join(data, "work/juniper--k3x9/home/.config/chromium")
+        let hermes = paths.join(data, "hermes/.config/chromium")
+        let older = paths.join(paths.join(data, "hermes/profiles/fred--k3x9"), fragment.hermes_boot.hermes.BROWSER_PROFILE)
+        // outside every saved profile, each reached only through a link
+        let elsewhere = paths.join(root, "elsewhere/browser-profile")
+        let above = paths.join(root, "above/browser-profile")
+        for d in [own.clone(), home.clone(), hermes.clone(), older.clone(), elsewhere.clone(), above.clone()] {
+            files.create_dir_all(d)?
+        }
+        files.create_dir_all(paths.join(data, "work/rowan--k3x9"))?
+        files.symlink(elsewhere, paths.join(data, "work/rowan--k3x9/browser-profile"))?
+        files.symlink(paths.join(root, "above"), paths.join(data, "work/ash--k3x9"))?
+        // its profile's link to its work's, as the boot makes it
+        let link = paths.join(paths.join(data, "hermes/profiles/juniper--k3x9"), fragment.hermes_boot.hermes.BROWSER_PROFILE)
+        files.create_dir_all(paths.parent(link).get()?)?
+        files.symlink(own, link)?
+        let fake = paths.join(root, "proc")
+        let saved = saved_browsers()
+        assert unlock_saved(data, saved, fake).is_empty() // no lock anywhere
+
+        // the last life's, of another host, in every saved profile: gone
+        for dir in [own.clone(), home.clone(), hermes.clone(), older.clone(), elsewhere.clone(), above.clone()] {
+            locked(dir, "celld-f91c93a0-412")?
+        }
+        let gone = unlock_saved(data, saved, fake)
+        assert gone == seq.map(["hermes/.config/chromium", "hermes/profiles/fred--k3x9/bot-desktop/browser-profile", "work/juniper--k3x9/browser-profile", "work/juniper--k3x9/home/.config/chromium"], { p => gone_of(p, "celld-f91c93a0-412") })
+        for dir in [own.clone(), home.clone(), hermes.clone(), older.clone()] {
+            assert left(dir) == 0 // {}: its socket and cookie go with it
+        }
+        assert (left(elsewhere), left(above)) == (3, 3) // nothing through a link, its own or a directory's above it
+        assert unlock_saved(data, saved, fake).is_empty() // replay: nothing left
+
+        // a live browser's own, however it names the directory: kept
+        process(fake, 41, "S", ["/usr/lib/chromium/chromium", "--no-sandbox", "--user-data-dir=${own}"])?
+        process(fake, 46, "S", ["/usr/lib/chromium/chromium --user-data-dir=${link} about:blank"])?
+        process(fake, 47, "S", ["/usr/lib/chromium/chromium", "--user-data-dir=.config/chromium"])?
+        files.symlink(paths.join(data, "work/juniper--k3x9/home"), paths.join(fake, "47/cwd"))?
+        for (pid, dir, how) in [(41u32, own.clone(), "as launched"), (46u32, own.clone(), "a rewritten title, through the profile's link"), (47u32, home.clone(), "relative to its working directory")] {
+            locked(dir, "box-$pid")?
+            assert unlock_saved(data, saved, fake).is_empty() // {how}
+            assert left(dir) == 3 // {how}: a live browser's lock stays
+        }
+        // a pid of this life that is not that directory's browser: stale
+        let not_its: Vec<(u32, str, Vec<str>, str)> = [
+            (42u32, "S", ["--user-data-dir=${home}"], "another profile's browser"),
+            (43u32, "S", ["--type=renderer", "--user-data-dir=${own}"], "a helper"),
+            (44u32, "Z", [], "a zombie"),
+            (45u32, "S", ["/usr/bin/python3"], "another program"),
+        ]
+        for (pid, state, args, what) in not_its {
+            let argv: Vec<str> = ["/usr/lib/chromium/chromium"]
+            for a in args {
+                argv.push(a.clone())
+            }
+            process(fake, pid, state, argv)?
+            locked(own, "box-$pid")?
+            assert unlock_saved(data, saved, fake) == [gone_of("work/juniper--k3x9/browser-profile", "box-$pid")] // {what}
+            assert left(own) == 0 // {what}
+        }
+        locked(own, "box")?
+        assert unlock_saved(data, saved, fake) == [gone_of("work/juniper--k3x9/browser-profile", "box")] // a lock of no pid, as no Chromium writes it
+        // and by this machine's own /proc: a pid whose process has ended
+        for name in SINGLETON {
+            files.remove_file(paths.join(home, name))?
+        }
+        let done = proc.Command.new("true").spawn()?
+        let pid = done.id()
+        done.wait()?
+        locked(own, "box-$pid")?
+        assert unlock_saved(data, saved, "/proc") == [gone_of("work/juniper--k3x9/browser-profile", "box-$pid")]
+
+        // a lock that is not a link is no lock of Chromium's, and stays
+        locked(own, "old-412")?
+        let _ = try files.remove_file(paths.join(own, SINGLETON[0]))
+        files.write_text(paths.join(own, SINGLETON[0]), "not a link")?
+        assert unlock_saved(data, saved, fake).is_empty()
+        assert left(own) == 3
+        // a data directory reached through a link is refused whole
+        let through = paths.join(root, "linked-data")
+        files.symlink(data, through)?
+        let refused = unlock_saved(through, saved, fake)
+        assert refused.len() == 1 && refused[0].1.is_err() // a link for /data itself
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// A throwaway browser profile, as a past life left it.
+priv fn throwaway(dir: str) needs { bridge.All } fails { os.Error } {
+    files.create_dir_all(paths.join(dir, "Default"))?
+    files.write_text(paths.join(dir, "Default/heavy_ad_intervention_opt_out.db"), "SQLite format 3\0")?
+    files.symlink("box-412", paths.join(dir, "SingletonLock"))?
+}
+
+priv fn names_in(dir: str) -> Vec<str> needs { bridge.All } {
+    let entries = files.read_dir(dir) ?? { return [] }
+    sorted.Set.of(seq.map(entries, { e => e.name.clone() })).list()
+}
+
+/// Goal (a teammate's computer, 2026-12-08: 33 headless Chromium
+/// profiles and 9 of Hermes' own left by past lives, and every hold
+/// failed): a start removes every throwaway browser profile
+/// `held::THROWAWAY` names, in Hermes' home, each Hermes profile's (a
+/// retired one's too) and each agent's home. Invalid: a directory beside them that is no
+/// throwaway profile (another name, a file, Hermes' records), and
+/// anything reached through a link (one for the profile itself, or for
+/// a directory above it), stay. Replay: nothing left, nothing done.
+test "a start removes the throwaway browser profiles past lives left" {
+    provide { bridge.Host } {
+        let root = paths.join(files.canonicalize(os.temp_dir())?, "throwaway-${os.pid()}")
+        let _ = try files.remove_dir_all(root)
+        let data = paths.join(root, "data")
+        let headless = paths.join(data, "hermes/.config/chromium-headless")
+        for i in 0..33 {
+            throwaway(paths.join(headless, "scoped_dir${base.fmt(i, "06")}"))?
+        }
+        throwaway(paths.join(data, "hermes/.cache/chromium-headless/scoped_dirQ1w2E3"))?
+        let hermes = paths.join(data, "hermes/profiles/maple--k3x9/cache/browser/chromium")
+        for i in 0..9 {
+            throwaway(paths.join(hermes, "0a1b2c3d4e5f6a7$i-41-90210-n0123456789ab"))?
+        }
+        throwaway(paths.join(data, "hermes/cache/browser/chromium/1b2c3d4e5f6a7b8c-7-123456-nba9876543210"))?
+        throwaway(paths.join(data, "work/juniper--k3x9/home/.config/chromium-headless/scoped_dirZz9"))?
+        throwaway(paths.join(data, "hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium/0a1b2c3d4e5f6a7b-41-90210-n0123456789ab"))?
+        // beside them, what stays
+        let kept = [
+            paths.join(headless, "mine/Default"),
+            paths.join(data, "hermes/profiles/maple--k3x9/cache/browser/chromium-records"),
+            paths.join(data, "hermes/.config/chromium/Default"),
+            paths.join(data, "hermes/projects/scoped_dir1"),
+            paths.join(data, "hermes-retired/maple--k3x9-1765000000000/sessions"),
+        ]
+        for k in kept {
+            files.create_dir_all(k)?
+        }
+        files.write_text(paths.join(headless, "scoped_dir-a-file"), "x")?
+        // what a link reaches: the profile's own, and an agent's home's above it
+        let elsewhere = paths.join(root, "elsewhere")
+        throwaway(paths.join(elsewhere, "scoped_dirLink"))?
+        throwaway(paths.join(elsewhere, ".config/chromium-headless/scoped_dirAbove"))?
+        files.symlink(paths.join(elsewhere, "scoped_dirLink"), paths.join(headless, "scoped_dirLinked"))?
+        files.create_dir_all(paths.join(data, "work/ash--k3x9"))?
+        files.symlink(elsewhere, paths.join(data, "work/ash--k3x9/home"))?
+
+        let done = remove_throwaway(data, fragment.hermes_boot.held.THROWAWAY)
+        let want: Vec<(str, u64)> = [
+            ("/hermes-retired/maple--k3x9-1765000000000/cache/browser/chromium", 1),
+            ("/hermes/.cache/chromium-headless", 1),
+            ("/hermes/.config/chromium-headless", 33),
+            ("/hermes/cache/browser/chromium", 1),
+            ("/hermes/profiles/maple--k3x9/cache/browser/chromium", 9),
+            ("/work/juniper--k3x9/home/.config/chromium-headless", 1),
+        ]
+        let got = sorted.Map.new<str, u64>()
+        for (d, n) in done {
+            got.insert(d.clone(), n.clone().ok().get()?)
+        }
+        assert done.len() == want.len() && got.pairs() == want
+        assert names_in(headless) == ["mine", "scoped_dir-a-file", "scoped_dirLinked"] // another name, a file and a link stay
+        assert names_in(hermes).is_empty()
+        for k in kept {
+            assert files.is_dir(k) // {}
+        }
+        assert files.is_dir(paths.join(elsewhere, "scoped_dirLink/Default")) && files.is_dir(paths.join(elsewhere, ".config/chromium-headless/scoped_dirAbove/Default")) // nothing through a link
+        assert remove_throwaway(data, fragment.hermes_boot.held.THROWAWAY).is_empty() // replay: nothing left
+        // a pattern of another shape is refused, never guessed at
+        let refused = remove_throwaway(data, ["/hermes/.config/chromium-headless/*/Default/"])
+        assert refused.len() == 1 && refused[0].1.is_err()
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+/// Goal: a person holding the desktop is never interrupted by its idle
+/// stop; a lease that does not read is a person's (fail closed); none is
+/// the agent's.
+test "a desktop a person holds is theirs" {
+    provide { bridge.Host } {
+        let profile = paths.join(os.temp_dir(), "held-${os.pid()}")
+        files.create_dir_all(paths.join(profile, "bot-desktop"))?
+        assert !held_by_a_person(profile) // no lease: the agent's
+        for (lease, held) in [(r#"{"holder": "agent", "epoch": 2}"#, false), (r#"{"holder": "human", "viewer_id": "v", "epoch": 3}"#, true), ("not json", true)] {
+            files.write_text(paths.join(profile, LEASE), lease)?
+            assert held_by_a_person(profile) == held // {lease}
+        }
+        let _ = try files.remove_dir_all(profile)
+    }
+}
+
+priv fn refusal(got: Result<(), base.Oops>) -> str {
+    match got {
+        .Ok(_) => "",
+        .Err(e) => e.says.clone(),
+    }
+}
+
+/// Goal: the image's one change to Hermes' tab activation applies once
+/// to the pinned source, its old bytecode dropped. Replay: a source
+/// already changed is refused, as is an upstream that changed the line
+/// (the build fails, never skips it).
+test "the bot desktops tab comes to the front once" {
+    provide { bridge.Host } {
+        let root = paths.join(os.temp_dir(), "front-tabs-${os.pid()}")
+        let tools = paths.join(root, "tools")
+        files.create_dir_all(paths.join(tools, "__pycache__"))?
+        let pinned = "def browser_exec():\n    local_engine = env.pop(_BOT_DESKTOP_BROWSER_SENTINEL, None)\n${FRONT_TAB_FROM}    return cmd\n"
+        files.write_text(paths.join(tools, "browser_use_cli.py"), pinned)?
+        files.write_text(paths.join(tools, "__pycache__/browser_use_cli.cpython-314.pyc"), "old")?
+        files.write_text(paths.join(tools, "__pycache__/browser_use_shot.cpython-314.pyc"), "other")?
+        front_tabs(root)?
+        let patched = files.read_to_string(paths.join(tools, "browser_use_cli.py"))?
+        assert patched.contains("or (ACTIVATE_ALWAYS if local_engine == \"local\" else ACTIVATE_NEVER))") && !patched.contains(FRONT_TAB_FROM) // {patched}
+        assert !files.exists(paths.join(tools, "__pycache__/browser_use_cli.cpython-314.pyc")) && files.exists(paths.join(tools, "__pycache__/browser_use_shot.cpython-314.pyc")) // its own stale bytecode only
+        assert (try front_tabs(root)).is_err() // replay: already changed
+        files.write_text(paths.join(tools, "browser_use_cli.py"), pinned.replace("or ACTIVATE_NEVER)", "or ACTIVATE_IF_CLOUD)"))?
+        assert refusal(try front_tabs(root)).contains("tab activation changed") // an upstream change fails the build
+        let _ = try files.remove_dir_all(root)
+    }
+}
+
+priv fn agent(label: str) -> fragment.bridge.runtime.Agent {
+    fragment.bridge.runtime.Agent { fragment: "$label--k3x9", identity: "npub1$label", name: "$label", owner: "npub1paul", credentials: [], key: .None, runtime: .None, claude: std.Default.default() }
+}
+
+/// Valid: each agent's screen is its own profile's desktop, as the
+/// bridge reads it; two agents, two desktops.
+test "each agent has its own desktop" {
+    let file = screens_file([agent("juniper"), agent("fred")], "/data/hermes")
+    let screens = fragment.bridge.screens.parse(std.bytes.of_str(file))?
+    assert screens.len() == 2
+    let j = screens.get("juniper--k3x9").get()?
+    assert j.rfb == fragment.bridge.screen.Target.Unix("/data/hermes/profiles/juniper--k3x9/bot-desktop/rfb.sock")
+    assert j.lease == .Some("/data/hermes/profiles/juniper--k3x9/bot-desktop/lease.json")
+    assert j.activity == .Some("/data/hermes/profiles/juniper--k3x9/bot-desktop/activity")
+    assert screens.get("fred--k3x9").get()?.rfb == fragment.bridge.screen.Target.Unix("/data/hermes/profiles/fred--k3x9/bot-desktop/rfb.sock")
+    assert fragment.bridge.screens.parse(std.bytes.of_str(screens_file([], "/data/hermes")))?.is_empty() // no agent, no screen
+}
+
+/// Valid, invalid and replay: up and unused past the bound is due; down,
+/// used within it, or used "after" now is not; its activity counts over
+/// its publish.
+test "an idle desktop is due its stop" {
+    let t0 = 1_000_000_000_000_000i64
+    let idle = IDLE_STOP_MS
+    assert due(.Some(t0), .None, (t0 + (idle).to_i64() * 1_000_000), idle) // published and never used since: its publish is its last use
+    assert !due(.Some(t0), .None, (t0 + (idle - 1).to_i64() * 1_000_000), idle)
+    assert !due(.None, .Some(t0), (t0 + (idle * 3).to_i64() * 1_000_000), idle) // down: nothing to stop
+    assert !due(.Some(t0), .Some((t0 + 5_000i64 * 1_000_000)), (t0 + (idle).to_i64() * 1_000_000), idle) // used since it started
+    assert due(.Some(t0), .Some((t0 + 5_000i64 * 1_000_000)), (t0 + (idle + 5_000).to_i64() * 1_000_000), idle)
+    assert !due(.Some(t0), .Some((t0 + (idle * 2).to_i64() * 1_000_000)), (t0 + (idle).to_i64() * 1_000_000), idle) // a use after now (a clock set back) is no idle time
+}
+
+test "the idle bound is a tests or ten minutes" {
+    // what the agents are told (computer.md) is the bound kept
+    assert IDLE_STOP_MS == 10 * 60_000
+    assert EMBED_COMPUTER_MD.contains("no one has used it for ten minutes")
+    assert idle_bounds(.None) == (IDLE_STOP_MS, IDLE_EVERY_MS)
+    assert idle_bounds(.Some("30000")) == (30_000, 7_500)
+    assert idle_bounds(.Some("1")) == (2_000, 500) // at least 2 s, looked at every half second
+    assert idle_bounds(.Some("soon")) == (IDLE_STOP_MS, IDLE_EVERY_MS)
+}

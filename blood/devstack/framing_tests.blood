@@ -1,0 +1,73 @@
+namespace fragment.devstack.framing
+
+priv fn heads(side: Side, pieces: [[u8]], head_request: bool) -> Vec<Head> {
+    let f = Framer.new(side)
+    let out: Vec<Head> = []
+    for p in pieces {
+        let at = 0u64
+        while f.next(p, mut at, head_request) is .Some(h) {
+            out.push(h)
+        }
+    }
+    out
+}
+
+priv fn req(method: str, path: str) -> Head {
+    Head.Request { method: method.clone(), path: path.clone() }
+}
+
+priv fn st(status: u16) -> Head {
+    Head.Response { status }
+}
+
+/// Valid: requests one after another on a connection, with and
+/// without bodies, in pieces cut anywhere, each head read once.
+test "requests kept alive are each read" {
+    let stream = b"GET /a HTTP/1.1\r\nhost: x\r\n\r\nPUT /b HTTP/1.1\r\ncontent-length: 5\r\n\r\nhelloPOST /c HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nGET /d HTTP/1.1\r\n\r\n"
+    let want = [req("GET", "/a"), req("PUT", "/b"), req("POST", "/c"), req("GET", "/d")]
+    assert heads(.Requests, [stream], false) == want
+    for cut in 1..stream.len() {
+        assert heads(.Requests, [stream[..cut], stream[cut..]], false) == want // cut at {cut}
+    }
+    let f = Framer.new(.Requests)
+    let got: Vec<Head> = []
+    for i in 0..stream.len() {
+        let at = 0u64
+        while f.next(stream[i..i + 1], mut at, false) is .Some(h) {
+            got.push(h)
+        }
+    }
+    assert got == want // a byte at a time
+}
+
+/// Responses: lengths, chunks with trailers, none for 204/304 or a
+/// HEAD's answer; an upgrade's frames and a body to the close are not
+/// followed (no head read from them).
+test "responses are framed as their heads say" {
+    let stream = b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\nabcHTTP/1.1 304 Not Modified\r\netag: x\r\n\r\nHTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nx-t: 1\r\n\r\nHTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"
+    let want = [st(200), st(304), st(200), st(404)]
+    for cut in 1..stream.len() {
+        assert heads(.Responses, [stream[..cut], stream[cut..]], false) == want // cut at {cut}
+    }
+    // a HEAD's answer names a length it does not carry
+    assert heads(.Responses, [b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nHTTP/1.1 200 OK\r\n\r\n"], true) == [st(200), st(200)]
+    // a socket's frames after 101 are not heads
+    assert heads(.Responses, [b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\r\nHTTP/1.1 200 OK\r\n\r\n"], false) == [st(101)]
+    // a body to the close
+    assert heads(.Responses, [b"HTTP/1.1 200 OK\r\n\r\nHTTP/1.1 500 x\r\n\r\n"], false) == [st(200)]
+}
+
+/// Invalid: what is no HTTP, a head past its limit, a chunk size that
+/// is no number: nothing more is read, and nothing panics.
+test "what it cannot follow ends its watching" {
+    assert heads(.Requests, [b"\x16\x03\x01 not http\r\n\r\nGET / HTTP/1.1\r\n\r\n"], false).is_empty()
+    let long = Vec.filled<u8>(HEAD_MAX + 10, 'a')
+    assert heads(.Requests, [b"GET /", long, b" HTTP/1.1\r\n\r\n"], false).is_empty()
+    assert heads(.Requests, [b"POST /x HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\nzz\r\nGET / HTTP/1.1\r\n\r\n"], false) == [req("POST", "/x")]
+    assert heads(.Requests, [b"POST /x HTTP/1.1\r\ncontent-length: nope\r\n\r\n"], false).is_empty()
+}
+
+test "a line says what was asked and answered" {
+    assert said("GET", "/__shell/shell.js", 304, 12) == "[front] GET /__shell/shell.js 304 (12ms)\n"
+    assert said("GET", "a".repeat(300), 200, 0).len() == "[front] GET ".len() + 200 + " 200 (0ms)\n".len()
+}

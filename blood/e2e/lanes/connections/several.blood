@@ -1,0 +1,503 @@
+/// Several accounts at one connection (its row's `accounts_max`;
+/// docs/pipes-browser-binding.md, Several accounts), through the same
+/// browser-bound callback as one: a first account, another one added with
+/// its own scopes, an account added again (the same provider account)
+/// reauthorized rather than made twice, Pipes' refusals (one account for
+/// now, its limit) and the row's own, one account disconnected while the
+/// others stay, and its lasting fence holding against an import of it
+/// that lands late; a disconnect that did not finish, asked again (an
+/// account from before identifiers too); two callbacks finishing together,
+/// one deciding after the other; and one that waited its turn past a
+/// logout or its time, importing nothing. A row of one account refuses all
+/// of it.
+namespace fragment.e2e.lanes.connections.several
+
+/// A call from the shell, signed in by its session, with a JSON body.
+priv fn shell(api: fragment.e2e.api.Api, session: str, method: str, path: str, body: Option<std.json.Value>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call {
+        method: method.clone(),
+        url: "${api.base}$path",
+        body: body.clone().map({ move b => std.bytes.of_str("${std.json.encode(b)}") }),
+        content_type: body.clone().map({ move _ => "application/json" }),
+        cookie: .Some("fragment_session=$session"),
+        extra: [("x-fragment-shell", "1"), ("sec-fetch-site", "same-origin"), ("origin", api.base.clone())],
+        ..fragment.e2e.api.Call.default()
+    })?
+}
+
+/// The row's accounts in the person's `GET /api/connections`, and the row.
+priv fn listed(api: fragment.e2e.api.Api, session: str) -> (Vec<std.json.Value>, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let r = shell(api, session, "GET", "/api/connections", .None)?
+    if !(r.status == 200) { fail base.oops("list connections: $r") }
+    let row = (js.array(js.at(r.body, "providers")).and_then({ move l => l.find({ p => js.at(p, "provider") == js.of(fragment.e2e.SEVERAL) }) }) ?? std.json.Value.Null)
+    ((js.items(js.at(row, "accounts"))), row)
+}
+
+/// A connect asked with `body`, through the provider's consent as the
+/// stand-in `account`, leaving only `grant`'s boxes ticked (or all), and
+/// its callback: (the authorize answer, the callback's).
+priv fn connect(api: fragment.e2e.api.Api, session: str, move body: std.json.Value, account: str, grant: Option<str>) -> (fragment.e2e.api.Reply, Option<fragment.e2e.api.Reply>) needs { e2e.All } fails { base.Oops } {
+    let (r, back_to) = prepared(api, session, body.clone(), account, grant)?
+    let came: Option<fragment.e2e.api.Reply> = match back_to {
+        .Some((url, cookie)) => .Some(fragment.e2e.lanes.connections.back(api, url, .Some(session.clone()), .Some(cookie))?),
+        .None => .None,
+    }
+    (r, came)
+}
+
+/// A connect as `connect`, up to its callback: the authorize answer, and
+/// where the browser goes back with its cookie (none: refused).
+priv fn prepared(api: fragment.e2e.api.Api, session: str, move body: std.json.Value, account: str, grant: Option<str>) -> (fragment.e2e.api.Reply, Option<(str, str)>) needs { e2e.All } fails { base.Oops } {
+    // the one access the row offers (read and write: its provider has no
+    // read-only scope), unless the body names another
+    let body = body
+    if body.get_view("access").is_none() {
+        js.put(mut body, "access", js.text("write"))
+    }
+    let r = shell(api, session, "POST", "/api/connections/${fragment.e2e.SEVERAL}/authorize", .Some(body))?
+    if r.status != 200 {
+        return (r, .None)
+    }
+    let cookie = r.cookies().find({ c => c.starts_with("fragment_connection=") }) ?? fail base.oops("connection cookie")
+    let to = base.url(js.at(r.body, "url").as_str() ?? fail base.oops("authorize URL"))?
+    e2e.and_query(mut to, "account", account)?
+    if grant is .Some(grant) {
+        e2e.and_query(mut to, "grant", grant)?
+    }
+    let consent = api.external(to.href())?
+    if !(consent.status == 302) { fail base.oops("fake consent: $consent") }
+    (r, .Some((consent.header("location"), cookie)))
+}
+
+priv fn ok(r: (fragment.e2e.api.Reply, Option<fragment.e2e.api.Reply>)) -> bool {
+    r.0.status == 200 && (r.1 is .Some(c) && c.status == 200)
+}
+
+priv fn refused_as(r: (fragment.e2e.api.Reply, Option<fragment.e2e.api.Reply>), word: str) -> bool {
+    (r.1 is .Some(c) && fragment.e2e.lanes.connections.refused(c, word))
+}
+
+priv fn ids(accounts: [std.json.Value]) -> Vec<str> {
+    seq.map(accounts, { a => "${(js.at(a, "id").as_str() ?? "")}" })
+}
+
+priv fn several_add() -> std.json.Value {
+    js.obj([("add", js.yes(true)), ("access", js.text("write"))])
+}
+
+priv fn several_theirs(l: [std.json.Value]) -> u64 {
+    seq.keep(l, { x => js.at(x, "disconnecting") != js.yes(true) }).len()
+}
+
+pub fn several(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let email = "several-a@e2e.test"
+    let a = api.sign_in(email)?
+
+    // a row of one account takes neither
+    let one = shell(api, a, "POST", "/api/connections/e2e-oauth/authorize", .Some(several_add()))?
+    let one_off = shell(api, a, "DELETE", "/api/connections/e2e-oauth?account=data_installation_1", .None)?
+    s.ok("a row of one account refuses another account, or one named, before any provider is asked", one.status == 400 && one_off.status == 400, "$one; $one_off")
+    // a provider with no read-only scope: read and write alone, and no
+    // access said of its accounts (the account's permissions are its limit)
+    let read_only = shell(api, a, "POST", "/api/connections/${fragment.e2e.SEVERAL}/authorize", .Some(js.obj([("access", js.text("read"))])))?
+    let (_, offered) = listed(api, a)?
+    let both = (js.array(js.at(shell(api, a, "GET", "/api/connections", .None)?.body, "providers")).and_then({ move l => l.find({ p => js.at(p, "provider") == js.text("e2e-oauth") }) }).map({ move p => js.at(p, "accesses").clone() }) ?? std.json.Value.Null)
+    s.ok(
+        "a connection whose provider has no read-only scope offers read and write alone: read only is refused before any provider is asked, and its row lists one access; a row of both lists both",
+        read_only.status == 400 && js.at(offered, "accesses") == js.list([js.text("write")]) && js.of(both) == js.list([js.text("read"), js.text("write")]),
+        js.obj([("readOnly", js.of(read_only.status)), ("offered", js.of(js.at(offered, "accesses"))), ("both", js.of(both))]),
+    )
+
+    let first = connect(api, a, js.obj([]), "work-a", .None)?
+    let (accounts, row) = listed(api, a)?
+    let held = s.workos()?.accounts(email, fragment.e2e.SEVERAL)
+    s.ok(
+        "a first account connects as with one: Pipes' compatibility connection, named by the provider account's own id (its ID token's sub), listed with its label and scopes",
+        ok(first) && js.at(row, "state") == js.text("connected") && js.at(row, "accountsMax") == js.of(fragment.e2e.SEVERAL_MAX) && accounts.len() == 1 && js.at(accounts[0], "account") == js.text("work-a@oauth.test")
+            && js.at(accounts[0], "missing") == js.list([]) && held.len() == 1 && held[0].compatibility && held[0].identifier == .Some("work-a") && js.at(row, "account") == js.text("work-a@oauth.test")
+            // read and write alone: no access said, of the row or the account
+            && row.get_view("access").is_none() && accounts[0].get_view("access").is_none(),
+        js.obj([("row", js.of(row)), ("held", js.of("${e2e.debug(held)}"))]),
+    )
+    let work = ids(accounts)[0].clone()
+
+    let second = connect(api, a, several_add(), "home-a", .Some("mail.read openid"))?
+    let (accounts, row) = listed(api, a)?
+    let held = s.workos()?.accounts(email, fragment.e2e.SEVERAL)
+    s.ok(
+        "another account is added beside it, oldest first, each with its own scopes and what it was not allowed; the first stays the default",
+        ok(second) && accounts.len() == 2 && ids(accounts)[0] == work && js.at(accounts[1], "account") == js.text("home-a@oauth.test")
+            && js.at(accounts[1], "granted") == js.list([js.text("mail.read"), js.text("openid")]) && js.at(accounts[1], "missing") == js.list([js.text("files.read")]) && js.at(accounts[0], "missing") == js.list([])
+            && js.at(row, "account") == js.text("work-a@oauth.test") && held.len() == 2 && !held[1].compatibility,
+        row,
+    )
+    let home = ids(accounts)[1].clone()
+
+    let imports = s.workos()?.connection_counts().1
+    let again = connect(api, a, several_add(), "home-a", .None)?
+    let (accounts, _) = listed(api, a)?
+    s.ok(
+        "an account added again (the same provider account) reauthorizes the one there, never a second: its grant now whole",
+        ok(again) && ids(accounts) == [work.clone(), home.clone()] && js.at(accounts[1], "missing") == js.list([]) && s.workos()?.accounts(email, fragment.e2e.SEVERAL).len() == 2 && s.workos()?.connection_counts().1 == imports + 1,
+        js.of(accounts),
+    )
+    let named = connect(api, a, js.obj([("account", js.of(home))]), "home-a", .Some("mail.read openid"))?
+    let unknown = connect(api, a, js.obj([("account", js.text("data_installation_nonesuch"))]), "x", .None)?
+    let (accounts, _) = listed(api, a)?
+    s.ok(
+        "Reconnect to add names its account, which the grant updates; an account not theirs is refused before the provider's page",
+        ok(named) && js.at(accounts[1], "granted") == js.list([js.text("mail.read"), js.text("openid")]) && unknown.0.status == 404 && unknown.1.is_none(),
+        "${named.0}; ${unknown.0}",
+    )
+
+    // Pipes' refusals: one account a person for now, then its limit
+    let imports = s.workos()?.connection_counts().1
+    s.workos()?.refuse_additional_accounts(true)
+    let refused_one = connect(api, a, several_add(), "third-a", .None)?
+    s.workos()?.refuse_additional_accounts(false)
+    let page = match refused_one.1 {
+        .Some(r) => fragment.e2e.lanes.connections.back(api, r.header("location"), .Some(a.clone()), .None)?,
+        .None => fail base.oops("no callback: ${refused_one.0}"),
+    }
+    s.ok(
+        "while Pipes connects one account a person, another is refused as one-account: a page that says so, nothing imported",
+        refused_as(refused_one, "one-account") && page.status == 400 && page.text.contains("can connect one") && s.workos()?.connection_counts().1 == imports && s.workos()?.accounts(email, fragment.e2e.SEVERAL).len() == 2,
+        page,
+    )
+    s.workos()?.limit_accounts(.Some(2))
+    let full = connect(api, a, several_add(), "third-a", .None)?
+    s.workos()?.limit_accounts(.None)
+    s.ok("past Pipes' limit, another is refused as account-limit, nothing imported", refused_as(full, "account-limit") && s.workos()?.accounts(email, fragment.e2e.SEVERAL).len() == 2, (full.1.map({ move r => "$r" }) ?? ""))
+    let third = connect(api, a, several_add(), "third-a", .None)?
+    let past = connect(api, a, several_add(), "fourth-a", .None)?
+    s.ok(
+        "at the row's most (accounts_max), another is refused before the provider's page",
+        ok(third) && past.0.status == 400 && past.1.is_none() && s.workos()?.accounts(email, fragment.e2e.SEVERAL).len() == fragment.e2e.SEVERAL_MAX,
+        past.0,
+    )
+
+    // nicknames and owner-chosen default (FIN-184)
+    let nick_work = shell(api, a, "PUT", "/api/connections/${fragment.e2e.SEVERAL}/accounts/$work", .Some(js.obj([("nickname", js.text("Work"))])))?
+    let pref_home = shell(api, a, "PUT", "/api/connections/${fragment.e2e.SEVERAL}/accounts/$home", .Some(js.obj([("nickname", js.text("Home")), ("default", js.yes(true))])))?
+    let (accounts, row) = listed(api, a)?
+    s.ok(
+        "an owner can set nicknames and choose their default account, and GET /api/connections reflects both",
+        nick_work.status == 200
+            && pref_home.status == 200
+            && js.at(row, "account") == js.text("home-a@oauth.test")
+            && accounts.any({ x => js.at(x, "id") == js.of(work) && js.at(x, "nickname") == js.text("Work") && x.get_view("default").is_none() })
+            && accounts.any({ x => js.at(x, "id") == js.of(home) && js.at(x, "nickname") == js.text("Home") && js.at(x, "default") == js.yes(true) }),
+        js.obj([("row", js.of(row)), ("accounts", js.of(accounts))]),
+    )
+    let clear_nick = shell(api, a, "PUT", "/api/connections/${fragment.e2e.SEVERAL}/accounts/$work", .Some(js.obj([("nickname", .Null)])))?
+    let bad_nick = shell(api, a, "PUT", "/api/connections/${fragment.e2e.SEVERAL}/accounts/$work", .Some(js.obj([("nickname", js.of(std.text.repeat("a", 41)))])))?
+    let missing_acct = shell(api, a, "PUT", "/api/connections/${fragment.e2e.SEVERAL}/accounts/data_installation_nonesuch", .Some(js.obj([("nickname", js.text("Nope"))])))?
+    let (accounts, _) = listed(api, a)?
+    s.ok(
+        "nicknames can be cleared, overlong nicknames are refused 400, and unknown accounts return 404",
+        clear_nick.status == 200
+            && bad_nick.status == 400
+            && missing_acct.status == 404
+            && accounts.any({ x => js.at(x, "id") == js.of(work) && x.get_view("nickname").is_none() }),
+        js.obj([("clear", js.of(clear_nick.status)), ("bad", js.of(bad_nick.status)), ("missing", js.of(missing_acct.status))]),
+    )
+
+    // disconnecting one: named, the others stay
+    let path = "/api/connections/${fragment.e2e.SEVERAL}"
+    let unnamed = shell(api, a, "DELETE", path, .None)?
+    s.ok("a disconnect naming no account, with several connected, is refused, naming them; nothing goes", unnamed.status == 400 && unnamed.text.contains(home) && s.workos()?.accounts(email, fragment.e2e.SEVERAL).len() == 3, unnamed)
+    let revoked = s.workos()?.revoked().len()
+    let off = shell(api, a, "DELETE", "$path?account=$home", .None)?
+    let (accounts, row) = listed(api, a)?
+    let minted = (seq.last(s.workos()?.revoked()) ?? "")
+    s.ok(
+        "a disconnect of one account revokes that account's grant (a token Pipes mints for it) and deletes it alone: the others stay connected",
+        off.status == 200 && js.at(off.body, "state") == js.text("connected") && js.at(off.body, "account") == js.of(home) && js.at(off.body, "revoked") == js.yes(true)
+            && s.workos()?.revoked().len() == revoked + 1 && s.workos()?.token_account(minted) == .Some(home.clone())
+            && !ids(accounts).contains(home) && accounts.len() == 2 && js.at(row, "state") == js.text("connected") && js.at(row, "account") == js.text("work-a@oauth.test"),
+        js.obj([("off", js.of(off.body)), ("accounts", js.of(accounts))]),
+    )
+
+    // an import of an account whose outcome was unknown, landing after
+    // that account was disconnected: fenced by its identifier alone
+    s.workos()?.defer_next_import()
+    let uncertain = connect(api, a, several_add(), "late-a", .None)?
+    let held = connect(api, a, several_add(), "late-a", .None)?
+    s.ok(
+        "while an import's outcome is unknown, another connect at that person's accounts is refused as finishing, nothing imported: a list read now could lack it",
+        refused_as(uncertain, "no-key") && refused_as(held, "finishing") && !s.workos()?.accounts(email, fragment.e2e.SEVERAL).any({ x => x.identifier == .Some("late-a") }),
+        (held.1.map({ move r => "$r" }) ?? ""),
+    )
+    // its while run out
+    let hook = api.unsigned("POST", "/api/test/registry", .Some(js.obj([("signins", js.text("forgetUncertainImports"))])))?
+    if !(hook.status == 200) { fail base.oops("let the unknown import go: $hook") }
+    let known = connect(api, a, several_add(), "late-a", .None)?
+    let (accounts, _) = listed(api, a)?
+    let late = "${(accounts.find({ x => js.at(x, "account") == js.text("late-a@oauth.test") }).and_then({ move x => js.at(x, "id").as_str() }) ?? "")}"
+    let off = shell(api, a, "DELETE", "$path?account=$late", .None)?
+    let landed = s.workos()?.land_deferred_import()
+    let (accounts, row) = listed(api, a)?
+    s.ok(
+        "an import of an account whose outcome was unknown, landing after that account was disconnected, is not taken for it (listed as a disconnect to finish, used by no one); the person's other accounts stay connected",
+        ok(known) && off.status == 200 && landed
+            && s.workos()?.accounts(email, fragment.e2e.SEVERAL).any({ x => x.identifier == .Some("late-a") })
+            && accounts.filter({ x => js.at(x, "account") == js.text("late-a@oauth.test") }).all({ x => js.at(x, "disconnecting") == js.yes(true) && js.at(x, "state") == js.text("not_connected") })
+            && several_theirs(accounts) == 2 && js.at(row, "state") == js.text("connected"),
+        js.obj([("accounts", js.of(accounts)), ("landed", js.of(landed))]),
+    )
+    let lifted = connect(api, a, several_add(), "late-a", .None)?
+    let (accounts, _) = listed(api, a)?
+    s.ok(
+        "connected again, a connect known to import lifts that account's fence: the account Pipes held is reauthorized, not a second",
+        ok(lifted) && accounts.filter({ x => js.at(x, "account") == js.text("late-a@oauth.test") }).len() == 1 && s.workos()?.accounts(email, fragment.e2e.SEVERAL).len() == 3,
+        js.of(accounts),
+    )
+
+    retried(mut s, api)?
+    raced(mut s, api)?
+    outlasted(mut s, api)?
+
+    // one account and no name: that one
+    let b_email = "several-b@e2e.test"
+    let b = api.sign_in(b_email)?
+    let solo = connect(api, b, js.obj([]), "solo-b", .None)?
+    let off = shell(api, b, "DELETE", path, .None)?
+    let (accounts, row) = listed(api, b)?
+    s.ok(
+        "with one account, a disconnect naming none takes that one away",
+        ok(solo) && off.status == 200 && js.at(off.body, "state") == js.text("not_connected") && accounts.is_empty() && js.at(row, "state") == js.text("not_connected") && !s.workos()?.holds(b_email, fragment.e2e.SEVERAL),
+        off,
+    )
+
+}
+
+priv fn retried_id_of(s: fragment.e2e.Suite, email: str, identifier: str) -> str needs { e2e.All } fails { base.Oops } {
+    (s.workos()?.accounts(email, fragment.e2e.SEVERAL).find({ a => (a.identifier is .Some(i) && i == identifier) }).map({ move a => a.id }) ?? "")
+}
+
+/// A disconnect that did not finish, asked again: Pipes failing its delete
+/// after the fence (the account still theirs to disconnect, said so in
+/// settings), and failing after its delete (telling the computer), each
+/// finished by the same disconnect asked again, as often as asked; never
+/// one of another person's.
+priv fn retried(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let email = "several-c@e2e.test"
+    let c = api.sign_in(email)?
+    let path = "/api/connections/${fragment.e2e.SEVERAL}"
+    let work = connect(api, c, js.obj([]), "c-work", .None)?
+    let home = connect(api, c, js.obj([("add", js.yes(true))]), "c-home", .None)?
+    let third = connect(api, c, js.obj([("add", js.yes(true))]), "c-third", .None)?
+    if !(ok(work) && ok(home) && ok(third)) { fail base.oops("connect c's accounts") }
+    let (home, third) = (retried_id_of(s, email, "c-home")?, retried_id_of(s, email, "c-third")?)
+
+    s.workos()?.fail_next_delete()
+    let failed = shell(api, c, "DELETE", "$path?account=$home", .None)?
+    let (accounts, row) = listed(api, c)?
+    let shown = (accounts.find({ a => js.at(a, "id") == js.of(home) }) ?? std.json.Value.Null)
+    s.ok(
+        "a disconnect whose delete at Pipes fails is refused, and settings lists the account as a disconnect to finish, not connected, used by no one; the others stay",
+        failed.status >= 500 && js.at(shown, "disconnecting") == js.yes(true) && js.at(shown, "state") == js.text("not_connected") && js.at(row, "state") == js.text("connected") && s.workos()?.accounts(email, fragment.e2e.SEVERAL).len() == 3,
+        js.obj([("failed", js.of("$failed")), ("accounts", js.of(accounts))]),
+    )
+    let again = shell(api, c, "DELETE", "$path?account=$home", .None)?
+    let (accounts, _) = listed(api, c)?
+    s.ok(
+        "asked again, the same disconnect finishes: the account deleted at Pipes, and listed no more",
+        again.status == 200 && js.at(again.body, "account") == js.of(home) && !ids(accounts).contains(home) && !s.workos()?.accounts(email, fragment.e2e.SEVERAL).any({ a => a.id == home }),
+        js.obj([("again", js.of(again.body)), ("accounts", js.of(accounts))]),
+    )
+
+    // its delete answered, then telling the person's computer fails (the
+    // list it tells it from)
+    s.workos()?.fail_list_after(1)
+    let failed = shell(api, c, "DELETE", "$path?account=$third", .None)?
+    let gone = !s.workos()?.accounts(email, fragment.e2e.SEVERAL).any({ a => a.id == third })
+    let again = shell(api, c, "DELETE", "$path?account=$third", .None)?
+    let more = shell(api, c, "DELETE", "$path?account=$third", .None)?
+    let (accounts, row) = listed(api, c)?
+    s.ok(
+        "a disconnect that fails after its delete at Pipes finishes when asked again, and again, as the person's own account: one connected account left",
+        failed.status >= 500 && gone && again.status == 200 && more.status == 200 && js.at(again.body, "account") == js.of(third) && js.at(again.body, "revoked") == js.yes(false)
+            && ids(accounts).len() == 1 && js.at(accounts[0], "disconnecting") != js.yes(true) && js.at(row, "state") == js.text("connected"),
+        js.obj([
+            ("failed", js.of("$failed")),
+            ("again", js.of(again.body)),
+            ("more", js.of(more.body)),
+            ("accounts", js.of(accounts)),
+        ]),
+    )
+    // accounts connected before identifiers were (the fake's lever names
+    // none): beside another, and as the last, each finished when asked again
+    for (email, beside) in [("several-e@e2e.test", true), ("several-f@e2e.test", false)] {
+        let e = api.sign_in(email)?
+        s.workos()?.connect(email, fragment.e2e.SEVERAL, true)
+        s.workos()?.label(email, fragment.e2e.SEVERAL, "legacy@oauth.test")
+        if beside {
+            s.workos()?.add_account(email, fragment.e2e.SEVERAL, "e-other", "other@oauth.test")
+        }
+        let (accounts, _) = listed(api, e)?
+        let legacy = "${(accounts.find({ a => js.at(a, "account") == js.text("legacy@oauth.test") }).and_then({ move a => js.at(a, "id").as_str() }) ?? "")}"
+        s.workos()?.fail_list_after(1)
+        let failed = shell(api, e, "DELETE", "$path?account=$legacy", .None)?
+        let gone = !s.workos()?.accounts(email, fragment.e2e.SEVERAL).any({ a => a.id == legacy })
+        let again = shell(api, e, "DELETE", "$path?account=$legacy", .None)?
+        let (accounts, row) = listed(api, e)?
+        s.ok(
+            "an account that names no identifier, disconnected ${if beside { "beside another" } else { "as the last" }}, failing after its delete at Pipes, finishes when asked again",
+            !legacy.is_empty() && failed.status >= 500 && gone && again.status == 200 && js.at(again.body, "account") == js.of(legacy)
+                && accounts.len() == (if beside { 1u64 } else { 0u64 }) && js.at(row, "state") == js.of(if beside { "connected" } else { "not_connected" }),
+            js.obj([("failed", js.of("$failed")), ("again", js.of(again.body)), ("accounts", js.of(accounts))]),
+        )
+    }
+    let other = (s.workos()?.accounts("several-a@e2e.test", fragment.e2e.SEVERAL).get_view(0).map({ move a => a.id.clone() }) ?? "")
+    let theirs = shell(api, c, "DELETE", "$path?account=$other", .None)?
+    let none = shell(api, c, "DELETE", "$path?account=data_installation_nonesuch", .None)?
+    s.ok(
+        "a disconnect naming another person's account, or none Pipes ever held, is 404, and nothing of theirs goes",
+        !other.is_empty() && theirs.status == 404 && none.status == 404 && s.workos()?.accounts("several-a@e2e.test", fragment.e2e.SEVERAL).any({ a => a.id == other }),
+        "$theirs; $none",
+    )
+
+}
+
+// the two callbacks, the first held at its import until the second has
+// exchanged its code and had time to reach its own
+priv fn raced_together(api: fragment.e2e.api.Api, one: str, wait: u64, two: str, mut s: fragment.e2e.Suite, first: (str, str), second: (str, str)) -> (fragment.e2e.api.Reply, fragment.e2e.api.Reply, bool) needs { e2e.All } fails { base.Oops } {
+    let workos = s.workos()?
+    let exchanged = workos.connection_counts().0
+    workos.pause(fragment.fakes.workos.Gate.Import)
+    let (a, b, waited) = scope {
+        let a = fork { fragment.e2e.lanes.connections.back(api, first.0.clone(), .Some(one.clone()), .Some(first.1.clone()))? }
+        let importing = s.eventually(wait, { => workos.paused(fragment.fakes.workos.Gate.Import) == 1 })
+        let b = fork { fragment.e2e.lanes.connections.back(api, second.0, .Some(two.clone()), .Some(second.1.clone()))? }
+        let second_exchanged = s.eventually(wait, { => workos.connection_counts().0 == exchanged + 2 })
+        e2e.sleep(os.secs(1))
+        let waited = importing && second_exchanged && workos.paused(fragment.fakes.workos.Gate.Import) == 1
+        workos.resume(fragment.fakes.workos.Gate.Import)
+        (std.tasks.Task.join(move a), std.tasks.Task.join(move b), waited)
+    }
+    (a?, b?, waited)
+}
+
+priv fn raced_add() -> std.json.Value {
+    js.obj([("add", js.yes(true)), ("access", js.text("write"))])
+}
+
+/// Two callbacks of one person at one provider finishing together, from
+/// two browsers: the first holds its import (the fake's gate) while the
+/// second waits for its turn, never at the import, then reads the list
+/// the first left. The same provider account twice is one account; two
+/// into the last place, one, the other refused as account-limit.
+priv fn raced(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let email = "several-d@e2e.test"
+    let (one, two) = (api.sign_in(email)?, api.sign_in(email)?)
+    let first = connect(api, one, js.obj([]), "d-one", .None)?
+    if !(ok(first)) { fail base.oops("connect d's first account") }
+    let wait = os.secs(20)
+    let (_, x) = prepared(api, one, raced_add(), "d-two", .None)?
+    let (_, y) = prepared(api, two, raced_add(), "d-two", .None)?
+    let (a, b, waited) = raced_together(api, one, wait, two, mut s, x ?? fail base.oops("first"), y ?? fail base.oops("second"))?
+    let held = s.workos()?.accounts(email, fragment.e2e.SEVERAL)
+    s.ok(
+        "two callbacks adding the same provider account together: the second waits for the first's import, then reauthorizes it; one account, never two",
+        waited && a.status == 200 && b.status == 200 && held.len() == 2 && held.filter({ x => x.identifier == .Some("d-two") }).len() == 1,
+        js.obj([
+            ("waited", js.of(waited)),
+            ("first", js.of(a.status)),
+            ("second", js.of(b.status)),
+            ("held", js.of(held.len())),
+        ]),
+    )
+    let (_, x) = prepared(api, one, raced_add(), "d-three", .None)?
+    let (_, y) = prepared(api, two, raced_add(), "d-four", .None)?
+    let (a, b, waited) = raced_together(api, one, wait, two, mut s, x ?? fail base.oops("first"), y ?? fail base.oops("second"))?
+    let held = s.workos()?.accounts(email, fragment.e2e.SEVERAL)
+    s.ok(
+        "two callbacks adding two accounts into the last place together: the first connects, the second, reading the list after it, is refused as account-limit",
+        waited && a.status == 200 && fragment.e2e.lanes.connections.refused(b, "account-limit") && held.len() == fragment.e2e.SEVERAL_MAX && held.any({ x => x.identifier == .Some("d-three") }),
+        js.obj([("waited", js.of(waited)), ("first", js.of(a.status)), ("second", js.of("$b")), ("held", js.of(held.len()))]),
+    )
+
+}
+
+priv fn outlasted_add() -> std.json.Value {
+    js.obj([("add", js.yes(true)), ("access", js.text("write"))])
+}
+
+priv fn outlasted_state_of(r: fragment.e2e.api.Reply) -> str needs { e2e.All } {
+    ((try (base.url((js.at(r.body, "url").as_str() ?? "")))).ok().and_then({ move u => forms.of_url(u).find({ pair => let (k, _) = pair; k == "state" }).map({ move pair => let (_, v) = pair; v }) }) ?? "")
+}
+
+// the first held at its import, the second past its exchange and its
+// checks, waiting its turn; then `meanwhile`, then the first let go
+priv fn outlasted_waited(api: fragment.e2e.api.Api, one: str, wait: u64, mut s: fragment.e2e.Suite, first: (str, str), second: (str, str, str), meanwhile: || -> Result<(), base.Oops>) -> (fragment.e2e.api.Reply, fragment.e2e.api.Reply, bool) needs { e2e.All } fails { base.Oops } {
+    let workos = s.workos()?
+    let exchanged = workos.connection_counts().0
+    workos.pause(fragment.fakes.workos.Gate.Import)
+    let (a, b, held) = scope {
+        let a = fork { fragment.e2e.lanes.connections.back(api, first.0.clone(), .Some(one.clone()), .Some(first.1.clone()))? }
+        let importing = s.eventually(wait, { => workos.paused(fragment.fakes.workos.Gate.Import) == 1 })
+        let b = fork { fragment.e2e.lanes.connections.back(api, second.1, .Some(second.0.clone()), .Some(second.2.clone()))? }
+        let past = s.eventually(wait, { => workos.connection_counts().0 == exchanged + 2 })
+        e2e.sleep(os.secs(1))
+        let done = meanwhile()
+        let held = importing && past && done.is_ok() && workos.paused(fragment.fakes.workos.Gate.Import) == 1
+        workos.resume(fragment.fakes.workos.Gate.Import)
+        (std.tasks.Task.join(move a), std.tasks.Task.join(move b), held)
+    }
+    (a?, b?, held)
+}
+
+priv fn outlasted_end(api: fragment.e2e.api.Api, two: str) needs { e2e.All } fails { base.Oops } {
+    let hook = api.unsigned("POST", "/api/test/registry", .Some(js.obj([("signins", js.obj([("expireSession", js.of(two))]))])))?
+    if !(hook.status == 200) { fail base.oops("end the second session: $hook") }
+}
+
+priv fn outlasted_has(email: str, s: fragment.e2e.Suite, identifier: str) -> bool needs { e2e.All } fails { base.Oops } {
+    s.workos()?.accounts(email, fragment.e2e.SEVERAL).any({ x => (x.identifier is .Some(i) && i == identifier) })
+}
+
+priv fn outlasted_lapse(set: u64) needs { e2e.All } fails { base.Oops } {
+    e2e.sleep(os.ms(3500).saturating_sub(e2e.since(set)))
+}
+
+/// A callback that waited its turn while another imported, past its
+/// session's logout or its attempt's time: checked again once it has its
+/// turn and the list, it imports nothing, and one import results.
+priv fn outlasted(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let email = "several-g@e2e.test"
+    let one = api.sign_in(email)?
+    let first = connect(api, one, js.obj([]), "g-one", .None)?
+    if !(ok(first)) { fail base.oops("connect g's first account") }
+    let wait = os.secs(20)
+
+    // logged out while it waits
+    let two = api.sign_in(email)?
+    let (_, x) = prepared(api, one, outlasted_add(), "g-two", .None)?
+    let (_, y) = prepared(api, two, outlasted_add(), "g-three", .None)?
+    let (x, y) = (x ?? fail base.oops("first"), y ?? fail base.oops("second"))
+    let imports = s.workos()?.connection_counts().1
+    let (a, b, held) = outlasted_waited(api, one, wait, mut s, x, (two.clone(), y.0, y.1), { => (try outlasted_end(api, two)) })?
+    s.ok(
+        "a callback whose session logs out while it waits its turn imports nothing once it has it (signed-out); the first's import is the one",
+        held && a.status == 200 && fragment.e2e.lanes.connections.refused(b, "signed-out") && outlasted_has(email, s, "g-two")? && !outlasted_has(email, s, "g-three")? && s.workos()?.connection_counts().1 == imports + 1,
+        js.obj([("held", js.of(held)), ("first", js.of(a.status)), ("second", js.of("$b"))]),
+    )
+
+    // past its time while it waits
+    let three = api.sign_in(email)?
+    let (_, x) = prepared(api, one, outlasted_add(), "g-four", .None)?
+    let (r, y) = prepared(api, three, outlasted_add(), "g-five", .None)?
+    let (x, y, nonce) = (x ?? fail base.oops("first"), y ?? fail base.oops("second"), outlasted_state_of(r))
+    let imports = s.workos()?.connection_counts().1
+    let lever = api.unsigned("POST", "/api/test/registry", .Some(js.obj([("signins", js.obj([("expireConnectionIn", js.obj([("state", js.of(nonce)), ("ms", js.of(3000i64))]))]))])))?
+    if !(lever.status == 200) { fail base.oops("the second attempt's time: $lever") }
+    let set = clock.now()
+    let (a, b, held) = outlasted_waited(api, one, wait, mut s, x, (three, y.0, y.1), { => (try outlasted_lapse(set)) })?
+    s.ok(
+        "a callback whose attempt's ten minutes run out while it waits its turn imports nothing once it has it (not-under-way); the first's import is the one",
+        held && a.status == 200 && fragment.e2e.lanes.connections.refused(b, "not-under-way") && outlasted_has(email, s, "g-four")? && !outlasted_has(email, s, "g-five")? && s.workos()?.connection_counts().1 == imports + 1,
+        js.obj([("held", js.of(held)), ("first", js.of(a.status)), ("second", js.of("$b"))]),
+    )
+
+}

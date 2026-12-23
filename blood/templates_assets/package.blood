@@ -1,0 +1,4 @@
+/// `write_assets` of `crates/templates`: the release's files, by hash, in a
+/// directory. A package of its own, so that what serves the templates (the
+/// cell) carries neither their bytes nor the files of a machine.
+Package { name: "fragment.templates_assets", deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }, Dep { name: "fragment.os", source: .Path { path: "../os" }, allow_ffi: true }, Dep { name: "fragment.templates", source: .Path { path: "../templates" }, allow_ffi: true }, Dep { name: "fragment.templates_embed", source: .Path { path: "../templates_embed" } }, Dep { name: "fragment.templates_embed_platform", source: .Path { path: "../templates_embed_platform" } }], ffi: Ffi {} }

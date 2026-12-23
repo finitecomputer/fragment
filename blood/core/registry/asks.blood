@@ -1,0 +1,125 @@
+/// Requests for access to a fragment (FIN-502; docs/api.md, "Asking for
+/// access"): the registry's statements and limits, which
+/// cell/src/registry/asks.rs runs as they are here, so each is tested on
+/// the registry's own schema with a clock the test moves (FIN-512).
+///
+/// - **One request a fragment and person**, kept against the life it was
+///   asked of (its npub: a name made again is another life, whose owner a
+///   request of the old one never reaches) and the owner that life named.
+///   It runs out after `ACCESS_ASK_TTL_S`. A life's end takes its own
+///   requests (`ENDED`), never a newer life's; and a request from a life
+///   ends any left of the name's earlier lives (`EARLIER`), so one whose
+///   end the registry never heard of goes once the name is made again.
+/// - **Bounded**: a fragment holds at most `ACCESS_ASKS_PER_FRAGMENT_MAX`,
+///   and a person asks at most `ACCESS_ASKS_DAILY_MAX` a day (`may_keep`).
+///   An owner is mailed about at most `ACCESS_ASK_MAILS_DAILY_MAX` a day;
+///   the rest are their notices alone. A place in that day is taken in one
+///   statement (`TAKE_MAIL`), so two requests at once never both take the
+///   last one.
+/// - **Dismissed**, a request stays `ACCESS_ASK_QUIET_S`, out of its
+///   owner's notices, so the same person asking again tells them nothing;
+///   then it goes, and asking again is a new request.
+/// - **A wipe** takes a person's requests, those to them, and their counts.
+namespace fragment.core.registry.asks
+
+/// A day, the unit of the daily counts.
+pub const DAY_MS: i64 = 24 * 3600 * 1000
+
+/// The day `now` (ms since the epoch) is in.
+pub fn day(now: i64) -> i64 {
+    std.i64.div_floor(now, DAY_MS)
+}
+
+/// When a request asked at `now` runs out.
+pub fn expires(now: i64) -> i64 {
+    now + fragment.proto.limits.ACCESS_ASK_TTL_S * 1000
+}
+
+/// Until when a request dismissed at `now` keeps asking again quiet.
+pub fn quiet_until(now: i64) -> i64 {
+    now + fragment.proto.limits.ACCESS_ASK_QUIET_S * 1000
+}
+
+/// What ran out by now (`?1`): requests past their time, a dismissed
+/// one's quiet included.
+pub const SWEEP_ASKS: str = "DELETE FROM access_asks WHERE expires_at <= ?1"
+
+/// The daily counts before yesterday (`?1`, yesterday's `day`): today's
+/// and yesterday's are kept.
+pub const SWEEP_DAYS: str = "DELETE FROM access_ask_days WHERE day < ?1"
+
+/// The life a person's request to a fragment was asked of, if one is
+/// kept: (fragment, requester) → `life`.
+pub const KEPT: str = "SELECT life FROM access_asks WHERE fragment = ?1 AND requester = ?2"
+
+/// A request from a life (`?2`, its npub) ends every request to the
+/// name's earlier lives, whose ends the registry may not have heard of:
+/// (fragment, life) → each one's `owner`.
+pub const EARLIER: str = "DELETE FROM access_asks WHERE fragment = ?1 AND life <> ?2 RETURNING owner"
+
+/// How many requests a fragment's name holds: (fragment) → `n`.
+pub const WAITING: str = "SELECT COUNT(*) AS n FROM access_asks WHERE fragment = ?1"
+
+/// How many requests a person made on a day: (who, day) → `n`.
+pub const ASKED_ON: str = "SELECT COALESCE(SUM(n), 0) AS n FROM access_ask_days WHERE who = ?1 AND kind = 'asked' AND day = ?2"
+
+/// A request kept: (fragment, requester, life, owner, title, asked at,
+/// runs out at).
+pub const KEEP: str = "INSERT INTO access_asks (fragment, requester, life, owner, title, asked_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+
+/// One more of a person's requests counted on a day: (who, day).
+pub const COUNT_ASKED: str = "INSERT INTO access_ask_days (who, kind, day, n) VALUES (?1, 'asked', ?2, 1) ON CONFLICT (who, kind, day) DO UPDATE SET n = n + 1"
+
+/// A place in an owner's day of mails about requests, taken while one is
+/// left: (owner, day, the day's most) → one row, the count, when taken;
+/// none when the day is full. The check and the count are one statement,
+/// so the last place is taken once, whatever runs beside it.
+pub const TAKE_MAIL: str = "INSERT INTO access_ask_days (who, kind, day, n) VALUES (?1, 'mailed', ?2, 1) ON CONFLICT (who, kind, day) DO UPDATE SET n = n + 1 WHERE n < ?3 RETURNING n"
+
+/// Whether a request from a requester waits on its owner, undismissed:
+/// (fragment, requester, owner) → `n`.
+pub const WAITS: str = "SELECT COUNT(*) AS n FROM access_asks WHERE fragment = ?1 AND requester = ?2 AND owner = ?3 AND dismissed_at IS NULL"
+
+/// Its owner's Dismiss: out of their notices, kept until its quiet ends:
+/// (now, quiet until, fragment, requester, owner).
+pub const DISMISS: str = "UPDATE access_asks SET dismissed_at = ?1, expires_at = ?2 WHERE fragment = ?3 AND requester = ?4 AND owner = ?5"
+
+/// The requests waiting on an owner as their notices tell them, newest
+/// first, each with the email its requester last signed in with (none:
+/// no one signs in as them now): (owner, now, most) → `fragment`,
+/// `requester`, `title`, `email`.
+pub const NOTICED: str = "SELECT a.fragment, a.requester, a.title, (SELECT s.email FROM subjects s WHERE s.identity = a.requester ORDER BY s.signed_in_at DESC LIMIT 1) AS email FROM access_asks a WHERE a.owner = ?1 AND a.dismissed_at IS NULL AND a.expires_at > ?2 ORDER BY a.asked_at DESC LIMIT ?3"
+
+/// An invite to an email answers the request of whoever signs in as it,
+/// dismissed or not: (fragment, email) → each one's `owner`.
+pub const MET_BY: str = "DELETE FROM access_asks WHERE fragment = ?1 AND requester IN (SELECT identity FROM subjects WHERE email = ?2) RETURNING owner"
+
+/// A fragment's life ended: its requests go, and a newer life's stay:
+/// (fragment, the ended life) → each one's `owner`.
+pub const ENDED: str = "DELETE FROM access_asks WHERE fragment = ?1 AND life = ?2 RETURNING owner"
+
+/// A person's wipe: their requests, those to fragments of theirs, and
+/// their counts: (identity).
+pub const WIPE: [str; 2] = ["DELETE FROM access_asks WHERE requester = ?1 OR owner = ?1", "DELETE FROM access_ask_days WHERE who = ?1"]
+
+/// Which limit a new request would pass (each answered 429).
+@derive(Copy, Eq)
+pub enum Full {
+    /// Its fragment holds `ACCESS_ASKS_PER_FRAGMENT_MAX` already.
+    Fragment,
+    /// Its person asked `ACCESS_ASKS_DAILY_MAX` times today.
+    Person,
+}
+
+/// Whether a new request may be kept, with `waiting` held by its fragment
+/// and `asked` made by its person today.
+pub fn may_keep(waiting: u64, asked: u64) fails { Full } {
+    if waiting >= fragment.proto.limits.ACCESS_ASKS_PER_FRAGMENT_MAX {
+        fail Full.Fragment
+    }
+    if asked >= fragment.proto.limits.ACCESS_ASKS_DAILY_MAX.to_u64() {
+        fail Full.Person
+    }
+
+}
+

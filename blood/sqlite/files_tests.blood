@@ -1,0 +1,146 @@
+/// Databases in files: refusals, locks, backup and many tasks at once.
+/// The words are rusqlite 0.41.1's (`rusqlite_tests.blood`).
+namespace rusqlite
+
+priv fn folder(of: str) -> str needs { os.All } {
+    let dir = paths.join(os.temp_dir(), "blood-sqlite-$of-${os.pid()}")
+    let _ = try files.remove_dir_all(dir)
+    base.sure((try files.create_dir_all(dir)), "a folder of its own")
+    dir
+}
+
+test "a file that is not one, or not there, is refused by its path" {
+    provide { Raw, os.Host } {
+        let d = folder("refused")
+        let none = paths.join(d, "none.db")
+        assert refused(base.refusal((try Connection.open_with_flags(none, OpenFlags.SQLITE_OPEN_READ_ONLY)))) == "CannotOpen 14|unable to open database file: $none"
+        let nowhere = paths.join(d, "no/where.db")
+        assert refused(base.refusal((try Connection.open(nowhere)))) == "CannotOpen 14|unable to open database file: $nowhere"
+        let text = paths.join(d, "text.db")
+        files.write(text, std.bytes.of_str("this is not a database, whatever its name says about it, and it is long enough"))?
+        let db = Connection.open(text)?
+        assert refused(base.refusal((try db.rows("SELECT count(*) FROM sqlite_master", [])))) == "NotADatabase 26|file is not a database"
+        db.close()?
+        assert open_now() == 0
+        files.remove_dir_all(d)?
+    }
+}
+
+test "a reader does not write, and a writer waits for its turn" {
+    provide { Raw, os.Host } {
+        let d = folder("busy")
+        let path = paths.join(d, "a.db")
+        let a = Connection.open(path)?
+        a.execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1)")?
+        let reader = Connection.open_with_flags(path, OpenFlags.SQLITE_OPEN_READ_ONLY.with(OpenFlags.SQLITE_OPEN_NO_MUTEX))?
+        assert said((try reader.execute("INSERT INTO t VALUES (2)", []))) == "ReadOnly 8|attempt to write a readonly database"
+        let b = Connection.open(path)?
+        a.execute_batch("BEGIN IMMEDIATE")?
+        b.busy_timeout(0)?
+        assert said((try b.execute("INSERT INTO t VALUES (3)", []))) == "DatabaseBusy 5|database is locked"
+        b.busy_timeout(120_000_000)?
+        let since = os.Instant.now()
+        assert (try b.execute("INSERT INTO t VALUES (3)", [])).is_err()
+        assert since.elapsed() >= 100_000_000 && since.elapsed() < 3_000_000_000
+        a.execute_batch("ROLLBACK")?
+        assert b.execute("INSERT INTO t VALUES (3)", [])? == 1
+        for c in [a, b, reader] {
+            c.close()?
+        }
+        files.remove_dir_all(d)?
+    }
+}
+
+test "a backup is whole while its source is written" {
+    provide { Raw, os.Host } {
+        let d = folder("backup")
+        let from = Connection.open(paths.join(d, "live.db"))?
+        assert from.row("PRAGMA journal_mode = WAL", [])?.text(0) == "wal"
+        from.pragma_update("wal_autocheckpoint", .Integer(0))?
+        from.execute_batch("CREATE TABLE t (x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5000) INSERT INTO t SELECT hex(randomblob(100)) FROM n")?
+        let at = paths.join(d, "copy.db")
+        from.backup(MAIN_DB, at)?
+        let copy = Connection.open_with_flags(at, OpenFlags.SQLITE_OPEN_READ_WRITE)?
+        assert copy.row("PRAGMA quick_check(1)", [])?.text(0) == "ok" && copy.row("SELECT count(*) FROM t", [])?.int(0) == 5000
+        copy.close()?
+        // a step at a time, a write between: it begins again and is whole
+        let to = Connection.open(paths.join(d, "steps.db"))?
+        let b = rusqlite.backup.Backup.new(from, to)?
+        assert b.step(5)? is .More
+        let p = b.progress()
+        assert p.pagecount > 100 && p.remaining == p.pagecount - 5
+        assert refused(base.refusal((try to.close()))) == "DatabaseBusy 5|unable to close due to unfinalized statements or unfinished backups"
+        assert refused(base.refusal((try from.close()))) == "DatabaseBusy 5|unable to close due to unfinalized statements or unfinished backups"
+        assert refused(base.refusal((try to.execute("CREATE TABLE u (x)", [])))) == "ApiMisuse 21|bad parameter or other API misuse"
+        from.execute("INSERT INTO t VALUES ('late')", [])?
+        assert b.step(-1)? is .Done && b.progress().remaining == 0
+        b.finish()
+        assert to.row("SELECT count(*) FROM t", [])?.int(0) == 5001
+        // one a writer holds is not copied into
+        let other = Connection.open(paths.join(d, "steps.db"))?
+        other.execute_batch("BEGIN IMMEDIATE")?
+        to.busy_timeout(0)?
+        let held = rusqlite.backup.Backup.new(from, to)?
+        assert held.step(-1)? is .Busy
+        held.finish()
+        assert refused(base.refusal((try from.backup("nothing", at)))) == "Unknown 1|unknown database nothing"
+        for c in [other, to, from] {
+            c.close()?
+        }
+        assert open_now() == 0
+        files.remove_dir_all(d)?
+    }
+}
+
+test "the last connection to close clears the log away" {
+    provide { Raw, os.Host } {
+        let d = folder("wal")
+        let path = paths.join(d, "w.db")
+        let db = Connection.open(path)?
+        db.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE t (x)")?
+        assert files.exists("$path-wal")
+        db.close()?
+        assert !files.exists("$path-wal") && files.exists(path)
+        files.remove_dir_all(d)?
+    }
+}
+
+/// Rows added a transaction each: by a connection of its own, or this one.
+priv fn adds(path: str, shared: Option<Connection>, n: i64) -> bool needs { Raw, os.All } {
+    let db = shared ?? (Connection.open(path) catch { _ => return false })
+    let good = true
+    for i in 0..n {
+        good = good && (try db.execute("INSERT INTO t VALUES (?1)", [sql.of(i)])) is .Ok(1)
+    }
+    if shared.is_none() {
+        good = good && (try db.close()).is_ok()
+    }
+    good
+}
+
+test "many tasks write one file, by their own connections and by one" {
+    provide { Raw, os.Host, std.tasks.PoolTasks } {
+        let d = folder("many")
+        let path = paths.join(d, "m.db")
+        let db = Connection.open(path)?
+        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF; CREATE TABLE t (x)")?
+        let held = db.held
+        let good = scope {
+            let a = fork { adds(path, .None, 200) }
+            let b = fork { adds(path, .None, 200) }
+            let c = fork { adds(path, .None, 200) }
+            let e = fork { adds(path, .Some(Connection { held }), 200) }
+            let f = fork { adds(path, .Some(Connection { held }), 200) }
+            let all = std.tasks.Task.join_ok(move a)
+            all = std.tasks.Task.join_ok(move b) && all
+            all = std.tasks.Task.join_ok(move c) && all
+            all = std.tasks.Task.join_ok(move e) && all
+            std.tasks.Task.join_ok(move f) && all
+        }
+        assert good
+        assert db.row("SELECT count(*) FROM t", [])?.int(0) == 1000
+        db.close()?
+        assert open_now() == 0
+        files.remove_dir_all(d)?
+    }
+}

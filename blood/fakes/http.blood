@@ -1,0 +1,472 @@
+/// A small blocking HTTP/1.1 server over std TCP, enough for a fake
+/// service (one request per connection), and `post`, a client for the
+/// fakes' own calls (the Stripe fake's deliveries) and their tests, on
+/// reqwest.
+///
+/// The server is ours rather than a crate's (tiny_http's, say) for what a
+/// fake must also do that a server for real use does not: close a
+/// connection with no answer at all (`Response::unanswered`, an answer
+/// lost on its way back), where tiny_http answers 500 for a request it
+/// drops, and hand the socket over after a head to write a body that
+/// never ends (`Response::endless`).
+namespace fragment.fakes.http
+
+pub struct Request {
+    pub method: str,
+    pub path: str,
+    /// Its path and query as they arrived, byte for byte.
+    pub target: str,
+    pub query: Map<str, str>,
+    /// The query's pairs in order, a repeated key's each time.
+    pub pairs: Vec<(str, str)>,
+    headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+/// A request as the server reads one: `target` its path and query (a
+/// fake's own tests drive its handler with it).
+pub fn Request.new(method: str, target: str, headers: [(str, str)], body: [u8]) -> Request {
+    let (path, q) = base.split_once(target, "?") ?? (target.clone(), "")
+    let pairs: Vec<(str, str)> = []
+    let query = Map.new<str, str>()
+    for pair in q.split("&") {
+        if !pair.is_empty() {
+            let (k, v) = base.split_once(pair, "=") ?? (pair.clone(), "")
+            let (k, v) = (decode(k), decode(v))
+            query.insert(k.clone(), v.clone())
+            pairs.push((k, v))
+        }
+    }
+    let lower = seq.map(headers, { h => (std.text.ascii_lower_str(h.0), h.1.clone()) })
+    Request { method: method.clone(), path: decode(path), target: target.clone(), query, pairs, headers: lower, body: body.to_vec() }
+}
+
+pub fn Request.header(me: Request, name: str) -> Option<str> {
+    for (k, v) in me.headers {
+        if std.text.eq_ignore_ascii_case(k, name) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    /// Close the connection without writing an answer.
+    pub unanswered: bool,
+    /// After its head, the connection is this one's: a body's written as
+    /// it goes (`endless`).
+    pub upgrade: Option<Upgrade>,
+}
+
+/// What runs a connection its answer's head handed over. (A boxed closure
+/// in the Rust: `endless`'s, and the Workers AI fake's paced streams.)
+@derive(Copy, Eq)
+pub enum Upgrade {
+    /// `endless`'s chunks, until its reader stops reading.
+    Endless,
+    /// A body whoever serves writes itself (`serves_handing`), which knows
+    /// it by this number.
+    Handed { n: u64 },
+}
+
+/// No answer at all: the connection closes once the request is read (a
+/// request that was handled, and an answer lost on its way back).
+pub fn Response.unanswered() -> Response {
+    Response { status: 0, headers: [], body: [], unanswered: true, upgrade: .None }
+}
+
+pub fn Response.json(status: u16, v: std.json.Value) -> Response {
+    Response.bytes(status, "application/json", std.bytes.of_str(v.encode()))
+}
+
+pub fn Response.bytes(status: u16, content_type: str, move body: Vec<u8>) -> Response {
+    Response { status, headers: [("content-type", content_type.clone())], body, unanswered: false, upgrade: .None }
+}
+
+/// A 200 whose chunked body never ends: written until its reader stops
+/// reading, so a limit that counts a body only once it is whole is never met.
+pub fn Response.endless() -> Response {
+    let headers: Vec<(str, str)> = [("content-type", "text/plain"), ("transfer-encoding", "chunked")]
+    Response { status: 200, headers, body: [], unanswered: false, upgrade: .Some(.Endless) }
+}
+
+/// The size of each of `endless`'s chunks.
+priv const CHUNK: u64 = 64 * 1024
+
+priv fn never_ends(stream: net.Stream) needs { task.All } {
+    let chunk = std.bytes.of_str("${base.fmt(CHUNK, "x")}\r\n${std.text.repeat("x", CHUNK)}\r\n")
+    while (try stream.write_all(chunk)).is_ok() {}
+}
+
+pub fn Response.with_header(move me: Response, k: str, v: str) -> Response {
+    me.headers.push((k.clone(), v.clone()))
+    me
+}
+
+/// A fake's address, and its listener. The Rust's served from a thread of
+/// its own until dropped, its handler a closure it kept. Here nothing
+/// outlives the function that starts it and no closure is kept, so whoever
+/// has one forks `serves` with its handler, and says `stop` and `free`:
+///
+///     let server = fragment.fakes.http.Server.start(0)?
+///     scope {
+///         let t = fork { server.serves({ req => answered(app, req) }) }
+///         …
+///         server.stop()
+///         std.tasks.Task.join_ok(move t)
+///     }
+///     server.free()
+///
+/// Its port is bound from the start: a call made before `serves` waits.
+pub struct Server {
+    pub url: str,
+    pub port: u16,
+    listener: net.Listener,
+    stop: chan.Watch<bool>,
+}
+
+/// `port` 0 picks a free one.
+pub fn Server.start(port: u16) -> Server needs { task.All } fails { os.Error } {
+    Server.on(net.listen(std.sys.SocketAddr.localhost(port))?)?
+}
+
+/// Serves on a listener the caller bound, when it must know the port
+/// before the handler exists: binding once means no one else can take
+/// the port in between.
+pub fn Server.on(move listener: net.Listener) -> Server needs { task.All } fails { os.Error } {
+    match (try listener.port()) {
+        .Ok(port) => Server { url: "http://127.0.0.1:$port", port, listener, stop: chan.Watch.new(false) },
+        .Err(e) => {
+            listener.close()
+            fail e
+        }
+    }
+}
+
+/// Ends `serves`: those that wait for a request at once, those being
+/// answered within `GRACE_NS`.
+pub fn Server.stop(me: Server) {
+    let _ = me.stop.set(true)
+}
+
+/// Lets its port go; `serves` has ended.
+pub fn Server.free(move me: Server) needs { task.All } {
+    let Server { listener, stop, .. } = move me
+    listener.close()
+    stop.free()
+}
+
+/// How long an answer under way may still take once the server is stopped.
+priv const GRACE_NS: u64 = 1_000_000_000
+
+/// Answers with `handler`, each connection on a thread of its own, until `stop`.
+pub fn Server.serves(me: Server, handler: |Request| -> Response from {}) needs { task.All } {
+    me.serves_handing(handler, { _, _ => })
+}
+
+/// `serves`, whose answers' `Upgrade.Handed` bodies `hand` writes: their
+/// number, and the connection after its head.
+pub fn Server.serves_handing(me: Server, handler: |Request| -> Response from {}, hand: |u64, net.Stream| -> () from {}) needs { task.All } {
+    let ended = chan.Queue.new<u64>(0)
+    // a fork takes nothing with it: each finds its connection here
+    let arrived = chan.Queue.new<net.Stream>(0)
+    scope {
+        let open = Vec.new_linear<(u64, std.tasks.Task<(), std.tasks.NoError>)>()
+        let n = 0u64
+        loop {
+            match move came(me, ended) {
+                .Conn { s } => {
+                    n += 1
+                    match arrived.try_send(move s) {
+                        .Ok(_) => open.push_linear((n, fork { attends(me, arrived, n, ended, handler, hand) })),
+                        .Err(.Closed { item }) => item.close(),
+                        .Err(.Full { item }) => item.close(),
+                    }
+                }
+                .Ended { n } => join_one(mut open, n),
+                .Failed => if !task.sleep(os.ms(50)) {
+                    break
+                }
+                .Stop => break,
+            }
+        }
+        let until = clock.after(GRACE_NS)
+        while open.len() > 0 {
+            let gone = task.select({ mut w => match ended.poll(w) {
+                .Some(n) => .Some(n),
+                .None => if w.at(until) { .Some(.None) } else { .None },
+            } }) ?? .None
+            join_one(mut open, gone ?? break)
+        }
+        std.tasks.scope_token().cancel()
+        Vec.drain_with(move open, { move o => {
+            let (_, t) = move o
+            std.tasks.Task.join_ok(move t)
+        } })
+    }
+    ended.free()
+    arrived.free_with({ move s => s.close() })
+}
+
+priv fn join_one(mut open: Vec<(u64, std.tasks.Task<(), std.tasks.NoError>)>, n: u64) needs { task.All } {
+    for i in 0..open.len() {
+        if open[i].0 == n {
+            match (try open.swap_remove(i)) {
+                .Ok(o) => {
+                    let (_, t) = move o
+                    std.tasks.Task.join_ok(move t)
+                }
+                .Err(_) => {}
+            }
+            return
+        }
+    }
+}
+
+enum Came {
+    Conn { s: net.Stream },
+    Ended { n: u64 },
+    /// No descriptor left, most likely: tried again in a while.
+    Failed,
+    Stop,
+}
+
+priv fn came(me: Server, ended: chan.Queue<u64>) -> Came needs { task.All } {
+    let got = task.select<Came>({ mut w => if me.stop.is(true, w) {
+        .Some(Came.Stop)
+    } else if ended.poll(w) is .Some(.Some(n)) {
+        .Some(Came.Ended { n })
+    } else {
+        match me.listener.poll(mut w) {
+            .Some(.Ok(s)) => .Some(Came.Conn { s: move s }),
+            .Some(.Err(_)) => .Some(Came.Failed),
+            .None => .None,
+        }
+    } })
+    match move got {
+        .Some(c) => c,
+        .None => .Stop,
+    }
+}
+
+priv fn attends(me: Server, arrived: chan.Queue<net.Stream>, n: u64, ended: chan.Queue<u64>, handler: |Request| -> Response from {}, hand: |u64, net.Stream| -> () from {}) needs { task.All } {
+    match arrived.recv() {
+        .Some(stream) => {
+            if read_request(stream, me.stop) is .Some(req) {
+                answers(stream, req.method == "HEAD", handler(req), hand)
+            }
+            stream.close()
+        }
+        .None => {}
+    }
+    let _ = ended.try_send(n)
+}
+
+/// Writes `resp`, to a request that was a `HEAD` or not.
+priv fn answers(stream: net.Stream, head: bool, resp: Response, hand: |u64, net.Stream| -> () from {}) needs { task.All } {
+    if resp.unanswered {
+        stream.shutdown()
+        return
+    }
+    let out = "HTTP/1.1 ${resp.status} ${reason(resp.status)}\r\n"
+    for (k, v) in resp.headers {
+        out.push("$k: $v\r\n")
+    }
+    if resp.upgrade is .Some(upgrade) {
+        out.push("\r\n")
+        if (try stream.write_all(std.bytes.of_str(out))).is_ok() {
+            match upgrade {
+                .Endless => never_ends(stream),
+                .Handed { n } => hand(n, stream),
+            }
+        }
+        return
+    }
+    // a HEAD's answer declares the length its GET's body has
+    out.push("content-length: ${resp.body.len()}\r\nconnection: close\r\n\r\n")
+    let _ = try stream.write_all(std.bytes.of_str(out))
+    if !head {
+        let _ = try stream.write_all(resp.body)
+    }
+}
+
+priv fn reason(status: u16) -> str {
+    match status {
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        412 => "Precondition Failed",
+        413 => "Payload Too Large",
+        _ => "Status",
+    }
+}
+
+/// How long a read waits for its next bytes (`set_read_timeout`).
+priv const READ_NS: u64 = 30_000_000_000
+
+/// What has come, 0 once nothing more will: its end, an error, `READ_NS`
+/// with nothing, or the server stopped.
+priv fn more(stream: net.Stream, stop: chan.Watch<bool>, mut buf: Vec<u8>) -> u64 needs { task.All } {
+    let by = clock.after(READ_NS)
+    let piece = Vec.zeroed_u8(16384)
+    let n = task.select({ mut w => if stop.is(true, w) || w.at(by) {
+        .Some(0u64)
+    } else {
+        match stream.poll_read(mut w, mut piece[0..16384]) {
+            .Some(.Ok(n)) => .Some(n),
+            .Some(.Err(_)) => .Some(0u64),
+            .None => .None,
+        }
+    } }) ?? 0
+    buf.push_bytes(piece[0..n])
+    n
+}
+
+/// Where a head's four last bytes end in `buf`, looked for from `from`.
+priv fn head_end(buf: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 4 <= buf.len {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i + 4)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn read_request(stream: net.Stream, stop: chan.Watch<bool>) -> Option<Request> needs { task.All } {
+    let buf: Vec<u8> = []
+    let header_end = loop (from: u64 = 0) {
+        if more(stream, stop, mut buf) == 0 {
+            return .None
+        }
+        if head_end(buf, from) is .Some(end) {
+            break end
+        }
+        if buf.len() > 1024 * 1024 {
+            return .None
+        }
+        continue(if buf.len() > 3 { buf.len() - 3 } else { 0 })
+    }
+    let lines = std.text.from_utf8_lossy(buf[..header_end]).split("\r\n")
+    let first = base.words(lines[0])
+    if first.len() < 2 {
+        return .None
+    }
+    let headers: Vec<(str, str)> = []
+    for l in lines[1..] {
+        if base.split_once(l, ":") is .Some((k, v)) {
+            headers.push((base.trim(k), base.trim(v)))
+        }
+    }
+    let len = 0u64
+    for (k, v) in headers {
+        if std.text.eq_ignore_ascii_case(k, "content-length") {
+            len = nums.read_u64(v) ?? 0
+            break
+        }
+    }
+    let body = buf[header_end..].to_vec()
+    while body.len() < len {
+        if more(stream, stop, mut body) == 0 {
+            break
+        }
+    }
+    if body.len() > len {
+        body.truncate(len)
+    }
+    let r = Request.new(first[0], first[1], [], body)
+    r.headers = headers
+    .Some(r)
+}
+
+/// Percent-decoding (and `+` as space in queries, which paths never carry).
+pub fn decode(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() {
+            match hex_byte(b[i + 1..i + 3]) {
+                .Some(v) => {
+                    out.push(v)
+                    i += 3
+                }
+                .None => {
+                    out.push('%')
+                    i += 1
+                }
+            }
+        } else if b[i] == '+' {
+            out.push(' ')
+            i += 1
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex_byte(two: [u8]) -> Option<u8> {
+    let h = std.text.from_utf8_slice(two) catch { _ => return .None }
+    (try ints.u8_radix(h, 16)).ok()
+}
+
+/// The most of an answer's body `post` reads: a test's answer is a few
+/// hundred bytes, and one past this is a bug, not a slow server.
+pub const ANSWER_BYTES_MAX: u64 = 1024 * 1024
+
+/// How long `post` waits for its connection, and then for each read.
+priv const POST_TIMEOUT_NS: u64 = 30_000_000_000
+
+/// POSTs to an `http://` URL; the answer's status once its body is read
+/// whole, or why it failed (a refused connection, a head that is no HTTP,
+/// a body cut short of its framing).
+///
+/// It returns as soon as the answer is complete, by its Content-Length or
+/// its last chunk, rather than when the server closes: workerd's HTTP
+/// server holds a connection open for a next request for 5 s after an
+/// answer (KJ's pipeline timeout), whatever `connection: close` asked.
+/// And each call has a connection of its own, never one kept from the call
+/// before: workerd closes it after those 5 s, and a request written onto
+/// it as it closes is lost (the e2e's `POOL_IDLE` says the same).
+pub fn post(url: str, headers: [(str, str)], body: [u8]) -> u16 needs { task.All } fails { base.Oops } {
+    if !url.starts_with("http://") {
+        fail base.oops("only http:// URLs")
+    }
+    let client = http.Client.new(http.Options { idle_ns: 0, connect_ns: .Some(POST_TIMEOUT_NS), call_ns: .Some(POST_TIMEOUT_NS) })
+    let status = try posted(client, url, headers, body)
+    client.free()
+    status?
+}
+
+priv fn posted(client: http.Client, url: str, headers: [(str, str)], body: [u8]) -> u16 needs { task.All } fails { base.Oops } {
+    let request = http.ask("POST", url).with(body)
+    for (k, v) in headers {
+        request = request.header(k, v)
+    }
+    let answer = client.send(request) catch { e => fail base.oops(why(e)) }
+    let status = answer.status
+    let read = try answer.body(ANSWER_BYTES_MAX)
+    answer.free()
+    match read {
+        .Ok(_) => status,
+        .Err(e) if e.why is .TooLarge => fail base.oops("an answer of more than $ANSWER_BYTES_MAX bytes"),
+        .Err(e) => fail base.oops("reading the body: ${why(e)}"),
+    }
+}
+
+/// An error and its causes, each after a colon: reqwest's own message
+/// names only the request, its cause says what went wrong.
+priv fn why(e: http.Error) -> str {
+    if e.cause.is_empty() { e.says.clone() } else { "${e.says}: ${e.cause}" }
+}

@@ -1,0 +1,114 @@
+namespace fragment.cli.home.plan
+
+priv fn put(root: str, the_files: [(str, u64, i64)]) needs { fcli.All } {
+    for (p, size, age) in the_files {
+        let path = paths.join(root, p)
+        base.sure((try files.create_dir_all(base.must(paths.parent(path), "a folder"))), "making a folder")
+        base.sure((try files.write(path, seq.repeat(120u8, size))), "writing a file")
+        base.sure((try files.set_modified(path, (1_790_000_000 - age) * 1_000_000_000)), "a file's time")
+    }
+}
+
+priv fn layout() -> fragment.cli.home.layout.Layout {
+    fragment.cli.home.layout.Layout { work: .Some("work"), parts: sorted.Map.of([("brains", "work/brains")]), ..fragment.cli.home.layout.Layout.hermes() }
+}
+
+test "media first newest first within the cap" {
+    provide { fcli.Host } {
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        put(t.v0, [
+            ("work/notes/old.md", 10, 500),
+            ("work/notes/new.md", 10, 100),
+            ("work/photos/a.jpg", 40, 900),
+            ("work/code/main.py", 10, 1),
+            ("work/code/data.csv", 30, 2),
+            ("work/brains/b1/wiki/index.md", 10, 1),
+            ("home/SOUL.md", 5, 1),
+        ])
+        let src = fragment.cli.home.source.Source.open(t.v0)?
+        defer { src.free() }
+        // the cap: 70 bytes. Photos and documents go first, newest first (60
+        // bytes), then main.py (newest of the rest); data.csv is past it
+        let p = plan(src, layout(), 70, 100, .None)
+        let picked: Vec<str> = seq.map(p.picked, { p => p.to.clone() })
+        assert picked == ["files/notes/new.md", "files/notes/old.md", "files/photos/a.jpg", "files/code/main.py"]
+        let left: Vec<(str, Why)> = seq.map(p.left, { l => (l.path.clone(), l.why) })
+        assert left == [("code/data.csv", Why.OverCap)] // the brains part is brought its own way, and the home is no work
+        let p = plan(src, layout(), 1_000, 2, .None)
+        assert p.picked.len() == 2
+        assert p.left.all({ l => l.why == Why.OverCount })
+        assert plan(src, fragment.cli.home.layout.Layout.hermes(), 1_000, 100, .None).picked.is_empty() // no work, no files
+    }
+}
+
+/// As git decides: a file under a folder a `.gitignore` ignores stays
+/// ignored, whatever a later `!` says of the file (git never looks in
+/// an ignored folder); a nearer `.gitignore` overrides a farther one.
+test "an ignored folder keeps its files ignored" {
+    provide { fcli.Host } {
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        put(t.v0, [("work/p/.gitignore", 0, 1), ("work/p/private/keep.txt", 3, 1), ("work/p/private/other.txt", 3, 1), ("work/p/a.log", 3, 1), ("work/p/sub/.gitignore", 0, 1), ("work/p/sub/b.log", 3, 1), ("work/p/sub/c.log", 3, 1)])
+        files.write_text(paths.join(t.v0, "work/p/.gitignore"), "private/\n!private/keep.txt\n*.log\n")?
+        files.write_text(paths.join(t.v0, "work/p/sub/.gitignore"), "!b.log\n")?
+        let src = fragment.cli.home.source.Source.open(t.v0)?
+        defer { src.free() }
+        let p = plan(src, layout(), fragment.core.export.limits.GIB, 100, .None)
+        let picked: Vec<str> = seq.map(p.picked, { p => p.from.clone() })
+        picked.sort()
+        assert picked == ["work/p/.gitignore", "work/p/sub/.gitignore", "work/p/sub/b.log"]
+        let ignored: Vec<str> = seq.map(seq.keep(p.left, { l => l.why == Why.Ignored }), { l => l.path.clone() })
+        ignored.sort()
+        assert ignored == ["p/a.log", "p/private/keep.txt", "p/private/other.txt", "p/sub/c.log"]
+    }
+}
+
+test "what never comes" {
+    provide { fcli.Host } {
+        let t = fragment.cli.home.source.Temp.new()
+        defer { t.free() }
+        put(t.v0, [
+            ("work/app/package.json", 10, 1),
+            ("work/app/src/index.js", 10, 1),
+            ("work/app/dist/bundle.js", 50, 1),
+            ("work/app/node_modules/x/index.js", 70, 1),
+            ("work/app/node_modules/y/index.js", 30, 1),
+            ("work/notes/build/plan.md", 10, 1),
+            ("work/.obsidian/config", 10, 1),
+            ("work/models/llama.gguf", 90, 1),
+            ("work/backup.zip", 20, 1),
+            ("work/py/.gitignore", 0, 1),
+            ("work/py/out.log", 10, 1),
+            ("work/py/keep.log", 10, 1),
+            ("work/py/main.py", 10, 1),
+            ("work/server.pem", 5, 1),
+            // a worktree's `.git` file, and a folder Windows reads as `.git`:
+            // paths git refuses (FIN-863)
+            ("work/wt/.git", 10, 1),
+            ("work/m/GIT~1/x.txt", 10, 1),
+        ])
+        files.write_text(paths.join(t.v0, "work/py/.gitignore"), "*.log\n!keep.log\n")?
+        let src = fragment.cli.home.source.Source.open(t.v0)?
+        defer { src.free() }
+        let p = plan(src, layout(), fragment.core.export.limits.GIB, 100, .None)
+        let picked: Vec<str> = seq.map(p.picked, { p => p.from.clone() })
+        picked.sort()
+        assert picked == ["work/app/package.json", "work/app/src/index.js", "work/notes/build/plan.md", "work/py/.gitignore", "work/py/keep.log", "work/py/main.py"]
+        let left: Vec<(str, u64, Why)> = seq.map(p.left, { l => (l.path.clone(), l.files, l.why) })
+        assert left == [
+            (".obsidian/", 1, Why.Hidden),
+            ("app/dist/", 1, Why.BuildOutput),
+            ("app/node_modules/", 2, Why.Dependencies),
+            ("models/llama.gguf", 1, Why.Never),
+            ("backup.zip", 1, Why.Never),
+            ("m/GIT~1/x.txt", 1, Why.Name),
+            ("py/out.log", 1, Why.Ignored),
+            ("wt/.git", 1, Why.Name),
+            ("server.pem", 1, Why.Secret),
+        ]
+        let c = p.counted(fragment.core.export.limits.GIB, 100)
+        assert (c.left.files, c.left_by_why.at(Why.Dependencies).bytes) == (10, 100)
+        assert c.brought.by_kind.at(fragment.cli.home.rules.Kind.Document).files == 1
+    }
+}

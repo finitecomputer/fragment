@@ -1,0 +1,1048 @@
+/// A computer's egress (docs/computers.md, "Egress"): every request its
+/// guest sends to the platform's API, to a model, or to a host whose
+/// placeholders the swap fills (entry.mjs's `ComputerEgress`), answered
+/// in-process for the computer its props name. Moved out of computer.rs
+/// as it was (FIN-986).
+namespace fragment.cell.computer.egress
+
+/// The largest request body the egress signs and hands on (it is hashed
+/// for NIP-98 first, so it is read whole). A blob's upload is not read: it
+/// streams through (`egress_api`), at most the router's
+/// `limits::BLOB_MAX_BYTES`.
+priv const EGRESS_BODY_MAX_BYTES: u64 = 32 * 1024 * 1024
+
+/// Every request a computer's guest sends to `api.fragment.internal`,
+/// `model.fragment.internal`, or a host the swap catches (entry.mjs's
+/// `ComputerEgress`, whose props name the computer and the route). A class with a static method, as
+/// `InternalRoute` is: worker-build exports classes by name.
+// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
+pub struct ComputerEgress {}
+
+/// `resp` with no header of the relay's family (`fragment_core::relay::
+/// is_relay_header`): an answer the relay route did not make, which may be
+/// another's passed through (a fragment's, an app's). Headers are copied
+/// whole into a new set, since a fetched answer's own cannot be changed.
+priv fn unrelayed(move resp: worker.Response, computer: str, route: str) -> worker.Response needs { worker.Host } {
+    let forged = resp.headers().entries().filter({ h => fragment.core.relay.is_relay_header(h.0) })
+    if forged.is_empty() {
+        return resp
+    }
+    // how many, never their names (an answer's, which may hold anything)
+    // nor its path (what its agent reached: FIN-1108)
+    worker.console_log(shape.text(js.obj([("egress", shape.of(route)), ("computer", shape.of(computer)), ("dropped", shape.of(forged.len()))])))
+    let headers = worker.Headers.new()
+    for (k, v) in resp.headers().entries() {
+        if !fragment.core.relay.is_relay_header(k) {
+            let _ = try headers.append(k, v)
+        }
+    }
+    resp.with_headers(headers)
+}
+
+/// An XFTP relay of `computer`'s ended, having carried `bytes`: its
+/// place freed and its bytes counted (fragment_core::relay). Logged on
+/// failure, never failed: its lease lapses on its own.
+pub fn ComputerEgress.relay_closed(env: worker.Env, move computer: str, move lease: str, bytes: f64) needs { worker.Host } {
+    let bytes = if bytes.is_finite() && bytes > 0.0 { bytes.to_u64() } else { 0 }
+    if (try fragment.cell.computer.tell(env, computer, fragment.cell.computer.calls.RelayClose { lease, bytes })) is .Err(e) {
+        worker.console_error("${shape.text(js.obj([("computer", shape.of(computer)), ("relay", js.text("close unheard")), ("error", shape.of(e.code))]))}")
+    }
+}
+
+/// A head the life `epoch` of `computer`'s disk posts (cell/fpac.mjs,
+/// `POST /head`): the DO moves its head only by the head's rules
+/// (`fragment_core::computer::fpac::decide`). Answers `{answer}`
+/// (`taken`, `same`) or `{refused, status}`; a DO unheard is `503`,
+/// which the guest's daemon tries again.
+pub fn ComputerEgress.disk_head(env: worker.Env, move computer: str, epoch: f64, move line: str) -> worker.JsValue needs { worker.Host } {
+    let epoch = if epoch.is_finite() && epoch >= 1.0 { epoch.to_u64() } else { 0 }
+    match (try fragment.cell.computer.call<std.json.Value, fragment.cell.computer.calls.DiskHead>(env, computer, fragment.cell.computer.calls.DiskHead { epoch, line })) {
+        .Ok(answer) => fragment.cell.js.to_js(answer),
+        .Err(e) => {
+            worker.console_error("${shape.text(js.obj([("computer", shape.of(computer)), ("disk", js.text("head unheard")), ("error", shape.of(e.code))]))}")
+            fragment.cell.js.to_js(js.obj([("refused", js.text("the platform did not answer")), ("status", shape.of(503i64))]))
+        }
+    }
+}
+
+/// Its boot's word, through its disk's route (cell/fpac.mjs, `POST
+/// /unusable`), that the head start `epoch` handed it (`head`, none on
+/// a new disk) will not open: to the Computer DO, which takes it only
+/// from the life that runs (`computer/disk-unusable`). Answers
+/// `{taken}`; a DO unheard, `{taken: false}`, and the start's wait for
+/// its guest ends it as a dead start.
+pub fn ComputerEgress.disk_unusable(env: worker.Env, move computer: str, epoch: f64, head: Option<str>, move why: str, blank: bool, unmountable: bool) -> worker.JsValue needs { worker.Host } {
+    let epoch = if epoch.is_finite() && epoch >= 1.0 { epoch.to_u64() } else { 0 }
+    match (try fragment.cell.computer.call<fragment.cell.computer.calls.Taken, fragment.cell.computer.calls.DiskUnusable>(env, computer, fragment.cell.computer.calls.DiskUnusable { epoch, head: head.clone(), why, blank, unmountable })) {
+        .Ok(answer) => fragment.cell.js.to_js(answer),
+        .Err(e) => {
+            worker.console_error("${shape.text(js.obj([("computer", shape.of(computer)), ("disk", js.text("unusable unheard")), ("error", shape.of(e.code))]))}")
+            fragment.cell.js.to_js(js.obj([("taken", js.yes(false))]))
+        }
+    }
+}
+
+/// The disk route's rules (cell/fpac.mjs), one source each: an object
+/// name's epoch, by its grammar (none: outside it); a body's bound; a
+/// head line's bound. Epochs are start generations, far under 2^53.
+pub fn ComputerEgress.fpac_name_epoch(move name: str) -> Option<f64> {
+    fragment.core.computer.fpac.object_epoch(name).map({ move e => e.to_f64() })
+}
+
+pub fn ComputerEgress.fpac_object_bytes_max() -> f64 {
+    fragment.core.computer.fpac.OBJECT_BYTES_MAX.to_f64()
+}
+
+pub fn ComputerEgress.fpac_head_line_max() -> f64 {
+    fragment.core.computer.fpac.HEAD_LINE_MAX_BYTES.to_f64()
+}
+
+pub fn ComputerEgress.handle(request: worker.JsValue, env: worker.Env, ctx: worker.JsValue, move computer: str, move route: str, epoch: Option<f64>, diagnose: Option<f64>) -> worker.JsValue needs { worker.Host } {
+    let req = worker.Request.at(request)
+    let ctx = worker.Context.at(ctx)
+    let (method, path) = ("${req.method()}", req.path())
+    // the life a disk start's route names (its props': entry.mjs)
+    let epoch = epoch.filter({ e => e.is_finite() && e >= 1.0 }).map({ move e => e.to_u64() })
+    // until when its owner lets Finite diagnose it (its props': FIN-1108)
+    let diagnose = diagnose.filter({ d => d.is_finite() && d >= 1.0 }).map({ move d => d.to_i64() })
+    // a model call's agent, for its line
+    let agent = if route == "model" { model_agent(req) } else { Option<str>.None }
+    let t0 = fragment.cell.js.now_ms()
+    let answered: Result<worker.Response, fragment.cell.error.CellError> = match route {
+        "api" => try egress_api(req, env, ctx, computer, epoch, false),
+        "model" => try egress_model(req, env, ctx, computer),
+        "swap" => try egress_swap(req, env, ctx, computer, diagnose),
+        "codestorage" => try egress_codestorage(req, env),
+        r => .Err(fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no egress route $r")),
+    }
+    // one line per refusal (lesson 14): the guest's requests never reach
+    // wrangler's request log, being answered in-process. A refusal is its
+    // computer's health, named by it with its code or status; its path,
+    // its words, and a model call's agent and time are what its agents
+    // did, only while its owner lets Finite diagnose it (FIN-1108)
+    let failed: Option<std.json.Value> = match answered {
+        .Ok(r) if r.status_code() < 400 => .None,
+        .Ok(r) => .Some(js.obj([
+            ("egress", shape.of(route)),
+            ("computer", shape.of(computer)),
+            ("method", shape.of(method)),
+            ("status", shape.of(r.status_code())),
+        ])),
+        .Err(e) => .Some(js.obj([("egress", shape.of(route)), ("computer", shape.of(computer)), ("method", shape.of(method)), ("error", shape.of(e.code))])),
+    }
+    let now = fragment.cell.js.now_ms()
+    let message: Option<str> = if answered is .Err(e) { .Some(e.message().clone()) } else { .None }
+    let status: Option<u16> = if answered is .Ok(r) { .Some(r.status_code()) } else { .None }
+    let did = match route {
+        "model" => js.obj([
+            ("egress", js.text("model")),
+            ("computer", shape.of(computer)),
+            ("agent", shape.of(agent)),
+            ("path", shape.of(path)),
+            ("status", shape.of(status)),
+            ("message", shape.of(message)),
+            ("ms", shape.of(now - t0)),
+        ]),
+        _ if failed.is_some() => js.obj([("path", shape.of(path)), ("message", shape.of(message))]),
+        _ => std.json.Value.Null,
+    }
+    fragment.cell.diagnose.line(diagnose, now, (failed ?? std.json.Value.Null), did)
+    // the egress's own refusal keeps its message, for this computer's
+    // agent alone (docs/security/error-responses.md), never the
+    // platform's mark; nor does any answer it passes on (`error::foreign`)
+    let resp = passed_on(answered) catch { _ => worker.Response.error("egress failed", 500) catch { _ => base.broken("a plain response") } }
+    // only the relay route's own answer may tell the shim to pipe
+    // (fragment_core::relay::HEADER): any other, a fragment's or an
+    // app's passed through among them, is stripped of the family
+    let relay_route = route == "api" && path == fragment.core.relay.ROUTE
+    let resp = if relay_route { resp } else { unrelayed(resp, computer, route) }
+    resp.js() catch { e => base.broken("a response: $e") }
+}
+
+/// The agent a model call names, if it names one.
+priv fn model_agent(req: worker.Request) -> Option<str> needs { worker.Host } {
+    let header = base.flat((try req.headers().get(fragment.cell.computer.AGENT_HEADER)).ok())
+    let authorization = base.flat((try req.headers().get("authorization")).ok())
+    (try fragment.core.models.agent_named(header, authorization)).ok()
+}
+
+/// What its guest is answered: the answer, or its refusal, with no mark of
+/// the platform's.
+priv fn passed_on(move answered: Result<worker.Response, fragment.cell.error.CellError>) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    match move answered {
+        .Ok(r) => fragment.cell.error.foreign(r)?,
+        .Err(e) => {
+            let r = e.unmarked_response()?
+            fragment.cell.error.foreign(r)?
+        }
+    }
+}
+
+/// The first value a query gives `key`.
+priv fn asked_of(url: std.url.Url, key: str) -> Option<str> {
+    forms.of_url(url).find({ pair => pair.0 == key }).map({ move pair => pair.1.clone() })
+}
+
+/// That value, a number.
+priv fn number_of(url: std.url.Url, key: str) -> Option<u64> {
+    asked_of(url, key).and_then({ move v => nums.read_u64(v) })
+}
+
+/// That value, one of `words`.
+priv fn word_of(url: std.url.Url, key: str, words: [str]) -> Option<str> {
+    asked_of(url, key).filter({ v => words.any({ w => w == v }) })
+}
+
+/// The guest's request to the platform's API (`/api/…`) or a fragment's
+/// own routes (`/f/<fragment>/…`), as the agent its `x-fragment-agent`
+/// names: the agent fragment signs it (NIP-98) only when it runs on this
+/// computer, and the router answers it as it would from the internet.
+/// Without the header, only the computer's own routes answer. A storage
+/// token names the code.storage the guest can reach: its egress's, on a
+/// local fleet (`egress_codestorage`).
+priv fn egress_api(req: worker.Request, env: worker.Env, ctx: worker.Context, computer: str, epoch: Option<u64>, model_call: bool) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let url = req.url() catch { e => fail e.cell() }
+    let path = "${url.path}"
+    match path {
+        "/api/computer" => {
+            // its bridge says whether its image does SimpleX (docs/bridge.md, "SimpleX")
+            let simplex = forms.of_url(url).any({ pair => pair.0 == "simplex" && pair.1 == "1" })
+            // a disk's boot says what its mount did (docs/computers.md, "The
+            // start line"): each a number, or left out
+            let disk = fragment.cell.computer.calls.GuestDisk { mount_ms: number_of(url, "diskMountMs"), misses: number_of(url, "diskMisses"), refetches: number_of(url, "diskRefetches") }
+            // what its guest says of reaching what its agents need (FIN-1065,
+            // FIN-1108): its names' pin and its DNS check, as changed, and its
+            // calls that got no answer since its last read. Its owner is told
+            // (its Computer's notice); the line, its health, names its computer
+            // (FIN-1108: health lines name it, what its agents did doesn't)
+            let (pin, dns) = (word_of(url, "pin", ["pinned", "theirs", "unpinned"]), word_of(url, "dns", ["ok", "repinned", "failing"]))
+            let (failed, lookups) = (number_of(url, "failed"), number_of(url, "lookups"))
+            if pin.is_some() || dns.is_some() || failed.is_some() {
+                worker.console_log(shape.text(js.obj([
+                    ("guest", js.text("reach")),
+                    ("computer", shape.of(computer)),
+                    ("pin", shape.of(pin)),
+                    ("dns", shape.of(dns)),
+                    ("failed", shape.of(failed)),
+                    ("lookups", shape.of(lookups)),
+                ])))
+            }
+            let reach = fragment.core.computer.reach.Heard {
+                dns,
+                dns_since: asked_of(url, "dnsSince").and_then({ move v => nums.read_i64(v) }),
+                failed_since: if (failed ?? 0) > 0 { asked_of(url, "failedSince").and_then({ move v => nums.read_i64(v) }) } else { .None },
+            }
+            // its view, passed on to its guest as the computer wrote it
+            let view = fragment.cell.computer.bytes(env, computer, fragment.cell.computer.calls.Guest { simplex, disk, epoch, reach })?
+            return fragment.cell.json_response.json_bytes(view)?
+        }
+        // a bridge from before FIN-615 PR 8 tells its turns here, and takes
+        // a 404 as nothing to tell (its `unknown_ok`): answered so, never
+        // signed for it, which on someone else's ask could refuse and hold
+        // its turn (the debt ledger, "An old bridge's turns route")
+        "/api/computer/turns" => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route tells an agent's turns: its places open them"),
+        // a link's ticket redeemed with its door's public key, at the agent
+        // fragment it names, for this computer alone (fragment_core::door)
+        "/api/computer/door" => if req.method() == worker.Method.Post {
+            let sent = fragment.cell.read_body(req, 4_096)?
+            let v = js.parse_bytes(sent) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            let agent = (js.at(v, "agent").as_str().filter({ a => fragment.proto.valid_fragment_name(a) }) ?? fail fragment.cell.error.CellError.invalid("name the agent fragment (agent)"))
+            let asked = js.obj([
+                ("computer", shape.of(computer)),
+                ("door", shape.of(js.at(v, "door"))),
+                ("nonce", shape.of(js.at(v, "nonce"))),
+                ("key", shape.of(js.at(v, "key"))),
+            ])
+            return fragment.cell.json_response.json_response(fragment.cell.fragment.ask(env, agent, "computer/door-key", asked)?)?
+        },
+        // an XFTP relay (fragment_core::relay): its host and port allowed and
+        // a place held at its computer, the shim's `ComputerEgress` pipes it
+        // (entry.mjs `relay`), told how by these headers, which it alone reads
+        p if p == fragment.core.relay.ROUTE => {
+            // of a name given twice, the last
+            let q: sorted.Map<str, str> = sorted.Map.of(forms.of_url(url))
+            let (host, port) = fragment.core.relay.target(fragment.cell.config.Config.from_env(env).connectors, q.get("host") ?? "", q.get("port") ?? "") catch { r => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, r.message()) }
+            if !((req.headers().get("upgrade") catch { e => fail e.cell() }) is .Some(u) && std.text.eq_ignore_ascii_case(u, "websocket")) {
+                fail fragment.cell.error.CellError.invalid("a relay is a WebSocket")
+            }
+            let held = fragment.cell.computer.call<fragment.cell.computer.calls.Lease, fragment.cell.computer.calls.RelayOpen>(env, computer, fragment.cell.computer.calls.RelayOpen { host: "$host", port })?
+            let lease = held.lease
+            if lease.len() != 32 { fail fragment.cell.error.CellError.host("a relay's lease") }
+            let allowance = held.bytes_max
+            if !(allowance >= fragment.core.relay.ALLOWANCE_MIN && allowance <= fragment.core.relay.BYTES_MAX) { fail fragment.cell.error.CellError.host("a relay's allowance") }
+            let headers = worker.Headers.new()
+            headers.set(fragment.core.relay.HEADER, lease) catch { e => fail e.cell() }
+            headers.set("x-fragment-relay-host", host) catch { e => fail e.cell() }
+            headers.set("x-fragment-relay-port", "$port") catch { e => fail e.cell() }
+            headers.set("x-fragment-relay-bytes", "$allowance") catch { e => fail e.cell() }
+            headers.set("x-fragment-relay-ms", "${fragment.core.relay.MS_MAX}") catch { e => fail e.cell() }
+            return (worker.Response.empty() catch { e => fail e.cell() }).with_headers(headers)
+        }
+        // one of its agents keeps it awake for a job its turns leave running,
+        // or ends that (FIN-1198; docs/computers.md, "Awake holds"): asked
+        // from a turn, as the agent its header names, its computer's own
+        "/api/computer/awake" => {
+            let agent = ((req.headers().get(fragment.cell.computer.AGENT_HEADER) catch { e => fail e.cell() }).filter({ a => fragment.proto.valid_fragment_name(a) }) ?? fail fragment.cell.error.CellError.invalid("name the agent that asks (x-fragment-agent)"))
+            let held = match req.method() {
+                .Post => {
+                    let sent = fragment.cell.read_body(req, 1_024)?
+                    let ask = shape.decode_bytes<fragment.proto.computer.AwakeAsk>(sent) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+                    if fragment.core.computer.lifecycle.awake_hold.awake_ask_refused(ask.reason, ask.for_ms) is .Some(why) {
+                        fail fragment.cell.error.CellError.invalid(why)
+                    }
+                    fragment.cell.computer.call<fragment.proto.computer.AwakeHeld, fragment.cell.computer.calls.Awake>(env, computer, fragment.cell.computer.calls.Awake { agent, reason: ask.reason, for_ms: ask.for_ms })?
+                }
+                .Delete => fragment.cell.computer.call<fragment.proto.computer.AwakeHeld, fragment.proto.computer.AwakeStop>(env, computer, fragment.proto.computer.AwakeStop { agent, since: .None })?,
+                _ => fail fragment.cell.error.CellError.invalid("POST keeps it awake, DELETE ends that"),
+            }
+            return fragment.cell.json_response.json_response(held)?
+        }
+        // the keepalive, and the notices socket (told which chat has news,
+        // keeping nothing awake): each the computer object's own WebSocket
+        "/api/computer/keepalive" | "/api/computer/notices" => {
+            let kind = base.cut_start(path, "/api/computer/")
+            // a page in the guest's browser could open it too (a browser
+            // names its page's origin on every WebSocket); the guest's own
+            // client names none
+            if kind == "notices" && (req.headers().get("origin") catch { e => fail e.cell() }).is_some() {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "the notices socket is the guest's own, not a page's")
+            }
+            let headers = worker.Headers.new()
+            headers.set(fragment.cell.computer.KIND_HEADER, kind) catch { e => fail e.cell() }
+            for k in ["upgrade", "sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions"] {
+                if (req.headers().get(k) catch { e => fail e.cell() }) is .Some(v) {
+                    headers.set(k, v) catch { e => fail e.cell() }
+                }
+            }
+            headers.set("connection", "Upgrade") catch { e => fail e.cell() }
+            let init = worker.RequestInit.new()
+            init.with_method(worker.Method.Get)
+            init.with_headers(headers)
+            let inner = worker.Request.new_with_init("https://computer.internal/$kind", init) catch { e => fail e.cell() }
+            // the computer object's refusal, said to its guest as the edge says one
+            let reference = fragment.cell.error.reference_of(req) catch { e => fail e.cell() }
+            let answered = fragment.cell.routed.send(env, "COMPUTER", computer, inner)?
+            return fragment.cell.error.public_answer(answered, reference) catch { e => fail e.cell() }
+        }
+        _ => {}
+    }
+    as_agent(req, env, ctx, computer, model_call)?
+}
+
+/// A request as the agent its `x-fragment-agent` names, from `host` (the
+/// text of a computer whose guest sent it, or of the platform, whose
+/// runtime object did: `PlatformEgress`): the agent fragment signs it
+/// (NIP-98) only while that is its host (runs_on.rs `hosted_on`), and the
+/// router answers it as it would from the internet.
+pub fn as_agent(req: worker.Request, env: worker.Env, ctx: worker.Context, host: str, model_call: bool) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cfg = fragment.cell.config.Config.from_env(env)
+    let url = req.url() catch { e => fail e.cell() }
+    let path = "${url.path}"
+    let computer = match fragment.core.host.Host.parse(host) {
+        .Some(.Computer(computer)) => Option.Some(computer),
+        .Some(.Platform) => Option<str>.None,
+        .None => fail fragment.cell.error.CellError.host("${base.quoted(host)} is no host"),
+    }
+    let agent = ((req.headers().get(fragment.cell.computer.AGENT_HEADER) catch { e => fail e.cell() }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, "name the agent this acts as (x-fragment-agent)"))
+    if !fragment.proto.valid_fragment_name(agent) {
+        fail fragment.cell.error.CellError.invalid("x-fragment-agent names an agent fragment (<label>--<suffix>)")
+    }
+    let platform = cfg.platform()
+    let arrived = base.url(platform) catch { e => fail fragment.cell.error.CellError.host("FRAGMENT_PLATFORM_URL: $e") }
+    let query = (url.query.map({ move q => "?$q" }) ?? std.Default.default())
+    let target = match (try path.strip_prefix("/f/")).ok() {
+        .Some(rest) => {
+            let (name, tail) = (base.split_once(rest, "/") ?? (rest, ""))
+            if !fragment.proto.valid_fragment_name(name) {
+                fail fragment.cell.error.CellError.invalid("/f/<fragment>/… names a fragment")
+            }
+            "${cfg.origin(arrived, name)}/$tail$query"
+        }
+        .None if path.starts_with("/api/") => "$platform$path$query",
+        .None => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "the API is /api/… and a fragment's routes /f/<fragment>/…"),
+    }
+    let method = req.method()
+    // Only the platform's token endpoint: a channel or app route with
+    // this suffix keeps its own body. Decode as the fragment router does.
+    let segments: Vec<str> = path.split("/")
+    let storage_token = method == worker.Method.Get
+        && (routes.of(segments) is .At("", .At("api", .At("f", .At(_, .At(endpoint, .End))))) && fragment.cell.fragment.decode_segment(endpoint) == "storage-token")
+    let socket = ((req.headers().get("upgrade") catch { e => fail e.cell() }) is .Some(u) && std.text.eq_ignore_ascii_case(u, "websocket"))
+    // A blob's bytes stream through, as the router takes them from the
+    // internet: their length declared, no payload hash. The signature binds
+    // the URL, which names their hash; the fragment checks it as they come.
+    let blob_put = method == worker.Method.Put && (routes.of(segments) is .At("", .At("api", .At("f", .At(_, .At("blobs", .At(sha, .End)))))) && fragment.core.blob.valid_sha(sha))
+    let body = match method {
+        .Get | .Head => [],
+        _ if blob_put => [],
+        _ => fragment.cell.read_body(req, EGRESS_BODY_MAX_BYTES)?,
+    }
+    // a wake subscription is its host's to ask for, for an agent it runs:
+    // the agent fragment that signs for it names its identity, and each
+    // record wakes that agent (runs_on.rs)
+    if method == worker.Method.Post && path.ends_with("/subscriptions") {
+        if (try js.parse_bytes(body)) is .Ok(v) {
+            if js.at(v, "wake") == js.yes(true) {
+                let place = (target_fragment(path) ?? fail fragment.cell.error.CellError.invalid("a wake subscription is on a fragment"))
+                let channel = (js.at(v, "channel").as_str() ?? fail fragment.cell.error.CellError.invalid("name a channel"))
+                let who = fragment.cell.fragment.ask(env, agent, "computer/identity", js.obj([("host", shape.of(host))]))?
+                let identity = (js.at(who, "identity").as_str() ?? fail fragment.cell.error.CellError.host("the agent fragment named no identity"))
+                let body = js.obj([("agent", shape.of(agent)), ("identity", shape.of(identity)), ("channel", shape.of(channel))])
+                return fragment.cell.json_response.json_response(fragment.cell.fragment.ask(env, place, "computer/subscribe", body)?)?
+            }
+        }
+    }
+    let payload = base.then(!body.is_empty(), { => std.enc.hex_str(std.crypto.sha256(body)) })
+    let signed = match (try fragment.cell.fragment.ask(
+        env,
+        agent,
+        "computer/sign",
+        js.obj([
+            ("host", shape.of(host)),
+            ("method", js.text(method.as_str())),
+            ("url", shape.of(target)),
+            ("payload", shape.of(payload)),
+            ("fragment", shape.of(target_fragment(path))),
+        ]),
+    )) {
+        // Only the model's signing preflight, before route() can dispatch
+        // to any provider. A nested deploying answer has no provenance.
+        .Ok(signed) => signed,
+        .Err(e) => {
+            if !(model_call && fragment.core.release.model_not_dispatched(e.code, e.release_refused())) { fail e }
+            let response = e.response() catch { e => fail e.cell() }
+            response.headers_mut().set(fragment.core.release.MODEL_NOT_DISPATCHED, "deploying") catch { e => fail e.cell() }
+            response.headers_mut().set(fragment.core.release.REFUSED, base.must(e.release_refused(), "a direct guard refusal")) catch { e => fail e.cell() }
+            return response
+        }
+    }
+    let authorization = (js.at(signed, "header").as_str() ?? fail fragment.cell.error.CellError.host("the agent fragment signed nothing"))
+    // what it signed: for its owner, the proof of whose ask this is in
+    // place of `for` (runs_on.rs `asked`), which no guest's header names
+    let target = js.at(signed, "url").as_str() ?? target
+    let headers = worker.Headers.new()
+    if js.at(signed, "mandate").as_str() is .Some(m) {
+        headers.set(fragment.core.mandate.HEADER, m) catch { e => fail e.cell() }
+    }
+    // the caller's tier, which the model route reads (`Models::named`), and no other of ours
+    for k in ["content-type", "accept", "if-none-match", "range", fragment.core.models.TIER_HEADER] {
+        if (req.headers().get(k) catch { e => fail e.cell() }) is .Some(v) {
+            headers.set(k, v) catch { e => fail e.cell() }
+        }
+    }
+    if socket {
+        headers.set("upgrade", "websocket") catch { e => fail e.cell() }
+        headers.set("connection", "Upgrade") catch { e => fail e.cell() }
+        for k in ["sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol", "sec-websocket-extensions"] {
+            if (req.headers().get(k) catch { e => fail e.cell() }) is .Some(v) {
+                headers.set(k, v) catch { e => fail e.cell() }
+            }
+        }
+    }
+    headers.set("authorization", authorization) catch { e => fail e.cell() }
+    if blob_put {
+        // the length it declared, which the router holds it to
+        let length = ((req.headers().get("content-length") catch { e => fail e.cell() }) ?? fail fragment.cell.error.CellError.invalid("a blob upload declares its content-length"))
+        headers.set("content-length", length) catch { e => fail e.cell() }
+    } else if !body.is_empty() {
+        // a body made from bytes names no length
+        headers.set("content-length", "${body.len()}") catch { e => fail e.cell() }
+    }
+    let init = worker.RequestInit.new()
+    init.with_method(method)
+    init.with_headers(headers)
+    if blob_put {
+        init.with_body(req.body().map({ move b => b.raw() }))
+    } else if !body.is_empty() {
+        init.with_body(.Some(worker.JsValue.from_bytes(body)))
+    }
+    let out = worker.Request.new_with_init(target, init) catch { e => fail e.cell() }
+    let answered = fragment.cell.route(out, env, ctx)?
+    // a read of its move's stage that was its import's word, a minute apart
+    // at most (the platform's own route says so; no app's can): its
+    // computer held while it runs (`Event::Worked`), so a copy left running
+    // after its agent's turn ended isn't cut by a sleep (FIN-868;
+    // docs/migrations.md). Each said in a line: a stalled move's computer
+    // shows whether it was held. A hold that fails costs the read nothing:
+    // the import's next word holds it.
+    if computer is .Some(computer) && path.starts_with("/api/migrations/stages/") && (answered.headers().has(fragment.cell.migrations.HEARD) ?? false) {
+        match (try fragment.cell.computer.tell(env, computer, fragment.cell.computer.calls.Worked {})) {
+            .Ok(_) => worker.console_log(shape.text(js.obj([("computer", shape.of(computer)), ("import", js.text("held"))]))),
+            .Err(e) => worker.console_error(shape.text(js.obj([("computer", shape.of(computer)), ("import", js.text("hold failed")), ("error", shape.of(e.code))]))),
+        }
+    }
+    // a computer's guest, which reaches code.storage on a local fleet through it
+    if fragment.core.codestorage.guest_api(cfg.codestorage().api).filter({ _ => computer.is_some() && storage_token && answered.status_code() == 200 }) is .Some(api) {
+        let token: fragment.proto.StorageToken = fragment.cell.read_json(answered) catch { e => fail e.cell() }
+        token.api = api
+        return fragment.cell.json_response.json_response(token)?
+    }
+    answered
+}
+
+/// The guest's call to code.storage on a local fleet, whose code.storage
+/// is at a loopback address the guest's container cannot reach (the
+/// machine's, not the container's): at `GUEST_HOST`, which a storage token
+/// minted through its egress names (`egress_api`), sent on as it came, its
+/// token with it, to `CODESTORAGE_API_URL`. On a deployment the guest
+/// reaches code.storage itself, and this is 404.
+priv fn egress_codestorage(req: worker.Request, env: worker.Env) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cfg = fragment.cell.config.Config.from_env(env)
+    if fragment.core.codestorage.guest_api(cfg.codestorage().api).is_none() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "code.storage is reached directly here")
+    }
+    let url = req.url() catch { e => fail e.cell() }
+    let query = (url.query.map({ move q => "?$q" }) ?? std.Default.default())
+    let target = "${cfg.codestorage().api}${url.path}$query"
+    let method = req.method()
+    let body = match method {
+        .Get | .Head => [],
+        _ => fragment.cell.read_body(req, EGRESS_BODY_MAX_BYTES)?,
+    }
+    let headers = worker.Headers.new()
+    for k in ["authorization", "content-type", "accept"] {
+        if (req.headers().get(k) catch { e => fail e.cell() }) is .Some(v) {
+            headers.set(k, v) catch { e => fail e.cell() }
+        }
+    }
+    if !body.is_empty() {
+        headers.set("content-length", "${body.len()}") catch { e => fail e.cell() }
+    }
+    let init = worker.RequestInit.new()
+    init.with_method(method)
+    init.with_headers(headers)
+    if !body.is_empty() {
+        init.with_body(.Some(worker.JsValue.from_bytes(body)))
+    }
+    // code.storage's answer, passed to the guest as it came but the mark
+    let out = worker.Request.new_with_init(target, init) catch { e => fail e.cell() }
+    let answered = worker.Fetch.Request(out).send() catch { e => fail e.cell() }
+    fragment.cell.error.foreign(answered) catch { e => fail e.cell() }
+}
+
+/// The guest's model call (docs/computers.md, Models): `POST
+/// /v1/chat/completions`, OpenAI's shape, with `model` one of the route's
+/// names or a model's id, `POST /v1/audio/transcriptions`, OpenAI's
+/// multipart shape, with `model` `whisper`, `POST /v1/decide`, a typed
+/// decision on the Clef family, or `POST /v1/embeddings`, OpenAI's shape,
+/// on the embeddings slot; each names its agent
+/// (`models::agent_named`: the `x-fragment-agent` header, or the key
+/// `agent:<name>` from a client that sends no header of its own). It is the
+/// platform's model route as that agent (`models::route`,
+/// `models::transcription_route`, `models::decide_route`, signed as
+/// egress_api signs, only for an agent that runs on this computer), which
+/// bounds it, meters it to the agent's owner, and refuses at zero credit.
+/// The guest's auth headers, its key among them, go nowhere: only the
+/// agent's name, its tier (`x-fragment-tier`, when it says one), the
+/// content type and `accept` are sent on. `GET /v1/models` is answered
+/// here, naming no agent (Hermes' `/model` asks it with no key and no
+/// header of ours): the ids every agent here may name
+/// (`Models::listed`), unmetered. Any other path is 404, unmetered.
+pub fn egress_model(req: worker.Request, env: worker.Env, ctx: worker.Context, host: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (route, max) = match (req.method(), req.path()) {
+        (.Post, "/v1/chat/completions") => ("/api/models/v1/chat/completions", fragment.core.models.MODEL_BODY_MAX_BYTES),
+        (.Post, "/v1/audio/transcriptions") => ("/api/models/v1/audio/transcriptions", fragment.core.transcribe.BODY_MAX_BYTES),
+        (.Post, "/v1/decide") => ("/api/models/v1/decide", fragment.core.models.MODEL_BODY_MAX_BYTES),
+        (.Post, "/v1/embeddings") => ("/api/models/v1/embeddings", fragment.core.embed.BODY_MAX_BYTES),
+        (.Get, "/v1/models") => return fragment.cell.json_response.json_response(fragment.cell.config.Config.from_env(env).models.listed())?,
+        _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "the model intercept answers GET /v1/models, POST /v1/chat/completions, /v1/audio/transcriptions, /v1/decide and /v1/embeddings"),
+    }
+    let header = req.headers().get(fragment.cell.computer.AGENT_HEADER) catch { e => fail e.cell() }
+    let authorization = req.headers().get("authorization") catch { e => fail e.cell() }
+    let agent = fragment.core.models.agent_named(header, authorization) catch { why => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Unauthenticated, why.message()) }
+    let headers = worker.Headers.new()
+    headers.set(fragment.cell.computer.AGENT_HEADER, agent) catch { e => fail e.cell() }
+    for k in ["content-type", "accept", fragment.core.models.TIER_HEADER] {
+        if (req.headers().get(k) catch { e => fail e.cell() }) is .Some(v) {
+            headers.set(k, v) catch { e => fail e.cell() }
+        }
+    }
+    // its query goes on: `fragment`, the place the call is spent in (its cap)
+    let query = (((req.url() catch { e => fail e.cell() }).query).map({ move q => "?$q" }) ?? std.Default.default())
+    let body = fragment.cell.read_body(req, max)?
+    let init = worker.RequestInit.new()
+    init.with_method(worker.Method.Post)
+    init.with_headers(headers)
+    init.with_body(.Some(worker.JsValue.from_bytes(body)))
+    let api = worker.Request.new_with_init("http://api.fragment.internal$route$query", init) catch { e => fail e.cell() }
+    as_agent(api, env, ctx, host, true)?
+}
+
+/// Whether `p` is its agent's person's Vault's: a key's placeholder whose
+/// name no catalog key has (a Vault's secret is a key, and may share a
+/// connection's name: `Catalog::named`).
+priv fn vault_s(cfg: fragment.cell.config.Config, p: fragment.core.swap.Placeholder) -> bool {
+    !p.connection && cfg.providers.named(p.provider, false).is_none()
+}
+
+/// Headers a hop answers for itself, never sent on.
+priv const HOP_HEADERS: [str; 9] = ["connection", "keep-alive", "proxy-authorization", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade", "host"]
+
+/// A guest's request to a provider's host (decisions 22 and 37; Paul,
+/// 2026-10-04): each placeholder it carries, in a header, the query or
+/// basic auth (`swap::Plan`), is swapped for its credential when the
+/// request goes to one of its provider's own hosts, in a place its catalog
+/// row names, for the agent its tag names, and never an operator key on a
+/// call its row denies (`catalog::Deny`), and the request goes on over
+/// HTTPS. A request with no placeholder goes on as it is (decision 43).
+/// A body is sent as it came. The platform's own headers (`x-fragment-…`)
+/// go to no provider. An operator key's call goes through the pipe
+/// (crate::pipe): gated beside it, as the agent's model calls are (a
+/// person out of credit is refused, once this isolate has heard so), its
+/// answer passed through the pipe's one pass (nothing it put on the
+/// request comes back), and each operator key's call charged to the owner
+/// what its vendor's answer said it used (`Provider::charged`), once the
+/// answer is read. Every call the
+/// provider answered is counted as the agent's in its owner's ledger
+/// (`uses::Used`; a shared key's charge in its hour here too,
+/// `computer/used`), in `wait_until`, never in the answer's way: a count
+/// lost is no call slowed (Paul, 2026-11-18).
+priv fn egress_swap(req: worker.Request, env: worker.Env, ctx: worker.Context, computer: str, diagnose: Option<i64>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cfg = fragment.cell.config.Config.from_env(env)
+    let url = req.url() catch { e => fail e.cell() }
+    let host = std.text.ascii_lower_str((base.some_text(url.host) ?? std.Default.default()))
+    let headers_in: Vec<(str, str)> = req.headers().entries().filter({ pair => let (name, _) = pair; !seq.has(HOP_HEADERS, name) && !name.starts_with("x-fragment-") })
+    let found = fragment.core.swap.found(headers_in, url.query, url.path) catch { e => fail fragment.cell.error.CellError.new(e.code(), "$e") }
+    // a key's name no catalog key has is its agent's person's Vault's (FIN-466):
+    // its row is known once the Vault answers, and the request is planned then
+    let vaulted = found.any({ p => vault_s(cfg, p) })
+    let method = req.method()
+    if !vaulted {
+        let _ = fragment.core.swap.Plan.of(method.as_str(), headers_in, url.query, url.path, cfg.providers, host) catch { e => fail fragment.cell.error.CellError.new(e.code(), "$e") }
+    }
+    let body = match method {
+        .Get | .Head => [],
+        _ => fragment.cell.read_body(req, EGRESS_BODY_MAX_BYTES)?,
+    }
+    let query = (url.query.clone().map({ move q => "?$q" }) ?? std.Default.default())
+    // each placeholder's secret, by its provider and tag
+    let answered: Vec<(fragment.core.swap.Placeholder, str)> = []
+    let vault_rows = []
+    // what a Vault filled (never a signature), by name: named so in the
+    // answer, after the operator's keys (`pipe::answer`)
+    let filled: Vec<(str, str)> = []
+    // a Vault's secret that goes as a half of basic auth, if one does
+    let basic: Option<str> = .None
+    let signed = false
+    // whose ledger a key's call goes on, and as which agent
+    let payer: Option<(str, str, str)> = .None
+    // how long the computer waited on the agent's fragment for what it may
+    // use, and on its person's Vault for their own keys, from one start
+    let (grants_ms, own_ms) = (Option<i64>.None, Option<i64>.None)
+    if !found.is_empty() {
+        let placeholders = found.map({ p => fragment.cell.computer.calls.Asked { provider: p.provider.clone(), tag: p.tag.clone(), connection: p.connection } })
+        let answer = fragment.cell.computer.call<fragment.cell.computer.calls.Found, fragment.cell.computer.calls.Credentials>(env, computer, fragment.cell.computer.calls.Credentials { host: "$host", placeholders })?
+        grants_ms = answer.grants_ms
+        own_ms = answer.own_ms
+        for s in answer.secrets {
+            // its kind: a connection's and a Vault secret's may share a name and a tag
+            let p = fragment.core.swap.Placeholder { connection: s.connection, provider: s.provider.clone(), tag: s.tag.clone() }
+            answered.push((p, s.secret.clone()))
+        }
+        let fragment.cell.computer.calls.Found { agent, owner, identity, accounts, .. } = answer
+        // a Vault's secrets, asked of the agent's person's Vault: each bound
+        // to this agent, toward this host; a signature over the request as
+        // it goes, over https
+        let vaulted: Vec<fragment.core.swap.Placeholder> = found.filter({ p => vault_s(cfg, p) })
+        // `accounts`: `permit::may_use`'s, asked by the computer as it swapped
+        if !vaulted.is_empty() && !accounts {
+            let unasked = "$agent: ${fragment.core.permit.NotUsable.Unlent(fragment.core.permit.Lent.Accounts).message()}"
+            fail fragment.cell.owner_ask.refused(env, agent, .None, (owner, true), fragment.cell.owner_ask.lend_card(fragment.core.permit.Ask.Lend(fragment.core.permit.Lent.Accounts)), unasked)
+        }
+        if !vaulted.is_empty() {
+            let ask = fragment.cell.vault.FillAsk {
+                agent: agent.clone(),
+                life: identity.clone(),
+                host: host.clone(),
+                names: vaulted.map({ p => p.provider.clone() }),
+                method: "${method}",
+                url: "https://$host${url.path}$query",
+                body_sha256: base.then(!body.is_empty(), { => std.enc.hex_str(std.crypto.sha256(body)) }),
+            }
+            let fills = fragment.cell.vault.fill(env, owner, ask)?
+            for i in 0..std.num.min(vaulted.len(), fills.len()) {
+                let p = vaulted[i]
+                let fragment.cell.vault.Filled { v0: secret, v1: place, v2: is_signed } = fills[i].clone()
+                let (placing, _) = fragment.core.vault.placing(place) catch { e => fail fragment.cell.error.CellError.host("a Vault secret's place: $e") }
+                let placement = placing.placement()
+                if (placement is .Basic { .. }) {
+                    basic = .Some(p.provider.clone())
+                }
+                match is_signed {
+                    true => signed = true,
+                    false => filled.push((p.provider.clone(), secret.clone())),
+                }
+                answered.push(((p).clone(), secret))
+                // the Vault checked this host is one of its own
+                vault_rows.push(fragment.core.vault.row(p.provider, [host.clone()], placement))
+            }
+        }
+        payer = .Some((agent, owner, identity))
+    }
+    let swapped = Swapped {
+        method,
+        host,
+        path: "${url.path}",
+        query: url.query.clone(),
+        headers_in,
+        body,
+        answered,
+        vault_rows,
+        filled,
+        basic,
+        signed,
+        payer,
+        computer: .Some("$computer"),
+        waited: (grants_ms, own_ms),
+    }
+    send_swapped(move swapped, cfg, env, ctx, diagnose)?
+}
+
+/// `PlatformEgress`'s `vendor` route: the platform's own agent's call to
+/// an operator key's host (a tool a skill declares, FiniteAgent's), as a
+/// computer's guest's swap is (`egress_swap`), but holding no placeholder:
+/// the platform places the key of the one catalog row that takes the host
+/// (`swap::platform_call`), so a row's deny and charges read it as a
+/// guest's. What the agent may use is its fragment's to grant, asked for
+/// the platform at each call (`computer/grants`), and someone else's open
+/// ask spends its owner's credit only as lent. It is charged to its owner
+/// through the one pipe (`send_swapped`). Only a computer counts a key's
+/// calls an hour, so a row that has them is refused here.
+pub fn egress_vendor(req: worker.Request, env: worker.Env, ctx: worker.Context) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cfg = fragment.cell.config.Config.from_env(env)
+    let url = req.url() catch { e => fail e.cell() }
+    if url.scheme != "https" {
+        fail fragment.cell.error.CellError.invalid("a vendor is called over https")
+    }
+    let host = std.text.ascii_lower_str((base.some_text(url.host) ?? std.Default.default()))
+    let agent = fragment.cell.finite_agent.calling_agent(req)?
+    let (row, placeholder, placed) = fragment.core.swap.platform_call(cfg.providers, host) catch { e => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, e.says) }
+    if row.calls_an_hour.is_some() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "${row.name}'s calls are counted an hour on a computer: a platform agent doesn't call it")
+    }
+    // what it asks in, and the key's place: nothing else it sent goes on
+    let headers_in: Vec<(str, str)> = req.headers().entries().filter({ pair => let (name, _) = pair; name == "content-type" || name == "accept" })
+    headers_in.push(placed)
+    let method = req.method()
+    let body = match method {
+        .Get | .Head => [],
+        _ => fragment.cell.read_body(req, EGRESS_BODY_MAX_BYTES)?,
+    }
+    let (identity, owner) = fragment.cell.finite_agent.whose(env, agent)?
+    let asked_at = fragment.cell.js.now_ms()
+    let ask = js.obj([("computer", shape.of(fragment.core.host.PLATFORM)), ("identity", shape.of(identity))])
+    let grants: fragment.core.grants.Grants = fragment.cell.routed.ask_object(env, "FRAGMENT", agent, "computer/grants", ask)?
+    if !grants.valid() {
+        fail fragment.cell.error.CellError.host("$agent answered grants no agent may hold")
+    }
+    let grants_ms = Option.Some(fragment.cell.js.now_ms() - asked_at)
+    // its owner's credit, on someone else's ask only as its place lends it
+    // (else asked of them on a card), and never narrowed away: `permit::may_use`
+    let hand = fragment.core.permit.Hand.Agent(fragment.core.permit.Agent { lend: grants.lend, takes: fragment.core.permit.Lent.Spend, narrowed: !grants.may_use(row.name) })
+    match (try fragment.core.permit.may_use(hand, fragment.core.permit.What.Lent)) {
+        .Ok(()) => {}
+        .Err(.Unlent(lent)) => {
+            let why = fragment.core.permit.NotUsable.Unlent(lent)
+            let unasked = "$agent: ${why.message()}"
+            fail fragment.cell.owner_ask.refused(env, agent, .None, (owner, true), fragment.cell.owner_ask.lend_card(fragment.core.permit.Ask.Lend(lent)), unasked)
+        }
+        .Err(why) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "$agent may not use ${row.name}: ${why.message()}"),
+    }
+    let key = fragment.cell.keys.operator_key(env, row.name)?
+    if key.is_empty() || !base.bytes(key).all({ b => (b >= 0x21 && b <= 0x7e) }) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "${row.name}'s credential is not a printable token")
+    }
+    let swapped = Swapped {
+        method,
+        host,
+        path: "${url.path}",
+        query: url.query.clone(),
+        headers_in,
+        body,
+        answered: [(placeholder, key)],
+        vault_rows: [],
+        filled: [],
+        basic: .None,
+        signed: false,
+        payer: .Some((agent, owner, identity)),
+        computer: .None,
+        waited: (grants_ms, .None),
+    }
+    send_swapped(move swapped, cfg, env, ctx, .None)?
+}
+
+/// A swap, planned from its request's parts as they came: the credentials
+/// resolved for its placeholders (`answered`, a Vault's `vault_rows` and
+/// what it `filled`), whose ledger its keys' calls go on (`payer`: agent
+/// fragment, owner, identity), and where it came from (`computer`: the
+/// computer whose guest sent it; none, the platform's own agent,
+/// `egress_vendor`).
+priv struct Swapped {
+    priv method: worker.Method,
+    priv host: str,
+    priv path: str,
+    priv query: Option<str>,
+    priv headers_in: Vec<(str, str)>,
+    priv body: Vec<u8>,
+    priv answered: Vec<(fragment.core.swap.Placeholder, str)>,
+    priv vault_rows: Vec<fragment.core.catalog.Provider>,
+    priv filled: Vec<(str, str)>,
+    /// A Vault's secret that goes as a half of basic auth, if one does.
+    priv basic: Option<str>,
+    priv signed: bool,
+    priv payer: Option<(str, str, str)>,
+    priv computer: Option<str>,
+    /// How long it waited on the agent's fragment's grants, and on its
+    /// person's Vault, from one start.
+    priv waited: (Option<i64>, Option<i64>),
+}
+
+/// `swapped`, sent: each credential in its place (`Plan::apply`), gated
+/// on its payer's standing, its answer's echoes of what it carried hidden,
+/// and each operator key's call charged to its payer and counted as its
+/// agent's, after the answer (`egress_swap`'s account). One pipe for a
+/// computer's guest and the platform's own agent.
+priv fn send_swapped(move swapped: Swapped, cfg: fragment.cell.config.Config, env: worker.Env, ctx: worker.Context, diagnose: Option<i64>) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let Swapped { method, host, path, query: query_in, headers_in, body, answered, vault_rows, filled, basic, signed, payer, computer, waited: (grants_ms, own_ms) } = move swapped
+    let query = (query_in.clone().map({ move q => "?$q" }) ?? std.Default.default())
+    let catalog = cfg.providers.with(vault_rows)
+    let plan = fragment.core.swap.Plan.of(method.as_str(), headers_in, query_in, path, catalog, host) catch { e => fail fragment.cell.error.CellError.new(e.code(), "$e") }
+    if signed && plan.wanted.len() > 1 {
+        fail fragment.cell.error.CellError.invalid("a request a Vault signs carries no other placeholder: its signature covers the request as it is sent")
+    }
+    let secrets = fragment.core.swap.resolved(plan.wanted, answered)
+    if secrets.len() != plan.wanted.len() {
+        fail fragment.cell.error.CellError.host("the computer resolved fewer credentials than were asked for")
+    }
+    let out_parts = plan.apply(headers_in, query_in, catalog, secrets)
+    // a Vault's half of basic auth goes as the header's base64, which a
+    // short password's own spellings would not name: named whole too
+    if basic is .Some(name) {
+        let header = out_parts.headers.find({ pair => let (h, _) = pair; h == "authorization" }).and_then({ move pair => let (_, v) = pair; (try v.strip_prefix("Basic ")).ok() })
+        if header is .Some(b) { filled.push((name.clone(), b.clone())) }
+    }
+    // each operator key, the platform's own at its vendor, named so too:
+    // a vendor that echoes what it was sent never shows the guest the key
+    let operator = plan.operator_keys(cfg.providers, secrets, out_parts)
+    let headers = worker.Headers.new()
+    for (name, value) in out_parts.headers {
+        headers.set(name, value) catch { e => fail e.cell() }
+    }
+    if !body.is_empty() {
+        headers.set("content-length", "${body.len()}") catch { e => fail e.cell() }
+    }
+    // a signed request goes with the query its signature covers, byte for
+    // byte (it carries no other placeholder, so nothing in it was swapped)
+    let query = match signed {
+        true => query,
+        false => (out_parts.query.map({ move q => "?$q" }) ?? std.Default.default()),
+    }
+    let target = match cfg.swap_upstream {
+        .Some(upstream) => {
+            headers.set("x-fragment-upstream-host", host) catch { e => fail e.cell() }
+            "$upstream$path$query"
+        }
+        .None => "https://$host$path$query",
+    }
+    let init = worker.RequestInit.new()
+    // a redirect is the guest's to follow: followed here, it would carry
+    // the swapped credential to wherever it points
+    init.with_method(method.clone())
+    init.with_headers(headers)
+    init.with_redirect(worker.RequestRedirect.Manual)
+    if !body.is_empty() {
+        init.with_body(.Some(worker.JsValue.from_bytes(body)))
+    }
+    let out = worker.Request.new_with_init(target, init) catch { e => fail e.cell() }
+    // the operator's keys among them, and the gate asked for them last
+    let keys: Vec<fragment.core.swap.Placeholder> = (plan.wanted.filter({ p => (cfg.providers.named(p.provider, p.connection) is .Some(row) && row.kind == fragment.proto.computer.ProviderKind.Operator) }))
+    if payer is .Some((_, owner, _)) && !keys.is_empty() {
+        let _ = fragment.cell.pipe.gate(env, owner, .None, .Worker(ctx)) catch { e => fail fragment.cell.error.CellError.new(e.code, "${keys[0].provider}'s call is not made: ${e.message()}") }
+    }
+    // a key whose row has calls an hour counts this call as it goes, beside
+    // it (`Computer::called`): no wait added, the vendor's being the longer
+    let rows: Vec<fragment.core.catalog.Provider> = seq.filter_map(keys, { p => cfg.providers.named(p.provider, p.connection) })
+    let limited: Vec<str> = sorted.Set.of(rows.filter({ row => row.calls_an_hour.is_some() }).map({ row => row.name.clone() })).list()
+    let out = worker.Fetch.Request(out)
+    let sent = match (limited.is_empty(), computer) {
+        // the platform's own agent calls no key its row counts an hour
+        // (`egress_vendor` refuses one)
+        (true, _) | (false, .None) => try out.send(),
+        (false, .Some(computer)) => {
+            let called = fragment.cell.computer.calls.Called { providers: limited }
+            let (sent, counted) = worker.join({ => try out.send() }, { => try fragment.cell.computer.tell<fragment.cell.computer.calls.Done, fragment.cell.computer.calls.Called>(env, computer, called) })
+            if counted is .Err(e) {
+                // which providers only while it is diagnosed: what its agents called
+                fragment.cell.diagnose.failed(diagnose, fragment.cell.js.now_ms(), js.obj([("event", js.text("pipe.uncounted")), ("computer", shape.of(computer)), ("error", shape.of(e.code))]), js.obj([("providers", shape.of(called.providers))]))
+            }
+            sent
+        }
+    }
+    let sent: Result<worker.Response, fragment.cell.error.CellError> = match sent {
+        .Ok(resp) => .Ok(resp),
+        .Err(e) => .Err(fragment.cell.error.CellError.new(fragment.proto.ErrorCode.UpstreamFailed, "$host did not answer: $e")),
+    }
+    let status: Option<u16> = if sent is .Ok(resp) { .Some(resp.status_code()) } else { .None }
+    // one line per swap (lesson 14), never a tag or a value: what it
+    // reached and with which credentials is what its agent did, only while
+    // its owner lets Finite diagnose it, its computer named always only
+    // when it failed (its health: FIN-1108)
+    if !plan.is_empty() {
+        let names: Vec<str> = plan.wanted.map({ p => p.named() })
+        let failed = !(status is .Some(s) && s < 400)
+        let health = base.then(failed, { => js.obj([
+            ("egress", js.text("swap")),
+            ("computer", shape.of(computer)),
+            ("method", js.text(method.as_str())),
+            ("status", shape.of(status)),
+        ]) })
+        fragment.cell.diagnose.line(diagnose, fragment.cell.js.now_ms(), (health ?? std.json.Value.Null), js.obj([
+            ("egress", js.text("swap")),
+            ("computer", shape.of(computer)),
+            ("host", shape.of(host)),
+            ("method", js.text(method.as_str())),
+            ("credentials", shape.of(names)),
+            ("status", shape.of(status)),
+            ("grantsMs", shape.of(grants_ms)),
+            ("ownMs", shape.of(own_ms)),
+        ]))
+    }
+    // what each key's charges read (FIN-616): a header as its vendor sent
+    // it, and a JSON pointer in the answer's one pass (`pipe::answer`)
+    // a path no charge can read plainly (a row with no charges or deny
+    // takes one) is for no charge, and its row's own price a call
+    let (methods, segments): (Vec<str>, Vec<Vec<u8>>) = fragment.core.swap.call_of(method.as_str(), headers_in, path) ?? (["${method.as_str()}"], [])
+    let pointers: Vec<str> = []
+    // only the charges for this call: a header's charge waits on no body
+    for row in rows {
+        for c in row.charges {
+            let for_call = c.calls.any({ d => methods.any({ m => d.matches(m, segments) }) })
+            if for_call && c.json is .Some(json) && !pointers.any({ p => p == json }) {
+                pointers.push(json.clone())
+            }
+        }
+    }
+    // the answer's header names, never their values: an uncharged call's
+    // line says where its vendor may name a number no charge reads
+    let answer_headers: Vec<str> = if sent is .Ok(resp) { resp.headers().entries().map({ h => h.0.clone() }) } else { [] }
+    let headers_said: Vec<(str, Option<u64>)> = []
+    if sent is .Ok(resp) {
+        for row in rows {
+            for c in row.charges {
+                if c.header is .Some(h) {
+                    let said = base.flat((try resp.headers().get(h)).ok()).and_then({ move v => fragment.core.price.reported.number(v) })
+                    headers_said.push((h.clone(), said))
+                }
+            }
+        }
+    }
+    // an answer the pass could not read is still charged what its headers
+    // or a row's price say
+    let (answer, said): (Result<worker.Response, fragment.cell.error.CellError>, fragment.cell.pipe.Said) = match sent {
+        .Ok(resp) if !(operator.is_empty() && filled.is_empty()) => match (try fragment.cell.pipe.answer(resp, [operator, filled], pointers, .Worker(ctx))) {
+            .Ok((resp, said)) => (.Ok(resp), said),
+            .Err(e) => (.Err(e), fragment.cell.pipe.Said.Now(seq.repeat(.None, pointers.len()))),
+        },
+        sent => (sent, fragment.cell.pipe.Said.Now(seq.repeat(.None, pointers.len()))),
+    }
+    // after the answer, never in its way: each key's call charged what its
+    // vendor said it used (`Provider::charged`), once the answer is read
+    if payer is .Some((agent, owner, identity)) && status is .Some(answered) && answered < 500 {
+        let call = (methods, segments)
+        // each call the provider answered is the agent's (decision 37), a key's at its charge
+        // a Vault's secret is no catalog row to count (its own uses are Later: FIN-466)
+        let named: Vec<fragment.core.swap.Placeholder> = plan.wanted.filter({ p => cfg.providers.named(p.provider, p.connection).is_some() })
+        ctx.wait_until(fragment.cell.Job.Charged(Charged { env, method: "${method.as_str()}", computer, host, diagnose, answered, agent: agent.clone(), owner: owner.clone(), identity: identity.clone(), call, named, keys, said, pointers, headers_said, answer_headers }))
+    }
+    answer?
+}
+
+/// A swapped call its vendor answered, to charge once its answer is read.
+pub struct Charged {
+    priv env: worker.Env,
+    priv method: str,
+    priv computer: Option<str>,
+    priv host: str,
+    priv diagnose: Option<i64>,
+    priv answered: u16,
+    priv agent: str,
+    priv owner: str,
+    priv identity: str,
+    priv call: (Vec<str>, Vec<Vec<u8>>),
+    priv named: Vec<fragment.core.swap.Placeholder>,
+    priv keys: Vec<fragment.core.swap.Placeholder>,
+    priv said: fragment.cell.pipe.Said,
+    priv pointers: Vec<str>,
+    priv headers_said: Vec<(str, Option<u64>)>,
+    priv answer_headers: Vec<str>,
+}
+
+/// What the charge `c` reads: its header as the answer's head gave it, or
+/// its pointer's number (`numbers`, as `pointers` are).
+priv fn Charged.read(me: Charged, numbers: [Option<u64>], c: fragment.core.catalog.Charge) -> Option<u64> {
+    if c.header is .Some(h) {
+        return seq.find(me.headers_said, { said => said.0 == h }).and_then({ move said => said.1 })
+    }
+    let pointer = c.json.clone()?
+    let i = me.pointers.find_index({ q => q == pointer })?
+    if i < numbers.len() { numbers[i] } else { .None }
+}
+
+/// What the key `p`'s call used, by its row's charges.
+priv fn Charged.used(me: Charged, cfg: fragment.cell.config.Config, numbers: [Option<u64>], p: fragment.core.swap.Placeholder) -> Option<fragment.core.price.usage.Usage> {
+    let row = cfg.providers.named(p.provider, p.connection)?
+    row.charged(me.call.0, me.call.1, me.answered, { c => me.read(numbers, c) })
+}
+
+pub fn Charged.run(move me: Charged) needs { worker.Host } {
+    let cfg = fragment.cell.config.Config.from_env(me.env)
+    let (env, computer, owner, identity) = (me.env, me.computer.clone(), me.owner.clone(), me.identity.clone())
+    let numbers = me.said.clone().wait()
+    let used: Vec<(fragment.core.swap.Placeholder, Option<fragment.core.price.usage.Usage>)> = me.keys.map({ p => (p.clone(), me.used(cfg, numbers, p)) })
+    for (p, usage) in used {
+        if usage.is_some() { continue }
+        // none of its charges priced it: charged nothing, said so
+        // where it went, and its answer's header names, only while its
+        // owner lets Finite diagnose it (FIN-1108)
+        fragment.cell.diagnose.line(me.diagnose, fragment.cell.js.now_ms(), js.obj([
+            ("event", js.text("pipe.uncharged")),
+            ("provider", shape.of(p.provider)),
+            ("method", shape.of(me.method)),
+            ("status", shape.of(me.answered)),
+        ]), js.obj([("computer", shape.of(computer)), ("host", shape.of(me.host)), ("headers", shape.of(me.answer_headers))]))
+    }
+    let at = fragment.cell.js.now_ms()
+    let uses: Vec<fragment.core.ledger.uses.Use> = me.named.map({ p =>
+        let usage = seq.find(used, { u => u.0 == p }).and_then({ move u => u.1 })
+        let priced = usage.and_then({ move u => (try cfg.book.price(u)).ok() })
+        let micros = priced.map({ move priced => priced.charge }) ?? 0
+        fragment.core.ledger.uses.Use { provider: p.provider.clone(), micros }
+    })
+    let bills: Vec<(fragment.cell.pipe.Bill, Option<fragment.core.price.usage.Usage>)> = []
+    for (_, usage) in used {
+        if usage.is_none() { continue }
+        bills.push((fragment.cell.pipe.Bill { payer: owner.clone(), reference: "key:${computer ?? "platform"}:${fragment.cell.js.random_hex(12)}", agent: .Some(identity.clone()), fragment: .None, computer: computer.clone() }, usage.clone()))
+    }
+    fragment.cell.pipe.settle(env, bills)
+    if uses.is_empty() {
+        return
+    }
+    // counted in its owner's ledger, where a spend past a rate is
+    // told as a notice (`uses::count`)
+    let counted = fragment.core.ledger.uses.Used { agent: me.agent, at_ms: at, uses }
+    if (try fragment.cell.ledger.ask(env, owner, counted)) is .Err(e) {
+        worker.console_error(shape.text(js.obj([
+            ("egress", js.text("swap")),
+            ("computer", shape.of(computer)),
+            ("used", js.text("failed")),
+            ("error", shape.of(e.code)),
+        ])))
+    }
+}
+
+/// The fragment a guest's `/f/<fragment>/…` or `/api/f/<fragment>/…` path names.
+priv fn target_fragment(path: str) -> Option<str> {
+    let rest = base.either((try path.strip_prefix("/f/")).ok(), (try path.strip_prefix("/api/f/")).ok())?
+    let name = rest.split("/").get_cloned(0)?
+    base.then(fragment.proto.valid_fragment_name(name), { => "$name" })
+}

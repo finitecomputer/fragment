@@ -1,0 +1,19 @@
+namespace fragment.e2e.lanes.board
+
+/// Goal: the screenshot stand-in is a PNG a browser decodes (checked by
+/// the lane in Chrome); here, its frame: the signature, the header's
+/// size, and every chunk's CRC.
+test "the stand in screenshot is a png" {
+    let png = fragment.e2e.lanes.board.png(70, 3000)
+    assert png[..8] == b"\x89PNG\r\n\x1a\n"
+    assert png[16..24] == [0, 0, 0, 70, 0, 0, 0x0b, 0xb8]
+    let at = 8
+    let kinds: Vec<str> = []
+    while at < png.len() {
+        let n = nums.from_be(png[at..at + 4])
+        kinds.push("${std.text.from_utf8_lossy(png[at + 4..at + 8])}")
+        at += 12 + n
+    }
+    assert kinds == ["IHDR", "IDAT", "IEND"]
+    assert at == png.len()
+}

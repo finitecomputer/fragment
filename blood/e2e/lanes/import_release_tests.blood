@@ -1,0 +1,12 @@
+namespace fragment.e2e.lanes.import_release
+
+test "its dates go there and back" {
+    assert iso(chrono_like("20260828_190500")) == "2026-08-28T19:05:00.000Z"
+    assert iso(chrono_like("20240229_235959")) == "2024-02-29T23:59:59.000Z"
+    assert iso(0) == "1970-01-01T00:00:00.000Z"
+}
+
+test "a rate limits waits are read as said" {
+    assert waits("Waiting 37 s for the search service…\nother\n  Waiting 1 s for the search service…") == [37, 1]
+    assert waits("Search: 6 written").is_empty()
+}

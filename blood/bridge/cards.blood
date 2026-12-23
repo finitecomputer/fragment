@@ -1,0 +1,142 @@
+/// A card outlives its turn (docs/bridge.md, "A card outlives its turn"):
+/// an answer to a card that no running turn holds starts a fresh turn of
+/// its own, rebuilt from the chat's journal, never the old turn resumed.
+/// Pure: records in (driver.rs, `card_history`), the card's closure and the
+/// fresh turn out (engine.rs, `card_record`).
+namespace fragment.bridge.cards
+
+/// What a late answer does: its card's closure, and the fresh turn when
+/// it is the card's first answer.
+@derive(Eq)
+pub struct Resolved {
+    pub closed: std.json.Value,
+    pub fresh: Option<Fresh>,
+}
+
+/// A fresh turn's message, the owner's answer alone (the question, the
+/// option chosen or the words typed), and its note: what the card's turn
+/// was asked, by whom, its steps and replies, which runtimes hand as
+/// read-only context, never as the owner's words.
+@derive(Eq)
+pub struct Fresh {
+    pub text: str,
+    pub note: str,
+    /// The answer as its runtime reads it (`runtime::LateCard`).
+    pub late: fragment.bridge.runtime.LateCard,
+    /// The room of the agent's door its card's turn was in (its start's
+    /// `room`): the fresh turn runs in that room's conversation, never the
+    /// chat's own, so a DM's words stay in the DM (FIN-508).
+    pub room: Option<str>,
+}
+
+/// `answer`, an owner's `prompt_response` on `chat`, against the agent's
+/// records on `work` back to its card's turn's start and `chat` back to
+/// the card, both from the answer on; `cause`, the record that started the
+/// card's turn, when it was read; `name`, what the chat calls a principal;
+/// `owners`, whether a record of the chat is its owner's own act, posted
+/// as them or relayed through one of the agent's doors
+/// (`ChatView::owners`).
+/// `None`: nothing to do (not the owner's, not its card's option, or the
+/// card closed already). Only a closure this path wrote (`answerSeq`, the
+/// answer's seq) lets its answer rebuild the fresh turn again (a retry
+/// after a restart, whose claim is the same): a card answered live, then
+/// rolled back past, never runs again.
+pub fn resolve(agent: fragment.bridge.runtime.Agent, answer: fragment.bridge.records.Record, work: [fragment.bridge.records.Record], chat: [fragment.bridge.records.Record], cause: Option<fragment.bridge.records.Record>, name: (str) -> str, owners: (fragment.bridge.records.Record) -> bool, now: u64) -> Option<Resolved> fails { fragment.bridge.history.Unavailable } {
+    let .PromptResponse { prompt, option, text, card } = fragment.bridge.records.said(answer.body) else { return .None }
+    if !owners(answer) || (card is .Some(c) && c.agent != agent.identity) {
+        return .None
+    }
+    let asked_as = seq.keep(work, { r => of(agent, r, "turn.prompt") && js.at(r.body, "prompt") == js.of(prompt) && !(card is .Some(c) && !(js.at(r.body, "turn") == js.of(c.turn))) })
+    if asked_as.is_empty() {
+        fail fragment.bridge.history.Unavailable.Missing
+    }
+    let asked = asked_as[0].clone()
+    if asked_as.len() > 1 {
+        // the same prompt id in two turns, and an answer that names neither
+        fail fragment.bridge.history.Unavailable.Corrupt
+    }
+    if js.at(asked.body, "asks") != js.of(agent.owner) {
+        return .None
+    }
+    let turn = (js.at(asked.body, "turn").as_str() ?? fail fragment.bridge.history.Unavailable.Corrupt)
+    if seq.find(work, { r => of(agent, r, "turn.prompt.closed") && js.at(r.body, "turn") == js.of(turn) && js.at(r.body, "prompt") == js.of(prompt) }) is .Some(c) {
+        if js.at(c.body, "outcome") != js.text("answered") || js.at(c.body, "answerSeq") != js.of(answer.seq) {
+            return .None
+        }
+    }
+    if work.any({ r => of(agent, r, "turn.end") && js.at(r.body, "turn") == js.of(turn) && js.at(r.body, "outcome") == js.text("stopped") }) {
+        return .None
+    }
+    let options = (js.array(js.at(asked.body, "options")) ?? fail fragment.bridge.history.Unavailable.Corrupt)
+    let .Some(choice) = seq.find(options, { o => js.at(o, "id") == js.of(option) }) else { return .None }
+    // answered on the computer alone, never by a record (`PromptOption::computer`)
+    if js.at(choice, "computer") == js.of(true) {
+        return .None
+    }
+    let label = (js.at(choice, "label").as_str() ?? fail fragment.bridge.history.Unavailable.Corrupt)
+    let expires = (js.at(asked.body, "expiresAt").as_i64() ?? fail fragment.bridge.history.Unavailable.Corrupt)
+    // the first of its owner's answers given in its life wins, however late read
+    let valid = seq.keep(chat, { r => in_life(r, asked.at, expires) && owners(r) && answers(agent, r, turn, prompt, options) })
+    let late_by = (ints.i64(now) ?? std.i64.MAX)
+    match seq.least_by(valid, { r => r.seq }) {
+        .None if late_by >= expires => return .Some(Resolved { closed: closed_as(turn, prompt, fragment.bridge.records.Closed.Expired), fresh: .None }),
+        .Some(first) if first.seq == answer.seq => {}
+        _ => return .None,
+    }
+    let start = (seq.find(work, { r => of(agent, r, "turn.start") && js.at(r.body, "turn") == js.of(turn) }) ?? fail fragment.bridge.history.Unavailable.Missing)
+    let asker = (js.at(start.body, "asker").as_str() ?? fail fragment.bridge.history.Unavailable.Corrupt)
+    // its room, as its start names it; one that names none readable is
+    // never run in the chat's own conversation
+    let room: Option<str> = match js.at(start.body, "room") {
+        .Null => .None,
+        .Str { value: r } if fragment.bridge.records.valid_token(r, 64) => .Some(r.clone()),
+        _ => fail fragment.bridge.history.Unavailable.Corrupt,
+    }
+    if chat.any({ r => r.channel == fragment.bridge.records.CHAT && r.seq < answer.seq && r.at >= asked.at && acts(agent, owners, r, asker) && (fragment.bridge.records.said(r.body) is .Stop { turn: .Some(t) } && t == turn) }) {
+        return .Some(Resolved { closed: closed_as(turn, prompt, fragment.bridge.records.Closed.Stopped), fresh: .None })
+    }
+    let cut = (fragment.bridge.note.turn(work, agent.identity, turn) ?? fail fragment.bridge.history.Unavailable.Corrupt)
+    let question = (js.at(asked.body, "text").as_str() ?? fail fragment.bridge.history.Unavailable.Corrupt)
+    // a card that takes words is answered by them; no words, its label
+    let words = text.filter({ _ => js.at(choice, "words") == js.of(true) })
+    let text = "Answer to your earlier question “$question”: ${(words ?? label)}"
+    if text.len() > fragment.bridge.limits.MESSAGE_TEXT_MAX_BYTES {
+        // never a cut of what the owner chose
+        fail fragment.bridge.history.Unavailable.Budget
+    }
+    // the turn app code's words started was asked by no one, whoever they
+    // name: as its start says, or its cause, should the start be older
+    let by_code = js.at(start.body, "code") == js.of(true) || (cause is .Some(c) && c.by_code())
+    let asker_name = if by_code { "${fragment.bridge.records.CODE_SAYS}" } else { name(asker) }
+    let note = fragment.bridge.note.late(cut, asker_name, cause.clone().and_then({ move c => fragment.bridge.note.asked(c) }), fragment.bridge.note.replies(chat, agent.identity, turn))
+    let closed = fragment.bridge.records.turn_prompt_closed(turn, prompt, fragment.bridge.records.Closed.Answered, .Some((option.clone(), agent.owner.clone(), words)))
+    js.put(mut closed, "answerSeq", js.of(answer.seq))
+    let late = fragment.bridge.runtime.LateCard { prompt: prompt.clone(), option: option.clone(), request: cause.clone().and_then({ move c => fragment.bridge.note.asked(c) }) }
+    .Some(Resolved { closed, fresh: .Some(Fresh { text, note, late, room }) })
+}
+
+/// `who`'s own act: the owner's, however it came.
+priv fn acts(agent: fragment.bridge.runtime.Agent, owners: (fragment.bridge.records.Record) -> bool, r: fragment.bridge.records.Record, who: str) -> bool {
+    if who == agent.owner { owners(r) } else { r.by(who) }
+}
+
+/// The agent's own record of this kind.
+priv fn of(agent: fragment.bridge.runtime.Agent, r: fragment.bridge.records.Record, kind: str) -> bool {
+    r.principal == agent.identity && js.at(r.body, "kind") == js.of(kind)
+}
+
+priv fn closed_as(turn: str, prompt: str, how: fragment.bridge.records.Closed) -> std.json.Value {
+    fragment.bridge.records.turn_prompt_closed(turn, prompt, how, .None)
+}
+
+/// Whether a record of the chat came in a card's life.
+priv fn in_life(r: fragment.bridge.records.Record, asked: i64, expires: i64) -> bool {
+    r.channel == fragment.bridge.records.CHAT && r.at >= asked && r.at < expires
+}
+
+/// Whether a record answers this card, by an option it offers.
+priv fn answers(agent: fragment.bridge.runtime.Agent, r: fragment.bridge.records.Record, turn: str, prompt: str, options: [std.json.Value]) -> bool {
+    let .PromptResponse { prompt: p, option: o, card, .. } = fragment.bridge.records.said(r.body) else { return false }
+    p == prompt && !(card is .Some(c) && !(c.agent == agent.identity && c.turn == turn)) && options.any({ x => js.at(x, "id") == js.of(o) })
+}
+

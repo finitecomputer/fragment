@@ -1,0 +1,289 @@
+/// Which of the catalogue's models a name is, however a host writes it:
+/// goose's `map_to_canonical_model` for its provider "openai", the one a
+/// request asks about. Of a name's digits it knows ASCII's (its patterns'
+/// `\d` knows Unicode's).
+namespace oi_kit
+
+/// Whether a request to `model` is written as OpenAI's reasoning models
+/// want it, and at which efforts the catalogue says it thinks.
+@derive(Eq, Show)
+pub struct Known {
+    /// It is one of OpenAI's.
+    pub openai: bool,
+    pub reasoning: bool,
+    pub efforts: Option<str>,
+}
+
+priv fn row(provider: str, model: str) -> Option<Known> {
+    if provider == "openai" {
+        for row in OPENAI {
+            if row.name == model { return .Some(Known { openai: true, reasoning: row.reasoning, efforts: row.efforts.clone() }) }
+        }
+        return .None
+    }
+    let id = "$provider/$model"
+    if OTHERS.any({ other => other == id }) { .Some(Known { openai: false, reasoning: false, efforts: .None }) } else { .None }
+}
+
+/// Try to map a provider/model pair to a canonical model
+pub fn canonical_model(model: str) -> Option<Known> {
+    if row("openai", strip_version_suffix(model)) is .Some(known) { return .Some(known) }
+    // Also try original model name
+    if row("openai", model) is .Some(known) { return .Some(known) }
+    // If direct lookup failed, fall through to inference logic below
+
+    // For hosting/meta-providers (or unknown providers), do string matching magic to figure out the real provider and model
+    let model_stripped = strip_common_prefixes(model)
+
+    if swap_claude_word_order(model_stripped) is .Some(swapped) {
+        if inferred(swapped) is .Some(known) { return .Some(known) }
+    }
+    if inferred(model_stripped) is .Some(known) { return .Some(known) }
+    if inferred(model) is .Some(known) { return .Some(known) }
+    if extract_provider_prefix(model_stripped) is .Some((provider, rest)) {
+        return row(provider, strip_version_suffix(rest))
+    }
+
+    .None
+}
+
+priv fn inferred(model: str) -> Option<Known> {
+    match infer_provider_from_model(model) {
+        .Some(provider) => row(provider, strip_version_suffix(model)),
+        .None => .None,
+    }
+}
+
+/// Swap word order for Claude models to handle both naming conventions
+priv fn swap_claude_word_order(model: str) -> Option<str> {
+    if !model.starts_with("claude-") { return .None }
+
+    for size in ["sonnet", "opus", "haiku", "fable"] {
+        // `claude-([0-9.-]+)-<size>`
+        let at = 0u64
+        while (try model.find_from("claude-", at)).ok() is .Some(start) {
+            let from = start + 7
+            let to = from + version_len(model[from..])
+            while to > from {
+                if model[to..].starts_with("-$size") { return .Some("claude-$size-${model[from..to]}") }
+                to -= 1
+            }
+            at = start + 1
+        }
+        // `claude-<size>-([0-9.-]+)`
+        let prefix = "claude-$size-"
+        at = 0
+        while (try model.find_from(prefix, at)).ok() is .Some(start) {
+            let from = start + prefix.len()
+            let n = version_len(model[from..])
+            if n > 0 { return .Some("claude-${model[from..from + n]}-$size") }
+            at = start + 1
+        }
+    }
+
+    .None
+}
+
+/// How many bytes `s` starts with of `[0-9.-]`.
+priv fn version_len(s: str) -> u64 {
+    s.skip_bytes(0, { b => std.text.is_ascii_digit(b) || b == '.' || b == '-' })
+}
+
+priv fn starts(s: str, prefixes: [str]) -> bool {
+    prefixes.any({ p => s.starts_with(p) })
+}
+
+/// Infer the real provider from model name patterns
+priv fn infer_provider_from_model(model: str) -> Option<str> {
+    let model_lower = base.lower(model)
+
+    if model_lower.contains("claude") { return .Some("anthropic") }
+    if starts(model_lower, ["gpt-", "o1", "o3", "o4", "chatgpt-"]) { return .Some("openai") }
+    if starts(model_lower, ["gemini-", "gemma-"]) { return .Some("google") }
+    if model_lower.contains("llama") { return .Some("meta-llama") }
+    if starts(model_lower, ["mistral", "mixtral", "codestral", "ministral", "pixtral", "devstral", "voxtral"]) { return .Some("mistralai") }
+    if model_lower.contains("deepseek") { return .Some("deepseek") }
+    if model_lower.contains("qwen") { return .Some("qwen") }
+    if model_lower.contains("grok") { return .Some("x-ai") }
+    if model_lower.contains("jamba") { return .Some("ai21") }
+    if model_lower.contains("command") { return .Some("cohere") }
+    if model_lower.starts_with("glm-") { return .Some("zhipuai") }
+
+    .None
+}
+
+priv const MODEL_PATTERNS: [str; 23] = [
+    "claude-",
+    "gpt-",
+    "gemini-",
+    "gemma-",
+    "o1-",
+    "o1",
+    "o3-",
+    "o3",
+    "o4-",
+    "llama-",
+    "mistral-",
+    "mixtral-",
+    "chatgpt-",
+    "deepseek-",
+    "qwen-",
+    "grok-",
+    "jamba-",
+    "command-",
+    "codestral",
+    "ministral-",
+    "pixtral-",
+    "devstral-",
+    "glm-",
+]
+
+/// Strip common prefixes from model names using pattern matching
+/// Looks for known model family patterns and strips everything before them
+priv fn strip_common_prefixes(model: str) -> str {
+    let lower = base.lower(model)
+    let earliest = lower.len()
+    for pattern in MODEL_PATTERNS {
+        if (try lower.find(pattern)).ok() is .Some(pos) { earliest = std.num.min(earliest, pos) }
+    }
+    // If we found a pattern, strip everything before it
+    if earliest == lower.len() { return model.clone() }
+    base.part(model, earliest, model.len()) ?? model.clone()
+}
+
+priv const KNOWN_PROVIDERS: [str; 14] = [
+    "anthropic",
+    "openai",
+    "google",
+    "meta-llama",
+    "mistralai",
+    "cohere",
+    "ai21",
+    "amazon",
+    "deepseek",
+    "qwen",
+    "x-ai",
+    "nvidia",
+    "microsoft",
+    "perplexity",
+]
+
+/// Try to extract provider prefix from model names like "databricks-meta-llama-3-1-70b"
+/// Returns (provider, model) tuple if found
+priv fn extract_provider_prefix(model: str) -> Option<(str, str)> {
+    for provider in KNOWN_PROVIDERS {
+        let prefix = "$provider-"
+        if model.starts_with(prefix) { return .Some((provider.clone(), model[prefix.len()..].clone())) }
+    }
+    .None
+}
+
+/// Strip version suffixes from model names and normalize version numbers
+priv fn strip_version_suffix(model: str) -> str {
+    let result = dotted_version(model)
+    loop {
+        let before = result.clone()
+        result = base.cut_end(result, "-latest")
+        result = cut_digits(result, "-", [8])
+        result = cut_digits(result, "@", [8])
+        result = cut_digits(result, "-", [4])
+        result = cut_digits(result, "-", [4, 2, 2])
+        result = base.cut_end(result, "-bedrock")
+        if result == before { return result }
+    }
+}
+
+/// `-4-5` written `-4.5` where the name, a `-` or an `@` follows it.
+priv fn dotted_version(model: str) -> str {
+    let b = std.bytes.of_str(model)
+    let n = b.len()
+    let out = ""
+    let from = 0u64
+    let at = 0u64
+    while at + 4 <= n {
+        let is_version = b[at] == '-' && std.text.is_ascii_digit(b[at + 1]) && b[at + 2] == '-' && std.text.is_ascii_digit(b[at + 3])
+        if is_version && (at + 4 == n || b[at + 4] == '-' || b[at + 4] == '@') {
+            out.push("${model[from..at + 2]}.${model[at + 3..at + 4]}")
+            from = at + 4
+            // what follows a version is part of its match: the next starts past it
+            at += 5
+        } else {
+            at += 1
+        }
+    }
+    out.push(model[from..])
+    out
+}
+
+/// `s` without its end, when that is `lead`, then runs of digits as long as
+/// `runs` says with a `-` between each two.
+priv fn cut_digits(s: str, lead: str, runs: [u64]) -> str {
+    let b = std.bytes.of_str(s)
+    let to = b.len()
+    let i = runs.len
+    while i > 0 {
+        i -= 1
+        let run = runs[i]
+        if to < run + 1 { return s.clone() }
+        for k in 0..run {
+            if !std.text.is_ascii_digit(b[to - 1 - k]) { return s.clone() }
+        }
+        to -= run + 1
+        if i > 0 && b[to] != '-' { return s.clone() }
+    }
+    if s[to..].starts_with(lead) { s[..to].clone() } else { s.clone() }
+}
+
+/// True when the model should use the OpenAI Responses API.
+///
+/// The Responses API is backwards-compatible with all OpenAI reasoning
+/// models, so every `o`-series (`o1`, `o3`, `o4`, …), `gpt-5`, and `gpt-6` variant
+/// routes here. The matcher intentionally scans the full model identifier so
+/// hosted aliases like `databricks-gpt-5.4`, `goose-o3-mini`, or
+/// `headless-goose-o3-mini` work without provider-specific normalization.
+pub fn is_openai_responses_model(model_name: str) -> bool {
+    let name = model_name.ascii_lower_str()
+    let b = std.bytes.of_str(name)
+    let n = b.len()
+    for i in 0..n {
+        if i > 0 && b[i - 1] != '-' && b[i - 1] != '/' { continue }
+        if b[i] == 'o' {
+            let to = name.skip_bytes(i + 1, { c => std.text.is_ascii_digit(c) })
+            if to > i + 1 && (to == n || b[to] == '-') { return true }
+        }
+        let rest = name[i..]
+        if rest.starts_with("gpt-5") || rest.starts_with("gpt-6") {
+            if i + 5 == n || b[i + 5] == '-' || b[i + 5] == '.' { return true }
+        }
+    }
+    false
+}
+
+/// Extract an explicit reasoning-effort suffix from a model name.
+///
+/// Returns `(base_model_name, Some(effort))` when the user appended a
+/// recognised suffix like `-high` or `-xhigh`, e.g. `gpt-5.4-high` →
+/// `("gpt-5.4", Some("high"))`.
+///
+/// When no suffix is present the effort is `None` — callers should omit
+/// the `reasoning` field entirely so the API applies its own per-model
+/// default. This avoids hard-coding a default that may be invalid for
+/// certain models (e.g. `gpt-5-pro` only accepts `high`; older o-series
+/// models reject `none` and `xhigh`).
+pub fn extract_reasoning_effort(model_name: str) -> (str, Option<str>) {
+    if is_openai_responses_model(model_name) && !model_name.contains("\n") {
+        if base.rsplit_once(model_name, "-") is .Some((start, last)) {
+            let effort = last.ascii_lower_str()
+            if !start.is_empty() && ["none", "low", "medium", "high", "xhigh"].any({ e => e == effort }) {
+                return (start, .Some(effort))
+            }
+        }
+    }
+    (model_name.clone(), .None)
+}
+
+/// Returns whether an xAI Chat Completions model accepts `reasoning_effort`.
+pub fn supports_xai_reasoning_effort(model_name: str) -> bool {
+    let name = model_name.ascii_lower_str()
+    name.starts_with("grok-4.5") || name.starts_with("grok-4.3") || name.starts_with("grok-3-mini")
+}

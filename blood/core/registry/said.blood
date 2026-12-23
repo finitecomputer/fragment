@@ -1,0 +1,134 @@
+/// What the registry tells a person, in words (FIN-458): each invite
+/// waiting on an email of theirs as the `Notice` every client draws the
+/// same way, with its answers' routes (accepted, its answer names the
+/// fragment's page, which the client opens: `InviteAccepted::open`); each
+/// request for access to a fragment of theirs (FIN-502); and their seat,
+/// lapsed or ending by itself soon.
+namespace fragment.core.registry.said
+
+/// An invite waiting for their yes: `name`, a fragment shared to `edit` (else to
+/// view), titled `title` as it was sent, by `from` (the sharer's email, if
+/// anyone signs in as them now).
+pub fn invite(name: str, edit: bool, title: str, from: Option<str>) -> fragment.proto.notice.Notice {
+    let who = (from.clone() ?? "Someone")
+    fragment.proto.notice.Notice {
+        id: "invite:$name",
+        kind: "invite",
+        level: fragment.proto.notice.NoticeLevel.Info,
+        title: "$title",
+        text: .Some("$who invited you to ${if edit { "edit" } else { "view" }} it."),
+        detail: .None,
+        until: .None,
+        actions: [fragment.proto.notice.NoticeAction.post("Accept", "/api/invites/$name/accept", js.obj([])), fragment.proto.notice.NoticeAction.post("Decline", "/api/invites/$name/decline", js.obj([]))],
+        must_answer: false,
+        image: .None,
+        field: .None,
+        agent: .None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: .None,
+    }
+}
+
+/// A request for access to the fragment `name` (titled `title` as it was asked)
+/// waiting on its owner: who asked (`requester`, by their email `from`),
+/// and its answers. Sharing it is the owner's own invite to that email, at
+/// the role they pick (`POST /api/f/{fragment}/invites`), which also takes
+/// the request away; Dismiss takes it away alone (FIN-502).
+pub fn access_asked(name: str, requester: str, from: str, title: str) -> fragment.proto.notice.Notice {
+    fragment.proto.notice.Notice {
+        id: "asked:$name:$requester",
+        kind: "access_asked",
+        level: fragment.proto.notice.NoticeLevel.Info,
+        title: "$title",
+        text: .Some("$from asked for access to it."),
+        detail: .None,
+        until: .None,
+        actions: [
+            share(name, from, "Share as viewer", "viewer"),
+            share(name, from, "Share as editor", "editor"),
+            fragment.proto.notice.NoticeAction.post("Dismiss", "/api/access-requests/$name/dismiss", js.obj([("requester", shape.of(requester))])),
+        ],
+        must_answer: false,
+        image: .None,
+        field: .None,
+        agent: .None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: .None,
+    }
+}
+
+/// The owner's own invite of who asked, at `role`.
+priv fn share(name: str, from: str, label: str, role: str) -> fragment.proto.notice.NoticeAction {
+    fragment.proto.notice.NoticeAction.post(label, "/api/f/$name/invites", js.obj([("email", shape.of(from)), ("role", shape.of(role))])).grants()
+}
+
+/// Their seat lapsed: their agents stop, as Settings said it. Its admin
+/// may pay again where seats are sold (`pay_again`: a Checkout, its answer
+/// opening it); anyone else asks their org's admin.
+pub fn seat_lapsed(admin: bool, pay_again: bool) -> fragment.proto.notice.Notice {
+    let ask = if admin { "" } else { " Ask your org's admin to pay for it again." }
+    fragment.proto.notice.Notice {
+        id: "seat",
+        kind: "seat",
+        level: fragment.proto.notice.NoticeLevel.Warn,
+        title: "Your seat lapsed",
+        text: .Some("Your agents are stopped. Nothing of yours is gone.$ask"),
+        detail: .None,
+        until: .None,
+        actions: if pay_again { [fragment.proto.notice.NoticeAction.post("Pay again", "/api/billing/checkout", js.obj([]))] } else { [] },
+        must_answer: false,
+        image: .None,
+        field: .None,
+        agent: .None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: .None,
+    }
+}
+
+/// How long before a seat ends by itself it is told (Paul, 2026-11-09).
+pub const ENDING_TOLD_MS: i64 = 3 * 24 * 60 * 60 * 1000
+
+/// Why a seat ends by itself on a date: a Stripe trial.
+pub enum Ending {
+    /// A Stripe trial: a card on file keeps the seat, and this registry
+    /// does not know whether one is, so the words are true either way.
+    Trial,
+}
+
+/// A seat ending by itself at `at_ms`, told in its last
+/// `ENDING_TOLD_MS` (none before, nor once it ended: lapsed, it is
+/// `seat_lapsed`'s), with Payment and invoices (Stripe's portal, its
+/// answer opening it) for whoever pays for it (`portal`).
+pub fn seat_ends(ending: Ending, at_ms: i64, now_ms: i64, portal: bool) -> Option<fragment.proto.notice.Notice> {
+    if at_ms <= now_ms || at_ms - now_ms > ENDING_TOLD_MS {
+        return .None
+    }
+    let (title, text) = match ending {
+        .Trial => ("Your trial ends on ${fragment.core.notice.date(at_ms)}", "Your seat continues with a card on file; without one it lapses then. Nothing of yours is deleted."),
+    }
+    .Some(fragment.proto.notice.Notice {
+        id: "seat-ends",
+        kind: "seat_ends",
+        level: fragment.proto.notice.NoticeLevel.Info,
+        title,
+        text: .Some(text.clone()),
+        detail: .None,
+        until: .None,
+        actions: if portal { [fragment.proto.notice.NoticeAction.post("Payment and invoices", "/api/billing/portal", js.obj([]))] } else { [] },
+        must_answer: false,
+        image: .None,
+        field: .None,
+        agent: .None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: .None,
+    })
+}
+

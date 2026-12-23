@@ -1,0 +1,484 @@
+/// The operators' move of an agent's SimpleX link from its computer into a
+/// SimpleX connector of its person's own, on a door of its own (D4,
+/// FIN-731; docs/bridge.md, "SimpleX"): `POST /api/admin/people/{person}/
+/// simplex-move {agent, act}`, the admin Worker's alone, so it costs no
+/// fragment's isolate anything. Nothing for the person to do: their
+/// SimpleX app keeps the same contact, and the move carries the link's
+/// data (its databases), never a new link.
+///
+/// - `plan`: what `go` would do next, and whether it may; nothing changes.
+/// - `go`: its next steps, each recorded in its computer's object
+///   (`computer/simplex-moves`) before the next, so a `go` again goes on
+///   from where the last one stopped; each record names the step it moves
+///   on from, so two `go`s at once never both act on one (the first claims
+///   it, **making**, naming its connector before any connector is made, so
+///   a `go` or `back` after one that stopped finds it by that name):
+///   1. **made**: the connector, the person's own (made as Settings' Set
+///      up makes one, as the person: the platform makes a fragment for its
+///      person, a first, each logged as `simplex-move`), its door fenced
+///      until the link is given (`/door/expect`: no connect begins it as a
+///      new profile first, its setup page opened meanwhile included), its
+///      inbox's secret set; not yet bound;
+///   2. **imported**: its computer's link handed over (its core stopped for
+///      good there: `computer/simplex-hand`), the answer that door's first
+///      save, streamed into the door (`/door/import`, its SHA-256 checked
+///      as it is stored), then the agent's computer door closed. An import
+///      that fails (its copy damaged on its way each time it was asked)
+///      goes back at once: one end always runs the link;
+///   3. **bound**: the connector bound as the agent's door, as Settings
+///      binds one: only now does Settings show it, its door already
+///      holding the link, so a setup page opened then starts that door
+///      with its link, never a new one;
+///   4. **connecting**: the connector's `connect`, as the person: its door
+///      starts from that save;
+///   5. **done**: its door's runner linked, its connector told so (its
+///      `check`), and the person's old SimpleX chat archived (kept, its
+///      history searchable).
+///
+///   A person's SimpleX chat with their old agent, staged on their
+///   computer by finite.computer's move and never kept there, moves as
+///   staged (**offered** once bound): never kept on their behalf, its
+///   connector's setup page asks them to keep it or start a new chat.
+/// - `back`: the way back from wherever it stopped: its door's newest save
+///   (its planned stop saves last, once what it took reached its
+///   connector) placed on its computer, which takes its door key again and
+///   runs its core, carrying what its door took and had not sent; then the
+///   connector, once it has published what its door delivered, unbound (its
+///   door ends) and archived, its history kept; the old chat unarchived;
+///   the record forgotten. A door that was given the link and holds
+///   nothing now (its person unlinked it, so it ended) has no way back:
+///   refused, its computer's old copy never run again.
+///
+/// Refused with its reason, nothing changed: an agent not on the person's
+/// computer, a link not bound, a deployment that runs no doors; its
+/// computer's bridge refuses a link busy (its agent working in that chat,
+/// files or messages on their way) or one too large for a door's save.
+namespace fragment.cell.simplex_move
+
+/// The connector's template, its inbox's secret and that secret's host
+/// (templates/simplex `fragment.json`, its README).
+priv const TEMPLATE: str = fragment.core.door.SIMPLEX
+priv const SECRET: str = "SIMPLEX_DOOR_SECRET"
+priv const DOOR_HOST: str = "door.fragment.internal"
+/// A handover's and a way back's asks, a copy found damaged on its way
+/// (FIN-775) asked for again (`hand_over`, `back`).
+priv const HAND_ASKS: u32 = 3
+
+pub fn simplex_move(env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url, by: str, person: str, bytes: [u8]) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.npub.is_identity(person) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no person $person")
+    }
+    let asked: std.json.Value = fragment.cell.orgs.body(bytes)?
+    let agent = "${(js.at(asked, "agent").as_str().filter({ a => fragment.proto.valid_fragment_name(a) }) ?? fail fragment.cell.error.CellError.invalid("name its agent"))}"
+    let m = Move { env, cfg: cfg.clone(), url: url.clone(), by: by.clone(), person: fragment.cell.routed.Signed.new(fragment.proto.Identity { id: person.clone(), kind: fragment.proto.IdentityKind.Person, owner: .None, held: .None }, .None), computer: fragment.core.computer.which.default_computer_of(person), agent }
+    match (js.at(asked, "act").as_str() ?? "") {
+        "plan" => m.plan()?,
+        "go" => m.go()?,
+        "back" => m.back()?,
+        _ => fail fragment.cell.error.CellError.invalid("act: plan, go or back"),
+    }
+}
+
+priv struct Move {
+    priv env: worker.Env,
+    priv cfg: fragment.cell.config.Config,
+    priv url: std.url.Url,
+    priv by: str,
+    priv person: fragment.cell.routed.Signed,
+    priv computer: str,
+    priv agent: str,
+}
+
+/// An agent fragment's label (`juniper--k3x9`: `juniper`).
+priv fn label_of(agent: str) -> str {
+    fragment.proto.split_fragment_name(agent).map_or(agent.clone(), { move pair => let (label, _) = pair; label })
+}
+
+/// A record's string field, or "".
+priv fn text(v: std.json.Value, k: str) -> str {
+    (js.at(v, k).as_str() ?? "")
+}
+
+/// A header an answer carries, or "".
+priv fn head(r: worker.Response, k: str) -> str needs { worker.Host } {
+    base.flat((try r.headers().get(k)).ok()) ?? ""
+}
+
+/// An answer's body as it streams, if it has one.
+priv fn streamed(r: worker.Response) -> Option<worker.ReadableStream> {
+    if r.body() is .Stream(s) { .Some(s.clone()) } else { .None }
+}
+
+/// Its computer's call on its record (`computer::calls::SimplexMoves`).
+priv fn Move.moves(me: Move, op: str, from: Option<str>, claim: Option<str>, record: Option<std.json.Value>) -> fragment.cell.computer.calls.SimplexMoves {
+    fragment.cell.computer.calls.SimplexMoves { op: "$op", agent: me.agent.clone(), from: from.clone(), claim: claim.clone(), record: record.clone() }
+}
+
+/// Its record and its computer's word on its link (`computer/simplex-moves`).
+priv fn Move.read(me: Move) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.computer.call<std.json.Value, fragment.cell.computer.calls.SimplexMoves>(me.env, me.computer, me.moves("read", .None, .None, .None))?
+}
+
+/// One of its person's fragments archived (`on`) or not, as Settings does.
+priv fn Move.archived(me: Move, frag: str, on: bool) -> fragment.cell.error.Nothing needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.principal.ask<fragment.cell.error.Nothing, fragment.cell.principal.calls.SetOwn>(me.env, me.person.identity.id, fragment.cell.principal.calls.SetOwn { fragment: frag.clone(), own: fragment.cell.principal.calls.Own.Archived, on })?
+
+}
+
+/// Its record moved on from step `from` ("" for none), refused when
+/// another `go` moved it on first, or, naming `claim`, when it is no
+/// longer this `go`'s claim.
+priv fn Move.set(me: Move, from: str, claim: Option<str>, move record: std.json.Value) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.computer.call<std.json.Value, fragment.cell.computer.calls.SimplexMoves>(me.env, me.computer, me.moves("set", .Some(from.clone()), claim, .Some(record)))?
+}
+
+priv fn Move.note(me: Move, move detail: str) -> fragment.cell.error.Nothing needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.ask_registry<fragment.cell.error.Nothing, fragment.cell.registry.admin.Note>(me.env, fragment.cell.registry.admin.Note { by: "${me.by}", action: "simplex-move", target: me.person.identity.id.clone(), detail, request: .None })?
+
+}
+
+/// The person's own request of fragment `name` (`inner`, as the router
+/// hands it on), signed as them: Settings' own calls, made for them.
+priv fn Move.as_person(me: Move, name: str, method: worker.Method, inner: str, body: Option<std.json.Value>) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let bare = worker.Request.new(me.url.text, method) catch { e => fail e.cell() }
+    let routed = fragment.cell.routed.Routed { name: name.clone(), url: me.url.clone(), signed: .Some(me.person.clone()), credential: .None }
+    let sent = match body { .Some(b) => std.bytes.of_str(shape.text(b)), .None => Vec<u8>.new() }
+    let r = fragment.cell.forward(me.env, bare, fragment.cell.bytes_body(sent), fragment.cell.Forward { routed, inner: inner.clone(), extra: [] })?
+    answer(mut r, "$name $inner")?
+}
+
+/// Its door's state (cell/door.mjs `/door/state`): `doors`, whether the
+/// deployment runs them; `runner`, its runner's own while it runs.
+priv fn Move.door_state(me: Move, door: str) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let r = fragment.cell.routed.send(me.env, "SIMPLEX_DOOR", door, fragment.cell.routed.internal_request("door/state", "{}")?)?
+    answer(mut r, "its door's state")?
+}
+
+/// What it is and what blocks it; the CLI words its next step from
+/// its record's (cli/src/main.rs `simplex_next`).
+priv fn Move.plan(me: Move) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let read = me.read()?
+    js.obj([
+        ("agent", shape.of(me.agent)),
+        ("computer", shape.of(me.computer)),
+        ("awake", shape.of(js.at(read, "awake"))),
+        ("link", shape.of(js.at(js.at(read, "link"), "said"))),
+        ("record", shape.of(js.at(read, "record"))),
+        ("blocked", shape.of(me.blocked(read))),
+    ])
+}
+
+/// Why a move that has not begun may not: its computer asleep (an
+/// always-on one wakes by itself), or its link not one its computer
+/// holds bound (its plan shows the link as its computer says it).
+priv fn Move.blocked(me: Move, read: std.json.Value) -> Option<str> {
+    if !js.at(read, "record").is_null() {
+        return .None
+    }
+    if js.at(read, "awake") != shape.of(true) {
+        return .Some("its computer is asleep: ask again once it wakes")
+    }
+    let said = js.at(js.at(read, "link"), "said")
+    let movable = js.at(said, "phase") == js.text("linked") || (js.at(said, "phase") == js.text("off") && js.at(said, "staged") == shape.of(true))
+    base.then(js.at(js.at(read, "link"), "status") != shape.of(200i64) || !movable, { => "no SimpleX link or staged chat to move" })
+}
+
+priv fn Move.go(me: Move) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let read = me.read()?
+    if js.at(read, "record").is_null() {
+        if me.blocked(read) is .Some(why) {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, why)
+        }
+        // claimed first, by a claim of its own (a `go` beside it finds it
+        // claimed), its connector named in the same write before anything
+        // makes it: whatever stops it, `make` and `back` find it by that name
+        let label = fragment.core.door.connector_label(label_of(me.agent), TEMPLATE, fragment.proto.label_room(me.cfg.host_label_suffix()))
+        let name = fragment.proto.fragment_name(label, fragment.cell.js.random_3())
+        let claim = std.enc.hex_str(fragment.cell.js.random_bytes(8))
+        js.put(mut read, "record", me.set("", .None, js.obj([("step", js.text("making")), ("claim", shape.of(claim)), ("connector", shape.of(name))]))?)
+    }
+    let rec = js.at(read, "record").clone()
+    if text(rec, "step") == "making" {
+        rec = me.make(rec)?
+    }
+    // one failure handler (Rule B): from its handover until its door is
+    // connected, any failure but another `go`'s moving it on goes back,
+    // unless its computer's own moved mark is read and stands not (its
+    // core never stopped). A mark unread is not known: the way back is
+    // tried, and if it fails too, it says to ask `--back` again (Codex's
+    // round on 6f714bbde).
+    rec = match (try me.onward(rec)) {
+        .Err(e) => if !e.message().contains(fragment.cell.computer.MOVED_ON) && me.moved_or_unread() { fail me.went_back(e) } else { fail e },
+        .Ok(rec) => rec,
+    }
+    if text(rec, "step") == "connecting" {
+        // its connect over (held: given up), read before its door, which
+        // then never started (refused, or its job failed): its link runs
+        // at neither end, so it goes back (Codex's round on b898dcf13
+        // and its fix-check)
+        let over = !me.unfinished(text(rec, "connector"), "connect", ["queued", "running", "blocked"])?
+        let state = me.door_state(text(rec, "door"))?
+        if js.at(js.at(state, "runner"), "phase") != js.text("linked") {
+            if over && js.at(js.at(state, "door"), "started").as_i64() == .Some(0) {
+                fail me.went_back(fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "its connect ended unstarted"))
+            }
+            return js.obj([("agent", shape.of(me.agent)), ("record", shape.of(rec))])
+        }
+        // its connector told whom its door is linked to, as its page asks
+        let connector = "${text(rec, "connector")}"
+        me.as_person(connector, worker.Method.Post, "/api/ops/check", .Some(js.obj([("id", js.text("simplex-move-check")), ("input", js.obj([]))])))?
+        if js.at(rec, "chat").as_str() is .Some(chat) {
+            me.archived(chat, true)?
+        }
+        rec = me.set("connecting", .None, js.obj([("step", js.text("done"))]))?
+        me.note("${me.agent} moved into $connector; ${(js.at(rec, "chat").as_str() ?? "no old chat")} archived")?
+    }
+    js.obj([("agent", shape.of(me.agent)), ("record", shape.of(rec))])
+}
+
+/// Whether its computer's own moved mark stands, or could not be read.
+priv fn Move.moved_or_unread(me: Move) -> bool needs { worker.Host } {
+    match (try me.read()) {
+        .Ok(r) => js.at(js.at(r, "record"), "moved") == js.yes(true),
+        .Err(_) => true,
+    }
+}
+
+/// Its link handed over and imported, its connector bound, then its
+/// door connected (a staged chat offered instead, waiting for its
+/// person's word).
+priv fn Move.onward(me: Move, move rec: std.json.Value) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if text(rec, "step") == "made" {
+        rec = me.hand_over(rec)?
+    }
+    if text(rec, "step") == "imported" {
+        rec = me.bind(rec)?
+    }
+    if text(rec, "step") == "bound" {
+        // its SimpleX name its title, as Settings connects one and as its
+        // computer named it, so its person's app shows no new name
+        let status = me.as_person(me.agent, worker.Method.Get, "/api/status", .None)?
+        let title = (js.at(status, "title").as_str().map({ move x => base.trim(x) }).filter({ t => !t.is_empty() }) ?? label_of(me.agent))
+        let name: str = base.first_chars(title, 64)
+        me.as_person(text(rec, "connector"), worker.Method.Post, "/api/ops/connect", .Some(js.obj([("id", js.text("simplex-move-connect")), ("input", js.obj([("name", shape.of(name))]))])))?
+        rec = me.set("bound", .None, js.obj([("step", js.text("connecting"))]))?
+    }
+    rec
+}
+
+/// Its connector, by the name its record holds: made as the person's
+/// own from the SimpleX template (made already, by a `go` that stopped
+/// or lost its answer: refused, never a second, until `--back` archives
+/// it), on a deployment whose doors run, its inbox's secret set. Bound
+/// only once its door holds the link (`bind`).
+priv fn Move.make(me: Move, rec: std.json.Value) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let name = text(rec, "connector")
+    let create = fragment.proto.CreateFragment { name: name.clone(), label: .None, visibility: .None, template: .Some(TEMPLATE.clone()), title: .None, agent: .None }
+    let made = fragment.cell.create_fragment(me.env, me.cfg, me.url, create, me.person.clone())?
+    // made already (its name taken: by a `go` that stopped, or lost its
+    // answer): refused, `already_exists`, never a second (the CLI says
+    // `--back` first)
+    let made = answer(mut made, "its connector's making")?
+    let door = (fragment.core.door.door_id(name, text(made, "npub")) ?? fail fragment.cell.error.CellError.host("$name names no door"))
+    // its door fenced from now until the link is given (cell/door.mjs
+    // `EXPECTING`): its setup page, opened meanwhile, starts no new
+    // profile. Refused (a deployment that runs no doors), its
+    // connector is archived, nothing moved.
+    let expected = fragment.cell.routed.send(me.env, "SIMPLEX_DOOR", door, fragment.cell.routed.internal_request("door/expect", "${shape.text(js.obj([("door", shape.of(door))]))}")?)?
+    if (try answer(mut expected, "its door's fence")) is .Err(e) {
+        me.archived(name, true)?
+        me.forget()?
+        fail e
+    }
+    let secret = std.enc.hex_str(fragment.cell.js.random_bytes(32))
+    me.as_person(name, worker.Method.Put, "/api/secrets/$SECRET", .Some(js.obj([("value", shape.of(secret)), ("hosts", js.list([shape.of(DOOR_HOST)]))])))?
+    let rec = match (try me.set("making", .Some(text(rec, "claim")), js.obj([("door", shape.of(door)), ("step", js.text("made"))]))) {
+        .Ok(rec) => rec.clone(),
+        // its claim let go meanwhile (a `back`): the connector it made
+        // is no one's move, archived as `back` leaves one
+        .Err(e) if e.code == fragment.proto.ErrorCode.Conflict => {
+            me.archived(name, true)?
+            fail e.clone()
+        }
+        .Err(e) => fail e.clone(),
+    }
+    me.note("made $name for ${me.agent}")?
+    rec
+}
+
+/// Its connector bound as the agent's door, as its person would bind it
+/// in Settings, once its door holds the link: the same asked again. A
+/// staged chat is then offered on its setup page.
+priv fn Move.bind(me: Move, rec: std.json.Value) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let connector = text(rec, "connector")
+    me.as_person(connector, worker.Method.Post, "/api/door", .Some(js.obj([("act", js.text("link")), ("agent", shape.of(me.agent))])))?
+    me.set("imported", .None, js.obj([("step", shape.of(if js.at(rec, "staged") == shape.of(true) { "offered" } else { "bound" }))]))?
+}
+
+/// Its computer's link handed over and its save given to its door, then
+/// the agent's computer door closed: what its computer signs relays no
+/// one now. A failure goes back once its core may have stopped (`go`).
+priv fn Move.hand_over(me: Move, rec: std.json.Value) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // its save, streamed out of its computer's container into its door,
+    // whose bucket checks its SHA-256 as it stores it: a copy damaged on
+    // its way (FIN-775, seen on Cloudflare) is kept by no one, and asked
+    // for again (its computer answers its handover's ticket again with
+    // the same save), at most `HAND_ASKS` times
+    let asks: u32 = 0
+    let (sha, length, staged) = loop {
+        asks += 1
+        let save = me.hand("handover", .None, false, "")?
+        let (sha, length, staged) = (head(save, "x-door-sha256"), head(save, "x-door-length"), head(save, "x-simplex-staged") == "1")
+        let body = streamed(save)
+        let headers = [("x-fragment-door", text(rec, "door")), ("x-door-agent", label_of(me.agent)), ("x-door-sha256", sha.clone()), ("x-door-length", length.clone()), ("x-door-staged", if staged { "1" } else { "0" })]
+        let put = match (try fragment.cell.routed.send(me.env, "SIMPLEX_DOOR", text(rec, "door"), fragment.cell.routed.internal_stream("door/import", worker.Method.Put, headers, body)?)) {
+            .Ok(put) => try answer(mut put, "its door's import"),
+            .Err(e) => Result<std.json.Value, fragment.cell.error.CellError>.Err(e),
+        }
+        match put {
+            .Err(e) if e.message().contains(" 422 not_its_sha:") && asks < HAND_ASKS => continue,
+            .Err(e) => fail e,
+            .Ok(_) => break (sha, length, staged),
+        }
+    }
+    fragment.cell.fragment.ask(me.env, me.agent, "computer/simplex-move", js.obj([("computer", shape.of(me.computer)), ("act", js.text("closed"))]))?
+    me.note("${me.agent} handed over to ${text(rec, "connector")} ($sha, $length B, staged $staged)")?
+    // a staged chat waits for its person's word once bound, never
+    // connected for them
+    me.set("made", .None, js.obj([("step", js.text("imported")), ("staged", shape.of(staged))]))?
+}
+
+/// The one way out of a handover that failed after its core may have
+/// stopped: the way back (`back`: its door fenced, its computer given
+/// the save its door took, or told to run its own copy again, both its
+/// marks, its bridge's and its computer's, let go), then `e`, and
+/// whether it went back.
+priv fn Move.went_back(me: Move, e: fragment.cell.error.CellError) -> fragment.cell.error.CellError needs { worker.Host } {
+    let back = ((try me.back()).err().map({ move b => "its way back failed too (${b.message()}): ask `--back` again" }) ?? "went back to its computer")
+    fragment.cell.error.CellError.new(e.code, "${e.message()}; $back")
+}
+
+/// Its computer's half (`computer/simplex-hand`): a handover, or the
+/// way back with its door's save (`save`, `behind`).
+priv fn Move.hand(me: Move, act: str, save: Option<worker.ReadableStream>, behind: bool, sha: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let headers = [("x-door-act", act.clone()), ("x-door-agent", me.agent.clone()), ("x-door-behind", if behind { "1" } else { "0" }), ("x-door-sha256", sha.clone())]
+    let hand = base.cut_start(fragment.cell.computer.calls.SIMPLEX_HAND, "/")
+    let r = fragment.cell.routed.send(me.env, "COMPUTER", me.computer, fragment.cell.routed.internal_stream(hand, worker.Method.Post, headers, save)?)?
+    if r.status_code() != 200 {
+        answer(mut r, act)?
+    }
+    r
+}
+
+priv fn Move.forget(me: Move) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.computer.call<std.json.Value, fragment.cell.computer.calls.SimplexMoves>(me.env, me.computer, me.moves("forget", .None, .None, .None))?
+}
+
+priv fn Move.back(me: Move) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let read = me.read()?
+    let rec = js.at(read, "record").clone()
+    if rec.is_null() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "${me.agent} has no move to go back from")
+    }
+    // its computer runs SimpleX only awake and always on (its own word,
+    // never its bridge's, which reads it a minute late): else its door
+    // keeps the link, never stopped for nothing (Codex's round on
+    // 8cacd32d1; the hosted check on 8c0ad40ec)
+    if js.at(rec, "moved") == shape.of(true) && (js.at(read, "awake") != shape.of(true) || js.at(read, "alwaysOn") != shape.of(true)) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "make its computer awake and always on, then `--back` again")
+    }
+    // its door stops, saving last, and hands its newest save back, with
+    // its SHA-256; a copy its computer finds damaged on its way (seen
+    // once on Cloudflare) changed nothing there, and is asked for again
+    // (the door answers the same save), at most `HAND_ASKS` times
+    for asks in 1..=HAND_ASKS {
+        if js.at(rec, "moved") != shape.of(true) {
+            break
+        }
+        let door = text(rec, "door")
+        let held = fragment.cell.routed.send(me.env, "SIMPLEX_DOOR", door, fragment.cell.routed.internal_request("door/handback", "${shape.text(js.obj([("door", shape.of(door))]))}")?)?
+        let (save, behind, sha): (Option<worker.ReadableStream>, bool, str) = match held.status_code() {
+            // its save, whatever it is, the one it was given too (its
+            // computer may have gone back to an older save since): the
+            // bridge places a link's, and keeps a staged chat its door
+            // never kept staged as it was
+            200 => (streamed(held), head(held, "x-door-behind") == "1", head(held, "x-door-sha256")),
+            // none: a door never given the link, its computer's copy
+            // the link still; one given it that holds nothing now ended
+            // with it (its person unlinked it): no way back, its
+            // computer's old copy never run again
+            204 if (text(rec, "step") is "making" | "made") => (.None, false, ""),
+            204 => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "$door was unlinked: there is no way back"),
+            _ => fail ((try answer(mut held, "its door's way back")).err() ?? fragment.cell.error.CellError.host("its door's way back")),
+        }
+        match (try me.hand("back", save, behind, sha)) {
+            .Err(e) if e.message().contains(" 422 damaged:") && asks < HAND_ASKS => continue,
+            .Err(e) => fail e,
+            .Ok(_) => break,
+        }
+    }
+    // its computer runs its link: its old chat unarchived, again on a
+    // `back` asked again after this failed, its computer's mark let go
+    // already (Codex's round on 6e6b1e955)
+    if js.at(rec, "chat").as_str() is .Some(chat) {
+        me.archived(chat, false)?
+    }
+    // its connector kept, never deleted (the name its record holds may
+    // be one a `go` beside this one is making, or another of its
+    // person's), its chat's history with it: unbound (its door ends)
+    // once it has taken what its door delivered, and archived
+    let archived = Option<str>.None
+    if js.at(rec, "connector").as_str() is .Some(connector) {
+        match (try me.unfinished(connector, "intake", ["queued", "running", "held", "blocked"])) {
+            // never made (its `go` stopped first), or deleted since:
+            // nothing to unbind or archive. That typed answer alone
+            // (`answer`): any other refusal is asked again
+            .Err(e) if e.code == fragment.proto.ErrorCode.NotFound && e.message() == fragment.proto.NOT_CREATED => {}
+            .Err(e) => fail e,
+            .Ok(true) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "$connector has messages not yet published: ask again"),
+            .Ok(false) => {
+                me.as_person(connector, worker.Method.Post, "/api/door", .Some(js.obj([("act", js.text("unlink"))])))?
+                me.archived(connector, true)?
+                archived = .Some(connector)
+            }
+        }
+    }
+    me.forget()?
+    me.note("${me.agent} went back to its computer; ${(archived ?? "no connector")} archived")?
+    js.obj([("agent", shape.of(me.agent)), ("back", js.yes(true)), ("connector", shape.of(archived))])
+}
+
+/// Whether `connector` has a run of `op` in one of the `live` statuses:
+/// for its `intake`, one that has not published what its door
+/// delivered (queued or under way, held for a replay, or blocked),
+/// whose file its door must keep until it is replayed or let go.
+priv fn Move.unfinished(me: Move, connector: str, op: str, live: [str]) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // its op's runs counted by status, every one of them (never a
+    // page: one held behind many newer is counted), in one read, so a
+    // run replayed meanwhile is seen in one status or another
+    let url = base.with_query(me.url, .Some("op=$op&limit=1"))
+    let bare = worker.Request.new(url.text, worker.Method.Get) catch { e => fail e.cell() }
+    let routed = fragment.cell.routed.Routed { name: connector.clone(), url, signed: .Some(me.person.clone()), credential: .None }
+    let r = fragment.cell.forward(me.env, bare, .None, fragment.cell.Forward { routed, inner: "/api/runs", extra: [] })?
+    let runs = answer(mut r, "$connector's runs")?
+    live.any({ s => (js.at(js.at(runs, "counts"), s).as_u64() ?? 0) > 0 })
+}
+
+/// An answer's JSON, or its refusal as the platform's error: its code and
+/// message, `what` saying whose.
+priv fn answer(mut r: worker.Response, what: str) -> std.json.Value needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let status = r.status_code()
+    let text = (r.text() ?? std.Default.default())
+    if (status >= 200 && status < 300) {
+        return js.parse(text) catch { e => fail fragment.cell.error.CellError.host("$what: ${js.says(e)}") }
+    }
+    let body: std.json.Value = (js.parse(text) ?? std.json.Value.Null)
+    let (said, message) = ((js.at(body, "error").as_str() ?? ""), (js.at(body, "message").as_str() ?? text))
+    // a fragment never made, or deleted: that typed answer alone, said as
+    // the platform says it (`back` reads it so)
+    if fragment.core.door.never_made(status, said, message) {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, fragment.proto.NOT_CREATED)
+    }
+    let code = ((try fragment.cell.json_text<fragment.proto.ErrorCode>("${base.quoted(said)}")).ok() ?? if status == 409 { fragment.proto.ErrorCode.Conflict } else { fragment.proto.ErrorCode.UpstreamFailed })
+    fail fragment.cell.error.CellError.new(code, "$what: $status $said: $message")
+}

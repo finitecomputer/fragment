@@ -1,0 +1,149 @@
+/// An image's share of a computer's disk (docs/computers.md, "An image's
+/// share of the disk"): its files written to a fresh computer's disk (btrfs
+/// with zstd, the size a computer's `df` reads), as a computer's restore
+/// finds it, held to the budget every computer's room counts
+/// (`fragment_core::computer::IMAGE_DISK_MAX`). The one measure: a push of
+/// an image is refused past it before anything deploys it (image.rs,
+/// preview.rs), and images/'s Docker lane holds the Hermes image to it
+/// (`the_hermes_image_fits_its_disk_budget`) through `cargo xtask image
+/// disk`. Raising the budget is Paul's word, recorded beside it.
+namespace fragment.xtask.image.disk
+
+/// The image a disk's share is measured with: Alpine, pinned, with
+/// btrfs-progs added as it runs.
+priv const HELPER: str = "alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
+
+/// A computer's disk as its `df` reads it: `DISK_MB` megabytes, in whole
+/// 4 KiB blocks (20,000,002,048 bytes, production's).
+pub fn disk_bytes() -> u64 {
+    nums.div_ceil(fragment.core.price.instance.DISK_MB.to_u64() * 1_000_000, 4096) * 4096
+}
+
+/// What runs in the helper, the image's files on its standard input: a
+/// fresh computer's disk on a loop device of its own (its node made when
+/// the host has none yet), the files written to it, and its `stat -f`. Its
+/// filesystem is made on the device, once attached, and mounted as btrfs by
+/// name: a runner whose kernel has not loaded btrfs (GitHub's ubuntu-26.04,
+/// `ubuntu-latest`) loads it as `mkfs.btrfs` opens `/dev/btrfs-control` for
+/// the device, where made on the file it never did, and BusyBox's `mount`,
+/// guessing among the kernel's loaded filesystems, failed "Invalid argument"
+/// (master run 44919840464; scratch runs 44924957637, 44925063145). It
+/// traces each step on its stderr (`set -x`), so a measure that fails says
+/// which step it stopped at, and reads its input to its end, so a `tar` that
+/// stops at its archive's end marker leaves `docker export` no pipe closed
+/// under it (master run 44919840464: the export died of SIGPIPE). Its
+/// loop device is let go however it ends (`trap`, each step whatever the
+/// one before did: `set -e` would end it at an `umount` of no mount), so a
+/// measure that fails leaks none on the host (Codex on #1422).
+priv fn script(disk: u64) -> str {
+    "set -ex; apk add --no-cache btrfs-progs > /dev/null; truncate -s $disk /disk.img; dev=$(losetup -f); [ -e \"$$dev\" ] || mknod \"$$dev\" b 7 \"$${dev#/dev/loop}\"; losetup \"$$dev\" /disk.img; trap 'umount /m 2> /dev/null || :; losetup -d \"$$dev\" 2> /dev/null || :' EXIT; mkfs.btrfs -q -f \"$$dev\" > /dev/null; mkdir -p /m; mount -t btrfs -o compress=zstd:3 \"$$dev\" /m; mkdir -p /m/image /m/data; tar -x -C /m/image -f -; cat > /dev/null; sync; btrfs filesystem sync /m > /dev/null; stat -f -c '%b %a %S' /m"
+}
+
+/// The bytes used, from `stat -f -c '%b %a %S'`: blocks, those available,
+/// and their size.
+priv fn used(stat: str) -> u64 fails { base.Oops } {
+    let n: Vec<u64> = []
+    for w in base.words(stat) {
+        n.push(std.num.parse_u64(w) ?? fail base.oops("stat -f said ${base.quoted(stat)}"))
+    }
+    if n.len() != 3 || n[1] > n[0] { fail base.oops("stat -f said ${base.quoted(stat)}") }
+    nums.scaled(n[0] - n[1], n[2], 1) ?? fail base.oops("stat -f said ${base.quoted(stat)}")
+}
+
+/// The platforms an image is measured for: Cloudflare's, which a push
+/// measures, and a self-hosted box's on Apple silicon, which images/'s
+/// arm64 Docker lane measures (`--platform`).
+pub const PLATFORMS: [str; 2] = ["linux/amd64", "linux/arm64"]
+pub const CLOUDFLARE: str = "linux/amd64"
+
+/// `reference`'s share of a fresh computer's disk, in bytes, as built for
+/// `platform`: Docker's export of a container made of it (pulled if it is
+/// not here) written to the disk (`script`). An export or a measure that
+/// fails is an error.
+pub fn share(reference: str, platform: str) -> u64 needs { task.All } fails { base.Oops } {
+    if !(seq.has(PLATFORMS, platform)) { fail base.oops("a platform is one of ${sh.quoted_all(PLATFORMS)}, not ${base.quoted(platform)}") }
+    let created = sh.output(proc.Command.new("docker").args(["create", "--platform", platform.clone(), reference.clone()])) catch { e => fail base.within(e, "could not start docker create (is Docker running?)") }
+    if !(created.status.success()) { fail base.oops("docker create $reference: ${said(created)}") }
+    let id = "${base.trim(sh.text(created.stdout))}"
+    let measured = try measure(reference, id)
+    let _ = try sh.output(proc.Command.new("docker").args(["rm", id]))
+    measured?
+}
+
+/// `docker export` of the container into the helper, and what it said.
+priv fn measure(reference: str, id: str) -> u64 needs { task.All } fails { base.Oops } {
+    let (from, to) = proc.pipe() catch { e => fail base.within(e, "could not make a pipe") }
+    let export = proc.Command.new("docker").args(["export", id.clone()]).stdout(.To { fd: to }).spawn() catch { e => {
+        proc.shut(to)
+        proc.shut(from)
+        fail base.within(e, "could not start docker export")
+    } }
+    proc.shut(to)
+    let ran = try sh.output(proc.Command.new("docker").args(["run", "--rm", "-i", "--privileged", HELPER, "sh", "-c", script(disk_bytes())]).stdin(.To { fd: from }))
+    proc.shut(from)
+    let exported = export.wait() catch { e => fail base.within(e, "could not wait for docker export") }
+    let out = match ran {
+        .Ok(out) => out.clone(),
+        .Err(e) => fail base.within(e, "could not start docker run"),
+    }
+    judged(reference, if out.status.success() { .None } else { .Some("${tail(said(out))} (${out.status})") }, if exported.success() { .None } else { .Some("$exported") })?
+    used(sh.text(out.stdout))?
+}
+
+priv fn said(o: proc.Output) -> str {
+    base.trim(sh.text(o.stderr))
+}
+
+/// A measure's verdict from its two processes: the helper's own failure
+/// first, its stderr's tail (where it stopped), whatever the export did,
+/// since an export the helper stopped reading dies of SIGPIPE, which says
+/// nothing of why (master run 44919840464 said only that); then an export
+/// that failed under a helper that answered. Each is why it failed, or none.
+priv fn judged(reference: str, helper: Option<str>, export: Option<str>) fails { base.Oops } {
+    if helper is .Some(why) {
+        let and = match export { .Some(e) => "; its export then $e", .None => "" }
+        fail base.oops("the disk's measure of $reference failed: $why$and")
+    }
+    if export is .Some(e) {
+        fail base.oops("docker export of $reference failed ($e) though its measure answered: its share is not measured")
+    }
+
+}
+
+/// The last `TAIL_BYTES` of a stderr, cut at a character: where it stopped.
+priv fn tail(text: str) -> str {
+    let at = if text.len() > TAIL_BYTES { text.len() - TAIL_BYTES } else { 0 }
+    while !text.is_char_boundary(at) {
+        at += 1
+    }
+    text[at..].clone()
+}
+priv const TAIL_BYTES: u64 = 2000
+
+/// What a measure says of itself.
+priv fn line(share: u64, budget: u64, disk: u64) -> str {
+    let remaining = if budget >= share { "${budget - share}" } else { "-${share - budget}" }
+    "image disk: $share bytes of a fresh computer's $disk-byte disk (${base.fixed(share.to_f64() / 1e9, 2)} GB; budget $budget bytes, IMAGE_DISK_MAX; remaining bytes: $remaining)"
+}
+
+/// Holds `reference`, as built for `platform`, to the budget: its share,
+/// or an error past it.
+pub fn check(reference: str, platform: str) -> u64 needs { task.All } fails { base.Oops } {
+    let (budget, disk) = (fragment.core.computer.disk.IMAGE_DISK_MAX, disk_bytes())
+    let share = share(reference, platform)?
+    os.line(line(share, budget, disk))
+    if !(share > 0 && share < disk) { fail base.oops("a measure of $reference: $share bytes") }
+    if !(share <= budget) { fail base.oops("$reference takes $share bytes of a fresh computer's disk, over its budget of $budget bytes (excess bytes: ${share - budget}; crates/core/src/computer/disk.rs, IMAGE_DISK_MAX): every computer's save must still restore beside it. Shrink the image, or ask Paul to raise the budget, recorded beside it") }
+    share
+}
+
+/// `cargo xtask image disk <reference> [--platform <platform>]`: the
+/// platform Cloudflare's unless named.
+pub fn run(args: [str]) needs { task.All } fails { base.Oops } {
+    let usage = "usage: cargo xtask image disk <reference> [--platform linux/amd64|linux/arm64]: its share of a fresh computer's disk, held to IMAGE_DISK_MAX"
+    let (reference, platform) = if args.len() == 1 { (args[0].clone(), CLOUDFLARE) }
+        else if args.len() == 3 && args[1] == "--platform" { (args[0].clone(), args[2].clone()) }
+        else { fail base.oops(usage) }
+    let _ = check(reference, platform)?
+}
+

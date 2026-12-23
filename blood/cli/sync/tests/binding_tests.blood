@@ -1,0 +1,132 @@
+/// A folder is bound to one fragment, on one host: its label, another world, a recreated one.
+namespace fragment.cli.sync.tests.binding
+
+priv fn journal(dir: str) -> std.json.Value needs { fcli.All } {
+    let bytes: Vec<u8> = base.sure(try files.read(fragment.cli.sync.journal.state_path(dir)), "the journal")
+    base.sure(try js.parse_bytes(bytes), "its JSON")
+}
+
+/// The folder's journal, naming its fragment `name`.
+priv fn named(dir: str, name: str) needs { fcli.All } {
+    let it = journal(dir)
+    js.put(mut it, "name", js.text(name))
+    base.sure(try files.write(fragment.cli.sync.journal.state_path(dir), js.bytes_of(it)), "the journal")
+}
+
+/// Goal: `fragment sync` (and `verify`) take a fragment's bare label,
+/// as every other subcommand does (`Client::fragment`): a folder synced
+/// as `t--k3x9` syncs as `t` (prod, 2026-11-02: `fragment sync
+/// workarounds` refused a folder bound to `workarounds--f3xz`). Valid:
+/// the label syncs the bound folder, and the journal still names it in
+/// full. Restart: a later run's client, its names unresolved, verifies
+/// it by the label. Invalid: another fragment's label, and a label of
+/// none, refuse before anything moves. Replay: a journal an earlier
+/// bare-label sync wrote (`"name": "t"`) syncs by either name, and is
+/// named in full after.
+test "a bare label syncs the folder its fragment is bound to" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("a.md", b"a".to_vec())])
+            mock.seed_repo("u--m4pq", [("u.md", b"u".to_vec())])
+            let dir = fragment.cli.sync.tests.tmpdir("bare-label")
+            let _ = fragment.cli.sync.pass.sync_once(fragment.cli.sync.tests.client_for(mock), "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            files.write(paths.join(dir, "b.md"), b"b")?
+            let report = fragment.cli.sync.pass.sync_once(fragment.cli.sync.tests.client_for(mock), "t", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert report.pushed == ["b.md"]
+            assert js.at(journal(dir), "name") == js.of("t--k3x9") // the journal names it in full
+            let checked = fragment.cli.sync.verify.verify(fragment.cli.sync.tests.client_for(mock), "t", dir)?
+            assert (checked.exit_code(), checked.conflicts.len()) == (0, 0) // {:?}
+
+            let packs = mock.commit_pack_count()
+            files.write(paths.join(dir, "c.md"), b"c")?
+            let other = base.refusal(try fragment.cli.sync.pass.sync_once(fragment.cli.sync.tests.client_for(mock), "u", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror)))
+            assert "$other".contains("synced to fragment 't--k3x9', not 'u--m4pq'") // {other}
+            let none = base.refusal(try fragment.cli.sync.pass.sync_once(fragment.cli.sync.tests.client_for(mock), "garden", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror)))
+            assert (none is .Host(e) && e.code == fragment.cli.api.Code.NotFound) // {none}
+            assert (try fragment.cli.sync.verify.verify(fragment.cli.sync.tests.client_for(mock), "u", dir)).is_err() // verify refuses another fragment's label too
+            assert mock.commit_pack_count() == packs // a refused name sends nothing
+            assert !files.exists(paths.join(dir, "u.md")) // nor pulls anything
+
+            for name in ["t--k3x9", "t"] {
+                named(dir, "t")
+                let _ = fragment.cli.sync.pass.sync_once(fragment.cli.sync.tests.client_for(mock), name, dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+                assert js.at(journal(dir), "name") == js.of("t--k3x9") // a bare journal synced as {name} is named in full after
+            }
+            named(dir, "u")
+            let err = base.refusal(try fragment.cli.sync.pass.sync_once(fragment.cli.sync.tests.client_for(mock), "t", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror)))
+            assert "$err".contains("synced to fragment 'u', not 't--k3x9'") // another label's journal still refuses: {err}
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}
+
+// ---- the world-change regressions (both found live in one day) ----
+
+test "journal bound to other world refuses" {
+    provide { fcli.Host } {
+        // a journal from a DIFFERENT world must refuse before mirroring
+        // that world over the folder. Two dimensions, two incidents:
+        // (a) different repo, same host — a recreated fragment
+        // (b) same repo name, different host — dev vs prod (repo ids
+        //     alone can't tell these apart when the service reports
+        //     name-form identities)
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [("old.txt", b"remote world".to_vec())])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            for (tag, journal) in [
+                (
+                    "other repo, same host",
+                    "{\"schemaVersion\":3,\"name\":\"t--k3x9\",\"host\":\"${mock.url}\",\"repo\":\"urn:some-other-repo\",\"files\":{}}",
+                ),
+                (
+                    "same repo, other host",
+                    r#"{"schemaVersion":3,"name":"t--k3x9","host":"https://fragment.club","repo":"t--k3x9","files":{}}"#,
+                ),
+            ] {
+                let dir = fragment.cli.sync.tests.tmpdir("world-mismatch")
+                files.write(paths.join(dir, "local.txt"), b"local world")?
+                files.create_dir_all(paths.join(dir, ".fragment"))?
+                files.write(paths.join(dir, ".fragment/state.json"), journal)?
+                let err = match (try fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))) {
+                    .Err(.Repo(msg)) => msg,
+                    _ => base.broken("$tag: expected a Repo error"),
+                }
+                assert err.contains("rebinds") // {tag}: error offers the remedy: {err}
+                // nothing touched: local intact, no commits sent
+                assert files.read(paths.join(dir, "local.txt"))? == b"local world" // {tag}
+                assert mock.commit_pack_count() == 0 // {tag}
+                let _ = try files.remove_dir_all(dir)
+            }
+        })
+    }
+}
+
+test "recreated remote world guard holds local files" {
+    provide { fcli.Host } {
+        // same repo identity, but the remote was reset (fresh seed, empty
+        // tree): the journal's files look remotely-deleted and the mirror
+        // would delete them locally — the guard must refuse instead
+        fragment.cli.mockcs.with({ mock =>
+            mock.seed_repo("t--k3x9", [])
+            let c = fragment.cli.sync.tests.client_for(mock)
+            let dir = fragment.cli.sync.tests.tmpdir("world-reset")
+            for i in 0..5 {
+                files.write(paths.join(dir, "f$i.txt"), std.bytes.of_str("content $i"))?
+            }
+            let _ = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))? // binds the journal
+            assert mock.refresh_count() == 1 // landing sync nudges the pin refresh
+            mock.seed_repo("t--k3x9", []) // server-side world reset, same repo id
+            let report = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror))?
+            assert report.mass_delete_guard.is_some() // 5 of 5 remotely-deleted must trip the guard
+            for i in 0..5 {
+                assert files.exists(paths.join(dir, "f$i.txt")) // f{i}.txt must survive the refusal
+            }
+            // the escape hatch applies it
+            let o = fragment.cli.sync.SyncOptions { apply_mass_delete: true, ..fragment.cli.sync.tests.opts(fragment.cli.sync.Mode.Mirror) }
+            let report = fragment.cli.sync.pass.sync_once(c, "t--k3x9", dir, o)?
+            assert report.mass_delete_guard.is_none()
+            assert report.deleted_local.len() + report.pushed.len() == 5 // re-seeded local files push back
+            let _ = try files.remove_dir_all(dir)
+        })
+    }
+}

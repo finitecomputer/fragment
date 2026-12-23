@@ -1,0 +1,468 @@
+namespace fragment.core.card.schedule
+
+/// Goal: a deploy is shot once, and its shot is the card. Method: want
+/// a live, begin its shot, land the image.
+test "a deploy is shot and becomes the card" {
+    let c = Cards.default()
+    assert c.next(fragment.core.card.testing.T0, fragment.core.card.testing.PACE) == Next.Idle // nothing deployed, nothing shot
+    assert (try c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0)) == .Ok(true)
+    assert c.due_at() == .Some(fragment.core.card.testing.T0)
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0)
+    assert s == Shot { live: fragment.core.card.testing.A.clone(), since: fragment.core.card.testing.T0, attempt: 1 }
+    assert c.next(fragment.core.card.testing.T0 + 1, fragment.core.card.testing.PACE) == Next.Idle // a try out is not begun again before its wait
+    assert (try c.landed(s, fragment.core.card.testing.image(1), fragment.core.card.testing.T0 + 2_000, fragment.core.card.testing.PACE)) == .Ok(Verdict.Kept)
+    assert c.card == .Some(Card { blob: fragment.core.card.testing.blob(1), size: 40_000, live: fragment.core.card.testing.A.clone(), attempt: 1, at_ms: fragment.core.card.testing.T0 + 2_000 })
+    assert (c.wanted.clone(), c.next(fragment.core.card.testing.T0 + 3_000, fragment.core.card.testing.PACE), c.due_at()) == (.None, Next.Idle, .None)
+}
+
+/// Goal: the newest live wins. Method: two deploys before any shot
+/// (only the second is shot), then a deploy while a shot is out (the
+/// shot out lands stale, and the newest is shot next, from its first
+/// try).
+test "the newest live wins" {
+    let c = Cards.default()
+    c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0)?
+    c.want(fragment.core.card.testing.B, fragment.core.card.testing.T0 + 1)?
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 2)
+    assert s.live == fragment.core.card.testing.B // a live replaced before its shot is never shot
+    c.want(fragment.core.card.testing.C, fragment.core.card.testing.T0 + 3)?
+    assert (try c.landed(s, fragment.core.card.testing.image(2), fragment.core.card.testing.T0 + 5, fragment.core.card.testing.PACE)) == .Ok(Verdict.Stale) // a shot of a live no longer the newest is dropped
+    assert c.card == .None
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 6)
+    assert (s.live.clone(), s.attempt) == (fragment.core.card.testing.C, 1)
+    assert (try c.landed(s, fragment.core.card.testing.image(3), fragment.core.card.testing.T0 + 7, fragment.core.card.testing.PACE)) == .Ok(Verdict.Kept)
+    assert c.card.clone().map({ move k => k.live }) == .Some(fragment.core.card.testing.C)
+    // a failure of a stale shot costs the newest no try
+    c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0 + 8)?
+    let old = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 9)
+    c.want(fragment.core.card.testing.B, fragment.core.card.testing.T0 + 10)?
+    assert (try c.landed(old, Outcome.Failed { retry: true }, fragment.core.card.testing.T0 + 11, fragment.core.card.testing.PACE)) == .Ok(Verdict.Stale)
+    assert c.wanted.clone().map({ move w => (w.live, w.failures, w.next_at) }) == .Some((fragment.core.card.testing.B, 0, fragment.core.card.testing.T0 + 10))
+}
+
+/// Goal: a second deploy replaces the card; the card before stays until
+/// the new one is kept. Method: two lives shot in turn.
+test "a second deploy replaces the card" {
+    let c = Cards.default()
+    c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0)?
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0)
+    c.landed(s, fragment.core.card.testing.image(1), fragment.core.card.testing.T0 + 1, fragment.core.card.testing.PACE)?
+    c.want(fragment.core.card.testing.B, fragment.core.card.testing.T0 + 2)?
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 2)
+    assert c.card.clone().map({ move k => k.blob.clone() }) == .Some(fragment.core.card.testing.blob(1)) // the card before serves while the next is shot
+    c.landed(s, fragment.core.card.testing.image(2), fragment.core.card.testing.T0 + 3, fragment.core.card.testing.PACE)?
+    assert c.card.clone().map({ move k => (k.blob.clone(), k.live) }) == .Some((fragment.core.card.testing.blob(2), fragment.core.card.testing.B))
+    // back to the live the card shows (a forced push of live): nothing to shoot
+    c.want(fragment.core.card.testing.C, fragment.core.card.testing.T0 + 4)?
+    let out = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 4)
+    assert (try c.want(fragment.core.card.testing.B, fragment.core.card.testing.T0 + 5)) == .Ok(false)
+    assert c.wanted == .None
+    assert (try c.landed(out, fragment.core.card.testing.image(3), fragment.core.card.testing.T0 + 6, fragment.core.card.testing.PACE)) == .Ok(Verdict.Stale) // the shot of C, out meanwhile, lands stale
+    assert c.card.clone().map({ move k => k.live }) == .Some(fragment.core.card.testing.B)
+}
+
+/// Goal: a failure is tried again with a doubling wait, counted from
+/// when it landed, and after the last try the live is let go quietly,
+/// the card before kept. Method: fail every try, each landing a second
+/// after it began; then a failure that says not to retry.
+test "failures retry with backoff then give up" {
+    let c = Cards.default()
+    c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0)?
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0)
+    c.landed(s, fragment.core.card.testing.image(1), fragment.core.card.testing.T0, fragment.core.card.testing.PACE)?
+    c.want(fragment.core.card.testing.B, fragment.core.card.testing.T0 + 1)?
+    let now = fragment.core.card.testing.T0 + 1
+    let waits: Vec<i64> = []
+    for attempt in 1..=fragment.core.card.limits.ATTEMPTS_MAX {
+        let s = fragment.core.card.testing.shoot(mut c, now)
+        assert s.attempt == attempt
+        let landed_at = now + 1_000
+        match c.landed(s, Outcome.Failed { retry: true }, landed_at, fragment.core.card.testing.PACE)? {
+            .Retry { at } => {
+                assert (c.next(at - 1, fragment.core.card.testing.PACE), c.due_at()) == (Next.Idle, .Some(at)) // a retry waits its turn
+                waits.push(at - landed_at)
+                now = at
+            }
+            .GaveUp { failures } => { assert (failures, attempt) == (fragment.core.card.limits.ATTEMPTS_MAX, fragment.core.card.limits.ATTEMPTS_MAX) }
+            _ => base.broken<()>("neither tried again nor given up"),
+        }
+    }
+    assert waits == [10_000i64, 20_000, 40_000, 80_000]
+    assert (c.wanted.clone(), c.next(now + fragment.core.card.testing.PACE.max_ms, fragment.core.card.testing.PACE)) == (.None, Next.Idle) // given up, nothing more is tried
+    assert c.card.clone().map({ move k => k.live }) == .Some(fragment.core.card.testing.A) // the card before stays
+    // a failure that no retry can mend gives up at once
+    c.want(fragment.core.card.testing.C, now)?
+    let s = fragment.core.card.testing.shoot(mut c, now)
+    assert (try c.landed(s, Outcome.Failed { retry: false }, now, fragment.core.card.testing.PACE)) == .Ok(Verdict.GaveUp { failures: 1 })
+    // the waits double to the longest, and stop there
+    let pace = Pace { first_ms: 1_000, max_ms: 5_000 }
+    assert seq.range(1, 7).map({ f => pace.wait_ms(f.to_u32()) }) == [1_000i64, 2_000, 4_000, 5_000, 5_000, 5_000]
+    assert (Pace { first_ms: 1_000, max_ms: 1_000 }).wait_ms(u32.MAX) == 1_000 // a huge count stays in bounds
+}
+
+/// Goal: replays change nothing: the same live again, the same landing
+/// twice, a landing of a try a later one replaced. Method: each against
+/// a copy.
+test "replays change nothing" {
+    let c = Cards.default()
+    c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0)?
+    let before = c.clone()
+    assert (try c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0 + 5)) == .Ok(false) // the same live wanted again
+    assert c == before
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0)
+    c.landed(s, fragment.core.card.testing.image(1), fragment.core.card.testing.T0 + 1, fragment.core.card.testing.PACE)?
+    let kept = c.clone()
+    assert (try c.landed(s, fragment.core.card.testing.image(2), fragment.core.card.testing.T0 + 2, fragment.core.card.testing.PACE)) == .Ok(Verdict.Stale) // a landing twice
+    assert (try c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0 + 3)) == .Ok(false) // the live the card shows
+    assert c == kept
+    // a try a later one replaced, and another wanting of the same live, are not current
+    c.want(fragment.core.card.testing.B, fragment.core.card.testing.T0 + 4)?
+    let first = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 4)
+    let second = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 4 + fragment.core.card.testing.PACE.first_ms)
+    let other = Shot { since: second.since + 1, ..second.clone() }
+    let before = c.clone()
+    assert (try c.landed(first, fragment.core.card.testing.image(3), fragment.core.card.testing.T0 + 5 + fragment.core.card.testing.PACE.first_ms, fragment.core.card.testing.PACE)) == .Ok(Verdict.Stale)
+    assert (try c.landed(other, fragment.core.card.testing.image(3), fragment.core.card.testing.T0 + 5 + fragment.core.card.testing.PACE.first_ms, fragment.core.card.testing.PACE)) == .Ok(Verdict.Stale)
+    assert c == before
+    assert (try c.landed(second, fragment.core.card.testing.image(4), fragment.core.card.testing.T0 + 6 + fragment.core.card.testing.PACE.first_ms, fragment.core.card.testing.PACE)) == .Ok(Verdict.Kept)
+}
+
+/// Goal: what the schedule refuses, it refuses typed and unchanged.
+/// Method: lives and blobs that are none.
+test "invalid input is refused" {
+    let c = Cards.default()
+    for bad in ["", "abc", "ABCDEFABCDEFABCDEF", std.text.repeat("g", 40), std.text.repeat("a", 65)] {
+        assert (try c.want(bad, fragment.core.card.testing.T0)) == .Err(Fault.Live) // {bad:?}
+    }
+    assert c == Cards.default()
+    c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0)?
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0)
+    let before = c.clone()
+    for bad in [Outcome.Image { blob: "x", size: 1 }, Outcome.Image { blob: fragment.core.card.testing.blob(1), size: 0 }, Outcome.Image { blob: fragment.core.card.testing.blob(1), size: fragment.core.card.limits.BYTES_MAX + 1 }] {
+        assert (try c.landed(s, bad, fragment.core.card.testing.T0, fragment.core.card.testing.PACE)) == .Err(Fault.Blob)
+    }
+    assert c == before // a refused landing changes nothing
+    let decoded = try shape.read<Cards>(js.obj([
+        ("card", .Null),
+        ("wanted", js.obj([
+            ("live", shape.of(fragment.core.card.testing.A)),
+            ("since", shape.of(fragment.core.card.testing.T0)),
+            ("failures", shape.of(0i64)),
+            ("next_at", shape.of(fragment.core.card.testing.T0)),
+            ("extra", shape.of(1i64)),
+        ])),
+    ]))
+    assert decoded.is_err() // the kept state refuses fields it does not know
+}
+
+/// Goal: the schedule survives a restart at any point: it is kept as
+/// JSON and read back the same, a try lost in the restart counts as
+/// failed and is tried again after its wait, and a live whose last try
+/// was lost is let go. Method: round-trip mid-shot; then lose every
+/// try. And the state a cell before this one kept (with its `flight`)
+/// reads back as its card and wanted live.
+test "a restart keeps the schedule and a lost try counts" {
+    let c = Cards.default()
+    c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0)?
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0)
+    let back: Cards = shape.decode(shape.text(c))?
+    assert back == c
+    assert back.next(fragment.core.card.testing.T0 + fragment.core.card.testing.PACE.first_ms - 1, fragment.core.card.testing.PACE) == Next.Idle // the lost try waits as a failure does
+    let again = fragment.core.card.testing.shoot(mut back, fragment.core.card.testing.T0 + fragment.core.card.testing.PACE.first_ms)
+    assert (again.live, again.since, again.attempt) == (fragment.core.card.testing.A, s.since, 2)
+    assert (try back.landed(s, fragment.core.card.testing.image(1), fragment.core.card.testing.T0 + fragment.core.card.testing.PACE.first_ms + 1, fragment.core.card.testing.PACE)) == .Ok(Verdict.Stale) // the lost try, should it land after all
+    // every try lost: the look after the last lets the live go
+    let now = fragment.core.card.testing.T0 + fragment.core.card.testing.PACE.first_ms
+    for _ in 3..=fragment.core.card.limits.ATTEMPTS_MAX {
+        now = base.must(back.due_at(), "it is there")
+        fragment.core.card.testing.shoot(mut back, now)
+    }
+    assert back.wanted.clone().map({ move w => w.failures }) == .Some(fragment.core.card.limits.ATTEMPTS_MAX)
+    assert back.next(base.must(back.due_at(), "it is there"), fragment.core.card.testing.PACE) == Next.GaveUp { failures: fragment.core.card.limits.ATTEMPTS_MAX }
+    assert (back.wanted.clone(), back.next(now + fragment.core.card.testing.PACE.max_ms, fragment.core.card.testing.PACE)) == (.None, Next.Idle)
+    // what a cell before this one kept
+    let old = js.obj([
+        ("card", js.obj([
+            ("blob", shape.of(fragment.core.card.testing.blob(1))),
+            ("size", shape.of(40_000i64)),
+            ("live", shape.of(fragment.core.card.testing.A)),
+            ("attempt", shape.of(1i64)),
+            ("at_ms", shape.of(fragment.core.card.testing.T0)),
+        ])),
+        ("wanted", js.obj([
+            ("live", shape.of(fragment.core.card.testing.B)),
+            ("since", shape.of(fragment.core.card.testing.T0)),
+            ("failures", shape.of(1i64)),
+            ("next_at", shape.of(fragment.core.card.testing.T0)),
+        ])),
+        ("flight", js.obj([
+            ("live", shape.of(fragment.core.card.testing.B)),
+            ("since", shape.of(fragment.core.card.testing.T0)),
+            ("attempt", shape.of(2i64)),
+            ("until", shape.of(fragment.core.card.testing.T0 + 180_000)),
+        ])),
+    ])
+    let old: Cards = shape.read(old)?
+    assert old.card.clone().map({ move k => k.live }) == .Some(fragment.core.card.testing.A)
+    assert fragment.core.card.testing.shoot(mut old, fragment.core.card.testing.T0).attempt == 2 // its shot out was lost with the cut: tried again
+}
+
+/// Goal: a live let go is let go: skipped, it is never shot, and the
+/// card before stays.
+test "a skipped live is never shot" {
+    let c = Cards.default()
+    c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0)?
+    assert c.due(fragment.core.card.testing.T0).map({ move w => w.live }) == .Some(fragment.core.card.testing.A)
+    assert c.skip().map({ move w => w.live }) == .Some(fragment.core.card.testing.A)
+    assert (c.next(fragment.core.card.testing.T0, fragment.core.card.testing.PACE), c.due(fragment.core.card.testing.T0)) == (Next.Idle, .None)
+}
+
+/// A deploy of `live` shot and kept at `now`.
+priv fn shot_card(mut c: Cards, live: str, n: u8, now: i64) {
+    base.sure((try c.want(live, now)), "a live is wanted")
+    let s = fragment.core.card.testing.shoot(mut c, now)
+    assert (try c.landed(s, fragment.core.card.testing.image(n), now, fragment.core.card.testing.PACE)) == .Ok(Verdict.Kept)
+}
+
+/// Goal: an editor's ask shoots the live the card shows again, as a
+/// shot of its own (its tries, its meter reference), which replaces
+/// the card; at most one ask a minute, a refused one changing nothing.
+/// Method: a deploy's card, an ask, its shot; asks within the minute
+/// and after it.
+test "asking again shoots the live again" {
+    let c = Cards.default()
+    shot_card(mut c, fragment.core.card.testing.A, 1, fragment.core.card.testing.T0)
+    assert (try c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0 + 1)) == .Ok(false) // a deploy of the live the card shows wants nothing
+    let t = fragment.core.card.testing.T0 + 5_000
+    assert (try c.again(fragment.core.card.testing.A, t)) == .Ok(Asked { live: fragment.core.card.testing.A.clone(), since: t, joined: false })
+    assert (c.due_at(), c.asked_at) == (.Some(t), .Some(t))
+    let s = fragment.core.card.testing.shoot(mut c, t)
+    assert s == Shot { live: fragment.core.card.testing.A.clone(), since: t, attempt: 1 }
+    assert fragment.core.card.meter.meter_ref("k", s) != fragment.core.card.meter.meter_ref("k", Shot { live: fragment.core.card.testing.A.clone(), since: fragment.core.card.testing.T0, attempt: 1 }) // billed as a shot of its own
+    assert (try c.landed(s, fragment.core.card.testing.image(2), t + 2_000, fragment.core.card.testing.PACE)) == .Ok(Verdict.Kept)
+    assert c.card == .Some(Card { blob: fragment.core.card.testing.blob(2), size: 40_000, live: fragment.core.card.testing.A.clone(), attempt: 1, at_ms: t + 2_000 })
+    // within the minute: refused, saying how long is left, nothing changed
+    let before = c.clone()
+    assert (try c.again(fragment.core.card.testing.A, t + 2_000)) == .Err(Fault.TooSoon { wait_ms: fragment.core.card.limits.AGAIN_EVERY_MS - 2_000 })
+    assert (try c.again(fragment.core.card.testing.A, t + fragment.core.card.limits.AGAIN_EVERY_MS - 1)) == .Err(Fault.TooSoon { wait_ms: 1 })
+    assert c == before
+    // a minute on, again; and a deploy is never held to the minute
+    assert (try c.again(fragment.core.card.testing.A, t + fragment.core.card.limits.AGAIN_EVERY_MS)).map({ move a => a.joined }) == .Ok(false)
+    assert (try c.want(fragment.core.card.testing.B, t + fragment.core.card.limits.AGAIN_EVERY_MS + 1)) == .Ok(true) // a deploy meanwhile is the newest: it is shot
+    assert c.wanted.clone().map({ move w => w.live }) == .Some(fragment.core.card.testing.B)
+    // a deploy's card, then an ask at once: not held to the minute either
+    let d = Cards.default()
+    shot_card(mut d, fragment.core.card.testing.A, 1, fragment.core.card.testing.T0)
+    assert (try d.again(fragment.core.card.testing.A, fragment.core.card.testing.T0 + 1)).map({ move a => a.joined }) == .Ok(false)
+}
+
+/// Goal: an ask while a shot of the live is wanted (a deploy's, or an
+/// ask's, waiting or out) is that shot: no other is begun, the minute
+/// is not counted, and asking again changes nothing (a replay).
+/// Method: ask while a deploy's shot waits, while it is out, and twice.
+test "asking again joins a shot wanted" {
+    let c = Cards.default()
+    c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0)?
+    let before = c.clone()
+    assert (try c.again(fragment.core.card.testing.A, fragment.core.card.testing.T0 + 1)) == .Ok(Asked { live: fragment.core.card.testing.A.clone(), since: fragment.core.card.testing.T0, joined: true })
+    assert (try c.again(fragment.core.card.testing.A, fragment.core.card.testing.T0 + 2)) == .Ok(Asked { live: fragment.core.card.testing.A.clone(), since: fragment.core.card.testing.T0, joined: true })
+    assert c == before // joining changes nothing, nor counts toward the minute
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 3)
+    let out = c.clone()
+    assert (try c.again(fragment.core.card.testing.A, fragment.core.card.testing.T0 + 4)).map({ move a => (a.since, a.joined) }) == .Ok((fragment.core.card.testing.T0, true)) // the shot out is the one
+    assert c == out
+    assert (try c.landed(s, fragment.core.card.testing.image(1), fragment.core.card.testing.T0 + 5, fragment.core.card.testing.PACE)) == .Ok(Verdict.Kept) // it lands as the deploy's
+    // an ask's shot, asked for again before it lands: the same
+    let t = fragment.core.card.testing.T0 + 10
+    let first = c.again(fragment.core.card.testing.A, t)?
+    assert (try c.again(fragment.core.card.testing.A, t + 1)) == .Ok(Asked { joined: true, ..first })
+}
+
+/// Goal: an upload is the card at once, and stays: a deploy is still
+/// shot (its report is the page's) and its shot leaves it, as does a
+/// shot out when it came; another upload replaces it; asking for a
+/// shot again lets the next shot replace it, the one asked for or a
+/// deploy's out then. Method: each in turn.
+test "an upload is the card until a shot is asked for again" {
+    let c = Cards.default()
+    assert (try c.upload(fragment.core.card.testing.blob(9), 30_000, fragment.core.card.testing.T0)) == .Ok(true) // a fragment with no card yet takes one
+    assert c.card == .Some(Card { blob: fragment.core.card.testing.blob(9), size: 30_000, live: "", attempt: 0, at_ms: fragment.core.card.testing.T0 })
+    assert c.keep_upload && c.card is .Some(k) && k.uploaded()
+    // a deploy is shot, for its report, and leaves the upload
+    assert (try c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0 + 1)) == .Ok(true)
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 1)
+    let v = c.landed(s, fragment.core.card.testing.image(1), fragment.core.card.testing.T0 + 2, fragment.core.card.testing.PACE)?
+    assert v == Verdict.LeftUpload
+    assert c.report(v, fragment.core.card.testing.A, fragment.core.card.heard.Heard.default(), fragment.core.card.testing.T0 + 2).map({ move p => p.live }) == .Some(fragment.core.card.testing.A) // its report is the page's
+    assert (c.card.clone().map({ move k => k.blob.clone() }), c.wanted.clone()) == (.Some(fragment.core.card.testing.blob(9)), .None)
+    // an upload while a deploy's shot is out: the shot lands and leaves it
+    c.want(fragment.core.card.testing.B, fragment.core.card.testing.T0 + 3)?
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 3)
+    assert (try c.upload(fragment.core.card.testing.blob(8), 20_000, fragment.core.card.testing.T0 + 4)) == .Ok(true)
+    assert (try c.landed(s, fragment.core.card.testing.image(2), fragment.core.card.testing.T0 + 5, fragment.core.card.testing.PACE)) == .Ok(Verdict.LeftUpload)
+    assert c.card.clone().map({ move k => (k.blob.clone(), k.attempt) }) == .Some((fragment.core.card.testing.blob(8), 0))
+    // asked for again: its shot replaces the upload
+    let asked = c.again(fragment.core.card.testing.B, fragment.core.card.testing.T0 + 6)?
+    assert !asked.joined && !c.keep_upload
+    assert c.card.clone().map({ move k => k.blob.clone() }) == .Some(fragment.core.card.testing.blob(8)) // the upload serves until the shot lands
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 6)
+    assert (try c.landed(s, fragment.core.card.testing.image(3), fragment.core.card.testing.T0 + 7, fragment.core.card.testing.PACE)) == .Ok(Verdict.Kept)
+    assert c.card == .Some(Card { blob: fragment.core.card.testing.blob(3), size: 40_000, live: fragment.core.card.testing.B.clone(), attempt: 1, at_ms: fragment.core.card.testing.T0 + 7 })
+    // and the next deploy's replaces that, as before any upload
+    shot_card(mut c, fragment.core.card.testing.C, 4, fragment.core.card.testing.T0 + 8)
+    assert c.card.clone().map({ move k => k.live }) == .Some(fragment.core.card.testing.C)
+    // an ask while a deploy's shot is out over an upload joins it: that shot replaces it
+    c.upload(fragment.core.card.testing.blob(7), 10_000, fragment.core.card.testing.T0 + 9)?
+    c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0 + 10)?
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 10)
+    assert (try c.again(fragment.core.card.testing.A, fragment.core.card.testing.T0 + 11)).map({ move a => a.joined }) == .Ok(true)
+    assert (try c.landed(s, fragment.core.card.testing.image(5), fragment.core.card.testing.T0 + 12, fragment.core.card.testing.PACE)) == .Ok(Verdict.Kept)
+    assert c.card.clone().map({ move k => (k.blob.clone(), k.live) }) == .Some((fragment.core.card.testing.blob(5), fragment.core.card.testing.A))
+    // an ask whose shot is given up leaves the upload, which the next deploy's shot replaces
+    c.upload(fragment.core.card.testing.blob(6), 10_000, fragment.core.card.testing.T0 + 13)?
+    let t = fragment.core.card.testing.T0 + 20 + fragment.core.card.limits.AGAIN_EVERY_MS
+    c.again(fragment.core.card.testing.A, t)?
+    let s = fragment.core.card.testing.shoot(mut c, t)
+    assert (try c.landed(s, Outcome.Failed { retry: false }, t, fragment.core.card.testing.PACE)) == .Ok(Verdict.GaveUp { failures: 1 })
+    assert c.card.clone().map({ move k => k.blob.clone() }) == .Some(fragment.core.card.testing.blob(6))
+    shot_card(mut c, fragment.core.card.testing.B, 2, t + 1)
+    assert c.card.clone().map({ move k => k.live }) == .Some(fragment.core.card.testing.B)
+}
+
+/// Goal: what an ask or an upload refuses, it refuses typed and
+/// unchanged, and the same upload again changes nothing (a replay).
+/// Method: lives and blobs that are none; an ask the clock puts in the
+/// future; an upload twice.
+test "asks and uploads refuse what is none" {
+    let c = Cards.default()
+    shot_card(mut c, fragment.core.card.testing.A, 1, fragment.core.card.testing.T0)
+    let before = c.clone()
+    for bad in ["", "abc", std.text.repeat("g", 40)] {
+        assert (try c.again(bad, fragment.core.card.testing.T0)) == .Err(Fault.Live) // {bad:?}
+    }
+    for (b, size) in [("x", 1u64), (fragment.core.card.testing.blob(2), 0), (fragment.core.card.testing.blob(2), fragment.core.card.limits.BYTES_MAX + 1)] {
+        assert (try c.upload(b, size, fragment.core.card.testing.T0)) == .Err(Fault.Blob) // {b} {size}
+    }
+    assert c == before // a refusal changes nothing
+    assert (try c.upload(fragment.core.card.testing.blob(2), fragment.core.card.limits.BYTES_MAX, fragment.core.card.testing.T0 + 1)) == .Ok(true) // exactly the cap is a card
+    let kept = c.clone()
+    assert (try c.upload(fragment.core.card.testing.blob(2), fragment.core.card.limits.BYTES_MAX, fragment.core.card.testing.T0 + 2)) == .Ok(false) // the same image again
+    assert c == kept
+    // an ask the clock puts in the future (it went back) refuses none
+    c.asked_at = .Some(fragment.core.card.testing.T0 + 10 * fragment.core.card.limits.AGAIN_EVERY_MS)
+    assert (try c.again(fragment.core.card.testing.A, fragment.core.card.testing.T0 + 3)).map({ move a => a.joined }) == .Ok(false)
+}
+
+/// Goal: an upload and an ask survive a restart, and the state reads
+/// both ways across the release that added them: a state from before
+/// reads as no upload kept and no ask; this one's reads in the release
+/// before (its `Card` and `Wanted` refuse keys they do not know), its
+/// upload as a card. Method: round-trips through JSON, and through the
+/// shape the release before kept.
+test "an upload and an ask survive a restart and a rollback" {
+    let c = Cards.default()
+    c.upload(fragment.core.card.testing.blob(9), 30_000, fragment.core.card.testing.T0)?
+    c.want(fragment.core.card.testing.A, fragment.core.card.testing.T0 + 1)?
+    let s = fragment.core.card.testing.shoot(mut c, fragment.core.card.testing.T0 + 1)
+    let text = shape.text(c)
+    let back: Cards = shape.decode(text)?
+    assert back == c
+    assert (try back.landed(s, fragment.core.card.testing.image(1), fragment.core.card.testing.T0 + 2, fragment.core.card.testing.PACE)) == .Ok(Verdict.LeftUpload) // the upload is kept after the restart
+    let before: Before = shape.decode(text)?
+    assert (before.card.clone().map({ move k => (k.blob, k.attempt) }), before.wanted.clone().map({ move w => w.live })) == (.Some((fragment.core.card.testing.blob(9), 0)), .Some("${fragment.core.card.testing.A}"))
+    let t = fragment.core.card.testing.T0 + 5
+    back.again(fragment.core.card.testing.A, t)?
+    let text = shape.text(back)
+    let again: Cards = shape.decode(text)?
+    assert again == back
+    assert (try again.again(fragment.core.card.testing.A, t + 1)).map({ move a => a.joined }) == .Ok(true) // the ask's shot is still the one
+    assert (try shape.decode<Before>(text)).is_ok()
+    // a state from before reads as no upload kept and no ask, and one with neither writes as it did
+    let old: Cards = shape.read(js.obj([
+        ("card", js.obj([
+            ("blob", shape.of(fragment.core.card.testing.blob(1))),
+            ("size", shape.of(40_000i64)),
+            ("live", shape.of(fragment.core.card.testing.A)),
+            ("attempt", shape.of(1i64)),
+            ("at_ms", shape.of(fragment.core.card.testing.T0)),
+        ])),
+        ("wanted", .Null),
+        ("page", .Null),
+    ]))?
+    assert (old.keep_upload, old.asked_at) == (false, .None)
+    assert js.object(shape.of(old)).map({ move o => o.len() }) == .Some(3)
+}
+
+/// The schedule as the release before this one read it.
+@derive(std.Json, shape.Serde)
+priv struct Before {
+    priv card: Option<Card>,
+    priv wanted: Option<Wanted>,
+    priv page: Option<fragment.proto.PageReport>,
+}
+
+/// Goal: an app's content changing after its live's shot (main moved,
+/// live stayed: a brain's pages after its empty first shot) is shot
+/// once more, of the same live, and then not again until the next
+/// deploy: a busy app is never shot over and over (FIN-368). Valid: the
+/// first change after a deploy's card; a new live's own first change.
+/// Invalid: a live that is no commit. Nothing is wanted for a second
+/// change, a change while a shot is wanted (it shows the change), a
+/// card of another live, no card, or an editor's upload kept. Replay:
+/// the same change again wants nothing. Restart: kept, and read by the
+/// release before as it was.
+test "content after a shot is shot once a live" {
+    let c = Cards.default()
+    assert (try c.content_moved(fragment.core.card.testing.A, fragment.core.card.testing.T0)) == .Ok(false) // no card: nothing to bring up to date
+    shot_card(mut c, fragment.core.card.testing.A, 1, fragment.core.card.testing.T0)
+    let t = fragment.core.card.testing.T0 + 60_000
+    assert (try c.content_moved(fragment.core.card.testing.A, t)) == .Ok(true)
+    assert (c.due_at(), c.content_shot.clone()) == (.Some(t), .Some(fragment.core.card.testing.A))
+    assert (try c.content_moved(fragment.core.card.testing.A, t + 1)) == .Ok(false) // a replay while it is wanted
+    let s = fragment.core.card.testing.shoot(mut c, t)
+    assert s == Shot { live: fragment.core.card.testing.A.clone(), since: t, attempt: 1 }
+    assert (try c.landed(s, fragment.core.card.testing.image(2), t + 2_000, fragment.core.card.testing.PACE)) == .Ok(Verdict.Kept)
+    assert c.card.clone().map({ move k => (k.blob.clone(), k.live) }) == .Some((fragment.core.card.testing.blob(2), fragment.core.card.testing.A))
+    // a busy app: its later changes shoot nothing until its next deploy
+    for later in [t + 3_000, t + 3_600_000, t + 86_400_000] {
+        assert (try c.content_moved(fragment.core.card.testing.A, later)) == .Ok(false)
+    }
+    assert c.wanted == .None
+    // an editor's ask still shoots it (its own minute)
+    assert (try c.again(fragment.core.card.testing.A, t + 86_400_000)).map({ move a => a.joined }) == .Ok(false)
+    let s = fragment.core.card.testing.shoot(mut c, t + 86_400_000)
+    assert (try c.landed(s, fragment.core.card.testing.image(3), t + 86_402_000, fragment.core.card.testing.PACE)) == .Ok(Verdict.Kept)
+    // a deploy: its shot, then its own first change once more
+    let u = t + 90_000_000
+    assert (try c.want(fragment.core.card.testing.B, u)) == .Ok(true)
+    assert (try c.content_moved(fragment.core.card.testing.B, u + 1)) == .Ok(false) // a deploy's shot wanted already shows the change
+    let s = fragment.core.card.testing.shoot(mut c, u)
+    assert (try c.landed(s, fragment.core.card.testing.image(4), u + 2_000, fragment.core.card.testing.PACE)) == .Ok(Verdict.Kept)
+    assert (try c.content_moved(fragment.core.card.testing.A, u + 3_000)) == .Ok(false) // the card shows another live
+    assert (try c.content_moved(fragment.core.card.testing.B, u + 3_000)) == .Ok(true)
+    // an editor's upload kept: changes leave it
+    let d = Cards.default()
+    shot_card(mut d, fragment.core.card.testing.A, 1, fragment.core.card.testing.T0)
+    d.upload(fragment.core.card.testing.blob(9), 30_000, fragment.core.card.testing.T0 + 1)?
+    assert ((try d.content_moved(fragment.core.card.testing.A, fragment.core.card.testing.T0 + 2)), d.wanted.clone()) == (.Ok(false), .None)
+    // invalid
+    let none = Cards.default()
+    assert (try none.content_moved("main", fragment.core.card.testing.T0)) == .Err(Fault.Live)
+    // restart: kept; the release before reads the rest as it was
+    let text = shape.text(c)
+    let back: Cards = shape.decode(text)?
+    assert back == c
+    let before: std.json.Value = shape.decode(text)?
+    assert js.at(before, "content_shot").as_str() == .Some(fragment.core.card.testing.B)
+    let read: BeforeShot = shape.decode(text)?
+    assert read.wanted.clone().map({ move w => w.live }) == .Some("${fragment.core.card.testing.B}")
+    // a state from before writes as it did
+    let old: Cards = shape.read(js.obj([("card", .Null), ("wanted", .Null), ("page", .Null)]))?
+    assert (old.content_shot, js.object(shape.of(Cards.default())).map({ move o => o.len() })) == (.None, .Some(3))
+}
+
+@derive(std.Json, shape.Serde)
+priv struct BeforeShot {
+    priv card: Option<Card>,
+    priv wanted: Option<Wanted>,
+}

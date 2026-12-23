@@ -1,0 +1,266 @@
+/// Test levers (docs/api.md, Test levers; docs/secrets.md): the
+/// `/api/test/*` routes the e2e pulls, and the sign-in of its people,
+/// exist only on a fleet given a test secret, and answer only a request
+/// that carries it. A local fleet (dev's and the e2e's, under `wrangler
+/// dev`) or a branch deployment (a preview) may have one; a deployment of
+/// its own (production) never does: `cargo xtask deploy` refuses such a
+/// config, and the cell ignores a secret set on one by hand. Without one
+/// the routes answer 404, as any unknown route does; with one, so does a
+/// request without it or with another, so a scan cannot tell them apart.
+///
+/// The secret is compared in constant time: both sides are hashed first,
+/// so neither the compare's time nor its length says how much of a guess
+/// was right.
+namespace fragment.core.levers
+
+/// The header a lever's request carries the secret in.
+pub const SECRET_HEADER: str = "x-fragment-test-secret"
+/// A secret's length in bytes: 32 random bytes as hex at least (as the
+/// host secret is made), at most one line.
+pub const SECRET_BYTES_MIN: u64 = 32
+pub const SECRET_BYTES_MAX: u64 = 256
+/// e2e people sign in as `<name>@e2e.test` (RFC 6761: `.test` is never a
+/// real domain), under an issuer no real sign-in has, so an e2e person is
+/// never anyone a real sign-in reaches, and a sweep finds them by it.
+pub const E2E_EMAIL_DOMAIN: str = "e2e.test"
+pub const E2E_ISSUER: str = "e2e.test"
+/// An e2e email's name, before the `@`.
+pub const E2E_EMAIL_NAME_BYTES_MAX: u64 = 64
+/// The labels of the fragments the hosted e2e makes start with this (then
+/// the run's id: `e2e-<run>-…`), so a sweep deletes only the e2e's own, and
+/// a run's sweep only its run's.
+pub const E2E_LABEL_PREFIX: str = "e2e-"
+/// The paid calls (model calls and AI steps, each one reservation on the
+/// ledger) an e2e person may make at most; a hosted run lends each person
+/// some of its own budget, and none unless asked.
+pub const E2E_PAID_CALLS_MAX: u64 = 200
+
+// a guess of a secret this long is never made
+priv const HOLDS_1: () = { assert SECRET_BYTES_MIN >= 32 }
+priv const HOLDS_2: () = { assert SECRET_BYTES_MIN < SECRET_BYTES_MAX }
+
+/// Where a fleet runs, as far as its levers go.
+@derive(Copy, Eq)
+pub enum Fleet {
+    /// Dev's or the e2e's, under `wrangler dev` (`FRAGMENT_EGRESS_LOCAL=allow`).
+    Local,
+    /// A branch deployment, a preview (`FRAGMENT_HOST_LABEL_SUFFIX`).
+    Branch,
+    /// A deployment of its own: production.
+    OwnDeployment,
+}
+
+/// Where a fleet runs, from its settings: a branch deployment's fragments'
+/// hosts carry its mark (`FRAGMENT_HOST_LABEL_SUFFIX`), which wins (a
+/// local rehearsal of a preview is one); a local fleet lets jobs reach
+/// local addresses (`FRAGMENT_EGRESS_LOCAL`); anything else is a deployment
+/// of its own, production, whatever its other settings.
+pub fn fleet_of(branch: bool, local: bool) -> Fleet {
+    match (branch, local) {
+        (true, _) => Fleet.Branch,
+        (false, true) => Fleet.Local,
+        (false, false) => Fleet.OwnDeployment,
+    }
+}
+
+/// What the e2e may make on a branch deployment in one day (UTC), in all:
+/// people, and paid calls lent to them. A test secret that leaked spends
+/// at most this. On a branch deployment the levers reach e2e people's
+/// ledgers, lists, exports and computers alone, and the fragment levers
+/// fragments labelled `e2e-…`, acting as or for e2e people alone
+/// (`acts_for`); a label is not reserved, so a real person's fragment so
+/// labelled is within the other fragment levers' reach.
+pub const E2E_PEOPLE_DAILY_MAX: u64 = 1000
+pub const E2E_PAID_CALLS_DAILY_MAX: u64 = 2000
+
+// one person's most fits in a day
+priv const HOLDS_3: () = { assert E2E_PAID_CALLS_MAX <= E2E_PAID_CALLS_DAILY_MAX }
+
+/// One day's e2e sign-ins on a branch deployment, so far.
+@derive(Copy, Eq, Default)
+pub struct Day {
+    pub people: u64,
+    pub paid_calls: u64,
+}
+
+/// Why a day's caps refuse a sign-in.
+@derive(Copy, Eq)
+pub enum DayFull {
+    People,
+    PaidCalls,
+}
+
+pub fn DayFull.message(move me: DayFull) -> str {
+    match me {
+        .People => "this preview made its $E2E_PEOPLE_DAILY_MAX e2e people today: try again tomorrow (UTC), or sweep",
+        .PaidCalls => "this preview lent its $E2E_PAID_CALLS_DAILY_MAX e2e paid calls today: try again tomorrow (UTC)",
+    }
+}
+
+/// The day after a sign-in that makes a person (`new`) and lends them
+/// `paid_calls`, or why the day's caps refuse it (nothing counted then).
+pub fn admit(day: Day, new: bool, paid_calls: u64) -> Day fails { DayFull } {
+    assert paid_calls <= E2E_PAID_CALLS_MAX // the route bounds one sign-in's paid calls
+    let people = day.people + (if new { 1u64 } else { 0 })
+    if people > E2E_PEOPLE_DAILY_MAX {
+        fail DayFull.People
+    }
+    let lent = day.paid_calls + paid_calls
+    if lent > E2E_PAID_CALLS_DAILY_MAX {
+        fail DayFull.PaidCalls
+    }
+    Day { people, paid_calls: lent }
+}
+
+/// Whether `name` (`<label>--<suffix>`) is a fragment the e2e made: its
+/// label starts `e2e-`. On a branch deployment, levers reach no other.
+pub fn is_e2e_fragment(name: str) -> bool {
+    (fragment.proto.split_fragment_name(name) is .Some((label, _)) && label.starts_with(E2E_LABEL_PREFIX))
+}
+
+/// The field of a fragment lever's body (`/api/test/fragment`) that
+/// names the person it acts as or for, when it has one: `member` adds
+/// `who` without their yes, and `records` posts as `principal`. On a
+/// branch deployment such a lever must name an e2e person (`acts_for`).
+pub fn acting_for(op: str) -> Option<str> {
+    match op {
+        "member" => .Some("who"),
+        "records" => .Some("principal"),
+        _ => .None,
+    }
+}
+
+/// The person behind `identity`: an agent's owner, or a person themself.
+pub fn person_behind(identity: str, owner: Option<str>) -> str {
+    (owner.clone() ?? identity.clone())
+}
+
+/// Why a branch deployment's fragment lever refuses to act as or for
+/// someone (`acts_for`).
+@derive(Copy, Eq)
+pub enum NotE2e {
+    /// The fragment is not an e2e person's (or their agent's), whatever its label.
+    Owner,
+    /// The one it would act as or for is not an e2e person, nor their agent.
+    Person,
+}
+
+pub fn NotE2e.message(move me: NotE2e) -> str {
+    match me {
+        .Owner => "on a preview, a lever that acts for someone reaches fragments of e2e people (<name>@$E2E_EMAIL_DOMAIN) alone",
+        .Person => "on a preview, a lever acts as or for e2e people (<name>@$E2E_EMAIL_DOMAIN) and their agents alone",
+    }
+}
+
+/// Whether a fragment lever that acts as or for someone (`acting_for`)
+/// may, on a branch deployment: the fragment's owner and the one it names
+/// are each an e2e person, or an agent of one (`person_behind`), so a
+/// leaked test secret adds no real person anywhere and posts as no one
+/// real. A local fleet's levers reach everyone, and ask nothing.
+pub fn acts_for(owner_is_e2e: bool, person_is_e2e: bool) fails { NotE2e } {
+    match (owner_is_e2e, person_is_e2e) {
+        (false, _) => fail NotE2e.Owner,
+        (true, false) => fail NotE2e.Person,
+        (true, true) => {},
+    }
+}
+
+/// What a fragment's label has in it for an invite to it to be told as a
+/// notice that must be answered (`must_answer_invite`).
+pub const MUST_ANSWER_LABEL: str = "must-answer"
+
+/// Whether an invite to `name` is told as a notice that must be
+/// answered (FIN-458), on a fleet whose levers are `levers` (none: no test
+/// secret). No owner asks one yet, so this is the clients' cover's proof:
+/// a fragment whose label has `MUST_ANSWER_LABEL` in it, on a local fleet
+/// alone (dev's, the e2e's), where everyone is a developer's test. On a
+/// branch deployment anyone could so cover the shell of anyone they invite.
+pub fn must_answer_invite(levers: Option<Fleet>, name: str) -> bool {
+    levers == .Some(Fleet.Local) && (fragment.proto.split_fragment_name(name) is .Some((label, _)) && label.contains(MUST_ANSWER_LABEL))
+}
+
+/// Why a test secret is not honoured.
+@derive(Copy, Eq)
+pub enum Refusal {
+    /// It is shorter than `SECRET_BYTES_MIN`.
+    TooShort,
+    /// It is longer than `SECRET_BYTES_MAX`.
+    TooLong,
+    /// It holds a byte that is not printable ASCII (a stray newline, say).
+    NotText,
+    /// The fleet is a deployment of its own: levers are a preview's.
+    NotAPreview,
+}
+
+pub fn Refusal.message(move me: Refusal) -> str {
+    match me {
+        .TooShort => "FRAGMENT_TEST_SECRET is at least $SECRET_BYTES_MIN bytes",
+        .TooLong => "FRAGMENT_TEST_SECRET is at most $SECRET_BYTES_MAX bytes",
+        .NotText => ("FRAGMENT_TEST_SECRET is printable ASCII"),
+        .NotAPreview => ("FRAGMENT_TEST_SECRET is a preview's or a local fleet's, never a deployment of its own: its levers stay off"),
+    }
+}
+
+/// A fleet's test secret. Its `Debug` never shows it.
+pub struct TestSecret { priv v0: str }
+
+impl Show for TestSecret {
+    fn show(_me: TestSecret, mut out: str) {
+        out.push("TestSecret(…)")
+    }
+}
+
+/// The test secret `fleet` honours from its variable (`None`: none is set).
+pub fn honoured(var: Option<str>, fleet: Fleet) -> Option<TestSecret> fails { Refusal } {
+    let .Some(secret) = var else { return .None }
+    if fleet == Fleet.OwnDeployment {
+        fail Refusal.NotAPreview
+    }
+    check(secret)?
+    .Some(TestSecret { v0: "$secret" })
+}
+
+/// Whether `secret` may be a test secret (the deploy checks a file's with it).
+pub fn check(secret: str) fails { Refusal } {
+    if secret.len() < SECRET_BYTES_MIN {
+        fail Refusal.TooShort
+    }
+    if secret.len() > SECRET_BYTES_MAX {
+        fail Refusal.TooLong
+    }
+    if !base.bytes(secret).all({ b => base.is_graphic(b) }) {
+        fail Refusal.NotText
+    }
+
+}
+
+/// Whether a request's header (`SECRET_HEADER`) carries this secret.
+pub fn TestSecret.admits(me: TestSecret, given: Option<str>) -> bool {
+    let .Some(given) = given else { return false }
+    // hashed first: the compare is over two 32-byte digests, whatever was sent
+    let (given, held) = (std.crypto.sha256(base.bytes(given)), std.crypto.sha256(base.bytes(me.v0)))
+    constant_time_eq(given, held)
+}
+
+/// `a == b`, in time that depends only on their lengths (which callers
+/// make equal: two digests).
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff = 0u8
+    for (x, y) in seq.zip(a, b) {
+        diff |= x ^ y
+    }
+    // the fold is not cut short by an optimizer that sees its result early
+    diff.black_box() == 0
+}
+
+/// Whether `email` is an e2e person's: `<name>@e2e.test`, its name 1-64 of
+/// lower-case letters, digits, `.`, `_` and `-`.
+pub fn valid_e2e_email(email: str) -> bool {
+    let .Some((name, domain)) = base.split_once(email, "@") else { return false }
+    let name_fits = ((name.len()) >= 1 && (name.len()) <= E2E_EMAIL_NAME_BYTES_MAX) && base.bytes(name).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || seq.has(b"._-", b) })
+    name_fits && domain == E2E_EMAIL_DOMAIN
+}
+

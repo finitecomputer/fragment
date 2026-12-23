@@ -1,0 +1,194 @@
+namespace fragment.hermes_boot.hermes
+
+/// Settles each turn a restart cut, in Hermes' own sessions, before the
+/// gateway starts (docs/computers.md, Durability, P5), run by Hermes' Python as
+/// the hermes user with each `state.db` to look in as its arguments.
+///
+/// Why: Hermes admits each relayed message durably (its session authority,
+/// v0.22: a row in `session_admissions`, `started` once its turn runs), and
+/// a turn the container's end cut is, to the next gateway, a lost turn
+/// (`unknown`) that only its sender may resolve. Until someone does, that
+/// chat's queue is paused: the next message is saved but never run, and
+/// Hermes answers it with a pause notice that asks for `/discard`, which a
+/// person's chat never sends (the bridge keeps a leading `/` from reading as
+/// a command). The bridge has already ended that turn as lost (P1) and
+/// tells the next turn what was cut, from the journal; nothing of it is
+/// ever run again. Left open, its transcript's tail would also be joined to
+/// the next message (consecutive-user repair), and the model would redo the
+/// cut request (F10).
+///
+/// How, through Hermes' own code and nothing else, as its `/discard` does:
+/// a runtime epoch of the boot's own (nothing else holds the profile yet),
+/// then the gateway's own boot recovery (`recover_session_inputs`: every
+/// turn a previous owner started is `unknown`, never replayed), then each
+/// relayed lost turn resolved as its sender's `/discard` resolves it
+/// (`resolve_unknown_session_input`, terminal `interrupted`) with Hermes'
+/// failed-turn boundary written in the same transaction
+/// (`close_discarded_turn`: "Some actions may already have run"). A chat's
+/// admissions are its compression lineage's root's, as Hermes' own
+/// `logical_owner` reads them (a chat Hermes compressed lists its newest
+/// session, the lineage's tip), and the boundary lands on the lineage's
+/// tip, its transcript now. A message
+/// Hermes took and had not started is a turn the bridge ended lost too, so
+/// it is cancelled, never run (`cancel_session_input`). Turns no person
+/// sent (a background delegation's delivery) are the gateway's, which
+/// settles or runs them as it does on any restart. Then a tail left open
+/// with no admission naming it, as a release before admissions (v0.21)
+/// left a cut turn, is closed with the same boundary, so the first boot of
+/// an upgrade closes what the last of the old image cut. Idempotent: a
+/// settled turn and a closed tail are passed over. Prints `{"lost": n,
+/// "dropped": n, "closed": n}`.
+pub const SETTLE_CUT_TURNS: str = r#"import json, sys
+from pathlib import Path
+from hermes_state import SessionDB
+from hermes_state_runtime import begin_runtime_epoch, cancel_session_input, list_session_admissions, recover_session_inputs, resolve_unknown_session_input
+from gateway.session_ingress_media import release_admission_media
+from gateway.session_results import close_discarded_turn
+from gateway.session_unattended_unknown import is_unattended
+lost = dropped = closed = 0
+for p in sys.argv[1:]:
+    db = SessionDB(Path(p))
+    try:
+        epoch = begin_runtime_epoch(db, instance_id="fragment-boot")
+        recover_session_inputs(db, epoch=epoch)
+        roots = []
+        for s in db.list_gateway_sessions(platform="relay", active_only=False):
+            lineage = db.get_compression_lineage(s["id"])
+            root = lineage[0] if lineage else s["id"]
+            if root not in roots:
+                roots.append(root)
+        for root in roots:
+            for row in list_session_admissions(db, session_id=root):
+                if is_unattended(row):
+                    continue
+                if row["status"] == "unknown":
+                    resolve_unknown_session_input(db, epoch=epoch, admission_id=row["admission_id"], generation=row["generation"], _terminal_write=lambda conn, cut: close_discarded_turn(db, conn, cut))
+                    lost += 1
+                elif row["status"] == "queued":
+                    cancel_session_input(db, epoch=epoch, admission_id=row["admission_id"])
+                    dropped += 1
+                else:
+                    continue
+                release_admission_media(db, row["admission_id"])
+            if db._execute_write(lambda conn: close_discarded_turn(db, conn, {"target_session_id": root})):
+                closed += 1
+    finally:
+        db.close()
+print(json.dumps({"lost": lost, "dropped": dropped, "closed": closed}))
+"#
+
+/// What `SETTLE_CUT_TURNS` printed: the lost turns it settled, the
+/// messages it dropped unrun, and the tails it closed with no admission
+/// (its last line), or why that is not its answer.
+pub fn cut_turns_settled(out: str) -> (u64, u64, u64) fails { base.Oops } {
+    let line = (seq.reversed(out.lines()).find({ l => !base.trimmed(l).is_empty() }) ?? fail base.oops("it printed nothing"))
+    let v: std.json.Value = std.json.decode(line) catch { e => fail base.oops("${base.quoted(line)}: ${js.says(e)}") }
+    match (js.at(v, "lost").as_u64(), js.at(v, "dropped").as_u64(), js.at(v, "closed").as_u64()) {
+        (.Some(lost), .Some(dropped), .Some(closed)) => (lost, dropped, closed),
+        _ => fail base.oops("not its answer: $line"),
+    }
+}
+
+/// Where the boot keeps the digest of what the sessions' stored system
+/// prompts were built from (`prompt_inputs`), under the gateway's home.
+pub const PROMPT_STAMP: str = ".fragment_prompt_inputs"
+
+/// What of ours a session's system prompt is built from, as one digest
+/// (SHA-256, hex): the relay hint (`relay_hint`) and every skill file
+/// Hermes indexes into it (`files`, each its path and bytes:
+/// `skills::indexed`, the SKILL.md and DESCRIPTION.md files its own
+/// skills-index snapshot watches), in path order. A change to any of them
+/// (an image's hint or its platform or bundled skills, an owner's managed
+/// skills) is a prompt the stored ones lack (`REFRESH_PROMPTS`).
+pub fn prompt_inputs(hint: str, files: [(str, Vec<u8>)]) -> str {
+    let sorted: Vec<(str, Vec<u8>)> = seq.keep(files, { _ => true })
+    sorted.sort_by({ a, b => std.text.cmp(a.0, b.0) })
+    let h = std.crypto.Sha256.new()
+    h.update(b"hint\0")
+    h.update(std.bytes.of_str(hint))
+    for (path, bytes) in sorted {
+        h.update(b"\0file\0")
+        h.update(std.bytes.of_str(path))
+        h.update(b"\0")
+        h.update(std.crypto.sha256(bytes))
+    }
+    let digest = [0u8; 32]
+    h.finish_into(mut digest)
+    fragment.bridge.records.hex(digest)
+}
+
+/// Whether the sessions' stored system prompts may have been built from
+/// other inputs than `inputs` (`prompt_inputs`): the stamp the last
+/// refresh left (`PROMPT_STAMP`) is not it, or there is none (a computer
+/// that never stamped, whose prompts hold whatever it had then).
+pub fn inputs_changed(stamp: Option<str>, inputs: str) -> bool {
+    stamp != .Some(inputs.clone())
+}
+
+/// Every session of each `state.db` asked to rebuild its stored system
+/// prompt once, on its next turn, as Hermes' own `hermes sessions
+/// refresh-prompts` asks (a refresh epoch in the profile's state.db,
+/// `request_prompt_refresh`): history, session ids and the tools pin kept,
+/// one prompt-cache miss each, and the skills index read from disk again
+/// (its `rebuild_for_refresh`). Hermes replays a session's stored prompt on
+/// every later turn, rebuilding it only at a compression, a model change
+/// or `/new`, so a changed input (`prompt_inputs`) would otherwise reach
+/// only new chats (Austin, 2026-11-17: `VOICE`, which an open chat's agent
+/// never saw; a managed skill added to an owner's set, which it never
+/// listed). Run as the hermes user with each `state.db` as its arguments,
+/// at boot before the gateway starts or beside it (Hermes takes a request
+/// while it runs, a warm agent included). Prints `{"asked": n}`, n the
+/// databases.
+pub const REFRESH_PROMPTS: str = r#"import json, sys
+from pathlib import Path
+from hermes_state import SessionDB
+asked = 0
+for p in sys.argv[1:]:
+    db = SessionDB(Path(p))
+    try:
+        db.request_prompt_refresh(None)
+        asked += 1
+    finally:
+        db.close()
+print(json.dumps({"asked": asked}))
+"#
+
+/// What `REFRESH_PROMPTS` printed: the databases it asked (its last line),
+/// or why that is not its answer.
+pub fn prompts_refreshed(out: str) -> u64 fails { base.Oops } {
+    let line = (seq.reversed(out.lines()).find({ l => !base.trimmed(l).is_empty() }) ?? fail base.oops("it printed nothing"))
+    let v: std.json.Value = std.json.decode(line) catch { e => fail base.oops("${base.quoted(line)}: ${js.says(e)}") }
+    js.at(v, "asked").as_u64() ?? fail base.oops("not its answer: $line")
+}
+
+/// The gateway's control socket (Hermes' `gateway/control_socket.py`):
+/// `$HERMES_HOME/gateway.sock`, or the path its pointer file names when the
+/// home's is too long for a socket. One JSON line in, one out, per
+/// connection.
+pub const CONTROL_SOCKET: str = "gateway.sock"
+pub const CONTROL_POINTER: str = "gateway.sock.path"
+/// The control protocol's version (`CONTROL_PROTOCOL_VERSION`).
+pub const CONTROL_PROTOCOL: u64 = 1
+/// An answer is at most this many bytes (its `_MAX_RESPONSE_BYTES`).
+pub const CONTROL_ANSWER_MAX_BYTES: u64 = 512 * 1024
+
+/// One control request: `verb`, with no arguments.
+pub fn control_request(verb: str) -> str {
+    assert !verb.is_empty() && std.bytes.of_str(verb).all({ b => std.text.is_ascii_lower(b) || b == '-' }) // a control verb: {verb}
+    "${js.raw_of(js.obj([("verb", js.text(verb)), ("id", js.of(1i64)), ("protocol", js.of(CONTROL_PROTOCOL))]))}\n"
+}
+
+/// A control answer's `result`, or why there is none (`ok: false` names
+/// its error).
+pub fn control_answer(line: [u8]) -> std.json.Value fails { base.Oops } {
+    if line.len() > CONTROL_ANSWER_MAX_BYTES {
+        fail base.oops("an answer of ${line.len()} bytes")
+    }
+    let v: std.json.Value = std.json.decode_bytes(line) catch { e => fail base.oops("an answer that is not JSON: ${js.says(e)}") }
+    if js.at(v, "ok").as_bool() != .Some(true) {
+        fail base.oops("${(js.at(v, "error").as_str() ?? "refused, saying nothing")}")
+    }
+    let result = js.at(v, "result")
+    if !(result is .Object { .. }) { fail base.oops("an answer with no result") }
+    result.clone()
+}

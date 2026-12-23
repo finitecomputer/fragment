@@ -1,0 +1,405 @@
+/// A sync's rounds against a files route as the platform's.
+namespace fragment.hermes_boot.sync
+
+/// A files route as the platform's (`GET files`, `GET file?path=`,
+/// `POST files`), each change a new commit of the files it names.
+@derive(Default)
+priv struct Repo {
+    priv files: sorted.Map<str, (str, Vec<u8>)>,
+    priv commits: u32,
+    priv keys: Vec<str>,
+}
+
+priv fn Repo.put(mut me: Repo, path: str, body: [u8]) {
+    me.commits += 1
+    let _ = me.files.insert(path.clone(), ("c${me.commits}", body.to_vec()))
+}
+
+/// What the route answers.
+priv fn Repo.answers(mut me: Repo, req: http.Request, body: [u8]) -> http.Response {
+    assert req.header("x-fragment-agent") == .Some("juniper--k3x9") // as the agent
+    let path = req.path()
+    if req.method == "GET" && path == "/api/f/juniper--k3x9/files" {
+        let list = seq.map(me.files.entries_view(), { e => js.obj([("path", js.of(e.0)), ("size", js.of(e.1.1.len())), ("lastCommitSha", js.of(e.1.0))]) })
+        return fragment.bridge.net.json_answer(200, js.obj([("files", js.list(list))]))
+    }
+    if req.method == "GET" && path == "/api/f/juniper--k3x9/file" {
+        let q = req.query() ?? ""
+        let p = std.text.replace(q.strip_prefix("path=") ?? "", "%2F", "/")
+        return match me.files.get(p) {
+            .Some((_, b)) => http.respond(200, "application/octet-stream", b),
+            .None => fragment.bridge.net.refusal(404, "not_found", "no such file"),
+        }
+    }
+    if req.method == "POST" && path == "/api/f/juniper--k3x9/files" {
+        let v = base.sure((try js.parse_bytes(body)), "a change")
+        me.keys.push(js.word(v, "key"))
+        me.commits += 1
+        let c = "c${me.commits}"
+        for f in js.items(js.at(v, "files")) {
+            let p = js.word(f, "path")
+            if js.is_true(f, "delete") {
+                let _ = me.files.remove(p)
+            } else if js.at(f, "text").as_str() is .Some(t) {
+                let _ = me.files.insert(p, (c.clone(), std.bytes.of_str(t)))
+            } else {
+                let b = base.sure((try base64.decode(js.word(f, "base64"))), "its bytes")
+                let _ = me.files.insert(p, (c.clone(), b))
+            }
+        }
+        return fragment.bridge.net.json_answer(200, js.obj([("commit", js.of(c))]))
+    }
+    fragment.bridge.net.refusal(404, "not_found", path)
+}
+
+/// A profile and its agent's repo behind the fake files route.
+priv struct World {
+    priv listener: net.Listener,
+    priv stop: chan.Watch<bool>,
+    priv repo: std.sync.Mutex<Repo>,
+    /// What its rounds made, as `own` was told.
+    priv owned: std.sync.Mutex<Vec<str>>,
+    priv api: fragment.bridge.api.Api,
+    priv agent: fragment.bridge.runtime.Agent,
+    priv root: str,
+    priv profile: str,
+}
+
+priv fn World.new(name: str, had: [(str, str)]) -> World needs { bridge.All } {
+    fragment.bridge.log.set_quiet(true)
+    let repo = Repo.default()
+    for (p, body) in had {
+        repo.put(p, std.bytes.of_str(body))
+    }
+    let listener = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a socket")
+    let port = base.sure((try listener.port()), "its port")
+    let api = base.sure((try fragment.bridge.api.Api.new("http://127.0.0.1:$port")), "its API")
+    let agent = fragment.bridge.runtime.Agent { fragment: "juniper--k3x9", identity: "npub1j", name: "Juniper", owner: "npub1paul", credentials: [], key: .None, runtime: .None, claude: std.Default.default() }
+    let root = paths.join(os.temp_dir(), "hermes-boot-$name-${os.pid()}")
+    let _ = try files.remove_dir_all(root)
+    // the boot makes the profile before its first round (main.rs, `write_profile`)
+    let profile = paths.join(root, "profile")
+    base.sure((try files.create_dir_all(profile)), "the profile")
+    World { listener: move listener, stop: chan.Watch.new(false), repo: std.sync.Mutex.new(repo), owned: std.sync.Mutex.new(Vec.new<str>()), api: move api, agent, root, profile }
+}
+
+/// A round of `places` while its route is served.
+priv fn World.served_round(me: World, places: [Place]) -> Result<Done, SyncError> needs { bridge.All } {
+    let _ = me.stop.set(false)
+    scope {
+        let serving = fork { me.answers() }
+        let done = try round(me.api, me.agent, places, { p => me.tell(p) })
+        let _ = me.stop.set(true)
+        std.tasks.Task.join_ok(move serving)
+        done
+    }
+}
+
+priv fn World.answers(me: World) needs { bridge.All } {
+    http.serve(me.listener, me.stop, http.Limits {}, { mut call => me.answer(mut call) })
+}
+
+priv fn World.answer(me: World, mut call: http.Call) -> http.Response needs { bridge.All } {
+    let body = base.sure((try call.body(64 << 20)), "a request's body")
+    me.repo.with({ mut repo => repo.answers(call.request, body) })
+}
+
+priv fn World.tell(me: World, p: str) {
+    me.owned.with({ mut o => o.push(p.clone()) })
+}
+
+priv fn World.was_told(me: World, p: str) -> bool {
+    me.owned.with({ mut o => seq.has(o, p) })
+}
+
+priv fn World.free(move me: World) needs { bridge.All } {
+    let World { listener, stop, repo, owned, api, agent: _, root, profile: _ } = move me
+    let _ = repo.into_inner()
+    let _ = owned.into_inner()
+    listener.close()
+    stop.free()
+    api.free()
+    let _ = try files.remove_dir_all(root)
+}
+
+priv fn World.round(me: World) -> Done needs { bridge.All } {
+    base.sure(me.tried(), "a round")
+}
+
+priv fn World.tried(me: World) -> Result<Done, SyncError> needs { bridge.All } {
+    me.served_round([Place.hermes(me.profile)])
+}
+
+priv fn World.places_round(me: World, places: [Place]) -> Done needs { bridge.All } {
+    base.sure(me.served_round(places), "a round")
+}
+
+priv fn World.put(me: World, path: str, body: str) {
+    me.repo.with({ mut repo => repo.put(path, std.bytes.of_str(body)) })
+}
+
+/// `path` deleted on main.
+priv fn World.drops(me: World, path: str) {
+    me.repo.with({ mut repo => { let _ = repo.files.remove(path) } })
+}
+
+priv fn World.commits_asked(me: World) -> u64 {
+    me.repo.with({ mut repo => repo.keys.len() })
+}
+
+priv fn World.files_on_main(me: World) -> u64 {
+    me.repo.with({ mut repo => repo.files.len() })
+}
+
+priv fn World.on_main(me: World, path: str) -> Option<str> {
+    me.repo.with({ mut repo => repo.files.get(path) }).map({ move f => std.text.from_utf8_lossy(f.1) })
+}
+
+priv fn World.here(me: World, path: str) -> Option<str> needs { bridge.All } {
+    (try files.read_to_string(paths.join(me.profile, path))).ok()
+}
+
+priv fn World.write(me: World, path: str, body: str) needs { bridge.All } {
+    let at = paths.join(me.profile, path)
+    base.sure((try files.create_dir_all(base.must(paths.parent(at), "its folder"))), "its folder")
+    base.sure((try files.write_text(at, body)), "written")
+}
+
+/// How many files in the profile's `dir` have `mark` in their names.
+priv fn World.beside(me: World, dir: str, mark: str) -> u64 needs { bridge.All } {
+    let at = if dir.is_empty() { me.profile.clone() } else { paths.join(me.profile, dir) }
+    seq.keep(base.sure((try files.read_dir(at)), "the profile"), { e => e.name.contains(mark) }).len()
+}
+
+priv fn read(path: str) -> str needs { bridge.All } {
+    base.sure((try files.read_to_string(path)), "$path is read")
+}
+
+/// Goal: a round brings main's files into the profile, then commits the
+/// profile's changes back as the agent; a file both sides changed keeps
+/// main's, with the profile's beside it; a settled round does nothing.
+test "a round against the files route" {
+    provide { bridge.Host } {
+        let w = World.new("round", [("SOUL.md", "You are Juniper."), ("memories/MEMORY.md", "Paul likes tomatoes."), ("site/index.html", "not the agent's to keep")])
+        let d = w.round()
+        assert (d.pulled, d.pushed) == (2, 0)
+        assert w.here("SOUL.md") == .Some("You are Juniper.")
+        assert !files.exists(paths.join(w.profile, "site")) // only the agent's own files
+        assert w.round() == Done.default() // replay: settled
+
+        // Hermes writes a memory and a skill: committed back, once
+        w.write("memories/MEMORY.md", "Paul likes tomatoes. And basil.")
+        w.write("skills/pesto/SKILL.md", "# Pesto")
+        assert w.round().pushed == 2
+        assert w.on_main("memories/MEMORY.md") == .Some("Paul likes tomatoes. And basil.")
+        assert w.on_main("skills/pesto/SKILL.md").is_some()
+        assert w.commits_asked() == 1 // one commit
+        // the next round reads main's new commit of them and finds them the same
+        assert w.round() == Done.default()
+
+        // the owner edits SOUL.md while Hermes edits it too: main's wins, the profile's is kept
+        w.put("SOUL.md", "You are Juniper, a gardener.")
+        w.write("SOUL.md", "You are Juniper, a cook.")
+        assert w.round().conflicts == 1
+        assert w.here("SOUL.md") == .Some("You are Juniper, a gardener.")
+        let kept = w.beside("", "SOUL.md.local-")
+        assert kept == 1 // the profile's version beside it
+        // the kept copy is never pushed
+        assert w.round() == Done.default()
+
+        // deleted on main: deleted here (it was unchanged here)
+        w.drops("skills/pesto/SKILL.md")
+        assert w.round().deleted == 1
+        assert w.here("skills/pesto/SKILL.md").is_none()
+        // deleted here: deleted on main (it was unchanged there)
+        base.sure((try files.remove_file(paths.join(w.profile, "memories/MEMORY.md"))), "it is done")
+        assert w.round().pushed == 1
+        assert w.on_main("memories/MEMORY.md").is_none()
+        w.free()
+    }
+}
+
+/// Hermes writes a file, a round pushes it, and Hermes writes it again
+/// before the next round: main holds the copy this profile pushed, so
+/// the new write is pushed, never set aside as a conflict (a real
+/// agent's memory was, 2026-11-10: main's new commit read as an edit).
+test "a write after its own push is pushed" {
+    provide { bridge.Host } {
+        let w = World.new("twice", [("memories/MEMORY.md", "Paul likes tomatoes.")])
+        let _ = w.round()
+        w.write("memories/MEMORY.md", "Paul likes tomatoes.\n\u{a7}\nAnd basil.")
+        assert w.round().pushed == 1
+        w.write("memories/MEMORY.md", "Paul likes tomatoes.\n\u{a7}\nAnd basil.\n\u{a7}\nAnd pesto.")
+        let d = w.round()
+        assert d.pushed == 1 && d.conflicts == 0 && d.pulled == 0
+        assert w.on_main("memories/MEMORY.md") == .Some("Paul likes tomatoes.\n\u{a7}\nAnd basil.\n\u{a7}\nAnd pesto.")
+        assert w.here("memories/MEMORY.md") == .Some("Paul likes tomatoes.\n\u{a7}\nAnd basil.\n\u{a7}\nAnd pesto.")
+        let kept = w.beside("memories", ".local-")
+        assert kept == 0 // nothing set aside
+        // replay: settled
+        assert w.round() == Done.default()
+        w.free()
+    }
+}
+
+/// Goal (FIN-542): a Claude agent's own files sync too: its `SOUL.md`
+/// and `CLAUDE.md` in its working folder, Claude Code's memory as
+/// `memories/claude/`, from one listing, never Hermes' memories. Restart:
+/// either place lost alone (the work is saved as a record of its own)
+/// comes back from main, and deletes nothing there; each directory a
+/// pull makes below its base is the agent's.
+test "a claude agents own files come back from main" {
+    provide { bridge.Host } {
+        let w = World.new("claude", [("SOUL.md", "You are Rowan."), ("CLAUDE.md", "@AGENTS.md\nMy notes."), ("memories/MEMORY.md", "Hermes' own"), ("memories/claude/MEMORY.md", "- [Tomatoes](tomatoes.md)")])
+        let (work, home) = (paths.join(w.root, "work/rowan--k3x9"), paths.join(w.root, "hermes"))
+        let memory = paths.join(home, ".claude/projects/-data-work-rowan--k3x9/memory")
+        base.sure((try files.create_dir_all(home)), "it is done")
+        let places = Place.claude(work, memory, home)
+        let d = w.places_round(places)
+        assert (d.pulled, d.pushed) == (3, 0)
+        assert read(paths.join(work, "SOUL.md")) == "You are Rowan."
+        assert read(paths.join(work, "CLAUDE.md")) == "@AGENTS.md\nMy notes."
+        assert read(paths.join(memory, "MEMORY.md")) == "- [Tomatoes](tomatoes.md)"
+        assert !files.exists(paths.join(memory, "memories")) && !files.exists(paths.join(work, "memories")) // never Hermes' memories
+        for made in [work.clone(), paths.join(home, ".claude"), paths.join(home, ".claude/projects"), memory.clone(), paths.join(memory, "MEMORY.md")] {
+            assert w.was_told(made) // the agent's: {}
+        }
+        assert w.places_round(places) == Done.default() // replay: settled
+
+        // Claude Code writes a memory: committed back, as memories/claude/
+        base.sure((try files.write_text(paths.join(memory, "tomatoes.md"), "Paul likes tomatoes.")), "it is done")
+        assert w.places_round(places).pushed == 1
+        assert w.on_main("memories/claude/tomatoes.md") == .Some("Paul likes tomatoes.")
+
+        // each place lost alone: back from main, nothing deleted there
+        for lost in [memory.clone(), work.clone()] {
+            base.sure((try files.remove_dir_all(lost)), "it is done")
+            let d = w.places_round(places)
+            assert d.pulled == 2 && d.pushed == 0 && d.deleted == 0 // {}
+        }
+        assert read(paths.join(memory, "tomatoes.md")) == "Paul likes tomatoes."
+        assert read(paths.join(work, "SOUL.md")) == "You are Rowan."
+        assert w.files_on_main() == 5 // main whole
+
+        // Invalid: its folder cleaned, what was agreed kept: its soul and
+        // notes come back, never deleted on main
+        for p in ["SOUL.md", "CLAUDE.md"] {
+            base.sure((try files.remove_file(paths.join(work, p))), "it is done")
+        }
+        let d = w.places_round(places)
+        assert (d.pulled, d.pushed) == (2, 0)
+        assert read(paths.join(work, "SOUL.md")) == "You are Rowan."
+        assert w.on_main("SOUL.md") == .Some("You are Rowan.")
+        w.free()
+    }
+}
+
+/// Invalid: a file grown past `FILE_MAX_BYTES` (or made a link) on either
+/// side is left as it is: never deleted, never written over, on either side.
+test "a file past the bound is left alone on both sides" {
+    provide { bridge.Host } {
+        let w = World.new("unsynced", [("memories/MEMORY.md", "Paul likes tomatoes."), ("skills/pesto/SKILL.md", "# Pesto"), ("SOUL.md", "You are Juniper.")])
+        let _ = w.round()
+        let big = std.text.repeat("x", FILE_MAX_BYTES + 1)
+        // grown past the bound here: main keeps its copy
+        w.write("memories/MEMORY.md", big)
+        // made a link here: main keeps its copy
+        base.sure((try files.remove_file(paths.join(w.profile, "SOUL.md"))), "it is done")
+        base.sure((try files.symlink("/etc/hostname", paths.join(w.profile, "SOUL.md"))), "it is done")
+        // grown past the bound on main: the profile keeps its copy
+        w.put("skills/pesto/SKILL.md", std.text.repeat("y", FILE_MAX_BYTES + 1))
+        // new on both sides at once, past the bound on one: neither is written over
+        w.write("memories/notes.md", big)
+        w.put("memories/notes.md", "the owner's notes")
+        w.put("skills/bread/data.bin", std.text.repeat("z", FILE_MAX_BYTES + 1))
+        w.write("skills/bread/data.bin", "the agent's")
+        for _ in 0..2 {
+            let _ = w.round()
+            assert w.on_main("memories/MEMORY.md") == .Some("Paul likes tomatoes.")
+            assert w.on_main("SOUL.md") == .Some("You are Juniper.")
+            assert w.here("skills/pesto/SKILL.md") == .Some("# Pesto")
+            assert w.here("memories/notes.md") == .Some(big.clone())
+            assert w.on_main("skills/bread/data.bin").map({ move b => b.len() }) == .Some(FILE_MAX_BYTES + 1)
+        }
+        // back within the bound: it syncs again
+        w.write("memories/MEMORY.md", "Paul likes tomatoes. And basil.")
+        let _ = w.round()
+        assert w.on_main("memories/MEMORY.md") == .Some("Paul likes tomatoes. And basil.")
+        w.free()
+    }
+}
+
+/// Invalid: more than `FILES_MAX` files on either side refuse the round;
+/// nothing is deleted on either side for the ones past it.
+test "more files than the bound refuse the round" {
+    provide { bridge.Host } {
+        let names: Vec<str> = seq.map(seq.range(0, FILES_MAX), { i => "memories/m${std.text.repeat("0", 3 - "$i".len())}$i.md" })
+        let all: Vec<(str, str)> = seq.map(names, { n => (n.clone(), "m") })
+        let w = World.new("bound", all)
+        let _ = w.round()
+        // one more on main, sorted first
+        w.put("memories/a.md", "a")
+        let got = w.tried()
+        assert names.all({ n => w.here(n).is_some() }) // nothing deleted here
+        assert (got is .Err(.TooMany(side)) && side == "main") // refused: {got:?}
+        w.drops("memories/a.md")
+        let _ = w.round()
+        // one more here
+        w.write("memories/z.md", "z")
+        let got = w.tried()
+        assert names.all({ n => w.on_main(n).is_some() }) // nothing deleted on main
+        assert (got is .Err(.TooMany(side)) && side == "this computer") // refused: {got:?}
+        w.free()
+    }
+}
+
+/// Invalid: a directory the scan cannot read fails the round; its files
+/// are not read as deleted.
+test "an unreadable directory fails the round" {
+    provide { bridge.Host } {
+        let w = World.new("unreadable", [("skills/pesto/SKILL.md", "# Pesto")])
+        let _ = w.round()
+        let dir = paths.join(w.profile, "skills/pesto")
+        base.sure((try files.set_mode(dir, 0o000)), "it is done")
+        let readable = (try files.read_dir(dir)).is_ok() // root reads it anyway
+        let got = w.tried()
+        base.sure((try files.set_mode(dir, 0o755)), "it is done")
+        if !readable {
+            assert (got is .Err(.Profile(_))) // fails: {got:?}
+        }
+        assert w.on_main("skills/pesto/SKILL.md").is_some() // not deleted on main
+        w.free()
+    }
+}
+
+/// Restart: a profile retired (moved aside) and made again for the same
+/// agent starts from nothing: main's files come back, none is deleted.
+test "a fresh profile deletes nothing" {
+    provide { bridge.Host } {
+        let w = World.new("fresh", [("SOUL.md", "You are Juniper."), ("memories/MEMORY.md", "Paul likes tomatoes.")])
+        let _ = w.round()
+        base.sure((try files.rename(w.profile, paths.join(w.root, "retired"))), "it is done")
+        base.sure((try files.create_dir_all(w.profile)), "it is done")
+        for _ in 0..2 {
+            let _ = w.round()
+            assert w.on_main("SOUL.md") == .Some("You are Juniper.")
+            assert w.on_main("memories/MEMORY.md") == .Some("Paul likes tomatoes.")
+        }
+        assert w.here("memories/MEMORY.md") == .Some("Paul likes tomatoes.")
+        w.free()
+    }
+}
+
+/// Valid: a skill of the agent's named as one of Hermes' own is the
+/// agent's: fetched, and never deleted from main.
+test "a skill named as a bundled one is the agents" {
+    provide { bridge.Host } {
+        let w = World.new("bundled", [("skills/arxiv/SKILL.md", "# Mine")])
+        w.write("skills/.bundled_manifest", "arxiv:abc\n")
+        for _ in 0..2 {
+            let _ = w.round()
+        }
+        assert w.on_main("skills/arxiv/SKILL.md") == .Some("# Mine")
+        w.free()
+    }
+}

@@ -1,0 +1,1 @@
+Package { name: "fragment.nip98", caps: [], deps: [Dep { name: "fragment.secp", source: .Path { path: "../secp" } }] }

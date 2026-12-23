@@ -1,0 +1,424 @@
+namespace fragment.bridge.runtime.relay.wire
+
+/// A helper said beside `working`: its start names its turn and task,
+/// its end that it ended; a frame naming none says no helper. Invalid:
+/// no id, a long one, a turn that is no post id, both a turn and an
+/// end, neither.
+test "a helper beside working" {
+    assert (activity_child(js.obj([("working", js.yes(true))])))? == .None // an older plugin's
+    let started = activity_child(js.obj([
+        ("working", js.yes(true)),
+        ("turn", js.text("t-1")),
+        ("child", js.text("20261107_x")),
+        ("goal", js.text("Find venues")),
+    ]))?
+    assert started == .Some(("20261107_x", fragment.bridge.runtime.ChildChange.Started { turn: "t-1", goal: "Find venues" }))
+    assert (activity_child(js.obj([("working", js.yes(false)), ("child", js.text("c")), ("ended", js.yes(true))])))? == .Some(("c", fragment.bridge.runtime.ChildChange.Ended))
+    for bad in [
+        js.obj([("working", js.yes(true)), ("child", js.text("")), ("turn", js.text("t"))]),
+        js.obj([
+            ("working", js.yes(true)),
+            ("child", js.of(std.text.repeat("c", CHILD_RUNTIME_ID_MAX_BYTES + 1))),
+            ("turn", js.text("t")),
+        ]),
+        js.obj([("working", js.yes(true)), ("child", js.text("c")), ("turn", js.text("has space"))]),
+        js.obj([("working", js.yes(true)), ("child", js.text("c")), ("turn", js.text("t")), ("ended", js.yes(true))]),
+        js.obj([("working", js.yes(true)), ("child", js.text("c"))]),
+        js.obj([("working", js.yes(false)), ("child", js.text("c")), ("ended", js.text("yes"))]),
+        js.obj([("working", js.yes(false)), ("child", js.of(7i64)), ("ended", js.yes(true))]),
+    ] {
+        assert (try activity_child(bad)) is .Err(_) // {bad}
+    }
+}
+
+/// The response an end names: none when the frame is no end.
+priv fn response_of(v: std.json.Value) -> Option<Option<str>> {
+    let (_, step) = observed_tool(v)?
+    .Some(step.evidence?.response)
+}
+
+/// A call the model asked for is its turn, response, place, id, tool
+/// and preview; one with no turn, no response, no place, no tool, or an
+/// id that is no post id is none. An end names its response, or (an
+/// older image's) none; one naming no post id is none.
+test "an asked call" {
+    let (turn, call) = base.must(asked_call(js.obj([
+        ("turn", js.text("abc123")),
+        ("response", js.text("f00d-2")),
+        ("call", js.obj([
+            ("position", js.of(1i64)),
+            ("tool_call_id", js.text("call_0")),
+            ("tool", js.text("terminal")),
+            ("args", js.text("make deploy")),
+        ])),
+    ])), "a call")
+    assert (turn, call.response, call.position) == ("abc123", "f00d-2", 1)
+    assert (call.tool_call_id, call.tool) == ("call_0", "terminal")
+    assert (call.args, call.category) == ("make deploy", fragment.bridge.records.Category.Shell)
+    for bad in [
+        js.obj([
+            ("response", js.text("r")),
+            ("call", js.obj([("position", js.of(0i64)), ("tool_call_id", js.text("c")), ("tool", js.text("t"))])),
+        ]),
+        js.obj([
+            ("turn", js.text("t")),
+            ("call", js.obj([("position", js.of(0i64)), ("tool_call_id", js.text("c")), ("tool", js.text("t"))])),
+        ]),
+        js.obj([
+            ("turn", js.text("t")),
+            ("response", js.text("has space")),
+            ("call", js.obj([("position", js.of(0i64)), ("tool_call_id", js.text("c")), ("tool", js.text("t"))])),
+        ]),
+        js.obj([
+            ("turn", js.text("t")),
+            ("response", js.text("r")),
+            ("call", js.obj([("tool_call_id", js.text("c")), ("tool", js.text("t"))])),
+        ]),
+        js.obj([
+            ("turn", js.text("t")),
+            ("response", js.text("r")),
+            ("call", js.obj([("position", js.of(-1i64)), ("tool_call_id", js.text("c")), ("tool", js.text("t"))])),
+        ]),
+        js.obj([
+            ("turn", js.text("t")),
+            ("response", js.text("r")),
+            ("call", js.obj([("position", js.of(0i64)), ("tool_call_id", js.text("c")), ("tool", js.text(""))])),
+        ]),
+        js.obj([
+            ("turn", js.text("t")),
+            ("response", js.text("r")),
+            ("call", js.obj([("position", js.of(0i64)), ("tool_call_id", js.text("has space")), ("tool", js.text("t"))])),
+        ]),
+        js.obj([("turn", js.text("t")), ("tool_call_id", js.text("c")), ("tool", js.text("t")), ("status", js.text("ok"))]),
+    ] {
+        assert asked_call(bad).is_none() // {bad}
+    }
+    let end = js.obj([
+        ("turn", js.text("t")),
+        ("tool", js.text("terminal")),
+        ("args", js.text("ls")),
+        ("tool_call_id", js.text("call_0_d2")),
+        ("status", js.text("completed")),
+        ("duration_ms", js.of(3i64)),
+    ])
+    assert response_of(end) == .Some(.None) // an older image's end names none
+    let of = end.clone()
+    js.put(mut of, "response", js.text("f00d-2"))
+    assert response_of(of) == .Some(.Some("f00d-2"))
+    js.put(mut of, "response", js.text("has space"))
+    assert response_of(of) == .None
+}
+
+/// A question in words is an open clarify (`❓`, as Hermes' base
+/// adapter sends it, with or without numbered choices) or the prompt to
+/// type after "Other", in any language; anything else, an empty
+/// question included, is not one.
+test "a question in words" {
+    assert question("❓ What do you plant in your garden?") == .Some("What do you plant in your garden?")
+    assert question("  ❓ Which?\n\n  1. a\n  2. b\n\nReply with the number") == .Some("Which?\n\n  1. a\n  2. b\n\nReply with the number")
+    assert question("✏️ Type your answer:") == .Some("Type your answer:")
+    assert question("✏️ Digita la tua risposta:") == .Some("Digita la tua risposta:")
+    for not in ["What do you plant?", "📖 read_file x", "❓", "❓   ", "✏️", "💻 terminal ❓", "✍️ Writing notes.md"] {
+        assert question(not) == .None // {not}
+    }
+}
+
+/// A notice, its category by name.
+priv fn said_as(t: str) -> Option<(str, str)> {
+    let (c, w) = notice(t)?
+    .Some((c.as_str().clone(), w))
+}
+
+/// A notice is Hermes' message that starts with one of its notice
+/// glyphs: what it is about, its words without the glyph. A progress
+/// line (a tool's emoji, Hermes' default ones included), a question in
+/// words, a reply, or a glyph with no words is no notice.
+test "a notice is by its glyph" {
+    assert said_as("💾 Self-improvement review: Memory updated") == .Some(("memory", "Self-improvement review: Memory updated"))
+    assert said_as("⚠️ I seem to be stuck (no activity for 5 min).") == .Some(("warning", "I seem to be stuck (no activity for 5 min)."))
+    assert said_as("⚠ Compression aborted: x") == .Some(("warning", "Compression aborted: x"))
+    assert said_as("⚠️ Subagent failed — \"research\" after 12s.") == .Some(("warning", "Subagent failed — \"research\" after 12s."))
+    assert said_as("⏳ Compressing context — your message is queued") == .Some(("info", ("Compressing context — your message is queued")))
+    assert said_as("⌛ Approval timed out after 1 hour — the command was NOT run.") == .Some(("info", "Approval timed out after 1 hour — the command was NOT run."))
+    assert said_as("✅ Approved once") == .Some(("info", "Approved once"))
+    assert said_as("❌ Denied") == .Some(("warning", "Denied"))
+    assert said_as("  ℹ️ Context compression deferred") == .Some(("info", "Context compression deferred"))
+    assert said_as("⏱️ The AI model service is rate-limiting requests.") == .Some(("info", ("The AI model service is rate-limiting requests.")))
+    // a steer's word, a redirect's, a side question's answer: messages of their own (asides)
+    for not in ["💻 terminal: `ls`", "🔍 Searching the web for x", "⚙️ computer_use...", "⚡ some_tool", "📝 Updating skill x", "💬 thinking", "❓ Which one?", "✏️ Type your answer:", "Here is the answer.", "💾", "⚠️  ", "", "⏩ Steer queued into current run — arrives after the next tool call: 'x'", "↪ Redirected current run", "💬 /btw: \"why\"\n\nbecause"] {
+        assert said_as(not) == .None // {not}
+    }
+}
+
+/// Hermes' words for a bare silence marker are known whole (around
+/// whitespace), and only whole: a reply that quotes them, another
+/// warning, or a model's own `[SILENT]` is not them.
+test "hermes words for a bare silence" {
+    assert unexpected_silence(UNEXPECTED_SILENCE)
+    assert unexpected_silence("\n$UNEXPECTED_SILENCE  ")
+    for not in [
+        "[SILENT]",
+        "",
+        "⚠️ I seem to be stuck (no activity for 1 min).",
+        "⚠️ The model returned only a silence marker",
+        "Hermes said: $UNEXPECTED_SILENCE",
+        "$UNEXPECTED_SILENCE\n\nThe shelf is in stock.",
+    ] {
+        assert !unexpected_silence(not) // {not:?}
+    }
+}
+
+/// A reply's image links are Hermes': markdown images whose URL says it
+/// is one (an extension, FAL's CDN), http(s) only; a link, a page, a
+/// relative image, a broken one is none. Taken out, the text keeps the
+/// rest, with no blank lines piled where they were.
+test "a replys image links" {
+    let text = "Here it is:\n\n![a cat](https://v3.fal.media/files/abc/xyz)\n\nand ![two](http://cdn.test/b.PNG?x=1) too, [a link](https://e.test/c.png), ![page](https://e.test/page.html), ![mine](./__blob/aa), ![bad](https://e.test/x .png), ![x](ftp://e.test/x.png)"
+    let links = image_links(text)
+    assert links == [("![a cat](https://v3.fal.media/files/abc/xyz)", "https://v3.fal.media/files/abc/xyz"), ("![two](http://cdn.test/b.PNG?x=1)", "http://cdn.test/b.PNG?x=1")]
+    let rest = without_links(text, links.map({ pair => let (m, _) = pair; m.clone() }))
+    assert rest.starts_with("Here it is:\n\nand  too, [a link]") // {rest:?}
+    assert without_links("scripted: here it is\n\n![a](https://a.test/a.png)", ["![a](https://a.test/a.png)"]) == "scripted: here it is"
+    assert image_links("no images here ![unclosed](https://a.test/a.png").is_empty()
+    let many = base.concat([n for n in 0..12].map({ i => "![$i](https://a.test/$i.png) " }))
+    assert image_links(many).len() == fragment.bridge.limits.ATTACHMENTS_MAX
+}
+
+/// The gateway's own test vector (docs/bridge.md, "Hermes' Relay"): its
+/// token is ours, and ours is checked as the gateway mints it.
+test "a token is the gateways" {
+    let t = token("gw-test", "s3cr3t", 1_790_000_000)
+    assert t == "Z3ctdGVzdDoxNzkwMDAwMDAwOjc4OGFkOWU3NmUyNWQzMzQ0NGJjZWJhOGQ2ZWRkYzM0MmIzZjVjYjliZmU5MTQ5NzNjZjYzNzZhMzdhMWNlYWQ"
+    let bearer = "Bearer $t"
+    verify(.Some(bearer.clone()), "gw-test", "s3cr3t", 1_790_000_000)?
+    verify(.Some(bearer.clone()), "gw-test", "s3cr3t", 1_790_000_000 + TOKEN_SKEW_S)? // within the skew
+    assert (try verify(.Some(bearer.clone()), "gw-test", "s3cr3t", 1_790_000_000 + TOKEN_SKEW_S + 1)) is .Err(.Expired)
+    assert (try verify(.Some(bearer.clone()), "gw-test", "another", 1_790_000_000)) is .Err(.Unauthorized)
+    assert (try verify(.Some(bearer.clone()), "gw-other", "s3cr3t", 1_790_000_000)) is .Err(.Unauthorized)
+    let headers: Vec<Option<str>> = [.None, .Some(""), .Some("Bearer"), .Some("Bearer !!"), .Some("Basic Z3c="), .Some("Bearer Z3ctdGVzdDox")]
+    for bad in headers {
+        assert (try verify(bad, "gw-test", "s3cr3t", 1_790_000_000)) is .Err(.Unauthorized) // {bad:?}
+    }
+    verify(.Some("$bearer="), "gw-test", "s3cr3t", 1_790_000_000)? // padded
+    let t = token("a:b", "k", 10)
+    verify(.Some("Bearer $t"), "a:b", "k", 10)? // an id with colons splits from the right
+    // exp 0 never expires (Hermes' make_token with no ttl)
+    let forever = token("gw", "k", 0)
+    verify(.Some("Bearer $forever"), "gw", "k", std.i64.MAX - TOKEN_SKEW_S)?
+}
+
+/// The frame an action arrives as.
+priv fn asked_of(a: std.json.Value) -> FromGateway {
+    match frames("${js.obj([("type", js.text("outbound")), ("requestId", js.text("r1")), ("action", js.of(a))]).encode()}")[0] {
+        .Ok(f) => f.clone(),
+        .Err(e) => base.broken("a frame: $e"),
+    }
+}
+
+test "frames read one a line" {
+    let text = "{\"type\":\"hello\",\"platform\":\"relay\",\"botId\":\"\"}\n{\"type\":\"inbound_ack\",\"bufferId\":\"7\"}\n\nnot json\n{\"type\":\"going_idle\"}\n{\"type\":\"interrupt\"}"
+    let got = frames(text)
+    assert got.len() == 5
+    assert got[0] == .Ok(FromGateway.Hello)
+    assert got[1] == .Ok(FromGateway.InboundAck { buffer_id: "7" })
+    assert got[2].is_err()
+    assert got[3] == .Ok(FromGateway.GoingIdle)
+    assert got[4] == .Ok(FromGateway.Other("interrupt"))
+    assert asked_of(js.obj([("op", js.text("send")), ("chat_id", js.text("c")), ("content", js.text("Hi")), ("reply_to", js.text("12"))])) == FromGateway.Outbound { request_id: "r1", action: Action.Send { chat: "c", content: "Hi", reply: true, reply_to: .Some("12") } }
+    assert asked_of(js.obj([
+        ("op", js.text("send")),
+        ("chat_id", js.text("c")),
+        ("content", js.text("💻 terminal")),
+        ("reply_to", .Null),
+        ("metadata", js.obj([])),
+    ])) == FromGateway.Outbound { request_id: "r1", action: Action.Send { chat: "c", content: "💻 terminal", reply: false, reply_to: .None } }
+    assert asked_of(js.obj([
+        ("op", js.text("send")),
+        ("chat_id", js.text("c")),
+        ("content", js.text("x")),
+        ("metadata", js.obj([("notify", js.yes(true))])),
+    ])) == FromGateway.Outbound { request_id: "r1", action: Action.Send { chat: "c", content: "x", reply: true, reply_to: .None } }
+    assert asked_of(js.obj([
+        ("op", js.text("draft")),
+        ("chat_id", js.text("c")),
+        ("draft_id", js.of(3i64)),
+        ("content", js.text("He")),
+        ("final", js.yes(false)),
+    ])) == FromGateway.Outbound { request_id: "r1", action: Action.Draft { chat: "c", draft_id: 3, content: "He", done: false } }
+    let p = asked_of(js.obj([
+        ("op", js.text("prompt")),
+        ("chat_id", js.text("c")),
+        ("content", js.text("Run?")),
+        ("prompt_kind", js.text("approval")),
+        ("prompt_id", js.text("ab.12")),
+        ("options", js.list([js.obj([("id", js.text("once")), ("label", js.text("Allow Once")), ("style", js.text("primary"))]), js.obj([("id", js.text("deny")), ("label", js.text("Deny"))])])),
+    ]))
+    let .Outbound { action: .Prompt { prompt_id, options, clarify, .. }, .. } = p else { fail base.oops("a prompt") }
+    assert (prompt_id, clarify) == ("ab.12", false) // an approval
+    assert options[0] == fragment.bridge.records.PromptOption { id: "once", label: "Allow Once", style: .Some("primary"), words: false, computer: false }
+    assert options[1].style == .None
+    // a clarify's choices (Hermes' send_clarify): the question without its glyph, and "Other" answered in words
+    let c = asked_of(js.obj([
+        ("op", js.text("prompt")),
+        ("chat_id", js.text("c")),
+        ("content", js.text("❓ Which color?")),
+        ("prompt_kind", js.text("clarify")),
+        ("prompt_id", js.text("q.1")),
+        ("options", js.list([js.obj([("id", js.text("c0")), ("label", js.text("red"))]), js.obj([("id", js.text("other")), ("label", js.text("✏️ Other (type answer)"))])])),
+    ]))
+    let .Outbound { action: .Prompt { content, options, clarify, .. }, .. } = c else { fail base.oops("a prompt") }
+    assert (content, clarify) == ("Which color?", true) // the model's own question
+    assert options.map({ o => ("${o.id}", o.words) }) == [("c0", false), ("other", true)]
+    let .Outbound { action: .Prompt { options, .. }, .. } = asked_of(js.obj([
+        ("op", js.text("prompt")),
+        ("chat_id", js.text("c")),
+        ("content", js.text("Run?")),
+        ("prompt_kind", js.text("approval")),
+        ("prompt_id", js.text("ab.13")),
+        ("options", js.list([js.obj([("id", js.text("other")), ("label", js.text("Other"))])])),
+    ])) else { fail base.oops("a prompt") }
+    assert !options[0].words // only a clarify's Other takes words
+    assert asked_of(js.obj([("op", js.text("task_card"))])) == FromGateway.Outbound { request_id: "r1", action: Action.Unsupported { op: "task_card" } }
+    assert frames("{\"type\":\"outbound\"}")[0].is_err() // an outbound with no request id
+}
+
+test "what is sent is one frame a line" {
+    let d = descriptor()
+    assert d.ends_with("\n")
+    let v: std.json.Value = std.json.decode(base.trim_right(d))?
+    for k in ["contract_version", "platform", "label", "max_message_length", "supports_draft_streaming", "supports_edit", "supports_threads", "markdown_dialect", "len_unit"] {
+        assert !js.at(js.at(v, "descriptor"), k).is_null() // the gateway requires {k}
+    }
+    assert js.at(js.at(v, "descriptor"), "supported_ops") == js.all(SUPPORTED_OPS)
+    let media = [("http://127.0.0.1:1/relay/media/m1", "image/png")]
+    let m = Inbound { chat: "talk--k3x9/juniper--k3x9", chat_name: "talk", profile: "juniper--k3x9", message_id: "12", user_id: "npub1bob", user_name: "bob", text: "/new please", media: media, context: .None, command: false, quote: .None, topic: .None }
+    let i: std.json.Value = std.json.decode(inbound(m, "b4"))?
+    assert js.at(i, "bufferId") == js.of("b4")
+    assert js.at(js.at(i, "event"), "message_id") == js.of("12")
+    assert js.at(js.at(js.at(i, "event"), "source"), "profile") == js.of("juniper--k3x9")
+    assert js.at(js.at(js.at(i, "event"), "source"), "chat_type") == js.of("group")
+    assert js.at(js.at(i, "event"), "text") == js.of("\u{200b}/new please") // a leading slash is kept from reading as a command
+    assert js.at(js.nth(js.at(js.at(i, "event"), "media"), 0), "mime") == js.of("image/png")
+    assert js.at(i, "event").get_view("context").is_none() // no note, no context
+    // a note is the inbound's read-only context, never its text
+    let noted: std.json.Value = std.json.decode(inbound(Inbound { text: "good morning", context: .Some("Your previous turn…"), ..m.clone() }, "b5"))?
+    assert (js.at(js.at(noted, "event"), "text").clone(), js.at(js.at(noted, "event"), "context").clone()) == (js.text("good morning"), js.list([js.obj([("text", js.text("Your previous turn…"))])]))
+    let a: std.json.Value = std.json.decode(prompt_answer(Inbound { media: [], ..m.clone() }, "a1", "ab.12", "once"))?
+    assert js.at(js.at(a, "event"), "prompt_response") == js.obj([("prompt_id", js.text("ab.12")), ("option_id", js.text("once"))])
+    assert js.at(js.at(a, "event"), "text") == js.of("/once")
+    let s: std.json.Value = std.json.decode(interrupt("juniper--k3x9", "talk--k3x9/juniper--k3x9"))?
+    assert s == js.obj([
+        ("type", js.text("interrupt_inbound")),
+        ("session_key", js.text("agent:juniper--k3x9:relay:group:talk--k3x9/juniper--k3x9")),
+        ("chat_id", js.text("talk--k3x9/juniper--k3x9")),
+    ])
+    assert session_key("default", "c") == "agent:main:relay:group:c"
+    assert session_key("main", "c") == "agent:main~:relay:group:c"
+    // a command of the menu, sent as one by the agent's owner, is said as it is
+    let cmd: std.json.Value = std.json.decode(inbound(Inbound { text: "/usage", command: true, media: [], ..m.clone() }, "b6"))?
+    assert js.at(js.at(cmd, "event"), "text") == js.of("/usage")
+    // a quote is Hermes' quoted reply: the id it answers, and the text
+    let q = fragment.bridge.runtime.Quote { id: "t9", text: "the plan, step 1", own: true }
+    let quoted: std.json.Value = std.json.decode(inbound(Inbound { text: "do that one", quote: .Some(q), media: [], ..m.clone() }, "b7"))?
+    assert (js.at(js.at(quoted, "event"), "reply_to_message_id"), js.at(js.at(quoted, "event"), "reply_to")) == (js.text("t9"), js.obj([("text", js.text("the plan, step 1")), ("is_own", js.yes(true))]))
+    assert js.at(i, "event").get_view("reply_to").is_none() && js.at(i, "event").get_view("reply_to_message_id").is_none() // no quote, none
+}
+
+/// Goal (Paul, 2026-10-26): in its owner's SimpleX chat the agent is
+/// told, once in that chat's session, that what it says there reaches
+/// their phone: the chat's topic, on every inbound there (a turn's, an
+/// answer's, an aside's), its sender and text untouched; any other chat
+/// has none.
+test "its owners simplex chat says so as its topic" {
+    assert topic(true) == .Some(SIMPLEX_TOPIC)
+    assert topic(false) == .None
+    let m = Inbound { chat: "c", chat_name: "juniper-simplex", profile: "juniper--k3x9", message_id: "12", user_id: "npub1paul", user_name: "paul", text: "water the basil", media: [], context: .None, command: false, quote: .None, topic: topic(true) }
+    let i: std.json.Value = std.json.decode(inbound(m, "b1"))?
+    assert (js.at(js.at(js.at(i, "event"), "source"), "chat_topic"), js.at(js.at(js.at(i, "event"), "source"), "user_name"), js.at(js.at(i, "event"), "text")) == (js.of(SIMPLEX_TOPIC), js.text("paul"), js.text("water the basil"))
+    assert js.at(i, "event").get_view("context").is_none() // nothing beside the message: a voice memo's transcript reads as its message
+    let a: std.json.Value = std.json.decode(prompt_answer(m, "a1", "ab.12", "c0"))?
+    assert js.at(js.at(js.at(a, "event"), "source"), "chat_topic") == js.of(SIMPLEX_TOPIC) // an answer's too: the session's pin holds
+    let plain: std.json.Value = std.json.decode(inbound(Inbound { topic: topic(false), ..m.clone() }, "b2"))?
+    assert js.at(js.at(plain, "event"), "source").get_view("chat_topic").is_none() // any other chat: none
+    assert SIMPLEX_TOPIC.len() < 80 && !base.any_char(SIMPLEX_TOPIC, { c => c == '\n' || c == '`' || c == '"' }) // one short plain line: {SIMPLEX_TOPIC}
+}
+
+/// A side question's answer is read by its glyph line, in every
+/// locale of v0.21.6 (`💬 /btw: "…"`, `💬 /btw : « … »`, `💬 /btw:「…」`);
+/// its start (`💬 Side question: …`) answers the question's own message.
+test "a side questions answer" {
+    for yes in ["💬 /btw: \"which file?\"\n\nmain.rs", "💬 /btw : « quel fichier »\n\nmain.rs", "  💬 /btw:「どの」\n\nmain.rs", "❌ /btw failed: \"x\"\nno model", "❌ A /btw sikertelen: \"x\"\nno"] {
+        assert btw_answer(yes) // {yes}
+    }
+    for no in ["💬 Side question: \"which file?\"", "/btw which file?", "echo: 💬 /btw", "❌ the turn failed", "💬 hello\n/btw"] {
+        assert !btw_answer(no) // {no}
+    }
+}
+
+test "profiles are hermes ids" {
+    assert profile("juniper--k3x9") == "juniper--k3x9" // a fragment's name is one as it is
+    assert profile("Juniper.Paul") == "juniper-paul"
+    assert profile("-x.y") == "a-x-y"
+    assert profile("default") == "default-agent"
+    let long = "${std.text.repeat("a", 80)}--k3x9"
+    let p = profile(long)
+    assert p.len() <= 64 && valid_profile(p) // {p}
+    assert p != profile("${std.text.repeat("a", 81)}--k3x9") // two long names, two profiles
+    assert split_chat_id(chat_id("talk--k3x9", "juniper--k3x9", .None)) == .Some(("talk--k3x9", "juniper--k3x9"))
+    // a room's: a session of its own, in the same chat of the same agent
+    assert chat_id("slack--k3x9", "juniper--k3x9", .Some("C0123")) == "slack--k3x9/juniper--k3x9/C0123"
+    assert split_chat_id(chat_id("slack--k3x9", "juniper--k3x9", .Some("C0123"))) == .Some(("slack--k3x9", "juniper--k3x9"))
+    assert session_key("juniper--k3x9", chat_id("slack--k3x9", "juniper--k3x9", .Some("C0123"))) != session_key("juniper--k3x9", chat_id("slack--k3x9", "juniper--k3x9", .Some("D0456")))
+    assert session_key("juniper--k3x9", chat_id("slack--k3x9", "juniper--k3x9", .Some("C0123"))) != session_key("juniper--k3x9", chat_id("slack--k3x9", "juniper--k3x9", .None))
+    assert room_of_chat_id(chat_id("slack--k3x9", "juniper--k3x9", .Some("C0123"))) == .Some("C0123")
+    assert room_of_chat_id(chat_id("slack--k3x9", "juniper--k3x9", .None)) == .None
+    assert room_of_chat_id("slack--k3x9/juniper--k3x9/../x") == .None
+    assert split_chat_id("nochat") == .None
+}
+
+/// A step is a tool call's observed end, its outcome as observed: a
+/// frame without what makes one, or naming an outcome not ours, is none.
+test "a step is an observed end" {
+    for (status, ok) in [("completed", true), ("failed", false), ("timed_out", false), ("cancelled", false), ("blocked", false)] {
+        let v = js.obj([
+            ("turn", js.text("t-1")),
+            ("tool", js.text("terminal")),
+            ("args", js.text("ls")),
+            ("excerpt", js.text("Exit code: 0")),
+            ("tool_call_id", js.text("call_1")),
+            ("status", js.of(status)),
+            ("duration_ms", js.of(12i64)),
+        ])
+        let (turn, step) = base.must(observed_tool(v), status)
+        assert fragment.bridge.records.turn_step(turn, 1, step) == js.obj([
+            ("kind", js.text("turn.step")),
+            ("turn", js.text("t-1")),
+            ("step", js.of(1i64)),
+            ("tool", js.text("terminal")),
+            ("category", js.text("shell")),
+            ("args", js.text("ls")),
+            ("ok", js.of(ok)),
+            ("excerpt", js.text("Exit code: 0")),
+            ("tool_call_id", js.text("call_1")),
+            ("status", js.of(status)),
+            ("duration_ms", js.of(12i64)),
+        ])
+    }
+    let bare = js.obj([
+        ("turn", js.text("t-1")),
+        ("tool", js.text("memory")),
+        ("tool_call_id", js.text("call_1")),
+        ("status", js.text("completed")),
+        ("duration_ms", js.of(1i64)),
+    ])
+    assert observed_tool(bare).map({ move pair => let (_, s) = pair; (s.args, s.excerpt, s.category) }) == .Some(("", "", fragment.bridge.records.Category.Memory))
+    for (field, bad) in [("status", js.text("timeout")), ("status", js.text("ok")), ("turn", js.text("")), ("tool_call_id", js.text("a b")), ("tool", js.text("")), ("duration_ms", js.of(-1i64))] {
+        let v = bare.clone()
+        js.put(mut v, field, bad.clone())
+        assert observed_tool(v).is_none() // {v}
+    }
+    assert observed_tool(js.obj([("working", js.yes(true))])).is_none()
+    assert category_of("browser_snapshot") == fragment.bridge.records.Category.Browser
+    assert category_of("invented_tool") == fragment.bridge.records.Category.Other
+    assert uncursored("Hello ▉") == ("Hello", true)
+}

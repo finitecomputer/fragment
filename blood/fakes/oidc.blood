@@ -1,0 +1,585 @@
+/// An OpenID Connect provider, for the surface the identity door calls
+/// (crates/identity-door; docs/self-host.md, seam 4): discovery, the JWKS,
+/// the authorization endpoint and the token endpoint (OpenID Connect Core
+/// 1.0, Discovery 1.0; PKCE, RFC 7636). Brought over from fragment#1244,
+/// where the cell itself was its client.
+///
+/// It holds the client to what a strict provider does: PKCE with S256 and a
+/// nonce are required, the token request's redirect URI and verifier must
+/// match the authorization request's, a code is spent once, and the client
+/// authenticates with `client_secret_basic` or `client_secret_post` (as
+/// tsidp does: it takes no public client). Its id_tokens are signed RS256
+/// (or ES256: `sign_with`) by keys it publishes.
+///
+/// People are made on demand: an authorization request with `login_hint`
+/// signs in as that person at once (an email makes one with that email,
+/// verified; a hint without `@` makes one with no email, as a directory
+/// that releases none does); without one, a browser gets a one-field form
+/// (dev). A person's subject is derived from the email they were made with
+/// (`subject_of`), so a fake started again (dev's, at each `xtask dev`)
+/// hands each email the subject it had before, and never another's: the
+/// door names a person by `(issuer, subject)`.
+///
+/// Shaped as tsidp (`like_tsidp`, v0.0.18's server, read from its source):
+/// RS256 alone, no `email_verified` claim (a deployment vouches for its
+/// `email`), and subjects `userid:<n>`.
+///
+/// Levers: fail the next authorization, change or unverify an email,
+/// rotate the keys, spoil the next id_token (`Spoil`); and the counts a
+/// test reads.
+namespace fragment.fakes.oidc
+
+/// An id_token lives this long (tsidp's five minutes).
+const ID_TOKEN_TTL_S: i64 = 300
+/// The key generations published: the newest signs, the one before still
+/// verifies.
+const KEY_GENERATIONS: u64 = 2
+/// The RSA keys' size (tsidp's).
+const RSA_BITS: u64 = 2048
+
+pub struct User {
+    /// The `sub`.
+    pub id: str,
+    /// What the directory releases as their email: none, for a hint
+    /// without `@`.
+    pub email: Option<str>,
+    /// Whether the provider says it verified the email (`email_verified`).
+    pub verified: bool,
+}
+
+/// How the next id_token goes wrong (once), as a provider misconfigured,
+/// or someone between it and the cell, would make it.
+@derive(Copy, Eq)
+pub enum Spoil {
+    /// Issued for another client.
+    WrongAudience,
+    /// Issued by another issuer.
+    WrongIssuer,
+    /// Past its `exp` (issued twelve minutes ago, for five).
+    Expired,
+    /// For another sign-in's nonce.
+    WrongNonce,
+    /// The id_token the provider issued last, for an earlier sign-in, sent
+    /// again (a replay).
+    Replay,
+    /// Its signature's bytes changed.
+    BadSignature,
+    /// `alg: none`, with no signature.
+    AlgNone,
+    /// HS256, keyed with the client's secret.
+    Hs256,
+    /// Signed by a key the JWKS never publishes.
+    UnpublishedKey,
+    /// Signed by a key the JWKS never publishes, under the kid of one it
+    /// does: a forgery only the signature's check tells.
+    ForeignKey,
+}
+
+/// Which algorithm the provider signs with.
+@derive(Copy, Eq)
+pub enum Alg {
+    Rs256,
+    Es256,
+}
+
+/// One key generation: an RSA key and an EC key, each with its kid.
+struct Keys {
+    generation: u32,
+    rsa: fragment.crypto.RsaPrivateKey,
+    ec: fragment.crypto.SigningKey,
+}
+
+priv fn Keys.make(generation: u32) -> Keys needs { task.All } {
+    let rsa = fragment.crypto.RsaPrivateKey.from_seed(random_32(), RSA_BITS)
+    loop {
+        // a scalar out of range, once in 2^32
+        if (try fragment.crypto.SigningKey.from_slice(random_32())) is .Ok(ec) {
+            return Keys { generation, rsa, ec }
+        }
+    }
+}
+
+priv fn random_32() -> [u8; 32] needs { task.All } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(32) catch { _ => base.broken("no randomness") }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}
+
+priv fn Keys.rsa_kid(me: Keys) -> str {
+    "rsa-${me.generation}"
+}
+
+priv fn Keys.ec_kid(me: Keys) -> str {
+    "ec-${me.generation}"
+}
+
+priv fn Keys.jwks(me: Keys, ec: bool) -> Vec<std.json.Value> {
+    let keys = [js.obj([
+        ("kty", js.text("RSA")),
+        ("use", js.text("sig")),
+        ("alg", js.text("RS256")),
+        ("kid", js.text(me.rsa_kid())),
+        ("n", js.text(base64.encode_url(me.rsa.n()))),
+        ("e", js.text(base64.encode_url(me.rsa.e()))),
+    ])]
+    if ec {
+        let point = me.ec.verifying_key().to_sec1_bytes()
+        keys.push(js.obj([
+            ("kty", js.text("EC")),
+            ("use", js.text("sig")),
+            ("alg", js.text("ES256")),
+            ("crv", js.text("P-256")),
+            ("kid", js.text(me.ec_kid())),
+            ("x", js.text(base64.encode_url(point[1..33]))),
+            ("y", js.text(base64.encode_url(point[33..]))),
+        ]))
+    }
+    keys
+}
+
+/// A compact JWS of `claims` (`header` given), signed as its `alg` says.
+priv fn Keys.sign(me: Keys, header: std.json.Value, claims: std.json.Value) -> str {
+    let input = "${part(header)}.${part(claims)}"
+    let sig: Vec<u8> = match js.at(header, "alg").as_str() {
+        .Some("RS256") => me.rsa.sign(std.bytes.of_str(input)),
+        .Some("ES256") => me.ec.sign(std.bytes.of_str(input)).to_bytes().to_vec(),
+        _ => base.broken("the fake signs RS256 or ES256"),
+    }
+    "$input.${base64.encode_url(sig)}"
+}
+
+/// A JWS's part: `v`'s JSON in base64url.
+priv fn part(v: std.json.Value) -> str {
+    base64.encode_url(std.bytes.of_str(v.encode()))
+}
+
+/// A code handed out at the authorization endpoint, spent at the token endpoint.
+struct Code {
+    user: str,
+    redirect_uri: str,
+    challenge: str,
+    nonce: str,
+}
+
+struct State {
+    users: Vec<User>,
+    codes: sorted.Map<str, Code>,
+    /// The newest last; at most `KEY_GENERATIONS`.
+    keys: Vec<Keys>,
+    /// A key never published (`Spoil::UnpublishedKey` and `ForeignKey` sign with it).
+    stray: Keys,
+    alg: Alg,
+    tsidp: bool,
+    next_error: Option<str>,
+    spoil: Option<Spoil>,
+    /// The id_token issued last (`Spoil::Replay` sends it again).
+    last: Option<str>,
+    counter: u64,
+    jwks_fetches: u64,
+    /// How each token request authenticated, in order.
+    auth: Vec<str>,
+    /// Each authorization request's `prompt`, in order ("" for none).
+    prompts: Vec<str>,
+    /// Token requests answered with an id_token.
+    issued: u64,
+}
+
+/// A person's subject: derived from the email (or the username) they were
+/// made with, so a fake started again gives each the subject it had, and
+/// no one another's.
+pub fn subject_of(hint: str, tsidp: bool) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(std.text.ascii_lower_str(hint)))
+    match tsidp {
+        // tsidp's `userid:<decimal>` (a Tailscale user id)
+        true => "userid:${first_8(digest) >> 12}",
+        false => "sub-${std.enc.hex_str(digest[..8])}",
+    }
+}
+
+/// The digest's first eight bytes, the greatest first.
+priv fn first_8(digest: [u8; 32]) -> u64 {
+    let n = 0u64
+    for i in 0..8 { n = n << 8 | digest[i].to_u64() }
+    n
+}
+
+priv fn State.next(mut me: State, prefix: str) -> str {
+    me.counter += 1
+    "$prefix-${base.fmt(me.counter, "08")}"
+}
+
+priv fn State.user_for(mut me: State, hint: str) -> User {
+    let email: Option<str> = (if hint.contains("@") { .Some(std.text.ascii_lower_str(hint)) } else { .None })
+    let id = subject_of(hint, me.tsidp)
+    if seq.find(me.users, { u => u.id == id }) is .Some(u) {
+        return u
+    }
+    let user = User { id, email, verified: true }
+    me.users.push(user.clone())
+    user
+}
+
+priv fn State.signer(me: State) -> Keys {
+    base.must(seq.last(me.keys), "a key generation")
+}
+
+pub struct Oidc {
+    /// The issuer: the base URL, exactly as its id_tokens' `iss`.
+    pub url: str,
+    pub client_id: str,
+    pub client_secret: str,
+    state: std.sync.Mutex<State>,
+    server: fragment.fakes.http.Server,
+}
+
+priv fn problem(status: u16, error: str, description: str) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(status, js.obj([("error", js.text(error)), ("error_description", js.text(description))]))
+}
+
+priv fn redirect(to: str) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.bytes(302, "text/plain", []).with_header("location", to)
+}
+
+priv fn with_query(to: str, pairs: [(str, str)]) -> str {
+    let u = base.sure(try base.url(to), "a redirect URI is a URL")
+    let form = forms.new()
+    for (k, v) in pairs { form.add(k, v) }
+    form.onto(u)
+}
+
+priv fn now_s() -> i64 needs { task.All } {
+    (os.now_ms() / 1000).to_i64()
+}
+
+/// The client's id and secret, as the request authenticates with them,
+/// and how: `client_secret_basic` (RFC 6749 2.3.1: each form-encoded, then
+/// base64), `client_secret_post`, or `none`.
+priv fn client_of(req: fragment.fakes.http.Request, form: Map<str, str>) -> Option<(str, Option<str>, str)> {
+    let basic = req.header("authorization").and_then({ move a => (try a.strip_prefix("Basic ")).ok() })
+    if basic is .Some(basic) {
+        let bytes = (try base64.decode(basic)).ok()?
+        let decoded = (try std.text.from_utf8(bytes)).ok()?
+        let (id, secret) = base.split_once(decoded, ":")?
+        return .Some((decoded_form(id)?, .Some(decoded_form(secret)?), "client_secret_basic"))
+    }
+    let id = form.lookup("client_id")?
+    match form.lookup("client_secret") {
+        .Some(secret) => .Some((id, .Some(secret), "client_secret_post")),
+        .None => .Some((id, .None, "none")),
+    }
+}
+
+/// Text as a form wrote it.
+priv fn decoded_form(s: str) -> Option<str> {
+    let pairs = forms.pairs(std.bytes.of_str("x=$s"))
+    if pairs.is_empty() { return .None }
+    .Some(pairs[0].1.clone())
+}
+
+/// Serves on a free port for one client: its id and secret.
+pub fn Oidc.start(client_id: str, client_secret: str) -> Oidc needs { task.All } fails { os.Error } {
+    Oidc.start_on(0, client_id, client_secret)?
+}
+
+pub fn Oidc.start_on(port: u16, client_id: str, client_secret: str) -> Oidc needs { task.All } fails { os.Error } {
+    let server = fragment.fakes.http.Server.start(port)?
+    let state = std.sync.Mutex.new(State {
+        users: [],
+        codes: sorted.Map.new(),
+        keys: [Keys.make(1)],
+        stray: Keys.make(0),
+        alg: Alg.Rs256,
+        tsidp: false,
+        next_error: .None,
+        spoil: .None,
+        last: .None,
+        counter: 0,
+        jwks_fetches: 0,
+        auth: [],
+        prompts: [],
+        issued: 0,
+    })
+    // the issuer is where the fake answers
+    Oidc { url: server.url.clone(), client_id: client_id.clone(), client_secret: client_secret.clone(), state, server }
+}
+
+/// Answers until `stop`: fork it.
+pub fn Oidc.serves(me: Oidc) needs { task.All } {
+    me.server.serves({ req => me.handles(req) })
+}
+
+pub fn Oidc.stop(me: Oidc) {
+    me.server.stop()
+}
+
+pub fn Oidc.free(move me: Oidc) needs { task.All } {
+    let Oidc { state, server, .. } = move me
+    let _ = std.sync.Mutex.into_inner(move state)
+    server.free()
+}
+
+/// Its answer to one request, as its server gives it.
+pub fn Oidc.handles(me: Oidc, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    me.state.with({ mut s => answer(mut s, me, req) })
+}
+
+/// What the sign-in's form keeps of the request it came with.
+const FIELDS: [str; 8] = ["client_id", "redirect_uri", "response_type", "scope", "state", "nonce", "code_challenge", "code_challenge_method"]
+
+/// A query's value, "" for none.
+priv fn q(req: fragment.fakes.http.Request, key: str) -> str {
+    req.query.lookup(key) ?? ""
+}
+
+/// The error the next authorization answers with, taken.
+priv fn taken(mut o: Option<str>) -> Option<str> {
+    let held = o.clone()
+    o = .None
+    held
+}
+
+priv fn has_openid(scope: str) -> bool {
+    for x in scope.split(" ") {
+        if x == "openid" { return true }
+    }
+    false
+}
+
+/// The code's sign-in, once.
+priv fn State.spend(mut me: State, code: str) -> Option<Code> {
+    me.codes.remove(code)
+}
+
+priv fn answer(mut s: State, me: Oidc, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    match (req.method, req.path) {
+        ("GET", "/.well-known/openid-configuration") => {
+            let algs: Vec<str> = if s.tsidp { ["RS256"] } else { ["RS256", "ES256"] }
+            fragment.fakes.http.Response.json(
+                200,
+                js.obj([
+                    ("issuer", js.text(me.url)),
+                    ("authorization_endpoint", js.text("${me.url}/authorize")),
+                    ("token_endpoint", js.text("${me.url}/token")),
+                    ("jwks_uri", js.text("${me.url}/jwks")),
+                    ("response_types_supported", js.list([js.text("code")])),
+                    ("subject_types_supported", js.list([js.text("public")])),
+                    ("id_token_signing_alg_values_supported", js.list(seq.map(algs, { a => js.text(a) }))),
+                    ("code_challenge_methods_supported", js.list([js.text("S256")])),
+                    ("token_endpoint_auth_methods_supported", js.list([js.text("client_secret_basic"), js.text("client_secret_post")])),
+                    ("scopes_supported", js.list([js.text("openid"), js.text("email"), js.text("profile")])),
+                    ("claims_supported", js.list([js.text("sub"), js.text("iss"), js.text("aud"), js.text("exp"), js.text("iat"), js.text("nonce"), js.text("email"), js.text("email_verified")])),
+                ]),
+            )
+        }
+        ("GET", "/jwks") => {
+            s.jwks_fetches += 1
+            let ec = !s.tsidp
+            let keys: Vec<std.json.Value> = seq.flat_map(s.keys, { k => k.jwks(ec) })
+            fragment.fakes.http.Response.json(200, js.obj([("keys", js.list(keys))]))
+        }
+        ("GET", "/authorize") | ("GET", "/authorize/as") => {
+            if q(req, "client_id") != me.client_id {
+                return problem(400, "invalid_client", "unknown client_id")
+            }
+            let back = q(req, "redirect_uri")
+            if q(req, "response_type") != "code" || (try base.url(back)).is_err() {
+                return problem(400, "invalid_request", "response_type=code and a redirect_uri")
+            }
+            if !has_openid(q(req, "scope")) {
+                return problem(400, "invalid_scope", "openid is required")
+            }
+            if q(req, "code_challenge_method") != "S256" || q(req, "code_challenge").len() != 43 || q(req, "nonce").is_empty() {
+                return redirect(with_query(back, [("error", "invalid_request"), ("error_description", "PKCE with S256, and a nonce, are required"), ("state", q(req, "state"))]))
+            }
+            if req.path == "/authorize" {
+                s.prompts.push(q(req, "prompt"))
+            }
+            if taken(mut s.next_error) is .Some(error) {
+                return redirect(with_query(back, [("error", error), ("error_description", "a failure the test asked for"), ("state", q(req, "state"))]))
+            }
+            let hint = q(req, "login_hint")
+            if hint.is_empty() {
+                // a person at a browser: who are you?
+                let fields = ""
+                for k in FIELDS {
+                    fields.push("<input type=\"hidden\" name=\"$k\" value=\"${q(req, k).replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;")}\">")
+                }
+                let page = "<!doctype html><meta name=\"viewport\" content=\"width=device-width\"><title>OpenID Connect (fake)</title><style>body{font:16px system-ui;margin:2rem auto;max-width:28rem;padding:0 1rem}input[name=login_hint]{width:100%;font:inherit;padding:.4rem;box-sizing:border-box}button{font:inherit;margin-top:.6rem;padding:.4rem 1rem}</style><form action=\"/authorize/as\" method=\"get\">\n<p>The OpenID Connect fake: sign in as (an email, or a username its directory releases no email for)</p>$fields<input name=\"login_hint\" value=\"dev@fragment.localhost\" size=\"32\"><br><button>Sign in</button></form>"
+                return fragment.fakes.http.Response.bytes(200, "text/html; charset=utf-8", std.bytes.of_str(page))
+            }
+            let user = s.user_for(hint)
+            let code = s.next("code")
+            let _ = s.codes.insert(code.clone(), Code { user: user.id.clone(), redirect_uri: back.clone(), challenge: q(req, "code_challenge"), nonce: q(req, "nonce") })
+            redirect(with_query(back, [("code", code), ("state", q(req, "state"))]))
+        }
+        ("POST", "/token") => {
+            if !(req.header("content-type") is .Some(c) && c.starts_with("application/x-www-form-urlencoded")) {
+                return problem(400, "invalid_request", "a token request is form-encoded")
+            }
+            let form: Map<str, str> = Map.new()
+            for (k, v) in forms.pairs(req.body) { form.insert(k.clone(), v.clone()) }
+            let .Some((id, given, how)) = client_of(req, form) else {
+                return problem(401, "invalid_client", "no client authentication")
+            }
+            s.auth.push(how.clone())
+            if id != me.client_id || given != .Some(me.client_secret.clone()) {
+                return problem(401, "invalid_client", "the client id or secret is wrong")
+            }
+            if form.lookup("grant_type") != .Some("authorization_code") {
+                return problem(400, "unsupported_grant_type", "authorization_code only")
+            }
+            let .Some(code) = s.spend(form.lookup("code") ?? "") else {
+                return problem(400, "invalid_grant", "the code is invalid or was used")
+            }
+            if form.lookup("redirect_uri") != .Some(code.redirect_uri.clone()) {
+                return problem(400, "invalid_grant", "the redirect_uri is not the authorization request's")
+            }
+            let verifier = form.lookup("code_verifier") ?? ""
+            let challenge = base64.encode_url(std.crypto.sha256(std.bytes.of_str(verifier)))
+            if challenge != code.challenge {
+                return problem(400, "invalid_grant", "the code_verifier does not match the code_challenge")
+            }
+            let user = base.must(seq.find(s.users, { u => u.id == code.user }), "a code names a user")
+            let spoil = s.spoil
+            s.spoil = .None
+            let now = now_s()
+            let (iat, exp) = match spoil {
+                .Some(.Expired) => (now - 720, now - 420),
+                _ => (now, now + ID_TOKEN_TTL_S),
+            }
+            let claims = js.obj([
+                ("iss", js.text(if spoil == .Some(Spoil.WrongIssuer) { "https://another-issuer.example" } else { me.url.clone() })),
+                ("sub", js.text(user.id)),
+                ("aud", js.text(if spoil == .Some(Spoil.WrongAudience) { "another-client" } else { me.client_id.clone() })),
+                ("exp", js.of(exp)),
+                ("iat", js.of(iat)),
+                ("nbf", js.of(iat - 300)),
+                ("nonce", js.text(if spoil == .Some(Spoil.WrongNonce) { "another-sign-in" } else { code.nonce.clone() })),
+            ])
+            if user.email is .Some(email) {
+                js.put(mut claims, "email", js.text(email))
+                if !s.tsidp {
+                    js.put(mut claims, "email_verified", js.yes(user.verified))
+                }
+            }
+            let strays = spoil == .Some(Spoil.UnpublishedKey) || spoil == .Some(Spoil.ForeignKey)
+            let keys = if strays { s.stray.clone() } else { s.signer() }
+            let named = if spoil == .Some(Spoil.ForeignKey) { s.signer() } else { keys.clone() }
+            let (alg, kid) = match s.alg {
+                .Rs256 => ("RS256", named.rsa_kid()),
+                .Es256 => ("ES256", named.ec_kid()),
+            }
+            let id_token = match spoil {
+                .Some(.Replay) => base.must(s.last.clone(), "a replay sends an id_token issued before"),
+                .Some(.AlgNone) => "${part(js.obj([("alg", js.text("none")), ("typ", js.text("JWT"))]))}.${part(claims)}.",
+                .Some(.Hs256) => {
+                    let input = "${part(js.obj([("alg", js.text("HS256")), ("typ", js.text("JWT")), ("kid", js.text(kid))]))}.${part(claims)}"
+                    let mac = fragment.crypto.Hmac.new(std.bytes.of_str(me.client_secret))
+                    mac.update(std.bytes.of_str(input))
+                    "$input.${base64.encode_url(mac.finalize())}"
+                }
+                _ => keys.sign(js.obj([("alg", js.text(alg)), ("typ", js.text("JWT")), ("kid", js.text(kid))]), claims),
+            }
+            let id_token = match spoil {
+                .Some(.BadSignature) => {
+                    let (input, sig) = base.must(base.rsplit_once(id_token, "."), "a JWS")
+                    let bytes = base.sure(try base64.decode_url(sig), "base64url")
+                    bytes[0] = bytes[0] ^ 0x55
+                    "$input.${base64.encode_url(bytes)}"
+                }
+                _ => id_token,
+            }
+            s.last = .Some(id_token.clone())
+            s.issued += 1
+            let access = s.next("access")
+            fragment.fakes.http.Response.json(200, js.obj([
+                ("access_token", js.text(access)),
+                ("token_type", js.text("Bearer")),
+                ("expires_in", js.of(ID_TOKEN_TTL_S)),
+                ("id_token", js.text(id_token)),
+                ("scope", js.text("openid email profile")),
+            ]))
+                .with_header("cache-control", "no-store")
+        }
+        _ => problem(404, "not_found", "no such route"),
+    }
+}
+
+/// The person a hint signs in as (made the first time).
+pub fn Oidc.user(me: Oidc, hint: str) -> User {
+    me.state.with({ mut s => s.user_for(hint) })
+}
+
+/// A person's email changes; their `sub` does not.
+pub fn Oidc.set_email(me: Oidc, id: str, email: str) {
+    me.state.with({ mut s =>
+        for u in mut s.users {
+            if u.id == id { u.email = .Some(email.clone()) }
+        }
+    })
+}
+
+/// Whether the provider says it verified a person's email.
+pub fn Oidc.set_verified(me: Oidc, id: str, verified: bool) {
+    me.state.with({ mut s =>
+        for u in mut s.users {
+            if u.id == id { u.verified = verified }
+        }
+    })
+}
+
+/// Shaped as tsidp (or not): RS256 alone, no `email_verified`, and
+/// subjects `userid:<n>` for people made from now on.
+pub fn Oidc.like_tsidp(me: Oidc, on: bool) {
+    me.state.with({ mut s => s.tsidp = on })
+}
+
+/// The next authorization redirects back with this error.
+pub fn Oidc.fail_next(me: Oidc, error: str) {
+    me.state.with({ mut s => s.next_error = .Some(error.clone()) })
+}
+
+/// The next id_token goes wrong this way.
+pub fn Oidc.spoil_next(me: Oidc, how: Spoil) {
+    me.state.with({ mut s => s.spoil = .Some(how) })
+}
+
+/// Signs with this algorithm from now on.
+pub fn Oidc.sign_with(me: Oidc, alg: Alg) {
+    me.state.with({ mut s => s.alg = alg })
+}
+
+/// A new key generation signs from now on, published at once beside
+/// the one before (the oldest beyond `KEY_GENERATIONS` withdrawn).
+pub fn Oidc.rotate_keys(me: Oidc) needs { task.All } {
+    let generation = me.state.with({ mut s => s.signer().generation + 1 })
+    let fresh = Keys.make(generation)
+    me.state.with({ mut s =>
+        s.keys.push(fresh.clone())
+        while s.keys.len() > KEY_GENERATIONS {
+            let _ = try s.keys.remove(0)
+        }
+    })
+}
+
+/// How many times the JWKS was fetched.
+pub fn Oidc.jwks_fetches(me: Oidc) -> u64 {
+    me.state.with({ mut s => s.jwks_fetches })
+}
+
+/// How many id_tokens it issued.
+pub fn Oidc.issued(me: Oidc) -> u64 {
+    me.state.with({ mut s => s.issued })
+}
+
+/// How each token request authenticated, oldest first.
+pub fn Oidc.token_auth(me: Oidc) -> Vec<str> {
+    me.state.with({ mut s => s.auth.clone() })
+}
+
+/// Each authorization request's `prompt` ("" for none), oldest first.
+pub fn Oidc.prompts(me: Oidc) -> Vec<str> {
+    me.state.with({ mut s => s.prompts.clone() })
+}
+

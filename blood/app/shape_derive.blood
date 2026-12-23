@@ -1,0 +1,91 @@
+/// `@derive(app.Shape)` for a struct: its members' names, and a call each.
+namespace app
+
+/// A member as JSON has it.
+priv struct Member { name: str, optional: bool, flat: bool }
+
+priv fn member_of(f: std.meta.Field) -> Member fails { std.meta.Refused } {
+    let name = std.meta.attr_str(f.attrs, "rename", f.name)?
+    for c in std.bytes.of_str(name) {
+        if c < 32 || c > 126 || c == QUOTE || c == COMMA || c == 92 {
+            fail std.meta.Refused { field: f.name.clone(), reason: "app.Shape names a member in plain ASCII, without a comma, a quote or a backslash" }
+        }
+    }
+    Member { name, optional: std.meta.attr_bool(f.attrs, "omit_empty")?, flat: std.meta.attr_bool(f.attrs, "flatten")? }
+}
+
+priv fn call(mut b: std.meta.Builder, f: std.meta.Def, ty: std.meta.Ty, move args: Vec<std.meta.CallArg>) -> std.meta.Expr {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: f, type_args: [ty], has_member: false, member: "", args })
+}
+
+priv fn say_body(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>) -> std.meta.Expr fails { std.meta.Refused } {
+    let (say, some) = (std.meta.declared_use(s, "app.codec.say")?, std.meta.declared_use(s, "app.codec.say_some")?)
+    let (flat, open, close) = (std.meta.declared_use(s, "app.codec.say_flat")?, std.meta.declared_use(s, "app.codec.open")?, std.meta.declared_use(s, "app.codec.close")?)
+    let (x, out) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let stmts: Vec<std.meta.Expr> = [quote { $open(mut $out) }]
+    for f in fields {
+        let m = member_of(f)?
+        let value = std.meta.field_expr(mut b, x, f.name)
+        if m.flat {
+            stmts.push(call(mut b, flat, f.ty, [std.meta.read_arg(value), std.meta.inout_arg(out)]))
+            continue
+        }
+        let name = std.meta.str_lit(mut b, "\"${m.name}\":")
+        let args: Vec<std.meta.CallArg> = [std.meta.read_arg(value), std.meta.read_arg(name), std.meta.inout_arg(out)]
+        if m.optional {
+            let std.Option.Some(inner) = std.meta.instance_item(s, f.ty, "std.Option") else {
+                fail std.meta.Refused { field: f.name.clone(), reason: "app.Shape leaves out an Option only" }
+            }
+            stmts.push(call(mut b, some, inner, move args))
+        } else { stmts.push(call(mut b, say, f.ty, move args)) }
+    }
+    stmts.push(quote { $close(mut $out) })
+    std.meta.block_stmts(mut b, stmts)
+}
+
+priv fn read_body(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>) -> std.meta.Expr fails { std.meta.Refused } {
+    let (members, member) = (std.meta.declared_use(s, "app.codec.members")?, std.meta.declared_use(s, "app.codec.member")?)
+    let (bytes, at, depth) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    let names = ""
+    for i in 0..fields.len() {
+        if i > 0 { names.push(",") }
+        let m = member_of(fields[i])?
+        if m.flat {
+            // written, never read: no app takes one in
+            let gone = std.meta.declared_use(s, "app.codec.gone")?
+            return quote { $gone()? }
+        }
+        names.push(m.name)
+    }
+    let (all, count) = (std.meta.str_lit(mut b, names), std.meta.u64_lit(mut b, fields.len()))
+    let starts = std.meta.local(mut b, "starts")
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let nth = std.meta.u64_lit(mut b, i)
+        let read = call(mut b, member, fields[i].ty, [std.meta.read_arg(bytes), std.meta.read_arg(starts), std.meta.read_arg(nth), std.meta.read_arg(depth), std.meta.read_arg(all)])
+        inits.push(std.meta.FieldInit { name: fields[i].name.clone(), value: quote { $read? } })
+    }
+    let places = std.meta.named_ty(mut b, std.meta.declared_use(s, "app.codec.Starts")?)
+    let made = std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: s.target, type_args: [], fields: inits })
+    let found = quote { $members($bytes, mut $at, $depth, $all, $count)? }
+    std.meta.let_expr(mut b, "starts", places, found, made)
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_shape(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        std.meta.check_target_non_linear(s)?
+        let std.meta.DefShape.Struct { linear: _, fields } = std.meta.def_info(s, s.target).shape else {
+            fail std.meta.Refused { field: "", reason: "app.Shape is derived for a struct" }
+        }
+        let b = std.meta.builder(s)
+        let gone = std.meta.declared_use(s, "app.codec.gone")?
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "say", overflow: .Default, body: say_body(mut b, s, fields)? },
+            std.meta.ImplFn { name: "read", overflow: .Default, body: read_body(mut b, s, fields)? },
+            std.meta.ImplFn { name: "absent", overflow: .Default, body: quote { $gone()? } },
+        ])
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

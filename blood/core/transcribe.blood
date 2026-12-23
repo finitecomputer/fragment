@@ -1,0 +1,447 @@
+/// The model route's transcriptions (decision 9: a voice memo is one the
+/// agent transcribes itself; docs/api.md, Models): OpenAI's `POST
+/// /v1/audio/transcriptions` shape, a `multipart/form-data` body
+/// (crate::multipart) with the audio as `file` and `model` the route's
+/// name `whisper`, run on the deployment's transcription slot (`Slot`, its
+/// config's `models.transcription`), and metered at the length of audio its
+/// model heard, at the slot's own price. Pure: the cell reads the body,
+/// makes the call and meters it (cell/src/models.rs).
+///
+/// The slot names where its model runs, as a chat slot does (Paul,
+/// 2026-11-24: "we just need a way to point at local models as desired by
+/// the self-hoster"):
+/// - a Workers AI model (`workers_ai`), through the deployment's AI
+///   Gateway: sent Whisper's catalog input (`workers_ai_input`), its
+///   answer's `transcription_info.duration` the length, priced in the
+///   neurons a minute its slot names (`price.neurons_a_minute`, Workers
+///   AI's own unit for speech recognition);
+/// - a model on an OpenAI-compatible API (`openai`): the audio sent on in
+///   OpenAI's own form (`openai_form`) to `<base_url>/audio/transcriptions`
+///   with the slot's key, priced as its vendor lists it
+///   (`price.audio_minute`, `price.request`, or both): a minute's price
+///   by the second, rounded up, as OpenAI bills transcription ("rounded to
+///   the nearest second"), and a request's (Tinfoil's Whisper, $0.01 a
+///   request), so a self-hosted slot at zero and a vendor's at its list
+///   both read as the vendor's price page does. A slot priced by the minute
+///   asks for `verbose_json` (`upstream_format`) and reads its answer's
+///   `usage.seconds` (OpenAI's duration usage) or `duration` as the length:
+///   every Whisper server says one there; OpenAI's token-billed gpt-4o
+///   transcription models answer no `verbose_json` and refuse the call,
+///   which is passed on and charged nothing. One that is not asks for
+///   `json`, which every OpenAI-compatible server answers.
+///
+/// A slot may be private (`"private": true`, as a chat slot: confidential
+/// inference that keeps nothing, never Workers AI or OpenRouter). A
+/// deployment with a private route transcribes only on a private slot,
+/// and refuses a memo otherwise, never sending it to one that is not
+/// (`Models::transcription_refused`, as its embeddings: an agent's speech
+/// client says no route, so a memo is never known to be a Standard agent's).
+///
+/// The code names no model: a deployment that names no slot transcribes
+/// nothing (the route answers 404, saying so). A deploy of a config that
+/// names none adds Workers AI's Whisper for now (xtask/src/deploy.rs;
+/// docs/technical-debt-ledger.md).
+///
+/// An answer with no letter or digit in it (Whisper's " ." over noise) is
+/// no words (`answer`), as Workers AI's voice-activity filter hears it.
+/// Whisper on an OpenAI-compatible server (Tinfoil's, vLLM 0.24) has no
+/// such filter and reports no no-speech probability, so over silence it
+/// may still write words ("Thank you."; FIN-910).
+///
+/// A call is charged after its answer at the length its model reports
+/// (`usage_of`; docs/ledger.md), nothing held before it. A first try that
+/// fails fast for want of capacity is made once more (`again`). What
+/// reaches the model is the audio, its voice-activity filter on (Workers
+/// AI's), and, when the client sent them, its language and prompt
+/// (`bound`); the client's answer is OpenAI's shape, `{"text": …}` or the
+/// text alone (`answer`).
+namespace fragment.core.transcribe
+
+/// The route's name for transcription: no tier, as `vision` is none. An
+/// agent's runtime sends it (Hermes' `stt.openai.model`, the bridge's
+/// scripts), whatever model the slot runs: a name, never a model's.
+pub const WHISPER: str = "whisper"
+/// The slot's key in a deployment's `models` (its key's binding is
+/// `secrets_store::model_key`'s of it).
+pub const TRANSCRIPTION: str = "transcription"
+/// What a transcription on an OpenAI-compatible API is charged as: its
+/// list cost exactly, in sixtieths of a micro-dollar (its audio's seconds
+/// times its slot's micro-dollars a minute, `usage_of`), under a name with
+/// a `/`, which no catalog row's charge can take, priced at list whatever
+/// the slots (`cost_key`), so a row queued before a deploy that changed its
+/// slot's price, or moved it, is charged as it was made, as OpenRouter's
+/// cost is (`models::OPENROUTER_COST`), and the book rounds it once.
+pub const COST: str = "transcription/sixtieth-microusd"
+/// The most a Workers AI slot names a minute, in neurons: far past any
+/// speech model's in its catalog (Whisper large v3 turbo's 46.63 on
+/// 2026-10-07), so one higher is a typo, refused rather than charged.
+pub const NEURONS_A_MINUTE_MAX: f64 = 100_000.0
+/// The most an OpenAI-compatible slot names a minute, or a request, in
+/// dollars: far past any vendor's list (OpenAI's $0.006 a minute for
+/// whisper-1, Tinfoil's $0.01 a request for Whisper large v3 turbo).
+pub const USD_A_MINUTE_MAX: f64 = 1.0
+/// The largest audio a call takes (Paul, 2026-10-07): an hour of a voice
+/// note at 24 kbps, five minutes of 16 kHz WAV. Its base64 (about 13.3
+/// MiB) and the answer stay well within a Worker's memory.
+pub const AUDIO_MAX_BYTES: u64 = 10 * 1024 * 1024
+/// The whole form: the audio and its other fields.
+pub const BODY_MAX_BYTES: u64 = AUDIO_MAX_BYTES + 64 * 1024
+/// A prompt (Whisper's `initial_prompt`), at most this many characters:
+/// OpenAI reads 224 tokens of one.
+pub const PROMPT_MAX_CHARS: u64 = 1_024
+/// An answer's audio is at most a day long: a duration past it is not a
+/// model's, and no usage.
+pub const DURATION_MAX_SECONDS: f64 = 86_400.0
+/// What an OpenAI-compatible API is asked to answer in when its slot
+/// prices by the minute: the one form of OpenAI's that says the audio's
+/// `duration` on every Whisper server (`upstream_format`).
+pub const UPSTREAM_FORMAT: str = "verbose_json"
+/// What one that does not is asked for: OpenAI's own default.
+pub const UPSTREAM_FORMAT_PLAIN: str = "json"
+/// The path the route adds to an OpenAI-compatible slot's `base_url`.
+pub const OPENAI_PATH: str = "/audio/transcriptions"
+/// A try that failed within this long of being sent is made once more
+/// (`again`): a refusal for capacity comes at once, and a voice memo's
+/// client waits 60 s for the whole call (Hermes' `stt.openai.timeout`), so
+/// a slow failure (a long recording timing out) is passed on instead.
+pub const AGAIN_WITHIN_MS: i64 = 15_000
+/// How long the route waits before that second try.
+pub const AGAIN_AFTER_MS: u64 = 1_000
+/// The `retry-after` a 429 passed on carries, in seconds, once the second
+/// try was refused too: an OpenAI SDK's own retry waits this long (it reads
+/// the header) instead of half a second.
+pub const RETRY_AFTER_S: u32 = 5
+
+/// Where a deployment's transcriptions run, their price, and whether its
+/// model is private.
+@derive(Eq)
+pub struct Slot {
+    pub upstream: fragment.core.models.Upstream,
+    pub price: Price,
+    pub private: bool,
+}
+
+/// A transcription slot's price, in its kind's unit.
+@derive(Copy, Eq)
+pub enum Price {
+    /// Workers AI's, a minute of audio: thousandths of a neuron (the
+    /// ledger's unit, as FLUX's tiles and steps are: crate::media), which
+    /// the book prices.
+    Neurons { milli_a_minute: u64 },
+    /// An OpenAI-compatible API's: micro-dollars at list, a minute of audio
+    /// (charged by the second) and a request, charged as `COST` with the
+    /// margin, as an operator key's use is.
+    Usd { micros_a_minute: i64, micros_a_request: i64 },
+}
+
+/// A deployment's `models.transcription`, taken off `models` (`None` when
+/// unnamed: it transcribes nothing): an `Upstream`, its `price`, which a
+/// Workers AI slot names as `{"neurons_a_minute": <n>}` and an
+/// OpenAI-compatible one as `{"audio_minute"?: <$>, "request"?: <$>}`, at
+/// least one, and whether it is private (`"private": true`). Refused,
+/// saying why: no price, a price of the other kind or out of range, a chat
+/// slot's or an embeddings slot's field. Where it runs, and that only a
+/// confidential API is private, are checked as every slot's are
+/// (`Models::parse`).
+pub fn slot_of(mut models: std.json.Value) -> Option<Slot> fails { base.Oops } {
+    let .Some(row) = fragment.core.embed.taken(mut models, TRANSCRIPTION) else { return .None }
+    let o = (js.object(row) ?? fail base.oops("models.transcription: a slot is where a model runs, an object"))
+    let price = o.remove("price")
+    let private = match o.remove("private") {
+        .None => false,
+        .Some(v) => v.as_bool() ?? fail base.oops("models.transcription: private is true (its model is private: confidential inference that keeps nothing) or false, not ${v.encode()}"),
+    }
+    for key in ["body", "images", "fallback", "label", "vision", "reasoning", "max_tokens", "deep", "dimensions", "version"] {
+        if o.contains(key) {
+            fail base.oops("models.transcription: $key is a chat or embeddings slot's, not a transcription slot's")
+        }
+    }
+    // through the one decoder an `Upstream` has, as the other slots'
+    let upstream: fragment.core.models.Upstream = shape.decode(shape.text(o)) catch { e => fail base.oops("models.transcription: ${js.says(e)}") }
+    let price = price_of(upstream, price)?
+    .Some(Slot { upstream, price, private })
+}
+
+/// A slot's `price`, in its kind's unit: each field it names, a number in
+/// range; none other, and at least one.
+priv fn price_of(upstream: fragment.core.models.Upstream, price: Option<std.json.Value>) -> Price fails { base.Oops } {
+    match upstream {
+        .WorkersAi { .. } => {
+            let says = "{\"neurons_a_minute\": <neurons a minute of audio, as Workers AI's pricing lists its speech models>}"
+            let n = (amounts(price, ["neurons_a_minute"], NEURONS_A_MINUTE_MAX) ?? fail base.oops("models.transcription: price is $says, from 0 to ${NEURONS_A_MINUTE_MAX.to_u64()}"))
+            Price.Neurons { milli_a_minute: up(n[0] * 1e3).to_u64() }
+        }
+        .Openai { .. } => {
+            let says = "{\"audio_minute\"?: <$ a minute of audio>, \"request\"?: <$ a request>}, at least one, as its API lists them (0 for a box's own)"
+            let n = (amounts(price, ["audio_minute", "request"], USD_A_MINUTE_MAX) ?? fail base.oops("models.transcription: price is $says, from 0 to ${USD_A_MINUTE_MAX.to_u64()}"))
+            Price.Usd { micros_a_minute: up(n[0] * 1e6).to_i64(), micros_a_request: up(n[1] * 1e6).to_i64() }
+        }
+    }
+}
+
+/// A price's `fields`, 0 where it names one not: none when it names
+/// nothing, another field, or no number of 0 to `max`.
+priv fn amounts(price: Option<std.json.Value>, fields: [str], max: f64) -> Option<Vec<f64>> {
+    let p = js.object(price.clone()?)?
+    if p.is_empty() || !p.keys().all({ k => seq.has(fields, k) }) {
+        return .None
+    }
+    let out: Vec<f64> = []
+    for f in fields {
+        out.push(match p.get(f) { .Some(v) => v.as_f64().filter({ n => (n >= 0.0 && n <= max) })?, .None => 0.0 })
+    }
+    .Some(out)
+}
+
+/// Never below what was named, past a float's last digit.
+priv fn up(v: f64) -> f64 {
+    std.num.max((v - 1e-6).ceil(), 0.0)
+}
+
+/// What an OpenAI-compatible slot's API is asked to answer in: `verbose_json`
+/// when its slot prices a minute of audio (its length is the charge), else
+/// `json`, which every OpenAI-compatible server answers.
+pub fn upstream_format(slot: Slot) -> str {
+    match slot.price {
+        .Usd { micros_a_minute: 0, .. } => UPSTREAM_FORMAT_PLAIN,
+        _ => UPSTREAM_FORMAT,
+    }
+}
+
+/// The book's row for `COST`: a micro-dollar each sixty, at list (an
+/// operator key's: the margin, no credits fee, which is Cloudflare's
+/// credits' and which a vendor billing a card bills none of).
+pub fn cost_key() -> fragment.core.price.book.KeyPrice {
+    fragment.core.price.book.KeyPrice { key: COST.clone(), micros: 1, per: 60 }
+}
+
+/// Whether a transcription's first try, which answered `status` (`None`:
+/// it never answered) `ms` after it was sent, is made once more: its model
+/// short of capacity (429, Workers AI's 3040 "Capacity temporarily
+/// exceeded, please try again"), its own failure (5xx) or timeout (408), or
+/// no answer at all, when that came fast. A refusal of the request itself
+/// (any other 4xx) would be the second try's too, and a 200 is the answer.
+/// Nothing is charged for a try that failed: a call is charged after its
+/// answer, at what its model heard.
+pub fn again(status: Option<u16>, ms: i64) -> bool {
+    let failed = match status {
+        .None => true,
+        .Some(s) => s == 408 || s == 429 || (s >= 500 && s <= 599),
+    }
+    failed && ms <= AGAIN_WITHIN_MS
+}
+
+/// Why a transcription is refused before anything is sent.
+@derive(Eq)
+pub enum Refusal {
+    /// `model` is not `whisper`.
+    Model,
+    /// No `file`, or an empty one.
+    NoAudio,
+    /// The audio is over `AUDIO_MAX_BYTES` (413).
+    TooLarge(u64),
+    /// A `response_format` other than `json` or `text`.
+    Format,
+    /// A `language` that is no ISO-639 code.
+    Language,
+    /// A `prompt` over `PROMPT_MAX_CHARS`, or not UTF-8.
+    Prompt,
+    /// A field that is not UTF-8 text.
+    Field(str),
+}
+
+pub fn Refusal.message(me: Refusal) -> str {
+    match me {
+        .Model => "a transcription's model is ${base.quoted(WHISPER)}",
+        .NoAudio => "a transcription carries its audio as `file`",
+        .TooLarge(n) => "the audio is $n bytes; a transcription takes at most $AUDIO_MAX_BYTES",
+        .Format => "response_format is json or text",
+        .Language => "language is an ISO-639-1 code, as en",
+        .Prompt => "prompt is at most $PROMPT_MAX_CHARS characters",
+        .Field(name) => "$name is text",
+    }
+}
+
+/// How the client reads its answer.
+@derive(Copy, Eq)
+pub enum Format {
+    /// `{"text": …}`, OpenAI's default.
+    Json,
+    /// The text alone, `text/plain`.
+    Text,
+}
+
+/// A transcription bounded: what reaches its model (the audio, and the
+/// language and prompt the client named), and how the client reads the
+/// answer.
+@derive(Eq)
+pub struct Bounded {
+    /// The audio's part of the form: `audio` reads its bytes there.
+    pub file: fragment.core.multipart.Part,
+    /// The audio's file name as the client sent it, when a form may carry
+    /// it as it is (`multipart::header_safe`), else `audio`: an API may
+    /// read the audio's kind from its extension (OpenAI's does).
+    pub filename: str,
+    /// Its type as the client sent it, when a form may carry it.
+    pub content_type: Option<str>,
+    pub language: Option<str>,
+    pub prompt: Option<str>,
+    pub format: Format,
+}
+
+/// A form's field as text, when it has it.
+priv fn text(parts: [fragment.core.multipart.Part], body: [u8], name: str) -> Option<str> fails { Refusal } {
+    let .Some(p) = seq.find(parts, { p => p.name == name }) else { return .None }
+    .Some(std.text.from_utf8_slice(p.data(body)) catch { _ => fail Refusal.Field(p.name.clone()) })
+}
+
+/// A form's fields (`parts` of its `body`), bounded: its audio, its
+/// language and prompt when it named them, nothing else (OpenAI's
+/// `temperature` and `timestamp_granularities` are let go).
+pub fn bound(parts: [fragment.core.multipart.Part], body: [u8]) -> Bounded fails { Refusal } {
+    let model = text(parts, body, "model")? ?? ""
+    if base.trim(model) != WHISPER {
+        fail Refusal.Model
+    }
+    let file = (seq.find(parts, { p => p.name == "file" }).filter({ p => !p.data(body).is_empty() }) ?? fail Refusal.NoAudio)
+    let size = file.data(body).len()
+    if size > AUDIO_MAX_BYTES {
+        fail Refusal.TooLarge(size)
+    }
+    let format = match base.trim(text(parts, body, "response_format")? ?? "") {
+        "" | "json" => Format.Json,
+        "text" => Format.Text,
+        _ => fail Refusal.Format,
+    }
+    let language = text(parts, body, "language")?.map({ move l => base.trim(l) }).filter({ l => !l.is_empty() })
+    if (language is .Some(l) && (!((l.len()) >= 2 && (l.len()) <= 3) || !base.bytes(l).all({ b => std.text.is_ascii_lower(b) }))) {
+        fail Refusal.Language
+    }
+    let prompt = (text(parts, body, "prompt") catch { _ => fail Refusal.Prompt }).filter({ p => !base.trim(p).is_empty() })
+    if (prompt is .Some(p) && std.text.char_count(p) > PROMPT_MAX_CHARS) {
+        fail Refusal.Prompt
+    }
+    let (filename, content_type) = (safe(file.filename) ?? "audio", safe(file.content_type))
+    Bounded { file, filename, content_type, language, prompt, format }
+}
+
+/// The audio's bytes, in the `body` it was bounded from: up to 10 MiB,
+/// never copied.
+pub fn Bounded.audio(me: Bounded, body: [u8]) -> [u8] from { body } {
+    me.file.data(body)
+}
+
+priv fn safe(s: Option<str>) -> Option<str> {
+    s.clone().filter({ s => fragment.core.multipart.header_safe(s) })
+}
+
+/// What a Workers AI slot's model is sent, as Whisper's catalog takes it
+/// (developers.cloudflare.com/workers-ai/models/whisper-large-v3-turbo/,
+/// read 2026-10-07): `{audio: <base64>, task, vad_filter, language?,
+/// initial_prompt?}`. Heard through its voice-activity filter
+/// (`vad_filter`, the catalog's own input): silence and noise are heard as
+/// no words, not as a phrase Whisper is known to make up in them ("Thank
+/// you."), so an agent asks for the memo again instead of answering what
+/// no one said.
+pub fn workers_ai_input(b: Bounded, body: [u8]) -> std.json.Value {
+    let input = js.obj([
+        ("audio", shape.of(base64.encode(b.audio(body)))),
+        ("task", js.text("transcribe")),
+        ("vad_filter", js.yes(true)),
+    ])
+    if b.language is .Some(l) {
+        js.put(mut input, "language", shape.of(l))
+    }
+    if b.prompt is .Some(p) {
+        js.put(mut input, "initial_prompt", shape.of(p))
+    }
+    input
+}
+
+/// What an OpenAI-compatible slot's API is sent: OpenAI's transcription
+/// form, `model` the slot's, the audio as `file` with its name and type,
+/// its language and prompt, and `response_format` the slot's
+/// (`upstream_format`); `None` when `boundary` occurs in it (a random one
+/// does not), or the slot is no OpenAI-compatible API's.
+pub fn openai_form(slot: Slot, b: Bounded, body: [u8], boundary: str) -> Option<Vec<u8>> {
+    let .Openai { model: id, .. } = slot.upstream else { return .None }
+    let fields: Vec<(str, str)> = [("model", id.clone()), ("response_format", upstream_format(slot))]
+    if b.language is .Some(v) {
+        fields.push(("language", v.clone()))
+    }
+    if b.prompt is .Some(v) {
+        fields.push(("prompt", v.clone()))
+    }
+    let form = fragment.core.steps.text_fields(boundary, fields)?
+    let file = fragment.core.multipart.Field { name: "file", filename: .Some(b.filename.clone()), content_type: b.content_type.clone(), data: b.audio(body) }
+    form.append_copy(fragment.core.multipart.form(boundary, [file])?)
+    .Some(form)
+}
+
+/// What a call cost, from its model's answer: its audio's length, where
+/// the slot's kind says it (Whisper's `transcription_info.duration` on
+/// Workers AI; OpenAI's `usage` of type `duration`, else `verbose_json`'s
+/// `duration`), at the slot's price, and its request's price. Only an
+/// answer that carries its text (`answer`'s) is charged: one in another
+/// shape is answered 502, whatever its slot prices. A slot that prices no
+/// minute needs no length. An answer that does not say a length when its
+/// price needs it, or says what no audio is, is `None`: charged nothing,
+/// said aloud (cell/src/models.rs; decision 62).
+pub fn usage_of(slot: Slot, answer: std.json.Value) -> Option<fragment.core.price.usage.Usage> {
+    js.at(answer, "text").as_str()?
+    // exact, in sixtieths of a micro-dollar: a request at USD_A_MINUTE_MAX
+    // is 6 * 10^7
+    if slot.price is .Usd { micros_a_minute: 0, micros_a_request } {
+        return .Some(fragment.core.price.usage.Usage.Key { key: COST.clone(), units: 60 * micros_a_request.to_u64() })
+    }
+    let u = js.at(answer, "usage")
+    let seconds = (match slot.upstream {
+        .WorkersAi { .. } => js.at(js.at(answer, "transcription_info"), "duration"),
+        .Openai { .. } => if js.at(u, "type").as_str() == .Some("duration") { js.at(u, "seconds") } else { js.at(answer, "duration") },
+    }).as_f64()?
+    if !seconds.is_finite() || !(seconds >= 0.0 && seconds <= DURATION_MAX_SECONDS) {
+        return .None
+    }
+    .Some(match slot.price {
+        // a part of a thousandth of a neuron counted whole; at most a day
+        // of audio at the highest price: far under QUANTITY_MAX
+        .Neurons { milli_a_minute } => fragment.core.price.usage.Usage.Neurons { milli: nums.div_ceil((seconds * 1_000.0).ceil().to_u64() * milli_a_minute, 60_000) },
+        // exact: a day at USD_A_MINUTE_MAX is under 10^11
+        .Usd { micros_a_minute, micros_a_request } => fragment.core.price.usage.Usage.Key { key: COST.clone(), units: seconds.ceil().to_u64() * micros_a_minute.to_u64() + 60 * micros_a_request.to_u64() },
+    })
+}
+
+/// What a transcription's answer says of its model's (the route's
+/// `x-fragment-answer-shape`), never its words: its top-level keys, and
+/// its `usage` when that is a small object of numbers, booleans and short
+/// strings (else `null`), so a hosted run shows what its API meters it by.
+pub fn shape(model: std.json.Value) -> std.json.Value {
+    let keys: Vec<str> = match js.object(model) { .Some(o) => o.keys(), .None => [] }
+    let usage = match model.get_view("usage") {
+        .Some(.Object { .. }) => {
+            let u = js.at(model, "usage")
+            let fields = js.members(u)
+            if fields.len() <= 8 && fields.all({ pair => scalar(pair.1) }) { js.sorted(u) } else { std.json.Value.Null }
+        }
+        _ => std.json.Value.Null,
+    }
+    js.obj([("keys", shape.of(keys)), ("usage", usage)])
+}
+
+priv fn scalar(v: std.json.Value) -> bool {
+    v.is_number() || v.is_bool() || (v.as_str() is .Some(s) && s.len() <= 32)
+}
+
+/// The client's answer from its model's: its content type and body, or
+/// `None` when the answer carries no text. A text with no letter or digit
+/// in it is no words: Whisper's answer to noise is often " ." alone.
+pub fn answer(format: Format, model: std.json.Value) -> Option<(str, Vec<u8>)> {
+    let said = js.at(model, "text")
+    let text = base.trim(said.as_str()?)
+    let text = if base.any_char(text, std.text.is_alphanumeric) { text } else { "" }
+    .Some(match format {
+        .Json => ("application/json", shape.bytes(js.obj([("text", js.text(text))]))),
+        .Text => ("text/plain; charset=utf-8", std.bytes.of_str(text).clone()),
+    })
+}
+

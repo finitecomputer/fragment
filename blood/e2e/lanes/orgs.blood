@@ -1,0 +1,567 @@
+/// Orgs and seats (docs/billing.md; docs/api.md, Seats and orgs): an
+/// operator comps a seat for an email, in a new org of one or in an org
+/// named; a person who signs in with an email a seat is offered accepts it
+/// (signing in attaches nothing); the registry pushes each seat's plan to
+/// its holder's ledger (a comped seat is active whatever its org pays; one
+/// that ends is canceled, the plan kept).
+/// A seat's holder reads it and lets their always-on computer sleep; an
+/// org's admins see it. The registry is the seat's one writer: a ledger an
+/// operator's old `seat` command left ahead of its order takes its pushes
+/// all the same. Valid, invalid and replay. A seat's computer staying
+/// awake, and one made while its seat's push could not be asked for, are
+/// the computers section's (it has one).
+namespace fragment.e2e.lanes.orgs
+
+/// How long a seat's push may take to reach a ledger (the registry's alarm).
+priv const PUSHED: u64 = os.secs(20)
+
+priv fn ledger(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(keys, "GET", "/api/ledger", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+}
+
+priv fn email(i: str) -> str needs { e2e.All } {
+    "orgs-$i-${e2e.key().pubkey_hex()[..10]}@e2e.test"
+}
+
+/// ---- the registry is the seat's one writer: a ledger an operator's
+/// `seat` command (gone 2026-10-16) left at an order an hour ahead of
+/// the registry's refuses its next push as stale, naming its own, and
+/// the registry orders past it: the push lands, and so do later ones
+priv const PAST: str = "a ledger whose seat an old operator's command left canceled an hour ahead of the registry's order takes the registry's next push all the same: its seat active, its plan the comp's new kind"
+
+priv const LATER: str = "and the registry's later pushes land too"
+
+priv fn orgs_comp(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(operator, "POST", "/api/admin/seats", .Some(body.clone()))?
+}
+
+// an operator's view of them says which they chose: why a good
+// always-on seat's computer is not always on
+priv fn orgs_seen(operator: fragment.nip98.Keys, alice_id: str, api: fragment.e2e.api.Api) -> std.json.Value needs { e2e.All } {
+    ((try api.signed(operator, "GET", "/api/admin/people/$alice_id", .None)).map({ move r => js.at(js.at(r.body, "person"), "seat").clone() }).ok() ?? std.json.Value.Null)
+}
+
+pub fn orgs(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("orgs", [fragment.e2e.needs.Need.Deployment]) {
+        return
+    }
+    let op_session = api.sign_in("operator@e2e.test")?
+    // the ledger section approves the operator's key when it runs first
+    let _ = (try api.approve(op_session, s.operator))
+    let operator = s.operator.clone()
+
+    // ---- a person who signed in already: their comp is theirs at once
+    let alice = api.person()?
+    let alice_id = api.identity(alice)?
+    let alice_email = fragment.e2e.api.Api.email_of(alice)
+    let r = orgs_comp(api, operator, js.obj([("email", js.of(std.text.upper(alice_email))), ("kind", js.text("seat_always_on"))]))?
+    let alice_seat = "${(js.at(js.at(r.body, "seat"), "id").as_str() ?? "")}"
+    let alice_org = "${(js.at(js.at(r.body, "org"), "id").as_str() ?? "")}"
+    s.ok(
+        "an operator comps a seat for a person's email (any case): theirs at once, in a new org of one named by it, which they admin",
+        r.status == 200
+            && js.at(r.body, "created") == js.yes(true)
+            && js.at(js.at(r.body, "seat"), "person") == js.of(alice_id)
+            && js.at(js.at(r.body, "seat"), "email") == js.of(alice_email)
+            && js.at(js.at(r.body, "seat"), "seat") == js.text("seat_always_on")
+            && js.at(js.at(r.body, "seat"), "comped") == js.yes(true)
+            && js.at(js.at(r.body, "seat"), "admin") == js.yes(true)
+            && js.at(js.at(r.body, "org"), "name") == js.of(alice_email)
+            && fragment.core.org.valid_org_id(alice_org),
+        r,
+    )
+    let again = orgs_comp(api, operator, js.obj([("email", js.of(alice_email)), ("kind", js.text("seat_always_on"))]))?
+    s.ok(
+        "the same comp again is the same seat, not made again",
+        again.status == 200 && js.at(again.body, "created") == js.yes(false) && js.at(js.at(again.body, "seat"), "id") == js.of(alice_seat) && js.at(js.at(again.body, "org"), "id") == js.of(alice_org),
+        again,
+    )
+    if !s.hosted() {
+        // her seat's mails (she is mailed of the key she added too: Sign-in)
+        let seat_mail = "You have a seat on ${fragment.core.mail.PRODUCT}"
+        let sent = s.mail()?.sent_to(alice_email).filter({ m => m.subject == seat_mail })
+        s.ok(
+            "the platform mails them their seat, once (the replay mails nothing)",
+            js.at(r.body, "mailed") == js.yes(true) && js.at(again.body, "mailed") == js.yes(false) && sent.len() == 1 && sent[0].subject == "You have a seat on ${fragment.core.mail.PRODUCT}" && sent[0].text.contains("always-on computer") && sent[0].text.contains("It is yours now"),
+            "${e2e.debug(sent)}",
+        )
+    }
+    let pushed = s.eventually(PUSHED, { =>
+        let v = ledger(api, alice)
+        js.at(v, "plan") == js.text("seat_always_on") && js.at(v, "seat") == js.text("active")
+    })
+    s.ok("its plan reaches their ledger: seat_always_on, active, with its month's credit", pushed, ledger(api, alice))
+    let mine = api.signed(alice, "GET", "/api/seat", .None)?
+    s.ok(
+        "they read their seat: its kind, comped, good, their org, and that they admin it",
+        mine.status == 200
+            && js.at(js.at(mine.body, "seat"), "id") == js.of(alice_seat)
+            && js.at(js.at(mine.body, "seat"), "kind") == js.text("seat_always_on")
+            && js.at(js.at(mine.body, "seat"), "comped") == js.yes(true)
+            && js.at(js.at(mine.body, "seat"), "good") == js.yes(true)
+            && js.at(js.at(mine.body, "seat"), "sleeps") == js.yes(false)
+            && js.at(mine.body, "admin") == js.yes(true)
+            && js.at(js.at(mine.body, "org"), "id") == js.of(alice_org),
+        mine,
+    )
+    let before = orgs_seen(operator, alice_id, api)
+    let slept = api.signed(alice, "PUT", "/api/seat", .Some(js.obj([("sleeps", js.yes(true))])))?
+    let seen_slept = orgs_seen(operator, alice_id, api)
+    let woke = api.signed(alice, "PUT", "/api/seat", .Some(js.obj([("sleeps", js.yes(false))])))?
+    let seen_woke = orgs_seen(operator, alice_id, api)
+    s.ok("they let its computer sleep, and take it back", slept.status == 200 && js.at(js.at(slept.body, "seat"), "sleeps") == js.yes(true) && js.at(js.at(woke.body, "seat"), "sleeps") == js.yes(false), js.list([js.of(slept.body), js.of(woke.body)]))
+    s.ok(
+        "an operator's view of them says whether they let it sleep, as they chose it",
+        js.at(before, "sleeps") == js.yes(false) && js.at(seen_slept, "sleeps") == js.yes(true) && js.at(seen_slept, "id") == js.of(alice_seat) && js.at(seen_woke, "sleeps") == js.yes(false),
+        js.list([js.of(before), js.of(seen_slept), js.of(seen_woke)]),
+    )
+
+    // ---- an email no one has signed in with: the seat is offered it
+    let bob_email = email("bob")
+    let r = orgs_comp(api, operator, js.obj([("email", js.of(bob_email)), ("kind", js.text("seat_always_on"))]))?
+    let bob_seat = "${(js.at(js.at(r.body, "seat"), "id").as_str() ?? "")}"
+    s.ok("a comp for an email no one signs in with is offered it, in a new org of one", r.status == 200 && js.at(js.at(r.body, "seat"), "person").is_null() && js.at(js.at(r.body, "seat"), "admin") == js.yes(true), r)
+    let replay = orgs_comp(api, operator, js.obj([("email", js.of(bob_email)), ("kind", js.text("seat_always_on"))]))?
+    s.ok("and again is the same offer", replay.status == 200 && js.at(replay.body, "created") == js.yes(false) && js.at(js.at(replay.body, "seat"), "id") == js.of(bob_seat), replay)
+    // someone else comped into the org a comp made for an email no one
+    // signs in with yet: that comp again is still its own offer, no
+    // second org
+    let founder = email("founder")
+    let first = orgs_comp(api, operator, js.obj([("email", js.of(founder)), ("kind", js.text("seat"))]))?
+    let founded = "${(js.at(js.at(first.body, "org"), "id").as_str() ?? "")}"
+    let mate = orgs_comp(api, operator, js.obj([("email", js.of(email("founder-mate"))), ("kind", js.text("seat")), ("org", js.of(founded))]))?
+    let again = orgs_comp(api, operator, js.obj([("email", js.of(founder)), ("kind", js.text("seat"))]))?
+    s.ok(
+        "with someone else comped into that org since, the same comp again is still the same offer in it, not a second org",
+        first.status == 200 && mate.status == 200 && js.at(js.at(mate.body, "org"), "id") == js.of(founded)
+            && again.status == 200 && js.at(again.body, "created") == js.yes(false) && js.at(js.at(again.body, "seat"), "id") == js.at(js.at(first.body, "seat"), "id") && js.at(js.at(again.body, "org"), "id") == js.of(founded),
+        js.list([js.of(first.body), js.of(mate.body), js.of(again.body)]),
+    )
+    // a comp that names no org never takes an admin's place offered in an
+    // org made for someone else, even once that offer is its oldest row
+    // (its maker stepped down and left): it makes their own
+    let ann = api.person()?
+    let made = orgs_comp(api, operator, js.obj([("email", js.of(fragment.e2e.api.Api.email_of(ann))), ("kind", js.text("seat"))]))?
+    let anns_org = "${(js.at(js.at(made.body, "org"), "id").as_str() ?? "")}"
+    // paid by invoice: its admins offer places and comped seats
+    let marked = api.signed(operator, "PUT", "/api/admin/orgs/$anns_org/invoiced", .Some(js.obj([("id", js.of("inv-${e2e.key().pubkey_hex()[..12]}")), ("invoiced", js.yes(true))])))?
+    let ben_email = email("ben")
+    let place = api.signed(ann, "POST", "/api/org/admins", .Some(js.obj([("email", js.of(ben_email))])))?
+    let seated = orgs_comp(api, operator, js.obj([("email", js.of(ben_email)), ("kind", js.text("seat")), ("org", js.of(anns_org))]))?
+    let ben_offer = "${(js.at(js.at(seated.body, "seat"), "id").as_str() ?? "")}"
+    let cat = api.person()?
+    let cats = api.signed(ann, "POST", "/api/org/admins", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(cat)))])))?
+    let took = api.signed(cat, "POST", "/api/seat/offers/${(js.at(js.at(cats.body, "admin"), "id").as_str() ?? "")}/accept", .Some(js.obj([])))?
+    let stepped = api.signed(ann, "DELETE", "/api/org/admins/${(js.at(js.at(made.body, "seat"), "id").as_str() ?? "")}", .None)?
+    let left = api.signed(ann, "POST", "/api/seat/leave", .Some(js.obj([])))?
+    let setup = made.status == 200 && marked.status == 200 && place.status == 200 && seated.status == 200 && js.at(js.at(seated.body, "seat"), "admin") == js.yes(true) && took.status == 200 && stepped.status == 200 && left.status == 200
+    let ben = e2e.key()
+    let ben_session = api.sign_in(ben_email)?
+    api.approve(ben_session, ben)?
+    let own = orgs_comp(api, operator, js.obj([("email", js.of(ben_email)), ("kind", js.text("seat"))]))?
+    let bens = api.signed(ben, "GET", "/api/seat", .None)?
+    s.ok(
+        "an admin's place and comped seat offered in another's org, now its oldest row, is not taken by a comp that names no org: they get an org of their own, the offer still waiting",
+        setup && own.status == 200 && js.at(own.body, "created") == js.yes(true) && js.at(js.at(own.body, "org"), "id").is_str() && js.at(js.at(own.body, "org"), "id") != js.of(anns_org)
+            && js.at(js.at(bens.body, "org"), "id") == js.at(js.at(own.body, "org"), "id") && (js.array(js.at(bens.body, "offered")) is .Some(o) && o.any({ o => js.at(o, "id") == js.of(ben_offer) })),
+        js.obj([
+            ("setup", js.list([js.of(made.body), js.of(marked.body), js.of(place.body), js.of(seated.body), js.of(took.body), js.of(stepped.body), js.of(left.body)])),
+            ("own", js.of(own.body)),
+            ("seat", js.of(bens.body)),
+        ]),
+    )
+    if !s.hosted() {
+        let sent = s.mail()?.sent_to(bob_email)
+        s.ok("the email is mailed where to sign in to accept it", js.at(r.body, "mailed") == js.yes(true) && sent.len() == 1 && sent[0].text.contains("Sign in with this email address to accept it"), "${e2e.debug(sent)}")
+        s.mail()?.fail_next("E_RATE_LIMIT_EXCEEDED")
+        let failed = orgs_comp(api, operator, js.obj([("email", js.of(email("dave"))), ("kind", js.text("seat"))]))?
+        s.ok("a mail that fails leaves the seat made, and says it was not mailed", failed.status == 200 && js.at(failed.body, "created") == js.yes(true) && js.at(failed.body, "mailed") == js.yes(false), failed)
+    }
+    let bob = e2e.key()
+    let bob_session = api.sign_in(bob_email)?
+    let me = api.approve(bob_session, bob)?
+    let bob_id = "${(js.at(me.body, "id").as_str() ?? "")}"
+    let waiting = api.signed(bob, "GET", "/api/seat", .None)?
+    let accepted = api.signed(bob, "POST", "/api/seat/offers/$bob_seat/accept", .Some(js.obj([])))?
+    let mine = api.signed(bob, "GET", "/api/seat", .None)?
+    s.ok(
+        "whoever signs in with that email is offered the comp (given, with its admin's place), attached to nothing until they accept it; accepted, they hold it and admin its org",
+        fragment.core.npub.is_identity(bob_id)
+            && js.at(waiting.body, "seat").is_null()
+            && js.at(waiting.body, "org").is_null()
+            && js.at(js.nth(js.at(waiting.body, "offered"), 0), "id") == js.of(bob_seat)
+            && js.at(js.nth(js.at(waiting.body, "offered"), 0), "comped") == js.yes(true)
+            && js.at(js.nth(js.at(waiting.body, "offered"), 0), "admin") == js.yes(true)
+            && js.at(js.nth(js.at(waiting.body, "offered"), 0), "from") == js.text("operator@e2e.test")
+            && accepted.status == 200
+            && mine.status == 200
+            && js.at(js.at(mine.body, "seat"), "id") == js.of(bob_seat)
+            && js.at(js.at(mine.body, "seat"), "kind") == js.text("seat_always_on")
+            && js.at(mine.body, "admin") == js.yes(true),
+        js.list([js.of(waiting.body), js.of(accepted.body), js.of(mine.body)]),
+    )
+    let pushed = s.eventually(PUSHED, { => js.at(ledger(api, bob), "plan") == js.text("seat_always_on") })
+    s.ok("its plan reaches their ledger too", pushed, ledger(api, bob))
+
+    // ---- an org named: a seat in someone's org, waiting
+    let carol_email = email("carol")
+    let r = orgs_comp(api, operator, js.obj([("email", js.of(carol_email)), ("kind", js.text("seat")), ("org", js.of(alice_org))]))?
+    let carol_seat = "${(js.at(js.at(r.body, "seat"), "id").as_str() ?? "")}"
+    s.ok("an operator comps a seat in an org they name: not its admin", r.status == 200 && js.at(js.at(r.body, "org"), "id") == js.of(alice_org) && js.at(js.at(r.body, "seat"), "admin") == js.yes(false), r)
+    let view = api.signed(alice, "GET", "/api/org", .None)?
+    let members = (js.items(js.at(view.body, "members")))
+    s.ok(
+        "its admin sees the org: themselves, holding their seat, and the seat waiting on an email",
+        view.status == 200
+            && js.at(view.body, "id") == js.of(alice_org)
+            && members.len() == 2
+            && js.at(members[0], "person") == js.of(alice_id)
+            && js.at(members[1], "id") == js.of(carol_seat)
+            && js.at(members[1], "person").is_null()
+            && js.at(members[1], "email") == js.of(carol_email),
+        view,
+    )
+    let op_view = api.signed(operator, "GET", "/api/admin/orgs/$alice_org", .None)?
+    s.ok("an operator sees any org", op_view.status == 200 && op_view.body == view.body, op_view)
+    let erin = api.person()?
+    let r = orgs_comp(api, operator, js.obj([("email", js.of(fragment.e2e.api.Api.email_of(erin))), ("kind", js.text("seat")), ("org", js.of(alice_org))]))?
+    let not_admin = api.signed(erin, "GET", "/api/org", .None)?
+    let no_org = api.signed(api.person()?, "GET", "/api/org", .None)?
+    let own = api.signed(bob, "GET", "/api/org", .None)?
+    s.ok(
+        "a seat's holder who is not its org's admin sees no org (403), nor does someone in none; an admin sees their own",
+        r.status == 200 && not_admin.status == 403 && no_org.status == 403 && own.status == 200 && js.at(own.body, "id") != js.of(alice_org),
+        js.list([js.of(r.status), js.of(not_admin.status), js.of(no_org.status), js.of(own.status)]),
+    )
+    let erin_seat = "${(js.at(js.at(r.body, "seat"), "id").as_str() ?? "")}"
+    api.signed(operator, "DELETE", "/api/admin/seats/$erin_seat", .None)?
+    // FIN-562: a comp into another org was 409 here, kept so nobody joins
+    // without their own yes; an offer keeps that, and lets staff place
+    // someone (a moved person in an org of one) in the org that pays
+    let bob_org = js.at(js.at(api.signed(bob, "GET", "/api/seat", .None)?.body, "org"), "id").clone()
+    let offered = orgs_comp(api, operator, js.obj([("email", js.of(alice_email)), ("kind", js.text("seat")), ("org", js.of(bob_org))]))?
+    let again = orgs_comp(api, operator, js.obj([("email", js.of(alice_email)), ("kind", js.text("seat")), ("org", js.of(bob_org))]))?
+    let hers = api.signed(alice, "GET", "/api/seat", .None)?
+    let offer = "${(js.at(js.at(offered.body, "seat"), "id").as_str() ?? "")}"
+    let shown = js.items(js.at(hers.body, "offered")).any({ o => js.at(o, "id") == js.of(offer) && js.at(o, "comped") == js.yes(true) && js.at(js.at(o, "org"), "id") == js.of(bob_org) })
+    s.ok(
+        "a person in an org comped into another is offered it there (a comp, waiting on their yes), not moved: they keep their own seat and org; again, the same offer",
+        offered.status == 200
+            && js.at(offered.body, "created") == js.yes(true)
+            && js.at(js.at(offered.body, "seat"), "person").is_null()
+            && js.at(js.at(offered.body, "seat"), "comped") == js.yes(true)
+            && again.status == 200
+            && js.at(again.body, "created") == js.yes(false)
+            && js.at(js.at(again.body, "seat"), "id") == js.of(offer)
+            && shown
+            && js.at(js.at(hers.body, "seat"), "id") == js.of(alice_seat)
+            && js.at(js.at(hers.body, "org"), "id") == js.of(alice_org),
+        js.list([js.of(offered.body), js.of(again.body), js.of(hers.body)]),
+    )
+    let declined = api.signed(alice, "POST", "/api/seat/offers/$offer/decline", .Some(js.obj([])))?
+    s.ok("they decline it, and stay where they are", declined.status == 200 && js.at(js.at(declined.body, "seat"), "id") == js.of(alice_seat) && js.at(declined.body, "offered") == js.list([]), declined)
+
+    // ---- changing and ending comps
+    let r = api.signed(operator, "PATCH", "/api/admin/seats/$alice_seat", .Some(js.obj([("kind", js.text("seat"))])))?
+    s.ok("an operator changes a comped seat's kind", r.status == 200 && js.at(r.body, "seat") == js.text("seat"), r)
+    let pushed = s.eventually(PUSHED, { => js.at(ledger(api, alice), "plan") == js.text("seat") })
+    s.ok("and the holder's ledger follows", pushed, ledger(api, alice))
+    let r = api.signed(operator, "DELETE", "/api/admin/seats/$bob_seat", .None)?
+    s.ok("an operator ends a comp", r.status == 200 && js.at(r.body, "id") == js.of(bob_seat), r)
+    let pushed = s.eventually(PUSHED, { =>
+        let v = ledger(api, bob)
+        js.at(v, "seat") == js.text("canceled") && js.at(v, "standing") == js.obj([("standing", js.text("agents_stopped")), ("why", js.text("seat_canceled"))])
+    })
+    s.ok("its holder's seat is canceled: agents stop; the plan is kept", pushed && js.at(ledger(api, bob), "plan") == js.text("seat_always_on"), ledger(api, bob))
+    let mine = api.signed(bob, "GET", "/api/seat", .None)?
+    s.ok(
+        "an admin whose comp ended keeps their org, seatless, and is a guest (no seat; their ledger's plan kept, canceled)",
+        mine.status == 200 && js.at(mine.body, "seat").is_null() && js.at(mine.body, "admin") == js.yes(true) && js.at(mine.body, "org").is_object() && js.at(mine.body, "guest") == js.yes(true),
+        mine,
+    )
+    // the one guest test (FIN-615): the ledger agrees with the seat page
+    let made = api.create(bob, "after-comp")?
+    s.ok(
+        "and, as a guest, makes no new fragment (403, decision 49: creating needs a seat)",
+        made.status == 403 && made.message().starts_with("guests can't create fragments"),
+        made,
+    )
+    let r = api.signed(operator, "DELETE", "/api/admin/seats/$carol_seat", .None)?
+    let view = api.signed(alice, "GET", "/api/org", .None)?
+    s.ok("a waiting seat that ends is gone from its org", r.status == 200 && js.array(js.at(view.body, "members")).map({ move x => x.len() }) == .Some(1), view)
+    let r = api.signed(operator, "DELETE", "/api/admin/seats/$carol_seat", .None)?
+    s.ok("ending it again finds none (404)", r.status == 404, r)
+    let r = orgs_comp(api, operator, js.obj([("email", js.of(bob_email)), ("kind", js.text("seat"))]))?
+    let pushed = s.eventually(PUSHED, { =>
+        let v = ledger(api, bob)
+        js.at(v, "seat") == js.text("active") && js.at(v, "plan") == js.text("seat")
+    })
+    s.ok("a seatless admin comped again takes the seat in their own org, active again", r.status == 200 && js.at(js.at(r.body, "seat"), "id") == js.of(bob_seat) && pushed, ledger(api, bob))
+    let made = api.create(bob, "comped-again")?
+    s.ok("and, the seat active again, makes fragments again", made.status == 200, made)
+
+    if !s.runs("orgs", [fragment.e2e.needs.Need.Levers])? {
+        s.skip(PAST, "it needs the ledger's levers")
+        s.skip(LATER, "it needs the ledger's levers")
+    } else {
+        let ahead = e2e.millis(e2e.wall()) + 3_600_000
+        let frozen = api.unsigned("POST", "/api/test/ledger", .Some(js.obj([
+            ("identity", js.of(bob_id)),
+            ("op", js.text("legacy-seat")),
+            ("seat", js.text("canceled")),
+            ("seq", js.of(ahead)),
+        ])))?
+        let canceled = frozen.status == 200 && js.at(ledger(api, bob), "seat") == js.text("canceled")
+        let r = api.signed(operator, "PATCH", "/api/admin/seats/$bob_seat", .Some(js.obj([("kind", js.text("seat_always_on"))])))?
+        let pushed = s.eventually(PUSHED, { =>
+            let v = ledger(api, bob)
+            js.at(v, "seat") == js.text("active") && js.at(v, "plan") == js.text("seat_always_on") && js.at(js.at(v, "standing"), "standing") == js.text("ok")
+        })
+        s.ok(PAST, canceled && r.status == 200 && pushed, js.obj([("frozen", js.of(frozen.body)), ("kind", js.of(r.body)), ("ledger", js.of(ledger(api, bob)))]))
+        let r = api.signed(operator, "PATCH", "/api/admin/seats/$bob_seat", .Some(js.obj([("kind", js.text("seat"))])))?
+        let pushed = s.eventually(PUSHED, { => js.at(ledger(api, bob), "plan") == js.text("seat") })
+        let health = api.signed(operator, "GET", "/api/admin/health", .None)?
+        let stuck = !(js.array(js.at(health.body, "failing")) is .Some(f) && !(f.any({ f => js.at(f, "target") == js.of(bob_id) })))
+        s.ok(LATER, r.status == 200 && pushed && !stuck, js.obj([("ledger", js.of(ledger(api, bob))), ("health", js.of(health.body))]))
+    }
+
+    // ---- invalid
+    let stranger = api.person()?
+    let refused: Vec<(str, fragment.e2e.api.Reply, u16)> = [
+        ("a person who is no operator comps (403)", api.signed(stranger, "POST", "/api/admin/seats", .Some(js.obj([("email", js.of(email("x"))), ("kind", js.text("seat"))])))?, 403),
+        ("an email that is none (400)", orgs_comp(api, operator, js.obj([("email", js.text("not-an-email")), ("kind", js.text("seat"))]))?, 400),
+        ("a kind that is no seat's (400)", orgs_comp(api, operator, js.obj([("email", js.of(email("y"))), ("kind", js.text("guest"))]))?, 400),
+        ("a field it does not take (400)", orgs_comp(api, operator, js.obj([("email", js.of(email("z"))), ("kind", js.text("seat")), ("paid", js.yes(true))]))?, 400),
+        ("an org that is none (404)", orgs_comp(api, operator, js.obj([("email", js.of(email("w"))), ("kind", js.text("seat")), ("org", js.text("org-0000000000000000"))]))?, 404),
+        ("a held seat comped again as another kind (409)", orgs_comp(api, operator, js.obj([("email", js.of(alice_email)), ("kind", js.text("seat_always_on"))]))?, 409),
+        ("a seat id that is none (404)", api.signed(operator, "PATCH", "/api/admin/seats/mem-0000000000000000", .Some(js.obj([("kind", js.text("seat"))])))?, 404),
+        ("someone with no seat lets it sleep (400)", api.signed(stranger, "PUT", "/api/seat", .Some(js.obj([("sleeps", js.yes(true))])))?, 400),
+    ]
+    for (what, r, status) in refused {
+        s.ok("refused: $what", r.status == status, r)
+    }
+    let none = api.signed(stranger, "GET", "/api/seat", .None)?
+    let plan = js.at(ledger(api, stranger), "plan").clone()
+    s.ok(
+        "someone with no seat reads none, and is a guest only when their ledger's plan is (the deployment's plan for everyone, the e2e's seat, makes none)",
+        none.status == 200 && js.at(none.body, "seat").is_null() && js.at(none.body, "org").is_null() && js.at(none.body, "offered") == js.list([]) && js.at(none.body, "guest") == js.of(plan == js.text("guest")),
+        js.obj([("seat", js.of(none.body)), ("plan", js.of(plan))]),
+    )
+    invoiced(mut s, api)?
+}
+
+priv fn invoiced_comp(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(operator, "POST", "/api/admin/seats", .Some(body.clone()))?
+}
+
+priv fn invoiced_fresh() -> str needs { e2e.All } {
+    "inv-${e2e.key().pubkey_hex()[..12]}"
+}
+
+priv fn invoiced_add(api: fragment.e2e.api.Api, admin: fragment.nip98.Keys, email: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(admin, "POST", "/api/org/seats", .Some(js.obj([("email", js.of(email))])))?
+}
+
+// ---- marked, with two prepaid seats
+priv fn invoiced_mark(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, org: str, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(operator, "PUT", "/api/admin/orgs/$org/invoiced", .Some(body.clone()))?
+}
+
+/// An org paid by invoice (FIN-824; docs/billing.md, "An org paid by
+/// invoice"): an operator's mark, once by its id, in its governance log and
+/// the operators'. While it is set its admins offer and remove seats, each
+/// a comp, within its prepaid seats; cleared, its seats stay and no more
+/// are offered. FIN-562's move into it is an offer, taken by its yes.
+/// Valid, invalid and replay.
+priv fn invoiced(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let operator = s.operator.clone()
+
+    // an org staff made for someone paying up front: comped, no subscription
+    let admin = api.person()?
+    let made = invoiced_comp(api, operator, js.obj([("email", js.of(fragment.e2e.api.Api.email_of(admin))), ("kind", js.text("seat_always_on"))]))?
+    let org = "${(js.at(js.at(made.body, "org"), "id").as_str() ?? "")}"
+    let unpaid = invoiced_add(api, admin, email("inv-a"))?
+    s.ok(
+        "an admin of an org staff made, paid outside Stripe and not marked, offers no seat (400 org_not_paying)",
+        made.status == 200 && unpaid.status == 400 && js.at(unpaid.body, "reason") == js.text("org_not_paying"),
+        js.list([js.of(made.body), js.of(unpaid.body)]),
+    )
+
+    let id = invoiced_fresh()
+    let set = invoiced_mark(api, operator, org, js.obj([("id", js.of(id)), ("invoiced", js.yes(true)), ("seats", js.of(2i64))]))?
+    let replay = invoiced_mark(api, operator, org, js.obj([("id", js.of(id)), ("invoiced", js.yes(true)), ("seats", js.of(2i64))]))?
+    let other = invoiced_mark(api, operator, org, js.obj([("id", js.of(id)), ("invoiced", js.yes(true)), ("seats", js.of(3i64))]))?
+    let content = api.signed(operator, "GET", "/api/admin/orgs/$org/content", .None)?
+    let entries = js.items(js.at(content.body, "log")).filter({ e => js.at(e, "action") == js.text("invoiced") && js.at(e, "request") == js.text("invoiced:$id") && js.at(js.at(e, "detail"), "seats") == js.of(2i64) }).len()
+    let ops = api.signed(operator, "GET", "/api/admin/log", .None)?
+    let logged = js.items(js.at(ops.body, "entries")).filter({ e => js.at(e, "action") == js.text("org-invoiced") && js.at(e, "target") == js.of(org) }).len()
+    s.ok(
+        "an operator marks it paid by invoice, two prepaid seats; again by its id, the same, logged once in its governance log and the operators'; another body under its id 409",
+        set.status == 200
+            && js.at(set.body, "id") == js.of(org)
+            && js.at(js.at(set.body, "invoiced"), "seats") == js.of(2i64)
+            && js.at(js.at(set.body, "invoiced"), "at").as_i64().is_some()
+            && replay.status == 200
+            && js.at(replay.body, "invoiced") == js.at(set.body, "invoiced")
+            && other.status == 409
+            && entries == 1
+            && logged == 1,
+        js.obj([
+            ("set", js.of(set.body)),
+            ("replay", js.of(replay.body)),
+            ("other", js.of(other.status)),
+            ("log", js.of(js.at(content.body, "log"))),
+            ("entries", js.of(entries)),
+            ("logged", js.of(logged)),
+        ]),
+    )
+    let view = api.signed(admin, "GET", "/api/org", .None)?
+    let mine = api.signed(admin, "GET", "/api/seat", .None)?
+    let listed = api.signed(operator, "GET", "/api/admin/orgs", .None)?
+    let row = (js.items(js.at(listed.body, "orgs")).find({ o => js.at(o, "id") == js.of(org) }) ?? std.json.Value.Null)
+    s.ok(
+        "its admin's view of it, their own seat and the operators' list say it is paid by invoice",
+        js.at(js.at(view.body, "invoiced"), "seats") == js.of(2i64) && js.at(mine.body, "invoiced") == js.yes(true) && js.at(js.at(mine.body, "seat"), "comped") == js.yes(true) && js.at(js.at(row, "invoiced"), "seats") == js.of(2i64),
+        js.list([js.of(view.body), js.of(mine.body), js.of(row)]),
+    )
+
+    // ---- its admin's seats: comps, within its prepaid seats
+    let dana_email = email("inv-dana")
+    let offered = invoiced_add(api, admin, dana_email)?
+    let again = invoiced_add(api, admin, dana_email)?
+    let seat = "${(js.at(js.at(offered.body, "seat"), "id").as_str() ?? "")}"
+    s.ok(
+        "its admin offers a seat: a comp, outside Stripe, waiting on the email; again, the same",
+        offered.status == 200
+            && js.at(offered.body, "created") == js.yes(true)
+            && js.at(js.at(offered.body, "seat"), "comped") == js.yes(true)
+            && js.at(js.at(offered.body, "seat"), "seat") == js.text("seat_always_on")
+            && js.at(js.at(offered.body, "seat"), "person").is_null()
+            && again.status == 200
+            && js.at(again.body, "created") == js.yes(false)
+            && js.at(js.at(again.body, "seat"), "id") == js.of(seat),
+        js.list([js.of(offered.body), js.of(again.body)]),
+    )
+    let full = invoiced_add(api, admin, email("inv-e"))?
+    s.ok("past its two prepaid seats, held or offered, no seat is offered (400 prepaid_seats_taken)", full.status == 400 && js.at(full.body, "reason") == js.text("prepaid_seats_taken"), full)
+    let dana = e2e.key()
+    let session = api.sign_in(dana_email)?
+    api.approve(session, dana)?
+    let accepted = api.signed(dana, "POST", "/api/seat/offers/$seat/accept", .Some(js.obj([])))?
+    let pushed = s.eventually(PUSHED, { =>
+        let v = ledger(api, dana)
+        js.at(v, "plan") == js.text("seat_always_on") && js.at(v, "seat") == js.text("active")
+    })
+    s.ok(
+        "whoever signs in with it accepts it: a comped seat there, good, paid by invoice, its plan pushed to their ledger",
+        accepted.status == 200
+            && js.at(js.at(accepted.body, "seat"), "id") == js.of(seat)
+            && js.at(js.at(accepted.body, "seat"), "comped") == js.yes(true)
+            && js.at(js.at(accepted.body, "seat"), "good") == js.yes(true)
+            && js.at(accepted.body, "invoiced") == js.yes(true)
+            && pushed,
+        js.list([js.of(accepted.body), js.of(ledger(api, dana))]),
+    )
+    let removed = api.signed(admin, "DELETE", "/api/org/seats/$seat", .None)?
+    let pushed = s.eventually(PUSHED, { => js.at(ledger(api, dana), "seat") == js.text("canceled") })
+    let theirs = api.signed(dana, "GET", "/api/seat", .None)?
+    s.ok(
+        "its admin removes it: the comp ends, their seat canceled, in no org",
+        removed.status == 200 && js.at(removed.body, "id") == js.of(seat) && pushed && js.at(theirs.body, "seat").is_null() && js.at(theirs.body, "org").is_null(),
+        js.list([js.of(removed.body), js.of(theirs.body)]),
+    )
+    // an admin's place, offered and taken as a paying org's is
+    let second = api.person()?
+    let place = api.signed(admin, "POST", "/api/org/admins", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(second)))])))?
+    let took = api.signed(second, "POST", "/api/seat/offers/${(js.at(js.at(place.body, "admin"), "id").as_str() ?? "")}/accept", .Some(js.obj([])))?
+    s.ok(
+        "its admin offers someone an admin's place, and they accept it: an admin of it, seatless",
+        place.status == 200 && took.status == 200 && js.at(took.body, "admin") == js.yes(true) && js.at(took.body, "seat").is_null() && js.at(js.at(took.body, "org"), "id") == js.of(org),
+        js.list([js.of(place.body), js.of(took.body)]),
+    )
+
+    // ---- FIN-562: someone the move placed in an org of one is offered a
+    // comp in it, and moves by their own yes
+    let moved = api.person()?
+    let theirs = invoiced_comp(api, operator, js.obj([("email", js.of(fragment.e2e.api.Api.email_of(moved))), ("kind", js.text("seat_always_on"))]))?
+    let into = invoiced_comp(api, operator, js.obj([
+        ("email", js.of(fragment.e2e.api.Api.email_of(moved))),
+        ("kind", js.text("seat_always_on")),
+        ("org", js.of(org)),
+    ]))?
+    let offer = "${(js.at(js.at(into.body, "seat"), "id").as_str() ?? "")}"
+    let before = api.signed(moved, "GET", "/api/seat", .None)?
+    let yes = api.signed(moved, "POST", "/api/seat/offers/$offer/accept", .Some(js.obj([])))?
+    s.ok(
+        "an operator's comp into it for someone in an org of one of their own is an offer: they stay until they accept it, then hold its comped seat, paid by invoice",
+        theirs.status == 200
+            && into.status == 200
+            && js.at(js.at(into.body, "seat"), "person").is_null()
+            && js.at(js.at(into.body, "seat"), "comped") == js.yes(true)
+            && js.at(js.at(before.body, "org"), "id") == js.at(js.at(theirs.body, "org"), "id")
+            && js.items(js.at(before.body, "offered")).any({ o => js.at(o, "id") == js.of(offer) })
+            && yes.status == 200
+            && js.at(js.at(js.at(yes.body, "seat"), "org"), "id") == js.of(org)
+            && js.at(js.at(yes.body, "seat"), "comped") == js.yes(true)
+            && js.at(yes.body, "invoiced") == js.yes(true),
+        js.list([js.of(theirs.body), js.of(into.body), js.of(before.body), js.of(yes.body)]),
+    )
+
+    // ---- its seats changed, then the mark cleared: its seats stay. Each
+    // change is kept by its id, one that changed nothing too, so a late
+    // retry of one answers the org as it is and undoes nothing after it
+    let raise = invoiced_fresh()
+    let raised = invoiced_mark(api, operator, org, js.obj([("id", js.of(raise)), ("invoiced", js.yes(true))]))?
+    let uncapped = invoiced_add(api, admin, email("inv-g"))?
+    let cleared = invoiced_mark(api, operator, org, js.obj([("id", js.of(invoiced_fresh())), ("invoiced", js.yes(false))]))?
+    let twice = invoiced_mark(api, operator, org, js.obj([("id", js.of(invoiced_fresh())), ("invoiced", js.yes(false))]))?
+    let late = invoiced_mark(api, operator, org, js.obj([("id", js.of(raise)), ("invoiced", js.yes(true))]))?
+    let kept = api.signed(admin, "GET", "/api/org", .None)?
+    let seats = js.array(js.at(kept.body, "members")).map_or(0u64, { move m => m.filter({ m => js.at(m, "seat").is_str() }).len() })
+    let refused = invoiced_add(api, admin, email("inv-h"))?
+    let content = api.signed(operator, "GET", "/api/admin/orgs/$org/content", .None)?
+    let clears = js.items(js.at(content.body, "log")).filter({ e => js.at(e, "action") == js.text("invoiced-cleared") }).len()
+    s.ok(
+        "its seats uncapped, its admin offers past two; cleared (and again, each kept by its id), its seats stay, held and offered, a late retry of the uncapping restores nothing, and its admin offers no more (400 org_not_paying)",
+        raised.status == 200
+            && js.at(raised.body, "invoiced").is_object()
+            && js.at(js.at(raised.body, "invoiced"), "seats").is_null()
+            && uncapped.status == 200
+            && cleared.status == 200
+            && js.at(cleared.body, "invoiced").is_null()
+            && twice.status == 200
+            && late.status == 200
+            && js.at(late.body, "invoiced").is_null()
+            && clears == 2
+            && seats == 3
+            && refused.status == 400
+            && js.at(refused.body, "reason") == js.text("org_not_paying"),
+        js.obj([
+            ("raised", js.of(raised.body)),
+            ("uncapped", js.of(uncapped.body)),
+            ("cleared", js.of(cleared.body)),
+            ("late", js.of(late.body)),
+            ("kept", js.of(kept.body)),
+            ("refused", js.of(refused.body)),
+            ("clears", js.of(clears)),
+        ]),
+    )
+    let theirs_still = api.signed(moved, "GET", "/api/seat", .None)?
+    s.ok("a seat held when it was cleared is a comp still, good", js.at(js.at(theirs_still.body, "seat"), "good") == js.yes(true) && js.at(js.at(theirs_still.body, "seat"), "comped") == js.yes(true) && js.at(theirs_still.body, "invoiced") == js.yes(false), theirs_still)
+
+    // ---- invalid
+    let stranger = api.person()?
+    let refused: [(str, fragment.e2e.api.Reply, u16); 7] = [
+        ("a person who is no operator marks it (403)", api.signed(stranger, "PUT", "/api/admin/orgs/$org/invoiced", .Some(js.obj([("id", js.of(invoiced_fresh())), ("invoiced", js.yes(true))])))?, 403),
+        ("an org that is none (404)", api.signed(operator, "PUT", "/api/admin/orgs/org-0000000000000000/invoiced", .Some(js.obj([("id", js.of(invoiced_fresh())), ("invoiced", js.yes(true))])))?, 404),
+        ("no prepaid seats (400)", invoiced_mark(api, operator, org, js.obj([("id", js.of(invoiced_fresh())), ("invoiced", js.yes(true)), ("seats", js.of(0i64))]))?, 400),
+        ("more prepaid seats than an org holds (400)", invoiced_mark(api, operator, org, js.obj([("id", js.of(invoiced_fresh())), ("invoiced", js.yes(true)), ("seats", js.of(fragment.core.org.SEATS_PER_ORG_MAX + 1))]))?, 400),
+        ("seats named with a clear (400)", invoiced_mark(api, operator, org, js.obj([("id", js.of(invoiced_fresh())), ("invoiced", js.yes(false)), ("seats", js.of(2i64))]))?, 400),
+        ("a field it does not take (400)", invoiced_mark(api, operator, org, js.obj([("id", js.of(invoiced_fresh())), ("invoiced", js.yes(true)), ("until", js.of(1i64))]))?, 400),
+        ("an id that is none (400)", invoiced_mark(api, operator, org, js.obj([("id", js.text("")), ("invoiced", js.yes(true))]))?, 400),
+    ]
+    for (what, r, status) in refused {
+        s.ok("refused, the mark: $what", r.status == status, r)
+    }
+
+}

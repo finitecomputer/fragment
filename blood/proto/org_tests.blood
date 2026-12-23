@@ -1,0 +1,46 @@
+namespace fragment.proto.org
+
+test "kinds round trip and name their plans" {
+    for k in [SeatKind.Seat, SeatKind.SeatAlwaysOn] {
+        assert SeatKind.parse(k.as_str()) == .Some(k)
+        assert shape.of(k) == js.text(k.as_str())
+        assert shape.of(k.plan()) == js.text(k.as_str())
+    }
+    assert SeatKind.parse("guest") == .None
+}
+
+test "a trial code is of the seat sold unless it names another" {
+    let none: NewTrialCode = shape.read(js.obj([("name", js.text("x")), ("days", shape.of(30i64)), ("capacity", shape.of(1i64))]))?
+    assert (none.kind, SeatKind.SOLD) == (SeatKind.SeatAlwaysOn, SeatKind.SeatAlwaysOn)
+    let named: NewTrialCode = shape.read(js.obj([("name", js.text("x")), ("kind", js.text("seat")), ("days", shape.of(30i64)), ("capacity", shape.of(1i64))]))?
+    assert named.kind == SeatKind.Seat // read as named: the registry refuses it
+}
+
+/// Goal: an operator sees a seat's holder's choice to let its computer
+/// sleep, and an older cell's answer, which has none, still reads.
+test "an admin seat says whether its holder lets it sleep" {
+    let seat = AdminSeat { id: "mem-0123456789abcdef", kind: SeatKind.SeatAlwaysOn, comped: true, good: true, sleeps: true }
+    let v = shape.of(seat)
+    assert v == js.obj([
+        ("id", js.text("mem-0123456789abcdef")),
+        ("kind", js.text("seat_always_on")),
+        ("comped", js.yes(true)),
+        ("good", js.yes(true)),
+        ("sleeps", js.yes(true)),
+    ])
+    assert shape.read<AdminSeat>(v)? == seat // it round-trips
+    let older: AdminSeat = shape.read(js.obj([
+        ("id", js.text("mem-0123456789abcdef")),
+        ("kind", js.text("seat_always_on")),
+        ("comped", js.yes(true)),
+        ("good", js.yes(true)),
+    ]))?
+    assert !older.sleeps // an older cell's seat, saying nothing, is read as not let sleep
+}
+
+test "a comp refuses fields it does not take" {
+    let ok: CompSeat = shape.read(js.obj([("email", js.text("a@b.c")), ("kind", js.text("seat"))]))?
+    assert ok.org == .None
+    assert (try shape.read<CompSeat>(js.obj([("email", js.text("a@b.c")), ("kind", js.text("seat")), ("paid", js.yes(true))]))).is_err()
+    assert (try shape.read<CompSeat>(js.obj([("email", js.text("a@b.c")), ("kind", js.text("guest"))]))).is_err()
+}

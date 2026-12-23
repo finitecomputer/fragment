@@ -1,0 +1,48 @@
+/// An app's own routes: its `fetch`, for the paths under it that are no
+/// file and no operation (docs/api.md, Apps).
+namespace app
+
+pub struct Request {
+    pub method: str,
+    pub url: str,
+    /// Names in lowercase.
+    pub headers: std.Map<str, str>,
+}
+
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    let v = r.headers.get(name) catch { _ => return .None }
+    .Some(v.clone())
+}
+
+/// `new URL(request.url).pathname`.
+pub fn Request.path(r: Request) -> str {
+    let host = find(r.url, "://") ?? return "/"
+    let from = find(r.url, "/", host + 3) ?? return "/"
+    let to = std.text.find_byte_from(r.url, from, { b => b == 63 || b == 35 }) ?? r.url.len()
+    r.url[from..to].clone()
+}
+
+@derive(Shape)
+priv struct Asked { method: str, url: str, headers: std.Map<str, str> }
+
+pub struct Response {
+    pub status: i64 = 200,
+    pub headers: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+}
+
+pub fn said(status: i64, text: str, move headers: Vec<(str, str)> = []) -> Response {
+    Response { status, headers, body: std.bytes.of_str(text) }
+}
+
+pub fn Ops.fetch(mut ops: Ops, run: |Request| -> Result<Response, base.Oops> from {}) needs { Host } {
+    if !ops.runs("fetch", FETCH) { return }
+    let asked = read_of<Asked>(Host.asked(WHAT_INPUT)) catch { e => return Host.refuse("the request: ${e.says}") }
+    match run(Request { method: asked.method.clone(), url: asked.url.clone(), headers: asked.headers.clone() }) {
+        .Ok(r) => {
+            Host.attach(r.body)
+            Host.answer("{\"status\":${r.status},\"headers\":${json(r.headers.map({ h => [h.0.clone(), h.1.clone()].to_vec() }))}}")
+        }
+        .Err(e) => Host.refuse(e.says),
+    }
+}

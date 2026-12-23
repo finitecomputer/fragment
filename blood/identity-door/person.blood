@@ -1,0 +1,158 @@
+/// Who a verified id_token signs in, as the door hands them to the
+/// platform: a subject of the door's own and an email.
+///
+/// **The subject** (the platform's `user.id`) is derived from the
+/// provider's issuer and the token's `sub` together: `user_` and 32 hex
+/// digits of a hash naming both. The same `sub` from another issuer (the
+/// door moved to another provider) is another subject, never this one's.
+/// The platform keys a person by its own issuer (`workos:<client id>`) and
+/// this subject.
+///
+/// **The email** is the person's handle on the platform, so it is never
+/// guessed. It must be a mailbox (a local part, `@`, a domain with a dot:
+/// a GitHub login's `user@github`, as tsidp gives it, is none), and either
+/// the provider says it verified it (`email_verified: true`), or its domain
+/// is one the door's operator vouches for (`vouched_domains`): tsidp sends
+/// no `email_verified`, and an org's own directory may not either.
+namespace fragment.identity_door.person
+
+/// The registry's own ceiling on an email (cell/src/registry/signin.rs
+/// `EMAIL_MAX`): a longer one is refused here, not there.
+pub const EMAIL_BYTES_MAX: u64 = 320
+/// A mailbox's local part at most (RFC 5321 §4.5.3.1.1).
+pub const LOCAL_PART_BYTES_MAX: u64 = 64
+/// A domain name at most (RFC 1035).
+pub const DOMAIN_BYTES_MAX: u64 = 253
+/// The most vouched domains.
+pub const VOUCHED_DOMAINS_MAX: u64 = 64
+
+/// Someone the door signs in: the platform's `user.id` and their email.
+@derive(Eq)
+pub struct Person {
+    pub subject: str,
+    pub email: str,
+}
+
+/// Why a verified id_token signs no one in: its email is no handle.
+@derive(Eq)
+pub enum EmailRefused {
+    Absent { claim: str },
+    NotMailbox(str),
+    Unverified(str),
+}
+
+impl Show for EmailRefused {
+    fn show(e: EmailRefused, mut out: str) {
+        out.push(match e {
+            .Absent { claim } => "the sign-in provider gave no email in `$claim` (is `email` among the scopes, and does it release it?)",
+            .NotMailbox(m) => "the sign-in provider's email ${base.quoted(m)} is no mailbox (a GitHub or passkey login, say): this door signs in mailboxes alone",
+            .Unverified(m) => "the sign-in provider has not verified the email ${base.quoted(m)}, and this door vouches for no address in its domain",
+        })
+    }
+}
+
+/// Why the vouched domains are refused at start.
+@derive(Eq)
+pub enum DomainError {
+    NotMailDomain(str),
+    TooMany,
+}
+
+impl Show for DomainError {
+    fn show(e: DomainError, mut out: str) {
+        out.push(match e {
+            .NotMailDomain(d) => "${base.quoted(d)} is no mail domain: a vouched domain has a dot (a GitHub login is user@github, which is no mailbox)",
+            .TooMany => "at most $VOUCHED_DOMAINS_MAX vouched domains",
+        })
+    }
+}
+
+/// The email domains whose addresses the door takes as verified, lower case.
+@derive(Default, Eq)
+pub struct Vouched {
+    priv domains: Vec<str>,
+}
+
+pub fn Vouched.new(domains: [str]) -> Vouched fails { DomainError } {
+    if domains.len() > VOUCHED_DOMAINS_MAX {
+        fail DomainError.TooMany
+    }
+    let kept: Vec<str> = []
+    for d in domains {
+        let domain = std.text.ascii_lower_str(base.trim(d))
+        if mail_domain(domain) {
+            kept.push(domain)
+        } else {
+            fail DomainError.NotMailDomain(d.clone())
+        }
+    }
+    Vouched { domains: kept }
+}
+
+pub fn Vouched.any(me: Vouched) -> bool {
+    !me.domains.is_empty()
+}
+
+/// Whether `mailbox`'s domain is vouched for: exactly, never by a parent.
+pub fn Vouched.vouches(me: Vouched, mailbox: str) -> bool {
+    let (_, domain) = base.must(base.rsplit_once(mailbox, "@"), "a mailbox has an @")
+    me.domains.any({ d => d == domain })
+}
+
+/// A domain a mailbox may be in: labels of letters, digits and hyphens,
+/// at least two of them.
+priv fn mail_domain(domain: str) -> bool {
+    domain.len() <= DOMAIN_BYTES_MAX
+        && domain.contains(".")
+        && domain.split(".").all({ l => is_label(l) })
+}
+
+priv fn is_label(l: str) -> bool {
+    l.len() >= 1 && l.len() <= 63 && std.bytes.of_str(l).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' }) && !l.starts_with("-") && !l.ends_with("-")
+}
+
+/// `raw` as a mailbox the registry keeps (lower case), when it is one: a
+/// local part of printable characters, an `@`, and a mail domain.
+pub fn mailbox_of(raw: str) -> Option<str> {
+    let email = std.text.ascii_lower_str(base.trim(raw))
+    let (local, domain) = base.rsplit_once(email, "@")?
+    let local_ok = !local.is_empty() && local.len() <= LOCAL_PART_BYTES_MAX && std.bytes.of_str(local).all({ b => base.is_graphic(b) && b != '@' })
+    if local_ok && mail_domain(domain) && email.len() <= EMAIL_BYTES_MAX {
+        .Some(email)
+    } else {
+        .None
+    }
+}
+
+/// The platform's `user.id` for the provider `issuer`'s subject `sub`.
+pub fn subject_of(issuer: str, sub: str) -> str {
+    assert !issuer.is_empty() && !sub.is_empty() // a subject is an issuer's and a sub's
+    let h = std.crypto.Sha256.new()
+    h.update(b"fragment-identity-door/oidc-subject\0")
+    h.update(std.bytes.of_str(issuer))
+    h.update(b"\0")
+    h.update(std.bytes.of_str(sub))
+    let digest = h.finish()
+    "user_${std.enc.hex_str(digest[..16])}"
+}
+
+/// The person `v` (an id_token of `issuer`'s, verified) signs in as, its
+/// email read from `claim`.
+pub fn person_of(issuer: str, v: fragment.identity_door.oidc.Verified, claim: str, vouched: Vouched) -> Person fails { EmailRefused } {
+    let raw = v.email.clone().map({ move e => base.trim(e) }).filter({ e => !e.is_empty() })
+    let .Some(raw) = raw else {
+        fail EmailRefused.Absent { claim: claim.clone() }
+    }
+    let .Some(email) = mailbox_of(raw) else {
+        fail EmailRefused.NotMailbox(base.first_chars(raw, EMAIL_BYTES_MAX))
+    }
+    // `email_verified` speaks for the `email` claim alone: an address read
+    // from another claim signs in only in a vouched domain
+    if !((v.email_verified && claim == "email") || vouched.vouches(email)) {
+        fail EmailRefused.Unverified(email)
+    }
+    let person = Person { subject: subject_of(issuer, v.subject), email }
+    assert person.subject.starts_with("user_") && person.subject.len() == 37 // a subject is user_ and 32 hex digits
+    person
+}
+

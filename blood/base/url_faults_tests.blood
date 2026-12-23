@@ -1,0 +1,52 @@
+namespace base
+
+/// Each against the crate `url` 2.5.9's own answer, asked of it.
+test "a text that is no url is refused in the crates words" {
+    for (raw, says) in [
+        ("", "relative URL without a base"),
+        ("not a url", "relative URL without a base"),
+        ("//x.example/", "relative URL without a base"),
+        ("http://", "empty host"),
+        ("https:///", "empty host"),
+        ("http://?q", "empty host"),
+        ("http://:80/", "empty host"),
+        ("http://u@/", "empty host"),
+        ("http://@/", "empty host"),
+        ("http://a b/", "invalid international domain name"),
+        ("http://a:b/", "invalid port number"),
+        ("http://a:65536/", "invalid port number"),
+        ("http://a:80x/", "invalid port number"),
+        ("http://1.2.3.999/", "invalid IPv4 address"),
+        ("http://1.2.3.4.5/", "invalid IPv4 address"),
+        ("http://0x100000000/", "invalid IPv4 address"),
+        ("http://[::1/", "invalid IPv6 address"),
+        ("http://[::g]/", "invalid IPv6 address"),
+        ("http://[::1]x/", "invalid IPv6 address"),
+        ("http://[::1]:x/", "invalid port number"),
+        ("http://a<b/", "invalid international domain name"),
+        ("http://a%20b/", "invalid international domain name"),
+        ("http://exa%mple/", "invalid international domain name"),
+        ("foo://a b/", "invalid domain character"),
+        ("foo://a:x/", "invalid port number"),
+        ("foo://:80/", "empty host"),
+        ("foo://[1]/", "invalid IPv6 address"),
+        ("1http://a/", "relative URL without a base"),
+        ("http//a", "relative URL without a base"),
+        (" http://a|b ", "invalid international domain name"),
+        ("ht\ntp://", "empty host"),
+        ("https://user:pw@/x", "empty host"),
+        ("wss://a:99999/", "invalid port number"),
+        ("file://a:b/", "invalid international domain name"),
+        ("http://a.1/", "invalid IPv4 address"),
+        ("http://a_b.c^/", "invalid international domain name"),
+        ("http://256.1.1.1:x/", "invalid IPv4 address"),
+        ("http://a b:x/", "invalid international domain name"),
+        ("mailto", "relative URL without a base"),
+        ("http://999999999999/", "invalid IPv4 address"),
+    ] {
+        assert base.refusal((try base.url(raw))).says == says // {raw}
+    }
+    for raw in ["wiki.corp:8080", "http://a:/", "foo:"] {
+        assert (try base.url(raw)).is_ok() // {raw}
+    }
+}

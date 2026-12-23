@@ -1,0 +1,276 @@
+/// The files the release serves from the cell's Static Assets: the
+/// templates under `templates/` (`fragment new` scaffolds them, and the
+/// cell makes a fragment from one: docs/api.md, Control API), the shell's
+/// files (`cell/shell/`), the shared browser files (`cell/`), and the agent
+/// docs (`cli/SKILL.md`, `cli/GUIDE.md`, the platform's `/llms.txt` and `/llms-full.txt`, their
+/// blanks filled as they are shown: `agent_doc`).
+///
+/// The cell holds only their index: each file's path, SHA-256 and size,
+/// and each template's release (index.blood, which templates_build writes: `blood run templates_build -- ..`), and reads a file's bytes from
+/// its Static Assets by its hash (cell/src/assets.rs), so an isolate pays
+/// for a file only when it reads one. Two packages hold the bytes, by hash,
+/// where the Rust had features of one crate: `fragment.templates_embed` the
+/// templates the CLI scaffolds and the agent docs, and
+/// `fragment.templates_embed_platform` the platform's own files (the blessed
+/// templates, the shell's and shared browser files), which xtask writes with
+/// the others into the assets directory a cell build uploads
+/// (`fragment.templates_assets.write_assets`). The CLI depends on the first
+/// alone, and names its templates as `SCAFFOLDS`.
+namespace fragment.templates
+
+/// One file, as the build found it.
+@derive(Eq)
+pub struct File {
+    /// Its path within its template (relative to a fragment's root), or
+    /// its name in the shell.
+    pub path: str,
+    /// Its bytes' SHA-256, hex: its name among the cell's Static Assets.
+    pub sha256: str,
+    pub size: u64,
+}
+
+/// A template: its files in path order, and its release.
+@derive(Eq)
+pub struct Template {
+    pub name: str,
+    /// A hash of its files' paths and bytes, made by the build (blessed.rs
+    /// `release`): a deploy that changes any file changes it.
+    pub release: str,
+    pub files: Vec<File>,
+}
+
+/// Its file at `path`, if it holds one.
+pub fn Template.file(me: Template, path: str) -> Option<File> {
+    at_path(me.files, path)
+}
+
+/// The file at `path` of `files`, which are in path order.
+priv fn at_path(files: [File], path: str) -> Option<File> {
+    let (low, high) = (0u64, files.len())
+    while low < high {
+        let mid = low + (high - low) / 2
+        match files[mid].path.cmp(path) {
+            .Equal => return .Some(files[mid].clone()),
+            .Less => low = mid + 1,
+            .Greater => high = mid,
+        }
+    }
+    .None
+}
+
+/// The agent docs' blanks. cli/SKILL.md and cli/GUIDE.md name no host:
+/// whoever shows them fills these with the platform it speaks for, the
+/// cell with its own deployment's (`/llms.txt`, `/llms-full.txt`) and the
+/// CLI with its host's (`fragment skill`, `fragment guide`). The
+/// platform's origin (`https://finite.chat`), and a fragment's on it,
+/// `<name>` standing for the fragment's name.
+pub const PLATFORM_BLANK: str = "{{platform}}"
+pub const FRAGMENT_BLANK: str = "{{fragment}}"
+/// A fragment's origin as the CLI's docs name it: the host knows its
+/// fragments' domain and the CLI does not (the host's own `/llms.txt`
+/// names it).
+pub const ANY_FRAGMENT: str = "https://<name>.<the platform's domain for fragments>"
+
+/// An agent doc's text with its blanks filled.
+pub fn agent_doc(text: str, platform: str, fragment: str) -> str {
+    text.replace(PLATFORM_BLANK, platform).replace(FRAGMENT_BLANK, fragment)
+}
+
+/// The templates a fragment can start from, the simplest first (a create
+/// that names none of them lists them in this order), each copied into
+/// the fragment's repo (cell/src/publish.rs). `notes` stays with the CLI
+/// (`fragment new --template notes`).
+pub const CATALOG: [Template; 5] = [BLANK, TODO, INBOX, CALORIES, DOC]
+
+/// A file of cell/shell/ by its path there: a published one, or a page
+/// (`index.html`, `admin.html`, `about.html`, `privacy.html`, `terms.html`).
+pub fn shell(name: str) -> Option<File> {
+    at_path(SHELL, name)
+}
+
+/// The shell's page's release blank (cell/shell/index.html, its
+/// `<meta name="fragment-release">`): the release that answers it, which
+/// its script compares with the release every later answer names, to
+/// reload once the platform under it changed (docs/api.md, The shell),
+/// and Settings shows.
+pub const RELEASE_BLANK: str = "{{release}}"
+
+/// Its other blank (`<meta name="fragment-release-deployed">`): when that
+/// release was deployed (`FRAGMENT_DEPLOYED_AT`, seconds), which Settings
+/// shows beside it; empty where a fleet names none.
+pub const DEPLOYED_BLANK: str = "{{deployed}}"
+
+/// Its third blank (`<meta name="fragment-origin">`): a fragment's own
+/// origin with `ORIGIN_NAME` where its name goes (the cell's
+/// `Config::origin`), so the shell knows a chat's origin with no request:
+/// its frame's policy names it before the frame navigates (shell.js).
+pub const ORIGIN_BLANK: str = "{{fragment-origin}}"
+
+/// Its fourth blank (`<meta name="fragment-home-platform">`): at a private
+/// home, its platform's origin (`fragment_core::places::HomeOf`), so the
+/// shell asks for the home's key only where there is one; empty at any
+/// other cell, whose page then waits on no such request (home-place.ts).
+pub const HOME_BLANK: str = "{{home-platform}}"
+
+/// Where a fragment's name goes in the origin `ORIGIN_BLANK` is filled with.
+pub const ORIGIN_NAME: str = "{name}"
+
+/// Whether `origin` is one `ORIGIN_BLANK` may hold: a scheme, a host and a
+/// port at most, the name's place once, and nothing an attribute ends at.
+pub fn origin_fits(origin: str) -> bool {
+    std.text.count(origin, ORIGIN_NAME) == 1
+        && (origin.starts_with("https://") || origin.starts_with("http://"))
+        && std.bytes.of_str(origin).all({ b => std.text.is_ascii_alnum(b) || seq.has(b"{}:/.-", b) })
+}
+
+/// The shell's page (`index.html`'s text) as `release` answers it, deployed
+/// at `deployed`, its fragments at `origin` (`ORIGIN_NAME` in it), a home
+/// of `home`'s (its platform's origin) or none: each blank filled once.
+/// `release` is a release's id (`fragment_core::release::valid`), which an
+/// attribute holds as it is, as it does digits and an origin.
+pub fn shell_page(text: str, release: str, deployed: Option<u64>, origin: str, home: Option<str>) -> str {
+    assert fragment.core.release.valid(release)
+            && [RELEASE_BLANK, DEPLOYED_BLANK, ORIGIN_BLANK, HOME_BLANK].all({ b => std.text.count(text, b) == 1 }) // the shell's page has each of its blanks once, for a release's id
+    assert origin_fits(origin) // a fragment's origin, its name's place once: {origin:?}
+    assert (home.is_none() || (home is .Some(h) && fragment.core.frames.is_origin(h))) // a home's platform is an origin: {home:?}
+    let deployed = (deployed.map({ move d => "$d" }) ?? "")
+    filled(filled(filled(filled(text, RELEASE_BLANK, release), DEPLOYED_BLANK, deployed), ORIGIN_BLANK, origin), HOME_BLANK, home ?? "")
+}
+
+/// `text` with the first `blank` of it `with`.
+priv fn filled(text: str, blank: str, with: str) -> str {
+    match base.split_once(text, blank) {
+        .Some((before, after)) => "$before$with$after",
+        .None => text.clone(),
+    }
+}
+
+/// The shell's files it publishes at `/__shell/<name>` (cell/src/shell.rs),
+/// each with its content type: of the rest of cell/shell/, its pages are
+/// served at their own paths, and its credits and licenses not at all.
+pub const SHELL_PUBLISHED: [(str, str); 30] = [
+    // the operators' admin page (`/admin`)
+    ("admin-allowlist.js", "text/javascript; charset=utf-8"),
+    ("admin-glance.js", "text/javascript; charset=utf-8"),
+    ("admin.css", "text/css; charset=utf-8"),
+    ("admin.js", "text/javascript; charset=utf-8"),
+    // every agent's image, tinted to its colour (shell.css; CREDITS.md)
+    ("agent.png", "image/png"),
+    // a chat's alerts: the service worker the shell registers for each
+    // chat whose alerts are on (shell.js, "a chat's alerts")
+    ("alerts-sw.js", "text/javascript; charset=utf-8"),
+    // the app's icon (the manifest's; iOS's home screen takes only a PNG of it): the mark,
+    // white, on a dark square, inside a maskable icon's safe zone
+    ("app-icon.svg", "image/svg+xml"),
+    ("apple-touch-icon.png", "image/png"),
+    // Finite's logo, above the splash's and the welcome's card (CREDITS.md)
+    ("finite-logo.svg", "image/svg+xml"),
+    // the platform's type: its @font-face rules, for the fonts beside it,
+    // which every fragment's origin serves too, as __fonts/ (cell/src/shell.rs
+    // `fragment_font`): no page of ours loads a font from another domain
+    ("fonts.css", "text/css; charset=utf-8"),
+    // Funnel Sans (vendor/funnel-sans-OFL.txt): the platform's pages' type,
+    // which the shell loads too
+    ("funnel-sans-400.ttf", "font/ttf"),
+    ("funnel-sans-500.ttf", "font/ttf"),
+    ("funnel-sans-600.ttf", "font/ttf"),
+    ("funnel-sans-700.ttf", "font/ttf"),
+    // the shell's favicon (a tab's, and the sign-in page's logo, which WorkOS takes from
+    // it): Finite's mark full-bleed, black, or white in a dark scheme
+    ("icon.svg", "image/svg+xml"),
+    // JetBrains Mono (vendor/jetbrains-mono-OFL.txt): the platform's code type
+    ("jetbrains-mono-400.woff2", "font/woff2"),
+    ("jetbrains-mono-500.woff2", "font/woff2"),
+    ("jetbrains-mono-600.woff2", "font/woff2"),
+    // the look of Finite's about page, privacy policy and terms (`/about`,
+    // `/privacy`, `/terms`): a sheet of paper, its edges bowed by paper-edge.svg
+    ("legal.css", "text/css; charset=utf-8"),
+    ("manifest.webmanifest", "application/manifest+json"),
+    // the Skills page's library: Hermes' optional skills, as the pinned
+    // image holds them (`cargo xtask skills-catalog`), the release's own so
+    // every skills fragment, on its template or not, has it
+    ("optional-skills-hermes.json", "application/json"),
+    ("paper-edge.svg", "image/svg+xml"),
+    // the platform's pages' look: their first run's card, and its
+    // pointer-following rim
+    ("platform-landscape-dark.jpg", "image/jpeg"),
+    ("platform-landscape.jpg", "image/jpeg"),
+    ("platform-pages.css", "text/css; charset=utf-8"),
+    ("platform-pages.js", "text/javascript; charset=utf-8"),
+    // the share sheet's people as its owner types (share.rs `render`)
+    ("share-people.js", "text/javascript; charset=utf-8"),
+    // the cell's server-rendered pages' base look (share.rs `sheet_html`),
+    // on the platform's origin and, as /__sheet.css, on a fragment's
+    ("sheet.css", "text/css; charset=utf-8"),
+    // the desktop's and the launcher's light and dark landscapes (cell/shell/CREDITS.md)
+    ("wallpaper-dark.jpg", "image/jpeg"),
+    ("wallpaper.jpg", "image/jpeg"),
+]
+
+/// A file the shell publishes, by its name, and its content type: one it
+/// holds as written (`SHELL_PUBLISHED`), or one it holds at a hashed name
+/// (fragment_core::site::hashed), which only its page's build makes
+/// (bundle.rs; a test): its scripts and stylesheets.
+pub fn shell_published(name: str) -> Option<(File, str)> {
+    if fragment.core.site.hashed(name) {
+        let content_type = match base.rsplit_once(name, ".")?.1 {
+            "js" => "text/javascript; charset=utf-8",
+            "css" => "text/css; charset=utf-8",
+            _ => return .None,
+        }
+        return .Some((shell(name)?, content_type))
+    }
+    let (_, content_type) = seq.find(SHELL_PUBLISHED, { pair => let (n, _) = pair; n == name })?
+    .Some((base.must(shell(name), "every file the shell publishes is indexed (a test)"), content_type))
+}
+
+/// The shell's bundle's name (`shell.<hash>.js`): its page's one script,
+/// which holds every module of its own (crates/templates/bundle.rs).
+pub fn shell_bundle() -> str {
+    base.must(seq.find(BUILT, { pair => let (at, p) = pair; at == "shell" && p.starts_with("shell.") && p.ends_with(".js") }).map({ move pair => pair.1 }), "the shell's page is built")
+}
+
+/// A private build output for local debugging and the e2e build.
+/// Only the bundle itself is in the release index.
+/// Beneath `blood/`, where templates_build puts what it built.
+pub fn source_map(page: str, bundle: str) -> str {
+    "out/templates/$page/$bundle.map"
+}
+
+/// Whether a fragment's origin serves the shell's file `name` too, under
+/// `__fonts/` (cell/src/shell.rs `fragment_font`): the platform's type,
+/// fonts.css and the fonts it names beside it, so a page there loads its
+/// fonts from its own origin, never another domain's. Nothing else.
+pub fn fragment_font(name: str) -> bool {
+    (shell_published(name) is .Some((_, content_type)) && (name == "fonts.css" || content_type.starts_with("font/")))
+}
+
+/// Whether `path` of `at` (`shell`, or a template) is a file a page's build
+/// made or named anew, not as the repo holds it.
+pub fn built(at: str, path: str) -> bool {
+    BUILT.any({ pair => let (a, p) = pair; a == at && p == path })
+}
+
+/// Every file the cell may read from its Static Assets, each once: the
+/// blessed and catalog templates', the shell's, browser files, agent docs
+/// and the skills' declared tools.
+pub fn release_files() -> Vec<File> {
+    let all: Vec<File> = []
+    for t in seq.filter_map(fragment.templates.blessed_names.BLESSED, { n => fragment.templates.blessed.template(n) }) {
+        all.append_cloned(t.files)
+    }
+    for t in CATALOG {
+        all.append_cloned(t.files)
+    }
+    all.append_cloned(SHELL.to_vec())
+    all.append_cloned(BROWSER.to_vec())
+    all.append_cloned([SKILL_MD, GUIDE_MD, EXPORT_README, TOOLS_INDEX])
+    let seen: sorted.Set<str> = sorted.Set.new()
+    let once: Vec<File> = []
+    for f in all {
+        if seen.insert(f.sha256.clone()) {
+            once.push(f.clone())
+        }
+    }
+    once
+}

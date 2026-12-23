@@ -1,0 +1,91 @@
+/// `post` against servers of the tests' own, each of which answers and
+/// then holds the connection open, as workerd does for its pipeline
+/// timeout: a whole answer returns at once, however it is framed, and
+/// one cut short is an error, never a status.
+namespace fragment.fakes.http
+
+/// A server that answers one request with `answer`, written in pieces
+/// of at most `piece` bytes, then holds the socket until the test ends
+/// (`hold`) or, with `close`, closes it.
+priv fn server(listener: net.Listener, answer: [u8], piece: u64, close: bool, hold: chan.Watch<bool>) needs { task.All } {
+    let stream = match move base.must(listener.accept(), "a connection") {
+        .Ok(s) => move s,
+        .Err(e) => base.broken("$e"),
+    }
+    let never = chan.Watch.new(false)
+    let _ = base.must(read_request(stream, never), "a request")
+    never.free()
+    let at = 0u64
+    while at < answer.len {
+        let to = std.num.min(at + piece, answer.len)
+        base.sure(try stream.write_all(answer[at..to]), "a piece is written")
+        let _ = task.sleep(os.ms(5))
+        at = to
+    }
+    if !close {
+        // held until the test drops its end: never a close that ends the answer
+        let until = clock.after(os.secs(20))
+        let _ = task.select({ mut w => if hold.is(true, w) || w.at(until) { .Some(()) } else { .None } })
+    }
+    stream.close()
+}
+
+/// `post` to a `server` of its own: what it came to, and how long it took.
+priv fn timed(answer: str, piece: u64, close: bool) -> (Result<u16, base.Oops>, u64) needs { task.All } {
+    let listener = base.sure(try net.listen(std.sys.SocketAddr.localhost(0)), "a port")
+    let url = "http://127.0.0.1:${base.sure(try listener.port(), "its port")}/hook"
+    let hold = chan.Watch.new(false)
+    let out = scope {
+        let t = fork { server(listener, std.bytes.of_str(answer), piece, close, hold) }
+        let t0 = clock.now()
+        let r = try post(url, [("content-type", "application/json")], std.bytes.of_str("{}"))
+        let took = clock.now() - t0
+        let _ = hold.set(true)
+        std.tasks.Task.join_ok(move t)
+        (r, took)
+    }
+    hold.free()
+    listener.close()
+    out
+}
+
+test "a whole answer returns at once on a connection held open" {
+    provide { task.Host } {
+        let answers = [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 11\r\ncontent-type: application/json\r\n\r\n{\"ok\":true}", 200u16),
+            ("HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\n\r\n4;ext=1\r\n{\"ok\r\n7\r\n\":true}\r\n0\r\nx-trailer: 1\r\n\r\n", 202),
+            ("HTTP/1.1 204 No Content\r\n\r\n", 204),
+            ("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n", 401),
+        ]
+        for (answer, status) in answers {
+            // in one write, and a byte at a time
+            for piece in [answer.len(), 1] {
+                let (r, took) = timed(answer, piece, false)
+                assert r == .Ok(status)
+                assert took < os.secs(3) // post waited for the server to close
+            }
+        }
+    }
+}
+
+test "an answer without a length is read until the server closes" {
+    provide { task.Host } {
+        assert timed("HTTP/1.1 200 OK\r\n\r\nall of it", 4, true).0 == .Ok(200)
+    }
+}
+
+test "an answer cut short is an error" {
+    provide { task.Host } {
+        let cut = [
+            "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"ok\":",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nshort",
+            "HTTP/1.1 200 OK\r\ncontent-len",
+            "",
+        ]
+        for answer in cut {
+            assert timed(answer, 64, true).0.is_err()
+        }
+        let r = timed("SMTP ready\r\n\r\n", 64, true).0
+        assert base.refusal(r).says.contains("invalid HTTP version")
+    }
+}

@@ -1,0 +1,23 @@
+/// The card tests' shared helpers.
+namespace fragment.core.card.testing
+
+pub const A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+pub const B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+pub const C: str = "cccccccccccccccccccccccccccccccccccccccc"
+pub const PACE: fragment.core.card.schedule.Pace = fragment.core.card.schedule.Pace { first_ms: 10_000, max_ms: 3_600_000 }
+pub const T0: i64 = 1_790_000_000_000
+
+pub fn blob(n: u8) -> str {
+    std.text.repeat("${base.fmt(n, "02x")}", 32)
+}
+
+pub fn image(n: u8) -> fragment.core.card.schedule.Outcome {
+    fragment.core.card.schedule.Outcome.Image { blob: blob(n), size: 40_000 }
+}
+
+pub fn shoot(mut cards: fragment.core.card.schedule.Cards, now: i64) -> fragment.core.card.schedule.Shot {
+    match cards.next(now, PACE) {
+        .Shoot(s) => s,
+        _ => base.broken("expected a shot, got something else"),
+    }
+}

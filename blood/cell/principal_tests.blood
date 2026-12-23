@@ -1,0 +1,72 @@
+/// What of a person's list is read without the runtime:
+/// `blood test cell -k "principal:"`.
+namespace fragment.cell.principal
+
+priv fn an_entry() -> fragment.cell.principal.calls.SearchEntry {
+    fragment.cell.principal.calls.SearchEntry { n: 1, channel: "chat", seq: 1, at: 0, text: "hi", subject: .None }
+}
+
+/// How an entry is refused, or "" when it is taken.
+priv fn entry_refused(move e: fragment.cell.principal.calls.SearchEntry) -> str {
+    match (try PrincipalCell.validate_entries("a--b", [e])) { .Err(e) => e.message(), .Ok(_) => "" }
+}
+
+test "principal: only entries a fragment sends are taken" {
+    let npub = "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+    let max = fragment.proto.limits.SEARCH_TEXT_MAX_BYTES
+    assert entry_refused(an_entry()) == ""
+    assert entry_refused(fragment.cell.principal.calls.SearchEntry { subject: .Some(npub.clone()), ..an_entry() }) == ""
+    assert entry_refused(fragment.cell.principal.calls.SearchEntry { text: "a".repeat(max), ..an_entry() }) == ""
+    let no = "entry 1 of a--b is not one a fragment sends"
+    assert entry_refused(fragment.cell.principal.calls.SearchEntry { n: 0, ..an_entry() }) == "entry 0 of a--b is not one a fragment sends"
+    assert entry_refused(fragment.cell.principal.calls.SearchEntry { seq: 0, ..an_entry() }) == no
+    assert entry_refused(fragment.cell.principal.calls.SearchEntry { at: -1, ..an_entry() }) == no
+    assert entry_refused(fragment.cell.principal.calls.SearchEntry { channel: "", ..an_entry() }) == no
+    assert entry_refused(fragment.cell.principal.calls.SearchEntry { channel: "a/b", ..an_entry() }) == no
+    assert entry_refused(fragment.cell.principal.calls.SearchEntry { text: "a".repeat(max + 1), ..an_entry() }) == no
+    // a subject is an identity, and the chat's alone
+    assert entry_refused(fragment.cell.principal.calls.SearchEntry { subject: .Some("ann"), ..an_entry() }) == no
+    assert entry_refused(fragment.cell.principal.calls.SearchEntry { channel: "work", subject: .Some(npub.clone()), ..an_entry() }) == no
+}
+
+priv fn a_row() -> Listed {
+    Listed {
+        name: "a--b", role: fragment.proto.Role.Owner, sharing: .None, face: .None, archived: 0, microphone: 0, dock: 1, pinned: 0, listed: .None, said: .None,
+        said_at: .None, unread: 0,
+    }
+}
+
+priv fn row_refused(r: Listed) -> str {
+    match (try listed(fragment.core.permit.Shareable.AsSet, r)) { .Err(e) => e.message(), .Ok(_) => "" }
+}
+
+test "principal: a row as a list shows it" {
+    let f = listed(fragment.core.permit.Shareable.AsSet, a_row())?
+    assert f.name == "a--b" && f.kind == fragment.proto.FragmentKind.App && f.title.is_none() && f.dock && !f.pinned && !f.archived && !f.microphone && f.sharing.is_none() && !f.only_you
+    // a face that does not read is none; the words' time only beside words
+    let f = listed(fragment.core.permit.Shareable.AsSet, Listed { face: .Some("{"), said: .Some(""), said_at: .Some(9), archived: 1, pinned: 1, microphone: 1, dock: 0, ..a_row() })?
+    assert f.kind == fragment.proto.FragmentKind.App && f.preview.is_none() && f.preview_at.is_none() && f.archived && f.pinned && f.microphone && !f.dock
+    let f = listed(fragment.core.permit.Shareable.AsSet, Listed { said: .Some("hello there"), said_at: .Some(9), unread: 3, ..a_row() })?
+    assert f.preview == .Some("hello there") && f.preview_at == .Some(9) && f.unread == 3
+}
+
+test "principal: only its owner's own row says only you" {
+    let alone = r#"{"visibility":"members","members":1,"guests":0,"invites":0}"#
+    let f = listed(fragment.core.permit.Shareable.AsSet, Listed { sharing: .Some(alone.clone()), ..a_row() })?
+    assert f.only_you
+    let f = listed(fragment.core.permit.Shareable.AsSet, Listed { sharing: .Some(alone.clone()), role: fragment.proto.Role.Viewer, ..a_row() })?
+    assert !f.only_you
+    let f = listed(fragment.core.permit.Shareable.AsSet, Listed { sharing: .Some(r#"{"visibility":"link","members":1,"guests":0,"invites":0}"#), ..a_row() })?
+    assert !f.only_you && f.sharing is .Some(s) && s.visibility == fragment.proto.Visibility.Link
+    // where nothing is shared beyond its members, it is served so
+    let f = listed(fragment.core.permit.Shareable.MembersOnly, Listed { sharing: .Some(r#"{"visibility":"link","members":1,"guests":0,"invites":0}"#), ..a_row() })?
+    assert f.only_you && f.sharing is .Some(s) && s.visibility == fragment.proto.Visibility.Members
+}
+
+test "principal: a stored row that is wrong is said, not served" {
+    assert row_refused(Listed { sharing: .Some("{"), ..a_row() }).starts_with("a--b's stored sharing: ")
+    assert row_refused(Listed { listed: .Some("{"), ..a_row() }).starts_with("a--b's stored listed records: ")
+    let max = fragment.proto.limits.LISTED_UNREAD_MAX.to_i64()
+    assert row_refused(Listed { unread: max, ..a_row() }) == ""
+    assert row_refused(Listed { unread: max + 1, ..a_row() }) == "a--b's unread count ${max + 1} is outside its bound" && row_refused(Listed { unread: -1, ..a_row() }) == "a--b's unread count -1 is outside its bound"
+}

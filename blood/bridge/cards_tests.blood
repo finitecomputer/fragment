@@ -1,0 +1,205 @@
+namespace fragment.bridge.cards
+
+priv const OWNER: str = "npub1owner"
+priv const ME: str = "npub1agent"
+
+priv fn agent() -> fragment.bridge.runtime.Agent {
+    fragment.bridge.runtime.Agent { fragment: "agent", identity: ME.clone(), name: "agent", owner: OWNER.clone(), credentials: [], key: .None, runtime: .None, claude: std.Default.default() }
+}
+
+priv fn rec(channel: str, seq: u64, at: i64, by: str, move body: std.json.Value) -> fragment.bridge.records.Record {
+    fragment.bridge.records.Record { channel: channel.clone(), seq, at, principal: by.clone(), author: .None, asker: .None, schedule: .None, mandate: .None, kind: "message", body }
+}
+
+priv fn response(option: str) -> std.json.Value {
+    js.obj([
+        ("kind", js.text("prompt_response")),
+        ("prompt", js.text("p")),
+        ("option", js.of(option)),
+        ("agent", js.of(ME)),
+        ("turn", js.text("old")),
+    ])
+}
+
+/// A turn as a real one runs: twelve tool calls, a long reply, then
+/// its card, asked of the owner by their guest's request.
+priv fn history() -> (Vec<fragment.bridge.records.Record>, Vec<fragment.bridge.records.Record>) {
+    let work: Vec<fragment.bridge.records.Record> = [rec("work", 1, 10, ME, js.obj([
+        ("kind", js.text("turn.start")),
+        ("turn", js.text("old")),
+        ("asker", js.text("npub1guest")),
+        ("agent", js.of(ME)),
+        ("cause", js.obj([("fragment", js.text("chat")), ("channel", js.text("chat")), ("seq", js.of(1i64))])),
+    ]))]
+    for i in 0..12u64 {
+        work.push(rec("work", 2 + i, 11, ME, js.obj([
+            ("kind", js.text("turn.step")),
+            ("turn", js.text("old")),
+            ("tool", js.text("terminal")),
+            ("args", js.of("ls /data/work/draft-$i && cat notes-$i.md")),
+            ("ok", js.yes(true)),
+            ("excerpt", js.of(std.text.repeat("x", 400))),
+        ])))
+    }
+    work.push(rec("work", 14, 12, ME, js.obj([
+        ("kind", js.text("turn.prompt")),
+        ("turn", js.text("old")),
+        ("prompt", js.text("p")),
+        ("text", js.text("Publish?")),
+        ("asks", js.of(OWNER)),
+        ("expiresAt", js.of(1000i64)),
+        ("options", js.list([js.obj([("id", js.text("yes")), ("label", js.text("Publish"))]), js.obj([("id", js.text("no")), ("label", js.text("Keep private"))]), js.obj([("id", js.text("other")), ("label", js.text("Other")), ("words", js.yes(true))])])),
+    ])))
+    let chat: Vec<fragment.bridge.records.Record> = [
+        rec("chat", 1, 9, "npub1guest", js.obj([("text", js.of("Publish my draft after asking Paul. ${std.text.repeat("Details. ", 400)}"))])),
+        rec("chat", 2, 11, ME, js.obj([("text", js.of("Here is my plan: ${std.text.repeat("a long paragraph. ", 300)}")), ("turn", js.text("old"))])),
+        rec("chat", 3, 20, OWNER, response("yes")),
+    ]
+    (work, chat)
+}
+
+priv fn name(p: str) -> str {
+    if p == "npub1guest" { "Robin" } else { "Paul" }
+}
+
+/// The owner's own acts, as posted (no door here).
+priv fn own(r: fragment.bridge.records.Record) -> bool {
+    r.by(OWNER)
+}
+
+priv fn late(work: [fragment.bridge.records.Record], chat: [fragment.bridge.records.Record], answer: fragment.bridge.records.Record, now: u64) -> Option<Resolved> fails { fragment.bridge.history.Unavailable } {
+    resolve(agent(), answer, work, chat, .Some(chat[0].clone()), name, own, now)?
+}
+
+/// Goal: a realistic turn's late answer starts a fresh turn whose
+/// message is the owner's answer alone, its context (who asked what,
+/// the steps, the reply) a bounded note; a retry rebuilds the same.
+test "a late answer after a long turn is the answer with its turn as context" {
+    let (work, chat) = history()
+    let r = base.must(late(work, chat, chat[2], 20)?, "it is there")
+    let fresh = base.must(r.fresh.clone(), "it is there")
+    assert fresh.text == "Answer to your earlier question “Publish?”: Publish"
+    assert fresh.note.len() <= fragment.bridge.limits.NOTE_MAX_BYTES // {}
+    for said in ["is not resumed", "It was answering Robin: “Publish my draft after asking Paul.", "(the rest is cut)", "Its steps, as recorded: terminal ls /data/work/draft-0", "and 4 more", "It had replied: “Here is my plan:"] {
+        assert fresh.note.contains(said) // {said:?} in {}
+    }
+    assert !fresh.note.contains(std.text.repeat("x", 100)) // no excerpt is said
+    // and the answer as its runtime reads it (Alex on #901): which card,
+    // which option, what its turn was asked, never parsed from words
+    assert (fresh.late.prompt, fresh.late.option) == ("p", "yes")
+    assert (fresh.late.request is .Some(r) && r.starts_with("Publish my draft after asking Paul.")) // {:?}
+    assert (js.at(r.closed, "outcome"), js.at(r.closed, "option"), js.at(r.closed, "answerSeq")) == (js.text("answered"), js.text("yes"), js.of(3u64))
+    let closed = work.clone()
+    closed.push(rec("work", 15, 21, ME, r.closed.clone()))
+    assert late(closed, chat, chat[2], 20)? == .Some(r.clone()) // a retry after a restart rebuilds the same fresh turn: its claim is the same
+    let words = rec("chat", 3, 20, OWNER, js.obj([
+        ("kind", js.text("prompt_response")),
+        ("prompt", js.text("p")),
+        ("option", js.text("other")),
+        ("text", js.text("only the summary")),
+        ("agent", js.of(ME)),
+        ("turn", js.text("old")),
+    ]))
+    let r = base.must(late(work, [chat[0].clone(), chat[1].clone(), words.clone()], words, 20)?, "it is there")
+    assert base.must(r.fresh.clone(), "it is there").text == "Answer to your earlier question “Publish?”: only the summary"
+    let no_cause = base.must(resolve(agent(), chat[2], work, chat, .None, name, own, 20)?, "it is there")
+    let no_cause = base.must(no_cause.fresh, "it is there")
+    assert no_cause.note.contains("It was answering Robin; what they asked is not in this chat's record.")
+    assert no_cause.late.request == .None // no request it was not told
+    // FIN-615: a turn app code's words started was asked by no one, whoever they name
+    let code = fragment.bridge.records.Record { author: .Some(fragment.bridge.records.CODE.clone()), ..chat[0].clone() }
+    let by_code = base.must((base.must(resolve(agent(), chat[2], work, chat, .Some(code), name, own, 20)?, "it is there").fresh).clone(), "it is there")
+    assert by_code.note.contains("It was answering app code: “Publish my draft") && !by_code.note.contains("Robin") // {}
+    // and its start says so when its cause cannot be read (round two of #1444)
+    let coded = work.clone()
+    js.put(mut coded[0].body, "code", js.yes(true))
+    let unread = base.must((base.must(resolve(agent(), chat[2], coded, chat, .None, name, own, 20)?, "it is there").fresh).clone(), "it is there")
+    assert unread.note.contains("It was answering app code; what they asked is not in this chat's record.") && !unread.note.contains("Robin") // {}
+    // FIN-508: a card asked in a room is answered in that room
+    assert base.must((base.must(late(work, chat, chat[2], 20)?, "it is there").fresh).clone(), "it is there").room == .None // the chat's own: no room
+    let roomed = work.clone()
+    js.put(mut roomed[0].body, "room", js.text("D0789"))
+    assert (base.must((base.must(late(roomed, chat, chat[2], 20)?, "it is there").fresh).clone(), "it is there").room) == .Some("D0789") // its turn's room
+    for odd in [js.text("not a room!"), js.of(7i64), js.obj([("id", js.text("D0789"))])] {
+        js.put(mut roomed[0].body, "room", odd.clone())
+        assert (try late(roomed, chat, chat[2], 20)) == .Err(fragment.bridge.history.Unavailable.Corrupt) // a room it cannot read ({odd}) is never the chat's own
+    }
+}
+
+/// Goal (the rollback's double run): only a closure the late path wrote
+/// names its answer. A card answered live, then a `/data` rolled back
+/// to before the answer, reads the answer again and starts nothing.
+test "a card answered live never runs again" {
+    let (work, chat) = history()
+    work.push(rec("work", 15, 21, ME, fragment.bridge.records.turn_prompt_closed("old", "p", fragment.bridge.records.Closed.Answered, .Some(("yes", OWNER, .None)))))
+    assert (try late(work, chat, chat[2], 20)) == .Ok(.None)
+    for how in [fragment.bridge.records.Closed.Expired, fragment.bridge.records.Closed.Stopped, fragment.bridge.records.Closed.Unavailable] {
+        assert js.of(how) == js.text(how.as_str()) // one name on the wire and in the state
+        let w = history().0
+        w.push(rec("work", 15, 21, ME, fragment.bridge.records.turn_prompt_closed("old", "p", how, .None)))
+        assert (try late(w, chat, chat[2], 20)) == .Ok(.None) // {how:?} is final
+    }
+}
+
+/// Goal: the first valid owner answer in the card's life wins; anyone
+/// else's, another card's, an option not offered, a later one, a Stop
+/// or a stopped end and an expiry each start nothing.
+test "only the first valid owner answer starts a turn" {
+    let (work, chat) = history()
+    for bad in [js.obj([
+        ("kind", js.text("prompt_response")),
+        ("prompt", js.text("p")),
+        ("option", js.text("maybe")),
+        ("agent", js.of(ME)),
+        ("turn", js.text("old")),
+    ]), js.obj([
+        ("kind", js.text("prompt_response")),
+        ("prompt", js.text("p")),
+        ("option", js.text("yes")),
+        ("agent", js.text("npub1other")),
+        ("turn", js.text("old")),
+    ])] {
+        let r = rec("chat", 3, 20, OWNER, bad.clone())
+        assert (try late(work, [chat[0].clone(), chat[1].clone(), r.clone()], r, 20)) == .Ok(.None)
+    }
+    let stranger = fragment.bridge.records.Record { principal: "npub1stranger", ..chat[2].clone() }
+    assert (try late(work, chat, stranger, 20)) == .Ok(.None)
+    // FIN-615: app code's, under its owner's name, answers no card
+    let code = fragment.bridge.records.Record { author: .Some(fragment.bridge.records.CODE.clone()), ..chat[2].clone() }
+    assert (try late(work, chat, code, 20)) == .Ok(.None) // app code's answer
+    let second = rec("chat", 4, 21, OWNER, response("no"))
+    let both = seq.joined(chat, [second.clone()])
+    assert (try late(work, both, second, 21)) == .Ok(.None) // the first answer won
+    let stop = rec("chat", 3, 19, "npub1guest", js.obj([("kind", js.text("stop")), ("turn", js.text("old"))]))
+    let answer = rec("chat", 4, 20, OWNER, response("yes"))
+    let r = base.must(late(work, [chat[0].clone(), chat[1].clone(), stop, answer.clone()], answer, 20)?, "it is there")
+    assert js.at(r.closed, "outcome") == js.text("stopped") && r.fresh.is_none()
+    let stopped = work.clone()
+    stopped.push(rec("work", 15, 13, ME, js.obj([("kind", js.text("turn.end")), ("turn", js.text("old")), ("outcome", js.text("stopped"))])))
+    assert (try late(stopped, chat, chat[2], 20)) == .Ok(.None)
+    let after = fragment.bridge.records.Record { at: 1000, ..chat[2].clone() }
+    let r = base.must(late(work, [chat[0].clone(), chat[1].clone(), after.clone()], after, 1000)?, "it is there")
+    assert js.at(r.closed, "outcome") == js.text("expired") && r.fresh.is_none()
+    assert (base.must(late(work, chat, chat[2], 5000)?, "it is there").fresh).is_some() // given in time, read late: honored
+}
+
+/// Goal: what cannot be rebuilt whole is refused, never guessed: the
+/// card or its turn's start not read, a start with no cause, or the
+/// owner's words past a message's bound.
+test "missing or corrupt history never authorizes a turn" {
+    let (work, chat) = history()
+    assert (try late(work[1..], chat, chat[2], 20)) == .Err(fragment.bridge.history.Unavailable.Missing) // no start
+    assert (try late(work[..13], chat, chat[2], 20)) == .Err(fragment.bridge.history.Unavailable.Missing) // no card
+    let legacy = work.clone()
+    let _ = js.drop(mut legacy[0].body, "cause")
+    assert (try late(legacy, chat, chat[2], 20)) == .Err(fragment.bridge.history.Unavailable.Corrupt)
+    let long = rec("chat", 3, 20, OWNER, js.obj([
+        ("kind", js.text("prompt_response")),
+        ("prompt", js.text("p")),
+        ("option", js.text("other")),
+        ("text", js.of(std.text.repeat("w", fragment.bridge.limits.MESSAGE_TEXT_MAX_BYTES))),
+        ("agent", js.of(ME)),
+        ("turn", js.text("old")),
+    ]))
+    assert (try late(work, [chat[0].clone(), chat[1].clone(), long.clone()], long, 20)) == .Err(fragment.bridge.history.Unavailable.Budget)
+}

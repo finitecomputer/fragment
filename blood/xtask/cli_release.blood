@@ -1,0 +1,160 @@
+/// A production push releases only new CLI inputs, before deploying. The
+/// published release's body is the completed-build record; tags alone (or
+/// drafts, partial uploads) never authorize an update notice.
+namespace fragment.xtask.cli_release
+
+priv const INPUTS: [str; 22] = [
+    "Cargo.toml", "Cargo.lock", "cli", "crates/core", "crates/nip98", "crates/proto", "crates/templates",
+    "templates/blank", "templates/board", "templates/calories", "templates/doc", "templates/inbox", "templates/notes", "templates/slides", "templates/todo",
+    "crates/devstack/Cargo.toml", "crates/e2e/Cargo.toml", "crates/fakes/Cargo.toml", "crates/identity-door/Cargo.toml", "crates/box/Cargo.toml", "xtask/Cargo.toml",
+    ".github/workflows/release.yml",
+]
+
+/// Where Finite's production names the CLI release it ships
+/// (`x-fragment-cli`): one CI published and verified for its inputs.
+priv const SHIPPED_AT: str = "https://finite.chat/healthz"
+
+/// The CLI release finite.chat names now: what a deployment names when CI
+/// released none for its own inputs (a preview, a branch, dev, or a
+/// production deploy whose release failed, which so keeps the one
+/// before), and what a box is packed with. Wire-compatible with any of
+/// them: production's inputs are never newer than master's, and an older
+/// client reads every newer answer (`cargo xtask wire`).
+pub fn shipped() -> str needs { task.All } fails { base.Oops } {
+    let res = sh.ask(http.ask("HEAD", SHIPPED_AT).timeout(os.secs(15)), http.Options {}) catch { e => fail base.within(e, "HEAD $SHIPPED_AT") }
+    let named = res.headers.get("x-fragment-cli") ?? ""
+    if !(fragment.core.release.cli_version(named).is_some()) { fail base.oops("$SHIPPED_AT names no published CLI release (x-fragment-cli ${base.quoted(named)})") }
+    named
+}
+
+priv fn marker(key: str) -> str { "<!-- fragment-cli-inputs:$key -->" }
+
+priv fn missing_assets(release: std.json.Value) -> Vec<str> {
+    (seq.map(fragment.xtask.RELEASE_ASSETS, { pair => let (_, asset) = pair; "fragment-$asset.tar.gz" })
+        .filter({ name => !js.items(js.at(release, "assets")).any({ a => js.at(a, "name") == js.of(name) && (js.at(a, "size").as_u64() is .Some(s) && s > 0) && js.at(a, "state") == js.text("uploaded") }) }))
+}
+
+/// GitHub has reported a successful upload while omitting a tarball
+/// (v0.15.0, run 41070578493). Repair only missing/incomplete assets once,
+/// then read back and fail rather than recording an incomplete release.
+priv fn complete_assets(move release: std.json.Value, repair: |[str]| -> Result<std.json.Value, base.Oops>) -> std.json.Value fails { base.Oops } {
+    let missing = missing_assets(release)
+    let release = if missing.is_empty() { release } else { repair(missing)? }
+    let missing = missing_assets(release)
+    if !(missing.is_empty()) { fail base.oops("CLI release still lacks uploaded nonempty assets after one repair: ${std.text.join(missing, ", ")}") }
+    release
+}
+
+priv fn published(release: std.json.Value, key: str) -> Option<[u64; 3]> {
+    if !is_no(release, "draft") || !is_no(release, "prerelease") || !js.at(release, "published_at").as_str().is_some()
+        || !missing_assets(release).is_empty() || !js.at(release, "body").as_str()?.lines().any({ l => l == marker(key) }) { return .None }
+    fragment.core.release.cli_version((try js.at(release, "tag_name").as_str()?.strip_prefix("v")).ok()?)
+}
+
+/// `release["draft"] == false`: said, and `false`.
+priv fn is_no(release: std.json.Value, key: str) -> bool {
+    js.at(release, key).as_bool() == .Some(false)
+}
+
+priv fn version_text(version: [u64; 3]) -> str { "${version[0]}.${version[1]}.${version[2]}" }
+
+priv fn next_version(floor: str, tags: std.json.Value) -> str fails { base.Oops } {
+    let floor = fragment.core.release.cli_version(floor) ?? fail base.oops("cli/Cargo.toml must name a stable major.minor.patch version")
+    let pages = js.array(tags) ?? fail base.oops("GitHub must list tag pages")
+    let top = newest(seq.filter_map(seq.flat_map(pages, { p => js.items(p) }), { t => tag_version(js.word(t, "ref")) }))
+    let next = match top {
+        .Some(v) => {
+            if v[2] == std.u64.MAX { fail base.oops("CLI patch version overflow") }
+            [v[0], v[1], v[2] + 1]
+        }
+        .None => floor,
+    }
+    version_text(if newer(next, floor) { next } else { floor })
+}
+
+priv fn tag_version(name: str) -> Option<[u64; 3]> {
+    fragment.core.release.cli_version((try name.strip_prefix("refs/tags/v")).ok()?)
+}
+
+/// Whether `a` comes after `b`.
+priv fn newer(a: [u64; 3], b: [u64; 3]) -> bool {
+    (a[0], a[1], a[2]) > (b[0], b[1], b[2])
+}
+
+priv fn newest(versions: Vec<[u64; 3]>) -> Option<[u64; 3]> {
+    let top: Option<[u64; 3]> = .None
+    for v in versions {
+        let first = match top { .Some(t) => newer(v, t), .None => true }
+        if first { top = .Some(v) }
+    }
+    top
+}
+
+/// gh handles authentication and pagination. A failed lookup stops the
+/// release job; it never masquerades as missing inputs or a missing tag.
+priv fn api(repo: str, path: str, pages: bool) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let cmd = proc.Command.new("gh").args(["api", "repos/$repo/$path"])
+    if pages { cmd = cmd.args(["--paginate", "--slurp"]) }
+    let out = sh.output(cmd) catch { e => fail base.within(e, "start gh api") }
+    if !(out.status.success()) { fail base.oops("GitHub release lookup failed: ${sh.text(out.stderr)}") }
+    sh.json_bytes(out.stdout)?
+}
+
+pub fn run(args: [str]) needs { task.All } fails { base.Oops } {
+    let root = fragment.devstack.repo_root()
+    let key = fragment.xtask.inputs.key(root, INPUTS)?
+    let repo = os.env("GITHUB_REPOSITORY") ?? fail base.oops("GITHUB_REPOSITORY is required")
+    if args.len() == 1 && args[0] == "plan" {
+        plan(root, key, repo)?
+    } else if args.len() == 2 && args[0] == "record" {
+        record(root, key, repo, args[1])?
+    } else {
+        fail base.oops("usage: cargo xtask cli-release plan | record <tag>")
+    }
+}
+
+priv fn plan(root: str, key: str, repo: str) needs { task.All } fails { base.Oops } {
+    let releases = api(repo, "releases?per_page=100", true)?
+    let pages = js.array(releases) ?? fail base.oops("GitHub must list release pages")
+    let found = newest(seq.filter_map(seq.flat_map(pages, { p => js.items(p) }), { r => published(r, key) }))
+    let version = match found {
+        .Some(version) => version_text(version),
+        .None => {
+            let manifest = sh.read_text(paths.join(root, "cli/Cargo.toml"))?
+            let floor = seq.find_map(manifest.lines(), { l => (try (try l.strip_prefix("version = \"")).ok()?.strip_suffix("\"")).ok().map({ move x => x.clone() }) }) ?? fail base.oops("CLI version floor")
+            next_version(floor, api(repo, "git/matching-refs/tags/v?per_page=100", true)?)?
+        }
+    }
+    os.line("key=$key\ntag=v$version\npublish=${found.is_none()}")
+    // Only an already published, verified release is advertised.
+    if found.is_some() { os.line("version=$version") }
+    os.warn("CLI inputs $key: ${if found.is_some() { "reuse" } else { "build" }} v$version")
+}
+
+priv fn record(root: str, key: str, repo: str, tag: str) needs { task.All } fails { base.Oops } {
+    if !((try tag.strip_prefix("v")).ok() is .Some(v) && fragment.core.release.cli_version(v).is_some()) { fail base.oops("release tag must be v<major.minor.patch>") }
+    let release = api(repo, "releases/tags/$tag", false)?
+    if !(is_no(release, "draft") && is_no(release, "prerelease") && js.at(release, "published_at").as_str().is_some()) { fail base.oops("CLI release is not published and stable") }
+    let release = complete_assets(release, { missing => try repaired(root, repo, tag, missing) })?
+    let body = js.word(release, "body")
+    let mark = marker(key)
+    if body.lines().any({ l => l.starts_with("<!-- fragment-cli-inputs:") && l != mark }) { fail base.oops("release already records different CLI inputs") }
+    if !body.lines().any({ l => l == mark }) {
+        let notes = paths.join(root, "target/cli-release-notes.md")
+        sh.create_dir_all(base.must(paths.parent(notes), "target"))?
+        sh.write_text(notes, "$body\n\n$mark\n")?
+        fragment.xtask.run(proc.Command.new("gh").args(["release", "edit", tag.clone(), "--repo", repo.clone(), "--notes-file"]).arg(notes).stdout(proc.Stdio.Null))?
+    }
+    let verified = api(repo, "releases/tags/$tag", false)?
+    let version = published(verified, key) ?? fail base.oops("published CLI release did not verify after recording its inputs")
+    os.line("version=${version_text(version)}")
+}
+
+priv fn repaired(root: str, repo: str, tag: str, missing: [str]) -> std.json.Value needs { task.All } fails { base.Oops } {
+    os.warn("repairing CLI release assets once: ${std.text.join(missing.to_vec(), ", ")}")
+    let assets = seq.map(missing, { name => paths.join(paths.join(root, "dist"), name) })
+    // stdout is the Actions output file, never gh's messages.
+    fragment.xtask.run(proc.Command.new("gh").args(["release", "upload", tag.clone(), "--repo", repo.clone(), "--clobber"]).args(assets).stdout(proc.Stdio.Null))?
+    api(repo, "releases/tags/$tag", false)?
+}
+

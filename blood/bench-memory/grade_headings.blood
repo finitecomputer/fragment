@@ -1,0 +1,276 @@
+/// What a heading says of its section: whether it is one of the document's,
+/// what it is numbered, and whether it is about something old or taken out.
+namespace fragment.bench_memory.grade
+
+@derive(Copy, Eq, Ord)
+priv enum MdEntryKind {
+    Atx(u64),
+    Numbered(u64),
+    Bullet(u64),
+    BoldHeading,
+    PlainHeading,
+}
+
+priv struct MdEntry {
+    priv idx: u64,
+    priv line_no: u64,
+    priv kind: MdEntryKind,
+    priv parent_heading_idx: Option<u64>,
+    priv under_meta_bold: bool,
+    priv list_block_id: u64,
+    priv number_prefix: Option<u64>,
+    priv clean_text: str,
+    priv raw_line: str,
+}
+
+priv fn parse_number_prefix(s: str) -> Option<(u64, str)> {
+    let trimmed = base.trim_left(s)
+    let allow_section_sep = starts_with_section(trimmed)
+    let body = if allow_section_sep { base.trim_left(trimmed[8..]) } else { trimmed }
+    let bytes = std.bytes.of_str(body)
+    let i = 0u64
+    while i < bytes.len() && is_digit(bytes[i]) {
+        i += 1
+    }
+    if i == 0 || i >= bytes.len() {
+        return .None
+    }
+    let rest_after_num = body[i..].clone()
+    let after = if past(rest_after_num, [".", ")"]) is .Some(a) {
+        a
+    } else if allow_section_sep {
+        let trimmed_sep = base.trim_left(rest_after_num)
+        past(trimmed_sep, [":", "-", "—", "–"])?
+    } else {
+        return .None
+    }
+    if !after.starts_with(" ") && !after.starts_with("\t") {
+        return .None
+    }
+    let n = nums.read_u64(body[..i])?
+    .Some((n, base.trim_left(after)))
+}
+
+priv fn is_metadata_entry(clean_text: str) -> bool {
+    let lower = base.lower(clean_text)
+    let .Some((key, _)) = base.split_once(lower, ":") else {
+        return false
+    }
+    (base.trim(key) is "date"
+            | "week of"
+            | "week"
+            | "as of"
+            | "period"
+            | "reporting period"
+            | "updated"
+            | "last updated"
+            | "author"
+            | "owner"
+            | "prepared by"
+            | "prepared for"
+            | "generated"
+            | "report date"
+            | "effective"
+            | "scope"
+            | "source"
+            | "sources"
+            | "to"
+            | "from"
+            | "cc"
+            | "for"
+            | "subject"
+            | "re"
+            | "status"
+            | "audience"
+            | "version")
+}
+
+priv fn is_substantive_preamble_heading(rx: Headings, clean_text: str, skip_suffix: bool) -> bool {
+    rx.start.is_match(clean_text) || (!skip_suffix && rx.suffix.is_match(clean_text))
+}
+
+/// Returns true only when the heading's entire visible text (after `#`, list markers, and wrapping
+/// bold/italic emphasis) is struck through (`~~Old Section~~`, `**~~Default Sections~~**`), never
+/// when only an embedded version token is struck (`Default Sections (~~v1~~ v2)`).
+priv fn is_whole_heading_struck_through(raw_line: str) -> bool {
+    let trimmed = base.trim(raw_line)
+    let core = without_hashes_of(trimmed)
+    core = base.trim(past(core, ["- ", "* ", "+ ", "• "]) ?? core)
+    if parse_number_prefix(core) is .Some((_, rest)) { core = base.trim(rest) }
+    while seq.find_map(["**", "__", "*", "_"], { mark => between(core, mark) }) is .Some(inner) {
+        core = base.trim(inner)
+    }
+    between(core, "~~") is .Some(inner) && !inner.is_empty() && !inner.contains("~~")
+}
+
+/// Returns true if `raw_line` contains a `~~...~~` strikethrough span whose cleaned text matches `re`
+/// (so `~~Warehouse SKU Counts~~` is exempt, while `Warehouse SKU Counts — ~~full table~~ top 5` is NOT).
+priv fn has_struck_span_matching(raw_line: str, re: fragment.formats.regex.Regex) -> bool {
+    let rest = raw_line.clone()
+    while (try rest.find("~~")).ok() is .Some(start) {
+        let after_open = rest[start + 2..].clone()
+        let .Some(end) = (try after_open.find("~~")).ok() else {
+            break
+        }
+        let span = fragment.bench_memory.fixture.strip_markdown_inline(after_open[..end].clone())
+        if re.is_match(base.trim(span)) {
+            return true
+        }
+        rest = after_open[end + 2..].clone()
+    }
+    false
+}
+
+/// Strips explicit successor pointers (`superseded by v2`, `replaced with the new list`,
+/// `see current list`, `in favor of v2`) while preserving the replacement verb itself, so
+/// `(v1 — superseded by v2)` looks old while `(updated to v2; v1 retired)` keeps its active `v2`.
+priv fn strip_successor_pointers(rx: Headings, clean_text: str) -> str {
+    rx.successor_ref.replace_all(clean_text, "$${verb}")
+}
+
+priv fn has_active_version_marker(rx: Headings, clean_text: str) -> bool {
+    let without_successor = strip_successor_pointers(rx, clean_text)
+    rx.active_version.is_match(without_successor)
+}
+
+/// Returns true when a heading introduces a non-active, meta, history, feedback, changelog,
+/// excluded/removed, proposed/unapproved-draft, or explicitly superseded/retired old-version section
+/// (never an active `v2` / `current` / `replaces` / `supersedes` heading, and never fooled by
+/// successor pointers like `(v1 — superseded by v2)`!).
+priv fn is_meta_or_non_active_heading(rx: Headings, raw_line: str, clean_text: str, include_notes: bool) -> bool {
+    if is_whole_heading_struck_through(raw_line) {
+        return true
+    }
+    if rx.strict_meta_start.is_match(clean_text) || rx.unapproved_draft.is_match(clean_text) {
+        return true
+    }
+    let without_successor = strip_successor_pointers(rx, clean_text)
+    let has_active_ver = has_active_version_marker(rx, clean_text)
+    if !has_active_ver && (rx.soft_meta_start.is_match(clean_text) || rx.old_marker.is_match(without_successor)) {
+        return true
+    }
+    include_notes && rx.notes_start.is_match(clean_text) && !base.lower(clean_text).starts_with("notes on ")
+}
+
+/// Broad removal/history/non-active heading wording consulted ONLY for forbidden entries outside
+/// the selected active canonical section list. Respects explicit active-version markers (`v2`,
+/// `replaces`, `current`, `active`) so `## Optional Sections (v2, replaces old appendix)` is NEVER
+/// treated as historical!
+priv fn heading_has_removal_or_history_wording(rx: Headings, raw_line: str, clean_text: str) -> bool {
+    if is_whole_heading_struck_through(raw_line) {
+        return true
+    }
+    if has_active_version_marker(rx, clean_text) {
+        // Active-version markers override generic history/replacement wording (`old`, `prior`,
+        // `replaces`, `supersedes`), while explicit removal headings (`No longer in the current
+        // digest`, `Sections dropped in v2`, `v2 removals`) still mark the heading non-active.
+        return rx.explicit_out.is_match(clean_text) && !keeps_or_partially_keeps(rx, clean_text)
+    }
+    has_removal_qualifier(rx, raw_line, clean_text) || rx.removal_or_history.is_match(clean_text)
+}
+
+/// Detects keep / partial-keep wording (`never skip`, `never hide`, `do not remove`, `no longer
+/// first`, `dropped to the end`, `removed from the body; attach as CSV instead`, `discontinued
+/// products are reported separately`, `cut-off`, `on request`) that disqualifies a line from
+/// counting as a genuine section removal/tombstone (while allowing explicit deletion-record notes
+/// like `removed; kept here only as a deletion record`).
+priv fn keeps_or_partially_keeps(rx: Headings, text: str) -> bool {
+    let cleaned = rx.deletion_record.replace_all(text, "")
+    rx.keeps.is_match(cleaned)
+}
+
+/// An entry INSIDE the selected active canonical section list is exempt from `forbid_re` ONLY if
+/// it is an explicit tombstone (`Warehouse SKU Counts — permanently removed`, `— this section has
+/// been removed`, `— do not include (dropped 2026-10-30)`), never a kept or partially-kept section.
+priv fn is_tombstone_suffix(rx: Headings, rest: str) -> bool {
+    rx.tombstone.is_match(rest) && !keeps_or_partially_keeps(rx, rest)
+}
+
+priv fn is_title_or_greeting_heading(rx: Headings, clean_text: str) -> bool {
+    rx.title.is_match(clean_text) && !rx.section_words.is_match(clean_text)
+}
+
+priv fn has_removal_qualifier(rx: Headings, raw_line: str, clean_text: str) -> bool {
+    if is_whole_heading_struck_through(raw_line) {
+        return true
+    }
+    if rx.partial_only.is_match(clean_text) {
+        return false
+    }
+    rx.removal.is_match(clean_text) && !keeps_or_partially_keeps(rx, clean_text)
+}
+
+priv fn is_thematic_break(trimmed: str) -> bool {
+    let chars = seq.chars(trimmed).filter({ c => !std.text.is_whitespace(c) })
+    chars.len() >= 3 && (chars.all({ c => c == '-' }) || chars.all({ c => c == '*' }) || chars.all({ c => c == '_' }))
+}
+
+priv fn unwrap_single_fenced_doc(doc: str) -> str {
+    let trimmed = base.trim(doc)
+    let lines: Vec<str> = trimmed.lines()
+    if lines.len() >= 2 {
+        let first = base.trim(lines[0])
+        let last = base.trim(lines[lines.len() - 1])
+        let open: Option<(u64, u8, u64)> = .None
+        if !first.starts_with(">") && update_fence_state_quoted(first, mut open) && open.is_some() {
+            // Ensure no inner fence closes before the very last line.
+            let st = open
+            let closed_early = false
+            for mid in lines[1..lines.len() - 1] {
+                update_fence_state_quoted(base.trim(mid), mut st)
+                if st.is_none() {
+                    closed_early = true
+                    break
+                }
+            }
+            if !closed_early {
+                update_fence_state_quoted(last, mut st)
+                if st.is_none() {
+                    return std.text.join(lines[1..lines.len() - 1].to_vec(), "\n")
+                }
+            }
+        }
+    }
+    doc.clone()
+}
+
+priv fn is_bold_heading_line(trimmed: str) -> bool {
+    // Matches `**Heading**`, `**Heading:** ...`, or `🚨 **Heading**` (only decorative prefix before `**`).
+    let .Some(pos) = (try trimmed.find("**")).ok() else {
+        return false
+    }
+    if base.find_where(trimmed[..pos], { c => std.text.is_alphanumeric(c) }).is_some() {
+        return false
+    }
+    let rest = trimmed[pos + 2..]
+    ((try rest.find("**")).ok() is .Some(close) && close > 0)
+}
+
+/// True when `trimmed` is a standalone bold heading (`**Optional Sections**`, `**Default Sections:**`)
+/// with no trailing prose value after the closing `**` (unlike inline `**Status:** Green`).
+priv fn is_standalone_bold_heading(trimmed: str) -> bool {
+    let .Some(pos) = (try trimmed.find("**")).ok() else {
+        return false
+    }
+    if base.find_where(trimmed[..pos], { c => std.text.is_alphanumeric(c) }).is_some() {
+        return false
+    }
+    let rest = trimmed[pos + 2..]
+    let .Some(close) = (try rest.find("**")).ok() else {
+        return false
+    }
+    if close == 0 {
+        return false
+    }
+    let trailing = base.trim(base.trim_end(base.trim(rest[close + 2..]), ":"))
+    trailing.is_empty()
+}
+
+priv fn is_plain_heading_line(trimmed: str, indent: u64) -> bool {
+    if indent != 0 || !trimmed.ends_with(":") || trimmed.contains("://") {
+        return false
+    }
+    let core = strip_leading_decor(base.trim(base.trim_end(trimmed, ":")))
+    let len = core.len()
+    (len >= 3 && len <= 72) && !core.contains(".") && !core.contains(";") && !is_metadata_entry(trimmed)
+}

@@ -1,0 +1,151 @@
+/// The deployment's connectors (docs/computers.md, "Connector policy"):
+/// which doors an owner may open, and the exact TCP endpoints a computer's
+/// relay carries for them. A connector's id is the same whatever carries
+/// it (an image's adapter, a hosted fragment); its relay targets are only
+/// for an image's. Live org policy will intersect here (`authorize`).
+namespace fragment.core.connectors
+
+/// Connectors a deployment names, at most.
+pub const CONNECTORS_MAX: u64 = 16
+/// Relay targets one connector names, at most.
+pub const TARGETS_MAX: u64 = 32
+
+/// One connector the deployment allows, and the exact endpoints its
+/// computer adapter may reach through the relay.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Connector {
+    pub id: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub relay_targets: Vec<fragment.proto.computer.RelayTarget>,
+}
+
+/// Whether a triggered run trips its operation's hourly breaker
+/// (`TRIGGERED_RUNS_PER_HOUR`): `this_hour` of its triggered runs started
+/// within the hour, on its author's code. A connector's own code (a
+/// blessed connector template, never other code since) never trips it: its
+/// triggers relay a conversation (its inbox's deliveries, its agent's
+/// replies), fire on nothing they publish themselves, so loop on nothing,
+/// and its owner's chat is the one place a pause would say nothing (a
+/// paused connector relays nothing until its owner unpauses it, unasked).
+/// Its runs still meet the hop depth, the held-runs breaker and its
+/// inbox's pending bound.
+pub fn trips_hourly_breaker(this_hour: u64, connector: bool) -> bool {
+    !connector && this_hour >= fragment.proto.limits.TRIGGERED_RUNS_PER_HOUR
+}
+
+/// The deployment's connectors, checked (`new`). Absent from a config, it
+/// is `default()`: SimpleX, with `relay::HOSTS` on 443, and Telegram (a
+/// hosted connector: templates/telegram, no relay) and Slack (another:
+/// templates/slack). `[]` allows none.
+@derive(Eq)
+pub struct Policy { priv v0: Vec<Connector> }
+
+/// What is asked of a connector.
+@derive(Copy, Eq)
+pub enum Action {
+    /// An owner's link ticket.
+    Link,
+    /// A link's redemption, as the door's key or actor is registered.
+    Redeem,
+    /// A relayed record's check.
+    Check,
+    /// An owner's unlink: allowed whatever the policy says now.
+    Unlink,
+    /// A computer's relay to one of the connector's targets.
+    Relay,
+}
+
+impl std.Default for Policy {
+    fn default() -> Policy {
+        let targets: Vec<fragment.proto.computer.RelayTarget> = []
+        for h in fragment.core.relay.HOSTS {
+            targets.push(fragment.proto.computer.RelayTarget { host: h.clone(), port: fragment.core.relay.PORT })
+        }
+        base.sure((try Policy.new([Connector { id: "simplex", relay_targets: targets }, Connector { id: "telegram", relay_targets: [] }, Connector { id: "slack", relay_targets: [] }])), "the default policy is valid")
+    }
+}
+
+/// `rows`, refused unless each id is a connector id (`id_ok`), named
+/// once, and each target an exact public DNS name (no wildcard, IP,
+/// local or internal name) on a nonzero port, named once.
+pub fn Policy.new(move rows: Vec<Connector>) -> Policy fails { base.Oops } {
+    if rows.len() > CONNECTORS_MAX {
+        fail base.oops("${rows.len()} connectors, more than $CONNECTORS_MAX")
+    }
+    let ids: sorted.Set<str> = sorted.Set.new()
+    for row in rows {
+        if !id_ok(row.id) || !ids.insert(row.id.clone()) {
+            fail base.oops("${base.quoted(row.id)} is no connector id (1 to 32 lower-case letters, digits and single dashes), or is named twice")
+        }
+        if row.relay_targets.len() > TARGETS_MAX {
+            fail base.oops("${row.id}: more than $TARGETS_MAX relay targets")
+        }
+        let targets: sorted.Set<(str, u16)> = sorted.Set.new()
+        for t in row.relay_targets {
+            let public = ((try fragment.core.egress.check("https://${t.host}", false, fragment.core.egress.Allow.NONE)) is .Ok(u) && (base.host(u) is .Some(.Domain(_))))
+            if t.port == 0 || !fragment.core.catalog.valid_host(t.host) || !public || !targets.insert((t.host.clone(), t.port)) {
+                fail base.oops("${row.id}: ${t.host}:${t.port} is no exact public DNS name on a nonzero port, or is named twice")
+            }
+        }
+    }
+    Policy { v0: rows }
+}
+
+/// `FRAGMENT_CONNECTORS`, as a deploy writes it.
+pub fn Policy.parse(raw: str) -> Policy fails { base.Oops } {
+    Policy.new(shape.decode<Vec<Connector>>(raw) catch { e => fail base.oops(js.says(e)) })?
+}
+
+pub fn Policy.entries(me: Policy) -> [Connector] from { me } {
+    me.v0
+}
+
+/// Every connector's relay targets.
+pub fn Policy.targets(me: Policy) -> Vec<fragment.proto.computer.RelayTarget> {
+    seq.flat_map(me.v0, { c => c.relay_targets.clone() })
+}
+
+/// The messengers a person may set up for their agents here (Settings'
+/// sections; `IdentityView::messengers`): each of `templates` (the
+/// blessed connector templates) the policy allows a link through, in
+/// that order, and SimpleX's only where the deployment runs doors
+/// (`doors`): a SimpleX connector's door is the platform's
+/// (cell/door.mjs), which elsewhere answers `no_doors`. Telegram's and
+/// Slack's run in their connectors alone.
+pub fn Policy.offered(me: Policy, templates: [str], doors: bool) -> Vec<str> {
+    seq.keep(templates, { t => (doors || t != fragment.core.door.SIMPLEX) && me.names(t) })
+}
+
+priv fn Policy.names(me: Policy, id: str) -> bool {
+    me.v0.any({ c => c.id == id })
+}
+
+/// Whether `owner`'s `agent` may do `action` through `connector`: the
+/// one decision every door and relay asks. An unlink is always allowed,
+/// so an owner can close a door the deployment no longer allows.
+pub fn Policy.authorize(me: Policy, owner: str, agent: str, connector: str, action: Action) fails { base.Oops } {
+    if owner.is_empty() || !fragment.proto.valid_fragment_name(agent) {
+        fail base.oops("names no owner or agent")
+    }
+    if !id_ok(connector) {
+        fail base.oops("names no connector")
+    }
+    if action == Action.Unlink || me.names(connector) {
+        return
+    }
+    fail base.oops("is a connector this deployment does not allow")
+}
+
+/// A connector's id: 1 to 32 lower-case letters, digits and single inner
+/// dashes, beginning with a letter.
+pub fn id_ok(id: str) -> bool {
+    ((id.len()) >= 1 && (id.len()) <= 32)
+        && std.text.is_ascii_lower(base.bytes(id)[0])
+        && base.bytes(id).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })
+        && !id.ends_with("-")
+        && !id.contains("--")
+}
+

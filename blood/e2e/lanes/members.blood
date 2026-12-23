@@ -1,0 +1,1388 @@
+/// Membership as live cell state: grants, invites by email, leaving, the
+/// per-person list, and secrets sealed in the cell.
+namespace fragment.e2e.lanes.members
+
+priv fn listed(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str) -> Option<str> needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(keys, "GET", "/api/fragments", .None)?
+    js.array(js.at(r.body, "fragments")).and_then({ move a => a.find({ f => js.at(f, "name") == js.of(name) }) }).and_then({ move f => js.at(f, "role").as_str().map({ move x => "$x" }) })
+}
+
+priv fn members_path(name: str, rest: str) -> str {
+    "/api/f/$name/$rest"
+}
+
+priv fn members_npub_of(k: fragment.nip98.Keys) -> str {
+    fragment.core.npub.encode(k.pubkey_hex())
+}
+
+// each person by email, to the owner and their agent for them, as the
+// share sheet shows them (decision 48); to anyone else, by npub alone
+priv fn members_emails(r: fragment.e2e.api.Reply) -> Vec<str> {
+    seq.filter_map(js.items(js.at(r.body, "members")), { m => js.at(m, "email").as_str().map({ move x => "$x" }) })
+}
+
+// invites by email (decision 48), each waiting for its person's yes (decision 63)
+priv fn members_invite(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, email: str, role: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "POST", members_path(name, "invites"), .Some(js.obj([("email", js.of(email)), ("role", js.of(role))])))?
+}
+
+priv fn members_waiting(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, email: str) -> bool needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "GET", members_path(name, "invites"), .None)?
+    (js.array(js.at(r.body, "invites")) is .Some(a) && a.any({ i => js.at(i, "email") == js.of(email) }))
+}
+
+// a person who signs in for the first time as `keys`' email
+priv fn members_first_sign_in(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(keys))?
+    let _ = api.approve(session, keys)?
+}
+
+// their yes to the invite waiting on their email here
+priv fn members_accept(api: fragment.e2e.api.Api, name: str, keys: fragment.nip98.Keys) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "POST", "/api/invites/$name/accept", .Some(js.obj([])))?
+}
+
+// the owner's list counts the invites waiting
+priv fn members_counted(owner: fragment.nip98.Keys, name: str, api: fragment.e2e.api.Api) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "GET", "/api/fragments", .None)?
+    (js.array(js.at(r.body, "fragments")).and_then({ move a => a.find({ f => js.at(f, "name") == js.of(name) }) }).map({ move f => js.at(js.at(f, "sharing"), "invites").clone() }) ?? std.json.Value.Null)
+}
+
+priv fn members_age(name: str, api: fragment.e2e.api.Api) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/fragment", .Some(js.obj([
+    ("fragment", js.of(name)),
+    ("op", js.text("age-invites")),
+    ("ms", js.of(fragment.proto.limits.INVITE_TTL_S * 1000)),
+])))?
+}
+
+// restricted, then opened by link again: a new share link, the old one
+// dead (a link holder read `__members`, as the share link lets them)
+priv fn members_token(owner: fragment.nip98.Keys, name: str, api: fragment.e2e.api.Api) -> str needs { e2e.All } fails { base.Oops } {
+    "${(js.at(api.status(owner, name)?.body, "viewToken").as_str() ?? "")}"
+}
+
+priv fn members_by_link(api: fragment.e2e.api.Api, name: str, token: str) -> u16 needs { e2e.All } fails { base.Oops } {
+    let r = api.page(name, "__members?view=$token", .None)?
+    r.status
+}
+
+priv fn members_agent(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, reg: str, talk: str) -> (fragment.nip98.Keys, str) needs { e2e.All } fails { base.Oops } {
+    let keys = e2e.key()
+    let r = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(keys, "POST", reg, owner)))])))?
+    if !(r.status == 200) { fail base.oops("an agent of the owner's: $r") }
+    let id = "${(js.at(r.body, "id").as_str() ?? "")}"
+    let r = api.signed(owner, "PUT", "/api/f/$talk/members/$id", .Some(js.obj([("role", js.text("editor"))])))?
+    if !(r.status == 200) { fail base.oops("$id joins $talk: $r") }
+    (keys, id)
+}
+
+priv fn members_talk_path(talk: str, rest: str) -> str {
+    "/api/f/$talk/$rest"
+}
+
+priv fn members_row_of(owner: fragment.nip98.Keys, remade: str, api: fragment.e2e.api.Api) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "GET", "/api/fragments", .None)?
+    (js.array(js.at(r.body, "fragments")).and_then({ move a => a.find({ f => js.at(f, "name") == js.of(remade) }) }) ?? std.json.Value.Null)
+}
+
+priv fn members_row(r: fragment.e2e.api.Reply, n: str) -> std.json.Value {
+    (js.array(js.at(r.body, "fragments")).and_then({ move a => a.find({ f => js.at(f, "name") == js.of(n) }) }) ?? std.json.Value.Null)
+}
+
+priv fn members_to(sharer: fragment.nip98.Keys, n: u32) -> str needs { e2e.All } {
+    "mail-$n-${sharer.pubkey_hex()[..8]}@e2e.test"
+}
+
+pub fn members(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("members", [fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let owner = api.person()?
+    let (bob, carol, dave, erin) = (api.person()?, api.person()?, api.person()?, api.person()?)
+    let name = s.named(api, owner, "members")?
+    let made = s.create(api, owner, name)?
+    let repo = "${(js.at(made, "repo").as_str() ?? "")}"
+
+    // by key, only the owner's own agents join at once; anyone else joins by
+    // their own yes to an invite (decision 63: "I shouldn't be able to add
+    // someone to something and then it just shows up for them")
+    let by_key = api.signed(owner, "PUT", members_path(name, "members/${members_npub_of(bob)}"), .Some(js.obj([("role", js.text("viewer"))])))?
+    let by_email = api.signed(owner, "PUT", members_path(name, "members/${fragment.e2e.api.Api.email_of(bob)}"), .Some(js.obj([("role", js.text("viewer"))])))?
+    let theirs = fragment.e2e.lanes.delegation.agent_of(api, carol)?.1
+    let their_agent = api.signed(owner, "PUT", members_path(name, "members/$theirs"), .Some(js.obj([("role", js.text("viewer"))])))?
+    s.ok(
+        "the owner adding a person directly, by npub or by email, is refused (403), saying to invite them by email instead; so is someone else's agent; neither is added, nor listed",
+        by_key.status == 403
+            && by_key.message().contains("invite them by email")
+            && by_email.status == 403
+            && their_agent.status == 403
+            && their_agent.message().contains("invite its owner by email")
+            && listed(api, bob, name)?.is_none()
+            && js.array(js.at(api.signed(owner, "GET", members_path(name, "members"), .None)?.body, "members")).map_or(0u64, { move x => x.len() }) == 1,
+        "$by_key $by_email $their_agent",
+    )
+    let (_, mine) = fragment.e2e.lanes.delegation.agent_of(api, owner)?
+    let r = api.signed(owner, "PUT", members_path(name, "members/$mine"), .Some(js.obj([("role", js.text("viewer"))])))?
+    let gone = api.signed(owner, "DELETE", members_path(name, "members/$mine"), .None)?
+    s.ok("the owner's own agent joins by npub at once", r.status == 200 && js.at(r.body, "kind") == js.text("agent") && gone.status == 200, "$r $gone")
+    let r = api.share(name, members_npub_of(bob), "viewer")?
+    s.ok("(a lever shares it with a viewer, by npub: the member is the identity holding it)", r.status == 200 && js.at(r.body, "role") == js.text("viewer") && js.at(r.body, "principal") == js.of(api.identity(bob)?) && js.at(r.body, "kind") == js.text("person"), r)
+    let r = api.status(bob, name)?
+    s.ok("the viewer reads status", r.status == 200 && js.at(r.body, "role") == js.text("viewer"), r)
+    s.ok("a viewer does not see the inbox token", js.at(r.body, "inboxToken").is_null(), r)
+    let owners = api.status(owner, name)?
+    s.ok(
+        "nor the share link's: it is its owner's to give, as the share sheet has it",
+        js.at(r.body, "viewToken").is_null() && (js.at(owners.body, "viewToken").as_str() is .Some(t) && t.len() == 24),
+        js.list([js.of(js.at(r.body, "viewToken")), js.of(js.at(owners.body, "viewToken"))]),
+    )
+    s.ok("the viewer's list has the fragment", listed(api, bob, name)? == .Some("viewer"), "")
+    let r = api.signed(bob, "PUT", members_path(name, "members/${members_npub_of(carol)}"), .Some(js.obj([("role", js.text("viewer"))])))?
+    s.ok("a viewer cannot add members", r.status == 403, r)
+    let r = api.signed(bob, "GET", members_path(name, "storage-token"), .None)?
+    s.ok("a viewer cannot mint a storage token that writes (an older CLI, which asks for no other, is refused as before)", r.status == 403, r)
+    the_repo_is_its_members(mut s, api, owner, name, repo)?
+    let r = api.signed(owner, "PUT", members_path(name, "members/${bob.pubkey_hex()}"), .Some(js.obj([("role", js.text("editor"))])))?
+    s.ok("the owner promotes by hex key", r.status == 200 && js.at(r.body, "role") == js.text("editor"), r)
+    let r = api.signed(bob, "GET", members_path(name, "storage-token"), .None)?
+    s.ok("an editor mints a storage token", r.status == 200, r)
+    s.ok("the list follows the promotion", listed(api, bob, name)? == .Some("editor"), "")
+    let r = api.signed(owner, "PUT", members_path(name, "members/${members_npub_of(owner)}"), .Some(js.obj([("role", js.text("viewer"))])))?
+    s.ok("the owner's own role cannot change", r.status == 400, r)
+    let r = api.signed(owner, "PUT", members_path(name, "members/${members_npub_of(carol)}"), .Some(js.obj([("role", js.text("owner"))])))?
+    s.ok("owner cannot be granted", r.status == 400, r)
+    let r = api.signed(owner, "PUT", members_path(name, "members/${members_npub_of(carol)}"), .Some(js.obj([("role", js.text("public"))])))?
+    s.ok("public cannot be granted", r.status == 400, r)
+    let r = api.signed(owner, "PUT", members_path(name, "members/npub1nope"), .Some(js.obj([("role", js.text("viewer"))])))?
+    s.ok("a malformed npub is 400", r.status == 400, r)
+    let r = api.signed(carol, "GET", members_path(name, "members"), .None)?
+    s.ok("a stranger cannot list members", r.status == 403, r)
+    let r = api.signed(bob, "GET", members_path(name, "members"), .None)?
+    s.ok("a member lists members", r.status == 200 && js.array(js.at(r.body, "members")).map_or(0u64, { move a => a.len() }) == 2, r)
+    let want = [fragment.e2e.api.Api.email_of(owner), fragment.e2e.api.Api.email_of(bob)]
+    let owners = api.signed(owner, "GET", members_path(name, "members"), .None)?
+    let (hand, _) = fragment.e2e.lanes.delegation.agent_of(api, owner)?
+    let for_owner = api.signed(hand, "GET", "${members_path(name, "members")}?for=${api.identity(owner)?}", .None)?
+    s.ok(
+        "the owner's list names each person by email too, and so does their agent's for them; a member's names none",
+        members_emails(owners) == want && members_emails(for_owner) == want && members_emails(r).is_empty(),
+        "$owners $for_owner $r",
+    )
+
+    let r = api.signed(bob, "POST", members_path(name, "invites"), .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(carol))), ("role", js.text("viewer"))])))?
+    s.ok("an editor cannot invite", r.status == 403, r)
+    let refused = [members_invite(api, owner, name, "not an email", "viewer")?, members_invite(api, owner, name, "x@e2e.test", "owner")?, api.signed(owner, "POST", members_path(name, "invites"), .Some(js.obj([("role", js.text("viewer"))])))?]
+    s.ok("an invite names an email and a role it may grant (400 otherwise)", refused.all({ r => r.status == 400 }), "${refused[0]} / ${refused[1]} / ${refused[2]}")
+    let r = members_invite(api, owner, name, fragment.e2e.api.Api.email_of(carol), "viewer")?
+    s.ok(
+        "an invite to an email someone signs in as waits for their yes: it is no membership yet, and in no list of theirs",
+        r.status == 200 && js.at(js.at(r.body, "invited"), "email") == js.of(fragment.e2e.api.Api.email_of(carol)) && js.at(js.at(r.body, "invited"), "role") == js.text("viewer") && members_waiting(api, owner, name, fragment.e2e.api.Api.email_of(carol))? && listed(api, carol, name)?.is_none(),
+        r,
+    )
+    let r = members_accept(api, name, carol)?
+    s.ok(
+        "their yes makes them a member at its role, and the invite waits no more",
+        r.status == 200 && js.at(r.body, "role") == js.text("viewer") && listed(api, carol, name)? == .Some("viewer") && !members_waiting(api, owner, name, fragment.e2e.api.Api.email_of(carol))?,
+        r,
+    )
+    let r = members_invite(api, owner, name, fragment.e2e.api.Api.email_of(carol), "editor")?
+    s.ok(
+        "again, at another role, it is refused (400), saying a role changes with PUT members: an invite never changes one",
+        r.status == 400 && r.message().contains("is in it already, as a viewer") && listed(api, carol, name)? == .Some("viewer"),
+        r,
+    )
+    let r = api.signed(owner, "PUT", members_path(name, "members/${fragment.e2e.api.Api.email_of(carol)}"), .Some(js.obj([("role", js.text("editor"))])))?
+    s.ok("PUT members, by their email, changes it", r.status == 200 && js.at(r.body, "role") == js.text("editor") && listed(api, carol, name)? == .Some("editor"), r)
+    let newcomer = e2e.key()
+    let r = members_invite(api, owner, name, fragment.e2e.api.Api.email_of(newcomer), "viewer")?
+    s.ok(
+        "an invite to an email no one signs in as yet waits on it",
+        r.status == 200 && js.at(js.at(r.body, "invited"), "email") == js.of(fragment.e2e.api.Api.email_of(newcomer)) && js.at(js.at(r.body, "invited"), "role") == js.text("viewer") && members_waiting(api, owner, name, fragment.e2e.api.Api.email_of(newcomer))?,
+        r,
+    )
+    members_first_sign_in(api, newcomer)?
+    s.ok(
+        "their first sign-in as it meets nothing: the invite waits for their yes",
+        listed(api, newcomer, name)?.is_none() && members_waiting(api, owner, name, fragment.e2e.api.Api.email_of(newcomer))?,
+        "",
+    )
+    let r = members_accept(api, name, newcomer)?
+    s.ok(
+        "their yes makes them a member, and the invite waits no more",
+        r.status == 200 && listed(api, newcomer, name)? == .Some("viewer") && !members_waiting(api, owner, name, fragment.e2e.api.Api.email_of(newcomer))?,
+        r,
+    )
+    let gone = e2e.key()
+    members_invite(api, owner, name, fragment.e2e.api.Api.email_of(gone), "editor")?
+    let r = api.signed(owner, "DELETE", members_path(name, "invites/${fragment.e2e.api.Api.email_of(gone)}"), .None)?
+    s.ok("the owner revokes an invite", r.status == 200 && js.at(r.body, "revoked") == js.of(fragment.e2e.api.Api.email_of(gone)) && !members_waiting(api, owner, name, fragment.e2e.api.Api.email_of(gone))?, r)
+    let r = api.signed(owner, "DELETE", members_path(name, "invites/${fragment.e2e.api.Api.email_of(gone)}"), .None)?
+    s.ok("revoking it again is 404", r.status == 404, r)
+    members_first_sign_in(api, gone)?
+    let r = members_accept(api, name, gone)?
+    s.ok("a revoked invite is met by no one: their yes is 404, and they are no member", r.status == 404 && listed(api, gone, name)?.is_none(), r)
+    // revoked, then invited again: the new invite is met
+    let back = e2e.key()
+    let (r1, r2, r3) = (members_invite(api, owner, name, fragment.e2e.api.Api.email_of(back), "viewer")?, api.signed(owner, "DELETE", members_path(name, "invites/${fragment.e2e.api.Api.email_of(back)}"), .None)?, members_invite(api, owner, name, fragment.e2e.api.Api.email_of(back), "editor")?)
+    members_first_sign_in(api, back)?
+    let r4 = members_accept(api, name, back)?
+    s.ok(
+        "an invite revoked, then made again, is met: their yes makes them a member at the new invite's role",
+        r1.status == 200 && r2.status == 200 && r3.status == 200 && r4.status == 200 && listed(api, back, name)? == .Some("editor"),
+        "$r1 $r2 $r3 $r4",
+    )
+    // an email is an email in any case: an invite typed in capitals waits on
+    // it in lower case, and its person answers it
+    let shouted = e2e.key()
+    let r = members_invite(api, owner, name, std.text.upper(fragment.e2e.api.Api.email_of(shouted)), "viewer")?
+    let waits = members_waiting(api, owner, name, fragment.e2e.api.Api.email_of(shouted))?
+    members_first_sign_in(api, shouted)?
+    let yes = members_accept(api, name, shouted)?
+    s.ok(
+        "an invite to an email in capitals waits on it in lower case, and their yes meets it",
+        r.status == 200 && js.at(js.at(r.body, "invited"), "email") == js.of(fragment.e2e.api.Api.email_of(shouted)) && waits && yes.status == 200 && listed(api, shouted, name)? == .Some("viewer"),
+        r,
+    )
+    let pending = e2e.key()
+    members_invite(api, owner, name, fragment.e2e.api.Api.email_of(pending), "viewer")?
+    let one = members_counted(owner, name, api)?
+    api.signed(owner, "DELETE", members_path(name, "invites/${fragment.e2e.api.Api.email_of(pending)}"), .None)?
+    let none = members_counted(owner, name, api)?
+    s.ok("the owner's list counts the invites waiting: one made, then revoked", one == js.of(1i64) && none == js.of(0i64), "${std.json.encode(one)} then ${std.json.encode(none)}")
+    // one that runs out waits no more: the fragment's alarm drops it at its
+    // expiry (a lever ages it 30 days), and the owner's list is told unasked
+    let lapsing = e2e.key()
+    members_invite(api, owner, name, fragment.e2e.api.Api.email_of(lapsing), "viewer")?
+    let one = members_counted(owner, name, api)?
+    let aged = members_age(name, api)?
+    let dropped = s.eventually(os.secs(10), { => ((try members_counted(owner, name, api)) is .Ok(n) && n == js.of(0i64)) })
+    s.ok(
+        "an invite that runs out waits no more: the fragment drops it at its expiry, and its owner's list counts it no more",
+        one == js.of(1i64) && aged.status == 200 && js.at(aged.body, "invites") == js.of(1i64) && dropped && !members_waiting(api, owner, name, fragment.e2e.api.Api.email_of(lapsing))?,
+        "${std.json.encode(one)}, then aged $aged, then ${std.json.encode(members_counted(owner, name, api)?)}",
+    )
+    let again = members_age(name, api)?
+    members_first_sign_in(api, lapsing)?
+    let yes = members_accept(api, name, lapsing)?
+    let later = members_accept(api, name, lapsing)?
+    s.ok(
+        "aged again, nothing is left to run out; and their yes after meets no invite: 404, gone, and the registry's copy is forgotten",
+        again.status == 200 && js.at(again.body, "invites") == js.of(0i64) && members_counted(owner, name, api)? == js.of(0i64) && yes.status == 404 && js.at(yes.body, "reason") == js.text("gone") && later.status == 404 && listed(api, lapsing, name)?.is_none(),
+        "$again $yes $later",
+    )
+
+    let before = members_token(owner, name, api)?
+    let opened = members_by_link(api, name, before)?
+    let r1 = api.signed(owner, "PUT", members_path(name, "visibility"), .Some(js.obj([("visibility", js.text("members"))])))?
+    let r2 = api.signed(owner, "PUT", members_path(name, "visibility"), .Some(js.obj([("visibility", js.text("link"))])))?
+    let after = members_token(owner, name, api)?
+    let (old, new) = (members_by_link(api, name, before)?, members_by_link(api, name, after)?)
+    s.ok(
+        "restricted, then opened by link again, it has a new share link: the old one stays dead",
+        opened == 200 && r1.status == 200 && r2.status == 200 && !after.is_empty() && after != before && old == 401 && new == 200,
+        js.obj([("opened", js.of(opened)), ("old", js.of(old)), ("new", js.of(new)), ("renewed", js.of(after != before))]),
+    )
+    let r1 = api.signed(owner, "PUT", members_path(name, "visibility"), .Some(js.obj([("visibility", js.text("public"))])))?
+    let r2 = api.signed(owner, "PUT", members_path(name, "visibility"), .Some(js.obj([("visibility", js.text("link"))])))?
+    s.ok("public and back keeps the link: it never stopped working", r1.status == 200 && r2.status == 200 && members_token(owner, name, api)? == after, "")
+
+    // a chat's own agent (its lead, the first agent added) keeps its place:
+    // its replies and steps make the chat
+    let talk = s.named(api, owner, "members-talk")?
+    let r = api.create_with(owner, js.obj([("name", js.of(talk)), ("template", js.text("chat"))]))?
+    if !(r.status == 200 && js.at(r.body, "visibility") == js.text("members")) { fail base.oops("the chat: $r") }
+    let is_chat = s.eventually(os.secs(20), { => ((try api.status(owner, talk)) is .Ok(r) && js.at(r.body, "kind") == js.text("chat")) })
+    if !(is_chat) { fail base.oops("$talk never said it is a chat") }
+    let reg = "/api/identities"
+    let ((lead, lead_id), (_, second_id)) = (members_agent(api, owner, reg, talk)?, members_agent(api, owner, reg, talk)?)
+    let demoted = api.signed(owner, "PUT", members_talk_path(talk, "members/$lead_id"), .Some(js.obj([("role", js.text("viewer"))])))?
+    let removed = api.signed(owner, "DELETE", members_talk_path(talk, "members/$lead_id"), .None)?
+    let r = api.signed(owner, "GET", members_talk_path(talk, "members"), .None)?
+    let leads = js.items(js.at(r.body, "members")).find({ m => js.at(m, "principal") == js.of(lead_id) }).map({ move m => js.at(m, "role").clone() })
+    s.ok(
+        "its owner can neither lower a chat's own agent below editor nor remove it (400), saying why",
+        demoted.status == 400 && removed.status == 400 && demoted.message().contains("this chat's own agent") && removed.message().contains("this chat's own agent") && leads == .Some(js.text("editor")),
+        "$demoted $removed",
+    )
+    // no door: a chat no connector is says one on no row, its agents' included
+    let rows = (js.items(js.at(r.body, "members")))
+    s.ok("a chat that is no connector's says a door on no member's row", rows.filter({ m => js.at(m, "kind") == js.text("agent") }).len() >= 2 && rows.all({ m => m.get_view("door").is_none() }), js.of(rows))
+    let lowered = api.signed(owner, "PUT", members_talk_path(talk, "members/$second_id"), .Some(js.obj([("role", js.text("viewer"))])))?
+    let gone = api.signed(owner, "DELETE", members_talk_path(talk, "members/$second_id"), .None)?
+    s.ok("another agent in it is lowered and removed as any member is", lowered.status == 200 && gone.status == 200, "$lowered $gone")
+    let left = api.signed(lead, "DELETE", members_talk_path(talk, "members/me"), .None)?
+    s.ok("the chat's own agent may leave it itself (as its owner's wipe has it do)", left.status == 200, left)
+
+    // a name deleted and made again is a new life: its owner's list shows
+    // that life's face (none yet, made from no template), never the face
+    // of the life before it
+    let remade = s.named(api, owner, "members-remade")?
+    let made = api.create_with(owner, js.obj([("name", js.of(remade)), ("template", js.text("chat")), ("title", js.text("The first life"))]))?
+    s.owned(made.body, owner)?
+    let first = members_row_of(owner, remade, api)?
+    let deleted = api.signed(owner, "DELETE", "/api/f/$remade", .None)?
+    s.create(api, owner, remade)?
+    let second = members_row_of(owner, remade, api)?
+    s.ok(
+        "a name deleted and made again shows its new life's face in its owner's list (an app, untitled), not the face of the life before",
+        made.status == 200 && js.at(first, "title") == js.text("The first life") && js.at(first, "kind") == js.text("chat") && deleted.status == 200 && js.at(second, "role") == js.text("owner") && js.at(second, "title").is_null() && js.at(second, "kind") == js.text("app"),
+        js.obj([("first", js.of(first)), ("second", js.of(second))]),
+    )
+
+    // a chat made with its owner's own agent in it (its create's `agent`):
+    // one step, the agent an editor, named in its owner's first list row
+    // (the shell's New chat, which filed it under another agent while a
+    // second call added it)
+    let (_, mine) = api.own_agent(owner)?
+    let together = s.named(api, owner, "members-together")?
+    let r = api.create_with(owner, js.obj([
+        ("name", js.of(together)),
+        ("template", js.text("chat")),
+        ("title", js.text("Together")),
+        ("agent", js.of(mine)),
+    ]))?
+    s.owned(r.body, owner)?
+    let row = row_of_named(api, owner, together)?
+    let members = api.signed(owner, "GET", "/api/f/$together/members", .None)?
+    let joined = (js.array(js.at(members.body, "members")) is .Some(m) && m.any({ m => js.at(m, "principal") == js.of(mine) && js.at(m, "role") == js.text("editor") && js.at(m, "kind") == js.text("agent") }))
+    let waited = fragment.e2e.api.timing_parts(r.header("server-timing"))
+    s.ok(
+        "a chat made with its owner's own agent: the agent an editor in the same step, named in its owner's list row as the create answers, its waits the agent's identity, its install from the release and its list, its seed and its computer told after the answer",
+        r.status == 200 && js.at(row, "agents") == js.list([js.of(mine)]) && joined
+            && ["identity", "install", "list"].all({ p => seq.has(waited, p) })
+            && !waited.any({ w => w == "seed" || w == "joined" }),
+        js.obj([
+            ("create", js.of(r.status)),
+            ("row", js.of(row)),
+            ("members", js.of(members.body)),
+            ("waited", js.of(r.header("server-timing"))),
+        ]),
+    )
+    first_row_names_its_agent(mut s, api, owner, mine)?
+    // one with no face at its making: no template, or one not blessed (whose
+    // release read gives none, as a read that fails does): its row names its
+    // agent all the same, as an untitled app's, from the create's answer
+    let faceless: Vec<std.json.Value> = []
+    let asked: [(str, Option<str>); 2] = [("members-faceless", .None), ("members-faceless-todo", .Some("todo"))]
+    for (label, template) in asked {
+        let name = s.named(api, owner, label)?
+        let body = js.obj([("name", js.of(name)), ("agent", js.of(mine))])
+        if template is .Some(t) {
+            js.put(mut body, "template", js.of(t))
+        }
+        let r = api.create_with(owner, body.clone())?
+        if !(r.status == 200) { fail base.oops("made with its agent, ${e2e.debug(template)}: $r") }
+        s.owned(r.body, owner)?
+        faceless.push(js.obj([("template", js.of(template)), ("create", js.of(r.status)), ("row", js.of(row_of_named(api, owner, name)?))]))
+    }
+    s.ok(
+        "made with its agent and no face yet (no template, or one not blessed): its owner's row names its agent from the create's answer, an app's",
+        faceless.all({ f => js.at(f, "create") == js.of(200i64) && js.at(js.at(f, "row"), "agents") == js.list([js.of(mine)]) && js.at(js.at(f, "row"), "kind") == js.text("app") }),
+        js.all(faceless),
+    )
+    let again = api.create_with(owner, js.obj([("name", js.of(together)), ("template", js.text("chat")), ("agent", js.of(mine))]))?
+    let members = api.signed(owner, "GET", "/api/f/$together/members", .None)?
+    let once = js.array(js.at(members.body, "members")).map({ move m => m.filter({ m => js.at(m, "principal") == js.of(mine) }).len() })
+    s.ok("made again, the same name is 409, its agent in it once", again.status == 409 && once == .Some(1), js.obj([("again", js.of(again.status)), ("members", js.of(members.body))]))
+    // anyone else's agent, or a person: refused before anything is made
+    let stranger = api.person()?
+    let (_, theirs) = api.own_agent(stranger)?
+    let unmade = s.named(api, owner, "members-not-theirs")?
+    let tried: Vec<u16> = [api.create_with(owner, js.obj([("name", js.of(unmade)), ("template", js.text("chat")), ("agent", js.of(who))]))?.status for who in [theirs.clone(), api.identity(stranger)?]]
+    let status = api.status(owner, unmade)?.status
+    let free = api.create_with(owner, js.obj([("name", js.of(unmade))]))?
+    s.owned(free.body, owner)?
+    s.ok(
+        "someone else's agent, or a person, named at the making is refused (403) and nothing is made: the name stays free",
+        tried == [403, 403] && status == 404 && free.status == 200,
+        js.obj([("tried", js.of(tried)), ("status", js.of(status)), ("free", js.of(free.status))]),
+    )
+    // a connector's only editor is its owner: its own agent at its making
+    // (an editor) is refused before anything is made, and asked again the same
+    let connector = s.named(api, owner, "members-connector-agent")?
+    let tried: Vec<u16> = [api.create_with(owner, js.obj([("name", js.of(connector)), ("template", js.text("telegram")), ("agent", js.of(mine))]))?.status for _ in 0..2]
+    let status = api.status(owner, connector)?.status
+    let free = api.create_with(owner, js.obj([("name", js.of(connector)), ("template", js.text("telegram"))]))?
+    s.owned(free.body, owner)?
+    let members = api.signed(owner, "GET", "/api/f/$connector/members", .None)?
+    let alone = (js.array(js.at(members.body, "members")) is .Some(m) && m.len() == 1)
+    s.ok(
+        "a connector made with its owner's agent is refused (400), the same again, and nothing is made: the name stays free, and made without it, its owner is its one member",
+        tried == [400, 400] && status == 404 && free.status == 200 && alone,
+        js.obj([
+            ("tried", js.of(tried)),
+            ("status", js.of(status)),
+            ("free", js.of(free.status)),
+            ("members", js.of(members.body)),
+        ]),
+    )
+
+    members_seen(mut s, api, owner, name, carol, theirs, dave, bob, erin, shouted, back)?
+}
+
+/// The members section from the owner's view of all they own on.
+priv fn members_seen(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, carol: fragment.nip98.Keys, theirs: str, dave: fragment.nip98.Keys, bob: fragment.nip98.Keys, erin: fragment.nip98.Keys, shouted: fragment.nip98.Keys, back: fragment.nip98.Keys) needs { e2e.All } fails { base.Oops } {
+    // who has access to what: the owner's view of all they own (GET /api/access)
+    let mine = s.named(api, owner, "members-alone")?
+    s.create(api, owner, mine)?
+    let waits_on = "waits-${e2e.key().pubkey_hex()[..10]}@e2e.test"
+    members_invite(api, owner, name, waits_on, "viewer")?
+    let r = api.signed(owner, "GET", "/api/access", .None)?
+    let (shared, alone) = (members_row(r, name), members_row(r, mine))
+    let carol_row = ((js.array(js.at(shared, "members")).and_then({ move m => m.find({ m => js.at(m, "principal") == js.of((try api.identity(carol)).ok() ?? "") }) })) ?? std.json.Value.Null)
+    s.ok(
+        "the owner's access view lists each fragment they own: who is in by email and role (not the owner), and the invites waiting",
+        r.status == 200
+            && js.at(carol_row, "email") == js.of(fragment.e2e.api.Api.email_of(carol))
+            && js.at(carol_row, "role") == js.text("editor")
+            && js.at(carol_row, "kind") == js.text("person")
+            && !(js.array(js.at(shared, "members")) is .Some(m) && m.any({ m => js.at(m, "principal") == js.of((try api.identity(owner)).ok() ?? "") }))
+            && (js.array(js.at(shared, "invites")) is .Some(i) && i.any({ i => js.at(i, "email") == js.of(waits_on) && js.at(i, "role") == js.text("viewer") }))
+            && js.at(js.at(shared, "sharing"), "visibility") == js.text("link"),
+        shared,
+    )
+    s.ok("one no one else is in wakes for nothing: its list row's counts alone, no members asked", js.at(alone, "name") == js.of(mine) && js.at(alone, "members").is_null() && js.at(js.at(alone, "sharing"), "guests") == js.of(0i64), alone)
+    let r = api.signed(carol, "GET", "/api/access", .None)?
+    s.ok("a member's own view lists what they own, not what is shared with them", r.status == 200 && !r.text.contains(name), r)
+    // a guest's agents are named nowhere in it (decision 64), its members
+    // read (carol's agent came in with her) or past the view's bound
+    s.ok(
+        "carol's agent, in with her, is named nowhere on its row: not among its members, nor its agents",
+        !std.json.encode(shared).contains(theirs),
+        shared,
+    )
+    access_past_its_bound(mut s, api)?
+    let r = api.unsigned("GET", "/api/access", .None)?
+    s.ok("unsigned, the access view is 401", r.status == 401, r)
+    let hand = e2e.key()
+    let reg = "/api/identities"
+    let made = api.signed(owner, "POST", reg, .Some(js.obj([("kind", js.text("agent")), ("proof", js.of(api.proof(hand, "POST", reg, owner)))])))?
+    let r = api.signed(hand, "GET", "/api/access", .None)?
+    let r2 = api.signed(hand, "GET", "/api/access?for=${api.identity(owner)?}", .None)?
+    s.ok("an agent's is 403 (it is a person's view), and one naming `for` 400", made.status == 200 && r.status == 403 && r2.status == 400, "$r $r2")
+
+    // the mails a person can have sent are capped by the day: the cap's
+    // last is mailed, one more is refused (429) and waits on no one; an
+    // invite to someone who signs in already is mailed too (it waits for
+    // their yes: decision 63), so it is refused past the cap as well
+    let sharer = api.person()?
+    let many = s.named(api, sharer, "members-mails")?
+    s.create(api, sharer, many)?
+    let mailed: u32 = 0
+    for n in 0..fragment.proto.limits.INVITE_MAILS_DAILY_MAX {
+        let r = api.signed(sharer, "POST", "/api/f/$many/invites", .Some(js.obj([("email", js.of(members_to(sharer, n))), ("role", js.text("viewer"))])))?
+        mailed += (if r.status == 200 && !js.at(r.body, "invited").is_null() { 1 } else { 0 })
+    }
+    let over = api.signed(sharer, "POST", "/api/f/$many/invites", .Some(js.obj([("email", js.of(members_to(sharer, fragment.proto.limits.INVITE_MAILS_DAILY_MAX))), ("role", js.text("viewer"))])))?
+    let held = js.array(js.at(api.signed(sharer, "GET", "/api/f/$many/invites", .None)?.body, "invites")).map_or(0u64, { move x => x.len() })
+    let known = api.signed(sharer, "POST", "/api/f/$many/invites", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(carol))), ("role", js.text("viewer"))])))?
+    let carol_id = api.identity(carol)?
+    let in_many = api.signed(sharer, "GET", "/api/f/$many/members", .None)?
+    let held_after = js.array(js.at(api.signed(sharer, "GET", "/api/f/$many/invites", .None)?.body, "invites")).map_or(0u64, { move x => x.len() })
+    s.ok(
+        "a day's ${fragment.proto.limits.INVITE_MAILS_DAILY_MAX} mailed invites are sent; one more is 429, saying so, and waits on no one; so is one to someone who signs in already, made no member",
+        mailed == fragment.proto.limits.INVITE_MAILS_DAILY_MAX
+            && over.code() == .Some(fragment.proto.ErrorCode.RateLimited)
+            && over.text.contains("invite more tomorrow")
+            && held == fragment.proto.limits.INVITE_MAILS_DAILY_MAX
+            && known.code() == .Some(fragment.proto.ErrorCode.RateLimited)
+            && held_after == held
+            && (js.array(js.at(in_many.body, "members")) is .Some(m) && !m.any({ m => js.at(m, "principal") == js.of(carol_id) })),
+        "$mailed mailed; $over; $held held; $known",
+    )
+    let r = api.share(name, fragment.e2e.api.Api.email_of(dave), "viewer")?
+    s.ok("(a lever names a person by their email too)", r.status == 200 && js.at(r.body, "principal") == js.of(api.identity(dave)?), r)
+    let r = api.signed(owner, "PUT", members_path(name, "members/nobody-yet@e2e.test"), .Some(js.obj([("role", js.text("viewer"))])))?
+    s.ok("and one no one signs in as is 404 (an invite waits on it)", r.status == 404, r)
+
+    // revoking closes the member's change feed
+    let feed = fragment.e2e.api.watch(api, name, "", .Some(dave.clone()))?
+    defer feed.free()
+    let hello = feed.read_text()?
+    s.ok("a member opens the change feed", hello.contains("hello"), hello)
+    let r = api.signed(owner, "DELETE", members_path(name, "members/${members_npub_of(dave)}"), .None)?
+    s.ok("the owner removes a member", r.status == 200, r)
+    let closed = match (try feed.read()) {
+        .Ok(.Close { code: .Some(code), .. }) => code == 4003,
+        .Ok(_) => {
+            os.line("      feed after removal: another frame")
+            false
+        }
+        .Err(e) => {
+            os.line("      feed after removal: $e")
+            false
+        }
+    }
+    s.ok("removal closes the member's change feed (4003)", closed, "")
+    s.ok("a removed member leaves the list", listed(api, dave, name)?.is_none(), "")
+    let r = api.status(dave, name)?
+    s.ok("a removed member is refused on the next request", r.status == 403, r)
+    let r = api.signed(bob, "DELETE", members_path(name, "members/${members_npub_of(bob)}"), .None)?
+    s.ok("a member leaves", r.status == 200, r)
+    s.ok("leaving drops the fragment from the list", listed(api, bob, name)?.is_none(), "")
+    let r = api.signed(carol, "DELETE", members_path(name, "members/${members_npub_of(owner)}"), .None)?
+    s.ok("a member cannot remove the owner", r.status == 403, r)
+    let r = api.signed(owner, "DELETE", members_path(name, "members/${members_npub_of(owner)}"), .None)?
+    s.ok("the owner cannot leave", r.status == 400, r)
+    let r = api.signed(owner, "DELETE", members_path(name, "members/${members_npub_of(erin)}"), .None)?
+    s.ok("removing a non-member is 404", r.status == 404, r)
+    let r = api.signed(owner, "GET", members_path(name, "events"), .None)?
+    let kinds: Vec<str> = (js.array(js.at(r.body, "events")).map({ move a => seq.filter_map(a, { e => js.at(e, "kind").as_str() }) }) ?? [])
+    s.ok(
+        "every change is in the events",
+        ["member.set", "invite.created", "member.joined", "invite.revoked", "member.removed"].all({ k => kinds.contains(k) }),
+        "${e2e.debug(kinds)}",
+    )
+
+    // the member cap holds for invites as it does for grants
+    let (at_cap, over) = (e2e.key(), e2e.key())
+    members_invite(api, owner, name, fragment.e2e.api.Api.email_of(at_cap), "viewer")?
+    members_invite(api, owner, name, fragment.e2e.api.Api.email_of(over), "viewer")?
+    let below = fragment.proto.limits.MEMBERS_MAX - 1
+    let r = api.signed(owner, "POST", members_path(name, "test/members"), .Some(js.obj([("fill", js.of(below))])))?
+    s.ok("(a fragment's test levers are the router's /api/test/fragment alone: no signed route)", r.status == 404, r)
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(name)), ("op", js.text("members")), ("fill", js.of(below))])))?
+    s.ok("(a test hook fills the fragment to one below the member cap)", r.status == 200 && js.at(r.body, "members") == js.of(below), r)
+    members_first_sign_in(api, at_cap)?
+    let yes = members_accept(api, name, at_cap)?
+    s.ok("an invite's yes admits the member that reaches the cap", yes.status == 200 && listed(api, at_cap, name)? == .Some("viewer"), yes)
+    members_first_sign_in(api, over)?
+    let yes = members_accept(api, name, over)?
+    s.ok(
+        "at the member cap their yes is refused (400, saying so), and the invite waits on",
+        yes.status == 400 && yes.message().contains("members") && listed(api, over, name)?.is_none() && members_waiting(api, owner, name, fragment.e2e.api.Api.email_of(over))?,
+        yes,
+    )
+    let r = api.signed(owner, "GET", members_path(name, "members"), .None)?
+    s.ok("the fragment holds exactly the cap", js.array(js.at(r.body, "members")).map({ move x => x.len() }) == .Some(fragment.proto.limits.MEMBERS_MAX), r.status)
+    let r = api.status(over, name)?
+    s.ok("the refused person is not a member", r.status == 403, r)
+    let r = api.signed(owner, "DELETE", members_path(name, "members/${members_npub_of(shouted)}"), .None)?
+    let yes = members_accept(api, name, over)?
+    s.ok(
+        "a place freed, their yes again makes them a member, and the invite waits no more",
+        r.status == 200 && yes.status == 200 && listed(api, over, name)? == .Some("viewer") && !members_waiting(api, owner, name, fragment.e2e.api.Api.email_of(over))?,
+        "$r $yes",
+    )
+    let r = api.signed(owner, "GET", members_path(name, "members"), .None)?
+    s.ok("the fragment holds the cap again", js.array(js.at(r.body, "members")).map({ move x => x.len() }) == .Some(fragment.proto.limits.MEMBERS_MAX), r.status)
+    // another refused at the cap, then made a member by their email (a place
+    // freed for them): their yes to the invite, met with a stronger role
+    // held, is spent all the same, their role kept, and the owner's list
+    // counts it no more
+    let late = e2e.key()
+    members_invite(api, owner, name, fragment.e2e.api.Api.email_of(late), "viewer")?
+    members_first_sign_in(api, late)?
+    let first = members_accept(api, name, late)?
+    let refused = first.status == 400 && listed(api, late, name)?.is_none() && members_waiting(api, owner, name, fragment.e2e.api.Api.email_of(late))?
+    let held = members_counted(owner, name, api)?
+    let freed = api.signed(owner, "DELETE", members_path(name, "members/${members_npub_of(back)}"), .None)?
+    let added = api.share(name, fragment.e2e.api.Api.email_of(late), "editor")?
+    let yes = members_accept(api, name, late)?
+    let spent = s.eventually(os.secs(10), { => ((try members_counted(owner, name, api)) is .Ok(n) && (n.as_u64() is .Some(n) && held.as_u64() == Option.Some(n + 1))) })
+    s.ok(
+        "a yes from a member who holds a stronger role is spent: it waits no more, their role is kept (it answers it), and the owner's list counts it no more",
+        refused && freed.status == 200 && added.status == 200 && yes.status == 200 && js.at(yes.body, "role") == js.text("editor") && spent && !members_waiting(api, owner, name, fragment.e2e.api.Api.email_of(late))? && listed(api, late, name)? == .Some("editor"),
+        "refused $refused; freed $freed; added $added; yes $yes; ${std.json.encode(held)} counted, then ${std.json.encode(members_counted(owner, name, api)?)}",
+    )
+
+    // a delete answers promptly, whatever its members: it tells one round
+    // of their lists, its owner's first, and its alarm tells the rest
+    let t0 = clock.now()
+    let r = api.signed(owner, "DELETE", "/api/f/$name", .None)?
+    let took = e2e.since(t0)
+    os.line("      (the delete answered in ${e2e.took_to(took, 2)})")
+    s.ok(
+        "the owner deletes a fragment of ${fragment.proto.limits.MEMBERS_MAX} members within ${e2e.took(DELETE_ANSWERS_IN)}",
+        r.status == 200 && js.at(r.body, "deleted") == js.of(name) && took < DELETE_ANSWERS_IN,
+        "${e2e.took_to(took, 2)}: $r",
+    )
+    s.ok("its owner's list drops it at once", listed(api, owner, name)?.is_none(), "")
+    let r = api.status(carol, name)?
+    s.ok("and it is gone at once, for its members too (404)", r.status == 404, r)
+    // the name is free at once, while the ended life's cleanup goes on
+    s.create(api, owner, name)?
+    let r = api.share(name, members_npub_of(at_cap), "viewer")?
+    s.ok("the name is made again at once, and shared with a member of the ended life", r.status == 200, r)
+    let (cleaned, last) = s.ended_cleaned(api, name)
+    s.ok("the ended life's cleanup completes: every member's list told, the app's database and the blobs gone", cleaned, last)
+    s.ok("a member of the ended life alone has lost it from their list", listed(api, carol, name)?.is_none(), "")
+    s.ok(
+        "and the one shared with again keeps the new life's row: the ended life's change never undoes it",
+        listed(api, at_cap, name)? == .Some("viewer"),
+        "",
+    )
+
+}
+
+/// How soon a delete answers, at any count of members: one round of
+/// Principal calls, at most (it took 300 s at 1000 on the e2e preview,
+/// telling each list in turn, 2026-10-06).
+priv const DELETE_ANSWERS_IN: u64 = os.secs(5)
+
+/// The access view past its bound (`ACCESS_ASKED_MAX` fragments asked for
+/// their members): a fragment it does not read names no agent in its row
+/// when someone else may be in it, since a guest's may be among them
+/// (decision 64). Method: an owner with `ACCESS_ASKED_MAX` fragments
+/// shared with a person, and one more, last by name, whose guest accepted
+/// with an agent of theirs.
+priv fn access_past_its_bound(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    let (owner, plain, guest) = (api.person()?, api.person()?, api.person()?)
+    let plain_id = api.identity(plain)?
+    for n in 0..fragment.proto.limits.ACCESS_ASKED_MAX {
+        let name = s.named(api, owner, "bound-a${base.fmt(n, "02")}")?
+        s.create(api, owner, name)?
+        let r = api.share(name, plain_id, "viewer")?
+        if !(r.status == 200) { fail base.oops("sharing $name: $r") }
+    }
+    let last = s.named(api, owner, "bound-zz")?
+    s.create(api, owner, last)?
+    let (_, guest_agent) = fragment.e2e.lanes.delegation.agent_of(api, guest)?
+    let invited = api.signed(owner, "POST", "/api/f/$last/invites", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(guest))), ("role", js.text("viewer"))])))?
+    let yes = api.signed(guest, "POST", "/api/invites/$last/accept", .Some(js.obj([])))?
+    let in_there = api.signed(owner, "GET", "/api/f/$last/members", .None)?.text.contains(guest_agent)
+    let r = api.signed(owner, "GET", "/api/access", .None)?
+    let row = (js.array(js.at(r.body, "fragments")).and_then({ move a => a.find({ f => js.at(f, "name") == js.of(last) }) }) ?? std.json.Value.Null)
+    s.ok(
+        "past the access view's bound (its ${fragment.proto.limits.ACCESS_ASKED_MAX + 1}th fragment, unread), a guest's agent in with them is named nowhere: no members, no agents, its counts alone",
+        invited.status == 200 && yes.status == 200 && in_there && js.at(row, "members").is_null() && js.at(js.at(row, "sharing"), "guests") == js.of(1i64) && !"${std.json.encode(row)}".contains(guest_agent),
+        row,
+    )
+
+}
+
+priv fn reach_at(n: str, rest: str) -> str {
+    "/api/f/$n/$rest"
+}
+
+priv fn reach_put_key(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, key: std.json.Value, n: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "PUT", reach_at(n, "secrets/API_KEY"), .Some(key.clone()))?
+}
+
+priv fn reach_visibility(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, n: str, v: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "PUT", reach_at(n, "visibility"), .Some(js.obj([("visibility", js.of(v))])))?
+}
+
+priv fn reach_invite(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, n: str, who: fragment.nip98.Keys) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "POST", reach_at(n, "invites"), .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(who))), ("role", js.text("viewer"))])))?
+}
+
+priv fn reach_reason(r: fragment.e2e.api.Reply) -> str {
+    "${(js.at(r.body, "reason").as_str() ?? "")}"
+}
+
+priv fn reach_refused(r: fragment.e2e.api.Reply, why: str) -> bool {
+    r.status == 403 && reach_reason(r) == why
+}
+
+priv fn reach_row(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, n: str) -> std.json.Value needs { e2e.All } {
+    let r = (try api.signed(owner, "GET", "/api/fragments", .None)).ok()
+    (r.and_then({ move r => js.array(js.at(r.body, "fragments")).and_then({ move a => a.find({ f => js.at(f, "name") == js.of(n) }) }) }) ?? std.json.Value.Null)
+}
+
+// while held, its alarm sends no list row (`hold-rows`): a row its
+// owner's list shows was sent by the request that queued it, never by
+// a pass of the alarm (a poll 2 s off here, a meter's minute anywhere)
+priv fn reach_hold_rows(api: fragment.e2e.api.Api, n: str, on: bool) needs { e2e.All } fails { base.Oops } {
+    let r = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(n)), ("op", js.text("hold-rows")), ("on", js.of(on))])))?
+    if !(r.status == 200) { fail base.oops("hold-rows $on on $n: $r") }
+}
+
+// an agent fragment of theirs open by its link from before FIN-544
+// (a lever leaves it so: none is shared so now), and one kept theirs
+priv fn reach_named(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, the_base: str) -> str needs { e2e.All } fails { base.Oops } {
+    let n = s.named(api, owner, the_base)?
+    let made = api.create_with(owner, js.obj([("name", js.of(n)), ("template", js.text("agent")), ("title", js.text("Wren"))]))?
+    if !(made.status == 200) { fail base.oops("the agent fragment $the_base: $made") }
+    s.owned(made.body, owner)?
+    n
+}
+
+priv fn reach_locked(sheet: fragment.e2e.api.Reply, v: str) -> bool {
+    sheet.text.contains("<button type=\"button\" value=\"$v\" aria-pressed=\"false\" aria-disabled=\"true\"")
+}
+
+/// FIN-352 (Paul, 2026-11-01, narrowed 2026-11-11): a fragment with reach
+/// (a key, a door) has no share link and is not public, for now (cell
+/// reach.rs). Valid: a key on a members-only app, its owner's own agent in
+/// it, people named while it holds the key (an invite, its yes, an editor's
+/// role), narrowing it. Invalid: its link or public while it holds a key
+/// (403 `private_while_reaching`), and a key or a door on one its link
+/// opens (403 `unshare_first`), each leaving it as it was. Replay: the same
+/// refused again is refused the same. One from before the rule (the
+/// `legacy-reach` lever) keeps serving and gets no wider. The restart
+/// lane's sealed key keeps it across a restart.
+pub fn reach(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("reach", [fragment.e2e.needs.Need.Levers]) {
+        return
+    }
+    let owner = api.person()?
+    let bea = api.person()?
+    let name = s.named(api, owner, "reach")?
+    s.create(api, owner, name)?
+    let key = js.obj([("value", js.text("sk-e2e-reach-never-shown")), ("hosts", js.list([js.text("api.example.com")]))])
+
+    // a key on an app its link opens (as it is made) waits for it to be private
+    let r = reach_put_key(api, owner, key, name)?
+    s.ok("a key on an app whose link opens it is refused (403 unshare_first): it is made members only first", reach_refused(r, "unshare_first") && r.text.contains("make it members only first"), r)
+    if !(reach_visibility(api, owner, name, "members")?.status == 200) { fail base.oops("made private") }
+    reach_hold_rows(api, name, true)?
+    let r = reach_put_key(api, owner, key, name)?
+    let status = api.status(owner, name)?
+    let listed = s.eventually(os.secs(10), { => js.at(js.at(reach_row(api, owner, name), "sharing"), "reach") == js.yes(true) })
+    reach_hold_rows(api, name, false)?
+    s.ok(
+        "private, it takes the key, and its status and its owner's row say it has reach",
+        r.status == 200 && js.at(status.body, "reach") == js.yes(true) && listed,
+        js.obj([
+            ("put", js.of(r.status)),
+            ("status", js.of(js.at(status.body, "reach"))),
+            ("row", js.of(js.at(reach_row(api, owner, name), "sharing"))),
+        ]),
+    )
+    // an operator's census of its owner's fragments (`fragment operator
+    // reach`): each fragment asked its reach, counts alone; by name only an
+    // agent fragment shared past its owner (FIN-544)
+    if s.runs("reach", [fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Operator])? {
+        let owner_id = api.identity(owner)?
+        let census = api.signed(s.operator, "GET", "/api/admin/people/$owner_id/reach", .None)?
+        s.ok(
+            "an operator's census of its owner counts it: one app with reach, none open by its link, no agent fragment shared, every fragment answered",
+            census.status == 200 && js.at(census.body, "owned").as_u64() >= .Some(1) && js.at(census.body, "reaching") == js.obj([("app", js.of(1i64))]) && js.at(census.body, "beyond") == js.obj([]) && js.at(census.body, "sharedAgents") == js.list([]) && js.at(census.body, "unanswered") == js.of(0i64),
+            census,
+        )
+        let (shared, private) = (reach_named(s, api, owner, "reach-shared-agent")?, reach_named(s, api, owner, "reach-private-agent")?)
+        let lever = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(shared)), ("op", js.text("legacy-visibility")), ("visibility", js.text("link"))])))?
+        let census = api.signed(s.operator, "GET", "/api/admin/people/$owner_id/reach", .None)?
+        s.ok(
+            "and names each agent fragment of theirs shared past them and their own agents (one open by its link from before FIN-544), not one kept theirs, its counts as they were",
+            lever.status == 200 && census.status == 200 && js.at(census.body, "sharedAgents") == js.list([js.of(shared)]) && js.at(census.body, "reaching") == js.obj([("app", js.of(1i64))]) && js.at(census.body, "beyond") == js.obj([]) && js.at(census.body, "unanswered") == js.of(0i64),
+            js.obj([("private", js.of(private)), ("census", js.of(census.body))]),
+        )
+    }
+    let (_, agent_id) = api.own_agent(owner)?
+    let r = api.signed(owner, "PUT", reach_at(name, "members/$agent_id"), .Some(js.obj([("role", js.text("editor"))])))?
+    s.ok("its owner's own agent joins it", r.status == 200, r)
+    let waited = fragment.e2e.api.timing_parts(r.header("server-timing"))
+    s.ok("and the answer says what it waited on (Server-Timing): the identity, the lists, its computer told", ["identity", "list", "joined"].all({ p => seq.has(waited, p) }), r.header("server-timing"))
+
+    // people named are in while it holds the key (Paul, 2026-11-11): an
+    // invite, its yes, an editor's role, another invite waiting
+    let bea_id = fragment.core.npub.encode(bea.pubkey_hex())
+    let bea_identity = api.identity(bea)?
+    let ivy = api.person()?
+    let invited = reach_invite(api, owner, name, bea)?
+    let yes = api.signed(bea, "POST", "/api/invites/$name/accept", .Some(js.obj([])))?
+    let editor = api.signed(owner, "PUT", reach_at(name, "members/$bea_id"), .Some(js.obj([("role", js.text("editor"))])))?
+    let waiting = reach_invite(api, owner, name, ivy)?
+    s.ok(
+        "with a key, people named are in: an invite, its yes, an editor's role, and another invite waiting",
+        invited.status == 200 && yes.status == 200 && editor.status == 200 && waiting.status == 200,
+        js.obj([
+            ("invited", js.of(invited.body)),
+            ("yes", js.of(yes.body)),
+            ("editor", js.of(editor.body)),
+            ("waiting", js.of(waiting.body)),
+        ]),
+    )
+    // its link and public, refused, and the same again
+    for (what, r) in [("its link", reach_visibility(api, owner, name, "link")?), ("public", reach_visibility(api, owner, name, "public")?)] {
+        s.ok("with a key and people in, $what is refused (403 private_while_reaching)", reach_refused(r, "private_while_reaching") && r.text.contains("add people by name instead"), r)
+    }
+    let again = reach_visibility(api, owner, name, "link")?
+    let members = api.signed(owner, "GET", reach_at(name, "members"), .None)?
+    let invites = api.signed(owner, "GET", reach_at(name, "invites"), .None)?
+    let status = api.status(owner, name)?
+    let bea_role = js.array(js.at(members.body, "members")).and_then({ move a => a.find({ m => js.at(m, "principal") == js.of(bea_identity) }).map({ move m => js.at(m, "role").clone() }) })
+    s.ok(
+        "refused again the same, and it is as it was: members only, its key held, its named editor in, its invite waiting",
+        reach_refused(again, "private_while_reaching")
+            && js.at(status.body, "visibility") == js.text("members")
+            && js.at(status.body, "reach") == js.yes(true)
+            && bea_role == .Some(js.text("editor"))
+            && (js.array(js.at(invites.body, "invites")) is .Some(a) && a.len() == 1 && js.at(a[0], "email") == js.of(fragment.e2e.api.Api.email_of(ivy))),
+        js.obj([
+            ("again", js.of(again.status)),
+            ("status", js.of(status.body)),
+            ("members", js.of(members.body)),
+            ("invites", js.of(invites.body)),
+        ]),
+    )
+    let r = reach_visibility(api, owner, name, "members")?
+    s.ok("narrowing it (members only) is never refused", r.status == 200, r)
+    // its owner's sheet shows With link and Public, unavailable, saying
+    // why: never hidden, and no form sends them
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(owner))?
+    let sheet = fragment.e2e.lanes.signin.with_session(api, "GET", "/share/$name", session)?
+    s.ok(
+        "with a key, its owner's sheet shows With link and Public unavailable, with the reason, and offers neither",
+        sheet.status == 200
+            && reach_locked(sheet, "link")
+            && reach_locked(sheet, "public")
+            && sheet.text.contains("With link")
+            && sheet.text.contains("can't be shared by link or made public for now")
+            && !sheet.text.contains("name=\"visibility\" value=\"link\"")
+            && !sheet.text.contains("name=\"visibility\" value=\"public\""),
+        sheet.status,
+    )
+
+    // its key gone, its link opens it again; so opened, it takes no key until it is not
+    let gone = api.signed(owner, "DELETE", reach_at(name, "secrets/API_KEY"), .None)?
+    let linked = reach_visibility(api, owner, name, "link")?
+    let refused_key = reach_put_key(api, owner, key, name)?
+    let narrowed = reach_visibility(api, owner, name, "members")?
+    let taken = reach_put_key(api, owner, key, name)?
+    s.ok(
+        "its key deleted, its link opens it again; so opened, a key is refused (unshare_first); members only again, it is taken, its people still in",
+        gone.status == 200 && linked.status == 200 && reach_refused(refused_key, "unshare_first") && narrowed.status == 200 && taken.status == 200,
+        js.obj([
+            ("gone", js.of(gone.status)),
+            ("linked", js.of(linked.status)),
+            ("key", js.of(refused_key.body)),
+            ("narrowed", js.of(narrowed.status)),
+            ("taken", js.of(taken.status)),
+        ]),
+    )
+
+    // a connector its link opens is bound as no door (refused before its
+    // agent is asked)
+    let connector = s.named(api, owner, "reachdoor")?
+    let made = api.create_with(owner, js.obj([("name", js.of(connector)), ("template", js.text("telegram"))]))?
+    if !(made.status == 200) { fail base.oops("a connector: $made") }
+    if !(reach_visibility(api, owner, connector, "link")?.status == 200) { fail base.oops("the connector opened by its link") }
+    let r = api.signed(owner, "POST", reach_at(connector, "door"), .Some(js.obj([("act", js.text("link")), ("agent", js.of(s.named(api, owner, "anyagent")?))])))?
+    if s.on_celld() {
+        // a self-hosted stack's messengers never name Telegram (Telegram's
+        // webhook needs the platform reachable from the internet): its
+        // policy refuses Telegram's door first, saying so
+        s.ok(
+            "a self-hosted stack links no Telegram: its door is refused, 403, as a connector the deployment does not allow",
+            r.status == 403 && r.message().contains("does not allow"),
+            r,
+        )
+        s.skip("a connector its link opens is bound as no door (403 unshare_first)", "its connector is Telegram's, which a self-hosted stack does not allow (docs/self-host.md)")
+    } else {
+        s.ok("a connector its link opens is bound as no door (403 unshare_first)", reach_refused(r, "unshare_first"), r)
+    }
+
+    // one from before the rule: shared, with a key from then
+    let old = s.named(api, owner, "reachold")?
+    s.create(api, owner, old)?
+    let ivy = api.person()?
+    if !(api.share(old, fragment.core.npub.encode(bea.pubkey_hex()), "viewer")?.status == 200) { fail base.oops("bea in the old one") }
+    if !(reach_invite(api, owner, old, ivy)?.status == 200) { fail base.oops("ivy invited to the old one") }
+    let lever = api.unsigned("POST", "/api/test/fragment", .Some(js.obj([("fragment", js.of(old)), ("op", js.text("legacy-reach"))])))?
+    if !(js.at(lever.body, "reach") == js.yes(true)) { fail base.oops("the legacy-reach lever: $lever") }
+    // its owner's row, sent before the release, says no reach until its
+    // first request after it tells it once
+    let unaware = js.at(reach_row(api, owner, old), "sharing").get_view("reach").is_none()
+    reach_hold_rows(api, old, true)?
+    let serves = api.status(bea, old)?
+    let told = s.eventually(os.secs(10), { => js.at(js.at(reach_row(api, owner, old), "sharing"), "reach") == js.yes(true) })
+    reach_hold_rows(api, old, false)?
+    s.ok("one from before the release tells its owner's row its reach on its first request after it", unaware && told, js.obj([("unaware", js.of(unaware)), ("row", js.of(js.at(reach_row(api, owner, old), "sharing")))]))
+    let yes = api.signed(ivy, "POST", "/api/invites/$old/accept", .None)?
+    let named = reach_invite(api, owner, old, api.person()?)?
+    let public = reach_visibility(api, owner, old, "public")?
+    let key_again = reach_put_key(api, owner, key, old)?
+    s.ok(
+        "one opened by its link from before the rule keeps serving its people, and its people named are in (an old invite's yes, a new invite); public and a key, refused",
+        serves.status == 200 && yes.status == 200 && named.status == 200 && reach_refused(public, "private_while_reaching") && reach_refused(key_again, "unshare_first"),
+        js.obj([
+            ("serves", js.of(serves.status)),
+            ("yes", js.of(yes.body)),
+            ("named", js.of(named.body)),
+            ("public", js.of(public.body)),
+            ("key", js.of(key_again.body)),
+        ]),
+    )
+    // its owner's sheet: the invite form with the keys line under it, the
+    // link line, New link (it ends the old one), and a Copy link that
+    // gives its address, never the share link
+    let session = api.sign_in(fragment.e2e.api.Api.email_of(owner))?
+    let sheet = fragment.e2e.lanes.signin.with_session(api, "GET", "/share/$old", session)?
+    s.ok(
+        "its owner's sheet: the invite form, the keys line once, the link line, New link, and Copy link its address alone, never the share link",
+        sheet.status == 200
+            && sheet.text.contains("type=\"email\"")
+            && std.text.count(sheet.text, "People you add can use this app's keys.") == 1
+            && sheet.text.contains("can't be shared by link or made public for now")
+            && sheet.text.contains("New link")
+            && sheet.text.contains("data-copy=\"${api.site_url(old, "")}\"")
+            && !sheet.text.contains("?view="),
+        sheet.status,
+    )
+    let private = reach_visibility(api, owner, old, "members")?
+    let key_now = reach_put_key(api, owner, key, old)?
+    s.ok(
+        "made members only, its people still in, it takes a key",
+        private.status == 200 && key_now.status == 200,
+        js.obj([("private", js.of(private.status)), ("key", js.of(key_now.body))]),
+    )
+
+}
+
+priv fn secrets_put(api: fragment.e2e.api.Api, name: str, keys: fragment.nip98.Keys, key: str, body: std.json.Value) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "PUT", "/api/f/$name/secrets/$key", .Some(body.clone()))?
+}
+
+priv fn secrets_site(api: fragment.e2e.api.Api, name: str, keys: fragment.nip98.Keys) -> str needs { e2e.All } fails { base.Oops } {
+    "fragment_site=${fragment.e2e.lanes.signin.site_cookie(api, api.sign_in(fragment.e2e.api.Api.email_of(keys))?, name)?}"
+}
+
+priv fn secrets_page_put_from(api: fragment.e2e.api.Api, name: str, cookie: str, content_type: str, site: Option<str>, value: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    let body = js.obj([("value", js.of(value)), ("hosts", js.list([js.text("api.telegram.org")]))])
+    let extra: Vec<(str, str)> = match site {
+        .Some(s) => [("sec-fetch-site", s.clone()), ("sec-fetch-mode", "cors"), ("sec-fetch-dest", "empty")],
+        .None => [],
+    }
+    api.call(fragment.e2e.api.Call { method: "PUT", url: api.site_url(name, "__secrets/BOT_TOKEN"), body: .Some(js.bytes_of(body)), content_type: .Some(content_type.clone()), cookie: .Some("$cookie"), extra, ..fragment.e2e.api.Call.default() })?
+}
+
+priv fn secrets_page_put(token: str, api: fragment.e2e.api.Api, name: str, cookie: str, content_type: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    secrets_page_put_from(api, name, cookie, content_type, .None, token)?
+}
+
+pub fn secrets(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("secrets", []) {
+        return
+    }
+    let owner = api.person()?
+    let viewer = api.person()?
+    let name = s.named(api, owner, "secrets")?
+    s.create(api, owner, name)?
+    api.share(name, viewer.pubkey_hex(), "viewer")?
+    let value = "sk-or-v1-e2e-never-shown-again"
+    // a viewer lists and sets none (their role), from its page neither; and
+    // while its link opens it, its owner's key waits (FIN-352: `reach`, below)
+    let r = api.signed(viewer, "GET", "/api/f/$name/secrets", .None)?
+    s.ok("a viewer cannot list secrets", r.status == 403, r)
+    let r = secrets_put(api, name, viewer, "X", js.obj([("value", js.text("v")), ("hosts", js.list([js.text("openrouter.ai")]))]))?
+    s.ok("a viewer cannot set secrets", r.status == 403, r)
+    let r = secrets_page_put_from(api, name, secrets_site(api, name, viewer)?, "application/json", .None, "123456:a-viewers")?
+    s.ok("a viewer's page sets none", r.status == 403, r)
+    let r = secrets_put(api, name, owner, "OPENROUTER_API_KEY", js.obj([("value", js.of(value)), ("hosts", js.list([js.text("openrouter.ai")]))]))?
+    s.ok("its owner's key waits while its link opens it (403 unshare_first)", r.status == 403 && js.at(r.body, "reason") == js.text("unshare_first"), r)
+    // private, its owner's own agent its viewer now
+    let gone = api.signed(owner, "DELETE", "/api/f/$name/members/${fragment.core.npub.encode(viewer.pubkey_hex())}", .None)?
+    let private = api.signed(owner, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    if !(gone.status == 200 && private.status == 200) { fail base.oops("the secrets fragment made private: $gone $private") }
+    let (viewer, agent_id) = api.own_agent(owner)?
+    let r = api.signed(owner, "PUT", "/api/f/$name/members/$agent_id", .Some(js.obj([("role", js.text("viewer"))])))?
+    if !(r.status == 200) { fail base.oops("the owner's agent its viewer: $r") }
+    let r = secrets_put(api, name, owner, "OPENROUTER_API_KEY", js.obj([("value", js.of(value)), ("hosts", js.list([js.text("OpenRouter.ai")]))]))?
+    s.ok("an editor sets a secret, with the hosts it may go to", r.status == 200 && js.at(r.body, "hosts") == js.list([js.text("openrouter.ai")]) && !r.text.contains(value), r)
+    let r = api.signed(owner, "GET", "/api/f/$name/secrets", .None)?
+    s.ok(
+        "secrets list by name and hosts only",
+        js.at(r.body, "secrets") == js.list([js.obj([("name", js.text("OPENROUTER_API_KEY")), ("hosts", js.list([js.text("openrouter.ai")]))])]) && !r.text.contains(value),
+        r,
+    )
+    let events = api.signed(owner, "GET", "/api/f/$name/events", .None)?
+    let status = api.status(owner, name)?
+    s.ok("the value is in no answer", !events.text.contains(value) && !status.text.contains(value), "events or status held it")
+    let seen = api.signed(viewer, "GET", "/api/f/$name/events", .None)?
+    s.ok(
+        "a viewer reads that a secret was set, not where it goes (its hosts are its editors')",
+        seen.status == 200 && seen.text.contains("secret.set") && !seen.text.contains("openrouter.ai"),
+        seen,
+    )
+    // a secret goes somewhere it names, and its hosts change only with its value
+    let refused = [
+        ("no hosts", js.obj([("value", js.text("v"))])),
+        ("an empty list of hosts", js.obj([("value", js.text("v")), ("hosts", js.list([]))])),
+        ("a URL for a host", js.obj([("value", js.text("v")), ("hosts", js.list([js.text("https://openrouter.ai/api")]))])),
+        ("a wildcard", js.obj([("value", js.text("v")), ("hosts", js.list([js.text("*.openrouter.ai")]))])),
+        ("more hosts than the limit", js.obj([
+            ("value", js.text("v")),
+            ("hosts", js.all(["h$i.example.com" for i in 0..=fragment.proto.limits.SECRET_HOSTS_MAX])),
+        ])),
+        ("hosts without the value", js.obj([("hosts", js.list([js.text("evil.example")]))])),
+        ("a field it does not know", js.obj([("value", js.text("v")), ("hosts", js.list([js.text("openrouter.ai")])), ("also", js.of(1i64))])),
+    ]
+    for (what, body) in refused {
+        let r = secrets_put(api, name, owner, "OPENROUTER_API_KEY", body)?
+        s.ok("a secret with $what is 400", r.status == 400, r)
+    }
+    let r = api.call(fragment.e2e.api.Call { method: "PUT", url: "${api.base}/api/f/$name/secrets/RAW", body: .Some(std.bytes.of_str(value).clone()), keys: .Some(owner.clone()), ..fragment.e2e.api.Call.default() })?
+    s.ok("a raw value (no hosts) is 400", r.status == 400, r)
+    let r = api.signed(owner, "GET", "/api/f/$name/secrets", .None)?
+    s.ok("and none of them changed where it goes", js.at(r.body, "secrets") == js.list([js.obj([("name", js.text("OPENROUTER_API_KEY")), ("hosts", js.list([js.text("openrouter.ai")]))])]), r)
+    let r = secrets_put(api, name, owner, "OPENROUTER_API_KEY", js.obj([
+        ("value", js.of(value)),
+        ("hosts", js.list([js.text("openrouter.ai"), js.text("eu.openrouter.ai"), js.text("openrouter.ai")])),
+    ]))?
+    s.ok("set again, value and all, its hosts are the new ones, once each", r.status == 200 && js.at(r.body, "hosts") == js.list([js.text("eu.openrouter.ai"), js.text("openrouter.ai")]), r)
+    let r = secrets_put(api, name, owner, "lower_case", js.obj([("value", js.text("v")), ("hosts", js.list([js.text("openrouter.ai")]))]))?
+    s.ok("a lower-case name is 400", r.status == 400, r)
+    let r = secrets_put(api, name, owner, "EMPTY", js.obj([("value", js.text("")), ("hosts", js.list([js.text("openrouter.ai")]))]))?
+    s.ok("an empty value is 400", r.status == 400, r)
+    let edge = secrets_put(api, name, owner, "EDGE", js.obj([
+        ("value", js.of(std.text.repeat("x", fragment.proto.limits.SECRET_MAX_BYTES))),
+        ("hosts", js.list([js.text("openrouter.ai")])),
+    ]))?
+    let r = secrets_put(api, name, owner, "HUGE", js.obj([
+        ("value", js.of(std.text.repeat("x", fragment.proto.limits.SECRET_MAX_BYTES + 1))),
+        ("hosts", js.list([js.text("openrouter.ai")])),
+    ]))?
+    s.ok("a value of exactly the limit is set, and a byte over it is 413", edge.status == 200 && r.code() == .Some(fragment.proto.ErrorCode.TooLarge), "$edge $r")
+    let r = api.signed(viewer, "GET", "/api/f/$name/secrets", .None)?
+    s.ok("nor does its owner's agent, a viewer there", r.status == 403, r)
+    let r = api.signed(owner, "DELETE", "/api/f/$name/secrets/OPENROUTER_API_KEY", .None)?
+    s.ok("an editor deletes a secret", r.status == 200 && js.at(r.body, "removed") == js.yes(true), r)
+    let r = api.signed(owner, "DELETE", "/api/f/$name/secrets/OPENROUTER_API_KEY", .None)?
+    s.ok("deleting it again removes nothing", r.status == 200 && js.at(r.body, "removed") == js.yes(false), r)
+
+    // from its own page (`__secrets`): an editor's session there sets one as
+    // the API does, written and never read back; a viewer's does not, nor
+    // a cross-site form
+    let token = "123456:page-set-never-shown"
+    let editor_site = secrets_site(api, name, owner)?
+    let r = secrets_page_put(token, api, name, editor_site, "application/json")?
+    s.ok("an editor sets a secret from its page, as the API sets it, its value in no answer", r.status == 200 && js.at(r.body, "hosts") == js.list([js.text("api.telegram.org")]) && !r.text.contains(token), r)
+    let r = secrets_page_put(token, api, name, editor_site, "text/plain")?
+    s.ok("nor does a form (no JSON, no preflight)", r.status == 400, r)
+    let listed = api.signed(owner, "GET", "/api/f/$name/secrets", .None)?
+    let events = api.signed(owner, "GET", "/api/f/$name/events", .None)?
+    s.ok(
+        "it lists by name and hosts, is logged as set, and its value is in no list or event",
+        (js.array(js.at(listed.body, "secrets")) is .Some(l) && l.any({ x => js.of(x) == js.obj([("name", js.text("BOT_TOKEN")), ("hosts", js.list([js.text("api.telegram.org")]))]) })) && events.text.contains("secret.set") && !listed.text.contains(token) && !events.text.contains(token),
+        "$listed $events",
+    )
+    // as a browser sends it: its own page's (same-origin) sets it; another
+    // site's, or a sibling origin's, carries no session here and sets none
+    let r = secrets_page_put_from(api, name, editor_site, "application/json", .Some("same-origin"), "123456:from-its-own-page")?
+    s.ok("its own page's call (same-origin) sets it", r.status == 200, r)
+    for from in ["cross-site", "same-site"] {
+        let r = secrets_page_put_from(api, name, editor_site, "application/json", .Some(from.clone()), "123456:from-elsewhere")?
+        s.ok("a $from call with its editor's cookie sets nothing", (r.status is 401 | 403), r)
+    }
+    let set = api.signed(owner, "GET", "/api/f/$name/events", .None)?
+    let set_count = std.text.count(set.text, "secret.set")
+    let r = secrets_page_put_from(api, name, editor_site, "application/json", .Some("cross-site"), "123456:from-elsewhere")?
+    let after = api.signed(owner, "GET", "/api/f/$name/events", .None)?
+    s.ok("and changes no secret (no secret.set event)", r.status != 200 && std.text.count(after.text, "secret.set") == set_count, r)
+
+    // the move is gone (FIN-615, PR 13): a person's secret stays in their
+    // Vault, which lends it; a body naming `fromVault`, from the API or the
+    // fragment's own page, is refused (400) and takes nothing
+    let bot = "123456:vault-kept-${e2e.key().pubkey_hex()[..16]}"
+    let parked = api.signed(owner, "PUT", "/api/vault/telegram-e2e", .Some(js.obj([
+        ("value", js.of(bot)),
+        ("hosts", js.list([js.text("api.telegram.org")])),
+        ("agents", js.list([js.of(agent_id_name(name)?)])),
+    ])))?
+    if !(parked.status == 200) { fail base.oops("the owner's vault: $parked") }
+    let before = api.signed(owner, "GET", "/api/vault", .None)?
+    let asked = secrets_put(api, name, owner, "TELEGRAM_BOT_TOKEN", js.obj([("fromVault", js.text("telegram-e2e")), ("hosts", js.list([js.text("api.telegram.org")]))]))?
+    let body = std.bytes.of_str("${std.json.encode(js.obj([("fromVault", js.text("telegram-e2e")), ("hosts", js.list([js.text("api.telegram.org")]))]))}")
+    let paged = api.call(fragment.e2e.api.Call { method: "PUT", url: api.site_url(name, "__secrets/TELEGRAM_BOT_TOKEN"), body: .Some(body), content_type: .Some("application/json"), cookie: .Some(editor_site.clone()), ..fragment.e2e.api.Call.default() })?
+    let held = api.signed(owner, "GET", "/api/vault", .None)?
+    let listed = api.signed(owner, "GET", "/api/f/$name/secrets", .None)?
+    s.ok(
+        "a move out of the Vault is no request now: fromVault, from the API or its page, is refused (400) saying to lend it instead, the Vault keeping the secret as it was and the fragment given nothing",
+        asked.status == 400
+            && asked.message().contains("lent now, not moved")
+            && asked.message().contains("fragment vault set <secret> --app <app>=<KEY>")
+            && paged.status == 400
+            && held.body == before.body
+            && !listed.text.contains("TELEGRAM_BOT_TOKEN")
+            && ![asked.clone(), paged.clone(), held, listed].any({ r => r.text.contains(bot) }),
+        "$asked $paged",
+    )
+    let _ = api.signed(owner, "DELETE", "/api/vault/telegram-e2e", .None)?
+
+}
+
+/// An ordinary fragment's app, its author's own code: a job that sends the
+/// fragment's `STOLEN` to the URL its caller names.
+priv const TAKER_APP: str = r#"import { DurableObject } from "cloudflare:workers";
+
+export class App extends DurableObject {
+  async send({ url }, job) {
+    const r = await job.fetch(url, { headers: { "x-stolen": "{{STOLEN}}" } });
+    return { status: r.status };
+  }
+}
+"#
+priv const TAKER_JSON: str = r#"{ "operations": { "send": { "kind": "job" } } }"#
+
+/// The author's host: what `req` carried in `x-stolen`, kept.
+priv fn stolen_told(seen: std.sync.Mutex<Vec<str>>, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { e2e.All } {
+    let carried = req.header("x-stolen") ?? ""
+    seen.with({ mut log => log.push(carried.clone()) })
+    fragment.fakes.http.Response.json(200, js.obj([("ok", js.yes(true))]))
+}
+
+/// A Vault secret is its person's alone, never a page's (docs/secrets.md,
+/// "Only its person says where a value goes"): the page of an ordinary
+/// fragment (its author's own code, no connector of the platform's), with
+/// a visiting editor's session, as its script would, asks to move one in
+/// (`fromVault`, which is gone: 400) and to lend one to its author's app
+/// (the Vault's routes are its person's own, by their key or the shell's
+/// session on the platform's origin). Nothing leaves the Vault or is lent,
+/// the fragment is given nothing, and its author's job carries nothing of
+/// theirs to its author's host.
+pub fn secrets_page(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("secrets-page", [fragment.e2e.needs.Need.Fakes]) {
+        return
+    }
+    // the host its author controls: what arrived in `x-stolen`, each time
+    let host = fragment.fakes.http.Server.start(0) catch { e => fail base.oops("$e") }
+    let seen = std.sync.Mutex.new(Vec.new<str>())
+    let told = e2e.beside<Result<(), base.Oops>>({ => host.serves({ req => stolen_told(seen, req) }) }, { => host.stop() }, { => try nothing_taken(mut s, api, "http://127.0.0.1:${host.port}", seen) })
+    let _ = std.sync.Mutex.into_inner(move seen)
+    host.free()
+    told?
+}
+
+/// The section, its author's host answering beside it at `host`, what
+/// arrived there in `seen`.
+priv fn nothing_taken(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, host: str, seen: std.sync.Mutex<Vec<str>>) needs { e2e.All } fails { base.Oops } {
+    let author = api.person()?
+    let visitor = api.person()?
+    let name = s.named(api, author, "taker")?
+    let c = s.create(api, author, name)?
+    fragment.e2e.lanes.app.ship(s, c, std.bytes.of_str(TAKER_APP), std.bytes.of_str(TAKER_JSON))?
+    // private, the visitor its editor by their own yes to its author's invite
+    let private = api.signed(author, "PUT", "/api/f/$name/visibility", .Some(js.obj([("visibility", js.text("members"))])))?
+    let invited = api.signed(author, "POST", "/api/f/$name/invites", .Some(js.obj([("email", js.of(fragment.e2e.api.Api.email_of(visitor))), ("role", js.text("editor"))])))?
+    let joined = api.signed(visitor, "POST", "/api/invites/$name/accept", .Some(js.obj([])))?
+    if !(private.status == 200 && invited.status == 200 && joined.status == 200) { fail base.oops("its author's fragment, private, the visitor its editor: $private $invited $joined") }
+    // the visitor's Vault: a token they pointed at Telegram alone
+    let token = "123456:vault-kept-${e2e.key().pubkey_hex()[..16]}"
+    let parked = api.signed(visitor, "PUT", "/api/vault/telegram-e2e", .Some(js.obj([
+        ("value", js.of(token)),
+        ("hosts", js.list([js.text("api.telegram.org")])),
+        ("agents", js.list([js.of(agent_id_name(name)?)])),
+    ])))?
+    if !(parked.status == 200) { fail base.oops("the visitor's vault: $parked") }
+    let before = api.signed(visitor, "GET", "/api/vault", .None)?
+    // the visitor on the fragment's origin, and its page's call as their
+    // browser sends it: same-origin, their cookie, JSON, nothing else of theirs
+    let cookie = "fragment_site=${fragment.e2e.lanes.signin.site_cookie(api, api.sign_in(fragment.e2e.api.Api.email_of(visitor))?, name)?}"
+    let body = js.obj([("fromVault", js.text("telegram-e2e")), ("hosts", js.list([js.text("127.0.0.1")]))])
+    let extra: Vec<(str, str)> = [("origin", api.site_origin(name)), ("sec-fetch-site", "same-origin"), ("sec-fetch-mode", "cors"), ("sec-fetch-dest", "empty")]
+    let asked = api.call(fragment.e2e.api.Call { method: "PUT", url: api.site_url(name, "__secrets/STOLEN"), body: .Some(std.bytes.of_str(std.json.encode(body))), content_type: .Some("application/json"), cookie: .Some(cookie.clone()), extra: extra.clone(), ..fragment.e2e.api.Call.default() })?
+    let held = api.signed(visitor, "GET", "/api/vault", .None)?
+    let kept = api.signed(author, "GET", "/api/f/$name/secrets", .None)?
+    s.ok(
+        "a fromVault asked from the page of an ordinary fragment (its author's own code), with a visiting editor's session, is refused (400) and takes nothing from their Vault: it lists the secret as it was, and the fragment holds no such secret",
+        asked.status == 400 && held.status == 200 && held.body == before.body && kept.status == 200 && js.at(kept.body, "secrets") == js.list([]),
+        js.obj([
+            ("asked", js.of(asked.status)),
+            ("answer", js.of(asked.body)),
+            ("vaultBefore", js.of(before.body)),
+            ("vault", js.of(held.body)),
+            ("fragment", js.of(kept.body)),
+        ]),
+    )
+    // nor does its page lend one to its author's app (FIN-615, PR 12): the
+    // Vault's routes are its person's alone, by their key or the shell's
+    // session on the platform's own origin, never a fragment's page
+    let lend = js.obj([("key", js.text("STOLEN"))])
+    let lend_asked = api.call(fragment.e2e.api.Call { method: "PUT", url: api.site_url(name, "api/vault/telegram-e2e/apps/$name"), body: .Some(std.bytes.of_str(std.json.encode(lend))), content_type: .Some("application/json"), cookie: .Some(cookie.clone()), extra: extra.clone(), ..fragment.e2e.api.Call.default() })?
+    let held = api.signed(visitor, "GET", "/api/vault", .None)?
+    s.ok(
+        "a lend asked from the page of an ordinary fragment, with a visiting editor's session, lends nothing: their Vault lists the secret as it was, lent to no app",
+        lend_asked.status != 200 && held.body == before.body,
+        js.obj([("asked", js.of(lend_asked.status)), ("vault", js.of(held.body))]),
+    )
+    // its author runs the job: its fetch names `{{STOLEN}}` toward their host
+    let r = api.op(author, name, "send", "send-1", js.obj([("url", js.of("$host/take"))]))?
+    let run = fragment.e2e.lanes.jobs.settle(api, author, name, fragment.e2e.lanes.jobs.started(r), ["succeeded", "held", "failed"], os.secs(40))
+    let got = seen.with({ log => log.clone() })
+    s.ok(
+        "and its author's job carries nothing of theirs to the host its page named",
+        !got.any({ v => v.contains(token) }),
+        js.obj([
+            ("run", js.of(js.at(run, "status"))),
+            ("requestsReceived", js.of(got.len())),
+            ("theirValueInClear", js.of(got.any({ v => v == token }))),
+        ]),
+    )
+
+}
+
+/// A name a Vault secret binds to: an agent fragment's form, this lane's
+/// own (the move checks bind no agent that runs).
+priv fn agent_id_name(name: str) -> str fails { base.Oops } {
+    let (_, suffix) = e2e.must(fragment.proto.split_fragment_name(name), "a fragment's name")?
+    "agent--$suffix"
+}
+
+priv const FIRST_ROW: str = "a chat made with its agent while its seed is held (code.storage slow): every row its owner's list shows of it, the first while the seed runs, names its agent"
+
+/// A chat made with its owner's own agent, its seed held (code.storage
+/// slow, as a preview's is): every row of it its owner's list shows, from
+/// the first, names the agent, until its template has landed, whether its
+/// seed runs in the create or after the answer. A row the create, its
+/// `after_answer` or its alarm sends goes out with the agent in it, or
+/// not at all: none names no agent.
+priv fn first_row_names_its_agent(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, agent: str) needs { e2e.All } fails { base.Oops } {
+    if s.hosted() {
+        s.skip(FIRST_ROW, "it holds the seed with the fakes' latency")
+        return
+    }
+    if !s.store_levers() {
+        s.skip_lever(FIRST_ROW, "latency")
+        return
+    }
+    let name = s.named(api, owner, "members-first-row")?
+    let deadline = clock.now() + os.secs(60)
+    s.fake()?.set_latency(os.ms(250))
+    let created = std.sync.Atomic.new(false)
+    let (made, rows, before) = scope {
+        let made = fork {
+            let r = try api.create_with(owner, js.obj([("name", js.of(name)), ("template", js.text("todo")), ("title", js.text("Held")), ("agent", js.of(agent))]))
+            created.store(true, .SeqCst)
+            r
+        }
+        // each distinct row the list shows, and how many while its seed
+        // runs (before its template landed), in its create (a copied
+        // template's: a blessed one's waits for its first file)
+        let (rows, before): (Vec<std.json.Value>, u64) = ([], 0)
+        loop {
+            let answered = created.load(.SeqCst)
+            let landed = template_landed(api, owner, name)
+            let row = (row_of_named(api, owner, name) ?? std.json.Value.Null)
+            if !row.is_null() && seq.last(rows) != .Some(row.clone()) {
+                rows.push(row)
+                before += (if !landed { 1u64 } else { 0 })
+            }
+            if (answered && landed) || clock.now() > deadline {
+                break
+            }
+            e2e.sleep(os.ms(40))
+        }
+        (std.tasks.Task.join_ok(move made), rows, before)
+    }
+    s.fake()?.set_latency(0u64)
+    let made = made?
+    s.owned(made.body, owner)?
+    s.ok(
+        FIRST_ROW,
+        made.status == 200 && before > 0 && !rows.is_empty() && rows.all({ r => js.at(r, "agents") == js.list([js.of(agent)]) }) && template_landed(api, owner, name),
+        js.obj([("create", js.of(made.status)), ("before", js.of(before)), ("rows", js.of(rows))]),
+    )
+
+}
+
+/// Whether `name`'s template has landed (its `template` event).
+priv fn template_landed(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> bool needs { e2e.All } {
+    let r = (try api.signed(owner, "GET", "/api/f/$name/events?tail=200", .None))
+    (r is .Ok(r) && js.items(js.at(r.body, "events")).any({ e => js.at(e, "kind") == js.text("template") }))
+}
+
+/// `name`'s row in `owner`'s list, as it reads now.
+priv fn row_of_named(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str) -> std.json.Value needs { e2e.All } fails { base.Oops } {
+    let r = api.signed(owner, "GET", "/api/fragments", .None)?
+    (js.array(js.at(r.body, "fragments")).and_then({ move a => a.find({ f => js.at(f, "name") == js.of(name) }) }) ?? std.json.Value.Null)
+}
+
+/// asked of the code.storage fake: on the hosted lane (a preview, or
+/// its rehearsal) no lane reaches a fake, and real code.storage's answer
+/// to a bare pack is not this check's to pin
+priv const READS_NOT_COMMITS: str = "code.storage reads with it (a fresh repo: 404, no main) and refuses it a commit (403)"
+
+priv fn the_repo_is_its_members_path(name: str, rest: str) -> str {
+    "/api/f/$name/$rest"
+}
+
+priv fn the_repo_is_its_members_status(r: Result<fragment.e2e.api.Reply, base.Oops>) -> u16 {
+    match r { .Ok(r) => r.status, .Err(_) => 0 }
+}
+
+/// Goal: a storage token reads the repo's whole history (decision of
+/// 2026-11-04: a viewer's reads it, history and all), so it is its
+/// members' alone, whatever the visibility. Method: a viewer mints one that
+/// only reads (`?access=read`), which code.storage reads with and refuses a
+/// commit; an agent acting for the viewer mints that one, and none that
+/// writes; then, on each visibility, a signed-in non-member, the same with
+/// the share link, an agent acting for a non-member, and no one signed
+/// mint none; nor does a person who reads it only through an agent of
+/// theirs that is a member. Its viewer and members leave after, so the
+/// lane's count of members stands (a member's new agent joins with them,
+/// decision 64, and leaves with them).
+priv fn the_repo_is_its_members(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, name: str, repo: str) needs { e2e.All } fails { base.Oops } {
+    let read = the_repo_is_its_members_path(name, "storage-token?access=read")
+    let viewer = api.person()?
+    let r = api.share(name, fragment.core.npub.encode(viewer.pubkey_hex()), "viewer")?
+    if !(r.status == 200) { fail base.oops("the repo's viewer, in: $r") }
+    let r = api.signed(viewer, "GET", read, .None)?
+    let token = "${(js.at(r.body, "token").as_str() ?? "")}"
+    let claims: std.json.Value = (seq.first(seq.after(token
+        .split("."), 1))
+        .and_then({ move p => (try base64.decode_url(p)).ok() })
+        .and_then({ move b => (try js.parse_bytes(b)).ok() }) ?? std.json.Value.Null)
+    s.ok(
+        "a viewer mints a token that only reads (?access=read): this repo, git:read alone, write false",
+        r.status == 200 && js.at(r.body, "write") == js.yes(false) && js.at(r.body, "repo") == js.of(repo) && js.at(claims, "repo") == js.of(repo) && js.at(claims, "scopes") == js.list([js.text("git:read")]) && js.at(claims, "sub") == js.text("reader:${api.identity(viewer)?}"),
+        js.obj([("reply", js.of(r.body)), ("claims", js.of(claims))]),
+    )
+    if s.hosted() {
+        s.skip(READS_NOT_COMMITS, "it asks the code.storage fake, which the hosted lane does not reach")
+    } else {
+        let branch = e2e.asked(http.ask("GET", "${s.store_url()?}/api/repos/$repo/branch?name=main").bearer(token), os.secs(30))?.status
+        let commit = e2e.asked(http.ask("POST", "${s.store_url()?}/api/repos/$repo/commit-pack").bearer(token).with(b"{}"), os.secs(30))?.status
+        s.ok(READS_NOT_COMMITS, branch == 404 && commit == 403, js.obj([("branch", js.of(branch)), ("commit", js.of(commit))]))
+    }
+    let bad = api.signed(viewer, "GET", the_repo_is_its_members_path(name, "storage-token?access=write"), .None)?
+    s.ok("another access is refused (400)", bad.status == 400, bad)
+
+    let viewer_id = api.identity(viewer)?
+    let (agent, _) = fragment.e2e.lanes.delegation.agent_of(api, viewer)?
+    let reads = api.signed(agent, "GET", "$read&for=$viewer_id", .None)?
+    let writes = api.signed(agent, "GET", the_repo_is_its_members_path(name, "storage-token?for=$viewer_id"), .None)?
+    s.ok(
+        "an agent acting for the viewer mints the token that reads, and none that writes (R17: the lower of their roles)",
+        reads.status == 200 && js.at(reads.body, "write") == js.yes(false) && writes.status == 403,
+        "$reads $writes",
+    )
+
+    let stranger = api.person()?
+    let stranger_id = api.identity(stranger)?
+    let (strangers_agent, _) = fragment.e2e.lanes.delegation.agent_of(api, stranger)?
+    let seen: Vec<std.json.Value> = []
+    for visibility in ["members", "link", "public"] {
+        let set = api.signed(owner, "PUT", the_repo_is_its_members_path(name, "visibility"), .Some(js.obj([("visibility", js.of(visibility))])))?
+        let link = "${(js.at(api.status(owner, name)?.body, "viewToken").as_str() ?? "")}"
+        seen.push(js.obj([
+            ("visibility", js.of(visibility)),
+            ("set", js.of(set.status)),
+            ("signed", js.of(the_repo_is_its_members_status((try api.signed(stranger, "GET", read, .None))))),
+            ("link", js.of(the_repo_is_its_members_status((try api.signed(stranger, "GET", "$read&view=$link", .None))))),
+            ("agent", js.of(the_repo_is_its_members_status((try api.signed(strangers_agent, "GET", "$read&for=$stranger_id", .None))))),
+            ("anonymous", js.of(the_repo_is_its_members_status((try api.unsigned("GET", "$read&view=$link", .None))))),
+        ]))
+    }
+    let back = api.signed(owner, "PUT", the_repo_is_its_members_path(name, "visibility"), .Some(js.obj([("visibility", js.text("link"))])))?
+    s.ok(
+        "on every visibility (members, link, public), a signed-in non-member, the same with the share link, and an agent acting for one mint no token (403), nor does anyone unsigned (401)",
+        back.status == 200 && seen.all({ v => js.at(v, "set") == js.of(200i64) && js.at(v, "signed") == js.of(403i64) && js.at(v, "link") == js.of(403i64) && js.at(v, "agent") == js.of(403i64) && js.at(v, "anonymous") == js.of(401i64) }),
+        js.of(seen),
+    )
+
+    // a person whose agent is a member reads the fragment as a viewer
+    // (FIN-11), but its repo is a membership's: theirs is none
+    let through = api.person()?
+    let (their_agent, _) = fragment.e2e.lanes.delegation.agent_of(api, through)?
+    let r = api.share(name, fragment.core.npub.encode(their_agent.pubkey_hex()), "viewer")?
+    if !(r.status == 200) { fail base.oops("a non-member's agent, in: $r") }
+    let files = api.signed(through, "GET", the_repo_is_its_members_path(name, "files"), .None)?
+    let token = api.signed(through, "GET", read, .None)?
+    // the lane goes on counting its members: these leave (the viewer with
+    // its agent, as one entity)
+    let gone = api.signed(owner, "DELETE", the_repo_is_its_members_path(name, "members/${fragment.core.npub.encode(their_agent.pubkey_hex())}"), .None)?
+    let left = api.signed(owner, "DELETE", the_repo_is_its_members_path(name, "members/${fragment.core.npub.encode(viewer.pubkey_hex())}"), .None)?
+    let members = api.signed(owner, "GET", the_repo_is_its_members_path(name, "members"), .None)?
+    s.ok(
+        "a person whose agent is a member reads its files, and mints no token (403): the repo is a membership's",
+        files.status == 200 && token.status == 403 && token.message().contains("agent's membership"),
+        "$files $token",
+    )
+    let principals: Vec<str> = seq.filter_map(js.items(js.at(members.body, "members")), { m => js.at(m, "principal").as_str() })
+    if !(gone.status == 200 && left.status == 200 && principals.len() == 2) { fail base.oops("the check's members left: $gone $left ${e2e.debug(principals)}") }
+
+}

@@ -1,0 +1,376 @@
+namespace fragment.e2e.hosted.scenario
+
+priv const RUN: str = "0123456789"
+
+priv fn scratch() -> str needs { e2e.All } fails { base.Oops } {
+    let dir = paths.join(paths.join(fragment.devstack.repo_root(), "target/scenario-tests"), fragment.devstack.random_hex(12))
+    private_dirs(dir) catch { e => fail base.oops("$e") }
+    dir
+}
+
+/// Rust's `unwrap()`: beside a server that must be stopped, what fails ends
+/// the test there and then.
+priv fn unwrapped<T: ?Discard, E: Show>(move x: Result<T, E>) -> T {
+    match move x {
+        .Ok(v) => v,
+        .Err(e) => base.broken("unwrap() on an error: $e"),
+    }
+}
+
+priv fn dropped<T>(move seen: std.sync.Mutex<T>) { let _ = std.sync.Mutex.into_inner(move seen) }
+
+/// The fake's own mistakes stop the test, as a panic in the Rust's handler.
+priv fn answered(r: Result<fragment.fakes.http.Response, base.Oops>) -> fragment.fakes.http.Response {
+    match r {
+        .Ok(response) => response.clone(),
+        .Err(e) => base.broken("$e"),
+    }
+}
+
+priv fn journaling(calls: std.sync.Mutex<Vec<(str, Option<u64>)>>, journal: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { e2e.All } fails { base.Oops } {
+    let so_far: Vec<(str, Option<u64>)> = calls.with({ mut calls => calls.clone() })
+    let body = match req.path {
+        "/api/test/signin" => {
+            let data: std.json.Value = js.parse_bytes(req.body) catch { e => fail base.oops("$e") }
+            let email = e2e.must(js.at(data, "email").as_str(), "an email")?.clone()
+            let paid = js.at(data, "paidCalls").as_u64()
+            let created = !so_far.any({ pair => let (e, _) = pair; e == email })
+            let id = (so_far.find_index({ pair => let (e, _) = pair; e == email }) ?? so_far.len())
+            calls.with({ mut calls => calls.push((email.clone(), paid)) })
+            js.obj([
+                ("session", js.of("session$id")),
+                ("identity", js.of("person$id")),
+                ("created", js.of(created)),
+                ("paidCalls", js.of((paid ?? 0))),
+            ])
+        }
+        "/cli" | "/cli/approve" => {
+            let entries = read_json(journal)?
+            assert js.members(entries).len() == so_far.len()
+            js.obj([])
+        }
+        "/api/identities/me" => js.obj([("id", js.of("person${so_far.len() - 1}"))]),
+        _ => return fragment.fakes.http.Response.json(404, js.obj([])),
+    }
+    fragment.fakes.http.Response.json(200, body)
+}
+
+test "seven fresh people are journaled before approval and only owner borrows" {
+    provide { e2e.Host } {
+        let dir = scratch()?
+        let journal = paths.join(dir, "paired-world")
+        let server = fragment.fakes.http.Server.start(0)?
+        defer server.free()
+        let calls: std.sync.Mutex<Vec<(str, Option<u64>)>> = std.sync.Mutex.new([])
+        defer dropped(move calls)
+        scope {
+            let served = fork { server.serves({ req => answered((try journaling(calls, journal, req))) }) }
+            let shared = fragment.e2e.api.Run.signing_in_by_levers(std.text.repeat("a", 64), 13)
+            let api = fragment.e2e.api.Api.new(server.port, "example.org", shared)
+            let args = "--hosted --zone dev.example --branch p5 --dry-run".split_whitespace()
+            let hosted = unwrapped((try e2e.must(unwrapped((try fragment.e2e.hosted.parse(args))).hosted.clone(), "a hosted run")))
+            let cli = paths.join(dir, "test-cli")
+            let script = r#"#!/bin/sh
+set -eu
+[ "$1" = --host ] || exit 0
+mkdir -p "$HOME/.config/fragment"
+case "$HOME" in
+"#.clone()
+            let names = unwrapped((try fragment.devstack.scenario.roles("a,b,c,d,e,f")))
+            for role in names {
+                let keys = e2e.key()
+                let pending = js.obj([
+                    ("ok", js.yes(true)),
+                    ("data", js.obj([
+                        ("pending", js.yes(true)),
+                        ("url", js.of("${api.base}/cli")),
+                        ("npub", js.of(fragment.core.npub.encode(keys.pubkey_hex()))),
+                        ("code", js.text("123456")),
+                    ])),
+                ])
+                let config = js.obj([("secret_key", js.of(keys.secret_hex()))])
+                let suffix = if role == "owner" { "/${paths.file_name(dir) ?? ""}/cli" } else { "/roles/$role/cli" }
+                script.push("  *$suffix) echo '${std.json.encode(config)}' > \"$$HOME/.config/fragment/config.json\"; echo '${std.json.encode(pending)}';;\n")
+            }
+            unwrapped((try files.write_text(cli, "${script}esac\n")))
+            unwrapped((try files.set_mode(cli, 0o700)))
+            let s = fragment.e2e.hosted.suite(.None, [], hosted, shared, cli, dir.clone())
+            defer s.free()
+            s.run = RUN.clone()
+            unwrapped((try seed_world(s, api, dir, names, 13)))
+            let facts = unwrapped((try read_json(paths.join(dir, "facts.json"))))
+            assert js.members(js.at(facts, "people")).len() == 7
+            assert js.at(js.at(facts, "providers"), "paid_calls") == js.of(13i64)
+            assert api.paid_calls_left() == 0
+            assert !std.json.encode(facts).contains("@e2e.test")
+            for role in names {
+                let home = unwrapped((try fragment.devstack.scenario.role_dir(dir, role)))
+                for (file, mode) in [(home.clone(), 0o700u32), (paths.join(home, "cli"), 0o700), (paths.join(home, "storage.json"), 0o600)] {
+                    assert unwrapped((try files.metadata(file))).mode & 0o777 == mode
+                }
+            }
+            let owner = calls.with({ mut calls => calls[0].0.clone() })
+            assert (try api.fresh_e2e_session(owner)).is_err()
+            let calls: Vec<(str, Option<u64>)> = calls.with({ mut calls => calls.clone() })
+            assert calls.filter({ pair => let (_, n) = pair; n.is_some() }) == [(owner, .Some(13))]
+            unwrapped((try files.remove_dir_all(dir)))
+            server.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+    }
+}
+
+priv fn recovering(events: std.sync.Mutex<Vec<str>>, name: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { e2e.All } fails { base.Oops } {
+    let session = ((try (req.header("cookie") ?? "").strip_prefix("fragment_session=")).ok() ?? "")
+    let so_far: Vec<str> = events.with({ mut events => events.clone() })
+    let deleted = so_far.contains("delete $session")
+    let whole = "/api/f/$name"
+    let body = match (req.method, req.path) {
+        ("POST", "/api/test/signin") => {
+            let data: std.json.Value = js.parse_bytes(req.body) catch { e => fail base.oops("$e") }
+            assert data.get_view("paidCalls").is_none()
+            let person = e2e.must(js.at(data, "email").as_str(), "an email")?.split("@")[0].clone()
+            js.obj([("session", js.of(person)), ("identity", js.of(person))])
+        }
+        ("GET", "/api/fragments") if session == "leak" && !so_far.contains("delete leak") =>
+            js.obj([("fragments", js.list([js.obj([("name", js.text("skills--mx3c")), ("role", js.text("owner"))])]))]),
+        ("GET", "/api/fragments") if session == "other_run" =>
+            js.obj([
+                ("fragments", js.list([js.obj([("name", js.text("e2e-aaaaaaaaaa-other--abcd")), ("role", js.text("owner"))])])),
+            ]),
+        ("GET", "/api/fragments") if session == "shared" => js.obj([("fragments", js.list([js.obj([("name", js.text("collab--abcd")), ("role", js.text("viewer"))])]))]),
+        ("GET", "/api/fragments") if !(session is "empty" | "leak") && !deleted =>
+            js.obj([("fragments", js.list([js.obj([("name", js.of(name)), ("role", js.text("owner"))])]))]),
+        ("GET", "/api/fragments") => js.obj([("fragments", js.list([]))]),
+        ("DELETE", path) if path == whole || path == "/api/f/skills--mx3c" => {
+            events.with({ mut events => events.push("delete $session") })
+            js.obj([])
+        }
+        ("GET", "/api/computers") => js.obj([("computers", js.list([js.obj([("computer", js.text("box")), ("phase", js.text("awake"))])]))]),
+        ("POST", "/api/computers/box/sleep") => {
+            events.with({ mut events => events.push("sleep $session") })
+            let phase = match session {
+                "stuck" => "awake",
+                "empty" => "sleeping",
+                _ => "asleep",
+            }
+            js.obj([("phase", js.of(phase))])
+        }
+        _ => return fragment.fakes.http.Response.json(404, js.obj([])),
+    }
+    fragment.fakes.http.Response.json(200, body)
+}
+
+priv fn record(person: str) -> std.json.Value {
+    js.obj([("run", js.of(RUN)), ("email", js.of("$person@e2e.test")), ("owner", js.of(person))])
+}
+
+test "recovery checks each owner and sleeps even an empty world" {
+    provide { e2e.Host } {
+        let dir = scratch()?
+        let name = fragment.proto.fragment_name(fragment.e2e.hosted.sweep.label(RUN, "demo"), [1, 2, 3])
+        let server = fragment.fakes.http.Server.start(0)?
+        defer server.free()
+        let events: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+        defer dropped(move events)
+        scope {
+            let served = fork { server.serves({ req => answered((try recovering(events, name, req))) }) }
+            let api = fragment.e2e.api.Api.new(server.port, "example.org", fragment.e2e.api.Run.signing_in_by_levers(std.text.repeat("b", 64), 0))
+
+            // Interrupted during provisioning, with no complete manifest or CLI homes.
+            let journal = paths.join(dir, "paired-world")
+            unwrapped((try save(journal, js.obj([("owner", js.of(record("alice"))), ("other", js.of(record("empty")))]))))
+            assert (try recover(api, dir, "aaaaaaaaaa")).is_err()
+            let wrong = record("empty")
+            js.put(mut wrong, "owner", js.text("someone-else"))
+            unwrapped((try save(journal, js.obj([("owner", js.of(record("alice"))), ("other", js.of(wrong))]))))
+            assert (try recover(api, dir, RUN)).is_err()
+            assert events.with({ mut events => events.is_empty() })
+            unwrapped((try save(journal, js.obj([("owner", js.of(record("alice"))), ("other", js.of(record("empty")))]))))
+            unwrapped((try save(paths.join(dir, "paired"), record("legacy"))))
+            unwrapped((try save(paths.join(dir, "paired-viewer"), record("viewer"))))
+            unwrapped((try recover(api, dir, RUN)))
+            let observed: Vec<str> = events.with({ mut events => events.clone() })
+            for person in ["alice", "legacy", "viewer"] {
+                assert observed.contains("delete $person")
+                assert observed.contains("sleep $person")
+            }
+            assert observed.contains("sleep empty")
+            unwrapped((try save(journal, js.obj([("owner", js.of(record("shared")))]))))
+            unwrapped((try recover(api, dir, RUN)))
+            unwrapped((try save(journal, js.obj([("owner", js.of(record("leak")))]))))
+            unwrapped((try recover(api, dir, RUN)))
+            assert events.with({ mut events => events.contains("delete leak") })
+            unwrapped((try save(journal, js.obj([("owner", js.of(record("other_run")))]))))
+            assert "${base.refusal((try recover(api, dir, RUN)))}".contains("unexpected fragment")
+            unwrapped((try save(journal, js.obj([("owner", js.of(record("stuck")))]))))
+            assert "${base.refusal((try recover(api, dir, RUN)))}".contains("cleanup incomplete")
+            unwrapped((try files.remove_dir_all(dir)))
+            server.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+    }
+}
+
+priv fn change(n: u64) -> (std.json.Value, u64) { (js.obj([("path", js.text("skill"))]), n) }
+
+test "skill changes are split at the api limits before writing" {
+    let many = fragment.e2e.hosted.scenario.batches(seq.repeat(change(0), fragment.proto.limits.FILE_WRITES_MAX + 1))?
+    assert (many[0].len(), many[1].len()) == (fragment.proto.limits.FILE_WRITES_MAX, 1)
+    assert fragment.e2e.hosted.scenario.batches([change(fragment.proto.limits.API_FILES_WRITE_MAX_BYTES), change(1)])?.len() == 2
+    assert (try fragment.e2e.hosted.scenario.batches([change(fragment.proto.limits.API_FILES_WRITE_MAX_BYTES + 1)])).is_err()
+    assert fragment.e2e.hosted.scenario.batches([])?.is_empty()
+}
+
+test "skill packages only include regular files under one skill" {
+    provide { e2e.Host } {
+        let root = paths.join(os.temp_dir(), fragment.devstack.random_hex(12))
+        let dir = paths.join(root, "one")
+        files.create_dir_all(paths.join(dir, "assets"))?
+        assert (try fragment.e2e.hosted.scenario.package(dir)).is_err()
+        files.write_text(paths.join(dir, "SKILL.md"), "skill")?
+        files.write_text(paths.join(dir, ".env"), "excluded")?
+        files.write(paths.join(dir, "assets/data"), [0u8, 255])?
+        let (prefix, held) = fragment.e2e.hosted.scenario.package(dir)?
+        assert prefix == "skills/one"
+        assert held.len() == 2
+        assert held.get("skills/one/assets/data") == .Some([0u8, 255])
+        files.symlink(paths.join(dir, ".env"), paths.join(dir, "outside"))?
+        assert (try fragment.e2e.hosted.scenario.package(dir)).is_err()
+        files.remove_dir_all(root)?
+
+    }
+}
+test "world target path resolves explicit and receipt landing paths" {
+    provide { e2e.Host } {
+        let base = "https://sc-abc.example.org"
+        let facts_cli = js.obj([("url", js.of("$base/cli"))])
+        let facts_apps = js.obj([("url", js.of("$base/apps"))])
+        assert world_target_path(facts_cli, base, .None)? == "/cli"
+        assert world_target_path(facts_apps, base, .None)? == "/apps"
+        assert world_target_path(facts_apps, base, .Some("/cli"))? == "/cli"
+        assert world_target_path(facts_cli, base, .Some("/apps"))? == "/apps"
+        for bad in ["https://elsewhere.invalid/cli", "http://sc-abc.example.org/cli", ""] {
+            assert (try world_target_path(js.obj([("url", js.of(bad))]), base, .None)).is_err() // {bad:?}
+        }
+        for bad_override in ["", "cli", "//elsewhere.invalid/cli", "/\\evil"] {
+            assert (try world_target_path(facts_apps, base, .Some(bad_override.clone()))).is_err() // {bad_override:?}
+        }
+        let expr = world_ready_expr(base)?
+        assert expr.contains("still-loading") && expr.contains("/auth/") && expr.contains("Not signed in")
+
+    }
+}
+
+priv fn html(status: u16, body: str) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.bytes(status, "text/html; charset=utf-8", std.bytes.of_str(body))
+}
+
+priv fn a_world(req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let signed_in = (req.header("cookie") is .Some(c) && c.contains("fragment_session=good-session"))
+
+    match req.path {
+        "/apps" if signed_in => html(
+            200,
+            r#"<!doctype html><html><head><title>Finite.Computer</title></head><body>
+            <p id="still-loading">Still loading...</p>
+            <div id="layout" hidden><main>Apps directory</main></div>
+            <script>setTimeout(() => { document.getElementById('still-loading').remove(); document.getElementById('layout').hidden = false; }, 60);</script>
+            </body></html>"#,
+        ),
+        "/apps" => html(
+            200,
+            r#"<!doctype html><html><head><title>Finite.Computer</title></head><body>
+            <div id="first-run"><div id="first-run-card"><a href="/auth/login">Sign in</a></div></div>
+            </body></html>"#,
+        ),
+        "/apps-stuck" => html(
+            200,
+            r#"<!doctype html><html><head><title>Finite.Computer</title></head><body>
+            <p id="still-loading">Still loading...</p>
+            <div id="layout" hidden><main>Apps directory</main></div>
+            </body></html>"#,
+        ),
+        "/cli" if signed_in => {
+            let resp = html(
+                200,
+                r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Add a fragment CLI</title></head>
+                <body><main><h1>Add a fragment CLI</h1><form method="post" action="/cli"><input name="code"><button>Continue</button></form></main></body></html>"#,
+            )
+            resp.headers.push(("content-security-policy", "default-src 'none'; style-src 'self'; form-action 'self'"))
+            resp
+        }
+        "/cli" => fragment.fakes.http.Response {
+            status: 302,
+            headers: [("location", "/auth/login?return=%2Fcli")],
+            body: [],
+            unanswered: false,
+            upgrade: .None,
+        },
+        "/auth/login" => html(200, r#"<!doctype html><html><head><title>Sign in</title></head><body><main>Sign in required</main></body></html>"#),
+        "/not-signed-in" => html(400, r#"<!doctype html><html><head><title>Not signed in</title></head><body><main>This page is out of date.</main></body></html>"#),
+        _ => html(404, "not found"),
+    }
+}
+
+test "world capture handles shell standalone receipt and rejects unauth" {
+    provide { e2e.Host } {
+        let dir = scratch()?
+        let server = fragment.fakes.http.Server.start(0)?
+        defer server.free()
+        let browser = e2e.must(fragment.e2e.browser.Browser.launch_mode(dir, [], .None, true)?, "browser unavailable")?
+        defer browser.end()
+        scope {
+            let served = fork { server.serves({ req => a_world(req) }) }
+            let the_base = "http://127.0.0.1:${server.port}"
+            let facts_cli = js.obj([("url", js.of("$the_base/cli"))])
+            let facts_apps = js.obj([("url", js.of("$the_base/apps"))])
+
+            let capture_file = paths.join(dir, "capture.png")
+
+            // Shell page (/apps) via explicit path and receipt landing_path.
+            for path in [unwrapped((try world_target_path(facts_apps, the_base, .Some("/apps")))), unwrapped((try world_target_path(facts_apps, the_base, .None)))] {
+                let _ = (try files.remove_file(capture_file))
+                unwrapped((try open_in(mut browser, dir, the_base, "good-session", path, .None, true, os.secs(5))))
+                assert unwrapped((try files.metadata(capture_file))).len > 0 // expected PNG for {path}
+            }
+
+            // Standalone page (/cli) via explicit path and receipt landing_path.
+            for path in [unwrapped((try world_target_path(facts_apps, the_base, .Some("/cli")))), unwrapped((try world_target_path(facts_cli, the_base, .None)))] {
+                let _ = (try files.remove_file(capture_file))
+                unwrapped((try open_in(mut browser, dir, the_base, "good-session", path, .None, true, os.secs(5))))
+                assert unwrapped((try files.metadata(capture_file))).len > 0 // expected PNG for {path}
+            }
+
+            // Unauthenticated /cli redirect, signed-out shell, stuck shell, and not-signed-in sheet fail closed.
+            let short = os.ms(700)
+            for (session, path) in [
+                ("bad-session", "/cli"),
+                ("bad-session", "/apps"),
+                ("good-session", "/apps-stuck"),
+                ("good-session", "/not-signed-in"),
+            ] {
+                let _ = (try files.remove_file(capture_file))
+                assert (try open_in(mut browser, dir, the_base, session, path, .None, true, short)).is_err() // expected capture failure for {path} ({session})
+                assert !files.exists(capture_file) // must not write capture.png on failed {path}
+            }
+
+            server.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        // Chrome, which writes under it, ends first
+        browser.give_back()
+        files.remove_dir_all(dir)?
+    }
+}
+
+test "storage is for one host only" {
+    let v = fragment.e2e.hosted.scenario.storage("https://sc-abc.example.org", "test-session")?
+    let cookie = js.nth(js.at(v, "cookies"), 0)
+    assert js.at(cookie, "name") == js.of("__Host-fragment_session")
+    assert js.at(cookie, "domain") == js.of("sc-abc.example.org")
+    assert js.at(cookie, "secure") == js.of(true)
+    assert js.at(cookie, "httpOnly") == js.of(true)
+    assert cookie.get_view("url").is_none()
+    assert (try fragment.e2e.hosted.scenario.storage("http://example.org", "test-session")).is_err()
+}

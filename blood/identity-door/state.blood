@@ -1,0 +1,135 @@
+/// The door's state at the provider: what a sign-in began with (its
+/// client, the callback to send the browser back to, the platform's own
+/// state, when), sealed with an HMAC under a key derived from the door's
+/// secret, so the door keeps nothing between `authorize` and its callback.
+/// A door restarted in the middle opens it all the same; one whose secret
+/// changed does not, and the person starts again.
+///
+/// The browser carries it, so it is not secret (a client id, a registered
+/// callback, the platform's state: all in the browser's address bar
+/// already), only unforgeable. The PKCE verifier and the nonce are derived
+/// from it (`oidc::SignInSecrets`), so only the door can redeem the code
+/// the provider issues for it. Its binding to one browser is the
+/// platform's: the platform's state, handed back, finishes a sign-in only
+/// in the browser whose cookie holds it.
+namespace fragment.identity_door.state
+
+/// How long a sign-in at the provider may take: the platform's own
+/// round trip lasts ten minutes (`roundtrip::TTL_S`).
+pub const STATE_TTL_S: i64 = 600
+/// A sealed state at most (its parts are bounded: a client id, an index,
+/// the platform's state of at most 1 KiB).
+pub const STATE_BYTES_MAX: u64 = 2048
+
+/// What a sign-in began with.
+@derive(Eq, std.Json)
+pub struct Begun {
+    /// The client's id.
+    @std.Json(rename: "c")
+    pub client_id: str,
+    /// Which of the client's registered callbacks.
+    @std.Json(rename: "r")
+    pub callback: u8,
+    /// The platform's own state, handed back to its callback.
+    @std.Json(rename: "s", omit_empty: true)
+    pub client_state: Option<str>,
+    /// When it began (seconds).
+    @std.Json(rename: "t")
+    pub at_s: i64,
+    /// Random bytes of its own, so no two sign-ins share a state, and so
+    /// no two share a verifier or a nonce.
+    @std.Json(rename: "n")
+    pub salt: str,
+}
+
+/// Why a state signs no one in.
+@derive(Copy, Eq)
+pub enum StateError {
+    Malformed,
+    Forged,
+    Expired,
+    TooLong,
+}
+
+impl Show for StateError {
+    fn show(e: StateError, mut out: str) {
+        out.push(match e {
+            .Malformed => "this sign-in's state is malformed",
+            .Forged => "this sign-in's state is not the door's (or the door's secret changed since it began)",
+            .Expired => "this sign-in began more than ${STATE_TTL_S / 60} minutes ago",
+            .TooLong => "this sign-in's state is past $STATE_BYTES_MAX bytes once sealed",
+        })
+    }
+}
+
+/// The key states are sealed with, derived from the door's secret.
+pub struct StateKey { priv v0: [u8; 32] }
+
+pub fn StateKey.of(secret: [u8]) -> StateKey {
+    StateKey.derived(secret, b"v1")
+}
+
+/// The key a passkey ceremony's flow is sealed with (passkeys.rs): of
+/// the same secret, but another key, so neither opens what the other
+/// sealed.
+pub fn StateKey.of_flows(secret: [u8]) -> StateKey {
+    StateKey.derived(secret, b"passkey flows v1")
+}
+
+priv fn StateKey.derived(secret: [u8], info: [u8]) -> StateKey {
+    assert secret.len() >= fragment.identity_door.oidc.SECRET_MIN_BYTES // the door's secret is checked at start
+    let key = [0u8; 32]
+    fragment.crypto.hkdf_sha256(b"fragment identity door state", secret, info, mut key)
+    StateKey { v0: key }
+}
+
+priv fn StateKey.mac(me: StateKey) -> fragment.crypto.Hmac {
+    fragment.crypto.Hmac.new(me.v0)
+}
+
+/// `value`, sealed: its JSON in base64url, a dot, its HMAC; `None`
+/// past `max` bytes.
+pub fn StateKey.seal_value<T: std.Json>(me: StateKey, value: T, max: u64) -> Option<str> {
+    let body = fragment.identity_door.oidc.b64url(std.bytes.of_str(std.json.encode(value)))
+    let mac = me.mac()
+    mac.update(std.bytes.of_str(body))
+    let sealed = "$body.${fragment.identity_door.oidc.b64url(mac.finalize())}"
+    if sealed.len() <= max { .Some(sealed) } else { .None }
+}
+
+/// What `sealed` holds, if this key sealed it (the tag checked in
+/// constant time) and it is at most `max` bytes.
+pub fn StateKey.open_value<T: std.Json>(me: StateKey, sealed: str, max: u64) -> T fails { StateError } {
+    if sealed.len() > max {
+        fail StateError.Malformed
+    }
+    let .Some((body, tag)) = base.split_once(sealed, ".") else { fail StateError.Malformed }
+    let .Ok(tag) = (try base64.decode_url(tag)) else { fail StateError.Malformed }
+    let mac = me.mac()
+    mac.update(std.bytes.of_str(body))
+    if !mac.verify_slice(tag) {
+        fail StateError.Forged
+    }
+    let json = base64.decode_url(body) catch { _ => fail StateError.Malformed }
+    js.decode_bytes<T>(json) catch { _ => fail StateError.Malformed }
+}
+
+/// `begun`, sealed. Refused past `STATE_BYTES_MAX`: the platform's
+/// state is checked printable and at most 1 KiB, but JSON escapes each
+/// `\` and `"` in it to two bytes, so a hostile one can still seal past
+/// the bound `open` takes.
+pub fn StateKey.seal(me: StateKey, begun: Begun) -> str fails { StateError } {
+    me.seal_value(begun, STATE_BYTES_MAX) ?? fail StateError.TooLong
+}
+
+/// What a sealed state began with, if the door sealed it and it is not
+/// past `STATE_TTL_S` at `now_s`.
+pub fn StateKey.open(me: StateKey, sealed: str, now_s: i64) -> Begun fails { StateError } {
+    let begun: Begun = me.open_value<Begun>(sealed, STATE_BYTES_MAX)?
+    let age = now_s.saturating_sub(begun.at_s)
+    if !(age >= 0 && age < STATE_TTL_S) {
+        fail StateError.Expired
+    }
+    begun
+}
+

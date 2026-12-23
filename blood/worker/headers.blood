@@ -1,0 +1,47 @@
+/// Headers, as `Headers` holds them.
+namespace worker
+
+/// A `Headers`: a copy is the same one, so a change shows in both.
+@derive(Copy)
+pub struct Headers { js: JsValue }
+
+pub fn Headers.new() -> Headers needs { Host } {
+    Headers { js: JsValue.construct("Headers", []) catch { e => broken("new Headers: ${e.said()}") } }
+}
+
+/// Another `Headers` of the same fields: its changes are its own.
+pub fn Headers.copied(h: Headers) -> Headers needs { Host } {
+    Headers { js: JsValue.construct("Headers", [h.js]) catch { e => broken("new Headers: ${e.said()}") } }
+}
+
+/// The field's value, several of one name joined by `, `.
+pub fn Headers.get(h: Headers, name: str) -> Option<str> needs { Host } fails { base.Oops } {
+    maybe_text(Host.text_said(h.js.id, base.bytes("get"), base.bytes(name)))?
+}
+
+pub fn Headers.has(h: Headers, name: str) -> bool needs { Host } fails { base.Oops } {
+    h.get(name)?.is_some()
+}
+
+pub fn Headers.set(h: Headers, name: str, value: str) needs { Host } fails { base.Oops } {
+    tell(h.js, "set", name, value)?
+}
+
+pub fn Headers.append(h: Headers, name: str, value: str) needs { Host } fails { base.Oops } {
+    tell(h.js, "append", name, value)?
+}
+
+pub fn Headers.delete(h: Headers, name: str) needs { Host } fails { base.Oops } {
+    tell(h.js, "delete", name, "")?
+}
+
+/// Every field, by name in order; each `set-cookie` is its own.
+pub fn Headers.entries(h: Headers) -> Vec<(str, str)> needs { Host } {
+    let pairs = h.js.call("entries", []) catch { e => broken("Headers.entries: ${e.said()}") }
+    let all = JsValue { id: Host.js_list(pairs.id) }
+    let read = all.read<Vec<Vec<str>>>() catch { e => broken("Headers.entries: $e") }
+    read.map({ pair => (pair[0].clone(), pair[1].clone()) })
+}
+
+pub fn Headers.raw(h: Headers) -> JsValue { h.js }
+pub fn Headers.at(js: JsValue) -> Headers { Headers { js } }

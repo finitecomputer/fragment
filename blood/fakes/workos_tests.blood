@@ -1,0 +1,505 @@
+/// Pipes' several connections, as the fake answers them: a person's first
+/// import is the compatibility connection, the one calls naming no account
+/// reach; an `add` makes another; each is named by its id in the query of
+/// a `GET`, `PUT` or `DELETE`, and in a token's body; a plural token naming
+/// none is refused while several match; the plural list names each, oldest
+/// first; and the refusals Pipes makes (one account for now, its limit).
+namespace fragment.fakes.workos
+
+const KEY: str = "sk_test_fake"
+const VERIFIER: str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+const CHALLENGE: str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+const BACK: str = "http://127.0.0.1:9/cb"
+
+/// One request, its redirect not followed: (status, location, JSON).
+priv fn asked(move ask: http.Ask) -> (u16, str, std.json.Value) needs { task.All } {
+    let client = http.Client.new(http.Options { redirects: 0 })
+    let got = base.sure((try client.whole(ask, 1_000_000)), "the fake answers")
+    client.free()
+    (got.status, got.headers.get("location") ?? "", js.parse_bytes(got.body) ?? std.json.Value.Null)
+}
+
+/// (status, JSON) of a call with the API key.
+priv fn call(fake: WorkOs, method: str, path: str, body: Option<std.json.Value>) -> (u16, std.json.Value) needs { task.All } {
+    let ask = http.ask(method, "${fake.url}$path").header("authorization", "Bearer $KEY")
+    if body is .Some(b) {
+        ask = ask.header("content-type", "application/json").with(std.bytes.of_str(b.encode()))
+    }
+    let (status, _, answer) = asked(move ask)
+    (status, answer)
+}
+
+priv fn encoded(pairs: [(str, str)]) -> str {
+    let form = forms.new()
+    for (k, v) in pairs { form.add(k, v) }
+    form.finish()
+}
+
+/// A form posted to the stand-in provider, its client's header with it when
+/// one is given: (status, JSON).
+priv fn post(fake: WorkOs, path: str, form: [(str, str)], basic: Option<(str, str)>) -> (u16, std.json.Value) needs { task.All } {
+    let ask = http.ask("POST", "${fake.url}$path").header("content-type", "application/x-www-form-urlencoded").with(std.bytes.of_str(encoded(form)))
+    if basic is .Some(who) {
+        ask = ask.header("authorization", "Basic ${base64.encode(std.bytes.of_str("${who.0}:${who.1}"))}")
+    }
+    let (status, _, answer) = asked(move ask)
+    (status, answer)
+}
+
+/// The code a redirect carries, when it carries one.
+priv fn code_in(location: str) -> Option<str> {
+    let at = (try base.url(location)).ok()?
+    seq.find(forms.of_url(at), { p => p.0 == "code" }).map({ move p => p.1 })
+}
+
+/// A code of the stand-in provider's consent for `client`, asked for `more`
+/// besides.
+priv fn code_for(fake: WorkOs, client: str, more: [(str, str)]) -> str needs { task.All } {
+    let asks: Vec<(str, str)> = [("client_id", client.clone()), ("response_type", "code"), ("code_challenge_method", "S256"), ("code_challenge", CHALLENGE), ("redirect_uri", BACK), ("state", "s")]
+    asks.append_cloned(more.to_vec())
+    let (_, location, _) = asked(http.ask("GET", "${fake.url}/test-oauth/authorize?${encoded(asks)}"))
+    base.must(code_in(location), "the redirect has a code")
+}
+
+/// The stand-in provider's answer to a grant of its `account` (its code
+/// exchanged with its verifier).
+priv fn exchange(fake: WorkOs, account: str) -> std.json.Value needs { task.All } {
+    let code = code_for(fake, "mock-connection-client", [("scope", "mail.read openid"), ("account", account.clone())])
+    post(fake, "/test-oauth/token", [("code", code), ("code_verifier", VERIFIER), ("redirect_uri", BACK), ("client_id", "mock-connection-client"), ("client_secret", "mock-connection-secret"), ("grant_type", "authorization_code")], .None).1
+}
+
+/// A grant of the stand-in provider's `account`: the import body
+/// Fragment sends for it.
+priv fn grant(fake: WorkOs, account: str) -> std.json.Value needs { task.All } {
+    let t = exchange(fake, account)
+    js.obj([
+        ("access_token", js.at(t, "access_token").clone()),
+        ("refresh_token", js.at(t, "refresh_token").clone()),
+        ("expires_at", js.text("2026-10-23T00:00:00Z")),
+        ("scopes", js.list([js.text("mail.read"), js.text("openid")])),
+        ("state", js.text("connected")),
+        ("account_identifier", js.text(account)),
+        ("account_display_name", js.text("$account@oauth.test")),
+    ])
+}
+
+/// A string at `key`, "" for none.
+priv fn text(v: std.json.Value, key: str) -> str {
+    js.at(v, key).as_str() ?? ""
+}
+
+/// Whose a vend's token is.
+priv fn whose(fake: WorkOs, answer: std.json.Value) -> Option<str> {
+    fake.token_account(text(js.at(answer, "access_token"), "access_token"))
+}
+
+priv fn token(fake: WorkOs, body: std.json.Value) -> (u16, std.json.Value) needs { task.All } {
+    call(fake, "POST", "/data-integrations/mail/token", .Some(body.clone()))
+}
+
+test "a persons accounts at a provider are each named by id" {
+    provide { task.Host } {
+        let fake = WorkOs.start("client_test", KEY)?
+        scope {
+            let served = fork { fake.serves() }
+            let user = fake.user("a@e2e.test").id
+            let path = "/user_management/users/$user/connected_accounts/mail"
+
+            let (status, made) = call(fake, "POST", path, .Some(grant(fake, "first")))
+            assert status == 201 && text(made, "connection_role") == "compatibility" // a first import with no intent
+            let first = text(made, "id")
+            assert call(fake, "POST", path, .Some(grant(fake, "again"))).0 == 409 // the compatibility connection is there
+            let add = grant(fake, "second")
+            js.put(mut add, "connection_intent", js.text("add"))
+            let (status, made) = call(fake, "POST", path, .Some(add.clone()))
+            assert status == 201 && text(made, "connection_role") == "standard" && text(made, "account_identifier") == "second"
+            let second = text(made, "id")
+
+            let (status, list) = call(fake, "GET", "/user_management/users/$user/data_providers?supports_multiple_connections=true", .None)
+            let entry = base.must(seq.find(js.items(js.at(list, "data")), { e => text(e, "slug") == "mail" }), "the provider is listed")
+            let ids = seq.map(js.items(js.at(entry, "connected_accounts")), { a => text(a, "id") })
+            assert status == 200 && ids == [first.clone(), second.clone()] && text(js.at(entry, "connected_account"), "id") == first // oldest first, the compatibility one beside
+            let (_, legacy) = call(fake, "GET", "/user_management/users/$user/data_providers", .None)
+            assert js.pointer(legacy, "/data/0").is_some() && js.pointer(legacy, "/data/0/connected_accounts").is_none() // no plural opt-in, no plural list
+
+            let (_, compat) = token(fake, js.obj([("user_id", js.text(user))]))
+            assert whose(fake, compat) == .Some(first.clone()) // a legacy token is the compatibility connection's
+            let (status, refused) = token(fake, js.obj([("user_id", js.text(user)), ("supports_multiple_connections", js.yes(true))]))
+            assert status == 409 && text(refused, "code") == "account_selection_required" // several match: name one
+            let (_, named) = token(fake, js.obj([("user_id", js.text(user)), ("supports_multiple_connections", js.yes(true)), ("connected_account_id", js.text(second))]))
+            assert whose(fake, named) == .Some(second.clone()) // the account named
+
+            let (status, got) = call(fake, "GET", "$path?connected_account_id=$second&supports_multiple_connections=true", .None)
+            assert status == 200 && text(got, "id") == second
+            let again = grant(fake, "second")
+            js.put(mut again, "account_display_name", js.text("renamed@oauth.test"))
+            let (status, updated) = call(fake, "PUT", "$path?connected_account_id=$second&connection_intent=reauthorize", .Some(again.clone()))
+            assert status == 200 && text(updated, "id") == second && text(updated, "account_display_name") == "renamed@oauth.test"
+            assert call(fake, "PUT", "$path?connected_account_id=$second", .Some(add.clone())).0 == 422 // no add intent on a PUT
+            assert call(fake, "PUT", "$path?connection_intent=reauthorize", .Some(again.clone())).0 == 422 // an intent needs its account
+            assert call(fake, "PUT", "$path?connected_account_id=data_installation_none", .Some(again)).0 == 404
+
+            fake.limit_accounts(.Some(2))
+            let (status, full) = call(fake, "POST", path, .Some(add.clone()))
+            assert status == 409 && text(full, "code") == "connected_account_limit_reached"
+            fake.limit_accounts(.None)
+            fake.refuse_additional_accounts(true)
+            let (status, one_only) = call(fake, "POST", path, .Some(add.clone()))
+            assert status == 404 && text(one_only, "code") == "multiple_connections_unavailable" // Pipes before additional connections are enabled
+            let other = fake.user("b@e2e.test").id
+            assert call(fake, "POST", "/user_management/users/$other/connected_accounts/mail", .Some(add)).0 == 201 // and an owner's first add still goes
+            fake.refuse_additional_accounts(false)
+
+            assert call(fake, "DELETE", "$path?connected_account_id=$second&supports_multiple_connections=true", .None).0 == 204
+            let left = seq.map(fake.accounts("a@e2e.test", "mail"), { a => a.id.clone() })
+            assert left == [first.clone()] // only the account named is deleted
+            let (_, after) = token(fake, js.obj([("user_id", js.text(user)), ("supports_multiple_connections", js.yes(true))]))
+            assert whose(fake, after) == .Some(first) // one left: a plural token naming none is that one's
+            assert call(fake, "DELETE", path, .None).0 == 204 // the compatibility connection, naming none
+            assert !fake.holds("a@e2e.test", "mail")
+            fake.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        fake.free()
+    }
+}
+
+/// Goal: Pipes keeps an import's metadata as WorkOS documents it: a create
+/// takes it, an update that names it is refused (422) and one that does
+/// not leaves it; a credential's vend answers it beside the token, a
+/// token's vend never. The stand-in provider names its account's host.
+test "an imports metadata is a creates and the credential answers it" {
+    provide { task.Host } {
+        let fake = WorkOs.start("client_test", KEY)?
+        scope {
+            let served = fork { fake.serves() }
+            let user = fake.user("a@e2e.test").id
+            let path = "/user_management/users/$user/connected_accounts/mail"
+            let kept = js.obj([("instance_url", js.text("https://first.$ACCOUNT_HOSTS_UNDER"))])
+            let create = grant(fake, "first")
+            js.put(mut create, "metadata", kept.clone())
+            assert call(fake, "POST", path, .Some(create.clone())).0 == 201
+            assert fake.metadata("a@e2e.test", "mail") == .Some(kept.clone())
+            assert call(fake, "PUT", path, .Some(create)).0 == 422 // not accepted on update
+            assert call(fake, "PUT", path, .Some(grant(fake, "again"))).0 == 200
+            assert fake.metadata("a@e2e.test", "mail") == .Some(kept.clone()) // an update without it leaves it
+            let whom = js.obj([("user_id", js.text(user))])
+            let (status, vended) = call(fake, "POST", "/data-integrations/mail/credentials", .Some(whom.clone()))
+            let value = text(js.at(vended, "credential"), "value")
+            assert status == 200 && js.at(js.at(vended, "credential"), "metadata") == kept && fake.token_account(value).is_some()
+            let (_, bare) = token(fake, whom)
+            assert js.pointer(bare, "/access_token/metadata").is_none() && js.pointer(bare, "/credential").is_none() // a token's vend never
+            fake.keep_metadata("a@e2e.test", "mail", js.obj([("instance_url", js.text("https://moved.my.oauth.test"))]))
+            let (_, vended) = call(fake, "POST", "/data-integrations/mail/credentials", .Some(whom))
+            assert js.pointer(vended, "/credential/metadata/instance_url") == .Some(js.text("https://moved.my.oauth.test")) // as a refresh would keep it
+            let (_, none) = call(fake, "POST", "/data-integrations/mail/credentials", .Some(js.obj([("user_id", js.text(fake.user("b@e2e.test").id))])))
+            assert js.at(none, "active") == js.yes(false) && text(none, "error") == "not_installed"
+            fake.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        fake.free()
+    }
+}
+
+priv fn active(fake: WorkOs, user: str) -> bool needs { task.All } {
+    js.at(token(fake, js.obj([("user_id", js.text(user))])).1, "active") == js.yes(true)
+}
+
+/// Goal: the stand-in provider can answer a grant with no `expires_in`, as
+/// Salesforce's token endpoint does, and Pipes refreshes an access token
+/// asked for after its import's `expires_at` (once: the refresh gives it a
+/// lifetime), a first import's or an update's, and never one still live.
+test "a token past its imports expiry is refreshed once" {
+    provide { task.Host } {
+        let fake = WorkOs.start("client_test", KEY)?
+        scope {
+            let served = fork { fake.serves() }
+            fake.omit_next_expires_in()
+            assert js.pointer(exchange(fake, "first"), "/expires_in").is_none() // no lifetime named
+            assert js.at(exchange(fake, "first"), "expires_in") == js.of(3600u64) // the lever is one exchange's
+            let unnamed = grant(fake, "first")
+            let named = grant(fake, "first")
+            let user = fake.user("a@e2e.test").id
+            let path = "/user_management/users/$user/connected_accounts/mail"
+            js.put(mut unnamed, "expires_at", js.text(fragment.core.export.rfc3339(fragment.fakes.codestorage.now_ms())))
+            assert call(fake, "POST", path, .Some(unnamed.clone())).0 == 201
+            assert active(fake, user) && active(fake, user)
+            assert fake.refreshes() == 1 // refreshed at the first token asked for, then live
+            let live = named
+            js.put(mut live, "expires_at", js.text(fragment.core.export.rfc3339(fragment.fakes.codestorage.now_ms() + 3_600_000)))
+            assert call(fake, "PUT", path, .Some(live)).0 == 200
+            assert active(fake, user)
+            assert fake.refreshes() == 1 // an update with a lifetime: none
+            js.put(mut unnamed, "expires_at", js.text(fragment.core.export.rfc3339(fragment.fakes.codestorage.now_ms())))
+            assert call(fake, "PUT", path, .Some(unnamed)).0 == 200
+            assert active(fake, user)
+            assert fake.refreshes() == 2 // an update expired as it lands: refreshed again
+            fake.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        fake.free()
+    }
+}
+
+/// A code exchanged at `path`, as `client` names it in the body and `basic`
+/// in the header.
+priv fn exchanged(fake: WorkOs, path: str, code: str, client: [(str, str)], basic: Option<(str, str)>) -> (u16, std.json.Value) needs { task.All } {
+    let form: Vec<(str, str)> = [("code", code.clone()), ("code_verifier", VERIFIER), ("redirect_uri", BACK), ("grant_type", "authorization_code")]
+    form.append_cloned(client.to_vec())
+    post(fake, path, form, basic)
+}
+
+/// Goal: the stand-in provider's Basic client is authenticated by its
+/// `Authorization: Basic` header alone, at its token endpoint and at its
+/// revocation, so a connect and a disconnect that pass through it prove
+/// the header was sent and the body named no client.
+test "the basic client is authenticated by its header alone" {
+    provide { task.Host } {
+        let fake = WorkOs.start("client_test", KEY)?
+        scope {
+            let served = fork { fake.serves() }
+            let (id, secret) = (BASIC_CLIENT.0, BASIC_CLIENT.1)
+            let scope = [("scope", "mail.read openid")]
+            let ours = code_for(fake, id, scope)
+            let in_body: Vec<(str, str)> = [("client_id", id.clone()), ("client_secret", secret.clone())]
+            let id_alone: Vec<(str, str)> = [("client_id", id.clone())]
+            let nothing: Vec<(str, str)> = []
+            let wrong: Vec<(str, Vec<(str, str)>, Option<(str, str)>)> = [
+                ("no header", nothing.clone(), .None),
+                ("its secret in the body, as the other client sends it", in_body.clone(), .None),
+                ("its header, and the client in the body too", in_body, .Some((id.clone(), secret.clone()))),
+                ("its header, and its id in the body", id_alone, .Some((id.clone(), secret.clone()))),
+                ("another secret", nothing.clone(), .Some((id.clone(), "mock-connection-secret"))),
+            ]
+            for (why, client, basic) in wrong {
+                let (status, answer) = exchanged(fake, "/test-oauth/basic/token", ours, client, basic.clone())
+                assert status == 401 && text(answer, "error") == "invalid_client" // $why
+            }
+            let (status, granted) = exchanged(fake, "/test-oauth/basic/token", ours, nothing, .Some((id.clone(), secret.clone())))
+            assert status == 200 // its header alone, the code unspent by the refusals
+            assert js.at(granted, "refresh_token").as_str().is_some() && js.at(granted, "id_token").as_str().is_some()
+
+            // a code is its client's: neither is exchanged as the other
+            let (status, answer) = exchanged(fake, "/test-oauth/token", code_for(fake, id, scope), [("client_id", "mock-connection-client"), ("client_secret", "mock-connection-secret")], .None)
+            assert status == 400 && text(answer, "error") == "invalid_grant" // the Basic client's code at the other's endpoint
+            let (status, answer) = exchanged(fake, "/test-oauth/basic/token", code_for(fake, "mock-connection-client", scope), nothing, .Some((id.clone(), secret.clone())))
+            assert status == 400 && text(answer, "error") == "invalid_grant" // the other client's code at the Basic one's
+
+            let held = text(granted, "access_token")
+            let (status, answer) = post(fake, "/test-oauth/basic/revoke", [("token", held.clone())], .None)
+            assert status == 401 && text(answer, "error") == "invalid_client" // a revocation its client does not authenticate
+            assert fake.revoked().is_empty()
+            assert post(fake, "/test-oauth/basic/revoke", [("token", held.clone())], .Some((id.clone(), secret.clone()))).0 == 200
+            assert fake.revoked() == [held]
+            fake.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        fake.free()
+    }
+}
+
+/// A folder of the test's own.
+priv fn scratch(of: str) -> str needs { task.All } {
+    let dir = paths.join(os.temp_dir(), "workos-$of-${os.pid()}-${os.now_ns()}")
+    base.sure((try files.create_dir_all(dir)), "a folder in the temporary one")
+    dir
+}
+
+/// Goal: a fake started again over the file its users were kept in hands no
+/// email another's subject, as a dev stack's registry (which signs a person
+/// in by subject) needs across its restarts. Method: one fake makes a user
+/// and stops; another, over the same file, is asked for a new email and the
+/// first one again. A fake with no file starts its ids over, the first
+/// email to come taking the first id.
+test "users kept in a file keep their subjects across a restart" {
+    provide { task.Host } {
+        let dir = scratch("kept")
+        let file = paths.join(dir, "workos.json")
+        let earlier = kept_over(file, 0) // a new file holds no one
+        let first = earlier.user("dev@fragment.localhost").id
+        earlier.free()
+        let fake = kept_over(file, 1) // the user kept comes back
+        let other = fake.user("rehearsal@fragment.localhost")
+        assert other.id != first // a new email gets a new subject, never the one kept
+        assert fake.user("dev@fragment.localhost").id == first // the kept email signs in as itself
+        fake.set_email(other.id, "renamed@fragment.localhost")
+        let again = kept_over(file, 2)
+        assert again.user("renamed@fragment.localhost").id == other.id // a change of email is kept too
+        // what a fake with no file does: its ids start over
+        let fresh = base.sure((try WorkOs.start("client_kept", KEY)), "a port is free")
+        assert fresh.user("rehearsal@fragment.localhost").id == first // without a file, the first email to come takes the first id
+        fake.free()
+        again.free()
+        fresh.free()
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// A fake over `file`, which gives it `held` users back.
+priv fn kept_over(file: str, held: u64) -> WorkOs needs { task.All } {
+    let fake = base.sure((try WorkOs.start("client_kept", KEY)), "a port is free")
+    let back = base.sure((try fake.keep_users_in(file)), "the file reads")
+    if back != held { base.broken<()>("$back users came back, not $held") }
+    fake
+}
+
+/// A browser's authorize as `email` (login_hint): its status, and the code
+/// the redirect carries, when it carries one.
+priv fn authorize(fake: WorkOs, client: str, email: str) -> (u16, Option<str>) needs { task.All } {
+    let asks = encoded([("client_id", client.clone()), ("response_type", "code"), ("redirect_uri", BACK), ("state", "s"), ("login_hint", email.clone())])
+    let (status, location, _) = asked(http.ask("GET", "${fake.url}/user_management/authorize?$asks"))
+    (status, code_in(location))
+}
+
+/// Goal (#910's review): the subjects a registry signs people in by are
+/// handed to their emails alone, whatever came first, however many: a new
+/// email never gets one. Method: a node whose first person was not the dev
+/// form's address and which holds several, adopted by a fake made new; a
+/// new email, each adopted one, and a restart over the file.
+test "adopted subjects go to their own emails alone" {
+    provide { task.Host } {
+        let dir = scratch("adopt")
+        let file = paths.join(dir, "workos.json")
+        let registry = [("user_00000000000000000000000003", "first@example.test"), ("user_00000000000000000000000007", "second@example.test")]
+        let fake = kept_over(file, 0)
+        assert base.sure((try fake.adopt(registry)), "they are kept") == 2
+        let different = fake.user("different@example.test").id
+        assert registry.all({ r => r.0 != different }) && different > "user_00000000000000000000000007" // a new email gets a new subject past them: $different
+        assert fake.user("first@example.test").id == registry[0].0
+        assert fake.user("second@example.test").id == registry[1].0
+        assert fake.user("dev@fragment.localhost").id > different // the dev address is no one's until it signs in
+        let again = kept_over(file, 4) // kept across a restart
+        assert base.sure((try again.adopt(registry)), "they are kept") == 0 // adopting the same again adds no one
+        assert again.user("second@example.test").id == registry[1].0
+        fake.free()
+        again.free()
+        files.remove_dir_all(dir)?
+    }
+}
+
+/// Goal (#910's review): a user whose keeping fails is handed out to no
+/// one: the authorize answers 503 with no code, a try again once the file
+/// can be written makes them and keeps them, and a restart hands their
+/// subject to no other email. Method: the users' folder taken away under
+/// a fake, an authorize, the folder back, the authorize again, a restart.
+test "a user not kept is handed out to no one" {
+    provide { task.Host } {
+        let dir = scratch("unkept")
+        let file = paths.join(dir, "workos.json")
+        let fake = kept_over(file, 0)
+        scope {
+            let served = fork { fake.serves() }
+            let dev = fake.user("dev@fragment.localhost").id
+            base.sure((try files.remove_dir_all(dir)), "the folder goes")
+            let (status, code) = authorize(fake, "client_kept", "new@example.test")
+            assert status == 503 && code.is_none() // not kept: no code
+            base.sure((try files.create_dir_all(dir)), "the folder is back")
+            let (status, code) = authorize(fake, "client_kept", "new@example.test")
+            assert status == 302 && code.is_some() // kept on the try again
+            let later = fake.user("new@example.test").id
+            assert later != dev
+            let again = kept_over(file, 2) // both kept
+            assert again.user("new@example.test").id == later
+            let other = again.user("other@example.test").id
+            assert other != later && other != dev // a restart hands neither subject to another email
+            again.free()
+            fake.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        fake.free()
+        files.remove_dir_all(dir)?
+    }
+}
+
+priv fn refresh_at(fake: WorkOs, path: str, refresh: str, client: [(str, str)]) -> (u16, std.json.Value) needs { task.All } {
+    let form: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", refresh.clone())]
+    form.append_cloned(client.to_vec())
+    post(fake, path, form, .None)
+}
+
+/// Goal: the stand-in provider renews a grant as a provider does for a
+/// deployment that keeps its own tokens (a self-hosted box): a refresh
+/// token its exchange gave answers a new access token, as its client;
+/// another client, one never given, or one revoked is refused for good;
+/// the Slack-shaped client rotates its refresh token, the one used then
+/// refused (a replay); a failure the test asks for keeps the grant.
+test "a refresh renews its grant and a spent or revoked one is refused" {
+    provide { task.Host } {
+        let fake = WorkOs.start("client_test", KEY)?
+        scope {
+            let served = fork { fake.serves() }
+            let ours = [("client_id", "mock-connection-client"), ("client_secret", "mock-connection-secret")]
+            let given = exchange(fake, "ada")
+            let refresh = text(given, "refresh_token")
+
+            // valid: a new access token, the refresh token kept, its scopes and org
+            let (status, renewed) = refresh_at(fake, "/test-oauth/token", refresh, ours)
+            assert status == 200
+            let access = text(renewed, "access_token")
+            assert access != "" && access != text(given, "access_token")
+            assert js.pointer(renewed, "/refresh_token").is_none() && js.at(renewed, "expires_in") == js.of(3600u64) && text(renewed, "scope") == "mail.read openid"
+            assert text(renewed, "instance_url") == "https://ada.$ACCOUNT_HOSTS_UNDER"
+            assert fake.refreshed() == [access.clone()]
+            assert fake.refresh_of(access) == .Some(refresh.clone())
+
+            // invalid: another client, or a token never handed out
+            let (status, answer) = refresh_at(fake, "/test-oauth/token", refresh, [("client_id", "mock-connection-client"), ("client_secret", "wrong")])
+            assert status == 401 && text(answer, "error") == "invalid_client"
+            let (status, answer) = refresh_at(fake, "/test-oauth/token", "mock_refresh_nonesuch", ours)
+            assert status == 400 && text(answer, "error") == "invalid_grant"
+            assert fake.refreshes_with(refresh) // a refusal of another client spends nothing
+
+            // a failure keeps the grant; a refusal for good ends it
+            fake.fail_next_refresh()
+            let asks = fake.refresh_asks()
+            assert refresh_at(fake, "/test-oauth/token", refresh, ours).0 == 503
+            assert fake.refresh_asks() == asks + 1 // a failure is an ask too
+            assert refresh_at(fake, "/test-oauth/token", refresh, ours).0 == 200 // the grant outlives a failure
+            fake.refuse_next_refresh()
+            let (status, answer) = refresh_at(fake, "/test-oauth/token", refresh, ours)
+            assert status == 400 && text(answer, "error") == "invalid_grant"
+            assert refresh_at(fake, "/test-oauth/token", refresh, ours).0 == 400 // and it stays refused
+
+            // revoked by its refresh token: never renewed again
+            let other_refresh = text(exchange(fake, "bea"), "refresh_token")
+            assert post(fake, "/test-oauth/revoke", [("token", other_refresh.clone())], .None).0 == 200
+            assert seq.has(fake.revoked(), other_refresh) && !fake.refreshes_with(other_refresh)
+            assert refresh_at(fake, "/test-oauth/token", other_refresh, ours).0 == 400
+
+            // the Slack-shaped client's: rotated, the one used then refused (200, ok: false)
+            let slack = [("client_id", SLACK_CLIENT.0), ("client_secret", SLACK_CLIENT.1)]
+            let code = code_for(fake, SLACK_CLIENT.0, [("user_scope", "mail.read,openid")])
+            let (_, answered) = exchanged(fake, "/test-oauth/slack/token", code, slack, .None)
+            let first = text(js.at(answered, "authed_user"), "refresh_token")
+            let (status, rotated) = refresh_at(fake, "/test-oauth/slack/token", first, slack)
+            assert status == 200
+            assert js.at(rotated, "ok") == js.yes(true) && text(rotated, "token_type") == "user" && js.at(rotated, "expires_in") == js.of(43200u64) && text(rotated, "scope") == "mail.read,openid"
+            let second = text(rotated, "refresh_token")
+            assert second != "" && second != first
+            let (status, replayed) = refresh_at(fake, "/test-oauth/slack/token", first, slack)
+            assert status == 200 && js.at(replayed, "ok") == js.yes(false) && text(replayed, "error") == "invalid_refresh_token" // the refresh token used works no more
+            assert refresh_at(fake, "/test-oauth/slack/token", second, slack).0 == 200
+            fake.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        fake.free()
+    }
+}
+
+/// A grant whose exchange named no life (Salesforce's) is renewed with none.
+test "a grant of no life is renewed with none" {
+    provide { task.Host } {
+        let fake = WorkOs.start("client_test", KEY)?
+        scope {
+            let served = fork { fake.serves() }
+            fake.omit_next_expires_in()
+            let given = exchange(fake, "sf")
+            assert js.pointer(given, "/refresh_token").is_some() && js.pointer(given, "/expires_in").is_none()
+            let (_, renewed) = refresh_at(fake, "/test-oauth/token", text(given, "refresh_token"), [("client_id", "mock-connection-client"), ("client_secret", "mock-connection-secret")])
+            assert js.at(renewed, "access_token").as_str().is_some() && js.pointer(renewed, "/expires_in").is_none()
+            fake.stop()
+            std.tasks.Task.join_ok(move served)
+        }
+        fake.free()
+    }
+}

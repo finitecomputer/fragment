@@ -1,0 +1,228 @@
+namespace fragment.cli.home.source
+
+/// A temporary folder, removed with it.
+pub struct Temp { pub v0: str }
+
+pub fn Temp.new() -> Temp needs { fcli.All } {
+    let dir = paths.join(os.temp_dir(), "fragment-home-test-${os.pid()}-${fcli.random_hex(16)}")
+    base.sure((try files.create_dir_all(dir)), "a temporary folder")
+    Temp { v0: dir }
+}
+
+pub fn Temp.free(move me: Temp) needs { fcli.All } {
+    let _ = (try files.remove_dir_all(me.v0))
+}
+
+/// `entries` (path, bytes) as a zip at `to`, stored and deflated in turn.
+pub fn zip_of(to: str, entries: [(str, Vec<u8>)]) needs { fcli.All } {
+    let w = fragment.formats.zip.ZipWriter.new()
+    for n in 0u64..entries.len() {
+        let method = if n % 2 == 0 { fragment.formats.zip.CompressionMethod.Stored } else { fragment.formats.zip.CompressionMethod.Deflated }
+        let at = base.sure((try fragment.formats.zip.DateTime.from_date_and_time(2026, 3, (1 + n % 27).to_u8(), 12, 0, 0)), "a zip's time")
+        let options = fragment.formats.zip.SimpleFileOptions.default().compression_method(method).last_modified_time(at)
+        base.sure((try w.start_file(entries[n].0, options)), "a zip's file")
+        base.sure((try w.write_all(entries[n].1)), "a zip's bytes")
+    }
+    let whole = base.sure((try w.finish()), "a zip")
+    base.sure((try files.write(to, whole)), "writing a zip")
+}
+
+priv fn paths_of(s: Source) -> Vec<(str, u64)> {
+    seq.map(s.entries(), { e => (e.path.clone(), e.size) })
+}
+
+priv fn listed(s: Source) -> Vec<(str, u64, Option<i64>)> {
+    seq.map(s.entries(), { e => (e.path.clone(), e.size, e.mtime) })
+}
+
+/// What opening `path` is refused with.
+priv fn refused_with(path: str) -> str needs { fcli.All } {
+    match move (try Source.open(path)) {
+        .Ok(s) => {
+            s.free()
+            base.broken("$path was not refused")
+        }
+        .Err(e) => e.whole(),
+    }
+}
+
+/// A folder and the zip of it read the same: the same files, sizes and
+/// bytes, and a database copied out of the zip opens as a file.
+test "a folder and its zip read the same" {
+    provide { fcli.Host } {
+        let t = Temp.new()
+        defer { t.free() }
+        let the_files: Vec<(str, Vec<u8>)> = [("a/b.txt", b"hello".to_vec()), ("a/c/d.bin", [0, 1, 2, 3]), ("e.md", b"# e\n".to_vec()), ("big.dat", seq.repeat(7u8, 70_000))]
+        let dir = paths.join(t.v0, "home")
+        for (path, bytes) in the_files {
+            files.create_dir_all(base.must(paths.parent(paths.join(dir, path)), "its folder"))?
+            files.write(paths.join(dir, path), bytes)?
+        }
+        let zip = paths.join(t.v0, "home.zip")
+        zip_of(zip, the_files)
+        let d = Source.open(dir)?
+        defer { d.free() }
+        let z = Source.open(zip)?
+        defer { z.free() }
+        assert (d.kind(), z.kind()) == ("folder", "zip")
+        assert paths_of(d) == paths_of(z)
+        assert paths_of(d) == [("a/b.txt", 5), ("a/c/d.bin", 4), ("big.dat", 70_000), ("e.md", 4)]
+        for (path, bytes) in the_files {
+            assert d.read(path)? == bytes
+            assert z.read(path)? == bytes // {path} out of the zip
+        }
+        assert z.text("a/c/d.bin")? == .None // bytes with a NUL are not text
+        let held = ""
+        if true {
+            let scratch = Scratch.in_dir(t.v0)?
+            defer { scratch.free() }
+            assert files.metadata(scratch.dir)?.mode & 0o777 == 0o700 // the scratch is its owner's alone
+            let out = z.local("big.dat", scratch)?
+            assert out.starts_with("${scratch.dir}/")
+            assert files.read(out)? == seq.repeat(7u8, 70_000)
+            let copy = d.local("big.dat", scratch)?
+            assert copy.starts_with("${scratch.dir}/") && files.read(copy)? == seq.repeat(7u8, 70_000) // a folder's file is copied too
+            held = scratch.dir.clone()
+        }
+        assert held != "" && !files.exists(held) // the scratch goes with the import
+        assert seq.map(z.under("a"), { e => e.path.clone() }) == ["a/b.txt", "a/c/d.bin"]
+        assert z.has_folder("a/c") && !z.has_folder("a/b")
+        assert z.get("a").is_none() // a folder is not a file
+        assert base.must(z.get("e.md"), "e.md").mtime == .Some(1772539200) // a zip's time read as UTC (2026-03-03 12:00, its third file's)
+    }
+}
+
+/// Goal (2026-11-18: an import that downloaded its 47 GB stage first
+/// could not hold it): a move's stage reads as its zip does, in place:
+/// the same files, sizes and bytes, a database copied out whole, and no
+/// more of the zip fetched than what was read, so a large file never
+/// read is never fetched, and one read comes in windows. Invalid: a
+/// stage that is not there, a name that is no stage's. Method: the zip
+/// as a stage writes it (stored, zip64), in the code.storage fake's
+/// stage routes, which answer a range alone.
+test "a stage reads as its zip in place" {
+    provide { fcli.Host } {
+        let t = Temp.new()
+        defer { t.free() }
+        let video: Vec<u8> = []
+        for i in 0u32..20 * 1024 * 1024 {
+            video.push((i % 251).to_u8())
+        }
+        let db: Vec<u8> = []
+        for i in 0u32..300_000 {
+            db.push((i % 7).to_u8())
+        }
+        let the_files: Vec<(str, Vec<u8>)> = [
+            ("agent/hermes-home/SOUL.md", b"me".to_vec()),
+            ("agent/hermes-home/state.db", db.clone()),
+            ("workspace/notes/a.md", b"# a\n".to_vec()),
+            ("workspace/videos/trip.mp4", video.clone()),
+        ]
+        let zip = paths.join(t.v0, "stage.zip")
+        fragment.fakes.old_home.zip(zip, the_files)?
+        let bytes = files.read(zip)?
+        fragment.cli.mockcs.with({ mock =>
+            let c = fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+            mock.seed_stage("old1.p1.1", bytes.clone())
+            let (opened, s) = Source.stage(c, "old1.p1.1")?
+            defer { s.free() }
+            let (reads, served) = mock.stage_reads()
+            assert reads <= 3 && served <= 3 * WINDOW_MIN // its directory read from the end alone: {reads} reads, {served} bytes
+            assert (opened.manifest.zip_bytes, s.kind(), s.stage_id()) == (bytes.len(), "stage", .Some("old1.p1.1"))
+            let local = Source.open(zip)?
+            defer { local.free() }
+            assert listed(s) == listed(local) // the same files, sizes and times as the zip
+            assert s.read("agent/hermes-home/SOUL.md")? == b"me"
+            assert s.read("workspace/notes/a.md")? == b"# a\n"
+            let scratch = Scratch.in_dir(t.v0)?
+            defer { scratch.free() }
+            assert files.read(s.local("agent/hermes-home/state.db", scratch)?)? == db // a database copied out whole
+            let (_, served) = mock.stage_reads()
+            assert served < video.len() // the video, never read, was never fetched: {served} bytes of {}
+            // read, it comes in windows, each at most WINDOW_MAX, its bytes whole
+            let before = mock.stage_reads()
+            let read: Vec<u8> = []
+            s.with_reader("workspace/videos/trip.mp4", "reading", { piece => read.push_bytes(piece) })?
+            assert read == video // the video read whole
+            let after = mock.stage_reads()
+            let (reads, served) = (after.0 - before.0, after.1 - before.1)
+            assert reads >= video.len() / WINDOW_MAX && served < video.len() + 2 * WINDOW_MAX // {reads} reads, {served} bytes
+            // invalid
+            for (name, said) in [("old2.p1.1", "no stage old2.p1.1"), ("../x", "is no stage")] {
+                match move (try Source.stage(c, name)) {
+                    .Ok((_, s)) => {
+                        s.free()
+                        base.broken<()>("$name was opened")
+                    }
+                    .Err(e) => assert e.whole().contains(said), // {e}
+                }
+            }
+        })
+        assert stage_of("stage:old1.p1.1") == .Some("old1.p1.1")
+        assert stage_of("./stage:x") == .None // a path that only holds the word is a path
+    }
+}
+
+/// A zip that names a file outside itself is not read at all; a link in
+/// a folder is not followed; something that is neither is refused.
+test "what leaves the root is refused" {
+    provide { fcli.Host } {
+        let t = Temp.new()
+        defer { t.free() }
+        let zip = paths.join(t.v0, "bad.zip")
+        zip_of(zip, [("ok.txt", b"ok".to_vec()), ("../escape.txt", b"no".to_vec())])
+        assert refused_with(zip).contains("(\"../escape.txt\"): it is not read") // {e:#}
+        // a path a reader resolves past its text: `agent/./keys` is `agent/keys`
+        for odd in ["agent/./keys/signing.txt", "./SOUL.md", "a//b", "a\\b", "a/b/../c"] {
+            zip_of(zip, [("ok.txt", b"ok".to_vec()), (odd.clone(), b"no".to_vec())])
+            assert refused_with(zip).contains("not plain") // {odd}: {e:#}
+        }
+        assert plain("a/b.c/d") && !plain("") && !plain("/a") && !plain("a/") && !plain("a/\nb")
+        let dir = paths.join(t.v0, "home")
+        files.create_dir_all(dir)?
+        files.write_text(paths.join(t.v0, "outside.txt"), "secret")?
+        files.symlink(paths.join(t.v0, "outside.txt"), paths.join(dir, "link.txt"))?
+        files.symlink(t.v0, paths.join(dir, "up"))?
+        files.write_text(paths.join(dir, "in.txt"), "in")?
+        files.create_dir_all(paths.join(dir, "notes"))?
+        files.write_text(paths.join(dir, "notes/a\\b.txt"), "odd")?
+        let d = Source.open(dir)?
+        defer { d.free() }
+        assert paths_of(d) == [("in.txt", 2)] // links are left, and a name no path is plain is not read
+        assert d.unread == ["notes/a\\\\b.txt: its name is not a plain path"]
+        files.write_text(paths.join(t.v0, "plain.txt"), "not a zip")?
+        assert refused_with(paths.join(t.v0, "plain.txt")).contains("is no folder and no zip") // {e:#}
+        let _ = refused_with(paths.join(t.v0, "missing"))
+    }
+}
+
+/// Not the Rust's: a name that is no text (only a Linux disk holds one) is
+/// left and named, as Rust's lossy text of it.
+test "a name that is no text is named and left" {
+    provide { fcli.Host } {
+        let t = Temp.new()
+        defer { t.free() }
+        files.write_text(paths.join(t.v0, "in.txt"), "in")?
+        let made = (try proc.Command.new("sh").args(["-c", "cd \"$$1\" && printf x > \"$$(printf 'a\\377b')\"", "sh", t.v0.clone()]).output())
+        match made {
+            .Ok(made) => {
+                if made.status.success() {
+                    let d = Source.open(t.v0)?
+                    defer { d.free() }
+                    assert paths_of(d) == [("in.txt", 2)]
+                    assert d.unread.len() == 1 && d.unread[0].contains("its name is not")
+                }
+            }
+            .Err(_) => {},
+        }
+    }
+}
+
+/// Not in the Rust: what its `str::escape_debug` answers for these, a mark
+/// that joins the letter before it escaped wherever it stands.
+test "a path is escaped as escape_debug does" {
+    assert escaped("plain/ünï ☃.md") == "plain/ünï ☃.md"
+    assert escaped("e\u{301}.md") == "e\\u{301}.md"
+    assert escaped("it's \"a\"\n\\") == "it\\'s \\\"a\\\"\\n\\\\"
+    assert escaped("a\u{2028}b\u{7f}") == "a\\u{2028}b\\u{7f}"
+}

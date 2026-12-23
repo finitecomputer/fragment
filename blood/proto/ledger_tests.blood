@@ -1,0 +1,64 @@
+namespace fragment.proto.ledger
+
+/// Goal: an item is told apart by the field it names, and a misspelt
+/// field is refused, not read as none. Method: each kind from literal
+/// JSON, then the shapes that are none.
+test "a quotes items are told apart by what they name" {
+    let ask: QuoteAsk = shape.read(js.obj([
+        ("items", js.list([js.obj([("key", js.text("elevenlabs:character")), ("units", shape.of(60000i64))]), js.obj([("key", js.text("fal")), ("calls", shape.of(40i64))]), js.obj([
+            ("model", js.text("cheap")),
+            ("input", shape.of(2000i64)),
+            ("cachedInput", shape.of(100i64)),
+            ("output", shape.of(500i64)),
+            ("calls", shape.of(3i64)),
+        ]), js.obj([
+            ("usage", js.obj([("kind", js.text("awake")), ("instance", js.text("2vcpu-6gib")), ("ms", shape.of(3600000i64))])),
+        ])])),
+    ]))?
+    assert ask.items[0] == Planned.Key(PlannedKey { key: "elevenlabs:character", units: .Some(60_000), calls: .None })
+    assert ask.items[1] == Planned.Key(PlannedKey { key: "fal", units: .None, calls: .Some(40) })
+    assert ask.items[2] == Planned.Model(PlannedModel { model: "cheap", input: 2000, cached_input: 100, cache_write: 0, output: 500, calls: .Some(3) })
+    assert (ask.items[3] is .Usage(u) && js.at(u.usage, "kind") == js.text("awake") && u.calls.is_none())
+    for bad in [
+        js.obj([("key", js.text("fal")), ("unit", shape.of(3i64))]),
+        js.obj([("key", js.text("fal")), ("model", js.text("cheap"))]),
+        js.obj([("model", js.text("cheap")), ("inputs", shape.of(3i64))]),
+        js.obj([("calls", shape.of(3i64))]),
+        js.obj([("key", shape.of(3i64))]),
+        js.obj([("key", js.text("fal")), ("calls", shape.of(-1i64))]),
+        js.obj([("key", js.text("fal")), ("output", shape.of(3i64))]),
+        js.obj([("model", js.text("cheap")), ("units", shape.of(3i64))]),
+        js.obj([("usage", js.obj([("kind", js.text("requests")), ("count", shape.of(1i64))])), ("units", shape.of(3i64))]),
+        js.obj([("usage", .Null)]),
+    ] {
+        assert (try shape.read<Planned>(bad.clone())).is_err() // {bad}
+    }
+    assert (try shape.read<QuoteAsk>(js.obj([("item", js.list([]))]))).is_err()
+    // an unknown item says why, and has no charge
+    let q = Quoted { priced_as: .None, each_micros: .None, calls: 1, charge_micros: .None, unknown: .Some(Unquoted.NoPrice) }
+    assert shape.of(q) == js.obj([("calls", shape.of(1i64)), ("unknown", js.text("no_price"))])
+}
+
+/// Goal: the shell reads a standing by its tag and its reason; the
+/// names are the documented ones. Method: each against literal JSON.
+test "standings and plans are the documented shape" {
+    assert shape.of(Standing.Ok) == js.obj([("standing", js.text("ok"))])
+    assert shape.of(Standing.AgentsStopped { why: Why.NoCredit }) == js.obj([("standing", js.text("agents_stopped")), ("why", js.text("no_credit"))])
+    assert shape.of(Standing.ReadOnly { why: Why.Overdrawn }) == js.obj([("standing", js.text("read_only")), ("why", js.text("overdrawn"))])
+    assert shape.of(Plan.SeatAlwaysOn) == js.text("seat_always_on")
+    assert shape.of(SeatState.PastDue) == js.text("past_due")
+    for why in [Why.Guest, Why.SeatCanceled, Why.NoCredit, Why.Overdrawn] {
+        let s = Standing.AgentsStopped { why }
+        assert shape.read<Standing>(shape.of(s))? == s
+    }
+}
+
+/// Requests are camelCase and refuse fields they do not name, so a
+/// misspelt `micros` is an error, not a grant of nothing.
+test "requests refuse unknown fields" {
+    let g: GrantCredit = shape.read(js.obj([("id", js.text("g1")), ("micros", shape.of(5i64)), ("by", js.text("stripe")), ("why", js.text("top-up"))]))?
+    assert g.micros == 5
+    assert (try shape.read<GrantCredit>(js.obj([("id", js.text("g1")), ("micro", shape.of(5i64)), ("by", js.text("stripe")), ("why", js.text(""))]))).is_err()
+    let cap: SetFragmentCap = shape.read(js.obj([("id", js.text("c1")), ("fragment", js.text("todo.ann")), ("micros", .Null)]))?
+    assert cap.micros == .None
+}

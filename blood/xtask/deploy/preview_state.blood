@@ -1,0 +1,219 @@
+/// What a checkout's branch preview is recorded as (its journal), and what
+/// its Workers answer beside it.
+namespace fragment.xtask.deploy.preview
+
+/// Release and classes, as the site at `origin` answers them.
+pub fn probe_releases(origin: str, expected: sorted.Set<str>, retry: Option<State>) -> (str, sorted.Set<str>) needs { task.All } fails { base.Oops } {
+    let client = http.Client.new(http.Options { redirects: 0, call_ns: .Some(os.secs(30)) })
+    let answered = try probed(client, origin, expected, retry)
+    client.free()
+    answered?
+}
+
+priv fn asked(client: http.Client, url: str) -> http.Whole needs { task.All } fails { base.Oops } {
+    client.whole(http.ask("GET", url), sh.ANSWER_MAX_BYTES) catch { e => fail base.oops("$e") }
+}
+
+priv fn probed(client: http.Client, origin: str, expected: sorted.Set<str>, retry: Option<State>) -> (str, sorted.Set<str>) needs { task.All } fails { base.Oops } {
+    let health = asked(client, "$origin/healthz")?
+    if health.status != 200 { fail base.oops("cell health check failed at $origin: ${health.status} ${http.reason(health.status)}") }
+    let cell = health.headers.get("x-fragment-deploy") ?? fail base.oops("missing cell release")
+    let known = match retry {
+        .Some(s) => !s.attached && s.owned.is_some() && s.accepts_retry(cell),
+        .None => true,
+    }
+    if !(fragment.core.release.valid(cell) && known) { fail base.oops("unexpected cell release at $origin") }
+    let seen = sorted.Set.new<str>()
+    for path in ["objects", "admin"] {
+        let response = asked(client, "$origin/healthz/$path")?
+        let split = path == "admin" && response.status == 503 && retry.is_some()
+        if !split && response.status != 200 { fail base.oops("$path health check failed at $origin: ${response.status} ${http.reason(response.status)}") }
+        // platform_origin stamps both responses with the cell's release.
+        // The JSON names the Worker that actually probed the objects.
+        let header = response.headers.get("x-fragment-deploy") ?? fail base.oops("missing release")
+        let body = sh.parse_bytes(response.body)?
+        let worker = js.at(body, "release").as_str() ?? fail base.oops("missing Worker release")
+        let objects = js.at(body, "objects")
+        if js.object(objects).is_none() { fail base.oops("missing object health") }
+        let required = match retry { .Some(s) => s.classes_for(worker, expected), .None => expected.clone() }
+        let named = js.members(objects)
+        let reported = sorted.Set.of(named.map({ pair => pair.0.clone() }))
+        if !(cell == header
+            && !reported.is_empty()
+            && is_subset(required, reported)
+            && (path == "objects" || split || seen == reported)
+            && named.all({ pair => js.object(pair.1).is_some() && js.members(pair.1).len() == 1 })) { fail base.oops("inconsistent Worker releases at $origin") }
+        if split {
+            // The old admin's upload failed. Only a managed retry can accept
+            // refusals from the attempted cell, never final verification.
+            let held = retry is .Some(s) && (s.release == worker || s.observed.contains(worker))
+            if !(held
+                && worker != header
+                && named.any({ pair => js.word(pair.1, "refusedBy") == header })
+                && named.all({ pair => js.word(pair.1, "release") == worker || js.word(pair.1, "refusedBy") == header })) { fail base.oops("unexpected admin refusal at $origin") }
+        } else if !(worker == header && named.all({ pair => js.word(pair.1, "release") == worker })) {
+            fail base.oops("inconsistent object releases at $origin")
+        }
+        if path == "objects" {
+            seen = reported
+        }
+    }
+    (cell, seen)
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct State {
+    pub root: str,
+    pub branch: str,
+    pub config: str,
+    pub config_hash: str,
+    pub attached: bool,
+    pub release: str,
+    pub source: str,
+    // Older records and attachments have no verified profile. Refresh a
+    // managed deployment once before reusing it.
+    @std.Json(default: true)
+    pub profile: Option<fragment.xtask.build.Profile>,
+    // Bind each probe to the Worker that answered, even across checkout
+    // edits and a split cell/admin rollout. Keep observed partial releases
+    // until a replacement passes every check.
+    @std.Json(default: true)
+    pub classes: sorted.Set<str>,
+    @std.Json(default: true)
+    pub observed: sorted.Map<str, sorted.Set<str>>,
+    @std.Json(default: true)
+    pub deploying_classes: sorted.Set<str>,
+    @std.Json(default: true)
+    pub deploying: Option<str>,
+    pub active: Option<str>,
+    pub pending: Vec<str>,
+    @std.Json(default: true)
+    pub owned: Option<sorted.Map<str, str>>,
+    @std.Json(default: true)
+    pub retiring: bool,
+    @std.Json(default: true)
+    pub hermes_base: Option<str>,
+    @std.Json(default: true)
+    pub hermes_pin: Option<str>,
+}
+
+pub fn State.reusable(me: State, request: Publish) -> bool {
+    !me.release.is_empty() && me.deploying.is_none() && me.profile == .Some(request.profile) && me.source == request.source
+}
+
+pub fn State.can_retire(me: State, branch: str, dry: bool) fails { base.Oops } {
+    if me.attached || me.branch != branch || me.owned.is_none() { fail base.oops("teardown requires this checkout's managed branch") }
+    if !(dry || (me.active.is_none() && me.pending.is_empty())) { fail base.oops("first use scenario down --run <id> or scenario clean to retire the test data") }
+}
+
+pub fn State.accepts_retry(me: State, release: str) -> bool {
+    if me.release == release || me.observed.contains(release) { return true }
+    me.deploying is .Some(expected) && matches_release(expected, release)
+}
+
+pub fn State.classes_for(me: State, worker: str, verified: sorted.Set<str>) -> sorted.Set<str> {
+    if worker == me.release {
+        verified.clone()
+    } else {
+        me.observed.get(worker) ?? me.deploying_classes.clone()
+    }
+}
+
+pub fn State.verified_classes(me: State) -> sorted.Set<str> needs { task.All } fails { base.Oops } {
+    if !me.classes.is_empty() {
+        return me.classes.clone()
+    }
+    // Old journals and attachments: recover the release's own config
+    // from Git. Dirty bytes may be gone, so require matching nonempty
+    // public class lists and check the target separately before reuse.
+    if !me.source.is_empty() && std.bytes.of_str(me.source).all({ b => std.text.is_ascii_hexdigit(b) }) {
+        let bytes = git(me.root, ["show", "${me.source}:cell/wrangler.jsonc"])?
+        return classes(sh.parse(fragment.devstack.strip_comments(base.utf8(bytes)?))?)?
+    }
+    sorted.Set.new<str>()
+}
+
+pub fn State.check_live(mut me: State, origin: str, request: Publish, target: sorted.Set<str>) -> bool needs { task.All } fails { base.Oops } {
+    if me.release.is_empty() {
+        return false
+    }
+    let retry = me.deploying.is_some()
+    let (cell, reported) = probe_releases(origin, me.verified_classes()?, if retry { Option<State>.Some(me.clone()) } else { .None })?
+    if cell != me.release {
+        if !retry { fail base.oops("the deployment changed. Refusing to reuse another release") }
+        let _ = me.observed.insert(cell, reported)
+    } else if me.reusable(request) {
+        if !is_subset(target, reported) { fail base.oops("missing preview Durable Objects") }
+        return true
+    }
+    false
+}
+
+pub fn State.begin(mut me: State, expected: str, target: sorted.Set<str>) {
+    me.deploying = .Some(expected.clone())
+    me.deploying_classes = target.clone()
+}
+
+/// Pin an open legacy dirty window immediately after the child exits,
+/// before fallible inventory or probe steps run: exact reported ID on
+/// success, or bounded `[start, end]` window on failure.
+pub fn State.record_publish_outcome(mut me: State, expected: str, legacy_dirty: bool, ok: bool, deployed_id: Option<str>, end_s: u64) -> str fails { base.Oops } {
+    if !legacy_dirty {
+        return expected.clone()
+    }
+    if ok {
+        if deployed_id is .Some(id) && matches_release(expected, id) {
+            me.deploying = .Some(id.clone())
+            return id.clone()
+        }
+        if close_dirty_window(expected, end_s) is .Some(bounded) {
+            me.deploying = .Some(bounded.clone())
+        }
+        fail base.oops("legacy deploy did not report a matching deployed release")
+    }
+    let bounded = close_dirty_window(expected, end_s) ?? expected.clone()
+    me.deploying = .Some(bounded.clone())
+    bounded
+}
+
+pub fn State.complete(mut me: State, request: Publish, release: str) {
+    me.deploying = .None
+    me.observed = sorted.Map.new<str, sorted.Set<str>>()
+    me.classes = me.deploying_classes.clone()
+    me.deploying_classes = sorted.Set.new<str>()
+    me.source = request.source.clone()
+    me.profile = .Some(request.profile)
+    me.release = release.clone()
+}
+
+pub fn State.require_run(me: State, expected: str) fails { base.Oops } {
+    if me.active != .Some(expected.clone()) { fail base.oops("stale run id. Check cargo xtask scenario status") }
+}
+
+pub fn State.publish(mut me: State, run: str) {
+    let kept = me.pending.filter({ id => id != run })
+    if me.active is .Some(old) {
+        kept.push(old.clone())
+    }
+    me.pending = kept
+    me.active = .Some(run.clone())
+}
+
+pub fn State.validate(me: State, root: str) fails { base.Oops } {
+    if !(paths.same(me.root, root) && fragment.devstack.valid_branch(me.branch) && me.branch != "preview" && me.branch != "production") { fail base.oops("wrong preview owner or branch") }
+    if !(me.attached || managed_branch(me.branch)) { fail base.oops("invalid managed branch") }
+    for id in seq.joined(me.pending, seq.some(me.active.clone())) {
+        if !(id.len() == 10 && std.bytes.of_str(id).all({ b => std.text.is_ascii_hexdigit(b) })) { fail base.oops("invalid run id") }
+    }
+    if me.active is .Some(id) && me.pending.contains(id) { fail base.oops("an active run cannot be swept") }
+}
+
+// The existing image command writes the deploy config entry in its summary.
+pub fn image_reference(report: str, account: str) -> str fails { base.Oops } {
+    let entry = std.text.lines(report).find({ line => line.starts_with("\"hermes\":") }) ?? fail base.oops("no Hermes image in build report")
+    let parsed = sh.parse("{${base.trim_end(entry, ",")}}")?
+    let pin = js.at(js.at(parsed, "hermes"), "image").as_str() ?? fail base.oops("no digest in image report")
+    if !(fragment.xtask.deploy.pinned_ok(pin, account) && pin.contains("/fragment-scenario-hermes@")) { fail base.oops("invalid scenario image") }
+    pin
+}

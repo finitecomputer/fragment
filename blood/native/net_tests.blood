@@ -1,0 +1,126 @@
+namespace net
+
+/// A listener of this test's, and its port.
+priv fn door() -> (Listener, u16) needs { task.All } fails { os.Error } {
+    let l = listen(std.sys.SocketAddr.localhost(0))?
+    match (try l.port()) {
+        .Ok(port) => (move l, port),
+        .Err(e) => {
+            l.close()
+            fail e
+        }
+    }
+}
+
+/// Says back what it hears, until its peer ends.
+priv fn echo(move s: Stream) needs { task.All } {
+    let buf = Vec.filled<u8>(4096, 0)
+    loop {
+        let n = s.read(mut buf) catch { _ => break }
+        if n == 0 {
+            break
+        }
+        let _ = s.write_all(buf[0..n]) catch { _ => break }
+    }
+    s.close()
+}
+
+priv fn echo_door(l: Listener, stop: chan.Watch<bool>, jobs: task.Jobs<Stream>) needs { task.All } {
+    loop {
+        let got = task.select<Option<Stream>>({ mut w => if stop.is(true, w) { .Some(.None) } else {
+            match l.poll(mut w) {
+                .Some(.Ok(s)) => .Some(.Some(move s)),
+                .Some(.Err(_)) => .None,
+                .None => .None,
+            }
+        } })
+        match move got {
+            .Some(.Some(s)) => jobs.go(move s),
+            .Some(.None) => return,
+            .None => return,
+        }
+    }
+}
+
+priv fn asks(port: u16, n: u64) -> bool needs { task.All } {
+    let s = connect("127.0.0.1", port, clock.after(os.secs(10))) catch { e => {
+        os.warn("asks $n: $e")
+        return false
+    } }
+    s.deadline(clock.after(os.secs(10)))
+    let word = std.bytes.of_str("hello from $n")
+    let heard = Vec.filled<u8>(word.len(), 0)
+    let ok = (try s.write_all(word)).is_ok() && (try s.read_exact(mut heard)).is_ok() && heard == word
+    s.close()
+    ok
+}
+
+test "many clients at once are each answered" {
+    provide { task.Host } {
+        let (l, port) = door()?
+        let stop = chan.Watch.new(false)
+        let jobs = task.Jobs.new<Stream>()
+        let good = std.sync.Atomic.new(0u64)
+        scope {
+            let work = fork { jobs.run({ move s => echo(move s) }) }
+            let accepts = fork { echo_door(l, stop, jobs) }
+            let asked = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for n in 0..60 {
+                asked.push_linear(fork { asks(port, n) })
+            }
+            Vec.drain_with(move asked, { move t => if std.tasks.Task.join_ok(move t) { let _ = good.fetch_add(1, .AcqRel) } })
+            let _ = stop.set(true)
+            std.tasks.Task.join_ok(move accepts)
+            jobs.close()
+            std.tasks.Task.join_ok(move work)
+        }
+        jobs.free_with({ move s => s.close() })
+        stop.free()
+        l.close()
+        assert good.load(.Acquire) == 60
+    }
+}
+
+priv fn delays_nothing(s: Stream) -> bool needs { task.All } {
+    let on = std.os.get_option(s.fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY) catch { _ => base.broken("TCP_NODELAY is not told") }
+    on != 0
+}
+
+/// Off, as tokio leaves what it takes: a small write waits until the peer has
+/// the one before it.
+test "a stream's small writes wait, or not, as it is told" {
+    provide { task.Host } {
+        let (near, far) = joined()?
+        let off = try far.set_nodelay(false)
+        let waits = !delays_nothing(far)
+        let on = try far.set_nodelay(true)
+        let hurries = delays_nothing(far)
+        far.close()
+        near.close()
+        assert off.is_ok() && on.is_ok()
+        assert waits
+        assert hurries
+    }
+}
+
+/// Two ends of one TCP connection.
+priv fn joined() -> (Stream, Stream) needs { task.All } fails { os.Error } {
+    let (l, port) = door()?
+    let near = connect("127.0.0.1", port, clock.after(os.secs(10))) catch { e => {
+        l.close()
+        fail e
+    } }
+    let got = l.accept()
+    l.close()
+    match move got {
+        .Some(.Ok(far)) => (move near, move far),
+        .Some(.Err(e)) => {
+            near.close()
+            fail e
+        }
+        .None => {
+            near.close()
+            base.broken("the listener is closed")
+        }
+    }
+}

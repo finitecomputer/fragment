@@ -1,0 +1,56 @@
+namespace fragment.core.embed
+
+priv fn show(x: Slot) -> str {
+    "${fragment.core.cmp.s(x.upstream)} ${x.dimensions} ${fragment.core.cmp.s(x.version)} ${x.max_input_tokens} ${x.private} ${fragment.core.cmp.s(x.document_prefix)} ${fragment.core.cmp.s(x.query_prefix)} ${x.inputs_max} ${fragment.core.cmp.s(x.space())} ${fragment.core.cmp.s(x.search_space())}"
+}
+
+priv fn slot_case(a: Vec<str>) -> str {
+    let v = fragment.core.cmp.json(a[0])
+    let out = match (try slot_of(mut v)) { .Ok(x) => "O ${show(x)}", .Err(e) => "E ${e.says}" }
+    "$out\n${v.encode()}"
+}
+
+priv fn retry_case(a: Vec<str>) -> str {
+    let header = if a[0] == "-none-" { Option<str>.None } else { Option<str>.Some(a[0].clone()) }
+    "${retry_after_ms(header, a[1])}"
+}
+
+priv fn rows() -> Vec<Slot> {
+    seq.map([
+        r#"{"provider":"workers_ai","model":"@cf/baai/bge-m3","dimensions":1024}"#,
+        r#"{"provider":"openai","base_url":"https://inference.tinfoil.sh/v1","model":"nomic-embed-text","dimensions":768,"version":"nomic-v1.5","private":true,"document_prefix":"search_document: ","query_prefix":"search_query: ","inputs_max":32,"price":{"input":0.05,"output":0}}"#,
+        r#"{"provider":"openai","base_url":"http://127.0.0.1:8080/v1","model":"BAAI/bge-m3","dimensions":3,"version":"2024-01","max_input_tokens":8192,"price":{"input":0,"output":0}}"#,
+    ], { row =>
+        let v = js.obj([("embeddings", fragment.core.cmp.json(row))])
+        slot_of(mut v) ?? base.broken("a slot")
+    })
+}
+
+priv fn bound_case(slots: [Slot], a: Vec<str>) -> str {
+    let slot = slots[fragment.core.cmp.count(a[0])].clone()
+    match (try bound(fragment.core.cmp.json(a[1]), slot)) {
+        .Err(e) => "E ${e.message()}",
+        .Ok(b) => "O ${if b.format == Format.Float { "f" } else { "b" }} ${fragment.core.cmp.s(b.inputs)} ${request(slot, b.inputs).encode()} ${estimated_tokens(b.inputs)}",
+    }
+}
+
+priv fn answer_case(slots: [Slot], a: Vec<str>) -> str {
+    let slot = if a[0] == "w" { Slot { dimensions: 3, ..slots[0].clone() } } else { slots[2].clone() }
+    let asked = fragment.core.cmp.count(a[1])
+    let v = fragment.core.cmp.json(a[3])
+    let inputs = seq.repeat("ab cd", asked)
+    let usage = usage_of(slot, inputs, v)
+    let format = if a[2] == "f" { Format.Float } else { Format.Base64 }
+    let out = match (try answer(slot, asked, v)) {
+        .Ok(w) => "O ${reply(slot, format, w, usage).encode()}",
+        .Err(e) => "E ${e.message()}",
+    }
+    let used = match usage { .None => "none", .Some(u) => fragment.core.cmp.s(u) }
+    "$out\n$used"
+}
+
+test "cmp eslot" { provide { os.Host } { assert fragment.core.cmp.differ("eslot", { a => slot_case(a) })? == "" } }
+test "cmp tokens" { provide { os.Host } { assert fragment.core.cmp.differ("tokens", { a => "${tokens_max(a[0])}" })? == "" } }
+test "cmp retry" { provide { os.Host } { assert fragment.core.cmp.differ("retry", { a => retry_case(a) })? == "" } }
+test "cmp ebound" { provide { os.Host } { let slots = rows(); assert fragment.core.cmp.differ("ebound", { a => bound_case(slots, a) })? == "" } }
+test "cmp eanswer" { provide { os.Host } { let slots = rows(); assert fragment.core.cmp.differ("eanswer", { a => answer_case(slots, a) })? == "" } }

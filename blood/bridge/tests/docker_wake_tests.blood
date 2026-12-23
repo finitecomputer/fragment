@@ -1,0 +1,546 @@
+/// The Docker tests (`docker_tests` says what they are): a cold wake by its steps, and what a start waits for.
+namespace fragment.bridge.tests.docker
+
+/// A cold start's steps to its first reply, each in ms since `from` (ms
+/// since the epoch): the image's own events since then, by their `at`; the
+/// message; the model's first call after it; the reply. A step not found
+/// is `-`.
+fn cold_steps(logs: str, from: u64, fake: fragment.bridge.tests.support.fake.Fake, chat: str, message: std.json.Value, model: fragment.bridge.tests.support.model.Model) -> str needs { bridge.All } {
+    let turn = turn_of("juniper--k3x9", chat, message)
+    let events = events_since(logs, from)
+    let said = js.at(message, "at").as_u64()
+    let replies = seq.keep(fake.seen().records(chat, "chat"), { r => js.word(js.at(r, "body"), "turn") == turn && js.pointer(js.at(r, "body"), "/kind").is_none() })
+    let reply: Option<u64> = if replies.is_empty() { .None } else { js.at(replies[0], "at").as_u64() }
+    let asked: Option<u64> = if said is .Some(m) {
+        seq.least(seq.map(seq.keep(model.calls(), { c => c.path.ends_with("/chat/completions") && c.at >= m }), { c => c.at }))
+    } else {
+        .None
+    }
+    let steps: Vec<(str, Option<u64>)> = [
+        ("message", said),
+        ("boot", first_at(events, "boot.main", .None)),
+        ("configured", first_at(events, "boot.configured", .None)),
+        ("last life ended", first_at(events, "boot.cut_turns_settled", .None)),
+        ("gateway told", first_at(events, "boot.ready", .None)),
+        ("bridge listed its chats", first_at(events, "discover", .None)),
+        ("turn claimed", first_at(events, "turn.claiming", .Some(turn.clone()))),
+        ("gateway up", first_at(events, "relay.connected", .None)),
+        ("turn handed", first_at(events, "relay.inbound", .Some(turn))),
+        ("model asked", asked),
+        ("first reply", reply),
+    ]
+    let told: Vec<str> = []
+    for (name, at) in steps {
+        told.push("$name ${if at is .Some(ms) { "${ms.to_i64() - from.to_i64()}" } else { "-" }}")
+    }
+    std.text.join(told, ", ")
+}
+
+/// When the first `name` event (of `turn`, if given) was.
+priv fn first_at(events: [std.json.Value], name: str, turn: Option<str>) -> Option<u64> {
+    let its = seq.keep(events, { e => js.word(e, "event") == name && (turn.is_none() || js.at(e, "turn").as_str() == turn) })
+    if its.is_empty() { .None } else { js.at(its[0], "at").as_u64() }
+}
+
+/// Hermes' own steps since `from` (ms since the epoch; the image's
+/// `start_timing.py`): each as `step@end+ms`, its end in ms from `from`
+/// (its start is its end less its ms). Asserts every step it times is
+/// found in this Hermes, and that `required` were timed.
+fn hermes_steps(logs: str, from: u64, required: [str]) -> str needs { bridge.All } {
+    let events = events_since(logs, from)
+    let off = seq.keep(events, { e => js.word(e, "event") == "hermes.timing_missing" || js.word(e, "event") == "hermes.timing_failed" })
+    if !off.is_empty() {
+        fragment.bridge.tests.support.broken<()>("every step start_timing.py names is this Hermes' own: ${listed(off)}")
+    }
+    let steps = seq.keep(events, { e => js.word(e, "event") == "hermes.step" })
+    for step in required {
+        if !steps.any({ e => js.word(e, "step") == step }) {
+            fragment.bridge.tests.support.broken<()>("Hermes timed its $step: ${listed(steps)}")
+        }
+    }
+    let told: Vec<str> = []
+    for e in events {
+        let name = js.word(e, "event")
+        if name == "hermes.preloaded" || name == "hermes.go" || name == "hermes.main" {
+            told.push("${base.cut_start(name, "hermes.")}@${ms_after(e, from)}")
+        }
+    }
+    for e in steps {
+        let failed = if js.at(e, "failed") == js.yes(true) { "!" } else { "" }
+        told.push("${js.at(e, "step").as_str() ?? "?"}@${ms_after(e, from)}+${std.json.encode(js.at(e, "ms"))}$failed")
+    }
+    std.text.join(told, ", ")
+}
+
+/// How long after `from` the event `e` was, or -1.
+priv fn ms_after(e: std.json.Value, from: u64) -> i64 {
+    if js.at(e, "at").as_u64() is .Some(at) { at.to_i64() - from.to_i64() } else { -1 }
+}
+
+/// Hermes' steps in `c`'s log since `from` (`hermes_steps`), once each of
+/// `required` is timed: a start's own steps may end after its first turn
+/// has answered (its wiring's end outlasts the turn's), so they are waited
+/// for, at most 30 s.
+fn hermes_steps_in(c: Container, from: u64, required: [str]) -> str needs { bridge.All } {
+    let t = clock.now()
+    loop {
+        let logs = c.logs()
+        let events = events_since(logs, from)
+        let steps = seq.map(seq.keep(events, { e => js.word(e, "event") == "hermes.step" }), { e => js.word(e, "step") })
+        if required.all({ step => seq.has(steps, step) }) || (clock.now() - t) > os.secs(30) {
+            return hermes_steps(logs, from, required)
+        }
+        let _ = task.sleep(os.ms(250))
+    }
+}
+
+/// The steps of Hermes' start and first turn each wake in
+/// `a_cold_wake_by_its_steps` times (FIN-1203): from the gateway made to
+/// its first model call.
+const HERMES_STEPS: [str; 12] = ["config", "runtime", "mcp_tools", "runner", "start", "relay_connect", "warm_up", "finish_startup_restore", "inbound", "handle_message", "agent", "api_request"]
+
+/// Each call's hop to the platform in `a_cold_wake_by_its_steps`: a guess
+/// (the hop from a container to the cell is not measured), so the boot's
+/// calls in a row cost what calls over a network do.
+const HOP_MS: u64 = 50
+
+/// Goal (a wake's own seconds): a cold Hermes' first reply, timed step by
+/// step: a first start (no profile on disk yet), then snapshot wakes, each
+/// a SIGTERM and a start with the disk as the last life left it and no
+/// restore pending (a container snapshot keeps files, not processes), its
+/// message waiting as it starts, as a wake's is. Each wake answers; each
+/// prints its steps since its start. Each wake ends the last life and
+/// writes each profile before its gateway starts; one whose agent left
+/// while it slept is retired, never swept.
+@tag("docker")
+test "a cold wake by its steps" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            // two agents, as many people have: the boot's work is per agent
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper", "rowan"])
+            fake.with({ mut w => w.hop_ms = HOP_MS })
+            let chat = fake.chat("talk", ["juniper"])
+            let first = says(fake, chat, "hello")
+            let from = fragment.bridge.log.now_ms()
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [])
+            answered(fake, chat, first, "the first start's reply")
+            os.warn("hermes: a first start, its steps since docker run: ${cold_steps(c.logs(), from, fake, chat, first, model)}")
+            os.warn("hermes: a first start, Hermes' own: ${hermes_steps_in(c, from, HERMES_STEPS)}")
+            for wake in 1..=5 {
+                let (_, code) = c.sigterm()
+                assert code == 0 // a clean stop before wake {wake}
+                let message = says(fake, chat, "wake $wake")
+                let from = fragment.bridge.log.now_ms()
+                c.start()
+                answered(fake, chat, message, "a snapshot wake's reply")
+                os.warn("hermes: snapshot wake $wake, its steps since its start: ${cold_steps(c.logs(), from, fake, chat, message, model)}")
+                os.warn("hermes: snapshot wake $wake, Hermes' own: ${hermes_steps_in(c, from, HERMES_STEPS)}")
+                // the last life is ended, and each profile written, before the gateway starts
+                let events = events_since(c.logs(), from)
+                let gateway = at_event(events, "boot.ready", .None)
+                assert earlier(at_event(events, "boot.cut_turns_settled", .None), gateway) && earlier(at_event(events, "profile.written", .Some("juniper--k3x9")), gateway) && earlier(at_event(events, "profile.written", .Some("rowan--k3x9")), gateway) // wake {wake}: the last life ended, each profile written, then the gateway
+            }
+            // Unassigned while asleep: its profile is retired before the gateway and
+            // its database is not the last life's sweep's (the agents' only), so
+            // nothing of it can hold up juniper's; juniper answers.
+            let _ = c.sigterm()
+            fake.remove_agent("rowan")
+            let message = says(fake, chat, "rowan left")
+            let from = fragment.bridge.log.now_ms()
+            c.start()
+            answered(fake, chat, message, "the wake's reply after rowan left")
+            let events = events_since(c.logs(), from)
+            let swept = at_event(events, "boot.cut_turns_settled", .None)
+            let retired = at_event(events, "boot.profile_retired", .Some("rowan--k3x9"))
+            let gateway = at_event(events, "boot.ready", .None)
+            assert earlier(swept, gateway) && earlier(retired, gateway) // rowan's profile retired and the last life swept, then the gateway: {swept:?} {retired:?} {gateway:?}
+            assert js.at(events[base.must(swept, "it is there")], "dbs") == js.of(2u64) // the home's database and juniper's: {}
+            assert js.at(events[base.must(retired, "it is there")], "ok") == js.yes(true)
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Waits for the reply to `message` on juniper's `chat`.
+priv fn answered(fake: fragment.bridge.tests.support.fake.Fake, chat: str, message: std.json.Value, what: str) needs { bridge.All } {
+    let turn = turn_of("juniper--k3x9", chat, message)
+    fake.until(180_000, what, { w => reply_of(w, chat, turn).is_some() })
+}
+
+/// Goal: a restore never counts on the boot having made `/data`. The image
+/// has none (a directory of an image layer cannot be swapped for a restored
+/// one), and a started image's pre-init makes it only as it runs, so the
+/// platform's restore makes it, as `Container::restore` does: a restore that
+/// counted on the boot raced the start (master's images run 44766391835,
+/// `teammates_ask_each_other`: `destination "…:/data" must be a
+/// directory`). Method: the window held open, a container whose pre-init
+/// never runs, restored into.
+@tag("docker")
+test "a restore never counts on the boot making data" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+        let c = Container.idle(hermes_tag())
+        assert !c.exec(["test", "-e", "/data"]) // the image has no /data: only its pre-init makes one
+        let dir = paths.join(fragment.bridge.tests.support.target_tmp(), "restore-makes-data")
+        let _ = (try files.remove_dir_all(dir))
+        base.sure((try files.create_dir_all(paths.join(dir, "data/hermes"))), "made")
+        base.sure((try files.write_text(paths.join(dir, "data/hermes/probe"), "restored\n")), "written")
+        let save = paths.join(dir, "save.tar")
+        assert base.sure((try proc.Command.new("tar").args(["-C", paths.join(dir, "data"), "-cf", save.clone(), "."]).status()), "tar runs").success()
+        c.restore(save)
+        assert c.exec_out(["cat", "/data/hermes/probe"]) == "restored\n"
+        c.drop()
+    }
+}
+
+/// Goal (FIN-542): a Claude agent's first turn waits for its own files:
+/// the ready file says it is ready for Claude only once a sync restored
+/// them, and until then the bridge holds its turns, never dropping them.
+/// Invalid, then restart: its files' listing failing at a start keeps its
+/// turn waiting, the sync tried again until it answers; the same for one
+/// assigned while the computer runs. Valid: a Hermes agent switched to
+/// Claude while its files cannot be read gets no Claude turn until its
+/// soul is in its folder. A Claude turn here is Claude Code's install card.
+@tag("docker")
+test "a claude agent waits for its files" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let workshop = fake.chat("workshop", ["rowan"])
+            fake.add_agent_with("rowan", r#"{"tier":"cheap","runtime":"claude"}"#)
+            put_quietly(fake, "rowan--k3x9", "SOUL.md", b"You are Rowan.\n")
+            put_quietly(fake, "juniper--k3x9", "SOUL.md", b"You are Juniper.\n")
+            // rowan's files don't list for its start's sync and the next tries,
+            // and a message waits for it
+            fake.with({ mut w => let _ = w.fail_files.insert("rowan--k3x9", 3) })
+            let rowan_turn = turn_of("rowan--k3x9", workshop, says(fake, workshop, "hello rowan"))
+            let chat = fake.chat("talk", ["juniper"])
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [])
+
+            // a start whose first reads of rowan's files fail
+            claude_turn_after_its_soul(fake, c, workshop, rowan_turn, "rowan")
+            assert sync_failed(c, "rowan") // its start's sync failed
+            assert fake.seen().fail_files.at("rowan--k3x9") == 0 // tried again until it answered
+
+            // one assigned while the computer runs, its files failing too
+            let grove = fake.chat("grove", ["hazel"])
+            fake.with({ mut w => let _ = w.fail_files.insert("hazel--k3x9", 3) })
+            fake.add_agent_with("hazel", r#"{"tier":"cheap","runtime":"claude"}"#)
+            put_quietly(fake, "hazel--k3x9", "SOUL.md", b"You are Hazel.\n")
+            let hazel_turn = turn_of("hazel--k3x9", grove, says(fake, grove, "hello hazel"))
+            claude_turn_after_its_soul(fake, c, grove, hazel_turn, "hazel")
+            assert sync_failed(c, "hazel") // its first syncs failed
+
+            // juniper, of Hermes', switched to Claude while its files can't be read:
+            // a message to it gets no Claude turn before its soul is in its folder
+            assert !c.exec(["test", "-f", "/data/work/juniper--k3x9/SOUL.md"]) // a Hermes agent's soul is in its profile
+            fake.with({ mut w =>
+                let _ = w.fail_files.insert("juniper--k3x9", 6)
+                w.put_file("juniper--k3x9", "agent.json", b"{\"tier\":\"cheap\",\"runtime\":\"claude\"}".to_vec())
+            })
+            // the boot and the bridge each read it as Claude's (the boot's change of
+            // the ready file has the bridge read the computer again at once)
+            let t = clock.now()
+            while read_as(c, "claude") < 2 {
+                assert (clock.now() - t) < os.secs(120) // juniper never read as Claude's by both: {}
+                let _ = task.sleep(os.ms(200))
+            }
+            let juniper_turn = turn_of("juniper--k3x9", chat, says(fake, chat, "hello juniper"))
+            claude_turn_after_its_soul(fake, c, chat, juniper_turn, "juniper")
+            assert sync_failed(c, "juniper") // its first syncs for Claude failed
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Whether a sync of `label`'s files failed.
+priv fn sync_failed(c: Container, label: str) -> bool needs { bridge.All } {
+    c.logs().lines().any({ l => l.contains("\"sync.failed\"") && l.contains("$label--k3x9") })
+}
+
+/// Goal: a Claude agent's first turn after a start waits for none of
+/// Hermes' steps (its agents' profiles, its databases' leases and cut
+/// turns, its stored prompts): the bridge runs it once its own files are
+/// back, and Hermes' agents join the ready file when theirs are done.
+/// Method: a Hermes agent's files are listed slowly (held), so its profile
+/// can't be written; the Claude agent's waiting message still gets its
+/// turn (Claude Code's install card, none being installed here) while the
+/// Hermes agent is not ready yet. It is named from the first, ready for no
+/// runtime, and its screen not named: a message waiting for it waits, never
+/// dropped as an agent's that left (Codex on #1850). Let go, it is ready for
+/// Hermes and answers. Before, the turn came only once the boot's listing
+/// gave up (`HTTP_TIMEOUT_MS`), the Hermes agent ready with it.
+@tag("docker")
+test "a claude agents turn waits for none of hermes steps" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let workshop = fake.chat("workshop", ["rowan"])
+            fake.add_agent_with("rowan", r#"{"tier":"cheap","runtime":"claude"}"#)
+            put_quietly(fake, "rowan--k3x9", "SOUL.md", b"You are Rowan.\n")
+            let asked = says(fake, workshop, "hello rowan")
+            let turn = turn_of("rowan--k3x9", workshop, asked)
+            let talk = fake.chat("talk", ["juniper"])
+            let asked = says(fake, talk, "hello juniper")
+            let juniper_turn = turn_of("juniper--k3x9", talk, asked)
+            fake.with({ mut w => let _ = w.hold_files_of.insert("juniper--k3x9") })
+            let c = Container.run(hermes_tag(), fake.addr.port(), model.addr.port(), [])
+
+            let t = clock.now()
+            while !asks_install(fake.seen(), workshop, turn) {
+                assert (clock.now() - t) < os.secs(120) // rowan's Claude turn never came: {}
+                let _ = task.sleep(os.ms(100))
+            }
+            let named = ready_file(c)
+            assert named.contains(r#""rowan--k3x9":"claude""#) && !named.contains(r#""juniper--k3x9":"#) // rowan's turn came before juniper's profile was written: {named}
+            assert named.contains(r#""juniper--k3x9""#) // juniper named from the first, its turns waiting: {named}
+            assert !screens_file(c).contains("juniper--k3x9") // no screen before its profile
+            // on a loaded runner the turn may come before the boot asks for
+            // juniper's files: the hold taken before it is let go
+            fake.until(60_000, "Hermes' steps held at juniper's files", { w => w.files_held > 0 })
+
+            fake.with({ mut w => let _ = w.hold_files_of.remove("juniper--k3x9") })
+            let t = clock.now()
+            while !ready_file(c).contains(r#""juniper--k3x9":"hermes""#) {
+                assert (clock.now() - t) < os.secs(120) // juniper never named ready for Hermes: {}
+                let _ = task.sleep(os.ms(200))
+            }
+            assert c.exec(["test", "-d", "/data/hermes/profiles/juniper--k3x9"]) // juniper's profile written
+            fake.until(180_000, "juniper's waiting turn answered", { w => ended_turn(w, talk, juniper_turn) })
+            assert !c.logs().contains("\"turn.dropped\"") // no turn dropped
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal: a stop while Hermes' steps still run, a Claude agent's turn begun
+/// beside them, is the ordered one at once: the bridge told, the disk's
+/// final flush, the exit. Invalid before: the boot took SIGTERM only once
+/// its steps were done, so a step still waiting (juniper's files, held)
+/// held the stop past its bound, the bridge running on.
+@tag("docker")
+test "a stop while hermes steps run flushes at once" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        if fragment.bridge.tests.support.platform() != "linux/amd64" {
+            os.warn("disk: skipped on ${fragment.bridge.tests.support.platform()}: the image's FPAC has no arm64 build (images/hermes/Dockerfile)")
+            return
+        }
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let _ = build(repo_dir(), "images/hermes/Dockerfile", hermes_tag())
+            let fake = fragment.bridge.tests.support.fake.Fake.start(ground, "0.0.0.0:0", ["juniper"])
+            let workshop = fake.chat("workshop", ["rowan"])
+            fake.add_agent_with("rowan", r#"{"tier":"cheap","runtime":"claude"}"#)
+            let asked = says(fake, workshop, "hello rowan")
+            let turn = turn_of("rowan--k3x9", workshop, asked)
+            fake.with({ mut w => let _ = w.hold_files_of.insert("juniper--k3x9") })
+            let remote = fragment.bridge.tests.support.fpac.Remote.start(ground, paths.join(fragment.bridge.tests.support.target_tmp(), "fpac-remote"))
+            let forwarder = fragment.bridge.tests.support.fpac.Forwarder.start(docker(), hermes_tag(), remote)
+            let route = "fpac.fragment.internal:${forwarder.ip}"
+            let c = Container.run_with(Runtime.Hosted, hermes_tag(), fake.addr.port(), model.addr.port(), [("FRAGMENT_DISK", "fpac")], ["--privileged", "--add-host", route])
+
+            fake.until(180_000, "rowan's Claude turn", { w => asks_install(w, workshop, turn) })
+            // on a disk the Claude turn may come before the boot asks for juniper's files
+            fake.until(60_000, "Hermes' steps held at juniper's files", { w => w.files_held > 0 })
+            let stop = stopped_within(c, os.secs(60))
+            if stop.is_none() {
+                let stuck = still_running(c)
+                let _ = dockered(["kill", c.id.clone()])
+                lost(c, "no exit within 60 s of its signal; still running:\n$stuck\nthe container said:\n${c.logs()}")
+            }
+            let (took, code) = stop ?? (0, -1)
+            let events = events_since(c.logs(), 0)
+            let flushed = the_event(c, events, "boot.disk_flushed")
+            os.warn("disk: exited $code ${base.tenths(took.to_f64() / 1000000000.0)} s after its signal; ${std.json.encode(flushed)}")
+            assert code == 0 // {}
+            // within its signal's bound (5 s, docs/computers.md), with a runner's
+            // slack: before, it waited for the held request to give up (15 s,
+            // `HTTP_TIMEOUT_MS`)
+            assert took < os.secs(10) // at once, not after Hermes' steps: {took:?}
+            assert js.at(flushed, "flushed") == js.yes(true) && js.at(flushed, "unmounted") == js.yes(true) && js.at(flushed, "left") == js.list([]) // unmounted, nothing left: {flushed}
+            let stopped = (events.find({ e => js.word(e, "event") == "boot.stopped" }) ?? base.broken("no boot.stopped; the container said:\n${c.logs()}"))
+            assert (js.at(stopped, "booting"), js.at(stopped, "bridgeLeft")) == (js.yes(true), js.yes(false)) // stopped during the boot, the bridge told and gone first: {stopped}
+            assert !events.any({ e => js.word(e, "event") == "boot.ready" }) // the boot never finished
+            c.drop()
+            forwarder.drop()
+            remote.free()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}
+
+/// Goal (FIN-258): an agent whose `agent.json` names another runtime
+/// (Claude) gets no Hermes profile and no desktop, and the bridge's ready
+/// file names it at once: its turns go to the runtime it names, Claude
+/// Code, which its person has not installed here, so they end saying how. Valid: an agent switched
+/// to Claude while the computer runs loses its screen at once, its profile
+/// retired at the next start, as an unassigned agent's is; switched back,
+/// its profile is written again and it answers as Hermes. Restart: the
+/// Claude agent is still profile-less after it, and a Hermes agent whose
+/// runtime the start fails to read at first keeps its profile, its session
+/// in it (Alex on #887): the start reads it again before it retires any.
+@tag("docker")
+test "an agent of another runtime gets no hermes profile" {
+    provide { bridge.Host } {
+        fragment.bridge.tests.support.asked()
+        let ground = fragment.bridge.tests.support.Stage.new()
+        let model = fragment.bridge.tests.support.model.Model.start("0.0.0.0:0")
+        scope {
+            let work = fork { ground.run() }
+            let serving = fork { model.run() }
+            let (fake, chat, c) = hermes_running(ground, model)
+
+            // rowan, a Claude agent, assigned while it runs, in its chat already
+            // (ready as soon as its runtime is read, no profile to wait for, so its
+            // chats are found before a chat made after it would be)
+            let workshop = fake.chat("workshop", ["rowan"])
+            fake.add_agent_with("rowan", r#"{"tier":"cheap","runtime":"claude"}"#)
+            let t = clock.now()
+            while !ready_file(c).contains("rowan--k3x9") {
+                assert (clock.now() - t) < os.secs(30) // the ready file never named rowan: {}
+                let _ = task.sleep(os.ms(500))
+            }
+            assert !has_profile(c, "rowan") && !screens_file(c).contains("rowan--k3x9") // no profile, no desktop: {}
+            let asked = says(fake, workshop, "hello rowan")
+            let tr = turn_of("rowan--k3x9", workshop, asked)
+            // its runtime's turn asks its person to install Claude Code (#901);
+            // declined, it ends, so nothing waits on it below
+            fake.until(90_000, "rowan's install card", { w => asks_install(w, workshop, tr) })
+            {
+                let w = fake.seen()
+                let card = base.must(card_of(w, workshop, tr), "it is there")
+                assert js.at(card, "text") == js.of(fragment.bridge.runtime.claude.INSTALL_ASK) // its runtime's turn, asking to install it: {card}
+            }
+            let _ = fake.say(workshop, fragment.bridge.tests.support.fake.person("paul"), js.obj([
+                ("kind", js.text("prompt_response")),
+                ("prompt", js.text("install")),
+                ("option", js.text("not-now")),
+                ("agent", js.text("npub1rowan")),
+                ("turn", js.of(tr)),
+            ]))
+            fake.until(90_000, "rowan's turn to end", { w => work_of(w, workshop, "turn.end", tr).any({ e => js.word(e, "outcome") == "idle" }) })
+
+            // maple, of Hermes', and oak, unassigned before the restart
+            fake.add_agent("maple")
+            fake.add_agent("oak")
+            let t = clock.now()
+            while !(has_profile(c, "maple") && has_profile(c, "oak") && ready_file(c).contains("maple--k3x9")) {
+                assert (clock.now() - t) < os.secs(60) // maple's and oak's profiles: {}
+                let _ = task.sleep(os.ms(500))
+            }
+            assert c.exec(["/command/s6-setuidgid", "hermes", "sh", "-c", "echo kept > /data/hermes/profiles/maple--k3x9/fragment-test-marker"])
+
+            // juniper switched to Claude: its screen goes at once, its profile at the next start
+            fake.with({ mut w => w.put_file("juniper--k3x9", "agent.json", b"{\"tier\":\"cheap\",\"runtime\":\"claude\"}".to_vec()) })
+            let t = clock.now()
+            while screens_file(c).contains("juniper--k3x9") {
+                assert (clock.now() - t) < os.secs(40) // juniper's screen stayed: {}
+                let _ = task.sleep(os.ms(500))
+            }
+            assert ready_file(c).contains("juniper--k3x9") && has_profile(c, "juniper") // still run, its profile kept until the next start
+            fake.remove_agent("oak")
+            // the restart, its start's first read of every agent.json failed
+            let unread_before = times_in(c.logs(), "\"boot.runtimes_unread\"")
+            let _ = c.sigterm()
+            // Hermes' steps held at maple's files (its profile, then the
+            // retirements): the bridge's first ready file names every agent
+            // before them, maple with no runtime yet (the last life's file named
+            // it Hermes')
+            fake.with({ mut w =>
+                w.fail_agent_json = 3
+                let _ = w.hold_files_of.insert("maple--k3x9")
+            })
+            c.start()
+            let t = clock.now()
+            while !(ready_file(c).contains(r#""juniper--k3x9":"claude""#) && ready_file(c).contains(r#""rowan--k3x9":"claude""#) && ready_file(c).contains("maple--k3x9") && !ready_file(c).contains(r#""maple--k3x9":"#)) {
+                assert (clock.now() - t) < os.secs(120) // the bridge's first ready file after the restart: {}
+                let _ = task.sleep(os.ms(200))
+            }
+            // maple ready for Hermes once its steps are done, the retirements among them
+            fake.with({ mut w => let _ = w.hold_files_of.remove("maple--k3x9") })
+            while !ready_file(c).contains(r#""maple--k3x9":"hermes""#) {
+                assert (clock.now() - t) < os.secs(120) // the ready file after the restart: {}
+                let _ = task.sleep(os.ms(500))
+            }
+            assert c.exec(["grep", "-q", "kept", "/data/hermes/profiles/maple--k3x9/fragment-test-marker"]) // maple's profile kept whole, its runtime read again
+            assert !c.exec(["sh", "-c", "ls -d /data/hermes-retired/maple--k3x9-*"]) // maple's never retired
+            assert !has_profile(c, "juniper") && !has_profile(c, "rowan") // juniper's profile retired, rowan still has none
+            assert c.exec(["sh", "-c", "ls -d /data/hermes-retired/juniper--k3x9-*"]) // moved aside, never deleted
+            assert !has_profile(c, "oak") && c.exec(["sh", "-c", "ls -d /data/hermes-retired/oak--k3x9-*"]) // oak, unassigned, retired
+            assert times_in(c.logs(), "\"boot.runtimes_unread\"") > unread_before // the start's first reads failed, and were read again
+
+            // back to Hermes: its profile again, and once the bridge has read it so
+            // too (within its minute), it answers as Hermes
+            let before = read_as(c, "hermes")
+            assert before == 2 // the boot and the bridge read it as Hermes' once, in the first life
+            fake.with({ mut w => w.put_file("juniper--k3x9", "agent.json", b"{\"tier\":\"cheap\"}".to_vec()) })
+            let t = clock.now()
+            while !(has_profile(c, "juniper") && screens_file(c).contains("juniper--k3x9") && read_as(c, "hermes") == before + 2) {
+                assert (clock.now() - t) < os.secs(90) // juniper never came back to Hermes: {} {}
+                let _ = task.sleep(os.ms(500))
+            }
+            let back = says(fake, chat, "hello again")
+            let tb = turn_of("juniper--k3x9", chat, back)
+            fake.until(180_000, "juniper's reply as Hermes", { w => reply_of(w, chat, tb).is_some() })
+            assert !has_profile(c, "rowan") // rowan never had one
+            c.drop()
+            fake.free()
+            model.stop()
+            std.tasks.Task.join_ok(move serving)
+            ground.end()
+            std.tasks.Task.join_ok(move work)
+        }
+        model.free()
+        ground.free()
+    }
+}

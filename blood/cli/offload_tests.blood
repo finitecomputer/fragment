@@ -1,0 +1,569 @@
+namespace fragment.cli.offload
+
+priv const NAME: str = "storage--k3x9"
+priv const MIB: u64 = 1024 * 1024
+
+/// A folder of its own in the temp folder: whoever makes it gives it to
+/// `gone` in a `defer` (passed or failed: a test's folder never outlives it).
+priv fn tempdir(tag: str) -> str needs { fcli.All } {
+    let d = paths.join(os.temp_dir(), "fragment-offload-$tag-${os.pid()}-${fcli.random_hex(8)}")
+    base.sure(try files.create_dir_all(d), "the folder")
+    base.sure(try files.canonicalize(d), "the folder")
+}
+
+priv fn gone(dir: str) needs { fcli.All } {
+    let _ = try files.remove_dir_all(dir)
+}
+
+/// The fake made ready: the storage fragment, empty, its blobs kept; and a
+/// client of its.
+priv fn host(mock: fragment.fakes.codestorage.CodeStorage) -> fragment.cli.api.Client needs { fcli.All } {
+    mock.seed_repo(NAME, [])
+    mock.keep_blobs()
+    fragment.cli.api.Client.new(mock.url, fragment.cli.auth.fixed(7))
+}
+
+/// Bytes no two of which repeat soon, `n` long.
+priv fn bytes(n: u64, seed: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n {
+        out.push(((i * 31 + seed.to_u64()) % 251).to_u8())
+    }
+    out
+}
+
+priv fn tree(root: str) -> Vec<(str, Vec<u8>)> needs { fcli.All } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let stack = [root.clone()].to_vec()
+    while (try stack.pop()) is .Ok(d) {
+        for e in base.sure(try files.read_dir(d), "it is there") {
+            if e.kind is .Dir {
+                stack.push(e.path.clone())
+            } else {
+                out.push((base.must(paths.strip_prefix(e.path, root), "under it"), base.sure(try files.read(e.path), "it is there")))
+            }
+        }
+    }
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    out
+}
+
+/// Whether a file or a folder made what it should: its permission bits.
+priv fn bits(path: str) -> u32 needs { fcli.All } {
+    base.sure(try files.metadata(path), "it is there").mode & 0o777
+}
+
+/// Goal (Paul, 2026-11-18: a pressure release for a disk filling): a
+/// folder of a small file, a blob and a file past one upload moves into
+/// the fragment, a note in its place, and comes back byte for byte,
+/// its modes kept; the fragment keeps its copy. Valid, then back.
+test "a folder moves and comes back byte for byte" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let c = host(mock)
+            mock.advertise_upload_max(.Some(2 * MIB))
+            let root = tempdir("roundtrip")
+            defer { gone(root) }
+            let photos = paths.join(root, "photos")
+            files.create_dir_all(paths.join(photos, "trip/empty"))?
+            files.set_mode(paths.join(photos, "trip"), 0o700)?
+            files.write(paths.join(photos, "a.md"), b"# a")?
+            files.write(paths.join(photos, "trip/b.jpg"), bytes(MIB + 5, 1))?
+            files.write(paths.join(photos, "trip/c.mov"), bytes(5 * MIB + 3, 2))?
+            files.write(paths.join(photos, "trip/run.sh"), b"#!/bin/sh\n")?
+            files.set_mode(paths.join(photos, "trip/run.sh"), 0o755)?
+            let before = tree(photos)
+            let before_mode = bits(photos)
+            assert before_mode != 0o700 // a folder's bits other than a back's private ones
+
+            let o = offload(c, photos, NAME)?
+            assert (o.files, o.bytes, o.resumed) == (4, before.map({ pair => let (_, b) = pair; b.len() }).fold(0, { sum, x => sum + x }), false)
+            assert !files.exists(photos) // the folder is gone, its empty folders too
+            let note = paths.join(root, "photos.offloaded.md")
+            let text = files.read_to_string(note)?
+            assert text.starts_with("# Moved to storage\n\n`photos/` (4 files, ") && text.contains("fragment offload --back '$note'") // {text}
+            let r = record_of(text)?
+            assert r.fragment == NAME
+            // in the fragment: the small file in git, the blob's pointer, the big one in three parts
+            assert at_of(mock, r, "photos/a.md") == .Some(b"# a".to_vec())
+            let kept: Vec<u8> = base.must(at_of(mock, r, "photos/trip/b.jpg"), "a file")
+            let pointer = base.must(fragment.core.blob.parse(kept), "a blob's pointer")
+            assert mock.blob(NAME, pointer.sha256) == .Some(bytes(MIB + 5, 1))
+            assert at_of(mock, r, "photos/trip/c.mov").is_none() && at_of(mock, r, "photos/trip/c.mov.part-0003-of-0003").is_some() // {:?}
+            assert mock.file_at(NAME, "main", "fragment.json") == .Some(b"{\n  \"files\": { \"page\": true }\n}\n".to_vec()) // its page is the files view
+
+            // a back cut off after making a folder, private, before its bits
+            {
+                files.create_dir(photos)?
+                files.set_mode(photos, 0o700)?
+            }
+            let b = back(c, note)?
+            assert (b.files, b.already) == (4, 0)
+            assert bits(photos) == before_mode // its own bits, run again
+            assert tree(photos) == before // byte for byte
+            assert files.is_dir(paths.join(photos, "trip/empty")) // an empty folder comes back too
+            assert bits(paths.join(photos, "trip")) == 0o700 // and a folder's bits
+            assert bits(paths.join(photos, "trip/run.sh")) == 0o755
+            assert !files.exists(note) // the note goes last
+            assert at_of(mock, r, "photos/trip/b.jpg").is_some() // the fragment keeps its copy
+            assert files.read_dir(root)?.all({ e => !e.name.starts_with(".") }) // no hidden file left
+        })
+    }
+}
+
+/// What the fragment's main holds of `r` at `p`.
+priv fn at_of(mock: fragment.fakes.codestorage.CodeStorage, r: Record, p: str) -> Option<Vec<u8>> {
+    mock.file_at(NAME, "main", "${r.at}/$p")
+}
+
+/// Goal: a failed upload, or a copy that reads back as other bytes,
+/// leaves every local file in place and writes no note; run again once
+/// the store answers, it moves. Invalid, then restart.
+test "a failed upload or check removes nothing" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let c = host(mock)
+            let root = tempdir("fails")
+            defer { gone(root) }
+            let file = paths.join(root, "dataset.bin")
+            let data = bytes(3 * MIB, 3)
+            files.write(file, data)?
+            let note = paths.join(root, "dataset.bin.offloaded.md")
+
+            mock.fail_blob_puts(1)
+            let e = base.refusal(try offload(c, file, NAME))
+            assert e.whole().contains("nothing was removed") // {e:#}
+            assert files.read(file)? == data
+            assert !files.exists(note)
+
+            let sha = fragment.core.blob.sha256_hex(data)
+            mock.corrupt_blob(sha, true)
+            let e = base.refusal(try offload(c, file, NAME))
+            assert e.whole().contains("nothing was removed") // {e:#}
+            assert files.read(file)? == data // a copy that reads back wrong removes nothing
+            assert !files.exists(note)
+
+            mock.corrupt_blob(sha, false)
+            let o = offload(c, file, NAME)?
+            assert (o.files, o.bytes) == (1, data.len())
+            assert !files.exists(file) && files.exists(note)
+            // and a copy that went bad since: back brings nothing, the note stays
+            mock.corrupt_blob(sha, true)
+            assert (try back(c, note)).is_err()
+            assert !files.exists(file) && files.exists(note) && !files.exists(paths.join(root, ".dataset.bin.offload-back"))
+            mock.corrupt_blob(sha, false)
+            let _ = back(c, file)?
+            assert files.read(file)? == data
+        })
+    }
+}
+
+/// Goal: replay and restart. The same move again is refused while its
+/// note stands for other bytes; one cut off after its note (its file
+/// still here, as the note says) finishes, its copy checked again; a
+/// back cut off goes on, keeping what is in place; back again, with
+/// the note gone, says there is nothing to bring. Another file where
+/// one comes back is never written over.
+test "replay and restart" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let c = host(mock)
+            let root = tempdir("replay")
+            defer { gone(root) }
+            let dir = paths.join(root, "downloads")
+            files.create_dir_all(dir)?
+            let (a, b) = (bytes(2 * MIB, 4), bytes(10, 5))
+            files.write(paths.join(dir, "a.zip"), a)?
+            files.write(paths.join(dir, "b.txt"), b)?
+            let note = paths.join(root, "downloads.offloaded.md")
+            let _ = offload(c, dir, NAME)?
+            let e = base.refusal(try offload(c, dir, NAME))
+            assert e.whole().contains("was moved already") // the same again: {e:#}
+
+            // cut off after its note: the files back beside it, as moved
+            files.create_dir_all(dir)?
+            files.write(paths.join(dir, "a.zip"), a)?
+            files.write(paths.join(dir, "b.txt"), b)?
+            let commits = mock.commit_pack_count()
+            let o = offload(c, dir, NAME)?
+            assert o.resumed && !files.exists(dir) && files.exists(note)
+            assert mock.commit_pack_count() == commits // nothing sent again
+            // cut off halfway through its removal: the one left is removed
+            files.create_dir_all(dir)?
+            files.write(paths.join(dir, "a.zip"), a)?
+            let o = offload(c, dir, NAME)?
+            assert o.resumed && o.files == 1 && !files.exists(dir) && files.exists(note)
+
+            // a folder of that name with other bytes: refused, untouched
+            files.create_dir_all(dir)?
+            files.write(paths.join(dir, "a.zip"), b"new")?
+            let e = base.refusal(try offload(c, dir, NAME))
+            assert e.whole().contains("is there already") // {e:#}
+            assert files.read(paths.join(dir, "a.zip"))? == b"new"
+            // and back will not write over it
+            let e = base.refusal(try back(c, note))
+            assert e.whole().contains("is not what was moved") // {e:#}
+            assert files.read(paths.join(dir, "a.zip"))? == b"new"
+            files.remove_dir_all(dir)?
+
+            // a back cut off: one file in place already
+            files.create_dir_all(dir)?
+            files.write(paths.join(dir, "b.txt"), b)?
+            let r = back(c, dir)?
+            assert (r.files, r.already) == (1, 1)
+            assert files.read(paths.join(dir, "a.zip"))? == a
+            assert !files.exists(note)
+            let e = base.refusal(try back(c, dir))
+            assert e.whole().contains("nothing moved from here") // {e:#}
+
+            // moved again, after it came back: under a folder of its own
+            let first = mock.paths(NAME, "main").len()
+            let o = offload(c, dir, NAME)?
+            assert !o.resumed && mock.paths(NAME, "main").len() == first + 2 // {:?}
+        })
+    }
+}
+
+/// A move of `p` into `into` is refused, in words that hold `says`.
+priv fn refused(c: fragment.cli.api.Client, p: str, into: str, says: str) needs { fcli.All } {
+    let e = base.refusal(try offload(c, p, into))
+    assert e.whole().contains(says) // {e:#}
+}
+
+/// Goal: what is never moved, and where. Invalid: a note, a link, a
+/// folder holding a link, an empty folder, a public fragment, one only
+/// viewed, a chat; each refused before anything is sent or removed.
+test "what is refused" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let c = host(mock)
+            let root = tempdir("refused")
+            defer { gone(root) }
+            let file = paths.join(root, "a.bin")
+            files.write(file, b"a")?
+            files.write(paths.join(root, "x.offloaded.md"), b"x")?
+            refused(c, paths.join(root, "x.offloaded.md"), NAME, "the note of a move")
+            {
+                files.symlink(file, paths.join(root, "link"))?
+                refused(c, paths.join(root, "link"), NAME, "a link")
+                files.create_dir_all(paths.join(root, "held"))?
+                files.symlink(file, paths.join(root, "held/link"))?
+                refused(c, paths.join(root, "held"), NAME, "a link")
+            }
+            files.create_dir_all(paths.join(root, "empty/inner"))?
+            refused(c, paths.join(root, "empty"), NAME, "holds no files")
+            // the runtime's own home, anything in it, and what holds it
+            let runtime = paths.join(root, "hermes")
+            files.create_dir_all(paths.join(runtime, "profiles/juniper"))?
+            files.write(paths.join(runtime, "profiles/juniper/state.db"), b"db")?
+            for p in [paths.join(runtime, "profiles/juniper/state.db"), paths.join(runtime, "profiles"), runtime.clone(), root.clone()] {
+                let e = base.refusal(try plan(p, .Some(runtime.clone())))
+                assert e.whole().contains("runtime's own home") // {e:#}
+            }
+            assert (try plan(file, .Some(runtime.clone()))).is_ok() // a file beside it moves
+            mock.describe(NAME, "public", "app")
+            refused(c, file, NAME, "members-only")
+            mock.describe(NAME, "members", "chat")
+            refused(c, file, NAME, "not a fragment of files")
+            mock.describe(NAME, "members", "app")
+            mock.view_only(NAME, true)
+            refused(c, file, NAME, "editor")
+            assert mock.paths(NAME, "main").is_empty() // nothing sent
+            assert files.read(file)? == b"a" // nothing removed
+        })
+    }
+}
+
+/// Goal (FIN-869): a fragment of files never holds more than a person's
+/// export takes of one, counted as the export counts what is there (a
+/// blob at its own size, never its pointer's): a move past it is
+/// refused before anything is written or removed; one to its edge
+/// moves. Method: a fragment holding a blob that leaves 1,000 bytes.
+test "a move past what an export takes of a fragment is refused" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let c = host(mock)
+            let room: u64 = 1000
+            mock.seed_repo(NAME, [("old/held.bin", std.bytes.of_str(fragment.core.blob.pointer(std.text.repeat("a", 64), fragment.cli.home.store.STORE_BYTES_MAX - room)))])
+            let root = tempdir("full")
+            defer { gone(root) }
+            let file = paths.join(root, "a.bin")
+            files.write(file, bytes(room + 1, 6))?
+            let head = mock.branch(NAME, "main")
+            let e = base.refusal(try offload(c, file, NAME)).whole()
+            assert e.contains("$NAME is full") && e.contains("Nothing was moved") // {e}
+            assert mock.branch(NAME, "main") == head // nothing written
+            assert files.exists(file) && !files.exists(paths.join(root, "a.bin.offloaded.md")) // nothing removed
+            // to its edge, it moves
+            files.write(file, bytes(room, 6))?
+            let o = offload(c, file, NAME)?
+            assert (o.files, o.bytes) == (1, room)
+            assert !files.exists(file)
+        })
+    }
+}
+
+/// Goal: a note's record reads back as written; one edited out of
+/// shape, naming a path that climbs, or parts past `PARTS_MAX` (which
+/// a back would hold all at once) is refused before anything is read.
+test "a notes record" {
+    let r = Record {
+        fragment: NAME.clone(),
+        at: "2026-11-18T103102Z-00ff/data/work",
+        from: "/data/work/odd `name'",
+        part_bytes: 4,
+        dirs: [Folder { path: "odd `name'", mode: 0o700 }],
+        files: [Moved { path: "odd `name'/f", stored: .None, size: 9, sha256: .Some(std.text.repeat("a", 64)), crc32: .None, mode: 0o644 }],
+    }
+    let text = note_text(r, "/data/work/odd `name'.offloaded.md", "odd `name'", Said.offloaded("2026-11-18 at 10:31 UTC"))
+    assert record_of(text)? == r
+    assert text.contains(r#"fragment offload --back '/data/work/odd `name'\''.offloaded.md'"#) // {text}
+    assert seq.map(r.parts(r.files[0]), { pair => (base.must(base.rsplit_once(pair.0, "."), "its part").1, pair.1) }) == [("part-0001-of-0003", 4), ("part-0002-of-0003", 4), ("part-0003-of-0003", 1)]
+    for bad in [
+        text.replace("\"size\":9", "\"size\":9,\"x\":1"),
+        text.replace("\"size\":9", "\"size\":18446744073709551615"),
+        text.replace("\"mode\":420", "\"mode\":4095"),
+        text.replace("odd `name'/f", "odd `name'/../../etc/f"),
+        // a path past a repo path's, which every part would repeat
+        text.replace("2026-11-18T103102Z-00ff/data/work", std.text.repeat("x", 32 * 1024)),
+        "# Moved to storage\n",
+    ] {
+        assert (try record_of(bad)).is_err() // {bad}
+    }
+    let empty = Moved { path: "e", stored: .None, size: 0, sha256: .Some(std.text.repeat("a", 64)), crc32: .None, mode: 0 }
+    assert r.parts(empty) == [("${r.at}/e", 0)] // an empty file is one part
+
+    // a file kept by another name (FIN-863): its parts are under it,
+    // its record reads back with it, and one that climbs is refused
+    let git = Record { at: "home/.long/0123", dirs: [], files: [Moved { path: ".git", stored: .Some("~git"), ..empty.clone() }], ..r.clone() }
+    assert git.parts(git.files[0]) == [("home/.long/0123/~git", 0)]
+    let text = note_text(git, "/data/work/.git.offloaded.md", ".git", Said.offloaded("2026-11-30 at 10:31 UTC"))
+    assert record_of(text)? == git
+    assert text.contains("under `home/.long/0123/`, as `~git`") && text.contains(r#""path":".git","stored":"~git""#) // {text}
+    for bad in ["../x", "", "a//b"] {
+        assert (try record_of(text.replace(r#""stored":"~git""#, "\"stored\":\"$bad\""))).is_err() // {bad}
+    }
+}
+
+priv fn one_file(path: str) -> Moved {
+    Moved { path: path.clone(), stored: .None, size: 1, sha256: .Some(std.text.repeat("a", 64)), crc32: .None, mode: 0 }
+}
+
+priv fn one_folder(path: str) -> Folder {
+    Folder { path: path.clone(), mode: 0o755 }
+}
+
+/// Goal: back brings back only under the note's own name, into folders
+/// the note names.
+test "back stays under its name" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let c = host(mock)
+            let root = tempdir("escape")
+            defer { gone(root) }
+            let note = paths.join(root, "a.offloaded.md")
+            let cases: Vec<(Vec<Folder>, Vec<Moved>, str)> = [
+                ([one_folder("a")], [one_file("b")], "not under the name it is the note of"),
+                ([one_folder("b")], [one_file("a")], "not under a"),
+                // its own note's name (`a`'s is a.offloaded.md.offloaded.md)
+                ([], [one_file("a.offloaded.md")], "not under the name it is the note of"),
+                ([one_folder("a")], [one_file("a/x/y")], "does not name"),
+                // a folder whose own folder it leaves out (a link, there)
+                ([one_folder("a"), one_folder("a/link/new")], [one_file("a/f")], "does not name"),
+            ]
+            for (dirs, moved, says) in cases {
+                let r = Record { fragment: NAME.clone(), at: "x", from: "/x", part_bytes: 4, dirs: dirs.clone(), files: moved.clone() }
+                files.write_text(note, note_text(r, note, "a", Said.offloaded("now")))?
+                let e = base.refusal(try back(c, note))
+                assert e.whole().contains(says) // {e:#}
+            }
+            assert files.read_dir(root)?.len() == 1 // nothing made
+            // asked for by where a long name was, a note there of another name
+            // (one named as the long name's note is) brings back nothing
+            let long = std.text.repeat("n", 250)
+            let other = base.trim_end(note_name(long), NOTE_SUFFIX)
+            let theirs = paths.join(root, note_name(long))
+            let r = Record { fragment: NAME.clone(), at: "x", from: "/x", part_bytes: 4, dirs: [], files: [one_file(other)] }
+            files.write_text(theirs, note_text(r, theirs, other, Said.offloaded("now")))?
+            let e = base.refusal(try back(c, paths.join(root, long)))
+            assert e.whole().contains("not of $long: nothing was changed") // {e:#}
+            assert files.exists(theirs) && files.read_dir(root)?.len() == 2 // nothing made, its note kept
+        })
+    }
+}
+
+/// Goal (FIN-755): a note's name is one a file system keeps, whatever
+/// the name it is the note of: as before while that fits, else named
+/// short, by as much of the name as fits (never half a letter) and its
+/// hash, the same each time and another for another name.
+test "a notes name fits a file system" {
+    assert note_name("talk.mp4") == "talk.mp4.offloaded.md"
+    assert note_name("log.offloaded.md") == "log.offloaded.md.offloaded.md"
+    let fits = std.text.repeat("n", NAME_MAX - NOTE_SUFFIX.len())
+    assert note_name(fits) == "$fits$NOTE_SUFFIX" // the longest kept as before
+    let wide = "${std.text.repeat("é", 127)}x"
+    for long in ["${fits}n", std.text.repeat("n", NAME_MAX), wide.clone()] {
+        let short = note_name(long)
+        let (start, hex) = base.must(base.rsplit_once(short[..short.len() - NOTE_SUFFIX.len()], "~"), "named short")
+        assert short.len() <= NAME_MAX && long.starts_with(start) && start.len() + 3 > NAME_MAX - NOTE_SUFFIX.len() - 1 - NOTE_HEX // {short}
+        assert hex == fragment.core.blob.sha256_hex(std.bytes.of_str(long))[..NOTE_HEX]
+        assert note_name(long) == short // the same each time
+    }
+    assert note_name("${fits}a") != note_name("${fits}b") // another for another name
+    // a note is its name's by either name: `note_name`'s, or whole, as
+    // older CLIs wrote one where a file system keeps it (macOS: 255 letters)
+    let cjk = std.text.repeat("長い題名", 21)
+    assert cjk.len() == 252 && is_note_of("$cjk$NOTE_SUFFIX", cjk) && is_note_of(note_name(cjk), cjk)
+    assert is_note_of("log.offloaded.md.offloaded.md", "log.offloaded.md") && !is_note_of("log.offloaded.md", "log.offloaded.md")
+    assert !is_note_of(note_name(cjk), "長い題名") && !is_note_of("a.offloaded.md", "b")
+}
+
+/// Goal (Codex on #1561): a move removes nothing unless its note reads
+/// back as `--back` reads one (`record_of`). A file whose one part fits
+/// in the fragment, but whose note would not read back (a long name,
+/// folders deep), is refused before anything is written, and stays.
+test "a move whose note would not read back is refused before anything is written" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let c = host(mock)
+            let root = tempdir("unread")
+            defer { gone(root) }
+            // its one part, `<when>/<folder>/<name>`, ten bytes within a repo
+            // path; a part's longest name (`.part-…-of-…`) past it
+            let (at, _) = at_now(root)
+            let name = std.text.repeat("n", fragment.proto.limits.PATH_MAX_BYTES - at.len() - 1 - 10)
+            let file = paths.join(root, name)
+            files.write(file, b"kept here")?
+            let e = base.refusal(try offload(c, file, NAME))
+            assert e.whole().contains("its note would not read back") // {e:#}
+            assert files.exists(file) && mock.paths(NAME, "main").is_empty() && files.read_dir(root)?.len() == 1 // nothing written, nothing removed
+        })
+    }
+}
+
+/// Goal: a folder replaced by a link before its back is refused, and
+/// nothing is written where the link points.
+test "back never follows a link" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let c = host(mock)
+            let root = tempdir("link")
+            defer { gone(root) }
+            let dir = paths.join(root, "work")
+            files.create_dir_all(paths.join(dir, "inner"))?
+            files.write(paths.join(dir, "inner/a.txt"), b"a")?
+            let _ = offload(c, dir, NAME)?
+            let elsewhere = paths.join(root, "elsewhere")
+            files.create_dir_all(elsewhere)?
+            files.symlink(elsewhere, dir)?
+            let e = base.refusal(try back(c, dir))
+            assert e.whole().contains("is not a folder") // {e:#}
+            assert files.read_dir(elsewhere)?.len() == 0 // nothing written through the link
+            assert files.exists(paths.join(root, "work.offloaded.md"))
+        })
+    }
+}
+
+/// Goal: a file whose name says it may hold a password or key is never
+/// moved, alone or in a folder; nothing is sent.
+test "a secret is never moved" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let c = host(mock)
+            let root = tempdir("secret")
+            defer { gone(root) }
+            let project = paths.join(root, "project")
+            files.create_dir_all(project)?
+            files.write(paths.join(project, "main.py"), b"print(1)")?
+            files.write(paths.join(project, ".env"), b"KEY=x")?
+            for p in [project.clone(), paths.join(project, ".env")] {
+                let e = base.refusal(try offload(c, p, NAME))
+                assert e.whole().contains("may hold a password or key") // {e:#}
+            }
+            assert mock.paths(NAME, "main").is_empty() && files.exists(paths.join(project, ".env")) && files.exists(paths.join(project, "main.py"))
+        })
+    }
+}
+
+/// Goal: one move or back works in a folder at a time: while another
+/// holds it, both are refused at once, nothing changed.
+test "one at a time in a folder" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let c = host(mock)
+            let root = tempdir("lock")
+            defer { gone(root) }
+            let file = paths.join(root, "a.bin")
+            files.write(file, b"a")?
+            {
+                let other = lock(root)?
+                defer { other.close() }
+                for e in [base.refusal((try offload(c, file, NAME))), base.refusal((try back(c, file)))] {
+                    assert e.whole().contains("another fragment offload is working") // {e:#}
+                }
+                assert mock.paths(NAME, "main").is_empty() && files.exists(file)
+            }
+            let _ = offload(c, file, NAME)?
+            assert !files.exists(file)
+        })
+    }
+}
+
+/// Goal: a file changed after its copy was made is never removed: it
+/// stays, named among what was kept. Method: the plan, then a write,
+/// then its removal.
+test "a file changed after its copy stays" {
+    provide { fcli.Host } {
+        let root = tempdir("changed")
+        defer { gone(root) }
+        let dir = paths.join(root, "d")
+        files.create_dir_all(dir)?
+        files.write(paths.join(dir, "a.txt"), b"a")?
+        files.write(paths.join(dir, "b.txt"), b"b")?
+        files.write(paths.join(dir, "c.txt"), b"c")?
+        let p = plan(dir, .None)?
+        files.write(paths.join(dir, "b.txt"), b"bigger now")?
+        // Linux keeps a file's change time to a tick of its clock (1 to 10 ms),
+        // and gives a removed file's number to the next: what is replaced
+        // within the tick it was made in is the same by all that is compared,
+        // here as in the Rust, whose unoptimized test takes longer than that
+        let _ = task.sleep(os.ms(30))
+        // replaced by as many other bytes, its time put back
+        let was = files.metadata(paths.join(dir, "c.txt"))?.modified
+        files.remove_file(paths.join(dir, "c.txt"))?
+        files.write(paths.join(dir, "c.txt"), b"C")?
+        files.set_modified(paths.join(dir, "c.txt"), was)?
+        // and a folder made since
+        files.create_dir_all(paths.join(dir, "new"))?
+        let kept = remove(p)?
+        assert !files.exists(paths.join(dir, "a.txt"))
+        assert files.read(paths.join(dir, "b.txt"))? == b"bigger now"
+        assert files.read(paths.join(dir, "c.txt"))? == b"C"
+        assert files.is_dir(paths.join(dir, "new")) // a folder it never read stays
+        assert kept.any({ k => k.ends_with("b.txt") }) && kept.any({ k => k.ends_with("c.txt") }) && kept.any({ k => k.ends_with("/d") }) // {kept:?}
+    }
+}
+
+/// Goal: files named as a back's and a note's own were once
+/// (`.<name>.offload-back`, `.<name>.writing`) come back beside the
+/// file they were named for: a temporary file's name is random, never
+/// one there.
+test "names beside come back" {
+    provide { fcli.Host } {
+        fragment.cli.mockcs.with({ mock =>
+            let c = host(mock)
+            let root = tempdir("beside")
+            defer { gone(root) }
+            let dir = paths.join(root, "d")
+            files.create_dir_all(dir)?
+            let named: [(str, str); 3] = [("report", "r"), (".report.offload-back", "hidden"), (".d.offloaded.md.writing", "w")]
+            for (n, b) in named {
+                files.write_text(paths.join(dir, n), b)?
+            }
+            let before = tree(dir)
+            let _ = offload(c, dir, NAME)?
+            let _ = back(c, dir)?
+            assert tree(dir) == before
+        })
+    }
+}

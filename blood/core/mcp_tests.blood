@@ -1,0 +1,37 @@
+namespace fragment.core.mcp
+
+/// Goal: a request is read with its id and params, a notification or
+/// a client's answer is quiet, and anything else is refused as
+/// JSON-RPC says, with the id when there is one.
+test "a message is read as json rpc says" {
+    let r = read(js.obj([("jsonrpc", js.text("2.0")), ("id", shape.of(1i64)), ("method", js.text("tools/list"))]))
+    assert r == Incoming.Request { id: shape.of(1i64), method: "tools/list", params: std.json.Value.Null }
+    assert read(js.obj([("jsonrpc", js.text("2.0")), ("method", js.text("notifications/initialized"))])) == Incoming.Quiet
+    assert read(js.obj([("jsonrpc", js.text("2.0")), ("id", js.text("a")), ("result", js.obj([]))])) == Incoming.Quiet // a client's answer
+    assert refusal_of(js.list([shape.of(1i64), shape.of(2i64)])) == (std.json.Value.Null, .Some(INVALID_REQUEST)) // no batches
+    assert refusal_of(js.obj([("id", js.list([shape.of(1i64)])), ("method", js.text("ping"))])) == (std.json.Value.Null, .Some(INVALID_REQUEST))
+    assert refusal_of(js.obj([("id", shape.of(7i64))])) == (shape.of(7i64), .Some(INVALID_REQUEST)) // a request names its method
+}
+
+priv fn refusal_of(move m: std.json.Value) -> (std.json.Value, Option<i64>) {
+    match read(m) {
+        .Refused(a) => (js.at(a, "id"), js.at(js.at(a, "error"), "code").as_i64()),
+        _ => base.broken("not a refusal"),
+    }
+}
+
+/// Goal: a client's revision is answered in kind when it is one of
+/// ours, else with the newest.
+test "a revision is answered in kind or with the newest" {
+    assert version(js.obj([("protocolVersion", js.text("2025-03-26"))])) == "2025-03-26"
+    assert version(js.obj([("protocolVersion", js.text("1999-01-01"))])) == PROTOCOL_VERSIONS[0]
+    assert version(std.json.Value.Null) == PROTOCOL_VERSIONS[0]
+    let i = initialized(js.obj([("protocolVersion", js.text("2025-06-18"))]), "t", "1", "say")
+    assert (js.at(i, "protocolVersion").as_str(), js.at(js.at(i, "serverInfo"), "name").as_str(), js.at(i, "instructions").as_str()) == (.Some("2025-06-18"), .Some("fragment"), .Some("say"))
+    let e = answer(shape.of(2i64), .Err(RpcError { code: INVALID_PARAMS, message: "m", data: .Some(js.obj([("code", js.text("x"))])) }))
+    assert e == js.obj([
+        ("jsonrpc", js.text("2.0")),
+        ("id", shape.of(2i64)),
+        ("error", js.obj([("code", shape.of(INVALID_PARAMS)), ("message", js.text("m")), ("data", js.obj([("code", js.text("x"))]))])),
+    ])
+}

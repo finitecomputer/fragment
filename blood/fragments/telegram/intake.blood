@@ -1,0 +1,297 @@
+/// What Telegram sends, taken in.
+namespace telegram
+
+// What Telegram is told of each answer to a pairing, and what to do next.
+const PROPOSED: str = "Almost there: confirm it's you on the page where you started."
+const TWO_ACCOUNTS: str = "Two accounts answered this pairing, so it was cancelled. Start again from the page."
+const CODE_WRONG: str = "That code didn't match. Check it on the page where you started, and send it again."
+const CODE_ENDED: str = "Too many wrong codes, so pairing was cancelled. Start again from the page."
+const CODE_EXPIRED: str = "That code has expired. Start again from the page."
+const LINK_EXPIRED: str = "That link has expired. Start again from the page."
+// Telegram's Start with no link (the bot opened from search, say), from an
+// account not paired: where the code is.
+const HOW_TO_PAIR: str = "To pair this Telegram, send the $CODE_DIGITS-digit code shown in Finite's Telegram setup."
+// What its owner is told of a message that is not carried.
+const NO_VIDEO_NOTE: str = "Video messages don't reach your agent from Telegram yet. Send a voice message, type it, or send the video as a file."
+const NOT_CARRIED: str = "That kind of message doesn't reach your agent from Telegram. Text, voice messages, photos and files do."
+
+/// What a run took an update for.
+@derive(app.Shape)
+struct Outcome {
+    @app.Shape(omit_empty) ignored: Option<str> = .None,
+    @app.Shape(omit_empty) told: Option<str> = .None,
+    @app.Shape(omit_empty) proposed: Option<bool> = .None,
+    @app.Shape(omit_empty) conflict: Option<bool> = .None,
+    @app.Shape(omit_empty) why: Option<str> = .None,
+    @app.Shape(omit_empty) answered: Option<str> = .None,
+    @app.Shape(omit_empty) gathered: Option<i64> = .None,
+    @app.Shape(omit_empty) relayed: Option<bool> = .None,
+    @app.Shape(omit_empty) command: Option<str> = .None,
+    @app.Shape(omit_empty) file: Option<bool> = .None,
+    @app.Shape(omit_empty) typing: Option<i64> = .None,
+    @app.Shape(omit_empty) parts: Option<u64> = .None,
+}
+
+fn ignored(why: str) -> Outcome { Outcome { ignored: .Some(why.clone()) } }
+
+/// A message of a direct chat, and who sent it.
+struct Direct { update: i64, edit: bool, m: std.json.Value, chat: i64, user: i64 }
+
+/// Its words: its text, or a photo's or a file's caption, each with its
+/// hidden links.
+fn words_of(m: std.json.Value) -> str {
+    let said = applib.word(m, "text")
+    if said is .Some(text) { return app.trim(linked(text, js.at(m, "entities"))) }
+    app.trim(linked(applib.word(m, "caption") ?? "", js.at(m, "caption_entities")))
+}
+
+/// `/start`, with the bot's name or not, as far as it goes: where what
+/// follows it is.
+fn started_with(own: str) -> Option<str> {
+    if !own.starts_with("/start") { return .None }
+    let b = std.bytes.of_str(own)
+    let at = 6u64
+    if at < b.len() && b[at] == 64 {
+        let to = at + 1
+        while to < b.len() && (alnum(b[to]) || b[to] == 95) { to += 1 }
+        if to > at + 1 { at = to }
+    }
+    let rest = own[at..].clone()
+    if rest.is_empty() || app.white(std.text.decode_char(rest, 0).c) { .Some(app.trim_start(rest)) } else { .None }
+}
+
+/// A pairing link's nonce: 32 digits of lowercase hex.
+fn is_nonce(s: str) -> bool {
+    if s.len() != 32 { return false }
+    for c in std.bytes.of_str(s) { if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false } }
+    true
+}
+
+/// A pairing answered from Telegram by a message's account, its
+/// `answer` the nonce its link's `/start` carried or the code it sent
+/// (`propose` decides), and Telegram told how it went, in plain words.
+fn answer_pairing(job: app.Job, api: str, d: Direct, move nonce: Option<str>, move code: Option<str>) -> Outcome needs { app.Host } fails { base.Oops } {
+    let by_link = nonce.is_some()
+    let from = js.at(d.m, "from")
+    let r = job.call<Proposal, Proposed>("propose", Proposal { nonce, code, user: d.user, chat: d.chat, name: name_of(from) })?
+    let conflict = r.conflict ?? false
+    let why = r.why.clone() ?? ""
+    let says = if r.proposed { PROPOSED } else if conflict { TWO_ACCOUNTS } else if why == "wrong" { CODE_WRONG } else if why == "ended" { CODE_ENDED } else if by_link { LINK_EXPIRED } else { CODE_EXPIRED }
+    tell(job, api, d.chat, says)
+    Outcome { proposed: .Some(r.proposed), conflict: .Some(conflict), why: r.why }
+}
+
+/// An account's name, as its owner is asked about it.
+fn name_of(from: std.json.Value) -> str {
+    let name = app.cut(full_name(from), 64)
+    if !name.is_empty() { return name }
+    if app.truthy(js.at(from, "username")) { "@${app.string(from, "username")}" } else { "someone" }
+}
+
+fn intake(input: std.json.Value, job: app.Job) -> Outcome needs { app.Host } fails { base.Oops } {
+    // its inbox's trigger alone: a member who calls it relays nothing
+    if job.via != "channel" { return ignored("only its inbox's trigger") }
+    let update = js.at(js.at(js.at(input, "record"), "body"), "payload")
+    let id = whole(update, "update_id") ?? return ignored("not a direct message")
+    let tap = js.at(update, "callback_query")
+    if app.truthy(tap) { return tapped(job, id, tap)? }
+    // a message, or its sender's edit of one (`edited_message`)
+    let edit = js.at(update, "message").is_null() && !js.at(update, "edited_message").is_null()
+    let m = js.at(update, if edit { "edited_message" } else { "message" })
+    let (at, from) = (js.at(m, "chat"), js.at(m, "from"))
+    let user = whole(from, "id") ?? return ignored("not a direct message")
+    if !applib.is_word(at, "type", "private") || app.truthy(js.at(from, "is_bot")) { return ignored("not a direct message") }
+    let taken = job.call<Update, Fresh>("seen", Update { update: id, chat: app.held(at, "id") })?
+    if !taken.fresh { return ignored("taken already") }
+    // a chat with no number is no one's paired
+    let chat = whole(at, "id") ?? return ignored("not its owner's")
+    let d = Direct { update: id, edit, m, chat, user }
+    // its bot's id, for whose chat its message's is
+    direct(job, d, taken.bot, route_of(job)?)?
+}
+
+/// A direct message taken for the first time.
+fn direct(job: app.Job, d: Direct, bot: std.json.Value, r: Route) -> Outcome needs { app.Host } fails { base.Oops } {
+    let m = d.m.clone()
+    let text = words_of(m)
+    // a pairing's answers, and a command, are their own words alone, as
+    // they sent them: a forwarded `/start` or code is someone else's, an
+    // edited one no answer
+    let typed_text = applib.word(m, "text")
+    let own: Option<str> = if d.edit || forwarded(m).is_some() || app.truthy(js.at(m, "via_bot")) || typed_text.is_none() { .None } else { .Some(app.trim(typed_text ?? "")) }
+    let start: Option<str> = match own { .Some(s) => started_with(s), .None => .None }
+    if start is .Some(nonce) { if is_nonce(nonce) { return answer_pairing(job, r.api, d, .Some(nonce.clone()), .None)? } }
+    // anyone but the account its owner confirmed is no one here, but for
+    // how they answer a pairing: its code, or Telegram's Start without its
+    // link (no Start shows at all in a chat they have had with the bot),
+    // told where the code is. Nothing else of theirs is answered.
+    let theirs = match r.paired { .Some(p) => p.user == d.user && p.chat == d.chat, .None => false }
+    if !theirs {
+        let code: Option<str> = match own { .Some(s) => code_of(s), .None => .None }
+        if code.is_some() { return answer_pairing(job, r.api, d, .None, code)? }
+        if start.is_none() { return ignored("not its owner's") }
+        tell(job, r.api, d.chat, HOW_TO_PAIR)
+        return Outcome { ignored: .Some("not its owner's"), told: .Some("how to pair") }
+    }
+    // an edit carries its words alone (its file went with the message), and
+    // one with none (a live location moving, a caption taken away) says
+    // nothing new
+    if d.edit && text.is_empty() { return ignored("an edit with no words") }
+    // a video message is not carried, so nothing spoken in it is half heard
+    if !js.at(m, "video_note").is_null() {
+        tell(job, r.api, d.chat, NO_VIDEO_NOTE)
+        return ignored("a video message")
+    }
+    let file: Option<Sending> = if d.edit { .None } else { file_of(m) }
+    let words = if text.is_empty() { described(m) ?? "" } else { text }
+    if words.is_empty() && file.is_none() {
+        tell(job, r.api, d.chat, NOT_CARRIED)
+        return ignored("not text or a file")
+    }
+    // its binding, as the platform tells it: no guess at which agent
+    let door = job.door.clone() ?? {
+        tell(job, r.api, d.chat, "This chat isn't linked to your agent.")
+        return ignored("not linked")
+    }
+    if own is .Some(line) { if command_of(job, door, r, line)? is .Some(done) { return done } }
+    gathering(job, door, d, words, file, bot, r)?
+}
+
+@derive(app.Shape) struct Commanded { kind: str, command: str, @app.Shape(omit_empty) args: Option<str>, to: Vec<str>, relayed: std.json.Value }
+
+/// A command of its agent's menu, typed as its owner's own words: that
+/// command, as in the chat (docs/chat-records.md, "A command"); off the
+/// menu, a menu another agent posted, or one whose bridge takes no
+/// command through a door, words; so is a paste Telegram's app split
+/// after it (as Hermes reads one), gathered with the rest of the paste.
+fn command_of(job: app.Job, door: app.Door, r: Route, line: str) -> Option<Outcome> needs { app.Host } fails { base.Oops } {
+    if app.points(line).to_i64() >= SPLIT_CHARS || !takes(r.menu, door, "command") { return .None }
+    let menu = r.menu.clone() ?? return .None
+    let c = applib.typed(line, menu.commands, match r.bot { .Some(b) => .Some(b.username.clone()), .None => .None }) ?? return .None
+    job.say("chat", Commanded { kind: "command", command: c.command.clone(), args: if c.args.is_empty() { .None } else { .Some(c.args.clone()) }, to: [door.to.clone()], relayed: door.relayed.clone() }, "command")?
+    if r.resubscribe { subscribe(job, r.api)? }
+    .Some(Outcome { relayed: .Some(true), command: .Some(c.command.clone()) })
+}
+
+/// What a relayed message said, as a short digest (`said`'s `words`): an
+/// edit that leaves it as it was (its formatting changed, or a field
+/// Telegram edits that the connector does not carry) is no correction.
+fn digest_of(s: str) -> str { app.sha256(std.bytes.of_str(s))[..32].clone() }
+
+/// Its owner's words and its file, as a part of a batch, which its leader
+/// relays.
+fn gathering(job: app.Job, door: app.Door, d: Direct, words: str, file: Option<Sending>, bot: std.json.Value, r: Route) -> Outcome needs { app.Host } fails { base.Oops } {
+    let m = d.m.clone()
+    // whose words they are, said (`marked`): at most WORDS_MAX_BYTES of
+    // its words, links and all, QUOTE_MAX characters of a quote, a mark a
+    // line and a header: within a record's text (the bridge's
+    // MESSAGE_TEXT_MAX_BYTES, 32 KiB)
+    let said = within(words, WORDS_MAX_BYTES)
+    let mine = marked(m, said, match file { .Some(f) => f.kind.clone(), .None => "" }) ?? said
+    let relayed = if d.edit { applib.edited("Telegram", mine) } else { mine.clone() }
+    // the message of this chat it quotes, as the chat's record of it: the
+    // one it replies to, or the one an edit corrects (none it never saw);
+    // an edit that left its words as they were relayed says nothing new
+    let message = app.held(m, "message_id")
+    let quotes = if d.edit { int(message) } else { whole(js.at(m, "reply_to_message"), "message_id") }
+    let reply_to: Option<i64> = match quotes { .Some(q) => job.call<Quote, Quoted>("quoted", Quote { chat: d.chat, message: q })?.seq, .None => .None }
+    // a part of the chat's open batch, or the first of a new one, which it
+    // leads (`gather`); an edit that left its words as they were relayed,
+    // or will be, says nothing new
+    let part = Part { text: relayed.clone(), message, words: digest_of(mine), reply_to }
+    let whole_part = app.value(app.json(part))?
+    let joined = job.call<Gathering, Gathered>("gather", Gathering { update: d.update, chat: d.chat, part: whole_part, bytes: relayed.len().to_i64(), files: if file.is_some() { 1 } else { 0 }, kind: .Some(kind_of(m, file.is_some())), chars: .Some(app.points(words).to_i64()), edit: if d.edit { .Some(true) } else { .None } })?
+    if joined.unchanged == .Some(true) { return ignored("an edit that changed none of its words") }
+    let batch = joined.batch ?? base.broken("a part is in a batch")
+    let lead = joined.lead ?? false
+    // its file, kept here before its batch goes: one too big for Telegram
+    // to hand over is asked for not at all; one that does not come is said
+    // so, and nothing of its message goes
+    let lost: Option<str> = .None
+    if file is .Some(f) {
+        let kept: Result<Attached, Missed> = if (f.size ?? 0) > FILE_MAX { .Err(.Big) } else { try keep(job, r.api, f) }
+        match kept {
+            .Ok(a) => {
+                let left = job.call<Keeping, Left>("kept", Keeping { update: d.update, attachment: .Some(app.value(app.json(a))?) })?.left
+                // its batch went while its file came: it goes on its own
+                if left {
+                    part.attachment = .Some(a.clone())
+                    return relay(job, door, d.chat, [app.value(app.json(part))?], bot, .None)?
+                }
+            }
+            .Err(why) => {
+                let _ = job.call<Keeping, Left>("kept", Keeping { update: d.update, attachment: .None })?
+                let big = why is .Big
+                tell(job, r.api, d.chat, if big { too_big(f.size) } else { NOT_TAKEN })
+                lost = .Some(if big { "too big" } else { "file not taken" })
+                if !lead { return ignored(lost ?? "") }
+            }
+        }
+    }
+    if !lead { return Outcome { gathered: .Some(batch) } }
+    leading(job, door, d.chat, batch, bot, lost, r)?
+}
+
+/// Its leader's: once the batch may go, it goes as one message.
+fn leading(job: app.Job, door: app.Door, chat: i64, batch: i64, bot: std.json.Value, lost: Option<str>, r: Route) -> Outcome needs { app.Host } fails { base.Oops } {
+    let got = job.call<Taking, Taken>("take", Taking { batch })?
+    let round = 1i64
+    while got.wait is .Some(wait) {
+        job.sleep(wait)?
+        got = job.call<Taking, Taken>("take", Taking { batch, last: .Some(round >= GATHER_ROUNDS_MAX) })?
+        round += 1
+    }
+    let parts = got.parts.clone() ?? []
+    // its own file lost, and nothing else came with it
+    if parts.is_empty() {
+        job.tell("went", Went { batch })?
+        return ignored(lost ?? "nothing came")
+    }
+    let out = relay(job, door, chat, parts, bot, .Some(batch))?
+    // its webhook set again, once its words went (`routed`)
+    if r.resubscribe { subscribe(job, r.api)? }
+    out
+}
+
+@derive(app.Shape) struct Body { text: str, to: Vec<str>, relayed: std.json.Value, @app.Shape(omit_empty) attachments: Option<Vec<std.json.Value>>, @app.Shape(omit_empty) reply_to: Option<i64> }
+@derive(app.Shape) struct Run { run: Option<i64> }
+
+/// What its owner sent together (`parts`, in the order Telegram sent them)
+/// published as one message, theirs to their agent: its parts' words as
+/// paragraphs, their files, the message the first that quotes one quotes;
+/// each Telegram message of it is that record from then on; its turn's
+/// replies answer the last of them (taken with bot `bot`), as Hermes'
+/// merged message answers its latest; and "typing…" shows while the agent
+/// owes its answer.
+fn relay(job: app.Job, door: app.Door, chat: i64, parts: [std.json.Value], bot: std.json.Value, batch: Option<i64>) -> Outcome needs { app.Host } fails { base.Oops } {
+    let (texts, attachments, messages): (Vec<str>, Vec<std.json.Value>, Vec<Relayed>) = ([], [], [])
+    let reply_to: Option<i64> = .None
+    for p in parts {
+        let text = applib.word(p, "text") ?? ""
+        if !text.is_empty() { texts.push(text) }
+        let file = js.at(p, "attachment")
+        if app.truthy(file) { attachments.push(file) }
+        if reply_to.is_none() { reply_to = whole(p, "reply_to") }
+        // each message's words as it relayed them, so an edit that changes
+        // none of them says nothing new
+        if whole(p, "message") is .Some(id) { messages.push(Relayed { id, words: applib.word(p, "words") }) }
+    }
+    let has_file = !attachments.is_empty()
+    // owed before it is published, so an answer however quick ends it
+    let id = job.call<Chat, Id>("owe", Chat { chat: .Some(chat) })?.id
+    if reply_to == .Some(0) { reply_to = .None }
+    let at = job.publish("chat", Body { text: app.joined(texts, PART_BREAK), to: [door.to.clone()], relayed: door.relayed.clone(), attachments: if has_file { .Some(attachments) } else { .None }, reply_to }, "message")?.seq
+    // the message its turn's replies answer, known as soon as its record is
+    if seq.last(messages) is .Some(latest) {
+        job.tell("said", Said { chat, messages: messages.clone(), seq: at })?
+        if bot.as_i64().is_some() {
+            let turn = applib.turn_of(applib.word(door.relayed, "agent") ?? "undefined", job.fragment, at)
+            let turns: Vec<str> = [turn.clone()]
+            for t in applib.continuations(turn) { turns.push(t.clone()) }
+            for t in turns { job.tell("took", Took { turn: t.clone(), chat, message: latest.id, bot: bot.clone() })? }
+        }
+    }
+    if batch is .Some(b) { job.tell("went", Went { batch: b })? }
+    let run = job.call<Shown, Run>("typing", Shown { chat: .Some(chat), id: .Some(id) })?.run
+    Outcome { relayed: .Some(true), file: .Some(has_file), typing: run, parts: if parts.len > 1 { .Some(parts.len) } else { .None } }
+}

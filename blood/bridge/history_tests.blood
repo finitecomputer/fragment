@@ -1,0 +1,38 @@
+namespace fragment.bridge.history
+
+priv fn rec(seq: u64) -> fragment.bridge.records.Record {
+    fragment.bridge.records.Record { channel: "work", seq, at: 1, principal: "npub1agent", author: .None, asker: .None, schedule: .None, mandate: .None, kind: "message", body: js.obj([("kind", js.text("turn.end"))]) }
+}
+
+test "gaps short pages duplicates and wrong channels are unavailable" {
+    let lists: Vec<Vec<fragment.bridge.records.Record>> = [[], [rec(1)], [rec(1), rec(3)], [rec(1), rec(1)], [fragment.bridge.records.Record { channel: "chat", ..rec(1) }, rec(2)]]
+    for records in lists {
+        let b = Budget.default()
+        assert (try b.page(records, "work", 0, 2)) is .Err(.Gap)
+    }
+    let b = Budget.default()
+    assert (try b.page([rec(1), rec(2), rec(3)], "work", 0, 2)).is_ok()
+}
+
+test "each bound is finite and a failed read is read again" {
+    let b = Budget.default()
+    for _ in 0..fragment.bridge.limits.HISTORY_PAGES_MAX {
+        base.sure((try b.request()), "it is there")
+    }
+    assert (try b.request()) is .Err(.Budget)
+    let b = Budget.default()
+    base.sure((try b.bytes(fragment.bridge.limits.HISTORY_BYTES_MAX)), "it is there")
+    assert (try b.request()) is .Err(.Budget)
+    let b = Budget { records: 0, ..Budget.default() }
+    assert (try b.page([rec(1)], "work", 0, 1)) is .Err(.Budget)
+    for (e, want) in [
+        (fragment.bridge.api.ApiError.Transport("timed out"), Unavailable.Read),
+        (fragment.bridge.api.ApiError.Refused { status: 503, error: "deploying", message: "" }, Unavailable.Read),
+        (fragment.bridge.api.ApiError.Refused { status: 429, error: "", message: "" }, Unavailable.Read),
+        (fragment.bridge.api.ApiError.Refused { status: 404, error: "", message: "" }, Unavailable.Missing),
+        (fragment.bridge.api.ApiError.TooLarge, Unavailable.Budget),
+        (fragment.bridge.api.ApiError.Decode("x"), Unavailable.Corrupt),
+    ] {
+        assert Unavailable.from_api_error(e.clone()) == want
+    }
+}

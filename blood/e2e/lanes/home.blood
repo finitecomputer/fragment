@@ -1,0 +1,80 @@
+/// An agent's home brought in through the real CLI against the cell and
+/// code.storage (FIN-463 §6): `fragment home survey` and `fragment home
+/// files` of the fixture old home (crates/fakes/fixtures/old-home) as a
+/// stage brings it, one zip, with a photo large enough to be a blob; then
+/// the same again. The plan's rules, the cap, the layouts and the skills'
+/// provenance are host-tested (cli/src/home/).
+namespace fragment.e2e.lanes.home
+
+priv fn home_file(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, p: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "GET", "/api/f/$name/file?path=$p", .None)?
+}
+
+pub fn home(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("home", [fragment.e2e.needs.Need.Fakes]) {
+        return
+    }
+    let home = s.dir("home-cli")?
+    s.login(api, home)?
+    let keys = s.cli_keys(home) ?? fail base.oops("the CLI logged in")
+    let zip = paths.join(s.dir("home-stage")?, "stage.zip")
+    // a photo of 2 MiB: a blob, among the media brought first
+    let photo: Vec<u8> = [(i % 251).to_u8() for i in 0..2 * 1024 * 1024u64]
+    fragment.fakes.old_home.stage(fragment.devstack.repo_root(), zip, [("workspace/photos/garden.jpg", photo.clone())])?
+    let zip = zip.clone()
+    let layout = fragment.fakes.old_home.layout(fragment.devstack.repo_root())
+
+    // valid: the survey of the stage's zip
+    let survey = s.cli_json(api, home, ["home", "survey", zip.clone(), "--layout", layout.clone(), "--json"])?
+    let comes: Vec<str> = seq.filter_map(js.items(js.at(js.at(survey, "skills"), "listed")).filter({ k => js.at(k, "comes_over") == js.yes(true) }), { k => js.at(k, "name").as_str() })
+    let routine = js.nth(js.at(js.at(survey, "routines"), "jobs"), 0)
+    s.ok(
+        "the survey of a stage's zip: its own skills come over, its job is a routine in UTC, its files the cap's pick",
+        comes == ["helper", "recipe-tables"]
+            && js.at(routine, "suggestion") == js.text("routine")
+            && (js.at(routine, "schedule_utc").as_str() is .Some(c) && c.ends_with("* * mon-fri"))
+            && js.at(js.at(js.at(survey, "files"), "brought"), "files") == js.of(8i64)
+            && js.at(js.at(js.at(survey, "files"), "left"), "files") == js.of(3i64),
+        js.obj([("skills", js.of(comes)), ("routine", js.of(routine)), ("files", js.of(js.at(survey, "files")))]),
+    )
+
+    // valid: its files into a fragment of files, the photo as a blob
+    let created = s.cli_json(api, home, ["create", "old-files", "--visibility", "members", "--json"])?
+    let name = "${(js.at(created, "name").as_str() ?? "")}"
+    let brought = s.cli_json(api, home, ["home", "files", zip.clone(), "--layout", layout.clone(), "--into", name.clone(), "--json"])?
+    s.ok("home files brings the plan's files into the fragment", js.at(brought, "files") == js.of(8i64) && js.at(brought, "already") == js.of(0i64) && js.at(brought, "left") == js.of(3i64), brought)
+    let listed = api.signed(keys, "GET", "/api/f/$name/files", .None)?
+    let row = (js.array(js.at(listed.body, "files")).and_then({ move l => l.find({ f => js.at(f, "path") == js.text("files/photos/garden.jpg") }) }) ?? std.json.Value.Null)
+    let big = home_file(api, keys, name, "files/photos/garden.jpg")?
+    s.ok("a file of 1 MiB or more is a blob that reads back whole", big.status == 200 && big.bytes == photo && js.at(row, "sha256").is_str(), js.obj([("status", js.of(big.status)), ("row", js.of(row))]))
+    let left = home_file(api, keys, name, "left-behind.md")?
+    let text = "${std.text.from_utf8_lossy(left.bytes)}"
+    s.ok(
+        "left-behind.md lists what stayed behind and why",
+        left.status == 200 && text.contains("`projects/feed/.venv/`") && text.contains("`projects/app/dist/`") && text.contains("`models/tiny.gguf`"),
+        text,
+    )
+    let manifest = home_file(api, keys, name, "fragment.json")?
+    let manifest: std.json.Value = ((try js.parse_bytes(manifest.bytes)).ok() ?? std.json.Value.Null)
+    s.ok("the fragment's page is the files view", js.at(js.at(manifest, "files"), "page") == js.yes(true), manifest)
+
+    // replay: the same again sends nothing and lands no commit
+    let status = api.status(keys, name)?
+    let repo = "${(js.at(status.body, "repo").as_str() ?? "")}"
+    let head = s.head(repo, "main")?
+    let again = s.cli_json(api, home, ["home", "files", zip, "--layout", layout.clone(), "--into", name, "--json"])?
+    s.ok("the same again sends nothing twice", js.at(again, "files") == js.of(0i64) && js.at(again, "already") == js.of(8i64) && head.is_some() && s.head(repo, "main")? == head, again)
+
+    // a home holding files that may hold secrets (by the layout's path, by
+    // a name) reads whole less those: skipped unread, and named; the
+    // fixture's own 7 files brought (no photo in this zip)
+    let secret = paths.join(s.dir("home-secret")?, "stage.zip")
+    fragment.fakes.old_home.stage(fragment.devstack.repo_root(), secret, [("agent/identity/identity.json", b"{}".clone()), ("workspace/projects/app/.npmrc", b"//r/:_authToken=x".clone())])?
+    let skipped = s.cli_json(api, home, ["home", "survey", secret, "--layout", layout, "--json"])?
+    s.ok(
+        "a zip holding files that may hold secrets surveys the rest, and names them skipped",
+        js.at(js.at(skipped, "source"), "skipped") == js.list([js.text("agent/identity/identity.json"), js.text("workspace/projects/app/.npmrc")]) && js.at(js.at(js.at(skipped, "files"), "brought"), "files") == js.of(7i64),
+        js.at(skipped, "source"),
+    )
+
+}

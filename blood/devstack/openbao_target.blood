@@ -1,0 +1,185 @@
+///! What the stack asks of its OpenBao: its secrets seeded, and the cell's
+///! token made and renewed.
+namespace fragment.devstack.openbao
+
+/// Where the deployment's secrets are: what the stack seeds and the node
+/// reads.
+@derive(Eq)
+pub struct Target {
+    /// `http://127.0.0.1:<port>`.
+    pub addr: str,
+    /// The KV v2 mount (`MOUNT`).
+    pub mount: str,
+    /// Its state: the admin's credentials, the cell's token.
+    pub layout: Layout,
+}
+
+/// What one seeding did.
+@derive(Copy, Eq)
+pub struct Seeded {
+    /// Written as a new version.
+    pub written: u64,
+    /// Already there, the same.
+    pub kept: u64,
+}
+
+/// `method path` with `token` and `body`: its status and its answer's
+/// JSON (null when it has none).
+fn Target.call(me: Target, method: str, path: str, token: Option<str>, body: Option<std.json.Value>, what: str) -> (u16, std.json.Value) needs { task.All } fails { OpenBaoError } {
+    let ask = http.ask(method, "${me.addr}/v1/$path")
+    if token is .Some(t) {
+        ask = ask.header("x-vault-token", t)
+    }
+    if body is .Some(b) {
+        ask = ask.header("content-type", "application/json").with(js.bytes_of(b))
+    }
+    // a token never follows a redirect
+    let client = http.Client.new(http.Options { connect_ns: .Some(REQUEST_TIMEOUT), limit_ns: .Some(REQUEST_TIMEOUT), redirects: 0 })
+    let got = try answered(client, ask, what)
+    client.free()
+    (move got)?
+}
+
+priv fn answered(client: http.Client, ask: http.Ask, what: str) -> (u16, std.json.Value) needs { task.All } fails { OpenBaoError } {
+    let answer = client.send(ask) catch { e => fail OpenBaoError.Down { what: what.clone(), detail: "$e" } }
+    let status = answer.status
+    let read = try answer.body(ANSWER_BYTES_MAX)
+    answer.free()
+    let bytes = (move read)? catch { e => fail if e.why is .TooLarge {
+        OpenBaoError.Api { what: what.clone(), status, detail: "an answer over $ANSWER_BYTES_MAX bytes" }
+    } else {
+        OpenBaoError.Down { what: what.clone(), detail: "$e" }
+    } }
+    (status, js.parse_bytes(bytes) catch { _ => std.json.Value.Null })
+}
+
+/// The first of an answer's `errors`, for a message.
+priv fn said(body: std.json.Value) -> str {
+    let first = js.nth(js.at(body, "errors"), 0)
+    base.first_chars(if first is .Str(s) { std.text.join(base.words(s), " ") } else { "" }, 200)
+}
+
+/// The token of an answer that made one.
+priv fn token_of(status: u16, answer: std.json.Value) -> Option<str> {
+    if status == 200 && js.at(js.at(answer, "auth"), "client_token") is .Str(t) { .Some(t.clone()) } else { .None }
+}
+
+/// A short-lived token of the stack's own (the AppRole `ADMIN_ROLE`).
+pub fn Target.admin_token(me: Target) -> str needs { task.All } fails { OpenBaoError } {
+    let body = js.obj([("role_id", js.text(credential(me.layout.admin_role_id())?)), ("secret_id", js.text(credential(me.layout.admin_secret_id())?))])
+    let what = "the stack's AppRole login"
+    let (status, answer) = me.call("POST", "auth/approle/login", .None, .Some(body), what)?
+    token_of(status, answer) ?? fail OpenBaoError.Api { what, status, detail: said(answer) }
+}
+
+priv fn credential(path: str) -> str needs { os.All } fails { OpenBaoError } {
+    base.trimmed(files.read_to_string(path) catch { e => fail io_error("read $path", e) })
+}
+
+/// Each secret (its store name, its value) under the mount, a new
+/// version only where the value differs: a restart writes nothing new.
+pub fn Target.seed(me: Target, values: [(str, str)]) -> Seeded needs { task.All } fails { OpenBaoError } {
+    if values.len() > SEED_MAX {
+        fail OpenBaoError.BadSecret("${values.len()} secrets; one seeding writes at most $SEED_MAX")
+    }
+    for (name, value) in values {
+        if !fragment.devstack.store.valid_name(name) {
+            fail OpenBaoError.BadSecret("${base.quoted(name)} is not a secret's name (letters, digits, '-' and '_', at most ${fragment.devstack.store.NAME_MAX_BYTES})")
+        }
+        if value.len() == 0 || value.len() > VALUE_BYTES_MAX {
+            fail OpenBaoError.BadSecret("the value of $name is ${value.len()} bytes: a secret's is 1 to $VALUE_BYTES_MAX")
+        }
+    }
+    let token = me.admin_token()?
+    let seeded = Seeded { written: 0, kept: 0 }
+    for (name, value) in values {
+        let path = "${me.mount}/data/$name"
+        let (status, held) = me.call("GET", path, .Some(token.clone()), .None, "a read of $name")?
+        if status == 200 && js.at(js.at(js.at(held, "data"), "data"), VALUE_FIELD) == js.text(value) {
+            seeded.kept += 1
+            continue
+        }
+        if status != 200 && status != 404 {
+            fail OpenBaoError.Api { what: "a read of $name", status, detail: said(held) }
+        }
+        let what = "a write of $name"
+        let (status, answer) = me.call("POST", path, .Some(token.clone()), .Some(js.obj([("data", js.obj([(VALUE_FIELD, js.text(value))]))])), what)?
+        if status != 200 {
+            fail OpenBaoError.Api { what, status, detail: said(answer) }
+        }
+        seeded.written += 1
+    }
+    assert seeded.written + seeded.kept == values.len() // every secret written or kept
+    seeded
+}
+
+/// The cell's token: the one in `cell.token`, renewed; or, when there is
+/// none or it has lapsed, a new one from the cell's role, written there.
+pub fn Target.cell_token(me: Target) -> str needs { task.All } fails { OpenBaoError } {
+    let admin = me.admin_token()?
+    let path = me.layout.cell_token()
+    if files.exists(path) {
+        let held = base.trimmed(held_text(path)?)
+        if me.renew(admin, held)? {
+            return held
+        }
+        // lapsed or revoked: a new one below
+        files.remove_file(path) catch { e => fail io_error("remove $path", e) }
+    }
+    let what = "a token from the cell's role"
+    let body = js.obj([
+        ("display_name", js.of(CELL_ROLE)),
+        ("meta", js.obj([("for", js.text("the celld node's secrets backend (CELLD_SECRETS_FILE)"))])),
+    ])
+    let (status, answer) = me.call("POST", "auth/token/create/$CELL_ROLE", .Some(admin), .Some(body), what)?
+    let token = token_of(status, answer) ?? fail OpenBaoError.Api { what, status, detail: said(answer) }
+    let tmp = paths.with_extension(path, "token.new")
+    let _ = try files.remove_file(tmp)
+    let _ = secret_file(tmp, { => bytes_of(token) })?
+    files.rename(tmp, path) catch { e => fail io_error("move $tmp to $path", e) }
+    token
+}
+
+/// The secret file at `path`, there already, as text.
+priv fn held_text(path: str) -> str needs { os.All } fails { OpenBaoError } {
+    let bytes = secret_file(path, { => [] })?
+    std.text.from_utf8(bytes) catch { _ => fail OpenBaoError.BadFile { path: path.clone(), detail: "not text" } }
+}
+
+/// Renews the cell's token in `cell.token` for another period: `false`
+/// when there is none, or it has lapsed (the stack must start again,
+/// which mints another).
+pub fn Target.renew_cell_token(me: Target) -> bool needs { task.All } fails { OpenBaoError } {
+    let path = me.layout.cell_token()
+    if !files.exists(path) {
+        return false
+    }
+    let held = held_text(path)?
+    me.renew(me.admin_token()?, base.trimmed(held))?
+}
+
+/// Renews `token` with the stack's `admin` token: `false` when OpenBao
+/// knows no such token.
+priv fn Target.renew(me: Target, admin: str, token: str) -> bool needs { task.All } fails { OpenBaoError } {
+    let what = "a renewal of the cell's token"
+    let (status, answer) = me.call("POST", "auth/token/renew", .Some(admin.clone()), .Some(js.obj([("token", js.text(token))])), what)?
+    match status {
+        200 => true,
+        // "token not found", or one no longer valid
+        400 | 403 => false,
+        _ => fail OpenBaoError.Api { what, status, detail: said(answer) },
+    }
+}
+
+/// The celld node's secrets file for its `openbao` backend
+/// (`CELLD_SECRETS_FILE`): where OpenBao is, and the path of the
+/// cell's token (`cell_token` makes it), which celld reads at every
+/// read, so a renewal or a new token there is the one it sends.
+pub fn Target.node_config(me: Target) -> std.json.Value {
+    js.obj([
+        ("backend", js.text("openbao")),
+        ("addr", js.of(me.addr)),
+        ("mount", js.of(me.mount)),
+        ("token_file", js.of(me.layout.cell_token())),
+    ])
+}

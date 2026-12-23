@@ -1,0 +1,235 @@
+/// The stand-in OAuth provider: its consent, its exchanges, its refresh
+/// grant and its revocation.
+namespace fragment.fakes.workos
+
+fn State.oauth_authorize(mut me: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    let client = q(req, "client_id")
+    if client != "mock-connection-client" && client != BASIC_CLIENT.0 && client != SLACK_CLIENT.0 || q(req, "response_type") != "code" || q(req, "code_challenge_method") != "S256" { return problem(400, "invalid_request", "OAuth parameters") }
+    // the Slack-shaped client's scopes, a person's: `user_scope`, comma-joined; a bot's `scope` is not asked
+    let slack = client == SLACK_CLIENT.0
+    if slack && (req.query.contains("scope") || q(req, "user_scope").is_empty() || q(req, "user_scope").contains(" ")) { return problem(400, "invalid_scope", "a user token's scopes are its user_scope, comma-joined") }
+    let asked = if slack { q(req, "user_scope").replace(",", " ") } else { q(req, "scope") }
+    let back = base.url(q(req, "redirect_uri")) catch { _ => return problem(400, "invalid_request", "callback") }
+    let added = forms.new()
+    if q(req, "decline") != "yes" {
+        let code = me.next("oauth_code")
+        // the boxes the person left ticked: all, unless the test says
+        let granted = match req.query.lookup("grant") {
+            .Some(grant) => std.text.join(kept_of(asked, words(grant)), " "),
+            .None => asked,
+        }
+        // the account signed in as: the test's (`account`), else
+        // `you`, as a person pressing Connect on the dev stack
+        // names none (their account `you@oauth.test`)
+        let account = if q(req, "account").is_empty() { "you" } else { q(req, "account") }
+        let _ = me.oauth_codes.insert(code.clone(), OauthCode { challenge: q(req, "code_challenge"), callback: q(req, "redirect_uri"), scopes: granted, account, client })
+        added.add("code", code)
+    }
+    added.add("state", q(req, "state"))
+    redirect(added.onto(back))
+}
+
+/// The words of `asked` that are among `grant`.
+priv fn kept_of(asked: str, grant: [str]) -> Vec<str> {
+    seq.keep(words(asked), { s => seq.has(grant, s) })
+}
+
+/// `s.split(' ')`, kept.
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.split(" ") { out.push(w.clone()) }
+    out
+}
+
+fn State.oauth_token(mut me: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    me.oauth_exchanges += 1
+    let form = form_of(req.body)
+    let f = Form { of: form.clone() }
+    // the Basic client's endpoint: its header, before anything of the code is read
+    let basic = req.path == "/test-oauth/basic/token"
+    let slack = req.path == "/test-oauth/slack/token"
+    if basic && !basic_client(req, form) { return problem(401, "invalid_client", "this client authenticates with HTTP Basic alone") }
+    if f.at("grant_type") == "refresh_token" {
+        return me.refresh(f.at("refresh_token"), f.at("client_id"), f.at("client_secret"), basic, slack)
+    }
+    let .Some(code) = me.oauth_codes.remove(f.at("code")) else {
+        // Slack answers its refusals 200, `ok: false`
+        if slack { return fragment.fakes.http.Response.json(200, js.obj([("ok", js.yes(false)), ("error", js.text("invalid_code"))])) }
+        return problem(400, "invalid_grant", "code")
+    }
+    let OauthCode { challenge, callback, scopes, account, client } = code
+    let actual = base64.encode_url(std.crypto.sha256(std.bytes.of_str(f.at("code_verifier"))))
+    // a code is its client's: exchanged as that client authenticates, at its endpoint
+    let authenticated = authenticates(client, f.at("client_id"), f.at("client_secret"), basic, slack)
+    if challenge != actual || callback != f.at("redirect_uri") || !authenticated || f.at("grant_type") != "authorization_code" {
+        // Slack answers its refusals 200, `ok: false`
+        if slack { return fragment.fakes.http.Response.json(200, js.obj([("ok", js.yes(false)), ("error", js.text("invalid_code"))])) }
+        return problem(400, "invalid_grant", "binding")
+    }
+    let access = me.next("mock_access")
+    let refresh = me.next("mock_refresh")
+    // its account's own host, as Salesforce's answer names its org's (`instance_url`)
+    let grant = [
+        ("access_token", js.of(access)),
+        ("refresh_token", js.of(refresh)),
+        ("token_type", js.text("Bearer")),
+        ("scope", js.of(scopes)),
+        ("instance_url", js.text("https://$account.$ACCOUNT_HOSTS_UNDER")),
+    ].to_vec()
+    // OpenID Connect's ID token beside the grant when `openid` was asked
+    // for, unsigned as the fake's AuthKit tokens are: its account's
+    // email, for this client
+    if words(scopes).any({ s => s == "openid" }) && !taken(mut me.omit_id_token) {
+        let claims = js.obj([
+            ("iss", js.text("https://oauth.test")),
+            ("aud", js.of(client)),
+            ("sub", js.of(account)),
+            ("email", js.text("$account@oauth.test")),
+            ("email_verified", js.yes(true)),
+        ])
+        grant.push(("id_token", js.text(unsigned(claims))))
+    }
+    let lives = !taken(mut me.omit_expires_in)
+    if lives {
+        grant.push(("expires_in", js.of(3600i64)))
+    }
+    let _ = me.oauth_grants.insert(access.clone(), (refresh.clone(), account.clone()))
+    let _ = me.refreshable.insert(refresh.clone(), Refreshable { account: account.clone(), client, scopes: scopes.clone(), lives })
+    // Slack's answer: the person's grant under `authed_user`, beside its app and team, and no ID token
+    if slack {
+        let user = js.obj([
+            ("id", js.text("U${std.text.ascii_upper_str(account)}")),
+            ("scope", js.text(scopes.replace(" ", ","))),
+            ("access_token", js.of(access)),
+            ("token_type", js.text("user")),
+            ("refresh_token", js.of(refresh)),
+            ("expires_in", js.of(43200i64)),
+        ])
+        return fragment.fakes.http.Response.json(200, js.obj([
+            ("ok", js.yes(true)),
+            ("app_id", js.text("A0MOCK")),
+            ("authed_user", user),
+            ("team", js.obj([("id", js.text("T0MOCK")), ("name", js.text("Mock"))])),
+            ("enterprise", std.json.Value.Null),
+            ("is_enterprise_install", js.yes(false)),
+        ]))
+    }
+    fragment.fakes.http.Response.json(200, js.obj(grant))
+}
+
+/// A form's values, "" for one it has not.
+struct Form {
+    of: sorted.Map<str, str>,
+}
+
+priv fn Form.at(me: Form, key: str) -> str {
+    me.of.get(key) ?? ""
+}
+
+/// Whether a request authenticates as `client`, at the endpoint it came to.
+priv fn authenticates(client: str, client_id: str, client_secret: str, basic: bool, slack: bool) -> bool {
+    if basic { return client == BASIC_CLIENT.0 }
+    if slack { return client == SLACK_CLIENT.0 && client_id == SLACK_CLIENT.0 && client_secret == SLACK_CLIENT.1 }
+    client == "mock-connection-client" && client_id == "mock-connection-client" && client_secret == "mock-connection-secret"
+}
+
+/// The stand-in provider's refresh grant (RFC 6749 §6): a new access
+/// token for `refresh`, its client authenticated as at its exchange
+/// (`basic`: its header, checked before; `slack`: the Slack-shaped
+/// client's endpoint, whose refusals are 200 `ok: false` and whose
+/// refresh tokens rotate).
+priv fn State.refresh(mut me: State, refresh: str, client_id: str, client_secret: str, basic: bool, slack: bool) -> fragment.fakes.http.Response {
+    me.refresh_asks += 1
+    if taken(mut me.fail_refresh) {
+        return problem(503, "temporarily_unavailable", "test refresh failure")
+    }
+    let .Some(grant) = me.refreshable.get(refresh) else { return refused(slack) }
+    if !authenticates(grant.client, client_id, client_secret, basic, slack) {
+        return match slack {
+            true => fragment.fakes.http.Response.json(200, js.obj([("ok", js.yes(false)), ("error", js.text("invalid_client_id"))])),
+            false => problem(401, "invalid_client", "this client's id or secret"),
+        }
+    }
+    if taken(mut me.refuse_refresh) {
+        let _ = me.refreshable.remove(refresh)
+        return refused(slack)
+    }
+    let access = me.next("mock_access")
+    me.refreshed.push(access.clone())
+    if slack {
+        // rotated: the one used works no more
+        let rotated = me.next("mock_refresh")
+        let _ = me.refreshable.remove(refresh)
+        let _ = me.refreshable.insert(rotated.clone(), grant.clone())
+        let _ = me.oauth_grants.insert(access.clone(), (rotated.clone(), grant.account.clone()))
+        return fragment.fakes.http.Response.json(200, js.obj([
+            ("ok", js.yes(true)),
+            ("access_token", js.of(access)),
+            ("refresh_token", js.of(rotated)),
+            ("token_type", js.text("user")),
+            ("expires_in", js.of(43200i64)),
+            ("scope", js.text(grant.scopes.replace(" ", ","))),
+        ]))
+    }
+    let _ = me.oauth_grants.insert(access.clone(), (refresh.clone(), grant.account.clone()))
+    let answer = [
+        ("access_token", js.of(access)),
+        ("token_type", js.text("Bearer")),
+        ("scope", js.of(grant.scopes)),
+        ("instance_url", js.text("https://${grant.account}.$ACCOUNT_HOSTS_UNDER")),
+    ].to_vec()
+    if grant.lives {
+        answer.push(("expires_in", js.of(3600i64)))
+    }
+    fragment.fakes.http.Response.json(200, js.obj(answer))
+}
+
+priv fn refused(slack: bool) -> fragment.fakes.http.Response {
+    match slack {
+        true => fragment.fakes.http.Response.json(200, js.obj([("ok", js.yes(false)), ("error", js.text("invalid_refresh_token"))])),
+        false => problem(400, "invalid_grant", "Token has been expired or revoked."),
+    }
+}
+
+fn State.oauth_revoke(mut me: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response {
+    if taken(mut me.fail_revoke) { return problem(503, "unavailable", "test revocation failure") }
+    let form = form_of(req.body)
+    // the Basic client's: as Zoom's, which refuses a revocation its client does not authenticate
+    if req.path == "/test-oauth/basic/revoke" && !basic_client(req, form) { return problem(401, "invalid_client", "this client authenticates with HTTP Basic alone") }
+    let token = form.get("token") ?? ""
+    let ours = me.tokens.values().any({ list => list.any({ t => t == token }) }) || me.oauth_grants.contains(token) || me.refreshable.contains(token)
+    if form.len() != 1 || !ours { return problem(400, "invalid_token", "not a token handed out here") }
+    me.revoke(token)
+    // a refresh token's revocation ends its grant: never refreshed again
+    let _ = me.refreshable.remove(token)
+    me.revoked.push(token)
+    fragment.fakes.http.Response.json(200, js.obj([]))
+}
+
+/// A revocation of `token` at the provider, as Google's: it ends the
+/// whole grant of the provider's account it is for, so every Pipes
+/// account last imported from that account (or, a token Pipes minted
+/// for an account no import made, that one) needs authorizing again.
+priv fn State.revoke(mut me: State, token: str) {
+    let minted = me.pipes_tokens.get(token)
+    let grant: Option<str> = match me.oauth_grants.get(token) {
+        .Some(g) => .Some(g.1),
+        .None => match minted {
+            .Some((user, provider, id)) => match me.named(user, provider, .Some(id.clone())) { .Some(a) => a.grant.clone(), .None => .None },
+            .None => .None,
+        },
+    }
+    for ((user, provider), list) in me.accounts.pairs() {
+        for a in list {
+            let ended = match grant {
+                .Some(g) => a.grant == .Some(g.clone()),
+                .None => match minted { .Some((u, p, id)) => u == user && p == provider && id == a.id, .None => false },
+            }
+            if ended {
+                let now = a.clone()
+                now.authorized = false
+                me.keep_account(user, provider, now)
+            }
+        }
+    }
+}

@@ -1,0 +1,44 @@
+/// Ordered maps and sets made by inserting, not by `collect()`: a
+/// `BTreeMap` (and `serde_json`'s `Map`, one here) or `BTreeSet` collected
+/// sorts its items first, with a stable sort compiled once for every item
+/// and iterator type, about 5 KB of the cell's Wasm each (its budget:
+/// FIN-327). Inserting each instead makes the same collection, ordered by
+/// key, the last value of a repeated key kept, as `collect()` keeps it.
+namespace fragment.core.gather
+
+/// `gathered()`: `collect()`'s map, by inserting each; `gathered_set()`:
+/// its set; `try_gathered()`: `collect::<Result<_, _>>()`'s, its first
+/// error or the map.
+pub fn gathered<K: Ord, V>(move pairs: Vec<(K, V)>) -> sorted.Map<K, V> {
+    let c = sorted.Map.new<K, V>()
+    // bounded by the list, which the caller bounds
+    for pair in move pairs {
+        let (k, v) = move pair
+        c.insert(move k, move v)
+    }
+    c
+}
+
+pub fn gathered_set<T: Ord>(move items: Vec<T>) -> sorted.Set<T> {
+    let c = sorted.Set.new<T>()
+    for item in move items {
+        c.insert(move item)
+    }
+    c
+}
+
+pub fn try_gathered<K: Ord, V, E>(move pairs: Vec<Result<(K, V), E>>) -> Result<sorted.Map<K, V>, E> {
+    let c = sorted.Map.new<K, V>()
+    // bounded by the list, which the caller bounds
+    for item in move pairs {
+        match move item {
+            .Ok(pair) => {
+                let (k, v) = move pair
+                c.insert(move k, move v)
+            }
+            .Err(e) => return .Err(move e),
+        }
+    }
+    .Ok(move c)
+}
+

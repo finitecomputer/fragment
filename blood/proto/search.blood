@@ -1,0 +1,494 @@
+/// A fragment's search (docs/api.md, A fragment's search): what an app's writer sends
+/// and a reader asks, at `/api/f/{name}/search*`. Optional fields are left
+/// out, never null.
+namespace fragment.proto.search
+
+/// One upsert's limits: what an import sends a conversation as.
+pub const SECTIONS_MAX: u64 = 2_000
+/// A section's text, in characters (Unicode scalar values): the brain's
+/// `SECTION_MAX_CHARS`.
+pub const TEXT_MAX_CHARS: u64 = 8_000
+pub const SECTION_ID_MAX_BYTES: u64 = 64
+pub const SOURCE_MAX_BYTES: u64 = 512
+pub const REVISION_MAX_BYTES: u64 = 128
+/// An upsert's body, at most, as sent.
+pub const UPSERT_MAX_BYTES: u64 = 4 * 1024 * 1024
+pub const QUERY_MAX_BYTES: u64 = 1024
+pub const RESULTS_MAX: u64 = 50
+pub const RESULTS_DEFAULT: u64 = 10
+pub const SOURCES_PAGE_MAX: u64 = 1000
+
+/// Where in its source a section is: its first and last message (both
+/// inclusive), or whatever pair its app counts by.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Location {
+    pub from: u64,
+    pub to: u64,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Section {
+    pub id: str,
+    pub text: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub heading: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub context: Vec<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub at: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub location: Option<Location>,
+}
+
+/// A source, whole: its sections replace whatever it held.
+@derive(Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Upsert {
+    /// Its id in the fragment: a file's path, when it is one (a push that
+    /// deletes that file deletes it from the index too).
+    pub source: str,
+    /// Its content's identity (a file's sha256): the same again writes
+    /// nothing.
+    pub revision: str,
+    /// The revision this one replaces (`""`: only if it has none): written
+    /// only if it is the source's now, else 409 `conflict`.
+    @shape.Serde(default: true, omit_empty: true)
+    pub replaces: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub title: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub at: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub fields: sorted.Map<str, str>,
+    pub sections: Vec<Section>,
+    /// A writer's own generation for the source (0 to 2^53 − 1): taken only
+    /// at or above the highest the index took for it, so a writer's stale
+    /// work never lands over its newer (409 `conflict` naming `fence`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub fence: Option<u64>,
+}
+
+impl std.Json for Upsert {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("source", x.source)
+        o.field("revision", x.revision)
+        o.field_if(x.replaces.is_some(), "replaces", x.replaces)
+        o.field_if(x.title.is_some(), "title", x.title)
+        o.field_if(x.at.is_some(), "at", x.at)
+        o.field_if(!x.fields.is_empty(), "fields", x.fields)
+        o.field("sections", x.sections)
+        o.field_if(x.fence.is_some(), "fence", x.fence)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Upsert.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Upsert {
+            source: f.need("source")?,
+            revision: f.need("revision")?,
+            replaces: f.or("replaces", std.Default.default())?,
+            title: f.or("title", std.Default.default())?,
+            at: f.or("at", std.Default.default())?,
+            fields: f.or("fields", std.Default.default())?,
+            sections: f.need("sections")?,
+            fence: f.or("fence", std.Default.default())?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Upsert")
+    }
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Delete {
+    pub source: str,
+    /// As an upsert's: a delete keeps it, so a stale write cannot bring the
+    /// source back.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub fence: Option<u64>,
+}
+
+@derive(Copy, Eq, std.Json, Default, shape.Serde)
+@std.Json(rename_all: "lowercase")
+@shape.Serde(rename_all: "lowercase")
+pub enum Mode {
+    @std.Default(default)
+    Hybrid,
+    Lexical,
+    Semantic,
+}
+
+@derive(Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Query {
+    pub q: str,
+    @shape.Serde(default: true, omit_empty: true)
+    pub limit: Option<u64>,
+    @shape.Serde(default: true)
+    pub mode: Mode,
+    @shape.Serde(default: true, omit_empty: true)
+    pub fields: sorted.Map<str, str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub after: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub before: Option<str>,
+}
+
+impl std.Json for Query {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("q", x.q)
+        o.field_if(x.limit.is_some(), "limit", x.limit)
+        o.field("mode", x.mode)
+        o.field_if(!x.fields.is_empty(), "fields", x.fields)
+        o.field_if(x.after.is_some(), "after", x.after)
+        o.field_if(x.before.is_some(), "before", x.before)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Query.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Query {
+            q: f.need("q")?,
+            limit: f.or("limit", std.Default.default())?,
+            mode: f.or("mode", std.Default.default())?,
+            fields: f.or("fields", std.Default.default())?,
+            after: f.or("after", std.Default.default())?,
+            before: f.or("before", std.Default.default())?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Query")
+    }
+}
+
+/// One answer: a section, shown by its best chunk.
+@derive(Eq, shape.Serde)
+pub struct Hit {
+    pub rank: u64,
+    pub source: str,
+    pub section: str,
+    pub revision: str,
+    pub title: str,
+    @shape.Serde(default: true, omit_empty: true)
+    pub heading: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub context: Vec<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub at: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub location: Option<std.json.Value>,
+    pub snippet: str,
+    /// Its fused score: reciprocal rank fusion (k = 60) of the legs below.
+    pub score: f64,
+    pub signals: Vec<str>,
+    /// Where the words leg found it, if it did.
+    @shape.Serde(default: true, omit_empty: true)
+    pub lexical: Option<Lexical>,
+    /// Where the meaning leg found it, if it did.
+    @shape.Serde(default: true, omit_empty: true)
+    pub semantic: Option<Semantic>,
+    /// Each of the question's words' BM25 in the chunk the words leg found
+    /// best (0: not in it), in its answer's `words` order, by this
+    /// fragment's own statistics: only on a hit found by words, in an
+    /// answer to `/search/asked`, which a question across fragments scores
+    /// again with all of theirs (`WordStats`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub words: Option<Vec<f64>>,
+}
+
+impl std.Json for Hit {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("rank", x.rank)
+        o.field("source", x.source)
+        o.field("section", x.section)
+        o.field("revision", x.revision)
+        o.field("title", x.title)
+        o.field_if(x.heading.is_some(), "heading", x.heading)
+        o.field_if(!x.context.is_empty(), "context", x.context)
+        o.field_if(x.at.is_some(), "at", x.at)
+        o.field_if(x.location.is_some(), "location", x.location)
+        o.field("snippet", x.snippet)
+        o.field("score", x.score)
+        o.field("signals", x.signals)
+        o.field_if(x.lexical.is_some(), "lexical", x.lexical)
+        o.field_if(x.semantic.is_some(), "semantic", x.semantic)
+        o.field_if(x.words.is_some(), "words", x.words)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Hit.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Hit {
+            rank: f.need("rank")?,
+            source: f.need("source")?,
+            section: f.need("section")?,
+            revision: f.need("revision")?,
+            title: f.need("title")?,
+            heading: f.need("heading")?,
+            context: f.or("context", std.Default.default())?,
+            at: f.need("at")?,
+            location: f.maybe_value("location")?,
+            snippet: f.need("snippet")?,
+            score: f.need("score")?,
+            signals: f.need("signals")?,
+            lexical: f.need("lexical")?,
+            semantic: f.need("semantic")?,
+            words: f.need("words")?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Hit")
+    }
+}
+
+/// A section's place in the words leg: its rank there (from 1) and its
+/// best chunk's BM25, higher better, by this fragment's own statistics
+/// (so not comparable across fragments).
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Lexical {
+    pub rank: u64,
+    pub bm25: f64,
+}
+
+/// A section's place in the meaning leg: its rank there (from 1) and its
+/// best chunk's cosine with the question, as `SCHEME` estimates it:
+/// comparable across fragments whose answers name the same space.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Semantic {
+    pub rank: u64,
+    pub cosine: f64,
+}
+
+/// How every index holds a vector: each component as int8 at the one
+/// scale 127/0.25 (so a dot product over 508² is a cosine), and its sign
+/// bit, which the first pass reads.
+pub const SCHEME: str = "i8x508+sign"
+
+/// What a fragment's search vectors mean: the deployment's embeddings
+/// model, their dimensions, the version it names, if any, and the
+/// prefixes its search embeds after.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Space {
+    pub model: str,
+    pub dimensions: u32,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub version: Option<str>,
+    /// The task instructions its chunks and questions were embedded after
+    /// (the slot's `document_prefix` and `query_prefix`), if any.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub document_prefix: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub query_prefix: Option<str>,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+pub struct Found {
+    pub results: Vec<Hit>,
+    /// `on`, or `off`: words alone answered (this deployment embeds
+    /// nothing, the question was not embedded, or the index holds vectors
+    /// of another space until its sources are written again).
+    pub semantic: str,
+    /// Whether this life ever wrote its index: `false`, nothing was asked
+    /// of it, and `results` is empty.
+    pub indexed: bool,
+    /// The space of the cosines, and `SCHEME`: both, whenever this
+    /// deployment embeds.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub space: Option<Space>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub scheme: Option<str>,
+    /// What its index knows of the question's words, when its words leg
+    /// ran: only in an answer to `/search/asked`.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub words: Option<WordStats>,
+}
+
+/// What a fragment's index knows of a question's words (FIN-238): the
+/// words as its words leg asked them (fragment_core::search_index::
+/// words_of), its chunks, and how many of them hold each word (`with`, in
+/// `words`' order). BM25 weighs a word by these, so a question across
+/// fragments sums them over every fragment asked and scores each hit's
+/// words again with the sums, comparable across fragments
+/// (fragment_core::across::pool_words).
+@derive(Eq, std.Json, shape.Serde)
+pub struct WordStats {
+    pub words: Vec<str>,
+    pub chunks: u64,
+    pub with: Vec<u64>,
+}
+
+/// A question the platform embedded already, for one fragment of many
+/// (`POST /search/asked`, a supervisor's route the router never maps):
+/// searched by `vector` (the deployment's space, little-endian float32,
+/// base64), never embedded again, so its asker pays once; with none, by
+/// its words alone.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Forwarded {
+    pub query: Query,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub vector: Option<str>,
+}
+
+/// Fragments one question across fragments asks, at most.
+pub const IN_MAX: u64 = 32
+/// Hits a question across fragments asks each one for, at least: the
+/// merge's depth (fragment_core::across::asked_limit).
+pub const ASKED_MIN: u64 = 20
+
+/// `POST /api/search`: one question, asked of several fragments' own
+/// indexes as the signer (docs/api.md, "Search across fragments").
+@derive(Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct Across {
+    pub q: str,
+    /// The fragments asked, each named in full.
+    @shape.Serde(rename: "in")
+    pub fragments: Vec<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub limit: Option<u64>,
+    @shape.Serde(default: true)
+    pub mode: Mode,
+    @shape.Serde(default: true, omit_empty: true)
+    pub fields: sorted.Map<str, str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub after: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub before: Option<str>,
+}
+
+impl std.Json for Across {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("q", x.q)
+        o.field("in", x.fragments)
+        o.field_if(x.limit.is_some(), "limit", x.limit)
+        o.field("mode", x.mode)
+        o.field_if(!x.fields.is_empty(), "fields", x.fields)
+        o.field_if(x.after.is_some(), "after", x.after)
+        o.field_if(x.before.is_some(), "before", x.before)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Across.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Across {
+            q: f.need("q")?,
+            fragments: f.need("in")?,
+            limit: f.or("limit", std.Default.default())?,
+            mode: f.or("mode", std.Default.default())?,
+            fields: f.or("fields", std.Default.default())?,
+            after: f.or("after", std.Default.default())?,
+            before: f.or("before", std.Default.default())?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Across")
+    }
+}
+
+/// How a fragment asked answered.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum Reached {
+    /// Its index was searched (its hits may be none).
+    Searched,
+    /// It holds no index: no source was ever written.
+    NoIndex,
+    /// The signer may not read it.
+    Denied,
+    /// There is no such fragment.
+    Missing,
+    /// It did not answer, or refused for another reason (`message`).
+    Failed,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+pub struct Asked {
+    pub name: str,
+    pub state: Reached,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub message: Option<str>,
+}
+
+/// A hit, and the fragment it is from.
+@derive(Eq, shape.Serde)
+pub struct FromFragment {
+    pub fragment: str,
+    @shape.Serde(flatten: true)
+    pub hit: Hit,
+}
+
+impl std.Json for FromFragment {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("fragment", x.fragment)
+        o.flat(x.hit)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        FromFragment.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        FromFragment { fragment: f.need("fragment")?, hit: f.rest()? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("FromFragment")
+    }
+}
+
+/// The answer across fragments: the hits merged, best first, and how each
+/// fragment asked answered, in the order asked.
+@derive(Eq, std.Json, shape.Serde)
+pub struct FoundAcross {
+    pub results: Vec<FromFragment>,
+    pub fragments: Vec<Asked>,
+    /// `on` when the question was searched by its meaning too.
+    pub semantic: str,
+}

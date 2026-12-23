@@ -1,0 +1,840 @@
+/// simplex-chat's bot API (`simplex-chat -p <port>`, a WebSocket on
+/// 127.0.0.1 with no authentication), as v7.0.3 speaks it: the commands the
+/// link sends, and what it reads of the core's answers and events. Every
+/// shape here was read from frames the real core sent in the lab
+/// (tests/simplex.rs; fixtures/ holds some), not from its documentation.
+///
+/// A command goes out as `{"corrId": "<n>", "cmd": "<line>"}`; its answer
+/// comes back as `{"corrId": "<n>", "resp": {…}}`, and anything the core
+/// says on its own as `{"resp": {…}}`. A `resp` is tagged by `type`. The
+/// core sends much more than is read here (each contact's whole profile and
+/// preferences, the user, its servers): what is not named is ignored.
+namespace fragment.bridge.simplex.wire
+
+// A contact's id in the core's own database (`contactId`).
+// pub type ContactId = i64;
+// A connection's id in the core's own database (`pccConnId`, `connId`).
+// pub type ConnId = i64;
+// A file's id in the core's own database (`fileId`).
+// pub type FileId = i64;
+// A group's id in the core's own database (`groupId`).
+// pub type GroupId = i64;
+// A user's id in the core's own database (`userId`).
+// pub type UserId = i64;
+/// Contacts or groups one list read takes, at most; past it the rest are
+/// not read (an adopted identity's leftovers: `link::LEFTOVERS_MAX`).
+pub const LIST_MAX: u64 = 1_024
+
+/// A frame from the core, at most (a chat's last items, each with its
+/// contact's profile, come to a few KB each).
+pub const FRAME_MAX_BYTES: u64 = 4 * 1024 * 1024
+/// Items one frame may carry, at most; past it the rest are not read.
+pub const ITEMS_MAX: u64 = 256
+/// A message's text, at most, as a chat record takes it (docs/chat-records.md:
+/// 32 KiB, more is cut).
+pub const TEXT_MAX_BYTES: u64 = 32 * 1024
+/// A contact's name, at most, as the link keeps and tells it.
+pub const NAME_MAX_BYTES: u64 = 64
+/// A link the core makes, at most (a one-time invitation is about 700 bytes).
+pub const LINK_MAX_BYTES: u64 = 4 * 1024
+/// One message the link sends, at most, as its `/_send` line's JSON text.
+/// Measured in the lab on v7.0.3: a text of 15,400 bytes was sent and one of
+/// 15,600 refused (`errorStore largeMsg`), so a reply is sent in parts of at
+/// most this, with room for the escaping JSON adds and the core's envelope.
+pub const SEND_JSON_MAX_BYTES: u64 = 12_000
+/// What an error says, at most, as the link logs it.
+priv const ERROR_MAX_BYTES: u64 = 300
+
+// a part is under the size the core took
+priv const HOLDS_1: () = { assert SEND_JSON_MAX_BYTES < 15_400 && TEXT_MAX_BYTES <= FRAME_MAX_BYTES }
+
+/// An image's preview, which SimpleX's image content carries and its apps
+/// show until the image itself is received: SimpleX's own CLI's (its
+/// `/image` sends every image with this one, a 64-pixel PNG), read from
+/// v7.0.3 in the lab. A preview of the image itself would need it decoded
+/// and scaled here.
+pub const IMAGE_PREVIEW: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAAXNSR0IArs4c6QAAAKVJREFUeF7t1kENACEUQ0FQhnVQ9lfGO+xggITQdvbMzArPey+8fa3tAfwAEdABZQspQStgBssEcgAIkSAJkiAJljtEgiRIgmUCSZAESZAESZAEyx0iQRIkwTKBJEiCv5fgvTd1wDmn7QAP4AeIgA4oW0gJWgEzWCZwbQ7gAA7ggLKFOIADOKBMIAeAEAmSIAmSYLlDJEiCJFgmkARJkARJ8N8S/ADTZUewBvnTOQAAAABJRU5ErkJggg=="
+
+/// What a file the link sends is, as SimpleX's apps show it: a voice
+/// message (its length, which they show), an image, or any other file.
+@derive(Copy, Eq, std.Json)
+@std.Json(tag: "kind", rename_all: "lowercase")
+pub enum Kind {
+    Voice { secs: u32 },
+    Image,
+    File,
+}
+
+/// What it is, in the words a note says.
+pub fn Kind.words(move me: Kind) -> str {
+    match me {
+        .Voice { .. } => "a voice message",
+        .Image => "an image",
+        .File => "a file",
+    }
+}
+
+/// A command to the core.
+@derive(Eq)
+pub enum Cmd {
+    /// A one-time invitation (`/connect` with no link): the core answers
+    /// `invitation`, its link and its connection. Only the first to accept
+    /// it connects; anyone after is refused by the SMP server (`AUTH`).
+    Invite,
+    /// A text to a contact.
+    Send { contact: i64, text: str },
+    /// Ask the contact to synchronize the ratchet again. Unforced, the core
+    /// refuses it unless it found the ratchet out of step itself (`CMD
+    /// PROHIBITED`); forced, it always starts one.
+    Sync { contact: i64, force: bool },
+    /// Read the core's durable ratchet state before starting or retrying a
+    /// negotiation. A forced sync replaces keys even while one is running.
+    ContactInfo { contact: i64 },
+    /// The contact, deleted with its chat; `notify`, told so.
+    Delete { contact: i64, notify: bool },
+    /// A connection that never became a contact (a pending invitation).
+    DeleteConn { conn: i64 },
+    /// Its chats' connections (`/_get chats 1 pcc=on`, of the core's one
+    /// user: a bot's first start makes it, and it makes no other): each
+    /// pending one's and each contact's status (`Resp::Conns`). `again`: a
+    /// second look, which the answer is read as (the link's).
+    Conns { again: bool },
+    /// The contact's newest `count` items, or with `before`, the `count`
+    /// just older than that item (a catch-up's next page back).
+    Chat { contact: i64, count: u16, before: Option<i64> },
+    /// The contact's `count` items just newer than item `after`, oldest
+    /// first: a SimpleX door reads its owner's messages on from its cursor
+    /// so (images/simplex-door), the core's database its queue.
+    ChatAfter { contact: i64, after: i64, count: u16 },
+    /// Receive a file a contact sent (`/freceive`): over XFTP, once its
+    /// description is ready (`FileReady`); done, `FileDone`.
+    Receive { file: i64 },
+    /// Give up on receiving it (`/fcancel`): one waited for too long.
+    CancelFile { file: i64 },
+    /// A file to a contact, from `path` (absolute): its message goes at
+    /// once, its file is uploaded over XFTP after (`FileSent`, or
+    /// `FileUnsent`). The core sends it as a voice message, an image or a
+    /// file (`kind`), with no caption.
+    SendFile { contact: i64, path: str, kind: Kind },
+    /// Give up on sending it (`/fcancel`): one not sent in time. Its answer
+    /// settles nothing: the link let go of the file before it asked.
+    CancelSend { file: i64 },
+    /// The agent's own profile's display name (`/p '<name>'`), the rest of
+    /// it (a bot's, its preferences) kept: the core sends it to its
+    /// contacts (the owner's app shows it), and answers `userProfileUpdated`,
+    /// or `userProfileNoChange` for the name it holds. `name` is one
+    /// `name_ok` takes.
+    Profile { name: str },
+    /// `WORKING` on a contact's message (`item`, the core's), or taken off
+    /// it (`on: false`): the core sends the reaction, which their app shows
+    /// under that message and notifies no one of. Refused when either side
+    /// turned reactions off, or it is on (off) already: nothing to do.
+    React { contact: i64, item: i64, on: bool },
+    /// The active user (`/u`): an adopted identity's, read before its
+    /// contacts and groups are listed.
+    User,
+    /// Starts a core run with `-m` (maintenance) without subscribing to
+    /// anything (`/_start main=off`): nothing arrives while it is read.
+    StartQuiet,
+    /// The user's contacts, each with its name (`/_contacts <user>`).
+    Contacts { user: i64 },
+    /// The user's groups (`/_groups <user>`).
+    Groups { user: i64 },
+    /// Leave a group, its members told (`/_leave #<group>`).
+    LeaveGroup { group: i64 },
+    /// A group deleted here, after leaving it (`/_delete #<group> full notify=on`).
+    DeleteGroup { group: i64 },
+    /// The user's contact address deleted (`/delete_address`): no one
+    /// connects through it again.
+    DeleteAddress,
+    /// Its chat items expire a day after they are made (`/ttl day`): a
+    /// SimpleX door's, whose chat in Fragment is the record, so its
+    /// databases, and every save of them, stay a day's size.
+    ExpireDay,
+}
+
+/// What the link puts on its owner's message while its agent works on it
+/// (Paul, 2026-11-11): one of the core's own reactions (`mrEmojiChar`'s
+/// eight), since SimpleX carries no typing.
+pub const WORKING: str = "🚀"
+
+/// A display name the core takes as it is: one `valid_name` leaves as it
+/// is, of at most `NAME_MAX_BYTES`. The core holds a new profile and a
+/// rename to that (`invalidDisplayName` otherwise, fixtures/
+/// invalidDisplayName.json; a first start's profile that fails it is never
+/// made, and the core does not start). It has no `'`, so `/p` reads it
+/// quoted, as a name with a space must be.
+pub fn name_ok(name: str) -> bool {
+    !name.is_empty() && name.len() <= NAME_MAX_BYTES && valid_name(name) == name
+}
+
+priv const SPACE: std.text.Char = 0x20
+/// Chars no display name holds.
+priv const NAME_PROHIBITED: str = ".,;/\\#@'\"`~"
+/// The Unicode the pinned core's categories are (v7.0.3, built with GHC
+/// 9.6, whose base is Unicode 15.0.0: the lab's core takes a char 15.0
+/// assigned, and refuses one of 15.1, as unassigned). A char newer than
+/// that is no letter or symbol to the core, so `valid_name` must not know
+/// it either (Alex's review of #628: 🫩 of 16.0).
+priv const CORE_UNICODE: (u64, u64, u64) = (15, 0, 0)
+// a display name's categories are the core's Unicode's
+priv const HOLDS_2: () = { assert fragment.formats.category.UNICODE_VERSION.0 == CORE_UNICODE.0 && fragment.formats.category.UNICODE_VERSION.1 == CORE_UNICODE.1 && fragment.formats.category.UNICODE_VERSION.2 == CORE_UNICODE.2 }
+/// Chars a display name holds at most (`take 50`).
+priv const NAME_CHARS_MAX: u64 = 50
+
+/// What v7.0.3's core makes of a display name: its `mkValidName`
+/// (src/Simplex/Chat/Library/Commands.hs, lines 6035 to 6061), ported char
+/// for char, so the bridge never asks for a name the core would change or
+/// refuse. Each char is kept or dropped by its Unicode general category
+/// and what was kept before it: none of `NAME_PROHIBITED`; a name starts
+/// with a letter, a decimal digit or a symbol, and a word may start with a
+/// currency or math sign too, or with one punctuation mark; a combining
+/// mark only after a letter or the like; no two marks of punctuation in a
+/// row; spaces as one; at most `NAME_CHARS_MAX` chars, none trailing
+/// spaces. Its own tests are the core's (tests/ValidNames.hs).
+pub fn valid_name(name: str) -> str {
+    let kept: Vec<std.text.Char> = []
+    let prev: Option<std.text.Char> = .None
+    let punct = 0u64
+    for c in name.chars() {
+        let c = if name_space(c) { SPACE } else { c }
+        let cat = fragment.formats.category.of(c)
+        let is_punct = cat == "Pc" || cat == "Pd" || cat == "Po"
+        let first_name_char = cat.starts_with("L") || cat == "Nd" || cat == "So"
+        let first_char = first_name_char || cat == "Sc" || cat == "Sm"
+        let valid = if std.bytes.of_str(NAME_PROHIBITED).any({ b => b.to_u32() == c }) {
+            false
+        } else if prev is .Some(p) {
+            if p == SPACE {
+                first_char || (punct == 0 && is_punct)
+            } else if punct > 0 {
+                first_char || c == SPACE
+            } else {
+                first_char || c == SPACE || cat.starts_with("M") || is_punct
+            }
+        } else {
+            c > SPACE && first_name_char
+        }
+        if valid {
+            kept.push(c)
+            prev = .Some(c)
+            punct = if is_punct {
+                punct + 1
+            } else if c == SPACE {
+                punct
+            } else {
+                0
+            }
+        }
+    }
+    kept.truncate(NAME_CHARS_MAX)
+    let out = ""
+    for c in kept {
+        std.text.push_char(mut out, c)
+    }
+    base.trim_end(out, " ")
+}
+
+/// Haskell's `isSpace`, as the core reads a name: the ASCII white space
+/// chars, no-break space, and Unicode's space separators.
+priv fn name_space(c: std.text.Char) -> bool {
+    (c >= 0x9 && c <= 0xD) || c == SPACE || c == 0xA0 || fragment.formats.category.of(c) == "Zs"
+}
+
+/// The command's line, as the core reads it.
+pub fn Cmd.line(me: Cmd) -> str {
+    match me {
+        .Invite => "/connect",
+        .Send { contact, text } => {
+            assert contact > 0 && !text.is_empty() // a send names a contact and says something
+            let body = js.list([js.obj([("msgContent", js.obj([("type", js.text("text")), ("text", js.of(text))]))])])
+            "/_send @$contact json ${std.json.encode(body)}"
+        }
+        .Sync { contact, force } => {
+            assert contact > 0 // a sync names a contact
+            if force {
+                "/_sync @$contact force=on"
+            } else {
+                "/_sync @$contact"
+            }
+        }
+        .ContactInfo { contact } => {
+            assert contact > 0 // a state read names a contact
+            "/_info @$contact"
+        }
+        .Delete { contact, notify } => {
+            assert contact > 0 // a delete names a contact
+            "/_delete @$contact full notify=${if notify { "on" } else { "off" }}"
+        }
+        .DeleteConn { conn } => {
+            assert conn > 0 // a delete names a connection
+            "/_delete :$conn"
+        }
+        .Conns { .. } => "/_get chats 1 pcc=on",
+        .Chat { contact, count, before } => {
+            assert contact > 0 && count > 0 // a read names a contact and a count
+            match before {
+                .Some(item) => "/_get chat @$contact before=$item count=$count",
+                .None => "/_get chat @$contact count=$count",
+            }
+        }
+        .ChatAfter { contact, after, count } => {
+            assert contact > 0 && after >= 0 && count > 0 // a read on names a contact, a cursor and a count
+            "/_get chat @$contact after=$after count=$count"
+        }
+        .Receive { file } => {
+            assert file > 0 // a receive names a file
+            "/freceive $file"
+        }
+        .CancelFile { file } | .CancelSend { file } => {
+            assert file > 0 // a cancel names a file
+            "/fcancel $file"
+        }
+        .SendFile { contact, path, kind } => {
+            assert contact > 0 && path.starts_with("/") // a file's send names a contact and a path of its own
+            let content = match kind {
+                .Voice { secs } => {
+                    assert secs > 0 // a voice message plays for a while
+                    js.obj([("type", js.text("voice")), ("text", js.text("")), ("duration", js.of(secs))])
+                }
+                .Image => js.obj([("type", js.text("image")), ("text", js.text("")), ("image", js.of(IMAGE_PREVIEW))]),
+                .File => js.obj([("type", js.text("file")), ("text", js.text(""))]),
+            }
+            let body = js.list([js.obj([("filePath", js.of(path)), ("msgContent", js.of(content))])])
+            "/_send @$contact json ${std.json.encode(body)}"
+        }
+        .Profile { name } => {
+            assert name_ok(name) // a profile's name the core takes as it is
+            "/p '$name'"
+        }
+        .React { contact, item, on } => {
+            assert contact > 0 && item > 0 // a reaction names a contact and its item
+            let reaction = js.obj([("type", js.text("emoji")), ("emoji", js.of(WORKING))])
+            "/_reaction @$contact $item ${if on { "on" } else { "off" }} ${std.json.encode(reaction)}"
+        }
+        .User => "/u",
+        .StartQuiet => "/_start main=off",
+        .Contacts { user } => {
+            assert user > 0 // a list names its user
+            "/_contacts $user"
+        }
+        .Groups { user } => {
+            assert user > 0 // a list names its user
+            "/_groups $user"
+        }
+        .LeaveGroup { group } => {
+            assert group > 0 // a leave names a group
+            "/_leave #$group"
+        }
+        .DeleteGroup { group } => {
+            assert group > 0 // a delete names a group
+            "/_delete #$group full notify=on"
+        }
+        .DeleteAddress => "/delete_address",
+        .ExpireDay => "/ttl day",
+    }
+}
+
+/// Its frame, under `corr`.
+pub fn Cmd.frame(me: Cmd, corr: u64) -> str {
+    "${std.json.encode(js.obj([("corrId", js.of("$corr")), ("cmd", js.of(me.line()))]))}"
+}
+
+/// `text` in parts the core takes (each at most `SEND_JSON_MAX_BYTES` as
+/// JSON), cut at a line's end where one is near, else at a char boundary;
+/// none for an empty text.
+pub fn parts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    // bounded: each pass takes at least one char off the rest
+    while from < text.len() {
+        let rest = text[from..]
+        let end = 0u64
+        let json = 2u64 // the quotes
+        for c in rest.chars() {
+            let more = json_len(c)
+            if json + more > SEND_JSON_MAX_BYTES {
+                break
+            }
+            json += more
+            end += utf8_len(c)
+        }
+        assert end > 0 // a char fits in a part
+        if end < rest.len() {
+            // a line's end in the part's last quarter, kept with the part
+            if (try rest[..end].rfind("\n")) is .Ok(nl) && nl >= end * 3 / 4 {
+                end = nl + 1
+            }
+        }
+        out.push(rest[..end].clone())
+        from += end
+    }
+    out
+}
+
+/// What `c` takes in a JSON string, as serde_json writes it.
+priv fn json_len(c: std.text.Char) -> u64 {
+    // `"`, `\`, newline, return, tab, backspace and form feed
+    if c == 0x22 || c == 0x5C || c == 0xA || c == 0xD || c == 0x9 || c == 0x8 || c == 0xC {
+        2
+    } else if c < 0x20 {
+        6
+    } else {
+        utf8_len(c)
+    }
+}
+
+/// Rust's `c.len_utf8()`.
+priv fn utf8_len(c: std.text.Char) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+/// A frame from the core: its answer to `corr`, or (none) an event.
+@derive(Eq)
+pub struct Frame {
+    pub corr: Option<u64>,
+    pub resp: Resp,
+}
+
+/// What the core said, as far as the link reads it.
+@derive(Eq)
+pub enum Resp {
+    /// A one-time invitation made: its connection, and its link (the full
+    /// `simplex:/invitation#…` form, which every SimpleX app reads, and the
+    /// short `https://…` one the server serves, when it made one).
+    Invitation { conn: i64, link: str, short: Option<str> },
+    /// A contact connected, over connection `conn` (the invitation's, for
+    /// one that came through it).
+    Connected { contact: i64, conn: i64, name: str },
+    /// New chat items (`newChatItems`, also a send's answer).
+    Items(Vec<Item>),
+    /// A page of a chat's items, oldest first (`apiChat`: a catch-up's).
+    Page(Vec<Item>),
+    /// A contact's ratchet synchronization moved (`contactRatchetSync`).
+    Sync { contact: i64, status: SyncStatus },
+    /// A synchronization command accepted (`contactRatchetSyncStarted`).
+    SyncStarted { contact: i64 },
+    /// The core's current durable state (`contactInfo`), including after
+    /// a restart that lost a negotiation's events.
+    ContactInfo { contact: i64, status: SyncStatus },
+    /// A contact deleted, by this side (`contactDeleted`) or by theirs
+    /// (`contactDeletedByContact`).
+    Deleted { contact: i64, by_them: bool },
+    /// A pending connection deleted (`contactConnectionDeleted`).
+    ConnDeleted { conn: i64 },
+    /// Its chats' connections, as `Cmd::Conns` read them (`apiChats`).
+    Conns(Vec<ConnState>),
+    /// A file's description is ready: it may be received now
+    /// (`rcvFileDescrReady`).
+    FileReady { file: i64 },
+    /// A file received whole (`rcvFileComplete`), at `path` in the core's
+    /// files folder.
+    FileDone { file: i64, path: str },
+    /// A file that will not arrive (`rcvFileError`, its sender's cancel).
+    FileFailed { file: i64 },
+    /// A file the link sent, uploaded whole (`sndFileCompleteXFTP`): its
+    /// receiver can fetch it now.
+    FileSent { file: i64 },
+    /// A file the link sent that will not be (`sndFileError`, or the core's
+    /// own cancel, `sndFileCancelledXFTP`).
+    FileUnsent { file: i64 },
+    /// The agent's profile after a `Profile`: the display name it shows now,
+    /// and whether that changed it (`userProfileUpdated`, sent on to its
+    /// contacts) or it was the name already (`userProfileNoChange`).
+    Profile { name: str, changed: bool },
+    /// The active user (`activeUser`).
+    User { id: i64 },
+    /// The user's contacts, each with its name as `Connected` reads it
+    /// (`contactsList`), at most `LIST_MAX`.
+    Contacts(Vec<(i64, str)>),
+    /// The user's groups (`groupsList`), at most `LIST_MAX`.
+    Groups(Vec<i64>),
+    /// The user left a group (`leftMemberUser`).
+    GroupLeft { group: i64 },
+    /// A group deleted here (`groupDeletedUser`).
+    GroupDeleted { group: i64 },
+    /// The user's contact address deleted (`userContactLinkDeleted`).
+    AddressDeleted,
+    /// Another client took the contact's queues (`contactAnotherClient`):
+    /// a core run elsewhere on a copy of these databases (an old agent
+    /// started again after its conversation moved: FIN-483). This core
+    /// hears nothing more on them until it subscribes again.
+    AnotherClient { contact: i64 },
+    /// A connection's subscription ended (`subscriptionEnd`), the contact's
+    /// when it names one (another client subscribed to its queue).
+    SubscriptionEnd { contact: Option<i64> },
+    /// A command failed (`chatCmdError`), or the core reports an error of
+    /// its own (`chatError`): what it said, cut.
+    Error { what: str },
+    /// Anything else, by its type.
+    Other(str),
+}
+
+/// A connection of the core's chats: a pending one (an invitation, used or
+/// not), or a contact's, as the core keeps it.
+@derive(Eq)
+pub struct ConnState {
+    pub conn: i64,
+    /// The contact it is, once its acceptor's confirmation made one.
+    pub contact: Option<i64>,
+    /// `new` (unused); `requested` (its acceptor's confirmation taken, this
+    /// side not yet accepting); `accepted` (this side's acceptance under way,
+    /// which a later start resumes); `ready` once connected.
+    pub status: str,
+    /// When the core last changed it, in ms since the Unix epoch: a pending
+    /// one's own time, a contact's its contact's (its connection's is not
+    /// said); none when it says no time this reads.
+    pub updated_ms: Option<u64>,
+}
+
+/// A time the core writes (`2026-11-11T14:29:37.047359293Z`, UTC, any
+/// number of digits after the second's point), in ms since the Unix epoch.
+pub fn utc_ms(t: str) -> Option<u64> {
+    let t = (try t.strip_suffix("Z")).ok()?
+    let (date, time) = base.split_once(t, "T")?
+    let (y, m, day) = numbers(date, "-")?
+    let (hms, frac) = base.split_once(time, ".") ?? (time, "")
+    let (hh, mm, ss) = numbers(hms, ":")?
+    if !(y >= 1970 && y <= 9999) || !(m >= 1 && m <= 12) || !(day >= 1 && day <= 31) || hh > 23 || mm > 59 || ss > 60 || !std.bytes.of_str(frac).all({ b => std.text.is_ascii_digit(b) }) {
+        return .None
+    }
+    let ms = base.must(nums.read_u64("${frac}000"[..3].clone()), "three digits")
+    // days since 1970-01-01 of a proleptic Gregorian date (Hinnant's `days_from_civil`)
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) }
+    let (era, yoe) = (y / 400, y % 400)
+    let doy = (153 * m + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = (try (era * 146_097 + doe).checked_sub(719_468)).ok()?
+    .Some(((days * 24 + hh) * 60 + mm) * 60_000 + ss * 1000 + ms)
+}
+
+/// Three numbers, of digits alone, with `sep` between them.
+priv fn numbers(s: str, sep: str) -> Option<(u64, u64, u64)> {
+    let (a, rest) = base.split_once(s, sep)?
+    let (b, c) = base.split_once(rest, sep)?
+    .Some((number(a)?, number(b)?, number(c)?))
+}
+
+priv fn number(s: str) -> Option<u64> {
+    if s.is_empty() || !std.bytes.of_str(s).all({ b => std.text.is_ascii_digit(b) }) {
+        return .None
+    }
+    nums.read_u64(s)
+}
+
+/// A ratchet's synchronization, as the core names it.
+@derive(Copy, Eq)
+pub enum SyncStatus {
+    Ok,
+    /// Out of step; a sync may be asked (the core allows it).
+    Allowed,
+    /// Out of step; nothing can be sent until a sync.
+    Required,
+    Started,
+    Agreed,
+}
+
+/// One chat item of a contact's.
+@derive(Eq)
+pub struct Item {
+    /// The core's own id for it (`itemId`): where a catch-up reads on
+    /// from. A rollback reuses ids, but takes the link's file back with
+    /// the database, so the two agree.
+    pub id: i64,
+    pub contact: i64,
+    /// Received (`directRcv`), else sent by this side.
+    pub received: bool,
+    pub content: Content,
+    /// `itemSharedMsgId`: the id its sender's app gave the message, the same
+    /// on both sides and kept by both. A rollback of this side's database
+    /// reuses its own item ids, never this.
+    pub shared: Option<str>,
+    /// `itemTs`, as the core wrote it.
+    pub at: str,
+    /// The file it carries (a voice message's, a photo's), when it has one.
+    pub file: Option<FileRef>,
+}
+
+/// A file an item carries, as the core names it.
+@derive(Eq)
+pub struct FileRef {
+    pub id: i64,
+    /// Its name as its sender gave it, cut.
+    pub name: str,
+    pub size: u64,
+    /// Received whole already (`rcvComplete`), at `path` in the files folder.
+    pub path: Option<str>,
+}
+
+@derive(Eq)
+pub enum Content {
+    /// A message (`rcvMsgContent`, `sndMsgContent`): its kind (`text`,
+    /// `image`, `file`, `voice`, `link`, …) and its text, cut at
+    /// `TEXT_MAX_BYTES`.
+    Message { kind: str, text: str },
+    /// A message that would not decrypt (`rcvDecryptionError`).
+    Undecryptable,
+    /// Message ids skipped (`rcvIntegrityError`): messages this side never
+    /// read (lost, or read by a life a rollback forgot).
+    Skipped,
+    /// Anything else (a banner, a feature, a connection event), by its type.
+    Other(str),
+}
+
+/// Why a frame was not read.
+@derive(Eq)
+pub enum WireError {
+    TooLarge(u64),
+    NotJson(str),
+    /// A frame with no `resp` object, or a known type missing a field.
+    Shape(str),
+}
+
+impl Show for WireError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .TooLarge(n) => out.push("a frame of $n bytes, more than $FRAME_MAX_BYTES"),
+            .NotJson(e) => out.push("a frame that is not JSON: $e"),
+            .Shape(e) => out.push("a frame of another shape: $e"),
+        }
+    }
+}
+
+/// `s`, cut to at most `max` bytes at a char boundary.
+pub fn cut(s: str, max: u64) -> str {
+    if s.len() <= max {
+        return s.clone()
+    }
+    let end = max
+    while !s.is_char_boundary(end) {
+        end -= 1
+    }
+    s[..end]
+}
+
+/// Reads one frame.
+pub fn parse(text: str) -> Frame fails { WireError } {
+    if text.len() > FRAME_MAX_BYTES {
+        fail WireError.TooLarge(text.len())
+    }
+    let v = js.parse(text) catch { e => fail WireError.NotJson(js.says(e)) }
+    let resp = js.at(v, "resp")
+    if js.object(resp).is_none() {
+        fail WireError.Shape("no resp")
+    }
+    // the corrId of a command the link sent is its number; another's is no answer of ours
+    let corr = nums.read_u64(js.at(v, "corrId").as_str() ?? "")
+    Frame { corr, resp: read_resp(resp)? }
+}
+
+priv fn shape(what: str) -> WireError {
+    WireError.Shape(what.clone())
+}
+
+priv fn id(v: std.json.Value, what: str) -> i64 fails { WireError } {
+    an_id(v) ?? fail shape(what)
+}
+
+/// `v`, when it is an id of the core's: a number past 0.
+priv fn an_id(v: std.json.Value) -> Option<i64> {
+    let n = v.as_i64()?
+    if n > 0 { .Some(n) } else { .None }
+}
+
+/// `v`'s `type`.
+priv fn type_of(v: std.json.Value) -> Option<str> {
+    js.at(v, "type").as_str()
+}
+
+priv fn sync_status(v: std.json.Value) -> SyncStatus fails { WireError } {
+    match v.as_str() ?? "" {
+        "ok" => SyncStatus.Ok,
+        "allowed" => SyncStatus.Allowed,
+        "required" => SyncStatus.Required,
+        "started" => SyncStatus.Started,
+        "agreed" => SyncStatus.Agreed,
+        _ => fail shape("a sync of another status"),
+    }
+}
+
+priv fn read_resp(r: std.json.Value) -> Resp fails { WireError } {
+    let t = type_of(r) ?? fail shape("a resp with no type")
+    match t {
+        "invitation" => {
+            let link = (js.at(js.at(r, "connLinkInvitation"), "connFullLink").as_str() ?? fail shape("an invitation with no link"))
+            if link.len() > LINK_MAX_BYTES || !link.starts_with("simplex:/invitation#") {
+                fail shape("an invitation's link of another form")
+            }
+            let short = js.at(js.at(r, "connLinkInvitation"), "connShortLink").as_str().filter({ s => s.len() <= LINK_MAX_BYTES && s.starts_with("https://") })
+            Resp.Invitation { conn: id(js.at(js.at(r, "connection"), "pccConnId"), "an invitation with no connection")?, link: link.clone(), short }
+        }
+        "contactConnected" => {
+            let c = js.at(r, "contact")
+            let name = (js.at(js.at(c, "profile"), "displayName").as_str() ?? "")
+            Resp.Connected { contact: id(js.at(c, "contactId"), "a contact with no id")?, conn: id(js.at(js.at(c, "activeConn"), "connId"), "a contact with no connection")?, name: cut(name, NAME_MAX_BYTES).clone() }
+        }
+        "newChatItems" => {
+            let items = (js.array(js.at(r, "chatItems")) ?? fail shape("new items with no list"))
+            Resp.Items(seq.filter_map(seq.first_of(items, ITEMS_MAX), { ci => item(js.at(ci, "chatInfo"), js.at(ci, "chatItem")) }))
+        }
+        "apiChat" => {
+            let chat = js.at(r, "chat")
+            let items = (js.array(js.at(chat, "chatItems")) ?? fail shape("a chat with no items"))
+            Resp.Page(seq.filter_map(seq.first_of(items, ITEMS_MAX), { ci => item(js.at(chat, "chatInfo"), ci) }))
+        }
+        "contactRatchetSync" => {
+            let status = sync_status(js.at(js.at(r, "ratchetSyncProgress"), "ratchetSyncStatus"))?
+            Resp.Sync { contact: id(js.at(js.at(r, "contact"), "contactId"), "a sync with no contact")?, status }
+        }
+        "contactRatchetSyncStarted" => Resp.SyncStarted { contact: id(js.at(js.at(r, "contact"), "contactId"), "a sync with no contact")? },
+        "contactInfo" => Resp.ContactInfo { contact: id(js.at(js.at(r, "contact"), "contactId"), "a state read with no contact")?, status: sync_status(js.at(js.at(r, "connectionStats_"), "ratchetSyncState"))? },
+        "contactDeleted" | "contactDeletedByContact" => Resp.Deleted { contact: id(js.at(js.at(r, "contact"), "contactId"), "a delete with no contact")?, by_them: t == "contactDeletedByContact" },
+        "contactConnectionDeleted" => Resp.ConnDeleted { conn: id(js.at(js.at(r, "connection"), "pccConnId"), "a delete with no connection")? },
+        "apiChats" => {
+            let chats = (js.array(js.at(r, "chats")) ?? fail shape("chats with no list"))
+            let conns = seq.filter_map(seq.first_of(chats, ITEMS_MAX), { c => conn_of(js.at(c, "chatInfo")) })
+            Resp.Conns(conns)
+        }
+        "rcvFileDescrReady" => Resp.FileReady { file: id(js.at(js.at(js.at(js.at(r, "chatItem"), "chatItem"), "file"), "fileId"), "a file with no id")? },
+        "rcvFileComplete" => {
+            let file = js.at(js.at(js.at(r, "chatItem"), "chatItem"), "file")
+            let path = (path_of(file) ?? fail shape("a file received to no path"))
+            Resp.FileDone { file: id(js.at(file, "fileId"), "a file with no id")?, path: path.clone() }
+        }
+        "rcvFileError" | "rcvFileSndCancelled" | "rcvFileAcceptedSndCancelled" => Resp.FileFailed { file: id(js.at(js.at(js.at(js.at(r, "chatItem"), "chatItem"), "file"), "fileId"), "a file with no id")? },
+        // a sent file's events all carry its transfer (`chatItem_` may be none)
+        "sndFileCompleteXFTP" => Resp.FileSent { file: id(js.at(js.at(r, "fileTransferMeta"), "fileId"), "a sent file with no id")? },
+        "sndFileError" | "sndFileCancelledXFTP" => Resp.FileUnsent { file: id(js.at(js.at(r, "fileTransferMeta"), "fileId"), "a sent file with no id")? },
+        "userProfileUpdated" | "userProfileNoChange" => {
+            let changed = t == "userProfileUpdated"
+            let p = if changed { js.at(r, "toProfile") } else { js.at(js.at(r, "user"), "profile") }
+            let name = (js.at(p, "displayName").as_str() ?? fail shape("a profile with no name"))
+            Resp.Profile { name: cut(name, NAME_MAX_BYTES).clone(), changed }
+        }
+        "activeUser" => Resp.User { id: id(js.at(js.at(r, "user"), "userId"), "a user with no id")? },
+        "contactsList" => {
+            let cs = (js.array(js.at(r, "contacts")) ?? fail shape("contacts with no list"))
+            let read: Vec<(i64, str)> = []
+            for c in seq.first_of(cs, LIST_MAX) {
+                read.push((id(js.at(c, "contactId"), "a contact with no id")?, cut(js.at(js.at(c, "profile"), "displayName").as_str() ?? "", NAME_MAX_BYTES).clone()))
+            }
+            Resp.Contacts(read)
+        }
+        "groupsList" => {
+            let gs = (js.array(js.at(r, "groups")) ?? fail shape("groups with no list"))
+            let read: Vec<i64> = []
+            for g in seq.first_of(gs, LIST_MAX) {
+                read.push(id(js.at(g, "groupId"), "a group with no id")?)
+            }
+            Resp.Groups(read)
+        }
+        "leftMemberUser" => Resp.GroupLeft { group: id(js.at(js.at(r, "groupInfo"), "groupId"), "a leave with no group")? },
+        "groupDeletedUser" => Resp.GroupDeleted { group: id(js.at(js.at(r, "groupInfo"), "groupId"), "a delete with no group")? },
+        "userContactLinkDeleted" => Resp.AddressDeleted,
+        "contactAnotherClient" => Resp.AnotherClient { contact: id(js.at(js.at(r, "contact"), "contactId"), "another client of no contact")? },
+        "subscriptionEnd" => Resp.SubscriptionEnd { contact: an_id(js.at(js.at(js.at(r, "connectionEntity"), "contact"), "contactId")) },
+        "chatCmdError" | "chatError" => Resp.Error { what: error_of(js.at(r, "chatError")) },
+        other => Resp.Other(cut(other, 64).clone()),
+    }
+}
+
+/// A chat's connection: an invitation's not yet used, or a contact's; none
+/// of another chat.
+priv fn conn_of(info: std.json.Value) -> Option<ConnState> {
+    match type_of(info)? {
+        "contactConnection" => {
+            let p = js.at(info, "contactConnection")
+            conn_state(js.at(p, "pccConnId"), .None, js.at(p, "pccConnStatus"), js.at(p, "updatedAt"))
+        }
+        "direct" => {
+            let p = js.at(js.at(info, "contact"), "activeConn")
+            let contact = an_id(js.at(js.at(info, "contact"), "contactId"))?
+            conn_state(js.at(p, "connId"), .Some(contact), js.at(p, "connStatus"), js.at(js.at(info, "contact"), "updatedAt"))
+        }
+        _ => .None,
+    }
+}
+
+priv fn conn_state(conn: std.json.Value, contact: Option<i64>, status: std.json.Value, at: std.json.Value) -> Option<ConnState> {
+    .Some(ConnState { conn: an_id(conn)?, contact, status: cut(type_of(status)?, 32).clone(), updated_ms: base.flat(at.as_str().map({ move t => utc_ms(t) })) })
+}
+
+/// A direct chat's item, or none (a group's, or one of another shape).
+priv fn item(info: std.json.Value, ci: std.json.Value) -> Option<Item> {
+    if js.at(info, "type") != js.text("direct") {
+        return .None
+    }
+    let contact = an_id(js.at(js.at(info, "contact"), "contactId"))?
+    let received = match type_of(js.at(ci, "chatDir"))? {
+        "directRcv" => true,
+        "directSnd" => false,
+        _ => return .None,
+    }
+    let c = js.at(ci, "content")
+    let content = match type_of(c)? {
+        "rcvMsgContent" | "sndMsgContent" => {
+            let m = js.at(c, "msgContent")
+            Content.Message { kind: (cut((js.at(m, "type").as_str() ?? "?"), 32)).clone(), text: (cut((js.at(m, "text").as_str() ?? ""), TEXT_MAX_BYTES)).clone() }
+        }
+        "rcvDecryptionError" => Content.Undecryptable,
+        "rcvIntegrityError" => Content.Skipped,
+        other => Content.Other(cut(other, 64).clone()),
+    }
+    let meta = js.at(ci, "meta")
+    let shared = js.at(meta, "itemSharedMsgId").as_str().filter({ s => !s.is_empty() && s.len() <= 64 })
+    let f = js.at(ci, "file")
+    let file: Option<FileRef> = .None
+    if an_id(js.at(f, "fileId")) is .Some(id) {
+        file = .Some(FileRef {
+            id,
+            name: cut(js.at(f, "fileName").as_str() ?? "file", 128).clone(),
+            size: js.at(f, "fileSize").as_u64() ?? 0,
+            path: if js.at(js.at(f, "fileStatus"), "type") == js.text("rcvComplete") { path_of(f) } else { .None },
+        })
+    }
+    let id = an_id(js.at(meta, "itemId")) ?? 0
+    .Some(Item { id, contact, received, content, shared, at: (cut((js.at(meta, "itemTs").as_str() ?? ""), 64)).clone(), file })
+}
+
+/// Where an item's file is in the files folder, when it says a path of it.
+priv fn path_of(f: std.json.Value) -> Option<str> {
+    let p = js.at(js.at(f, "fileSource"), "filePath").as_str()?
+    if file_path_ok(p) { .Some(p) } else { .None }
+}
+
+/// A sender's id as the core's JSON names it (`itemSharedMsgId`), from the
+/// bytes its database keeps: simplexmq's `strEncode`, URL-safe base64,
+/// padded. What a handover asks its chat of and its door skips by.
+pub fn shared_id(bytes: [u8]) -> str {
+    base64.encode(bytes).replace("+", "-").replace("/", "_")
+}
+
+/// A path the core names in its files folder: relative, one name or a few,
+/// none of them `.` or `..`.
+pub fn file_path_ok(p: str) -> bool {
+    !p.is_empty() && p.len() <= 512 && !p.starts_with("/") && p.split("/").all({ c => !c.is_empty() && c != "." && c != ".." })
+}
+
+/// An error, as short words: its type and what is inside it.
+priv fn error_of(e: std.json.Value) -> str {
+    let parts: Vec<str> = [type_of(e) ?? "error"]
+    for inner in [js.at(e, "agentError"), js.at(e, "storeError"), js.at(e, "errorType")] {
+        if js.at(inner, "type").as_str() is .Some(t) {
+            parts.push(t)
+        }
+        for k in ["cmdErr", "smpErr", "agentErr", "brokerErr"] {
+            if type_of(js.at(inner, k)) is .Some(t) {
+                parts.push(t)
+            }
+        }
+        // a server not reached: how (`NETWORK` `NETLSError`, `TIMEOUT`, …)
+        if js.at(js.at(js.at(inner, "brokerErr"), "networkError"), "type").as_str() is .Some(t) {
+            parts.push(t)
+        }
+        if js.at(inner, "errContext").as_str() is .Some(c) {
+            parts.push(c)
+        }
+    }
+    cut(std.text.join(parts, " "), ERROR_MAX_BYTES).clone()
+}
+

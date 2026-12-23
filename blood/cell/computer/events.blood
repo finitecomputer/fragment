@@ -1,0 +1,35 @@
+/// A computer's object: what the runtime asks it (`impl DurableObject` in Rust), and
+/// what goes on after its answers.
+namespace fragment.cell.computer.object
+
+/// Its work of its own (`spawn_local`): nothing of its life waits on it, and
+/// a computer gone mid-way leaves it to the next look.
+pub enum Job {
+    /// The months of uses it owes, handed to its owner's ledger
+    /// (`uses_later`).
+    UsesOwed { id: str, owner: str, clock: Clock },
+    /// What it keeps in the bucket counted, its disk cleaned and compacted
+    /// (`count_stored_later`).
+    Stored(StoredPass),
+}
+
+pub fn Job.run(move job: Job, me: ComputerCell) needs { worker.Host } {
+    match move job {
+        .UsesOwed { id, owner, clock } => me.uses_handed_over(id, owner, clock),
+        .Stored(pass) => pass.run(me),
+    }
+}
+
+/// The one place it hears its events (docs: `worker.serve`). Each event is
+/// an activation of its own, as each call of Rust's handlers is.
+pub fn ComputerCell.on(me: ComputerCell, move ev: worker.Event) -> worker.Answer needs { worker.Host } fails { base.Oops } {
+    match move ev {
+        .Fetch { req, env: _, ctx: _ } => .Response(me.fetch(req)?),
+        .Alarm { .. } => { let _rung = me.alarm()?; .Done }
+        .Message { ws, message } => { me.websocket_message(ws, message)?; .Done }
+        .Closed { ws, code, reason, was_clean } => { me.websocket_close(ws, code.to_u64(), reason, was_clean)?; .Done }
+        .Errored { ws, error } => { me.websocket_error(ws, error.oops())?; .Done }
+        .Task(t) => { t.take<Job>().run(me); .Done }
+        _ => fail base.oops("an event a computer's object does not know"),
+    }
+}

@@ -1,0 +1,263 @@
+/// A move's note: its record, its name, and its words.
+namespace fragment.cli.offload
+
+/// The note left in a moved file's or folder's place, after its name
+/// (`note_name`).
+pub const NOTE_SUFFIX: str = ".offloaded.md"
+/// A file's name, at most, in bytes: a file system's (Linux's, macOS's).
+pub const NAME_MAX: u64 = 255
+/// The hex digits of its sha256 a name too long for its note's names it by.
+priv const NOTE_HEX: u64 = 16
+/// The files one move takes, at most: a folder of more is moved a
+/// subfolder at a time (and one of dependencies or a cache, which its tools
+/// make again, is deleted instead).
+pub const FILES_MAX: u64 = 10_000
+/// The parts one move's files are in, at most (20 GB in parts of 100 MB
+/// is 200, and a part a small file): a note naming more is no move's.
+pub const PARTS_MAX: u64 = 100_000
+/// Where the note's record begins and ends.
+priv const RECORD_OPEN: str = "\n```json\n"
+priv const RECORD_CLOSE: str = "\n```\n"
+
+/// What a note records of a move: the fragment and the folder in it its
+/// files went to, where they were, and each file.
+@derive(Eq, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct Record {
+    pub fragment: str,
+    /// The folder in the fragment each file's path is under.
+    pub at: str,
+    /// The path moved, as it was then.
+    pub from: str,
+    /// Each file's parts are this long, its last one at most.
+    pub part_bytes: u64,
+    /// A folder's folders, its own first, each with its permission bits:
+    /// made again as they were, the empty ones too. None for a file.
+    @std.Json(omit_empty: true)
+    pub dirs: Vec<Folder>,
+    pub files: Vec<Moved>,
+}
+
+/// One folder of a folder moved: its path from the note's folder, and its
+/// permission bits.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Folder {
+    pub path: str,
+    pub mode: u32,
+}
+
+/// One file moved: its path from the note's folder (the name moved first),
+/// its size, its bytes' sha256 or their CRC-32 (a move's import, which
+/// knows the zip's: at least one), and its permission bits.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Moved {
+    pub path: str,
+    /// Its path in the fragment under the record's `at`, when not `path`:
+    /// a file whose name git refuses (`.git`, FIN-863) is kept by another
+    /// (`home::store`). No note written before has one.
+    @std.Json(omit_empty: true)
+    pub stored: Option<str>,
+    pub size: u64,
+    @std.Json(omit_empty: true)
+    pub sha256: Option<str>,
+    @std.Json(omit_empty: true)
+    pub crc32: Option<u32>,
+    pub mode: u32,
+}
+
+/// Whether bytes that hash to `sha256` and `crc32` are this file's, by
+/// every sum its record names.
+pub fn Moved.matches(me: Moved, sha256: str, crc32: u32) -> bool {
+    assert me.sha256.is_some() || me.crc32.is_some() // a record names a sum of each file
+    let whole = match me.sha256 { .Some(s) => s == sha256, .None => true }
+    let sum = match me.crc32 { .Some(c) => c == crc32, .None => true }
+    whole && sum
+}
+
+/// The fragment's paths of `f`'s parts, in order, with each one's
+/// length: the file's own path (or the one it is `stored` by) when it
+/// is one part, else `<path>.part-0001-of-0003` and on.
+pub fn Record.parts(me: Record, f: Moved) -> Vec<(str, u64)> {
+    assert me.part_bytes > 0 // a part holds bytes
+    let n = std.num.max(nums.div_ceil(f.size, me.part_bytes), 1)
+    let path = match f.stored { .Some(by) => by.clone(), .None => f.path.clone() }
+    let out: Vec<(str, u64)> = []
+    for i in 0..n {
+        let len = std.num.min(f.size - i * me.part_bytes, me.part_bytes)
+        out.push(match n {
+            1 => ("${me.at}/$path", len),
+            _ => ("${me.at}/$path.part-${base.fmt(i + 1, "04")}-of-${base.fmt(n, "04")}", len),
+        })
+    }
+    out
+}
+
+pub fn Record.bytes(me: Record) -> u64 {
+    let sum: u64 = 0
+    for f in me.files {
+        sum += f.size
+    }
+    sum
+}
+
+/// The name of `name`'s note, beside it: `<name>.offloaded.md`; or, that
+/// past a file name's most (`NAME_MAX`), as much of `name` as leaves room,
+/// then `~` and the first `NOTE_HEX` hex digits of its sha256. A note
+/// brings back only what its record names under the name it is the note
+/// of (`back`).
+pub fn note_name(name: str) -> str {
+    if name.len() + NOTE_SUFFIX.len() <= NAME_MAX {
+        return "$name$NOTE_SUFFIX"
+    }
+    let room = NAME_MAX - NOTE_SUFFIX.len() - 1 - NOTE_HEX
+    let cut = room
+    // back to where a letter starts: never half a one
+    while name.byte(cut) & 0xc0 == 0x80 {
+        cut -= 1
+    }
+    "${name[..cut]}~${fragment.core.blob.sha256_hex(std.bytes.of_str(name))[..NOTE_HEX]}$NOTE_SUFFIX"
+}
+
+/// Whether a note named `file` is the note of `name`: `note_name`'s, or
+/// `<name>.offloaded.md` whole, as older CLIs named every note (macOS
+/// keeps a name of 255 letters, past 255 bytes).
+priv fn is_note_of(file: str, name: str) -> bool {
+    file == note_name(name) || file == "$name$NOTE_SUFFIX"
+}
+
+/// Where the note of `name` in `dir` is: `<name>.offloaded.md` whole if
+/// an older CLI wrote it so (`is_note_of`), else `note_name`'s.
+priv fn note_at(dir: str, name: str) -> str needs { fcli.All } {
+    let whole = paths.join(dir, "$name$NOTE_SUFFIX")
+    if (try files.symlink_metadata(whole)).is_ok() {
+        return whole
+    }
+    paths.join(dir, note_name(name))
+}
+
+/// A path quoted for a shell.
+priv fn quoted(p: str) -> str {
+    "'${p.replace("'", r"'\''")}'"
+}
+
+/// What a note says of how its files came to storage: its title, and the
+/// words after what it moved.
+pub struct Said {
+    pub title: str,
+    pub came: str,
+}
+
+/// Moved off this disk by `fragment offload`, `when`.
+fn Said.offloaded(when: str) -> Said {
+    Said { title: "Moved to storage", came: "was moved off this disk on $when" }
+}
+
+/// The note: what was moved, where to, and how to bring it back, in words;
+/// then its record, one file a line.
+pub fn note_text(r: Record, note: str, name: str, said: Said) -> str {
+    let alone = r.files.len() == 1
+    let what = if alone && r.files[0].path == name {
+        "`$name` (${fragment.cli.home.survey.size(r.files[0].size)})"
+    } else {
+        "`$name/` (${r.files.len()} files, ${fragment.cli.home.survey.size(r.bytes())})"
+    }
+    let under = if alone && (r.files[0].stored is .Some(by)) { "under `${r.at}/`, as `$by`" } else { "under `${r.at}/`" }
+    let out = "# ${said.title}\n\n$what ${said.came}, in the fragment `${r.fragment}`, $under.\n\nTo bring it back here: `fragment offload --back ${quoted(note)}`\n\nIts record, which that reads (keep it as it is):\n"
+    let head = js.obj([
+        ("fragment", js.of(r.fragment)),
+        ("at", js.of(r.at)),
+        ("from", js.of(r.from)),
+        ("partBytes", js.of(r.part_bytes)),
+    ])
+    let head = std.json.encode(js.sorted(head))
+    out.push(base.trim_start(RECORD_OPEN, "\n"))
+    out.push(head[..head.len() - 1])
+    if !r.dirs.is_empty() {
+        let dirs: Vec<str> = r.dirs.map({ d => std.json.encode(d) })
+        out.push(",\"dirs\":[\n")
+        out.push(std.text.join(dirs, ",\n"))
+        out.push("\n]")
+    }
+    out.push(",\"files\":[\n")
+    let lines: Vec<str> = r.files.map({ f => std.json.encode(f) })
+    out.push(std.text.join(lines, ",\n"))
+    out.push("\n]}")
+    out.push(RECORD_CLOSE)
+    out
+}
+
+/// The note of `r` at `note`, its text, only if it reads back as `r` the
+/// way `--back` reads one (`record_of`): no move removes a file, and no
+/// store writes a note, that `--back` can't bring back.
+pub fn readable_note(r: Record, note: str, name: str, said: Said) -> str fails { fcli.Error } {
+    let text = note_text(r, note, name, said)
+    match (try record_of(text)) {
+        .Ok(back) if back == r => text,
+        .Ok(_) => fail fcli.oops("its note would not read back as written"),
+        .Err(why) => fail fcli.oops("its note would not read back (${why.whole()})"),
+    }
+}
+
+/// A note's record (`note_text`).
+pub fn record_of(text: str) -> Record fails { fcli.Error } {
+    let start = (last_of(text, RECORD_OPEN) ?? fail fcli.oops("it holds no record")) + RECORD_OPEN.len()
+    let end = (text[start..].find(RECORD_CLOSE) ?? fail fcli.oops("its record has no end")) + start
+    let r = js.decode_bytes<Record>(std.bytes.of_str(text[start..end])) catch { e => fail fcli.within(e, "its record") }
+    let fits = parts_of(r) is .Some(n) && n <= PARTS_MAX
+        && r.files.len() >= 1 && r.files.len() <= FILES_MAX
+        && r.dirs.len() <= FILES_MAX
+        && r.files.all({ f => keepable(r, f) })
+        && r.dirs.all({ d => d.mode <= 0o777 && plain(d.path) })
+        && bytes_of(r).is_some()
+    if !fits {
+        fail fcli.oops("its record is not one a move writes")
+    }
+    r
+}
+
+/// Where `text` last holds `what`.
+priv fn last_of(text: str, what: str) -> Option<u64> {
+    let (from, last): (u64, Option<u64>) = (0, .None)
+    while (try text[from..].find(what)) is .Ok(at) {
+        last = .Some(from + at)
+        from += at + 1
+    }
+    last
+}
+
+/// Whether `p` is a path of plain names: relative, no `.` or `..` in it.
+priv fn plain(p: str) -> bool {
+    !p.is_empty() && paths.components(p).all({ c => c != "/" && c != "." && c != ".." })
+}
+
+/// Whether `f` is a file a move writes in `r`: its longest path in the
+/// fragment, a part's, is a repo path.
+priv fn keepable(r: Record, f: Moved) -> bool {
+    let by = match f.stored { .Some(by) => by.clone(), .None => f.path.clone() }
+    let known = match f.sha256 { .Some(sha) => fragment.core.blob.valid_sha(sha), .None => f.crc32.is_some() }
+    known && f.mode <= 0o777 && plain(f.path) && plain(by)
+        && (try fragment.proto.RepoPath.parse("${r.at}/$by.part-$PARTS_MAX-of-$PARTS_MAX")).is_ok()
+}
+
+/// How many parts its files are in; none when they can't be counted.
+priv fn parts_of(r: Record) -> Option<u64> {
+    if r.part_bytes == 0 {
+        return if r.files.is_empty() { .Some(0) } else { .None }
+    }
+    let n: u64 = 0
+    for f in r.files {
+        n = (try n.checked_add(std.num.max(nums.div_ceil(f.size, r.part_bytes), 1))).ok()?
+    }
+    .Some(n)
+}
+
+/// `Record.bytes`, when it can be told.
+priv fn bytes_of(r: Record) -> Option<u64> {
+    let n: u64 = 0
+    for f in r.files {
+        n = (try n.checked_add(f.size)).ok()?
+    }
+    .Some(n)
+}

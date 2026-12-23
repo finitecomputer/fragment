@@ -1,0 +1,652 @@
+namespace fragment.devstack.public_inbox
+
+/// A stand-in for the node's front door: it records each request it
+/// reads whole (head and body), and answers each with `answer`.
+priv struct Upstream {
+    port: u16,
+    seen: std.sync.Mutex<Vec<Vec<u8>>>,
+}
+
+/// The next request it saw, once there is one within `most`.
+priv fn Upstream.next(me: Upstream, most: u64) -> Option<Vec<u8>> needs { task.All } {
+    let until = clock.after(most)
+    // bounded: `most`
+    loop {
+        let first = me.seen.with({ mut seen => if seen.is_empty() {
+            Option<Vec<u8>>.None
+        } else {
+            let all = seen.clone()
+            seen = seq.after(all, 1)
+            Option.Some(all[0].clone())
+        } })
+        if first.is_some() || clock.now() >= until {
+            return first
+        }
+        let _ = task.sleep(os.ms(5))
+    }
+}
+
+/// `seen.recv_timeout(5 s)`, as text.
+priv fn Upstream.told(me: Upstream) -> str needs { task.All } {
+    let seen = base.must(me.next(os.secs(5)), "a request reached the platform")
+    base.utf8(seen) catch { _ => base.broken<str>("a request in UTF-8") }
+}
+
+/// One client's request read whole, recorded and answered.
+priv fn answers(conn: net.Stream, up: Upstream, answer: str) needs { task.All } {
+    conn.deadline(clock.after(os.secs(5)))
+    let buf: Vec<u8> = []
+    let chunk = Vec.zeroed_u8(4096)
+    loop {
+        let n = (try conn.read(mut chunk)).ok() ?? 0
+        if n == 0 {
+            break
+        }
+        buf.push_bytes(chunk[0..n])
+        if (try Asked.read(buf, 64)) is .Ok(asked) {
+            let lengths = asked.named("content-length")
+            let length = if lengths.is_empty() { 0 } else { base.must(nums.read_u64(std.text.from_utf8_lossy(lengths[0])), "a length") }
+            if buf.len() >= asked.len + length {
+                break
+            }
+        }
+    }
+    up.seen.with({ mut seen => seen.push(buf.clone()) })
+    let _ = try conn.write_all(std.bytes.of_str(answer))
+}
+
+/// Its clients one after the other, until `stop`.
+priv fn stands(l: net.Listener, up: Upstream, answer: str, stop: chan.Watch<bool>) needs { task.All } {
+    loop {
+        let next = task.select<Option<Result<net.Stream, os.Error>>>({ mut w => {
+            if stop.is(true, w) {
+                .Some(.None)
+            } else {
+                match l.poll(mut w) {
+                    .Some(got) => .Some(.Some(move got)),
+                    .None => .None,
+                }
+            }
+        } })
+        match move next {
+            .Some(.Some(.Ok(conn))) => {
+                answers(conn, up, answer)
+                conn.close()
+            }
+            .Some(.Some(.Err(_))) | .Some(.None) | .None => return,
+        }
+    }
+}
+
+/// `body` with a stack at work beside it, and a platform that says `answer`.
+priv fn fronted(answer: str, body: |fragment.devstack.Stack, Upstream| -> Result<(), base.Oops>) needs { task.All } {
+    fragment.devstack.staged({ stack => {
+        let l = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a listener")
+        let up = Upstream { port: base.sure((try l.port()), "its port"), seen: std.sync.Mutex.new<Vec<Vec<u8>>>([]) }
+        let stop = chan.Watch.new(false)
+        let did: Result<(), base.Oops> = .Ok(())
+        scope {
+            let work = fork { stands(l, up, answer, stop) }
+            did = body(stack, up)
+            let _ = stop.set(true)
+            std.tasks.Task.join_ok(move work)
+        }
+        l.close()
+        stop.free()
+        let Upstream { seen, .. } = move up
+        let _ = std.sync.Mutex.into_inner(move seen)
+        did
+    } })
+}
+
+priv const NAME: str = "hooks--k3x9"
+priv const PLATFORM: str = "https://chat.example.net"
+
+priv fn scratch_socket() -> str needs { os.All } {
+    let dir = paths.join(os.temp_dir(), "pi-${fragment.devstack.random_hex(4)}")
+    base.sure((try files.create_dir_all(dir)), "a scratch folder")
+    paths.join(dir, "inbox.sock")
+}
+
+priv fn started(stack: fragment.devstack.Stack, opts: Options) -> PublicInbox needs { task.All } {
+    base.sure((try PublicInbox.start(stack, opts)), "the proxy starts")
+}
+
+/// Why it does not start.
+priv fn unstarted(stack: fragment.devstack.Stack, opts: Options) -> str needs { task.All } {
+    match (try PublicInbox.start(stack, opts)) {
+        .Ok(p) => {
+            p.free()
+            base.broken<str>("a start refused")
+        }
+        .Err(e) => "$e",
+    }
+}
+
+priv fn proxy(stack: fragment.devstack.Stack, up: Upstream, limits: Limits) -> PublicInbox needs { task.All } {
+    started(stack, Options { socket: scratch_socket(), upstream_port: up.port, platform_url: PLATFORM, limits })
+}
+
+priv fn holds(ok: bool, why: str) needs { os.All } {
+    fragment.devstack.holds(ok, why)
+}
+
+/// A connection to the proxy, read for `most` at most.
+priv fn dialed(p: PublicInbox, most: u64) -> net.Stream needs { task.All } {
+    let c = base.sure((try net.connect_unix(p.socket())), "the proxy's socket")
+    c.deadline(clock.after(most))
+    c
+}
+
+/// All that comes until its end.
+priv fn to_end(c: net.Stream) -> Vec<u8> needs { task.All } {
+    let out: Vec<u8> = []
+    let chunk = Vec.zeroed_u8(4096)
+    loop {
+        let n = (try c.read(mut chunk)).ok() ?? 0
+        if n == 0 {
+            return out
+        }
+        out.push_bytes(chunk[0..n])
+    }
+}
+
+/// Sends `raw` to the proxy whole, and reads its answer to the end:
+/// its status, its head and its body.
+priv fn send(p: PublicInbox, raw: [u8]) -> (u16, str, str) needs { task.All } {
+    let c = dialed(p, os.secs(20))
+    let _ = try c.write_all(raw)
+    let _ = try c.shutdown_write()
+    let out = std.text.from_utf8_lossy(to_end(c))
+    c.close()
+    let (head, body) = match base.split_once(out, "\r\n\r\n") {
+        .Some((head, body)) => ("$head\r\n\r\n", body),
+        .None => (out, ""),
+    }
+    let parts = std.text.split(head, " ")
+    let status = if parts.len() > 1 { nums.read_u16(parts[1]) ?? 0 } else { 0 }
+    (status, head, body)
+}
+
+priv fn sends(p: PublicInbox, text: str) -> (u16, str, str) needs { task.All } {
+    send(p, std.bytes.of_str(text))
+}
+
+priv fn delivery(target: str, extra: str, body: str) -> str {
+    "POST $target HTTP/1.1\r\nhost: localhost\r\nx-forwarded-for: 203.0.113.7\r\ncontent-type: application/json\r\n${extra}content-length: ${body.len()}\r\n\r\n$body"
+}
+
+priv fn none_seen(up: Upstream) -> bool needs { task.All } {
+    up.next(os.ms(300)).is_none()
+}
+
+/// Goal: a signed webhook's delivery to an app's inbox reaches the
+/// platform as it was sent, under the platform's own host and scheme,
+/// from the sender tailscaled named; its secret's headers and its body
+/// whole, and nothing that would pass as a session, a credential or
+/// another proxy's word. The platform's answer (Slack's challenge) comes
+/// back with its type. Replay: the same delivery again is forwarded
+/// again (the platform's to judge).
+test "a delivery reaches the inbox as sent" {
+    provide { task.Host } {
+        fronted("HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nset-cookie: s=1\r\nx-fragment-ref: abc\r\ncontent-length: 9\r\nconnection: close\r\n\r\nchallenge", { stack, up => {
+            let p = proxy(stack, up, Limits.BOX)
+            let body = r#"{"type":"url_verification","challenge":"challenge"}"#
+            let extra = "x-slack-signature: v0=ab12\r\nx-slack-request-timestamp: 1790000000\r\ncookie: session=x\r\nauthorization: Bearer y\r\nx-forwarded-host: evil.example\r\ncf-connecting-ip: 10.0.0.1\r\ntailscale-user-login: someone\r\nx-fragment-hops: 3\r\nforwarded: for=1.2.3.4\r\nconnection: keep-alive\r\n"
+            for round in 0..2 {
+                let (status, head, answered) = sends(p, delivery("/api/f/$NAME/inbox", extra, body))
+                holds((status, answered) == (200, "challenge"), "round $round: $head")
+                holds(head.contains("content-type: text/plain; charset=utf-8"), head)
+                holds(!head.contains("set-cookie") && !head.contains("x-fragment-ref"), "only the type passes back: $head")
+                let seen = up.told()
+                let lower = std.text.ascii_lower_str(seen)
+                holds(seen.starts_with("POST /api/f/$NAME/inbox HTTP/1.1\r\n"), seen)
+                for present in ["host: chat.example.net\r\n", "x-forwarded-host: chat.example.net\r\n", "x-forwarded-proto: https\r\n", "x-forwarded-for: 203.0.113.7\r\n", "cf-connecting-ip: 203.0.113.7\r\n", "x-slack-signature: v0=ab12\r\n", "x-slack-request-timestamp: 1790000000\r\n", "content-type: application/json\r\n"] {
+                    holds(lower.contains(present), "${base.quoted(present)} not in $seen")
+                }
+                for absent in ["cookie", "authorization", "evil.example", "10.0.0.1", "tailscale", "x-fragment-hops", "forwarded: for", "keep-alive"] {
+                    holds(!lower.contains(absent), "${base.quoted(absent)} in $seen")
+                }
+                holds(seen.ends_with(body), seen)
+                holds(none_seen(up), "one request forwarded for one sent")
+            }
+            p.free()
+            .Ok(())
+        } })
+    }
+}
+
+/// Goal: the inbox token, as `?t=` carries it, goes on in its header,
+/// so no URL past the proxy holds it (the node's front door logs its
+/// requests' targets); one in its header goes on as it came; both at
+/// once is malformed; any other query is no route.
+test "its token goes on in its header alone" {
+    provide { task.Host } {
+        fronted("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\n\r\n{\"ok\":true}", { stack, up => {
+            let p = proxy(stack, up, Limits.BOX)
+            let token = "0123456789abcdef0123456789abcdef"
+            let (status, _, _) = sends(p, delivery("/api/f/$NAME/inbox?t=$token", "", "{}"))
+            holds(status == 200, "taken: $status")
+            let seen = up.told()
+            holds(seen.starts_with("POST /api/f/$NAME/inbox HTTP/1.1\r\n"), seen)
+            holds(std.text.ascii_lower_str(seen).contains("x-fragment-inbox-token: $token\r\n"), seen)
+            holds(std.text.split(seen, token).len() == 2, "once, in its header: $seen")
+            let (status, _, _) = sends(p, delivery("/api/f/$NAME/inbox", "x-fragment-inbox-token: $token\r\n", "{}"))
+            holds(status == 200, "taken: $status")
+            let seen = up.told()
+            holds(seen.starts_with("POST /api/f/$NAME/inbox HTTP/1.1\r\n") && seen.contains(token), seen)
+            let (status, _, _) = sends(p, delivery("/api/f/$NAME/inbox?t=$token", "x-fragment-inbox-token: $token\r\n", "{}"))
+            holds(status == 400, "both at once")
+            for q in ["t=a&x=1", "x=1", "t=", "t=a%2Fb", "t=../x"] {
+                let (status, _, _) = sends(p, delivery("/api/f/$NAME/inbox?$q", "", "{}"))
+                holds(status == 404, q)
+            }
+            holds(none_seen(up), "the platform saw a request refused")
+            p.free()
+            .Ok(())
+        } })
+    }
+}
+
+/// What the proxy refuses, each beside its status.
+priv fn refusals() -> Vec<(Vec<u8>, u16)> {
+    let refused: Vec<(Vec<u8>, u16)> = []
+    let inbox = "/api/f/$NAME/inbox"
+    // the platform's pages, sign-in, the API, an app's page
+    for target in ["/", "/index.html", "/settings", "/auth/login", "/auth/callback?code=x", "/api/cli/begin", "/api/fragments", "/api/admin/people", "/api/f/hooks--k3x9/status", "/api/f/hooks--k3x9/members", "/f/hooks--k3x9/", "/api/f/hooks--k3x9/inbox"] {
+        refused.push((bytes("GET $target HTTP/1.1\r\nhost: localhost\r\nx-forwarded-for: 203.0.113.7\r\n\r\n"), 404))
+    }
+    for target in [
+        "/api/fragments",
+        "/api/admin/computers/sleep-running",
+        "/api/f/hooks--k3x9/inbox/quiet",
+        "/api/f/hooks--k3x9/inbox/",
+        "/api/f/hooks--k3x9/members",
+        "/api/f/hooks/inbox",
+        "/api/f/HOOKS--k3x9/inbox",
+        "/api/f/hooks--k3x9/../x--abcd/inbox",
+        "/api/f/x--abcd/../hooks--k3x9/inbox",
+        "/api/f/hooks--k3x9%2Finbox",
+        "/api/f/hooks--k3x9/inbox%00",
+        "/api/f/hooks--k3x9/inbox;x",
+        "/api/f/hooks--k3x9/inbox#x",
+        "//api/f/hooks--k3x9/inbox",
+        "/api/f//hooks--k3x9/inbox",
+        "/API/F/hooks--k3x9/inbox",
+        "http://chat.example.net/api/f/hooks--k3x9/inbox",
+        "http://chat.example.net/api/admin/people",
+        "*",
+    ] {
+        refused.push((bytes(delivery(target, "", "{}")), 404))
+    }
+    for method in ["PUT", "DELETE", "PATCH", "OPTIONS", "HEAD", "CONNECT", "post"] {
+        refused.push((bytes("$method $inbox HTTP/1.1\r\nx-forwarded-for: 203.0.113.7\r\ncontent-length: 2\r\n\r\n{}"), 404))
+    }
+    // upgrades, smuggling and framing
+    refused.push((bytes(delivery(inbox, "upgrade: websocket\r\nconnection: upgrade\r\n", "{}")), 404))
+    refused.push((bytes("POST $inbox HTTP/1.1\r\nx-forwarded-for: 203.0.113.7\r\ntransfer-encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n"), 400))
+    refused.push((bytes(delivery(inbox, "transfer-encoding: chunked\r\n", "{}")), 400))
+    refused.push((bytes(delivery(inbox, "content-length: 2\r\n", "{}")), 400))
+    refused.push((bytes("POST $inbox HTTP/1.1\r\nx-forwarded-for: 203.0.113.7\r\ncontent-length: +2\r\n\r\n{}"), 400))
+    refused.push((bytes("POST $inbox HTTP/1.1\r\nx-forwarded-for: 203.0.113.7\r\n\r\n"), 411))
+    refused.push((bytes("POST $inbox HTTP/1.0\r\nx-forwarded-for: 203.0.113.7\r\ncontent-length: 2\r\n\r\n{}"), 400))
+    refused.push((bytes("POST $inbox HTTP/1.1\r\nx-forwarded-for: 203.0.113.7\r\ncontent-length: ${BODY_MAX + 1}\r\n\r\n"), 413))
+    refused.push((bytes(delivery(inbox, "expect: something-else\r\n", "{}")), 417))
+    refused.push((bytes(delivery(inbox, "x-big: ${std.text.repeat("a", HEAD_MAX)}\r\n", "{}")), 431))
+    let many = "POST $inbox HTTP/1.1\r\nx-forwarded-for: 203.0.113.7\r\n"
+    for i in 0..HEADERS_MAX + 1 {
+        many.push("x-h$i: v\r\n")
+    }
+    refused.push((bytes(many), 431))
+    let hello: Vec<u8> = [0x16, 0x03, 0x01, 0x02, 0x00, 0x01, 0x00, 0x01, 0xfc, 0x03, 0x03]
+    refused.push((hello, 400))
+    refused.push((bytes("POST\r\n\r\n"), 400))
+    // no sender, or two
+    refused.push((bytes("POST $inbox HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}"), 400))
+    refused.push((bytes("POST $inbox HTTP/1.1\r\nx-forwarded-for: 203.0.113.7\r\nx-forwarded-for: 203.0.113.8\r\ncontent-length: 2\r\n\r\n{}"), 400))
+    refused.push((bytes("POST $inbox HTTP/1.1\r\nx-forwarded-for: nobody\r\ncontent-length: 2\r\n\r\n{}"), 400))
+    // a body cut short
+    refused.push((bytes("POST $inbox HTTP/1.1\r\nx-forwarded-for: 203.0.113.7\r\ncontent-length: 10\r\n\r\n{}"), 400))
+    refused
+}
+
+/// Goal: nothing but a delivery to an app's inbox reaches the platform:
+/// its pages, sign-in, API and apps, other methods and paths, and every
+/// way of dressing one up as another, are answered by the proxy alone,
+/// and the platform sees none of them.
+test "nothing else reaches the platform" {
+    provide { task.Host } {
+        fronted("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", { stack, up => {
+            let p = proxy(stack, up, Limits { per_second: 1000.0, burst: 1000.0, ..Limits.BOX })
+            let refused = refusals()
+            holds(refused.len() == 12 + 19 + 7 + 17, "every one of them: ${refused.len()}")
+            for (raw, want) in refused {
+                let (status, head, body) = send(p, raw)
+                holds(status == want, "$status, not $want: ${std.text.from_utf8_lossy(raw[0..std.num.min(raw.len(), 120)])}: $head")
+                holds(body.starts_with("{\"error\":\""), "its own body: $body")
+            }
+            holds(none_seen(up), "the platform saw a request it should not have")
+            p.free()
+            .Ok(())
+        } })
+    }
+}
+
+/// Goal: one request a connection: a second, pipelined behind a
+/// delivery, is never read as a request, and the platform gets the
+/// delivery's body alone.
+test "a request behind a delivery is never read" {
+    provide { task.Host } {
+        fronted("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", { stack, up => {
+            let p = proxy(stack, up, Limits.BOX)
+            let raw = "${delivery("/api/f/$NAME/inbox", "", "{}")}GET /api/admin/people HTTP/1.1\r\nhost: chat.example.net\r\n\r\n"
+            let (status, _, _) = sends(p, raw)
+            holds(status == 200, "taken: $status")
+            let seen = up.told()
+            holds(seen.ends_with("\r\n\r\n{}") && !seen.contains("/api/admin"), seen)
+            holds(none_seen(up), "the platform saw the second")
+            p.free()
+            .Ok(())
+        } })
+    }
+}
+
+/// A port of this machine nothing listens on.
+priv fn gone() -> u16 needs { task.All } {
+    let l = base.sure((try net.listen(std.sys.SocketAddr.localhost(0))), "a listener")
+    let port = base.sure((try l.port()), "its port")
+    l.close()
+    port
+}
+
+/// Goal: what the platform says of a delivery it refused is one answer
+/// to the public, whether no app has that name, the token is wrong or
+/// the signature is: 403. Too large and slow down keep their meaning;
+/// anything else is the proxy's 502, and nothing of the platform's
+/// answer passes but a taken delivery's.
+test "refusals say nothing of which apps exist" {
+    let cases: Vec<(u16, Option<str>, u16, Option<u64>)> = [(401, .None, 403, .None), (403, .None, 403, .None), (404, .None, 403, .None), (400, .None, 403, .None), (402, .None, 403, .None), (409, .None, 403, .None), (413, .None, 413, .None), (429, .Some("30"), 429, .Some(30)), (429, .Some("soon"), 429, .Some(60)), (500, .None, 502, .None), (503, .None, 502, .None), (302, .None, 502, .None)]
+    for (status, retry, want, want_retry) in cases {
+        let a = answer(status, .Some("application/json"), bytes("{\"error\":\"not_found\",\"message\":\"no fragment hooks--k3x9\"}"), retry)
+        assert (a.status, a.retry_after) == (want, want_retry) // {status}
+        assert !std.text.from_utf8_lossy(a.body).contains("hooks") // {status}: {a.body}
+    }
+    let taken = answer(200, .Some("application/json"), bytes("{\"ok\":true,\"seq\":3}"), .None)
+    assert (taken.status, std.text.from_utf8_lossy(taken.body)) == (200, "{\"ok\":true,\"seq\":3}")
+    assert answer(200, .Some("text/plain\r\nset-cookie: x"), [], .None).content_type == "application/octet-stream" // a type no header may hold
+    provide { task.Host } {
+        // the same, end to end: a 404 from the platform is the public's 403
+        fronted("HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: 44\r\n\r\n{\"error\":\"not_found\",\"message\":\"no fragment\"}", { stack, up => {
+            let p = proxy(stack, up, Limits.BOX)
+            let (status, _, body) = sends(p, delivery("/api/f/$NAME/inbox", "", "{}"))
+            holds(status == 403 && body == "{\"error\":\"refused\"}", "$status $body")
+            p.free()
+            // the platform down: 502, said by the proxy
+            let p = started(stack, Options { socket: scratch_socket(), upstream_port: gone(), platform_url: PLATFORM, limits: Limits.BOX })
+            let (status, _, _) = sends(p, delivery("/api/f/$NAME/inbox", "", "{}"))
+            holds(status == 502, "down: $status")
+            p.free()
+            .Ok(())
+        } })
+    }
+}
+
+/// Goal: a delivery the platform doesn't answer is said in the log
+/// without its inbox token: the reason names the app, never the URL
+/// the token rides in.
+test "a failed forward never says its token" {
+    provide { task.Host } {
+        let shared = Common.new(gone(), "chat.example.net", "https", Limits.BOX)
+        let token = "0123456789abcdef0123456789abcdef"
+        let d = Delivery { fragment: NAME, token: .Some(token.clone()), sender: address("203.0.113.7"), headers: [], body: bytes("{}") }
+        let why = match (try forward(d, shared)) {
+            .Ok(_) => "forwarded",
+            .Err(e) => "$e",
+        }
+        shared.free()
+        assert !why.contains(token) // the token in the log: {why}
+        assert why.contains("did not answer") // {why}
+    }
+}
+
+priv fn address(text: str) -> std.sys.IpAddr {
+    base.sure((try std.sys.IpAddr.parse(text)), "an address")
+}
+
+/// Goal: each sender's share: a burst from rest, then its rate; past it
+/// 429, refused before its route is read; another sender keeps its own
+/// share, an IPv6 sender's /64 is one sender, and the senders
+/// remembered are bounded.
+test "each sender has its share" {
+    let limits = Limits { per_second: 1.0, burst: 3.0, in_flight: 32, per_sender_open: 8, senders: 2 }
+    let s = Senders.new()
+    let t0 = os.secs(1000)
+    let a = address("203.0.113.7")
+    let b = address("198.51.100.1")
+    let first: Vec<bool> = []
+    for _ in 0..4 {
+        first.push(s.take(limits, a, t0))
+    }
+    assert first == [true, true, true, false]
+    assert s.take(limits, b, t0) // another sender's share is its own
+    assert s.take(limits, a, t0 + os.secs(1)) // refilled at its rate
+    assert !s.take(limits, a, t0 + os.secs(1))
+    let six = address("2001:db8:1:2::1")
+    let same64 = address("2001:db8:1:2:ffff::9")
+    for _ in 0..3 {
+        assert s.take(limits, six, t0)
+    }
+    assert !s.take(limits, same64, t0) // one /64, one share
+    assert s.buckets.len() <= limits.senders // {s.buckets.len()}
+    // through the proxy: refused before the route is read
+    provide { task.Host } {
+        fronted("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", { stack, up => {
+            let p = proxy(stack, up, limits)
+            let statuses: Vec<u16> = []
+            for _ in 0..4 {
+                statuses.push(sends(p, delivery("/nowhere", "", "{}")).0)
+            }
+            holds(statuses == [404, 404, 404, 429], "$statuses")
+            let (status, head, _) = sends(p, delivery("/api/f/$NAME/inbox", "", "{}"))
+            holds(status == 429, head)
+            holds(head.contains("retry-after: 1\r\n"), head)
+            holds(none_seen(up), "the platform saw one past its share")
+            p.free()
+            .Ok(())
+        } })
+    }
+}
+
+/// Sends a delivery until it is answered as `done` says, five seconds at
+/// most: the last status.
+priv fn again(p: PublicInbox, done: |u16| -> bool) -> u16 needs { task.All } {
+    let deadline = clock.after(os.secs(5))
+    // bounded: five seconds
+    loop {
+        let (status, _, _) = sends(p, delivery("/api/f/$NAME/inbox", "", "{}"))
+        if done(status) || clock.now() > deadline {
+            return status
+        }
+        let _ = task.sleep(os.ms(50))
+    }
+}
+
+/// Goal: the requests handled at once are bounded: past them, 503 at
+/// once, and the platform is not asked; as they end, room comes back.
+test "requests at once are bounded" {
+    provide { task.Host } {
+        fronted("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", { stack, up => {
+            let p = proxy(stack, up, Limits { in_flight: 2, ..Limits.BOX })
+            // two senders that never finish their heads hold both places
+            let one = dialed(p, os.secs(20))
+            let two = dialed(p, os.secs(20))
+            base.sure((try one.write_all(b"POST /api/f/")), "sent")
+            base.sure((try two.write_all(b"POST /api/f/")), "sent")
+            let _ = task.sleep(os.ms(200))
+            let (status, _, _) = sends(p, delivery("/api/f/$NAME/inbox", "", "{}"))
+            holds(status == 503, "past them: $status")
+            one.close()
+            two.close()
+            let status = again(p, { s => s != 503 })
+            holds(status == 200, "room came back: $status")
+            p.free()
+            .Ok(())
+        } })
+    }
+}
+
+/// Goal: no one sender holds more than its places: past its open
+/// requests (bodies still coming), its next is 429 at once, and
+/// another sender's delivery goes on; as one ends, its place comes back.
+test "one sender holds no more than its places" {
+    provide { task.Host } {
+        fronted("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", { stack, up => {
+            let p = proxy(stack, up, Limits { per_sender_open: 2, ..Limits.BOX })
+            let slow = "POST /api/f/$NAME/inbox HTTP/1.1\r\nx-forwarded-for: 203.0.113.7\r\ncontent-length: 10\r\n\r\n{}"
+            let one = dialed(p, os.secs(20))
+            let two = dialed(p, os.secs(20))
+            base.sure((try one.write_all(std.bytes.of_str(slow))), "sent")
+            base.sure((try two.write_all(std.bytes.of_str(slow))), "sent")
+            let _ = task.sleep(os.ms(300))
+            let (status, head, _) = sends(p, delivery("/api/f/$NAME/inbox", "", "{}"))
+            holds(status == 429, "its third at once: $head")
+            let other = "POST /api/f/$NAME/inbox HTTP/1.1\r\nx-forwarded-for: 198.51.100.1\r\ncontent-length: 2\r\n\r\n{}"
+            holds(sends(p, other).0 == 200, "another sender's goes on")
+            one.close()
+            two.close()
+            let status = again(p, { s => s == 200 })
+            holds(status == 200, "its places came back: $status")
+            p.free()
+            .Ok(())
+        } })
+    }
+}
+
+/// Goal: a sender who waits for 100 Continue (Go's proxies may) is told
+/// to go on, and its delivery is forwarded whole.
+test "a sender waiting for continue goes on" {
+    provide { task.Host } {
+        fronted("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", { stack, up => {
+            let p = proxy(stack, up, Limits.BOX)
+            let c = dialed(p, os.secs(10))
+            base.sure((try c.write_all(std.bytes.of_str("POST /api/f/$NAME/inbox HTTP/1.1\r\nx-forwarded-for: 203.0.113.7\r\nexpect: 100-continue\r\ncontent-length: 2\r\n\r\n"))), "sent")
+            let interim = Vec.zeroed_u8(25)
+            base.sure((try c.read_exact(mut interim)), "told to go on")
+            holds(std.text.from_utf8_lossy(interim) == "HTTP/1.1 100 Continue\r\n\r\n", std.text.from_utf8_lossy(interim))
+            base.sure((try c.write_all(b"{}")), "its body")
+            let out = std.text.from_utf8_lossy(to_end(c))
+            c.close()
+            holds(out.starts_with("HTTP/1.1 200 OK"), out)
+            let seen = up.told()
+            holds(seen.ends_with("{}"), seen)
+            p.free()
+            .Ok(())
+        } })
+    }
+}
+
+/// A listener at `path` that takes no connection, its queue (a backlog
+/// of none) full: the next connect to it waits. With the connects that
+/// fill it.
+priv fn full_listener(path: str) -> (std.os.Fd, Vec<std.os.Fd>) needs { task.All } {
+    let l = base.sure((try std.os.unix_listen(path, 0)), "a listener with no queue")
+    // fill its queue: the connects past it are refused a place
+    let held: Vec<std.os.Fd> = []
+    for _ in 0..4 {
+        if (try std.os.unix_connect_nonblocking(path)) is .Ok(fd) {
+            held.push(move fd)
+        }
+    }
+    let _ = task.sleep(os.ms(300))
+    (move l, move held)
+}
+
+/// Goal: a restart listens again where the last run's socket was left
+/// (a crash leaves it, answering no one), made 0600; a socket a live
+/// run answers on is refused and left be, so a second run never takes
+/// the inbox from the first; a stop is prompt, and removes its own
+/// socket alone, never one put there since; a file there that is no
+/// socket is refused, never removed; a path too long for a socket is
+/// refused before anything listens.
+test "a restart listens where the last run left its socket" {
+    provide { task.Host } {
+        fronted("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", { stack, up => {
+            let socket = scratch_socket()
+            let opts = Options { socket: socket.clone(), upstream_port: up.port, platform_url: PLATFORM, limits: Limits.BOX }
+            // a crash: its socket stays, and no one answers on it
+            base.sure((try net.listen_unix(socket)), "a listener").close()
+            holds(files.exists(socket), "a crash leaves it")
+            let second = started(stack, opts)
+            // a second run while it serves: refused, and the first serves on
+            let e = unstarted(stack, opts)
+            holds(e.contains("another fragment-box"), e)
+            holds(sends(second, delivery("/api/f/$NAME/inbox", "", "{}")).0 == 200, "the first still serves")
+            let mode = base.sure((try files.metadata(socket)), "it is there").mode & 0o777
+            holds(mode == 0o600, "its owner's alone: $mode")
+            let t0 = os.Instant.now()
+            second.free()
+            holds(t0.elapsed() < os.secs(2), "a stop is prompt: ${t0.elapsed()}")
+            holds(!files.exists(socket), "a stop removes its socket")
+            // one put there since is another's: a stop leaves it, promptly
+            let third = started(stack, opts)
+            base.sure((try files.remove_file(socket)), "removed")
+            let other = base.sure((try net.listen_unix(socket)), "another's")
+            let t0 = os.Instant.now()
+            third.free()
+            holds(t0.elapsed() < os.secs(2), "a stop needs no path to reach it: ${t0.elapsed()}")
+            holds(files.exists(socket), "another's socket is left be")
+            other.close()
+            base.sure((try files.remove_file(socket)), "removed")
+            // a run that stopped taking connections, its queue full (a backlog
+            // of none, filled): a start waits on it a second at most, and
+            // refuses, leaving it be
+            let (stuck, filling) = full_listener(socket)
+            let t0 = os.Instant.now()
+            let e = unstarted(stack, opts)
+            holds(t0.elapsed() < os.secs(3) && e.contains("another fragment-box"), "$e after ${t0.elapsed()}")
+            holds(files.exists(socket), "it is left be")
+            std.os.close_quiet(move stuck)
+            filling.drain_with({ move fd => std.os.close_quiet(move fd) })
+            base.sure((try files.remove_file(socket)), "removed")
+            base.sure((try files.write(socket, std.bytes.of_str("not a socket"))), "written")
+            let e = unstarted(stack, opts)
+            holds(e.contains("no socket"), e)
+            holds(base.sure((try files.read_to_string(socket)), "read") == "not a socket", "never removed")
+            let long = "/${std.text.repeat("d", SOCKET_PATH_MAX)}/inbox.sock"
+            holds(unstarted(stack, Options { socket: long, ..opts }).contains("longer"), "too long a path")
+            .Ok(())
+        } })
+    }
+}
+
+/// Goal: refusals are said once a minute at most, each line counting
+/// those unsaid before it, so a scan floods no log; the first is said
+/// at once.
+test "refusals are said once a minute" {
+    let q = Quiet.new()
+    let t0 = os.secs(1000)
+    assert q.refuse(t0) == .Some(1) // the first, at once
+    for i in 1..1001u64 {
+        assert q.refuse(t0 + os.ms(i)) == .None // within the minute
+    }
+    assert q.refuse(t0 + REFUSALS_SAID_EVERY) == .Some(1001) // a minute on: those unsaid, and this one
+    assert q.refuse(t0 + REFUSALS_SAID_EVERY + os.secs(1)) == .None
+}
+
+/// Goal: the route is an app's inbox, named in full, and nothing else;
+/// the headers passed on are those an inbox may read.
+test "the route and headers are an inbox alone" {
+    assert route("/api/f/$NAME/inbox")? == (NAME, Option<str>.None)
+    assert route("/api/f/$NAME/inbox?t=ab12")? == (NAME, Option.Some("ab12"))
+    assert (try route("/api/f/hooks/inbox")).is_err() // a label
+    assert (try route("/api/f/$NAME/inbox/quiet")).is_err() // a door's question
+    for h in ["x-slack-signature", "x-slack-request-timestamp", "x-hub-signature-256", "x-github-event", "linear-signature", "x-telegram-bot-api-secret-token", "user-agent", "content-type", "x-fragment-inbox-token"] {
+        assert passed(h) // {h}
+    }
+    for h in ["cookie", "authorization", "host", "x-fragment-hops", "x-fragment-door", "x-forwarded-for", "forwarded", "cf-connecting-ip", "tailscale-funnel-request", "tailscale-user-login", "connection", "transfer-encoding", "upgrade", "content-length", "expect", "proxy-authorization", "accept-encoding"] {
+        assert !passed(h) // {h}
+    }
+    assert sender([bytes("203.0.113.7")])? == address("203.0.113.7")
+    assert sender([bytes("10.0.0.1, 203.0.113.7")])? == address("203.0.113.7") // the last hop's
+    assert (try sender([])).is_err() && (try sender([bytes("a"), bytes("b")])).is_err()
+}

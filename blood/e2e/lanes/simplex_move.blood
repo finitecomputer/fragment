@@ -1,0 +1,500 @@
+/// The operators' move of a computer's SimpleX link into a door of its own
+/// (D4, FIN-731; cell/src/simplex_move.rs, docs/bridge.md "SimpleX"), on
+/// the real platform alone (`--hosted --only simplex-move`, by name): a
+/// deployment that runs doors, whose computers run a Hermes image with this
+/// release's bridge, and a SimpleX app of the run's own on SimpleX's
+/// preset servers (the lab's client, as `simplex-link`'s phone):
+///
+/// - its person's always-on computer runs their agent, its SimpleX linked
+///   there by their own ticket, and the phone's message is answered in its
+///   computer's SimpleX chat;
+/// - its save damaged on its way out of its computer each time its move
+///   asks for it (FIN-775): never imported, and the move goes back at once,
+///   its computer running its link again; its making stopped before its
+///   record says made: its record names its connector, asked again it
+///   refuses and makes nothing, `--back` archives it, and a fresh move
+///   leaves exactly one live; and its handover failing once its
+///   core may have stopped: the same way back; and moved, its computer
+///   then not always on: the way back refuses, its door keeping the link,
+///   until always on again (no model call before them);
+/// - `operator simplex-move` plans it, then goes: the connector made and
+///   bound as theirs, the link handed over and imported, its door connected
+///   and linked with the same contact, the old chat archived; a message the
+///   phone sends as it moves (its computer's core stopped, its door not
+///   yet up) arrives once, in the connector's chat; the phone's next
+///   message lands there, once, nothing in the old one, and the agent's
+///   answer reaches the phone through the door;
+/// - its way back refused busy while its agent works in the connector's
+///   chat (a second message waiting for its turn), then while its replies
+///   wait to go, and each reply reaching the
+///   phone once, through the door;
+/// - back: a message the door's runner held as it fenced lands in its
+///   computer's chat, answered; its computer runs the link again, the
+///   phone's next message lands in its computer's chat, and the connector
+///   is unbound and archived, its history kept.
+///
+/// Paid calls: the agent's answers (seven turns, a few calls each).
+namespace fragment.e2e.lanes.simplex_move
+
+pub const NAME: str = "simplex-move"
+
+/// The paid calls its owner is lent: four answers.
+priv const PAID_CALLS: u64 = 15
+/// A first start on a preview: the image pulled, Hermes booted.
+priv const WAKE: u64 = os.secs(420)
+/// A door's start, SimpleX's servers, a real model's answer.
+priv const SLOW: u64 = os.secs(300)
+
+priv fn simplex_move_port(api: fragment.e2e.api.Api, origin: str, cookie: str, method: str, path: str, body: Option<std.json.Value>) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.call(fragment.e2e.api.Call {
+        method: method.clone(),
+        url: "$origin/p/6080$path",
+        body: body.clone().map({ move b => std.bytes.of_str("${std.json.encode(b)}") }),
+        content_type: body.clone().map({ move _ => "application/json" }),
+        cookie: .Some(cookie.clone()),
+        extra: [("origin", origin.clone())],
+        ..fragment.e2e.api.Call.default()
+    })?
+}
+
+priv fn simplex_move_mv(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, owner_id: str, agent: str, act: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(operator, "POST", "/api/admin/people/$owner_id/simplex-move", .Some(js.obj([("agent", js.of(agent)), ("act", js.of(act))])))?
+}
+
+// its person's connectors for this agent, but its old chat: live, then archived
+priv fn simplex_move_listed_as(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, old: str, label: str, archived: bool) -> Vec<str> needs { e2e.All } {
+    (seq.filter_map(listed(api, owner).filter({ f => (js.at(f, "archived") == js.yes(true)) == archived }), { f => js.at(f, "name").as_str().map({ move x => "$x" }) }).filter({ n => n != old && (base.rsplit_once(n, "--") is .Some((l, _)) && l == "$label-simplex") }))
+}
+
+priv fn simplex_move_connectors(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, old: str, label: str) -> Vec<str> needs { e2e.All } {
+    simplex_move_listed_as(api, owner, old, label, false)
+}
+
+priv fn simplex_move_stop_made(api: fragment.e2e.api.Api, id: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    fragment.e2e.lanes.computers.lever_with(api, id, js.obj([("op", js.text("fail-set")), ("path", js.text("made")), ("times", js.of(1i64))]))?
+}
+
+priv fn simplex_move_held(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, connector: str, door: str) -> std.json.Value needs { e2e.All } {
+    let chat: Vec<std.json.Value> = fragment.e2e.lanes.jobs.records(api, owner, connector, "chat").map({ r => js.obj([
+        ("by", js.of(js.at(r, "principal"))),
+        ("text", js.of(js.at(js.at(r, "body"), "text"))),
+        ("relayed", js.of(js.at(js.at(r, "body"), "relayed").is_object())),
+    ])
+    })
+    let st = ((try api.unsigned("POST", "/api/test/door", .Some(js.obj([("door", js.of(door)), ("op", js.text("state"))])))).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+    js.obj([
+        ("chat", js.of(chat)),
+        ("runner", js.of(js.at(st, "runner"))),
+        ("unsent", js.of(js.at(st, "unsent"))),
+        ("running", js.of(js.at(st, "running"))),
+    ])
+}
+
+// its way back waits while anything is on its way through its connector
+// (the review of 354324b90): its agent at work there, then its reply
+// held (its mirror paused, so its run waits blocked); each refused busy,
+// naming it, its door running on; the reply reaches the phone once,
+// through its door, once its run goes
+priv fn simplex_move_busy_back(api: fragment.e2e.api.Api, operator: fragment.nip98.Keys, owner_id: str, agent: str, why: str) -> (bool, std.json.Value) needs { e2e.All } fails { base.Oops } {
+    let r = (try simplex_move_mv(api, operator, owner_id, agent, "back"))?
+    (r.status == 409 && (js.at(r.body, "message").as_str() is .Some(m) && m.contains(why)), r.body)
+}
+
+priv fn simplex_move_at_work(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, connector: str) -> bool needs { e2e.All } {
+    ((seq.reversed(fragment.e2e.lanes.jobs.records(api, owner, connector, "work")).find({ r => (js.at(js.at(r, "body"), "kind").as_str() is .Some(k) && k.starts_with("turn.")) })) is .Some(r) && (js.at(js.at(r, "body"), "kind") == js.text("turn.start") || js.at(js.at(r, "body"), "kind") == js.text("turn.step")))
+}
+
+priv fn simplex_move_pause(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, connector: str, on: bool) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(owner, "POST", "/api/f/$connector/pause", .Some(js.obj([("op", js.text("mirror")), ("paused", js.of(on))])))?
+}
+
+priv fn simplex_move_blocked_runs(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, connector: str) -> Vec<i64> needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/f/$connector/runs?op=mirror&status=blocked&limit=20", .None)).ok().and_then({ move r => js.array(js.at(r.body, "runs")).map({ move a => seq.filter_map(a, { r => js.at(r, "id").as_i64() }) }) }) ?? std.Default.default())
+}
+
+priv fn simplex_move_said(got: [str], word: str) -> u64 {
+    seq.keep(got, { g => std.text.lower(g).contains(word) }).len()
+}
+
+// a message its door's runner holds as the door fences for its way back
+// (refused, kept past its cursor) goes in its save to its computer, which
+// delivers it into its own chat; its agent answers it there, once (the
+// review of 354324b90: the door's stop delivers nothing new)
+priv fn simplex_move_door_lever(api: fragment.e2e.api.Api, door: str, op: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.unsigned("POST", "/api/test/door", .Some(js.obj([("door", js.of(door)), ("op", js.of(op))])))?
+}
+
+pub fn simplex_move(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section_by_name(NAME, [fragment.e2e.needs.Need.Computers, fragment.e2e.needs.Need.Doors, fragment.e2e.needs.Need.Levers, fragment.e2e.needs.Need.Models, fragment.e2e.needs.Need.Operator], "the real platform alone: SimpleX's servers, a Hermes image with this release's bridge, doors") {
+        return
+    }
+    if !s.hosted() {
+        s.skip("a computer's SimpleX link moved into a door, and back", "the real platform alone: no SimpleX server is reachable here")
+        return
+    }
+    let operator = s.wiper.clone() ?? fail base.oops("Need::Operator lends an operator key")
+    let owner = api.person_paying(PAID_CALLS)?
+    let owner_id = api.identity(owner)?
+    let r = api.signed(owner, "POST", "/api/computers", .Some(js.obj([])))?
+    let id = "${(js.at(r.body, "computer").as_str() ?? "")}"
+    let origin = "${(js.at(r.body, "origin").as_str() ?? "")}"
+    if !(r.status == 200 && !id.is_empty()) { fail base.oops("its computer: $r") }
+    let agent = s.named(api, owner, "juniper")?
+    let made = s.create(api, owner, agent)?
+    s.commit(made, [("fragment.json", .Some(fragment.e2e.lanes.computers.AGENT_JSON.to_vec()))])?
+    s.deploy(made)?
+    fragment.e2e.lanes.computers.members_only(api, owner, agent)?
+    let r = api.signed(owner, "PUT", "/api/computers/$id/agents/$agent", .Some(js.obj([])))?
+    if !(r.status == 200) { fail base.oops("its agent assigned: $r") }
+    // it starts its computer, and answers once that is up: as patient as
+    // a wake (a new image's first start on a preview passed a minute)
+    let r = fragment.e2e.lanes.computers.lever_with(api.patient(WAKE), id, js.obj([("op", js.text("always-on")), ("on", js.yes(true))]))?
+    if !(r.status == 200) { fail base.oops("always on: $r") }
+    let woke = api.patient(WAKE).signed(owner, "POST", "/api/computers/$id/wake", .Some(js.obj([])))?
+    let awake = s.eventually(WAKE, { => fragment.e2e.lanes.computers.phase(api, owner, id) == "awake" })
+    // its bridge's SimpleX, through its screen port, as its owner's page
+    // reaches it: a port ticket's session, from that port's own origin
+    let t = api.signed(owner, "POST", "/api/computers/$id/ports/6080/ticket", .Some(js.obj([])))?
+    let signed_in = api.call(fragment.e2e.api.Call { method: "GET", url: "${(js.at(t.body, "url").as_str() ?? "")}", ..fragment.e2e.api.Call.default() })?
+    let cookie = signed_in.cookies().find({ c => c.starts_with("fragment_computer=") }).map({ move c => "${(seq.first(c.split(";")) ?? "")}" }) ?? fail base.oops("its port's session")
+    let state = std.json.Value.Null
+    let up = s.eventually(SLOW, { =>
+        state = ((try simplex_move_port(api, origin, cookie, "GET", "/simplex/state?agent=$agent", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+        js.at(state, "phase") == js.text("off")
+    })
+    s.ok("its person's always-on computer runs their agent, its bridge's SimpleX ready", woke.status == 200 && awake && up, js.obj([("woke", js.of(woke.status)), ("state", js.of(state))]))
+
+    // linked from its computer, by its owner's own ticket, as Settings links one
+    let ticket = api.signed(owner, "POST", "/api/computers/$id/agents/$agent/door", .Some(js.obj([("door", js.text("simplex")), ("act", js.text("link"))])))?
+    if !(ticket.status == 200) { fail base.oops("its owner's link ticket: $ticket") }
+    let nonce = "${(js.at(ticket.body, "nonce").as_str() ?? "")}"
+    let linking = simplex_move_port(api, origin, cookie, "POST", "/simplex/link?agent=$agent", .Some(ticket.body))?
+    if !(linking.status == 200) { fail base.oops("its link, asked of its bridge through its port: $linking") }
+    let invite = std.json.Value.Null
+    let invited = s.eventually(SLOW, { =>
+        invite = ((try simplex_move_port(api, origin, cookie, "GET", "/simplex/state?agent=$agent&s=$nonce", .None)).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+        js.at(invite, "link").is_str()
+    })
+    if !invited {
+        s.ok("its computer's SimpleX shows its owner an invitation", false, invite)
+        return
+    }
+    let phone_dir = s.dir("simplex-move-phone")?
+    let phone = fragment.e2e.lanes.simplex_setup.Phone.start(phone_dir, s.name("phone"))?
+    defer phone.free()
+    phone.cmd("/c ${(js.at(invite, "link").as_str() ?? "")}")?
+    let contact = (js.at(js.at(phone.wait(SLOW, { e => fragment.e2e.lanes.simplex_setup.tag(e) == "contactConnected" })?, "contact"), "contactId").as_i64() ?? 0)
+    let linked = s.eventually(SLOW, { => ((try simplex_move_port(api, origin, cookie, "GET", "/simplex/state?agent=$agent", .None)) is .Ok(r) && js.at(r.body, "phase") == js.text("linked")) })
+    s.ok("its computer's SimpleX linked to the phone, by its owner's ticket", linking.status == 200 && linked && contact > 0, js.obj([("link", js.of(linking.status)), ("invite", js.of(js.at(invite, "phase")))]))
+    let old = if s.eventually(SLOW, { => simplex_chat(api, owner, agent).is_some() }) { simplex_chat(api, owner, agent) ?? "" } else { "" }
+
+    // its making stopped once its connector was made, before its record
+    // says made (as its Worker stopping there would, or a secret's write
+    // failing): its record names that connector, the one its person holds;
+    // asked again, the move refuses (`--back` first) and makes nothing; its
+    // `--back` archives it (never deletes: kept, out of its person's way),
+    // and a fresh move leaves exactly one live (the review of #1541's `make`)
+    let label = "${base.rsplit_once(agent, "--").map_or(agent, { move pair => let (l, _) = pair; l })}"
+    if !(simplex_move_stop_made(api, id)?.status == 200) { fail base.oops("the fail-set lever") }
+    let stopped = simplex_move_mv(api, operator, owner_id, agent, "go")?
+    let named = js.at(simplex_move_mv(api, operator, owner_id, agent, "plan")?.body, "record").clone()
+    let first_name = "${(js.at(named, "connector").as_str() ?? "")}"
+    let first = simplex_move_connectors(api, owner, old, label)
+    s.ok(
+        "its making stopped once its connector was made: its record names that connector, made as its person's, the one they hold",
+        stopped.status != 200 && js.at(named, "step") == js.text("making") && !first_name.is_empty() && first == [first_name.clone()],
+        js.obj([("go", js.of(stopped.body)), ("record", js.of(named)), ("connectors", js.of(first))]),
+    )
+    if first_name.is_empty() {
+        return
+    }
+    let again = simplex_move_mv(api, operator, owner_id, agent, "go")?
+    let still = simplex_move_connectors(api, owner, old, label)
+    let back = simplex_move_mv(api, operator, owner_id, agent, "back")?
+    let (gone, kept) = (simplex_move_connectors(api, owner, old, label), simplex_move_listed_as(api, owner, old, label, true))
+    if !(simplex_move_stop_made(api, id)?.status == 200) { fail base.oops("the fail-set lever") }
+    let fresh = simplex_move_mv(api, operator, owner_id, agent, "go")?
+    let fresh_name = "${(js.at(js.at(simplex_move_mv(api, operator, owner_id, agent, "plan")?.body, "record"), "connector").as_str() ?? "")}"
+    let one = simplex_move_connectors(api, owner, old, label)
+    s.ok(
+        "asked again, the move refuses (`already_exists`: `--back` first) and makes nothing new; `--back` archives its connector, never deleted; a fresh move leaves exactly one live",
+        again.status == 409 && js.at(again.body, "error") == js.text("already_exists") && still == [first_name.clone()]
+            && back.status == 200 && js.at(back.body, "connector") == js.of(first_name) && gone.is_empty() && kept == [first_name.clone()]
+            && fresh.status != 200 && !fresh_name.is_empty() && fresh_name != first_name && one == [fresh_name.clone()],
+        js.obj([
+            ("again", js.of(again.body)),
+            ("still", js.of(still)),
+            ("back", js.of(back.body)),
+            ("gone", js.of(gone)),
+            ("kept", js.of(kept)),
+            ("fresh", js.of(fresh.body)),
+            ("one", js.of(one)),
+        ]),
+    )
+    // that one deleted by its person: its `--back` reads it gone (the typed
+    // answer of a connector never made) and archives nothing
+    let deleted = api.signed(owner, "DELETE", "/api/f/$fresh_name", .None)?
+    let cleared = simplex_move_mv(api, operator, owner_id, agent, "back")?
+    let (none, archived, after) = (simplex_move_connectors(api, owner, old, label), simplex_move_listed_as(api, owner, old, label, true), js.at(simplex_move_mv(api, operator, owner_id, agent, "plan")?.body, "record").clone())
+    s.ok(
+        "its connector deleted by its person, `--back` finds it gone and archives nothing; the move is forgotten",
+        deleted.status == 200 && cleared.status == 200 && js.at(cleared.body, "connector").is_null() && none.is_empty() && archived == [first_name.clone()] && after.is_null(),
+        js.obj([
+            ("deleted", js.of(deleted.status)),
+            ("cleared", js.of(cleared.body)),
+            ("none", js.of(none)),
+            ("archived", js.of(archived)),
+            ("record", js.of(after)),
+        ]),
+    )
+
+    // its link's save damaged on its way out of its computer each of the
+    // times its move asks for it (FIN-775): never imported, and the move
+    // goes back at once, its computer running its link again, never both
+    // ends stopped (Codex's round on #1541)
+    let r = fragment.e2e.lanes.computers.lever_with(api, id, js.obj([("op", js.text("damage")), ("path", js.text("/simplex/handover")), ("times", js.of(3i64))]))?
+    if !(r.status == 200) { fail base.oops("the damage lever: $r") }
+    let failed = simplex_move_mv(api, operator, owner_id, agent, "go")?
+    let again = s.eventually(SLOW, { => ((try simplex_move_port(api, origin, cookie, "GET", "/simplex/state?agent=$agent", .None)) is .Ok(r) && js.at(r.body, "running") == js.yes(true) && js.at(r.body, "phase") == js.text("linked")) })
+    let forgot = simplex_move_mv(api, operator, owner_id, agent, "plan")?
+    let said = (js.at(failed.body, "message").as_str() ?? "")
+    s.ok(
+        "its save damaged on its way out each time its move asks: never imported, and it goes back at once, its computer running its link again",
+        failed.status != 200 && said.contains("not_its_sha") && said.contains("went back") && again && js.at(forgot.body, "record").is_null(),
+        js.obj([("go", js.of(failed.body)), ("plan", js.of(forgot.body))]),
+    )
+    if !again {
+        return
+    }
+    // its handover failing once its core may have stopped (a pack's disk
+    // error, an answer lost: here a 500 after its bridge packed), whatever
+    // the failure, and its computer's mark then unread too (a computer
+    // gone unavailable): the same way back, its computer running its link
+    // again (Codex's rounds on 45fc87eee and 6f714bbde)
+    let r = fragment.e2e.lanes.computers.lever_with(api, id, js.obj([("op", js.text("fail")), ("path", js.text("/simplex/handover")), ("times", js.of(1i64))]))?
+    if !(r.status == 200) { fail base.oops("the fail lever: $r") }
+    let r = fragment.e2e.lanes.computers.lever_with(api, id, js.obj([("op", js.text("fail-read")), ("times", js.of(1i64))]))?
+    if !(r.status == 200) { fail base.oops("the fail-read lever: $r") }
+    let failed = simplex_move_mv(api, operator, owner_id, agent, "go")?
+    let again = s.eventually(SLOW, { => ((try simplex_move_port(api, origin, cookie, "GET", "/simplex/state?agent=$agent", .None)) is .Ok(r) && js.at(r.body, "running") == js.yes(true) && js.at(r.body, "phase") == js.text("linked")) })
+    let forgot = simplex_move_mv(api, operator, owner_id, agent, "plan")?
+    let said = (js.at(failed.body, "message").as_str() ?? "")
+    s.ok(
+        "its handover failing once its core may have stopped (an answer lost after it packed), whatever the failure, its mark then unread: the same way back, its computer running its link again",
+        failed.status != 200 && said.contains("went back") && again && js.at(forgot.body, "record").is_null(),
+        js.obj([("go", js.of(failed.body)), ("plan", js.of(forgot.body))]),
+    )
+    if !again {
+        return
+    }
+    // moved (no message yet: no model call), then its computer not always
+    // on (its person may turn that off once their SimpleX is in its door):
+    // the way back refuses, its door keeping the link, never stopped for a
+    // computer that would not run it (Codex's round on 8cacd32d1); always
+    // on again, it goes back
+    let t0 = clock.now()
+    let went = std.json.Value.Null
+    // bounded: SLOW and a door's start
+    while e2e.since(t0) < SLOW * 2 && js.at(js.at(went, "record"), "step") != js.text("done") {
+        let r = simplex_move_mv(api, operator, owner_id, agent, "go")?
+        went = r.body.clone()
+        if r.status != 200 && r.status != 409 {
+            break
+        }
+        e2e.sleep(os.secs(5))
+    }
+    let door = "${(js.at(js.at(went, "record"), "door").as_str() ?? "")}"
+    let r = fragment.e2e.lanes.computers.lever_with(api, id, js.obj([("op", js.text("always-on")), ("on", js.yes(false))]))?
+    if !(r.status == 200) { fail base.oops("always on off: $r") }
+    let refused = simplex_move_mv(api, operator, owner_id, agent, "back")?
+    let st = ((try api.unsigned("POST", "/api/test/door", .Some(js.obj([("door", js.of(door)), ("op", js.text("state"))])))).map({ move r => r.body }).ok() ?? std.json.Value.Null)
+    let r = fragment.e2e.lanes.computers.lever_with(api.patient(WAKE), id, js.obj([("op", js.text("always-on")), ("on", js.yes(true))]))?
+    if !(r.status == 200) { fail base.oops("always on again: $r") }
+    let awake = s.eventually(WAKE, { => fragment.e2e.lanes.computers.phase(api, owner, id) == "awake" })
+    // its bridge's answer to the way back damaged on its way out once: read
+    // as damaged, nothing marked, asked again (its bridge then says it holds
+    // the link already: Codex's round on f434be3bb)
+    let r = fragment.e2e.lanes.computers.lever_with(api, id, js.obj([("op", js.text("damage")), ("path", js.text("/simplex/back")), ("times", js.of(1i64))]))?
+    if !(r.status == 200) { fail base.oops("the damage lever: $r") }
+    let back = simplex_move_mv(api, operator, owner_id, agent, "back")?
+    let again = s.eventually(SLOW, { => ((try simplex_move_port(api, origin, cookie, "GET", "/simplex/state?agent=$agent", .None)) is .Ok(r) && js.at(r.body, "running") == js.yes(true) && js.at(r.body, "phase") == js.text("linked")) })
+    s.ok(
+        "moved, its computer then not always on: the way back refuses, its door keeping the link; always on again, it goes back (its bridge's answer damaged once, asked again), its computer running its link",
+        js.at(js.at(went, "record"), "step") == js.text("done")
+            && refused.status == 409
+            && (js.at(refused.body, "message").as_str() is .Some(m) && m.contains("always on"))
+            && js.at(js.at(st, "runner"), "phase") == js.text("linked")
+            && js.at(js.at(st, "door"), "stopped").is_null()
+            && awake
+            && back.status == 200
+            && again,
+        js.obj([
+            ("went", js.of(js.at(went, "record"))),
+            ("refused", js.of(refused.body)),
+            ("door", js.obj([
+                ("runner", js.of(js.at(js.at(st, "runner"), "phase"))),
+                ("stopped", js.of(js.at(js.at(st, "door"), "stopped"))),
+            ])),
+            ("back", js.of(back.body)),
+        ]),
+    )
+    if !again {
+        return
+    }
+    // its agent's answer: any word from it after the phone's (it may quote it)
+    let before = (try answered(s, api, owner, mut phone, contact, "before the move", old))
+    let relayed_before = relayed(api, owner, old)
+    s.ok("the phone's message lands in its computer's SimpleX chat, and its agent's answer reaches the phone", before.is_ok() && relayed_before == ["before the move"], js.obj([("chat", js.of(old)), ("relayed", js.of(relayed_before)), ("answer", js.of("${e2e.debug(before)}"))]))
+
+    // the move: planned, then gone through step by step
+    let plan = simplex_move_mv(api, operator, owner_id, agent, "plan")?
+    s.ok("its plan says what goes first, and changes nothing", plan.status == 200 && js.at(plan.body, "blocked").is_null() && js.at(plan.body, "record").is_null(), plan)
+    let t0 = clock.now()
+    let went = std.json.Value.Null
+    let during = false
+    // bounded: SLOW and a door's start
+    while e2e.since(t0) < SLOW * 2 {
+        let r = simplex_move_mv(api, operator, owner_id, agent, "go")?
+        went = r.body.clone()
+        if js.at(js.at(r.body, "record"), "step") == js.text("done") || (r.status != 200 && r.status != 409) {
+            break
+        }
+        // as it moves: its computer's core stopped, its door starting, the
+        // connector not yet told which door is its (the cutover)
+        if !during && js.at(js.at(r.body, "record"), "step") == js.text("connecting") {
+            phone.drain(os.secs(1))?
+            phone.say(contact, "during the move")?
+            during = true
+        }
+        e2e.sleep(os.secs(5))
+    }
+    let connector = "${(js.at(js.at(went, "record"), "connector").as_str() ?? "")}"
+    let computer_off = ((try simplex_move_port(api, origin, cookie, "GET", "/simplex/state?agent=$agent", .None)).map({ move r => js.at(r.body, "running") == js.yes(false) }).ok() ?? false)
+    let archived = listed(api, owner).any({ f => js.at(f, "name") == js.of(old) && js.at(f, "archived") == js.yes(true) })
+    s.ok(
+        "go: its connector made and bound as its person's, the link handed over and imported, its door linked with the same contact, its computer's core stopped, the old chat archived",
+        js.at(js.at(went, "record"), "step") == js.text("done") && !connector.is_empty() && computer_off && archived,
+        js.obj([
+            ("went", js.of(went)),
+            ("computer_off", js.of(computer_off)),
+            ("archived", js.of(archived)),
+            ("secs", js.of(e2e.seconds(e2e.since(t0)))),
+        ]),
+    )
+    // what the phone said as it moved: once, in the connector's chat alone,
+    // and answered (taken, so its answer is not the next one's); a door
+    // linked within the `go` that started it left no cutover to say it in
+    let cutover = "a message the phone sent as it moved (its computer's core stopped, its door starting) arrives once, in the connector's chat, and is answered"
+    if during {
+        let landed = s.eventually(SLOW, { => relayed(api, owner, connector).any({ t => t == "during the move" }) })
+        let heard = landed && (try phone.received(SLOW, { got => got.any({ g => !g.trim().is_empty() }) })).is_ok()
+        let (in_door, in_old) = (relayed(api, owner, connector), relayed(api, owner, old))
+        s.ok(cutover, landed && heard && in_door.filter({ t => t == "during the move" }).len() == 1 && !in_old.any({ t => t == "during the move" }), js.obj([("door", js.of(in_door)), ("old", js.of(in_old)), ("answered", js.of(heard))]))
+    } else {
+        s.skip(cutover, "its door linked within the `go` that started it: no cutover to send in")
+    }
+    let after = (try answered(s, api, owner, mut phone, contact, "after the move", connector))
+    let (in_door, in_old) = (relayed(api, owner, connector), relayed(api, owner, old))
+    // what its connector's chat and its door hold now, said when an answer does not come
+    let door = "${(js.at(js.at(went, "record"), "door").as_str() ?? "")}"
+    s.ok(
+        "the phone's next message lands in the connector's chat, once, nothing more in the old one, and the agent's answer reaches the phone through the door",
+        after.is_ok() && in_door.filter({ t => t == "after the move" }).len() == 1 && in_old == ["before the move"],
+        js.obj([
+            ("door", js.of(in_door)),
+            ("old", js.of(in_old)),
+            ("answer", js.of(e2e.debug(after))),
+            ("held", js.of(if after.is_err() { simplex_move_held(api, owner, connector, door) } else { std.json.Value.Null })),
+        ]),
+    )
+
+    if !(simplex_move_pause(api, owner, connector, true)?.status == 200) { fail base.oops("pausing its connector's mirror") }
+    phone.drain(os.secs(5))?
+    phone.say(contact, "Run `sleep 20` in your terminal, then reply with just the word done.")?
+    let working = s.eventually(SLOW, { => simplex_move_at_work(api, owner, connector) })
+    // a second message as it works, whose turn waits for the first's end:
+    // the gap between that end and its claim is the window a way back's
+    // quiet question cannot see (Gaps)
+    phone.say(contact, "After that, reply with just the word two.")?
+    let (refused_working, said_working) = simplex_move_busy_back(api, operator, owner_id, agent, "at work")?
+    let blocked = s.eventually(SLOW, { => simplex_move_blocked_runs(api, owner, connector).len() >= 2 })
+    let (refused_reply, said_reply) = simplex_move_busy_back(api, operator, owner_id, agent, "mirror run blocked")?
+    if !(simplex_move_pause(api, owner, connector, false)?.status == 200) { fail base.oops("unpausing its connector's mirror") }
+    let replayed: Vec<u16> = simplex_move_blocked_runs(api, owner, connector).map({ run => (try api.signed(owner, "POST", "/api/f/$connector/replay", .Some(js.obj([("run", js.of(run))])))).ok().map({ move r => r.status }) ?? 0u16 })
+    let heard = (phone.received(SLOW, { got => simplex_move_said(got, "done") >= 1 && simplex_move_said(got, "two") >= 1 }) ?? std.Default.default())
+    // the window, from its records: the first turn's end to the second's claim
+    let turns: Vec<std.json.Value> = (fragment.e2e.lanes.jobs.records(api, owner, connector, "work").filter({ r => (js.at(js.at(r, "body"), "kind") == js.text("turn.start") || js.at(js.at(r, "body"), "kind") == js.text("turn.end")) }))
+    let claim_gap_ms = seq.reversed(seq.windows(turns, 2)).find({ w => js.at(js.at(w[0], "body"), "kind") == js.text("turn.end") && js.at(js.at(w[1], "body"), "kind") == js.text("turn.start") }).map({ move w => (js.at(w[1], "at").as_i64() ?? 0) - (js.at(w[0], "at").as_i64() ?? 0) })
+    s.ok(
+        "its way back is refused busy while its agent is at work in its connector's chat, then while its replies wait to go (each named), its door running on; each reply reaches the phone once, through its door",
+        working && refused_working && blocked && refused_reply && !replayed.is_empty() && replayed.all({ r => r == 200 }) && simplex_move_said(heard, "done") == 1 && simplex_move_said(heard, "two") == 1,
+        js.obj([
+            ("working", js.of(said_working)),
+            ("reply", js.of(said_reply)),
+            ("replayed", js.of(replayed)),
+            ("heard", js.of(heard)),
+            ("claimGapMs", js.of(claim_gap_ms)),
+        ]),
+    )
+    os.line("note  the second turn's claim came ${e2e.maybe(claim_gap_ms)} ms after the first turn's end")
+
+    if !(simplex_move_door_lever(api, door, "fence")?.status == 200) { fail base.oops("fencing its door") }
+    phone.drain(os.secs(5))?
+    phone.say(contact, "held at the door")?
+    let held_back = s.eventually(SLOW, { => ((try simplex_move_door_lever(api, door, "state")) is .Ok(r) && (js.at(js.at(r.body, "runner"), "waiting").as_u64() ?? 0) >= 1) })
+    // back: its computer runs the link again, the connector gone; asked
+    // again while its agent's last turn still ends
+    let back = simplex_move_mv(api, operator, owner_id, agent, "back")?
+    // bounded: SLOW
+    let t0 = clock.now()
+    while back.status == 409 && (js.at(back.body, "message").as_str() is .Some(m) && m.contains("busy")) && e2e.since(t0) < SLOW {
+        e2e.sleep(os.secs(3))
+        back = simplex_move_mv(api, operator, owner_id, agent, "back")?
+    }
+    let landed = s.eventually(SLOW, { => relayed(api, owner, old).any({ t => t == "held at the door" }) })
+    let answered_held = landed && (try phone.received(SLOW, { got => got.any({ g => !g.trim().is_empty() }) })).is_ok()
+    let (in_door, in_old) = (relayed(api, owner, connector), relayed(api, owner, old))
+    s.ok(
+        "a message its runner held as its door fenced for its way back goes in its save to its computer: it lands once in its computer's chat, never the connector's, and its agent's answer reaches the phone",
+        held_back && back.status == 200 && landed && answered_held && in_old.filter({ t => t == "held at the door" }).len() == 1 && !in_door.any({ t => t == "held at the door" }),
+        js.obj([("held", js.of(held_back)), ("back", js.of(back.body)), ("old", js.of(in_old)), ("door", js.of(in_door))]),
+    )
+    let running = s.eventually(SLOW, { => ((try simplex_move_port(api, origin, cookie, "GET", "/simplex/state?agent=$agent", .None)) is .Ok(r) && js.at(r.body, "running") == js.yes(true) && js.at(r.body, "phase") == js.text("linked")) })
+    let unbound = ((try api.signed(owner, "GET", "/api/f/$connector/door", .None)).map({ move r => js.at(r.body, "bound").is_null() }).ok() ?? false)
+    let kept = listed(api, owner).any({ f => js.at(f, "name") == js.of(connector) && js.at(f, "archived") == js.yes(true) }) && relayed(api, owner, connector).any({ t => t == "after the move" })
+    let again = (try answered(s, api, owner, mut phone, contact, "after the way back", old))
+    let in_old = relayed(api, owner, old)
+    s.ok(
+        "back: its computer runs the link again, the phone's next message lands in its computer's chat, and the connector is unbound and archived, its history kept",
+        back.status == 200 && running && unbound && kept && again.is_ok() && in_old == ["before the move", "held at the door", "after the way back"],
+        js.obj([("back", js.of(back.body)), ("old", js.of(in_old)), ("answer", js.of(e2e.debug(again)))]),
+    )
+    let _ = (try fragment.e2e.lanes.computers.lever_with(api, id, js.obj([("op", js.text("always-on")), ("on", js.yes(false))])))
+
+}
+
+/// Its agent's answer to `text` in `chat`: the phone's earlier messages let
+/// go first, then `text` said and found in `chat` (relayed), then any word
+/// from it after that (it may quote it).
+priv fn answered(s: fragment.e2e.Suite, api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, mut phone: fragment.e2e.lanes.simplex_setup.Phone, contact: i64, text: str, chat: str) -> Vec<str> needs { e2e.All } fails { base.Oops } {
+    phone.drain(os.secs(5))?
+    phone.say(contact, text)?
+    if !(s.eventually(SLOW, { => relayed(api, owner, chat).any({ t => t == text }) })) { fail base.oops("${base.quoted(text)} never landed in $chat") }
+    phone.received(SLOW, { got => got.any({ g => !g.trim().is_empty() && !g.contains("You're linked") }) })?
+}
+
+/// The agent's SimpleX chat its computer made as it linked: its person's
+/// chat labelled `<label>-simplex`.
+priv fn simplex_chat(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, agent: str) -> Option<str> needs { e2e.All } {
+    let label = base.rsplit_once(agent, "--").map_or(agent.clone(), { move pair => let (l, _) = pair; l })
+    seq.filter_map(listed(api, owner), { f => js.at(f, "name").as_str().map({ move x => "$x" }) }).find({ n => (base.rsplit_once(n, "--") is .Some((l, _)) && l == "$label-simplex") })
+}
+
+priv fn listed(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys) -> Vec<std.json.Value> needs { e2e.All } {
+    ((try api.signed(owner, "GET", "/api/fragments", .None)).ok().and_then({ move r => js.array(js.at(r.body, "fragments")) }) ?? std.Default.default())
+}
+
+/// The texts relayed from SimpleX on `chat`, in order.
+priv fn relayed(api: fragment.e2e.api.Api, owner: fragment.nip98.Keys, chat: str) -> Vec<str> needs { e2e.All } {
+    seq.filter_map(fragment.e2e.lanes.jobs.records(api, owner, chat, "chat").filter({ r => js.at(js.at(js.at(r, "body"), "relayed"), "via") == js.text("simplex") }), { r => js.at(js.at(r, "body"), "text").as_str().map({ move x => "$x" }) })
+}

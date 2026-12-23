@@ -1,0 +1,129 @@
+namespace fragment.core.oauth
+
+priv fn reg(v: str) -> Registration fails { Refused } {
+    registration(std.bytes.of_str(v))?
+}
+
+/// The code a registration is refused with.
+priv fn error(v: str) -> str {
+    base.refusal((try reg(v))).error
+}
+
+/// Goal: a registration is a public client's, sent back only to https
+/// or to this computer, named (or named for it), and anything else is
+/// refused with the code RFC 7591 says.
+test "a registration is a public clients sent back only where it may be" {
+    let claude = try reg(r#"{"client_name":"Claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"],"grant_types":["authorization_code","refresh_token"],"token_endpoint_auth_method":"none","scope":"x"}"#)
+    assert claude == .Ok(Registration { name: "Claude", redirect_uris: ["https://claude.ai/api/mcp/auth_callback"] })
+    assert reg(r#"{"redirect_uris":["http://localhost:6274/oauth/callback"]}"#)?.name == UNNAMED // a client that names itself nothing
+    assert std.text.char_count(reg("{\"client_name\":\"${std.text.repeat("x", 99)}\\u0007\",\"redirect_uris\":[\"https://a.example/cb\"]}")?.name) == CLIENT_NAME_MAX_CHARS
+    assert error(r#"{"redirect_uris":["https://a.example/cb"],"token_endpoint_auth_method":"client_secret_basic"}"#) == "invalid_client_metadata"
+    assert error(r#"{"redirect_uris":["https://a.example/cb"],"grant_types":["client_credentials"]}"#) == "invalid_client_metadata"
+    assert error(r#"{"redirect_uris":["https://a.example/cb"],"response_types":["token"]}"#) == "invalid_client_metadata"
+    assert error(r#"{"client_name":"x"}"#) == "invalid_redirect_uri"
+    assert error(r#"{"redirect_uris":[]}"#) == "invalid_redirect_uri"
+    for bad in ["http://evil.example/cb", "https://a.example/cb#x", "https://u:p@a.example/cb", "javascript:alert(1)", "cursor://cb"] {
+        assert error("{\"redirect_uris\":[\"$bad\"]}") == "invalid_redirect_uri" // {bad}
+    }
+    assert error("[1]") == "invalid_client_metadata"
+    assert error("{\"client_name\":\"${std.text.repeat("x", REGISTRATION_MAX_BYTES)}\",\"redirect_uris\":[\"https://a.example/cb\"]}") == "invalid_client_metadata"
+}
+
+/// Goal: a redirect URI asked is one registered, exactly, or to this
+/// computer on another port (RFC 8252); nothing else.
+test "a redirect is one registered or this computers on another port" {
+    let reg = ["https://claude.ai/api/mcp/auth_callback", "http://127.0.0.1:3118/callback"]
+    assert redirect_matches(reg, "https://claude.ai/api/mcp/auth_callback")
+    assert redirect_matches(reg, "http://127.0.0.1:50211/callback") // a desktop client's own port
+    assert !redirect_matches(reg, "https://claude.ai/api/mcp/auth_callback/")
+    assert !redirect_matches(reg, "http://127.0.0.1:50211/other")
+    assert !redirect_matches(reg, "http://localhost:3118/callback") // another host
+    assert !redirect_matches(reg, "https://claude.ai.evil.example/api/mcp/auth_callback")
+}
+
+/// Goal: PKCE is S256's, checked against RFC 7636's own example.
+test "a verifier matches its challenge as rfc 7636 says" {
+    let (verifier, challenge) = ("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+    assert challenge_ok(challenge) && verifier_matches(verifier, challenge)
+    assert !verifier_matches("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXK", challenge)
+    assert !verifier_matches("short", challenge)
+    assert !challenge_ok("E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-c") && !challenge_ok("$challenge=")
+}
+
+priv const CLIENT: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+/// A good request's query, and what is `extra`.
+priv fn q(extra: str) -> str {
+    "client_id=$CLIENT&redirect_uri=https%3A%2F%2Fclaude.ai%2Fcb%3Fx%3D1&response_type=code&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=s1$extra"
+}
+
+priv fn of(q: str) -> Authorize {
+    Authorize.of(forms.pairs(std.bytes.of_str(q)))
+}
+
+/// The code `a` goes back to its client with.
+priv fn refused(a: Authorize) -> str {
+    match (try a.checked("https://finite.example/mcp")) {
+        .Err(.Client(r)) => r.error.clone(),
+        .Err(.Page(why)) => base.broken(why),
+        .Ok(_) => base.broken("it was not refused"),
+    }
+}
+
+/// Goal: an authorization request whose client or redirect URI is no
+/// good is a page; anything else wrong goes back to the client, with
+/// its state and the issuer; a good one asks a code for the platform's
+/// `/mcp`.
+test "an authorization request is refused where rfc 6749 says" {
+    let resource = "https://finite.example/mcp"
+    let good = of(q("&resource=https%3A%2F%2Ffinite.example%2Fmcp"))
+    assert (try good.named()).is_ok() && (try good.checked(resource)).is_ok()
+    assert (try of(q("")).checked(resource)).is_ok() // naming no resource
+    assert ((try of("redirect_uri=https%3A%2F%2Fa.example%2Fcb").named()) is .Err(.Page(_)))
+    assert ((try of("client_id=$CLIENT&redirect_uri=http%3A%2F%2Fevil.example%2Fcb").named()) is .Err(.Page(_)))
+    assert refused(of(q("&resource=https%3A%2F%2Fother.example%2Fmcp"))) == "invalid_target"
+    assert refused(of(q("").replace("S256", "plain"))) == "invalid_request"
+    assert refused(of(q("").replace("response_type=code", "response_type=token"))) == "unsupported_response_type"
+    assert good.back("https://finite.example", .Ok("c0de")) == "https://claude.ai/cb?x=1&code=c0de&state=s1&iss=https%3A%2F%2Ffinite.example"
+    let denied = Refused.new("access_denied", "no")
+    assert good.back("https://finite.example", .Err(denied)) == "https://claude.ai/cb?x=1&error=access_denied&error_description=no&state=s1&iss=https%3A%2F%2Ffinite.example"
+}
+
+priv fn ask(f: str) -> TokenAsk fails { Refused } {
+    token_ask(std.bytes.of_str(f), "https://finite.example/mcp")?
+}
+
+/// The code a token request is refused with.
+priv fn ask_error(f: str) -> str {
+    base.refusal((try ask(f))).error
+}
+
+/// Goal: a token request is a code's, with its verifier and redirect
+/// URI, or a refresh's, each from a client the platform registered;
+/// anything else is refused with RFC 6749's code.
+test "a token request is a codes or a refreshs" {
+    let id = std.text.repeat("b", 64)
+    let code = try ask("grant_type=authorization_code&code=c&code_verifier=v&redirect_uri=https%3A%2F%2Fa.example%2Fcb&client_id=$id&resource=https%3A%2F%2Ffinite.example%2Fmcp")
+    assert code == .Ok(TokenAsk.Code { code: "c", verifier: "v", client_id: id.clone(), redirect_uri: "https://a.example/cb" })
+    assert (try ask("grant_type=refresh_token&refresh_token=r&client_id=$id")) == .Ok(TokenAsk.Refresh { refresh: "r", client_id: id.clone() })
+    assert ask_error("grant_type=refresh_token&refresh_token=r") == "invalid_client"
+    assert ask_error("grant_type=client_credentials&client_id=$id") == "unsupported_grant_type"
+    assert ask_error("grant_type=authorization_code&code=c&client_id=$id&redirect_uri=x") == "invalid_request" // no verifier
+    assert ask_error("grant_type=refresh_token&refresh_token=r&client_id=$id&resource=https%3A%2F%2Fx.example%2Fmcp") == "invalid_target"
+    assert ask_error("grant_type=refresh_token&refresh_token=r&refresh_token=s&client_id=$id") == "invalid_request"
+}
+
+/// Goal: the metadata names the platform as the issuer and the
+/// resource's one authorization server, with codes, S256 and public
+/// clients alone; a 401 says where it is.
+test "the metadata names the platform and its one resource" {
+    let (resource, server) = metadata("https://finite.example")
+    assert resource.resource == "https://finite.example/mcp" && resource.authorization_servers[0] == server.issuer
+    assert server.token_endpoint == "https://finite.example/oauth/token"
+    let json = shape.of(server)
+    assert js.at(json, "code_challenge_methods_supported") == js.list([js.text("S256")])
+    assert js.at(json, "authorization_response_iss_parameter_supported") == shape.of(true)
+    assert challenge("https://finite.example", true) == "Bearer resource_metadata=\"https://finite.example/.well-known/oauth-protected-resource/mcp\", error=\"invalid_token\""
+    let t = shape.of(Tokens.bearer("a", "r"))
+    assert js.at(t, "token_type") == js.text("Bearer") && js.at(t, "expires_in").as_i64() == .Some(3600)
+}

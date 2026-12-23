@@ -1,0 +1,742 @@
+/// The `claude` runtime: Claude Code, the person's own unmodified `claude`,
+/// signed in with their own plan (docs/bridge.md, "The Claude runtime"), on
+/// the coding agents' shared core (`cli`). The bridge drives it over its
+/// stream-json wire, as Anthropic's Agent SDK does (`-p --input-format
+/// stream-json --output-format stream-json`), and never sits between it and
+/// Anthropic: no proxy, no base URL, no key, and no `ANTHROPIC_*` or
+/// `CLAUDE_CODE_*` setting of anyone's reaches it.
+///
+/// - **A session per agent and chat**, and per room of a chat
+///   (`TurnStart::conversation`). Its id is derived from the two and the
+///   chat's `/new` count (`session_id`), so every life names the same
+///   one. A process is started for its first turn, resuming the session
+///   when its transcript is on disk (under `CLAUDE_CONFIG_DIR`, in `/data`,
+///   so a save carries it), and stops once idle. A process that dies leaves
+///   the session to the next turn, which Claude Code itself tells that the
+///   call it cut ended unknown (the spike: durable-agent-runtimes, "The
+///   Claude spike").
+/// - **A turn** is one user message. Its text streams as drafts, each text
+///   block is a reply part, each tool call's result a step with its call's
+///   id, and its `result` its end.
+/// - **No technical approvals** (Paul, 2026-10-14): tools run with
+///   permissions bypassed. `AskUserQuestion` alone still asks its host
+///   (`can_use_tool`): each of its questions is a card, its options and
+///   "Other" in words; the answers go back as the tool's `answers`.
+/// - **Stop** is Claude Code's own interrupt, which stops the running tool
+///   too; never a lone kill (its tools run in process groups of their own,
+///   and would outlive it).
+namespace fragment.bridge.runtime.claude
+
+/// Its owners' commands: a new conversation, and Stop.
+pub const MENU: [fragment.bridge.runtime.MenuItem; 2] = [
+    fragment.bridge.runtime.MenuItem { name: "new", description: "Start a new conversation", args: .None, how: fragment.bridge.runtime.How.Restart, refuse: [] },
+    fragment.bridge.runtime.MenuItem { name: "stop", description: "Stop the current reply", args: .None, how: fragment.bridge.runtime.How.Stop, refuse: [] },
+]
+
+// Its configuration: the coding agents' own (`cli::CliConfig`), its
+// `config_dir` Claude Code's `CLAUDE_CONFIG_DIR` (`config_dir`), its
+// `model` its `--model`, and its `run_as` never root, which Claude Code
+// refuses to bypass permissions as.
+// pub type ClaudeConfig = CliConfig;
+
+pub struct Claude {
+    pub config: fragment.bridge.runtime.cli.CliConfig,
+}
+
+/// The runtime's name, as an agent's `agent.json` names it.
+pub const NAME: str = "claude"
+
+pub fn Claude.memory(me: Claude) -> Option<fragment.bridge.runtime.Memory> {
+    .Some(.Claude { config_dir: me.config.config_dir.clone(), work_dir: me.config.work_dir.clone() })
+}
+
+pub fn Claude.run(move me: Claude, move io: fragment.bridge.runtime.RuntimeIo) needs { bridge.All } fails { fragment.bridge.runtime.RuntimeError } {
+    let Claude { config } = move me
+    fragment.bridge.runtime.cli.run(.Claude, move config, move io)?
+}
+
+/// A session's id: a UUID (version 4's layout) of the agent, its chat and
+/// the chat's `/new` count, so every life of the bridge names the same one.
+pub fn session_id(agent: str, chat: str, generation: u64) -> str {
+    let d = std.crypto.sha256(std.bytes.of_str("fragment claude session\0$agent\0$chat\0$generation"))
+    let b = d[..16].to_vec()
+    b[6] = (b[6] & 0x0f) | 0x40
+    b[8] = (b[8] & 0x3f) | 0x80
+    let h = fragment.bridge.records.hex(b)
+    "${h[..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..]}"
+}
+
+/// The person's `CLAUDE_CONFIG_DIR` in their home (`ClaudeConfig::config_dir`).
+pub fn config_dir(home: str) -> str {
+    paths.join(home, ".claude")
+}
+
+/// Claude Code's auto memory for an agent: `memory/` in its project
+/// directory (`project`; its `MEMORY.md` index and a file a topic), when
+/// no setting moves it and its working directory is no git repo's
+/// subfolder (an agent's is its own). The boot syncs it with its agent
+/// fragment (hermes-boot's sync.rs, FIN-542); the bridge's marker of what
+/// the runtime last took (`fragment-seen`, beside it) is not synced, so a
+/// memory restored on a new disk still has the chat told again.
+pub fn memory_dir(config_dir: str, cwd: str) -> str {
+    paths.join(project(config_dir, cwd), "memory")
+}
+
+/// Where Claude Code keeps a session's transcript, in its project's
+/// directory (`project`).
+pub fn transcript(config_dir: str, cwd: str, id: str) -> str {
+    paths.join(project(config_dir, cwd), "$id.jsonl")
+}
+
+/// Claude Code's project directory for a working directory, where an
+/// agent's transcripts are (its memory of its chats: `Runtime::memory`):
+/// the working directory with every character but letters and digits a
+/// `-` (Claude Code's sessions docs; ours are well under its 200).
+pub fn project(config_dir: str, cwd: str) -> str {
+    let project = base.map_chars(cwd, { c => if c < 0x80 && std.text.is_alphanumeric(c) { c } else { std.text.Char('-') } })
+    assert project.len() <= 200 // a working directory Claude Code names whole: {project}
+    paths.join(paths.join(config_dir, "projects"), project)
+}
+
+// Claude Code's stream-json wire (`cli.Wire.Claude`): what it keeps of a
+// process is all `cli.Proc`'s, so it has no part of `cli.Wired`.
+
+pub fn words() -> fragment.bridge.runtime.cli.Words {
+    fragment.bridge.runtime.cli.Words {
+        product: "Claude Code",
+        conversations: "Claude",
+        config_env: .Some("CLAUDE_CONFIG_DIR"),
+        not_installed: NOT_INSTALLED,
+        install_ask: INSTALL_ASK,
+        installed_ready: INSTALLED_READY,
+        not_now: NOT_NOW,
+        maker: "Anthropic",
+        signed_in: "Signed in to Claude",
+    }
+}
+
+/// Its id of the chat's count, resumed when its transcript is on disk.
+pub fn session(cfg: fragment.bridge.runtime.cli.CliConfig, cwd: str, agent: str, chat: str, generation: u64) -> (str, bool) needs { bridge.All } {
+    let id = session_id(agent, chat, generation)
+    let resume = files.is_file(transcript(cfg.config_dir, cwd, id))
+    (id, resume)
+}
+
+pub fn args(_cfg: fragment.bridge.runtime.cli.CliConfig, id: str, resume: bool, flags: fragment.bridge.runtime.ClaudeSettings) -> Vec<str> {
+    let a: Vec<str> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+    a.append_cloned(["--permission-mode", "bypassPermissions", "--allow-dangerously-skip-permissions", "--permission-prompt-tool", "stdio"])
+    // A session setting, so the person's settings on disk stay theirs.
+    // Only built-in file edits run it. The hook reads the event on stdin.
+    a.push("--settings")
+    a.push(js.raw_of(js.obj([
+        ("hooks", js.obj([
+            ("PostToolUse", js.list([js.obj([
+                ("matcher", js.text("^(Write|Edit|MultiEdit|NotebookEdit)$")),
+                ("hooks", js.list([js.obj([
+                    ("type", js.text("command")),
+                    ("command", js.text("/opt/hermes/.venv/bin/python -I -S /opt/hermes/plugins/fragment-checkout/__init__.py")),
+                ])])),
+            ])])),
+        ])),
+    ])))
+    if flags.model is .Some(m) {
+        a.append_cloned(["--model", m.clone()])
+    }
+    if flags.effort is .Some(e) {
+        a.append_cloned(["--effort", e.clone()])
+    }
+    a.push(if resume { "--resume" } else { "--session-id" })
+    a.push(id.clone())
+    a
+}
+
+pub fn tell(mut p: fragment.bridge.runtime.cli.Proc, message: str) needs { bridge.All } fails { os.Error } {
+    fragment.bridge.runtime.cli.write(p.stdin, user_message(message))?
+}
+
+/// One line of its output, for its running turn if any (`t` holds one, or
+/// none).
+pub fn on_line(mut t: Vec<fragment.bridge.runtime.cli.Turn>, v: std.json.Value, mut p: fragment.bridge.runtime.cli.Proc, events: chan.Queue<fragment.bridge.runtime.Event>) -> bool needs { bridge.All } {
+    if js.word(v, "type") == "system" && js.word(v, "subtype") == "init" {
+        p.started = true
+        if !t.is_empty() {
+            t[0].message = .None
+        }
+    }
+    if t.is_empty() { false } else { turns_line(mut t[0], v, mut p, events) }
+}
+
+pub fn interrupt(mut p: fragment.bridge.runtime.cli.Proc, n: u64) needs { bridge.All } {
+    let _ = try fragment.bridge.runtime.cli.write(p.stdin, interrupt_line(n))
+}
+
+pub fn drained(v: std.json.Value) -> bool {
+    js.word(v, "type") == "result"
+}
+
+priv fn user_message(text: str) -> std.json.Value {
+    js.obj([
+        ("type", js.text("user")),
+        ("message", js.obj([("role", js.text("user")), ("content", js.of(text))])),
+        ("parent_tool_use_id", .Null),
+    ])
+}
+
+/// The variables of the bridge's own environment `claude` never gets: any
+/// that would change whom it signs in as, where it calls, or what it does
+/// (the person's own plan, unmodified), and the bridge's.
+pub fn withheld(name: str) -> bool {
+    name.starts_with("ANTHROPIC_") || name.starts_with("CLAUDE_CODE_") || name.starts_with("BRIDGE_") || (name is "CLAUDECODE" | "CLAUDE_CONFIG_DIR" | "MCP_TOOL_TIMEOUT")
+}
+
+/// What a turn of an agent says when its computer has no Claude Code: what
+/// its person does about it, in a terminal of the computer.
+pub const NOT_INSTALLED: str = "Claude Code isn't installed on this computer yet. Install it in a terminal on one of your agents' desktops, then sign in there with `claude auth login`"
+
+/// Anthropic's own installer, as its setup page gives it (Paul, FIN-233:
+/// the person installs it; this runs only when they press Install).
+pub const INSTALLER: str = "curl -fsSL https://claude.ai/install.sh | bash"
+
+/// The words of the card a turn asks with when Claude Code is not installed
+/// (`cli::INSTALL_CARD`).
+pub const INSTALL_ASK: str = "Claude Code isn't installed on your computer yet. Install it? It's Anthropic's own installer, and takes about a minute."
+
+/// A late Install's reply when its card's turn was asked nothing in words
+/// (a file alone, a routine): installed, it asks what to do.
+pub const INSTALLED_READY: str = "Claude Code is installed. What would you like me to do?"
+
+/// The turn's reply when its person says not now (or lets the card expire).
+pub const NOT_NOW: str = "Okay, not now. Ask me anything when you'd like to install Claude Code."
+
+/// The sign-in's cards (FIN-353, Paul: "inside the card"): each try's id on
+/// the turn (`sign-in-<n>`), and its one option, its code, answered on the
+/// computer alone (`PromptOption::computer`: docs/bridge.md, "An answer for
+/// the computer"), never in a record.
+pub const SIGN_IN_CARD: str = "sign-in"
+pub const SIGN_IN_OPTION: str = "code"
+/// A sign-in takes at most this many codes before it gives up.
+pub const SIGN_IN_TRIES_MAX: u32 = 3
+/// `claude auth login` says its URL, and answers a code, within this long.
+pub const SIGN_IN_SAYS_MS: u64 = 30_000
+/// A sign-in's card left unanswered (it expired) ends its turn so.
+pub const SIGN_IN_ENDED: str = "The sign-in wasn't finished. Send a message when you're ready to sign in."
+/// A sign-in whose codes all failed ends its turn so.
+pub const SIGN_IN_GAVE_UP: str = "That code didn't work three times. Send a message to sign in again."
+
+/// What a sign-in's card says: Anthropic's sign-in (`url`, as its `claude
+/// auth login` said it) to open in its person's own browser, and the code
+/// to paste back; again, after a code that did not work.
+pub fn sign_in_ask(url: str, again: bool) -> str {
+    let first = if again { "That code didn't work. Copy the whole code and try again." } else { "Claude Code needs you to sign in to your Claude account." }
+    "$first [Open the sign-in]($url) in your own browser, then paste the code it shows you here."
+}
+
+/// Whether Claude Code is signed in: `claude auth status`, as its person.
+pub fn signed_in(wire: fragment.bridge.runtime.cli.Wire, cfg: fragment.bridge.runtime.cli.CliConfig) -> bool needs { bridge.All } {
+    let c = fragment.bridge.runtime.cli.as_person(wire, cfg, cfg.bin).args(["auth", "status"])
+    fragment.bridge.runtime.cli.ends_well(c, os.ms(SIGN_IN_SAYS_MS))
+}
+
+/// What a sign-in's `claude auth login` said on one of its streams (its
+/// first `SAID_MAX_BYTES`), and whether that stream ended.
+@derive(Default)
+priv struct Said {
+    bytes: Vec<u8>,
+    ended: bool,
+}
+
+priv const SAID_MAX_BYTES: u64 = 64 * 1024
+
+/// A piece of what the login said (`(stream, bytes)`; none once that
+/// stream ended), kept in `said`. False once both streams ended.
+priv fn heard(mut said: [Said; 2], piece: Option<(u64, Option<Vec<u8>>)>) -> bool {
+    match piece {
+        .Some((i, .Some(bytes))) => {
+            let room = SAID_MAX_BYTES.saturating_sub(said[i].bytes.len())
+            said[i].bytes.append_cloned(bytes[..std.num.min(bytes.len(), room)].to_vec())
+            true
+        }
+        .Some((i, .None)) => {
+            said[i].ended = true
+            true
+        }
+        .None => false,
+    }
+}
+
+/// The sign-in URL one stream said (`said`), once it said all of it: from
+/// `https://` to the whitespace after it, or to the stream's end (`ended`).
+/// A pipe's reads are not its lines (Alex on #920): a URL its bytes so far
+/// end inside is not whole yet.
+priv fn sign_in_url(said: [u8], ended: bool) -> Option<str> {
+    let text = std.text.from_utf8_lossy(said)
+    let at = (try text.find("https://")).ok()?
+    let rest = text[at..]
+    match base.find_where(rest, { c => std.text.is_whitespace(c) }) {
+        .Some(end) => .Some(rest[..end].clone()),
+        .None => if ended { .Some(rest.clone()) } else { .None },
+    }
+}
+
+/// What came of a code.
+priv enum Came {
+    SignedIn,
+    Invalid,
+    Failed(str),
+}
+
+/// A `claude auth login` as it runs: what it says on each stream, as it
+/// reads (its prompt ends no line).
+priv struct Login {
+    kid: child.Child,
+    stdin: Vec<child.Pipe>,
+    /// Its streams still open, each by its place in `said`.
+    from: Vec<(u64, child.Pipe)>,
+    said: [Said; 2],
+    ended: bool,
+}
+
+priv fn Login.of(move kid: child.Child) -> Login {
+    let stdin = Vec.new_linear<child.Pipe>()
+    match move kid.take_stdin() {
+        .Some(p) => stdin.push_linear(move p),
+        .None => {}
+    }
+    let from = Vec.new_linear<(u64, child.Pipe)>()
+    match move kid.take_stdout() {
+        .Some(p) => from.push_linear((0u64, move p)),
+        .None => {}
+    }
+    match move kid.take_stderr() {
+        .Some(p) => from.push_linear((1u64, move p)),
+        .None => {}
+    }
+    Login { kid: move kid, stdin: move stdin, from: move from, said: [Said.default(), Said.default()], ended: false }
+}
+
+/// The next piece of what it said (`heard`'s), in a `select`: `.Some(.None)`
+/// once both its streams ended.
+priv fn Login.piece(mut me: Login, mut w: task.Wait) -> Option<Option<(u64, Option<Vec<u8>>)>> needs { bridge.All } {
+    if me.from.len_linear() == 0 {
+        return .Some(.None)
+    }
+    for i in 0..me.from.len_linear() {
+        let buf = [0u8; 1024]
+        let at = me.from[i].0
+        match me.from[i].1.poll_read(mut w, mut buf) {
+            .None => {}
+            .Some(.Ok(n)) if n > 0 => return .Some(.Some((at, .Some(buf[..n].to_vec())))),
+            .Some(_) => {
+                match move (try me.from.swap_remove(i)) {
+                    .Ok(p) => {
+                        let (_, pipe) = move p
+                        pipe.close()
+                    }
+                    .Err(_) => {}
+                }
+                return .Some(.Some((at, .None)))
+            }
+        }
+    }
+    .None
+}
+
+/// Its process group killed, unless it ended.
+priv fn Login.let_down(move me: Login) needs { bridge.All } {
+    let Login { kid, stdin, from, ended, .. } = move me
+    Vec.drain_with(move stdin, { move p => p.close() })
+    Vec.drain_with(move from, { move p =>
+        let (_, pipe) = move p
+        pipe.close()
+    })
+    fragment.bridge.runtime.cli.let_down(move kid, ended, true)
+}
+
+/// What a wait on the login came to.
+priv enum Turned {
+    Cut(fragment.bridge.runtime.cli.SignIn),
+    Piece(Option<(u64, Option<Vec<u8>>)>),
+    Exited(proc.Status),
+    Late,
+}
+
+/// Its URL, once it said all of it: none when it said none in time.
+priv fn Login.url(mut me: Login, turn: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>) -> Option<str> needs { bridge.All } fails { fragment.bridge.runtime.cli.SignIn } {
+    let deadline = clock.after(os.ms(SIGN_IN_SAYS_MS))
+    // bounded by `SIGN_IN_SAYS_MS`: one piece of its output per pass
+    loop {
+        for s in me.said {
+            if sign_in_url(s.bytes, s.ended) is .Some(url) {
+                return .Some(url)
+            }
+        }
+        let came = task.select<Turned>({ mut w =>
+            if fragment.bridge.runtime.cli.cut_of(turn, rx, w) is .Some(cut) {
+                .Some(.Cut(cut))
+            } else if me.piece(mut w) is .Some(piece) {
+                .Some(.Piece(piece))
+            } else if w.at(deadline) {
+                .Some(.Late)
+            } else {
+                .None
+            }
+        }) ?? .Cut(.LetGo)
+        match came {
+            .Cut(cut) => fail cut,
+            .Piece(piece) => if !heard(mut me.said, piece) { return .None },
+            _ => return .None,
+        }
+    }
+}
+
+/// What came of a code: it exits (signed in once `claude auth status`
+/// says so), or calls the code invalid.
+priv fn Login.came(mut me: Login, wire: fragment.bridge.runtime.cli.Wire, cfg: fragment.bridge.runtime.cli.CliConfig, turn: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>) -> Came needs { bridge.All } fails { fragment.bridge.runtime.cli.SignIn } {
+    let deadline = clock.after(os.ms(SIGN_IN_SAYS_MS))
+    let saying = true
+    // bounded by `SIGN_IN_SAYS_MS`: one piece of its output per pass
+    loop {
+        let came = task.select<Turned>({ mut w =>
+            if fragment.bridge.runtime.cli.cut_of(turn, rx, w) is .Some(cut) {
+                return .Some(.Cut(cut))
+            }
+            if saying {
+                if me.piece(mut w) is .Some(piece) {
+                    return .Some(.Piece(piece))
+                }
+            }
+            if me.kid.poll(mut w) is .Some(status) {
+                .Some(.Exited(status))
+            } else if w.at(deadline) {
+                .Some(.Late)
+            } else {
+                .None
+            }
+        }) ?? .Cut(.LetGo)
+        match came {
+            .Cut(cut) => fail cut,
+            .Exited(status) => {
+                me.ended = true
+                if status.success() && fragment.bridge.runtime.cli.uncut<bool>(turn, rx, { => signed_in(wire, cfg) })? {
+                    return .SignedIn
+                }
+                let text = "${std.text.from_utf8_lossy(me.said[0].bytes)}\n${std.text.from_utf8_lossy(me.said[1].bytes)}"
+                let lines = seq.filter_map(text.lines(), { l => Option.Some(base.trim(l)).filter({ l => !l.is_empty() }) })
+                return .Failed(fragment.bridge.records.cut(seq.last(lines) ?? "it ended", 300))
+            }
+            .Piece(piece) => {
+                saying = heard(mut me.said, piece)
+                if me.said.any({ s => std.text.from_utf8_lossy(s.bytes).contains("Invalid code") }) {
+                    return .Invalid
+                }
+            }
+            .Late => return .Failed("it didn't answer the code"),
+        }
+    }
+}
+
+priv fn didnt(why: str) -> fragment.bridge.runtime.cli.SignIn {
+    .Ended(.Error("Claude Code didn't sign in: $why"))
+}
+
+/// Its person signs Claude Code in from the turn's card (Paul, FIN-353):
+/// `claude auth login`, with no display (so it opens no browser here), says
+/// Anthropic's sign-in URL, which the card links for its person's own
+/// browser on any device; the code that page shows them goes back on the
+/// card, to this computer alone (`SIGN_IN_OPTION`), and to the login's
+/// input. Signed in once it exits and `claude auth status` says so; a code
+/// it calls invalid is asked again, at most `SIGN_IN_TRIES_MAX` times. Its
+/// verifier never leaves the login (PKCE); the code is never logged or
+/// kept. A Stop, a let-go or the card's expiry, at any point (`cut_of`),
+/// ends it, its process group killed; a restart ends it too (its next
+/// message signs in anew).
+pub fn sign_in(wire: fragment.bridge.runtime.cli.Wire, cfg: fragment.bridge.runtime.cli.CliConfig, turn: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>, events: chan.Queue<fragment.bridge.runtime.Event>) -> fragment.bridge.runtime.cli.SignIn needs { bridge.All } {
+    let c = fragment.bridge.runtime.cli.as_person(wire, cfg, cfg.bin)
+    c = c.args(["auth", "login"]).env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY").env_remove("BROWSER")
+    let kid = match move (try child.start(c, child.How { stdin: true, stdout: true, stderr: true, group: true })) {
+        .Ok(kid) => move kid,
+        .Err(e) => return didnt("$e"),
+    }
+    let login = Login.of(move kid)
+    let came = match (try login.signs_in(wire, cfg, turn, rx, events)) {
+        .Ok(came) => came,
+        .Err(cut) => cut,
+    }
+    login.let_down()
+    came
+}
+
+priv fn Login.signs_in(mut me: Login, wire: fragment.bridge.runtime.cli.Wire, cfg: fragment.bridge.runtime.cli.CliConfig, turn: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>, events: chan.Queue<fragment.bridge.runtime.Event>) -> fragment.bridge.runtime.cli.SignIn needs { bridge.All } fails { fragment.bridge.runtime.cli.SignIn } {
+    let .Some(url) = me.url(turn, rx)? else { return didnt("it said no sign-in to open") }
+    fragment.bridge.log.event("claude.sign_in", js.obj([("turn", js.of(turn))]))
+    for attempt in 1u32..=SIGN_IN_TRIES_MAX {
+        let prompt = "$SIGN_IN_CARD-$attempt"
+        let options: Vec<fragment.bridge.records.PromptOption> = [fragment.bridge.records.PromptOption { id: SIGN_IN_OPTION, label: "Paste the code", style: .None, words: true, computer: true }]
+        let _ = events.send(.Prompt { turn: turn.clone(), prompt: prompt.clone(), text: sign_in_ask(url, attempt > 1), options, ttl_ms: .None })
+        // its person's code, from their computer (or a Stop, a let-go, the
+        // card's expiry)
+        let code = the_code(turn, prompt, rx)?
+        me.said[0].bytes.clear()
+        me.said[1].bytes.clear()
+        if (try me.stdin[0].write_all(std.bytes.of_str("${base.trim(code)}\n"))).is_err() {
+            return didnt("it stopped before the code")
+        }
+        match me.came(wire, cfg, turn, rx)? {
+            .SignedIn => {
+                fragment.bridge.log.event("claude.signed_in", js.obj([("turn", js.of(turn))]))
+                return .Done
+            }
+            .Invalid => fragment.bridge.log.event("claude.sign_in_invalid", js.obj([("turn", js.of(turn)), ("attempt", js.of(attempt))])),
+            .Failed(why) => return didnt(why),
+        }
+    }
+    .Ended(.Error(SIGN_IN_GAVE_UP))
+}
+
+/// The answer to the card `prompt`, once it comes; else how the turn ends.
+priv fn the_code(turn: str, prompt: str, rx: chan.Queue<fragment.bridge.runtime.cli.ToSession>) -> str needs { bridge.All } fails { fragment.bridge.runtime.cli.SignIn } {
+    loop {
+        match rx.recv() {
+            .Some(.Answer { turn: t, prompt: p, option, words, .. }) if t == turn && p == prompt => {
+                if option == .Some(SIGN_IN_OPTION) && words is .Some(code) {
+                    return code
+                }
+                fail .Ended(.Error(SIGN_IN_ENDED))
+            }
+            .Some(.Stop(t)) if t == turn => fail .Ended(.Stopped),
+            .Some(.Forget(t)) if t == turn => fail .LetGo,
+            .None => fail .LetGo,
+            .Some(_) => {}
+        }
+    }
+}
+
+/// The agent's `AGENTS.md`: who it is, and the `fragment` CLI that acts as
+/// it (Paul, FIN-233: one in the Claude agent's folder). The CLI's own
+/// guide is the one source of what it does (`fragment skill`).
+pub fn agents_md(agent: fragment.bridge.runtime.Agent) -> str {
+    "# This computer\n\nYou are ${agent.name}, an agent fragment (`${agent.fragment}`) on its owner's computer, working for `${agent.owner}`. Each chat you are in is a fragment; what you write in your turn is your reply there.\n\nThe `fragment` CLI acts as you here: the computer signs each request as you, so it needs no login or keys, and it acts for your owner where they may. Run `fragment skill` for its guide: making, deploying and sharing apps, reading and writing fragments, routines, and search.\n\nWho you are and your job, which your owner edits too: @SOUL.md\n\nYour computer writes this file again when it changes. Keep your own notes in `CLAUDE.md` or your memory. Your agent fragment keeps them and `SOUL.md`, so they outlast this computer.\n"
+}
+
+/// What `CLAUDE.md` holds when the agent has none: `AGENTS.md`, read by any
+/// Claude Code (one alone reads `AGENTS.md` only without a `CLAUDE.md`, and
+/// only from v2.1.277). An agent's own `CLAUDE.md` is never written over.
+pub const CLAUDE_MD: str = "@AGENTS.md\n"
+
+/// The agent's working directory, made ready for its `claude`: its own
+/// (`run_as`'s), with its `AGENTS.md` as it is now and a `CLAUDE.md` that
+/// reads it if it has none.
+pub fn prepare(cwd: str, agent: fragment.bridge.runtime.Agent, run_as: Option<(u32, u32)>) needs { bridge.All } fails { os.Error } {
+    files.create_dir_all(cwd)?
+    if run_as is .Some(who) {
+        files.chown(cwd, who.0, who.1)?
+    }
+    fragment.bridge.runtime.cli.keep(paths.join(cwd, "AGENTS.md"), agents_md(agent), run_as)?
+    let claude = paths.join(cwd, "CLAUDE.md")
+    if !files.exists(claude) {
+        files.write_text(claude, CLAUDE_MD)?
+        if run_as is .Some(who) {
+            files.chown(claude, who.0, who.1)?
+        }
+    }
+}
+
+/// What an agent's sessions start with: its own model (`agent.json`'s
+/// `claude.model`), else the runtime's (`BRIDGE_CLAUDE_MODEL`), else
+/// none (the account's default); its own effort, else none (Claude Code's).
+pub fn flags(cfg: fragment.bridge.runtime.cli.CliConfig, agent: fragment.bridge.runtime.Agent) -> fragment.bridge.runtime.ClaudeSettings {
+    fragment.bridge.runtime.ClaudeSettings { model: base.either(agent.claude.model.clone(), cfg.model.clone()), effort: agent.claude.effort.clone() }
+}
+
+/// Claude Code's interrupt, the `n`th this session asked for.
+priv fn interrupt_line(n: u64) -> std.json.Value {
+    js.obj([
+        ("type", js.text("control_request")),
+        ("request_id", js.text("stop-$n")),
+        ("request", js.obj([("subtype", js.text("interrupt"))])),
+    ])
+}
+
+/// One line of `claude`'s output, for its running turn: what it means to
+/// the bridge, sent; true once the turn ended.
+priv fn turns_line(mut t: fragment.bridge.runtime.cli.Turn, v: std.json.Value, mut p: fragment.bridge.runtime.cli.Proc, events: chan.Queue<fragment.bridge.runtime.Event>) -> bool needs { bridge.All } {
+    // a subagent's own stream is its tool call's, never the turn's words
+    let top = js.at(v, "parent_tool_use_id") is .Null
+    match js.word(v, "type") {
+        "stream_event" if top => {
+            if drafted(mut t, js.at(v, "event"), clock.now()) is .Some(text) {
+                let _ = events.send(.Draft { turn: t.id.clone(), text })
+            }
+        }
+        "assistant" if top => {
+            let message = js.at(v, "message")
+            for b in js.items(js.at(message, "content")) {
+                match js.word(b, "type") {
+                    "text" => {
+                        let text = js.word(b, "text")
+                        t.draft.clear()
+                        t.draft_due = false
+                        if !base.trim(text).is_empty() {
+                            let _ = events.send(.Reply { turn: t.id.clone(), part: t.part, text })
+                            t.part += 1
+                        }
+                    }
+                    "tool_use" => called(mut t, js.word(message, "id"), b, events),
+                    _ => {}
+                }
+            }
+        }
+        "user" if top => {
+            for b in js.items(js.at(js.at(v, "message"), "content")) {
+                if js.word(b, "type") == "tool_result" {
+                    result_of(mut t, b, events)
+                }
+            }
+        }
+        "control_request" => asks(mut t, v, p, events),
+        "result" => {
+            let outcome: fragment.bridge.records.Outcome = if t.stopping {
+                .Stopped
+            } else if js.word(v, "subtype") == "success" && !js.is_true(v, "is_error") {
+                .Idle
+            } else {
+                .Error(error_of(v))
+            }
+            let _ = events.send(.End { turn: t.id.clone(), outcome })
+            return true
+        }
+        _ => {}
+    }
+    false
+}
+
+/// A tool call Claude Code says (`tool_use`) in its response `response`.
+priv fn called(mut t: fragment.bridge.runtime.cli.Turn, response: str, b: std.json.Value, events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    let id = js.word(b, "id")
+    if t.calls.contains(id) {
+        return // said again: one call
+    }
+    let name = js.word(b, "name")
+    let position = fragment.bridge.runtime.cli.place(mut t.said, response)
+    // its intent (`turn.call`), as Claude Code says it,
+    // before its result: the line comes before the tool
+    // runs, though the tool may start before the bridge
+    // reads it (docs/bridge.md). A question is its card.
+    // what it shows is kept, not its input (a Write's is the whole file)
+    let (args, category) = shown(name, js.at(b, "input"))
+    if name != "AskUserQuestion" && fragment.bridge.records.valid_post_id(response) && fragment.bridge.records.valid_post_id(id) {
+        let call = fragment.bridge.records.Call { response: response.clone(), position, tool_call_id: id.clone(), tool: name.clone(), args: args.clone(), category }
+        let _ = events.send(.Called { turn: t.id.clone(), call })
+    }
+    let _ = t.calls.insert(id, (name, (args, category), clock.now(), response.clone()))
+}
+
+/// A tool call's result (`tool_result`): its step, unless it was a question.
+priv fn result_of(mut t: fragment.bridge.runtime.cli.Turn, b: std.json.Value, events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    let id = js.word(b, "tool_use_id")
+    let .Some(call) = t.calls.remove(id) else { return }
+    let (name, (args, category), at, response) = call
+    if name == "AskUserQuestion" {
+        return
+    }
+    let failed = js.is_true(b, "is_error")
+    let status: fragment.bridge.records.ToolStatus = if failed && t.stopping { .Cancelled } else if failed { .Failed } else { .Completed }
+    let duration_ms = clock.now().saturating_sub(at) / 1_000_000
+    let response = if fragment.bridge.records.valid_post_id(response) { Option.Some(response) } else { Option<str>.None }
+    let evidence = fragment.bridge.records.ToolEvidence { tool_call_id: id, status, duration_ms, response }
+    let step = fragment.bridge.records.Step { tool: name, args, ok: !failed, excerpt: "", category, evidence: .Some(evidence) }
+    let _ = events.send(.Step { turn: t.id.clone(), step })
+}
+
+/// What Claude Code asks its host (`control_request`): a question for its
+/// person is a card, anything else is refused.
+priv fn asks(mut t: fragment.bridge.runtime.cli.Turn, v: std.json.Value, p: fragment.bridge.runtime.cli.Proc, events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    let r = js.at(v, "request")
+    let request = js.word(v, "request_id")
+    if js.word(r, "subtype") == "can_use_tool" && js.word(r, "tool_name") == "AskUserQuestion" {
+        ask(mut t, request, r, events)
+    } else if js.word(r, "subtype") == "can_use_tool" {
+        // nothing else asks a person here (no technical approvals)
+        respond(p, request, js.obj([("behavior", js.text("deny")), ("message", js.text("Not available here.")), ("toolUseID", js.at(r, "tool_use_id"))]))
+    } else {
+        let _ = try fragment.bridge.runtime.cli.write(p.stdin, js.obj([
+            ("type", js.text("control_response")),
+            ("response", js.obj([("subtype", js.text("error")), ("request_id", js.text(request)), ("error", js.text("not supported"))])),
+        ]))
+    }
+}
+
+/// The answer to its request `request`: `response`.
+priv fn respond(p: fragment.bridge.runtime.cli.Proc, request: str, response: std.json.Value) needs { bridge.All } {
+    let _ = try fragment.bridge.runtime.cli.write(p.stdin, js.obj([
+        ("type", js.text("control_response")),
+        ("response", js.obj([("subtype", js.text("success")), ("request_id", js.text(request)), ("response", response.clone())])),
+    ]))
+}
+
+/// A streamed event of the model's answer: a text block's start clears the
+/// draft, and each piece of its text grows it. The draft so far, to show,
+/// at most once a `DRAFT_INTERVAL_MS` (the driver's pace of drafts): the
+/// words between are said when it is out (`cli.draft_due`), not copied each.
+priv fn drafted(mut t: fragment.bridge.runtime.cli.Turn, e: std.json.Value, now: u64) -> Option<str> {
+    if js.word(e, "type") == "content_block_start" && js.word(js.at(e, "content_block"), "type") == "text" {
+        t.draft.clear()
+        t.draft_due = false
+    }
+    if js.word(e, "type") == "content_block_delta" && js.word(js.at(e, "delta"), "type") == "text_delta" {
+        t.draft.push(js.word(js.at(e, "delta"), "text"))
+        t.draft_due = true
+        return fragment.bridge.runtime.cli.due_draft(mut t, now)
+    }
+    .None
+}
+
+/// What a failed turn's `result` says, in a person's words where it has
+/// some (a plan's limit, a sign-in needed), else its kind.
+priv fn error_of(v: std.json.Value) -> str {
+    let said = base.trim(js.word(v, "result"))
+    if !said.is_empty() {
+        return fragment.bridge.records.cut(said, 300)
+    }
+    "Claude Code ended the turn: ${js.at(v, "subtype").as_str() ?? "an error"}"
+}
+
+/// A tool call as a step shows it: what it was called with, and what kind
+/// of step it is.
+priv fn shown(name: str, input: std.json.Value) -> (str, fragment.bridge.records.Category) {
+    match name {
+        "Bash" => (js.word(input, "command"), .Shell),
+        "Read" | "NotebookRead" => (js.word(input, "file_path"), .Read),
+        "Glob" | "Grep" => (js.word(input, "pattern"), .Read),
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => (js.word(input, "file_path"), .Write),
+        "WebSearch" => (js.word(input, "query"), .Web),
+        "WebFetch" => (js.word(input, "url"), .Web),
+        "Task" | "Agent" => (js.word(input, "description"), .Delegate),
+        _ => (fragment.bridge.records.cut(js.raw_of(input), 140), .Other),
+    }
+}
+
+/// `AskUserQuestion` asks: each of its questions a card (by its call's id
+/// and its place, so a deferred call asked again is the same card), its
+/// options, and "Other" in words.
+priv fn ask(mut t: fragment.bridge.runtime.cli.Turn, request: str, r: std.json.Value, events: chan.Queue<fragment.bridge.runtime.Event>) needs { bridge.All } {
+    let input = js.at(r, "input")
+    let questions = js.items(js.at(input, "questions"))
+    fragment.bridge.runtime.cli.ask_cards(mut t, request, js.word(r, "tool_use_id"), input, questions, events)
+}
+
+/// A card's answer (none: it expired): once every question of its call is
+/// answered, the call goes on with them; one unanswered refuses it, saying
+/// no one answered.
+pub fn answer(mut t: fragment.bridge.runtime.cli.Turn, mut p: fragment.bridge.runtime.cli.Proc, prompt: str, option: Option<str>, words: Option<str>) needs { bridge.All } {
+    match fragment.bridge.runtime.cli.answered(mut t, prompt, option, words) {
+        .None => {}
+        .Some(.Err(a)) => respond(p, a.request, js.obj([("behavior", js.text("deny")), ("message", js.text("No one answered in time.")), ("toolUseID", js.text(a.tool_use_id))])),
+        .Some(.Ok(a)) => {
+            let answers: Vec<(str, std.json.Value)> = a.cards.map({ c => (c.1.clone(), js.text(base.must(c.3.clone(), "all answered"))) })
+            let input = a.input.clone()
+            js.put(mut input, "answers", js.obj(answers))
+            respond(p, a.request, js.obj([("behavior", js.text("allow")), ("updatedInput", input), ("toolUseID", js.text(a.tool_use_id))]))
+        }
+    }
+}

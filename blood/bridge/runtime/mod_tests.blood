@@ -1,0 +1,156 @@
+namespace fragment.bridge.runtime
+
+pub fn file(name: str, at: str) -> LocalFile {
+    LocalFile { path: at.clone(), media_type: "image/png", name: name.clone(), size: 1, pin: std.Default.default() }
+}
+
+priv fn of(j: str) -> ClaudeSettings {
+    ClaudeSettings.of(.Some(std.bytes.of_str(j)))
+}
+
+/// Goal: an agent's runtime is its `agent.json`'s `runtime`. Absent (no
+/// file, no field, `null`, a file that is not JSON): it names none, and
+/// runs the default. Anything else is kept as its name, cut to 64 bytes,
+/// so a value that is no runtime's is refused, never run as the default.
+test "an agents runtime is what its agent json names" {
+    assert named(.None) == .None
+    assert named(.Some(b"{\"tier\":\"cheap\"}")) == .None
+    assert named(.Some(b"{\"runtime\":null}")) == .None
+    assert named(.Some(b"not json")) == .None
+    assert named(.Some(b"{\"runtime\":\"claude\"}")) == .Some("claude")
+    assert named(.Some(b"{\"runtime\":7}")) == .Some("7")
+    let long = "{\"runtime\":\"${std.text.repeat("x", 100)}\"}"
+    assert named(.Some(std.bytes.of_str(long))).map({ move n => n.len() }) == .Some(64)
+    // what it asks of Claude Code: its own names, else Claude Code's own
+
+    assert of(r#"{"runtime":"claude","claude":{"model":"sonnet","effort":"high"}}"#) == ClaudeSettings { model: .Some("sonnet"), effort: .Some("high") }
+    assert of(r#"{"claude":{"model":"claude-haiku-5-5"}}"#).model == .Some("claude-haiku-5-5")
+    assert of(r#"{"claude":{"model":"sonnet[1m]"}}"#).model == .Some("sonnet[1m]")
+    for e in CLAUDE_EFFORTS {
+        assert of("{\"claude\":{\"effort\":\"$e\"}}").effort == .Some(e.clone())
+    }
+    assert ClaudeSettings.of(.None).is_default() && of("not json").is_default() && of(r#"{"tier":"cheap","model":"x"}"#).is_default() // none: Claude Code's own
+    // invalid: a flag, a space, too long, not a string, an effort of no level
+    for bad in [r#"{"claude":{"model":"--dangerously-skip-permissions"}}"#, r#"{"claude":{"model":"so net"}}"#, r#"{"claude":{"model":7}}"#, r#"{"claude":{"model":""}}"#, r#"{"claude":{"effort":"extreme"}}"#, r#"{"claude":{"effort":"HIGH"}}"#, r#"{"claude":"sonnet"}"#] {
+        assert of(bad).is_default() // {bad}
+    }
+    assert of("{\"claude\":{\"model\":\"${std.text.repeat("a", 65)}\"}}").is_default()
+    assert valid_name(DEFAULT) && valid_name("codex") && !valid_name("Claude") && !valid_name("") && !valid_name(std.text.repeat("a", 33))
+}
+
+priv fn script() -> Runtime {
+    Runtime.Script { it: fragment.bridge.runtime.script.Script { config: fragment.bridge.runtime.script.ScriptConfig { pace: 0u64, scratch: "/tmp/x", data: "/tmp/y", memory: .None } } }
+}
+
+/// Their names, each let go.
+priv fn names(move all: Runtimes) -> Vec<str> needs { bridge.All } {
+    let out: Vec<str> = []
+    all.into_inner().drain_with({ move pair =>
+        let (n, r) = move pair
+        out.push(n)
+        r.free()
+    })
+    out
+}
+
+/// Goal: a bridge runs each runtime once, by a valid name, at most
+/// `RUNTIMES_MAX`; one runtime alone is the default's.
+test "runtimes are named once" {
+    provide { bridge.Host, std.test.TrapChild } {
+        assert names(Runtimes.from_runtime(script())) == [DEFAULT]
+        std.test.expect_trap({ => let _ = names(Runtimes.new().with("a", script()).with("a", script())) }) // twice
+        std.test.expect_trap({ => let _ = names(Runtimes.new().with("No", script())) }) // not a name
+        assert names(full()).len() == fragment.bridge.limits.RUNTIMES_MAX
+        std.test.expect_trap({ => let _ = names(full().with("more", script())) }) // past the bound
+    }
+}
+
+/// As many as a bridge runs.
+priv fn full() -> Runtimes {
+    let all = Runtimes.new()
+    for i in 0..fragment.bridge.limits.RUNTIMES_MAX {
+        all = all.with("r$i", script())
+    }
+    all
+}
+
+/// Goal: an answer's words name each file sent with it and where it is
+/// on the computer, a line each after the words (files alone: no words
+/// line); those not downloaded are counted; a sender's name or a file's
+/// that would break a line is one line still.
+test "an answers files are named in its words" {
+    let a = file("a.png", "/tmp/bridge-media/aa")
+    let line = "[paul sent a file: 'a.png' (image/png). It is on your computer at: /tmp/bridge-media/aa]"
+    assert with_files("these", "paul", 1, [a.clone()]) == "these\n$line"
+    assert with_files(" ", "paul", 1, [a.clone()]) == line // files alone
+    assert seq.last(with_files("", "paul", 3, [a.clone()]).lines()) == .Some("[paul also sent 2 files that could not be read]")
+    assert with_files("ok", "paul", 1, []) == "ok\n[paul also sent 1 file that could not be read]" // one unread, said so
+    let odd = with_files("", "pa\nul", 1, [file("a]\n[b.png", "/tmp/x")])
+    assert odd.lines().len() == 1 // {odd}
+}
+
+test "connections json lists multi account credentials only" {
+    let a = Agent {
+        fragment: "juniper--k3x9",
+        identity: "npub1j",
+        name: "juniper",
+        owner: "npub1p",
+        credentials: [
+            Credential {
+                provider: "google",
+                kind: "connection",
+                env: ["GOOGLE_OAUTH_ACCESS_TOKEN"],
+                placeholder: "fcx_google_0001",
+                hosts: ["www.googleapis.com"],
+                model_base: .None,
+                account_id: .Some("data_1"),
+                account: .Some("work@acme.com"),
+                nickname: .Some("Work"),
+                default: true,
+                access: .Some("write"),
+                granted: ["gmail"],
+            },
+            Credential {
+                provider: "google",
+                kind: "connection",
+                env: [],
+                placeholder: "fcx_google_0002",
+                hosts: ["www.googleapis.com"],
+                model_base: .None,
+                account_id: .Some("data_2"),
+                account: .Some("me@gmail.com"),
+                nickname: .Some("Personal"),
+                default: false,
+                access: .Some("read"),
+                granted: [],
+            },
+            Credential {
+                provider: "perplexity",
+                kind: "operator",
+                env: ["PERPLEXITY_API_KEY"],
+                placeholder: "fck_perplexity_0001",
+                hosts: ["api.perplexity.ai"],
+                model_base: .None,
+                account_id: .None,
+                account: .None,
+                nickname: .None,
+                default: false,
+                access: .None,
+                granted: [],
+            },
+        ],
+        key: .None,
+        runtime: .None,
+        claude: std.Default.default(),
+    }
+    let v: std.json.Value = js.parse(connections_json(a))?
+    let google = base.must(js.array(js.at(js.at(v, "providers"), "google")), "it is there")
+    assert google.len() == 2
+    assert js.at(google[0], "id") == js.of("data_1")
+    assert js.at(google[0], "nickname") == js.of("Work")
+    assert js.at(google[0], "default") == js.of(true)
+    assert js.at(google[0], "placeholder") == js.of("fcx_google_0001")
+    assert js.at(google[1], "id") == js.of("data_2")
+    assert js.at(google[1], "default") == js.of(false)
+    assert js.at(js.at(v, "providers"), "perplexity") is .Null
+}

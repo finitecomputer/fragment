@@ -1,0 +1,20 @@
+namespace fragment.core.registry
+
+test "keys are managed by the human" {
+    assert may_manage_keys("id:p", "id:p", fragment.proto.IdentityKind.Person, .None)
+    assert !may_manage_keys("id:q", "id:p", fragment.proto.IdentityKind.Person, .None)
+    assert may_manage_keys("id:p", "id:a", fragment.proto.IdentityKind.Agent, .Some("id:p"))
+    // an agent never manages its own keys, and nobody else's
+    assert !may_manage_keys("id:a", "id:a", fragment.proto.IdentityKind.Agent, .Some("id:p"))
+    assert !may_manage_keys("id:q", "id:a", fragment.proto.IdentityKind.Agent, .Some("id:p"))
+    assert !may_manage_keys("id:a", "id:p", fragment.proto.IdentityKind.Person, .None)
+}
+
+test "who sees what" {
+    assert may_view("id:p", "id:p", .None)
+    assert may_view("id:p", "id:a", .Some("id:p"))
+    assert !may_view("id:q", "id:a", .Some("id:p"))
+    assert may_check_key("id:a", .Some("id:p"), "id:p")
+    assert may_check_key("id:p", .None, "id:p")
+    assert !may_check_key("id:b", .Some("id:q"), "id:p")
+}

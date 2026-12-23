@@ -1,0 +1,147 @@
+//! Errands: the bridge's short jobs, so many at once, and a look at whether
+//! there is a thread for any (no twin in the Rust, whose tasks cost nothing
+//! while they wait).
+//!
+//! Each task here holds a thread of std's pool, 254 of them at most
+//! (`max(256, 16 * cpus)`, two of them std's own; fewer where the system
+//! gives this process fewer: `std.tasks.Tasks.carrier_limit()`), and one
+//! more task waits, unsaid, until one of them ends. So nothing here may hold
+//! one for as long as it has nothing to do, unless there is a bound to how
+//! many such there are:
+//!
+//! - the bridge's own tasks, for its life: `FIXED`;
+//! - the CLIs' sessions, two each while their process idles
+//!   (`cli.SESSIONS_MAX` a CLI, three CLIs);
+//! - the relay's connections (`relay.CONNECTIONS_MAX`), and a dial's writer;
+//! - the screen's (`screen.CONNECTIONS_MAX`), and one more a screen shown.
+//!
+//! All of them at their bounds leave the pool one (`IDLE_MAX`), so the rest
+//! goes on however slowly; a real computer has a fraction of them. SimpleX's
+//! are not in the sum: three a linked agent, and up to five a session of its
+//! cores' way out (simplex/socks.rs has 64). All the rest is short, and
+//! waits in a line of its own, first come, first run:
+//!
+//! - looks at channels and reads of them: the router's (`PULLS_MAX`), and
+//!   a listing an agent;
+//! - lanes with something to do, cut turns' reads: these (`ERRANDS_AT_ONCE`);
+//! - files Hermes sends by URL: the relay's (`FETCHES_AT_ONCE`).
+namespace fragment.bridge.driver
+
+/// The bridge's own tasks, with four runtimes (`RUNTIMES_MAX`), a screen and
+/// SimpleX: `main`'s two, the screen's two, twelve here (`Task`, and what
+/// runs its jobs), three a runtime and what each runs of its own, SimpleX's
+/// four.
+const FIXED: u64 = 34
+
+/// What may hold a thread with nothing to do, all at their bounds.
+const IDLE_MAX: u64 = FIXED + 3 * 2 * fragment.bridge.runtime.cli.SESSIONS_MAX + fragment.bridge.runtime.relay.CONNECTIONS_MAX + 2 + 3 * fragment.bridge.screen.CONNECTIONS_MAX / 2
+
+/// Errands at once, at most. One that hangs is over within its request's
+/// time (`HTTP_TIMEOUT_MS`), so with as many fragments that hang the next
+/// waits that long.
+const ERRANDS_AT_ONCE: u64 = 64
+
+/// An errand not begun this long after it was given is a pool with no
+/// thread to spare: said (`pool.full`), and when it ends.
+const POOL_LATE_MS: u64 = 1_000
+
+/// The errands that wait for one under way to end, first come, first run.
+struct Errands { waiting: chan.Queue<Task>, count: std.sync.Mutex<ErrandCount> }
+
+struct ErrandCount {
+    given: u64,
+    begun: u64,
+    under_way: u64,
+    /// More wait than there is room for: said once, until none does.
+    full: bool,
+}
+
+fn Errands.new() -> Errands {
+    Errands { waiting: chan.Queue.new<Task>(0), count: std.sync.Mutex.new(ErrandCount { given: 0, begun: 0, under_way: 0, full: false }) }
+}
+
+fn Errands.free(move me: Errands) needs { bridge.All } {
+    let Errands { waiting, count } = move me
+    waiting.free_with({ move t => undone(move t) })
+    let _ = count.into_inner()
+}
+
+/// A job of its own, begun once there is room for it.
+fn Cx.errand(me: Cx, move t: Task) needs { bridge.All } {
+    match move me.errands.waiting.try_send(move t) {
+        .Ok(_) => {}
+        // (it has no bound, and is never closed)
+        .Err(.Full { item }) | .Err(.Closed { item }) => return undone(move item),
+    }
+    me.errands.count.with({ mut n => n.given += 1 })
+    me.next_errand()
+}
+
+/// One of them over: the next begins.
+fn Cx.errand_over(me: Cx) needs { bridge.All } {
+    me.errands.count.with({ mut n => n.under_way -= 1 })
+    me.next_errand()
+}
+
+priv fn Cx.next_errand(me: Cx) needs { bridge.All } {
+    let (begins, says) = me.errands.count.with({ mut n => {
+        let begins = n.given > n.begun && n.under_way < ERRANDS_AT_ONCE
+        if begins {
+            n.begun += 1
+            n.under_way += 1
+        }
+        let full = n.given > n.begun
+        let says = full && !n.full
+        n.full = full
+        (begins, says)
+    } })
+    if says {
+        fragment.bridge.log.event("errands.full", js.obj([("at_once", js.of(ERRANDS_AT_ONCE))]))
+    }
+    if begins && move me.errands.waiting.try_recv() is .Ok(t) {
+        me.jobs.go(move t)
+    }
+}
+
+/// How many errands are under way, and how many wait.
+priv fn Errands.now(me: Errands) -> (u64, u64) {
+    me.count.with({ mut n => (n.under_way, n.given - n.begun) })
+}
+
+/// Looks, every `POOL_LATE_MS`, whether a task given now begins: none does
+/// while every thread of the pool is held. What was given then waits, and
+/// is lost to nobody, but the bridge is as slow as what holds them, so it
+/// says so once, and once it is over.
+fn Cx.pool_watch(me: Cx) needs { bridge.All } {
+    // bounded by the bridge's life: one look a pass
+    while me.stays(POOL_LATE_MS) {
+        let given = clock.now()
+        let begun = chan.Watch.new(false)
+        let said = false
+        scope {
+            let probe = fork { let _ = begun.set(true) }
+            if !me.began(begun, clock.after(os.ms(POOL_LATE_MS))) && !me.stop.get() {
+                said = true
+                bridge.look({ s => { let _ = s.pools_full.fetch_add(1, .SeqCst) } })
+                let (under_way, waiting) = me.errands.now()
+                fragment.bridge.log.event("pool.full", js.obj([("threads", js.of(std.tasks.Tasks.carrier_limit())), ("errands", js.of(under_way)), ("waiting", js.of(waiting))]))
+                let _ = me.began(begun, clock.NEVER)
+            }
+            std.tasks.Task.join_ok(move probe)
+        }
+        begun.free()
+        if said {
+            fragment.bridge.log.event("pool.free", js.obj([("ms", js.of(clock.now().saturating_sub(given) / 1_000_000))]))
+        }
+    }
+}
+
+priv fn Cx.began(me: Cx, begun: chan.Watch<bool>, until: u64) -> bool needs { bridge.All } {
+    task.select({ mut w => if begun.is(true, w) { .Some(true) } else if me.stop.is(true, w) || (until != clock.NEVER && w.at(until)) { .Some(false) } else { .None } }) ?? false
+}
+
+/// `ms` waited; false once the bridge stops.
+priv fn Cx.stays(me: Cx, ms: u64) -> bool needs { bridge.All } {
+    let until = clock.after(os.ms(ms))
+    task.select({ mut w => if me.stop.is(true, w) { .Some(false) } else if w.at(until) { .Some(true) } else { .None } }) ?? false
+}

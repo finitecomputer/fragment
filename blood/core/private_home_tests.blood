@@ -1,0 +1,83 @@
+namespace fragment.core.private_home
+
+/// `answered` of a JSON value's bytes.
+priv fn of(door: str, status: u16, v: std.json.Value) -> fragment.proto.PrivateAgent fails { base.Oops } {
+    answered(door, status, std.bytes.of_str(v.encode()))?
+}
+
+priv const DOOR: str = "https://home.example.com/__door"
+
+// Goal: the list reads each home once, by an npub or 64 hex, its door
+// checked; and a person's home is found by their identity or a key
+// they proved, as an operator is, and no one else's.
+test "homes are read and found by whose" {
+    let (ada, bob) = (std.text.repeat("a", 64), std.text.repeat("b", 64))
+    let listed = js.list([js.obj([("npub", shape.of(fragment.core.npub.encode(ada))), ("door", shape.of(DOOR))]), js.obj([("npub", shape.of(bob)), ("door", js.text("https://h2.example.com/__door"))])]).encode()
+    let homes = parse_homes(listed)?
+    assert homes == [Home { key: ada.clone(), door: DOOR.clone() }, Home { key: bob.clone(), door: "https://h2.example.com/__door" }]
+    assert homes[0].origin() == "https://home.example.com"
+    assert parse_homes("[]")? == []
+    // by a key they proved, or by the identity a listed key made
+    assert home_for(homes, .Some("npub1someoneelse"), [bob.clone()]).map({ move h => h.door }) == .Some("https://h2.example.com/__door")
+    assert home_for(homes, .Some(fragment.core.npub.identity_of(ada)), []).map({ move h => h.door }) == .Some(DOOR)
+    assert home_for(homes, .Some("npub1someoneelse"), [std.text.repeat("c", 64)]) == .None
+    assert home_for(homes, .None, []) == .None
+    // every home listed for them, each a place of theirs: one by their
+    // identity's key and one by another key they hold
+    let both = seq.map(homes_for(homes, .Some(fragment.core.npub.identity_of(ada)), [bob.clone()]), { h => h.door.clone() })
+    assert both == [DOOR, "https://h2.example.com/__door"]
+    assert homes_for(homes, .Some("npub1someoneelse"), []).is_empty()
+    for bad in [
+        js.obj([("npub", shape.of(ada)), ("door", shape.of(DOOR))]).encode(),
+        js.list([js.obj([("npub", js.text("npub1nope")), ("door", shape.of(DOOR))])]).encode(),
+        js.list([js.obj([("npub", shape.of(ada)), ("door", js.text("http://home.example.com/__door"))])]).encode(),
+        js.list([js.obj([("npub", shape.of(ada)), ("door", shape.of(DOOR)), ("extra", shape.of(1i64))])]).encode(),
+        js.list([js.obj([("npub", shape.of(ada)), ("door", shape.of(DOOR))]), js.obj([("npub", shape.of(fragment.core.npub.encode(ada))), ("door", js.text("https://h2.example.com/__door"))])]).encode(),
+        js.list(seq.repeat(js.obj([("npub", shape.of(ada)), ("door", shape.of(DOOR))]), HOMES_MAX + 1)).encode(),
+    ] {
+        assert (try parse_homes(bad)).is_err() // {bad}
+    }
+}
+
+// Goal: a door is https (http on loopback alone), with no credentials,
+// query, fragment or trailing slash, and its origin one a CSP source
+// names exactly (no wildcard host).
+test "doors are checked" {
+    for ok in [DOOR, "https://home.example.com", "http://127.0.0.1:8803", "http://localhost:9000/__door"] {
+        assert door_ok(ok) // {ok}
+    }
+    for bad in ["", "home.example.com", "http://home.example.com/__door", "https://home.example.com/__door/", "https://u:p@home.example.com", "https://home.example.com/?x=1", "https://home.example.com/#f", "ftp://home.example.com", "https://Home.Example.com/__door", "https://home.example.com:443/__door", "https://*.example.com/__door", "https://*.example.com", "https://home_x.example.com"] {
+        assert !door_ok(bad) // {bad}
+    }
+    assert ask_url(DOOR) == "https://home.example.com/__door/passkeys/invites"
+    assert ask_body("ada@example.com", std.text.repeat("0f", 16)) == "{\"email\":\"ada@example.com\",\"nonce\":\"${std.text.repeat("0f", 16)}\"}"
+}
+
+// Goal: an invite under the door's own URL, or a sign-in on its origin,
+// is where the browser goes; anything else is refused, the door's words
+// passed on (and cut) when it refused.
+test "answers are held to the door" {
+    let token = std.text.repeat("ab", 32)
+    let invite = "$DOOR/invite/$token"
+    assert (try of(DOOR, 200, js.obj([("invite", shape.of(invite))]))) == .Ok(fragment.proto.PrivateAgent { url: invite.clone(), invited: true })
+    assert (try of(DOOR, 200, js.obj([("signIn", js.text("https://home.example.com/"))]))) == .Ok(fragment.proto.PrivateAgent { url: "https://home.example.com/", invited: false })
+    for bad in [
+        js.obj([("invite", shape.of("https://evil.example/__door/invite/$token"))]),
+        js.obj([("invite", shape.of("$DOOR/invite/$token?next=https://evil.example"))]),
+        js.obj([("invite", shape.of("$DOOR/invite/xyz"))]),
+        js.obj([("signIn", js.text("https://evil.example/"))]),
+        js.obj([("signIn", js.text("https://home.example.com/?next=x"))]),
+        js.obj([("signIn", js.text("javascript:alert(1)"))]),
+        js.obj([("signIn", js.text("blob:https://home.example.com/0f0e"))]),
+        js.obj([]),
+        std.json.Value.Null,
+    ] {
+        assert (try of(DOOR, 200, bad)).is_err() // {bad}
+    }
+    let refused = base.refusal((try of(DOOR, 401, js.obj([("error", js.text("not signed by this door's inviter"))]))))
+    assert refused.says.contains("401") && refused.says.contains("inviter") // {refused}
+    let long = base.refusal((try of(DOOR, 400, js.obj([("error", shape.of(std.text.repeat("x", 5000)))]))))
+    assert long.says.len() < 300 // cut
+    assert base.refusal((try of(DOOR, 502, std.json.Value.Null))).says.contains("no reason given")
+    assert (try answered(DOOR, 200, b"<html>")).is_err() && base.refusal((try answered(DOOR, 502, b""))).says.contains("no reason given") // not JSON
+}

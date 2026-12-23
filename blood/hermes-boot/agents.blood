@@ -1,0 +1,164 @@
+/// The computer's agents while it is awake (docs/computers.md: a computer's
+/// agents may change while it runs), as pure functions of what the boot
+/// runs and what `GET /api/computer` says now. A change is carried out with
+/// no restart of anything (main.rs, `follow_agents`): Hermes v0.21.5's
+/// multiplexed gateway serves a profile written after it started (its
+/// `rescan-profiles` control verb, and every relayed turn resolving its
+/// profile's directory as it arrives), and the bridge runs an agent once
+/// the ready file names it (the bridge's `ready.rs`). So no turn of
+/// another agent is ever cut by a change, and none waits for one.
+namespace fragment.hermes_boot.agents
+
+/// What changed between the agents the boot runs and the agents the
+/// platform lists now, each by its fragment (its profile's name).
+@derive(Default, Eq)
+pub struct Change {
+    /// New to this computer: each needs its profile before the bridge runs it.
+    pub added: Vec<fragment.bridge.runtime.Agent>,
+    /// No longer on this computer: the bridge stops running it at once; its
+    /// profile is retired at the computer's next start, as a boot retires
+    /// one (moving it while Hermes winds down a turn of its could leave a
+    /// half profile behind).
+    pub removed: Vec<fragment.bridge.runtime.Agent>,
+    /// Still here, with other credentials (a connection made or lost, an
+    /// operator key offered, its owner's narrowing): its `.env` and its
+    /// credentials file are written again, nothing restarted.
+    pub credentials: Vec<fragment.bridge.runtime.Agent>,
+}
+
+pub fn Change.is_empty(me: Change) -> bool {
+    me.added.is_empty() && me.removed.is_empty() && me.credentials.is_empty()
+}
+
+/// The change from `running` to `read`. The same fragment is the same
+/// agent: a profile is named by its fragment, and what else the platform
+/// says of it (its identity, its name) the bridge reads for itself, but
+/// for its credentials, which are its profile's.
+pub fn diff(running: [fragment.bridge.runtime.Agent], read: [fragment.bridge.runtime.Agent]) -> Change {
+    let had: sorted.Set<str> = sorted.Set.of(seq.map(running, { a => a.fragment.clone() }))
+    let has: sorted.Set<str> = sorted.Set.of(seq.map(read, { a => a.fragment.clone() }))
+    assert has.len() == read.len() // the platform lists an agent once
+    Change {
+        added: seq.keep(read, { a => !had.contains(a.fragment) }),
+        removed: seq.keep(running, { a => !has.contains(a.fragment) }),
+        credentials: seq.keep(read, { a => running.any({ r => r.fragment == a.fragment && r.credentials != a.credentials }) }),
+    }
+}
+
+/// The agents Hermes runs: each whose `agent.json` names no runtime or
+/// Hermes' (`runtime::DEFAULT`). Only these have a profile, a desktop and a
+/// route; another's turns go to the runtime it names, and a runtime this
+/// bridge does not run refuses them (docs/computers.md).
+pub fn hermes(agents: [fragment.bridge.runtime.Agent]) -> Vec<fragment.bridge.runtime.Agent> {
+    seq.keep(agents, { a => of_hermes(a) })
+}
+
+/// One of the agents Hermes runs (`hermes`).
+pub fn of_hermes(a: fragment.bridge.runtime.Agent) -> bool {
+    match a.runtime {
+        .Some(r) => r == fragment.bridge.runtime.DEFAULT,
+        .None => true,
+    }
+}
+
+/// The coding agents' CLIs a person installs in Hermes' home for their
+/// agents, each the runtime of that name (the bridge's `runtime/cli.rs`),
+/// and its program's name in `~/.local/bin`, where its maker's installer
+/// puts it.
+pub const CLIS: [(str, str); 3] = [(fragment.bridge.runtime.claude.NAME, "claude"), (fragment.bridge.runtime.codex.NAME, "codex"), (fragment.bridge.runtime.antigravity.NAME, fragment.bridge.runtime.antigravity.BIN)]
+
+/// The CLIs of `CLIS` any of `agents` runs on (its `agent.json` names it),
+/// each once.
+pub fn clis_of(agents: [fragment.bridge.runtime.Agent]) -> Vec<str> {
+    let on: Vec<str> = []
+    for (c, _) in CLIS {
+        if agents.any({ a => a.runtime == .Some(c.clone()) }) {
+            on.push(c.clone())
+        }
+    }
+    on
+}
+
+/// A CLI of `CLIS`'s program's name; none if it is none of them.
+pub fn bin_of(cli: str) -> Option<str> {
+    for (c, bin) in CLIS {
+        if c == cli {
+            return .Some(bin.clone())
+        }
+    }
+    .None
+}
+
+/// Where an agent's own files are synced with its agent fragment (sync.rs):
+/// a Hermes agent's profile; a Claude agent's working folder (the bridge's,
+/// `<work>/<its fragment>`) and Claude Code's memory for it, in the
+/// person's `.claude` in `home` (FIN-542); a Codex or Antigravity agent's
+/// working folder; another runtime's, nowhere.
+pub fn places(a: fragment.bridge.runtime.Agent, home: str) -> Vec<fragment.hermes_boot.sync.Place> {
+    if of_hermes(a) {
+        return [fragment.hermes_boot.sync.Place.hermes(fragment.bridge.runtime.relay.wire.profile_dir(home, a.fragment))]
+    }
+    let work = paths.join(fragment.hermes_boot.hermes.WORK, a.fragment)
+    match a.runtime ?? "" {
+        r if r == fragment.bridge.runtime.claude.NAME => fragment.hermes_boot.sync.Place.claude(work, fragment.bridge.runtime.claude.memory_dir(fragment.bridge.runtime.claude.config_dir(home), work), home),
+        r if r == fragment.bridge.runtime.codex.NAME || r == fragment.bridge.runtime.antigravity.NAME => [fragment.hermes_boot.sync.Place.work(work)],
+        _ => [],
+    }
+}
+
+/// The agents to run now, as `read`, but for one newly Hermes' (switched
+/// back, or assigned again) while a restore of its files is still running
+/// (`running`, by fragment): it stays as it was `before` (another
+/// runtime's, its files not restored for it, so ready for none and its
+/// turns held), or not here yet if it was not, until a read after that
+/// restore ended. Its profile, written and synced as it becomes Hermes',
+/// waits so (one sync of an agent's files at a time); every other agent
+/// goes on.
+pub fn until_restored(before: [fragment.bridge.runtime.Agent], move read: Vec<fragment.bridge.runtime.Agent>, running: sorted.Set<str>) -> Vec<fragment.bridge.runtime.Agent> {
+    seq.filter_map(read, { a =>
+            let waits = of_hermes(a) && running.contains(a.fragment) && !before.any({ b => b.fragment == a.fragment && of_hermes(b) })
+            if !waits {
+                return .Some(a.clone())
+            }
+            seq.find(before, { b => b.fragment == a.fragment })
+        })
+}
+
+/// The runtime an agent's `agent.json` names, as the bridge reads it.
+pub fn runtime_of(a: fragment.bridge.runtime.Agent) -> str {
+    a.runtime.clone() ?? fragment.bridge.runtime.DEFAULT
+}
+
+/// The agents ready for a runtime, each by its fragment and that runtime:
+/// one of Hermes' whose profile the gateway serves, any other whose own
+/// files were restored for it (`places`).
+pub fn restored_key(a: fragment.bridge.runtime.Agent) -> (str, str) {
+    (a.fragment.clone(), "${runtime_of(a)}")
+}
+
+/// The bridge's ready file (its `ready.rs`): every agent it may run, in the
+/// platform's order, each named with the runtime it is ready for
+/// (`restored`): one of Hermes' once the gateway serves its profile, any
+/// other once its own files are restored for the runtime it names
+/// (FIN-542). Until then it is ready for none, and the bridge holds its
+/// turns, never dropping them.
+pub fn ready_file(agents: [fragment.bridge.runtime.Agent], restored: sorted.Set<(str, str)>) -> str {
+    let runtimes: sorted.Map<str, str> = sorted.Map.of(seq.keep(agents, { a => restored.contains(restored_key(a)) }).map({ a => (a.fragment.clone(), runtime_of(a)) }))
+    js.raw_of(js.obj([("agents", js.of(seq.map(agents, { a => a.fragment.clone() }))), ("runtimes", js.of(runtimes))]))
+}
+
+/// The profiles of `agents` the gateway's answer to `rescan-profiles` does
+/// not list as served (`served_profiles`). An answer that is pending (the
+/// gateway still starting, or a rescan that outlasted its five seconds),
+/// or has no list, names none: every relayed turn finds its profile's
+/// directory as it arrives anyway, and Hermes rescans every 30 s.
+pub fn unserved(agents: [fragment.bridge.runtime.Agent], answer: std.json.Value) -> Vec<str> {
+    if js.at(answer, "pending") is .Bool { value } && value {
+        return []
+    }
+    let listed = js.at(answer, "served_profiles")
+    if !(listed is .List { .. }) { return [] }
+    let served = js.items(listed)
+    seq.map(agents, { a => fragment.bridge.runtime.relay.wire.profile(a.fragment) }).filter({ p => !seq.has(served, js.text(p)) })
+}
+

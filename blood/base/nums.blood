@@ -1,0 +1,72 @@
+/// Whole numbers between widths, and to and from bytes: Rust's `try_from`,
+/// `from_be_bytes` and `from_str_radix`, an Option for what does not fit.
+namespace nums
+
+pub fn to_u8(n: u64) -> Option<u8> {
+    if n <= 255 { .Some(n.to_u8()) } else { .None }
+}
+
+pub fn to_u32(n: u64) -> Option<u32> {
+    if n <= 0xFFFF_FFFF { .Some(n.to_u32()) } else { .None }
+}
+
+pub fn to_i64(n: u64) -> Option<i64> {
+    if n <= 0x7FFF_FFFF_FFFF_FFFF { .Some(n.to_i64()) } else { .None }
+}
+
+/// A signed number as one that is never negative.
+pub fn to_u64(n: i64) -> Option<u64> {
+    if n >= 0 { .Some(n.to_u64()) } else { .None }
+}
+
+/// `to_u64`, within 32 bits.
+pub fn small(n: i64) -> Option<u32> {
+    if n >= 0 && n <= 0xFFFF_FFFF { .Some(n.to_u32()) } else { .None }
+}
+
+/// The number `b` holds, its first byte the highest: a u16's, a u32's or
+/// a u64's `from_be_bytes`, by how many bytes there are.
+pub fn from_be(b: [u8]) -> u64 requires b.len <= 8 {
+    let n = 0u64
+    for x in b { n = (n << 8) | x.to_u64() }
+    n
+}
+
+/// `n.to_be_bytes()` of a u32: its four bytes, the highest first.
+pub fn be32(n: u32) -> Vec<u8> {
+    [(n >> 24).to_u8(), ((n >> 16) & 0xFF).to_u8(), ((n >> 8) & 0xFF).to_u8(), (n & 0xFF).to_u8()]
+}
+
+/// `n.to_be_bytes()` of a u64: its eight bytes, the highest first.
+pub fn be64(n: u64) -> Vec<u8> {
+    let out = be32((n >> 32).to_u32())
+    out.append_cloned(be32((n & 0xFFFF_FFFF).to_u32()))
+    out
+}
+
+/// Rust's `from_str_radix`, within `max`: a `+` may lead, no `-`.
+pub fn in_radix(text: str, radix: u64, max: u64) -> Option<u64> requires radix >= 2 && radix <= 16 {
+    let b = std.bytes.of_str(text)
+    let from = if b.len() > 0 && b[0] == '+' { 1u64 } else { 0u64 }
+    if from == b.len() { return .None }
+    let n = 0u64
+    for c in b[from..b.len()] {
+        let d = (std.enc.hex_nibble(c)?).to_u64()
+        if d >= radix { return .None }
+        n = try { n.checked_mul(radix)?.checked_add(d)? } catch { std.Overflow { .. } => return .None }
+        if n > max { return .None }
+    }
+    .Some(n)
+}
+
+/// `a * b / c`, exact between; none when it does not fit.
+pub fn scaled(a: u64, b: u64, c: u64) -> Option<u64> requires c > 0 {
+    let w = a.mul_wide(b)
+    if w.hi >= c { return .None }
+    try { .Some(std.u64.div_rem_wide(w, c)?.0) } catch { _ => .None }
+}
+
+/// `n.div_ceil(d)`.
+pub fn div_ceil(n: u64, d: u64) -> u64 requires d > 0 {
+    if n % d == 0 { n / d } else { n / d + 1 }
+}

@@ -1,0 +1,129 @@
+/// What each save holds beside the databases, and its replies.
+namespace fragment.simplex_door
+
+/// What each save holds beside the databases, rolled back with them.
+@derive(Default, Eq)
+pub struct Kept {
+    pub link: fragment.bridge.simplex.link.Link,
+    /// The newest of the door's marks committed in the databases (Marks).
+    pub mark: u64,
+    /// The replies taken and not yet sent whole, oldest first: each its key
+    /// and its text, sent one at a time while the link is in step.
+    pub replies: Vec<Reply>,
+    /// The newest replies' keys whose every part the core took
+    /// (`REPLIED_KEPT`).
+    pub replied: Vec<str>,
+    /// The newest replies' keys whose link ended before they were sent
+    /// whole (`REPLIED_KEPT`): never sent, to any contact.
+    pub ended: Vec<str>,
+    /// Its replies' files whose upload the core has under way, by the
+    /// core's id (`SENDING_MAX`).
+    pub sending: sorted.Map<i64, Upload>,
+    /// The file its door holds of the message at the front, by its item,
+    /// until that message is delivered: a start on a new disk, which finds
+    /// the core's received copy gone, delivers it as its door holds it.
+    pub given: Option<(i64, fragment.simplex_door.door.File)>,
+    /// Its owner's SimpleX chat with their old agent, handed over from
+    /// their computer staged (finite.computer's move set it aside there,
+    /// never kept: docs/bridge.md, "SimpleX"), and what its computer's read
+    /// of it found: in the save its door was given, which its door starts
+    /// only once its owner keeps it (its connector's connect `keep`), so it
+    /// is adopted as it is restored, once.
+    pub adopt: Option<fragment.bridge.simplex.run.Adoption>,
+    /// The messages its computer's chat holds past the cursor it handed
+    /// over, as that chat answered at the handover (the bridge's
+    /// `Handle::ahead`), each by its item and its sender's id:
+    /// never delivered here, as a message reaches a chat once, by its own
+    /// id, however far back that cursor stands.
+    pub ahead: Vec<(i64, str)>,
+}
+
+impl std.Json for Kept {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("link", x.link)
+        o.field("mark", x.mark)
+        o.field("replies", x.replies)
+        o.field("replied", x.replied)
+        o.field("ended", x.ended)
+        o.field("sending", x.sending)
+        o.field_if(x.given.is_some(), "given", js.maybe_two(x.given))
+        o.field_if(x.adopt.is_some(), "adopt", x.adopt)
+        o.field_if(!x.ahead.is_empty(), "ahead", js.twos(x.ahead))
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Kept.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let given: std.json.Value = f.or("given", std.json.Value.Null)?
+        let ahead: std.json.Value = f.or("ahead", js.list([]))?
+        let x = Kept {
+            link: f.need("link")?,
+            mark: f.or("mark", 0u64)?,
+            replies: f.or("replies", [])?,
+            replied: f.or("replied", [])?,
+            ended: f.or("ended", [])?,
+            sending: f.or("sending", sorted.Map.new())?,
+            given: js.read_maybe_two(given)?,
+            adopt: f.or("adopt", .None)?,
+            ahead: js.read_twos(ahead)?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Kept")
+    }
+}
+
+/// A reply's file the core is uploading: its copy's folder (under
+/// `run::OUT_DIR`), what it went as, and the contact it is for (a note of
+/// its failure goes to that contact alone).
+@derive(Eq, std.Json)
+pub struct Upload {
+    pub folder: str,
+    pub kind: fragment.bridge.simplex.wire.Kind,
+    pub contact: i64,
+}
+
+/// A reply taken, for the contact its link was bound to as it was taken:
+/// sent to that contact alone. Its text first (`said` once the core took
+/// each part), then its files, which its door holds.
+@derive(Eq)
+pub struct Reply {
+    pub key: str,
+    pub text: str,
+    pub contact: i64,
+    pub files: Vec<fragment.simplex_door.door.File>,
+    pub said: bool,
+}
+
+impl std.Json for Reply {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("key", x.key)
+        o.field("text", x.text)
+        o.field("contact", x.contact)
+        o.field_if(!x.files.is_empty(), "files", x.files)
+        o.field_if(x.said, "said", x.said)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Reply.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = Reply {
+            key: f.need("key")?,
+            text: f.need("text")?,
+            contact: f.need("contact")?,
+            files: f.or("files", std.Default.default())?,
+            said: f.or("said", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Reply")
+    }
+}

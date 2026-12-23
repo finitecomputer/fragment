@@ -1,0 +1,10 @@
+namespace fragment.e2e.lanes.codestore
+
+/// Goal: the probe's blob ids are git's. Method: ids git itself
+/// prints (`printf beta | git hash-object --stdin`, and the empty blob).
+test "blob ids are gits" {
+    provide { e2e.Host } {
+        assert fragment.e2e.lanes.codestore.blob_sha(b"") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        assert fragment.e2e.lanes.codestore.blob_sha(b"beta") == "e1d65540f4fdf72431ec47e001282cc7e8ed7c0c"
+    }
+}

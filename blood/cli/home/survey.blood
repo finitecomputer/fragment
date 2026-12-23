@@ -1,0 +1,404 @@
+/// `fragment home survey`: what an import of an agent's home would bring,
+/// read-only, as one plan (FIN-463 §6): its chats, SOUL, memories and
+/// settings, its skills with where each came from, its jobs as routines
+/// in UTC, the parts its layout brings its own way, and its files with the
+/// cap's pick and what stays behind. The import skill reads it and decides
+/// the rest; nothing here changes anything, here or there.
+namespace fragment.cli.home.survey
+
+pub const FORMAT: str = "fragment-home-survey/1"
+/// A text file read to look for the old platform's words, at most.
+pub const SCAN_MAX_BYTES: u64 = 2 * 1024 * 1024
+/// A settings file read, at most.
+priv const CONFIG_MAX_BYTES: u64 = 256 * 1024
+/// A line said, at most, in characters.
+priv const LINE_SHOWN_MAX_CHARS: u64 = 200
+/// The lines of one text listed, at most.
+priv const LINES_MAX: u64 = 100
+/// The files left out for their names the survey names, at most.
+priv const SKIPPED_SHOWN: u64 = 1_000
+
+/// A line of a text that names the old platform: its file, its number,
+/// the words it holds, and the line.
+@derive(std.Json)
+pub struct Line {
+    pub file: str,
+    pub line: u64,
+    pub words: Vec<str>,
+    pub text: str,
+}
+
+/// The lines of `text` holding any of `words`, case aside.
+pub fn attention_lines(file: str, text: str, words: [str]) -> Vec<Line> {
+    if words.is_empty() {
+        return []
+    }
+    let lowered: Vec<str> = seq.map(words, { w => base.lower(w) })
+    let out: Vec<Line> = []
+    let lines = fragment.cli.home.rules.lines(text)
+    for n in 0u64..lines.len() {
+        let l = base.lower(lines[n])
+        let found: Vec<str> = []
+        for i in 0u64..words.len() {
+            if l.contains(lowered[i]) {
+                found.push(words[i].clone())
+            }
+        }
+        if !found.is_empty() {
+            let said = seq.first_of(seq.chars(base.trim(lines[n])), LINE_SHOWN_MAX_CHARS)
+            out.push(Line { file: file.clone(), line: n + 1, words: found, text: seq.text(said) })
+            if out.len() >= LINES_MAX {
+                break
+            }
+        }
+    }
+    out
+}
+
+/// The `key: value` lines of a leading `---` block.
+pub fn frontmatter(text: str) -> sorted.Map<str, str> {
+    let out = sorted.Map.new<str, str>()
+    let block = (try text.strip_prefix("---"))
+    let .Ok(rest) = block else { return out }
+    let .Some((head, _)) = base.split_once(rest, "\n---") else { return out }
+    for l in fragment.cli.home.rules.lines(head) {
+        if l.starts_with(" ") || l.starts_with("\t") {
+            continue
+        }
+        if base.split_once(l, ":") is .Some((k, v)) {
+            let _ = out.insert(base.trim(k), unquoted(base.trim(v)))
+        }
+    }
+    out
+}
+
+/// `s.trim_matches(['"', '\''])`.
+priv fn unquoted(s: str) -> str {
+    let (from, to) = (0u64, s.len())
+    while from < to && (s.byte(from) == '"' || s.byte(from) == '\'') {
+        from += 1
+    }
+    while to > from && (s.byte(to - 1) == '"' || s.byte(to - 1) == '\'') {
+        to -= 1
+    }
+    s[from..to].clone()
+}
+
+@derive(std.Json)
+pub struct Survey {
+    pub format: str,
+    pub layout: str,
+    pub source: SourceFacts,
+    /// Hermes' session database: what `fragment session import` reads.
+    pub sessions: Option<FileFact>,
+    pub soul: Option<FileFact>,
+    pub memories: Vec<Memory>,
+    /// Hermes' memory store, beside its memory files.
+    pub memory_store: Option<FileFact>,
+    pub config: Option<Config>,
+    pub skills: fragment.cli.home.skills.Skills,
+    /// None: the home kept no job list.
+    pub routines: Option<fragment.cli.home.routines.Routines>,
+    /// Each part the layout names: its folders.
+    pub parts: sorted.Map<str, Vec<Part>>,
+    /// Restricted folders of organization Brains carried in a move's stage
+    /// (FIN-902): empty for folders/zips or stages with none.
+    @std.Json(omit_empty: true)
+    pub restricted_folders: Vec<fragment.proto.migrations.RestrictedBrain>,
+    pub files: fragment.cli.home.plan.Counted,
+}
+
+@derive(std.Json)
+pub struct SourceFacts {
+    pub kind: str,
+    pub files: u64,
+    pub bytes: u64,
+    @std.Json(omit_empty: true)
+    pub unread: Vec<str>,
+    /// The files left out unread, their names saying they may hold a
+    /// password or key, at most `SKIPPED_SHOWN` (`skipped_count` is all).
+    pub skipped: Vec<str>,
+    pub skipped_count: u64,
+}
+
+@derive(std.Json)
+pub struct FileFact {
+    pub path: str,
+    pub bytes: u64,
+}
+
+@derive(std.Json)
+pub struct Memory {
+    pub path: str,
+    pub bytes: u64,
+    /// Its entries (Hermes separates them by a line holding only `§`).
+    pub entries: u64,
+}
+
+/// The few public settings an import uses, read by name: the rest of the
+/// file (keys, tokens, servers) is never read into the plan.
+@derive(Default, std.Json)
+pub struct Config {
+    pub path: str,
+    pub timezone: Option<str>,
+    pub personality: Option<str>,
+    pub model: Option<str>,
+}
+
+@derive(std.Json)
+pub struct Part {
+    /// The folder's name under the part's folder.
+    pub name: str,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+priv fn fact(src: fragment.cli.home.source.Source, path: str) -> Option<FileFact> {
+    let e = src.get(path)?
+    .Some(FileFact { path: e.path.clone(), bytes: e.size })
+}
+
+/// `s` without `quote` at both its ends.
+priv fn within(s: str, quote: str) -> Option<str> {
+    let opened = (try s.strip_prefix(quote)).ok()?
+    let whole = (try opened.strip_suffix(quote)).ok()?
+    .Some(whole.clone())
+}
+
+/// A setting's value as the settings file writes one, when it is a name
+/// (`Europe/Berlin`, `openrouter/model-x`, `warm`), or `None`: anything
+/// else (a flow mapping or list, words, a URL) is not read, so no more of
+/// the file than a name ever reaches the plan.
+priv fn scalar(v: str) -> Option<str> {
+    let bare = match base.split_once(v, " #") {
+        .Some((before, _)) => base.trim(before),
+        .None => base.trim(v),
+    }
+    let said = within(bare, "\"") ?? within(bare, "'") ?? bare
+    let name = !said.is_empty() && said.len() <= 128 && !said.contains("://") && std.bytes.of_str(said).all({ b => std.text.is_ascii_alnum(b) || seq.has(b"._/:@+-", b) })
+    if name && said != "null" && said != "~" { .Some(said) } else { .None }
+}
+
+/// `timezone`, `agent.personality` (or `personality`) and `model.default`
+/// (or a scalar `model`), and nothing else, from Hermes' `config.yaml`: a
+/// key at the top, or one of its section's children (at the indent of its
+/// first child, spaces or tabs), each a name (`scalar`).
+priv fn config(path: str, text: str) -> Config {
+    let c = Config { path: path.clone(), ..Config.default() }
+    let section = ""
+    let child_indent: Option<str> = .None
+    for line in fragment.cli.home.rules.lines(text) {
+        let said = base.trim(line)
+        if said.is_empty() || said.starts_with("#") {
+            continue
+        }
+        let deep = 0u64
+        while deep < line.len() && (line.byte(deep) == ' ' || line.byte(deep) == '\t') {
+            deep += 1
+        }
+        let indent = line[..deep].clone()
+        let .Some((named, rest)) = base.split_once(said, ":") else { continue }
+        let (key, value) = (base.trim(named), scalar(rest))
+        if indent.is_empty() {
+            section = key.clone()
+            child_indent = .None
+            if value.is_some() {
+                match key {
+                    "timezone" => c.timezone = value,
+                    "personality" => c.personality = value,
+                    "model" => c.model = value,
+                    _ => {},
+                }
+            }
+            continue
+        }
+        // a section's children are at its first child's indent; deeper is nested
+        if child_indent.is_none() {
+            child_indent = .Some(indent.clone())
+        }
+        if child_indent != .Some(indent.clone()) || value.is_none() {
+            continue
+        }
+        if section == "agent" && key == "personality" {
+            c.personality = value
+        } else if section == "model" && key == "default" {
+            c.model = value
+        }
+    }
+    c
+}
+
+priv fn memories(src: fragment.cli.home.source.Source, layout: fragment.cli.home.layout.Layout) -> Vec<Memory> needs { fcli.All } {
+    let dir = layout.in_home("memories")
+    let skip = "$dir/".len()
+    let out: Vec<Memory> = []
+    for e in src.under(dir) {
+        let name = e.path[skip..].clone()
+        if name.contains("/") || name.starts_with(".") || name.ends_with(".lock") {
+            continue
+        }
+        let text = if e.size <= SCAN_MAX_BYTES { base.flat((try src.text(e.path)).ok()) ?? "" } else { "" }
+        out.push(Memory { path: e.path.clone(), bytes: e.size, entries: entries_in(text) })
+    }
+    out
+}
+
+/// The parts of a memory file between its lines holding only `§`, those
+/// that say something.
+priv fn entries_in(text: str) -> u64 {
+    let (entries, said) = (0u64, false)
+    for l in text.split("\n") {
+        let l = base.trim(l)
+        if l == "§" {
+            entries += if said { 1u64 } else { 0u64 }
+            said = false
+        } else if !l.is_empty() {
+            said = true
+        }
+    }
+    if said { entries + 1 } else { entries }
+}
+
+priv fn parts(src: fragment.cli.home.source.Source, layout: fragment.cli.home.layout.Layout) -> sorted.Map<str, Vec<Part>> {
+    let out = sorted.Map.new<str, Vec<Part>>()
+    for (name, folder) in layout.parts.pairs() {
+        let by = sorted.Map.new<str, Part>()
+        let skip = if folder == "." { 0u64 } else { folder.len() + 1 }
+        for e in src.under(folder) {
+            // each part is a folder of its own; a file beside them is a
+            // platform's facts about one (its profile reads it), no part
+            let .Some((sub, _)) = base.split_once(e.path[skip..], "/") else { continue }
+            let p = by.entry(sub.clone(), Part { name: sub.clone(), files: 0, bytes: 0 })
+            p[0].1.files += 1
+            p[0].1.bytes += e.size
+        }
+        let _ = out.insert(name.clone(), by.values())
+    }
+    out
+}
+
+/// The home's settings, when it keeps a file of them that is read.
+priv fn config_of(src: fragment.cli.home.source.Source, path: str) -> Option<Config> needs { fcli.All } {
+    if src.get(path)?.size > CONFIG_MAX_BYTES {
+        return .None
+    }
+    let text = base.flat((try src.text(path)).ok())?
+    .Some(config(path, text))
+}
+
+/// The plan, at `now_s` (what "once, later" and a zone's offset are read
+/// against).
+pub fn survey(src: fragment.cli.home.source.Source, layout: fragment.cli.home.layout.Layout, now_s: i64) -> Survey needs { fcli.All } fails { fcli.Error } {
+    let config = config_of(src, layout.config_path())
+    let zone: Option<str> = match config {
+        .Some(c) => c.timezone.clone(),
+        .None => .None,
+    }
+    let jobs_path = layout.in_home("cron/jobs.json")
+    let routines: Option<fragment.cli.home.routines.Routines> = if src.get(jobs_path).is_some() {
+        let jobs = fragment.cli.home.rules.parsed(src.read(jobs_path)?)
+        .Some(fragment.cli.home.routines.routines(fragment.cli.home.routines.jobs_of(jobs), zone, now_s, layout.attention))
+    } else {
+        .None
+    }
+    // offline: the caller's upload limit is read when the files are brought
+    let plan = fragment.cli.home.plan.plan(src, layout, fragment.cli.home.plan.FILES_MAX_BYTES, fragment.cli.home.plan.FILES_MAX, .None)
+    let bytes = 0u64
+    for e in src.entries() {
+        bytes += e.size
+    }
+    Survey {
+        format: FORMAT,
+        layout: layout.name.clone(),
+        source: SourceFacts {
+            kind: src.kind(),
+            files: src.entries().len(),
+            bytes,
+            unread: src.unread.clone(),
+            skipped: seq.map(src.skipped[..std.num.min(src.skipped.len(), SKIPPED_SHOWN)], { e => e.path.clone() }),
+            skipped_count: src.skipped.len(),
+        },
+        sessions: fact(src, layout.in_home("state.db")),
+        soul: fact(src, layout.in_home("SOUL.md")),
+        memories: memories(src, layout),
+        memory_store: fact(src, layout.in_home("memory_store.db")),
+        config,
+        skills: fragment.cli.home.skills.skills(src, layout.in_home("skills"), layout.managed_skills.clone(), layout.attention)?,
+        routines,
+        parts: parts(src, layout),
+        restricted_folders: src.restricted_folders.clone(),
+        files: plan.counted(fragment.cli.home.plan.FILES_MAX_BYTES, fragment.cli.home.plan.FILES_MAX),
+    }
+}
+
+/// Bytes as a person reads them.
+pub fn size(bytes: u64) -> str {
+    let units: [str; 5] = ["bytes", "KB", "MB", "GB", "TB"]
+    let v = bytes.to_f64()
+    let u = 0u64
+    while v >= 1000.0 && u + 1 < units.len() {
+        v = v / 1000.0
+        u += 1
+    }
+    if u == 0 {
+        "$bytes bytes"
+    } else {
+        "${base.decimals(v, 1)} ${units[u]}"
+    }
+}
+
+/// A survey as a person reads it.
+pub fn print(s: Survey) needs { fcli.All } {
+    os.line("A home (${s.source.kind}, ${s.source.files} files, ${size(s.source.bytes)}), read as layout ${s.layout}")
+    match s.sessions {
+        .Some(f) => os.line("Chats: ${f.path} (${size(f.bytes)}); `fragment session import` brings them"),
+        .None => os.line("Chats: none (no state.db)"),
+    }
+    let entries = 0u64
+    for m in s.memories {
+        entries += m.entries
+    }
+    os.line("SOUL.md: ${if s.soul.is_some() { "yes" } else { "none" }}; memories: ${s.memories.len()} files, $entries entries")
+    if s.config is .Some(c) {
+        os.line("Settings: time zone ${(c.timezone ?? "UTC")}, model ${(c.model ?? "not named")}")
+    }
+    let (own, edited) = (0u64, 0u64)
+    for k in s.skills.listed {
+        if k.comes_over {
+            own += 1
+        }
+        if !k.comes_over && !k.changed.is_empty() || (k.provenance is .ModifiedBundled | .ModifiedHub | .HubUnchecked) {
+            edited += 1
+        }
+    }
+    os.line("Skills: $own come over, $edited with changes to keep, ${s.skills.listed.len() - own - edited + s.skills.bundled_as_shipped} replaced by this platform's")
+    if s.routines is .Some(r) {
+        let dst = if r.dst == .Some(true) { "; its zone moves its clocks" } else { "" }
+        os.line("Routines: ${r.routines} of ${r.jobs.len()} jobs (in UTC, from ${r.zone}$dst)")
+    }
+    for (name, list) in s.parts.pairs() {
+        os.line("$name: ${if list.is_empty() { "none" } else { std.text.join(seq.map(list, { p => p.name.clone() }), ", ") }}")
+    }
+    if !s.restricted_folders.is_empty() {
+        os.line("Restricted team Brain folders (narrower audience than the full team):")
+        for b in s.restricted_folders {
+            os.line("  brain ${b.brain} (${b.members} members):")
+            for folder in b.folders {
+                let who = if folder.readers.is_empty() { "none listed" } else { std.text.join(folder.readers, ", ") }
+                os.line("    - ${folder.path} (${folder.access}; ${folder.readers.len()} reader${if folder.readers.len() == 1 { "" } else { "s" }}: $who)")
+            }
+        }
+    }
+    if s.source.skipped_count > 0 {
+        os.line("Left out unread, their names saying they may hold a password or key: ${s.source.skipped_count} (${std.text.join(seq.first_of(s.source.skipped, 5), ", ")})")
+    }
+    let f = s.files
+    os.line("Files: ${f.brought.files} brought (${size(f.brought.bytes)}), ${f.left.files} left behind (${size(f.left.bytes)})")
+    for (why, r) in f.left_by_why.entries_view() {
+        os.line("  ${r.files} file${if r.files == 1 { "" } else { "s" }} (${size(r.bytes)}): ${f.said(why)}")
+    }
+    if f.upload_max_bytes.is_none() {
+        os.line("  Planned without your upload limit (read when the files are brought): a file past it stays behind then, listed.")
+    }
+}
+

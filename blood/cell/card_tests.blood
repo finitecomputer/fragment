@@ -1,0 +1,11 @@
+/// How the log says a verdict: pure of the host (the Rust
+/// had no unit test of it).
+namespace fragment.cell.card
+
+test "slice 4: a verdict is said as Rust's Debug says it" {
+    assert verdict_shown(fragment.core.card.schedule.Verdict.Kept) == "Kept"
+    assert verdict_shown(fragment.core.card.schedule.Verdict.LeftUpload) == "LeftUpload"
+    assert verdict_shown(fragment.core.card.schedule.Verdict.Stale) == "Stale"
+    assert verdict_shown(fragment.core.card.schedule.Verdict.Retry { at: 17 }) == "Retry { at: 17 }"
+    assert verdict_shown(fragment.core.card.schedule.Verdict.GaveUp { failures: 3 }) == "GaveUp { failures: 3 }"
+}

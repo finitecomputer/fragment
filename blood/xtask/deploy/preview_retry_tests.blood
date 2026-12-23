@@ -1,0 +1,275 @@
+/// What a branch preview takes for its own after a deploy that stopped
+/// half way, and what of its checkout its fingerprint covers.
+namespace fragment.xtask.deploy.preview
+
+/// The tree's cell's classes, by name.
+priv fn cells_classes() -> Vec<str> needs { task.All } fails { base.Oops } {
+    let config = fragment.devstack.read_config(fragment.devstack.cell_dir())?
+    js.items(js.at(js.at(config, "durable_objects"), "bindings")).map({ b => js.word(b, "class_name") })
+}
+
+/// A fleet whose admin Worker, at `status`, answers `changes` in place of
+/// its release for those classes (null: not at all), and whose admin
+/// route's header names `header`.
+priv fn forward(names: [str], cell: str, header: str, admin: str, status: u16, changes: std.json.Value) -> Fleet {
+    let objects = objects_at(names, admin)
+    for (class, answer) in js.members(changes) {
+        if answer.is_null() { js.drop(mut objects, class) } else { js.put(mut objects, class, answer.clone()) }
+    }
+    Fleet { cell: cell.clone(), header: header.clone(), cell_objects: objects_at(names, cell), admin: admin.clone(), status, admin_objects: objects }
+}
+
+priv fn refused_by(release: str) -> std.json.Value {
+    js.obj([("refusedBy", js.of(release))])
+}
+
+test "retry after admin upload failed requires the attempted cell and old admin" {
+    provide { task.Host } {
+        let saved = State {
+            deploying: .Some("aabbccddeeff-dirty-window-100-"),
+            owned: none_owned(),
+            ..state()
+        }
+        let expected = target_classes(fragment.devstack.repo_root())?
+        saved.deploying_classes = expected.clone()
+        let names = cells_classes()?
+        let old = "123456789abc"
+        let new = "aabbccddeeff-dirty-123"
+        let other = "666666666666"
+        let later = "aabbccddeeff-dirty-456"
+        let refused = js.obj([("Registry", refused_by(new)), ("Computer", refused_by(new))])
+        let split = forward(names, new, new, old, 503, refused)
+        assert probed_at(split, expected, .Some(saved.clone()))?.0 == new
+        // The same response cannot confirm completion or ordinary reuse.
+        assert probed_at(split, expected, .None).is_err()
+        let whole = forward(names, new, new, new, 200, js.obj([("Registry", js.obj([("release", js.of(new))]))]))
+        assert probed_at(whole, expected, .None)?.0 == new
+        let incomplete = forward(names, new, new, new, 200, js.obj([("FiniteAgent", .Null)]))
+        assert probed_at(incomplete, expected, .None).is_err()
+        let mixed = forward(names, new, new, old, 503, js.obj([("Registry", refused_by(new)), ("Computer", js.obj([("release", js.of(old))]))]))
+        assert probed_at(mixed, expected, .Some(saved.clone()))?.0 == new
+        let stale = forward(names, new, new, old, 200, js.obj([("Registry", js.obj([("release", js.of(old))]))]))
+        assert probed_at(stale, expected, .None).is_err()
+        let both = js.obj([("refusedBy", js.of(new)), ("error", js.text("offline"))])
+        let offline = js.obj([("error", js.text("offline"))])
+        for invalid in [
+            stale,
+            forward(names, new, old, old, 503, refused),
+            forward(names, new, later, old, 503, js.obj([("Registry", refused_by(later))])),
+            forward(names, new, new, new, 503, refused),
+            forward(names, other, other, old, 503, refused),
+            forward(names, new, new, other, 503, refused),
+            forward(names, new, new, old, 500, refused),
+            forward(names, new, new, old, 200, refused),
+            forward(names, new, new, old, 503, js.obj([("Registry", refused_by(later))])),
+            forward(names, new, new, old, 503, js.obj([("Registry", both)])),
+            forward(names, new, new, old, 503, js.obj([("Registry", refused_by(new)), ("Computer", refused_by(other))])),
+            forward(names, new, new, old, 503, js.obj([("Registry", refused_by(new)), ("Computer", offline)])),
+            forward(names, new, new, old, 503, js.obj([("Registry", js.obj([("release", js.of(old))]))])),
+        ] {
+            assert probed_at(invalid, expected, .Some(saved.clone())).is_err()
+        }
+        saved.attached = true
+        assert probed_at(split, expected, .Some(saved.clone())).is_err()
+        saved.attached = false
+        saved.owned = .None
+        assert probed_at(split, expected, .Some(saved.clone())).is_err()
+    }
+}
+
+test "observed partial cell survives another failed attempt until verified" {
+    provide { task.Host } {
+        let old = "123456789abc"
+        let partial = "bbbbbbbbbbbb-dev"
+        let split = Fleet {
+            cell: "$partial",
+            header: "$partial",
+            cell_objects: objects_at(["Registry", "Added"], partial),
+            admin: "$old",
+            status: 503,
+            admin_objects: js.obj([("Registry", refused_by(partial))]),
+        }
+        let saved = State { owned: none_owned(), profile: .Some(fragment.xtask.build.Profile.Release), classes: sorted.Set.of(["Registry"]), ..state() }
+        let b: sorted.Set<str> = sorted.Set.of(["Registry", "Added"])
+        saved.begin(partial, b)
+        let c = Publish { source: "c", profile: fragment.xtask.build.Profile.Release }
+        let target: sorted.Set<str> = sorted.Set.of(["Registry", "Different"])
+        assert !at_fleet(split, { origin => try saved.check_live(origin, c, target) })?
+        saved.begin(c.id("cccccccccccc"), target)
+        // C fails before the cell upload. Restart with B still live.
+        let resumed = reread(saved)?
+        assert base.must(resumed.observed.get(partial), "it is kept").list() == b.list()
+        let d = Publish { source: "d", profile: fragment.xtask.build.Profile.Dev }
+        assert !at_fleet(split, { origin => try resumed.check_live(origin, d, target) })?
+        assert at_fleet(healthy("eeeeeeeeeeee-dev", target), { origin => try resumed.check_live(origin, d, target) }).is_err()
+        assert at_fleet(healthy(partial, saved.classes), { origin => try resumed.check_live(origin, d, target) }).is_err()
+        let release = d.id("dddddddddddd")
+        resumed.begin(release, target)
+        let (verified, _) = probed_at(healthy(release, target), resumed.deploying_classes, .None)?
+        assert verified == release
+        resumed.complete(d, verified)
+        assert resumed.observed.is_empty() && resumed.deploying.is_none()
+        assert resumed.profile == .Some(fragment.xtask.build.Profile.Dev)
+        assert !resumed.accepts_retry(partial) && !resumed.accepts_retry(old)
+    }
+}
+
+test "interrupted sync only accepts the recorded old or attempted release" {
+    let open = State { deploying: .Some("aabbccddeeff-dirty-window-100-"), ..state() }
+    assert open.accepts_retry("123456789abc")
+    assert open.accepts_retry("aabbccddeeff-dirty-100")
+    assert open.accepts_retry("aabbccddeeff-dirty-123")
+    assert !open.accepts_retry("aabbccddeeff-dirty-99")
+    assert !open.accepts_retry("aabbccddeeff-dirty-bad")
+    assert !open.accepts_retry("666666666666-dirty-123")
+    assert !open.accepts_retry("aabbccddeeff")
+
+    let bounded = State { deploying: close_dirty_window("aabbccddeeff-dirty-window-100-", 150), ..state() }
+    assert bounded.accepts_retry("aabbccddeeff-dirty-100")
+    assert bounded.accepts_retry("aabbccddeeff-dirty-150")
+    assert !bounded.accepts_retry("aabbccddeeff-dirty-99")
+    assert !bounded.accepts_retry("aabbccddeeff-dirty-151")
+    assert parse_deployed_line("deployed aabbccddeeff-dirty-123, every object class answering it:") == .Some("aabbccddeeff-dirty-123")
+    assert parse_deployed_line("deployed not-valid!, every object class answering it:") == .None
+}
+
+test "legacy dirty publish pins exact release so mismatch stays rejected on retry" {
+    provide { task.Host } {
+        let classes: sorted.Set<str> = sorted.Set.of(["Registry"])
+        let saved = State { owned: none_owned(), classes: classes.clone(), ..state() }
+        let window = "aabbccddeeff-dirty-window-100-"
+        saved.begin(window, classes)
+        let pinned = saved.record_publish_outcome(window, true, true, .Some("aabbccddeeff-dirty-120"), 125)?
+        assert pinned == "aabbccddeeff-dirty-120"
+
+        // Reload as if inventory or post-deploy verification failed, while a
+        // different same-HEAD dirty release B is actually live.
+        let restarted = reread(saved)?
+        let req = Publish { source: "sha256:abc", profile: fragment.xtask.build.Profile.Release }
+        assert at_fleet(healthy("aabbccddeeff-dirty-121", classes), { origin => try restarted.check_live(origin, req, classes) }).is_err()
+        assert !restarted.accepts_retry("aabbccddeeff-dirty-121")
+        assert restarted.accepts_retry("aabbccddeeff-dirty-120")
+
+        // Failed legacy exit closes the window immediately before inventory/probe.
+        let failed = State { owned: none_owned(), classes: classes.clone(), ..state() }
+        failed.begin(window, classes)
+        let closed = failed.record_publish_outcome(window, true, false, .None, 125)?
+        assert closed == "aabbccddeeff-dirty-window-100-125"
+        let reloaded = reread(failed)?
+        assert reloaded.accepts_retry("aabbccddeeff-dirty-125")
+        assert !reloaded.accepts_retry("aabbccddeeff-dirty-126")
+
+        // Missing or mismatched ID on exit 0 still closes the window before save().
+        let missing = State { owned: none_owned(), classes: classes.clone(), ..state() }
+        missing.begin(window, classes)
+        assert (try missing.record_publish_outcome(window, true, true, .None, 130)).is_err()
+        let reloaded_missing = reread(missing)?
+        assert reloaded_missing.deploying == .Some("aabbccddeeff-dirty-window-100-130")
+        assert !reloaded_missing.accepts_retry("aabbccddeeff-dirty-131")
+    }
+}
+
+test "legacy protocol requires full verifiable deploy contract" {
+    provide { task.Host } {
+        let dir = paths.join(os.temp_dir(), fragment.devstack.random_hex(12))
+        sh.create_dir_all(paths.join(dir, "xtask/src"))?
+        sh.write(paths.join(dir, "xtask/src/deploy.rs"), " \"--pinned-only\" ")?
+        assert (try Protocol.at(dir)).is_err() // pinned-only alone lacks admin, cleaner, --no-build and health endpoints
+        sh.write(paths.join(dir, "xtask/src/deploy.rs"), " \"--pinned-only\" \"--no-build\" \"/healthz/objects\" \"/healthz/admin\" \"--cleaner\" ")?
+        assert Protocol.at(dir)? == Protocol.Legacy
+        sh.remove_dir_all(dir)?
+    }
+}
+
+test "reset publishes after seeding and sweeps only the retired run" {
+    let s = state()
+    s.pending.push("abcdefabcd")
+    let restarted = reread(s)?
+    restarted.validate("/test")?
+    restarted.require_run("0123456789")?
+    restarted.publish("abcdefabcd")
+    let after = reread(restarted)?
+    assert (try after.require_run("0123456789")).is_err()
+    after.require_run("abcdefabcd")?
+    assert after.pending == ["0123456789"]
+    assert (try after.validate("/different")).is_err()
+}
+
+test "refuses unsafe state before opening a path or sweeping" {
+    for bad in [
+        State { branch: "preview", ..state() },
+        State { branch: "some-team", ..state() },
+        State { pending: ["../secrets"], ..state() },
+        State { pending: ["0123456789"], ..state() },
+    ] {
+        assert (try bad.validate("/test")).is_err()
+    }
+}
+
+test "private atomic state and exclusive access" {
+    provide { task.Host } {
+        let dir = paths.join(os.temp_dir(), fragment.devstack.random_hex(12))
+        private(dir)?
+        let path = paths.join(dir, "lock")
+        let guard = lock(path)?
+        defer guard.close()
+        let again = try lock(path)
+        let refused = again.is_err()
+        if move again is .Ok(second) { second.close() }
+        assert refused
+        // Parallel tests fork git. A fork can briefly inherit the open file
+        // description before exec, so explicitly unlock before reacquiring.
+        guard.unlock() catch { e => fail base.oops("$e") }
+        let next = lock(path)?
+        next.close()
+        let file = paths.join(dir, "state.json")
+        write(file, b"old")?
+        write(file, b"new")?
+        assert sh.read_text(file)? == "new"
+        let kept = files.metadata(file) catch { e => fail base.oops("$e") }
+        assert kept.mode & 0o777 == 0o600
+        sh.remove_dir_all(dir)?
+    }
+}
+
+test "checkout fingerprint covers dirty new deleted and ignored inputs" {
+    provide { task.Host } {
+        let root = paths.join(os.temp_dir(), fragment.devstack.random_hex(12))
+        private(root)?
+        let _ = git(root, ["init", "-q"])?
+        sh.write(paths.join(root, ".gitignore"), "target/\n")?
+        sh.write(paths.join(root, "file"), "one")?
+        let _ = git(root, ["add", "file", ".gitignore"])?
+        let _ = git(root, ["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "-qm", "sample"])?
+        let clean = source(root)?
+        let inputs = base.must(fragment.xtask.image.by_name("hermes"), "it is an image").inputs
+        assert changed(root, clean, inputs)? == .None
+        sh.create_dir_all(paths.join(root, "templates/skills"))?
+        sh.write(paths.join(root, "templates/skills/SKILL.md"), "profile change")?
+        assert changed(root, clean, inputs)? == .None
+        sh.create_dir_all(paths.join(root, "images/hermes"))?
+        let docker = paths.join(root, "images/hermes/Dockerfile")
+        sh.write(docker, "one")?
+        let first = changed(root, clean, inputs)?
+        assert first.is_some()
+        sh.write(docker, "two")?
+        let second = changed(root, clean, inputs)?
+        assert second.is_some() && second != first
+        sh.remove_file(docker)?
+        sh.remove_file(paths.join(root, "templates/skills/SKILL.md"))?
+        assert changed(root, clean, inputs)? == .None
+        assert fragment.xtask.build.checkout_commit_at(root) == .Some(clean.clone())
+        sh.write(paths.join(root, "file"), "two")?
+        let edited = source(root)?
+        assert clean != edited
+        sh.create_dir_all(paths.join(root, "target"))?
+        sh.write(paths.join(root, "target/log"), "ignored")?
+        assert edited == source(root)?
+        sh.write(paths.join(root, "new"), "more")?
+        let new = source(root)?
+        assert edited != new
+        sh.remove_file(paths.join(root, "file"))?
+        assert new != source(root)?
+        sh.remove_dir_all(root)?
+    }
+}

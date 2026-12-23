@@ -1,0 +1,190 @@
+namespace fragment.core.public_error
+
+/// Goal: an object the runtime would not run now is a busy server,
+/// never the platform's failure. Method: the words a call throws then,
+/// Cloudflare's and a self-hosted box's as the cell's `worker::Error`
+/// says them, and other throws (FIN-1237).
+test "an object the runtime will not run is a busy server" {
+    for busy in [
+        "Error: Durable Object is overloaded. Too many requests queued.",
+        "Error: Durable Object is overloaded. Requests queued for too long.",
+        "Error: Durable Object is overloaded. The node has no room to run it now (route failed: CapacityExhausted)",
+    ] {
+        assert thrown(busy) == fragment.proto.ErrorCode.NodeFull // {busy}
+    }
+    for failed in ["Error: route failed: RuntimeFailed", "TypeError: Cannot read properties of undefined", "Error: Network connection lost.", ""] {
+        assert thrown(failed) == fragment.proto.ErrorCode.HostFailed // {failed}
+    }
+    assert fragment.proto.ErrorCode.NodeFull.status() == 503
+    assert redacted(fragment.proto.ErrorCode.NodeFull) == .None // its words are the asker's: {BUSY}
+}
+
+/// Goal: the platform's own failure names none of its internals past
+/// the edge. Method: messages of the kinds the cell makes today (a
+/// JavaScript error, a D1 error, a vendor's answer, a binding's name,
+/// an internal id).
+test "internal failures say only a sentence and a reference" {
+    let internals = [
+        "facets.get: TypeError: Cannot read properties of undefined (reading 'fetch')\n    at Object.get (worker.js:1:2345)",
+        "D1_ERROR: no such table: ledger_rows: SQLITE_ERROR",
+        "WorkOS refused github's token (401): Invalid API key sk_live_abc",
+        "the secret bound as STRIPE_KEY is missing from the store, or empty",
+        "export 0f3a9c1e's archive is missing",
+        "code.storage push: 500 {\"error\":\"internal\",\"trace\":\"/srv/app.go:120\"}",
+    ]
+    for message in internals {
+        let said = public_message(fragment.proto.ErrorCode.HostFailed, message, "8c1e2f3a4b5c6d7e-SJC")
+        assert said.ends_with("(reference 8c1e2f3a4b5c6d7e-SJC)") // {said}
+        for leak in ["TypeError", "worker.js", "D1_ERROR", "SQLITE", "sk_live", "STRIPE_KEY", "0f3a9c1e", "trace", "WorkOS", "code.storage"] {
+            assert !said.contains(leak) // {message:?} said {said:?}
+        }
+    }
+}
+
+/// Goal: a refusal the asker acts on keeps its words. Method: every
+/// other code, with a message that tells them what to do.
+test "refusals for the asker keep their message" {
+    let theirs = [
+        fragment.proto.ErrorCode.InvalidRequest,
+        fragment.proto.ErrorCode.Unauthenticated,
+        fragment.proto.ErrorCode.Forbidden,
+        fragment.proto.ErrorCode.NotFound,
+        fragment.proto.ErrorCode.UnknownOperation,
+        fragment.proto.ErrorCode.NoCode,
+        fragment.proto.ErrorCode.AlreadyExists,
+        fragment.proto.ErrorCode.ConflictingBody,
+        fragment.proto.ErrorCode.Conflict,
+        fragment.proto.ErrorCode.TooLarge,
+        fragment.proto.ErrorCode.AppFailed,
+        fragment.proto.ErrorCode.UpstreamFailed,
+        fragment.proto.ErrorCode.RateLimited,
+        fragment.proto.ErrorCode.BudgetUsedUp,
+        fragment.proto.ErrorCode.StorageFull,
+        fragment.proto.ErrorCode.NodeFull,
+        fragment.proto.ErrorCode.WontWake,
+        fragment.proto.ErrorCode.NotConnected,
+        fragment.proto.ErrorCode.SchemaRefused,
+        fragment.proto.ErrorCode.Deploying,
+    ]
+    for code in theirs {
+        assert public_message(code, "name it in lower case", "r") == "name it in lower case" // {code:?}
+    }
+}
+
+/// Goal: a registry outage names none of the registry's internals
+/// past the edge: its own refusal (a storage error) is wrapped in
+/// `registry_unavailable`. Method: the message the cell makes of one.
+test "a registry outage says only a sentence and a reference" {
+    let message = "the identity registry did not answer (D1_ERROR: database is locked: SQLITE_BUSY); try again shortly"
+    let said = public_message(fragment.proto.ErrorCode.RegistryUnavailable, message, "8c1e2f3a4b5c6d7e-SJC")
+    assert said.ends_with("(reference 8c1e2f3a4b5c6d7e-SJC)") // {said}
+    assert said.contains("try again") // {said}
+    for leak in ["D1_ERROR", "SQLITE", "locked"] {
+        assert !said.contains(leak) // {said}
+    }
+}
+
+/// Goal: a refusal the platform marked as its own failure says only a
+/// sentence and a reference, whatever its body: one too large to read
+/// (a long runtime diagnostic), not JSON, or naming another code, as
+/// much as a whole one. A marked refusal the asker acts on
+/// (`schema_refused`, a 500 too) passes as it came. Method: each
+/// redacted code's mark with each body, then every other code's mark.
+test "a marked refusal is said from its mark whatever its body" {
+    let diagnostic = "TypeError: storage.list failed: D1_ERROR ${std.text.repeat("at worker.js:1:2345 ", 5000)}"
+    for code in REDACTED {
+        let whole = fragment.proto.ErrorBody { error: code, message: diagnostic.clone(), reason: .None, retry_after_ms: .Some(2000) }
+        let other = fragment.proto.ErrorBody { error: fragment.proto.ErrorCode.InvalidRequest, message: "D1_ERROR", reason: .None, retry_after_ms: .None }
+        let reads: Vec<(Option<fragment.proto.ErrorBody>, Option<u64>)> = [(.Some(whole), .Some(2000)), (.None, .None), (.Some(other), .None)]
+        for (read, retry) in reads {
+            let said = base.must(said(mark(code), read, "8c1e2f3a4b5c6d7e-SJC"), "it is there")
+            assert (said.error, said.error.status(), said.retry_after_ms) == (code, code.status(), retry) // {read:?}
+            assert said.message.ends_with("(reference 8c1e2f3a4b5c6d7e-SJC)") // {}
+            assert !said.message.contains("D1_ERROR") && !said.message.contains("worker.js") // {}
+        }
+    }
+    let schema = fragment.proto.ErrorBody { error: fragment.proto.ErrorCode.SchemaRefused, message: "drop the column first", reason: .None, retry_after_ms: .None }
+    assert said(mark(fragment.proto.ErrorCode.SchemaRefused), .Some(schema), "r") == .None
+    assert said(mark(fragment.proto.ErrorCode.SchemaRefused), .None, "r") == .None // an unread schema refusal passes as it came
+    for code in [fragment.proto.ErrorCode.Unauthenticated, fragment.proto.ErrorCode.Forbidden, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.UpstreamFailed, fragment.proto.ErrorCode.NodeFull] {
+        assert said(mark(code), .None, "r") == .None // {code:?}
+    }
+}
+
+/// Goal: the mark names its refusal's code, and a mark that names none
+/// is said as the platform's own failure. Method: every code there,
+/// then a mark of no code (an older release's `1`, a typo).
+test "a mark names its code" {
+    for code in [REDACTED[0], REDACTED[1], fragment.proto.ErrorCode.SchemaRefused, fragment.proto.ErrorCode.NotFound, fragment.proto.ErrorCode.AppFailed] {
+        assert marked(mark(code)) == code
+    }
+    assert mark(fragment.proto.ErrorCode.HostFailed) == "host_failed"
+    for unknown in ["1", "", "Host_Failed", "host failed"] {
+        assert marked(unknown) == fragment.proto.ErrorCode.HostFailed // {unknown:?}
+        assert said(unknown, .None, "r").is_some() // {unknown:?}
+    }
+    for code in REDACTED {
+        assert redacted(code).is_some() // {code:?}
+    }
+}
+
+/// Goal: an app (or a computer image, or a vendor) cannot pass its
+/// answer off as the platform's refusal: the mark it sent, in any
+/// case, is dropped where its answer enters, so the edge never says
+/// it as its own nor logs its words under a reference. Method: an app's headers
+/// with the mark forged two ways among headers that stay.
+test "a foreign answer cannot forge the platforms mark" {
+    let sent: Vec<str> = ["content-type", "X-Fragment-Platform-Refusal", "x-fragment-refusal", "x-fragment-platform-refusal", "x-fragment-platform-refusals", "set-cookie"]
+    assert forged(sent) == ["X-Fragment-Platform-Refusal", "x-fragment-platform-refusal"]
+    let kept: Vec<str> = sent.filter({ n => !forged([n.clone()]).contains(n) })
+    assert !kept.any({ n => std.text.eq_ignore_ascii_case(n, MARK) }) // a forged refusal is said as the platform's: {kept:?}
+    assert forged(["content-type", ""]).is_empty()
+}
+
+/// Goal: a sign-in's page names only an OAuth error code, never words
+/// a link brought. Method: the registered codes, then text, markup and
+/// an over-long one.
+test "a sign in page names only an oauth code" {
+    for code in ["access_denied", "invalid_request", "server_error", "temporarily_unavailable"] {
+        assert oauth_error(code) == .Some(code.clone())
+    }
+    let long = std.text.repeat("a", OAUTH_ERROR_MAX_BYTES + 1)
+    for words in ["", "your account is locked: call +1 555 0100", "<b>x</b>", "Access_Denied", long] {
+        assert oauth_error(words) == .None // {words:?}
+    }
+}
+
+/// Goal: a sign-in's page says why it did not finish in the words of
+/// the provider of that very sign-in (the identity door's own
+/// explanations, WorkOS's), bounded, and never words a link brought.
+/// Method: the door's explanations bound to this browser's sign-in,
+/// then the same unbound, control characters, an over-long one and
+/// an empty one.
+test "a sign in page says its own providers words alone" {
+    for why in [
+        "the sign-in provider has not verified the email \"jo@corp.e2e.test\", and this door vouches for no address in its domain",
+        "the sign-in provider said: a failure the test asked for",
+        "the sign-in provider's answer was not one to trust: the id_token's signature does not verify; start the sign-in again",
+    ] {
+        assert oauth_description(why, true) == .Some(why.clone())
+        assert oauth_description(why, false) == .None // a link's words: {why:?}
+    }
+    assert oauth_description("line one\nline\u{7}two", true) == .Some("line one line two")
+    let long = std.text.repeat("a", OAUTH_DESCRIPTION_MAX_CHARS + 50)
+    assert oauth_description(long, true).map({ move s => std.text.char_count(s) }) == .Some(OAUTH_DESCRIPTION_MAX_CHARS)
+    for nothing in ["", "\n\t", "   "] {
+        assert oauth_description(nothing, true) == .None // {nothing:?}
+    }
+}
+
+/// Goal: a reference is Cloudflare's ray when it is one, and nothing a
+/// request could use to put words in a refusal. Method: a real ray,
+/// then a missing one and near misses, each falling back.
+test "a reference is the ray or ours" {
+    assert reference(.Some("8c1e2f3a4b5c6d7e-SJC"), "ours") == "8c1e2f3a4b5c6d7e-SJC"
+    let long = std.text.repeat("a", REFERENCE_MAX_BYTES + 1)
+    let bads: Vec<Option<str>> = [.None, .Some(""), .Some("x) contact evil.example"), .Some("a\nb"), .Some(long)]
+    for bad in bads {
+        assert reference(bad, "ours") == "ours" // {bad:?}
+    }
+}

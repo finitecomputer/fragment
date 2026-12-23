@@ -1,0 +1,99 @@
+/// Its owner's steps: its door started, their app linked and unlinked.
+namespace simplex
+
+// The door's invitation, looked for this many times a second apart once
+// asked (two steps a round).
+const INVITE_LOOKS_MAX: u64 = 30
+
+/// Its owner's app answering that invitation, looked for after each of
+/// these waits: about 8 minutes, as long as a person takes to scan a code
+/// (two steps a look: with the invitation's, 212 of a job's 256).
+const LINK_WAITS_MS: [(u64, i64); 3] = [(30, 2_000), (24, 5_000), (20, 15_000)]
+
+@derive(app.Shape) struct Named { name: str, @app.Shape(omit_empty) keep: Option<bool> }
+@derive(app.Shape) struct OfDoor { @app.Shape(omit_empty) door: Option<std.json.Value> }
+@derive(app.Shape) struct Connection { connected: bool, @app.Shape(omit_empty) error: Option<str> = .None, @app.Shape(omit_empty) started: Option<std.json.Value> = .None }
+
+/// `keep`: its owner's word on their SimpleX chat with their old agent,
+/// where its door holds one (its connect refuses `staged` until they say).
+fn connect(it: Named, job: app.Job) -> Connection needs { app.Host } fails { base.Oops } {
+    let a = door(job, "connect", app.json(it), [("x-door-secret", "{{SIMPLEX_DOOR_SECRET}}")])?
+    if a.status != 200 {
+        let error = answered(a)
+        job.tell("failed", Failure { n: .None, why: error.clone(), code: .Some(code_of(a)), step: .Some("connect") })?
+        return Connection { connected: false, error: .Some(error) }
+    }
+    // its door, its life's: a delivery from any other is no one's here
+    job.tell("connected", OfDoor { door: app.held(a.said, "door") })?
+    Connection { connected: true, started: app.held(a.said, "started") }
+}
+
+@derive(app.Shape) struct Link { @app.Shape(omit_empty) invited: Option<bool> = .None, @app.Shape(omit_empty) linked: Option<bool> = .None, @app.Shape(omit_empty) why: Option<str> = .None }
+
+fn uninvited(why: str) -> Link { Link { invited: .Some(false), why: .Some(why.clone()) } }
+
+fn link(_: std.json.Value, job: app.Job) -> Link needs { app.Host } fails { base.Oops } {
+    // numbered: an unlink after it means its invitation is kept by no one
+    let n = job.call<Nothing, Number>("asking", Nothing {})?.n
+    let asked = door(job, "link", app.json(Number { n }))?
+    if asked.status != 202 {
+        let why = answered(asked)
+        job.tell("failed", Failure { n: .Some(n), why: why.clone(), code: .Some(code_of(asked)), step: .Some("link") })?
+        return uninvited(why)
+    }
+    let invitation = std.json.Value.Null
+    let looks = 0u64
+    while looks < INVITE_LOOKS_MAX && invitation.is_null() {
+        looks += 1
+        job.sleep(1000)?
+        let runner = runner_of(job)?
+        // linked already: its door asks no invitation of a link it holds
+        if applib.is_word(runner, "phase", "linked") { return linked_to(job, n, runner)? }
+        if !(applib.word(runner, "link") ?? "").is_empty() { invitation = runner }
+    }
+    if invitation.is_null() {
+        job.tell("failed", Failure { n: .Some(n), why: "no invitation yet", code: .None, step: .Some("link") })?
+        return uninvited("no invitation yet")
+    }
+    let own = applib.word(invitation, "link") ?? ""
+    let short = applib.word(invitation, "short") ?? ""
+    let kept = job.call<Invited, IsKept>("invited", Invited { n, link: own.clone(), short: if short.is_empty() { .None } else { .Some(short) }, qr: .Some(js.at(invitation, "qr")) })?.kept
+    if !kept { return uninvited("unlinked since") }
+    // its owner's app answering it; another link or an unlink asked since
+    // (a phase or an invitation not this one's) ends the watch
+    for (times, ms) in LINK_WAITS_MS {
+        for _ in 0..times {
+            job.sleep(ms)?
+            let runner = runner_of(job)?
+            if applib.is_word(runner, "phase", "linked") { return linked_to(job, n, runner)? }
+            if !applib.is_word(runner, "phase", "inviting") || !applib.is_word(runner, "link", own) { return Link { invited: .Some(true), linked: .Some(false) } }
+        }
+    }
+    Link { invited: .Some(true), linked: .Some(false) }
+}
+
+/// Whom its door says it is linked to, kept as link `n`'s.
+fn linked_to(job: app.Job, n: i64, runner: std.json.Value) -> Link needs { app.Host } fails { base.Oops } {
+    let kept = job.call<Them, IsKept>("linked", Them { n, name: applib.word(runner, "name") ?? "" })?.kept
+    if kept { Link { linked: .Some(true) } } else { Link { linked: .Some(false), why: .Some("unlinked since") } }
+}
+
+/// A look at whom its door is linked to now, for an invitation answered
+/// after its link stopped watching: kept while no link or unlink is
+/// asked meanwhile.
+fn check(_: std.json.Value, job: app.Job) -> Link needs { app.Host } fails { base.Oops } {
+    // the link it looks for, read as a step (a job reads nothing else)
+    let n = job.call<Nothing, Number>("current", Nothing {})?.n
+    let runner = runner_of(job)?
+    if !applib.is_word(runner, "phase", "linked") { return Link { linked: .Some(false) } }
+    linked_to(job, n, runner)?
+}
+
+@derive(app.Shape) struct Unlinked { unlinked: bool }
+
+fn unlink(_: std.json.Value, job: app.Job) -> Unlinked needs { app.Host } fails { base.Oops } {
+    let n = job.call<Asked, Number>("asking", Asked { unlink: .Some(true) })?.n
+    let a = door(job, "unlink", app.json(Number { n }))?
+    if a.status != 202 { job.tell("failed", Failure { n: .Some(n), why: answered(a), code: .Some(code_of(a)), step: .Some("unlink") })? }
+    Unlinked { unlinked: a.status == 202 }
+}

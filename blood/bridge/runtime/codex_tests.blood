@@ -1,0 +1,110 @@
+namespace fragment.bridge.runtime.codex
+
+/// Goal: nothing that would change whom `codex` signs in as, where it
+/// calls, or what it does reaches it; the bridge's own settings neither.
+test "what codex never gets" {
+    for n in ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_HOME", "CODEX_API_KEY", "BRIDGE_RELAY_SECRET_FILE", "AZURE_OPENAI_API_KEY"] {
+        assert withheld(n) // {n}
+    }
+    for n in ["PATH", "HOME", "ANTHROPIC_API_KEY", "FRAGMENT_API"] {
+        assert !withheld(n) // {n}
+    }
+}
+
+/// Goal: each tool item shows as the step it is; a message, its
+/// reasoning and its plan are none.
+test "a tool item as a step" {
+    let run = js.obj([
+        ("type", js.text("commandExecution")),
+        ("command", js.text("/usr/bin/bash -lc 'echo hi'")),
+        ("commandActions", js.list([js.obj([("type", js.text("unknown")), ("command", js.text("echo hi"))])])),
+    ])
+    assert shown(run) == .Some(("shell", "echo hi", fragment.bridge.records.Category.Shell))
+    let read = js.obj([
+        ("type", js.text("commandExecution")),
+        ("command", js.text("/usr/bin/bash -lc 'cat a'")),
+        ("commandActions", js.list([js.obj([("type", js.text("read")), ("command", js.text("cat a")), ("name", js.text("a")), ("path", js.text("a"))])])),
+    ])
+    assert shown(read).map({ move s => s.2 }) == .Some(fragment.bridge.records.Category.Read)
+    let edit = js.obj([
+        ("type", js.text("fileChange")),
+        ("changes", js.list([js.obj([("path", js.text("/a/b.rs")), ("kind", js.obj([("type", js.text("update"))])), ("diff", js.text(""))]), js.obj([("path", js.text("/a/c.rs"))])])),
+    ])
+    assert shown(edit) == .Some(("apply_patch", "/a/b.rs, /a/c.rs", fragment.bridge.records.Category.Write))
+    assert shown(js.obj([("type", js.text("webSearch")), ("query", js.text("rust"))])).map({ move s => s.2 }) == .Some(fragment.bridge.records.Category.Web)
+    for none in ["agentMessage", "reasoning", "plan", "userMessage", "contextCompaction"] {
+        assert shown(js.obj([("type", js.of(none))])) == .None // {none}
+    }
+}
+
+/// Goal: a completed item failed only when it says so; one with no
+/// status (a web search's) completed.
+test "an item failed only when it says so" {
+    assert !failed(js.obj([("type", js.text("commandExecution")), ("status", js.text("completed")), ("exitCode", js.of(0i64))]))
+    assert !failed(js.obj([("type", js.text("webSearch")), ("query", js.text("rust"))])) // no status: completed
+    assert failed(js.obj([("type", js.text("commandExecution")), ("status", js.text("failed")), ("exitCode", .Null)]))
+    assert failed(js.obj([("type", js.text("commandExecution")), ("status", js.text("completed")), ("exitCode", js.of(2i64))]))
+    assert failed(js.obj([("type", js.text("fileChange")), ("status", js.text("declined"))]))
+}
+
+priv fn at(redirect: str) -> str {
+    "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_x&redirect_uri=$redirect&scope=openid%20profile&state=abc"
+}
+
+/// Goal: where its login waits is read from its sign-in's address, on
+/// this computer alone. Invalid: another host, scheme or path, no port,
+/// or a broken escape is none.
+test "its login is found from its sign ins address" {
+    assert callback_of(at("http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback")) == .Some(("localhost:1455", 1455))
+    assert callback_of(at("http%3A%2F%2F127.0.0.1%3A40123%2Fauth%2Fcallback")) == .Some(("127.0.0.1:40123", 40123))
+    for invalid in ["http%3A%2F%2Fevil.example%3A1455%2Fauth%2Fcallback", "https%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback", "http%3A%2F%2Flocalhost%2Fauth%2Fcallback", "http%3A%2F%2Flocalhost%3A0%2Fauth%2Fcallback", "http%3A%2F%2Flocalhost%3A1455%2Fother", "http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback%ZZ"] {
+        assert callback_of(at(invalid)) == .None // {invalid}
+    }
+    assert callback_of("https://auth.openai.com/oauth/authorize?state=abc") == .None // no redirect
+    assert unescape("a%20b+c%2F") == .Some("a b c/")
+    assert unescape("%+1") == .None // no escape
+}
+
+/// Goal: signed in, its login's own page on this computer is followed
+/// by its path alone (its id token no part). Invalid: another host or
+/// port, or no path.
+test "its logins own page is followed by its path" {
+    assert success_path("http://127.0.0.1:1455/success?id_token=eyJ.a.b&needs_setup=false", 1455) == .Some("/success")
+    assert success_path("http://localhost:1455/success", 1455) == .Some("/success")
+    for invalid in ["http://127.0.0.1:1456/success", "http://127.0.0.1:14550/success", "https://chatgpt.com/codex?source=login", "http://evil.example:1455/success", "http://127.0.0.1:1455", "/success"] {
+        assert success_path(invalid, 1455) == .None // {invalid}
+    }
+}
+
+/// Goal: of what its person pastes, its login gets the query of the
+/// address their browser ended on, and nothing else. Invalid: no code
+/// or state, a break or space in it (no header of its own), past its
+/// bound. Replay: the same address, the same query.
+test "a pasted address is its query alone" {
+    let address = "http://localhost:1455/auth/callback?code=ac_123&scope=openid+profile&state=xyz"
+    assert callback_query(address) == .Some("code=ac_123&scope=openid+profile&state=xyz")
+    assert callback_query("  $address#frag \n") == .Some("code=ac_123&scope=openid+profile&state=xyz") // trimmed, its fragment no part
+    assert callback_query(address) == callback_query(address) // replay
+    for invalid in [
+        "",
+        "signed in!",
+        "http://localhost:1455/auth/callback?state=xyz",
+        "http://localhost:1455/auth/callback?code=&state=xyz",
+        "http://localhost:1455/auth/callback?code=ac_123",
+        "http://localhost:1455/auth/callback?code=ac 123&state=xyz",
+        "http://localhost:1455/auth/callback?code=ac_123&state=xyz\r\nHost: evil",
+        "http://localhost:1455/success?code=ac_123&state=xyz",
+    ] {
+        assert callback_query(invalid) == .None // {invalid:?}
+    }
+    let long = "$address&pad=${std.text.repeat("a", SIGN_IN_ADDRESS_MAX_BYTES)}"
+    assert callback_query(long) == .None // past its bound
+    assert sign_in_ask("https://x", false).starts_with("Codex needs you") && sign_in_ask("https://x", true).starts_with("That address didn't work.")
+}
+
+/// Goal: a turn on a computer with no Codex says how to sign in there,
+/// and the bridge's memory of an agent sits beside Codex's threads.
+test "its words and its memory" {
+    assert NOT_INSTALLED.contains("codex login --device-auth") // says what to do
+    assert memory_dir(config_dir("/data/hermes"), "rowan--k3x9") == "/data/hermes/.codex/fragment-memory/rowan--k3x9"
+}

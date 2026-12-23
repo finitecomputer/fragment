@@ -1,0 +1,188 @@
+/// The little the CLI took of `dirs`, `crc32fast` and `std` that no
+/// package has: the person's folders, this process's variables and streams.
+namespace fcli
+
+/// `dirs::home_dir()`.
+pub fn home_dir() -> Option<str> needs { fcli.All } {
+    if fcli.env("HOME") is .Some(h) && !h.is_empty() {
+        return .Some(h.clone())
+    }
+    let me = system.user(os.uid()) catch { _ => return .None }
+    me.map({ move u => u.home })
+}
+
+/// `dirs::config_dir()`.
+pub fn config_dir() -> Option<str> needs { fcli.All } {
+    if fcli.macos() {
+        return fcli.home_dir().map({ move h => paths.join(h, "Library/Application Support") })
+    }
+    if fcli.env("XDG_CONFIG_HOME") is .Some(d) && paths.is_absolute(d) {
+        return .Some(d.clone())
+    }
+    fcli.home_dir().map({ move h => paths.join(h, ".config") })
+}
+
+/// `s.trim_end_matches('/')`.
+pub fn unslashed(s: str) -> str {
+    base.trim_end(s, "/")
+}
+
+/// `std::env::current_dir()`.
+pub fn current_dir() -> str needs { fcli.All } fails { os.Error } {
+    files.canonicalize(".")?
+}
+
+/// `std::path::absolute(path)`: its links and its `..` left as they are.
+pub fn absolute(path: str) -> str needs { fcli.All } fails { os.Error } {
+    if path.is_empty() {
+        fail os.error(.InvalidInput, "cannot make an empty path absolute")
+    }
+    let whole = if paths.is_absolute(path) { path.clone() } else { paths.join(fcli.current_dir()?, path) }
+    let out = "/"
+    for part in paths.components(whole) {
+        out = paths.join(out, part)
+    }
+    out
+}
+
+/// `std::env::var(name).ok()`: a variable of this run of the program, which
+/// is the process's, or what a test set in its place (`set_env`).
+pub fn env(name: str) -> Option<str> needs { fcli.All } {
+    match fcli.look({ s => s.env.with({ mut set => seq.find(set, { one => one.0 == name }) }) }) {
+        .Some((_, value)) => value.clone(),
+        .None => os.env(name),
+    }
+}
+
+/// `name` as this run of the program has it from here on, `None` for unset:
+/// what a test gave a copy of itself with `Command::env` in the Rust.
+pub fn set_env(name: str, value: Option<str>) needs { fcli.All } {
+    fcli.look({ s => s.env.with({ mut set => {
+        set = seq.keep(set, { one => one.0 != name })
+        set.push((name.clone(), value.clone()))
+    } }) })
+}
+
+/// `std::env::vars()`, those that are text.
+pub fn vars() -> Vec<(str, str)> needs { fcli.All } {
+    let buf = Vec.filled<u8>(1 << 21, 0)
+    let n = fcli.Raw.vars(mut buf)
+    assert n <= buf.len() // the kernel holds no more than this
+    let all = seq.filter_map(std.text.from_utf8_lossy(buf[..n]).split("\0"), { one => base.split_once(one, "=") })
+    for (name, value) in fcli.look({ s => s.env.with({ mut set => set.clone() }) }) {
+        all = seq.keep(all, { one => one.0 != name })
+        if value is .Some(v) {
+            all.push((name.clone(), v.clone()))
+        }
+    }
+    all
+}
+
+/// `argv[0]`: the program as it was called.
+pub fn program() -> Option<str> needs { fcli.All } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = fcli.Raw.program(mut buf)
+    if n == 0 || n > buf.len() {
+        return .None
+    }
+    .Some(base.utf8(buf[..n]) catch { _ => return .None })
+}
+
+/// `std::env::current_exe()`, near enough for a test that starts itself.
+pub fn current_exe() -> str needs { fcli.All } fails { os.Error } {
+    if fcli.macos() {
+        return fcli.program() ?? fail os.error(.NotFound, "a program has a name")
+    }
+    files.canonicalize("/proc/self/exe")?
+}
+
+/// Whether `fd` is a terminal (`IsTerminal`).
+pub fn terminal(fd: i32) -> bool needs { fcli.All } {
+    std.sys.Stdio.is_tty(fd)
+}
+
+/// `eprint!`: no line end after it.
+pub fn warn_part(text: str) needs { fcli.All } {
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))
+}
+
+/// `print!`.
+pub fn print(text: str) needs { fcli.All } fails { fcli.Error } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { e => fail fcli.oops("$e") }
+}
+
+/// `print!` of bytes that may be no text (`stdout().write_all`).
+pub fn print_bytes(bytes: [u8]) needs { fcli.All } fails { fcli.Error } {
+    std.sys.Stdio.write_out(bytes) catch { e => fail fcli.oops("$e") }
+}
+
+/// A file made here and nowhere before (`create_new(true)`), its mode
+/// `mode` less the umask.
+pub fn create_new(path: str, mode: u32) -> files.File needs { fcli.All } fails { os.Error } {
+    let how = files.how()
+    how.write = true
+    how.create_new = true
+    how.mode = mode
+    how.open(path)?
+}
+
+/// `clock.said` of a time this computer's clock can tell.
+pub fn said(ms: i64, how: str) -> str {
+    clock.said(ms, how) ?? base.broken("the time is one the clock can tell")
+}
+
+/// `s.trim_end_matches(['\r', '\n'])`.
+pub fn unended(s: str) -> str {
+    let n = s.len()
+    while n > 0 && (s.byte(n - 1) == '\n' || s.byte(n - 1) == '\r') {
+        n -= 1
+    }
+    s[..n].clone()
+}
+
+/// Everything on stdin.
+pub fn stdin_bytes() -> Vec<u8> needs { fcli.All } fails { fcli.Error } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf) catch { e => fail fcli.oops("$e") }
+        if n == 0 {
+            return (move buf).into_vec()
+        }
+    }
+}
+
+/// `stdin().read_line()`: to the line's end, or stdin's. What was read past
+/// it is dropped, so a program asks for one line, once.
+pub fn stdin_line() -> str needs { fcli.All } fails { fcli.Error } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf) catch { e => fail fcli.oops("$e") }
+        let end = std.bytes.find_byte_opt(buf.view_of(), '\n')
+        if n == 0 || end.is_some() {
+            let line = buf.view_range(0, end.map_or(buf.len(), { move at => at + 1 }))
+            return base.utf8(line) catch { _ => fail fcli.oops("stream did not contain valid UTF-8") }
+        }
+    }
+}
+
+/// `std::io::read_to_string(stdin())`.
+pub fn stdin_text() -> str needs { fcli.All } fails { fcli.Error } {
+    let bytes = fcli.stdin_bytes()?
+    base.utf8(bytes) catch { _ => fail fcli.oops("stream did not contain valid UTF-8") }
+}
+
+/// `crc32fast::Hasher`.
+@derive(Copy)
+pub struct Crc32 { sum: u32 }
+
+pub fn Crc32.new() -> Crc32 {
+    Crc32 { sum: 0 }
+}
+
+pub fn Crc32.update(mut me: Crc32, bytes: [u8]) {
+    me.sum = std.hash.crc32_from(me.sum, bytes)
+}
+
+pub fn Crc32.finalize(me: Crc32) -> u32 {
+    me.sum
+}

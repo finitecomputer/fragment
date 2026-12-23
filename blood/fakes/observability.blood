@@ -1,0 +1,242 @@
+/// Cloudflare's Workers Observability query API, faked over HTTP: the
+/// operators' glance asks it (`fragment_core::glance`; cell/src/glance.rs)
+/// at `CLOUDFLARE_API_URL`. It holds log lines a test plants (`log`), each
+/// a JSON object at a time, and answers `POST
+/// /accounts/<account>/workers/observability/telemetry/query` as the real
+/// one does for the queries the glance makes: the lines in the timeframe
+/// that pass every filter (`eq` on a string, `lt`/`gt` on a number, a key
+/// dotted into the line's objects), and one calculation over them, `uniq`
+/// of a key or `count`, grouped by a key or not; or, asked for the
+/// `events` view, the lines themselves, newest first, at most its limit.
+/// Only its account and its key are let in. Levers: the next query is
+/// refused (`fail_next`), or the next of the events view (`fail_next_events`).
+namespace fragment.fakes.observability
+
+struct State {
+    /// Each line, and when it was written (ms).
+    lines: Vec<(i64, std.json.Value)> = [],
+    /// The next query's refusal: its status and message.
+    fail_next: Option<(u16, str)> = .None,
+    /// The next events view query's refusal (`fail_next_events`).
+    fail_events: Option<(u16, str)> = .None,
+    /// The queries asked, as their bodies.
+    asked: Vec<std.json.Value> = [],
+}
+
+pub struct Observability {
+    pub url: str,
+    path: str,
+    bearer: str,
+    state: std.sync.Mutex<State>,
+    server: fragment.fakes.http.Server,
+}
+
+/// `Value::get`: none where there is no such key.
+priv fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    js.object(v)?.get(key)
+}
+
+/// A line's value at a dotted key (`phase.phase`), or at a key as it is
+/// (`$workers.scriptName` is one key, as the real one names it).
+priv fn at(line: std.json.Value, key: str) -> Option<std.json.Value> {
+    if member(line, key) is .Some(v) {
+        return .Some(v)
+    }
+    let v = line.clone()
+    for k in key.split(".") {
+        v = member(v, k)?
+    }
+    .Some(v)
+}
+
+priv fn passes_all(line: std.json.Value, filters: [std.json.Value]) -> bool {
+    filters.all({ f => passes(line, f) })
+}
+
+priv fn passes(line: std.json.Value, filter: std.json.Value) -> bool {
+    let key = js.at(filter, "key").as_str() ?? return false
+    let op = js.at(filter, "operation").as_str() ?? return false
+    let v = at(line, key) ?? return false
+    let wanted = js.at(filter, "value")
+    match op {
+        "eq" => v == wanted,
+        "lt" => (v.as_f64() ?? return false) < (wanted.as_f64() ?? return false),
+        "gt" => (v.as_f64() ?? return false) > (wanted.as_f64() ?? return false),
+        _ => false,
+    }
+}
+
+priv fn text_at(line: std.json.Value, key: str) -> Option<str> {
+    (at(line, key)?).as_str()
+}
+
+/// What `calc` says of these lines.
+priv fn value(calc: std.json.Value, ls: [std.json.Value]) -> u64 fails { base.Oops } {
+    match js.at(calc, "operator").as_str() {
+        .Some("count") => ls.len,
+        .Some("uniq") => {
+            let key = js.at(calc, "key").as_str() ?? fail base.oops("uniq names its key")
+            let seen = sorted.Set.new<str>()
+            for l in ls {
+                if at(l, key) is .Some(v) {
+                    let _ = seen.insert(v.encode())
+                }
+            }
+            seen.len()
+        }
+        .Some(other) => fail base.oops("no operator Some(${base.quoted(other)}) here"),
+        .None => fail base.oops("no operator None here"),
+    }
+}
+
+/// A query's answer over `lines`, as the real one shapes it.
+priv fn answer(lines: [(i64, std.json.Value)], q: std.json.Value) -> std.json.Value fails { base.Oops } {
+    let from = js.at(js.at(q, "timeframe"), "from").as_i64() ?? fail base.oops("no timeframe")
+    let to = js.at(js.at(q, "timeframe"), "to").as_i64() ?? fail base.oops("no timeframe")
+    let p = js.at(q, "parameters")
+    let filters = js.items(js.at(p, "filters"))
+    let group = js.at(js.nth(js.at(p, "groupBys"), 0), "value").as_str()
+    let passed: Vec<(i64, std.json.Value)> = seq.keep(lines, { line => line.0 >= from && line.0 <= to && passes_all(line.1, filters) })
+    if js.at(q, "view") == js.text("events") {
+        // the lines themselves, newest first (the glance counts on no
+        // order), each as Cloudflare's API types an event
+        // (cloudflare-typescript, `workers/observability/telemetry.ts`)
+        passed.sort_by({ (a: (i64, std.json.Value), b: (i64, std.json.Value)) -> std.Ordering => b.0.cmp(a.0) })
+        let limit = js.at(q, "limit").as_u64() ?? 50
+        let events: Vec<std.json.Value> = seq.map(seq.numbered(seq.first_of(passed, limit)), { numbered => js.obj([
+            ("$$metadata", js.obj([("id", js.text("event-${numbered.0}"))])),
+            ("dataset", js.text("cloudflare-workers")),
+            ("timestamp", js.of(numbered.1.0)),
+            ("source", numbered.1.1.clone()),
+        ]) })
+        return js.obj([
+            ("success", js.yes(true)),
+            ("errors", js.list([])),
+            ("result", js.obj([
+                ("run", js.obj([])),
+                ("statistics", js.obj([])),
+                ("events", js.obj([("count", js.of(passed.len())), ("events", js.list(events))])),
+            ])),
+        ])
+    }
+    let calculations = js.items(js.at(p, "calculations"))
+    if calculations.is_empty() {
+        fail base.oops("no calculation")
+    }
+    let calc = calculations[0]
+    let matched: Vec<std.json.Value> = passed.map({ line => line.1.clone() })
+    let aggregates: Vec<std.json.Value> = match group {
+        .None if matched.is_empty() => [],
+        .None => [js.obj([("groups", js.list([])), ("value", js.of(value(calc, matched)?)), ("count", js.of(matched.len()))])],
+        .Some(key) => {
+            let keys: Vec<str> = seq.filter_map(matched, { l => text_at(l, key) })
+            keys.sort()
+            keys.dedup()
+            let limit = js.at(q, "limit").as_u64() ?? 50
+            let out: Vec<std.json.Value> = []
+            for k in seq.first_of(keys, limit) {
+                let of: Vec<std.json.Value> = matched.filter({ l => text_at(l, key) == .Some(k.clone()) })
+                out.push(js.obj([
+                    ("groups", js.list([js.obj([("key", js.of(key)), ("value", js.of(k))])])),
+                    ("value", js.of(value(calc, of)?)),
+                    ("count", js.of(of.len())),
+                    ("groupKey", js.of(k)),
+                ]))
+            }
+            out
+        }
+    }
+    js.obj([
+        ("success", js.yes(true)),
+        ("errors", js.list([])),
+        ("result", js.obj([
+            ("run", js.obj([])),
+            ("statistics", js.obj([])),
+            ("calculations", js.list([js.obj([
+                ("calculation", js.of(js.at(calc, "operator"))),
+                ("alias", js.of(js.at(calc, "alias"))),
+                ("aggregates", js.list(aggregates)),
+            ])])),
+        ])),
+    ])
+}
+
+/// On any port, letting in `account`'s queries made with `key` alone.
+pub fn Observability.start(account: str, key: str) -> Observability needs { task.All } fails { os.Error } {
+    let server = fragment.fakes.http.Server.start(0)?
+    Observability { url: server.url.clone(), path: "/accounts/$account/workers/observability/telemetry/query", bearer: "Bearer $key", state: std.sync.Mutex.new(State {}), server }
+}
+
+/// Answers until `stop`: fork it.
+pub fn Observability.serves(me: Observability) needs { task.All } {
+    me.server.serves({ req => me.handles(req) })
+}
+
+pub fn Observability.stop(me: Observability) {
+    me.server.stop()
+}
+
+pub fn Observability.free(move me: Observability) needs { task.All } {
+    let Observability { state, server, .. } = move me
+    let _ = std.sync.Mutex.into_inner(move state)
+    server.free()
+}
+
+/// Its answer to one request, as its server gives it.
+pub fn Observability.handles(me: Observability, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    me.state.with({ mut s => respond(mut s, me.path, me.bearer, req) })
+}
+
+priv fn refused(status: u16, message: str) -> fragment.fakes.http.Response {
+    fragment.fakes.http.Response.json(status, js.obj([
+        ("success", js.yes(false)),
+        ("errors", js.list([js.obj([("code", js.of(10000i64)), ("message", js.text(message))])])),
+        ("result", .Null),
+    ]))
+}
+
+priv fn respond(mut s: State, path: str, bearer: str, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    if req.method != "POST" || req.path != path {
+        return refused(404, "no such route")
+    }
+    if req.header("authorization") != .Some(bearer.clone()) {
+        return refused(403, "Authentication error")
+    }
+    if s.fail_next.take() is .Some((status, message)) {
+        return refused(status, message)
+    }
+    let q: std.json.Value = js.parse_bytes(req.body) ?? std.json.Value.Null
+    s.asked.push(q.clone())
+    if js.at(q, "view") == js.text("events") {
+        if s.fail_events.take() is .Some((status, message)) {
+            return refused(status, message)
+        }
+    }
+    match (try answer(s.lines, q)) {
+        .Ok(a) => fragment.fakes.http.Response.json(200, a),
+        .Err(why) => refused(400, why.says),
+    }
+}
+
+/// A line written at `at_ms`, as a Worker logs one (its JSON's keys,
+/// and the runtime's own `$workers.*`).
+pub fn Observability.log(me: Observability, at_ms: i64, move line: std.json.Value) {
+    me.state.with({ mut s => s.lines.push((at_ms, line.clone())) })
+}
+
+/// The next query is refused with `status` and `message`.
+pub fn Observability.fail_next(me: Observability, status: u16, message: str) {
+    me.state.with({ mut s => s.fail_next = .Some((status, message.clone())) })
+}
+
+/// The next query of the events view is refused with `status` and
+/// `message`, whichever of the glance's queries comes first.
+pub fn Observability.fail_next_events(me: Observability, status: u16, message: str) {
+    me.state.with({ mut s => s.fail_events = .Some((status, message.clone())) })
+}
+
+/// The queries asked, oldest first.
+pub fn Observability.asked(me: Observability) -> Vec<std.json.Value> {
+    me.state.with({ mut s => s.asked.clone() })
+}
+

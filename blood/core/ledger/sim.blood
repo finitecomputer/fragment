@@ -1,0 +1,829 @@
+/// Deterministic simulation of the ledger. Goal: the ledger's money
+/// stays right under what a real deployment does to it. Method: a seeded generator of interleaved
+/// operations from many callers (meter batches, grants, plan and seat
+/// changes, overdrafts, caps, price books, sweeps), with injected crashes (an effect lost before it is applied,
+/// or its answer lost after, then retried later), duplicates, reordering,
+/// month rollovers and restarts (the state serialized and read back).
+/// After every step it checks the ledger against a model of its own:
+/// - the balance is what moved it: purchased grants (each once) plus
+///   included credit, less expired credit, less every charge, and every
+///   charge passed through the store;
+/// - no reference is charged twice, and a charge never changes;
+/// - the standing is the pure function of the plan, the seat, the balance
+///   and the read-only latch, and the latch follows the balance and the
+///   overdraft;
+/// - included credit never carries past its month: at each rollover what
+///   was left expires, and a month grants its plan's credit once;
+/// - a retry answers as its first delivery did, and a conflicting body
+///   changes nothing;
+/// - a twin fed the same operations at the same times, never restarted,
+///   answers the same and ends in the same state.
+namespace fragment.core.ledger.sim
+
+/// Every mutation, for the simulation and the restart tests.
+@derive(Eq)
+pub enum Op {
+    Grant(fragment.proto.ledger.GrantCredit),
+    Plan(fragment.proto.ledger.SetPlan),
+    Seat(fragment.proto.ledger.SetSeat),
+    Overdraft(fragment.proto.ledger.SetOverdraft),
+    Cap(fragment.proto.ledger.SetFragmentCap),
+    /// The configured book becomes this one: a deploy's (the ledger keeps
+    /// none; a batch is priced with the configured book of its time).
+    Book(fragment.core.price.book.PriceBook),
+    Meter(fragment.core.ledger.Meter),
+    Sweep,
+}
+
+@derive(Eq)
+pub enum Outcome {
+    Done,
+    Metered(fragment.core.ledger.Metered),
+    Swept(fragment.core.ledger.Swept),
+}
+
+pub fn apply(mut ledger: fragment.core.ledger.Ledger, op: Op, now_ms: i64, mut book: fragment.core.price.book.PriceBook) -> Outcome needs { fragment.core.ledger.Store } fails { fragment.core.ledger.Refused } {
+    match op {
+        .Grant(c) => {
+            ledger.grant(c, now_ms)?
+            Outcome.Done
+        }
+        .Plan(c) => {
+            ledger.set_plan(c, now_ms)?
+            Outcome.Done
+        }
+        .Seat(c) => {
+            ledger.set_seat(c, now_ms)?
+            Outcome.Done
+        }
+        .Overdraft(c) => {
+            ledger.set_overdraft(c, now_ms)?
+            Outcome.Done
+        }
+        .Cap(c) => {
+            ledger.set_cap(c, now_ms)?
+            Outcome.Done
+        }
+        .Book(b) => {
+            book = b.clone()
+            Outcome.Done
+        }
+        .Meter(m) => Outcome.Metered(ledger.meter(fragment.core.ledger.org.Payer.Person(PERSON.clone()), m, now_ms, book)?),
+        .Sweep => Outcome.Swept(ledger.sweep(now_ms)),
+    }
+}
+
+/// SplitMix64: small, seeded, and the same everywhere.
+pub struct Rng { priv v0: u64 }
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { v0: seed }
+}
+
+pub fn Rng.next(mut me: Rng) -> u64 {
+    me.v0 = me.v0.wrapping_add(0x9E37_79B9_7F4A_7C15)
+    let z = me.v0
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)
+    z ^ (z >> 31)
+}
+
+/// A number in `0..n`.
+pub fn Rng.below(mut me: Rng, n: u64) -> u64 {
+    assert n > 0 // a range with something in it
+    me.next() % n
+}
+
+pub fn Rng.chance(mut me: Rng, percent: u64) -> bool {
+    me.below(100) < percent
+}
+
+priv fn Rng.range(mut me: Rng, lo: u64, hi: u64) -> u64 {
+    assert lo <= hi // a range from low to high
+    lo + me.below(hi - lo + 1)
+}
+
+/// The store, audited: each reference's first charge is counted, and a
+/// second charge of a reference (or a changed one) fails the run.
+@derive(Default)
+priv struct Audited {
+    priv inner: fragment.core.ledger.Memory,
+    priv charges: sorted.Map<str, u32>,
+    priv charged: i64,
+}
+
+priv fn Audited.entry(me: Audited, reference: str) -> Option<fragment.core.ledger.Entry> {
+    me.inner.entry(reference)
+}
+
+priv fn Audited.put_entry(mut me: Audited, reference: str, entry: fragment.core.ledger.Entry) {
+    let before = me.inner.entry(reference).and_then({ move e => e.charge() })
+    match (before, entry.charge()) {
+        (.None, .Some(charge)) => {
+            me.charges.edit(reference.clone(), 0, { mut times => times += 1 })
+            assert me.charges.get(reference) == .Some(1) // reference {reference} charged twice
+            me.charged += charge
+        }
+        (.Some(was), now) => { assert now == .Some(was) }
+        (.None, .None) => {}
+    }
+    me.inner.put_entry(reference, entry)
+}
+
+priv fn Audited.batch(me: Audited, id: str) -> Option<fragment.core.ledger.BatchRecord> {
+    me.inner.batch(id)
+}
+
+priv fn Audited.put_batch(mut me: Audited, id: str, record: fragment.core.ledger.BatchRecord) {
+    me.inner.put_batch(id, record)
+}
+
+priv fn Audited.command(me: Audited, id: str) -> Option<fragment.core.ledger.CommandRecord> {
+    me.inner.command(id)
+}
+
+priv fn Audited.put_command(mut me: Audited, id: str, record: fragment.core.ledger.CommandRecord) {
+    me.inner.put_command(id, record)
+}
+
+priv fn Audited.spent(me: Audited, month: fragment.core.ledger.Month, fragment: str) -> i64 {
+    me.inner.spent(month, fragment)
+}
+
+priv fn Audited.add_spent(mut me: Audited, month: fragment.core.ledger.Month, fragment: str, micros: i64) {
+    me.inner.add_spent(month, fragment, micros)
+}
+
+priv fn Audited.spends(me: Audited, month: fragment.core.ledger.Month, limit: u64) -> Vec<(str, i64)> {
+    me.inner.spends(month, limit)
+}
+
+priv fn Audited.month_spent(me: Audited, month: fragment.core.ledger.Month) -> i64 {
+    me.inner.month_spent(month)
+}
+
+priv fn Audited.cap(me: Audited, fragment: str) -> Option<i64> {
+    me.inner.cap(fragment)
+}
+
+priv fn Audited.set_cap(mut me: Audited, fragment: str, micros: Option<i64>) {
+    me.inner.set_cap(fragment, micros)
+}
+
+priv fn Audited.prune(mut me: Audited, before_ms: i64, before_month: fragment.core.ledger.Month) -> u64 {
+    me.inner.prune(before_ms, before_month)
+}
+
+/// The audited store of the changes made inside.
+priv layer AuditedHeld(m: std.sync.Shared<std.sync.Mutex<Audited>>): fragment.core.ledger.Store {
+    fn entry(reference: str) -> Option<fragment.core.ledger.Entry> { m.with_mutex({ mut s => Audited.entry(s, reference) }) }
+    fn put_entry(reference: str, entry: fragment.core.ledger.Entry) { m.with_mutex({ mut s => Audited.put_entry(mut s, reference, entry) }) }
+    fn batch(id: str) -> Option<fragment.core.ledger.BatchRecord> { m.with_mutex({ mut s => Audited.batch(s, id) }) }
+    fn put_batch(id: str, record: fragment.core.ledger.BatchRecord) { m.with_mutex({ mut s => Audited.put_batch(mut s, id, record) }) }
+    fn command(id: str) -> Option<fragment.core.ledger.CommandRecord> { m.with_mutex({ mut s => Audited.command(s, id) }) }
+    fn put_command(id: str, record: fragment.core.ledger.CommandRecord) { m.with_mutex({ mut s => Audited.put_command(mut s, id, record) }) }
+    fn spent(month: fragment.core.ledger.Month, fragment: str) -> i64 { m.with_mutex({ mut s => Audited.spent(s, month, fragment) }) }
+    fn add_spent(month: fragment.core.ledger.Month, fragment: str, micros: i64) { m.with_mutex({ mut s => Audited.add_spent(mut s, month, fragment, micros) }) }
+    fn spends(month: fragment.core.ledger.Month, limit: u64) -> Vec<(str, i64)> { m.with_mutex({ mut s => Audited.spends(s, month, limit) }) }
+    fn month_spent(month: fragment.core.ledger.Month) -> i64 { m.with_mutex({ mut s => Audited.month_spent(s, month) }) }
+    fn cap(fragment: str) -> Option<i64> { m.with_mutex({ mut s => Audited.cap(s, fragment) }) }
+    fn set_cap(fragment: str, micros: Option<i64>) { m.with_mutex({ mut s => Audited.set_cap(mut s, fragment, micros) }) }
+    fn prune(before_ms: i64, before_month: fragment.core.ledger.Month) -> u64 { m.with_mutex({ mut s => Audited.prune(mut s, before_ms, before_month) }) }
+}
+
+/// `apply` on a store in memory (ledger/held.blood).
+pub fn fragment.core.ledger.Memory.apply(mut me: fragment.core.ledger.Memory, mut ledger: fragment.core.ledger.Ledger, op: Op, now_ms: i64, mut book: fragment.core.price.book.PriceBook) -> Outcome fails { fragment.core.ledger.Refused } {
+    let m = std.sync.Shared.new_mutex(std.mem.take(mut me))
+    let r = provide { fragment.core.ledger.Held(m) } { try fragment.core.ledger.sim.apply(mut ledger, op, now_ms, mut book) }
+    me = m.with_mutex({ mut s => std.mem.take(mut s) })
+    std.sync.Shared.release_mutex(move m)
+    r?
+}
+
+/// `apply` on the audited store.
+priv fn Audited.apply(mut me: Audited, mut ledger: fragment.core.ledger.Ledger, op: Op, now_ms: i64, mut book: fragment.core.price.book.PriceBook) -> Outcome fails { fragment.core.ledger.Refused } {
+    let m = std.sync.Shared.new_mutex(std.mem.take(mut me))
+    let r = provide { AuditedHeld(m) } { try fragment.core.ledger.sim.apply(mut ledger, op, now_ms, mut book) }
+    me = m.with_mutex({ mut s => std.mem.take(mut s) })
+    std.sync.Shared.release_mutex(move m)
+    r?
+}
+
+/// 2026-10-01T00:00:00Z.
+pub const T0: i64 = 1_790_812_800_000
+/// The person whose ledger every op here applies to.
+pub const PERSON: str = "npub1paul"
+priv const FRAGMENTS: [str; 4] = ["todo.ann", "chat.ann", "site.ann", "juniper.ann"]
+priv const FLASH: str = "@cf/zai-org/glm-5.3-flash"
+/// Recent rows and batches kept for duplicates and conflicts.
+priv const RECENT_MAX: u64 = 256
+/// A retry older than this is dropped: its source gave up (well inside
+/// `REF_KEEP_MS`, so every retry is answered from what is remembered).
+priv const RETRY_MAX_MS: i64 = fragment.core.ledger.REF_KEEP_MS / 3
+
+@derive(Copy)
+priv enum Fate {
+    Normal,
+    /// Applied, heard, and delivered again later.
+    Duplicate,
+    /// Applied, its answer lost: retried later.
+    LostAfter,
+    /// Lost before it was applied: retried later.
+    LostBefore,
+}
+
+priv struct Pending {
+    priv op: Op,
+    /// The answer of its first application, when it had one.
+    priv first: Option<Result<Outcome, fragment.core.ledger.Refused>>,
+    priv sent_ms: i64,
+}
+
+/// What the simulation believes the ledger holds, from what it sent and
+/// what it was answered, never from the ledger itself.
+priv struct Model {
+    priv plan: fragment.proto.ledger.Plan,
+    priv seat: fragment.proto.ledger.SeatState,
+    priv seat_seq: u64,
+    priv overdraft: i64,
+    priv month: fragment.core.ledger.Month,
+    priv included_granted: i64,
+    priv read_only: bool,
+    priv purchased: i64,
+}
+
+/// What the runs exercised, so a run that tested nothing fails.
+@derive(Default, Copy)
+pub struct Stats {
+    priv steps: u64,
+    priv rollovers: u64,
+    priv rows_new: u64,
+    priv rows_before: u64,
+    priv rows_stale: u64,
+    priv seats_stale: u64,
+    priv conflicts: u64,
+    priv retries: u64,
+    priv restarts: u64,
+    priv read_only: u64,
+    priv agents_stopped: u64,
+    priv forgotten: u64,
+    priv cap_reached: u64,
+}
+
+priv struct Sim {
+    priv rng: Rng,
+    priv now: i64,
+    priv ledger: fragment.core.ledger.Ledger,
+    priv store: Audited,
+    priv twin: fragment.core.ledger.Ledger,
+    priv twin_store: fragment.core.ledger.Memory,
+    priv model: Model,
+    /// Command ids applied (an answer `Ok` was seen), to tell new from replay.
+    priv applied: sorted.Set<str>,
+    priv pending: Vec<Pending>,
+    priv rows: Vec<fragment.core.ledger.MeterRow>,
+    priv batches: Vec<(fragment.core.ledger.Meter, i64)>,
+    priv serial: u64,
+    priv seat_seq: u64,
+    priv book_version: u32,
+    /// The configured book, as the release of the moment has it.
+    priv book: fragment.core.price.book.PriceBook,
+    priv stats: Stats,
+}
+
+priv fn flash(input: u64, output: u64) -> fragment.core.price.usage.Usage {
+    fragment.core.price.usage.Usage.Tokens { model: FLASH.clone(), input, cached_input: 0, cache_write: 0, output }
+}
+
+priv fn Sim.new(seed: u64) -> Sim {
+    let ledger = fragment.core.ledger.Ledger.new(T0)
+    let model = Model {
+        plan: fragment.proto.ledger.Plan.Guest,
+        seat: fragment.proto.ledger.SeatState.Active,
+        seat_seq: 0,
+        overdraft: fragment.core.ledger.OVERDRAFT_DEFAULT,
+        month: fragment.core.ledger.Month.of(T0),
+        included_granted: 0,
+        read_only: false,
+        purchased: 0,
+    }
+    let sim = Sim {
+        rng: Rng.new(seed),
+        now: T0,
+        twin: ledger.clone(),
+        ledger,
+        store: Audited.default(),
+        twin_store: fragment.core.ledger.Memory.default(),
+        model,
+        applied: sorted.Set.new<str>(),
+        pending: [],
+        rows: [],
+        batches: [],
+        serial: 0,
+        seat_seq: 0,
+        book_version: fragment.core.price.defaults.DEFAULT_BOOK_VERSION,
+        book: fragment.core.price.book.PriceBook.defaults(),
+        stats: Stats.default(),
+    }
+    // most runs start as a seat; the rest find their plan as they go
+    let plan = if sim.rng.chance(80) { fragment.proto.ledger.Plan.Seat } else { fragment.proto.ledger.Plan.SeatAlwaysOn }
+    let id = sim.id("plan")
+    let answer = try sim.apply_checked(Op.Plan(fragment.proto.ledger.SetPlan { id, plan }))
+    assert answer == .Ok(Outcome.Done)
+    sim
+}
+
+priv fn Sim.id(mut me: Sim, kind: str) -> str {
+    me.serial += 1
+    "$kind:${me.serial}"
+}
+
+priv fn Sim.run(mut me: Sim, steps: u64) {
+    for _ in 0..steps {
+        me.step()
+    }
+    // the sources deliver what they still hold, then a sweep
+    while me.pending.try_pop() is .Some(p) {
+        me.redeliver(p)
+    }
+    let _ = base.sure((try me.apply_checked(Op.Sweep)), "a sweep is never refused")
+    assert me.ledger == me.twin // the twin ends where the restarted ledger does
+    assert me.store.inner == me.twin_store
+}
+
+priv fn Sim.step(mut me: Sim) {
+    me.stats.steps += 1
+    me.advance()
+    match me.rng.below(100) {
+        n if n >= 0 && n <= 19 => me.new_batch(),
+        n if n >= 20 && n <= 59 => me.reads(),
+        n if n >= 60 && n <= 69 => me.retry(),
+        n if n >= 70 && n <= 71 => me.new_grant(),
+        72 => me.new_plan(),
+        n if n >= 73 && n <= 74 => me.new_seat(),
+        n if n >= 75 && n <= 77 => me.new_overdraft(),
+        n if n >= 78 && n <= 82 => me.new_cap(),
+        83 => me.new_book(),
+        n if n >= 84 && n <= 88 => {
+            let _ = base.sure((try me.apply_checked(Op.Sweep)), "a sweep is never refused")
+        }
+        89 => me.restart(),
+        n if n >= 90 && n <= 94 => me.conflict(),
+        _ => me.reads(),
+    }
+}
+
+/// Time moves on: mostly seconds, sometimes hours, rarely weeks
+/// (months roll over, references are forgotten).
+priv fn Sim.advance(mut me: Sim) {
+    let dt = match me.rng.below(200) {
+        n if n >= 0 && n <= 139 => me.rng.range(0, 30_000),
+        n if n >= 140 && n <= 179 => me.rng.range(60_000, 3_600_000),
+        n if n >= 180 && n <= 198 => me.rng.range(3_600_000, 8 * 3_600_000),
+        _ => me.rng.range(2, 12) * fragment.core.ledger.DAY_MS.to_u64(),
+    }
+    me.now += dt.to_i64()
+}
+
+priv fn Sim.fate(mut me: Sim) -> Fate {
+    match me.rng.below(100) {
+        n if n >= 0 && n <= 69 => Fate.Normal,
+        n if n >= 70 && n <= 79 => Fate.Duplicate,
+        n if n >= 80 && n <= 89 => Fate.LostAfter,
+        _ => Fate.LostBefore,
+    }
+}
+
+/// Sends `op` as a caller does, through a fate; answers what the caller heard.
+priv fn Sim.send(mut me: Sim, move op: Op) -> Option<Result<Outcome, fragment.core.ledger.Refused>> {
+    let fate = me.fate()
+    if fate is .LostBefore {
+        me.pending.push(Pending { op, first: .None, sent_ms: me.now })
+        return .None
+    }
+    let answer = try me.apply_checked(op)
+    match fate {
+        .Normal => .Some(answer),
+        .Duplicate => {
+            me.pending.push(Pending { op, first: .Some(answer.clone()), sent_ms: me.now })
+            .Some(answer)
+        }
+        .LostAfter => {
+            me.pending.push(Pending { op, first: .Some(answer), sent_ms: me.now })
+            .None
+        }
+        .LostBefore => base.broken("handled above"),
+    }
+}
+
+/// One retry, picked at random (so deliveries reorder).
+priv fn Sim.retry(mut me: Sim) {
+    if me.pending.is_empty() {
+        return me.reads()
+    }
+    let at = me.rng.below(me.pending.len())
+    let p = base.sure((try me.pending.swap_remove(at)), "one is there")
+    me.redeliver(p)
+}
+
+priv fn Sim.redeliver(mut me: Sim, p: Pending) {
+    if p.sent_ms < me.now - RETRY_MAX_MS {
+        return
+    }
+    me.stats.retries += 1
+    let answer = try me.apply_checked(p.op)
+    if p.first is .Some(.Ok(first)) {
+        assert answer is .Ok(again) && again == first // a retry of {:?} answers as the first did
+    }
+}
+
+/// Applies `op` to the ledger and its twin, and checks everything.
+priv fn Sim.apply_checked(mut me: Sim, op: Op) -> Outcome fails { fragment.core.ledger.Refused } {
+    let before = me.ledger.money
+    let granted_before = me.model.included_granted
+    let month = fragment.core.ledger.Month.of(me.now)
+    let rolled = month > me.model.month
+    if rolled {
+        // the rollover the ledger makes first: the month's credit, for
+        // the plan and seat as they are
+        me.stats.rollovers += 1
+        me.model.month = month
+        me.model.included_granted = fragment.core.ledger.included(me.model.plan, me.model.seat)
+    }
+    // a replayed batch answers from its record, as of its first time
+    let replayed = (op is .Meter(m) && me.store.batch(m.batch).is_some())
+    let answer = try me.store.apply(mut me.ledger, op, me.now, mut me.book)
+    let twin = try me.twin_store.apply(mut me.twin, op, me.now, mut me.book)
+    assert answer == twin // the twin answers {op:?} the same
+    let overdraft_set = me.learn(op, answer)
+    if !replayed {
+        me.justify(op, answer, before)
+    }
+    let after = me.ledger.money
+    // included credit never carries past its month
+    if rolled {
+        assert after.totals.expired - before.totals.expired == before.included_left // a rollover expires what was left of the month
+        assert after.totals.included - before.totals.included == me.model.included_granted // a month grants its credit once
+    } else {
+        assert after.totals.expired == before.totals.expired // credit expires only at a rollover
+        assert after.totals.included - before.totals.included == me.model.included_granted - granted_before // credit is granted once a month
+    }
+    // the latch, from the balance and the overdraft alone
+    let balance = after.balance()
+    if overdraft_set {
+        me.model.read_only = balance <= -me.model.overdraft
+    }
+    if balance <= -me.model.overdraft {
+        me.model.read_only = true
+    } else if balance > 0 {
+        me.model.read_only = false
+    }
+    me.check()
+    answer?
+}
+
+/// Updates the model from an applied command; answers whether it set
+/// the overdraft.
+priv fn Sim.learn(mut me: Sim, op: Op, answer: Result<Outcome, fragment.core.ledger.Refused>) -> bool {
+    let id = match op {
+        .Grant(c) => c.id.clone(),
+        .Plan(c) => c.id.clone(),
+        .Seat(c) => c.id.clone(),
+        .Overdraft(c) => c.id.clone(),
+        .Cap(c) => c.id.clone(),
+        _ => return false,
+    }
+    if answer.is_err() || !me.applied.insert(id.clone()) {
+        return false
+    }
+    match op {
+        .Grant(c) => { me.model.purchased += c.micros }
+        .Plan(c) => { me.model.plan = c.plan }
+        .Seat(c) if c.seq > me.model.seat_seq => {
+            me.model.seat = c.seat
+            me.model.seat_seq = c.seq
+        }
+        .Overdraft(c) => { me.model.overdraft = c.micros }
+        _ => {}
+    }
+    me.model.included_granted = std.num.max(me.model.included_granted, fragment.core.ledger.included(me.model.plan, me.model.seat))
+    (op is .Overdraft(_))
+}
+
+/// Each refusal has its reason in the state before it.
+priv fn Sim.justify(mut me: Sim, op: Op, answer: Result<Outcome, fragment.core.ledger.Refused>, before: fragment.core.ledger.Money) {
+    let before_month = {
+        let m = before
+        m.roll(fragment.core.ledger.Month.of(me.now))
+        m
+    }
+    match (op, answer) {
+        (.Meter(_), .Err(.GuestPayer)) => { assert before_month.plan == fragment.proto.ledger.Plan.Guest }
+        // a seat change reordered behind a newer one
+        (.Seat(c), .Err(.StaleSeat { current })) => {
+            me.stats.seats_stale += 1
+            assert c.seq <= before.seat_seq && current == before.seat_seq // a seat change is stale only at or behind the order applied: {c:?}, {current}
+        }
+        (.Meter(m), .Ok(.Metered(metered))) => {
+            me.stats.rows_new += metered.rows_new.to_u64()
+            me.stats.rows_before += metered.rows_before.to_u64()
+            for refused in metered.refused {
+                let row = m.rows[refused.index.to_u64()]
+                match refused.why {
+                    .Stale => {
+                        me.stats.rows_stale += 1
+                        assert row.at_ms < me.now - fragment.core.ledger.REF_KEEP_MS // only a row older than the ledger remembers is stale
+                    }
+                    .NoPrice => { assert (try me.book.price(row.usage)) == .Err(fragment.core.price.book.PriceError.NoPrice) }
+                    .ConflictingBody => me.stats.conflicts += 1,
+                    other => base.broken<()>("row ${shape.text<fragment.core.ledger.MeterRow>(row)} refused ${shape.text<fragment.core.ledger.Refused>(other)}"),
+                }
+            }
+        }
+        (.Sweep, .Ok(.Swept(swept))) => me.stats.forgotten += swept.forgotten,
+        _ => {}
+    }
+    if me.ledger.money.standing() is .ReadOnly { .. } {
+        me.stats.read_only += 1
+    }
+}
+
+priv fn Sim.check(me: Sim) {
+    let l = me.ledger
+    let m = l.money
+    l.assert_valid()
+    let model = me.model
+    assert m.totals.charged == me.store.charged // every charge passed through the store, once
+    assert m.totals.purchased == model.purchased // each grant counts once
+    assert m.balance() == model.purchased + m.totals.included - m.totals.expired - me.store.charged // the balance is grants less charges
+    assert (m.plan, m.seat, m.seat_seq, m.overdraft) == (model.plan, model.seat, model.seat_seq, model.overdraft)
+    assert (m.month, m.included_granted, m.read_only) == (model.month, model.included_granted, model.read_only)
+    assert m.included_left <= m.included_granted // included credit never carries past its month
+    assert l.standing(me.now) == fragment.core.ledger.standing_of(model.plan, model.seat, m.balance(), model.read_only) // the standing is a pure function
+}
+
+priv fn Sim.new_row(mut me: Sim) -> fragment.core.ledger.MeterRow {
+    let pick = me.rng.below(100)
+    if pick < 8 && !me.rows.is_empty() {
+        // the same row again, from another batch
+        return me.rows[me.rng.below(me.rows.len())].clone()
+    }
+    let usage = match me.rng.below(9) {
+        0 => flash(me.rng.range(0, 30_000), me.rng.range(0, 1_000)),
+        1 => fragment.core.price.usage.Usage.Neurons { milli: me.rng.range(0, 100_000) },
+        2 => {
+            let instance = if me.rng.chance(95) { "2vcpu-6gib" } else { "8vcpu-32gib" }
+            fragment.core.price.usage.Usage.Awake { instance: instance.clone(), ms: me.rng.range(0, 24 * 3_600_000) }
+        }
+        3 => {
+            let class = [fragment.core.price.usage.StorageClass.R2, fragment.core.price.usage.StorageClass.Sqlite, fragment.core.price.usage.StorageClass.Git][me.rng.below(3)]
+            fragment.core.price.usage.Usage.Storage { class, byte_hours: me.rng.range(0, 8_000_000_000_000) }
+        }
+        4 => fragment.core.price.usage.Usage.Requests { count: me.rng.range(1, 200_000) },
+        5 => fragment.core.price.usage.Usage.DynamicWorkers { count: me.rng.range(1, 3) },
+        6 => fragment.core.price.usage.Usage.Browser { ms: me.rng.range(500, 6_000) },
+        7 => fragment.core.price.usage.Usage.Images { count: me.rng.range(1, 10) },
+        _ => fragment.core.price.usage.Usage.Key { key: "search", units: 1 },
+    }
+    // A source that reuses a reference for other usage is a buggy one:
+    // the ledger refuses it while it remembers the reference, and these
+    // reuse only references it does (a reuse past `REF_KEEP_MS` is
+    // beyond what any ledger could tell from new usage).
+    let reused = match pick {
+        // an earlier row's reference with another body
+        n if n >= 8 && n <= 12 && !me.rows.is_empty() => Option.Some(me.rows[me.rng.below(me.rows.len())].reference.clone()),
+        _ => Option<str>.None,
+    }
+    let remembered = reused.filter({ r => (me.store.entry(r) is .Some(e) && e.at_ms() >= me.now - RETRY_MAX_MS) })
+    let reference = match remembered {
+        .Some(r) => r,
+        .None => me.id("row"),
+    }
+    let within: Option<str> = if me.rng.chance(80) { .Some(FRAGMENTS[me.rng.below(4)].clone()) } else { .None }
+    let at_ms = me.now - me.rng.range(0, 600_000).to_i64()
+    let row = fragment.core.ledger.MeterRow { reference, usage, fragment: within, agent: .None, computer: .Some("computer:0a1b"), at_ms }
+    if me.rows.len() < RECENT_MAX {
+        me.rows.push(row.clone())
+    } else {
+        let at = me.rng.below(RECENT_MAX)
+        me.rows[at] = row.clone()
+    }
+    row
+}
+
+priv fn Sim.new_batch(mut me: Sim) {
+    let n = me.rng.range(1, 12)
+    let rows: Vec<fragment.core.ledger.MeterRow> = []
+    for _ in 0..n {
+        rows.push(me.new_row())
+    }
+    let meter = fragment.core.ledger.Meter { batch: me.id("batch"), rows }
+    if me.batches.len() >= RECENT_MAX {
+        let _ = base.sure((try me.batches.remove(0)), "one is there")
+    }
+    me.batches.push((meter.clone(), me.now))
+    let _ = me.send(Op.Meter(meter))
+}
+
+priv fn Sim.new_grant(mut me: Sim) {
+    let micros = if me.rng.chance(5) { 0 } else { me.rng.range(1, 6).to_i64() * fragment.core.price.limits.USD / 2 }
+    let id = me.id("grant")
+    let answer = me.send(Op.Grant(fragment.proto.ledger.GrantCredit { id, micros, by: "stripe", why: "credit" }))
+    if micros == 0 {
+        assert (answer is .None | .Some(.Err(.Invalid { what: .Amount }))) // a grant of nothing is refused: {answer:?}
+    }
+}
+
+priv fn Sim.new_plan(mut me: Sim) {
+    let plan = match me.rng.below(10) {
+        0 => fragment.proto.ledger.Plan.Guest,
+        n if n >= 1 && n <= 6 => fragment.proto.ledger.Plan.Seat,
+        _ => fragment.proto.ledger.Plan.SeatAlwaysOn,
+    }
+    let id = me.id("plan")
+    let _ = me.send(Op.Plan(fragment.proto.ledger.SetPlan { id, plan }))
+}
+
+priv fn Sim.new_seat(mut me: Sim) {
+    let seat = match me.rng.below(10) {
+        n if n >= 0 && n <= 5 => fragment.proto.ledger.SeatState.Active,
+        n if n >= 6 && n <= 7 => fragment.proto.ledger.SeatState.PastDue,
+        _ => fragment.proto.ledger.SeatState.Canceled,
+    }
+    me.seat_seq += 1
+    let (id, seq) = (me.id("seat"), me.seat_seq)
+    let _ = me.send(Op.Seat(fragment.proto.ledger.SetSeat { id, seat, seq }))
+}
+
+priv fn Sim.new_overdraft(mut me: Sim) {
+    let micros = me.rng.range(0, 10).to_i64() * fragment.core.price.limits.USD / 2
+    let id = me.id("overdraft")
+    let _ = me.send(Op.Overdraft(fragment.proto.ledger.SetOverdraft { id, micros }))
+}
+
+priv fn Sim.new_cap(mut me: Sim) {
+    let within = FRAGMENTS[me.rng.below(4)].clone()
+    let micros: Option<i64> = if me.rng.chance(80) { .Some(me.rng.range(0, 6).to_i64() * fragment.core.price.limits.USD / 2) } else { .None }
+    let id = me.id("cap")
+    let _ = me.send(Op.Cap(fragment.proto.ledger.SetFragmentCap { id, fragment: within, micros }))
+}
+
+priv fn Sim.new_book(mut me: Sim) {
+    me.book_version += 1
+    let book = fragment.core.price.book.PriceBook.defaults()
+    book.version = me.book_version
+    let margins: [u32; 3] = [4_000, 5_000, 6_000]
+    book.margin_bp = margins[me.rng.below(3)]
+    if me.rng.chance(50) {
+        book.keys.push(fragment.core.price.book.KeyPrice { key: "search", micros: 5_000_000, per: 1_000 })
+    }
+    // books are compared, never ordered: a late one (reordered behind
+    // another) is taken, as a configuration rolled back is
+    let _ = me.send(Op.Book(book))
+}
+
+priv fn Sim.restart(mut me: Sim) {
+    me.stats.restarts += 1
+    let ledger: fragment.core.ledger.Ledger = base.sure((try shape.decode<fragment.core.ledger.Ledger>(shape.text(me.ledger))), "it is there")
+    let store: fragment.core.ledger.Memory = base.sure((try shape.decode<fragment.core.ledger.Memory>(shape.text(me.store.inner))), "it is there")
+    assert ledger == me.ledger // the head reads back as it was written
+    assert store == me.store.inner // the store reads back as it was written
+    me.ledger = ledger
+    me.store.inner = store
+}
+
+/// The same id with another body: refused, and nothing changes.
+priv fn Sim.conflict(mut me: Sim) {
+    let op = match me.rng.below(2) {
+        0 => {
+            let at = me.rng.below(std.num.max(me.applied.len(), 1))
+            let ids = me.applied.items_view()
+            if at >= ids.len() {
+                return
+            }
+            let id = ids[at].clone()
+            Op.Grant(fragment.proto.ledger.GrantCredit { id, micros: 7_777_777, by: "operator", why: "conflict" })
+        }
+        _ => {
+            let recent = me.batches.find({ pair => pair.1 >= me.now - RETRY_MAX_MS && me.store.batch(pair.0.batch).is_some() })
+            let .Some((m, _)) = recent else { return }
+            let rows = m.rows.clone()
+            rows[0].at_ms -= 1
+            Op.Meter(fragment.core.ledger.Meter { batch: m.batch.clone(), rows })
+        }
+    }
+    let rolls = fragment.core.ledger.Month.of(me.now) > me.ledger.money.month
+    let (ledger, store) = (me.ledger.clone(), me.store.inner.clone())
+    match (try me.apply_checked(op)) {
+        .Err(.ConflictingBody) => { me.stats.conflicts += 1 }
+        // a grant id that a command of another kind used, with a body that fits it: still another body
+        _ => base.broken<()>("a conflicting body was answered as if it were none"),
+    }
+    if !rolls {
+        assert me.ledger == ledger && me.store.inner == store // a conflicting body changes nothing
+    }
+}
+
+/// Reads change nothing and agree with the standing.
+priv fn Sim.reads(mut me: Sim) {
+    let standing = me.ledger.standing(me.now)
+    if standing is .AgentsStopped { .. } {
+        me.stats.agents_stopped += 1
+    }
+    for spend in [fragment.core.ledger.Spend.AgentTurn, fragment.core.ledger.Spend.AiStep, fragment.core.ledger.Spend.Wake, fragment.core.ledger.Spend.Write, fragment.core.ledger.Spend.Create] {
+        let gate = try me.ledger.gate(spend, me.now)
+        let expected: Result<(), fragment.core.ledger.Refused> = match (me.model.plan, standing, spend) {
+            (p, _, .Create) if p == fragment.proto.ledger.Plan.Guest || me.model.seat == fragment.proto.ledger.SeatState.Canceled => .Err(fragment.core.ledger.Refused.GuestCreates),
+            (.Guest, _, _) => .Err(fragment.core.ledger.Refused.GuestPayer),
+            (_, .ReadOnly { why }, _) => .Err(fragment.core.ledger.Refused.ReadOnly { why }),
+            (_, _, .Write | .Create) | (_, .Ok, _) => .Ok(()),
+            (_, .AgentsStopped { why }, _) => .Err(fragment.core.ledger.Refused.AgentsStopped { why }),
+        }
+        assert same(gate, expected) // {spend:?} at {standing:?}
+    }
+    let status = me.store.inner.status(me.ledger, me.now, me.book)
+    assert status.price_book == me.book.version // the status names the configured book
+    assert status.standing == standing
+    assert status.reserved_micros == 0 // nothing is held
+    let room = if status.standing is .ReadOnly { .. } { 0 } else { status.balance_micros + status.overdraft_micros }
+    assert status.available_micros == room // available is the balance plus the overdraft's room
+    for name in FRAGMENTS {
+        let open = try me.store.inner.fragment_open(me.ledger, name, me.now)
+        let month = me.ledger.money_at(me.now).month
+        let spent = me.store.spent(month, name)
+        assert open.is_ok() == (spent < (me.store.cap(name) ?? fragment.core.ledger.CAP_DEFAULT))
+        if open.is_err() {
+            me.stats.cap_reached += 1
+        }
+        for spend in [fragment.core.ledger.Spend.AgentTurn, fragment.core.ledger.Spend.Write] {
+            let gate = try me.ledger.gate(spend, me.now)
+            assert same((try me.store.inner.may_spend(me.ledger, spend, .Some(name.clone()), true, me.now)), gate) // the owner answers to no cap
+            let capped = if spend == fragment.core.ledger.Spend.AgentTurn && gate.is_ok() { open } else { gate }
+            assert same((try me.store.inner.may_spend(me.ledger, spend, .Some(name.clone()), false, me.now)), capped) // others answer to the cap
+        }
+    }
+}
+
+/// Two answers with nothing to say but that they were given are the same.
+priv fn same(a: Result<(), fragment.core.ledger.Refused>, b: Result<(), fragment.core.ledger.Refused>) -> bool {
+    match (a, b) {
+        (.Ok(_), .Ok(_)) => true,
+        (.Err(x), .Err(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Runs the simulation from `seed` and answers what it exercised.
+pub fn simulate(seed: u64, steps: u64) -> Stats {
+    let sim = Sim.new(seed)
+    sim.run(steps)
+    sim.stats
+}
+
+/// Where a run ends, for sim_vectors_tests.blood: what it exercised, and
+/// its ledger and store as they are stored.
+pub fn end_of(seed: u64, steps: u64) -> (str, str, str) {
+    let sim = Sim.new(seed)
+    sim.run(steps)
+    (std.text.join(seq.map(sim.stats.named(), { pair => "${pair.1}" }), ","), shape.text(sim.ledger), shape.text(sim.store.inner))
+}
+
+priv fn Stats.named(me: Stats) -> [(str, u64); 13] {
+    [
+        ("steps", me.steps),
+        ("rollovers", me.rollovers),
+        ("new rows", me.rows_new),
+        ("rows seen before", me.rows_before),
+        ("stale rows", me.rows_stale),
+        ("stale seat changes", me.seats_stale),
+        ("conflicting bodies", me.conflicts),
+        ("retries", me.retries),
+        ("restarts", me.restarts),
+        ("steps read-only", me.read_only),
+        ("agents stopped", me.agents_stopped),
+        ("references forgotten", me.forgotten),
+        ("caps reached", me.cap_reached),
+    ]
+}
+
+/// Eight seeds of 3,000 steps each (about five simulated months apiece),
+/// one thread each.
+test "the ledger holds its invariants under crashes duplicates and reordering" {
+    let seeds: [u64; 8] = [1, 2, 3, 5, 8, 13, 21, 34]
+    let runs: Vec<Stats> = provide { std.tasks.PoolTasks } { std.tasks.par_map(seeds, { seed => simulate(seed, 3_000) }) }
+    let total = sorted.Map.new<str, u64>()
+    for run in runs {
+        for (what, n) in run.named() {
+            total.edit(what.clone(), 0, { mut sum => sum += n })
+        }
+    }
+    // a run that exercised nothing proves nothing
+    for (what, n) in total.pairs() {
+        assert n > 0 // the simulation never exercised {what}: {total:?}
+    }
+}
+
+/// The same seed runs the same: a failure replays exactly.
+test "a seed replays exactly" {
+    assert simulate(99, 400).named() == simulate(99, 400).named()
+}

@@ -1,0 +1,384 @@
+/// Cases: which run, in which order, and the rows of those that did not.
+namespace fragment.bench_memory
+
+pub fn apply_state_checks_to_grade(mut grade: fragment.bench_memory.grade.GradeResult, outcomes: [fragment.bench_memory.fixture.StateCheckOutcome]) {
+    for sc in outcomes {
+        if !sc.passed {
+            grade.passed = false
+            grade.deterministic_passed = false
+            let detail = sc.detail.clone() ?? "failed"
+            grade.reasons.push("state_check[${sc.label}]: $detail")
+        }
+    }
+}
+
+pub fn validate_selected_prerequisites(all_cases: [fragment.bench_memory.fixture.EvalCase], selected_ids: sorted.Set<str>) fails { base.Oops } {
+    let seq_steps: sorted.Map<str, Vec<str>> = sorted.Map.new()
+    for c in all_cases {
+        if c.sequence is .Some(steps_of) {
+            seq_steps.edit(steps_of.clone(), [], { mut v => v.push(c.id.clone()) })
+        }
+    }
+    for c in all_cases {
+        if !selected_ids.contains(c.id) || !c.depends_on_prev {
+            continue
+        }
+        let steps_of = c.sequence.clone() ?? fail base.oops("depends_on_prev case missing sequence")
+        let steps = seq_steps.at(steps_of)
+        let pos = steps.find_index({ id => id == c.id }) ?? fail base.oops("case not found in its own sequence")
+        if !(pos > 0) { fail base.oops("case '${c.id}' sets depends_on_prev=true as first step of '$steps_of'") }
+        let pred = steps[pos - 1]
+        if !selected_ids.contains(pred) { fail base.oops("selected case '${c.id}' has depends_on_prev=true, but its immediate predecessor '$pred' in sequence '$steps_of' is not selected; include the prerequisite step(s)") }
+    }
+
+}
+
+pub fn expected_dispatched_text(case: fragment.bench_memory.fixture.EvalCase) -> str {
+    if case.trigger == "routine" {
+        case.routine_text.clone() ?? case.prompt.clone()
+    } else {
+        case.prompt.clone()
+    }
+}
+
+pub fn hash_pre_turn_commits(commits: [fragment.bench_memory.fixture.PreTurnCommit]) -> Option<str> {
+    if commits.is_empty() {
+        return .None
+    }
+    .Some(sha256_hex(js.bytes_of(commits.to_vec())))
+}
+
+pub fn state_check_head_brains(case: fragment.bench_memory.fixture.EvalCase) -> Vec<str> {
+    let out: Vec<str> = []
+    for sc in case.state_checks {
+        let b = match sc {
+            .BrainHeadChanged { brain }
+            | .BrainHeadUnchanged { brain }
+            | .ClaimRequiresHeadChange { brain, .. }
+            | .WaitBrainIndexed { brain, .. } => brain,
+            _ => continue,
+        }
+        if !seq.has(out, b) {
+            out.push(b.clone())
+        }
+    }
+    out
+}
+
+pub fn state_check_all_brains(case: fragment.bench_memory.fixture.EvalCase) -> sorted.Set<str> {
+    let out: sorted.Set<str> = sorted.Set.new()
+    for sc in case.state_checks {
+        match sc {
+            .BrainHeadChanged { brain }
+            | .BrainHeadUnchanged { brain }
+            | .BrainFileContains { brain, .. }
+            | .BrainFileForbids { brain, .. }
+            | .BrainFileOrder { brain, .. }
+            | .BrainSectionContains { brain, .. }
+            | .BrainFirstSection { brain, .. }
+            | .ClaimRequiresHeadChange { brain, .. }
+            | .WaitBrainIndexed { brain, .. } => {
+                let _ = out.insert(brain.clone())
+            }
+            .MetaIncorporatedCurrent { meta_brain, child_brain } => {
+                let _ = out.insert(meta_brain.clone())
+                let _ = out.insert(child_brain.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn retried_case_sees_later_mutations(selected: [fragment.bench_memory.fixture.EvalCase], mutating_keys: sorted.Set<Key>, dispatched_keys: sorted.Set<Key>, trial: u64, idx: u64, check_self_mutated: bool) -> bool {
+    let case = selected[idx]
+    for held in mutating_keys.items_view() {
+        let (other_id, other_trial) = (held.id.clone(), held.trial)
+        if other_trial > trial {
+            return true
+        }
+        // Only treat a case's OWN prior mutation as self-drift if that prior attempt actually
+        // dispatched a turn to the agent (not when a harness `pre_turn_commit` succeeded before
+        // a recoverable pre-dispatch observation error).
+        if check_self_mutated
+            && other_trial == trial
+            && other_id == case.id
+            && dispatched_keys.contains(Key { id: case.id.clone(), trial })
+        {
+            return true
+        }
+    }
+    for later in selected[idx + 1..] {
+        let lk = Key { id: later.id.clone(), trial }
+        if mutating_keys.contains(lk) {
+            return true
+        }
+        if dispatched_keys.contains(lk) {
+            if case.sequence.is_some() && later.sequence == case.sequence {
+                return true
+            }
+            if case.chat != "fresh" && later.chat == case.chat {
+                return true
+            }
+        }
+    }
+    if case.chat != "fresh" {
+        for held in dispatched_keys.items_view() {
+            let (other_id, other_trial) = (held.id.clone(), held.trial)
+            if other_trial > trial
+                && seq.find(selected, { c => c.id == other_id && c.chat == case.chat }).is_some()
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn make_infra_error_result(case: fragment.bench_memory.fixture.EvalCase, trial: u64, move err: str, drifted: bool) -> fragment.bench_memory.report.CaseRunResult {
+    fragment.bench_memory.report.CaseRunResult {
+        id: case.id.clone(),
+        trial,
+        bucket: case.bucket.clone(),
+        tracks: case.tracks.clone(),
+        chat: case.chat.clone(),
+        trigger: case.trigger.clone(),
+        prompt: case.prompt.clone(),
+        answer: "",
+        visible_reply_count: 0,
+        status: "infra_error",
+        grade: not_passed([]),
+        tool_steps: 0,
+        tools: [],
+        tool_trace: [],
+        state_checks: [],
+        wall_latency_ms: 0,
+        turn_latency_ms: .None,
+        cost_micros: .None,
+        agent_cost_micros: .None,
+        outcome: "error",
+        infra_error: .Some(err),
+        world_drifted_at_turn: drifted,
+        dispatched_text: .Some(expected_dispatched_text(case)),
+        pre_turn_commits_hash: hash_pre_turn_commits(case.pre_turn_commits),
+        pre_turn_pins: sorted.Map.new(),
+        pre_turn_writes: sorted.Map.new(),
+        observed_post_turn_pins: sorted.Map.new(),
+        state_check_pending: false,
+        terminal: false,
+        pre_block_status: .None,
+        pre_block_reasons: .None,
+        is_regrade_update: false,
+        dispatched: false,
+        post_turn_pins: sorted.Map.new(),
+    }
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(bytes)
+    std.enc.hex_str(h.finish())
+}
+
+pub fn is_indexable_brain_path(path: str) -> bool {
+    let lower = base.lower(path)
+    if !(lower.ends_with(".md") || lower.ends_with(".markdown")) {
+        return false
+    }
+    if lower == "fragment.json"
+        || lower == "app.mjs"
+        || lower.starts_with("site/")
+        || lower.starts_with("applib/")
+        || lower.starts_with(".")
+        || lower.contains("/.")
+        || lower.contains(".conflict-")
+    {
+        return false
+    }
+    let file_name = seq.last(lower.split("/")) ?? lower.clone()
+    file_name != "agents.md" && file_name != "_index.md"
+}
+
+pub fn state_check_indexable_paths_for_brain(case: fragment.bench_memory.fixture.EvalCase, target_brain: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for sc in case.state_checks {
+        let (of, path) = match sc {
+            .BrainFileContains { brain, path, .. }
+            | .BrainFileForbids { brain, path, .. }
+            | .BrainFileOrder { brain, path, .. }
+            | .BrainSectionContains { brain, path, .. }
+            | .BrainFirstSection { brain, path, .. } => (brain.clone(), path.clone()),
+            .WaitBrainIndexed { brain, probe } => match probe {
+                .Some(p) => (brain.clone(), p.path.clone()),
+                .None => continue,
+            },
+            _ => continue,
+        }
+        if of == target_brain && is_indexable_brain_path(path) && !seq.has(out, path) {
+            out.push(path)
+        }
+    }
+    out
+}
+
+pub fn make_blocked_result(case: fragment.bench_memory.fixture.EvalCase, trial: u64, why: str) -> fragment.bench_memory.report.CaseRunResult {
+    fragment.bench_memory.report.CaseRunResult {
+        id: case.id.clone(),
+        trial,
+        bucket: case.bucket.clone(),
+        tracks: case.tracks.clone(),
+        chat: case.chat.clone(),
+        trigger: case.trigger.clone(),
+        prompt: case.prompt.clone(),
+        answer: "",
+        visible_reply_count: 0,
+        status: "blocked",
+        grade: not_passed([why.clone()]),
+        tool_steps: 0,
+        tools: [],
+        tool_trace: [],
+        state_checks: [],
+        wall_latency_ms: 0,
+        turn_latency_ms: .None,
+        cost_micros: .None,
+        agent_cost_micros: .None,
+        outcome: "blocked",
+        infra_error: .None,
+        world_drifted_at_turn: false,
+        dispatched_text: .Some(expected_dispatched_text(case)),
+        pre_turn_commits_hash: hash_pre_turn_commits(case.pre_turn_commits),
+        pre_turn_pins: sorted.Map.new(),
+        pre_turn_writes: sorted.Map.new(),
+        observed_post_turn_pins: sorted.Map.new(),
+        state_check_pending: false,
+        terminal: false,
+        pre_block_status: .None,
+        pre_block_reasons: .None,
+        is_regrade_update: false,
+        dispatched: false,
+        post_turn_pins: sorted.Map.new(),
+    }
+}
+
+/// Orders read-only non-sequence cases first (deterministically shuffled if `order_seed` is set),
+/// followed by sequenced episode groups with each sequence's internal step order strictly preserved.
+pub fn plan_case_order(move selected: Vec<fragment.bench_memory.fixture.EvalCase>, order_seed: Option<u64>) -> Vec<fragment.bench_memory.fixture.EvalCase> {
+    let standalone: Vec<fragment.bench_memory.fixture.EvalCase> = []
+    let seq_order: Vec<str> = []
+    let seq_groups: sorted.Map<str, Vec<fragment.bench_memory.fixture.EvalCase>> = sorted.Map.new()
+    for c in selected {
+        if c.sequence.clone() is .Some(steps_of) {
+            if !seq_groups.contains(steps_of) {
+                seq_order.push(steps_of.clone())
+            }
+            seq_groups.edit(steps_of, [], { mut v => v.push(c.clone()) })
+        } else {
+            standalone.push(c.clone())
+        }
+    }
+    if order_seed is .Some(seed) {
+        shuffle_deterministic(mut standalone, seed)
+        shuffle_deterministic(mut seq_order, seed.wrapping_add(1))
+    }
+    let out = standalone
+    for steps_of in seq_order {
+        for step in seq_groups.get(steps_of) ?? [] {
+            out.push(step.clone())
+        }
+    }
+    out
+}
+
+pub fn pins_have_observed_mismatch(expected: sorted.Map<str, str>, actual: sorted.Map<str, str>) -> bool {
+    for (k, v) in actual.entries_view() {
+        if !(expected.get(k) is .Some(held) && held == v) { return true }
+    }
+    false
+}
+
+pub fn pins_drifted_excluding_allowed(expected: sorted.Map<str, str>, actual: sorted.Map<str, str>, allowed: sorted.Set<str>) -> bool {
+    for (k, v) in actual.entries_view() {
+        if allowed.contains(k) {
+            continue
+        }
+        if !(expected.get(k) is .Some(held) && held == v) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn make_na_result(case: fragment.bench_memory.fixture.EvalCase, trial: u64, why: str) -> fragment.bench_memory.report.CaseRunResult {
+    fragment.bench_memory.report.CaseRunResult {
+        id: case.id.clone(),
+        trial,
+        bucket: case.bucket.clone(),
+        tracks: case.tracks.clone(),
+        chat: case.chat.clone(),
+        trigger: case.trigger.clone(),
+        prompt: case.prompt.clone(),
+        answer: "",
+        visible_reply_count: 0,
+        status: "not_applicable",
+        grade: not_passed([why.clone()]),
+        tool_steps: 0,
+        tools: [],
+        tool_trace: [],
+        state_checks: [],
+        wall_latency_ms: 0,
+        turn_latency_ms: .None,
+        cost_micros: .None,
+        agent_cost_micros: .None,
+        outcome: "n/a",
+        infra_error: .None,
+        world_drifted_at_turn: false,
+        dispatched_text: .Some(expected_dispatched_text(case)),
+        pre_turn_commits_hash: hash_pre_turn_commits(case.pre_turn_commits),
+        pre_turn_pins: sorted.Map.new(),
+        pre_turn_writes: sorted.Map.new(),
+        observed_post_turn_pins: sorted.Map.new(),
+        state_check_pending: false,
+        terminal: false,
+        pre_block_status: .None,
+        pre_block_reasons: .None,
+        is_regrade_update: false,
+        dispatched: false,
+        post_turn_pins: sorted.Map.new(),
+    }
+}
+
+pub fn read_accessible_pins(client: fragment.bench_memory.client.FragmentClient, keys: fragment.nip98.Keys, seeded: fragment.bench_memory.client.SeedState) -> sorted.Map<str, str> needs { task.All } {
+    let out: sorted.Map<str, str> = sorted.Map.new()
+    for (logical, full) in seeded.brains.entries_view() {
+        if logical.contains("restricted") {
+            continue
+        }
+        if (try client.main_pin(keys, full)) is .Ok(sha) {
+            let _ = out.insert(logical.clone(), sha.clone())
+        }
+    }
+    out
+}
+
+pub fn expected_accessible_pins(seeded: fragment.bench_memory.client.SeedState) -> sorted.Map<str, str> {
+    let out: sorted.Map<str, str> = sorted.Map.new()
+    for (k, v) in seeded.head_shas.entries_view() {
+        if !k.contains("restricted") {
+            let _ = out.insert(k.clone(), v.clone())
+        }
+    }
+    out
+}
+
+pub fn shuffle_deterministic<T: Clone>(mut slice: Vec<T>, seed: u64) {
+    let state = seed
+    for i in seq.reversed(seq.range(1, slice.len())) {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15)
+        let z = state
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+        let j = (z ^ (z >> 31)) % (i + 1)
+        let held = slice[i].clone()
+        slice[i] = slice[j].clone()
+        slice[j] = held
+    }
+}

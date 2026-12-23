@@ -1,0 +1,292 @@
+/// What `cargo xtask dev` starts beside its node: the fakes, the code store,
+/// the sign-in and OpenBao. The Rust's each serve on threads of their own
+/// and stop when dropped; here one task serves them (`Services.serves`) and
+/// `free` lets them go.
+namespace fragment.xtask
+
+/// Under target/devstack: the code.storage fake's state, macrofiche's, and
+/// the WorkOS fake's users.
+const STORE_STATE: str = "codestorage.json"
+const MACROFICHE_DIR: str = "macrofiche"
+const WORKOS_USERS: str = "workos.json"
+
+/// What answers beside the node: none or one of each.
+struct Services {
+    /// The code.storage fake.
+    store: Vec<fragment.fakes.codestorage.CodeStorage>,
+    /// Sign-in: the WorkOS fake, or the identity door and the OpenID Connect
+    /// fake behind it.
+    workos: Vec<fragment.fakes.workos.WorkOs>,
+    provider: Vec<fragment.fakes.oidc.Oidc>,
+    door: Vec<fragment.identity_door.serve.Door>,
+    ai: Vec<fragment.fakes.workers_ai.WorkersAi>,
+    mail: Vec<fragment.fakes.mail.Mailer>,
+    stripe: Vec<fragment.fakes.stripe.Stripe>,
+}
+
+/// The processes beside it, which xtask stops itself: none or one of each.
+struct Beside {
+    macrofiche: Vec<fragment.devstack.codestore.Macrofiche>,
+    bao: Vec<fragment.devstack.openbao.OpenBao>,
+}
+
+/// What the node is told of them, and the banner says.
+struct Facts {
+    store: DevStore,
+    workos: fragment.devstack.WorkOsVars,
+    /// The WorkOS fake's stand-in provider, where the fake signs in.
+    oauth: Option<std.json.Value>,
+    /// How people sign in, for the banner.
+    sign_in: str,
+    operator: str,
+    operator_file: str,
+    ai_url: str,
+    mail_url: str,
+    stripe_url: str,
+    /// How long OpenBao's start took.
+    bao_took: u64,
+    firecrawl_key: Option<str>,
+}
+
+/// The dev stack's code store (docs/self-host.md, seam 5), started or
+/// found: the fake on :8792 with its state in target/devstack (the
+/// default), macrofiche on :8792 with its state in
+/// target/devstack/macrofiche, or a store already running. A cell
+/// remembers each fragment's repo, so switching stores takes `--clean`
+/// (or carrying the repos across).
+struct DevStore {
+    url: str,
+    org: str,
+    key_pem: str,
+    /// What the banner says it is.
+    said: str,
+}
+
+fn Services.new() -> Services {
+    Services { store: Vec.new_linear(), workos: Vec.new_linear(), provider: Vec.new_linear(), door: Vec.new_linear(), ai: Vec.new_linear(), mail: Vec.new_linear(), stripe: Vec.new_linear() }
+}
+
+fn Beside.new() -> Beside {
+    Beside { macrofiche: Vec.new_linear(), bao: Vec.new_linear() }
+}
+
+/// Starts all of them, in the Rust's order; what has started is in `me` and
+/// `beside`, whether the rest does or not.
+fn Services.start(mut me: Services, mut beside: Beside, stack: fragment.devstack.Stack, dev: Dev) -> Facts needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    let store = dev_codestore(dev.args.codestore, stack, mut me.store, mut beside.macrofiche)?
+    // sign-in: a real WorkOS environment when its files are named (its
+    // redirect URI must include http://127.0.0.1:8790/auth/callback); else
+    // on celld the identity door, as a self-hosted box signs people in;
+    // else the WorkOS fake
+    let oauth: Option<std.json.Value> = .None
+    let sign_in = ""
+    let (client_id, api_key) = (named_file("WORKOS_CLIENT_ID_FILE")?, named_file("WORKOS_API_KEY_FILE")?)
+    let workos: fragment.devstack.WorkOsVars = if client_id is .Some(client_id) && api_key is .Some(api_key) {
+        sign_in = "WorkOS $client_id"
+        .{ client_id: client_id.clone(), api_key: api_key.clone(), api_url: .None }
+    } else if dev.celld.is_some() {
+        let (url, provider_url) = dev_door(DEV_DOOR_PORT, mut me.door, mut me.provider)?
+        sign_in = "the identity door at $url, signing people in at $provider_url (the OpenID Connect fake: sign in as any email)"
+        .{ client_id: "$DEV_DOOR_CLIENT", api_key: "$DEV_DOOR_KEY", api_url: .Some(url) }
+    } else {
+        let (url, provider) = dev_workos_fake(fragment.devstack.cell_dir(), kept(WORKOS_USERS), DEV_WORKOS_PORT, mut me.workos)?
+        sign_in = "$url (the fake)"
+        oauth = .Some(provider)
+        .{ client_id: "$DEV_WORKOS_CLIENT", api_key: "$DEV_WORKOS_KEY", api_url: .Some(url) }
+    }
+    // an operator key no person holds, the dev node's own, so a person is
+    // wiped here as on a deployment (`fragment operator wipe`), and signs in
+    // again as a new one: a fresh agent's first run
+    let operator_file = kept("operator-key")
+    let operator = fragment.devstack.dev_secret("operator-key", { => base.sure((try fragment.nip98.Keys.generate()), "random bytes").secret_hex() })?
+    let operator = fragment.nip98.Keys.from_secret_hex(base.trim(operator)) ?? fail base.oops("$operator_file holds an operator key (64 hex)")
+    me.ai.push(fragment.fakes.workers_ai.WorkersAi.start(DEV_AI_PORT) catch { e => fail base.oops("$e") })
+    // the cell's own secrets: wrangler's local store, or on celld its node's
+    // backend, a file of their values or OpenBao (docs/self-host.md, seam 12)
+    let bao_took = dev_openbao(dev.celld.is_some(), dev.args.clean, DEV_OPENBAO_PORT, stack, mut beside.bao)?
+    me.mail.push(fragment.fakes.mail.Mailer.start(DEV_MAIL_PORT, true) catch { e => fail base.oops("$e") })
+    me.stripe.push(fragment.fakes.stripe.Stripe.start(DEV_STRIPE_PORT, DEV_STRIPE_KEY) catch { e => fail base.oops("$e") })
+    me.stripe[0].set_endpoint("http://127.0.0.1:$DEV_PORT/api/stripe/webhook", DEV_STRIPE_WEBHOOK)
+    Facts {
+        store,
+        workos,
+        oauth,
+        sign_in,
+        operator: fragment.core.npub.encode(operator.pubkey_hex()),
+        operator_file,
+        ai_url: me.ai[0].url.clone(),
+        mail_url: me.mail[0].url.clone(),
+        stripe_url: me.stripe[0].url.clone(),
+        bao_took,
+        firecrawl_key: firecrawl_key()?,
+    }
+}
+
+/// What the file `var` names holds, trimmed; none where it names none.
+priv fn named_file(var: str) -> Option<str> needs { task.All } fails { base.Oops } {
+    let path = os.env(var) ?? return .None
+    let text = sh.read_text(path) catch { e => fail base.within(e, "reading $path") }
+    .Some(base.trim(text).clone())
+}
+
+/// The real Firecrawl key its file holds, where one is named.
+priv fn firecrawl_key() -> Option<str> needs { task.All } fails { base.Oops } {
+    let path = os.env(DEV_FIRECRAWL_KEY_FILE_ENV) ?? return .None
+    let text = sh.read_text(path) catch { e => fail base.within(e, "reading $path ($DEV_FIRECRAWL_KEY_FILE_ENV)") }
+    let key = base.trim(text).clone()
+    if key.is_empty() {
+        fail base.oops("$DEV_FIRECRAWL_KEY_FILE_ENV points to an empty file")
+    }
+    .Some(key)
+}
+
+/// Each answers until `stop`: fork it.
+fn Services.serves(me: Services) needs { task.All } {
+    scope {
+        let store = fork { if me.store.len() == 1 { me.store[0].serves() } }
+        let workos = fork { if me.workos.len() == 1 { me.workos[0].serves() } }
+        let provider = fork { if me.provider.len() == 1 { me.provider[0].serves() } }
+        let door = fork { if me.door.len() == 1 { me.door[0].serves() } }
+        let ai = fork { if me.ai.len() == 1 { me.ai[0].serves() } }
+        let mail = fork { if me.mail.len() == 1 { me.mail[0].serves() } }
+        if me.stripe.len() == 1 { me.stripe[0].serves() }
+        std.tasks.Task.join_ok(move store)
+        std.tasks.Task.join_ok(move workos)
+        std.tasks.Task.join_ok(move provider)
+        std.tasks.Task.join_ok(move door)
+        std.tasks.Task.join_ok(move ai)
+        std.tasks.Task.join_ok(move mail)
+    }
+}
+
+/// Ends `serves`.
+fn Services.stop(me: Services) {
+    if me.store.len() == 1 { me.store[0].stop() }
+    if me.workos.len() == 1 { me.workos[0].stop() }
+    if me.provider.len() == 1 { me.provider[0].stop() }
+    if me.door.len() == 1 { me.door[0].stop() }
+    if me.ai.len() == 1 { me.ai[0].stop() }
+    if me.mail.len() == 1 { me.mail[0].stop() }
+    if me.stripe.len() == 1 { me.stripe[0].stop() }
+}
+
+/// Lets their ports go; `serves` has ended.
+fn Services.free(move me: Services) needs { task.All } {
+    let Services { store, workos, provider, door, ai, mail, stripe } = move me
+    Vec.drain_with(move store, { move s => s.free() })
+    Vec.drain_with(move workos, { move s => s.free() })
+    Vec.drain_with(move provider, { move s => s.free() })
+    Vec.drain_with(move door, { move s => s.free() })
+    Vec.drain_with(move ai, { move s => s.free() })
+    Vec.drain_with(move mail, { move s => s.free() })
+    Vec.drain_with(move stripe, { move s => s.free() })
+}
+
+fn Beside.free(move me: Beside) needs { task.All } {
+    let Beside { macrofiche, bao } = move me
+    Vec.drain_with(move macrofiche, { move m => m.free() })
+    Vec.drain_with(move bao, { move b => b.free() })
+}
+
+priv fn dev_codestore(kind: fragment.devstack.codestore.Kind, stack: fragment.devstack.Stack, mut fakes: Vec<fragment.fakes.codestorage.CodeStorage>, mut started: Vec<fragment.devstack.codestore.Macrofiche>) -> DevStore needs { task.All } fails { base.Oops } {
+    match kind {
+        .Fake => {
+            let key = fragment.devstack.dev_secret("codestorage-org-key.pem", { => fragment.fakes.codestorage.generate_org_key_pem() })?
+            let fake = fragment.fakes.codestorage.CodeStorage.start(.{
+                org: "$DEV_ORG",
+                org_key_pem: .Some(key.clone()),
+                state_file: .Some(kept(STORE_STATE)),
+                port: DEV_CODESTORAGE_PORT,
+            })?
+            let url = fake.url.clone()
+            fakes.push(move fake)
+            DevStore { url: url.clone(), org: "$DEV_ORG", key_pem: key, said: "$url (the fake)" }
+        }
+        .Macrofiche => {
+            let bin = fragment.devstack.codestore.macrofiche_bin()?
+            let key = fragment.devstack.dev_secret("codestorage-org-key.pem", { => fragment.fakes.codestorage.generate_org_key_pem() })?
+            let opts = fragment.devstack.codestore.MacroficheOptions {
+                dir: kept(MACROFICHE_DIR),
+                port: DEV_CODESTORAGE_PORT,
+                org: "$DEV_ORG",
+                key_pem: key.clone(),
+                log_dir: paths.join(fragment.devstack.repo_root(), "target/devstack"),
+            }
+            let (m, took) = fragment.devstack.codestore.Macrofiche.start(stack, bin, opts)?
+            let (url, log) = (m.url.clone(), m.log.clone())
+            started.push(move m)
+            DevStore { url: url.clone(), org: "$DEV_ORG", key_pem: key, said: "$url (macrofiche $bin, ready in ${sh.took(took)}; its state ${opts.state()}, its log $log)" }
+        }
+        .External => {
+            let x = fragment.devstack.codestore.ExternalStore.from_env()?
+            DevStore { url: x.url.clone(), org: x.org.clone(), key_pem: x.key_pem.clone(), said: "${x.url} (a store already running, org ${x.org})" }
+        }
+    }
+}
+
+/// The dev stack's OpenBao (docs/self-host.md, seam 12), where the cell's
+/// secrets are: on celld, `FRAGMENT_SECRETS_BACKEND` is `openbao` (the
+/// default, as on any self-hosted deployment) or `vars` (a file of their
+/// values, which only `celld dev` reads); on wrangler, which has a Secrets
+/// Store of its own, unset. The pinned OpenBao (or
+/// `FRAGMENT_OPENBAO_TARBALL`'s), on loopback at `port`, its audit log on,
+/// its state in `target/devstack/openbao-<port>` (cleared by `--clean`,
+/// after which every secret is seeded again). With it, how long its start
+/// took.
+priv fn dev_openbao(celld: bool, clean: bool, port: u16, stack: fragment.devstack.Stack, mut started: Vec<fragment.devstack.openbao.OpenBao>) -> u64 needs { task.All } fails { base.Oops } {
+    let backend = base.trim(os.env("FRAGMENT_SECRETS_BACKEND") ?? "").clone()
+    if !celld {
+        if !backend.is_empty() {
+            fail base.oops("FRAGMENT_SECRETS_BACKEND=$backend is celld's: wrangler dev has a Secrets Store of its own (drop it, or add --runtime celld)")
+        }
+        return 0
+    }
+    match backend {
+        "vars" => return 0,
+        "" | "openbao" => {}
+        _ => fail base.oops("FRAGMENT_SECRETS_BACKEND is vars or openbao, not ${base.quoted(backend)}"),
+    }
+    let dir = kept("openbao-$port")
+    if clean && files.exists(dir) {
+        sh.remove_dir_all(dir) catch { e => fail base.within(e, "clear $dir") }
+    }
+    let bin = fragment.devstack.openbao.locate(paths.join(fragment.devstack.repo_root(), fragment.devstack.TOOLS_DIR)) catch { e => fail base.oops("$e") }
+    let (bao, took) = fragment.devstack.openbao.OpenBao.start(stack, bin, .{ dir, port, audit: true }) catch { e => fail base.oops("$e") }
+    started.push(move bao)
+    took
+}
+
+/// Dev's WorkOS fake on `port` (wrangler's: dev on celld signs in through
+/// the identity door, `dev_door`), its users kept in `users_file`, and every
+/// subject `project`'s node signs someone in by taken as it is (a node from
+/// before the file, or one whose file went): a fake made new each start
+/// would give the first email to sign in the subject of whoever had it
+/// before. Its address, and its stand-in provider.
+priv fn dev_workos_fake(project: str, users_file: str, port: u16, mut started: Vec<fragment.fakes.workos.WorkOs>) -> (str, std.json.Value) needs { task.All, rusqlite.Raw } fails { base.Oops } {
+    started.push(fragment.fakes.workos.WorkOs.start_on(port, DEV_WORKOS_CLIENT, DEV_WORKOS_KEY) catch { e => fail base.oops("$e") })
+    let _ = started[0].keep_users_in(users_file)?
+    let _ = started[0].adopt(fragment.devstack.signed_in_subjects(project, "workos:$DEV_WORKOS_CLIENT")?)?
+    (started[0].url.clone(), started[0].connection_oauth())
+}
+
+/// Dev's sign-in on celld: the identity door on `port`, as a self-hosted
+/// box's (docs/self-host.md, seam 4), in front of the OpenID Connect fake
+/// on `DEV_OIDC_PORT`, whose form signs in as any email (a person's subject
+/// is derived from their email, so each is the same person at every
+/// start). The door's own secret is kept in target/devstack, so a sign-in
+/// under way when dev restarts still finishes. The door's address, and its
+/// provider's.
+priv fn dev_door(port: u16, mut doors: Vec<fragment.identity_door.serve.Door>, mut providers: Vec<fragment.fakes.oidc.Oidc>) -> (str, str) needs { task.All } fails { base.Oops } {
+    providers.push(fragment.fakes.oidc.Oidc.start_on(DEV_OIDC_PORT, DEV_OIDC_CLIENT, DEV_OIDC_SECRET) catch { e => fail base.oops("start the OpenID Connect fake: $e") })
+    let issuer = providers[0].url.clone()
+    let secret = fragment.devstack.dev_secret("identity-door-secret", { => fragment.devstack.random_hex(32) })?
+    let vars = fragment.identity_door.oidc.Vars { issuer: issuer.clone(), client_id: "$DEV_OIDC_CLIENT", scopes: .None, email_claim: .None, auth: .None, vouches: false }
+    let settings = fragment.identity_door.oidc.Settings.parse(vars) catch { e => fail base.oops("$e") }
+    let provider = fragment.identity_door.config.ProviderConfig { settings, client_secret: "$DEV_OIDC_SECRET", ca_pem: .None }
+    let client = fragment.identity_door.config.Client.with_secret(DEV_DOOR_CLIENT, DEV_DOOR_KEY, ["http://127.0.0.1:$DEV_PORT/auth/callback"]) catch { e => fail base.oops("$e") }
+    let vouched = fragment.identity_door.person.Vouched.new([]) catch { e => fail base.oops("$e") }
+    let url = "http://127.0.0.1:$port"
+    let config = fragment.identity_door.config.Config.new(std.sys.SocketAddr.localhost(port), url, std.bytes.of_str(secret), provider, vouched, [client]) catch { e => fail base.oops("$e") }
+    doors.push(fragment.identity_door.serve.Door.start(move config) catch { e => fail base.oops("$e") })
+    (doors[0].url.clone(), issuer)
+}

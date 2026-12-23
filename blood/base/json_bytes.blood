@@ -1,0 +1,15 @@
+namespace js
+
+/// `serde_json::from_slice::<T>`: `decode` of bytes, which must be UTF-8.
+pub fn decode_bytes<T: std.Json>(bytes: [u8]) -> T fails { std.json.Bad } {
+    decode<T>(text_of(bytes)?)?
+}
+
+/// `serde_json::from_slice::<Value>`: `parse` of bytes.
+pub fn parse_bytes(bytes: [u8]) -> std.json.Value fails { std.json.Bad } {
+    shape.decode_bytes<std.json.Value>(bytes)?
+}
+
+priv fn text_of(bytes: [u8]) -> str fails { std.json.Bad } {
+    std.text.from_utf8_slice(bytes) catch { std.Malformed { at } => fail refused(at, "invalid unicode code point") }
+}

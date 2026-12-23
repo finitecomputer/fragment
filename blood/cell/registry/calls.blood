@@ -1,0 +1,1623 @@
+/// The Registry's inner routes as types: each call's path, its body, and
+/// its answer, defined once. The router and fragments ask with them
+/// (`crate::ask_registry`), and the Registry decodes the same body and
+/// answers the same type (`RegistryCell::route`), so the two ends agree at
+/// compile time.
+namespace fragment.cell.registry.calls
+
+/// A call to the Registry: `PATH` names its route, the implementing type is
+/// its body, and `Answer` is what a 200 carries. A body is `Deserialize` as
+/// the Registry decodes it (`RegistryCell::route`), but for a finished round
+/// trip's (`Exchange`), which no one but `Exchange::of` makes: its route
+/// decodes a type of its own.
+pub trait Call<A> {
+    fn path(_c: Self) -> str
+
+    /// The asker's check of an answer, beyond its type: an identity's id
+    /// is the registry's own form. The Registry made it, so a bad one is a
+    /// host fault.
+    fn checked(_c: Self, move answer: A) -> A fails { fragment.cell.error.CellError }
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(tag: "by", rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase", tag: "by")
+pub enum AddressOf {
+    Label { label: str },
+    Fragment { fragment: str, npub: str },
+}
+pub const AddressOf.PATH: str = "/address/of"
+impl Call<Option<fragment.core.address.Address>> for AddressOf {
+    fn path(_c: Self) -> str { AddressOf.PATH }
+    fn checked(_c: Self, move answer: Option<fragment.core.address.Address>) -> Option<fragment.core.address.Address> fails { fragment.cell.error.CellError } { answer }
+}
+
+@derive(std.Json, shape.Serde)
+pub struct ClaimAddress {
+    pub address: fragment.core.address.Address,
+}
+pub const ClaimAddress.PATH: str = "/address/claim"
+impl Call<fragment.core.address.Address> for ClaimAddress {
+    fn path(_c: Self) -> str { ClaimAddress.PATH }
+    fn checked(_c: Self, move answer: fragment.core.address.Address) -> fragment.core.address.Address fails { fragment.cell.error.CellError } { answer }
+}
+
+/// Who asks the Registry to act, resolved in the same turn as the act:
+/// one round trip, and a key revoked a moment before cannot act.
+@derive(shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub enum By {
+    /// The key that signed the request (64 hex; the router checked the
+    /// signature): 401 when no one holds it, or it was revoked.
+    Key(str),
+    /// A platform session's token (a browser on the platform's pages): 401
+    /// when it is not live.
+    Session(str),
+    /// An identity the platform already resolved (an agent made for its
+    /// owner): 404 when there is none.
+    Identity(str),
+}
+
+/// As serde writes it: a variant that holds a value is `{"name": value}`.
+impl std.Json for By {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Key(x) => js.held("key", x, mut out, mut at),
+            .Session(x) => js.held("session", x, mut out, mut at),
+            .Identity(x) => js.held("identity", x, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        By.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = js.variant(bytes, mut at, depth)?
+        match v.name {
+            "key" => By.Key(v.value()?),
+            "session" => By.Session(v.value()?),
+            "identity" => By.Identity(v.value()?),
+            _ => fail v.unknown(),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("By")
+    }
+}
+
+pub fn identity_checked(move identity: fragment.proto.Identity) -> fragment.proto.Identity fails { fragment.cell.error.CellError } {
+    if fragment.core.npub.is_identity(identity.id) {
+        identity
+    } else {
+        fail fragment.cell.error.CellError.host("the registry named a malformed identity ${base.quoted(identity.id)}")
+    }
+}
+
+/// `POST /resolve`: the identity holding a key (401 unknown or revoked).
+@derive(std.Json, shape.Serde)
+pub struct Resolve {
+    pub key: str,
+}
+
+pub const Resolve.PATH: str = "/resolve"
+impl Call<fragment.proto.Identity> for Resolve {
+    fn path(_c: Self) -> str { Resolve.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.Identity) -> fragment.proto.Identity fails { fragment.cell.error.CellError } {
+        identity_checked(answer)?
+    }
+}
+
+/// `POST /lookup`: whom an npub or a 64-hex key names (the identity it
+/// is, or an active key's holder), or a verified email (its person).
+@derive(std.Json, shape.Serde)
+pub struct Lookup {
+    pub who: str,
+}
+
+pub const Lookup.PATH: str = "/lookup"
+impl Call<fragment.proto.Identity> for Lookup {
+    fn path(_c: Self) -> str { Lookup.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.Identity) -> fragment.proto.Identity fails { fragment.cell.error.CellError } {
+        identity_checked(answer)?
+    }
+}
+
+/// `POST /invite`: a fragment shared with whoever signs in as `email`
+/// (decisions 48 and 63): the invite kept against the email for its
+/// person's yes, and mailed to it, counted in the sharer's day (429 past
+/// `limits::INVITE_MAILS_DAILY_MAX`).
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct InviteEmail {
+    /// Lower case, one plain address (`fragment_core::mail::valid_address`).
+    pub email: str,
+    pub fragment: str,
+    /// The person whose day it counts in (an agent's owner).
+    pub sharer: str,
+    pub role: fragment.proto.Role,
+    /// What the mail, and the invite's person's list of them, call the
+    /// fragment: its title, or its label.
+    pub title: str,
+    pub expires_at: i64,
+}
+
+pub const InviteEmail.PATH: str = "/invite"
+impl Call<fragment.cell.error.Nothing> for InviteEmail {
+    fn path(_c: Self) -> str { InviteEmail.PATH }
+    fn checked(_c: Self, move answer: fragment.cell.error.Nothing) -> fragment.cell.error.Nothing fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /agents`: an agent its owner vouches for (the key's proof was
+/// checked by the router).
+@derive(std.Json, shape.Serde)
+pub struct RegisterAgent {
+    pub owner: By,
+    pub key: str,
+    /// The agent fragment it is made from (a computer's agent, whose key is
+    /// its fragment's own), which names it: `None` for an agent of a CLI's.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub fragment: Option<str>,
+}
+
+pub const RegisterAgent.PATH: str = "/agents"
+impl Call<fragment.proto.IdentityView> for RegisterAgent {
+    fn path(_c: Self) -> str { RegisterAgent.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.IdentityView) -> fragment.proto.IdentityView fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /agents/forget`: an agent fragment's life ended (its delete:
+/// cell/src/ended.rs), so the registry names its agent by it no more. Only
+/// that agent's row, and only while it names that fragment: a life made
+/// again under the name has an agent of its own.
+@derive(std.Json, shape.Serde)
+pub struct ForgetAgent {
+    pub identity: str,
+    pub fragment: str,
+}
+
+/// `ForgetAgent`'s answer: whether a row went (none: forgotten before).
+@derive(std.Json, shape.Serde)
+pub struct AgentForgotten {
+    pub forgot: bool,
+}
+
+pub const ForgetAgent.PATH: str = "/agents/forget"
+impl Call<AgentForgotten> for ForgetAgent {
+    fn path(_c: Self) -> str { ForgetAgent.PATH }
+    fn checked(_c: Self, move answer: AgentForgotten) -> AgentForgotten fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /agents/of`: a person's agents whose fragments live, the first
+/// made first (at most `AGENTS_PER_OWNER_MAX`): whose own computers are
+/// theirs too (fragment_core::computer::computers_of).
+@derive(std.Json, shape.Serde)
+pub struct AgentsOf {
+    pub person: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Agents {
+    pub agents: Vec<str>,
+}
+
+pub const AgentsOf.PATH: str = "/agents/of"
+impl Call<Agents> for AgentsOf {
+    fn path(_c: Self) -> str { AgentsOf.PATH }
+    fn checked(_c: Self, move answer: Agents) -> Agents fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /held`: an agent held below its owner, or let go (`held: None`),
+/// by its owner (decision 36).
+@derive(std.Json, shape.Serde)
+pub struct Hold {
+    pub agent: str,
+    pub held: Option<fragment.proto.Role>,
+    pub by: By,
+}
+
+pub const Hold.PATH: str = "/held"
+impl Call<fragment.proto.IdentityView> for Hold {
+    fn path(_c: Self) -> str { Hold.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.IdentityView) -> fragment.proto.IdentityView fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /subject`: the subject a person first signed in as with
+/// `issuer` (their WorkOS user, whose connections a computer swaps in), or
+/// none.
+@derive(std.Json, shape.Serde)
+pub struct SubjectOf {
+    pub identity: str,
+    pub issuer: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct SubjectAnswer {
+    pub subject: Option<str>,
+}
+
+pub const SubjectOf.PATH: str = "/subject"
+impl Call<SubjectAnswer> for SubjectOf {
+    fn path(_c: Self) -> str { SubjectOf.PATH }
+    fn checked(_c: Self, move answer: SubjectAnswer) -> SubjectAnswer fails { fragment.cell.error.CellError } { answer }
+}
+
+/// A key changed on an identity (`None`: the asker's own) by `by` (its
+/// proof checked by the router).
+@derive(std.Json, shape.Serde)
+pub struct KeyChange {
+    pub identity: Option<str>,
+    pub key: str,
+    pub by: By,
+}
+
+/// `POST /keys`: add a key.
+@derive(std.Json, shape.Serde)
+@std.Json(transparent: true)
+@shape.Serde(transparent: true)
+pub struct AddKey { pub v0: KeyChange }
+
+pub const AddKey.PATH: str = "/keys"
+impl Call<fragment.proto.IdentityView> for AddKey {
+    fn path(_c: Self) -> str { AddKey.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.IdentityView) -> fragment.proto.IdentityView fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /revoke`: revoke one.
+@derive(std.Json, shape.Serde)
+@std.Json(transparent: true)
+@shape.Serde(transparent: true)
+pub struct RevokeKey { pub v0: KeyChange }
+
+pub const RevokeKey.PATH: str = "/revoke"
+impl Call<fragment.proto.IdentityView> for RevokeKey {
+    fn path(_c: Self) -> str { RevokeKey.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.IdentityView) -> fragment.proto.IdentityView fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /check`: whether `key` is one of `identity`'s active keys, asked
+/// by the identity or one of its agents.
+@derive(std.Json, shape.Serde)
+@std.Json(transparent: true)
+@shape.Serde(transparent: true)
+pub struct CheckKey { pub v0: KeyChange }
+
+@derive(std.Json, shape.Serde)
+pub struct Active {
+    pub active: bool,
+}
+
+pub const CheckKey.PATH: str = "/check"
+impl Call<Active> for CheckKey {
+    fn path(_c: Self) -> str { CheckKey.PATH }
+    fn checked(_c: Self, move answer: Active) -> Active fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /view`: an identity (`None`: the asker's own), as it or its
+/// owner sees it.
+@derive(std.Json, shape.Serde)
+pub struct View {
+    pub identity: Option<str>,
+    pub by: By,
+}
+
+pub const View.PATH: str = "/view"
+impl Call<fragment.proto.IdentityView> for View {
+    fn path(_c: Self) -> str { View.PATH }
+    fn checked(_c: Self, move answer: fragment.proto.IdentityView) -> fragment.proto.IdentityView fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /picture/of`: a person's picture, if they set one.
+@derive(std.Json, shape.Serde)
+pub struct PictureOf {
+    pub identity: str,
+}
+
+/// A person's picture: its bytes are `pictures/<sha>` in BLOBS.
+@derive(std.Json, shape.Serde)
+pub struct Picture {
+    pub sha: str,
+    pub mime: str,
+}
+
+pub const PictureOf.PATH: str = "/picture/of"
+impl Call<Option<Picture>> for PictureOf {
+    fn path(_c: Self) -> str { PictureOf.PATH }
+    fn checked(_c: Self, move answer: Option<Picture>) -> Option<Picture> fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /profiles`: what a page shows of some identities, as a name
+/// (the Registry answers at most 64 at once). A person's email is in it
+/// only for those `emails_of` names: the members of the fragment that
+/// asks, when its asker is a member too (docs/cloudflare-v1.md, decision
+/// 48). The caller decides; the registry gives none unless named.
+///
+/// A person's own agents are never named to anyone else (Paul,
+/// 2026-10-22: "I invite Skyler and his agents, not Skyler and his agent
+/// Agent123"): they reach what the person does, acting for them (R17),
+/// unnamed. An agent is named only as itself, a member.
+@derive(std.Json, shape.Serde)
+pub struct Profiles {
+    pub ids: Vec<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub emails_of: Vec<str>,
+}
+
+/// A person's picture, and their email when the caller may show it; an
+/// agent made from an agent fragment, its name (its label) and fragment,
+/// and its face (title and picture), filled by the platform from that
+/// fragment (share.rs `name_agents`), never by the registry.
+@derive(std.Json, shape.Serde)
+pub struct Profile {
+    pub kind: fragment.proto.IdentityKind,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub email: Option<str>,
+    /// Where the picture is served, on the platform's origin.
+    pub picture: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub name: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub fragment: Option<str>,
+    /// An agent's fragment's title (`XBT-2000`).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub title: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct ProfilesAnswer {
+    /// By identity; one the registry does not hold is left out.
+    pub profiles: sorted.Map<str, Profile>,
+}
+
+pub const Profiles.PATH: str = "/profiles"
+impl Call<ProfilesAnswer> for Profiles {
+    fn path(_c: Self) -> str { Profiles.PATH }
+    fn checked(_c: Self, move answer: ProfilesAnswer) -> ProfilesAnswer fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /picture/set`: the asker's picture (its bytes already stored).
+@derive(std.Json, shape.Serde)
+pub struct SetPicture {
+    pub by: By,
+    pub sha: str,
+    pub mime: str,
+}
+
+pub const SetPicture.PATH: str = "/picture/set"
+impl Call<Picture> for SetPicture {
+    fn path(_c: Self) -> str { SetPicture.PATH }
+    fn checked(_c: Self, move answer: Picture) -> Picture fails { fragment.cell.error.CellError } { answer }
+}
+
+// ------------------------------------------------------------- wipes
+
+/// `POST /wipe/look`: whom a wipe names (an email, or an identity) and
+/// what the registry holds of them; it changes nothing (docs/api.md,
+/// Operators). A person never wiped whom nothing names is 404; an agent
+/// is 400 (it is wiped with its owner).
+@derive(std.Json, shape.Serde)
+pub struct WipeLook {
+    pub person: str,
+}
+
+/// A picture a wiped person set, and whether another identity set the
+/// same bytes (`pictures/<sha>` is theirs too, and stays).
+@derive(std.Json, shape.Serde)
+pub struct WipePicture {
+    pub sha: str,
+    pub shared: bool,
+}
+
+/// What the registry holds of a person a wipe names, and how far a wipe of
+/// them has got (`done`, of `fragment_core::wipe::STEPS`; `None`: no wipe
+/// began). A wiped person's answer holds nothing but their agents' ids
+/// (each list and ledger of theirs a wipe checks again) and `done`.
+@derive(std.Json, shape.Serde)
+pub struct WipeFacts {
+    pub identity: str,
+    /// Their latest sign-in's email, while they have a sign-in.
+    pub email: Option<str>,
+    pub agents: Vec<str>,
+    /// The agent fragments their agents were made from.
+    pub agent_fragments: Vec<str>,
+    pub sign_ins: u64,
+    pub keys: u64,
+    pub sessions: u64,
+    pub pictures: Vec<WipePicture>,
+    pub done: Option<u32>,
+    /// The orgs its `billing` step settles (their own, and any whose
+    /// subscription their card pays), and what it does to each.
+    pub orgs: Vec<fragment.proto.wipe.OrgFound>,
+}
+
+pub const WipeLook.PATH: str = "/wipe/look"
+impl Call<WipeFacts> for WipeLook {
+    fn path(_c: Self) -> str { WipeLook.PATH }
+    fn checked(_c: Self, move answer: WipeFacts) -> WipeFacts fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /wipe/begin`: a wipe of `identity` begins (or goes on): the
+/// person is locked (no sign-in, no agent made, no key or session works),
+/// their and their agents' sessions and keys end
+/// at once. Again, it changes nothing more. `by` is the operator, for the
+/// record.
+@derive(std.Json, shape.Serde)
+pub struct WipeBegin {
+    pub identity: str,
+    pub by: str,
+}
+
+pub const WipeBegin.PATH: str = "/wipe/begin"
+impl Call<WipeFacts> for WipeBegin {
+    fn path(_c: Self) -> str { WipeBegin.PATH }
+    fn checked(_c: Self, move answer: WipeFacts) -> WipeFacts fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /wipe/step`: a step of a wipe is done (`fragment_core::wipe::Step`,
+/// by name); the last, `registry`, deletes the registry's rows of the person
+/// and their agents in the same turn. Answers how many steps are done.
+@derive(std.Json, shape.Serde)
+pub struct WipeStep {
+    pub identity: str,
+    pub step: fragment.core.wipe.Step,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct WipeDone {
+    pub done: u32,
+}
+
+pub const WipeStep.PATH: str = "/wipe/step"
+impl Call<WipeDone> for WipeStep {
+    fn path(_c: Self) -> str { WipeStep.PATH }
+    fn checked(_c: Self, move answer: WipeDone) -> WipeDone fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /wipe/billing`: the `billing` step of a wipe of `identity`, as far
+/// as one call goes (registry/wipe.rs `wipe_billing`): done once Stripe has
+/// what each org it settled asks; `note` says what it did, or waits for.
+@derive(std.Json, shape.Serde)
+pub struct WipeBilling {
+    pub identity: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct WipeBilled {
+    pub done: bool,
+    /// The orgs it settled.
+    pub orgs: u64,
+    pub note: Option<str>,
+}
+
+pub const WipeBilling.PATH: str = "/wipe/billing"
+impl Call<WipeBilled> for WipeBilling {
+    fn path(_c: Self) -> str { WipeBilling.PATH }
+    fn checked(_c: Self, move answer: WipeBilled) -> WipeBilled fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /wipe/connections`: the `connections` step of a wipe of
+/// `identity` may act (registry/wipe.rs `wipe_connections`): in one turn,
+/// its wipe stands before that step (`wipe_connections::may_end`), every
+/// connection of the catalog fenced for their WorkOS user (refused, 429,
+/// while an import of theirs is under way), and their WorkOS user (none:
+/// they have no connection) with what each account's revokes failed so
+/// far. The step asks it before it lists their accounts at Pipes and
+/// again after, and acts only on a list made between the two.
+@derive(std.Json, shape.Serde)
+pub struct WipeConnections {
+    pub identity: str,
+    pub issuer: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct WipeConnectionsFenced {
+    pub subject: Option<str>,
+    pub failures: Vec<WipeRevokeFailures>,
+}
+
+/// What a wipe's earlier calls kept of an account (`wipe_revokes`): its
+/// failed revokes, and how its revoke ended (`wipe_connections::Ended::code`).
+@derive(std.Json, shape.Serde)
+pub struct WipeRevokeFailures {
+    pub provider: str,
+    pub account: str,
+    pub tries: u32,
+    pub first_ms: i64,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub ended: i64,
+}
+
+pub const WipeConnections.PATH: str = "/wipe/connections"
+impl Call<WipeConnectionsFenced> for WipeConnections {
+    fn path(_c: Self) -> str { WipeConnections.PATH }
+    fn checked(_c: Self, move answer: WipeConnectionsFenced) -> WipeConnectionsFenced fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /wipe/revoke-noted`: in this call of a wipe's `connections`
+/// step, an account's revoke failed (`ended` none: counted, the first's
+/// time kept), or ended so (`wipe_connections::Ended::code`, 1 or 2: kept
+/// until its delete), while the wipe stands at that step. Answers what is
+/// kept of it.
+@derive(std.Json, shape.Serde)
+pub struct WipeRevokeNoted {
+    pub identity: str,
+    pub provider: str,
+    pub account: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub ended: Option<i64>,
+}
+
+pub const WipeRevokeNoted.PATH: str = "/wipe/revoke-noted"
+impl Call<WipeRevokeFailures> for WipeRevokeNoted {
+    fn path(_c: Self) -> str { WipeRevokeNoted.PATH }
+    fn checked(_c: Self, move answer: WipeRevokeFailures) -> WipeRevokeFailures fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /test`: the levers of a fleet with a test secret
+/// (`FRAGMENT_TEST_SECRET`; cell/src/levers.rs).
+@derive(shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub enum TestHook {
+    /// Answer 503 to everything else (`true`), or answer again.
+    Down(bool),
+    /// Answer 503 to the next `times` calls to one path (at most
+    /// `TEST_DOWN_FOR_MAX`; 0 answers them again), as `Down` does: a test
+    /// fails one call a request makes, and the rest go on.
+    DownFor(DownFor),
+    /// Answer the next `times` calls to one path (at most
+    /// `TEST_DOWN_FOR_MAX`; 0 answers them again) as an object of another
+    /// release (`SKEWED`) would: each refused, 503 `deploying`, before it is
+    /// read, by the check every call meets (`routed::refused`), so a test
+    /// sees what a deploy going out does to that call, and that its caller
+    /// asks again.
+    SkewFor(SkewFor),
+    /// How many calls the Registry has had since it started, and how many
+    /// it refused for their release (`{calls: null}` → `{calls, skewed}`):
+    /// a test counts a request's round trips by the difference.
+    Calls,
+    /// The next `times` wipes' registry steps fail just after their orgs'
+    /// content is written (at most `TEST_DOWN_FOR_MAX`; 0 ends it): a test
+    /// runs one again and sees it change nothing twice.
+    FailWipeRows(u32),
+    /// The next call waits this many milliseconds (at most
+    /// `TEST_HOLD_MAX_MS`) before it is answered: a test lets other
+    /// requests run while a fragment waits on the Registry.
+    Hold(u32),
+    Signins(SigninsHook),
+    /// An e2e person (`<name>@e2e.test`, the e2e issuer) signed in: a new
+    /// platform session, and the person made the first time
+    /// (`E2eSignedIn`); on a branch, within the day's caps.
+    E2eSignIn(E2eSignIn),
+    /// The e2e people, by identity, a page at a time (`E2ePeopleAnswer`).
+    E2ePeople(E2ePeople),
+    /// Whether an identity is an e2e person (`{e2e}`): a branch's ledger
+    /// levers reach no one else.
+    E2eIs(str),
+    /// The steps its schema holds (schema.rs `view`), answered by a
+    /// registry that refuses its schema too.
+    Schema,
+    /// When each comped seat held by, or offered to, this email ends by
+    /// itself (`{ends}`, each null when it never does), which no route
+    /// shows.
+    CompEnds(str),
+    /// Whether the sweep asking every person's Vault to bind its grants
+    /// from before lives is still under way (`{sweeping}`, registry/
+    /// vaults.rs); a place (an npub, or any text that sorts among them)
+    /// sets it going again from there, its next run now.
+    VaultBinds(Option<str>),
+}
+
+/// As serde writes it: a variant that holds a value is `{"name": value}`.
+impl std.Json for TestHook {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Down(x) => js.held("down", x, mut out, mut at),
+            .DownFor(x) => js.held("downFor", x, mut out, mut at),
+            .SkewFor(x) => js.held("skewFor", x, mut out, mut at),
+            .Calls => js.name("calls", mut out, mut at),
+            .FailWipeRows(x) => js.held("failWipeRows", x, mut out, mut at),
+            .Hold(x) => js.held("hold", x, mut out, mut at),
+            .Signins(x) => js.held("signins", x, mut out, mut at),
+            .E2eSignIn(x) => js.held("e2eSignIn", x, mut out, mut at),
+            .E2ePeople(x) => js.held("e2ePeople", x, mut out, mut at),
+            .E2eIs(x) => js.held("e2eIs", x, mut out, mut at),
+            .Schema => js.name("schema", mut out, mut at),
+            .CompEnds(x) => js.held("compEnds", x, mut out, mut at),
+            .VaultBinds(x) => js.held("vaultBinds", x, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        TestHook.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = js.variant(bytes, mut at, depth)?
+        match v.name {
+            "down" => TestHook.Down(v.value()?),
+            "downFor" => TestHook.DownFor(v.value()?),
+            "skewFor" => TestHook.SkewFor(v.value()?),
+            "calls" => {
+                v.bare()?
+                TestHook.Calls
+            }
+            "failWipeRows" => TestHook.FailWipeRows(v.value()?),
+            "hold" => TestHook.Hold(v.value()?),
+            "signins" => TestHook.Signins(v.value()?),
+            "e2eSignIn" => TestHook.E2eSignIn(v.value()?),
+            "e2ePeople" => TestHook.E2ePeople(v.value()?),
+            "e2eIs" => TestHook.E2eIs(v.value()?),
+            "schema" => {
+                v.bare()?
+                TestHook.Schema
+            }
+            "compEnds" => TestHook.CompEnds(v.value()?),
+            "vaultBinds" => TestHook.VaultBinds(v.value()?),
+            _ => fail v.unknown(),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("TestHook")
+    }
+}
+
+/// `TestHook::E2eSignIn`: who, and the paid calls they are lent (the
+/// day's count on a branch).
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true, rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct E2eSignIn {
+    pub email: str,
+    pub paid_calls: u64,
+}
+
+/// `TestHook::E2eSignIn`'s answer.
+@derive(std.Json, shape.Serde)
+pub struct E2eSignedIn {
+    pub token: str,
+    pub identity: str,
+    pub created: bool,
+}
+
+/// `TestHook::E2ePeople`: the page after `after` (an identity), or the first.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct E2ePeople {
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub after: Option<str>,
+}
+
+/// One e2e person, as the sweep finds them.
+@derive(std.Json, shape.Serde)
+pub struct E2ePerson {
+    pub identity: str,
+    pub email: str,
+}
+
+/// A page of e2e people (at most `E2E_PEOPLE_PAGE`), and the identity to
+/// ask after for the next (`None`: this was the last).
+@derive(std.Json, shape.Serde)
+pub struct E2ePeopleAnswer {
+    pub people: Vec<E2ePerson>,
+    pub next: Option<str>,
+}
+
+/// The e2e people one page lists.
+pub const E2E_PEOPLE_PAGE: u32 = 100
+
+/// The longest `TestHook::Hold`.
+pub const TEST_HOLD_MAX_MS: u32 = 10_000
+
+/// `TestHook::DownFor`: which call (a `Call`'s path), and how many times.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct DownFor {
+    pub path: str,
+    pub times: u32,
+}
+
+/// The most calls one `TestHook::DownFor` fails (or `SkewFor` refuses).
+pub const TEST_DOWN_FOR_MAX: u32 = 100
+
+/// The release `TestHook::SkewFor` answers its calls as: no deploy's
+/// (`FRAGMENT_DEPLOY_ID` is a commit, or `dev`).
+pub const SKEWED: str = "another-release-a-test-hook"
+
+/// `TestHook::SkewFor`: which call (a `Call`'s path), and how many times.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct SkewFor {
+    pub path: str,
+    pub times: u32,
+}
+
+/// The controls over sign-in's rows.
+@derive(shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub enum SigninsHook {
+    /// How many rows each table holds.
+    Count,
+    /// Every pending sign-in and unspent redemption expires now (sessions stay).
+    Expire,
+    /// The sweep runs now.
+    Sweep,
+    /// The session this token names expires now (its row stays for the
+    /// sweep; a platform session's site sessions end with it).
+    ExpireSession(str),
+    /// Expire just this local test's connection attempt (its nonce).
+    ExpireConnection(str),
+    /// This MCP client's token (access or refresh) expires now; its
+    /// connection's others stay (registry/object/oauth.rs).
+    ExpireToken(str),
+    /// This local test's connection attempt (its nonce) expires `ms` from
+    /// now: a callback taking it before then finds it past its time later.
+    ExpireConnectionIn { state: str, ms: i64 },
+    /// Lift the fence of the account an email signed in with, at a
+    /// provider, as a connect known to import does (a test connects a row
+    /// with no `connection_oauth` through the WorkOS fake, never a callback).
+    UnfenceConnection { email: str, provider: str },
+    /// Every connect import whose outcome was unknown is let go, as its
+    /// while running out (`connection_accounts::Deciding`).
+    ForgetUncertainImports,
+    /// This fragment's site sessions, redemptions and yeses name no life,
+    /// as rows from before lives were kept do (docs/technical-debt-ledger.md,
+    /// "Sign-in rows from before lives were kept").
+    AsBeforeLives(str),
+}
+
+/// As serde writes it: a variant that holds a value is `{"name": value}`.
+impl std.Json for SigninsHook {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Count => js.name("count", mut out, mut at),
+            .Expire => js.name("expire", mut out, mut at),
+            .Sweep => js.name("sweep", mut out, mut at),
+            .ExpireSession(x) => js.held("expireSession", x, mut out, mut at),
+            .ExpireConnection(x) => js.held("expireConnection", x, mut out, mut at),
+            .ExpireToken(x) => js.held("expireToken", x, mut out, mut at),
+            .ExpireConnectionIn { state, ms } => js.held("expireConnectionIn", SigninsHookExpireConnectionIn { state: state.clone(), ms: ms.clone() }, mut out, mut at),
+            .UnfenceConnection { email, provider } => js.held("unfenceConnection", SigninsHookUnfenceConnection { email: email.clone(), provider: provider.clone() }, mut out, mut at),
+            .ForgetUncertainImports => js.name("forgetUncertainImports", mut out, mut at),
+            .AsBeforeLives(x) => js.held("asBeforeLives", x, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        SigninsHook.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let v = js.variant(bytes, mut at, depth)?
+        match v.name {
+            "count" => {
+                v.bare()?
+                SigninsHook.Count
+            }
+            "expire" => {
+                v.bare()?
+                SigninsHook.Expire
+            }
+            "sweep" => {
+                v.bare()?
+                SigninsHook.Sweep
+            }
+            "expireSession" => SigninsHook.ExpireSession(v.value()?),
+            "expireConnection" => SigninsHook.ExpireConnection(v.value()?),
+            "expireToken" => SigninsHook.ExpireToken(v.value()?),
+            "expireConnectionIn" => {
+                let SigninsHookExpireConnectionIn { state, ms } = v.value<SigninsHookExpireConnectionIn>()?
+                SigninsHook.ExpireConnectionIn { state, ms }
+            }
+            "unfenceConnection" => {
+                let SigninsHookUnfenceConnection { email, provider } = v.value<SigninsHookUnfenceConnection>()?
+                SigninsHook.UnfenceConnection { email, provider }
+            }
+            "forgetUncertainImports" => {
+                v.bare()?
+                SigninsHook.ForgetUncertainImports
+            }
+            "asBeforeLives" => SigninsHook.AsBeforeLives(v.value()?),
+            _ => fail v.unknown(),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("SigninsHook")
+    }
+}
+
+/// What `SigninsHook.ExpireConnectionIn` holds.
+@derive(std.Json, shape.Serde)
+priv struct SigninsHookExpireConnectionIn {
+    state: str,
+    ms: i64,
+}
+
+/// What `SigninsHook.UnfenceConnection` holds.
+@derive(std.Json, shape.Serde)
+priv struct SigninsHookUnfenceConnection {
+    email: str,
+    provider: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct SigninCounts {
+    pub logins: u64,
+    pub redemptions: u64,
+    pub sessions: u64,
+    /// CLI codes waiting to be typed, and the people with wrong ones counted.
+    pub cli_codes: u64,
+    pub cli_misses: u64,
+    /// Site sessions, redemptions and yeses that name no life yet.
+    pub unbound: u64,
+}
+
+pub const TestHook.PATH: str = "/test"
+impl Call<std.json.Value> for TestHook {
+    fn path(_c: Self) -> str { TestHook.PATH }
+    fn checked(_c: Self, move answer: std.json.Value) -> std.json.Value fails { fragment.cell.error.CellError } { answer }
+}
+
+// ------------------------------------------------------------- sign-in
+
+/// `POST /connection/begin`: a connect of `provider` from this session,
+/// for what its body asked (`connection_accounts::Intent`: another of
+/// several accounts, or one again) and with the access its person picked,
+/// which its pending row keeps.
+@derive(std.Json, shape.Serde)
+pub struct BeginConnection {
+    pub session: str,
+    pub provider: str,
+    pub intent: fragment.core.connection_accounts.Intent,
+    pub access: fragment.proto.computer.ConnectionAccess,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct ConnectionBegun {
+    pub state: str,
+    pub challenge: str,
+}
+
+pub const BeginConnection.PATH: str = "/connection/begin"
+impl Call<ConnectionBegun> for BeginConnection {
+    fn path(_c: Self) -> str { BeginConnection.PATH }
+    fn checked(_c: Self, move answer: ConnectionBegun) -> ConnectionBegun fails { fragment.cell.error.CellError } { answer }
+}
+
+/// Only a callback proved to belong to this browser can request an exchange.
+@derive(std.Json, shape.Serde)
+pub struct FinishConnection {
+    priv state: str,
+    priv session: str,
+    priv provider: str,
+    priv code: Option<str>,
+}
+
+pub fn FinishConnection.of(bound: fragment.cell.auth.Bound, move session: str, move provider: str, code: Option<str>) -> FinishConnection {
+    assert bound.trip() == fragment.core.roundtrip.Trip.Connection
+    FinishConnection { state: bound.state().clone(), session, provider, code: code.clone() }
+}
+
+@derive(std.Json, shape.Serde)
+pub struct FinishConnectionIn {
+    pub state: str,
+    pub session: str,
+    pub provider: str,
+    pub code: Option<str>,
+}
+
+/// How a callback's attempt ended. `NoScopes`: the provider granted
+/// nothing its row asks for beyond signing in (`connection_signin::
+/// Refused::NoScopes`), and nothing was imported. `OneAccount` and
+/// `AccountLimit`: another of several accounts, refused (Pipes connects one
+/// a person for now; the row's `accounts_max`, or Pipes' limit, reached),
+/// and nothing was imported. `Finishing`: of several accounts, an earlier
+/// connect of theirs there may still land (its outcome unknown), or
+/// another decided too long, and nothing was imported.
+@derive(Copy, Eq, std.Json, shape.Serde)
+pub enum ConnectionFinished { Connected, NotUnderWay, Declined, CodeRefused, NoScopes, OneAccount, AccountLimit, Finishing, Failed }
+
+pub const FinishConnection.PATH: str = "/connection/finish"
+impl Call<ConnectionFinished> for FinishConnection {
+    fn path(_c: Self) -> str { FinishConnection.PATH }
+    fn checked(_c: Self, move answer: ConnectionFinished) -> ConnectionFinished fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /connection/fence`: a person's connection to `provider` about to
+/// be disconnected, fenced in one turn (`fragment_core::connection_signin::
+/// Finishing`): every attempt at it still pending ended, and each callback
+/// still exchanging cancelled, so none begun before the disconnect imports
+/// after it. 429 while a callback imports into it (nothing ended: the
+/// disconnect is asked again). Answers their WorkOS user, whose account the
+/// disconnect then deletes (none: no account, and nothing was under way).
+/// `lasting` is what stays fenced after (`connection_accounts::lasting`):
+/// the provider whole, as with one account, or of several, the one the
+/// disconnect takes away, or nothing. `account`, of several, is the Pipes
+/// id it takes away, recorded whatever stays fenced
+/// (`connection_signin::DISCONNECTING`).
+@derive(std.Json, shape.Serde)
+pub struct FenceConnection {
+    pub identity: str,
+    pub issuer: str,
+    pub provider: str,
+    pub lasting: fragment.core.connection_accounts.Lasting,
+    pub account: Option<str>,
+}
+
+/// `POST /connection/disconnected`: whether a person disconnected their
+/// account `account` (its Pipes id) at `provider`, as a disconnect of it
+/// asked again, once Pipes deleted it, asks: only theirs is ever found.
+@derive(std.Json, shape.Serde)
+pub struct Disconnected {
+    pub identity: str,
+    pub issuer: str,
+    pub provider: str,
+    pub account: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct WasDisconnected {
+    pub disconnected: bool,
+}
+
+pub const Disconnected.PATH: str = "/connection/disconnected"
+impl Call<WasDisconnected> for Disconnected {
+    fn path(_c: Self) -> str { Disconnected.PATH }
+    fn checked(_c: Self, move answer: WasDisconnected) -> WasDisconnected fails { fragment.cell.error.CellError } { answer }
+}
+
+pub const FenceConnection.PATH: str = "/connection/fence"
+impl Call<SubjectAnswer> for FenceConnection {
+    fn path(_c: Self) -> str { FenceConnection.PATH }
+    fn checked(_c: Self, move answer: SubjectAnswer) -> SubjectAnswer fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /connection/fenced`: the providers a WorkOS user's account stands
+/// fenced at (`fragment_core::connection_signin::FENCE`), which no read or
+/// swap takes Pipes' word for until a connect is known to import again.
+@derive(std.Json, shape.Serde)
+pub struct ConnectionFences {
+    pub issuer: str,
+    pub subject: str,
+}
+
+/// The providers fenced whole, each account fenced alone, and owner-chosen
+/// account preferences (nicknames and per-provider defaults).
+@derive(Default, std.Json, shape.Serde)
+pub struct FencedProviders {
+    pub providers: Vec<str>,
+    pub accounts: Vec<FencedAccount>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub nicknames: Vec<AccountNickname>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub defaults: Vec<ProviderDefault>,
+}
+
+/// One account a disconnect fenced: its provider, and its identifier.
+@derive(std.Json, shape.Serde)
+pub struct FencedAccount {
+    pub provider: str,
+    pub identifier: str,
+}
+
+/// An owner-chosen nickname for one of their connected accounts.
+@derive(std.Json, shape.Serde)
+pub struct AccountNickname {
+    pub provider: str,
+    pub account: str,
+    pub nickname: str,
+}
+
+/// An owner-chosen default account id for a multi-account provider.
+@derive(std.Json, shape.Serde)
+pub struct ProviderDefault {
+    pub provider: str,
+    pub account: str,
+}
+
+/// How an account's nickname changes on `SetConnectionAccountPref`.
+@derive(shape.Serde)
+@shape.Serde(rename_all: "snake_case", tag: "op", content: "value")
+pub enum NicknameOp {
+    Keep,
+    Set(str),
+    Clear,
+}
+
+/// `{"op": …}`, and a `Set`'s text beside it as `value`.
+impl std.Json for NicknameOp {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        match x {
+            .Keep => o.field("op", "keep"),
+            .Set(value) => {
+                o.field("op", "set")
+                o.field("value", value)
+            }
+            .Clear => o.field("op", "clear"),
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        NicknameOp.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let op: str = f.need("op")?
+        match op {
+            "keep" => .Keep,
+            "set" => .Set(f.need("value")?),
+            "clear" => .Clear,
+            other => fail js.refused(at, "unknown variant `$other`, expected one of `keep`, `set`, `clear`"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("a nickname's change")
+    }
+}
+
+/// `POST /connection/account-pref`: set or clear an owner-chosen nickname
+/// and/or default account for one of their connected accounts at `provider`.
+@derive(std.Json, shape.Serde)
+pub struct SetConnectionAccountPref {
+    pub issuer: str,
+    pub subject: str,
+    pub provider: str,
+    pub account: str,
+    pub nickname: NicknameOp,
+    pub default: Option<bool>,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct OkAnswer {
+    pub ok: bool,
+}
+
+pub const SetConnectionAccountPref.PATH: str = "/connection/account-pref"
+impl Call<OkAnswer> for SetConnectionAccountPref {
+    fn path(_c: Self) -> str { SetConnectionAccountPref.PATH }
+    fn checked(_c: Self, move answer: OkAnswer) -> OkAnswer fails { fragment.cell.error.CellError } { answer }
+}
+
+pub const ConnectionFences.PATH: str = "/connection/fenced"
+impl Call<FencedProviders> for ConnectionFences {
+    fn path(_c: Self) -> str { ConnectionFences.PATH }
+    fn checked(_c: Self, move answer: FencedProviders) -> FencedProviders fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /login/begin`: a sign-in starts.
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Begin {
+    pub return_to: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Began {
+    pub state: str,
+}
+
+pub const Begin.PATH: str = "/login/begin"
+impl Call<Began> for Begin {
+    fn path(_c: Self) -> str { Begin.PATH }
+    fn checked(_c: Self, move answer: Began) -> Began fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /login/exchange`: WorkOS's code, exchanged through KEYS, and the
+/// sign-in finished (`switching`: one `/auth/switch` began, to use another
+/// account). It is a finished round trip, so the router makes one only
+/// with `of`, from the `Bound` of the browser that began it: its fields
+/// are private and it is not `Deserialize` (the Registry decodes the same
+/// body as an `ExchangeIn`, which is its own).
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Exchange {
+    priv state: str,
+    priv code: str,
+    priv client_id: str,
+    priv issuer: str,
+    priv switching: bool,
+}
+
+/// The exchange of a sign-in's (or a switch's) code, coming back to
+/// the browser that began it: the only way to make one.
+pub fn Exchange.of(bound: fragment.cell.auth.Bound, move code: str, move client_id: str, move issuer: str) -> Exchange {
+    assert (bound.trip() is .SignIn | .Switch) // a WorkOS code finishes a sign-in or a switch
+    Exchange { state: "${bound.state()}", code, client_id, issuer, switching: bound.trip() == fragment.core.roundtrip.Trip.Switch }
+}
+
+/// `Exchange`'s body as the Registry decodes it.
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct ExchangeIn {
+    pub state: str,
+    pub code: str,
+    pub client_id: str,
+    pub issuer: str,
+    pub switching: bool,
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase", rename_all_fields: "camelCase")
+pub enum Exchanged {
+    /// Someone signed in: the platform session's token, and where the
+    /// browser goes back to.
+    SignedIn {
+        token: str,
+        @std.Json(rename: "returnTo")
+        return_to: str,
+    },
+    /// A switch WorkOS answered from the session it already held in the
+    /// browser, which no one signed in to during it: that session's id, to
+    /// end at WorkOS. No one is signed in here.
+    Held {
+        @std.Json(rename: "workosSid")
+        workos_sid: str,
+    },
+}
+
+pub const Exchange.PATH: str = "/login/exchange"
+impl Call<Exchanged> for Exchange {
+    fn path(_c: Self) -> str { Exchange.PATH }
+    fn checked(_c: Self, move answer: Exchanged) -> Exchanged fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /session`: the identity a live session names (401 when it is
+/// not live): the platform's (`fragment` none) or one fragment's (or one
+/// share sheet's: `sheet`), a frame's (`frame`: made in a frame, for the
+/// page that framed it) or a top-level one. A token of the other kind is
+/// not live.
+@derive(std.Json, shape.Serde)
+pub struct Session {
+    pub token: str,
+    pub fragment: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub frame: bool,
+}
+
+/// Whom a live session names, and the email of their first sign-in (the
+/// platform's pages show it; `None` when there is none).
+@derive(std.Json, shape.Serde)
+pub struct LiveSession {
+    @std.Json(flatten: true)
+    @shape.Serde(flatten: true)
+    pub identity: fragment.proto.Identity,
+    pub email: Option<str>,
+    /// A frame's session: the origin of the page that framed it, the only
+    /// page its answers may show in.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub embedder: Option<str>,
+    /// A fragment's session: the life it was signed in to (its npub,
+    /// `fragment_core::site_signin`), which the fragment holds it to
+    /// (`routed::Signed::life`); none for the platform's, or one from before
+    /// lives were kept, until the registry binds it.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub life: Option<str>,
+}
+
+pub const Session.PATH: str = "/session"
+impl Call<LiveSession> for Session {
+    fn path(_c: Self) -> str { Session.PATH }
+    fn checked(_c: Self, move answer: LiveSession) -> LiveSession fails { fragment.cell.error.CellError } {
+        LiveSession { identity: identity_checked(answer.identity)?, ..answer }
+    }
+}
+
+/// `POST /session/end`: a fragment's `__signout`: the sessions its
+/// cookies carry end, and the person's yes to it is forgotten.
+@derive(std.Json, shape.Serde)
+pub struct EndSession {
+    pub site: Option<str>,
+    pub frame: Option<str>,
+    pub fragment: str,
+}
+
+pub const EndSession.PATH: str = "/session/end"
+impl Call<fragment.cell.error.Nothing> for EndSession {
+    fn path(_c: Self) -> str { EndSession.PATH }
+    fn checked(_c: Self, move answer: fragment.cell.error.Nothing) -> fragment.cell.error.Nothing fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /session/forget`: a fragment's name begins a life (its create,
+/// before the life is written: `ended` none) or ended one (its delete,
+/// naming the life it ended, its npub). The registry forgets the site and
+/// frame sessions, unspent redemptions and remembered yeses of the name's
+/// earlier lives (a create's), or of the life that ended (a delete's), so
+/// a life made since keeps its own (`fragment_core::site_signin`).
+@derive(std.Json, shape.Serde)
+pub struct ForgetSite {
+    pub fragment: str,
+    pub ended: Option<str>,
+}
+
+pub const ForgetSite.PATH: str = "/session/forget"
+impl Call<fragment.cell.error.Nothing> for ForgetSite {
+    fn path(_c: Self) -> str { ForgetSite.PATH }
+    fn checked(_c: Self, move answer: fragment.cell.error.Nothing) -> fragment.cell.error.Nothing fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /logout`: the platform session ends, and every site session made
+/// from it.
+@derive(std.Json, shape.Serde)
+pub struct Logout {
+    pub token: str,
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct LoggedOut {
+    /// WorkOS's session, to end there too.
+    pub workos_sid: Option<str>,
+}
+
+pub const Logout.PATH: str = "/logout"
+impl Call<LoggedOut> for Logout {
+    fn path(_c: Self) -> str { Logout.PATH }
+    fn checked(_c: Self, move answer: LoggedOut) -> LoggedOut fails { fragment.cell.error.CellError } { answer }
+}
+
+/// Why a sign-in may tell a fragment who the person is.
+@derive(std.Json, Copy, Eq, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub enum Consent {
+    /// Only if they said yes to it before: else nothing is minted.
+    Remembered,
+    /// They are in it (the router asked the fragment): it knows them.
+    Member,
+    /// They say yes now: remembered from here on.
+    Given,
+}
+
+/// `POST /redeem/mint`: a single-use redemption of a platform session for
+/// one fragment's origin, when `consent` allows it. It is minted from a
+/// browser's platform session (`token`), or a person's approved key
+/// (`key`, whose signature the router checked: `POST /api/f/{name}/session`,
+/// top-level only): one of them.
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Mint {
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub token: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub key: Option<str>,
+    pub fragment: str,
+    pub return_to: str,
+    pub consent: Consent,
+    /// A frame redemption's: the origin of the page whose frame redeems it
+    /// (the platform's own, `/auth/frame`), the only page the fragment's
+    /// answers to that frame may show in. `None`: a top-level one.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub embedder: Option<str>,
+    /// A top-level sign-in's (`/auth/fragment`, FIN-502): an invite to the
+    /// fragment waiting on the person's emails is answered (`Minted::invite`)
+    /// in place of a redemption, whatever they said yes to before, so its
+    /// person is asked to accept it rather than signed in as a stranger.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub invite_first: bool,
+    /// The life it mints for (its npub, `fragment_core::site_signin`): a
+    /// member's (`Consent::Member`), the life the fragment answered as it
+    /// said it knows them (or an invite's claim); a yes's (`Consent::Given`),
+    /// the life it was given to, which the yes is kept for. Each is the
+    /// fragment's word, and required. A remembered yes's names none: it
+    /// mints for the life the yes was given to (`Minted::life`).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub life: Option<str>,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Minted {
+    /// `None`: the person has not said yes to this fragment, or an invite
+    /// to it waits (`invite`).
+    pub redeem: Option<str>,
+    /// Whom the session names, and their latest sign-in's email.
+    pub identity: fragment.proto.Identity,
+    pub email: Option<str>,
+    /// The invite to the fragment waiting on their emails, when the mint
+    /// asked first (`invite_first`) and one does: a row of `GET
+    /// /api/invites` (proto's `WaitingInvite`), passed on as read, as
+    /// that route passes it (registry/invites.rs `waiting_on`).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub invite: Option<std.json.Value>,
+    /// The life its redemption is for (its npub): the one the mint named,
+    /// or a remembered yes's, which the router holds to the life the
+    /// fragment answers beside it. None with no redemption, or for a yes
+    /// from before lives were kept, until the registry binds it.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub life: Option<str>,
+}
+
+pub const Mint.PATH: str = "/redeem/mint"
+impl Call<Minted> for Mint {
+    fn path(_c: Self) -> str { Mint.PATH }
+    fn checked(_c: Self, move answer: Minted) -> Minted fails { fragment.cell.error.CellError } {
+        Minted { identity: identity_checked(answer.identity)?, ..answer }
+    }
+}
+
+/// `POST /redeem`: a redemption spent on its fragment, shown to a frame
+/// (`framed`) or to a top-level page: a frame redemption only to a frame,
+/// any other only to a top-level page (else refused, and spent).
+@derive(std.Json, shape.Serde)
+pub struct Redeem {
+    pub redeem: str,
+    pub fragment: str,
+    pub framed: bool,
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Redeemed {
+    /// The site session's token.
+    pub token: str,
+    pub return_to: str,
+    /// The session's resolved identity, so a direct-served frame needs no
+    /// second registry lookup.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub identity: Option<fragment.proto.Identity>,
+    /// Frame embedder origin, when framed.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub embedder: Option<str>,
+    /// Bound life (npub) of the newly created site session.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub life: Option<str>,
+}
+
+pub const Redeem.PATH: str = "/redeem"
+impl Call<Redeemed> for Redeem {
+    fn path(_c: Self) -> str { Redeem.PATH }
+    fn checked(_c: Self, move answer: Redeemed) -> Redeemed fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /cli/begin`: a CLI's new key (the router checked its signature)
+/// asks for the code its person types (`fragment_core::cli_code`). A key
+/// someone holds, or held, is 409; past the address's or the fleet's
+/// begins this minute, 429.
+@derive(std.Json, shape.Serde)
+pub struct CliBegin {
+    pub key: str,
+    /// The address it came from (`CF-Connecting-IP`), its begins counted
+    /// by: at most `FROM_MAX_BYTES`.
+    pub from: str,
+    /// What the platform knew of the request, shown to whoever types it.
+    pub asked: fragment.core.cli_code.Asked,
+}
+
+/// An address, at most (an IPv6 one is 45 characters).
+pub const CliBegin.FROM_MAX_BYTES: u64 = 64
+
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct CliBegun {
+    /// As kept: `cli_code::LEN` letters, no hyphen.
+    pub code: str,
+    pub expires_at: i64,
+}
+
+pub const CliBegin.PATH: str = "/cli/begin"
+impl Call<CliBegun> for CliBegin {
+    fn path(_c: Self) -> str { CliBegin.PATH }
+    fn checked(_c: Self, move answer: CliBegun) -> CliBegun fails { fragment.cell.error.CellError } {
+        if fragment.core.cli_code.valid(answer.code) {
+            answer
+        } else {
+            fail fragment.cell.error.CellError.host("the registry made a code no one could type")
+        }
+    }
+}
+
+/// `POST /cli/code`: the key a code a signed-in person typed names, to
+/// show them before they add it. A wrong code is a miss
+/// (`cli_code::MISSES_MAX`; past it, 429): 400, as is a used or expired one.
+@derive(std.Json, shape.Serde)
+pub struct CliCodeOf {
+    pub token: str,
+    /// As typed.
+    pub code: str,
+}
+
+/// A code's key, and whom the session names.
+@derive(std.Json, shape.Serde)
+pub struct CliCoded {
+    /// As kept.
+    pub code: str,
+    /// 64 hex.
+    pub key: str,
+    pub identity: str,
+    pub email: Option<str>,
+    pub asked: fragment.core.cli_code.Asked,
+}
+
+pub const CliCodeOf.PATH: str = "/cli/code"
+impl Call<CliCoded> for CliCodeOf {
+    fn path(_c: Self) -> str { CliCodeOf.PATH }
+    fn checked(_c: Self, move answer: CliCoded) -> CliCoded fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /cli/add`: a code the signed-in person typed, spent: its key
+/// joins them (a key someone else holds, or a revoked one, 409). Misses as
+/// `CliCodeOf` does.
+@derive(std.Json, shape.Serde)
+pub struct ApproveKey {
+    pub token: str,
+    /// As kept (the confirming page's).
+    pub code: str,
+}
+
+/// The key added, and the email of the person it joined (to mail).
+@derive(std.Json, shape.Serde)
+pub struct KeyAdded {
+    pub key: str,
+    pub email: Option<str>,
+    pub asked: fragment.core.cli_code.Asked,
+}
+
+pub const ApproveKey.PATH: str = "/cli/add"
+impl Call<KeyAdded> for ApproveKey {
+    fn path(_c: Self) -> str { ApproveKey.PATH }
+    fn checked(_c: Self, move answer: KeyAdded) -> KeyAdded fails { fragment.cell.error.CellError } { answer }
+}
+
+// ------------------------------------------------------------- MCP clients
+
+/// `POST /oauth/register`: an MCP client registers itself, as
+/// `fragment_core::oauth::registration` read it. Counted by the address it
+/// came from with a CLI's begins (`CliBegin::FROM_MAX_BYTES`): both make a
+/// row for anyone who asks; past the address's or the fleet's this minute,
+/// or past `oauth::CLIENTS_MAX` kept, 429.
+@derive(std.Json, shape.Serde)
+pub struct OAuthRegister {
+    pub name: str,
+    pub redirect_uris: Vec<str>,
+    pub from: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct OAuthRegistered {
+    pub client_id: str,
+    pub created_at: i64,
+}
+
+pub const OAuthRegister.PATH: str = "/oauth/register"
+impl Call<OAuthRegistered> for OAuthRegister {
+    fn path(_c: Self) -> str { OAuthRegister.PATH }
+    fn checked(_c: Self, move answer: OAuthRegistered) -> OAuthRegistered fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /oauth/client`: a client as it registered, for its consent page
+/// (404: none, or one swept unused).
+@derive(std.Json, shape.Serde)
+pub struct OAuthClient {
+    pub client_id: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct OAuthClientAnswer {
+    pub name: str,
+    pub redirect_uris: Vec<str>,
+}
+
+pub const OAuthClient.PATH: str = "/oauth/client"
+impl Call<OAuthClientAnswer> for OAuthClient {
+    fn path(_c: Self) -> str { OAuthClient.PATH }
+    fn checked(_c: Self, move answer: OAuthClientAnswer) -> OAuthClientAnswer fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /oauth/grant`: the person a platform session names (`token`) lets
+/// a client in, read-only or writing: a code for its redirect URI, bound
+/// to its challenge. 401 for a session ended; 400 when they hold the most
+/// keys they may.
+@derive(std.Json, shape.Serde)
+pub struct OAuthGrant {
+    pub token: str,
+    pub client_id: str,
+    pub redirect_uri: str,
+    pub challenge: str,
+    pub write: bool,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct OAuthCode {
+    pub code: str,
+}
+
+pub const OAuthGrant.PATH: str = "/oauth/grant"
+impl Call<OAuthCode> for OAuthGrant {
+    fn path(_c: Self) -> str { OAuthGrant.PATH }
+    fn checked(_c: Self, move answer: OAuthCode) -> OAuthCode fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /oauth/tokens`: a code spent (its connection's key made, sealed
+/// here, and added to its person), or a refresh token replaced.
+@derive(std.Json, shape.Serde)
+@std.Json(transparent: true)
+@shape.Serde(transparent: true)
+pub struct OAuthTokens { pub v0: fragment.core.oauth.TokenAsk }
+
+/// A token request's answer: tokens, or why not (RFC 6749, 5.2).
+@derive(std.Json, shape.Serde)
+@std.Json(tag: "as", rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase", tag: "as")
+pub enum OAuthIssued {
+    Tokens {
+        access: str,
+        refresh: str,
+        /// The key a code's yes added, to mail its person about.
+        added: Option<ConnectionAdded>,
+    },
+    /// The code or refresh token is no good (`invalid_grant`), in words.
+    /// (A struct: an internally tagged enum can't write a newtype of a
+    /// string.)
+    InvalidGrant { why: str },
+    /// No such client (`invalid_client`).
+    InvalidClient { why: str },
+}
+
+@derive(std.Json, shape.Serde)
+pub struct ConnectionAdded {
+    /// 64 hex.
+    pub key: str,
+    pub label: str,
+    pub write: bool,
+    pub email: Option<str>,
+}
+
+pub const OAuthTokens.PATH: str = "/oauth/tokens"
+impl Call<OAuthIssued> for OAuthTokens {
+    fn path(_c: Self) -> str { OAuthTokens.PATH }
+    fn checked(_c: Self, move answer: OAuthIssued) -> OAuthIssued fails { fragment.cell.error.CellError } { answer }
+}
+
+/// `POST /oauth/connected`: the connection an access token reaches `/mcp`
+/// as: whose, its key and the key's secret (opened here, the one place it
+/// is kept), and whether it may change things. 401 for a token unknown or
+/// expired, or a key revoked.
+@derive(std.Json, shape.Serde)
+pub struct Connected {
+    pub token: str,
+}
+
+@derive(std.Json, shape.Serde)
+pub struct Connection {
+    pub identity: str,
+    /// 64 hex.
+    pub key: str,
+    /// The key's secret, 64 hex.
+    pub secret: str,
+    pub write: bool,
+}
+
+pub const Connected.PATH: str = "/oauth/connected"
+impl Call<Connection> for Connected {
+    fn path(_c: Self) -> str { Connected.PATH }
+    fn checked(_c: Self, move answer: Connection) -> Connection fails { fragment.cell.error.CellError } { answer }
+}

@@ -1,0 +1,113 @@
+/// The DNS a deployment's routes need: each route's host proxied by
+/// Cloudflare, or its Worker routes never see a request. With the config's
+/// `dns_token_file` (a Cloudflare API token with DNS Edit on the zones),
+/// `deploy` makes a missing record (AAAA `100::`, proxied: the placeholder
+/// address Workers routes answer on) and refuses one that is not proxied.
+/// It never changes or deletes a record that is there.
+namespace fragment.xtask.dns
+
+priv const API: str = "https://api.cloudflare.com/client/v4"
+/// The address a proxied record that only Workers routes answer points at.
+priv const PLACEHOLDER: str = "100::"
+/// Records with one name a zone may hold (Cloudflare's own page size).
+priv const PAGE: u64 = 100
+
+/// One host a deployment's routes answer on, and the zone it is in.
+@derive(Eq)
+pub struct Wanted {
+    pub zone: str,
+    /// The record's full name: `*.finite.place`, or an apex.
+    pub name: str,
+}
+
+@derive(std.Json)
+pub struct Existing {
+    @std.Json(rename: "type")
+    pub kind: str,
+    @std.Json(default: true)
+    pub proxied: bool,
+}
+
+/// What `ensure` does about one wanted host.
+@derive(Eq)
+pub enum Plan {
+    /// A proxied record is there.
+    Ready,
+    /// None is there: make one.
+    Create,
+    /// One is there that is not proxied: fixing it is a person's call.
+    Refuse(str),
+}
+
+/// What to do for `name`, given the records with that name the zone has.
+pub fn plan(name: str, existing: [Existing]) -> Plan {
+    let routable = seq.keep(existing, { r => (r.kind is "A" | "AAAA" | "CNAME") })
+    if routable.is_empty() {
+        return Plan.Create
+    }
+    if routable.all({ r => r.proxied }) {
+        return Plan.Ready
+    }
+    let kinds = std.text.join(routable.clone().filter({ r => !r.proxied }).map({ r => r.kind.clone() }), ", ")
+    Plan.Refuse("$name has a record that is not proxied ($kinds): Workers routes answer only proxied hosts. Proxy it (or remove it) in the dashboard, then deploy again")
+}
+
+priv struct Cloudflare {
+    priv token: str,
+}
+
+/// One call's `result`, or its errors.
+priv fn Cloudflare.call(me: Cloudflare, move req: http.Ask, what: str) -> std.json.Value needs { task.All } fails { base.Oops } {
+    let resp = sh.ask(req.bearer(me.token).per_call(os.secs(30)), http.Options {}) catch { e => fail base.within(e, "$what: Cloudflare's API did not answer") }
+    let status = "${resp.status} ${http.reason(resp.status)}"
+    let body = sh.parse_bytes(resp.body) catch { e => fail base.within(e, "$what: Cloudflare answered $status with no JSON") }
+    if !js.is_true(body, "success") {
+        let errors = js.items(js.at(body, "errors")).map({ e => "${(js.at(e, "message").as_str() ?? "?")} (${js.at(e, "code").encode()})" })
+        fail base.oops("$what: Cloudflare answered $status: ${std.text.join(errors, "; ")}")
+    }
+    js.at(body, "result")
+}
+
+priv fn Cloudflare.zone_id(me: Cloudflare, account: str, zone: str) -> str needs { task.All } fails { base.Oops } {
+    let what = "finding the zone $zone"
+    let query = forms.new().pair("name", zone).pair("account.id", account).finish()
+    let zones = me.call(http.ask("GET", "$API/zones?$query"), what)?
+    js.at(js.nth(zones, 0), "id").as_str() ?? fail base.oops("$what: the token sees no zone $zone on account $account (it needs Zone · DNS · Edit on it)")
+}
+
+priv fn Cloudflare.records(me: Cloudflare, zone_id: str, name: str) -> Vec<Existing> needs { task.All } fails { base.Oops } {
+    let what = "reading $name's records"
+    let query = forms.new().pair("name", name).pair("per_page", "$PAGE").finish()
+    let found = me.call(http.ask("GET", "$API/zones/$zone_id/dns_records?$query"), what)?
+    js.read<Vec<Existing>>(found) catch { e => fail base.within(js.says(e), "$what: an answer that is not a list of records") }
+}
+
+priv fn Cloudflare.create(me: Cloudflare, zone_id: str, name: str) needs { task.All } fails { base.Oops } {
+    let record = js.obj([
+        ("type", js.text("AAAA")),
+        ("name", js.of(name)),
+        ("content", js.of(PLACEHOLDER)),
+        ("proxied", js.yes(true)),
+        ("ttl", js.of(1i64)),
+        ("comment", js.text("fragment (cargo xtask deploy): Workers routes only")),
+    ])
+    let _ = me.call(http.ask("POST", "$API/zones/$zone_id/dns_records").header("content-type", "application/json").with(js.bytes_of(record)), "making $name's record")?
+}
+
+/// Makes sure every host in `wanted` is proxied, making the records that
+/// are missing. Stops at the first it may not fix, before deploying.
+pub fn ensure(token: str, account: str, wanted: [Wanted]) needs { task.All } fails { base.Oops } {
+    let cf = Cloudflare { token: token.clone() }
+    for w in wanted {
+        let zone = cf.zone_id(account, w.zone)?
+        match plan(w.name, cf.records(zone, w.name)?) {
+            .Ready => os.line("dns: ${w.name} is proxied"),
+            .Create => {
+                cf.create(zone, w.name)?
+                os.line("dns: made ${w.name} (AAAA $PLACEHOLDER, proxied)")
+            }
+            .Refuse(why) => fail base.oops("dns: $why"),
+        }
+    }
+}
+

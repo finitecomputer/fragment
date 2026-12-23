@@ -1,0 +1,161 @@
+//! The hold's answer, and the keepalive (driver.rs).
+namespace fragment.bridge.driver
+
+// ---- the hold ----
+
+/// The bridge's answer to the platform's hold (docs/computers.md, "The
+/// hold"): `held` exists while `hold` stands (its lifetime from its write:
+/// marker.rs, `held`), no claim is in flight (a claim
+/// looks at the hold before each try, so none starts once it holds), and no
+/// SimpleX core runs (`cores_quiet`: SimpleX stops them all as it sees the
+/// hold, and starts none while it lasts; always true with no SimpleX), and
+/// nothing of a runtime's own runs outside its turns (`runtimes_unquiet`:
+/// each runtime is told the hold, `runtimes_held`, and quiets its own), and
+/// not otherwise; and it is first written once the state's log holds
+/// nothing its snapshot does not (`gate`: so a save holds the state whole,
+/// as an older bridge reads it). The platform clears `held` before each
+/// hold, so an answer is always to the hold it finds. The answer is `answer`: what the
+/// save may leave out, one per line (none, empty). Looked at every
+/// `HOLD_POLL_MS`, for the bridge's life.
+fn Cx.answer_holds(me: Cx) needs { bridge.All } {
+    let (hold, held) = (me.cfg.hold.clone(), me.cfg.held.clone())
+    let answer = ""
+    for p in me.cfg.left_out {
+        answer = "$answer$p\n"
+    }
+    assert hold != held // a hold and its answer are two files
+    assert answer.len() <= fragment.bridge.limits.HELD_ANSWER_MAX_BYTES // an answer the platform reads whole
+    // bounded by the bridge's life: one look per `HOLD_POLL_MS`, ended by `stop`
+    loop {
+        // its lifetime (marker.rs): one whose removal was lost holds no longer
+        let holding = fragment.bridge.marker.held(hold)
+        // stored before the log is looked at (store.rs, `Gate`)
+        me.gate.set_holding(holding)
+        let _ = me.held.update_if({ mut was => {
+            let changed = was != holding
+            was = holding
+            changed
+        } })
+        let quiet = holding && me.claims_in_flight.load(.SeqCst) == 0 && me.quiet.with({ q => q.load(.SeqCst) }) && me.runtimes_unquiet.with({ n => n.load(.SeqCst) }) == 0
+        let answered = files.exists(held)
+        if quiet && !answered && !me.gate.has_logged() {
+            // written whole, then renamed: the platform never reads half.
+            // The log stops an answer not made yet, never takes one back:
+            // once held, every write is whole and none says the log holds a
+            // change (store.rs).
+            match (try write_whole(held, std.bytes.of_str(answer))) {
+                .Ok(_) => fragment.bridge.log.event("held", js.obj([("held", js.of(held))])),
+                .Err(e) => fragment.bridge.log.event("held.failed", js.obj([("held", js.of(held)), ("error", js.of("$e"))])),
+            }
+        } else if !quiet && answered {
+            let _ = try files.remove_file(held)
+        }
+        let until = clock.after(os.ms(fragment.bridge.limits.HOLD_POLL_MS))
+        let again = task.select({ mut w => if w.at(until) || me.gate.settled.poll(w) { .Some(true) } else if me.stop.is(true, w) { .Some(false) } else { .None } })
+        if again != .Some(true) {
+            return
+        }
+    }
+}
+
+// ---- keepalive ----
+
+/// What a socket held open says at each interval.
+const PING: str = "{\"type\":\"ping\"}"
+
+/// Holds `GET /api/computer/keepalive` open while `hold` is true, and only
+/// then (decision 39: the computer stays awake while it is open). It pings
+/// every `every`, as a `__live` socket does: one silent twice that is
+/// opened again, since a deploy can cut the platform's side of it with no
+/// close reaching here (#557), and the platform, holding no socket, counts
+/// it closed.
+pub fn keepalive(api: fragment.bridge.api.Api, hold: chan.Watch<bool>, every: u64, stop: chan.Watch<bool>) needs { bridge.All } {
+    assert every != 0 // the keepalive pings at an interval
+    let backoff: fragment.bridge.net.Backoff = std.Default.default()
+    // bounded by the bridge's life: one connection per pass
+    loop {
+        if stop.get() {
+            return
+        }
+        if !hold.get() {
+            let wanted = task.select({ mut w => if hold.is(true, w) { .Some(true) } else if hold.is_closed() || stop.is(true, w) { .Some(false) } else { .None } })
+            if wanted != .Some(true) {
+                return
+            }
+            continue
+        }
+        match move (try api.keepalive()) {
+            .Ok(ws) => {
+                backoff.reset()
+                fragment.bridge.log.event("keepalive.held", js.obj([]))
+                let on = keeps(ws, hold, every, stop)
+                ws.free()
+                if !on {
+                    return
+                }
+            }
+            .Err(e) => {
+                fragment.bridge.log.event("keepalive.failed", js.obj([("error", js.of("$e"))]))
+                if !backoff.wait(stop) {
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// What the keepalive's socket woke for.
+priv enum Beat { Dropped, Ping, Lost, Heard, Stop }
+
+/// One such socket, until it is lost or wanted no more: false once the
+/// bridge stops.
+priv fn keeps(ws: wsock.Socket, hold: chan.Watch<bool>, every: u64, stop: chan.Watch<bool>) -> bool needs { bridge.All } {
+    let ping = clock.Ticker.at(clock.after(every), every)
+    let heard = clock.now()
+    // bounded by the socket, its silence, `hold`, or `stop`
+    loop {
+        let what = task.select({ mut w =>
+            if hold.is(false, w) || hold.is_closed() {
+                .Some(Beat.Dropped)
+            } else if ping.poll(mut w) {
+                .Some(Beat.Ping)
+            } else if ws.poll(mut w) is .Some(m) {
+                match m {
+                    .None | .Some(.Err(_)) | .Some(.Ok(.Close { .. })) => .Some(Beat.Lost),
+                    .Some(.Ok(_)) => .Some(Beat.Heard),
+                }
+            } else if stop.is(true, w) {
+                .Some(Beat.Stop)
+            } else {
+                .None
+            }
+        }) ?? .Stop
+        match what {
+            .Dropped => {
+                let _ = try ws.close(.None, "")
+                fragment.bridge.log.event("keepalive.dropped", js.obj([]))
+                return true
+            }
+            .Ping => {
+                // dropped, not closed: its far side may hear nothing
+                if clock.now().saturating_sub(heard) > 2 * every {
+                    fragment.bridge.log.event("keepalive.quiet", js.obj([("ms", js.of(clock.now().saturating_sub(heard) / 1_000_000))]))
+                    return true
+                }
+                if (try ws.send(.Text { text: PING })).is_err() {
+                    fragment.bridge.log.event("keepalive.lost", js.obj([]))
+                    return true
+                }
+            }
+            .Lost => {
+                fragment.bridge.log.event("keepalive.lost", js.obj([]))
+                return true
+            }
+            .Heard => heard = clock.now(),
+            .Stop => {
+                let _ = try ws.close(.None, "")
+                return false
+            }
+        }
+    }
+}

@@ -1,0 +1,72 @@
+/// Large files (docs/MODEL.md): a file of 1 MiB or more is kept in git as
+/// a pointer, and its bytes in the fleet's blob store under their SHA-256.
+/// The pointer is a git-lfs v1 pointer file, so git tools recognize it for
+/// what it is; the platform, not an LFS server, holds the bytes.
+namespace fragment.core.blob
+
+/// Files this large or larger are pointers.
+pub const BLOB_MIN_BYTES: u64 = 1024 * 1024
+/// A pointer is never larger than this, so only small files need reading to find one.
+pub const POINTER_MAX_BYTES: u64 = 200
+priv const VERSION: str = "version https://git-lfs.github.com/spec/v1"
+
+@derive(Eq)
+pub struct Pointer {
+    pub sha256: str,
+    pub size: u64,
+}
+
+/// A blob's name: the SHA-256 of its bytes, lowercase hex.
+pub fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+
+pub fn valid_sha(s: str) -> bool {
+    s.len() == 64 && base.bytes(s).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// The pointer file for bytes with this hash and size.
+pub fn pointer(sha256: str, size: u64) -> str {
+    assert valid_sha(sha256) // a pointer names a sha256 in lowercase hex
+    "$VERSION\noid sha256:$sha256\nsize $size\n"
+}
+
+/// `parse`'s test for the app facet's in-app check (its `limits.js`,
+/// `crate::facet`): whether bytes (a `Uint8Array`) are a pointer, with the
+/// same three lines, the same strict UTF-8, and the same `u64` size.
+pub const IS_POINTER_JS: str = r#"export function isBlobPointer(data) {
+  if (data.length > POINTER_MAX_BYTES) return false;
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(data);
+  } catch {
+    return false;
+  }
+  const m = /^version https:\/\/git-lfs\.github\.com\/spec\/v1\noid sha256:[0-9a-f]{64}\nsize \+?(\d+)\n$/.exec(text);
+  return m !== null && BigInt(m[1]) <= 18446744073709551615n;
+}"#
+
+/// The type a fragment's origin serves a blob as (`__blob/<sha>`), from
+/// the one its upload declared: passive media only, so a blob never runs as
+/// a page or a script there (anything else is `application/octet-stream`).
+pub fn served_type(declared: str) -> Option<str> {
+    let essence = std.text.ascii_lower_str(base.trimmed(declared.split(";")[0]))
+    let passive = ["image/jpeg", "image/png", "image/webp", "image/gif", "video/mp4", "video/webm", "audio/mpeg", "audio/wav", "audio/webm", "audio/ogg", "audio/mp4", "application/pdf"]
+    if seq.has(passive, essence) { .Some(essence) } else { .None }
+}
+
+/// The pointer a file's bytes are, if they are one.
+pub fn parse(bytes: [u8]) -> Option<Pointer> {
+    if bytes.len() > POINTER_MAX_BYTES {
+        return .None
+    }
+    let text = (try std.text.from_utf8_slice(bytes)).ok()?
+    let lines = (try text.strip_suffix("\n")).ok()?.split("\n")
+    if lines.len() != 3 || lines[0] != VERSION {
+        return .None
+    }
+    let sha256 = (try lines[1].strip_prefix("oid sha256:")).ok()?
+    let size = nums.read_u64((try lines[2].strip_prefix("size ")).ok()?)?
+    if valid_sha(sha256) { .Some(Pointer { sha256, size }) } else { .None }
+}
+

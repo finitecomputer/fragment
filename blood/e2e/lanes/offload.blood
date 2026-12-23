@@ -1,0 +1,74 @@
+/// Files moved off a disk and back through the real CLI, against the cell,
+/// its blob store and code.storage (Paul, 2026-11-18: a pressure release
+/// for a computer whose disk fills): `fragment offload` of a folder holding
+/// a blob into a members-only fragment, read there, and `--back`, byte for
+/// byte; a fragment open by link is refused with nothing removed. A failed
+/// upload or check, the parts of a file past one upload, and replay and
+/// restart are host-tested (cli/src/offload.rs).
+namespace fragment.e2e.lanes.offload
+
+priv fn offload_file(api: fragment.e2e.api.Api, keys: fragment.nip98.Keys, name: str, at: str, p: str) -> fragment.e2e.api.Reply needs { e2e.All } fails { base.Oops } {
+    api.signed(keys, "GET", "/api/f/$name/file?path=${fragment.e2e.api.url_enc("$at/$p")}", .None)?
+}
+
+pub fn offload(mut s: fragment.e2e.Suite, api: fragment.e2e.api.Api) needs { e2e.All } fails { base.Oops } {
+    if !s.section("offload", [fragment.e2e.needs.Need.Fakes]) {
+        return
+    }
+    let home = s.dir("offload-cli")?
+    s.login(api, home)?
+    let keys = s.cli_keys(home) ?? fail base.oops("the CLI logged in")
+    let created = s.cli_json(api, home, ["create", "storage", "--visibility", "members", "--json"])?
+    let name = "${(js.at(created, "name").as_str() ?? "")}"
+
+    // a folder of a note and a video of 3 MiB: a blob
+    let work = s.dir("offload-work")?
+    let folder = paths.join(work, "downloads")
+    files.create_dir_all(paths.join(folder, "talks")) catch { e => fail base.oops("$e") }
+    let video: Vec<u8> = [(i % 253).to_u8() for i in 0u64..3 * 1024 * 1024]
+    files.write(paths.join(folder, "talks/keynote.mp4"), video) catch { e => fail base.oops("$e") }
+    files.write(paths.join(folder, "notes.md"), b"# notes\n") catch { e => fail base.oops("$e") }
+    let path = folder.clone()
+    let note = paths.join(work, "downloads.offloaded.md")
+
+    // valid: moved, read back there, and a note in its place
+    let moved = s.cli_json(api, home, ["offload", path.clone(), "--into", name.clone(), "--json"])?
+    let at = "${(js.at(moved, "at").as_str() ?? "")}"
+    let big = offload_file(api, keys, name, at, "downloads/talks/keynote.mp4")?
+    let small = offload_file(api, keys, name, at, "downloads/notes.md")?
+    let text = (files.read_to_string(note) ?? "")
+    s.ok(
+        "a folder moves into a members-only fragment, a video as a blob that reads back whole there, and a note in its place says where it went and how to bring it back",
+        js.at(moved, "files") == js.of(2i64)
+            && js.at(moved, "bytes") == js.of(video.len() + 8)
+            && big.status == 200
+            && big.bytes == video
+            && small.bytes == b"# notes\n"
+            && !files.exists(folder)
+            && text.starts_with("# Moved to storage")
+            && text.contains("`$name`")
+            && text.contains("fragment offload --back"),
+        js.obj([("moved", js.of(moved)), ("big", js.of(big.status)), ("note", js.of(text))]),
+    )
+
+    // back: byte for byte, the note gone, the fragment's copy kept
+    let back = s.cli_json(api, home, ["offload", "--back", note.clone(), "--json"])?
+    let video_back = (files.read(paths.join(folder, "talks/keynote.mp4")) ?? std.Default.default())
+    s.ok(
+        "--back brings each file back byte for byte, the note goes, and the fragment keeps its copy",
+        js.at(back, "files") == js.of(2i64) && js.at(back, "already") == js.of(0i64) && video_back == video && (try files.read(paths.join(folder, "notes.md"))).ok() == .Some(b"# notes\n") && !files.exists(note) && offload_file(api, keys, name, at, "downloads/talks/keynote.mp4")?.status == 200,
+        back,
+    )
+
+    // invalid: a fragment open to anyone with its link takes nothing, and nothing here is removed
+    let open = s.cli_json(api, home, ["create", "shared", "--json"])?
+    let open = "${(js.at(open, "name").as_str() ?? "")}"
+    let refused = s.cli(api, home, ["offload", path, "--into", open, "--json"])?
+    let said: std.json.Value = (js.decode_bytes(refused.stdout) ?? std.json.Value.Null)
+    s.ok(
+        "a fragment that is not members-only is refused, and every file stays",
+        !refused.status.success() && (js.at(js.at(said, "error"), "message").as_str() is .Some(m) && m.contains("members-only")) && (try files.read(paths.join(folder, "talks/keynote.mp4"))).ok() == .Some(video.clone()) && !files.exists(note),
+        said,
+    )
+
+}

@@ -1,0 +1,171 @@
+/// Search over a person's fragments (docs/cloudflare-v1.md, decision 9 and
+/// lesson 12; docs/api.md, Search): what of a record a fragment sends its
+/// people's lists, and how a person's query becomes an FTS5 match.
+///
+/// The platform knows no template, so what counts is a record convention,
+/// the chat's (docs/chat-records.md): a record is a message when its body
+/// is an object whose `kind` is absent or `"message"`, and its text is the
+/// body's `text` when that is a string, and only that. Every other record
+/// (a page's own kinds, an agent's steps) is never searched.
+///
+/// A query is words, never FTS5 syntax: each word is a quoted phrase
+/// (quotes inside doubled, as FTS5 escapes them) matched as a prefix, and
+/// a record matches when it has every word. `OR`, `NOT`, `NEAR(…)`, a
+/// column filter, `*` and `"` are text like any other.
+namespace fragment.core.search
+
+/// The text search keeps of a record's body: its `text`, cut to
+/// `limits::SEARCH_TEXT_MAX_BYTES` on a character's boundary. `None` for
+/// a body that is no message, whose `text` is not a string, or is blank.
+pub fn record_text(body: std.json.Value) -> Option<str> {
+    let object = js.object(body)?
+    let is_message = match object.get_view("kind") {
+        .None => true,
+        .Some(kind) => kind.as_str() == .Some("message"),
+    }
+    if !is_message {
+        return .None
+    }
+    let text = object.get_view("text")?.as_str()?
+    if base.trimmed(text).is_empty() {
+        return .None
+    }
+    let kept = cut(text, fragment.proto.limits.SEARCH_TEXT_MAX_BYTES).clone()
+    assert kept.len() <= fragment.proto.limits.SEARCH_TEXT_MAX_BYTES // a search entry's text is bounded
+    .Some(kept)
+}
+
+/// At most `max_bytes` of `text`, ending on a character's boundary.
+pub fn cut(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let end = max_bytes
+    // a UTF-8 character is at most 4 bytes: at most 3 steps back
+    while !text.is_char_boundary(end) {
+        end -= 1
+    }
+    assert max_bytes - end < 4 // a character boundary is within 4 bytes
+    text[..end]
+}
+
+/// Why a query is refused.
+@derive(Copy, Eq)
+pub enum QueryError {
+    /// More than `limits::SEARCH_QUERY_MAX_BYTES`.
+    TooLong { bytes: u64 },
+    /// More than `limits::SEARCH_QUERY_WORDS_MAX` words.
+    TooManyWords { words: u64 },
+}
+
+impl Show for QueryError {
+    fn show(me: Self, mut out: str) {
+        match me {
+            .TooLong { bytes } => out.push("a query is at most ${fragment.proto.limits.SEARCH_QUERY_MAX_BYTES} bytes (this one is $bytes)"),
+            .TooManyWords { words } => out.push("a query is at most ${fragment.proto.limits.SEARCH_QUERY_WORDS_MAX} words (this one has $words)"),
+        }
+    }
+}
+
+/// A person's query: its words, lowercased, each with a letter or digit
+/// in it (a word of punctuation alone finds nothing, so it is dropped).
+@derive(Eq)
+pub struct Query {
+    priv words: Vec<str>,
+}
+
+pub fn Query.parse(q: str) -> Query fails { QueryError } {
+    if q.len() > fragment.proto.limits.SEARCH_QUERY_MAX_BYTES {
+        fail QueryError.TooLong { bytes: q.len() }
+    }
+    // control characters split words as spaces do: none reaches FTS5
+    let words: Vec<str> =
+        base.split_where(q, { c => std.text.is_whitespace(c) || base.is_control(c) }).filter({ w => base.any_char(w, { c => std.text.is_alphanumeric(c) }) }).map({ w => base.lower(w) })
+    if words.len() > fragment.proto.limits.SEARCH_QUERY_WORDS_MAX {
+        fail QueryError.TooManyWords { words: words.len() }
+    }
+    assert words.all({ w => !w.is_empty() && !base.any_char(w, { c => std.text.is_whitespace(c) }) }) // a word is one non-empty run of text
+    Query { words }
+}
+
+/// No word to look for: the answer is empty.
+pub fn Query.is_empty(me: Query) -> bool {
+    me.words.is_empty()
+}
+
+/// The FTS5 match: every word, a quoted prefix phrase. `None` for an
+/// empty query (FTS5 refuses an empty match).
+pub fn Query.fts(me: Query) -> Option<str> {
+    if me.words.is_empty() {
+        return .None
+    }
+    let phrases: Vec<str> = me.words.map({ w => "\"${w.replace("\"", "\"\"")}\"*" })
+    let fts = std.text.join(phrases, " ")
+    // every quote opened is closed: an even count, the escapes included
+    assert std.text.count(fts, "\"") % 2 == 0 // the match's quotes balance
+    .Some(fts)
+}
+
+/// Whether a fragment's title or label (its name before the random
+/// suffix) holds every word, ignoring case. An empty query matches
+/// nothing.
+pub fn Query.names(me: Query, name: str, title: Option<str>) -> bool {
+    if me.words.is_empty() {
+        return false
+    }
+    let label = fragment.proto.split_fragment_name(name).map_or(name.clone(), { move pair => pair.0 })
+    let haystack = base.lower(("${(title ?? "")} $label"))
+    me.words.all({ w => haystack.contains(w) })
+}
+
+/// A hit's snippet, bounded (`limits::SEARCH_SNIPPET_MAX_BYTES`).
+pub fn snippet(text: str) -> str {
+    cut(text, fragment.proto.limits.SEARCH_SNIPPET_MAX_BYTES)
+}
+
+/// Bind FTS words, asking chat (empty for public search), question seq,
+/// page size and the verified question subject (NULL for plain text).
+/// Apply one visibility rule to both sources. A link can find older words
+/// after a rename. Prefer keyword hits on that life, then other messages
+/// linked to it, then unresolved text. Return the page newest first.
+pub const MESSAGE_HITS: str = "WITH readable AS NOT MATERIALIZED (
+       SELECT e.*, m.role IS NULL AS retained FROM search_entries e
+       JOIN memberships m ON m.fragment = e.fragment AND (m.role IS NOT NULL OR e.chat_grant IS NOT NULL)
+       WHERE ?2 = '' OR (e.channel = 'chat' AND (e.fragment != ?2 OR e.seq < ?3))
+     ), hits AS (
+       SELECT e.id, e.fragment, e.channel, e.seq, e.at, e.retained, coalesce(e.subject = ?5, 0) AS same_fragment
+       FROM search_text JOIN readable e ON e.id = search_text.rowid
+       WHERE search_text MATCH ?1 AND (?5 IS NULL OR e.subject IS NULL OR e.subject = ?5)
+       ORDER BY same_fragment DESC, e.at DESC, e.id DESC LIMIT ?4
+     ), linked AS (
+       SELECT id, fragment, channel, seq, at, retained, 1 AS same_fragment, text AS snippet
+       FROM readable WHERE subject = ?5 AND id NOT IN (SELECT id FROM hits)
+       ORDER BY at DESC, id DESC LIMIT ?4
+     ), page AS (
+       SELECT h.*, snippet(search_text, 0, '', '', '…', 24) AS snippet, 1 AS by_word
+       FROM hits h JOIN search_text ON search_text.rowid = h.id WHERE search_text MATCH ?1
+       UNION ALL SELECT linked.*, 0 AS by_word FROM linked
+       ORDER BY same_fragment DESC, by_word DESC, at DESC, id DESC LIMIT ?4
+     ) SELECT * FROM page ORDER BY at DESC, id DESC"
+
+/// One step from each private hit, never a walk through the chat.
+/// (fragment, n) is unique and indexed. Consecutive log positions alone
+/// do not prove consecutive chat records, or continuous membership.
+/// Equality rejects NULL grants, including legacy membership-only rows.
+/// Bind the page's row ids in order, the asking chat and its question seq.
+pub const CHAT_FOLLOWING: str = "SELECT page.key AS position, b.at AS at, b.text AS text
+     FROM json_each(?1) page
+     JOIN search_entries a ON a.id = page.value
+     JOIN search_entries b ON b.fragment = a.fragment AND b.n = a.n + 1
+     WHERE a.channel = 'chat' AND b.channel = 'chat' AND b.seq = a.seq + 1
+       AND b.chat_grant = a.chat_grant AND (b.fragment != ?2 OR b.seq < ?3)
+       AND (b.subject IS NULL OR b.subject = a.subject)
+       AND b.id NOT IN (SELECT value FROM json_each(?1))"
+
+/// A chat's preview in a person's list, of its newest message's text: its
+/// first line with words, bounded (`limits::LISTED_PREVIEW_MAX_BYTES`).
+pub fn preview(text: str) -> str {
+    let line = (text.lines().map({ l => base.trimmed(l) }).find({ l => !l.is_empty() }) ?? "")
+    cut(line, fragment.proto.limits.LISTED_PREVIEW_MAX_BYTES).clone()
+}
+

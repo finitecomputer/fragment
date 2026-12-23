@@ -1,0 +1,10 @@
+/// The formats the ported crates read and wrote through crates.io (png, tar,
+/// flate2, zip, icu_normalizer), with the operations they used and no
+/// others: over std, and for tar and zip ports of the crates (LICENSE-tar.txt, LICENSE-zip.txt).
+///
+/// No host service: everything is bytes in and bytes out.
+Package {
+    name: "fragment.formats"
+    caps: []
+    deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }]
+}

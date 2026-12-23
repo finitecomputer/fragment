@@ -1,0 +1,451 @@
+/// The test levers, `/api/test/*` (docs/api.md, Test levers):
+/// the router sends a request here only once it has checked the fleet's
+/// test secret is set and that the request carries it
+/// (`fragment_core::levers`); to anyone else they are no route.
+///
+///   POST /api/test/signin   {email, paidCalls?}: an e2e person's platform session
+///   POST /api/test/people   {after?}: the e2e people, a page at a time (the sweep's)
+///   POST /api/test/ledger   {identity, op, …}: a lever on that person's ledger
+///   POST /api/test/keys     {fragment, op, …}: seal or open as that fragment
+///   POST /api/test/fragment {fragment, op, …}: a lever on that fragment
+///   POST /api/test/computer {computer, op, …}: a lever on that computer (kill, saves, fail-saves, hang-backups, alive-check, always-on, fail-restore, fpac, fpac-head, fpac-saves, fpac-move-fail, clock)
+///   POST /api/test/vault    {person, op}: a lever on that person's Vault (as-before-lives, bind)
+///   POST /api/test/registry {…}: a lever on the registry (the whole deployment's)
+///   POST /api/test/mail     {to, subject, text}: one message, as the platform sends it
+///
+/// And one hook no route takes: on a local fleet, a request's
+/// `fragment_e2e_release` cookie names the release it is answered as
+/// (`answered_release`), so a browser meets a deploy.
+///
+/// An e2e person signs in by an `@e2e.test` email under the e2e issuer, so
+/// no real sign-in ever reaches them, and is made a seat whose paid calls
+/// (model calls and AI steps) are capped at what the request asks for, at
+/// most `levers::E2E_PAID_CALLS_MAX` and none unless asked: a hosted run
+/// on real models spends only the budget it lends out.
+///
+/// On a branch deployment (a preview, `Config::levers_scoped`) the levers
+/// reach the e2e's own things alone: fragments labelled `e2e-…`, e2e
+/// people's ledgers and computers; the registry's (the whole deployment's)
+/// and the mail lever (a preview's mail is real) are no route; and a day makes at most `levers::E2E_PEOPLE_DAILY_MAX` e2e
+/// people and lends them at most `levers::E2E_PAID_CALLS_DAILY_MAX` paid
+/// calls. A fragment lever that acts as or for someone (`member` adds them
+/// with no yes of theirs, `records` posts as them: `levers::acting_for`)
+/// acts there only for an e2e person or their agent, on a fragment an e2e
+/// person owns (`acts_for_e2e`). The fragment's other levers check its
+/// label alone: they reach any fragment labelled `e2e-…`, which a label
+/// does not reserve, though they act as no one. A secret that leaked
+/// spends that much, and adds no real person anywhere nor posts as one.
+namespace fragment.cell.levers
+
+/// The ledger command that makes an e2e person a seat: one id, so signing
+/// the same person in again sets nothing twice.
+priv const E2E_SEAT_ID: str = "e2e-seat"
+
+/// The cookie a request on a local fleet with a test secret names the
+/// release it is answered as in (docs/api.md, Test levers): a browser's,
+/// so one browser meets a deploy and no one else's answers change.
+priv const RELEASE_COOKIE: str = "fragment_e2e_release"
+
+/// The release the platform's own host names in its answer to `req`
+/// (`x-fragment-deploy`, the shell's page's meta: docs/api.md, The shell):
+/// its own, `FRAGMENT_DEPLOY_ID`, or on a local fleet with a test secret
+/// the one the request's `RELEASE_COOKIE` names, as a deploy would. Calls
+/// between the Worker and its objects keep its own (`routed`): only what
+/// a browser reads changes. A preview's and production's answers are
+/// their own, whatever a request carries.
+pub fn answered_release(cfg: fragment.cell.config.Config, req: worker.Request) -> str needs { worker.Host } {
+    let cookies = (base.flat(base.then(cfg.test_hooks && !cfg.levers_scoped, { => base.flat((try req.headers().get("cookie")).ok()) })) ?? std.Default.default())
+    let named = fragment.core.site.cookie(cookies, RELEASE_COOKIE).filter({ id => fragment.core.release.valid(id) })
+    "${(named ?? cfg.deploy_id)}"
+}
+
+/// `POST /api/test/signin`.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true, rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+priv struct SignIn {
+    priv email: str,
+    /// The paid calls to cap them at from now; none keeps the cap they
+    /// have (a new person's: none lent).
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv paid_calls: Option<u64>,
+}
+
+/// Its answer: the platform session's token (the cookie's value), whose
+/// person it is, and whether this sign-in made them.
+@derive(std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+priv struct SignedIn {
+    priv session: str,
+    priv identity: str,
+    priv created: bool,
+    priv paid_calls: u64,
+}
+
+/// The lever `rest` names (after `/api/test/`), on a fleet whose secret
+/// the request carried.
+pub fn route(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, rest: [str]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    assert cfg.test_hooks // the router sends a lever only on a fleet with a test secret
+    let body = fragment.cell.read_body(req, fragment.proto.limits.BODY_MAX_BYTES)?
+    match (req.method(), routes.of(rest)) {
+        (.Post, .At("signin", .End)) => {
+            let asked: SignIn = shape.decode_bytes<SignIn>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            fragment.cell.json_response.json_answer(sign_in(env, asked)?)?
+        }
+        (.Post, .At("people", .End)) => {
+            let hook: fragment.cell.registry.calls.E2ePeople = shape.decode_bytes<fragment.cell.registry.calls.E2ePeople>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            fragment.cell.json_response.json_answer(js.sorted(fragment.cell.ask_registry<std.json.Value, fragment.cell.registry.calls.TestHook>(env, fragment.cell.registry.calls.TestHook.E2ePeople(hook))?))?
+        }
+        (.Post, .At("ledger", .End)) => {
+            // `{identity, op, …}`: a lever on that person's ledger (ledger.rs `TestHook`)
+            let fields: fragment.cell.ledger.TestHookFields = shape.decode_bytes<fragment.cell.ledger.TestHookFields>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            let identity = (fields.identity.take() ?? fail fragment.cell.error.CellError.invalid("body: missing field `identity`"))
+            let hook = fragment.cell.ledger.TestHook.try_from(fields) catch { e => fail fragment.cell.error.CellError.invalid("body: $e") }
+            // a person's, or an org's (`org:<id>`) where levers reach everyone
+            let org = (fragment.core.ledger.org.Payer.parse(identity) is .Some(p) && (p is .Org(_)))
+            if !fragment.core.npub.is_identity(identity) && !(org && !cfg.levers_scoped) {
+                fail fragment.cell.error.CellError.invalid("name an identity (or, unscoped, an org's ledger: org:<id>)")
+            }
+            if cfg.levers_scoped && !is_e2e(env, identity)? {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "on a preview, the ledger levers reach e2e people alone")
+            }
+            if (hook is .GateHeard) {
+                // the router's gate, where model calls ask
+                return fragment.cell.json_response.json_answer(fragment.cell.ledger.gate_heard(identity))?
+            }
+            if (hook is .ForgetGate) {
+                // the router's isolate's gate; the ledger forgets its own
+                fragment.cell.ledger.forget_gate()
+            }
+            fragment.cell.json_response.json_answer(js.sorted(fragment.cell.ledger.ask<std.json.Value, fragment.cell.ledger.TestHook>(env, identity, hook) catch { e => fail e.cell() }))?
+        }
+        (.Post, .At("vault", .End)) => {
+            let lever: VaultLever = shape.decode_bytes<VaultLever>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            if !fragment.core.npub.is_identity(lever.person) {
+                fail fragment.cell.error.CellError.invalid("name a person by their npub")
+            }
+            if cfg.levers_scoped && !is_e2e(env, lever.person)? {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "on a preview, the Vault levers reach e2e people alone")
+            }
+            let changed: u64 = match lever.op {
+                "as-before-lives" => fragment.cell.routed.ask_object(env, "VAULT", lever.person, "vault/as-before-lives", std.json.Value.Null)?,
+                "bind" => fragment.cell.vault.bind_all(env, lever.person)?,
+                op => fail fragment.cell.error.CellError.invalid("no Vault lever ${base.quoted(op)}: as-before-lives, bind"),
+            }
+            fragment.cell.json_response.json_answer(js.obj([("changed", shape.of(changed))]))?
+        }
+        (.Post, .At("list", .End)) => {
+            let t: TestList = shape.decode_bytes<TestList>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            if !fragment.core.npub.is_identity(t.identity) || !base.bytes(t.op).all({ b => std.text.is_ascii_lower(b) || b == '-' }) {
+                fail fragment.cell.error.CellError.invalid("name an identity, and a lever's op")
+            }
+            if cfg.levers_scoped {
+                // an agent's list is reached through its owner, an e2e person
+                let who = fragment.cell.ask_registry<fragment.proto.Identity, fragment.cell.registry.calls.Lookup>(env, fragment.cell.registry.calls.Lookup { who: t.identity.clone() })?
+                let person = (who.owner.clone() ?? t.identity.clone())
+                if !is_e2e(env, person)? {
+                    fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "on a preview, the list levers reach e2e people's lists (and their agents') alone")
+                }
+            }
+            fragment.cell.principal.pass(env, t.identity, fragment.cell.principal.calls.ListLever { op: t.op })?
+        }
+        (.Post, .At("export", .End)) => {
+            let t: TestExport = shape.decode_bytes<TestExport>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            if !fragment.core.npub.is_identity(t.identity) {
+                fail fragment.cell.error.CellError.invalid("name a person's identity")
+            }
+            if cfg.levers_scoped && !is_e2e(env, t.identity)? {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "on a preview, the export levers reach e2e people's exports alone")
+            }
+            fragment.cell.principal.pass(env, t.identity, fragment.cell.principal.calls.ExportLever { op: t.op, steps: t.steps })?
+        }
+        (.Post, .At(hook, .End)) if (hook is "keys" | "fragment") => {
+            let target: TestTarget = shape.decode_bytes<TestTarget>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            fragment.cell.check_name(target.fragment)?
+            if cfg.levers_scoped && !fragment.core.levers.is_e2e_fragment(target.fragment) {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "on a preview, the fragment levers reach the e2e's own fragments (${fragment.core.levers.E2E_LABEL_PREFIX}…) alone")
+            }
+            let lever: std.json.Value = js.parse_bytes(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            if cfg.levers_scoped && hook == "fragment" {
+                let op = (js.at(lever, "op").as_str() ?? std.Default.default())
+                if fragment.core.levers.acting_for(op) is .Some(field) {
+                    let named = (js.at(lever, field).as_str() ?? fail fragment.cell.error.CellError.invalid("$op names its `$field`"))
+                    acts_for_e2e(env, target.fragment, named)?
+                }
+            }
+            match hook {
+                "keys" => fragment.cell.fragment.pass(env, target.fragment, fragment.cell.fragment.calls.KeysLever { v0: lever })?,
+                _ => fragment.cell.fragment.pass(env, target.fragment, fragment.cell.fragment.calls.FragmentLever { v0: lever })?,
+            }
+        }
+        (.Post, .At("computer", .End)) => {
+            let t: TestComputer = shape.decode_bytes<TestComputer>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            if !fragment.proto.computer.valid_computer_id(t.computer) {
+                fail fragment.cell.error.CellError.invalid("a computer's id is computer:<24 hex>")
+            }
+            if cfg.levers_scoped {
+                let view: fragment.cell.computer.calls.ViewOwner = fragment.cell.computer.call_as(env, t.computer, fragment.cell.computer.calls.View {})?
+                if !is_e2e(env, view.owner)? {
+                    fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "on a preview, the computer levers reach e2e people's computers alone")
+                }
+            }
+            if t.op == "exit" {
+                // the runtime's own report that start `generation`'s
+                // container exited (`computer/exited`), sent as it sends it
+                let generation = (t.generation ?? fail fragment.cell.error.CellError.invalid("exit names its generation"))
+                return fragment.cell.json_response.json_passed(fragment.cell.computer.bytes(env, t.computer, fragment.cell.computer.calls.Exited { generation, why: .None })?)?
+            }
+            let lever = fragment.cell.computer.calls.Lever { op: t.op, times: t.times, on: t.on, ms: t.ms, freeze: t.freeze, agent: t.agent, row: t.row.map({ move v => js.sorted(v) }), provider: t.provider, key: t.key, month: t.month, path: t.path, total: t.total, free: t.free, data: t.data, save: t.save, head: t.head, epoch: t.epoch, step: t.step }
+            fragment.cell.json_response.json_passed(fragment.cell.computer.bytes(env, t.computer, lever)?)?
+        }
+        // the registry is the whole deployment's: a preview's is everyone's
+        (.Post, .At("registry", .End)) if cfg.levers_scoped => fail fragment.cell.no_route("/api/test/registry"),
+        (.Post, .At("registry", .End)) => {
+            let hook: fragment.cell.registry.calls.TestHook = shape.decode_bytes<fragment.cell.registry.calls.TestHook>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            // the e2e people's own levers are routes of their own
+            if (hook is .E2eSignIn(_) | .E2ePeople(_) | .E2eIs(_)) {
+                fail fragment.cell.error.CellError.invalid("sign e2e people in at /api/test/signin, and list them at /api/test/people")
+            }
+            fragment.cell.json_response.json_answer(js.sorted(fragment.cell.ask_registry<std.json.Value, fragment.cell.registry.calls.TestHook>(env, hook)?))?
+        }
+        // the move's object is the whole deployment's, as the registry is
+        (.Post, .At("door", .End)) => {
+            let asked: TestDoor = shape.decode_bytes<TestDoor>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            // a connector's door (its name and its life's digits), or one
+            // the lever starts by a fragment's name alone
+            let of = (fragment.core.door.door_of(asked.door) ?? fail fragment.cell.error.CellError.invalid("door: a connector's door (fragment_core::door::door_id), or a fragment's name"))
+            if cfg.levers_scoped && !fragment.core.levers.is_e2e_fragment(of) {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "on a preview, the door lever reaches e2e doors alone")
+            }
+            let text = std.text.from_utf8_slice(body) catch { _ => fail fragment.cell.error.CellError.invalid("body: not UTF-8") }
+            fragment.cell.routed.send(env, "SIMPLEX_DOOR", asked.door, fragment.cell.routed.internal_request("door/lever", text)?)?
+        }
+        // the blob store's put (`js::blob_put`) of `text` named by `sha`,
+        // under a test key of its own, and whether anything was kept
+        // there: never, for bytes `sha` does not name, whatever comes of
+        // the step after (Codex's round on 6f714bbde)
+        (.Post, .At("blob-put", .End)) if cfg.levers_scoped => fail fragment.cell.no_route("/api/test/blob-put"),
+        (.Post, .At("blob-put", .End)) => {
+            let t: TestBlobPut = shape.decode_bytes<TestBlobPut>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            if !fragment.core.blob.valid_sha(t.sha) {
+                fail fragment.cell.error.CellError.invalid("sha: a SHA-256 in hex")
+            }
+            let key = "test/blob-put/${t.sha}"
+            let source = worker.JsValue.construct("Response", [worker.JsValue.from_bytes(base.bytes(t.text))]) catch { _ => fail fragment.cell.error.CellError.host("a body of bytes") }
+            let body = source.get("body") catch { _ => fail fragment.cell.error.CellError.host("a body of bytes") }
+            if body.is_nothing() {
+                fail fragment.cell.error.CellError.host("a body of bytes")
+            }
+            let stream = worker.ReadableStream.at(body)
+            let digest = fragment.cell.js.blob_put(env, key, stream, t.text.len(), t.sha)?
+            let kept = fragment.cell.js.blob_head(env, key)?.is_some()
+            fragment.cell.js.blob_delete(env, fragment.cell.js.BLOBS, [key])?
+            fragment.cell.json_response.json_answer(js.obj([("digest", shape.of(digest)), ("kept", shape.of(kept))]))?
+        }
+        (.Post, .At("migrations", .End)) if cfg.levers_scoped => fail fragment.cell.no_route("/api/test/migrations"),
+        (.Post, .At("migrations", .End)) => fragment.cell.migrations.lever(env, cfg, body)?,
+        // a preview's mail goes out for real: only the fake's is a test's
+        (.Post, .At("mail", .End)) if cfg.levers_scoped => fail fragment.cell.no_route("/api/test/mail"),
+        (.Post, .At("mail", .End)) => {
+            let asked: TestMail = shape.decode_bytes<TestMail>(body) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+            let mail = fragment.core.mail.Mail { to: asked.to, subject: asked.subject, text: asked.text }
+            fragment.cell.json_response.json_answer(js.obj([("messageId", shape.of(fragment.cell.mail.send(env, cfg.mailing(), mail)?))]))?
+        }
+        (m, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no lever $m /api/test/${std.text.join(rest.to_vec(), "/")}"),
+    }
+}
+
+/// `{person, op}`: a lever on that person's Vault: `as-before-lives`
+/// leaves every grant of its naming no life, as a release before
+/// lives were kept set them, and `bind` binds them as the
+/// registry's sweep asks it to (vault.rs `bind_all`), each
+/// answering how many secrets it changed.
+@derive(std.Json, shape.Serde)
+priv struct VaultLever {
+    priv person: str,
+    priv op: str,
+}
+
+/// `{identity, op}`: a lever on that identity's list (principal.rs `test_lever`).
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+priv struct TestList {
+    priv identity: str,
+    priv op: str,
+}
+
+/// `{identity, op, steps?}`: a lever on that person's export (export.rs `export_lever`).
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+priv struct TestExport {
+    priv identity: str,
+    priv op: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv steps: Option<u32>,
+}
+
+/// The fragment a lever's body names (the rest is the fragment's to read).
+@derive(std.Json, shape.Serde)
+priv struct TestTarget {
+    priv fragment: str,
+}
+
+/// `{computer, op, times?, on?, ms?, freeze?,
+/// generation?, agent?, row?, provider?, key?, month?, total?, free?, data?, save?}`: a lever on that computer (computer.rs, `lever`):
+/// `times` is `fail-saves`', `fail-starts`', `fail-unhold`'s and
+/// `fail-takeover-destroys`', `on` is `always-on`'s, `hold-saves`'
+/// and `hold-work`'s, `ms` is
+/// `hang-backups`', `alive-check`'s, `slow-tell`'s, `slow-start-tell`'s,
+/// `stall-failing-start`'s, `alarm-in`'s and `clock`'s, `freeze` is `alive-check`'s,
+/// `generation` is `exit`'s, `agent`
+/// and `row` are `legacy-grants`', `provider` is `legacy-own-key`'s
+/// and `legacy-sign-in`'s, `key` is `legacy-own-key`'s,
+/// `row` and `month` `legacy-uses`', `total`, `free` and `data` are `disk`'s,
+/// `save` is `fail-restore`'s, `path` is `damage`'s, `head` is
+/// `fpac-head`'s.
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+priv struct TestComputer {
+    priv computer: str,
+    priv op: str,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv times: Option<u32>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv on: Option<bool>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv ms: Option<u32>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv freeze: Option<bool>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv generation: Option<u64>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv agent: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv row: Option<std.json.Value>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv provider: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv key: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv month: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv total: Option<u64>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv free: Option<u64>,
+    /// `disk`'s: what its `/data` restores to.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv data: Option<u64>,
+    /// `fail-restore`'s: the number of the save whose restores fail.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv save: Option<u64>,
+    /// `damage`'s: its bridge's path whose next `times` answers come damaged.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv path: Option<str>,
+    /// `fpac-head`'s: a head its disk takes as its newest.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv head: Option<str>,
+    /// `fpac-objects`': the life whose objects it lists.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv epoch: Option<u64>,
+    /// `fpac-move-fail`'s: the step its next move fails at.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv step: Option<str>,
+}
+
+/// `{door, op, …}`: a lever on that SimpleX door (cell/door.mjs,
+/// its `lever`): its object's own, its body passed on whole.
+@derive(std.Json, shape.Serde)
+priv struct TestDoor {
+    priv door: str,
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+priv struct TestBlobPut {
+    priv text: str,
+    priv sha: str,
+}
+
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+priv struct TestMail {
+    priv to: str,
+    priv subject: str,
+    priv text: str,
+}
+
+/// An e2e person's session: the registry signs them in (making them the
+/// first time), then their ledger makes them a seat with `paid_calls` paid
+/// calls at most. Again for the same email: the same person, a new
+/// session, and the cap set anew when asked; a sign-in that asks none (a
+/// sweep's, beside runs still spending) leaves it as it is.
+priv fn sign_in(env: worker.Env, asked: SignIn) -> SignedIn needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.levers.valid_e2e_email(asked.email) {
+        fail fragment.cell.error.CellError.invalid("an e2e person's email is <name>@${fragment.core.levers.E2E_EMAIL_DOMAIN} (a name of 1-${fragment.core.levers.E2E_EMAIL_NAME_BYTES_MAX} lower-case letters, digits, `.`, `_` and `-`)")
+    }
+    let lent = (asked.paid_calls ?? 0)
+    if lent > fragment.core.levers.E2E_PAID_CALLS_MAX {
+        fail fragment.cell.error.CellError.invalid("an e2e person makes at most ${fragment.core.levers.E2E_PAID_CALLS_MAX} paid calls")
+    }
+    let signed: fragment.cell.registry.calls.E2eSignedIn = fragment.cell.ask_registry_as(env, fragment.cell.registry.calls.TestHook.E2eSignIn(fragment.cell.registry.calls.E2eSignIn { email: asked.email.clone(), paid_calls: lent }))?
+    assert fragment.core.npub.is_identity(signed.identity) // the registry answers an identity
+    fragment.cell.ledger.ask<fragment.cell.ledger.Done, fragment.proto.ledger.SetPlan>(env, signed.identity, fragment.proto.ledger.SetPlan { id: E2E_SEAT_ID.clone(), plan: fragment.proto.ledger.Plan.Seat }) catch { e => fail e.cell() }
+    let cap = js.sorted(fragment.cell.ledger.ask<std.json.Value, fragment.cell.ledger.TestHook>(env, signed.identity, fragment.cell.ledger.TestHook.PaidCalls { max: asked.paid_calls }) catch { e => fail e.cell() })
+    let paid_calls = (js.at(cap, "max").as_u64() ?? fail fragment.cell.error.CellError.host("the ledger's paid-calls cap: ${shape.text(cap)}"))
+    assert !(asked.paid_calls is .Some(asked) && !(asked == paid_calls)) // the ledger holds the cap it was given
+    SignedIn { session: signed.token, identity: signed.identity, created: signed.created, paid_calls }
+}
+
+/// On a branch deployment, whether a fragment lever that acts as or for
+/// `named` (an npub, a key or an email: `levers::acting_for`) may: the
+/// fragment's owner and `named` are each an e2e person or one's agent
+/// (`levers::acts_for`), or a 403 that says why.
+priv fn acts_for_e2e(env: worker.Env, frag: str, named: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let whose = fragment.cell.fragment.pass(env, frag, fragment.cell.fragment.calls.Whose { principal: "" })?
+    if whose.status_code() != 200 {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no fragment $frag")
+    }
+    let whose = fragment.cell.read_json<fragment.cell.fragment.calls.Owned>(whose) catch { e => fail e.cell() }
+    let owner_is_e2e = person_is_e2e(env, whose.owner)?
+    let named_is_e2e = owner_is_e2e && person_is_e2e(env, named)?
+    fragment.core.levers.acts_for(owner_is_e2e, named_is_e2e) catch { why => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, why.message()) }
+}
+
+/// Whether the person behind `who` (an npub, a key or an email; an
+/// agent's owner) is an e2e person.
+priv fn person_is_e2e(env: worker.Env, who: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let found = fragment.cell.ask_registry<fragment.proto.Identity, fragment.cell.registry.calls.Lookup>(env, fragment.cell.registry.calls.Lookup { who: "$who" })?
+    is_e2e(env, fragment.core.levers.person_behind(found.id, found.owner))?
+}
+
+/// Whether the registry knows `identity` as an e2e person.
+priv fn is_e2e(env: worker.Env, identity: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let answer = js.sorted(fragment.cell.ask_registry<std.json.Value, fragment.cell.registry.calls.TestHook>(env, fragment.cell.registry.calls.TestHook.E2eIs("$identity"))?)
+    (js.at(answer, "e2e").as_bool() ?? fail fragment.cell.error.CellError.host("the registry's answer to who is an e2e person: ${shape.text(answer)}"))
+}

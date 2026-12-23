@@ -1,0 +1,92 @@
+/// How much a pass does at once: the scoped pool, and the gate that bounds blobs.
+namespace fragment.cli.sync.at_once
+
+/// Files a pass reads from code.storage at once: the pull's, and the
+/// bootstrap's content checks (`adopt_identical`). A read is a round trip
+/// of about 40 ms from a laptop (preview and prod alike, 2026-11-02), so
+/// one at a time a 400-file pull took 17 s; 16 at once is about a second,
+/// and still a handful of connections for one person's sync. A blob's
+/// bytes, up to `BLOB_MAX_BYTES` each, keep a bound of their own
+/// (`BLOB_TRANSFERS_AT_ONCE`).
+pub const READS_AT_ONCE: u64 = 16
+
+/// Blobs (files of 1 MiB or more, up to `BLOB_MAX_BYTES` each) a pass moves
+/// at once, up or down. A blob's PUT took about 450 ms before its bytes and
+/// 150 ms a MB after, its HEAD about 120 ms (preview, 2026-11-02): four at
+/// a time overlap those waits, and hold at most four in memory (1 GiB at
+/// the largest). A push reads its files this many at a time too, each a
+/// blob's upload when it is one.
+pub const BLOB_TRANSFERS_AT_ONCE: u64 = 4
+
+/// At most `max` holders at once: a counting gate. A holder that has
+/// entered leaves (`defer { gate.leave() }`), as the Rust's `Pass` did
+/// when dropped; whoever made the gate frees it.
+pub struct Gate {
+    priv max: u64,
+    priv places: chan.Gate,
+}
+
+pub fn Gate.new(max: u64) -> Gate {
+    assert max >= 1 // a gate lets one through at least
+    Gate { max, places: chan.Gate.new(max) }
+}
+
+pub fn Gate.free(move me: Gate) {
+    let Gate { places, .. } = move me
+    places.free()
+}
+
+/// Waits for a place, and holds it until `leave`.
+pub fn Gate.enter(me: Gate) needs { fcli.All } {
+    let _ = me.places.acquire()
+}
+
+pub fn Gate.leave(me: Gate) {
+    me.places.release()
+}
+
+/// How many hold a place now.
+pub fn Gate.held(me: Gate) -> u64 {
+    me.max - me.places.available()
+}
+
+/// `f` over `items`, at most `at_once` at a time on scoped threads: each
+/// item's answer in order, or `None` for one never started because one
+/// before it failed (the pass is failing, so nothing more is read).
+pub fn at_once<T, R: std.Portable + std.Storable, E: std.Portable + std.Storable>(items: [T], at_once: u64, f: |T| -> Result<R, E> from {}) -> Vec<Option<Result<R, E>>> needs { fcli.All } {
+    assert at_once >= 1 // at least one at a time
+    let next = std.sync.Atomic.new(0u64)
+    let failed = std.sync.Atomic.new(false)
+    let done = chan.Queue.new<(u64, Result<R, E>)>(0)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..std.num.min(at_once, items.len()) {
+            workers.push_linear(fork { works(items, next, failed, done, f) })
+        }
+        Vec.drain_with(move workers, { move w => std.tasks.Task.join_ok(move w) })
+    }
+    let slots: Vec<Option<Result<R, E>>> = seq.map(items, { _ => .None })
+    while done.try_recv() is .Ok(got) {
+        let (i, answer) = move got
+        slots[i] = .Some(move answer)
+    }
+    done.free()
+    slots
+}
+
+/// One of the pool's threads: the next item nobody has, until they are
+/// out or one has failed.
+priv fn works<T, R: std.Portable + std.Storable, E: std.Portable + std.Storable>(items: [T], next: std.sync.Atomic<u64>, failed: std.sync.Atomic<bool>, done: chan.Queue<(u64, Result<R, E>)>, f: |T| -> Result<R, E> from {}) needs { fcli.All } {
+    while !failed.load(.Acquire) {
+        let i = next.fetch_add(1, .AcqRel)
+        if i >= items.len() {
+            break
+        }
+        let answer = f(items[i])
+        if answer.is_err() {
+            failed.store(true, .Release)
+        }
+        let _ = done.try_send((i, move answer))
+    }
+}
+

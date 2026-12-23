@@ -1,0 +1,20 @@
+/// What of an ask is reckoned without its runtime: `blood test cell -k "asks:"`.
+namespace fragment.cell.asks
+
+priv fn told_turn(turn: str, mandate: Option<str>, until: i64) -> fragment.cell.fragment.calls.PlaceTurn {
+    fragment.cell.fragment.calls.PlaceTurn { turn: turn.clone(), asker: "npub1$turn", mandate: mandate.clone(), until }
+}
+
+test "asks: a rooms turns with no mandate are told as one, open while the last of them is" {
+    let turns = [told_turn("a", .None, 10), told_turn("b", .Some("fm1.b"), 99), told_turn("c", .None, 30), told_turn("d", .None, 20)]
+    let told = one_ask(turns)
+    assert seq.map(told, { t => (t.turn.clone(), t.until) }) == [("a", 30), ("b", 99)]
+    assert told[0].asker == "npub1a" && told[0].mandate.is_none() && told[1].mandate == .Some("fm1.b")
+    assert one_ask([told_turn("b", .Some("m"), 5)]).len() == 1
+    assert one_ask([]).is_empty()
+}
+
+test "asks: an ask in its askers own name proves nothing" {
+    let ask = own_ask("npub1a", 7)
+    assert ask.asker == "npub1a" && !ask.proven && ask.at == 7 && ask.carried.is_none()
+}

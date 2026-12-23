@@ -1,0 +1,36 @@
+namespace fragment.core.computer.unheard
+
+priv fn frame(fragment: str, seq: u64) -> str {
+    "{\"type\":\"posted\",\"agent\":\"npub1a\",\"fragment\":\"$fragment\",\"channel\":\"chat\",\"seq\":$seq}"
+}
+
+test "held notices are taken once in their order" {
+    let u = Unheard.default()
+    u.hold("npub1a", "talk", "chat", frame("talk", 1))
+    u.hold("npub1b", "talk", "chat", frame("talk", 1))
+    u.hold("npub1a", "npub1a-home", "tasks", frame("npub1a-home", 4))
+    let taken = u.take()
+    assert taken.map({ pair => pair.0.clone() }) == ["npub1a", "npub1b", "npub1a"]
+    assert taken[0].1 == frame("talk", 1)
+    assert u.take().is_empty() // taken, none is held
+}
+
+test "a chat is held once by its newest notice" {
+    let u = Unheard.default()
+    u.hold("npub1a", "talk", "chat", frame("talk", 1))
+    u.hold("npub1a", "other", "chat", frame("other", 1))
+    u.hold("npub1a", "talk", "chat", frame("talk", 2))
+    assert u.take() == [("npub1a", frame("other", 1)), ("npub1a", frame("talk", 2))]
+}
+
+test "past its bound the oldest goes" {
+    let u = Unheard.default()
+    for i in 0..UNHEARD_MAX + 3 {
+        let chat = "chat-$i"
+        u.hold("npub1a", chat, "chat", frame(chat, 1))
+    }
+    let taken = u.take()
+    assert taken.len() == UNHEARD_MAX
+    assert taken[0].1 == frame("chat-3", 1)
+    assert taken[UNHEARD_MAX - 1].1 == frame("chat-${UNHEARD_MAX + 2}", 1)
+}

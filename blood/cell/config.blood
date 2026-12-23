@@ -1,0 +1,1192 @@
+/// The fleet's settings, from Worker variables (`cell/.dev.vars` in dev,
+/// rendered `vars` at deploy), built once per isolate (`CONFIG`). Nothing about a fleet is a constant in code
+/// (docs/cloudflare-v1.md, decision 4): the hostname suffix and the code.storage org
+/// arrive here. The fleet's secrets do not: the host secret, the
+/// code.storage key, and WorkOS's client id and API key are Secrets Store
+/// bindings, read only by keys.rs.
+namespace fragment.cell.config
+
+pub struct CodeStorageConfig {
+    pub org: str,
+    /// The API base, e.g. `https://api.<org>.code.storage`.
+    pub api: str,
+    /// `CODESTORAGE_REPO_PREFIX`: what this deployment's repos are named
+    /// with first (a branch deployment's `<branch>--`), so deployments that
+    /// share an org never share a repo.
+    pub repo_prefix: str,
+}
+
+/// WorkOS AuthKit (phase 4 slice B): fragment's own environment, configured
+/// when its client id is bound (`secrets_store::WORKOS_CLIENT`; keys.rs
+/// reads it, and its API key, as `keys::workos`).
+pub struct WorkOsConfig {
+    /// `WORKOS_API_URL` (default https://api.workos.com; dev and the e2e: the fake).
+    pub api: str,
+    /// Where its people's connection tokens are kept and refreshed
+    /// (`FRAGMENT_CONNECTION_TOKENS`, `held_connections::Custody`): this
+    /// WorkOS's Pipes (hosted), or each person's Vault (a self-hosted box,
+    /// whose WorkOS is its identity door, which has no Pipes). A value it
+    /// does not know is a broken deploy.
+    pub tokens: fragment.core.held_connections.Custody,
+}
+
+/// Stripe (docs/billing.md): configured when its key is bound
+/// (`secrets_store::STRIPE_KEY`; keys.rs reads it, and the webhook's
+/// signing secret). Without it seats are comped only.
+pub struct StripeConfig {
+    /// `STRIPE_API_URL` (default https://api.stripe.com; dev and the e2e: the fake).
+    pub api: str,
+    /// `FRAGMENT_STRIPE_PORTAL`: the deployment's own portal configuration
+    /// (never the account's default, which finite-mono's is).
+    pub portal: Option<str>,
+    /// `FRAGMENT_STRIPE_TAX` (default on): Stripe's automatic tax on a
+    /// Checkout, prices before tax (decision 54); `off` where the account
+    /// has no tax settings (a sandbox).
+    pub tax: bool,
+}
+
+/// The finite.computer move's settings (`FRAGMENT_MIGRATIONS_MOVER`,
+/// `FRAGMENT_MIGRATIONS_CUTOFF_MS`: plain values, read with no decoder).
+pub struct MigrationsConfig {
+    /// The mover's key, 64 hex (`mover`, an npub): its NIP-98 signature
+    /// alone reaches the mover's routes. The mover holds the key; this
+    /// deployment holds no secret for it.
+    pub mover: str,
+    /// Phase 2's cutoff, ms since the epoch (`cutoff_ms`): unanswered moves
+    /// are staged and retired from then on. None: no phase 2 yet.
+    pub cutoff_ms: Option<i64>,
+}
+
+/// The account's Workers Logs, which the operators' glance reads
+/// (`fragment_core::glance`): configured when its read-only key is bound
+/// (`secrets_store::OBSERVABILITY_READ`) and the account and this
+/// deployment's Worker are named.
+pub struct ObservabilityConfig {
+    /// `FRAGMENT_ACCOUNT_ID`, which a deploy that binds the key writes.
+    pub account_id: str,
+    /// `FRAGMENT_WORKER_NAME`, this deployment's Worker, which a deploy
+    /// that binds the key writes beside it: its lines alone are counted
+    /// (an account holds other deployments).
+    pub script: str,
+    /// `CLOUDFLARE_API_URL` (default https://api.cloudflare.com/client/v4;
+    /// dev and the e2e: the fake).
+    pub api: str,
+}
+
+pub struct Config {
+    /// `FRAGMENT_CONNECTORS`: the connectors an owner may link, and their
+    /// relay targets; absent, `connectors::Policy::default()` (docs/computers.md, "Connector policy").
+    pub connectors: fragment.core.connectors.Policy,
+    /// `FRAGMENT_DOORS=off`: the deployment runs no SimpleX doors (no door
+    /// container: a deploy config without `doors`, or a local node's
+    /// `Fleet::doors` off, which drop the class and write this beside it),
+    /// so Settings offers no SimpleX (`connectors::Policy::offered`). Unset,
+    /// it runs them.
+    pub doors: bool,
+    /// `CODESTORAGE_ORG` (required) and the settings beside it.
+    priv codestorage: CodeStorageConfig,
+    /// `FRAGMENT_HOST_SUFFIX`: fragments are served from `<name>.<suffix>`.
+    /// Every deployment names one.
+    pub host_suffix: str,
+    /// `FRAGMENT_HOST_LABEL_SUFFIX` (`--<branch>`): a branch deployment's
+    /// fragments are `<name>--<branch>.<suffix>`, beside the other
+    /// branches' in one zone.
+    priv host_label_suffix: Option<str>,
+    /// `FRAGMENT_UPLOAD_MAX_BYTES` (the deploy config's `upload_max_bytes`;
+    /// default `limits::UPLOAD_MAX_BYTES_DEFAULT`, at most
+    /// `limits::BLOB_MAX_BYTES`): the zone's request limit, the most one
+    /// file a person sends may be. The list and a page's hello tell clients.
+    pub uploads: fragment.proto.UploadLimits,
+    /// `FRAGMENT_POLL_INTERVAL_S`: a busy fragment's pass, and the poll backstop (default 300).
+    pub poll_interval_ms: i64,
+    /// `FRAGMENT_EGRESS_LOCAL=allow`: jobs may fetch private and loopback
+    /// addresses (dev and e2e fleets, which call local fakes). Never on a
+    /// shared fleet.
+    pub egress_local: bool,
+    /// `FRAGMENT_PLATFORM_AGENTS=on` (the deploy config's
+    /// `platform_agents`): operators may run an agent on the platform
+    /// (finite_agent.rs). Off, its route is none, and its class and module
+    /// are deployed and never used (Paul, 2026-12-09: dark in production).
+    pub platform_agents: bool,
+    /// `FRAGMENT_PRIVATE_HOMES` (the deploy config's `private_homes.homes`):
+    /// whose private home is where (docs/api.md, "A private agent";
+    /// `fragment_core::private_home`). Empty: no one has one, and nothing
+    /// of it shows.
+    pub private_homes: Vec<fragment.core.private_home.Home>,
+    /// `FRAGMENT_HOME_OF` (a private home's; FIN-1266): the platform this
+    /// cell is its owner's home at, that platform's fragments, and its
+    /// owner's email (`fragment_core::places::HomeOf`). Its shell shows
+    /// that platform's things beside its own, through the key it keeps for
+    /// its owner there (`places::key`). Absent, this cell is no home.
+    pub home_of: Option<fragment.core.places.HomeOf>,
+    /// `FRAGMENT_SHARING=members` (a private home's, FIN-1254): nothing
+    /// here is shared beyond its members. Every fragment is served as
+    /// members only, whatever its owner set before, a new app is made so,
+    /// and its link and public are refused (`fragment_core::permit::
+    /// Shareable`; reach.rs `beyond_members`). Unset, each is shared as its
+    /// owner sets it; any other value is a broken deploy.
+    pub shareable: fragment.core.permit.Shareable,
+    /// `FRAGMENT_EGRESS_ALLOW` (the deploy config's `egress_allow`, comma
+    /// separated): the local hosts an operator opens to jobs, push
+    /// endpoints and subscriptions (a self-hosted org's intranet), never
+    /// loopback, link-local, localhost or the platform's own
+    /// (`fragment_core::egress::Allow`). Unset: none, public only.
+    pub egress_allow: fragment.core.egress.Allow,
+    /// The shortest wait before a delivery, or a card's shot, is tried
+    /// again (10 s; the wait grows with the delivery's age, and a shot's
+    /// doubles), and the longest (an hour). `FRAGMENT_DELIVERY_RETRY_S`
+    /// pins both: a test fleet's fixed pace.
+    pub delivery_retry_s: u32,
+    pub delivery_retry_max_s: u32,
+    /// `AI_GATEWAY_ID`: the AI Gateway the model route calls through
+    /// (models.rs): the deployment's own, named, since `default` makes a
+    /// gateway that logs (spike S4).
+    pub ai_gateway_id: Option<str>,
+    /// `FRAGMENT_AI_URL`: dev and the e2e only. The model route POSTs the
+    /// AI binding's input to `<url>/run/<model>` instead (a fake at the
+    /// vendor boundary, labeled so: models.rs) and needs no gateway.
+    pub ai_url: Option<str>,
+    /// `FRAGMENT_MAIL_FROM`: a bare address or unquoted `Name <address>`
+    /// (the deploy config's `mail_from`), on a domain onboarded to Email
+    /// Sending; none: the deployment sends no mail (mail.rs).
+    pub mail_from: Option<fragment.core.mail.Sender>,
+    /// `FRAGMENT_MAIL_URL`: dev and the e2e only. Mail is POSTed to
+    /// `<url>/send` (the binding's input) instead: a fake at the vendor
+    /// boundary, which never sends it.
+    pub mail_url: Option<str>,
+    priv workos: Option<WorkOsConfig>,
+    /// Stripe, when the deployment sells seats (`stripe()` says why not);
+    /// `stripe::client` takes it as it is.
+    pub stripe: Option<StripeConfig>,
+    /// The logs the glance reads; none: not configured.
+    pub observability: Option<ObservabilityConfig>,
+    /// `FRAGMENT_PLATFORM_URL` (required): the platform's own origin, where
+    /// sign-in and the platform session live (e.g. https://finite.chat).
+    /// It is also the contact a push's VAPID token names (`sub`, RFC 8292):
+    /// a push service may refuse one it cannot reach (Apple's answers 403
+    /// `BadJwtToken`).
+    pub platform_url: str,
+    /// Only the managed dev branch deployer supplies these provider URIs.
+    priv preview_callbacks: sorted.Map<str, str>,
+    /// `FRAGMENT_CHANGELOG_FRAGMENT` (optional): the deployment's public
+    /// changelog fragment, as a local fragment name or external `https://` URL.
+    pub changelog_fragment: Option<fragment.core.notice.ChangelogTarget>,
+    /// `FRAGMENT_INBOX_URL` (optional): where outside senders reach apps'
+    /// inboxes (`POST <it>/api/f/<name>/inbox`), when that is not the
+    /// platform's origin: a self-hosted box's public inbox, the one route
+    /// it opens to the internet (crates/devstack/src/public_inbox.rs).
+    /// Absent, senders use the platform's.
+    pub inbox_url: Option<str>,
+    /// `FRAGMENT_EMBEDDED_BY` (optional): the one other site's origin whose
+    /// page may frame this platform's own (a private home's, framed by
+    /// finite.chat: docs/api.md, "Embedded"): the shell's page names it in
+    /// `frame-ancestors`, as do the frames inside it (`shown`), and a
+    /// sign-in in its frame keeps its cookies in its partition
+    /// (`auth::Jar`). Absent, no other site's page frames the platform's.
+    pub embedded_by: Option<str>,
+    /// `FRAGMENT_DEFAULT_PLAN`: a new person's plan (docs/ledger.md):
+    /// `guest`, the default and production's, or `seat` or
+    /// `seat_always_on` (dev and the e2e: `seat`).
+    pub default_plan: fragment.proto.ledger.Plan,
+    /// `FRAGMENT_OPERATORS`: keys and identities, as npubs or 64 hex
+    /// (`parse_list` reads each as 64 hex), that grant credit and set
+    /// plans, seats and overdrafts.
+    priv operators: Option<Result<Vec<str>, base.Oops>>,
+    /// `FRAGMENT_MIGRATIONS_*` (the deploy config's `migrations`): the
+    /// finite.computer move (docs/migrations.md). Without it, none of its
+    /// routes answer.
+    pub migrations: Option<MigrationsConfig>,
+    /// `FRAGMENT_TEST_SECRET` (a Worker secret): the test levers
+    /// (`/api/test/*`) answer requests that carry it, on a local fleet or a
+    /// branch deployment only (`fragment_core::levers`). Without it they
+    /// are no route, as on production.
+    pub test_secret: Option<fragment.core.levers.TestSecret>,
+    /// Whether this fleet has test levers (`test_secret` is set): the
+    /// cells' test controls answer only on one, and only through the
+    /// router's routes, which check the secret.
+    pub test_hooks: bool,
+    /// A branch deployment's levers reach the e2e's own things alone
+    /// (`fragment_core::levers::Fleet::Branch`): its `e2e-…` fragments and
+    /// its e2e people's ledgers, never the registry's, and its e2e people
+    /// are made within a day's caps. A local fleet's reach everything.
+    pub levers_scoped: bool,
+    /// `FRAGMENT_DEPLOY_ID`: which deployment this is (the deploy sets it;
+    /// `/healthz` answers it in `x-fragment-deploy`; default `dev`). It is
+    /// the release every call into a platform object carries, and every
+    /// object admits only its own (fragment_core::release): a Worker
+    /// variable, so the Worker and every object of one deploy run one value.
+    pub deploy_id: str,
+    /// `FRAGMENT_CLI_VERSION`: the published CLI release this deployment
+    /// names (`x-fragment-cli`) and its `/cli/` install sends each machine
+    /// to (lib.rs `cli_download`): the one CI published and verified for its
+    /// inputs, else the one finite.chat named as it deployed (a preview, a
+    /// branch, dev, a production deploy whose release failed); a box's, the
+    /// one it was packed with. Absent where none was named.
+    pub cli_version: Option<str>,
+    /// `FRAGMENT_DEPLOYED_AT`: when this release was deployed, whole
+    /// seconds since 1970 (the deploy sets it; none where a fleet sets none,
+    /// dev's default), which the platform's page names (shell.rs). A Worker
+    /// variable, as the release is.
+    pub deployed_at: Option<u64>,
+    /// `FRAGMENT_PROVIDERS` (and its parts after it, `providers`): the
+    /// provider catalog (`fragment_core::catalog`),
+    /// every credential a computer's guest may use: the WorkOS Pipes
+    /// connections, the operator's keys (each bound as
+    /// `secrets_store::operator_key` names it, and each priced, which is the
+    /// price book's `keys`) and people's own keys, each with its hosts, its
+    /// placements and its environment variables. None by default.
+    /// `FRAGMENT_PRICE_BOOK_VERSION` (default the defaults',
+    /// `fragment_core::price::DEFAULT_BOOK_VERSION`; the book's is the higher
+    /// of the two) is informational (#451).
+    pub providers: fragment.core.catalog.Catalog,
+    /// The price book this release charges with (`configured_book`): the
+    /// core's defaults at `FRAGMENT_PRICES`' fee and margin (a self-hosted
+    /// box's none), each OpenRouter slot's ceiling from `models`, the
+    /// operator keys' prices from `providers`, and the version. Built and checked once per isolate; every call into a
+    /// ledger is its own release's, so a ledger keeps none of its own
+    /// (decision 62).
+    pub book: fragment.core.price.book.PriceBook,
+    /// `FRAGMENT_MODELS` (the deploy config's `models`, less its keys): where
+    /// each of the model route's names runs, its tiers', `fallback` (a
+    /// tier's call is made on it once more when its own fails before
+    /// answering) and `vision` (a runtime's calls about an image): a Workers
+    /// AI model, or a model on an OpenAI-compatible API, whose key is bound
+    /// for its slot (`secrets_store::model_key`). Each slot unnamed is on
+    /// Workers AI as before (`fragment_core::models::Models`); one out of
+    /// shape, or whose model neither the price book nor its slot's ceiling
+    /// prices (one on OpenRouter names its ceiling), is refused, at the
+    /// deploy and here. A local fleet's may name its fake on
+    /// 127.0.0.1.
+    pub models: fragment.core.models.Models,
+    /// `FRAGMENT_SWAP_UPSTREAM` (the e2e only): a swapped request goes here,
+    /// its host in `x-fragment-upstream-host`, instead of to its host.
+    pub swap_upstream: Option<str>,
+}
+
+priv fn var(env: worker.Env, name: str) -> Option<str> needs { worker.Host } {
+    (try env.var(name)).ok().map({ move v => "${v.to_string().trim()}" }).filter({ s => !s.is_empty() })
+}
+
+/// The provider catalog (`FRAGMENT_PROVIDERS`, then `FRAGMENT_PROVIDERS_2`
+/// and on, while there is a next: `catalog::part_var`): a deployment whose
+/// is malformed is refused at its first request (the deploy checks it
+/// first). None by default.
+priv fn providers(env: worker.Env) -> fragment.core.catalog.Catalog needs { worker.Host } {
+    // a part holds one row at least
+    let parts: Vec<str> = []
+    // bounded: the core's most parts
+    for n in 1..=fragment.core.catalog.PROVIDERS_MAX {
+        let .Some(part) = var(env, fragment.core.catalog.part_var(n)) else { break }
+        parts.push(part)
+    }
+    fragment.core.catalog.Catalog.parse_parts(parts) catch { e => worker.broken("FRAGMENT_PROVIDERS: $e") }
+}
+
+/// Where this fleet runs, as its levers see it (`levers::fleet_of`): its
+/// fragments' hosts carry a branch's mark, or it lets jobs reach local
+/// addresses (dev's and the e2e's), or neither.
+priv fn levers_fleet(local: bool, branch: bool) -> fragment.core.levers.Fleet {
+    fragment.core.levers.fleet_of(branch, local)
+}
+
+/// `FRAGMENT_EGRESS_LOCAL`: whether jobs may reach local addresses (dev's
+/// and the e2e's fleets).
+priv fn egress_local(env: worker.Env) -> bool needs { worker.Host } {
+    var(env, "FRAGMENT_EGRESS_LOCAL") == .Some("allow")
+}
+
+/// Its release, as every build reads it, each as `Config` derives it: the
+/// release every call into an object carries and is checked against
+/// (`routed::stamp`), and whether this fleet has test levers. What an object in a Wasm module of its own reads of its
+/// deployment (lib.rs, "One Worker, several Wasm modules") besides its own
+/// settings (`Computer`): not `Config`, whose build parses every setting
+/// (the models, the connectors, the egress list), code and time such a
+/// module would carry and spend again at its first object.
+pub struct Release {
+    pub deploy_id: str,
+    /// SearchIndex's alone: the Computer reads its own (`Computer`), and
+    /// the cell's build its `Config`'s.
+    pub test_hooks: bool,
+}
+
+/// The isolate's (`RELEASE`), as `Config::from_env` keeps its own.
+pub fn Release.from_env(env: worker.Env) -> Release needs { worker.Host } {
+    let release = worker.local<Release>("fragment.cell.config.RELEASE", { => Release {
+        deploy_id: deploy_id(env),
+        test_hooks: test_secret(env, levers_fleet(egress_local(env), var(env, "FRAGMENT_HOST_LABEL_SUFFIX").is_some())).is_some(),
+    }
+    }).get()
+    expect(deploy_id(env) == release.deploy_id, "a Worker variable changed under a running isolate")
+    release
+}
+
+/// What the Computer's own Wasm module reads of its deployment (lib.rs,
+/// "One Worker, several Wasm modules"; FIN-983): the settings its object
+/// reads, each built by the function `Config`'s build uses for it, so the
+/// two never differ, and nothing else: not the egress list, the uploads,
+/// Stripe, the mail or the operators, which the router alone reads.
+pub struct Computer {
+    pub deploy_id: str,
+    pub test_hooks: bool,
+    pub levers_scoped: bool,
+    pub providers: fragment.core.catalog.Catalog,
+    pub connectors: fragment.core.connectors.Policy,
+    pub models: fragment.core.models.Models,
+    pub book: fragment.core.price.book.PriceBook,
+    /// `FRAGMENT_COMPUTER_IMAGE`: the image a new computer is pinned to (a
+    /// name in wrangler.jsonc's `containers` images). Unset, the deployment
+    /// makes no computers.
+    pub computer_image: Option<str>,
+    /// `FRAGMENT_COMPUTER_SNAPSHOTS=off`: computers sleep without a
+    /// container snapshot and wake from their image and backup (local
+    /// workerd takes no snapshots).
+    pub computer_snapshots: bool,
+    /// `FRAGMENT_COMPUTER_DISKS` (the deploy config's `computers.disks`):
+    /// the images, by name, whose `/data` is an FPAC disk (docs/computers.md,
+    /// "A disk"). A computer made pinned to one of them is made on a disk;
+    /// none else, and none made before. Unset or empty: none (production
+    /// today).
+    pub computer_disks: Vec<str>,
+    /// `FRAGMENT_DISK_CLEANER=delete` (the deploy config's
+    /// `computers.disk_cleaner`): the disks' cleaner deletes what its plan
+    /// names (docs/computers.md, "A disk"). Unset: it plans and says what it
+    /// would delete, and deletes nothing (approved on 2026-12-01: plan-only
+    /// on preview until it is flipped).
+    pub disk_cleaner_deletes: bool,
+    /// `FRAGMENT_COMPUTER_UNSAVED_MAX_MS` (the deploy config's
+    /// `computers.unsaved_max_ms`): how long a computer whose sleep's save
+    /// keeps failing stays awake before it sleeps unsaved. See
+    /// docs/computers.md, Lifecycle, and `fragment_core::computer`.
+    pub computer_unsaved_max_ms: i64,
+    /// `FRAGMENT_COMPUTER_PIN`: the address a computer's runtime answers
+    /// every intercepted name with, and whose intercepts match a request's
+    /// Host or TLS server name at any address (Cloudflare's, local
+    /// workerd's): its guest pins the platform's names to it at once
+    /// (`FRAGMENT_INTERNAL_PIN`, docs/computers.md "The platform's names"),
+    /// so no lookup of one asks public DNS. Unset: none pinned (celld's
+    /// engine answers each name itself, at an address of its own).
+    pub computer_pin: Option<str>,
+    /// `FRAGMENT_SUPPORT_URL` (the deploy config's `support_url`): where a
+    /// person whose computer will not start gets help, an `https:` page or
+    /// a `mailto:` address (`fragment_core::computer::support_url_ok`).
+    /// Unset, the shell shows them what to tell whoever runs it.
+    pub support_url: Option<str>,
+    /// `FRAGMENT_CHANGELOG_FRAGMENT` (the deploy config's `changelog_fragment`):
+    /// where update notices link "What's new".
+    pub changelog_fragment: Option<fragment.core.notice.ChangelogTarget>,
+    priv codestorage: CodeStorageConfig,
+    priv workos: Option<WorkOsConfig>,
+    priv host_suffix: str,
+    priv host_label_suffix: Option<str>,
+    priv platform_url: str,
+}
+
+/// The isolate's (`COMPUTER`): built once, from `env`'s variables, as
+/// `Config::from_env` keeps its own.
+pub fn Computer.from_env(env: worker.Env) -> Computer needs { worker.Host } {
+    let cfg = worker.local<Computer>("fragment.cell.config.COMPUTER", { => Computer.build(env) }).get()
+    expect(deploy_id(env) == cfg.deploy_id, "a Worker variable changed under a running isolate")
+    cfg
+}
+
+/// Four numbers of a byte each, as Rust's `Ipv4Addr` reads them: no zero
+/// before a digit.
+priv fn is_ipv4(a: str) -> bool {
+    let parts = a.split(".")
+    parts.len() == 4 && parts.all({ p => p.len() <= 3 && (p == "0" || !p.starts_with("0")) && base.bytes(p).all({ b => b >= '0' && b <= '9' }) && nums.read_u64(p) is .Some(n) && n <= 255 })
+}
+
+priv fn Computer.build(env: worker.Env) -> Computer needs { worker.Host } {
+    let host_label_suffix = host_label_suffix(env)
+    let egress_local = egress_local(env)
+    let levers_fleet = levers_fleet(egress_local, host_label_suffix.is_some())
+    let test_secret = test_secret(env, levers_fleet)
+    let (providers, models) = (providers(env), models(env, egress_local))
+    Computer {
+        deploy_id: deploy_id(env),
+        test_hooks: test_secret.is_some(),
+        levers_scoped: levers_scoped(test_secret, levers_fleet),
+        book: configured_book(providers, models, book_version(env), prices(env)),
+        providers,
+        models,
+        connectors: connectors(env),
+        computer_image: var(env, "FRAGMENT_COMPUTER_IMAGE"),
+        computer_snapshots: var(env, "FRAGMENT_COMPUTER_SNAPSHOTS") != .Some("off"),
+        computer_disks: (var(env, "FRAGMENT_COMPUTER_DISKS").map({ move v => v.split(",").map({ x => x.trim() }).filter({ n => !n.is_empty() }).map({ x => x.clone() }) }) ?? std.Default.default()),
+        disk_cleaner_deletes: var(env, "FRAGMENT_DISK_CLEANER") == .Some("delete"),
+        computer_unsaved_max_ms: ((var(env, "FRAGMENT_COMPUTER_UNSAVED_MAX_MS")
+            .map({ move v => (nums.read_i64(v).filter({ ms => ms >= 0 }) ?? worker.broken("FRAGMENT_COMPUTER_UNSAVED_MAX_MS is a whole number of ms, not ${base.quoted(v)}")) })) ?? fragment.core.computer.limits.UNSAVED_MAX_MS_DEFAULT),
+        computer_pin: var(env, "FRAGMENT_COMPUTER_PIN").map({ move a =>
+            expect(is_ipv4(a), "FRAGMENT_COMPUTER_PIN is an IPv4 address, not ${base.quoted(a)}")
+            a
+        }),
+        support_url: support_url(env),
+        changelog_fragment: changelog_fragment(env),
+        codestorage: codestorage(env),
+        workos: workos(env),
+        host_suffix: host_suffix(env),
+        host_label_suffix,
+        platform_url: platform_url(env),
+    }
+}
+
+pub fn Computer.codestorage(me: Computer) -> view CodeStorageConfig from { me } {
+    me.codestorage
+}
+
+pub fn Computer.workos(me: Computer) -> WorkOsConfig fails { fragment.cell.error.CellError } {
+    configured_workos(me.workos)?
+}
+
+priv fn Computer.host_label_suffix(me: Computer) -> str {
+    (me.host_label_suffix.clone() ?? "")
+}
+
+/// A computer's own origin (its ports are served there), on the
+/// platform's scheme and port; `None` for an id that is no computer's.
+pub fn Computer.computer_origin(me: Computer, id: str) -> Option<str> {
+    let suffix = me.host_suffix
+    let label = fragment.proto.computer.computer_label(id)?
+    let platform = (try std.url.parse(me.platform_url)).ok()?
+    let port = (platform.port.map({ move p => ":$p" }) ?? std.Default.default())
+    .Some("${platform.scheme}://$label${me.host_label_suffix()}.$suffix$port")
+}
+
+/// Resolved URL of the configured changelog fragment, on the platform's
+/// scheme and port (for local fragment names) or as configured (for external URLs).
+pub fn Computer.changelog_url(me: Computer) -> Option<str> {
+    let target = me.changelog_fragment?
+    let platform = (try std.url.parse(me.platform_url)).ok()?
+    let port = (platform.port.map({ move p => ":$p" }) ?? std.Default.default())
+    let suffix = me.host_suffix
+    let branch = me.host_label_suffix()
+    .Some(target.resolve({ name => "${platform.scheme}://$name$branch.$suffix$port" }))
+}
+
+/// What the Registry's own Wasm module reads of its deployment (lib.rs,
+/// "One Worker, several Wasm modules"; FIN-983): its release (`Release`),
+/// the two caps no one else reads (in its build alone), and the settings
+/// it shares with the router, which `Config`'s build takes from this one's,
+/// so the two never differ and each build parses them with one code. Not the
+/// models, the connectors, the egress list, the uploads or the operators,
+/// which it never reads.
+pub struct Registry {
+    pub release: Release,
+    pub test_hooks: bool,
+    pub levers_scoped: bool,
+    pub providers: fragment.core.catalog.Catalog,
+    /// `FRAGMENT_SIGNINS_PENDING_MAX`: sign-ins begun and not finished that
+    /// the Registry keeps before it lets the oldest go (default
+    /// `SIGNINS_PENDING_MAX_DEFAULT`).
+    pub signins_pending_max: u64,
+    /// `FRAGMENT_CLI_BEGINS_PER_IP_MINUTE`: CLI codes one address may ask
+    /// for a minute (default `CLI_BEGINS_PER_IP_MINUTE_DEFAULT`).
+    pub cli_begins_per_ip_minute: u32,
+    /// `FRAGMENT_EGRESS_LOCAL=allow`, as `Config`'s: a connection's token
+    /// exchange may reach a local endpoint (dev's and the e2e's fleets).
+    pub egress_local: bool,
+    priv workos: Option<WorkOsConfig>,
+    /// As `Config`'s.
+    pub stripe: Option<StripeConfig>,
+    priv mail_from: Option<fragment.core.mail.Sender>,
+    priv mail_url: Option<str>,
+    priv host_label_suffix: Option<str>,
+    priv platform_url: str,
+    /// `FRAGMENT_ALLOWED_EMAILS`: optional comma-separated list of verified
+    /// emails allowed to sign in (plus any guest emails operators add live to
+    /// `signin_allowlist`). Absent or empty: unrestricted (production's
+    /// default). Malformed: fails closed at sign-in.
+    pub allowed_emails: Option<Result<Vec<str>, base.Oops>>,
+    /// As `Config`'s.
+    priv preview_callbacks: sorted.Map<str, str>,
+}
+
+/// The isolate's (`REGISTRY`): built once, from `env`'s variables, as
+/// `Config::from_env` keeps its own.
+pub fn Registry.from_env(env: worker.Env) -> Registry needs { worker.Host } {
+    let cfg = worker.local<Registry>("fragment.cell.config.REGISTRY", { => let (built, _) = Registry.build(env); built }).get()
+    expect(deploy_id(env) == cfg.release.deploy_id, "a Worker variable changed under a running isolate")
+    cfg
+}
+
+/// Its settings, and the test secret its levers' are derived from
+/// (which `Config` keeps, and it does not).
+priv fn Registry.build(env: worker.Env) -> (Registry, Option<fragment.core.levers.TestSecret>) needs { worker.Host } {
+    let host_label_suffix = host_label_suffix(env)
+    let local = egress_local(env)
+    let levers_fleet = levers_fleet(local, host_label_suffix.is_some())
+    let test_secret = test_secret(env, levers_fleet)
+    let registry = Registry {
+        release: Release.from_env(env),
+        test_hooks: test_secret.is_some(),
+        levers_scoped: levers_scoped(test_secret, levers_fleet),
+        providers: providers(env),
+        signins_pending_max: (var(env, "FRAGMENT_SIGNINS_PENDING_MAX")
+            .and_then({ move s => (try ints.u64_radix(s, 10)).ok() })
+            .filter({ n => n >= 1 })
+            // the registry counts rows as i64; a larger setting means "no cap to speak of"
+            .map({ move n => std.num.min(n, i64.MAX.to_u64()) }) ?? fragment.proto.limits.SIGNINS_PENDING_MAX_DEFAULT),
+        cli_begins_per_ip_minute: (var(env, "FRAGMENT_CLI_BEGINS_PER_IP_MINUTE")
+            .and_then({ move s => (try ints.u32_radix(s, 10)).ok() })
+            .filter({ n => n >= 1 }) ?? fragment.proto.limits.CLI_BEGINS_PER_IP_MINUTE_DEFAULT),
+        egress_local: local,
+        workos: workos(env),
+        stripe: stripe(env),
+        mail_from: mail_from(env),
+        mail_url: mail_url(env),
+        host_label_suffix,
+        platform_url: platform_url(env),
+        allowed_emails: var(env, "FRAGMENT_ALLOWED_EMAILS")
+            .filter({ raw => !raw.trim().is_empty() })
+            .map({ move raw => try fragment.core.registry.allowlist.parse_env_list(raw) }),
+        preview_callbacks: preview_callbacks(env),
+    }
+    (registry, test_secret)
+}
+
+/// As `Config::host_label_suffix`.
+pub fn Registry.host_label_suffix(me: Registry) -> str {
+    (me.host_label_suffix.clone() ?? "")
+}
+
+/// As `Config::stripe`.
+pub fn Registry.stripe(me: Registry) -> StripeConfig fails { fragment.cell.error.CellError } {
+    configured_stripe(me.stripe)?
+}
+
+/// As `Config::stripe_deployment`.
+pub fn Registry.stripe_deployment(me: Registry) -> str {
+    me.platform_url.clone()
+}
+
+pub fn Registry.workos(me: Registry) -> WorkOsConfig fails { fragment.cell.error.CellError } {
+    configured_workos(me.workos)?
+}
+
+/// As `Config::connection_callback`.
+pub fn Registry.connection_callback(me: Registry, provider: str) -> fragment.core.connection_signin.Callback {
+    fragment.core.connection_signin.Callback.new(me.platform_url, provider, me.preview_callbacks.get_view(provider).map({ move x => x.clone() }))
+}
+
+/// As `Config::platform`.
+pub fn Registry.platform(me: Registry) -> str {
+    me.platform_url.clone()
+}
+
+/// As `Config::mailing`.
+pub fn Registry.mailing(me: Registry) -> Mailing {
+    Mailing { from: me.mail_from.clone(), url: me.mail_url.clone(), test_hooks: me.test_hooks }
+}
+
+/// What reads a person's connections (connections.rs, `keys::workos`): the
+/// catalog's providers, the deployment's WorkOS, and the platform's origin
+/// (a sign-in's callback). The cell's `Config`, the Computer's own
+/// (`Computer`) and the Registry's (`Registry`) each answer it, so one code
+/// serves every build and none carries another's settings.
+pub trait Connecting {
+    fn catalog(me: Self) -> view fragment.core.catalog.Catalog from { me };
+    fn workos(me: Self) -> WorkOsConfig fails { fragment.cell.error.CellError };
+    fn platform(me: Self) -> str;
+}
+
+impl Connecting for Config {
+    fn catalog(me: Config) -> view fragment.core.catalog.Catalog {
+        me.providers
+    }
+    fn workos(me: Config) -> WorkOsConfig fails { fragment.cell.error.CellError } {
+        Config.workos(me)?
+    }
+    fn platform(me: Config) -> str {
+        Config.platform(me)
+    }
+}
+
+impl Connecting for Computer {
+    fn catalog(me: Computer) -> view fragment.core.catalog.Catalog {
+        me.providers
+    }
+    fn workos(me: Computer) -> WorkOsConfig fails { fragment.cell.error.CellError } {
+        Computer.workos(me)?
+    }
+    fn platform(me: Computer) -> str {
+        me.platform_url.clone()
+    }
+}
+
+impl Connecting for Registry {
+    fn catalog(me: Registry) -> view fragment.core.catalog.Catalog {
+        me.providers
+    }
+    fn workos(me: Registry) -> WorkOsConfig fails { fragment.cell.error.CellError } {
+        Registry.workos(me)?
+    }
+    fn platform(me: Registry) -> str {
+        Registry.platform(me)
+    }
+}
+
+/// The deployment's mail settings, as mail.rs sends with them: its
+/// sender, the mail fake's address (dev and the e2e), and whether it has
+/// test levers (an e2e person's mail goes nowhere on a preview). Borrowed
+/// from the cell's `Config` or the Registry's own (`Registry`), so mail.rs
+/// is one code for both.
+pub struct Mailing {
+    pub from: Option<fragment.core.mail.Sender>,
+    pub url: Option<str>,
+    pub test_hooks: bool,
+}
+
+/// `FRAGMENT_HOST_SUFFIX`, without a leading dot, lower case: where
+/// fragments are served (a host name, or the isolate does not start).
+priv fn host_suffix(env: worker.Env) -> str needs { worker.Host } {
+    let host_suffix = var(env, "FRAGMENT_HOST_SUFFIX").map({ move s => std.text.ascii_lower_str(base.cut_start(s, ".")) }) ?? worker.broken("FRAGMENT_HOST_SUFFIX names where fragments are served")
+    expect(fragment.core.frames.is_origin("https://$host_suffix"), "FRAGMENT_HOST_SUFFIX is a host name")
+    host_suffix
+}
+
+/// `FRAGMENT_HOST_LABEL_SUFFIX`, lower case: a branch deployment's
+/// fragments share its zone with other branches'.
+/// `FRAGMENT_SUPPORT_URL`: where a person whose computer will not start
+/// gets help (`Computer::support_url`), read by each computer and by the
+/// router's list of them (`crate::computer::listed`).
+pub fn support_url(env: worker.Env) -> Option<str> needs { worker.Host } {
+    var(env, "FRAGMENT_SUPPORT_URL").map({ move u =>
+        expect(fragment.core.computer.notices.support_url_ok(u), "FRAGMENT_SUPPORT_URL is an https: page or a mailto: address, not ${base.quoted(u)}")
+        u
+    })
+}
+
+priv fn host_label_suffix(env: worker.Env) -> Option<str> needs { worker.Host } {
+    let host_label_suffix = var(env, "FRAGMENT_HOST_LABEL_SUFFIX").map({ move s => std.text.ascii_lower_str(s) })
+    expect(!(host_label_suffix is .Some(x) && !valid_label_suffix(x)), "FRAGMENT_HOST_LABEL_SUFFIX is `--` and a branch name (1-${fragment.proto.limits.BRANCH_MAX_BYTES} of a-z, 0-9 and single dashes inside)")
+    host_label_suffix
+}
+
+/// `FRAGMENT_PLATFORM_URL`: the platform's origin, named in frames'
+/// `frame-ancestors` and messages' targets (fragment_core::frames), so it
+/// is one exactly.
+priv fn platform_url(env: worker.Env) -> str needs { worker.Host } {
+    let platform_url = (var(env, "FRAGMENT_PLATFORM_URL").map({ move u => "${base.cut_end(u, "/")}" }) ?? std.Default.default())
+    expect(fragment.core.frames.is_origin(platform_url), "FRAGMENT_PLATFORM_URL (required) is an origin (scheme://host[:port], lower case, no path)")
+    platform_url
+}
+
+/// `FRAGMENT_INBOX_URL`: an origin, as the platform's is, or none.
+priv fn inbox_url(env: worker.Env) -> Option<str> needs { worker.Host } {
+    let url = "${base.cut_end(var(env, "FRAGMENT_INBOX_URL")?, "/")}"
+    expect(fragment.core.frames.is_origin(url), "FRAGMENT_INBOX_URL is an origin (scheme://host[:port], lower case, no path)")
+    .Some(url)
+}
+
+/// `FRAGMENT_EMBEDDED_BY`: an origin, as the platform's is, over https and
+/// another site than `platform`'s (`frames::embedder_refused`), or none.
+priv fn embedded_by(env: worker.Env, platform: str) -> Option<str> needs { worker.Host } {
+    let url = "${base.cut_end(var(env, "FRAGMENT_EMBEDDED_BY")?, "/")}"
+    expect(fragment.core.frames.is_origin(url), "FRAGMENT_EMBEDDED_BY is an origin (scheme://host[:port], lower case, no path)")
+    if fragment.core.frames.embedder_refused(url, platform) is .Some(why) {
+        worker.broken<()>("FRAGMENT_EMBEDDED_BY: $why")
+    }
+    .Some(url)
+}
+
+/// `FRAGMENT_CONNECTORS`: the connectors an owner may link; absent, the default.
+priv fn connectors(env: worker.Env) -> fragment.core.connectors.Policy needs { worker.Host } {
+    let v = var(env, "FRAGMENT_CONNECTORS") ?? return fragment.core.connectors.Policy.default()
+    fragment.core.connectors.Policy.parse(v) catch { e => worker.broken("FRAGMENT_CONNECTORS: $e") }
+}
+
+/// `FRAGMENT_MODELS`, against the core's default book.
+priv fn models(env: worker.Env, egress_local: bool) -> fragment.core.models.Models needs { worker.Host } {
+    (fragment.core.models.Models.parse(var(env, "FRAGMENT_MODELS"), fragment.core.price.book.PriceBook.defaults(), egress_local) catch { e => worker.broken("FRAGMENT_MODELS: $e") })
+}
+
+/// `FRAGMENT_PRICES`: what the deployment charges over list
+/// (`fragment_core::price::Prices`). Unset, the hosted platform's credits
+/// fee and margin; `list`, neither: a self-hosted box's, which crates/box
+/// sets and no deploy config names. Another value is a broken deploy.
+priv fn prices(env: worker.Env) -> fragment.core.price.book.Prices needs { worker.Host } {
+    (fragment.core.price.book.Prices.parse(var(env, "FRAGMENT_PRICES")) catch { e => worker.broken("$e") })
+}
+
+/// `FRAGMENT_PRICE_BOOK_VERSION`, 1 when unset.
+priv fn book_version(env: worker.Env) -> u32 needs { worker.Host } {
+    ((var(env, "FRAGMENT_PRICE_BOOK_VERSION").map({ move v => ((nums.read_i64(v) ?? worker.broken("FRAGMENT_PRICE_BOOK_VERSION is a whole number"))) })) ?? 1).to_u32()
+}
+
+/// Rust's `assert!` with its words, which the log of a broken deploy has.
+priv fn expect(kept: bool, why: str) needs { worker.Host } {
+    if !kept { worker.broken<()>(why) }
+}
+
+/// The deployment's code.storage (`CODESTORAGE_*`).
+priv fn codestorage(env: worker.Env) -> CodeStorageConfig needs { worker.Host } {
+    let org = (var(env, "CODESTORAGE_ORG") ?? worker.broken("CODESTORAGE_ORG names the deployment's code.storage org"))
+    let api =
+        (var(env, "CODESTORAGE_API_URL").map({ move a => "${base.cut_end(a, "/")}" }) ?? fragment.core.codestorage.default_api(org))
+    let repo_prefix = (var(env, "CODESTORAGE_REPO_PREFIX") ?? std.Default.default())
+    expect(repo_prefix.is_empty() || (repo_prefix.ends_with("--") && repo_prefix.len() <= 20 && base.bytes(repo_prefix).all({ b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-' })), "CODESTORAGE_REPO_PREFIX is a branch name and `--`")
+    CodeStorageConfig { org, api, repo_prefix }
+}
+
+/// The deployment's WorkOS, when its client is bound.
+priv fn workos(env: worker.Env) -> Option<WorkOsConfig> needs { worker.Host } {
+    base.then(fragment.cell.keys.bound(env, fragment.core.secrets_store.WORKOS_CLIENT), { => WorkOsConfig {
+        api: (var(env, "WORKOS_API_URL").map({ move u => "${base.cut_end(u, "/")}" }) ?? "https://api.workos.com"),
+        tokens: (fragment.core.held_connections.Custody.parse(var(env, "FRAGMENT_CONNECTION_TOKENS")) catch { e => worker.broken("$e") }),
+    } })
+}
+
+/// `workos`'s, or why sign-in can't be asked of it.
+priv fn configured_workos(workos: Option<WorkOsConfig>) -> WorkOsConfig fails { fragment.cell.error.CellError } {
+    (workos.clone() ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.HostFailed, "sign-in is not configured on this fleet (no ${fragment.core.secrets_store.WORKOS_CLIENT} binding)"))
+}
+
+/// The deployment's Stripe, when its key is bound.
+priv fn stripe(env: worker.Env) -> Option<StripeConfig> needs { worker.Host } {
+    base.then(fragment.cell.keys.bound(env, fragment.core.secrets_store.STRIPE_KEY), { => StripeConfig {
+        api: (var(env, "STRIPE_API_URL").map({ move u => "${base.cut_end(u, "/")}" }) ?? "https://api.stripe.com"),
+        portal: var(env, "FRAGMENT_STRIPE_PORTAL").filter({ p => !p.is_empty() }),
+        tax: match var(env, "FRAGMENT_STRIPE_TAX") {
+            .None | .Some("on") => true,
+            .Some("off") => false,
+            .Some(other) => worker.broken("FRAGMENT_STRIPE_TAX is on or off, not ${base.quoted(other)}"),
+        },
+    } })
+}
+
+/// `stripe`'s, when this deployment sells seats: else a 400 that says so.
+pub fn configured_stripe(stripe: Option<StripeConfig>) -> StripeConfig fails { fragment.cell.error.CellError } {
+    (stripe.clone() ?? fail fragment.cell.error.CellError.invalid("this deployment sells no seats (no ${fragment.core.secrets_store.STRIPE_KEY} binding): an operator comps them").because(fragment.proto.Reason.NotSold))
+}
+
+/// `FRAGMENT_MAIL_FROM`, the deployment's sender, or none.
+priv fn mail_from(env: worker.Env) -> Option<fragment.core.mail.Sender> needs { worker.Host } {
+    (try env.var("FRAGMENT_MAIL_FROM")).ok().map({ move f => (fragment.core.mail.Sender.parse(f.to_string()) catch { e => worker.broken("FRAGMENT_MAIL_FROM: $e") }) })
+}
+
+/// `FRAGMENT_MAIL_URL`: the mail fake's (dev and the e2e).
+priv fn mail_url(env: worker.Env) -> Option<str> needs { worker.Host } {
+    var(env, "FRAGMENT_MAIL_URL").map({ move u => "${base.cut_end(u, "/")}" })
+}
+
+/// Whether a fleet's levers reach the e2e's own things alone: a branch
+/// deployment's, when it has levers.
+priv fn levers_scoped(test_secret: Option<fragment.core.levers.TestSecret>, fleet: fragment.core.levers.Fleet) -> bool {
+    test_secret.is_some() && fleet == fragment.core.levers.Fleet.Branch
+}
+
+/// `FRAGMENT_TEST_SECRET`, as this fleet honours it: a local fleet's or a
+/// branch deployment's. One set on a deployment of its own, or one too
+/// short, is said in the log and honoured nowhere: the levers stay off,
+/// and nothing else is refused.
+priv fn test_secret(env: worker.Env, fleet: fragment.core.levers.Fleet) -> Option<fragment.core.levers.TestSecret> needs { worker.Host } {
+    let secret = (try env.secret("FRAGMENT_TEST_SECRET")).ok().map({ move s => "${s.to_string().trim()}" }).filter({ s => !s.is_empty() })
+    match (try fragment.core.levers.honoured(secret, fleet)) {
+        .Ok(secret) => secret,
+        .Err(why) => {
+            worker.console_error("${shape.text(js.obj([("event", js.text("levers.refused")), ("why", shape.of(why.message()))]))}")
+            .None
+        }
+    }
+}
+
+/// `FRAGMENT_DEPLOY_ID`, or `dev` where a fleet names none: a release's
+/// id (fragment_core::release::valid), or the isolate does not start.
+priv fn deploy_id(env: worker.Env) -> str needs { worker.Host } {
+    let id = (var(env, "FRAGMENT_DEPLOY_ID") ?? "dev")
+    expect(fragment.core.release.valid(id), "FRAGMENT_DEPLOY_ID is 1 to ${fragment.core.release.ID_MAX_BYTES} of letters, digits, `.`, `_` and `-`")
+    id
+}
+
+/// `FRAGMENT_DEPLOYED_AT`, or `None` where a fleet sets none: seconds as
+/// digits (fragment_core::release::deployed), or the isolate does not start.
+priv fn deployed_at(env: worker.Env) -> Option<u64> needs { worker.Host } {
+    let v = var(env, "FRAGMENT_DEPLOYED_AT")?
+    let at = fragment.core.release.deployed(v)
+    expect(at.is_some(), "FRAGMENT_DEPLOYED_AT is whole seconds since 1970, 1 to ${fragment.core.release.DEPLOYED_MAX_DIGITS} digits")
+    at
+}
+
+/// The isolate's settings, built from the first `env` it is handed and
+/// shared by every request, cell, and queue batch it runs after that.
+///
+/// A cache, so its contract. Source: the deployment's Worker variables.
+/// Invalidation: a deploy (or, in dev, a change to `.dev.vars`, which
+/// reloads) starts new isolates, and each builds its own. Stale reads:
+/// impossible, because a Worker version's variables are fixed for every
+/// isolate that runs it; `from_env` checks that on every call against
+/// `FRAGMENT_DEPLOY_ID`.
+/// The price book a release charges with: the core's defaults, at the
+/// deployment's `prices` (a self-hosted box's at list), each model slot's
+/// ceiling (an OpenRouter tier's: `Models::priced`), the configuration's
+/// operator keys' prices, and the higher of its version and the defaults'
+/// (decision 4: pricing lives there). One the core refuses (its checks are
+/// the deploy's too, so none should come) is said aloud, and the defaults
+/// at the deployment's `prices` charge instead: a billing problem never
+/// stops an agent (decision 62).
+priv fn configured_book(providers: fragment.core.catalog.Catalog, models: fragment.core.models.Models, version: u32, prices: fragment.core.price.book.Prices) -> fragment.core.price.book.PriceBook needs { worker.Host } {
+    let book = models.priced(prices.book(fragment.core.price.book.PriceBook.defaults()))
+    book.keys = providers.key_prices()
+    book.keys.append_cloned(models.cost_keys())
+    // the platform's own (a computer's disk writes), whatever its keys
+    book.keys.append_cloned(fragment.core.price.defaults.platform_keys())
+    book.version = std.num.max(book.version, version)
+    match (try book.validate()) {
+        .Ok(()) => book,
+        .Err(fault) => {
+            worker.console_error(shape.text(js.obj([
+                ("event", js.text("ledger.book-refused")),
+                ("version", shape.of(book.version)),
+                ("fault", shape.of(fault_word(fault))),
+            ])))
+            prices.book(fragment.core.price.book.PriceBook.defaults())
+        }
+    }
+}
+
+/// A fault as Rust's `{:?}` names it.
+priv fn fault_word(fault: fragment.core.price.book.BookFault) -> str {
+    match fault {
+        .Rate => "Rate",
+        .Price => "Price",
+        .Name => "Name",
+        .TooMany => "TooMany",
+    }
+}
+
+/// What one message of `kind`'s may carry, the one choice of it: a
+/// person's files pass the zone (`uploads`, which the deployment
+/// names); an agent's go from its computer, which no zone meets, and
+/// are at most a blob's. The upload route holds it, and the list says it.
+pub fn Config.uploads_for(me: Config, kind: fragment.proto.IdentityKind) -> fragment.proto.UploadLimits {
+    match kind {
+        .Person => me.uploads,
+        .Agent => fragment.proto.UploadLimits { upload_max_bytes: fragment.proto.limits.BLOB_MAX_BYTES, ..me.uploads },
+    }
+}
+
+/// The isolate's settings (`CONFIG`): built once, from `env`'s variables.
+pub fn Config.from_env(env: worker.Env) -> Config needs { worker.Host } {
+    let cfg = worker.local<Config>("fragment.cell.config.CONFIG", { => Config.build(env) }).get()
+    // one variable read, against the 19 a build takes: variables that
+    // changed under a running isolate would break the contract above
+    expect(deploy_id(env) == cfg.deploy_id, "a Worker variable changed under a running isolate")
+    cfg
+}
+
+priv fn Config.build(env: worker.Env) -> Config needs { worker.Host } {
+    // the settings the router shares with the Registry, built as its own are
+    let (Registry { test_hooks, levers_scoped, providers, workos, stripe, mail_from, mail_url, host_label_suffix, platform_url, preview_callbacks, .. }, test_secret) =
+        Registry.build(env)
+    let pinned_retry_s = var(env, "FRAGMENT_DELIVERY_RETRY_S").and_then({ move s => nums.read_u32(s) }).filter({ s => s >= 1 })
+    let host_suffix = host_suffix(env)
+    let egress_local = egress_local(env)
+    // its raw value, read whole by the core (`Allow::from_var`: absent or
+    // blank, none); the deploy checked it: one out of shape is a broken deploy
+    let egress_allow = {
+        let platform = ((try std.url.parse(platform_url)).ok().and_then({ move u => base.some_text(u.host).map({ move x => x.clone() }) }) ?? std.Default.default())
+        let raw = (try env.var("FRAGMENT_EGRESS_ALLOW")).ok().map({ move v => v.to_string() })
+        (fragment.core.egress.Allow.from_var(raw, platform, host_suffix) catch { e => worker.broken("FRAGMENT_EGRESS_ALLOW: $e") })
+    }
+    let models = models(env, egress_local)
+    let embedded_by = embedded_by(env, platform_url)
+    Config {
+        connectors: connectors(env),
+        doors: !(var(env, "FRAGMENT_DOORS") is .Some(v) && !(v != "off")),
+        codestorage: codestorage(env),
+        host_suffix,
+        host_label_suffix,
+        uploads: {
+            let upload_max_bytes = ((var(env, "FRAGMENT_UPLOAD_MAX_BYTES")
+                .map({ move v => (nums.read_u64(v).filter({ n => (n >= 1 && n <= fragment.proto.limits.BLOB_MAX_BYTES) }) ?? worker.broken("FRAGMENT_UPLOAD_MAX_BYTES is 1 to ${fragment.proto.limits.BLOB_MAX_BYTES} bytes, not ${base.quoted(v)}")) })) ?? fragment.proto.limits.UPLOAD_MAX_BYTES_DEFAULT)
+            fragment.proto.UploadLimits {
+                upload_max_bytes,
+                files_per_message: fragment.proto.limits.FILES_PER_MESSAGE,
+                store_part_bytes: .Some(std.num.min(upload_max_bytes, fragment.proto.limits.UPLOAD_MAX_BYTES_DEFAULT)),
+            }
+        },
+        poll_interval_ms: (var(env, "FRAGMENT_POLL_INTERVAL_S").and_then({ move s => nums.read_i64(s) }).filter({ s => s >= 1 }) ?? 300) * 1000,
+        egress_local,
+        platform_agents: (var(env, "FRAGMENT_PLATFORM_AGENTS") is .Some(v) && v == "on"),
+        private_homes: (var(env, "FRAGMENT_PRIVATE_HOMES").map({ move l => (fragment.core.private_home.parse_homes(l) catch { e => worker.broken("FRAGMENT_PRIVATE_HOMES: $e") }) }) ?? []),
+        home_of: var(env, "FRAGMENT_HOME_OF").map({ move h => (fragment.core.places.parse_home_of(h) catch { e => worker.broken("FRAGMENT_HOME_OF: $e") }) }),
+        shareable: (fragment.core.permit.Shareable.parse(var(env, "FRAGMENT_SHARING")) catch { e => worker.broken("$e") }),
+        egress_allow,
+        delivery_retry_s: (pinned_retry_s ?? 10),
+        delivery_retry_max_s: (pinned_retry_s ?? 3600),
+        workos,
+        observability: observability(env),
+        stripe,
+        platform_url,
+        preview_callbacks,
+        changelog_fragment: changelog_fragment(env),
+        inbox_url: inbox_url(env),
+        embedded_by,
+        default_plan: default_plan(env),
+        ai_gateway_id: ai_gateway_id(env),
+        ai_url: var(env, "FRAGMENT_AI_URL").map({ move u => "${base.cut_end(u, "/")}" }),
+        mail_from,
+        mail_url,
+        operators: var(env, "FRAGMENT_OPERATORS").map({ move l => try fragment.core.npub.parse_list(l) }),
+        // deploy checked both: a value that is not one is a broken deploy
+        migrations: var(env, "FRAGMENT_MIGRATIONS_MOVER").map({ move m => MigrationsConfig {
+            mover: (fragment.core.npub.parse(m) ?? worker.broken("FRAGMENT_MIGRATIONS_MOVER is an npub, not ${base.quoted(m)}")),
+            cutoff_ms: var(env, "FRAGMENT_MIGRATIONS_CUTOFF_MS").map({ move c => (nums.read_i64(c).filter({ c => c > 0 }) ?? worker.broken("FRAGMENT_MIGRATIONS_CUTOFF_MS is ms since the epoch, not ${base.quoted(c)}")) }),
+        }
+        }),
+        test_hooks,
+        levers_scoped,
+        test_secret,
+        deploy_id: deploy_id(env),
+        cli_version: var(env, "FRAGMENT_CLI_VERSION").filter({ v => fragment.core.release.cli_version(v).is_some() }),
+        deployed_at: deployed_at(env),
+        book: configured_book(providers, models, book_version(env), prices(env)),
+        providers,
+        models,
+        swap_upstream: var(env, "FRAGMENT_SWAP_UPSTREAM").map({ move u => "${base.cut_end(u, "/")}" }),
+    }
+}
+
+/// `AI_GATEWAY_ID`: the gateway every AI call goes through.
+priv fn ai_gateway_id(env: worker.Env) -> Option<str> needs { worker.Host } {
+    let id = var(env, "AI_GATEWAY_ID")?
+    expect(id != "default", "AI_GATEWAY_ID names the deployment's own gateway: `default` makes one that logs (spike S4)")
+    .Some(id)
+}
+
+/// The account and script whose logs a glance reads: none unless the
+/// deployment names both and may read them.
+priv fn observability(env: worker.Env) -> Option<ObservabilityConfig> needs { worker.Host } {
+    let account_id = var(env, "FRAGMENT_ACCOUNT_ID")?
+    if account_id.is_empty() || !fragment.cell.keys.bound(env, fragment.core.secrets_store.OBSERVABILITY_READ) {
+        return .None
+    }
+    let script = var(env, "FRAGMENT_WORKER_NAME")?
+    if !fragment.core.glance.valid_script(script) {
+        return .None
+    }
+    let api = match var(env, "CLOUDFLARE_API_URL") {
+        .Some(u) => "${base.cut_end(u, "/")}",
+        .None => "https://api.cloudflare.com/client/v4",
+    }
+    .Some(ObservabilityConfig { account_id, script, api })
+}
+
+/// The keys (64 hex) the deployment lists as its operators, for
+/// `permit::operator`: none when it lists none.
+pub fn Config.operators(me: Config) -> Vec<str> fails { fragment.cell.error.CellError } {
+    match me.operators {
+        .None => [],
+        .Some(.Err(e)) => fail fragment.cell.error.CellError.host("FRAGMENT_OPERATORS: $e"),
+        .Some(.Ok(listed)) => listed.clone(),
+    }
+}
+
+/// A branch deployment's mark on its fragments' labels (`--<branch>`),
+/// or nothing.
+pub fn Config.host_label_suffix(me: Config) -> str {
+    (me.host_label_suffix.clone() ?? "")
+}
+
+/// Stripe, when this deployment sells seats: else a 400 that says so.
+pub fn Config.stripe(me: Config) -> StripeConfig fails { fragment.cell.error.CellError } {
+    configured_stripe(me.stripe)?
+}
+
+/// The deployment as Stripe's metadata names it: its platform's origin.
+pub fn Config.stripe_deployment(me: Config) -> str {
+    me.platform_url.clone()
+}
+
+pub fn Config.workos(me: Config) -> WorkOsConfig fails { fragment.cell.error.CellError } {
+    configured_workos(me.workos)?
+}
+
+pub fn Config.connection_callback(me: Config, provider: str) -> fragment.core.connection_signin.Callback {
+    fragment.core.connection_signin.Callback.new(me.platform_url, provider, me.preview_callbacks.get_view(provider).map({ move x => x.clone() }))
+}
+
+/// The platform's origin (`FRAGMENT_PLATFORM_URL`).
+pub fn Config.platform(me: Config) -> str {
+    me.platform_url.clone()
+}
+
+/// Its mail settings, as mail.rs sends with them.
+pub fn Config.mailing(me: Config) -> Mailing {
+    Mailing { from: me.mail_from.clone(), url: me.mail_url.clone(), test_hooks: me.test_hooks }
+}
+
+/// The page a frame session shows in and speaks to, its `embedder`:
+/// the platform's own, or a private home this deployment lists (its
+/// key's mint names it: places.rs). None for any other: that session
+/// is no one's here. The router's serve path decides a frame's page by
+/// it, and a fragment's socket names it to its page (the hello's
+/// `platform`, the platform's own for every other session).
+pub fn Config.frame_page(me: Config, embedder: Option<str>) -> Option<str> {
+    embedder.clone().filter({ e => e == me.platform_url || fragment.core.places.listed(me.private_homes, e).is_some() }).map({ move x => x.clone() })
+}
+
+/// Where the platform's own pages show: its origin and its embedder's
+/// page (`embedded_by`), the pages every framing policy names.
+pub fn Config.shown(me: Config) -> fragment.core.frames.Shown {
+    fragment.core.frames.Shown.new(me.platform_url, me.embedded_by)
+}
+
+/// Where outside senders reach apps' inboxes, when not the platform's
+/// origin (`FRAGMENT_INBOX_URL`).
+pub fn Config.inbox(me: Config) -> Option<str> {
+    me.inbox_url.clone()
+}
+
+/// Whether `host` is the platform's own (`FRAGMENT_PLATFORM_URL`'s),
+/// which the router takes before any fragment's under the suffix.
+pub fn Config.is_platform_host(me: Config, host: str) -> bool {
+    ((try std.url.parse(me.platform_url)) is .Ok(u) && (base.some_text(u.host) is .Some(h) && std.text.eq_ignore_ascii_case(h, host)))
+}
+
+/// Whether `host` is the suffix's own: its name, or its `www` (with a
+/// branch's mark, as an address's host is: `www--<branch>`). Past
+/// `is_platform_host`, it is no one's: the platform is elsewhere, and
+/// the router sends it there. No address is one (`address_of_host`),
+/// and none may be claimed (`FragmentCell::claim_address`).
+pub fn Config.is_suffix(me: Config, host: str) -> bool {
+    std.text.eq_ignore_ascii_case(me.host_suffix, host) || (label_under(host, me.host_suffix) is .Some(label) && (try label.strip_suffix(me.host_label_suffix())).ok() == .Some("www"))
+}
+
+pub fn Config.codestorage(me: Config) -> view CodeStorageConfig from { me } {
+    me.codestorage
+}
+
+/// The fragment a hostname names, when it is `<name>.<suffix>` (a
+/// name is one DNS label, so the suffix's one wildcard certificate
+/// covers every fragment). This is the only way a host becomes a
+/// fragment: an exact single label under the suffix (with a branch's
+/// mark, its own).
+pub fn Config.fragment_of_host(me: Config, host: str) -> Option<str> {
+    let label = label_under(host, me.host_suffix)?
+    let name = match me.host_label_suffix {
+        .Some(branch) => (try label.strip_suffix(branch)).ok()?,
+        .None => label,
+    }
+    base.then(fragment.proto.valid_fragment_name(name), { => "$name" })
+}
+
+/// A claimed address's label, in this deployment alone. A lookup in
+/// the registry still has to prove it names a fragment.
+pub fn Config.address_of_host(me: Config, host: str) -> Option<str> {
+    if me.is_platform_host(host) || me.is_suffix(host) { return .None }
+    let label = label_under(host, me.host_suffix)?
+    let name = (try label.strip_suffix(me.host_label_suffix())).ok()?
+    base.then(fragment.core.address.valid(name, me.host_label_suffix()), { => "$name" })
+}
+
+pub fn Config.address_origin(me: Config, arrived: std.url.Url, label: str) -> str {
+    "${arrived.scheme}://$label${me.address_suffix(arrived)}"
+}
+
+pub fn Config.address_suffix(me: Config, arrived: std.url.Url) -> str {
+    let port = (arrived.port.map({ move p => ":$p" }) ?? std.Default.default())
+    "${me.host_label_suffix()}.${me.host_suffix}$port"
+}
+
+/// The computer a hostname names (`<24 hex>--computer.<suffix>`, a
+/// branch's mark before the dot): its own origin, where its ports are.
+pub fn Config.computer_of_host(me: Config, host: str) -> Option<str> {
+    let label = label_under(host, me.host_suffix)?
+    let label = match me.host_label_suffix {
+        .Some(branch) => "${(try label.strip_suffix(branch)).ok()?}",
+        .None => label,
+    }
+    fragment.proto.computer.computer_of_label(label)
+}
+
+/// The label a host has under the suffix (`x` of `x.<suffix>`), if it
+/// is one: such a host is a fragment's or no one's, never the platform's.
+pub fn Config.subdomain(me: Config, host: str) -> Option<str> {
+    label_under(host, me.host_suffix)
+}
+
+/// Where a fragment is served, given the URL a request arrived on (its
+/// scheme and port carry over).
+pub fn Config.canonical(me: Config, arrived: std.url.Url, name: str) -> str {
+    "${me.origin(arrived, name)}/"
+}
+
+/// A fragment's own origin as a visitor from outside reaches it, with
+/// no request to take a scheme and port from (card.rs: the renderer
+/// opens it): the platform's (`FRAGMENT_PLATFORM_URL`'s) scheme and port.
+pub fn Config.outside_origin(me: Config, name: str) -> str {
+    let arrived = base.sure((try std.url.parse(me.platform_url)), "FRAGMENT_PLATFORM_URL is an origin (checked as the isolate starts)")
+    me.origin(arrived, name)
+}
+
+/// A fragment's own origin, as a browser on its page names it in
+/// `Origin` (`scheme://host[:port]`).
+pub fn Config.origin(me: Config, arrived: std.url.Url, name: str) -> str {
+    // The router resolved this request's public address before making
+    // its Routed URL. Keep that real origin through sockets, auth,
+    // app fetches and relative links; never rewrite it to the default.
+    if base.some_text(arrived.host).and_then({ move host => me.address_of_host(host) }).is_some() {
+        return arrived.origin()
+    }
+    // A request that came by a host neither the platform's nor under
+    // the suffix (a box's loopback port, where its own CLI calls past
+    // the door in front of it) names links on the platform's scheme
+    // and port, which a device opens; it has none of its own to give.
+    let arrived = match base.some_text(arrived.host) {
+        .Some(host) if !me.is_platform_host(host) && me.subdomain(host).is_none() => {
+            base.sure((try std.url.parse(me.platform_url)), "FRAGMENT_PLATFORM_URL is an origin (checked as the isolate starts)")
+        }
+        _ => arrived,
+    }
+    let port = (arrived.port.map({ move p => ":$p" }) ?? std.Default.default())
+    let host = name
+    let branch = (me.host_label_suffix ?? "")
+    "${arrived.scheme}://$host$branch.${me.host_suffix}$port"
+}
+
+/// Resolved URL of the configured changelog fragment for a request arriving
+/// at `arrived`, or `None` when no changelog fragment is configured.
+pub fn Config.changelog_url(me: Config, arrived: std.url.Url) -> Option<str> {
+    me.changelog_fragment.clone().map({ move target => target.resolve({ name => me.origin(arrived, name) }) })
+}
+
+/// `FRAGMENT_PREVIEW_CALLBACKS`, optional: the shared callback URL of each
+/// connection a managed dev branch's deployer routes through one (FIN-1137).
+priv fn preview_callbacks(env: worker.Env) -> sorted.Map<str, str> needs { worker.Host } {
+    let v = var(env, "FRAGMENT_PREVIEW_CALLBACKS") ?? return sorted.Map.new()
+    fragment.cell.json_text(v) catch { _ => worker.broken("FRAGMENT_PREVIEW_CALLBACKS maps connection names to shared callback URLs") }
+}
+
+/// `FRAGMENT_CHANGELOG_FRAGMENT`, optional: a local fragment name or external `https://` URL.
+priv fn changelog_fragment(env: worker.Env) -> Option<fragment.core.notice.ChangelogTarget> needs { worker.Host } {
+    var(env, "FRAGMENT_CHANGELOG_FRAGMENT").map({ move c =>
+        (fragment.core.notice.ChangelogTarget.parse(c) ?? worker.broken("FRAGMENT_CHANGELOG_FRAGMENT is not a fragment name or https:// URL: ${base.quoted(c)}"))
+    })
+}
+
+/// `FRAGMENT_DEFAULT_PLAN`, `guest` when unset. Any other value is the
+/// deployment's mistake, found as its first isolate starts.
+priv fn default_plan(env: worker.Env) -> fragment.proto.ledger.Plan needs { worker.Host } {
+    match var(env, "FRAGMENT_DEFAULT_PLAN") {
+        .None | .Some("guest") => fragment.proto.ledger.Plan.Guest,
+        .Some("seat") => fragment.proto.ledger.Plan.Seat,
+        .Some("seat_always_on") => fragment.proto.ledger.Plan.SeatAlwaysOn,
+        .Some(other) => worker.broken("FRAGMENT_DEFAULT_PLAN is guest, seat or seat_always_on, not ${base.quoted(other)}"),
+    }
+}
+
+/// A branch's mark on its fragments' labels: `--` and its name (a branch
+/// `xtask deploy` makes), so `<name>--<branch>.<suffix>` stays one DNS
+/// label under the zone's one wildcard certificate (docs/cloudflare-v1.md,
+/// decision 20; a create past it is refused: `fragment_core::names`), and
+/// a computer's `<24 hex>--computer--<branch>` fits in one.
+priv fn valid_label_suffix(s: str) -> bool {
+    (try s.strip_prefix("--")).ok().map_or(false, { move x => fragment.proto.valid_branch(x) })
+}
+
+/// The label `host` has under `suffix` (`x` of `x.<suffix>`), if it is one.
+priv fn label_under(host: str, suffix: str) -> Option<str> {
+    let host = std.text.ascii_lower_str(host)
+    (try (try host.strip_suffix(suffix)).ok()?.strip_suffix(".")).ok().map({ move x => x.clone() })
+}

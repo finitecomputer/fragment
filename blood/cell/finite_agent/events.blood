@@ -1,0 +1,13 @@
+/// An agent's runtime object: what the runtime asks it (`impl DurableObject`
+/// in Rust).
+namespace fragment.cell.finite_agent.object
+
+/// The one place it hears its events (docs: `worker.serve`). Each event is
+/// an activation of its own, as each call of Rust's handlers is.
+pub fn FiniteAgentCell.on(me: FiniteAgentCell, move ev: worker.Event) -> worker.Answer needs { worker.Host } fails { base.Oops } {
+    match move ev {
+        .Fetch { req, env: _, ctx: _ } => .Response(me.fetch(req)?),
+        .Alarm { .. } => { let _rung = me.alarm()?; .Done }
+        _ => fail base.oops("an event an agent's runtime does not know"),
+    }
+}

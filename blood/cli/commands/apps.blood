@@ -1,0 +1,232 @@
+/// Fragments themselves: making, listing, sharing and removing them. Each command's flags and its help, which `clap` prints
+/// (`commands/all.blood` has the list), and what the CLI reads of them.
+namespace commands
+
+pub enum IconCmd {
+    Generate { name: str, hint: Option<str> },
+    Set { name: str, file: str },
+    Remove { name: str },
+}
+
+/// The command named, with what it was given.
+pub fn IconCmd.read(of: (str, clap.Matches)) -> IconCmd {
+    let (name, m) = of
+    match name {
+        "generate" => .Generate { name: m.text("name"), hint: m.maybe("hint") },
+        "set" => .Set { name: m.text("name"), file: m.text("file") },
+        "remove" => .Remove { name: m.text("name") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+pub enum MembersCmd {
+    List { name: str },
+    Add { name: str, who: str, role: str },
+    Role { name: str, who: str, role: str },
+    Rm { name: str, who: str },
+    Leave { name: str },
+}
+
+/// The command named, with what it was given.
+pub fn MembersCmd.read(of: (str, clap.Matches)) -> MembersCmd {
+    let (name, m) = of
+    match name {
+        "list" => .List { name: m.text("name") },
+        "add" => .Add { name: m.text("name"), who: m.text("who"), role: m.text("role") },
+        "role" => .Role { name: m.text("name"), who: m.text("who"), role: m.text("role") },
+        "rm" => .Rm { name: m.text("name"), who: m.text("who") },
+        "leave" => .Leave { name: m.text("name") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+pub enum InviteCmd {
+    List { name: str },
+    Revoke { name: str, email: str },
+}
+
+/// The command named, with what it was given.
+pub fn InviteCmd.read(of: (str, clap.Matches)) -> InviteCmd {
+    let (name, m) = of
+    match name {
+        "list" => .List { name: m.text("name") },
+        "revoke" => .Revoke { name: m.text("name"), email: m.text("email") },
+        _ => base.broken("a command nobody made: $name"),
+    }
+}
+
+fn create() -> clap.Command {
+    clap.command("create", "Create a fragment (empty, or from one of the platform's templates)")
+        .arg(clap.word("name", ""))
+        .arg(clap.value("visibility", "VISIBILITY", "public | link (default) | members"))
+        .arg(clap.value("template", "TEMPLATE", "Start from one of the platform's templates (the host refuses any other, naming them; `fragment guide` says what each is): a blessed one runs the platform's current release, the others are copied in as its first commit"))
+        .arg(clap.value("title", "TITLE", "Its title, over its template's").with(["template"]))
+        .arg(clap.flag("show-tokens", "Show the share link and the webhook URL (they are credentials: `fragment open` shows the links later)"))
+}
+
+fn list() -> clap.Command {
+    clap.command("list", "List fragments you have a role on")
+}
+
+fn access() -> clap.Command {
+    clap.command("access", "Who has access to each fragment you own: who can open it, who is in (by email, with their role), and the invites waiting")
+}
+
+fn status() -> clap.Command {
+    clap.command("status", "Status of a fragment (pins, urls, tokens, counts)")
+        .arg(clap.word("name", ""))
+}
+
+fn events() -> clap.Command {
+    clap.command("events", "Read the event log (--since is an event ID cursor; --tail shows the last N)")
+        .arg(clap.word("name", ""))
+        .arg(clap.value("since", "SINCE", "Show events after this event ID").read_as(.U64).or("0").not_with(["tail"]))
+        .arg(clap.value("tail", "TAIL", "Show only the newest N events (at most 500)").read_as(.U64))
+}
+
+fn manifest() -> clap.Command {
+    clap.command("manifest", "Print the manifest")
+        .arg(clap.word("name", ""))
+}
+
+fn rename() -> clap.Command {
+    clap.command("rename", "Change a fragment's display name and deploy it (its address stays put)")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("title", ""))
+}
+
+fn icon() -> clap.Command {
+    clap.command("icon", "Generate, upload or remove an app's icon (optional; never part of create/deploy)")
+        .sub(icon_generate())
+        .sub(icon_set())
+        .sub(icon_remove())
+}
+
+fn icon_generate() -> clap.Command {
+    clap.command("generate", "Generate and set the best candidate; slow, so run as a background terminal task after publishing")
+        .arg(clap.word("name", ""))
+        .arg(clap.value("hint", "HINT", "One concrete subject (at most 200 characters)"))
+}
+
+fn icon_set() -> clap.Command {
+    clap.command("set", "Use an image file as the icon (the platform fits and cuts it out)")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("file", "").path())
+}
+
+fn icon_remove() -> clap.Command {
+    clap.command("remove", "Remove the icon and restore the default (its template's, or the glyph)")
+        .arg(clap.word("name", ""))
+}
+
+fn preview() -> clap.Command {
+    clap.command("preview", "Request a fresh preview screenshot; returns while the browser works")
+        .arg(clap.word("name", ""))
+}
+
+fn address() -> clap.Command {
+    clap.command("address", "Show an app's public address, or claim one (first come, stays with this app)")
+        .arg(clap.word("name", ""))
+        .arg(clap.maybe_word("label", ""))
+}
+
+fn rm() -> clap.Command {
+    clap.command("rm", "Delete a fragment you own, for everyone in it: its pages, data and files go, and its name is free. At a terminal it asks you to type its name first, unless --yes")
+        .arg(clap.word("name", ""))
+        .arg(clap.flag("yes", "Delete without asking (only a terminal asks)"))
+}
+
+fn archive() -> clap.Command {
+    clap.command("archive", "Archive a fragment in your own lists (for you alone: no one else's change); `fragment unarchive` brings it back")
+        .arg(clap.word("name", ""))
+}
+
+fn unarchive() -> clap.Command {
+    clap.command("unarchive", "Bring a fragment you archived back into your lists")
+        .arg(clap.word("name", ""))
+}
+
+fn visibility() -> clap.Command {
+    clap.command("visibility", "Show or set who can see a fragment: public | link | members (where nothing is shared beyond its members, a private home's, members alone)")
+        .arg(clap.word("name", ""))
+        .arg(clap.maybe_word("value", ""))
+}
+
+fn members() -> clap.Command {
+    clap.command("members", "A fragment's members: list, add, remove, or leave")
+        .sub(members_list())
+        .sub(members_add())
+        .sub(members_role())
+        .sub(members_rm())
+        .sub(members_leave())
+}
+
+fn members_list() -> clap.Command {
+    clap.command("list", "List members and their roles")
+        .arg(clap.word("name", ""))
+}
+
+fn members_add() -> clap.Command {
+    clap.command("add", "Add a member (the owner, or their agent for them): a person and their agents, by email; or one of its owner's own agents, by npub, at once. An email is mailed an invite, and its person (and their agents) are in once they accept it, signed in as it (`invite list` shows it waiting). Anyone else by npub is refused: invite them by email. Someone in already is refused: `members role` changes a role")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("who", "an email, or an identity or key (an npub, or 64 hex)"))
+        .arg(clap.value("role", "ROLE", "viewer | editor").or("viewer"))
+}
+
+fn members_role() -> clap.Command {
+    clap.command("role", "Change a member's role (the owner, or their agent for them): an email, or an npub")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("who", ""))
+        .arg(clap.word("role", "viewer | editor"))
+}
+
+fn members_rm() -> clap.Command {
+    clap.command("rm", "Remove a member (the owner, or their agent for them): an email, or an npub")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("who", ""))
+}
+
+fn members_leave() -> clap.Command {
+    clap.command("leave", "Leave a fragment you are a member of")
+        .arg(clap.word("name", ""))
+}
+
+fn invite() -> clap.Command {
+    clap.command("invite", "Invites waiting on an email (`members add` makes them)")
+        .sub(invite_list())
+        .sub(invite_revoke())
+}
+
+fn invite_list() -> clap.Command {
+    clap.command("list", "List the invites waiting (the owner, or their agent for them)")
+        .arg(clap.word("name", ""))
+}
+
+fn invite_revoke() -> clap.Command {
+    clap.command("revoke", "Revoke the invite waiting on an email (the owner, or their agent for them)")
+        .arg(clap.word("name", ""))
+        .arg(clap.word("email", ""))
+}
+
+fn open() -> clap.Command {
+    clap.command("open", "Print the canonical and inbox URLs")
+        .arg(clap.word("name", ""))
+}
+
+fn mcp() -> clap.Command {
+    clap.command("mcp", "Serve tools to an MCP client (Claude Code, Codex) over stdio: a fragment's described operations, its queries and with --write its mutations and jobs too; or, naming none, every fragment you reach (list, describe, query, read, search, and with --write call an operation that changes one, or make one from a template). `claude mcp add fragment -- fragment mcp`")
+        .arg(clap.maybe_word("name", "The fragment whose operations are the tools; none: every fragment you reach"))
+        .arg(clap.flag("write", "Serve what changes state too: a fragment's mutations and jobs, or making a fragment; without it, reads alone"))
+}
+
+fn search() -> clap.Command {
+    clap.command("search", "Search fragments' own indexes by their words and their meaning, as one (a reader's, in each): each result a section of one of their sources, best first, named by its fragment, with a snippet. `--json` also says how each fragment answered")
+        .arg(clap.word("query", "What to find, in words"))
+        .arg(clap.value("in", "FRAGMENTS", "The fragments to search (`--in parent,research,delivery`; one is `--in notes`)").fills("fragments").repeats().by_comma().not_with(["all"]).needed_without(["all"]))
+        .arg(clap.flag("all", "Your brains and your Session Archive (not the ones you archived), 32 at most, by name"))
+        .arg(clap.value("limit", "LIMIT", "How many results, at most (1 to 50; 10 unnamed)").read_as(.Usize))
+        .arg(clap.value("mode", "MODE", "By words and meaning (the default), words alone, or meaning alone").one_of(["hybrid", "lexical", "semantic"]))
+        .arg(clap.value("field", "NAME=VALUE", "Only sources with this field (`--field kind=chat`); each named is required").fills("fields").repeats())
+        .arg(clap.value("after", "AFTER", "Only sections at or after this time (RFC 3339)"))
+        .arg(clap.value("before", "BEFORE", "Only sections before this time"))
+}

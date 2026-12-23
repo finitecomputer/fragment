@@ -1,0 +1,164 @@
+/// Integers modulo secp256k1's order n, in four limbs, always under n.
+/// UNAUDITED: see package.blood. Nothing here branches on a value or looks
+/// one up in a table, but for `split` and `wnaf`, which take public ones.
+namespace fragment.secp
+
+priv const N: [u64; 4] = [0xBFD25E8CD0364141, 0xBAAEDCE6AF48A03B, 0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFF]
+
+/// 2^256 - n.
+priv const N_FOLD: [u64; 3] = [0x402DA1732FC9BEBF, 0x4551231950B75FC4, 1]
+
+/// a - n, and 1 when a was under n.
+@inline(always)
+priv fn less_n(a: [u64; 4]) -> ([u64; 4], u64) {
+    let (d0, w) = sbb(a[0], N[0], 0)
+    let (d1, w) = sbb(a[1], N[1], w)
+    let (d2, w) = sbb(a[2], N[2], w)
+    let (d3, w) = sbb(a[3], N[3], w)
+    ([d0, d1, d2, d3], w)
+}
+
+/// a + carry * 2^256, under 2n, brought under n.
+@inline(always)
+priv fn n_once(a: [u64; 4], carry: u64) -> [u64; 4] {
+    let (d, under) = less_n(a)
+    pick(carry | (under ^ 1), d, a)
+}
+
+/// 1 when a is from 1 to n - 1, else 0.
+priv fn n_in_range(a: [u64; 4]) -> u64 {
+    let (_, under) = less_n(a)
+    under & (std.crypto.ct_is_zero_u64(a[0] | a[1] | a[2] | a[3]) ^ 1)
+}
+
+priv fn n_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (s0, c) = adc(a[0], b[0], 0)
+    let (s1, c) = adc(a[1], b[1], c)
+    let (s2, c) = adc(a[2], b[2], c)
+    let (s3, c) = adc(a[3], b[3], c)
+    n_once([s0, s1, s2, s3], c)
+}
+
+/// n - a, and zero for zero.
+priv fn n_neg(a: [u64; 4]) -> [u64; 4] {
+    let (d0, w) = sbb(N[0], a[0], 0)
+    let (d1, w) = sbb(N[1], a[1], w)
+    let (d2, w) = sbb(N[2], a[2], w)
+    let (d3, _) = sbb(N[3], a[3], w)
+    pick(std.crypto.ct_is_zero_u64(a[0] | a[1] | a[2] | a[3]), [0; 4], [d0, d1, d2, d3])
+}
+
+/// acc += a * b * 2^(64 at), carried to the end each time.
+@inline @overflow(wrap)
+priv fn add_product(mut acc: [u64; 8], a: [u64], at: u64, b: u64) requires at + a.len <= 8 {
+    let carry: u64 = 0
+    for i in 0..a.len {
+        let w = a[i].mul_wide(b)
+        let (lo, c) = adc(acc[at + i], w.lo, 0)
+        let (lo, k) = adc(lo, carry, 0)
+        acc[at + i] = lo
+        // a * b + two words fits in two words
+        carry = w.hi + c + k
+    }
+    for i in at + a.len..8 {
+        let (lo, c) = adc(acc[i], carry, 0)
+        acc[i] = lo
+        carry = c
+    }
+}
+
+/// A 512-bit value modulo n, by folding its high half three times: after
+/// the first fold it is under 2^386, after the second under 2^259, after
+/// the third under 2^256 + 2^132.
+priv fn n_reduce(wide: [u64; 8]) -> [u64; 4] {
+    let v = wide
+    for _ in 0..3 {
+        let next: [u64; 8] = [v[0], v[1], v[2], v[3], 0, 0, 0, 0]
+        for i in 0..4 { add_product(mut next, N_FOLD, i, v[4 + i]) }
+        v = next
+    }
+    n_once(n_once([v[0], v[1], v[2], v[3]], v[4]), 0)
+}
+
+priv fn mul_wide4(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
+    let wide: [u64; 8] = [0; 8]
+    for i in 0..4 { add_product(mut wide, a, i, b[i]) }
+    wide
+}
+
+priv fn n_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] { n_reduce(mul_wide4(a, b)) }
+
+/// Half of a public scalar: its size, under 2^128, and whether it is minus
+/// that.
+@derive(Copy)
+priv struct Half { size: [u64; 4], minus: bool }
+
+/// The endomorphism (x, y) -> (BETA x, y) is multiplication by this, a cube
+/// root of one modulo n; and minus it.
+priv const LAMBDA: [u64; 4] = [0xdf02967c1b23bd72, 0x122e22ea20816678, 0xa5261c028812645a, 0x5363ad4cc05c30e0]
+priv const MINUS_LAMBDA: [u64; 4] = [0xe0cfc810b51283cf, 0xa880b9fc8ec739c2, 0x5ad9e3fd77ed9ba4, 0xac9c52b33fa3cf1f]
+/// The short basis (a1, b1), (a2, b2) of the pairs with a + b LAMBDA = 0,
+/// as libsecp256k1 has it: -b1, -b2, and 2^384 b2 / n and 2^384 -b1 / n to
+/// the nearest.
+priv const MINUS_B1: [u64; 4] = [0x6f547fa90abfe4c3, 0xe4437ed6010e8828, 0, 0]
+priv const MINUS_B2: [u64; 4] = [0xd765cda83db1562c, 0x8a280ac50774346d, 0xfffffffffffffffe, 0xffffffffffffffff]
+priv const G1: [u64; 4] = [0xe893209a45dbb031, 0x3daa8a1471e8ca7f, 0xe86c90e49284eb15, 0x3086d221a7d46bcd]
+priv const G2: [u64; 4] = [0x1571b4ae8ac47f71, 0x221208ac9df506c6, 0x6f547fa90abfe4c4, 0xe4437ed6010e8828]
+
+/// k * g / 2^384 to the nearest.
+priv fn n_mul_shift(k: [u64; 4], g: [u64; 4]) -> [u64; 4] {
+    let w = mul_wide4(k, g)
+    let (lo, c) = adc(w[6], w[5] >> 63, 0)
+    [lo, w[7] + c, 0, 0]
+}
+
+/// a public k as r1 + r2 LAMBDA, both under 2^128 in size.
+priv fn split(k: [u64; 4]) -> (Half, Half) {
+    let c1 = n_mul(n_mul_shift(k, G1), MINUS_B1)
+    let c2 = n_mul(n_mul_shift(k, G2), MINUS_B2)
+    let r2 = n_add(c1, c2)
+    (half(n_add(k, n_mul(r2, MINUS_LAMBDA))), half(r2))
+}
+
+priv fn half(r: [u64; 4]) -> Half {
+    let minus = r[3] != 0
+    let size = if minus { n_neg(r) } else { r }
+    assert size[2] == 0 && size[3] == 0
+    Half { size, minus }
+}
+
+/// The signed odd digits of a public k under 2^128 + 2^64, none past
+/// 2^(w-1), and between two that are not zero at least w - 1 zeros; and how
+/// many digits there are.
+@overflow(wrap)
+priv fn wnaf(low: u64, high: u64, w: u64, mut out: [i8; 130]) -> u64 requires w >= 2 && w <= 8 {
+    let k0 = low; let k1 = high; let k2: u64 = 0
+    let i: u64 = 0
+    while k0 | k1 | k2 != 0 {
+        if k0 & 1 == 0 {
+            // zeros are what the array holds already
+            let zeros = if k0 == 0 { 63u64 } else { k0.trailing_zeros() }
+            k0 = k0 >> zeros | k1 << 64 - zeros
+            k1 = k1 >> zeros | k2 << 64 - zeros
+            k2 = k2 >> zeros
+            i += zeros
+            continue
+        }
+        let digit = k0 & (1u64 << w) - 1
+        k0 -= digit
+        if digit >= 1u64 << w - 1 {
+            // digit - 2^w here, and 2^w more to come
+            let (n0, c) = adc(k0, 1u64 << w, 0)
+            let (n1, c) = adc(k1, 0, c)
+            k0 = n0; k1 = n1; k2 += c
+            out[i] = (digit.to_i64() - (1u64 << w).to_i64()).to_i8()
+        } else {
+            out[i] = digit.to_i8()
+        }
+        i += 1
+        k0 = k0 >> 1 | k1 << 63
+        k1 = k1 >> 1 | k2 << 63
+        k2 = k2 >> 1
+    }
+    i
+}

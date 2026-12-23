@@ -1,0 +1,86 @@
+/// The live socket's bounds (cell/src/live.rs), as pure logic: the
+/// queries one principal may run over its sockets, and how often a socket
+/// may change its presence.
+namespace fragment.core.live
+
+/// Why a socket's query was not run.
+@derive(Copy, Eq)
+pub enum QueryRefused {
+    /// A query with this id is running on the socket: one at a time each.
+    InFlight,
+    /// The principal ran `LIVE_QUERIES_MAX` queries since the fragment
+    /// last changed, or has that many running.
+    Spent,
+}
+
+/// One principal's queries over its live sockets. A page re-runs its live
+/// views after changes, so a principal may run `limits::LIVE_QUERIES_MAX`
+/// queries between two changes to the fragment (a page with that many
+/// views never runs out; one asking again and again between changes
+/// does), no more than that many at once, and one at a time for each id
+/// (the caller names a run by its socket and the page's id, so two tabs'
+/// ids never collide). Its sockets share it: a socket opened again gets
+/// no fresh budget. Queries over sockets are outside the public call
+/// budget (opening a socket at the public role is one call of it): this
+/// is their bound.
+@derive(Default)
+pub struct QueryBudget {
+    /// The fragment's change count when the budget was last refilled.
+    priv change: u64,
+    priv used: u32,
+    priv running: sorted.Set<str>,
+}
+
+/// Admits a run of query `id` when the fragment has had `change` changes.
+pub fn QueryBudget.admit(mut me: QueryBudget, id: str, change: u64) fails { QueryRefused } {
+    assert change >= me.change // a fragment's change count only grows
+    if change > me.change {
+        me.change = change
+        me.used = 0
+    }
+    if me.running.contains(id) {
+        fail QueryRefused.InFlight
+    }
+    if me.used >= fragment.proto.limits.LIVE_QUERIES_MAX || me.running.len() >= fragment.proto.limits.LIVE_QUERIES_MAX.to_u64() {
+        fail QueryRefused.Spent
+    }
+    me.used += 1
+    me.running.insert("$id")
+    assert me.running.len() <= fragment.proto.limits.LIVE_QUERIES_MAX.to_u64() // a principal runs at most LIVE_QUERIES_MAX queries at once
+
+}
+
+/// A run of query `id` finished; answers whether it was running.
+pub fn QueryBudget.done(mut me: QueryBudget, id: str) -> bool {
+    me.running.remove(id)
+}
+
+/// Whether no query is running on the socket.
+pub fn QueryBudget.idle(me: QueryBudget) -> bool {
+    me.running.is_empty()
+}
+
+/// The steady gap between one socket's presence changes.
+pub const PRESENCE_EVERY_MS: i64 = 1000 / fragment.proto.limits.PRESENCE_PER_S
+// a whole number of milliseconds between presence changes
+priv const HOLDS_1: () = { assert 1000 % fragment.proto.limits.PRESENCE_PER_S == 0 }
+// a socket may always make one change
+priv const HOLDS_2: () = { assert fragment.proto.limits.PRESENCE_BURST >= 1 }
+
+/// Whether a socket's presence change now is let through: at most
+/// `PRESENCE_PER_S` a second, after a burst of `PRESENCE_BURST` (frames
+/// bunch up on their way, and a page's library already keeps under the
+/// pace). A generic cell rate algorithm: `due_ms` is when the socket's
+/// next change is due at the steady pace (0 before its first). Answers
+/// the next `due_ms` when the change goes through, `None` when it is
+/// dropped (and then `due_ms` stands).
+pub fn presence_admit(due_ms: i64, now_ms: i64) -> Option<i64> {
+    let due = std.num.max(due_ms, now_ms)
+    if due - now_ms > (fragment.proto.limits.PRESENCE_BURST - 1) * PRESENCE_EVERY_MS {
+        return .None
+    }
+    let next = due + PRESENCE_EVERY_MS
+    assert next > now_ms // the next change is due after this one
+    .Some(next)
+}
+

@@ -1,0 +1,434 @@
+/// `fragment mcp [<fragment>] [--write]`: fragment's tools as an MCP
+/// server's, over stdio (cli/GUIDE.md, "Your operations as tools";
+/// docs/api.md, "Operations as MCP tools"). JSON-RPC 2.0, one message a
+/// line each way, its envelope `fragment_core::mcp`. Stdout carries the
+/// protocol's messages and nothing else: a failure to start goes to
+/// stderr (main.rs).
+///
+/// Named, a fragment's described operations are its tools. Which they
+/// are, and what each is, is `fragment_core::tools` (the one mapping): a
+/// described query the caller's role may call always, and a mutation or a
+/// job only with `--write`, since they change state. A call's arguments
+/// are the operation's input, flat: each call is
+/// `POST /api/f/<fragment>/ops/<op>` with a fresh id, through the CLI's
+/// own client, so this machine's key signs it, or inside a computer the
+/// computer's egress signs it as the agent (`FRAGMENT_AS_AGENT`). A call
+/// the platform refuses is the tool's error, carrying the platform's own
+/// error (its `ErrorBody`: code, status and message).
+///
+/// Beside its operations, a reader (a viewer up) has one tool more:
+/// `fragment-search`, fragments' indexes searched as one, this fragment's
+/// unless its `in` names others (docs/api.md, "Search across fragments").
+/// Everyone has `fragment-quote`: what a planned job would cost the
+/// caller's payer, and what they have left (docs/api.md, Ledger). Their
+/// arguments are those routes' questions.
+///
+/// Unnamed, every fragment the caller may reach, through the platform's
+/// tools (`fragment_core::tools::agent`, which the platform's agent
+/// offers read-only too): list, describe, query, read, search and quote,
+/// and with `--write` an operation that changes a fragment and a fragment
+/// made from a template. Each call is the platform's API asked as this
+/// machine's key, as the mapping says (`Call::ask`, `then`, `said`).
+namespace fragment.cli.mcp
+
+/// One message, at most: an operation's input is at most 256 KiB
+/// (`limits::INPUT_MAX_BYTES`), and the rest of a call is small. A longer
+/// line is read to its end and refused, and the session goes on.
+pub const MESSAGE_MAX_BYTES: u64 = 1024 * 1024
+
+/// A server's answers to the requests it serves, whichever it is.
+priv enum Handler {
+    One(Server),
+    All(Platform),
+}
+
+priv fn Handler.request(mut me: Handler, method: str, params: std.json.Value) -> std.json.Value needs { fcli.All } fails { fragment.core.mcp.RpcError } {
+    match me {
+        .One(held) => {
+            // (a match binds a copy: what it read of its fragment is put back)
+            let server = held.clone()
+            let answer = try server.request(method, params)
+            me = Handler.One(server)
+            answer?
+        }
+        .All(platform) => platform.request(method, params)?,
+    }
+}
+
+/// Why `op` is no tool of this server, in words the caller can act on.
+priv fn why(not: fragment.core.tools.NotTool, op: str, role: fragment.proto.Role) -> str {
+    match not {
+        .Undescribed => "$op is no tool: an operation is one when its fragment.json entry has a description",
+        .Writes => "$op changes state, and this server only reads: start it with --write (`fragment mcp <fragment> --write`) to call it",
+        .Role(needs) => "$op needs the ${needs.as_str()} role, and you are a ${role.as_str()} here",
+        .NotObject => "$op is no tool: its input is not an object, and a tool's arguments are one",
+    }
+}
+
+/// An operation's answer as a tool's result: its result as JSON text, and
+/// structured too when it is an object (MCP's structured content is one).
+priv fn called(result: std.json.Value) -> std.json.Value {
+    let text = std.json.encode(result)
+    let answer = js.obj([("content", js.list([js.obj([("type", js.text("text")), ("text", js.text(text))])])), ("isError", js.yes(false))])
+    if result is .Object { .. } {
+        js.put(mut answer, "structuredContent", result.clone())
+    }
+    answer
+}
+
+/// A call that did not run, or that the fragment refused, as a tool's
+/// error the model can act on: its error (`Failed`) and the operation id
+/// (`fragment call … --id <id>` replays it, and never runs it twice).
+priv fn refused(f: Failed, id: str) -> std.json.Value {
+    let replay = match f.code {
+        "outcome_unknown" => " It may have run: `fragment call` it with --id $id to find out, which never runs it twice.",
+        _ => "",
+    }
+    let text = "${f.code}: ${f.message} (operation id $id).$replay"
+    js.obj([
+        ("content", js.list([js.obj([("type", js.text("text")), ("text", js.text(text))])])),
+        ("structuredContent", js.obj([("error", f.json()), ("id", js.text(id))])),
+        ("isError", js.yes(true)),
+    ])
+}
+
+/// `{code, status?, message}`.
+priv fn Failed.json(me: Failed) -> std.json.Value {
+    let error = js.obj([("code", js.of(me.code)), ("message", js.of(me.message))])
+    if me.status is .Some(status) {
+        js.put(mut error, "status", js.of(status))
+    }
+    error
+}
+
+/// What a request that did not succeed carries: an error code, the answer's
+/// status when one came, and why.
+priv struct Failed {
+    code: str,
+    status: Option<u16>,
+    message: str,
+}
+
+/// An error the CLI makes: its own code, and no status.
+priv fn failed(code: fragment.cli.api.Code, message: str) -> Failed {
+    Failed { code: code.as_str(), status: .None, message: message.clone() }
+}
+
+/// A failure as a tool's error the model can act on.
+priv fn failure(f: Failed) -> std.json.Value {
+    js.obj([
+        ("content", js.list([js.obj([("type", js.text("text")), ("text", js.text("${f.code}: ${f.message}"))])])),
+        ("structuredContent", js.obj([("error", f.json())])),
+        ("isError", js.yes(true)),
+    ])
+}
+
+/// A request's answer, or what it failed with: the platform's own error
+/// (its `ErrorBody`) when it refused, else the CLI's code (an answer that is
+/// not the platform's names its status's; no answer, `unavailable` or
+/// `outcome_unknown`; a bare label that names nothing, `not_found`).
+priv fn answered(answer: Result<fragment.cli.api.Resp, fcli.Error>) -> Vec<u8> fails { Failed } {
+    match answer {
+        .Ok(r) => {
+            if r.ok() {
+                return r.body.clone()
+            }
+            let body = js.decode_bytes<fragment.proto.ErrorBody>(r.body) catch { _ => fail Failed { code: fragment.cli.api.Code.of_status(r.status).as_str(), status: .Some(r.status), message: "the answer is not the platform's" } }
+            let code = js.of(body.error)
+            fail Failed { code: base.must(code.as_str(), "an error code serializes as a string"), status: .Some(r.status), message: body.message }
+        }
+        .Err(e) => {
+            let code = if e.coded is .Some(c) { c.code } else { fragment.cli.api.Code.ServerError }
+            fail failed(code, e.whole())
+        }
+    }
+}
+
+/// The server of one fragment: the fragment it serves, and what it last
+/// read of it.
+priv struct Server {
+    client: fragment.cli.api.Client,
+    /// As the command named it (a bare label resolves at each request).
+    fragment: str,
+    write: bool,
+    operations: sorted.Map<str, fragment.proto.OpDecl>,
+    role: fragment.proto.Role,
+}
+
+/// The server of the platform's tools: every fragment the caller reaches.
+priv struct Platform {
+    client: fragment.cli.api.Client,
+    write: bool,
+}
+
+/// Serves `of`'s tools (a fragment's), or with none the platform's, to the client
+/// on stdin and stdout until the client closes stdin.
+pub fn serve(client: fragment.cli.api.Client, of: Option<str>, write: bool) needs { fcli.All } fails { fcli.Error } {
+    let server = match of {
+        .Some(named) => Handler.One(Server { client: client.clone(), fragment: named.clone(), write, operations: sorted.Map.new(), role: fragment.proto.Role.Public }),
+        .None => Handler.All(Platform { client: client.clone(), write }),
+    }
+    lines(mut server)?
+}
+
+/// One message a line, until the client closes its end.
+priv fn lines(mut server: Handler) needs { fcli.All } fails { fcli.Error } {
+    let input = Input { kept: [], at: 0 }
+    let line: Vec<u8> = []
+    loop {
+        let answer: Option<std.json.Value> = match read_line(mut input, mut line)? {
+            .End => return,
+            .TooLong => .Some(fragment.core.mcp.failure(std.json.Value.Null, fragment.core.mcp.RpcError.new(fragment.core.mcp.INVALID_REQUEST, "a message is at most $MESSAGE_MAX_BYTES bytes"))),
+            .Text => if is_blank(line) { .None } else { answer_of(mut server, line) },
+        }
+        if answer is .Some(answer) {
+            let text = js.bytes_of(answer)
+            assert !text.contains('\n') // a message is one line
+            text.push('\n')
+            fcli.print_bytes(text)?
+        }
+    }
+}
+
+priv fn is_blank(line: [u8]) -> bool {
+    line.all({ b => b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 })
+}
+
+/// What one message is answered with, if with anything.
+priv fn answer_of(mut server: Handler, line: [u8]) -> Option<std.json.Value> needs { fcli.All } {
+    let message = js.parse_bytes(line) catch { e => return .Some(fragment.core.mcp.failure(std.json.Value.Null, fragment.core.mcp.RpcError.new(fragment.core.mcp.PARSE_ERROR, "not JSON: ${js.says(e)}"))) }
+    match fragment.core.mcp.read(message) {
+        .Request { id, method, params } => .Some(fragment.core.mcp.answer(id, try server.request(method, params))),
+        .Quiet => .None,
+        .Refused(answer) => .Some(answer),
+    }
+}
+
+/// Stdin, read as it comes: what has been read past the last line is kept.
+priv struct Input {
+    kept: Vec<u8>,
+    at: u64,
+}
+
+/// `take(max).read_until(b'\n', into)`: how many bytes it added, 0 at the end.
+priv fn Input.read_until(mut me: Input, max: u64, mut into: Vec<u8>) -> u64 needs { fcli.All } fails { fcli.Error } {
+    let added = 0u64
+    while added < max {
+        if me.at == me.kept.len() {
+            let more = std.bytes.Bytes.new()
+            let _ = std.sys.Stdio.read_in(mut more) catch { e => fail fcli.oops("$e") }
+            me.kept = (move more).into_vec()
+            me.at = 0
+            if me.kept.is_empty() {
+                break
+            }
+        }
+        let until = me.at + std.num.min(max - added, me.kept.len() - me.at)
+        let end = me.kept[me.at..until].find_index({ b => b == '\n' })
+        let to = if end is .Some(i) { me.at + i + 1 } else { until }
+        into.push_bytes(me.kept[me.at..to])
+        added += to - me.at
+        me.at = to
+        if end.is_some() {
+            break
+        }
+    }
+    added
+}
+
+priv enum Line {
+    Text,
+    TooLong,
+    End,
+}
+
+/// The next line into `buf`, at most `MESSAGE_MAX_BYTES` of it: a longer
+/// one is read to its end, 64 KiB at a time, and dropped.
+priv fn read_line(mut input: Input, mut buf: Vec<u8>) -> Line needs { fcli.All } fails { fcli.Error } {
+    buf.clear()
+    if input.read_until(MESSAGE_MAX_BYTES + 1, mut buf)? == 0 {
+        return Line.End
+    }
+    if ends_line(buf) || buf.len() <= MESSAGE_MAX_BYTES {
+        return Line.Text
+    }
+    let rest: Vec<u8> = []
+    // bounded by the client's line: each pass reads at most 64 KiB of it
+    loop {
+        rest.clear()
+        if input.read_until(64 * 1024, mut rest)? == 0 || ends_line(rest) {
+            return Line.TooLong
+        }
+    }
+}
+
+priv fn ends_line(b: [u8]) -> bool {
+    !b.is_empty() && b[b.len() - 1] == '\n'
+}
+
+priv fn Server.request(mut me: Server, method: str, params: std.json.Value) -> std.json.Value needs { fcli.All } fails { fragment.core.mcp.RpcError } {
+    match method {
+        "initialize" => {
+            me.read()?
+            let full = (me.client.fragment(me.fragment) catch { _ => me.fragment.clone() })
+            let reach = match me.write {
+                true => "its queries read it, and its mutations and jobs change it",
+                false => "its queries alone, which read it (`fragment mcp` with --write serves its mutations and jobs too)",
+            }
+            let instructions = "The operations of $full, a fragment (a small web app with its own data), that say what they do, as tools: $reach. A tool's arguments are its operation's input, and each call is one call, made as you, with your role there (${me.role.as_str()})."
+            fragment.core.mcp.initialized(params, full, fragment.cli.VERSION, instructions)
+        }
+        "ping" => js.obj([]),
+        "tools/list" => {
+            me.read()?
+            let tools = fragment.core.tools.tools(me.operations, me.role, me.write)
+            if me.role >= fragment.proto.Role.Viewer {
+                tools.push(fragment.core.tools.search(fragment.core.tools.SearchIn.Served))
+            }
+            tools.push(fragment.core.tools.quote())
+            js.obj([("tools", js.list(tools))])
+        }
+        "tools/call" => me.call(params)?,
+        other => fail no_method(other),
+    }
+}
+
+/// A method neither server serves.
+priv fn no_method(method: str) -> fragment.core.mcp.RpcError {
+    fragment.core.mcp.RpcError.new(fragment.core.mcp.METHOD_NOT_FOUND, "no method ${base.quoted(method)}: this server serves tools (initialize, ping, tools/list, tools/call)")
+}
+
+/// Reads the fragment's operations and the caller's role there again: a
+/// deploy changes them.
+priv fn Server.read(mut me: Server) needs { fcli.All } fails { fragment.core.mcp.RpcError } {
+    let status = me.status() catch { f => fail fragment.core.mcp.RpcError { code: fragment.core.mcp.INTERNAL_ERROR, message: "reading ${me.fragment}'s operations: ${f.message}", data: .Some(f.json()) } }
+    me.operations = status.code.operations
+    me.role = status.role
+}
+
+priv fn Server.status(me: Server) -> fragment.proto.FragmentStatus needs { fcli.All } fails { Failed } {
+    let body = answered(try me.client.get("/api/f/${me.fragment}/status"))?
+    js.decode_bytes<fragment.proto.FragmentStatus>(body) catch { e => fail failed(.ServerError, "the platform's answer is no status: ${js.says(e)}") }
+}
+
+/// The `fragment-search` tool's call: the question its arguments are,
+/// asked of this fragment's index unless `in` names others.
+priv fn Server.search(me: Server, move input: std.json.Value) -> std.json.Value needs { fcli.All } fails { fragment.core.mcp.RpcError } {
+    if !js.members(input).any({ m => m.0 == "in" }) {
+        let full = me.client.fragment(me.fragment) catch { _ => me.fragment.clone() }
+        js.put(mut input, "in", js.list([js.text(full)]))
+    }
+    let asked = js.read<fragment.proto.search.Across>(input) catch { e => fail fragment.core.mcp.RpcError.new(fragment.core.mcp.INVALID_PARAMS, "${fragment.core.tools.SEARCH}'s arguments are its question ({q, in?, limit?, mode?, fields?, after?, before?}): ${js.says(e)}") }
+    match (try me.searched(asked)) {
+        .Ok(found) => called(found),
+        .Err(f) => failure(f),
+    }
+}
+
+priv fn Server.searched(me: Server, asked: fragment.proto.search.Across) -> std.json.Value needs { fcli.All } fails { Failed } {
+    let body = answered(try me.client.post_json("/api/search", asked))?
+    js.parse_bytes(body) catch { e => fail failed(.ServerError, "the platform's answer is no search's: ${js.says(e)}") }
+}
+
+/// The `fragment-quote` tool's call: the quote its arguments ask,
+/// answered with the line a person reads first, then the quote.
+priv fn Server.quote(me: Server, move input: std.json.Value) -> std.json.Value needs { fcli.All } {
+    match (try me.quoted(input)) {
+        .Ok(pair) => {
+            let (asked, quote) = pair
+            let value = js.sorted(js.of(quote))
+            let text = "${std.text.join(fragment.cli.quote.said(asked.items, quote), "\n")}\n${std.json.encode(value)}"
+            js.obj([
+                ("content", js.list([js.obj([("type", js.text("text")), ("text", js.text(text))])])),
+                ("structuredContent", value),
+                ("isError", js.yes(false)),
+            ])
+        }
+        .Err(f) => failure(f),
+    }
+}
+
+priv fn Server.quoted(me: Server, input: std.json.Value) -> (fragment.proto.ledger.QuoteAsk, fragment.proto.ledger.Quote) needs { fcli.All } fails { Failed } {
+    let asked = js.read<fragment.proto.ledger.QuoteAsk>(input) catch { e => fail failed(.InvalidUsage, "${fragment.core.tools.QUOTE}'s arguments are {items}, each {key, units?, calls?}, {model, input?, cachedInput?, cacheWrite?, output?, calls?} or {usage, calls?}: ${js.says(e)}") }
+    let body = answered(try me.client.post_json("/api/ledger/quote", asked))?
+    let quote = js.decode_bytes<fragment.proto.ledger.Quote>(body) catch { e => fail failed(.ServerError, "the platform's answer is no quote: ${js.says(e)}") }
+    (asked, quote)
+}
+
+priv fn Server.call(mut me: Server, params: std.json.Value) -> std.json.Value needs { fcli.All } fails { fragment.core.mcp.RpcError } {
+    let name = js.at(params, "name").as_str() ?? fail fragment.core.mcp.RpcError.new(fragment.core.mcp.INVALID_PARAMS, "tools/call names its tool (params.name)")
+    let given = js.at(params, "arguments")
+    let input = match given {
+        .Null => js.obj([]),
+        .Object { .. } => given.clone(),
+        _ => fail fragment.core.mcp.RpcError.new(fragment.core.mcp.INVALID_PARAMS, "a tool's arguments are an object: its operation's input"),
+    }
+    if name == fragment.core.tools.SEARCH {
+        return me.search(input)?
+    }
+    if name == fragment.core.tools.QUOTE {
+        return me.quote(input)
+    }
+    // a tool the client knows and this server does not: deployed since
+    if !me.operations.contains(name) {
+        me.read()?
+    }
+    let decl = me.operations.get(name) ?? fail fragment.core.mcp.RpcError.new(fragment.core.mcp.INVALID_PARAMS, "no tool ${base.quoted(name)}: ${me.fragment} has no such operation (tools/list lists its tools)")
+    if (try fragment.core.tools.tool(name, decl, me.role, me.write)) is .Err(not) {
+        fail fragment.core.mcp.RpcError.new(fragment.core.mcp.INVALID_PARAMS, why(not, name, me.role))
+    }
+    assert decl.kind is .Query || me.write // a tool that writes is served only with --write
+    // a fresh id: each call is an action of its own, and the client's
+    // retries of one request reuse it, so it runs once
+    let id = "mcp-${fcli.random_hex(16)}"
+    assert fragment.proto.valid_op_id(id) // a call's id is one the platform takes
+    match (try me.done("/api/f/${me.fragment}/ops/$name", fragment.proto.OpCall { id: id.clone(), input })) {
+        .Ok(done) => called(js.sorted(done.result)),
+        .Err(f) => refused(f, id),
+    }
+}
+
+priv fn Server.done(me: Server, path: str, call: fragment.proto.OpCall) -> fragment.proto.OpResult needs { fcli.All } fails { Failed } {
+    let body = answered(try me.client.post_json_by_id(path, call))?
+    js.decode_bytes<fragment.proto.OpResult>(body) catch { e => fail failed(.ServerError, "the platform's answer is no operation's result: ${js.says(e)}") }
+}
+
+priv fn Platform.request(me: Platform, method: str, params: std.json.Value) -> std.json.Value needs { fcli.All } fails { fragment.core.mcp.RpcError } {
+    match fragment.core.tools.agent.serve(method, params, me.write, fragment.cli.VERSION, "`fragment mcp --write` serves those that change things too") {
+        .Answered(answer) => match answer {
+            .Ok(v) => v.clone(),
+            .Err(e) => fail e.clone(),
+        },
+        .Run(call) => match (try me.run(call)) {
+            .Ok(text) => fragment.core.mcp.said(text),
+            .Err(why) => fragment.core.mcp.refused(why.says.clone()),
+        },
+    }
+}
+
+/// A tool's call run: its words, or why it did not do what it asked
+/// (the tool's error, which the model can act on).
+priv fn Platform.run(me: Platform, call: fragment.core.tools.agent.Call) -> str needs { fcli.All } fails { base.Oops } {
+    let first = me.ask(call.ask()) catch { f => fail base.oops("${f.code}: ${f.message}") }
+    // a fresh id: each call is an action of its own, and the client's
+    // retries of one request reuse it, so it runs once
+    let id = "mcp-${fcli.random_hex(16)}"
+    let then = call.then(first, id)? ?? return call.said(first)?
+    let last = me.ask(then) catch { f => fail base.oops(fragment.core.tools.agent.failed_then(then, .Some(f.code), f.message)) }
+    // it ran: an answer this tool can't read still names its id
+    call.said(last) catch { why => fail base.oops(fragment.core.tools.agent.failed_then(then, .None, why.says)) }
+}
+
+/// `ask`'s answer, asked as this machine's key; or what it failed with.
+priv fn Platform.ask(me: Platform, ask: fragment.core.tools.agent.Ask) -> Vec<u8> needs { fcli.All } fails { Failed } {
+    if ask.method == "GET" {
+        return answered(try me.client.get(ask.path))?
+    }
+    let body = ask.body.clone() ?? std.json.Value.Null
+    // a body that carries its call's id (an operation's) is sent
+    // again by it, and runs once
+    if js.members(body).any({ m => m.0 == "id" }) {
+        return answered(try me.client.post_json_by_id(ask.path, body))?
+    }
+    answered(try me.client.post_json(ask.path, body))?
+}

@@ -1,0 +1,364 @@
+/// A life's opening: its checkpoint, its replay, its map pages.
+namespace fpac_store
+
+/// Opens a life (docs/design.md, The wake): the head's checkpoint, then
+/// the head life's segments after it, in order, each one following the
+/// last, until one is absent. A cut whose last segment is absent is
+/// left out whole.
+pub fn Store.open<R: RemoteGate>(mut remote: R, info: OpenInfo) -> Store fails { StoreError } {
+    assert info.epoch > 0
+    assert info.volume_bytes > 0 && info.volume_bytes <= fpac_format.limits.VOLUME_BYTES_MAX && info.volume_bytes % fpac_format.limits.EXTENT_BYTES.to_u64() == 0
+    let s = Store {
+        volume_bytes: info.volume_bytes,
+        epoch: info.epoch,
+        seal: info.seal.clone(),
+        map: Paged.new(),
+        segments: sorted.Map.new(),
+        local: Paged.new(),
+        dirty: 0,
+        planned: sorted.Map.new(),
+        planned_extents: 0,
+        building: .None,
+        shipping_extents: 0,
+        shadows: sorted.Set.new(),
+        chain_end: fpac_format.GENESIS,
+        applied_end: fpac_format.GENESIS,
+        next_seq: 1,
+        next_cut: 1,
+        next_checkpoint: 1,
+        next_pack: 1,
+        shipping: sorted.Map.new(),
+        checkpoint: .None,
+        checkpoint_ref: .None,
+        pages_dirty: sorted.Set.new(),
+        unloaded: sorted.Map.new(),
+        segments_landed_since: 0,
+        pack: .None,
+        crash_pack: .None,
+        head_posted: false,
+        fenced: false,
+        boot: [],
+        boot_seen: sorted.Set.new(),
+        boot_pages: sorted.Set.new(),
+        pack_pages: sorted.Set.new(),
+        crash_pack_pages: sorted.Set.new(),
+        built_pack_pages: .None,
+        replayed: [],
+        written: [],
+        rewritten: [],
+        fresh: info.head.is_none(),
+        recording: false,
+        opened: Opened { replayed: 0, extents_mapped: 0, pages: 0, pack: .None, crash_pack: .None },
+    }
+    let head = info.head ?? return s
+    assert head.epoch < info.epoch // a new life is later than the head's
+    let first_seq = 1u64
+    if head.checkpoint is .Some(cr) {
+        let c = s.fetch_checkpoint(mut remote, cr)?
+        if c.volume_bytes > info.volume_bytes {
+            fail StoreError.Corrupt("the disk is ${c.volume_bytes} bytes; this life was given ${info.volume_bytes}")
+        }
+        // the head life's segments after the chain's end the
+        // checkpoint covers (none of them, if it ends in another life)
+        if c.end.epoch == head.epoch {
+            first_seq = c.end.seq + 1
+        }
+        RemoteGate.prefetch(mut remote, Store.open_asks(c, head.epoch, if head.clean { Option<u64>.None } else { .Some(first_seq) }, s.seal.is_some()))
+        s.unloaded = sorted.Map.of(seq.map(c.pages, { p => (p.page, p) }))
+        s.segments = sorted.Map.of(c.segments.clone())
+        s.chain_end = c.end
+        s.applied_end = c.end
+        s.pack = c.pack
+        s.crash_pack = c.crash_pack
+        // until the packs' headers say which pages their extents are on
+        // (`pack_header`), the pages the checkpoint named for them: it
+        // named them among its boot's pages, so the life's checkpoints
+        // keep naming them even if a header never arrives
+        if c.pack.is_some() || c.crash_pack.is_some() {
+            s.pack_pages = sorted.Set.of(c.boot_pages.clone())
+        }
+        s.checkpoint = .Some(c)
+        s.checkpoint_ref = .Some(cr)
+    }
+    // a clean sleep's checkpoint covers everything its life shipped
+    if !head.clean {
+        s.replay(mut remote, head.epoch, first_seq)?
+    }
+    // the pages a replay changed are loaded now: the head's preparation
+    // checkpoints them (a wake after a crash)
+    let need = s.open_needs()
+    if !need.is_empty() {
+        RemoteGate.prefetch(mut remote, seq.map(need, { p => Ask.Whole(page_name(p)) }))
+        for pr in need {
+            s.load_page(mut remote, pr)?
+        }
+    }
+    // the pages the last boot touched, fetched with the round
+    let boot: Vec<fpac_format.PageRef> = if s.checkpoint is .Some(c) { seq.filter_map(c.boot_pages, { p => s.unloaded.get(p) }) } else { [] }
+    for pr in boot {
+        s.load_page(mut remote, pr)?
+    }
+    let pages = if s.checkpoint is .Some(c) { c.pages.len().to_u32() } else { 0 }
+    s.opened = Opened { replayed: s.opened.replayed, extents_mapped: s.map.len(), pages, pack: s.pack, crash_pack: s.crash_pack }
+    assert s.chain_end == s.applied_end // nothing of this life is shipping yet
+    s
+}
+
+priv fn Store.fetch_checkpoint<R: RemoteGate>(mut me: Store, mut remote: R, cr: fpac_remote.CheckpointRef) -> fpac_format.Checkpoint fails { StoreError } {
+    let name = fpac_format.checkpoint_name(cr.epoch, cr.seq)
+    let body = whole(mut remote, name, me.whole_max(fpac_format.limits.CHECKPOINT_BYTES_MAX))?
+    if fpac_format.sha256(body) != cr.sum {
+        fail StoreError.Corrupt("$name is not the checkpoint the head names")
+    }
+    let plain = verified_checkpoint(me, name, body)?
+    let c = fpac_format.decode_checkpoint(plain) catch { e => fail StoreError.Corrupt("$name: $e") }
+    if c.epoch != cr.epoch || c.seq != cr.seq {
+        fail StoreError.Corrupt("$name names itself otherwise")
+    }
+    c
+}
+
+/// What an open reads after its checkpoint, asked for at once: the
+/// first OPEN_SEGMENT_HEADERS segment headers a replay may read, and
+/// the pack's head (its header and first extents,
+/// `PACK_HEAD_FETCH_BYTES`). No map page: each comes when first needed.
+pub fn Store.open_asks(c: fpac_format.Checkpoint, epoch: u64, first_seq: Option<u64>, sealed: bool) -> Vec<Ask> {
+    let asks: Vec<Ask> = []
+    // the segments' headers first, then the packs' heads
+    if first_seq is .Some(first) {
+        for n in first..first + OPEN_SEGMENT_HEADERS.to_u64() {
+            asks.push(Ask.Range { name: fpac_format.segment_name(fpac_format.SegId { epoch, seq: n }), offset: 0, len: segment_header_fetch_bytes(sealed) })
+        }
+    }
+    if c.pack is .Some(pr) {
+        asks.push(Ask.Range { name: fpac_format.pack_name(pr.epoch, pr.seq), offset: 0, len: pack_head_fetch_bytes(sealed) })
+    }
+    if c.crash_pack is .Some(pr) {
+        asks.push(Ask.Range { name: fpac_format.pack_name(pr.epoch, pr.seq), offset: 0, len: pack_head_fetch_bytes(sealed) })
+    }
+    // and the pages the last boot touched
+    for p in c.pages {
+        if c.boot_pages.contains(p.page) {
+            asks.push(Ask.Whole(page_name(p)))
+        }
+    }
+    asks
+}
+
+/// A map page fetched (`Read::Page`, `Need::Page`, `checkpoint_needs`):
+/// its placements join the map where the map has none (anything there
+/// is newer: a replay, a landing, the pack). A second install of the
+/// same page is a no-op.
+pub fn Store.install_page(mut me: Store, pr: fpac_format.PageRef, body: [u8]) fails { StoreError } {
+    if me.unloaded.get(pr.page) != .Some(pr) {
+        return
+    }
+    let pname = page_name(pr)
+    if fpac_format.sha256(body) != pr.sum {
+        fail StoreError.Corrupt("$pname is not the page its checkpoint names")
+    }
+    let plain = me.opened_object(pname, body)?
+    let (page, entries) = fpac_format.decode_page(plain) catch { e => fail StoreError.Corrupt("$pname: $e") }
+    if page != pr.page {
+        fail StoreError.Corrupt("$pname is page $page")
+    }
+    for (i, loc) in entries {
+        if !loc.is_zero() && !me.segments.contains(loc.seg) {
+            fail StoreError.Corrupt("$pname names a segment its checkpoint does not list")
+        }
+        let extent = page.to_u64() * fpac_format.limits.PAGE_EXTENTS.to_u64() + i.to_u64()
+        if extent >= me.extents() {
+            fail StoreError.Corrupt("$pname maps an extent past the volume")
+        }
+        if !me.map.contains(extent) {
+            me.map.insert(extent, loc)
+        }
+    }
+    let _ = me.unloaded.remove(pr.page)
+}
+
+/// Fetches and installs a page.
+pub fn Store.load_page<R: RemoteGate>(mut me: Store, mut remote: R, pr: fpac_format.PageRef) fails { StoreError } {
+    let body = whole(mut remote, page_name(pr), me.whole_max(fpac_format.limits.PAGE_BYTES_MAX))?
+    me.install_page(pr, body)?
+}
+
+/// The pages an open loads before its head: those its replay changed,
+/// which the head's checkpoint rewrites. Every page only when that
+/// checkpoint's list (the last one's and the segments replayed) could
+/// pass LIVE_SEGMENTS_MAX: past half of it, `checkpoint_needs` loads
+/// every page at the life's first checkpoint instead, in the flusher,
+/// so the open stays the same size however much the disk holds.
+priv fn Store.open_needs(me: Store) -> Vec<fpac_format.PageRef> {
+    me.needs(me.opened.replayed.to_u64(), fpac_format.limits.LIVE_SEGMENTS_MAX)
+}
+
+/// The pages a checkpoint would rewrite that are not loaded: fetch and
+/// install each before `checkpoint`.
+/// When the live list (a superset while pages are unloaded) passes
+/// half its limit, every page: the checkpoint then lists exactly the
+/// segments the map names. A sleep's checkpoint loads every page only
+/// when the list would pass the limit itself: a sleep has 4 s, and at
+/// 100 GB every page is about 70 MB.
+pub fn Store.checkpoint_needs(me: Store, sleep: bool) -> Vec<fpac_format.PageRef> {
+    me.needs(me.segments_landed_since, if sleep { fpac_format.limits.LIVE_SEGMENTS_MAX } else { fpac_format.limits.LIVE_SEGMENTS_MAX / 2 })
+}
+
+/// The pages not loaded that a checkpoint now rewrites; every page not
+/// loaded when the last checkpoint's list and `since` more segments
+/// pass `limit`.
+priv fn Store.needs(me: Store, since: u64, limit: u32) -> Vec<fpac_format.PageRef> {
+    let listed = if me.checkpoint is .Some(c) { c.segments.len() } else { 0 }
+    let superset = listed + since
+    if !me.unloaded.is_empty() && superset > limit.to_u64() {
+        return me.unloaded.values()
+    }
+    seq.filter_map(me.pages_dirty.items_view(), { p => me.unloaded.get(p) })
+}
+
+/// Applies life `epoch`'s segments from `first`, each following the
+/// chain's end, until one is absent. Bounded by REPLAY_SEGMENTS_MAX:
+/// a checkpoint is written every CHECKPOINT_SEGMENTS, so one more is
+/// corruption.
+priv fn Store.replay<R: RemoteGate>(mut me: Store, mut remote: R, epoch: u64, first: u64) fails { StoreError } {
+    let group: Vec<fpac_format.SegmentHeader> = []
+    let seq = first
+    let buf = Vec.zeroed_u8(segment_header_fetch_bytes(me.seal.is_some()))
+    loop {
+        if seq - first >= fpac_format.limits.REPLAY_SEGMENTS_MAX.to_u64() + fpac_format.limits.CUT_SEGMENTS_MAX.to_u64() {
+            fail StoreError.Corrupt("more than ${fpac_format.limits.REPLAY_SEGMENTS_MAX} segments after a checkpoint")
+        }
+        let id = fpac_format.SegId { epoch, seq }
+        let name = fpac_format.segment_name(id)
+        let h = header(mut remote, me.seal, id, mut buf)? ?? break
+        let expected_base = if group.len() > 0 { group[group.len() - 1].link() } else { me.chain_end }
+        if h.id != id || h.base != expected_base {
+            fail StoreError.Corrupt("$name does not follow the chain")
+        }
+        let last = h.last_of_cut
+        group.push(h)
+        if last {
+            for g in group {
+                me.apply(g)
+                me.opened.replayed += 1
+            }
+            group.clear()
+        }
+        seq += 1
+    }
+    // a cut whose last segment never landed is left out whole
+}
+
+priv fn Store.apply(mut me: Store, h: fpac_format.SegmentHeader) {
+    let link = h.link()
+    assert h.base == me.applied_end // segments are applied in chain order
+    for e in h.entries {
+        assert e.extent < me.extents() // a segment maps an extent past the volume
+        me.map.insert(e.extent, fpac_format.Loc { seg: h.id, offset: e.offset, len: e.len, sum: e.sum })
+        let _ = me.pages_dirty.insert(page_of(e.extent))
+        if e.len > 0 {
+            me.replayed.push(e.extent)
+        }
+    }
+    let _ = me.segments.insert(h.id, link.sum)
+    me.applied_end = link
+    me.chain_end = link
+}
+
+/// A whole object's limit as stored: its plain limit, and its seal's
+/// magic and tag on a sealed disk.
+priv fn Store.whole_max(me: Store, plain: u64) -> u64 {
+    plain + if me.seal.is_some() { fpac_format.seal.SEALED_OBJECT_EXTRA_BYTES } else { 0 }
+}
+
+/// A checkpoint's plain bytes, from those stored: on a sealed disk,
+/// checked against its tag.
+priv fn verified_checkpoint(me: Store, name: str, body: [u8]) -> Vec<u8> fails { StoreError } {
+    match me.seal {
+        .Some(s) => s.verify_object(name, body) catch { e => fail StoreError.Corrupt("$name: $e") },
+        .None => std.slice.to_vec(body),
+    }
+}
+
+/// A whole object's plain bytes, from those stored.
+priv fn Store.opened_object(me: Store, name: str, body: [u8]) -> Vec<u8> fails { StoreError } {
+    match me.seal {
+        .Some(s) => s.open_object(name, body) catch { e => fail StoreError.Corrupt("$name: $e") },
+        .None => std.slice.to_vec(body),
+    }
+}
+
+/// A segment's header, fetched again when it fails its checksum, as an
+/// extent is; None when the segment is absent.
+priv fn header<R: RemoteGate>(mut remote: R, seal: Option<fpac_format.seal.Sealer>, id: fpac_format.SegId, mut buf: [u8]) -> Option<fpac_format.SegmentHeader> fails { StoreError } {
+    let name = fpac_format.segment_name(id)
+    let last = ""
+    for _ in 0..fpac_format.limits.FETCH_TRIES_MAX {
+        match (try RemoteGate.get_range(mut remote, name, 0, mut buf)) {
+            .Ok(.None) => return .None,
+            .Ok(.Some(n)) => {
+                let read = match seal {
+                    .Some(s) => try fpac_format.decode_segment_header_sealed(s, id, buf[..n]),
+                    .None => try fpac_format.decode_segment_header(buf[..n]),
+                }
+                match read {
+                    .Ok(h) => return .Some(h),
+                    .Err(e) => last = "$e",
+                }
+            }
+            .Err(.Unavailable(s)) => last = s.clone(),
+            .Err(e) => fail from_remote(e),
+        }
+    }
+    fail StoreError.Corrupt("$name, after ${fpac_format.limits.FETCH_TRIES_MAX} tries: $last")
+}
+
+/// Bytes of a segment's object that hold its header, plain or sealed.
+pub fn segment_header_fetch_bytes(sealed: bool) -> u64 {
+    fpac_format.limits.SEGMENT_HEADER_BYTES_MAX.to_u64() + if sealed { fpac_format.seal.SEALED_PREFIX_BYTES.to_u64() + fpac_format.seal.TAG_BYTES.to_u64() } else { 0 }
+}
+
+/// Segment headers an open asks for with its pages: a replay's first
+/// round. A replay past them fetches its headers this many at a time.
+pub const OPEN_SEGMENT_HEADERS: u32 = 16
+
+/// A whole object, at most `max` bytes, checked by the remote against the
+/// checksum stored with it.
+priv fn whole<R: RemoteGate>(mut remote: R, name: str, max: u64) -> Vec<u8> fails { StoreError } {
+    let body: Vec<u8> = []
+    // A whole get that fails its stored checksum is fetched again, as a
+    // wrong extent is.
+    for i in 1..fpac_format.limits.FETCH_TRIES_MAX + 1 {
+        body.clear()
+        match (try RemoteGate.get(mut remote, name, { b => body.push_bytes(b) })) {
+            .Ok(.Some(n)) if n <= max => return body,
+            .Ok(.Some(n)) => fail StoreError.Corrupt("$name is $n bytes, past its limit"),
+            .Ok(.None) => fail StoreError.Corrupt("$name is gone, and the head names it"),
+            .Err(.Unavailable(s)) => if i == fpac_format.limits.FETCH_TRIES_MAX {
+                fail StoreError.Unavailable("$name: $s")
+            },
+            .Err(.Corrupt(s)) => if i == fpac_format.limits.FETCH_TRIES_MAX {
+                fail StoreError.Corrupt(s.clone())
+            },
+            .Err(e) => fail from_remote(e),
+        }
+    }
+    fail StoreError.Unavailable(name.clone())
+}
+
+/// Puts one object, retrying an unavailable remote `tries` times in all:
+/// `Put::Same` is our own earlier put whose answer was lost; a conflict
+/// is another writer, and fences this life.
+pub fn ship<R: RemoteGate>(mut remote: R, o: Outgoing, tries: u32) fails { StoreError } {
+    assert tries >= 1
+    let last = ""
+    for _ in 0..tries {
+        match (try RemoteGate.put(mut remote, o.name, o.body)) {
+            .Ok(.Created) | .Ok(.Same) => return,
+            .Ok(.Conflict { sha256: _ }) => fail StoreError.Fenced(o.name.clone()),
+            .Err(.Unavailable(s)) => last = s.clone(),
+            .Err(e) => fail from_remote(e),
+        }
+    }
+    fail StoreError.Unavailable("${o.name}: $last")
+}

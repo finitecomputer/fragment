@@ -1,0 +1,207 @@
+/// Each test starts a child (programs/child.blood, told what it does there)
+/// and signals it: a handler is the process's, and the work ends the process.
+namespace fragment.devstack.signals
+
+/// How long a child waits for its signal, and the parent for the child.
+priv const WAIT: u64 = 20_000_000_000
+
+/// The child doing `what`, started `ignoring` the signals named (nohup's
+/// SIGHUP, a background job's SIGINT), once it says it is ready, and the line
+/// saying so; `path`: its PATH, when not this test's.
+/// Its termination signals start at their defaults, whatever this test
+/// started with: an ignored disposition is inherited across exec, and a
+/// background job of a non-interactive shell starts with SIGINT ignored
+/// (nohup, SIGHUP), so a `cargo xtask check` run detached made a child that
+/// kept them ignored and never ended.
+priv fn spawn(what: str, ignoring: [i32], path: Option<str>) -> (fragment.devstack.Ran, str) needs { os.All } {
+    let usual = seq.keep(TERMINATION, { s => !seq.has(ignoring, s) })
+    let cmd = proc.Command.new(fragment.devstack.child_program()).arg(what).default_signals(usual).ignoring(ignoring)
+    if path is .Some(p) {
+        cmd = cmd.env("PATH", p)
+    }
+    let c = fragment.devstack.Ran.start(cmd)
+    let ready = c.line()
+    if !ready.starts_with("ready; ") {
+        c.signal(child.KILL)
+        base.broken<()>("the child never said it was ready: ${base.quoted(ready)}")
+    }
+    (c, ready)
+}
+
+/// Goal: each termination signal runs the work once, with its number,
+/// then ends the process as the signal would (128 + it), and the
+/// handling is once per process. Method: a child per signal, signalled
+/// once it is ready.
+test "a termination signal runs the work then exits as it" {
+    provide { task.Host } {
+        for sig in TERMINATION {
+            let (c, ready) = spawn("plain", [], .None)
+            assert ready.contains("termination is handled once per process") // {ready}
+            c.signal(sig)
+            let (status, rest) = c.ended(WAIT)
+            assert status.code() == .Some(128 + sig) // signal {sig}: {status:?}
+            assert std.text.split(rest, "work ran for").len() - 1 == 1 // {rest}
+            assert rest.contains("work ran for $sig\n") // {rest}
+        }
+    }
+}
+
+/// Goal: a signal the process was started ignoring stays ignored (nohup's
+/// SIGHUP), and a second signal while the work runs ends the process at
+/// once, by that signal. Method: a child started with SIGHUP ignored is
+/// sent it, then SIGTERM twice, its work slow.
+test "an ignored signal stays ignored and a second ends at once" {
+    provide { task.Host } {
+        let (c, _) = spawn("slow", [child.HUP], .None)
+        c.signal(child.HUP)
+        os.sleep_ms(300)
+        c.signal(child.TERM)
+        assert c.line() == "work ran for ${child.TERM}\n" // SIGHUP was ignored, SIGTERM ran the work
+        // (Rust's handler is back at its default before its work starts;
+        // here the task that runs it puts it back)
+        let t0 = os.Instant.now()
+        c.signal(child.TERM)
+        let (status, _) = c.ended(WAIT)
+        assert status.signal() == .Some(child.TERM) // the second ended it by the signal itself: {status:?} {rest}
+        assert t0.elapsed() < WAIT / 2 // at once, not after the work
+    }
+}
+
+/// Goal: once Ctrl-C is outlived, one does not end the process, and it
+/// is heard; termination's work leaves it alone; after `settle` what
+/// the process starts ignores the next. Method: a child outlives
+/// Ctrl-C, is sent one, and reports.
+test "a ctrl c is outlived and heard and its cleanup ignores the next" {
+    provide { task.Host } {
+        let (c, ready) = spawn("outlive", [], .None)
+        assert ready.contains("Ctrl-C is outlived once per process") // {ready}
+        c.signal(child.INT)
+        let (status, rest) = c.ended(WAIT)
+        assert status.code() == .Some(0) // it outlived the Ctrl-C: {status:?} {rest}
+        assert rest.contains("heard: true; its child outlived Ctrl-C") // {rest}
+        assert !rest.contains("work ran") // termination's work left Ctrl-C alone: {rest}
+    }
+}
+
+/// Goal: with no Ctrl-C, the end reads as unasked (a node that ended by
+/// itself), and the cleanup's processes still ignore one. Method: a
+/// child outlives Ctrl-C, is sent nothing, and reports after a second.
+test "with no ctrl c the end reads as unasked" {
+    provide { task.Host } {
+        let (c, _) = spawn("outlive-brief", [], .None)
+        let (status, rest) = c.ended(WAIT)
+        assert status.code() == .Some(0) // {status:?} {rest}
+        assert rest.contains("heard: false; its child outlived Ctrl-C") // {rest}
+    }
+}
+
+/// Goal: SIGTERM still runs termination's work once Ctrl-C is
+/// outlived, and ends the process as it would (128 + 15).
+test "sigterm still runs the work once ctrl c is outlived" {
+    provide { task.Host } {
+        let (c, _) = spawn("outlive", [], .None)
+        c.signal(child.TERM)
+        let (status, rest) = c.ended(WAIT)
+        assert status.code() == .Some(128 + child.TERM) // {status:?} {rest}
+        assert rest.contains("work ran for ${child.TERM}; terminating: true\n") // set before the work runs: {rest}
+    }
+}
+
+/// Goal: a panic in termination's work (its print to a terminal that
+/// closed) still ends the process, as the signal would; nothing else
+/// would end it.
+test "a panic in the work still ends the process" {
+    provide { task.Host } {
+        // (a panic of the Rust's; a failure here: signals.blood says why)
+        let (c, _) = spawn("failing", [], .None)
+        c.signal(child.HUP)
+        let (status, rest) = c.ended(WAIT)
+        assert status.code() == .Some(128 + child.HUP) // ended as the signal would: {status:?} {rest}
+        assert !rest.contains("no signal came") // {rest}
+    }
+}
+
+/// Goal: a process started ignoring Ctrl-C (a background job) keeps
+/// ignoring it, and never reads one as heard.
+test "a process started ignoring ctrl c keeps ignoring it" {
+    provide { task.Host } {
+        let (c, _) = spawn("outlive-brief", [child.INT], .None)
+        c.signal(child.INT)
+        let (status, rest) = c.ended(WAIT)
+        assert status.code() == .Some(0) // {status:?} {rest}
+        assert rest.contains("heard: false; its child outlived Ctrl-C") // {rest}
+        assert !rest.contains("work ran") // {rest}
+    }
+}
+
+/// Goal: Ctrl-C is outlived only before termination is handled, which
+/// would otherwise have taken it.
+test "ctrl c is outlived only before termination is handled" {
+    provide { task.Host } {
+        let (c, ready) = spawn("late", [], .None)
+        assert ready.contains("Ctrl-C is outlived before termination is handled") // {ready}
+        let (status, _) = c.ended(WAIT)
+        assert status.code() == .Some(0) // {status:?} {rest}
+    }
+}
+
+/// Whether the process `p` names has exited by `until`. A SIGKILL ends
+/// a process when it next runs, not when it is sent, so this waits for
+/// the exit itself (poll(2) on its pidfd) rather than looking once.
+priv fn exited_by(p: system.Process, until: u64) -> bool needs { task.All } {
+    !(task.any_ready([(p.raw_fd(), false)], until) is .Late)
+}
+
+/// Goal (FIN-457): a second signal while what the process started is
+/// being killed (each stopped, then SIGKILLed: tree.rs) does not end
+/// the process early, which would leave them stopped for good, holding
+/// their memory and ports, deaf to another SIGTERM. Method: a child that
+/// started a tree (a process that detaches another, as miniflare starts
+/// Chrome) is sent SIGTERM; a `ps` of its own sends it the second from
+/// inside the walk, once the tree's root is stopped (its second call:
+/// the first found the root). Each of the tree exits, and the child ends
+/// as the first signal would have it. Each is waited for, by a pidfd
+/// opened before any signal: the child exits once it has sent the
+/// SIGKILLs, which may be before a loaded machine runs the killed to
+/// their exit, and a look at /proc then found one running (FIN-916).
+/// One left stopped never exits.
+test "a second signal while the started are killed leaves none" {
+    provide { task.Host } {
+        // Linux alone: setsid(1), and pidfds
+        if !(std.os.target() is .Linux) {
+            return
+        }
+        // the child's `ps`, which counts its calls, first on its PATH: the
+        // walk's (tree.blood) is the shim
+        let dir = paths.join(os.temp_dir(), "devstack-second-signal-${os.pid()}")
+        files.create_dir_all(dir)?
+        let path = os.env("PATH") ?? ""
+        let real = seq.find(seq.map(std.text.split(path, ":"), { d => paths.join(d, "ps") }), { p => files.is_file(p) }) ?? base.broken("a ps")
+        files.write_text(paths.join(dir, "ps"), "#!/bin/sh\nn=$$(($$(cat '$dir/calls' 2>/dev/null || echo 0) + 1))\necho $$n > '$dir/calls'\n[ $$n = 2 ] && kill -TERM $$PPID\nexec '$real' \"$$@\"\n")?
+        files.set_mode(paths.join(dir, "ps"), 0o755)?
+        let (c, ready) = spawn("tree", [], .Some("$dir:$path"))
+        let tree = seq.map(base.words(ready["ready; ".len()..]), { p => nums.read_u32(p) ?? base.broken("a pid") })
+        assert tree.len() == 3 // {ready}
+        // the tree runs until the child is signalled (or its WAIT is up)
+        let fds: Vec<system.Process> = []
+        for pid in tree {
+            fds.push_linear(base.sure((try system.process(pid)), "a pidfd"))
+        }
+        c.signal(child.TERM)
+        let (status, _) = c.ended(WAIT)
+        let calls = (try files.read_to_string(paths.join(dir, "calls"))).ok() ?? ""
+        let _ = try files.remove_dir_all(dir)
+        let until = clock.after(WAIT)
+        let left: Vec<u32> = []
+        for i in 0..tree.len() {
+            if !exited_by(fds[i], until) {
+                left.push(tree[i])
+                let _ = try fds[i].signal(child.KILL)
+            }
+        }
+        Vec.drain_with(move fds, { move p => p.close() })
+        assert left.is_empty() // left behind: {left:?}; the child: {status:?} {rest}
+        assert nums.read_u32(base.trimmed(calls)) is .Some(n) && n >= 2 // the second signal was sent from inside the walk: {calls:?}
+        assert status.code() == .Some(128 + child.TERM) // it ended as the first signal, after the kill: {rest}
+    }
+}

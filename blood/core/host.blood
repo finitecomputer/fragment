@@ -1,0 +1,37 @@
+/// Where an agent runs (docs/MODEL.md, "Where each fact lives"): one of its
+/// owner's computers, which runs an image's runtime, or the platform,
+/// which runs its own (docs/cloudflare-v1.md, decision 15). Its agent
+/// fragment keeps it (`host`); a record for the agent goes to that
+/// fragment, which hands the turn to its host, the one place the two
+/// differ.
+namespace fragment.core.host
+
+/// The platform's text as a host.
+pub const PLATFORM: str = "platform"
+
+/// An agent's host.
+@derive(Eq)
+pub enum Host {
+    /// One of its owner's computers, by its id (`computer:<24 hex>`).
+    Computer(str),
+    /// The platform: its runtime object (cell/src/finite_agent.rs).
+    Platform,
+}
+
+/// A host from its text, as `text` writes it: none for any other.
+pub fn Host.parse(text: str) -> Option<Host> {
+    match text {
+        text if text == PLATFORM => .Some(Host.Platform),
+        id if fragment.proto.computer.valid_computer_id(id) => .Some(Host.Computer("$id")),
+        _ => .None,
+    }
+}
+
+/// Its text, as its agent fragment keeps it.
+pub fn Host.text(me: Host) -> str {
+    match me {
+        .Computer(id) => id.clone(),
+        .Platform => PLATFORM.clone(),
+    }
+}
+

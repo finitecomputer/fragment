@@ -1,0 +1,50 @@
+namespace fragment.xtask.built_paths
+
+priv fn source(path: str, text: str) -> (str, str) {
+    ("$path", "$text")
+}
+
+/// Goal: each way of compiling a checkout's path in fails the check,
+/// named by its file and line. Method: one planted use of each, in
+/// code, in a `concat!`, and in a comment.
+test "a planted compiled in path fails the check naming its line" {
+    let planted: Vec<(str, str, u64)> = [
+        ("crates/core/src/x.rs", "fn root() -> &'static str {\n    env!(\"CARGO_MANIFEST_DIR\")\n}\n", 2),
+        ("cli/tests/x.rs", "const F: &str = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/fixtures\");\n", 1),
+        ("cli/tests/y.rs", "\n\nlet c = Command::new(env!(\"CARGO_BIN_EXE_fragment\"));\n", 3),
+        ("xtask/src/x.rs", "// was: option_env!(\"CARGO_MANIFEST_DIR\")\n", 1),
+    ]
+    for (path, text, line) in planted {
+        let said = "${base.refusal((try check([source(path, text)], ("crates/devstack/src/lib.rs", 0))))}"
+        assert said.contains("$path:$line: ") // {said}
+    }
+}
+
+/// Goal: what is read as the process runs passes, and the allowed
+/// file passes only at its count. Valid: cargo's variables read at run
+/// time, and a build script's own. Invalid: the allowed file with a
+/// second use, and with none (a stale entry).
+test "what is read at run time passes and the exception is exact" {
+    let fine = [
+        source("crates/x/src/lib.rs", "let dir = std::env::var_os(\"CARGO_MANIFEST_DIR\");\n"),
+        source("cli/tests/x.rs", "let bin = std::env::var_os(\"CARGO_BIN_EXE_fragment\");\n"),
+        source("crates/x/build.rs", "let manifest = env::var(\"CARGO_MANIFEST_DIR\").unwrap();\n"),
+        source("crates/x/src/v.rs", "const V: &str = env!(\"CARGO_PKG_VERSION\");\n"),
+    ]
+    check(fine, ("crates/devstack/src/lib.rs", 0))?
+    let once = source("crates/devstack/src/lib.rs", "let built = env!(\"CARGO_MANIFEST_DIR\");\n")
+    check([once.clone()], ("crates/devstack/src/lib.rs", 1))?
+    let twice = source("crates/devstack/src/lib.rs", "let a = env!(\"CARGO_MANIFEST_DIR\");\nlet b = env!(\"CARGO_MANIFEST_DIR\");\n")
+    assert "${base.refusal((try check([twice], ("crates/devstack/src/lib.rs", 1))))}".contains("2 times, not the 1 allowed")
+    assert "${base.refusal((try check(fine, ("crates/devstack/src/lib.rs", 1))))}".contains("0 times, not the 1 allowed")
+}
+
+/// Goal: the repo holds none but the one allowed. Method: the repo's
+/// own sources, read as the check reads them.
+test "the repo compiles in no checkout path but the one allowed" {
+    provide { task.Host } {
+        let sources = sources(fragment.devstack.repo_root())?
+        assert sources.len() > 100 // the workspace's Rust: {} files
+        check(sources, ALLOWED)?
+    }
+}

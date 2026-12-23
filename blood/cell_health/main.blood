@@ -1,0 +1,87 @@
+/// The first Blood cell that answers: the platform's health routes and a
+/// deploy's probe of every object, whose schema each brings current as it
+/// starts (`fragment.cell.schema`). Rust has no such build: it is here to
+/// run the cell's roots in workerd while other bodies are still refused,
+/// and goes when `cell_main` builds.
+namespace cell_health
+
+/// An object that knows its release and its schema, and no call of its own.
+struct Started {
+    schema: fragment.cell.schema.Schema,
+    deploy_id: str,
+}
+
+fn started(ctx: u32, env: u32, class: fragment.core.migrate.Class) -> Started needs { worker.Host } {
+    let state = worker.State.given(ctx)
+    let schema = fragment.cell.schema.Schema.start(state.raw(), state.storage().sql(), class, "${state.id()}")
+    Started { schema, deploy_id: fragment.cell.config.Release.from_env(worker.Env.given(env)).deploy_id }
+}
+
+/// The first two things an object's `fetch` does.
+fn Started.on(me: Started, move ev: worker.Event) -> worker.Answer needs { worker.Host } fails { base.Oops } {
+    let .Fetch { req, env: _, ctx: _ } = move ev else { fail base.oops("an event the health build's objects do not know") }
+    if fragment.cell.routed.refused(req, me.deploy_id)? is .Some(resp) { return .Response(resp) }
+    if fragment.cell.routed.probed(req, me.schema)? is .Some(resp) { return .Response(resp) }
+    .Response(worker.Response.error("not found", 404)?)
+}
+
+fn answered(req: worker.Request, env: worker.Env) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match req.path() {
+        "/healthz" => worker.Response.ok("ok") catch { e => fail e.cell() },
+        "/healthz/objects" => fragment.cell.routed.objects(env, fragment.cell.config.Config.from_env(env))?,
+        _ => worker.Response.error("not found", 404) catch { e => fail e.cell() },
+    }
+}
+
+fn on(move ev: worker.Event) -> worker.Answer needs { worker.Host } fails { base.Oops } {
+    let .Fetch { req, env, ctx: _ } = move ev else { fail base.oops("an event the health build does not know") }
+    match (try answered(req, env)) {
+        .Ok(resp) => .Response(resp),
+        .Err(e) => .Response(e.response()?),
+    }
+}
+
+@export("cell_worker")
+pub fn cell_worker() needs { worker.Host } {
+    worker.serve((), { _me, move ev => try on(ev) })
+}
+
+@export("FragmentCell")
+pub fn fragment_cell(ctx: u32, env: u32) needs { worker.Host } {
+    worker.serve(started(ctx, env, fragment.core.migrate.FRAGMENT), { me, move ev => try me.on(ev) })
+}
+
+@export("PrincipalCell")
+pub fn principal_cell(ctx: u32, env: u32) needs { worker.Host } {
+    worker.serve(started(ctx, env, fragment.core.migrate.PRINCIPAL), { me, move ev => try me.on(ev) })
+}
+
+@export("LedgerCell")
+pub fn ledger_cell(ctx: u32, env: u32) needs { worker.Host } {
+    worker.serve(started(ctx, env, fragment.core.migrate.LEDGER), { me, move ev => try me.on(ev) })
+}
+
+@export("VaultCell")
+pub fn vault_cell(ctx: u32, env: u32) needs { worker.Host } {
+    worker.serve(started(ctx, env, fragment.core.migrate.VAULT), { me, move ev => try me.on(ev) })
+}
+
+@export("MigrationsCell")
+pub fn migrations_cell(ctx: u32, env: u32) needs { worker.Host } {
+    worker.serve(started(ctx, env, fragment.core.migrate.MIGRATIONS), { me, move ev => try me.on(ev) })
+}
+
+@export("RegistryCell")
+pub fn registry_cell(ctx: u32, env: u32) needs { worker.Host } {
+    worker.serve(started(ctx, env, fragment.core.migrate.REGISTRY), { me, move ev => try me.on(ev) })
+}
+
+@export("ComputerCell")
+pub fn computer_cell(ctx: u32, env: u32) needs { worker.Host } {
+    worker.serve(started(ctx, env, fragment.core.migrate.COMPUTER), { me, move ev => try me.on(ev) })
+}
+
+@export("SearchIndexCell")
+pub fn search_index_cell(ctx: u32, env: u32) needs { worker.Host } {
+    worker.serve(started(ctx, env, fragment.core.migrate.SEARCH_INDEX), { me, move ev => try me.on(ev) })
+}

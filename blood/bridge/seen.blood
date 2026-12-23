@@ -1,0 +1,135 @@
+/// Whether a runtime's memory of a chat is behind (M17; FIN-530, FIN-543).
+///
+/// The journal says which turns the agent took in a chat (`work`). This
+/// marker says which turn its runtime last took there: one small file per
+/// chat, `fragment-seen/<chat>`, holding that turn's id, in the directory
+/// where the runtime keeps the agent's memory of its chats
+/// (`Runtime::memory`: Hermes' profile, beside its `state.db`; Claude
+/// Code's project, beside its transcripts). So it goes back in time with
+/// that memory and is lost with it: a computer that never ran the agent
+/// has none, a rollback took it back, a profile lost alone took it. A turn
+/// of the agent's that ran after the marker's (or with none) means the
+/// runtime is behind (note.rs `behind`), and the turn is told the chat
+/// (driver.rs `note_for`, note.rs `recap`); once the runtime has the turn
+/// (`Event::Taken`), the marker names it.
+///
+/// One format for every runtime, written by the bridge, never by the
+/// runtime. In the end state the agent fragment compares, and the runtime's
+/// host keeps the marker as it is (Finite Agent phase 1b, "What stays
+/// hard").
+///
+/// The runtime's user, and so its agent's tools, may change anything in
+/// that directory, and the bridge is root. Each directory is opened once,
+/// never through a link, and everything in it is done relative to it: a
+/// directory swapped for another after it was opened changes nothing. Only
+/// a plain file is read, and only a file of its own making is written.
+namespace fragment.bridge.seen
+
+/// The marker's directory, in the runtime's memory of an agent.
+priv const DIR: str = "fragment-seen"
+
+/// The turn the runtime last took in `chat`: `None` when no marker is
+/// there (or it is not a plain file holding a turn's id).
+pub fn read(memory: str, chat: str) -> Option<str> needs { bridge.All } {
+    if !fragment.bridge.records.fragment_name_ok(chat) {
+        return .None
+    }
+    let .Ok(top) = try files.open_dir_at(.None, memory) else { return .None }
+    let seen = try files.open_dir_at(.Some(top), DIR)
+    top.close()
+    let .Ok(seen) = seen else { return .None }
+    // a pipe opened so never waits for a writer, and is not read
+    let f = try seen.open_file(chat, files.Open { read: true, flags: std.os.O_NONBLOCK, ..files.how() })
+    seen.close()
+    match f {
+        .Ok(f) => {
+            let text = try text_of(f)
+            f.close()
+            base.flat(text.ok())
+        },
+        .Err(_) => .None,
+    }
+}
+
+/// The turn's id an opened marker holds, when it is a plain file with one.
+priv fn text_of(f: files.File) -> Option<str> needs { bridge.All } fails { os.Error } {
+    if !f.metadata()?.is_file() {
+        return .None
+    }
+    let text = files.text(f.read_most(129)?)?
+    if fragment.bridge.records.valid_post_id(text) { .Some(text) } else { .None }
+}
+
+/// The marker names `turn` now: written whole and renamed into place. The
+/// directories it needs are made as their parent's owner, so a runtime that
+/// has not yet made its memory's directory (Claude Code makes its project's
+/// at its first turn) can still write there.
+pub fn write(memory: str, chat: str, turn: str) needs { bridge.All } fails { os.Error } {
+    if !fragment.bridge.records.fragment_name_ok(chat) {
+        fail invalid("the chat's name")
+    }
+    if !fragment.bridge.records.valid_post_id(turn) {
+        fail invalid("the turn's id")
+    }
+    let top = made(memory)?
+    let seen = try child(top, DIR)
+    top.close()
+    let seen = seen?
+    let done = try put(seen, chat, turn)
+    seen.close()
+    done?
+}
+
+priv fn invalid(what: str) -> os.Error {
+    os.error(os.Kind.InvalidInput, "$what is not a marker's")
+}
+
+/// `write`, in the markers' directory.
+priv fn put(seen: files.Dir, chat: str, turn: str) needs { bridge.All } fails { os.Error } {
+    // a file of its own: whatever is at the temporary name goes (a link
+    // itself, never what it names), and the new one is made, not opened
+    let tmp = ".$chat.tmp"
+    let _ = try seen.unlink(tmp)
+    let f = seen.open_file(tmp, files.Open { write: true, create_new: true, mode: 0o644, ..files.how() })?
+    let wrote = try f.write_all(std.bytes.of_str(turn))
+    f.close()
+    wrote?
+    seen.rename(tmp, name(chat)?)?
+}
+
+/// `dir`, opened (never through a link at its own name), and made first
+/// with any parent it lacks (`child`).
+priv fn made(dir: str) -> files.Dir needs { bridge.All } fails { os.Error } {
+    match (try files.open_dir_at(.None, name(dir)?)) {
+        .Err(e) if e.kind == os.Kind.NotFound => {},
+        .Err(e) => fail e,
+        .Ok(d) => return d,
+    }
+    let (.Some(parent), .Some(own)) = (paths.parent(dir), paths.file_name(dir)) else { fail os.error(os.Kind.NotFound, "no directory above") }
+    let above = made(parent)?
+    let d = try child(above, own)
+    above.close()
+    d?
+}
+
+/// The directory `n` in the opened directory `parent`, opened (never
+/// through a link), and made first when it is not there, as `parent`'s
+/// owner's.
+priv fn child(parent: files.Dir, n: str) -> files.Dir needs { bridge.All } fails { os.Error } {
+    match (try parent.create_dir_mode(name(n)?, 0o755)) {
+        .Ok(()) => {
+            let owner = parent.metadata()?
+            parent.lchown(n, owner.uid, owner.gid)?
+        }
+        .Err(e) if e.kind != os.Kind.AlreadyExists => fail e,
+        .Err(_) => {}
+    }
+    files.open_dir_at(.Some(parent), n)?
+}
+
+priv fn name(n: str) -> str fails { os.Error } {
+    if n.contains("\0") {
+        fail os.error(os.Kind.InvalidInput, "a name with a NUL")
+    }
+    n.clone()
+}

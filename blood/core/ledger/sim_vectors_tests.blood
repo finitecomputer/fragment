@@ -1,0 +1,44 @@
+namespace fragment.core.ledger.sim
+
+/// Where the Rust's simulation ends (crates/core/src/ledger/sim.rs, printed
+/// by it on 2026-12-23): what each seed exercised, its ledger as stored, and
+/// the SHA-256 of its store as stored (every row priced and charged, every
+/// batch's answer and digest, every command, each month's spend). Blood's
+/// own: the same seed must end in the same bytes, so in the same money.
+priv fn rust_ends() -> Vec<(u64, u64, str, str, str)> {
+    [
+        (1, 3000, "3000,5,3028,272,0,3,269,297,23,797,64,1792,4625", r#"{"money":{"plan":"seat_always_on","seat":"active","seat_seq":61,"overdraft":2000000,"month":686,"included_granted":100000000,"included_left":0,"purchased_left":-35817879,"read_only":true,"totals":{"purchased":98500000,"included":500000000,"expired":0,"charged":634317879}}}"#, "cf7c710c27719ca6ce3fa1db97f123445e112f853bd23d974f723f88630bc51b"),
+        (2, 3000, "3000,3,3029,279,0,3,300,306,29,1152,44,322,5089", r#"{"money":{"plan":"seat","seat":"past_due","seat_seq":63,"overdraft":2500000,"month":684,"included_granted":100000000,"included_left":0,"purchased_left":-157706269,"read_only":true,"totals":{"purchased":121000000,"included":400000000,"expired":0,"charged":678706269}}}"#, "a1108e96c943d3043b5a80b65cb3f4140c83caa0ffde3edb45f2a42d014ad8b5"),
+        (3, 3000, "3000,5,2693,186,0,1,257,287,33,686,118,1610,4475", r#"{"money":{"plan":"seat","seat":"active","seat_seq":53,"overdraft":4500000,"month":686,"included_granted":50000000,"included_left":0,"purchased_left":-60085794,"read_only":true,"totals":{"purchased":86000000,"included":400000000,"expired":0,"charged":546085794}}}"#, "5b8979a2d9ffdf948a0cfdefff3da8c52b1c4479cd76696d0bcef4d0a0836264"),
+        (5, 3000, "3000,4,3112,246,0,4,305,288,27,1114,23,1592,4837", r#"{"money":{"plan":"guest","seat":"active","seat_seq":71,"overdraft":2500000,"month":685,"included_granted":50000000,"included_left":0,"purchased_left":-177811563,"read_only":true,"totals":{"purchased":83500000,"included":400000000,"expired":0,"charged":661311563}}}"#, "dff92d29144412b22611a183cda82df0952b19eb74f1e3ef5ed85fb01ff2ad62"),
+        (8, 3000, "3000,4,2453,181,0,4,264,294,27,943,141,1078,3962", r#"{"money":{"plan":"seat_always_on","seat":"past_due","seat_seq":65,"overdraft":1000000,"month":685,"included_granted":100000000,"included_left":0,"purchased_left":-38145793,"read_only":true,"totals":{"purchased":92000000,"included":400000000,"expired":0,"charged":530145793}}}"#, "ba8220263421d790aed269cf14875227dabeb2d86c3bd5366a22ab6143712691"),
+        (13, 3000, "3000,6,2920,213,1,2,296,285,30,506,201,2206,4495", r#"{"money":{"plan":"seat","seat":"active","seat_seq":59,"overdraft":4000000,"month":687,"included_granted":100000000,"included_left":33871623,"purchased_left":14000000,"read_only":false,"totals":{"purchased":93500000,"included":550000000,"expired":28053201,"charged":567575176}}}"#, "827f9dc6c09e3f9e1ad54b5c1ab1bc21ba7f39486c6d1b9e8b0f41365c2461cb"),
+        (21, 3000, "3000,5,2956,246,0,5,261,291,34,846,216,1847,4606", r#"{"money":{"plan":"seat","seat":"active","seat_seq":59,"overdraft":2500000,"month":686,"included_granted":100000000,"included_left":0,"purchased_left":-54926667,"read_only":true,"totals":{"purchased":103000000,"included":550000000,"expired":21540033,"charged":686386634}}}"#, "23a509648342a985931f75afbf0c3a75702abbf423bcd307ffef69e7ad595583"),
+        (34, 3000, "3000,6,2582,193,0,2,293,287,21,267,421,1487,4656", r#"{"money":{"plan":"seat_always_on","seat":"canceled","seat_seq":64,"overdraft":3000000,"month":687,"included_granted":100000000,"included_left":69300411,"purchased_left":0,"read_only":false,"totals":{"purchased":108000000,"included":550000000,"expired":46369116,"charged":542330473}}}"#, "892f8f58fd3b4f7a2bcfc65b158149b4fd452933549ffb4edd242d6986a35020"),
+        (99, 400, "400,1,408,31,0,0,45,41,2,46,0,0,556", r#"{"money":{"plan":"seat","seat":"active","seat_seq":5,"overdraft":3000000,"month":682,"included_granted":50000000,"included_left":16797993,"purchased_left":4500000,"read_only":false,"totals":{"purchased":7500000,"included":100000000,"expired":0,"charged":86202007}}}"#, "f322ad05760221b05c38b196e2ab0813f067248aa1c44f1640a8ab9bd38e56a9"),
+        (7, 1, "1,0,9,1,0,0,0,0,0,0,0,0,0", r#"{"money":{"plan":"seat_always_on","seat":"active","seat_seq":0,"overdraft":2000000,"month":681,"included_granted":100000000,"included_left":95731792,"purchased_left":0,"read_only":false,"totals":{"purchased":0,"included":100000000,"expired":0,"charged":4268208}}}"#, "c77f98c9af78d5719b6e3b129ee3fafd1f68bcb3021a745b0eb157b0e29681fd"),
+    ]
+}
+
+test "a seed ends where the rusts does byte for byte" {
+    let ends: Vec<Result<(), str>> = provide { std.tasks.PoolTasks } { std.tasks.par_map(rust_ends(), { end => ends_as(end) }) }
+    for end in move ends {
+        assert (end.err() ?? "") == ""
+    }
+}
+
+priv fn ends_as(end: (u64, u64, str, str, str)) -> Result<(), str> {
+    let (seed, steps, named, ledger, store) = end
+    let (counts, head, kept) = end_of(seed, steps)
+    if counts != named {
+        return .Err("seed $seed exercised $counts, not $named")
+    }
+    if head != ledger {
+        return .Err("seed $seed ends at $head, not $ledger")
+    }
+    let sha = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(kept)))
+    if sha != store {
+        return .Err("seed $seed keeps ${kept.len()} bytes, $sha, not $store")
+    }
+    .Ok(())
+}

@@ -1,0 +1,118 @@
+/// Asking for access, on the platform's page (docs/api.md, Asking for
+/// access; FIN-502). Someone signed in who opens a fragment they are not
+/// in is told so on its origin (auth.rs `refused`), with a link here, where
+/// they ask its owner for it: the fragment sends the request to the
+/// registry itself (`POST /signin/ask`, the router's alone: members.rs
+/// `ask_access`), naming its owner and its life, and the registry keeps it
+/// against them, who see it among their notices and are mailed
+/// (registry/asks.rs). The owner's identity never reaches the requester.
+///
+/// Someone with an invite to it waiting is sent to the invite instead
+/// (`/auth/fragment`, auth/invite.rs), as the page shows and again as it
+/// is sent (one may have come meanwhile); someone in it already is told
+/// so, with the way in. The page names the fragment's life (its npub), and
+/// a request for it after the name was deleted and made again asks no one
+/// (members.rs `ask_access`): a stranger's new fragment under the name is
+/// never told who asked the old one. The page is a sharing page's (share.rs): unframed,
+/// a form token bound to the session and this fragment, its button armed
+/// a moment after it shows, its POST from the platform's origin alone, so
+/// no fragment's page (its author's code) can ask in its visitor's name and
+/// learn whom they sign in as.
+namespace fragment.cell.auth.ask
+
+/// The form purpose of a fragment's request page: a token for one
+/// fragment's request asks for no other.
+priv fn purpose(name: str) -> str {
+    "ask:$name"
+}
+
+/// `GET /signin/asking`'s answer: the life asked of.
+@derive(std.Json, shape.Serde)
+priv struct Asking {
+    priv life: str,
+}
+
+/// The way on to the fragment, through its sign-in (which shows an invite
+/// first, and opens it for a member).
+priv fn signin(cfg: fragment.cell.config.Config, url: std.url.Url, name: str, back: str) -> str {
+    "/auth/fragment?name=${fragment.cell.auth.enc(name)}&return=${fragment.cell.auth.enc(back)}${fragment.cell.auth.address_query(cfg, url)}"
+}
+
+/// `GET /auth/fragment/ask?name=&return=`: "You don't have access to X",
+/// and Request access. Signed out: sign-in first, and back. An invite
+/// waiting on their emails: its page instead. In it already: said so,
+/// with the way in.
+pub fn page(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (name, back) = fragment.cell.auth.fragment_asked(url)?
+    let here = "/auth/fragment/ask?name=${fragment.cell.auth.enc(name)}&return=${fragment.cell.auth.enc(back)}${fragment.cell.auth.address_query(cfg, url)}"
+    let .Some((token, live)) = fragment.cell.auth.platform_session(req, env, url)? else { return fragment.cell.auth.to_login(cfg.platform(), here)? }
+    let waiting = fragment.cell.ask_registry<std.json.Value, fragment.cell.registry.invites.InvitesFor>(env, fragment.cell.registry.invites.InvitesFor { by: fragment.cell.registry.calls.By.Session(token.clone()), acting_for: .None })?
+    if (js.array(js.at(waiting, "invites")) is .Some(l) && l.any({ i => js.at(i, "fragment") == shape.of(name) })) {
+        return fragment.cell.auth.redirect(signin(cfg, url, name, back), [])?
+    }
+    let email = live.email.clone()
+    let who = fragment.cell.routed.Signed.new(live.identity, .None)
+    let life = match (try fragment.cell.share.ask<Asking>(env, url, name, who, worker.Method.Get, "/signin/asking", .None)) {
+        .Ok(asking) => asking.life.clone(),
+        .Err(e) if e.code == fragment.proto.ErrorCode.Conflict => return in_already(cfg, url, name, back, e.message())?,
+        .Err(e) => fail e,
+    }
+    let label = fragment.cell.share.label(name)
+    let you = match email {
+        .Some(e) => fragment.cell.auth.esc(e),
+        .None => "<code>${fragment.cell.auth.esc(who.identity.id)}</code>",
+    }
+    let body = "<p>Ask its owner for <b>${fragment.cell.auth.esc(label)}</b>. They see your email, $you, and can share it with you: you'll get an email if they do.</p><form method=\"post\" action=\"${fragment.cell.auth.esc(here)}\"><input type=\"hidden\" name=\"form\" value=\"${fragment.cell.auth.esc(fragment.core.form.issue(token, purpose(name), fragment.cell.js.now_ms()))}\"><input type=\"hidden\" name=\"life\" value=\"${fragment.cell.auth.esc(life)}\"><footer class=\"answer\"><button data-arm disabled>Request access</button></footer></form>"
+    fragment.cell.share.sheet_page(200, "You don't have access to $label", body, true)?
+}
+
+/// `POST /auth/fragment/ask?name=&return=`: the request, which the
+/// fragment sends the registry as its owner's, then said so. Asked again
+/// (or dismissed a while ago, which the requester is never told) it is
+/// said the same way, as asked already; a request refused (too many today,
+/// too many waiting) says why, with its status.
+pub fn asked(req: worker.Request, env: worker.Env, cfg: fragment.cell.config.Config, url: std.url.Url) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (name, back) = fragment.cell.auth.fragment_asked(url)?
+    // the form's token bound to the session (`poster`), the fragment asks as the person it names
+    let (_, live, fields) = match fragment.cell.share.poster(req, env, url, cfg.platform(), purpose(name))? {
+        .Ok(posted) => posted,
+        .Err(page) => return page,
+    }
+    let who = fragment.cell.routed.Signed.new(live.identity, .None)
+    let label = fragment.cell.auth.esc(fragment.cell.share.label(name))
+    // the life the page showed: a name made again since is asked nothing
+    let .Some(life) = fields.get_view("life").filter({ l => !l.is_empty() }) else {
+        return fragment.cell.share.sheet_page(400, "Not asked", "<p>This page is out of date: open it again to ask its owner.</p>", true)?
+    }
+    let asked = "${shape.text(js.obj([("life", js.text("$life"))]))}"
+    match (try fragment.cell.share.ask<fragment.cell.registry.asks.Asked>(env, url, name, who, worker.Method.Post, "/signin/ask", .Some(asked))) {
+        // an invite came while the page was open: it, as the page would show now
+        .Ok(fragment.cell.registry.asks.Asked { invited: true, .. }) => fragment.cell.auth.redirect(signin(cfg, url, name, back), [])?.with_status(303),
+        .Ok(fragment.cell.registry.asks.Asked { again, email, .. }) => {
+            let (title, said) = match again {
+                false => ("Request sent", "<p>We told the owner of <b>$label</b> that you asked for it.</p>"),
+                true => ("Asked already", "<p>You asked the owner of <b>$label</b> for it already.</p>"),
+            }
+            let body = "$said<p class=\"hint\">They see your email, ${fragment.cell.auth.esc(email)}. You'll get an email if they share it with you.</p>"
+            fragment.cell.share.sheet_page(200, title, body, true)?
+        }
+        .Err(e) if e.code == fragment.proto.ErrorCode.Conflict => in_already(cfg, url, name, back, e.message())?,
+        .Err(e) => {
+            if e.code.status() >= 500 { fail e }
+            fragment.cell.share.sheet_page(e.code.status(), "Not asked", "<p>${fragment.cell.auth.esc(e.message())}</p>", true)?
+        }
+    }
+}
+
+/// Someone in it already (`why`, the fragment's words): the way in.
+priv fn in_already(cfg: fragment.cell.config.Config, url: std.url.Url, name: str, back: str, why: str) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let label = fragment.cell.share.label(name)
+    let body = "<p>${fragment.cell.auth.esc(capitalized(why))}.</p><p><a href=\"${fragment.cell.auth.esc(signin(cfg, url, name, back))}\">Open ${fragment.cell.auth.esc(label)}</a></p>"
+    fragment.cell.share.sheet_page(200, "You're in $label", body, false)?
+}
+
+/// `why` with its first letter capitalized, as a sentence starts.
+priv fn capitalized(why: str) -> str {
+    let first = seq.text(seq.first_of(seq.chars(why), 1))
+    "${std.text.upper(first)}${why[first.len()..]}"
+}

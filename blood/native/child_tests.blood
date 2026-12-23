@@ -1,0 +1,489 @@
+/// Children, their pipes and groups, and this process' own signals.
+namespace child
+
+priv fn sh(move script: str) -> proc.Command {
+    proc.Command.new("sh").args(["-c", script])
+}
+
+priv fn soon() -> u64 needs { task.All } {
+    clock.after(os.secs(10))
+}
+
+priv fn text(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b)
+}
+
+/// All a pipe says to its end.
+priv fn all(move p: Option<Pipe>) -> str needs { task.All } {
+    let got: Vec<u8> = []
+    let buf = Vec.filled<u8>(4096, 0)
+    match move p {
+        .Some(pipe) => {
+            while (try pipe.read(mut buf)) is .Ok(n) && n > 0 {
+                got.push_bytes(buf[0..n])
+            }
+            pipe.close()
+        }
+        .None => got.push_str("no pipe")
+    }
+    text(got)
+}
+
+priv fn how_it_ended(got: Option<proc.Status>) -> str {
+    if got is .Some(s) { "$s" } else { "it runs" }
+}
+
+/// Whether a process has that number: a zombie has too.
+priv fn is_there(pid: str) -> bool needs { task.All } {
+    (try sh("kill -0 $pid 2>/dev/null").status()) is .Ok(s) && s.success()
+}
+
+priv fn gone_soon(pid: str) -> bool needs { task.All } {
+    let until = soon()
+    while is_there(pid) {
+        if clock.now() > until || !task.sleep(os.ms(10)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn says<T>(got: Result<T, os.Error>) -> str {
+    if got is .Err(e) { "$e" } else { "no error" }
+}
+
+priv fn refused(c: proc.Command, how: How) -> str needs { task.All } {
+    match (try start(c, how)) {
+        .Ok(kid) => {
+            kid.free()
+            "it runs"
+        }
+        .Err(e) => "${e.kind is .NotFound} $e",
+    }
+}
+
+test "a child's streams, one after the other" {
+    provide { task.Host } {
+        let kid = start(sh("read a; echo \"got $$a\"; cat; echo err >&2; exit 3"), How { stdin: true, stdout: true, stderr: true })?
+        assert is_there("${kid.id()}")
+        assert kid.try_wait() is .None
+        match kid.take_stdin() {
+            .Some(p) => {
+                assert says((try p.write_all("one\n"))) == "no error"
+                assert says((try p.write_all("two"))) == "no error"
+                p.close()
+            }
+            .None => assert false,
+        }
+        assert all(kid.take_stdin()) == "no pipe"
+        assert all(kid.take_stdout()) == "got one\ntwo"
+        assert all(kid.take_stderr()) == "err\n"
+        assert all(kid.take_stdout()) == "no pipe"
+        assert how_it_ended(kid.wait()) == "exit status: 3"
+        // as often as it is asked, and nothing is killed any more
+        kid.signal(KILL)
+        assert how_it_ended(kid.wait()) == "exit status: 3"
+        assert how_it_ended(kid.try_wait()) == "exit status: 3"
+        kid.free()
+    }
+}
+
+test "a child that does not start says why" {
+    provide { task.Host } {
+        let piped = How { stdin: true, stdout: true, stderr: true, group: true }
+        assert refused(proc.Command.new("no-such-program"), How {}) == "true No such file or directory (os error 2)"
+        assert refused(proc.Command.new("/no/such"), piped) == "true No such file or directory (os error 2)"
+        assert refused(sh("true").current_dir("/no/such"), piped) == "true No such file or directory (os error 2)"
+        assert refused(proc.Command.new("/etc/hosts"), piped) == "false Permission denied (os error 13)"
+    }
+}
+
+test "a child that hangs is waited for no longer than asked, and killed" {
+    provide { task.Host } {
+        let kid = start(sh("exec sleep 30"), How { stdout: true })?
+        let since = clock.now()
+        assert how_it_ended(kid.wait_until(clock.after(os.ms(50)))) == "it runs"
+        assert clock.now() - since >= os.ms(50)
+        kid.signal(TERM)
+        assert how_it_ended(kid.wait_until(soon())) == "signal: 15 (SIGTERM)"
+        assert clock.now() - since < os.secs(10)
+        kid.free()
+        // one whose stdin nobody took reads its end once it is waited for
+        let cat = start(proc.Command.new("cat"), How { stdin: true })?
+        assert how_it_ended(cat.wait_until(soon())) == "exit status: 0"
+        cat.free()
+    }
+}
+
+/// Whether a process of that number is there: a zombie is.
+priv fn there(pid: u32) -> bool needs { task.All } {
+    (try std.sys.Process.kill(pid.to_u64(), 0)) is .Ok(_)
+}
+
+test "a child that is only stopped has not ended" {
+    provide { task.Host } {
+        let linux = std.os.target() is .Linux
+        let stop: i32 = if linux { 19 } else { 17 }
+        let cont: i32 = if linux { 18 } else { 19 }
+        // often: whoever waits for it must be waiting already when it stops
+        for _ in 0..40 {
+            let kid = start(sh("exec sleep 30"), How {})?
+            let _ = task.sleep(os.ms(5))
+            kid.signal(stop)
+            assert how_it_ended(kid.wait_until(clock.after(os.ms(20)))) == "it runs"
+            assert !kid.exited()
+            kid.signal(cont)
+            assert how_it_ended(kid.wait_until(clock.after(os.ms(5)))) == "it runs"
+            kid.signal(stop)
+            kid.signal(KILL)
+            assert how_it_ended(kid.wait_until(soon())) == "signal: 9 (SIGKILL)"
+            kid.free()
+        }
+    }
+}
+
+test "a child that has ended is seen to, and its group is still its own" {
+    provide { task.Host } {
+        // it leaves a sleeper in its group
+        let kid = start(sh("sleep 30 & exit 3"), How { group: true })?
+        let pid = kid.id()
+        let until = soon()
+        let seen = task.select({ mut w => if kid.poll_exited(mut w) { .Some(true) } else if w.at(until) { .Some(false) } else { .None } }) ?? false
+        let twice = kid.exited()
+        let zombie = there(pid)
+        kid.signal_group(KILL)
+        let how = how_it_ended(kid.wait_until(soon()))
+        let after = there(pid)
+        kid.free()
+        assert seen && twice && zombie && !after
+        assert how == "exit status: 3"
+        let runs = start(sh("exec sleep 30"), How {})?
+        let early = runs.exited()
+        runs.signal(KILL)
+        let killed = how_it_ended(runs.wait_until(soon()))
+        let late = runs.exited()
+        runs.free()
+        assert !early && late
+        assert killed == "signal: 9 (SIGKILL)"
+    }
+}
+
+test "a child that has gone, or does not read" {
+    provide { task.Host } {
+        let gone = start(sh("exit 0").stdin(.Piped), How {})?
+        match gone.take_stdin() {
+            .Some(p) => {
+                assert how_it_ended(gone.wait()) == "exit status: 0"
+                assert says_in_the_end(p) == "Broken pipe (os error 32)"
+                p.close()
+            }
+            .None => assert false,
+        }
+        gone.free()
+        let deaf = start(sh("exec sleep 30").kill_on_drop(true), How { stdin: true })?
+        match deaf.take_stdin() {
+            .Some(p) => {
+                let much = Vec.filled<u8>(1_000_000, 97)
+                let late = if std.os.target() is .MacOs { "Operation timed out (os error 60)" } else { "Connection timed out (os error 110)" }
+                assert says((try p.write_by(much, clock.after(os.ms(50))))) == late
+                p.close()
+            }
+            .None => assert false,
+        }
+        deaf.free()
+    }
+}
+
+/// Every line `script` prints, and what ended them.
+priv fn lines_of(script: str, max: u64) -> (Vec<str>, str) needs { task.All } fails { os.Error } {
+    let kid = start(sh(script.clone()), How { stdout: true })?
+    let got: Vec<str> = []
+    let why = "no pipe"
+    match kid.take_stdout() {
+        .Some(p) => {
+            let lines = p.lines()
+            while lines.next(max) is .Some(line) {
+                got.push(line)
+            }
+            // and stays at its end
+            if lines.next(max) is .Some(more) {
+                got.push("after the end: $more")
+            }
+            why = if lines.failed() is .Some(e) { "$e" } else { "the end" }
+            lines.close()
+        }
+        .None => {}
+    }
+    let _ = kid.wait()
+    kid.free()
+    (got, why)
+}
+
+test "a child's lines" {
+    provide { task.Host } {
+        let any = std.u64.MAX
+        assert lines_of("printf 'a\\r\\nb\\n\\nr\\rr\\n\\r\\nlast'", any)? == (["a", "b", "", "r\rr", "", "last"], "the end")
+        assert lines_of("printf 'last\\r'", any)? == (["last\r"], "the end")
+        assert lines_of("true", any)? == ([], "the end")
+        // one that comes in pieces, some of them within a character
+        assert lines_of("printf 'one \\303'; sleep 0.1; printf '\\251\\ntw'; sleep 0.1; printf 'o\\n'", any)? == (["one é", "two"], "the end")
+        // the first that is no text ends them
+        assert lines_of("printf 'ok\\n\\377\\nmore\\n'", any)? == (["ok"], "stream did not contain valid UTF-8")
+        // each no longer than asked, cut between characters
+        assert lines_of("printf 'abcdefg\\nab\\nabc\\n'", 3)? == (["abc", "def", "g", "ab", "abc"], "the end")
+        assert lines_of("printf 'éé€a\\n'", 3)? == (["é", "é", "€", "a"], "the end")
+        assert lines_of("printf 'ééé'", 3)? == (["é", "é", "é"], "the end")
+        // more than one read takes, and more lines than are kept at once
+        let (many, _) = lines_of("i=0; while [ $$i -lt 20000 ]; do echo line $$i; i=$$((i+1)); done; head -c 300000 /dev/zero | tr '\\0' x; echo; echo after", any)?
+        assert many.len() == 20_002
+        assert many[19_999] == "line 19999"
+        assert many[20_000].len() == 300_000
+        assert many[20_001] == "after"
+    }
+}
+
+/// What a reader of `p` ends with once its scope is cancelled.
+priv fn reads(p: Pipe) -> str needs { task.All } {
+    let buf = Vec.filled<u8>(16, 0)
+    match (try p.read(mut buf)) {
+        .Ok(n) => "read $n",
+        .Err(e) => if net.is_cancelled(e) { "cancelled" } else { "$e" },
+    }
+}
+
+priv fn waits(c: Child) -> str needs { task.All } {
+    how_it_ended(c.wait())
+}
+
+priv fn runs_without_end() -> bool needs { task.All } {
+    (try output(sh("exec sleep 30"), clock.NEVER)) is .Ok(.None)
+}
+
+test "a cancelled task waits for no child" {
+    provide { task.Host } {
+        let kid = start(sh("exec sleep 30").kill_on_drop(true), How { stdout: true })?
+        let since = clock.now()
+        match kid.take_stdout() {
+            .Some(p) => {
+                scope {
+                    let a = fork { reads(p) }
+                    let b = fork { waits(kid) }
+                    let c = fork { runs_without_end() }
+                    let _ = task.sleep(os.ms(100))
+                    std.tasks.scope_token().cancel()
+                    assert std.tasks.Task.join_ok(move a) == "cancelled"
+                    assert std.tasks.Task.join_ok(move b) == "it runs"
+                    assert std.tasks.Task.join_ok(move c)
+                }
+                p.close()
+            }
+            .None => assert false,
+        }
+        assert clock.now() - since < os.secs(10)
+        kid.free()
+    }
+}
+
+/// The first line a child says, which is a pid.
+priv fn first_line(mut kid: Child) -> str needs { task.All } {
+    match kid.take_stdout() {
+        .Some(p) => {
+            let lines = p.lines()
+            let one = lines.next(100) ?? ""
+            lines.close()
+            one
+        }
+        .None => "",
+    }
+}
+
+test "a group ends with all it started, and a child let go runs on or not" {
+    provide { task.Host } {
+        // what outlives its shell is still the group's
+        let kid = start(sh("sleep 30 & echo $$!"), How { stdout: true, group: true })?
+        let sleeper = first_line(mut kid)
+        assert how_it_ended(kid.wait()) == "exit status: 0"
+        assert is_there(sleeper)
+        kid.signal_group(KILL)
+        assert gone_soon(sleeper)
+        kid.free()
+        // a session is a group too
+        let led = start(sh("sleep 30 & echo $$!; wait"), How { stdout: true, session: true })?
+        let other = first_line(mut led)
+        led.signal_group(TERM)
+        assert how_it_ended(led.wait()) == "signal: 15 (SIGTERM)"
+        assert gone_soon(other)
+        led.free()
+        // let go: this one runs to its end and leaves no zombie
+        let quick = start(sh("sleep 0.3"), How {})?
+        let its = "${quick.id()}"
+        quick.free()
+        assert is_there(its)
+        assert gone_soon(its)
+        // and this one is ended
+        let bound = start(sh("exec sleep 30").kill_on_drop(true), How {})?
+        let pid = "${bound.id()}"
+        let since = clock.now()
+        bound.free()
+        assert gone_soon(pid)
+        assert clock.now() - since < os.secs(10)
+    }
+}
+
+test "a whole run, with what it reads, a limit and more than a pipe holds" {
+    provide { task.Host } {
+        let cases = [("echo out; echo err >&2; exit 4", "", "exit status: 4|out\n|err\n"), ("cat; echo e >&2", "in", "exit status: 0|in|e\n"), ("exit 1", "nobody reads it", "exit status: 1||")]
+        for (script, input, want) in cases {
+            let got = output_of(sh(script.clone()), input, soon())?
+            assert got is .Some(o) && "${o.status}|${text(o.stdout)}|${text(o.stderr)}" == want
+        }
+        // its input is nothing unless it is told
+        assert output(sh("cat; echo end"), soon())? is .Some(o) && text(o.stdout) == "end\n"
+        assert output(sh("echo quiet").stdout(.Null), soon())? is .Some(o) && o.stdout.is_empty()
+        let much = Vec.filled<u8>(3_000_000, 120)
+        assert output_of(sh("tee /dev/stderr"), much, soon())? is .Some(o) && o.stdout == much && o.stderr == much
+        // a limit ends one that hangs, and one that only closed its streams
+        assert output(sh("exec sleep 30"), clock.after(os.ms(50)))? is .None
+        assert output(sh("exec >/dev/null 2>&1; exec sleep 30"), clock.after(os.ms(50)))? is .None
+        assert output_of(sh("exec sleep 30"), much, clock.after(os.ms(50)))? is .None
+        assert says((try output(proc.Command.new("no-such-program"), soon()))) == "No such file or directory (os error 2)"
+    }
+}
+
+/// Whether child `n` said back what it was told.
+priv fn asks(n: u64) -> bool needs { task.All } {
+    let said = "$n ".repeat(2000)
+    (try output_of(proc.Command.new("cat"), said, soon())) is .Ok(.Some(o)) && text(o.stdout) == said
+}
+
+test "many children at once" {
+    provide { task.Host } {
+        let good = std.sync.Atomic.new(0u64)
+        scope {
+            let asked = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            for n in 0..60 {
+                asked.push_linear(fork { asks(n) })
+            }
+            Vec.drain_with(move asked, { move t => if std.tasks.Task.join_ok(move t) { let _ = good.fetch_add(1, .AcqRel) } })
+        }
+        assert good.load(.Acquire) == 60
+    }
+}
+
+/// Sends this process `sig`, and what `s` hears of it.
+priv fn heard(s: Signals, sig: i32) -> i32 needs { task.All } {
+    proc.signal(os.pid(), sig)
+    s.recv() ?? 0
+}
+
+/// Why no listener hears `sig`.
+priv fn unheard(sig: i32) -> str needs { task.All } {
+    match (try signals([sig])) {
+        .Ok(s) => {
+            s.free()
+            "it does"
+        }
+        .Err(e) => "$e",
+    }
+}
+
+test "this process' own signals" {
+    provide { task.Host } {
+        default_action(HUP)?
+        assert !ignored(HUP)
+        let both = base.sure((try signals([HUP, TERM])), "a listener")
+        assert !ignored(HUP)
+        for sig in [HUP, TERM, HUP] {
+            assert heard(both, sig) == sig
+        }
+        // each listener hears it, on whatever thread it waits
+        let hups = base.sure((try signals([HUP])), "a listener")
+        scope {
+            let a = fork { both.recv() }
+            let b = fork { hups.recv() }
+            let _ = task.sleep(os.ms(20))
+            proc.signal(os.pid(), HUP)
+            assert std.tasks.Task.join_ok(move a) == .Some(HUP)
+            assert std.tasks.Task.join_ok(move b) == .Some(HUP)
+            let c = fork { hups.recv() }
+            std.tasks.scope_token().cancel()
+            assert std.tasks.Task.join_ok(move c) == .None
+        }
+        // one that goes takes nothing from the others
+        hups.free()
+        assert heard(both, HUP) == HUP
+        both.free()
+        // as they were before: ignored, if they were
+        ignore(HUP)?
+        assert ignored(HUP)
+        proc.signal(os.pid(), HUP)
+        let again = base.sure((try signals([HUP])), "a listener")
+        assert heard(again, HUP) == HUP
+        again.free()
+        assert ignored(HUP)
+        // a child has it ignored too, unless told otherwise
+        assert "${sh("kill -HUP $$$$; exit 5").status()?}" == "exit status: 5"
+        assert "${sh("kill -HUP $$$$; exit 5").default_signals([HUP]).status()?}" == "signal: 1 (SIGHUP)"
+        default_action(HUP)?
+        assert !ignored(HUP)
+        assert unheard(KILL) == "Invalid argument (os error 22)"
+        assert unheard(99) == "Invalid argument (os error 22)"
+        assert says((try ignore(KILL))) == "Invalid argument (os error 22)"
+    }
+}
+
+/// What a write to `p` says once nobody can read it. Not at once: a child
+/// another task is starting holds a copy of every file of ours from its fork
+/// to its exec, a moment.
+priv fn says_in_the_end(p: Pipe) -> str needs { task.All } {
+    let until = clock.after(os.secs(1))
+    loop {
+        let said = says((try p.write_all("anybody?")))
+        if said != "no error" || clock.now() >= until {
+            return said
+        }
+        let _ = task.sleep(os.ms(1))
+    }
+}
+
+/// Makes `rounds` pipes while children start, and lets go of their reading
+/// ends: how many somebody else still holds.
+priv fn held_by_others(rounds: u64) -> u64 needs { task.All } {
+    let held = 0u64
+    for _ in 0..rounds {
+        let (reads, writes) = proc.pipe() catch { _ => (-1i32, -1i32) }
+        proc.shut(reads)
+        let p = Pipe { fd: std.os.from_raw(writes) }
+        if says_in_the_end(p) != "Broken pipe (os error 32)" {
+            held += 1
+        }
+        p.close()
+    }
+    held
+}
+
+/// Children that stay, and with them what they got by accident.
+priv fn sleepers(count: u64) -> u64 needs { task.All } {
+    let all = Vec.new_linear<Child>()
+    for _ in 0..count {
+        all.push_linear(base.sure((try start(sh("exec sleep 30").kill_on_drop(true), How {})), "a sleeper"))
+        let _ = task.sleep(os.ms(2))
+    }
+    let _ = task.sleep(os.secs(2))
+    Vec.drain_with(move all, { move kid => kid.free() })
+    0
+}
+
+test "children started at once hold no pipe of each other's" {
+    provide { task.Host } {
+        let held = std.sync.Atomic.new(0u64)
+        scope {
+            let all = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+            for n in 0..16 {
+                all.push_linear(fork { if n % 2 == 0 { sleepers(20) } else { held_by_others(20_000) } })
+            }
+            Vec.drain_with(move all, { move t => { let _ = held.fetch_add(std.tasks.Task.join_ok(move t), .AcqRel) } })
+        }
+        assert held.load(.Acquire) == 0
+    }
+}

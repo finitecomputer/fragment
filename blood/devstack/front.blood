@@ -1,0 +1,445 @@
+/// The node's front door: the port its clients use (the e2e's, a browser's,
+/// the CLI's, the cell's own calls to its platform URL), each connection
+/// passed byte for byte to the runtime that runs the Worker, past `wrangler
+/// dev`'s own proxy.
+///
+/// wrangler answers on its port through a proxy of its own (its
+/// ProxyWorker, a Durable Object in a second workerd), which sends each
+/// request on to the Worker's runtime over connections it pools. That
+/// runtime closes a connection idle 5 s, and a request the proxy writes onto
+/// one as it closes is lost: the proxy asks a GET or HEAD again, and answers
+/// anything else 500 "Network connection lost" (a test's PUT in CI run
+/// 40341674686, a CLI approval's POST in 40404853530; tests/front_door.rs
+/// makes it happen at will). Pages' module requests went unanswered behind
+/// it too, under load (the chat's fit, a shell reloaded: CI runs
+/// 41086455263, 41092418386), which a Worker of a few lines reproduced
+/// there and never past it. So the node's port is ours: each connection a
+/// client opens is one connection to the runtime, nothing between them that
+/// reads a request, and no pool.
+///
+/// Each request and its answer is a line of the node's log (`[front] GET
+/// /x 200 (3ms)`, framing.rs), as wrangler's proxy wrote one: wrangler
+/// writes none of the runtime's own. A request a connection closed on
+/// unanswered says so.
+///
+/// wrangler names the runtime's address only in its debug output, where its
+/// proxy is told of each start and restart (`reloadStart`, then
+/// `reloadComplete` with the address; a restart moves the port): the node's
+/// log is read for it as wrangler writes it (`heard`), and a connection
+/// opened during a restart waits for the next address, as wrangler's proxy
+/// holds a request (docs/technical-debt-ledger.md).
+namespace fragment.devstack.front
+
+/// What wrangler's debug output tells its proxy as the runtime restarts.
+priv const RESTARTING: str = "\"type\":\"reloadStart\""
+/// … and once it runs, with its address.
+priv const RESTARTED: str = "\"type\":\"reloadComplete\""
+
+/// The longest a connection waits for the runtime: through a restart (a
+/// rebuild's, the e2e's reload), as wrangler's proxy would hold its
+/// request. Past it, it is closed.
+priv const RUNTIME_WAIT: u64 = 90_000_000_000
+/// How long a client may keep its end once the runtime has closed the
+/// connection and all it said is passed on. Not in the Rust, whose pass was a
+/// thread that ended with the process: here `Stack.run` waits for it, and a
+/// browser keeps such a connection for minutes, so a stopped node's `dev`
+/// never ended (Boat, 2026-12-23).
+priv const LINGER: u64 = 1_000_000_000
+
+/// The runtime's address as wrangler last told its proxy (`port`), whether
+/// it is restarting, and whether wrangler is gone (its output ended).
+@derive(Copy, Eq)
+struct Runtime {
+    port: Option<u16>,
+    restarting: bool,
+    gone: bool,
+}
+
+/// The front door's shared state: the runtime, and its changes.
+struct Heard {
+    runtime: chan.Watch<Runtime>,
+}
+
+fn Heard.new() -> Heard {
+    Heard { runtime: chan.Watch.new(Runtime { port: .None, restarting: false, gone: false }) }
+}
+
+fn Heard.share(me: Heard) -> Heard {
+    Heard { runtime: me.runtime.share() }
+}
+
+fn Heard.free(move me: Heard) {
+    let Heard { runtime } = move me
+    runtime.free()
+}
+
+/// One line of wrangler's output.
+fn Heard.line(me: Heard, line: [u8]) {
+    let line = std.text.from_utf8_lossy(line)
+    if line.contains(RESTARTING) {
+        me.runtime.update({ mut r => r.restarting = true })
+    } else if line.contains(RESTARTED) {
+        // a restart that names no runtime leaves the last one named:
+        // `named` fails a start that never heard one
+        if runtime_port(line) is .Some(port) {
+            me.runtime_at(port)
+        }
+    }
+}
+
+/// The runtime's port, told outright: celld's, which says it is ready
+/// on the port it was given (celld.rs) and never moves it.
+fn Heard.runtime_at(me: Heard, port: u16) {
+    me.runtime.update({ mut r => {
+        r.port = .Some(port)
+        r.restarting = false
+    } })
+}
+
+/// wrangler's output ended: it is gone.
+fn Heard.ended(me: Heard) {
+    me.runtime.update({ mut r => r.gone = true })
+}
+
+/// The runtime's port once wrangler has named one, waiting at most
+/// `wait`: `None` when it did not, or wrangler is gone.
+fn Heard.named(me: Heard, wait: u64) -> Option<u16> needs { task.Waits } {
+    me.running(.None, wait)
+}
+
+/// The runtime's port once it runs, and is not `not` (a port that
+/// refused a connection: the runtime restarted from it); `None` when it
+/// is gone, or `wait` passed.
+fn Heard.running(me: Heard, not: Option<u16>, wait: u64) -> Option<u16> needs { task.Waits } {
+    let until = clock.after(wait)
+    let got = task.select<Option<u16>>({ mut w => {
+        let seen = me.runtime.version()
+        while me.runtime.poll(mut seen, w) is .Some(true) {}
+        let r = me.runtime.get()
+        if r.gone {
+            .Some(.None)
+        } else if r.port.is_some() && !r.restarting && r.port != not {
+            .Some(r.port)
+        } else if w.at(until) {
+            .Some(.None)
+        } else {
+            .None
+        }
+    } })
+    got ?? .None
+}
+
+/// The runtime's port in a `reloadComplete` line of wrangler's debug
+/// output: its `userWorkerUrl` on 127.0.0.1, as wrangler runs it.
+fn runtime_port(line: str) -> Option<u16> {
+    let (_, url) = base.split_once(line, "\"userWorkerUrl\":{")?
+    let (url, _) = base.split_once(url, "}")?
+    if !url.contains("\"hostname\":\"127.0.0.1\"") {
+        return .None
+    }
+    let (_, port) = base.split_once(url, "\"port\":\"")?
+    let (port, _) = base.split_once(port, "\"")?
+    nums.read_u16(port).filter({ p => p != 0 })
+}
+
+/// A boot's log: wrangler's lines and the front door's requests, one file,
+/// each line written whole at its end.
+struct Log {
+    file: std.sync.Shared<std.os.Fd>,
+}
+
+/// A log to `file`, opened to append.
+fn Log.new(move file: files.File) -> Log {
+    Log { file: std.sync.Shared.new((move file).into_fd()) }
+}
+
+fn Log.share(me: Log) -> Log {
+    Log { file: me.file.share() }
+}
+
+fn Log.write(me: Log, bytes: [u8]) needs { os.All } {
+    let _ = me.file.with({ fd => try std.os.write_all(fd, bytes) })
+}
+
+fn Log.free(move me: Log) needs { os.All } {
+    let Log { file } = move me
+    std.sync.Shared.release_with(move file, { move fd => std.os.close_quiet(move fd) })
+}
+
+/// A port of 127.0.0.1, bound for as long as any of its handles is kept
+/// (Rust's `Arc<TcpListener>`).
+pub struct Held {
+    listener: std.sync.Shared<net.Listener>,
+}
+
+fn Held.new(move listener: net.Listener) -> Held {
+    Held { listener: std.sync.Shared.new(move listener) }
+}
+
+pub fn Held.share(me: Held) -> Held {
+    Held { listener: me.listener.share() }
+}
+
+pub fn Held.port(me: Held) -> u16 needs { task.All } {
+    base.sure(me.listener.with({ l => try l.port() }), "a bound listener's address")
+}
+
+pub fn Held.free(move me: Held) needs { task.All } {
+    let Held { listener } = move me
+    std.sync.Shared.release_with(move listener, { move l => l.close() })
+}
+
+/// The node's port, listened on from before wrangler starts until the node
+/// is let go: connections accepted on it are passed to the runtime.
+struct Front {
+    stop: chan.Watch<bool>,
+    accepting: chan.Asked<()>,
+}
+
+/// What a front door's accept loop holds.
+struct Accepting {
+    held: Held,
+    heard: Heard,
+    log: Log,
+    stop: chan.Watch<bool>,
+    done: chan.Answer<()>,
+}
+
+/// One client's connection, to be passed on.
+struct Passing {
+    client: net.Stream,
+    heard: Heard,
+    log: Log,
+}
+
+/// Passes what `held` accepts (the node's port, bound by its maker:
+/// `NodeOptions.listener`) to the runtime `heard` names, each request a
+/// line of `log` (the boot's).
+fn Front.serve(stack: fragment.devstack.Stack, held: Held, heard: Heard, log: Log) -> Front {
+    let stop = chan.Watch.new(false)
+    let (done, accepting) = chan.once<()>()
+    stack.jobs.go(.Accept(Accepting { held: held.share(), heard: heard.share(), log: log.share(), stop: stop.share(), done: move done }))
+    Front { stop: move stop, accepting: move accepting }
+}
+
+/// Its accept loop.
+fn accepts(stack: fragment.devstack.Stack, move a: Accepting) needs { task.All } {
+    loop {
+        let next = task.select<Option<net.Stream>>({ mut w => {
+            if a.stop.is(true, w) {
+                .Some(.None)
+            } else {
+                match a.held.listener.with({ l => l.poll(mut w) }) {
+                    .Some(.Ok(client)) => .Some(.Some(move client)),
+                    // looked for again
+                    .Some(.Err(_)) | .None => .None,
+                }
+            }
+        } })
+        match move next {
+            // one task a connection, as long as it is open
+            .Some(.Some(client)) => stack.jobs.go(.Pass(Passing { client: move client, heard: a.heard.share(), log: a.log.share() })),
+            .Some(.None) | .None => break,
+        }
+    }
+    a.free()
+}
+
+fn Accepting.free(move a: Accepting) needs { task.All } {
+    let Accepting { held, heard, log, stop, done } = move a
+    held.free()
+    heard.free()
+    log.free()
+    stop.free()
+    let _ = done.send(())
+}
+
+/// Its listener let go (the port stays its maker's, for the node's next
+/// life). Connections still open end with the runtime's.
+fn Front.free(move me: Front) needs { task.All } {
+    let Front { stop, accepting } = move me
+    let _ = stop.set(true)
+    let _ = accepting.recv()
+    stop.free()
+}
+
+fn Passing.free(move p: Passing) needs { task.All } {
+    let Passing { client, heard, log } = move p
+    client.close()
+    heard.free()
+    log.free()
+}
+
+fn passes(move p: Passing) needs { task.All } {
+    pass(p.client, p.heard, p.log)
+    p.free()
+}
+
+/// The runtime `heard` names, dialed: none once it is gone.
+priv fn reached(heard: Heard) -> Option<net.Stream> needs { task.All } {
+    let refused: Option<u16> = .None
+    loop {
+        let port = heard.running(refused, RUNTIME_WAIT)?
+        match (try net.connect("127.0.0.1", port, clock.NEVER)) {
+            .Ok(s) => return .Some(move s),
+            .Err(e) => {
+                if !(e.kind is .ConnectionRefused) {
+                    return .None
+                }
+                // restarted from that port before wrangler said so: the next
+                refused = .Some(port)
+            }
+        }
+    }
+}
+
+/// A request asked and not yet answered, and when.
+struct Question {
+    method: str,
+    path: str,
+    at: u64,
+}
+
+/// One client's connection, passed to the runtime both ways until either
+/// side ends it, each request and its answer a line of `log`. One task does
+/// both ways (the Rust had a thread for each).
+fn pass(client: net.Stream, heard: Heard, log: Log) needs { task.All } {
+    let Some(runtime) = reached(heard) else { return }
+    // the requests asked and not yet answered, oldest first: an HTTP/1.1
+    // connection answers them in order
+    let asked: Vec<Question> = []
+    let requests = fragment.devstack.framing.Framer.new(.Requests)
+    let responses = fragment.devstack.framing.Framer.new(.Responses)
+    let (up, down) = (Way.new(), Way.new())
+    let until = clock.NEVER
+    loop {
+        let waits: Vec<(i32, bool)> = []
+        let moved = false
+        if !up.done {
+            moved = up.step(client, runtime, mut waits, { bytes => {
+                let at = 0u64
+                while requests.next(bytes, mut at, false) is .Some(head) {
+                    if head is .Request { method, path } {
+                        asked.push(Question { method: method.clone(), path: path.clone(), at: clock.now() })
+                    }
+                }
+            } })
+            if up.done {
+                // the client's end done (closed, or failed), the runtime's is
+                // closed whole, as a proxy does once its client goes: workerd
+                // keeps a connection it is only half-closed on, and so would
+                // this task waiting on it (a reload's dropped streams and
+                // sockets, by the thousand). A client that half-closes and waits
+                // for its answer gets none; no client here does.
+                runtime.shutdown()
+            }
+        }
+        if !down.done {
+            let answered = down.step(runtime, client, mut waits, { bytes => {
+                let at = 0u64
+                loop {
+                    let head_request = asked.len() > 0 && asked[0].method == "HEAD"
+                    let Some(head) = responses.next(bytes, mut at, head_request) else { break }
+                    if head is .Response { status } {
+                        // an interim answer (100, 103) is not the request's
+                        if status >= 100 && status < 200 && status != 101 {
+                            continue
+                        }
+                        if asked.len() > 0 {
+                            let q = base.sure((try asked.remove(0)), "the oldest question")
+                            log.write(std.bytes.of_str(fragment.devstack.framing.said(q.method, q.path, status, (clock.now() - q.at) / 1_000_000)))
+                        }
+                    }
+                }
+            } })
+            moved = moved || answered
+            if down.done {
+                let _ = try client.shutdown_write()
+                until = clock.after(LINGER)
+            }
+        }
+        if up.done && down.done {
+            break
+        }
+        if !moved && waits.len() > 0 && !(task.any_ready(waits, until) is .Ready) {
+            break
+        }
+    }
+    runtime.close()
+    for q in asked {
+        log.write(std.bytes.of_str("[front] ${q.method} ${base.first_chars(q.path, 200)} unanswered: its connection closed after ${(clock.now() - q.at) / 1_000_000}ms\n"))
+    }
+}
+
+/// One way through: `from`'s bytes to `to` until `from` ends (or either
+/// fails).
+struct Way {
+    /// Read and seen, and passed on up to `at`.
+    held: Vec<u8>,
+    at: u64,
+    done: bool,
+}
+
+priv const READ_BYTES: u64 = 64 * 1024
+
+fn Way.new() -> Way {
+    Way { held: [], at: 0, done: false }
+}
+
+/// Reads or writes what it can now, and whether it did; what it waits for
+/// goes into `waits`.
+fn Way.step(mut me: Way, from: net.Stream, to: net.Stream, mut waits: Vec<(i32, bool)>, seen: |[u8]| -> ()) -> bool needs { task.All } {
+    let moved = false
+    if me.at == me.held.len() {
+        let buf = Vec.zeroed_u8(READ_BYTES)
+        match (try from.try_read(mut buf)) {
+            .Ok(n) => {
+                moved = true
+                if n == 0 {
+                    me.done = true
+                } else {
+                    // seen first: a request is recorded before the runtime can answer
+                    // it, and one that never went on is still said, unanswered
+                    seen(buf[0..n])
+                    buf.truncate(n)
+                    me.held = buf
+                    me.at = 0
+                }
+            }
+            .Err(e) => if e.kind is .WouldBlock {
+                waits.push((from.raw_fd(), false))
+            } else {
+                me.done = true
+            }
+        }
+    }
+    if !me.done && me.at < me.held.len() {
+        match (try to.try_write(me.held[me.at..me.held.len()])) {
+            .Ok(n) => {
+                moved = moved || n > 0
+                me.at += n
+            }
+            .Err(e) => if e.kind is .WouldBlock {
+                waits.push((to.raw_fd(), true))
+            } else {
+                me.done = true
+            }
+        }
+    }
+    moved
+}
+
+/// `from`'s bytes to `to` until `from` ends (or either fails), each read
+/// `seen` before it is passed on, then `to`'s writing side shut, as
+/// `from`'s was.
+fn copy(from: net.Stream, to: net.Stream, seen: |[u8]| -> ()) needs { task.All } {
+    let way = Way.new()
+    while !way.done {
+        let waits: Vec<(i32, bool)> = []
+        let moved = way.step(from, to, mut waits, seen)
+        if !moved && !way.done && task.any_ready(waits, clock.NEVER) is .Cancelled {
+            break
+        }
+    }
+    let _ = try to.shutdown_write()
+}

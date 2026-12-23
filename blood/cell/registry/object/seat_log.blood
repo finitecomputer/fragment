@@ -1,0 +1,236 @@
+/// An org's seat history, written (docs/billing.md, "Seat history"; the
+/// rules are `fragment_core::seat_log`): the registry's one writer of
+/// seats. A statement that writes a seat's state (its `org_members` row,
+/// or its org's standing in `orgs`) runs only through `exec` (`rows`),
+/// inside a change (`changed`) that names who makes it (`by`); anywhere
+/// else it is refused (`refuse`, in the registry's `exec` and `rows` and
+/// content.rs's `Tx`), so no path changes a seat unlogged.
+///
+/// A change runs in one transaction (`transactionSync`): it reads an org's
+/// seats before its first write there, and once its writes are done it
+/// reads them again and logs each seat that differs, one entry a seat, in
+/// that org's governance log. A change that fails, or whose log fails,
+/// rolls back whole: no seat changes unlogged. A step done again changes no
+/// seat, so it logs nothing. Each entry's request is the seat's own count of them
+/// (`seat:<id>:<n>`), which no client's takes (theirs are prefixed by kind).
+namespace fragment.cell.registry.object.seat_log
+
+/// A change open now: a Durable Object runs one event at a time and a
+/// change is synchronous, so at most one is.
+@derive(Default)
+priv struct Open {
+    /// Who makes it, and its actor: an npub, an operator's name, `stripe`
+    /// or `system`.
+    priv by: Option<(fragment.core.seat_log.By, str)>,
+    priv moved: Option<fragment.core.seat_log.Move>,
+    /// Each org it wrote, its seats as they were before its first write
+    /// there (a few orgs: a move's two, a wipe's few).
+    priv before: Vec<(str, Vec<Read>)>,
+}
+
+/// One of an org's seats as read, by its row's id (in id order), with
+/// when its row was made.
+priv struct Read {
+    priv id: str,
+    priv since: i64,
+    priv seat: fragment.core.seat_log.Seat,
+}
+
+pub fn OPEN() -> worker.RefCell<Option<Open>> needs { worker.Host } {
+    worker.local("fragment.cell.registry.object.seat_log.OPEN", { => .None })
+}
+
+/// The actor of a change Stripe's subscription made.
+pub const STRIPE: str = "stripe"
+/// The actor of a change the registry made by itself.
+pub const SYSTEM: str = "system"
+
+/// Runs `f`, a change to seats, then logs every seat it changed; one that
+/// fails logs nothing (its transaction rolls back: `seats_changed`).
+priv fn changed<T>(sql: worker.SqlStorage, f: () -> Result<T, fragment.cell.error.CellError> from {}) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let opened = OPEN().replace(.Some(Open.default()))
+    assert opened.is_none() // a change opens inside no other: seats_changed runs one inside another as its own
+    let done = f()
+    let open = base.must(OPEN().replace(.None), "a change is open until it ends")
+    let answer = done?
+    log(sql, open)?
+    answer
+}
+
+/// Names who makes the change open now: once (the same again is no
+/// change; another is a contradiction).
+pub fn by(who: fragment.core.seat_log.By, actor: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(open) = OPEN().get() else { fail fragment.cell.error.CellError.host("a seat's maker ($actor) named outside a change") }
+    match open.by {
+        .None => {
+            open.by = .Some((who, actor.clone()))
+            OPEN().set(.Some(open))
+        },
+        .Some((b, a)) if b == who && a == actor => {},
+        .Some((b, a)) => fail fragment.cell.error.CellError.host("a seat change by $a (${named(b)}) named another maker, $actor (${named(who)})"),
+    }
+}
+
+/// A maker as Rust's `{:?}` writes it.
+priv fn named(who: fragment.core.seat_log.By) -> str {
+    match who {
+        .Admin => "Admin",
+        .Person => "Person",
+        .Staff => "Staff",
+        .Stripe => "Stripe",
+        .System => "System",
+    }
+}
+
+/// The change open now moves a person from the org `from` to `to`.
+pub fn moved(from: str, to: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(open) = OPEN().get() else { fail fragment.cell.error.CellError.host("a move named outside a change") }
+    open.moved = .Some(fragment.core.seat_log.Move { from: from.clone(), to: to.clone() })
+    OPEN().set(.Some(open))
+}
+
+/// The one way a seat's state is written: `q`, a write to `org`'s seats (a
+/// row of its `org_members`, or its `orgs` row), inside a change that named
+/// its maker. `org`'s seats are read before the change's first write there.
+pub fn exec(sql: worker.SqlStorage, org: str, q: str, move binds: Vec<worker.SqlStorageValue>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    before_write(sql, org, q)?
+    let _ = sql.exec(q, binds) catch { e => fail e.cell() }
+
+}
+
+/// `exec`, its rows read (`RETURNING`).
+pub fn rows<T: shape.Serde>(sql: worker.SqlStorage, org: str, q: str, move binds: Vec<worker.SqlStorageValue>) -> Vec<T> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    before_write(sql, org, q)?
+    let cursor = sql.exec(q, binds) catch { e => fail e.cell() }
+    cursor.to_array<T>() catch { e => fail e.cell() }
+}
+
+/// Before `q` writes `org`'s seats: inside a change that named its maker,
+/// and their state read, the first time the change writes there.
+priv fn before_write(sql: worker.SqlStorage, org: str, q: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.core.seat_log.writes_seats(q) {
+        fail fragment.cell.error.CellError.host("the seat writer takes writes to seats alone: $q")
+    }
+    let .Some(open) = OPEN().get() else { fail fragment.cell.error.CellError.host("a seat written outside a change: $q") }
+    if open.by.is_none() {
+        fail fragment.cell.error.CellError.host("a seat change writes before naming who makes it: $q")
+    }
+    let first = !open.before.any({ pair => pair.0 == org })
+    if first {
+        let seats = seats_of(sql, org)?
+        open.before.push((org.clone(), seats))
+        OPEN().set(.Some(open))
+    }
+
+}
+
+/// Refuses `q` when it writes a seat's state: only `exec` does, logged.
+pub fn refuse(q: str) fails { fragment.cell.error.CellError } {
+    match fragment.core.seat_log.writes_seats(q) {
+        true => fail fragment.cell.error.CellError.host("a seat is written only through its log (registry/object/seat_log.rs): $q"),
+        false => {},
+    }
+}
+
+/// A change left open past its event: none is, as each is synchronous,
+/// unless a panic cut one short. One found when an event begins is dropped,
+/// unlogged, and said loudly, so the event's own changes log.
+pub fn none_left_open() needs { worker.Host } {
+    if OPEN().replace(.None) is .Some(open) {
+        let orgs: Vec<str> = open.before.map({ pair => let (o, _) = pair; o.clone() })
+        worker.console_error("${shape.text(js.obj([("seat-change-left-open", shape.of(orgs))]))}")
+    }
+}
+
+/// `org`'s seats now, held or offered, each good as `Held::good` says.
+/// Bounded: `SEATS_READ_MAX`, past which the change fails.
+priv fn seats_of(sql: worker.SqlStorage, org: str) -> Vec<Read> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let held = sql.exec("SELECT id, name, created_at, status FROM orgs WHERE id = ?", [org.bound()]) catch { e => fail e.cell() }
+    let org_row = held.to_array<fragment.cell.registry.object.orgs.OrgRow>() catch { e => fail e.cell() }
+    let status = match org_row.get_view(0) {
+        .Some(o) => o.status()?,
+        .None => Option<fragment.core.org.Status>.None,
+    }
+    let members = sql
+        .exec("SELECT ${fragment.cell.registry.object.orgs.MEMBER_COLUMNS} FROM org_members m WHERE m.org = ? AND m.seat IS NOT NULL ORDER BY m.id LIMIT ?", [org.bound(), .Integer(fragment.core.seat_log.SEATS_READ_MAX.to_i64() + 1)])  catch { e => fail e.cell() }
+    let rows = members.to_array<fragment.cell.registry.object.orgs.MemberRow>()  catch { e => fail e.cell() }
+    if rows.len() > fragment.core.seat_log.SEATS_READ_MAX {
+        fail fragment.cell.error.CellError.host("$org holds more than ${fragment.core.seat_log.SEATS_READ_MAX} seats")
+    }
+    rows.map({ m =>
+            let kind = (m.seat()? ?? fail fragment.cell.error.CellError.host("${m.id} was read for its seat and holds none"))
+            let comped = m.comped != 0
+            let good = (fragment.core.org.Held { kind, comped, status, sleeps: false }).good()
+            Read { id: m.id.clone(), since: m.added_at, seat: fragment.core.seat_log.Seat { person: m.person.clone(), kind, comped, good } }
+        })
+}
+
+/// Logs each seat `open` changed, in its org's governance log: what the
+/// change is called, who made it, and the seat as it was and became.
+priv fn log(sql: worker.SqlStorage, open: Open) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some((by, actor)) = open.by else {
+        assert open.before.is_empty() // a seat is written only once its change names its maker
+        return
+    }
+    let now = fragment.cell.js.now_ms()
+    for (org, before) in open.before {
+        let after = seats_of(sql, org)?
+        // both in id order: each seat once, as it was and as it is
+        let (i, j) = (0u64, 0u64)
+        while i < before.len() || j < after.len() {
+            let (from, to) = match (before.get_cloned(i), after.get_cloned(j)) {
+                (.Some(b), .Some(a)) if b.id == a.id => (Option.Some(b), Option.Some(a)),
+                (.Some(b), .Some(a)) if b.id < a.id => (Option.Some(b), Option<Read>.None),
+                (.Some(b), .None) => (Option.Some(b), Option<Read>.None),
+                (_, a) => (Option<Read>.None, a),
+            }
+            i += if from.is_some() { 1 } else { 0 }
+            j += if to.is_some() { 1 } else { 0 }
+            let read = base.must(base.either(to.clone(), from.clone()), "a seat is read before or after")
+            let (was, is) = (from.map({ move r => r.seat }), to.map({ move r => r.seat }))
+            let .Some(action) = fragment.core.seat_log.action(org, was, is, open.moved, by) else { continue }
+            let other = match (action, open.moved) {
+                (.MovedIn, .Some(m)) => Option.Some(m.from.clone()),
+                (.MovedOut, .Some(m)) => Option.Some(m.to.clone()),
+                _ => Option<str>.None,
+            }
+            let person = base.either(is.clone().and_then({ move s => s.person }), was.clone().and_then({ move s => s.person }))
+            let detail = fragment.core.seat_log.Detail { by, person, from: was, to: is, since: read.since, org: other }
+            let detail = shape.text(detail)
+            let id = read.id
+            let asked = sql
+                .exec("SELECT COUNT(*) AS n FROM org_governance WHERE org = ? AND request >= ? AND request < ?", [org.bound(), "seat:$id:".bound(), "seat:$id;".bound()]) catch { e => fail e.cell() }
+            let counted = asked.to_array<fragment.cell.registry.object.CountRow>() catch { e => fail e.cell() }
+            let n = if counted.is_empty() { 0 } else { counted[0].n }
+            sql.exec(
+                "INSERT INTO org_governance (org, request, at, actor, action, subject, detail) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    org.bound(),
+                    "seat:$id:${n + 1}".bound(),
+                    .Integer(now),
+                    actor.bound(),
+                    action.as_str().bound(),
+                    id.bound(),
+                    detail.bound(),
+                ],
+            ) catch { e => fail e.cell() }
+        }
+    }
+
+}
+
+/// A change to seats, logged (`changed`), in one transaction: one that
+/// fails, or whose log fails, leaves nothing of it. Inside another
+/// change, that change's transaction and log are this one's.
+pub fn fragment.cell.registry.object.RegistryCell.seats_changed<T>(me: fragment.cell.registry.object.RegistryCell, f: () -> Result<T, fragment.cell.error.CellError> from {}) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if OPEN().get().is_some() {
+        return f()?
+    }
+    let sql = me.state.storage().sql()
+    fragment.cell.js.transaction_sync(me.raw, { => try changed(sql, f) })?
+}
+
+/// `q`, a write to `org`'s seats, through their log (`exec`).
+pub fn fragment.cell.registry.object.RegistryCell.seat_exec(me: fragment.cell.registry.object.RegistryCell, org: str, q: str, move binds: Vec<worker.SqlStorageValue>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    exec(me.state.storage().sql(), org, q, binds)?
+}

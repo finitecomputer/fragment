@@ -1,0 +1,1554 @@
+/// Computers' wire types (docs/computers.md): what the owner reads and
+/// sends (`/api/computers…`), and what the guest reads about itself
+/// (`GET /api/computer`). The lifecycle's own state is
+/// `fragment_core::computer`.
+namespace fragment.proto.computer
+
+/// A computer's id: `computer:` and 24 hex.
+pub fn valid_computer_id(id: str) -> bool {
+    ((try id.strip_prefix("computer:")).ok() is .Some(h) && h.len() == 24 && base.bytes(h).all({ b => ((b >= '0' && b <= '9' || b >= 'a' && b <= 'f')) }))
+}
+
+/// A computer's host label under the fragments' suffix: its own origin,
+/// cross-site from the platform, for its ports (`<24 hex>--computer`;
+/// no fragment's name has `--`, so no fragment's host is one).
+pub fn computer_label(id: str) -> Option<str> {
+    (if valid_computer_id(id) { .Some("${id["computer:".len()..]}--computer") } else { .None })
+}
+
+/// The computer a host label names (`computer_label`'s inverse).
+pub fn computer_of_label(label: str) -> Option<str> {
+    let id = "computer:${(try label.strip_suffix("--computer")).ok()?}"
+    (if valid_computer_id(id) { .Some(id) } else { .None })
+}
+
+/// Where a computer is in its life (`fragment_core::computer::Phase`, for
+/// people).
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum ComputerPhase {
+    Asleep,
+    Starting,
+    Awake,
+    Sleeping,
+    /// Its starts kept failing: its owner can wake it to try again.
+    WontWake,
+}
+
+/// An agent fragment a computer runs, as the guest and the owner see it.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct ComputerAgent {
+    /// The agent fragment's name (`<label>--<suffix>`).
+    pub fragment: str,
+    /// The agent's identity (its fragment's npub): it acts as this.
+    pub identity: str,
+    /// Its fragment's label (`juniper` of `juniper--k3x9`): how people
+    /// `@mention` it, and its runtime's profile. Never its name, which is
+    /// its agent fragment's title (docs/api.md, "An agent's name and
+    /// picture"), and which no computer view carries: on the wire `name`,
+    /// as it always was, and `label` here, so no code shows it for one.
+    @shape.Serde(rename: "name")
+    pub label: str,
+    /// Its owner, a person.
+    pub owner: str,
+    /// The providers of the deployment's catalog (its connections, the
+    /// operator's keys and its owner's own) it may have swapped in through
+    /// the computer's swap (decisions 22 and 37): `None` (`null`), every
+    /// one its owner has, by default, since a person's agents are not
+    /// fenced from each other (decision 44); a list narrows it to those, a
+    /// role's specialization rather than a wall.
+    @shape.Serde(default: true)
+    pub connections: Option<Vec<str>>,
+    /// The providers whose models it may run now
+    /// (`fragment_core::catalog::Catalog::model_providers`): its
+    /// `agent.json`'s `model` runs only on one of these, else it runs on
+    /// its tier (docs/computers.md, "An agent's own model").
+    @shape.Serde(default: true, omit_empty: true)
+    pub model_providers: Vec<str>,
+    /// The guest's view only (`GET /api/computer`): each credential the
+    /// agent may use now, its placeholder in its environment variables.
+    @shape.Serde(default: true, omit_empty: true)
+    pub credentials: Vec<AgentCredential>,
+    /// Which of its owner's accounts it uses at each connection that takes
+    /// several (`PUT …/agents/{fragment}/accounts/{provider}`): provider →
+    /// the account's id (its default when it holds several, or its single
+    /// pick). None named: the owner's default.
+    @shape.Serde(default: true, omit_empty: true)
+    pub accounts: sorted.Map<str, str>,
+    /// When narrowed to a specific subset of its owner's accounts at a
+    /// multi-account connection: provider → sorted list of allowed account
+    /// ids (empty means none). Absent: all of its owner's accounts (unless
+    /// a legacy single pick in `accounts` narrows it).
+    @shape.Serde(default: true, omit_empty: true)
+    pub account_sets: sorted.Map<str, Vec<str>>,
+    /// The guest's view only: its identity's key (64 hex), the one its
+    /// fragment signs as, which a door's ticket is checked with
+    /// (fragment_core::door).
+    @shape.Serde(default: true, omit_empty: true)
+    pub key: Option<str>,
+    /// Its fragment did not answer what it may use when this view was
+    /// made (a failure that may pass; a refusal, it running elsewhere now
+    /// or gone, is an answer): `connections`, `accounts` and `account_sets`
+    /// show none, as it runs meanwhile, not what it was granted. Nothing
+    /// that would carry its grants elsewhere (a move to its own computer)
+    /// acts on such a view; a later one asks again.
+    @shape.Serde(default: true, omit_empty: true)
+    pub grants_unread: bool,
+}
+
+impl std.Json for ComputerAgent {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("fragment", x.fragment)
+        o.field("identity", x.identity)
+        o.field("name", x.label)
+        o.field("owner", x.owner)
+        o.field("connections", x.connections)
+        o.field_if(!x.model_providers.is_empty(), "modelProviders", x.model_providers)
+        o.field_if(!x.credentials.is_empty(), "credentials", x.credentials)
+        o.field_if(!x.accounts.is_empty(), "accounts", x.accounts)
+        o.field_if(!x.account_sets.is_empty(), "accountSets", x.account_sets)
+        o.field_if(x.key.is_some(), "key", x.key)
+        o.field_if(x.grants_unread, "grantsUnread", x.grants_unread)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ComputerAgent.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = ComputerAgent {
+            fragment: f.need("fragment")?,
+            identity: f.need("identity")?,
+            label: f.need("name")?,
+            owner: f.need("owner")?,
+            connections: f.or("connections", std.Default.default())?,
+            model_providers: f.or("modelProviders", std.Default.default())?,
+            credentials: f.or("credentials", std.Default.default())?,
+            accounts: f.or("accounts", std.Default.default())?,
+            account_sets: f.or("accountSets", std.Default.default())?,
+            key: f.or("key", std.Default.default())?,
+            grants_unread: f.or("grantsUnread", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("ComputerAgent")
+    }
+}
+
+/// The deployment's model routes as a computer's guest and its owner's
+/// Settings read them (`fragment_core::models::Models::ids_by_name`):
+/// every route, in its config's order, and which is the default.
+@derive(Eq, std.Json, shape.Serde)
+pub struct ModelIds {
+    /// Model ids declared image-capable by the deployment. Absent on old cells.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub images: Option<Vec<str>>,
+    /// The two routes an image older than `choices` reads
+    /// (`fragment_core::models::VIEW_ROUTES`): `cheap`, `medium`, the
+    /// default route's `fallback` and `vision`, and `routes`. Debt
+    /// (docs/technical-debt-ledger.md, "The computer's view carries two
+    /// fixed routes beside the list"); nothing new reads them, and they go
+    /// once every pinned image reads `choices`, by 2027-01-31.
+    pub cheap: str,
+    pub medium: str,
+    pub fallback: str,
+    pub vision: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub routes: Option<TierRoutes>,
+    /// Every route the deployment lists, in its config's order (FIN-1185,
+    /// 2026-12-08; add-only: a reader older than it reads the two above).
+    /// Settings offers each labelled one, and an agent runs on the one its
+    /// `agent.json`'s `tier` names, else on `default`. Empty from a cell
+    /// before it.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub choices: Vec<RouteChoice>,
+    /// The default route's name: what an agent naming none, or one not
+    /// listed, runs on. None from a cell before `choices`.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub default: Option<str>,
+}
+
+/// A route as the view lists it (`ModelIds::choices`): its name (what
+/// `agent.json`'s `tier` stores and a call's `x-fragment-tier` says), what
+/// Settings calls it (none: its name), whether it is private (every model
+/// its agents reach is), its model's id (its Fast), its fallback's and
+/// vision model's ids, the effort its turns think at, and its Deep.
+@derive(Eq, std.Json, shape.Serde)
+pub struct RouteChoice {
+    pub name: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub label: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub private: bool,
+    pub id: str,
+    pub fallback: str,
+    pub vision: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub reasoning: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub deep: Option<RouteMode>,
+}
+
+/// The two tiers' routes (`ModelIds::routes`), each a `RouteChoice` as an
+/// image older than the list reads it.
+@derive(Eq, std.Json, shape.Serde)
+pub struct TierRoutes {
+    pub cheap: TierRoute,
+    pub medium: TierRoute,
+}
+
+/// A tier's route as an image older than the list reads it: a
+/// `RouteChoice` without its name and id.
+@derive(Eq, std.Json, shape.Serde)
+pub struct TierRoute {
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub label: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub private: bool,
+    pub fallback: str,
+    pub vision: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub reasoning: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub deep: Option<RouteMode>,
+}
+
+/// A route's Deep (`RouteChoice::deep`), which its agents' delegates run
+/// on (Paul, 2026-10-27): its model's id, the effort it thinks at when the
+/// deployment names one, and its fallback's id, when it has one.
+@derive(Eq, std.Json, shape.Serde)
+pub struct RouteMode {
+    pub id: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub reasoning: Option<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub fallback: Option<str>,
+}
+
+/// What a provider's credential is (docs/computers.md, "Connections and
+/// operator keys"; `fragment_core::catalog`).
+@derive(Copy, Eq, Ord, Hash, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum ProviderKind {
+    /// The person's account at the provider, through WorkOS Pipes.
+    Connection,
+    /// The operator's key, each call metered to the agent's owner.
+    Operator,
+    /// The person's own key, never metered.
+    Own,
+}
+
+pub fn ProviderKind.name(move me: ProviderKind) -> str {
+    match me {
+        .Connection => "connection",
+        .Operator => "operator",
+        .Own => "own",
+    }
+}
+
+/// One credential an agent may use, as its guest learns it: the
+/// placeholder to send, the environment variables to put it in, and the
+/// only hosts it is swapped for.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct AgentCredential {
+    pub provider: str,
+    pub kind: ProviderKind,
+    pub env: Vec<str>,
+    pub placeholder: str,
+    pub hosts: Vec<str>,
+    /// An own key's provider that serves models (its catalog row's
+    /// `models`): its chat-completions base URL, on one of `hosts`, where
+    /// an agent whose `agent.json` names a model of the provider sends its
+    /// calls with the placeholder as its key.
+    @shape.Serde(default: true, omit_empty: true)
+    pub model_base: Option<str>,
+    /// For a multi-account connection: the Pipes account id this placeholder
+    /// targets (`data_installation_…`). Absent for single-account providers.
+    @shape.Serde(default: true, omit_empty: true)
+    pub account_id: Option<str>,
+    /// For a multi-account connection: the account's display label (email).
+    @shape.Serde(default: true, omit_empty: true)
+    pub account: Option<str>,
+    /// Optional owner-chosen nickname for this account (e.g. "Work").
+    @shape.Serde(default: true, omit_empty: true)
+    pub nickname: Option<str>,
+    /// Whether this account is the agent's default for this provider.
+    @shape.Serde(default: true, omit_empty: true)
+    pub default: bool,
+    /// Access level granted to this account (`read` or `write`), when known.
+    @shape.Serde(default: true, omit_empty: true)
+    pub access: Option<ConnectionAccess>,
+    /// Scopes granted to this account, for guest discovery.
+    @shape.Serde(default: true, omit_empty: true)
+    pub granted: Option<Vec<str>>,
+}
+
+impl std.Json for AgentCredential {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("provider", x.provider)
+        o.field("kind", x.kind)
+        o.field("env", x.env)
+        o.field("placeholder", x.placeholder)
+        o.field("hosts", x.hosts)
+        o.field_if(x.model_base.is_some(), "modelBase", x.model_base)
+        o.field_if(x.account_id.is_some(), "accountId", x.account_id)
+        o.field_if(x.account.is_some(), "account", x.account)
+        o.field_if(x.nickname.is_some(), "nickname", x.nickname)
+        o.field_if(x.default, "default", x.default)
+        o.field_if(x.access.is_some(), "access", x.access)
+        o.field_if(x.granted.is_some(), "granted", x.granted)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AgentCredential.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = AgentCredential {
+            provider: f.need("provider")?,
+            kind: f.need("kind")?,
+            env: f.need("env")?,
+            placeholder: f.need("placeholder")?,
+            hosts: f.need("hosts")?,
+            model_base: f.or("modelBase", std.Default.default())?,
+            account_id: f.or("accountId", std.Default.default())?,
+            account: f.or("account", std.Default.default())?,
+            nickname: f.or("nickname", std.Default.default())?,
+            default: f.or("default", std.Default.default())?,
+            access: f.or("access", std.Default.default())?,
+            granted: f.or("granted", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("AgentCredential")
+    }
+}
+
+/// A provider as its person sees it (`GET /api/connections`): the state
+/// of their credential there.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum ProviderState {
+    /// A connection whose account is connected.
+    Connected,
+    /// A connection whose account must be authorized again.
+    NeedsReauthorization,
+    /// A connection with no account connected.
+    NotConnected,
+    /// An operator key the deployment lends.
+    Offered,
+    /// An own key the person has given.
+    Set,
+    /// An own key the person has not given.
+    NotSet,
+}
+
+/// An operator key's price at list (micro-dollars per `per` calls).
+@derive(Copy, Eq, std.Json, shape.Serde)
+pub struct ProviderPrice {
+    pub micros: i64,
+    pub per: u64,
+}
+
+/// `GET /api/connections`'s row: one provider the deployment offers.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct ProviderView {
+    pub provider: str,
+    /// What people call it (`fragment_core::notice::provider_name`: xAI,
+    /// Google Places): the one source of every client's words for it.
+    /// Add-only: an answer from before it names none.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub name: str,
+    pub kind: ProviderKind,
+    pub state: ProviderState,
+    pub hosts: Vec<str>,
+    pub env: Vec<str>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub price: Option<ProviderPrice>,
+    /// An own key the person connects through the provider's sign-in
+    /// (`POST …/authorize`, then the provider's page), never pasted.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub sign_in: Option<ProviderSignIn>,
+    /// The models an own key's provider offers for the person's agents.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub models: Option<Vec<ProviderModel>>,
+    /// The account a connection is connected to, as its provider named it
+    /// when the person connected it (its email): shown to them, never
+    /// trusted for access. None when the provider gave none.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub account: Option<str>,
+    /// The scopes a connection's account holds, as Pipes says of it: what
+    /// the person allowed when they connected it, which may be less than
+    /// its row asks for. None when Pipes names none.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub granted: Option<Vec<str>>,
+    /// What its row asks for that `granted` lacks, never a sign-in scope
+    /// (`connection_signin::missing`): settings names them, with a
+    /// reconnect to add them. Empty when nothing is; None when `granted`
+    /// is, or its row names no scopes (no `connection_oauth`).
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub missing: Option<Vec<str>>,
+    /// What a connection's account lets the person's agents do, as its
+    /// grant holds it (`connection_signin::access_of`): what they picked
+    /// as they connected it, or read only where they left every write
+    /// scope unticked. None when `granted` is, its row names no
+    /// `connection_oauth`, or it offers read and write alone.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub access: Option<ConnectionAccess>,
+    /// The accesses a person may pick as they connect a connection, read
+    /// only first: both where its provider has a read-only scope, read and
+    /// write alone where it has none (then `access` is none: what its agents
+    /// may do is the account's own permissions at the provider). None for
+    /// another kind, or a connection with no `connection_oauth`.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub accesses: Option<Vec<ConnectionAccess>>,
+    /// The provider's page where an admin installs its app in their
+    /// account, before anyone there connects (its catalog row's
+    /// `connection_oauth.install`, with the client's id): settings offers
+    /// it beside Connect, a step of its own. None where its row names none.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub install: Option<str>,
+    /// The deployment's note on it (its catalog row's `note`), which
+    /// settings shows under its name, connected or not: plain text.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub note: Option<str>,
+    /// A connection's scopes for people (its catalog row's `scope_names`):
+    /// each scope as `granted` and `missing` spell it, and what settings
+    /// calls it. A granted scope it does not name is not shown (a sign-in's
+    /// never is); a missing one is, by its last path segment. Add-only: none
+    /// where its row names none.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub scope_names: Option<sorted.Map<str, str>>,
+    /// A connection the person may connect several accounts at (its row's
+    /// `accounts_max` above 1): each of theirs, oldest first, the default
+    /// the oldest connected one, whose `account`, `granted` and `missing`
+    /// the fields above are (and `state` connected while any is). None
+    /// where a person connects one account.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub accounts: Option<Vec<ConnectionAccount>>,
+    /// How many accounts they may connect there (its row's `accounts_max`),
+    /// beside `accounts`.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub accounts_max: Option<u8>,
+    /// What the person is charged for an operator key's calls, as the
+    /// ledger charges them (micro-dollars per `per` calls: its price in the
+    /// answering release's price book, with the book's margin, rounded up),
+    /// which settings shows, never `price`. None for another kind.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub charged: Option<ProviderPrice>,
+}
+
+/// What a person lets their agents do with a connection's account, picked
+/// as they connect it: read only, or read and write. Its provider enforces
+/// it (the account is granted only the scopes asked for it), and settings
+/// shows it as the grant holds it.
+@derive(Copy, Eq, Ord, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum ConnectionAccess {
+    Read,
+    Write,
+}
+
+/// Its word on the wire and in a pending connect's row.
+pub fn ConnectionAccess.word(move me: ConnectionAccess) -> str {
+    match me {
+        .Read => "read",
+        .Write => "write",
+    }
+}
+
+/// Read back from its word. None: no access this code knows.
+pub fn ConnectionAccess.of_word(word: str) -> Option<ConnectionAccess> {
+    seq.find([ConnectionAccess.Read, ConnectionAccess.Write], { a => a.word() == word })
+}
+
+/// One of a person's accounts at a connection that takes several: its
+/// Pipes id (what an agent's pick, a reconnect and a disconnect name), its
+/// label, state and scopes as `ProviderView`'s are a single account's.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct ConnectionAccount {
+    pub id: str,
+    @shape.Serde(default: true, omit_empty: true)
+    pub account: Option<str>,
+    /// Optional owner-chosen nickname (e.g. "Work", "Personal").
+    @shape.Serde(default: true, omit_empty: true)
+    pub nickname: Option<str>,
+    /// Whether this account is the owner's chosen default for its provider.
+    @shape.Serde(default: true, omit_empty: true)
+    pub default: bool,
+    pub state: ProviderState,
+    @shape.Serde(default: true, omit_empty: true)
+    pub granted: Option<Vec<str>>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub missing: Option<Vec<str>>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub access: Option<ConnectionAccess>,
+    /// One they disconnected that Pipes holds still (its disconnect did not
+    /// finish, or an import landed after it): not connected, used by no
+    /// agent; settings offers to disconnect it again.
+    @shape.Serde(default: true, omit_empty: true)
+    pub disconnecting: bool,
+}
+
+impl std.Json for ConnectionAccount {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("id", x.id)
+        o.field_if(x.account.is_some(), "account", x.account)
+        o.field_if(x.nickname.is_some(), "nickname", x.nickname)
+        o.field_if(x.default, "default", x.default)
+        o.field("state", x.state)
+        o.field_if(x.granted.is_some(), "granted", x.granted)
+        o.field_if(x.missing.is_some(), "missing", x.missing)
+        o.field_if(x.access.is_some(), "access", x.access)
+        o.field_if(x.disconnecting, "disconnecting", x.disconnecting)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ConnectionAccount.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = ConnectionAccount {
+            id: f.need("id")?,
+            account: f.or("account", std.Default.default())?,
+            nickname: f.or("nickname", std.Default.default())?,
+            default: f.or("default", std.Default.default())?,
+            state: f.need("state")?,
+            granted: f.or("granted", std.Default.default())?,
+            missing: f.or("missing", std.Default.default())?,
+            access: f.or("access", std.Default.default())?,
+            disconnecting: f.or("disconnecting", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("ConnectionAccount")
+    }
+}
+
+/// An own key's sign-in, as its person sees it.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct ProviderSignIn {
+    /// The provider's page where they see and revoke their keys.
+    pub manage: str,
+}
+
+/// A model a person may pick for an agent (`agent.json`'s `model:
+/// {provider, id}`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct ProviderModel {
+    pub id: str,
+    pub name: str,
+}
+
+/// `GET /api/connections`.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Providers {
+    pub providers: Vec<ProviderView>,
+}
+
+/// `PUT /api/computers/{id}/agents/{fragment}/connections`: the providers
+/// an agent may use, all of them named at once, or `null` for every one
+/// its owner has (the default again). The field is named even when it is
+/// `null`: the route refuses a body without it (`Option::deserialize`, not
+/// an `Option`'s implied default).
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct AgentConnections {
+    @shape.Serde(needed: true)
+    pub connections: Option<Vec<str>>,
+}
+
+impl std.Json for AgentConnections {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("connections", x.connections)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AgentConnections.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        AgentConnections { connections: f.said("connections")? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("AgentConnections")
+    }
+}
+
+/// `PUT /api/computers/{id}/agents/{fragment}/accounts/{provider}`: which
+/// of its owner's accounts there the agent uses, by its id (one of theirs,
+/// as `GET /api/connections` lists it), or `null` for the default. When
+/// `accounts` is present, it narrows the agent to that subset of account ids
+/// (or empty for none), while `account` picks the agent's default among them
+/// (`null` follows the owner's default). The `account` field is named even
+/// when it is `null`, as `AgentConnections`' is.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct AgentAccount {
+    @shape.Serde(needed: true)
+    pub account: Option<str>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub accounts: Option<Vec<str>>,
+}
+
+impl std.Json for AgentAccount {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("account", x.account)
+        o.field_if(x.accounts.is_some(), "accounts", x.accounts)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AgentAccount.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        AgentAccount { account: f.said("account")?, accounts: f.need("accounts")? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("AgentAccount")
+    }
+}
+
+/// `GET /api/computers/{id}` (its owner), `POST /api/computers` (made, or
+/// the one the person has), and the guest's `GET /api/computer`.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct ComputerView {
+    pub computer: str,
+    pub owner: str,
+    /// The pinned image's name (the deployment's `containers` config).
+    pub image: str,
+    /// The version of the image it runs now (`fragment_core::computer::
+    /// version_of`): its running start's; none while it runs nothing
+    /// (asleep, starting, won't wake).
+    @shape.Serde(default: true, omit_empty: true)
+    pub version: Option<str>,
+    /// The version its next start runs: its pinned image as the deployment
+    /// has it now (a deploy that changed the image, or a pin, changes it);
+    /// none when the deployment has no image by that name. Running another,
+    /// a restart takes it, and so does its next sleep and wake.
+    @shape.Serde(default: true, omit_empty: true)
+    pub latest: Option<str>,
+    pub phase: ComputerPhase,
+    /// Its newest start (the Computer DO's generation, 0 before its first):
+    /// what a restart names, so the same restart asked twice is made once.
+    @shape.Serde(default: true)
+    pub generation: u64,
+    /// Why it won't wake, or why a wake was refused (the owner's credit).
+    @shape.Serde(default: true, omit_empty: true)
+    pub why: Option<str>,
+    /// What its owner is told of it now (docs/computers.md, "What its
+    /// owner is told"), the most pressing first: it won't start, its saves
+    /// are failing, a start went back to an older save, or an update is
+    /// ready. Its owner's view only (the guest's is empty).
+    @shape.Serde(default: true, omit_empty: true)
+    pub notices: Vec<ComputerNotice>,
+    /// Until when its owner lets Finite diagnose it (FIN-1108): while so,
+    /// the platform's log lines may name it and its agents, with each
+    /// call's status and timing, never what was said. None: not now. Its
+    /// owner's view only.
+    @shape.Serde(default: true, omit_empty: true)
+    pub diagnose_until: Option<i64>,
+    /// Its agents, in the order it took them: its owner's first is first
+    /// (the shell's main agent).
+    pub agents: Vec<ComputerAgent>,
+    /// Its own origin, where its ports are served.
+    pub origin: str,
+    /// The guest's view only: every environment variable a credential of
+    /// the deployment's catalog may be in, whether its agents hold it now
+    /// or not (so an image can pass them all through, once).
+    @shape.Serde(default: true, omit_empty: true)
+    pub credential_env: Vec<str>,
+    /// The model route's models' ids, by its names, as the deployment
+    /// names them now (docs/computers.md, "A model by its id"): a guest
+    /// names its models by their ids and follows a change of them while it
+    /// runs, and its owner's pages show the model each agent runs by its id.
+    @shape.Serde(default: true, omit_empty: true)
+    pub models: Option<ModelIds>,
+    /// What its last start that came up restored (docs/computers.md, "What
+    /// a wake restored"); none before its first.
+    @shape.Serde(default: true, omit_empty: true)
+    pub restored: Option<ComputerRestore>,
+    /// Its starts that went back in time: each woke with a `/data` older
+    /// than the end of the life before it (a crash, or a sleep that slept
+    /// unsaved).
+    @shape.Serde(default: true)
+    pub rollbacks: u64,
+    /// The saves of its `/data` it keeps, newest first (docs/computers.md,
+    /// "Saves and what a wake restores"): a wake restores the newest one
+    /// that restores.
+    @shape.Serde(default: true)
+    pub saves: Vec<ComputerSave>,
+    /// It stays awake whatever is open: its owner's `seat_always_on` seat,
+    /// unless they let it sleep (docs/billing.md).
+    @shape.Serde(default: true)
+    pub always_on: bool,
+    /// It is an agent's own computer (docs/computers.md, "What a computer
+    /// is"): it runs that agent alone and always sleeps. Absent: its
+    /// person's own.
+    @shape.Serde(default: true, omit_empty: true)
+    pub agents_own: bool,
+    /// The image it is on does SimpleX: its bridge said so
+    /// (`fragment_core::computer::does_simplex`), and its owner's Settings
+    /// offer SimpleX only then. Absent for an image that never said so.
+    @shape.Serde(default: true, omit_empty: true)
+    pub simplex: bool,
+    /// The guest's view only: what its XFTP relay carries
+    /// (`fragment_core::relay`; `GET /api/computer/relay`), so its bridge
+    /// sends its SimpleX core's files through it. Absent from a platform
+    /// without one, and the core then reaches no file server.
+    @shape.Serde(default: true, omit_empty: true)
+    pub relay: Option<RelayOffer>,
+    /// Every endpoint its relay carries (`RelayTarget`); `relay` is those on
+    /// 443, for images that read only it. The guest's view alone.
+    @shape.Serde(default: true, omit_empty: true)
+    pub relay_targets: Option<Vec<RelayTarget>>,
+    /// Its disk as the platform last read it, and the room it has left
+    /// (docs/computers.md, "Room to restore"); absent before its first read.
+    /// Its owner's view and its guest's alike: its agents make room when it
+    /// is filling.
+    @shape.Serde(default: true, omit_empty: true)
+    pub disk: Option<DiskRoom>,
+    /// What takes its disk, as the platform read it after its newest awake
+    /// save (docs/computers.md, "Room to restore"): its biggest folders
+    /// and files. Its owner's view only; absent before the first read.
+    @shape.Serde(default: true, omit_empty: true)
+    pub sizes: Option<ComputerSizes>,
+    /// What it keeps in the platform's bucket, as its last daily count
+    /// found it (docs/ledger.md, "A computer's storage"), and a month of it
+    /// in its owner's words. Its owner's view only; absent before its first
+    /// count.
+    @shape.Serde(default: true, omit_empty: true)
+    pub kept: Option<ComputerKept>,
+    /// Whether its update waits for room (docs/computers.md, "An image's
+    /// share of the disk"): its save may not restore beside a newer image,
+    /// or its disk is told filling. Its owner makes room first.
+    @shape.Serde(default: true, omit_empty: true)
+    pub room_first: bool,
+    /// The guest's view only: its agents whose SimpleX link moved into a
+    /// door of their own (docs/bridge.md, "SimpleX"): its bridge starts
+    /// none of their cores again, whatever its own files say (a save from
+    /// before the move, restored, holds no mark of it).
+    @shape.Serde(default: true, omit_empty: true)
+    pub simplex_moved: Vec<str>,
+    /// The guest's view only: a part of it went unread (its owner's Vault,
+    /// or their connections' states, did not answer), so its agents'
+    /// credentials may be short of what they hold. Nothing tells its guest
+    /// when they answer again, so it reads its view again shortly.
+    @shape.Serde(default: true, omit_empty: true)
+    pub partial: bool,
+}
+
+impl std.Json for ComputerView {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("computer", x.computer)
+        o.field("owner", x.owner)
+        o.field("image", x.image)
+        o.field_if(x.version.is_some(), "version", x.version)
+        o.field_if(x.latest.is_some(), "latest", x.latest)
+        o.field("phase", x.phase)
+        o.field("generation", x.generation)
+        o.field_if(x.why.is_some(), "why", x.why)
+        o.field_if(!x.notices.is_empty(), "notices", x.notices)
+        o.field_if(x.diagnose_until.is_some(), "diagnoseUntil", x.diagnose_until)
+        o.field("agents", x.agents)
+        o.field("origin", x.origin)
+        o.field_if(!x.credential_env.is_empty(), "credentialEnv", x.credential_env)
+        o.field_if(x.models.is_some(), "models", x.models)
+        o.field_if(x.restored.is_some(), "restored", x.restored)
+        o.field("rollbacks", x.rollbacks)
+        o.field("saves", x.saves)
+        o.field("alwaysOn", x.always_on)
+        o.field_if(x.agents_own, "agentsOwn", x.agents_own)
+        o.field_if(x.simplex, "simplex", x.simplex)
+        o.field_if(x.relay.is_some(), "relay", x.relay)
+        o.field_if(x.relay_targets.is_some(), "relayTargets", x.relay_targets)
+        o.field_if(x.disk.is_some(), "disk", x.disk)
+        o.field_if(x.sizes.is_some(), "sizes", x.sizes)
+        o.field_if(x.kept.is_some(), "kept", x.kept)
+        o.field_if(x.room_first, "roomFirst", x.room_first)
+        o.field_if(!x.simplex_moved.is_empty(), "simplexMoved", x.simplex_moved)
+        o.field_if(x.partial, "partial", x.partial)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ComputerView.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = ComputerView {
+            computer: f.need("computer")?,
+            owner: f.need("owner")?,
+            image: f.need("image")?,
+            version: f.or("version", std.Default.default())?,
+            latest: f.or("latest", std.Default.default())?,
+            phase: f.need("phase")?,
+            generation: f.or("generation", std.Default.default())?,
+            why: f.or("why", std.Default.default())?,
+            notices: f.or("notices", std.Default.default())?,
+            diagnose_until: f.or("diagnoseUntil", std.Default.default())?,
+            agents: f.need("agents")?,
+            origin: f.need("origin")?,
+            credential_env: f.or("credentialEnv", std.Default.default())?,
+            models: f.or("models", std.Default.default())?,
+            restored: f.or("restored", std.Default.default())?,
+            rollbacks: f.or("rollbacks", std.Default.default())?,
+            saves: f.or("saves", std.Default.default())?,
+            always_on: f.or("alwaysOn", std.Default.default())?,
+            agents_own: f.or("agentsOwn", std.Default.default())?,
+            simplex: f.or("simplex", std.Default.default())?,
+            relay: f.or("relay", std.Default.default())?,
+            relay_targets: f.or("relayTargets", std.Default.default())?,
+            disk: f.or("disk", std.Default.default())?,
+            sizes: f.or("sizes", std.Default.default())?,
+            kept: f.or("kept", std.Default.default())?,
+            room_first: f.or("roomFirst", std.Default.default())?,
+            simplex_moved: f.or("simplexMoved", std.Default.default())?,
+            partial: f.or("partial", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("ComputerView")
+    }
+}
+
+/// What takes a computer's disk (docs/computers.md, "Room to
+/// restore"): all of `/data` (`total`, allocated bytes; absent in one read
+/// before it was kept), its biggest folders to a few levels below it, its
+/// caches too, and its biggest files, each the biggest first, their paths
+/// below `/data`, read after a save at `at`.
+/// What a computer keeps in the bucket (`ComputerView::kept`): its saves'
+/// archives and its disk's objects together (`bytes`), counted at `at`
+/// (ms), and the line its owner reads (`text`: "3.1 GB, about $0.07 a
+/// month"), in the platform's words.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct ComputerKept {
+    pub at: i64,
+    pub bytes: u64,
+    pub text: str,
+}
+
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct ComputerSizes {
+    pub at: i64,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub total: Option<u64>,
+    pub folders: Vec<SizeEntry>,
+    pub files: Vec<SizeEntry>,
+    /// What its folders hold, by kind, the most first
+    /// (`fragment_core::computer::storage_kinds`): its owner's Storage.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub kinds: Vec<KindSize>,
+}
+
+/// One kind of what takes a computer's disk, and the bytes it holds.
+@derive(Copy, Eq, std.Json, shape.Serde)
+pub struct KindSize {
+    pub kind: StorageKind,
+    pub bytes: u64,
+}
+
+/// What a folder of a computer's `/data` holds, in plain words: its work's
+/// projects, downloads, browser data and caches, and its agents' own state
+/// (the rest of `/data`: docs/computers.md, "Data and the restore gate").
+@derive(Copy, Eq, Ord, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum StorageKind {
+    Projects,
+    Downloads,
+    Browser,
+    Agents,
+    Caches,
+}
+
+/// `POST /api/computers/{id}/files/delete`: the file its owner deletes,
+/// named by its path below `/data` as `ComputerSizes` names it (`work/…`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct FileAsk {
+    pub path: str,
+}
+
+/// One folder or file of `ComputerSizes`: its path below `/data` and the
+/// bytes it holds.
+@derive(Eq, std.Json, shape.Serde)
+pub struct SizeEntry {
+    pub path: str,
+    pub bytes: u64,
+}
+
+/// A computer's disk as the platform last read it (`df` of its container,
+/// and `du` of its `/data` after an awake save), and the room it has left
+/// (docs/computers.md, "Room to restore"), in bytes.
+@derive(Copy, Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct DiskRoom {
+    /// Its size, and what was free.
+    pub total: u64,
+    pub free: u64,
+    /// What a restore of its `/data` writes, as last read after a save;
+    /// absent before the first such read.
+    @shape.Serde(default: true, omit_empty: true)
+    pub data: Option<u64>,
+    /// What it can still take: the least of what is free now and what a
+    /// restore of its `/data` would leave beside the largest image, each
+    /// less the restore's own floor. At 0 its save may no longer restore.
+    pub room: u64,
+    /// Its owner and its agents are told it is filling (`disk_filling`).
+    @shape.Serde(default: true, omit_empty: true)
+    pub filling: bool,
+    /// When it was read.
+    pub at: i64,
+}
+
+impl std.Json for DiskRoom {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("total", x.total)
+        o.field("free", x.free)
+        o.field_if(x.data.is_some(), "data", x.data)
+        o.field("room", x.room)
+        o.field_if(x.filling, "filling", x.filling)
+        o.field("at", x.at)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        DiskRoom.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = DiskRoom {
+            total: f.need("total")?,
+            free: f.need("free")?,
+            data: f.or("data", std.Default.default())?,
+            room: f.need("room")?,
+            filling: f.or("filling", std.Default.default())?,
+            at: f.need("at")?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("DiskRoom")
+    }
+}
+
+/// One endpoint a computer's relay carries: exactly this DNS name and port
+/// (the deployment's connector policy, `fragment_core::connectors`).
+@derive(Eq, Ord, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct RelayTarget {
+    pub host: str,
+    pub port: u16,
+}
+
+/// The hosts and the port a computer's XFTP relay carries.
+@derive(Eq, std.Json, shape.Serde)
+pub struct RelayOffer {
+    pub hosts: Vec<str>,
+    pub port: u16,
+}
+
+/// One save of a computer's `/data`, as its view shows it.
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct ComputerSave {
+    /// 1 for its first save, one more for each after it.
+    pub number: u64,
+    /// Its id (its first record's), as a wake's `restored.save` names it.
+    pub id: str,
+    /// When it was taken (ms).
+    pub at: i64,
+    /// The start it is of.
+    pub generation: u64,
+    /// Whether its guest answered the hold before it was taken.
+    pub held: bool,
+    /// Its restore failed as a whole save, or the image's check of it did:
+    /// no wake restores it again.
+    @shape.Serde(default: true, omit_empty: true)
+    pub unusable: bool,
+    /// When an operator set it aside, choosing an older save for its next
+    /// start (docs/computers.md, "Saves and what a wake restores"): kept
+    /// for a while, and its owner's export reads it, but no wake restores
+    /// it. None for every other save.
+    @shape.Serde(default: true, omit_empty: true)
+    pub set_aside: Option<i64>,
+}
+
+impl std.Json for ComputerSave {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("number", x.number)
+        o.field("id", x.id)
+        o.field("at", x.at)
+        o.field("generation", x.generation)
+        o.field("held", x.held)
+        o.field_if(x.unusable, "unusable", x.unusable)
+        o.field_if(x.set_aside.is_some(), "setAside", x.set_aside)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ComputerSave.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = ComputerSave {
+            number: f.need("number")?,
+            id: f.need("id")?,
+            at: f.need("at")?,
+            generation: f.need("generation")?,
+            held: f.need("held")?,
+            unusable: f.or("unusable", std.Default.default())?,
+            set_aside: f.or("setAside", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("ComputerSave")
+    }
+}
+
+/// Where a start's `/data` came from.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum RestoreSource {
+    /// A container snapshot, a cache of the save it names, for one image.
+    Snapshot,
+    /// The save itself (`DirectoryBackup`), into the image.
+    Backup,
+    /// Nothing: a computer never saved (its first start, or one whose saves
+    /// all failed).
+    Nothing,
+    /// Its disk (docs/computers.md, "A disk"): `/data` mounted as it was
+    /// at its last flush, nothing restored.
+    Disk,
+}
+
+/// How one of a computer's lives (a start that came up) ended.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum LifeEnd {
+    /// Its sleep (the Computer DO's sequence, which saves first).
+    Sleep,
+    /// It stopped on its own: a crash, or the runtime's idle stop.
+    Exit,
+}
+
+/// What one start restored, as the Computer DO recorded it as it came up.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct ComputerRestore {
+    /// The start (the Computer DO's generation).
+    pub generation: u64,
+    pub from: RestoreSource,
+    /// The save's id (its backup record's), when it restored one.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub save: Option<str>,
+    /// When that save was taken, and how old it was at this start (ms);
+    /// none for nothing, or a save made before the platform kept its time.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub saved_at: Option<i64>,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub age_ms: Option<i64>,
+    /// How the life before it ended; none for its first.
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub after: Option<LifeEnd>,
+    /// Whether it went back in time: the life before it ended other than
+    /// by a sleep that saved, so what it did since its own start was lost.
+    pub rollback: bool,
+    /// When it came up (ms).
+    pub at: i64,
+}
+
+/// Why a start went back to an older save: how the life whose work is lost
+/// ended.
+@derive(Copy, Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "snake_case")
+@shape.Serde(rename_all: "snake_case")
+pub enum LossCause {
+    /// It stopped on its own (a crash, a host restart, the runtime's idle
+    /// stop), or died while its sleep was saving it.
+    Crash,
+    /// Its saves kept failing for the deployment's bound
+    /// (`computers.unsaved_max_ms`), and it was put to sleep unsaved.
+    Unsaved,
+    /// Its owner restarted it, and the restart's save failed.
+    Restart,
+    /// Its sleep saved it, but that save would not restore (its archive
+    /// gone or altered, or the image's check of it failed): the start fell
+    /// back to the save before it.
+    Unusable,
+}
+
+/// One thing a computer's owner is told of it (`ComputerView::notices`;
+/// docs/computers.md, "What its owner is told"). Times are ms; the page
+/// says them in its person's own clock. Each is derived from the Computer
+/// DO's own state, so it is the same whoever reads it, and goes when what
+/// it says is no longer so (or, for `went_back`, once its owner says they
+/// saw it).
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "snake_case", tag: "kind")
+pub enum ComputerNotice {
+    /// Its starts kept failing: it starts again only when its owner asks
+    /// (a restart). `why` is the last failure, as the platform said it.
+    WontWake { why: str },
+    /// Its saves are failing: what it did since `since` is in no save yet,
+    /// and a stop now would go back to save `save` (none: an empty `/data`).
+    /// `stops_at`, when a sleep's save has failed and nothing keeps it in
+    /// use: when it will be put to sleep unsaved if no save works first
+    /// (none: not while something uses it, or never, for an always-on
+    /// computer). It keeps trying until then.
+    @shape.Serde(rename_all: "camelCase")
+    Unsaved {
+        since: i64,
+        @shape.Serde(default: true, omit_empty: true)
+        save: Option<u64>,
+        /// The first failure of this run of them, how many, and the last's why.
+        failing_since: i64,
+        failures: u32,
+        why: str,
+        @shape.Serde(default: true, omit_empty: true)
+        stops_at: Option<i64>,
+    },
+    /// A start went back to an older save (a rollback), or will as it next
+    /// starts (`pending`: it is asleep after the loss). `life` is the start
+    /// whose work since `saved_at` is in no save: what its owner says they
+    /// saw (`POST …/notices/seen {life}`), after which it is told no more.
+    @shape.Serde(rename_all: "camelCase")
+    WentBack {
+        life: u64,
+        cause: LossCause,
+        /// When that life ended, when the platform knows.
+        @shape.Serde(default: true, omit_empty: true)
+        ended_at: Option<i64>,
+        pending: bool,
+        /// The save it went back to (none: nothing, an empty `/data`), and
+        /// when that save was taken.
+        @shape.Serde(default: true, omit_empty: true)
+        save: Option<u64>,
+        @shape.Serde(default: true, omit_empty: true)
+        saved_at: Option<i64>,
+        /// When the start that went back came up (none while `pending`).
+        @shape.Serde(default: true, omit_empty: true)
+        at: Option<i64>,
+        /// No turn ran and no port tab was used on that life after the save
+        /// it went back to: nothing the platform ran since may have changed
+        /// its files (false when it may have, or is not known).
+        @shape.Serde(default: true, omit_empty: true)
+        unchanged: bool,
+        /// It went back because its newest save did not fit its disk: that
+        /// save is set aside, kept a while, and its owner may still export
+        /// it (docs/computers.md, "Saves and what a wake restores").
+        @shape.Serde(default: true, omit_empty: true)
+        too_big: bool,
+    },
+    /// An update is ready: it is awake on another image than its next
+    /// start runs (`version`, its view's `latest`), with no turn running.
+    /// A restart takes it, and so does its next sleep and wake. Its owner
+    /// may put it off (`POST …/notices/later {version}`): told no more until
+    /// a version other than that one is ready. `roomFirst`: its save may not
+    /// restore beside the new image (docs/computers.md, "An image's share of
+    /// the disk"), so it stays on the image it has until there is room, and
+    /// its owner is asked to make room first, never to restart.
+    @shape.Serde(rename_all: "camelCase")
+    Update {
+        version: str,
+        @shape.Serde(default: true, omit_empty: true)
+        room_first: bool,
+    },
+    /// Its disk is filling, as the platform last read it (`df` of its
+    /// container, after a start came up and after each save, and `du` of its
+    /// `/data` after an awake save): `free` of its `total` bytes are free,
+    /// and it has `room` left before its save may no longer restore
+    /// (docs/computers.md, "Room to restore"; 0 from a platform before it).
+    /// A save that does not restore leaves a computer that cannot start,
+    /// so its owner is told well before.
+    DiskFilling {
+        total: u64,
+        free: u64,
+        @shape.Serde(default: true)
+        room: u64,
+    },
+    /// Its guest can't reach what its agents need, as it last said
+    /// (FIN-1108; docs/computers.md, "The platform's names"): public DNS
+    /// hasn't answered where it runs since `dnsSince` (its agents' web may
+    /// not work; the platform's own names are pinned), or its calls to the
+    /// platform went unanswered from `from` to `to`. Told to its owner
+    /// alone: nothing of it is logged naming the computer.
+    @shape.Serde(rename_all: "camelCase")
+    Unreached {
+        @shape.Serde(default: true, omit_empty: true)
+        dns_since: Option<i64>,
+        @shape.Serde(default: true, omit_empty: true)
+        from: Option<i64>,
+        @shape.Serde(default: true, omit_empty: true)
+        to: Option<i64>,
+    },
+    /// One of its agents keeps it awake for a job (FIN-1198;
+    /// docs/computers.md, "Awake holds"), saying why (`reason`, its own
+    /// words), since `since` until `until` at most. Its owner may stop it
+    /// (`POST …/awake/stop {agent}`).
+    Awake { agent: str, reason: str, since: i64, until: i64 },
+}
+
+impl std.Json for ComputerNotice {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        match x {
+            .WontWake { why } => {
+                o.field("kind", "wont_wake")
+                o.field("why", why)
+            }
+            .Unsaved { since, save, failing_since, failures, why, stops_at } => {
+                o.field("kind", "unsaved")
+                o.field("since", since)
+                o.field_if(save.is_some(), "save", save)
+                o.field("failingSince", failing_since)
+                o.field("failures", failures)
+                o.field("why", why)
+                o.field_if(stops_at.is_some(), "stopsAt", stops_at)
+            }
+            .WentBack { life, cause, ended_at, pending, save, saved_at, at, unchanged, too_big } => {
+                o.field("kind", "went_back")
+                o.field("life", life)
+                o.field("cause", cause)
+                o.field_if(ended_at.is_some(), "endedAt", ended_at)
+                o.field("pending", pending)
+                o.field_if(save.is_some(), "save", save)
+                o.field_if(saved_at.is_some(), "savedAt", saved_at)
+                o.field_if(at.is_some(), "at", at)
+                o.field_if(unchanged, "unchanged", unchanged)
+                o.field_if(too_big, "tooBig", too_big)
+            }
+            .Update { version, room_first } => {
+                o.field("kind", "update")
+                o.field("version", version)
+                o.field_if(room_first, "roomFirst", room_first)
+            }
+            .DiskFilling { total, free, room } => {
+                o.field("kind", "disk_filling")
+                o.field("total", total)
+                o.field("free", free)
+                o.field("room", room)
+            }
+            .Unreached { dns_since, from, to } => {
+                o.field("kind", "unreached")
+                o.field_if(dns_since.is_some(), "dnsSince", dns_since)
+                o.field_if(from.is_some(), "from", from)
+                o.field_if(to.is_some(), "to", to)
+            }
+            .Awake { agent, reason, since, until } => {
+                o.field("kind", "awake")
+                o.field("agent", agent)
+                o.field("reason", reason)
+                o.field("since", since)
+                o.field("until", until)
+            }
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        ComputerNotice.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = js.fields(bytes, mut at, depth)?
+        let kind: str = f.need("kind")?
+        match kind {
+            "wont_wake" => ComputerNotice.WontWake {
+                why: f.need("why")?,
+            },
+            "unsaved" => ComputerNotice.Unsaved {
+                since: f.need("since")?,
+                save: f.need("save")?,
+                failing_since: f.need("failingSince")?,
+                failures: f.need("failures")?,
+                why: f.need("why")?,
+                stops_at: f.need("stopsAt")?,
+            },
+            "went_back" => ComputerNotice.WentBack {
+                life: f.need("life")?,
+                cause: f.need("cause")?,
+                ended_at: f.need("endedAt")?,
+                pending: f.need("pending")?,
+                save: f.need("save")?,
+                saved_at: f.need("savedAt")?,
+                at: f.need("at")?,
+                unchanged: f.or("unchanged", false)?,
+                too_big: f.or("tooBig", false)?,
+            },
+            "update" => ComputerNotice.Update {
+                version: f.need("version")?,
+                room_first: f.or("roomFirst", false)?,
+            },
+            "disk_filling" => ComputerNotice.DiskFilling {
+                total: f.need("total")?,
+                free: f.need("free")?,
+                room: f.or("room", 0)?,
+            },
+            "unreached" => ComputerNotice.Unreached {
+                dns_since: f.need("dnsSince")?,
+                from: f.need("from")?,
+                to: f.need("to")?,
+            },
+            "awake" => ComputerNotice.Awake {
+                agent: f.need("agent")?,
+                reason: f.need("reason")?,
+                since: f.need("since")?,
+                until: f.need("until")?,
+            },
+            _ => fail js.refused(start, "unknown variant `$kind`"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("ComputerNotice")
+    }
+}
+
+/// `POST /api/computer/awake`, its guest's, as one of its agents
+/// (`x-fragment-agent`): keep this computer awake for `forMs` from now, for
+/// the job `reason` names, which its owner reads (FIN-1198).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct AwakeAsk {
+    pub reason: str,
+    @std.Json(rename: "forMs")
+    @shape.Serde(rename: "forMs")
+    pub for_ms: i64,
+}
+
+/// What an awake ask, or its end (`DELETE /api/computer/awake`), leaves:
+/// the agent's hold, its first ask and its end (none once ended), and
+/// whether its computer is always on (it stays awake anyway, keeping none).
+@derive(Eq, shape.Serde)
+@shape.Serde(rename_all: "camelCase")
+pub struct AwakeHeld {
+    @shape.Serde(default: true, omit_empty: true)
+    pub since: Option<i64>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub until: Option<i64>,
+    @shape.Serde(default: true, omit_empty: true)
+    pub always_on: bool,
+}
+
+impl std.Json for AwakeHeld {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field_if(x.since.is_some(), "since", x.since)
+        o.field_if(x.until.is_some(), "until", x.until)
+        o.field_if(x.always_on, "alwaysOn", x.always_on)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        AwakeHeld.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = AwakeHeld {
+            since: f.or("since", std.Default.default())?,
+            until: f.or("until", std.Default.default())?,
+            always_on: f.or("alwaysOn", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("AwakeHeld")
+    }
+}
+
+/// `POST /api/computers/{id}/awake/stop`: its owner stops the awake hold
+/// of its agent `agent` asked at `since` (an `awake` notice's Stop). A Stop
+/// on an older hold's notice ends none asked since; one naming no `since`
+/// ends whichever it holds (its agent's own end, `fragment awake --end`).
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct AwakeStop {
+    pub agent: str,
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub since: Option<i64>,
+}
+
+/// `PUT /api/computers/{id}/diagnose`: its owner lets Finite diagnose it
+/// for `fragment_core::computer::DIAGNOSE_MS` from now (`on`), or no more.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct DiagnoseAsk {
+    pub on: bool,
+}
+
+/// `POST /api/computers`: the computer made. `agent` (an agent fragment of
+/// theirs, by its name) makes that agent's own; none, their own.
+@derive(Default, Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct MakeComputer {
+    @std.Json(omit_empty: true)
+    @shape.Serde(default: true, omit_empty: true)
+    pub agent: Option<str>,
+}
+
+/// `POST /api/computers/{id}/restart`: the start its owner restarts, as
+/// their view named it (`generation`); none, or 0, restarts whatever runs.
+@derive(Default, Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct RestartAsk {
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub generation: Option<u64>,
+}
+
+/// `POST /api/computers/{id}/notices/seen`: its owner saw the notice of
+/// the lost life `life` (a `went_back` notice's).
+@derive(Eq, shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct NoticeSeen {
+    pub life: u64,
+    /// The notice read is the one that says its newest save did not fit
+    /// its disk (its OK says so): another of that life hides only itself.
+    @shape.Serde(rename: "tooBig", default: true, omit_empty: true)
+    pub too_big: bool,
+}
+
+impl std.Json for NoticeSeen {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("life", x.life)
+        o.field_if(x.too_big, "tooBig", x.too_big)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        NoticeSeen.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = NoticeSeen {
+            life: f.need("life")?,
+            too_big: f.or("tooBig", std.Default.default())?,
+        }
+        f.done()?
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("NoticeSeen")
+    }
+}
+
+/// `POST /api/computers/{id}/notices/later`: its owner put off the update
+/// to `version` (an `update` notice's): told no more until another is ready.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct UpdateLater {
+    pub version: str,
+}
+
+/// `POST /api/computers/{id}/ports/{port}/ticket` → a one-time link that
+/// signs a browser in to the computer's origin for that port.
+@derive(Eq, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct PortTicket {
+    pub url: str,
+    pub expires_at: i64,
+}
+
+/// What a port ticket asks for: where on the port its browser lands, the
+/// port's root by default. A path and a query an image reads, such as an
+/// agent's screen's `/?agent=<agent fragment>` (docs/computers.md, Ports):
+/// the platform carries it and reads nothing in it.
+@derive(Default, Eq, std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true)
+@shape.Serde(deny_unknown_fields: true)
+pub struct PortTicketAsk {
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub path: Option<str>,
+}
+
+/// A ticket's landing path is at most this many bytes.
+pub const PORT_PATH_MAX_BYTES: u64 = 512
+
+/// Whether `path` may be where a ticket lands on its port: `/`, then
+/// visible ASCII (no fragment `#`, no `\`), no `//` (which a redirect
+/// could read as another host), and no `.` or `..` segment in its path
+/// (which would leave the port).
+pub fn valid_port_path(path: str) -> bool {
+    let visible = base.bytes(path).all({ b => (b >= 0x21 && b <= 0x7e) && b != '#' && b != '\\' })
+    let segments = std.text.split(std.text.splitn(path, "?", 2)[0], "/").all({ s => s != "." && s != ".." })
+    path.starts_with("/") && path.len() <= PORT_PATH_MAX_BYTES && visible && !path.contains("//") && segments
+}
+

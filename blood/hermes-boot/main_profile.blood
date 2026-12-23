@@ -1,0 +1,592 @@
+namespace fragment.hermes_boot
+
+/// The hermes user's uid and gid (the image's stage2 may have remapped them).
+pub fn hermes_ids() -> Option<(u32, u32)> needs { bridge.All } {
+    let passwd = (try files.read_to_string("/etc/passwd")).ok()?
+    let line = passwd.lines().find({ l => l.starts_with("hermes:") })?
+    let f: Vec<str> = line.split(":")
+    if f.len() < 4 {
+        return .None
+    }
+    let uid = std.num.parse_u64(f[2]) ?? { return .None }
+    let gid = std.num.parse_u64(f[3]) ?? { return .None }
+    .Some((nums.to_u32(uid)?, nums.to_u32(gid)?))
+}
+
+/// `path` made that user's: never through a link (lchown), and a failure is
+/// nobody's to hear.
+pub fn chown(path: str, ids: Option<(u32, u32)>) needs { bridge.All } {
+    if ids is .Some((uid, gid)) {
+        let _ = try files.lchown(path, uid, gid)
+    }
+}
+
+/// kill(2) on a pid this boot started (or read from its own file).
+pub fn signal(pid: u32, sig: i32) needs { bridge.All } {
+    proc.signal(pid, sig)
+}
+
+pub fn alive(pid: u32) -> bool needs { bridge.All } {
+    if !files.exists("/proc/$pid") {
+        return false
+    }
+    let stat = files.read_to_string("/proc/$pid/stat") ?? { return true }
+    let words: Vec<str> = base.words(stat)
+    words.len() < 3 || words[2] != "Z"
+}
+
+/// Appends the interception CA to the system bundle once it appears, never
+/// rebuilding the store (S3b: `update-ca-certificates` is 0.7 s), and never
+/// twice (a snapshot carries the last boot's bundle); and names it in the
+/// browser's policy (`hermes::CHROMIUM_CA_POLICY`), written each boot, as
+/// a container's CA is its own.
+pub fn trust_ca() needs { bridge.All } {
+    let t = os.Instant.now()
+    // bounded by CA_WAIT_MS
+    while t.elapsed() < os.ms(CA_WAIT_MS) {
+        if (try files.read_to_string(CA)) is .Ok(pem) {
+            let policy = fragment.hermes_boot.hermes.CHROMIUM_CA_POLICY
+            let browser = fragment.hermes_boot.hermes.chromium_ca_policy(pem) is .Some(p) && paths.parent(policy) is .Some(d) && (try files.create_dir_all(d)).is_ok() && (try files.write_text(policy, p)).is_ok()
+            let bundle = files.read_to_string(CA_BUNDLE) ?? ""
+            if !bundle.contains(base.trimmed(pem)) {
+                let appended = try append(CA_BUNDLE, "\n${base.trimmed(pem)}\n")
+                fragment.bridge.log.event("boot.ca", js.obj([("appended", js.of(appended.is_ok())), ("browser", js.of(browser)), ("ms", js.of(t.elapsed_ms()))]))
+            } else {
+                fragment.bridge.log.event("boot.ca", js.obj([("appended", js.yes(false)), ("already", js.yes(true)), ("browser", js.of(browser))]))
+            }
+            return
+        }
+        if !task.sleep(os.ms(50)) {
+            return
+        }
+    }
+    fragment.bridge.log.event("boot.ca", js.obj([("appended", js.yes(false)), ("why", js.text("no CA appeared"))]))
+}
+
+priv fn append(path: str, text: str) needs { bridge.All } fails { os.Error } {
+    let f = files.Open { append: true, ..files.how() }.open(path)?
+    defer f.close()
+    f.write_all(std.bytes.of_str(text))?
+}
+
+/// Writes `text` to `path` whole, Hermes' (a temporary file renamed over
+/// it): a gateway that reads it as it changes (a profile written while
+/// Hermes runs) never sees half.
+pub fn write_whole_checked(path: str, text: str, ids: Option<(u32, u32)>) needs { bridge.All } fails { os.Error } {
+    let tmp = paths.with_extension(path, "fragment-tmp")
+    files.write_text(tmp, text)?
+    chown(tmp, ids)
+    if (try files.rename(tmp, path)) is .Err(e) {
+        let _ = try files.remove_file(tmp)
+        fail e
+    }
+}
+
+pub fn write_whole(path: str, text: str, ids: Option<(u32, u32)>) needs { bridge.All } {
+    let _ = try write_whole_checked(path, text, ids)
+}
+
+pub fn ready_path_in(run_dir: str) -> str {
+    paths.join(run_dir, READY_FILE)
+}
+
+/// Best-effort invalidation of a stale connections catalog when replacement
+/// failed: unlinks it first, and if unlink also fails (e.g. a read-only
+/// directory) truncates it in place so readers cannot resolve stale nicknames.
+pub fn invalidate_connections_file(path: str) needs { bridge.All } {
+    if (try files.remove_file(path)).is_err() && files.exists(path) {
+        if (try files.Open { write: true, truncate: true, ..files.how() }.open(path)) is .Ok(f) {
+            f.close()
+        }
+    }
+}
+
+/// An agent's credentials (docs/computers.md, "Connections and operator
+/// keys"): its `.env`, which Hermes reads again at every turn, and its
+/// terminal's credentials file, each written whole. Placeholders only: the
+/// computer's swap fills them on the way to their providers.
+///
+/// Returns `true` when the connections catalog, `.env`, and `credentials.sh`
+/// all refreshed cleanly. If refreshing `connections.json` fails, invalidates
+/// any stale catalog file (unlink, else truncate) and clears
+/// `FRAGMENT_CONNECTIONS_FILE` from `.env` and `credentials.sh`; callers also
+/// drop the agent from `ready.json` (`FRAGMENT_READY_FILE`) so both new turns
+/// and existing shells refuse explicit selection even if the profile filesystem
+/// is completely read-only and the stale catalog remains readable.
+pub fn write_credentials_in(a: fragment.bridge.runtime.Agent, home: str, run_dir: str, ids: Option<(u32, u32)>) -> bool needs { bridge.All } {
+    let dir = fragment.bridge.runtime.relay.wire.profile_dir(home, a.fragment)
+    let connections = paths.join(dir, fragment.hermes_boot.hermes.CONNECTIONS_FILE)
+    let ready = ready_path_in(run_dir)
+    let (conn_ref, ok): (Option<str>, bool) = match (try write_whole_checked(connections, fragment.bridge.runtime.connections_json(a), ids)) {
+        .Ok(_) => (.Some(connections.clone()), true),
+        .Err(e) => {
+            fragment.bridge.log.event("profile.connections_failed", js.obj([("agent", js.of(a.fragment)), ("error", js.text("$e"))]))
+            invalidate_connections_file(connections)
+            (.None, false)
+        }
+    }
+    if (try write_whole_checked(paths.join(dir, fragment.hermes_boot.hermes.CREDENTIALS_FILE), fragment.hermes_boot.hermes.credentials_sh_at(a, conn_ref, .Some(ready.clone())), ids)) is .Err(e) {
+        fragment.bridge.log.event("profile.credentials_failed", js.obj([("agent", js.of(a.fragment)), ("file", js.of(fragment.hermes_boot.hermes.CREDENTIALS_FILE)), ("error", js.text("$e"))]))
+        ok = false
+    }
+    if (try write_whole_checked(paths.join(dir, ".env"), fragment.hermes_boot.hermes.profile_env_at(a, conn_ref, .Some(ready)), ids)) is .Err(e) {
+        fragment.bridge.log.event("profile.credentials_failed", js.obj([("agent", js.of(a.fragment)), ("file", js.text(".env")), ("error", js.text("$e"))]))
+        ok = false
+    }
+    ok
+}
+
+pub fn write_credentials(a: fragment.bridge.runtime.Agent, home: str, ids: Option<(u32, u32)>) -> bool needs { bridge.All } {
+    write_credentials_in(a, home, RUN, ids)
+}
+
+/// An agent's work directory (`/data/work/<profile>`, the hermes user's:
+/// its terminal's cwd), and its home, its temp files and its desktop
+/// browser's profile in it, each linked from where Hermes keeps one in the
+/// profile, so what its tools write is the work the computer saves on its
+/// own (docs/computers.md, "Data and the restore gate"). A `home` or scratch that had
+/// something in it is set aside, unmoved (`hermes::link_into_work`); a
+/// browser profile that is a directory already stays where it is.
+pub fn work_dirs(profile: str, a: fragment.bridge.runtime.Agent, ids: Option<(u32, u32)>) needs { bridge.All } {
+    let work = fragment.hermes_boot.hermes.work_dir(a.fragment)
+    let browser = fragment.hermes_boot.hermes.browser_dir(a.fragment)
+    if (try files.create_dir_all(browser)) is .Err(e) {
+        fragment.bridge.log.event("profile.work_failed", js.obj([("agent", js.of(a.fragment)), ("error", js.text("$e"))]))
+        return
+    }
+    chown(work, ids)
+    chown(browser, ids)
+    for (at, to) in [(fragment.hermes_boot.hermes.PROFILE_HOME, fragment.hermes_boot.hermes.home_dir(a.fragment)), (fragment.hermes_boot.hermes.PROFILE_SCRATCH, fragment.hermes_boot.hermes.tmp_dir(a.fragment))] {
+        match (try fragment.hermes_boot.hermes.link_into_work(profile, at, to)) {
+            .Ok(found) => {
+                let link = paths.join(profile, at)
+                chown(to, ids)
+                if paths.parent(link) is .Some(p) {
+                    chown(p, ids)
+                }
+                chown(link, ids)
+                if found is .SetAside(aside) {
+                    fragment.bridge.log.event("profile.set_aside", js.obj([("agent", js.of(a.fragment)), ("what", js.of(at)), ("to", js.of(aside))]))
+                }
+            }
+            .Err(e) => fragment.bridge.log.event("profile.work_failed", js.obj([("agent", js.of(a.fragment)), ("error", js.text("its $at: $e"))])),
+        }
+    }
+    let link = paths.join(profile, fragment.hermes_boot.hermes.BROWSER_PROFILE)
+    if paths.parent(link) is .Some(parent) {
+        let _ = try files.create_dir_all(parent)
+        chown(parent, ids)
+    }
+    match (try files.symlink_metadata(link)) {
+        .Err(e) => match (if e.kind is .NotFound { try files.symlink(browser, link) } else { Result<(), os.Error>.Err(e) }) {
+            .Ok(_) => chown(link, ids),
+            .Err(e) => fragment.bridge.log.event("profile.work_failed", js.obj([("agent", js.of(a.fragment)), ("error", js.text("$e"))])),
+        },
+        .Ok(m) => if !m.is_symlink() {
+            fragment.bridge.log.event("profile.browser_kept", js.obj([("agent", js.of(a.fragment)), ("why", js.text("its browser profile is a directory of the profile's already"))]))
+        },
+    }
+}
+
+/// One agent's profile: its directories, its config, its repo pulled. At a
+/// boot for each agent, and while awake for each one assigned since
+/// (`follow_agents`); Hermes reads it at the agent's first turn either way.
+/// The config is written before `.env`, so the directory is a profile to
+/// Hermes (an identity file) only once its config is whole.
+pub fn write_profile(api: fragment.bridge.api.Api, a: fragment.bridge.runtime.Agent, home: str, ids: Option<(u32, u32)>, route: fragment.hermes_boot.hermes.Route, credential_env: [str], team: [fragment.hermes_boot.hermes.Teammate]) -> bool needs { bridge.All } {
+    let t = os.Instant.now()
+    let dir = fragment.bridge.runtime.relay.wire.profile_dir(home, a.fragment)
+    let fresh = !files.exists(dir)
+    // its `home` is a link into its work (work_dirs)
+    for sub in seq.keep(fragment.hermes_boot.hermes.PROFILE_DIRS, { s => s != fragment.hermes_boot.hermes.PROFILE_HOME }) {
+        let _ = try files.create_dir_all(paths.join(dir, sub))
+        chown(paths.join(dir, sub), ids)
+    }
+    chown(dir, ids)
+    work_dirs(dir, a, ids)
+    // Which agent this profile is: what retiring it later reads.
+    let _ = try files.write_text(paths.join(dir, ".fragment-agent"), a.fragment)
+    let face = try read_face(api, a)
+    let main = write_config(api, a, dir, ids, route, credential_env, face, team)
+    if cut() {
+        return false
+    }
+    // who the agent is and its credentials, for Hermes and its terminal (the
+    // fragment CLI, the skills' helpers, any SDK): written whole each time,
+    // after the config
+    let credentials_ok = write_credentials(a, home, ids)
+    let synced = try fragment.hermes_boot.sync.round(api, a, [fragment.hermes_boot.sync.Place.hermes(dir)], { p => chown(p, ids) })
+    if cut() {
+        return false
+    }
+    // its identity (its title, its role else its job's first line: bots.rs)
+    write_identity(a, dir, ids, face)
+    // Bot Mode's hook, linked by images before route A, links to nothing now
+    if files.is_symlink(paths.join(dir, OLD_HOOK)) {
+        let _ = try files.remove_file(paths.join(dir, OLD_HOOK))
+    }
+    match synced {
+        .Ok(d) => fragment.bridge.log.event("profile.written", js.obj([("agent", js.of(a.fragment)), ("profile", js.of(fragment.bridge.runtime.relay.wire.profile(a.fragment))), ("fresh", js.of(fresh)), ("model", js.of(main.map({ move m => m.name() }))), ("pulled", js.of(d.pulled)), ("pushed", js.of(d.pushed)), ("conflicts", js.of(d.conflicts)), ("ms", js.of(t.elapsed_ms()))])),
+        .Err(e) => fragment.bridge.log.event("profile.written", js.obj([("agent", js.of(a.fragment)), ("fresh", js.of(fresh)), ("syncError", js.text("$e")), ("ms", js.of(t.elapsed_ms()))])),
+    }
+    credentials_ok
+}
+
+/// A Hermes agent whose profile was written while the gateway runs (one
+/// assigned, or switched back to Hermes) is ready for Hermes once the
+/// running gateway serves it: a turn relayed before is refused
+/// (`profile_mismatch`) and acknowledged, so lost. The gateway's answer to
+/// `rescan-profiles` (the one `follow_agents` asks as it writes the
+/// profile, and those asked here) lists, pending or not, the profiles it
+/// serves now, never a past launch's. Here it is asked again only while
+/// one waits, one ask at a time, at most every `SERVE_ASK_EVERY_MS` (a
+/// pending rescan runs on in the gateway, which rescans as often on its
+/// own). A start's profiles, written before it starts, are ready at once.
+pub fn serve_check(app: App, agents: [fragment.bridge.runtime.Agent]) needs { bridge.All } {
+    let hermes = fragment.hermes_boot.agents.hermes(agents)
+    let now = os.Instant.now()
+    let recent = app.restoring.with({ mut r => r.asked }) is .Some(t) && t.elapsed() < os.ms(SERVE_ASK_EVERY_MS)
+    let waiting: Vec<fragment.bridge.runtime.Agent> = app.restoring.with({ mut r =>
+        let waiting = hermes.filter({ a => !r.done.contains(fragment.hermes_boot.agents.restored_key(a)) })
+        if r.serving || waiting.is_empty() || recent {
+            []
+        } else {
+            r.serving = true
+            r.asked = .Some(now)
+            waiting
+        }
+    })
+    if !waiting.is_empty() {
+        app.jobs.go(.ServeAsk { waiting })
+    }
+}
+
+/// The ask itself, off the loop's pass.
+pub fn serve_ask(app: App, waiting: [fragment.bridge.runtime.Agent]) needs { bridge.All } {
+    let answer = try ask_gateway(app.home, "rescan-profiles")
+    app.restoring.with({ mut r => r.serving = false })
+    if answer is .Ok(answer) {
+        served(app, answer, waiting)
+    }
+}
+
+/// How often the gateway is asked again for the profiles it serves while a
+/// Hermes agent waits for its own (`serve_check`): Hermes' own rescan's.
+pub const SERVE_ASK_EVERY_MS: u64 = 30_000
+
+/// Each of `agents` whose profile the gateway's `rescan-profiles` answer
+/// lists as served: ready for Hermes.
+pub fn served(app: App, answer: std.json.Value, agents: [fragment.bridge.runtime.Agent]) needs { bridge.All } {
+    let served: Vec<str> = js.array(js.at(answer, "served_profiles")).map({ move l => seq.filter_map(l, { p => p.as_str() }) }) ?? []
+    for a in agents {
+        if !fragment.hermes_boot.agents.of_hermes(a) || !seq.has(served, fragment.bridge.runtime.relay.wire.profile(a.fragment)) {
+            continue
+        }
+        let key = fragment.hermes_boot.agents.restored_key(a)
+        if app.restoring.with({ mut r => r.done.insert(key.clone()) }) {
+            fragment.bridge.log.event("profile.served", js.obj([("agent", js.of(a.fragment))]))
+        }
+    }
+}
+
+/// One sync of an agent's own files with its agent fragment, where its
+/// runtime keeps them (agents.rs, `places`): said when it did something.
+/// None: it failed, and said so.
+pub fn sync_own(api: fragment.bridge.api.Api, a: fragment.bridge.runtime.Agent, home: str, ids: Option<(u32, u32)>) -> Option<fragment.hermes_boot.sync.Done> needs { bridge.All } {
+    let nothing = fragment.hermes_boot.sync.Done.default()
+    let places = fragment.hermes_boot.agents.places(a, home)
+    if places.is_empty() {
+        return .Some(nothing)
+    }
+    match (try fragment.hermes_boot.sync.round(api, a, places, { p => chown(p, ids) })) {
+        .Ok(d) => {
+            if d != nothing {
+                fragment.bridge.log.event("sync.round", js.obj([("agent", js.of(a.fragment)), ("pulled", js.of(d.pulled)), ("pushed", js.of(d.pushed)), ("conflicts", js.of(d.conflicts)), ("deleted", js.of(d.deleted))]))
+            }
+            .Some(d)
+        }
+        .Err(_) if cut() => .None,
+        .Err(e) => {
+            fragment.bridge.log.event("sync.failed", js.obj([("agent", js.of(a.fragment)), ("error", js.text("$e"))]))
+            .None
+        }
+    }
+}
+
+/// The restores of agents' own files (`restore`): those done, by (fragment,
+/// runtime), and the one under way for each agent, by its fragment.
+pub struct Restores {
+    pub done: sorted.Set<(str, str)>,
+    pub running: sorted.Map<str, Running>,
+    /// An ask of the gateway for the profiles it serves under way
+    /// (`serve_check`), and when the last was asked.
+    pub serving: bool,
+    pub asked: Option<os.Instant>,
+}
+
+/// A restore under way: for which runtime, and whether its assignment
+/// changed since it began (it then makes the agent ready for none).
+pub struct Running {
+    pub runtime: str,
+    pub stale: bool,
+}
+
+pub fn Restores.new() -> Restores {
+    Restores { done: sorted.Set.new(), running: sorted.Map.new(), serving: false, asked: .None }
+}
+
+/// A restore started for each agent of another runtime than Hermes' whose
+/// own files are not restored for the runtime it names now (FIN-542): done
+/// once its sync succeeds. One that failed is not, so it is ready for no
+/// runtime (agents.rs, `ready_file`), and is tried again at the next read
+/// of the computer's agents. An agent that left, or names another runtime,
+/// is forgotten, and its restore under way makes it ready for none: back,
+/// it is restored again once that one ended (one sync of an agent's files
+/// at a time; none is cut short, so each ends with what it agreed saved).
+/// Each runs on its own, a round under way for a hold (`Busy`; none starts
+/// while held), so a slow one keeps no other agent waiting; a start waits
+/// for them.
+pub fn restore(app: App, agents: [fragment.bridge.runtime.Agent]) needs { bridge.All } {
+    for a in restores_due(app, agents) {
+        app.jobs.go(.Restore { a: a.clone() })
+    }
+}
+
+/// The same, waited for: a start's.
+pub fn restore_all(app: App, agents: [fragment.bridge.runtime.Agent]) needs { bridge.All } {
+    let due = restores_due(app, agents)
+    scope {
+        let started = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in seq.range(0, due.len()) {
+            started.push_linear(fork { restore_one(app, due[i]) })
+        }
+        Vec.drain_with(move started, { move t => std.tasks.Task.join_ok(move t) })
+    }
+}
+
+/// The agents whose restore begins now, each counted as under way, and as
+/// a round a hold waits for (`Quiet.begin`), until `restore_one` ends it.
+priv fn restores_due(app: App, agents: [fragment.bridge.runtime.Agent]) -> Vec<fragment.bridge.runtime.Agent> needs { bridge.All } {
+    let started: Vec<fragment.bridge.runtime.Agent> = []
+    app.restoring.with({ mut r =>
+        r.done.retain({ key => runs_here(agents, key.0, key.1) })
+        for f in r.running.keys() {
+            let run = r.running.get(f) ?? continue
+            r.running.insert(f.clone(), Running { stale: run.stale || !runs_here(agents, f, run.runtime), runtime: run.runtime.clone() })
+        }
+    })
+    for a in agents {
+        if fragment.hermes_boot.agents.of_hermes(a) {
+            continue
+        }
+        let key = fragment.hermes_boot.agents.restored_key(a)
+        if app.restoring.with({ mut r => r.done.contains(key) || r.running.contains(a.fragment) }) {
+            continue
+        }
+        // counted before the hold is looked at: a hold begun since waits for it
+        app.quiet.begin()
+        if app.quiet.paused() {
+            app.quiet.done()
+            break
+        }
+        app.restoring.with({ mut r => r.running.insert(a.fragment.clone(), Running { runtime: key.1.clone(), stale: false }) })
+        started.push(a.clone())
+    }
+    started
+}
+
+priv fn runs_here(agents: [fragment.bridge.runtime.Agent], f: str, runtime: str) -> bool {
+    agents.any({ a => a.fragment == f && fragment.hermes_boot.agents.runtime_of(a) == runtime })
+}
+
+/// One restore, begun by `restores_due`.
+pub fn restore_one(app: App, a: fragment.bridge.runtime.Agent) needs { bridge.All } {
+    let restored = sync_own(app.api, a, app.home, app.ids).is_some()
+    let key = fragment.hermes_boot.agents.restored_key(a)
+    app.restoring.with({ mut r =>
+        if r.running.remove(a.fragment) is .Some(run) && !run.stale && restored {
+            let _ = r.done.insert(key.clone())
+        }
+    })
+    app.quiet.done()
+}
+
+/// An agent's agent fragment's title and role, its name and what it does
+/// (docs/api.md, "An agent's name and picture"), as its status says them
+/// now (none: it has none): read once for both files written from them,
+/// its config (`write_config`) and its identity (`write_identity`).
+/// Unread, it is said, and each file stays as it was, or, with none yet,
+/// names the agent by its name on the computer.
+pub fn read_face(api: fragment.bridge.api.Api, a: fragment.bridge.runtime.Agent) -> fragment.bridge.api.Face needs { bridge.All } fails { Unread } {
+    api.face(a.fragment, a.fragment) catch { e => {
+        if cut() {
+            fail Unread {}
+        }
+        fragment.bridge.log.event("profile.title_unread", js.obj([("agent", js.of(a.fragment)), ("error", js.text("$e"))]))
+        fail Unread {}
+    } }
+}
+
+/// Its title was not read, and that was said (the Rust's `Err(())`).
+@derive(Eq)
+pub struct Unread {}
+
+/// An agent's profile config (`hermes::profile_config`), from its
+/// `agent.json` as the platform answers for it now (the route it picked,
+/// its own model where its credentials hold that provider's, and its
+/// reasoning, `high` unless it names `low`, and its owner's home) and its
+/// name (its `title`, which the config tells it at every turn, beside its
+/// home), written only when it changed: Hermes reads it again at the
+/// agent's next turn (a running turn keeps the prompt it started with) and
+/// rebuilds the agent on a new model. A route the platform did not answer
+/// for is said, and the config last written stays, its model with it:
+/// never one the agent did not choose, but for a profile with no config
+/// yet; a title unread keeps it the same way, and so does a view that
+/// lists no routes (a cell older than the list, only after a rollback past
+/// it: said, and a profile with no config yet gets none, so it has no model
+/// until a view lists them). A route picked that the view
+/// does not list runs on its default, said to the operator
+/// (`profile.route_unknown`) and never to the agent. Answers the model it
+/// names, or none if it was left as it was.
+pub fn write_config(api: fragment.bridge.api.Api, a: fragment.bridge.runtime.Agent, dir: str, ids: Option<(u32, u32)>, route: fragment.hermes_boot.hermes.Route, credential_env: [str], face: Result<fragment.bridge.api.Face, Unread>, team: [fragment.hermes_boot.hermes.Teammate]) -> Option<fragment.hermes_boot.hermes.MainModel> needs { bridge.All } {
+    let config = paths.join(dir, "config.yaml")
+    let answer = try api.file(a.fragment, a.fragment, "agent.json", fragment.bridge.api.AGENT_JSON_MAX_BYTES)
+    if cut() {
+        return .None
+    }
+    let picked = match fragment.hermes_boot.hermes.Picked.read(answer) {
+        .Some(p) => p,
+        .None => {
+            let kept = files.exists(config)
+            fragment.bridge.log.event("profile.tier_unread", js.obj([("agent", js.of(a.fragment)), ("error", js.of(answer.clone().err().map({ move e => "$e" }))), ("configKept", js.of(kept))]))
+            if kept {
+                return .None
+            }
+            fragment.hermes_boot.hermes.Picked { v0: .None }
+        }
+    }
+    let on = route.on(picked) ?? {
+        fragment.bridge.log.event("profile.routes_unlisted", js.obj([("agent", js.of(a.fragment)), ("configKept", js.of(files.exists(config)))]))
+        return .None
+    }
+    let (name, role): (str, Option<str>) = match face {
+        .Ok(f) => (fragment.hermes_boot.bots.name(a, f.title), f.role.clone().map({ move r => base.trimmed(r) }).filter({ r => !r.is_empty() })),
+        .Err(_) => {
+            if files.exists(config) {
+                return .None
+            }
+            (fragment.hermes_boot.bots.name(a, .None), .None)
+        }
+    }
+    let agent_json: Option<Vec<u8>> = answer.ok()
+    let own = agent_json.clone().and_then({ move b => fragment.hermes_boot.hermes.OwnModel.of(b) })
+    let (main, unused) = fragment.hermes_boot.hermes.MainModel.of(a, on, own)
+    let (main, deep_unused) = main.with_deep(a, agent_json.clone().and_then({ move b => fragment.hermes_boot.hermes.OwnModel.deep_of(b) }))
+    let (asked, home) = match agent_json {
+        .Some(b) => (fragment.bridge.api.Reasoning.of(.Some(b)), fragment.bridge.api.Home.of(.Some(b))),
+        .None => (fragment.bridge.api.Reasoning.of(.None), fragment.bridge.api.Home.of(.None)),
+    }
+    let reasoning = main.reasoning(asked)
+    let text = fragment.hermes_boot.hermes.profile_config(a, name, role, home, team, main, reasoning, route, credential_env, paths.join(dir, fragment.hermes_boot.hermes.CREDENTIALS_FILE))
+    if (try files.read_to_string(config)).ok() != .Some(text.clone()) {
+        write_whole(config, text, ids)
+        if own is .Some(own) && unused is .Some(why) {
+            fragment.bridge.log.event("profile.model_unused", js.obj([("agent", js.of(a.fragment)), ("provider", js.of(own.provider)), ("id", js.of(own.id)), ("why", js.of(why)), ("model", js.of(main.name()))]))
+        }
+        if deep_unused is .Some(why) {
+            fragment.bridge.log.event("profile.deep_unused", js.obj([("agent", js.of(a.fragment)), ("why", js.of(why)), ("fallback", js.text("Fast"))]))
+        }
+        if picked.v0 is .Some(named) && named != on.name {
+            fragment.bridge.log.event("profile.route_unknown", js.obj([("agent", js.of(a.fragment)), ("picked", js.of(named)), ("runs", js.of(on.name))]))
+        }
+        fragment.bridge.log.event("profile.model", js.obj([("agent", js.of(a.fragment)), ("model", js.of(main.name())), ("reasoning", js.of(reasoning.name())), ("home", js.text(if home is .Simplex { "simplex" } else { "chat" }))]))
+    }
+    .Some(main)
+}
+
+/// An agent's identity (bots.rs, `profile_yaml`): its agent
+/// fragment's title, its name everywhere (docs/api.md, "An agent's name and
+/// picture"), as `read_face` read it, and its role there, else its job's
+/// first line from its SOUL.md as the sync left it. Written when it changed: at its boot, as
+/// a sync pulls its job, and as its owner or the agent renames it (read
+/// again with its model, every `HERMES_BOOT_MODEL_MS`), nothing restarted:
+/// Hermes reads `profile.yaml` again as it uses it. A title unread leaves
+/// the file as it was, or, with none yet, names it by its name on the
+/// computer.
+pub fn write_identity(a: fragment.bridge.runtime.Agent, dir: str, ids: Option<(u32, u32)>, face: Result<fragment.bridge.api.Face, Unread>) needs { bridge.All } {
+    let path = paths.join(dir, "profile.yaml")
+    let (title, role): (Option<str>, Option<str>) = match face {
+        .Ok(f) => (f.title.clone(), f.role.clone()),
+        .Err(_) => {
+            if files.exists(path) {
+                return
+            }
+            (.None, .None)
+        }
+    }
+    let soul = (try files.read_to_string(paths.join(dir, "SOUL.md"))).ok()
+    let yaml = fragment.hermes_boot.bots.profile_yaml(a, title, role, soul)
+    if (try files.read_to_string(path)).ok() != .Some(yaml.clone()) {
+        write_whole(path, yaml, ids)
+        fragment.bridge.log.event("profile.identity", js.obj([("agent", js.of(a.fragment)), ("title", js.of(title))]))
+    }
+}
+
+/// The computer's agents as each other's teammates (hermes.rs,
+/// `told_team`), with the faces read for it: each one's name (its title
+/// as read now, else its name on the computer) and what it does (bots.rs,
+/// `about`: its role, else its job's first line, from its SOUL.md as the
+/// sync left it). Read again with each agent's model, every
+/// `HERMES_BOOT_MODEL_MS`, so a rename, a new role or a new job reaches its
+/// teammates' next turns.
+pub fn team_of(api: fragment.bridge.api.Api, agents: [fragment.bridge.runtime.Agent], home: str) -> (Vec<Result<fragment.bridge.api.Face, Unread>>, Vec<fragment.hermes_boot.hermes.Teammate>) needs { bridge.All } {
+    let faces: Vec<Result<fragment.bridge.api.Face, Unread>> = []
+    scope {
+        let reads = Vec.new_linear<std.tasks.Task<Result<fragment.bridge.api.Face, Unread>, std.tasks.NoError>>()
+        for i in seq.range(0, agents.len()) {
+            reads.push_linear(fork { try read_face(api, agents[i]) })
+        }
+        Vec.drain_with(move reads, { move t => faces.push(std.tasks.Task.join_ok(move t)) })
+    }
+    let team: Vec<fragment.hermes_boot.hermes.Teammate> = []
+    for (a, f) in seq.zip(agents, faces) {
+        let soul = (try files.read_to_string(paths.join(fragment.bridge.runtime.relay.wire.profile_dir(home, a.fragment), "SOUL.md"))).ok()
+        let f = f.clone().ok()
+        let name = fragment.hermes_boot.bots.name(a, f.clone().and_then({ move f => f.title }))
+        team.push(fragment.hermes_boot.hermes.Teammate { name, fragment: a.fragment.clone(), role: fragment.hermes_boot.bots.about(f.clone().and_then({ move f => f.role }), soul) })
+    }
+    (faces, team)
+}
+
+/// Each agent's profile at a boot, all at once (each is a directory of its
+/// own, and its reads are its own), and the profiles of agents that left
+/// this computer retired: moved aside, never deleted. Only a boot retires
+/// one: no Hermes runs yet that could be winding down a turn in it.
+pub fn profiles(api: fragment.bridge.api.Api, agents: [fragment.bridge.runtime.Agent], home: str, ids: Option<(u32, u32)>, route: fragment.hermes_boot.hermes.Route, credential_env: [str], team: [fragment.hermes_boot.hermes.Teammate]) -> sorted.Set<str> needs { bridge.All } {
+    let profiles_root = paths.join(home, "profiles")
+    let _ = try files.create_dir_all(profiles_root)
+    chown(profiles_root, ids)
+    let failed: sorted.Set<str> = sorted.Set.new()
+    scope {
+        let writes = Vec.new_linear<std.tasks.Task<(str, bool), std.tasks.NoError>>()
+        for i in seq.range(0, agents.len()) {
+            writes.push_linear(fork { (agents[i].fragment.clone(), write_profile(api, agents[i], home, ids, route, credential_env, team)) })
+        }
+        Vec.drain_with(move writes, { move t => {
+            let (agent, ok) = std.tasks.Task.join_ok(move t)
+            if !ok {
+                let _ = failed.insert(agent)
+            }
+        } })
+    }
+    for e in files.read_dir(profiles_root) ?? [] {
+        let marker = files.read_to_string(paths.join(e.path, ".fragment-agent")) ?? ""
+        if !marker.is_empty() && !agents.any({ a => a.fragment == marker }) {
+            let to = paths.join("/data/hermes-retired", "${e.name}-${fragment.bridge.log.now_ms()}")
+            let _ = try files.create_dir_all("/data/hermes-retired")
+            let moved = try files.rename(e.path, to)
+            fragment.bridge.log.event("boot.profile_retired", js.obj([("agent", js.of(marker)), ("to", js.of(to)), ("ok", js.of(moved.is_ok()))]))
+        }
+    }
+    failed
+}

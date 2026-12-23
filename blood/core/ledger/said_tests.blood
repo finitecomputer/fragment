@@ -1,0 +1,146 @@
+namespace fragment.core.ledger.said
+
+/// Goal: a page is told whenever what its ledger says differs from what
+/// it last told, none told yet too: a ledger from before these notices
+/// has none kept, and its page may show "Your agents are stopped"
+/// already, so the credit that lifts it must be told; the same again is
+/// not.
+test "what is said is news unless it was told last" {
+    let stopped = shape.text(standing(fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit }, true))
+    let quiet = "[]"
+    assert news(.None, quiet) // none told yet: told
+    assert news(.Some(stopped), quiet) // lifted: told
+    assert !news(.Some(quiet.clone()), quiet) // the same again: not told
+}
+
+/// FIN-616: an hour's spend on shared keys past $5 is told, at the step
+/// it passed (each doubling), in the same words until the next step;
+/// under it, nothing.
+test "an hours spend is told at its step" {
+    assert spending_step(SPENDING_MICROS - 1) == .None
+    assert spending_step(SPENDING_MICROS) == .Some(5_000_000)
+    assert spending_step(9_999_999) == .Some(5_000_000)
+    assert spending_step(10_000_000) == .Some(10_000_000)
+    assert spending_step(45_000_000) == .Some(40_000_000)
+    assert spending_step(i64.MAX) == .Some(SPENDING_MICROS << 40) // an i64's largest, bounded
+    assert spending(SPENDING_MICROS - 1, .Some(1)).is_none()
+    let told = base.must(spending(12_340_000, .Some(9_000)), "it is there")
+    assert told.until == .Some(fragment.proto.notice.Until { at: 9_000, said: "It clears" }) // gone as its spend ages out
+    assert (told.id, told.kind, told.level, told.title) == ("spending", "spending", fragment.proto.notice.NoticeLevel.Info, "Your agents spent over $10 on tools in the last hour")
+    assert told.actions.is_empty() && !told.must_answer
+    assert spending(12_340_000, .Some(9_000)) == spending(19_000_000, .Some(9_000)) // the same step, the same words: told once
+}
+
+/// The list a page is told, as its text.
+priv fn list_json(move notices: Vec<fragment.proto.notice.Notice>) -> str {
+    shape.text(fragment.proto.notice.NoticeList { notices, changelog: .None })
+}
+
+test "credit in words with a pack to buy" {
+    let out = base.must(standing(fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.NoCredit }, true), "it is there")
+    assert out.id == "credit" && out.kind == "credit" && out.level == fragment.proto.notice.NoticeLevel.Warn && out.title == "Your agents are stopped"
+    assert out.text == .Some("The credit is used up; adding credit starts them again.")
+    let buy: Vec<(str, Option<str>, Option<std.json.Value>)> = seq.map(out.actions, { a => (a.label.clone(), a.post.clone(), a.body.clone()) })
+    assert buy == [("Buy $25 of credit", .Some("/api/billing/packs"), .Some(js.obj([])))]
+    let over = base.must(standing(fragment.proto.ledger.Standing.ReadOnly { why: fragment.proto.ledger.Why.Overdrawn }, false), "it is there")
+    assert over.title == "Your fragments are read-only, and your agents are stopped"
+    assert over.actions.is_empty() // no pack where they may not buy one
+    let stopped_json = list_json([out.clone()])
+    let over_json = list_json([over.clone()])
+    let empty_json = list_json([])
+    let spend5_old = list_json([base.must(spending(5_000_000, .Some(10_000)), "it is there")])
+    let spend5_new = list_json([base.must(spending(5_000_000, .Some(90_000)), "it is there")])
+    assert ledger_fresh_notices(.Some(stopped_json.clone()), over_json, 50_000) == (true, false) // escalating stopped -> read-only marks credit fresh
+    assert ledger_fresh_notices(.Some(stopped_json.clone()), stopped_json, 50_000) == (false, false) // unchanged stopped is not fresh
+    assert ledger_fresh_notices(.Some(empty_json), stopped_json, 50_000) == (true, false) // reappearing credit marks credit fresh
+    assert ledger_fresh_notices(.Some(spend5_old.clone()), spend5_new, 5_000) == (false, false) // same active spending window is not fresh
+    assert ledger_fresh_notices(.Some(spend5_old.clone()), spend5_new, 10_000) == (false, true) // same threshold after previous until.at expired marks spending fresh
+    for none in [fragment.proto.ledger.Standing.Ok, fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.Guest }, fragment.proto.ledger.Standing.AgentsStopped { why: fragment.proto.ledger.Why.SeatCanceled }] {
+        assert standing(none, true).is_none() // {none:?} is no credit notice
+    }
+}
+
+test "low credit fires at 20 percent and stays quiet" {
+    assert low_credit(fragment.proto.ledger.Plan.SeatAlwaysOn, true, 20_000_001, "2026-12", 0, true).is_none()
+    assert low_credit(fragment.proto.ledger.Plan.SeatAlwaysOn, true, 0, "2026-12", 0, true).is_none() // zero is standing's
+    assert low_credit(fragment.proto.ledger.Plan.Guest, true, 1_000_000, "2026-12", 0, true).is_none()
+    assert low_credit(fragment.proto.ledger.Plan.SeatAlwaysOn, false, 5_000_000, "2026-12", 0, true).is_none()
+    let n = base.must(low_credit(fragment.proto.ledger.Plan.SeatAlwaysOn, true, 20_000_000, "2026-12", 0, true), "it is there")
+    assert n.id == "credit_low:2026-12" && n.kind == "credit_low" && n.level == fragment.proto.notice.NoticeLevel.Warn
+    assert (n.quiet, n.dismissible) == (true, true)
+    assert n.text == .Some("You have 20% or less of your monthly credit left.")
+    assert n.actions.len() == 2
+    assert n.actions[1].open == .Some("/settings#settings-billing")
+    assert low_credit(fragment.proto.ledger.Plan.SeatAlwaysOn, true, 19_500_000, "2026-12", 0, true) == .Some(n) // steady words below threshold
+    let after_topup = base.must(low_credit(fragment.proto.ledger.Plan.SeatAlwaysOn, true, 15_000_000, "2026-12", 25_000_000, true), "it is there")
+    assert after_topup.id == "credit_low:2026-12:25000000"
+    let sleeping = base.must(low_credit(fragment.proto.ledger.Plan.Seat, true, 10_000_000, "2026-12", 0, false), "it is there")
+    assert sleeping.actions.len() == 1
+}
+
+/// The one notice `n` in the text a ledger tells.
+priv fn told(n: fragment.proto.notice.Notice) -> str {
+    js.obj([("notices", js.list([shape.of(n)]))]).encode()
+}
+
+/// The ledger's tell, then the inbox, as the cell runs them: whether
+/// the warning shows as read by an ack taken at `read_at`.
+priv fn inbox(kept: fragment.proto.notice.Notice, now: fragment.proto.notice.Notice, now_ms: i64, read: fragment.proto.notice.Notice, read_at: i64) -> bool {
+    let (_, fresh) = ledger_fresh_notices(.Some(told(kept)), told(now), now_ms)
+    let watermark = fragment.core.notice.FreshSince { credit_at: .None, spending_at: (if fresh { .Some(now_ms) } else { .None }) }
+    let ack = fragment.core.notice.NoticeAck { id: read.id.clone(), read_at: .Some(read_at), dismissed_at: .None }
+    let list = base.must(fragment.core.notice.finalize([std.bytes.of_str(told(now))], [ack], "https://finite.chat", .None, watermark), "it is there")
+    base.must(list.list.notices.find({ n => n.kind == "spending" }), "it is there").read
+}
+
+/// Goal: a person who read the hour's spending warning is told again,
+/// unread, when it passes its next step, and when it comes back after it
+/// lapsed, with no read of their inbox between; the same step, still
+/// running, stays read, and so does a step down. Through what the platform runs: the warning as
+/// `spending` makes it, the ledger's freshness (`LedgerCell::told` keeps
+/// `spending_at` from `ledger_fresh_notices`), and the inbox's
+/// `notice::finalize` with the person's read ack.
+test "a read spending warning is unread again past its next step and after it lapses" {
+    let five = base.must(spending(5_100_000, .Some(4_000)), "it is there")
+    // the same step, its hour still running: read stays read
+    let still = base.must(spending(5_400_000, .Some(4_000)), "it is there")
+    assert inbox(five, still, 2_000, five, 1_010) // an unchanged step stays read
+    // past $10: unread again
+    let ten = base.must(spending(10_200_000, .Some(4_000)), "it is there")
+    assert !inbox(five, ten, 2_500, five, 1_010) // a doubling is unread
+    // past $10 and read; then an older charge ages out, $6 left in the
+    // hour, nothing lapsed: a step down is no news, still read
+    let six = base.must(spending(6_000_000, .Some(4_000)), "it is there")
+    assert inbox(ten, six, 3_000, ten, 2_600) // a step down stays read
+    // the $5 warning lapsed at 4_000, nothing told since (no inbox read
+    // pruned its ack), and $5 is passed again: unread
+    let again = base.must(spending(5_200_000, .Some(9_000)), "it is there")
+    assert !inbox(five, again, 5_000, five, 1_010) // a recurrence after it lapsed is unread
+}
+
+/// The ledger's tell, then the inbox: whether the warning is shown
+/// after a dismissal taken at `dismissed_at`.
+priv fn shown(kept: fragment.proto.notice.Notice, now: fragment.proto.notice.Notice, now_ms: i64, dismissed_at: i64) -> bool {
+    let (_, fresh) = ledger_fresh_notices(.Some(told(kept)), told(now), now_ms)
+    let watermark = fragment.core.notice.FreshSince { credit_at: .None, spending_at: (if fresh { .Some(now_ms) } else { .None }) }
+    let ack = fragment.core.notice.NoticeAck { id: SPENDING_ID.clone(), read_at: .Some(dismissed_at), dismissed_at: .Some(dismissed_at) }
+    let list = base.must(fragment.core.notice.finalize([std.bytes.of_str(told(now))], [ack], "https://finite.chat", .None, watermark), "it is there")
+    list.list.notices.any({ n => n.kind == "spending" })
+}
+
+/// Goal: a person may dismiss the hour's spending warning (FIN-1245),
+/// and it stays gone through the same step and a step down, but shows
+/// again when it passes its next step or comes back after it lapsed:
+/// a dismissal gives way to the ledger's freshness as a read does.
+test "a dismissed spending warning stays gone until it is news again" {
+    let five = base.must(spending(5_100_000, .Some(4_000)), "it is there")
+    assert five.dismissible // the warning may be dismissed
+    let still = base.must(spending(5_400_000, .Some(4_000)), "it is there")
+    assert !shown(five, still, 2_000, 1_010) // dismissed, an unchanged step stays gone
+    let ten = base.must(spending(10_200_000, .Some(4_000)), "it is there")
+    assert shown(five, ten, 2_500, 1_010) // a doubling shows again
+    let six = base.must(spending(6_000_000, .Some(4_000)), "it is there")
+    assert !shown(ten, six, 3_000, 2_600) // dismissed at $10, a step down stays gone
+    let again = base.must(spending(5_200_000, .Some(9_000)), "it is there")
+    assert shown(five, again, 5_000, 1_010) // a recurrence after it lapsed shows again
+}

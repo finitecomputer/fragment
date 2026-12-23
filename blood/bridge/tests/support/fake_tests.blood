@@ -1,0 +1,861 @@
+/// A fake fragment API for the bridge's tests, in process: the routes the
+/// bridge calls (src/api.rs), with the platform's semantics where the bridge
+/// depends on them: channels with seq, idempotent posts by id (409 for
+/// another body), wake subscriptions and the notices they send (the
+/// cell's `outbox_record` rule), members, `GET /api/computer`, the
+/// keepalive and notices sockets, blobs, and a fragment's files. `__live`
+/// too (drafts fanned out on it, paging from a cursor), which a bridge
+/// before notices followed by: counted, so a test says none opens. Levers
+/// drop every socket (a deploy), take the API down, fail posts, fail reads
+/// of the computer and of an agent's list, and break a fragment's channels.
+///
+/// A request acts as the agent its `x-fragment-agent` names (the intercept's
+/// job, faked): one not assigned to the computer is refused. Each agent has
+/// a key (`key` in its view) that signs its door's tickets (`Fake::ticket`,
+/// as its owner's Settings get one); `POST /api/computer/door` redeems a
+/// link's, and a relayed record is taken only signed by the door key it
+/// registered, as the platform's rule is (fragment_core::door).
+namespace fragment.bridge.tests.support.fake
+
+pub struct Member {
+    pub principal: str,
+    pub role: str,
+    pub kind: str,
+    pub added_at: i64,
+    /// On a connector bound as this agent's door, the door, as the
+    /// platform's list says it on the bound agent's row.
+    pub door: Option<str>,
+}
+
+@derive(Default)
+pub struct Chan {
+    pub post: Option<str>,
+    pub records: Vec<std.json.Value>,
+    pub ids: sorted.Map<str, (u64, std.json.Value)>,
+}
+
+@derive(Default)
+pub struct Frag {
+    /// What it is (`chat`, `agent`, `skills`, …), as its list says.
+    pub kind: str,
+    /// Its title, as its list says (an agent fragment's: its label,
+    /// capitalized, as the shell titles one by the agent's name).
+    pub title: str,
+    pub members: Vec<Member>,
+    pub channels: sorted.Map<str, Chan>,
+    pub subscriptions: Vec<std.json.Value>,
+    pub blobs: sorted.Map<str, (str, Vec<u8>)>,
+    pub files: sorted.Map<str, Vec<u8>>,
+    pub commits: Vec<std.json.Value>,
+    /// Read by anyone signed in, as a public chat is: a non-member's reads
+    /// answer, anything else it asks (a wake subscription among them) is
+    /// refused 403, and its listing names it not.
+    pub public: bool,
+}
+
+struct LiveSock {
+    id: u64,
+    fragment: str,
+    principal: str,
+    live: Vec<str>,
+}
+
+pub struct World {
+    pub computer: std.json.Value = .Null,
+    pub fragments: sorted.Map<str, Frag> = sorted.Map.new(),
+    pub names: sorted.Map<str, str> = sorted.Map.new(),
+    /// Drafts as they came: (fragment, principal, turn, text).
+    pub drafts: Vec<(str, str, str, Option<str>)> = [],
+    /// Keepalive sockets open now, and each open (true) and close (false).
+    pub keepalive_open: u32 = 0,
+    pub keepalive_log: Vec<bool> = [],
+    /// Notices sockets open now (one at most: a new one closes the one
+    /// before, as the platform's does), and how many opened in all.
+    pub notices_open: u32 = 0,
+    pub notices_opens: u32 = 0,
+    /// While set, `GET /api/computer/notices` is not a route, as on a
+    /// platform before it (401: it names no agent).
+    pub refuse_notices: bool = false,
+    /// Each read of a page of records as the bridge catches a channel up
+    /// (`CATCHUP_PAGE_RECORDS`): the agent's identity, the fragment, the
+    /// channel; and where in it the notices socket open now opened.
+    pub reads: Vec<(str, str, str)> = [],
+    reads_at_open: u64 = 0,
+    /// Each notice sent: the agent's identity, the fragment, the channel,
+    /// the seq.
+    pub notices_sent: Vec<(str, str, str, u64)> = [],
+    /// `{"type":"computer"}` frames sent (`view_changed`).
+    pub views_told: u32 = 0,
+    /// While set, the notices socket says nothing of the view, as it opens
+    /// or as it changes: a cell before the view's notices (a rollback).
+    pub notices_say_no_view: bool = false,
+    /// The next this many reads of the view say `partial`, as one the
+    /// platform served while its owner's Vault did not answer.
+    pub partial_views: u32 = 0,
+    /// The next this many catch-up reads of each fragment named here
+    /// answer 503.
+    pub fail_reads_of: sorted.Map<str, u32> = sorted.Map.new(),
+    /// Each listing of an agent's fragments (`GET /api/fragments`) is
+    /// answered this much later: a slow platform.
+    pub list_delay_ms: u64 = 0,
+    /// Each look at a fragment's channels (`GET …/channels`) is answered
+    /// this much later: a slow platform.
+    pub channels_delay_ms: u64 = 0,
+    /// Catch-up reads of each fragment named here wait until it is let go
+    /// (removed): a read under way while notices come.
+    pub hold_reads_of: sorted.Set<str> = sorted.Set.new(),
+    /// Catch-up reads waiting at `hold_reads_of` now.
+    pub reads_held: u32 = 0,
+    /// Listings of each fragment's files (`GET …/files`) named here wait
+    /// until it is let go (removed): a start whose read of one agent's
+    /// files is slow.
+    pub hold_files_of: sorted.Set<str> = sorted.Set.new(),
+    /// Listings waiting at `hold_files_of` now.
+    pub files_held: u32 = 0,
+    /// `__live` sockets asked for (a bridge before notices).
+    pub live_opens: u32 = 0,
+    /// Every request, as `METHOD path`.
+    pub calls: Vec<str> = [],
+    /// Every request as an agent: `METHOD path`, its query, the agent it
+    /// names, and whether it carried an authorization of its own (the
+    /// intercept signs; the guest never does).
+    pub requests: Vec<(str, str, Option<str>, bool)> = [],
+    /// Records and drafts in the order they happened: `record <fragment>
+    /// <channel> <seq>`, `draft <fragment> <turn> text|null`.
+    pub log: Vec<str> = [],
+    /// While down every request is 503 and every upgrade refused.
+    pub down: bool = false,
+    /// Each blob read answers this late (a slow download).
+    pub blob_get_delay_ms: u64 = 0,
+    pub fail_posts: u32 = 0,
+    /// A blob upload past this many bytes is refused 413, as a computer's
+    /// egress that reads a body whole refuses one past 32 MiB.
+    pub blob_put_max: Option<u64> = .None,
+    /// The next posts on this channel (any fragment's) that would append a
+    /// record: refused 503 before it is appended (`false`), or appended
+    /// and answered 503, the answer lost (`true`). A retry of one appended
+    /// is a replay, as ever.
+    pub fail_channel: Option<(str, u32, bool)> = .None,
+    /// The next this many `GET /api/computer` and `GET /api/fragments`
+    /// answer 503, as a platform that failed one read does.
+    pub fail_computer_reads: u32 = 0,
+    pub fail_lists: u32 = 0,
+    /// The next this many reads of any fragment's members answer 503.
+    pub fail_members: u32 = 0,
+    /// The next this many reads of each fragment's members named here
+    /// answer 503.
+    pub fail_members_of: sorted.Map<str, u32> = sorted.Map.new(),
+    /// The next this many reads of any agent's `agent.json` answer 503.
+    pub fail_agent_json: u32 = 0,
+    /// The next this many listings of a fragment's files (`GET files`),
+    /// by fragment, answer 503.
+    pub fail_files: sorted.Map<str, u32> = sorted.Map.new(),
+    /// The next this many reads of a page of 100 records (a note's, or a
+    /// late card answer's) answer 503, as a deploying platform does.
+    pub fail_history_reads: u32 = 0,
+    /// While set, every post of a card's closure (`turn.prompt.closed`)
+    /// answers 503, as a deploying platform does; counted.
+    pub fail_closures: bool = false,
+    pub refused_closures: u32 = 0,
+    /// Fragments whose `GET …/channels` answers 500, every time.
+    pub broken: Vec<str> = [],
+    /// The next this many asks of a channel's `held` answer 503.
+    pub fail_held: u32 = 0,
+    /// The next this many tries of relayed posts on this channel, a replay
+    /// or another body under one's id among them: appended once and
+    /// answered 503, as a platform that took a message and went down
+    /// before its poster heard, past its every try.
+    pub lose_relayed: Option<(str, u32)> = .None,
+    /// Each post to a `work` channel (a claim, among others) is answered
+    /// this much later: a claim held in flight.
+    pub work_post_delay_ms: u64 = 0,
+    /// Each read of a fragment's names (`__people`) is answered this much
+    /// later: a slow platform.
+    pub people_delay_ms: u64 = 0,
+    /// Each read of a page of `RECAP_PAGE_RECORDS` records (a recap's read
+    /// of its chat) is answered this much later.
+    pub recap_page_delay_ms: u64 = 0,
+    /// Each post to a `chat` channel (a reply, among others) is answered
+    /// this much later: a fragment's lane of posts held.
+    pub chat_post_delay_ms: u64 = 0,
+    /// Every call is answered at least this much later: the platform's
+    /// hop from a computer, which the fake on this host otherwise hides.
+    pub hop_ms: u64 = 0,
+    /// Notices sent while no notices socket was open, said as the next
+    /// opens, after its `computer`, one per chat (the cell's `Unheard`).
+    unheard: Vec<((str, str, str), str)> = [],
+    /// While set, those are dropped, as a cell before it did.
+    pub drop_unheard: bool = false,
+    /// Records per `__live` page (the platform's is 1000).
+    pub page: u64 = 0,
+    /// Each agent's door, by its fragment: the nonce of the link ticket its
+    /// owner was given last, and the door key its computer registered.
+    pub door_tickets: sorted.Map<str, str> = sorted.Map.new(),
+    /// The XFTP relay, as the platform's (`GET /api/computer/relay`): each
+    /// host it carries on 443 and the local address it stands for; any
+    /// other is 403. Each relay's `host up down` once it closes.
+    pub relay_to: sorted.Map<str, std.sys.SocketAddr> = sorted.Map.new(),
+    pub relayed: Vec<str> = [],
+    /// Bytes every relay carried so far, up (from the computer) and down,
+    /// as they pass: a relay the core keeps open is counted too.
+    pub relay_up: u64 = 0,
+    pub relay_down: u64 = 0,
+    /// `GET /api/computer` reads that said the image does SimpleX
+    /// (`?simplex=1`), and those that did not.
+    pub simplex_said: u32 = 0,
+    pub simplex_unsaid: u32 = 0,
+    pub doors: sorted.Map<str, str> = sorted.Map.new(),
+    /// Each move's stage the platform answers (`GET /api/migrations/stages/
+    /// {stage}/zip`, by ranges): the agent it is bound to, and its zip. A
+    /// stage not here is not importing (409), another agent's is 403.
+    pub stages: sorted.Map<str, (str, Vec<u8>)> = sorted.Map.new(),
+    /// Range reads of stages, as they came: (stage, from, to).
+    pub stage_reads: Vec<(str, u64, u64)> = [],
+    /// Each stage read answers this late (a slow platform).
+    pub stage_read_ms: u64 = 0,
+    /// The stage its import ends the moment a turn is claimed on any
+    /// chat's `work` (an agent saying `done` as it gets its routine): its
+    /// reads refused from then on, as the platform's are after `done`.
+    pub done_on_claim: Option<str> = .None,
+    /// The fragments an agent made for its owner (`POST /api/fragments?for=`),
+    /// by name, in order.
+    pub made: Vec<str> = [],
+    /// While set, making one is 503, as a platform that refused it for now.
+    pub refuse_makes: bool = false,
+    /// What each open socket is still to say, by its number: its task takes
+    /// it (Rust's sender to that task), and looks as `told` moves.
+    boxes: sorted.Map<u64, Vec<wsock.Message>> = sorted.Map.new(),
+    told: u64 = 0,
+    live: Vec<LiveSock> = [],
+    keepalives: Vec<u64> = [],
+    /// Keepalives whose platform side a deploy cut (`cut_keepalives`):
+    /// counted closed, their sockets left open and silent.
+    keepalives_cut: Vec<u64> = [],
+    notices: Vec<u64> = [],
+    /// Notices sockets whose platform side a deploy cut (`cut_notices`):
+    /// told nothing, answering nothing.
+    notices_cut: Vec<u64> = [],
+    next_sock: u64 = 0,
+    clock: i64 = 0,
+}
+
+/// A socket's next words: `tx.send(m)`.
+fn World.tell(mut me: World, id: u64, m: wsock.Message) {
+    if me.boxes.get_mut(id) is .Some(spot) {
+        spot[0].1.push(m.clone())
+    }
+    me.told += 1
+}
+
+/// A new socket's number.
+fn World.socket(mut me: World) -> u64 {
+    me.next_sock += 1
+    let _ = me.boxes.insert(me.next_sock, [])
+    me.next_sock
+}
+
+fn close_word() -> wsock.Message {
+    wsock.Message.Close { code: .None, reason: "" }
+}
+
+fn World.agent_identity(me: World, agent: str) -> Option<str> {
+    js.at(seq.find(js.items(js.at(me.computer, "agents")), { a => js.at(a, "fragment") == js.of(agent) })?, "identity").as_str()
+}
+
+fn World.agent_owner(me: World, agent: str) -> Option<str> {
+    js.at(seq.find(js.items(js.at(me.computer, "agents")), { a => js.at(a, "fragment") == js.of(agent) })?, "owner").as_str()
+}
+
+/// The role `me` holds in `f`, acting for `person` when it names one: its
+/// own membership, else that person's, held at most at editor (the
+/// platform's cap for an agent acting for someone).
+fn World.role_in(f: Frag, me: str, person: Option<str>) -> Option<str> {
+    if seq.find(f.members, { m => m.principal == me }) is .Some(m) {
+        return .Some(m.role)
+    }
+    if person is .Some(p) && f.members.any({ m => m.principal == p }) { .Some("editor") } else { .None }
+}
+
+fn World.now(mut me: World) -> i64 needs { bridge.All } {
+    // A clock that always moves, so `at` orders records.
+    let wall = base.sure((try ints.i64(fragment.bridge.log.now_ms())), "ms")
+    me.clock = std.num.max((me.clock + 1), wall)
+    me.clock
+}
+
+/// Appends a record and sends it to every socket live on its channel.
+pub fn World.append(mut me: World, fragment: str, channel: str, principal: str, body: std.json.Value) -> std.json.Value needs { bridge.All } {
+    me.append_aged(fragment, channel, principal, body, 0)
+}
+
+/// `append`, its time `ago_ms` before now: a message that waited (an
+/// outage's backlog).
+pub fn World.append_aged(mut me: World, fragment: str, channel: str, principal: str, body: std.json.Value, ago_ms: i64) -> std.json.Value needs { bridge.All } {
+    me.append_by(fragment, channel, principal, .None, body, ago_ms)
+}
+
+/// `append_aged`, stamped as the platform stamps who wrote it
+/// (`author`: docs/chat-records.md, "Who wrote a record").
+pub fn World.append_by(mut me: World, fragment: str, channel: str, principal: str, author: Option<str>, body: std.json.Value, ago_ms: i64) -> std.json.Value needs { bridge.All } {
+    let at = me.now() - ago_ms
+    let spot = me.fragments.held(fragment, "a fragment of the fake")
+    let c = spot[0].1.channels.held(channel, "a channel of the fragment")
+    let seq_no = c[0].1.records.len() + 1
+    let record = js.obj([
+        ("channel", js.of(channel)),
+        ("seq", js.of(seq_no)),
+        ("at", js.of(at)),
+        ("principal", js.of(principal)),
+        ("kind", js.text("message")),
+        ("body", body.clone()),
+    ])
+    if author is .Some(author) {
+        js.put(mut record, "author", js.of(author))
+    }
+    c[0].1.records.push(record.clone())
+    let subscriptions = spot[0].1.subscriptions.clone()
+    me.log.push("record $fragment $channel $seq_no")
+    let frame = record.clone()
+    js.put(mut frame, "type", js.text("record"))
+    me.tell_live(fragment, channel, frame)
+    // each wake subscription to it tells the computer, as the cell's
+    // `outbox_record` does, but a subscriber's own words: not those on
+    // its `tasks`, nor those its door relays
+    let relayed = js.at(record, "body").get_view("relayed").is_some()
+    for s in subscriptions {
+        if js.at(s, "channel") != js.of(channel) || js.at(s, "wake") != js.yes(true) {
+            continue
+        }
+        let agent = js.at(s, "principal").as_str() ?? continue
+        if agent == principal && channel != "tasks" && !relayed {
+            continue
+        }
+        let notice = js.obj([
+            ("type", js.text("posted")),
+            ("agent", js.of(agent)),
+            ("fragment", js.of(fragment)),
+            ("channel", js.of(channel)),
+            ("seq", js.of(seq_no)),
+        ]).encode()
+        for id in me.notices.clone() {
+            me.tell(id, .Text { text: notice.clone() })
+        }
+        if me.notices.is_empty() && !me.drop_unheard {
+            let chat = (agent.clone(), fragment.clone(), channel.clone())
+            me.unheard.retain({ pair => let (c, _) = pair; c != chat })
+            me.unheard.push((chat, notice.clone()))
+        }
+        me.notices_sent.push((agent, fragment.clone(), channel.clone(), seq_no))
+    }
+    record
+}
+
+/// `frame` to every socket live on that channel.
+fn World.tell_live(mut me: World, fragment: str, channel: str, frame: std.json.Value) {
+    let said = frame.encode()
+    let ids = seq.map(me.live.filter({ s => s.fragment == fragment && seq.has(s.live, channel) }), { s => s.id })
+    for id in ids {
+        me.tell(id, .Text { text: said.clone() })
+    }
+}
+
+/// The computer's view changed (an agent assigned or unassigned, its
+/// seat, an agent's `agent.json`): each notices socket open is told so,
+/// as the cell's Computer tells its guest (`view_changed`); counted.
+pub fn World.view_changed(mut me: World) needs { bridge.All } {
+    if me.notices_say_no_view {
+        return
+    }
+    for id in me.notices.clone() {
+        me.tell(id, .Text { text: js.obj([("type", js.text("computer"))]).encode() })
+    }
+    me.views_told += 1
+}
+
+/// Writes `path` of `fragment`, as a commit lands: an `agent.json` of
+/// an agent the computer runs changes its view (`view_changed`), as the
+/// cell's agent fragment tells its computer.
+pub fn World.put_file(mut me: World, fragment: str, path: str, bytes: Vec<u8>) needs { bridge.All } {
+    let spot = me.fragments.held(fragment, "a fragment")
+    let _ = spot[0].1.files.insert(path.clone(), bytes.clone())
+    let runs = js.items(js.at(me.computer, "agents")).any({ a => js.at(a, "fragment") == js.of(fragment) })
+    if path == "agent.json" && runs {
+        me.view_changed()
+    }
+}
+
+pub fn World.records(me: World, fragment: str, channel: str) -> Vec<std.json.Value> {
+    if me.fragments.get_view(fragment) is .Some(f) && f.channels.get_view(channel) is .Some(c) { c.records.clone() } else { [] }
+}
+
+/// The bodies on a channel whose `kind` is `kind` (`"reply"`: a body
+/// with a `turn` and no kind).
+pub fn World.bodies(me: World, fragment: str, channel: str, kind: str) -> Vec<std.json.Value> {
+    let bodies = seq.map(me.records(fragment, channel), { r => js.at(r, "body") })
+    seq.keep(bodies, { b => match kind {
+        "reply" => b.get_view("kind").is_none() && b.get_view("turn").is_some(),
+        k => js.at(b, "kind") == js.of(k),
+    } })
+}
+
+/// The channels the bridge follows now: those it read, each once at
+/// least, since the notices socket open now opened (none while none is).
+pub fn World.follows(me: World) -> u64 {
+    if me.notices_open == 0 {
+        return 0
+    }
+    let each: sorted.Map<(str, str, str), bool> = sorted.Map.new()
+    for read in me.reads[me.reads_at_open..] {
+        each.insert(read.clone(), true)
+    }
+    each.len()
+}
+
+/// `follows`, or an older bridge's `__live` sockets open now: an older
+/// image's, which follows by them.
+pub fn World.followed_either(me: World) -> u64 {
+    std.num.max(me.follows(), me.live.len())
+}
+
+/// How many times the bridge read `fragment`'s `channel` to catch it up.
+pub fn World.reads_of(me: World, fragment: str, channel: str) -> u64 {
+    me.reads.filter({ pair => let (_, f, c) = pair; f == fragment && c == channel }).len()
+}
+
+/// The world as its server's tasks and the test hold it. A handle: `share`
+/// for each holder, `free` at its end.
+pub struct Stand {
+    /// Held only to look, never to wait.
+    priv world: chan.Lock<World>,
+    /// `World.told`, as it moves.
+    priv bell: chan.Watch<u64>,
+}
+
+pub fn Stand.share(me: Stand) -> Stand {
+    Stand { world: me.world.share(), bell: me.bell.share() }
+}
+
+pub fn Stand.free(move me: Stand) {
+    let Stand { world, bell } = move me
+    world.free_with({ move w => { let _ = w } })
+    bell.free()
+}
+
+/// The world, for as long as `f` looks: its sockets then say what it told.
+pub fn Stand.with<T>(me: Stand, f: |mut World| -> T) -> T {
+    let w = me.world.lent()
+    let r = f(mut w)
+    let told = w.told
+    me.world.back(move w)
+    let _ = me.bell.update_if({ mut n => {
+        let more = told > n
+        if more { n = told }
+        more
+    } })
+    r
+}
+
+pub struct Fake {
+    pub addr: std.sys.SocketAddr,
+    pub stand: Stand,
+    priv stop: chan.Watch<bool>,
+}
+
+/// Rust runs this when the value goes; here its owner calls it: its server
+/// ends, and every socket of its.
+pub fn Fake.free(move me: Fake) {
+    let Fake { stand, stop, .. } = move me
+    let _ = stop.set(true)
+    stop.free()
+    stand.free()
+}
+
+/// `label`, its first letter a capital.
+priv fn capital(label: str) -> str from {} {
+    let out = ""
+    for c in std.bytes.of_str(label) {
+        out.push_byte(if out.is_empty() { std.text.ascii_upper(c) } else { c })
+    }
+    out
+}
+
+/// An agent's own fragment: its owner paul, the agent an editor of it,
+/// and its `tasks`.
+priv fn agent_fragment(identity: str) -> Frag {
+    let label = base.trim_start(identity, "npub1")
+    let f = Frag { kind: "agent", title: capital(label), ..std.Default.default() }
+    f.members.push(Member { principal: "npub1paul", role: "owner", kind: "person", added_at: 1, door: .None })
+    f.members.push(Member { principal: identity.clone(), role: "editor", kind: "agent", added_at: 2, door: .None })
+    let _ = f.channels.insert("tasks", Chan { post: .Some("editor"), ..std.Default.default() })
+    f
+}
+
+/// A person, by name: `npub1<name>`, an npub in shape.
+pub fn person(name: str) -> str {
+    "npub1$name"
+}
+
+/// The key agent `label`'s fragment signs as: its secret is the SHA-256 of
+/// its label (a test's; the platform's are its own).
+pub fn agent_key(label: str) -> fragment.secp.SigningKey {
+    let secret = std.crypto.sha256(std.bytes.of_str("fake agent $label"))
+    base.must(fragment.secp.SigningKey.from_bytes(secret), "a key")
+}
+
+/// Agent `label` as the computer's view names it.
+priv fn agent_view(label: str) -> std.json.Value {
+    let key = fragment.bridge.records.hex(agent_key(label).public())
+    js.obj([
+        ("fragment", js.of("$label--k3x9")),
+        ("identity", js.of("npub1$label")),
+        ("name", js.of(label)),
+        ("owner", js.text("npub1paul")),
+        ("key", js.of(key)),
+    ])
+}
+
+/// A fake with `agents` (`label`s: `<label>-k3x9`, `npub1<label>`, owned by
+/// paul) on one computer, listening on `bind` (`127.0.0.1:0` for tests;
+/// `0.0.0.0:0` for a container to reach).
+/// Its server runs on `stage`.
+pub fn Fake.start(stage: fragment.bridge.tests.support.Stage, bind: str, agents: [str]) -> Fake needs { bridge.All } {
+    let agents: Vec<std.json.Value> = seq.map(agents, { l => agent_view(l) })
+    let world = World { computer: js.obj([
+        ("computer", js.text("computer:00aa")),
+        ("owner", js.text("npub1paul")),
+        ("image", js.text("test")),
+        ("agents", js.list(agents)),
+        ("models", fragment.bridge.tests.support.model.ids()),
+    ]), page: 1000 }
+    let _ = world.names.insert("npub1paul", "paul")
+    let _ = world.names.insert("npub1skyler", "skyler")
+    for a in js.items(js.at(world.computer, "agents")) {
+        let _ = world.fragments.insert(js.at(a, "fragment").as_str() ?? "", agent_fragment(js.at(a, "identity").as_str() ?? ""))
+    }
+    let stand = Stand { world: chan.Lock.new<World>(world), bell: chan.Watch.new(0u64) }
+    let at = base.sure((try std.sys.SocketAddr.parse(bind)), "an address")
+    let listener = base.sure((try net.listen(at)), "the fake listens")
+    let addr = std.sys.SocketAddr.from_ip(at.ip(), base.sure((try listener.port()), "an address"))
+    let stop = chan.Watch.new(false)
+    stage.serves(move listener, stop.share(), stand.share())
+    Fake { addr, stand: move stand, stop: move stop }
+}
+
+/// Its server, until `stop`.
+pub fn serves(listener: net.Listener, stop: chan.Watch<bool>, stand: Stand) needs { bridge.All } {
+    http.serve(listener, stop, http.Limits {}, { mut call => handle(mut call, stand, stop) })
+}
+
+pub fn Fake.url(me: Fake) -> str {
+    "http://${me.addr.text()}"
+}
+
+pub fn Fake.with<T>(me: Fake, f: |mut World| -> T) -> T {
+    me.stand.with(f)
+}
+
+/// The world as it stands, a copy: what a test asserts on (an `assert` is
+/// the test's own, never a closure's that something else runs).
+pub fn Fake.seen(me: Fake) -> World {
+    me.stand.with({ mut w => w.clone() })
+}
+
+/// A ticket for `act` (`link`, `unlink`, `adopt`) on agent `label`, as its
+/// owner's Settings get one: signed by the agent's key, for this
+/// computer, for ten minutes. A link's is the one a door key redeems
+/// next; an unlink's closes the agent's door at once.
+pub fn Fake.ticket(me: Fake, label: str, act: str) -> std.json.Value needs { bridge.All } {
+    let agent = "$label--k3x9"
+    let now = base.sure((try ints.i64(fragment.bridge.log.now_ms())), "ms")
+    let n = me.with({ mut w => w.now() })
+    let nonce = "${fragment.bridge.records.hex(std.crypto.sha256(std.bytes.of_str("$agent $act $n")))[..32]}"
+    let t = fragment.bridge.simplex.door.Ticket { door: "simplex", act: act.clone(), agent: agent.clone(), computer: "computer:00aa", nonce: nonce.clone(), exp: now + 600_000, sig: "" }
+    t.sig = fragment.bridge.records.hex(agent_key(label).sign(t.digest(), [0u8; 32]))
+    me.with({ mut w =>
+        // a way back opens it again, as a link does
+        if act == "link" || act == "adopt" || act == "back" {
+            let _ = w.door_tickets.insert(agent.clone(), nonce.clone())
+        } else if act != "handover" {
+            // a handover leaves it open: the platform closes it once the
+            // door holds the link
+            let _ = w.door_tickets.remove(agent)
+            let _ = w.doors.remove(agent)
+        }
+    })
+    js.of(t)
+}
+
+/// A chat `<label>-k3x9` with paul and `agents` (labels, in the order
+/// added: the first is the lead).
+pub fn Fake.chat(me: Fake, label: str, agents: [str]) -> str {
+    me.chat_named("$label--k3x9", agents)
+}
+
+/// A chat named `name` in full, with paul and `agents`, as `chat`.
+pub fn Fake.chat_named(me: Fake, name: str, agents: [str]) -> str {
+    let name = "$name"
+    me.with({ mut w =>
+        let f = Frag { kind: "chat", ..std.Default.default() }
+        f.members.push(Member { principal: "npub1paul", role: "owner", kind: "person", added_at: 1, door: .None })
+        for i in 0..agents.len() { let a = agents[i];
+            f.members.push(Member { principal: "npub1$a", role: "editor", kind: "agent", added_at: 10 + i.to_i64(), door: .None })
+        }
+        let _ = f.channels.insert("chat", Chan { post: .Some("viewer"), ..std.Default.default() })
+        let _ = f.channels.insert("work", Chan { post: .Some("editor"), ..std.Default.default() })
+        let _ = w.fragments.insert(name.clone(), f)
+    })
+    name
+}
+
+/// A connector `<label>--k3x9` of paul's, bound as agent `agent`'s
+/// `door` door, as the platform binds one (docs/api.md, "An agent's
+/// doors"): the agent a viewer of its chat, which takes its posts on
+/// `chat` and `work`, its row of the members saying the door (`None`:
+/// as a platform before it says nothing). Its own key, which its
+/// records relaying paul are by, is none of its members: say,
+/// `npub1<label>`.
+pub fn Fake.connector(me: Fake, label: str, agent: str, door: Option<str>) -> str needs { bridge.All } {
+    let name = "$label--k3x9"
+    me.with({ mut w =>
+        let at = w.now()
+        let f = Frag { kind: "chat", ..std.Default.default() }
+        f.members.push(Member { principal: "npub1paul", role: "owner", kind: "person", added_at: 1, door: .None })
+        f.members.push(Member { principal: "npub1$agent", role: "viewer", kind: "agent", added_at: at, door: door.clone() })
+        let _ = f.channels.insert("chat", Chan { post: .Some("viewer"), ..std.Default.default() })
+        let _ = f.channels.insert("work", Chan { post: .Some("viewer"), ..std.Default.default() })
+        let _ = w.fragments.insert(name.clone(), f)
+    })
+    name
+}
+
+/// paul's skills fragment `<label>-k3x9` (the blessed `skills`
+/// template's: its agents reach it acting for paul), holding `files`.
+pub fn Fake.skills(me: Fake, label: str, files: [(str, str)]) -> str {
+    let name = "$label--k3x9"
+    me.with({ mut w =>
+        let f = Frag { kind: "skills", ..std.Default.default() }
+        f.members.push(Member { principal: "npub1paul", role: "owner", kind: "person", added_at: 1, door: .None })
+        for (path, text) in files {
+            let _ = f.files.insert(path.clone(), std.bytes.of_str(text))
+        }
+        let _ = w.fragments.insert(name.clone(), f)
+    })
+    name
+}
+
+/// One more of the computer's agents.
+fn World.assign(mut me: World, agent: std.json.Value) {
+    let agents = js.items(js.at(me.computer, "agents"))
+    agents.push(agent.clone())
+    js.put(mut me.computer, "agents", js.list(agents))
+}
+
+/// Assigns the agent `label` to the computer while it runs (its
+/// fragment `<label>-k3x9`, identity `npub1<label>`), as its owner's
+/// `PUT /api/computers/{id}/agents/{fragment}` does.
+pub fn Fake.add_agent(me: Fake, label: str) needs { bridge.All } {
+    me.with({ mut w =>
+        let (fragment, identity) = ("$label--k3x9", "npub1$label")
+        let _ = w.fragments.insert(fragment, agent_fragment(identity))
+        w.assign(agent_view(label))
+        w.view_changed()
+    })
+}
+
+/// `add_agent`, its `agent.json` already `agent_json` when the computer
+/// lists it: its runtime is read with it, never before it.
+pub fn Fake.add_agent_with(me: Fake, label: str, agent_json: str) needs { bridge.All } {
+    me.with({ mut w =>
+        let (fragment, identity) = ("$label--k3x9", "npub1$label")
+        let f = agent_fragment(identity)
+        let _ = f.files.insert("agent.json", std.bytes.of_str(agent_json))
+        let _ = w.fragments.insert(fragment, f)
+        w.assign(agent_view(label))
+        w.view_changed()
+    })
+}
+
+/// The computer's agents but `fragment`.
+priv fn others(computer: std.json.Value, fragment: str) -> Vec<std.json.Value> {
+    seq.keep(js.items(js.at(computer, "agents")), { a => js.at(a, "fragment") != js.text(fragment) })
+}
+
+/// Unassigns the agent `label` from the computer.
+pub fn Fake.remove_agent(me: Fake, label: str) needs { bridge.All } {
+    let fragment = "$label--k3x9"
+    me.with({ mut w =>
+        js.put(mut w.computer, "agents", js.list(others(w.computer, fragment)))
+        w.view_changed()
+    })
+}
+
+/// Adds the agent `label` to `fragment` as an editor, and posts `joined`
+/// on its own `tasks`, as the platform does for an agent added to a
+/// fragment (docs/computers.md).
+pub fn Fake.join(me: Fake, fragment: str, label: str) needs { bridge.All } {
+    me.with({ mut w =>
+        let at = w.now()
+        let spot = w.fragments.held(fragment, "a fragment")
+        spot[0].1.members.push(Member { principal: "npub1$label", role: "editor", kind: "agent", added_at: at, door: .None })
+        let _ = w.append("$label--k3x9", "tasks", "npub1paul", js.obj([("kind", js.text("joined")), ("fragment", js.of(fragment))]))
+    })
+}
+
+pub fn Fake.add_member(me: Fake, fragment: str, principal: str, role: str) needs { bridge.All } {
+    me.with({ mut w =>
+        let at = w.now()
+        let spot = w.fragments.held(fragment, "a fragment")
+        spot[0].1.members.push(Member { principal: principal.clone(), role: role.clone(), kind: "person", added_at: at, door: .None })
+    })
+}
+
+/// `principal` says `body` in `fragment`'s `chat`.
+pub fn Fake.say(me: Fake, fragment: str, principal: str, body: std.json.Value) -> std.json.Value needs { bridge.All } {
+    me.with({ mut w => w.append(fragment, "chat", principal, body) })
+}
+
+/// `say`, as an open hosted door's own release code publishes it: the
+/// platform stamps it the door's (`author: door`).
+pub fn Fake.say_as_door(me: Fake, fragment: str, principal: str, body: std.json.Value) -> std.json.Value needs { bridge.All } {
+    me.with({ mut w => w.append_by(fragment, "chat", principal, .Some("door"), body, 0) })
+}
+
+/// `say`, as said `ago` before now: one that waited.
+pub fn Fake.say_aged(me: Fake, fragment: str, principal: str, body: std.json.Value, ago: u64) -> std.json.Value needs { bridge.All } {
+    let ago = base.sure((try ints.i64((ago / 1000000))), "an age")
+    me.with({ mut w => w.append_aged(fragment, "chat", principal, body, ago) })
+}
+
+/// Closes every live, keepalive and notices socket, as a deploy does.
+pub fn Fake.drop_sockets(me: Fake) needs { bridge.All } {
+    me.with({ mut w =>
+        for s in std.mem.take(mut w.live) {
+            w.tell(s.id, close_word())
+        }
+        for k in std.mem.take(mut w.keepalives) {
+            w.tell(k, close_word())
+        }
+        for n in std.mem.take(mut w.notices) {
+            w.tell(n, close_word())
+        }
+    })
+}
+
+/// Cuts the platform's side of the notices socket as a deploy does, with
+/// no close reaching the bridge: it is told nothing from then on, and
+/// answers nothing, not even a ping.
+pub fn Fake.cut_notices(me: Fake) {
+    me.with({ mut w =>
+        let cut = std.mem.take(mut w.notices)
+        w.notices_open -= cut.len().to_u32()
+        w.notices_cut.append_cloned(cut)
+    })
+}
+
+/// Cuts the platform's side of every keepalive as a deploy does, with no
+/// close reaching the bridge (#557): each is counted closed here, and its
+/// socket stays open, answering nothing, not even a ping.
+pub fn Fake.cut_keepalives(me: Fake) {
+    me.with({ mut w =>
+        for cut in std.mem.take(mut w.keepalives) {
+            w.keepalives_cut.push(cut)
+            w.keepalive_open -= 1
+            w.keepalive_log.push(false)
+        }
+    })
+}
+
+/// Polls until `cond` holds, or panics naming `what` after `ms`.
+pub fn Fake.until(me: Fake, ms: u64, what: str, cond: |World| -> bool) needs { bridge.All } {
+    let started = clock.now()
+    // bounded by `ms`
+    loop {
+        let w = me.stand.world.lent()
+        let holds = cond(w)
+        me.stand.world.back(move w)
+        if holds {
+            return
+        }
+        if clock.now() - started > os.ms(ms) {
+            let holds = me.with({ mut w => w.dump() })
+            base.broken<()>("waited $ms ms for $what; the fake holds:\n$holds")
+        }
+        let _ = task.sleep(os.ms(15))
+    }
+}
+
+/// All it holds, in words.
+fn World.dump(me: World) -> str {
+    let out = ""
+    for (n, f) in me.fragments.entries_view() {
+        for (c, ch) in f.channels.entries_view() {
+            out.push("$n/$c: ${js.list(seq.map(ch.records, { r => js.at(r, "body") })).encode()}\n")
+        }
+    }
+    out.push("drafts: ")
+    for (f, p, t, text) in me.drafts {
+        out.push("($f, $p, $t, ${text ?? "null"}) ")
+    }
+    out.push("\nkeepalive: ")
+    for up in me.keepalive_log {
+        out.push("$up ")
+    }
+    out
+}
+
+fn answer(status: u16, move v: std.json.Value) -> http.Response {
+    fragment.bridge.net.json_answer(status, v)
+}
+
+fn refuse(status: u16, message: str) -> http.Response {
+    let error = match status {
+        401 => "unauthenticated",
+        403 => "forbidden",
+        404 => "not_found",
+        409 => "conflict",
+        429 => "rate_limited",
+        _ => "unavailable",
+    }
+    fragment.bridge.net.refusal(status, error, message)
+}
+
+fn query(q: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for kv in q.split("&") {
+        if base.split_once(kv, "=") is .Some((k, v)) && k == key {
+            out.push(decode(v))
+        }
+    }
+    out
+}
+
+/// The first `key` of the query.
+fn asked_for(q: str, key: str) -> Option<str> {
+    let all = query(q, key)
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+/// Whether the query asks for a page of `limit` records.
+fn page_of(q: str, limit: u64) -> bool {
+    let asked = query(q, "limit")
+    asked.len() == 1 && asked[0] == "$limit"
+}
+
+fn decode(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() {
+            if (try ints.u8_radix(s[i + 1..i + 3], 16)) is .Ok(x) {
+                out.push(x)
+                i += 3
+                continue
+            }
+        }
+        out.push(b[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+

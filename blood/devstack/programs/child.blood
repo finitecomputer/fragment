@@ -1,0 +1,205 @@
+/// The child of the tests that need a process of their own (signals_tests,
+/// run_tests, watch_tests, tests/repo_root_tests): Rust's run their test binary again,
+/// told what to do by a variable; this program is told by its first argument.
+namespace fragment.devstack.programs.child
+
+/// How long it waits for its signal.
+const WAIT: u64 = 20_000
+
+pub fn main() {
+    provide { task.Host } {
+        let what = std.os.args()[0].clone()
+        if what == "env" {
+            // `env` started as xtask starts cargo (run_tests)
+            let out = base.sure((try fragment.devstack.outside_cargo("env").env("CARGO_TERM_COLOR", "never").output()), "env runs")
+            os.line(std.text.from_utf8_lossy(out.stdout))
+        } else if what == "root" {
+            os.line("the repo root: ${fragment.devstack.repo_root()}")
+        } else if what == "script" {
+            // a script started on a Node of the folder it is given (node_tests)
+            let bin = std.os.args()[1].clone()
+            let node = fragment.devstack.node.Node { node: paths.join(bin, "node"), bin: bin.clone(), npm_cli: paths.join(bin, "npm-cli.js") }
+            let cmd = base.sure((try node.script("/r/x.js", "/r/target/cache")), "a command")
+            let out = base.sure((try cmd.output()), "the script runs")
+            os.line(std.text.from_utf8_lossy(out.stdout))
+        } else if what == "run-to-kill" {
+            run_to_kill(std.os.args()[1].clone())
+        } else if what == "starter-to-kill" {
+            starter_to_kill()
+        } else if what == "debug-terminal" {
+            // a node started with VS Code's variable set (tests/debug_terminal_tests)
+            let stack = fragment.devstack.Stack.new()
+            scope {
+                let work = fork { stack.run() }
+                fragment.devstack.programs.debug_terminal.reloads(stack)
+                stack.close()
+                std.tasks.Task.join_ok(move work)
+            }
+            stack.free()
+            os.line("reloaded")
+        } else if what == "until-end" {
+            // a whole run on a stand-in celld (watch_tests)
+            fragment.devstack.programs.until_end.runs(std.os.args()[1].clone())
+        } else {
+            signalled(what)
+        }
+        os.exit<()>(0)
+    }
+}
+
+/// The run shm_tests' `a killed run leaves nothing` kills. It claims a
+/// directory, fills it, says so, and waits to be killed.
+priv fn run_to_kill(root: str) needs { task.All } {
+    let run = base.sure((try fragment.devstack.shm.RunDir.claim(root, "run-killed", 0, { name => name.starts_with("run-") }, { _ => {} })), "claimed")
+    base.sure((try files.write(paths.join(run.path(), "objects.sqlite3"), Vec.zeroed_u8(1 << 20))), "filled")
+    os.line("claimed")
+    // killed before it ends
+    let _ = task.sleep(os.secs(600))
+    run.free()
+}
+
+/// The starter shm_tests' `a started process dies with its starter` kills. It
+/// starts a long sleep, as a run starts its node and OpenBao, says its pid,
+/// and waits to be killed.
+priv fn starter_to_kill() needs { task.All } {
+    let sleep = base.sure((try child.start(proc.Command.new("sleep").arg("600").dies_with_parent(), child.How {})), "a sleep starts")
+    os.line("started ${sleep.id()}")
+    // killed before the sleep ends
+    let _ = task.sleep(os.secs(600))
+    sleep.free()
+}
+
+/// What signals_tests signals: a handler is the process's, and the work ends
+/// the process.
+priv fn signalled(what: str) needs { task.All } {
+    let stack = fragment.devstack.Stack.new()
+    match what {
+        "plain" => handles(stack, false),
+        "slow" => handles(stack, true),
+        "outlive" => outlives(stack, WAIT),
+        "outlive-brief" => outlives(stack, 1_000),
+        "failing" => fails_its_work(stack),
+        "late" => late(stack),
+        "tree" => has_a_tree(stack),
+        _ => base.broken<()>("no such child: $what"),
+    }
+    stack.free()
+}
+
+/// Handles termination, says so, then waits to be signalled. `slow`: its
+/// work takes a while, so a second signal comes while it runs.
+priv fn handles(stack: fragment.devstack.Stack, slow: bool) needs { task.All } {
+    let t = base.sure((try fragment.devstack.signals.on_termination(stack)), "handled")
+    scope {
+        let ends = fork { works(t, stack, slow) }
+        let again = match (try fragment.devstack.signals.on_termination(stack)) {
+            .Ok(second) => {
+                second.free()
+                "handled twice"
+            }
+            .Err(e) => "$e",
+        }
+        os.line("ready; again: $again")
+        no_signal()
+        std.tasks.Task.join_ok(move ends)
+    }
+    t.free()
+}
+
+priv fn works(t: fragment.devstack.signals.Termination, stack: fragment.devstack.Stack, slow: bool) needs { task.All } {
+    t.run(stack, { signal => {
+        os.line("work ran for $signal")
+        if slow {
+            os.sleep_ms(WAIT)
+        }
+        .Ok(())
+    } })
+}
+
+priv fn no_signal() needs { task.All } {
+    let _ = task.sleep(os.ms(WAIT))
+    os.line("no signal came")
+    os.exit<()>(0)
+}
+
+/// For `outlive_interrupt`: outlives Ctrl-C, then handles termination, says
+/// so, and waits up to `wait` for a Ctrl-C. Then it settles, and a shell it
+/// starts signals itself Ctrl-C: it outlives it only if it inherited the
+/// ignore.
+priv fn outlives(stack: fragment.devstack.Stack, wait: u64) needs { task.All } {
+    let interrupt = base.sure((try fragment.devstack.signals.outlive_interrupt(stack)), "outlived")
+    let t = base.sure((try fragment.devstack.signals.on_termination(stack)), "handled")
+    scope {
+        let ends = fork { t.run(stack, { signal => {
+            os.line("work ran for $signal; terminating: ${fragment.devstack.signals.terminating(stack)}")
+            .Ok(())
+        } }) }
+        let again = match (try fragment.devstack.signals.outlive_interrupt(stack)) {
+            .Ok(_) => "outlived twice",
+            .Err(e) => "$e",
+        }
+        os.line("ready; again: $again")
+        let t0 = os.Instant.now()
+        // bounded: `wait`, polled every 20 ms
+        while !interrupt.heard() && t0.elapsed() < os.ms(wait) {
+            let _ = task.sleep(os.ms(20))
+        }
+        let heard = base.sure((try interrupt.settle()), "settled")
+        let shell = base.sure((try proc.Command.new("sh").args(["-c", "kill -INT $$$$; echo its child outlived Ctrl-C"]).output()), "a shell")
+        os.line("heard: $heard; ${base.trimmed(std.text.from_utf8_lossy(shell.stdout))}")
+        os.exit<()>(0)
+        std.tasks.Task.join_ok(move ends)
+    }
+    t.free()
+}
+
+priv fn fails_its_work(stack: fragment.devstack.Stack) needs { task.All } {
+    let t = base.sure((try fragment.devstack.signals.on_termination(stack)), "handled")
+    scope {
+        let ends = fork { t.run(stack, { signal => .Err(base.oops("the work's print failed")) }) }
+        os.line("ready; handled")
+        no_signal()
+        std.tasks.Task.join_ok(move ends)
+    }
+    t.free()
+}
+
+priv fn late(stack: fragment.devstack.Stack) needs { task.All } {
+    let t = base.sure((try fragment.devstack.signals.on_termination(stack)), "handled")
+    let said = match (try fragment.devstack.signals.outlive_interrupt(stack)) {
+        .Ok(_) => "outlived late",
+        .Err(e) => "$e",
+    }
+    os.line("ready; $said")
+    t.free()
+}
+
+/// Starts a tree: a process that detaches another, as miniflare starts
+/// Chrome. Its walk's `ps` (tree.blood) is a shim of its test's, first on its
+/// PATH.
+priv fn has_a_tree(stack: fragment.devstack.Stack) needs { task.All } {
+    let script = "setsid sh -c 'sleep 60 & echo $$$$ $$!; wait' & wait"
+    let how = child.How { stdout: true }
+    let tree = base.sure((try child.start(proc.Command.new("sh").args(["-c", script]).stdin(.Null), how)), "the tree starts")
+    let out = tree.take_stdout() ?? base.broken("its stdout")
+    let buf = Vec.zeroed_u8(256)
+    let line = ""
+    while !line.ends_with("\n") {
+        let n = base.sure((try out.read(mut buf)), "its pids")
+        base.must(if n > 0 { Option.Some(()) } else { .None }, "it says them")
+        line.push(std.text.from_utf8_lossy(buf[0..n]))
+    }
+    let t = base.sure((try fragment.devstack.signals.on_termination(stack)), "handled")
+    scope {
+        let ends = fork { t.run(stack, { signal => .Ok(()) }) }
+        os.line("ready; ${tree.id()} ${base.trimmed(line)}")
+        let _ = task.sleep(os.ms(WAIT))
+        // no signal came: the tree is this child's to end
+        tree.signal(child.KILL)
+        os.exit<()>(0)
+        std.tasks.Task.join_ok(move ends)
+    }
+    t.free()
+    out.close()
+    tree.free()
+}

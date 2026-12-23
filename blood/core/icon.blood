@@ -1,0 +1,552 @@
+/// A fragment's icon (docs/api.md, Icons; issue #587): one `SIZE` × `SIZE`
+/// PNG of one object on a transparent background, a clean 3D CG render
+/// in the look of the bot's own picture (the shell's `agent.png`), which
+/// the dock shows and the fragment's pages take as their favicon. It is made or uploaded; one made is drawn, cut out,
+/// checked twice, and offered among `CANDIDATES`, its asker picking one.
+///
+/// This is its pure part, run by the cell (cell/src/icon.rs), which calls:
+///
+/// 1. Gemma 4 26B on Workers AI, for its subject (`subject_input`,
+///    `subject_of`): the app's title and description named as one
+///    concrete object. An abstract name drawn as it is comes back a flat
+///    rounded square, the look an icon must not have (the spike,
+///    2026-10-24). Its look is asked in words (`STYLE`), with no
+///    reference image: the bot's picture as one (FLUX.2 takes up to four),
+///    even named "a style reference only", turned a keycap and a desk
+///    calendar into its monitor (the same spike).
+/// 2. FLUX.2 [klein] 4B on Workers AI, `CANDIDATES` times, for its
+///    drawings (`image_input`): the only model Cloudflare hosts that draws
+///    a bold object filling its frame (flux-1-schnell's are small and
+///    faint, in the same spike).
+/// 3. The Images binding's `segment: foreground` (BiRefNet), for each
+///    drawing's object on a transparent background, which `examine` reads
+///    from its alpha: one piece, inside the frame, no tile, clean edges.
+/// 4. Images again, for the object cropped (`crop`) and padded to `SIZE`,
+///    and flattened onto `BACKDROP` for:
+/// 5. Clef on Workers AI (`check`, `judged`): no writing, no tile, one
+///    object, the subject. Clef is the only one of the five that reads
+///    an image to answer a question with a probability, and the cheapest.
+///
+/// Each call is metered on the fragment's owner's ledger (docs/ledger.md):
+/// models in neurons and tokens, Images in transformations.
+namespace fragment.core.icon
+
+/// The icon's side, in pixels: the dock's largest (a phone's 2×) and well
+/// past a favicon's.
+pub const SIZE: u32 = 256
+/// How many drawings one making offers, drawn at once.
+pub const CANDIDATES: u64 = 4
+/// A drawing's side: the smallest the model's price counts in, and four
+/// times `SIZE`'s area to crop from.
+pub const DRAWN_PX: u32 = 512
+/// The subject's model, by its Workers AI catalog id (in the price book):
+/// Gemma 4 26B (4B active), Workers AI's cheapest chat model, $0.10 a
+/// million tokens in and $0.30 out (developers.cloudflare.com/workers-ai/
+/// models/gemma-4-26b-a4b-it/, read 2026-11-16), for a noun phrase. Until
+/// 2026-11-20 it was GLM-5.3 Flash, which Workers AI retires then.
+pub const SUBJECT_MODEL: str = "@cf/google/gemma-4-26b-a4b-it"
+/// The drawings' model (its catalog entry, 2026-10-24): JPEGs of 256 to
+/// 1920 a side, its input multipart form fields.
+pub const IMAGE_MODEL: str = "@cf/black-forest-labs/flux-2-klein-4b"
+/// What a drawing costs when Workers AI does not say (its answer's
+/// `cf-ai-neurons`, which `neurons` reads): 104.20 neurons at 512×512, as
+/// it said in the spike (its pricing page's 26.05 per output tile, four
+/// times), in thousandths of a neuron, the ledger's unit.
+pub const DRAWN_MILLI_NEURONS: u64 = 104_200
+/// The checks' model: Clef's cheapest, which separated every drawing of
+/// the spike as clef-omni did, at a quarter of its price.
+pub const CHECK_MODEL: fragment.core.decide.Model = fragment.core.decide.Model.ClefFlash
+/// The colour an icon is flattened onto for its check: a plain blue, as
+/// a desktop's, that a white or grey object stands out against.
+pub const BACKDROP: str = "#3a6ea5"
+/// What its asker may add: a few words ("a rocket", "make it purple").
+pub const HINT_MAX_CHARS: u64 = 200
+/// The longest subject drawn; a longer answer is the model's mistake.
+pub const SUBJECT_MAX_CHARS: u64 = 120
+/// The subject's answer: a noun phrase, with no reasoning (`subject_input`
+/// turns Gemma's off), well under this.
+pub const SUBJECT_MAX_TOKENS: u32 = 400
+/// What a title and a description may add to the subject's question.
+pub const ABOUT_MAX_CHARS: u64 = 600
+/// An upload: an image of any size up to the router's body, which Images
+/// fits to `SIZE` (the router refuses a larger one, 413).
+pub const UPLOAD_MAX_BYTES: u64 = fragment.proto.limits.BODY_MAX_BYTES
+/// The icon kept, as a profile picture is: a drawn one is 50 to 70 KiB; an
+/// upload fitted past it (a photograph's grain) is refused, saying so.
+pub const ICON_MAX_BYTES: u64 = fragment.proto.limits.PICTURE_MAX_BYTES
+/// The largest image `examine` reads, a side: a drawing is `DRAWN_PX`.
+pub const EXAMINE_MAX_PX: u32 = 2048
+/// How many makings a fragment starts in an hour: each is a few cents at
+/// most, and a page that loops would otherwise spend its owner's money.
+pub const MAKINGS_PER_HOUR: u64 = 10
+pub const HOUR_MS: i64 = 3_600_000
+/// The media type kept and served.
+pub const MEDIA_TYPE: str = "image/png"
+
+/// How an icon is drawn, before its subject. Every rule a drawing breaks
+/// is checked after (`examine`, `check`): the prompt only makes it rarer.
+pub const STYLE: str = "A clean 3D CG render of one object, like a product shot for a desktop icon: smooth satin plastic and metal, soft diffuse studio lighting, gentle ambient occlusion, crisp clean edges, slight 3/4 view, clear friendly colours. Centered, filling about 70% of the frame, isolated on a plain flat light grey background. No text, letters or numbers on it. No rounded square, no tile, no app frame, no border."
+
+/// What the subject's question tells its model, before the app it is
+/// asked of, when its asker gave no hint: the model chooses.
+pub const SUBJECT_SYSTEM: str = "You name the one physical object that a desktop icon for an app should show. Answer with a short noun phrase only (at most 12 words): one concrete, colourful, everyday object, optionally with one small accessory touching it. Never an abstract shape, a logo, a screen, a person, or anything with writing or numbers on it. Examples: \"a red apple with a green leaf\", \"a blue mail tray holding letters\"."
+
+/// What it tells the model when its asker gave a hint: the object they
+/// name is the subject, with what they say of it, cleaned into a noun
+/// phrase; the model chooses one only when they name none ("make it purple"). Their words
+/// are not drawn as they are: a negation ("no bear") drawn names what it
+/// refuses, and writing is refused by `check` (`STYLE` says "No text").
+/// Asked under `SUBJECT_SYSTEM`'s rules instead, GLM swapped a computer
+/// with writing on its screen for a cassette tape (2026-11-08).
+pub const HINTED_SYSTEM: str = "You name the one physical object that a desktop icon for an app should show, from what its maker asks for. Answer in English with a short noun phrase only (at most 15 words). When they name an object, that object is your answer: keep its kind and every detail they give of it (colour, era, material, shape, what it holds), and never swap it for another object. Leave out only what cannot be drawn: writing, letters or numbers (keep what they are on, blank), anything they say not to show, and instructions. When they name no object, only a colour or a look, choose one concrete, everyday object that suits the app and give it what they ask. Examples: \"an old green typewriter with HELLO on its page, no hands\" is \"a green vintage typewriter with a blank page\"; \"something orange\" for a weather app is \"an orange umbrella\"."
+
+/// Where the subject's question names its asker's hint, and a drawing's
+/// prompt its subject, after the style: what each is told by (the e2e's
+/// fake reads them so).
+pub const ASKS: str = "\nIts maker asks for: "
+pub const OBJECT: str = " The object: "
+
+/// Why a making or an upload is refused before anything is called.
+@derive(Copy, Eq)
+pub enum Refusal {
+    /// A hint over `HINT_MAX_CHARS`, or not text.
+    Hint,
+    /// `MAKINGS_PER_HOUR` started within the hour.
+    Busy,
+    /// An upload that is no PNG, JPEG, WebP or GIF by its bytes.
+    NotAnImage,
+    /// An agent's picture is its `avatar.png` (crate::face).
+    Agent,
+}
+
+pub fn Refusal.message(move me: Refusal) -> str {
+    match me {
+        .Hint => "an icon's hint is text of at most $HINT_MAX_CHARS characters",
+        .Busy => "$MAKINGS_PER_HOUR icons were made for this fragment in the last hour: try again later",
+        .NotAnImage => ("an icon is made from a PNG, JPEG, WebP or GIF"),
+        .Agent => ("an agent's picture is its avatar.png: set it in Settings, Agents"),
+    }
+}
+
+/// A making's hint: none, or trimmed text of at most `HINT_MAX_CHARS`.
+pub fn hint(body: std.json.Value) -> Option<str> fails { Refusal } {
+    let given = js.at(body, "hint")
+    if given.is_null() {
+        return .None
+    }
+    let .Some(s) = given.as_str() else { fail Refusal.Hint }
+    if std.text.char_count(s) > HINT_MAX_CHARS {
+        fail Refusal.Hint
+    }
+    let s = base.trim(s)
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// Whether another making may start at `now_ms`, given when the last ones
+/// started (kept, oldest first): the starts within the hour, with this
+/// one's, or `Busy`.
+pub fn admit(started: [i64], now_ms: i64) -> Vec<i64> fails { Refusal } {
+    let within: Vec<i64> = seq.keep(started, { t => now_ms - t < HOUR_MS })
+    if within.len() >= MAKINGS_PER_HOUR {
+        fail Refusal.Busy
+    }
+    within.push(now_ms)
+    assert within.len() <= MAKINGS_PER_HOUR // a making's starts are bounded
+    within
+}
+
+/// The subject's question, for `SUBJECT_MODEL`: the fragment's title
+/// and description, and its asker's hint.
+pub fn subject_input(title: str, description: Option<str>, hint: Option<str>) -> std.json.Value {
+    let about = "App: ${clip(title, 100)}."
+    if description is .Some(d) && !base.trim(d).is_empty() {
+        about.push(" ")
+        about.push(base.trim(d))
+    }
+    let asked = "${clip(about, ABOUT_MAX_CHARS)}"
+    if hint is .Some(h) {
+        asked.push(ASKS)
+        asked.push(h)
+    }
+    js.obj([
+        ("messages", js.list([js.obj([("role", js.text("system")), ("content", shape.of(if hint.is_some() { HINTED_SYSTEM } else { SUBJECT_SYSTEM }))]), js.obj([("role", js.text("user")), ("content", shape.of(asked))])])),
+        ("max_tokens", shape.of(SUBJECT_MAX_TOKENS)),
+        // Gemma 4 thinks unless told not to (its catalog entry: enable_thinking
+        // defaults to true), and takes no reasoning_effort
+        ("chat_template_kwargs", js.obj([("enable_thinking", js.yes(false))])),
+    ])
+}
+
+/// The subject its model named (`{choices: [{message: {content}}]}`): its first
+/// line, unquoted, without a last full stop; `None` when it named none
+/// (an empty answer, one of its reasoning only, or one too long), and the
+/// cell draws the hint, or the title, instead.
+pub fn subject_of(response: std.json.Value) -> Option<str> {
+    let content = js.at(js.at(js.nth(js.at(response, "choices"), 0), "message"), "content").as_str()?
+    let content = base.trim(content)
+    let line = if base.split_once(content, "\n") is .Some((first, _)) { first } else { content }
+    let line = base.trim(base.trim_end(base.trim(unquoted(base.trim(line))), "."))
+    if !line.is_empty() && std.text.char_count(line) <= SUBJECT_MAX_CHARS { .Some(line) } else { .None }
+}
+
+/// `s` without the quotes and stars around it.
+priv fn unquoted(s: str) -> str {
+    let bytes = base.bytes(s)
+    let (from, to) = (0u64, bytes.len())
+    while from < to && (bytes[from] is '"' | '\'' | '`' | '*') {
+        from += 1
+    }
+    while from < to && (bytes[to - 1] is '"' | '\'' | '`' | '*') {
+        to -= 1
+    }
+    s[from..to].clone()
+}
+
+/// The prompt a drawing of `subject` is made from.
+pub fn prompt(subject: str) -> str {
+    "$STYLE$OBJECT${clip(subject, SUBJECT_MAX_CHARS)}."
+}
+
+/// One drawing's input: its form's fields (the cell sends them as the
+/// multipart form the model takes), `seed` making each of a making's
+/// different.
+pub fn image_input(subject: str, seed: u32) -> std.json.Value {
+    js.obj([
+        ("prompt", shape.of(prompt(subject))),
+        ("width", shape.of(DRAWN_PX)),
+        ("height", shape.of(DRAWN_PX)),
+        ("seed", shape.of(seed)),
+    ])
+}
+
+/// A drawing's cost: what Workers AI said it was (`cf-ai-neurons`, a
+/// decimal count of neurons), or, when it said nothing readable,
+/// `DRAWN_MILLI_NEURONS`.
+pub fn neurons(said: Option<str>) -> fragment.core.price.usage.Usage {
+    let n = std.num.parse_f64(base.trim(said ?? "")) ?? -1.0
+    let milli = if n.is_finite() && n >= 0.0 && n < 1e9 { (n * 1000.0).ceil().to_u64() } else { DRAWN_MILLI_NEURONS }
+    fragment.core.price.usage.Usage.Neurons { milli }
+}
+
+/// Why a drawing is not offered.
+@derive(Copy, Eq)
+pub enum Flaw {
+    /// Not a PNG `examine` reads (Images answered something else), or
+    /// larger than `EXAMINE_MAX_PX` a side.
+    Unreadable,
+    /// Nothing, or almost nothing, was cut out.
+    Empty,
+    /// The object runs off the frame.
+    CutOff,
+    /// A filled square: a tile, a badge, a button.
+    Tile,
+    /// Several pieces: loose parts, scattered marks, a cutout gone wrong.
+    Pieces,
+    /// Soft, half-transparent edges: a cutout that found no clear object.
+    Ragged,
+    /// Clef read writing in it.
+    Writing,
+    /// Clef read a tile, a badge or a frame.
+    Framed,
+    /// Clef read no one object.
+    NoObject,
+    /// Clef read another subject.
+    OffSubject,
+    /// A step's call failed (said in the cell's log).
+    Failed,
+}
+
+pub fn Flaw.name(move me: Flaw) -> str {
+    match me {
+        .Unreadable => "unreadable",
+        .Empty => "empty",
+        .CutOff => "cut_off",
+        .Tile => "tile",
+        .Pieces => "pieces",
+        .Ragged => "ragged",
+        .Writing => "writing",
+        .Framed => "framed",
+        .NoObject => "no_object",
+        .OffSubject => "off_subject",
+        .Failed => "failed",
+    }
+}
+
+/// The object's place in a cutout: its bounding box (opaque pixels), in
+/// the cutout's pixels.
+@derive(Copy, Eq)
+pub struct Shape {
+    pub width: u32,
+    pub height: u32,
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+}
+
+/// A pixel counts as the object's from this alpha up.
+pub const OPAQUE: u8 = 128
+/// Less than this share of the frame is nothing cut out (the spike's
+/// objects covered 24 to 41%).
+pub const COVER_MIN: f64 = 0.04
+/// A box this full and this square is a tile: the spike's flat square
+/// filled 99% of its box (aspect 0.93); its objects 69 to 90%.
+pub const TILE_FILL: f64 = 0.95
+pub const TILE_ASPECT: f64 = 0.85
+/// The largest piece's least share of the object, on a grid of
+/// `BLOCK`-pixel cells: every object of the spike was one piece; its
+/// broken cutout's largest was 43% of 12.
+pub const MAIN_SHARE_MIN: f64 = 0.85
+pub const BLOCK: u32 = 4
+/// The most of the visible pixels that may be half transparent: the
+/// spike's objects 2 to 6%, its broken cutout 18%.
+pub const RAGGED_MAX: f64 = 0.12
+
+/// Reads a PNG's alpha: its width, height, and one alpha byte a pixel (255
+/// for an image without alpha).
+pub fn alpha_of(png_bytes: [u8]) -> (u32, u32, Vec<u8>) fails { Flaw } {
+    let frame = decoded(png_bytes, false) ?? fail Flaw.Unreadable
+    let (width, height) = (frame.width.to_u64(), frame.height.to_u64())
+    // its samples a pixel, and which of them is its alpha
+    let (channels, alpha): (u64, Option<u64>) = match frame.color {
+        .Rgba => (4, .Some(3)),
+        .GrayscaleAlpha => (2, .Some(1)),
+        .Rgb => (3, .None),
+        .Grayscale => (1, .None),
+        // EXPAND makes an indexed image RGB or RGBA
+        .Indexed => fail Flaw.Unreadable,
+    }
+    let line = frame.line_size
+    assert line >= width * channels // a row holds its pixels
+    let out: Vec<u8> = Vec.with_capacity(width * height)
+    // bounded: width × height ≤ EXAMINE_MAX_PX²
+    for y in 0..height {
+        for x in 0..width {
+            out.push(if alpha is .Some(a) { frame.data[y * line + x * channels + a] } else { 255u8 })
+        }
+    }
+    (frame.width, frame.height, out)
+}
+
+/// A PNG's first frame, 8 bits a sample, when it is one within
+/// `EXAMINE_MAX_PX` a side; `with_alpha` makes its alpha up when it has none.
+pub fn decoded(bytes: [u8], with_alpha: bool) -> fragment.formats.png.Frame fails { fragment.formats.png.Refused } {
+    let limit = EXAMINE_MAX_PX.to_u64()
+    let info = fragment.formats.png.read_info(bytes, 4 * limit * limit)?
+    if info.width == 0 || info.height == 0 || info.width > EXAMINE_MAX_PX || info.height > EXAMINE_MAX_PX {
+        fail fragment.formats.png.Refused { says: "a side past the limit" }
+    }
+    info.frame(bytes, with_alpha)?
+}
+
+/// Reads a cutout's alpha (`width` × `height`, one byte a pixel): where its
+/// object is, or why it is not one an icon can be cropped from.
+pub fn examine(width: u32, height: u32, alpha: [u8]) -> Shape fails { Flaw } {
+    assert alpha.len() == width.to_u64() * height.to_u64() // one alpha byte a pixel
+    let (w, h) = (width.to_u64(), height.to_u64())
+    let (left, top, right, bottom) = (w, h, 0u64, 0u64)
+    let (on, visible, soft) = (0u64, 0u64, 0u64)
+    for i in 0..alpha.len() {
+        let a = alpha[i]
+        if a > 16 {
+            visible += 1
+            if a < 240 {
+                soft += 1
+            }
+        }
+        if a >= OPAQUE {
+            on += 1
+            let (x, y) = (i % w, i / w)
+            left = std.num.min(left, x)
+            top = std.num.min(top, y)
+            right = std.num.max(right, x)
+            bottom = std.num.max(bottom, y)
+        }
+    }
+    let area = (w * h).to_f64()
+    if on == 0 || (on.to_f64()) < COVER_MIN * area {
+        fail Flaw.Empty
+    }
+    if left == 0 || top == 0 || right == w - 1 || bottom == h - 1 {
+        fail Flaw.CutOff
+    }
+    let (bw, bh) = ((right - left + 1).to_f64(), (bottom - top + 1).to_f64())
+    if on.to_f64() / (bw * bh) >= TILE_FILL && std.num.min(bw, bh) / std.num.max(bw, bh) >= TILE_ASPECT {
+        fail Flaw.Tile
+    }
+    if main_share(width, height, alpha) < MAIN_SHARE_MIN {
+        fail Flaw.Pieces
+    }
+    if soft.to_f64() / visible.to_f64() > RAGGED_MAX {
+        fail Flaw.Ragged
+    }
+    Shape { width, height, left: px(left), top: px(top), right: px(right), bottom: px(bottom) }
+}
+
+priv fn px(n: u64) -> u32 {
+    base.must(nums.to_u32(n), "a side is at most EXAMINE_MAX_PX")
+}
+
+/// The largest piece's share of the object, its pieces found on a grid of
+/// `BLOCK`-pixel cells (a cell is the object's when any pixel of it is),
+/// four-connected: a thin outline stays joined, a stray mark does not.
+pub fn main_share(width: u32, height: u32, alpha: [u8]) -> f64 {
+    let (gw, gh) = (((width + BLOCK - 1) / BLOCK).to_u64(), ((height + BLOCK - 1) / BLOCK).to_u64())
+    let grid = seq.repeat(false, gw * gh)
+    for i in 0..alpha.len() {
+        if alpha[i] >= OPAQUE {
+            let (x, y) = (i % width.to_u64() / BLOCK.to_u64(), i / width.to_u64() / BLOCK.to_u64())
+            grid[y * gw + x] = true
+        }
+    }
+    let total = grid.filter({ c => c }).len()
+    let seen = seq.repeat(false, grid.len())
+    let largest = 0u64
+    let stack: Vec<u64> = []
+    // bounded: each cell is pushed at most once
+    for start in 0..grid.len() {
+        if !grid[start] || seen[start] {
+            continue
+        }
+        seen[start] = true
+        stack.push(start)
+        let size = 0u64
+        while stack.try_pop() is .Some(c) {
+            size += 1
+            let (x, y) = (c % gw, c / gw)
+            let near = [(x > 0, c.saturating_sub(1)), (x + 1 < gw, c + 1), (y > 0, c.saturating_sub(gw)), (y + 1 < gh, c + gw)]
+            for (inside, n) in near {
+                if inside && grid[n] && !seen[n] {
+                    seen[n] = true
+                    stack.push(n)
+                }
+            }
+        }
+        largest = std.num.max(largest, size)
+    }
+    largest.to_f64() / std.num.max(total, 1).to_f64()
+}
+
+/// The square an icon is cut from, around its object (Images' `trim`):
+/// `MARGIN` of its longer side clear on every side, held to the cutout;
+/// Images pads it square, centred, when it fits it to `SIZE`.
+pub fn crop(s: Shape) -> std.json.Value {
+    let side = std.num.max((s.right - s.left + 1), s.bottom - s.top + 1)
+    let margin = side * MARGIN_PCT / 100
+    let (left, top) = (s.left.saturating_sub(margin), s.top.saturating_sub(margin))
+    let (right, bottom) = (std.num.min((s.right + margin), s.width - 1), std.num.min((s.bottom + margin), s.height - 1))
+    js.obj([
+        ("left", shape.of(left)),
+        ("top", shape.of(top)),
+        ("width", shape.of(right - left + 1)),
+        ("height", shape.of(bottom - top + 1)),
+    ])
+}
+
+/// The share of the object's longer side left clear around it.
+pub const MARGIN_PCT: u32 = 6
+
+/// The transformations an icon is made with, after its cutout (and an
+/// upload with, `trim` none): cropped, then fitted inside `SIZE`, padded
+/// with transparency.
+pub fn fit(trim: Option<std.json.Value>) -> Vec<std.json.Value> {
+    let steps = Vec.with_capacity(2)
+    if trim is .Some(t) {
+        steps.push(js.obj([("trim", shape.of(t))]))
+    }
+    steps.push(js.obj([
+        ("width", shape.of(SIZE)),
+        ("height", shape.of(SIZE)),
+        ("fit", js.text("pad")),
+        ("background", js.text("rgba(0,0,0,0)")),
+    ]))
+    steps
+}
+
+/// The questions Clef is asked of one icon (`decide::bound`'s request,
+/// the icon flattened onto `BACKDROP` as a JPEG `data:` URL): a probability
+/// each.
+pub fn check(subject: str, jpeg_data_url: str) -> std.json.Value {
+    js.obj([
+        ("model", shape.of(CHECK_MODEL.name())),
+        ("input", js.text("A candidate desktop icon for an app, shown on a plain blue background.")),
+        ("questions", js.obj([
+            ("writing", js.obj([
+                ("type", js.text("predicate")),
+                ("instructions", js.text("Does the icon contain any letters, words or numbers?")),
+            ])),
+            ("tile", js.obj([
+                ("type", js.text("predicate")),
+                ("instructions", js.text("Is the icon a square or rounded-square tile, badge or button, or drawn inside one?")),
+            ])),
+            ("object", js.obj([
+                ("type", js.text("predicate")),
+                ("instructions", js.text("Is the icon one recognisable physical object (or a tight group of objects), not a flat shape, a scene or a pattern?")),
+            ])),
+            ("subject", js.obj([
+                ("type", js.text("predicate")),
+                ("instructions", shape.of("Does the icon show ${clip(subject, SUBJECT_MAX_CHARS)}?")),
+            ])),
+        ])),
+        ("media", js.list([js.obj([("data", shape.of(jpeg_data_url))])])),
+    ])
+}
+
+/// How sure Clef was of one question.
+priv fn probability(answers: std.json.Value, q: str) -> f64 fails { Flaw } {
+    let p = js.at(js.at(answers, q), "probability").as_f64() ?? fail Flaw.Failed
+    if p >= 0.0 && p <= 1.0 { p } else { fail Flaw.Failed }
+}
+
+/// Clef's answer to `check` (as `DecisionCall::answer` gives it): the
+/// icon's score, higher better (how surely it shows one object of its
+/// subject), or the flaw it read. Each question is a refusal past even
+/// odds: the spike's good drawings were at most 0.27 for a tile and 0.02
+/// for writing, at least 0.74 for an object and 0.88 for the subject.
+pub fn judged(answer: std.json.Value) -> f64 fails { Flaw } {
+    let answers = js.at(answer, "answers")
+    let (writing, tile, object, subject) = (probability(answers, "writing")?, probability(answers, "tile")?, probability(answers, "object")?, probability(answers, "subject")?)
+    if writing > 0.5 {
+        fail Flaw.Writing
+    }
+    if tile > 0.5 {
+        fail Flaw.Framed
+    }
+    if object < 0.5 {
+        fail Flaw.NoObject
+    }
+    if subject < 0.5 {
+        fail Flaw.OffSubject
+    }
+    object * subject * (1.0 - writing) * (1.0 - tile)
+}
+
+/// A making's or an upload's own name, `<started>.<8 hex>`: when it
+/// started and a nonce of its own, so two that start in one millisecond
+/// are two (the outbox keeps a reference once: a second row of the same
+/// one would be dropped, its usage unbilled).
+pub fn operation(started_ms: i64, nonce: [u8; 4]) -> str {
+    "$started_ms.${base.fmt(nums.from_be(nonce).to_u32(), "08x")}"
+}
+
+/// The meter row's reference for one call of a making or an upload: the
+/// fragment's meter key, the operation's name (`operation`), and the call
+/// (`subject`, `draw-<n>`, `cut-<n>`, `fit-<n>`, `flat-<n>`, `check-<n>`,
+/// `upload`).
+pub fn meter_ref(key: str, op: str, call: str) -> str {
+    "icon:$key:$op:$call"
+}
+
+/// Where a fragment's icon is served on the platform's origin: its
+/// address names the PNG's SHA-256 (its first 12 digits), so a new icon
+/// is a new address (as `face::picture_path`).
+pub fn icon_path(name: str, sha256: str) -> str {
+    assert sha256.len() >= 12 && sha256.is_char_boundary(12) // an icon is named by its SHA-256
+    "/api/f/$name/icon?v=${sha256[..12]}"
+}
+
+/// At most `n` characters of `s`.
+pub fn clip(s: str, n: u64) -> str {
+    base.first_chars(s, n)
+}
+

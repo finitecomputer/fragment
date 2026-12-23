@@ -1,0 +1,181 @@
+/// `fragment quote <name> <amount>… [<name> <amount>…]` (FIN-448): what a
+/// planned job would cost, priced by the platform with the book its ledger
+/// charges with, and what the payer has left (docs/api.md, Ledger: `POST
+/// /api/ledger/quote`), as whoever the CLI signs as (an agent: its owner's
+/// ledger). It reads and spends nothing. `fragment mcp` serves the same as
+/// its `fragment-quote` tool.
+///
+/// The friendly form is items one after another, each a name and its
+/// amounts:
+///
+/// - a name: a vendor's unit (`elevenlabs:character`, `xai:tick`,
+///   `perplexity:call`), or a model (`cheap`, `medium`, a model's id);
+/// - `<n>`, `<n>x` or `x<n>`: its calls (absent, one);
+/// - `<n>in`, `<n>cached`, `<n>write`, `<n>out`: a model's tokens a call;
+/// - `<n>` and any other word (`60000chars`, `5credits`): a key's units a
+///   call, in its own unit (a unit its vendor counts must say them:
+///   speech's characters, Grok's ticks).
+///
+/// `fragment quote elevenlabs:character 60000chars`, `fragment quote
+/// perplexity:call 40x`, `fragment quote cheap 2000in 500out 40x`.
+namespace fragment.cli.quote
+
+/// One amount of an item.
+@derive(Copy, Eq)
+priv enum Amount {
+    Calls(u64),
+    Units(u64),
+    Input(u64),
+    Cached(u64),
+    Write(u64),
+    Output(u64),
+}
+
+/// Letters alone.
+priv fn is_word(u: str) -> bool {
+    std.bytes.of_str(u).all({ c => c >= 97 && c <= 122 })
+}
+
+priv fn digit(c: std.text.Char) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// `word` as an amount (`60000chars`, `40x`, `x40`, `2,000in`), or none
+/// when it is a name (it does not start with a digit, or `x` and one).
+priv fn amount(word: str) -> Option<Result<Amount, str>> {
+    let chars = seq.chars(word)
+    let calls_first = chars.len() > 1 && chars[0] == 'x' && digit(chars[1])
+    if !calls_first && !(chars.len() > 0 && digit(chars[0])) {
+        return .None
+    }
+    let counted = if calls_first { chars.len() } else { (seq.find(seq.range(0, chars.len()), { i => !(digit(chars[i]) || chars[i] == ',' || chars[i] == '_') }) ?? chars.len()) }
+    let digits = if calls_first { seq.text(chars[1..]) } else { seq.text(chars[..counted]) }
+    let n = std.num.parse_u64(digits.replace(",", "").replace("_", "")) ?? { return .Some(.Err("${base.quoted(word)} is no amount: a whole number, then its unit")) }
+    if calls_first {
+        return .Some(.Ok(Amount.Calls(n)))
+    }
+    let unit = std.text.ascii_lower_str(seq.text(chars[counted..]))
+    .Some(.Ok(match unit {
+        "" | "x" | "call" | "calls" => Amount.Calls(n),
+        "in" | "input" => Amount.Input(n),
+        "cached" => Amount.Cached(n),
+        "write" | "written" => Amount.Write(n),
+        "out" | "output" => Amount.Output(n),
+        u if is_word(u) => Amount.Units(n),
+        _ => return .Some(.Err("${base.quoted(word)} is no amount: a whole number, then its unit (chars, in, out, x)")),
+    }))
+}
+
+/// The items `words` name, in the friendly form above.
+pub fn parse(words: [str]) -> Vec<fragment.proto.ledger.Planned> fails { fcli.Error } {
+    let items: Vec<(str, Vec<Amount>)> = []
+    for word in words {
+        match amount(word) {
+            .None => items.push((word.clone(), [])),
+            .Some(a) => {
+                if items.is_empty() {
+                    fail fcli.oops("${base.quoted(word)} comes before any name: name what it counts first (elevenlabs:character $word)")
+                }
+                match a {
+                    .Ok(one) => items[items.len() - 1].1.push(one),
+                    .Err(why) => fail fcli.oops(why),
+                }
+            }
+        }
+    }
+    if items.len() > fragment.proto.ledger.QUOTE_ITEMS_MAX {
+        fail fcli.oops("a quote prices at most ${fragment.proto.ledger.QUOTE_ITEMS_MAX} items")
+    }
+    let planned: Vec<fragment.proto.ledger.Planned> = []
+    for (name, amounts) in items {
+        planned.push(item(name.clone(), amounts)?)
+    }
+    planned
+}
+
+/// One item: a model's when it names tokens, else a key's.
+priv fn item(move name: str, amounts: [Amount]) -> fragment.proto.ledger.Planned fails { fcli.Error } {
+    let calls = once(name, amounts, "calls", { a => if a is .Calls(n) { .Some(n) } else { .None } })?
+    if calls is .Some(c) && !(c >= 1 && c <= fragment.proto.ledger.QUOTE_CALLS_MAX) {
+        fail fcli.oops("$name: its calls are 1 to ${fragment.proto.ledger.QUOTE_CALLS_MAX}")
+    }
+    let units = once(name, amounts, "units", { a => if a is .Units(n) { .Some(n) } else { .None } })?
+    let input = once(name, amounts, "input tokens", { a => if a is .Input(n) { .Some(n) } else { .None } })?
+    let cached = once(name, amounts, "cached tokens", { a => if a is .Cached(n) { .Some(n) } else { .None } })?
+    let write = once(name, amounts, "written tokens", { a => if a is .Write(n) { .Some(n) } else { .None } })?
+    let output = once(name, amounts, "output tokens", { a => if a is .Output(n) { .Some(n) } else { .None } })?
+    let tokens = input.is_some() || cached.is_some() || write.is_some() || output.is_some()
+    match (units, tokens) {
+        (.Some(_), true) => fail fcli.oops("$name: a key's units or a model's tokens, not both"),
+        (_, false) => fragment.proto.ledger.Planned.Key(fragment.proto.ledger.PlannedKey { key: name, units, calls }),
+        (.None, true) => {
+            let (input, cached_input, cache_write, output) = (input ?? 0, cached ?? 0, write ?? 0, output ?? 0)
+            fragment.proto.ledger.Planned.Model(fragment.proto.ledger.PlannedModel { model: name, input, cached_input, cache_write, output, calls })
+        }
+    }
+}
+
+/// The one amount of `amounts` that `pick` takes; two are refused.
+@inline priv fn once(name: str, amounts: [Amount], what: str, pick: |Amount| -> Option<u64>) -> Option<u64> fails { fcli.Error } {
+    let found = seq.filter_map(amounts, { a => pick(a) })
+    if found.len() > 1 {
+        fail fcli.oops("$name: its $what are named twice")
+    }
+    seq.first(found)
+}
+
+/// `items` quoted by the platform.
+pub fn quote(client: fragment.cli.api.Client, move items: Vec<fragment.proto.ledger.Planned>) -> fragment.proto.ledger.Quote needs { fcli.All } fails { fcli.Error } {
+    client.call_as(client.post_json("/api/ledger/quote", fragment.proto.ledger.QuoteAsk { items })?)?
+}
+
+/// What an item is called, for a person.
+priv fn named(item: fragment.proto.ledger.Planned) -> str {
+    match item {
+        .Key(k) => k.key.clone(),
+        .Model(m) => m.model.clone(),
+        .Usage(u) => js.at(u.usage, "kind").as_str() ?? "usage",
+    }
+}
+
+/// Why an item has no price, for a person.
+priv fn why(u: fragment.proto.ledger.Unquoted) -> str {
+    match u {
+        .NoPrice => "not priced here (no such key or model in this platform's price book)",
+        .NoUnits => "say each call's units, its vendor's count (`60000chars`, `1048576px`)",
+        .Invalid => "no usage the ledger counts",
+        .TooLarge => "one call past any one charge",
+    }
+}
+
+/// The answer as a person reads it: the total and what is left in one
+/// line ("about $4.80; you have $95.40 left this month"; nothing asked,
+/// what is left alone), then each item's
+/// charge when there are several, each unpriced one's reason, and what is
+/// stopped, if anything.
+pub fn said(asked: [fragment.proto.ledger.Planned], q: fragment.proto.ledger.Quote) -> Vec<str> {
+    let unknown = q.items.any({ i => i.unknown.is_some() })
+    let what = if unknown { " for what is priced" } else { "" }
+    // what is left in cents, never more than is left; what is owed, never less
+    let cent: i64 = 10_000
+    let left = match q.ledger.balance_micros {
+        b if b < 0 => "you owe ${fragment.core.price.book.dollars((-b + cent - 1) / cent * cent)}",
+        _ => "you have ${fragment.core.price.book.dollars(q.left_micros / cent * cent)} left this month",
+    }
+    let lines = [match asked.is_empty() {
+        true => left,
+        false => "about ${fragment.core.price.book.dollars(q.total_micros)}$what; $left",
+    }]
+    for (item, quoted) in seq.zip(asked, q.items) {
+        match (quoted.charge_micros, quoted.unknown) {
+            (.Some(c), _) if asked.len() > 1 => lines.push("  ${named(item)}\t${quoted.calls} × ${fragment.core.price.book.dollars((quoted.each_micros ?? c))}"),
+            (.None, .Some(u)) => lines.push("  ${named(item)}: ${why(u)}"),
+            _ => {}
+        }
+    }
+    if q.ledger.standing != fragment.proto.ledger.Standing.Ok {
+        lines.push("(now: ${fragment.cli.standing_text(q.ledger.standing)})")
+    }
+    lines
+}
+

@@ -1,0 +1,58 @@
+/// Several questions at once, of which the first refused ends the wait for
+/// the others: `futures::future::try_join` and `try_join_all`. The ones
+/// still under way are dropped where they wait, as a dropped future is: they
+/// never run again, and one not begun yet never begins.
+namespace fragment.cell.try_join
+
+/// The first question refused, and that it was.
+priv struct Refused {
+    priv with: worker.RefCell<Option<fragment.cell.error.CellError>>,
+    priv told: worker.Channel<bool>,
+}
+
+priv fn Refused.new() -> Refused needs { worker.Host } {
+    Refused { with: worker.RefCell.new(Option<fragment.cell.error.CellError>.None), told: worker.Channel.new() }
+}
+
+/// `ask`'s answer, or, after a refusal, that one, `ask` never begun.
+priv fn Refused.asked<T>(me: Refused, ask: () -> Result<T, fragment.cell.error.CellError> from {}) -> Result<T, fragment.cell.error.CellError> needs { worker.Host } {
+    if me.with.get() is .Some(e) {
+        return .Err(e.clone())
+    }
+    let answer = ask()
+    if answer is .Err(e) {
+        if me.with.get().is_none() {
+            me.with.set(.Some(e.clone()))
+            let _ = me.told.send(true)
+        }
+    }
+    answer
+}
+
+/// Waits until one is refused.
+priv fn Refused.wait(me: Refused) -> fragment.cell.error.CellError needs { worker.Host } {
+    let _ = me.told.next()
+    me.with.get() ?? base.broken("a refusal is kept before it is told")
+}
+
+/// Both answers, or the first refusal.
+pub fn both<A, B>(a: () -> Result<A, fragment.cell.error.CellError> from {}, b: () -> Result<B, fragment.cell.error.CellError> from {}) -> (A, B) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let refused = Refused.new()
+    match worker.select({ => worker.join({ => refused.asked({ => a() }) }, { => refused.asked({ => b() }) }) }, { => refused.wait() }) {
+        .Left((a, b)) => (a?, b?),
+        .Right(e) => fail e,
+    }
+}
+
+/// `each`'s answer for every item, in their order, or the first refusal.
+pub fn all<T, R>(items: [T], each: (T) -> Result<R, fragment.cell.error.CellError> from {}) -> Vec<R> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let refused = Refused.new()
+    match worker.select({ => worker.join_all(items, { x => refused.asked({ => each(x) }) }) }, { => refused.wait() }) {
+        .Left(answers) => {
+            let out: Vec<R> = []
+            for answer in move answers { out.push(answer?) }
+            out
+        }
+        .Right(e) => fail e,
+    }
+}

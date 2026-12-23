@@ -1,0 +1,464 @@
+/// A disk's compaction (FIN-783; FPAC's docs/design.md, "The cleaner"):
+/// a life of the platform's own, while the disk sleeps, that writes the
+/// live extents of its mostly dead segments again into new, dense ones, so
+/// the old fall to the cleaner's deletes. FPAC's own `clean::compact` does
+/// the work, unchanged; this runs it where the bucket is reached only by
+/// awaits (the cleaner Worker, cell/src/cleaner.rs), so it is pure and
+/// taken in rounds: each run reads only what was fetched, and names what
+/// it still needs (`Step::Needs`), which the Worker fetches before the next.
+/// What a pass reads is planned first from the format alone (`plan`): the
+/// head's checkpoint, then its every page, then the live images of the
+/// segments it will move, each piece once; so a pass takes about three
+/// rounds, and holds the pages and the live bytes it moves, no more
+/// (Codex on this change's first head).
+///
+/// Nothing that exists changes: every object it writes is new, under its
+/// own epoch (put-if-absent), and the head moves only when its Durable
+/// Object takes the one head it posts, by the head's own rules. Before that
+/// post, the pass is checked end to end from the bucket, by FPAC's format
+/// alone (`sums`, then `check`): each extent it moved, read through the new
+/// head as the bucket now holds it (its checkpoint, page and image, each
+/// against the sum its parent names), must be the bytes the old head named.
+/// Any other answer posts nothing, and the old head stands.
+namespace fragment.core.computer.compact
+
+/// Bytes of live extents one pass moves, at most. What the cleaner
+/// Worker's 128 MB holds at once, for `DISK_VOLUME_BYTES`' 79 pages: the
+/// pages fetched (13 MB) and the store's map of them (about 16 MB), the
+/// live images fetched, held in its cache and put again (3 × this), and
+/// the pages its checkpoint rewrites (13 MB at most): about 66 MB.
+pub const PASS_BYTES: u64 = 8 << 20
+/// Rounds of fetches one run takes, at most: `plan`'s three (the
+/// checkpoint, its pages, the live images), and the store's own open.
+pub const ROUNDS_MAX: u32 = 8
+/// Bytes a pass holds of the bucket at once, at most: its pages and its
+/// live images, with room.
+pub const FETCHED_BYTES_MAX: u64 = 48 << 20
+
+priv const HOLDS_1: () = { assert PASS_BYTES <= fpac_store.clean.COMPACT_BYTES_MAX && PASS_BYTES < FETCHED_BYTES_MAX }
+
+/// What a pass read of its disk: objects whole and pieces of them, each by
+/// its name under the disk's prefix (absent: none), as the bucket answered.
+@derive(Default)
+pub struct Fetched {
+    priv whole: sorted.Map<str, Option<Vec<u8>>>,
+    priv ranges: sorted.Map<(str, u64, u64), Option<Vec<u8>>>,
+    priv bytes: u64,
+}
+
+/// What the bucket answered to `ask` (none: absent).
+pub fn Fetched.add(mut me: Fetched, ask: fpac_store.Ask, move body: Option<Vec<u8>>) {
+    if body is .Some(b) { me.bytes += b.len() }
+    match ask {
+        .Whole(name) => {
+            let _ = me.whole.insert(name.clone(), body)
+        }
+        .Range { name, offset, len } => {
+            let _ = me.ranges.insert((name.clone(), offset, len), body)
+        }
+    }
+}
+
+/// Bytes it holds.
+pub fn Fetched.bytes(me: Fetched) -> u64 {
+    me.bytes
+}
+
+priv fn Fetched.has(me: Fetched, ask: fpac_store.Ask) -> bool {
+    match ask {
+        .Whole(name) => me.whole.contains(name),
+        .Range { name, offset, len } => me.whole.contains(name) || me.ranges.contains((name.clone(), offset, len)),
+    }
+}
+
+/// Whether the image of `name` at `at` was fetched apart, whole.
+priv fn Fetched.piece(me: Fetched, name: str, at: u64, image: u64) -> bool {
+    me.ranges.get_view((name.clone(), at, image)) is .Some(.Some(b)) && b.len() == image
+}
+
+/// `len` bytes of `name` from `offset` put together from the images
+/// fetched apart (`plan`'s): only a read that begins at one image
+/// fetched and ends with another, as a compaction's of a segment's live
+/// images does; the dead images between read as zeros, which it never
+/// installs (each it installs is checked against its sum).
+priv fn Fetched.pieced(me: Fetched, name: str, offset: u64, mut buf: [u8]) -> bool {
+    let image = fpac_format.limits.EXTENT_BYTES.to_u64()
+    let end = offset + buf.len()
+    if buf.len() < image || !me.piece(name, offset, image) || !me.piece(name, end - image, image) {
+        return false
+    }
+    for i in 0..buf.len() { buf[i] = 0 }
+    for (key, body) in me.ranges.entries_view() {
+        let (of, at, _) = key
+        if of != name || at < offset || at >= end { continue }
+        if body is .Some(b) && b.len() == image && at + image <= end {
+            let from = at - offset
+            std.slice.copy_bytes(mut buf[from..from + image], b)
+        }
+    }
+    true
+}
+
+priv fn Fetched.whole_of(me: Fetched, name: str) -> Option<view Option<Vec<u8>>> from { me } {
+    me.whole.get_view(name)
+}
+
+priv fn Fetched.range_of(me: Fetched, name: str, offset: u64, len: u64) -> Option<view Option<Vec<u8>>> from { me } {
+    me.ranges.get_view((name.clone(), offset, len))
+}
+
+/// How a run went: done, or the reads it still needs (fetch them, run
+/// again), or why it cannot.
+@derive(Eq)
+pub enum Step<T> {
+    Done(T),
+    Needs(Vec<fpac_store.Ask>),
+    Failed(str),
+}
+
+/// A pass's work, nothing of it in the bucket yet: the objects to put, in
+/// order, the head to post once they landed and were checked, and the
+/// extents it moved (from its segments' own headers).
+@derive(Eq)
+pub struct Moved {
+    pub puts: Vec<(str, Vec<u8>)>,
+    pub head: fragment.core.computer.fpac.Head,
+    pub extents: Vec<u64>,
+    pub segments: u64,
+    pub live_before: u64,
+    pub live_after: u64,
+}
+
+// `Vec<(str, Vec<u8>)>` below: objects a run put, by name, in order.
+
+/// The remote gate over what was fetched: a read of anything else is a
+/// need (and fails this run); puts are kept, and read back from here.
+priv struct Gate {
+    priv fetched: view Fetched,
+    priv puts: Vec<(str, Vec<u8>)>,
+    priv needs: Vec<fpac_store.Ask>,
+}
+
+priv fn Gate.new(fetched: Fetched) -> Gate from { fetched } {
+    Gate { fetched, puts: [], needs: [] }
+}
+
+priv fn Gate.need(mut me: Gate, ask: fpac_store.Ask) -> fpac_remote.RemoteError {
+    if !me.needs.contains(ask) {
+        me.needs.push(ask.clone())
+    }
+    fpac_remote.RemoteError.Unavailable("not fetched yet")
+}
+
+priv fn Gate.put_of(me: Gate, name: str) -> Option<[u8]> from { me } {
+    for i in 0..me.puts.len() {
+        if me.puts[i].0 == name {
+            return .Some(me.puts[i].1[..])
+        }
+    }
+    .None
+}
+
+/// A run's end: done; or, failed for want of a read (a hint an open
+/// gave counts, so a round fetches all it named), its needs; or why.
+priv fn Gate.ended<T>(move me: Gate, move run: Result<T, str>) -> Step<(T, Vec<(str, Vec<u8>)>)> {
+    let t = match move run {
+        .Ok(t) => t,
+        .Err(why) => return if me.needs.is_empty() { Step.Failed(why) } else { Step.Needs(std.mem.take(mut me.needs)) },
+    }
+    Step.Done((t, std.mem.take(mut me.puts)))
+}
+
+/// `b` from `offset` on, as much as `buf` takes: how much that was.
+priv fn copied(b: [u8], offset: u64, mut buf: [u8]) -> u64 {
+    let from = std.num.min(offset, b.len())
+    let n = std.num.min(b.len() - from, buf.len())
+    std.slice.copy_bytes(mut buf[..n], b[from..from + n])
+    n
+}
+
+impl fpac_store.RemoteGate for Gate {
+    fn get_range(mut me: Gate, name: str, offset: u64, mut buf: [u8]) -> Option<u64> fails { fpac_remote.RemoteError } {
+        // a whole object (its own put, or fetched) from `offset`; else the
+        // piece fetched for this very read
+        if me.put_of(name) is .Some(b) {
+            return .Some(copied(b, offset, mut buf))
+        }
+        match me.fetched.whole_of(name) {
+            .Some(.None) => return .None,
+            .Some(.Some(b)) => return .Some(copied(b, offset, mut buf)),
+            .None => {},
+        }
+        match me.fetched.range_of(name, offset, buf.len()) {
+            .Some(.None) => return .None,
+            .Some(.Some(b)) => return .Some(copied(b, 0, mut buf)),
+            .None => {},
+        }
+        if me.fetched.pieced(name, offset, mut buf) {
+            return .Some(buf.len())
+        }
+        fail me.need(fpac_store.Ask.Range { name: name.clone(), offset, len: buf.len() })
+    }
+
+    fn get(mut me: Gate, name: str, sink: ([u8]) -> ()) -> Option<u64> fails { fpac_remote.RemoteError } {
+        if me.put_of(name) is .Some(b) {
+            sink(b)
+            return .Some(b.len())
+        }
+        match me.fetched.whole_of(name) {
+            .Some(.Some(b)) => {
+                sink(b)
+                .Some(b.len())
+            }
+            .Some(.None) => .None,
+            .None => fail me.need(fpac_store.Ask.Whole("$name")),
+        }
+    }
+
+    fn put(mut me: Gate, name: str, body: [u8]) -> fpac_remote.Put fails { fpac_remote.RemoteError } {
+        match me.put_of(name) {
+            .Some(b) if b == body => fpac_remote.Put.Same,
+            .Some(b) => fpac_remote.Put.Conflict { sha256: std.crypto.sha256(b) },
+            .None => {
+                me.puts.push((name.clone(), body.to_vec()))
+                fpac_remote.Put.Created
+            }
+        }
+    }
+
+    fn prefetch(mut me: Gate, asks: [fpac_store.Ask]) {
+        for a in asks {
+            if !me.fetched.has(a) && !me.needs.contains(a) {
+                me.needs.push(a.clone())
+            }
+        }
+    }
+}
+
+/// Each segment's bytes, from a listing of its disk (names under its
+/// prefix): what a pass weighs a segment's images by.
+pub fn segment_sizes(listed: Vec<(str, u64)>) -> sorted.Map<fpac_format.SegId, u64> {
+    let sizes = sorted.Map.new<fpac_format.SegId, u64>()
+    for (name, bytes) in listed {
+        if seg_of(name) is .Some(id) { let _ = sizes.insert(id, bytes) }
+    }
+    sizes
+}
+
+/// The segment an object's name is, if it is one's.
+priv fn seg_of(name: str) -> Option<fpac_format.SegId> {
+    let (e, s) = base.split_once((try name.strip_prefix("e")).ok()?, "/s")?
+    let id = fpac_format.SegId { epoch: nums.read_u64(e)?, seq: nums.read_u64(s)? }
+    // FPAC's one spelling of it
+    if id.epoch > 0 && id.seq > 0 && fpac_format.segment_name(id) == name { .Some(id) } else { .None }
+}
+
+priv fn store_head(h: fragment.core.computer.fpac.Head) -> fpac_remote.Head {
+    base.must(fpac_remote.Head.decode(h.encode()), "core's head is FPAC's line")
+}
+
+priv fn core_head(h: fpac_remote.Head) -> fragment.core.computer.fpac.Head {
+    base.must(fragment.core.computer.fpac.Head.decode(h.encode()), "FPAC's head is core's line")
+}
+
+priv fn info(epoch: u64, head: fragment.core.computer.fpac.Head) -> fpac_store.OpenInfo {
+    fpac_store.OpenInfo { epoch, volume_bytes: fragment.core.computer.fpac.DISK_VOLUME_BYTES - fragment.core.computer.fpac.DISK_VOLUME_BYTES % fpac_format.limits.EXTENT_BYTES.to_u64(), head: .Some(store_head(head)), seal: .None }
+}
+
+/// A clean head's checkpoint, read from `fetched` and checked against the
+/// sum its head names; none for a disk with no checkpoint yet.
+priv fn checkpoint_of(fetched: Fetched, head: fragment.core.computer.fpac.Head) -> Step<Option<fpac_format.Checkpoint>> {
+    let .Some(c) = head.checkpoint else { return Step.Done(.None) }
+    let name = fpac_format.checkpoint_name(c.epoch, c.seq)
+    match fetched.whole_of(name) {
+        .None => Step.Needs([fpac_store.Ask.Whole(name)]),
+        .Some(.None) => Step.Failed("$name, its head's checkpoint, is gone"),
+        .Some(.Some(b)) => {
+            if fpac_format.sha256(b) != c.sum {
+                return Step.Failed("$name is not its head's checkpoint")
+            }
+            match (try fpac_format.decode_checkpoint(b)) {
+                .Err(e) => Step.Failed("$name: $e"),
+                .Ok(c) => Step.Done(.Some(c)),
+            }
+        }
+    }
+}
+
+/// Each live extent the pages of `c` that `want` names map, and where:
+/// each page read from `fetched` and checked against the sum `c` names.
+priv fn entries_of(fetched: Fetched, c: fpac_format.Checkpoint, want: (u32) -> bool, each: (u64, fpac_format.Loc) -> ()) -> Step<()> {
+    let refs = c.pages.filter({ pr => want(pr.page) })
+    let needs: Vec<fpac_store.Ask> = refs.map({ pr => fpac_store.page_name(pr) }).filter({ n => fetched.whole_of(n).is_none() }).map({ n => fpac_store.Ask.Whole(n.clone()) })
+    if !needs.is_empty() {
+        return Step.Needs(needs)
+    }
+    for pr in refs {
+        let name = fpac_store.page_name(pr)
+        let .Some(.Some(b)) = fetched.whole_of(name) else { return Step.Failed("$name, a page its checkpoint names, is gone") }
+        if fpac_format.sha256(b) != pr.sum {
+            return Step.Failed("$name is not the page its checkpoint names")
+        }
+        match (try fpac_format.decode_page(b)) {
+            .Ok((page, entries)) if page == pr.page => {
+                for (i, loc) in entries.filter({ pair => !pair.1.is_zero() }) {
+                    each(page.to_u64() * fpac_format.limits.PAGE_EXTENTS.to_u64() + i.to_u64(), loc)
+                }
+            }
+            .Ok((page, _)) => return Step.Failed("$name is page $page"),
+            .Err(e) => return Step.Failed("$name: $e"),
+        }
+    }
+    Step.Done(())
+}
+
+/// How many images a segment's object holds, by its bytes.
+priv fn images(sizes: sorted.Map<fpac_format.SegId, u64>, seg: fpac_format.SegId) -> u64 {
+    (sizes.get(seg) ?? 0).saturating_sub(fpac_format.limits.SEGMENT_FIXED_BYTES.to_u64()) / fpac_format.limits.EXTENT_BYTES.to_u64()
+}
+
+/// What a pass reads, planned from the format alone as FPAC's
+/// `clean::compact` will choose (its rule, mirrored: a segment under
+/// `COMPACT_LIVE_PERCENT_MAX` live, not its own life's, the emptiest first,
+/// within `PASS_BYTES`): the head's checkpoint, every page, then each live
+/// image of the segments it will move, apart (`Fetched::pieced` puts each
+/// segment's read together). Done: the reads not fetched yet (none: all
+/// are). Were the two rules ever to differ, the pass's own reads name what
+/// is missing, a round more.
+priv fn plan(fetched: Fetched, epoch: u64, head: fragment.core.computer.fpac.Head, sizes: sorted.Map<fpac_format.SegId, u64>) -> Step<Vec<fpac_store.Ask>> {
+    let c = match checkpoint_of(fetched, head) {
+        .Done(.Some(c)) => c,
+        .Done(.None) => return Step.Done([]),
+        .Needs(n) => return Step.Needs(n),
+        .Failed(why) => return Step.Failed(why),
+    }
+    let live = sorted.Map.new<fpac_format.SegId, Vec<u32>>()
+    match entries_of(fetched, c, { _ => true }, { _, loc => live.edit(loc.seg, [], { mut at => at.push(loc.offset) }) }) {
+        .Done(()) => {}
+        .Needs(n) => return Step.Needs(n),
+        .Failed(why) => return Step.Failed(why),
+    }
+    let chosen: Vec<(fpac_format.SegId, Vec<u32>)> = live.pairs().filter({ pair => pair.0.epoch != epoch && images(sizes, pair.0) > 0 && pair.1.len() * 100 < images(sizes, pair.0) * fpac_store.clean.COMPACT_LIVE_PERCENT_MAX })
+    chosen.sort_by_key({ pair => (pair.1.len() * 1000 / std.num.max(images(sizes, pair.0), 1), pair.0) })
+    let moved = 0u64
+    let asks: Vec<fpac_store.Ask> = []
+    for (seg, ext) in chosen {
+        if (moved + ext.len()) * fpac_format.limits.EXTENT_BYTES.to_u64() > PASS_BYTES {
+            break
+        }
+        moved += ext.len()
+        let name = fpac_format.segment_name(seg)
+        for offset in ext {
+            let a = fpac_store.Ask.Range { name: name.clone(), offset: offset.to_u64(), len: fpac_format.limits.EXTENT_BYTES.to_u64() }
+            if !fetched.has(a) { asks.push(a) }
+        }
+    }
+    Step.Done(asks)
+}
+
+/// One run of a pass as life `epoch` (the platform's, minted while the disk
+/// sleeps) from `head` (its stored head, clean), with `sizes` (each segment
+/// object's bytes, from the bucket's listing): what it moved, none when no
+/// segment was worth it, or what it still needs (`plan`'s first).
+pub fn pass(fetched: Fetched, epoch: u64, head: fragment.core.computer.fpac.Head, sizes: sorted.Map<fpac_format.SegId, u64>) -> Step<Option<Moved>> {
+    assert epoch > head.epoch && head.clean // a pass is a later life than a clean head's
+    match plan(fetched, epoch, head, sizes) {
+        .Done(asks) => if !asks.is_empty() { return Step.Needs(asks) },
+        .Needs(asks) => return Step.Needs(asks),
+        .Failed(why) => return Step.Failed(why),
+    }
+    let gate = Gate.new(fetched)
+    let run = (try fpac_store.clean.compact(mut gate, info(epoch, head), sizes, PASS_BYTES, { _ => true })).map_err({ move e => "$e" })
+    match gate.ended(run) {
+        .Done((c, puts)) => {
+            if c.segments_compacted == 0 {
+                return Step.Done(.None)
+            }
+            let extents: Vec<u64> = []
+            for (name, body) in puts {
+                if (try name.strip_prefix("e$epoch/s")).ok() is .Some(n) && nums.read_u64(n).is_some() {
+                    match (try fpac_format.decode_segment_header(body)) {
+                        .Ok(h) => {
+                            for e in h.entries { if e.len > 0 { extents.push(e.extent) } }
+                        }
+                        .Err(e) => return Step.Failed("its own segment $name: $e"),
+                    }
+                }
+            }
+            extents.sort_unstable()
+            extents.dedup()
+            Step.Done(.Some(Moved { puts, head: core_head(c.head), extents, segments: c.segments_compacted, live_before: c.live_before, live_after: c.live_after }))
+        }
+        .Needs(n) => Step.Needs(n),
+        .Failed(why) => Step.Failed(why),
+    }
+}
+
+/// Each extent of `extents` as `head` names it, by FPAC's format alone,
+/// read from `fetched`: its checkpoint and the pages that map them, each
+/// against the sum its parent names, then each image against its own
+/// sum64; its SHA-256 (one the map names nowhere reads as zeros). All the
+/// reads one round needs are named at once.
+pub fn sums(fetched: Fetched, head: fragment.core.computer.fpac.Head, extents: [u64]) -> Step<Vec<[u8; 32]>> {
+    let c = match checkpoint_of(fetched, head) {
+        .Done(.Some(c)) => c,
+        .Done(.None) => return Step.Failed("a head with no checkpoint maps nothing"),
+        .Needs(n) => return Step.Needs(n),
+        .Failed(why) => return Step.Failed(why),
+    }
+    let wanted = sorted.Set.of(extents.to_vec())
+    let pages = sorted.Set.of(seq.map(extents, { e => (e / fpac_format.limits.PAGE_EXTENTS.to_u64()).to_u32() }))
+    let locs = sorted.Map.new<u64, fpac_format.Loc>()
+    match entries_of(fetched, c, { p => pages.contains(p) }, { e, loc =>
+        if wanted.contains(e) {
+            let _ = locs.insert(e, loc)
+        }
+    }) {
+        .Done(()) => {}
+        .Needs(n) => return Step.Needs(n),
+        .Failed(why) => return Step.Failed(why),
+    }
+    let image = fpac_format.limits.EXTENT_BYTES.to_u64()
+    let zeros: [u8; 32] = std.crypto.sha256(Vec.zeroed_u8(image))
+    let out: Vec<[u8; 32]> = []
+    let needs: Vec<fpac_store.Ask> = []
+    for e in extents {
+        let .Some(loc) = locs.get_view(e) else {
+            out.push(zeros)
+            continue
+        }
+        let name = fpac_format.segment_name(loc.seg)
+        match fetched.range_of(name, loc.offset.to_u64(), image) {
+            .None => needs.push(fpac_store.Ask.Range { name, offset: loc.offset.to_u64(), len: image }),
+            .Some(.None) => return Step.Failed("$name, which extent $e reads from, is gone"),
+            .Some(.Some(b)) => {
+                if loc.len != fpac_format.limits.EXTENT_BYTES || b.len() != image || fpac_format.sum64(b) != loc.sum {
+                    return Step.Failed("extent $e is not its sum in $name")
+                }
+                out.push(std.crypto.sha256(b))
+            }
+        }
+    }
+    if needs.is_empty() {
+        Step.Done(out)
+    } else {
+        Step.Needs(needs)
+    }
+}
+
+/// The check before a pass's head is posted: each extent it moved, read
+/// through its new `head` from what the bucket holds now (`fetched`, read
+/// back after its puts landed, never its own copies), is the bytes the old
+/// head named (`before`, `sums`' answer). Done: the head may be posted.
+pub fn check(fetched: Fetched, head: fragment.core.computer.fpac.Head, extents: [u64], before: [[u8; 32]]) -> Step<()> {
+    assert extents.len() == before.len() // a sum for each extent moved
+    match sums(fetched, head, extents) {
+        .Done(after) => match seq.zip(extents, seq.zip(before, after)).find({ pair => let (_, (b, a)) = pair; b != a }) {
+            .Some((e, _)) => Step.Failed("extent $e reads otherwise through the new head"),
+            .None => Step.Done(()),
+        },
+        .Needs(n) => Step.Needs(n),
+        .Failed(why) => Step.Failed(why),
+    }
+}
+

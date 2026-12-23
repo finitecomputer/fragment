@@ -1,0 +1,19 @@
+/// The fragment platform on Cloudflare Workers: the router and the Durable
+/// Objects, whole, as a library. What a Wasm module exports is said by a
+/// small package of its own over this one (`lib.blood`, "Two Workers, one
+/// crate"): `cell_main`, `cell_admin`, `cell_cleaner`, `cell_registry`,
+/// `cell_computer`, `cell_search_index` and `cell_finite_agent`.
+Package {
+    name: "fragment.cell",
+    caps: [],
+    ffi: Ffi {},
+    deps: [
+        Dep { name: "fragment.base", source: .Path { path: "../base" } },
+        Dep { name: "fragment.proto", source: .Path { path: "../proto" } },
+        Dep { name: "fragment.core", source: .Path { path: "../core" } },
+        Dep { name: "fragment.nip98", source: .Path { path: "../nip98" } },
+        Dep { name: "fragment.finite_agent", source: .Path { path: "../finite-agent" } },
+        Dep { name: "fragment.templates", source: .Path { path: "../templates" }, allow_ffi: true },
+        Dep { name: "fragment.worker", source: .Path { path: "../worker" }, allow_ffi: true },
+    ],
+}

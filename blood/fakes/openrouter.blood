@@ -1,0 +1,201 @@
+/// OpenRouter, faked (docs/computers.md, "An agent's own model"): the
+/// surface the platform and a guest touch, as its documentation shapes it
+/// (openrouter.ai/docs/guides/overview/auth/oauth, its API reference).
+///
+/// - `GET /auth?callback_url&code_challenge&code_challenge_method&state
+///   &key_label`: OpenRouter's page, which asks the person and sends their
+///   browser back. Here it approves at once (a test lever can make it
+///   decline): a 302 to `callback_url` with `code` and the `state` as it
+///   came, the code kept with its challenge for 10 minutes.
+/// - `POST /api/v1/auth/keys {code, code_verifier, code_challenge_method}`
+///   → `{key}`: the code exchanged, once, if the verifier's S256 challenge
+///   is the one the authorization named; else 403, as OpenRouter answers.
+/// - `GET /api/v1/key` and `POST /api/v1/chat/completions`: a key's own
+///   view, and a model's answer, each refused (401) without a key the
+///   fake made, and each recording the `Authorization` it got: where a
+///   test reads that the provider saw the person's key, never a
+///   placeholder.
+///
+/// The browser and the cell reach it at its own address (the e2e names it
+/// as the catalog row's `oauth`); a guest's calls reach it through the
+/// swap's upstream (`Upstream::start_with`), as the host `openrouter.ai`.
+namespace fragment.fakes.openrouter
+
+/// How long a code lives (OpenRouter's: 10 minutes).
+const CODE_TTL_NS: u64 = 600_000_000_000
+
+struct State {
+    /// Each code not yet exchanged: its challenge and when it was made.
+    codes: sorted.Map<str, (str, u64)> = sorted.Map.new(),
+    /// Every key made, in order.
+    keys: Vec<str> = [],
+    /// Each authorization's query as it came.
+    authorizations: Vec<Map<str, str>> = [],
+    /// Each exchange's body as it came, and the status answered.
+    exchanges: Vec<(std.json.Value, u16)> = [],
+    /// Each call with a key (`/api/v1/key`, chat completions): its
+    /// `Authorization` and its path.
+    calls: Vec<(str, str)> = [],
+    /// The next authorization is declined, as a person who says no.
+    decline: bool = false,
+    made: u64 = 0,
+}
+
+pub struct OpenRouter {
+    pub url: str,
+    state: std.sync.Mutex<State>,
+    server: fragment.fakes.http.Server,
+}
+
+priv fn b64url(bytes: [u8]) -> str {
+    base64.encode_url(bytes)
+}
+
+priv fn challenge_of(verifier: str) -> str {
+    b64url(std.crypto.sha256(std.bytes.of_str(verifier)))
+}
+
+/// The answer to `req`, for both its own server and the upstream's host.
+priv fn answer(mut s: State, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    match (req.method, req.path) {
+        ("GET", "/auth") => {
+            s.authorizations.push(req.query.clone())
+            let .Some(callback) = req.query.lookup("callback_url").and_then({ move c => (try base.url(c)).ok() }) else {
+                return fragment.fakes.http.Response.json(400, js.obj([("error", js.obj([("code", js.of(400i64)), ("message", js.text("callback_url is required"))]))]))
+            }
+            let challenge = (req.query.lookup("code_challenge") ?? "")
+            if req.query.lookup("code_challenge_method") != .Some("S256") || challenge.is_empty() {
+                return fragment.fakes.http.Response.json(400, js.obj([("error", js.obj([("code", js.of(400i64)), ("message", js.text("Invalid code_challenge_method"))]))]))
+            }
+            if s.decline {
+                s.decline = false
+                // a person who declines is sent back with no code
+                let back = match req.query.lookup("state") {
+                    .Some(state) => forms.new().pair("state", state).onto(callback),
+                    .None => callback.href(),
+                }
+                return fragment.fakes.http.Response.bytes(302, "text/plain", []).with_header("location", back)
+            }
+            s.made += 1
+            let code = "orcode-${s.made}-${challenge_of("code${s.made}")[..12]}"
+            let _ = s.codes.insert(code.clone(), (challenge, clock.now()))
+            let sent = match req.query.lookup("state") {
+                .Some(state) => forms.new().pair("code", code).pair("state", state),
+                .None => forms.new().pair("code", code),
+            }
+            fragment.fakes.http.Response.bytes(302, "text/plain", []).with_header("location", sent.onto(callback))
+        }
+        ("POST", "/api/v1/auth/keys") => {
+            let body = js.parse_bytes(req.body) ?? std.json.Value.Null
+            let (code, verifier) = ((js.at(body, "code").as_str() ?? ""), (js.at(body, "code_verifier").as_str() ?? ""))
+            let answer: (u16, std.json.Value) = if js.at(body, "code_challenge_method").as_str() != .Some("S256") {
+                (400, js.obj([("error", js.obj([("code", js.of(400i64)), ("message", js.text("Invalid code_challenge_method"))]))]))
+            } else {
+                let now = clock.now()
+                match s.codes.remove(code) {
+                    .Some((_, at)) if now - at > CODE_TTL_NS => (403, js.obj([("error", js.obj([("code", js.of(403i64)), ("message", js.text("Authorization code expired"))]))])),
+                    .Some((challenge, _)) if challenge == challenge_of(verifier) => {
+                        s.made += 1
+                        let key = "sk-or-v1-fake${base.fmt(s.made, "04")}${std.enc.hex_str(std.bytes.of_str(challenge_of(code)))[..24]}"
+                        s.keys.push(key.clone())
+                        (200, js.obj([("key", js.of(key)), ("user_id", js.text("user_fake"))]))
+                    }
+                    _ => (403, js.obj([("error", js.obj([("code", js.of(403i64)), ("message", js.text("Invalid code or code_verifier"))]))])),
+                }
+            }
+            s.exchanges.push((body, answer.0))
+            fragment.fakes.http.Response.json(answer.0, answer.1)
+        }
+        (method, path) if (method == "GET" && path == "/api/v1/key") || (method == "POST" && path == "/api/v1/chat/completions") => {
+            let auth = req.header("authorization") ?? ""
+            s.calls.push((auth.clone(), path.clone()))
+            let .Some(key) = (try auth.strip_prefix("Bearer ")).ok().filter({ k => s.keys.contains(k) }) else {
+                return fragment.fakes.http.Response.json(401, js.obj([("error", js.obj([("code", js.of(401i64)), ("message", js.text("No auth credentials found"))]))]))
+            }
+            if path == "/api/v1/key" {
+                return fragment.fakes.http.Response.json(200, js.obj([
+                    ("data", js.obj([("label", js.of("${key[..14]}…")), ("usage", js.of(0i64)), ("limit", std.json.Value.Null), ("is_free_tier", js.yes(false))])),
+                ]))
+            }
+            let asked = js.parse_bytes(req.body) ?? std.json.Value.Null
+            let said = match seq.last(js.items(js.at(asked, "messages"))) { .Some(m) => js.at(m, "content"), .None => std.json.Value.Null }
+            let text = "openrouter: ${(said.as_str() ?? "hello")}"
+            fragment.fakes.http.Response.json(
+                200,
+                js.obj([
+                    ("id", js.text("gen-fake")),
+                    ("object", js.text("chat.completion")),
+                    ("model", js.at(asked, "model")),
+                    ("choices", js.list([js.obj([
+                        ("index", js.of(0i64)),
+                        ("message", js.obj([("role", js.text("assistant")), ("content", js.of(text))])),
+                        ("finish_reason", js.text("stop")),
+                    ])])),
+                    ("usage", js.obj([("prompt_tokens", js.of(3i64)), ("completion_tokens", js.of(2i64)), ("total_tokens", js.of(5i64))])),
+                ]),
+            )
+        }
+        _ => fragment.fakes.http.Response.json(404, js.obj([("error", js.obj([("code", js.of(404i64)), ("message", js.text("Not Found"))]))])),
+    }
+}
+
+pub fn OpenRouter.start() -> OpenRouter needs { task.All } fails { os.Error } {
+    let server = fragment.fakes.http.Server.start(0)?
+    OpenRouter { url: server.url.clone(), state: std.sync.Mutex.new(State {}), server }
+}
+
+/// Answers until `stop`: fork it.
+pub fn OpenRouter.serves(me: OpenRouter) needs { task.All } {
+    me.server.serves({ req => me.handles(req) })
+}
+
+pub fn OpenRouter.stop(me: OpenRouter) {
+    me.server.stop()
+}
+
+pub fn OpenRouter.free(move me: OpenRouter) needs { task.All } {
+    let OpenRouter { state, server, .. } = move me
+    let _ = std.sync.Mutex.into_inner(move state)
+    server.free()
+}
+
+/// Its answers, for its own server and for the swap's upstream to give a
+/// guest's calls to its host.
+pub fn OpenRouter.handles(me: OpenRouter, req: fragment.fakes.http.Request) -> fragment.fakes.http.Response needs { task.All } {
+    me.state.with({ mut s => answer(mut s, req) })
+}
+
+/// Its catalog row's sign-in, at this fake (`oauth`), its manage page OpenRouter's own.
+pub fn OpenRouter.oauth(me: OpenRouter) -> std.json.Value {
+    js.obj([
+        ("authorize", js.of("${me.url}/auth")),
+        ("exchange", js.of("${me.url}/api/v1/auth/keys")),
+        ("manage", js.text("https://openrouter.ai/settings/keys")),
+    ])
+}
+
+/// The next authorization is declined (the person says no).
+pub fn OpenRouter.decline_next(me: OpenRouter) {
+    me.state.with({ mut s => s.decline = true })
+}
+
+/// Every key it made, oldest first.
+pub fn OpenRouter.keys(me: OpenRouter) -> Vec<str> {
+    me.state.with({ mut s => s.keys.clone() })
+}
+
+/// Every authorization's query.
+pub fn OpenRouter.authorizations(me: OpenRouter) -> Vec<Map<str, str>> {
+    me.state.with({ mut s => s.authorizations.clone() })
+}
+
+/// Every exchange: its body and the status answered.
+pub fn OpenRouter.exchanges(me: OpenRouter) -> Vec<(std.json.Value, u16)> {
+    me.state.with({ mut s => s.exchanges.clone() })
+}
+
+/// Every call that named a key: its `Authorization` and path.
+pub fn OpenRouter.calls(me: OpenRouter) -> Vec<(str, str)> {
+    me.state.with({ mut s => s.calls.clone() })
+}
+

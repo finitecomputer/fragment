@@ -1,0 +1,88 @@
+/// Rust's `{:?}` of what the core and the link say, as the runner's log and
+/// its state's notices hold it (`#[derive(Debug)]` there).
+namespace fragment.simplex_door
+
+pub fn notice_said(n: fragment.bridge.simplex.link.Notice) -> str {
+    match n {
+        .Linked { name } => "Linked { name: ${base.quoted(name)} }",
+        .Adopted { name } => "Adopted { name: ${base.quoted(name)} }",
+        .Refused => "Refused",
+        .MaybeLost => "MaybeLost",
+        .Resynced => "Resynced",
+        .Unlinked { by_them } => "Unlinked { by_them: $by_them }",
+        .Failed { what } => "Failed { what: ${base.quoted(what)} }",
+        .Stalled => "Stalled",
+        .ScanLost => "ScanLost",
+        .Taken => "Taken",
+    }
+}
+
+pub fn resp_said(r: fragment.bridge.simplex.wire.Resp) -> str {
+    match r {
+        .Invitation { conn, link, short } => "Invitation { conn: $conn, link: ${base.quoted(link)}, short: ${maybe(short.clone().map({ move s => base.quoted(s) }))} }",
+        .Connected { contact, conn, name } => "Connected { contact: $contact, conn: $conn, name: ${base.quoted(name)} }",
+        .Items(items) => "Items(${listed(seq.map(items, { i => item_said(i) }))})",
+        .Page(items) => "Page(${listed(seq.map(items, { i => item_said(i) }))})",
+        .Sync { contact, status } => "Sync { contact: $contact, status: ${status_said(status)} }",
+        .SyncStarted { contact } => "SyncStarted { contact: $contact }",
+        .ContactInfo { contact, status } => "ContactInfo { contact: $contact, status: ${status_said(status)} }",
+        .Deleted { contact, by_them } => "Deleted { contact: $contact, by_them: $by_them }",
+        .ConnDeleted { conn } => "ConnDeleted { conn: $conn }",
+        .Conns(conns) => "Conns(${listed(seq.map(conns, { c => conn_said(c) }))})",
+        .FileReady { file } => "FileReady { file: $file }",
+        .FileDone { file, path } => "FileDone { file: $file, path: ${base.quoted(path)} }",
+        .FileFailed { file } => "FileFailed { file: $file }",
+        .FileSent { file } => "FileSent { file: $file }",
+        .FileUnsent { file } => "FileUnsent { file: $file }",
+        .Profile { name, changed } => "Profile { name: ${base.quoted(name)}, changed: $changed }",
+        .User { id } => "User { id: $id }",
+        .Contacts(all) => "Contacts(${listed(seq.map(all, { c => "(${c.0}, ${base.quoted(c.1)})" }))})",
+        .Groups(all) => "Groups(${listed(seq.map(all, { g => "$g" }))})",
+        .GroupLeft { group } => "GroupLeft { group: $group }",
+        .GroupDeleted { group } => "GroupDeleted { group: $group }",
+        .AddressDeleted => "AddressDeleted",
+        .AnotherClient { contact } => "AnotherClient { contact: $contact }",
+        .SubscriptionEnd { contact } => "SubscriptionEnd { contact: ${maybe(contact.map({ move c => "$c" }))} }",
+        .Error { what } => "Error { what: ${base.quoted(what)} }",
+        .Other(kind) => "Other(${base.quoted(kind)})",
+    }
+}
+
+priv fn maybe(x: Option<str>) -> str {
+    match x {
+        .Some(x) => "Some($x)",
+        .None => "None",
+    }
+}
+
+priv fn listed(xs: Vec<str>) -> str {
+    "[${std.text.join(xs, ", ")}]"
+}
+
+priv fn status_said(s: fragment.bridge.simplex.wire.SyncStatus) -> str {
+    match s {
+        .Ok => "Ok",
+        .Allowed => "Allowed",
+        .Required => "Required",
+        .Started => "Started",
+        .Agreed => "Agreed",
+    }
+}
+
+priv fn conn_said(c: fragment.bridge.simplex.wire.ConnState) -> str {
+    "ConnState { conn: ${c.conn}, contact: ${maybe(c.contact.map({ move x => "$x" }))}, status: ${base.quoted(c.status)}, updated_ms: ${maybe(c.updated_ms.map({ move x => "$x" }))} }"
+}
+
+priv fn item_said(i: fragment.bridge.simplex.wire.Item) -> str {
+    let content = match i.content {
+        .Message { kind, text } => "Message { kind: ${base.quoted(kind)}, text: ${base.quoted(text)} }",
+        .Undecryptable => "Undecryptable",
+        .Skipped => "Skipped",
+        .Other(kind) => "Other(${base.quoted(kind)})",
+    }
+    "Item { id: ${i.id}, contact: ${i.contact}, received: ${i.received}, content: $content, shared: ${maybe(i.shared.clone().map({ move s => base.quoted(s) }))}, at: ${base.quoted(i.at)}, file: ${maybe(i.file.clone().map({ move f => file_said(f) }))} }"
+}
+
+priv fn file_said(f: fragment.bridge.simplex.wire.FileRef) -> str {
+    "FileRef { id: ${f.id}, name: ${base.quoted(f.name)}, size: ${f.size}, path: ${maybe(f.path.clone().map({ move p => base.quoted(p) }))} }"
+}

@@ -1,0 +1,53 @@
+/// AES-GCM with a 12-byte nonce and no associated data, as the Rust crate
+/// `aes-gcm` was used, over `std.crypto`. UNAUDITED: see package.blood.
+///
+/// A nonce used twice under one key breaks the encryption of both.
+namespace fragment.crypto
+
+/// The key matched nothing, or the bytes were changed or cut short.
+@derive(Copy, Eq)
+pub struct NotSealed {}
+
+/// AES-128-GCM.
+pub struct Aes128Gcm { priv key: std.crypto.AesGcmKey }
+
+/// AES-256-GCM.
+pub struct Aes256Gcm { priv key: std.crypto.AesGcmKey }
+
+pub fn Aes128Gcm.new(key: [u8; 16]) -> Aes128Gcm { Aes128Gcm { key: aes_key(key) } }
+
+pub fn Aes256Gcm.new(key: [u8; 32]) -> Aes256Gcm { Aes256Gcm { key: aes_key(key) } }
+
+/// The ciphertext and, after it, the 16-byte tag.
+pub fn Aes128Gcm.encrypt(c: Aes128Gcm, nonce: [u8; 12], plaintext: [u8]) -> Vec<u8> { aes_seal(c.key, nonce, plaintext) }
+
+/// The ciphertext and, after it, the 16-byte tag.
+pub fn Aes256Gcm.encrypt(c: Aes256Gcm, nonce: [u8; 12], plaintext: [u8]) -> Vec<u8> { aes_seal(c.key, nonce, plaintext) }
+
+/// What `encrypt` sealed with this key and nonce.
+pub fn Aes128Gcm.decrypt(c: Aes128Gcm, nonce: [u8; 12], sealed: [u8]) -> Vec<u8> fails { NotSealed } { aes_open(c.key, nonce, sealed)? }
+
+/// What `encrypt` sealed with this key and nonce.
+pub fn Aes256Gcm.decrypt(c: Aes256Gcm, nonce: [u8; 12], sealed: [u8]) -> Vec<u8> fails { NotSealed } { aes_open(c.key, nonce, sealed)? }
+
+priv fn aes_key(key: [u8]) -> std.crypto.AesGcmKey requires key.len == 16 || key.len == 32 {
+    match (try std.crypto.AesGcmKey.new(key)) {
+        .Ok(k) => k,
+        // 16 and 32 bytes are the two sizes it takes
+        .Err(_) => base.broken("an AES key of 16 or 32 bytes"),
+    }
+}
+
+priv fn aes_seal(key: std.crypto.AesGcmKey, nonce: [u8; 12], plaintext: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(plaintext.len() + 16)
+    // it refuses only a text past 2^36 bytes
+    let sealed = try key.seal(nonce, b"", plaintext, mut out)
+    assert sealed is .Ok(_)
+    out.into_vec()
+}
+
+priv fn aes_open(key: std.crypto.AesGcmKey, nonce: [u8; 12], sealed: [u8]) -> Vec<u8> fails { NotSealed } {
+    let out = std.bytes.Bytes.with_capacity(sealed.len())
+    key.open(nonce, b"", sealed, mut out) catch { _ => fail NotSealed {} }
+    out.into_vec()
+}

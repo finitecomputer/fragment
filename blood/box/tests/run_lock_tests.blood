@@ -1,0 +1,40 @@
+/// A second `fragment-box run` on a running box's state (FIN-1069): it is
+/// refused before it touches anything, so it never reaches the running
+/// box's computers on the engine.
+///
+/// It runs `stack.run` itself, which arms process-wide signal handlers and
+/// starts processes, so the run is a child of its own.
+namespace fragment.box.tests
+
+/// Goal: a second `run` beside a running box is refused before it does
+/// anything, its reason said, and the engine is never asked, so the
+/// running box's computers stay. Method: the running box stood in for by
+/// what it holds (its run's lock, and its identity door's port), the
+/// second run a child, the engine a stand-in recording what it is asked.
+/// Before the lock, the second run failed at the door's port and its
+/// cleanup destroyed the running box's computer.
+/// (Its time: whichever of the two runs first builds the program.)
+@timeout(ms: 600000)
+test "a second run on a running box touches nothing" {
+    provide { task.Host } {
+        let root = root("box-run-lock")
+        // the running box: its state, its computer on the engine, its door's
+        // port and its run's lock
+        let door = port_held()
+        config(root, base.sure((try door.port()), "its port"))
+        let running = fragment.box.stack.State { root: paths.join(root, "state") }
+        base.sure((try running.prepare(release(root))), "a state")
+        let held = base.sure((try running.hold_run()), "its run's lock")
+        // the second run
+        let (out, asked) = run_beside_engine(root, computer_on(running.node()))
+        // the running box's stop lets a run go on again
+        held.close()
+        door.close()
+        let said = std.text.join(asked, "\n")
+        assert_said(!asked.any({ a => a.ends_with("/destroy") }), "the running box's computer was destroyed: $said\n$out")
+        assert_said(asked.is_empty(), "the engine was asked: $said\n$out")
+        assert_said(out.contains("run: refused") && out.contains("another fragment-box runs"), out)
+        base.sure((try running.hold_run()), "a run goes on again").close()
+        files.remove_dir_all(root)?
+    }
+}

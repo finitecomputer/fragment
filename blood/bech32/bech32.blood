@@ -1,0 +1,221 @@
+/// Encoding and decoding of the Bech32 format, as the Rust crate `bech32`
+/// 0.9.1 does both (MIT, Copyright (c) 2017 Clark Moody): a human-readable
+/// part, the separator `1`, and data in groups of five bits with a checksum
+/// of six at the end.
+///
+/// Rust's `u5` is a `u8` under 32 here, checked where one comes in.
+namespace fragment.bech32
+
+/// The two variants of Bech32.
+@derive(Copy, Eq)
+pub enum Variant {
+    /// The original (BIP-173).
+    Bech32,
+    /// The improved one (BIP-350).
+    Bech32m,
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    /// String does not contain the separator character
+    MissingSeparator,
+    /// The checksum does not match the rest of the data
+    InvalidChecksum,
+    /// The data or human-readable part is too long or too short
+    InvalidLength,
+    /// Some part of the string contains an invalid character
+    InvalidChar { char: u32 },
+    /// Some part of the data has an invalid value
+    InvalidData { value: u8 },
+    /// The bit conversion failed due to a padding issue
+    InvalidPadding,
+    /// The whole string must be of one case
+    MixedCase,
+}
+
+/// The error in the Rust crate's words.
+pub fn Error.says(e: Error) -> str {
+    match e {
+        .MissingSeparator => "missing human-readable separator, \"1\"",
+        .InvalidChecksum => "invalid checksum",
+        .InvalidLength => "invalid length",
+        .InvalidChar { char } => "invalid character (code=${std.text.from_scalar(char)})",
+        .InvalidData { value } => "invalid data point ($value)",
+        .InvalidPadding => "invalid padding",
+        .MixedCase => "mixed-case strings not allowed",
+    }
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut out: str) { out.push(e.says()) }
+}
+
+priv const CHECKSUM_LENGTH: u64 = 6
+
+/// Data value -> character.
+priv const CHARSET: str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+/// Generator coefficients
+priv const GEN: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
+
+priv fn constant(variant: Variant) -> u32 {
+    match variant {
+        .Bech32 => 1,
+        .Bech32m => 0x2bc830a3,
+    }
+}
+
+priv enum Case { Upper, Lower, None }
+
+/// Check if the HRP is valid. Returns the case of the HRP, if any.
+priv fn check_hrp(hrp: str) -> Case fails { Error } {
+    if hrp.is_empty() || hrp.len() > 83 { fail .InvalidLength }
+    let has_lower = false
+    let has_upper = false
+    for i in 0..hrp.len() {
+        let b = hrp.byte(i)
+        // Valid subset of ASCII
+        if b < 33 || b > 126 { fail .InvalidChar { char: b.to_u32() } }
+        if b >= 'a' && b <= 'z' { has_lower = true }
+        else if b >= 'A' && b <= 'Z' { has_upper = true }
+        if has_lower && has_upper { fail .MixedCase }
+    }
+    if has_upper { .Upper } else if has_lower { .Lower } else { .None }
+}
+
+priv fn polymod_step(chk: u32, v: u8) -> u32 {
+    let b = chk >> 25
+    let next = ((chk & 0x01ffffff) << 5) ^ v.to_u32()
+    for i in 0..5u64 {
+        if ((b >> i.to_u32()) & 1) == 1 { next = next ^ GEN[i] }
+    }
+    next
+}
+
+/// The checksum's state once the human-readable part is in it.
+priv fn polymod_hrp(hrp: str) -> u32 {
+    let chk: u32 = 1
+    for i in 0..hrp.len() { chk = polymod_step(chk, hrp.byte(i) >> 5) }
+    chk = polymod_step(chk, 0)
+    for i in 0..hrp.len() { chk = polymod_step(chk, hrp.byte(i) & 0x1f) }
+    chk
+}
+
+/// Encode a bech32 payload to string; data is groups of five bits
+/// (`to_base32`).
+///
+/// # Deviations from standard
+/// * No length limits are enforced for the data part
+pub fn encode(hrp: str, data: [u8], variant: Variant) -> str fails { Error } {
+    let lower = match check_hrp(hrp)? {
+        .Upper => std.text.ascii_lower_str(hrp),
+        .Lower | .None => hrp.clone(),
+    }
+    let out = std.bytes.Bytes.with_capacity(lower.len() + 1 + data.len() + CHECKSUM_LENGTH)
+    out.push_str(lower)
+    out.push_byte('1')
+    let chk = polymod_hrp(lower)
+    for i in 0..data.len() {
+        let v = data[i]
+        if v > 31 { fail .InvalidData { value: v } }
+        chk = polymod_step(chk, v)
+        out.push_byte(CHARSET.byte(v.to_u64()))
+    }
+    // Pad with 6 zeros
+    for _ in 0..CHECKSUM_LENGTH { chk = polymod_step(chk, 0) }
+    let plm = chk ^ constant(variant)
+    for p in 0..6u32 {
+        out.push_byte(CHARSET.byte(((plm >> (5 * (5 - p))) & 0x1f).to_u64()))
+    }
+    // every byte pushed is ASCII: the part checked above and CHARSET's
+    out.to_str() catch { std.Malformed { .. } => fail .InvalidChar { char: 0 } }
+}
+
+/// What a string of either variant holds: the human-readable part in
+/// lowercase, the data in groups of five bits with the checksum removed,
+/// and which variant's checksum it carries.
+pub fn decode(s: str) -> (str, Vec<u8>, Variant) fails { Error } {
+    let sep = s.len()
+    while sep > 0 && s.byte(sep - 1) != '1' { sep -= 1 }
+    if sep == 0 { fail .MissingSeparator }
+    let raw_hrp: view str = s[0..sep - 1]
+    let raw_data: view str = s[sep..s.len()]
+    let case = check_hrp(raw_hrp)?
+    let hrp: str = raw_hrp.to_owned()
+    if case is .Upper { hrp = std.text.ascii_lower_str(hrp) }
+    let data = values(raw_data, case)?
+    if data.len() < CHECKSUM_LENGTH { fail .InvalidLength }
+    // Ensure checksum
+    let chk = polymod_hrp(hrp)
+    for v in data { chk = polymod_step(chk, v) }
+    let variant = if chk == constant(.Bech32) { Variant.Bech32 }
+        else if chk == constant(.Bech32m) { Variant.Bech32m }
+        else { fail .InvalidChecksum }
+    // Remove checksum from data payload
+    data.truncate(data.len() - CHECKSUM_LENGTH)
+    (hrp, data, variant)
+}
+
+/// The data part's characters as values, all of one case with the
+/// human-readable part.
+priv fn values(text: str, hrp_case: Case) -> Vec<u8> fails { Error } {
+    let has_lower = hrp_case is .Lower
+    let has_upper = hrp_case is .Upper
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    for c in text.chars() {
+        // Only ASCII is looked up
+        if c > 127 { fail .InvalidChar { char: c } }
+        let b = c.to_u8()
+        let low = b
+        if b >= 'a' && b <= 'z' {
+            if has_upper { fail .MixedCase }
+            has_lower = true
+        } else if b >= 'A' && b <= 'Z' {
+            if has_lower { fail .MixedCase }
+            has_upper = true
+            low = b + 32
+        }
+        let at: u64 = 0
+        while at < 32 && CHARSET.byte(at) != low { at += 1 }
+        if at == 32 { fail .InvalidChar { char: c } }
+        out.push(at.to_u8())
+    }
+    out
+}
+
+/// Bytes as groups of five bits, the last padded with zeros.
+pub fn to_base32(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((bytes.len() * 8 + 4) / 5)
+    let acc: u32 = 0
+    let bits: u32 = 0
+    for i in 0..bytes.len() {
+        acc = ((acc & 0xff) << 8) | bytes[i].to_u32()
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            out.push(((acc >> bits) & 0x1f).to_u8())
+        }
+    }
+    if bits > 0 { out.push(((acc << (5 - bits)) & 0x1f).to_u8()) }
+    out
+}
+
+/// Convert base32 to base256, removes null-padding if present, fails
+/// `InvalidPadding` if padding bits are unequal `0`
+pub fn from_base32(data: [u8]) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity(data.len() * 5 / 8)
+    let acc: u32 = 0
+    let bits: u32 = 0
+    for i in 0..data.len() {
+        let v = data[i]
+        if v > 31 { fail .InvalidData { value: v } }
+        acc = ((acc & 0xff) << 5) | v.to_u32()
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            out.push(((acc >> bits) & 0xff).to_u8())
+        }
+    }
+    if bits >= 5 || ((acc << (8 - bits)) & 0xff) != 0 { fail .InvalidPadding }
+    out
+}

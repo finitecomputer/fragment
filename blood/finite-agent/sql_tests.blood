@@ -1,0 +1,82 @@
+/// `Sql` over SQLite, for the tests.
+namespace fragment.finite_agent.sql
+
+/// A database in memory with the platform's tables.
+pub fn in_memory() -> rusqlite.Connection needs { rusqlite.Raw } fails { base.Oops } {
+    let conn = rusqlite.Connection.open_in_memory() catch { e => fail base.oops("$e") }
+    conn.execute_batch(BASELINE_SQL) catch { e => fail base.oops("$e") }
+    conn
+}
+
+priv fn to_rusqlite(val: Val) -> rusqlite.Value {
+    match val {
+        .Null => .Null,
+        .Int(i) => .Integer(i),
+        .Real(r) => .Real(r),
+        .Text(s) => .Text(s.clone()),
+    }
+}
+
+priv fn binds(params: [Val]) -> Vec<rusqlite.Value> {
+    let out: Vec<rusqlite.Value> = []
+    for p in params { out.push(to_rusqlite(p)) }
+    out
+}
+
+priv fn from_rusqlite(v: rusqlite.Value) -> Val {
+    match v {
+        .Null => .Null,
+        .Integer(i) => .Int(i),
+        .Real(r) => .Real(r),
+        .Text(s) => .Text(s.clone()),
+        .Blob(b) => .Text(std.text.from_utf8_lossy(b)),
+    }
+}
+
+pub layer TestSql(conn: rusqlite.Connection): Sql needs { rusqlite.Raw } {
+    fn query(sql: str, params: [Val]) -> Vec<Vec<Val>> fails { base.Oops } {
+        let rows = conn.rows(sql, binds(params)) catch { e => fail base.oops("$e") }
+        rows.map({ r => r.values.map({ v => from_rusqlite(v) }) })
+    }
+
+    fn query_readonly_json(sql: str, params: [Val], max_rows: u64) -> Vec<std.json.Value> fails { base.Oops } {
+        let clean = validate_readonly_sql(sql)?
+        conn.execute_batch("PRAGMA query_only = ON;") catch { e => fail base.oops("$e") }
+        let out: Vec<std.json.Value> = []
+        let read = try conn.each(clean, binds(params), { row =>
+            if out.len() >= max_rows { return false }
+            out.push(as_json(row))
+            true
+        })
+        let _ = try conn.execute_batch("PRAGMA query_only = OFF;")
+        match read {
+            .Ok(_) => out,
+            .Err(e) => fail base.oops("$e"),
+        }
+    }
+
+    fn atomically(body: () -> Result<(), base.Oops>) fails { base.Oops } {
+        conn.execute_batch("SAVEPOINT sp_atomic;") catch { e => fail base.oops("$e") }
+        match body() {
+            .Ok(()) => conn.execute_batch("RELEASE SAVEPOINT sp_atomic;") catch { e => fail base.oops("$e") },
+            .Err(err) => {
+                let _ = try conn.execute_batch("ROLLBACK TO SAVEPOINT sp_atomic; RELEASE SAVEPOINT sp_atomic;")
+                fail err
+            }
+        }
+    }
+}
+
+priv fn as_json(row: rusqlite.Row) -> std.json.Value {
+    let obj = js.kept([])
+    for (idx, name) in seq.numbered(row.names) {
+        js.place(mut obj, name, match row.values[idx] {
+            .Null => std.json.Value.Null,
+            .Integer(i) => js.of(i),
+            .Real(f) => js.of(f),
+            .Text(s) => js.text(s),
+            .Blob(b) => js.text("<${b.len()} bytes>"),
+        })
+    }
+    obj
+}

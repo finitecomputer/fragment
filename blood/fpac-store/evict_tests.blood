@@ -1,0 +1,126 @@
+namespace fpac_store.evict
+
+/// A cache of `bound` extents driven by `reads`, dropping through the
+/// policy: answers the hits.
+priv fn run(mut ev: Evictor, mut cached: Set<u64>, bound: u64, reads: [u64]) -> u64 {
+    let hits = 0u64
+    for x in reads {
+        if cached.contains(x) {
+            hits += 1
+            ev.used(x)
+            continue
+        }
+        let _ = cached.insert(x)
+        ev.taken(x, Taken.Used)
+        while cached.len() > bound {
+            let v = ev.victim({ _ => Verdict.Drop }) ?? base.broken("something to drop")
+            assert cached.remove(v)
+        }
+    }
+    hits
+}
+
+// Goal: a one-pass scan larger than the cache does not flush out a hot
+// set that is used again; under FIFO it would. Method: a cache of 1,000
+// extents, a hot set of 300 read three times, a scan of 10,000 others,
+// then the hot set again.
+test "a scan does not flush out what is used again" {
+    let (bound, cached) = (1000u64, Set.new<u64>())
+    let ev = Evictor.new(bound)
+    for _ in 0..3 {
+        let _ = run(mut ev, mut cached, bound, seq.range(0, 300))
+    }
+    let _ = run(mut ev, mut cached, bound, seq.range(100_000, 110_000))
+    let hits = run(mut ev, mut cached, bound, seq.range(0, 300))
+    assert hits == 300 // the hot set survived the scan
+    assert cached.len() <= bound
+}
+
+// Goal: what is read ahead and then read once is a scan, not a hot
+// set: it leaves before the hot set. Method: a hot set used twice;
+// 5,000 extents read ahead, each then read once; the hot set again.
+test "read ahead does not promote a scan" {
+    let (bound, cached) = (1000u64, Set.new<u64>())
+    let ev = Evictor.new(bound)
+    for _ in 0..2 {
+        let _ = run(mut ev, mut cached, bound, seq.range(0, 300))
+    }
+    for x in 50_000..55_000 {
+        let _ = cached.insert(x)
+        ev.taken(x, Taken.Ahead)
+        ev.used(x)
+        while cached.len() > bound {
+            let v = ev.victim({ _ => Verdict.Drop }) ?? base.broken("something to drop")
+            let _ = cached.remove(v)
+        }
+    }
+    assert run(mut ev, mut cached, bound, seq.range(0, 300)) == 300
+}
+
+// Goal: an extent the caller may not drop stays, and the next one that
+// may goes instead; nothing droppable left answers None. Method: three
+// extents, two kept.
+test "kept extents are skipped" {
+    let ev = Evictor.new(10)
+    for x in 1..4 {
+        ev.taken(x, Taken.Used)
+    }
+    assert ev.victim({ x => if x == 3 { Verdict.Drop } else { Verdict.Keep } }) == .Some(3)
+    assert ev.victim({ _ => Verdict.Keep }) == .None
+    assert ev.len() == 2
+    ev.gone(1)
+    assert ev.victim({ _ => Verdict.Drop }) == .Some(2)
+    assert ev.victim({ _ => Verdict.Drop }) == .None
+}
+
+// Goal: a burst's unshipped extents cost a drop nothing: each is asked
+// once and parked, and a later pass asks only of the clean ones; landed
+// and unparked, they may go again. Method: 10,000 extents taken, all
+// but ten unshipped; drops counted in asks; then all unparked.
+test "unshipped extents are parked not scanned" {
+    let ev = Evictor.new(1000)
+    for x in 0..10_000 {
+        ev.taken(x, Taken.Used)
+    }
+    let asks = 0u64
+    let dropped: Vec<u64> = []
+    for _ in 0..10 {
+        let v = ev.victim({ x =>
+            asks += 1
+            if x % 1000 == 0 { Verdict.Drop } else { Verdict.Park }
+        })
+        dropped.push(v ?? base.broken("a clean one"))
+    }
+    assert dropped.len() == 10
+    assert asks <= 10_000 + 10 // each unshipped extent asked about once: {asks}
+    // the rest of the burst is parked by the next pass, once each
+    let before = asks
+    assert ev.victim({ x =>
+        asks += 1
+        if x % 1000 == 0 { Verdict.Drop } else { Verdict.Park }
+    }) == .None
+    assert asks - before == 999 // each of the rest asked about once
+    let before = asks
+    assert ev.victim({ _ =>
+        asks += 1
+        Verdict.Drop
+    }) == .None // nothing in the queues
+    assert asks == before // and nothing parked was asked about
+    ev.unpark(seq.range(0, 10_000))
+    assert ev.parked() == 0
+    assert ev.victim({ _ => Verdict.Drop }).is_some() // landed, they may go
+}
+
+// Goal: an extent taken again soon after it left (its number a ghost)
+// goes to main, and outlives a scan. Method: one extent taken, dropped,
+// taken again; then a scan of the cache's size.
+test "a ghost taken again goes to main" {
+    let (bound, cached) = (100u64, Set.new<u64>())
+    let ev = Evictor.new(bound)
+    let _ = run(mut ev, mut cached, bound, [7])
+    let _ = run(mut ev, mut cached, bound, seq.range(1000, 1150))
+    assert !cached.contains(7) // dropped by the scan once
+    let _ = run(mut ev, mut cached, bound, [7])
+    let _ = run(mut ev, mut cached, bound, seq.range(2000, 2200))
+    assert cached.contains(7) // back in main, it outlives the scan
+}

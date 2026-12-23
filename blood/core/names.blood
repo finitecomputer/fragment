@@ -1,0 +1,17 @@
+/// A fragment's host is one DNS label (docs/api.md, Names): its name,
+/// `<label>--<suffix>`, and a branch deployment's mark (`--<branch>`).
+/// This is the refusal that keeps it one, saying why: a label too long for
+/// this deployment's mark, at create. It is never cut to fit.
+namespace fragment.core.names
+
+/// Whether the fragment `name` (`<label>--<suffix>`) has a host label of
+/// at most 63 bytes where hosts carry `mark`; why not, if not.
+pub fn host_fits(name: str, mark: str) fails { base.Oops } {
+    let (label, _) = (fragment.proto.split_fragment_name(name) ?? fail base.oops("${base.quoted(name)} is not <label>--<suffix>"))
+    let room = fragment.proto.label_room(mark)
+    if label.len() <= room {
+        return
+    }
+    fail base.oops("$label is too long: a fragment's address, $name$mark, is one DNS label of at most ${fragment.proto.limits.HOST_LABEL_MAX_BYTES} bytes (this one would be ${name.len() + mark.len()}), so a label is at most $room bytes here")
+}
+

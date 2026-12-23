@@ -1,0 +1,117 @@
+/// The image a computer runs and the one its next start runs (`Images`):
+/// their versions, the update its owner is told of, and whether its image
+/// does SimpleX.
+namespace fragment.core.computer.images
+
+/// Hex digits in an image's version (`version_of`).
+pub const VERSION_HEX: u64 = 12
+
+/// An image reference's version, as its owner is shown it and names it back
+/// ("Later": `Images::later`): the first `VERSION_HEX` hex digits of its
+/// digest when it names one (`…@sha256:<hex>`, as a deploy pins an image to
+/// what it pushed), else of the reference's own SHA-256 (a local build's
+/// tag, which every image of one build shares). One image is one version
+/// wherever it is pulled from; another reference, another.
+pub fn version_of(reference: str) -> str {
+    let digest = base.rsplit_once(reference, "@sha256:").map({ move pair => pair.1 }).filter({ hex => (base.part(hex, 0, VERSION_HEX) is .Some(h) && base.bytes(h).all({ b => std.text.is_ascii_hexdigit(b) })) })
+    let version = match digest {
+        .Some(hex) => std.text.ascii_lower_str(hex[..VERSION_HEX].clone()),
+        .None => "${std.enc.hex_str(std.crypto.sha256(base.bytes(reference)))[..VERSION_HEX]}",
+    }
+    assert valid_version(version) // a version is {VERSION_HEX} hex digits
+    version
+}
+
+/// Whether `v` has a version's shape (`version_of`'s): `VERSION_HEX`
+/// lowercase hex digits.
+pub fn valid_version(v: str) -> bool {
+    v.len() == VERSION_HEX && base.bytes(v).all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') })
+}
+
+/// What the Computer DO knows of the image its next start runs, beside the
+/// one its running start came up on (`Saves::image_of`), for its owner's
+/// `update` notice (`notices`): the reference its pinned image's name stood
+/// for as it last looked (the runtime's own, which a deploy that changed the
+/// image changes, as does a pin), and the version its owner put off
+/// ("Later"). The DO looks at every event and every read of its view, so a
+/// deploy is a change of this state at its next touch, and its owner's open
+/// pages are told of it as of any other.
+@derive(Eq, Default, std.Json, shape.Serde)
+@std.Json(rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase")
+pub struct Images {
+    /// None: the deployment has no image by its pinned name, or it never looked.
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    priv next: Option<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub later: Option<str>,
+}
+
+/// It looked: its pinned image's reference now (none: the deployment
+/// has no image by that name). Answers whether that is news.
+pub fn Images.looked(mut me: Images, next: Option<str>) -> bool {
+    let news = me.next != next
+    if news {
+        me.next = next.clone()
+    }
+    news
+}
+
+/// The reference its next start runs, as it last looked.
+pub fn Images.next(me: Images) -> Option<str> {
+    me.next.clone()
+}
+
+/// The version its next start runs (its view's `latest`).
+pub fn Images.latest(me: Images) -> Option<str> {
+    me.next().map({ move r => version_of(r) })
+}
+
+/// Its owner put off the update to `version` ("Later", as an `update`
+/// notice named it): it is told no more until its next start runs
+/// another. Only the version its next start runs can be put off: any
+/// other (an older notice's, read before a newer deploy) is refused
+/// (`false`), as is any with no image to run. Again, the same.
+pub fn Images.later(mut me: Images, version: str) -> bool {
+    let next = me.latest().filter({ v => v == version })
+    let put_off = next.is_some()
+    if put_off {
+        me.later = next
+    }
+    put_off
+}
+
+/// The reference of the image a computer runs now: its running start's,
+/// once it came up (awake, or going to sleep); none while it runs nothing.
+pub fn image_running(life: fragment.core.computer.lifecycle.Lifecycle, saves: fragment.core.computer.saves.Saves) -> Option<str> {
+    match life.phase {
+        .Awake { generation, .. } | .Sleeping { generation, .. } => saves.image_of(generation),
+        .Asleep { .. } | .Starting { .. } | .Failed { .. } => .None,
+    }
+}
+
+/// The version of the image a computer runs now (`image_running`'s).
+pub fn version_running(life: fragment.core.computer.lifecycle.Lifecycle, saves: fragment.core.computer.saves.Saves) -> Option<str> {
+    image_running(life, saves).map({ move r => version_of(r) })
+}
+
+/// The version of the image a computer is on: the one it runs now, or,
+/// running none (asleep, or starting), the one its next start runs: what
+/// its owner is offered by (`does_simplex`).
+pub fn version_now(life: fragment.core.computer.lifecycle.Lifecycle, saves: fragment.core.computer.saves.Saves, images: Images) -> Option<str> {
+    base.either(version_running(life, saves), images.latest())
+}
+
+/// Whether a computer's image does SimpleX (docs/bridge.md, "SimpleX"),
+/// so its owner's Settings offer it: `said` is the version whose bridge
+/// last said it does (`GET /api/computer?simplex=1`, taken only of the image
+/// a running start came up on: `version_running`), and it must be the
+/// version the computer is on now (`version_now`). An image without it
+/// (production's before SimpleX, or one a rollback goes back to) never
+/// said so; one deployed since is offered once its own bridge has.
+pub fn does_simplex(said: Option<str>, life: fragment.core.computer.lifecycle.Lifecycle, saves: fragment.core.computer.saves.Saves, images: Images) -> bool {
+    said.is_some() && version_now(life, saves, images) == said
+}
+

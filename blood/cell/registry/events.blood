@@ -1,0 +1,25 @@
+/// The registry: what the runtime asks it (`impl DurableObject` in Rust), and
+/// what goes on after its answers.
+namespace fragment.cell.registry.object
+
+/// Its work past an answer (`waitUntil`).
+pub enum Job {
+    Shared(fragment.cell.later.Work),
+}
+
+pub fn Job.run(move job: Job) needs { worker.Host } {
+    match move job {
+        .Shared(work) => work.told(),
+    }
+}
+
+/// The one place it hears its events (docs: `worker.serve`). Each event is
+/// an activation of its own, as each call of Rust's handlers is.
+pub fn RegistryCell.on(me: RegistryCell, move ev: worker.Event) -> worker.Answer needs { worker.Host } fails { base.Oops } {
+    match move ev {
+        .Fetch { req, env: _, ctx: _ } => .Response(me.fetch(req)?),
+        .Alarm { .. } => { let _rung = me.alarm()?; .Done }
+        .Task(t) => { t.take<Job>().run(); .Done }
+        _ => fail base.oops("an event the registry does not know"),
+    }
+}

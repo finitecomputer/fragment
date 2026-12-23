@@ -1,0 +1,55 @@
+/// SQLite as rusqlite gives it, over the C library rusqlite 0.41.1 bundles
+/// (`c/README.md`). `needs { rusqlite.Raw }` in a function, `provide {
+/// rusqlite.Raw }` in a root; who depends on it says `allow_ffi: true`.
+Package {
+    name: "fragment.sqlite",
+    deps: [Dep { name: "fragment.base", source: .Path { path: "../base" } }],
+    test_deps: [Dep { name: "fragment.os", source: .Path { path: "../os" }, allow_ffi: true }],
+    ffi: Ffi {
+        symbols: ["held_*"],
+        // not `common`: a package built for wasm32 too may depend on this
+        // one (core's tests do), and its Wasm has no SQLite of ours
+        macos: Link { c_sources: ["c/sqlite3.c", "c/held.c"], include_dirs: ["c"], c_flags: [
+                "-DSQLITE_CORE",
+                "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
+                "-DSQLITE_ENABLE_API_ARMOR",
+                "-DSQLITE_ENABLE_COLUMN_METADATA",
+                "-DSQLITE_ENABLE_DBSTAT_VTAB",
+                "-DSQLITE_ENABLE_FTS3",
+                "-DSQLITE_ENABLE_FTS3_PARENTHESIS",
+                "-DSQLITE_ENABLE_FTS5",
+                "-DSQLITE_ENABLE_JSON1",
+                "-DSQLITE_ENABLE_LOAD_EXTENSION=1",
+                "-DSQLITE_ENABLE_RTREE",
+                "-DSQLITE_ENABLE_STAT4",
+                "-DSQLITE_SOUNDEX",
+                "-DSQLITE_THREADSAFE=1",
+                "-DSQLITE_USE_URI",
+                "-DHAVE_USLEEP=1",
+                "-DHAVE_ISNAN",
+                "-DHAVE_LOCALTIME_R",
+                "-D_POSIX_THREAD_SAFE_FUNCTIONS",
+            ] },
+        linux: Link { c_sources: ["c/sqlite3.c", "c/held.c"], include_dirs: ["c"], c_flags: [
+                "-DSQLITE_CORE",
+                "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
+                "-DSQLITE_ENABLE_API_ARMOR",
+                "-DSQLITE_ENABLE_COLUMN_METADATA",
+                "-DSQLITE_ENABLE_DBSTAT_VTAB",
+                "-DSQLITE_ENABLE_FTS3",
+                "-DSQLITE_ENABLE_FTS3_PARENTHESIS",
+                "-DSQLITE_ENABLE_FTS5",
+                "-DSQLITE_ENABLE_JSON1",
+                "-DSQLITE_ENABLE_LOAD_EXTENSION=1",
+                "-DSQLITE_ENABLE_RTREE",
+                "-DSQLITE_ENABLE_STAT4",
+                "-DSQLITE_SOUNDEX",
+                "-DSQLITE_THREADSAFE=1",
+                "-DSQLITE_USE_URI",
+                "-DHAVE_USLEEP=1",
+                "-DHAVE_ISNAN",
+                "-DHAVE_LOCALTIME_R",
+                "-D_POSIX_THREAD_SAFE_FUNCTIONS",
+            ] },
+    },
+}

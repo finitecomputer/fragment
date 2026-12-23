@@ -1,0 +1,1967 @@
+/// A person's Vault (FIN-466; docs/secrets.md, "A person's Vault"): one
+/// `Vault` Durable Object a person, named by their identity, holding the
+/// secrets their agents use without ever holding them. A value goes in
+/// sealed for this object (`keys::seal`) and never comes out: no route,
+/// answer, log or event names one.
+///
+/// - **One protocol**: every call is `vault/<op>[/<name>]`, a put's body
+///   its `PutSecret` as its person sent it, on the Vault its person's
+///   identity names (only the platform's own code reaches one:
+///   `VAULT_HEADER`). The Vault decides; the router finds it and passes its
+///   answer on as it came.
+/// - **Its routes** (the router's `/api/vault`, `route` below): the person
+///   alone, never an agent, lists (names only), puts and removes.
+/// - **Its seam** (`put`, `delete`): the same calls, for the platform's own
+///   code (FIN-463's hand-off). The rules are one (`fragment_core::vault`).
+/// - **A secret is kept as its value, sealed, and its `Secret` as JSON**
+///   (what every answer names), so a list is those texts, read nowhere.
+/// - **Its wipe** (wipe.rs, the ledger's step): emptied in one step, and a
+///   row kept that says so; nothing is put after.
+/// - **Its agents' use** (`names`, `fill`): its person's computer asks
+///   which secrets each agent may use, toward which hosts (its guest's
+///   view, and the hosts its egress catches), and, for one request, each
+///   secret it names: filled toward one of its hosts, for an agent bound to
+///   it. A Nostr key is never answered: the Vault signs the request.
+/// - **Its apps' use** (`lent`): an app of its person's that holds no
+///   secret of its own by a name its code fills asks for the one its person
+///   bound to it under that name (FIN-615, PR 12), toward one of its hosts.
+/// - **A grant is its life's** (FIN-678; Paul, 2026-12-01: bound to a
+///   fragment's life, its npub, not its name). Its person grants by name;
+///   as a secret is set, each agent and app it names is asked its life
+///   (`lives_now`), kept in its `Secret::lives`, and each use names the
+///   life asking (an agent's identity, an app's npub): a fragment made
+///   again under the name uses none of it until its person sets it again
+///   (`fragment_core::vault::life_use`).
+/// - **Its person's own keys** (M16: moved from their computer): one per
+///   `own` provider of the catalog, its own kind (Paul, 2026-11-18), used
+///   by each agent of theirs not narrowed from it. Its person sets or
+///   removes one (`own_put`, from `PUT …/key` or a sign-in's finish); their
+///   computer asks for them as a request goes (`own_keys`), beside its ask
+///   of the agent's fragment, so the swap waits on no hop more; `names`
+///   lists them. A sign-in to one is begun and finished here (`sign_in`,
+///   `signed_in`). A computer hands over the keys it kept before the move
+///   (`hand_over`), and one its person set or removed since stands.
+/// - **Its agents' asks** (`asks` below; docs/secrets.md, "An agent
+///   asks"): an agent asks its person for a secret, and the Vault keeps
+///   the ask, shown to its person as a notice with a masked field
+///   (`vault/notices`), which they answer from the platform's own page:
+///   their paste comes here alone, never into a chat's records or past an
+///   agent. The answer is a put under the Vault's own rules.
+namespace fragment.cell.vault
+
+/// What a value is sealed for: this class, and the object's id.
+pub const SEAL_CLASS: str = "Vault"
+
+/// The marker every call into a Vault carries (routed.rs `marker`): only
+/// the platform's own code calls one, and the router passes no such header.
+pub const VAULT_HEADER: str = "x-fragment-vault"
+
+/// `vault/names`' body: which of `agents` may use which secrets, each its
+/// fragment's name and its life (the identity it acts as).
+@derive(shape.Serde)
+@shape.Serde(deny_unknown_fields: true)
+pub struct NamesAsk {
+    pub agents: Vec<(str, str)>,
+}
+
+impl std.Json for NamesAsk {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("agents", js.twos(x.agents))
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        NamesAsk.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let agents = js.read_twos<str, str>(f.value("agents")?)?
+        f.done()?
+        NamesAsk { agents }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("NamesAsk")
+    }
+}
+
+/// A secret an agent may use, as its computer lists it: the agent, the
+/// secret's name and its hosts (never a parked one's: it fills nothing).
+/// A tuple on the wire between the two, read in order with no field names.
+@derive(Eq, shape.Serde)
+@shape.Serde(list: true)
+pub struct Usable { pub v0: str, pub v1: str, pub v2: Vec<str> }
+
+impl std.Json for Usable {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.put_list([js.raw_of(x.v0), js.raw_of(x.v1), js.raw_of(x.v2)], mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Usable.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let l = js.elements(bytes, mut at, depth, 3)?
+        Usable { v0: l.nth(0)?, v1: l.nth(1)?, v2: l.nth(2)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Usable")
+    }
+}
+
+/// `vault/fill`'s body: `names` for `agent`'s request to `host`, `life` the
+/// identity it acts as, and what a signature covers: the request as it is
+/// sent (its method, its https URL, its body's SHA-256 hex; none, an empty
+/// body).
+@derive(std.Json, shape.Serde)
+@std.Json(deny_unknown_fields: true, rename_all: "camelCase")
+@shape.Serde(rename_all: "camelCase", deny_unknown_fields: true)
+pub struct FillAsk {
+    pub agent: str,
+    pub life: str,
+    pub host: str,
+    pub names: Vec<str>,
+    pub method: str,
+    pub url: str,
+    pub body_sha256: Option<str>,
+}
+
+/// One secret, filled, toward the host asked (the Vault checked it is one
+/// of its own): the value or a signed event, where it goes, and whether it
+/// is a signature made for this request alone. A tuple on the wire, read in
+/// order with no field names.
+@derive(shape.Serde)
+@shape.Serde(list: true)
+pub struct Filled { pub v0: str, pub v1: fragment.proto.vault.Place, pub v2: bool }
+
+impl std.Json for Filled {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.put_list([js.raw_of(x.v0), js.raw_of(x.v1), js.raw_of(x.v2)], mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Filled.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let l = js.elements(bytes, mut at, depth, 3)?
+        Filled { v0: l.nth(0)?, v1: l.nth(1)?, v2: l.nth(2)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Filled")
+    }
+}
+
+/// What a use reads of a kept `Secret`: its hosts, its place, its agents,
+/// its apps (none, in a row from before apps), its optional connected account
+/// reference, and the life each was granted in (none, in a row from before lives).
+@derive(std.Json, shape.Serde)
+pub struct Bound {
+    pub hosts: Vec<str>,
+    pub place: fragment.proto.vault.Place,
+    pub agents: Vec<str>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub apps: Vec<fragment.proto.vault.AppUse>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub connection: Option<fragment.proto.vault.ConnectionRef>,
+    @std.Json(default: true)
+    @shape.Serde(default: true)
+    pub lives: fragment.proto.vault.Lives,
+}
+
+/// Which grant a use is of (`Lives`'s halves): an agent's, or an app's.
+@derive(Copy)
+pub enum Grant {
+    Agent,
+    App,
+}
+
+pub fn Grant.of(move me: Grant, lives: fragment.proto.vault.Lives) -> view sorted.Map<str, Option<str>> from { lives } {
+    match me {
+        .Agent => lives.agents,
+        .App => lives.apps,
+    }
+}
+
+/// `f` run on the half of `lives` it names (Rust's `of_mut`).
+pub fn Grant.with<R>(me: Grant, mut lives: fragment.proto.vault.Lives, f: |mut sorted.Map<str, Option<str>>| -> R) -> R {
+    match me {
+        .Agent => f(mut lives.agents),
+        .App => f(mut lives.apps),
+    }
+}
+
+/// `vault/lent`'s body: an app, its life (its npub), the name its code
+/// fills, and the host its fetch goes to. A tuple on the wire.
+@derive(shape.Serde)
+@shape.Serde(list: true)
+pub struct LendAsk { pub v0: str, pub v1: str, pub v2: str, pub v3: str }
+
+impl std.Json for LendAsk {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.put_list([js.raw_of(x.v0), js.raw_of(x.v1), js.raw_of(x.v2), js.raw_of(x.v3)], mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        LendAsk.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let l = js.elements(bytes, mut at, depth, 4)?
+        LendAsk { v0: l.nth(0)?, v1: l.nth(1)?, v2: l.nth(2)?, v3: l.nth(3)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("LendAsk")
+    }
+}
+
+/// `vault/ended`'s body: a fragment's name, and the life of it that ended
+/// (its key). A tuple on the wire.
+@derive(shape.Serde)
+@shape.Serde(list: true)
+pub struct Ended { pub v0: str, pub v1: str }
+
+impl std.Json for Ended {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.put_list([js.raw_of(x.v0), js.raw_of(x.v1)], mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Ended.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let l = js.elements(bytes, mut at, depth, 2)?
+        Ended { v0: l.nth(0)?, v1: l.nth(1)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Ended")
+    }
+}
+
+/// `vault/lent`'s answer: a secret's value and the hosts its person set it
+/// toward (the app checks its fetch against them as against its own
+/// secret's), or the connected account they lent (its provider's catalog
+/// row says where it goes: `swap::AppPlan`).
+pub enum Lent {
+    Secret(str, Vec<str>),
+    Connection(fragment.proto.vault.ConnectionRef),
+}
+
+priv const LENT: str = "Lent:Secret,Connection"
+
+impl shape.Serde for Lent {
+    fn write_json(x: Self, mut w: shape.Writer) {
+        match x {
+            .Secret(value, hosts) => {
+                w.held(LENT, 0)
+                let pair = (value.clone(), hosts.clone())
+                shape.Serde.write_json(pair, mut w)
+            }
+            .Connection(conn) => {
+                w.held(LENT, 1)
+                conn.write_json(mut w)
+            }
+        }
+        w.close()
+    }
+    fn read_json(mut r: shape.Reader) -> Self {
+        let i = r.variant(LENT)
+        let lent = if i == 1 {
+            r.full("newtype variant")
+            Lent.Connection(shape.Serde.read_json(mut r))
+        } else {
+            r.full("tuple variant")
+            let (value, hosts): (str, Vec<str>) = shape.Serde.read_json(mut r)
+            Lent.Secret(value, hosts)
+        }
+        r.close()
+        lent
+    }
+}
+
+impl std.Json for Lent {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        match x {
+            .Secret(value, hosts) => o.raw("Secret", "[${js.raw_of(value)},${js.raw_of(hosts)}]"),
+            .Connection(conn) => o.field("Connection", conn),
+        }
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Lent.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let f = js.fields(bytes, mut at, depth)?
+        match f.sole(start)? {
+            "Secret" => {
+                let (value, hosts) = js.read_two<str, Vec<str>>(f.value("Secret")?)?
+                .Secret(value, hosts)
+            }
+            "Connection" => .Connection(f.need("Connection")?),
+            other => fail js.missing("one of `Secret`, `Connection`, not `$other`"),
+        }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Lent")
+    }
+}
+
+/// `vault/fill`'s answer, in the order asked.
+@derive(std.Json, shape.Serde)
+pub struct Fills {
+    pub secrets: Vec<Filled>,
+}
+
+/// `vault/names`' answer: what each agent asked about may use (`Usable`),
+/// and the catalog's `own` providers its person holds a key for. A tuple
+/// on the wire.
+@derive(Default, shape.Serde)
+@shape.Serde(list: true)
+pub struct Names { pub v0: Vec<Usable>, pub v1: Vec<str> }
+
+impl std.Json for Names {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.put_list([js.raw_of(x.v0), js.raw_of(x.v1)], mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Names.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let l = js.elements(bytes, mut at, depth, 2)?
+        Names { v0: l.nth(0)?, v1: l.nth(1)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Names")
+    }
+}
+
+/// An own key, as its person gives one (`PUT …/key`'s body, passed on as
+/// it came) or a sign-in's exchange made it.
+@derive(std.Json, shape.Serde)
+pub struct OwnPut {
+    pub key: str,
+}
+
+/// `PUT …/key`'s answer: the own key's provider and its state, `set` or
+/// `not_set`.
+@derive(std.Json, shape.Serde)
+pub struct OwnSet {
+    pub provider: str,
+    pub state: fragment.proto.computer.ProviderState,
+}
+
+/// An own key a computer kept before the move, handed over (M16): its
+/// provider, the key, and when its person set it. A tuple on the wire.
+@derive(shape.Serde)
+@shape.Serde(list: true)
+pub struct Handed { pub v0: str, pub v1: str, pub v2: i64 }
+
+impl std.Json for Handed {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.put_list([js.raw_of(x.v0), js.raw_of(x.v1), js.raw_of(x.v2)], mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Handed.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let l = js.elements(bytes, mut at, depth, 3)?
+        Handed { v0: l.nth(0)?, v1: l.nth(1)?, v2: l.nth(2)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Handed")
+    }
+}
+
+/// `vault/sign-in`'s answer: a sign-in's nonce (its round trip's state)
+/// and its verifier's S256 challenge. A tuple on the wire.
+@derive(shape.Serde)
+@shape.Serde(list: true)
+pub struct Begun { pub v0: str, pub v1: str }
+
+impl std.Json for Begun {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.put_list([js.raw_of(x.v0), js.raw_of(x.v1)], mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Begun.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let l = js.elements(bytes, mut at, depth, 2)?
+        Begun { v0: l.nth(0)?, v1: l.nth(1)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Begun")
+    }
+}
+
+/// The secrets each of `agents` (fragments of `person`'s, each with the
+/// identity it acts as) may use, toward which hosts, one `Usable` each:
+/// what a computer's view lists and its egress catches; and the own keys
+/// `person` holds (none asked: those alone).
+pub fn names(env: worker.Env, person: str, agents: [(str, str)]) -> Names needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.routed.ask_object(env, "VAULT", person, "vault/names", NamesAsk { agents: agents.to_vec() })?
+}
+
+/// `person`'s own keys for `providers` (a catalog's `own` rows), each
+/// opened or none, in the order asked: for their agent's request their
+/// computer is swapping, never anyone else.
+pub fn own_keys(env: worker.Env, person: str, providers: [str]) -> Vec<Option<str>> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.routed.ask_object(env, "VAULT", person, "vault/own-keys", providers.to_vec())?
+}
+
+/// Sets `person`'s own key for `provider` from `put` (an `OwnPut`), or
+/// removes it (none): the Vault checks `provider` is an own key's and the
+/// key one the swap may send. Its answer, `{provider, state}`, as it wrote
+/// it.
+pub fn own_put<J: shape.Serde>(env: worker.Env, person: str, provider: str, put: J) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.routed.ask_bytes(env, "VAULT", person, op_path("own", provider)?, put)?
+}
+
+/// The own keys `person`'s computer kept before the move, handed to their
+/// Vault (M16): the providers it took, each where its person had set or
+/// removed none since.
+pub fn hand_over(env: worker.Env, person: str, keys: [Handed]) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.routed.ask_object(env, "VAULT", person, "vault/own-handover", keys.to_vec())?
+}
+
+/// A sign-in to `provider`'s own key, begun in `person`'s Vault: its nonce
+/// and challenge.
+pub fn sign_in(env: worker.Env, person: str, provider: str) -> Begun needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.routed.ask_object(env, "VAULT", person, op_path("sign-in", provider)?, fragment.cell.error.Nothing {})?
+}
+
+/// Every own-key sign-in under way in `person`'s Vault put past its time
+/// (a test fleet's lever, through their computer's): how many.
+pub fn expire_sign_ins(env: worker.Env, person: str) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.routed.ask_object(env, "VAULT", person, "vault/expire-sign-ins", fragment.cell.error.Nothing {})?
+}
+
+/// `person`'s Vault wiped as a release from before asks wipes it (a test
+/// fleet's lever, through their computer's: a rollback's wipe): its tables
+/// made again, its asks left. How many it left.
+pub fn wipe_as_before(env: worker.Env, person: str) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.routed.ask_object(env, "VAULT", person, "vault/wipe-as-before", fragment.cell.error.Nothing {})?
+}
+
+/// An own-key sign-in coming back to the browser that began it, for its
+/// person, whose Vault began it. It is a finished round trip, so only `of`
+/// makes one, from its `Bound`: its fields are private.
+pub struct SignedIn {
+    pub person: str,
+    pub provider: str,
+    pub nonce: str,
+}
+
+/// The own-key sign-in `bound` finishes, for `person`, to `provider` (a
+/// catalog's): asked of the person's own Vault, never one a URL names.
+pub fn SignedIn.of(bound: fragment.cell.auth.Bound, person: fragment.proto.Identity, provider: str) -> SignedIn {
+    assert bound.trip() == fragment.core.roundtrip.Trip.OwnKey // an own key's callback finishes an own key's sign-in
+    assert person.kind == fragment.proto.IdentityKind.Person // an own key's sign-in is a person's
+    SignedIn { person: person.id.clone(), provider: "$provider", nonce: "${bound.state()}" }
+}
+
+/// The person whose sign-in it is.
+pub fn SignedIn.person(me: SignedIn) -> str {
+    me.person.clone()
+}
+
+/// The sign-in `signed` finishes, taken from its person's Vault (once, and
+/// gone whatever comes of it): its verifier. One the Vault holds none of
+/// was begun before the move, and is taken from their computer
+/// (docs/technical-debt-ledger.md, "A computer keeps its owner's own keys
+/// from before the move").
+pub fn signed_in(env: worker.Env, signed: SignedIn) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let path = op_path("signed-in", signed.provider)?
+    let asked: Result<str, fragment.cell.error.CellError> = try fragment.cell.routed.ask_object<str, str>(env, "VAULT", signed.person, path, signed.nonce)
+    let verifier = match asked {
+        .Err(e) if e.code == fragment.proto.ErrorCode.NotFound => {
+            let computer = fragment.core.computer.which.default_computer_of(signed.person)
+            fragment.cell.computer.signed_in(env, computer, signed.provider, signed.nonce)?
+        }
+        asked => asked?,
+    }
+    if !fragment.core.own_signin.valid_token(verifier) {
+        fail fragment.cell.error.CellError.host("a sign-in was kept with no verifier")
+    }
+    verifier
+}
+
+/// The secret `person` bound to their app `app` (its life `life`) under
+/// `key`, its name in the app's code, for that app's fetch to `host`: a
+/// value toward one of its hosts, or why not (none bound to this life:
+/// `not_connected`).
+pub fn lent(env: worker.Env, person: str, app: str, life: str, key: str, host: str) -> Lent needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.routed.ask_object(env, "VAULT", person, "vault/lent", LendAsk { v0: "$app", v1: "$life", v2: "$key", v3: "$host" })?
+}
+
+/// A life of `person`'s fragment `name` ended (`life`, its key): their
+/// Vault's grants to the name from before lives were kept are that life's
+/// from now (`VaultCell::ended`), so the name made again binds none.
+pub fn ended(env: worker.Env, person: str, name: str, life: str) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.routed.ask_object(env, "VAULT", person, "vault/ended", Ended { v0: "$name", v1: "$life" })?
+}
+
+/// `person`'s Vault binds each grant it keeps from before lives were kept
+/// to the life holding its name now (`VaultCell::bind_all`): what the
+/// registry asks of every person's Vault once (registry/object/vaults.rs). How
+/// many secrets it bound.
+pub fn bind_all(env: worker.Env, person: str) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.routed.ask_object(env, "VAULT", person, "vault/bind", fragment.cell.error.Nothing {})?
+}
+
+/// `ask`'s secrets in `person`'s Vault, each filled for its request, or
+/// the refusal of the first that may not be.
+pub fn fill(env: worker.Env, person: str, ask: FillAsk) -> Vec<Filled> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let filled: Fills = fragment.cell.routed.ask_object(env, "VAULT", person, "vault/fill", ask)?
+    filled.secrets
+}
+
+/// `vault/<op>[/<name>]` on `person`'s Vault, `body` its JSON: its answer,
+/// as it wrote it.
+pub fn ask(env: worker.Env, person: str, op: str, body: Option<str>) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    fragment.cell.routed.object_answer(env, "VAULT", person, op, body.clone() ?? "null")?
+}
+
+/// A body that is one JSON value, as it came (`Box<RawValue>`): passed on
+/// unread, and never said in an error.
+priv fn raw_body(bytes: [u8]) -> str fails { fragment.cell.error.CellError } {
+    let _ = shape.decode_bytes<std.json.Value>(bytes) catch { e => fail fragment.cell.error.CellError.invalid("body: ${js.says(e)}") }
+    let text = std.text.from_utf8(bytes.to_vec()) catch { _ => fail fragment.cell.error.CellError.invalid("body: it is not text") }
+    text.trim().clone()
+}
+
+/// `vault/<op>/<name>`, `name` a secret's name's form
+/// (`fragment_core::vault::name_form`), refused (400) before any route is
+/// built: a caller's name never carries a dot segment, separator or escape
+/// that would choose another op (`../delete/…`).
+pub fn op_path(op: str, name: str) -> str fails { fragment.cell.error.CellError } {
+    fragment.core.vault.name_form(name) catch { e => fail fragment.cell.error.CellError.invalid("$e") }
+    "vault/$op/$name"
+}
+
+/// Puts `put` (a `PutSecret`'s JSON) into `person`'s Vault under `name`,
+/// sealed there, under the rules of the person's own `PUT
+/// /api/vault/{name}`; set again, it is replaced whole (with no value, all
+/// but its value). The seam for the
+/// platform's own code (FIN-463's hand-off): its answer is the `Secret`
+/// set, as JSON, never its value.
+pub fn put(env: worker.Env, person: str, name: str, move put: str) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    ask(env, person, op_path("put", name)?, .Some(put))?
+}
+
+/// `vault/handoff/<name>`'s body: the hand-off's receipt (`<old> <kind>`)
+/// and its secret. A tuple on the wire.
+@derive(shape.Serde)
+@shape.Serde(list: true)
+pub struct HandOff { pub v0: str, pub v1: fragment.proto.vault.PutSecret }
+
+impl std.Json for HandOff {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.put_list([js.raw_of(x.v0), js.raw_of(x.v1)], mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        HandOff.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let l = js.elements(bytes, mut at, depth, 2)?
+        HandOff { v0: l.nth(0)?, v1: l.nth(1)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("HandOff")
+    }
+}
+
+/// Puts `put` into `person`'s Vault under `name` for an old agent's
+/// hand-off (FIN-463 F11), once for `receipt`: its receipt kept in the
+/// turn that puts it, so the same hand-off again (a retry, or a call
+/// beside it) puts nothing, even once its person removed or set that
+/// secret since. It never takes the name of a secret bound to
+/// another agent (409).
+pub fn hand_off(env: worker.Env, person: str, name: str, receipt: str, put: fragment.proto.vault.PutSecret) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let answer = fragment.cell.routed.ask_bytes(env, "VAULT", person, op_path("handoff", name)?, HandOff { v0: receipt.clone(), v1: put.clone() })?
+    changed(env, person)
+    answer
+}
+
+/// Removes `name` from `person`'s Vault: its answer, a `SecretRemoved`.
+pub fn delete(env: worker.Env, person: str, name: str, held: Option<str>) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let body = shape.text(held)
+    fragment.cell.routed.object_answer(env, "VAULT", person, op_path("delete", name)?, body)?
+}
+
+/// `/api/vault[/{name}]`, signed by `signed`: the person's own, never an
+/// agent's (their agents use its secrets, never set or list them). The
+/// router finds their Vault, hands it the body as it came, and passes its
+/// answer on.
+pub fn route(env: worker.Env, url: std.url.Url, signed: fragment.cell.routed.Signed, method: worker.Method, rest: [str], body: [u8]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // an ask's routes are a POST, or under an id: `PUT` and `DELETE
+    // /api/vault/asks` stay a secret named `asks`'
+    if seq.first(rest) == .Some("asks") && (method == worker.Method.Post || rest.len() > 1) {
+        return asks(env, signed, method, rest[1..], body)?
+    }
+    if signed.identity.kind != fragment.proto.IdentityKind.Person {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "a vault is its person's alone: their agents use its secrets, and never set, list or remove one")
+    }
+    let person = signed.identity.id
+    let answer = match (method, routes.of(rest)) {
+        (.Get, .End) => return fragment.cell.json_response.json_bytes(ask(env, person, "vault/list", .None)?)?,
+        (.Put, .At(name, .End)) => {
+            let raw: str = raw_body(body)?
+            put(env, person, name, raw)?
+        }
+        (.Delete, .At(name, .End)) => {
+            let held = seq.find(forms.of_url(url), { pair => pair.0 == "held" }).map({ move pair => pair.1 })
+            delete(env, person, name, held)?
+        }
+        (.Put, .At(name, .At("apps", .At(app, .End)))) => {
+            // of its form before any route is built (`op_path`)
+            if !fragment.proto.valid_fragment_name(app) {
+                fail fragment.cell.error.CellError.invalid("${base.quoted(base.first_chars(app, 64))} is not an app's fragment name (label--suffix)")
+            }
+            let raw: str = raw_body(body)?
+            ask(env, person, "${op_path("lend", name)?}/$app", .Some(raw))?
+        }
+        (m, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $m /api/vault/${std.text.join(rest.to_vec(), "/")}"),
+    }
+    // set or removed: a waiting ask's card may change with it (Save, or
+    // Decline alone), and what its agents may use
+    changed(env, person)
+    fragment.cell.json_response.json_bytes(answer)?
+}
+
+/// What an ask carries into its person's Vault: the agent fragment that
+/// asked, what its card calls it (its title, else its label), its
+/// picture, the ask, and the life it asked as (its identity: what an
+/// answer grants, FIN-678). A tuple on the wire.
+@derive(shape.Serde)
+@shape.Serde(list: true)
+pub struct Asked { pub v0: str, pub v1: str, pub v2: Option<str>, pub v3: fragment.proto.vault.AskSecret, pub v4: str }
+
+impl std.Json for Asked {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        js.put_list([js.raw_of(x.v0), js.raw_of(x.v1), js.raw_of(x.v2), js.raw_of(x.v3), js.raw_of(x.v4)], mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Asked.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let l = js.elements(bytes, mut at, depth, 5)?
+        Asked { v0: l.nth(0)?, v1: l.nth(1)?, v2: l.nth(2)?, v3: l.nth(3)?, v4: l.nth(4)? }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("Asked")
+    }
+}
+
+/// An ask's id: 32 lower-case hex, refused (404) before any route is
+/// built from it.
+pub fn ask_id(id: str) -> str fails { fragment.cell.error.CellError } {
+    match fragment.core.vault.ask_id_ok(id) {
+        true => id.clone(),
+        false => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "${base.quoted(id)} is no ask"),
+    }
+}
+
+/// Who an agent's ask is: the agent `signed` is, its owner, its fragment,
+/// and (`named`: as its card shows it) its title, else its label, and its
+/// picture. Its reads of an ask name none (it polls).
+pub fn asker(env: worker.Env, signed: fragment.cell.routed.Signed, named: bool) -> (str, str, str, Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if signed.identity.kind != fragment.proto.IdentityKind.Agent {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "an ask is an agent's, of its person: you set your own secrets (PUT /api/vault/{secret})")
+    }
+    let id = signed.identity.id
+    let owner = (signed.identity.owner.clone() ?? fail fragment.cell.error.CellError.host("agent $id has no owner"))
+    let profiles = fragment.cell.ask_registry<fragment.cell.registry.calls.ProfilesAnswer, fragment.cell.registry.calls.Profiles>(env, fragment.cell.registry.calls.Profiles { ids: ["$id"], emails_of: [] })?.profiles
+    if named {
+        fragment.cell.share.name_agents(env, mut profiles)
+    }
+    let p = profiles.remove(id)
+    let frag = (p.clone().and_then({ move p => p.fragment }) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "$id is no agent made from an agent fragment: only such an agent asks its person for a secret"))
+    let label = base.split_once(frag, "--").map_or(frag.clone(), { move cut => cut.0 })
+    let title = (p.clone().and_then({ move p => base.either(p.title, p.name) }) ?? label)
+    (owner, frag, title, p.and_then({ move p => p.picture }))
+}
+
+/// What `person`'s agents may use changed (a secret set, removed, lent or
+/// granted): their open pages are told (`tell`), and each of their
+/// computers' guests, whose view lists each agent's secrets
+/// (`computer::each_view_changed`).
+pub fn changed(env: worker.Env, person: str) needs { worker.Host } {
+    tell(env, person)
+    fragment.cell.computer.each_view_changed(env, person, "vault")
+}
+
+/// Tells `person`'s open pages that what they are told changed (an ask
+/// made or ended): logged, never failed; a page that missed it reads its
+/// notices again as it reconnects.
+pub fn tell(env: worker.Env, person: str) needs { worker.Host } {
+    if (try fragment.cell.principal.ask<fragment.cell.error.Nothing, fragment.cell.principal.calls.Changed>(env, person, fragment.cell.principal.calls.Changed {})) is .Err(e) {
+        worker.console_error(shape.text(js.obj([("vault", js.text("told")), ("error", shape.of(e.code))])))
+    }
+}
+
+/// `/api/vault/asks[/{id}[/decline]]`: an agent asks its person (`POST`)
+/// and reads how its ask stands (`GET {id}`); its person answers (`POST
+/// {id}`, their paste) or declines (`POST {id}/decline`) from the
+/// card the platform draws. Each answer is a `SecretAsk`, never a value.
+pub fn asks(env: worker.Env, signed: fragment.cell.routed.Signed, method: worker.Method, rest: [str], body: [u8]) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let answer = match (method, routes.of(rest)) {
+        (.Post, .End) => {
+            let (owner, frag, title, picture) = asker(env, signed, true)?
+            let ask: fragment.proto.vault.AskSecret = fragment.cell.json_body<fragment.proto.vault.AskSecret>(body)?
+            // its life too, its identity as it asks: what an answer grants (FIN-678)
+            let body = shape.text(Asked { v0: frag, v1: title, v2: picture, v3: ask, v4: signed.identity.id.clone() })
+            let made = fragment.cell.routed.object_answer(env, "VAULT", owner, "vault/ask", body)?
+            tell(env, owner)
+            made
+        }
+        (.Get, .At(id, .End)) => {
+            let (owner, frag, _, _) = asker(env, signed, false)?
+            let body = shape.text(frag)
+            fragment.cell.routed.object_answer(env, "VAULT", owner, "vault/asked/${ask_id(id)?}", body)?
+        }
+        (.Post, .At(id, verb)) if verb is .End | .At("decline", .End) => {
+            if signed.identity.kind != fragment.proto.IdentityKind.Person {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "only the person asked answers an ask, from the platform's own page: never an agent")
+            }
+            let person = signed.identity.id
+            let id = ask_id(id)?
+            let ended = match verb is .End {
+                true => {
+                    let raw: str = raw_body(body)?
+                    ask(env, person, "vault/answer/$id", .Some(raw))?
+                }
+                false => ask(env, person, "vault/decline/$id", .None)?,
+            }
+            changed(env, person)
+            ended
+        }
+        (m, _) => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $m /api/vault/asks/${std.text.join(rest.to_vec(), "/")}"),
+    }
+    fragment.cell.json_response.json_bytes(answer)?
+}
+
+/// `GET /api/notices`, the Vault's part (`notices::route`): `person`'s
+/// asks still waiting, each a card with its field, or, for a client that
+/// draws none (`fields` false), its link (`rules::linked`). Its bytes, a
+/// `NoticeList`.
+pub fn notices(env: worker.Env, person: str, fields: bool) -> Vec<u8> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    ask(env, person, if fields { "vault/notices" } else { "vault/notices/linked" }, .None)?
+}
+
+// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
+pub struct VaultCell {
+    pub state: worker.State,
+    pub env: worker.Env,
+    pub cfg: fragment.cell.config.Config,
+    pub schema: fragment.cell.schema.Schema,
+    pub wiped: worker.RefCell<bool>,
+    /// Its state as JavaScript has it, for what workers-rs binds no way to
+    /// (`storage.kv`: its asks, and its held connections).
+    pub raw: worker.JsValue,
+    /// The held connections a refresh or a disconnect is under way for, and
+    /// those whose last refresh failed (held.rs).
+    pub refreshing: fragment.cell.vault.held.Refreshing,
+}
+
+/// An ask as its person's Vault keeps it: the key `ask:<id>` of the
+/// Vault's key-value storage (`js::kv_*`), not a table's row. So the
+/// Vault's schema has no step for asks, and a release from before them,
+/// which never reads these keys, still serves the Vault after a rollback
+/// (docs/secrets.md, "An agent asks"). At most `rules::ASKS_KEPT_MAX`.
+/// Whether it asks to replace a kept secret (FIN-1144) is kept beside the
+/// ask, never in it (`AskSecret::replace` written false, so not at all): a
+/// release from before reads every field it knows and passes this one by,
+/// where the ask's own type refuses a field it doesn't know.
+@derive(shape.Serde)
+pub struct KeptAsk {
+    pub ask: Asked,
+    pub at: i64,
+    pub expires: i64,
+    pub state: fragment.proto.vault.AskState,
+    @shape.Serde(default: true, omit_empty: true)
+    pub replace: bool,
+}
+
+impl std.Json for KeptAsk {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let o = js.Out.new()
+        o.field("ask", x.ask)
+        o.field("at", x.at)
+        o.field("expires", x.expires)
+        o.field("state", x.state)
+        o.field_if(x.replace, "replace", x.replace)
+        o.put(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        KeptAsk.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let f = js.fields(bytes, mut at, depth)?
+        let x = KeptAsk {
+            ask: f.need("ask")?,
+            at: f.need("at")?,
+            expires: f.need("expires")?,
+            state: f.need("state")?,
+            replace: f.or("replace", std.Default.default())?,
+        }
+        x
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail js.missing("KeptAsk")
+    }
+}
+
+/// The prefix of each kept ask's key.
+pub const ASK_KEY: str = "ask:"
+
+pub fn VaultCell.new(state: worker.State, env: worker.Env) -> VaultCell needs { worker.Host } {
+    let raw = state.raw()
+    let sql = state.storage().sql()
+    let schema = fragment.cell.schema.Schema.start(raw, sql.clone(), fragment.core.migrate.VAULT, "${state.id()}")
+    let wiped = schema.wiped(sql)
+    let cfg = fragment.cell.config.Config.from_env(env)
+    VaultCell { state, env, cfg, schema, wiped: worker.RefCell.new(wiped), raw, refreshing: fragment.cell.vault.held.Refreshing.new() }
+}
+
+pub fn VaultCell.fetch(me: VaultCell, req: worker.Request) -> worker.Response needs { worker.Host } fails { base.Oops } {
+    if fragment.cell.routed.refused(req, me.cfg.deploy_id)? is .Some(refused) {
+        return refused
+    }
+    if fragment.cell.routed.probed(req, me.schema)? is .Some(probed) {
+        return probed
+    }
+    match (try me.route(req)) {
+        .Ok(answer) => answer,
+        .Err(e) => e.response()?,
+    }
+}
+
+pub fn VaultCell.sql(me: VaultCell) -> worker.SqlStorage needs { worker.Host } {
+    me.state.storage().sql()
+}
+
+pub fn VaultCell.rows(me: VaultCell, query: str, move binds: Vec<worker.SqlStorageValue>) -> Vec<std.json.Value> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let cursor = me.sql().exec(query, binds) catch { e => fail e.cell() }
+    cursor.to_array<std.json.Value>() catch { e => fail e.cell() }
+}
+
+pub fn VaultCell.scope(me: VaultCell) -> str needs { worker.Host } {
+    fragment.cell.keys.scope(SEAL_CLASS, me.state)
+}
+
+/// `route`'s: a call's body, read as its type.
+priv fn sent<T: shape.Serde>(req: worker.Request) -> T needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let bytes = req.bytes() catch { e => fail e.cell() }
+    fragment.cell.json_body<T>(bytes)?
+}
+
+pub fn VaultCell.route(me: VaultCell, req: worker.Request) -> worker.Response needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let path = req.path()
+    // a release from before asks, rolled back to, wipes the tables
+    // alone and leaves the asks kept beside them: a wiped Vault deletes
+    // any it still keeps, before anything reads it
+    if me.wiped.get() {
+        me.forget_asks()?
+        me.forget_held()?
+    }
+    // a wipe ends a vault that refuses its schema too
+    if (try path.strip_prefix("/wipe/")).ok() is .Some(route) {
+        // only a wipe's orchestrator sets the header (routed.rs `marker`)
+        if (req.headers().get(fragment.cell.wipe.WIPE_HEADER) catch { e => fail e.cell() }).is_none() {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route /wipe/$route")
+        }
+        // the grants its wipe set aside, for its connections step to
+        // revoke and delete (held.rs `wiped`)
+        if (try route.strip_prefix("held/")).ok() is .Some(rest) {
+            let rest: Vec<str> = rest.split("/")
+            let sent = req.bytes() catch { e => fail e.cell() }
+            let answer = me.wiped(rest, sent)?
+            return worker.Response.from_bytes(std.bytes.of_str(answer)) catch { e => fail e.cell() }
+        }
+        let answer = me.wipe(route)?
+        return worker.Response.from_bytes(std.bytes.of_str(answer)) catch { e => fail e.cell() }
+    }
+    if (req.headers().get(VAULT_HEADER) catch { e => fail e.cell() }).is_none() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $path")
+    }
+    me.schema.ready()?
+    let answer = match routes.of(base.cut_start(path, "/").split("/")) {
+        .At("vault", .At("held", rest_segs)) => {
+            let sent = req.bytes() catch { e => fail e.cell() }
+            me.held(rest_segs.list(), sent)?
+        }
+        .At("vault", .At("put", .At(name, .End))) => me.put(name, sent<fragment.proto.vault.PutSecret>(req)?, .None, .None, .None)?,
+        .At("vault", .At("handoff", .At(name, .End))) => {
+            let HandOff { v0: receipt, v1: put } = sent<HandOff>(req)?
+            me.put(name, put, .Some(receipt), .None, .None)?
+        }
+        .At("vault", .At("list", .End)) => me.list()?,
+        .At("vault", .At("delete", .At(name, .End))) => me.delete(name, sent<Option<str>>(req)?)?,
+        .At("vault", .At("names", .End)) => me.names(sent<NamesAsk>(req)?)?,
+        .At("vault", .At("ask", .End)) => me.ask(sent<Asked>(req)?)?,
+        .At("vault", .At("asked", .At(id, .End))) => me.asked(id, sent<str>(req)?)?,
+        .At("vault", .At("answer", .At(id, .End))) => me.answer(id, sent<fragment.proto.vault.AnswerAsk>(req)?)?,
+        .At("vault", .At("decline", .At(id, .End))) => me.decline(id)?,
+        .At("vault", .At("notices", .End)) => me.notices(true)?,
+        .At("vault", .At("notices", .At("linked", .End))) => me.notices(false)?,
+        .At("vault", .At("fill", .End)) => me.fill(sent<FillAsk>(req)?)?,
+        .At("vault", .At("lent", .End)) => me.lent(sent<LendAsk>(req)?)?,
+        .At("vault", .At("lend", .At(name, .At(app, .End)))) => me.lend(name, app, sent<fragment.proto.vault.LendSecret>(req)?)?,
+        .At("vault", .At("ended", .End)) => me.ended(sent<Ended>(req)?)?,
+        .At("vault", .At("bind", .End)) => me.bind_all()?,
+        .At("vault", .At("own", .At(provider, .End))) => me.own_put(provider, sent<Option<OwnPut>>(req)?)?,
+        .At("vault", .At("own-keys", .End)) => me.own_keys(sent<Vec<str>>(req)?)?,
+        .At("vault", .At("own-handover", .End)) => me.hand_over(sent<Vec<Handed>>(req)?)?,
+        .At("vault", .At("sign-in", .At(provider, .End))) => me.sign_in(provider)?,
+        .At("vault", .At("signed-in", .At(provider, .End))) => me.signed_in(provider, sent<str>(req)?)?,
+        .At("vault", .At("wipe-as-before", .End)) if me.cfg.test_hooks => {
+            // as a release from before asks wipes: the tables alone
+            me.wipe_tables()?
+            "${fragment.cell.js.kv_list(me.raw, ASK_KEY)?.len()}"
+        }
+        .At("vault", .At("as-before-lives", .End)) if me.cfg.test_hooks => {
+            // as a release before lives were kept set them: every
+            // grant naming no life (`Secret::lives` empty)
+            let made = 0u64
+            for row in me.rows("SELECT name, secret FROM secrets ORDER BY name", [])? {
+                let secret = stored<fragment.proto.vault.Secret>(row)?
+                secret.lives = fragment.proto.vault.Lives.default()
+                let text = shape.text(secret)
+                me.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", [text.bound(), (js.at(row, "name").as_str() ?? std.Default.default()).bound()]) catch { e => fail e.cell() }
+                made += 1
+            }
+            "$made"
+        }
+        .At("vault", .At("expire-sign-ins", .End)) if me.cfg.test_hooks => {
+            // as ten minutes would leave them: each row stays, refused by its expiry
+            me.sql().exec("UPDATE own_signins SET expires_at = ?", [.Integer(fragment.cell.js.now_ms())]) catch { e => fail e.cell() }
+            "${me.count("SELECT COUNT(*) AS n FROM own_signins")?}"
+        }
+        _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no route $path"),
+    }
+    worker.Response.from_bytes(std.bytes.of_str(answer)) catch { e => fail e.cell() }
+}
+
+/// What an answer to an ask checks again in the turn that writes (Rust's
+/// closure `still`): the ask `id` waits yet, and the secret `name` is at
+/// `revision`.
+pub struct Still {
+    pub id: str,
+    pub name: str,
+    pub revision: str,
+}
+
+/// Whether `receipt`'s hand-off was put already.
+priv fn VaultCell.received(me: VaultCell, receipt: str) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    !me.rows("SELECT key FROM receipts WHERE key = ?", [receipt.bound()])?.is_empty()
+}
+
+/// The `Secret` kept under `name`, if one is.
+priv fn VaultCell.secret_named(me: VaultCell, name: str) -> Option<fragment.proto.vault.Secret> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.rows("SELECT secret FROM secrets WHERE name = ?", [name.bound()])?.get_view(0) {
+        .Some(row) => .Some(stored<fragment.proto.vault.Secret>(row)?),
+        .None => .None,
+    }
+}
+
+/// `put` checked, sealed and kept under `name`: its `Secret` as JSON;
+/// with no value, `place`. With `put.held`, only onto the secret as its
+/// writer read it (a new one, for `none`): one changed since is refused
+/// (409), nothing written, checked before sealing and again in the turn
+/// that writes. A hand-off's (`receipt`) is put once, its receipt kept
+/// in the same turn (two writes with no wait between, which the object
+/// commits together); again, it puts nothing and answers `{}`. Nor does
+/// it take the name of a secret bound to other agents.
+/// The lives it grants: `lives_granted`.
+pub fn VaultCell.put(me: VaultCell, name: str, put: fragment.proto.vault.PutSecret, receipt: Option<str>, still: Option<Still>, given: Option<fragment.proto.vault.Lives>) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.wiped.get() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "this person was wiped: their vault keeps nothing")
+    }
+    if receipt is .Some(r) {
+        if me.received(r)? {
+            return "{}"
+        }
+    }
+    me.still_held(name, put.held)?
+    if put.connection.is_some() {
+        if receipt.is_some() {
+            fail fragment.cell.error.CellError.invalid("a hand-off carries a value, not a connected account")
+        }
+        return me.put_connection(name, put)?
+    }
+    let .Some(value) = put.value else {
+        if receipt.is_some() {
+            fail fragment.cell.error.CellError.invalid("a hand-off carries its value")
+        }
+        return me.place(name, put, still, given)?
+    }
+    // as the rules check it and it is kept: its ends' whitespace trimmed
+    let value = fragment.core.vault.trimmed(value)
+    // check against any kept entry so a saved secret and a connected account
+    // entry never silently switch kinds without removing first
+    let kept = me.secret_named(name)?
+    let checked = fragment.core.vault.check(name, put, kept, me.cfg.providers, me.cfg.egress_local) catch { e => fail fragment.cell.error.CellError.invalid("$e") }
+    if checked.placing == fragment.core.vault.Placing.Nip98 && fragment.nip98.Keys.from_secret_hex(value).is_none() {
+        fail fragment.cell.error.CellError.invalid("a secret's value: ${fragment.core.vault.NOSTR_KEY}")
+    }
+    // the lives it grants, and its seal, first (each may yield): the
+    // checks and the write below share one turn, and a wipe that ended
+    // meanwhile stops it
+    let lives = me.lives_granted(kept, checked, put, given)?
+    let sealed = fragment.cell.keys.seal(me.env, me.scope(), base.bytes(value))?
+    if me.wiped.get() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "this person was wiped: their vault keeps nothing")
+    }
+    // what its caller read before the wait, read again in the turn that writes
+    me.still_held(name, put.held)?
+    if still is .Some(still) {
+        me.card_still(still)?
+    }
+    let existing = me.rows("SELECT secret FROM secrets WHERE name = ?", [name.bound()])?
+    if existing.get_view(0) is .Some(row) {
+        let held_now: fragment.proto.vault.Secret = stored(row)?
+        if held_now.connection.is_some() {
+            fail fragment.cell.error.CellError.invalid("a secret's connection: $name lends a connected account: remove it first to save a secret under this name")
+        }
+    }
+    if receipt is .Some(r) {
+        // a hand-off beside this one put it while this one sealed
+        if me.received(r)? {
+            return "{}"
+        }
+        if existing.get_view(0) is .Some(row) {
+            let held: Bound = stored(row)?
+            if held.agents != checked.agents {
+                fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "$name is a secret of other agents' here: a hand-off never takes its place")
+            }
+        }
+    }
+    if existing.is_empty() {
+        me.room_for_one_more()?
+    }
+    me.room(name, checked.hosts)?
+    me.binds_alone(name, checked.apps)?
+    let secret = fragment.proto.vault.Secret { name: "$name", hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, connection: .None, lives, set_at: fragment.cell.js.now_ms(), revision: .None }
+    let text = shape.text(secret)
+    me.sql().exec("INSERT INTO secrets (name, sealed, secret) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET sealed = excluded.sealed, secret = excluded.secret", [name.bound(), sealed.bound(), text.bound()]) catch { e => fail e.cell() }
+    if receipt is .Some(r) {
+        me.sql().exec("INSERT INTO receipts (key, at) VALUES (?, ?)", [r.bound(), .Integer(fragment.cell.js.now_ms())]) catch { e => fail e.cell() }
+    }
+    answered(sealed, text)?
+}
+
+/// With `read`, verifies `name` still holds that revision (`"none"` for
+/// none), or refuses (409) so nothing is written over a change since.
+pub fn VaultCell.still_held(me: VaultCell, name: str, read: Option<str>) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(read) = read else { return }
+    match me.held_at(name)?.1 == read {
+        true => {},
+        false if read == "none" => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "you already keep $name: open it to change it"),
+        false => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "$name changed since you read it: look at it again"),
+    }
+}
+
+/// `place`'s: the secret held under `name`, `put` checked against it, and
+/// its seal.
+priv fn VaultCell.placed(me: VaultCell, name: str, put: fragment.proto.vault.PutSecret) -> (fragment.proto.vault.Secret, fragment.core.vault.Checked, str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT sealed, secret FROM secrets WHERE name = ?", [name.bound()])?
+    let held: Option<fragment.proto.vault.Secret> = match rows.get_view(0) {
+        .Some(row) => .Some(stored<fragment.proto.vault.Secret>(row)?),
+        .None => .None,
+    }
+    let sealed = rows.get_view(0).map_or("", { move r => js.at(r, "sealed").as_str() ?? "" })
+    let checked = fragment.core.vault.check(name, put, held, me.cfg.providers, me.cfg.egress_local) catch { e => fail fragment.cell.error.CellError.invalid("$e") }
+    ((held ?? fail fragment.cell.error.CellError.host("the rules kept a value for a secret not held")), checked, sealed)
+}
+
+/// `name`, set again with no value: the value held kept as it is, never
+/// opened (its seal untouched), and only where it goes set, its `setAt`
+/// its value's own, granted to the lives its agents and apps hold now.
+/// Checked once to name them, and again in one turn with its write,
+/// after their lives are read: nothing yields between that read and
+/// write, so nothing is put or removed between them. One not held is
+/// refused, never made. What its caller read before the wait is read
+/// again in the turn that writes: the revision it names (`held`), and
+/// `still` (an ask's Allow: `answer`). The lives it grants:
+/// `lives_granted`.
+pub fn VaultCell.place(me: VaultCell, name: str, put: fragment.proto.vault.PutSecret, still: Option<Still>, given: Option<fragment.proto.vault.Lives>) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let lives = {
+        let (held, checked, _) = me.placed(name, put)?
+        me.lives_granted(.Some(held), checked, put, given)?
+    }
+    me.still_held(name, put.held)?
+    if still is .Some(still) {
+        me.card_still(still)?
+    }
+    let (held, checked, sealed) = me.placed(name, put)?
+    me.room(name, checked.hosts)?
+    me.binds_alone(name, checked.apps)?
+    let secret = fragment.proto.vault.Secret { name: "$name", hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, connection: .None, lives, set_at: held.set_at, revision: .None }
+    let text = shape.text(secret)
+    me.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", [text.bound(), name.bound()]) catch { e => fail e.cell() }
+    answered(sealed, text)?
+}
+
+/// `put_connection`'s: the secret held under `name`, if one is, and `put`
+/// checked against it.
+priv fn VaultCell.connected(me: VaultCell, name: str, put: fragment.proto.vault.PutSecret) -> (Option<fragment.proto.vault.Secret>, fragment.core.vault.Checked) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let held = me.secret_named(name)?
+    let checked = fragment.core.vault.check(name, put, held, me.cfg.providers, me.cfg.egress_local) catch { e => fail fragment.cell.error.CellError.invalid("$e") }
+    (held, checked)
+}
+
+/// `put` of a connected account lent to apps (`PutSecret::connection`):
+/// kept with no value (`sealed` empty) and no token, its provider's
+/// catalog row where it goes (`lent`). As `place`: checked once to name
+/// its apps, and again in one turn with its write, after their lives are
+/// read; its `setAt` the first lend's.
+pub fn VaultCell.put_connection(me: VaultCell, name: str, put: fragment.proto.vault.PutSecret) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let lives = {
+        let (held, checked) = me.connected(name, put)?
+        me.lives_granted(held, checked, put, .None)?
+    }
+    if me.wiped.get() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "this person was wiped: their vault keeps nothing")
+    }
+    me.still_held(name, put.held)?
+    let (held, checked) = me.connected(name, put)?
+    if held.is_none() {
+        me.room_for_one_more()?
+    }
+    me.binds_alone(name, checked.apps)?
+    let set_at = match held {
+        .Some(h) => h.set_at,
+        .None => fragment.cell.js.now_ms(),
+    }
+    let secret = fragment.proto.vault.Secret { name: "$name", hosts: [], place: fragment.proto.vault.Place.default(), agents: [], apps: checked.apps, connection: checked.connection, lives, set_at, revision: .None }
+    let text = shape.text(secret)
+    me.sql().exec("INSERT INTO secrets (name, sealed, secret) VALUES (?, '', ?) ON CONFLICT (name) DO UPDATE SET sealed = '', secret = excluded.secret", [name.bound(), text.bound()]) catch { e => fail e.cell() }
+    answered("", text)?
+}
+
+/// Whether the Vault has room for one more secret (`rules::SECRETS_MAX`).
+pub fn VaultCell.room_for_one_more(me: VaultCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let held = (me.rows("SELECT COUNT(*) AS n FROM secrets", [])?.get_view(0).and_then({ move r => js.at(r, "n").as_u64() }) ?? 0)
+    if held >= fragment.core.vault.SECRETS_MAX {
+        fail fragment.cell.error.CellError.invalid("a vault keeps at most ${fragment.core.vault.SECRETS_MAX} secrets: remove one first")
+    }
+
+}
+
+/// Whether `name`, going to `hosts`, keeps the Vault within its hosts
+/// (`rules::room`): read in the turn that writes it.
+pub fn VaultCell.room(me: VaultCell, name: str, hosts: [str]) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let others: Vec<str> = []
+    let held: Vec<str> = []
+    for r in me.rows("SELECT name, secret FROM secrets", [])? {
+        let s: Bound = stored(r)?
+        if js.at(r, "name").as_str() != .Some(name.clone()) {
+            others.append_cloned(s.hosts)
+        }
+        held.append_cloned(s.hosts)
+    }
+    fragment.core.vault.room(hosts, others, held) catch { e => fail fragment.cell.error.CellError.invalid("$e") }
+}
+
+/// `name` lent to `app` under `lend.key`, granted to the life `app`
+/// holds now, nothing else of it changed: its `Secret`'s JSON with its
+/// new revision. Read and written in one turn after that life is read
+/// (nothing yields between them), so what its person set meanwhile
+/// stands, and one not held is 404, never made.
+pub fn VaultCell.lend(me: VaultCell, name: str, app: str, lend: fragment.proto.vault.LendSecret) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !fragment.proto.valid_fragment_name(app) {
+        fail fragment.cell.error.CellError.invalid("a secret is lent to an app by its fragment's name (label--suffix)")
+    }
+    let lives = me.lives_now([app.clone()])?
+    let rows = me.rows("SELECT sealed, secret FROM secrets WHERE name = ?", [name.bound()])?
+    let row = rows.get_view(0) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no secret $name in your vault (GET /api/vault lists them)")
+    let held = stored<fragment.proto.vault.Secret>(row)?
+    let sealed = js.at(row, "sealed").as_str() ?? ""
+    held.apps = fragment.core.vault.lend(held.apps, held.place, app, lend.key) catch { e => fail fragment.cell.error.CellError.invalid("$e") }
+    held.revision = .None
+    // the app's grant alone: an agent's of the same name keeps its own life
+    for (n, life) in lives.pairs() {
+        let _ = held.lives.apps.insert(n.clone(), life.clone())
+    }
+    me.binds_alone(name, held.apps)?
+    let text = shape.text(held)
+    me.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", [text.bound(), name.bound()]) catch { e => fail e.cell() }
+    answered(sealed, text)?
+}
+
+/// `apps`, refused (409) where another secret held binds one of them
+/// (`fragment_core::vault::binds_already`): an app's key is filled by
+/// one secret. In the turn that writes, so two puts never both bind it.
+pub fn VaultCell.binds_alone(me: VaultCell, name: str, apps: [fragment.proto.vault.AppUse]) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if apps.is_empty() {
+        return
+    }
+    let rows = me.rows("SELECT name, secret FROM secrets", [])?
+    let held: Vec<(str, Vec<fragment.proto.vault.AppUse>)> = []
+    for r in rows {
+        held.push((js.at(r, "name").as_str() ?? "", stored<Bound>(r)?.apps))
+    }
+    // one at a time, in their order: a Vec holds no slices
+    for (other, theirs) in held {
+        if fragment.core.vault.binds_already(name, apps, [(other.clone(), theirs[..])]) is .Some((other, a)) {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "${a.app} fills ${a.key} with your secret $other already: remove it there first")
+        }
+    }
+}
+
+/// Every secret held, by name, as `SecretList`'s JSON: what each says
+/// and its revision, never a value.
+pub fn VaultCell.list(me: VaultCell) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT sealed, secret FROM secrets ORDER BY name", [])?
+    assert rows.len() <= fragment.core.vault.SECRETS_MAX // a vault keeps at most SECRETS_MAX secrets
+    let texts = Vec.with_capacity(rows.len())
+    for row in rows {
+        texts.push(answered((js.at(row, "sealed").as_str() ?? std.Default.default()), (js.at(row, "secret").as_str() ?? std.Default.default()))?)
+    }
+    "{\"secrets\":[${std.text.join(texts, ",")}]}"
+}
+
+/// `query`'s one count, `n`.
+pub fn VaultCell.count(me: VaultCell, query: str) -> u64 needs { worker.Host } fails { fragment.cell.error.CellError } {
+    (me.rows(query, [])?.get_view(0).and_then({ move r => js.at(r, "n").as_u64() }) ?? 0)
+}
+
+/// Which secrets each of `b.agents` may use, toward which hosts (a
+/// `Usable` each), and the own keys held: `Names` as JSON.
+pub fn VaultCell.names(me: VaultCell, b: NamesAsk) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let usable = []
+    for r in me.rows("SELECT name, secret FROM secrets ORDER BY name", [])? {
+        let s: Bound = stored(r)?
+        if s.connection.is_some() || s.hosts.is_empty() {
+            continue
+        }
+        let name = (js.at(r, "name").as_str() ?? std.Default.default())
+        // each agent asked about that is named, in a life it may use it in
+        for (a, _) in b.agents.filter({ pair => let (a, life) = pair; s.agents.contains(a) && fragment.core.vault.life_use(s.lives.agents, a, life) != fragment.core.vault.LifeUse.Not }) {
+            usable.push(Usable { v0: a.clone(), v1: "$name", v2: s.hosts.clone() })
+        }
+    }
+    let own = me.rows("SELECT provider FROM own_keys WHERE sealed IS NOT NULL ORDER BY provider", [])?
+    let own = seq.filter_map(own, { r => js.at(r, "provider").as_str().map({ move x => x.clone() }) })
+    shape.text(Names { v0: usable, v1: own })
+}
+
+/// Its person's own key for `provider` set from `put`, or removed (none,
+/// kept as removed: a computer's hand-over from before never puts one
+/// back), with the rules of `PUT …/key`: an own key's provider, and a
+/// key the swap may send. `OwnSet`'s JSON.
+pub fn VaultCell.own_put(me: VaultCell, provider: str, put: Option<OwnPut>) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !(me.cfg.providers.get(provider) is .Some(p) && !(p.kind != fragment.proto.computer.ProviderKind.Own)) {
+        fail fragment.cell.error.CellError.invalid("$provider takes no key of yours: only an own key's provider does")
+    }
+    let key = match put {
+        .Some(put) => Option<str>.Some((fragment.core.own_signin.given(put.key) ?? fail fragment.cell.error.CellError.invalid("a key is 1 to ${fragment.core.own_signin.OWN_KEY_MAX_BYTES} printable characters, with no space")).clone()),
+        .None => Option<str>.None,
+    }
+    let state = if key.is_some() { fragment.proto.computer.ProviderState.Set } else { fragment.proto.computer.ProviderState.NotSet }
+    me.keep_own([("$provider", key, fragment.cell.js.now_ms())], false)?
+    shape.text(OwnSet { provider: provider.clone(), state })
+}
+
+/// The own keys a computer kept before the move (M16), each taken where
+/// its person has set or removed none here since (`keep_own`). The
+/// providers it took, as JSON. Taken again, it takes nothing. One no
+/// swap could send (no provider's name, or no printable key: none such
+/// was ever kept) is not taken, and logged by its provider alone; the
+/// rest are (Codex, #1345: one never stops the others).
+pub fn VaultCell.hand_over(me: VaultCell, move keys: Vec<Handed>) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if keys.len() > fragment.core.vault.SECRETS_MAX {
+        fail fragment.cell.error.CellError.invalid("a hand-over is at most ${fragment.core.vault.SECRETS_MAX} own keys")
+    }
+    let (keys, unsendable): (Vec<Handed>, Vec<Handed>) = seq.parted(keys, { h => fragment.core.catalog.valid_name(h.v0) && fragment.core.own_signin.key_ok(h.v1) })
+    for h in unsendable {
+        let provider = h.v0
+        worker.console_error("{\"vault\":\"own-handover\",\"unsendable\":${base.quoted(base.first_chars(provider, 64))}}")
+    }
+    let taken = me.keep_own(keys.map({ h => (h.v0.clone(), .Some(h.v1.clone()), h.v2) }), true)?
+    shape.text(taken)
+}
+
+/// Own keys kept, each `(provider, key, set_at)`: sealed for this object,
+/// or `None` kept as removed (so a hand-over never puts it back). A
+/// hand-over's (`new_only`) only where nothing of its provider is held,
+/// checked again in the turn that keeps it, after the seals' waits, so
+/// what its person set meanwhile stands; and nothing once a wipe ended.
+/// The providers kept.
+pub fn VaultCell.keep_own(me: VaultCell, move keys: Vec<(str, Option<str>, i64)>, new_only: bool) -> Vec<str> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let sealed: Vec<(str, Option<str>, i64)> = Vec.with_capacity(keys.len())
+    for (provider, key, set_at) in keys {
+        if (new_only && !me.rows("SELECT provider FROM own_keys WHERE provider = ?", [provider.bound()])?.is_empty()) {
+            continue
+        }
+        let key = match key {
+            .Some(k) => Option<str>.Some(fragment.cell.keys.seal(me.env, me.scope(), base.bytes(k))?),
+            .None => Option<str>.None,
+        }
+        sealed.push((provider.clone(), key, set_at))
+    }
+    if me.wiped.get() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "this person was wiped: their vault keeps nothing")
+    }
+    let kept: Vec<str> = []
+    for (provider, key, set_at) in sealed {
+        if (new_only && !me.rows("SELECT provider FROM own_keys WHERE provider = ?", [provider.bound()])?.is_empty()) {
+            continue
+        }
+        me.sql().exec("INSERT INTO own_keys (provider, sealed, set_at) VALUES (?, ?, ?) ON CONFLICT (provider) DO UPDATE SET sealed = excluded.sealed, set_at = excluded.set_at", [provider.bound(), key.bound(), .Integer(set_at)]) catch { e => fail e.cell() }
+        kept.push(provider.clone())
+    }
+    kept
+}
+
+/// Its person's own keys for `providers`, each opened or none, as JSON:
+/// for their computer's swap alone, which asks them as a request goes.
+pub fn VaultCell.own_keys(me: VaultCell, move providers: Vec<str>) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if providers.len() > fragment.core.swap.PLACEHOLDERS_MAX {
+        fail fragment.cell.error.CellError.invalid("ask for at most ${fragment.core.swap.PLACEHOLDERS_MAX} own keys")
+    }
+    let keys: Vec<Option<str>> = Vec.with_capacity(providers.len())
+    for provider in providers {
+        let rows = me.rows("SELECT sealed FROM own_keys WHERE provider = ? AND sealed IS NOT NULL", [provider.bound()])?
+        let .Some(sealed) = rows.get_view(0).and_then({ move r => js.at(r, "sealed").as_str() }) else {
+            keys.push(.None)
+            continue
+        }
+        let opened = fragment.cell.keys.open(me.env, me.scope(), sealed)?
+        if opened.resealed is .Some(resealed) {
+            // only over the value opened: its person may have set another meanwhile
+            me.sql().exec("UPDATE own_keys SET sealed = ? WHERE provider = ? AND sealed = ?", [resealed.bound(), provider.bound(), sealed.bound()]) catch { e => fail e.cell() }
+        }
+        keys.push(.Some(std.text.from_utf8(opened.plaintext) catch { _ => fail fragment.cell.error.CellError.host("an own key that is not text") }))
+    }
+    shape.text(keys)
+}
+
+/// A sign-in to `provider`'s own key, begun (`fragment_core::
+/// own_signin`): a nonce and a verifier made, the verifier kept sealed
+/// under the nonce's hash until it expires; `Begun`'s JSON. Expired ones
+/// go first; with `SIGNINS_PENDING_MAX` under way, another is refused.
+pub fn VaultCell.sign_in(me: VaultCell, provider: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if !(me.cfg.providers.get(provider) is .Some(p) && !(p.kind != fragment.proto.computer.ProviderKind.Own || p.oauth.is_none())) {
+        fail fragment.cell.error.CellError.invalid("${base.quoted(provider)} is no own key signed in to here")
+    }
+    let nonce = fragment.core.own_signin.nonce(fragment.cell.js.random_32())
+    let verifier = fragment.core.own_signin.b64url(fragment.cell.js.random_32())
+    let sealed = fragment.cell.keys.seal(me.env, me.scope(), base.bytes(verifier))?
+    // counted and kept in one turn, after the seal's wait
+    if me.wiped.get() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "this person was wiped: their vault keeps nothing")
+    }
+    let now = fragment.cell.js.now_ms()
+    me.sql().exec("DELETE FROM own_signins WHERE expires_at <= ?", [.Integer(now)]) catch { e => fail e.cell() }
+    let pending = me.count("SELECT COUNT(*) AS n FROM own_signins")?
+    if pending >= fragment.core.own_signin.SIGNINS_PENDING_MAX {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "$pending sign-ins are under way: finish one, or wait ${fragment.core.own_signin.SIGNIN_TTL_MS / 60_000} minutes")
+    }
+    me.sql().exec("INSERT INTO own_signins (nonce, provider, sealed, expires_at) VALUES (?, ?, ?, ?)", [fragment.core.own_signin.nonce_key(nonce).bound(), provider.bound(), sealed.bound(), .Integer(now + fragment.core.own_signin.SIGNIN_TTL_MS)]) catch { e => fail e.cell() }
+    let challenge = fragment.core.own_signin.challenge(verifier)
+    shape.text(Begun { v0: nonce, v1: challenge })
+}
+
+/// The sign-in `nonce` names, finished: gone at once (a replay finds
+/// nothing), and its verifier answered (JSON) if it was `provider`'s
+/// and is unexpired. None here at all is 404: one begun before the move
+/// is its computer's (`signed_in`, the router's).
+pub fn VaultCell.signed_in(me: VaultCell, provider: str, nonce: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let key = fragment.core.own_signin.nonce_key(nonce)
+    let rows = me.rows("SELECT provider, sealed, expires_at FROM own_signins WHERE nonce = ?", [key.bound()])?
+    me.sql().exec("DELETE FROM own_signins WHERE nonce = ?", [key.bound()]) catch { e => fail e.cell() }
+    let row = (rows.get_view(0) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no sign-in of this one's is under way here"))
+    if js.at(row, "provider").as_str() != .Some(provider.clone()) || !(js.at(row, "expires_at").as_i64() is .Some(t) && !(t <= fragment.cell.js.now_ms())) {
+        fail fragment.cell.error.CellError.invalid("this sign-in is not one under way here (finished already, expired, or never made): connect again from settings")
+    }
+    let sealed = (js.at(row, "sealed").as_str() ?? fail fragment.cell.error.CellError.host("a sign-in kept with no verifier"))
+    let opened = fragment.cell.keys.open(me.env, me.scope(), sealed)?
+    let verifier = std.text.from_utf8(opened.plaintext) catch { _ => fail fragment.cell.error.CellError.host("a sign-in's verifier that is not text") }
+    shape.text(verifier)
+}
+
+/// Each secret `b` names, filled for `b.agent`'s request to `b.host`:
+/// one bound to that agent, toward one of its hosts, as `Fills`' JSON. A
+/// value opens here and goes to the egress alone; a Nostr key signs
+/// here, and never leaves.
+pub fn VaultCell.fill(me: VaultCell, b: FillAsk) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if b.names.is_empty() || b.names.len() > fragment.core.swap.PLACEHOLDERS_MAX {
+        fail fragment.cell.error.CellError.invalid("fill 1 to ${fragment.core.swap.PLACEHOLDERS_MAX} secrets")
+    }
+    let out = Vec.with_capacity(b.names.len())
+    for name in b.names {
+        // a grant from before lives were kept, bound to this life first;
+        // from here to the value's open nothing yields
+        me.bind_legacy(name, Grant.Agent, b.agent, b.life)?
+        let rows = me.rows("SELECT sealed, secret FROM secrets WHERE name = ?", [name.bound()])?
+        let row = (rows.get_view(0) ?? fail not_its(name, b.agent))
+        let s = stored<Bound>(row)?
+        if s.connection.is_some() || !s.agents.contains(b.agent) {
+            fail not_its(name, b.agent)
+        }
+        if fragment.core.vault.life_use(s.lives.agents, b.agent, b.life) != fragment.core.vault.LifeUse.Its {
+            fail not_lifes(name, b.agent)
+        }
+        if s.hosts.is_empty() {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotConnected, "$name is parked: it goes to no host until its person sets one")
+        }
+        if !s.hosts.contains(b.host) {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "$name goes to ${std.text.join(s.hosts, ", ")}, not ${b.host}")
+        }
+        let (placing, _) = fragment.core.vault.placing(s.place) catch { e => fail fragment.cell.error.CellError.host("a stored secret's place: $e") }
+        let sealed = js.at(row, "sealed").as_str() ?? ""
+        let opened = fragment.cell.keys.open(me.env, me.scope(), sealed)?
+        if opened.resealed is .Some(resealed) {
+            // only over the value opened: its person may have set another meanwhile
+            me.sql().exec("UPDATE secrets SET sealed = ? WHERE name = ? AND sealed = ?", [resealed.bound(), name.bound(), sealed.bound()]) catch { e => fail e.cell() }
+        }
+        let value = std.text.from_utf8(opened.plaintext) catch { _ => fail fragment.cell.error.CellError.host("a secret that is not text") }
+        let (secret, signed) = match placing {
+            .Fill(_) => (value, false),
+            .Nip98 => (me.sign(value, b)?, true),
+        }
+        out.push(Filled { v0: secret, v1: s.place, v2: signed })
+    }
+    shape.text(Fills { secrets: out })
+}
+
+/// The secret bound to `app` under `key` (the name its code fills),
+/// for its fetch to `host`: `Lent`'s JSON, its value and its hosts. One
+/// secret binds an app's key (`binds_alone`), and none that signs
+/// (`fragment_core::vault::check`). No refusal names the secret or its
+/// hosts: an app's run is read by whoever may read the app, and both are
+/// its person's to know. A value opens here and goes to the app's egress
+/// alone.
+pub fn VaultCell.lent(me: VaultCell, pair1: LendAsk) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+let LendAsk { v0: app, v1: life, v2: key, v3: host } = pair1
+    let want = fragment.proto.vault.AppUse { app: app.clone(), key: key.clone() }
+    // its life's alone: a name made again is lent none (the same words,
+    // which name no secret: an app's run is read by whoever reads it)
+    let read = me.rows("SELECT name, secret FROM secrets ORDER BY name", [])?
+    let .Some(at) = binding(read, want)? else { fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotConnected, "its owner's vault lends ${want.app} no ${want.key}") }
+    let name = js.at(read[at], "name").as_str() ?? ""
+    // a grant from before lives were kept, bound to this life first;
+    // from here to the value's open nothing yields
+    me.bind_legacy(name, Grant.App, want.app, life)?
+    let rows = me.rows("SELECT name, sealed, secret FROM secrets WHERE name = ?", [name.bound()])?
+    let row = (rows.get_view(0) ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotConnected, "its owner's vault lends ${want.app} no ${want.key}"))
+    let s = stored<Bound>(row)?
+    if !s.apps.contains(want) || fragment.core.vault.life_use(s.lives.apps, want.app, life) != fragment.core.vault.LifeUse.Its {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotConnected, "its owner's vault lends ${want.app} no ${want.key}")
+    }
+    if s.connection is .Some(conn) {
+        if !(me.cfg.providers.named(conn.provider, true) is .Some(p) && p.takes(host).is_some()) {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "${want.key} is lent toward other hosts than this fetch's")
+        }
+        return shape.text(Lent.Connection(conn))
+    }
+    if s.hosts.is_empty() || !s.hosts.contains(host) || s.place.sign.is_some() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "${want.key} is lent toward other hosts than this fetch's")
+    }
+    let sealed = js.at(row, "sealed").as_str() ?? ""
+    if sealed.is_empty() {
+        fail fragment.cell.error.CellError.host("a secret row has no sealed value")
+    }
+    let opened = fragment.cell.keys.open(me.env, me.scope(), sealed)?
+    if opened.resealed is .Some(resealed) {
+        // only over the value opened: its person may have set another meanwhile
+        me.sql().exec("UPDATE secrets SET sealed = ? WHERE name = ? AND sealed = ?", [resealed.bound(), name.bound(), sealed.bound()]) catch { e => fail e.cell() }
+    }
+    let value = std.text.from_utf8(opened.plaintext) catch { _ => fail fragment.cell.error.CellError.host("a secret that is not text") }
+    shape.text(Lent.Secret(value, s.hosts))
+}
+
+/// The life each of `named` (fragments' names) holds now (fragment/
+/// calls.rs `LifeOf`), none for one no fragment holds: what a grant to
+/// them binds as it is set (FIN-678), asked side by side. One that
+/// cannot be asked fails the set, never grants it to no life.
+pub fn VaultCell.lives_now(me: VaultCell, named: [str]) -> sorted.Map<str, Option<str>> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let asked = worker.join_all(named, { n => try fragment.cell.fragment.call<Option<str>, fragment.cell.fragment.calls.LifeOf>(me.env, n, fragment.cell.fragment.calls.LifeOf {}) })
+    let lives = sorted.Map.new<str, Option<str>>()
+    for i in 0..named.len() {
+        let life = asked[i].clone()?
+        let _ = lives.insert(named[i].clone(), life)
+    }
+    lives
+}
+
+/// The lives a write grants: `given` (an ask's answer); else, for one
+/// naming the revision it read (`held`: Settings), each name `kept`
+/// already grants keeps its life, and each it adds or renews is granted
+/// its life now (`rules::edit_lives`), so an edit renews a grant to a
+/// fragment made again since only when its person turns it on again;
+/// else (the CLI's set again) each named fragment's life now
+/// (`lives_for`). Its caller checks `held` again in the turn that
+/// writes, so `kept` is the secret as that write finds it.
+pub fn VaultCell.lives_granted(me: VaultCell, kept: Option<fragment.proto.vault.Secret>, checked: fragment.core.vault.Checked, put: fragment.proto.vault.PutSecret, given: Option<fragment.proto.vault.Lives>) -> fragment.proto.vault.Lives needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if given is .Some(lives) {
+        return lives.clone()
+    }
+    if put.held.is_none() {
+        return me.lives_for(checked)?
+    }
+    let now = me.lives_now(fragment.core.vault.edit_asks(kept, checked))?
+    fragment.core.vault.edit_lives(kept, checked, now)
+}
+
+/// The lives a checked secret grants (`lives_now`): its agents' and its
+/// apps', each grant's own, every fragment asked once.
+pub fn VaultCell.lives_for(me: VaultCell, checked: fragment.core.vault.Checked) -> fragment.proto.vault.Lives needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (agents, apps) = checked.named()
+    let all: Vec<str> = seq.joined(agents, apps)
+    all.sort()
+    all.dedup()
+    let now = me.lives_now(all)?
+    fragment.proto.vault.Lives { agents: picked(now, agents), apps: picked(now, apps) }
+}
+
+/// `lives_for`'s: the life `now` holds for each of `names`.
+priv fn picked(now: sorted.Map<str, Option<str>>, names: [str]) -> sorted.Map<str, Option<str>> {
+    let lives = sorted.Map.new<str, Option<str>>()
+    for n in names {
+        let _ = lives.insert(n.clone(), now.at(n).to_owned())
+    }
+    lives
+}
+
+/// The secret `name`'s grant (`grant`) to `fragment`, from before lives
+/// were kept (`LifeUse::Binds`), bound to `life`, the one asking: the
+/// life holding the name, as master's release gave it. A life of the
+/// name's that ended since marked it as its own (`ended`), so it binds
+/// no life made after. Written over the row read alone, so what its
+/// person set meanwhile stands; in its caller's turn (nothing here
+/// yields). Any other grant, or a secret not held, is left to the use
+/// that reads it next.
+pub fn VaultCell.bind_legacy(me: VaultCell, name: str, grant: Grant, frag: str, life: str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT secret FROM secrets WHERE name = ?", [name.bound()])?
+    let .Some(row) = rows.get_view(0) else { return }
+    let secret = stored<fragment.proto.vault.Secret>(row)?
+    let named = match grant {
+        .Agent => secret.agents.any({ a => a == frag }),
+        .App => secret.apps.any({ a => a.app == frag }),
+    }
+    if !named || fragment.core.vault.life_use(grant.of(secret.lives), frag, life) != fragment.core.vault.LifeUse.Binds {
+        return
+    }
+    grant.with(mut secret.lives, { mut lives =>
+        let _ = lives.insert(frag.clone(), .Some(life.clone()))
+    })
+    let bound = shape.text(secret)
+    let _ = me.sql().exec("UPDATE secrets SET secret = ? WHERE name = ? AND secret = ?", [bound.bound(), name.bound(), (js.at(row, "secret").as_str() ?? std.Default.default()).bound()]) catch { e => fail e.cell() }
+
+}
+
+/// A life of the fragment `name` ended (`life`, its key: fragment.rs
+/// `delete`): every grant to the name from before lives were kept is
+/// marked as that life's (`fragment_core::vault::ended`), so the name
+/// made again binds none of it. In one turn. How many secrets it marked.
+pub fn VaultCell.ended(me: VaultCell, pair1: Ended) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+let Ended { v0: name, v1: life } = pair1
+    if !fragment.proto.valid_fragment_name(name) || life.is_empty() {
+        fail fragment.cell.error.CellError.invalid("an ended life is a fragment's name and its key")
+    }
+    let marked = 0u64
+    for row in me.rows("SELECT name, secret FROM secrets ORDER BY name", [])? {
+        let secret = stored<fragment.proto.vault.Secret>(row)?
+        if fragment.core.vault.ended(secret.agents, secret.apps, mut secret.lives, name, life) {
+            let text = shape.text(secret)
+            me.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", [text.bound(), (js.at(row, "name").as_str() ?? std.Default.default()).bound()]) catch { e => fail e.cell() }
+            marked += 1
+        }
+    }
+    "$marked"
+}
+
+/// Every grant from before lives were kept (`rules::unbound`) bound once
+/// to the life holding its name now (`lives_now`, the fragments' word),
+/// or to none where no fragment holds it (`rules::bind_all`), so no use
+/// binds one after (FIN-1176). A secret at a time: its unbound names
+/// asked side by side (at most its agents and apps), each name once,
+/// then the secret read again and written in the turn after the asks,
+/// so one its person set meanwhile keeps the lives that set named. One
+/// that cannot be asked fails the run, its secret unwritten, for the
+/// registry to ask again; those bound before it stay bound. How many
+/// secrets it bound.
+pub fn VaultCell.bind_all(me: VaultCell) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let names: Vec<str> = seq.filter_map(me.rows("SELECT name FROM secrets ORDER BY name", [])?, { r => js.at(r, "name").as_str().map({ move x => x.clone() }) })
+    let now: sorted.Map<str, Option<str>> = sorted.Map.new<str, Option<str>>()
+    let bound = 0u64
+    for name in names {
+        let .Some(secret) = me.secret_named(name)? else { continue }
+        let ask: Vec<str> = fragment.core.vault.unbound(secret.agents, secret.apps, secret.lives).filter({ n => !now.contains(n) })
+        assert ask.len() <= fragment.core.vault.AGENTS_MAX + fragment.core.vault.APPS_MAX // a secret names at most its agents and apps
+        if !ask.is_empty() {
+            for (n, life) in me.lives_now(ask)?.pairs() {
+                let _ = now.insert(n.clone(), life.clone())
+            }
+        }
+        let .Some(secret) = me.secret_named(name)? else { continue }
+        if fragment.core.vault.bind_all(secret.agents, secret.apps, mut secret.lives, now) {
+            let text = shape.text(secret)
+            me.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", [text.bound(), name.bound()]) catch { e => fail e.cell() }
+            bound += 1
+        }
+    }
+    "$bound"
+}
+
+/// A NIP-98 event over `b`'s request, by the Nostr key `key`, as it goes
+/// in `Authorization: Nostr {}`: made now, its URL the request's to its
+/// host.
+pub fn VaultCell.sign(me: VaultCell, key: str, b: FillAsk) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let url = base.url(b.url) catch { e => fail fragment.cell.error.CellError.invalid("a signed request's URL: $e") }
+    if url.scheme != "https" || base.some_text(url.host) != .Some(b.host.clone()) {
+        fail fragment.cell.error.CellError.invalid("a signed request goes over https to ${b.host}, not ${b.url}")
+    }
+    let method = std.text.ascii_upper_str(b.method)
+    if !(method is "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS") {
+        fail fragment.cell.error.CellError.invalid("no method ${base.quoted(method)} to sign")
+    }
+    if b.body_sha256 is .Some(sha) {
+        if sha.len() != 64 || !base.bytes(sha).all({ c => std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f') }) {
+            fail fragment.cell.error.CellError.invalid("a signed request's body hash is 64 hex")
+        }
+    }
+    let keys = (fragment.nip98.Keys.from_secret_hex(key) ?? fail fragment.cell.error.CellError.host("a stored Nostr key that is no key"))
+    let header = keys.header_for_payload(method, url.text, b.body_sha256, fragment.cell.js.now_ms() / 1000)
+    let event = ((try header.strip_prefix("Nostr ")).ok() ?? fail fragment.cell.error.CellError.host("a NIP-98 header is `Nostr <event>`"))
+    "$event"
+}
+
+/// `name` removed: `SecretRemoved`'s JSON.
+pub fn VaultCell.delete(me: VaultCell, name: str, held: Option<str>) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if held is .Some(read) {
+        let (_, at) = me.held_at(name)?
+        if at != read {
+            fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "$name changed since you read it: look at it again")
+        }
+    }
+    let removed = !me.rows("SELECT name FROM secrets WHERE name = ?", [name.bound()])?.is_empty()
+    me.sql().exec("DELETE FROM secrets WHERE name = ?", [name.bound()]) catch { e => fail e.cell() }
+    shape.text(fragment.proto.vault.SecretRemoved { name: "$name", removed })
+}
+
+/// Asks that waited past their time, ended so; and those ended an
+/// hour, forgotten. Each ask's read and write runs it first.
+pub fn VaultCell.expire(me: VaultCell, now: i64) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    for (id, kept) in me.kept_asks()? {
+        let state = if kept.state == fragment.proto.vault.AskState.Waiting && kept.expires <= now { fragment.proto.vault.AskState.Expired } else { kept.state }
+        if state != fragment.proto.vault.AskState.Waiting && kept.expires <= now - fragment.core.vault.ASK_KEPT_MS {
+            fragment.cell.js.kv_delete(me.raw, "$ASK_KEY$id")?
+        } else if state != kept.state {
+            me.keep_ask(id, KeptAsk { state, ..kept.clone() })?
+        }
+    }
+
+}
+
+/// Every table made again empty, with the row that says it was wiped:
+/// a wipe's, its asks apart (`forget_asks`).
+pub fn VaultCell.wipe_tables(me: VaultCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let sql = me.sql()
+    fragment.cell.schema.remake(sql.clone(), fragment.core.migrate.VAULT)?
+    if !me.wiped.get() {
+        sql.exec("INSERT INTO wiped (at) VALUES (?)", [.Integer(fragment.cell.js.now_ms())]) catch { e => fail e.cell() }
+    }
+    me.wiped.set(true)
+
+}
+
+/// Every ask kept, deleted.
+pub fn VaultCell.forget_asks(me: VaultCell) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    for (key, _) in fragment.cell.js.kv_list(me.raw, ASK_KEY)? {
+        fragment.cell.js.kv_delete(me.raw, key)?
+    }
+
+}
+
+/// Every ask kept, by its id.
+pub fn VaultCell.kept_asks(me: VaultCell) -> Vec<(str, KeptAsk)> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let asks: Vec<(str, KeptAsk)> = []
+    for (key, text) in fragment.cell.js.kv_list(me.raw, ASK_KEY)? {
+        let kept = fragment.cell.json_text<KeptAsk>(text) catch { e => fail fragment.cell.error.CellError.host("a kept ask: $e") }
+        asks.push(((try key.strip_prefix(ASK_KEY)).ok() ?? key.clone(), kept))
+    }
+    asks
+}
+
+/// The ask `id`, if kept.
+pub fn VaultCell.kept_ask(me: VaultCell, id: str) -> Option<KeptAsk> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let .Some(text) = fragment.cell.js.kv_get(me.raw, "$ASK_KEY$id")? else { return .None }
+    let kept = fragment.cell.json_text<KeptAsk>(text) catch { e => fail fragment.cell.error.CellError.host("a kept ask: $e") }
+    .Some(kept)
+}
+
+/// `kept` under the ask `id`, in place of what was.
+pub fn VaultCell.keep_ask(me: VaultCell, id: str, kept: KeptAsk) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let text = shape.text(kept)
+    fragment.cell.js.kv_put(me.raw, "$ASK_KEY$id", text)?
+}
+
+/// The ask `id`, ended `state` (saved, declined).
+pub fn VaultCell.end_ask(me: VaultCell, id: str, state: fragment.proto.vault.AskState) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let kept = (me.kept_ask(id)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no ask $id"))
+    kept.state = state
+    me.keep_ask(id, kept)?
+}
+
+/// The secret held under `name` and which one it is: its revision, the
+/// SHA-256 of its seal and what it says together (a new value or a
+/// change to its hosts, place, agents or apps changes it), `"none"` for none.
+pub fn VaultCell.held_at(me: VaultCell, name: str) -> (Option<fragment.proto.vault.Secret>, str) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let rows = me.rows("SELECT sealed, secret FROM secrets WHERE name = ?", [name.bound()])?
+    let .Some(row) = rows.get_view(0) else { return (.None, "none") }
+    (.Some(stored<fragment.proto.vault.Secret>(row)?), revision_at(row))
+}
+
+/// The ask `id`, if one is kept: its agent, what it asks, its expiry
+/// and its state, read after `expire`.
+pub fn VaultCell.ask_row(me: VaultCell, id: str) -> Option<(Asked, i64, fragment.proto.vault.AskState)> needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    me.expire(now)?
+    me.kept_ask(id)?.map({ move k => (k.ask, k.expires, k.state) })
+}
+
+/// `SecretAsk`'s JSON, with its platform-origin deep link (`url`).
+pub fn VaultCell.ask_text(me: VaultCell, id: str, name: str, state: fragment.proto.vault.AskState, expires_at: i64) -> str fails { fragment.cell.error.CellError } {
+    let url = fragment.core.vault.ask_url(me.cfg.platform(), id)
+    shape.text(fragment.proto.vault.SecretAsk { id: "$id", name: "$name", state, expires_at, url })
+}
+
+/// An agent's ask, kept to wait on its person's card: checked as its
+/// answer will be (`rules::ask_ok`, and its hosts by `room`), the same agent's ask for the same
+/// name before it ended (one card for one secret), and refused past
+/// `ASKS_MAX` waiting. One turn: nothing here yields.
+pub fn VaultCell.ask(me: VaultCell, asked: Asked) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    if me.wiped.get() {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Forbidden, "this person was wiped: their vault keeps nothing")
+    }
+    let Asked { v0: agent, v3: a, .. } = asked
+    fragment.core.vault.ask_ok(a, me.cfg.providers, me.cfg.egress_local) catch { e => fail fragment.cell.error.CellError.invalid("$e") }
+    // held to the Vault as it is now, as its answer's write will be, so
+    // its person is never asked to answer what that write would refuse:
+    // a new secret's room among the Vault's, an Allow's own limits
+    let (held, _) = me.held_at(a.name)?
+    match held {
+        .None => me.room_for_one_more()?,
+        .Some(h) => {
+            // a Replace is held to the same: it grants as an Allow does
+            let allow = fragment.proto.vault.AnswerAsk { held: "", value: .None, allow: true, replace: false }
+            fragment.core.vault.answered(a, agent, .Some(h.clone()), allow) catch { e => fail fragment.cell.error.CellError.invalid("$e") }
+        }
+    }
+    me.room(a.name, fragment.core.vault.ask_hosts(a, held))?
+    let now = fragment.cell.js.now_ms()
+    me.expire(now)?
+    let kept = me.kept_asks()?
+    if kept.len() >= fragment.core.vault.ASKS_KEPT_MAX {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "your person's vault keeps ${fragment.core.vault.ASKS_KEPT_MAX} asks: wait an hour for the ended ones to go")
+    }
+    let waiting = 0u64
+    for (id, other) in kept.filter({ pair => let (_, k) = pair; k.state == fragment.proto.vault.AskState.Waiting }) {
+        if other.ask.v0 == agent && other.ask.v3.name == a.name {
+            me.keep_ask(id, KeptAsk { state: fragment.proto.vault.AskState.Expired, ..other.clone() })?
+        } else {
+            waiting += 1
+        }
+    }
+    if waiting >= fragment.core.vault.ASKS_MAX {
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.RateLimited, "your person has ${fragment.core.vault.ASKS_MAX} asks waiting: wait for one to be answered")
+    }
+    let id = std.enc.hex_str(fragment.cell.js.random_bytes(16))
+    let expires = now + fragment.core.vault.ASK_TTL_MS
+    let name = a.name.clone()
+    let asked = asked.clone()
+    let replace = asked.v3.replace
+    asked.v3.replace = false
+    me.keep_ask(id, KeptAsk { ask: asked, at: now, expires, state: fragment.proto.vault.AskState.Waiting, replace })?
+    me.ask_text(id, name, fragment.proto.vault.AskState.Waiting, expires)?
+}
+
+/// The ask `id` as `agent`, who made it, reads it; anyone else's is none.
+pub fn VaultCell.asked(me: VaultCell, id: str, agent: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.ask_row(id)? {
+        .Some((Asked { v0: by, v3: a, .. }, expires, state)) if by == agent => me.ask_text(id, a.name, state, expires)?,
+        _ => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no ask $id of $agent's"),
+    }
+}
+
+/// Its person's answer to the ask `id`: what they pasted (new secret),
+/// Allow (existing secret, keeping its sealed value), or Replace (the
+/// existing secret with what they pasted in its place), put under the
+/// Vault's own rules (`rules::answered`, then `put`), and the ask saved.
+/// It grants the asking agent the life it asked as, and keeps each other
+/// grant's life (`rules::answer_lives`); an agent of its name made again
+/// since it asked is another, so that ask ends (409) and grants nothing.
+/// One that ended or whose secret changed since the card showed it is
+/// refused (409), and a put refused leaves it waiting, its card saying
+/// why. The put's seal and its read of the lives it grants may yield
+/// (a Save's, an Allow's), so both the ask still waiting and the held
+/// revision are checked again in the turn that writes (a Decline,
+/// an expiry, an ask again, another answer or a secret edit meanwhile:
+/// 409, nothing written).
+pub fn VaultCell.answer(me: VaultCell, id: str, a: fragment.proto.vault.AnswerAsk) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (Asked { v0: agent, v3: ask, v4: life, .. }, expires, state) = (me.ask_row(id)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no ask $id"))
+    if state != fragment.proto.vault.AskState.Waiting {
+        fail ask_ended(state)
+    }
+    // the agent that asked, as it asked: a fragment of its name made
+    // again since is another, which this ask never named (FIN-678). It
+    // ends the ask, read again after the lookup's wait in the turn that
+    // writes, so an end meanwhile (a Decline) stands as it was given.
+    if (me.lives_now([agent.clone()])?.get(agent) ?? Option<str>.None) != .Some(life.clone()) {
+        match me.ask_row(id)? {
+            .Some((_, _, .Waiting)) => me.end_ask(id, fragment.proto.vault.AskState.Expired)?,
+            .Some((_, _, state)) => fail ask_ended(state),
+            .None => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no ask $id"),
+        }
+        fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "$agent was made again since it asked: ask it to ask again")
+    }
+    let (held, revision) = me.held_at(ask.name)?
+    if a.held != revision {
+        fail card_changed(ask.name)
+    }
+    let put = fragment.core.vault.answered(ask, agent, held, a) catch { e => fail fragment.cell.error.CellError.invalid("$e") }
+    let lives = fragment.core.vault.answer_lives(held, put, agent, life)
+    let still = Still { id: id.clone(), name: ask.name.clone(), revision }
+    me.put(ask.name, put, .None, .Some(still), .Some(lives))?
+    me.end_ask(id, fragment.proto.vault.AskState.Saved)?
+    me.ask_text(id, ask.name, fragment.proto.vault.AskState.Saved, expires)?
+}
+
+/// `answer`'s, asked in the turn that writes: its ask waits yet, and the
+/// secret is as its card showed it.
+priv fn VaultCell.card_still(me: VaultCell, still: Still) needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match me.ask_row(still.id)? {
+        .Some((_, _, .Waiting)) => {}
+        .Some((_, _, state)) => fail ask_ended(state),
+        .None => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no ask ${still.id}"),
+    }
+    let (_, at) = me.held_at(still.name)?
+    if at != still.revision {
+        fail card_changed(still.name)
+    }
+}
+
+/// Its person's Decline of the ask `id`; again, or
+/// one that ended, it answers as it stands.
+pub fn VaultCell.decline(me: VaultCell, id: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let (Asked { v3: ask, .. }, expires, state) = (me.ask_row(id)? ?? fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no ask $id"))
+    if state != fragment.proto.vault.AskState.Waiting {
+        return me.ask_text(id, ask.name, state, expires)?
+    }
+    me.end_ask(id, fragment.proto.vault.AskState.Declined)?
+    me.ask_text(id, ask.name, fragment.proto.vault.AskState.Declined, expires)?
+}
+
+/// The asks still waiting, oldest first, each its card: `NoticeList`'s
+/// JSON (`rules::ask_notice`), with its field or, not `fields`, its
+/// link (`rules::linked`).
+pub fn VaultCell.notices(me: VaultCell, fields: bool) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    let now = fragment.cell.js.now_ms()
+    let waiting: Vec<(str, KeptAsk)> = me.kept_asks()?.filter({ pair => let (_, k) = pair; k.state == fragment.proto.vault.AskState.Waiting && k.expires > now })
+    waiting.sort_by_key({ pair => let (_, k) = pair; k.at })
+    let notices = Vec.with_capacity(waiting.len())
+    for (id, kept) in waiting {
+        let KeptAsk { ask: asked, expires, replace, .. } = kept.clone()
+        let Asked { v0: by, v1: title, v2: picture, v3: asks, .. } = move asked
+        let ask = asks
+        ask.replace = replace
+        let (held, revision) = me.held_at(ask.name)?
+        let card = fragment.core.vault.ask_notice(id, ask, by, title, picture, expires, (held, revision))
+        notices.push(if fields { card } else { fragment.core.vault.linked(card, fragment.core.vault.ask_url(me.cfg.platform(), id)) })
+    }
+    shape.text(fragment.proto.notice.NoticeList { notices, changelog: .None })
+}
+
+/// `wipe`'s: whether it holds anything.
+priv fn VaultCell.holds_any(me: VaultCell) -> bool needs { worker.Host } fails { fragment.cell.error.CellError } {
+    // a secret, an own key, or an ask kept: a vault that refuses its
+    // schema may be one from before its own keys' step, with no such
+    // table (Codex, #1345)
+    let own = match (try me.rows("SELECT provider FROM own_keys WHERE sealed IS NOT NULL LIMIT 1", [])) {
+        .Ok(r) => !r.is_empty(),
+        .Err(_) => false,
+    }
+    own || !me.rows("SELECT name FROM secrets LIMIT 1", [])?.is_empty() || !fragment.cell.js.kv_list(me.raw, ASK_KEY)?.is_empty() || me.holds_held()?
+}
+
+/// A wipe's calls (docs/api.md, Operators; wipe.rs): `view` →
+/// `{wiped, held}`; `end` → `{wiped, held}`: every table made again
+/// empty, with the row that says it was wiped, every ask it keeps
+/// deleted, and its held connections set aside for the wipe's
+/// connections step, in one step. Again, it changes nothing.
+pub fn VaultCell.wipe(me: VaultCell, route: str) -> str needs { worker.Host } fails { fragment.cell.error.CellError } {
+    match route {
+        "view" => "{\"wiped\":${me.wiped.get()},\"held\":${me.holds_any()?}}",
+        "end" => {
+            let had = me.holds_any()?
+            // its held connections set aside first, out of every use,
+            // for the wipe's connections step to revoke at their
+            // providers and delete (held.rs `set_aside`): so a wipe cut
+            // between the two never forgets one unrevoked as a wiped
+            // Vault's next request would; then its tables, and its asks
+            // (kept apart from them), in the same turn
+            me.set_aside()?
+            me.wipe_tables()?
+            me.forget_asks()?
+            assert !me.holds_any()? // a wiped vault holds nothing
+            "{\"wiped\":true,\"held\":$had}"
+        }
+        other => fail fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotFound, "no wipe route $other"),
+    }
+}
+
+/// `text`'s SHA-256, as hex: a stored secret's seal says which value it
+/// holds (a new seal's random nonce always changes it); with what the
+/// secret says, which grant (`held_at`).
+pub fn revision_of(sealed: str) -> str {
+    std.enc.hex_str(std.crypto.sha256(base.bytes(sealed)))
+}
+
+/// A kept secret's revision: its seal and what it says, together.
+pub fn revision_at(row: std.json.Value) -> str {
+    revision_of("${(js.at(row, "sealed").as_str() ?? std.Default.default())}\n${(js.at(row, "secret").as_str() ?? std.Default.default())}")
+}
+/// `text` (a stored `Secret` JSON object, with no `revision` field) beside
+/// `sealed`, as its caller reads it: with its revision, as hex.
+pub fn answered(sealed: str, text: str) -> str fails { fragment.cell.error.CellError } {
+    let rev = revision_of("$sealed\n$text")
+    let prefix = ((try base.trim_right(text).strip_suffix("}")).ok() ?? fail fragment.cell.error.CellError.host("a stored secret is not a JSON object"))
+    "$prefix,\"revision\":\"$rev\"}"
+}
+
+/// A use by another life of the name's (one made again since) than the one
+/// `name` was granted to.
+pub fn not_lifes(name: str, frag: str) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotConnected, "$name was set for an earlier $frag, deleted since: its person sets it again for this one (PUT /api/vault/$name)")
+}
+
+/// `fill`'s: no secret `name` of `agent`'s.
+priv fn not_its(name: str, agent: str) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.NotConnected, "$name is no secret of $agent's: its person keeps it in their vault, for this agent (PUT /api/vault/$name)")
+}
+
+/// `lent`'s: the first of `rows` bound to `want`.
+priv fn binding(rows: [std.json.Value], want: fragment.proto.vault.AppUse) -> Option<u64> fails { fragment.cell.error.CellError } {
+    for i in 0..rows.len() {
+        if stored<Bound>(rows[i])?.apps.contains(want) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `answer`'s: an ask that ended, `state`.
+priv fn ask_ended(state: fragment.proto.vault.AskState) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "this ask is ${state.name()}: ask your agent to ask again")
+}
+
+/// `answer`'s: the secret `name` changed under an ask's card.
+priv fn card_changed(name: str) -> fragment.cell.error.CellError {
+    fragment.cell.error.CellError.new(fragment.proto.ErrorCode.Conflict, "$name changed since its card showed it: look at the card again")
+}
+
+/// What a row's kept `Secret` says, read as `T`.
+pub fn stored<T: shape.Serde>(row: std.json.Value) -> T fails { fragment.cell.error.CellError } {
+    fragment.cell.json_text<T>(js.at(row, "secret").as_str() ?? "") catch { e => fail fragment.cell.error.CellError.host("a stored secret: $e") }
+}

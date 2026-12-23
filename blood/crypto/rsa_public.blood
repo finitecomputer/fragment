@@ -1,0 +1,203 @@
+/// Adapted from Blood's own `tls` package (pkg/tls/rsa.blood at 0.0.19), MIT,
+/// Copyright (c) 2026 Anomaly: the notice is in LICENSE-blood.txt beside this
+/// file. UNAUDITED: see package.blood.
+///
+/// RSA's public operation, sig^e mod n: public data only, in time that
+/// depends on it.
+namespace fragment.crypto
+
+priv const RSA_MAX_BYTES: u64 = 1024
+
+/// Computes the 2-by-1 normalized reciprocal `floor((2^128 - 1) / d1) - 2^64` for a public
+/// `d1 >= 2^63` without emitting any hardware integer-division instruction (so `pkg/tls` stays
+/// clean under `ctgrind`'s zero-`div`/`idiv`/`udiv`/`sdiv` disassembly gate).
+@overflow(wrap)
+priv fn rsa_pub_recip(d1: u64) -> u64 requires (d1 >> 63) == 1 {
+    // (2^128 - 1) - d1 * 2^64 = (2^64 - 1 - d1) * 2^64 + (2^64 - 1); initial `rem < d1`.
+    let rem: u64 = 0xffff_ffff_ffff_ffffu64 ^ d1
+    let v: u64 = 0
+    for _: u64 in 0..64 {
+        let top: u64 = rem >> 63
+        let sh: u64 = (rem << 1) | 1
+        let ge: bool = top != 0 || sh >= d1
+        rem = if ge { sh - d1 } else { sh }
+        v = (v << 1) | (if ge { 1u64 } else { 0u64 })
+    }
+    v
+}
+
+/// Variable-time remainder step on a `(k + 1)`-limb public window `u[0..k + 1]` modulo a
+/// normalized `k`-limb public divisor `d[0..k]` (`d1 = d[k - 1] >= 2^63`, `u[k] <= d1`,
+/// `v = rsa_pub_recip(d1)`). Leaves `u[0..k] = u mod d < d` and `u[k] = 0`.
+@inline @overflow(wrap)
+priv fn rsa_pub_rem_step(mut u: [u64], d: [u64], k: u64, d1: u64, v: u64)
+    requires u.len == k + 1 && d.len == k && k >= 1 && d[k - 1] == d1 && (d1 >> 63) == 1 && u[k] <= d1 {
+    let u2: u64 = u[k]
+    let u1: u64 = u[k - 1]
+    let q: u64 = if u2 == d1 {
+        0xffff_ffff_ffff_ffffu64
+    } else {
+        let p = std.u64.mul_wide(v, u2)
+        let (_, c) = mont_adc2(p.lo, u1, 0)
+        // u2 < d1 implies u2 * (v + B) + u1 <= B^2 - 2 < B^2, so p.hi + u2 + c fits in u64.
+        p.hi + u2 + c
+    }
+    if q != 0 {
+        let borrow: u64 = 0
+        for i in 0..k {
+            let prod = std.u64.mul_wide(q, d[i])
+            let (sub_lo, c1) = mont_adc2(prod.lo, borrow, 0)
+            let (diff, b1) = mont_sbb2(u[i], sub_lo, 0)
+            u[i] = diff
+            // q * d[i] + borrow <= (B - 1)^2 + (B - 1) = B * (B - 1), so prod.hi + c1 + b1 <= B - 1.
+            borrow = prod.hi + c1 + b1
+        }
+        let (top_d, top_b) = mont_sbb2(u[k], borrow, 0)
+        u[k] = top_d
+        // `q` overestimates the true quotient by at most 2; add `d` back until borrow clears.
+        let b: u64 = top_b
+        while b != 0 {
+            let c: u64 = 0
+            for i in 0..k {
+                let (sum, nc) = mont_adc2(u[i], d[i], c)
+                u[i] = sum
+                c = nc
+            }
+            let (nt, nb) = mont_adc2(u[k], c, 0)
+            u[k] = nt
+            b = b - nb
+        }
+    }
+    // `q` underestimates the true quotient by at most 2; subtract `d` until `u < d`.
+    while u[k] != 0 || !mont_less(u[0..k], d[0..k], k) {
+        let bw: u64 = 0
+        for i in 0..k {
+            let (diff, nb) = mont_sbb2(u[i], d[i], bw)
+            u[i] = diff
+            bw = nb
+        }
+        u[k] = u[k] - bw
+    }
+}
+
+/// Converts public `x[0..k]` into Montgomery form `x * 2^(64 * k) mod m` directly via normalized
+/// word-by-word reduction in the caller's existing `d[0..k]` and `w[0..2 * k + 1]` scratch buffers
+/// (`O(k^2)`, avoiding computing `R^2 mod m` and saving `word`/`rr` stack buffers). Public data only.
+priv fn rsa_pub_to_mont(mut x: [u64], m: [u64], k: u64, mut d: [u64], mut w: [u64])
+    requires x.len >= k && m.len >= k && d.len >= k && w.len > 2 * k && k >= 1 && m[k - 1] != 0 {
+    let s: u64 = m[k - 1].leading_zeros()
+    for i in 0..k { w[i] = 0 }
+    if s == 0 {
+        for i in 0..k { d[i] = m[i]; w[k + i] = x[i] }
+        w[2 * k] = 0
+    } else {
+        let r: u64 = 64 - s
+        w[2 * k] = x[k - 1] >> r
+        for step in 0..k {
+            let i: u64 = k - 1 - step
+            let m_lo: u64 = if i > 0 { m[i - 1] >> r } else { 0 }
+            let x_lo: u64 = if i > 0 { x[i - 1] >> r } else { 0 }
+            d[i] = (m[i] << s) | m_lo
+            w[k + i] = (x[i] << s) | x_lo
+        }
+    }
+    let d1: u64 = d[k - 1]
+    let v: u64 = rsa_pub_recip(d1)
+    // Reduce top `k + 1` limbs once when `x >= m` (w[2 * k] < 2^s <= 2^63 <= d1 always).
+    if w[2 * k] != 0 || !mont_less(w[k..2 * k], d[0..k], k) {
+        rsa_pub_rem_step(mut w[k..2 * k + 1], d[0..k], k, d1, v)
+    }
+    for step in 0..k {
+        let j: u64 = k - 1 - step
+        rsa_pub_rem_step(mut w[j..j + k + 1], d[0..k], k, d1, v)
+    }
+    if s == 0 {
+        for i in 0..k { x[i] = w[i] }
+    } else {
+        let r: u64 = 64 - s
+        for i in 0..k { x[i] = (w[i] >> s) | (w[i + 1] << r) }
+    }
+}
+
+@inline
+priv fn rsa_modpow_work(
+    base: [u8], exp: u64, n: [u8], k: u64,
+    mut m: [u64], mut x: [u64], mut acc: [u64], mut w: [u64],
+    mut out: [u8],
+) requires base.len == n.len && n.len >= 1 && n[0] != 0 && k == (n.len + 7) / 8 && m.len >= k && x.len >= k && acc.len >= k && w.len > 2 * k && out.len >= n.len && exp > 0 {
+    mont_load_be(mut m[0..k], n)
+    mont_load_be(mut x[0..k], base)
+    let n0inv: u64 = mont_n0inv(m[0])
+    rsa_pub_to_mont(mut x, m, k, mut acc, mut w)
+    rsa_mont_pow(mut acc[0..k], x[0..k], exp, m[0..k], n0inv, mut w)
+    mont_reduce_one(mut w[0..k + 1], acc[0..k], m[0..k], k, n0inv)
+    mont_reduce(mut x[0..k], w[0..k + 1], m[0..k], k)
+    mont_store_be_slice(x[0..k], mut out[0..n.len])
+}
+
+@cold
+priv fn rsa_modpow_into_wide(base: [u8], exp: u64, n: [u8], mut out: [u8])
+    requires base.len == n.len && n.len >= 1 && n[0] != 0 && n.len <= RSA_MAX_BYTES && out.len >= n.len && exp > 0 {
+    let k: u64 = (n.len + 7) / 8
+    let m: [u64; 128] = [0; 128]; let x: [u64; 128] = [0; 128]
+    let acc: [u64; 128] = [0; 128]; let w: [u64; 257] = [0; 257]
+    rsa_modpow_work(base, exp, n, k, mut m, mut x, mut acc, mut w, mut out)
+}
+
+/// Writes `base^exp mod n` into `out[0..n.len]` using stack buffers sized to the modulus (no heap/arena allocation).
+priv fn rsa_modpow_into(base: [u8], exp: u64, n: [u8], mut out: [u8])
+    requires base.len == n.len && n.len >= 1 && n[0] != 0 && n.len <= RSA_MAX_BYTES && out.len >= n.len && exp > 0 {
+    let k: u64 = (n.len + 7) / 8
+    if k <= 32 {
+        let m: [u64; 32] = [0; 32]; let x: [u64; 32] = [0; 32]
+        let acc: [u64; 32] = [0; 32]; let w: [u64; 65] = [0; 65]
+        rsa_modpow_work(base, exp, n, k, mut m, mut x, mut acc, mut w, mut out)
+    } else if k <= 64 {
+        let m: [u64; 64] = [0; 64]; let x: [u64; 64] = [0; 64]
+        let acc: [u64; 64] = [0; 64]; let w: [u64; 129] = [0; 129]
+        rsa_modpow_work(base, exp, n, k, mut m, mut x, mut acc, mut w, mut out)
+    } else {
+        rsa_modpow_into_wide(base, exp, n, mut out)
+    }
+}
+
+/// acc = x^exp in Montgomery form, for an `x` below n in that form: squares and multiplies from
+/// the bit under the top one of `exp` down. `w` is scratch for `mont_sqr_raw` and `mont_mul_raw` (`w.len > 2 * n.len`).
+priv fn rsa_mont_pow(mut acc: [u64], x: [u64], exp: u64, n: [u64], n0inv: u64, mut w: [u64])
+    requires exp > 0 && w.len > 2 * n.len {
+    let k: u64 = n.len
+    for i in 0..k { acc[i] = x[i] }
+    let top: u64 = 63 - exp.leading_zeros()
+    for i in 0..top {
+        mont_sqr_raw(mut w, acc, n, k, n0inv)
+        mont_reduce(mut acc, w[k..2 * k + 1], n, k)
+        if (exp >> (top - 1 - i)) & 1 == 1 {
+            mont_mul_raw(mut w[0..k + 1], acc, x, n, k, n0inv)
+            mont_reduce(mut acc, w[0..k + 1], n, k)
+        }
+    }
+}
+
+/// The bit length of a big-endian magnitude that has no leading zero byte. Computes the leading
+/// zeros of `n[0]` branchlessly so SSE2-only `generic` builds without LZCNT never emit a
+/// zero-check branch around `bsr` on secret prime bytes when called across a shard boundary.
+@inline
+priv fn rsa_bits(n: [u8]) -> u64 requires n.len > 0 {
+    let b: u64 = n[0].to_u64()
+    let z4: u64 = std.crypto.ct_is_zero_u64(b & 0xf0u64)
+    let lz4: u64 = z4 << 2
+    let b4: u64 = std.crypto.ct_select_u64(z4, b, b >> 4)
+    let z2: u64 = std.crypto.ct_is_zero_u64(b4 & 0x0cu64)
+    let lz2: u64 = lz4 | (z2 << 1)
+    let b2: u64 = std.crypto.ct_select_u64(z2, b4, b4 >> 2)
+    let z1: u64 = std.crypto.ct_is_zero_u64(b2 & 0x02u64)
+    let lz1: u64 = lz2 | z1
+    let b1: u64 = std.crypto.ct_select_u64(z1, b2, b2 >> 1)
+    let lz: u64 = lz1.wrapping_add(std.crypto.ct_is_zero_u64(b1))
+    (8 * n.len).wrapping_sub(lz)
+}
+
+/// Whether a < b, for big-endian magnitudes of one length.
+priv fn rsa_below(a: [u8], b: [u8]) -> bool requires a.len == b.len {
+    for i in 0..a.len { if a[i] != b[i] { break a[i] < b[i] } } else { false }
+}
